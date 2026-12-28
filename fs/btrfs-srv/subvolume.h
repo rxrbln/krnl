@@ -143,11 +143,8 @@ inline bool BtrfsFs::set_default_subvol(uint64_t id) {
     if (read_only || !make_room()) return false;
     const TreeRoot& t = tree_of(id);
     if (t.bytenr == 0 || t.refs == 0) return false;
-    uint8_t raw[kDirItemHeaderSize + 7u]{};
-    write_key(raw, BtrfsKey{id, kKeyRootItem, ~0ULL});
-    wr_le16(raw + kDirNameLen, 7u);
-    raw[kDirType] = kFtDir;
-    __builtin_memcpy(raw + kDirItemHeaderSize, "default", 7);
+    uint8_t raw[kDirItemHeaderSize + 7u];
+    encode_default_subvol_dir_item(raw, id);
     return change_item(root_tree, BtrfsKey{root_dir_objectid, kKeyDirItem, btrfs_name_hash("default", 7)}, raw, sizeof(raw));
 }
 

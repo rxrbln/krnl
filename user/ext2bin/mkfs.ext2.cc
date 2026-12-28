@@ -18,8 +18,6 @@ void usage() {
                     "  blocks: count of filesystem blocks, or a size with K, M, G or T suffix\n");
 }
 
-bool dev_write(void* ctx, uint64_t off, const void* buf, uint32_t len) { return static_cast<usr::BlockDev*>(ctx)->write(off, buf, len); }
-
 // A plain number counts blocks, a K/M/G/T suffix gives the size in bytes.
 bool parse_blocks(const char* s, uint32_t block_size, uint64_t* out) {
     bool is_bytes = false;
@@ -27,9 +25,6 @@ bool parse_blocks(const char* s, uint32_t block_size, uint64_t* out) {
     if (is_bytes) *out /= block_size;
     return *out != 0;
 }
-
-void* io_alloc(size_t n) { return malloc(n); }
-void io_release(void* p) { free(p); }
 
 } // namespace
 
@@ -107,12 +102,7 @@ extern "C" int main(int argc, char** argv) {
                path, l.blocks_count, l.block_size, l.inodes_count, static_cast<unsigned>(l.inode_size), l.groups,
                l.blocks_per_group, l.inodes_per_group, l.reserved_blocks, l.sparse_super ? " sparse_super" : "");
     }
-    mkext2::Io io;
-    io.ctx = &d;
-    io.write = dev_write;
-    io.alloc = io_alloc;
-    io.release = io_release;
-    io.max_xfer = usr::BlockDev::kXferBytes;
+    const usr::VolumeIo io = d.io();
     e = mkext2::format(p, l, io);
     if (!d.finish() && e == mkext2::Err::kOk) e = mkext2::Err::kIo;
     if (e != mkext2::Err::kOk) {

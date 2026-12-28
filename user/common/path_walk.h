@@ -9,6 +9,17 @@
 
 namespace usr {
 
+// Strips the mount prefix and any leading slashes from a request path.
+inline void skip_mount(const char* mount_at, const char*& sub, size_t& len) {
+    const size_t mlen = cstr_len(mount_at);
+    if (mlen > 0 && len >= mlen && __builtin_memcmp(sub, mount_at, mlen) == 0 &&
+        (len == mlen || sub[mlen] == '/')) {
+        sub += mlen;
+        len -= mlen;
+    }
+    while (len > 0 && sub[0] == '/') { ++sub; --len; }
+}
+
 // Where a path leads. dir and name are those of its last component, behind symbolic links that were followed.
 template <class Node> struct Walked {
     Node node{}; // if found
@@ -129,6 +140,7 @@ int32_t may_open(Tree& tree, const Client& who, int32_t found, const Walked<Node
         if constexpr (requires { tree.is_link(at.node); }) {
             if ((flags & abi::kOpenNoFollow) != 0u && tree.is_link(at.node)) return abi::kErrPerm;
         }
+        if (tree.is_dir(at.node) && (flags & (abi::kOpenWrite | abi::kOpenTrunc)) != 0u) return abi::kErrInval;
         // Sticky world-writable directory protection (protected_regular / protected_fifos):
         // do not allow O_CREAT to open another user's existing non-directory file in 01002 dirs.
         if ((flags & abi::kOpenCreate) != 0u && at.has_dir && !tree.is_dir(at.node)) {

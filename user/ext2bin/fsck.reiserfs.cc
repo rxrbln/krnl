@@ -38,10 +38,8 @@ extern "C" int main(int argc, char** argv) {
                         "  -r, --rebuild-tree: force full S+ tree reconstruction from intact leaves\n");
         return usr::kFsckUsage;
     }
-    usr::BlockDev d;
-    if (!d.open_or_tell("fsck.reiserfs", dev_path, repair)) return usr::kFsckFailed;
-    int status = reiserfs::check_volume(d.io(), repair, static_cast<uint64_t>(time(nullptr)), rebuild);
-    if (!d.finish() && repair) status = usr::kFsckFailed;
-    if (status == usr::kFsckDamaged && !repair) printf("fsck.reiserfs -y repairs bitmaps and rebuilds damaged S+ trees\n");
-    return status;
+    return usr::run_fsck_dev("fsck.reiserfs", dev_path, repair,
+                             "fsck.reiserfs -y repairs bitmaps and rebuilds damaged S+ trees", [&](const usr::VolumeIo& io) {
+                                 return reiserfs::check_volume(io, repair, static_cast<uint64_t>(time(nullptr)), rebuild);
+                             });
 }

@@ -10,6 +10,7 @@
 #include "common/vec.h"
 #include "common/volume_io.h"
 #include "fs/reiserfs-srv/reiserfs.h"
+#include "fs/volume.h"
 
 namespace reiserfs {
 
@@ -87,8 +88,7 @@ inline const char* make_volume(const usr::VolumeIo& io, const MakeParams& p, Mak
         for (size_t i = 0; i < 16; ++i) uuid[i] = static_cast<uint8_t>((p.now >> ((i & 7u) * 8u)) ^ (i * 0x5Au + 0x33u));
         wr_le32(jmagic_bytes, static_cast<uint32_t>(p.now ^ 0x52454953u));
     }
-    uuid[6] = static_cast<uint8_t>((uuid[6] & 0x0Fu) | 0x40u);
-    uuid[8] = static_cast<uint8_t>((uuid[8] & 0x3Fu) | 0x80u);
+    volume::set_uuid_v4(uuid);
     uint32_t j_magic = rd_le32(jmagic_bytes);
     if (j_magic == 0u) j_magic = 0x52454953u;
 

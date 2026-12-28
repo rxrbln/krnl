@@ -3389,20 +3389,17 @@ struct Ext2Fs {
         uint8_t* r = ino_ptr(2);
         wr_le16(r + ext2::kInoMode, ext2::kSIfdir | 0755); wr_le32(r + ext2::kInoSize, 1024); wr_le16(r + ext2::kInoLinksCount, 3); wr_le32(r + ext2::kInoBlocks, 2); wr_le32(r + ext2::kInoBlock, 9);
         uint8_t* rdir = g_mem_disk + 9 * 1024;
-        wr_le32(rdir + 0, 2); wr_le16(rdir + 4, 12); rdir[6] = 1; rdir[7] = 2; rdir[8] = '.';
-        wr_le32(rdir + 12, 2); wr_le16(rdir + 16, 12); rdir[18] = 2; rdir[19] = 2; rdir[20] = '.'; rdir[21] = '.';
-        wr_le32(rdir + 24, 11); wr_le16(rdir + 28, 1000); rdir[30] = 3; rdir[31] = 2;
-        rdir[32] = 'e'; rdir[33] = 't'; rdir[34] = 'c';
+        uint32_t roff = ext2::write_dirent(rdir, 0, ext2::kRootIno, ext2::dirent_rec_len(1), ext2::kFtDir, ".");
+        roff = ext2::write_dirent(rdir, roff, ext2::kRootIno, ext2::dirent_rec_len(2), ext2::kFtDir, "..");
+        ext2::write_dirent(rdir, roff, 11, 1024u - roff, ext2::kFtDir, "etc");
 
         // Inode 11: /etc (dir, block 10)
         uint8_t* e = ino_ptr(11);
         wr_le16(e + ext2::kInoMode, ext2::kSIfdir | 0755); wr_le32(e + ext2::kInoSize, 1024); wr_le16(e + ext2::kInoLinksCount, 2); wr_le32(e + ext2::kInoBlocks, 2); wr_le32(e + ext2::kInoBlock, 10);
         uint8_t* edir = g_mem_disk + 10 * 1024;
-        wr_le32(edir + 0, 11); wr_le16(edir + 4, 12); edir[6] = 1; edir[7] = 2; edir[8] = '.';
-        wr_le32(edir + 12, 2); wr_le16(edir + 16, 12); edir[18] = 2; edir[19] = 2; edir[20] = '.'; edir[21] = '.';
-        wr_le32(edir + 24, 12); wr_le16(edir + 28, 1000); edir[30] = 9; edir[31] = 1;
-        static constexpr char kHn[] = "hello.txt";
-        for (size_t i = 0; i < 9; ++i) edir[32 + i] = static_cast<uint8_t>(kHn[i]);
+        uint32_t eoff = ext2::write_dirent(edir, 0, 11, ext2::dirent_rec_len(1), ext2::kFtDir, ".");
+        eoff = ext2::write_dirent(edir, eoff, ext2::kRootIno, ext2::dirent_rec_len(2), ext2::kFtDir, "..");
+        ext2::write_dirent(edir, eoff, 12, 1024u - eoff, ext2::kFtRegFile, "hello.txt");
 
         // Inode 12: /etc/hello.txt (file, block 11)
         static constexpr char kHello[] = "hello from real Linux ext2!";

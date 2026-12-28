@@ -5,7 +5,7 @@
 #include "reiserfs.h"
 
 #include "abi/ring.h"
-#include "common/blk_link.h"
+#include "common/blk_phys.h"
 #include "common/fs_space.h"
 #include "common/klog.h"
 #include "common/lru_cache.h"
@@ -19,110 +19,11 @@
 
 namespace {
 
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__) && !defined(__mips__)
-constexpr size_t kBlkShmSize = 262144u;
-#else
-constexpr size_t kBlkShmSize = 65536u;
-#endif
-
 constexpr size_t kMostCache = 8u << 20;
 constexpr uint64_t kCommitUs = 5000000ULL;
 
-char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
-    static usr::ClientShmWindow w{};
-    return w.map(ring, shm_id, off, len);
-}
-
-struct BlkCtx {
-    abi::IoRing* ring = nullptr;
-    int32_t      blk_fd = -1;
-    uint32_t     blk_shm_id = 0;
-    uint8_t*     blk_shm = nullptr;
-    usr::BlkLink link;
-};
-
-bool blk_read_phys(void* ctx, uint64_t phys_off, uint8_t* out, size_t len) {
-    auto* c = static_cast<BlkCtx*>(ctx);
-    if (!c || c->blk_fd < 0 || !c->blk_shm) return false;
-    size_t done = 0;
-    while (done < len) {
-        const uint64_t cur = phys_off + done;
-        const uint64_t sec_off = cur & ~511ULL;
-        const size_t in_sec = static_cast<size_t>(cur & 511ULL);
-        const size_t want = len - done;
-        size_t read_len = (in_sec + want + 511u) & ~static_cast<size_t>(511u);
-        if (read_len > kBlkShmSize) read_len = kBlkShmSize;
-
-        const usr::BlkBatchReq req{false, 0u, sec_off, static_cast<uint32_t>(read_len)};
-        if (!c->link.batch(c->blk_shm_id, c->blk_shm, &req, 1u)) return false;
-
-        size_t take = read_len - in_sec;
-        if (take > want) take = want;
-        __builtin_memcpy(out + done, c->blk_shm + in_sec, take);
-        done += take;
-    }
-    return true;
-}
-
-bool blk_write_phys(void* ctx, uint64_t phys_off, const uint8_t* src, size_t len) {
-    auto* c = static_cast<BlkCtx*>(ctx);
-    if (!c || c->blk_fd < 0 || !c->blk_shm) return false;
-    size_t done = 0;
-    while (done < len) {
-        const uint64_t cur = phys_off + done;
-        const uint64_t sec_off = cur & ~511ULL;
-        const size_t in_sec = static_cast<size_t>(cur & 511ULL);
-        const size_t want = len - done;
-        size_t io_len = (in_sec + want + 511u) & ~static_cast<size_t>(511u);
-        if (io_len > kBlkShmSize) io_len = kBlkShmSize;
-        size_t take = io_len - in_sec;
-        if (take > want) take = want;
-
-        if (in_sec != 0u || (in_sec + take) != io_len) {
-            const usr::BlkBatchReq rreq{false, 0u, sec_off, static_cast<uint32_t>(io_len)};
-            if (!c->link.batch(c->blk_shm_id, c->blk_shm, &rreq, 1u)) return false;
-        }
-        __builtin_memcpy(c->blk_shm + in_sec, src + done, take);
-        const usr::BlkBatchReq wreq{true, 0u, sec_off, static_cast<uint32_t>(io_len)};
-        if (!c->link.batch(c->blk_shm_id, c->blk_shm, &wreq, 1u)) return false;
-        done += take;
-    }
-    return true;
-}
-
-bool blk_sync(void* ctx) {
-    auto* c = static_cast<BlkCtx*>(ctx);
-    if (!c || c->blk_fd < 0) return false;
-    abi::Sqe sq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(c->blk_fd), 0, 0, 0, 302);
-    sq.flags = abi::kSqeFlagShm;
-    sq.aux[0] = c->blk_shm_id;
-    sq.aux[1] = abi::kBlkSyncDrive;
-    const int32_t r = c->link.flush(sq);
-    return r >= 0 || r == abi::kErrNotImpl;
-}
-
-uint64_t blk_now_sec(void* ctx) {
-    auto* c = static_cast<BlkCtx*>(ctx);
-    if (!c || !c->ring) return 0;
-    abi::ClockTime now{};
-    (void)usr::ring_call(*c->ring, usr::make_sqe(abi::OpCode::kClock, 0, reinterpret_cast<uintptr_t>(&now), sizeof(now), abi::kClockRealtime, 303));
-    return now.sec;
-}
-
-void blk_log(void* ctx, const char* msg) {
-    auto* c = static_cast<BlkCtx*>(ctx);
-    if (c && c->ring && msg) usr::KlogLine(*c->ring).s(msg);
-}
-
-void skip_mount(const char* mount_at, const char*& sub, size_t& len) {
-    const size_t mlen = usr::cstr_len(mount_at);
-    if (mlen > 0 && len >= mlen && __builtin_memcmp(sub, mount_at, mlen) == 0 &&
-        (len == mlen || sub[mlen] == '/')) {
-        sub += mlen;
-        len -= mlen;
-    }
-    while (len > 0 && sub[0] == '/') { ++sub; --len; }
-}
+using usr::map_client_shm;
+using usr::skip_mount;
 
 struct Tree {
     using Node = reiserfs::Inode;
@@ -390,32 +291,23 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     usr::init_heap(&ring);
     (void)usr::take_stop_requests(ring);
 
-    const int32_t shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, kBlkShmSize, 0, 100));
-    uint8_t* shm_buf = shm_id > 0
-        ? reinterpret_cast<uint8_t*>(usr::shm_map(ring, static_cast<uint32_t>(shm_id), kBlkShmSize))
-        : nullptr;
-
     const usr::MountArgs args(ring);
     const char* const at = args.at ? args.at : "/reiserfs";
     char dev_path[usr::kDevicePath]{};
     const int32_t dev = args.open(ring, &dev_path);
-    if (dev < 0 || !shm_buf) usr::exit(ring, 1);
+    if (dev < 0) usr::exit(ring, 1);
 
-    static BlkCtx blk{};
-    blk.ring = &ring;
-    blk.blk_fd = dev;
-    blk.blk_shm_id = static_cast<uint32_t>(shm_id);
-    blk.blk_shm = shm_buf;
-    if (!blk.link.init(ring, dev_path, args.open_flags(), dev)) usr::exit(ring, 1);
+    static usr::BlkPhysIo blk{};
+    if (!blk.init(ring, dev_path, args.open_flags(), dev)) usr::exit(ring, 1);
 
     static reiserfs::ReiserFs fs{};
     fs.io = reiserfs::BlockIo{
         &blk,
-        blk_read_phys,
-        args.rw ? blk_write_phys : nullptr,
-        blk_sync,
-        blk_now_sec,
-        blk_log,
+        usr::BlkPhysIo::read_cb,
+        args.rw ? usr::BlkPhysIo::write_cb : nullptr,
+        usr::BlkPhysIo::sync_cb,
+        usr::BlkPhysIo::now_cb,
+        usr::BlkPhysIo::log_cb,
     };
 
     const uint64_t ram = usr::query_system_ram_bytes(ring);

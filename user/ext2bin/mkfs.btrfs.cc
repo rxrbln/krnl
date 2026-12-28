@@ -87,11 +87,11 @@ extern "C" int main(int argc, char** argv) {
     if (!error) error = m->write();
     if (!d.finish() && !error) error = "cannot flush the drive";
     if (!error && !quiet) {
-        const uint8_t* const u = m->fs.fsid;
-        printf("%s: btrfs, %llu bytes, nodes of %u bytes, metadata %s, data %s\nUUID ", path, static_cast<unsigned long long>(m->fs.total_bytes), p.nodesize,
-               p.metadata_copies == 2 ? "dup" : "single", p.data_copies == 2 ? "dup" : "single");
-        for (int i = 0; i < 16; ++i) printf(i == 4 || i == 6 || i == 8 || i == 10 ? "-%02x" : "%02x", u[i]);
-        printf("\n");
+        char uuid_str[37];
+        volume::format_uuid(m->fs.fsid, uuid_str);
+        printf("%s: btrfs, %llu bytes, nodes of %u bytes, metadata %s, data %s\nUUID %s\n",
+               path, static_cast<unsigned long long>(m->fs.total_bytes), p.nodesize,
+               p.metadata_copies == 2 ? "dup" : "single", p.data_copies == 2 ? "dup" : "single", uuid_str);
     }
     if (error) fprintf(stderr, "mkfs.btrfs: %s: %s\n", path, error);
     usr::destroy(m);

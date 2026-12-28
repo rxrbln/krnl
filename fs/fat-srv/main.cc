@@ -23,10 +23,7 @@ using abi::rd_le32;
 using abi::wr_le16;
 using abi::wr_le32;
 
-char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
-    static usr::ClientShmWindow w{};
-    return w.map(ring, shm_id, off, len);
-}
+using usr::map_client_shm;
 
 bool same_name(const char* a, size_t alen, const char* b, size_t blen) { return upcase::same_name(a, alen, b, blen, upcase::upper); }
 
@@ -247,8 +244,8 @@ struct Fat32Fs : Geometry {
         blk_fd = fd;
         uint8_t bpb[512]{};
         if (!sec_read(0, bpb)) return false;
-        if (bpb[510] != 0x55u || bpb[511] != 0xAAu) return false;
-        if (!__builtin_memcmp(bpb + 3, "EXFAT   ", 8)) {
+        if (rd_le16(bpb + kBootSignature) != 0xAA55u) return false;
+        if (!__builtin_memcmp(bpb + exfat::kBsFsName, exfat::kFsName, exfat::kFsNameSize)) {
             if (!ex.mount(*this, bpb)) return false;
             root_clus = ex.root;
             // A damaged table leaves only names of ASCII to be made.
@@ -810,25 +807,11 @@ struct Fat32Fs : Geometry {
 };
 
 void read_rtc_fat_datetime(abi::IoRing& ring, uint16_t* out_date, uint16_t* out_time) {
-    *out_date = 0; *out_time = 0;
-    const int32_t fd = usr::p9_open(ring, "/dev/rtc", abi::kOpenRead);
-    if (fd < 0) return;
-    char buf[64]{};
-    const int32_t n = usr::p9_read(ring, fd, buf, sizeof(buf) - 1);
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 206));
-    if (n <= 0) return;
-    int32_t i = (n >= 6 && usr::starts_with(buf, static_cast<size_t>(n), "epoch=")) ? 6 : 0;
-    uint64_t secs = 0;
-    for (; i < n && buf[i] >= '0' && buf[i] <= '9'; ++i) {
-        secs = secs * 10ULL + static_cast<uint64_t>(buf[i] - '0');
-    }
-    encode_time(secs, out_date, out_time);
+    encode_time(usr::realtime_sec(ring), out_date, out_time);
 }
 
 uint32_t exfat_stamp(abi::IoRing& ring) {
-    uint16_t date, time;
-    read_rtc_fat_datetime(ring, &date, &time);
-    return ((date ? date : 0x21u) << 16) | time;
+    return exfat::encode_timestamp(usr::realtime_sec(ring), 0x21u);
 }
 
 struct OpenFid {
@@ -1120,6 +1103,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                     reply_status = missing;
                 } else if (exists) {
                     reply_status = abi::kErrExists;
+                } else if ((msg.file_offset & (abi::kOpenWrite | abi::kOpenTrunc)) != 0 &&
+                           (is_root || (loc.attr & kAttrDir) != 0)) {
+                    reply_status = abi::kErrInval;
                 } else if ((msg.file_offset & abi::kOpenWrite) != 0 &&
                            !is_root && (loc.attr & kAttrReadOnly) != 0) {
                     reply_status = abi::kErrPerm;

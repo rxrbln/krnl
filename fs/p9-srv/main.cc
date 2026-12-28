@@ -39,10 +39,7 @@ uintptr_t p9_dma_va() {
 #endif
 }
 
-char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
-    static usr::ClientShmWindow w{};
-    return w.map(ring, shm_id, off, len);
-}
+using usr::map_client_shm;
 
 constexpr uint16_t kVringDescFNext  = 1u;
 constexpr uint16_t kVringDescFWrite = 2u;

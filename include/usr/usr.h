@@ -33,6 +33,10 @@ size_t usable_size(const void* ptr);
 size_t str_len(const char* s);
 bool   str_eq(const char* a, const char* b);
 
+inline bool str_eq(const char* a, size_t alen, const char* b, size_t blen) {
+    return alen == blen && (alen == 0 || __builtin_memcmp(a, b, alen) == 0);
+}
+
 template <size_t N>
 inline bool str_eq(const char* s, size_t n, const char (&lit)[N]) {
     return n == N - 1 && __builtin_memcmp(s, lit, N - 1) == 0;

@@ -15,10 +15,7 @@ constexpr uint32_t kSamplesPerFrame = 588u;
 constexpr size_t   kAiffHeaderBytes = 54u;
 constexpr size_t   kMaxTracks       = 99u;
 
-char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
-    static usr::ClientShmWindow w{};
-    return w.map(ring, shm_id, off, len);
-}
+using usr::map_client_shm;
 
 void build_aiff_header(uint8_t hdr[kAiffHeaderBytes], uint32_t num_sample_frames) {
     const uint32_t pcm_bytes = num_sample_frames * 4u;

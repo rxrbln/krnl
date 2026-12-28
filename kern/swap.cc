@@ -419,16 +419,17 @@ bool probe_next() {
     }
     const auto* b = reinterpret_cast<const uint8_t*>(g_swap.probe_buf.data());
     if (g_swap.reattaching) {
-        const bool same = volume::has_swap_header(b) && __builtin_memcmp(b + 1028, g_swap.identity, 4) == 0 &&
-                          __builtin_memcmp(b + 1036, g_swap.identity + 4, 16) == 0;
+        const bool same = volume::has_swap_header(b) &&
+                          __builtin_memcmp(b + volume::kSwapLastPageOff, g_swap.identity, 4) == 0 &&
+                          __builtin_memcmp(b + volume::kSwapUuidOff, g_swap.identity + 4, 16) == 0;
         probe_finish(same ? abi::kErrOk : abi::kErrExists);
         return true;
     }
     const char* there = volume::swap_refusal(b);
     g_swap.has_identity = !there && volume::has_swap_header(b) && g_swap.backed_block; // swapfiles end with their server
     if (g_swap.has_identity) {
-        __builtin_memcpy(g_swap.identity, b + 1028, 4);
-        __builtin_memcpy(g_swap.identity + 4, b + 1036, 16);
+        __builtin_memcpy(g_swap.identity, b + volume::kSwapLastPageOff, 4);
+        __builtin_memcpy(g_swap.identity + 4, b + volume::kSwapUuidOff, 16);
     }
     if (there) {
         klog_fmt_unlocked_kern("[kern] swap: %s has %s and no swap header, not swapping on it\n",

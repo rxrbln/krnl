@@ -19,4 +19,24 @@ template <class T> bool parse_num(const char* s, typename SameType<T>::Type lo, 
     return true;
 }
 
+// A non-zero number, with optional K, M, G or T suffix scaling to bytes.
+inline bool parse_size(const char* s, uint64_t* out, bool* is_bytes = nullptr) {
+    char* end = nullptr;
+    const unsigned long long v = strtoull(s, &end, 0);
+    if (end == s || v == 0) return false;
+    if (is_bytes) *is_bytes = (*end != '\0');
+    unsigned shift = 0;
+    switch (*end) {
+    case '\0': break;
+    case 'k': case 'K': shift = 10; break;
+    case 'm': case 'M': shift = 20; break;
+    case 'g': case 'G': shift = 30; break;
+    case 't': case 'T': shift = 40; break;
+    default: return false;
+    }
+    if ((*end && end[1]) || v > (~0ull >> shift)) return false;
+    *out = v << shift;
+    return true;
+}
+
 } // namespace usr

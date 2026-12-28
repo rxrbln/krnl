@@ -6,6 +6,8 @@
 
 #include <stdint.h>
 
+#include "abi/endian.h"
+
 // Byte offsets into little-endian on-disk structures, accessed with abi::rd_le*/wr_le* so the
 // layout is independent of host endianness and alignment.
 namespace ext2 {
@@ -306,6 +308,24 @@ constexpr bool group_has_super(uint32_t group, bool sparse_super) {
         if (g == 1u) return true;
     }
     return false;
+}
+
+// Encode one directory entry at `dst + off` and return `off + rec_len`.
+inline uint32_t write_dirent(uint8_t* dst, uint32_t off, uint32_t ino, uint32_t rec_len,
+                             uint8_t file_type, const char* name, uint8_t name_len) {
+    abi::wr_le32(dst + off + kDeInode, ino);
+    abi::wr_le16(dst + off + kDeRecLen, static_cast<uint16_t>(rec_len));
+    dst[off + kDeNameLen] = name_len;
+    dst[off + kDeFileType] = file_type;
+    for (uint8_t i = 0; i < name_len; ++i) dst[off + kDeName + i] = static_cast<uint8_t>(name[i]);
+    return off + rec_len;
+}
+
+inline uint32_t write_dirent(uint8_t* dst, uint32_t off, uint32_t ino, uint32_t rec_len,
+                             uint8_t file_type, const char* name) {
+    uint8_t n = 0;
+    while (name[n] && n < 255u) ++n;
+    return write_dirent(dst, off, ino, rec_len, file_type, name, n);
 }
 
 } // namespace ext2

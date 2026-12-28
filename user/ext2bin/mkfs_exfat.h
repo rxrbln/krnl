@@ -5,16 +5,9 @@
 #pragma once
 
 #include "common/volume_io.h"
-#include "exfat_upcase.h"
 #include "fs/exfat.h"
 
 namespace exfat {
-
-// The checksum sector of a boot region, whose other sectors are in "region"
-inline void seal_boot_region(uint8_t* region, uint32_t sector) {
-    const uint32_t sum = boot_sum(0, region, size_t{kBootSumSector} * sector, 0);
-    for (uint32_t i = 0; i < sector; i += 4) wr_le32(region + size_t{kBootSumSector} * sector + i, sum);
-}
 
 struct MakeParams {
     uint64_t bytes = 0;

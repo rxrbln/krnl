@@ -6,6 +6,7 @@
 
 #include "common/volume_io.h"
 #include "fs/btrfs-srv/btrfs.h"
+#include "fs/volume.h"
 
 namespace btrfs {
 
@@ -70,11 +71,8 @@ struct Maker {
 
     // The top level as the subvolume to mount
     bool add_default() {
-        uint8_t raw[kDirItemHeaderSize + 7u]{};
-        write_key(raw, BtrfsKey{kFsTreeObjectId, kKeyRootItem, ~0ULL});
-        wr_le16(raw + kDirNameLen, 7u);
-        raw[kDirType] = kFtDir;
-        __builtin_memcpy(raw + kDirItemHeaderSize, "default", 7);
+        uint8_t raw[kDirItemHeaderSize + 7u];
+        encode_default_subvol_dir_item(raw, kFsTreeObjectId);
         return add_root_dir(fs.root_tree, kRootDirObjectId) &&
                fs.change_item(fs.root_tree, BtrfsKey{kRootDirObjectId, kKeyDirItem, btrfs_name_hash("default", 7)}, raw, sizeof(raw));
     }
@@ -83,7 +81,7 @@ struct Maker {
         uint8_t* const sb = fs.sb_raw;
         uint8_t* const dev = sb + kSuperDevItem;
         if (!p.random(io.ctx, fs.fsid, 16) || !p.random(io.ctx, fs.chunk_tree_uuid, 16) || !p.random(io.ctx, dev + kDevItemUuid, 16)) return false;
-        set_version(fs.fsid), set_version(fs.chunk_tree_uuid), set_version(dev + kDevItemUuid);
+        volume::set_uuid_v4(fs.fsid), volume::set_uuid_v4(fs.chunk_tree_uuid), volume::set_uuid_v4(dev + kDevItemUuid);
         fs.incompat_flags = kIncompatMixedBackref | kIncompatExtendedIref | kIncompatSkinnyMetadata | kIncompatNoHoles | (p.nodesize > 4096u ? kIncompatBigMetadata : 0u);
         fs.compat_ro_flags = (p.free_space_tree ? kCompatRoFreeSpaceTree | kCompatRoFreeSpaceValid : 0u) | (p.block_group_tree ? kCompatRoBlockGroupTree : 0u);
         __builtin_memcpy(sb + kSuperFsid, fs.fsid, 16);
@@ -110,11 +108,6 @@ struct Maker {
         return true;
     }
 
-    static void set_version(uint8_t* uuid) { // random ones
-        uuid[6] = static_cast<uint8_t>((uuid[6] & 0x0Fu) | 0x40u);
-        uuid[8] = static_cast<uint8_t>((uuid[8] & 0x3Fu) | 0x80u);
-    }
-
     const char* write() {
         constexpr const char* kNoMemory = "not enough memory";
         constexpr const char* kError = "write error";
@@ -130,7 +123,7 @@ struct Maker {
         fs.read_only = false;
         uint8_t uuid[kUuidSize];
         if (!init_super() || !p.random(io.ctx, uuid, sizeof(uuid))) return "no random numbers";
-        set_version(uuid);
+        volume::set_uuid_v4(uuid);
         if (!fs.init_cache() || !fs.level_buf.resize(kMaxTreeLevel * p.nodesize) || !fs.path_buf.resize(kMaxTreeLevel * p.nodesize) || !fs.node_buf.resize(p.nodesize)) return kNoMemory;
         if (!io.zero(0, kChunkUnit)) return kError; // with the marks of other file systems
 

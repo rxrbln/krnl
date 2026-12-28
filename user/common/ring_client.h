@@ -556,6 +556,21 @@ inline uint64_t clock_us(abi::IoRing& ring) {
     return us;
 }
 
+inline uint64_t realtime_sec(abi::IoRing& ring) {
+    abi::ClockTime now{};
+    (void)ring_call(ring, make_sqe(abi::OpCode::kClock, 0, reinterpret_cast<uintptr_t>(&now), sizeof(now), abi::kClockRealtime, 0));
+    return now.sec;
+}
+
+// Resolve the mountpoint serving `path` via kStatMount.
+inline int32_t find_mount(abi::IoRing& ring, const char* path, char (&mount)[abi::kPathMax]) {
+    auto sq = make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
+                       static_cast<uint32_t>(cstr_len(path)), abi::kStatMount, 1);
+    sq.aux[0] = reinterpret_cast<uintptr_t>(mount);
+    sq.aux[1] = sizeof(mount);
+    return call_service(ring, sq);
+}
+
 } // namespace usr
 
 #include "shm_map.h"

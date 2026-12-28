@@ -49,8 +49,7 @@ struct LogReplay {
     }
 
     static uint8_t type_of(uint32_t mode) {
-        constexpr uint8_t kTypes[16] = {0, 5, 3, 0, 2, 0, 4, 0, 1, 0, 7, 0, 6, 0, 0, 0};
-        return kTypes[mode >> 12 & 15u];
+        return mode_to_ft(mode);
     }
 
     bool unlink(uint64_t dir, uint64_t ino, const char* name, size_t len, uint64_t index) {

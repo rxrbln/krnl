@@ -10,9 +10,6 @@
 #include "common/ring_client.h"
 #include "fs/volume.h"
 #include "common/volume_io.h"
-#include "fs/btrfs.h"
-#include "fs/exfat.h"
-#include "fs/ext2.h"
 #include "libc/stdio.h"
 
 namespace usr {
@@ -24,26 +21,6 @@ inline bool read_entropy(void* out, size_t len) {
     for (ssize_t r; got < len && (r = ::read(fd, static_cast<uint8_t*>(out) + got, len - got)) > 0;) got += static_cast<size_t>(r);
     ::close(fd);
     return got == len;
-}
-
-// A number, with K, M, G or T a size in bytes
-inline bool parse_size(const char* s, uint64_t* out, bool* is_bytes) {
-    char* end = nullptr;
-    const unsigned long long v = strtoull(s, &end, 0);
-    if (end == s || v == 0) return false;
-    *is_bytes = *end != '\0';
-    unsigned shift = 0;
-    switch (*end) {
-    case '\0': break;
-    case 'k': case 'K': shift = 10; break;
-    case 'm': case 'M': shift = 20; break;
-    case 'g': case 'G': shift = 30; break;
-    case 't': case 'T': shift = 40; break;
-    default: return false;
-    }
-    if ((*end && end[1]) || v > (~0ull >> shift)) return false;
-    *out = v << shift;
-    return true;
 }
 
 struct BlockDev {
@@ -142,5 +119,16 @@ struct BlockDev {
         return !there;
     }
 };
+
+// Shared open -> check/repair -> finish -> damaged-hint driver for fsck.* utilities.
+template <class Fn>
+inline int run_fsck_dev(const char* program, const char* path, bool repair, const char* damaged_hint, Fn&& fn) {
+    BlockDev d;
+    if (!d.open_or_tell(program, path, repair)) return kFsckFailed;
+    int status = fn(d.io());
+    if (!d.finish() && repair) status = kFsckFailed;
+    if (status == kFsckDamaged && !repair && damaged_hint) printf("%s\n", damaged_hint);
+    return status;
+}
 
 } // namespace usr

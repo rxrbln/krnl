@@ -2,7 +2,9 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/endian.h"
 #include "abi/ring.h"
+#include "common/parse_num.h"
 #include "common/ring_client.h"
 #include "fs/volume.h"
 #include "libc/errno.h"
@@ -30,17 +32,6 @@ int show_swaps() {
     return 0;
 }
 
-uint64_t parse_size(const char* s) {
-    char* end = nullptr;
-    unsigned long long v = strtoull(s, &end, 10);
-    if (!end || end == s) return 0;
-    if (*end == 'k' || *end == 'K') v <<= 10;
-    else if (*end == 'm' || *end == 'M') v <<= 20;
-    else if (*end == 'g' || *end == 'G') v <<= 30;
-    else if (*end != '\0') return 0;
-    return static_cast<uint64_t>(v);
-}
-
 } // namespace
 
 extern "C" int main(int argc, char** argv) {
@@ -60,7 +51,7 @@ extern "C" int main(int argc, char** argv) {
     }
     const char* path = argv[1];
     uint64_t bytes = 0;
-    if (argc >= 3 && (bytes = parse_size(argv[2])) < 8192u) {
+    if (argc >= 3 && (!usr::parse_size(argv[2], &bytes) || bytes < 8192u)) {
         fprintf(stderr, "swapon: invalid size '%s'\n", argv[2]);
         return 1;
     }
@@ -80,9 +71,8 @@ extern "C" int main(int argc, char** argv) {
     if (bytes == 0) { // the size of the swap header, else of the file or device
         struct stat st{};
         if (fstat(fd, &st) == 0 && st.st_size > 0) bytes = static_cast<uint64_t>(st.st_size);
-        uint32_t version = 0, last_page = 0;
-        memcpy(&version, head + 1024, sizeof(version));
-        memcpy(&last_page, head + 1028, sizeof(last_page));
+        const uint32_t version = abi::rd_le32(head + volume::kSwapVersionOff);
+        const uint32_t last_page = abi::rd_le32(head + volume::kSwapLastPageOff);
         if (volume::has_swap_header(head) && version == 1u && last_page >= 1u) {
             const uint64_t hdr_bytes = (static_cast<uint64_t>(last_page) + 1u) * 4096u;
             if (bytes == 0 || hdr_bytes < bytes) bytes = hdr_bytes;

@@ -38,17 +38,10 @@ constexpr uint16_t kInodeExtDir       = 8u;
 constexpr uint16_t kInodeExtFile      = 9u;
 constexpr uint16_t kInodeExtSymlink   = 10u;
 
-char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
-    static usr::ClientShmWindow w{};
-    return w.map(ring, shm_id, off, len);
-}
+using usr::map_client_shm;
 
 bool name_eq(const char* a, size_t alen, const char* b, size_t blen) {
-    if (alen != blen) return false;
-    for (size_t i = 0; i < alen; ++i) {
-        if (a[i] != b[i]) return false;
-    }
-    return true;
+    return usr::str_eq(a, alen, b, blen);
 }
 
 bool name_eq_cstr(const char* a, size_t alen, const char* b) {

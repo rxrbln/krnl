@@ -6,9 +6,7 @@
 
 #include "common/sort.h"
 #include "common/volume_io.h"
-#include "exfat_upcase.h"
 #include "fs/exfat.h"
-#include "mkfs_exfat.h"
 
 namespace exfat {
 
@@ -199,9 +197,7 @@ struct Checker {
     }
 
     static uint16_t sum_of(const uint8_t* set) {
-        uint16_t sum = 0;
-        for (uint32_t i = 0; i <= set[kFileSecondaries]; ++i) sum = entry_sum(sum, set + i * kEntrySize, i == 0);
-        return sum;
+        return entry_set_sum(set);
     }
 
     // For messages
@@ -752,9 +748,7 @@ struct Checker {
     // A boot region with a right checksum
     bool read_region(uint64_t at, uint32_t sector, usr::Vec<uint8_t>& out, Geometry& geometry) const {
         if (!out.resize(size_t{kBootSectors} * sector) || !io.get(at, out.data(), out.size()) || !geometry.parse(out.data()) || 1u << geometry.sector_bits != sector) return false;
-        const uint32_t sum = boot_sum(0, out.data(), size_t{kBootSumSector} * sector, 0);
-        for (uint32_t i = 0; i < sector; i += 4) if (rd_le32(&out[size_t{kBootSumSector} * sector + i]) != sum) return false;
-        return true;
+        return verify_boot_region(out.data(), sector);
     }
 
     int run() {

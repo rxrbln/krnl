@@ -164,8 +164,7 @@ inline bool make_label(const char* text, uint8_t out[kNameSize]) {
     bool ok = true;
     utf8::decode(text, __builtin_strlen(text), [&](uint32_t c) {
         const uint8_t b = cp437::encode(upcase::upper(c));
-        ok = ok && n < kNameSize && b >= ' ' && b != 0x7Fu;
-        for (const char* bad = "\"*+,./:;<=>?[\\]|"; *bad; ++bad) ok = ok && b != static_cast<uint8_t>(*bad);
+        ok = ok && n < kNameSize && b >= ' ' && b != 0x7Fu && !is_bad_name_char(b);
         if (ok) out[n++] = b;
     });
     return ok && n > 0 && out[0] != ' ';

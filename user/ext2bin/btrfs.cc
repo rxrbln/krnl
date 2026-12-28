@@ -55,10 +55,7 @@ struct Place {
 
         abi::IoRing ring;
         usr::ring_init(ring);
-        auto sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path), static_cast<uint32_t>(strlen(path)), abi::kStatMount, 1);
-        sq.aux[0] = reinterpret_cast<uintptr_t>(mount);
-        sq.aux[1] = sizeof(mount);
-        if (usr::call_service(ring, sq) < 0) return false;
+        if (usr::find_mount(ring, path, mount) < 0) return false;
         const size_t at = strlen(path), rest = len - leaf;
         if (rest == 0) return true;
         const bool slash = at > 0 && path[at - 1] != '/';

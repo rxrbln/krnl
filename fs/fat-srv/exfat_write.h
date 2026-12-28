@@ -339,11 +339,9 @@ struct WritableVolume : Volume {
                 data[0][kFileWriteTenMs] = 0;
                 data[0][kFileWriteZone] = 0;
             }
-            uint16_t sum = 0;
+            const uint16_t sum = entry_set_sum(data[0]);
             Cursor pos{f.entry_sec, f.entry_off, f.parent_contiguous};
-            for (unsigned i = 0; i <= data[0][kFileSecondaries]; ++i) {
-                sum = entry_sum(sum, data[i], i == 0);
-                if (!i) continue;
+            for (unsigned i = 1; i <= data[0][kFileSecondaries]; ++i) {
                 if (!pos.step(disk, v)) return false;
                 auto* p = disk.sec_get(pos.sec);
                 if (!p) return false;

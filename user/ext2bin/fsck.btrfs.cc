@@ -21,10 +21,8 @@ extern "C" int main(int argc, char** argv) {
                         "  -d: also compare the data of files with its checksums\n");
         return usr::kFsckUsage;
     }
-    usr::BlockDev d;
-    if (!d.open_or_tell("fsck.btrfs", argv[optind], repair)) return usr::kFsckFailed;
-    int status = btrfs::check_volume(d.io(), repair, data, static_cast<uint64_t>(time(nullptr)));
-    if (!d.finish() && repair) status = usr::kFsckFailed;
-    if (status == usr::kFsckDamaged && !repair) printf("fsck.btrfs -y repairs what follows from the other contents\n");
-    return status;
+    return usr::run_fsck_dev("fsck.btrfs", argv[optind], repair,
+                             "fsck.btrfs -y repairs what follows from the other contents", [&](const usr::VolumeIo& io) {
+                                 return btrfs::check_volume(io, repair, data, static_cast<uint64_t>(time(nullptr)));
+                             });
 }

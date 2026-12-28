@@ -647,16 +647,7 @@ struct Checker {
     static uint64_t hash_of(const uint8_t* name, size_t len) { return usr::xxh64(name, len); }
 
     static uint8_t type_of(uint32_t mode) {
-        switch (mode & 0170000u) {
-        case 0100000u: return kFtRegFile;
-        case 0040000u: return kFtDir;
-        case 0020000u: return 3u; // character device, block device, FIFO, socket
-        case 0060000u: return 4u;
-        case 0010000u: return 5u;
-        case 0140000u: return 6u;
-        case 0120000u: return kFtSymlink;
-        }
-        return 0;
+        return mode_to_ft(mode);
     }
 
     static Inode* find_inode(usr::Vec<Inode>& inodes, uint64_t ino) {

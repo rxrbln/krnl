@@ -9,6 +9,7 @@
 #include "fs/btrfs.h"
 #include "fs/ext2.h"
 #include "fs/reiserfs.h"
+#include "fs/volume.h"
 
 namespace usr {
 
@@ -45,14 +46,9 @@ inline bool served(const char* mounts, const char* at) {
 
 inline bool uuid_matches(const uint8_t* raw_uuid, const char* want) {
     const size_t n = cstr_len(want);
-    char text[36];
-    size_t at = 0;
-    for (uint32_t i = 0; i < 16u; ++i) {
-        if (i == 4u || i == 6u || i == 8u || i == 10u) text[at++] = '-';
-        const uint8_t b = raw_uuid[i];
-        text[at++] = "0123456789abcdef"[b >> 4], text[at++] = "0123456789abcdef"[b & 15u];
-    }
-    return n == sizeof(text) && same(text, want, n, true);
+    char text[37];
+    ::volume::format_uuid(raw_uuid, text);
+    return n == 36u && same(text, want, 36u, true);
 }
 
 inline bool label_matches(const uint8_t* raw_label, size_t max_len, const char* want) {

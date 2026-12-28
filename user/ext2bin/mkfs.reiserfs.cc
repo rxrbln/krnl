@@ -70,9 +70,9 @@ extern "C" int main(int argc, char** argv) {
                path, p.version == reiserfs::kVersion1 ? 5u : 6u,
                res.block_count, p.blocksize, res.free_blocks, res.journal_size);
         if (p.version == reiserfs::kVersion2) {
-            printf("UUID ");
-            for (int i = 0; i < 16; ++i) printf(i == 4 || i == 6 || i == 8 || i == 10 ? "-%02x" : "%02x", res.uuid[i]);
-            printf("\n");
+            char uuid_str[37];
+            volume::format_uuid(res.uuid, uuid_str);
+            printf("UUID %s\n", uuid_str);
         }
     }
     if (err) fprintf(stderr, "mkfs.reiserfs: %s: %s\n", path, err);

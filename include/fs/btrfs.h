@@ -146,8 +146,20 @@ constexpr uint32_t kMostCompressed       = 128u << 10; // bytes of a file in one
 
 constexpr uint8_t  kFtRegFile            = 1u;
 constexpr uint8_t  kFtDir                = 2u;
+constexpr uint8_t  kFtChrdev             = 3u;
+constexpr uint8_t  kFtBlkdev             = 4u;
+constexpr uint8_t  kFtFifo               = 5u;
+constexpr uint8_t  kFtSock               = 6u;
 constexpr uint8_t  kFtSymlink            = 7u;
 constexpr uint8_t  kFtXattr              = 8u;
+
+inline uint8_t mode_to_ft(uint32_t mode) {
+    constexpr uint8_t kTypes[16] = {
+        0u, kFtFifo, kFtChrdev, 0u, kFtDir, 0u, kFtBlkdev, 0u,
+        kFtRegFile, 0u, kFtSymlink, 0u, kFtSock, 0u, 0u, 0u,
+    };
+    return kTypes[(mode >> 12) & 15u];
+}
 
 constexpr size_t   kSuperDevItem         = 0xC9u;
 constexpr size_t   kDevItemSize          = 98u;
@@ -307,6 +319,14 @@ inline void write_key(uint8_t* p, const BtrfsKey& k) {
     wr_le64(p, k.objectid);
     p[8] = k.type;
     wr_le64(p + 9, k.offset);
+}
+
+inline void encode_default_subvol_dir_item(uint8_t raw[kDirItemHeaderSize + 7u], uint64_t subvol_id) {
+    __builtin_memset(raw, 0, kDirItemHeaderSize + 7u);
+    write_key(raw, BtrfsKey{subvol_id, kKeyRootItem, ~0ULL});
+    wr_le16(raw + kDirNameLen, 7u);
+    raw[kDirType] = kFtDir;
+    __builtin_memcpy(raw + kDirItemHeaderSize, "default", 7u);
 }
 
 } // namespace btrfs

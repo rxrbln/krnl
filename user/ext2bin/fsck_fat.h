@@ -96,20 +96,14 @@ struct Checker {
         if (n[0] == ' ') return false;
         for (size_t i = 0; i < kNameSize; ++i) {
             const uint8_t c = n[i];
-            if ((c < ' ' && !(i == 0 && c == 0x05u)) || c == 0x7Fu || (c >= 'a' && c <= 'z')) return false;
-            for (const char* bad = "\"*+,./:;<=>?[\\]|"; *bad; ++bad) {
-                if (c == static_cast<uint8_t>(*bad)) return false;
-            }
+            if ((c < ' ' && !(i == 0 && c == 0x05u)) || c == 0x7Fu || (c >= 'a' && c <= 'z') || is_bad_name_char(c)) return false;
         }
         return true;
     }
 
     static bool is_valid_label(const uint8_t* n) { // lower case is unusual, but in use
         for (size_t i = 0; i < kNameSize; ++i) {
-            if (n[i] < ' ' || n[i] == 0x7Fu) return false;
-            for (const char* bad = "\"*+,./:;<=>?[\\]|"; *bad; ++bad) {
-                if (n[i] == static_cast<uint8_t>(*bad)) return false;
-            }
+            if (n[i] < ' ' || n[i] == 0x7Fu || is_bad_name_char(n[i])) return false;
         }
         return n[0] != ' ';
     }

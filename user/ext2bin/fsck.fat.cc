@@ -20,12 +20,6 @@ extern "C" int main(int argc, char** argv) {
                         "  -f: a repair keeps lost clusters as files FSCKnnnn.REC\n");
         return usr::kFsckUsage;
     }
-    usr::BlockDev d;
-    if (!d.open_or_tell("fsck.fat", argv[optind], repair)) return usr::kFsckFailed;
-    const usr::VolumeIo io = d.io();
-    fat::Checker c{io, repair, save};
-    int status = c.run();
-    if (!d.finish() && repair) status = usr::kFsckFailed;
-    if (status == usr::kFsckDamaged && !repair) printf("use fsck.fat -y to repair it\n");
-    return status;
+    return usr::run_fsck_dev("fsck.fat", argv[optind], repair, "use fsck.fat -y to repair it",
+                             [&](const usr::VolumeIo& io) { return fat::Checker{io, repair, save}.run(); });
 }

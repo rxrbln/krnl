@@ -2719,7 +2719,7 @@ VOLUME_TOOLS := $(patsubst %,$(USER_DIR)/ext2_%.elf,mkfs.ext2 mkfs.fat mkfs.exfa
 $(VOLUME_TOOLS): user/common/block_dev.h user/common/blk_link.h user/common/klog.h user/common/volume_io.h user/common/disk_size.h user/common/parse_num.h user/common/vec.h user/common/sort.h include/fs/btrfs.h include/fs/exfat.h include/fs/upcase.h include/fs/ext2.h include/fs/reiserfs.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/ext2_mkfs.ext2.elf: user/ext2bin/mkfs_ext2.h
 $(USER_DIR)/ext2_mkfs.fat.elf $(USER_DIR)/ext2_fsck.fat.elf: user/ext2bin/mkfs_fat.h user/ext2bin/fsck_fat.h include/fs/fat.h
-$(USER_DIR)/ext2_mkfs.exfat.elf $(USER_DIR)/ext2_fsck.exfat.elf: user/ext2bin/mkfs_exfat.h user/ext2bin/fsck_exfat.h user/ext2bin/exfat_upcase.h include/fs/fat.h
+$(USER_DIR)/ext2_mkfs.exfat.elf $(USER_DIR)/ext2_fsck.exfat.elf: user/ext2bin/mkfs_exfat.h user/ext2bin/fsck_exfat.h include/fs/fat.h
 $(USER_DIR)/ext2_mkfs.btrfs.elf $(USER_DIR)/ext2_fsck.btrfs.elf: user/ext2bin/mkfs_btrfs.h user/ext2bin/fsck_btrfs.h $(wildcard fs/btrfs-srv/*.h) include/crypto/sha256.h include/crypto/blake2.h include/crypto/block_hash.h user/common/crc32c.h user/common/compress.h user/common/decompress.h user/common/lru_cache.h user/common/mem.h
 $(USER_DIR)/ext2_mkfs.btrfs.elf $(USER_DIR)/ext2_fsck.btrfs.elf: private USER_CXXFLAGS += -I.
 $(USER_DIR)/ext2_mkfs.reiserfs.elf $(USER_DIR)/ext2_fsck.reiserfs.elf: user/ext2bin/mkfs_reiserfs.h user/ext2bin/fsck_reiserfs.h fs/reiserfs-srv/reiserfs.h include/fs/reiserfs.h user/common/crc32c.h user/common/lru_cache.h user/common/mem.h

@@ -8,7 +8,10 @@
 #include <stdint.h>
 
 #include "abi/endian.h"
+#include "common/vec.h"
+#include "common/volume_io.h"
 #include "fs/ext2.h"
+#include "fs/volume.h"
 
 namespace mkext2 {
 
@@ -31,14 +34,6 @@ struct Params {
     const char* label = nullptr;
     uint8_t uuid[ext2::kUuidLen] = {};
     uint32_t now = 0;
-};
-
-struct Io {
-    void* ctx = nullptr;
-    bool (*write)(void* ctx, uint64_t off, const void* buf, uint32_t len) = nullptr;
-    void* (*alloc)(size_t bytes) = nullptr;
-    void (*release)(void* p) = nullptr;
-    uint32_t max_xfer = 65536; // largest single write request
 };
 
 struct Layout {
@@ -184,27 +179,15 @@ inline Err plan(const Params& p, Layout& l) {
 
 class Formatter {
 public:
-    Formatter(const Params& p, const Layout& l, const Io& io) : p_(p), l_(l), io_(io) {}
-
-    ~Formatter() {
-        if (gdt_) io_.release(gdt_);
-        if (blk_) io_.release(blk_);
-        if (zero_) io_.release(zero_);
-    }
+    Formatter(const Params& p, const Layout& l, const usr::VolumeIo& io) : p_(p), l_(l), io_(io) {}
 
     Err run() {
         const uint32_t bs = l_.block_size;
-        xfer_ = io_.max_xfer >= bs ? io_.max_xfer / bs * bs : bs;
-        const uint64_t itable_bytes = static_cast<uint64_t>(l_.itable_blocks) * bs;
-        zero_len_ = itable_bytes < xfer_ ? static_cast<uint32_t>(itable_bytes) : xfer_;
-        gdt_ = static_cast<uint8_t*>(io_.alloc(static_cast<size_t>(l_.gdt_blocks) * bs));
-        blk_ = static_cast<uint8_t*>(io_.alloc(bs > ext2::kSuperOffset + ext2::kSuperSize ? bs : 2u * ext2::kSuperSize));
-        zero_ = static_cast<uint8_t*>(io_.alloc(zero_len_));
-        if (!gdt_ || !blk_ || !zero_) return Err::kNoMem;
-        __builtin_memset(gdt_, 0, static_cast<size_t>(l_.gdt_blocks) * bs);
-        __builtin_memset(zero_, 0, zero_len_);
+        const size_t blk_sz = bs > ext2::kSuperOffset + ext2::kSuperSize ? bs : 2u * ext2::kSuperSize;
+        if (!gdt_.resize(static_cast<size_t>(l_.gdt_blocks) * bs) || !blk_.resize(blk_sz)) return Err::kNoMem;
+        __builtin_memset(gdt_.data(), 0, gdt_.size());
         // Invalidate an old primary superblock first; the new one is written last.
-        if (!put(ext2::kSuperOffset, zero_, ext2::kSuperSize)) return Err::kIo;
+        if (!io_.zero(ext2::kSuperOffset, ext2::kSuperSize)) return Err::kIo;
 
         const uint32_t g0_data = group_first_block(l_, 0) + group_overhead(l_, 0);
         root_blk_ = g0_data;
@@ -220,7 +203,7 @@ public:
             }
             const uint32_t fb = group_blocks(l_, g) - used;
             const uint32_t fi = l_.inodes_per_group - used_inodes;
-            uint8_t* d = gdt_ + static_cast<size_t>(g) * ext2::kDescSize;
+            uint8_t* d = gdt_.data() + static_cast<size_t>(g) * ext2::kDescSize;
             wr_le32(d + ext2::kGdBlockBitmap, bb);
             wr_le32(d + ext2::kGdInodeBitmap, bb + 1u);
             wr_le32(d + ext2::kGdInodeTable, bb + 2u);
@@ -251,33 +234,22 @@ private:
         return group_first_block(l_, g) + sb;
     }
 
-    bool put(uint64_t off, const uint8_t* buf, uint64_t len) {
-        while (len > 0) {
-            const uint32_t n = len < xfer_ ? static_cast<uint32_t>(len) : xfer_;
-            if (!io_.write(io_.ctx, off, buf, n)) return false;
-            off += n;
-            buf += n;
-            len -= n;
-        }
-        return true;
-    }
-
-    bool write_blocks(uint32_t blk, const uint8_t* buf, uint64_t len) {
-        return put(static_cast<uint64_t>(blk) * l_.block_size, buf, len);
+    bool write_blocks(uint32_t blk, const uint8_t* buf, size_t len) {
+        return io_.put(static_cast<uint64_t>(blk) * l_.block_size, buf, len);
     }
 
     void set_bits(uint32_t lo, uint32_t hi) {
         while (lo < hi && (lo & 7u)) { blk_[lo >> 3] = static_cast<uint8_t>(blk_[lo >> 3] | (1u << (lo & 7u))); ++lo; }
         while (hi > lo && (hi & 7u)) { --hi; blk_[hi >> 3] = static_cast<uint8_t>(blk_[hi >> 3] | (1u << (hi & 7u))); }
-        if (lo < hi) __builtin_memset(blk_ + (lo >> 3), 0xFF, (hi - lo) >> 3);
+        if (lo < hi) __builtin_memset(blk_.data() + (lo >> 3), 0xFF, (hi - lo) >> 3);
     }
 
     // Marks bits [0, used) and the padding [valid, 8 * block_size) in use.
     bool write_bitmap(uint32_t blk, uint32_t used, uint32_t valid) {
-        __builtin_memset(blk_, 0, l_.block_size);
+        __builtin_memset(blk_.data(), 0, l_.block_size);
         set_bits(0, used);
         set_bits(valid, l_.block_size * 8u);
-        return write_blocks(blk, blk_, l_.block_size);
+        return write_blocks(blk, blk_.data(), l_.block_size);
     }
 
     bool write_inode_table(uint32_t g, uint32_t first) {
@@ -287,22 +259,15 @@ private:
             // The reserved inodes, root and lost+found fit in the first table blocks.
             const uint32_t head = static_cast<uint32_t>(div_up(static_cast<uint64_t>(kLostFoundIno) * l_.inode_size,
                                                                l_.block_size)) * l_.block_size;
-            uint8_t* buf = static_cast<uint8_t*>(io_.alloc(head));
-            if (!buf) return false;
-            __builtin_memset(buf, 0, head);
-            init_dir_inode(buf + (ext2::kRootIno - 1u) * l_.inode_size, 040755u, 3u, root_blk_, 1u);
-            init_dir_inode(buf + (kLostFoundIno - 1u) * l_.inode_size, 040700u, 2u, lpf_blk_, l_.lost_found_blocks);
-            const bool ok = write_blocks(first, buf, head);
-            io_.release(buf);
-            if (!ok) return false;
+            usr::Vec<uint8_t> buf;
+            if (!buf.resize(head)) return false;
+            __builtin_memset(buf.data(), 0, head);
+            init_dir_inode(buf.data() + (ext2::kRootIno - 1u) * l_.inode_size, 040755u, 3u, root_blk_, 1u);
+            init_dir_inode(buf.data() + (kLostFoundIno - 1u) * l_.inode_size, 040700u, 2u, lpf_blk_, l_.lost_found_blocks);
+            if (!write_blocks(first, buf.data(), head)) return false;
             off = head;
         }
-        while (off < total) {
-            const uint32_t n = total - off < zero_len_ ? static_cast<uint32_t>(total - off) : zero_len_;
-            if (!put(static_cast<uint64_t>(first) * l_.block_size + off, zero_, n)) return false;
-            off += n;
-        }
-        return true;
+        return off >= total || io_.zero(static_cast<uint64_t>(first) * l_.block_size + off, total - off);
     }
 
     void init_dir_inode(uint8_t* ino, uint32_t mode, uint16_t links, uint32_t blk, uint32_t nblocks) {
@@ -321,37 +286,26 @@ private:
         }
     }
 
-    static uint32_t put_dirent(uint8_t* b, uint32_t off, uint32_t ino, uint32_t rec_len, const char* name) {
-        uint32_t n = 0;
-        while (name[n]) ++n;
-        wr_le32(b + off + ext2::kDeInode, ino);
-        wr_le16(b + off + ext2::kDeRecLen, static_cast<uint16_t>(rec_len));
-        b[off + ext2::kDeNameLen] = static_cast<uint8_t>(n);
-        b[off + ext2::kDeFileType] = ext2::kFtDir;
-        for (uint32_t i = 0; i < n; ++i) b[off + ext2::kDeName + i] = static_cast<uint8_t>(name[i]);
-        return off + rec_len;
-    }
-
     bool write_root_dir() {
         const uint32_t bs = l_.block_size;
-        __builtin_memset(blk_, 0, bs);
-        uint32_t off = put_dirent(blk_, 0, ext2::kRootIno, ext2::dirent_rec_len(1), ".");
-        off = put_dirent(blk_, off, ext2::kRootIno, ext2::dirent_rec_len(2), "..");
-        put_dirent(blk_, off, kLostFoundIno, bs - off, "lost+found");
-        return write_blocks(root_blk_, blk_, bs);
+        __builtin_memset(blk_.data(), 0, bs);
+        uint32_t off = ext2::write_dirent(blk_.data(), 0, ext2::kRootIno, ext2::dirent_rec_len(1), ext2::kFtDir, ".");
+        off = ext2::write_dirent(blk_.data(), off, ext2::kRootIno, ext2::dirent_rec_len(2), ext2::kFtDir, "..");
+        ext2::write_dirent(blk_.data(), off, kLostFoundIno, bs - off, ext2::kFtDir, "lost+found");
+        return write_blocks(root_blk_, blk_.data(), bs);
     }
 
     // First block holds "." and "..", the preallocated rest are empty entries spanning a block.
     bool write_lost_found() {
         const uint32_t bs = l_.block_size;
-        __builtin_memset(blk_, 0, bs);
-        const uint32_t off = put_dirent(blk_, 0, kLostFoundIno, ext2::dirent_rec_len(1), ".");
-        put_dirent(blk_, off, ext2::kRootIno, bs - off, "..");
-        if (!write_blocks(lpf_blk_, blk_, bs)) return false;
-        __builtin_memset(blk_, 0, bs);
-        wr_le16(blk_ + ext2::kDeRecLen, static_cast<uint16_t>(bs));
+        __builtin_memset(blk_.data(), 0, bs);
+        const uint32_t off = ext2::write_dirent(blk_.data(), 0, kLostFoundIno, ext2::dirent_rec_len(1), ext2::kFtDir, ".");
+        ext2::write_dirent(blk_.data(), off, ext2::kRootIno, bs - off, ext2::kFtDir, "..");
+        if (!write_blocks(lpf_blk_, blk_.data(), bs)) return false;
+        __builtin_memset(blk_.data(), 0, bs);
+        wr_le16(blk_.data() + ext2::kDeRecLen, static_cast<uint16_t>(bs));
         for (uint32_t i = 1; i < l_.lost_found_blocks; ++i) {
-            if (!write_blocks(lpf_blk_ + i, blk_, bs)) return false;
+            if (!write_blocks(lpf_blk_ + i, blk_.data(), bs)) return false;
         }
         return true;
     }
@@ -383,9 +337,7 @@ private:
         wr_le32(s + ext2::kSbFeatureIncompat, ext2::kIncompatFiletype);
         wr_le32(s + ext2::kSbFeatureRoCompat, l_.sparse_super ? ext2::kRoCompatSparseSuper : 0u);
         for (size_t i = 0; i < ext2::kUuidLen; ++i) s[ext2::kSbUuid + i] = p_.uuid[i];
-        // RFC 4122 version 4 (random) UUID
-        s[ext2::kSbUuid + 6] = static_cast<uint8_t>((s[ext2::kSbUuid + 6] & 0x0Fu) | 0x40u);
-        s[ext2::kSbUuid + 8] = static_cast<uint8_t>((s[ext2::kSbUuid + 8] & 0x3Fu) | 0x80u);
+        volume::set_uuid_v4(s + ext2::kSbUuid);
         if (p_.label) {
             for (size_t i = 0; i < ext2::kVolumeNameLen && p_.label[i]; ++i) {
                 s[ext2::kSbVolumeName + i] = static_cast<uint8_t>(p_.label[i]);
@@ -402,31 +354,28 @@ private:
         const uint32_t bs = l_.block_size;
         const uint32_t first = group_first_block(l_, g);
         wr_le16(sb_ + ext2::kSbBlockGroupNr, static_cast<uint16_t>(g));
-        if (!write_blocks(first + 1u, gdt_, static_cast<uint64_t>(l_.gdt_blocks) * bs)) return false;
+        if (!write_blocks(first + 1u, gdt_.data(), static_cast<size_t>(l_.gdt_blocks) * bs)) return false;
         // The primary superblock sits at byte 1024 and leaves the boot sectors before it untouched.
         const uint64_t at = g == 0 ? ext2::kSuperOffset : static_cast<uint64_t>(first) * bs;
         const uint32_t len = g == 0 && bs > ext2::kSuperOffset ? bs - ext2::kSuperOffset : (bs > ext2::kSuperSize ? bs : ext2::kSuperSize);
-        __builtin_memset(blk_, 0, len);
-        __builtin_memcpy(blk_, sb_, ext2::kSuperSize);
-        return put(at, blk_, len);
+        __builtin_memset(blk_.data(), 0, len);
+        __builtin_memcpy(blk_.data(), sb_, ext2::kSuperSize);
+        return io_.put(at, blk_.data(), len);
     }
 
     static constexpr uint16_t kExtraIsize = 32;
 
     const Params& p_;
     const Layout& l_;
-    const Io& io_;
-    uint8_t* gdt_ = nullptr;
-    uint8_t* blk_ = nullptr;
-    uint8_t* zero_ = nullptr;
-    uint32_t zero_len_ = 0;
-    uint32_t xfer_ = 0;
+    const usr::VolumeIo& io_;
+    usr::Vec<uint8_t> gdt_{};
+    usr::Vec<uint8_t> blk_{};
     uint32_t root_blk_ = 0;
     uint32_t lpf_blk_ = 0;
     uint8_t sb_[ext2::kSuperSize];
 };
 
-inline Err format(const Params& p, const Layout& l, const Io& io) {
+inline Err format(const Params& p, const Layout& l, const usr::VolumeIo& io) {
     Formatter f(p, l, io);
     return f.run();
 }

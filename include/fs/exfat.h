@@ -6,6 +6,7 @@
 
 #include "abi/endian.h"
 #include "abi/utf8.h"
+#include "fs/fat.h"
 #include "fs/upcase.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -220,5 +221,72 @@ struct NameText {
         return true;
     }
 };
+
+// Seal the checksum sector (sector 11) of a 12-sector exFAT boot region.
+inline void seal_boot_region(uint8_t* region, uint32_t sector) {
+    const uint32_t sum = boot_sum(0, region, size_t{kBootSumSector} * sector, 0);
+    for (uint32_t i = 0; i < sector; i += 4) wr_le32(region + size_t{kBootSumSector} * sector + i, sum);
+}
+
+// Verify the checksum sector of a 12-sector exFAT boot region.
+inline bool verify_boot_region(const uint8_t* region, uint32_t sector) {
+    const uint32_t sum = boot_sum(0, region, size_t{kBootSumSector} * sector, 0);
+    for (uint32_t i = 0; i < sector; i += 4) {
+        if (rd_le32(region + size_t{kBootSumSector} * sector + i) != sum) return false;
+    }
+    return true;
+}
+
+// Compute the 16-bit entry-set checksum over a contiguous file/stream/name entry set.
+inline uint16_t entry_set_sum(const uint8_t* set) {
+    uint16_t sum = 0;
+    for (uint32_t i = 0; i <= set[kFileSecondaries]; ++i) sum = entry_sum(sum, set + i * kEntrySize, i == 0);
+    return sum;
+}
+
+// Seconds since 1970 packed as an exFAT 32-bit DOS timestamp ((date << 16) | time).
+inline uint32_t encode_timestamp(uint64_t secs, uint16_t fallback_date = 0) {
+    uint16_t date = 0, time = 0;
+    fat::encode_time(secs, &date, &time);
+    return (static_cast<uint32_t>(date ? date : fallback_date) << 16) | time;
+}
+
+// The upper case table that the exFAT specification recommends (section 7.2.5.1)
+constexpr uint32_t kUsualUpcaseSum = 0xE619D30Du;
+
+// Builds the compressed specification upcase table into any Vec-like byte buffer.
+template<class Buf>
+inline bool make_upcase(Buf& out) {
+    using namespace upcase;
+    constexpr uint32_t kShortest = 512;
+    size_t range = 0;
+    uint32_t same = 0;
+    const auto put = [&](uint32_t c) {
+        uint8_t unit[2];
+        wr_le16(unit, static_cast<uint16_t>(c));
+        return out.append(unit, sizeof(unit));
+    };
+    const auto shorten = [&] {
+        if (same < kShortest) return true;
+        return out.resize(out.size() - size_t{same} * 2) && put(0xffff) && put(same);
+    };
+    out.clear();
+    for (uint32_t c = 0; c <= 0xffff; ++c) {
+        while (range < kFolds && kFoldRanges[range].last < c) ++range;
+        const FoldRange* const r = range < kFolds ? &kFoldRanges[range] : nullptr;
+        const bool folds = r && c >= r->first && (c - r->first) % r->step == 0;
+        if (folds && !shorten()) return false;
+        if (!put(folds ? static_cast<uint32_t>(static_cast<int32_t>(c) + r->distance) : c)) return false;
+        same = folds ? 0 : same + 1;
+    }
+    return shorten();
+}
+
+template<class Buf>
+inline uint32_t upcase_sum(const Buf& table) {
+    uint32_t sum = 0;
+    for (const uint8_t b : table) sum = add32(sum, b);
+    return sum;
+}
 
 } // namespace exfat

@@ -262,6 +262,14 @@ struct LongName {
     }
 };
 
+// Characters forbidden in FAT 8.3 names and volume labels
+inline bool is_bad_name_char(uint8_t c) {
+    for (const char* bad = "\"*+,./:;<=>?[\\]|"; *bad; ++bad) {
+        if (c == static_cast<uint8_t>(*bad)) return true;
+    }
+    return false;
+}
+
 // --- Times ---
 
 // Seconds since 1970 as date and time, both 0 out of the range from 1980 to 2107

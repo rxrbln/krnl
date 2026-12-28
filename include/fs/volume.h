@@ -9,12 +9,37 @@
 #include "fs/btrfs.h"
 #include "fs/exfat.h"
 #include "fs/ext2.h"
+#include "fs/fat.h"
 #include "fs/reiserfs.h"
 
 namespace volume {
 
 // Bytes from the start of a volume that the checks read, zero beyond its end
 inline constexpr size_t kProbeBytes = btrfs::kSuperblockOffset + 4096u;
+
+// Linux v1 swap header offsets within the first 4 KiB page
+inline constexpr size_t kSwapVersionOff  = 1024u;
+inline constexpr size_t kSwapLastPageOff = 1028u;
+inline constexpr size_t kSwapUuidOff     = 1036u;
+inline constexpr size_t kSwapMagicOff    = 4086u;
+
+// Stamp RFC 4122 version 4 (random) version and variant bits onto a 16-byte UUID.
+inline void set_uuid_v4(uint8_t uuid[16]) {
+    uuid[6] = static_cast<uint8_t>((uuid[6] & 0x0Fu) | 0x40u);
+    uuid[8] = static_cast<uint8_t>((uuid[8] & 0x3Fu) | 0x80u);
+}
+
+// Format a 16-byte UUID as lowercase canonical "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" (36 chars + NUL).
+inline void format_uuid(const uint8_t uuid[16], char out[37]) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    size_t j = 0;
+    for (size_t i = 0; i < 16u; ++i) {
+        if (i == 4u || i == 6u || i == 8u || i == 10u) out[j++] = '-';
+        out[j++] = kHex[uuid[i] >> 4];
+        out[j++] = kHex[uuid[i] & 0xFu];
+    }
+    out[j] = '\0';
+}
 
 // The file system or container in b (kProbeBytes), nullptr if none is known
 inline const char* content(const uint8_t* b) {
@@ -24,7 +49,7 @@ inline const char* content(const uint8_t* b) {
     if (reiserfs::magic_valid(b + reiserfs::kSuperOffset) || reiserfs::magic_valid(b + reiserfs::kSuperOffsetOld)) return "a ReiserFS file system";
     if (has(0, "LUKS\xBA\xBE", 6)) return "an encrypted volume";
     if (has(exfat::kBsFsName, exfat::kFsName, exfat::kFsNameSize)) return "an exFAT file system";
-    if (has(54, "FAT1", 4) || has(82, "FAT32", 5)) return "a FAT file system";
+    if (has(fat::kBsExt16 + fat::kExtType, "FAT1", 4) || has(fat::kBsExt32 + fat::kExtType, "FAT32", 5)) return "a FAT file system";
     if (has(3, "NTFS    ", 8)) return "an NTFS file system";
     if (has(0, "XFSB", 4)) return "an XFS file system";
     return nullptr;
@@ -40,7 +65,7 @@ inline const char* partition_table(const uint8_t* b) {
 }
 
 // Linux v1 swap header: "SWAPSPACE2" at the end of the first 4 KiB
-inline bool has_swap_header(const uint8_t* b) { return __builtin_memcmp(b + 4086, "SWAPSPACE2", 10) == 0; }
+inline bool has_swap_header(const uint8_t* b) { return __builtin_memcmp(b + kSwapMagicOff, "SWAPSPACE2", 10) == 0; }
 
 // Why swap must not go onto this volume, nullptr if it may: a swap header, or nothing known there
 inline const char* swap_refusal(const uint8_t* b) {

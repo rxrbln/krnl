@@ -23,10 +23,7 @@ namespace {
 
 constexpr uint32_t kHfsRootCnid   = 2u;
 
-char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t offset = 0, uint32_t len = 0) {
-    static usr::ClientShmWindow w{};
-    return w.map(ring, shm_id, offset, len);
-}
+using usr::map_client_shm;
 
 struct HfsExtent {
     uint32_t start_block;
