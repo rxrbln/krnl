@@ -105,14 +105,15 @@ uintptr_t JitCalls::rep_string(JitState* s, const void* insn) {
     Interpreter& i = *s->interpreter;
     const Insn& in = *static_cast<const Insn*>(insn);
     i._pf_fault = false, i._region_changed = false;
-    if (in.rep && !(i._g.rflags & hw::kEflagsDf) && !(i._g.rflags & hw::kEflagsTf)) {
+    if (in.rep && !(i._g.rflags & hw::kEflagsTf)) {
         const bool from = (in.op & 0xFEu) == 0xA4;
+        const bool rev = (i._g.rflags & hw::kEflagsDf) != 0;
         const uint64_t mask = in.address == 8 ? ~0ull : in.address == 2 ? 0xFFFFull : 0xFFFFFFFFull;
         constexpr uint32_t kBatch = 65536;
         uint32_t left = kBatch;
         while (left && (i._g.rcx & mask)) {
-            uint32_t done = i.ram_run(in, from, left);
-            if (!done) done = i.plane_run(in, from, left);
+            uint32_t done = rev ? i.ram_run_rev(in, from, left) : i.ram_run(in, from, left);
+            if (!done && !rev) done = i.plane_run(in, from, left);
             if (!done) break;
             left -= done;
         }

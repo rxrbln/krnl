@@ -11,6 +11,7 @@ namespace vrtl {
 class VirtioVsock : public VirtioDevice {
 public:
     explicit VirtioVsock(Vm& vm);
+    ~VirtioVsock() override;
 
     Vsock& sockets() { return _sockets; } // until the machine runs
 
@@ -35,6 +36,7 @@ private:
     Waker _waker;
     Mutex _sockets_mutex; // before those of the queues
     uint32_t _resets = 0;
+    bool _stopping = false;
     Vsock _sockets;
 };
 

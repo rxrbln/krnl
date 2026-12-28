@@ -384,7 +384,10 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &ct, sizeof(ct)) ? abi::kErrOk : abi::kErrInval;
         }
         case abi::OpCode::kSetTls:
-            g_hal->ctx_set_tls(&t->ctx, static_cast<hal::Word>(sqe.addr));
+            if constexpr (sizeof(hal::Word) == 8) {
+                if ((sqe.addr >> 47) != 0u) return abi::kErrInval;
+            }
+            if (g_hal->ctx_set_tls) g_hal->ctx_set_tls(&t->ctx, static_cast<hal::Word>(sqe.addr));
             return abi::kErrOk;
         case abi::OpCode::kFutexWait:
             return handle_futex_wait(t, sqe, should_resched);

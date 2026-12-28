@@ -839,56 +839,56 @@ void Win::present_gdi_bitmap_stretch(const GdiBitmap& src, int32_t dx, int32_t d
 
     const uint64_t step_x = (static_cast<uint64_t>(static_cast<uint32_t>(sw)) << 16) / static_cast<uint32_t>(dw);
     const uint64_t step_y = (static_cast<uint64_t>(static_cast<uint32_t>(sh)) << 16) / static_cast<uint32_t>(dh);
-    const int32_t y_start = dy < 0 ? -dy : 0;
-    const int32_t y_end = (static_cast<int64_t>(dy) + dh > static_cast<int64_t>(_pic.height))
-                              ? (static_cast<int32_t>(_pic.height) - dy)
-                              : dh;
-    const int32_t x_start = dx < 0 ? -dx : 0;
-    const int32_t x_end = (static_cast<int64_t>(dx) + dw > static_cast<int64_t>(_pic.width))
-                              ? (static_cast<int32_t>(_pic.width) - dx)
-                              : dw;
+    const int64_t y_start = dy < 0 ? -static_cast<int64_t>(dy) : 0;
+    const int64_t y_end = (static_cast<int64_t>(dy) + dh > static_cast<int64_t>(_pic.height))
+                              ? (static_cast<int64_t>(_pic.height) - dy)
+                              : static_cast<int64_t>(dh);
+    const int64_t x_start = dx < 0 ? -static_cast<int64_t>(dx) : 0;
+    const int64_t x_end = (static_cast<int64_t>(dx) + dw > static_cast<int64_t>(_pic.width))
+                              ? (static_cast<int64_t>(_pic.width) - dx)
+                              : static_cast<int64_t>(dw);
     if (x_start >= x_end || y_start >= y_end) return;
 
     uint64_t acc_y = static_cast<uint64_t>(y_start) * step_y;
-    for (int32_t y = y_start; y < y_end; ++y, acc_y += step_y) {
-        const int32_t ry = sy + static_cast<int32_t>(acc_y >> 16);
-        if (ry < 0 || ry >= static_cast<int32_t>(src.height)) continue;
+    for (int64_t y = y_start; y < y_end; ++y, acc_y += step_y) {
+        const int64_t ry = static_cast<int64_t>(sy) + static_cast<int64_t>(acc_y >> 16);
+        if (ry < 0 || ry >= static_cast<int64_t>(src.height)) continue;
         const uint32_t src_row = src.top_down ? static_cast<uint32_t>(ry) : (src.height - 1u - static_cast<uint32_t>(ry));
         const uint8_t* row = sp + static_cast<size_t>(src_row) * src.pitch;
-        uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(dy + y) * _pic.width;
+        uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(static_cast<int64_t>(dy) + y) * _pic.width;
         uint64_t acc_x = static_cast<uint64_t>(x_start) * step_x;
         if (src.bpp == 8u) {
-            for (int32_t x = x_start; x < x_end; ++x, acc_x += step_x) {
-                const int32_t rx = sx + static_cast<int32_t>(acc_x >> 16);
-                if (rx >= 0 && rx < static_cast<int32_t>(src.width)) dst[dx + x] = 0xFF000000u | src.palette[row[rx]];
+            for (int64_t x = x_start; x < x_end; ++x, acc_x += step_x) {
+                const int64_t rx = static_cast<int64_t>(sx) + static_cast<int64_t>(acc_x >> 16);
+                if (rx >= 0 && rx < static_cast<int64_t>(src.width)) dst[static_cast<size_t>(static_cast<int64_t>(dx) + x)] = 0xFF000000u | src.palette[row[rx]];
             }
         } else if (src.bpp == 16u) {
-            for (int32_t x = x_start; x < x_end; ++x, acc_x += step_x) {
-                const int32_t rx = sx + static_cast<int32_t>(acc_x >> 16);
-                if (rx >= 0 && rx < static_cast<int32_t>(src.width)) {
+            for (int64_t x = x_start; x < x_end; ++x, acc_x += step_x) {
+                const int64_t rx = static_cast<int64_t>(sx) + static_cast<int64_t>(acc_x >> 16);
+                if (rx >= 0 && rx < static_cast<int64_t>(src.width)) {
                     uint16_t p = 0;
                     memcpy(&p, row + static_cast<size_t>(rx) * 2u, 2u);
                     const uint32_t r5 = (p >> 10) & 0x1Fu, g5 = (p >> 5) & 0x1Fu, b5 = p & 0x1Fu;
-                    dst[dx + x] = 0xFF000000u | (((r5 << 3) | (r5 >> 2)) << 16) | (((g5 << 3) | (g5 >> 2)) << 8) | ((b5 << 3) | (b5 >> 2));
+                    dst[static_cast<size_t>(static_cast<int64_t>(dx) + x)] = 0xFF000000u | (((r5 << 3) | (r5 >> 2)) << 16) | (((g5 << 3) | (g5 >> 2)) << 8) | ((b5 << 3) | (b5 >> 2));
                 }
             }
         } else if (src.bpp == 24u) {
-            for (int32_t x = x_start; x < x_end; ++x, acc_x += step_x) {
-                const int32_t rx = sx + static_cast<int32_t>(acc_x >> 16);
-                if (rx >= 0 && rx < static_cast<int32_t>(src.width)) {
+            for (int64_t x = x_start; x < x_end; ++x, acc_x += step_x) {
+                const int64_t rx = static_cast<int64_t>(sx) + static_cast<int64_t>(acc_x >> 16);
+                if (rx >= 0 && rx < static_cast<int64_t>(src.width)) {
                     const uint32_t b = row[static_cast<size_t>(rx) * 3u + 0u];
                     const uint32_t g = row[static_cast<size_t>(rx) * 3u + 1u];
                     const uint32_t r = row[static_cast<size_t>(rx) * 3u + 2u];
-                    dst[dx + x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                    dst[static_cast<size_t>(static_cast<int64_t>(dx) + x)] = 0xFF000000u | (r << 16) | (g << 8) | b;
                 }
             }
         } else {
-            for (int32_t x = x_start; x < x_end; ++x, acc_x += step_x) {
-                const int32_t rx = sx + static_cast<int32_t>(acc_x >> 16);
-                if (rx >= 0 && rx < static_cast<int32_t>(src.width)) {
+            for (int64_t x = x_start; x < x_end; ++x, acc_x += step_x) {
+                const int64_t rx = static_cast<int64_t>(sx) + static_cast<int64_t>(acc_x >> 16);
+                if (rx >= 0 && rx < static_cast<int64_t>(src.width)) {
                     uint32_t p = 0;
                     memcpy(&p, row + static_cast<size_t>(rx) * 4u, 4u);
-                    dst[dx + x] = 0xFF000000u | (p & 0x00FFFFFFu);
+                    dst[static_cast<size_t>(static_cast<int64_t>(dx) + x)] = 0xFF000000u | (p & 0x00FFFFFFu);
                 }
             }
         }
@@ -927,24 +927,25 @@ uint32_t Win::gdi_bit_blt(Machine&, abi::x86::VmRegs& regs) {
         const uint8_t* sp = gptr(s.bits_va, static_cast<uint32_t>(s_total));
         uint8_t* dp = gptr(d.bits_va, static_cast<uint32_t>(d_total));
         if (sp && dp) {
-            if (sx < 0) { dx -= sx; w += sx; sx = 0; }
-            if (sy < 0) { dy -= sy; h += sy; sy = 0; }
-            if (dx < 0) { sx -= dx; w += dx; dx = 0; }
-            if (dy < 0) { sy -= dy; h += dy; dy = 0; }
-            if (sx + w > static_cast<int32_t>(s.width))  w = static_cast<int32_t>(s.width) - sx;
-            if (sy + h > static_cast<int32_t>(s.height)) h = static_cast<int32_t>(s.height) - sy;
-            if (dx + w > static_cast<int32_t>(d.width))  w = static_cast<int32_t>(d.width) - dx;
-            if (dy + h > static_cast<int32_t>(d.height)) h = static_cast<int32_t>(d.height) - dy;
-            if (w > 0 && h > 0) {
+            int64_t cx0 = dx, cy0 = dy, csx = sx, csy = sy, cw = w, ch = h;
+            if (csx < 0) { cx0 -= csx; cw += csx; csx = 0; }
+            if (csy < 0) { cy0 -= csy; ch += csy; csy = 0; }
+            if (cx0 < 0) { csx -= cx0; cw += cx0; cx0 = 0; }
+            if (cy0 < 0) { csy -= cy0; ch += cy0; cy0 = 0; }
+            if (csx + cw > static_cast<int64_t>(s.width))  cw = static_cast<int64_t>(s.width) - csx;
+            if (csy + ch > static_cast<int64_t>(s.height)) ch = static_cast<int64_t>(s.height) - csy;
+            if (cx0 + cw > static_cast<int64_t>(d.width))  cw = static_cast<int64_t>(d.width) - cx0;
+            if (cy0 + ch > static_cast<int64_t>(d.height)) ch = static_cast<int64_t>(d.height) - cy0;
+            if (cw > 0 && ch > 0) {
                 const size_t by = s.bpp / 8u;
-                const size_t row_bytes = static_cast<size_t>(w) * by;
-                for (int32_t y = 0; y < h; ++y) {
-                    const uint32_t ry = static_cast<uint32_t>(sy + y);
-                    const uint32_t ty = static_cast<uint32_t>(dy + y);
+                const size_t row_bytes = static_cast<size_t>(cw) * by;
+                for (int64_t y = 0; y < ch; ++y) {
+                    const uint32_t ry = static_cast<uint32_t>(csy + y);
+                    const uint32_t ty = static_cast<uint32_t>(cy0 + y);
                     const uint32_t sr = s.top_down ? ry : (s.height - 1u - ry);
                     const uint32_t dr = d.top_down ? ty : (d.height - 1u - ty);
-                    memmove(dp + static_cast<size_t>(dr) * d.pitch + static_cast<size_t>(dx) * by,
-                            sp + static_cast<size_t>(sr) * s.pitch + static_cast<size_t>(sx) * by,
+                    memmove(dp + static_cast<size_t>(dr) * d.pitch + static_cast<size_t>(cx0) * by,
+                            sp + static_cast<size_t>(sr) * s.pitch + static_cast<size_t>(csx) * by,
                             row_bytes);
                 }
             }

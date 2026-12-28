@@ -56,6 +56,24 @@ template <class T> void store_at(uint8_t* base, size_t off, const T& v) {
     }
 }
 
+// Snapshots a 16-byte virtqueue descriptor once from guest RAM to prevent TOCTOU compiler re-reads.
+VirtqDesc snapshot_desc(const uint8_t* base, size_t off) {
+    VirtqDesc d{};
+    const uint8_t* const p = base + off;
+    if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+        uint32_t w[4];
+        const uint32_t* const wp = reinterpret_cast<const uint32_t*>(p);
+        for (size_t i = 0; i < 4u; ++i) w[i] = __atomic_load_n(wp + i, __ATOMIC_RELAXED);
+        __builtin_memcpy(&d, w, sizeof(d));
+    } else {
+        uint8_t raw[sizeof(VirtqDesc)];
+        const volatile uint8_t* const vp = p;
+        for (size_t i = 0; i < sizeof(VirtqDesc); ++i) raw[i] = vp[i];
+        __builtin_memcpy(&d, raw, sizeof(d));
+    }
+    return d;
+}
+
 } // namespace
 
 void Virtqueue::reset() {
@@ -67,7 +85,7 @@ void Virtqueue::reset() {
 }
 
 bool Virtqueue::ensure_rings(Vm& vm) {
-    if (!enabled) return false;
+    if (!enabled || !size || size > kMax || (size & (size - 1u)) != 0u) return false;
     const uint32_t gen = vm.map_generation();
     if (_desc_ptr && _cached_gen == gen && _cached_size == size) return true;
     const size_t desc_bytes = size * sizeof(VirtqDesc);
@@ -87,13 +105,22 @@ bool Virtqueue::ensure_rings(Vm& vm) {
 
 size_t Virtqueue::waiting(Vm& vm) {
     if (!ensure_rings(vm)) return 0;
-    return static_cast<uint16_t>(load_at<uint16_t>(_avail_ptr, kVringIdx) - _next);
+    const uint16_t delta = static_cast<uint16_t>(load_at<uint16_t>(_avail_ptr, kVringIdx) - _next);
+    return delta <= size ? delta : 0u;
 }
 
 bool Virtqueue::pop(Vm& vm, Chain& chain) {
-    if (!ensure_rings(vm) || load_at<uint16_t>(_avail_ptr, kVringIdx) == _next) return false;
+    if (!ensure_rings(vm)) return false;
+    const uint16_t avail_idx = load_at<uint16_t>(_avail_ptr, kVringIdx);
+    const uint16_t delta = static_cast<uint16_t>(avail_idx - _next);
+    if (delta == 0u) return false;
+    if (delta > size) {
+        enabled = false;
+        invalidate();
+        return false;
+    }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    uint16_t at = load_at<uint16_t>(_avail_ptr, kVringEntries + _next % size * 2u);
+    uint16_t at = load_at<uint16_t>(_avail_ptr, kVringEntries + (_next % size) * 2u);
     chain._head = at;
     chain._spans.clear();
     chain._readable = chain._writable = chain._first_writable = 0;
@@ -103,24 +130,29 @@ bool Virtqueue::pop(Vm& vm, Chain& chain) {
     bool indirect = false;
     constexpr uint32_t kMaxIndirect = 1024u;
     for (uint32_t n = 0; n < entries && at < entries; ++n) { // a longer one is a loop
-        const VirtqDesc d = load_at<VirtqDesc>(table_ptr, at * sizeof(VirtqDesc));
-        if (d.flags & kVringDescFIndirect) {
-            if (indirect || n != 0u || (d.flags & (kVringDescFNext | kVringDescFWrite)) || d.len == 0 || d.len % sizeof(VirtqDesc) || d.len / sizeof(VirtqDesc) > kMaxIndirect) break;
-            const uint8_t* const ip = vm.at(d.addr, d.len);
+        const VirtqDesc d = snapshot_desc(table_ptr, at * sizeof(VirtqDesc));
+        const uint64_t d_addr = d.addr;
+        const uint32_t d_len = d.len;
+        const uint16_t d_flags = d.flags;
+        const uint16_t d_next = d.next;
+        if (d_len > 0u && d_addr > ~uint64_t{0} - d_len) break;
+        if (d_flags & kVringDescFIndirect) {
+            if (indirect || n != 0u || (d_flags & (kVringDescFNext | kVringDescFWrite)) || d_len == 0u || d_len % sizeof(VirtqDesc) || d_len / sizeof(VirtqDesc) > kMaxIndirect) break;
+            const uint8_t* const ip = vm.at(d_addr, d_len);
             if (!ip) break;
             indirect = true;
-            table_ptr = ip, entries = d.len / sizeof(VirtqDesc);
+            table_ptr = ip, entries = d_len / sizeof(VirtqDesc);
             at = 0, n = ~0u;
             continue;
         }
-        if (d.len > most_bytes || chain._readable + chain._writable > most_bytes - d.len) break;
-        uint8_t* data = vm.at(d.addr, d.len);
-        const bool writable = d.flags & kVringDescFWrite;
-        if (!data || (!writable && chain._writable) || !chain._spans.push({data, d.len})) break;
-        (writable ? chain._writable : chain._readable) += d.len;
+        if (d_len > most_bytes || chain._readable + chain._writable > most_bytes - d_len) break;
+        uint8_t* data = vm.at(d_addr, d_len);
+        const bool writable = (d_flags & kVringDescFWrite) != 0u;
+        if (!data || (!writable && chain._writable) || !chain._spans.push({data, d_len})) break;
+        (writable ? chain._writable : chain._readable) += d_len;
         if (!writable) chain._first_writable = chain._spans.size();
-        if (!(d.flags & kVringDescFNext)) return true;
-        at = d.next;
+        if (!(d_flags & kVringDescFNext)) return true;
+        at = d_next;
     }
     enabled = false;
     invalidate();
@@ -207,8 +239,9 @@ void VirtioDevice::interrupt(uint32_t i) {
 }
 
 void VirtioDevice::config_changed() {
+    __atomic_add_fetch(&_config_gen, uint8_t{1}, __ATOMIC_RELEASE);
     if (!running()) return;
-    if (msix_enabled()) message(_config_vector);
+    if (msix_enabled()) message(__atomic_load_n(&_config_vector, __ATOMIC_RELAXED));
     else raise_isr(kVirtioIsrConfig);
 }
 
@@ -221,7 +254,9 @@ void VirtioDevice::set_status(uint8_t v) {
             _queues[i].reset();
         }
         __atomic_store_n(&_accepted, uint64_t{0}, __ATOMIC_RELEASE);
-        _selected = 0, _config_vector = kVirtioNoVector;
+        _selected = 0;
+        __atomic_store_n(&_config_vector, kVirtioNoVector, __ATOMIC_RELAXED);
+        __atomic_store_n(&_config_gen, uint8_t{0}, __ATOMIC_RELAXED);
         take_isr();
         return;
     }
@@ -249,11 +284,13 @@ void VirtioDevice::set_legacy_queue(Virtqueue& q, uint32_t page) {
     q.desc = static_cast<uint64_t>(page) * kVringPage;
     q.avail = q.desc + q.size * sizeof(VirtqDesc);
     q.used = (q.avail + kVringEntries + (q.size + 1u) * 2u + kVringPage - 1u) & ~uint64_t{kVringPage - 1u};
+    q.event_idx = accepted(kVirtioFEventIdx);
     q.enabled = true;
     q.invalidate();
 }
 
 void VirtioDevice::config_io(uint32_t at, bool in, uint32_t size, uint32_t& v) {
+    if (!size || size > 4u) return;
     if (!in) return config_write(at, size, v);
     size_t n = 0;
     const uint8_t* c = config(n);
@@ -294,7 +331,7 @@ void VirtioDevice::port_io(uint32_t at, bool in, uint32_t size, uint32_t& v) {
         case kVirtioLegacyQueueSel: v = _selected; break;
         case kVirtioLegacyStatus: v = _status; break;
         case kVirtioLegacyIsr: v = take_isr(); break;
-        case kVirtioLegacyConfigVector: v = _config_vector; break;
+        case kVirtioLegacyConfigVector: v = __atomic_load_n(&_config_vector, __ATOMIC_RELAXED); break;
         case kVirtioLegacyQueueVector:
             if (q) {
                 Guard qguard(q->mutex);
@@ -317,7 +354,7 @@ void VirtioDevice::port_io(uint32_t at, bool in, uint32_t size, uint32_t& v) {
         break;
     case kVirtioLegacyQueueSel: _selected = static_cast<uint16_t>(v); break;
     case kVirtioLegacyStatus: set_status(static_cast<uint8_t>(v)); break;
-    case kVirtioLegacyConfigVector: _config_vector = set_vector(v & 0xFFFFu); break;
+    case kVirtioLegacyConfigVector: __atomic_store_n(&_config_vector, set_vector(v & 0xFFFFu), __ATOMIC_RELAXED); break;
     case kVirtioLegacyQueueVector:
         if (q) {
             Guard qguard(q->mutex);
@@ -335,9 +372,10 @@ uint32_t VirtioDevice::common_read(uint32_t at) const {
     case kVirtioCommonDevFeature: return _offered_half < 2 ? static_cast<uint32_t>(_offered >> _offered_half * 32u) : 0;
     case kVirtioCommonDrvFeatureSel: return _accepted_half;
     case kVirtioCommonDrvFeature: return _accepted_half < 2 ? static_cast<uint32_t>(__atomic_load_n(&_accepted, __ATOMIC_RELAXED) >> _accepted_half * 32u) : 0;
-    case kVirtioCommonMsix: return _config_vector;
+    case kVirtioCommonMsix: return __atomic_load_n(&_config_vector, __ATOMIC_RELAXED);
     case kVirtioCommonQueues: return _queue_count;
     case kVirtioCommonStatus: return _status;
+    case kVirtioCommonGeneration: return __atomic_load_n(&_config_gen, __ATOMIC_ACQUIRE);
     case kVirtioCommonQueueSel: return _selected;
     default: break;
     }
@@ -358,6 +396,7 @@ uint32_t VirtioDevice::common_read(uint32_t at) const {
 }
 
 void VirtioDevice::common(uint32_t at, bool in, uint32_t size, uint32_t& v) {
+    if (!size || size > 4u) return;
     if (in) {
         const uint32_t word = common_read(at);
         v = size == 4 ? word : word & ((1u << size * 8u) - 1u);
@@ -375,7 +414,7 @@ void VirtioDevice::common(uint32_t at, bool in, uint32_t size, uint32_t& v) {
             __atomic_store_n(&_accepted, next & _offered, __ATOMIC_RELEASE);
         }
         return;
-    case kVirtioCommonMsix: _config_vector = set_vector(v & 0xFFFFu); return;
+    case kVirtioCommonMsix: __atomic_store_n(&_config_vector, set_vector(v & 0xFFFFu), __ATOMIC_RELAXED); return;
     case kVirtioCommonStatus: set_status(static_cast<uint8_t>(v)); return;
     case kVirtioCommonQueueSel: _selected = static_cast<uint16_t>(v); return;
     default: break;
@@ -389,6 +428,7 @@ void VirtioDevice::common(uint32_t at, bool in, uint32_t size, uint32_t& v) {
         if (v != 0 && v <= Virtqueue::kMax && !(v & (v - 1u))) q->size = static_cast<uint16_t>(v), q->invalidate();
         break;
     case kVirtioCommonQueueEnable:
+        q->event_idx = accepted(kVirtioFEventIdx);
         q->enabled = (v == 1u) && (q->desc & 15u) == 0u && (q->avail & 1u) == 0u && (q->used & 3u) == 0u && q->desc != 0u;
         q->invalidate();
         break;

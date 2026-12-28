@@ -88,7 +88,7 @@ void Nat::accept(int fd, uint16_t guest_port, uint32_t remote, uint16_t remote_p
 
 bool Nat::open_tcp(const Packet& p) {
     const uint16_t dport = rd_be16(p.data + 2);
-    if (p.dst == kDns && dport != 53u) return false;
+    if (!dport || (p.dst == kDns && dport != 53u)) return false;
     const uint32_t to = host_address(p.dst);
     if (!to || ((p.dst & ~0xFFu) == kNet && p.dst != kRouter && p.dst != kDns)) return false;
     const int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -260,13 +260,14 @@ void Nat::tcp_fail(Tcp& c) {
 }
 
 void Nat::tcp_timer(Tcp& c) {
+    constexpr uint32_t kMaxZeroWindowTries = 64;
     c.timer = kNoTime;
     if (c.state == Tcp::kLinger) {
         c.state = Tcp::kDead;
         unindex_tcp(&c);
         return;
     }
-    if (c.window && ++c.tries > kMaxTries) return tcp_fail(c); // a closed window may stay so
+    if (++c.tries > (c.window ? kMaxTries : kMaxZeroWindowTries)) return tcp_fail(c);
     c.nxt = c.una;
     c.retry = true;
     c.timer = _now + (kRto << (c.tries < 5 ? c.tries : 5));

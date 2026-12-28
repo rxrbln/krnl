@@ -89,6 +89,7 @@ private:
     hw::VirtioNetConfig _config{};
     Lane* _lanes;
     uint32_t _lane_count, _pairs = 1; // _pairs: what the guest uses
+    bool _stopping = false;
     usr::Vec<PublishedPort> _ports;
 };
 

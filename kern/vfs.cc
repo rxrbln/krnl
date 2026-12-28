@@ -183,6 +183,17 @@ void forget_waits(Task& t) {
     t.batch_count = 0;
     t.batch_done = 0;
     t.batch_ready = false;
+    const uint32_t tag = t.slot + 1u;
+    for (size_t i = 1; i < g_vms.size(); ++i) {
+        VmObject& vm = g_vms[i];
+        if (vm.refs == 0 || !vm.hal) continue;
+        for (uint32_t vi = 0; vi < vm.vcpu_count; ++vi) {
+            if (vm.vcpus[vi].resumer == tag) {
+                vm.vcpus[vi].resumer = 0;
+                vm.vcpus[vi].limit_at = 0;
+            }
+        }
+    }
 }
 
 // Lets others use the position of an open file.
@@ -3517,19 +3528,23 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrInval;
         }
         uint32_t val = 0;
-        if (current_cpu() == g_sec_cpu_id || g_online_cpu_count <= 1u) {
+        const hal::CpuId me = current_cpu();
+        if (me == g_sec_cpu_id || g_online_cpu_count <= 1u) {
             val = ++g_core1_remote_reads;
         } else {
             const uint32_t prev_seq = __atomic_load_n(&g_per_cpu[g_sec_cpu_id].reply_seq, __ATOMIC_ACQUIRE);
             g_per_cpu[g_sec_cpu_id].to_cpu.push(InterCoreMsg{
                 .kind = 3, // kRemoteRead
-                .from_cpu = static_cast<uint16_t>(current_cpu()),
+                .from_cpu = static_cast<uint16_t>(me),
                 .payload = t->id,
                 .reserved = 0,
             });
             g_hal->ipi_send(g_sec_cpu_id);
             for (uint32_t spin = 0; spin < 50000000u &&
                  __atomic_load_n(&g_per_cpu[g_sec_cpu_id].reply_seq, __ATOMIC_ACQUIRE) == prev_seq; ++spin) {
+                service_pending_tlb_shootdown(me);
+                service_cpu_reg_request(me);
+                service_mailbox(me);
                 kern::cpu_relax();
             }
             if (__atomic_load_n(&g_per_cpu[g_sec_cpu_id].reply_seq, __ATOMIC_ACQUIRE) == prev_seq) {
@@ -3846,10 +3861,13 @@ bool stop_other_threads(Task& p, Task& t) {
         p.set_state(TaskState::kTransition);
         interrupt_task(p);
     }
+    const hal::CpuId me = current_cpu();
     const uint32_t left = t.is_thread ? 1u : 0u;
     for (uint32_t spin = 1; !t.ending && (p.threads != left || (&p != &t && p.running_on_cpu != -1)); ++spin) {
         kern_lock_release();
-        service_pending_tlb_shootdown(current_cpu());
+        service_pending_tlb_shootdown(me);
+        service_cpu_reg_request(me);
+        service_mailbox(me);
         kern::cpu_relax();
         kern_lock_acquire();
         if ((spin & 0x3FFu) != 0) continue;

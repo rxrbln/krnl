@@ -17,6 +17,7 @@ class VirtioFs : public VirtioWorkers {
 public:
     // Prints why it cannot share the directory.
     static VirtioFs* open(Vm& vm, const ShareSpec& spec, uint32_t queues = 1);
+    ~VirtioFs() override { stop(); }
 
 private:
     static constexpr uint32_t kPage = 4096, kMaxPages = 128, kMaxQueues = 4; // of a read or write

@@ -71,11 +71,28 @@ void Dos::fcb() {
     Fcb f = _vm.get<Fcb>(at);
     const auto answer = [this](uint8_t al) { set_low(_g->rax, al); };
     uint32_t done = 0;
+    auto resolve_fcb_drive = [&](uint8_t fcb_drive, uint8_t& drv) -> bool {
+        if (fcb_drive == 0u) drv = _cur_drive;
+        else if (fcb_drive <= 26u) drv = static_cast<uint8_t>(fcb_drive - 1u);
+        else return false;
+        return drv < 26u && _drives[drv].mounted;
+    };
+    auto fcb_path = [](uint8_t drv, const std::string& name) -> std::string {
+        if (name.empty()) return {};
+        std::string p;
+        p.push_back(static_cast<char>('A' + drv));
+        p.push_back(':');
+        p += name;
+        return p;
+    };
     switch (ah()) {
     case 0x0F:
     case 0x16: {
+        uint8_t drv = _cur_drive;
+        if (!resolve_fcb_drive(f.drive, drv)) return answer(kFailed);
         size_t index = 0;
-        const std::string name = name_of(f.name);
+        const std::string name = fcb_path(drv, name_of(f.name));
+        if (name.empty()) return answer(kFailed);
         uint16_t error = open_index(name, 2, ah() == 0x16 ? O_CREAT | O_TRUNC : 0, index);
         if (error == kDenied && ah() == 0x0F) error = open_index(name, 0, 0, index);
         if (error || _files[index].kind != File::kHost) {
@@ -84,7 +101,7 @@ void Dos::fcb() {
         }
         struct stat st{};
         (void)fstat(_files[index].fd, &st);
-        f.drive = 3, f.block = 0, f.record_size = 128, f.size = static_cast<uint32_t>(st.st_size), f.file = static_cast<uint8_t>(index + 1u);
+        f.drive = static_cast<uint8_t>(drv + 1u), f.block = 0, f.record_size = 128, f.size = static_cast<uint32_t>(st.st_size), f.file = static_cast<uint8_t>(index + 1u);
         dos_time(st.st_mtime, f.time, f.date);
         _vm.put(at, f);
         return answer(kDone);
@@ -110,10 +127,24 @@ void Dos::fcb() {
         return answer(status);
     }
     case 0x23: {
-        std::string path;
-        struct stat st{};
-        if (host_path(name_of(f.name), path) != kOk || lstat(path.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !f.record_size) return answer(kFailed);
-        set_random(f, static_cast<uint32_t>((static_cast<uint64_t>(st.st_size) + f.record_size - 1u) / f.record_size));
+        uint8_t drv = _cur_drive;
+        if (!resolve_fcb_drive(f.drive, drv) || !f.record_size) return answer(kFailed);
+        const std::string qualified = fcb_path(drv, name_of(f.name));
+        if (qualified.empty()) return answer(kFailed);
+        uint64_t fsize = 0;
+        if (_drives[drv].iso_fd >= 0) {
+            std::string canon;
+            uint32_t lba = 0, sz = 0;
+            bool is_dir = false;
+            if (!canonical(qualified, canon, &drv) || !iso_lookup(drv, canon, lba, sz, is_dir) || is_dir) return answer(kFailed);
+            fsize = sz;
+        } else {
+            std::string path;
+            struct stat st{};
+            if (host_path(qualified, path) != kOk || lstat(path.c_str(), &st) != 0 || S_ISLNK(st.st_mode)) return answer(kFailed);
+            fsize = static_cast<uint64_t>(st.st_size);
+        }
+        set_random(f, static_cast<uint32_t>((fsize + f.record_size - 1u) / f.record_size));
         _vm.put(at, f);
         return answer(kDone);
     }
@@ -172,16 +203,23 @@ uint8_t Dos::fcb_search(uint32_t at, bool extended, uint8_t attribute, bool firs
     };
     static_assert(sizeof(Found) == 33);
     Fcb f = _vm.get<Fcb>(at);
+    uint8_t drv = _cur_drive;
+    if (f.drive != 0u) {
+        if (f.drive > 26u || !_drives[f.drive - 1u].mounted) return kFailed;
+        drv = static_cast<uint8_t>(f.drive - 1u);
+    }
     if (first) f.next = 0;
-    const std::string cur_dir = std::string(1, static_cast<char>('A' + _cur_drive)) + ":" + _drives[_cur_drive].cwd;
+    const std::string cur_dir = std::string(1, static_cast<char>('A' + drv)) + ":" + _drives[drv].cwd;
     if (first ? !start_search(cur_dir, f.directory) : !resume_search(f.directory)) return kFailed;
+    if (!first && f.directory < _searched.size() && _searched[f.directory].size() >= 2u && _searched[f.directory][1] == ':')
+        drv = static_cast<uint8_t>(upper(_searched[f.directory][0]) - 'A');
     for (; f.next < _listing.size(); ++f.next) {
         const Entry& e = _listing[f.next];
         if ((e.attribute & (kHidden | kSystemFile | kDirectory) & ~attribute) || e.name[0] == '.' || !matches(f.name, e.name)) continue;
         ++f.next;
         _vm.put(at, f);
         Found found{};
-        found.drive = static_cast<uint8_t>(_cur_drive + 1u), found.attribute = e.attribute, found.time = e.time, found.date = e.date, found.size = e.size;
+        found.drive = static_cast<uint8_t>(drv + 1u), found.attribute = e.attribute, found.time = e.time, found.date = e.date, found.size = e.size;
         pad(e.name, found.name);
         uint32_t to = linear(_dta[0], _dta[1]);
         if (extended) {
@@ -199,26 +237,32 @@ uint8_t Dos::fcb_search(uint32_t at, bool extended, uint8_t attribute, bool firs
 // 13h and 17h: deletes or renames the files of the current directory that the name has. The new name is in the block from
 // 11h on, and has the characters of the old one where it has '?'.
 uint8_t Dos::fcb_each(uint32_t at, bool rename_them) {
-    if (_drives[_cur_drive].read_only || _drives[_cur_drive].iso_fd >= 0) return kFailed;
     const Fcb f = _vm.get<Fcb>(at);
+    uint8_t drv = _cur_drive;
+    if (f.drive != 0u) {
+        if (f.drive > 26u || !_drives[f.drive - 1u].mounted) return kFailed;
+        drv = static_cast<uint8_t>(f.drive - 1u);
+    }
+    if (drv >= 26u || !_drives[drv].mounted || _drives[drv].read_only || _drives[drv].iso_fd >= 0) return kFailed;
     struct Name {
         char padded[kName + kExtension];
     };
     const Name pattern = _vm.get<Name>(at + kNewName);
     _listed = ~size_t{0};
     int dir_fd = -1;
-    if (resolve_dir_fd(_cur_drive, _drives[_cur_drive].cwd, dir_fd) != kOk) return kFailed;
+    if (resolve_dir_fd(drv, _drives[drv].cwd, dir_fd) != kOk) return kFailed;
     struct FdGuard {
         int fd;
         ~FdGuard() {
             if (fd >= 0) close(fd);
         }
     } guard{dir_fd};
+    const std::string dir_dos = std::string(1, static_cast<char>('A' + drv)) + ":" + _drives[drv].cwd;
 #if !defined(__linux__)
     std::string directory;
-    if (host_path(_drives[_cur_drive].cwd, directory) != kOk) return kFailed;
+    if (host_path(dir_dos, directory) != kOk) return kFailed;
 #endif
-    if (!list(_drives[_cur_drive].cwd)) return kFailed;
+    if (!list(dir_dos)) return kFailed;
     bool any = false;
     for (const Entry& e : _listing) {
         if ((e.attribute & kDirectory) || !matches(f.name, e.name)) continue;
@@ -244,7 +288,8 @@ uint8_t Dos::fcb_each(uint32_t at, bool rename_them) {
         std::string name = name_of(to.padded), path;
         for (char& c : name) c = c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
         if (name.empty() || name.find_first_of("/\\:") != std::string::npos || name == "." || name == "..") return kFailed;
-        if (host_path(name, path) != kNoFile) return kFailed; // exists or invalid path
+        const std::string qualified_dst = std::string(1, static_cast<char>('A' + drv)) + ":" + name;
+        if (host_path(qualified_dst, path) != kNoFile) return kFailed; // exists or invalid path
 #if defined(__linux__)
         if (fstatat(dir_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) return kFailed;
         if (renameat(dir_fd, e.host.c_str(), dir_fd, name.c_str()) != 0) return kFailed;

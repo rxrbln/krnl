@@ -149,7 +149,7 @@ private:
     Mutex _isr_mutex;
     uint32_t _offered_half = 0, _accepted_half = 0;
     uint16_t _selected = 0, _config_vector = hw::kVirtioNoVector;
-    uint8_t _status = 0, _isr = 0;
+    uint8_t _status = 0, _isr = 0, _config_gen = 0;
 };
 
 } // namespace vrtl

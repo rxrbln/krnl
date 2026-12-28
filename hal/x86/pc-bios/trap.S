@@ -262,6 +262,11 @@ hal_trap_common:
     mov %ax, %fs
     mov %ax, %gs
 
+    /* Harden NMI/#MC landing in .Lvm_ring3_espfix while %ss == kGdtEspFix*8: convert %esp to flat linear address. */
+    mov %ss, %ax
+    cmp $0x10, %ax
+    jne .Ltrap_espfix
+.Ltrap_call:
     push %esp
     call hal_trap_handler
     add $4, %esp
@@ -273,6 +278,12 @@ hal_trap_common:
     popa
     add $8, %esp          /* pop vector + error_code */
     iret
+
+.Ltrap_espfix:
+    addl %ss:0, %esp      /* %ss:0 holds flat linear base of Cpu::vm86_stack */
+    mov $0x10, %ax
+    mov %ax, %ss
+    jmp .Ltrap_call
 
 /*
  * int hal_rdmsr_safe(uint32_t msr, uint64_t* out), cdecl.
@@ -437,8 +448,9 @@ hal_vm86_enter:
     pop %ds
     iret
 
-.Lvm_ring3_espfix:        /* 16-bit ring-3 SS: IRET from kGdtEspFix:0x200 so ESP[31:16] == 0 */
-    pushl %esi            /* kGdtEspFix * 8 */
+.Lvm_ring3_espfix:        /* 16-bit ring-3 SS: IRET from kGdtEspFix:0xE00 so ESP[31:16] == 0 */
+    pushl %esi            /* 4(%esp): kGdtEspFix * 8 (selector for atomic LSS) */
+    pushl $0xE00          /* 0(%esp): 0xE00 (offset for atomic LSS, leaves ~3.5 KiB stack headroom for NMI/#MC) */
     pushl 52(%eax)        /* guest ds */
     mov 48(%eax), %es
     mov 56(%eax), %fs
@@ -451,8 +463,7 @@ hal_vm86_enter:
     mov 24(%eax), %ebp
     mov 0(%eax), %eax
     pop %ds
-    pop %ss
-    mov $0x200, %esp
+    lss (%esp), %esp      /* atomically switch SS=kGdtEspFix*8 and ESP=0xE00 */
     iret
 
 /* [[noreturn]] void hal_vm86_return(uint32_t host_esp, Vm86TrapFrame* frame) */

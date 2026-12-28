@@ -14,6 +14,7 @@ namespace vrtl {
 
 void Nat::send_udp(uint32_t src, uint16_t sport, uint16_t dport, const uint8_t* data, size_t n, uint32_t dst) {
     uint8_t h[kUdpBytes];
+    if (n > 0xFFFFu - kIpBytes - sizeof(h)) return;
     const size_t all = n + sizeof(h);
     wr_be16(h, sport), wr_be16(h + 2, dport);
     wr_be16(h + 4, static_cast<uint16_t>(all));
@@ -97,8 +98,17 @@ void Nat::dhcp(const uint8_t* p, size_t n) {
     constexpr uint8_t kDiscover = 1, kOffer = 2, kRequest = 3, kDhcpAck = 5;
     if (n < kOptions || p[0] != 1 || rd_be32(p + 236) != kCookie) return;
     uint8_t type = 0;
-    for (size_t at = kOptions; at + 2 < n && p[at] != 255; at += p[at] ? 2u + p[at + 1] : 1u)
-        if (p[at] == 53) type = p[at + 2];
+    for (size_t at = kOptions; at < n && p[at] != 255;) {
+        if (p[at] == 0) {
+            ++at;
+            continue;
+        }
+        if (at + 1u >= n) break;
+        const size_t opt_len = p[at + 1u];
+        if (opt_len > n - at - 2u) break;
+        if (p[at] == 53 && opt_len >= 1u) type = p[at + 2u];
+        at += 2u + opt_len;
+    }
     if (type != kDiscover && type != kRequest) return;
     uint8_t out[300]{};
     out[0] = 2;

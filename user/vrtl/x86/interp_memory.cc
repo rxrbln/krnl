@@ -216,9 +216,10 @@ uint64_t Interpreter::load(uint64_t va, uint32_t bytes) {
     }
     uint64_t v = 0;
     for (uint32_t done = 0; done < bytes && _ok;) {
-        const Page* p = page(va + done, false);
+        const uint64_t cur = _mode == 8 ? (va + done) : ((va + done) & 0xFFFFFFFFu);
+        const Page* p = page(cur, false);
         if (!p) return 0;
-        const uint64_t at = (va + done) % kPageBytes;
+        const uint64_t at = cur % kPageBytes;
         const uint32_t n = kPageBytes - at < bytes - done ? static_cast<uint32_t>(kPageBytes - at) : bytes - done;
         if (p->host) memcpy(reinterpret_cast<uint8_t*>(&v) + done, p->host + at, n);
         else if (p->planes) {
@@ -273,11 +274,13 @@ void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
             }
         }
     }
+    const uint64_t last_va = _mode == 8 ? (va + bytes - 1u) : ((va + bytes - 1u) & 0xFFFFFFFFu);
     const Page* first = page(va, true);
-    if (!first || (!single && !page(va + bytes - 1u, true))) return; // all of it or nothing
+    if (!first || (!single && !page(last_va, true))) return; // all of it or nothing
     for (uint32_t done = 0; done < bytes;) {
-        const Page* p = done ? page(va + done, true) : first;
-        const uint64_t at = (va + done) % kPageBytes;
+        const uint64_t cur = _mode == 8 ? (va + done) : ((va + done) & 0xFFFFFFFFu);
+        const Page* p = done ? page(cur, true) : first;
+        const uint64_t at = cur % kPageBytes;
         const uint32_t n = kPageBytes - at < bytes - done ? static_cast<uint32_t>(kPageBytes - at) : bytes - done;
         if (p->host) {
             const uint8_t* const src = reinterpret_cast<const uint8_t*>(&v) + done;
@@ -397,7 +400,8 @@ size_t Interpreter::code(uint64_t va, const uint8_t*& p, uint8_t (&joined)[kMaxI
     memcpy(joined, p, n);
     p = joined;
     const bool prev_pf = _pf_fault;
-    const Page* next = page(va + n, false);
+    const uint64_t next_va = _mode == 8 ? (va + n) : ((va + n) & 0xFFFFFFFFu);
+    const Page* next = page(next_va, false);
     _ok = true; // it may be short enough
     if (!next || !next->host) {
         _pf_fault = prev_pf;
@@ -461,7 +465,7 @@ Interpreter::Cached* Interpreter::fetch() {
         if (!patched) {
             c.hits = 0, c.checked_gen = 0, c.cr3 = 0, c.region = nullptr;
             if (!known) {
-                if (n < kMaxInsn) page(va + n, false), _ok = true;
+                if (n < kMaxInsn) page(_mode == 8 ? (va + n) : ((va + n) & 0xFFFFFFFFu), false), _ok = true;
                 return c.va = ~0ull, nullptr;
             }
         } else {

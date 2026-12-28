@@ -12,16 +12,21 @@ class VirtioWorkers : public VirtioDevice {
 protected:
     VirtioWorkers(Vm& vm, const PciId& id, uint64_t features, uint32_t queues, uint32_t threads = 4)
         : VirtioDevice(vm, id, features, queues), _threads(new Thread[threads]), _queue_active(new uint32_t[queues ? queues : 1u]{}), _thread_count(threads) {}
-    ~VirtioWorkers() override { delete[] _threads; delete[] _queue_active; }
+    ~VirtioWorkers() override {
+        stop();
+        delete[] _threads;
+        delete[] _queue_active;
+    }
 
     // Carries out a request and returns how many bytes it wrote.
     virtual size_t request(uint32_t queue, Chain& chain) = 0;
     void reset() override;
+    void stop();
 
 private:
     void start() override;
     void notify(uint32_t queue) override {
-        if (queue < 32u) __atomic_or_fetch(&_notified, uint32_t{1} << queue, __ATOMIC_RELEASE);
+        if (queue < 64u) __atomic_or_fetch(&_notified[queue >> 5], uint32_t{1} << (queue & 31u), __ATOMIC_RELEASE);
         _work.signal(1);
     }
     void work();
@@ -32,8 +37,9 @@ private:
     uint32_t* _queue_active;
     uint32_t _thread_count;
     Event _work;
-    uint32_t _notified = 0;
+    uint32_t _notified[2]{};
     uint32_t _idle = 0, _busy = 0, _worker_next = 0; // threads, requests, queue cursor
+    bool _stopping = false;
 };
 
 } // namespace vrtl

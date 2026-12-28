@@ -199,6 +199,7 @@ struct AmdSvm {
         uint64_t npt_root_pa = 0;
         int32_t  iommu_dom = -1;
         uint32_t map_changes = 0; // of the nested page tables, which may leave stale entries in the TLBs
+        Vm*      next = nullptr;
         Vcpu*    vcpus = nullptr;
     };
 
@@ -211,6 +212,7 @@ struct AmdSvm {
         uint32_t     map_changes = 0;      // that this ASID knows
         uint64_t     asid_round = 0;
         uint32_t     dirty = kCleanSupported; // VMCB clean_bits groups modified by software
+        bool         flush_tlb = false;    // guest paging registers changed via set_regs()
         bool         uses_dr = false;      // the guest has touched DR0-DR3
         uint64_t     tsc_aux = 0;          // guest IA32_TSC_AUX when RDTSCP is passed through
         uint64_t     pending = 0;          // event whose delivery an exit interrupted, as for EVENTINJ
@@ -237,6 +239,7 @@ struct AmdSvm {
     uint64_t iopm_pa = 0;  // I/O permission map, all ports intercepted
     uint64_t msrpm_pa = 0; // MSR permission map: only what VMLOAD and the VMCB switch is the guest's
     uintptr_t phys_base = 0;
+    Vm*      vms = nullptr;
 
     PhysAddr (*alloc_page)() = nullptr;
     void (*free_page)(PhysAddr) = nullptr;
@@ -253,10 +256,34 @@ struct AmdSvm {
         asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(leaf), "c"(0u));
     }
 
+    static constexpr bool is_canonical(uint64_t addr) {
+        const uint64_t top = addr >> 47;
+        return top == 0 || top == 0x1FFFFULL;
+    }
+
     void init_cpu(uint64_t hsave_pa) {
         if (!available || !hsave_pa) return;
         wrmsr(hw::kMsrEfer, rdmsr(hw::kMsrEfer) | hw::kEferSvme);
         wrmsr(kMsrVmHsavePa, hsave_pa);
+    }
+
+    static void leave_cpu() {
+        const uint64_t efer = rdmsr(hw::kMsrEfer);
+        if ((efer & hw::kEferSvme) == 0ULL) return;
+        asm volatile("stgi" ::: "memory");
+        wrmsr(hw::kMsrEfer, efer & ~hw::kEferSvme);
+    }
+
+    // Force fresh ASID allocation and full VMCB reload on every live vCPU across S3/S4 sleep/resume.
+    void reset_vcpus_after_sleep() {
+        for (Vm* vm = vms; vm; vm = vm->next) {
+            for (Vcpu* v = vm->vcpus; v; v = v->next) {
+                v->cpu = ~0u;
+                v->asid_round = 0;
+                v->dirty = kCleanSupported;
+                v->flush_tlb = true;
+            }
+        }
     }
 
     static void pass_msr(uint8_t* msrpm, uint32_t msr) {
@@ -273,6 +300,7 @@ struct AmdSvm {
         npt_available = false;
         svm_rev = 0;
         max_asid = 0;
+        vms = nullptr;
         if (!iopm || !msrpm || !bsp_hsave_pa) return;
 
         uint32_t a = 0, b = 0, c = 0, d = 0;
@@ -324,6 +352,8 @@ struct AmdSvm {
         *vm = Vm{};
         vm->npt_root_pa = pas[1];
         memset(at<void>(pas[1]), 0, 4096u);
+        vm->next = vms;
+        vms = vm;
         return vm;
     }
 
@@ -390,6 +420,12 @@ struct AmdSvm {
     }
 
     void destroy_vm(Vm& vm) {
+        for (Vm** pp = &vms; *pp; pp = &(*pp)->next) {
+            if (*pp == &vm) {
+                *pp = vm.next;
+                break;
+            }
+        }
         for (Vcpu *v = vm.vcpus, *next; v; v = next) {
             next = v->next;
             const uint64_t pas[] = {v->vmcb_pa, v->fpu_pa, phys(v)};
@@ -424,19 +460,41 @@ struct AmdSvm {
     }
 
     bool set_regs(Vcpu& v, const abi::VmRegs& in) {
+        // Validate guest state per AMD APM Vol 2, 15.5 before touching VMCB / VMLOAD fields.
+        if (!is_canonical(in.cs.base) || !is_canonical(in.ds.base) || !is_canonical(in.es.base) || !is_canonical(in.ss.base) ||
+            !is_canonical(in.fs.base) || !is_canonical(in.gs.base) || !is_canonical(in.ldtr.base) || !is_canonical(in.tr.base) ||
+            !is_canonical(in.gdtr.base) || !is_canonical(in.idtr.base)) return false;
+        const uint64_t new_cr0 = in.cr0 & ~(kCr0Cd | kCr0Nw);
+        const uint64_t new_cr4 = in.cr4 & ~hw::kCr4Osxsave;
+        if ((new_cr0 >> 32) != 0 || (new_cr4 >> 32) != 0 || (new_cr4 & hw::kCr4Vmxe) != 0 || (in.efer >> 16) != 0) return false;
+        if ((new_cr0 & hw::kCr0Pg) && !(new_cr0 & hw::kCr0Pe)) return false;
+        const bool paged = (new_cr0 & hw::kCr0Pg) != 0;
+        if (paged && (in.efer & hw::kEferLme)) {
+            if (!(new_cr4 & hw::kCr4Pae)) return false;
+            if ((in.cs.attrib & (hw::kSegLong | hw::kSegDefault32)) == (hw::kSegLong | hw::kSegDefault32)) return false;
+        }
+        const uint64_t new_efer = (paged && (in.efer & hw::kEferLme) ? (in.efer | hw::kEferLma) : (in.efer & ~hw::kEferLma)) | hw::kEferSvme;
+        if ((new_efer & hw::kEferLma) && !is_canonical(in.rip)) return false;
+
         auto* vmcb = at<SvmVmcb>(v.vmcb_pa);
+        if (vmcb->cr3 != in.cr3 ||
+            ((vmcb->cr0 ^ new_cr0) & (hw::kCr0Pg | hw::kCr0Wp)) != 0 ||
+            ((vmcb->cr4 ^ new_cr4) & (hw::kCr4Pse | hw::kCr4Pae | hw::kCr4Pge)) != 0 ||
+            ((vmcb->efer ^ new_efer) & (hw::kEferLma | hw::kEferNxe)) != 0) {
+            v.flush_tlb = true;
+        }
         vmcb->rax = in.rax; v.regs.rbx = in.rbx; v.regs.rcx = in.rcx; v.regs.rdx = in.rdx;
         v.regs.rsi = in.rsi; v.regs.rdi = in.rdi; v.regs.rbp = in.rbp; vmcb->rsp = in.rsp;
         v.regs.r8  = in.r8;  v.regs.r9  = in.r9;  v.regs.r10 = in.r10; v.regs.r11 = in.r11;
         v.regs.r12 = in.r12; v.regs.r13 = in.r13; v.regs.r14 = in.r14; v.regs.r15 = in.r15;
         vmcb->rip = in.rip; vmcb->rflags = in.rflags | hw::kEflagsFixed;
-        vmcb->cr0 = in.cr0 & ~(kCr0Cd | kCr0Nw); vmcb->cr3 = in.cr3; vmcb->cr4 = in.cr4 & ~hw::kCr4Osxsave;
-        vmcb->efer = in.efer | hw::kEferSvme;
+        vmcb->cr0 = new_cr0; vmcb->cr3 = in.cr3; vmcb->cr4 = new_cr4;
+        vmcb->efer = new_efer;
         auto cp = [](const abi::VmSeg& s) { return SvmSegReg{s.selector, s.attrib, s.limit, s.base}; };
         vmcb->cs = cp(in.cs); vmcb->ds = cp(in.ds); vmcb->es = cp(in.es); vmcb->ss = cp(in.ss);
         vmcb->fs = cp(in.fs); vmcb->gs = cp(in.gs); vmcb->ldtr = cp(in.ldtr); vmcb->tr = cp(in.tr);
         vmcb->gdtr = cp(in.gdtr); vmcb->idtr = cp(in.idtr);
-        vmcb->cpl = static_cast<uint8_t>((in.ss.attrib >> 5) & 3u);
+        vmcb->cpl = !(new_cr0 & hw::kCr0Pe) ? 0u : (in.rflags & hw::kEflagsVm) ? 3u : static_cast<uint8_t>((in.ss.attrib >> 5) & 3u);
         vmcb->interrupt_shadow = 0;
         v.pending = 0;
         v.dirty |= kCleanCrx | kCleanDt | kCleanSeg;
@@ -445,7 +503,10 @@ struct AmdSvm {
 
     // Moves the guest behind the instruction that caused the exit, which ends the shadow of an STI before it.
     static constexpr uint64_t kStep = abi::kVmEventFault | hw::kVecDb;
-    uint8_t finish_insn(Vcpu& v, SvmVmcb* vmcb, uint32_t bytes) const { return skip_to(v, vmcb, next_rip && vmcb->next_rip > vmcb->rip ? vmcb->next_rip : vmcb->rip + bytes); }
+    uint8_t finish_insn(Vcpu& v, SvmVmcb* vmcb, uint32_t bytes) const {
+        const bool have_next = next_rip && vmcb->next_rip > vmcb->rip && (vmcb->next_rip - vmcb->rip) <= 15u;
+        return skip_to(v, vmcb, have_next ? vmcb->next_rip : vmcb->rip + bytes);
+    }
     // Behind an instruction that was intercepted, after which the CPU does not trap for a guest that single-steps
     static uint8_t skip_to(Vcpu& v, SvmVmcb* vmcb, uint64_t rip) {
         const uint8_t len = static_cast<uint8_t>(rip - vmcb->rip);
@@ -509,7 +570,8 @@ struct AmdSvm {
                 vmcb->guest_asid = asids.next++;
                 v.dirty |= kCleanAsid;
                 v.cpu = cpu, v.asid_round = asids.round, v.map_changes = changes;
-            } else if (v.map_changes != changes) {
+                v.flush_tlb = false;
+            } else if (v.map_changes != changes || v.flush_tlb) {
                 if (flush_by_asid) {
                     vmcb->tlb_control = kFlushAsid;
                 } else {
@@ -518,6 +580,7 @@ struct AmdSvm {
                     v.dirty |= kCleanAsid;
                 }
                 v.map_changes = changes;
+                v.flush_tlb = false;
             }
             if ((vmcb->cr0 & (kCr0Cd | kCr0Nw)) != 0 || (vmcb->cr4 & hw::kCr4Osxsave) != 0) {
                 vmcb->cr0 &= ~(kCr0Cd | kCr0Nw);
@@ -531,7 +594,10 @@ struct AmdSvm {
                 dr_loaded = true;
             }
             hal_svm_vmenter(v.vmcb_pa, &v.regs);
-            if (vmcb->exitintinfo & abi::kVmEventValid) v.pending = vmcb->exitintinfo & 0xFFFFFFFF80000FFFULL;
+            if (vmcb->exitcode != ~0ULL && (vmcb->exitintinfo & abi::kVmEventValid)) {
+                v.pending = (vmcb->exitintinfo & kEventMask) |
+                            ((vmcb->exitintinfo & abi::kVmEventError) ? (vmcb->exitintinfo & 0xFFFFFFFF00000000ULL) : 0ULL);
+            }
             again = resume_after(v, vmcb, out, host_mc);
             if (host_mc) break;
             if (again && ++internal_exits >= kMaxInternalExits) {

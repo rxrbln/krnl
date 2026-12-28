@@ -590,7 +590,7 @@ void Lowering::analyze() {
                 if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex), written |= gpr_bit(in.rm, bytes, in.rex);
                 used |= gpr_bit(in.reg, bytes, in.rex) | (1u << 1);
                 inf.conditional_step = true;
-            } else if ((op2 == 0xA3 || op2 == 0xAB || op2 == 0xB3 || op2 == 0xBB || op2 == 0xBA) && in.mod == 3 && (bytes == 2 || bytes == 4 || bytes == 8)) {
+            } else if ((op2 == 0xA3 || op2 == 0xAB || op2 == 0xB3 || op2 == 0xBB || (op2 == 0xBA && !jn.patched)) && in.mod == 3 && (bytes == 2 || bytes == 4 || bytes == 8)) {
                 const uint32_t bkind = op2 == 0xBA ? (in.reg & 7u) : ((op2 - 0xA3u) >> 3) + 4u;
                 if (bkind >= 4 && bkind <= 7) {
                     used |= gpr_bit(in.rm, bytes, in.rex);
@@ -606,7 +606,7 @@ void Lowering::analyze() {
                 written |= (1u << 0) | (1u << 2);
             } else if (op2 == 0x01 && ((in.mod != 3 && (in.reg & 7u) == 7) || (_mode64 && in.mod == 3 && (in.reg & 7u) == 7 && (in.rm & 7u) == 0))) { // INVLPG / SWAPGS
                 uses_mem = true, inf.retry = true;
-            } else if ((_shape.direct & 8u) && supports_sse(in)) {
+            } else if ((_shape.direct & 8u) && !(jn.patched && in.imm_bytes) && supports_sse(in)) {
                 const bool f2 = in.rep == 0xF2, f3 = in.rep == 0xF3, p66 = in.p66 && !f2 && !f3;
                 if ((op2 == 0x2A || op2 == 0x6E) && in.mod == 3) used |= gpr_bit(in.rm, in.size == 8 ? 8u : 4u, in.rex);
                 if (op2 == 0x7E && !f3 && in.mod == 3) written |= gpr_bit(in.rm, in.size == 8 ? 8u : 4u, in.rex);
@@ -801,6 +801,13 @@ void Lowering::analyze() {
                 fallback();
             }
             break;
+        case 0xAC: case 0xAD:
+            if (!in.rep && bytes <= gpr_bytes()) {
+                used |= 1u << 6, written |= (1u << 0) | (1u << 6), uses_mem = true, inf.retry = true;
+            } else {
+                fallback();
+            }
+            break;
         case 0xA8: case 0xA9:
             used |= gpr_bit(0, bytes, true), inf.writes = kAllFlags, writes_flags = true;
             break;
@@ -812,6 +819,7 @@ void Lowering::analyze() {
             const uint32_t smask = bytes == 8 ? 63u : 31u;
             const uint32_t by = op < 0xD0 ? static_cast<uint32_t>(in.imm) & smask : 1u;
             if (jn.patched) { fallback(); break; }
+            if (by == 0 && in.mod == 3) break;
             if (which == 0 || which == 1) {
                 if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex), written |= gpr_bit(in.rm, bytes, in.rex);
                 inf.conditional_step = true;
@@ -822,6 +830,9 @@ void Lowering::analyze() {
             inf.writes = kAllFlags, writes_flags = true;
             break;
         }
+        case 0xD7:
+            used |= (1u << 0) | (1u << 3), written |= 1u << 0, uses_mem = true, inf.retry = true;
+            break;
         case 0xD2: case 0xD3:
             if (which >= 4 && (bytes == 4 || bytes == 8)) {
                 used |= 1u << 1;
@@ -842,6 +853,12 @@ void Lowering::analyze() {
         case 0xC9:
             used |= 1u << 5, written |= (1u << 4) | (1u << 5), uses_mem = true, inf.retry = true;
             break;
+        case 0xF5:
+            inf.reads = kCf, inf.writes = kCf, uses_flags = true, writes_flags = true;
+            break;
+        case 0xF8: case 0xF9:
+            inf.writes = kCf, writes_flags = true;
+            break;
         case 0xF6: case 0xF7:
             if (which < 2) {
                 if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex);
@@ -849,13 +866,15 @@ void Lowering::analyze() {
             } else if (which < 4) {
                 if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex), written |= gpr_bit(in.rm, bytes, in.rex);
                 if (which == 3) inf.writes = kAllFlags, writes_flags = true;
-            } else if (which <= 5 && (bytes == 4 || bytes == 8)) {
+            } else if (which <= 5) {
                 if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex);
-                used |= 1u << 0, written |= (1u << 0) | (1u << 2);
+                used |= 1u << 0;
+                written |= bytes == 1 ? (1u << 0) : static_cast<uint16_t>((1u << 0) | (1u << 2));
                 inf.writes = kAllFlags, writes_flags = true;
-            } else if (which >= 6 && (bytes == 4 || bytes == 8) && _b.wide) {
+            } else if (bytes <= 2 || _b.wide) {
                 if (in.mod == 3) used |= gpr_bit(in.rm, bytes, in.rex);
-                used |= (1u << 0) | (1u << 2), written |= (1u << 0) | (1u << 2);
+                used |= bytes == 1 ? (1u << 0) : static_cast<uint16_t>((1u << 0) | (1u << 2));
+                written |= bytes == 1 ? (1u << 0) : static_cast<uint16_t>((1u << 0) | (1u << 2));
                 inf.retry = true;
             } else {
                 fallback();
@@ -1247,7 +1266,7 @@ void CodeArena::reset() {
 uint8_t* CodeArena::alloc(size_t bytes, size_t align, Chunk*& out_chunk, uint8_t*& out_rx) {
     out_chunk = nullptr;
     out_rx = nullptr;
-    if (unavailable || !bytes) return nullptr;
+    if (unavailable || !bytes || bytes > kMaxBytes) return nullptr;
     // Allocate only from the active tail chunk so sealed older chunks are never re-toggled RW->RX.
     if (!chunks.empty()) {
         Chunk& c = chunks.back();
@@ -1381,8 +1400,10 @@ Jit::Jit(Interpreter& interpreter) : _i(interpreter) {}
 Jit::~Jit() = default;
 void Jit::set_compile_cache(std::unique_ptr<CompileCache> c) { _compile_cache = std::move(c); }
 
-static bool load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<JitSym>& symbols, const char* entry, void*& out_addr, void*& out_gp, CompileCache& cc) {
-    if (arena.unavailable || o.data.n || o.bss || o.imports.n || o.dataRelocs.n) return false;
+enum class ArenaLoad { kOk, kFallback, kFatal };
+
+static ArenaLoad load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<JitSym>& symbols, const char* entry, void*& out_addr, void*& out_gp, CompileCache& cc) {
+    if (arena.unavailable || o.data.n || o.bss || o.imports.n || o.dataRelocs.n) return ArenaLoad::kFallback;
     const u32 plt_ent = pltStubSize(t), got_ent = t.wordBits() / 8u;
     ::Vec<u32>& ext_fns = cc.ext_fns;
     ::Vec<void*>& ext_addrs = cc.ext_addrs;
@@ -1390,32 +1411,34 @@ static bool load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<JitSy
     ext_fns.n = 0, ext_addrs.n = 0;
     fn_slot.assign(o.funcs.n, -1);
     for (const Reloc& rel : o.relocs) {
-        if (rel.skind == RS_DATA && o.dataSec[rel.sym] == Global::NONE) return false;
+        if (rel.skind == RS_DATA && o.dataSec[rel.sym] == Global::NONE) return ArenaLoad::kFallback;
         if ((rel.skind != RS_FUNC && rel.skind != RS_FDESC) || o.funcs[rel.sym].emitted || fn_slot[rel.sym] >= 0) continue;
         void* addr = nullptr;
         const std::string_view sv(S(o.funcs[rel.sym].name));
         for (const JitSym& sym : symbols)
             if (sym.name && sv == sym.name) { addr = sym.addr; break; }
-        if (!addr) return false;
+        if (!addr) return ArenaLoad::kFallback;
         fn_slot[rel.sym] = static_cast<i32>(ext_fns.n);
         ext_fns.push(rel.sym);
         ext_addrs.push(addr);
     }
-    if (ext_fns.n && !plt_ent) return false;
+    if (ext_fns.n && !plt_ent) return ArenaLoad::kFallback;
     const u32 plt_base = static_cast<u32>(alignUp(o.text.n, 16));
-    if (ext_fns.n) {
-        o.text.resize(plt_base + ext_fns.n * plt_ent);
-        for (u32 s = 0; s < o.funcs.n; ++s)
-            if (fn_slot[s] >= 0) o.funcs[s].off = plt_base + static_cast<u32>(fn_slot[s]) * plt_ent;
-    }
-    const u64 ro_off = alignUp(o.text.n, 16);
+    const u64 text_sz = ext_fns.n ? static_cast<u64>(plt_base) + static_cast<u64>(ext_fns.n) * plt_ent : o.text.n;
+    const u64 ro_off = alignUp(text_sz, 16);
     const u64 relro_off = alignUp(ro_off + o.rodata.n, 16);
     const u64 got_off = alignUp(relro_off + o.relro.n, got_ent);
     const u64 total = got_off + static_cast<u64>(got_ent) * ext_fns.n;
+    if (!total || total > CodeArena::kMaxBytes) return ArenaLoad::kFallback;
     CodeArena::Chunk* chunk = nullptr;
     uint8_t* rx_mem = nullptr;
     uint8_t* const rw_mem = arena.alloc(static_cast<size_t>(total), 16, chunk, rx_mem);
-    if (!rw_mem || !rx_mem || !chunk) return false;
+    if (!rw_mem || !rx_mem || !chunk) return ArenaLoad::kFallback;
+    if (ext_fns.n) {
+        o.text.resize(static_cast<u32>(text_sz));
+        for (u32 s = 0; s < o.funcs.n; ++s)
+            if (fn_slot[s] >= 0) o.funcs[s].off = plt_base + static_cast<u32>(fn_slot[s]) * plt_ent;
+    }
     Layout L{};
     L.textVA = reinterpret_cast<uintptr_t>(rx_mem);
     L.roVA = L.textVA + ro_off;
@@ -1428,7 +1451,7 @@ static bool load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<JitSy
             stub.n = 0;
             if (!emitPltStub(stub, t, L.textVA + plt_base + static_cast<u64>(k) * plt_ent, L.textVA + got_off + static_cast<u64>(k) * got_ent)) {
                 (void)arena.seal(*chunk);
-                return false;
+                return ArenaLoad::kFatal;
             }
             memcpy(o.text.p + plt_base + static_cast<u64>(k) * plt_ent, stub.p, stub.n);
             const uintptr_t a = reinterpret_cast<uintptr_t>(ext_addrs[k]);
@@ -1448,16 +1471,16 @@ static bool load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<JitSy
         __builtin___clear_cache(reinterpret_cast<char*>(rx_mem), reinterpret_cast<char*>(rx_mem + o.text.n));
 #endif
     }
-    if (!arena.seal(*chunk)) return false;
+    if (!arena.seal(*chunk)) return ArenaLoad::kFatal;
     const std::string_view ev(entry);
     for (u32 k = 0; k < o.funcs.n; ++k) {
         if (o.funcs[k].emitted && ev == S(o.funcs[k].name)) {
             out_addr = reinterpret_cast<void*>(funcAddr(o, L, k));
             out_gp = reinterpret_cast<void*>(static_cast<uintptr_t>(L.roVA));
-            return out_addr != nullptr;
+            return out_addr ? ArenaLoad::kOk : ArenaLoad::kFatal;
         }
     }
-    return false;
+    return ArenaLoad::kFatal;
 }
 
 bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit) {
@@ -1556,11 +1579,13 @@ bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit) {
         clearFatalTrap();
         if (!compiled) return false;
         void *fn_addr = nullptr, *fn_gp = nullptr;
-        if (load_in_arena(*arena, object, *t, symbols, kEntry, fn_addr, fn_gp, *cc)) {
+        const ArenaLoad al = load_in_arena(*arena, object, *t, symbols, kEntry, fn_addr, fn_gp, *cc);
+        if (al == ArenaLoad::kOk) {
             set_entry(fn_addr, fn_gp);
             r.image.reset();
             return r.code != nullptr;
         }
+        if (al == ArenaLoad::kFatal) return false;
         auto image = std::make_unique<JitImage>();
         resetDiagErrors();
         setFatalTrap(&jb, &error);

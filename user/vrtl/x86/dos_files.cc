@@ -238,11 +238,24 @@ bool Dos::add_drive(char letter, const char* path, bool read_only, bool is_cd) {
         fprintf(stderr, "vrtl: cannot mount %c: at %s: %s\n", 'A' + idx, path, strerror(errno));
         return false;
     }
+    std::string resolved(path);
+    if (resolved[0] != '/') {
+        char cwd_buf[1024]{};
+        if (::getcwd(cwd_buf, sizeof(cwd_buf))) {
+            std::string base(cwd_buf);
+            if (resolved == ".") resolved = base;
+            else if (resolved.size() >= 2u && resolved[0] == '.' && resolved[1] == '/')
+                resolved = (base == "/" ? base : base + "/") + resolved.substr(2u);
+            else
+                resolved = (base == "/" ? base : base + "/") + resolved;
+        }
+    }
+    while (resolved.size() > 1u && resolved.back() == '/') resolved.pop_back();
     if (S_ISREG(st.st_mode) && is_cd) {
         const size_t plen = strlen(path);
         if (plen > 4 && !strcasecmp(path + plen - 4, ".cue")) {
             if (!parse_cue(path, d)) return fprintf(stderr, "vrtl: %s is not a valid CUE sheet\n", path), false;
-            d.root = path, d.mounted = true, d.read_only = true, d.is_cd = true;
+            d.root = resolved, d.mounted = true, d.read_only = true, d.is_cd = true;
             return true;
         }
         const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
@@ -255,7 +268,7 @@ bool Dos::add_drive(char letter, const char* path, bool read_only, bool is_cd) {
         uint32_t root_lba = 0, root_size = 0;
         memcpy(&root_lba, pvd + 158, 4);
         memcpy(&root_size, pvd + 166, 4);
-        d.root = path, d.iso_fd = fd, d.iso_root_lba = root_lba, d.iso_root_size = root_size;
+        d.root = resolved, d.iso_fd = fd, d.iso_root_lba = root_lba, d.iso_root_size = root_size;
         d.iso_sector_size = 2048, d.iso_data_offset = 0;
         d.tracks.push_back({1, false, 0, static_cast<uint32_t>(st.st_size / 2048), 0, fd, 2048, 0});
         d.mounted = true, d.read_only = true, d.is_cd = true;
@@ -267,8 +280,7 @@ bool Dos::add_drive(char letter, const char* path, bool read_only, bool is_cd) {
     }
     const int fd = ::open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return fprintf(stderr, "vrtl: cannot open %s: %s\n", path, strerror(errno)), false;
-    d.root = path;
-    while (d.root.size() > 1u && d.root.back() == '/') d.root.pop_back();
+    d.root = resolved;
     d.dir_fd = fd, d.mounted = true, d.read_only = read_only || is_cd, d.is_cd = is_cd;
     return true;
 }
@@ -1113,15 +1125,20 @@ void Dos::device_control() {
     switch (function) {
     case 0x00: {
         const bool terminal = f->fd == 2 ? isatty(2) : _console.is_terminal();
-        const uint16_t info = f->kind == File::kHost || (f->kind == File::kConsole && !terminal) ? 0x0002 : f->kind == File::kNull ? 0x8084 : 0x80D3;
+        uint16_t info = 0x80D3;
+        if (f->kind == File::kIso) info = static_cast<uint16_t>(f->iso_drive & 0x3Fu);
+        else if (f->kind == File::kHost) info = static_cast<uint16_t>(f->drive & 0x3Fu);
+        else if (f->kind == File::kConsole && !terminal) info = 0x0002;
+        else if (f->kind == File::kNull) info = 0x8084;
         return set16(_g->rdx, info), result(info);
     }
     case 0x01: return set_flag(kEflagsCf, false);
     case 0x06: {
         uint16_t code = 0;
         bool ready = f->kind != File::kConsole || !_console.is_terminal() || !_input.empty() || key(false, code);
-        if (f->kind == File::kIso) return fail(kDenied);
-    if (f->kind == File::kHost) {
+        if (f->kind == File::kIso) {
+            ready = f->iso_pos < f->iso_size;
+        } else if (f->kind == File::kHost) {
             const off_t now = lseek(f->fd, 0, SEEK_CUR);
             struct stat st{};
             ready = fstat(f->fd, &st) == 0 && now < st.st_size;

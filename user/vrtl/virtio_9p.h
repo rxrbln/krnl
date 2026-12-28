@@ -15,6 +15,7 @@ class Virtio9p : public VirtioWorkers {
 public:
     // Prints why it cannot share the directory.
     static Virtio9p* open(Vm& vm, const ShareSpec& spec);
+    ~Virtio9p() override { stop(); }
 
 private:
     struct Fid {

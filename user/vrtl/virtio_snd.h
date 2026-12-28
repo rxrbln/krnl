@@ -16,6 +16,7 @@ namespace vrtl {
 class VirtioSound : public VirtioDevice {
 public:
     explicit VirtioSound(Vm& vm);
+    ~VirtioSound() override;
 
 private:
     static constexpr uint32_t kOutStreams = 4, kInStream = 4, kStreams = 5;
@@ -43,6 +44,7 @@ private:
     void work();
     bool take(uint32_t queue, Chain& chain);
     void give(uint32_t queue, const Chain& chain, size_t written);
+    void flush_queues();
     uint32_t request(const Chain& chain, Chain& answer, size_t& written);
     uint32_t set_params(const hw::VirtioSoundPcmParams& p, Stream& s);
     void queue_samples(Chain& chain, uint32_t limit, bool rx);
@@ -58,6 +60,8 @@ private:
     Mutex _mutex; // while the thread works
     SoundIn _in;
     Stream _streams[kStreams];
+    uint32_t _dirty_queues = 0;
+    bool _stopping = false;
 };
 
 } // namespace vrtl

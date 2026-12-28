@@ -34,12 +34,21 @@ bool names(const Chain& chain, size_t at, std::string* to, size_t count) {
     constexpr size_t kMaxNames = 2u * (kPathMax + 1u);
     const size_t avail = chain.readable() > at ? chain.readable() - at : 0;
     if (avail > kMaxNames) return false;
-    std::string all(avail, '\0');
-    chain.read(at, all.data(), all.size());
+    char stack_buf[512];
+    std::string heap_buf;
+    const char* buf = stack_buf;
+    if (avail <= sizeof(stack_buf)) {
+        chain.read(at, stack_buf, avail);
+    } else {
+        heap_buf.resize(avail);
+        chain.read(at, heap_buf.data(), avail);
+        buf = heap_buf.data();
+    }
+    const std::string_view all(buf, avail);
     for (size_t from = 0; count--; ++to) {
         const size_t end = all.find('\0', from);
         if (end == all.npos) return false;
-        *to = all.substr(from, end - from);
+        to->assign(buf + from, end - from);
         from = end + 1;
     }
     return true;
@@ -153,9 +162,12 @@ uint64_t VirtioFs::add(ShareFilePtr file) {
 }
 
 void VirtioFs::release(uint64_t handle) {
-    const ShareFilePtr last = file(handle); // closed without the lock
+    ShareFilePtr last; // closed without the lock
     Guard guard(_mutex);
-    _files.erase(handle);
+    if (const auto it = _files.find(handle); it != _files.end()) {
+        last = std::move(it->second);
+        _files.erase(it);
+    }
 }
 
 void VirtioFs::reset() {
@@ -465,6 +477,7 @@ int VirtioFs::carry_out(const FuseInHeader& h, Chain& chain, size_t& written) {
     case 46u: { // FUSE_LSEEK
         struct { uint64_t fh, offset; uint32_t whence, pad; } in{};
         if (!chain.get(kIn, in)) return EINVAL;
+        if (in.whence != SEEK_SET && in.whence != SEEK_CUR && in.whence != SEEK_END) return EINVAL;
         const ShareFilePtr f = file(in.fh);
         if (!f || f->fd < 0) return EBADF;
         const off_t pos = lseek(f->fd, static_cast<off_t>(in.offset), static_cast<int>(in.whence));

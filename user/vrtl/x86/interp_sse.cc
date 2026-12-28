@@ -142,7 +142,8 @@ bool Interpreter::step_sse(const Insn& in) {
             return x;
         }
         const uint64_t va = linear(in.seg, offset(in), 16, false);
-        x.u64[0] = load(va, 8), x.u64[1] = load(va + 8u, 8);
+        const uint64_t va2 = _mode == 8 ? (va + 8u) : ((va + 8u) & 0xFFFFFFFFu);
+        x.u64[0] = load(va, 8), x.u64[1] = load(va2, 8);
         return x;
     };
     auto st128 = [&](const Xmm& x) {
@@ -152,7 +153,11 @@ bool Interpreter::step_sse(const Insn& in) {
             return;
         }
         const uint64_t va = linear(in.seg, offset(in), 16, true);
-        store(va, 8, x.u64[0]), store(va + 8u, 8, x.u64[1]);
+        if (!_ok) return;
+        const uint64_t va2 = _mode == 8 ? (va + 8u) : ((va + 8u) & 0xFFFFFFFFu);
+        const uint64_t end_va = _mode == 8 ? (va + 15u) : ((va + 15u) & 0xFFFFFFFFu);
+        if ((va & 0xFFFu) + 16u > 4096u && (!page(va, true) || !page(end_va, true))) return;
+        store(va, 8, x.u64[0]), store(va2, 8, x.u64[1]);
     };
     auto ld64 = [&]() -> uint64_t {
         if (!mem) return is_mmx ? _x87.mm(rm) : _sse.xmm[rm][0];
@@ -589,7 +594,8 @@ bool Interpreter::step_sse(const Insn& in) {
             }
         } else if (sub == 2 || sub == 6) {
             for (uint32_t i = 0; i < 2; ++i) d.u64[i] = cnt >= 64 ? 0 : (sub == 2 ? d.u64[i] >> cnt : d.u64[i] << cnt);
-        } else if (sub == 3 || sub == 7) { // PSRLDQ / PSLLDQ (byte shift)
+        } else if (sub == 3 || sub == 7) { // PSRLDQ / PSLLDQ (byte shift, SSE2 only)
+            if (is_mmx) return false;
             Xmm out{};
             for (uint32_t i = 0; i < 16; ++i) {
                 if (sub == 3) out.u8[i] = i + cnt < 16 ? d.u8[i + cnt] : 0;
@@ -873,7 +879,8 @@ bool Interpreter::step_sse_38(const Insn& in) {
             return x;
         }
         const uint64_t va = linear(in.seg, offset(in), 16, false);
-        x.u64[0] = load(va, 8), x.u64[1] = load(va + 8u, 8);
+        const uint64_t va2 = _mode == 8 ? (va + 8u) : ((va + 8u) & 0xFFFFFFFFu);
+        x.u64[0] = load(va, 8), x.u64[1] = load(va2, 8);
         return x;
     };
     auto ld_sub = [&](uint32_t bytes) -> Xmm {
@@ -1131,7 +1138,8 @@ bool Interpreter::step_sse_3a(const Insn& in) {
             return x;
         }
         const uint64_t va = linear(in.seg, offset(in), 16, false);
-        x.u64[0] = load(va, 8), x.u64[1] = load(va + 8u, 8);
+        const uint64_t va2 = _mode == 8 ? (va + 8u) : ((va + 8u) & 0xFFFFFFFFu);
+        x.u64[0] = load(va, 8), x.u64[1] = load(va2, 8);
         return x;
     };
     auto ld64 = [&]() -> uint64_t {

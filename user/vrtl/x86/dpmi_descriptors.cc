@@ -15,7 +15,7 @@ enum : uint16_t { kNoDescriptor = 0x8011, kBadValue = 0x8021, kBadSelector = 0x8
 
 uint64_t* Dpmi::descriptor(uint32_t selector) {
     const uint32_t i = (selector & 0xFFFFu) >> 3;
-    return (selector & 4u) && i < _used.size() && _used[i] ? &_table[i] : nullptr;
+    return (selector & 7u) == 7u && i < _used.size() && _used[i] ? &_table[i] : nullptr;
 }
 
 bool Dpmi::protected_selector(uint32_t selector) const {
@@ -103,7 +103,7 @@ uint16_t Dpmi::descriptors(abi::x86::VmRegs& g) {
     if (function == 0x03) return low(g.rax, 8), uint16_t{0};
     if (function == 0x0D) {
         const uint32_t i = bx >> 3;
-        if ((bx & 4u) == 0 || i <= kHostSelector >> 3 || (i < _used.size() && _used[i])) return kNoDescriptor;
+        if ((bx & 7u) != 7u || i <= kHostSelector >> 3 || (i < _used.size() && _used[i])) return kNoDescriptor;
         if (i >= _used.size()) _used.resize(i + 1u), _table.resize(i + 1u);
         _used[i] = 1, _table[i] = make(0, 0, kSegData16);
         update(bx);
@@ -141,6 +141,7 @@ uint16_t Dpmi::descriptors(abi::x86::VmRegs& g) {
     }
     case 0x0B: return _vm.put(buffer, *d) ? 0 : kBadValue;
     case 0x0C: {
+        if (!_vm.at(buffer, sizeof(uint64_t))) return kBadValue;
         const uint64_t v = _vm.get<uint64_t>(buffer);
         if ((attributes(v) & (kRing3 | 0x10u)) != (kRing3 | 0x10u)) return kBadValue;
         *d = v;

@@ -10,6 +10,12 @@ void VirtioWorkers::start() {
     for (uint32_t i = 0; i < _thread_count; ++i) _threads[i].start<VirtioWorkers, &VirtioWorkers::work>(*this);
 }
 
+void VirtioWorkers::stop() {
+    if (__atomic_exchange_n(&_stopping, true, __ATOMIC_SEQ_CST)) return;
+    _work.signal(0);
+    for (uint32_t i = 0; i < _thread_count; ++i) _threads[i].join();
+}
+
 // running() is false: no thread takes another request.
 void VirtioWorkers::reset() {
     for (uint32_t i = 0; i < queues(); ++i) Guard(queue(i).mutex);
@@ -21,7 +27,7 @@ void VirtioWorkers::work() {
     if (!nq) return;
     uint32_t start = __atomic_fetch_add(&_worker_next, 1u, __ATOMIC_RELAXED) % nq;
     Chain chain;
-    for (;;) {
+    while (!__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE)) {
         const uint32_t seen = _work.count();
         bool any = false;
         auto drain = [&](uint32_t i) -> bool {
@@ -35,29 +41,34 @@ void VirtioWorkers::work() {
             }
             return true;
         };
-        uint32_t mask = nq <= 32u ? __atomic_exchange_n(&_notified, 0u, __ATOMIC_ACQ_REL) : 0u;
-        while (mask) {
-            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(mask));
-            mask &= mask - 1u;
-            if (i < nq) (void)drain(i);
+        if (nq <= 64u) {
+            for (uint32_t w = 0; w < (nq > 32u ? 2u : 1u); ++w) {
+                uint32_t mask = __atomic_exchange_n(&_notified[w], 0u, __ATOMIC_ACQ_REL);
+                while (mask) {
+                    const uint32_t i = w * 32u + static_cast<uint32_t>(__builtin_ctz(mask));
+                    mask &= mask - 1u;
+                    if (i < nq) (void)drain(i);
+                }
+            }
         }
         if (!any) {
-            for (uint32_t k = 0; k < nq; ++k) (void)drain((start + k) % nq);
+            for (uint32_t k = 0; k < nq && !__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE); ++k) (void)drain((start + k) % nq);
         }
         if (any) {
             start = (start + 1u) % nq;
             continue;
         }
+        if (__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE)) break;
         __atomic_add_fetch(&_idle, 1u, __ATOMIC_SEQ_CST);
         bool waits = false;
-        for (uint32_t k = 0; k < nq && running(); ++k) {
+        for (uint32_t k = 0; k < nq && running() && !__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE); ++k) {
             const uint32_t i = (start + k) % nq;
             if (__atomic_load_n(&_queue_active[i], __ATOMIC_ACQUIRE)) continue;
             Guard guard(queue(i).mutex);
-            if (__atomic_load_n(&_queue_active[i], __ATOMIC_ACQUIRE)) continue;
+            if (!running() || __atomic_load_n(&_queue_active[i], __ATOMIC_ACQUIRE)) continue;
             waits |= queue(i).ask(_vm, true);
         }
-        if (!waits) _work.wait(seen);
+        if (!waits && !__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE)) _work.wait(seen);
         __atomic_sub_fetch(&_idle, 1u, __ATOMIC_SEQ_CST);
     }
 }
@@ -65,7 +76,7 @@ void VirtioWorkers::work() {
 bool VirtioWorkers::take(uint32_t i, Chain& chain) {
     Virtqueue& q = queue(i);
     Guard guard(q.mutex);
-    if (!running() || !q.pop(_vm, chain)) return false;
+    if (__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE) || !running() || !q.pop(_vm, chain)) return false;
     (void)q.ask(_vm, false);
     __atomic_add_fetch(&_queue_active[i], 1u, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&_busy, 1u, __ATOMIC_SEQ_CST);
@@ -81,16 +92,16 @@ bool VirtioWorkers::finish_and_take(uint32_t i, uint16_t head, size_t written, C
         q.put(_vm, head, written);
         if (++pending >= kMaxBatch) {
             q.publish(_vm);
-            interrupt(i);
+            if (running()) interrupt(i);
             pending = 0;
         }
-        if (running() && q.pop(_vm, next)) {
+        if (!__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE) && running() && q.pop(_vm, next)) {
             if (q.waiting(_vm) && __atomic_load_n(&_idle, __ATOMIC_RELAXED)) _work.signal(1);
             return true;
         }
         if (pending) {
             q.publish(_vm);
-            interrupt(i);
+            if (running()) interrupt(i);
             pending = 0;
         }
     }

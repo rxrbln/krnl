@@ -83,11 +83,16 @@ struct ShadowTables {
         }
     }
 
-    template <class Memory> void invalidate(Memory& m, uint32_t va) {
+    // Returns true if a whole 4 MiB shadow PDE covering a large page was dropped (caller must flush more than one 4 KiB TLB entry).
+    template <class Memory> bool invalidate(Memory& m, uint32_t va) {
         uint32_t& pde = m.template at<uint32_t>(root)[va >> 22];
-        if (!(pde & kPresent)) return;
-        if (pde & kHasLarge) drop(m, pde);
-        else m.template at<uint32_t>(pde & kFrame)[va >> 12 & 1023u] = 0;
+        if (!(pde & kPresent)) return false;
+        if (pde & kHasLarge) {
+            drop(m, pde);
+            return true;
+        }
+        m.template at<uint32_t>(pde & kFrame)[va >> 12 & 1023u] = 0;
+        return false;
     }
 
 private:

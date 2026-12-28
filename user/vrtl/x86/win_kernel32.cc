@@ -848,7 +848,8 @@ uint32_t Win::k32_sleep(Machine& machine, abi::x86::VmRegs& regs) {
     if (_threads.size() > 1u) {
         regs.rax = 0;
         if (ms > 0) _threads[_cur_thread].sleep_until_ns = qpc_now() * 1000ull + static_cast<uint64_t>(ms) * 1'000'000ull;
-        if (yield_thread(machine, regs, ms > 0)) return 0;
+        (void)yield_thread(machine, regs, ms > 0);
+        return 0;
     }
     if (ms > 0) poll(nullptr, 0, static_cast<int>(ms > 50u ? 50u : ms));
     return 0;
@@ -896,8 +897,21 @@ uint32_t Win::k32_get_current_thread_id(Machine&, abi::x86::VmRegs&) {
 
 uint32_t Win::k32_tls_alloc(Machine&, abi::x86::VmRegs&) {
     constexpr size_t kMaxTls = 1088u;
+    auto zero_slot_all = [&](size_t idx) {
+        if (_tls_vals.size() <= idx) _tls_vals.resize(idx + 1u, 0u);
+        _tls_vals[idx] = 0u;
+        for (size_t t = 0; t < _threads.size(); ++t) {
+            if (t == _cur_thread) continue;
+            if (_threads[t].tls_vals.size() <= idx) _threads[t].tls_vals.resize(idx + 1u, 0u);
+            _threads[t].tls_vals[idx] = 0u;
+        }
+    };
     for (size_t i = 0; i < _tls_used.size(); ++i) {
-        if (!_tls_used[i]) { _tls_used[i] = true; _tls_vals[i] = 0; return static_cast<uint32_t>(i); }
+        if (!_tls_used[i]) {
+            _tls_used[i] = true;
+            zero_slot_all(i);
+            return static_cast<uint32_t>(i);
+        }
     }
     if (_tls_used.size() >= kMaxTls) {
         set_last_error(8u /* ERROR_NOT_ENOUGH_MEMORY */);
@@ -905,24 +919,40 @@ uint32_t Win::k32_tls_alloc(Machine&, abi::x86::VmRegs&) {
     }
     const uint32_t idx = static_cast<uint32_t>(_tls_used.size());
     _tls_used.push_back(true);
-    _tls_vals.push_back(0);
+    zero_slot_all(idx);
     return idx;
 }
 
 uint32_t Win::k32_tls_free(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t idx = arg(regs, 0);
-    if (idx < _tls_used.size()) { _tls_used[idx] = false; return 1u; }
-    return 0;
+    if (idx < _tls_used.size() && _tls_used[idx]) {
+        _tls_used[idx] = false;
+        if (idx < _tls_vals.size()) _tls_vals[idx] = 0u;
+        for (size_t t = 0; t < _threads.size(); ++t) {
+            if (t != _cur_thread && idx < _threads[t].tls_vals.size()) _threads[t].tls_vals[idx] = 0u;
+        }
+        return 1u;
+    }
+    set_last_error(kErrInvalidParam);
+    return 0u;
 }
 
 uint32_t Win::k32_tls_get_value(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t idx = arg(regs, 0);
+    if (idx >= _tls_used.size() || !_tls_used[idx]) {
+        set_last_error(kErrInvalidParam);
+        return 0u;
+    }
+    set_last_error(0u);
     return idx < _tls_vals.size() ? _tls_vals[idx] : 0u;
 }
 
 uint32_t Win::k32_tls_set_value(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t idx = arg(regs, 0);
-    if (idx >= _tls_used.size()) return 0;
+    if (idx >= _tls_used.size() || !_tls_used[idx]) {
+        set_last_error(kErrInvalidParam);
+        return 0u;
+    }
     if (idx >= _tls_vals.size()) _tls_vals.resize(idx + 1u, 0u);
     _tls_vals[idx] = arg(regs, 1);
     return 1u;
@@ -1016,8 +1046,9 @@ uint32_t Win::k32_wait_single(Machine& machine, abi::x86::VmRegs& regs) {
             if (ms == 0) return 0x00000102u; // WAIT_TIMEOUT
             regs.rax = 0u;
             _threads[_cur_thread].wait_handle = hval;
-            (void)yield_thread(machine, regs, true);
-            return 0u;
+            _threads[_cur_thread].wait_deadline_ns = (ms == 0xFFFFFFFFu) ? 0ull : (qpc_now() * 1000ull + static_cast<uint64_t>(ms) * 1'000'000ull);
+            if (yield_thread(machine, regs, true)) return 0u;
+            return static_cast<uint32_t>(regs.rax);
         }
         return 0u;
     }
@@ -1030,8 +1061,9 @@ uint32_t Win::k32_wait_single(Machine& machine, abi::x86::VmRegs& regs) {
         if (_threads.size() > 1u) {
             regs.rax = 0u;
             _threads[_cur_thread].wait_handle = hval;
-            (void)yield_thread(machine, regs, true);
-            return 0u;
+            _threads[_cur_thread].wait_deadline_ns = (ms == 0xFFFFFFFFu) ? 0ull : (qpc_now() * 1000ull + static_cast<uint64_t>(ms) * 1'000'000ull);
+            if (yield_thread(machine, regs, true)) return 0u;
+            return static_cast<uint32_t>(regs.rax);
         }
     }
     return 0u; /* WAIT_OBJECT_0 */
@@ -1362,7 +1394,7 @@ void Win::load_registry() {
 
 void Win::save_registry() const {
     const DriveMap& cdrv = _drives['c' - 'a'];
-    if (cdrv.host_dir.empty() || cdrv.dir_fd < 0 || cdrv.cdrom) return;
+    if (cdrv.host_dir.empty() || cdrv.dir_fd < 0 || cdrv.read_only || cdrv.cdrom) return;
 #if defined(__linux__)
     (void)::mkdirat(cdrv.dir_fd, "Windows", 0755);
 #else

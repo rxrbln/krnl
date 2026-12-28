@@ -109,6 +109,8 @@ private:
     bool string(const Insn& in);
     uint32_t plane_run(const Insn& in, bool from, uint32_t most);
     uint32_t ram_run(const Insn& in, bool from, uint32_t most);
+    uint32_t ram_run_rev(const Insn& in, bool from, uint32_t most);
+    uint32_t ram_scan_cmp(const Insn& in, uint32_t most, bool& finished);
     bool string_io(const Insn& in);
     bool multiply(const Insn& in, const Operand& o);
     bool ports_allowed() const;

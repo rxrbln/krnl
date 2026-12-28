@@ -54,12 +54,12 @@ uint8_t Board::uart_io(uint32_t reg, bool write, uint8_t v) {
 
 uint32_t Board::pci_io(uint64_t gpa, uint64_t ecam, uint64_t ports, bool write, uint32_t bytes, uint32_t v) {
     if (!bytes || bytes > sizeof(v)) return 0;
-    if (gpa - ecam < PciBus::kEcamBytes) {
+    if (gpa >= ecam && gpa - ecam <= PciBus::kEcamBytes - bytes) {
         _pci.ecam(static_cast<uint32_t>(gpa - ecam), !write, bytes, v);
-    } else if (gpa - ports < PciBus::kPortsEnd) {
+    } else if (gpa >= ports && gpa - ports <= PciBus::kPortsEnd - bytes) {
         if (!write) v = ~0u;
         _pci.io(static_cast<uint16_t>(gpa - ports), !write, bytes, v);
-    } else if (bytes > sizeof(v) || !_pci.memory(gpa, !write, bytes, v)) {
+    } else if (!_pci.memory(gpa, !write, bytes, v)) {
         v = 0;
     }
     return v;
@@ -73,7 +73,7 @@ uint64_t Board::initrd_at(const Image& initrd) const {
 bool Board::place(uint64_t end, const Image& initrd, const std::vector<uint8_t>& tree, uint64_t& tree_at) {
     const uint64_t disk = initrd_at(initrd);
     tree_at = (disk - tree.size()) & ~(kMega - 1u);
-    if (initrd.size > _vm.ram_size() || tree.size() > disk - _vm.ram_base() || tree_at < end || !_vm.copy_to(disk, initrd.data, initrd.size) ||
+    if (initrd.size > _vm.ram_size() || tree.size() > disk - _vm.ram_base() || tree_at < _vm.ram_base() || tree_at < end || !_vm.copy_to(disk, initrd.data, initrd.size) ||
         !_vm.copy_to(tree_at, tree.data(), tree.size()))
         return fputs("vrtl: the memory is too small for the kernel and its data\n", stderr), false;
     return true;

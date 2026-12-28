@@ -14,10 +14,15 @@ VirtioGpu::VirtioGpu(Vm& vm, const char* title) : VirtioDevice(vm, {kVirtioPciVe
     usr::ring_init(_ring);
 }
 
+VirtioGpu::~VirtioGpu() {
+    __atomic_store_n(&_stopping, true, __ATOMIC_SEQ_CST);
+    _work.signal();
+    _thread.join();
+}
+
 void VirtioGpu::config_write(uint32_t at, uint32_t size, uint32_t v) {
     if (at == offsetof(VgpuConfig, events_clear) && size == 4u) {
-        Guard guard(_mutex);
-        _config.events_read &= ~v;
+        __atomic_and_fetch(&_config.events_read, ~v, __ATOMIC_RELAXED);
     }
 }
 
@@ -51,7 +56,7 @@ void VirtioGpu::work() {
     constexpr uint32_t kBatch = 16;
     Chain batch[kBatch];
     size_t batch_written[kBatch]{};
-    for (;;) {
+    while (!__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE)) {
         const uint32_t seen = _work.count();
         bool shown = false, dirty = false, poll_events = false;
         {
@@ -131,6 +136,7 @@ void VirtioGpu::work() {
             }
         }
         if (poll_events) events();
+        if (__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE)) break;
         _work.wait(seen, shown || dirty ? kFrameNs : kNever);
     }
 }
@@ -202,9 +208,14 @@ uint32_t VirtioGpu::control(const Chain& chain, Chain& answer, size_t& written) 
         VgpuResourceFlush f{};
         if (!chain.get(0, f) || !resource(f.resource_id)) return kVgpuRespErrResource;
         if (f.resource_id == _scanout) {
-            const uint32_t vy0 = f.r.y > _view.y ? f.r.y - _view.y : 0u;
-            const uint32_t vy1 = f.r.y + f.r.height > _view.y ? f.r.y + f.r.height - _view.y : 0u;
-            mark_dirty(vy0, vy1 < _view.height ? vy1 : _view.height);
+            const uint64_t fy0 = f.r.y;
+            const uint64_t fy1 = fy0 + f.r.height;
+            const uint64_t view_y = _view.y;
+            const uint64_t vy0 = fy0 > view_y ? fy0 - view_y : 0u;
+            const uint64_t vy1 = fy1 > view_y ? fy1 - view_y : 0u;
+            const uint32_t cy0 = vy0 < _view.height ? static_cast<uint32_t>(vy0) : _view.height;
+            const uint32_t cy1 = vy1 < _view.height ? static_cast<uint32_t>(vy1) : _view.height;
+            mark_dirty(cy0, cy1);
         }
         return kVgpuRespOkNoData;
     }
@@ -250,8 +261,9 @@ uint32_t VirtioGpu::attach(const Chain& chain) {
     Resource* const r = resource(a.resource_id);
     if (!r) return kVgpuRespErrResource;
     if (a.nr_entries > kMostEntries) return kVgpuRespErrParameter;
-    r->backing.resize(a.nr_entries);
     const size_t bytes = size_t{a.nr_entries} * sizeof(VgpuMemEntry);
+    if (chain.readable() < head || bytes > chain.readable() - head) return kVgpuRespErrUnspec;
+    r->backing.resize(a.nr_entries);
     if (chain.read(head, r->backing.data(), bytes) == bytes) return kVgpuRespOkNoData;
     r->backing.clear();
     return kVgpuRespErrUnspec;
@@ -265,6 +277,7 @@ bool VirtioGpu::read_backing(const Resource& r, uint64_t at, void* to, size_t n)
             continue;
         }
         const size_t part = e.length - at < n ? static_cast<size_t>(e.length - at) : n;
+        if (at > ~uint64_t{0} - e.addr) return false;
         const uint8_t* const from = _vm.at(e.addr + at, part);
         if (!from) return false;
         memcpy(out, from, part);
@@ -317,17 +330,21 @@ uint32_t VirtioGpu::transfer(const VgpuTransferToHost2d& t) {
     if (t.r.x > r->width || t.r.width > r->width - t.r.x || t.r.y > r->height || t.r.height > r->height - t.r.y) return kVgpuRespErrParameter;
     const uint64_t stride = uint64_t{r->width} * 4u, row_bytes = uint64_t{t.r.width} * 4u, gap = stride - row_bytes;
     size_t bi = 0;
-    uint64_t boff = t.offset;
+    uint64_t boff = 0;
     auto advance = [&](uint64_t skip) -> bool {
-        while (bi < r->backing.size() && boff + skip >= r->backing[bi].length) {
-            skip -= r->backing[bi].length - boff;
+        while (bi < r->backing.size()) {
+            const uint64_t rem = r->backing[bi].length - boff;
+            if (skip < rem) {
+                boff += skip;
+                return true;
+            }
+            skip -= rem;
             boff = 0;
             ++bi;
         }
-        boff += skip;
-        return bi < r->backing.size() || !skip;
+        return skip == 0u;
     };
-    if (t.r.height && row_bytes && !advance(0)) return kVgpuRespErrUnspec;
+    if (t.r.height && row_bytes && !advance(t.offset)) return kVgpuRespErrUnspec;
     const uint32_t fmt = r->format;
     for (uint32_t y = 0; y < t.r.height; ++y) {
         uint32_t* const row = &r->pixels[size_t{t.r.y + y} * r->width + t.r.x];
@@ -338,6 +355,7 @@ uint32_t VirtioGpu::transfer(const VgpuTransferToHost2d& t) {
             const VgpuMemEntry& e = r->backing[bi];
             const size_t avail = static_cast<size_t>(e.length - boff);
             const size_t part = avail < left ? avail : left;
+            if (boff > ~uint64_t{0} - e.addr) return kVgpuRespErrUnspec;
             const uint8_t* const from = _vm.at(e.addr + boff, part);
             if (!from) return kVgpuRespErrUnspec;
             memcpy(out, from, part);
@@ -372,11 +390,11 @@ void VirtioGpu::cursor(const Chain& chain) {
         if (_cursor.shown) _cursor.pixels = r->pixels, _cursor.hot_x = c.hot_x, _cursor.hot_y = c.hot_y;
     }
     if (_cursor.shown) {
-        const int32_t top = static_cast<int32_t>(_cursor.y) - static_cast<int32_t>(_cursor.hot_y);
-        const int32_t bot = top + static_cast<int32_t>(kVgpuCursorSize);
-        const uint32_t cy0 = top > 0 ? static_cast<uint32_t>(top) : 0u;
-        const uint32_t cy1 = bot > 0 ? static_cast<uint32_t>(bot) : 0u;
-        mark_dirty(cy0, cy1 < _view.height ? cy1 : _view.height);
+        const int64_t top = static_cast<int64_t>(_cursor.y) - static_cast<int64_t>(_cursor.hot_y);
+        const int64_t bot = top + static_cast<int64_t>(kVgpuCursorSize);
+        const uint32_t cy0 = top <= 0 ? 0u : (top < _view.height ? static_cast<uint32_t>(top) : _view.height);
+        const uint32_t cy1 = bot <= 0 ? 0u : (bot < _view.height ? static_cast<uint32_t>(bot) : _view.height);
+        mark_dirty(cy0, cy1);
     } else {
         _dirty = true;
     }
@@ -405,10 +423,10 @@ void VirtioGpu::show() {
     }
     _last_cur_shown = _cursor.shown;
     if (_cursor.shown) {
-        const int32_t top = static_cast<int32_t>(_cursor.y) - static_cast<int32_t>(_cursor.hot_y);
-        const int32_t bot = top + static_cast<int32_t>(kVgpuCursorSize);
-        _last_cur_y0 = top > 0 ? static_cast<uint32_t>(top) : 0u;
-        _last_cur_y1 = bot > 0 ? (static_cast<uint32_t>(bot) < p.height ? static_cast<uint32_t>(bot) : p.height) : 0u;
+        const int64_t top = static_cast<int64_t>(_cursor.y) - static_cast<int64_t>(_cursor.hot_y);
+        const int64_t bot = top + static_cast<int64_t>(kVgpuCursorSize);
+        _last_cur_y0 = top <= 0 ? 0u : (top < p.height ? static_cast<uint32_t>(top) : p.height);
+        _last_cur_y1 = bot <= 0 ? 0u : (bot < p.height ? static_cast<uint32_t>(bot) : p.height);
         if (_last_cur_y0 < _last_cur_y1) {
             if (_last_cur_y0 < y0) y0 = _last_cur_y0;
             if (_last_cur_y1 > y1) y1 = _last_cur_y1;
@@ -424,12 +442,14 @@ void VirtioGpu::show() {
         }
     }
     for (uint32_t y = 0; _cursor.shown && y < kVgpuCursorSize; ++y) {
+        const int64_t at_y = static_cast<int64_t>(_cursor.y) - static_cast<int64_t>(_cursor.hot_y) + static_cast<int64_t>(y);
+        if (at_y < 0 || at_y >= static_cast<int64_t>(p.height)) continue;
         for (uint32_t x = 0; x < kVgpuCursorSize; ++x) {
-            const uint32_t at_x = _cursor.x - _cursor.hot_x + x, at_y = _cursor.y - _cursor.hot_y + y; // wrap to large values off the picture
-            if (at_x >= p.width || at_y >= p.height) continue;
+            const int64_t at_x = static_cast<int64_t>(_cursor.x) - static_cast<int64_t>(_cursor.hot_x) + static_cast<int64_t>(x);
+            if (at_x < 0 || at_x >= static_cast<int64_t>(p.width)) continue;
             const uint32_t c = _cursor.pixels[size_t{y} * kVgpuCursorSize + x], alpha = c >> 24;
             if (!alpha) continue;
-            uint32_t& to = p.pixels[size_t{at_y} * p.width + at_x];
+            uint32_t& to = p.pixels[size_t{static_cast<uint32_t>(at_y)} * p.width + static_cast<uint32_t>(at_x)];
             if (alpha == 255u) {
                 to = c & 0xFFFFFFu;
                 continue;
@@ -476,7 +496,7 @@ void VirtioGpu::events() {
                     Guard guard(_mutex);
                     if (static_cast<uint32_t>(e.a) != _disp_w || static_cast<uint32_t>(e.b) != _disp_h) {
                         _disp_w = static_cast<uint32_t>(e.a), _disp_h = static_cast<uint32_t>(e.b);
-                        _config.events_read |= 1u; // VIRTIO_GPU_EVENT_DISPLAY
+                        __atomic_or_fetch(&_config.events_read, 1u, __ATOMIC_RELEASE); // VIRTIO_GPU_EVENT_DISPLAY
                         changed = true;
                     }
                 }

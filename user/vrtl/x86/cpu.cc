@@ -354,6 +354,7 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
             // DOS programs under DPMI/V86 (e.g. SPEEDSYS) execute HLT with IF=0 as a V86 monitor timeslice yield.
             if (firmware && !firmware->linux_user()) return true;
             _halted = true;
+            _cli_hlt = true;
             set_dead(true);
             _machine.cpu_halted();
             return true;
@@ -521,7 +522,7 @@ void Cpu::take_signals(abi::x86::VmRun& r) {
     const uint32_t asked = __atomic_load_n(&_asked, __ATOMIC_SEQ_CST) ? __atomic_exchange_n(&_asked, 0u, __ATOMIC_SEQ_CST) : 0;
     if (asked & kInit) {
         _lapic.reset();
-        _stopped = true, _halted = false;
+        _stopped = true, _halted = false, _cli_hlt = false;
         set_dead(true);
         r = abi::x86::VmRun{};
     }
@@ -536,12 +537,15 @@ void Cpu::take_signals(abi::x86::VmRun& r) {
         g.tr = {0, kSegTss32, 0xFFFF, 0};
         g.gdtr = g.idtr = {0, 0, 0xFFFF, 0};
         _stopped = !set_regs(g);
+        _cli_hlt = false;
+        set_dead(_stopped);
         r = abi::x86::VmRun{};
     }
     if ((asked & kNmi) && !_stopped) {
         if (r.event & abi::x86::kVmEventValid) __atomic_or_fetch(&_asked, uint32_t{kNmi}, __ATOMIC_SEQ_CST);
-        else r.event = abi::x86::kVmEventNmi | kVecNmi, _halted = false;
+        else r.event = abi::x86::kVmEventNmi | kVecNmi, _halted = false, _cli_hlt = false, set_dead(false);
     }
+    if (_stopped || _cli_hlt) set_dead(true);
 }
 
 // Sleeps unless a signal came since seen, up to the time.
@@ -569,7 +573,7 @@ void Cpu::work() {
         const bool pic = _index == 0 && _machine.tick(now, until) && _lapic.takes_pic();
         const int32_t vector = pic ? 0 : _lapic.pending();
         until = min(until, _lapic.deadline());
-        if (vector >= 0) {
+        if (vector >= 0 && !_cli_hlt) {
             _halted = false;
             if (!r.exit.irq_ready || (r.event & abi::x86::kVmEventValid)) r.flags |= abi::x86::kVmRunIrqWindow;
             else if (!pic) {
@@ -578,7 +582,7 @@ void Cpu::work() {
             } else if (const int32_t from_pic = _machine.pic_ack(); from_pic >= 0) r.event = abi::x86::kVmEventIrq | static_cast<uint32_t>(from_pic);
         }
         if (_halted && !(r.event & abi::x86::kVmEventValid)) {
-            wait(seen, until);
+            wait(seen, _cli_hlt && _index != 0 ? kNever : until);
             continue;
         }
         r.limit_us = until == kNever ? 0 : until > now ? static_cast<uint32_t>(min((until - now) / 1000u, 1'000'000u) + 1u) : 1u;

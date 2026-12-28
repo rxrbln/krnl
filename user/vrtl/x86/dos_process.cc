@@ -117,9 +117,12 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
         // so installers launched from CD-ROM know their source drive and directory.
         std::string abs_host = host;
         if (abs_host.empty() || abs_host[0] != '/') {
-            char cwd_buf[512]{};
+            char cwd_buf[1024]{};
             if (::getcwd(cwd_buf, sizeof(cwd_buf))) {
-                abs_host = std::string(cwd_buf) + "/" + abs_host;
+                std::string base(cwd_buf);
+                if (!base.empty() && base.back() != '/') base.push_back('/');
+                if (abs_host.size() >= 2u && abs_host[0] == '.' && abs_host[1] == '/') abs_host = base + abs_host.substr(2u);
+                else abs_host = base + abs_host;
             }
         }
         size_t best_len = 0;
@@ -128,11 +131,14 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
         for (uint8_t d = 0; d < 26u; ++d) {
             if (!_drives[d].mounted || _drives[d].root.empty()) continue;
             const std::string& r = _drives[d].root;
-            if (abs_host.size() > r.size() && abs_host.compare(0, r.size(), r) == 0 && abs_host[r.size()] == '/') {
+            const bool match = (r == "/")
+                ? (abs_host.size() > 1u && abs_host[0] == '/')
+                : (abs_host.size() > r.size() && abs_host.compare(0, r.size(), r) == 0 && abs_host[r.size()] == '/');
+            if (match) {
                 if (r.size() > best_len || (r.size() == best_len && d != 2u)) {
                     best_len = r.size();
                     best_drv = d;
-                    best_rel = abs_host.substr(r.size() + 1u);
+                    best_rel = (r == "/") ? abs_host.substr(1u) : abs_host.substr(r.size() + 1u);
                 }
             }
         }

@@ -901,6 +901,9 @@ hal_s4_restore_trampoline_start:
     cli
     cld
     mov $0x8F00, %rbx
+    mov %cr4, %rax
+    and $~(1 << 7), %rax       /* clear CR4.PGE to flush all Boot #2 global TLB entries & PCIDs */
+    mov %rax, %cr4
     mov 0x00(%rbx), %rax       /* safe_cr3 (identity-maps all RAM, RWX) */
     mov %rax, %cr3
     mov $0x8EF0, %rsp

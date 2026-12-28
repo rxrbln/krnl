@@ -24,6 +24,9 @@ VirtioNet::VirtioNet(Vm& vm, uint32_t lanes, uint64_t features, const uint8_t* m
 }
 
 VirtioNet::~VirtioNet() {
+    __atomic_store_n(&_stopping, true, __ATOMIC_SEQ_CST);
+    for (uint32_t i = 0; i < _lane_count; ++i) _lanes[i].waker.wake();
+    for (uint32_t i = 0; i < _lane_count; ++i) _lanes[i].thread.join();
     for (const PublishedPort& p : _ports)
         if (p.fd >= 0) close(p.fd);
     for (uint32_t i = 0; i < _lane_count; ++i) {
@@ -35,6 +38,7 @@ VirtioNet::~VirtioNet() {
 
 // Nobody looks at the checksums of the guest, and the Nat takes and makes segments of any size.
 VirtioNet* VirtioNet::user(Vm& vm, uint32_t lanes, const uint8_t* mac, usr::Vec<PublishedPort>& ports, uint32_t dns_ip) {
+    if (!lanes) lanes = 1;
     if (lanes > kMaxLanes) lanes = kMaxLanes;
     VirtioNet* card = new VirtioNet(vm, lanes, kVirtioNetFCsum | kVirtioNetFGuestCsum | kVirtioNetFHostTso4 | kVirtioNetFGuestTso4, mac);
     for (uint32_t i = 0; i < lanes; ++i) {
@@ -102,8 +106,11 @@ void VirtioNet::control() {
     Virtqueue& q = queue(control_queue());
     Guard guard(q.mutex);
     Chain chain;
+    const uint32_t limit = q.size;
+    uint32_t handled = 0;
     do {
-        while (running() && q.pop(_vm, chain)) {
+        while (handled < limit && running() && q.pop(_vm, chain)) {
+            ++handled;
             struct [[gnu::packed]] {
                 uint8_t type, command;
                 uint16_t pairs;
@@ -113,7 +120,7 @@ void VirtioNet::control() {
             q.push(_vm, chain, chain.put(0, ok ? kVirtioNetCtrlOk : kVirtioNetCtrlError));
             interrupt(control_queue());
         }
-    } while (running() && q.ask(_vm, true));
+    } while (handled < limit && running() && q.ask(_vm, true));
 }
 
 // The first lane accepts, and a connection goes to the network that has its flow.
@@ -204,7 +211,7 @@ bool VirtioNet::transmit(Lane& lane, Chain& chain, TxBatch& local_tx, TxBatch& s
             Guard guard(to.tx_mutex);
             if (running()) {
                 for (const Slice& s : lane.remote_scratch[target]) {
-                    if (to.pending_tx.ends.size() >= Lane::kMaxPendingTx) break;
+                    if (to.pending_tx.ends.size() >= Lane::kMaxPendingTx || to.pending_tx.data.size() + s.len > kMaxBatchBytes) break;
                     const uint8_t* const ptr = scratch.data.data() + s.start;
                     const size_t base = to.pending_tx.data.size();
                     to.pending_tx.data.insert(to.pending_tx.data.end(), ptr, ptr + s.len);
@@ -243,7 +250,7 @@ void VirtioNet::Lane::work() {
     std::vector<PendingAccept> accepts;
     usr::Vec<pollfd> fds;
     bool wake_in = false, first_iter = true;
-    for (;;) {
+    while (!__atomic_load_n(&card->_stopping, __ATOMIC_ACQUIRE)) {
         const bool was_woken = wake_in || first_iter;
         first_iter = false;
         waker.clear(wake_in);
@@ -298,8 +305,16 @@ void VirtioNet::Lane::work() {
             due = net->deadline();
         }
         const uint64_t now = now_ns();
-        const int ms = more || due <= now ? 0 : due == kNever ? -1 : static_cast<int>((due - now + 999'999u) / 1'000'000u);
+        int ms = -1;
+        if (more || due <= now) {
+            ms = 0;
+        } else if (due != kNever) {
+            const uint64_t wait_ms = (due - now + 999'999u) / 1'000'000u;
+            ms = wait_ms > 60'000u ? 60'000 : static_cast<int>(wait_ms);
+        }
+        if (__atomic_load_n(&card->_stopping, __ATOMIC_ACQUIRE)) break;
         const int r = poll(fds.data(), static_cast<nfds_t>(fds.size()), ms);
+        if (__atomic_load_n(&card->_stopping, __ATOMIC_ACQUIRE)) break;
         if (r > 0) wake_in = (fds[0].revents & POLLIN) != 0;
         if (r > 0 && listeners) card->accept_connections(fds.data() + 1);
         Guard guard(mutex);

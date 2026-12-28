@@ -995,7 +995,12 @@ uint32_t Win::k32_create_thread(Machine&, abi::x86::VmRegs& regs) {
     sp -= 4u; wr32(sp, _thread_exit_stub_va);
 
     const size_t tidx = _threads.size();
-    const uint16_t fs_sel = alloc_teb_selector(teb_va, tidx);
+    const uint16_t fs_sel = alloc_teb_selector(teb_va);
+    if (!fs_sel) {
+        (void)vm_free(stack_base);
+        (void)vm_free(teb_va);
+        return 0u;
+    }
 
     GuestThread gt;
     gt.tid = tid;
@@ -1018,6 +1023,11 @@ uint32_t Win::k32_create_thread(Machine&, abi::x86::VmRegs& regs) {
     obj.aux0 = static_cast<uint32_t>(tidx);
     obj.aux1 = tid;
     const uint32_t h = alloc_handle(std::move(obj));
+    if (!h) {
+        (void)vm_free(stack_base);
+        (void)vm_free(teb_va);
+        return 0u;
+    }
     gt.handle = h;
     _threads.push_back(std::move(gt));
     if (tid_va) wr32(tid_va, tid);
@@ -1072,7 +1082,9 @@ uint32_t Win::k32_wait_multiple(Machine& machine, abi::x86::VmRegs& regs) {
         if (_threads.size() > 1u) {
             regs.rax = 0u;
             _threads[_cur_thread].wait_handle = rd32(arr);
-            (void)yield_thread(machine, regs, true);
+            _threads[_cur_thread].wait_deadline_ns = (ms == 0xFFFFFFFFu) ? 0ull : (qpc_now() * 1000ull + static_cast<uint64_t>(ms) * 1'000'000ull);
+            if (yield_thread(machine, regs, true)) return 0u;
+            return static_cast<uint32_t>(regs.rax);
         }
     }
     return 0u; // WAIT_OBJECT_0
@@ -1330,7 +1342,7 @@ uint32_t Win::gdi_set_dib_color_table(Machine&, abi::x86::VmRegs& regs) {
 
 uint32_t Win::gdi_set_palette_entries(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t start = arg(regs, 1), count = arg(regs, 2), tbl = arg(regs, 3);
-    if (!tbl) return 0u;
+    if (!tbl || start >= 256u) return 0u;
     uint32_t set_n = 0;
     for (uint32_t i = 0; i < count && start + i < 256u; ++i) {
         const uint32_t r = rd8(tbl + i * 4u + 0u);
@@ -1373,27 +1385,27 @@ uint32_t Win::gdi_stretch_blt(Machine&, abi::x86::VmRegs& regs) {
             const size_t by = s.bpp / 8u;
             const uint64_t step_x = (static_cast<uint64_t>(static_cast<uint32_t>(sw)) << 16) / static_cast<uint32_t>(dw);
             const uint64_t step_y = (static_cast<uint64_t>(static_cast<uint32_t>(sh)) << 16) / static_cast<uint32_t>(dh);
-            const int32_t y_start = dy < 0 ? -dy : 0;
-            const int32_t y_end = (static_cast<int64_t>(dy) + dh > static_cast<int64_t>(d.height))
-                                      ? (static_cast<int32_t>(d.height) - dy) : dh;
-            const int32_t x_start = dx < 0 ? -dx : 0;
-            const int32_t x_end = (static_cast<int64_t>(dx) + dw > static_cast<int64_t>(d.width))
-                                      ? (static_cast<int32_t>(d.width) - dx) : dw;
+            const int64_t y_start = dy < 0 ? -static_cast<int64_t>(dy) : 0;
+            const int64_t y_end = (static_cast<int64_t>(dy) + dh > static_cast<int64_t>(d.height))
+                                      ? (static_cast<int64_t>(d.height) - dy) : static_cast<int64_t>(dh);
+            const int64_t x_start = dx < 0 ? -static_cast<int64_t>(dx) : 0;
+            const int64_t x_end = (static_cast<int64_t>(dx) + dw > static_cast<int64_t>(d.width))
+                                      ? (static_cast<int64_t>(d.width) - dx) : static_cast<int64_t>(dw);
             if (x_start < x_end && y_start < y_end) {
                 uint64_t acc_y = static_cast<uint64_t>(y_start) * step_y;
-                for (int32_t y = y_start; y < y_end; ++y, acc_y += step_y) {
-                    const int32_t ry = sy + static_cast<int32_t>(acc_y >> 16);
-                    if (ry < 0 || ry >= static_cast<int32_t>(s.height)) continue;
+                for (int64_t y = y_start; y < y_end; ++y, acc_y += step_y) {
+                    const int64_t ry = static_cast<int64_t>(sy) + static_cast<int64_t>(acc_y >> 16);
+                    if (ry < 0 || ry >= static_cast<int64_t>(s.height)) continue;
                     const uint32_t sr = s.top_down ? static_cast<uint32_t>(ry) : (s.height - 1u - static_cast<uint32_t>(ry));
-                    const uint32_t ty = static_cast<uint32_t>(dy + y);
+                    const uint32_t ty = static_cast<uint32_t>(static_cast<int64_t>(dy) + y);
                     const uint32_t dr = d.top_down ? ty : (d.height - 1u - ty);
                     const uint8_t* srow = sp + static_cast<size_t>(sr) * s.pitch;
                     uint8_t* drow = dp + static_cast<size_t>(dr) * d.pitch;
                     uint64_t acc_x = static_cast<uint64_t>(x_start) * step_x;
-                    for (int32_t x = x_start; x < x_end; ++x, acc_x += step_x) {
-                        const int32_t rx = sx + static_cast<int32_t>(acc_x >> 16);
-                        if (rx < 0 || rx >= static_cast<int32_t>(s.width)) continue;
-                        memcpy(drow + static_cast<size_t>(dx + x) * by,
+                    for (int64_t x = x_start; x < x_end; ++x, acc_x += step_x) {
+                        const int64_t rx = static_cast<int64_t>(sx) + static_cast<int64_t>(acc_x >> 16);
+                        if (rx < 0 || rx >= static_cast<int64_t>(s.width)) continue;
+                        memcpy(drow + static_cast<size_t>(static_cast<int64_t>(dx) + x) * by,
                                srow + static_cast<size_t>(rx) * by, by);
                     }
                 }

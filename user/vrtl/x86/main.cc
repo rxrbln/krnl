@@ -179,8 +179,8 @@ private:
 
 class BiosVga {
 public:
-    BiosVga(Machine& machine, Console& console, const char* title, bool window_text, bool term, bool auto_gpu)
-        : _machine(machine), _console(console), _title(title), _window_text(window_text), _term(term), _auto_gpu(auto_gpu) {
+    BiosVga(Machine& machine, const char* title, bool window_text, bool term, bool auto_gpu)
+        : _machine(machine), _title(title), _window_text(window_text), _term(term), _auto_gpu(auto_gpu) {
         usr::ring_init(_ring);
     }
 
@@ -190,11 +190,15 @@ public:
 private:
     void work() {
         if (_term) {
-            TermScreen text(_console, false);
+            Console term_console;
+            TermScreen text(term_console, false);
             while (!_machine.stopped()) {
                 const uint64_t now = now_ns();
-                if (!_machine.vga().graphics() && !_machine.vga().text_active()) _machine.vga().poll_text(_machine.vm());
-                text.frame(_machine, now);
+                {
+                    Guard lock(_machine.device_mutex());
+                    if (!_machine.vga().graphics() && !_machine.vga().text_active()) _machine.vga().poll_text(_machine.vm());
+                    text.frame(_machine, now);
+                }
                 poll(nullptr, 0, 16);
             }
             return;
@@ -208,10 +212,15 @@ private:
         constexpr uint8_t kPrefix = 0xE0, kRelease = 0x80, kPlainKeys = 88;
         while (!_machine.stopped()) {
             const uint64_t now = now_ns();
-            if (!_machine.vga().graphics() && !_machine.vga().text_active()) _machine.vga().poll_text(_machine.vm());
-            const bool want = !win.failed() && (_window_text || _machine.vga().graphics() || (_auto_gpu && _machine.vga().text_active()));
+            bool want = false, changed = false;
+            {
+                Guard lock(_machine.device_mutex());
+                if (!_machine.vga().graphics() && !_machine.vga().text_active()) _machine.vga().poll_text(_machine.vm());
+                want = !win.failed() && (_window_text || _machine.vga().graphics() || (_auto_gpu && _machine.vga().text_active()));
+                if (want) changed = _machine.vga().render_if_changed(_machine.vm(), now, pic, !win.shown());
+            }
             if (want) {
-                if (_machine.vga().render_if_changed(_machine.vm(), now, pic, !win.shown())) (void)win.show(pic, true);
+                if (changed) (void)win.show(pic, true);
                 bool keyed = false;
                 win.events([&](const abi::WmEvent& e) {
                     if (e.type == static_cast<uint16_t>(abi::WmEvType::kClose)) {
@@ -221,11 +230,13 @@ private:
                     if (e.type != static_cast<uint16_t>(abi::WmEvType::kKey)) return;
                     const uint8_t up = e.b ? 0 : kRelease;
                     if (e.a > 0 && e.a <= kPlainKeys) {
+                        Guard lock(_machine.device_mutex());
                         _machine.ps2().key(static_cast<uint8_t>(e.a | up));
                         keyed = true;
                     }
                     for (const auto& k : kExtended) {
                         if (e.a == k.code) {
+                            Guard lock(_machine.device_mutex());
                             _machine.ps2().key(kPrefix);
                             _machine.ps2().key(static_cast<uint8_t>(k.scan | up));
                             keyed = true;
@@ -243,7 +254,6 @@ private:
 
     abi::IoRing _ring{};
     Machine& _machine;
-    Console& _console;
     const char* _title;
     bool _window_text, _term, _auto_gpu;
     Thread _thread;
@@ -297,7 +307,7 @@ extern "C" int main(int argc, char** argv) {
     Vm vm;
     Console console;
     if (bios_path) {
-        if (!(software ? vm.create_software(static_cast<uint64_t>(mib) << 20, true) : vm.create(static_cast<uint64_t>(mib) << 20))) return 1;
+        if (!(software ? vm.create_software(static_cast<uint64_t>(mib) << 20, false) : vm.create(static_cast<uint64_t>(mib) << 20))) return 1;
         Devices devices;
         if (!spec.add(vm, devices, static_cast<uint32_t>(cpus))) return 1;
         Console serial_console;
@@ -347,7 +357,7 @@ extern "C" int main(int argc, char** argv) {
         const bool auto_gpu = auto_mode && Window::possible(vm.ring());
         std::unique_ptr<BiosVga> vga_pump;
         if (window && (term || window_text || auto_gpu)) {
-            vga_pump = std::make_unique<BiosVga>(machine, console, bios_path, window_text, term, auto_gpu);
+            vga_pump = std::make_unique<BiosVga>(machine, bios_path, window_text, term, auto_gpu);
             (void)vga_pump->start();
         }
         machine.translate(jit);
@@ -362,7 +372,7 @@ extern "C" int main(int argc, char** argv) {
         const LinuxArch elf_arch = !boot_mbr ? LinuxAbi::probe_elf(argv[optind]) : LinuxArch::kNone;
         if (elf_arch == LinuxArch::kX86_64 || elf_arch == LinuxArch::kI386) {
             abi::VmCaps caps{};
-            if (elf_arch == LinuxArch::kX86_64 && jit && Vm::query(caps) && (caps.caps & abi::kVmCapLong64)) {
+            if (!software && elf_arch == LinuxArch::kX86_64 && jit && Vm::query(caps) && (caps.caps & abi::kVmCapLong64)) {
                 if (!vm.create(static_cast<uint64_t>(mib) << 20, false, 0)) return 1;
                 return LinuxUser::run_hw(vm, argv[optind], argc - optind, argv + optind, nullptr, sysroot);
             }
@@ -395,14 +405,17 @@ extern "C" int main(int argc, char** argv) {
             for (const char* drv : drives) {
                 if (!drv[0] || drv[1] != '=' || !drv[2]) return bad_option("drive", drv), 2;
                 std::string path(drv + 2);
-                bool cd = false;
-                if (path.size() > 3 && path.compare(path.size() - 3, 3, ",ro") == 0) path.resize(path.size() - 3);
-                if (path.size() > 3 && path.compare(path.size() - 3, 3, ",cd") == 0) path.resize(path.size() - 3), cd = true;
+                bool cd = false, ro = false;
+                for (;;) {
+                    if (path.size() > 3 && path.compare(path.size() - 3, 3, ",ro") == 0) path.resize(path.size() - 3), ro = true;
+                    else if (path.size() > 3 && path.compare(path.size() - 3, 3, ",cd") == 0) path.resize(path.size() - 3), cd = true;
+                    else break;
+                }
                 const char l = (drv[0] >= 'a' && drv[0] <= 'z') ? static_cast<char>(drv[0] - 'a' + 'A') : drv[0];
-                win.add_drive(l, path.c_str(), cd || l == 'D');
+                win.add_drive(l, path.c_str(), cd, ro);
             }
             for (size_t ci = 0; ci < cdroms.size(); ++ci) {
-                win.add_drive(static_cast<char>('D' + ci), cdroms[ci], true);
+                if ('D' + ci <= 'Z') win.add_drive(static_cast<char>('D' + ci), cdroms[ci], true, true);
             }
             Machine machine(vm, console, none, &win);
             machine.translate(jit);

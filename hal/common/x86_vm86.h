@@ -140,15 +140,20 @@ template <class Memory> struct Vm86Monitor {
             // Timer (1Ch), Ctrl-C (23h) and critical error (24h) may be hooked by DPMI; reflect all others in-kernel.
             if (imm != 0x1Cu && imm != 0x23u && imm != 0x24u) {
                 ip = (start + len) & 0xFFFFu;
-                return interrupt(imm) || fail(abi::kVmExitMmio);
+                if (interrupt(imm)) return true;
+                ip = start;
+                return fail(abi::kVmExitMmio);
             }
             out->reason = abi::kVmExitInt;
             out->mmio_gpa = imm;
             break;
-        default:
-            if (!string_io()) return fail(abi::kVmExitVendor);
+        default: {
+            const int sio = string_io();
+            if (sio < 0) return fail(abi::kVmExitMmio);
+            if (sio == 0) return fail(abi::kVmExitVendor);
             out->reason = abi::kVmExitIo;
             return false;
+        }
         }
         ip = (start + len) & 0xFFFFu;
         if (step && (io || out->reason == abi::kVmExitNone) && !interrupt(hw::kVecDb)) return fail(abi::kVmExitMmio);
@@ -158,14 +163,15 @@ template <class Memory> struct Vm86Monitor {
     }
 
 private:
-    // INS or OUTS behind any prefixes
-    bool string_io() const {
+    // INS or OUTS behind any prefixes: 1 = string I/O, 0 = other opcode, -1 = memory read fault
+    int string_io() const {
         constexpr uint32_t kLongest = 15;
-        for (uint32_t i = 0, b = 0; i < kLongest && read(cs, ip + i, 1, b); ++i) {
-            if (b >= 0x6Cu && b <= 0x6Fu) return true;
-            if (b != 0xF2u && b != 0xF3u && (b & 0xE7u) != 0x26u && (b < 0x64u || b > 0x67u)) return false;
+        for (uint32_t i = 0, b = 0; i < kLongest; ++i) {
+            if (!read(cs, ip + i, 1, b)) return -1;
+            if (b >= 0x6Cu && b <= 0x6Fu) return 1;
+            if (b != 0xF2u && b != 0xF3u && (b & 0xE7u) != 0x26u && (b < 0x64u || b > 0x67u)) return 0;
         }
-        return false;
+        return 0;
     }
     void set_flags(uint32_t v) {
         flags = v & kVm86Flags;

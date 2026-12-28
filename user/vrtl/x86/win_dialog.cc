@@ -229,9 +229,11 @@ uint32_t Win::u32_dialog_box_param_a(Machine&, abi::x86::VmRegs& regs) {
         ho.kind = HandleKind::kWindow;
         ho.wnd = std::move(wnd);
         dlg.hdlg = alloc_handle(std::move(ho));
+        if (!dlg.hdlg) return 0xFFFFFFFFu;
     }
 
-    // Parse all DLGITEMTEMPLATE controls
+    // Parse all DLGITEMTEMPLATE controls (capped to prevent handle exhaustion)
+    if (n_items > 256u) n_items = 256u;
     for (uint16_t i = 0; i < n_items; ++i) {
         off = (off + 3u) & ~3u; // DWORD-aligned
         if (off + (is_ex ? 24u : 18u) > rsz) break;
@@ -270,7 +272,9 @@ uint32_t Win::u32_dialog_box_param_a(Machine&, abi::x86::VmRegs& regs) {
         c.text = read_dlg_sz_or_ord(*this, rva, off, rsz);
         if (off + 2u <= rsz) {
             const uint16_t extra = rd16(rva + off);
-            off += 2u + extra;
+            off += 2u;
+            if (extra > rsz - off) break;
+            off += extra;
         }
         auto cw = std::make_unique<WinWnd>();
         cw->class_name = cls_str;

@@ -492,7 +492,7 @@ uint8_t Win::emit_trap_bytes(uint8_t* p) const {
     return 2u;
 }
 
-uint16_t Win::alloc_teb_selector(uint32_t teb_va, size_t thread_idx) {
+uint16_t Win::alloc_teb_selector(uint32_t teb_va) {
     auto make_desc = [](uint32_t base, uint32_t limit20, uint16_t flags) -> uint64_t {
         return static_cast<uint64_t>(limit20 & 0xFFFFu) |
                (static_cast<uint64_t>(base & 0xFFFFFFu) << 16) |
@@ -501,20 +501,31 @@ uint16_t Win::alloc_teb_selector(uint32_t teb_va, size_t thread_idx) {
                (static_cast<uint64_t>((flags >> 8) & 0xFu) << 52) |
                (static_cast<uint64_t>((base >> 24) & 0xFFu) << 56);
     };
+    auto selector_in_use = [&](uint16_t sel) -> bool {
+        for (const GuestThread& t : _threads) {
+            if (t.alive && !t.exited && t.fs_sel == sel) return true;
+        }
+        return false;
+    };
     if (_hw_user32) {
-        const uint32_t idx = 3u + static_cast<uint32_t>(thread_idx);
-        const uint64_t desc = make_desc(teb_va, 0x00000u, static_cast<uint16_t>(hw::kSegData32 | 0x60u));
-        (void)_vm.set_ldt(idx, 1u, &desc);
-        return static_cast<uint16_t>((idx << 3) | 7u);
+        for (uint32_t idx = 3u; idx < 259u; ++idx) {
+            const uint16_t sel = static_cast<uint16_t>((idx << 3) | 7u);
+            if (selector_in_use(sel)) continue;
+            const uint64_t desc = make_desc(teb_va, 0x00000u, static_cast<uint16_t>(hw::kSegData32 | 0x60u));
+            if (!_vm.set_ldt(idx, 1u, &desc)) return 0u;
+            return sel;
+        }
+        return 0u;
     }
     if (_hw_vmx_svm) {
-        const uint32_t idx = 4u + static_cast<uint32_t>(thread_idx);
-        if (idx < 128u) {
+        for (uint32_t idx = 4u; idx < 128u; ++idx) {
+            const uint16_t sel = static_cast<uint16_t>(idx << 3);
+            if (selector_in_use(sel)) continue;
             const uint64_t desc = make_desc(teb_va, 0x00000u, hw::kSegData32);
             memcpy(_base + kGdtVa + idx * 8u, &desc, 8u);
-            return static_cast<uint16_t>(idx << 3);
+            return sel;
         }
-        return _fs_sel;
+        return 0u;
     }
     return _fs_sel;
 }
@@ -625,17 +636,29 @@ void Win::set_last_error(uint32_t err) {
 
 bool Win::user_segment(uint16_t sel, abi::x86::VmSeg& out) const {
     const uint16_t idx = sel & 0xFFFCu;
+    if (_cur_thread < _threads.size() && idx == (_threads[_cur_thread].fs_sel & 0xFFFCu)) {
+        const uint32_t teb = _threads[_cur_thread].teb_va ? _threads[_cur_thread].teb_va : kTebVa;
+        out = abi::x86::VmSeg{sel, _fs_attrib, 0x00000FFFu, teb};
+        return true;
+    }
+    for (const GuestThread& t : _threads) {
+        if (t.alive && !t.exited && t.teb_va && idx == (t.fs_sel & 0xFFFCu)) {
+            out = abi::x86::VmSeg{sel, _fs_attrib, 0x00000FFFu, t.teb_va};
+            return true;
+        }
+    }
     if (idx == (_fs_sel & 0xFFFCu)) {
         const uint32_t teb = (_cur_thread < _threads.size() && _threads[_cur_thread].teb_va) ? _threads[_cur_thread].teb_va : kTebVa;
         out = abi::x86::VmSeg{sel, _fs_attrib, 0x00000FFFu, teb};
         return true;
     }
+    const uint16_t dpl = _hw_user32 ? 0x60u : 0u;
     if (idx == (_ds_sel & 0xFFFCu) || idx == 0u) {
-        out = abi::x86::VmSeg{sel, hw::kSegData32, 0xFFFFFFFFu, 0};
+        out = abi::x86::VmSeg{sel, static_cast<uint16_t>(hw::kSegData32 | dpl), 0xFFFFFFFFu, 0};
         return true;
     }
     if (idx == (_cs_sel & 0xFFFCu)) {
-        out = abi::x86::VmSeg{sel, hw::kSegCode32, 0xFFFFFFFFu, 0};
+        out = abi::x86::VmSeg{sel, static_cast<uint16_t>(hw::kSegCode32 | dpl), 0xFFFFFFFFu, 0};
         return true;
     }
     return false;
@@ -902,7 +925,8 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
         gdt[1] = 0x00CF9B000000FFFFull; // 0x08: 32-bit Ring-0 flat code
         gdt[2] = 0x00CF93000000FFFFull; // 0x10: 32-bit Ring-0 flat data
         gdt[3] = 0x00008B0000000067ull; // 0x18: 32-bit busy TSS
-        const uint16_t main_fs = alloc_teb_selector(kTebVa, 0u);
+        const uint16_t main_fs = alloc_teb_selector(kTebVa);
+        if (!main_fs) return false;
         for (uint32_t i = 0; i < 1024u; ++i) wr32(kPdVa + i * 4u, (i << 22) | 0x87u);
         r.rflags = hw::kEflagsFixed;
         r.cr0 = hw::kCr0Pe | hw::kCr0Et | hw::kCr0Ne | hw::kCr0Pg;
@@ -924,7 +948,8 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
             fprintf(stderr, "vrtl[win]: failed to install Ring-3 LDT descriptors\n");
             return false;
         }
-        const uint16_t main_fs = alloc_teb_selector(kTebVa, 0u);
+        const uint16_t main_fs = alloc_teb_selector(kTebVa);
+        if (!main_fs) return false;
         r.rflags = hw::kEflagsFixed | hw::kEflagsIf;
         r.cr0 = hw::kCr0Pe | hw::kCr0Et | hw::kCr0Ne;
         r.cs = {_cs_sel, static_cast<uint16_t>(hw::kSegCode32 | 0x60u), 0xFFFFFFFFu, 0};
@@ -977,11 +1002,12 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
 
 bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force) {
     if (_threads.size() <= 1u) return false;
-    const uint64_t now = qpc_now() * 1000ull;
-    auto is_runnable = [&](GuestThread& t) -> bool {
+    auto is_runnable = [&](GuestThread& t, uint64_t now, bool is_cur) -> bool {
         if (!t.alive || t.exited || t.suspend_count > 0u) return false;
-        if (t.sleep_until_ns && now < t.sleep_until_ns) return false;
-        t.sleep_until_ns = 0;
+        if (t.sleep_until_ns) {
+            if (now < t.sleep_until_ns) return false;
+            t.sleep_until_ns = 0;
+        }
         if (t.wait_cs) {
             const uint32_t owner = rd32(t.wait_cs + 12u);
             if (owner != 0u && owner != t.tid) return false;
@@ -991,54 +1017,79 @@ bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force) {
         }
         if (t.wait_handle) {
             HandleObj* h = get_handle(t.wait_handle);
-            if (!h) { t.wait_handle = 0; return true; }
+            if (!h) {
+                t.wait_handle = 0;
+                t.wait_deadline_ns = 0;
+                return true;
+            }
             if (h->kind == HandleKind::kThread) {
                 const size_t ti = h->aux0;
-                if (ti < _threads.size() && !_threads[ti].exited) return false;
+                if (ti < _threads.size() && !_threads[ti].exited) {
+                    if (t.wait_deadline_ns && now >= t.wait_deadline_ns) {
+                        t.wait_handle = 0;
+                        t.wait_deadline_ns = 0;
+                        (is_cur ? regs.rax : t.regs.rax) = 0x00000102u; // WAIT_TIMEOUT
+                        return true;
+                    }
+                    return false;
+                }
                 t.wait_handle = 0;
+                t.wait_deadline_ns = 0;
                 return true;
             }
             if (h->kind == HandleKind::kEvent) {
-                if (!h->flag1) return false; // unsignaled
+                if (!h->flag1) {
+                    if (t.wait_deadline_ns && now >= t.wait_deadline_ns) {
+                        t.wait_handle = 0;
+                        t.wait_deadline_ns = 0;
+                        (is_cur ? regs.rax : t.regs.rax) = 0x00000102u; // WAIT_TIMEOUT
+                        return true;
+                    }
+                    return false;
+                }
                 if (!h->flag0) h->flag1 = false; // auto-reset
                 t.wait_handle = 0;
+                t.wait_deadline_ns = 0;
                 return true;
             }
             t.wait_handle = 0;
+            t.wait_deadline_ns = 0;
         }
         return true;
     };
 
     const size_t n = _threads.size();
-    size_t next = n;
-    for (size_t step = 1; step <= n; ++step) {
-        const size_t cand = (_cur_thread + step) % n;
-        if (cand == _cur_thread && !force) break;
-        if (is_runnable(_threads[cand])) {
-            next = cand;
-            break;
+    auto pick_next = [&](uint64_t now) -> size_t {
+        for (size_t step = 1; step <= n; ++step) {
+            const size_t cand = (_cur_thread + step) % n;
+            if (cand == _cur_thread && !force) break;
+            if (is_runnable(_threads[cand], now, cand == _cur_thread)) return cand;
         }
-    }
-    if (next == n || next == _cur_thread) {
-        if (force && !is_runnable(_threads[_cur_thread])) {
-            // All threads sleeping or waiting: wait briefly and retry once
-            timespec ts{0, 2'000'000};
+        return n;
+    };
+
+    size_t next = pick_next(qpc_now() * 1000ull);
+    while (next == n && force && !machine.stopped() && !_quit_posted) {
+        uint64_t earliest_ns = ~0ull;
+        for (size_t i = 0; i < n; ++i) {
+            const GuestThread& t = _threads[i];
+            if (!t.alive || t.exited || t.suspend_count > 0u) continue;
+            if (t.sleep_until_ns && t.sleep_until_ns < earliest_ns) earliest_ns = t.sleep_until_ns;
+            if (t.wait_deadline_ns && t.wait_deadline_ns < earliest_ns) earliest_ns = t.wait_deadline_ns;
+        }
+        if (earliest_ns == ~0ull) break; // all threads exited or permanently blocked
+        const uint64_t now = qpc_now() * 1000ull;
+        uint64_t wait_ns = earliest_ns > now ? (earliest_ns - now) : 0ull;
+        if (wait_ns > 5'000'000ull) wait_ns = 5'000'000ull;
+        if (wait_ns > 0ull) {
+            timespec ts{0, static_cast<long>(wait_ns)};
             nanosleep(&ts, nullptr);
-            pump_window_events();
-            mix_dsound_audio();
-            const uint64_t now2 = qpc_now() * 1000ull;
-            for (size_t step = 1; step <= n; ++step) {
-                const size_t cand = (_cur_thread + step) % n;
-                GuestThread& t = _threads[cand];
-                if (!t.alive || t.exited || t.suspend_count > 0u) continue;
-                if (t.sleep_until_ns && now2 < t.sleep_until_ns) continue;
-                t.sleep_until_ns = 0;
-                if (t.wait_handle == 0 && t.wait_cs == 0) { next = cand; break; }
-            }
         }
+        pump_window_events();
+        mix_dsound_audio();
+        next = pick_next(qpc_now() * 1000ull);
     }
     if (next == n || next == _cur_thread) {
-        (void)machine;
         return false;
     }
 

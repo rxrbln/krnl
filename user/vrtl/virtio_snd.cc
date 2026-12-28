@@ -10,12 +10,26 @@ using namespace hw;
 
 VirtioSound::VirtioSound(Vm& vm) : VirtioDevice(vm, {kVirtioPciVendor, kVirtioPciModern + kVirtioIdSound, kVirtioIdSound, 0x04, 0x01, 1}, 0, kVirtioSoundQueues) {
     usr::ring_init(_ring);
+    constexpr size_t kMaxAudioBuf = 256u << 10;
+    queue(kVirtioSoundTx).most_bytes = kMaxAudioBuf;
+    queue(kVirtioSoundRx).most_bytes = kMaxAudioBuf;
+}
+
+VirtioSound::~VirtioSound() {
+    __atomic_store_n(&_stopping, true, __ATOMIC_SEQ_CST);
+    _work.signal();
+    _thread.join();
+    for (Stream& s : _streams) {
+        s.buffers.clear();
+        if (s.out) s.out.close(_ring);
+    }
 }
 
 // running() is false: the thread takes nothing more.
 void VirtioSound::reset() {
     {
         Guard guard(_mutex);
+        _dirty_queues = 0;
         for (Stream& s : _streams) {
             s.buffers.clear();
             s.params = {};
@@ -34,13 +48,26 @@ bool VirtioSound::take(uint32_t i, Chain& chain) {
 
 void VirtioSound::give(uint32_t i, const Chain& chain, size_t written) {
     Guard guard(queue(i).mutex);
-    queue(i).push(_vm, chain, written);
-    interrupt(i);
+    queue(i).put(_vm, chain.head(), written);
+    _dirty_queues |= 1u << i;
+}
+
+void VirtioSound::flush_queues() {
+    uint32_t mask = _dirty_queues;
+    _dirty_queues = 0;
+    while (mask) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctz(mask));
+        mask &= mask - 1u;
+        Virtqueue& q = queue(i);
+        Guard guard(q.mutex);
+        q.publish(_vm);
+        if (running()) interrupt(i);
+    }
 }
 
 void VirtioSound::work() {
     constexpr uint64_t kMinStepNs = 2'000'000, kMaxStepNs = 20'000'000;
-    for (;;) {
+    while (!__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE)) {
         const uint32_t seen = _work.count();
         uint64_t wait_ns = kNever;
         {
@@ -91,11 +118,13 @@ void VirtioSound::work() {
                     if (step < wait_ns) wait_ns = step;
                 }
             }
+            flush_queues();
             for (const uint32_t i : {uint32_t{kVirtioSoundControl}, uint32_t{kVirtioSoundTx}, uint32_t{kVirtioSoundRx}}) {
                 Guard queue_guard(queue(i).mutex);
                 if (running() && queue(i).ask(_vm, true)) _work.signal();
             }
         }
+        if (__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE)) break;
         _work.wait(seen, wait_ns);
     }
 }
@@ -221,7 +250,7 @@ void VirtioSound::play(Stream& s) {
             const size_t left = bytes - b.copied;
             uint32_t n = left < s.out.bytes() ? static_cast<uint32_t>(left) : s.out.bytes();
             uint8_t* const to = s.out.room(n);
-            if (!n) break;
+            if (!to || !n) break;
             b.chain.read(kHeader + b.copied, to, n);
             if (!s.out.commit(_ring, n)) break;
             b.copied += n, s.written += n;
@@ -231,7 +260,7 @@ void VirtioSound::play(Stream& s) {
         b.done = true;
     }
     const uint32_t queued = s.out.queued();
-    while (!s.buffers.empty() && s.buffers.front().done && s.buffers.front().end + queued <= s.written) {
+    while (!s.buffers.empty() && s.buffers.front().done && s.written >= queued && s.buffers.front().end <= s.written - queued) {
         finish(s.buffers.front(), kVirtioSoundOk, 0);
         s.buffers.pop_front();
     }

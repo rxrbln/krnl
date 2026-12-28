@@ -27,9 +27,13 @@ public:
         return v;
     }
     std::string text() {
-        std::string s(get<uint16_t>(), '\0');
-        if (s.size() > _limit - _at) _bad = true, s.clear();
-        take(s.data(), s.size());
+        const uint16_t len = get<uint16_t>();
+        if (_bad || len > _limit - _at) {
+            _bad = true;
+            return {};
+        }
+        std::string s(len, '\0');
+        take(s.data(), len);
         return s;
     }
     bool ok() const { return !_bad; }
@@ -69,6 +73,7 @@ public:
 };
 
 Virtio9p* Virtio9p::open(Vm& vm, const ShareSpec& spec) {
+    if (spec.tag.size() > 4094u) return nullptr;
     Share* share = Share::open(spec);
     return share ? new Virtio9p(vm, share, spec.tag) : nullptr;
 }
@@ -284,7 +289,10 @@ int Virtio9p::carry_out(uint8_t type, Chain& chain, Reader& in, Writer& out) {
         return in.ok() ? set(number, {Share::kRoot, uid == kP9NoFid ? 0u : uid, nullptr}) : EINVAL;
     }
     case kP9Twalk: return walk(chain, in, out);
-    case kP9Tclunk: return clunk(in.get<uint32_t>());
+    case kP9Tclunk: {
+        const uint32_t fid_no = in.get<uint32_t>();
+        return in.ok() ? clunk(fid_no) : EINVAL;
+    }
     case kP9Tflush: return 0; // the request has been answered or will be
     case kP9Tauth:
     case kP9Txattrwalk:
@@ -359,8 +367,8 @@ int Virtio9p::carry_out(uint8_t type, Chain& chain, Reader& in, Writer& out) {
     case kP9Treaddir: {
         const uint64_t at = in.get<uint64_t>();
         uint32_t n = in.get<uint32_t>();
-        if (!in.ok() || !fid.file || chain.writable() < kP9ReadHeader) return EINVAL;
         const uint32_t msg = __atomic_load_n(&_message, __ATOMIC_RELAXED);
+        if (!in.ok() || !fid.file || chain.writable() < kP9ReadHeader || msg < kP9ReadHeader) return EINVAL;
         const size_t room = (chain.writable() < msg ? chain.writable() : msg) - kP9ReadHeader;
         if (n > room) n = static_cast<uint32_t>(room);
         if (type == kP9Treaddir) return read_directory(fid, at, n, out);

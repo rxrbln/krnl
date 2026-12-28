@@ -148,6 +148,7 @@ public:
 
     void start_devices(); // sets them up as a BIOS does
     void flush_output();
+    Mutex& device_mutex() { return _mutex; }
 
 private:
     // Input is polled for this often while a DOS program runs

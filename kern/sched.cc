@@ -7,6 +7,8 @@
 
 namespace kern_int {
 
+static volatile uint32_t g_s3_soft_parked_aps = 0u;
+
 
 void vdso_update_fixed() {
     if (!g_vdso_fixed_counter || g_vdso_pa == 0 || !g_hal || !g_hal->timer_now || !g_boot) return;
@@ -972,7 +974,8 @@ void schedule_next() {
     };
 
     for (;;) {
-        if (__atomic_load_n(&g_s3_quiesce, __ATOMIC_ACQUIRE) != 0u && cpu != g_boot->boot_cpu_id) {
+        const uint32_t quiesce = __atomic_load_n(&g_s3_quiesce, __ATOMIC_ACQUIRE);
+        if (quiesce != 0u && cpu != g_boot->boot_cpu_id) {
             const size_t cur_i = g_per_cpu[cpu].current_idx;
             if (cur_i < g_task_count && g_tasks[cur_i].running_on_cpu == static_cast<int32_t>(cpu)) {
                 g_tasks[cur_i].running_on_cpu = -1;
@@ -984,7 +987,27 @@ void schedule_next() {
             g_hal->task_set_current(nullptr, hal::kInvalidAspace);
             if (cur_i < g_task_count) task_left_cpu(g_tasks[cur_i]);
             g_idle_cpus.clear(cpu);
+            __atomic_store_n(&g_per_cpu[cpu].need_resched, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&g_per_cpu[cpu].idle, 0u, __ATOMIC_RELEASE);
+            if (quiesce == 1u) {
+                kern_lock_release();
+                __atomic_fetch_add(&g_s3_soft_parked_aps, 1u, __ATOMIC_ACQ_REL);
+                while (__atomic_load_n(&g_s3_quiesce, __ATOMIC_ACQUIRE) == 1u) {
+                    service_pending_tlb_shootdown(cpu);
+                    service_cpu_reg_request(cpu);
+                    service_mailbox(cpu);
+                    kern::cpu_relax();
+                }
+                if (__atomic_load_n(&g_s3_quiesce, __ATOMIC_ACQUIRE) >= 2u) {
+                    __atomic_store_n(&g_per_cpu[cpu].online, 0u, __ATOMIC_RELEASE);
+                    if (g_hal->reboot_poll) g_hal->reboot_poll();
+                    __atomic_fetch_add(&g_s3_parked_aps, 1u, __ATOMIC_ACQ_REL);
+                    g_hal->halt();
+                }
+                __atomic_fetch_sub(&g_s3_soft_parked_aps, 1u, __ATOMIC_ACQ_REL);
+                kern_lock_acquire();
+                continue;
+            }
             __atomic_store_n(&g_per_cpu[cpu].online, 0u, __ATOMIC_RELEASE);
             kern_lock_release();
             if (g_hal->reboot_poll) g_hal->reboot_poll();
@@ -1252,6 +1275,17 @@ void reap_task(Task& child) {
     child.open_path.release();
     for (size_t s = 0; s < g_services.size(); ++s) {
         if (g_services[s].last_client_slot == slot) g_services[s].last_client_slot = kNoTask;
+    }
+    const uint32_t tag = slot + 1u;
+    for (size_t i = 1; i < g_vms.size(); ++i) {
+        VmObject& vm = g_vms[i];
+        if (vm.refs == 0 || !vm.hal) continue;
+        for (uint32_t vi = 0; vi < vm.vcpu_count; ++vi) {
+            if (vm.vcpus[vi].resumer == tag) {
+                vm.vcpus[vi].resumer = 0;
+                vm.vcpus[vi].limit_at = 0;
+            }
+        }
     }
     shm_revoke_slot(slot);
     release_task_strings(child);
@@ -2357,7 +2391,10 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
             // If parent's ring page was CoW from an earlier fork, break CoW for parent now.
             if ((parent->owned[i].flags & kPageFlagCow) != 0) {
                 if (g_pmm.ref_count(pa) <= 1) {
-                    g_hal->aspace_map_page(parent->aspace, va, pa, mflags);
+                    {
+                        kern::SpinLockGuard mm_guard(parent->mm_lock);
+                        g_hal->aspace_map_page(parent->aspace, va, pa, mflags);
+                    }
                     parent->owned[i].flags = static_cast<uint8_t>(mflags);
                 } else {
                     const hal::PhysAddr ppa = g_pmm.alloc_page(kern::PageUse::kUser);
@@ -2367,7 +2404,10 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
                         return fork_failed("copy of ring page", *parent);
                     }
                     g_hal->phys_write(ppa, g_fork_page_buf, page_sz);
-                    g_hal->aspace_map_page(parent->aspace, va, ppa, mflags);
+                    {
+                        kern::SpinLockGuard mm_guard(parent->mm_lock);
+                        g_hal->aspace_map_page(parent->aspace, va, ppa, mflags);
+                    }
                     g_pmm.free_page(pa);
                     parent->owned[i].pa = ppa;
                     parent->owned[i].flags = static_cast<uint8_t>(mflags);
@@ -2398,7 +2438,10 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
                 reap_task(child);
                 return fork_failed("map page", *parent);
             }
-            g_hal->aspace_map_page(parent->aspace, va, pa, ro_flags);
+            {
+                kern::SpinLockGuard mm_guard(parent->mm_lock);
+                g_hal->aspace_map_page(parent->aspace, va, pa, ro_flags);
+            }
             parent->owned[i].flags = static_cast<uint8_t>(mflags | kPageFlagCow);
             child.owned.push(g_pmm, pa, va, static_cast<uint8_t>(mflags | kPageFlagCow));
         }
@@ -2889,6 +2932,7 @@ void on_timer_tick() {
 // Falls back to g_kern_lock on any edge case (fault, pending signal, stepping, resched, slow opcode, or contended futex).
 static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t& out_ret) {
     if (!g_hal || !g_boot || !g_hal->copy_from_user || !g_hal->copy_to_user) return false;
+    if (__atomic_load_n(&g_s3_quiesce, __ATOMIC_ACQUIRE) != 0u) return false;
     PerCpu& pc = g_per_cpu[cpu];
     if (__atomic_load_n(&pc.need_resched, __ATOMIC_ACQUIRE) != 0u) return false;
     const size_t idx = __atomic_load_n(&pc.current_idx, __ATOMIC_ACQUIRE);
@@ -2942,8 +2986,17 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
             if (!g_hal->copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &ct, sizeof(ct))) break;
             res = abi::kErrOk;
         } else if (op == abi::OpCode::kSetTls && g_hal->ctx_set_tls) {
-            g_hal->ctx_set_tls(&caller->ctx, static_cast<hal::Word>(sqe.addr));
-            res = abi::kErrOk;
+            if constexpr (sizeof(hal::Word) == 8) {
+                if ((sqe.addr >> 47) != 0u) {
+                    res = abi::kErrInval;
+                } else {
+                    g_hal->ctx_set_tls(&caller->ctx, static_cast<hal::Word>(sqe.addr));
+                    res = abi::kErrOk;
+                }
+            } else {
+                g_hal->ctx_set_tls(&caller->ctx, static_cast<hal::Word>(sqe.addr));
+                res = abi::kErrOk;
+            }
         } else if (op == abi::OpCode::kYield) {
             if (__atomic_load_n(&g_rq_total, __ATOMIC_ACQUIRE) != 0u ||
                 __atomic_load_n(&g_woken_count, __ATOMIC_ACQUIRE) != 0u) {
@@ -3096,25 +3149,70 @@ uint32_t park_aps_for_sleep() {
     for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
         if (c != bsp && __atomic_load_n(&g_per_cpu[c].online, __ATOMIC_ACQUIRE) != 0u) ++expected_aps;
     }
+    auto kick_active_vcpus = []() -> bool {
+        bool any = false;
+        for (size_t i = 1; i < g_vms.size(); ++i) {
+            VmObject& vm = g_vms[i];
+            if (vm.refs == 0 || !vm.hal) continue;
+            for (uint32_t vi = 0; vi < vm.vcpu_count; ++vi) {
+                VcpuObject& v = vm.vcpus[vi];
+                const uint32_t vcpu_cpu = __atomic_load_n(&v.cpu, __ATOMIC_SEQ_CST);
+                if (!v.running && vcpu_cpu == 0u) continue;
+                any = true;
+                v.kicked = true;
+                if (vcpu_cpu != 0u && g_hal->ipi_send) g_hal->ipi_send(vcpu_cpu - 1u);
+            }
+        }
+        return any;
+    };
+
+    // Phase 1: Soft-park all APs while keeping them alive to answer TLB shootdowns,
+    // CPU register requests, and mailbox messages until every active vm_run() vCPU
+    // and in-flight syscall has drained cleanly.
+    __atomic_store_n(&g_s3_soft_parked_aps, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_s3_parked_aps, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_s3_quiesce, 1u, __ATOMIC_RELEASE);
-    if (expected_aps > 0u) {
+    bool vcpus_busy = kick_active_vcpus();
+    if (expected_aps > 0u || vcpus_busy) {
         for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
-            if (c != bsp) kick_cpu(c);
+            if (c != bsp && __atomic_load_n(&g_per_cpu[c].online, __ATOMIC_ACQUIRE) != 0u) kick_cpu(c);
         }
-        kern_lock_release();
         uint32_t spins = 0;
+        for (;;) {
+            const bool aps_done = __atomic_load_n(&g_s3_soft_parked_aps, __ATOMIC_ACQUIRE) >= expected_aps;
+            if (aps_done) {
+                vcpus_busy = kick_active_vcpus();
+                if (!vcpus_busy) break;
+            }
+            kern_lock_release();
+            for (uint32_t inner = 0; inner < 1024u; ++inner) {
+                service_pending_tlb_shootdown(bsp);
+                service_cpu_reg_request(bsp);
+                service_mailbox(bsp);
+                kern::cpu_relax();
+                if (__atomic_load_n(&g_s3_soft_parked_aps, __ATOMIC_ACQUIRE) >= expected_aps && !vcpus_busy) break;
+            }
+            kern_lock_acquire();
+            if (++spins >= 2000u) {
+                spins = 0;
+                vcpus_busy = kick_active_vcpus();
+                for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
+                    if (c != bsp && __atomic_load_n(&g_per_cpu[c].online, __ATOMIC_ACQUIRE) != 0u) kick_cpu(c);
+                }
+            }
+        }
+    }
+
+    // Phase 2: All APs are softly parked and no vCPUs are active; transition APs to halt.
+    if (expected_aps > 0u) {
+        __atomic_store_n(&g_s3_parked_aps, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_s3_quiesce, 2u, __ATOMIC_RELEASE);
+        kern_lock_release();
         while (__atomic_load_n(&g_s3_parked_aps, __ATOMIC_ACQUIRE) < expected_aps) {
             service_pending_tlb_shootdown(bsp);
             service_cpu_reg_request(bsp);
             service_mailbox(bsp);
             kern::cpu_relax();
-            if (++spins == 2000000u) {
-                spins = 0;
-                for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
-                    if (c != bsp && __atomic_load_n(&g_per_cpu[c].online, __ATOMIC_ACQUIRE) != 0u) kick_cpu(c);
-                }
-            }
         }
         kern_lock_acquire();
     }
@@ -3124,6 +3222,63 @@ uint32_t park_aps_for_sleep() {
 void unpark_aps_after_sleep(bool resumed) {
     const hal::CpuId bsp = g_boot->boot_cpu_id;
     __atomic_store_n(&g_s3_quiesce, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_s3_soft_parked_aps, 0u, __ATOMIC_RELEASE);
+
+    // Wait briefly for HAL-restarted APs to reach secondary_kernel_main and mark themselves online.
+    // Any AP that remained halted (e.g. early suspend_s3 failure or failed bringup) must be removed
+    // from g_online_cpus so subsequent TLB shootdowns and scheduling never deadlock on it.
+    auto all_online = [&]() -> bool {
+        for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
+            if (c != bsp && __atomic_load_n(&g_per_cpu[c].online, __ATOMIC_ACQUIRE) == 0u) return false;
+        }
+        return true;
+    };
+    if (!all_online()) {
+        const bool has_timer = g_hal && g_hal->timer_now && g_boot && g_boot->timer_freq_hz != 0;
+        const uint64_t deadline = has_timer ? (g_hal->timer_now() + g_boot->timer_freq_hz / 20u) : 0u;
+        for (uint32_t spin = 0; spin < 5000000u && !all_online(); ++spin) {
+            if (has_timer && g_hal->timer_now() >= deadline) break;
+            kern::cpu_relax();
+        }
+    }
+
+    uint32_t offlined_count = 0;
+    for (uint32_t c = 0; c < g_cpu_limit; ++c) {
+        if (c == bsp || !g_online_cpus.test(c)) continue;
+        if (__atomic_load_n(&g_per_cpu[c].online, __ATOMIC_ACQUIRE) != 0u) continue;
+        ++offlined_count;
+        g_online_cpus.clear(c);
+        g_idle_cpus.clear(c);
+        if (g_online_cpu_count > 1u) --g_online_cpu_count;
+        release_held(g_per_cpu[c]);
+        for (size_t i = 0; i < g_task_count; ++i) {
+            Task& tk = g_tasks[i];
+            if (tk.state == TaskState::kUnused) continue;
+            if (affinity(tk).test(c)) {
+                affinity(tk).clear(c);
+                if (affinity(tk).next(0) == kern::CpuSet::kNone) affinity(tk).set(bsp);
+                update_rt_reservation(tk);
+            }
+            if (tk.rq_cpu1 == c + 1u) {
+                tk.dequeue_ready();
+                if (tk.runnable() && tk.running_on_cpu == -1) tk.enqueue_ready(false);
+            }
+        }
+        if (c == g_sec_cpu_id) {
+            uint32_t replacement = bsp;
+            for (uint32_t o = g_online_cpus.next(0); o != kern::CpuSet::kNone; o = g_online_cpus.next(o + 1u)) {
+                if (o != bsp) { replacement = o; break; }
+            }
+            g_sec_cpu_id = replacement;
+            if (replacement == bsp) abi::atomic_store_rel(&g_core1_online, 0u);
+        }
+    }
+    if (offlined_count > 0u) {
+        link_smt_siblings();
+        klog_fmt_unlocked_kern("[kern] pm: %u AP(s) remained halted after sleep; offlined\n",
+                               static_cast<unsigned>(offlined_count));
+    }
+
     start_ticks(bsp);
     if (resumed) {
         pci_refresh_pm_states();
@@ -3136,8 +3291,13 @@ void unpark_aps_after_sleep(bool resumed) {
 }
 
 int32_t suspend_system_s3(Task* caller, uint32_t wake_secs, bool* should_resched) {
-    if (!g_hal || !g_hal->suspend_s3) return abi::kErrNotImpl;
+    if (!g_hal || !g_hal->suspend_s3 || !g_boot) return abi::kErrNotImpl;
+    if (g_boot->boot_cpu_id != 0u) return abi::kErrNotImpl;
+#if defined(__i386__) || defined(__x86_64__)
+    if (g_boot->acpi_pm1a_cnt == 0 || g_boot->acpi_rsdp == 0) return abi::kErrNotImpl;
+#endif
     if (!ensure_bsp_for_sleep(caller, should_resched)) return abi::kErrAgain;
+    if (current_cpu() != 0u) return abi::kErrNotImpl;
 
     const uint32_t expected_aps = park_aps_for_sleep();
     klog_fmt_unlocked_kern("[kern] acpi s3: suspending (wake_secs=%u, aps=%u)\n", wake_secs, expected_aps);

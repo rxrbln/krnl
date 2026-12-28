@@ -81,7 +81,9 @@ std::string Share::key(Id directory, std::string_view name) {
 int Share::path_of(Id id, std::string& path, uint32_t* kind) {
     Guard guard(_mutex);
     std::vector<const std::string*> names;
+    size_t depth = 0;
     for (Id at = id; at != kRoot;) {
+        if (++depth > kMaxNodes) return EIO;
         const auto it = _nodes.find(at);
         if (it == _nodes.end()) return EBADF;
         if (it->second.gone) return ENOENT;
@@ -137,7 +139,9 @@ int Share::dir_fd_of(Id id, DirFdPtr& out) {
     DirFdPtr base;
     {
         Guard guard(_mutex);
+        size_t depth = 0;
         for (Id at = id;;) {
+            if (++depth > kMaxNodes) return EIO;
             const auto it = _nodes.find(at);
             if (it == _nodes.end()) return EBADF;
             if (it->second.gone) return ENOENT;
@@ -200,6 +204,7 @@ int Share::enter_stat(Id directory, std::string_view name, const struct stat& st
     Guard guard(_mutex);
     const auto parent = _nodes.find(directory);
     if (parent == _nodes.end()) return EBADF;
+    if (parent->second.gone) return ENOENT;
     if (const auto known = _names.find(k); known != _names.end()) {
         Node& n = _nodes.find(known->second)->second;
         if (n.kind == (st.st_mode & S_IFMT)) {
@@ -300,6 +305,7 @@ int Share::lookup(Id directory, std::string_view name, Id& id, struct stat& st) 
 }
 
 int Share::stat_entry(Id directory, ShareEntry& entry) {
+    if (!is_name(entry.name)) return EINVAL;
     struct stat st{};
     Paths paths(*this, false);
 #if defined(__linux__)
@@ -364,6 +370,7 @@ int Share::change(Id id, const Change& c, const ShareFile* file) {
     struct stat st{};
     if (_read_only) return EROFS;
     const uint32_t what = c.what & ~(kUid | kGid); // never chown host files from guest
+    if ((what & kSize) && c.size > static_cast<uint64_t>(INT64_MAX)) return EINVAL;
     const bool resized = (what & kSize) && file && file->fd >= 0; // it may have no name any more
     if (resized && ftruncate(file->fd, static_cast<off_t>(c.size)) != 0) return errno;
     const bool chmodded = (what & kMode) && file && file->fd >= 0;
@@ -530,6 +537,7 @@ int Share::create(Id directory, std::string_view name, int flags, uint32_t mode,
     if (!error && fstat(file->fd, &st) != 0) error = errno;
     if (!error) error = enter_stat(directory, name, st, id);
     if (!error) opened(id, file);
+    else file.reset();
     return error;
 }
 
@@ -556,16 +564,13 @@ int Share::make_directory(Id directory, std::string_view name, uint32_t mode, Ow
     if (const int error = verify_no_symlinks(path, false)) return error;
     if (mkdir(path.c_str(), 0700) != 0) return errno;
     const int dfd = openat(dir->fd, leaf.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | kNoFollow);
-    if (dfd >= 0) {
-        int err = 0;
-        if (fchmod(dfd, mode & kDirPermissions) != 0 && errno != ENOSYS) err = errno;
-        if (!err && fstat(dfd, &st) != 0) err = errno;
-        close(dfd);
-        if (err) return err;
-        return enter_stat(directory, name, st, id);
-    }
-    if (chmod(path.c_str(), mode & kDirPermissions) != 0 && errno != ENOSYS) return errno;
-    return enter(directory, name, path, id, st);
+    if (dfd < 0) return errno;
+    int err = 0;
+    if (fchmod(dfd, mode & kDirPermissions) != 0 && errno != ENOSYS) err = errno;
+    if (!err && fstat(dfd, &st) != 0) err = errno;
+    close(dfd);
+    if (err) return err;
+    return enter_stat(directory, name, st, id);
 #endif
 }
 
@@ -612,7 +617,7 @@ int Share::hard_link(Id target_id, Id directory, std::string_view name, Id& id, 
 
 int Share::make_link(Id directory, std::string_view name, const std::string& target, Id& id, struct stat& st) {
     if (_read_only) return EROFS;
-    if (!is_name(name)) return EINVAL;
+    if (!is_name(name) || target.empty() || target.size() > abi::kPathMax || target.find('\0') != target.npos) return EINVAL;
     Paths paths(*this, true);
 #if defined(__linux__)
     DirFdPtr dir;
@@ -757,7 +762,10 @@ int Share::list(Id id, const std::string& path, std::vector<ShareEntry>& entries
         if (dir_fd_of(parent_id, pdir) == 0 && fstat(pdir->fd, &pst) == 0) parent_ino = static_cast<uint32_t>(pst.st_ino);
     }
     entries.push_back({"..", parent_ino, S_IFDIR});
-    while (const dirent* e = readdir(d)) {
+    constexpr size_t kMaxDirEntries = 65536u;
+    while (entries.size() < kMaxDirEntries) {
+        const dirent* e = readdir(d);
+        if (!e) break;
         if (!is_name(e->d_name)) continue;
         uint32_t mode = e->d_type == DT_DIR ? S_IFDIR : e->d_type == DT_REG ? S_IFREG : 0u;
         uint32_t ino = 0;
@@ -783,6 +791,10 @@ ShareFile::~ShareFile() {
 
 int64_t ShareFile::transfer(const Chain& chain, bool in, size_t from, size_t n, uint64_t at) const {
     if (fd < 0) return -EBADF;
+    if (at > static_cast<uint64_t>(INT64_MAX) || n > static_cast<uint64_t>(INT64_MAX) - at) return -EINVAL;
+#if !defined(__linux__)
+    if (at > ~size_t{0} || n > ~size_t{0} - at) return -EFBIG;
+#endif
     size_t done = 0;
     int error = 0;
 #if defined(__linux__)
@@ -791,7 +803,10 @@ int64_t ShareFile::transfer(const Chain& chain, bool in, size_t from, size_t n, 
     int count = 0;
     size_t queued = 0;
     auto flush = [&]() -> bool {
-        const ssize_t r = in ? preadv(fd, iov, count, static_cast<off_t>(at + done)) : pwritev(fd, iov, count, static_cast<off_t>(at + done));
+        ssize_t r;
+        do {
+            r = in ? preadv(fd, iov, count, static_cast<off_t>(at + done)) : pwritev(fd, iov, count, static_cast<off_t>(at + done));
+        } while (r < 0 && errno == EINTR);
         const size_t expected = queued;
         count = 0, queued = 0;
         if (r < 0) {
@@ -817,7 +832,10 @@ int64_t ShareFile::transfer(const Chain& chain, bool in, size_t from, size_t n, 
     uint8_t* run_ptr = nullptr;
     size_t run_len = 0;
     auto flush = [&]() -> bool {
-        const ssize_t r = in ? pread(fd, run_ptr, run_len, static_cast<size_t>(at + done)) : pwrite(fd, run_ptr, run_len, static_cast<size_t>(at + done));
+        ssize_t r;
+        do {
+            r = in ? pread(fd, run_ptr, run_len, static_cast<size_t>(at + done)) : pwrite(fd, run_ptr, run_len, static_cast<size_t>(at + done));
+        } while (r < 0 && errno == EINTR);
         const size_t expected = run_len;
         run_ptr = nullptr, run_len = 0;
         if (r < 0) {

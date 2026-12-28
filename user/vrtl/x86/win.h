@@ -29,7 +29,7 @@ public:
     static bool is_pe32(const char* path);
 
     bool start(Machine& machine, const char* path, int argc, char* const* argv);
-    void add_drive(char letter, const char* host_path, bool is_cdrom = false);
+    void add_drive(char letter, const char* host_path, bool is_cdrom = false, bool read_only = false);
     int exit_code() const { return _exit_code; }
 
     // Firmware overrides (uses flat 32-bit user-mode arena + FS TEB + INT 0x80 API thunks)
@@ -324,6 +324,7 @@ private:
         uint32_t wait_handle = 0u;
         uint32_t wait_cs = 0u;
         uint64_t sleep_until_ns = 0u;
+        uint64_t wait_deadline_ns = 0u;
     };
     struct DlgCtrl {
         uint16_t id = 0;
@@ -755,6 +756,7 @@ private:
         std::string host_dir;
         int dir_fd = -1;
         bool cdrom = false;
+        bool read_only = false;
     };
     DriveMap _drives[26]{};
     uint32_t _cmdline_va = 0;
@@ -774,7 +776,7 @@ private:
     uint16_t _ds_sel = kDsSel;
     uint16_t _fs_sel = kFsSel;
     uint16_t _fs_attrib = 0x0C93u;
-    uint16_t alloc_teb_selector(uint32_t teb_va, size_t thread_idx);
+    uint16_t alloc_teb_selector(uint32_t teb_va);
     uint8_t emit_trap_bytes(uint8_t* p) const;
 
     uint32_t _next_thunk_va = kThunkBaseVa;

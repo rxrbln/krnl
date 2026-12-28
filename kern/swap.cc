@@ -622,7 +622,19 @@ bool swap_try_reclaim_one(Task* locked_mm) {
     for (size_t tstep = 0; tstep < g_task_count; ++tstep) {
         const uint32_t tidx = static_cast<uint32_t>((g_swap.scan_task + tstep) % g_task_count);
         Task& p = g_tasks[tidx];
-        if (!task_is_swappable(p) || p.vm.vmas.empty()) continue;
+        if (!task_is_swappable(p)) continue;
+
+        const bool own_lock = (&p != locked_mm);
+        if (own_lock && !p.mm_lock.try_lock()) continue;
+        struct UnlockGuard {
+            Task& task;
+            bool held;
+            ~UnlockGuard() {
+                if (held) task.mm_lock.unlock();
+            }
+        } mm_guard{p, own_lock};
+
+        if (p.vm.vmas.empty()) continue;
 
         const size_t vma_start = (tstep == 0 && g_swap.scan_vma < p.vm.vmas.size()) ? g_swap.scan_vma : 0u;
         for (size_t vi = vma_start; vi < p.vm.vmas.size(); ++vi) {
@@ -651,11 +663,6 @@ bool swap_try_reclaim_one(Task* locked_mm) {
                 if (slot == 0) return false;
 
                 // Detach page from address space before copying so the task cannot dirty it.
-                const bool own_lock = (&p != locked_mm);
-                if (own_lock && !p.mm_lock.try_lock()) {
-                    swap_slot_release(slot);
-                    break;
-                }
                 const bool unmapped = g_hal->aspace_map_page(p.aspace, va, 0, 0);
                 if (unmapped) {
                     tlb_shootdown_broadcast(p.aspace);
@@ -664,7 +671,6 @@ bool swap_try_reclaim_one(Task* locked_mm) {
                     (void)p.vm.swap_set(va, slot, g_swap.gen);
                     ++p.page_changes;
                 }
-                if (own_lock) p.mm_lock.unlock();
                 if (!unmapped) {
                     swap_slot_release(slot);
                     if ((hw_flags & hal::kMapHuge) != 0) {
@@ -672,6 +678,10 @@ bool swap_try_reclaim_one(Task* locked_mm) {
                         if (huge_end > va) va = huge_end - page_sz;
                     }
                     continue;
+                }
+                if (mm_guard.held) {
+                    p.mm_lock.unlock();
+                    mm_guard.held = false;
                 }
                 g_pmm.free_page(pa);
 

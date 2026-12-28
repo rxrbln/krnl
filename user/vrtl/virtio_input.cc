@@ -60,24 +60,33 @@ void VirtioInput::answer() {
     _config.size = static_cast<uint8_t>(n);
 }
 
-bool VirtioInput::put(const VirtioInputEvent& e) {
-    Chain chain;
+void VirtioInput::send_batch(const VirtioInputEvent* events, size_t count) {
     Virtqueue& q = queue(kVirtioInputEvents);
-    if (!q.pop(_vm, chain)) return false;
-    q.push(_vm, chain, chain.put(0, e) ? sizeof(e) : 0);
-    return true;
+    Guard guard(q.mutex);
+    if (!running()) return;
+    size_t popped = 0;
+    for (; popped < count; ++popped) {
+        if (!q.pop(_vm, _ev_chains[popped])) {
+            if (popped) q.unpop(static_cast<uint16_t>(popped));
+            return;
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const size_t n = _ev_chains[i].put(0, events[i]) ? sizeof(events[i]) : 0u;
+        q.put(_vm, _ev_chains[i].head(), n);
+    }
+    q.publish(_vm);
+    interrupt(kVirtioInputEvents);
 }
 
 void VirtioInput::send(uint16_t type, uint16_t code, uint32_t value) {
-    Guard guard(queue(kVirtioInputEvents).mutex);
-    if (!running() || !put({type, code, value}) || !put({kInputSyn, 0, 0})) return;
-    interrupt(kVirtioInputEvents);
+    const VirtioInputEvent ev[2] = {{type, code, value}, {kInputSyn, 0, 0}};
+    send_batch(ev, 2);
 }
 
 void VirtioInput::send_abs(uint32_t x, uint32_t y) {
-    Guard guard(queue(kVirtioInputEvents).mutex);
-    if (!running() || !put({kInputAbs, kInputAbsX, x}) || !put({kInputAbs, kInputAbsY, y}) || !put({kInputSyn, 0, 0})) return;
-    interrupt(kVirtioInputEvents);
+    const VirtioInputEvent ev[3] = {{kInputAbs, kInputAbsX, x}, {kInputAbs, kInputAbsY, y}, {kInputSyn, 0, 0}};
+    send_batch(ev, 3);
 }
 
 // What the driver sends, such as the state of LEDs, is taken and not used.

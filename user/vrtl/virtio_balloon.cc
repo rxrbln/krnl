@@ -17,13 +17,15 @@ static constexpr uint32_t kFrame = 1u << hw::kVirtioBalloonShift;
 VirtioBalloon::VirtioBalloon(Vm& vm)
     : VirtioWorkers(vm, {hw::kVirtioPciVendor, hw::kVirtioPciBalloon, hw::kVirtioIdBalloon, 0x00, 0xFF}, hw::kVirtioBalloonFDeflateOnOom | hw::kVirtioBalloonFReporting, kQueues, 1) {
     usr::ring_init(_ring);
-    queue(kReport).most_bytes = static_cast<size_t>(vm.ram_size()); // a report lists free memory itself
+    const uint64_t ram = vm.ram_size();
+    queue(kReport).most_bytes = ram > ~size_t{0} ? ~size_t{0} : static_cast<size_t>(ram); // a report lists free memory itself
 }
 
 VirtioBalloon::~VirtioBalloon() {
     __atomic_store_n(&_ending, 1u, __ATOMIC_SEQ_CST);
     futex_wake(_ending);
     _watcher.join();
+    stop();
 }
 
 VirtioBalloon* VirtioBalloon::open(Vm& vm) {
@@ -71,7 +73,7 @@ void VirtioBalloon::inflate(const Chain& chain) {
     chain.read(0, _frames.data(), _frames.size() * sizeof(uint32_t));
     usr::sort(_frames, [](uint32_t a, uint32_t b) { return a < b; });
     for (size_t i = 0, n; i < _frames.size(); i += n) {
-        for (n = 1; i + n < _frames.size() && _frames[i + n] == _frames[i] + n;) ++n;
+        for (n = 1; i + n < _frames.size() && static_cast<uint64_t>(_frames[i + n]) == static_cast<uint64_t>(_frames[i]) + n;) ++n;
         if (uint8_t* p = _vm.ram_at(static_cast<uint64_t>(_frames[i]) * kFrame, n * kFrame)) _vm.give_back(_ring, p, n * kFrame);
     }
 }

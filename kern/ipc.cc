@@ -394,6 +394,17 @@ size_t free_task_slot() {
     size_t slot = tasks_in(TaskState::kUnused).next(0);
     if (slot == kern::TaskSet::kNone && g_tasks.grow()) slot = tasks_in(TaskState::kUnused).next(0);
     if (slot == kern::TaskSet::kNone) return kNoTask;
+    const uint32_t tag = static_cast<uint32_t>(slot) + 1u;
+    for (size_t i = 1; i < g_vms.size(); ++i) {
+        VmObject& vm = g_vms[i];
+        if (vm.refs == 0 || !vm.hal) continue;
+        for (uint32_t vi = 0; vi < vm.vcpu_count; ++vi) {
+            if (vm.vcpus[vi].resumer == tag) {
+                vm.vcpus[vi].resumer = 0;
+                vm.vcpus[vi].limit_at = 0;
+            }
+        }
+    }
     if (slot >= g_task_count) __atomic_store_n(&g_task_count, slot + 1u, __ATOMIC_RELEASE);
     return slot;
 }
@@ -1609,8 +1620,32 @@ static uint64_t vm_max_gpa() {
     return sizeof(uintptr_t) == 8 ? (1ULL << 48) : (1ULL << 32);
 }
 
+static void vcpu_prune_resumer(VcpuObject& v) {
+    if (v.resumer == 0u) return;
+    const uint32_t rslot = v.resumer - 1u;
+    if (rslot >= g_task_count) {
+        v.resumer = 0;
+        v.limit_at = 0;
+        return;
+    }
+    const Task& owner = g_tasks[rslot];
+    if (owner.state == TaskState::kUnused || owner.state == TaskState::kExited || owner.ending) {
+        v.resumer = 0;
+        v.limit_at = 0;
+    }
+}
+
+static bool vm_any_vcpu_busy(VmObject& vm) {
+    for (uint32_t i = 0; i < vm.vcpu_count; ++i) {
+        vcpu_prune_resumer(vm.vcpus[i]);
+        if (vm.vcpus[i].running || vm.vcpus[i].resumer != 0u) return true;
+    }
+    return false;
+}
+
 // Adds a vCPU to the VM and returns its number.
 int32_t vm_add_vcpu(VmObject& vm) {
+    if (!g_hal->vcpu_create) return abi::kErrNotImpl;
     if (vm.vcpu_count >= kMaxVmVcpus) return abi::kErrNoMem;
     if (!vm.vcpus.reserve(vm.vcpu_count + 1u)) return abi::kErrNoMem;
     hal::Vcpu* v = g_hal->vcpu_create(*vm.hal);
@@ -1628,7 +1663,7 @@ void vm_sync(VmObject& vm) {
         VcpuObject& v = vm.vcpus[i];
         const uint32_t entry = __atomic_load_n(&v.entries, __ATOMIC_SEQ_CST), cpu = __atomic_load_n(&v.cpu, __ATOMIC_SEQ_CST);
         if (cpu == 0) continue;
-        g_hal->ipi_send(cpu - 1u);
+        if (g_hal->ipi_send) g_hal->ipi_send(cpu - 1u);
         while (__atomic_load_n(&v.cpu, __ATOMIC_ACQUIRE) != 0 && __atomic_load_n(&v.entries, __ATOMIC_ACQUIRE) == entry) {
             service_pending_tlb_shootdown(me);
             service_cpu_reg_request(me);
@@ -1700,7 +1735,13 @@ static int32_t vm_fill(VmObject& vm, uint64_t gpa, bool write) {
         {
             kern::SpinLockGuard sg(g_shm_lock);
             const ShmObject* o = shm_obj_locked(m.shm_id);
-            for (size_t i = 0; whole && i < kShmBlock; ++i) whole = o->page(block + i) + (page - block) * 4096u == pa + i * 4096u;
+            if (!o) return abi::kErrNoMem;
+            if (block + kShmBlock > o->npages) whole = false;
+            for (size_t i = 0; whole && i < kShmBlock; ++i) {
+                const hal::PhysAddr bpa = o->page(block + i);
+                whole = bpa != 0 && bpa + static_cast<hal::PhysAddr>(page - block) * 4096u ==
+                                        pa + static_cast<hal::PhysAddr>(i) * 4096u;
+            }
         }
         const size_t first = whole ? block : page;
         pa -= static_cast<hal::PhysAddr>(page - first) * 4096u;
@@ -1710,12 +1751,15 @@ static int32_t vm_fill(VmObject& vm, uint64_t gpa, bool write) {
 }
 
 int32_t vm_map_shm(Task* t, VmObject& vm, const abi::VmMapReq& req) {
+    if (!g_hal->vm_map) return abi::kErrNotImpl;
+    if ((req.flags & ~(abi::kVmMapWritable | abi::kVmMapNone)) != 0u) return abi::kErrInval;
     if (((req.gpa | req.offset) & 0xFFFu) != 0) return abi::kErrInval;
     const uint64_t max_gpa = vm_max_gpa();
     if (req.gpa >= max_gpa) return abi::kErrInval;
     if (req.flags & abi::kVmMapNone) {
         const uint64_t pages = req.size / 4096u + ((req.size & 0xFFFu) != 0);
-        if (pages > (max_gpa - req.gpa) / 4096u) return abi::kErrInval;
+        if (pages == 0u) return abi::kErrOk;
+        if (pages > (max_gpa - req.gpa) / 4096u || pages > (~size_t{0}) / 4096u) return abi::kErrInval;
         if (!vm.lazy.reserve(vm.lazy.size() + 1u)) return abi::kErrNoMem;
         const bool ok = g_hal->vm_map(*vm.hal, req.gpa, 0, static_cast<size_t>(pages), false);
         if (ok) (void)vm_cut_lazy(vm, req.gpa, pages);
@@ -1727,13 +1771,15 @@ int32_t vm_map_shm(Task* t, VmObject& vm, const abi::VmMapReq& req) {
         kern::SpinLockGuard sg(g_shm_lock);
         ShmObject* o = shm_obj_locked(req.shm_id);
         if (!o) return abi::kErrNoEnt;
-        if (o->owner != process_of(t).pid && !o->allowed.has(t->slot) && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
+        if (o->owner != process_of(t).pid && !shm_can_access_locked(process_of(t).slot, req.shm_id) &&
+            (t->caps & kCapSuper) == 0) return abi::kErrPerm;
         if ((req.flags & abi::kVmMapWritable) && o->sealed) return abi::kErrPerm;
         if (o->lazy && vm.has_pci) return abi::kErrInval;
         const uint64_t first = req.offset / 4096u;
         if (first >= o->npages) return abi::kErrInval;
         const uint64_t npages = req.size > 0 ? req.size / 4096u + ((req.size & 0xFFFu) != 0) : o->npages - first;
-        if (npages > o->npages - first || npages > (max_gpa - req.gpa) / 4096u) return abi::kErrInval;
+        if (npages == 0u || npages > o->npages - first || npages > (max_gpa - req.gpa) / 4096u ||
+            npages > (~size_t{0}) / 4096u) return abi::kErrInval;
         if (!vm.lazy.reserve(vm.lazy.size() + 2u)) return abi::kErrNoMem;
         bool held = false;
         for (const uint32_t id : vm.shms) held |= id == req.shm_id;
@@ -1773,12 +1819,22 @@ int32_t vm_map_shm(Task* t, VmObject& vm, const abi::VmMapReq& req) {
 
 // The vCPUs that have an interrupt to take now
 void vm_wake(uint32_t vm_id) {
+    if (!g_hal->vm_wake) return;
     for (uint32_t n; (n = g_hal->vm_wake(*g_vms[vm_id].hal)) != 0;) vcpu_resume(vm_id, n - 1u);
 }
 
 // With an interrupt controller in the kernel the caller sees neither WFI nor the host's interrupts: the call is held
 // (the task waits) or repeated (the host takes its interrupt), and comes here again with its vCPU as it left it.
 int32_t vm_run(Task* t, const abi::Sqe& sqe, uint32_t vm_id, VcpuObject& v, bool* should_resched) {
+    if (!g_hal->vcpu_run) return abi::kErrNotImpl;
+    if (t->ending) {
+        *should_resched = true;
+        return abi::kErrAgain;
+    }
+    if (__atomic_load_n(&g_s3_quiesce, __ATOMIC_ACQUIRE) != 0u) {
+        *should_resched = true;
+        return abi::kErrAgain;
+    }
     const hal::VirtAddr addr = static_cast<hal::VirtAddr>(sqe.addr);
     const uint32_t vcpu = static_cast<uint32_t>(sqe.aux[0]);
     const bool irqchip = g_vms[vm_id].irqchip, resumed = irqchip && v.resumer == t->slot + 1u;
@@ -1791,14 +1847,38 @@ int32_t vm_run(Task* t, const abi::Sqe& sqe, uint32_t vm_id, VcpuObject& v, bool
     v.resumer = 0;
     t->sleep_until = 0;
     const uint64_t start = g_hal->timer_now();
-    if (!resumed)
-        v.limit_at = run.limit_us == 0 ? 0 : start + static_cast<uint64_t>(run.limit_us / 1'000'000u) * g_boot->timer_freq_hz +
-                                                 (static_cast<uint64_t>(run.limit_us % 1'000'000u) * g_boot->timer_freq_hz) / 1'000'000u;
+    if (!resumed) {
+        if (run.limit_us == 0 || g_boot->timer_freq_hz == 0) {
+            v.limit_at = 0;
+        } else {
+            const uint64_t delta = static_cast<uint64_t>(run.limit_us / 1'000'000u) * g_boot->timer_freq_hz +
+                                   (static_cast<uint64_t>(run.limit_us % 1'000'000u) * g_boot->timer_freq_hz) / 1'000'000u;
+            v.limit_at = (~uint64_t{0} - start > delta) ? (start + delta) : ~uint64_t{0};
+        }
+    }
     const uint64_t limit_at = v.limit_at;
-    bool ok = true, again = false;
+    bool ok = true, again = false, wait_hlt = false;
     int32_t filled = 1;
     uint64_t prev_gpa = ~0ULL, wake_at = 0;
+    constexpr uint32_t kMaxVmRunIters = 64u;
     for (uint32_t iters = resumed; ok && filled > 0; ++iters) {
+        if (t->ending) {
+            run.exit = abi::VmExit{};
+            run.exit.reason = abi::kVmExitIntr;
+            *should_resched = true;
+            break;
+        }
+        if (__atomic_load_n(&g_s3_quiesce, __ATOMIC_ACQUIRE) != 0u) {
+            if (irqchip) {
+                abi::vm_run_again(run);
+                again = true;
+            } else {
+                run.exit = abi::VmExit{};
+                run.exit.reason = abi::kVmExitIntr;
+            }
+            *should_resched = true;
+            break;
+        }
         if (limit_at != 0 || v.kicked) {
             const uint64_t now = g_hal->timer_now();
             if (iters > 0 && (v.kicked || (limit_at != 0 && now >= limit_at))) {
@@ -1806,7 +1886,8 @@ int32_t vm_run(Task* t, const abi::Sqe& sqe, uint32_t vm_id, VcpuObject& v, bool
                 run.exit.reason = abi::kVmExitIntr;
                 break;
             }
-            limit_timer((v.kicked ? now : limit_at) + 1u);
+            const uint64_t target = v.kicked ? now : limit_at;
+            limit_timer(target < ~uint64_t{0} ? target + 1u : target);
         }
         __atomic_add_fetch(&v.entries, 1u, __ATOMIC_SEQ_CST);
         __atomic_fetch_add(&g_perf_vm_entries, 1u, __ATOMIC_RELAXED);
@@ -1863,19 +1944,37 @@ int32_t vm_run(Task* t, const abi::Sqe& sqe, uint32_t vm_id, VcpuObject& v, bool
             const uint32_t reason = run.exit.reason;
             vm_wake(vm_id);
             abi::vm_run_again(run);
-            if (reason == abi::kVmExitNone) continue;
+            if (t->ending) {
+                run.exit = abi::VmExit{};
+                run.exit.reason = abi::kVmExitIntr;
+                *should_resched = true;
+                break;
+            }
+            if (__atomic_load_n(&g_s3_quiesce, __ATOMIC_ACQUIRE) != 0u) {
+                again = true;
+                *should_resched = true;
+                break;
+            }
+            if (reason == abi::kVmExitNone) {
+                if (iters + 1u >= kMaxVmRunIters) {
+                    again = true;
+                    *should_resched = true;
+                    break;
+                }
+                continue;
+            }
             if (reason == abi::kVmExitHlt || reason == abi::kVmExitIntr) {
                 if (v.kicked || has_passed(limit_at)) continue; // ends above
-                if (reason == abi::kVmExitHlt && !g_hal->vcpu_wait(*v.hal, &wake_at)) continue;
-                again = true;
-                if (reason == abi::kVmExitHlt) {
-                    t->wait_on(WaitOn::kVcpu, vcpu_wait_id(vm_id, vcpu));
-                    t->sleep_until = wake_at != 0 && (limit_at == 0 || wake_at < limit_at) ? wake_at : limit_at;
-                    t->sleep_call = TimedCall::of(sqe);
-                    t->sleep_lazy = false;
-                    note_sleep(*t);
-                    *should_resched = true;
+                if (reason == abi::kVmExitHlt && (!g_hal->vcpu_wait || !g_hal->vcpu_wait(*v.hal, &wake_at))) {
+                    if (iters + 1u >= kMaxVmRunIters) {
+                        again = true;
+                        *should_resched = true;
+                        break;
+                    }
+                    continue;
                 }
+                again = true;
+                if (reason == abi::kVmExitHlt) wait_hlt = true;
                 break;
             }
         }
@@ -1885,20 +1984,43 @@ int32_t vm_run(Task* t, const abi::Sqe& sqe, uint32_t vm_id, VcpuObject& v, bool
             if (run.exit.mmio_gpa == prev_gpa) break;
             prev_gpa = run.exit.mmio_gpa;
             abi::vm_run_again(run); // the vCPU has the event, also if the access interrupted its delivery
-            if (iters + 1u >= 64u) {
+            if (t->ending || __atomic_load_n(&g_s3_quiesce, __ATOMIC_ACQUIRE) != 0u || iters + 1u >= kMaxVmRunIters) {
                 run.exit = abi::VmExit{};
                 run.exit.reason = abi::kVmExitIntr;
+                if (t->ending || __atomic_load_n(&g_s3_quiesce, __ATOMIC_ACQUIRE) != 0u) *should_resched = true;
                 break;
             }
         }
     }
     v.running = false;
-    if (again) v.resumer = t->slot + 1u;
-    else v.kicked = false;
+    if (filled < 0 || !ok) {
+        v.kicked = false;
+        vm_release(vm_id);
+        return filled < 0 ? filled : abi::kErrInval;
+    }
+    // Copy run state out to userspace BEFORE blocking in WaitOn::kVcpu or arming v.resumer
+    // so a copy_to_user() failure never leaves the task blocked on kVcpu.
+    if (!copy_to_user(addr, &run, sizeof(run))) {
+        v.kicked = false;
+        vm_release(vm_id);
+        return abi::kErrPerm;
+    }
+    const bool vm_alive = g_vms[vm_id].refs > 1u;
+    if (again && !t->ending && vm_alive) {
+        v.resumer = t->slot + 1u;
+        if (wait_hlt) {
+            t->wait_on(WaitOn::kVcpu, vcpu_wait_id(vm_id, vcpu));
+            t->sleep_until = wake_at != 0 && (limit_at == 0 || wake_at < limit_at) ? wake_at : limit_at;
+            t->sleep_call = TimedCall::of(sqe);
+            t->sleep_lazy = false;
+            note_sleep(*t);
+            *should_resched = true;
+        }
+    } else {
+        v.kicked = false;
+        again = false;
+    }
     vm_release(vm_id);
-    if (filled < 0) return filled;
-    if (!ok) return abi::kErrInval;
-    if (!copy_to_user(addr, &run, sizeof(run))) return abi::kErrPerm;
     return again ? abi::kErrAgain : abi::kErrOk;
 }
 
@@ -1916,7 +2038,8 @@ int32_t handle_vm(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if ((t->caps & kCapSuper) == 0 && t->uid != 0) return abi::kErrPerm;
     const hal::VirtAddr addr = static_cast<hal::VirtAddr>(sqe.addr);
     if (sqe.op_flags == abi::kVmCreate) {
-        if (!g_hal->vm_create) return abi::kErrNotImpl;
+        if (!g_hal->vm_create || !g_hal->vcpu_create) return abi::kErrNotImpl;
+        if ((sqe.addr & ~static_cast<uint64_t>(abi::kVmCreateUser32)) != 0u) return abi::kErrInval;
         uint32_t id = 1;
         while (id < g_vms.size() && g_vms[id].refs != 0) ++id;
         if (!g_vms.reserve(id + 1u)) return abi::kErrNoMem;
@@ -1945,28 +2068,44 @@ int32_t handle_vm(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     case abi::kVmSetLdt: {
         if (!g_hal->vm_set_descriptor) return abi::kErrNotImpl;
-        for (uint32_t i = 0; i < vm.vcpu_count; ++i)
-            if (vm.vcpus[i].running) return abi::kErrBusy;
+        if (vm_any_vcpu_busy(vm)) return abi::kErrBusy;
         abi::VmLdtReq req{};
         if (addr == 0 || !copy_from_user(&req, addr, sizeof(req))) return abi::kErrPerm;
         constexpr uint32_t kEntries = 8192;
         if (req.first >= kEntries || req.count > kEntries - req.first) return abi::kErrInval;
-        for (uint32_t i = 0; i < req.count; ++i) {
-            uint64_t d = 0;
-            if (req.descriptors != 0 &&
-                !copy_from_user(&d, static_cast<hal::VirtAddr>(req.descriptors + i * sizeof(d)), sizeof(d))) return abi::kErrPerm;
-            if (!g_hal->vm_set_descriptor(*vm.hal, req.first + i, d)) return abi::kErrInval;
+        if (req.descriptors != 0 && req.count > 0) {
+            const uint64_t bytes = static_cast<uint64_t>(req.count) * sizeof(uint64_t);
+            if (bytes > (~uint64_t{0}) - req.descriptors) return abi::kErrPerm;
+            if constexpr (sizeof(hal::VirtAddr) < sizeof(uint64_t)) {
+                if (req.descriptors + bytes > ~hal::VirtAddr{0}) return abi::kErrPerm;
+            }
+        }
+        uint64_t batch[64];
+        for (uint32_t i = 0; i < req.count;) {
+            const uint32_t chunk = (req.count - i < 64u) ? (req.count - i) : 64u;
+            if (req.descriptors != 0) {
+                const hal::VirtAddr src = static_cast<hal::VirtAddr>(req.descriptors + static_cast<uint64_t>(i) * sizeof(uint64_t));
+                if (!copy_from_user(batch, src, chunk * sizeof(uint64_t))) return abi::kErrPerm;
+            }
+            for (uint32_t j = 0; j < chunk; ++j) {
+                const uint64_t d = req.descriptors != 0 ? batch[j] : 0u;
+                if (!g_hal->vm_set_descriptor(*vm.hal, req.first + i + j, d)) return abi::kErrInval;
+            }
+            i += chunk;
         }
         return abi::kErrOk;
     }
     case abi::kVmCreateIrqChip:
         if (!g_hal->vm_irqchip) return abi::kErrNotImpl;
         if (vm.irqchip) return abi::kErrExists;
+        if (vm_any_vcpu_busy(vm)) return abi::kErrBusy;
         if (!g_hal->vm_irqchip(*vm.hal, sqe.aux[0], sqe.aux[1], sqe.aux[2])) return abi::kErrInval;
         vm.irqchip = true;
         return abi::kErrOk;
     case abi::kVmSetIrq:
         if (!vm.irqchip) return abi::kErrInval;
+        if (!g_hal->vm_set_irq) return abi::kErrNotImpl;
+        if (sqe.aux[0] > UINT32_MAX || sqe.aux[2] > UINT32_MAX) return abi::kErrInval;
         if (!g_hal->vm_set_irq(*vm.hal, static_cast<uint32_t>(sqe.aux[2]), static_cast<uint32_t>(sqe.aux[0]), sqe.aux[1] != 0)) return abi::kErrInval;
         vm_wake(fe.service_idx);
         return abi::kErrOk;
@@ -1974,6 +2113,7 @@ int32_t handle_vm(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         if (!g_hal->vm_attach_pci) return abi::kErrNotImpl;
         if (vm.lazy.size() != 0) return abi::kErrInval; // the device would find pages missing
         if (vm.pci_bdf_count >= kMaxVmPciBdfs) return abi::kErrNoMem;
+        if (sqe.aux[0] > 0xFFFFu) return abi::kErrInval;
         const uint16_t bdf = static_cast<uint16_t>(sqe.aux[0]);
         PciDevice* dev = nullptr;
         for (PciDevice& d : g_pci_devs) {
@@ -1984,12 +2124,15 @@ int32_t handle_vm(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 break;
             }
         }
-        if (!dev) return abi::kErrNoEnt;
+        if (!dev || dev->removed) return abi::kErrNoEnt;
         if (pci_is_bridge(*dev) || (dev->cls == 0x08u && dev->sub == 0x06u)) return abi::kErrPerm;
         const uint32_t pid = process_of(t).pid;
         if ((dev->owner_pid != 0 && dev->owner_pid != pid) || (dev->dma_pid != 0 && dev->dma_pid != pid)) return abi::kErrBusy;
-        for (uint8_t i = 0; i < vm.pci_bdf_count; ++i)
-            if (vm.pci_bdfs[i] == bdf) return abi::kErrBusy;
+        for (size_t vi = 1; vi < g_vms.size(); ++vi) {
+            if (g_vms[vi].refs == 0) continue;
+            for (uint8_t i = 0; i < g_vms[vi].pci_bdf_count; ++i)
+                if (g_vms[vi].pci_bdfs[i] == bdf) return abi::kErrBusy;
+        }
         pci_stop_dma(*dev);
         if (!g_hal->vm_attach_pci(*vm.hal, bdf)) return abi::kErrNoEnt;
         dev->owner_pid = pid;
@@ -2003,19 +2146,22 @@ int32_t handle_vm(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
     if (sqe.aux[0] >= vm.vcpu_count) return abi::kErrInval;
     VcpuObject& v = vm.vcpus[static_cast<size_t>(sqe.aux[0])];
+    vcpu_prune_resumer(v);
     if (sqe.op_flags == abi::kVmKick) {
         v.kicked = true;
-        if (const uint32_t cpu = __atomic_load_n(&v.cpu, __ATOMIC_SEQ_CST); cpu != 0) g_hal->ipi_send(cpu - 1u);
+        if (const uint32_t cpu = __atomic_load_n(&v.cpu, __ATOMIC_SEQ_CST); cpu != 0 && g_hal->ipi_send) g_hal->ipi_send(cpu - 1u);
         vcpu_resume(fe.service_idx, static_cast<uint32_t>(sqe.aux[0]));
         return abi::kErrOk;
     }
-    if (v.running) return abi::kErrBusy;
+    if (v.running || (v.resumer != 0u && v.resumer != t->slot + 1u)) return abi::kErrBusy;
     abi::VmRegs regs{};
     switch (sqe.op_flags) {
     case abi::kVmGetRegs:
+        if (!g_hal->vcpu_get_regs) return abi::kErrNotImpl;
         if (!g_hal->vcpu_get_regs(*v.hal, &regs)) return abi::kErrInval;
         return addr != 0 && copy_to_user(addr, &regs, sizeof(regs)) ? abi::kErrOk : abi::kErrPerm;
     case abi::kVmSetRegs:
+        if (!g_hal->vcpu_set_regs) return abi::kErrNotImpl;
         if (addr == 0 || !copy_from_user(&regs, addr, sizeof(regs))) return abi::kErrPerm;
         return g_hal->vcpu_set_regs(*v.hal, regs) ? abi::kErrOk : abi::kErrInval;
     case abi::kVmRun:
@@ -2044,14 +2190,17 @@ int32_t dev_map_mmio_range(Task* t, hal::VirtAddr va, hal::PhysAddr pa,
         }
         return same ? abi::kErrOk : abi::kErrExists;
     }
-    for (size_t p = 0; p < num_pages; ++p) {
-        if (!g_hal->aspace_map_page(t->aspace, va + static_cast<hal::VirtAddr>(p) * page,
-                                    pa + static_cast<hal::PhysAddr>(p) * page,
-                                    hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
-            for (size_t u = 0; u < p; ++u) {
-                g_hal->aspace_map_page(t->aspace, va + static_cast<hal::VirtAddr>(u) * page, 0, 0);
+    {
+        kern::SpinLockGuard mm_guard(process_of(t).mm_lock);
+        for (size_t p = 0; p < num_pages; ++p) {
+            if (!g_hal->aspace_map_page(t->aspace, va + static_cast<hal::VirtAddr>(p) * page,
+                                        pa + static_cast<hal::PhysAddr>(p) * page,
+                                        hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
+                for (size_t u = 0; u < p; ++u) {
+                    g_hal->aspace_map_page(t->aspace, va + static_cast<hal::VirtAddr>(u) * page, 0, 0);
+                }
+                return abi::kErrNoMem;
             }
-            return abi::kErrNoMem;
         }
     }
     if (out_newly_mapped) *out_newly_mapped = true;

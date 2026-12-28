@@ -22,7 +22,7 @@ Value Lowering::carry() {
     default: break;
     }
     constexpr uint32_t kBelow = 2;
-    const uint32_t def_sz = _mode64 ? 8u : 4u;
+    const uint32_t def_sz = _shape.mode;
     const uint32_t kAddDef = static_cast<uint32_t>(FlagOp::kAdd) | (def_sz << 8);
     flush_flags();
     Block *const settled = _b.block(), *const not_settled = _b.block(), *const is_incdec = _b.block(), *const chk_logic = _b.block(),
@@ -142,7 +142,7 @@ Value Lowering::condition(uint32_t cc) {
     join_val(fast);
     _b.bb = not_settled;
     const Value fop = _b.op(::Op::And, pending, _b.c(0xFFu));
-    const uint32_t def_sz = _mode64 ? 8u : 4u;
+    const uint32_t def_sz = _shape.mode;
     const uint32_t kLogicDef = static_cast<uint32_t>(FlagOp::kLogic) | (def_sz << 8);
     const uint32_t kSubDef = static_cast<uint32_t>(FlagOp::kSub) | (def_sz << 8);
     const uint32_t kAddDef = static_cast<uint32_t>(FlagOp::kAdd) | (def_sz << 8);

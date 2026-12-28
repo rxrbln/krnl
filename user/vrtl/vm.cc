@@ -75,7 +75,7 @@ void Vm::hide(uint64_t gpa) {
 }
 
 bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset) {
-    if (!m.host || bytes == 0 || bytes > m.bytes || offset > m.bytes - bytes) return false;
+    if (!m.host || bytes == 0 || bytes > m.bytes || offset > m.bytes - bytes || gpa > ~uint64_t{0} - bytes) return false;
     hide(gpa);
     if (_shown_count >= kMaxShown) return false;
     if (!_software) {
@@ -115,6 +115,16 @@ void Vm::give_back(abi::IoRing& ring, uint8_t* p, uint64_t bytes) {
 }
 
 bool Vm::set_ldt(uint32_t first, uint32_t count, const uint64_t* descriptors) {
+    constexpr uint32_t kMaxLdt = 8192u;
+    constexpr uint32_t kUserSegment = 0x7000u; // S=1 (bit 44) and DPL=3 (bits 45..46)
+    if (first > kMaxLdt || count > kMaxLdt - first) return false;
+    if (!descriptors && count > 0 && !_software) return false;
+    if (descriptors) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint64_t d = descriptors[i];
+            if (d != 0 && (static_cast<uint32_t>(d >> 32) & kUserSegment) != kUserSegment) return false;
+        }
+    }
     if (_software) {
         if (first + count > _ldt.size()) _ldt.resize(first + count, 0);
         for (uint32_t i = 0; i < count; ++i) _ldt[first + i] = descriptors ? descriptors[i] : 0;
@@ -130,9 +140,10 @@ bool Vm::decode_ldt(uint16_t sel, abi::x86::VmSeg& out) const {
         return true;
     }
     const uint32_t i = sel >> 3;
-    if (!(sel & 4u) || i >= _ldt.size()) return false;
+    if ((sel & 7u) != 7u || i >= _ldt.size()) return false;
     const uint64_t d = _ldt[i];
-    if (!(d & (1ull << 47))) return false; // present bit
+    constexpr uint64_t kPresentUser = (1ull << 47) | (7ull << 44); // P=1, S=1, DPL=3
+    if ((d & kPresentUser) != kPresentUser) return false;
     const uint32_t base = static_cast<uint32_t>((d >> 16 & 0xFFFFFFu) | (d >> 32 & 0xFF000000u));
     uint32_t limit = static_cast<uint32_t>((d & 0xFFFFu) | ((d >> 32) & 0xF0000u));
     if (d & (1ull << 55)) limit = (limit << 12) | 0xFFFu;
@@ -148,8 +159,11 @@ bool Vm::set_regs(const abi::x86::VmRegs& r) {
     if (_soft_regs.cr0 & hw::kCr0Pe) {
         if (!_ldt.empty()) {
             for (abi::x86::VmSeg* s : segs) {
-                if ((s->selector & 0xFFFCu) == 0x0040u) *s = {s->selector, static_cast<uint16_t>(hw::kSegData16 | 0x60u), 0xFFFFu, 0x400u};
-                else if ((s->selector & 4u) && !decode_ldt(s->selector, *s)) *s = {s->selector, 0, 0, 0};
+                if ((s->selector & 0xFFFCu) == 0x0040u) {
+                    *s = {s->selector, static_cast<uint16_t>(hw::kSegData16 | 0x60u), 0xFFFFu, 0x400u};
+                } else if ((s->selector & 0xFFFCu) == 0u || (s->selector & 7u) != 7u || !decode_ldt(s->selector, *s)) {
+                    *s = {s->selector, 0, 0, 0};
+                }
             }
         }
     } else {
@@ -200,6 +214,7 @@ bool Vm::create(uint64_t bytes, bool user, uint64_t base) {
         _caps.caps = abi::kVmCapRealMode | abi::kVmCapUser32 | abi::kVmCapIrqInject;
     }
     const bool split = base == 0 && bytes > kPciHole;
+    if (!split && bytes > ~uint64_t{0} - base) return false;
     const uint64_t top_gpa = split ? kHighRam + (bytes - kPciHole) : base + bytes;
     if (bytes > ~size_t{0} || top_gpa > _caps.max_gpa || (split && !(_caps.caps & abi::kVmCapLong64))) {
         fprintf(stderr, "vrtl: %s is limited to %llu KiB of memory\n", abi::vm_backend_name(_caps.backend), static_cast<unsigned long long>(_caps.max_gpa >> 10));

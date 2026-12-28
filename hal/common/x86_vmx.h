@@ -55,6 +55,7 @@ struct IntelVmx : Vmcs {
         int32_t  iommu_dom = -1;
         uint32_t map_changes = 0;      // of the map, which may leave stale entries in TLBs and shadow tables
         mutable volatile uint32_t ept_lock = 0;
+        Vm*      next = nullptr;
         Vcpu*    vcpus = nullptr;
     };
 
@@ -78,6 +79,7 @@ struct IntelVmx : Vmcs {
         bool         launched = false;     // VMCS launch state on loaded_cpu
         uint32_t     loaded_cpu = ~0u;     // physical CPU whose VMCS cache holds vmcs_pa
         uint32_t     host_cpu = ~0u;       // physical CPU whose invariant host state is written in VMCS
+        uint32_t     proc_ctls = 0;        // cached VMCS_PROC_CTLS to avoid redundant vmread/vmwrite
         uintptr_t    host_cr3 = 0;
         uint64_t     host_fs_base = ~0ULL;
         TablePtr     host_gdtr{};
@@ -107,9 +109,11 @@ struct IntelVmx : Vmcs {
     bool     true_ctls = false;
     uint32_t vmcs_rev = 0;
     uint64_t ept_vpid_cap = 0;
+    uint64_t cr0_fixed0 = 0, cr0_fixed1 = 0, cr4_fixed0 = 0, cr4_fixed1 = 0;
     uint64_t msr_bitmap_pa = 0;    // shared read-only MSR bitmap (intercepts syscall MSRs on 64-bit hosts)
     uint64_t msr_bitmap_lm_pa = 0; // shared read-only MSR bitmap (passes syscall MSRs through)
     uint64_t host_star = 0, host_lstar = 0, host_cstar = 0, host_sfmask = 0;
+    Vm*      vms = nullptr;
 
     uintptr_t phys_base = 0; // where the host maps physical memory
     PhysAddr (*alloc_page)() = nullptr;
@@ -180,8 +184,8 @@ struct IntelVmx : Vmcs {
 
         uintptr_t cr0 = 0, cr4 = 0;
         asm volatile("mov %%cr0, %0; mov %%cr4, %1" : "=r"(cr0), "=r"(cr4));
-        cr0 = static_cast<uintptr_t>((cr0 | rdmsr(kMsrVmxCr0Fixed0)) & rdmsr(kMsrVmxCr0Fixed1));
-        cr4 = static_cast<uintptr_t>((cr4 | hw::kCr4Vmxe | rdmsr(kMsrVmxCr4Fixed0)) & rdmsr(kMsrVmxCr4Fixed1));
+        cr0 = static_cast<uintptr_t>((cr0 | cr0_fixed0) & cr0_fixed1);
+        cr4 = static_cast<uintptr_t>((cr4 | hw::kCr4Vmxe | cr4_fixed0) & cr4_fixed1);
         asm volatile("mov %0, %%cr0; mov %1, %%cr4" : : "r"(cr0), "r"(cr4) : "memory");
 
         auto* region = at<uint8_t>(vmxon_pa);
@@ -206,9 +210,11 @@ struct IntelVmx : Vmcs {
         ple_available = false;
         ept_ad = false;
         ept_vpid_cap = 0;
+        cr0_fixed0 = cr0_fixed1 = cr4_fixed0 = cr4_fixed1 = 0;
         msr_bitmap_pa = 0;
         msr_bitmap_lm_pa = 0;
         vmcs_rev = 0;
+        vms = nullptr;
         if (!bsp_vmxon_pa || !alloc_page) return;
 
         uint32_t a = 0, b = 0, c = 0, d = 0;
@@ -218,6 +224,10 @@ struct IntelVmx : Vmcs {
         const uint64_t basic = rdmsr(kMsrVmxBasic);
         vmcs_rev = static_cast<uint32_t>(basic & 0x7FFFFFFFu);
         true_ctls = ((basic >> 55) & 1ULL) != 0ULL;
+        cr0_fixed0 = rdmsr(kMsrVmxCr0Fixed0);
+        cr0_fixed1 = rdmsr(kMsrVmxCr0Fixed1);
+        cr4_fixed0 = rdmsr(kMsrVmxCr4Fixed0);
+        cr4_fixed1 = rdmsr(kMsrVmxCr4Fixed1);
 
         const uint64_t proc = rdmsr(true_ctls ? kMsrVmxTrueProcCtls : kMsrVmxProcCtls);
         if (((proc >> 32) & (1ULL << 31)) != 0ULL) {
@@ -449,10 +459,49 @@ struct IntelVmx : Vmcs {
         return vcpu.vm86_emul ? (v & ~(hw::kEflagsIf | hw::kEflagsVm)) | (vcpu.vif ? hw::kEflagsIf : 0u) | vcpu.kept : v;
     }
 
+    // VMCLEAR every live vCPU currently loaded on `cpu` and detach its VMCS state before VMXOFF / S3 / S4.
+    void clear_cpu_vcpus(uint32_t cpu, uint64_t& cpu_loaded_pa) {
+        for (Vm* vm = vms; vm; vm = vm->next) {
+            for (Vcpu* v = vm->vcpus; v; v = v->next) {
+                if (v->loaded_cpu == cpu) {
+                    if (v->vmcs_pa != 0) (void)vmclear(v->vmcs_pa);
+                    v->loaded_cpu = ~0u;
+                    v->launched = false;
+                    v->host_cpu = ~0u;
+                    v->host_cr3 = 0;
+                    v->host_fs_base = ~0ULL;
+                    v->cpu = ~0u;
+                    v->vpid = 0;
+                    v->vpid_round = 0;
+                }
+            }
+        }
+        if (cpu_loaded_pa != 0) {
+            (void)vmclear(cpu_loaded_pa);
+            cpu_loaded_pa = 0;
+        }
+    }
+
+    // Defensive pass after all CPUs have left VMX: guarantees no vCPU retains stale loaded/launched/VPID state across sleep/reset.
+    void reset_vcpus_after_clear() {
+        for (Vm* vm = vms; vm; vm = vm->next) {
+            for (Vcpu* v = vm->vcpus; v; v = v->next) {
+                v->loaded_cpu = ~0u;
+                v->launched = false;
+                v->host_cpu = ~0u;
+                v->host_cr3 = 0;
+                v->host_fs_base = ~0ULL;
+                v->cpu = ~0u;
+                v->vpid = 0;
+                v->vpid_round = 0;
+            }
+        }
+    }
+
     // Puts the guest into the mode of these registers. Without unrestricted guest the CPU keeps PE and PG set: real mode
     // is VM86 mode then, and without paging the guest runs on an identity map. Without EPT the CPU pages by the shadow tables.
     void set_mode(Vcpu& vcpu, uint64_t cr0, uint64_t cr3, uint64_t cr4, uint64_t efer, uint64_t rflags) {
-        const uint64_t f0 = rdmsr(kMsrVmxCr0Fixed0), f4 = rdmsr(kMsrVmxCr4Fixed0);
+        const uint64_t f0 = cr0_fixed0, f4 = cr4_fixed0;
         constexpr uint64_t kModeBits = hw::kCr0Pe | hw::kCr0Pg;
         constexpr uint64_t kPagingCr4 = hw::kCr4Pse | hw::kCr4Pae | hw::kCr4Pge;
         const bool paged = (cr0 & hw::kCr0Pg) != 0, shadowed = vcpu.shadow.root != 0;
@@ -470,14 +519,16 @@ struct IntelVmx : Vmcs {
         efer = paged && (efer & hw::kEferLme) ? efer | hw::kEferLma : efer & ~hw::kEferLma;
         vcpu.efer = efer;
         if constexpr (kHost64) {
-            if (efer & hw::kEferLma) vcpu.uses_syscall_msrs = true;
+            // Unrestricted Guest can enable CR0.PG in hardware after EFER.LME is set, entering 64-bit mode without an EFER exit.
+            if (efer & (hw::kEferLma | hw::kEferLme)) vcpu.uses_syscall_msrs = true;
         }
 
         const uint64_t force1 = unrestricted_guest ? (f0 & ~kModeBits) : (f0 | kModeBits | (shadowed ? hw::kCr0Wp : 0u));
-        const uint64_t mask = force1 | kCr0Cd | kCr0Nw;
+        // Trap CR0.PG transitions while EFER.LME is armed on Unrestricted Guest so kEntryGuest64 stays in sync with EFER.LMA.
+        const uint64_t mask = force1 | kCr0Cd | kCr0Nw | (kHost64 && unrestricted_guest && (efer & hw::kEferLme) ? hw::kCr0Pg : 0ULL);
         vmwrite(kVmcsCr0Mask, mask);
         vmwrite(kVmcsCr0Shadow, cr0);
-        vmwrite(kVmcsGuestCr0, ((cr0 & ~(kCr0Cd | kCr0Nw)) | force1) & rdmsr(kMsrVmxCr0Fixed1));
+        vmwrite(kVmcsGuestCr0, ((cr0 & ~(kCr0Cd | kCr0Nw)) | force1) & cr0_fixed1);
         vmwrite(kVmcsCr4Mask, vcpu.unpaged ? ~0ULL : shadowed ? f4 | kPagingCr4 | hw::kCr4Osxsave : f4 | hw::kCr4Osxsave);
         vmwrite(kVmcsCr4Shadow, cr4 & ~hw::kCr4Osxsave);
         cr4 &= ~hw::kCr4Osxsave;
@@ -487,13 +538,17 @@ struct IntelVmx : Vmcs {
             cr4 = (cr4 & ~(hw::kCr4Pae | hw::kCr4Pcide | hw::kCr4Smep | hw::kCr4Smap)) | hw::kCr4Pse;
             efer &= ~hw::kEferLme;
         }
-        vmwrite(kVmcsGuestCr4, (cr4 | f4) & rdmsr(kMsrVmxCr4Fixed1));
+        vmwrite(kVmcsGuestCr4, (cr4 | f4) & cr4_fixed1);
         vmwrite(kVmcsGuestCr3, shadowed ? vcpu.shadow.root : vcpu.unpaged ? kIdentityPdGpa : cr3);
         const uint32_t entryc = entry_ctls(efer);
         if ((entryc & kEntryLoadEfer) || (vmread(kVmcsExitCtls) & kExitSaveEfer)) vmwrite(kVmcsGuestEfer, efer);
         vmwrite(kVmcsEntryCtls, entryc);
-        const uint32_t proc = static_cast<uint32_t>(vmread(kVmcsProcCtls)) & ~kProcCr3;
-        vmwrite(kVmcsProcCtls, adjust_ctl(proc | (vcpu.unpaged || shadowed ? kProcCr3 : 0u), true_ctls ? kMsrVmxTrueProcCtls : kMsrVmxProcCtls));
+        const uint32_t new_proc = adjust_ctl((vcpu.proc_ctls & ~kProcCr3) | (vcpu.unpaged || shadowed ? kProcCr3 : 0u),
+                                             true_ctls ? kMsrVmxTrueProcCtls : kMsrVmxProcCtls);
+        if (new_proc != vcpu.proc_ctls) {
+            vmwrite(kVmcsProcCtls, new_proc);
+            vcpu.proc_ctls = new_proc;
+        }
         if (!shadowed && paged && (cr4 & hw::kCr4Pae) && !(efer & hw::kEferLma)) load_pdptes(vcpu, cr3);
 
         vmwrite(kVmcsExcBitmap, kExcBitmap | (shadowed ? 1u << hw::kVecPf : 0u) | (vcpu.vm86_emul ? 1u << hw::kVecGp : 0u) | (cr0 & hw::kCr0Ne ? 0u : 1u << hw::kVecMf));
@@ -553,6 +608,8 @@ struct IntelVmx : Vmcs {
                 return nullptr;
             }
         }
+        vm->next = vms;
+        vms = vm;
         return vm;
     }
 
@@ -601,6 +658,7 @@ struct IntelVmx : Vmcs {
 
         vmwrite(kVmcsPinCtls, pin);
         vmwrite(kVmcsProcCtls, proc);
+        v->proc_ctls = proc;
         vmwrite(kVmcsProcCtls2, proc2);
         if (proc2 & kProc2Ple) {
             vmwrite(kVmcsPleGap, 128u);
@@ -664,6 +722,12 @@ struct IntelVmx : Vmcs {
     }
 
     void destroy_vm(Vm& vm, uint32_t cpu, uint64_t& cpu_loaded_pa) {
+        for (Vm** pp = &vms; *pp; pp = &(*pp)->next) {
+            if (*pp == &vm) {
+                *pp = vm.next;
+                break;
+            }
+        }
         for (Vcpu *v = vm.vcpus, *next; v; v = next) {
             next = v->next;
             free_vcpu(*v, cpu, cpu_loaded_pa);
@@ -741,6 +805,7 @@ struct IntelVmx : Vmcs {
         vmwrite(kVmcsGuestIdtrBase, in.idtr.base);
         vmwrite(kVmcsGuestIdtrLim, in.idtr.limit);
         set_mode(vcpu, in.cr0, in.cr3, in.cr4, in.efer, in.rflags);
+        if (vpid_available && vcpu.vpid != 0) invvpid(vcpu.vpid, false);
         return true;
     }
 
@@ -891,10 +956,13 @@ private:
                 io->exit.reason = abi::kVmExitIntr;
                 break;
             }
-            uint32_t proc = static_cast<uint32_t>(vmread(kVmcsProcCtls)) & ~(kProcIntrWindow | kProcMovDr);
-            if (window && !vcpu.vm86_emul) proc |= kProcIntrWindow;
-            if (!vcpu.uses_dr) proc |= kProcMovDr;
-            vmwrite(kVmcsProcCtls, proc);
+            const uint32_t new_proc = (vcpu.proc_ctls & ~(kProcIntrWindow | kProcMovDr)) |
+                                      (window && !vcpu.vm86_emul ? kProcIntrWindow : 0u) |
+                                      (!vcpu.uses_dr ? kProcMovDr : 0u);
+            if (new_proc != vcpu.proc_ctls) {
+                vmwrite(kVmcsProcCtls, new_proc);
+                vcpu.proc_ctls = new_proc;
+            }
             if (vcpu.pending != 0 && vcpu.vm86_emul && !reflect(vcpu, &io->exit)) {
                 break;
             }
@@ -910,7 +978,7 @@ private:
                 }
             }
             vmwrite(kVmcsEntryIntInfo, vcpu.pending & kEventMask);
-            vmwrite(kVmcsEntryIntError, vcpu.pending >> 32);
+            if (vcpu.pending & abi::kVmEventError) vmwrite(kVmcsEntryIntError, vcpu.pending >> 32);
             vcpu.pending = 0;
             asm volatile("mov %0, %%cr2" : : "r"(word(vcpu.cr2)));
             if (vcpu.uses_dr) {
@@ -1083,7 +1151,10 @@ private:
             if (vector == hw::kVecPf) return page_fault(vcpu, static_cast<uint32_t>(qual), static_cast<uint32_t>(vmread(kVmcsExitIntError)), out);
             if (vector == hw::kVecNmi) asm volatile("int $2");
             else if (vector == hw::kVecMc) asm volatile("int $18");
-            else vcpu.pending = (info & kEventMask) | ((info & abi::kVmEventError) ? vmread(kVmcsExitIntError) << 32 : 0u);
+            else {
+                vcpu.pending = (info & kEventMask) | ((info & abi::kVmEventError) ? vmread(kVmcsExitIntError) << 32 : 0u);
+                if ((info & 0x700u) >= 0x400u) vmwrite(kVmcsEntryInstrLen, vmread(kVmcsExitInstrLen));
+            }
             return true;
         }
         case kExitExtInt:
@@ -1124,8 +1195,8 @@ private:
         }
         case kExitInvlpg: {
             ShadowMemory memory{*this, *vcpu.vm};
-            vcpu.shadow.invalidate(memory, static_cast<uint32_t>(qual));
-            invvpid_addr(vcpu.vpid, qual);
+            if (vcpu.shadow.invalidate(memory, static_cast<uint32_t>(qual))) invvpid(vcpu.vpid, false);
+            else invvpid_addr(vcpu.vpid, qual);
             (void)finish_insn();
             return true;
         }
@@ -1213,7 +1284,7 @@ private:
             cr0 = v;
         } else if (cr == 3u) cr3 = v & ~(1ULL << 63);
         else if (cr == 4u) {
-            const uint64_t allowed_cr4 = rdmsr(kMsrVmxCr4Fixed1) & ~(hw::kCr4Vmxe | hw::kCr4Osxsave);
+            const uint64_t allowed_cr4 = cr4_fixed1 & ~(hw::kCr4Vmxe | hw::kCr4Osxsave);
             if ((v & ~allowed_cr4) != 0 ||
                 ((v & hw::kCr4Pcide) && !(guest_efer(vcpu) & hw::kEferLma)) ||
                 (!(v & hw::kCr4Pae) && (guest_efer(vcpu) & hw::kEferLma))) {

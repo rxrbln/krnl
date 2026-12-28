@@ -70,6 +70,7 @@ struct Hyp : hal::Stage2<GuestDesc> {
     static constexpr size_t kSysRegs = 25;
     static constexpr unsigned kMaxIpaBits = 40; // two root tables
     static constexpr uint64_t kGuestVmid = 1;   // the host's translations are those of VMID 0
+    static constexpr uint32_t kMaxInternalExits = 16u;
 
     struct Vm : hal::Stage2<GuestDesc>::Vm {
         Vgic gic;
@@ -353,9 +354,14 @@ struct Hyp : hal::Stage2<GuestDesc> {
             e.reason = abi::kVmExitHlt;
             return;
         }
-        for (;;) {
+        for (uint32_t internal_exits = 0;;) {
             e = abi::VmExit{};
             if (chip && __atomic_load_n(&g.wakes, __ATOMIC_SEQ_CST)) break;
+            if (internal_exits >= kMaxInternalExits) {
+                e.reason = abi::kVmExitIntr;
+                break;
+            }
+            ++internal_exits;
             s.hcr = kHcrGuest | (chip ? 0 : v.irq);
             s.vttbr = v.vm->root | (kGuestVmid << kVttbrVmidShift);
             s.vtcr = vtcr;

@@ -528,8 +528,12 @@ uint32_t Win::dx_ddraw_create(Machine&, abi::x86::VmRegs& regs) {
     obj.kind = HandleKind::kDDraw;
     obj.aux0 = 1u; // refcount
     const uint32_t h = alloc_handle(std::move(obj));
+    if (!h) return kDdErrOutOfMem;
     const uint32_t com_va = alloc_com_object(*this, _vt_ddraw, h);
-    if (!com_va) return kDdErrOutOfMem;
+    if (!com_va) {
+        close_handle(h);
+        return kDdErrOutOfMem;
+    }
     wr32(pp_dd, com_va);
     return kDdOk;
 }
@@ -596,8 +600,12 @@ uint32_t Win::dx_dd_create_clipper(Machine&, abi::x86::VmRegs& regs) {
     obj.kind = HandleKind::kDClipper;
     obj.aux0 = 1u;
     const uint32_t h = alloc_handle(std::move(obj));
+    if (!h) return kDdErrOutOfMem;
     const uint32_t com_va = alloc_com_object(*this, _vt_ddclipper, h);
-    if (!com_va) return kDdErrOutOfMem;
+    if (!com_va) {
+        close_handle(h);
+        return kDdErrOutOfMem;
+    }
     wr32(pp, com_va);
     return kDdOk;
 }
@@ -621,9 +629,18 @@ uint32_t Win::dx_dd_create_palette(Machine&, abi::x86::VmRegs& regs) {
     obj.kind = HandleKind::kDPalette;
     obj.ddp = std::move(pal);
     const uint32_t h = alloc_handle(std::move(obj));
+    if (!h) return kDdErrOutOfMem;
     const uint32_t com_va = alloc_com_object(*this, _vt_ddpalette, h);
-    if (!com_va) return kDdErrOutOfMem;
-    get_handle(h)->ddp->com_va = com_va;
+    if (!com_va) {
+        close_handle(h);
+        return kDdErrOutOfMem;
+    }
+    HandleObj* ph = get_handle(h, HandleKind::kDPalette);
+    if (!ph || !ph->ddp) {
+        close_handle(h);
+        return kDdErrOutOfMem;
+    }
+    ph->ddp->com_va = com_va;
     if (!_dd_palette) _dd_palette = h;
     wr32(pp, com_va);
     return kDdOk;
@@ -689,11 +706,21 @@ uint32_t Win::dx_dd_create_surface(Machine&, abi::x86::VmRegs& regs) {
     HandleObj obj;
     obj.kind = HandleKind::kDSurface;
     obj.dds = std::move(surf);
+    auto cleanup_back = [&]() {
+        if (back_h) {
+            if (HandleObj* bh = get_handle(back_h, HandleKind::kDSurface); bh && bh->dds && bh->dds->pixel_va) {
+                (void)vm_free(bh->dds->pixel_va);
+            }
+            close_handle(back_h);
+        }
+    };
     const uint32_t sh = alloc_handle(std::move(obj));
-    if (!sh) { (void)vm_free(pix_va); return kDdErrOutOfMem; }
+    if (!sh) { cleanup_back(); (void)vm_free(pix_va); return kDdErrOutOfMem; }
     const uint32_t com_va = alloc_com_object(*this, _vt_ddsurface, sh);
-    if (!com_va) { close_handle(sh); (void)vm_free(pix_va); return kDdErrOutOfMem; }
-    get_handle(sh)->dds->com_va = com_va;
+    if (!com_va) { close_handle(sh); cleanup_back(); (void)vm_free(pix_va); return kDdErrOutOfMem; }
+    HandleObj* so = get_handle(sh, HandleKind::kDSurface);
+    if (!so || !so->dds) { close_handle(sh); cleanup_back(); (void)vm_free(pix_va); return kDdErrOutOfMem; }
+    so->dds->com_va = com_va;
     if (is_primary) _dd_primary = sh;
     wr32(pp_surf, com_va);
     return kDdOk;
@@ -912,19 +939,21 @@ uint32_t Win::dx_dds_blt(Machine&, abi::x86::VmRegs& regs) {
         sx1 = static_cast<int32_t>(rd32(src_rc + 8u));
         sy1 = static_cast<int32_t>(rd32(src_rc + 12u));
     }
-    const int32_t sw = sx1 - sx0, shh = sy1 - sy0;
-    if (sw <= 0 || shh <= 0) return kDdOk;
+    const int64_t sw64 = static_cast<int64_t>(sx1) - sx0;
+    const int64_t sh64 = static_cast<int64_t>(sy1) - sy0;
+    if (sw64 <= 0 || sh64 <= 0 || sw64 > 65536 || sh64 > 65536) return kDdOk;
+    const int32_t sw = static_cast<int32_t>(sw64), shh = static_cast<int32_t>(sh64);
     const bool ckey = (flags & kDdbltKeySrc) != 0u && src.has_src_ckey;
     const uint32_t ck = src.color_key_src;
 
     const uint64_t step_x = (static_cast<uint64_t>(static_cast<uint32_t>(sw)) << 16) / static_cast<uint32_t>(dw);
     const uint64_t step_y = (static_cast<uint64_t>(static_cast<uint32_t>(shh)) << 16) / static_cast<uint32_t>(dhh);
-    const bool fast_row = (sw == dw && !ckey && sx0 >= 0 && sx0 + dw <= static_cast<int32_t>(src.width));
+    const bool fast_row = (sw == dw && !ckey && sx0 >= 0 && static_cast<int64_t>(sx0) + dw <= static_cast<int64_t>(src.width));
 
     uint64_t acc_y = 0;
     for (int32_t y = 0; y < dhh; ++y, acc_y += step_y) {
-        const int32_t sy = sy0 + static_cast<int32_t>(acc_y >> 16);
-        if (sy < 0 || sy >= static_cast<int32_t>(src.height)) continue;
+        const int64_t sy = static_cast<int64_t>(sy0) + static_cast<int64_t>(acc_y >> 16);
+        if (sy < 0 || sy >= static_cast<int64_t>(src.height)) continue;
         const uint8_t* srow = sp + static_cast<size_t>(sy) * src.pitch;
         uint8_t* drow = dp + static_cast<size_t>(dy0 + y) * dst.pitch;
         if (fast_row) {
@@ -937,8 +966,8 @@ uint32_t Win::dx_dds_blt(Machine&, abi::x86::VmRegs& regs) {
         if (bpp_bytes == 1u) {
             const uint8_t ck8 = static_cast<uint8_t>(ck);
             for (int32_t x = 0; x < dw; ++x, acc_x += step_x) {
-                const int32_t sx = sx0 + static_cast<int32_t>(acc_x >> 16);
-                if (sx < 0 || sx >= static_cast<int32_t>(src.width)) continue;
+                const int64_t sx = static_cast<int64_t>(sx0) + static_cast<int64_t>(acc_x >> 16);
+                if (sx < 0 || sx >= static_cast<int64_t>(src.width)) continue;
                 const uint8_t px = srow[sx];
                 if (ckey && px == ck8) continue;
                 drow[dx0 + x] = px;
@@ -946,8 +975,8 @@ uint32_t Win::dx_dds_blt(Machine&, abi::x86::VmRegs& regs) {
         } else if (bpp_bytes == 2u) {
             const uint16_t ck16 = static_cast<uint16_t>(ck);
             for (int32_t x = 0; x < dw; ++x, acc_x += step_x) {
-                const int32_t sx = sx0 + static_cast<int32_t>(acc_x >> 16);
-                if (sx < 0 || sx >= static_cast<int32_t>(src.width)) continue;
+                const int64_t sx = static_cast<int64_t>(sx0) + static_cast<int64_t>(acc_x >> 16);
+                if (sx < 0 || sx >= static_cast<int64_t>(src.width)) continue;
                 uint16_t px = 0;
                 memcpy(&px, srow + static_cast<size_t>(sx) * 2u, 2u);
                 if (ckey && px == ck16) continue;
@@ -955,8 +984,8 @@ uint32_t Win::dx_dds_blt(Machine&, abi::x86::VmRegs& regs) {
             }
         } else if (bpp_bytes == 4u) {
             for (int32_t x = 0; x < dw; ++x, acc_x += step_x) {
-                const int32_t sx = sx0 + static_cast<int32_t>(acc_x >> 16);
-                if (sx < 0 || sx >= static_cast<int32_t>(src.width)) continue;
+                const int64_t sx = static_cast<int64_t>(sx0) + static_cast<int64_t>(acc_x >> 16);
+                if (sx < 0 || sx >= static_cast<int64_t>(src.width)) continue;
                 uint32_t px = 0;
                 memcpy(&px, srow + static_cast<size_t>(sx) * 4u, 4u);
                 if (ckey && px == ck) continue;
@@ -964,8 +993,8 @@ uint32_t Win::dx_dds_blt(Machine&, abi::x86::VmRegs& regs) {
             }
         } else {
             for (int32_t x = 0; x < dw; ++x, acc_x += step_x) {
-                const int32_t sx = sx0 + static_cast<int32_t>(acc_x >> 16);
-                if (sx < 0 || sx >= static_cast<int32_t>(src.width)) continue;
+                const int64_t sx = static_cast<int64_t>(sx0) + static_cast<int64_t>(acc_x >> 16);
+                if (sx < 0 || sx >= static_cast<int64_t>(src.width)) continue;
                 uint32_t px = 0;
                 memcpy(&px, srow + static_cast<size_t>(sx) * 3u, 3u);
                 if (ckey && px == (ck & 0x00FFFFFFu)) continue;
@@ -1005,19 +1034,25 @@ uint32_t Win::dx_dds_blt_fast(Machine&, abi::x86::VmRegs& regs) {
         sx1 = static_cast<int32_t>(rd32(src_rc + 8u));
         sy1 = static_cast<int32_t>(rd32(src_rc + 12u));
     }
-    int32_t w = sx1 - sx0, h = sy1 - sy0;
-    if (w <= 0 || h <= 0) return kDdOk;
+    int64_t cx0 = dx, cy0 = dy, csx = sx0, csy = sy0;
+    int64_t cw = static_cast<int64_t>(sx1) - sx0, ch = static_cast<int64_t>(sy1) - sy0;
+    if (cw <= 0 || ch <= 0) return kDdOk;
 
-    // Pre-clip against source and destination bounds
-    if (sx0 < 0) { dx -= sx0; w += sx0; sx0 = 0; }
-    if (sy0 < 0) { dy -= sy0; h += sy0; sy0 = 0; }
-    if (dx < 0)  { sx0 -= dx; w += dx;  dx = 0; }
-    if (dy < 0)  { sy0 -= dy; h += dy;  dy = 0; }
-    if (sx0 + w > static_cast<int32_t>(src.width))  w = static_cast<int32_t>(src.width) - sx0;
-    if (sy0 + h > static_cast<int32_t>(src.height)) h = static_cast<int32_t>(src.height) - sy0;
-    if (dx + w > static_cast<int32_t>(dst.width))   w = static_cast<int32_t>(dst.width) - dx;
-    if (dy + h > static_cast<int32_t>(dst.height))  h = static_cast<int32_t>(dst.height) - dy;
-    if (w <= 0 || h <= 0) return kDdOk;
+    // Pre-clip against source and destination bounds in 64-bit arithmetic
+    if (csx < 0) { cx0 -= csx; cw += csx; csx = 0; }
+    if (csy < 0) { cy0 -= csy; ch += csy; csy = 0; }
+    if (cx0 < 0) { csx -= cx0; cw += cx0; cx0 = 0; }
+    if (cy0 < 0) { csy -= cy0; ch += cy0; cy0 = 0; }
+    if (csx + cw > static_cast<int64_t>(src.width))  cw = static_cast<int64_t>(src.width) - csx;
+    if (csy + ch > static_cast<int64_t>(src.height)) ch = static_cast<int64_t>(src.height) - csy;
+    if (cx0 + cw > static_cast<int64_t>(dst.width))  cw = static_cast<int64_t>(dst.width) - cx0;
+    if (cy0 + ch > static_cast<int64_t>(dst.height)) ch = static_cast<int64_t>(dst.height) - cy0;
+    if (cw <= 0 || ch <= 0) return kDdOk;
+    dx = static_cast<int32_t>(cx0);
+    dy = static_cast<int32_t>(cy0);
+    sx0 = static_cast<int32_t>(csx);
+    sy0 = static_cast<int32_t>(csy);
+    const int32_t w = static_cast<int32_t>(cw), h = static_cast<int32_t>(ch);
 
     const size_t bpp_bytes = dst.bpp / 8u;
     const bool ckey = (trans & kDdbltFastSrcColorKey) != 0u && src.has_src_ckey;
@@ -1122,7 +1157,9 @@ uint32_t Win::dx_dds_get_dc(Machine&, abi::x86::VmRegs& regs) {
     HandleObj obj;
     obj.kind = HandleKind::kDc;
     obj.aux0 = h;
-    wr32(pdc, alloc_handle(std::move(obj)));
+    const uint32_t dc = alloc_handle(std::move(obj));
+    if (!dc) return kDdErrOutOfMem;
+    wr32(pdc, dc);
     return kDdOk;
 }
 
@@ -1313,8 +1350,12 @@ uint32_t Win::dx_dsound_create(Machine&, abi::x86::VmRegs& regs) {
     obj.kind = HandleKind::kDSound;
     obj.aux0 = 1u;
     const uint32_t h = alloc_handle(std::move(obj));
+    if (!h) return kDdErrOutOfMem;
     const uint32_t com_va = alloc_com_object(*this, _vt_dsound, h);
-    if (!com_va) return kDdErrOutOfMem;
+    if (!com_va) {
+        close_handle(h);
+        return kDdErrOutOfMem;
+    }
     wr32(pp_ds, com_va);
     return kDdOk;
 }
@@ -1358,13 +1399,28 @@ uint32_t Win::dx_ds_create_buf(Machine&, abi::x86::VmRegs& regs) {
         buf->size = bytes;
     }
 
+    const uint32_t alloc_va = buf->data_va;
     HandleObj obj;
     obj.kind = HandleKind::kDSBuffer;
     obj.dsb = std::move(buf);
     const uint32_t h = alloc_handle(std::move(obj));
+    if (!h) {
+        if (alloc_va) (void)vm_free(alloc_va);
+        return kDdErrOutOfMem;
+    }
     const uint32_t com_va = alloc_com_object(*this, _vt_dsbuffer, h);
-    if (!com_va) return kDdErrOutOfMem;
-    get_handle(h)->dsb->com_va = com_va;
+    if (!com_va) {
+        if (alloc_va) (void)vm_free(alloc_va);
+        close_handle(h);
+        return kDdErrOutOfMem;
+    }
+    HandleObj* dh = get_handle(h, HandleKind::kDSBuffer);
+    if (!dh || !dh->dsb) {
+        if (alloc_va) (void)vm_free(alloc_va);
+        close_handle(h);
+        return kDdErrOutOfMem;
+    }
+    dh->dsb->com_va = com_va;
     wr32(pp_buf, com_va);
     return kDdOk;
 }

@@ -24,10 +24,11 @@ private:
     const uint8_t* config(size_t& size) const override { return size = sizeof(_config), reinterpret_cast<const uint8_t*>(&_config); }
     void config_write(uint32_t at, uint32_t size, uint32_t v) override;
     void answer();
-    bool put(const hw::VirtioInputEvent& e);
+    void send_batch(const hw::VirtioInputEvent* events, size_t count);
 
     Mutex _mutex; // for the configuration
     hw::VirtioInputConfig _config{};
+    Chain _ev_chains[3]; // protected by queue(kVirtioInputEvents).mutex
 };
 
 } // namespace vrtl

@@ -77,7 +77,7 @@ bool stat_entry_nofollow(int dir_fd, const std::string& dir_path, const std::str
 
 } // namespace
 
-void Win::add_drive(char letter, const char* host_path, bool is_cdrom) {
+void Win::add_drive(char letter, const char* host_path, bool is_cdrom, bool read_only) {
     if (!host_path || !*host_path) return;
     if (letter >= 'a' && letter <= 'z') letter = static_cast<char>(letter - 'a' + 'A');
     if (letter < 'A' || letter > 'Z') return;
@@ -100,6 +100,7 @@ void Win::add_drive(char letter, const char* host_path, bool is_cdrom) {
     dm.host_dir = dir;
     dm.dir_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     dm.cdrom = is_cdrom;
+    dm.read_only = read_only || is_cdrom;
 }
 
 Win::ResolvedPath Win::resolve_win_path(const std::string& win_path) const {
@@ -130,7 +131,7 @@ Win::ResolvedPath Win::resolve_win_path(const std::string& win_path) const {
     if (!_drives[d].host_dir.empty()) {
         rp.root_fd = _drives[d].dir_fd;
         rp.root_path = _drives[d].host_dir;
-        rp.read_only = _drives[d].cdrom;
+        rp.read_only = _drives[d].read_only || _drives[d].cdrom;
     } else if (drive == 'C' && _exe_dir_fd >= 0) {
         rp.root_fd = _exe_dir_fd;
         rp.root_path = _exe_dir;
@@ -635,6 +636,7 @@ uint32_t Win::load_pe_module_fd(int fd, const std::string& host_path, const std:
                                   ? (hdr_size < img_size ? hdr_size : img_size)
                                   : (file_size < img_size ? static_cast<uint32_t>(file_size) : img_size);
     if (copy_hdr && !read_at(0, _base + load_base, copy_hdr)) {
+        (void)vm_free(load_base);
         ::close(fd);
         return 0;
     }
@@ -650,10 +652,12 @@ uint32_t Win::load_pe_module_fd(int fd, const std::string& host_path, const std:
         if (static_cast<uint64_t>(n) > file_size - roff) n = static_cast<uint32_t>(file_size - roff);
         if (n > img_size - vaddr) n = img_size - vaddr;
         if (static_cast<uint64_t>(load_base) + vaddr + n > _arena_size) {
+            (void)vm_free(load_base);
             ::close(fd);
             return 0;
         }
         if (!read_at(roff, _base + load_base + vaddr, n)) {
+            (void)vm_free(load_base);
             ::close(fd);
             return 0;
         }

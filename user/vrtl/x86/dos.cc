@@ -111,7 +111,21 @@ bool Dos::start(Machine& machine, const char* path, int argc, char** argv) {
                     continue;
                 }
                 if (!strcasecmp(cmd.c_str(), "cd") || !strcasecmp(cmd.c_str(), "chdir")) {
-                    if (!rest.empty()) canonical(rest, _drives[_cur_drive].cwd);
+                    bool switch_drv = false;
+                    if (rest.size() >= 2 && (rest[0] == '/' || rest[0] == '-') && (rest[1] == 'd' || rest[1] == 'D') &&
+                        (rest.size() == 2 || rest[2] == ' ' || rest[2] == '\t')) {
+                        switch_drv = true;
+                        rest.erase(0, 2);
+                        while (!rest.empty() && (rest[0] == ' ' || rest[0] == '\t')) rest.erase(0, 1);
+                    }
+                    if (!rest.empty()) {
+                        uint8_t drv = _cur_drive;
+                        std::string canon;
+                        if (canonical(rest, canon, &drv)) {
+                            _drives[drv].cwd = canon;
+                            if (switch_drv) _cur_drive = drv;
+                        }
+                    }
                     continue;
                 }
                 if (!strcasecmp(cmd.c_str(), "call") && !rest.empty()) {

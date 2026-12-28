@@ -8,6 +8,12 @@ namespace vrtl {
 
 VirtioVsock::VirtioVsock(Vm& vm) : VirtioDevice(vm, {hw::kVirtioPciVendor, hw::kVirtioPciModern + hw::kVirtioIdVsock, hw::kVirtioIdVsock, 0x07, 0x80, 1}, 0, kQueues) {}
 
+VirtioVsock::~VirtioVsock() {
+    __atomic_store_n(&_stopping, true, __ATOMIC_SEQ_CST);
+    _waker.wake();
+    _thread.join();
+}
+
 void VirtioVsock::start() {
     if (_waker.open()) _thread.start<VirtioVsock, &VirtioVsock::work>(*this);
 }
@@ -69,7 +75,7 @@ void VirtioVsock::work() {
     Chain chain;
     usr::Vec<pollfd> fds;
     bool wake_in = false;
-    for (;;) {
+    while (!__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE)) {
         _waker.clear(wake_in);
         wake_in = false;
         fds.clear();
@@ -85,8 +91,10 @@ void VirtioVsock::work() {
                 _sockets.add_fds(fds);
             }
         }
+        if (__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE)) break;
         const bool polled = fds.size() > 1;
         const int r = poll(fds.data(), static_cast<nfds_t>(fds.size()), more ? 0 : -1);
+        if (__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE)) break;
         if (r > 0) wake_in = (fds[0].revents & POLLIN) != 0;
         Guard guard(_sockets_mutex);
         if (r > 0 && polled && running() && seen == _resets) _sockets.service(fds.data() + 1);

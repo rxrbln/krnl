@@ -217,8 +217,11 @@ uint16_t Dpmi::dos_memory(abi::x86::VmRegs& g) {
         if (const uint16_t error = _dos.release(segment)) return error;
         for (uint32_t i = static_cast<uint32_t>(g.rdx & 0xFFFFu) >> 3, at = base(*d);
              i < _table.size() && _used[i] == 1 && !protected_selector(i << 3 | 7u) && base(_table[i]) == at; ++i, at += 0x10000u) {
+            const uint16_t sel = static_cast<uint16_t>((i << 3) | 7u);
             _table[i] = 0, _used[i] = 0;
             update(i << 3);
+            for (abi::x86::VmSeg* s : {&g.ds, &g.es, &g.fs, &g.gs})
+                if ((s->selector ^ sel) < 4u) *s = {};
         }
         return 0;
     }

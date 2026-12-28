@@ -423,6 +423,8 @@ void init_cpu_record(Cpu& c, uint32_t id, uint32_t hw_id) {
     set_gdt_entry(c.gdt[kGdtTss], reinterpret_cast<uint32_t>(&c.tss), sizeof(IoTss32) - 1, 0x89, 0x00);
     set_gdt_entry(c.gdt[kGdtDfTss], reinterpret_cast<uint32_t>(&c.df_tss), sizeof(Tss32) - 1, 0x89, 0x00);
     set_gdt_entry(c.gdt[kGdtCpuId], 0, id, 0x90, 0x40);
+    // Offset 0 of vm86_stack holds its flat linear base so hal_trap_common can recover from NMI/#MC in .Lvm_ring3_espfix.
+    *reinterpret_cast<uint32_t*>(c.vm86_stack) = reinterpret_cast<uint32_t>(c.vm86_stack);
     set_gdt_entry(c.gdt[kGdtEspFix], reinterpret_cast<uint32_t>(c.vm86_stack), sizeof(c.vm86_stack) - 1u, 0x92, 0x40);
 }
 
@@ -1319,8 +1321,8 @@ void ctx_store(hal::TaskContext* ctx) {
     Cpu& me = this_cpu();
     if (!ctx || me.ctx != ctx) return;
     if (me.fpu_vm && g_vm86_fpu_flush) {
-        // Host ctx->fpu was already saved when me.fpu_vm took hardware FPU ownership (CR0.TS stayed 1 in ring 3).
-        g_vm86_fpu_flush(me, false);
+        // Host ctx->fpu was already saved when me.fpu_vm took hardware FPU ownership; flush guest FPU and restore host.
+        g_vm86_fpu_flush(me, true);
         return;
     }
     if (g_xsave_mask && !ctx->fpu_valid) {
@@ -1533,6 +1535,19 @@ void unmap_mmio(void* p, size_t len) {
     spin_unlock(g_mmio_lock);
 }
 
+// Local-only MMIO unmap for BSP-private temporary mappings (e.g. FACS during S3 while APs are halted).
+void unmap_mmio_local(void* p, size_t len) {
+    const uintptr_t va = reinterpret_cast<uintptr_t>(p) & ~uintptr_t{0xFFFu};
+    const size_t pages = ((reinterpret_cast<uintptr_t>(p) & 0xFFFu) + len + 0xFFFu) >> 12;
+    if (!len || !mmio_pte(va)) return;
+    spin_lock(g_mmio_lock);
+    for (size_t i = 0; i < pages; ++i) {
+        if (uint32_t* e = mmio_pte(va + i * 4096u)) *e = 0;
+        asm volatile("invlpg (%0)" : : "r"(va + i * 4096u) : "memory");
+    }
+    spin_unlock(g_mmio_lock);
+}
+
 void tlb_flush_cpu() {
     uint32_t cr3 = 0;
     asm volatile("mov %%cr3, %0\n\tmov %0, %%cr3" : "+r"(cr3) : : "memory");
@@ -1648,7 +1663,10 @@ void boot_report(void (*put)(const char* s, size_t len)) {
     for (;;) asm volatile("hlt");
 }
 
+bool drain_vm86_pending(Cpu& me);
+
 void wait_for_interrupt() {
+    if (drain_vm86_pending(this_cpu())) return;
     asm volatile("sti; hlt; cli" ::: "memory");
 }
 
@@ -1658,7 +1676,10 @@ hal::x86::IdleStates::Use idle_use() {
     return hal::cmdline_has(g_cmdline, "nomwait") ? Use::kNoMwait : hal::cmdline_has(g_cmdline, "mwait") ? Use::kForceMwait : Use::kAuto;
 }
 bool idle_state(uint32_t idx, hal::IdleState* out) { return g_idle.get(idx, out); }
-void idle_enter(uint32_t idx, const volatile uint32_t* wake) { g_idle.enter(idx, wake); }
+void idle_enter(uint32_t idx, const volatile uint32_t* wake) {
+    if (drain_vm86_pending(this_cpu())) return;
+    g_idle.enter(idx, wake);
+}
 bool idle_state_add(const hal::IdleStateSpec& spec) {
     if (g_idle.add_firmware(spec)) return true;
     // Opt-in on the PIC-only D800. The PIT wakes the CPU and the PM timer
@@ -1669,16 +1690,8 @@ bool idle_state_add(const hal::IdleStateSpec& spec) {
     return hal::x86::pentium_m(id) && id.model == 9 && g_idle.add_banias_c2(spec);
 }
 
-void leave_vmx_this_cpu() {
-    Cpu& me = this_cpu();
-    if (!me.vmx_active) return;
-    if (me.loaded_vmcs_pa != 0) {
-        (void)hal::x86::IntelVmx::vmclear(me.loaded_vmcs_pa);
-        me.loaded_vmcs_pa = 0;
-    }
-    hal::x86::IntelVmx::leave_cpu();
-    me.vmx_active = false;
-}
+void leave_vmx_this_cpu();
+void stop_vmx_for_kexec();
 
 struct S3Context32 {
     uint32_t ebx, esi, edi, ebp, esp, eflags, cr0, cr3, cr4;
@@ -1719,12 +1732,12 @@ int32_t suspend_s3(uint32_t wake_secs) {
         facs = static_cast<volatile uint8_t*>(facs_mmio);
     }
     if (facs[0] != 'F' || facs[1] != 'A' || facs[2] != 'C' || facs[3] != 'S') {
-        if (facs_mmio) unmap_mmio(facs_mmio, 64u);
+        if (facs_mmio) unmap_mmio_local(facs_mmio, 64u);
         return -1;
     }
 
     asm volatile("cli" ::: "memory");
-    leave_vmx_this_cpu();
+    stop_vmx_for_kexec();
     if (g_cpu[0].fpu_vm && g_vm86_fpu_flush) g_vm86_fpu_flush(g_cpu[0], true);
 
     const uint64_t saved_ticks = timer_now();
@@ -1780,7 +1793,12 @@ int32_t suspend_s3(uint32_t wake_secs) {
         outw(static_cast<uint16_t>(g_acpi.pm1b_evt + evt_half), 0u);
         outw(g_acpi.pm1b_evt, 0xFFFFu);
     }
-    if (facs_mmio) unmap_mmio(facs_mmio, 64u);
+    if (facs_mmio) unmap_mmio_local(facs_mmio, 64u);
+    for (uint32_t c = 0; c < g_cpu.count(); ++c) {
+        __atomic_store_n(&g_cpu[c].vmx_active, false, __ATOMIC_RELEASE);
+        g_cpu[c].loaded_vmcs_pa = 0;
+        g_cpu[c].vmx_vpids = {};
+    }
     if (rc != 0) {
         if (g_ap_entry && g_cpu.count() > 1u) {
             g_secondary_reset_done = false;
@@ -1867,7 +1885,7 @@ uint64_t hibernate_id() {
 int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec), void* ctx) {
     if (this_cpu().id != 0 || !cb) return -1;
     asm volatile("cli" ::: "memory");
-    leave_vmx_this_cpu();
+    stop_vmx_for_kexec();
     if (g_cpu[0].fpu_vm && g_vm86_fpu_flush) g_vm86_fpu_flush(g_cpu[0], true);
 
     const uint64_t saved_ticks = timer_now();
@@ -1941,6 +1959,9 @@ int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec
     for (uint32_t c = 0; c < g_cpu.count(); ++c) {
         g_cpu[c].clock_checked = 0;
         g_cpu[c].loaded_aspace = 0xFFFFFFFFu;
+        __atomic_store_n(&g_cpu[c].vmx_active, false, __ATOMIC_RELEASE);
+        g_cpu[c].loaded_vmcs_pa = 0;
+        g_cpu[c].vmx_vpids = {};
     }
     aspace_switch(g_cpu[0].aspace);
 
@@ -1959,7 +1980,8 @@ int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec
 [[noreturn]] void hibernate_restore(uint64_t ops_pa, uint32_t op_count, uint64_t resume_cr3,
                                     uint64_t resume_entry, uint64_t resume_ctx, const uint64_t*, uint32_t) {
     asm volatile("cli" ::: "memory");
-    leave_vmx_this_cpu();
+    // Leave VMX root on BSP and all APs BEFORE reset_secondary_cpus() (VMX root blocks INIT IPIs).
+    stop_vmx_for_kexec();
     hal::x86::pci_stop_dma_all(pci_read32, pci_write16);
     outb(kPic1Data, 0xFF);
     outb(kPic2Data, 0xFF);
@@ -2186,6 +2208,9 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
     asm volatile("fninit" ::: "memory");
     g_lapic.init_cpu();
     cpu->loaded_aspace = 0;
+    __atomic_store_n(&cpu->vmx_active, false, __ATOMIC_RELEASE);
+    cpu->loaded_vmcs_pa = 0;
+    cpu->vmx_vpids = {};
     init_pat();
     init_tsc_aux(cpu->id);
     g_mtrr.apply_cpu();
@@ -2607,6 +2632,24 @@ void dispatch_deferred_irq(Cpu& me, uint32_t vector) {
     }
 }
 
+namespace {
+bool drain_vm86_pending(Cpu& me) {
+    bool any = false;
+    for (uint32_t w = 0; w < 8u; ++w) {
+        uint32_t bits = me.vm86_pending[w];
+        if (bits == 0) continue;
+        me.vm86_pending[w] = 0;
+        any = true;
+        while (bits != 0) {
+            const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(bits));
+            bits &= bits - 1u;
+            dispatch_deferred_irq(me, w * 32u + bit);
+        }
+    }
+    return any;
+}
+} // namespace
+
 // Fast-path ring-3 protected-mode #GP(0) for STI and scalar IN/OUT (avoids kVmGetRegs + interpreter + kVmSetRegs on every port I/O in DPMI/DOOM).
 // Returns: 0 = fallback to kVmExitFault, 1 = handled in-kernel (continue running), 2 = filled out with kVmExitIo (return to caller).
 uint32_t vm86_emulate_pm_gp(Vm86Vm& vm, abi::VmExit* out) {
@@ -2734,11 +2777,17 @@ bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
     asm volatile("mov %%cr3, %0" : "=r"(host_cr3));
     *out = abi::VmExit{};
 
-    for (;;) {
+    constexpr uint32_t kMaxInternalExits = 64u;
+    for (uint32_t internal_exits = 0;;) {
         if (window && vm.vif) {
             out->reason = abi::kVmExitIntr;
             return true;
         }
+        if (internal_exits >= kMaxInternalExits) {
+            out->reason = abi::kVmExitIntr;
+            return true;
+        }
+        ++internal_exits;
         const bool real = !vm.protected_mode;
         if (!real && !vm_can_enter(vm)) {
             out->reason = abi::kVmExitFault;
@@ -2760,8 +2809,8 @@ bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
         uint32_t espfix_ss = 0;
         if (!real && !(vm_segment(vm, vm.regs.ss).attrib & hw::kSegDefault32)) {
             // IRETD to a 16-bit ring-3 SS keeps ESP[31:16] from ring-0 ESP (Intel IA-32 espfix32):
-            // IRET from kGdtEspFix:0x200 so guest ESP[31:16] is zeroed (required by 32-bit CS + 16-bit SS, e.g. DJGPP/Quake).
-            constexpr uint32_t kEspFixOff = 0x200u;
+            // IRET from kGdtEspFix:0xE00 so guest ESP[31:16] is zeroed while leaving ~3.5 KiB headroom for NMI/#MC.
+            constexpr uint32_t kEspFixOff = 0xE00u;
             auto* const frame = reinterpret_cast<uint32_t*>(me.vm86_stack + kEspFixOff);
             frame[0] = vm.regs.eip;
             frame[1] = vm.regs.cs;
@@ -2946,18 +2995,19 @@ bool vmx_available() {
     if (me.vmxon_pa == 0) me.vmxon_pa = static_cast<uint32_t>(g_callbacks->alloc_pt_page());
     g_vmx.clear_remote_vmcs = vmx_remote_clear;
     g_vmx.init(me.vmxon_pa, g_callbacks->alloc_pt_page, g_callbacks->free_pt_page, kPhysMapBase);
-    me.vmx_active = g_vmx.available;
+    __atomic_store_n(&me.vmx_active, g_vmx.available, __ATOMIC_RELEASE);
     return g_vmx.available;
 }
 
 bool ensure_vmx_cpu() {
     if (!vmx_available()) return false;
     Cpu& me = this_cpu();
-    if (me.vmx_active) return true;
+    if (__atomic_load_n(&me.vmx_active, __ATOMIC_ACQUIRE)) return true;
     if (me.vmxon_pa == 0) me.vmxon_pa = static_cast<uint32_t>(g_callbacks->alloc_pt_page());
     if (!me.vmxon_pa) return false;
-    me.vmx_active = g_vmx.init_cpu(me.vmxon_pa);
-    return me.vmx_active;
+    const bool active = g_vmx.init_cpu(me.vmxon_pa);
+    __atomic_store_n(&me.vmx_active, active, __ATOMIC_RELEASE);
+    return active;
 }
 
 bool vm_query_op(abi::VmCaps* out) {
@@ -3052,19 +3102,34 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
 // VMX root blocks INIT on the other CPUs, which can be waiting for the kernel lock with interrupts off: an NMI ends it.
 bool g_kexec_stop_vmx = false;
 
+namespace {
+void leave_vmx_this_cpu() {
+    Cpu& me = this_cpu();
+    if (!__atomic_load_n(&me.vmx_active, __ATOMIC_ACQUIRE)) return;
+    g_vmx.clear_cpu_vcpus(me.id, me.loaded_vmcs_pa);
+    hal::x86::IntelVmx::leave_cpu();
+    __atomic_store_n(&me.vmx_active, false, __ATOMIC_RELEASE);
+}
+
 void stop_vmx_for_kexec() {
+    if (!g_vmx.available) return;
     __atomic_store_n(&g_kexec_stop_vmx, true, __ATOMIC_RELEASE);
-    for (uint32_t c = 1; c < g_cpu.count(); ++c)
-        if (__atomic_load_n(&g_cpu[c].vmx_active, __ATOMIC_ACQUIRE)) g_lapic.nmi(g_cpu[c].hw_id);
-    hal::x86::Stopwatch watch(g_hpet);
-    for (uint32_t c = 1; c < g_cpu.count(); ++c) {
-        while (__atomic_load_n(&g_cpu[c].vmx_active, __ATOMIC_ACQUIRE)) {
-            if (watch.us() >= 1000000u) reboot();
-            asm volatile("pause");
+    if (g_lapic.active()) {
+        for (uint32_t c = 1; c < g_cpu.count(); ++c)
+            if (__atomic_load_n(&g_cpu[c].vmx_active, __ATOMIC_ACQUIRE)) g_lapic.nmi(g_cpu[c].hw_id);
+        hal::x86::Stopwatch watch(g_hpet);
+        for (uint32_t c = 1; c < g_cpu.count(); ++c) {
+            while (__atomic_load_n(&g_cpu[c].vmx_active, __ATOMIC_ACQUIRE)) {
+                if (watch.us() >= 1000000u) reboot();
+                asm volatile("pause");
+            }
         }
     }
     leave_vmx_this_cpu();
+    g_vmx.reset_vcpus_after_clear();
+    __atomic_store_n(&g_kexec_stop_vmx, false, __ATOMIC_RELEASE);
 }
+} // namespace
 
 // The range is memory in the map of the loader.
 bool ram_at(uint32_t base, uint32_t end) {
@@ -3226,17 +3291,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
             caller->eax = static_cast<uint32_t>(-1);
         }
         if (from_user && me.task) *frame = *me.task;
-        for (uint32_t w = 0; w < 8u; ++w) {
-            uint32_t bits = me.vm86_pending[w];
-            if (bits == 0) continue;
-            me.vm86_pending[w] = 0;
-            while (bits != 0) {
-                const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(bits));
-                bits &= bits - 1u;
-                dispatch_deferred_irq(me, w * 32u + bit);
-            }
-            if (from_user && me.task) *frame = *me.task;
-        }
+        if (drain_vm86_pending(me) && from_user && me.task) *frame = *me.task;
         return;
     }
 

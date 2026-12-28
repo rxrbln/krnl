@@ -135,7 +135,7 @@ void Nat::input_at(const uint8_t* frame, size_t n) {
 // The router answers for each address of the network but the guest's.
 void Nat::arp(const uint8_t* p, size_t n) {
     constexpr size_t kArpBytes = 28;
-    if (n < kArpBytes || rd_be16(p + 6) != 1) return;
+    if (n < kArpBytes || rd_be16(p) != 1 || rd_be16(p + 2) != kEthIp || p[4] != 6 || p[5] != 4 || rd_be16(p + 6) != 1) return;
     const uint32_t from = rd_be32(p + 14), to = rd_be32(p + 24);
     if ((to & ~0xFFu) != kNet || to == kGuest || to == from) return;
     uint8_t out[kEthBytes + kArpBytes];
@@ -158,15 +158,17 @@ void Nat::ip(const uint8_t* p, size_t n) {
     Packet q{rd_be32(p + 12), rd_be32(p + 16), p[9], p + head, end - head};
     const uint32_t offset = (rd_be16(p + 6) & 0x1FFFu) * 8u;
     const bool more = rd_be16(p + 6) & 0x2000u;
+    bool reassembled = false;
     if (offset || more) { // the link keeps their order
         const uint32_t id = static_cast<uint32_t>(rd_be16(p + 4)) << 8 | q.proto;
         if (!offset) _fragments.clear(), _fragment_id = id;
-        if (id != _fragment_id || offset != _fragments.size() || offset + q.size > 0xFFFFu) return _fragments.clear();
-        _fragments.append(q.data, q.size);
+        if (id != _fragment_id || offset != _fragments.size() || offset + q.size > 0xFFFFu || !_fragments.append(q.data, q.size)) return _fragments.clear();
         if (more || q.proto == kTcpProto) return; // TCP keeps to the MTU
         q.data = _fragments.data(), q.size = _fragments.size();
+        reassembled = true;
     }
     deliver(q);
+    if (reassembled) _fragments.clear();
 }
 
 void Nat::deliver(const Packet& p) {
@@ -182,13 +184,14 @@ uint32_t Nat::hash(uint16_t guest_port, uint32_t remote, uint16_t remote_port) {
 
 uint32_t Nat::hash(const uint8_t* frame, size_t n) {
     const uint8_t* p = frame + kEthBytes;
-    if (n < kEthBytes + kIpBytes + kTcpBytes || rd_be16(frame + 12) != kEthIp || p[9] != kTcpProto || rd_be16(p + 6) & 0x3FFFu) return 0;
+    if (n < kEthBytes + kIpBytes + kTcpBytes || rd_be16(frame + 12) != kEthIp || (p[0] >> 4) != 4u || p[9] != kTcpProto || rd_be16(p + 6) & 0x3FFFu) return 0;
     const size_t head = (p[0] & 15u) * 4u;
-    return n < kEthBytes + head + 4u ? 0 : hash(rd_be16(p + head), rd_be32(p + 16), rd_be16(p + head + 2));
+    return head < kIpBytes || n < kEthBytes + head + 4u ? 0 : hash(rd_be16(p + head), rd_be32(p + 16), rd_be16(p + head + 2));
 }
 
 // With a segment size it is one packet of several segments, else one with more bytes than the MTU goes in fragments.
 bool Nat::send_ip(uint32_t src, uint8_t proto, const uint8_t* head, size_t head_bytes, const uint8_t* data, size_t n, uint32_t dst, uint16_t segment) {
+    if (head_bytes > 60u || n > 0xFFFFu - kIpBytes - head_bytes) return false;
     ++_ip_id;
     constexpr size_t kPart = (kMtu - kIpBytes) & ~7u;
     const size_t all = head_bytes + n;
@@ -348,7 +351,7 @@ void Nat::service(const pollfd* fds, const pollfd* end, uint64_t now) {
             send_udp(u->alias ? u->alias : u->published ? seen_from_guest(ip) : ip, peer_port, u->port, _buffer.data(), static_cast<size_t>(n));
             u->used = now;
         }
-        if (!u->published && now - u->used > kUdpIdle) {
+        if (!u->published && now > u->used && now - u->used > kUdpIdle) {
             if (const auto it = _udp_map.find(udp_key(u->port, u->alias)); it != _udp_map.end() && it->second == u) _udp_map.erase(it);
             close(u->fd), delete u;
         } else {
@@ -373,7 +376,7 @@ void Nat::service(const pollfd* fds, const pollfd* end, uint64_t now) {
             send_ip(ic.remote, kIcmp, head, 8, _buffer.data() + 8, static_cast<size_t>(n - 8));
             ic.used = now;
         }
-        if (now - ic.used > kUdpIdle) close(ic.fd);
+        if (now > ic.used && now - ic.used > kUdpIdle) close(ic.fd);
         else _icmp[icmp_kept++] = ic;
     }
     _icmp.resize(icmp_kept);

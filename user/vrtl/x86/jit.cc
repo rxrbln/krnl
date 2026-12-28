@@ -61,7 +61,26 @@ int32_t Jit::budget() const { return _i._machine.vm().software() ? kSoftBudget :
 
 const uint8_t* Jit::code_map(uint64_t ram_size) {
     const size_t slots = static_cast<size_t>((ram_size + (1u << kCodeGranuleShift) - 1u) >> kCodeGranuleShift);
-    if (_code_map.size() < slots) _code_map.resize(slots, 0);
+    if (_code_map.size() < slots) {
+        const bool was_empty = _code_map.empty();
+        _code_map.resize(slots, 0);
+        if (was_empty && !_page_bits.empty()) {
+            for (const auto& [pg, bits] : _page_bits) {
+                const uint64_t pg_gpa = static_cast<uint64_t>(pg) << JitState::kPageShift;
+                for (uint32_t w = 0; w < kPage / 64u; ++w) {
+                    uint64_t m = bits[w];
+                    while (m) {
+                        const uint32_t b = static_cast<uint32_t>(__builtin_ctzll(m));
+                        m &= m - 1u;
+                        const uint64_t gpa = pg_gpa + (w << 6) + b;
+                        const uint64_t first = (gpa >= 3u ? gpa - 3u : 0u) >> kCodeGranuleShift;
+                        const uint64_t last = gpa >> kCodeGranuleShift;
+                        for (uint64_t s = first; s <= last && s < _code_map.size(); ++s) _code_map[static_cast<size_t>(s)] = 1;
+                    }
+                }
+            }
+        }
+    }
     return _code_map.data();
 }
 
@@ -136,9 +155,9 @@ uintptr_t Jit::dispatch_tag_for(uint64_t base, uint32_t limit, const JitShape& s
     }
     constexpr uint32_t kMask = kDispatchCtxCap - 1u;
     if constexpr (sizeof(uintptr_t) < 8) {
-        // Pack up to 62 active contexts into top 6 bits of the 32-bit tag when all RIPs stay below 64 MiB
-        // (covers 16-bit real mode segments and 32-bit DOS/DPMI guests without clearing dispatch on CS switches).
-        const bool packable = !(_i._g.cr0 & hw::kCr0Pg) && (shape.mode == 2 || (shape.mode == 4 && _i._machine.vm().ram_size() <= (64ull << 20) && base == 0));
+        // Pack up to 62 active contexts into top 6 bits of the 32-bit tag when all RIPs are bounded below 64 MiB
+        // (covers 16-bit real mode segments and bounded 32-bit segments without tag collisions on indirect jumps).
+        const bool packable = !(_i._g.cr0 & hw::kCr0Pg) && (shape.mode == 2 || (shape.mode == 4 && limit < (1u << 26) && base == 0));
         if (packable) {
             if (_dispatch_unpacked) clear_dispatch();
             if (_dispatch_ctxs.empty()) _dispatch_ctxs.assign(kDispatchCtxCap, DispatchCtx{0, 0, kDispatchEmpty, {}});
@@ -340,7 +359,7 @@ bool Jit::explore(Region& r, uint32_t max_insns) {
         uint8_t joined[kMaxInsn];
         const uint8_t* code = nullptr;
         const size_t bytes = _i.code(r.base + rip, code, joined);
-        if (!bytes || !decode(code, bytes, r.shape.mode, n.in) || (!mode64 && rip + n.in.len - 1u > _i._g.cs.limit)) return false;
+        if (!bytes || !decode(code, bytes, r.shape.mode, n.in) || (!mode64 && (rip + n.in.len - 1u > _i._g.cs.limit || r.base + rip + n.in.len > 0x100000000ull))) return false;
         const Flow f = insn_flow(n.in);
         const bool direct = f == Flow::kBranch || f == Flow::kJump || n.in.op == 0xE8;
         const uint64_t end = r.base + rip + n.in.len; // a patched field is read at once
@@ -521,7 +540,12 @@ void Jit::invalidate_page(uint64_t gpa) {
     if (!_code_map.empty()) {
         const size_t first = static_cast<size_t>(pg) << (JitState::kPageShift - kCodeGranuleShift);
         const size_t count = 1u << (JitState::kPageShift - kCodeGranuleShift);
-        if (first < _code_map.size()) memset(&_code_map[first], 0, std::min(count, _code_map.size() - first));
+        if (first < _code_map.size()) {
+            const size_t n = std::min(count, _code_map.size() - first);
+            memset(&_code_map[first], 0, n);
+            if (n == count && has_code_bytes(static_cast<uint64_t>(pg + 1u) << JitState::kPageShift, 3u))
+                _code_map[first + count - 1u] = 1;
+        }
     }
     _page_bits.erase(pg);
     if (const auto git = _gpa_vas.find(pg); git != _gpa_vas.end()) {
@@ -650,18 +674,20 @@ bool Jit::enter(Region& r) {
     }
     if (r.tier == 1 && r.executed >= tier2_threshold(r)) {
         r.tier = 2;
-        if (explore(r, kRegionInsns)) {
-            keep_code(r);
-            evict_dispatch(r);
-            if (_hot_arena.full()) return clear(), false;
-            if (compile(r, 2, &_hot_arena, this)) {
-                ++_counts.translated;
-                r.verified_gen = 0;
-                if (!mode64 && r.last > _i._g.cs.limit) return false;
-            } else {
-                r.drop();
-                return false;
-            }
+        evict_dispatch(r);
+        if (!explore(r, kRegionInsns)) {
+            r.drop();
+            return false;
+        }
+        keep_code(r);
+        if (_hot_arena.full()) return clear(), false;
+        if (compile(r, 2, &_hot_arena, this)) {
+            ++_counts.translated;
+            r.verified_gen = 0;
+            if (!mode64 && r.last > _i._g.cs.limit) return false;
+        } else {
+            r.drop();
+            return false;
         }
     }
     if (r.verified_gen != _verified_gen) {

@@ -19,6 +19,7 @@ class Machine;
 class VirtioGpu : public VirtioDevice {
 public:
     VirtioGpu(Vm& vm, const char* title);
+    ~VirtioGpu() override;
     static bool possible(Vm& vm) { return Window::possible(vm.ring()); }
     // Where the events of the window go: the machine ends when the window is closed.
     void connect(Machine& machine, VirtioInput& input) { _machine = &machine, _input = &input; }
@@ -85,6 +86,7 @@ private:
     uint64_t _next_frame = 0;
     int32_t _pointer[2] = {-1, -1}; // where it was in the window
     std::vector<uint32_t> _row;
+    bool _stopping = false;
 };
 
 } // namespace vrtl

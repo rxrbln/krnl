@@ -2412,6 +2412,7 @@ int64_t LinuxAbi::sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int
     int hfd = -1;
     int sh_fd = -1;
     if (!anon) {
+        if ((off & (kPage - 1u)) != 0 || off > static_cast<uint64_t>(INT64_MAX) - len) return -EINVAL;
         hfd = to_host_fd(fd);
         if (hfd < 0) return -EBADF;
         if (shared) {
@@ -2551,7 +2552,9 @@ int64_t LinuxAbi::sys_mremap(uint64_t old_addr, uint64_t old_len, uint64_t new_l
     if (flags & 2u) {
         const uint64_t na = _mode64 ? new_addr : static_cast<uint32_t>(new_addr);
         const uint64_t oa = _mode64 ? old_addr : static_cast<uint32_t>(old_addr);
-        if ((na & (kPage - 1u)) || (na < oa + old_span && oa < na + new_span)) return -EINVAL;
+        if ((na & (kPage - 1u)) || oa > _arena_size || old_span > _arena_size - oa ||
+            na > _arena_size || new_span > _arena_size - na ||
+            (na < oa + old_span && oa < na + new_span)) return -EINVAL;
     }
     const int64_t dst_va = sys_mmap((flags & 2u) ? new_addr : 0, new_len, 3, kLinuxMapAnon | ((flags & 2u) ? kLinuxMapFixed : 0), -1, 0);
     if (dst_va < 0) return dst_va;
@@ -2733,7 +2736,7 @@ int64_t LinuxAbi::sys_readv_writev(bool is_write, int fd, uint64_t iov_va, int c
         big.resize(static_cast<size_t>(cnt));
         iov = big.data();
     }
-    size_t total_len = 0;
+    uint64_t total_len = 0;
     for (int i = 0; i < cnt; ++i) {
         uint64_t base = 0, len = 0;
         if (_mode64) {
@@ -2751,7 +2754,7 @@ int64_t LinuxAbi::sys_readv_writev(bool is_write, int fd, uint64_t iov_va, int c
             if (!ptr) return -EFAULT;
         }
         iov[i] = {ptr, static_cast<size_t>(len)};
-        total_len += static_cast<size_t>(len);
+        total_len += len;
     }
     if (const auto it = _eventfd_map.find(fd); it != _eventfd_map.end()) {
         if (total_len < 8u) return -EINVAL;
