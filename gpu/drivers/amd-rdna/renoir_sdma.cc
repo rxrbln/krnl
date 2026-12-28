@@ -124,7 +124,7 @@ void sdma_start(Device& d, uint32_t visible) {
     // Keep the cursor allocation and the client heap at the same offsets
     // across service restarts. Optional overlap storage sits above both.
     const uint64_t scratch = (uint64_t{d.floor} + (32u << 20) + 4095) & ~4095ull;
-    if (scratch + kScratch <= visible) q.scratch = static_cast<uint32_t>(scratch);
+    if (!q.off && scratch + kScratch <= visible) q.scratch = static_cast<uint32_t>(scratch);
     q.saved = d.read(kRb);
     q.state = "busy";
     if ((q.saved | d.read(kBase + 0x140) | d.read(kBase + 0x1a0)) & 1u ||
@@ -133,7 +133,8 @@ void sdma_start(Device& d, uint32_t visible) {
         return;
     }
     q.state = "no-vram";
-    if (d.bytes - d.floor < (8u << 20)) return;
+    if (!q.off && d.bytes - d.floor < (8u << 20)) return;
+    if (q.off && (d.bytes < kRing + 4096 || ((d.bytes - kRing - 4096) & ~4095u) != q.off)) return;
     q.off = d.alloc(kRing + 4096, 4096);
     if (!q.off) return;
     const char* why = renoir_firmware(d);
