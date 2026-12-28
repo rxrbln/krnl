@@ -52,7 +52,7 @@ extern "C" int main(int argc, char** argv) {
     const char* const path = argv[optind];
 
     usr::BlockDev d;
-    if (!d.open_or_tell("mkfs.reiserfs", path, true) || (!force && !d.may_overwrite("mkfs.reiserfs", path, "-f"))) return 1;
+    if (!d.open_or_tell("mkfs.reiserfs", path, true) || !d.confirm_or_wipe("mkfs.reiserfs", path, "-f", force)) return 1;
     if (p.bytes == 0u) p.bytes = d.bytes;
     if (p.bytes == 0u || (d.bytes != 0u && p.bytes > d.bytes)) {
         fprintf(stderr, "mkfs.reiserfs: %s: %s\n", path, p.bytes ? "is smaller than that" : "unknown size, give one with -B");

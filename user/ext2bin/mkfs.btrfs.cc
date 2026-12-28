@@ -67,7 +67,7 @@ extern "C" int main(int argc, char** argv) {
     if (p.nodesize < p.sectorsize) p.nodesize = p.sectorsize;
 
     usr::BlockDev d;
-    if (!d.open_or_tell("mkfs.btrfs", path, true) || (!force && !d.may_overwrite("mkfs.btrfs", path, "-f"))) return 1;
+    if (!d.open_or_tell("mkfs.btrfs", path, true) || !d.confirm_or_wipe("mkfs.btrfs", path, "-f", force)) return 1;
     if (p.bytes == 0) p.bytes = d.bytes;
     if (p.bytes == 0 || (d.bytes != 0 && p.bytes > d.bytes)) {
         fprintf(stderr, "mkfs.btrfs: %s: %s\n", path, p.bytes ? "is smaller than that" : "unknown size, give one with -b");

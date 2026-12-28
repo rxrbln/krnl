@@ -70,7 +70,7 @@ extern "C" int main(int argc, char** argv) {
     }
 
     usr::BlockDev d;
-    if (!d.open_or_tell("mkfs.exfat", path, true) || (!force && !d.may_overwrite("mkfs.exfat", path, "-I"))) return 1;
+    if (!d.open_or_tell("mkfs.exfat", path, true) || !d.confirm_or_wipe("mkfs.exfat", path, "-I", force)) return 1;
     if (p.bytes == 0) p.bytes = d.bytes;
     if (p.bytes == 0 || (d.bytes != 0 && p.bytes > d.bytes)) {
         fprintf(stderr, "mkfs.exfat: %s: %s\n", path, p.bytes ? "is smaller than that" : "unknown size, give one");

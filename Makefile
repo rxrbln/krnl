@@ -817,7 +817,7 @@ TEST_IMAGE ?= 1
 else
 TEST_IMAGE ?= 0
 endif
-EXT2_CXX_TOOLS := zstd h264enc $(SYSINFO_TOOLS) login su passwd chown chgrp arecord df top dmesg $(if $(RIVR_TARGET),,env losetup mount umount) fetch httpd fw ifconfig wg luks tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2 mkfs.fat mkfs.exfat mkfs.btrfs mkfs.reiserfs fsck.fat fsck.exfat fsck.btrfs fsck.reiserfs btrfs swapon swapoff mt nand kpkg
+EXT2_CXX_TOOLS := zstd h264enc $(SYSINFO_TOOLS) login su passwd chown chgrp arecord df top dmesg $(if $(RIVR_TARGET),,env losetup mount umount) fetch httpd fw ifconfig wg luks tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2 mkfs.fat mkfs.exfat mkfs.btrfs mkfs.reiserfs fsck.fat fsck.exfat fsck.btrfs fsck.reiserfs wipefs btrfs swapon swapoff mt nand kpkg
 
 ifeq ($(TEST_IMAGE),1)
 TESTS_RIVR_TOOLS := $(ALL_TESTS_RIVR_TOOLS) krnl_io
@@ -2715,8 +2715,8 @@ $(USER_DIR)/ext2_cpupower.elf: user/ext2bin/cpupower.cc $(ACPI_HDRS) $(USER_DIR)
 	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $(USER_DIR)/ext2_cpupower.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_cpupower.o $(USER_DIR)/power_cpu_perf.o $(LIBC_LIB) $(USER_LIB)
 
-VOLUME_TOOLS := $(patsubst %,$(USER_DIR)/ext2_%.elf,mkfs.ext2 mkfs.fat mkfs.exfat mkfs.btrfs mkfs.reiserfs fsck.fat fsck.exfat fsck.btrfs fsck.reiserfs)
-$(VOLUME_TOOLS): user/common/block_dev.h user/common/blk_link.h user/common/klog.h user/common/volume_io.h user/common/disk_size.h user/common/parse_num.h user/common/vec.h user/common/sort.h include/fs/btrfs.h include/fs/exfat.h include/fs/upcase.h include/fs/ext2.h include/fs/reiserfs.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+VOLUME_TOOLS := $(patsubst %,$(USER_DIR)/ext2_%.elf,mkfs.ext2 mkfs.fat mkfs.exfat mkfs.btrfs mkfs.reiserfs fsck.fat fsck.exfat fsck.btrfs fsck.reiserfs wipefs)
+$(VOLUME_TOOLS): user/common/block_dev.h user/common/blk_link.h user/common/klog.h user/common/volume_io.h user/common/disk_size.h user/common/parse_num.h user/common/vec.h user/common/sort.h include/fs/blkid.h include/fs/part.h include/fs/uuid.h include/fs/volume.h include/fs/btrfs.h include/fs/exfat.h include/fs/upcase.h include/fs/ext2.h include/fs/reiserfs.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/ext2_mkfs.ext2.elf: user/ext2bin/mkfs_ext2.h
 $(USER_DIR)/ext2_mkfs.fat.elf $(USER_DIR)/ext2_fsck.fat.elf: user/ext2bin/mkfs_fat.h user/ext2bin/fsck_fat.h include/fs/fat.h
 $(USER_DIR)/ext2_mkfs.exfat.elf $(USER_DIR)/ext2_fsck.exfat.elf: user/ext2bin/mkfs_exfat.h user/ext2bin/fsck_exfat.h include/fs/fat.h

@@ -10,10 +10,10 @@ of both are gone at power-off. All other volumes are mounted on request.
 |------|--------|
 | `/dev/blk0p2` | this partition (or a whole disk without a partition table, `/dev/blk1`) |
 | `PARTUUID=...` | partition with this ID: the GUID of GPT, or disk signature and number of MBR (`1234abcd-02`), as in `/dev/blk0.parts` |
-| `UUID=...`, `LABEL=...` | ext2, ext3 or ext4 file system with this ID or label, as `blkid` shows them |
+| `UUID=...`, `LABEL=...` | volume with this ID or label (ext2/3/4, btrfs, ReiserFS v3.6, FAT, exFAT, XFS, swap, ISO 9660), as `blkid` shows them |
 | `tftp` | `root=` only: the image `ext2-net.img` of the TFTP server, loaded into memory |
 
-`UUID=` and `LABEL=` do not find FAT, exFAT, ISO 9660 and HFS+ volumes: use `PARTUUID=` or the device path for them.
+All `mkfs.*` tools and `fdisk` warn on existing filesystem, swap, LUKS, and partition-table signatures via the shared `blkid` prober and offer interactively to wipe them (`-w auto|always|never` in `fdisk`, force flag or prompt in `mkfs.*`). Use `wipefs` to inspect (`wipefs /dev/blk0p1`) or erase (`wipefs -a /dev/blk0p1`, `-o <offset>`, `-i`, `-n`, `-t <types>`) stale signatures directly.
 
 The order of the disks may change between boots, so prefer an ID to `/dev/blkN`. A name that fits several volumes is refused.
 

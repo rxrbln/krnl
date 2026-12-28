@@ -1,14 +1,12 @@
 // Finds the volume that root= or mount names: a device path, UUID=, PARTUUID= or LABEL=
+// Backed by the shared blkid prober (include/fs/blkid.h) so all filesystem servers share one recognizer.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
 
 #include "common/read_all.h"
-#include "abi/endian.h"
-#include "fs/btrfs.h"
-#include "fs/ext2.h"
-#include "fs/reiserfs.h"
+#include "fs/blkid.h"
 #include "fs/volume.h"
 
 namespace usr {
@@ -44,37 +42,36 @@ inline bool served(const char* mounts, const char* at) {
     return false;
 }
 
-inline bool uuid_matches(const uint8_t* raw_uuid, const char* want) {
+inline bool tag_matches(const char* got, const char* want, bool any_case) {
     const size_t n = cstr_len(want);
-    char text[37];
-    ::volume::format_uuid(raw_uuid, text);
-    return n == 36u && same(text, want, 36u, true);
+    return n > 0u && cstr_len(got) == n && same(got, want, n, any_case);
 }
 
-inline bool label_matches(const uint8_t* raw_label, size_t max_len, const char* want) {
-    const size_t n = cstr_len(want);
-    const char* name = reinterpret_cast<const char*>(raw_label);
-    return n > 0 && n <= max_len && same(name, want, n, false) && (n == max_len || name[n] == 0);
+// Match UUID= or LABEL= against any filesystem/swap/LUKS signature found in a blkid::kProbeBytes head buffer.
+inline bool probe_matches(const uint8_t* head, size_t len, const char* want, bool label) {
+    bool matched = false;
+    blkid::probe_head(head, len, [&](const blkid::Signature& s) {
+        if (matched || s.usage == blkid::Usage::kPartitionTable) return;
+        if (label ? tag_matches(s.label, want, false) : tag_matches(s.uuid, want, true)) {
+            matched = true;
+        }
+    });
+    return matched;
 }
 
-// UUID= and LABEL= of ext2, ext3 and ext4 (1024-byte superblock at offset 1024)
+// Compatibility wrappers for direct 1 KiB (ext2) and 64 KiB (btrfs/ReiserFS) superblock buffers.
 inline bool super_matches(const uint8_t* sb, const char* want, bool label) {
-    if (abi::rd_le16(sb + ext2::kSbMagic) != ext2::kMagic) return false;
-    return label ? label_matches(sb + ext2::kSbVolumeName, 16u, want)
-                 : uuid_matches(sb + ext2::kSbUuid, want);
+    uint8_t buf[ext2::kSuperOffset + ext2::kSuperSize]{};
+    __builtin_memcpy(buf + ext2::kSuperOffset, sb, ext2::kSuperSize);
+    return probe_matches(buf, sizeof(buf), want, label);
 }
 
-// UUID= and LABEL= of btrfs and ReiserFS v3.6 (4096-byte superblock at offset 65536)
 inline bool super_matches_64k(const uint8_t* sb, const char* want, bool label) {
-    if (abi::rd_le64(sb + btrfs::kSuperMagicAt) == btrfs::kSuperMagic) {
-        return label ? label_matches(sb + btrfs::kSuperLabel, btrfs::kSuperLabelSize, want)
-                     : uuid_matches(sb + btrfs::kSuperFsid, want);
-    }
-    if (reiserfs::magic_is_v2(sb)) {
-        return label ? label_matches(sb + reiserfs::kSbLabel, 16u, want)
-                     : uuid_matches(sb + reiserfs::kSbUuid, want);
-    }
-    return false;
+    Vec<uint8_t> buf;
+    if (!buf.resize(blkid::kProbeBytes)) return false;
+    __builtin_memset(buf.data(), 0, buf.size());
+    __builtin_memcpy(buf.data() + btrfs::kSuperblockOffset, sb, 4096u);
+    return probe_matches(buf.data(), buf.size(), want, label);
 }
 
 } // namespace volume
@@ -99,6 +96,8 @@ inline bool find_volume(abi::IoRing& ring, const char* spec, char (&path)[kDevic
     Vec<char> names;
     if (!read_all(ring, "/dev", names)) return false;
     SharedPage page(ring);
+    Vec<uint8_t> probe;
+    if (!part && !probe.resize(blkid::kProbeBytes)) return false;
     uint32_t found = 0;
     const auto look = [&](const char* dev, size_t n) {
         char name[kDevicePath];
@@ -107,15 +106,19 @@ inline bool find_volume(abi::IoRing& ring, const char* spec, char (&path)[kDevic
         name[n] = 0;
         const int32_t fd = p9_open(ring, name, abi::kOpenRead);
         if (fd < 0) return;
-        const char* const want = uuid ? uuid : label;
-        const bool is_label = label != nullptr;
-        bool ok = page.read(fd, ext2::kSuperOffset, true, 1024) == 1024 &&
-                  volume::super_matches(reinterpret_cast<const uint8_t*>(page.data()), want, is_label);
-        if (!ok && page.read(fd, btrfs::kSuperblockOffset, true, 4096) == 4096) {
-            ok = volume::super_matches_64k(reinterpret_cast<const uint8_t*>(page.data()), want, is_label);
+        __builtin_memset(probe.data(), 0, probe.size());
+        // Read the 4 KiB windows holding primary superblocks (0, 8 KiB, 32 KiB, 64 KiB).
+        static constexpr size_t kWindows[] = {0u, 8192u, 32768u, btrfs::kSuperblockOffset};
+        for (size_t off : kWindows) {
+            const int32_t r = page.read(fd, off, true, 4096u);
+            if (r > 0) __builtin_memcpy(probe.data() + off, page.data(), static_cast<size_t>(r));
         }
         close(ring, fd);
-        if (ok && ++found == 1u) __builtin_memcpy(path, name, n + 1u);
+        const char* const want = uuid ? uuid : label;
+        const bool is_label = label != nullptr;
+        if (volume::probe_matches(probe.data(), probe.size(), want, is_label) && ++found == 1u) {
+            __builtin_memcpy(path, name, n + 1u);
+        }
     };
     const auto look_in_list = [&](const char* dev, size_t n) {
         char name[kDevicePath];

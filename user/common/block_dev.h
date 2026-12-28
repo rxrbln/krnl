@@ -11,6 +11,7 @@
 #include "fs/volume.h"
 #include "common/volume_io.h"
 #include "libc/stdio.h"
+#include "libc/unistd.h"
 
 namespace usr {
 
@@ -103,6 +104,42 @@ struct BlockDev {
                         [](void*, const char* line, size_t len) { printf("%.*s\n", static_cast<int>(len), line); }};
     }
 
+    // Probe all filesystem, swap, LUKS, and partition-table signatures (head + backups).
+    bool probe_signatures(Vec<blkid::Signature>& out) {
+        out.clear();
+        Vec<uint8_t> b;
+        if (!b.resize(blkid::kProbeBytes)) return false;
+        for (size_t at = 0; at < b.size(); at += 4096u) { // a small one ends before
+            if (!read(at, b.data() + at, 4096u)) memset(b.data() + at, 0, 4096u);
+        }
+        blkid::probe_head(b.data(), b.size(), [&](const blkid::Signature& s) { (void)out.push(s); });
+        if (bytes > 0) {
+            blkid::probe_backups(bytes, sector,
+                                 [&](uint64_t off, uint8_t* dst, size_t len) { return read(off, dst, len); },
+                                 [&](const blkid::Signature& s) { (void)out.push(s); });
+        }
+        return true;
+    }
+
+    // Zero the exact magic bytes of one signature using 512-byte sector read-modify-write.
+    bool wipe_signature(const blkid::Signature& sig) {
+        if (sig.magic_len == 0u) return true;
+        uint64_t off = sig.magic_off;
+        size_t rem = sig.magic_len;
+        uint8_t sec[512];
+        while (rem > 0u) {
+            const uint64_t sec_off = off & ~511ULL;
+            const size_t in_sec = static_cast<size_t>(off & 511ULL);
+            const size_t n = (512u - in_sec < rem) ? (512u - in_sec) : rem;
+            if (!read(sec_off, sec, sizeof(sec))) return false;
+            memset(sec + in_sec, 0, n);
+            if (!write(sec_off, sec, sizeof(sec))) return false;
+            off += n;
+            rem -= n;
+        }
+        return true;
+    }
+
     // What is on the volume now, nullptr if that is unknown
     const char* content() {
         Vec<uint8_t> b;
@@ -113,10 +150,46 @@ struct BlockDev {
         return volume::content(b.data());
     }
 
+    // Warn on any existing filesystem/swap/LUKS/partition-table signatures, offer interactively
+    // to wipe them when !force and stdin is a tty, and wipe stale conflicting signatures before mkfs.
+    bool confirm_or_wipe(const char* program, const char* path, const char* force_flag, bool force) {
+        Vec<blkid::Signature> sigs;
+        if (!probe_signatures(sigs) || sigs.empty()) return true;
+        for (size_t i = 0; i < sigs.size(); ++i) {
+            const blkid::Signature& s = sigs[i];
+            fprintf(stderr, "%s: %s appears to contain an existing %s signature (offset 0x%llx",
+                    program, path, s.type, static_cast<unsigned long long>(s.magic_off));
+            if (s.uuid[0]) fprintf(stderr, ", UUID=%s", s.uuid);
+            if (s.label[0]) fprintf(stderr, ", LABEL=%s", s.label);
+            fprintf(stderr, ")\n");
+        }
+        if (!force) {
+            if (isatty(0)) {
+                fprintf(stderr, "%s: proceed and wipe existing signatures on %s? [y/N] ", program, path);
+                fflush(stderr);
+                char ans[16]{};
+                if (!fgets(ans, sizeof(ans), stdin) || (ans[0] != 'y' && ans[0] != 'Y')) {
+                    fprintf(stderr, "%s: aborted; use %s or 'wipefs -a %s' to wipe it\n", program, force_flag, path);
+                    return false;
+                }
+            } else {
+                fprintf(stderr, "%s: %s has existing signatures; use %s or 'wipefs -a %s' to wipe them\n",
+                        program, path, force_flag, path);
+                return false;
+            }
+        }
+        for (size_t i = 0; i < sigs.size(); ++i) {
+            if (!wipe_signature(sigs[i])) {
+                fprintf(stderr, "%s: %s: failed to wipe %s signature at 0x%llx\n",
+                        program, path, sigs[i].type, static_cast<unsigned long long>(sigs[i].magic_off));
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool may_overwrite(const char* program, const char* path, const char* force) {
-        const char* const there = content();
-        if (there) fprintf(stderr, "%s: %s has %s, use %s to overwrite it\n", program, path, there, force);
-        return !there;
+        return confirm_or_wipe(program, path, force, false);
     }
 };
 

@@ -83,7 +83,7 @@ extern "C" int main(int argc, char** argv) {
     if (!d.open_or_tell("mkfs.ext2", path, true)) return 1;
     p.dev_bytes = d.bytes;
 
-    if (!force && !d.may_overwrite("mkfs.ext2", path, "-F")) return 1;
+    if (!d.confirm_or_wipe("mkfs.ext2", path, "-F", force)) return 1;
     if (!usr::read_entropy(p.uuid, sizeof(p.uuid))) {
         fprintf(stderr, "mkfs.ext2: cannot read /dev/urandom for the UUID\n");
         return 1;
