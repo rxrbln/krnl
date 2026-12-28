@@ -1474,6 +1474,13 @@ void test_recovery() {
     t.failures = 5;
     s.tick(65000);
     CHECK(t.boots == 6 && s.state == WifiState::kIdle && !s.recovering);
+    t.failures = 0;
+    s.auto_reconnect = s.want_link = true;
+    s.recover_radio(66000, true);
+    CHECK(!s.recovering && s.pending_connect && s.state == WifiState::kScanning);
+    s.auto_reconnect = false;
+    s.recover_radio(66001, true);
+    CHECK(!s.pending_connect && s.state == WifiState::kIdle);
 }
 
 } // namespace

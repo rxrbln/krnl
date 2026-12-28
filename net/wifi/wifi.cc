@@ -1513,10 +1513,10 @@ uint32_t WifiSta::reconnect(uint32_t now_ms) {
     return state == WifiState::kScanning ? kScanDwellMs : kReconnectMs;
 }
 
-uint32_t WifiSta::recover_radio(uint32_t now_ms) {
+uint32_t WifiSta::recover_radio(uint32_t now_ms, bool resume) {
     // Do not send deauth or DELBA to a stopped transport. Keep only
     // the join target and its credentials for a new authentication.
-    if (!recovering) {
+    if (resume || !recovering) {
         pending_connect = reconnect_armed = false;
         state = WifiState::kError;
         last_error = "firmware";
@@ -1540,7 +1540,13 @@ uint32_t WifiSta::recover_radio(uint32_t now_ms) {
         recovering = true;
         recovery_at = now_ms + 100;
     }
-    if (!radio_on || !radio.restart) return 0;
+    // Boot the transport immediately on D0, even if the last crash was
+    // rate limited. A disabled radio stays disconnected via reconnect().
+    if (resume) {
+        recovery_attempts = reconnects = 0;
+        recovery_at = now_ms;
+    }
+    if ((!radio_on && !resume) || !radio.restart) return 0;
     if (!time_due(now_ms, recovery_at)) return recovery_at - now_ms;
     // Rate limit failed boots and repeated crashes after a successful boot.
     if (!recovery_attempts || time_due(now_ms, recovery_window)) {
@@ -2142,6 +2148,17 @@ NicDev* wifi_create_nic(abi::IoRing& ring, const WifiRadio& radio) {
     w->base.tx_poll = wnic_tx_poll;
     w->base.link_up = wnic_link_up;
     w->base.stop = wnic_stop;
+    if (radio.suspend && radio.restart) {
+        w->base.suspend = [](NicDev* n, abi::IoRing&) {
+            auto& hw = reinterpret_cast<WifiNic*>(n)->sta.radio;
+            hw.suspend(hw.ctx);
+        };
+        w->base.resume = [](NicDev* n, abi::IoRing& ring) {
+            auto& sta = reinterpret_cast<WifiNic*>(n)->sta;
+            (void)sta.recover_radio(wifi_now_ms(ring), true);
+            return !sta.recovering;
+        };
+    }
     if (radio.irq) (void)nic_claim_irq(&w->base, ring, radio.irq);
     return probe.done();
 }

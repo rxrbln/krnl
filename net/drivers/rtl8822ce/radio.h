@@ -13,7 +13,10 @@ struct Radio : Device {
     volatile Descriptor* rx = nullptr;
     volatile Descriptor* tx = nullptr;
     uint8_t* buffers = nullptr;
-    uint64_t buffer_pa = 0, tx_pa = 0;
+    uint64_t pa = 0, buffer_pa = 0, tx_pa = 0;
+    uint32_t bdf = 0;
+    uint8_t crystal = 0;
+    bool irq_claimed = false, ready = false;
     uint8_t* tx_buffers = nullptr;
     unsigned rp = 0, wp = 0, received = 0, sent = 0, channel = 0;
     uint32_t grant = 0, owner = 0;
@@ -52,7 +55,7 @@ struct Radio : Device {
         rate.mbps = speed;
     }
 
-    unsigned outstanding() const { return (be - half(0x3aa)) & (count - 1); }
+    unsigned outstanding() const { return ready ? (be - half(0x3aa)) & (count - 1) : 0; }
 
     void kick() {
         if (!queued) return;
@@ -80,6 +83,8 @@ struct Radio : Device {
     }
 
     void stop() {
+        ready = false;
+        queued = 0;
         dword(0xb0) = 0;
         if (ccmp.active) ccmp.clear(*this);
         byte(0x100) = 0;
@@ -226,18 +231,47 @@ struct Radio : Device {
     }
 
     bool start(NicDev* nic, const abi::PciDevInfo& p, const Efuse& efuse) {
-        uint64_t pa;
+        bdf = abi::pci_encode_bdf(p.bus, p.slot, p.func);
+        crystal = efuse.map[0xb9] & 127;
+        __builtin_memcpy(mac, efuse.mac(), 6);
         rx = reinterpret_cast<volatile Descriptor*>(nic_dma_alloc(nic, ring, 4096, &pa, kDma32));
         buffers = reinterpret_cast<uint8_t*>(nic_dma_alloc(nic, ring, rx_count*stride, &buffer_pa, kDma32));
         tx_buffers = reinterpret_cast<uint8_t*>(nic_dma_alloc(nic, ring, 2*count*stride, &tx_pa, kDma32));
         if (!rx || !buffers || !tx_buffers) return false;
         tx = rx + rx_count;
+        irq_claimed = nic_claim_irq(nic, ring, p.irq);
+        if (!irq_claimed) nic->needs_rx_poll_sleep = true;
+        return configure();
+    }
+
+    bool restart() {
+        if (((dword(0xf0) >> 12) & 15) != 3) return false;
+        if (byte(0x100) != 0xea) power_off();
+        if (power_on() && start_firmware() && configure()) return true;
+        stop();
+        power_off();
+        usr::KlogLine(ring).s("rtl8822ce: radio restart failed");
+        return false;
+    }
+
+    bool configure() {
+        // S3 loses the MCU and DMA engine state. Reuse the pinned rings
+        // but never post pre-sleep TX descriptors or stale CAM entries.
+        rp = wp = be = queued = box = 0;
+        adaptive = ldpc = false;
+        limit = 0;
+        ccmp = {};
+        for (unsigned i = 0; i < 4*count; ++i) {
+            tx[i].size = 0;
+            tx[i].addr = 0;
+        }
         for (unsigned i = 0; i < rx_count; ++i) {
             rx[i].size = stride;
             rx[i].addr = buffer_pa + i*stride;
         }
-        usr::pci_dma_on(ring, p);
-        (void)usr::pci_clear_no_snoop(ring, abi::pci_encode_bdf(p.bus, p.slot, p.func));
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        usr::pci_dma_on(ring, bdf);
+        (void)usr::pci_clear_no_snoop(ring, bdf);
         // PCIe RX, management and best-effort TX rings, two 8-byte segments per TX packet.
         modify(0x303, 0, 0xf7);
         half(0x382) = rx_count;
@@ -310,10 +344,9 @@ struct Radio : Device {
         byte(0x605) = 0x30;
         dword(0x7d8) = 0xb0810041;
         byte(0x7d4) = 0x98;
-        __builtin_memcpy(mac, efuse.mac(), 6);
         address(0x610, mac);
         modify(0x102, 3, 2);
-        phy(efuse.map[0xb9] & 127);
+        phy(crystal);
         if (!grant_wifi()) return false;
         modify(0x1860, 0, 8);
         modify(0x4160, 0, 8);
@@ -322,11 +355,11 @@ struct Radio : Device {
         tune(freqs[0]);
         if ((dword(0x3c60) & 0xff) != channel) return false;
         if (!ccmp.init(*this)) return false;
-        if (nic_claim_irq(nic, ring, p.irq)) {
+        rate = basic_rate();
+        ready = true;
+        if (irq_claimed) {
             dword(0xb4) = 1;
             dword(0xb0) = 1; // RX complete
-        } else {
-            nic->needs_rx_poll_sleep = true;
         }
         return true;
     }
@@ -336,7 +369,7 @@ static Radio& radio(void* ctx) { return *static_cast<Radio*>(ctx); }
 
 static bool pending(void* ctx) {
     auto& r = radio(ctx);
-    return (r.half(0x3b6) & 0xfff) != r.rp;
+    return r.ready && (r.half(0x3b6) & 0xfff) != r.rp;
 }
 
 static bool receive(void* ctx, const uint8_t** frame, uint32_t* len, int16_t* rssi, uint32_t* token) {
@@ -379,7 +412,7 @@ static void repost(void* ctx, uint32_t token) {
 
 static bool transmit(void* ctx, const uint8_t* frame, size_t len, bool mgmt, bool encrypted) {
     auto& r = radio(ctx);
-    if (len < 10 || len > Radio::stride - 48) return false;
+    if (!r.ready || len < 10 || len > Radio::stride - 48) return false;
     const bool data = !mgmt && len >= 26 && frame[0] == 0x88 && !(frame[4] & 1) && !(frame[24] & 15);
     unsigned& wp = data ? r.be : r.wp;
     const unsigned next = (wp + 1) % Radio::count;
@@ -430,15 +463,16 @@ static NicDev* attach(Device& dev, const abi::PciDevInfo& p, const Efuse& efuse)
     hw.prefer_5ghz = true;
     hw.prefer_strong_5ghz = true;
     hw.ctx = r;
-    hw.set_freq = [](void* ctx, uint16_t freq) { return radio(ctx).tune(freq); };
+    hw.set_freq = [](void* ctx, uint16_t freq) { return radio(ctx).ready && radio(ctx).tune(freq); };
     hw.set_bssid = [](void* ctx, const uint8_t* addr) {
         auto& dev = radio(ctx);
+        if (!dev.ready) return;
         if (dev.adaptive) dev.command(1);
         dev.adaptive = dev.ldpc = false;
         dev.ccmp.set_bssid(dev, addr);
         dev.address(0x618, addr);
     };
-    hw.set_filter = [](void* ctx, bool scan) { radio(ctx).modify(0x608, 0xc0, scan ? 0 : 0xc0); };
+    hw.set_filter = [](void* ctx, bool scan) { if (radio(ctx).ready) radio(ctx).modify(0x608, 0xc0, scan ? 0 : 0xc0); };
     hw.set_rx_ccmp = [](void* ctx, const uint8_t* key) {
         auto& dev = radio(ctx);
         return dev.ccmp.install(dev, key);
@@ -531,7 +565,7 @@ static NicDev* attach(Device& dev, const abi::PciDevInfo& p, const Efuse& efuse)
         return true;
     };
     hw.tx_rate = [](void* ctx) { return radio(ctx).rate.mbps; };
-    hw.ack_irq = [](void* ctx) { radio(ctx).dword(0xb4) = 1; };
+    hw.ack_irq = [](void* ctx) { if (radio(ctx).ready) radio(ctx).dword(0xb4) = 1; };
     hw.diag = [](void* ctx, char* buf, size_t max) {
         if (max < 240) return;
         const auto& dev = radio(ctx);
@@ -555,7 +589,15 @@ static NicDev* attach(Device& dev, const abi::PciDevInfo& p, const Efuse& efuse)
         field(" ldpc=", dev.ldpc);
         buf[n] = 0;
     };
-    hw.stop = [](void* ctx) { radio(ctx).stop(); radio(ctx).power_off(); };
+    hw.stop = [](void* ctx) {
+        auto& r = radio(ctx);
+        if (!r.ready) return;
+        r.stop();
+        r.power_off();
+    };
+    hw.suspend = hw.stop;
+    hw.failed = [](void* ctx) { return !radio(ctx).ready; };
+    hw.restart = [](wifi::WifiRadio& hw) { return radio(hw.ctx).restart(); };
     hw.destroy = [](void* ctx) { usr::free(ctx); };
     NicDev* nic = wifi::wifi_create_nic(r->ring, hw);
     if (!nic || !r->start(nic, p, efuse)) {
