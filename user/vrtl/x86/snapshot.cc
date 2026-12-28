@@ -84,11 +84,18 @@ bool save_snapshot(Machine& machine, const char* path) {
     }
     bool ok = write_all(fd, &h, sizeof(h));
     // Sparse page stream: [uint32_t page_index] + [4096 bytes], terminated by ~0u.
-    const uint64_t pages = vm.ram_low_size() / kPage;
-    for (uint64_t i = 0; ok && i < pages; ++i) {
-        const uint8_t* const p = vm.ram_at(i * kPage, kPage);
+    const uint64_t low_pages = vm.ram_low_size() / kPage;
+    for (uint64_t i = 0; ok && i < low_pages; ++i) {
+        const uint8_t* const p = vm.ram_at(vm.ram_base() + i * kPage, kPage);
         if (!p || page_zero(p)) continue;
         const uint32_t idx = static_cast<uint32_t>(i);
+        ok = write_all(fd, &idx, sizeof(idx)) && write_all(fd, p, kPage);
+    }
+    const uint64_t high_pages = vm.ram_high_size() / kPage;
+    for (uint64_t i = 0; ok && i < high_pages; ++i) {
+        const uint8_t* const p = vm.ram_at(Vm::kHighRam + i * kPage, kPage);
+        if (!p || page_zero(p)) continue;
+        const uint32_t idx = static_cast<uint32_t>(low_pages + i);
         ok = write_all(fd, &idx, sizeof(idx)) && write_all(fd, p, kPage);
     }
     const uint32_t end_mark = ~0u;
@@ -112,32 +119,49 @@ bool load_snapshot(Machine& machine, const char* path) {
         close(fd);
         return fprintf(stderr, "vrtl: snapshot requires %llu MiB RAM\n", static_cast<unsigned long long>(h.ram_size >> 20)), false;
     }
-    // Zero existing low RAM before loading sparse non-zero pages
-    if (uint8_t* const low = vm.ram_at(0, vm.ram_low_size())) memset(low, 0, static_cast<size_t>(vm.ram_low_size()));
-    const uint64_t max_pages = vm.ram_low_size() / kPage;
+    // Zero existing RAM (low and high) before loading sparse non-zero pages
+    if (uint8_t* const low = vm.ram_at(vm.ram_base(), vm.ram_low_size())) memset(low, 0, static_cast<size_t>(vm.ram_low_size()));
+    if (vm.ram_high_size()) {
+        if (uint8_t* const high = vm.ram_at(Vm::kHighRam, vm.ram_high_size())) memset(high, 0, static_cast<size_t>(vm.ram_high_size()));
+    }
+    const uint64_t low_pages = vm.ram_low_size() / kPage;
+    const uint64_t high_pages = vm.ram_high_size() / kPage;
+    const uint64_t max_pages = low_pages + high_pages;
     uint32_t idx = 0;
-    while (read_all(fd, &idx, sizeof(idx)) && idx != ~0u) {
+    bool saw_end = false;
+    while (read_all(fd, &idx, sizeof(idx))) {
+        if (idx == ~0u) {
+            saw_end = true;
+            break;
+        }
         if (idx >= max_pages) {
             close(fd);
             return false;
         }
-        uint8_t* const dst = vm.ram_at(uint64_t{idx} * kPage, kPage);
+        const uint64_t gpa = idx < low_pages ? (vm.ram_base() + uint64_t{idx} * kPage) : (Vm::kHighRam + uint64_t{idx - low_pages} * kPage);
+        uint8_t* const dst = vm.ram_at(gpa, kPage);
         if (!dst || !read_all(fd, dst, kPage)) {
             close(fd);
             return false;
         }
     }
     close(fd);
+    if (!saw_end) return fprintf(stderr, "vrtl: truncated snapshot %s\n", path), false;
     vm.set_regs(h.regs);
-    if (vm.software()) {
-        auto& st = machine.cpu(0).interpreter().state();
-        st.sse.mxcsr = h.mxcsr;
-        memcpy(st.sse.xmm, h.xmm, sizeof(h.xmm));
-        st.x87.cw = static_cast<uint16_t>(h.x87_cw);
-        st.x87.sw = static_cast<uint16_t>(h.x87_sw);
-        st.x87.tw = static_cast<uint16_t>(h.x87_tw);
-        for (int i = 0; i < 8; ++i) st.x87.st[i] = h.x87_st[i];
-        machine.cpu(0).interpreter().jit().invalidate_code();
+    for (uint32_t c = 0; c < machine.cpus(); ++c) {
+        auto& interp = machine.cpu(c).interpreter();
+        auto& st = interp.state();
+        if (vm.software() && c == 0) {
+            st.sse.mxcsr = h.mxcsr;
+            memcpy(st.sse.xmm, h.xmm, sizeof(h.xmm));
+            st.x87.cw = static_cast<uint16_t>(h.x87_cw);
+            st.x87.sw = static_cast<uint16_t>(h.x87_sw);
+            st.x87.tw = static_cast<uint16_t>(h.x87_tw);
+            for (int i = 0; i < 8; ++i) st.x87.st[i] = h.x87_st[i];
+        }
+        st.flags = 0;
+        interp.flush_tlb();
+        interp.jit().invalidate_code();
     }
     return true;
 }

@@ -394,7 +394,8 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
             v = 0;
             return true;
         }
-        _sound->io(port, in, v, now_ns());
+        const uint64_t now = !in && Sb16::is_opl(port) ? 0u : now_ns();
+        _sound->io(port, in, v, now);
         return true;
     }
     if (_sound && Gus::has(port)) {

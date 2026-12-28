@@ -177,7 +177,21 @@ void Nat::tcp_input(Tcp& c, uint32_t seq, uint32_t ack, uint8_t flags, uint32_t 
         c.ack_due = true;
         if (before(c.rcv, seq) || before(end, c.rcv) || c.guest_fin) return; // a gap, or all of it is known
         const size_t known = c.rcv - seq, fresh = n - known, take = fresh < c.space() ? fresh : c.space();
-        if (take && c.to_host.append(data + known, take)) c.rcv += static_cast<uint32_t>(take);
+        if (take) {
+            const uint8_t* src = data + known;
+            size_t rem = take;
+            if (c.state == Tcp::kOpen && c.to_host.size() == 0 && c.fd >= 0) {
+                const ssize_t w = send(c.fd, src, rem, MSG_DONTWAIT);
+                if (w > 0) {
+                    const size_t sent = static_cast<size_t>(w);
+                    c.rcv += static_cast<uint32_t>(sent);
+                    src += sent, rem -= sent;
+                } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    return tcp_fail(c);
+                }
+            }
+            if (rem && c.to_host.append(src, rem)) c.rcv += static_cast<uint32_t>(rem);
+        }
         if ((flags & kFin) && c.rcv == end) c.guest_fin = true, ++c.rcv;
     }
 }
@@ -203,13 +217,12 @@ void Nat::tcp_output(Tcp& c) {
         if (n > open) n = open;
         const bool fin = c.host_eof && n == left && sent <= c.to_guest.size() && !c.fin_acked;
         if (!n && !fin) break;
-        if (!_link.room()) break;
-        c.retry = false;
         if (!tcp_segment(c, c.nxt, static_cast<uint8_t>(kAck | (n && n == left ? kPush : 0) | (fin ? kFin : 0)), c.to_guest.data() + sent, n)) {
             if (n <= c.mss) break;
             largest = c.mss; // the guest has few buffers
             continue;
         }
+        c.retry = false;
         const uint32_t from = c.nxt;
         c.nxt += static_cast<uint32_t>(n) + fin;
         if (fin) c.fin_sent = true;
@@ -232,7 +245,7 @@ void Nat::tcp_drain(Tcp& c) {
     while (c.to_host.size()) {
         const ssize_t w = send(c.fd, c.to_host.data(), c.to_host.size(), MSG_DONTWAIT);
         if (w > 0) c.to_host.consume(static_cast<size_t>(w));
-        else if (w < 0 && errno == EAGAIN) return;
+        else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
         else return tcp_fail(c);
     }
     if (c.guest_fin && !c.shut) c.shut = true, shutdown(c.fd, SHUT_WR);

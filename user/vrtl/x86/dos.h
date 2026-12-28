@@ -169,6 +169,8 @@ private:
         int fd = -1;
         uint32_t refs = 0;
         std::string path; // of the host
+        uint8_t drive = 0;
+        bool read_only = false;
         uint8_t iso_drive = 0;
         uint32_t iso_offset = 0, iso_size = 0, iso_pos = 0;
     };
@@ -242,6 +244,8 @@ private:
     // Files
     bool canonical(const std::string& name, std::string& out, uint8_t* drive_out = nullptr) const; // \DIR\FILE.EXT
     uint16_t host_path(const std::string& name, std::string& out, bool create = false, uint8_t* drive_out = nullptr) const;
+    uint16_t resolve_dir_fd(uint8_t drv, const std::string& canon, int& dir_fd) const;
+    uint16_t resolve_parent_fd(uint8_t drv, const std::string& canon, int& parent_fd, std::string& leaf, bool create = false) const;
     int open_host(const std::string& host, int flags, uint16_t& error, uint8_t drive = 2) const;
     bool iso_read_sector(const Drive& d, uint32_t lba, uint8_t* out2048) const;
     bool parse_cue(const char* cue_path, Drive& d);

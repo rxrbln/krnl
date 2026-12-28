@@ -18,23 +18,60 @@ namespace {
 uint16_t get16(const uint8_t* p) { uint16_t v = 0; memcpy(&v, p, 2); return v; }
 uint32_t get32(const uint8_t* p) { uint32_t v = 0; memcpy(&v, p, 4); return v; }
 
-// Case-insensitive single directory lookup
-std::string find_in_dir_ci(const std::string& dir, const std::string& name) {
-    const std::string direct = dir.empty() ? name : (dir + "/" + name);
-    struct stat st{};
-    if (::stat(direct.c_str(), &st) == 0) return direct;
-    DIR* d = ::opendir(dir.empty() ? "." : dir.c_str());
-    if (!d) return {};
+int dup_cloexec(int fd) {
+    if (fd < 0) return -1;
+    const int nfd = ::dup(fd);
+    if (nfd >= 0) (void)::fcntl(nfd, F_SETFD, FD_CLOEXEC);
+    return nfd;
+}
+
+std::string join_host_path(const std::string& base, const std::string& name) {
+    if (base.empty()) return name;
+    if (base.back() == '/') return base + name;
+    return base + "/" + name;
+}
+
+// Case-insensitive lookup inside an open directory fd (without following symlinks)
+bool find_entry_ci_fd(int dir_fd, const std::string& dir_path, const std::string& name, std::string& matched_out) {
+    if (dir_fd < 0 || name.empty() || name == "." || name == "..") return false;
+#if defined(__linux__)
+    (void)dir_path;
+    const int dfd = dup_cloexec(dir_fd);
+    if (dfd < 0) return false;
+    DIR* d = ::fdopendir(dfd);
+    if (!d) {
+        ::close(dfd);
+        return false;
+    }
+#else
+    (void)dir_fd;
+    DIR* d = ::opendir(dir_path.empty() ? "." : dir_path.c_str());
+    if (!d) return false;
+#endif
     const std::string want = Win::to_lower(name);
-    std::string found;
+    bool found = false;
     while (dirent* e = ::readdir(d)) {
+        if (e->d_name[0] == '.' && (e->d_name[1] == '\0' || (e->d_name[1] == '.' && e->d_name[2] == '\0'))) continue;
         if (Win::to_lower(e->d_name) == want) {
-            found = dir.empty() ? std::string(e->d_name) : (dir + "/" + e->d_name);
+            matched_out = e->d_name;
+            found = true;
             break;
         }
     }
     ::closedir(d);
     return found;
+}
+
+// Stat entry inside an open directory fd without following symlinks
+bool stat_entry_nofollow(int dir_fd, const std::string& dir_path, const std::string& name, struct stat& st) {
+#if defined(__linux__)
+    (void)dir_path;
+    return ::fstatat(dir_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0;
+#else
+    (void)dir_fd;
+    const std::string full = join_host_path(dir_path, name);
+    return ::lstat(full.c_str(), &st) == 0;
+#endif
 }
 
 } // namespace
@@ -43,56 +80,398 @@ void Win::add_drive(char letter, const char* host_path, bool is_cdrom) {
     if (!host_path || !*host_path) return;
     if (letter >= 'a' && letter <= 'z') letter = static_cast<char>(letter - 'a' + 'A');
     if (letter < 'A' || letter > 'Z') return;
-    _drives[letter - 'A'] = {host_path, is_cdrom};
+    std::string dir(host_path);
+    while (dir.size() > 1u && dir.back() == '/') dir.pop_back();
+    DriveMap& dm = _drives[letter - 'A'];
+    if (dm.dir_fd >= 0) {
+        ::close(dm.dir_fd);
+        dm.dir_fd = -1;
+    }
+    dm.host_dir = dir;
+    dm.dir_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    dm.cdrom = is_cdrom;
 }
 
-std::string Win::translate_path(const std::string& win_path) const {
-    if (win_path.empty()) return {};
+Win::ResolvedPath Win::resolve_win_path(const std::string& win_path) const {
+    ResolvedPath rp;
+    if (win_path.empty()) return rp;
     std::string p = win_path;
     for (char& c : p) if (c == '\\') c = '/';
-    // Strip optional Windows drive prefix ("C:/..." or "D:/...")
-    bool absolute = false;
-    char drive = 0;
+
+    bool rooted = false;
+    char drive = _cur_drive;
+    bool explicit_drive = false;
     if (p.size() >= 2 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':') {
         drive = (p[0] >= 'a' && p[0] <= 'z') ? static_cast<char>(p[0] - 'a' + 'A') : p[0];
+        explicit_drive = true;
         p = p.substr(2);
         if (!p.empty() && p[0] == '/') {
-            absolute = true;
+            rooted = true;
             while (!p.empty() && p[0] == '/') p.erase(p.begin());
         }
     } else if (!p.empty() && p[0] == '/') {
-        // Already a krnl/POSIX absolute path
-        struct stat st{};
-        if (::stat(p.c_str(), &st) == 0) return p;
-        absolute = true;
+        // Rooted on current drive — never pass through raw POSIX host paths!
+        rooted = true;
         while (!p.empty() && p[0] == '/') p.erase(p.begin());
     }
 
-    // Walk components case-insensitively starting from mapped drive root, exe_dir, or cwd
-    std::string base = absolute ? _exe_dir : _cwd;
-    if (drive >= 'A' && drive <= 'Z' && !_drives[drive - 'A'].host_dir.empty()) {
-        base = _drives[drive - 'A'].host_dir;
+    const int d = drive - 'A';
+    if (d < 0 || d >= 26) return rp;
+    if (!_drives[d].host_dir.empty()) {
+        rp.root_fd = _drives[d].dir_fd;
+        rp.root_path = _drives[d].host_dir;
+        rp.read_only = _drives[d].cdrom;
+    } else if (drive == 'C' && _exe_dir_fd >= 0) {
+        rp.root_fd = _exe_dir_fd;
+        rp.root_path = _exe_dir;
+        rp.read_only = false;
+    } else {
+        return rp;
     }
+    if (rp.root_fd < 0) return rp;
+    rp.drive = drive;
+
+    // Seed relative paths with guest CWD components on the current drive
+    if (!rooted && (!explicit_drive || drive == _cur_drive)) {
+        std::string cw = _win_cwd;
+        for (char& c : cw) if (c == '\\') c = '/';
+        size_t start = 0;
+        if (cw.size() >= 2 && cw[1] == ':') start = 2;
+        while (start < cw.size() && cw[start] == '/') ++start;
+        while (start < cw.size()) {
+            const size_t next = cw.find('/', start);
+            const std::string seg = next == std::string::npos ? cw.substr(start) : cw.substr(start, next - start);
+            start = next == std::string::npos ? cw.size() : next + 1u;
+            if (!seg.empty() && seg != "." && seg != "..") rp.comps.push_back(seg);
+        }
+    }
+
+    // Parse and normalize components; reject any traversal above drive root
     size_t pos = 0;
-    std::string cur = base;
     while (pos < p.size()) {
         const size_t next = p.find('/', pos);
         const std::string seg = next == std::string::npos ? p.substr(pos) : p.substr(pos, next - pos);
         pos = next == std::string::npos ? p.size() : next + 1u;
         if (seg.empty() || seg == ".") continue;
         if (seg == "..") {
-            const size_t sl = cur.find_last_of('/');
-            cur = sl == std::string::npos ? "." : (sl == 0 ? "/" : cur.substr(0, sl));
+            if (rp.comps.empty()) return ResolvedPath{}; // reject traversal above drive root
+            rp.comps.pop_back();
             continue;
         }
-        const std::string hit = find_in_dir_ci(cur, seg);
-        if (!hit.empty()) {
-            cur = hit;
-        } else {
-            cur = cur.empty() ? seg : (cur + "/" + seg);
+        rp.comps.push_back(seg);
+    }
+
+    rp.valid = true;
+    return rp;
+}
+
+int Win::open_dir_nofollow(const ResolvedPath& rp, size_t count, std::string* resolved_path) const {
+    if (!rp.valid || rp.root_fd < 0 || count > rp.comps.size()) return -1;
+    int cur_fd = dup_cloexec(rp.root_fd);
+    if (cur_fd < 0) return -1;
+    std::string cur_path = rp.root_path;
+
+    for (size_t i = 0; i < count; ++i) {
+        const std::string& seg = rp.comps[i];
+        std::string matched = seg;
+        int next_fd = ::openat(cur_fd, seg.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next_fd < 0) {
+            if (find_entry_ci_fd(cur_fd, cur_path, seg, matched)) {
+                next_fd = ::openat(cur_fd, matched.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            }
+        }
+        if (next_fd < 0) {
+            ::close(cur_fd);
+            return -1;
+        }
+        struct stat st{};
+        if (::fstat(next_fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            ::close(next_fd);
+            ::close(cur_fd);
+            return -1;
+        }
+#if !defined(__linux__)
+        {
+            struct stat lst{};
+            if (::lstat(join_host_path(cur_path, matched).c_str(), &lst) != 0 || S_ISLNK(lst.st_mode)) {
+                ::close(next_fd);
+                ::close(cur_fd);
+                return -1;
+            }
+        }
+#endif
+        ::close(cur_fd);
+        cur_fd = next_fd;
+        cur_path = join_host_path(cur_path, matched);
+    }
+
+    if (resolved_path) *resolved_path = std::move(cur_path);
+    return cur_fd;
+}
+
+int Win::win_open(const std::string& win_path, int flags, uint32_t mode, bool write_intent, bool* out_ro) const {
+    if (out_ro) *out_ro = false;
+    const ResolvedPath rp = resolve_win_path(win_path);
+    if (!rp.valid || rp.comps.empty()) return -1;
+    if (out_ro) *out_ro = rp.read_only;
+    if (write_intent && rp.read_only) return -1;
+
+    std::string parent_path;
+    const int dir_fd = open_dir_nofollow(rp, rp.comps.size() - 1u, &parent_path);
+    if (dir_fd < 0) return -1;
+
+    std::string leaf = rp.comps.back();
+    std::string matched;
+    if (find_entry_ci_fd(dir_fd, parent_path, leaf, matched)) leaf = matched;
+
+#if !defined(__linux__)
+    {
+        struct stat lst{};
+        if (::lstat(join_host_path(parent_path, leaf).c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) {
+            ::close(dir_fd);
+            return -1;
         }
     }
-    return cur;
+#endif
+
+    const int oflags = flags | O_NOFOLLOW | O_CLOEXEC;
+    const int fd = (oflags & O_CREAT) ? ::openat(dir_fd, leaf.c_str(), oflags, mode)
+                                      : ::openat(dir_fd, leaf.c_str(), oflags);
+    ::close(dir_fd);
+    if (fd < 0) return -1;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || S_ISLNK(st.st_mode)) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+bool Win::win_stat(const std::string& win_path, struct stat& st, bool* out_ro) const {
+    if (out_ro) *out_ro = false;
+    const ResolvedPath rp = resolve_win_path(win_path);
+    if (!rp.valid) return false;
+    if (out_ro) *out_ro = rp.read_only;
+    if (rp.comps.empty()) return ::fstat(rp.root_fd, &st) == 0;
+
+    std::string parent_path;
+    const int dir_fd = open_dir_nofollow(rp, rp.comps.size() - 1u, &parent_path);
+    if (dir_fd < 0) return false;
+
+    std::string leaf = rp.comps.back();
+    std::string matched;
+    if (find_entry_ci_fd(dir_fd, parent_path, leaf, matched)) leaf = matched;
+
+    const bool ok = stat_entry_nofollow(dir_fd, parent_path, leaf, st) && !S_ISLNK(st.st_mode);
+    ::close(dir_fd);
+    return ok;
+}
+
+bool Win::win_unlink(const std::string& win_path, bool* out_ro) const {
+    if (out_ro) *out_ro = false;
+    const ResolvedPath rp = resolve_win_path(win_path);
+    if (!rp.valid || rp.comps.empty()) return false;
+    if (out_ro) *out_ro = rp.read_only;
+    if (rp.read_only) return false;
+
+    std::string parent_path;
+    const int dir_fd = open_dir_nofollow(rp, rp.comps.size() - 1u, &parent_path);
+    if (dir_fd < 0) return false;
+
+    std::string leaf = rp.comps.back();
+    std::string matched;
+    if (find_entry_ci_fd(dir_fd, parent_path, leaf, matched)) leaf = matched;
+
+    struct stat st{};
+    if (!stat_entry_nofollow(dir_fd, parent_path, leaf, st) || S_ISLNK(st.st_mode) || S_ISDIR(st.st_mode)) {
+        ::close(dir_fd);
+        return false;
+    }
+#if defined(__linux__)
+    const bool ok = ::unlinkat(dir_fd, leaf.c_str(), 0) == 0;
+#else
+    const bool ok = ::unlink(join_host_path(parent_path, leaf).c_str()) == 0;
+#endif
+    ::close(dir_fd);
+    return ok;
+}
+
+bool Win::win_mkdir(const std::string& win_path, uint32_t* out_err) const {
+    if (out_err) *out_err = 3u;
+    const ResolvedPath rp = resolve_win_path(win_path);
+    if (!rp.valid || rp.comps.empty()) return false;
+    if (rp.read_only) {
+        if (out_err) *out_err = 5u; // ERROR_ACCESS_DENIED
+        return false;
+    }
+
+    std::string parent_path;
+    const int dir_fd = open_dir_nofollow(rp, rp.comps.size() - 1u, &parent_path);
+    if (dir_fd < 0) return false;
+
+    const std::string& leaf = rp.comps.back();
+    std::string matched;
+    if (find_entry_ci_fd(dir_fd, parent_path, leaf, matched)) {
+        struct stat st{};
+        if (stat_entry_nofollow(dir_fd, parent_path, matched, st) && S_ISDIR(st.st_mode)) {
+            if (out_err) *out_err = 183u; // ERROR_ALREADY_EXISTS
+        }
+        ::close(dir_fd);
+        return false;
+    }
+
+#if defined(__linux__)
+    const int rc = ::mkdirat(dir_fd, leaf.c_str(), 0755);
+#else
+    const int rc = ::mkdir(join_host_path(parent_path, leaf).c_str(), 0755);
+#endif
+    ::close(dir_fd);
+    if (rc == 0) {
+        if (out_err) *out_err = 0u;
+        return true;
+    }
+    return false;
+}
+
+bool Win::win_rmdir(const std::string& win_path, bool* out_ro) const {
+    if (out_ro) *out_ro = false;
+    const ResolvedPath rp = resolve_win_path(win_path);
+    if (!rp.valid || rp.comps.empty()) return false;
+    if (out_ro) *out_ro = rp.read_only;
+    if (rp.read_only) return false;
+
+    std::string parent_path;
+    const int dir_fd = open_dir_nofollow(rp, rp.comps.size() - 1u, &parent_path);
+    if (dir_fd < 0) return false;
+
+    std::string leaf = rp.comps.back();
+    std::string matched;
+    if (find_entry_ci_fd(dir_fd, parent_path, leaf, matched)) leaf = matched;
+
+    struct stat st{};
+    if (!stat_entry_nofollow(dir_fd, parent_path, leaf, st) || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
+        ::close(dir_fd);
+        return false;
+    }
+#if defined(__linux__)
+    const bool ok = ::unlinkat(dir_fd, leaf.c_str(), AT_REMOVEDIR) == 0;
+#else
+    const bool ok = ::rmdir(join_host_path(parent_path, leaf).c_str()) == 0;
+#endif
+    ::close(dir_fd);
+    return ok;
+}
+
+bool Win::win_rename(const std::string& src_win, const std::string& dst_win, bool* out_ro) const {
+    if (out_ro) *out_ro = false;
+    const ResolvedPath srp = resolve_win_path(src_win);
+    const ResolvedPath drp = resolve_win_path(dst_win);
+    if (!srp.valid || srp.comps.empty() || !drp.valid || drp.comps.empty()) return false;
+    if (srp.read_only || drp.read_only) {
+        if (out_ro) *out_ro = true;
+        return false;
+    }
+
+    std::string src_parent, dst_parent;
+    const int src_dfd = open_dir_nofollow(srp, srp.comps.size() - 1u, &src_parent);
+    if (src_dfd < 0) return false;
+    const int dst_dfd = open_dir_nofollow(drp, drp.comps.size() - 1u, &dst_parent);
+    if (dst_dfd < 0) {
+        ::close(src_dfd);
+        return false;
+    }
+
+    std::string src_leaf = srp.comps.back();
+    std::string dst_leaf = drp.comps.back();
+    std::string matched;
+    if (find_entry_ci_fd(src_dfd, src_parent, src_leaf, matched)) src_leaf = matched;
+    if (find_entry_ci_fd(dst_dfd, dst_parent, dst_leaf, matched)) dst_leaf = matched;
+
+    struct stat st{};
+    if (!stat_entry_nofollow(src_dfd, src_parent, src_leaf, st) || S_ISLNK(st.st_mode)) {
+        ::close(src_dfd);
+        ::close(dst_dfd);
+        return false;
+    }
+    struct stat dst_st{};
+    if (stat_entry_nofollow(dst_dfd, dst_parent, dst_leaf, dst_st) && S_ISLNK(dst_st.st_mode)) {
+        ::close(src_dfd);
+        ::close(dst_dfd);
+        return false;
+    }
+
+#if defined(__linux__)
+    const bool ok = ::renameat(src_dfd, src_leaf.c_str(), dst_dfd, dst_leaf.c_str()) == 0;
+#else
+    const bool ok = ::rename(join_host_path(src_parent, src_leaf).c_str(),
+                             join_host_path(dst_parent, dst_leaf).c_str()) == 0;
+#endif
+    ::close(src_dfd);
+    ::close(dst_dfd);
+    return ok;
+}
+
+bool Win::win_find_entries(const std::string& dir_win, const std::string& pattern, FindState& out) const {
+    const ResolvedPath rp = resolve_win_path(dir_win.empty() ? _win_cwd : dir_win);
+    if (!rp.valid) return false;
+
+    std::string resolved_dir;
+    const int dir_fd = open_dir_nofollow(rp, rp.comps.size(), &resolved_dir);
+    if (dir_fd < 0) return false;
+
+#if defined(__linux__)
+    const int dfd = dup_cloexec(dir_fd);
+    if (dfd < 0) {
+        ::close(dir_fd);
+        return false;
+    }
+    DIR* d = ::fdopendir(dfd);
+    if (!d) {
+        ::close(dfd);
+        ::close(dir_fd);
+        return false;
+    }
+#else
+    DIR* d = ::opendir(resolved_dir.empty() ? "." : resolved_dir.c_str());
+    if (!d) {
+        ::close(dir_fd);
+        return false;
+    }
+#endif
+
+    out.entries.clear();
+    out.pos = 0;
+    while (dirent* e = ::readdir(d)) {
+        if (!wildcard_match(pattern.c_str(), e->d_name)) continue;
+        struct stat st{};
+        if (!stat_entry_nofollow(dir_fd, resolved_dir, e->d_name, st)) continue;
+        if (S_ISLNK(st.st_mode)) continue;
+        FindEntry fe;
+        fe.name = e->d_name;
+        fe.attrs = S_ISDIR(st.st_mode) ? 0x10u : 0x20u;
+        if (rp.read_only) fe.attrs |= 0x01u; // FILE_ATTRIBUTE_READONLY
+        fe.size = static_cast<uint64_t>(st.st_size);
+        out.entries.push_back(std::move(fe));
+    }
+    ::closedir(d);
+    ::close(dir_fd);
+    return !out.entries.empty();
+}
+
+std::string Win::translate_path(const std::string& win_path) const {
+    const ResolvedPath rp = resolve_win_path(win_path);
+    if (!rp.valid) return {};
+    if (rp.comps.empty()) return rp.root_path;
+
+    std::string parent_path;
+    const int dir_fd = open_dir_nofollow(rp, rp.comps.size() - 1u, &parent_path);
+    if (dir_fd < 0) return {};
+
+    std::string leaf = rp.comps.back();
+    std::string matched;
+    if (find_entry_ci_fd(dir_fd, parent_path, leaf, matched)) leaf = matched;
+    ::close(dir_fd);
+    return join_host_path(parent_path, leaf);
 }
 
 Win::Module* Win::find_module_by_name(const std::string& name_lower) {
@@ -139,17 +518,29 @@ uint32_t Win::load_pe_module(const std::string& host_path, const std::string& mo
         ++existing->ref_count;
         return existing->base;
     }
+    const int oflags = is_exe ? (O_RDONLY | O_CLOEXEC) : (O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    const int fd = ::open(host_path.c_str(), oflags);
+    if (fd < 0) return 0;
+    return load_pe_module_fd(fd, host_path, mod_name, is_exe, init_dlls);
+}
 
-    const int fd = ::open(host_path.c_str(), O_RDONLY);
+uint32_t Win::load_pe_module_fd(int fd, const std::string& host_path, const std::string& mod_name, bool is_exe,
+                                std::vector<uint32_t>* init_dlls) {
+    const std::string lname = to_lower(mod_name);
+    if (Module* existing = find_module_by_name(lname)) {
+        if (fd >= 0) ::close(fd);
+        ++existing->ref_count;
+        return existing->base;
+    }
     if (fd < 0) return 0;
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || st.st_size < 0x80) {
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0x80) {
         ::close(fd);
         return 0;
     }
     const uint64_t file_size = static_cast<uint64_t>(st.st_size);
     auto read_at = [&](uint64_t off, uint8_t* dst, size_t len) -> bool {
-        if (off + len > file_size) return false;
+        if (off > file_size || len > file_size - off) return false;
         if (::lseek(fd, static_cast<off_t>(off), SEEK_SET) < 0) return false;
         size_t got = 0;
         while (got < len) {
@@ -190,10 +581,12 @@ uint32_t Win::load_pe_module(const std::string& host_path, const std::string& mo
     if (get16(opt + 0) != 0x010Bu) { ::close(fd); return 0; } // PE32 only
     const uint32_t entry_rva    = get32(opt + 16);
     const uint32_t pref_base    = get32(opt + 28);
-    const uint32_t img_size     = (get32(opt + 56) + 4095u) & ~4095u;
+    const uint64_t raw_img_sz   = get32(opt + 56);
+    if (raw_img_sz == 0 || raw_img_sz > 0xFFFFF000ull || raw_img_sz > _arena_size / 2u) { ::close(fd); return 0; }
+    const uint32_t img_size     = static_cast<uint32_t>((raw_img_sz + 4095ull) & ~4095ull);
     const uint32_t hdr_size     = get32(opt + 60);
     const uint32_t num_rvas     = get32(opt + 92);
-    if (img_size == 0 || img_size > _arena_size / 2u) { ::close(fd); return 0; }
+    if (img_size == 0 || img_size > _arena_size / 2u || entry_rva >= img_size) { ::close(fd); return 0; }
 
     // Choose load address: prefer ImageBase if it fits safely in the arena, else allocate in DLL region
     uint32_t load_base = 0;
@@ -203,14 +596,14 @@ uint32_t Win::load_pe_module(const std::string& host_path, const std::string& mo
         load_base = vm_alloc(pref_base, img_size, 65536u);
     }
     if (!load_base) {
-        const uint32_t aligned = (_next_dll_va + 65535u) & ~65535u;
-        if (static_cast<uint64_t>(aligned) + img_size <= kHeapRegionVa) {
-            load_base = vm_alloc(aligned, img_size, 65536u);
+        const uint64_t aligned64 = (static_cast<uint64_t>(_next_dll_va) + 65535ull) & ~65535ull;
+        if (aligned64 + img_size <= kHeapRegionVa) {
+            load_base = vm_alloc(static_cast<uint32_t>(aligned64), img_size, 65536u);
             if (load_base) _next_dll_va = load_base + img_size;
         }
     }
     if (!load_base) load_base = vm_alloc(0, img_size, 65536u);
-    if (!load_base) { ::close(fd); return 0; }
+    if (!load_base || static_cast<uint64_t>(load_base) + img_size > _arena_size) { ::close(fd); return 0; }
 
     // Stream PE headers + sections directly from fd (supports huge appended overlays like 600MB MPQ installers)
     const uint32_t copy_hdr = (static_cast<uint64_t>(hdr_size) < file_size)
@@ -229,8 +622,12 @@ uint32_t Win::load_pe_module(const std::string& host_path, const std::string& mo
         const uint32_t roff  = get32(sh + 20);
         if (rsize == 0 || static_cast<uint64_t>(roff) >= file_size || vaddr >= img_size) continue;
         uint32_t n = rsize;
-        if (static_cast<uint64_t>(roff) + n > file_size) n = static_cast<uint32_t>(file_size - roff);
-        if (vaddr + n > img_size) n = img_size - vaddr;
+        if (static_cast<uint64_t>(n) > file_size - roff) n = static_cast<uint32_t>(file_size - roff);
+        if (n > img_size - vaddr) n = img_size - vaddr;
+        if (static_cast<uint64_t>(load_base) + vaddr + n > _arena_size) {
+            ::close(fd);
+            return 0;
+        }
         if (!read_at(roff, _base + load_base + vaddr, n)) {
             ::close(fd);
             return 0;
@@ -239,10 +636,12 @@ uint32_t Win::load_pe_module(const std::string& host_path, const std::string& mo
     ::close(fd);
 
     auto dir_entry = [&](uint32_t idx, uint32_t& rva, uint32_t& sz) -> bool {
-        if (idx >= num_rvas || 96u + (idx + 1u) * 8u > opt_sz) return false;
+        if (idx >= num_rvas || static_cast<uint64_t>(idx + 1u) * 8ull > opt_sz - 96u) return false;
         rva = get32(opt + 96u + idx * 8u);
         sz  = get32(opt + 96u + idx * 8u + 4u);
-        return rva != 0 && sz != 0 && rva < img_size;
+        if (rva == 0 || sz == 0 || rva >= img_size) return false;
+        if (sz > img_size - rva) sz = img_size - rva;
+        return true;
     };
 
     // 1. Apply .reloc base relocations if relocated away from preferred ImageBase
@@ -251,16 +650,17 @@ uint32_t Win::load_pe_module(const std::string& host_path, const std::string& mo
         uint32_t rel_rva = 0, rel_sz = 0;
         if (dir_entry(5u /* BASERELOC */, rel_rva, rel_sz)) {
             uint32_t off = 0;
-            while (off + 8u <= rel_sz && rel_rva + off + 8u <= img_size) {
+            while (off <= rel_sz && rel_sz - off >= 8u &&
+                   static_cast<uint64_t>(rel_rva) + off + 8ull <= img_size) {
                 const uint32_t page_rva = rd32(load_base + rel_rva + off);
                 const uint32_t blk_sz   = rd32(load_base + rel_rva + off + 4u);
-                if (blk_sz < 8u || off + blk_sz > rel_sz) break;
+                if (blk_sz < 8u || blk_sz > rel_sz - off) break;
                 const uint32_t count = (blk_sz - 8u) / 2u;
                 for (uint32_t k = 0; k < count; ++k) {
                     const uint16_t ent = rd16(load_base + rel_rva + off + 8u + k * 2u);
                     const uint16_t ty  = ent >> 12;
                     const uint16_t ro  = ent & 0x0FFFu;
-                    if (ty == 3u /* HIGHLOW */ && page_rva + ro + 4u <= img_size) {
+                    if (ty == 3u /* HIGHLOW */ && static_cast<uint64_t>(page_rva) + ro + 4ull <= img_size) {
                         const uint32_t target_va = load_base + page_rva + ro;
                         wr32(target_va, rd32(target_va) + static_cast<uint32_t>(delta));
                     }
@@ -293,26 +693,33 @@ uint32_t Win::load_pe_module(const std::string& host_path, const std::string& mo
     // 2. Parse Export Directory (for DLLs like Storm.dll / smackw32.dll)
     {
         uint32_t exp_rva = 0, exp_sz = 0;
-        if (dir_entry(0u /* EXPORT */, exp_rva, exp_sz) && exp_rva + 40u <= img_size) {
+        if (dir_entry(0u /* EXPORT */, exp_rva, exp_sz) && img_size - exp_rva >= 40u) {
             const uint32_t ord_base  = rd32(load_base + exp_rva + 16u);
-            const uint32_t num_funcs = rd32(load_base + exp_rva + 20u);
-            const uint32_t num_names = rd32(load_base + exp_rva + 24u);
+            const uint32_t raw_funcs = rd32(load_base + exp_rva + 20u);
+            const uint32_t raw_names = rd32(load_base + exp_rva + 24u);
+            const uint32_t num_funcs = raw_funcs > 65536u ? 65536u : raw_funcs;
+            const uint32_t num_names = raw_names > 65536u ? 65536u : raw_names;
             const uint32_t funcs_rva = rd32(load_base + exp_rva + 28u);
             const uint32_t names_rva = rd32(load_base + exp_rva + 32u);
             const uint32_t ords_rva  = rd32(load_base + exp_rva + 36u);
+            const uint64_t exp_end   = static_cast<uint64_t>(exp_rva) + exp_sz;
             Module& m = _modules[mod_idx];
-            for (uint32_t i = 0; i < num_funcs && funcs_rva + i * 4u + 4u <= img_size; ++i) {
+            for (uint32_t i = 0; i < num_funcs && static_cast<uint64_t>(funcs_rva) + uint64_t{i} * 4ull + 4ull <= img_size; ++i) {
                 const uint32_t fn_rva = rd32(load_base + funcs_rva + i * 4u);
-                if (!fn_rva) continue;
-                if (fn_rva >= exp_rva && fn_rva < exp_rva + exp_sz) continue; // forwarder resolved lazily
+                if (!fn_rva || fn_rva >= img_size) continue;
+                if (fn_rva >= exp_rva && fn_rva < exp_end) continue; // forwarder resolved lazily
                 m.exports_by_ord[static_cast<uint16_t>(ord_base + i)] = load_base + fn_rva;
             }
-            for (uint32_t i = 0; i < num_names && names_rva + i * 4u + 4u <= img_size && ords_rva + i * 2u + 2u <= img_size; ++i) {
+            for (uint32_t i = 0; i < num_names &&
+                 static_cast<uint64_t>(names_rva) + uint64_t{i} * 4ull + 4ull <= img_size &&
+                 static_cast<uint64_t>(ords_rva) + uint64_t{i} * 2ull + 2ull <= img_size; ++i) {
                 const uint32_t nrva = rd32(load_base + names_rva + i * 4u);
                 const uint16_t oidx = rd16(load_base + ords_rva + i * 2u);
                 if (!nrva || nrva >= img_size || oidx >= num_funcs) continue;
+                if (static_cast<uint64_t>(funcs_rva) + uint64_t{oidx} * 4ull + 4ull > img_size) continue;
                 const uint32_t fn_rva = rd32(load_base + funcs_rva + uint32_t{oidx} * 4u);
-                if (!fn_rva) continue;
+                if (!fn_rva || fn_rva >= img_size) continue;
+                if (fn_rva >= exp_rva && fn_rva < exp_end) continue; // forwarder resolved lazily
                 const std::string ename = read_cstr(load_base + nrva, 256u);
                 if (!ename.empty()) m.exports_by_name[ename] = load_base + fn_rva;
             }
@@ -323,28 +730,43 @@ uint32_t Win::load_pe_module(const std::string& host_path, const std::string& mo
     {
         uint32_t imp_rva = 0, imp_sz = 0;
         if (dir_entry(1u /* IMPORT */, imp_rva, imp_sz)) {
-            for (uint32_t off = 0; off + 20u <= imp_sz && imp_rva + off + 20u <= img_size; off += 20u) {
+            for (uint32_t off = 0; off <= imp_sz && imp_sz - off >= 20u &&
+                 static_cast<uint64_t>(imp_rva) + off + 20ull <= img_size; off += 20u) {
                 const uint32_t orig_first = rd32(load_base + imp_rva + off + 0u);
                 const uint32_t name_rva   = rd32(load_base + imp_rva + off + 12u);
                 const uint32_t first_thk  = rd32(load_base + imp_rva + off + 16u);
                 if (!name_rva && !first_thk) break;
-                if (!name_rva || !first_thk) continue;
+                if (!name_rva || name_rva >= img_size || !first_thk || first_thk >= img_size) continue;
 
                 const std::string dll_name = to_lower(read_cstr(load_base + name_rva, 256u));
                 uint32_t dep_hmod = 0;
                 if (Module* dm = find_module_by_name(dll_name)) {
                     dep_hmod = dm->base;
-                } else {
-                    // Attempt to load real guest DLL from EXE directory or CWD (e.g. Storm.dll, smackw32.dll)
-                    std::string found = find_in_dir_ci(_exe_dir, dll_name);
-                    if (found.empty()) found = find_in_dir_ci(_cwd, dll_name);
-                    if (!found.empty()) {
-                        dep_hmod = load_pe_module(found, dll_name, false, init_dlls);
+                } else if (dll_name.find('/') == std::string::npos && dll_name.find('\\') == std::string::npos &&
+                           dll_name != "." && dll_name != "..") {
+                    // Attempt to load real guest DLL from EXE directory or guest CWD without following symlinks
+                    int dfd = -1;
+                    std::string dep_host;
+                    if (_exe_dir_fd >= 0) {
+                        std::string matched;
+                        if (find_entry_ci_fd(_exe_dir_fd, _exe_dir, dll_name, matched)) {
+                            dfd = ::openat(_exe_dir_fd, matched.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                            if (dfd >= 0) dep_host = join_host_path(_exe_dir, matched);
+                        }
+                    }
+                    if (dfd < 0) {
+                        dfd = win_open(dll_name, O_RDONLY, 0, false);
+                        if (dfd >= 0) dep_host = translate_path(dll_name);
+                    }
+                    if (dfd >= 0) {
+                        dep_hmod = load_pe_module_fd(dfd, dep_host, dll_name, false, init_dlls);
                     }
                 }
                 Module* dep_mod = dep_hmod ? find_module_by_handle(dep_hmod) : nullptr;
                 const uint32_t lookup_rva = orig_first ? orig_first : first_thk;
-                for (uint32_t slot = 0; lookup_rva + slot * 4u + 4u <= img_size && first_thk + slot * 4u + 4u <= img_size; ++slot) {
+                for (uint32_t slot = 0;
+                     static_cast<uint64_t>(lookup_rva) + uint64_t{slot} * 4ull + 4ull <= img_size &&
+                     static_cast<uint64_t>(first_thk) + uint64_t{slot} * 4ull + 4ull <= img_size; ++slot) {
                     const uint32_t ent = rd32(load_base + lookup_rva + slot * 4u);
                     if (ent == 0) break;
                     uint32_t resolved = 0;
@@ -352,11 +774,10 @@ uint32_t Win::load_pe_module(const std::string& host_path, const std::string& mo
                         const uint16_t ord = static_cast<uint16_t>(ent & 0xFFFFu);
                         if (dep_mod && !dep_mod->builtin) resolved = get_proc_address(dep_mod->base, "", ord);
                         if (!resolved) resolved = resolve_api(dll_name, "", ord, true);
-                    } else {
-                        const uint16_t hint = rd16(load_base + ent);
+                    } else if (static_cast<uint64_t>(ent) + 2ull < img_size) {
                         const std::string fname = read_cstr(load_base + ent + 2u, 256u);
                         if (dep_mod && !dep_mod->builtin) resolved = get_proc_address(dep_mod->base, fname, 0);
-                        if (!resolved) resolved = resolve_api(dll_name, fname, hint, true);
+                        if (!resolved) resolved = resolve_api(dll_name, fname, 0, true);
                     }
                     wr32(load_base + first_thk + slot * 4u, resolved);
                 }

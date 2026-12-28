@@ -16,6 +16,8 @@
 #include <unordered_map>
 #include <vector>
 
+struct stat;
+
 namespace vrtl {
 
 class Win final : public Firmware {
@@ -127,6 +129,8 @@ public:
 
     // Window & audio pump helpers (called from PeekMessage / Flip / Sleep)
     void pump_window_events();
+    void pump_window_events_throttled();
+    void pump_timers();
     void present_ddraw_primary();
     void mix_dsound_audio();
 
@@ -134,18 +138,24 @@ public:
     enum class HandleKind : uint8_t {
         kNone = 0, kFile, kMapping, kEvent, kMutex, kSemaphore, kFind, kRegKey,
         kWindow, kDc, kBitmap, kFont, kBrush, kPen, kResource, kRegion, kPalette, kThread,
+        kSocket,
         kDDraw, kDSurface, kDPalette, kDClipper, kDSound, kDSBuffer,
     };
+    struct FindEntry {
+        std::string name;
+        uint32_t attrs = 0x20u;
+        uint64_t size = 0;
+    };
     struct FindState {
-        std::string dir;
-        std::string pattern;
-        std::vector<std::string> entries;
+        std::vector<FindEntry> entries;
         size_t pos = 0;
     };
     struct WinMsg {
         uint32_t hwnd = 0, msg = 0, wparam = 0, lparam = 0, time = 0;
         int32_t pt_x = 0, pt_y = 0;
+        uint32_t ch = 0;
     };
+    void push_msg(const WinMsg& m);
     struct WinClass {
         std::string name;
         uint32_t style = 0;
@@ -234,10 +244,35 @@ public:
     void handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs);
     void render_active_dialog();
     void present_gdi_bitmap(const GdiBitmap& src, int32_t dx, int32_t dy, int32_t w, int32_t h, int32_t sx, int32_t sy);
+    void present_gdi_bitmap_stretch(const GdiBitmap& src, int32_t dx, int32_t dy, int32_t dw, int32_t dh,
+                                    int32_t sx, int32_t sy, int32_t sw, int32_t sh);
 
     uint32_t find_pe_resource(uint32_t hmod, uint32_t type_id, const std::string& type_name,
                               uint32_t name_id, const std::string& res_name, uint32_t& out_size) const;
-    uint32_t register_native_stub(const char* dll, const char* name, const uint8_t* code, size_t len);
+    uint32_t register_native_stub(const char* dll, const char* name, const uint8_t* code, size_t len, uint16_t ordinal = 0);
+
+    // Sandboxed drive-relative filesystem helpers (win_pe.cc)
+    struct ResolvedPath {
+        int root_fd = -1;
+        char drive = 'C';
+        std::string root_path;
+        std::vector<std::string> comps;
+        bool read_only = false;
+        bool valid = false;
+    };
+    ResolvedPath resolve_win_path(const std::string& win_path) const;
+    int  open_dir_nofollow(const ResolvedPath& rp, size_t count, std::string* resolved_path = nullptr) const;
+    int  win_open(const std::string& win_path, int flags, uint32_t mode, bool write_intent, bool* out_ro = nullptr) const;
+    bool win_stat(const std::string& win_path, struct stat& st, bool* out_ro = nullptr) const;
+    bool win_unlink(const std::string& win_path, bool* out_ro = nullptr) const;
+    bool win_mkdir(const std::string& win_path, uint32_t* out_err = nullptr) const;
+    bool win_rmdir(const std::string& win_path, bool* out_ro = nullptr) const;
+    bool win_rename(const std::string& src_win, const std::string& dst_win, bool* out_ro = nullptr) const;
+    bool win_find_entries(const std::string& dir_win, const std::string& pattern, FindState& out) const;
+    uint32_t load_pe_module_fd(int fd, const std::string& host_path, const std::string& mod_name, bool is_exe,
+                               std::vector<uint32_t>* init_dlls = nullptr);
+    bool resolve_reg_key(uint32_t hkey, std::string& out_base) const;
+    int  get_socket_fd(uint32_t h);
 
     // Shared helpers
     static std::string to_lower(const std::string& s);
@@ -317,6 +352,20 @@ private:
         uint32_t type = 1; // REG_SZ=1, REG_BINARY=3, REG_DWORD=4
         std::vector<uint8_t> data;
     };
+    struct MappedView {
+        uint32_t va = 0;
+        uint32_t size = 0;
+        uint32_t file_handle = 0;
+        uint64_t offset = 0;
+        bool writable = false;
+    };
+    struct WinTimer {
+        uint32_t hwnd = 0;
+        uint32_t id = 0;
+        uint32_t interval_ms = 0;
+        uint32_t next_fire_ms = 0;
+        uint32_t timer_proc = 0;
+    };
 
     uint32_t emit_thunk_stub(uint32_t id, uint8_t arg_count, bool is_cdecl);
     uint32_t api_unimplemented(Machine&, abi::x86::VmRegs&);
@@ -325,6 +374,7 @@ private:
     // --- Built-in DLL handlers ---
     // kernel32
     uint32_t k32_exit_process(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_terminate_process(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_last_error(Machine&, abi::x86::VmRegs&);
     uint32_t k32_set_last_error(Machine&, abi::x86::VmRegs&);
     uint32_t k32_virtual_alloc(Machine&, abi::x86::VmRegs&);
@@ -501,6 +551,10 @@ private:
     uint32_t ws_htons(Machine&, abi::x86::VmRegs&);
     uint32_t ws_htonl(Machine&, abi::x86::VmRegs&);
     uint32_t ws_inet_addr(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_select(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_ioctlsocket(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_setsockopt(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_getsockopt(Machine&, abi::x86::VmRegs&);
 
     // DirectDraw / DirectSound COM (win_dx.cc)
     uint32_t dx_ddraw_create(Machine&, abi::x86::VmRegs&);
@@ -510,12 +564,14 @@ private:
     uint32_t dx_dd_create_clipper(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dd_create_palette(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dd_create_surface(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dd_enum_display_modes(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dd_get_caps(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dd_get_display_mode(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dd_restore_display_mode(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dd_set_coop_level(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dd_set_display_mode(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dd_wait_vblank(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dd2_get_avail_vid_mem(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dds_addref(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dds_release(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dds_blt(Machine&, abi::x86::VmRegs&);
@@ -526,6 +582,8 @@ private:
     uint32_t dx_dds_get_dc(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dds_release_dc(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dds_get_desc(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dds_get_palette(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dds_get_pixel_format(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dds_is_lost(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dds_lock(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dds_unlock(Machine&, abi::x86::VmRegs&);
@@ -542,8 +600,10 @@ private:
     uint32_t dx_dsound_create(Machine&, abi::x86::VmRegs&);
     uint32_t dx_ds_release(Machine&, abi::x86::VmRegs&);
     uint32_t dx_ds_create_buf(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_ds_dup_buf(Machine&, abi::x86::VmRegs&);
     uint32_t dx_ds_get_caps(Machine&, abi::x86::VmRegs&);
     uint32_t dx_ds_set_coop(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dsb_addref(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dsb_release(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dsb_get_caps(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dsb_get_pos(Machine&, abi::x86::VmRegs&);
@@ -656,6 +716,7 @@ private:
     uint32_t u32_client_screen(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_sys_color(Machine&, abi::x86::VmRegs&);
     uint32_t u32_set_timer(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_kill_timer(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_focus(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_create_palette(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_create_rect_rgn(Machine&, abi::x86::VmRegs&);
@@ -664,6 +725,7 @@ private:
     uint32_t gdi_get_object_a(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_create_font(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_create_compat_bitmap(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_create_di_bitmap(Machine&, abi::x86::VmRegs&);
 
     Vm& _vm;
     Console& _console;
@@ -677,8 +739,12 @@ private:
     std::string _exe_dir;
     std::string _exe_path;
     std::string _cwd;
+    std::string _win_cwd = "C:\\";
+    char _cur_drive = 'C';
+    int _exe_dir_fd = -1;
     struct DriveMap {
         std::string host_dir;
+        int dir_fd = -1;
         bool cdrom = false;
     };
     DriveMap _drives[26]{};
@@ -688,6 +754,7 @@ private:
     uint32_t _main_hmodule = 0;
     uint32_t _temp_seq = 1;
     std::unordered_map<uint32_t, std::unordered_map<std::string, uint32_t>> _wnd_props;
+    size_t _wnd_props_count = 0;
 
     // Thunk & COM vtable bump allocators
     enum class TrapMode : uint8_t { kInt80 = 0, kVmcall, kVmmcall };
@@ -723,6 +790,8 @@ private:
     uint32_t _next_vm_va = kHeapRegionVa;
     std::vector<VmBlock> _vm_blocks;
     std::vector<HeapBlock> _heap_blocks;
+    size_t _heap_cursor = 0;
+    std::vector<MappedView> _mapped_views;
 
     // Modules, TLS, handles, registry
     std::vector<Module> _modules;
@@ -739,9 +808,14 @@ private:
     std::unique_ptr<SoundOut> _sound;
     bool _sound_started = false;
     uint64_t _last_audio_ns = 0;
+    uint64_t _last_pump_us = 0;
     Picture _pic{};
     std::unordered_map<std::string, WinClass> _classes;
     std::vector<WinMsg> _msg_queue;
+    std::vector<WinTimer> _timers;
+    uint32_t _next_timer_id = 1;
+    uint32_t _last_key_vk = 0;
+    uint32_t _last_key_ch = 0;
     uint32_t _main_hwnd = 0;
     int32_t _cursor_x = 320, _cursor_y = 240;
     uint8_t _key_state[256]{};
@@ -749,8 +823,9 @@ private:
     uint32_t _quit_code = 0;
 
     // DirectDraw & DirectSound COM vtable VAs
-    uint32_t _vt_ddraw = 0, _vt_ddsurface = 0, _vt_ddpalette = 0, _vt_ddclipper = 0;
+    uint32_t _vt_ddraw = 0, _vt_ddraw2 = 0, _vt_ddsurface = 0, _vt_ddpalette = 0, _vt_ddclipper = 0;
     uint32_t _vt_dsound = 0, _vt_dsbuffer = 0;
+    uint32_t _dd_enum_va = 0;
     uint32_t _vt_shfolder = 0, _vt_shmalloc = 0, _vt_shenum = 0, _vt_shlink = 0, _vt_shpersist = 0;
     uint32_t _sh_folder_obj = 0, _sh_malloc_obj = 0, _sh_enum_obj = 0, _sh_link_obj = 0, _sh_persist_obj = 0;
     uint32_t _dd_width = 640, _dd_height = 480, _dd_bpp = 8;

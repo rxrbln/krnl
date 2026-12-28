@@ -77,11 +77,12 @@ void Dos::long_names() {
         return set_flag(kEflagsCf, false);
     case 0x60: {
         std::string path;
+        uint8_t drv = _cur_drive;
         _long = true;
-        const bool ok = canonical(text(linear(_g->ds.selector, _g->rsi)), path);
+        const bool ok = canonical(text(linear(_g->ds.selector, _g->rsi)), path, &drv);
         _long = false;
         if (!ok) return fail(kNoPath);
-        path = "C:" + path;
+        path = std::string(1, static_cast<char>('A' + drv)) + ":" + path;
         if (!_vm.copy_to(linear(_g->es.selector, _g->rdi), path.c_str(), path.size() + 1u)) return fail(kDenied);
         return set_flag(kEflagsCf, false);
     }
@@ -129,8 +130,10 @@ uint16_t Dos::long_find(bool first) {
         const std::string name = text(linear(_g->ds.selector, _g->rdx));
         const size_t cut = name.find_last_of("\\/:");
         std::string directory;
+        uint8_t drv = _cur_drive;
         _long = true;
-        const bool ok = canonical(cut == std::string::npos ? "" : name.substr(0, cut + 1), directory) && list(directory);
+        bool ok = canonical(cut == std::string::npos ? "" : name.substr(0, cut + 1), directory, &drv);
+        if (ok) ok = list(std::string(1, static_cast<char>('A' + drv)) + ":" + directory);
         _long = false;
         _listed = ~size_t{0};
         if (!ok) return kNoPath;

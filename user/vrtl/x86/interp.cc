@@ -314,7 +314,11 @@ bool Interpreter::port(const Insn& in, uint16_t port, bool input) {
         if (_jit.has_code_bytes(Vga::kWindow, Vbe::kBank)) _jit.invalidate_code();
         return true;
     }
-    if (_machine.port_io(port, input, in.size, v)) flush();
+    if (_machine.port_io(port, input, in.size, v)) {
+        flush_tlb();
+        if (_jit.has_code_bytes(Vga::kWindow, 0x50000u)) _jit.invalidate_code();
+        _region_changed = true;
+    }
     if (input) set_reg(kAx, in.size, true, v);
     _device = Vga::has(port) || (_machine.has_sound() && (Sb16::has(port) || Gus::has(port) || Dma::has(port)));
     if (((_g.rflags & kEflagsIf) && _machine.pic_pending()) || _machine.take_poll_break()) _last = true;
@@ -469,7 +473,11 @@ bool Interpreter::string_io(const Insn& in) {
             else v = static_cast<uint32_t>(load(address, n));
         }
         if (_ok) {
-            if (_machine.port_io(port, input, n, v)) flush();
+            if (_machine.port_io(port, input, n, v)) {
+                flush_tlb();
+                if (_jit.has_code_bytes(Vga::kWindow, 0x50000u)) _jit.invalidate_code();
+                _region_changed = true;
+            }
             if (input) store(address, n, v);
         }
         if (!_ok) return _ok = round != 0;
@@ -901,17 +909,19 @@ bool Interpreter::step_0f(const Insn& in) {
                 };
                 if (cr == 3) {
                     _tlb_cr3 = _g.cr3;
-                    const bool pge64 = (_g.cr4 & kCr4Pge) != 0 && ((_g.efer & kEferLma) != 0 || _mode == 8);
-                    flush_tlb(pge64);
-                    if (pge64) _jit.switch_cr3();
-                    else recheck_code_vas();
+                    const bool pge = (_g.cr4 & kCr4Pge) != 0;
+                    flush_tlb(pge);
+                    _jit.switch_cr3();
                 } else if (cr != 2) {
                     _tlb_cr0 = _g.cr0, _tlb_cr3 = _g.cr3, _tlb_cr4 = _g.cr4;
                     const bool mode_change = cr == 0 ? ((old_cr0 ^ _g.cr0) & (kCr0Pe | kCr0Pg)) != 0 : ((old_cr4 ^ _g.cr4) & (kCr4Pse | kCr4Pae)) != 0;
                     if (mode_change) flush();
                     else {
                         flush_tlb();
-                        if (cr == 4 && ((old_cr4 ^ _g.cr4) & kCr4Pge)) recheck_code_vas();
+                        if (cr == 4 && ((old_cr4 ^ _g.cr4) & kCr4Pge)) {
+                            recheck_code_vas();
+                            if (!(_g.cr4 & kCr4Pge)) _jit.invalidate_verified();
+                        }
                     }
                     set_shape();
                 }
@@ -967,8 +977,13 @@ bool Interpreter::step_0f(const Insn& in) {
             const uint64_t dst = get(o, n, in.rex), src = reg(in.reg, n, in.rex);
             if (!_ok) return false;
             const uint64_t sum = alu.add(dst, src);
-            put(o, n, in.rex, sum);
-            set_reg(in.reg, n, in.rex, dst);
+            if (o.memory) {
+                put(o, n, in.rex, sum);
+                if (_ok) set_reg(in.reg, n, in.rex, dst);
+            } else {
+                set_reg(in.reg, n, in.rex, dst);
+                put(o, n, in.rex, sum);
+            }
             break;
         }
         case 0xC7: { // CMPXCHG8B / CMPXCHG16B
@@ -1188,12 +1203,18 @@ bool Interpreter::step(const Insn& in) {
         for (uint32_t i = 0; i < 8; ++i) push(n, i == kSp ? sp : gpr(i));
         break;
     }
-    case 0x61:
-        for (uint32_t i = 8; i-- > 0;) {
-            const uint64_t v = pop(n);
-            if (i != kSp) set_reg(i, n, true, v);
+    case 0x61: {
+        const uint64_t sp0 = _g.rsp & low(_stack);
+        uint64_t vals[8]{};
+        for (uint32_t i = 0; i < 8; ++i) {
+            vals[7u - i] = load(linear(kSs, (sp0 + i * n) & low(_stack), n, false), n);
+            if (!_ok) return false;
         }
+        for (uint32_t i = 0; i < 8; ++i)
+            if (i != kSp) set_reg(i, n, true, vals[i]);
+        set_reg(kSp, _stack, true, sp0 + 8u * n);
         break;
+    }
     case 0x63: {
         if (_mode != 8) return false;
         const uint32_t from = n == 2 ? 2u : 4u;
@@ -1577,12 +1598,13 @@ void Interpreter::set_shape() {
     _shape.flat = 0;
     if (_machine.firmware() && _machine.firmware()->linux_user()) {
         uint8_t* const base = _machine.firmware()->user_host_base();
+        const uint64_t arena_size = _machine.firmware()->user_arena_size();
         _state.direct_ram = base;
-        _state.arena_size = static_cast<uintptr_t>(_machine.firmware()->user_arena_size());
+        _state.arena_size = static_cast<uintptr_t>(arena_size);
         _state.direct_end = 0;
         _state.high_end = 0;
         _state.code_map = nullptr;
-        _state.page_map = nullptr;
+        _state.page_map = base && arena_size ? _jit.page_map(arena_size) : nullptr;
         _state.vga_direct = nullptr;
         if (_mode == 8) {
             JitShape shape{8, 8, 0x0Fu, static_cast<uint8_t>(8u | 16u | (base ? 32u : 0u))};

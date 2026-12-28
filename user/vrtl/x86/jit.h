@@ -88,16 +88,18 @@ uint64_t branch_target(const Insn& in, uint64_t rip);
 struct CodeArena {
     static constexpr size_t kChunk = 65536, kMaxBytes = 64u << 20;
     struct Chunk {
-        uint8_t* base = nullptr;
+        uint8_t* rw = nullptr;
+        uint8_t* rx = nullptr; // == rw when single-mapped (per-page mprotect W^X fallback)
         size_t size = 0, used = 0;
-        bool executable = false;
+        size_t sealed_end = 0; // page-aligned end of RX pages when rx == rw
+        size_t dirty_lo = 0, dirty_hi = 0; // pending RW page range to seal when rx == rw
     };
     std::vector<Chunk> chunks{};
     size_t total_bytes = 0;
     bool unavailable = false;
 
     ~CodeArena();
-    uint8_t* alloc(size_t bytes, size_t align, Chunk*& out_chunk);
+    uint8_t* alloc(size_t bytes, size_t align, Chunk*& out_chunk, uint8_t*& out_rx);
     bool seal(Chunk& chunk);
     bool full() const { return total_bytes >= kMaxBytes; }
     void reset();
@@ -311,11 +313,18 @@ private:
         uint32_t limit, id;
         JitShape shape;
     };
+    static constexpr uint32_t kDispatchCtxCap = 512u;
+    static constexpr uint32_t kMaxDispatchCtxs = sizeof(uintptr_t) < 8 ? 62u : 256u;
+    static constexpr uint32_t kDispatchUnpacked = 0xFFFFFFFFu, kDispatchEmpty = 0xFFFFFFFEu;
     JitState::Dispatch _dispatch[JitState::kDispatchSize]{};
     std::vector<DispatchCtx> _dispatch_ctxs{};
     DispatchCtx _last_dispatch_ctx{};
+    DispatchCtx _dispatch_unpacked_ctx{};
+    JitShape _dispatch_mode64_shape{};
     uintptr_t _last_dispatch_tag = 0;
+    uint32_t _dispatch_ctx_count = 0;
     bool _has_last_dispatch = false;
+    bool _dispatch_unpacked = false;
     uint32_t _next_dispatch_id = 1;
     bool _dispatch_64 = false;
     static constexpr size_t kMaxDispatched = JitState::kDispatchSize / 8u;

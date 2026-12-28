@@ -199,7 +199,10 @@ bool decode(const uint8_t* p, size_t n, uint8_t mode, Insn& in) {
         constexpr uint8_t kSp = 4, kBp = 5;
         if (!segment && (in.base == kSp || in.base == kBp)) in.seg = kSs;
         if ((in.op == 0xF6 || in.op == 0xF7) && (m >> 3 & 7u) < 2) immediate = in.size == 8 ? 4 : in.size;
-        if (in.op == 0xFF && (m >> 3 & 7u) >= 2 && code64 && !other_size) in.size = 8;
+        if (in.op == 0xFF && code64 && !other_size) {
+            const uint32_t sub = m >> 3 & 7u;
+            if (sub == 2 || sub == 4 || sub == 6) in.size = 8;
+        }
     } else {
         in.rm = static_cast<uint8_t>((in.op & 7u) | (rex & 1u) << 3); // of the opcodes with a register
         if ((in.op & ~3u) == 0xA0) in.disp = b.number(in.address), in.disp_bytes = in.address;

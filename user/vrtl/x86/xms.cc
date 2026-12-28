@@ -32,10 +32,11 @@ bool Xms::multiplex(abi::x86::VmRegs& g) {
 }
 
 void Xms::call(abi::x86::VmRegs& g) {
+    const uint8_t fn = static_cast<uint8_t>(g.rax >> 8);
     bool status = true; // AX tells whether it went well
     const uint8_t error = carry_out(g, status);
     if (status) set16(g.rax, error == kOk);
-    if (error != kOk || !status) g.rbx = (g.rbx & ~0xFFull) | error;
+    if (error != kOk || (!status && fn != 0x00u)) g.rbx = (g.rbx & ~0xFFull) | error;
 }
 
 uint32_t Xms::free_handles() const {

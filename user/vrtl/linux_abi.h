@@ -45,6 +45,7 @@ public:
         _dirty_exec.clear();
         return true;
     }
+    const std::vector<std::pair<uint64_t, uint64_t>>& exec_maps() const { return _exec_maps; }
 
     // Syscall dispatchers for each Linux ABI:
     // - generic: asm-generic 64-bit table (AArch64 + RISC-V 64)
@@ -67,13 +68,47 @@ private:
         std::string interp{};
     };
 
+    struct ResolvedSysroot {
+        int parent_fd = -1;
+        bool parent_owned = false;
+        std::string leaf{};
+        std::string virt_path{};
+        std::string host_path{};
+        bool trailing_slash = false;
+        ResolvedSysroot() = default;
+        ~ResolvedSysroot();
+        ResolvedSysroot(const ResolvedSysroot&) = delete;
+        ResolvedSysroot& operator=(const ResolvedSysroot&) = delete;
+    };
+
     uint8_t* guest_slice(uint64_t va, uint64_t len) const;
     bool copy_guest_cstr(uint64_t va, std::string& out, size_t max_len = 4096) const;
-    bool resolve_path(const char* guest_path, std::string& out) const;
-    bool resolve_guest_path(uint64_t va, std::string& out) const;
+    bool resolve_sysroot(int32_t dfd, const char* raw_path, bool follow_last, ResolvedSysroot& out, int& err_out) const;
+    int64_t resolve_unconfined_at(int32_t dfd, const char* raw_path, std::string& host_out) const;
+    bool translate_sockaddr(bool is_connect, const uint8_t* src, uint32_t addrlen, void* dst_storage, uint32_t& out_len, int& err_out) const;
+    void untranslate_sockaddr(void* storage, uint32_t& len) const;
+    bool load_elf_fd(int fd, uint64_t base_hint, LoadedElf& out);
     bool load_elf(const char* path, uint64_t base_hint, LoadedElf& out);
     int to_host_fd(int gfd) const;
     int alloc_guest_fd(int hfd, int min_fd = 0);
+    int64_t sys_umask(uint32_t mask);
+    int64_t sys_openat(int32_t dfd, uint64_t path_va, uint32_t flags, uint32_t mode, bool alt_bits);
+    int64_t sys_mkdirat(int32_t dfd, uint64_t path_va, uint32_t mode);
+    int64_t sys_unlinkat(int32_t dfd, uint64_t path_va, uint32_t flags);
+    int64_t sys_faccessat(int32_t dfd, uint64_t path_va, int mode, uint32_t flags);
+    int64_t sys_fchmodat(int32_t dfd, uint64_t path_va, uint32_t mode, uint32_t flags);
+    int64_t sys_renameat2(int32_t olddfd, uint64_t oldpath_va, int32_t newdfd, uint64_t newpath_va, uint32_t flags);
+    int64_t sys_linkat(int32_t olddfd, uint64_t oldpath_va, int32_t newdfd, uint64_t newpath_va, uint32_t flags);
+    int64_t sys_symlinkat(uint64_t target_va, int32_t newdfd, uint64_t linkpath_va);
+    int64_t sys_utimensat(int32_t dfd, uint64_t path_va, uint64_t times_va, uint32_t flags, bool time64);
+    int64_t sys_statfs(uint64_t path_va, uint64_t buf_va, int mode);
+    int64_t sys_fstatfs(int gfd, uint64_t buf_va, int mode);
+    int64_t sys_sysinfo(uint64_t buf_va, bool mode64);
+    int64_t sys_socketpair(int domain, int type, int proto, uint64_t sv_va);
+    int64_t stat_at(int32_t dfd, uint64_t path_va, uint32_t flags, void* st_out) const;
+    int64_t eventfd_read(size_t idx, int hfd, uint64_t& val_out);
+    int64_t eventfd_write(size_t idx, uint64_t val);
+    void claim_free_map_overlap(uint64_t start, uint64_t end);
     int64_t sys_close(int gfd);
     int64_t sys_dup(int gfd, int min_fd = 0, bool cloexec = false);
     int64_t sys_dup2(int old_gfd, int new_gfd, bool cloexec, bool is_dup3);
@@ -116,6 +151,8 @@ private:
 
     LinuxArch _arch = LinuxArch::kNone;
     std::string _sysroot{};
+    int _sysroot_fd = -1;
+    uint32_t _umask = 0022u;
     std::string _guest_cwd{"/"};
     std::string _exe_path{};
     bool _mode64 = false;
@@ -138,13 +175,27 @@ private:
         bool used = false;
         std::unordered_map<int, EpollEntry> entries{};
     };
+    struct EventFdInst {
+        bool used = false;
+        int write_hfd = -1;
+        uint64_t counter = 0;
+        bool semaphore = false;
+        bool nonblock = false;
+        uint32_t refs = 0;
+    };
     struct DirState {
         std::string host_path{};
+        std::string guest_path{};
         void* dir = nullptr; // DIR*
         uint64_t offset = 0;
+        bool has_pending = false;
+        uint8_t pending_type = 0;
+        std::string pending_name{};
     };
     std::vector<int> _fds{};
     std::vector<EpollInst> _epolls{};
+    std::vector<EventFdInst> _eventfds{};
+    std::unordered_map<int, size_t> _eventfd_map{};
     std::unordered_map<int, DirState> _dirs{};
     std::vector<std::pair<uint64_t, uint64_t>> _free_maps{};
     std::vector<std::pair<uint64_t, uint64_t>> _exec_maps{};

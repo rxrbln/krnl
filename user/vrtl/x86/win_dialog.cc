@@ -397,6 +397,7 @@ void Win::handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs) {
 
     render_active_dialog();
     pump_window_events();
+    pump_timers();
     mix_dsound_audio();
     if (_quit_posted) {
         dlg.ended = true;
@@ -452,6 +453,22 @@ void Win::handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs) {
                 const uint32_t args[4] = {dlg.hdlg, kWmCommand, cmd_id, cmd_hwnd};
                 if (dlg.dlg_proc) invoke_callback(regs, dlg.dlg_proc, args, 4u);
                 return;
+            } else if (m.msg == kWmKeyDown && dlg.focus_idx >= 0) {
+                uint32_t ch = m.ch;
+                if (!ch) {
+                    if (m.wparam == 0x20u || (m.wparam >= '0' && m.wparam <= '9')) ch = m.wparam;
+                    else if (m.wparam >= 'A' && m.wparam <= 'Z') {
+                        ch = (_key_state[0x10] & 0x80u) ? m.wparam : (m.wparam - 'A' + 'a');
+                    }
+                }
+                if (ch >= 0x20u && ch < 0x7Fu) {
+                    DlgCtrl& c = dlg.ctrls[static_cast<size_t>(dlg.focus_idx)];
+                    if (c.atom == 0x0081u && c.text.size() < c.max_chars) {
+                        c.text.push_back(static_cast<char>(ch));
+                        if (HandleObj* ho = get_handle(c.hwnd, HandleKind::kWindow); ho && ho->wnd) ho->wnd->title = c.text;
+                        dlg.dirty = true;
+                    }
+                }
             }
         } else if (m.msg == kWmChar && dlg.focus_idx >= 0) {
             DlgCtrl& c = dlg.ctrls[static_cast<size_t>(dlg.focus_idx)];

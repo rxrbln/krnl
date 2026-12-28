@@ -81,6 +81,9 @@ void Bios::install(Machine& machine) {
     memcpy(_vm.at(linear(kRom, kRomFont8), kFont8), g_font8, kFont8);
     const uint16_t upper[2] = {kRomFont8 + kFont8 / 2u, kRom};
     _vm.put(0x1F * 4u, upper);
+    constexpr uint16_t kSysConfig = 0xE6F5;
+    static constexpr uint8_t kSysConfigTable[10] = {0x08, 0x00, 0xFC, 0x01, 0x00, 0x70, 0x00, 0x00, 0x00, 0x00};
+    _vm.put(linear(kRom, kSysConfig), kSysConfigTable);
     _vm.put(linear(kRom, 0xFE00), "BIOS (C) 1992 VRTL Virtual PC."); // classic ROM copyright string (expected by BIOS scanners e.g. SPEEDSYS)
     _vm.put(linear(kRom, 0xFFF5), "01/01/92"); // its zero falls onto the byte before the model
     _vm.put(linear(kRom, 0xFFFE), static_cast<uint8_t>(0xFC)); // AT
@@ -106,7 +109,8 @@ void Bios::set_flag(uint64_t flag, bool on) {
 }
 
 void Bios::service(Machine& machine, abi::x86::VmRegs& regs) {
-    if (regs.cs.selector != kRom) return;
+    const bool in_rom = (regs.cr0 & kCr0Pe) ? (regs.cs.base == (static_cast<uint64_t>(kRom) << 4)) : (regs.cs.selector == kRom);
+    if (!in_rom) return;
     _machine = &machine, _g = &regs;
     const uint32_t at = static_cast<uint16_t>(regs.rip);
     auto dirty = [&] {
@@ -222,10 +226,46 @@ void Bios::system() {
     }
     case 0x87: return move_block();
     case 0x88: return set16(_g->rax, static_cast<uint32_t>(above < 0xFC00u ? above : 0xFC00u)), set_flag(kEflagsCf, false);
+    case 0xC0: { // Return System Configuration Parameters
+        constexpr uint16_t kSysConfig = 0xE6F5;
+        set_seg(_g->es, kRom);
+        set16(_g->rbx, kSysConfig);
+        set_high(_g->rax, 0);
+        return set_flag(kEflagsCf, false);
+    }
     case 0xE8:
         if (al() == 0x01) {
             const uint32_t low = static_cast<uint32_t>(above < 0x3C00u ? above : 0x3C00u), high = static_cast<uint32_t>((above - low) >> 6); // up to 16 MiB in KiB, the rest in 64 KiB
             set16(_g->rax, low), set16(_g->rcx, low), set16(_g->rbx, high), set16(_g->rdx, high);
+            return set_flag(kEflagsCf, false);
+        }
+        if (al() == 0x20) { // Query System Address Map (E820h)
+            constexpr uint32_t kSmap = 0x534D4150u;
+            struct [[gnu::packed]] E820Entry {
+                uint64_t base;
+                uint64_t length;
+                uint32_t type;
+            };
+            static_assert(sizeof(E820Entry) == 20);
+            if (static_cast<uint32_t>(_g->rdx) != kSmap || static_cast<uint32_t>(_g->rcx) < sizeof(E820Entry)) {
+                set_high(_g->rax, 0x86);
+                return set_flag(kEflagsCf, true);
+            }
+            E820Entry entries[3] = {
+                {0x00000000ull, 0x000A0000ull, 1u}, // 640 KiB conventional RAM
+                {0x000F0000ull, 0x00010000ull, 2u}, // 64 KiB BIOS ROM
+                {0x00100000ull, _vm.ram_size() > 0x100000ull ? _vm.ram_size() - 0x100000ull : 0ull, 1u},
+            };
+            const uint32_t count = _vm.ram_size() > 0x100000ull ? 3u : 2u;
+            const uint32_t idx = static_cast<uint32_t>(_g->rbx);
+            const uint32_t dst = linear(_g->es.selector, _g->rdi);
+            if (idx >= count || !_vm.put(dst, entries[idx])) {
+                set_high(_g->rax, 0x86);
+                return set_flag(kEflagsCf, true);
+            }
+            _g->rax = kSmap;
+            _g->rbx = idx + 1u < count ? idx + 1u : 0u;
+            _g->rcx = sizeof(E820Entry);
             return set_flag(kEflagsCf, false);
         }
         [[fallthrough]];

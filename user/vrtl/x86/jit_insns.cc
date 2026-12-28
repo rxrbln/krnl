@@ -753,8 +753,13 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
         const Value dst = get(p, bytes, in.rex), src = reg(in.reg, bytes, in.rex);
         Flags flags{};
         const Value sum = arithmetic(0, dst, src, bytes, flags);
-        put(p, bytes, sum, in.rex);
-        set_reg(in.reg, bytes, dst, in.rex);
+        if (p.memory) {
+            put(p, bytes, sum, in.rex);
+            set_reg(in.reg, bytes, dst, in.rex);
+        } else {
+            set_reg(in.reg, bytes, dst, in.rex);
+            put(p, bytes, sum, in.rex);
+        }
         if (live_flags) set_flags(flags);
         return true;
     }

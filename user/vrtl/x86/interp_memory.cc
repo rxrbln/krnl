@@ -83,13 +83,13 @@ uint8_t* Interpreter::user_ptr(uint64_t va, uint32_t bytes) const {
 
 const Interpreter::Page* Interpreter::page(uint64_t va, bool write) {
     if (_machine.firmware() && _machine.firmware()->linux_user()) {
-        va &= ~(kPageBytes - 1u);
-        uint8_t* const p = user_ptr(va, kPageBytes);
+        const uint64_t eff = (_mode == 8 ? va : static_cast<uint32_t>(va)) & ~(kPageBytes - 1u);
+        uint8_t* const p = user_ptr(eff, kPageBytes);
         if (!p) {
             _ok = false;
             return nullptr;
         }
-        _user_page = Page{va, va, p, _global_gen, true, true, nullptr};
+        _user_page = Page{eff, eff, p, _global_gen, true, true, nullptr};
         return &_user_page;
     }
     const uint64_t exact_va = va;
@@ -104,6 +104,7 @@ const Interpreter::Page* Interpreter::page(uint64_t va, bool write) {
                 JitState::Line& l = _state.tlb[ring][idx];
                 if (write ? l.store != tag : l.load != tag) {
                     if (l.load == JitState::kNoPage) _state.note_dirty(ring, idx);
+                    if (!p.global) _state.note_non_global(ring, idx);
                     l.load = tag;
                     l.store = p.write && !_jit.code_page(p.gpa) ? tag : JitState::kNoPage;
                     l.host = reinterpret_cast<uintptr_t>(p.host) - tag;
@@ -137,6 +138,7 @@ const Interpreter::Page* Interpreter::page(uint64_t va, bool write) {
             const uint32_t tag = static_cast<uint32_t>(va);
             JitState::Line& l = _state.tlb[ring][idx];
             if (l.load == JitState::kNoPage) _state.note_dirty(ring, idx);
+            if (!is_global) _state.note_non_global(ring, idx);
             l.load = tag;
             l.store = is_write && !_jit.code_page(gpa) ? tag : JitState::kNoPage;
             l.host = reinterpret_cast<uintptr_t>(p.host) - tag;
@@ -239,6 +241,16 @@ void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
             _ok = false;
             return;
         }
+        const uint64_t eff = _mode == 8 ? va : static_cast<uint32_t>(va);
+        if (_jit.code_page(eff) || (bytes > 1 && _jit.code_page(eff + bytes - 1u))) {
+            if (memcmp(p, &v, bytes) != 0) {
+                const bool hits = _jit.has_code_bytes(eff, bytes);
+                if (hits && _state.region && Jit::overlaps(*_state.region, p, bytes)) _region_changed = true;
+                memcpy(p, &v, bytes);
+                if (hits) _jit.invalidate_range(eff, bytes);
+                return;
+            }
+        }
         memcpy(p, &v, bytes);
         return;
     }
@@ -292,14 +304,43 @@ void Interpreter::update_cpl() {
 }
 
 void Interpreter::flush_tlb(bool keep_global) {
-    if (_pages[0].empty() || ++_tlb_gen == 0 || (!keep_global && ++_global_gen == 0)) {
+    const bool mode64 = (_g.efer & kEferLma) != 0 || _mode == 8;
+    if (_pages[0].empty() || !_state.tlb_ready || _state.tlb_is64 != mode64 || ++_tlb_gen == 0 || (!keep_global && ++_global_gen == 0)) {
         _tlb_gen = 1, _global_gen = 1;
         _pages[0].assign(kPages, Page{});
         _pages[1].assign(kPages, Page{});
         keep_global = false;
     }
-    if (keep_global) _state.flush_non_global();
-    else _state.flush((_g.efer & kEferLma) != 0 || _mode == 8);
+    if (keep_global) {
+        if (mode64) {
+            _state.flush_non_global();
+        } else {
+            for (uint32_t r = 0; r < 2; ++r) {
+                const uint32_t n = _state.ng_count[r];
+                _state.ng_count[r] = 0;
+                if (n <= 512u) {
+                    for (uint32_t k = 0; k < n; ++k) {
+                        const uint32_t slot = _state.ng_slots[r][k];
+                        const Page& p = _pages[r][slot];
+                        if (!p.global || p.gen != _global_gen) {
+                            JitState::Line& l = _state.tlb[r][slot];
+                            l.load = l.store = JitState::kNoPage;
+                        }
+                    }
+                } else {
+                    for (uint32_t slot = 0; slot < JitState::kLines; ++slot) {
+                        JitState::Line& l = _state.tlb[r][slot];
+                        if (l.load != JitState::kNoPage) {
+                            const Page& p = _pages[r][slot];
+                            if (!p.global || p.gen != _global_gen) l.load = l.store = JitState::kNoPage;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        _state.flush(mode64);
+    }
     _tlb_map_gen = _machine.vm().map_generation();
 }
 
@@ -330,6 +371,7 @@ void Interpreter::fill(uint64_t va) {
     const uint32_t tag = static_cast<uint32_t>(tag64);
     JitState::Line& l = _state.lines[idx];
     if (l.load == JitState::kNoPage) _state.note_dirty(_cpl, idx);
+    if (!p.global) _state.note_non_global(_cpl, idx);
     l.load = tag;
     l.store = p.write && !_jit.code_page(p.gpa) ? tag : JitState::kNoPage;
     l.host = reinterpret_cast<uintptr_t>(p.host) - tag;

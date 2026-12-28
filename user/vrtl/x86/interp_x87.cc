@@ -95,6 +95,33 @@ double round_cw(double v, uint16_t cw) {
     }
 }
 
+uint16_t to_i16(X87& f, double v) {
+    const double r = round_cw(v, f.cw);
+    if (!isfinite(r) || r < -32768.0 || r > 32767.0) {
+        f.raise(X87::kExcInvalid);
+        return 0x8000u;
+    }
+    return static_cast<uint16_t>(static_cast<int16_t>(r));
+}
+
+uint32_t to_i32(X87& f, double v) {
+    const double r = round_cw(v, f.cw);
+    if (!isfinite(r) || r < -2147483648.0 || r > 2147483647.0) {
+        f.raise(X87::kExcInvalid);
+        return 0x80000000u;
+    }
+    return static_cast<uint32_t>(static_cast<int32_t>(r));
+}
+
+uint64_t to_i64(X87& f, double v) {
+    const double r = round_cw(v, f.cw);
+    if (!isfinite(r) || r < -9223372036854775808.0 || r >= 9223372036854775808.0) {
+        f.raise(X87::kExcInvalid);
+        return 0x8000000000000000ull;
+    }
+    return static_cast<uint64_t>(static_cast<int64_t>(r));
+}
+
 void set_cc(X87& f, double a, double b) {
     f.sw &= static_cast<uint16_t>(~(kC0 | kC1 | kC2 | kC3));
     if (isnan(a) || isnan(b)) f.sw |= kC0 | kC2 | kC3;
@@ -234,12 +261,37 @@ bool Interpreter::step_x87(const Insn& in) {
             case 0x2E: _x87.push(0.0); break;
             case 0x30: _x87.reg(0) = exp2(_x87.reg(0)) - 1.0; break;
             case 0x31: { const double x = _x87.pop(); _x87.reg(0) *= log2(x); break; }
-            case 0x32: _x87.reg(0) = tan(_x87.reg(0)); _x87.push(1.0); break;
+            case 0x32: _x87.reg(0) = tan(_x87.reg(0)); _x87.push(1.0); _x87.sw &= static_cast<uint16_t>(~kC2); break;
             case 0x33: { const double x = _x87.pop(); _x87.reg(0) = atan2(_x87.reg(0), x); break; }
-            case 0x35: _x87.reg(0) = remainder(_x87.reg(0), _x87.reg(1)); break;
-            case 0x38: _x87.reg(0) = fmod(_x87.reg(0), _x87.reg(1)); break;
+            case 0x35: { // FPREM1
+                int q = 0;
+                const double a = _x87.reg(0), b = _x87.reg(1);
+                _x87.reg(0) = remquo(a, b, &q);
+                _x87.sw &= static_cast<uint16_t>(~(kC0 | kC1 | kC2 | kC3));
+                const uint32_t uq = q < 0 ? (0u - static_cast<uint32_t>(q)) : static_cast<uint32_t>(q);
+                if (uq & 1u) _x87.sw |= kC1;
+                if (uq & 2u) _x87.sw |= kC3;
+                if (uq & 4u) _x87.sw |= kC0;
+                break;
+            }
+            case 0x38: { // FPREM
+                const double a = _x87.reg(0), b = _x87.reg(1);
+                const double r = fmod(a, b);
+                _x87.reg(0) = r;
+                _x87.sw &= static_cast<uint16_t>(~(kC0 | kC1 | kC2 | kC3));
+                if (isfinite(a) && isfinite(b) && b != 0.0) {
+                    const double ab = fabs(b);
+                    const double r8 = ab < 1e300 ? fmod(fabs(a), ldexp(ab, 3)) : fabs(a);
+                    const double diff = r8 - fabs(r);
+                    const uint32_t uq = diff > 0.0 ? (static_cast<uint32_t>(trunc(diff / ab + 0.5)) & 7u) : 0u;
+                    if (uq & 1u) _x87.sw |= kC1;
+                    if (uq & 2u) _x87.sw |= kC3;
+                    if (uq & 4u) _x87.sw |= kC0;
+                }
+                break;
+            }
             case 0x3A: _x87.reg(0) = sqrt(_x87.reg(0)); break;
-            case 0x3B: { const double v = _x87.reg(0); _x87.reg(0) = sin(v); _x87.push(cos(v)); break; }
+            case 0x3B: { const double v = _x87.reg(0); _x87.reg(0) = sin(v); _x87.push(cos(v)); _x87.sw &= static_cast<uint16_t>(~kC2); break; }
             case 0x3C: _x87.reg(0) = round_cw(_x87.reg(0), _x87.cw); break;
             case 0x3D: {
                 const double s = _x87.reg(1);
@@ -251,8 +303,8 @@ bool Interpreter::step_x87(const Insn& in) {
                 }
                 break;
             }
-            case 0x3E: _x87.reg(0) = sin(_x87.reg(0)); break;
-            case 0x3F: _x87.reg(0) = cos(_x87.reg(0)); break;
+            case 0x3E: _x87.reg(0) = sin(_x87.reg(0)); _x87.sw &= static_cast<uint16_t>(~kC2); break;
+            case 0x3F: _x87.reg(0) = cos(_x87.reg(0)); _x87.sw &= static_cast<uint16_t>(~kC2); break;
             default: return false;
             }
         }
@@ -287,7 +339,7 @@ bool Interpreter::step_x87(const Insn& in) {
                 break;
             }
             case 2: case 3:
-                store(addr(4, true), 4, static_cast<uint32_t>(static_cast<int32_t>(round_cw(_x87.reg(0), _x87.cw))));
+                store(addr(4, true), 4, to_i32(_x87, _x87.reg(0)));
                 if (!_ok) return false;
                 if (reg == 3) _x87.pop();
                 break;
@@ -437,7 +489,7 @@ bool Interpreter::step_x87(const Insn& in) {
                 break;
             }
             case 2: case 3:
-                store(addr(2, true), 2, static_cast<uint16_t>(static_cast<int16_t>(round_cw(_x87.reg(0), _x87.cw))));
+                store(addr(2, true), 2, to_i16(_x87, _x87.reg(0)));
                 if (!_ok) return false;
                 if (reg == 3) _x87.pop();
                 break;
@@ -479,7 +531,7 @@ bool Interpreter::step_x87(const Insn& in) {
                 break;
             }
             case 7:
-                store(addr(8, true), 8, static_cast<uint64_t>(static_cast<int64_t>(round_cw(_x87.reg(0), _x87.cw))));
+                store(addr(8, true), 8, to_i64(_x87, _x87.reg(0)));
                 if (!_ok) return false;
                 _x87.pop();
                 break;

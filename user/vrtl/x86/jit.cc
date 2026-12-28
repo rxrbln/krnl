@@ -81,7 +81,11 @@ void Jit::clear_dispatch() {
     }
     clear_ics();
     _dispatched.clear();
-    _dispatch_ctxs.clear();
+    if (_dispatch_ctx_count && !_dispatch_ctxs.empty()) {
+        for (DispatchCtx& c : _dispatch_ctxs) c.id = kDispatchEmpty;
+    }
+    _dispatch_ctx_count = 0;
+    _dispatch_unpacked = false;
     _has_last_dispatch = false;
     _next_dispatch_id = 1;
     for (JitState::RasEntry& e : _i._state.ras) e = JitState::RasEntry{};
@@ -99,6 +103,13 @@ void Jit::unlink_rip(uint64_t rip) {
         for (auto* const slot : it->second) *slot = nullptr;
 }
 
+static uint32_t dispatch_ctx_hash(uint64_t base, uint32_t limit, const JitShape& shape) {
+    const uint32_t s = uint32_t{shape.mode} | (uint32_t{shape.stack} << 8) | (uint32_t{shape.flat} << 16) | (uint32_t{shape.direct} << 24);
+    uint64_t h = (base * 0x9E3779B97F4A7C15ull) ^ (uint64_t{limit} * 0x517CC1B727220A95ull) ^ (uint64_t{s} * 0x94D049BB133111EBull);
+    h ^= h >> 32;
+    return static_cast<uint32_t>(h);
+}
+
 uintptr_t Jit::dispatch_tag_for(uint64_t base, uint32_t limit, const JitShape& shape) {
     if (_has_last_dispatch && _last_dispatch_ctx.base == base && _last_dispatch_ctx.limit == limit && _last_dispatch_ctx.shape == shape) return _last_dispatch_tag;
     auto remember = [&](uintptr_t tag) {
@@ -113,38 +124,62 @@ uintptr_t Jit::dispatch_tag_for(uint64_t base, uint32_t limit, const JitShape& s
         _dispatch_64 = mode64;
     }
     if (mode64) {
-        if (_dispatch_ctxs.empty()) {
-            _dispatch_ctxs.push_back({0, 0, 0, shape});
-        } else if (!(_dispatch_ctxs[0].shape == shape)) {
+        if (_dispatch_ctx_count == 0) {
+            _dispatch_mode64_shape = shape;
+            _dispatch_ctx_count = 1;
+        } else if (!(_dispatch_mode64_shape == shape)) {
             clear_dispatch();
-            _dispatch_ctxs.push_back({0, 0, 0, shape});
+            _dispatch_mode64_shape = shape;
+            _dispatch_ctx_count = 1;
         }
         return remember(0);
     }
+    constexpr uint32_t kMask = kDispatchCtxCap - 1u;
     if constexpr (sizeof(uintptr_t) < 8) {
         // Pack up to 62 active contexts into top 6 bits of the 32-bit tag when all RIPs stay below 64 MiB
         // (covers 16-bit real mode segments and 32-bit DOS/DPMI guests without clearing dispatch on CS switches).
         const bool packable = !(_i._g.cr0 & hw::kCr0Pg) && (shape.mode == 2 || (shape.mode == 4 && _i._machine.vm().ram_size() <= (64ull << 20) && base == 0));
-        if (packable && (_dispatch_ctxs.empty() || _dispatch_ctxs[0].id != 0xFFFFFFFFu)) {
-            for (const DispatchCtx& c : _dispatch_ctxs)
+        if (packable) {
+            if (_dispatch_unpacked) clear_dispatch();
+            if (_dispatch_ctxs.empty()) _dispatch_ctxs.assign(kDispatchCtxCap, DispatchCtx{0, 0, kDispatchEmpty, {}});
+            uint32_t idx = dispatch_ctx_hash(base, limit, shape) & kMask;
+            for (;;) {
+                const DispatchCtx& c = _dispatch_ctxs[idx];
+                if (c.id == kDispatchEmpty) break;
                 if (c.base == base && c.limit == limit && c.shape == shape) return remember(static_cast<uintptr_t>(c.id) << 26);
-            if (_dispatch_ctxs.size() < 62u) {
-                const uint32_t id = static_cast<uint32_t>(_dispatch_ctxs.size());
-                _dispatch_ctxs.push_back({base, limit, id, shape});
-                return remember(static_cast<uintptr_t>(id) << 26);
+                idx = (idx + 1u) & kMask;
             }
+            if (_dispatch_ctx_count >= kMaxDispatchCtxs) {
+                clear_dispatch();
+                idx = dispatch_ctx_hash(base, limit, shape) & kMask;
+            }
+            const uint32_t id = _dispatch_ctx_count++;
+            _dispatch_ctxs[idx] = {base, limit, id, shape};
+            return remember(static_cast<uintptr_t>(id) << 26);
         }
-        if (_dispatch_ctxs.empty() || _dispatch_ctxs[0].id != 0xFFFFFFFFu || _dispatch_ctxs[0].base != base || _dispatch_ctxs[0].limit != limit || !(_dispatch_ctxs[0].shape == shape)) {
+        if (!_dispatch_unpacked || _dispatch_ctx_count == 0 || _dispatch_unpacked_ctx.base != base || _dispatch_unpacked_ctx.limit != limit || !(_dispatch_unpacked_ctx.shape == shape)) {
             clear_dispatch();
-            _dispatch_ctxs.push_back({base, limit, 0xFFFFFFFFu, shape});
+            _dispatch_unpacked = true;
+            _dispatch_unpacked_ctx = {base, limit, kDispatchUnpacked, shape};
+            _dispatch_ctx_count = 1;
         }
         return remember(0);
     } else {
-        for (const DispatchCtx& c : _dispatch_ctxs)
+        if (_dispatch_ctxs.empty()) _dispatch_ctxs.assign(kDispatchCtxCap, DispatchCtx{0, 0, kDispatchEmpty, {}});
+        uint32_t idx = dispatch_ctx_hash(base, limit, shape) & kMask;
+        for (;;) {
+            const DispatchCtx& c = _dispatch_ctxs[idx];
+            if (c.id == kDispatchEmpty) break;
             if (c.base == base && c.limit == limit && c.shape == shape) return remember(static_cast<uintptr_t>(c.id) << 32);
-        if (_next_dispatch_id == 0xFFFFFFFEu) clear_dispatch();
+            idx = (idx + 1u) & kMask;
+        }
+        if (_dispatch_ctx_count >= kMaxDispatchCtxs || _next_dispatch_id >= kDispatchEmpty) {
+            clear_dispatch();
+            idx = dispatch_ctx_hash(base, limit, shape) & kMask;
+        }
         const uint32_t id = _next_dispatch_id++;
-        _dispatch_ctxs.push_back({base, limit, id, shape});
+        ++_dispatch_ctx_count;
+        _dispatch_ctxs[idx] = {base, limit, id, shape};
         return remember(static_cast<uintptr_t>(id) << 32);
     }
 }
@@ -454,22 +489,24 @@ void Jit::mark_code_page(uint64_t gpa) {
 
 bool Jit::has_code_bytes(uint64_t gpa, uint32_t bytes) const {
     if (!bytes) return false;
-    if (!code_page(gpa) && !code_page(gpa + bytes - 1u)) return false;
+    if (bytes <= kPage && !code_page(gpa) && !code_page(gpa + bytes - 1u)) return false;
     for (uint32_t done = 0; done < bytes;) {
         const uint64_t cur = gpa + done;
         const uint32_t pg = static_cast<uint32_t>(cur >> JitState::kPageShift);
         const uint32_t off = static_cast<uint32_t>(cur & (kPage - 1u));
         const uint32_t chunk = std::min<uint32_t>(bytes - done, kPage - off);
-        if (const auto it = _page_bits.find(pg); it != _page_bits.end()) {
-            const auto& bits = it->second;
-            const uint32_t end = off + chunk - 1u, w0 = off >> 6, w1 = end >> 6;
-            const uint64_t m0 = ~uint64_t{0} << (off & 63u), m1 = ~uint64_t{0} >> (63u - (end & 63u));
-            if (w0 == w1) {
-                if (bits[w0] & (m0 & m1)) return true;
-            } else {
-                if ((bits[w0] & m0) || (bits[w1] & m1)) return true;
-                for (uint32_t w = w0 + 1u; w < w1; ++w)
-                    if (bits[w]) return true;
+        if (pg < _code_pages.size() && _code_pages[pg]) {
+            if (const auto it = _page_bits.find(pg); it != _page_bits.end()) {
+                const auto& bits = it->second;
+                const uint32_t end = off + chunk - 1u, w0 = off >> 6, w1 = end >> 6;
+                const uint64_t m0 = ~uint64_t{0} << (off & 63u), m1 = ~uint64_t{0} >> (63u - (end & 63u));
+                if (w0 == w1) {
+                    if (bits[w0] & (m0 & m1)) return true;
+                } else {
+                    if ((bits[w0] & m0) || (bits[w1] & m1)) return true;
+                    for (uint32_t w = w0 + 1u; w < w1; ++w)
+                        if (bits[w]) return true;
+                }
             }
         }
         done += chunk;
@@ -503,12 +540,13 @@ void Jit::invalidate_page(uint64_t gpa) {
         if (d.code == r->code) d = JitState::Dispatch{};
         unlink_rip(r->rip);
     }
+    if (!_ic_pool.empty()) clear_ics();
     _page_regions.erase(it);
 }
 
 void Jit::mark_code_range(Region& r, uint64_t gpa, uint32_t bytes) {
     if (!bytes) return;
-    mark_code_page(gpa >= 3u ? gpa - 3u : 0u);
+    mark_code_page(gpa);
     mark_code_page(gpa + bytes - 1u);
     if (!_code_map.empty()) {
         const uint64_t first = (gpa >= 3u ? gpa - 3u : 0u) >> kCodeGranuleShift;
@@ -564,9 +602,7 @@ void Jit::changed(Region& r) {
     const Key k{r.base + r.rip, r.gpa_page, r.base, r.shape};
     CacheEntry& e = _cache[cache_index(k)];
     if (e.region == &r) e.gen = 0, e.region = nullptr;
-    JitState::Dispatch& d = _dispatch[dispatch_index(r.rip)];
-    if (d.code == r.code) d = JitState::Dispatch{};
-    unlink_rip(r.rip);
+    evict_dispatch(r);
     std::vector<uint32_t> pages;
     for (const Region::Chunk& c : r.chunks)
         if (c.host) {
@@ -591,6 +627,7 @@ void Jit::switch_cr3() {
         if (d.code == r->code) d = JitState::Dispatch{};
         unlink_rip(r->rip);
     }
+    if (!_ic_pool.empty()) clear_ics();
     _non_global_regions.clear();
 }
 
@@ -628,9 +665,6 @@ bool Jit::enter(Region& r) {
         }
     }
     if (r.verified_gen != _verified_gen) {
-        if (_i._machine.firmware() && _i._machine.firmware()->linux_user()) {
-            r.verified_gen = _verified_gen, r.marked_gen = _code_gen;
-        } else {
         bool non_global = false;
         const bool already_marked = r.marked_gen == _code_gen;
         for (Region::Chunk& c : r.chunks) {
@@ -641,7 +675,7 @@ bool Jit::enter(Region& r) {
             const bool same_gpa = already_marked && c.host && c.gpa == new_gpa;
             c.host = p->host + c.va % kPage;
             c.gpa = new_gpa;
-            const bool trust_same = same_gpa && _i._machine.vm().software() && _i._machine.firmware();
+            const bool trust_same = same_gpa && _i._machine.vm().software();
             if (!trust_same && memcmp(c.host, &r.bytes[c.at], c.bytes)) return changed(r), false;
             const uint64_t va_pg = c.va >> JitState::kPageShift, gpa_pg = c.gpa >> JitState::kPageShift;
             if (!same_gpa) {
@@ -672,7 +706,6 @@ bool Jit::enter(Region& r) {
             _non_global_regions.push_back(&r);
         }
         r.verified_gen = _verified_gen, r.marked_gen = _code_gen;
-        }
     }
     _i._state.region = &r;
     _i._state.budget = budget();

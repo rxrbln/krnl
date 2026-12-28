@@ -90,6 +90,19 @@ int run_linux_ppc64(Vm& vm, const char* path, int argc, char* const* argv, const
     };
     memcpy(ram + kVecSyscall, kSyscallStub, sizeof(kSyscallStub));
 
+    auto flush_icache = [&](uint64_t start, uint64_t end) {
+        if (end > ram_bytes) end = ram_bytes;
+        if (start < end) __builtin___clear_cache(reinterpret_cast<char*>(ram + start), reinterpret_cast<char*>(ram + end));
+    };
+    auto flush_dirty = [&]() {
+        std::vector<std::pair<uint64_t, uint64_t>> dirty;
+        if (!abi.take_dirty_exec(dirty)) return;
+        if (dirty.empty()) flush_icache(0, ram_bytes);
+        else for (const auto& [start, end] : dirty) flush_icache(start, end);
+    };
+    for (const auto& [start, end] : abi.exec_maps()) flush_icache(start, end);
+    flush_icache(kVecSyscall, kVecSyscall + sizeof(kSyscallStub));
+
     abi::VmRegs regs{};
     if (vm.call(vm.ring(), abi::kVmGetRegs, &regs, 0) != 0) return fputs("vrtl: cannot read PowerPC VM state\n", stderr), 1;
     constexpr uint64_t kMsrVec = 1ull << 25, kMsrVsx = 1ull << 23;
@@ -111,6 +124,7 @@ int run_linux_ppc64(Vm& vm, const char* path, int argc, char* const* argv, const
         if (run.exit.reason == abi::kVmExitVmmcall) {
             const int64_t ret = abi.syscall_ppc64(run.r[6], run.r[0], run.r[1], run.r[2], run.r[3], run.r[4], run.r[5]);
             if (abi.stopped()) return abi.exit_code();
+            flush_dirty();
             const bool err = ret < 0 && ret >= -4095;
             run.r[0] = static_cast<uint64_t>(err ? -ret : ret);
             run.r[6] = err ? 0x10000000ull : 0ull; // CR0.SO

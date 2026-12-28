@@ -38,6 +38,32 @@ void VgaScreen::frame(Machine& machine, uint64_t now) {
     keys(machine);
 }
 
+void VgaScreen::save_patch(int32_t x0, int32_t y0, uint32_t w, uint32_t h) {
+    const int32_t rx0 = x0 < 0 ? 0 : x0;
+    const int32_t ry0 = y0 < 0 ? 0 : y0;
+    const int32_t rx1 = x0 + static_cast<int32_t>(w) > static_cast<int32_t>(_picture.width) ? static_cast<int32_t>(_picture.width) : x0 + static_cast<int32_t>(w);
+    const int32_t ry1 = y0 + static_cast<int32_t>(h) > static_cast<int32_t>(_picture.height) ? static_cast<int32_t>(_picture.height) : y0 + static_cast<int32_t>(h);
+    if (rx0 >= rx1 || ry0 >= ry1) {
+        _has_patch = false;
+        return;
+    }
+    _patch_x = static_cast<uint32_t>(rx0), _patch_y = static_cast<uint32_t>(ry0);
+    _patch_w = static_cast<uint32_t>(rx1 - rx0), _patch_h = static_cast<uint32_t>(ry1 - ry0);
+    for (uint32_t r = 0; r < _patch_h; ++r)
+        memcpy(&_saved_patch[size_t{r} * _patch_w], &_picture.pixels[size_t{_patch_y + r} * _picture.width + _patch_x], size_t{_patch_w} * sizeof(uint32_t));
+    _has_patch = true;
+}
+
+void VgaScreen::restore_patch() {
+    if (!_has_patch) return;
+    if (_patch_y + _patch_h <= _picture.height && _patch_x + _patch_w <= _picture.width &&
+        _picture.pixels.size() == size_t{_picture.width} * _picture.height) {
+        for (uint32_t r = 0; r < _patch_h; ++r)
+            memcpy(&_picture.pixels[size_t{_patch_y + r} * _picture.width + _patch_x], &_saved_patch[size_t{r} * _patch_w], size_t{_patch_w} * sizeof(uint32_t));
+    }
+    _has_patch = false;
+}
+
 // The picture, with the pointer of the mouse driver over it where a program shows that
 bool VgaScreen::show(Machine& machine, uint64_t now, bool changed) {
     constexpr uint32_t kRows = 12;
@@ -47,11 +73,32 @@ bool VgaScreen::show(Machine& machine, uint64_t now, bool changed) {
     if (!mouse || !mouse->pointer(machine, _picture.width, _picture.height, at[0], at[1])) at[0] = at[1] = -1;
     if (!changed && at[0] == _pointer[0] && at[1] == _pointer[1]) return true;
     _pointer[0] = at[0], _pointer[1] = at[1];
-    if (_consumed) machine.vga().render(machine.vm(), now, _picture);
+
+    uint32_t dirty_y0 = _picture.height, dirty_y1 = 0;
+    bool cursor_only = false;
+    if (changed) {
+        // Freshly rendered full framebuffer: previous patch is obsolete.
+        _has_patch = false;
+    } else if (!_consumed && _picture.pixels.size() == size_t{_picture.width} * _picture.height) {
+        // Cursor-only move (or hide) on an unchanged screen: restore old 16x16 patch instead of re-rendering VGA/VBE.
+        cursor_only = true;
+        if (_has_patch) {
+            if (_patch_y < dirty_y0) dirty_y0 = _patch_y;
+            if (_patch_y + _patch_h > dirty_y1) dirty_y1 = _patch_y + _patch_h;
+            restore_patch();
+        }
+    } else {
+        // Buffer was previously consumed without a cursor; render once so subsequent cursor moves can patch in place.
+        machine.vga().render(machine.vm(), now, _picture);
+        _consumed = false;
+        _has_patch = false;
+    }
+
     if (at[0] >= 0) {
         int16_t hot_x = 0, hot_y = 0;
         uint16_t smask[16]{}, cmask[16]{};
         if (mouse && mouse->custom_cursor(hot_x, hot_y, smask, cmask)) {
+            save_patch(at[0] - hot_x, at[1] - hot_y, 16u, 16u);
             for (uint32_t row = 0; row < 16u; ++row)
                 for (uint32_t col = 0; col < 16u; ++col) {
                     const int32_t px = at[0] - hot_x + static_cast<int32_t>(col), py = at[1] - hot_y + static_cast<int32_t>(row);
@@ -63,6 +110,7 @@ bool VgaScreen::show(Machine& machine, uint64_t now, bool changed) {
                     else if (sbit && cbit) dst ^= 0xFFFFFFu;
                 }
         } else {
+            save_patch(at[0], at[1], kRows, kRows);
             for (uint32_t row = 0; row < kRows; ++row)
                 for (uint32_t column = 0; column < kRows; ++column) {
                     const uint32_t x = static_cast<uint32_t>(at[0]) + column, y = static_cast<uint32_t>(at[1]) + row;
@@ -71,6 +119,19 @@ bool VgaScreen::show(Machine& machine, uint64_t now, bool changed) {
                     _picture.pixels[size_t{y} * _picture.width + x] = edge ? 0x000000u : 0xFFFFFFu;
                 }
         }
+        if (_has_patch) {
+            if (_patch_y < dirty_y0) dirty_y0 = _patch_y;
+            if (_patch_y + _patch_h > dirty_y1) dirty_y1 = _patch_y + _patch_h;
+        }
+    }
+    if (cursor_only) {
+        if (dirty_y0 >= dirty_y1) return true;
+        return _window.show(_picture, false, dirty_y0, dirty_y1);
+    }
+    if (at[0] >= 0) {
+        // Keep _picture intact so future cursor-only moves can patch without re-rendering.
+        _consumed = false;
+        return _window.show(_picture, false);
     }
     _consumed = true;
     return _window.show(_picture, true);

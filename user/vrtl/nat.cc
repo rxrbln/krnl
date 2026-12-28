@@ -271,16 +271,40 @@ void Nat::remove_dead() {
 }
 
 void Nat::flush() {
+    bool any_dead = false;
     for (Tcp* c : _tcp) {
-        if (c->state == Tcp::kOpen && (c->to_host.size() || (c->guest_fin && !c->shut))) tcp_drain(*c);
-        if (c->state != Tcp::kDead) tcp_output(*c);
+        if (c->state == Tcp::kDead) {
+            any_dead = true;
+            continue;
+        }
+        if (c->state == Tcp::kConnecting) continue;
+        if (c->state == Tcp::kLinger) {
+            if (c->ack_due) tcp_output(*c);
+            continue;
+        }
+        if (c->state == Tcp::kSynSent || c->state == Tcp::kAccepted) {
+            if (c->nxt == c->una) tcp_output(*c);
+            continue;
+        }
+        const bool need_drain = c->to_host.size() || (c->guest_fin && !c->shut);
+        if (need_drain) tcp_drain(*c);
+        if (c->state == Tcp::kDead) {
+            any_dead = true;
+            continue;
+        }
+        const uint32_t known = c->told - c->rcv;
+        const bool need_output = c->ack_due || c->to_guest.size() || (c->host_eof && !c->fin_acked) ||
+                                 (!c->guest_fin && known < kTcpBuffer / 4 && c->space() >= known + kTcpBuffer / 4);
+        if (need_output) tcp_output(*c);
         if (c->state == Tcp::kOpen && c->guest_fin && c->shut && c->fin_acked) {
             c->close_socket();
             c->state = Tcp::kLinger;
             c->timer = _now + kLinger;
+        } else if (c->state == Tcp::kDead) {
+            any_dead = true;
         }
     }
-    remove_dead();
+    if (any_dead) remove_dead();
 }
 
 void Nat::add_fds(usr::Vec<pollfd>& fds) {
@@ -307,7 +331,7 @@ void Nat::service(const pollfd*& fds, uint64_t now) {
 
 void Nat::service(const pollfd* fds, const pollfd* end, uint64_t now) {
     _now = now;
-    _buffer.resize(0x10000);
+    if (_buffer.size() < 0x10000) _buffer.resize(0x10000);
     size_t kept = 0;
     for (size_t i = 0; i < _udp.size(); ++i) {
         Udp* u = _udp[i];
@@ -375,9 +399,12 @@ void Nat::service(const pollfd* fds, const pollfd* end, uint64_t now) {
         if (events & ready & POLLIN || (events & POLLIN && ready & POLLHUP)) {
             bool failed = false;
             while (c->to_guest.size() < kTcpBuffer) {
-                const ssize_t n = recv(c->fd, _buffer.data(), _buffer.size(), MSG_DONTWAIT);
+                const size_t room = kTcpBuffer - c->to_guest.size();
+                const size_t want = room < _buffer.size() ? room : _buffer.size();
+                const ssize_t n = recv(c->fd, _buffer.data(), want, MSG_DONTWAIT);
                 if (n > 0) {
                     c->to_guest.append(_buffer.data(), static_cast<size_t>(n));
+                    if (static_cast<size_t>(n) < want) break;
                 } else if (n == 0) {
                     c->host_eof = true;
                     break;

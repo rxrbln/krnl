@@ -10,6 +10,7 @@
 namespace vrtl {
 
 constexpr uint32_t kDpmiPage = 4096;
+constexpr size_t kMaxPhysMaps = 1024;
 enum : uint16_t { kUnsupported = 0x8001, kNoMemoryLeft = 0x8013, kBadValue = 0x8021, kBadHandle = 0x8023, kBadAddress = 0x8024, kBadLinear = 0x8025 };
 
 void Dpmi::sync_dpmi1_state() {
@@ -41,6 +42,7 @@ uint16_t Dpmi::memory(abi::x86::VmRegs& g) {
     }
     case 0x0501: {
         const uint32_t req = pair(g.rbx, g.rcx);
+        if (!req || req > 0xFFFFF000u) return !req ? kBadValue : kNoMemoryLeft;
         const uint32_t at = _memory.allocate(req, client_owner());
         if (!at) return kNoMemoryLeft;
         const uint32_t pages = (req + kDpmiPage - 1u) / kDpmiPage;
@@ -64,6 +66,7 @@ uint16_t Dpmi::memory(abi::x86::VmRegs& g) {
         const uint32_t at = pair(g.rsi, g.rdi);
         if (at == _locked_base) return kBadHandle;
         const uint32_t req = pair(g.rbx, g.rcx);
+        if (!req || req > 0xFFFFF000u) return !req ? kBadValue : kNoMemoryLeft;
         const uint32_t to = _memory.resize(at, req);
         if (!to) return kNoMemoryLeft;
         const uint32_t pages = (req + kDpmiPage - 1u) / kDpmiPage;
@@ -81,6 +84,7 @@ uint16_t Dpmi::memory(abi::x86::VmRegs& g) {
         const uint32_t size = static_cast<uint32_t>(g.rcx);
         const uint32_t flags = static_cast<uint32_t>(g.rdx);
         if (!size || (req_addr & (kDpmiPage - 1u)) != 0 || (flags & ~1u) != 0) return kBadValue;
+        if (size > 0xFFFFF000u) return kNoMemoryLeft;
         const uint32_t pages = (size + kDpmiPage - 1u) / kDpmiPage;
         const uint32_t aligned = pages * kDpmiPage;
         const uint32_t at = _memory.allocate(aligned, client_owner());
@@ -100,6 +104,7 @@ uint16_t Dpmi::memory(abi::x86::VmRegs& g) {
         const uint32_t new_size = static_cast<uint32_t>(g.rcx);
         const uint32_t flags = static_cast<uint32_t>(g.rdx);
         if (!new_size || (flags & ~3u) != 0) return kBadValue;
+        if (new_size > 0xFFFFF000u) return kNoMemoryLeft;
         if (handle == _locked_base) return kBadHandle;
         LinearBlock* const existing = find_linear(handle);
         if (!existing) return kBadHandle;
@@ -165,6 +170,7 @@ uint16_t Dpmi::memory(abi::x86::VmRegs& g) {
         const uint32_t phys = pair(g.rbx, g.rcx);
         const uint32_t size = pair(g.rsi, g.rdi);
         if (!size || phys < 0x100000u) return kBadValue;
+        if (_phys_maps.size() >= kMaxPhysMaps) return kNoMemoryLeft;
         _phys_maps.push_back({phys, size});
         set_pair(g.rbx, g.rcx, phys); // linear addresses are identity-mapped to physical ones
         return 0;
@@ -192,12 +198,13 @@ uint16_t Dpmi::dos_memory(abi::x86::VmRegs& g) {
     if ((g.rax & 0xFFu) == 0) {
         const uint16_t segment = _dos.allocate(paragraphs, _dos.psp(), largest);
         if (!segment) return low(g.rbx, largest), uint16_t{8};
-        const uint32_t n = (bytes + 0xFFFFu) >> 16;
-        const uint16_t s = allocate_selectors(n ? n : 1u);
+        const uint32_t n = bytes ? ((bytes + 0xFFFFu) >> 16) : 1u;
+        const uint16_t s = allocate_selectors(n);
         if (!s) return _dos.release(segment), uint16_t{0x8011};
         for (uint32_t i = 0; i < n; ++i) { // one for each 64 KiB, and the first for all
-            const uint32_t left = bytes - (i << 16);
-            _table[(s >> 3) + i] = make((static_cast<uint32_t>(segment) << 4) + (i << 16), (i && left > 0x10000u ? 0x10000u : left) - 1u, hw::kSegData16);
+            const uint32_t left = bytes > (i << 16) ? bytes - (i << 16) : 0u;
+            const uint32_t limit = left ? (i && left > 0x10000u ? 0x10000u : left) - 1u : 0u;
+            _table[(s >> 3) + i] = make((static_cast<uint32_t>(segment) << 4) + (i << 16), limit, hw::kSegData16);
             update(s + i * 8u);
         }
         low(g.rax, segment), low(g.rdx, s);

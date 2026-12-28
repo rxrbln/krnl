@@ -6,10 +6,12 @@
 
 #include "libc/arpa/inet.h"
 #include "libc/errno.h"
+#include "libc/fcntl.h"
 #include "libc/netinet/in.h"
 #include "libc/poll.h"
 #include "libc/stdio.h"
 #include "libc/string.h"
+#include "libc/sys/ioctl.h"
 #include "libc/sys/socket.h"
 #include "libc/unistd.h"
 
@@ -24,6 +26,7 @@ constexpr uint32_t kWmQuit        = 0x0012u;
 constexpr uint32_t kWmKeyDown     = 0x0100u;
 constexpr uint32_t kWmKeyUp       = 0x0101u;
 constexpr uint32_t kWmChar        = 0x0102u;
+constexpr uint32_t kWmTimer       = 0x0113u;
 constexpr uint32_t kWmMouseMove   = 0x0200u;
 constexpr uint32_t kWmLButtonDown = 0x0201u;
 constexpr uint32_t kWmLButtonUp   = 0x0202u;
@@ -48,11 +51,13 @@ uint8_t evdev_to_vk(int32_t code) {
 } // namespace
 
 void Win::pump_window_events() {
+    _last_pump_us = qpc_now();
     if (!_window) return;
     _window->events([&](const abi::WmEvent& e) {
         const uint32_t now_ms = tick_ms();
+        const uint32_t target_hwnd = !_dlg_stack.empty() ? _dlg_stack.back().hdlg : _main_hwnd;
         if (e.type == static_cast<uint16_t>(abi::WmEvType::kClose)) {
-            if (_main_hwnd) _msg_queue.push_back({_main_hwnd, kWmClose, 0, 0, now_ms, _cursor_x, _cursor_y});
+            if (target_hwnd) push_msg({target_hwnd, kWmClose, 0, 0, now_ms, _cursor_x, _cursor_y, 0});
             _quit_posted = true;
             _quit_code = 0;
             return;
@@ -61,11 +66,9 @@ void Win::pump_window_events() {
             const uint8_t vk = evdev_to_vk(e.a);
             const bool down = e.b != 0;
             if (vk) _key_state[vk] = down ? 0x80u : 0x00u;
-            if (_main_hwnd && vk) {
-                _msg_queue.push_back({_main_hwnd, down ? kWmKeyDown : kWmKeyUp, vk, 1u, now_ms, _cursor_x, _cursor_y});
-                if (down && e.c >= 0x20 && e.c < 0x7F) {
-                    _msg_queue.push_back({_main_hwnd, kWmChar, static_cast<uint32_t>(e.c), 1u, now_ms, _cursor_x, _cursor_y});
-                }
+            if (target_hwnd && vk) {
+                const uint32_t ascii = (down && e.c >= 0x20 && e.c < 0x7F) ? static_cast<uint32_t>(e.c) : 0u;
+                push_msg({target_hwnd, down ? kWmKeyDown : kWmKeyUp, vk, 1u, now_ms, _cursor_x, _cursor_y, ascii});
             }
             return;
         }
@@ -73,7 +76,7 @@ void Win::pump_window_events() {
             _cursor_x = e.a;
             _cursor_y = e.b;
             const uint32_t lp = (static_cast<uint32_t>(_cursor_y & 0xFFFF) << 16) | static_cast<uint32_t>(_cursor_x & 0xFFFF);
-            if (_main_hwnd) _msg_queue.push_back({_main_hwnd, kWmMouseMove, 0, lp, now_ms, _cursor_x, _cursor_y});
+            if (target_hwnd) push_msg({target_hwnd, kWmMouseMove, 0, lp, now_ms, _cursor_x, _cursor_y, 0});
             return;
         }
         if (e.type == static_cast<uint16_t>(abi::WmEvType::kPointerBtn)) {
@@ -84,9 +87,31 @@ void Win::pump_window_events() {
             uint32_t msg = 0;
             if (e.a == 0) { msg = down ? kWmLButtonDown : kWmLButtonUp; _key_state[0x01] = down ? 0x80u : 0u; }
             else if (e.a == 1) { msg = down ? kWmRButtonDown : kWmRButtonUp; _key_state[0x02] = down ? 0x80u : 0u; }
-            if (_main_hwnd && msg) _msg_queue.push_back({_main_hwnd, msg, down ? 1u : 0u, lp, now_ms, _cursor_x, _cursor_y});
+            if (target_hwnd && msg) push_msg({target_hwnd, msg, down ? 1u : 0u, lp, now_ms, _cursor_x, _cursor_y, 0});
         }
     });
+}
+
+void Win::pump_window_events_throttled() {
+    const uint64_t now = qpc_now();
+    if (_last_pump_us != 0 && now >= _last_pump_us && now - _last_pump_us < 2000ull) return;
+    pump_window_events();
+}
+
+void Win::pump_timers() {
+    if (_timers.empty()) return;
+    const uint32_t now = tick_ms();
+    for (WinTimer& t : _timers) {
+        if (static_cast<int32_t>(now - t.next_fire_ms) >= 0) {
+            t.next_fire_ms = now + t.interval_ms;
+            const uint32_t hwnd = t.hwnd ? t.hwnd : _main_hwnd;
+            bool dup = false;
+            for (const WinMsg& m : _msg_queue) {
+                if (m.msg == kWmTimer && m.hwnd == hwnd && m.wparam == t.id) { dup = true; break; }
+            }
+            if (!dup) push_msg({hwnd, kWmTimer, t.id, t.timer_proc, now, _cursor_x, _cursor_y, 0});
+        }
+    }
 }
 
 uint32_t Win::api_def_wndproc(Machine&, abi::x86::VmRegs& regs) {
@@ -167,6 +192,16 @@ void Win::register_winmm() {
 }
 
 void Win::register_wsock32() {
+    static constexpr uint8_t kHtonsCode[] = {
+        0x0F, 0xB7, 0x44, 0x24, 0x04, // movzx eax, word ptr [esp+4]
+        0x86, 0xC4,                   // xchg al, ah
+        0xC2, 0x04, 0x00              // ret 4
+    };
+    static constexpr uint8_t kHtonlCode[] = {
+        0x8B, 0x44, 0x24, 0x04,       // mov eax, [esp+4]
+        0x0F, 0xC8,                   // bswap eax
+        0xC2, 0x04, 0x00              // ret 4
+    };
     auto reg = [&](const char* dll, const char* name, uint16_t ord, uint8_t n, ApiFn fn) {
         register_api(dll, name, ord, n, fn);
     };
@@ -184,10 +219,14 @@ void Win::register_wsock32() {
         reg(dll, "recv",              16, 4, &Win::ws_recv);
         reg(dll, "sendto",            20, 6, &Win::ws_sendto);
         reg(dll, "recvfrom",          17, 6, &Win::ws_recvfrom);
-        reg(dll, "htons",              9, 1, &Win::ws_htons);
-        reg(dll, "ntohs",             15, 1, &Win::ws_htons);
-        reg(dll, "htonl",              8, 1, &Win::ws_htonl);
-        reg(dll, "ntohl",             14, 1, &Win::ws_htonl);
+        reg(dll, "select",            18, 5, &Win::ws_select);
+        reg(dll, "ioctlsocket",       12, 3, &Win::ws_ioctlsocket);
+        reg(dll, "setsockopt",        21, 5, &Win::ws_setsockopt);
+        reg(dll, "getsockopt",         7, 5, &Win::ws_getsockopt);
+        if (!register_native_stub(dll, "htons", kHtonsCode, sizeof(kHtonsCode), 9)) reg(dll, "htons", 9, 1, &Win::ws_htons);
+        if (!register_native_stub(dll, "ntohs", kHtonsCode, sizeof(kHtonsCode), 15)) reg(dll, "ntohs", 15, 1, &Win::ws_htons);
+        if (!register_native_stub(dll, "htonl", kHtonlCode, sizeof(kHtonlCode), 8)) reg(dll, "htonl", 8, 1, &Win::ws_htonl);
+        if (!register_native_stub(dll, "ntohl", kHtonlCode, sizeof(kHtonlCode), 14)) reg(dll, "ntohl", 14, 1, &Win::ws_htonl);
         reg(dll, "inet_addr",         11, 1, &Win::ws_inet_addr);
     }
 }
@@ -256,6 +295,14 @@ uint32_t Win::u32_create_window_ex_a(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::u32_destroy_window(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t hwnd = arg(regs, 0);
     if (hwnd == _main_hwnd) _main_hwnd = 0;
+    if (auto it = _wnd_props.find(hwnd); it != _wnd_props.end()) {
+        _wnd_props_count -= it->second.size();
+        _wnd_props.erase(it);
+    }
+    for (size_t i = 0; i < _timers.size();) {
+        if (_timers[i].hwnd == hwnd) _timers.erase(_timers.begin() + static_cast<ptrdiff_t>(i));
+        else ++i;
+    }
     (void)close_handle(hwnd);
     return 1u;
 }
@@ -268,13 +315,13 @@ uint32_t Win::u32_show_window(Machine&, abi::x86::VmRegs& regs) {
         if (o->wnd->visible) {
             const uint32_t t = tick_ms();
             if (!was_vis) {
-                _msg_queue.push_back({hwnd, 0x001Cu /* WM_ACTIVATEAPP */, 1u, 0u, t, _cursor_x, _cursor_y});
-                _msg_queue.push_back({hwnd, 0x0006u /* WM_ACTIVATE */,    1u, 0u, t, _cursor_x, _cursor_y});
-                _msg_queue.push_back({hwnd, 0x0007u /* WM_SETFOCUS */,    0u, 0u, t, _cursor_x, _cursor_y});
+                push_msg({hwnd, 0x001Cu /* WM_ACTIVATEAPP */, 1u, 0u, t, _cursor_x, _cursor_y, 0});
+                push_msg({hwnd, 0x0006u /* WM_ACTIVATE */,    1u, 0u, t, _cursor_x, _cursor_y, 0});
+                push_msg({hwnd, 0x0007u /* WM_SETFOCUS */,    0u, 0u, t, _cursor_x, _cursor_y, 0});
             }
             bool has_paint = false;
             for (const WinMsg& m : _msg_queue) if (m.hwnd == hwnd && m.msg == kWmPaint) { has_paint = true; break; }
-            if (!has_paint) _msg_queue.push_back({hwnd, kWmPaint, 0, 0, t, _cursor_x, _cursor_y});
+            if (!has_paint) push_msg({hwnd, kWmPaint, 0, 0, t, _cursor_x, _cursor_y, 0});
         }
         return 1u;
     }
@@ -286,7 +333,7 @@ uint32_t Win::u32_update_window(Machine&, abi::x86::VmRegs& regs) {
     if (HandleObj* o = get_handle(hwnd, HandleKind::kWindow); o && o->wnd) {
         bool has_paint = false;
         for (const WinMsg& m : _msg_queue) if (m.hwnd == hwnd && m.msg == kWmPaint) { has_paint = true; break; }
-        if (!has_paint) _msg_queue.push_back({hwnd, kWmPaint, 0, 0, tick_ms(), _cursor_x, _cursor_y});
+        if (!has_paint) push_msg({hwnd, kWmPaint, 0, 0, tick_ms(), _cursor_x, _cursor_y, 0});
         return 1u;
     }
     return 0;
@@ -294,12 +341,13 @@ uint32_t Win::u32_update_window(Machine&, abi::x86::VmRegs& regs) {
 
 uint32_t Win::u32_peek_message_a(Machine& machine, abi::x86::VmRegs& regs) {
     pump_window_events();
+    pump_timers();
     mix_dsound_audio();
     const uint32_t msg_va = arg(regs, 0), remove = arg(regs, 4);
     if (_msg_queue.empty()) {
         if (_quit_posted) {
             _quit_posted = false;
-            _msg_queue.push_back({_main_hwnd, kWmQuit, _quit_code, 0, tick_ms(), _cursor_x, _cursor_y});
+            push_msg({_main_hwnd, kWmQuit, _quit_code, 0, tick_ms(), _cursor_x, _cursor_y, 0});
         } else {
             if (_threads.size() > 1u) {
                 regs.rax = 0u;
@@ -309,7 +357,13 @@ uint32_t Win::u32_peek_message_a(Machine& machine, abi::x86::VmRegs& regs) {
         }
     }
     const WinMsg m = _msg_queue.front();
-    if (remove & 1u /* PM_REMOVE */) _msg_queue.erase(_msg_queue.begin());
+    if (remove & 1u /* PM_REMOVE */) {
+        _msg_queue.erase(_msg_queue.begin());
+        if (m.msg == kWmKeyDown) {
+            _last_key_vk = m.wparam;
+            _last_key_ch = m.ch;
+        }
+    }
     if (msg_va) {
         wr32(msg_va + 0u, m.hwnd);
         wr32(msg_va + 4u, m.msg);
@@ -326,6 +380,7 @@ uint32_t Win::u32_get_message_a(Machine& machine, abi::x86::VmRegs& regs) {
     const uint32_t msg_va = arg(regs, 0);
     while (_msg_queue.empty() && !_quit_posted) {
         pump_window_events();
+        pump_timers();
         mix_dsound_audio();
         if (_msg_queue.empty() && !_quit_posted && _threads.size() > 1u) {
             // Yield to background worker threads instead of starving them in a blocking UI loop
@@ -346,10 +401,14 @@ uint32_t Win::u32_get_message_a(Machine& machine, abi::x86::VmRegs& regs) {
     }
     if (_msg_queue.empty() && _quit_posted) {
         _quit_posted = false;
-        _msg_queue.push_back({_main_hwnd, kWmQuit, _quit_code, 0, tick_ms(), _cursor_x, _cursor_y});
+        push_msg({_main_hwnd, kWmQuit, _quit_code, 0, tick_ms(), _cursor_x, _cursor_y, 0});
     }
     const WinMsg m = _msg_queue.front();
     _msg_queue.erase(_msg_queue.begin());
+    if (m.msg == kWmKeyDown) {
+        _last_key_vk = m.wparam;
+        _last_key_ch = m.ch;
+    }
     if (msg_va) {
         wr32(msg_va + 0u, m.hwnd);
         wr32(msg_va + 4u, m.msg);
@@ -368,11 +427,16 @@ uint32_t Win::u32_translate_message(Machine&, abi::x86::VmRegs& regs) {
         const uint32_t hwnd = rd32(msg_va + 0u);
         const uint32_t vk = rd32(msg_va + 8u);
         uint32_t ch = 0;
-        if (vk == 0x1Bu || vk == 0x0Du || vk == 0x08u || vk == 0x09u || vk == 0x20u) ch = vk;
-        else if (vk >= '0' && vk <= '9') ch = vk;
-        else if (vk >= 'A' && vk <= 'Z') ch = (_key_state[0x10] & 0x80u) ? vk : (vk - 'A' + 'a');
-        if (ch) {
-            _msg_queue.insert(_msg_queue.begin(), {hwnd, kWmChar, ch, rd32(msg_va + 12u), tick_ms(), _cursor_x, _cursor_y});
+        if (vk == _last_key_vk && _last_key_ch != 0) {
+            ch = _last_key_ch;
+            _last_key_ch = 0;
+        } else {
+            if (vk == 0x1Bu || vk == 0x0Du || vk == 0x08u || vk == 0x09u || vk == 0x20u) ch = vk;
+            else if (vk >= '0' && vk <= '9') ch = vk;
+            else if (vk >= 'A' && vk <= 'Z') ch = (_key_state[0x10] & 0x80u) ? vk : (vk - 'A' + 'a');
+        }
+        if (ch && _msg_queue.size() < 4096u) {
+            _msg_queue.insert(_msg_queue.begin(), {hwnd, kWmChar, ch, rd32(msg_va + 12u), tick_ms(), _cursor_x, _cursor_y, 0});
         }
     }
     return 1u;
@@ -382,6 +446,11 @@ uint32_t Win::u32_dispatch_message_a(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t msg_va = arg(regs, 0);
     if (!msg_va) return 0;
     const uint32_t hwnd = rd32(msg_va + 0u), msg = rd32(msg_va + 4u), wp = rd32(msg_va + 8u), lp = rd32(msg_va + 12u);
+    if (msg == kWmTimer && lp != 0) {
+        const uint32_t cb_args[4] = {hwnd, kWmTimer, wp, tick_ms()};
+        invoke_callback(regs, lp, cb_args, 4u, false);
+        return 0;
+    }
     HandleObj* o = get_handle(hwnd, HandleKind::kWindow);
     if (!o || !o->wnd || !o->wnd->wndproc || o->wnd->wndproc == _def_wndproc_va) return 0;
     const uint32_t cb_args[4] = {hwnd, msg, wp, lp};
@@ -431,7 +500,7 @@ uint32_t Win::u32_send_message_a(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::u32_post_message_a(Machine&, abi::x86::VmRegs& regs) {
-    _msg_queue.push_back({arg(regs, 0), arg(regs, 1), arg(regs, 2), arg(regs, 3), tick_ms(), _cursor_x, _cursor_y});
+    push_msg({arg(regs, 0), arg(regs, 1), arg(regs, 2), arg(regs, 3), tick_ms(), _cursor_x, _cursor_y, 0});
     return 1u;
 }
 
@@ -461,13 +530,13 @@ uint32_t Win::u32_get_system_metrics(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::u32_get_async_key_state(Machine&, abi::x86::VmRegs& regs) {
-    pump_window_events();
+    pump_window_events_throttled();
     const uint32_t vk = arg(regs, 0) & 0xFFu;
     return (_key_state[vk] & 0x80u) ? 0x8000u : 0u;
 }
 
 uint32_t Win::u32_get_cursor_pos(Machine&, abi::x86::VmRegs& regs) {
-    pump_window_events();
+    pump_window_events_throttled();
     const uint32_t pva = arg(regs, 0);
     if (pva) { wr32(pva, static_cast<uint32_t>(_cursor_x)); wr32(pva + 4u, static_cast<uint32_t>(_cursor_y)); }
     return 1u;
@@ -547,26 +616,30 @@ uint32_t Win::u32_get_window_long_a(Machine&, abi::x86::VmRegs& regs) {
 
 uint32_t Win::u32_wsprintf_a(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t dst_va = arg(regs, 0), fmt_va = arg(regs, 1);
-    const std::string fmt = read_cstr(fmt_va);
+    const std::string fmt = read_cstr(fmt_va, 1024u);
     std::string out;
     uint32_t ai = 2u;
-    for (size_t i = 0; i < fmt.size(); ++i) {
+    for (size_t i = 0; i < fmt.size() && out.size() < 1023u; ++i) {
         if (fmt[i] != '%' || i + 1 >= fmt.size()) { out.push_back(fmt[i]); continue; }
         ++i;
         while (i < fmt.size() && (fmt[i] == '-' || fmt[i] == '0' || (fmt[i] >= '1' && fmt[i] <= '9') || fmt[i] == 'l')) ++i;
         if (i >= fmt.size()) break;
         char tmp[32]{};
         const uint32_t v = arg(regs, ai++);
+        std::string piece;
         switch (fmt[i]) {
-        case '%': --ai; out.push_back('%'); break;
-        case 's': out += read_cstr(v); break;
-        case 'd': case 'i': snprintf(tmp, sizeof(tmp), "%d", static_cast<int32_t>(v)); out += tmp; break;
-        case 'u': snprintf(tmp, sizeof(tmp), "%u", v); out += tmp; break;
-        case 'x': snprintf(tmp, sizeof(tmp), "%x", v); out += tmp; break;
-        case 'X': snprintf(tmp, sizeof(tmp), "%X", v); out += tmp; break;
-        case 'c': out.push_back(static_cast<char>(v & 0xFFu)); break;
+        case '%': --ai; piece.push_back('%'); break;
+        case 's': piece = read_cstr(v, 1024u); break;
+        case 'd': case 'i': snprintf(tmp, sizeof(tmp), "%d", static_cast<int32_t>(v)); piece = tmp; break;
+        case 'u': snprintf(tmp, sizeof(tmp), "%u", v); piece = tmp; break;
+        case 'x': snprintf(tmp, sizeof(tmp), "%x", v); piece = tmp; break;
+        case 'X': snprintf(tmp, sizeof(tmp), "%X", v); piece = tmp; break;
+        case 'c': piece.push_back(static_cast<char>(v & 0xFFu)); break;
         default: break;
         }
+        const size_t avail = 1023u - out.size();
+        if (piece.size() > avail) piece.resize(avail);
+        out += piece;
     }
     return write_cstr(dst_va, 1024u, out);
 }
@@ -582,22 +655,28 @@ uint32_t Win::gdi_delete_dc(Machine&, abi::x86::VmRegs& regs) { return close_han
 
 uint32_t Win::gdi_create_dib_section(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t bmi = arg(regs, 1), ppv = arg(regs, 3);
+    if (!bmi || !gptr(bmi, 40u)) return 0;
     const uint32_t hdr_sz = rd32(bmi + 0u);
     const int32_t w = static_cast<int32_t>(rd32(bmi + 4u));
-    int32_t raw_h = static_cast<int32_t>(rd32(bmi + 8u));
+    const int32_t raw_h = static_cast<int32_t>(rd32(bmi + 8u));
     const bool top_down = raw_h < 0;
-    const int32_t h = top_down ? -raw_h : raw_h;
-    const uint16_t bpp = rd16(bmi + 14u) ? rd16(bmi + 14u) : 8u;
-    if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return 0;
+    const int64_t h64 = top_down ? -static_cast<int64_t>(raw_h) : static_cast<int64_t>(raw_h);
+    const uint16_t raw_bpp = rd16(bmi + 14u);
+    const uint16_t bpp = raw_bpp ? raw_bpp : 8u;
+    if (w <= 0 || w > 4096 || h64 <= 0 || h64 > 4096) return 0;
+    if (bpp != 8u && bpp != 16u && bpp != 24u && bpp != 32u) return 0;
+    const uint32_t h = static_cast<uint32_t>(h64);
     const uint32_t pitch = ((static_cast<uint32_t>(w) * bpp + 31u) / 32u) * 4u;
-    const uint32_t bits = vm_alloc(0, pitch * static_cast<uint32_t>(h), 4096u);
+    const uint64_t total = static_cast<uint64_t>(pitch) * h;
+    if (total == 0 || total > _arena_size || total > 0xFFFFF000ull) return 0;
+    const uint32_t bits = vm_alloc(0, static_cast<uint32_t>(total), 4096u);
     if (!bits) return 0;
     if (ppv) wr32(ppv, bits);
 
     auto dib = std::make_unique<GdiBitmap>();
     dib->bits_va = bits;
     dib->width = static_cast<uint32_t>(w);
-    dib->height = static_cast<uint32_t>(h);
+    dib->height = h;
     dib->bpp = bpp;
     dib->pitch = pitch;
     dib->top_down = top_down;
@@ -618,9 +697,14 @@ uint32_t Win::gdi_create_dib_section(Machine&, abi::x86::VmRegs& regs) {
     o.kind = HandleKind::kBitmap;
     o.aux0 = bits;
     o.aux1 = static_cast<uint32_t>(w);
-    o.aux2 = static_cast<uint32_t>(h);
+    o.aux2 = h;
     o.dib = std::move(dib);
-    return alloc_handle(std::move(o));
+    const uint32_t bh = alloc_handle(std::move(o));
+    if (!bh) {
+        (void)vm_free(bits);
+        return 0;
+    }
+    return bh;
 }
 
 uint32_t Win::gdi_select_object(Machine&, abi::x86::VmRegs& regs) {
@@ -653,45 +737,186 @@ uint32_t Win::gdi_delete_object(Machine&, abi::x86::VmRegs& regs) {
 
 void Win::present_gdi_bitmap(const GdiBitmap& src, int32_t dx, int32_t dy, int32_t w, int32_t h, int32_t sx, int32_t sy) {
     if (!src.bits_va || w <= 0 || h <= 0) return;
-    const uint8_t* sp = gptr(src.bits_va, src.pitch * src.height);
+    if (src.width == 0 || src.width > 4096u || src.height == 0 || src.height > 4096u) return;
+    if (src.bpp != 8u && src.bpp != 16u && src.bpp != 24u && src.bpp != 32u) return;
+    const uint64_t total = static_cast<uint64_t>(src.pitch) * src.height;
+    if (total == 0 || total > _arena_size || total > 0xFFFFF000ull) return;
+    const uint8_t* sp = gptr(src.bits_va, static_cast<uint32_t>(total));
     if (!sp) return;
-    const uint32_t want_w = static_cast<uint32_t>(dx + w > 640 ? dx + w : 640);
-    const uint32_t want_h = static_cast<uint32_t>(dy + h > 480 ? dy + h : 480);
+
+    int64_t end_x = static_cast<int64_t>(dx) + w;
+    int64_t end_y = static_cast<int64_t>(dy) + h;
+    if (end_x < 640) end_x = 640;
+    if (end_x > 4096) end_x = 4096;
+    if (end_y < 480) end_y = 480;
+    if (end_y > 4096) end_y = 4096;
+    const uint32_t want_w = static_cast<uint32_t>(end_x);
+    const uint32_t want_h = static_cast<uint32_t>(end_y);
     if (_pic.width < want_w || _pic.height < want_h || _pic.pixels.size() != static_cast<size_t>(_pic.width) * _pic.height) {
         _pic.width = want_w;
         _pic.height = want_h;
         _pic.pixels.assign(static_cast<size_t>(_pic.width) * _pic.height, 0xFF000000u);
     }
-    for (int32_t y = 0; y < h; ++y) {
-        const int32_t ty = dy + y;
-        const int32_t ry = sy + y;
-        if (ty < 0 || ty >= static_cast<int32_t>(_pic.height) || ry < 0 || ry >= static_cast<int32_t>(src.height)) continue;
-        const uint32_t src_row = src.top_down ? static_cast<uint32_t>(ry) : (src.height - 1u - static_cast<uint32_t>(ry));
-        const uint8_t* row = sp + src_row * src.pitch;
-        uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(ty) * _pic.width;
-        for (int32_t x = 0; x < w; ++x) {
-            const int32_t tx = dx + x;
-            const int32_t rx = sx + x;
-            if (tx < 0 || tx >= static_cast<int32_t>(_pic.width) || rx < 0 || rx >= static_cast<int32_t>(src.width)) continue;
-            uint32_t rgb = 0;
-            if (src.bpp == 8u) {
-                rgb = src.palette[row[rx]];
-            } else if (src.bpp == 16u) {
-                uint16_t p = 0; memcpy(&p, row + static_cast<uint32_t>(rx) * 2u, 2u);
-                const uint32_t r = ((p >> 10) & 0x1Fu) * 255u / 31u;
-                const uint32_t g = ((p >> 5) & 0x1Fu) * 255u / 31u;
-                const uint32_t b = (p & 0x1Fu) * 255u / 31u;
-                rgb = (r << 16) | (g << 8) | b;
-            } else if (src.bpp == 24u) {
-                const uint32_t b = row[static_cast<uint32_t>(rx) * 3u + 0u];
-                const uint32_t g = row[static_cast<uint32_t>(rx) * 3u + 1u];
-                const uint32_t r = row[static_cast<uint32_t>(rx) * 3u + 2u];
-                rgb = (r << 16) | (g << 8) | b;
-            } else {
-                uint32_t p = 0; memcpy(&p, row + static_cast<uint32_t>(rx) * 4u, 4u);
-                rgb = p & 0x00FFFFFFu;
+
+    // Pre-clip source & destination rects
+    int64_t cx0 = dx, cy0 = dy, csx = sx, csy = sy, cw = w, ch = h;
+    if (csx < 0) { cx0 -= csx; cw += csx; csx = 0; }
+    if (csy < 0) { cy0 -= csy; ch += csy; csy = 0; }
+    if (cx0 < 0) { csx -= cx0; cw += cx0; cx0 = 0; }
+    if (cy0 < 0) { csy -= cy0; ch += cy0; cy0 = 0; }
+    if (csx + cw > static_cast<int64_t>(src.width))  cw = static_cast<int64_t>(src.width) - csx;
+    if (csy + ch > static_cast<int64_t>(src.height)) ch = static_cast<int64_t>(src.height) - csy;
+    if (cx0 + cw > static_cast<int64_t>(_pic.width))  cw = static_cast<int64_t>(_pic.width) - cx0;
+    if (cy0 + ch > static_cast<int64_t>(_pic.height)) ch = static_cast<int64_t>(_pic.height) - cy0;
+    if (cw <= 0 || ch <= 0) return;
+
+    const int32_t iw = static_cast<int32_t>(cw);
+    const int32_t ih = static_cast<int32_t>(ch);
+    const uint32_t ux0 = static_cast<uint32_t>(cx0);
+    const uint32_t usx = static_cast<uint32_t>(csx);
+
+    if (src.bpp == 8u) {
+        for (int32_t y = 0; y < ih; ++y) {
+            const uint32_t ry = static_cast<uint32_t>(csy + y);
+            const uint32_t src_row = src.top_down ? ry : (src.height - 1u - ry);
+            const uint8_t* row = sp + static_cast<size_t>(src_row) * src.pitch + usx;
+            uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(cy0 + y) * _pic.width + ux0;
+            for (int32_t x = 0; x < iw; ++x) dst[x] = 0xFF000000u | src.palette[row[x]];
+        }
+    } else if (src.bpp == 16u) {
+        for (int32_t y = 0; y < ih; ++y) {
+            const uint32_t ry = static_cast<uint32_t>(csy + y);
+            const uint32_t src_row = src.top_down ? ry : (src.height - 1u - ry);
+            const uint8_t* row = sp + static_cast<size_t>(src_row) * src.pitch + static_cast<size_t>(usx) * 2u;
+            uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(cy0 + y) * _pic.width + ux0;
+            for (int32_t x = 0; x < iw; ++x) {
+                uint16_t p = 0;
+                memcpy(&p, row + static_cast<size_t>(x) * 2u, 2u);
+                const uint32_t r5 = (p >> 10) & 0x1Fu;
+                const uint32_t g5 = (p >> 5) & 0x1Fu;
+                const uint32_t b5 = p & 0x1Fu;
+                const uint32_t r = (r5 << 3) | (r5 >> 2);
+                const uint32_t g = (g5 << 3) | (g5 >> 2);
+                const uint32_t b = (b5 << 3) | (b5 >> 2);
+                dst[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
             }
-            dst[tx] = 0xFF000000u | rgb;
+        }
+    } else if (src.bpp == 24u) {
+        for (int32_t y = 0; y < ih; ++y) {
+            const uint32_t ry = static_cast<uint32_t>(csy + y);
+            const uint32_t src_row = src.top_down ? ry : (src.height - 1u - ry);
+            const uint8_t* row = sp + static_cast<size_t>(src_row) * src.pitch + static_cast<size_t>(usx) * 3u;
+            uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(cy0 + y) * _pic.width + ux0;
+            for (int32_t x = 0; x < iw; ++x) {
+                const uint32_t b = row[static_cast<size_t>(x) * 3u + 0u];
+                const uint32_t g = row[static_cast<size_t>(x) * 3u + 1u];
+                const uint32_t r = row[static_cast<size_t>(x) * 3u + 2u];
+                dst[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
+        }
+    } else {
+        for (int32_t y = 0; y < ih; ++y) {
+            const uint32_t ry = static_cast<uint32_t>(csy + y);
+            const uint32_t src_row = src.top_down ? ry : (src.height - 1u - ry);
+            const uint8_t* row = sp + static_cast<size_t>(src_row) * src.pitch + static_cast<size_t>(usx) * 4u;
+            uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(cy0 + y) * _pic.width + ux0;
+            for (int32_t x = 0; x < iw; ++x) {
+                uint32_t p = 0;
+                memcpy(&p, row + static_cast<size_t>(x) * 4u, 4u);
+                dst[x] = 0xFF000000u | (p & 0x00FFFFFFu);
+            }
+        }
+    }
+    if (_allow_window) {
+        if (!_window && Window::possible(_vm.ring())) {
+            _window = std::make_unique<Window>(_vm.ring(), "vrtl Win32");
+        }
+        if (_window) _window->show(_pic, false);
+    }
+}
+
+void Win::present_gdi_bitmap_stretch(const GdiBitmap& src, int32_t dx, int32_t dy, int32_t dw, int32_t dh,
+                                     int32_t sx, int32_t sy, int32_t sw, int32_t sh) {
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
+    if (dw == sw && dh == sh) {
+        present_gdi_bitmap(src, dx, dy, dw, dh, sx, sy);
+        return;
+    }
+    if (!src.bits_va || src.width == 0 || src.width > 4096u || src.height == 0 || src.height > 4096u) return;
+    if (src.bpp != 8u && src.bpp != 16u && src.bpp != 24u && src.bpp != 32u) return;
+    const uint64_t total = static_cast<uint64_t>(src.pitch) * src.height;
+    if (total == 0 || total > _arena_size || total > 0xFFFFF000ull) return;
+    const uint8_t* sp = gptr(src.bits_va, static_cast<uint32_t>(total));
+    if (!sp) return;
+
+    int64_t end_x = static_cast<int64_t>(dx) + dw;
+    int64_t end_y = static_cast<int64_t>(dy) + dh;
+    if (end_x < 640) end_x = 640;
+    if (end_x > 4096) end_x = 4096;
+    if (end_y < 480) end_y = 480;
+    if (end_y > 4096) end_y = 4096;
+    const uint32_t want_w = static_cast<uint32_t>(end_x);
+    const uint32_t want_h = static_cast<uint32_t>(end_y);
+    if (_pic.width < want_w || _pic.height < want_h || _pic.pixels.size() != static_cast<size_t>(_pic.width) * _pic.height) {
+        _pic.width = want_w;
+        _pic.height = want_h;
+        _pic.pixels.assign(static_cast<size_t>(_pic.width) * _pic.height, 0xFF000000u);
+    }
+
+    const uint64_t step_x = (static_cast<uint64_t>(static_cast<uint32_t>(sw)) << 16) / static_cast<uint32_t>(dw);
+    const uint64_t step_y = (static_cast<uint64_t>(static_cast<uint32_t>(sh)) << 16) / static_cast<uint32_t>(dh);
+    const int32_t y_start = dy < 0 ? -dy : 0;
+    const int32_t y_end = (static_cast<int64_t>(dy) + dh > static_cast<int64_t>(_pic.height))
+                              ? (static_cast<int32_t>(_pic.height) - dy)
+                              : dh;
+    const int32_t x_start = dx < 0 ? -dx : 0;
+    const int32_t x_end = (static_cast<int64_t>(dx) + dw > static_cast<int64_t>(_pic.width))
+                              ? (static_cast<int32_t>(_pic.width) - dx)
+                              : dw;
+    if (x_start >= x_end || y_start >= y_end) return;
+
+    uint64_t acc_y = static_cast<uint64_t>(y_start) * step_y;
+    for (int32_t y = y_start; y < y_end; ++y, acc_y += step_y) {
+        const int32_t ry = sy + static_cast<int32_t>(acc_y >> 16);
+        if (ry < 0 || ry >= static_cast<int32_t>(src.height)) continue;
+        const uint32_t src_row = src.top_down ? static_cast<uint32_t>(ry) : (src.height - 1u - static_cast<uint32_t>(ry));
+        const uint8_t* row = sp + static_cast<size_t>(src_row) * src.pitch;
+        uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(dy + y) * _pic.width;
+        uint64_t acc_x = static_cast<uint64_t>(x_start) * step_x;
+        if (src.bpp == 8u) {
+            for (int32_t x = x_start; x < x_end; ++x, acc_x += step_x) {
+                const int32_t rx = sx + static_cast<int32_t>(acc_x >> 16);
+                if (rx >= 0 && rx < static_cast<int32_t>(src.width)) dst[dx + x] = 0xFF000000u | src.palette[row[rx]];
+            }
+        } else if (src.bpp == 16u) {
+            for (int32_t x = x_start; x < x_end; ++x, acc_x += step_x) {
+                const int32_t rx = sx + static_cast<int32_t>(acc_x >> 16);
+                if (rx >= 0 && rx < static_cast<int32_t>(src.width)) {
+                    uint16_t p = 0;
+                    memcpy(&p, row + static_cast<size_t>(rx) * 2u, 2u);
+                    const uint32_t r5 = (p >> 10) & 0x1Fu, g5 = (p >> 5) & 0x1Fu, b5 = p & 0x1Fu;
+                    dst[dx + x] = 0xFF000000u | (((r5 << 3) | (r5 >> 2)) << 16) | (((g5 << 3) | (g5 >> 2)) << 8) | ((b5 << 3) | (b5 >> 2));
+                }
+            }
+        } else if (src.bpp == 24u) {
+            for (int32_t x = x_start; x < x_end; ++x, acc_x += step_x) {
+                const int32_t rx = sx + static_cast<int32_t>(acc_x >> 16);
+                if (rx >= 0 && rx < static_cast<int32_t>(src.width)) {
+                    const uint32_t b = row[static_cast<size_t>(rx) * 3u + 0u];
+                    const uint32_t g = row[static_cast<size_t>(rx) * 3u + 1u];
+                    const uint32_t r = row[static_cast<size_t>(rx) * 3u + 2u];
+                    dst[dx + x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                }
+            }
+        } else {
+            for (int32_t x = x_start; x < x_end; ++x, acc_x += step_x) {
+                const int32_t rx = sx + static_cast<int32_t>(acc_x >> 16);
+                if (rx >= 0 && rx < static_cast<int32_t>(src.width)) {
+                    uint32_t p = 0;
+                    memcpy(&p, row + static_cast<size_t>(rx) * 4u, 4u);
+                    dst[dx + x] = 0xFF000000u | (p & 0x00FFFFFFu);
+                }
+            }
         }
     }
     if (_allow_window) {
@@ -704,38 +929,49 @@ void Win::present_gdi_bitmap(const GdiBitmap& src, int32_t dx, int32_t dy, int32
 
 uint32_t Win::gdi_bit_blt(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t dst_dc_h = arg(regs, 0);
-    const int32_t  dx       = static_cast<int32_t>(arg(regs, 1));
-    const int32_t  dy       = static_cast<int32_t>(arg(regs, 2));
-    const int32_t  w        = static_cast<int32_t>(arg(regs, 3));
-    const int32_t  h        = static_cast<int32_t>(arg(regs, 4));
+    int32_t dx              = static_cast<int32_t>(arg(regs, 1));
+    int32_t dy              = static_cast<int32_t>(arg(regs, 2));
+    int32_t w               = static_cast<int32_t>(arg(regs, 3));
+    int32_t h               = static_cast<int32_t>(arg(regs, 4));
     const uint32_t src_dc_h = arg(regs, 5);
-    const int32_t  sx       = static_cast<int32_t>(arg(regs, 6));
-    const int32_t  sy       = static_cast<int32_t>(arg(regs, 7));
+    int32_t sx              = static_cast<int32_t>(arg(regs, 6));
+    int32_t sy              = static_cast<int32_t>(arg(regs, 7));
 
     HandleObj* sdc = get_handle(src_dc_h, HandleKind::kDc);
     HandleObj* sbmp = (sdc && sdc->aux1) ? get_handle(sdc->aux1, HandleKind::kBitmap) : nullptr;
-    if (!sbmp || !sbmp->dib) return 1u;
+    if (!sbmp || !sbmp->dib || w <= 0 || h <= 0) return 1u;
 
     HandleObj* ddc = get_handle(dst_dc_h, HandleKind::kDc);
     HandleObj* dbmp = (ddc && ddc->aux1) ? get_handle(ddc->aux1, HandleKind::kBitmap) : nullptr;
     if (dbmp && dbmp->dib && dbmp->dib->bpp == sbmp->dib->bpp) {
-        // Memory DC -> Memory DC copy
+        // Memory DC -> Memory DC copy (pre-clipped row memcpy)
         const GdiBitmap& s = *sbmp->dib;
         GdiBitmap& d = *dbmp->dib;
-        const uint8_t* sp = gptr(s.bits_va, s.pitch * s.height);
-        uint8_t* dp = gptr(d.bits_va, d.pitch * d.height);
+        const uint64_t s_total = static_cast<uint64_t>(s.pitch) * s.height;
+        const uint64_t d_total = static_cast<uint64_t>(d.pitch) * d.height;
+        if (s_total > _arena_size || d_total > _arena_size) return 1u;
+        const uint8_t* sp = gptr(s.bits_va, static_cast<uint32_t>(s_total));
+        uint8_t* dp = gptr(d.bits_va, static_cast<uint32_t>(d_total));
         if (sp && dp) {
-            const uint32_t by = s.bpp / 8u;
-            for (int32_t y = 0; y < h; ++y) {
-                const int32_t ry = sy + y, ty = dy + y;
-                if (ry < 0 || ry >= static_cast<int32_t>(s.height) || ty < 0 || ty >= static_cast<int32_t>(d.height)) continue;
-                const uint32_t sr = s.top_down ? static_cast<uint32_t>(ry) : (s.height - 1u - static_cast<uint32_t>(ry));
-                const uint32_t dr = d.top_down ? static_cast<uint32_t>(ty) : (d.height - 1u - static_cast<uint32_t>(ty));
-                for (int32_t x = 0; x < w; ++x) {
-                    const int32_t rx = sx + x, tx = dx + x;
-                    if (rx < 0 || rx >= static_cast<int32_t>(s.width) || tx < 0 || tx >= static_cast<int32_t>(d.width)) continue;
-                    memcpy(dp + dr * d.pitch + static_cast<uint32_t>(tx) * by,
-                           sp + sr * s.pitch + static_cast<uint32_t>(rx) * by, by);
+            if (sx < 0) { dx -= sx; w += sx; sx = 0; }
+            if (sy < 0) { dy -= sy; h += sy; sy = 0; }
+            if (dx < 0) { sx -= dx; w += dx; dx = 0; }
+            if (dy < 0) { sy -= dy; h += dy; dy = 0; }
+            if (sx + w > static_cast<int32_t>(s.width))  w = static_cast<int32_t>(s.width) - sx;
+            if (sy + h > static_cast<int32_t>(s.height)) h = static_cast<int32_t>(s.height) - sy;
+            if (dx + w > static_cast<int32_t>(d.width))  w = static_cast<int32_t>(d.width) - dx;
+            if (dy + h > static_cast<int32_t>(d.height)) h = static_cast<int32_t>(d.height) - dy;
+            if (w > 0 && h > 0) {
+                const size_t by = s.bpp / 8u;
+                const size_t row_bytes = static_cast<size_t>(w) * by;
+                for (int32_t y = 0; y < h; ++y) {
+                    const uint32_t ry = static_cast<uint32_t>(sy + y);
+                    const uint32_t ty = static_cast<uint32_t>(dy + y);
+                    const uint32_t sr = s.top_down ? ry : (s.height - 1u - ry);
+                    const uint32_t dr = d.top_down ? ty : (d.height - 1u - ty);
+                    memmove(dp + static_cast<size_t>(dr) * d.pitch + static_cast<size_t>(dx) * by,
+                            sp + static_cast<size_t>(sr) * s.pitch + static_cast<size_t>(sx) * by,
+                            row_bytes);
                 }
             }
         }
@@ -774,80 +1010,346 @@ uint32_t Win::ws_startup(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::ws_cleanup(Machine&, abi::x86::VmRegs&) { return 0u; }
 uint32_t Win::ws_get_last_error(Machine&, abi::x86::VmRegs&) { return _wsa_error; }
 
+int Win::get_socket_fd(uint32_t h) {
+    HandleObj* o = get_handle(h, HandleKind::kSocket);
+    if (!o || o->fd < 0) {
+        _wsa_error = 10038u; // WSAENOTSOCK
+        return -1;
+    }
+    return o->fd;
+}
+
+namespace {
+
+bool parse_guest_sockaddr_in(const Win& w, uint32_t sa_va, uint32_t len, sockaddr_in& out) {
+    if (len < sizeof(sockaddr_in) || len > sizeof(sockaddr_storage)) return false;
+    const uint8_t* p = w.gptr(sa_va, len);
+    if (!p) return false;
+    memset(&out, 0, sizeof(out));
+    memcpy(&out, p, sizeof(sockaddr_in));
+    return out.sin_family == AF_INET;
+}
+
+} // namespace
+
 uint32_t Win::ws_socket(Machine&, abi::x86::VmRegs& regs) {
-    const int fd = ::socket(static_cast<int>(arg(regs, 0)), static_cast<int>(arg(regs, 1)), static_cast<int>(arg(regs, 2)));
-    if (fd < 0) { _wsa_error = static_cast<uint32_t>(errno); return 0xFFFFFFFFu; }
-    return static_cast<uint32_t>(fd);
+    const int af    = static_cast<int>(arg(regs, 0));
+    const int type  = static_cast<int>(arg(regs, 1));
+    const int proto = static_cast<int>(arg(regs, 2));
+    if (af != AF_INET || (type != SOCK_STREAM && type != SOCK_DGRAM)) {
+        _wsa_error = 10047u; // WSAEAFNOSUPPORT
+        return 0xFFFFFFFFu;
+    }
+    if (proto != 0 &&
+        !((type == SOCK_STREAM && proto == IPPROTO_TCP) || (type == SOCK_DGRAM && proto == IPPROTO_UDP))) {
+        _wsa_error = 10043u; // WSAEPROTONOSUPPORT
+        return 0xFFFFFFFFu;
+    }
+    int fd = ::socket(AF_INET, type | SOCK_CLOEXEC, proto);
+    if (fd < 0 && errno == EINVAL) {
+        fd = ::socket(AF_INET, type, proto);
+        if (fd >= 0) (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    if (fd < 0) {
+        _wsa_error = static_cast<uint32_t>(errno);
+        return 0xFFFFFFFFu;
+    }
+    HandleObj o;
+    o.kind = HandleKind::kSocket;
+    o.fd = fd;
+    const uint32_t h = alloc_handle(std::move(o));
+    if (!h) {
+        ::close(fd);
+        _wsa_error = 10024u; // WSAEMFILE
+        return 0xFFFFFFFFu;
+    }
+    _wsa_error = 0u;
+    return h;
 }
 uint32_t Win::ws_closesocket(Machine&, abi::x86::VmRegs& regs) {
-    return ::close(static_cast<int>(arg(regs, 0))) == 0 ? 0u : 0xFFFFFFFFu;
+    const uint32_t h = arg(regs, 0);
+    if (!get_handle(h, HandleKind::kSocket)) {
+        _wsa_error = 10038u; // WSAENOTSOCK
+        return 0xFFFFFFFFu;
+    }
+    return close_handle(h) ? 0u : 0xFFFFFFFFu;
 }
 uint32_t Win::ws_bind(Machine&, abi::x86::VmRegs& regs) {
-    const uint32_t len = arg(regs, 2);
-    const uint8_t* sa = gptr(arg(regs, 1), len);
-    if (!sa) return 0xFFFFFFFFu;
-    return ::bind(static_cast<int>(arg(regs, 0)), reinterpret_cast<const sockaddr*>(sa), len) == 0 ? 0u : 0xFFFFFFFFu;
+    const int fd = get_socket_fd(arg(regs, 0));
+    if (fd < 0) return 0xFFFFFFFFu;
+    sockaddr_in sin{};
+    if (!parse_guest_sockaddr_in(*this, arg(regs, 1), arg(regs, 2), sin)) {
+        _wsa_error = 10022u; // WSAEINVAL
+        return 0xFFFFFFFFu;
+    }
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)) != 0) {
+        _wsa_error = static_cast<uint32_t>(errno);
+        return 0xFFFFFFFFu;
+    }
+    return 0u;
 }
 uint32_t Win::ws_listen(Machine&, abi::x86::VmRegs& regs) {
-    return ::listen(static_cast<int>(arg(regs, 0)), static_cast<int>(arg(regs, 1))) == 0 ? 0u : 0xFFFFFFFFu;
+    const int fd = get_socket_fd(arg(regs, 0));
+    if (fd < 0) return 0xFFFFFFFFu;
+    if (::listen(fd, static_cast<int>(arg(regs, 1))) != 0) {
+        _wsa_error = static_cast<uint32_t>(errno);
+        return 0xFFFFFFFFu;
+    }
+    return 0u;
 }
 uint32_t Win::ws_accept(Machine&, abi::x86::VmRegs& regs) {
+    const int fd = get_socket_fd(arg(regs, 0));
+    if (fd < 0) return 0xFFFFFFFFu;
     sockaddr_storage ss{};
     socklen_t sl = sizeof(ss);
-    const int cfd = ::accept(static_cast<int>(arg(regs, 0)), reinterpret_cast<sockaddr*>(&ss), &sl);
-    if (cfd < 0) return 0xFFFFFFFFu;
+    int cfd = ::accept4(fd, reinterpret_cast<sockaddr*>(&ss), &sl, SOCK_CLOEXEC);
+    if (cfd < 0 && errno == ENOSYS) {
+        cfd = ::accept(fd, reinterpret_cast<sockaddr*>(&ss), &sl);
+        if (cfd >= 0) (void)::fcntl(cfd, F_SETFD, FD_CLOEXEC);
+    }
+    if (cfd < 0) {
+        _wsa_error = static_cast<uint32_t>(errno);
+        return 0xFFFFFFFFu;
+    }
+    HandleObj o;
+    o.kind = HandleKind::kSocket;
+    o.fd = cfd;
+    const uint32_t ch = alloc_handle(std::move(o));
+    if (!ch) {
+        ::close(cfd);
+        _wsa_error = 10024u;
+        return 0xFFFFFFFFu;
+    }
     if (const uint32_t ava = arg(regs, 1), lva = arg(regs, 2); ava && lva) {
         const uint32_t cap = rd32(lva);
         const uint32_t n = sl < cap ? sl : cap;
         if (uint8_t* dst = gptr(ava, n)) memcpy(dst, &ss, n);
         wr32(lva, n);
     }
-    return static_cast<uint32_t>(cfd);
+    return ch;
 }
 uint32_t Win::ws_connect(Machine&, abi::x86::VmRegs& regs) {
-    const uint32_t len = arg(regs, 2);
-    const uint8_t* sa = gptr(arg(regs, 1), len);
-    if (!sa) return 0xFFFFFFFFu;
-    return ::connect(static_cast<int>(arg(regs, 0)), reinterpret_cast<const sockaddr*>(sa), len) == 0 ? 0u : 0xFFFFFFFFu;
+    const int fd = get_socket_fd(arg(regs, 0));
+    if (fd < 0) return 0xFFFFFFFFu;
+    sockaddr_in sin{};
+    if (!parse_guest_sockaddr_in(*this, arg(regs, 1), arg(regs, 2), sin)) {
+        _wsa_error = 10022u;
+        return 0xFFFFFFFFu;
+    }
+    if (::connect(fd, reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)) != 0) {
+        _wsa_error = static_cast<uint32_t>(errno);
+        return 0xFFFFFFFFu;
+    }
+    return 0u;
 }
 uint32_t Win::ws_send(Machine&, abi::x86::VmRegs& regs) {
+    const int fd = get_socket_fd(arg(regs, 0));
+    if (fd < 0) return 0xFFFFFFFFu;
     const uint32_t len = arg(regs, 2);
-    const uint8_t* p = gptr(arg(regs, 1), len);
-    if (!p) return 0xFFFFFFFFu;
-    const ssize_t n = ::send(static_cast<int>(arg(regs, 0)), p, len, static_cast<int>(arg(regs, 3)));
-    return n < 0 ? 0xFFFFFFFFu : static_cast<uint32_t>(n);
+    const uint8_t* p = len ? gptr(arg(regs, 1), len) : nullptr;
+    if (len && !p) return 0xFFFFFFFFu;
+    const ssize_t n = len ? ::send(fd, p, len, 0) : 0;
+    if (n < 0) { _wsa_error = static_cast<uint32_t>(errno); return 0xFFFFFFFFu; }
+    return static_cast<uint32_t>(n);
 }
 uint32_t Win::ws_recv(Machine&, abi::x86::VmRegs& regs) {
+    const int fd = get_socket_fd(arg(regs, 0));
+    if (fd < 0) return 0xFFFFFFFFu;
     const uint32_t len = arg(regs, 2);
-    uint8_t* p = gptr(arg(regs, 1), len);
-    if (!p) return 0xFFFFFFFFu;
-    const ssize_t n = ::recv(static_cast<int>(arg(regs, 0)), p, len, static_cast<int>(arg(regs, 3)));
-    return n < 0 ? 0xFFFFFFFFu : static_cast<uint32_t>(n);
+    uint8_t* p = len ? gptr(arg(regs, 1), len) : nullptr;
+    if (len && !p) return 0xFFFFFFFFu;
+    const int flags = (arg(regs, 3) & 0x2u /* MSG_PEEK */) ? MSG_PEEK : 0;
+    const ssize_t n = len ? ::recv(fd, p, len, flags) : 0;
+    if (n < 0) { _wsa_error = static_cast<uint32_t>(errno); return 0xFFFFFFFFu; }
+    return static_cast<uint32_t>(n);
 }
 uint32_t Win::ws_sendto(Machine&, abi::x86::VmRegs& regs) {
-    const uint32_t len = arg(regs, 2), tolen = arg(regs, 5);
-    const uint8_t* p = gptr(arg(regs, 1), len);
-    const uint8_t* to = gptr(arg(regs, 4), tolen);
-    if (!p || !to) return 0xFFFFFFFFu;
-    const ssize_t n = ::sendto(static_cast<int>(arg(regs, 0)), p, len, static_cast<int>(arg(regs, 3)),
-                               reinterpret_cast<const sockaddr*>(to), tolen);
-    return n < 0 ? 0xFFFFFFFFu : static_cast<uint32_t>(n);
+    const int fd = get_socket_fd(arg(regs, 0));
+    if (fd < 0) return 0xFFFFFFFFu;
+    const uint32_t len = arg(regs, 2);
+    const uint8_t* p = len ? gptr(arg(regs, 1), len) : nullptr;
+    if (len && !p) return 0xFFFFFFFFu;
+    sockaddr_in sin{};
+    if (!parse_guest_sockaddr_in(*this, arg(regs, 4), arg(regs, 5), sin)) {
+        _wsa_error = 10022u;
+        return 0xFFFFFFFFu;
+    }
+    const ssize_t n = ::sendto(fd, p, len, 0, reinterpret_cast<const sockaddr*>(&sin), sizeof(sin));
+    if (n < 0) { _wsa_error = static_cast<uint32_t>(errno); return 0xFFFFFFFFu; }
+    return static_cast<uint32_t>(n);
 }
 uint32_t Win::ws_recvfrom(Machine&, abi::x86::VmRegs& regs) {
+    const int fd = get_socket_fd(arg(regs, 0));
+    if (fd < 0) return 0xFFFFFFFFu;
     const uint32_t len = arg(regs, 2);
-    uint8_t* p = gptr(arg(regs, 1), len);
-    if (!p) return 0xFFFFFFFFu;
+    uint8_t* p = len ? gptr(arg(regs, 1), len) : nullptr;
+    if (len && !p) return 0xFFFFFFFFu;
+    const int flags = (arg(regs, 3) & 0x2u /* MSG_PEEK */) ? MSG_PEEK : 0;
     sockaddr_storage ss{};
     socklen_t sl = sizeof(ss);
-    const ssize_t n = ::recvfrom(static_cast<int>(arg(regs, 0)), p, len, static_cast<int>(arg(regs, 3)),
-                                 reinterpret_cast<sockaddr*>(&ss), &sl);
-    if (n < 0) return 0xFFFFFFFFu;
+    const ssize_t n = ::recvfrom(fd, p, len, flags, reinterpret_cast<sockaddr*>(&ss), &sl);
+    if (n < 0) { _wsa_error = static_cast<uint32_t>(errno); return 0xFFFFFFFFu; }
     if (const uint32_t fva = arg(regs, 4), lva = arg(regs, 5); fva && lva) {
         const uint32_t cap = rd32(lva), cpy = sl < cap ? sl : cap;
         if (uint8_t* dst = gptr(fva, cpy)) memcpy(dst, &ss, cpy);
         wr32(lva, cpy);
     }
     return static_cast<uint32_t>(n);
+}
+uint32_t Win::ws_select(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t rd_va = arg(regs, 1);
+    const uint32_t wr_va = arg(regs, 2);
+    const uint32_t ex_va = arg(regs, 3);
+    const uint32_t tv_va = arg(regs, 4);
+
+    struct SelItem { uint32_t h; int fd; short ev; };
+    std::vector<SelItem> items;
+    auto add_set = [&](uint32_t set_va, short ev) {
+        if (!set_va || !gptr(set_va, 4u)) return;
+        uint32_t cnt = rd32(set_va);
+        if (cnt > 64u) cnt = 64u;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const uint32_t h = rd32(set_va + 4u + i * 4u);
+            const int fd = get_socket_fd(h);
+            if (fd < 0) continue;
+            bool found = false;
+            for (SelItem& it : items) {
+                if (it.h == h) { it.ev = static_cast<short>(it.ev | ev); found = true; break; }
+            }
+            if (!found) items.push_back({h, fd, ev});
+        }
+    };
+    add_set(rd_va, POLLIN);
+    add_set(wr_va, POLLOUT);
+    add_set(ex_va, 0);
+
+    int timeout_ms = 0;
+    if (tv_va && gptr(tv_va, 8u)) {
+        const int32_t sec = static_cast<int32_t>(rd32(tv_va + 0u));
+        const int32_t usec = static_cast<int32_t>(rd32(tv_va + 4u));
+        if (sec < 0 || usec < 0) { _wsa_error = 10022u; return 0xFFFFFFFFu; }
+        const int64_t ms = static_cast<int64_t>(sec) * 1000 + (usec + 999) / 1000;
+        timeout_ms = ms > 50 ? 50 : static_cast<int>(ms);
+    } else {
+        timeout_ms = 20;
+    }
+
+    std::vector<pollfd> pfds(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+        pfds[i].fd = items[i].fd;
+        pfds[i].events = items[i].ev;
+        pfds[i].revents = 0;
+    }
+    const int rc = pfds.empty() ? 0 : ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), timeout_ms);
+    if (rc < 0) {
+        _wsa_error = static_cast<uint32_t>(errno);
+        return 0xFFFFFFFFu;
+    }
+
+    uint32_t total = 0;
+    auto write_set = [&](uint32_t set_va, short mask) {
+        if (!set_va || !gptr(set_va, 4u)) return;
+        uint32_t out_cnt = 0;
+        for (size_t i = 0; i < items.size() && out_cnt < 64u; ++i) {
+            if ((items[i].ev & mask) && (pfds[i].revents & mask)) {
+                wr32(set_va + 4u + out_cnt * 4u, items[i].h);
+                ++out_cnt;
+                ++total;
+            }
+        }
+        wr32(set_va, out_cnt);
+    };
+    write_set(rd_va, POLLIN);
+    write_set(wr_va, POLLOUT);
+    if (ex_va && gptr(ex_va, 4u)) wr32(ex_va, 0u);
+    return total;
+}
+uint32_t Win::ws_ioctlsocket(Machine&, abi::x86::VmRegs& regs) {
+    const int fd = get_socket_fd(arg(regs, 0));
+    if (fd < 0) return 0xFFFFFFFFu;
+    const uint32_t cmd = arg(regs, 1);
+    const uint32_t argp = arg(regs, 2);
+    if (!argp || !gptr(argp, 4u)) { _wsa_error = 10014u; return 0xFFFFFFFFu; }
+    constexpr uint32_t kWinFionbio  = 0x8004667Eu;
+    constexpr uint32_t kWinFionread = 0x4004667Fu;
+    if (cmd == kWinFionbio) {
+        const uint32_t nb = rd32(argp);
+        const int fl = ::fcntl(fd, F_GETFL);
+        if (fl < 0 || ::fcntl(fd, F_SETFL, nb ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK)) < 0) {
+            _wsa_error = static_cast<uint32_t>(errno);
+            return 0xFFFFFFFFu;
+        }
+        return 0u;
+    }
+    if (cmd == kWinFionread) {
+        int avail = 0;
+        if (::ioctl(fd, FIONREAD, &avail) != 0) avail = 0;
+        wr32(argp, avail > 0 ? static_cast<uint32_t>(avail) : 0u);
+        return 0u;
+    }
+    _wsa_error = 10022u;
+    return 0xFFFFFFFFu;
+}
+uint32_t Win::ws_setsockopt(Machine&, abi::x86::VmRegs& regs) {
+    const int fd = get_socket_fd(arg(regs, 0));
+    if (fd < 0) return 0xFFFFFFFFu;
+    const uint32_t wlevel = arg(regs, 1);
+    const uint32_t wopt   = arg(regs, 2);
+    const uint32_t val_va = arg(regs, 3);
+    const uint32_t vlen   = arg(regs, 4);
+    if (vlen > 64u || (vlen && !gptr(val_va, vlen))) { _wsa_error = 10014u; return 0xFFFFFFFFu; }
+    if (wlevel == 0xFFFFu /* Win32 SOL_SOCKET */) {
+        int hopt = -1;
+        switch (wopt) {
+        case 0x0004u: hopt = SO_REUSEADDR; break;
+        case 0x0020u: hopt = SO_BROADCAST; break;
+        case 0x1001u: hopt = SO_SNDBUF;    break;
+        case 0x1002u: hopt = SO_RCVBUF;    break;
+        default: return 0u; // silently accept benign WinSock options
+        }
+        if (::setsockopt(fd, SOL_SOCKET, hopt, vlen ? gptr(val_va, vlen) : nullptr, vlen) != 0) {
+            _wsa_error = static_cast<uint32_t>(errno);
+            return 0xFFFFFFFFu;
+        }
+        return 0u;
+    }
+    return 0u;
+}
+uint32_t Win::ws_getsockopt(Machine&, abi::x86::VmRegs& regs) {
+    const int fd = get_socket_fd(arg(regs, 0));
+    if (fd < 0) return 0xFFFFFFFFu;
+    const uint32_t wlevel = arg(regs, 1);
+    const uint32_t wopt   = arg(regs, 2);
+    const uint32_t val_va = arg(regs, 3);
+    const uint32_t len_va = arg(regs, 4);
+    if (!val_va || !len_va || !gptr(len_va, 4u)) { _wsa_error = 10014u; return 0xFFFFFFFFu; }
+    uint32_t cap = rd32(len_va);
+    if (cap > 64u) cap = 64u;
+    uint8_t* dst = cap ? gptr(val_va, cap) : nullptr;
+    if (cap && !dst) { _wsa_error = 10014u; return 0xFFFFFFFFu; }
+    if (wlevel == 0xFFFFu) {
+        int hopt = -1;
+        switch (wopt) {
+        case 0x0004u: hopt = SO_REUSEADDR; break;
+        case 0x0020u: hopt = SO_BROADCAST; break;
+        case 0x1001u: hopt = SO_SNDBUF;    break;
+        case 0x1002u: hopt = SO_RCVBUF;    break;
+        case 0x1007u: hopt = SO_ERROR;     break;
+        default:
+            if (cap >= 4u) wr32(val_va, 0u);
+            wr32(len_va, cap >= 4u ? 4u : cap);
+            return 0u;
+        }
+        socklen_t sl = cap;
+        if (::getsockopt(fd, SOL_SOCKET, hopt, dst, &sl) != 0) {
+            _wsa_error = static_cast<uint32_t>(errno);
+            return 0xFFFFFFFFu;
+        }
+        wr32(len_va, sl);
+        return 0u;
+    }
+    if (cap >= 4u) wr32(val_va, 0u);
+    return 0u;
 }
 uint32_t Win::ws_htons(Machine&, abi::x86::VmRegs& regs) {
     const uint16_t v = static_cast<uint16_t>(arg(regs, 0));

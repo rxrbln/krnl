@@ -48,9 +48,12 @@ void VirtioGpu::give(uint32_t i, const Chain& chain, size_t written) {
 }
 
 void VirtioGpu::work() {
+    constexpr uint32_t kBatch = 16;
+    Chain batch[kBatch];
+    size_t batch_written[kBatch]{};
     for (;;) {
         const uint32_t seen = _work.count();
-        bool shown = false;
+        bool shown = false, dirty = false, poll_events = false;
         {
             Guard guard(_mutex);
             uint32_t ctrl_limit = 0, cursor_limit = 0;
@@ -63,15 +66,28 @@ void VirtioGpu::work() {
                 cursor_limit = queue(kVgpuCursorQueue).size;
             }
             bool ctrl_any = false;
-            Chain chain;
-            for (uint32_t popped = 0; popped < ctrl_limit && take(kVgpuControlQueue, chain); ++popped) {
-                VgpuCtrlHdr request{}, header{};
-                size_t written = sizeof(header);
-                header.type = chain.get(0, request) ? control(chain, chain, written) : uint32_t{kVgpuRespErrUnspec};
-                if (request.flags & kVgpuFlagFence) header.flags = kVgpuFlagFence, header.fence_id = request.fence_id, header.ctx_id = request.ctx_id;
-                Guard qg(queue(kVgpuControlQueue).mutex);
-                queue(kVgpuControlQueue).put(_vm, chain.head(), chain.put(0, header) ? written : 0);
+            for (uint32_t total = 0; total < ctrl_limit;) {
+                uint32_t n = 0;
+                const uint32_t want = ctrl_limit - total < kBatch ? ctrl_limit - total : kBatch;
+                {
+                    Guard qg(queue(kVgpuControlQueue).mutex);
+                    while (n < want && running() && queue(kVgpuControlQueue).pop(_vm, batch[n])) ++n;
+                }
+                if (!n) break;
+                for (uint32_t k = 0; k < n; ++k) {
+                    VgpuCtrlHdr request{}, header{};
+                    size_t written = sizeof(header);
+                    header.type = batch[k].get(0, request) ? control(batch[k], batch[k], written) : uint32_t{kVgpuRespErrUnspec};
+                    if (request.flags & kVgpuFlagFence) header.flags = kVgpuFlagFence, header.fence_id = request.fence_id, header.ctx_id = request.ctx_id;
+                    batch_written[k] = batch[k].put(0, header) ? written : 0;
+                }
+                {
+                    Guard qg(queue(kVgpuControlQueue).mutex);
+                    for (uint32_t k = 0; k < n; ++k) queue(kVgpuControlQueue).put(_vm, batch[k].head(), batch_written[k]);
+                }
                 ctrl_any = true;
+                total += n;
+                if (n < want) break;
             }
             if (ctrl_any) {
                 Guard qg(queue(kVgpuControlQueue).mutex);
@@ -79,11 +95,22 @@ void VirtioGpu::work() {
                 interrupt(kVgpuControlQueue);
             }
             bool cursor_any = false;
-            for (uint32_t popped = 0; popped < cursor_limit && take(kVgpuCursorQueue, chain); ++popped) {
-                cursor(chain);
-                Guard qg(queue(kVgpuCursorQueue).mutex);
-                queue(kVgpuCursorQueue).put(_vm, chain.head(), 0);
+            for (uint32_t total = 0; total < cursor_limit;) {
+                uint32_t n = 0;
+                const uint32_t want = cursor_limit - total < kBatch ? cursor_limit - total : kBatch;
+                {
+                    Guard qg(queue(kVgpuCursorQueue).mutex);
+                    while (n < want && running() && queue(kVgpuCursorQueue).pop(_vm, batch[n])) ++n;
+                }
+                if (!n) break;
+                for (uint32_t k = 0; k < n; ++k) cursor(batch[k]);
+                {
+                    Guard qg(queue(kVgpuCursorQueue).mutex);
+                    for (uint32_t k = 0; k < n; ++k) queue(kVgpuCursorQueue).put(_vm, batch[k].head(), 0);
+                }
                 cursor_any = true;
+                total += n;
+                if (n < want) break;
             }
             if (cursor_any) {
                 Guard qg(queue(kVgpuCursorQueue).mutex);
@@ -93,16 +120,18 @@ void VirtioGpu::work() {
             const uint64_t now = now_ns();
             if (now >= _next_frame) {
                 if (_dirty) show();
-                events();
+                poll_events = true;
                 _next_frame = now + kFrameNs;
             }
             shown = _window.shown();
+            dirty = _dirty;
             for (const uint32_t i : {uint32_t{kVgpuControlQueue}, uint32_t{kVgpuCursorQueue}}) {
                 Guard queue_guard(queue(i).mutex);
                 if (running() && queue(i).ask(_vm, true)) _work.signal();
             }
         }
-        _work.wait(seen, shown || _dirty ? kFrameNs : kNever);
+        if (poll_events) events();
+        _work.wait(seen, shown || dirty ? kFrameNs : kNever);
     }
 }
 
@@ -245,17 +274,40 @@ bool VirtioGpu::read_backing(const Resource& r, uint64_t at, void* to, size_t n)
     return n == 0;
 }
 
-// The bytes of a pixel as the guest has them, to 0xAARRGGBB
-static uint32_t to_argb(uint32_t v, uint32_t format) {
+// Convert a row of guest pixels in `format` in-place to 0xAARRGGBB (switch hoisted outside pixel loop).
+static void convert_row(uint32_t* row, uint32_t width, uint32_t format) {
     switch (format) {
-    case kVgpuFmtB8G8R8A8Unorm2d: return v;
-    case kVgpuFmtB8G8R8X8Unorm2d: return v | 0xFF000000u;
-    case kVgpuFmtA8R8G8B8Unorm2d: return __builtin_bswap32(v);
-    case kVgpuFmtX8R8G8B8Unorm2d: return __builtin_bswap32(v) | 0xFF000000u;
-    case kVgpuFmtR8G8B8A8Unorm2d: return (v & 0xFF00FF00u) | (v >> 16 & 0xFFu) | (v & 0xFFu) << 16;
-    case kVgpuFmtR8G8B8X8Unorm2d: return (v & 0x0000FF00u) | (v >> 16 & 0xFFu) | (v & 0xFFu) << 16 | 0xFF000000u;
-    case kVgpuFmtA8B8G8R8Unorm2d: return v >> 8 | v << 24;
-    default: return v >> 8 | 0xFF000000u; // X8B8G8R8
+    case kVgpuFmtB8G8R8A8Unorm2d: return;
+    case kVgpuFmtB8G8R8X8Unorm2d:
+        for (uint32_t x = 0; x < width; ++x) row[x] |= 0xFF000000u;
+        return;
+    case kVgpuFmtA8R8G8B8Unorm2d:
+        for (uint32_t x = 0; x < width; ++x) row[x] = __builtin_bswap32(row[x]);
+        return;
+    case kVgpuFmtX8R8G8B8Unorm2d:
+        for (uint32_t x = 0; x < width; ++x) row[x] = __builtin_bswap32(row[x]) | 0xFF000000u;
+        return;
+    case kVgpuFmtR8G8B8A8Unorm2d:
+        for (uint32_t x = 0; x < width; ++x) {
+            const uint32_t v = row[x];
+            row[x] = (v & 0xFF00FF00u) | (v >> 16 & 0xFFu) | (v & 0xFFu) << 16;
+        }
+        return;
+    case kVgpuFmtR8G8B8X8Unorm2d:
+        for (uint32_t x = 0; x < width; ++x) {
+            const uint32_t v = row[x];
+            row[x] = (v & 0x0000FF00u) | (v >> 16 & 0xFFu) | (v & 0xFFu) << 16 | 0xFF000000u;
+        }
+        return;
+    case kVgpuFmtA8B8G8R8Unorm2d:
+        for (uint32_t x = 0; x < width; ++x) {
+            const uint32_t v = row[x];
+            row[x] = v >> 8 | v << 24;
+        }
+        return;
+    default: // X8B8G8R8
+        for (uint32_t x = 0; x < width; ++x) row[x] = row[x] >> 8 | 0xFF000000u;
+        return;
     }
 }
 
@@ -276,6 +328,7 @@ uint32_t VirtioGpu::transfer(const VgpuTransferToHost2d& t) {
         return bi < r->backing.size() || !skip;
     };
     if (t.r.height && row_bytes && !advance(0)) return kVgpuRespErrUnspec;
+    const uint32_t fmt = r->format;
     for (uint32_t y = 0; y < t.r.height; ++y) {
         uint32_t* const row = &r->pixels[size_t{t.r.y + y} * r->width + t.r.x];
         uint8_t* out = reinterpret_cast<uint8_t*>(row);
@@ -291,13 +344,7 @@ uint32_t VirtioGpu::transfer(const VgpuTransferToHost2d& t) {
             out += part, left -= part, boff += part;
             if (boff == e.length) boff = 0, ++bi;
         }
-        if (r->format == kVgpuFmtB8G8R8A8Unorm2d) {
-            // Native 0xAARRGGBB: no per-pixel conversion needed.
-        } else if (r->format == kVgpuFmtB8G8R8X8Unorm2d) {
-            for (uint32_t x = 0; x < t.r.width; ++x) row[x] |= 0xFF000000u;
-        } else {
-            for (uint32_t x = 0; x < t.r.width; ++x) row[x] = to_argb(row[x], r->format);
-        }
+        if (fmt != kVgpuFmtB8G8R8A8Unorm2d) convert_row(row, t.r.width, fmt);
         if (y + 1u < t.r.height && gap && !advance(gap)) return kVgpuRespErrUnspec;
     }
     return kVgpuRespOkNoData;
@@ -356,6 +403,17 @@ void VirtioGpu::show() {
         if (_last_cur_y0 < y0) y0 = _last_cur_y0;
         if (_last_cur_y1 > y1) y1 = _last_cur_y1;
     }
+    _last_cur_shown = _cursor.shown;
+    if (_cursor.shown) {
+        const int32_t top = static_cast<int32_t>(_cursor.y) - static_cast<int32_t>(_cursor.hot_y);
+        const int32_t bot = top + static_cast<int32_t>(kVgpuCursorSize);
+        _last_cur_y0 = top > 0 ? static_cast<uint32_t>(top) : 0u;
+        _last_cur_y1 = bot > 0 ? (static_cast<uint32_t>(bot) < p.height ? static_cast<uint32_t>(bot) : p.height) : 0u;
+        if (_last_cur_y0 < _last_cur_y1) {
+            if (_last_cur_y0 < y0) y0 = _last_cur_y0;
+            if (_last_cur_y1 > y1) y1 = _last_cur_y1;
+        }
+    }
     if (y1 > p.height) y1 = p.height;
     if (y0 < y1) {
         if (_view.x == 0 && p.width == r->width) {
@@ -364,13 +422,6 @@ void VirtioGpu::show() {
             for (uint32_t y = y0; y < y1; ++y)
                 memcpy(&p.pixels[size_t{y} * p.width], &r->pixels[size_t{_view.y + y} * r->width + _view.x], size_t{p.width} * sizeof(uint32_t));
         }
-    }
-    _last_cur_shown = _cursor.shown;
-    if (_cursor.shown) {
-        const int32_t top = static_cast<int32_t>(_cursor.y) - static_cast<int32_t>(_cursor.hot_y);
-        const int32_t bot = top + static_cast<int32_t>(kVgpuCursorSize);
-        _last_cur_y0 = top > 0 ? static_cast<uint32_t>(top) : 0u;
-        _last_cur_y1 = bot > 0 ? (static_cast<uint32_t>(bot) < p.height ? static_cast<uint32_t>(bot) : p.height) : 0u;
     }
     for (uint32_t y = 0; _cursor.shown && y < kVgpuCursorSize; ++y) {
         for (uint32_t x = 0; x < kVgpuCursorSize; ++x) {
@@ -389,11 +440,16 @@ void VirtioGpu::show() {
             to = rb | g;
         }
     }
-    (void)_window.show(p, true);
+    if (y0 < y1) (void)_window.show(p, true, y0, y1);
 }
 
 void VirtioGpu::events() {
+    constexpr uint16_t kInputRelWheel = 8;
     _window.events([this](const abi::WmEvent& e) {
+        if (e.type == Window::kEvWheel) {
+            if (_input && e.a) _input->send(kInputRel, kInputRelWheel, static_cast<uint32_t>(e.a));
+            return;
+        }
         switch (static_cast<abi::WmEvType>(e.type)) {
         case abi::WmEvType::kClose:
             if (_machine) _machine->stop(Machine::Stop::kQuit);
@@ -414,11 +470,17 @@ void VirtioGpu::events() {
             break;
         }
         case abi::WmEvType::kResize: {
-            if (e.a >= 64 && e.b >= 64 && static_cast<uint32_t>(e.a) <= kMaxSide && static_cast<uint32_t>(e.b) <= kMaxSide &&
-                (static_cast<uint32_t>(e.a) != _disp_w || static_cast<uint32_t>(e.b) != _disp_h)) {
-                _disp_w = static_cast<uint32_t>(e.a), _disp_h = static_cast<uint32_t>(e.b);
-                _config.events_read |= 1u; // VIRTIO_GPU_EVENT_DISPLAY
-                config_changed();
+            if (e.a >= 64 && e.b >= 64 && static_cast<uint32_t>(e.a) <= kMaxSide && static_cast<uint32_t>(e.b) <= kMaxSide) {
+                bool changed = false;
+                {
+                    Guard guard(_mutex);
+                    if (static_cast<uint32_t>(e.a) != _disp_w || static_cast<uint32_t>(e.b) != _disp_h) {
+                        _disp_w = static_cast<uint32_t>(e.a), _disp_h = static_cast<uint32_t>(e.b);
+                        _config.events_read |= 1u; // VIRTIO_GPU_EVENT_DISPLAY
+                        changed = true;
+                    }
+                }
+                if (changed) config_changed();
             }
             break;
         }

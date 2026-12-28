@@ -30,6 +30,8 @@ public:
     bool installed() const { return _machine != nullptr; }
     bool active() const { return _active; }
     bool protected_mode() const { return _protected; }
+    uint16_t psp() const { return _psp; }
+    void on_dos_end(uint16_t psp);
 
     void describe(abi::x86::VmRegs& g);             // INT 2Fh, AX=1687h
     void stub(abi::x86::VmRegs& g, uint32_t index); // from real mode
@@ -41,7 +43,7 @@ public:
 private:
     enum Stub : uint32_t { kEnter, kToProtected, kRealReturn, kSaveState, kMouseCallback, kFirstCallback };
     enum Halt : uint32_t { kDefault, kReturn = 256, kExceptionReturn, kToReal, kSaveProtected, kMouseReturn, kDefaultException };
-    enum class Kind : uint8_t { kReflected, kCalled, kRealInterrupt, kInterrupt, kException, kCallback, kMouseCallback };
+    enum class Kind : uint8_t { kReflected, kCalled, kRealInterrupt, kInterrupt, kException, kExtException, kCallback, kMouseCallback };
     static constexpr uint16_t kHostSelector = 1 << 3 | 7;
     static constexpr uint32_t kFirstSelector = 16, kSelectors = 8192;
     static constexpr uint32_t kSlices = 12, kRealSlice = 0x400, kLockedSlice = 0x1000; // stacks for calls into the other mode

@@ -43,7 +43,7 @@ void Sb16::notify_speaker(uint64_t now) {
 void Sb16::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
     if (port >= kAdLibBase) {
         _opl.io(port - kAdLibBase, in, v, now);
-        if (!in && !_active && _opl.active()) notify_extra(now);
+        if (!in && !_active && _opl.active()) notify_extra(now ? now : now_ns());
         return;
     }
     if (Mpu401::has(port)) {
@@ -54,12 +54,12 @@ void Sb16::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
     const uint32_t reg = port - kBase;
     if (reg < kOplPorts) {
         _opl.io(reg, in, v, now);
-        if (!in && !_active && _opl.active()) notify_extra(now);
+        if (!in && !_active && _opl.active()) notify_extra(now ? now : now_ns());
         return;
     }
     if (reg >= 8u && reg < 10u) {
         _opl.io(reg - 8u, in, v, now);
-        if (!in && !_active && _opl.active()) notify_extra(now);
+        if (!in && !_active && _opl.active()) notify_extra(now ? now : now_ns());
         return;
     }
     run(now);
@@ -496,6 +496,20 @@ void Sb16::make(int16_t* to, uint32_t frames) {
 void Sb16::run(uint64_t now) {
     constexpr uint64_t kLongest = kNsPerSecond / 10, kPause = kNsPerSecond / 2, kIrqGrace = kNsPerSecond / 500;
     _now = now;
+    if (_active && !_midi_reads) {
+        const uint32_t cur_rate = _rate ? _rate : 22050u;
+        const uint64_t dt = now > _time ? now - _time : 0u;
+        if (dt < (64ull * kNsPerSecond) / cur_rate) {
+            bool block_due = false;
+            if (dt && _transfer.on && !_transfer.paused && _transfer.packed >= 1u) {
+                const uint64_t bf = (uint64_t{_transfer.left} * _transfer.packed + _transfer.samples() - 1u) / _transfer.samples();
+                const uint64_t end_dt = (bf * kNsPerSecond + cur_rate - 1u) / cur_rate;
+                block_due = dt >= end_dt;
+            }
+            if (!block_due && now < _opl.due() && now < _midi.due() && now < _mpu.due() && (!_gus || now < _gus->due()))
+                return;
+        }
+    }
     _opl.run(now), _midi.run(now), _mpu.tick(now);
     if (_gus) _gus->tick(now);
     take_midi();
@@ -524,8 +538,8 @@ void Sb16::run(uint64_t now) {
     const uint32_t want = _out.frames_in(dt);
     const uint32_t todo = want < max_frames ? want : max_frames;
     const bool mix_covox = _covox_until && now < _covox_until;
-    int16_t samples[256 * 2];
-    int32_t accum[256 * 2];
+    int16_t samples[1024 * 2];
+    int32_t accum[1024 * 2];
     constexpr uint32_t kMost = sizeof(samples) / sizeof(samples[0]) / 2u;
     uint64_t cur_t = _time;
     const uint32_t cur_rate = _rate ? _rate : 22050u;

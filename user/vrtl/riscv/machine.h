@@ -43,6 +43,7 @@ private:
 
     std::vector<std::unique_ptr<Hart>> _harts;
     Plic _plic;
+    uint32_t _rtc_high = 0;
 };
 
 } // namespace vrtl

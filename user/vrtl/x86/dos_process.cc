@@ -281,6 +281,7 @@ uint16_t Dos::overlay(const std::string& path, uint16_t segment, uint16_t factor
 void Dos::end(uint8_t code, uint8_t how, uint32_t keep) {
     _child_code = static_cast<uint16_t>(how << 8 | code);
     if (!keep) {
+        if (_dpmi.active()) _dpmi.on_dos_end(_psp);
         uint32_t at = 0;
         for (uint16_t i = 0, n = jft(_psp, at); i < n; ++i) close_index(_vm.get<uint8_t>(at + i));
         uint16_t block = kFirstBlock;

@@ -68,9 +68,26 @@ void Dpmi::enter_protected(abi::x86::VmRegs& g, const Address& to) {
 }
 
 void Dpmi::reflect(abi::x86::VmRegs& g, uint32_t vector, Kind kind) {
+    const uint16_t ip = _vm.get<uint16_t>(vector * 4u), cs = _vm.get<uint16_t>(vector * 4u + 2u);
+    if (kind == Kind::kReflected && cs == kRom) {
+        if (vector == 0x1Au && (ip == 0x1Au * kStub || ip == kFastInt1A) && ((g.rax >> 8) & 0xFFu) == 0) {
+            const uint32_t ticks = _vm.get<uint32_t>(0x400u + kTicks);
+            low(g.rcx, ticks >> 16), low(g.rdx, ticks);
+            g.rax &= ~0xFFull;
+            g.rflags &= ~kEflagsCf;
+            return;
+        }
+        if (vector == Mouse::kVector && ip == Mouse::kVector * kStub && _dos.mouse()) {
+            const uint16_t ax = static_cast<uint16_t>(g.rax);
+            if (ax != 0x0009 && ax != 0x000C && ax != 0x0014 && ax != 0x0016 && ax != 0x0017) {
+                _dos.mouse()->call(*_machine, g);
+                return;
+            }
+        }
+    }
     if (!save(g, kind)) return broken(g, "too many nested interrupts");
     g.ds = g.es = g.fs = g.gs = segment(_real_stack);
-    enter_real(g, _vm.get<uint16_t>(vector * 4u + 2u), _vm.get<uint16_t>(vector * 4u), true);
+    enter_real(g, cs, ip, true);
 }
 
 void Dpmi::interrupt(abi::x86::VmRegs& g, uint32_t vector) {
@@ -88,7 +105,8 @@ void Dpmi::default_handler(abi::x86::VmRegs& g, uint32_t vector) {
     const uint32_t ax = g.rax & 0xFFFFu;
     if (vector == 0x31) return int31(g);
     if (vector == 0x21 && ax >> 8 == 0x4C) return end(g, static_cast<uint8_t>(ax));
-    if (vector == 0x2F && ax == 0x1686) return low(g.rax, 0); // in protected mode
+    if (vector == 0x2F && ax == 0x1680) return void(g.rax &= ~0xFFull); // yield
+    if (vector == 0x2F && ax == 0x1686) return low(g.rax, 0);          // in protected mode
     if (vector == Mouse::kVector) {
         if (ax == 0x0000 || ax == 0x0021) {
             _mouse_handler = {}, _mouse_mask = 0;
@@ -137,23 +155,49 @@ void Dpmi::store(const abi::x86::VmRegs& g, RealCall& c) {
 void Dpmi::call_real(abi::x86::VmRegs& g, bool interrupt, bool vector) {
     const uint32_t block = address(g.es.selector, reach(g.rdi)), words = g.rcx & 0xFFFFu, which = g.rbx & 0xFFu;
     const uint32_t from = address(g.ss.selector, wide(g.ss.selector) ? g.rsp : g.rsp & 0xFFFFu);
-    if (!_vm.at(block, sizeof(RealCall)) || !_vm.at(from, words * 2u) || words * 2u > kRealSlice / 2u || !save(g, Kind::kCalled, block)) {
+    if (!_vm.at(block, sizeof(RealCall)) || !_vm.at(from, words * 2u) || words * 2u > kRealSlice / 2u) {
         low(g.rax, 0x8021), g.rflags |= kEflagsCf;
         return;
     }
-    const RealCall c = _vm.get<RealCall>(block);
-    load(g, c);
+    RealCall c = _vm.get<RealCall>(block);
     const uint16_t cs = vector ? _vm.get<uint16_t>(which * 4u + 2u) : c.cs, ip = vector ? _vm.get<uint16_t>(which * 4u) : c.ip;
+    if (vector && interrupt && words == 0 && cs == kRom) {
+        if (which == Mouse::kVector && ip == Mouse::kVector * kStub && _dos.mouse()) {
+            abi::x86::VmRegs tmp{};
+            load(tmp, c);
+            _dos.mouse()->call(*_machine, tmp);
+            store(tmp, c);
+            _vm.put(block, c);
+            g.rflags &= ~kEflagsCf;
+            return;
+        }
+        if (which == 0x1Au && (ip == 0x1Au * kStub || ip == kFastInt1A) && ((c.eax >> 8) & 0xFFu) == 0) {
+            const uint32_t ticks = _vm.get<uint32_t>(0x400u + kTicks);
+            c.ecx = (c.ecx & ~0xFFFFu) | (ticks >> 16);
+            c.edx = (c.edx & ~0xFFFFu) | (ticks & 0xFFFFu);
+            c.eax &= ~0xFFu;
+            c.flags &= ~static_cast<uint16_t>(kEflagsCf);
+            _vm.put(block, c);
+            g.rflags &= ~kEflagsCf;
+            return;
+        }
+    }
+    if (!save(g, Kind::kCalled, block)) {
+        low(g.rax, 0x8021), g.rflags |= kEflagsCf;
+        return;
+    }
+    load(g, c);
     if (interrupt) g.rflags &= ~kEflagsIf;
     enter_real(g, cs, ip, interrupt);
-    const uint32_t frame = interrupt ? 6 : 4, top = c.ss || c.sp ? linear(c.ss, c.sp) : linear(_real_stack, g.rsp + frame);
+    const uint32_t frame = interrupt ? 6 : 4;
+    const uint16_t dst_ss = c.ss || c.sp ? c.ss : _real_stack;
+    const uint16_t dst_sp = c.ss || c.sp ? c.sp : static_cast<uint16_t>(g.rsp + frame);
     const uint32_t down = words * 2u + frame;
     uint16_t returns[3];
     for (uint32_t i = 0; i < 3; ++i) returns[i] = _vm.get<uint16_t>(linear(_real_stack, g.rsp + i * 2u));
-    for (uint32_t i = 0; i < words; ++i) _vm.put(top - words * 2u + i * 2u, _vm.get<uint16_t>(from + i * 2u));
-    for (uint32_t i = 0; i < frame / 2u; ++i) _vm.put(top - down + i * 2u, returns[i]);
-    if (c.ss || c.sp) g.ss = segment(c.ss), g.rsp = static_cast<uint16_t>(c.sp - down);
-    else g.rsp = static_cast<uint16_t>(g.rsp + frame - down);
+    for (uint32_t i = 0; i < words; ++i) _vm.put(linear(dst_ss, static_cast<uint16_t>(dst_sp - words * 2u + i * 2u)), _vm.get<uint16_t>(from + i * 2u));
+    for (uint32_t i = 0; i < frame / 2u; ++i) _vm.put(linear(dst_ss, static_cast<uint16_t>(dst_sp - down + i * 2u)), returns[i]);
+    g.ss = segment(dst_ss), g.rsp = static_cast<uint16_t>(dst_sp - down);
 }
 
 void Dpmi::real_return(abi::x86::VmRegs& g) {
@@ -182,9 +226,14 @@ void Dpmi::protected_return(abi::x86::VmRegs& g, bool exception) {
     const Saved s = _saved.back();
     _saved.pop_back();
     if (exception) {
-        if (s.kind != Kind::kException) return broken(g, "a return from no exception");
+        if (s.kind != Kind::kException && s.kind != Kind::kExtException) return broken(g, "a return from no exception");
         pop(g); // the error code
         const uint32_t ip = pop(g), cs = pop(g), flags = pop(g), sp = pop(g), ss = pop(g);
+        if (s.kind == Kind::kExtException) {
+            const uint32_t es = pop(g), ds = pop(g), fs = pop(g), gs = pop(g);
+            g.es = segment(es), g.ds = segment(ds), g.fs = segment(fs), g.gs = segment(gs);
+            set(g, s.protected_mode);
+        }
         g.rip = ip, g.cs = segment(cs), g.rsp = sp, g.ss = segment(ss);
         g.rflags = (flags & (kArithmetic | kEflagsTf)) | kEflagsFixed | (s.regs.rflags & kEflagsIf);
         return;
@@ -243,6 +292,22 @@ void Dpmi::callback(abi::x86::VmRegs& g, uint32_t index) {
 
 void Dpmi::exception(abi::x86::VmRegs& g, uint32_t vector, uint32_t error) {
     if (vector >= std::size(_exceptions)) return broken(g, "bad exception");
+    const auto u32 = [](uint64_t v) { return static_cast<uint32_t>(v); };
+    const Address& ext = _protected ? _pm_ext_exceptions[vector] : _rm_ext_exceptions[vector];
+    if (ext.selector && ext.selector != kHostSelector) {
+        const abi::x86::VmRegs at = g;
+        const uint32_t info = _protected ? 0u : 1u;
+        if (!save(g, Kind::kExtException)) return broken(g, "too many nested exceptions");
+        enter_protected(g, ext);
+        if (_wide) {
+            push(g, {info, 0u, 0u, at.gs.selector, at.fs.selector, at.ds.selector, at.es.selector, at.ss.selector, u32(at.rsp), u32(at.rflags & ~kEflagsIopl), at.cs.selector, u32(at.rip), error,
+                     kHostSelector, kDpmiHalts + kExceptionReturn});
+        } else {
+            push(g, {info, 0u, 0u, 0u, 0u, at.gs.selector, at.fs.selector, at.ds.selector, at.es.selector, at.ss.selector, u32(at.rsp), u32(at.rflags & ~kEflagsIopl), at.cs.selector, u32(at.rip),
+                     error, kHostSelector, kDpmiHalts + kExceptionReturn});
+        }
+        return;
+    }
     const Address& to = _exceptions[vector];
     if (to.selector == kHostSelector) {
         if (vector < 8 && vector != 6) return interrupt(g, vector);
@@ -253,7 +318,6 @@ void Dpmi::exception(abi::x86::VmRegs& g, uint32_t vector, uint32_t error) {
     const abi::x86::VmRegs at = g;
     if (!save(g, Kind::kException)) return broken(g, "too many nested exceptions");
     enter_protected(g, to);
-    const auto u32 = [](uint64_t v) { return static_cast<uint32_t>(v); };
     push(g, {at.ss.selector, u32(at.rsp), u32(at.rflags & ~kEflagsIopl), at.cs.selector, u32(at.rip), error, kHostSelector, kDpmiHalts + kExceptionReturn});
 }
 

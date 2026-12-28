@@ -173,14 +173,15 @@ uint8_t Dos::fcb_search(uint32_t at, bool extended, uint8_t attribute, bool firs
     static_assert(sizeof(Found) == 33);
     Fcb f = _vm.get<Fcb>(at);
     if (first) f.next = 0;
-    if (first ? !start_search(_drives[_cur_drive].cwd, f.directory) : !resume_search(f.directory)) return kFailed;
+    const std::string cur_dir = std::string(1, static_cast<char>('A' + _cur_drive)) + ":" + _drives[_cur_drive].cwd;
+    if (first ? !start_search(cur_dir, f.directory) : !resume_search(f.directory)) return kFailed;
     for (; f.next < _listing.size(); ++f.next) {
         const Entry& e = _listing[f.next];
         if ((e.attribute & (kHidden | kSystemFile | kDirectory) & ~attribute) || e.name[0] == '.' || !matches(f.name, e.name)) continue;
         ++f.next;
         _vm.put(at, f);
         Found found{};
-        found.drive = 3, found.attribute = e.attribute, found.time = e.time, found.date = e.date, found.size = e.size;
+        found.drive = static_cast<uint8_t>(_cur_drive + 1u), found.attribute = e.attribute, found.time = e.time, found.date = e.date, found.size = e.size;
         pad(e.name, found.name);
         uint32_t to = linear(_dta[0], _dta[1]);
         if (extended) {
@@ -198,24 +199,44 @@ uint8_t Dos::fcb_search(uint32_t at, bool extended, uint8_t attribute, bool firs
 // 13h and 17h: deletes or renames the files of the current directory that the name has. The new name is in the block from
 // 11h on, and has the characters of the old one where it has '?'.
 uint8_t Dos::fcb_each(uint32_t at, bool rename_them) {
+    if (_drives[_cur_drive].read_only || _drives[_cur_drive].iso_fd >= 0) return kFailed;
     const Fcb f = _vm.get<Fcb>(at);
     struct Name {
         char padded[kName + kExtension];
     };
     const Name pattern = _vm.get<Name>(at + kNewName);
-    std::string directory;
     _listed = ~size_t{0};
-    if (host_path(_drives[_cur_drive].cwd, directory) != kOk || !list(_drives[_cur_drive].cwd)) return kFailed;
+    int dir_fd = -1;
+    if (resolve_dir_fd(_cur_drive, _drives[_cur_drive].cwd, dir_fd) != kOk) return kFailed;
+    struct FdGuard {
+        int fd;
+        ~FdGuard() {
+            if (fd >= 0) close(fd);
+        }
+    } guard{dir_fd};
+#if !defined(__linux__)
+    std::string directory;
+    if (host_path(_drives[_cur_drive].cwd, directory) != kOk) return kFailed;
+#endif
+    if (!list(_drives[_cur_drive].cwd)) return kFailed;
     bool any = false;
     for (const Entry& e : _listing) {
         if ((e.attribute & kDirectory) || !matches(f.name, e.name)) continue;
-        const std::string from = directory + '/' + e.host;
         struct stat st{};
+#if defined(__linux__)
+        if (fstatat(dir_fd, e.host.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 || S_ISLNK(st.st_mode)) continue;
+        if (!rename_them) {
+            any |= unlinkat(dir_fd, e.host.c_str(), 0) == 0;
+            continue;
+        }
+#else
+        const std::string from = directory + '/' + e.host;
         if (lstat(from.c_str(), &st) != 0 || S_ISLNK(st.st_mode)) continue;
         if (!rename_them) {
             any |= unlink(from.c_str()) == 0;
             continue;
         }
+#endif
         Name to{};
         pad(e.name, to.padded);
         for (size_t i = 0; i < sizeof(to.padded); ++i)
@@ -224,9 +245,14 @@ uint8_t Dos::fcb_each(uint32_t at, bool rename_them) {
         for (char& c : name) c = c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
         if (name.empty() || name.find_first_of("/\\:") != std::string::npos || name == "." || name == "..") return kFailed;
         if (host_path(name, path) != kNoFile) return kFailed; // exists or invalid path
+#if defined(__linux__)
+        if (fstatat(dir_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) return kFailed;
+        if (renameat(dir_fd, e.host.c_str(), dir_fd, name.c_str()) != 0) return kFailed;
+#else
         const std::string dst = directory + '/' + name;
         if (lstat(dst.c_str(), &st) == 0) return kFailed;
         if (rename(from.c_str(), dst.c_str()) != 0) return kFailed;
+#endif
         any = true;
     }
     return any ? kDone : kFailed;

@@ -55,34 +55,6 @@ template <class T> T fbin(uint32_t op, T a, T b) {
     }
 }
 
-int64_t round_nearest_i64(double v) {
-    if (v != v) return INT64_MIN;
-    const double r = v >= 0.0 ? floor(v + 0.5) : ceil(v - 0.5);
-    if (r >= 9223372036854775808.0 || r < -9223372036854775808.0) return INT64_MIN;
-    return static_cast<int64_t>(r);
-}
-
-int32_t round_nearest_i32(double v) {
-    if (v != v) return INT32_MIN;
-    const double r = v >= 0.0 ? floor(v + 0.5) : ceil(v - 0.5);
-    if (r >= 2147483648.0 || r < -2147483648.0) return INT32_MIN;
-    return static_cast<int32_t>(r);
-}
-
-int64_t trunc_i64(double v) {
-    if (v != v || v >= 9223372036854775808.0 || v < -9223372036854775808.0) return INT64_MIN;
-    return static_cast<int64_t>(v);
-}
-
-int32_t trunc_i32(double v) {
-    if (v != v || v >= 2147483648.0 || v < -2147483648.0) return INT32_MIN;
-    return static_cast<int32_t>(v);
-}
-
-template <class T> T clamp_s(int64_t v, int64_t lo, int64_t hi) {
-    return static_cast<T>(v < lo ? lo : v > hi ? hi : v);
-}
-
 double round_fp(double v, uint32_t rc) {
     if (v != v || v == 0.0) return v;
     const double av = v < 0.0 ? -v : v;
@@ -107,6 +79,34 @@ double round_fp(double v, uint32_t rc) {
 
 float round_fp32(float v, uint32_t rc) {
     return (v != v || v == 0.0f) ? v : static_cast<float>(round_fp(static_cast<double>(v), rc));
+}
+
+int64_t round_nearest_i64(double v, uint32_t rc) {
+    if (v != v) return INT64_MIN;
+    const double r = round_fp(v, rc);
+    if (r != r || r >= 9223372036854775808.0 || r < -9223372036854775808.0) return INT64_MIN;
+    return static_cast<int64_t>(r);
+}
+
+int32_t round_nearest_i32(double v, uint32_t rc) {
+    if (v != v) return INT32_MIN;
+    const double r = round_fp(v, rc);
+    if (r != r || r >= 2147483648.0 || r < -2147483648.0) return INT32_MIN;
+    return static_cast<int32_t>(r);
+}
+
+int64_t trunc_i64(double v) {
+    if (v != v || v >= 9223372036854775808.0 || v < -9223372036854775808.0) return INT64_MIN;
+    return static_cast<int64_t>(v);
+}
+
+int32_t trunc_i32(double v) {
+    if (v != v || v >= 2147483648.0 || v < -2147483648.0) return INT32_MIN;
+    return static_cast<int32_t>(v);
+}
+
+template <class T> T clamp_s(int64_t v, int64_t lo, int64_t hi) {
+    return static_cast<T>(v < lo ? lo : v > hi ? hi : v);
 }
 
 } // namespace
@@ -298,9 +298,10 @@ bool Interpreter::step_sse(const Insn& in) {
         } else {
             return false;
         }
+        const uint32_t rc = (_sse.mxcsr >> 13) & 3u;
         const uint64_t res = op == 0x2C
             ? (bytes == 8 ? static_cast<uint64_t>(trunc_i64(v)) : static_cast<uint64_t>(static_cast<uint32_t>(trunc_i32(v))))
-            : (bytes == 8 ? static_cast<uint64_t>(round_nearest_i64(v)) : static_cast<uint64_t>(static_cast<uint32_t>(round_nearest_i32(v))));
+            : (bytes == 8 ? static_cast<uint64_t>(round_nearest_i64(v, rc)) : static_cast<uint64_t>(static_cast<uint32_t>(round_nearest_i32(v, rc))));
         set_reg(in.reg, bytes, in.rex, res);
         break;
     }
@@ -443,7 +444,8 @@ bool Interpreter::step_sse(const Insn& in) {
         if (f3) {
             for (uint32_t i = 0; i < 4; ++i) d.i32[i] = trunc_i32(s.f32[i]);
         } else if (p66) {
-            for (uint32_t i = 0; i < 4; ++i) d.i32[i] = round_nearest_i32(s.f32[i]);
+            const uint32_t rc = (_sse.mxcsr >> 13) & 3u;
+            for (uint32_t i = 0; i < 4; ++i) d.i32[i] = round_nearest_i32(s.f32[i], rc);
         } else {
             for (uint32_t i = 0; i < 4; ++i) d.f32[i] = static_cast<float>(s.i32[i]);
         }
@@ -804,8 +806,9 @@ bool Interpreter::step_sse(const Insn& in) {
         } else if (f2 || p66) {
             const Xmm s = ld128();
             if (!_ok) return false;
-            d.i32[0] = p66 ? trunc_i32(s.f64[0]) : round_nearest_i32(s.f64[0]);
-            d.i32[1] = p66 ? trunc_i32(s.f64[1]) : round_nearest_i32(s.f64[1]);
+            const uint32_t rc = (_sse.mxcsr >> 13) & 3u;
+            d.i32[0] = p66 ? trunc_i32(s.f64[0]) : round_nearest_i32(s.f64[0], rc);
+            d.i32[1] = p66 ? trunc_i32(s.f64[1]) : round_nearest_i32(s.f64[1], rc);
         } else {
             return false;
         }

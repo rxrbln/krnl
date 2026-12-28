@@ -320,19 +320,20 @@ uint64_t Vga::fingerprint(Vm& vm, uint64_t now, uint64_t reg_h) const {
 bool Vga::render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force) const {
     if (_direct.dirty) _direct.dirty = 0, ++_dirty_gen;
     const uint32_t gen = _dirty_gen + _vbe.dirty_gen();
+    const bool first_frame = _last_width == 0 || _last_height == 0 || p.width != _last_width || p.height != _last_height;
     const bool planar = !_vbe.mode() && graphics() && view() == View::kPlanes && ((_gc[kVgaGcMode] & kVgaGcShift256) || (_crtc[kVgaCrtcMode] & kVgaCrtcNoCga));
     const uint64_t reg_h = _reg_gen != _last_reg_gen ? reg_fingerprint() : _last_reg_hash;
     const bool reg_changed = _reg_gen != _last_reg_gen && reg_h != _last_reg_hash;
     _last_reg_gen = _reg_gen;
     if (planar) {
-        if (!force && !p.pixels.empty() && gen == _last_gen && !reg_changed) return false;
+        if (!force && !first_frame && gen == _last_gen && !reg_changed) return false;
         // Planar memory only changes via tracked VGA writes: skip hashing all 256 KiB of _cells.
         _last_gen = gen, _last_reg_hash = reg_h;
         render(vm, now, p);
         _last_width = p.width, _last_height = p.height;
         return true;
     }
-    if (force || p.pixels.empty() || reg_changed) {
+    if (force || first_frame || reg_changed) {
         _last_gen = gen, _last_reg_hash = reg_h, _last_hash = 0, _anim_streak = 0;
         render(vm, now, p);
         _last_width = p.width, _last_height = p.height;

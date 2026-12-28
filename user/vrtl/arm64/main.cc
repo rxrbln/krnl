@@ -108,6 +108,19 @@ int run_linux_arm64(Vm& vm, const char* path, int argc, char* const* argv, const
     };
     memcpy(ram + vbar_gpa + 0x400u, kSyncStub, sizeof(kSyncStub));
 
+    auto flush_icache = [&](uint64_t start, uint64_t end) {
+        if (end > ram_bytes) end = ram_bytes;
+        if (start < end) __builtin___clear_cache(reinterpret_cast<char*>(ram + start), reinterpret_cast<char*>(ram + end));
+    };
+    auto flush_dirty = [&]() {
+        std::vector<std::pair<uint64_t, uint64_t>> dirty;
+        if (!abi.take_dirty_exec(dirty)) return;
+        if (dirty.empty()) flush_icache(0, ram_bytes);
+        else for (const auto& [start, end] : dirty) flush_icache(start, end);
+    };
+    for (const auto& [start, end] : abi.exec_maps()) flush_icache(start, end);
+    flush_icache(vbar_gpa, vbar_gpa + 4096u);
+
     abi::VmRegs regs{};
     regs.pc = entry;
     regs.sp_el0 = sp;
@@ -139,6 +152,7 @@ int run_linux_arm64(Vm& vm, const char* path, int argc, char* const* argv, const
             }
             const int64_t ret = abi.syscall_generic(run.x[7], run.x[0], run.x[1], run.x[2], run.x[3], run.x[4], run.x[5]);
             if (abi.stopped()) return abi.exit_code();
+            flush_dirty();
             run.x[0] = static_cast<uint64_t>(ret);
             run.flags = abi::kVmRunGprs;
             continue;

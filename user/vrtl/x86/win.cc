@@ -12,6 +12,8 @@
 #include "libc/time.h"
 #include "libc/unistd.h"
 
+#include <algorithm>
+
 namespace vrtl {
 
 namespace {
@@ -31,10 +33,21 @@ Win::Win(Vm& vm, Console& console, bool allow_window, bool allow_sound)
 
 Win::~Win() {
     for (size_t i = 1; i < _handles.size(); ++i) {
-        if (_handles[i].kind == HandleKind::kFile && _handles[i].fd >= 0) {
+        if ((_handles[i].kind == HandleKind::kFile || _handles[i].kind == HandleKind::kSocket) &&
+            _handles[i].fd >= 0) {
             ::close(_handles[i].fd);
             _handles[i].fd = -1;
         }
+    }
+    for (int d = 0; d < 26; ++d) {
+        if (_drives[d].dir_fd >= 0) {
+            ::close(_drives[d].dir_fd);
+            _drives[d].dir_fd = -1;
+        }
+    }
+    if (_exe_dir_fd >= 0) {
+        ::close(_exe_dir_fd);
+        _exe_dir_fd = -1;
     }
 }
 
@@ -47,25 +60,34 @@ std::string Win::to_lower(const std::string& s) {
 }
 
 bool Win::wildcard_match(const char* pat, const char* str) {
-    while (*pat) {
+    if (!pat || !str) return false;
+    const char* star_pat = nullptr;
+    const char* star_str = nullptr;
+    while (*str) {
         if (*pat == '*') {
             while (*pat == '*') ++pat;
-            if (!*pat) return true;
-            for (; *str; ++str) if (wildcard_match(pat, str)) return true;
-            return false;
+            star_pat = pat;
+            star_str = str;
+        } else if (*pat == '?') {
+            ++pat;
+            ++str;
+        } else {
+            char a = *pat, b = *str;
+            if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+            if (a && a == b) {
+                ++pat;
+                ++str;
+            } else if (star_pat) {
+                pat = star_pat;
+                str = ++star_str;
+            } else {
+                return false;
+            }
         }
-        if (*pat == '?') {
-            if (!*str) return false;
-            ++pat, ++str;
-            continue;
-        }
-        char a = *pat++, b = *str++;
-        if (!b) return false;
-        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
-        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
-        if (a != b) return false;
     }
-    return *str == '\0';
+    while (*pat == '*') ++pat;
+    return *pat == '\0';
 }
 
 bool Win::is_pe32(const char* path) {
@@ -180,22 +202,81 @@ uint32_t Win::arg(const abi::x86::VmRegs& regs, uint32_t index) const {
 }
 
 uint32_t Win::vm_alloc(uint32_t prefer_va, uint32_t size, uint32_t align) {
+    if (size > 0xFFFFF000u || static_cast<uint64_t>(size) > _arena_size) return 0;
     if (size == 0) size = 4096u;
     if (align < 4096u) align = 4096u;
-    const uint32_t aligned_sz = (size + 4095u) & ~4095u;
+    if ((align & (align - 1u)) != 0 || align > 0x10000000u) align = 4096u;
+    const uint64_t aligned_sz64 = (static_cast<uint64_t>(size) + 4095ull) & ~4095ull;
+    if (aligned_sz64 == 0 || aligned_sz64 > 0xFFFFF000ull || aligned_sz64 > _arena_size) return 0;
+    const uint32_t aligned_sz = static_cast<uint32_t>(aligned_sz64);
+
+    auto insert_sorted_vm = [&](VmBlock blk) {
+        auto it = std::lower_bound(_vm_blocks.begin(), _vm_blocks.end(), blk.va,
+                                   [](const VmBlock& b, uint32_t v) { return b.va < v; });
+        const size_t idx = static_cast<size_t>(it - _vm_blocks.begin());
+        _vm_blocks.insert(it, blk);
+        if (blk.free) {
+            if (idx + 1u < _vm_blocks.size() && _vm_blocks[idx + 1u].free &&
+                static_cast<uint64_t>(_vm_blocks[idx].va) + _vm_blocks[idx].size == _vm_blocks[idx + 1u].va) {
+                _vm_blocks[idx].size += _vm_blocks[idx + 1u].size;
+                _vm_blocks.erase(_vm_blocks.begin() + static_cast<ptrdiff_t>(idx + 1u));
+            }
+            if (idx > 0u && _vm_blocks[idx - 1u].free &&
+                static_cast<uint64_t>(_vm_blocks[idx - 1u].va) + _vm_blocks[idx - 1u].size == _vm_blocks[idx].va) {
+                _vm_blocks[idx - 1u].size += _vm_blocks[idx].size;
+                _vm_blocks.erase(_vm_blocks.begin() + static_cast<ptrdiff_t>(idx));
+            }
+        }
+    };
+
     if (prefer_va != 0 && (prefer_va & (align - 1u)) == 0 &&
         static_cast<uint64_t>(prefer_va) + aligned_sz <= _arena_size) {
+        const uint64_t req_end = static_cast<uint64_t>(prefer_va) + aligned_sz;
         bool clash = false;
         for (const VmBlock& b : _vm_blocks) {
-            if (!b.free && prefer_va < b.va + b.size && b.va < prefer_va + aligned_sz) {
+            if (b.va >= req_end) break;
+            const uint64_t b_end = static_cast<uint64_t>(b.va) + b.size;
+            if (b_end <= prefer_va) continue;
+            if (!b.free) {
                 clash = true;
                 break;
             }
         }
         if (!clash) {
+            // Split or remove any overlapped free blocks to preserve non-overlapping sorted invariant
+            for (size_t i = 0; i < _vm_blocks.size();) {
+                VmBlock& b = _vm_blocks[i];
+                if (b.va >= req_end) break;
+                const uint64_t b_end = static_cast<uint64_t>(b.va) + b.size;
+                if (b_end <= prefer_va) { ++i; continue; }
+                const uint32_t orig_va = b.va;
+                const uint64_t orig_end = b_end;
+                const bool has_left = orig_va < prefer_va;
+                const bool has_right = orig_end > req_end;
+                if (has_left && has_right) {
+                    b.size = prefer_va - orig_va;
+                    _vm_blocks.insert(_vm_blocks.begin() + static_cast<ptrdiff_t>(i + 1u),
+                                      {static_cast<uint32_t>(req_end), static_cast<uint32_t>(orig_end - req_end), true});
+                    i += 2u;
+                } else if (has_left) {
+                    b.size = prefer_va - orig_va;
+                    ++i;
+                } else if (has_right) {
+                    b.va = static_cast<uint32_t>(req_end);
+                    b.size = static_cast<uint32_t>(orig_end - req_end);
+                    ++i;
+                } else {
+                    _vm_blocks.erase(_vm_blocks.begin() + static_cast<ptrdiff_t>(i));
+                }
+            }
+            if (prefer_va >= kHeapRegionVa) {
+                if (prefer_va > _next_vm_va) {
+                    insert_sorted_vm({_next_vm_va, prefer_va - _next_vm_va, true});
+                }
+                if (req_end > _next_vm_va) _next_vm_va = static_cast<uint32_t>(req_end);
+            }
+            insert_sorted_vm({prefer_va, aligned_sz, false});
             memset(_base + prefer_va, 0, aligned_sz);
-            _vm_blocks.push_back({prefer_va, aligned_sz, false});
-            if (prefer_va >= kHeapRegionVa && prefer_va + aligned_sz > _next_vm_va) _next_vm_va = prefer_va + aligned_sz;
             return prefer_va;
         }
     }
@@ -203,9 +284,12 @@ uint32_t Win::vm_alloc(uint32_t prefer_va, uint32_t size, uint32_t align) {
     for (size_t i = 0; i < _vm_blocks.size(); ++i) {
         VmBlock& b = _vm_blocks[i];
         if (!b.free) continue;
-        const uint32_t cand = (b.va + align - 1u) & ~(align - 1u);
-        const uint32_t lead = cand - b.va;
-        if (lead > b.size || b.size - lead < aligned_sz) continue;
+        const uint64_t cand64 = (static_cast<uint64_t>(b.va) + align - 1ull) & ~static_cast<uint64_t>(align - 1u);
+        if (cand64 < b.va || cand64 > 0xFFFFF000ull) continue;
+        const uint64_t lead64 = cand64 - b.va;
+        if (lead64 > b.size || b.size - lead64 < aligned_sz) continue;
+        const uint32_t cand = static_cast<uint32_t>(cand64);
+        const uint32_t lead = static_cast<uint32_t>(lead64);
         const uint32_t tail_sz = b.size - lead - aligned_sz;
         const uint32_t orig_va = b.va;
         if (lead > 0 && tail_sz > 0) {
@@ -225,42 +309,34 @@ uint32_t Win::vm_alloc(uint32_t prefer_va, uint32_t size, uint32_t align) {
         memset(_base + cand, 0, aligned_sz);
         return cand;
     }
-    const uint32_t va = (_next_vm_va + align - 1u) & ~(align - 1u);
-    if (static_cast<uint64_t>(va) + aligned_sz > _arena_size) return 0;
-    if (va > _next_vm_va) _vm_blocks.push_back({_next_vm_va, va - _next_vm_va, true});
+    const uint64_t va64 = (static_cast<uint64_t>(_next_vm_va) + align - 1ull) & ~static_cast<uint64_t>(align - 1u);
+    if (va64 + aligned_sz > _arena_size || va64 + aligned_sz > 0xFFFFF000ull) return 0;
+    const uint32_t va = static_cast<uint32_t>(va64);
+    if (va > _next_vm_va) insert_sorted_vm({_next_vm_va, va - _next_vm_va, true});
     _next_vm_va = va + aligned_sz;
     memset(_base + va, 0, aligned_sz);
-    _vm_blocks.push_back({va, aligned_sz, false});
+    insert_sorted_vm({va, aligned_sz, false});
     return va;
 }
 
 bool Win::vm_free(uint32_t va) {
-    bool found = false;
-    for (VmBlock& b : _vm_blocks) {
-        if (b.va == va && !b.free) {
-            b.free = true;
-            found = true;
-            break;
-        }
+    auto it = std::lower_bound(_vm_blocks.begin(), _vm_blocks.end(), va,
+                               [](const VmBlock& b, uint32_t v) { return b.va < v; });
+    if (it == _vm_blocks.end() || it->va != va || it->free) return false;
+    size_t i = static_cast<size_t>(it - _vm_blocks.begin());
+    _vm_blocks[i].free = true;
+    if (i + 1u < _vm_blocks.size() && _vm_blocks[i + 1u].free &&
+        static_cast<uint64_t>(_vm_blocks[i].va) + _vm_blocks[i].size == _vm_blocks[i + 1u].va) {
+        _vm_blocks[i].size += _vm_blocks[i + 1u].size;
+        _vm_blocks.erase(_vm_blocks.begin() + static_cast<ptrdiff_t>(i + 1u));
     }
-    if (!found) return false;
-    // Coalesce adjacent free blocks (simple pass after keeping blocks ordered by va)
-    for (size_t i = 0; i < _vm_blocks.size(); ++i) {
-        for (size_t j = i + 1u; j < _vm_blocks.size(); ++j) {
-            if (_vm_blocks[j].va < _vm_blocks[i].va) std::swap(_vm_blocks[i], _vm_blocks[j]);
-        }
-    }
-    for (size_t i = 0; i + 1u < _vm_blocks.size();) {
-        if (_vm_blocks[i].free && _vm_blocks[i + 1u].free &&
-            _vm_blocks[i].va + _vm_blocks[i].size == _vm_blocks[i + 1u].va) {
-            _vm_blocks[i].size += _vm_blocks[i + 1u].size;
-            _vm_blocks.erase(_vm_blocks.begin() + static_cast<ptrdiff_t>(i + 1u));
-        } else {
-            ++i;
-        }
+    if (i > 0u && _vm_blocks[i - 1u].free &&
+        static_cast<uint64_t>(_vm_blocks[i - 1u].va) + _vm_blocks[i - 1u].size == _vm_blocks[i].va) {
+        _vm_blocks[i - 1u].size += _vm_blocks[i].size;
+        _vm_blocks.erase(_vm_blocks.begin() + static_cast<ptrdiff_t>(i));
     }
     while (!_vm_blocks.empty() && _vm_blocks.back().free &&
-           _vm_blocks.back().va + _vm_blocks.back().size == _next_vm_va &&
+           static_cast<uint64_t>(_vm_blocks.back().va) + _vm_blocks.back().size == _next_vm_va &&
            _vm_blocks.back().va >= kHeapRegionVa) {
         _next_vm_va = _vm_blocks.back().va;
         _vm_blocks.pop_back();
@@ -269,34 +345,62 @@ bool Win::vm_free(uint32_t va) {
 }
 
 uint32_t Win::heap_alloc(uint32_t size, bool zero) {
-    const uint32_t sz = (size == 0 ? 16u : size + 15u) & ~15u;
-    for (size_t i = 0; i < _heap_blocks.size(); ++i) {
-        HeapBlock& b = _heap_blocks[i];
-        if (b.free && b.size >= sz) {
-            const uint32_t va = b.va;
-            const uint32_t rem = b.size - sz;
-            b.size = sz;
-            b.free = false;
-            if (rem >= 32u) {
-                _heap_blocks.insert(_heap_blocks.begin() + static_cast<ptrdiff_t>(i + 1u), {va + sz, rem, true});
-            } else {
-                b.size += rem;
+    if (size > 0xFFFFF000u || static_cast<uint64_t>(size) > _arena_size) return 0;
+    const uint64_t sz64 = size == 0 ? 16ull : ((static_cast<uint64_t>(size) + 15ull) & ~15ull);
+    if (sz64 > 0xFFFFF000ull || sz64 > _arena_size) return 0;
+    const uint32_t sz = static_cast<uint32_t>(sz64);
+
+    const size_t n = _heap_blocks.size();
+    if (n > 0) {
+        if (_heap_cursor >= n) _heap_cursor = 0;
+        for (size_t step = 0; step < n; ++step) {
+            const size_t i = (_heap_cursor + step) % n;
+            HeapBlock& b = _heap_blocks[i];
+            if (b.free && b.size >= sz) {
+                const uint32_t va = b.va;
+                const uint32_t rem = b.size - sz;
+                b.size = sz;
+                b.free = false;
+                if (rem >= 32u) {
+                    _heap_blocks.insert(_heap_blocks.begin() + static_cast<ptrdiff_t>(i + 1u), {va + sz, rem, true});
+                    _heap_cursor = i + 1u;
+                } else {
+                    b.size += rem;
+                    _heap_cursor = (i + 1u < _heap_blocks.size()) ? (i + 1u) : 0u;
+                }
+                if (zero) memset(_base + va, 0, sz);
+                return va;
             }
-            if (zero) memset(_base + va, 0, sz);
-            return va;
         }
     }
     // Carve new 64 KiB+ chunk from virtual arena
-    const uint32_t chunk = sz > 65536u ? ((sz + 4095u) & ~4095u) : 65536u;
+    const uint64_t chunk64 = sz > 65536u ? ((static_cast<uint64_t>(sz) + 4095ull) & ~4095ull) : 65536ull;
+    if (chunk64 > 0xFFFFF000ull || chunk64 > _arena_size) return 0;
+    const uint32_t chunk = static_cast<uint32_t>(chunk64);
     const uint32_t base = vm_alloc(0, chunk, 4096u);
     if (!base) return 0;
-    _heap_blocks.push_back({base, sz, false});
-    if (chunk > sz) _heap_blocks.push_back({base + sz, chunk - sz, true});
+    auto it = std::lower_bound(_heap_blocks.begin(), _heap_blocks.end(), base,
+                               [](const HeapBlock& b, uint32_t v) { return b.va < v; });
+    const size_t pos = static_cast<size_t>(it - _heap_blocks.begin());
+    _heap_blocks.insert(it, {base, sz, false});
+    if (chunk > sz) {
+        const size_t rem_pos = pos + 1u;
+        _heap_blocks.insert(_heap_blocks.begin() + static_cast<ptrdiff_t>(rem_pos), {base + sz, chunk - sz, true});
+        if (rem_pos + 1u < _heap_blocks.size() && _heap_blocks[rem_pos + 1u].free &&
+            static_cast<uint64_t>(_heap_blocks[rem_pos].va) + _heap_blocks[rem_pos].size == _heap_blocks[rem_pos + 1u].va) {
+            _heap_blocks[rem_pos].size += _heap_blocks[rem_pos + 1u].size;
+            _heap_blocks.erase(_heap_blocks.begin() + static_cast<ptrdiff_t>(rem_pos + 1u));
+        }
+        _heap_cursor = rem_pos;
+    } else {
+        _heap_cursor = pos;
+    }
     return base;
 }
 
 uint32_t Win::heap_realloc(uint32_t va, uint32_t new_size, bool zero) {
     if (!va) return heap_alloc(new_size, zero);
+    if (new_size > 0xFFFFF000u || static_cast<uint64_t>(new_size) > _arena_size) return 0;
     const uint32_t old_sz = heap_size(va);
     if (old_sz >= new_size) return va;
     const uint32_t nv = heap_alloc(new_size, zero);
@@ -308,39 +412,42 @@ uint32_t Win::heap_realloc(uint32_t va, uint32_t new_size, bool zero) {
 
 bool Win::heap_free(uint32_t va) {
     if (!va) return true;
-    for (size_t i = 0; i < _heap_blocks.size(); ++i) {
-        if (_heap_blocks[i].va == va && !_heap_blocks[i].free) {
-            _heap_blocks[i].free = true;
-            if (i + 1u < _heap_blocks.size() && _heap_blocks[i + 1u].free &&
-                _heap_blocks[i].va + _heap_blocks[i].size == _heap_blocks[i + 1u].va) {
-                _heap_blocks[i].size += _heap_blocks[i + 1u].size;
-                _heap_blocks.erase(_heap_blocks.begin() + static_cast<ptrdiff_t>(i + 1u));
-            }
-            if (i > 0u && _heap_blocks[i - 1u].free &&
-                _heap_blocks[i - 1u].va + _heap_blocks[i - 1u].size == _heap_blocks[i].va) {
-                _heap_blocks[i - 1u].size += _heap_blocks[i].size;
-                _heap_blocks.erase(_heap_blocks.begin() + static_cast<ptrdiff_t>(i));
-            }
-            return true;
-        }
+    auto it = std::lower_bound(_heap_blocks.begin(), _heap_blocks.end(), va,
+                               [](const HeapBlock& b, uint32_t v) { return b.va < v; });
+    if (it == _heap_blocks.end() || it->va != va || it->free) return false;
+    size_t i = static_cast<size_t>(it - _heap_blocks.begin());
+    _heap_blocks[i].free = true;
+    if (i + 1u < _heap_blocks.size() && _heap_blocks[i + 1u].free &&
+        static_cast<uint64_t>(_heap_blocks[i].va) + _heap_blocks[i].size == _heap_blocks[i + 1u].va) {
+        _heap_blocks[i].size += _heap_blocks[i + 1u].size;
+        _heap_blocks.erase(_heap_blocks.begin() + static_cast<ptrdiff_t>(i + 1u));
     }
-    return false;
+    if (i > 0u && _heap_blocks[i - 1u].free &&
+        static_cast<uint64_t>(_heap_blocks[i - 1u].va) + _heap_blocks[i - 1u].size == _heap_blocks[i].va) {
+        _heap_blocks[i - 1u].size += _heap_blocks[i].size;
+        _heap_blocks.erase(_heap_blocks.begin() + static_cast<ptrdiff_t>(i));
+        --i;
+    }
+    if (_heap_cursor >= _heap_blocks.size() || i < _heap_cursor) _heap_cursor = i;
+    return true;
 }
 
 uint32_t Win::heap_size(uint32_t va) const {
-    for (const HeapBlock& b : _heap_blocks) {
-        if (b.va == va && !b.free) return b.size;
-    }
+    auto it = std::lower_bound(_heap_blocks.begin(), _heap_blocks.end(), va,
+                               [](const HeapBlock& b, uint32_t v) { return b.va < v; });
+    if (it != _heap_blocks.end() && it->va == va && !it->free) return it->size;
     return 0;
 }
 
 uint32_t Win::alloc_handle(HandleObj&& obj) {
+    constexpr size_t kMaxHandles = 4096u;
     for (size_t i = 1; i < _handles.size(); ++i) {
         if (_handles[i].kind == HandleKind::kNone) {
             _handles[i] = std::move(obj);
             return static_cast<uint32_t>((i << 2) + 0x100u);
         }
     }
+    if (_handles.size() >= kMaxHandles) return 0u;
     const size_t idx = _handles.size();
     _handles.push_back(std::move(obj));
     return static_cast<uint32_t>((idx << 2) + 0x100u);
@@ -357,9 +464,18 @@ Win::HandleObj* Win::get_handle(uint32_t h, HandleKind expect) {
 bool Win::close_handle(uint32_t h) {
     HandleObj* o = get_handle(h);
     if (!o) return false;
-    if (o->kind == HandleKind::kFile && o->fd >= 0) ::close(o->fd);
+    if ((o->kind == HandleKind::kFile || o->kind == HandleKind::kSocket) && o->fd >= 0) ::close(o->fd);
     *o = HandleObj{};
     return true;
+}
+
+void Win::push_msg(const WinMsg& m) {
+    constexpr size_t kMaxMsgs = 4096u;
+    if (_msg_queue.size() >= kMaxMsgs) {
+        if (m.msg == 0x0012u /* WM_QUIT */) _msg_queue.back() = m;
+        return;
+    }
+    _msg_queue.push_back(m);
 }
 
 uint8_t Win::emit_trap_bytes(uint8_t* p) const {
@@ -537,9 +653,30 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
     _trace = (tr && tr[0] >= '1' && tr[0] <= '9') ? static_cast<uint8_t>(tr[0] - '0') : 0u;
     _exe_path = path;
     const size_t slash = _exe_path.find_last_of('/');
-    _exe_dir = slash == std::string::npos ? "." : _exe_path.substr(0, slash);
-    char cwd_buf[512]{};
-    _cwd = ::getcwd(cwd_buf, sizeof(cwd_buf)) ? cwd_buf : ".";
+    _exe_dir = slash == std::string::npos ? "." : (slash == 0 ? "/" : _exe_path.substr(0, slash));
+    if (_exe_dir_fd >= 0) { ::close(_exe_dir_fd); _exe_dir_fd = -1; }
+    _exe_dir_fd = ::open(_exe_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    // Initialize guest Windows CWD from mapped drive matching _exe_dir, else "C:\"
+    _cur_drive = 'C';
+    _win_cwd = "C:\\";
+    _cwd = !_drives['C' - 'A'].host_dir.empty() ? _drives['C' - 'A'].host_dir : _exe_dir;
+    for (int d = 0; d < 26; ++d) {
+        const std::string& hd = _drives[d].host_dir;
+        if (hd.empty()) continue;
+        if (_exe_dir.size() >= hd.size() && _exe_dir.compare(0, hd.size(), hd) == 0 &&
+            (_exe_dir.size() == hd.size() || _exe_dir[hd.size()] == '/')) {
+            _cur_drive = static_cast<char>('A' + d);
+            std::string rel = _exe_dir.substr(hd.size());
+            for (char& c : rel) if (c == '/') c = '\\';
+            if (rel.empty() || rel[0] != '\\') rel.insert(rel.begin(), '\\');
+            _win_cwd.clear();
+            _win_cwd.push_back(_cur_drive);
+            _win_cwd.push_back(':');
+            _win_cwd += rel;
+            _cwd = _exe_dir;
+            break;
+        }
+    }
 
     // Select execution mode: native hardware VT-x/SVM, native Ring-3 kVmCapUser32, or software VM
     _hw_user32 = !_vm.software() && _vm.caps().backend == abi::kVmBackendVm86;
@@ -849,7 +986,7 @@ bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force) {
                 if (!t.alive || t.exited || t.suspend_count > 0u) continue;
                 if (t.sleep_until_ns && now2 < t.sleep_until_ns) continue;
                 t.sleep_until_ns = 0;
-                if (t.wait_handle == 0) { next = cand; break; }
+                if (t.wait_handle == 0 && t.wait_cs == 0) { next = cand; break; }
             }
         }
     }

@@ -10,12 +10,14 @@
 namespace vrtl {
 
 uint32_t HighMemory::allocate(uint64_t bytes, Owner owner) {
+    if (!bytes || bytes > 0xFFFFF000u) return 0;
     bytes = (bytes + kPage - 1u) & ~uint64_t{kPage - 1u};
-    if (!bytes || bytes > _vm.ram_size()) return 0;
+    const uint64_t limit = _vm.ram_size() < 0x100000000ull ? _vm.ram_size() : 0x100000000ull;
+    if (bytes > limit) return 0;
     uint64_t at = kRealMemory;
     size_t i = 0;
     for (; i < _blocks.size() && _blocks[i].base - at < bytes; ++i) at = uint64_t{_blocks[i].base} + _blocks[i].size;
-    if (i == _blocks.size() && (at > _vm.ram_size() || _vm.ram_size() - at < bytes)) return 0;
+    if (i == _blocks.size() && (at > limit || limit - at < bytes)) return 0;
     _blocks.insert(_blocks.begin() + static_cast<ptrdiff_t>(i), Block{static_cast<uint32_t>(at), static_cast<uint32_t>(bytes), owner});
     return static_cast<uint32_t>(at);
 }

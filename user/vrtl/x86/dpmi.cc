@@ -182,6 +182,10 @@ void Dpmi::end(abi::x86::VmRegs& g, uint8_t code) {
     } else {
         _active = false;
         _saved.clear();
+        _linear_blocks.clear();
+        _phys_maps.clear();
+        _dpmi1_owner = 0;
+        _psp = 0;
         _mouse_handler = {}, _mouse_mask = 0;
         if (Mouse* const m = _dos.mouse()) m->set_callback(0, 0, 0);
     }
@@ -192,6 +196,37 @@ void Dpmi::end(abi::x86::VmRegs& g, uint8_t code) {
     enter_real(g, kRom, 0x21 * kStub, true);
     _real_stack = saved_stack;
     low(g.rax, 0x4C00u | code);
+}
+
+// Called from Dos::end() when a DOS process terminates in real mode: clean up if it owns the active DPMI client.
+void Dpmi::on_dos_end(uint16_t psp) {
+    if (!_active || _psp != psp) return;
+    _vm.put(linear(_psp, kPspEnv), _environment);
+    _memory.free_all(client_owner());
+    const size_t old_ldt = _table.size();
+    if (!_clients.empty()) {
+        pop_client();
+        sync_ldt(old_ldt);
+        if (Mouse* const m = _dos.mouse()) {
+            const bool on = _mouse_mask && _mouse_handler.selector;
+            m->set_callback(on ? _mouse_mask : 0u, on ? kRom : 0u, on ? static_cast<uint16_t>(kDpmiStubs + kMouseCallback * kDpmiStub) : 0u);
+        }
+        _active = true;
+        _protected = false;
+    } else {
+        _active = false;
+        _protected = false;
+        _table.clear();
+        _used.clear();
+        sync_ldt(old_ldt);
+        _saved.clear();
+        _linear_blocks.clear();
+        _phys_maps.clear();
+        _dpmi1_owner = 0;
+        _psp = 0;
+        _mouse_handler = {}, _mouse_mask = 0;
+        if (Mouse* const m = _dos.mouse()) m->set_callback(0, 0, 0);
+    }
 }
 
 void Dpmi::broken(abi::x86::VmRegs& g, const char* why) {

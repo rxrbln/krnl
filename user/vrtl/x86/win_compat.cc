@@ -22,9 +22,11 @@ int ci_cmp_char(char a, char b) {
 }
 
 std::string format_guest_printf(const Win& w, const std::string& fmt, uint32_t va_list_ptr) {
+    constexpr size_t kMaxOut = 4096u;
+    constexpr int kMaxWidth = 256;
     std::string out;
     uint32_t ap = va_list_ptr;
-    for (size_t i = 0; i < fmt.size();) {
+    for (size_t i = 0; i < fmt.size() && out.size() < kMaxOut;) {
         if (fmt[i] != '%' || i + 1 >= fmt.size()) {
             out.push_back(fmt[i++]);
             continue;
@@ -38,8 +40,23 @@ std::string format_guest_printf(const Win& w, const std::string& fmt, uint32_t v
             ++i;
         }
         int width = 0;
-        if (i < fmt.size() && fmt[i] == '*') { width = static_cast<int>(w.rd32(ap)); ap += 4u; ++i; }
-        else while (i < fmt.size() && fmt[i] >= '0' && fmt[i] <= '9') { width = width * 10 + (fmt[i++] - '0'); }
+        if (i < fmt.size() && fmt[i] == '*') {
+            const int32_t rv = static_cast<int32_t>(w.rd32(ap));
+            ap += 4u;
+            ++i;
+            if (rv < 0) {
+                left = true;
+                width = (rv < -kMaxWidth) ? kMaxWidth : static_cast<int>(-rv);
+            } else {
+                width = (rv > kMaxWidth) ? kMaxWidth : static_cast<int>(rv);
+            }
+        } else {
+            while (i < fmt.size() && fmt[i] >= '0' && fmt[i] <= '9') {
+                if (width < kMaxWidth) width = width * 10 + (fmt[i] - '0');
+                ++i;
+            }
+            if (width > kMaxWidth) width = kMaxWidth;
+        }
         if (i < fmt.size() && fmt[i] == '.') {
             ++i;
             if (i < fmt.size() && fmt[i] == '*') { ap += 4u; ++i; }
@@ -52,7 +69,7 @@ std::string format_guest_printf(const Win& w, const std::string& fmt, uint32_t v
         std::string piece;
         if (spec == 's' || spec == 'S') {
             const uint32_t sp = w.rd32(ap); ap += 4u;
-            piece = sp ? w.read_cstr(sp, 4096u) : "(null)";
+            piece = sp ? w.read_cstr(sp, kMaxOut) : "(null)";
         } else if (spec == 'c') {
             piece.push_back(static_cast<char>(w.rd32(ap) & 0xFFu)); ap += 4u;
         } else if (spec == 'd' || spec == 'i') {
@@ -77,13 +94,23 @@ std::string format_guest_printf(const Win& w, const std::string& fmt, uint32_t v
         } else {
             piece.push_back(spec);
         }
+        auto append_capped = [&](const std::string& s) {
+            const size_t avail = kMaxOut - out.size();
+            if (!avail) return;
+            out.append(s, 0, s.size() < avail ? s.size() : avail);
+        };
+        auto pad_capped = [&](size_t n, char ch) {
+            const size_t avail = kMaxOut - out.size();
+            if (!avail) return;
+            out.append(n < avail ? n : avail, ch);
+        };
         if (width > static_cast<int>(piece.size())) {
             const size_t pad = static_cast<size_t>(width) - piece.size();
             const char pc = (zero && !left) ? '0' : ' ';
-            if (left) { out += piece; out.append(pad, ' '); }
-            else { out.append(pad, pc); out += piece; }
+            if (left) { append_capped(piece); pad_capped(pad, ' '); }
+            else { pad_capped(pad, pc); append_capped(piece); }
         } else {
-            out += piece;
+            append_capped(piece);
         }
     }
     return out;
@@ -91,13 +118,14 @@ std::string format_guest_printf(const Win& w, const std::string& fmt, uint32_t v
 
 } // namespace
 
-uint32_t Win::register_native_stub(const char* dll, const char* name, const uint8_t* code, size_t len) {
+uint32_t Win::register_native_stub(const char* dll, const char* name, const uint8_t* code, size_t len, uint16_t ordinal) {
     const uint32_t va = (_next_thunk_va + 15u) & ~15u;
     if (va + len > kThunkLimitVa) return 0u;
     memcpy(_base + va, code, len);
     _next_thunk_va = static_cast<uint32_t>((va + len + 15u) & ~15u);
     const std::string dl = to_lower(dll);
-    _api_by_name[dl + "!" + name] = va;
+    if (name && *name) _api_by_name[dl + "!" + name] = va;
+    if (ordinal != 0) _api_by_ord[dl + "#" + std::to_string(ordinal)] = va;
     return va;
 }
 
@@ -110,17 +138,19 @@ uint32_t Win::find_pe_resource(uint32_t hmod, uint32_t type_id, const std::strin
         if (mod.base == target) { m = &mod; break; }
     }
     if (!m || !m->rsrc_rva || !m->rsrc_size) return 0u;
+    if (m->rsrc_rva >= m->image_size || m->rsrc_size > m->image_size - m->rsrc_rva) return 0u;
+    if (static_cast<uint64_t>(m->base) + m->rsrc_rva + m->rsrc_size > _arena_size) return 0u;
     const uint32_t rsrc_base = m->base + m->rsrc_rva;
 
     auto find_entry = [&](uint32_t dir_off, bool want_str, const std::string& want_name, uint32_t want_id,
                           bool first_any) -> uint32_t {
-        if (dir_off + 16u > m->rsrc_size) return 0u;
+        if (dir_off > m->rsrc_size || m->rsrc_size - dir_off < 16u) return 0u;
         const uint32_t dir_va = rsrc_base + dir_off;
         const uint16_t n_named = rd16(dir_va + 12u);
         const uint16_t n_id    = rd16(dir_va + 14u);
         const uint32_t total = static_cast<uint32_t>(n_named) + n_id;
         for (uint32_t i = 0; i < total; ++i) {
-            if (dir_off + 16u + (i + 1u) * 8u > m->rsrc_size) break;
+            if (static_cast<uint64_t>(dir_off) + 16ull + uint64_t{i + 1u} * 8ull > m->rsrc_size) break;
             const uint32_t ent_va = dir_va + 16u + i * 8u;
             const uint32_t id_or_off = rd32(ent_va + 0u);
             const uint32_t data_off  = rd32(ent_va + 4u);
@@ -129,10 +159,10 @@ uint32_t Win::find_pe_resource(uint32_t hmod, uint32_t type_id, const std::strin
             if (want_str) {
                 if (!is_str) continue;
                 const uint32_t noff = id_or_off & 0x7FFFFFFFu;
-                if (noff + 2u > m->rsrc_size) continue;
+                if (noff > m->rsrc_size || m->rsrc_size - noff < 2u) continue;
                 const uint16_t slen = rd16(rsrc_base + noff);
                 std::string s;
-                for (uint16_t k = 0; k < slen && noff + 2u + (k + 1u) * 2u <= m->rsrc_size; ++k) {
+                for (uint16_t k = 0; k < slen && static_cast<uint64_t>(noff) + 2ull + uint64_t{k + 1u} * 2ull <= m->rsrc_size; ++k) {
                     s.push_back(static_cast<char>(rd16(rsrc_base + noff + 2u + k * 2u) & 0xFFu));
                 }
                 if (to_lower(s) == to_lower(want_name)) return data_off;
@@ -150,10 +180,11 @@ uint32_t Win::find_pe_resource(uint32_t hmod, uint32_t type_id, const std::strin
     if (!(l2 & 0x80000000u)) return 0u;
     const uint32_t l3 = find_entry(l2 & 0x7FFFFFFFu, false, {}, 0u, true);
     if (!l3 || (l3 & 0x80000000u)) return 0u;
-    if (l3 + 16u > m->rsrc_size) return 0u;
+    if (l3 > m->rsrc_size || m->rsrc_size - l3 < 16u) return 0u;
     const uint32_t data_rva = rd32(rsrc_base + l3 + 0u);
     const uint32_t data_sz  = rd32(rsrc_base + l3 + 4u);
-    if (!data_rva || data_rva + data_sz > m->image_size) return 0u;
+    if (!data_rva || data_rva >= m->image_size || data_sz > m->image_size - data_rva) return 0u;
+    if (static_cast<uint64_t>(m->base) + data_rva + data_sz > _arena_size) return 0u;
     out_size = data_sz;
     return m->base + data_rva;
 }
@@ -332,7 +363,7 @@ void Win::register_compat() {
     u("GetUpdateRgn",             3, &Win::k32_ret_zero);
     u("GetSysColor",              1, &Win::u32_get_sys_color);
     u("SetTimer",                 4, &Win::u32_set_timer);
-    u("KillTimer",                2, &Win::k32_ret_one);
+    u("KillTimer",                2, &Win::u32_kill_timer);
     u("SystemParametersInfoA",    4, &Win::k32_ret_one);
     u("WaitForInputIdle",         2, &Win::k32_ret_zero);
     u("EnumWindows",              2, &Win::k32_ret_one);
@@ -359,7 +390,7 @@ void Win::register_compat() {
     g("GetSystemPaletteEntries",  4, &Win::k32_ret_zero);
     g("GetSystemPaletteUse",      1, &Win::k32_ret_one);
     g("CreateCompatibleBitmap",   3, &Win::gdi_create_compat_bitmap);
-    g("CreateDIBitmap",           6, &Win::gdi_create_compat_bitmap);
+    g("CreateDIBitmap",           6, &Win::gdi_create_di_bitmap);
     g("GetDIBits",                7, &Win::k32_ret_zero);
     g("StretchBlt",              11, &Win::gdi_stretch_blt);
     g("StretchDIBits",           13, &Win::gdi_stretch_dibits);
@@ -595,8 +626,15 @@ uint32_t Win::crt_fullpath(Machine&, abi::x86::VmRegs& regs) {
     uint32_t cap = arg(regs, 2);
     std::string full;
     if (rel.size() >= 2 && rel[1] == ':') full = rel;
-    else if (!rel.empty() && (rel[0] == '\\' || rel[0] == '/')) full = "C:" + rel;
-    else full = "C:\\" + rel;
+    else if (!rel.empty() && (rel[0] == '\\' || rel[0] == '/')) {
+        full.push_back(_cur_drive);
+        full.push_back(':');
+        full += rel;
+    } else {
+        full = _win_cwd;
+        if (!full.empty() && full.back() != '\\') full.push_back('\\');
+        full += rel;
+    }
     for (char& c : full) if (c == '/') c = '\\';
     if (!dst) {
         cap = static_cast<uint32_t>(full.size() + 1u);
@@ -846,18 +884,64 @@ uint32_t Win::k32_ft_to_local_ft(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::k32_ft_to_systime(Machine&, abi::x86::VmRegs& regs) {
-    const uint32_t out = arg(regs, 1);
-    if (!out) return 0u;
-    wr16(out + 0u, 1998u); wr16(out + 2u, 3u); wr16(out + 4u, 2u); wr16(out + 6u, 31u);
-    wr16(out + 8u, 12u); wr16(out + 10u, 0u); wr16(out + 12u, 0u); wr16(out + 14u, 0u);
+    const uint32_t in = arg(regs, 0), out = arg(regs, 1);
+    if (!in || !out || !gptr(in, 8u) || !gptr(out, 16u)) return 0u;
+    const uint64_t ft = static_cast<uint64_t>(rd32(in)) | (static_cast<uint64_t>(rd32(in + 4u)) << 32);
+    const uint64_t total_sec = ft / 10'000'000ull;
+    const uint16_t msec = static_cast<uint16_t>((ft % 10'000'000ull) / 10'000ull);
+    const uint64_t days_1601 = total_sec / 86400ull;
+    const uint32_t rem_sec = static_cast<uint32_t>(total_sec % 86400ull);
+    const uint16_t dow = static_cast<uint16_t>((days_1601 + 1ull) % 7ull); // 1601-01-01 was Monday
+
+    // Convert days since 1601-01-01 -> civil Gregorian date (Howard Hinnant algorithm)
+    int64_t z = static_cast<int64_t>(days_1601) - 134774 + 719468;
+    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    const uint32_t doe = static_cast<uint32_t>(z - era * 146097);
+    const uint32_t yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+    int64_t y = static_cast<int64_t>(yoe) + era * 400;
+    const uint32_t doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+    const uint32_t mp = (5u * doy + 2u) / 153u;
+    const uint32_t d = doy - (153u * mp + 2u) / 5u + 1u;
+    const uint32_t m = mp < 10u ? mp + 3u : mp - 9u;
+    y += (m <= 2u);
+
+    wr16(out + 0u, static_cast<uint16_t>(y));
+    wr16(out + 2u, static_cast<uint16_t>(m));
+    wr16(out + 4u, dow);
+    wr16(out + 6u, static_cast<uint16_t>(d));
+    wr16(out + 8u, static_cast<uint16_t>(rem_sec / 3600u));
+    wr16(out + 10u, static_cast<uint16_t>((rem_sec % 3600u) / 60u));
+    wr16(out + 12u, static_cast<uint16_t>(rem_sec % 60u));
+    wr16(out + 14u, msec);
     return 1u;
 }
 
 uint32_t Win::k32_systime_to_ft(Machine&, abi::x86::VmRegs& regs) {
-    const uint32_t out = arg(regs, 1);
-    if (!out) return 0u;
-    wr32(out + 0u, 0x01000000u);
-    wr32(out + 4u, 0x01BD5C00u);
+    const uint32_t in = arg(regs, 0), out = arg(regs, 1);
+    if (!in || !out || !gptr(in, 16u) || !gptr(out, 8u)) return 0u;
+    int64_t y = rd16(in + 0u);
+    const uint32_t m = rd16(in + 2u);
+    const uint32_t d = rd16(in + 6u);
+    const uint32_t hr = rd16(in + 8u);
+    const uint32_t mn = rd16(in + 10u);
+    const uint32_t sc = rd16(in + 12u);
+    const uint32_t ms = rd16(in + 14u);
+    if (y < 1601 || m < 1u || m > 12u || d < 1u || d > 31u) return 0u;
+
+    y -= (m <= 2u);
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const uint32_t yoe = static_cast<uint32_t>(y - era * 400);
+    const uint32_t doy = (153u * (m > 2u ? m - 3u : m + 9u) + 2u) / 5u + d - 1u;
+    const uint32_t doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    const int64_t unix_days = era * 146097 + static_cast<int64_t>(doe) - 719468;
+    const int64_t days_1601 = unix_days + 134774;
+    if (days_1601 < 0) return 0u;
+    const uint64_t total_sec = static_cast<uint64_t>(days_1601) * 86400ull +
+                               static_cast<uint64_t>(hr) * 3600ull +
+                               static_cast<uint64_t>(mn) * 60ull + sc;
+    const uint64_t ft = total_sec * 10'000'000ull + static_cast<uint64_t>(ms) * 10'000ull;
+    wr32(out + 0u, static_cast<uint32_t>(ft & 0xFFFFFFFFu));
+    wr32(out + 4u, static_cast<uint32_t>(ft >> 32));
     return 1u;
 }
 
@@ -877,17 +961,23 @@ uint32_t Win::k32_format_message_a(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::k32_get_profile_int_a(Machine&, abi::x86::VmRegs& regs) { return arg(regs, 2); }
 
 uint32_t Win::k32_create_thread(Machine&, abi::x86::VmRegs& regs) {
+    constexpr size_t kMaxThreads = 256u;
     const uint32_t req_stack = arg(regs, 1);
     const uint32_t start_va  = arg(regs, 2);
     const uint32_t param     = arg(regs, 3);
     const uint32_t flags     = arg(regs, 4);
     const uint32_t tid_va    = arg(regs, 5);
-    if (!start_va) return 0u;
+    if (!start_va || _threads.size() >= kMaxThreads) return 0u;
+    if (req_stack > 16u * 1024u * 1024u) return 0u;
 
     const uint32_t stack_sz = req_stack >= 262144u ? ((req_stack + 4095u) & ~4095u) : 262144u;
     const uint32_t stack_base = vm_alloc(0, stack_sz, 4096u);
     const uint32_t teb_va = vm_alloc(0, 4096u, 4096u);
-    if (!stack_base || !teb_va) return 0u;
+    if (!stack_base || !teb_va) {
+        if (stack_base) (void)vm_free(stack_base);
+        if (teb_va) (void)vm_free(teb_va);
+        return 0u;
+    }
 
     const uint32_t tid = _next_tid++;
     const uint32_t stack_top = stack_base + stack_sz - 16u;
@@ -995,8 +1085,15 @@ uint32_t Win::k32_get_full_path_name_a(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t ppart = arg(regs, 3);
     std::string full;
     if (rel.size() >= 2 && rel[1] == ':') full = rel;
-    else if (!rel.empty() && (rel[0] == '\\' || rel[0] == '/')) full = "C:" + rel;
-    else full = "C:\\" + rel;
+    else if (!rel.empty() && (rel[0] == '\\' || rel[0] == '/')) {
+        full.push_back(_cur_drive);
+        full.push_back(':');
+        full += rel;
+    } else {
+        full = _win_cwd;
+        if (!full.empty() && full.back() != '\\') full.push_back('\\');
+        full += rel;
+    }
     for (char& c : full) if (c == '/') c = '\\';
     const uint32_t n = write_cstr(dst, cap, full);
     if (ppart) {
@@ -1037,14 +1134,23 @@ uint32_t Win::k32_get_system_dir_a(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::k32_move_file_ex_a(Machine&, abi::x86::VmRegs& regs) {
-    const std::string src = translate_path(read_cstr(arg(regs, 0)));
-    const std::string dst = translate_path(read_cstr(arg(regs, 1)));
-    return ::rename(src.c_str(), dst.c_str()) == 0 ? 1u : 0u;
+    bool is_ro = false;
+    if (win_rename(read_cstr(arg(regs, 0)), read_cstr(arg(regs, 1)), &is_ro)) {
+        set_last_error(0u);
+        return 1u;
+    }
+    set_last_error(is_ro ? 5u /* ERROR_ACCESS_DENIED */ : 2u);
+    return 0u;
 }
 
 uint32_t Win::k32_remove_dir_a(Machine&, abi::x86::VmRegs& regs) {
-    const std::string p = translate_path(read_cstr(arg(regs, 0)));
-    return ::rmdir(p.c_str()) == 0 ? 1u : 0u;
+    bool is_ro = false;
+    if (win_rmdir(read_cstr(arg(regs, 0)), &is_ro)) {
+        set_last_error(0u);
+        return 1u;
+    }
+    set_last_error(is_ro ? 5u /* ERROR_ACCESS_DENIED */ : 2u);
+    return 0u;
 }
 
 uint32_t Win::k32_lstrcmp_a(Machine&, abi::x86::VmRegs& regs) {
@@ -1060,18 +1166,33 @@ uint32_t Win::adv_get_user_name_a(Machine&, abi::x86::VmRegs& regs) {
     return 1u;
 }
 
-uint32_t Win::adv_reg_open_legacy_a(Machine& m, abi::x86::VmRegs& regs) {
-    // RegOpenKeyA(hKey, lpSubKey, phkResult) -> same logic as RegOpenKeyExA
+uint32_t Win::adv_reg_open_legacy_a(Machine&, abi::x86::VmRegs& regs) {
+    // RegOpenKeyA(hKey, lpSubKey, phkResult) -> resolve root/handle identically to RegOpenKeyExA
     const uint32_t hkey = arg(regs, 0);
-    const std::string sub = read_cstr(arg(regs, 1));
     const uint32_t out = arg(regs, 2);
-    (void)m;
-    std::string full = std::to_string(hkey) + "\\" + to_lower(sub);
-    if (_registry.find(full) == _registry.end()) return 2u; // ERROR_FILE_NOT_FOUND
+    std::string prefix;
+    if (!resolve_reg_key(hkey, prefix)) return 87u; // ERROR_INVALID_PARAMETER
+    std::string sub = read_cstr(arg(regs, 1));
+    while (!sub.empty() && sub.front() == '\\') sub.erase(sub.begin());
+    while (!sub.empty() && sub.back() == '\\') sub.pop_back();
+    const std::string full = to_lower(sub.empty() ? prefix : (prefix + "\\" + sub));
+    bool found = (_registry.find(full) != _registry.end()) || sub.empty();
+    if (!found) {
+        const std::string pfx = full + "\\";
+        for (const auto& kv : _registry) {
+            if (kv.first.size() > pfx.size() && kv.first.compare(0, pfx.size(), pfx) == 0) {
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found) return 2u; // ERROR_FILE_NOT_FOUND
     HandleObj obj;
     obj.kind = HandleKind::kRegKey;
-    obj.str0 = std::move(full);
-    if (out) wr32(out, alloc_handle(std::move(obj)));
+    obj.str0 = full;
+    const uint32_t h = alloc_handle(std::move(obj));
+    if (!h) return 8u;
+    if (out) wr32(out, h);
     return 0u;
 }
 
@@ -1080,22 +1201,29 @@ uint32_t Win::adv_reg_delete_value_a(Machine&, abi::x86::VmRegs& regs) {
     if (!h) return 6u;
     const std::string name = to_lower(read_cstr(arg(regs, 1)));
     auto it = _registry.find(h->str0);
-    if (it != _registry.end()) it->second.erase(name);
+    if (it != _registry.end()) {
+        it->second.erase(name);
+        save_registry();
+    }
     return 0u;
 }
 
 uint32_t Win::adv_reg_delete_key_a(Machine&, abi::x86::VmRegs& regs) {
-    HandleObj* h = get_handle(arg(regs, 0), HandleKind::kRegKey);
-    const std::string base = h ? h->str0 : std::to_string(arg(regs, 0));
-    const std::string sub = to_lower(read_cstr(arg(regs, 1)));
-    const std::string full = sub.empty() ? base : (base + "\\" + sub);
+    std::string base;
+    if (!resolve_reg_key(arg(regs, 0), base)) return 6u;
+    std::string sub = read_cstr(arg(regs, 1));
+    while (!sub.empty() && sub.front() == '\\') sub.erase(sub.begin());
+    while (!sub.empty() && sub.back() == '\\') sub.pop_back();
+    const std::string full = to_lower(sub.empty() ? base : (base + "\\" + sub));
     _registry.erase(full);
+    save_registry();
     return 0u;
 }
 
 uint32_t Win::adv_reg_enum_key_a(Machine&, abi::x86::VmRegs& regs) {
-    HandleObj* h = get_handle(arg(regs, 0), HandleKind::kRegKey);
-    const std::string pfx = (h ? h->str0 : std::to_string(arg(regs, 0))) + "\\";
+    std::string base;
+    if (!resolve_reg_key(arg(regs, 0), base)) return 6u;
+    const std::string pfx = base + "\\";
     const uint32_t want = arg(regs, 1);
     uint32_t idx = 0;
     for (const auto& kv : _registry) {
@@ -1214,17 +1342,67 @@ uint32_t Win::gdi_set_palette_entries(Machine&, abi::x86::VmRegs& regs) {
     return set_n;
 }
 
-uint32_t Win::gdi_stretch_blt(Machine& m, abi::x86::VmRegs& regs) {
-    // Delegate 1:1 / basic blit to BitBlt presentation
+uint32_t Win::gdi_stretch_blt(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t dst_dc_h = arg(regs, 0);
+    const int32_t  dx       = static_cast<int32_t>(arg(regs, 1));
+    const int32_t  dy       = static_cast<int32_t>(arg(regs, 2));
+    const int32_t  dw       = static_cast<int32_t>(arg(regs, 3));
+    const int32_t  dh       = static_cast<int32_t>(arg(regs, 4));
     const uint32_t src_dc_h = arg(regs, 5);
+    const int32_t  sx       = static_cast<int32_t>(arg(regs, 6));
+    const int32_t  sy       = static_cast<int32_t>(arg(regs, 7));
+    const int32_t  sw       = static_cast<int32_t>(arg(regs, 8));
+    const int32_t  sh       = static_cast<int32_t>(arg(regs, 9));
+
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return 1u;
     HandleObj* sdc = get_handle(src_dc_h, HandleKind::kDc);
     HandleObj* sbmp = (sdc && sdc->aux1) ? get_handle(sdc->aux1, HandleKind::kBitmap) : nullptr;
-    if (sbmp && sbmp->dib) {
-        present_gdi_bitmap(*sbmp->dib, static_cast<int32_t>(arg(regs, 1)), static_cast<int32_t>(arg(regs, 2)),
-                           static_cast<int32_t>(arg(regs, 3)), static_cast<int32_t>(arg(regs, 4)),
-                           static_cast<int32_t>(arg(regs, 6)), static_cast<int32_t>(arg(regs, 7)));
+    if (!sbmp || !sbmp->dib) return 1u;
+
+    HandleObj* ddc = get_handle(dst_dc_h, HandleKind::kDc);
+    HandleObj* dbmp = (ddc && ddc->aux1) ? get_handle(ddc->aux1, HandleKind::kBitmap) : nullptr;
+    if (dbmp && dbmp->dib && dbmp->dib->bpp == sbmp->dib->bpp) {
+        const GdiBitmap& s = *sbmp->dib;
+        GdiBitmap& d = *dbmp->dib;
+        const uint64_t s_total = static_cast<uint64_t>(s.pitch) * s.height;
+        const uint64_t d_total = static_cast<uint64_t>(d.pitch) * d.height;
+        if (s_total > _arena_size || d_total > _arena_size) return 1u;
+        const uint8_t* sp = gptr(s.bits_va, static_cast<uint32_t>(s_total));
+        uint8_t* dp = gptr(d.bits_va, static_cast<uint32_t>(d_total));
+        if (sp && dp) {
+            const size_t by = s.bpp / 8u;
+            const uint64_t step_x = (static_cast<uint64_t>(static_cast<uint32_t>(sw)) << 16) / static_cast<uint32_t>(dw);
+            const uint64_t step_y = (static_cast<uint64_t>(static_cast<uint32_t>(sh)) << 16) / static_cast<uint32_t>(dh);
+            const int32_t y_start = dy < 0 ? -dy : 0;
+            const int32_t y_end = (static_cast<int64_t>(dy) + dh > static_cast<int64_t>(d.height))
+                                      ? (static_cast<int32_t>(d.height) - dy) : dh;
+            const int32_t x_start = dx < 0 ? -dx : 0;
+            const int32_t x_end = (static_cast<int64_t>(dx) + dw > static_cast<int64_t>(d.width))
+                                      ? (static_cast<int32_t>(d.width) - dx) : dw;
+            if (x_start < x_end && y_start < y_end) {
+                uint64_t acc_y = static_cast<uint64_t>(y_start) * step_y;
+                for (int32_t y = y_start; y < y_end; ++y, acc_y += step_y) {
+                    const int32_t ry = sy + static_cast<int32_t>(acc_y >> 16);
+                    if (ry < 0 || ry >= static_cast<int32_t>(s.height)) continue;
+                    const uint32_t sr = s.top_down ? static_cast<uint32_t>(ry) : (s.height - 1u - static_cast<uint32_t>(ry));
+                    const uint32_t ty = static_cast<uint32_t>(dy + y);
+                    const uint32_t dr = d.top_down ? ty : (d.height - 1u - ty);
+                    const uint8_t* srow = sp + static_cast<size_t>(sr) * s.pitch;
+                    uint8_t* drow = dp + static_cast<size_t>(dr) * d.pitch;
+                    uint64_t acc_x = static_cast<uint64_t>(x_start) * step_x;
+                    for (int32_t x = x_start; x < x_end; ++x, acc_x += step_x) {
+                        const int32_t rx = sx + static_cast<int32_t>(acc_x >> 16);
+                        if (rx < 0 || rx >= static_cast<int32_t>(s.width)) continue;
+                        memcpy(drow + static_cast<size_t>(dx + x) * by,
+                               srow + static_cast<size_t>(rx) * by, by);
+                    }
+                }
+            }
+        }
+        return 1u;
     }
-    (void)m;
+
+    present_gdi_bitmap_stretch(*sbmp->dib, dx, dy, dw, dh, sx, sy, sw, sh);
     return 1u;
 }
 
@@ -1235,21 +1413,30 @@ uint32_t Win::gdi_stretch_dibits(Machine&, abi::x86::VmRegs& regs) {
     const int32_t dh = static_cast<int32_t>(arg(regs, 4));
     const int32_t sx = static_cast<int32_t>(arg(regs, 5));
     const int32_t sy = static_cast<int32_t>(arg(regs, 6));
+    const int32_t sw = static_cast<int32_t>(arg(regs, 7));
+    const int32_t sh = static_cast<int32_t>(arg(regs, 8));
     const uint32_t bits = arg(regs, 9), bmi = arg(regs, 10);
-    if (!bits || !bmi) return 0u;
+    if (!bits || !bmi || !gptr(bmi, 40u)) return 0u;
     const uint32_t hdr_sz = rd32(bmi + 0u);
     const int32_t w = static_cast<int32_t>(rd32(bmi + 4u));
     const int32_t raw_h = static_cast<int32_t>(rd32(bmi + 8u));
     const bool top_down = raw_h < 0;
-    const int32_t h = top_down ? -raw_h : raw_h;
-    const uint16_t bpp = rd16(bmi + 14u) ? rd16(bmi + 14u) : 8u;
-    if (w <= 0 || h <= 0) return 0u;
+    const int64_t h64 = top_down ? -static_cast<int64_t>(raw_h) : static_cast<int64_t>(raw_h);
+    const uint16_t raw_bpp = rd16(bmi + 14u);
+    const uint16_t bpp = raw_bpp ? raw_bpp : 8u;
+    if (w <= 0 || w > 4096 || h64 <= 0 || h64 > 4096) return 0u;
+    if (bpp != 8u && bpp != 16u && bpp != 24u && bpp != 32u) return 0u;
+    const uint32_t h = static_cast<uint32_t>(h64);
+    const uint32_t pitch = ((static_cast<uint32_t>(w) * bpp + 31u) / 32u) * 4u;
+    const uint64_t total = static_cast<uint64_t>(pitch) * h;
+    if (total == 0 || total > _arena_size || total > 0xFFFFF000ull || !gptr(bits, static_cast<uint32_t>(total))) return 0u;
+
     GdiBitmap tmp{};
     tmp.bits_va = bits;
     tmp.width = static_cast<uint32_t>(w);
-    tmp.height = static_cast<uint32_t>(h);
+    tmp.height = h;
     tmp.bpp = bpp;
-    tmp.pitch = ((static_cast<uint32_t>(w) * bpp + 31u) / 32u) * 4u;
+    tmp.pitch = pitch;
     tmp.top_down = top_down;
     const uint32_t pal_off = (hdr_sz >= 40u && hdr_sz <= 124u) ? hdr_sz : 40u;
     for (uint32_t i = 0; i < 256u; ++i) {
@@ -1261,8 +1448,9 @@ uint32_t Win::gdi_stretch_dibits(Machine&, abi::x86::VmRegs& regs) {
             tmp.palette[i] = _gdi_palette[i];
         }
     }
-    present_gdi_bitmap(tmp, dx, dy, dw > 0 ? dw : w, dh > 0 ? dh : h, sx, sy);
-    return static_cast<uint32_t>(h);
+    present_gdi_bitmap_stretch(tmp, dx, dy, dw > 0 ? dw : w, dh > 0 ? dh : static_cast<int32_t>(h),
+                               sx, sy, sw > 0 ? sw : w, sh > 0 ? sh : static_cast<int32_t>(h));
+    return h;
 }
 
 // ============================================================================
@@ -1307,11 +1495,16 @@ uint32_t Win::u32_call_wndproc_a(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::u32_set_prop_a(Machine&, abi::x86::VmRegs& regs) {
+    constexpr size_t kMaxWndProps = 4096u;
     const uint32_t hwnd = arg(regs, 0);
     const uint32_t key_arg = arg(regs, 1);
     const uint32_t val = arg(regs, 2);
     const std::string key = key_arg < 0x10000u ? ("#" + std::to_string(key_arg)) : to_lower(read_cstr(key_arg));
-    _wnd_props[hwnd][key] = val;
+    auto& pmap = _wnd_props[hwnd];
+    const bool existed = pmap.find(key) != pmap.end();
+    if (!existed && _wnd_props_count >= kMaxWndProps) return 0u;
+    pmap[key] = val;
+    if (!existed) ++_wnd_props_count;
     return 1u;
 }
 
@@ -1335,6 +1528,7 @@ uint32_t Win::u32_remove_prop_a(Machine&, abi::x86::VmRegs& regs) {
     if (vit == it->second.end()) return 0u;
     const uint32_t prev = vit->second;
     it->second.erase(vit);
+    if (_wnd_props_count > 0) --_wnd_props_count;
     return prev;
 }
 
@@ -1421,13 +1615,14 @@ uint32_t Win::sh_link_qi(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::sh_persist_save(Machine&, abi::x86::VmRegs& regs) {
     const std::string wpath = read_wstr_ascii(arg(regs, 1));
     if (!wpath.empty()) {
-        const std::string hpath = translate_path(wpath);
-        const int fd = ::open(hpath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd >= 0) {
-            const char hdr[4] = {'L', 0, 0, 0};
-            (void)::write(fd, hdr, sizeof(hdr));
-            ::close(fd);
+        bool is_ro = false;
+        const int fd = win_open(wpath, O_WRONLY | O_CREAT | O_TRUNC, 0644, true, &is_ro);
+        if (fd < 0) {
+            return is_ro ? 0x80070005u /* E_ACCESSDENIED */ : 0x80004005u /* E_FAIL */;
         }
+        const char hdr[4] = {'L', 0, 0, 0};
+        (void)::write(fd, hdr, sizeof(hdr));
+        ::close(fd);
     }
     return 0u; // S_OK
 }
@@ -1548,7 +1743,36 @@ uint32_t Win::u32_intersect_rect(Machine&, abi::x86::VmRegs& regs) {
 
 uint32_t Win::u32_client_screen(Machine&, abi::x86::VmRegs&) { return 1u; }
 uint32_t Win::u32_get_sys_color(Machine&, abi::x86::VmRegs&) { return 0x00C0C0C0u; }
-uint32_t Win::u32_set_timer(Machine&, abi::x86::VmRegs& regs) { return arg(regs, 1) ? arg(regs, 1) : 1u; }
+uint32_t Win::u32_set_timer(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hwnd = arg(regs, 0);
+    uint32_t id = arg(regs, 1);
+    uint32_t elapse = arg(regs, 2);
+    const uint32_t proc = arg(regs, 3);
+    if (elapse < 10u) elapse = 10u;
+    if (id == 0) id = _next_timer_id++;
+    const uint32_t now = tick_ms();
+    for (WinTimer& t : _timers) {
+        if (t.hwnd == hwnd && t.id == id) {
+            t.interval_ms = elapse;
+            t.next_fire_ms = now + elapse;
+            t.timer_proc = proc;
+            return id;
+        }
+    }
+    if (_timers.size() >= 256u) return 0u;
+    _timers.push_back({hwnd, id, elapse, now + elapse, proc});
+    return id;
+}
+uint32_t Win::u32_kill_timer(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hwnd = arg(regs, 0), id = arg(regs, 1);
+    for (size_t i = 0; i < _timers.size(); ++i) {
+        if (_timers[i].hwnd == hwnd && _timers[i].id == id) {
+            _timers.erase(_timers.begin() + static_cast<ptrdiff_t>(i));
+            return 1u;
+        }
+    }
+    return 0u;
+}
 uint32_t Win::u32_get_focus(Machine&, abi::x86::VmRegs&) { return _main_hwnd; }
 
 uint32_t Win::gdi_create_palette(Machine&, abi::x86::VmRegs& regs) {
@@ -1598,11 +1822,108 @@ uint32_t Win::gdi_create_font(Machine&, abi::x86::VmRegs&) {
 }
 
 uint32_t Win::gdi_create_compat_bitmap(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hdc = arg(regs, 0);
+    const int32_t w = static_cast<int32_t>(arg(regs, 1));
+    const int32_t h = static_cast<int32_t>(arg(regs, 2));
+    if (w <= 0 || w > 4096 || h <= 0 || h > 4096) return 0u;
+
+    uint32_t bpp = _dd_bpp;
+    const uint32_t* pal_src = _gdi_palette;
+    if (HandleObj* dc = get_handle(hdc, HandleKind::kDc); dc && dc->aux1) {
+        if (HandleObj* bh = get_handle(dc->aux1, HandleKind::kBitmap); bh && bh->dib) {
+            bpp = bh->dib->bpp;
+            pal_src = bh->dib->palette;
+        }
+    }
+    if (bpp != 8u && bpp != 16u && bpp != 24u && bpp != 32u) bpp = 32u;
+    const uint32_t pitch = ((static_cast<uint32_t>(w) * bpp + 31u) / 32u) * 4u;
+    const uint64_t total = static_cast<uint64_t>(pitch) * static_cast<uint32_t>(h);
+    if (total == 0 || total > _arena_size || total > 0xFFFFF000ull) return 0u;
+    const uint32_t bits = vm_alloc(0, static_cast<uint32_t>(total), 4096u);
+    if (!bits) return 0u;
+
+    auto dib = std::make_unique<GdiBitmap>();
+    dib->bits_va = bits;
+    dib->width = static_cast<uint32_t>(w);
+    dib->height = static_cast<uint32_t>(h);
+    dib->bpp = bpp;
+    dib->pitch = pitch;
+    dib->top_down = true;
+    memcpy(dib->palette, pal_src, sizeof(dib->palette));
+
     HandleObj obj;
     obj.kind = HandleKind::kBitmap;
-    obj.aux0 = arg(regs, 1);
-    obj.aux1 = arg(regs, 2);
-    return alloc_handle(std::move(obj));
+    obj.aux0 = bits;
+    obj.aux1 = static_cast<uint32_t>(w);
+    obj.aux2 = static_cast<uint32_t>(h);
+    obj.dib = std::move(dib);
+    const uint32_t bh = alloc_handle(std::move(obj));
+    if (!bh) {
+        (void)vm_free(bits);
+        return 0u;
+    }
+    return bh;
+}
+
+uint32_t Win::gdi_create_di_bitmap(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t bmih = arg(regs, 1);
+    const uint32_t fdw_init = arg(regs, 2);
+    const uint32_t init_bits = arg(regs, 3);
+    const uint32_t bmi = arg(regs, 4);
+    if (!bmih || !gptr(bmih, 40u)) return 0u;
+    const int32_t w = static_cast<int32_t>(rd32(bmih + 4u));
+    const int32_t raw_h = static_cast<int32_t>(rd32(bmih + 8u));
+    const bool top_down = raw_h < 0;
+    const int64_t h64 = top_down ? -static_cast<int64_t>(raw_h) : static_cast<int64_t>(raw_h);
+    const uint16_t raw_bpp = rd16(bmih + 14u);
+    const uint16_t bpp = raw_bpp ? raw_bpp : 8u;
+    if (w <= 0 || w > 4096 || h64 <= 0 || h64 > 4096) return 0u;
+    if (bpp != 8u && bpp != 16u && bpp != 24u && bpp != 32u) return 0u;
+    const uint32_t h = static_cast<uint32_t>(h64);
+    const uint32_t pitch = ((static_cast<uint32_t>(w) * bpp + 31u) / 32u) * 4u;
+    const uint64_t total = static_cast<uint64_t>(pitch) * h;
+    if (total == 0 || total > _arena_size || total > 0xFFFFF000ull) return 0u;
+    const uint32_t bits = vm_alloc(0, static_cast<uint32_t>(total), 4096u);
+    if (!bits) return 0u;
+
+    if ((fdw_init & 4u /* CBM_INIT */) && init_bits) {
+        const uint8_t* src = gptr(init_bits, static_cast<uint32_t>(total));
+        uint8_t* dst = gptr(bits, static_cast<uint32_t>(total));
+        if (src && dst) memcpy(dst, src, static_cast<size_t>(total));
+    }
+
+    auto dib = std::make_unique<GdiBitmap>();
+    dib->bits_va = bits;
+    dib->width = static_cast<uint32_t>(w);
+    dib->height = h;
+    dib->bpp = bpp;
+    dib->pitch = pitch;
+    dib->top_down = top_down;
+    const uint32_t pal_bmi = bmi ? bmi : bmih;
+    const uint32_t hdr_sz = rd32(pal_bmi + 0u);
+    const uint32_t pal_off = (hdr_sz >= 40u && hdr_sz <= 124u) ? hdr_sz : 40u;
+    for (uint32_t i = 0; i < 256u; ++i) {
+        if (bpp == 8u && gptr(pal_bmi + pal_off + i * 4u, 4u)) {
+            dib->palette[i] = (static_cast<uint32_t>(rd8(pal_bmi + pal_off + i * 4u + 2u)) << 16) |
+                              (static_cast<uint32_t>(rd8(pal_bmi + pal_off + i * 4u + 1u)) << 8) |
+                              rd8(pal_bmi + pal_off + i * 4u + 0u);
+        } else {
+            dib->palette[i] = _gdi_palette[i];
+        }
+    }
+
+    HandleObj obj;
+    obj.kind = HandleKind::kBitmap;
+    obj.aux0 = bits;
+    obj.aux1 = static_cast<uint32_t>(w);
+    obj.aux2 = h;
+    obj.dib = std::move(dib);
+    const uint32_t bh = alloc_handle(std::move(obj));
+    if (!bh) {
+        (void)vm_free(bits);
+        return 0u;
+    }
+    return bh;
 }
 
 } // namespace vrtl

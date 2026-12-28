@@ -26,10 +26,12 @@ public:
 
     // Queues a picture for asynchronous presentation (drops stale frames if gpu-srv is busy so CPU & audio never stall).
     // With consume=true, swaps p.pixels into the presenter without copying on the emulation thread.
-    bool show(Picture& p, bool consume = false);
+    // Optional [dirty_y0, dirty_y1) skips full-screen _shown diffing when the caller knows the changed band.
+    bool show(Picture& p, bool consume = false, uint32_t dirty_y0 = 0, uint32_t dirty_y1 = ~0u);
     void hide();
     bool shown() const { return __atomic_load_n(&_shown_flag, __ATOMIC_ACQUIRE); }
     bool failed() const { return __atomic_load_n(&_failed, __ATOMIC_ACQUIRE); }
+    static constexpr uint16_t kEvWheel = 0x8000; // bare GPU console wheel event (a = signed vertical delta)
     // What the desktop (or /dev/kbd + /dev/mouse on bare GPU console) tells the window: f(const abi::WmEvent&)
     template <class F> void events(F&& f) {
         if (__atomic_load_n(&_wm_window, __ATOMIC_ACQUIRE)) {
@@ -117,21 +119,70 @@ public:
                     w.type = static_cast<uint16_t>(abi::WmEvType::kPointerMove);
                     w.a = _mouse_x * static_cast<int32_t>(sx), w.b = _mouse_y * static_cast<int32_t>(sy);
                     f(w);
+                } else if (ev.type == static_cast<uint16_t>(abi::InputEvType::kRel) && ev.code == 2 && ev.value != 0) {
+                    abi::WmEvent w{};
+                    w.type = kEvWheel;
+                    w.a = ev.value;
+                    f(w);
                 }
             }
         }
     }
 
 private:
+    static constexpr uint32_t kMaxDirtyRows = 8192;
+    static constexpr size_t kDirtyWords = kMaxDirtyRows / 64u;
+    struct DirtyMask {
+        bool active = false;
+        uint32_t min_y = ~0u, max_y = 0;
+        uint64_t words[kDirtyWords]{};
+        void clear() {
+            if (active && min_y < max_y) {
+                const uint32_t w0 = min_y >> 6, w1 = (max_y - 1u) >> 6;
+                for (uint32_t w = w0; w <= w1; ++w) words[w] = 0;
+            }
+            active = false, min_y = ~0u, max_y = 0;
+        }
+        void mark(uint32_t y0, uint32_t y1) {
+            if (y1 > kMaxDirtyRows) y1 = kMaxDirtyRows;
+            if (y0 >= y1) return;
+            active = true;
+            if (y0 < min_y) min_y = y0;
+            if (y1 > max_y) max_y = y1;
+            const uint32_t w0 = y0 >> 6, w1 = (y1 - 1u) >> 6;
+            if (w0 == w1) {
+                const uint32_t bits = y1 - y0;
+                words[w0] |= bits >= 64u ? ~uint64_t{0} : (((uint64_t{1} << bits) - 1u) << (y0 & 63u));
+                return;
+            }
+            words[w0] |= ~uint64_t{0} << (y0 & 63u);
+            for (uint32_t w = w0 + 1u; w < w1; ++w) words[w] = ~uint64_t{0};
+            const uint32_t tail = y1 & 63u;
+            words[w1] |= tail ? ((uint64_t{1} << tail) - 1u) : ~uint64_t{0};
+        }
+        void move_to(DirtyMask& dst) {
+            dst.clear();
+            if (!active) return;
+            dst.active = true, dst.min_y = min_y, dst.max_y = max_y;
+            if (min_y < max_y) {
+                const uint32_t w0 = min_y >> 6, w1 = (max_y - 1u) >> 6;
+                for (uint32_t w = w0; w <= w1; ++w) dst.words[w] = words[w], words[w] = 0;
+            }
+            active = false, min_y = ~0u, max_y = 0;
+        }
+    };
+
     bool open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t surf_h);
     void close_drm();
     void close_input();
     void fit(Picture& p, uint32_t& out_w, uint32_t& out_h) const;
     void connect(); // to the desktop, if there is one
     bool fail();
-    bool draw(const Picture& p);
-    bool present_one(Picture& p);
+    bool draw(const Picture& p, const DirtyMask& dirty);
+    bool present_one(Picture& p, const DirtyMask& dirty);
     void present_loop();
+    void recycle_buffer(std::vector<uint32_t>& buf);
+    void take_buffer(std::vector<uint32_t>& dst);
     int32_t request(abi::WmOp op, int32_t pass_fd = -1);
 
     abi::IoRing _present_ring{};
@@ -143,7 +194,9 @@ private:
     Event _wake{};
     Thread _thread{};
     Picture _pending{};
-    std::vector<uint32_t> _free_pixels{};
+    DirtyMask _pending_dirty{}, _cur_dirty{};
+    std::vector<uint32_t> _free_pixels[2]{};
+    uint32_t _free_count = 0;
     bool _failed = false, _fresh = false, _gpu_scale = false, _shown_stale = false;
     bool _shown_flag = false, _bare_console = false, _has_pending = false, _quit = false, _started = false;
     bool _kbd_tried = false, _kbd_escape = false, _mouse_tried = false, _mouse_has_pos = false;

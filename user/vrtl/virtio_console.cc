@@ -24,10 +24,18 @@ bool VirtioConsole::push_input(const uint8_t* p, size_t n) {
     Virtqueue& q = queue(kRx);
     Guard g(q.mutex);
     Chain chain;
-    if (!q.pop(_vm, chain)) return false;
-    const size_t put = n < chain.writable() ? n : chain.writable();
-    chain.write(0, p, put);
-    q.push(_vm, chain, put);
+    size_t offset = 0;
+    const uint32_t limit = q.size;
+    uint32_t popped = 0;
+    for (; offset < n && popped < limit && running() && q.pop(_vm, chain); ++popped) {
+        const size_t rem = n - offset;
+        const size_t put = rem < chain.writable() ? rem : chain.writable();
+        if (put) chain.write(0, p + offset, put);
+        q.put(_vm, chain.head(), put);
+        offset += put;
+    }
+    if (!popped) return false;
+    q.publish(_vm);
     interrupt(kRx);
     return true;
 }
@@ -37,15 +45,21 @@ void VirtioConsole::drain_tx() {
     Guard g(q.mutex);
     Chain chain;
     bool wrote = false;
-    while (q.pop(_vm, chain)) {
+    const uint32_t limit = q.size;
+    uint32_t popped = 0;
+    for (; popped < limit && running() && q.pop(_vm, chain); ++popped) {
         chain.each(false, 0, chain.readable(), [&](const uint8_t* p, size_t len) {
             _console.write(p, len);
             wrote = true;
             return true;
         });
-        q.push(_vm, chain, 0);
+        q.put(_vm, chain.head(), 0);
+    }
+    if (popped) {
+        q.publish(_vm);
         interrupt(kTx);
     }
+    if (running()) (void)q.ask(_vm, true);
     if (wrote) _console.flush();
 }
 

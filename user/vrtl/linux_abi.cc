@@ -16,12 +16,14 @@
 #include "libc/sys/mman.h"
 #include "libc/sys/socket.h"
 #include "libc/sys/stat.h"
+#include "libc/sys/time.h"
 #include "libc/sys/uio.h"
 #include "libc/termios.h"
 #include "libc/time.h"
 #include "libc/unistd.h"
 
 #if defined(__linux__)
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #endif
 
@@ -42,6 +44,16 @@ constexpr uint8_t kElfClass32 = 1, kElfClass64 = 2;
 constexpr uint16_t kEtExec = 2, kEtDyn = 3, kEm386 = 3, kEmPpc64 = 21, kEmX86_64 = 62, kEmAArch64 = 183, kEmRiscv = 243;
 constexpr uint32_t kPtLoad = 1, kPtInterp = 3, kPtPhdr = 6, kPfExec = 1;
 constexpr uint32_t kLinuxMapFixed = 0x10u, kLinuxMapAnon = 0x20u;
+constexpr uint16_t kLinuxAfUnix = 1, kLinuxAfNetlink = 16, kLinuxAfPacket = 17;
+constexpr size_t kSunPathMax = 108;
+constexpr int kMaxSymlinkDepth = 40;
+constexpr int64_t kUtimeNow = 0x3FFFFFFF;
+constexpr int64_t kUtimeOmit = 0x3FFFFFFE;
+#ifdef ELOOP
+constexpr int kEloop = ELOOP;
+#else
+constexpr int kEloop = 40;
+#endif
 
 struct Elf64Ehdr {
     uint8_t ident[16];
@@ -139,6 +151,74 @@ struct LinuxStatx {
     uint64_t spare[12];
 };
 static_assert(sizeof(LinuxStatx) == 256);
+
+struct LinuxSysinfo64 {
+    int64_t uptime;
+    uint64_t loads[3];
+    uint64_t totalram;
+    uint64_t freeram;
+    uint64_t sharedram;
+    uint64_t bufferram;
+    uint64_t totalswap;
+    uint64_t freeswap;
+    uint16_t procs;
+    uint16_t pad;
+    uint32_t pad2;
+    uint64_t totalhigh;
+    uint64_t freehigh;
+    uint32_t mem_unit;
+    uint32_t pad3;
+};
+static_assert(sizeof(LinuxSysinfo64) == 112);
+
+struct LinuxSysinfo32 {
+    int32_t uptime;
+    uint32_t loads[3];
+    uint32_t totalram;
+    uint32_t freeram;
+    uint32_t sharedram;
+    uint32_t bufferram;
+    uint32_t totalswap;
+    uint32_t freeswap;
+    uint16_t procs;
+    uint16_t pad;
+    uint32_t totalhigh;
+    uint32_t freehigh;
+    uint32_t mem_unit;
+    uint8_t pad3[8];
+};
+static_assert(sizeof(LinuxSysinfo32) == 64);
+
+struct LinuxStatfs64 {
+    int64_t f_type;
+    int64_t f_bsize;
+    uint64_t f_blocks;
+    uint64_t f_bfree;
+    uint64_t f_bavail;
+    uint64_t f_files;
+    uint64_t f_ffree;
+    int32_t f_fsid[2];
+    int64_t f_namelen;
+    int64_t f_frsize;
+    int64_t f_flags;
+    int64_t f_spare[4];
+};
+static_assert(sizeof(LinuxStatfs64) == 120);
+
+struct LinuxStatfs32 {
+    uint32_t f_type, f_bsize, f_blocks, f_bfree, f_bavail, f_files, f_ffree;
+    int32_t f_fsid[2];
+    uint32_t f_namelen, f_frsize, f_flags, f_spare[4];
+};
+static_assert(sizeof(LinuxStatfs32) == 64);
+
+struct __attribute__((packed)) LinuxStatfs64_32 {
+    uint32_t f_type, f_bsize;
+    uint64_t f_blocks, f_bfree, f_bavail, f_files, f_ffree;
+    int32_t f_fsid[2];
+    uint32_t f_namelen, f_frsize, f_flags, f_spare[4];
+};
+static_assert(sizeof(LinuxStatfs64_32) == 84);
 
 void fill_stat_x64(LinuxStatX64& d, const struct stat& s) {
     memset(&d, 0, sizeof(d));
@@ -243,41 +323,17 @@ void fill_random(uint8_t* dst, size_t len) {
     }
 }
 
-bool normalize_virtual_path(const std::string& base_cwd, const char* path, std::string& out) {
-    if (!path || !*path) return false;
-    std::string combined = path[0] == '/' ? std::string(path) : (base_cwd == "/" ? ("/" + std::string(path)) : (base_cwd + "/" + path));
-    std::vector<std::string> parts;
-    size_t i = 0;
-    while (i < combined.size()) {
-        while (i < combined.size() && combined[i] == '/') ++i;
-        const size_t start = i;
-        while (i < combined.size() && combined[i] != '/') ++i;
-        if (i == start) break;
-        const std::string seg = combined.substr(start, i - start);
-        if (seg == ".") continue;
-        if (seg == "..") {
-            if (!parts.empty()) parts.pop_back();
-        } else {
-            parts.push_back(seg);
-        }
-    }
-    out = "/";
-    for (size_t k = 0; k < parts.size(); ++k) {
-        if (k) out += '/';
-        out += parts[k];
-    }
-    return true;
-}
-
-bool has_dotdot_component(const char* p) {
-    if (!p) return false;
+void push_path_components_rev(const char* path, std::vector<std::string>& pending) {
+    if (!path || !*path) return;
+    std::vector<std::string> comps;
+    const char* p = path;
     while (*p) {
         while (*p == '/') ++p;
         const char* s = p;
         while (*p && *p != '/') ++p;
-        if (p - s == 2 && s[0] == '.' && s[1] == '.') return true;
+        if (p > s) comps.emplace_back(s, static_cast<size_t>(p - s));
     }
-    return false;
+    for (size_t i = comps.size(); i-- > 0;) pending.push_back(std::move(comps[i]));
 }
 
 enum : uint64_t {
@@ -325,16 +381,25 @@ uint64_t hwcap_for(LinuxArch a) {
 
 } // namespace
 
+LinuxAbi::ResolvedSysroot::~ResolvedSysroot() {
+    if (parent_owned && parent_fd >= 0) close(parent_fd);
+}
+
 LinuxAbi::LinuxAbi(const char* sysroot) : _fds{0, 1, 2} {
     if (sysroot && *sysroot) _sysroot = sysroot;
     else if (const char* env = getenv("VRTL_SYSROOT"); env && *env) _sysroot = env;
     while (_sysroot.size() > 1 && _sysroot.back() == '/') _sysroot.pop_back();
+    if (!_sysroot.empty()) _sysroot_fd = open(_sysroot.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 }
 
 LinuxAbi::~LinuxAbi() {
     for (auto& [gfd, ds] : _dirs)
         if (ds.dir) closedir(static_cast<DIR*>(ds.dir));
     _dirs.clear();
+    for (auto& ef : _eventfds)
+        if (ef.used && ef.write_hfd >= 0) close(ef.write_hfd);
+    _eventfds.clear();
+    _eventfd_map.clear();
     for (size_t i = 0; i < _fds.size(); ++i) {
         const int hfd = _fds[i];
         _fds[i] = -1;
@@ -344,6 +409,7 @@ LinuxAbi::~LinuxAbi() {
             if (_fds[j] == hfd) shared = true;
         if (!shared) close(hfd);
     }
+    if (_sysroot_fd >= 0) close(_sysroot_fd), _sysroot_fd = -1;
     if (_arena_mmap && _host_base && _arena_size) munmap(_host_base, static_cast<size_t>(_arena_size));
 }
 
@@ -396,22 +462,229 @@ bool LinuxAbi::copy_guest_cstr(uint64_t va, std::string& out, size_t max_len) co
     return true;
 }
 
-bool LinuxAbi::resolve_path(const char* guest_path, std::string& out) const {
-    if (!guest_path || !*guest_path) return false;
-    if (_sysroot.empty()) {
-        out = guest_path;
-        return true;
+bool LinuxAbi::resolve_sysroot(int32_t dfd, const char* raw_path, bool follow_last, ResolvedSysroot& out, int& err_out) const {
+    if (_sysroot_fd < 0) return err_out = ENOENT, false;
+    if (!raw_path || !*raw_path) return err_out = ENOENT, false;
+    const size_t raw_len = strlen(raw_path);
+    const bool trailing_slash = raw_len > 0 && raw_path[raw_len - 1u] == '/';
+
+    std::string base_virt;
+    if (raw_path[0] == '/') {
+        base_virt = "/";
+    } else if (dfd == AT_FDCWD) {
+        base_virt = _guest_cwd;
+    } else {
+        const int hdfd = to_host_fd(dfd);
+        if (hdfd < 0) return err_out = EBADF, false;
+        const auto it = _dirs.find(dfd);
+        if (it != _dirs.end() && !it->second.guest_path.empty()) {
+            base_virt = it->second.guest_path;
+        } else {
+            struct stat dst{};
+            if (fstat(hdfd, &dst) < 0) return err_out = (errno ? errno : EBADF), false;
+            return err_out = (S_ISDIR(dst.st_mode) ? EACCES : ENOTDIR), false;
+        }
     }
-    std::string virt;
-    if (!normalize_virtual_path(_guest_cwd, guest_path, virt)) return false;
-    out = _sysroot == "/" ? virt : (_sysroot + virt);
+
+    std::vector<std::string> pending;
+    push_path_components_rev(raw_path, pending);
+    if (base_virt != "/") push_path_components_rev(base_virt.c_str(), pending);
+
+    struct DirFrame {
+        std::string name;
+        int fd;
+    };
+    struct FrameStack {
+        std::vector<DirFrame> frames;
+        ~FrameStack() { clear(); }
+        void clear() {
+            for (const auto& f : frames)
+                if (f.fd >= 0) close(f.fd);
+            frames.clear();
+        }
+    } stack;
+
+    auto cur_fd = [&]() -> int { return stack.frames.empty() ? _sysroot_fd : stack.frames.back().fd; };
+    auto build_virt = [&](const std::string& leaf) -> std::string {
+        std::string v = "/";
+        for (size_t i = 0; i < stack.frames.size(); ++i) {
+            if (i) v += '/';
+            v += stack.frames[i].name;
+        }
+        if (!leaf.empty()) {
+            if (v.size() > 1u) v += '/';
+            v += leaf;
+        }
+        return v;
+    };
+    auto build_host = [&](const std::string& virt) -> std::string {
+        if (_sysroot == "/") return virt;
+        return virt == "/" ? _sysroot : (_sysroot + virt);
+    };
+
+    std::string leaf;
+    int symlinks = 0;
+    while (!pending.empty()) {
+        std::string comp = std::move(pending.back());
+        pending.pop_back();
+        if (comp.empty() || comp == ".") continue;
+        if (comp == "..") {
+            if (!stack.frames.empty()) {
+                close(stack.frames.back().fd);
+                stack.frames.pop_back();
+            }
+            continue;
+        }
+        const bool is_last = pending.empty();
+        char linkbuf[4096];
+        bool is_link = false;
+        ssize_t link_len = 0;
+        bool missing = false;
+#if defined(__linux__)
+        link_len = readlinkat(cur_fd(), comp.c_str(), linkbuf, sizeof(linkbuf) - 1u);
+        if (link_len >= 0) {
+            is_link = true;
+        } else if (errno == ENOENT) {
+            missing = true;
+        } else if (errno != EINVAL) {
+            return err_out = (errno ? errno : EIO), false;
+        }
+#else
+        const std::string cand_host = build_host(build_virt(comp));
+        struct stat cand_st{};
+        if (lstat(cand_host.c_str(), &cand_st) == 0) {
+            if (S_ISLNK(cand_st.st_mode)) {
+                is_link = true;
+                link_len = readlink(cand_host.c_str(), linkbuf, sizeof(linkbuf) - 1u);
+                if (link_len < 0) return err_out = (errno ? errno : EIO), false;
+            }
+        } else if (errno == ENOENT) {
+            missing = true;
+        } else {
+            return err_out = (errno ? errno : EIO), false;
+        }
+#endif
+        if (is_link) {
+            if (is_last && !follow_last && !trailing_slash) {
+                leaf = std::move(comp);
+                break;
+            }
+            if (++symlinks > kMaxSymlinkDepth) return err_out = kEloop, false;
+            if (link_len <= 0) return err_out = ENOENT, false;
+            if (static_cast<size_t>(link_len) >= sizeof(linkbuf) - 1u) return err_out = ENAMETOOLONG, false;
+            linkbuf[link_len] = '\0';
+            if (linkbuf[0] == '/') stack.clear();
+            push_path_components_rev(linkbuf, pending);
+            if (pending.size() > 4096u) return err_out = ENAMETOOLONG, false;
+            continue;
+        }
+        if (missing) {
+            if (is_last) {
+                leaf = std::move(comp);
+                break;
+            }
+            return err_out = ENOENT, false;
+        }
+        if (is_last) {
+            leaf = std::move(comp);
+            break;
+        }
+        const int next_fd = openat(cur_fd(), comp.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next_fd < 0) return err_out = (errno ? errno : EIO), false;
+        stack.frames.push_back({std::move(comp), next_fd});
+    }
+
+    out.virt_path = build_virt(leaf);
+    out.host_path = build_host(out.virt_path);
+    out.leaf = std::move(leaf);
+    out.trailing_slash = trailing_slash;
+    if (stack.frames.empty()) {
+        out.parent_fd = _sysroot_fd;
+        out.parent_owned = false;
+    } else {
+        out.parent_fd = stack.frames.back().fd;
+        out.parent_owned = true;
+        stack.frames.back().fd = -1; // transferred to out
+    }
     return true;
 }
 
-bool LinuxAbi::resolve_guest_path(uint64_t va, std::string& out) const {
-    std::string raw;
-    if (!copy_guest_cstr(va, raw)) return false;
-    return resolve_path(raw.c_str(), out);
+int64_t LinuxAbi::resolve_unconfined_at(int32_t dfd, const char* raw_path, std::string& host_out) const {
+    if (!raw_path || !*raw_path) return -ENOENT;
+    if (dfd == AT_FDCWD || raw_path[0] == '/') {
+        host_out = raw_path;
+        return 0;
+    }
+    const int hdfd = to_host_fd(dfd);
+    if (hdfd < 0) return -EBADF;
+    const auto it = _dirs.find(dfd);
+    if (it != _dirs.end() && !it->second.host_path.empty()) {
+        host_out = it->second.host_path == "/" ? ("/" + std::string(raw_path)) : (it->second.host_path + "/" + raw_path);
+        return 0;
+    }
+    struct stat st{};
+    if (fstat(hdfd, &st) < 0) return ret_errno(-1);
+    return S_ISDIR(st.st_mode) ? -ENOSYS : -ENOTDIR;
+}
+
+bool LinuxAbi::translate_sockaddr(bool is_connect, const uint8_t* src, uint32_t addrlen, void* dst_storage, uint32_t& out_len, int& err_out) const {
+    if (addrlen > sizeof(sockaddr_storage)) return err_out = EINVAL, false;
+    memset(dst_storage, 0, sizeof(sockaddr_storage));
+    if (addrlen < 2u) {
+        if (addrlen) memcpy(dst_storage, src, addrlen);
+        out_len = addrlen;
+        return true;
+    }
+    uint16_t fam = 0;
+    memcpy(&fam, src, 2u);
+    if (!_sysroot.empty()) {
+        if (fam == kLinuxAfNetlink || fam == kLinuxAfPacket) return err_out = EAFNOSUPPORT, false;
+        if (fam == kLinuxAfUnix) {
+            if (addrlen == 2u) {
+                memcpy(dst_storage, src, 2u);
+                out_len = 2u;
+                return true;
+            }
+            const char* const sp = reinterpret_cast<const char*>(src + 2u);
+            const size_t avail = (addrlen - 2u) < kSunPathMax ? (addrlen - 2u) : kSunPathMax;
+            if (sp[0] == '\0') return err_out = EACCES, false; // reject host abstract UNIX sockets under sysroot
+            const void* const nul = memchr(sp, '\0', avail);
+            const size_t plen = nul ? static_cast<size_t>(static_cast<const char*>(nul) - sp) : avail;
+            const std::string raw(sp, plen);
+            ResolvedSysroot res;
+            if (!resolve_sysroot(AT_FDCWD, raw.c_str(), is_connect, res, err_out)) return false;
+            if (res.leaf.empty()) return err_out = EACCES, false;
+            if (res.host_path.size() >= kSunPathMax) return err_out = ENAMETOOLONG, false;
+            uint8_t* const dst = static_cast<uint8_t*>(dst_storage);
+            memcpy(dst, &fam, 2u);
+            memcpy(dst + 2u, res.host_path.data(), res.host_path.size() + 1u);
+            out_len = static_cast<uint32_t>(2u + res.host_path.size() + 1u);
+            return true;
+        }
+    }
+    memcpy(dst_storage, src, addrlen);
+    out_len = addrlen;
+    return true;
+}
+
+void LinuxAbi::untranslate_sockaddr(void* storage, uint32_t& len) const {
+    if (_sysroot.empty() || _sysroot == "/" || len <= 2u) return;
+    uint8_t* const p = static_cast<uint8_t*>(storage);
+    uint16_t fam = 0;
+    memcpy(&fam, p, 2u);
+    if (fam != kLinuxAfUnix) return;
+    const char* const sp = reinterpret_cast<const char*>(p + 2u);
+    const size_t avail = (len - 2u) < kSunPathMax ? (len - 2u) : kSunPathMax;
+    if (!avail || sp[0] == '\0') return;
+    const void* const nul = memchr(sp, '\0', avail);
+    const size_t plen = nul ? static_cast<size_t>(static_cast<const char*>(nul) - sp) : avail;
+    if (plen >= _sysroot.size() && memcmp(sp, _sysroot.data(), _sysroot.size()) == 0 &&
+        (plen == _sysroot.size() || sp[_sysroot.size()] == '/')) {
+        const std::string virt = plen == _sysroot.size() ? "/" : std::string(sp + _sysroot.size(), plen - _sysroot.size());
+        memset(p + 2u, 0, kSunPathMax);
+        memcpy(p + 2u, virt.data(), virt.size() + 1u);
+        len = static_cast<uint32_t>(2u + virt.size() + 1u);
+    }
 }
 
 int LinuxAbi::to_host_fd(int gfd) const {
@@ -454,6 +727,14 @@ int64_t LinuxAbi::sys_close(int gfd) {
         if (it->second.dir) closedir(static_cast<DIR*>(it->second.dir));
         _dirs.erase(it);
     }
+    if (const auto it = _eventfd_map.find(gfd); it != _eventfd_map.end()) {
+        const size_t idx = it->second;
+        _eventfd_map.erase(it);
+        if (idx < _eventfds.size() && _eventfds[idx].used && --_eventfds[idx].refs == 0) {
+            if (_eventfds[idx].write_hfd >= 0) close(_eventfds[idx].write_hfd);
+            _eventfds[idx] = EventFdInst{};
+        }
+    }
     const int hfd = to_host_fd(gfd);
     if (hfd < 0) return -EBADF;
     _fds[static_cast<size_t>(gfd)] = -1;
@@ -470,7 +751,16 @@ int64_t LinuxAbi::sys_dup(int gfd, int min_fd, bool cloexec) {
     const int nh = dup(hfd);
     if (nh < 0) return ret_errno(nh);
     if (cloexec) (void)fcntl(nh, F_SETFD, FD_CLOEXEC);
-    return alloc_guest_fd(nh, min_fd);
+    const int ngfd = alloc_guest_fd(nh, min_fd);
+    if (ngfd >= 0) {
+        if (const auto it = _dirs.find(gfd); it != _dirs.end())
+            _dirs[ngfd] = DirState{it->second.host_path, it->second.guest_path, nullptr, 0, false, 0, {}};
+        if (const auto it = _eventfd_map.find(gfd); it != _eventfd_map.end()) {
+            _eventfd_map[ngfd] = it->second;
+            ++_eventfds[it->second].refs;
+        }
+    }
+    return ngfd;
 }
 
 int64_t LinuxAbi::sys_dup2(int old_gfd, int new_gfd, bool cloexec, bool is_dup3) {
@@ -482,8 +772,14 @@ int64_t LinuxAbi::sys_dup2(int old_gfd, int new_gfd, bool cloexec, bool is_dup3)
     if (nh < 0) return ret_errno(nh);
     if (cloexec) (void)fcntl(nh, F_SETFD, FD_CLOEXEC);
     if (static_cast<size_t>(new_gfd) >= _fds.size()) _fds.resize(static_cast<size_t>(new_gfd) + 1u, -1);
-    if (_fds[static_cast<size_t>(new_gfd)] >= 0) (void)sys_close(new_gfd);
+    if (_fds[static_cast<size_t>(new_gfd)] != -1) (void)sys_close(new_gfd);
     _fds[static_cast<size_t>(new_gfd)] = nh;
+    if (const auto it = _dirs.find(old_gfd); it != _dirs.end())
+        _dirs[new_gfd] = DirState{it->second.host_path, it->second.guest_path, nullptr, 0, false, 0, {}};
+    if (const auto it = _eventfd_map.find(old_gfd); it != _eventfd_map.end()) {
+        _eventfd_map[new_gfd] = it->second;
+        ++_eventfds[it->second].refs;
+    }
     return new_gfd;
 }
 
@@ -522,21 +818,32 @@ int64_t LinuxAbi::sys_poll(uint64_t fds_va, uint64_t nfds, int timeout) {
     }
     memcpy(pfds, raw, static_cast<size_t>(nfds * sizeof(pollfd)));
     bool bad[16]{};
-    std::vector<bool> bad_big;
-    if (nfds > 16u) bad_big.resize(static_cast<size_t>(nfds), false);
+    bool ef_out[16]{};
+    std::vector<bool> bad_big, ef_out_big;
+    if (nfds > 16u) bad_big.resize(static_cast<size_t>(nfds), false), ef_out_big.resize(static_cast<size_t>(nfds), false);
+    int eff_timeout = timeout;
     for (uint64_t i = 0; i < nfds; ++i) {
         if (pfds[i].fd >= 0) {
-            const int hfd = to_host_fd(pfds[i].fd);
+            const int gfd = pfds[i].fd;
+            const int hfd = to_host_fd(gfd);
             if (hfd < 0) {
                 pfds[i].fd = -1;
                 if (nfds > 16u) bad_big[static_cast<size_t>(i)] = true;
                 else bad[i] = true;
             } else {
+                if ((pfds[i].events & POLLOUT) != 0) {
+                    if (const auto it = _eventfd_map.find(gfd); it != _eventfd_map.end() && it->second < _eventfds.size() &&
+                        _eventfds[it->second].used && _eventfds[it->second].counter < ~uint64_t{0} - 1ull) {
+                        if (nfds > 16u) ef_out_big[static_cast<size_t>(i)] = true;
+                        else ef_out[i] = true;
+                        eff_timeout = 0;
+                    }
+                }
                 pfds[i].fd = hfd;
             }
         }
     }
-    int64_t rc = ret_errno(poll(pfds, static_cast<nfds_t>(nfds), timeout));
+    int64_t rc = ret_errno(poll(pfds, static_cast<nfds_t>(nfds), eff_timeout));
     if (rc < 0) return rc;
     pollfd orig{};
     for (uint64_t i = 0; i < nfds; ++i) {
@@ -551,6 +858,11 @@ int64_t LinuxAbi::sys_poll(uint64_t fds_va, uint64_t nfds, int timeout) {
             ++rc;
         } else {
             orig.revents = pfds[i].revents;
+            const bool add_out = nfds > 16u ? ef_out_big[static_cast<size_t>(i)] : ef_out[i];
+            if (add_out) {
+                if (!orig.revents) ++rc;
+                orig.revents |= POLLOUT;
+            }
         }
         memcpy(raw + i * sizeof(pollfd), &orig, sizeof(pollfd));
     }
@@ -666,21 +978,41 @@ int64_t LinuxAbi::sys_getdents64(int gfd, uint64_t buf_va, uint64_t count) {
     }
     DIR* const d = static_cast<DIR*>(it->second.dir);
     size_t pos = 0;
-    while (pos + 24u < count) {
-        const dirent* const e = readdir(d);
-        if (!e) break;
-        const size_t nlen = strlen(e->d_name);
+    for (;;) {
+        const char* name = nullptr;
+        uint8_t dtype = 0;
+        if (it->second.has_pending) {
+            name = it->second.pending_name.c_str();
+            dtype = it->second.pending_type;
+        } else {
+            const dirent* const e = readdir(d);
+            if (!e) break;
+            name = e->d_name;
+            dtype = e->d_type;
+        }
+        const size_t nlen = strlen(name);
         const size_t reclen = (19u + nlen + 1u + 7u) & ~size_t{7};
-        if (pos + reclen > count) break;
+        if (pos + reclen > count) {
+            if (!it->second.has_pending) {
+                it->second.has_pending = true;
+                it->second.pending_type = dtype;
+                it->second.pending_name.assign(name, nlen);
+            }
+            return pos == 0 ? -EINVAL : static_cast<int64_t>(pos);
+        }
         struct [[gnu::packed]] Dirent64Hdr {
             uint64_t d_ino, d_off;
             uint16_t d_reclen;
             uint8_t d_type;
-        } hdr{++it->second.offset, it->second.offset, static_cast<uint16_t>(reclen), e->d_type};
+        } hdr{++it->second.offset, it->second.offset, static_cast<uint16_t>(reclen), dtype};
         memcpy(dst + pos, &hdr, sizeof(hdr));
-        memcpy(dst + pos + 19u, e->d_name, nlen + 1u);
+        memcpy(dst + pos + 19u, name, nlen + 1u);
         if (reclen > 19u + nlen + 1u) memset(dst + pos + 19u + nlen + 1u, 0, reclen - (19u + nlen + 1u));
         pos += reclen;
+        if (it->second.has_pending) {
+            it->second.has_pending = false;
+            it->second.pending_name.clear();
+        }
     }
     return static_cast<int64_t>(pos);
 #endif
@@ -694,11 +1026,40 @@ static int translate_sock_flags(int linux_flags) {
 }
 
 int64_t LinuxAbi::sys_socket(int domain, int type, int proto) {
+    if (!_sysroot.empty() && (domain == kLinuxAfNetlink || domain == kLinuxAfPacket)) return -EAFNOSUPPORT;
     const int base_type = type & 0xFF;
     const int htype = base_type | translate_sock_flags(type);
     const int hfd = socket(domain, htype, proto);
     if (hfd < 0) return ret_errno(hfd);
     return alloc_guest_fd(hfd);
+}
+
+int64_t LinuxAbi::sys_socketpair(int domain, int type, int proto, uint64_t sv_va) {
+    uint8_t* const out = guest_slice(sv_va, 8);
+    if (!out) return -EFAULT;
+    if (!_sysroot.empty() && (domain == kLinuxAfNetlink || domain == kLinuxAfPacket)) return -EAFNOSUPPORT;
+#if defined(__linux__)
+    const int base_type = type & 0xFF;
+    const int htype = base_type | translate_sock_flags(type);
+    int hfds[2]{-1, -1};
+    if (socketpair(domain, htype, proto, hfds) < 0) return ret_errno(-1);
+    const int g0 = alloc_guest_fd(hfds[0]);
+    if (g0 < 0) {
+        close(hfds[1]);
+        return g0;
+    }
+    const int g1 = alloc_guest_fd(hfds[1]);
+    if (g1 < 0) {
+        (void)sys_close(g0);
+        return g1;
+    }
+    const int32_t gfds[2] = {g0, g1};
+    memcpy(out, gfds, sizeof(gfds));
+    return 0;
+#else
+    (void)domain, (void)type, (void)proto;
+    return -EAFNOSUPPORT;
+#endif
 }
 
 int64_t LinuxAbi::sys_bind_connect(bool is_connect, int gfd, uint64_t addr_va, uint32_t addrlen) {
@@ -708,9 +1069,11 @@ int64_t LinuxAbi::sys_bind_connect(bool is_connect, int gfd, uint64_t addr_va, u
     const uint8_t* const src = guest_slice(addr_va, addrlen);
     if (!src) return -EFAULT;
     sockaddr_storage ss{};
-    memcpy(&ss, src, addrlen);
-    return ret_errno(is_connect ? connect(hfd, reinterpret_cast<const sockaddr*>(&ss), addrlen)
-                                : bind(hfd, reinterpret_cast<const sockaddr*>(&ss), addrlen));
+    uint32_t hlen = 0;
+    int err = 0;
+    if (!translate_sockaddr(is_connect, src, addrlen, &ss, hlen, err)) return -err;
+    return ret_errno(is_connect ? connect(hfd, reinterpret_cast<const sockaddr*>(&ss), hlen)
+                                : bind(hfd, reinterpret_cast<const sockaddr*>(&ss), hlen));
 }
 
 int64_t LinuxAbi::sys_listen(int gfd, int backlog) {
@@ -728,19 +1091,20 @@ int64_t LinuxAbi::sys_accept4(int gfd, uint64_t addr_va, uint64_t len_va, int fl
         const uint8_t* const lp = guest_slice(len_va, 4);
         if (!lp) return -EFAULT;
         memcpy(&glen, lp, 4);
-        if (glen < slen) slen = glen;
+        if (glen < slen && _sysroot.empty()) slen = glen;
     }
     const int nfd = accept4(hfd, addr_va ? reinterpret_cast<sockaddr*>(&ss) : nullptr, addr_va ? &slen : nullptr, translate_sock_flags(flags));
     if (nfd < 0) return ret_errno(nfd);
     if (addr_va && len_va) {
-        const uint32_t copy = slen < glen ? slen : glen;
+        uint32_t out_len = slen;
+        untranslate_sockaddr(&ss, out_len);
+        const uint32_t copy = out_len < glen ? out_len : glen;
         if (copy) {
             uint8_t* const dst = guest_slice(addr_va, copy);
             if (!dst) return close(nfd), -EFAULT;
             memcpy(dst, &ss, copy);
         }
         uint8_t* const lp = guest_slice(len_va, 4);
-        const uint32_t out_len = slen;
         if (lp) memcpy(lp, &out_len, 4);
     }
     return alloc_guest_fd(nfd);
@@ -756,8 +1120,10 @@ int64_t LinuxAbi::sys_sendto(int gfd, uint64_t buf_va, size_t len, int flags, ui
         const uint8_t* const ap = guest_slice(addr_va, addrlen);
         if (!ap) return -EFAULT;
         sockaddr_storage ss{};
-        memcpy(&ss, ap, addrlen);
-        return ret_errno(sendto(hfd, src, len, flags, reinterpret_cast<const sockaddr*>(&ss), addrlen));
+        uint32_t hlen = 0;
+        int err = 0;
+        if (!translate_sockaddr(true, ap, addrlen, &ss, hlen, err)) return -err;
+        return ret_errno(sendto(hfd, src, len, flags, reinterpret_cast<const sockaddr*>(&ss), hlen));
     }
     return ret_errno(send(hfd, src, len, flags));
 }
@@ -778,14 +1144,15 @@ int64_t LinuxAbi::sys_recvfrom(int gfd, uint64_t buf_va, size_t len, int flags, 
     const ssize_t r = addr_va ? recvfrom(hfd, dst, len, flags, reinterpret_cast<sockaddr*>(&ss), &slen) : recv(hfd, dst, len, flags);
     if (r < 0) return ret_errno(r);
     if (addr_va && len_va) {
-        const uint32_t copy = slen < glen ? slen : glen;
+        uint32_t out_len = slen;
+        untranslate_sockaddr(&ss, out_len);
+        const uint32_t copy = out_len < glen ? out_len : glen;
         if (copy) {
             uint8_t* const adst = guest_slice(addr_va, copy);
             if (!adst) return -EFAULT;
             memcpy(adst, &ss, copy);
         }
         uint8_t* const lp = guest_slice(len_va, 4);
-        const uint32_t out_len = slen;
         if (lp) memcpy(lp, &out_len, 4);
     }
     return static_cast<int64_t>(r);
@@ -808,14 +1175,15 @@ int64_t LinuxAbi::sys_sockname(bool peer, int gfd, uint64_t addr_va, uint64_t le
     const int rc = peer ? getpeername(hfd, reinterpret_cast<sockaddr*>(&ss), &slen)
                         : getsockname(hfd, reinterpret_cast<sockaddr*>(&ss), &slen);
     if (rc < 0) return ret_errno(rc);
-    const uint32_t copy = slen < glen ? slen : glen;
+    uint32_t out_len = slen;
+    untranslate_sockaddr(&ss, out_len);
+    const uint32_t copy = out_len < glen ? out_len : glen;
     if (copy) {
         uint8_t* const dst = guest_slice(addr_va, copy);
         if (!dst) return -EFAULT;
         memcpy(dst, &ss, copy);
     }
     uint8_t* const lp = guest_slice(len_va, 4);
-    const uint32_t out_len = slen;
     memcpy(lp, &out_len, 4);
     return 0;
 }
@@ -946,14 +1314,57 @@ int64_t LinuxAbi::sys_epoll_wait(int epfd, uint64_t evs_va, int maxevents, int t
 
 int64_t LinuxAbi::sys_eventfd2(uint32_t initval, uint32_t flags) {
     int p[2]{-1, -1};
-    const int pflags = ((flags & 00004000u) ? O_NONBLOCK : 0) | ((flags & 02000000u) ? O_CLOEXEC : 0);
+    const int pflags = O_NONBLOCK | ((flags & 02000000u) ? O_CLOEXEC : 0);
     if (pipe2(p, pflags) < 0) return ret_errno(-1);
-    if (initval) {
-        const uint64_t v = initval;
-        (void)write(p[1], &v, sizeof(v));
+    size_t idx = 0;
+    while (idx < _eventfds.size() && _eventfds[idx].used) ++idx;
+    if (idx == _eventfds.size()) _eventfds.emplace_back();
+    const int gfd = alloc_guest_fd(p[0]);
+    if (gfd < 0) {
+        close(p[1]);
+        return gfd;
     }
-    close(p[1]);
-    return alloc_guest_fd(p[0]);
+    _eventfds[idx] = EventFdInst{true, p[1], static_cast<uint64_t>(initval), (flags & 1u) != 0, (flags & 00004000u) != 0, 1u};
+    _eventfd_map[gfd] = idx;
+    if (initval) {
+        const uint8_t tok = 1;
+        (void)write(p[1], &tok, 1);
+    }
+    return gfd;
+}
+
+int64_t LinuxAbi::eventfd_read(size_t idx, int hfd, uint64_t& val_out) {
+    if (idx >= _eventfds.size() || !_eventfds[idx].used) return -EBADF;
+    EventFdInst& ef = _eventfds[idx];
+    if (ef.counter == 0) {
+        if (ef.nonblock) return -EAGAIN;
+        pollfd pfd{hfd, POLLIN, 0};
+        const int rc = poll(&pfd, 1, -1);
+        if (rc < 0) return ret_errno(rc);
+        if (ef.counter == 0) return -EAGAIN;
+    }
+    const uint64_t val = ef.semaphore ? 1ull : ef.counter;
+    ef.counter -= val;
+    if (ef.counter == 0) {
+        uint8_t drain[16];
+        while (read(hfd, drain, sizeof(drain)) > 0) {}
+    }
+    val_out = val;
+    return 8;
+}
+
+int64_t LinuxAbi::eventfd_write(size_t idx, uint64_t val) {
+    if (idx >= _eventfds.size() || !_eventfds[idx].used) return -EBADF;
+    EventFdInst& ef = _eventfds[idx];
+    if (val == ~uint64_t{0}) return -EINVAL;
+    if (val > (~uint64_t{0} - 1ull) - ef.counter) return -EAGAIN;
+    const bool was_zero = ef.counter == 0;
+    ef.counter += val;
+    if (was_zero && ef.counter > 0 && ef.write_hfd >= 0) {
+        const uint8_t tok = 1;
+        (void)write(ef.write_hfd, &tok, 1);
+    }
+    return 8;
 }
 
 int64_t LinuxAbi::sys_kill(int pid, int sig) {
@@ -994,36 +1405,55 @@ bool LinuxAbi::unmap_exec_overlap(uint64_t start, uint64_t end) {
     return hit;
 }
 
-bool LinuxAbi::load_elf(const char* path, uint64_t base_hint, LoadedElf& out) {
-    const int fd = open(path, O_RDONLY);
-    if (fd < 0) return fprintf(stderr, "vrtl: cannot open %s\n", path), false;
+void LinuxAbi::claim_free_map_overlap(uint64_t start, uint64_t end) {
+    for (size_t i = 0; i < _free_maps.size();) {
+        const uint64_t a = _free_maps[i].first, b = _free_maps[i].second;
+        if (b <= start || a >= end) {
+            ++i;
+            continue;
+        }
+        if (a < start && b > end) {
+            _free_maps[i] = {a, start};
+            _free_maps.insert(_free_maps.begin() + static_cast<ptrdiff_t>(i + 1), {end, b});
+            i += 2;
+        } else if (a < start) {
+            _free_maps[i].second = start;
+            ++i;
+        } else if (b > end) {
+            _free_maps[i].first = end;
+            ++i;
+        } else {
+            _free_maps.erase(_free_maps.begin() + static_cast<ptrdiff_t>(i));
+        }
+    }
+}
+
+bool LinuxAbi::load_elf_fd(int fd, uint64_t base_hint, LoadedElf& out) {
+    if (fd < 0) return false;
     struct stat st{};
-    if (fstat(fd, &st) < 0 || st.st_size < 16) return close(fd), false;
+    if (fstat(fd, &st) < 0 || st.st_size < 16) return false;
     const uint64_t file_size = static_cast<uint64_t>(st.st_size);
     out = LoadedElf{};
     uint8_t ident[16]{};
-    if (!read_all(fd, ident, sizeof(ident), 0) || ident[0] != 0x7F || ident[1] != 'E' || ident[2] != 'L' || ident[3] != 'F') {
-        close(fd);
-        return false;
-    }
+    if (!read_all(fd, ident, sizeof(ident), 0) || ident[0] != 0x7F || ident[1] != 'E' || ident[2] != 'L' || ident[3] != 'F') return false;
     const bool elf64 = ident[4] == kElfClass64;
-    if (elf64 != _mode64) return close(fd), false;
+    if (elf64 != _mode64) return false;
     const uint16_t want_mach = elf_machine_for(_arch);
     uint16_t type = 0, phnum = 0, phent = 0;
     uint32_t eflags = 0;
     uint64_t phoff = 0, entry = 0;
     if (elf64) {
         Elf64Ehdr eh{};
-        if (file_size < sizeof(eh) || !read_all(fd, &eh, sizeof(eh), 0) || eh.machine != want_mach) return close(fd), false;
+        if (file_size < sizeof(eh) || !read_all(fd, &eh, sizeof(eh), 0) || eh.machine != want_mach) return false;
         type = eh.type, phnum = eh.phnum, phent = eh.phentsize, phoff = eh.phoff, entry = eh.entry, eflags = eh.flags;
-        if (phent < sizeof(Elf64Phdr)) return close(fd), false;
+        if (phent < sizeof(Elf64Phdr)) return false;
     } else {
         Elf32Ehdr eh{};
-        if (file_size < sizeof(eh) || !read_all(fd, &eh, sizeof(eh), 0) || eh.machine != want_mach) return close(fd), false;
+        if (file_size < sizeof(eh) || !read_all(fd, &eh, sizeof(eh), 0) || eh.machine != want_mach) return false;
         type = eh.type, phnum = eh.phnum, phent = eh.phentsize, phoff = eh.phoff, entry = eh.entry, eflags = eh.flags;
-        if (phent < sizeof(Elf32Phdr)) return close(fd), false;
+        if (phent < sizeof(Elf32Phdr)) return false;
     }
-    if (phnum == 0 || phnum > 1024u || phoff > file_size || uint64_t{phnum} * phent > file_size - phoff) return close(fd), false;
+    if (phnum == 0 || phnum > 1024u || phoff > file_size || uint64_t{phnum} * phent > file_size - phoff) return false;
     struct Seg {
         uint32_t type, flags;
         uint64_t off, vaddr, filesz, memsz;
@@ -1035,45 +1465,45 @@ bool LinuxAbi::load_elf(const char* path, uint64_t base_hint, LoadedElf& out) {
         Seg s{};
         if (elf64) {
             Elf64Phdr ph{};
-            if (!read_all(fd, &ph, sizeof(ph), static_cast<off_t>(phoff + uint64_t{i} * phent))) return close(fd), false;
+            if (!read_all(fd, &ph, sizeof(ph), static_cast<off_t>(phoff + uint64_t{i} * phent))) return false;
             s = {ph.type, ph.flags, ph.offset, ph.vaddr, ph.filesz, ph.memsz};
         } else {
             Elf32Phdr ph{};
-            if (!read_all(fd, &ph, sizeof(ph), static_cast<off_t>(phoff + uint64_t{i} * phent))) return close(fd), false;
+            if (!read_all(fd, &ph, sizeof(ph), static_cast<off_t>(phoff + uint64_t{i} * phent))) return false;
             s = {ph.type, ph.flags, ph.offset, ph.vaddr, ph.filesz, ph.memsz};
         }
         segs.push_back(s);
         if (s.type == kPtLoad && s.memsz) {
-            if (s.filesz > s.memsz || s.vaddr > ~uint64_t{0} - s.memsz) return close(fd), false;
-            if (s.off > file_size || s.filesz > file_size - s.off) return close(fd), false;
+            if (s.filesz > s.memsz || s.vaddr > ~uint64_t{0} - s.memsz) return false;
+            if (s.off > file_size || s.filesz > file_size - s.off) return false;
             if (s.vaddr < min_va) min_va = s.vaddr;
             if (s.vaddr + s.memsz > max_va) max_va = s.vaddr + s.memsz;
         }
         if (s.type == kPtInterp && s.filesz > 1 && s.filesz < 4096) {
-            if (s.off > file_size || s.filesz > file_size - s.off) return close(fd), false;
+            if (s.off > file_size || s.filesz > file_size - s.off) return false;
             out.interp.resize(static_cast<size_t>(s.filesz));
-            if (!read_all(fd, out.interp.data(), static_cast<size_t>(s.filesz), static_cast<off_t>(s.off))) return close(fd), false;
+            if (!read_all(fd, out.interp.data(), static_cast<size_t>(s.filesz), static_cast<off_t>(s.off))) return false;
             while (!out.interp.empty() && out.interp.back() == '\0') out.interp.pop_back();
         }
     }
-    if (min_va >= max_va) return close(fd), false;
+    if (min_va >= max_va) return false;
     uint64_t max_up = 0;
-    if (!page_up_checked(max_va, max_up)) return close(fd), false;
+    if (!page_up_checked(max_va, max_up)) return false;
     uint64_t bias = 0;
     if (type == kEtDyn) {
         const uint64_t min_down = page_down(min_va);
-        if (base_hint < min_down) return close(fd), false;
+        if (base_hint < min_down) return false;
         bias = base_hint - min_down;
     }
-    if (bias > _arena_size || max_up > _arena_size - bias) return close(fd), false;
+    if (bias > _arena_size || max_up > _arena_size - bias) return false;
     uint64_t phdr_va = 0;
     for (const Seg& s : segs) {
         if (s.type == kPtPhdr) phdr_va = bias + s.vaddr;
         if (s.type != kPtLoad || !s.memsz) continue;
         const uint64_t dst_va = bias + s.vaddr;
         uint8_t* const dst = guest_slice(dst_va, s.memsz);
-        if (!dst) return close(fd), false;
-        if (s.filesz && !read_all(fd, dst, static_cast<size_t>(s.filesz), static_cast<off_t>(s.off))) return close(fd), false;
+        if (!dst) return false;
+        if (s.filesz && !read_all(fd, dst, static_cast<size_t>(s.filesz), static_cast<off_t>(s.off))) return false;
         if (s.memsz > s.filesz) memset(dst + static_cast<size_t>(s.filesz), 0, static_cast<size_t>(s.memsz - s.filesz));
         if (s.flags & kPfExec) {
             uint64_t seg_end = 0;
@@ -1081,11 +1511,18 @@ bool LinuxAbi::load_elf(const char* path, uint64_t base_hint, LoadedElf& out) {
         }
         if (!phdr_va && phoff >= s.off && phoff < s.off + s.filesz) phdr_va = dst_va + (phoff - s.off);
     }
-    close(fd);
     out.entry = bias + entry, out.phdr = phdr_va, out.load_bias = bias;
     out.min_va = bias + page_down(min_va), out.max_va = bias + max_up;
     out.elf_flags = eflags, out.phent = phent, out.phnum = phnum;
     return true;
+}
+
+bool LinuxAbi::load_elf(const char* path, uint64_t base_hint, LoadedElf& out) {
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return fprintf(stderr, "vrtl: cannot open %s\n", path), false;
+    const bool ok = load_elf_fd(fd, base_hint, out);
+    close(fd);
+    return ok;
 }
 
 bool LinuxAbi::load(LinuxArch arch, const char* path, int argc, char* const* argv, char* const* envp,
@@ -1128,11 +1565,23 @@ bool LinuxAbi::load(LinuxArch arch, const char* path, int argc, char* const* arg
     uint64_t entry = main_elf.entry, interp_base = 0;
     uint32_t entry_flags = main_elf.elf_flags;
     if (!main_elf.interp.empty()) {
-        std::string ipath;
-        if (!resolve_path(main_elf.interp.c_str(), ipath)) return false;
         const uint64_t ihint = _arena_size >= (256ull << 20) ? 0x10000000ull : 0x02000000ull;
-        if (!load_elf(ipath.c_str(), ihint, interp_elf)) {
-            fprintf(stderr, "vrtl: failed to load ELF interpreter %s (set VRTL_SYSROOT or --sysroot)\n", ipath.c_str());
+        bool loaded_interp = false;
+        if (!_sysroot.empty()) {
+            ResolvedSysroot res;
+            int err = 0;
+            if (resolve_sysroot(AT_FDCWD, main_elf.interp.c_str(), true, res, err) && !res.leaf.empty()) {
+                const int ifd = openat(res.parent_fd, res.leaf.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                if (ifd >= 0) {
+                    loaded_interp = load_elf_fd(ifd, ihint, interp_elf);
+                    close(ifd);
+                }
+            }
+        } else {
+            loaded_interp = load_elf(main_elf.interp.c_str(), ihint, interp_elf);
+        }
+        if (!loaded_interp) {
+            fprintf(stderr, "vrtl: failed to load ELF interpreter %s (set VRTL_SYSROOT or --sysroot)\n", main_elf.interp.c_str());
             return false;
         }
         entry = interp_elf.entry;
@@ -1276,6 +1725,7 @@ int64_t LinuxAbi::sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int
         if (addr & (kPage - 1u)) return -EINVAL;
         va = addr;
         if (!va || va > _arena_size || span > _arena_size - va) return -ENOMEM;
+        claim_free_map_overlap(va, va + span);
         if (unmap_exec_overlap(va, va + span)) _code_dirty = true, _dirty_exec.push_back({va, va + span});
     } else {
         // First try to recycle a freed VA hole before growing _mmap_top downward.
@@ -1416,7 +1866,14 @@ int64_t LinuxAbi::sys_fcntl(int fd, int cmd, uint64_t arg) {
     if (cmd == 1) return ret_errno(fcntl(hfd, F_GETFD));
     if (cmd == 2) return ret_errno(fcntl(hfd, F_SETFD, static_cast<int>(arg)));
     if (cmd == 3) return ret_errno(fcntl(hfd, F_GETFL));
-    if (cmd == 4) return hfd <= 2 ? 0 : ret_errno(fcntl(hfd, F_SETFL, translate_open_flags(static_cast<uint32_t>(arg), alt_open_bits)));
+    if (cmd == 4) {
+        const int hflags = translate_open_flags(static_cast<uint32_t>(arg), alt_open_bits);
+        if (const auto it = _eventfd_map.find(fd); it != _eventfd_map.end() && it->second < _eventfds.size()) {
+            _eventfds[it->second].nonblock = (hflags & O_NONBLOCK) != 0;
+            return 0;
+        }
+        return hfd <= 2 ? 0 : ret_errno(fcntl(hfd, F_SETFL, hflags));
+    }
     if (cmd == 1030) return sys_dup(fd, static_cast<int>(arg), true);
     return -EINVAL;
 }
@@ -1436,6 +1893,7 @@ int64_t LinuxAbi::sys_readv_writev(bool is_write, int fd, uint64_t iov_va, int c
         big.resize(static_cast<size_t>(cnt));
         iov = big.data();
     }
+    size_t total_len = 0;
     for (int i = 0; i < cnt; ++i) {
         uint64_t base = 0, len = 0;
         if (_mode64) {
@@ -1453,6 +1911,32 @@ int64_t LinuxAbi::sys_readv_writev(bool is_write, int fd, uint64_t iov_va, int c
             if (!ptr) return -EFAULT;
         }
         iov[i] = {ptr, static_cast<size_t>(len)};
+        total_len += static_cast<size_t>(len);
+    }
+    if (const auto it = _eventfd_map.find(fd); it != _eventfd_map.end()) {
+        if (total_len < 8u) return -EINVAL;
+        if (is_write) {
+            uint8_t raw[8]{};
+            size_t got = 0;
+            for (int i = 0; i < cnt && got < 8u; ++i) {
+                const size_t n = iov[i].iov_len < (8u - got) ? iov[i].iov_len : (8u - got);
+                if (n) memcpy(raw + got, iov[i].iov_base, n), got += n;
+            }
+            uint64_t val = 0;
+            memcpy(&val, raw, 8u);
+            return eventfd_write(it->second, val);
+        }
+        uint64_t val = 0;
+        const int64_t r = eventfd_read(it->second, hfd, val);
+        if (r < 0) return r;
+        uint8_t raw[8]{};
+        memcpy(raw, &val, 8u);
+        size_t put = 0;
+        for (int i = 0; i < cnt && put < 8u; ++i) {
+            const size_t n = iov[i].iov_len < (8u - put) ? iov[i].iov_len : (8u - put);
+            if (n) memcpy(iov[i].iov_base, raw + put, n), put += n;
+        }
+        return r;
     }
     return ret_errno(is_write ? writev(hfd, iov, cnt) : readv(hfd, iov, cnt));
 }
@@ -1481,25 +1965,512 @@ int64_t LinuxAbi::sys_clock_get(bool res, uint64_t clk, uint64_t out_va, bool ti
     return 0;
 }
 
-int64_t LinuxAbi::sys_statx(int32_t dfd, uint64_t path_va, uint32_t flags, uint64_t out_va) {
-    uint8_t* const dst = guest_slice(out_va, sizeof(LinuxStatx));
-    if (!dst) return -EFAULT;
+int64_t LinuxAbi::sys_umask(uint32_t mask) {
+    const uint32_t old = _umask;
+    _umask = mask & 0777u;
+    return static_cast<int64_t>(old);
+}
+
+int64_t LinuxAbi::stat_at(int32_t dfd, uint64_t path_va, uint32_t flags, void* st_out) const {
+    struct stat& st = *static_cast<struct stat*>(st_out);
     std::string raw;
     if (path_va && !copy_guest_cstr(path_va, raw)) return -EFAULT;
-    struct stat st{};
-    int rc = -1;
     if ((flags & 0x1000u) && raw.empty()) {
         const int hfd = to_host_fd(dfd);
         if (hfd < 0) return -EBADF;
-        rc = fstat(hfd, &st);
-    } else if (dfd == -100) {
-        std::string rp;
-        if (!resolve_path(raw.c_str(), rp)) return -ENOENT;
-        rc = (flags & 0x100u) ? lstat(rp.c_str(), &st) : stat(rp.c_str(), &st);
+        return ret_errno(fstat(hfd, &st));
+    }
+    if (raw.empty()) return -ENOENT;
+    const bool nofollow = (flags & 0x100u) != 0;
+    if (!_sysroot.empty()) {
+        ResolvedSysroot res;
+        int err = 0;
+        if (!resolve_sysroot(dfd, raw.c_str(), !nofollow, res, err)) return -err;
+        if (res.leaf.empty()) return ret_errno(fstat(res.parent_fd, &st));
+#if defined(__linux__)
+        const int rc = fstatat(res.parent_fd, res.leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW);
+#else
+        const int rc = lstat(res.host_path.c_str(), &st);
+#endif
+        if (rc < 0) return ret_errno(rc);
+        if (res.trailing_slash && !S_ISDIR(st.st_mode)) return -ENOTDIR;
+        return 0;
+    }
+    if (dfd == AT_FDCWD || raw[0] == '/') return ret_errno(nofollow ? lstat(raw.c_str(), &st) : stat(raw.c_str(), &st));
+#if defined(__linux__)
+    const int hdfd = to_host_fd(dfd);
+    if (hdfd < 0) return -EBADF;
+    return ret_errno(fstatat(hdfd, raw.c_str(), &st, nofollow ? AT_SYMLINK_NOFOLLOW : 0));
+#else
+    std::string rp;
+    const int64_t rerr = resolve_unconfined_at(dfd, raw.c_str(), rp);
+    if (rerr < 0) return rerr;
+    return ret_errno(nofollow ? lstat(rp.c_str(), &st) : stat(rp.c_str(), &st));
+#endif
+}
+
+int64_t LinuxAbi::sys_openat(int32_t gdfd, uint64_t path_va, uint32_t flags, uint32_t mode, bool alt_bits) {
+    std::string raw, opened_host, opened_guest;
+    if (!copy_guest_cstr(path_va, raw)) return -EFAULT;
+    const int hflags = translate_open_flags(flags, alt_bits);
+    const mode_t eff_mode = static_cast<mode_t>(mode & ~_umask);
+    int hfd = -1;
+    if (!_sysroot.empty()) {
+        const bool follow_last = !(hflags & O_NOFOLLOW) && ((hflags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL));
+        ResolvedSysroot res;
+        int err = 0;
+        if (!resolve_sysroot(gdfd, raw.c_str(), follow_last, res, err)) return -err;
+        if (res.trailing_slash && (hflags & O_CREAT)) return -EISDIR;
+        const int open_flags = hflags | O_NOFOLLOW | (res.trailing_slash ? O_DIRECTORY : 0);
+        hfd = res.leaf.empty() ? openat(res.parent_fd, ".", open_flags, eff_mode)
+                               : openat(res.parent_fd, res.leaf.c_str(), open_flags, eff_mode);
+        opened_host = res.host_path;
+        opened_guest = res.virt_path;
+    } else if (gdfd == AT_FDCWD || (!raw.empty() && raw[0] == '/')) {
+        hfd = open(raw.c_str(), hflags, eff_mode);
+        opened_host = raw;
     } else {
+        const int hdfd = to_host_fd(gdfd);
+        if (hdfd < 0) return -EBADF;
+        hfd = openat(hdfd, raw.c_str(), hflags, eff_mode);
+        if (const auto it = _dirs.find(gdfd); it != _dirs.end() && !it->second.host_path.empty())
+            opened_host = it->second.host_path == "/" ? ("/" + raw) : (it->second.host_path + "/" + raw);
+    }
+    if (hfd < 0) return ret_errno(hfd);
+    const int gfd = alloc_guest_fd(hfd);
+    if (gfd >= 0 && (!opened_host.empty() || !opened_guest.empty())) {
+        struct stat dst_st{};
+        if ((hflags & O_DIRECTORY) || (fstat(hfd, &dst_st) == 0 && S_ISDIR(dst_st.st_mode)))
+            _dirs[gfd] = DirState{opened_host, opened_guest, nullptr, 0, false, 0, {}};
+    }
+    return gfd;
+}
+
+int64_t LinuxAbi::sys_mkdirat(int32_t gdfd, uint64_t path_va, uint32_t mode) {
+    std::string raw;
+    if (!copy_guest_cstr(path_va, raw)) return -EFAULT;
+    const mode_t eff_mode = static_cast<mode_t>(mode & ~_umask);
+    if (!_sysroot.empty()) {
+        ResolvedSysroot res;
+        int err = 0;
+        if (!resolve_sysroot(gdfd, raw.c_str(), false, res, err)) return -err;
+        if (res.leaf.empty()) return -EEXIST;
+#if defined(__linux__)
+        return ret_errno(mkdirat(res.parent_fd, res.leaf.c_str(), eff_mode));
+#else
+        return ret_errno(mkdir(res.host_path.c_str(), eff_mode));
+#endif
+    }
+    if (gdfd == AT_FDCWD || (!raw.empty() && raw[0] == '/')) return ret_errno(mkdir(raw.c_str(), eff_mode));
+#if defined(__linux__)
+    const int hdfd = to_host_fd(gdfd);
+    if (hdfd < 0) return -EBADF;
+    return ret_errno(mkdirat(hdfd, raw.c_str(), eff_mode));
+#else
+    std::string rp;
+    const int64_t rerr = resolve_unconfined_at(gdfd, raw.c_str(), rp);
+    if (rerr < 0) return rerr;
+    return ret_errno(mkdir(rp.c_str(), eff_mode));
+#endif
+}
+
+int64_t LinuxAbi::sys_unlinkat(int32_t gdfd, uint64_t path_va, uint32_t flags) {
+    std::string raw;
+    if (!copy_guest_cstr(path_va, raw)) return -EFAULT;
+    const bool is_dir = (flags & 0x200u) != 0;
+    if (!_sysroot.empty()) {
+        ResolvedSysroot res;
+        int err = 0;
+        if (!resolve_sysroot(gdfd, raw.c_str(), false, res, err)) return -err;
+        if (res.leaf.empty()) return is_dir ? -EBUSY : -EISDIR;
+#if defined(__linux__)
+        return ret_errno(unlinkat(res.parent_fd, res.leaf.c_str(), is_dir ? AT_REMOVEDIR : 0));
+#else
+        return ret_errno(is_dir ? rmdir(res.host_path.c_str()) : unlink(res.host_path.c_str()));
+#endif
+    }
+    if (gdfd == AT_FDCWD || (!raw.empty() && raw[0] == '/')) return ret_errno(is_dir ? rmdir(raw.c_str()) : unlink(raw.c_str()));
+#if defined(__linux__)
+    const int hdfd = to_host_fd(gdfd);
+    if (hdfd < 0) return -EBADF;
+    return ret_errno(unlinkat(hdfd, raw.c_str(), is_dir ? AT_REMOVEDIR : 0));
+#else
+    std::string rp;
+    const int64_t rerr = resolve_unconfined_at(gdfd, raw.c_str(), rp);
+    if (rerr < 0) return rerr;
+    return ret_errno(is_dir ? rmdir(rp.c_str()) : unlink(rp.c_str()));
+#endif
+}
+
+int64_t LinuxAbi::sys_faccessat(int32_t gdfd, uint64_t path_va, int mode, uint32_t flags) {
+    std::string raw;
+    if (!copy_guest_cstr(path_va, raw)) return -EFAULT;
+    const bool nofollow = (flags & 0x100u) != 0;
+    if (!_sysroot.empty()) {
+        ResolvedSysroot res;
+        int err = 0;
+        if (!resolve_sysroot(gdfd, raw.c_str(), !nofollow, res, err)) return -err;
+#if defined(__linux__)
+        return ret_errno(faccessat(res.parent_fd, res.leaf.empty() ? "." : res.leaf.c_str(), mode, res.leaf.empty() ? 0 : AT_SYMLINK_NOFOLLOW));
+#else
+        return ret_errno(access(res.host_path.c_str(), mode));
+#endif
+    }
+    if (gdfd == AT_FDCWD || (!raw.empty() && raw[0] == '/')) return ret_errno(access(raw.c_str(), mode));
+#if defined(__linux__)
+    const int hdfd = to_host_fd(gdfd);
+    if (hdfd < 0) return -EBADF;
+    return ret_errno(faccessat(hdfd, raw.c_str(), mode, nofollow ? AT_SYMLINK_NOFOLLOW : 0));
+#else
+    std::string rp;
+    const int64_t rerr = resolve_unconfined_at(gdfd, raw.c_str(), rp);
+    if (rerr < 0) return rerr;
+    return ret_errno(access(rp.c_str(), mode));
+#endif
+}
+
+int64_t LinuxAbi::sys_fchmodat(int32_t gdfd, uint64_t path_va, uint32_t mode, uint32_t flags) {
+    std::string raw;
+    if (!copy_guest_cstr(path_va, raw)) return -EFAULT;
+    const bool nofollow = (flags & 0x100u) != 0;
+    if (!_sysroot.empty()) {
+        ResolvedSysroot res;
+        int err = 0;
+        if (!resolve_sysroot(gdfd, raw.c_str(), !nofollow, res, err)) return -err;
+        if (res.leaf.empty()) return ret_errno(fchmod(res.parent_fd, static_cast<mode_t>(mode)));
+#if defined(__linux__)
+        return ret_errno(fchmodat(res.parent_fd, res.leaf.c_str(), static_cast<mode_t>(mode), nofollow ? AT_SYMLINK_NOFOLLOW : 0));
+#else
+        return ret_errno(chmod(res.host_path.c_str(), static_cast<mode_t>(mode)));
+#endif
+    }
+    if (gdfd == AT_FDCWD || (!raw.empty() && raw[0] == '/')) return ret_errno(chmod(raw.c_str(), static_cast<mode_t>(mode)));
+#if defined(__linux__)
+    const int hdfd = to_host_fd(gdfd);
+    if (hdfd < 0) return -EBADF;
+    return ret_errno(fchmodat(hdfd, raw.c_str(), static_cast<mode_t>(mode), nofollow ? AT_SYMLINK_NOFOLLOW : 0));
+#else
+    std::string rp;
+    const int64_t rerr = resolve_unconfined_at(gdfd, raw.c_str(), rp);
+    if (rerr < 0) return rerr;
+    return ret_errno(chmod(rp.c_str(), static_cast<mode_t>(mode)));
+#endif
+}
+
+int64_t LinuxAbi::sys_renameat2(int32_t olddfd, uint64_t oldpath_va, int32_t newdfd, uint64_t newpath_va, uint32_t flags) {
+    std::string oldraw, newraw;
+    if (!copy_guest_cstr(oldpath_va, oldraw) || !copy_guest_cstr(newpath_va, newraw)) return -EFAULT;
+    if (!_sysroot.empty()) {
+        ResolvedSysroot r0, r1;
+        int err = 0;
+        if (!resolve_sysroot(olddfd, oldraw.c_str(), false, r0, err)) return -err;
+        if (!resolve_sysroot(newdfd, newraw.c_str(), false, r1, err)) return -err;
+        if (r0.leaf.empty() || r1.leaf.empty()) return -EBUSY;
+#if defined(__linux__)
+#if defined(SYS_renameat2)
+        if (flags) return ret_errno(static_cast<int64_t>(::syscall(SYS_renameat2, r0.parent_fd, r0.leaf.c_str(), r1.parent_fd, r1.leaf.c_str(), flags)));
+#else
+        if (flags) return -ENOSYS;
+#endif
+        return ret_errno(renameat(r0.parent_fd, r0.leaf.c_str(), r1.parent_fd, r1.leaf.c_str()));
+#else
+        if (flags) return -ENOSYS;
+        return ret_errno(rename(r0.host_path.c_str(), r1.host_path.c_str()));
+#endif
+    }
+#if defined(__linux__)
+    const int h0 = (olddfd == AT_FDCWD || (!oldraw.empty() && oldraw[0] == '/')) ? AT_FDCWD : to_host_fd(olddfd);
+    if (olddfd != AT_FDCWD && (oldraw.empty() || oldraw[0] != '/') && h0 < 0) return -EBADF;
+    const int h1 = (newdfd == AT_FDCWD || (!newraw.empty() && newraw[0] == '/')) ? AT_FDCWD : to_host_fd(newdfd);
+    if (newdfd != AT_FDCWD && (newraw.empty() || newraw[0] != '/') && h1 < 0) return -EBADF;
+#if defined(SYS_renameat2)
+    if (flags) return ret_errno(static_cast<int64_t>(::syscall(SYS_renameat2, h0, oldraw.c_str(), h1, newraw.c_str(), flags)));
+#else
+    if (flags) return -ENOSYS;
+#endif
+    return ret_errno(renameat(h0, oldraw.c_str(), h1, newraw.c_str()));
+#else
+    if (flags) return -ENOSYS;
+    std::string p0, p1;
+    int64_t e = resolve_unconfined_at(olddfd, oldraw.c_str(), p0);
+    if (e < 0) return e;
+    e = resolve_unconfined_at(newdfd, newraw.c_str(), p1);
+    if (e < 0) return e;
+    return ret_errno(rename(p0.c_str(), p1.c_str()));
+#endif
+}
+
+int64_t LinuxAbi::sys_linkat(int32_t olddfd, uint64_t oldpath_va, int32_t newdfd, uint64_t newpath_va, uint32_t flags) {
+    std::string oldraw, newraw;
+    if (!copy_guest_cstr(oldpath_va, oldraw) || !copy_guest_cstr(newpath_va, newraw)) return -EFAULT;
+    const bool follow_old = (flags & 0x400u) != 0; // AT_SYMLINK_FOLLOW
+    if (!_sysroot.empty()) {
+        ResolvedSysroot r0, r1;
+        int err = 0;
+        if (!resolve_sysroot(olddfd, oldraw.c_str(), follow_old, r0, err)) return -err;
+        if (!resolve_sysroot(newdfd, newraw.c_str(), false, r1, err)) return -err;
+        if (r0.leaf.empty() || r1.leaf.empty()) return -EPERM;
+#if defined(__linux__)
+        return ret_errno(linkat(r0.parent_fd, r0.leaf.c_str(), r1.parent_fd, r1.leaf.c_str(), 0));
+#else
+        return ret_errno(link(r0.host_path.c_str(), r1.host_path.c_str()));
+#endif
+    }
+#if defined(__linux__)
+    const int h0 = (olddfd == AT_FDCWD || (!oldraw.empty() && oldraw[0] == '/')) ? AT_FDCWD : to_host_fd(olddfd);
+    if (olddfd != AT_FDCWD && (oldraw.empty() || oldraw[0] != '/') && h0 < 0) return -EBADF;
+    const int h1 = (newdfd == AT_FDCWD || (!newraw.empty() && newraw[0] == '/')) ? AT_FDCWD : to_host_fd(newdfd);
+    if (newdfd != AT_FDCWD && (newraw.empty() || newraw[0] != '/') && h1 < 0) return -EBADF;
+    return ret_errno(linkat(h0, oldraw.c_str(), h1, newraw.c_str(), follow_old ? AT_SYMLINK_FOLLOW : 0));
+#else
+    std::string p0, p1;
+    int64_t e = resolve_unconfined_at(olddfd, oldraw.c_str(), p0);
+    if (e < 0) return e;
+    e = resolve_unconfined_at(newdfd, newraw.c_str(), p1);
+    if (e < 0) return e;
+    return ret_errno(link(p0.c_str(), p1.c_str()));
+#endif
+}
+
+int64_t LinuxAbi::sys_symlinkat(uint64_t target_va, int32_t newdfd, uint64_t linkpath_va) {
+    std::string target, linkraw;
+    if (!copy_guest_cstr(target_va, target) || !copy_guest_cstr(linkpath_va, linkraw)) return -EFAULT;
+    if (!_sysroot.empty()) {
+        ResolvedSysroot r1;
+        int err = 0;
+        if (!resolve_sysroot(newdfd, linkraw.c_str(), false, r1, err)) return -err;
+        if (r1.leaf.empty()) return -EEXIST;
+#if defined(__linux__)
+        return ret_errno(symlinkat(target.c_str(), r1.parent_fd, r1.leaf.c_str()));
+#else
+        return ret_errno(symlink(target.c_str(), r1.host_path.c_str()));
+#endif
+    }
+#if defined(__linux__)
+    const int h1 = (newdfd == AT_FDCWD || (!linkraw.empty() && linkraw[0] == '/')) ? AT_FDCWD : to_host_fd(newdfd);
+    if (newdfd != AT_FDCWD && (linkraw.empty() || linkraw[0] != '/') && h1 < 0) return -EBADF;
+    return ret_errno(symlinkat(target.c_str(), h1, linkraw.c_str()));
+#else
+    std::string p1;
+    const int64_t e = resolve_unconfined_at(newdfd, linkraw.c_str(), p1);
+    if (e < 0) return e;
+    return ret_errno(symlink(target.c_str(), p1.c_str()));
+#endif
+}
+
+int64_t LinuxAbi::sys_utimensat(int32_t gdfd, uint64_t path_va, uint64_t times_va, uint32_t flags, bool time64) {
+    timespec ts[2]{};
+    if (times_va) {
+        int64_t s[2]{}, ns[2]{};
+        if (time64) {
+            int64_t raw[4]{};
+            const uint8_t* const p = guest_slice(times_va, sizeof(raw));
+            if (!p) return -EFAULT;
+            memcpy(raw, p, sizeof(raw));
+            s[0] = raw[0], ns[0] = raw[1], s[1] = raw[2], ns[1] = raw[3];
+        } else {
+            int32_t raw[4]{};
+            const uint8_t* const p = guest_slice(times_va, sizeof(raw));
+            if (!p) return -EFAULT;
+            memcpy(raw, p, sizeof(raw));
+            s[0] = raw[0], ns[0] = raw[1], s[1] = raw[2], ns[1] = raw[3];
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (ns[i] != kUtimeNow && ns[i] != kUtimeOmit && (ns[i] < 0 || ns[i] >= 1'000'000'000)) return -EINVAL;
+            ts[i].tv_sec = static_cast<time_t>(s[i]);
+            ts[i].tv_nsec = static_cast<long>(ns[i]);
+        }
+    }
+    if (!path_va) {
+        const int hfd = to_host_fd(gdfd);
+        if (hfd < 0) return -EBADF;
+#if defined(__linux__)
+        return ret_errno(futimens(hfd, times_va ? ts : nullptr));
+#else
         return -ENOSYS;
+#endif
+    }
+    std::string raw;
+    if (!copy_guest_cstr(path_va, raw)) return -EFAULT;
+    const bool nofollow = (flags & 0x100u) != 0;
+#if defined(__linux__)
+    if (!_sysroot.empty()) {
+        ResolvedSysroot res;
+        int err = 0;
+        if (!resolve_sysroot(gdfd, raw.c_str(), !nofollow, res, err)) return -err;
+        return ret_errno(utimensat(res.parent_fd, res.leaf.empty() ? "." : res.leaf.c_str(),
+                                   times_va ? ts : nullptr, res.leaf.empty() ? 0 : AT_SYMLINK_NOFOLLOW));
+    }
+    const int hdfd = (gdfd == AT_FDCWD || (!raw.empty() && raw[0] == '/')) ? AT_FDCWD : to_host_fd(gdfd);
+    if (gdfd != AT_FDCWD && (raw.empty() || raw[0] != '/') && hdfd < 0) return -EBADF;
+    return ret_errno(utimensat(hdfd, raw.c_str(), times_va ? ts : nullptr, nofollow ? AT_SYMLINK_NOFOLLOW : 0));
+#else
+    std::string rp;
+    if (!_sysroot.empty()) {
+        ResolvedSysroot res;
+        int err = 0;
+        if (!resolve_sysroot(gdfd, raw.c_str(), !nofollow, res, err)) return -err;
+        rp = res.host_path;
+    } else {
+        const int64_t e = resolve_unconfined_at(gdfd, raw.c_str(), rp);
+        if (e < 0) return e;
+    }
+    if (!times_va) return ret_errno(utimes(rp.c_str(), nullptr));
+    struct stat cur_st{};
+    bool have_st = false;
+    timespec now_ts{};
+    bool have_now = false;
+    timeval tv[2]{};
+    for (int i = 0; i < 2; ++i) {
+        if (ts[i].tv_nsec == kUtimeNow) {
+            if (!have_now) clock_gettime(CLOCK_REALTIME, &now_ts), have_now = true;
+            tv[i] = {now_ts.tv_sec, static_cast<suseconds_t>(now_ts.tv_nsec / 1000)};
+        } else if (ts[i].tv_nsec == kUtimeOmit) {
+            if (!have_st) {
+                if ((nofollow ? lstat(rp.c_str(), &cur_st) : stat(rp.c_str(), &cur_st)) < 0) return ret_errno(-1);
+                have_st = true;
+            }
+            const timespec& src_ts = (i == 0) ? cur_st.st_atim : cur_st.st_mtim;
+            tv[i] = {src_ts.tv_sec, static_cast<suseconds_t>(src_ts.tv_nsec / 1000)};
+        } else {
+            tv[i] = {ts[i].tv_sec, static_cast<suseconds_t>(ts[i].tv_nsec / 1000)};
+        }
+    }
+    return ret_errno(utimes(rp.c_str(), tv));
+#endif
+}
+
+static void write_statfs_out(uint8_t* dst, int mode, int64_t type, int64_t bsize, uint64_t blocks, uint64_t bfree, uint64_t bavail,
+                             uint64_t files, uint64_t ffree, int32_t fsid0, int32_t fsid1, int64_t namelen, int64_t frsize, int64_t flags) {
+    if (mode == 0) {
+        LinuxStatfs64 s{};
+        s.f_type = type, s.f_bsize = bsize, s.f_blocks = blocks, s.f_bfree = bfree, s.f_bavail = bavail;
+        s.f_files = files, s.f_ffree = ffree, s.f_fsid[0] = fsid0, s.f_fsid[1] = fsid1;
+        s.f_namelen = namelen, s.f_frsize = frsize, s.f_flags = flags;
+        memcpy(dst, &s, sizeof(s));
+    } else if (mode == 1) {
+        LinuxStatfs32 s{};
+        s.f_type = static_cast<uint32_t>(type), s.f_bsize = static_cast<uint32_t>(bsize);
+        s.f_blocks = static_cast<uint32_t>(blocks), s.f_bfree = static_cast<uint32_t>(bfree), s.f_bavail = static_cast<uint32_t>(bavail);
+        s.f_files = static_cast<uint32_t>(files), s.f_ffree = static_cast<uint32_t>(ffree);
+        s.f_fsid[0] = fsid0, s.f_fsid[1] = fsid1;
+        s.f_namelen = static_cast<uint32_t>(namelen), s.f_frsize = static_cast<uint32_t>(frsize), s.f_flags = static_cast<uint32_t>(flags);
+        memcpy(dst, &s, sizeof(s));
+    } else {
+        LinuxStatfs64_32 s{};
+        s.f_type = static_cast<uint32_t>(type), s.f_bsize = static_cast<uint32_t>(bsize);
+        s.f_blocks = blocks, s.f_bfree = bfree, s.f_bavail = bavail, s.f_files = files, s.f_ffree = ffree;
+        s.f_fsid[0] = fsid0, s.f_fsid[1] = fsid1;
+        s.f_namelen = static_cast<uint32_t>(namelen), s.f_frsize = static_cast<uint32_t>(frsize), s.f_flags = static_cast<uint32_t>(flags);
+        memcpy(dst, &s, sizeof(s));
+    }
+}
+
+int64_t LinuxAbi::sys_statfs(uint64_t path_va, uint64_t buf_va, int mode) {
+    const size_t out_sz = mode == 0 ? sizeof(LinuxStatfs64) : (mode == 1 ? sizeof(LinuxStatfs32) : sizeof(LinuxStatfs64_32));
+    uint8_t* const dst = guest_slice(buf_va, out_sz);
+    if (!dst) return -EFAULT;
+#if defined(__linux__)
+    std::string raw;
+    if (!copy_guest_cstr(path_va, raw)) return -EFAULT;
+    struct statfs sfs{};
+    int rc = -1;
+    if (!_sysroot.empty()) {
+        ResolvedSysroot res;
+        int err = 0;
+        if (!resolve_sysroot(AT_FDCWD, raw.c_str(), true, res, err)) return -err;
+        const int fd = res.leaf.empty() ? openat(res.parent_fd, ".", O_RDONLY | O_CLOEXEC)
+                                        : openat(res.parent_fd, res.leaf.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd >= 0) {
+            rc = ::fstatfs(fd, &sfs);
+            close(fd);
+        } else {
+            rc = ::statfs(res.host_path.c_str(), &sfs);
+        }
+    } else {
+        rc = ::statfs(raw.c_str(), &sfs);
     }
     if (rc < 0) return ret_errno(rc);
+    int32_t fsid[2]{};
+    memcpy(fsid, &sfs.f_fsid, sizeof(fsid) < sizeof(sfs.f_fsid) ? sizeof(fsid) : sizeof(sfs.f_fsid));
+    write_statfs_out(dst, mode, static_cast<int64_t>(sfs.f_type), static_cast<int64_t>(sfs.f_bsize),
+                     static_cast<uint64_t>(sfs.f_blocks), static_cast<uint64_t>(sfs.f_bfree), static_cast<uint64_t>(sfs.f_bavail),
+                     static_cast<uint64_t>(sfs.f_files), static_cast<uint64_t>(sfs.f_ffree), fsid[0], fsid[1],
+                     static_cast<int64_t>(sfs.f_namelen), static_cast<int64_t>(sfs.f_frsize ? sfs.f_frsize : sfs.f_bsize),
+                     static_cast<int64_t>(sfs.f_flags));
+    return 0;
+#else
+    struct stat st{};
+    const int64_t rc = stat_at(AT_FDCWD, path_va, 0, &st);
+    if (rc < 0) return rc;
+    write_statfs_out(dst, mode, 0xEF53, 4096, 1048576, 524288, 524288, 262144, 131072, 0, 0, 255, 4096, 0);
+    return 0;
+#endif
+}
+
+int64_t LinuxAbi::sys_fstatfs(int gfd, uint64_t buf_va, int mode) {
+    const int hfd = to_host_fd(gfd);
+    if (hfd < 0) return -EBADF;
+    const size_t out_sz = mode == 0 ? sizeof(LinuxStatfs64) : (mode == 1 ? sizeof(LinuxStatfs32) : sizeof(LinuxStatfs64_32));
+    uint8_t* const dst = guest_slice(buf_va, out_sz);
+    if (!dst) return -EFAULT;
+#if defined(__linux__)
+    struct statfs sfs{};
+    if (::fstatfs(hfd, &sfs) < 0) return ret_errno(-1);
+    int32_t fsid[2]{};
+    memcpy(fsid, &sfs.f_fsid, sizeof(fsid) < sizeof(sfs.f_fsid) ? sizeof(fsid) : sizeof(sfs.f_fsid));
+    write_statfs_out(dst, mode, static_cast<int64_t>(sfs.f_type), static_cast<int64_t>(sfs.f_bsize),
+                     static_cast<uint64_t>(sfs.f_blocks), static_cast<uint64_t>(sfs.f_bfree), static_cast<uint64_t>(sfs.f_bavail),
+                     static_cast<uint64_t>(sfs.f_files), static_cast<uint64_t>(sfs.f_ffree), fsid[0], fsid[1],
+                     static_cast<int64_t>(sfs.f_namelen), static_cast<int64_t>(sfs.f_frsize ? sfs.f_frsize : sfs.f_bsize),
+                     static_cast<int64_t>(sfs.f_flags));
+    return 0;
+#else
+    struct stat st{};
+    if (fstat(hfd, &st) < 0) return ret_errno(-1);
+    write_statfs_out(dst, mode, 0xEF53, 4096, 1048576, 524288, 524288, 262144, 131072, 0, 0, 255, 4096, 0);
+    return 0;
+#endif
+}
+
+int64_t LinuxAbi::sys_sysinfo(uint64_t buf_va, bool mode64) {
+    if (!buf_va) return -EFAULT;
+    const int64_t uptime = static_cast<int64_t>(now_ns() / 1'000'000'000ull);
+    const uint64_t totalram = _arena_size;
+    uint64_t freeram = _mmap_top > _brk_cur ? (_mmap_top - _brk_cur) : 0;
+    for (const auto& [a, b] : _free_maps)
+        if (b > a) freeram += (b - a);
+    if (freeram > totalram) freeram = totalram;
+    if (mode64) {
+        uint8_t* const dst = guest_slice(buf_va, sizeof(LinuxSysinfo64));
+        if (!dst) return -EFAULT;
+        LinuxSysinfo64 si{};
+        si.uptime = uptime;
+        si.totalram = totalram;
+        si.freeram = freeram;
+        si.procs = 1;
+        si.mem_unit = 1;
+        memcpy(dst, &si, sizeof(si));
+    } else {
+        uint8_t* const dst = guest_slice(buf_va, sizeof(LinuxSysinfo32));
+        if (!dst) return -EFAULT;
+        LinuxSysinfo32 si{};
+        si.uptime = static_cast<int32_t>(uptime);
+        si.totalram = static_cast<uint32_t>(totalram);
+        si.freeram = static_cast<uint32_t>(freeram);
+        si.procs = 1;
+        si.mem_unit = 1;
+        memcpy(dst, &si, sizeof(si));
+    }
+    return 0;
+}
+
+int64_t LinuxAbi::sys_statx(int32_t dfd, uint64_t path_va, uint32_t flags, uint64_t out_va) {
+    uint8_t* const dst = guest_slice(out_va, sizeof(LinuxStatx));
+    if (!dst) return -EFAULT;
+    struct stat st{};
+    const int64_t rc = stat_at(dfd, path_va, flags, &st);
+    if (rc < 0) return rc;
     LinuxStatx sx{};
     fill_statx(sx, st);
     memcpy(dst, &sx, sizeof(sx));
@@ -1537,10 +2508,29 @@ int64_t LinuxAbi::sys_readlinkat(int32_t dfd, uint64_t path_va, uint64_t buf_va,
         if (n) memcpy(dst, _exe_path.data(), n);
         return static_cast<int64_t>(n);
     }
-    if (dfd != -100) return -ENOSYS;
+    if (!_sysroot.empty()) {
+        ResolvedSysroot res;
+        int err = 0;
+        if (!resolve_sysroot(dfd, raw.c_str(), false, res, err)) return -err;
+        if (res.leaf.empty()) return -EINVAL;
+#if defined(__linux__)
+        return ret_errno(readlinkat(res.parent_fd, res.leaf.c_str(), reinterpret_cast<char*>(dst), len));
+#else
+        return ret_errno(readlink(res.host_path.c_str(), reinterpret_cast<char*>(dst), len));
+#endif
+    }
+    if (dfd == AT_FDCWD || (!raw.empty() && raw[0] == '/'))
+        return ret_errno(readlink(raw.c_str(), reinterpret_cast<char*>(dst), len));
+#if defined(__linux__)
+    const int hdfd = to_host_fd(dfd);
+    if (hdfd < 0) return -EBADF;
+    return ret_errno(readlinkat(hdfd, raw.c_str(), reinterpret_cast<char*>(dst), len));
+#else
     std::string rp;
-    if (!resolve_path(raw.c_str(), rp)) return -ENOENT;
+    const int64_t rerr = resolve_unconfined_at(dfd, raw.c_str(), rp);
+    if (rerr < 0) return rerr;
     return ret_errno(readlink(rp.c_str(), reinterpret_cast<char*>(dst), len));
+#endif
 }
 
 // Linux asm-generic 64-bit syscall table (AArch64 + RISC-V 64)
@@ -1567,88 +2557,87 @@ int64_t LinuxAbi::syscall_generic(uint64_t nr, uint64_t a0, uint64_t a1, uint64_
     case 24: return sys_dup2(static_cast<int>(a0), static_cast<int>(a1), (a2 & 02000000u) != 0, true);
     case 25: return sys_fcntl(static_cast<int>(a0), static_cast<int>(a1), a2);
     case 29: return sys_ioctl(static_cast<int>(a0), static_cast<uint32_t>(a1), a2);
-    case 34: { // mkdirat
-        if (static_cast<int32_t>(a0) != -100) return -ENOSYS;
-        std::string rp;
-        if (!resolve_guest_path(a1, rp)) return -EFAULT;
-        return ret_errno(mkdir(rp.c_str(), static_cast<mode_t>(a2)));
-    }
-    case 35: { // unlinkat
-        if (static_cast<int32_t>(a0) != -100) return -ENOSYS;
-        std::string rp;
-        if (!resolve_guest_path(a1, rp)) return -EFAULT;
-        return ret_errno((a2 & 0x200u) ? rmdir(rp.c_str()) : unlink(rp.c_str()));
-    }
+    case 34: return sys_mkdirat(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2));
+    case 35: return sys_unlinkat(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2));
+    case 36: return sys_symlinkat(a0, static_cast<int32_t>(a1), a2);
+    case 37: return sys_linkat(static_cast<int32_t>(a0), a1, static_cast<int32_t>(a2), a3, static_cast<uint32_t>(a4));
+    case 43: return sys_statfs(a0, a1, 0);
+    case 44: return sys_fstatfs(static_cast<int>(a0), a1, 0);
     case 46: {
         const int hfd = to_host_fd(static_cast<int>(a0));
         return hfd < 0 ? -EBADF : ret_errno(ftruncate(hfd, static_cast<off_t>(a1)));
     }
-    case 48: case 439: { // faccessat / faccessat2
-        if (static_cast<int32_t>(a0) != -100) return -ENOSYS;
-        std::string rp;
-        if (!resolve_guest_path(a1, rp)) return -EFAULT;
-        return ret_errno(access(rp.c_str(), static_cast<int>(a2)));
-    }
+    case 48: case 439: return sys_faccessat(static_cast<int32_t>(a0), a1, static_cast<int>(a2), nr == 439 ? static_cast<uint32_t>(a3) : 0u);
     case 49: { // chdir
-        std::string raw, rp;
+        std::string raw;
         if (!copy_guest_cstr(a0, raw)) return -EFAULT;
-        if (!resolve_path(raw.c_str(), rp)) return -ENOENT;
         if (!_sysroot.empty()) {
+            ResolvedSysroot res;
+            int err = 0;
+            if (!resolve_sysroot(AT_FDCWD, raw.c_str(), true, res, err)) return -err;
             struct stat st{};
-            if (stat(rp.c_str(), &st) < 0) return ret_errno(-1);
+#if defined(__linux__)
+            const int rc = res.leaf.empty() ? fstat(res.parent_fd, &st) : fstatat(res.parent_fd, res.leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW);
+#else
+            const int rc = res.leaf.empty() ? fstat(res.parent_fd, &st) : lstat(res.host_path.c_str(), &st);
+#endif
+            if (rc < 0) return ret_errno(rc);
             if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
-            normalize_virtual_path(_guest_cwd, raw.c_str(), _guest_cwd);
+            _guest_cwd = res.virt_path;
             return 0;
         }
-        return ret_errno(chdir(rp.c_str()));
+        return ret_errno(chdir(raw.c_str()));
     }
     case 52: {
         const int hfd = to_host_fd(static_cast<int>(a0));
         return hfd < 0 ? -EBADF : ret_errno(fchmod(hfd, static_cast<mode_t>(a1)));
     }
-    case 56: { // openat
-        const int32_t gdfd = static_cast<int32_t>(a0);
-        std::string raw, opened_path;
-        if (!copy_guest_cstr(a1, raw)) return -EFAULT;
-        const int hflags = translate_open_flags(static_cast<uint32_t>(a2), aa64);
-        int hfd = -1;
-        if (gdfd == -100 || (!raw.empty() && raw[0] == '/')) {
-            if (!resolve_path(raw.c_str(), opened_path)) return -ENOENT;
-            hfd = open(opened_path.c_str(), hflags, static_cast<mode_t>(a3));
-        } else {
-            const int hdfd = to_host_fd(gdfd);
-            if (hdfd < 0) return -EBADF;
-            if (!_sysroot.empty() && has_dotdot_component(raw.c_str())) return -EACCES;
-            hfd = openat(hdfd, raw.c_str(), hflags, static_cast<mode_t>(a3));
-        }
-        if (hfd < 0) return ret_errno(hfd);
-        const int gfd = alloc_guest_fd(hfd);
-        if (gfd >= 0 && !opened_path.empty()) {
-            struct stat dst_st{};
-            if ((hflags & O_DIRECTORY) || (fstat(hfd, &dst_st) == 0 && S_ISDIR(dst_st.st_mode)))
-                _dirs[gfd] = {opened_path, nullptr, 0};
-        }
-        return gfd;
-    }
+    case 53: return sys_fchmodat(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2), static_cast<uint32_t>(a3));
+    case 56: return sys_openat(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2), static_cast<uint32_t>(a3), aa64);
     case 57: return sys_close(static_cast<int>(a0));
     case 59: return sys_pipe2(a0, static_cast<uint32_t>(a1), aa64);
     case 61: return sys_getdents64(static_cast<int>(a0), a1, a2);
     case 62: {
-        const int hfd = to_host_fd(static_cast<int>(a0));
-        return hfd < 0 ? -EBADF : ret_errno(lseek(hfd, static_cast<off_t>(a1), static_cast<int>(a2)));
+        const int gfd = static_cast<int>(a0);
+        const int hfd = to_host_fd(gfd);
+        if (hfd < 0) return -EBADF;
+        if (a1 == 0 && static_cast<int>(a2) == SEEK_SET) {
+            if (const auto it = _dirs.find(gfd); it != _dirs.end()) {
+                if (it->second.dir) rewinddir(static_cast<DIR*>(it->second.dir));
+                it->second.offset = 0;
+                it->second.has_pending = false;
+                it->second.pending_name.clear();
+            }
+        }
+        return ret_errno(lseek(hfd, static_cast<off_t>(a1), static_cast<int>(a2)));
     }
     case 63: {
-        const int hfd = to_host_fd(static_cast<int>(a0));
+        const int gfd = static_cast<int>(a0);
+        const int hfd = to_host_fd(gfd);
         if (hfd < 0) return -EBADF;
         uint8_t* const dst = a2 ? guest_slice(a1, a2) : nullptr;
         if (a2 && !dst) return -EFAULT;
+        if (const auto it = _eventfd_map.find(gfd); it != _eventfd_map.end()) {
+            if (a2 < 8u) return -EINVAL;
+            uint64_t val = 0;
+            const int64_t r = eventfd_read(it->second, hfd, val);
+            if (r >= 0) memcpy(dst, &val, 8u);
+            return r;
+        }
         return ret_errno(read(hfd, dst, static_cast<size_t>(a2)));
     }
     case 64: {
-        const int hfd = to_host_fd(static_cast<int>(a0));
+        const int gfd = static_cast<int>(a0);
+        const int hfd = to_host_fd(gfd);
         if (hfd < 0) return -EBADF;
         const uint8_t* const src = a2 ? guest_slice(a1, a2) : nullptr;
         if (a2 && !src) return -EFAULT;
+        if (const auto it = _eventfd_map.find(gfd); it != _eventfd_map.end()) {
+            if (a2 < 8u) return -EINVAL;
+            uint64_t val = 0;
+            memcpy(&val, src, 8u);
+            return eventfd_write(it->second, val);
+        }
         return ret_errno(write(hfd, src, static_cast<size_t>(a2)));
     }
     case 65: return sys_readv_writev(false, static_cast<int>(a0), a1, static_cast<int>(a2));
@@ -1671,23 +2660,11 @@ int64_t LinuxAbi::syscall_generic(uint64_t nr, uint64_t a0, uint64_t a1, uint64_
     case 73: return sys_ppoll(a0, a1, a2, true);
     case 78: return sys_readlinkat(static_cast<int32_t>(a0), a1, a2, static_cast<size_t>(a3));
     case 79: { // newfstatat
-        const int32_t gdfd = static_cast<int32_t>(a0);
         uint8_t* const dst = guest_slice(a2, sizeof(LinuxStatGeneric));
         if (!dst) return -EFAULT;
-        std::string raw;
-        if (a1 && !copy_guest_cstr(a1, raw)) return -EFAULT;
         struct stat st{};
-        int rc = -1;
-        if ((a3 & 0x1000u) && raw.empty()) {
-            const int hfd = to_host_fd(gdfd);
-            if (hfd < 0) return -EBADF;
-            rc = fstat(hfd, &st);
-        } else if (gdfd == -100) {
-            std::string rp;
-            if (!resolve_path(raw.c_str(), rp)) return -ENOENT;
-            rc = (a3 & 0x100u) ? lstat(rp.c_str(), &st) : stat(rp.c_str(), &st);
-        } else return -ENOSYS;
-        if (rc < 0) return ret_errno(rc);
+        const int64_t rc = stat_at(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a3), &st);
+        if (rc < 0) return rc;
         LinuxStatGeneric ls{};
         fill_stat_generic(ls, st);
         memcpy(dst, &ls, sizeof(ls));
@@ -1710,6 +2687,7 @@ int64_t LinuxAbi::syscall_generic(uint64_t nr, uint64_t a0, uint64_t a1, uint64_
         const int hfd = to_host_fd(static_cast<int>(a0));
         return hfd < 0 ? -EBADF : ret_errno(fsync(hfd));
     }
+    case 88: return sys_utimensat(static_cast<int32_t>(a0), a1, a2, static_cast<uint32_t>(a3), true);
     case 93: case 94: _exit_code = static_cast<int>(a0 & 0xFFu), _stopped = true; return 0; // exit / exit_group
     case 96: return static_cast<int64_t>(getpid()); // set_tid_address
     case 98: case 99: return 0; // futex / set_robust_list
@@ -1742,7 +2720,7 @@ int64_t LinuxAbi::syscall_generic(uint64_t nr, uint64_t a0, uint64_t a1, uint64_
     case 124: return 0; // sched_yield
     case 132: case 134: case 135: return 0; // sigaltstack, rt_sigaction, rt_sigprocmask
     case 160: return sys_uname(a0, platform_for(_arch));
-    case 166: return static_cast<int64_t>(umask(static_cast<mode_t>(a0)));
+    case 166: return sys_umask(static_cast<uint32_t>(a0));
     case 167: return 0; // prctl
     case 169: { // gettimeofday
         timespec ts{};
@@ -1767,15 +2745,9 @@ int64_t LinuxAbi::syscall_generic(uint64_t nr, uint64_t a0, uint64_t a1, uint64_
     case 175: return static_cast<int64_t>(geteuid());
     case 176: return static_cast<int64_t>(getgid());
     case 177: return static_cast<int64_t>(getegid());
-    case 179: { // sysinfo
-        if (a0) {
-            uint8_t* const dst = guest_slice(a0, 112);
-            if (!dst) return -EFAULT;
-            memset(dst, 0, 112);
-        }
-        return 0;
-    }
+    case 179: return sys_sysinfo(a0, true);
     case 198: return sys_socket(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2));
+    case 199: return sys_socketpair(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2), a3);
     case 200: return sys_bind_connect(false, static_cast<int>(a0), a1, static_cast<uint32_t>(a2));
     case 201: return sys_listen(static_cast<int>(a0), static_cast<int>(a1));
     case 202: return sys_accept4(static_cast<int>(a0), a1, a2, 0);
@@ -1806,12 +2778,7 @@ int64_t LinuxAbi::syscall_generic(uint64_t nr, uint64_t a0, uint64_t a1, uint64_
         }
         return 0;
     }
-    case 276: { // renameat2
-        if (static_cast<int32_t>(a0) != -100 || static_cast<int32_t>(a2) != -100) return -ENOSYS;
-        std::string p0, p1;
-        if (!resolve_guest_path(a1, p0) || !resolve_guest_path(a3, p1)) return -EFAULT;
-        return ret_errno(rename(p0.c_str(), p1.c_str()));
-    }
+    case 276: return sys_renameat2(static_cast<int32_t>(a0), a1, static_cast<int32_t>(a2), a3, static_cast<uint32_t>(a4));
     case 278: return sys_getrandom(a0, static_cast<size_t>(a1));
     case 291: return sys_statx(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2), a4);
     case 293: return -ENOSYS; // rseq
@@ -1827,13 +2794,11 @@ int64_t LinuxAbi::syscall_x86_64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t
     case 2: return syscall_generic(56, static_cast<uint64_t>(-100ll), a0, a1, a2, 0, 0);
     case 3: return sys_close(static_cast<int>(a0));
     case 4: case 6: {
-        std::string rp;
-        if (!resolve_guest_path(a0, rp)) return -EFAULT;
         uint8_t* const dst = guest_slice(a1, sizeof(LinuxStatX64));
         if (!dst) return -EFAULT;
         struct stat st{};
-        const int rc = nr == 4 ? stat(rp.c_str(), &st) : lstat(rp.c_str(), &st);
-        if (rc < 0) return ret_errno(rc);
+        const int64_t rc = stat_at(AT_FDCWD, a0, nr == 6 ? 0x100u : 0u, &st);
+        if (rc < 0) return rc;
         LinuxStatX64 ls{};
         fill_stat_x64(ls, st);
         memcpy(dst, &ls, sizeof(ls));
@@ -1883,6 +2848,7 @@ int64_t LinuxAbi::syscall_x86_64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t
     case 50: return sys_listen(static_cast<int>(a0), static_cast<int>(a1));
     case 51: return sys_sockname(false, static_cast<int>(a0), a1, a2);
     case 52: return sys_sockname(true, static_cast<int>(a0), a1, a2);
+    case 53: return sys_socketpair(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2), a3);
     case 54: return sys_setsockopt(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2), a3, static_cast<uint32_t>(a4));
     case 55: return sys_getsockopt(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2), a3, a4);
     case 60: case 231: _exit_code = static_cast<int>(a0 & 0xFFu), _stopped = true; return 0;
@@ -1894,51 +2860,25 @@ int64_t LinuxAbi::syscall_x86_64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t
     case 77: return syscall_generic(46, a0, a1, 0, 0, 0, 0);
     case 79: return syscall_generic(17, a0, a1, 0, 0, 0, 0);
     case 80: return syscall_generic(49, a0, 0, 0, 0, 0, 0);
-    case 82: {
-        std::string p0, p1;
-        if (!resolve_guest_path(a0, p0) || !resolve_guest_path(a1, p1)) return -EFAULT;
-        return ret_errno(rename(p0.c_str(), p1.c_str()));
-    }
-    case 83: {
-        std::string rp;
-        if (!resolve_guest_path(a0, rp)) return -EFAULT;
-        return ret_errno(mkdir(rp.c_str(), static_cast<mode_t>(a1)));
-    }
-    case 84: {
-        std::string rp;
-        if (!resolve_guest_path(a0, rp)) return -EFAULT;
-        return ret_errno(rmdir(rp.c_str()));
-    }
-    case 86: {
-        std::string p0, p1;
-        if (!resolve_guest_path(a0, p0) || !resolve_guest_path(a1, p1)) return -EFAULT;
-        return ret_errno(link(p0.c_str(), p1.c_str()));
-    }
-    case 87: {
-        std::string rp;
-        if (!resolve_guest_path(a0, rp)) return -EFAULT;
-        return ret_errno(unlink(rp.c_str()));
-    }
-    case 88: {
-        std::string target, linkp;
-        if (!copy_guest_cstr(a0, target) || !resolve_guest_path(a1, linkp)) return -EFAULT;
-        return ret_errno(symlink(target.c_str(), linkp.c_str()));
-    }
-    case 89: return sys_readlinkat(-100, a0, a1, static_cast<size_t>(a2));
-    case 90: {
-        std::string rp;
-        if (!resolve_guest_path(a0, rp)) return -EFAULT;
-        return ret_errno(chmod(rp.c_str(), static_cast<mode_t>(a1)));
-    }
+    case 82: return sys_renameat2(AT_FDCWD, a0, AT_FDCWD, a1, 0);
+    case 83: return sys_mkdirat(AT_FDCWD, a0, static_cast<uint32_t>(a1));
+    case 84: return sys_unlinkat(AT_FDCWD, a0, 0x200u);
+    case 86: return sys_linkat(AT_FDCWD, a0, AT_FDCWD, a1, 0);
+    case 87: return sys_unlinkat(AT_FDCWD, a0, 0);
+    case 88: return sys_symlinkat(a0, AT_FDCWD, a1);
+    case 89: return sys_readlinkat(AT_FDCWD, a0, a1, static_cast<size_t>(a2));
+    case 90: return sys_fchmodat(AT_FDCWD, a0, static_cast<uint32_t>(a1), 0);
     case 91: return syscall_generic(52, a0, a1, 0, 0, 0, 0);
-    case 95: return static_cast<int64_t>(umask(static_cast<mode_t>(a0)));
+    case 95: return sys_umask(static_cast<uint32_t>(a0));
     case 96: return syscall_generic(169, a0, a1, 0, 0, 0, 0);
     case 97: return syscall_generic(261, 0, a0, 0, a1, 0, 0);
-    case 99: return syscall_generic(179, a0, 0, 0, 0, 0, 0);
+    case 99: return sys_sysinfo(a0, true);
     case 102: return static_cast<int64_t>(getuid());
     case 104: return static_cast<int64_t>(getgid());
     case 107: return static_cast<int64_t>(geteuid());
     case 108: return static_cast<int64_t>(getegid());
+    case 137: return sys_statfs(a0, a1, 0);
+    case 138: return sys_fstatfs(static_cast<int>(a0), a1, 0);
     case 157: return 0;
     case 158: { // arch_prctl
         if (a0 == 0x1002) { fs_base = a1; return 0; }
@@ -1977,34 +2917,28 @@ int64_t LinuxAbi::syscall_x86_64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t
     case 233: return sys_epoll_ctl(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2), a3);
     case 234: return sys_kill(static_cast<int>(a0), static_cast<int>(a2));
     case 257: return syscall_generic(56, a0, a1, a2, a3, 0, 0);
+    case 258: return sys_mkdirat(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2));
     case 262: { // newfstatat (x86-64 stat layout)
-        const int32_t gdfd = static_cast<int32_t>(a0);
         uint8_t* const dst = guest_slice(a2, sizeof(LinuxStatX64));
         if (!dst) return -EFAULT;
-        std::string raw;
-        if (a1 && !copy_guest_cstr(a1, raw)) return -EFAULT;
         struct stat st{};
-        int rc = -1;
-        if ((a3 & 0x1000u) && raw.empty()) {
-            const int hfd = to_host_fd(gdfd);
-            if (hfd < 0) return -EBADF;
-            rc = fstat(hfd, &st);
-        } else if (gdfd == -100) {
-            std::string rp;
-            if (!resolve_path(raw.c_str(), rp)) return -ENOENT;
-            rc = (a3 & 0x100u) ? lstat(rp.c_str(), &st) : stat(rp.c_str(), &st);
-        } else return -ENOSYS;
-        if (rc < 0) return ret_errno(rc);
+        const int64_t rc = stat_at(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a3), &st);
+        if (rc < 0) return rc;
         LinuxStatX64 ls{};
         fill_stat_x64(ls, st);
         memcpy(dst, &ls, sizeof(ls));
         return 0;
     }
-    case 263: return syscall_generic(35, a0, a1, a2, 0, 0, 0);
+    case 263: return sys_unlinkat(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2));
+    case 264: return sys_renameat2(static_cast<int32_t>(a0), a1, static_cast<int32_t>(a2), a3, 0);
+    case 265: return sys_linkat(static_cast<int32_t>(a0), a1, static_cast<int32_t>(a2), a3, static_cast<uint32_t>(a4));
+    case 266: return sys_symlinkat(a0, static_cast<int32_t>(a1), a2);
     case 267: return sys_readlinkat(static_cast<int32_t>(a0), a1, a2, static_cast<size_t>(a3));
-    case 269: case 439: return syscall_generic(48, a0, a1, a2, 0, 0, 0);
+    case 268: return sys_fchmodat(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2), static_cast<uint32_t>(a3));
+    case 269: case 439: return sys_faccessat(static_cast<int32_t>(a0), a1, static_cast<int>(a2), nr == 439 ? static_cast<uint32_t>(a3) : 0u);
     case 270: return sys_select(static_cast<int>(a0), a1, a2, a3, a4, true, true);
     case 271: return sys_ppoll(a0, a1, a2, true);
+    case 280: return sys_utimensat(static_cast<int32_t>(a0), a1, a2, static_cast<uint32_t>(a3), true);
     case 281: return sys_epoll_wait(static_cast<int>(a0), a1, static_cast<int>(a2), static_cast<int>(a3));
     case 284: return sys_eventfd2(static_cast<uint32_t>(a0), 0);
     case 288: return sys_accept4(static_cast<int>(a0), a1, a2, static_cast<int>(a3));
@@ -2013,6 +2947,7 @@ int64_t LinuxAbi::syscall_x86_64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t
     case 292: return syscall_generic(24, a0, a1, a2, 0, 0, 0);
     case 293: return syscall_generic(59, a0, a1, 0, 0, 0, 0);
     case 302: return syscall_generic(261, a0, a1, a2, a3, 0, 0);
+    case 316: return sys_renameat2(static_cast<int32_t>(a0), a1, static_cast<int32_t>(a2), a3, static_cast<uint32_t>(a4));
     case 318: return sys_getrandom(a0, static_cast<size_t>(a1));
     case 332: return sys_statx(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2), a4);
     case 334: return -ENOSYS;
@@ -2027,11 +2962,8 @@ int64_t LinuxAbi::syscall_i386(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a
     case 4: return syscall_generic(64, a0, a1, a2, 0, 0, 0);
     case 5: return syscall_generic(56, static_cast<uint64_t>(-100ll), a0, a1, a2, 0, 0);
     case 6: return sys_close(static_cast<int>(a0));
-    case 10: {
-        std::string rp;
-        if (!resolve_guest_path(a0, rp)) return -EFAULT;
-        return ret_errno(unlink(rp.c_str()));
-    }
+    case 9: return sys_linkat(AT_FDCWD, a0, AT_FDCWD, a1, 0);
+    case 10: return sys_unlinkat(AT_FDCWD, a0, 0);
     case 12: return syscall_generic(49, a0, 0, 0, 0, 0, 0);
     case 13: {
         const uint32_t t = static_cast<uint32_t>(time(nullptr));
@@ -2042,29 +2974,15 @@ int64_t LinuxAbi::syscall_i386(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a
         }
         return static_cast<int64_t>(t);
     }
-    case 19: {
-        const int hfd = to_host_fd(static_cast<int>(a0));
-        return hfd < 0 ? -EBADF : ret_errno(lseek(hfd, static_cast<int32_t>(a1), static_cast<int>(a2)));
-    }
+    case 15: return sys_fchmodat(AT_FDCWD, a0, a1, 0);
+    case 19: return syscall_generic(62, a0, static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(a1))), a2, 0, 0, 0);
     case 20: case 64: case 224: case 258: return static_cast<int64_t>(getpid());
     case 24: case 199: return static_cast<int64_t>(getuid());
-    case 33: return syscall_generic(48, static_cast<uint64_t>(-100ll), a0, a1, 0, 0, 0);
+    case 33: return sys_faccessat(AT_FDCWD, a0, static_cast<int>(a1), 0);
     case 37: return sys_kill(static_cast<int>(a0), static_cast<int>(a1));
-    case 38: {
-        std::string p0, p1;
-        if (!resolve_guest_path(a0, p0) || !resolve_guest_path(a1, p1)) return -EFAULT;
-        return ret_errno(rename(p0.c_str(), p1.c_str()));
-    }
-    case 39: {
-        std::string rp;
-        if (!resolve_guest_path(a0, rp)) return -EFAULT;
-        return ret_errno(mkdir(rp.c_str(), static_cast<mode_t>(a1)));
-    }
-    case 40: {
-        std::string rp;
-        if (!resolve_guest_path(a0, rp)) return -EFAULT;
-        return ret_errno(rmdir(rp.c_str()));
-    }
+    case 38: return sys_renameat2(AT_FDCWD, a0, AT_FDCWD, a1, 0);
+    case 39: return sys_mkdirat(AT_FDCWD, a0, a1);
+    case 40: return sys_unlinkat(AT_FDCWD, a0, 0x200u);
     case 41: return sys_dup(static_cast<int>(a0));
     case 42: return sys_pipe2(a0, 0, false);
     case 45: return sys_brk(a0);
@@ -2073,7 +2991,7 @@ int64_t LinuxAbi::syscall_i386(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a
     case 50: case 202: return static_cast<int64_t>(getegid());
     case 54: return sys_ioctl(static_cast<int>(a0), a1, a2);
     case 55: case 221: return sys_fcntl(static_cast<int>(a0), static_cast<int>(a1), a2);
-    case 60: return static_cast<int64_t>(umask(static_cast<mode_t>(a0)));
+    case 60: return sys_umask(a0);
     case 63: return sys_dup2(static_cast<int>(a0), static_cast<int>(a1), false, false);
     case 78: {
         timespec ts{};
@@ -2091,7 +3009,8 @@ int64_t LinuxAbi::syscall_i386(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a
         }
         return 0;
     }
-    case 85: return sys_readlinkat(-100, a0, a1, a2);
+    case 83: return sys_symlinkat(a0, AT_FDCWD, a1);
+    case 85: return sys_readlinkat(AT_FDCWD, a0, a1, a2);
     case 90: {
         uint32_t ma[6]{};
         const uint8_t* const src = guest_slice(a0, sizeof(ma));
@@ -2101,27 +3020,29 @@ int64_t LinuxAbi::syscall_i386(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a
     }
     case 91: return sys_munmap(a0, a1);
     case 93: return syscall_generic(46, a0, a1, 0, 0, 0, 0);
+    case 94: return syscall_generic(52, a0, a1, 0, 0, 0, 0);
+    case 99: return sys_statfs(a0, a1, 1);
+    case 100: return sys_fstatfs(static_cast<int>(a0), a1, 1);
     case 106: case 107: case 108: {
         uint8_t* const dst = guest_slice(a1, sizeof(LinuxStat32));
         if (!dst) return -EFAULT;
         struct stat st{};
-        int rc = -1;
+        int64_t rc = -1;
         if (nr == 108) {
             const int hfd = to_host_fd(static_cast<int>(a0));
             if (hfd < 0) return -EBADF;
-            rc = fstat(hfd, &st);
+            rc = ret_errno(fstat(hfd, &st));
         } else {
-            std::string rp;
-            if (!resolve_guest_path(a0, rp)) return -EFAULT;
-            rc = nr == 106 ? stat(rp.c_str(), &st) : lstat(rp.c_str(), &st);
+            rc = stat_at(AT_FDCWD, a0, nr == 107 ? 0x100u : 0u, &st);
         }
-        if (rc < 0) return ret_errno(rc);
+        if (rc < 0) return rc;
         LinuxStat32 ls{};
         fill_stat32(ls, st);
         memcpy(dst, &ls, sizeof(ls));
         return 0;
     }
     case 114: return -ECHILD; // wait4
+    case 116: return sys_sysinfo(a0, false);
     case 122: return sys_uname(a0, "i686");
     case 125: return sys_mprotect(a0, a1, static_cast<int>(a2));
     case 142: return sys_select(static_cast<int>(a0), a1, a2, a3, a4, false, false);
@@ -2172,17 +3093,15 @@ int64_t LinuxAbi::syscall_i386(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a
         uint8_t* const dst = guest_slice(a1, sizeof(LinuxStat64_32));
         if (!dst) return -EFAULT;
         struct stat st{};
-        int rc = -1;
+        int64_t rc = -1;
         if (nr == 197) {
             const int hfd = to_host_fd(static_cast<int>(a0));
             if (hfd < 0) return -EBADF;
-            rc = fstat(hfd, &st);
+            rc = ret_errno(fstat(hfd, &st));
         } else {
-            std::string rp;
-            if (!resolve_guest_path(a0, rp)) return -EFAULT;
-            rc = nr == 195 ? stat(rp.c_str(), &st) : lstat(rp.c_str(), &st);
+            rc = stat_at(AT_FDCWD, a0, nr == 196 ? 0x100u : 0u, &st);
         }
-        if (rc < 0) return ret_errno(rc);
+        if (rc < 0) return rc;
         LinuxStat64_32 ls{};
         fill_stat64_32(ls, st);
         memcpy(dst, &ls, sizeof(ls));
@@ -2210,42 +3129,43 @@ int64_t LinuxAbi::syscall_i386(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a
     case 256: return sys_epoll_wait(static_cast<int>(a0), a1, static_cast<int>(a2), static_cast<int>(a3));
     case 265: return sys_clock_get(false, a0, a1, false);
     case 266: return sys_clock_get(true, a0, a1, false);
+    case 268: return a1 == sizeof(LinuxStatfs64_32) ? sys_statfs(a0, a2, 2) : -EINVAL;
+    case 269: return a1 == sizeof(LinuxStatfs64_32) ? sys_fstatfs(static_cast<int>(a0), a2, 2) : -EINVAL;
     case 270: return sys_kill(static_cast<int>(a0), static_cast<int>(a2));
     case 295: return syscall_generic(56, a0, a1, a2, a3, 0, 0);
+    case 296: return sys_mkdirat(static_cast<int32_t>(a0), a1, a2);
     case 300: {
-        const int32_t gdfd = static_cast<int32_t>(a0);
         uint8_t* const dst = guest_slice(a2, sizeof(LinuxStat64_32));
         if (!dst) return -EFAULT;
-        std::string raw;
-        if (a1 && !copy_guest_cstr(a1, raw)) return -EFAULT;
         struct stat st{};
-        int rc = -1;
-        if ((a3 & 0x1000u) && raw.empty()) {
-            const int hfd = to_host_fd(gdfd);
-            if (hfd < 0) return -EBADF;
-            rc = fstat(hfd, &st);
-        } else if (gdfd == -100) {
-            std::string rp;
-            if (!resolve_path(raw.c_str(), rp)) return -ENOENT;
-            rc = (a3 & 0x100u) ? lstat(rp.c_str(), &st) : stat(rp.c_str(), &st);
-        } else return -ENOSYS;
-        if (rc < 0) return ret_errno(rc);
+        const int64_t rc = stat_at(static_cast<int32_t>(a0), a1, a3, &st);
+        if (rc < 0) return rc;
         LinuxStat64_32 ls{};
         fill_stat64_32(ls, st);
         memcpy(dst, &ls, sizeof(ls));
         return 0;
     }
+    case 301: return sys_unlinkat(static_cast<int32_t>(a0), a1, a2);
+    case 302: return sys_renameat2(static_cast<int32_t>(a0), a1, static_cast<int32_t>(a2), a3, 0);
+    case 303: return sys_linkat(static_cast<int32_t>(a0), a1, static_cast<int32_t>(a2), a3, a4);
+    case 304: return sys_symlinkat(a0, static_cast<int32_t>(a1), a2);
+    case 305: return sys_readlinkat(static_cast<int32_t>(a0), a1, a2, a3);
+    case 306: return sys_fchmodat(static_cast<int32_t>(a0), a1, a2, a3);
+    case 307: case 439: return sys_faccessat(static_cast<int32_t>(a0), a1, static_cast<int>(a2), nr == 439 ? a3 : 0u);
     case 308: return sys_select(static_cast<int>(a0), a1, a2, a3, a4, true, false);
     case 309: return sys_ppoll(a0, a1, a2, false);
     case 319: return sys_epoll_wait(static_cast<int>(a0), a1, static_cast<int>(a2), static_cast<int>(a3));
+    case 320: return sys_utimensat(static_cast<int32_t>(a0), a1, a2, a3, false);
     case 323: return sys_eventfd2(a0, 0);
     case 328: return sys_eventfd2(a0, a1);
     case 329: return sys_epoll_create1(a0);
     case 330: return syscall_generic(24, a0, a1, a2, 0, 0, 0);
     case 331: return syscall_generic(59, a0, a1, 0, 0, 0, 0);
     case 340: return syscall_generic(261, a0, a1, a2, a3, 0, 0);
+    case 353: return sys_renameat2(static_cast<int32_t>(a0), a1, static_cast<int32_t>(a2), a3, a4);
     case 355: return sys_getrandom(a0, a1);
     case 359: return sys_socket(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2));
+    case 360: return sys_socketpair(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2), a3);
     case 361: return sys_bind_connect(false, static_cast<int>(a0), a1, a2);
     case 362: return sys_bind_connect(true, static_cast<int>(a0), a1, a2);
     case 363: return sys_listen(static_cast<int>(a0), static_cast<int>(a1));
@@ -2261,6 +3181,7 @@ int64_t LinuxAbi::syscall_i386(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a
     case 386: return -ENOSYS;
     case 403: return sys_clock_get(false, a0, a1, true);
     case 406: return sys_clock_get(true, a0, a1, true);
+    case 412: return sys_utimensat(static_cast<int32_t>(a0), a1, a2, a3, true);
     default: return -ENOSYS;
     }
 }
@@ -2272,11 +3193,8 @@ int64_t LinuxAbi::syscall_ppc64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t 
     case 4: return syscall_generic(64, a0, a1, a2, 0, 0, 0);                                   // write
     case 5: return syscall_generic(56, static_cast<uint64_t>(-100ll), a0, a1, a2, 0, 0);       // open
     case 6: return sys_close(static_cast<int>(a0));                                            // close
-    case 10: {
-        std::string rp;
-        if (!resolve_guest_path(a0, rp)) return -EFAULT;
-        return ret_errno(unlink(rp.c_str()));
-    }
+    case 9: return sys_linkat(AT_FDCWD, a0, AT_FDCWD, a1, 0);                                  // link
+    case 10: return sys_unlinkat(AT_FDCWD, a0, 0);                                             // unlink
     case 12: return syscall_generic(49, a0, 0, 0, 0, 0, 0);                                    // chdir
     case 13: { // time
         timespec ts{};
@@ -2289,26 +3207,15 @@ int64_t LinuxAbi::syscall_ppc64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t 
         }
         return sec;
     }
+    case 15: return sys_fchmodat(AT_FDCWD, a0, static_cast<uint32_t>(a1), 0);                  // chmod
     case 19: return syscall_generic(62, a0, a1, a2, 0, 0, 0);                                  // lseek
     case 20: case 64: case 207: return static_cast<int64_t>(getpid());                         // getpid / getppid / gettid
     case 24: return static_cast<int64_t>(getuid());
-    case 33: return syscall_generic(48, static_cast<uint64_t>(-100ll), a0, a1, 0, 0, 0);
-    case 37: return sys_kill(static_cast<int>(a0), static_cast<int>(a1));       // access
-    case 38: {
-        std::string p0, p1;
-        if (!resolve_guest_path(a0, p0) || !resolve_guest_path(a1, p1)) return -EFAULT;
-        return ret_errno(rename(p0.c_str(), p1.c_str()));
-    }
-    case 39: {
-        std::string rp;
-        if (!resolve_guest_path(a0, rp)) return -EFAULT;
-        return ret_errno(mkdir(rp.c_str(), static_cast<mode_t>(a1)));
-    }
-    case 40: {
-        std::string rp;
-        if (!resolve_guest_path(a0, rp)) return -EFAULT;
-        return ret_errno(rmdir(rp.c_str()));
-    }
+    case 33: return sys_faccessat(AT_FDCWD, a0, static_cast<int>(a1), 0);                      // access
+    case 37: return sys_kill(static_cast<int>(a0), static_cast<int>(a1));
+    case 38: return sys_renameat2(AT_FDCWD, a0, AT_FDCWD, a1, 0);                              // rename
+    case 39: return sys_mkdirat(AT_FDCWD, a0, static_cast<uint32_t>(a1));                      // mkdir
+    case 40: return sys_unlinkat(AT_FDCWD, a0, 0x200u);                                        // rmdir
     case 41: return sys_dup(static_cast<int>(a0));                                             // dup
     case 42: return sys_pipe2(a0, 0, true);                                                    // pipe
     case 45: return sys_brk(a0);
@@ -2317,32 +3224,36 @@ int64_t LinuxAbi::syscall_ppc64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t 
     case 50: return static_cast<int64_t>(getegid());
     case 54: return sys_ioctl(static_cast<int>(a0), static_cast<uint32_t>(a1), a2);
     case 55: return sys_fcntl(static_cast<int>(a0), static_cast<int>(a1), a2);
+    case 60: return sys_umask(static_cast<uint32_t>(a0));                                      // umask
     case 63: return sys_dup2(static_cast<int>(a0), static_cast<int>(a1), false, false);        // dup2
     case 78: return syscall_generic(169, a0, a1, 0, 0, 0, 0);                                  // gettimeofday
-    case 85: return sys_readlinkat(-100, a0, a1, static_cast<size_t>(a2));
+    case 83: return sys_symlinkat(a0, AT_FDCWD, a1);                                           // symlink
+    case 85: return sys_readlinkat(AT_FDCWD, a0, a1, static_cast<size_t>(a2));
     case 90: return sys_mmap(a0, a1, static_cast<int>(a2), static_cast<int>(a3), static_cast<int>(static_cast<int32_t>(a4)), a5);
     case 91: return sys_munmap(a0, a1);
     case 93: return syscall_generic(46, a0, a1, 0, 0, 0, 0);                                   // ftruncate
+    case 94: return syscall_generic(52, a0, a1, 0, 0, 0, 0);                                   // fchmod
+    case 99: return sys_statfs(a0, a1, 0);                                                     // statfs
+    case 100: return sys_fstatfs(static_cast<int>(a0), a1, 0);                                 // fstatfs
     case 106: case 107: case 108: { // stat / lstat / fstat (144-byte LinuxStatX64 matches PPC64 struct stat)
         uint8_t* const dst = guest_slice(a1, sizeof(LinuxStatX64));
         if (!dst) return -EFAULT;
         struct stat st{};
-        int rc = -1;
+        int64_t rc = -1;
         if (nr == 108) {
             const int hfd = to_host_fd(static_cast<int>(a0));
             if (hfd < 0) return -EBADF;
-            rc = fstat(hfd, &st);
+            rc = ret_errno(fstat(hfd, &st));
         } else {
-            std::string rp;
-            if (!resolve_guest_path(a0, rp)) return -EFAULT;
-            rc = nr == 107 ? lstat(rp.c_str(), &st) : stat(rp.c_str(), &st);
+            rc = stat_at(AT_FDCWD, a0, nr == 107 ? 0x100u : 0u, &st);
         }
-        if (rc < 0) return ret_errno(rc);
+        if (rc < 0) return rc;
         LinuxStatX64 ls{};
         fill_stat_x64(ls, st);
         memcpy(dst, &ls, sizeof(ls));
         return 0;
     }
+    case 116: return sys_sysinfo(a0, true);                                                    // sysinfo
     case 122: return sys_uname(a0, platform_for(_arch));
     case 125: return sys_mprotect(a0, a1, static_cast<int>(a2));
     case 145: return sys_readv_writev(false, static_cast<int>(a0), a1, static_cast<int>(a2));
@@ -2363,32 +3274,24 @@ int64_t LinuxAbi::syscall_ppc64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t 
     case 286: return syscall_generic(56, a0, a1, a2, a3, 0, 0);                                // openat
     case 287: return syscall_generic(34, a0, a1, a2, 0, 0, 0);                                 // mkdirat
     case 291: { // newfstatat (144-byte PPC64 struct stat)
-        const int32_t gdfd = static_cast<int32_t>(a0);
         uint8_t* const dst = guest_slice(a2, sizeof(LinuxStatX64));
         if (!dst) return -EFAULT;
-        std::string raw;
-        if (a1 && !copy_guest_cstr(a1, raw)) return -EFAULT;
         struct stat st{};
-        int rc = -1;
-        if ((a3 & 0x1000u) && raw.empty()) {
-            const int hfd = to_host_fd(gdfd);
-            if (hfd < 0) return -EBADF;
-            rc = fstat(hfd, &st);
-        } else if (gdfd == -100) {
-            std::string rp;
-            if (!resolve_path(raw.c_str(), rp)) return -ENOENT;
-            rc = (a3 & 0x100u) ? lstat(rp.c_str(), &st) : stat(rp.c_str(), &st);
-        } else return -ENOSYS;
-        if (rc < 0) return ret_errno(rc);
+        const int64_t rc = stat_at(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a3), &st);
+        if (rc < 0) return rc;
         LinuxStatX64 ls{};
         fill_stat_x64(ls, st);
         memcpy(dst, &ls, sizeof(ls));
         return 0;
     }
-    case 292: return syscall_generic(35, a0, a1, a2, 0, 0, 0);                                 // unlinkat
-    case 293: return syscall_generic(276, a0, a1, a2, a3, 0, 0);                               // renameat
+    case 292: return sys_unlinkat(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2));    // unlinkat
+    case 293: return sys_renameat2(static_cast<int32_t>(a0), a1, static_cast<int32_t>(a2), a3, 0); // renameat
+    case 294: return sys_linkat(static_cast<int32_t>(a0), a1, static_cast<int32_t>(a2), a3, static_cast<uint32_t>(a4)); // linkat
+    case 295: return sys_symlinkat(a0, static_cast<int32_t>(a1), a2);                          // symlinkat
     case 296: return sys_readlinkat(static_cast<int32_t>(a0), a1, a2, static_cast<size_t>(a3));
-    case 297: case 439: return syscall_generic(48, a0, a1, a2, 0, 0, 0);                       // faccessat / faccessat2
+    case 297: return sys_fchmodat(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2), static_cast<uint32_t>(a3)); // fchmodat
+    case 298: case 439: return sys_faccessat(static_cast<int32_t>(a0), a1, static_cast<int>(a2), nr == 439 ? static_cast<uint32_t>(a3) : 0u); // faccessat / faccessat2
+    case 304: return sys_utimensat(static_cast<int32_t>(a0), a1, a2, static_cast<uint32_t>(a3), true); // utimensat
     case 316: return syscall_generic(24, a0, a1, a2, 0, 0, 0);                                 // dup3
     case 317: return syscall_generic(59, a0, a1, 0, 0, 0, 0);                                  // pipe2
     case 325: return syscall_generic(261, a0, a1, a2, a3, 0, 0);                               // prlimit64
@@ -2399,6 +3302,8 @@ int64_t LinuxAbi::syscall_ppc64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t 
     case 330: return sys_accept4(static_cast<int>(a0), a1, a2, 0);
     case 331: return sys_sockname(false, static_cast<int>(a0), a1, a2);
     case 332: return sys_sockname(true, static_cast<int>(a0), a1, a2);
+    case 333: return sys_socketpair(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2), a3);
+    case 357: return sys_renameat2(static_cast<int32_t>(a0), a1, static_cast<int32_t>(a2), a3, static_cast<uint32_t>(a4)); // renameat2
     case 335: return sys_sendto(static_cast<int>(a0), a1, static_cast<size_t>(a2), static_cast<int>(a3), a4, static_cast<uint32_t>(a5));
     case 337: return sys_recvfrom(static_cast<int>(a0), a1, static_cast<size_t>(a2), static_cast<int>(a3), a4, a5);
     case 338: return sys_shutdown(static_cast<int>(a0), static_cast<int>(a1));

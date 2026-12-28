@@ -185,7 +185,7 @@ private:
     bool _uses_mem = true, _uses_flags = true, _writes_flags = true, _uses_x87 = false, _has_loop = false, _pure_leaf = false, _fast_tier = false;
     HoistedBase _hoisted[kMaxHoisted]{};
     uint32_t _num_hoisted = 0;
-    Block *_retry_bb = nullptr, *_chain_bb = nullptr;
+    Block *_retry_bb = nullptr, *_chain_bb = nullptr, *_reentry_bb = nullptr;
     std::vector<uint8_t> _live_flags{}, _block_in_live{};
     Env _env{};
     std::vector<Block*> _blocks{};

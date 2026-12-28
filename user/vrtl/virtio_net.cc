@@ -151,7 +151,6 @@ bool VirtioNet::transmit(Lane& lane, Chain& chain, TxBatch& local_tx, TxBatch& s
     const bool single_lane = _lane_count == 1;
     TxBatch& dst = single_lane ? local_tx : scratch;
     dst.clear();
-    if (dst.data.capacity() > 512u * 1024u) dst.data.shrink_to_fit();
     bool more = false;
     {
         Virtqueue& q = queue(i);
@@ -162,10 +161,15 @@ bool VirtioNet::transmit(Lane& lane, Chain& chain, TxBatch& local_tx, TxBatch& s
             if (chain.readable() > hdr) {
                 const size_t bytes = chain.readable() - hdr;
                 if (bytes <= kMaxTxFrame) {
-                    const size_t base = dst.data.size();
-                    dst.data.resize(base + bytes);
+                    const size_t base = dst.data.size(), need = base + bytes;
+                    if (need > dst.data.capacity()) {
+                        const size_t doubled = dst.data.capacity() ? dst.data.capacity() * 2u : 65536u;
+                        const size_t cap = doubled > kMaxBatchBytes ? kMaxBatchBytes : doubled;
+                        dst.data.reserve(need > cap ? need : cap);
+                    }
+                    dst.data.resize(need);
                     chain.read(hdr, dst.data.data() + base, bytes);
-                    dst.ends.push_back(static_cast<uint32_t>(base + bytes));
+                    dst.ends.push_back(static_cast<uint32_t>(need));
                 }
             }
             q.put(_vm, chain.head(), 0);
@@ -223,9 +227,13 @@ void VirtioNet::Lane::flush_rx(bool include_current) {
         const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(mask));
         mask &= mask - 1u;
         const uint32_t qi = bit * 2u;
-        Guard qg(card->queue(qi).mutex);
-        if (sent & (1u << bit)) card->interrupt(qi);
-        card->queue(qi).ask(card->_vm, true);
+        Virtqueue& q = card->queue(qi);
+        Guard qg(q.mutex);
+        if (sent & (1u << bit)) {
+            q.publish(card->_vm);
+            card->interrupt(qi);
+        }
+        q.ask(card->_vm, true);
     }
 }
 
@@ -234,8 +242,10 @@ void VirtioNet::Lane::work() {
     TxBatch local_tx, scratch, remote_tx;
     std::vector<PendingAccept> accepts;
     usr::Vec<pollfd> fds;
-    bool wake_in = false;
+    bool wake_in = false, first_iter = true;
     for (;;) {
+        const bool was_woken = wake_in || first_iter;
+        first_iter = false;
         waker.clear(wake_in);
         wake_in = false;
         fds.clear();
@@ -276,8 +286,10 @@ void VirtioNet::Lane::work() {
                     else net->input(remote_tx.data.data() + pos, end - pos);
                     pos = end;
                 }
-                net->flush();
-                flush_rx(true);
+                if (has_tx || !accepts.empty() || was_woken) {
+                    net->flush();
+                    flush_rx(true);
+                }
             } else {
                 for (const PendingAccept& a : accepts) close(a.fd);
             }
@@ -294,9 +306,25 @@ void VirtioNet::Lane::work() {
         const pollfd* ready = fds.data() + 1 + listeners;
         const pollfd* const end = fds.data() + fds.size();
         if (card->running() && seen == resets) {
-            if (nat) nat->service(ready, end, now_ns());
-            else if (r > 0 && ready < end) net->service(ready, now_ns());
-            flush_rx(false);
+            bool sock_ready = false;
+            if (r > 0) {
+                for (const pollfd* p = ready; p < end; ++p) {
+                    if (p->revents) {
+                        sock_ready = true;
+                        break;
+                    }
+                }
+            }
+            if (nat) {
+                const uint64_t svc_now = (sock_ready || due != kNever) ? now_ns() : 0;
+                if (sock_ready || (due != kNever && svc_now >= due)) {
+                    nat->service(ready, end, svc_now);
+                    flush_rx(false);
+                }
+            } else if (sock_ready) {
+                net->service(ready, now_ns());
+                flush_rx(false);
+            }
         }
     }
 }
@@ -332,7 +360,7 @@ bool VirtioNet::Lane::send(const Frame& f) {
         at = head;
         if (!q.pop(vm, first)) return false;
         if (first.writable() <= head) {
-            q.push(vm, first, 0);
+            q.put(vm, first.head(), 0);
             sent_queues |= 1u << (qi / 2u);
             return false;
         }
@@ -371,7 +399,6 @@ bool VirtioNet::Lane::send(const Frame& f) {
     first.put(0, h);
     if (head > sizeof(h)) first.put(sizeof(h), card->accepted(kVirtioNetFMergeable) ? static_cast<uint16_t>(used.size()) : uint16_t{0});
     for (const VirtqUsedElem& u : used) q.put(vm, static_cast<uint16_t>(u.id), u.len);
-    q.publish(vm);
     sent_queues |= 1u << (qi / 2u);
     return true;
 }

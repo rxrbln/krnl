@@ -11,6 +11,7 @@
 #include "comp/diag.h"
 #include "libc/string.h"
 #include "libc/sys/mman.h"
+#include "libc/unistd.h"
 
 #include <memory>
 #include <stddef.h>
@@ -204,8 +205,7 @@ void Lowering::leave(Value rip, uint32_t chain_cost, bool is_ret) {
     _b.bb = check;
     const uint64_t const_rip = rip->op == ::Op::Const ? (_mode64 ? static_cast<uint64_t>(rip->imm) : static_cast<uint32_t>(rip->imm)) : 0ull;
     if (rip->op == ::Op::Const && const_rip == _region.rip) {
-        _b.call(_b.f->index, {_state}, false);
-        _b.ret();
+        _b.br(_reentry_bb);
     } else {
         Value link_addr = nullptr;
         Value ras_slot = nullptr;
@@ -1089,40 +1089,28 @@ void Lowering::run() {
     _state->imm = 0;
     if (!_fast_tier) {
         const uint32_t gb = gpr_bytes(), fb = flag_bytes();
-        for (uint32_t i = 0; i < gpr_count(); ++i) {
-            if (!(_used_gprs >> i & 1u)) continue;
-            _gpr_slot[i] = _b.slot(gb, gb);
-            const Value init = kept(gb, kRegs + kGprOffset[i]);
-            _b.store(gb, _gpr_slot[i], init);
-            _env.gpr[i] = init;
-        }
-        for (uint32_t i = 0; i < kGprs; ++i) {
-            if (!(_xmm_slots_mask >> i & 1u)) continue;
-            _xmm_slot[i] = _b.slot(8, 8);
-            _b.fstore(8, _xmm_slot[i], _b.fload(8, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u))));
-        }
+        for (uint32_t i = 0; i < gpr_count(); ++i)
+            if (_used_gprs >> i & 1u) _gpr_slot[i] = _b.slot(gb, gb);
+        for (uint32_t i = 0; i < kGprs; ++i)
+            if (_xmm_slots_mask >> i & 1u) _xmm_slot[i] = _b.slot(8, 8);
         _budget_slot = _b.slot(4, 4);
-        _b.store(4, _budget_slot, kept(4, offsetof(JitState, budget)));
         if (_uses_flags || _writes_flags) {
             _flag_slot[0] = _b.slot(4, 4);
-            _b.store(4, _flag_slot[0], kept(4, offsetof(JitState, flags)));
             _flag_slot[1] = _b.slot(fb, fb);
-            _b.store(fb, _flag_slot[1], kept(fb, offsetof(JitState, a)));
             _flag_slot[2] = _b.slot(fb, fb);
-            _b.store(fb, _flag_slot[2], kept(fb, offsetof(JitState, b)));
             _flag_slot[3] = _b.slot(fb, fb);
-            _b.store(fb, _flag_slot[3], kept(fb, offsetof(JitState, c)));
         }
     }
     if (_uses_mem || _fast_tier) keep(sizeof(uintptr_t), offsetof(JitState, region), _b.word(reinterpret_cast<intptr_t>(&_region)));
     if (_uses_x87) {
-        const size_t sw_off = offsetof(JitState, x87) + offsetof(X87, sw);
         _x87_top_slot = _b.slot(4, 4);
-        _b.store(4, _x87_top_slot, _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, sw_off), _b.c(11)), _b.c(7)));
         _x87_tmp_slot = _b.slot(8, 8);
     }
     if (_uses_mem) {
-        if (_shape.direct & 16u) _arena_size = kept(sizeof(uintptr_t), offsetof(JitState, arena_size));
+        if (_shape.direct & 16u) {
+            _arena_size = kept(sizeof(uintptr_t), offsetof(JitState, arena_size));
+            _page_map = kept(sizeof(uintptr_t), offsetof(JitState, page_map));
+        }
         if (_mode64) {
             if (_shape.direct & 32u) _direct_ram = kept(sizeof(uintptr_t), offsetof(JitState, direct_ram));
             if (!(_shape.direct & 16u)) _lines_base = kept(sizeof(uintptr_t), offsetof(JitState, lines64));
@@ -1150,6 +1138,35 @@ void Lowering::run() {
             }
             if (!(_shape.direct & 17u)) _lines_base = kept(sizeof(uintptr_t), offsetof(JitState, lines));
         }
+    }
+    if (!_fast_tier) {
+        _reentry_bb = _b.block();
+        _b.br(_reentry_bb);
+        _b.bb = _reentry_bb;
+        const uint32_t gb = gpr_bytes(), fb = flag_bytes();
+        for (uint32_t i = 0; i < gpr_count(); ++i) {
+            if (!(_used_gprs >> i & 1u)) continue;
+            const Value init = kept(gb, kRegs + kGprOffset[i]);
+            _b.store(gb, _gpr_slot[i], init);
+            _env.gpr[i] = init;
+        }
+        for (uint32_t i = 0; i < kGprs; ++i) {
+            if (!(_xmm_slots_mask >> i & 1u)) continue;
+            _b.fstore(8, _xmm_slot[i], _b.fload(8, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u))));
+        }
+        _b.store(4, _budget_slot, kept(4, offsetof(JitState, budget)));
+        if (_uses_flags || _writes_flags) {
+            _b.store(4, _flag_slot[0], kept(4, offsetof(JitState, flags)));
+            _b.store(fb, _flag_slot[1], kept(fb, offsetof(JitState, a)));
+            _b.store(fb, _flag_slot[2], kept(fb, offsetof(JitState, b)));
+            _b.store(fb, _flag_slot[3], kept(fb, offsetof(JitState, c)));
+        }
+    }
+    if (_uses_x87) {
+        const size_t sw_off = offsetof(JitState, x87) + offsetof(X87, sw);
+        _b.store(4, _x87_top_slot, _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, sw_off), _b.c(11)), _b.c(7)));
+    }
+    if (_uses_mem) {
         for (uint32_t h = 0; h < _num_hoisted; ++h) {
             HoistedBase& hb = _hoisted[h];
             const Value base_v = _env.gpr[hb.base_reg];
@@ -1212,58 +1229,97 @@ void Region::drop() {
 }
 
 CodeArena::~CodeArena() {
-    for (const Chunk& c : chunks)
-        if (c.base) munmap(c.base, c.size);
+    for (const Chunk& c : chunks) {
+        if (c.rx && c.rx != c.rw) munmap(c.rx, c.size);
+        if (c.rw) munmap(c.rw, c.size);
+    }
 }
 
 void CodeArena::reset() {
-    for (Chunk& c : chunks) {
-        if (c.base) munmap(c.base, c.size);
+    for (const Chunk& c : chunks) {
+        if (c.rx && c.rx != c.rw) munmap(c.rx, c.size);
+        if (c.rw) munmap(c.rw, c.size);
     }
     chunks.clear();
     total_bytes = 0;
 }
 
-uint8_t* CodeArena::alloc(size_t bytes, size_t align, Chunk*& out_chunk) {
+uint8_t* CodeArena::alloc(size_t bytes, size_t align, Chunk*& out_chunk, uint8_t*& out_rx) {
     out_chunk = nullptr;
+    out_rx = nullptr;
     if (unavailable || !bytes) return nullptr;
     // Allocate only from the active tail chunk so sealed older chunks are never re-toggled RW->RX.
     if (!chunks.empty()) {
         Chunk& c = chunks.back();
         const size_t at = (c.used + align - 1u) & ~(align - 1u);
         if (at <= c.size && bytes <= c.size - at) {
-            if (c.executable) {
-                if (mprotect(c.base, c.size, PROT_READ | PROT_WRITE) != 0) {
-                    unavailable = true;
-                    return nullptr;
+            if (c.rx == c.rw) {
+                const size_t lo = at & ~size_t{4095u};
+                const size_t hi = (at + bytes + 4095u) & ~size_t{4095u};
+                if (lo < c.sealed_end) {
+                    const size_t unseal_hi = hi < c.sealed_end ? hi : c.sealed_end;
+                    if (mprotect(c.rw + lo, unseal_hi - lo, PROT_READ | PROT_WRITE) != 0) {
+                        unavailable = true;
+                        return nullptr;
+                    }
                 }
-                c.executable = false;
+                c.dirty_lo = c.dirty_hi ? (lo < c.dirty_lo ? lo : c.dirty_lo) : lo;
+                c.dirty_hi = c.dirty_hi ? (hi > c.dirty_hi ? hi : c.dirty_hi) : hi;
             }
             c.used = at + bytes;
             out_chunk = &c;
-            return c.base + at;
+            out_rx = c.rx + at;
+            return c.rw + at;
         }
     }
     const size_t sz = bytes > kChunk ? ((bytes + 4095u) & ~size_t{4095u}) : kChunk;
     if (sz > kMaxBytes || total_bytes > kMaxBytes - sz) return nullptr;
+#if defined(__linux__) && defined(MFD_CLOEXEC)
+    // Dual RW + RX alias mapping via memfd eliminates per-region mprotect() while preserving W^X.
+    const int fd = memfd_create("vrtl_jit", MFD_CLOEXEC);
+    if (fd >= 0) {
+        if (ftruncate(fd, static_cast<off_t>(sz)) == 0) {
+            void* const rw = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            void* const rx = rw != MAP_FAILED ? mmap(nullptr, sz, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0) : MAP_FAILED;
+            close(fd);
+            if (rw != MAP_FAILED && rx != MAP_FAILED) {
+                total_bytes += sz;
+                chunks.push_back({static_cast<uint8_t*>(rw), static_cast<uint8_t*>(rx), sz, bytes, 0, 0, 0});
+                out_chunk = &chunks.back();
+                out_rx = static_cast<uint8_t*>(rx);
+                return static_cast<uint8_t*>(rw);
+            }
+            if (rw != MAP_FAILED) munmap(rw, sz);
+            if (rx != MAP_FAILED) munmap(rx, sz);
+        } else {
+            close(fd);
+        }
+    }
+#endif
+    // Single-mapped W^X fallback (used on krnl, where SHM enforces one mapping per address space).
     void* const p = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) {
         unavailable = true;
         return nullptr;
     }
     total_bytes += sz;
-    chunks.push_back({static_cast<uint8_t*>(p), sz, bytes, false});
+    const size_t hi = (bytes + 4095u) & ~size_t{4095u};
+    chunks.push_back({static_cast<uint8_t*>(p), static_cast<uint8_t*>(p), sz, bytes, 0, 0, hi});
     out_chunk = &chunks.back();
+    out_rx = static_cast<uint8_t*>(p);
     return static_cast<uint8_t*>(p);
 }
 
 bool CodeArena::seal(Chunk& chunk) {
-    if (chunk.executable) return true;
-    if (mprotect(chunk.base, chunk.size, PROT_READ | PROT_EXEC) != 0) {
-        unavailable = true;
-        return false;
+    if (chunk.rx != chunk.rw) return true;
+    if (chunk.dirty_hi > chunk.dirty_lo) {
+        if (mprotect(chunk.rw + chunk.dirty_lo, chunk.dirty_hi - chunk.dirty_lo, PROT_READ | PROT_EXEC) != 0) {
+            unavailable = true;
+            return false;
+        }
+        if (chunk.dirty_hi > chunk.sealed_end) chunk.sealed_end = chunk.dirty_hi;
+        chunk.dirty_lo = chunk.dirty_hi = 0;
     }
-    chunk.executable = true;
     return true;
 }
 
@@ -1357,10 +1413,11 @@ static bool load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<JitSy
     const u64 got_off = alignUp(relro_off + o.relro.n, got_ent);
     const u64 total = got_off + static_cast<u64>(got_ent) * ext_fns.n;
     CodeArena::Chunk* chunk = nullptr;
-    uint8_t* const mem = arena.alloc(static_cast<size_t>(total), 16, chunk);
-    if (!mem || !chunk) return false;
+    uint8_t* rx_mem = nullptr;
+    uint8_t* const rw_mem = arena.alloc(static_cast<size_t>(total), 16, chunk, rx_mem);
+    if (!rw_mem || !rx_mem || !chunk) return false;
     Layout L{};
-    L.textVA = reinterpret_cast<uintptr_t>(mem);
+    L.textVA = reinterpret_cast<uintptr_t>(rx_mem);
     L.roVA = L.textVA + ro_off;
     L.relroVA = L.textVA + relro_off;
     L.dataVA = L.bssVA = L.loadVA = L.roVA;
@@ -1375,19 +1432,20 @@ static bool load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<JitSy
             }
             memcpy(o.text.p + plt_base + static_cast<u64>(k) * plt_ent, stub.p, stub.n);
             const uintptr_t a = reinterpret_cast<uintptr_t>(ext_addrs[k]);
-            memcpy(mem + got_off + static_cast<u64>(k) * got_ent, &a, got_ent);
+            memcpy(rw_mem + got_off + static_cast<u64>(k) * got_ent, &a, got_ent);
         }
     }
-    if (o.text.n) memcpy(mem, o.text.p, o.text.n);
-    if (o.rodata.n) memcpy(mem + ro_off, o.rodata.p, o.rodata.n);
-    if (o.relro.n) memcpy(mem + relro_off, o.relro.p, o.relro.n);
+    if (o.text.n) memcpy(rw_mem, o.text.p, o.text.n);
+    if (o.rodata.n) memcpy(rw_mem + ro_off, o.rodata.p, o.rodata.n);
+    if (o.relro.n) memcpy(rw_mem + relro_off, o.relro.p, o.relro.n);
     if (o.text.n) {
 #if defined(__ia64__)
         for (u64 k = 0; k < o.text.n; k += 32)
-            __asm__ volatile("fc.i %0" ::"r"(mem + k) : "memory");
+            __asm__ volatile("fc.i %0" ::"r"(rx_mem + k) : "memory");
         __asm__ volatile(";;\n\tsync.i\n\t;;\n\tsrlz.i\n\t;;" ::: "memory");
 #else
-        __builtin___clear_cache(reinterpret_cast<char*>(mem), reinterpret_cast<char*>(mem + o.text.n));
+        if (rw_mem != rx_mem) __builtin___clear_cache(reinterpret_cast<char*>(rw_mem), reinterpret_cast<char*>(rw_mem + o.text.n));
+        __builtin___clear_cache(reinterpret_cast<char*>(rx_mem), reinterpret_cast<char*>(rx_mem + o.text.n));
 #endif
     }
     if (!arena.seal(*chunk)) return false;

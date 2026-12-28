@@ -37,6 +37,7 @@ public:
     const Jit& jit() const { return _jit; }
     Jit& jit() { return _jit; }
     JitState& state() { return _state; }
+    void flush_tlb(bool keep_global = false);
     bool if_flag() const { return (_g.rflags & 0x200ull) != 0; }
     uint64_t take_executed() {
         const uint64_t e = _executed;
@@ -89,7 +90,6 @@ private:
     uint64_t load(uint64_t va, uint32_t bytes);
     void store(uint64_t va, uint32_t bytes, uint64_t v);
     void flush();
-    void flush_tlb(bool keep_global = false);
     void update_cpl();
     void fill(uint64_t va); // the line of translated code
     size_t code(uint64_t va, const uint8_t*& p, uint8_t (&joined)[kMaxInsn]); // bytes of code at p, or 0

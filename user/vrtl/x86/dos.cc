@@ -202,10 +202,14 @@ void Dos::dos(uint32_t vector) {
     case 0x24: return set_low(_g->rax, 3); // fail
     case 0x27: return end(0, 3, static_cast<uint32_t>((_g->rdx & 0xFFFFu) + 15u) / 16u);
     case 0x29: return put_char(al());
-    case 0x2F:
-        if ((_g->rax & 0xFFFFu) == 0x1687 && _dpmi.installed()) _dpmi.describe(*_g);
+    case 0x2F: {
+        const uint16_t ax = static_cast<uint16_t>(_g->rax);
+        if (ax == 0x1680) return set_low(_g->rax, 0);    // release VM time-slice
+        if (ax == 0x1A00) return set_low(_g->rax, 0xFF); // ANSI.SYS installed
+        if (ax == 0x1687 && _dpmi.installed()) _dpmi.describe(*_g);
         else if (!mscdex()) (void)_xms.multiplex(*_g);
         return;
+    }
     default: return;
     }
 }
@@ -363,11 +367,17 @@ void Dos::int21() {
     case 0x41:
     case 0x43:
     case 0x56: {
-        std::string name = text(ds_dx), path, to;
+        struct FdGuard {
+            int fd = -1;
+            ~FdGuard() {
+                if (fd >= 0) close(fd);
+            }
+        };
+        const std::string name = text(ds_dx);
+        std::string canon;
         uint8_t drv = _cur_drive;
+        if (!canonical(name, canon, &drv)) return fail(kNoPath);
         if (ah() == 0x3B) {
-            std::string canon;
-            if (!canonical(name, canon, &drv)) return fail(kNoPath);
             if (_drives[drv].iso_fd >= 0) {
                 uint32_t lba = 0, sz = 0;
                 bool is_dir = false;
@@ -375,28 +385,87 @@ void Dos::int21() {
                 _drives[drv].cwd = canon;
                 return set_flag(kEflagsCf, false);
             }
-            if (const uint16_t error = host_path(name, path, false, &drv)) return fail(error == kNoFile ? kNoPath : error);
-            struct stat st{};
-            if (lstat(path.c_str(), &st) != 0) return fail(kNoPath);
-            if (S_ISLNK(st.st_mode)) return fail(kDenied);
-            if (!S_ISDIR(st.st_mode)) return fail(kNoPath);
+            int dir_fd = -1;
+            if (const uint16_t error = resolve_dir_fd(drv, canon, dir_fd)) return fail(error == kNoFile ? kNoPath : error);
+            close(dir_fd);
             _drives[drv].cwd = canon;
             return set_flag(kEflagsCf, false);
         }
+        if (ah() == 0x43 && _drives[drv].iso_fd >= 0) {
+            uint32_t lba = 0, sz = 0;
+            bool is_dir = false;
+            if (!iso_lookup(drv, canon, lba, sz, is_dir)) return fail(kNoFile);
+            if (al() != 0) return fail(kDenied);
+            const uint16_t attr = is_dir ? 0x11u : 0x21u;
+            return set16(_g->rcx, attr), result(attr);
+        }
+        if (_drives[drv].read_only && (ah() != 0x43 || al() != 0)) return fail(kDenied);
+        if (_drives[drv].iso_fd >= 0) return fail(kDenied);
+#if defined(__linux__)
+        if (ah() == 0x43 && canon == "\\") {
+            struct stat st{};
+            if (fstat(_drives[drv].dir_fd, &st) != 0) return fail(dos_error());
+            const uint16_t attributes = static_cast<uint16_t>(0x10u | ((st.st_mode & 0200u) && !_drives[drv].read_only ? 0u : 1u));
+            if (al() == 0) return set16(_g->rcx, attributes), result(attributes);
+            return fail(al() != 1 ? kBadFunction : kDenied);
+        }
+        if (canon == "\\") return fail(kDenied);
+        FdGuard parent;
+        std::string leaf;
+        if (const uint16_t error = resolve_parent_fd(drv, canon, parent.fd, leaf, ah() == 0x39)) return fail(error);
         if (ah() == 0x43) {
-            std::string canon;
-            if (!canonical(name, canon, &drv)) return fail(kNoPath);
-            if (_drives[drv].iso_fd >= 0) {
-                uint32_t lba = 0, sz = 0;
-                bool is_dir = false;
-                if (!iso_lookup(drv, canon, lba, sz, is_dir)) return fail(kNoFile);
-                if (al() != 0) return fail(kDenied);
-                const uint16_t attr = is_dir ? 0x11u : 0x21u;
-                return set16(_g->rcx, attr), result(attr);
+            struct stat st{};
+            if (fstatat(parent.fd, leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) return fail(dos_error());
+            if (S_ISLNK(st.st_mode)) return fail(kDenied);
+            const uint16_t attributes = static_cast<uint16_t>((S_ISDIR(st.st_mode) ? 0x10u : 0x20u) | ((st.st_mode & 0200u) && !_drives[drv].read_only ? 0u : 1u));
+            if (al() == 0) return set16(_g->rcx, attributes), result(attributes);
+            if (al() != 1) return fail(kBadFunction);
+            const mode_t mode = cx & 1u ? st.st_mode & ~0222u : st.st_mode | 0200u;
+            if (mode == st.st_mode) return answer(kOk);
+            const int fd = openat(parent.fd, leaf.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (S_ISDIR(st.st_mode) ? O_DIRECTORY : O_NONBLOCK));
+            if (fd >= 0) {
+                const int rc = fchmod(fd, mode & 07777u);
+                const int saved = errno;
+                close(fd);
+                errno = saved;
+                return answer(rc == 0 ? kOk : dos_error());
             }
+            if (errno == EACCES) {
+                struct stat st2{};
+                if (fstatat(parent.fd, leaf.c_str(), &st2, AT_SYMLINK_NOFOLLOW) != 0 || S_ISLNK(st2.st_mode)) return fail(kDenied);
+                return answer(fchmodat(parent.fd, leaf.c_str(), mode & 07777u, 0) == 0 ? kOk : dos_error());
+            }
+            return fail(dos_error());
+        }
+        if (ah() == 0x56) {
+            struct stat st{};
+            if (fstatat(parent.fd, leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) return fail(dos_error());
+            if (S_ISLNK(st.st_mode)) return fail(kDenied);
+            std::string to_canon;
+            uint8_t to_drv = _cur_drive;
+            if (!canonical(text(linear(_g->es.selector, _g->rdi)), to_canon, &to_drv)) return fail(kNoPath);
+            if (to_drv != drv || _drives[to_drv].read_only || to_canon == "\\") return fail(kDenied);
+            FdGuard to_parent;
+            std::string to_leaf;
+            if (const uint16_t error = resolve_parent_fd(to_drv, to_canon, to_parent.fd, to_leaf, true)) return fail(error);
+            if (fstatat(to_parent.fd, to_leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) return fail(kDenied);
+            return answer(renameat(parent.fd, leaf.c_str(), to_parent.fd, to_leaf.c_str()) == 0 ? kOk : dos_error());
+        }
+        struct stat st{};
+        const bool exists = fstatat(parent.fd, leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0;
+        if (exists && S_ISLNK(st.st_mode)) return fail(kDenied);
+        const bool is_dir = exists && S_ISDIR(st.st_mode);
+        if (ah() == 0x41 && is_dir) return fail(kDenied);
+        if (ah() == 0x3A && !is_dir) return fail(kNoPath);
+        return answer((ah() == 0x39 ? mkdirat(parent.fd, leaf.c_str(), 0777) : unlinkat(parent.fd, leaf.c_str(), ah() == 0x3A ? AT_REMOVEDIR : 0)) == 0 ? kOk : dos_error());
+#else
+        std::string path, to;
+        if (canon != "\\") {
+            FdGuard parent;
+            std::string leaf;
+            if (const uint16_t error = resolve_parent_fd(drv, canon, parent.fd, leaf, ah() == 0x39)) return fail(error);
         }
         if (const uint16_t error = host_path(name, path, ah() == 0x39, &drv)) return fail(error);
-        if (_drives[drv].read_only && (ah() != 0x43 || al() != 0)) return fail(kDenied);
         if (ah() == 0x43) {
             struct stat st{};
             if (lstat(path.c_str(), &st) != 0) return fail(dos_error());
@@ -424,10 +493,16 @@ void Dos::int21() {
             struct stat st{};
             if (lstat(path.c_str(), &st) != 0) return fail(dos_error());
             if (S_ISLNK(st.st_mode)) return fail(kDenied);
+            std::string to_canon;
             uint8_t to_drv = _cur_drive;
-            if (const uint16_t error = host_path(text(linear(_g->es.selector, _g->rdi)), to, true, &to_drv)) return fail(error);
-            if (to_drv != drv || _drives[to_drv].read_only || to == _drives[to_drv].root) return fail(kDenied);
-            if (lstat(to.c_str(), &st) == 0) return fail(kDenied);
+            const std::string to_name = text(linear(_g->es.selector, _g->rdi));
+            if (!canonical(to_name, to_canon, &to_drv)) return fail(kNoPath);
+            if (to_drv != drv || _drives[to_drv].read_only || to_canon == "\\") return fail(kDenied);
+            FdGuard to_parent;
+            std::string to_leaf;
+            if (const uint16_t error = resolve_parent_fd(to_drv, to_canon, to_parent.fd, to_leaf, true)) return fail(error);
+            if (const uint16_t error = host_path(to_name, to, true, &to_drv)) return fail(error);
+            if (to == _drives[to_drv].root || lstat(to.c_str(), &st) == 0) return fail(kDenied);
             return answer(rename(path.c_str(), to.c_str()) == 0 ? kOk : dos_error());
         }
         struct stat st{};
@@ -437,6 +512,7 @@ void Dos::int21() {
         if (ah() == 0x41 && is_dir) return fail(kDenied);
         if (ah() == 0x3A && !is_dir) return fail(kNoPath);
         return answer((ah() == 0x39 ? mkdir(path.c_str(), 0777) : ah() == 0x3A ? rmdir(path.c_str()) : unlink(path.c_str())) == 0 ? kOk : dos_error());
+#endif
     }
     case 0x3C:
     case 0x5B: {

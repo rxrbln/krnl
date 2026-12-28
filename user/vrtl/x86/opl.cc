@@ -68,7 +68,7 @@ void Opl::timer_control(uint8_t v, uint64_t now) {
 
 void Opl::io(uint32_t port, bool in, uint8_t& v, uint64_t now) {
     if (in) {
-        v = port == 0 ? status(now) : 0;
+        v = port == 0 ? status(now ? now : now_ns()) : 0;
         return;
     }
     if (!(port & 1u)) {
@@ -76,7 +76,7 @@ void Opl::io(uint32_t port, bool in, uint8_t& v, uint64_t now) {
         return;
     }
     if (!_bank && _reg >= kOplTimer1 && _reg <= kOplTimerControl) {
-        if (_reg == kOplTimerControl) timer_control(v, now);
+        if (_reg == kOplTimerControl) timer_control(v, now ? now : now_ns());
         else _timers[_reg - kOplTimer1].value = v;
         return;
     }
@@ -85,6 +85,7 @@ void Opl::io(uint32_t port, bool in, uint8_t& v, uint64_t now) {
         if (_ops->opl3_write) _ops->opl3_write(_synth, _bank, _reg, v);
         return;
     }
+    if (!now) now = now_ns();
     if (_new_level) send({abi::kOplLevel, _level[0], _level[1], 0, 0}, now), _new_level = false;
     send({_bank, _reg, v, 0, 0}, now);
 }

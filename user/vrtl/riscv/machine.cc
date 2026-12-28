@@ -158,11 +158,15 @@ uint64_t Machine::device(uint64_t gpa, bool write, uint32_t bytes, uint64_t v) {
     if (gpa - kRtc < kRtcBytes) {
         if (write) return 0;
         const uint32_t off = static_cast<uint32_t>(gpa - kRtc);
-        timespec ts{};
-        clock_gettime(CLOCK_REALTIME, &ts);
-        const uint64_t ns = static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ull + static_cast<uint64_t>(ts.tv_nsec);
-        if (off == 0x00u) return static_cast<uint32_t>(ns);
-        if (off == 0x04u) return static_cast<uint32_t>(ns >> 32);
+        Guard guard(_mutex);
+        if (off == 0x00u) {
+            timespec ts{};
+            clock_gettime(CLOCK_REALTIME, &ts);
+            const uint64_t ns = static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ull + static_cast<uint64_t>(ts.tv_nsec);
+            _rtc_high = static_cast<uint32_t>(ns >> 32);
+            return static_cast<uint32_t>(ns);
+        }
+        if (off == 0x04u) return _rtc_high;
         return 0;
     }
     if (gpa - kPlic < kPlicBytes) {

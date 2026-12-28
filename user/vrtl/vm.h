@@ -47,7 +47,11 @@ public:
     // Seq-lock over fixed-size _shown avoids reallocation races with VirtIO worker threads.
     uint8_t* at(uint64_t gpa, uint64_t bytes) {
         if (bytes > 0 && gpa > ~uint64_t{0} - bytes) return nullptr;
-        if (__builtin_expect(__atomic_load_n(&_shown_seq, __ATOMIC_ACQUIRE) == 0 && __atomic_load_n(&_shown_count, __ATOMIC_RELAXED) == 0, 1)) return ram_at(gpa, bytes);
+        const uint32_t fast_seq = __atomic_load_n(&_shown_seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect((fast_seq & 1u) == 0u && __atomic_load_n(&_shown_count, __ATOMIC_RELAXED) == 0u, 1)) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__builtin_expect(__atomic_load_n(&_shown_seq, __ATOMIC_RELAXED) == fast_seq, 1)) return ram_at(gpa, bytes);
+        }
         for (;;) {
             const uint32_t seq0 = __atomic_load_n(&_shown_seq, __ATOMIC_ACQUIRE);
             if (seq0 & 1u) continue;

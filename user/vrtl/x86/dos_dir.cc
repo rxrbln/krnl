@@ -6,10 +6,12 @@
 #include "dos_data.h"
 
 #include "libc/dirent.h"
+#include "libc/fcntl.h"
 #include "libc/stdio.h"
 #include "libc/string.h"
 #include "libc/strings.h"
 #include "libc/sys/stat.h"
+#include "libc/unistd.h"
 
 namespace vrtl {
 
@@ -75,8 +77,9 @@ void Dos::parse_name() {
     else while (is(c(), " \t")) ++at;
     uint8_t drive = 0, _answer = 0;
     if (c() && at + 1u < kMaxParse && _vm.get<char>(from + at + 1u) == ':') {
-        drive = static_cast<uint8_t>(capital(static_cast<uint8_t>(c())) - '@');
-        if (drive != 3) _answer = 0xFF;
+        const uint8_t ch = capital(static_cast<uint8_t>(c()));
+        drive = static_cast<uint8_t>(ch - '@');
+        if (ch < 'A' || ch > 'Z' || !_drives[drive - 1u].mounted) _answer = 0xFF;
         at += 2;
     }
     if (drive || !(how & 2u)) _vm.put(to, drive);
@@ -101,11 +104,24 @@ void Dos::parse_name() {
 }
 
 bool Dos::list(const std::string& directory) {
-    std::string path, canon;
+    std::string canon;
     uint8_t drv = _cur_drive;
     _listing.clear();
     if (!canonical(directory, canon, &drv)) return false;
     if (_drives[drv].iso_fd >= 0) return iso_list(drv, canon);
+    int dir_fd = -1;
+    if (resolve_dir_fd(drv, canon, dir_fd) != kOk) return false;
+#if defined(__linux__)
+    DIR* d = fdopendir(dir_fd);
+    if (!d) return close(dir_fd), false;
+    while (const dirent* e = readdir(d)) {
+        const bool dots = !strcmp(e->d_name, ".") || !strcmp(e->d_name, "..");
+        if (dots && canon == "\\") continue;
+        struct stat st{};
+        if (fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || S_ISLNK(st.st_mode)) continue;
+#else
+    close(dir_fd);
+    std::string path;
     if (host_path(directory, path, false, &drv) != kOk) return false;
     DIR* d = opendir(path.c_str());
     if (!d) return false;
@@ -114,6 +130,7 @@ bool Dos::list(const std::string& directory) {
         if (dots && canon == "\\") continue;
         struct stat st{};
         if (lstat((path + '/' + e->d_name).c_str(), &st) != 0 || S_ISLNK(st.st_mode)) continue;
+#endif
         Entry x{};
         const std::string alias = dots ? e->d_name : dos_alias(e->d_name);
         memcpy(x.name, alias.c_str(), alias.size() < sizeof(x.name) ? alias.size() : sizeof(x.name) - 1u);
@@ -172,13 +189,15 @@ uint16_t Dos::find(bool first) {
         const std::string name = text(linear(_g->ds.selector, _g->rdx));
         const size_t cut = name.find_last_of("\\/:");
         std::string directory;
-        if (!canonical(cut == std::string::npos ? "" : name.substr(0, cut + 1), directory)) return kNoPath;
+        uint8_t drv = _cur_drive;
+        if (!canonical(cut == std::string::npos ? "" : name.substr(0, cut + 1), directory, &drv)) return kNoPath;
+        const std::string full_dir = std::string(1, static_cast<char>('A' + drv)) + ":" + directory;
         const std::string pattern = cut == std::string::npos ? name : name.substr(cut + 1);
         s = Search{};
-        s.drive = 3;
+        s.drive = static_cast<uint8_t>(drv + 1u);
         s.attribute = static_cast<uint8_t>(_g->rcx);
         pad(pattern, s.pattern);
-        if (!start_search(directory, s.directory)) return kNoPath;
+        if (!start_search(full_dir, s.directory)) return kNoPath;
         if (s.attribute == kLabel) return kNoMoreFiles; // the drive has none
     } else if (!resume_search(s.directory)) {
         return kNoMoreFiles;

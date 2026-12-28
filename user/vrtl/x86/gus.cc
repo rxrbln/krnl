@@ -418,6 +418,70 @@ void Gus::mix(int32_t* stereo_accum, size_t frames, uint32_t rate) {
         int32_t rgain = (gain * rpan) >> 9;
         const uint32_t len = vc.end > vc.start ? vc.end - vc.start : 1u;
 
+        // O(1) fast path for silent steady voices: advance position without DRAM reads or per-frame loops.
+        if (!ramp_on && lgain == 0 && rgain == 0) {
+            const uint64_t total = uint64_t{delta} * frames;
+            if (!total) continue;
+            const bool loop = (vc.ctrl & 0x08u) != 0, bidir = (vc.ctrl & 0x10u) != 0;
+            const bool wave_irq = (vc.ctrl & 0x20u) != 0, rollover = (vc.ramp_ctrl & 0x04u) != 0;
+            if ((vc.ctrl & 0x40u) == 0) { // forward
+                const uint64_t next = uint64_t{vc.pos} + total;
+                if (next < vc.end) {
+                    vc.pos = static_cast<uint32_t>(next);
+                } else {
+                    if (wave_irq) vc.ctrl |= 0x80u, _irq_status |= kIrqWave;
+                    if (!loop) {
+                        if (!rollover) {
+                            vc.pos = vc.end;
+                            vc.ctrl |= 0x01u;
+                            refresh_active();
+                        } else {
+                            vc.pos = static_cast<uint32_t>(next);
+                        }
+                    } else if (!bidir) {
+                        vc.pos = static_cast<uint32_t>(vc.start + ((next - vc.end) % len));
+                    } else {
+                        const uint64_t rem = (next - vc.end) % (2ull * len);
+                        if (rem < len) {
+                            vc.ctrl ^= 0x40u;
+                            vc.pos = vc.end > rem ? static_cast<uint32_t>(vc.end - rem) : vc.start;
+                        } else {
+                            vc.pos = static_cast<uint32_t>(vc.start + (rem - len));
+                        }
+                    }
+                }
+            } else { // backward
+                if (vc.pos > vc.start && uint64_t{vc.pos} - vc.start > total) {
+                    vc.pos = static_cast<uint32_t>(vc.pos - total);
+                } else {
+                    if (wave_irq) vc.ctrl |= 0x80u, _irq_status |= kIrqWave;
+                    if (!loop) {
+                        if (!rollover) {
+                            vc.pos = vc.start;
+                            vc.ctrl |= 0x01u;
+                            refresh_active();
+                        } else if (vc.pos > vc.start) {
+                            const uint64_t steps = (uint64_t{vc.pos} - vc.start - 1u) / delta;
+                            vc.pos = static_cast<uint32_t>(vc.pos - steps * delta);
+                        }
+                    } else if (!bidir) {
+                        const uint64_t under = (uint64_t{vc.start} + total - vc.pos) % len;
+                        vc.pos = vc.end > under ? static_cast<uint32_t>(vc.end - under) : vc.start;
+                    } else {
+                        const uint64_t rem = (uint64_t{vc.start} + total - vc.pos) % (2ull * len);
+                        if (rem < len) {
+                            vc.ctrl ^= 0x40u;
+                            vc.pos = static_cast<uint32_t>(vc.start + rem);
+                        } else {
+                            const uint64_t back = rem - len;
+                            vc.pos = vc.end > back ? static_cast<uint32_t>(vc.end - back) : vc.start;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
         // Fast path: steady volume (no ramp active), forward wave playback (>95% of S3M/MOD playback).
         if (!ramp_on && (vc.ctrl & 0x40u) == 0) {
             uint32_t pos = vc.pos;

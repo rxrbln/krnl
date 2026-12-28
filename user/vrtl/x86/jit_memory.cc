@@ -26,6 +26,17 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
             const Value lim = bytes == 1 ? _arena_size : _b.op(::Op::Sub, _arena_size, _b.c64(bytes - 1u));
             _b.br(is(::Op::LtU, va, lim), in_arena, slow, RirBuilder::kLikely);
             _b.bb = in_arena;
+            if (write) {
+                Block* const clean = _b.block();
+                Value mark = _b.load(1, _b.op(::Op::Add, _page_map, _b.op(::Op::ShrL, va, _b.c(JitState::kPageShift))));
+                if (bytes > 1) {
+                    const Value last = _b.op(::Op::Add, va, _b.c64(bytes - 1u));
+                    const Value mark2 = _b.load(1, _b.op(::Op::Add, _page_map, _b.op(::Op::ShrL, last, _b.c(JitState::kPageShift))));
+                    mark = _b.op(::Op::Or, mark, mark2);
+                }
+                _b.br(is(::Op::Eq, mark, _b.c(0)), clean, slow, RirBuilder::kLikely);
+                _b.bb = clean;
+            }
             return (_shape.direct & 32u) ? _b.op(::Op::Add, _direct_ram, va) : va;
         }
         static_assert(sizeof(JitState::Line64) == 32);
@@ -47,6 +58,17 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
         const Value lim = bytes == 1 ? _arena_size : _b.op(::Op::Sub, _arena_size, _b.word(bytes - 1u));
         _b.br(is(::Op::LtU, va_w, lim), in_arena, slow, RirBuilder::kLikely);
         _b.bb = in_arena;
+        if (write) {
+            Block* const clean = _b.block();
+            Value mark = _b.load(1, _b.op(::Op::Add, _page_map, _b.op(::Op::ShrL, va_w, _b.c(JitState::kPageShift))));
+            if (bytes > 1) {
+                const Value last = _b.op(::Op::Add, va_w, _b.word(bytes - 1u));
+                const Value mark2 = _b.load(1, _b.op(::Op::Add, _page_map, _b.op(::Op::ShrL, last, _b.c(JitState::kPageShift))));
+                mark = _b.op(::Op::Or, mark, mark2);
+            }
+            _b.br(is(::Op::Eq, mark, _b.c(0)), clean, slow, RirBuilder::kLikely);
+            _b.bb = clean;
+        }
         return _b.op(::Op::Add, _direct_ram, va_w);
     }
     if (!(_shape.flat >> seg & 1u)) {
