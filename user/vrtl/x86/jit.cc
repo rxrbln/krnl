@@ -98,6 +98,7 @@ void Jit::clear_dispatch() {
     } else {
         for (JitState::Dispatch& d : _dispatch) d = JitState::Dispatch{};
         _link_pool.reset_all(nullptr);
+        for (auto* const slot : _installed_rejit_links) *slot = nullptr;
     }
     clear_ics();
     _dispatched.clear();
@@ -124,15 +125,21 @@ void Jit::unlink_rip(uint64_t rip) {
 }
 
 void Jit::clear_invalid_ics() {
-    if (_ic_pool.empty()) return;
-    for (size_t c = 0; c < _ic_pool.chunks.size(); ++c) {
-        const size_t n = (c + 1u == _ic_pool.chunks.size()) ? _ic_pool.used_in_last : 512u;
-        auto& arr = *_ic_pool.chunks[c];
-        for (size_t i = 0; i < n; ++i) {
-            if (!arr[i].code) continue;
-            const auto it = _code_region.find(arr[i].code);
-            if (it == _code_region.end() || it->second->verified_gen != _verified_gen) arr[i] = IcSlot{};
+    if (!_ic_pool.empty()) {
+        for (size_t c = 0; c < _ic_pool.chunks.size(); ++c) {
+            const size_t n = (c + 1u == _ic_pool.chunks.size()) ? _ic_pool.used_in_last : 512u;
+            auto& arr = *_ic_pool.chunks[c];
+            for (size_t i = 0; i < n; ++i) {
+                if (!arr[i].code) continue;
+                const auto it = _code_region.find(arr[i].code);
+                if (it == _code_region.end() || it->second->verified_gen != _verified_gen) arr[i] = IcSlot{};
+            }
         }
+    }
+    for (IcSlot* const ic : _installed_rejit_ics) {
+        if (!ic->code) continue;
+        const auto it = _code_region.find(ic->code);
+        if (it == _code_region.end() || it->second->verified_gen != _verified_gen) *ic = IcSlot{};
     }
 }
 
@@ -224,12 +231,15 @@ void Jit::register_dispatch(const Region& r, uint32_t cs_limit) {
 }
 
 void Jit::clear() {
+    drain_rejit(false);
     ++_code_gen, ++_verified_gen;
     memset(_va_bloom, 0, sizeof(_va_bloom));
     memset(_code_va_bloom, 0, sizeof(_code_va_bloom));
     for (CacheEntry& e : _cache) e = CacheEntry{};
     clear_dispatch();
     _ic_pool.clear();
+    _rejit_ic_pool.clear();
+    _installed_rejit_ics.clear();
     _code_region.clear();
     for (Interpreter::Cached& c : _i._insns) c.region = nullptr;
     _regions.clear();
@@ -242,8 +252,11 @@ void Jit::clear() {
     _non_global_regions.clear();
     _links_by_rip.clear();
     _link_pool.clear();
+    _rejit_link_pool.clear();
+    _installed_rejit_links.clear();
     _cold_arena.reset();
     _hot_arena.reset();
+    __atomic_store_n(&_hot_arena_full, 0u, __ATOMIC_RELEASE);
     if (!_code_pages.empty()) memset(_code_pages.data(), 0, _code_pages.size());
     if (!_code_map.empty()) memset(_code_map.data(), 0, _code_map.size());
     _i._state.flush();
@@ -308,7 +321,7 @@ Region* Jit::translate(uint64_t va) {
             return nullptr;
         }
         keep_code(r);
-        const bool ok = compile(r, 0u, &_cold_arena, this);
+        const bool ok = compile(r, 0u, &_cold_arena, this, nullptr, nullptr, &_rivr_mutex);
         ++(ok ? _counts.translated : _counts.failed);
         if (!ok) {
             if (_i._insns[k.va % Interpreter::kInsns].region == &r) _i._insns[k.va % Interpreter::kInsns].region = nullptr;
@@ -316,7 +329,8 @@ Region* Jit::translate(uint64_t va) {
             return nullptr;
         }
         _code_region[r.code] = &r;
-        r.tier = 1, r.entries = 0, r.executed = 0;
+        r.tier = 1, r.entries = 0, r.executed = 0, r.rejit_pending = false;
+        ++r.rejit_gen;
         ++_translate_gen;
         _cache[cache_index(k)] = {k, cr3, &r, _verified_gen};
         return &r;
@@ -326,7 +340,7 @@ Region* Jit::translate(uint64_t va) {
     r->rip = _i._g.rip, r->base = k.base, r->gpa_page = k.gpa_page, r->shape = k.shape;
     if (!explore(*r, kTier1Insns)) return nullptr;
     keep_code(*r);
-    const bool ok = compile(*r, 0u, &_cold_arena, this);
+    const bool ok = compile(*r, 0u, &_cold_arena, this, nullptr, nullptr, &_rivr_mutex);
     ++(ok ? _counts.translated : _counts.failed);
     if (!ok) return nullptr;
     r->tier = 1, r->entries = 0, r->executed = 0;
@@ -583,6 +597,8 @@ void Jit::invalidate_page(uint64_t gpa) {
     if (it == _page_regions.end()) return;
     for (Region* const r : it->second) {
         r->verified_gen = 0, r->marked_gen = 0;
+        ++r->rejit_gen;
+        r->rejit_pending = false;
         const Key k{r->base + r->rip, r->gpa_page, r->base, r->shape};
         CacheEntry& e = _cache[cache_index(k)];
         if (e.region == r) e.gen = 0, e.region = nullptr;
@@ -666,6 +682,8 @@ void Jit::changed(Region& r) {
     for (const Region::Field& f : r.fields)
         if (f.host) add_page(f.gpa);
     r.drop();
+    ++r.rejit_gen;
+    r.rejit_pending = false;
     for (const uint32_t pg : pages) rebuild_page_bits(pg);
     constexpr uint32_t kMost = 16;
     r.changed = std::min(r.changed + 1u, kMost);
@@ -688,43 +706,234 @@ void Jit::switch_cr3() {
     _non_global_regions.clear();
 }
 
+bool Jit::ensure_rejit_worker() {
+    if (_rejit_worker_started) return true;
+    if (_rejit_worker_failed) return false;
+    _rejit_stop = false;
+    if (_rejit_thread.start<Jit, &Jit::rejit_worker>(*this)) {
+        _rejit_worker_started = true;
+        return true;
+    }
+    _rejit_worker_failed = true;
+    return false;
+}
+
+bool Jit::enqueue_rejit(Region& r, bool set_no_bail) {
+    if (!ensure_rejit_worker()) return false;
+    {
+        Guard g(_rejit_mutex);
+        if (_rejit_queue.size() >= kMaxRejitQueue) return true; // busy: keep running current tier without stalling
+    }
+    auto job = std::make_unique<RejitJob>();
+    job->target = &r;
+    job->clear_gen = _clear_gen;
+    job->rejit_gen = r.rejit_gen;
+    job->set_no_bail = set_no_bail;
+    job->built.rip = r.rip;
+    job->built.base = r.base;
+    job->built.gpa_page = r.gpa_page;
+    job->built.shape = r.shape;
+    job->built.no_bail = set_no_bail || r.no_bail;
+    if (!explore(job->built, kRegionInsns)) return true; // keep running current tier
+    keep_code(job->built);
+    r.rejit_pending = true;
+    {
+        Guard g(_rejit_mutex);
+        _rejit_queue.push_back(std::move(job));
+    }
+    _rejit_wake.signal(1);
+    return true;
+}
+
+void Jit::install_completed() {
+    std::deque<std::unique_ptr<RejitJob>> done;
+    {
+        Guard g(_rejit_mutex);
+        done.swap(_rejit_done);
+        __atomic_store_n(&_rejit_ready, 0u, __ATOMIC_RELEASE);
+    }
+    for (auto& job : done) {
+        if (!job || job->clear_gen != _clear_gen || !job->target) continue;
+        Region& r = *job->target;
+        if (job->rejit_gen != r.rejit_gen) continue;
+        r.rejit_pending = false;
+        if (!job->ok || !job->built.code) continue;
+        if (r.code) {
+            evict_dispatch(r);
+            _code_region.erase(r.code);
+        }
+        r.insns = std::move(job->built.insns);
+        r.blocks = std::move(job->built.blocks);
+        r.chunks = std::move(job->built.chunks);
+        r.bytes = std::move(job->built.bytes);
+        r.fields = std::move(job->built.fields);
+        r.last = job->built.last;
+        r.direct_end = job->built.direct_end;
+        r.high_end = job->built.high_end;
+        r.has_loop = job->built.has_loop;
+        r.image.swap(job->built.image);
+        r.code = job->built.code;
+#if defined(__ia64__)
+        r.desc[0] = job->built.desc[0];
+        r.desc[1] = job->built.desc[1];
+#endif
+        r.tier = 2;
+        if (job->set_no_bail) r.no_bail = true;
+        r.verified_gen = 0;
+        r.marked_gen = 0;
+        _code_region[r.code] = &r;
+        for (const auto& [rip, slot] : job->links) {
+            _links_by_rip[rip].push_back(slot);
+            _installed_rejit_links.push_back(slot);
+        }
+        for (IcSlot* const ic : job->ics) _installed_rejit_ics.push_back(ic);
+        ++_counts.translated;
+    }
+}
+
+void Jit::drain_rejit(bool stop_worker) {
+    __atomic_add_fetch(&_clear_gen, 1u, __ATOMIC_SEQ_CST);
+    if (!_rejit_worker_started) {
+        _rejit_queue.clear();
+        _rejit_done.clear();
+        __atomic_store_n(&_rejit_ready, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    {
+        Guard g(_rejit_mutex);
+        _rejit_queue.clear();
+        _rejit_done.clear();
+        __atomic_store_n(&_rejit_ready, 0u, __ATOMIC_RELEASE);
+        if (stop_worker) _rejit_stop = true;
+    }
+    if (stop_worker) {
+        _rejit_wake.signal();
+        _rejit_thread.join();
+        _rejit_worker_started = false;
+        _rejit_stop = false;
+        _rejit_busy = false;
+        _rejit_done.clear();
+        __atomic_store_n(&_rejit_ready, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    for (;;) {
+        const uint32_t seen = _rejit_idle.count();
+        {
+            Guard g(_rejit_mutex);
+            if (!_rejit_busy && _rejit_queue.empty()) {
+                _rejit_done.clear();
+                __atomic_store_n(&_rejit_ready, 0u, __ATOMIC_RELEASE);
+                break;
+            }
+        }
+        _rejit_idle.wait(seen);
+    }
+}
+
+void Jit::rejit_worker() {
+    struct WorkerSinkCtx {
+        Jit* jit;
+        RejitJob* job;
+    };
+    auto alloc_link_fn = [](void* raw, uint64_t rip) -> void (**)(JitState*) {
+        auto& c = *static_cast<WorkerSinkCtx*>(raw);
+        auto* const slot = c.jit->_rejit_link_pool.alloc(nullptr);
+        c.job->links.emplace_back(rip, slot);
+        return slot;
+    };
+    auto alloc_ic_fn = [](void* raw) -> IcSlot* {
+        auto& c = *static_cast<WorkerSinkCtx*>(raw);
+        auto* const slot = c.jit->_rejit_ic_pool.alloc(IcSlot{});
+        c.job->ics.push_back(slot);
+        return slot;
+    };
+    for (;;) {
+        const uint32_t seen = _rejit_wake.count();
+        std::unique_ptr<RejitJob> job;
+        {
+            Guard g(_rejit_mutex);
+            if (_rejit_stop) return;
+            if (!_rejit_queue.empty()) {
+                job = std::move(_rejit_queue.front());
+                _rejit_queue.pop_front();
+                _rejit_busy = true;
+            }
+        }
+        if (!job) {
+            _rejit_wake.wait(seen);
+            continue;
+        }
+        if (__atomic_load_n(&_clear_gen, __ATOMIC_ACQUIRE) == job->clear_gen) {
+            if (_hot_arena.full()) {
+                __atomic_store_n(&_hot_arena_full, 1u, __ATOMIC_RELEASE);
+            } else {
+                CompileCache* const rcc = ensure_rejit_cache();
+                WorkerSinkCtx wctx{this, job.get()};
+                const CompileSink sink{job->target, alloc_link_fn, alloc_ic_fn, &wctx};
+                job->ok = compile(job->built, 2u, &_hot_arena, nullptr, rcc, &sink, &_rivr_mutex);
+                if (_hot_arena.full()) __atomic_store_n(&_hot_arena_full, 1u, __ATOMIC_RELEASE);
+            }
+        }
+        {
+            Guard g(_rejit_mutex);
+            if (__atomic_load_n(&_clear_gen, __ATOMIC_ACQUIRE) == job->clear_gen) {
+                _rejit_done.push_back(std::move(job));
+                __atomic_store_n(&_rejit_ready, 1u, __ATOMIC_RELEASE);
+            }
+            _rejit_busy = false;
+        }
+        _rejit_idle.signal();
+    }
+}
+
 bool Jit::enter(Region& r) {
+    if (__builtin_expect(__atomic_load_n(&_rejit_ready, __ATOMIC_ACQUIRE) != 0, 0)) install_completed();
+    if (__builtin_expect(__atomic_load_n(&_hot_arena_full, __ATOMIC_ACQUIRE) != 0, 0)) return clear(), false;
     const bool mode64 = r.shape.mode == 8;
     if (!r.code || (!mode64 && r.last > _i._g.cs.limit)) return false;
-    if (!r.no_bail && (r.shape.direct & 3u) == 3u && r.retries >= 16u) {
-        r.no_bail = true;
-        evict_dispatch(r);
-        _code_region.erase(r.code);
-        const uint32_t level = r.tier == 2 ? 2u : 0u;
-        CodeArena& arena = level == 2u ? _hot_arena : _cold_arena;
-        if (arena.full()) return clear(), false;
-        if (compile(r, level, &arena, this)) {
-            _code_region[r.code] = &r;
-            ++_counts.translated;
-            r.verified_gen = 0;
+    if (!r.no_bail && !r.rejit_pending && (r.shape.direct & 3u) == 3u && r.retries >= 16u) {
+        if (r.tier == 2 && enqueue_rejit(r, true)) {
+            // Async Tier 2 no_bail re-JIT queued; keep running current Tier 2 until ready.
         } else {
-            r.drop();
-            return false;
+            r.no_bail = true;
+            ++r.rejit_gen;
+            evict_dispatch(r);
+            _code_region.erase(r.code);
+            const uint32_t level = r.tier == 2 ? 2u : 0u;
+            CodeArena& arena = level == 2u ? _hot_arena : _cold_arena;
+            if (arena.full()) return clear(), false;
+            if (compile(r, level, &arena, this, nullptr, nullptr, &_rivr_mutex)) {
+                _code_region[r.code] = &r;
+                ++_counts.translated;
+                r.verified_gen = 0;
+            } else {
+                r.drop();
+                return false;
+            }
         }
     }
-    if (r.tier == 1 && r.executed >= tier2_threshold(r)) {
-        r.tier = 2;
-        evict_dispatch(r);
-        _code_region.erase(r.code);
-        if (!explore(r, kRegionInsns)) {
-            r.drop();
-            return false;
-        }
-        keep_code(r);
-        if (_hot_arena.full()) return clear(), false;
-        if (compile(r, 2, &_hot_arena, this)) {
-            _code_region[r.code] = &r;
-            ++_counts.translated;
-            r.verified_gen = 0;
-            if (!mode64 && r.last > _i._g.cs.limit) return false;
-        } else {
-            r.drop();
-            return false;
+    if (r.tier == 1 && !r.rejit_pending && r.executed >= tier2_threshold(r)) {
+        if (!enqueue_rejit(r, false)) {
+            // Synchronous fallback when background worker cannot be started.
+            r.tier = 2;
+            ++r.rejit_gen;
+            evict_dispatch(r);
+            _code_region.erase(r.code);
+            if (!explore(r, kRegionInsns)) {
+                r.drop();
+                return false;
+            }
+            keep_code(r);
+            if (_hot_arena.full()) return clear(), false;
+            if (compile(r, 2, &_hot_arena, this, nullptr, nullptr, &_rivr_mutex)) {
+                _code_region[r.code] = &r;
+                ++_counts.translated;
+                r.verified_gen = 0;
+                if (!mode64 && r.last > _i._g.cs.limit) return false;
+            } else {
+                r.drop();
+                return false;
+            }
         }
     }
     if (r.verified_gen != _verified_gen) {

@@ -19,8 +19,9 @@ public:
         void* ctx = nullptr;
         uint32_t chain_sig = 0;
     };
-    Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls, bool fast_tier = false, Jit* jit = nullptr, bool has_mulhs = true)
-        : _b{f, nullptr, wide}, _region(region), _shape(region.shape), _mode64(region.shape.mode == 8), _has_mulhs(has_mulhs), _calls(calls), _jit(jit), _fast_tier(fast_tier) {
+    Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls, bool fast_tier = false, Jit* jit = nullptr, bool has_mulhs = true, const CompileSink* sink = nullptr)
+        : _b{f, nullptr, wide}, _region(region), _region_owner(sink && sink->region_owner ? sink->region_owner : &region), _shape(region.shape),
+          _mode64(region.shape.mode == 8), _has_mulhs(has_mulhs), _calls(calls), _jit(jit), _sink(sink), _fast_tier(fast_tier) {
         for (uint32_t& id : _helper_id) id = ~0u;
     }
     void run();
@@ -169,13 +170,20 @@ private:
     Value checked(Value rip, uint32_t bytes);
     Block* target(int32_t block, uint64_t rip, uint32_t chain_cost);
 
+    bool can_link() const { return (_sink && _sink->alloc_link) || _jit != nullptr; }
+    bool can_ic() const { return (_sink && _sink->alloc_ic) || _jit != nullptr; }
+    void (**alloc_link(uint64_t rip))(JitState*) { return (_sink && _sink->alloc_link) ? _sink->alloc_link(_sink->ctx, rip) : _jit->alloc_link(rip); }
+    Jit::IcSlot* alloc_ic() { return (_sink && _sink->alloc_ic) ? _sink->alloc_ic(_sink->ctx) : _jit->alloc_ic(); }
+
     RirBuilder _b;
     const Region& _region;
+    const Region* _region_owner;
     const JitShape _shape;
     const bool _mode64, _has_mulhs;
     const Calls _calls;
     uint32_t _helper_id[static_cast<size_t>(Helper::kCount)]{};
     Jit* _jit = nullptr;
+    const CompileSink* _sink = nullptr;
     const JitInsn* _insn = nullptr;
     Value _state = nullptr;
     Value _gpr_slot[kGprs]{};

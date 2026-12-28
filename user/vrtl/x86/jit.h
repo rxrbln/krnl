@@ -5,6 +5,7 @@
 #pragma once
 
 #include "jit_state.h"
+#include "sync.h"
 #include "x86_decode.h"
 
 #include <array>
@@ -76,10 +77,10 @@ struct Region {
 #if defined(__ia64__)
     void* desc[2]{}; // official function descriptor { entry_ip, gp }
 #endif
-    uint32_t changed = 0, wait = 0, entries = 0, retries = 0; // how often its code has, requests until retranslate, tier-1 entries, and direct-RAM bailouts
+    uint32_t changed = 0, wait = 0, entries = 0, retries = 0, rejit_gen = 0; // how often its code has, requests until retranslate, tier-1 entries, direct-RAM bailouts, and async re-JIT generation
     uint64_t executed = 0;
     uint8_t tier = 0;
-    bool no_bail = false, has_loop = false, in_non_global = false;
+    bool no_bail = false, has_loop = false, in_non_global = false, rejit_pending = false;
     uint64_t verified_gen = 0, marked_gen = 0;
 };
 
@@ -99,6 +100,7 @@ struct CodeArena {
     std::vector<Chunk> chunks{};
     size_t total_bytes = 0;
     bool unavailable = false;
+    bool seal_once = false; // never unseal already-RX pages (required for concurrent execution during async re-JIT)
 
     ~CodeArena();
     uint8_t* peek_rx(size_t est, size_t align);
@@ -110,8 +112,10 @@ struct CodeArena {
 
 class Jit;
 struct CompileCache;
+struct CompileSink;
 // Sets the region's code; false if it cannot be compiled.
-bool compile(Region& r, uint32_t opt_level = 2, CodeArena* arena = nullptr, Jit* jit = nullptr);
+bool compile(Region& r, uint32_t opt_level = 2, CodeArena* arena = nullptr, Jit* jit = nullptr,
+             CompileCache* cache_override = nullptr, const CompileSink* sink = nullptr, Mutex* rivr_lock = nullptr);
 
 class Jit {
 public:
@@ -122,6 +126,7 @@ public:
     ~Jit();
     CompileCache* compile_cache() { return _compile_cache.get(); }
     void set_compile_cache(std::unique_ptr<CompileCache> c);
+    CompileCache* ensure_rejit_cache();
 
     int32_t budget() const;
     const uint8_t* code_map(uint64_t ram_size);
@@ -164,15 +169,22 @@ public:
     };
     void (**alloc_link(uint64_t target_rip))(JitState*);
     IcSlot* alloc_ic() { return _ic_pool.alloc(IcSlot{}); }
-    void clear_ics() { _ic_pool.reset_all(IcSlot{}); }
+    void clear_ics() {
+        _ic_pool.reset_all(IcSlot{});
+        for (IcSlot* const ic : _installed_rejit_ics) *ic = IcSlot{};
+    }
     void clear_ics_code(void (*code)(JitState*)) {
-        if (!code || _ic_pool.empty()) return;
-        for (size_t c = 0; c < _ic_pool.chunks.size(); ++c) {
-            const size_t n = (c + 1u == _ic_pool.chunks.size()) ? _ic_pool.used_in_last : 512u;
-            auto& arr = *_ic_pool.chunks[c];
-            for (size_t i = 0; i < n; ++i)
-                if (arr[i].code == code) arr[i] = IcSlot{};
+        if (!code) return;
+        if (!_ic_pool.empty()) {
+            for (size_t c = 0; c < _ic_pool.chunks.size(); ++c) {
+                const size_t n = (c + 1u == _ic_pool.chunks.size()) ? _ic_pool.used_in_last : 512u;
+                auto& arr = *_ic_pool.chunks[c];
+                for (size_t i = 0; i < n; ++i)
+                    if (arr[i].code == code) arr[i] = IcSlot{};
+            }
         }
+        for (IcSlot* const ic : _installed_rejit_ics)
+            if (ic->code == code) *ic = IcSlot{};
     }
     void clear_invalid_ics();
     void unlink_rip(uint64_t rip);
@@ -184,9 +196,10 @@ public:
     }
     static uint64_t tier2_threshold(const Region& r) { return r.has_loop ? kTier2LoopInsns : kTier2Insns; }
     void account(Region& entry, const Region* last, uint32_t insns) {
+        if (__builtin_expect(__atomic_load_n(&_rejit_ready, __ATOMIC_ACQUIRE) != 0, 0)) install_completed();
         Region& r = last ? *const_cast<Region*>(last) : entry;
         r.executed += insns;
-        if (r.tier == 1 && r.executed >= tier2_threshold(r)) evict_dispatch(r);
+        if (r.tier == 1 && !r.rejit_pending && r.executed >= tier2_threshold(r)) evict_dispatch(r);
     }
     uintptr_t dispatch_tag_for(uint64_t base, uint32_t limit, const JitShape& shape);
     void register_dispatch(const Region& r, uint32_t cs_limit);
@@ -198,11 +211,12 @@ public:
     }
     Region* find(uint64_t va);
     inline Region* enter_fast(uint64_t va, uint64_t base, const JitShape& shape, uint64_t cr3, uint32_t cs_limit, int32_t budget_val, JitState& state) {
+        if (__builtin_expect(__atomic_load_n(&_rejit_ready, __ATOMIC_ACQUIRE) != 0 || __atomic_load_n(&_hot_arena_full, __ATOMIC_ACQUIRE) != 0, 0)) return nullptr;
         const CacheEntry& e = _cache[cache_index(va, base)];
         Region* const r = e.region;
         if (e.gen != _verified_gen || e.cr3 != cr3 || !r || e.key.va != va || e.key.base != base || !(e.key.shape == shape) || r->verified_gen != _verified_gen || (shape.mode != 8 && r->last > cs_limit)) return nullptr;
-        if (r->tier == 1 && r->executed >= tier2_threshold(*r)) return nullptr; // promote to Tier 2 via enter()
-        if (!r->no_bail && (r->shape.direct & 3u) == 3u && r->retries >= 16u) return nullptr; // recompile with inline slow calls via enter()
+        if (r->tier == 1 && !r->rejit_pending && r->executed >= tier2_threshold(*r)) return nullptr; // promote to Tier 2 via enter()
+        if (!r->no_bail && !r->rejit_pending && (r->shape.direct & 3u) == 3u && r->retries >= 16u) return nullptr; // recompile with inline slow calls via enter()
         set_dispatch(r->rip, shape.mode == 8 ? static_cast<uintptr_t>(r->rip) : (state.dispatch_tag | static_cast<uintptr_t>(r->rip)), r->code);
         state.region = r;
         state.budget = budget_val;
@@ -225,6 +239,10 @@ public:
     void invalidate_code() {
         if (_regions.empty()) return;
         ++_code_gen, ++_verified_gen, ++_counts.invalidations, clear_dispatch();
+        for (auto& r : _regions) {
+            ++r->rejit_gen;
+            r->rejit_pending = false;
+        }
         _code_vas.clear();
         _gpa_vas.clear();
         for (Region* const r : _non_global_regions) r->in_non_global = false;
@@ -275,7 +293,7 @@ public:
 
 private:
     static constexpr uint32_t kPage = 1u << JitState::kPageShift, kTier1Insns = 48, kRegionInsns = 128, kCacheSize = 8192;
-    static constexpr uint64_t kTier2LoopInsns = 65536, kTier2Insns = 131072;
+    static constexpr uint64_t kTier2LoopInsns = 65536, kTier2Insns = 262144;
     static constexpr size_t kMaxRegions = 16384, kMaxPatched = 2048;
 
     struct Key {
@@ -315,6 +333,23 @@ private:
     }
     Region* ht_find(const Key& k) const;
     void ht_insert(Region* r);
+
+    struct RejitJob {
+        Region* target = nullptr;
+        uint32_t clear_gen = 0;
+        uint32_t rejit_gen = 0;
+        bool set_no_bail = false;
+        bool ok = false;
+        Region built{};
+        std::vector<std::pair<uint64_t, void (**)(JitState*)>> links{};
+        std::vector<IcSlot*> ics{};
+    };
+    static constexpr size_t kMaxRejitQueue = 64;
+    bool ensure_rejit_worker();
+    bool enqueue_rejit(Region& r, bool set_no_bail);
+    void install_completed();
+    void drain_rejit(bool stop_worker);
+    void rejit_worker();
 
     Interpreter& _i;
     Counts _counts{};
@@ -360,6 +395,27 @@ private:
     std::unordered_map<uint64_t, std::vector<void (**)(JitState*)>> _links_by_rip{};
     CodeArena _cold_arena{}, _hot_arena{};
     std::unique_ptr<CompileCache> _compile_cache;
+    std::unique_ptr<CompileCache> _rejit_cache;
+    Mutex _rivr_mutex{};
+    Mutex _rejit_mutex{};
+    Event _rejit_wake{}, _rejit_idle{};
+    Thread _rejit_thread{};
+    std::deque<std::unique_ptr<RejitJob>> _rejit_queue{}, _rejit_done{};
+    StablePool<void (*)(JitState*)> _rejit_link_pool{};
+    StablePool<IcSlot> _rejit_ic_pool{};
+    std::vector<void (**)(JitState*)> _installed_rejit_links{};
+    std::vector<IcSlot*> _installed_rejit_ics{};
+    uint32_t _clear_gen = 1;
+    uint32_t _rejit_ready = 0;
+    uint32_t _hot_arena_full = 0;
+    bool _rejit_worker_started = false, _rejit_worker_failed = false, _rejit_stop = false, _rejit_busy = false;
+};
+
+struct CompileSink {
+    const Region* region_owner = nullptr;
+    void (**(*alloc_link)(void*, uint64_t))(JitState*) = nullptr;
+    Jit::IcSlot* (*alloc_ic)(void*) = nullptr;
+    void* ctx = nullptr;
 };
 
 } // namespace vrtl

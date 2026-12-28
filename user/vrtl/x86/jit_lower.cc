@@ -261,16 +261,16 @@ void Lowering::leave(Value rip, uint32_t chain_cost, bool is_ret) {
             const Value phi_slot = _b.f->newInst(::Op::Phi, IT_W, slow_disp);
             addArg(phi_slot, sl), addArg(phi_slot, _b.word(0));
             ras_slot = _b.add(phi_slot);
-        } else if (_jit && rip->op == ::Op::Const && (_shape.flat >> kCs & 1u)) {
-            link_addr = _b.word(reinterpret_cast<intptr_t>(_jit->alloc_link(const_rip)));
+        } else if (can_link() && rip->op == ::Op::Const && (_shape.flat >> kCs & 1u)) {
+            link_addr = _b.word(reinterpret_cast<intptr_t>(alloc_link(const_rip)));
             const Value linked = _b.load(sizeof(uintptr_t), link_addr);
             Block *const fast_hit = _b.block(), *const slow_disp = _b.block();
             _b.br(is(::Op::Ne, linked, _b.word(0)), fast_hit, slow_disp, RirBuilder::kLikely);
             _b.bb = fast_hit;
             _b.tail_call_ind(_calls.chain_sig, linked, _state);
             _b.bb = slow_disp;
-        } else if (_jit && rip->op != ::Op::Const && (_shape.flat >> kCs & 1u)) {
-            ic_addr = _b.word(reinterpret_cast<intptr_t>(_jit->alloc_ic()));
+        } else if (can_ic() && rip->op != ::Op::Const && (_shape.flat >> kCs & 1u)) {
+            ic_addr = _b.word(reinterpret_cast<intptr_t>(alloc_ic()));
             const Value ic_tag = _b.load(sizeof(uintptr_t), ic_addr);
             Block *const ic_hit = _b.block(), *const slow_disp = _b.block();
             _b.br(is(::Op::Eq, ic_tag, want), ic_hit, slow_disp, RirBuilder::kLikely);
@@ -426,7 +426,7 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
     }
     case Flow::kLeave: {
         auto push_ras = [&](uint64_t ret_rip) {
-            if (_fast_tier || !_jit || !(_shape.flat >> kCs & 1u)) return;
+            if (_fast_tier || !can_link() || !(_shape.flat >> kCs & 1u)) return;
             const Value top = kept(4, offsetof(JitState, ras_top));
             const Value next_top = _b.op(::Op::And, _b.op(::Op::Add, top, _b.c(1)), _b.c(JitState::kRasSize - 1u));
             keep(4, offsetof(JitState, ras_top), next_top);
@@ -436,7 +436,7 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
             const Value rtag = _mode64 ? rrip : _b.op(::Op::Or, rrip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
             _b.store(sizeof(uintptr_t), ent, rtag);
             _b.store(sizeof(uintptr_t), _b.at(ent, static_cast<uint32_t>(offsetof(JitState::RasEntry, slot))),
-                     _b.word(reinterpret_cast<intptr_t>(_jit->alloc_link(ret_rip))));
+                     _b.word(reinterpret_cast<intptr_t>(alloc_link(ret_rip))));
         };
         if (in.op == 0xE8) {
             push(in.size, rip_const(b.next_rip));
@@ -1184,7 +1184,7 @@ void Lowering::run() {
             _flag_slot[3] = _b.slot(fb, fb);
         }
     }
-    if (_uses_mem || _fast_tier) keep(sizeof(uintptr_t), offsetof(JitState, region), _b.word(reinterpret_cast<intptr_t>(&_region)));
+    if (_uses_mem || _fast_tier) keep(sizeof(uintptr_t), offsetof(JitState, region), _b.word(reinterpret_cast<intptr_t>(_region_owner)));
     if (_uses_x87) {
         _x87_top_slot = _b.slot(4, 4);
         _x87_tmp_slot = _b.slot(8, 8);
@@ -1332,18 +1332,38 @@ uint8_t* CodeArena::peek_rx(size_t est, size_t align) {
     // Allocate only from the active tail chunk so sealed older chunks are never re-toggled RW->RX.
     if (!chunks.empty()) {
         const Chunk& c = chunks.back();
-        const size_t at = (c.used + align - 1u) & ~(align - 1u);
+        const size_t base_used = (seal_once && c.rx == c.rw && c.used < c.sealed_end) ? c.sealed_end : c.used;
+        const size_t at = (base_used + align - 1u) & ~(align - 1u);
         if (at <= c.size && est <= c.size - at) return c.rx + at;
     }
     const size_t sz = est > kChunk ? ((est + 4095u) & ~size_t{4095u}) : kChunk;
     if (sz > kMaxBytes || total_bytes > kMaxBytes - sz) return nullptr;
+    // Hint within +-512 MiB of .text on x86-64 so helper calls patch as direct rel32 without PLT/GOT.
+    void* map_hint = nullptr;
+#if defined(__x86_64__)
+    {
+        const uintptr_t anchor = reinterpret_cast<uintptr_t>(&JitCalls::load);
+        const uintptr_t lo = (anchor + (64ull << 20)) & ~uintptr_t{65535u};
+        const uintptr_t hi = anchor + (512ull << 20);
+        const uintptr_t step = (sz + 65535u) & ~size_t{65535u};
+        static uintptr_t next_hint = 0;
+        uintptr_t cur = __atomic_load_n(&next_hint, __ATOMIC_RELAXED);
+        for (;;) {
+            const uintptr_t use = (cur < lo || cur + step > hi) ? lo : cur;
+            if (__atomic_compare_exchange_n(&next_hint, &cur, use + step, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                map_hint = reinterpret_cast<void*>(use);
+                break;
+            }
+        }
+    }
+#endif
 #if defined(__linux__) && defined(MFD_CLOEXEC)
     // Dual RW + RX alias mapping via memfd eliminates per-region mprotect() while preserving W^X.
     const int fd = memfd_create("vrtl_jit", MFD_CLOEXEC);
     if (fd >= 0) {
         if (ftruncate(fd, static_cast<off_t>(sz)) == 0) {
             void* const rw = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-            void* const rx = rw != MAP_FAILED ? mmap(nullptr, sz, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0) : MAP_FAILED;
+            void* const rx = rw != MAP_FAILED ? mmap(map_hint, sz, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0) : MAP_FAILED;
             close(fd);
             if (rw != MAP_FAILED && rx != MAP_FAILED) {
                 total_bytes += sz;
@@ -1358,7 +1378,7 @@ uint8_t* CodeArena::peek_rx(size_t est, size_t align) {
     }
 #endif
     // Single-mapped W^X fallback (used on krnl, where SHM enforces one mapping per address space).
-    void* const p = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* const p = mmap(map_hint, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) {
         unavailable = true;
         return nullptr;
@@ -1373,7 +1393,8 @@ uint8_t* CodeArena::alloc(size_t bytes, size_t align, Chunk*& out_chunk, uint8_t
     out_rx = nullptr;
     if (!peek_rx(bytes, align)) return nullptr;
     Chunk& c = chunks.back();
-    const size_t at = (c.used + align - 1u) & ~(align - 1u);
+    const size_t base_used = (seal_once && c.rx == c.rw && c.used < c.sealed_end) ? c.sealed_end : c.used;
+    const size_t at = (base_used + align - 1u) & ~(align - 1u);
     if (c.rx == c.rw) {
         const size_t lo = at & ~size_t{4095u};
         const size_t hi = (at + bytes + 4095u) & ~size_t{4095u};
@@ -1464,9 +1485,13 @@ struct CompileCache {
     ::Vec<u8> stub;
 };
 
-Jit::Jit(Interpreter& interpreter) : _i(interpreter) {}
-Jit::~Jit() = default;
+Jit::Jit(Interpreter& interpreter) : _i(interpreter) { _hot_arena.seal_once = true; }
+Jit::~Jit() { drain_rejit(true); }
 void Jit::set_compile_cache(std::unique_ptr<CompileCache> c) { _compile_cache = std::move(c); }
+CompileCache* Jit::ensure_rejit_cache() {
+    if (!_rejit_cache) _rejit_cache = std::make_unique<CompileCache>();
+    return _rejit_cache.get();
+}
 
 enum class ArenaLoad { kOk, kFallback, kFatal };
 
@@ -1590,10 +1615,15 @@ static ArenaLoad load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<
     return ArenaLoad::kFatal;
 }
 
-bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit) {
+bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit, CompileCache* cache_override, const CompileSink* sink, Mutex* rivr_lock) {
+    struct OptLock {
+        Mutex* m;
+        explicit OptLock(Mutex* mu) : m(mu) { if (m) m->lock(); }
+        ~OptLock() { if (m) m->unlock(); }
+    } lock_guard(rivr_lock);
     CompileCache local_cache;
-    CompileCache* cc = jit ? jit->compile_cache() : &local_cache;
-    if (jit && !cc) {
+    CompileCache* cc = cache_override ? cache_override : (jit ? jit->compile_cache() : &local_cache);
+    if (!cache_override && jit && !cc) {
         auto created = std::make_unique<CompileCache>();
         cc = created.get();
         jit->set_compile_cache(std::move(created));
@@ -1660,11 +1690,11 @@ bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit) {
     IRFunc* const f = function(m, kEntry, IT_VOID, 1);
     f->exported = true;
     f->contract = 0; // preserve strict guest x87/SSE IEEE-754 rounding without host FMA contraction
-    Lowering(f, m.wordBits == 64, r, calls, opt_level == 0, jit, (t->features & FT_MULHS) != 0).run();
+    Lowering(f, m.wordBits == 64, r, calls, opt_level == 0, jit, (t->features & FT_MULHS) != 0, sink).run();
 
     CompileOptions options;
     options.optLevel = opt_level;
-    options.jitFast = opt_level >= 2 && (!r.has_loop || f->blocks.n > 160u);
+    options.jitFast = opt_level >= 2 && (!r.has_loop || f->blocks.n > 400u);
     options.noLoopVec = options.noSlp = options.noInline = true;
     options.unroll = 0;
     options.contract = false;

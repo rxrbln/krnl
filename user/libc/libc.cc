@@ -2324,7 +2324,7 @@ unsigned int sleep(unsigned int seconds) {
     return 0;
 }
 
-void* mmap(void* /*addr*/, size_t length, int prot, int flags, int fd, off_t offset) {
+void* mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset) {
     const bool file = !(flags & MAP_ANONYMOUS), shared = flags & MAP_SHARED;
     const size_t page = sysconf(_SC_PAGESIZE);
     if (!length || shared == !!(flags & MAP_PRIVATE) || (file && (offset < 0 || (offset & (page - 1))))) {
@@ -2345,11 +2345,17 @@ void* mmap(void* /*addr*/, size_t length, int prot, int flags, int fd, off_t off
     if (file && !shared) kprot |= abi::kProtWrite;
     kprot |= shared ? abi::kMapShared : abi::kMapLazy;
     if (file && shared) kprot |= abi::kMapFile;
+    const uintptr_t hint = (!file && !(flags & MAP_FIXED) && addr) ? (reinterpret_cast<uintptr_t>(addr) & ~(page - 1u)) : 0;
     uint64_t va = 0;
-    auto mp = usr::make_sqe(abi::OpCode::kMap, file ? static_cast<uint32_t>(fd) : 0, 0, aligned, kprot, 250);
+    auto mp = usr::make_sqe(abi::OpCode::kMap, file ? static_cast<uint32_t>(fd) : 0, hint, aligned, kprot, 250);
     mp.aux[0] = reinterpret_cast<uintptr_t>(&va);
     mp.aux[1] = file ? offset : 0;
-    const int32_t r = ring_call_retry(libc_ring(), mp);
+    int32_t r = ring_call_retry(libc_ring(), mp);
+    if ((r == abi::kErrExists || r == abi::kErrInval) && hint) {
+        va = 0;
+        mp.addr = 0;
+        r = ring_call_retry(libc_ring(), mp);
+    }
     if (r || !va) {
         errno = r == abi::kErrPerm ? EACCES : r == abi::kErrBadFd ? EBADF : r == abi::kErrInval ? EINVAL :
                 r == abi::kErrNotImpl ? ENOTSUP : r == abi::kErrIo ? EIO : ENOMEM;
