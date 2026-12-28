@@ -1301,7 +1301,7 @@ void unpark_aps_after_sleep(bool resumed);
 int32_t pm_s4_hibernate_step(Task* t, const char* dev_path, size_t dev_len, size_t write_len, bool* should_resched);
 int32_t pm_s4_resume_step(Task* t, const char* dev_path, size_t dev_len, size_t write_len, bool* should_resched);
 bool pm_s4_is_owner(uint32_t slot);
-uint32_t collect_pm_hooks(uint32_t* out_idx, uint32_t* out_epoch);
+uint32_t collect_pm_hooks(uint32_t* out_idx, uint32_t* out_epoch, bool hibernate = false);
 void pm_record_last_stats(uint32_t suspended, uint32_t resumed, uint32_t timeouts);
 void pci_release_usb_msi(PciDevice& d, Task& owner);
 bool pci_range_busy(void* ctx, uint32_t bar, uint64_t base, uint64_t size);

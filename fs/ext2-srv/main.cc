@@ -3949,6 +3949,31 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     usr::set_serve_fstype(serve, "ext2");
     if (usr::ring_call(ring, serve) < 0) usr::exit(ring, 1);
 
+    bool clean = false, stale = false;
+    const auto check_super = [&](int32_t fd) -> int32_t {
+        if (g_use_mem_disk || fd < 0) return abi::kErrNotImpl;
+        // BlkLink::io may reconnect
+        // and replay writes, which a validation read must never do.
+        auto rd = usr::make_sqe(abi::OpCode::kRead, fd, 0, 512, 0, 300);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = fs.shm_id;
+        rd.offset = kSectorBounceOff;
+        rd.aux[1] = ext2::kSuperOffset;
+        const auto n = usr::call_service(ring, rd);
+        stale = n == abi::kErrReset || n == abi::kErrInval;
+        if (n != 512) return abi::kErrIo;
+        const auto* sb = reinterpret_cast<const uint8_t*>(fs.shm_buf + kSectorBounceOff);
+        const bool is64 = (fs.feature_incompat & ext2::kIncompat64Bit) != 0u;
+        const uint64_t sb_blocks = static_cast<uint64_t>(rd_le32(sb + ext2::kSbBlocksCount)) |
+                                   (is64 ? (static_cast<uint64_t>(rd_le32(sb + ext2::kSbBlocksCountHi)) << 32) : 0u);
+        if (rd_le16(sb + ext2::kSbMagic) != ext2::kMagic ||
+            sb_blocks != fs.blocks_count ||
+            rd_le32(sb + ext2::kSbInodesCount) != fs.inodes_count ||
+            rd_le32(sb + ext2::kSbLogBlockSize) != rd_le32(fs.sb_raw + ext2::kSbLogBlockSize) ||
+            __builtin_memcmp(sb + ext2::kSbUuid, fs.sb_raw + ext2::kSbUuid, ext2::kUuidLen))
+            return abi::kErrReset;
+        return abi::kErrOk;
+    };
     usr::PmHook pm;
     if (blk_fd >= 0) {
         char pm_name[24]{};
@@ -3966,13 +3991,28 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         auto recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 103);
         fs.journal.ends_wait(recv);
         if (usr::ipc_recv(ring, recv) <= 0) continue;
-        if (pm.handle(
+        if (pm.handle_checked(
                 ring, msg,
                 [&]() -> int32_t {
-                    if (!fs.read_only) (void)fs.fsync_all();
+                    clean = fs.read_only || fs.fsync_all();
                     return abi::kErrOk;
                 },
-                [&]() -> int32_t { return abi::kErrOk; })) {
+                [] { return abi::kErrOk; },
+                [&] { return check_super(fs.blk_fd); },
+                [&]() -> int32_t {
+                    if (!stale) {
+                        usr::sleep_ms(ring, 50);
+                        return abi::kErrOk;
+                    }
+                    // Only resolve partition metadata. Never probe other disks for superblocks.
+                    char path[usr::kDevicePath]{};
+                    if (!clean || !args.dev || !usr::volume::same(args.dev, "PARTUUID=", 9, false) ||
+                        !usr::find_volume(ring, args.dev, path) ||
+                        !usr::volume::same(path, blk_path, usr::cstr_len(blk_path) + 1, false))
+                        return abi::kErrReset;
+                    return g_blk.reconnect_clean([&](int32_t fd) { return check_super(fd) == abi::kErrOk; })
+                        ? abi::kErrOk : abi::kErrIo;
+                })) {
             continue;
         }
 

@@ -48,6 +48,7 @@ public:
     void suspend(abi::IoRing& ring, bool runtime = false);
     void resume(abi::IoRing& ring);
     void wake(abi::IoRing& ring);
+    int32_t check_resume(abi::IoRing& ring) const;
     bool suspended() const { return _suspended; }
     MasterDsp& dsp() { return _dsp; }
     const MasterDsp& dsp() const { return _dsp; }
@@ -78,6 +79,7 @@ private:
     void answer_reading(abi::IoRing& ring, int32_t status);
     uint64_t _frames = 0, _recorded = 0, _poll_due_us = 0;
     uint32_t _poll_ms = 0;
+    bool _resume_ok = false;
     bool _suspended = false, _pm_unsupported = false;
     uint64_t _idle_since_us = 0;
 };

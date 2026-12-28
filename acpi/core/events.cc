@@ -93,6 +93,38 @@ bool Events::enable() {
     return !gpes_.failed();
 }
 
+bool Events::can_check() const {
+    return !f_.hw_reduced() && f_.pm1_control[0].len >= 2;
+}
+
+// Only restore missing enable bits. Never acknowledge pending events or
+// re-run firmware wake methods as part of a health check.
+bool Events::check_enables(bool repair) {
+    if (!can_check()) return false;
+    auto ensure = [&](const Block& b, uint32_t offset, uint32_t width, uint32_t bits, bool writable) {
+        uint64_t value = 0;
+        const auto space = static_cast<Space>(b.space);
+        if (offset + width > b.len || !m_.access(m_.ctx, space, b.addr + offset, width, false, &value))
+            return false;
+        if ((value & bits) == bits) return true;
+        if (!repair || !writable) return false;
+        value |= bits;
+        return m_.access(m_.ctx, space, b.addr + offset, width, true, &value);
+    };
+    if (!ensure(f_.pm1_control[0], 0, 2, kSciEnable, false)) return false;
+    const uint32_t buttons = (f_.fixed_power_button() ? kPowerButton : 0) |
+                             (f_.fixed_sleep_button() ? kSleepButton : 0);
+    for (const Block& b : f_.pm1_event)
+        if (buttons && b.len && !ensure(b, b.len / 2, 2, buttons, true)) return false;
+    for (const Gpe& g : gpes_) {
+        const Block* b = nullptr;
+        uint32_t bit = 0;
+        if (!locate(g.number, &b, &bit) ||
+            !ensure(*b, b->len / 2 + bit / 8, 1, 1u << (bit & 7), true)) return false;
+    }
+    return true;
+}
+
 void Events::resume() {
     (void)take_hardware();
     for (const Block& b : f_.gpe) {
