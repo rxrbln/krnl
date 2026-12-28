@@ -2388,6 +2388,33 @@ struct ReiserFs {
         if (dir_is_empty(xdir)) (void)unlink_in(xroot, dname, dlen);
     }
 
+    // Creates the root directory (1, 2) STAT_DATA and "."/".." DIRENTRY items in the S+ tree.
+    // Shared by mkfs.reiserfs and fsck.reiserfs (--rebuild-tree).
+    bool create_root_dir(uint32_t now) {
+        if (read_only) return false;
+        static constexpr char kDotNames[] = "...";
+        DirEntry dots[2]{};
+        dots[0] = DirEntry{kDotOffset, kRootParentDirId, kRootObjectId, kDehVisibleBit, 0u, 1u};
+        dots[1] = DirEntry{kDotDotOffset, kRootParentDirId, kRootObjectId, kDehVisibleBit, 1u, 2u};
+        usr::Vec<uint8_t> dbody;
+        if (!pack_dir_item(dots, 2u, kDotNames, dbody)) return false;
+        Inode root{};
+        root.dir_id = kRootParentDirId;
+        root.objectid = kRootObjectId;
+        root.mode = 0040755u;
+        root.nlink = 3u;
+        root.size = dbody.size();
+        root.atime = root.mtime = root.ctime = now;
+        root.blocks = 1u;
+        root.sd_ver = key_fmt;
+        root.is_dir = true;
+        if (!write_inode(root)) return false;
+        if (!put_item(Key{kRootParentDirId, kRootObjectId, kDotOffset, kTypeDirentry},
+                      2u, key_fmt, dbody.data(), dbody.size())) return false;
+        root_inode = root;
+        return true;
+    }
+
     // --- Create / Symlink / Hard Link / Unlink / Rename / Destroy ---
 
     bool create_entry(Inode& dir, const char* name, size_t nlen, uint16_t mode,

@@ -251,27 +251,9 @@ inline bool rebuild_tree_from_leaves(ReiserFs& fs) {
         if (!fs.put_item(hi.key, hi.count_or_free, hi.version, arena.data() + hi.body_off, hi.body_len)) return false;
     }
 
-    // 4. Ensure root directory (1, 2) exists.
+    // 4. Ensure root directory (1, 2) exists using shared ReiserFs::create_root_dir().
     if (!fs.read_inode(kRootParentDirId, kRootObjectId, &fs.root_inode)) {
-        static constexpr char kDotNames[] = "...";
-        DirEntry dots[2]{};
-        dots[0] = DirEntry{kDotOffset, kRootParentDirId, kRootObjectId, kDehVisibleBit, 0u, 1u};
-        dots[1] = DirEntry{kDotDotOffset, kRootParentDirId, kRootObjectId, kDehVisibleBit, 1u, 2u};
-        usr::Vec<uint8_t> dbody;
-        if (!fs.pack_dir_item(dots, 2u, kDotNames, dbody)) return false;
-        Inode root{};
-        root.dir_id = kRootParentDirId;
-        root.objectid = kRootObjectId;
-        root.mode = 0040755u;
-        root.nlink = 3u;
-        root.size = dbody.size();
-        root.blocks = 1u;
-        root.sd_ver = fs.key_fmt;
-        root.is_dir = true;
-        if (!fs.write_inode(root)) return false;
-        if (!fs.put_item(Key{kRootParentDirId, kRootObjectId, kDotOffset, kTypeDirentry},
-                         2u, fs.key_fmt, dbody.data(), dbody.size())) return false;
-        fs.root_inode = root;
+        if (!fs.create_root_dir(fs.now_sec())) return false;
     }
 
     // 5. Rebuild superblock ObjectID map from all STAT_DATA items in the rebuilt tree.

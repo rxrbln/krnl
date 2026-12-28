@@ -9,7 +9,7 @@
 
 #include "common/vec.h"
 #include "common/volume_io.h"
-#include "fs/reiserfs.h"
+#include "fs/reiserfs-srv/reiserfs.h"
 
 namespace reiserfs {
 
@@ -157,89 +157,18 @@ inline const char* make_volume(const usr::VolumeIo& io, const MakeParams& p, Mak
     wr_le32(jh.data() + kJhParams + 0x1C, 0u);
     if (!io.write(io.ctx, static_cast<uint64_t>(j_header_blk) * p.blocksize, jh.data(), p.blocksize)) return "write journal header failed";
 
-    // Build root leaf block containing root directory STAT_DATA + "."/".." DIRENTRY.
-    const bool is_v1 = (p.version == kVersion1);
-    const uint16_t kfmt = is_v1 ? kKeyFmt35 : kKeyFmt36;
-    const size_t dot_slot = is_v1 ? 1u : 8u;
-    const size_t dotdot_slot = is_v1 ? 2u : 8u;
-    const size_t dir_len = 2u * kDeHeadSize + dot_slot + dotdot_slot; // 48 (v3.6) or 35 (v3.5)
-    const size_t sd_len = is_v1 ? kStatDataV1Size : kStatDataV2Size;
-
+    // Initialize empty root leaf block and populate root directory using shared ReiserFs tree engine.
     usr::Vec<uint8_t> root;
     if (!root.resize(p.blocksize)) return "out of memory";
     __builtin_memset(root.data(), 0, p.blocksize);
-
-    const uint16_t sd_loc = static_cast<uint16_t>(p.blocksize - sd_len);
-    const uint16_t dir_loc = static_cast<uint16_t>(sd_loc - dir_len);
-    const size_t used = kBlockHeadSize + 2u * kItemHeadSize + sd_len + dir_len;
     wr_le16(root.data() + kBhLevel, kLeafLevel);
-    wr_le16(root.data() + kBhNrItem, 2u);
-    wr_le16(root.data() + kBhFreeSpace, static_cast<uint16_t>(p.blocksize - used));
-
-    // Item 0: STAT_DATA for root (1, 2)
-    uint8_t* ih0 = root.data() + kBlockHeadSize;
-    encode_key(ih0 + kIhKey, Key{kRootParentDirId, kRootObjectId, 0ULL, kTypeStatData}, kfmt);
-    wr_le16(ih0 + kIhCountOrFree, kMaxUsInt);
-    wr_le16(ih0 + kIhItemLen, static_cast<uint16_t>(sd_len));
-    wr_le16(ih0 + kIhItemLocation, sd_loc);
-    wr_le16(ih0 + kIhVersion, kfmt);
-
-    const uint32_t now32 = static_cast<uint32_t>(p.now);
-    uint8_t* sd = root.data() + sd_loc;
-    if (is_v1) {
-        wr_le16(sd + kSd1Mode, 0040755u);
-        wr_le16(sd + kSd1Nlink, 3u);
-        wr_le16(sd + kSd1Uid, 0u);
-        wr_le16(sd + kSd1Gid, 0u);
-        wr_le32(sd + kSd1Size, static_cast<uint32_t>(dir_len));
-        wr_le32(sd + kSd1Atime, now32);
-        wr_le32(sd + kSd1Mtime, now32);
-        wr_le32(sd + kSd1Ctime, now32);
-        wr_le32(sd + kSd1Blocks, 1u);
-        wr_le32(sd + kSd1FirstDirect, 0xFFFFFFFFu);
-    } else {
-        wr_le16(sd + kSd2Mode, 0040755u);
-        wr_le16(sd + kSd2Attrs, 0u);
-        wr_le32(sd + kSd2Nlink, 3u);
-        wr_le64(sd + kSd2Size, dir_len);
-        wr_le32(sd + kSd2Uid, 0u);
-        wr_le32(sd + kSd2Gid, 0u);
-        wr_le32(sd + kSd2Atime, now32);
-        wr_le32(sd + kSd2Mtime, now32);
-        wr_le32(sd + kSd2Ctime, now32);
-        wr_le32(sd + kSd2Blocks, 1u);
-        wr_le32(sd + kSd2Rdev, 0u);
-    }
-
-    // Item 1: DIRENTRY for root (1, 2) with "." and ".."
-    uint8_t* ih1 = root.data() + kBlockHeadSize + kItemHeadSize;
-    encode_key(ih1 + kIhKey, Key{kRootParentDirId, kRootObjectId, kDotOffset, kTypeDirentry}, kfmt);
-    wr_le16(ih1 + kIhCountOrFree, 2u);
-    wr_le16(ih1 + kIhItemLen, static_cast<uint16_t>(dir_len));
-    wr_le16(ih1 + kIhItemLocation, dir_loc);
-    wr_le16(ih1 + kIhVersion, kfmt);
-
-    uint8_t* d = root.data() + dir_loc;
-    const uint16_t dot_loc = static_cast<uint16_t>(dir_len - dot_slot);
-    const uint16_t dotdot_loc = static_cast<uint16_t>(dot_loc - dotdot_slot);
-    wr_le32(d + 0x00 + kDehOffset, kDotOffset);
-    wr_le32(d + 0x00 + kDehDirId, kRootParentDirId);
-    wr_le32(d + 0x00 + kDehObjectId, kRootObjectId);
-    wr_le16(d + 0x00 + kDehLocation, dot_loc);
-    wr_le16(d + 0x00 + kDehState, kDehVisibleBit);
-    d[dot_loc] = '.';
-
-    wr_le32(d + kDeHeadSize + kDehOffset, kDotDotOffset);
-    wr_le32(d + kDeHeadSize + kDehDirId, kRootParentDirId);
-    wr_le32(d + kDeHeadSize + kDehObjectId, kRootObjectId);
-    wr_le16(d + kDeHeadSize + kDehLocation, dotdot_loc);
-    wr_le16(d + kDeHeadSize + kDehState, kDehVisibleBit);
-    d[dotdot_loc] = '.';
-    d[dotdot_loc + 1u] = '.';
-
+    wr_le16(root.data() + kBhNrItem, 0u);
+    wr_le16(root.data() + kBhFreeSpace, static_cast<uint16_t>(p.blocksize - kBlockHeadSize));
     if (!io.write(io.ctx, static_cast<uint64_t>(actual_root) * p.blocksize, root.data(), p.blocksize)) return "write root block failed";
 
     // Build and write superblock (with initial objectid map [1, 3]).
+    const bool is_v1 = (p.version == kVersion1);
+    const uint32_t now32 = static_cast<uint32_t>(p.now);
     usr::Vec<uint8_t> sb;
     if (!sb.resize(p.blocksize)) return "out of memory";
     __builtin_memset(sb.data(), 0, p.blocksize);
@@ -281,6 +210,27 @@ inline const char* make_volume(const usr::VolumeIo& io, const MakeParams& p, Mak
     wr_le32(sb.data() + sb_hdr + 4u, kRootObjectId + 1u);
 
     if (!io.write(io.ctx, sb_off, sb.data(), p.blocksize)) return "write superblock failed";
+
+    // Populate root directory via shared ReiserFs engine so mkfs and reiserfs-srv share identical encoding.
+    struct IoCtx { const usr::VolumeIo* vio; uint64_t now; } ioc{&io, p.now};
+    ReiserFs fs{};
+    fs.io = BlockIo{
+        &ioc,
+        [](void* c, uint64_t off, uint8_t* dst, size_t len) { auto* x = static_cast<IoCtx*>(c); return x->vio->get(off, dst, len); },
+        [](void* c, uint64_t off, const uint8_t* src, size_t len) { auto* x = static_cast<IoCtx*>(c); return x->vio->put(off, src, len); },
+        [](void*) { return true; },
+        [](void* c) { return static_cast<IoCtx*>(c)->now; },
+        nullptr,
+    };
+    fs.sb_offset = sb_off;
+    fs.sb_block = sb_block;
+    fs.blocksize = p.blocksize;
+    if (!fs.sb_raw.resize(p.blocksize)) return "out of memory";
+    __builtin_memcpy(fs.sb_raw.data(), sb.data(), p.blocksize);
+    fs.parse_sb_fields();
+    fs.read_only = false;
+    if (!fs.level_buf.resize(static_cast<size_t>(kMaxTreeHeight) * p.blocksize) || !fs.init_cache()) return "out of memory";
+    if (!fs.create_root_dir(now32) || !fs.commit_transaction()) return "write root directory failed";
 
     if (out) {
         out->block_count = block_count;
