@@ -67,6 +67,9 @@ bool Events::enable() {
         Node* const prw = a_.child(n, "_PRW");
         const Ptr p = prw ? a_.eval(prw) : Ptr();
         if (!p || p->type != Type::kPkg || p->items.empty() || p->items[0]->type != Type::kInt) return;
+        // A button or lid can share the controller's GPE.
+        if (p->items[0]->num == ec_.gpe && p->items.size() >= 2 &&
+            p->items[1]->type == Type::kInt && p->items[1]->num >= 3) ec_wakes_s3_ = true;
         if (has_id(a_, n, "PNP0C0C") || has_id(a_, n, "PNP0C0D") || has_id(a_, n, "PNP0C0E")) return;
         wake.push(static_cast<uint32_t>(p->items[0]->num));
     });
@@ -117,12 +120,20 @@ bool Events::check_enables(bool repair) {
     for (const Block& b : f_.pm1_event)
         if (buttons && b.len && !ensure(b, b.len / 2, 2, buttons, true)) return false;
     for (const Gpe& g : gpes_) {
+        if (ec_masked_ && !g.method) continue;
         const Block* b = nullptr;
         uint32_t bit = 0;
         if (!locate(g.number, &b, &bit) ||
             !ensure(*b, b->len / 2 + bit / 8, 1, 1u << (bit & 7), true)) return false;
     }
     return true;
+}
+
+void Events::suspend() {
+    // Ordinary EC traffic can wake the machine as soon as it enters S3.
+    if (!ec_.present() || ec_.gpe == ~0u || ec_wakes_s3_) return;
+    set_gpe(ec_.gpe, false);
+    ec_masked_ = true;
 }
 
 void Events::resume() {
@@ -136,6 +147,10 @@ void Events::resume() {
         if (!b.len) continue;
         write(b, 0, 2, kPowerButton | kSleepButton);
         write(b, b.len / 2, 2, on);
+    }
+    if (ec_masked_) {
+        ec_masked_ = false;
+        queries(); // the status clear above may have consumed the EC edge
     }
 }
 

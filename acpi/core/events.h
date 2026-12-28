@@ -22,6 +22,7 @@ public:
     bool enable();        // finds the handlers and turns their events on
     bool can_check() const;
     bool check_enables(bool repair);
+    void suspend();       // mask runtime-only EC notifications for S3
     void resume();        // re-enables GPEs and fixed button events after S3 wake
     void handle();        // after an SCI: everything that is pending
     uint32_t count() const { return static_cast<uint32_t>(gpes_.size()); }
@@ -47,6 +48,7 @@ private:
     const Ec& ec_;
     void (*button_)(void* ctx, Button b);
     usr::Vec<Gpe> gpes_;
+    bool ec_wakes_s3_ = false, ec_masked_ = false;
 };
 
 } // namespace acpi

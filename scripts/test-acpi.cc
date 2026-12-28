@@ -120,6 +120,22 @@ static void test_events(Aml& a) {
     CHECK(e.take_hardware() && h.smi == 0xA0);
     CHECK(e.enable() && h.en == kOn && h.pm1e == 0x300 && e.count() == 3);
     CHECK(e.can_check() && e.check_enables(false));
+    h.en |= 1u << 22;
+    h.q = {0xFF};
+    e.suspend();
+    e.handle();
+    CHECK(e.check_enables(true) && h.en == ((kOn & ~(1u << 0x17)) | (1u << 22)));
+    CHECK(h.pm1e == 0x300 && !h.q.empty());
+    e.resume();
+    CHECK(h.en == kOn && h.q.empty() && e.check_enables(false));
+
+    Ec shared = ec;
+    shared.gpe = 8; // BED0 declares this line as a wake source through S4
+    Events wake(a, m, fa, shared, nullptr);
+    CHECK(wake.enable());
+    wake.suspend();
+    CHECK(h.en & (1u << 8));
+    e.resume();
     h.en = 1u << 9; h.pm1e = 0x400; h.sts = 1u << 3;
     CHECK(!e.check_enables(false) && h.en == (1u << 9) && h.pm1e == 0x400);
     CHECK(e.check_enables(true) && e.check_enables(false));
