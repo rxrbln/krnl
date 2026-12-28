@@ -120,6 +120,10 @@ bool set_pte(Device& d, uint64_t va, uint64_t pte, bool big) {
 }
 
 void tlb_invalidate_all(Device& d) {
+    if (d.vf) { // engine TLBs within this VF are invalidated through the GuC (xe_guc_tlb_inval.c)
+        if (d.guc_ready) (void)guc_tlb_invalidate(d, reg::kGucTlbInvalFull);
+        return;
+    }
     if (d.bcs && d.bcs->ok) engine_tlb_invalidate(*d.bcs);
     if (d.rcs && d.rcs->ok) engine_tlb_invalidate(*d.rcs);
 }
@@ -205,8 +209,26 @@ void csb_process(Engine& e) {
 
 bool engine_reset(Engine& e);
 
+// VF progress adapter for HangWatch: avoids PF-only ACTHD/INSTDONE/RCS MMIO reads and reports LRC ring head.
+struct VfWatchDev {
+    const Device& d;
+    Engine& e;
+    const Sys& sys;
+    uint32_t rd(uint32_t reg) const {
+        return reg == e.base + 0x74 ? ld(lrc_regs(e) + kCtxRingHead + 1) : 0;
+    }
+};
+
 // After a wait of kHangLookUs for request s without result
-bool hung(Engine& e, uint32_t s) { return e.watch.look(*e.d, e.base, e.kind == EngineKind::kRender, ld(hws(e) + kHwsSeqno), s); }
+bool hung(Engine& e, uint32_t s) {
+    if (e.d->vf) {
+        guc_poll(*e.d);
+        if (e.guc_reset_seen) return true;
+        const VfWatchDev vd{*e.d, e, e.d->sys};
+        return e.watch.look(vd, e.base, false, ld(hws(e) + kHwsSeqno), s);
+    }
+    return e.watch.look(*e.d, e.base, e.kind == EngineKind::kRender, ld(hws(e) + kHwsSeqno), s);
+}
 
 // Requests stay below half the ring; entering a half waits for the last request of its previous lap.
 bool ring_enter(Engine& e, uint32_t half) {
@@ -219,6 +241,13 @@ bool ring_enter(Engine& e, uint32_t half) {
 // execlists_submit_ports(): port 1 empty, port 0 our context, then load (L/gt/intel_execlists_submission.c:905-939).
 bool submit(Engine& e) {
     Device& d = *e.d;
+    if (d.vf) {
+        // GuC submission: publish the ring tail in the LRC context image and ask the GuC to schedule the context
+        put(lrc_regs(e) + kCtxRingTail + 1, e.tail);
+        wmb();
+        if (d.bmg) d.wr(reg::kVfCap, 0); // flush WC writes before the GuC reads the context image
+        return guc_submit(d, e);
+    }
     while (!d.wait_for([&] {
         csb_process(e);
         return !e.pending || d.sys.stopping();
@@ -474,20 +503,41 @@ bool engine_reset(Engine& e) {
     e.resetting = true;
     e.watch.restart();
     const uint32_t last = e.seqno + (e.open ? 1u : 0u), hung = ld(hws(e) + kHwsSeqno) + 1, lost = last + 1 - hung, work = e.work;
-    bool ok = domain_reset(d, e.kind, e.base, e.name);
-    if (ok) {
-        e.seqno = e.done = last;
-        put(hws(e) + kHwsSeqno, last);
-        e.tail = e.touched = e.half = e.open = e.half_seqno[0] = e.half_seqno[1] = 0;
-        e.pending = e.active = false, e.first = true;
-        ++e.resets;
-        if (e.kind == EngineKind::kRender) (void)l3_mocs(d);
-        lrc_init(e);
-        engine_hw_init(e);
-        seed_ring(e);
-        engine_tlb_invalidate(e);
-        e.ok = true;
-        ok = e.setup(d);
+    bool ok = false;
+    if (d.vf) {
+        // VF hang recovery: disable/deregister this GuC context (never GDRST, which resets PF and all VFs),
+        // rebuild LRC/ring state, and re-register the context under the same GuC context ID.
+        ok = guc_context_stop(d, e);
+        if (ok) {
+            e.seqno = e.done = last;
+            put(hws(e) + kHwsSeqno, last);
+            e.tail = e.touched = e.half = e.open = e.half_seqno[0] = e.half_seqno[1] = 0;
+            e.pending = e.active = false, e.first = true;
+            ++e.resets;
+            lrc_init(e);
+            seed_ring(e);
+            ok = guc_context_init(d, e) && guc_tlb_invalidate(d, reg::kGucTlbInvalFull);
+            if (ok) {
+                e.ok = true;
+                ok = e.setup(d);
+            }
+        }
+    } else {
+        ok = domain_reset(d, e.kind, e.base, e.name);
+        if (ok) {
+            e.seqno = e.done = last;
+            put(hws(e) + kHwsSeqno, last);
+            e.tail = e.touched = e.half = e.open = e.half_seqno[0] = e.half_seqno[1] = 0;
+            e.pending = e.active = false, e.first = true;
+            ++e.resets;
+            if (e.kind == EngineKind::kRender) (void)l3_mocs(d);
+            lrc_init(e);
+            engine_hw_init(e);
+            seed_ring(e);
+            engine_tlb_invalidate(e);
+            e.ok = true;
+            ok = e.setup(d);
+        }
     }
     e.ok = ok, e.resetting = false;
     e.work = work, e.reset_log.add(hung);
@@ -513,6 +563,15 @@ void stop_hook(FbDev* self) {
     Engine* const engines[] = {d.rcs, d.bcs};
     for (Engine* e : engines)
         if (e) (void)d.wait_for([&] { return engine_poll(*e, request_seqno(*e)); }, 1000000);
+    if (d.vf) {
+        bool stopped = true;
+        for (Engine* e : engines)
+            if (e && !guc_context_stop(d, *e)) stopped = false;
+        if (!guc_ctb_stop(d)) stopped = false;
+        d.log(stopped ? "gt: VF GuC contexts stopped" : "gt: VF GuC teardown incomplete");
+        if (stopped) (void)d.sys.dma_keep(d.bdf, false);
+        return;
+    }
     const bool stopped = engines_stop(d);
     d.log(stopped ? "gt: engines stopped" : "gt: engines do not stop");
     if (stopped) (void)d.sys.dma_keep(d.bdf, false);
@@ -608,6 +667,7 @@ volatile uint8_t* pool_cpu(const Device& d, uint64_t off) {
 }
 
 bool seqno_passed(Engine& e, uint32_t s) {
+    if (e.d->vf) guc_poll(*e.d); // drain GuC G2H events while waiting for the request
     if (static_cast<int32_t>(e.done - s) >= 0) return true;
     e.done = ld(hws(e) + kHwsSeqno);
     return static_cast<int32_t>(e.done - s) >= 0;
@@ -620,6 +680,14 @@ uint32_t seqno_done(Engine& e) {
 
 void engine_dump(Engine& e) {
     Device& d = *e.d;
+    if (d.vf) {
+        d.log(e.name, ~0ull, e.guc_reset_seen ? ": VF reset_seen, guc_id " : ": VF guc_id ", e.guc_id);
+        d.log(e.name, ~0ull, ": LRC head ", ld(lrc_regs(e) + kCtxRingHead + 1));
+        d.log(e.name, ~0ull, ": LRC tail ", ld(lrc_regs(e) + kCtxRingTail + 1));
+        d.log(e.name, ~0ull, ": seqno ", ld(hws(e) + kHwsSeqno));
+        guc_dump(d, e.name);
+        return;
+    }
     if (d.bmg) {
         d.log(e.name, ~0ull, ": ELSP lo ", rd(e, kElsq));
         d.log(e.name, ~0ull, ": ELSP hi ", rd(e, kElsq + 4));
@@ -664,7 +732,17 @@ bool engine_wait(Engine& e, uint32_t s) {
 bool engine_poll(Engine& e, uint32_t s) {
     if (!e.ok || seqno_passed(e, s)) return true;
     if (static_cast<int32_t>(s - e.seqno) > 0 && !request_flush(e)) return true;
-    if (!e.watch.poll(*e.d, e.base, e.kind == EngineKind::kRender, e.done, s)) return false;
+    bool stalled = false;
+    if (e.d->vf) {
+        stalled = e.guc_reset_seen;
+        if (!stalled) {
+            const VfWatchDev vd{*e.d, e, e.d->sys};
+            stalled = e.watch.poll(vd, e.base, false, e.done, s);
+        }
+    } else {
+        stalled = e.watch.poll(*e.d, e.base, e.kind == EngineKind::kRender, e.done, s);
+    }
+    if (!stalled) return false;
     (void)lost(e, s);
     return true;
 }
@@ -782,7 +860,17 @@ uint32_t request_overhead(const Engine& e) { return e.kind == EngineKind::kRende
 void gt_status(FbDev* self, gpu::Vec<char>& out) {
     constexpr uint32_t kRpStat1 = 0x1381b4, kPerfLimitReasons = 0x1381a8, kReasonMask = 0xde3;
     Device& d = dev(self);
-    char m[64];
+    char m[96];
+    if (d.vf) {
+        size_t n = usr::append_str(m, 0, " vf_guc=");
+        n = usr::append_uint(m, n, d.guc_ready ? 1u : 0u);
+        n = usr::append_str(m, n, " guc_errs=");
+        n = usr::append_uint(m, n, d.guc_h2g_errors);
+        n = usr::append_str(m, n, " g2h_st=");
+        n = usr::append_uint(m, n, d.guc_g2h_status);
+        (void)out.append(m, n);
+        return;
+    }
     size_t n = usr::append_str(m, 0, " gt_mhz=");
     n = usr::append_uint(m, n, (d.rd(kRpStat1) >> 11 & 0x1ff) * 50 / 3);
     n = usr::append_str(m, n, " gt_limits=");
@@ -808,6 +896,7 @@ void gt_set_max_clock(Device& d) {
 
 // An earlier instance of the driver may have left engines running on memory that others use next.
 bool engines_stop(Device& d) {
+    if (d.vf) return false; // GDRST resets the whole GT: the PF and every VF
     const FwGuard fw(d, kFwGt | kFwRender);
     if (!fw.ok()) return false;
     if (d.bmg) { // xe do_gt_reset(): GRDOM_FULL clears GuC/boot-firmware engine state too
@@ -826,7 +915,9 @@ bool engines_stop(Device& d) {
 bool gt_init(Device& d) {
     if (!fw_get(d, kFwGt | kFwRender)) return d.fail("gt: forcewake failed"); // held while the engines are in use
     bool pat_mocs_ok = true;
-    if (d.bmg) {
+    if (d.vf) {
+        pat_mocs_ok = false; // the PF's xe/GuC owns the shared PAT/MOCS tables, a VF must not write them
+    } else if (d.bmg) {
         // Xe2 PAT entries 0..31 (xe_pat.c xe2_pat_table; MCR registers, entries 16..19 reserved).
         static constexpr uint32_t kPatXe2[] = {
             0x00C, 0x00E, 0x00F, 0x03C, 0x032, 0x03E, 0x41C, 0x033, 0x030, 0x20C, 0x230, 0x61C, 0x23C, 0x000, 0x200, 0x614,
@@ -851,12 +942,12 @@ bool gt_init(Device& d) {
         static constexpr uint32_t kPat[] = {3, 1, 2, 0, 3, 3, 3, 3}; // WB, WC, WT, UC (L/gt/intel_gtt.c:540-551)
         for (uint32_t i = 0; i < 8; ++i) d.wr(kPatIndex + 4 * i, kPat[i]);
     }
-    if (!l3_mocs(d)) pat_mocs_ok = false;
+    if (!d.vf && !l3_mocs(d)) pat_mocs_ok = false;
     if (d.gmd() && pat_mocs_ok) d.log("gt: PAT/MOCS readback ok");
     if (!(d.ppgtt = gpu::make<Ppgtt>()) || !(d.ppgtt->root = table_page(d))) return d.fail("gt: PPGTT allocation failed");
     for (const Mem& m : d.maps)
         if (!ppgtt_map(d, m)) return d.fail("gt: PPGTT mapping failed");
-    gt_set_max_clock(d);
+    if (!d.vf) gt_set_max_clock(d);
     d.base.hw_status = gt_status, d.base.hw_stop = stop_hook, d.base.hw_rest = rest_hook;
     d.on_map = on_map;
     d.on_unmap = on_unmap;
@@ -872,9 +963,14 @@ bool engine_start(Device& d, Engine& e) {
     fill_page(d, e.hwsp, 0);
     if (!ggtt_map(d, e.hwsp) || !ggtt_map(d, e.ring) || !ggtt_map(d, e.lrc)) return d.fail("engine: GGTT mapping failed");
     lrc_init(e);
-    engine_hw_init(e);
-    seed_ring(e);
-    engine_tlb_invalidate(e);
+    if (d.vf) { // no engine MMIO: register the LRC context with the GuC instead (guc.cc)
+        seed_ring(e);
+        if (!guc_context_init(d, e)) return false;
+    } else {
+        engine_hw_init(e);
+        seed_ring(e);
+        engine_tlb_invalidate(e);
+    }
     e.ok = true;
     return true;
 }

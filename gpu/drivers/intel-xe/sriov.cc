@@ -16,8 +16,11 @@ using namespace reg;
 
 uint32_t hxg_request(uint32_t action) { return (kHxgTypeRequest << kHxgTypeShift) | action; }
 
-// One synchronous VF -> GuC request answered in the VF scratch registers.
-bool vf_guc_send(Device& d, const uint32_t* req, uint32_t len, uint32_t* resp) {
+} // namespace
+
+// One synchronous VF -> GuC request answered in the VF scratch registers (xe_guc.c xe_guc_mmio_send_recv).
+bool vf_guc_mmio_send(Device& d, const uint32_t* req, uint32_t len, uint32_t* resp) {
+    using namespace reg;
     if (!len || len > kVfSwFlags) return false;
     uint32_t header = 0, sleep_ms = 1;
     for (uint32_t attempt = 0; attempt < 64; ++attempt) {
@@ -70,11 +73,13 @@ bool vf_guc_send(Device& d, const uint32_t* req, uint32_t len, uint32_t* resp) {
     return d.fail("vf: GuC MMIO request retries exhausted");
 }
 
+namespace {
+
 // Single KLV query (guc_action_query_single_klv): len dwords, 1 or 2.
 bool vf_guc_klv(Device& d, uint32_t key, uint32_t len, uint64_t& value) {
     const uint32_t req[kVfSwFlags] = {hxg_request(kGucActionVfQuerySingleKlv), key & 0xffff};
     uint32_t resp[kVfSwFlags]{};
-    if (!vf_guc_send(d, req, 2, resp)) return false;
+    if (!vf_guc_mmio_send(d, req, 2, resp)) return false;
     if (((resp[0] >> 16) & 0xfff) || (resp[0] & 0xffff) != len) {
         d.log("vf: GuC KLV ", key, " unexpected reply ", resp[0]);
         return false;
@@ -90,12 +95,12 @@ bool vf_guc_init(Device& d) {
     // Clear stale GuC VF state (vf_reset_guc_state)
     const uint32_t reset = hxg_request(kGucActionVfReset);
     uint32_t resp[kVfSwFlags]{};
-    if (!vf_guc_send(d, &reset, 1, resp) || (resp[0] & kHxgData0Mask)) return d.fail("vf: GuC VF reset failed");
+    if (!vf_guc_mmio_send(d, &reset, 1, resp) || (resp[0] & kHxgData0Mask)) return d.fail("vf: GuC VF reset failed");
 
     // Interface version 1.2 is the minimum with the GMD_ID KLV (vf_minimum_guc_version)
     const uint32_t want = 1u << 16 | 2u << 8; // branch 0, major 1, minor 2
     const uint32_t ver_req[kVfSwFlags] = {hxg_request(kGucActionVfMatchVersion), want};
-    if (!vf_guc_send(d, ver_req, 2, resp) || (resp[0] & kHxgData0Mask)) return d.fail("vf: GuC version handshake failed");
+    if (!vf_guc_mmio_send(d, ver_req, 2, resp) || (resp[0] & kHxgData0Mask)) return d.fail("vf: GuC version handshake failed");
     d.vf_guc_ver = resp[1];
     d.log("vf: GuC interface version ", d.vf_guc_ver);
     const uint32_t branch = (d.vf_guc_ver >> 24) & 0xff;
@@ -111,8 +116,11 @@ bool vf_guc_init(Device& d) {
     d.log("vf: LMEM bytes ", d.vf_lmem_size);
     d.log("vf: GGTT start ", d.vf_ggtt_start, " size ", d.vf_ggtt_size);
     uint64_t ctx = 0, dbs = 0, tiles = 0;
-    if (vf_guc_klv(d, kKlvVfNumContexts, 1, ctx) && vf_guc_klv(d, kKlvVfNumDoorbells, 1, dbs))
-        d.log("vf: contexts ", ctx, " doorbells ", dbs);
+    if (vf_guc_klv(d, kKlvVfNumContexts, 1, ctx)) {
+        d.guc_ids = static_cast<uint32_t>(ctx);
+        d.log("vf: contexts ", ctx);
+    }
+    if (vf_guc_klv(d, kKlvVfNumDoorbells, 1, dbs)) d.log("vf: doorbells ", dbs);
     if (vf_guc_klv(d, kKlvVfTileMask, 1, tiles)) d.log("vf: tile mask ", tiles);
     return true;
 }

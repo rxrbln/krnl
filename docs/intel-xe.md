@@ -1053,9 +1053,15 @@ Working status 2026-12-21 (QEMU with the real B70 PF passed through; real-hardwa
   size and its GGTT slice from the PF's GuC over the VF MMIO HXG mailbox (`sriov.cc`): reset (`0x5507`), version
   1.2 handshake (`0x5500`), single KLV query (`0x5509`) using scratch registers `VF_SW_FLAG(0..3)` (`0x190240`)
   and `GUC_HOST_INTERRUPT` (`0x1901f0`); KLVs `0x3000` GMD_ID, `0x0001`/`0x0002` GGTT start/size, `0x0003` LMEM
-  size. The VF heaps use that LMEM size and only PTEs inside the VF's GGTT slice are written; GGTT flushes are
-  skipped (the descriptor is PF-only). Engine bring-up stays off on VFs: it needs GuC submission, so a VF serves
-  the headless framebuffer and gpu-srv's software paths only.
+  size. The VF heaps use that LMEM size and only PTEs inside the VF's GGTT slice are written; GGTT/engine TLB
+  invalidations go to the GuC (`XE_GUC_ACTION_TLB_INVALIDATION`, wait for `TLB_INVALIDATION_DONE`).
+  VF contexts are submitted through the PF's GuC (`guc.cc`): H2G/G2H CTB rings in LMEM+GGTT registered with
+  `HOST2GUC_SELF_CFG` (`0x0902`-`0x0907`) and enabled with `HOST2GUC_CONTROL_CTB` (with H2G flow control, modulo
+  wrap-around, G2H bounds validation, WC flushes, and context reset / CAT error handling); `REGISTER_CONTEXT`
+  (`0x4502`) with the LRC descriptor, `UPDATE_CONTEXT_POLICIES` (`0x100B`), `SCHED_CONTEXT_MODE_SET` (`0x1001`) and
+  `SCHED_CONTEXT` (`0x1000`) after publishing the ring tail in the LRC image. Completion uses the same in-ring
+  seqno store as the PF. Hang recovery and shutdown disable/deregister VF contexts (`0x4503`), disable CTB, and
+  issue `VF_RESET` without touching `GDRST`, engine MMIO, or shared PAT/MOCS registers.
 - **Forcewake:** GT ack moved to `0xDFC`, first GT has only GT+Render domains (`kFwGt`, `kFwRender`).
 - **GGTT:** heap starts at 4 MiB (WOPCM); LMEM GGTT PTEs select PAT index 2 (`WB`) with bit 53. Flushes also
   use the GuC TLB invalidation descriptor (`0xCF80` bit 6, `0xCF7C` bit 0) when GuC is not running.

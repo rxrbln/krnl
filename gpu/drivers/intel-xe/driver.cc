@@ -208,7 +208,10 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     fw_init(d);
     if (d.mtl && !mtl_topology(d)) return nullptr;
     if (d.vf) {
-        // VFs reset through the GuC: GDRST resets the whole GT, the PF (and its display) and every other VF
+        // vf_guc_init() already issued VF_RESET; keep DMA memory pinned across crashes like PF.
+        const int32_t kept = d.sys.dma_keep(d.bdf, true);
+        if (kept == abi::kErrPerm) return d.fail("probe: another driver has the device"), nullptr;
+        if (kept < 0) d.log("probe: memory is not kept after a crash, error ", static_cast<uint32_t>(-kept));
     } else if (engines_stop(d)) { // the display only reads LMEM: nothing uses memory of an earlier driver now
         const int32_t kept = d.sys.dma_keep(d.bdf, true);
         if (kept == abi::kErrPerm) return d.fail("probe: another driver has the device"), nullptr;
@@ -228,6 +231,10 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         }
     }
     if (!ggtt_init(d, d.igpu ? d.ggtt_size / kPage * 8 : kRegBytes - kGsmOffset) || !pool_init(d)) return nullptr;
+    if (d.vf && !guc_ctb_init(d)) { // VF submission: CTB channel to the PF's GuC (guc.cc)
+        (void)d.sys.dma_keep(d.bdf, false);
+        return nullptr;
+    }
 
     FbDev& b = d.base;
     b.name = "intel-xe";
@@ -249,11 +256,8 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     set_info(d, "", b.height);
     if (d.gop_fb || d.fw_pipe >= 0) set_info(d, " gop-fb");
     if (!display_connected(d)) set_info(d, " no monitor");
-    if (d.vf) {
-        // VF engines are scheduled through the PF's GuC (Linux xe VFs require GuC submission); krnl drives the rings
-        // directly, so engine bring-up is skipped on VFs (docs/intel-xe.md)
-        set_info(d, " vf");
-    } else if (!gt_init(d)) {
+    if (d.vf) set_info(d, " vf");
+    if (!gt_init(d)) {
         set_info(d, " gt failed: ");
         set_info(d, d.status);
     } else {
@@ -267,7 +271,7 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         sysmem_hook(d);
         if (rcs_init(d)) {
             set_info(d, " rcs");
-            if (d.bmg && !d.vf) {
+            if (d.bmg) {
                 set_info(d, " 3d sw"); // Xe2 3D pipeline state not implemented yet: gpu-srv software fallback
             } else if (render_init(d) && rect_init(d)) {
                 render_hook(d);

@@ -248,8 +248,9 @@ bool ggtt_map(Device& d, Mem& m, uint64_t align) {
 // Xe2 uses the GuC TLB invalidation descriptor registers when GuC isn't running (xe_guc_tlb_inval.c:92-97), 12.70
 // GUC_TLB_INV_CR of both GTs (guc_ggtt_invalidate(), intel_ggtt.c:241-259).
 void ggtt_flush(Device& d) {
-    if (d.vf) { // post PTE writes within the VF's own GGTT slice; TLB invalidation descriptor is PF-only
+    if (d.vf) { // post PTE writes within the VF's own GGTT slice, then invalidate GuC's GGTT TLB once CTB is up
         (void)d.mmio.rd(static_cast<uint32_t>(kGsmOffset + (d.vf_ggtt_start >> 12) * 8));
+        if (d.guc_ready) (void)guc_tlb_invalidate(d, reg::kGucTlbInvalGuc);
         return;
     }
     (void)d.mmio.rd(kGsmOffset);

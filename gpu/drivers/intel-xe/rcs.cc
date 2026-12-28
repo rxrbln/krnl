@@ -193,8 +193,17 @@ void emit_barrier(Engine& e) {
 // First request: context workarounds, L3 allocation and the 3D pipeline; the context image saves them.
 bool first_request(Device& d) {
     Engine& e = *d.rcs;
-    engine_workarounds(d);
     if (d.r3d) d.r3d->d16 = -1;
+    if (d.vf) {
+        // VF cannot read PF chicken registers or reprogram global L3 allocation; just select the 3D pipeline.
+        if (!ring_begin(e, 6 + 2 + request_overhead(e))) return false;
+        emit_request_start(e);
+        emit_barrier(e);
+        ring_emit(e, kPipelineSelect3d);
+        ring_emit(e, kMiNoop);
+        return request_end(e) && engine_idle(e);
+    }
+    engine_workarounds(d);
     usr::Vec<Wa> wa;
     if (!ctx_workarounds(d, wa)) return d.fail("rcs: out of memory");
     const uint32_t n = static_cast<uint32_t>(wa.size()), mesh = d.mtl ? 4 : 0;
@@ -261,6 +270,7 @@ uint32_t read_reg(Device& d, uint32_t reg) {
 
 // Frequency of the timestamps: the crystal clock divided by the CTC shift, or the display reference
 uint32_t clock_hz(Device& d) {
+    if (d.vf) return 0; // CTC/RPM clock registers are PF-only on SR-IOV VFs
     if (read_reg(d, reg::kCtcMode) & 1) {
         const uint32_t v = read_reg(d, reg::kTimestampOverride);
         return ((v & 0x3ff) + 1) * 1000000 + 1000000 / ((v >> 12 & 0xf) + 1);
@@ -271,6 +281,7 @@ uint32_t clock_hz(Device& d) {
 }
 
 bool clock_read(Device& d, uint64_t& ticks) {
+    if (d.vf) return false; // RCS_TIMESTAMP MMIO is PF-only on SR-IOV VFs
     FwGuard fw(d, fw_domains_for(reg::kRcsTimestamp));
     if (!fw.ok()) return false;
     uint32_t hi, lo;
@@ -281,8 +292,10 @@ bool clock_read(Device& d, uint64_t& ticks) {
 }
 
 bool rcs_init(Device& d) {
-    if (!d.mtl && !mcr_init(d)) return false; // 12.70 on: every MCR access is steered explicitly
-    gt_workarounds(d);
+    if (!d.vf) { // VFs can't access the shared GT MMIO registers; the PF's xe/GuC set them up
+        if (!d.mtl && !mcr_init(d)) return false; // 12.70 on: every MCR access is steered explicitly
+        gt_workarounds(d);
+    }
     auto* e = gpu::make<Engine>();
     if (!e) return d.fail("rcs: out of memory");
     e->name = "rcs0", e->kind = EngineKind::kRender, e->base = T::RENDER_RING_BASE, e->tlb_inv = T::GEN12_GFX_TLB_INV_CR;
