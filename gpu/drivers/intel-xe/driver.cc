@@ -13,7 +13,6 @@ namespace fb {
 namespace xe {
 namespace {
 
-constexpr uint64_t kRegBytes = 16ull << 20;        // BAR0: registers [0, 8 MiB), GSM [8 MiB, 16 MiB)
 constexpr uint64_t kDriverLmem = 32ull << 20;      // CPU-visible LMEM kept for driver objects and page tables
 constexpr uint64_t kDriverGgtt = 16ull << 20;      // GGTT space kept for driver objects
 constexpr uint64_t kPoolAlign = kBigPage;
@@ -180,12 +179,18 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.log(d.mtl ? "mtl" : plat->name, ~0ull, ": probe");
     d.log("probe: device ", pinfo.device, " BAR2 bytes ", d.lmem_bar);
     d.log("probe: bar0 flags ", pinfo.bar[0].flags, " bar2 flags ", pinfo.bar[2].flags);
-    if (d.bmg) d.log("probe: Battlemage GMD_ID ", d.rd(0x0d8c), d.vf ? " VF" : " PF");
+    if (d.bmg) {
+        if (d.vf) d.log("probe: Battlemage VF"); // GMD_ID is MBZ on VFs: queried from the GuC below (xe_pci.c read_gmdid)
+        else d.log("probe: Battlemage GMD_ID ", d.rd(0x0d8c), " PF");
+    }
     if (!(pinfo.bar[2].flags & abi::kPciBarWc)) d.log("probe: BAR2 is not write-combining, uploads are slow");
     if (d.mtl && !mtl_identify(d)) return nullptr;
 
-    // pcode reports uncore init complete; until then MMIO and LMEM accesses are blocked (xe_device.c:790-818).
-    if (!d.vf) {
+    if (d.vf) {
+        // VFs have no pcode or forcewake: GMD_ID, LMEM size and the GGTT slice come from the PF's GuC (sriov.cc)
+        if (!vf_guc_init(d)) return nullptr;
+    } else {
+        // pcode reports uncore init complete; until then MMIO and LMEM accesses are blocked (xe_device.c:790-818).
         if (!mmio_alive(d)) {
             d.log("probe: MMIO not alive, FORCEWAKE_MT ", d.rd(reg::kForcewakeMt));
             return nullptr;
@@ -199,7 +204,9 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
     fw_init(d);
     if (d.mtl && !mtl_topology(d)) return nullptr;
-    if (engines_stop(d)) { // the display only reads LMEM: nothing uses memory of an earlier driver now
+    if (d.vf) {
+        // VFs reset through the GuC: GDRST resets the whole GT, the PF (and its display) and every other VF
+    } else if (engines_stop(d)) { // the display only reads LMEM: nothing uses memory of an earlier driver now
         const int32_t kept = d.sys.dma_keep(d.bdf, true);
         if (kept == abi::kErrPerm) return d.fail("probe: another driver has the device"), nullptr;
         if (kept < 0) d.log("probe: memory is not kept after a crash, error ", static_cast<uint32_t>(-kept));
@@ -239,7 +246,11 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     set_info(d, "", b.height);
     if (d.gop_fb || d.fw_pipe >= 0) set_info(d, " gop-fb");
     if (!display_connected(d)) set_info(d, " no monitor");
-    if (!gt_init(d)) {
+    if (d.vf) {
+        // VF engines are scheduled through the PF's GuC (Linux xe VFs require GuC submission); krnl drives the rings
+        // directly, so engine bring-up is skipped on VFs (docs/intel-xe.md)
+        set_info(d, " vf");
+    } else if (!gt_init(d)) {
         set_info(d, " gt failed: ");
         set_info(d, d.status);
     } else {

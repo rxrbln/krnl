@@ -1048,8 +1048,14 @@ Working status 2026-12-21 (QEMU with the real B70 PF passed through; real-hardwa
 - **PCI IDs:** `8086:E212` (Arc Pro B50) and `8086:E223` (Arc Pro B70), GMD_ID `0x05008000` (graphics 20.02 Xe2_HPG).
   The native driver is probed by default. If the UEFI GOP framebuffer is on this GPU but cannot be adopted (see
   Display), the probe declines so gpu-srv keeps its `boot-fb`; `intel_xe_bmg=1` forces headless takeover.
-- **PF/VF:** `VF_CAP` (`0x1901f8` bit 0) detects a VF. VFs skip pcode, `LMEM_INIT` and forcewake register access.
-  Engine bring-up is exercised on the PF only; the VF needs the GuC-relay path and is untested.
+- **PF/VF:** `VF_CAP` (`0x1901f8` bit 0) detects a VF. VFs skip pcode, `LMEM_INIT`, forcewake register access and
+  `GDRST` (it resets the whole GT). A VF reads no `GMD_ID` (MBZ) and no `GSMBASE`: it obtains `GMD_ID`, its LMEM
+  size and its GGTT slice from the PF's GuC over the VF MMIO HXG mailbox (`sriov.cc`): reset (`0x5507`), version
+  1.2 handshake (`0x5500`), single KLV query (`0x5509`) using scratch registers `VF_SW_FLAG(0..3)` (`0x190240`)
+  and `GUC_HOST_INTERRUPT` (`0x1901f0`); KLVs `0x3000` GMD_ID, `0x0001`/`0x0002` GGTT start/size, `0x0003` LMEM
+  size. The VF heaps use that LMEM size and only PTEs inside the VF's GGTT slice are written; GGTT flushes are
+  skipped (the descriptor is PF-only). Engine bring-up stays off on VFs: it needs GuC submission, so a VF serves
+  the headless framebuffer and gpu-srv's software paths only.
 - **Forcewake:** GT ack moved to `0xDFC`, first GT has only GT+Render domains (`kFwGt`, `kFwRender`).
 - **GGTT:** heap starts at 4 MiB (WOPCM); LMEM GGTT PTEs select PAT index 2 (`WB`) with bit 53. Flushes also
   use the GuC TLB invalidation descriptor (`0xCF80` bit 6, `0xCF7C` bit 0) when GuC is not running.

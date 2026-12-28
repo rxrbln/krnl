@@ -58,6 +58,20 @@ uint64_t map_align(uint64_t size, uint64_t align) {
 // LMEM is [0, GSMBASE) with the stolen DSM at its top; [0, 1 MiB) is legacy low memory
 // (intel_region_lmem.c:153-254, i915_gem_stolen.c:930-992).
 bool lmem_init(Device& d) {
+    if (d.vf) { // the PF provisions the VF's LMEM through GuC: GSMBASE reads 0, no stolen memory (xe_vram.c tile_vram_size)
+        d.lmem_size = d.vf_lmem_size;
+        if (d.lmem_size <= 2 * kLmemReserved || (d.lmem_size & (kPage - 1))) return d.fail("lmem: implausible VF LMEM size");
+        d.gsm_base = d.lmem_size, d.dsm_base = 0;
+        d.lmem_end = d.lmem_size;
+        if (d.lmem_bar > d.lmem_end) d.lmem_bar = d.lmem_end;
+        if (d.lmem_bar <= kLmemReserved) return d.fail("lmem: BAR2 window too small");
+        if (!d.cpu_heap.init(kLmemReserved, d.lmem_bar - kLmemReserved)) return d.fail("lmem: heap init failed");
+        if (d.lmem_end > d.lmem_bar && !d.gpu_heap.init(d.lmem_bar, d.lmem_end - d.lmem_bar))
+            return d.fail("lmem: heap init failed");
+        d.log("lmem: VF size ", d.lmem_size);
+        d.log("lmem: CPU-visible bytes ", d.lmem_bar, " usable end ", d.lmem_end);
+        return true;
+    }
     d.gsm_base = d.mmio.rd64(reg::kGsmBase);
     d.dsm_base = d.mmio.rd64(reg::kDsmBase) & reg::kBdsmMask;
     d.lmem_size = d.gsm_base;
@@ -135,23 +149,31 @@ void igpu_fw_release(Device& d) {
 // The GSM window is the upper half of BAR0 (intel_ggtt.c:1181-1215); every PTE starts at a zeroed scratch page.
 // GGTT offset 0 and the last page stay unused (pin_bias, scratch tail; intel_ggtt.c:861-958).
 bool ggtt_init(Device& d, uint64_t gsm_bytes) {
-    d.ggtt_size = gsm_bytes / 8 * kPage;
+    if (d.vf) { // the PF provisions the VF's GGTT slice through GuC: never touch PTEs outside it (vf_get_ggtt_info)
+        const uint64_t max = (kRegBytes - kGsmOffset) / 8 * kPage;
+        if (!d.vf_ggtt_size || (d.vf_ggtt_start & (kPage - 1)) || (d.vf_ggtt_size & (kPage - 1)) ||
+            d.vf_ggtt_start > max || d.vf_ggtt_size > max - d.vf_ggtt_start)
+            return d.fail("ggtt: implausible VF GGTT range");
+        d.ggtt_size = d.vf_ggtt_size;
+    } else {
+        d.ggtt_size = gsm_bytes / 8 * kPage;
+    }
     if (d.ggtt_size < 64 * kPage) return d.fail("ggtt: GSM window too small");
     if (d.igpu) write_ptes(d, d.region, d.region, d.lmem_end - d.region); // the aperture shows the region from now on
     d.scratch = lmem_alloc(d, kPage, kPage, true);
     if (!d.scratch) return d.fail("ggtt: no scratch page");
     for (uint64_t i = 0; i < kPage; i += 4) *reinterpret_cast<volatile uint32_t*>(cpu_ptr(d, d.scratch.lmem) + i) = 0;
     const uint64_t pte = ggtt_pte(d, d.scratch.lmem);
-    for (uint64_t e = 0; e < d.ggtt_size / kPage; ++e) {
-        const uint64_t at = e * kPage;
+    const uint64_t lo = d.vf ? d.vf_ggtt_start : 0, hi = lo + d.ggtt_size;
+    for (uint64_t at = lo; at < hi; at += kPage) {
         if (d.igpu && ((at >= d.region && at < d.lmem_end) || (at >= d.fw_gtt && at < d.fw_gtt + d.fw_bytes))) continue;
         set_ggtt(d, at, pte);
     }
     ggtt_flush(d);
     // DGFX WOPCM occupies the first 4 MiB of the GGTT (xe_ggtt_init_early sets ggtt_start = wopcm).
     // Integrated: the region maps itself, mappings of other memory go above it.
-    const uint64_t start = d.bmg ? 4ull << 20 : d.igpu ? d.lmem_end : kPage;
-    if (!d.ggtt_heap.init(start, d.ggtt_size - start - kPage)) return d.fail("ggtt: heap init failed");
+    const uint64_t start = d.vf ? lo : d.bmg ? 4ull << 20 : d.igpu ? d.lmem_end : kPage;
+    if (!d.ggtt_heap.init(start, hi - start - kPage)) return d.fail("ggtt: heap init failed");
     if (d.gop_fb && !d.igpu) d.ggtt_heap.reserve(d.scanout.gtt, d.scanout.size);
     d.log("ggtt: size ", d.ggtt_size, " start ", start);
     return true;
@@ -226,6 +248,7 @@ bool ggtt_map(Device& d, Mem& m, uint64_t align) {
 // GUC_TLB_INV_CR of both GTs (guc_ggtt_invalidate(), intel_ggtt.c:241-259).
 void ggtt_flush(Device& d) {
     (void)d.mmio.rd(kGsmOffset);
+    if (d.vf) return; // Linux VFs invalidate through the GuC relay (xe_guc_tlb_inval.c); the descriptor is PF-only
     if (d.igpu) d.wr(reg::kGfxFlshCnt, 1);
     if (d.mtl) {
         constexpr uint32_t kGucTlbInvCr = 0xcee8;
