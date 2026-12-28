@@ -78,6 +78,8 @@ struct SynTrial {
 int32_t syn_trial(abi::IoRing& ring, const EventSink& sink, bool cancel, bool pointer = false);
 
 struct Ps2AuxStats {
+    uint32_t configurations = 0;
+    bool keyboard_ack = false;
     SynTrial trial{};
     bool elan = false;
     uint32_t elan_id = 0, elan_fw = 0;
@@ -127,6 +129,7 @@ struct GameportDev {
 };
 
 HidDev* probe_ps2(abi::IoRing& ring);
+bool retry_ps2(abi::IoRing& ring, const Ps2AuxStats* expected);
 HidDev* probe_i2c_hid(abi::IoRing& ring);
 HidDev* probe_apple_spi_hid(abi::IoRing& ring);
 HidDev* probe_apple_dockchannel_hid(abi::IoRing& ring);

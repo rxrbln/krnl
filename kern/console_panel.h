@@ -10,6 +10,7 @@ struct ConsolePanel {
     static constexpr uint32_t kPanelOn = 1, kBacklight = 4;
     volatile uint32_t* edp = nullptr;
     volatile uint32_t* control = nullptr;
+    volatile uint32_t* frame = nullptr;
     uint32_t owner = 0;
 
     bool ready() const {

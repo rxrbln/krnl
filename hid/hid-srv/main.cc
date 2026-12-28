@@ -188,6 +188,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
     auto panel = [&](uint32_t op) { return panel_rc(op) == 0; };
     const bool have_panel = hw_poll && panel(abi::kPanelProbe);
+    usr::PmHook scanout;
+    if (have_panel) (void)scanout.init(ring, "51-scanout");
+    uint32_t configurations = 0;
+    bool keyboard = false, stream = false, pointer = false, elan = false;
     auto& idle = state.display;
     uint32_t kbd_clients = 0, mouse_clients = 0;
     int32_t consctl_fd = -1;
@@ -274,10 +278,31 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         polled.update(ring, events_of);
         const int32_t r = usr::ipc_recv(ring, recv);
         if (r <= 0) continue;
-        if (pm.handle(
+        if (have_panel && scanout.handle_checked(ring, msg,
+                [] { return 0; }, [] { return 0; },
+                [&]() -> int32_t {
+                    const int32_t start = panel_rc(abi::kPanelFrame);
+                    if (start == abi::kErrBusy) return abi::kErrNotImpl; // GPU takeover
+                    if (start < 0) return start;
+                    for (int i = 0; i < 5; ++i) {
+                        usr::sleep_ms(ring, 20);
+                        const int32_t next = panel_rc(abi::kPanelFrame);
+                        if (next == abi::kErrBusy) return abi::kErrNotImpl; // GPU takeover
+                        if (next < 0) return next;
+                        if (next != start) return abi::kErrOk;
+                    }
+                    return abi::kErrIo;
+                }, [&] { return panel_rc(abi::kPanelWake); })) continue;
+        if (pm.handle_checked(
                 ring, msg,
                 [&]() -> int32_t {
                     state.held_key = {};
+                    const auto* aux = drv ? drv->ps2_aux : nullptr;
+                    configurations = aux ? aux->configurations : 0;
+                    keyboard = aux && aux->keyboard_ack;
+                    stream = aux && aux->ack && aux->stream_ack;
+                    pointer = aux && aux->trial.active && aux->trial.pointer;
+                    elan = aux && aux->elan;
                     if (drv && drv->suspend) drv->suspend(drv, ring);
                     usr::KlogLine(ring).s("hid-srv: pm suspended");
                     return abi::kErrOk;
@@ -289,6 +314,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                     if (have_panel) (void)panel(abi::kPanelWake);
                     usr::KlogLine(ring).s("hid-srv: pm resumed");
+                    return abi::kErrOk;
+                },
+                [&]() -> int32_t {
+                    if (!keyboard && !stream && !pointer && !elan) return abi::kErrNotImpl;
+                    const auto* aux = drv->ps2_aux;
+                    if (!aux || aux->configurations == configurations) return abi::kErrIo;
+                    if (keyboard && !aux->keyboard_ack) return abi::kErrIo;
+                    if (stream && !(aux->ack && aux->stream_ack)) return abi::kErrIo;
+                    if (pointer && !(aux->trial.active && aux->trial.pointer && aux->stream_ack))
+                        return abi::kErrIo;
+                    if (elan && !aux->elan) return abi::kErrIo;
+                    return abi::kErrOk;
+                },
+                [&]() -> int32_t {
+                    if (!drv || !hid::retry_ps2(ring, drv->ps2_aux)) return abi::kErrNotImpl;
+                    start_pad(ring, sink);
                     return abi::kErrOk;
                 })) {
             continue;

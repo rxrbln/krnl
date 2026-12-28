@@ -451,7 +451,7 @@ static int32_t console_panel(Task* t, uint64_t op) {
     if ((t->caps & caps) != caps) return abi::kErrPerm;
     if (panel.owner && panel.owner != t->pid) return abi::kErrBusy;
     if (op == abi::kPanelWake) return panel.wake() ? 0 : abi::kErrIo;
-    if (op != abi::kPanelProbe && op != abi::kPanelBlank) return abi::kErrInval;
+    if (op != abi::kPanelProbe && op != abi::kPanelBlank && op != abi::kPanelFrame) return abi::kErrInval;
     if (!g_boot->fb_phys || !g_hal->map_mmio) return abi::kErrNotImpl;
     for (const auto& d : g_pci_devs) {
         if (!is_console_panel_dev(d)) continue;
@@ -462,6 +462,15 @@ static int32_t console_panel(Task* t, uint64_t op) {
         const auto base = g_boot->pci_mem_phys + bar.addr;
         if (!panel.edp) panel.edp = static_cast<volatile uint32_t*>(g_hal->map_mmio(base + ConsolePanel::kEdp, 4));
         if (!panel.control) panel.control = static_cast<volatile uint32_t*>(g_hal->map_mmio(base + ConsolePanel::kControl, 4));
+        if (op == abi::kPanelFrame) {
+            // Same ownership and platform checks as backlight control. A
+            // positive count is not proof of scanout until it changes.
+            if (!panel.ready()) return abi::kErrIo;
+            if (!panel.frame) panel.frame = static_cast<volatile uint32_t*>(g_hal->map_mmio(base + 0x70040, 4));
+            if (!panel.frame) return abi::kErrNotImpl;
+            const auto frame = *panel.frame;
+            return frame == ~0u ? abi::kErrIo : static_cast<int32_t>(frame & 0x7fffffffu);
+        }
         if (!panel.ready()) return abi::kErrNotImpl;
         if (op == abi::kPanelProbe) return 0;
         return panel.blank(t->pid) ? 0 : abi::kErrIo;

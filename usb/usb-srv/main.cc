@@ -657,7 +657,25 @@ int32_t receive(const abi::Sqe& recv) {
     return r;
 }
 
+// Compare PCI host and physical port chain, never the address assigned
+// during enumeration. A missing device may also have been unplugged.
+struct ResumeDevice {
+    uint32_t host;
+    uint8_t ports[kMaxDepth + 1]{};
+    uint8_t ids[4]{}; // VID and PID
+    bool operator==(const ResumeDevice&) const = default;
+};
+
+ResumeDevice resume_device(const Device* d) {
+    ResumeDevice key{d->host->pci_bdf};
+    for (unsigned i = 0; i < 4; ++i) key.ids[i] = d->desc[8 + i];
+    for (; d; d = d->parent) key.ports[d->depth] = d->port + 1;
+    return key;
+}
+
 [[noreturn]] void serve(uint32_t pid) {
+    usr::Vec<ResumeDevice> expected;
+    bool complete = false;
     (void)usr::take_stop_requests(g_ring);
     usr::PmHook pm;
     (void)pm.init(g_ring, "40-usb");
@@ -724,9 +742,17 @@ int32_t receive(const abi::Sqe& recv) {
         if (blocking && r == abi::kErrAgain) r = receive(recv); // tells what ended the wait, see usr::ipc_recv()
         set_idle(0u);
         if (r > 0) {
-            if (pm.handle(
+            if (pm.handle_checked(
                     g_ring, msg,
                     [&]() -> int32_t {
+                        expected.clear();
+                        complete = true;
+                        for (auto* d = g_devices; d; d = d->next) {
+                            if (d->host->pci_bdf && !expected.push(resume_device(d))) {
+                                complete = false;
+                                break;
+                            }
+                        }
                         hosts_suspend();
                         usr::KlogLine(g_ring).s("usb-srv: pm suspended");
                         return abi::kErrOk;
@@ -736,6 +762,22 @@ int32_t receive(const abi::Sqe& recv) {
                         checked = scanned = now_ms();
                         look = true;
                         usr::KlogLine(g_ring).s("usb-srv: pm resumed");
+                        return abi::kErrOk;
+                    },
+                    [&]() -> int32_t {
+                        if (!complete || expected.empty()) return abi::kErrNotImpl;
+                        for (const auto& key : expected) {
+                            auto* d = g_devices;
+                            while (d && !(resume_device(d) == key)) d = d->next;
+                            if (!d) return abi::kErrIo;
+                        }
+                        return abi::kErrOk;
+                    },
+                    [] {
+                        // One normal hotplug pass. Never reset a shared
+                        // controller or force-detach a device for validation.
+                        usr::sleep_ms(g_ring, 50);
+                        hosts_check();
                         return abi::kErrOk;
                     })) {
                 continue;

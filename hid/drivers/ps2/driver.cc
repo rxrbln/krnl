@@ -931,7 +931,8 @@ void ps2_configure_controller(Ps2Dev& d, abi::IoRing& ring) {
         g_io.write_data(cmd);
         return ps2_acked(aux);
     };
-    (void)command(d.base.kbd_irq, 0u, 0xF4u);
+    d.aux.keyboard_ack = command(d.base.kbd_irq, 0u, 0xF4u);
+    ++d.aux.configurations;
     if (g_io.aux) {
         start_mouse(d.aux, [&](uint8_t cmd) { return command(d.base.mouse_irq, 0x20u, cmd); });
         d.mouse_silent = d.aux.ack;
@@ -954,6 +955,15 @@ void ps2_resume(HidDev* self, abi::IoRing& ring) {
     d.keyboard.ext_e0 = false;
     d.keyboard.ext_e1_skip = 0;
     ps2_configure_controller(d, ring);
+}
+
+// Recover only the known controller, never replay a composite driver's
+// entire resume callback while its other devices are already running.
+bool retry_ps2(abi::IoRing& ring, const Ps2AuxStats* expected) {
+    if (expected != &g_ps2.aux || !g_ps2.base.hw_present) return false;
+    const auto before = g_ps2.aux.configurations;
+    ps2_resume(&g_ps2.base, ring);
+    return before != g_ps2.aux.configurations;
 }
 
 HidDev* probe_ps2(abi::IoRing& ring) {
