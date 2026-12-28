@@ -615,7 +615,10 @@ void present_front() {
 
 void glFlush() {
     if (begin_reject()) return;
-    present_front(), flush_cs(true);
+    present_front();
+    const GlContext& g = ctx();
+    const bool pipeline = (g.render_spare || g.pending_front) && (g.caps & abi::kDrmCapCsPrevious);
+    flush_cs(!pipeline);
 }
 void glFinish() {
     if (begin_reject()) return;

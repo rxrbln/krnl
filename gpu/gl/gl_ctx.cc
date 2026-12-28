@@ -863,6 +863,7 @@ void glDestroyContext() {
     g.names.release(), g.fb_verts.release();
     debug_release();
     close_bo(g.z_bo);
+    close_bo(g.render_spare);
     close_bo(g.mailbox_bo);
     close_bo(g.spare_bo);
     if (g.double_buf) close_bo(g.bo[1]);
@@ -926,6 +927,11 @@ void glSwapBuffers(bool vsync) {
         abi::DrmResp spare{}, extra{};
         if (drm_call(gc, &spare) && (g.spare_bo = spare.handle) && drm_call(gc, &extra))
             g.mailbox_bo = extra.handle;
+        // Keep one more render target free while the server decides which
+        // mailbox buffer to release. Limit the extra allocation to Renoir.
+        if (g.mailbox_bo && has_glsl(g) &&
+            !__builtin_memcmp(g.driver, "amd-renoir", sizeof("amd-renoir")) && drm_call(gc, &extra))
+            g.render_spare = extra.handle;
     }
     cs_reserve(28u);
     cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kPresent, 7u));
@@ -938,7 +944,16 @@ void glSwapBuffers(bool vsync) {
     if (mailbox) flags |= abi::kPageFlipFlagMailbox;
     cs_push(flags);
     uint32_t dropped = 0;
-    flush_cs(true, mailbox ? &dropped : nullptr);
+    const bool pipeline = mailbox && (g.render_spare || g.pending_front);
+    if (!flush_cs(!pipeline, mailbox ? &dropped : nullptr)) return;
+    if (pipeline && g.cs_pending) {
+        ++g.swaps;
+        g.cur_buf ^= 1u;
+        g.pending_front = g.bo[g.cur_buf];
+        g.bo[g.cur_buf] = g.render_spare;
+        g.render_spare = 0;
+        return;
+    }
     ++g.swaps;
     if (g.double_buf) g.cur_buf ^= 1u;
     if (buffered) {

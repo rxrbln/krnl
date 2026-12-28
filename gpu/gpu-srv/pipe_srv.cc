@@ -2561,6 +2561,7 @@ int32_t run_clear(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Clear
     }
     // Let a native full clear replace resident depth tiles without a writeback.
     if (hw_mode(dev) && dev->pipe_clear && dev->pipe_clear(dev, st, c)) return driver_ok(dev, kOpClear), 0;
+    if (dev->pipe_batch_clear && dev->pipe_raster_flush && !dev->pipe_raster_flush(dev, false)) return abi::kErrInval;
     if (!resolve_host_targets(dev, st)) return abi::kErrInval;
     // A previous fallback may have converted only part of this framebuffer.
     // For layered clears rebind just the slice selected by the caller.
@@ -3114,6 +3115,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cm
     // exec_drm_cs also drains on every exit, including errors and yields.
     if (dev->pipe_raster_flush && dev->pipe_draw && op != GpuCmdOp::kBufWrite &&
         !(op >= GpuCmdOp::kPipeSetViewport && op <= GpuCmdOp::kPipeDrawIndexed) &&
+        !(op == GpuCmdOp::kPipeClear && dev->pipe_batch_clear && dev->pipe_native_only && hw_mode(dev)) &&
         op != GpuCmdOp::kPipeBindShaders && !dev->pipe_raster_flush(dev, false)) return abi::kErrInval;
     const FixedScope scope(pc.fixed);
     uint32_t whole = ~0u;

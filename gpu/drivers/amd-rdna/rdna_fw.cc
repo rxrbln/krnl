@@ -94,7 +94,7 @@ struct Images {
     // with the v2.3 RLCP and RLCV sections of its v2.4 header loaded.
     bool rlc(Bytes header, Bytes file, Bytes data) {
         const uint32_t minor = header.word(2) >> 16;
-        if ((header.word(2) & 0xffffu) != 2 || minor < 2 || minor > 4) return false;
+        if ((header.word(2) & 0xffffu) != 2 || minor < (file.word(3) == 0x30009 ? 1u : 2u) || minor > 4) return false;
         struct Entry { uint32_t minor, size_dw, rank, type; const char* name; };
         static constexpr Entry sections[] = {
             {4, 51, 36, 27, "global TAP"}, {4, 53, 37, 28, "SE0 TAP"}, {4, 55, 38, 29, "SE1 TAP"},
@@ -391,6 +391,105 @@ bool file_names(const Device& dev, const char* prefix, FileName (&names)[kParts]
 }
 
 } // namespace
+
+// PSP 12 is started by the platform. It has a fixed 4 MiB TMR and
+// authenticates each IP separately, without the RDNA TOC or RLC autoload.
+const char* renoir_firmware(Device& d) {
+    d.regs.psp = 0x16040;
+    const uint32_t p = d.regs.psp;
+    const uint32_t alive = d.read(p + kAlive);
+    if (!alive || alive == UINT32_MAX) return "no-psp";
+    Psp psp{d};
+    if (d.read(p + kControl) == 0x80020000u) {
+        const uint32_t staging = d.alloc(kMiB, kMiB);
+        const uint32_t queue = d.alloc(3 * kPage, kPage);
+        const uint32_t tmr = d.alloc(4 * kMiB, kMiB);
+        const uint64_t base = d.read(p + 69) | (uint64_t{d.read(p + 70)} << 32);
+        if (!staging || !queue || !tmr || base != d.mc + queue || d.read(p + 71) != kPage ||
+            d.read(p + kWritePtr) < 32) return "foreign-psp";
+        auto* cmd = psp.memory(queue + kPage);
+        const uint32_t seq = abi::le32_to_cpu(*psp.memory(queue + 2 * kPage));
+        if (seq < 2 || seq > 11 || d.read(p + kWritePtr) != seq * 16 ||
+            abi::le32_to_cpu(cmd[2]) != 6 || (seq == 2 && (abi::le32_to_cpu(cmd[10]) != 9 || cmd[kStatus])))
+            return "incomplete-psp";
+        d.vcn.psp_queue = queue;
+        d.vcn.psp_seq = seq;
+        return nullptr;
+    }
+    if (d.read(p + kControl) != kResponse) return "busy-psp";
+    const char* why = nullptr;
+    fw::Reader reader(*d.ring);
+    struct File {
+        uint8_t* data = nullptr;
+        ~File() { if (data) usr::free(data); }
+    } file;
+    size_t len = 0;
+    if (!reader.read("/boot/renoir_sdma.bin", &file.data, &len, 48, kMiB) &&
+        !reader.load("amdgpu/renoir_sdma.bin", &file.data, &len, 48, kMiB)) return "no-fw";
+    const Bytes image{file.data, static_cast<uint32_t>(len)};
+    const Bytes code = image.slice(image.word(6), image.word(5));
+    if (image.word(0) != len || image.word(1) < 48 || image.word(1) > image.word(6) ||
+        image.word(2) != 1 || image.word(3) != 0x10004 || !code.size) return "invalid-fw";
+    if (!psp.start(Images{}, why)) return "psp-ring";
+    const uint32_t tmr = d.alloc(4 * kMiB, kMiB);
+    if (!tmr || !psp.submit(5, d.mc + tmr, 4 * kMiB, 2, d.physical + tmr)) return "psp-tmr";
+    psp.upload(code);
+    if (!psp.submit(6, d.mc + psp.staging, code.size, 9)) return "psp-sdma";
+    d.vcn.psp_queue = psp.queue;
+    d.vcn.psp_seq = psp.seq;
+    return nullptr;
+}
+
+// Continue the PSP 12 queue established by SDMA. GFX9.3 has one MEC
+// image and a separate jump table. RLC v2.1 contains three restore lists.
+const char* renoir_graphics_firmware(Device& d) {
+    Psp psp{d};
+    psp.queue = d.vcn.psp_queue;
+    psp.seq = d.vcn.psp_seq;
+    if (!psp.queue) return "no-psp";
+    psp.staging = psp.queue + 3 * kPage;
+    auto* cmd = psp.memory(psp.queue + kPage);
+    if (cmd[kStatus]) return "psp-rejected";
+    if (psp.seq != 2 && (psp.seq != 11 || abi::le32_to_cpu(cmd[10]) != 8)) return "partial-gfx";
+    Images images;
+    Files files;
+    if (psp.seq == 2) {
+        amd::FirmwareReader reader(*d.ring);
+        constexpr Part parts[] = {kCe, kPfp, kMe, kMec, kRlc};
+        for (Part part : parts) {
+            size_t size = 0;
+            char path[32] = "/boot/renoir_";
+            const size_t pos = usr::append_str(path, sizeof("/boot/renoir_") - 1, kNames[part]);
+            path[usr::append_str(path, pos, ".bin")] = '\0';
+            const fw::Reader& boot = reader;
+            if (!boot.read(path, &files.raw[part], &size, 64, kMiB) &&
+                !reader.load("renoir", kNames[part], &files.raw[part], &size)) return "missing-gfx-fw";
+            const Bytes file{files.raw[part], static_cast<uint32_t>(size)};
+            if (file.word(3) != 0x30009 || !images.parse(part, file)) return "invalid-gfx-fw";
+            if (part == kMec) {
+                const Bytes data = file.slice(file.word(6), file.word(5));
+                if (!images.add(27, 5, data.slice(file.word(9) * 4, file.word(10) * 4), "mec-jt"))
+                    return "invalid-mec-jt";
+            }
+        }
+        if (images.ip.size() != 9) return "invalid-rlc";
+    }
+    // MP1 C2PMSG 66,82,90. Keep GFX powered while using the graphics ring.
+    if (!d.wait(0x1629a, ~0u, 1, 100000)) return "gfx-smu-busy";
+    d.write(0x1629a, 0);
+    d.write(0x16292, 0);
+    d.write(0x16282, 8);
+    if (!d.wait(0x1629a, ~0u, 1, 100000) || !d.wait(0x168c8, 6, 4, 500000)) return "gfx-off";
+    d.gc_on = true;
+    if (psp.seq == 2 && ((d.read(0x21b6) & 0x15000000u) != 0x15000000u || d.read(0x21a0))) return "cp-busy";
+    for (size_t i = 0; i < images.ip.size(); ++i) {
+        const auto& image = images.ip[i];
+        psp.upload(image.data);
+        if (!psp.submit(6, d.mc + psp.staging, image.data.size, image.type)) return image.name;
+        d.vcn.psp_seq = psp.seq;
+    }
+    return nullptr;
+}
 
 bool vcn_load_sram(Device& dev, uint64_t address, uint32_t size) {
     Psp psp{dev};

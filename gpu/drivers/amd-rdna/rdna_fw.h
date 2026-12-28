@@ -8,6 +8,8 @@
 namespace fb::rdna {
 
 struct Device;
+const char* renoir_firmware(Device& d);
+const char* renoir_graphics_firmware(Device& d);
 
 // A stopped server leaves the authenticated firmware resident. Recover only
 // a completed KM ring at the expected MC addresses with no outstanding work.

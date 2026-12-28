@@ -25,7 +25,19 @@ static bool drain_cs(GlContext& g) {
     __builtin_memcpy(&resp, g.shm_buf, sizeof(resp));
     if (resp.op != static_cast<uint32_t>(abi::DrmOp::kCsSubmit)) return false;
     g.cs_pending = false;
-    if (resp.status) set_err(GL_INVALID_OPERATION);
+    // Only a superseded frame can be reused immediately. Otherwise
+    // release the oldest protected surface and advance the display queue.
+    if (g.pending_front) {
+        if (resp.handle == g.pending_front) {
+            g.render_spare = g.pending_front;
+        } else {
+            g.render_spare = g.spare_bo;
+            g.spare_bo = g.mailbox_bo;
+            g.mailbox_bo = g.pending_front;
+        }
+        g.pending_front = 0;
+    }
+    if (resp.status || resp.vram_off) set_err(GL_INVALID_OPERATION);
     return true;
 }
 
@@ -249,24 +261,54 @@ void PollWait::pause() {
     now = t ? t : now + 100u;
 }
 
-void flush_cs(bool wait, uint32_t* dropped) {
+// The kernel copies a standalone kPresent inline. The caller can keep
+// building in the current SHM window while the preceding draw stream owns
+// the other one. One read after both writes retires the pair.
+static bool present_after_flush(GlContext& g) {
+    constexpr size_t bytes = 7u * sizeof(uint32_t);
+    uint8_t msg[sizeof(abi::DrmReq) + bytes];
+    static_assert(sizeof(msg) <= sizeof(abi::IpcMsg::data));
+    abi::DrmReq req{};
+    req.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit);
+    req.flags = abi::kCsSubmitPrevious;
+    req.cs_bytes = bytes;
+    __builtin_memcpy(msg, &req, sizeof(req));
+    __builtin_memcpy(msg + sizeof(req), cs_buf(), bytes);
+    auto wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g.drm_fd),
+                            reinterpret_cast<uintptr_t>(msg), sizeof(msg), 0, 12);
+    int32_t r = abi::kErrAgain;
+    while (r == abi::kErrAgain) r = usr::ring_call(g.ring, wr);
+    if (r != static_cast<int32_t>(sizeof(msg))) return false;
+    ++g.submissions;
+    return true;
+}
+
+bool flush_cs(bool wait, uint32_t* dropped) {
     GlContext& g = ctx();
     if (g.imm_pending) glsl_imm_flush();
     if (g.cs_pos == 0u) {
-        if (wait && !drain_cs(g)) set_err(GL_INVALID_OPERATION);
-        return;
-    }
-    if (!submit_cs(cs_buf(), g.cs_pos, wait || dropped)) {
+        if (!wait || drain_cs(g)) return true;
         set_err(GL_INVALID_OPERATION);
-    } else if (dropped) {
+        return false;
+    }
+    // dropped is requested only for a mailbox swap. A prior swap still
+    // needs its own reply to determine which display buffer is free.
+    const bool pair = !wait && dropped && g.cs_pending && !g.pending_front &&
+                      (g.caps & abi::kDrmCapCsPrevious) && g.cs_pos == 7u * sizeof(uint32_t);
+    bool ok = pair ? present_after_flush(g) : submit_cs(cs_buf(), g.cs_pos, wait);
+    // submit_cs can fall back to synchronous I/O if the alternate
+    // command window is unavailable. Consume the mailbox reply here.
+    if (ok && dropped && !g.cs_pending) {
         abi::DrmResp resp{};
         if (read_response(g)) __builtin_memcpy(&resp, g.shm_buf, sizeof(resp));
         if (resp.op == static_cast<uint32_t>(abi::DrmOp::kCsSubmit) && !resp.status)
             *dropped = resp.handle;
         else
-            set_err(GL_INVALID_OPERATION);
+            ok = false;
     }
+    if (!ok) set_err(GL_INVALID_OPERATION);
     g.cs_pos = 0u;
+    return ok;
 }
 
 // Commands larger than the batch limit travel alone after their sender grows the window.

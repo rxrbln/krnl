@@ -1,4 +1,4 @@
-// AMD Radeon GCN (GFX6 SI / GFX7 CIK / GFX8 VI) shader IR compiler internal definitions
+// AMD Radeon GCN (GFX6 SI / GFX7 CIK / GFX8 VI / GFX9 wave64) shader IR compiler internal definitions
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -319,7 +319,7 @@ struct Cg {
         for (uint32_t& c : im_geo) c = kNone;
     }
 
-    bool vi() const { return gen == GcnGen::kVi; }
+    bool vi() const { return gen >= GcnGen::kVi; }
     uint16_t sop(SOp o) const { return vi() ? o.vi : o.si; }
 
     uint32_t vreg(Rc rc, uint8_t size = 1, uint8_t align = 1, uint8_t flags = 0) {

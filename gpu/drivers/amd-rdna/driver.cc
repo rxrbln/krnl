@@ -6,6 +6,10 @@
 #include "drivers/amd-rdna/rdna_smu.h"
 #include "drivers/amd-rdna/rdna_dcn.h"
 #include "drivers/amd-rdna/rdna_fw.h"
+#include "drivers/amd-rdna/renoir_sdma.h"
+#include "drivers/amd-rdna/renoir_cp.h"
+#include "drivers/amd-gcn/renoir_draw.h"
+#include "drivers/amd-gcn/renoir_layout.h"
 #include "drivers/common/wc_read.h"
 #include "drivers/amd-rdna/rdna_vcn_packets.h"
 
@@ -22,6 +26,7 @@ struct Chip {
     bool apu = false;
 };
 constexpr Chip kChips[] = {
+    {abi::kPciDevAmdRenoir, Isa::kGfx9Display, "amd-renoir", nullptr, true},
     {abi::kPciDevAmdNavi23, Isa::kGfx103, "amd-navi23", "dimgrey_cavefish", false},
     {abi::kPciDevAmdRaphael, Isa::kGfx103, "amd-raphael", nullptr, true},
     {abi::kPciDevAmdNavi33, Isa::kGfx11, "amd-navi33", nullptr, false},
@@ -49,22 +54,39 @@ uint64_t plane_address(const Device& d, uint32_t reg) {
     return d.read(reg) | (uint64_t{d.read(reg + 1) & 0xffffu} << 32);
 }
 
-bool plane_flip(Device& d, uint64_t address, bool immediate) {
+void arm_flip(Device& d, uint64_t address, bool immediate) {
     const uint32_t h = d.hubp;
     d.write(h + kFlip, (d.boot_flip & ~kImmediate) | (immediate ? kImmediate : 0));
     // Writing the low half latches both halves. EARLIEST_INUSE confirms
     // the change before the client can draw into the previous buffer.
     d.write(h + kPrimary + 1, static_cast<uint32_t>(address >> 32));
     d.write(h + kPrimary, static_cast<uint32_t>(address));
+}
+
+bool finish_plane(Device& d, uint64_t address) {
+    const uint32_t h = d.hubp;
     return d.wait(h + kFlip, kPending, 0, 50000) &&
            d.wait(h + kInUse, ~0u, static_cast<uint32_t>(address), 50000) &&
            plane_address(d, h + kInUse) == address;
 }
 
-bool switch_plane(FbDev* self, uint32_t off, bool vsync, uint64_t token) {
+bool plane_flip(Device& d, uint64_t address, bool immediate) {
+    arm_flip(d, address, immediate);
+    return finish_plane(d, address);
+}
+
+bool scanout_valid(FbDev* self, uint32_t off) {
     Device& d = *reinterpret_cast<Device*>(self);
     if (!d.hubp || (off & 255u) || uint64_t{off} + self->fb_bytes > self->vram_bytes) return false;
-    if (off && (d.flip_timeouts || !d.gfx.ready)) return false;
+    if (self->vram_low_end && off < self->vram_heap_start && uint64_t{off} + self->fb_bytes > self->vram_low_end)
+        return false;
+    if (off && (d.flip_timeouts || (!d.gfx.ready && d.isa != Isa::kGfx9Display))) return false;
+    return true;
+}
+
+bool switch_plane(FbDev* self, uint32_t off, bool vsync, uint64_t token) {
+    Device& d = *reinterpret_cast<Device*>(self);
+    if (!scanout_valid(self, off)) return false;
     if (token) {
         // A token is the full published write pointer. Only its low word
         // reaches memory, and at most one ring lies beyond done_wptr.
@@ -83,6 +105,17 @@ bool switch_plane(FbDev* self, uint32_t off, bool vsync, uint64_t token) {
 }
 
 bool set_scanout(FbDev* self, uint32_t off, bool vsync) {
+    auto& d = *reinterpret_cast<Device*>(self);
+    if (d.queued_plane) {
+        const uint64_t plane = d.queued_plane;
+        d.queued_plane = 0;
+        if (!finish_plane(d, plane)) {
+            ++d.flip_timeouts;
+            self->hw_lost = true;
+            return false;
+        }
+        if (plane == d.boot_scanout + off) return true;
+    }
     return switch_plane(self, off, vsync, 0);
 }
 
@@ -103,6 +136,118 @@ void attach_scanout(Device& d) {
     b.hw_flip_fenced = flip_fenced;
 }
 
+// Renoir shares DCN with newer GPUs. Preserve the firmware panel
+// timings. MMHUB 1.0 and DCN must agree on the VMID 0 map.
+const char* start_renoir(Device& d, uint64_t visible, uint64_t end) {
+    constexpr uint32_t mm = 0x1a000 + 0x82c;
+    const uint32_t base = d.read(mm), top = d.read(mm + 1), mb = d.read(kMemSize);
+    if (top < base || top > 0xffffff || !mb || mb > (top - base + 1u) * 16u)
+        return "invalid Renoir aperture";
+    d.mc = uint64_t{base} << 24;
+    d.physical = uint64_t{d.read(mm - 0x15)} << 24;
+    d.regs.hdp_flush = 0xd20 + 0xf7; // NBIO 7
+    // Start with 32 MiB after scanout for the cursor, SDMA and clients. Keep
+    // the top 32 MiB for firmware. Graphics adds a second client range below.
+    const uint64_t usable = uint64_t{mb} << 20, reserve = 32u << 20;
+    if (usable <= reserve) return "small Renoir aperture";
+    if (visible > usable - reserve) visible = usable - reserve;
+    if (end >= visible || end + reserve > UINT32_MAX) return "no Renoir scratch space";
+    d.floor = static_cast<uint32_t>(end);
+    d.bytes = static_cast<uint32_t>(visible > end + reserve ? end + reserve : visible);
+    dcn_attach_cursor(d);
+    if (!d.base.hw_cursor) return "unmatched DCN 2.1 plane";
+    auto& b = d.base;
+    d.hubp = d.dcn.cursor.hubp;
+    d.boot_flip = d.read(d.hubp + kFlip);
+    d.boot_scanout = d.mc + d.dcn.fb_off;
+    sdma_start(d, static_cast<uint32_t>(visible > UINT32_MAX ? UINT32_MAX : visible));
+    b.vram_bytes = d.bytes - d.dcn.fb_off;
+    if (b.hw_2d_accel && visible >= (128u << 20)) {
+        const char* why = renoir_graphics_firmware(d);
+        if (!why) {
+            // Leave the boot surface, SDMA, its 8 MiB scratch and the
+            // resident PSP allocations at their original offsets.
+            d.floor = static_cast<uint32_t>((end + (40u << 20) + 4095) & ~4095ull);
+            d.bytes = static_cast<uint32_t>(visible > (224u << 20) ? 224u << 20 : visible);
+            if (d.floor >= d.bytes || !renoir_cp_start(d)) why = "cp-start";
+            else {
+                why = renoir_draw_start(d);
+                if (!why) {
+                    b.pipe_native_only = b.hw_3d_accel = true;
+                    // Keep firmware scanout linear. Only frames selected from the
+                    // mailbox need a GPU resolve, into the inactive display buffer.
+                    if (renoir_layout::display(b.width, b.height, b.pitch) && !(d.boot_scanout & 65535) &&
+                        b.fb_bytes <= (64u << 20) && b.fb_bytes == uint64_t{b.pitch} * b.height)
+                        d.resolve_base = d.alloc(2 * b.fb_bytes, 65536);
+                }
+                b.vram_low_end = b.vram_bytes;
+                b.vram_heap_start = d.floor - d.dcn.fb_off;
+                b.vram_bytes = d.bytes - d.dcn.fb_off;
+            }
+        }
+        d.graphics_info = why ? why : "cp-ready";
+    }
+    b.hw_set_scanout = set_scanout;
+    if (b.hw_3d_accel) {
+        b.scanout_mailbox = true;
+        b.tile_scanout = d.resolve_base != 0;
+        b.color_queue = [](FbDev* self, const ColorSurf& s) {
+            auto& dev = *reinterpret_cast<Device*>(self);
+            if (dev.queued_plane || self->hw_lost || !s.shows || !renoir_resolve(dev, s)) return false;
+            dev.queued_plane = dev.mc + dev.resolve_base + dev.resolve_next * self->fb_bytes;
+            dev.resolve_next ^= 1;
+            dev.plane_started = usr::clock_us(*dev.ring);
+            arm_flip(dev, dev.queued_plane, false);
+            ++dev.resolve_count;
+            return true;
+        };
+        b.color_show = [](FbDev* self, const ColorSurf& s, bool) {
+            auto& dev = *reinterpret_cast<Device*>(self);
+            if (!dev.queued_plane && !self->color_queue(self, s)) return false;
+            const uint64_t plane = dev.queued_plane;
+            dev.queued_plane = 0;
+            if (finish_plane(dev, plane)) return true;
+            ++dev.flip_timeouts;
+            self->hw_lost = true;
+            return false;
+        };
+        b.hw_queue_scanout = [](FbDev* self, uint32_t off) {
+            auto& dev = *reinterpret_cast<Device*>(self);
+            if (dev.queued_plane || self->hw_lost || !scanout_valid(self, off)) return false;
+            // gpu-srv owns the replaceable mailbox slot. Only arm one
+            // vertical-blank flip at a time and retire it by live address.
+            dev.plane_started = usr::clock_us(*dev.ring);
+            dev.flush();
+            dev.queued_plane = dev.boot_scanout + off;
+            arm_flip(dev, dev.queued_plane, false);
+            return true;
+        };
+        b.hw_scanout_pending = [](FbDev* self) {
+            auto& dev = *reinterpret_cast<Device*>(self);
+            if (!dev.queued_plane) return false;
+            if (!(dev.read(dev.hubp + kFlip) & kPending) &&
+                plane_address(dev, dev.hubp + kInUse) == dev.queued_plane) return false;
+            // A stalled latch must reach the bounded wait in set_scanout.
+            return usr::clock_us(*dev.ring) - dev.plane_started < 50000;
+        };
+    }
+    b.hw_stop = [](FbDev* self) {
+        auto& dev = *reinterpret_cast<Device*>(self);
+        self->hw_cursor_move(self, 0, 0, false);
+        if (self->hw_wait_idle) (void)self->hw_wait_idle(self);
+        if (dev.queued_plane) {
+            (void)finish_plane(dev, dev.queued_plane);
+            dev.queued_plane = 0;
+        }
+        renoir_cp_stop(dev);
+        sdma_stop(dev);
+        // Restore the console surface and its original latch policy.
+        if (plane_flip(dev, dev.boot_scanout, false))
+            dev.write(dev.hubp + kFlip, dev.boot_flip);
+    };
+    return "DCN 2.1 scanout";
+}
+
 void status(FbDev* self, gpu::Vec<char>& out) {
     auto& d = *reinterpret_cast<Device*>(self);
     auto text = [&](const char* s) { while (*s) (void)out.push(*s++); };
@@ -110,6 +255,54 @@ void status(FbDev* self, gpu::Vec<char>& out) {
         text(key);
         for (int n = 28; n >= 0; n -= 4) (void)out.push("0123456789abcdef"[value >> n & 15u]);
     };
+    if (d.isa == Isa::kGfx9Display) {
+        text(" gfx9="); text(d.graphics_info);
+        hex(" psp_seq=", d.vcn.psp_seq);
+        hex(" gfxoff=", d.read(0x168c8));
+        if (d.gc_on) {
+            // SMU12 firmware queries in MHz. Never program a clock floor.
+            auto clock = [&](const char* name, uint32_t message) {
+                if (d.read(0x1629a) != 1) return;
+                d.write(0x1629a, 0);
+                d.write(0x16292, 0);
+                d.write(0x16282, message);
+                if (!d.wait(0x1629a, ~0u, 1, 10000)) return;
+                uint32_t value = d.read(0x16292);
+                char digits[10];
+                unsigned n = 0;
+                do {
+                    digits[n++] = '0' + value % 10;
+                    value /= 10;
+                } while (value);
+                text(name);
+                while (n) (void)out.push(digits[--n]);
+            };
+            clock(" gfxclk_mhz=", 0x2a);
+            clock(" gfxmin_mhz=", 0x2c);
+            clock(" gfxmax_mhz=", 0x2d);
+            clock(" fclk_mhz=", 0x2b);
+        }
+        if (d.gc_on) { hex(" cp_me=", d.read(0x21b6)); hex(" cp_stat=", d.read(0x21a0)); hex(" rlc=", d.read(0xec00)); }
+        if (d.gc_on) {
+            renoir_cp_status(d, out);
+            hex(" draws=", d.hw_draws); hex(" sampled=", d.sampled); hex(" indexed=", d.indexed);
+            hex(" batches=", d.renoir_batches);
+            hex(" gbaddr=", d.read(kGbAddrConfig)); hex(" gbread=", d.read(kGbAddrConfigRead));
+            hex(" htile=", d.htile_draws); hex(" hclear=", d.htile_clears);
+            hex(" hexpand=", d.htile_expands); hex(" dcc=", d.dcc_draws);
+            hex(" resolves=", d.resolve_count);
+            hex(" blits=", d.hw_blits); hex(" clears=", d.hw_clears); hex(" target=", d.direct);
+            hex(" grbm=", d.read(0x2004)); hex(" fault=", d.read(0x284b));
+        }
+        sdma_status(d, out);
+        hex(" mem_mb=", d.read(kMemSize));
+        hex(" mc=", d.read(0x1a82c));
+        hex(" top=", d.read(0x1a82d));
+        hex(" offset=", d.read(0x1a817));
+        hex(" timeouts=", d.flip_timeouts);
+        dcn_status(d, out);
+        return;
+    }
     auto psp = [&](uint32_t n) { return d.read(d.regs.psp + n); };
     text(" gfx=");
     text(d.graphics_info);
@@ -498,7 +691,7 @@ FbDev* probe(Device& d, abi::IoRing& ring, const abi::PciDevInfo& p, const Chip&
     d.mmio = abi::pci_bar_va(p, 5);
     d.doorbell = abi::pci_bar_va(p, 2);
     d.doorbell_bytes = static_cast<uint32_t>(p.bar[2].map_size);
-    d.gc_on = chip.isa != Isa::kGfx11;
+    d.gc_on = chip.isa != Isa::kGfx11 && chip.isa != Isa::kGfx9Display;
     auto& b = d.base;
     b.name = chip.name;
     b.hw_present = true;
@@ -510,6 +703,10 @@ FbDev* probe(Device& d, abi::IoRing& ring, const abi::PciDevInfo& p, const Chip&
     b.fb_bytes = b.vram_bytes = static_cast<size_t>(size);
     b.hw_status = status;
     attach_wc_read(b, p.bar[0]);
+    if (chip.isa == Isa::kGfx9Display) {
+        b.hw_info = start_renoir(d, visible, off + size);
+        return &b;
+    }
     const char* why = start(d, chip, visible, off + size);
     b.hw_info = why ? why : "wave32 compute";
     return &b;

@@ -9,6 +9,134 @@ aligned framebuffer fills and copies, and a subset of single-sample graphics
 draws. The shared software renderer handles other draws, composition and text. Navi 23 can flip a matching firmware plane.
 Navi 23, Raphael and Navi 33 can use the DCN hardware cursor on a matching firmware plane.
 
+## Renoir display
+
+Renoir (PCI `1002:1636`, GFX9) uses the shared display code for DCN 2.1.
+The `amd-renoir` driver keeps the UEFI panel timings and supports page
+flips and a hardware cursor on a single matching output. It checks the
+MMHUB and DCN apertures, plane format and output routing before reserving
+cursor images. Other configurations keep the firmware framebuffer.
+Hardware 3D requires the graphics firmware described below. Resolution changes remain unsupported.
+
+On a ThinkPad at 1920×1080, check `drv=amd-renoir`, `hw_cursor=1` and
+`info=DCN_2.1_scanout` in `/dev/fb0/ctl`. Run `glgears --verify` and
+`glgears 8 --vsync` with the window manager stopped. The `flips` count
+should increase with `timeouts=00000000` and `hubp_inuse` should return
+to the boot framebuffer offset on exit.
+
+### Renoir SDMA 2D
+
+For a diskless x86_64 build, pass
+`RENOIR_SDMA_FW=/path/to/amdgpu/renoir_sdma.bin` to make. Use the
+uncompressed [linux-firmware image](https://gitlab.com/kernel-firmware/linux-firmware/-/tree/main/amdgpu).
+The driver checks `/boot/renoir_sdma.bin` first, then the usual
+`/nfs/firmware/amdgpu/` and `/lib/firmware/amdgpu/` directories.
+Without firmware, scanout and the hardware cursor still work.
+
+The platform PSP authenticates SDMA0. The driver requests SDMA power
+through the Renoir SMU, then tests a fence, a patterned fill, a copy
+between different pitches and, when scratch space is available, a
+scroll in private memory. Only successful readback enables the raw 2D
+hooks. A service restart can reuse a completed PSP load at the expected
+addresses. No graphics command processor or shader firmware is needed.
+
+Aligned fills and copies use an SDMA 4.1.2 ring. Overlapping copies
+snapshot the source in up to 8 MiB of private VRAM before writing the
+destination. Unaligned rectangles, taller surfaces than 2160 rows and
+overlaps exceeding the scratch space fall back to the CPU. Each batch
+waits for a fence and a timeout disables the queue.
+
+On a 1920×1080 console, the following changes the screen contents.
+Check for `sdma=ready`, two additional `sdma_fills`, one `sdma_copies`
+and one `sdma_staged` in the second status line. SDMA counters are hex.
+
+```sh
+cat /dev/fb0/ctl
+echo rect 0 600 128 64 112233 > /dev/fb0/ctl
+echo scroll 16 000000 > /dev/fb0/ctl
+cat /dev/fb0/ctl
+```
+
+### Renoir GFX9 graphics
+
+For diskless boots, build with both `RENOIR_SDMA_FW=/path/to/amdgpu/renoir_sdma.bin`
+and `RENOIR_GFX_FW_DIR=/path/to/amdgpu`. The directory must contain uncompressed
+`renoir_ce.bin`, `renoir_pfp.bin`, `renoir_me.bin`, `renoir_mec.bin` and
+`renoir_rlc.bin`. The firmware stays outside the source tree. The driver
+also checks the same runtime firmware directories as SDMA.
+
+The PSP loads the graphics firmware after SDMA. The driver starts MEC before
+the graphics ring and checks a scratch register, a fence, triangle coverage
+and a filtered texture blit by readback. Look for `gfx9=cp-ready` and
+`cp=ready` in `/dev/fb0/ctl`. The driver uses batched PM4 submissions,
+wave64 vertex and fragment programs, a single linear or tiled RGBA8 or BGRA8 target,
+tiled floating-point depth and 2D textures. Use uncompressed textures and
+linear filtering for the Quake ports. Compressed textures, stencil tests
+and general mipmapped non-power-of-two sampling are unsupported.
+
+On Renoir the driver switches the known firmware address layout
+`0x24000011` to four pipes with 256-byte interleave while the queue is
+stopped. Both `gbaddr` and `gbread` must read back `24000042` for
+compression. Other layouts retain the uncompressed path. The driver
+restores the original registers on shutdown.
+
+[Renoir layouts](../gpu/drivers/amd-gcn/renoir_layout.h) support
+single-sample targets up to 8192 pixels per axis, subject to VRAM.
+Z-only HTILE uses 8 KiB per 512×256 region, rounded up to 32 KiB
+for the whole array. Full depth clears to 1.0 can use a fast clear.
+CPU transfers expand depth first and CPU writes reset the bounds.
+Stencil stays separate.
+
+Tiled BGRA8 mailbox targets pad both axes to 128 pixels. DCC uses
+4 KiB per 512×512 region, rounded up to 64 KiB for the array.
+At 1920×1080 this gives 160 KiB of HTILE and 64 KiB of DCC.
+The GPU resolves to a linear display buffer with its own pitch.
+This requires a 256-byte aligned display pitch up to 65536 bytes,
+a 64 KiB aligned framebuffer base and space for two display buffers
+of at most 64 MiB each. CPU access to compressed color uses a staging
+blit. These calculations do not change the firmware display mode.
+
+Build the hardware test from the repository root with
+`make -f gpu/drivers/amd-gcn/test/renoir_metadata.mk` after building the
+x86_64 SDK. Run `build/x86_64/renoir_metadata` on krnl at 1920×1080.
+Expect 180 passing color and depth checks over 12 frames. Check that
+the hexadecimal counters `htile`, `hclear`, `hexpand` and `dcc` in
+`/dev/fb0/ctl` advance for depth draws, fast clears, depth expansions
+and color draws respectively. They count operations with metadata
+enabled, not the compression ratio.
+
+The graphics ring retires a batch at a time. The driver publishes complete
+packets after at least 320 dwords or at batch end so rasterization can
+overlap CPU work on later draws. Native color and depth clears append
+their own shader code to the batch. An SDMA clear still waits for pending
+graphics work. The driver skips repeated shader program and primitive
+register writes within a batch, but always refreshes per-draw shader
+arguments. Only the final fence allows reuse of the batch. Each batch shares shader
+uploads and snapshots the vertex and index data it needs in a 2 MiB
+private arena. An individual draw must fit in that arena. The hexadecimal
+`batches` counter tracks these submissions separately from direct blits.
+
+For direct full-screen swaps with the swap interval disabled, GL tries to
+allocate four scanout buffers for mailbox presentation. On Renoir, a
+fifth buffer lets GL start the next frame before the server returns the
+previous swap result. At most one submission awaits a reply. If the fifth
+allocation fails, GL waits for the mailbox response at swap time. DCN latches the queued address at vertical
+blank. A newer completed frame can replace a waiting frame while the GPU
+renders into a separate buffer. Watch `flips` and `dropped` in
+`/dev/fb0/ctl` during `glgears 500`. With only three buffers the client
+uses buffered flips without replacement. Explicit vsync still waits.
+
+When SMU12 responds, `gfxclk_mhz`, `gfxmin_mhz`, `gfxmax_mhz` and
+`fclk_mhz` report decimal graphics clock, graphics limits and fabric
+clock. Clock selection stays under firmware control.
+
+Run `glgears --verify` and check `hw3d=1` and `verify=PASS`. For timedemos,
+compare `/dev/fb0/ctl` before and after each run. Require increasing
+`pipe_hw` and `sampled`, unchanged zero `pipe_sw` and `draw_sw`, no
+`pipe_fail` entries and no faults or timeouts. The native driver rejects
+unsupported draws. Check for failures even when a demo prints a frame rate.
+The driver reports its draw, blit, clear and texture counters in hexadecimal.
+
 ## Hardware cursor
 
 The [DCN driver](../gpu/drivers/amd-rdna/rdna_dcn.cc) checks that exactly one
@@ -40,7 +168,7 @@ Check the crosshair, clipping at the top left, the switch to an arrow and
 the final hide on the physical display. Framebuffer readback excludes the
 cursor. Also check movement during page flips and after a server restart.
 The [host test](../gpu/drivers/amd-rdna/test/cursor_test.cc) uses simulated
-registers and VRAM for all three chips.
+registers and VRAM for all four chips.
 
 On 2026-12-19, JetKVM capture of Navi 23 at 1920×1080 confirmed all four
 shapes, movement, edge clipping and hide. Moving the pointer through

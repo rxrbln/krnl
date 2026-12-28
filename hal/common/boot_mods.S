@@ -432,6 +432,25 @@ g_mod_sof_cnl_start:
 g_mod_sof_cnl_end:
 #endif
 
+#ifdef KRNL_RENOIR_SDMA_FW
+.balign 16
+.global g_mod_renoir_sdma_start
+.global g_mod_renoir_sdma_end
+g_mod_renoir_sdma_start:
+    .incbin "renoir_sdma.bin"
+g_mod_renoir_sdma_end:
+#endif
+
+#ifdef KRNL_RENOIR_GFX_FW
+#define RENOIR_FILE(file) #file
+#define EMBED_RENOIR(id) \
+    .balign 16 ; .global g_mod_##id##_start ; .global g_mod_##id##_end ; \
+    g_mod_##id##_start: ; .incbin RENOIR_FILE(id.bin) ; g_mod_##id##_end: ;
+KRNL_RENOIR_GFX_FW(EMBED_RENOIR)
+#undef EMBED_RENOIR
+#undef RENOIR_FILE
+#endif
+
 .balign 16
 .global g_mod_bt_srv_start
 .global g_mod_bt_srv_end

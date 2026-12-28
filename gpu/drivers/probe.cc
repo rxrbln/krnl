@@ -262,6 +262,7 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendAti, 0x7244u, probe_amd_r300_pci}, {abi::kPciVendAti, 0x7249u, probe_amd_r300_pci},
     {abi::kPciVendAti, 0x724Bu, probe_amd_r300_pci},
     {abi::kPciVendAti,    abi::kPciDevAmdNavi23,   probe_amd_rdna_pci},
+    {abi::kPciVendAti,    abi::kPciDevAmdRenoir,   probe_amd_rdna_pci},
     {abi::kPciVendAti,    abi::kPciDevAmdRaphael,  probe_amd_rdna_pci},
     {abi::kPciVendAti,    abi::kPciDevAmdNavi33,   probe_amd_rdna_pci},
     {abi::kPciVendAti,    abi::kPciDevAmdJuniperXt,  probe_amd_juniper_pci},

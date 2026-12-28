@@ -1,4 +1,4 @@
-// AMD Radeon GCN (GFX6 SI / GFX7 CIK / GFX8 VI) shader IR instruction selection
+// AMD Radeon GCN (GFX6 SI / GFX7 CIK / GFX8 VI / GFX9 wave64) shader IR instruction selection
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
