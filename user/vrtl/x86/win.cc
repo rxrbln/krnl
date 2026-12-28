@@ -33,6 +33,8 @@ Win::Win(Vm& vm, Console& console, bool allow_window, bool allow_sound)
 }
 
 Win::~Win() {
+    d3d_shutdown();
+    destroy_gl_context();
     for (MappedView& mv : _mapped_views) {
         if (mv.fd >= 0) {
             ::close(mv.fd);
@@ -890,7 +892,7 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
     static constexpr const char* kBuiltins[] = {
         "kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll",
         "winmm.dll", "wsock32.dll", "ws2_32.dll", "ddraw.dll",
-        "dsound.dll", "dinput.dll", "ole32.dll", "shell32.dll", "version.dll",
+        "dsound.dll", "dinput.dll", "opengl32.dll", "glu32.dll", "ole32.dll", "shell32.dll", "version.dll",
         "comctl32.dll", "comdlg32.dll", "winspool.drv", "crtdll.dll", "msvcrt.dll",
     };
     uint32_t fake_base = 0x70000000u;
@@ -913,11 +915,14 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
     register_winmm();
     register_wsock32();
     register_dx();
+    register_gl();
+    register_d3d();
     register_compat();
     register_dialogs();
 
     // Load the main PE32 executable (and any guest DLLs it imports, e.g. Storm.dll)
     std::string exe_base_name = slash == std::string::npos ? _exe_path : _exe_path.substr(slash + 1u);
+    _gl_title = exe_base_name;
     std::vector<uint32_t> init_dlls;
     _main_hmodule = load_pe_module(_exe_path, to_lower(exe_base_name), true, &init_dlls);
     if (!_main_hmodule) {

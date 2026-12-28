@@ -4,6 +4,7 @@
 
 #include "win.h"
 
+#include "GL/gl.h"
 #include "libc/arpa/inet.h"
 #include "libc/errno.h"
 #include "libc/fcntl.h"
@@ -93,8 +94,8 @@ uint8_t evdev_to_vk(int32_t code, int32_t ascii, bool& extended) {
 
 void Win::pump_window_events() {
     _last_pump_us = qpc_now();
-    if (!_window) return;
-    _window->events([&](const abi::WmEvent& e) {
+    if (!_gl_active && !_window) return;
+    auto on_event = [&](const abi::WmEvent& e) {
         const uint32_t now_ms = tick_ms();
         const uint32_t target_hwnd = !_dlg_stack.empty() ? _dlg_stack.back().hdlg : (_active_hwnd ? _active_hwnd : _main_hwnd);
         auto mouse_target = [&](int32_t sx, int32_t sy, int32_t& lx, int32_t& ly) -> uint32_t {
@@ -164,7 +165,13 @@ void Win::pump_window_events() {
             else if (e.a == 1) { msg = down ? kWmRButtonDown : kWmRButtonUp; _key_state[0x02] = down ? 0x80u : 0u; }
             if (mh && msg) push_msg({mh, msg, down ? 1u : 0u, lp, now_ms, _cursor_x, _cursor_y, 0});
         }
-    });
+    };
+    if (_gl_active) {
+        abi::WmEvent e{};
+        while (glPollWmEvent(&e, sizeof(e)) > 0) on_event(e);
+    } else if (_window) {
+        _window->events(on_event);
+    }
 }
 
 void Win::pump_window_events_throttled() {

@@ -2826,7 +2826,7 @@ $(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h user/vrtl/guest/*.
 	$(CXX) $(LIBCXX_CXXFLAGS) $(GPU_JIT_FLAGS) -Iuser/vrtl -c $< -o $@
 
 $(USER_DIR)/ext2_vrtl.elf: $(VRTL_OBJS) $(SNDSYNTH_LIB) $(RIVR_JIT_LIB) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(VRTL_OBJS) $(SNDSYNTH_LIB) $(RIVR_JIT_LIB) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(VRTL_OBJS) $(SNDSYNTH_LIB) $(USER_GL_LIB) $(RIVR_JIT_LIB) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB)
 
 $(USER_DIR)/ext2_midplay.elf: user/ext2bin/midplay.cc include/snd/synth_plugin.h user/common/pcm_stream.h $(SNDSYNTH_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -4460,6 +4460,8 @@ $(USER_GL_LIB): $(USER_DIR)/gl_ctx.o $(USER_DIR)/gl_state.o $(USER_DIR)/gl_tex.o
 	rm -f $@ && $(AR) rcs $@ $^
 
 USER_GL_LIBS := $(USER_GL_LIB) $(RIVR_JIT_LIB) $(if $(RIVR_JIT_BACKEND),$(LIBCXX_LIB))
+$(USER_DIR)/ext2_vrtl.elf: $(USER_GL_LIB)
+$(USER_DIR)/vrtl/x86/win_gl.o $(USER_DIR)/vrtl/x86/win_d3d.o $(USER_DIR)/vrtl/x86/win_user32.o: include/GL/gl.h gpu/gl/gl.h
 
 $(USER_DIR)/sdl.o: user/libsdl/sdl.cc user/common/pcm_stream.h user/common/pcm_position.h include/SDL/SDL.h include/SDL/SDL_audio.h include/SDL/SDL_endian.h include/GL/gl.h $(ABI_HDRS) $(LIBC_HDRS)
 	@mkdir -p $(dir $@)

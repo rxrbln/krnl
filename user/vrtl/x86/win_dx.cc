@@ -63,9 +63,19 @@ uint32_t mb_to_gain256(int32_t mb) {
     return halvings >= 16u ? 0u : (frac >> halvings);
 }
 
-void write_pixel_format(Win& w, uint32_t pf_va, uint32_t bpp) {
+void write_pixel_format(Win& w, uint32_t pf_va, uint32_t bpp, const Win::DDrawSurface* s = nullptr) {
     // DDPIXELFORMAT (32 bytes)
     w.wr32(pf_va + 0, 32u); // dwSize
+    if (s && s->pf_flags != 0u) {
+        w.wr32(pf_va + 4, s->pf_flags);
+        w.wr32(pf_va + 8, 0u);
+        w.wr32(pf_va + 12, bpp);
+        w.wr32(pf_va + 16, s->r_mask);
+        w.wr32(pf_va + 20, s->g_mask);
+        w.wr32(pf_va + 24, s->b_mask);
+        w.wr32(pf_va + 28, s->a_mask);
+        return;
+    }
     if (bpp == 8u) {
         w.wr32(pf_va + 4, 0x00000020u | 0x00000040u); // DDPF_PALETTEINDEXED8 | DDPF_RGB
         w.wr32(pf_va + 8, 0u);
@@ -111,7 +121,7 @@ void write_surface_desc(Win& w, uint32_t desc_va, const Win::DDrawSurface& s, bo
         w.wr32(desc_va + 20, 1u);
     }
     w.wr32(desc_va + 36, include_ptr ? s.pixel_va : 0u); // lpSurface
-    write_pixel_format(w, desc_va + 72, s.bpp);
+    write_pixel_format(w, desc_va + 72, s.bpp, &s);
     w.wr32(desc_va + 104, s.caps);
 }
 
@@ -172,6 +182,10 @@ uint32_t alloc_com_object(Win& w, uint32_t vtable_va, uint32_t handle) {
 
 } // namespace
 
+uint32_t Win::dx_alloc_com(uint32_t vtable_va, uint32_t handle) {
+    return alloc_com_object(*this, vtable_va, handle);
+}
+
 uint32_t Win::com_object_handle(uint32_t this_va) const {
     return this_va ? rd32(this_va + 4u) : 0u;
 }
@@ -196,7 +210,7 @@ void Win::present_ddraw_primary() {
     _last_present_ns = now;
     _dd_present_dirty = false;
 
-    if (!_window) {
+    if (!_gl_active && !_window) {
         if (!Window::possible(_vm.ring())) return;
         _window = std::make_unique<Window>(_vm.ring(), "vrtl Win32");
     }
@@ -299,7 +313,11 @@ void Win::present_ddraw_primary() {
             }
         }
     }
-    _window->show(_pic, true);
+    if (_gl_active) {
+        present_ddraw_via_gl(_pic.pixels.data(), w, hh);
+    } else if (_window) {
+        _window->show(_pic, true);
+    }
 }
 
 void Win::set_dsb_playing(DSoundBuffer& b, bool playing) {
@@ -587,8 +605,8 @@ void Win::register_dx() {
         m("IDirect3D7::AddRef",                1, &Win::dx_dd_addref),
         m("IDirect3D7::Release",               1, &Win::dx_d3d7_release),
         m("IDirect3D7::EnumDevices",           3, &Win::dx_d3d7_enum_devices),
-        m("IDirect3D7::CreateDevice",          4, &Win::k32_ret_efail),
-        m("IDirect3D7::CreateVertexBuffer",    4, &Win::k32_ret_efail),
+        m("IDirect3D7::CreateDevice",          4, &Win::dx_d3d7_create_device),
+        m("IDirect3D7::CreateVertexBuffer",    4, &Win::dx_d3d7_create_vb),
         m("IDirect3D7::EnumZBufferFormats",    4, &Win::dx_d3d7_enum_zbuffer),
         m("IDirect3D7::EvictManagedTextures",  1, &Win::k32_ret_zero),
     });
@@ -950,8 +968,14 @@ uint32_t Win::dx_dd_create_surface(Machine&, abi::x86::VmRegs& regs) {
     uint32_t w = (!is_primary && (flags & kDdsdWidth))  ? rd32(desc_va + 12u) : _dd_width;
     uint32_t h = (!is_primary && (flags & kDdsdHeight)) ? rd32(desc_va + 8u)  : _dd_height;
     uint32_t bpp = _dd_bpp;
+    uint32_t pf_flags = 0u, r_mask = 0u, g_mask = 0u, b_mask = 0u, a_mask = 0u;
     if (!is_primary && (flags & kDdsdPixelFormat)) {
+        pf_flags = rd32(desc_va + 72u + 4u);
         const uint32_t req_bpp = rd32(desc_va + 72u + 12u);
+        r_mask = rd32(desc_va + 72u + 16u);
+        g_mask = rd32(desc_va + 72u + 20u);
+        b_mask = rd32(desc_va + 72u + 24u);
+        a_mask = rd32(desc_va + 72u + 28u);
         if (req_bpp == 8u || req_bpp == 16u || req_bpp == 24u || req_bpp == 32u) bpp = req_bpp;
         else if (req_bpp != 0u) return kDdErrInvalid;
     }
@@ -972,6 +996,12 @@ uint32_t Win::dx_dd_create_surface(Machine&, abi::x86::VmRegs& regs) {
     surf->pitch = pitch;
     surf->caps = caps;
     surf->pixel_va = pix_va;
+    surf->pf_flags = pf_flags;
+    surf->r_mask = r_mask;
+    surf->g_mask = g_mask;
+    surf->b_mask = b_mask;
+    surf->a_mask = a_mask;
+    surf->gl_tex_dirty = true;
 
     uint32_t back_h = 0;
     const uint32_t back_cnt = (flags & kDdsdBackBufCount) ? rd32(desc_va + 20u) : 0u;
@@ -1079,10 +1109,15 @@ uint32_t Win::dx_dd_get_caps(Machine&, abi::x86::VmRegs& regs) {
     auto fill = [&](uint32_t va) {
         if (!va) return;
         const uint32_t sz = rd32(va);
-        if (sz >= 64u) {
-            wr32(va + 4u, 0x00000040u | 0x00000800u | 0x00002000u); // BLT | COLORKEY | PALETTE
-            wr32(va + 32u, 16u * 1024u * 1024u); // dwVidMemTotal = 16 MiB
-            wr32(va + 36u, 16u * 1024u * 1024u); // dwVidMemFree
+        if (sz >= 64u && gptr(va, sz)) {
+            // DDCAPS_3D | BLT | BLTSTRETCH | COLORKEY | PALETTE
+            wr32(va + 4u, 0x00000001u | 0x00000040u | 0x00000400u | 0x00000800u | 0x00002000u);
+            wr32(va + 8u, 0x00081000u); // DDCAPS2_CANRENDERWINDOWED | DDCAPS2_WIDESURFACES
+            wr32(va + 32u, 32u * 1024u * 1024u); // dwVidMemTotal = 32 MiB
+            wr32(va + 36u, 32u * 1024u * 1024u); // dwVidMemFree
+            constexpr uint32_t kSurfCaps = 0x0002327Cu; // 3DDEVICE | ZBUFFER | TEXTURE | PRIMARY | BACK | FLIP | COMPLEX | OFFSCREEN
+            if (sz >= 144u) wr32(va + 140u, kSurfCaps);
+            if (sz >= 356u) wr32(va + 352u, kSurfCaps);
         }
     };
     fill(driver_va);
@@ -1141,6 +1176,7 @@ uint32_t Win::dx_dds_release(Machine&, abi::x86::VmRegs& regs) {
     HandleObj* o = get_handle(h, HandleKind::kDSurface);
     if (!o || !o->dds) return 0u;
     if (o->dds->ref_count > 1u) return --o->dds->ref_count;
+    d3d_on_surface_release(*o->dds);
     if (o->dds->pixel_va) (void)vm_free(o->dds->pixel_va);
     if (o->dds->com_va) (void)heap_free(o->dds->com_va);
     if (o->dds->back_handle) {
@@ -1323,7 +1359,11 @@ uint32_t Win::dx_dds_blt(Machine&, abi::x86::VmRegs& regs) {
                 }
             }
         }
-        if (dst_h == _dd_primary) present_ddraw_primary();
+        dst.gl_tex_dirty = true;
+        if (_d3d_scene_rendered && (dst_h == _d3d_rt_handle || dst_h == _dd_primary)) {
+            d3d_on_ddraw_blt(dst_h, com_object_handle(src_com), raw_dx0, raw_dy0, raw_dw, raw_dhh, sx0, sy0, sw, shh, ckey);
+        }
+        if (dst_h == _dd_primary && !_d3d_scene_rendered) present_ddraw_primary();
         return kDdOk;
     }
 
@@ -1392,7 +1432,11 @@ uint32_t Win::dx_dds_blt(Machine&, abi::x86::VmRegs& regs) {
             }
         }
     }
-    if (dst_h == _dd_primary) present_ddraw_primary();
+    dst.gl_tex_dirty = true;
+    if (_d3d_scene_rendered && (dst_h == _d3d_rt_handle || dst_h == _dd_primary)) {
+        d3d_on_ddraw_blt(dst_h, com_object_handle(src_com), raw_dx0, raw_dy0, raw_dw, raw_dhh, sx0, sy0, sw, shh, ckey);
+    }
+    if (dst_h == _dd_primary && !_d3d_scene_rendered) present_ddraw_primary();
     return kDdOk;
 }
 
@@ -1500,7 +1544,11 @@ uint32_t Win::dx_dds_blt_fast(Machine&, abi::x86::VmRegs& regs) {
             }
         }
     }
-    if (dst_h == _dd_primary) present_ddraw_primary();
+    dst.gl_tex_dirty = true;
+    if (_d3d_scene_rendered && (dst_h == _d3d_rt_handle || dst_h == _dd_primary)) {
+        d3d_on_ddraw_blt(dst_h, com_object_handle(src_com), dx, dy, w, h, sx0, sy0, w, h, ckey);
+    }
+    if (dst_h == _dd_primary && !_d3d_scene_rendered) present_ddraw_primary();
     return kDdOk;
 }
 
@@ -1508,6 +1556,11 @@ uint32_t Win::dx_dds_flip(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t h = com_object_handle(arg(regs, 0));
     HandleObj* o = get_handle(h, HandleKind::kDSurface);
     if (!o || !o->dds) return kDdErrInvalid;
+    if (d3d_on_ddraw_flip()) {
+        pump_window_events();
+        mix_dsound_audio();
+        return kDdOk;
+    }
     if (o->dds->back_handle) {
         if (HandleObj* bo = get_handle(o->dds->back_handle, HandleKind::kDSurface); bo && bo->dds) {
             const uint32_t tmp = o->dds->pixel_va;
@@ -1633,7 +1686,7 @@ uint32_t Win::dx_dds_get_pixel_format(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t pf_va = arg(regs, 1);
     HandleObj* o = get_handle(h, HandleKind::kDSurface);
     if (!o || !o->dds || !pf_va || !gptr(pf_va, 32u)) return kDdErrInvalid;
-    write_pixel_format(*this, pf_va, o->dds->bpp);
+    write_pixel_format(*this, pf_va, o->dds->bpp, o->dds.get());
     return kDdOk;
 }
 
@@ -1664,7 +1717,8 @@ uint32_t Win::dx_dds_unlock(Machine&, abi::x86::VmRegs& regs) {
     HandleObj* o = get_handle(h, HandleKind::kDSurface);
     if (!o || !o->dds) return kDdErrInvalid;
     o->dds->locked = false;
-    if (h == _dd_primary) {
+    o->dds->gl_tex_dirty = true;
+    if (h == _dd_primary && !_d3d_scene_rendered) {
         present_ddraw_primary();
         pump_window_events();
         mix_dsound_audio();
@@ -1685,6 +1739,7 @@ uint32_t Win::dx_dds_set_color_key(Machine&, abi::x86::VmRegs& regs) {
     } else {
         o->dds->has_src_ckey = false;
     }
+    o->dds->gl_tex_dirty = true;
     return kDdOk;
 }
 
@@ -1695,6 +1750,7 @@ uint32_t Win::dx_dds_set_palette(Machine&, abi::x86::VmRegs& regs) {
     if (!o || !o->dds) return kDdErrInvalid;
     const uint32_t ph = palcom ? com_object_handle(palcom) : 0u;
     o->dds->palette_handle = ph;
+    o->dds->gl_tex_dirty = true;
     if (h == _dd_primary && ph) {
         _dd_palette = ph;
         present_ddraw_primary();
@@ -2402,25 +2458,6 @@ uint32_t Win::dx_dsb_set_format(Machine&, abi::x86::VmRegs& regs) {
     if (ch == 1u || ch == 2u) o->dsb->channels = ch;
     if (rate >= 4000u && rate <= 96000u) o->dsb->rate = rate;
     if (bits == 8u || bits == 16u) o->dsb->bits = bits;
-    return kDdOk;
-}
-
-uint32_t Win::dx_d3d7_release(Machine&, abi::x86::VmRegs& regs) {
-    const uint32_t h = com_object_handle(arg(regs, 0));
-    if (HandleObj* o = get_handle(h, HandleKind::kD3D7)) {
-        if (o->aux0 > 1u) return --o->aux0;
-        if (o->aux2) (void)heap_free(o->aux2);
-        close_handle(h);
-    }
-    return 0u;
-}
-
-uint32_t Win::dx_d3d7_enum_devices(Machine&, abi::x86::VmRegs&) {
-    // No hardware D3D7 rasterizer enumerated -> games cleanly select their built-in software renderer
-    return kDdOk;
-}
-
-uint32_t Win::dx_d3d7_enum_zbuffer(Machine&, abi::x86::VmRegs&) {
     return kDdOk;
 }
 

@@ -1,0 +1,1163 @@
+// vrtl: Win32 opengl32.dll, wgl*, glu32.dll & gdi32 PixelFormat bridge to krnl libGL (hardware GPU 3D)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "win.h"
+
+#include "GL/gl.h"
+#include "common/math.h"
+#include "libc/stdio.h"
+#include "libc/string.h"
+
+namespace vrtl {
+
+namespace {
+
+inline float farg(const Win& w, const abi::x86::VmRegs& regs, uint32_t slot) {
+    const uint32_t u = w.arg(regs, slot);
+    float f = 0.0f;
+    memcpy(&f, &u, 4u);
+    return f;
+}
+
+inline double darg(const Win& w, const abi::x86::VmRegs& regs, uint32_t slot) {
+    const uint64_t lo = w.arg(regs, slot);
+    const uint64_t hi = w.arg(regs, slot + 1u);
+    const uint64_t u = lo | (hi << 32);
+    double d = 0.0;
+    memcpy(&d, &u, 8u);
+    return d;
+}
+
+inline uint32_t gl_get_count(GLenum pname) {
+    switch (pname) {
+    case GL_VIEWPORT:
+    case GL_SCISSOR_BOX:
+    case GL_COLOR_CLEAR_VALUE:
+    case GL_COLOR_WRITEMASK:
+    case GL_CURRENT_COLOR:
+    case GL_FOG_COLOR:
+    case GL_LIGHT_MODEL_AMBIENT:
+        return 4u;
+    case GL_CURRENT_NORMAL:
+        return 3u;
+    case GL_DEPTH_RANGE:
+    case GL_MAX_VIEWPORT_DIMS:
+    case GL_POLYGON_MODE:
+    case GL_ALIASED_LINE_WIDTH_RANGE:
+    case GL_ALIASED_POINT_SIZE_RANGE:
+        return 2u;
+    case GL_MODELVIEW_MATRIX:
+    case GL_PROJECTION_MATRIX:
+    case GL_TEXTURE_MATRIX:
+        return 16u;
+    default:
+        return 1u;
+    }
+}
+
+} // namespace
+
+// ============================================================================
+// Shared libGL context lifecycle & 2D DirectDraw presentation over GL
+// ============================================================================
+
+bool Win::ensure_gl_context(uint32_t w, uint32_t h) {
+    if (!_allow_window) return false;
+    if (w < 64u) w = 640u;
+    if (h < 64u) h = 480u;
+    if (w > 2048u) w = 2048u;
+    if (h > 2048u) h = 2048u;
+
+    if (_gl_active) {
+        if (_gl_width == w && _gl_height == h) return true;
+        destroy_gl_context();
+    }
+    if (_window) {
+        _window->hide();
+        _window.reset();
+    }
+
+    glWindowTitle(_gl_title.empty() ? "vrtl Win32" : _gl_title.c_str());
+    if (!glCreateWindowContext(GL_TRUE, static_cast<GLsizei>(w), static_cast<GLsizei>(h))) {
+        fprintf(stderr, "vrtl[win:gl]: glCreateWindowContext(%ux%u) failed\n", w, h);
+        return false;
+    }
+    _gl_active = true;
+    _gl_width = glGetWidth();
+    _gl_height = glGetHeight();
+    _gl_has_hw3d = glHasHw3d();
+    _gl_2d_tex = 0u;
+    _gl_2d_tex_w = 0u;
+    _gl_2d_tex_h = 0u;
+    _gl_bound_vbo = 0u;
+    _gl_bound_ibo = 0u;
+    glViewport(0, 0, static_cast<GLsizei>(_gl_width), static_cast<GLsizei>(_gl_height));
+    fprintf(stderr, "vrtl[win:gl]: driver=%s %ux%u hw3d=%u depth=%u\n",
+            glGetDriverName(), _gl_width, _gl_height,
+            static_cast<unsigned>(_gl_has_hw3d), static_cast<unsigned>(glHasDepthBuffer()));
+    return true;
+}
+
+void Win::destroy_gl_context() {
+    if (!_gl_active) return;
+    // Invalidate cached GL texture handles on all DirectDraw surfaces before tearing down the GL context
+    for (size_t i = 1; i < _handles.size(); ++i) {
+        if (_handles[i].kind == HandleKind::kDSurface && _handles[i].dds) {
+            _handles[i].dds->gl_tex = 0u;
+            _handles[i].dds->gl_tex_dirty = true;
+        }
+    }
+    if (_gl_2d_tex) {
+        const GLuint t = _gl_2d_tex;
+        glDeleteTextures(1, &t);
+        _gl_2d_tex = 0u;
+    }
+    _gl_2d_tex_w = 0u;
+    _gl_2d_tex_h = 0u;
+    glDestroyContext();
+    _gl_active = false;
+    _gl_has_hw3d = false;
+    _gl_width = 0u;
+    _gl_height = 0u;
+    _gl_current_hglrc = 0u;
+    _gl_current_hdc = 0u;
+    _gl_bound_vbo = 0u;
+    _gl_bound_ibo = 0u;
+    _d3d_scene_rendered = false;
+    _d3d_overlays.clear();
+}
+
+void Win::present_ddraw_via_gl(const uint32_t* argb_pixels, uint32_t w, uint32_t h) {
+    if (!_gl_active || !argb_pixels || !w || !h) return;
+    const size_t npix = static_cast<size_t>(w) * h;
+    std::vector<uint32_t> rgba(npix);
+    for (size_t i = 0; i < npix; ++i) {
+        const uint32_t p = argb_pixels[i]; // 0xAARRGGBB -> GL_RGBA (R,G,B,A in memory = 0xAABBGGRR)
+        rgba[i] = 0xFF000000u | ((p & 0x00FF0000u) >> 16) | (p & 0x0000FF00u) | ((p & 0x000000FFu) << 16);
+    }
+
+    glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_TEXTURE_BIT | GL_VIEWPORT_BIT);
+    glViewport(0, 0, static_cast<GLsizei>(_gl_width), static_cast<GLsizei>(_gl_height));
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_LIGHTING);
+    glDisable(GL_FOG);
+    glDisable(GL_ALPHA_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glEnable(GL_TEXTURE_2D);
+
+    if (!_gl_2d_tex) {
+        GLuint t = 0;
+        glGenTextures(1, &t);
+        _gl_2d_tex = t;
+    }
+    glBindTexture(GL_TEXTURE_2D, _gl_2d_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    if (_gl_2d_tex_w != w || _gl_2d_tex_h != h) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(w), static_cast<GLsizei>(h),
+                     0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+        _gl_2d_tex_w = w;
+        _gl_2d_tex_h = h;
+    } else {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h),
+                        GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+    }
+
+    glMatrixMode(GL_PROJECTION);
+    glPushMatrix();
+    glLoadIdentity();
+    glOrtho(0.0, 1.0, 1.0, 0.0, -1.0, 1.0);
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glLoadIdentity();
+
+    glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+    glBegin(GL_QUADS);
+    glTexCoord2f(0.0f, 0.0f); glVertex2f(0.0f, 0.0f);
+    glTexCoord2f(1.0f, 0.0f); glVertex2f(1.0f, 0.0f);
+    glTexCoord2f(1.0f, 1.0f); glVertex2f(1.0f, 1.0f);
+    glTexCoord2f(0.0f, 1.0f); glVertex2f(0.0f, 1.0f);
+    glEnd();
+
+    glPopMatrix();
+    glMatrixMode(GL_PROJECTION);
+    glPopMatrix();
+    glMatrixMode(GL_MODELVIEW);
+    glPopAttrib();
+
+    glSwapBuffers(false);
+}
+
+// ============================================================================
+// Registration: gdi32 pixel format + opengl32.dll + glu32.dll
+// ============================================================================
+
+void Win::register_gl() {
+    // GDI32 OpenGL pixel format & buffer swap APIs
+    auto g = [&](const char* name, uint8_t n, ApiFn fn) { register_api("gdi32.dll", name, 0, n, fn); };
+    g("ChoosePixelFormat",   2, &Win::gdi_choose_pixel_format);
+    g("SetPixelFormat",      3, &Win::gdi_set_pixel_format);
+    g("DescribePixelFormat", 4, &Win::gdi_describe_pixel_format);
+    g("GetPixelFormat",      1, &Win::k32_ret_one);
+    g("SwapBuffers",         1, &Win::gdi_swap_buffers);
+
+    // opengl32.dll (WGL + OpenGL 1.1..1.5 + ARB extensions; arg_count = number of 32-bit stack slots!)
+    auto o = [&](const char* name, uint8_t slots, ApiFn fn) { register_api("opengl32.dll", name, 0, slots, fn); };
+    o("wglCreateContext",        1, &Win::wgl_create_context);
+    o("wglDeleteContext",        1, &Win::wgl_delete_context);
+    o("wglMakeCurrent",          2, &Win::wgl_make_current);
+    o("wglGetCurrentContext",    0, &Win::wgl_get_current_context);
+    o("wglGetCurrentDC",         0, &Win::wgl_get_current_dc);
+    o("wglShareLists",           2, &Win::k32_ret_one);
+    o("wglCopyContext",          3, &Win::k32_ret_one);
+    o("wglSwapBuffers",          1, &Win::gdi_swap_buffers);
+    o("wglSwapLayerBuffers",     2, &Win::gdi_swap_buffers);
+    o("wglGetProcAddress",       1, &Win::wgl_get_proc_address);
+    o("wglUseFontBitmapsA",      4, &Win::k32_ret_one);
+    o("wglUseFontOutlinesA",     8, &Win::k32_ret_one);
+    o("wglSwapIntervalEXT",      1, &Win::k32_ret_one);
+    o("wglGetSwapIntervalEXT",   0, &Win::k32_ret_zero);
+    o("wglGetExtensionsStringARB", 1, &Win::wgl_get_extensions_string);
+    o("wglGetExtensionsStringEXT", 0, &Win::wgl_get_extensions_string);
+
+    // State & queries
+    o("glGetError",         0, &Win::gl_get_error);
+    o("glGetString",        1, &Win::gl_get_string);
+    o("glEnable",           1, &Win::gl_enable);
+    o("glDisable",          1, &Win::gl_disable);
+    o("glIsEnabled",        1, &Win::gl_is_enabled);
+    o("glGetBooleanv",      2, &Win::gl_get_booleanv);
+    o("glGetIntegerv",      2, &Win::gl_get_integerv);
+    o("glGetFloatv",        2, &Win::gl_get_floatv);
+    o("glGetDoublev",       2, &Win::gl_get_doublev);
+    o("glPushAttrib",       1, &Win::gl_push_attrib);
+    o("glPopAttrib",        0, &Win::gl_pop_attrib);
+    o("glPushClientAttrib", 1, &Win::k32_ret_zero);
+    o("glPopClientAttrib",  0, &Win::k32_ret_zero);
+    o("glFinish",           0, &Win::gl_finish);
+    o("glFlush",            0, &Win::gl_flush);
+    o("glHint",             2, &Win::gl_hint);
+
+    // Raster / viewport / depth / blend / alpha / stencil / fog
+    o("glViewport",         4, &Win::gl_viewport);
+    o("glDepthRange",       4, &Win::gl_depth_range); // 2 doubles = 4 slots
+    o("glScissor",          4, &Win::gl_scissor);
+    o("glClearColor",       4, &Win::gl_clear_color);
+    o("glClearDepth",       2, &Win::gl_clear_depth); // 1 double = 2 slots
+    o("glClearStencil",     1, &Win::gl_clear_stencil);
+    o("glClear",            1, &Win::gl_clear);
+    o("glDepthFunc",        1, &Win::gl_depth_func);
+    o("glDepthMask",        1, &Win::gl_depth_mask);
+    o("glColorMask",        4, &Win::gl_color_mask);
+    o("glBlendFunc",        2, &Win::gl_blend_func);
+    o("glAlphaFunc",        2, &Win::gl_alpha_func);
+    o("glStencilFunc",      3, &Win::gl_stencil_func);
+    o("glStencilOp",        3, &Win::gl_stencil_op);
+    o("glStencilMask",      1, &Win::gl_stencil_mask);
+    o("glCullFace",         1, &Win::gl_cull_face);
+    o("glFrontFace",        1, &Win::gl_front_face);
+    o("glPolygonMode",      2, &Win::gl_polygon_mode);
+    o("glPolygonOffset",    2, &Win::gl_polygon_offset);
+    o("glShadeModel",       1, &Win::gl_shade_model);
+    o("glLineWidth",        1, &Win::gl_line_width);
+    o("glPointSize",        1, &Win::gl_point_size);
+    o("glDrawBuffer",       1, &Win::gl_draw_buffer);
+    o("glReadBuffer",       1, &Win::gl_read_buffer);
+    o("glClipPlane",        2, &Win::gl_clip_plane);
+    o("glFogi",             2, &Win::gl_fogi);
+    o("glFogf",             2, &Win::gl_fogf);
+    o("glFogfv",            2, &Win::gl_fogfv);
+    o("glFogiv",            2, &Win::gl_fogiv);
+
+    // Matrix stack
+    o("glMatrixMode",       1, &Win::gl_matrix_mode);
+    o("glLoadIdentity",     0, &Win::gl_load_identity);
+    o("glLoadMatrixf",      1, &Win::gl_load_matrixf);
+    o("glLoadMatrixd",      1, &Win::gl_load_matrixd);
+    o("glMultMatrixf",      1, &Win::gl_mult_matrixf);
+    o("glMultMatrixd",      1, &Win::gl_mult_matrixd);
+    o("glPushMatrix",       0, &Win::gl_push_matrix);
+    o("glPopMatrix",        0, &Win::gl_pop_matrix);
+    o("glTranslatef",       3, &Win::gl_translatef);
+    o("glTranslated",       6, &Win::gl_translated);  // 3 doubles = 6 slots
+    o("glRotatef",          4, &Win::gl_rotatef);
+    o("glRotated",          8, &Win::gl_rotated);     // 4 doubles = 8 slots
+    o("glScalef",           3, &Win::gl_scalef);
+    o("glScaled",           6, &Win::gl_scaled);      // 3 doubles = 6 slots
+    o("glOrtho",           12, &Win::gl_ortho);       // 6 doubles = 12 slots
+    o("glFrustum",         12, &Win::gl_frustum);     // 6 doubles = 12 slots
+
+    // Immediate mode
+    o("glBegin",            1, &Win::gl_begin);
+    o("glEnd",              0, &Win::gl_end);
+    o("glVertex2f",         2, &Win::gl_vertex2f);
+    o("glVertex2i",         2, &Win::gl_vertex2i);
+    o("glVertex2d",         4, &Win::gl_vertex2d);    // 2 doubles = 4 slots
+    o("glVertex2fv",        1, &Win::gl_vertex2fv);
+    o("glVertex3f",         3, &Win::gl_vertex3f);
+    o("glVertex3i",         3, &Win::gl_vertex3i);
+    o("glVertex3d",         6, &Win::gl_vertex3d);    // 3 doubles = 6 slots
+    o("glVertex3fv",        1, &Win::gl_vertex3fv);
+    o("glVertex3dv",        1, &Win::gl_vertex3dv);
+    o("glVertex4f",         4, &Win::gl_vertex4f);
+    o("glVertex4fv",        1, &Win::gl_vertex4fv);
+    o("glColor3f",          3, &Win::gl_color3f);
+    o("glColor3ub",         3, &Win::gl_color3ub);
+    o("glColor3fv",         1, &Win::gl_color3fv);
+    o("glColor3ubv",        1, &Win::gl_color3ubv);
+    o("glColor4f",          4, &Win::gl_color4f);
+    o("glColor4ub",         4, &Win::gl_color4ub);
+    o("glColor4fv",         1, &Win::gl_color4fv);
+    o("glColor4ubv",        1, &Win::gl_color4ubv);
+    o("glNormal3f",         3, &Win::gl_normal3f);
+    o("glNormal3fv",        1, &Win::gl_normal3fv);
+    o("glNormal3d",         6, &Win::gl_normal3d);    // 3 doubles = 6 slots
+    o("glTexCoord1f",       1, &Win::gl_texcoord1f);
+    o("glTexCoord2f",       2, &Win::gl_texcoord2f);
+    o("glTexCoord2d",       4, &Win::gl_texcoord2d);  // 2 doubles = 4 slots
+    o("glTexCoord2fv",      1, &Win::gl_texcoord2fv);
+    o("glTexCoord2dv",      1, &Win::gl_texcoord2dv);
+    o("glMultiTexCoord2f",    3, &Win::gl_multitexcoord2f);
+    o("glMultiTexCoord2fARB", 3, &Win::gl_multitexcoord2f);
+    o("glMultiTexCoord2fv",   2, &Win::gl_multitexcoord2fv);
+    o("glMultiTexCoord2fvARB",2, &Win::gl_multitexcoord2fv);
+    o("glRectf",            4, &Win::gl_rectf);
+
+    // Vertex arrays & VBOs
+    o("glEnableClientState",  1, &Win::gl_enable_client_state);
+    o("glDisableClientState", 1, &Win::gl_disable_client_state);
+    o("glVertexPointer",      4, &Win::gl_vertex_pointer);
+    o("glColorPointer",       4, &Win::gl_color_pointer);
+    o("glNormalPointer",      3, &Win::gl_normal_pointer);
+    o("glTexCoordPointer",    4, &Win::gl_texcoord_pointer);
+    o("glDrawArrays",         3, &Win::gl_draw_arrays);
+    o("glDrawElements",       4, &Win::gl_draw_elements);
+    o("glArrayElement",       1, &Win::gl_array_element);
+    o("glLockArraysEXT",      2, &Win::gl_lock_arrays_ext);
+    o("glUnlockArraysEXT",    0, &Win::gl_unlock_arrays_ext);
+    o("glGenBuffers",         2, &Win::gl_gen_buffers);
+    o("glGenBuffersARB",      2, &Win::gl_gen_buffers);
+    o("glDeleteBuffers",      2, &Win::gl_delete_buffers);
+    o("glDeleteBuffersARB",   2, &Win::gl_delete_buffers);
+    o("glBindBuffer",         2, &Win::gl_bind_buffer);
+    o("glBindBufferARB",      2, &Win::gl_bind_buffer);
+    o("glBufferData",         4, &Win::gl_buffer_data);
+    o("glBufferDataARB",      4, &Win::gl_buffer_data);
+    o("glBufferSubData",      4, &Win::gl_buffer_sub_data);
+    o("glBufferSubDataARB",   4, &Win::gl_buffer_sub_data);
+
+    // Lighting & materials
+    o("glLightf",           3, &Win::gl_lightf);
+    o("glLighti",           3, &Win::gl_lighti);
+    o("glLightfv",          3, &Win::gl_lightfv);
+    o("glLightModelf",      2, &Win::gl_light_modelf);
+    o("glLightModeli",      2, &Win::gl_light_modeli);
+    o("glLightModelfv",     2, &Win::gl_light_modelfv);
+    o("glMaterialf",        3, &Win::gl_materialf);
+    o("glMateriali",        3, &Win::gl_materiali);
+    o("glMaterialfv",       3, &Win::gl_materialfv);
+    o("glColorMaterial",    2, &Win::gl_color_material);
+
+    // Textures & pixels
+    o("glGenTextures",          2, &Win::gl_gen_textures);
+    o("glDeleteTextures",       2, &Win::gl_delete_textures);
+    o("glBindTexture",          2, &Win::gl_bind_texture);
+    o("glIsTexture",            1, &Win::gl_is_texture);
+    o("glTexImage2D",           9, &Win::gl_tex_image_2d);
+    o("glTexSubImage2D",        9, &Win::gl_tex_sub_image_2d);
+    o("glCopyTexImage2D",       8, &Win::gl_copy_tex_image_2d);
+    o("glCopyTexSubImage2D",    8, &Win::gl_copy_tex_sub_image_2d);
+    o("glTexParameteri",        3, &Win::gl_tex_parameteri);
+    o("glTexParameterf",        3, &Win::gl_tex_parameterf);
+    o("glTexParameterfv",       3, &Win::gl_tex_parameterfv);
+    o("glTexEnvi",              3, &Win::gl_tex_envi);
+    o("glTexEnvf",              3, &Win::gl_tex_envf);
+    o("glTexEnvfv",             3, &Win::gl_tex_envfv);
+    o("glPixelStorei",          2, &Win::gl_pixel_storei);
+    o("glActiveTexture",        1, &Win::gl_active_texture);
+    o("glActiveTextureARB",     1, &Win::gl_active_texture);
+    o("glClientActiveTexture",  1, &Win::gl_client_active_texture);
+    o("glClientActiveTextureARB", 1, &Win::gl_client_active_texture);
+    o("glReadPixels",           7, &Win::gl_read_pixels);
+    o("glDrawPixels",           5, &Win::gl_draw_pixels);
+    o("glRasterPos2i",          2, &Win::gl_raster_pos2i);
+    o("glRasterPos2f",          2, &Win::gl_raster_pos2f);
+
+    // Display lists
+    o("glGenLists",    1, &Win::gl_gen_lists);
+    o("glDeleteLists", 2, &Win::gl_delete_lists);
+    o("glNewList",     2, &Win::gl_new_list);
+    o("glEndList",     0, &Win::gl_end_list);
+    o("glCallList",    1, &Win::gl_call_list);
+    o("glCallLists",   3, &Win::gl_call_lists);
+    o("glListBase",    1, &Win::gl_list_base);
+
+    // glu32.dll helpers
+    auto u = [&](const char* name, uint8_t slots, ApiFn fn) { register_api("glu32.dll", name, 0, slots, fn); };
+    u("gluPerspective",    8, &Win::glu_perspective);    // 4 doubles = 8 slots
+    u("gluLookAt",        18, &Win::glu_look_at);        // 9 doubles = 18 slots
+    u("gluOrtho2D",        8, &Win::glu_ortho2d);        // 4 doubles = 8 slots
+    u("gluBuild2DMipmaps", 7, &Win::glu_build_2d_mipmaps);
+    u("gluErrorString",    1, &Win::glu_error_string);
+}
+
+// ============================================================================
+// GDI32 PixelFormat & WGL handlers
+// ============================================================================
+
+uint32_t Win::gdi_choose_pixel_format(Machine&, abi::x86::VmRegs&) { return 1u; }
+uint32_t Win::gdi_set_pixel_format(Machine&, abi::x86::VmRegs&) { return 1u; }
+
+uint32_t Win::gdi_describe_pixel_format(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t nbytes = arg(regs, 2);
+    const uint32_t pfd = arg(regs, 3);
+    if (pfd && nbytes >= 40u && gptr(pfd, 40u)) {
+        memset(gptr(pfd, 40u), 0, 40u);
+        wr16(pfd + 0u, 40u);   // nSize
+        wr16(pfd + 2u, 1u);    // nVersion
+        wr32(pfd + 4u, 0x00000025u); // PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER
+        wr8(pfd + 8u, 0u);     // PFD_TYPE_RGBA
+        wr8(pfd + 9u, 32u);    // cColorBits
+        wr8(pfd + 10u, 8u); wr8(pfd + 11u, 16u); // R
+        wr8(pfd + 12u, 8u); wr8(pfd + 13u, 8u);  // G
+        wr8(pfd + 14u, 8u); wr8(pfd + 15u, 0u);  // B
+        wr8(pfd + 16u, 8u); wr8(pfd + 17u, 24u); // A
+        wr8(pfd + 23u, 24u);   // cDepthBits
+        wr8(pfd + 24u, 8u);    // cStencilBits
+    }
+    return 1u; // max pixel format index
+}
+
+uint32_t Win::gdi_swap_buffers(Machine&, abi::x86::VmRegs&) {
+    if (_gl_active) glSwapBuffers(false);
+    pump_window_events();
+    mix_dsound_audio();
+    return 1u;
+}
+
+uint32_t Win::wgl_create_context(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj obj;
+    obj.kind = HandleKind::kGlContext;
+    obj.aux0 = arg(regs, 0); // hdc
+    return alloc_handle(std::move(obj));
+}
+
+uint32_t Win::wgl_delete_context(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t h = arg(regs, 0);
+    if (!get_handle(h, HandleKind::kGlContext)) return 0u;
+    if (_gl_current_hglrc == h) {
+        _gl_current_hglrc = 0u;
+        _gl_current_hdc = 0u;
+        destroy_gl_context();
+    }
+    close_handle(h);
+    return 1u;
+}
+
+uint32_t Win::wgl_make_current(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hdc = arg(regs, 0);
+    const uint32_t hglrc = arg(regs, 1);
+    if (!hglrc) {
+        _gl_current_hglrc = 0u;
+        _gl_current_hdc = 0u;
+        return 1u;
+    }
+    if (!get_handle(hglrc, HandleKind::kGlContext)) return 0u;
+    uint32_t w = _dd_width ? _dd_width : 640u;
+    uint32_t h = _dd_height ? _dd_height : 480u;
+    if (HandleObj* dc = get_handle(hdc, HandleKind::kDc); dc && dc->aux0) {
+        if (HandleObj* wo = get_handle(dc->aux0, HandleKind::kWindow); wo && wo->wnd) {
+            if (wo->wnd->w >= 64) w = static_cast<uint32_t>(wo->wnd->w);
+            if (wo->wnd->h >= 64) h = static_cast<uint32_t>(wo->wnd->h);
+            if (!wo->wnd->title.empty()) _gl_title = wo->wnd->title;
+        }
+    } else if (_main_hwnd) {
+        if (HandleObj* wo = get_handle(_main_hwnd, HandleKind::kWindow); wo && wo->wnd) {
+            if (wo->wnd->w >= 64) w = static_cast<uint32_t>(wo->wnd->w);
+            if (wo->wnd->h >= 64) h = static_cast<uint32_t>(wo->wnd->h);
+            if (!wo->wnd->title.empty()) _gl_title = wo->wnd->title;
+        }
+    }
+    if (!ensure_gl_context(w, h)) return 0u;
+    _gl_current_hglrc = hglrc;
+    _gl_current_hdc = hdc;
+    return 1u;
+}
+
+uint32_t Win::wgl_get_current_context(Machine&, abi::x86::VmRegs&) { return _gl_current_hglrc; }
+uint32_t Win::wgl_get_current_dc(Machine&, abi::x86::VmRegs&) { return _gl_current_hdc; }
+
+uint32_t Win::wgl_get_proc_address(Machine&, abi::x86::VmRegs& regs) {
+    const std::string name = read_cstr(arg(regs, 0), 256u);
+    if (name.empty()) return 0u;
+    return resolve_api("opengl32.dll", name, 0, false);
+}
+
+uint32_t Win::wgl_get_extensions_string(Machine&, abi::x86::VmRegs&) {
+    if (!_wgl_ext_va) {
+        const std::string ext = "WGL_EXT_swap_control WGL_ARB_extensions_string";
+        _wgl_ext_va = heap_alloc(static_cast<uint32_t>(ext.size() + 1u), true);
+        if (_wgl_ext_va) write_cstr(_wgl_ext_va, static_cast<uint32_t>(ext.size() + 1u), ext);
+    }
+    return _wgl_ext_va;
+}
+
+// ============================================================================
+// OpenGL 1.x/2.x 1:1 forwarding to krnl libGL
+// ============================================================================
+
+uint32_t Win::gl_get_error(Machine&, abi::x86::VmRegs&) { return _gl_active ? glGetError() : GL_NO_ERROR; }
+
+uint32_t Win::gl_get_string(Machine&, abi::x86::VmRegs& regs) {
+    const GLenum name = arg(regs, 0);
+    const auto it = _gl_string_cache.find(name);
+    if (it != _gl_string_cache.end()) return it->second;
+    const char* s = _gl_active ? reinterpret_cast<const char*>(glGetString(name)) : nullptr;
+    std::string str = s ? std::string(s) : "";
+    if (name == GL_EXTENSIONS) {
+        if (str.find("GL_ARB_multitexture") == std::string::npos) str += " GL_ARB_multitexture";
+        if (str.find("GL_EXT_compiled_vertex_array") == std::string::npos) str += " GL_EXT_compiled_vertex_array";
+    } else if (str.empty()) {
+        if (name == GL_VENDOR) str = "krnl";
+        else if (name == GL_RENDERER) str = _gl_active ? glGetDriverName() : "krnl libGL";
+        else if (name == GL_VERSION) str = "1.5 krnl";
+    }
+    const uint32_t va = heap_alloc(static_cast<uint32_t>(str.size() + 1u), true);
+    if (!va) return 0u;
+    write_cstr(va, static_cast<uint32_t>(str.size() + 1u), str);
+    _gl_string_cache[name] = va;
+    return va;
+}
+
+uint32_t Win::gl_enable(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glEnable(arg(regs, 0)); return 0u; }
+uint32_t Win::gl_disable(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glDisable(arg(regs, 0)); return 0u; }
+uint32_t Win::gl_is_enabled(Machine&, abi::x86::VmRegs& regs) { return _gl_active ? glIsEnabled(arg(regs, 0)) : 0u; }
+
+uint32_t Win::gl_get_booleanv(Machine&, abi::x86::VmRegs& regs) {
+    const GLenum pname = arg(regs, 0);
+    const uint32_t dst = arg(regs, 1);
+    const uint32_t n = gl_get_count(pname);
+    if (_gl_active && dst) if (uint8_t* p = gptr(dst, n)) glGetBooleanv(pname, p);
+    return 0u;
+}
+uint32_t Win::gl_get_integerv(Machine&, abi::x86::VmRegs& regs) {
+    const GLenum pname = arg(regs, 0);
+    const uint32_t dst = arg(regs, 1);
+    const uint32_t n = gl_get_count(pname);
+    if (_gl_active && dst && gptr(dst, n * 4u)) {
+        GLint tmp[16]{};
+        glGetIntegerv(pname, tmp);
+        memcpy(gptr(dst, n * 4u), tmp, n * 4u);
+    }
+    return 0u;
+}
+uint32_t Win::gl_get_floatv(Machine&, abi::x86::VmRegs& regs) {
+    const GLenum pname = arg(regs, 0);
+    const uint32_t dst = arg(regs, 1);
+    const uint32_t n = gl_get_count(pname);
+    if (_gl_active && dst && gptr(dst, n * 4u)) {
+        GLfloat tmp[16]{};
+        glGetFloatv(pname, tmp);
+        memcpy(gptr(dst, n * 4u), tmp, n * 4u);
+    }
+    return 0u;
+}
+uint32_t Win::gl_get_doublev(Machine&, abi::x86::VmRegs& regs) {
+    const GLenum pname = arg(regs, 0);
+    const uint32_t dst = arg(regs, 1);
+    const uint32_t n = gl_get_count(pname);
+    if (_gl_active && dst && gptr(dst, n * 8u)) {
+        GLdouble tmp[16]{};
+        glGetDoublev(pname, tmp);
+        memcpy(gptr(dst, n * 8u), tmp, n * 8u);
+    }
+    return 0u;
+}
+
+uint32_t Win::gl_push_attrib(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glPushAttrib(arg(regs, 0)); return 0u; }
+uint32_t Win::gl_pop_attrib(Machine&, abi::x86::VmRegs&) { if (_gl_active) glPopAttrib(); return 0u; }
+uint32_t Win::gl_finish(Machine&, abi::x86::VmRegs&) { if (_gl_active) glFinish(); return 0u; }
+uint32_t Win::gl_flush(Machine&, abi::x86::VmRegs&) { if (_gl_active) glFlush(); return 0u; }
+uint32_t Win::gl_hint(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glHint(arg(regs, 0), arg(regs, 1)); return 0u; }
+
+uint32_t Win::gl_viewport(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glViewport(static_cast<GLint>(arg(regs, 0)), static_cast<GLint>(arg(regs, 1)),
+                               static_cast<GLsizei>(arg(regs, 2)), static_cast<GLsizei>(arg(regs, 3)));
+    return 0u;
+}
+uint32_t Win::gl_depth_range(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glDepthRange(darg(*this, regs, 0), darg(*this, regs, 2));
+    return 0u;
+}
+uint32_t Win::gl_scissor(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glScissor(static_cast<GLint>(arg(regs, 0)), static_cast<GLint>(arg(regs, 1)),
+                              static_cast<GLsizei>(arg(regs, 2)), static_cast<GLsizei>(arg(regs, 3)));
+    return 0u;
+}
+uint32_t Win::gl_clear_color(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glClearColor(farg(*this, regs, 0), farg(*this, regs, 1), farg(*this, regs, 2), farg(*this, regs, 3));
+    return 0u;
+}
+uint32_t Win::gl_clear_depth(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glClearDepth(darg(*this, regs, 0));
+    return 0u;
+}
+uint32_t Win::gl_clear_stencil(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glClearStencil(static_cast<GLint>(arg(regs, 0)));
+    return 0u;
+}
+uint32_t Win::gl_clear(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glClear(arg(regs, 0));
+    return 0u;
+}
+uint32_t Win::gl_depth_func(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glDepthFunc(arg(regs, 0)); return 0u; }
+uint32_t Win::gl_depth_mask(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glDepthMask(static_cast<GLboolean>(arg(regs, 0))); return 0u; }
+uint32_t Win::gl_color_mask(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glColorMask(static_cast<GLboolean>(arg(regs, 0)), static_cast<GLboolean>(arg(regs, 1)),
+                                static_cast<GLboolean>(arg(regs, 2)), static_cast<GLboolean>(arg(regs, 3)));
+    return 0u;
+}
+uint32_t Win::gl_blend_func(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glBlendFunc(arg(regs, 0), arg(regs, 1)); return 0u; }
+uint32_t Win::gl_alpha_func(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glAlphaFunc(arg(regs, 0), farg(*this, regs, 1)); return 0u; }
+uint32_t Win::gl_stencil_func(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glStencilFunc(arg(regs, 0), static_cast<GLint>(arg(regs, 1)), arg(regs, 2));
+    return 0u;
+}
+uint32_t Win::gl_stencil_op(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glStencilOp(arg(regs, 0), arg(regs, 1), arg(regs, 2));
+    return 0u;
+}
+uint32_t Win::gl_stencil_mask(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glStencilMask(arg(regs, 0)); return 0u; }
+uint32_t Win::gl_cull_face(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glCullFace(arg(regs, 0)); return 0u; }
+uint32_t Win::gl_front_face(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glFrontFace(arg(regs, 0)); return 0u; }
+uint32_t Win::gl_polygon_mode(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glPolygonMode(arg(regs, 0), arg(regs, 1)); return 0u; }
+uint32_t Win::gl_polygon_offset(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glPolygonOffset(farg(*this, regs, 0), farg(*this, regs, 1));
+    return 0u;
+}
+uint32_t Win::gl_shade_model(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glShadeModel(arg(regs, 0)); return 0u; }
+uint32_t Win::gl_line_width(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glLineWidth(farg(*this, regs, 0)); return 0u; }
+uint32_t Win::gl_point_size(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glPointSize(farg(*this, regs, 0)); return 0u; }
+uint32_t Win::gl_draw_buffer(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glDrawBuffer(arg(regs, 0)); return 0u; }
+uint32_t Win::gl_read_buffer(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glReadBuffer(arg(regs, 0)); return 0u; }
+uint32_t Win::gl_clip_plane(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 1), 32u)) {
+        GLdouble eq[4]; memcpy(eq, p, 32u); glClipPlane(arg(regs, 0), eq);
+    }
+    return 0u;
+}
+uint32_t Win::gl_fogi(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glFogi(arg(regs, 0), static_cast<GLint>(arg(regs, 1))); return 0u; }
+uint32_t Win::gl_fogf(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glFogf(arg(regs, 0), farg(*this, regs, 1)); return 0u; }
+uint32_t Win::gl_fogfv(Machine&, abi::x86::VmRegs& regs) {
+    const GLenum p = arg(regs, 0);
+    const uint32_t n = (p == GL_FOG_COLOR) ? 4u : 1u;
+    if (_gl_active) if (const uint8_t* ptr = gptr(arg(regs, 1), n * 4u)) {
+        GLfloat v[4]{}; memcpy(v, ptr, n * 4u); glFogfv(p, v);
+    }
+    return 0u;
+}
+uint32_t Win::gl_fogiv(Machine&, abi::x86::VmRegs& regs) {
+    const GLenum p = arg(regs, 0);
+    const uint32_t n = (p == GL_FOG_COLOR) ? 4u : 1u;
+    if (_gl_active) if (const uint8_t* ptr = gptr(arg(regs, 1), n * 4u)) {
+        GLint v[4]{}; memcpy(v, ptr, n * 4u); glFogiv(p, v);
+    }
+    return 0u;
+}
+
+uint32_t Win::gl_matrix_mode(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glMatrixMode(arg(regs, 0)); return 0u; }
+uint32_t Win::gl_load_identity(Machine&, abi::x86::VmRegs&) { if (_gl_active) glLoadIdentity(); return 0u; }
+uint32_t Win::gl_load_matrixf(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 64u)) {
+        GLfloat m[16]; memcpy(m, p, 64u); glLoadMatrixf(m);
+    }
+    return 0u;
+}
+uint32_t Win::gl_load_matrixd(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 128u)) {
+        GLdouble m[16]; memcpy(m, p, 128u); glLoadMatrixd(m);
+    }
+    return 0u;
+}
+uint32_t Win::gl_mult_matrixf(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 64u)) {
+        GLfloat m[16]; memcpy(m, p, 64u); glMultMatrixf(m);
+    }
+    return 0u;
+}
+uint32_t Win::gl_mult_matrixd(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 128u)) {
+        GLdouble m[16]; memcpy(m, p, 128u); glMultMatrixd(m);
+    }
+    return 0u;
+}
+uint32_t Win::gl_push_matrix(Machine&, abi::x86::VmRegs&) { if (_gl_active) glPushMatrix(); return 0u; }
+uint32_t Win::gl_pop_matrix(Machine&, abi::x86::VmRegs&) { if (_gl_active) glPopMatrix(); return 0u; }
+uint32_t Win::gl_translatef(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glTranslatef(farg(*this, regs, 0), farg(*this, regs, 1), farg(*this, regs, 2));
+    return 0u;
+}
+uint32_t Win::gl_translated(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glTranslated(darg(*this, regs, 0), darg(*this, regs, 2), darg(*this, regs, 4));
+    return 0u;
+}
+uint32_t Win::gl_rotatef(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glRotatef(farg(*this, regs, 0), farg(*this, regs, 1), farg(*this, regs, 2), farg(*this, regs, 3));
+    return 0u;
+}
+uint32_t Win::gl_rotated(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glRotated(darg(*this, regs, 0), darg(*this, regs, 2), darg(*this, regs, 4), darg(*this, regs, 6));
+    return 0u;
+}
+uint32_t Win::gl_scalef(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glScalef(farg(*this, regs, 0), farg(*this, regs, 1), farg(*this, regs, 2));
+    return 0u;
+}
+uint32_t Win::gl_scaled(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glScaled(darg(*this, regs, 0), darg(*this, regs, 2), darg(*this, regs, 4));
+    return 0u;
+}
+uint32_t Win::gl_ortho(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glOrtho(darg(*this, regs, 0), darg(*this, regs, 2), darg(*this, regs, 4),
+                            darg(*this, regs, 6), darg(*this, regs, 8), darg(*this, regs, 10));
+    return 0u;
+}
+uint32_t Win::gl_frustum(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glFrustum(darg(*this, regs, 0), darg(*this, regs, 2), darg(*this, regs, 4),
+                              darg(*this, regs, 6), darg(*this, regs, 8), darg(*this, regs, 10));
+    return 0u;
+}
+
+uint32_t Win::gl_begin(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glBegin(arg(regs, 0)); return 0u; }
+uint32_t Win::gl_end(Machine&, abi::x86::VmRegs&) { if (_gl_active) glEnd(); return 0u; }
+uint32_t Win::gl_vertex2f(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glVertex2f(farg(*this, regs, 0), farg(*this, regs, 1)); return 0u; }
+uint32_t Win::gl_vertex2i(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glVertex2i(static_cast<GLint>(arg(regs, 0)), static_cast<GLint>(arg(regs, 1))); return 0u; }
+uint32_t Win::gl_vertex2d(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glVertex2d(darg(*this, regs, 0), darg(*this, regs, 2)); return 0u; }
+uint32_t Win::gl_vertex2fv(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 8u)) { GLfloat v[2]; memcpy(v, p, 8u); glVertex2f(v[0], v[1]); }
+    return 0u;
+}
+uint32_t Win::gl_vertex3f(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glVertex3f(farg(*this, regs, 0), farg(*this, regs, 1), farg(*this, regs, 2));
+    return 0u;
+}
+uint32_t Win::gl_vertex3i(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glVertex3i(static_cast<GLint>(arg(regs, 0)), static_cast<GLint>(arg(regs, 1)), static_cast<GLint>(arg(regs, 2)));
+    return 0u;
+}
+uint32_t Win::gl_vertex3d(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glVertex3d(darg(*this, regs, 0), darg(*this, regs, 2), darg(*this, regs, 4));
+    return 0u;
+}
+uint32_t Win::gl_vertex3fv(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 12u)) { GLfloat v[3]; memcpy(v, p, 12u); glVertex3f(v[0], v[1], v[2]); }
+    return 0u;
+}
+uint32_t Win::gl_vertex3dv(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 24u)) { GLdouble v[3]; memcpy(v, p, 24u); glVertex3dv(v); }
+    return 0u;
+}
+uint32_t Win::gl_vertex4f(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glVertex4f(farg(*this, regs, 0), farg(*this, regs, 1), farg(*this, regs, 2), farg(*this, regs, 3));
+    return 0u;
+}
+uint32_t Win::gl_vertex4fv(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 16u)) { GLfloat v[4]; memcpy(v, p, 16u); glVertex4fv(v); }
+    return 0u;
+}
+uint32_t Win::gl_color3f(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glColor3f(farg(*this, regs, 0), farg(*this, regs, 1), farg(*this, regs, 2));
+    return 0u;
+}
+uint32_t Win::gl_color3ub(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glColor3ub(static_cast<GLubyte>(arg(regs, 0)), static_cast<GLubyte>(arg(regs, 1)), static_cast<GLubyte>(arg(regs, 2)));
+    return 0u;
+}
+uint32_t Win::gl_color3fv(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 12u)) { GLfloat v[3]; memcpy(v, p, 12u); glColor3fv(v); }
+    return 0u;
+}
+uint32_t Win::gl_color3ubv(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 3u)) glColor3ubv(p);
+    return 0u;
+}
+uint32_t Win::gl_color4f(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glColor4f(farg(*this, regs, 0), farg(*this, regs, 1), farg(*this, regs, 2), farg(*this, regs, 3));
+    return 0u;
+}
+uint32_t Win::gl_color4ub(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glColor4ub(static_cast<GLubyte>(arg(regs, 0)), static_cast<GLubyte>(arg(regs, 1)),
+                               static_cast<GLubyte>(arg(regs, 2)), static_cast<GLubyte>(arg(regs, 3)));
+    return 0u;
+}
+uint32_t Win::gl_color4fv(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 16u)) { GLfloat v[4]; memcpy(v, p, 16u); glColor4fv(v); }
+    return 0u;
+}
+uint32_t Win::gl_color4ubv(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 4u)) glColor4ubv(p);
+    return 0u;
+}
+uint32_t Win::gl_normal3f(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glNormal3f(farg(*this, regs, 0), farg(*this, regs, 1), farg(*this, regs, 2));
+    return 0u;
+}
+uint32_t Win::gl_normal3fv(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 12u)) { GLfloat v[3]; memcpy(v, p, 12u); glNormal3fv(v); }
+    return 0u;
+}
+uint32_t Win::gl_normal3d(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glNormal3d(darg(*this, regs, 0), darg(*this, regs, 2), darg(*this, regs, 4));
+    return 0u;
+}
+uint32_t Win::gl_texcoord1f(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glTexCoord1f(farg(*this, regs, 0)); return 0u; }
+uint32_t Win::gl_texcoord2f(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glTexCoord2f(farg(*this, regs, 0), farg(*this, regs, 1));
+    return 0u;
+}
+uint32_t Win::gl_texcoord2d(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glTexCoord2d(darg(*this, regs, 0), darg(*this, regs, 2));
+    return 0u;
+}
+uint32_t Win::gl_texcoord2fv(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 8u)) { GLfloat v[2]; memcpy(v, p, 8u); glTexCoord2fv(v); }
+    return 0u;
+}
+uint32_t Win::gl_texcoord2dv(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 16u)) { GLdouble v[2]; memcpy(v, p, 16u); glTexCoord2dv(v); }
+    return 0u;
+}
+uint32_t Win::gl_multitexcoord2f(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glMultiTexCoord2f(arg(regs, 0), farg(*this, regs, 1), farg(*this, regs, 2));
+    return 0u;
+}
+uint32_t Win::gl_multitexcoord2fv(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 1), 8u)) { GLfloat v[2]; memcpy(v, p, 8u); glMultiTexCoord2fv(arg(regs, 0), v); }
+    return 0u;
+}
+uint32_t Win::gl_rectf(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glRectf(farg(*this, regs, 0), farg(*this, regs, 1), farg(*this, regs, 2), farg(*this, regs, 3));
+    return 0u;
+}
+
+uint32_t Win::gl_enable_client_state(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glEnableClientState(arg(regs, 0)); return 0u; }
+uint32_t Win::gl_disable_client_state(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glDisableClientState(arg(regs, 0)); return 0u; }
+uint32_t Win::gl_vertex_pointer(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t ptr_va = arg(regs, 3);
+    const void* ptr = _gl_bound_vbo ? reinterpret_cast<const void*>(static_cast<uintptr_t>(ptr_va)) : gptr(ptr_va, 1u);
+    if (_gl_active) glVertexPointer(static_cast<GLint>(arg(regs, 0)), arg(regs, 1), static_cast<GLsizei>(arg(regs, 2)), ptr);
+    return 0u;
+}
+uint32_t Win::gl_color_pointer(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t ptr_va = arg(regs, 3);
+    const void* ptr = _gl_bound_vbo ? reinterpret_cast<const void*>(static_cast<uintptr_t>(ptr_va)) : gptr(ptr_va, 1u);
+    if (_gl_active) glColorPointer(static_cast<GLint>(arg(regs, 0)), arg(regs, 1), static_cast<GLsizei>(arg(regs, 2)), ptr);
+    return 0u;
+}
+uint32_t Win::gl_normal_pointer(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t ptr_va = arg(regs, 2);
+    const void* ptr = _gl_bound_vbo ? reinterpret_cast<const void*>(static_cast<uintptr_t>(ptr_va)) : gptr(ptr_va, 1u);
+    if (_gl_active) glNormalPointer(arg(regs, 0), static_cast<GLsizei>(arg(regs, 1)), ptr);
+    return 0u;
+}
+uint32_t Win::gl_texcoord_pointer(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t ptr_va = arg(regs, 3);
+    const void* ptr = _gl_bound_vbo ? reinterpret_cast<const void*>(static_cast<uintptr_t>(ptr_va)) : gptr(ptr_va, 1u);
+    if (_gl_active) glTexCoordPointer(static_cast<GLint>(arg(regs, 0)), arg(regs, 1), static_cast<GLsizei>(arg(regs, 2)), ptr);
+    return 0u;
+}
+uint32_t Win::gl_draw_arrays(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glDrawArrays(arg(regs, 0), static_cast<GLint>(arg(regs, 1)), static_cast<GLsizei>(arg(regs, 2)));
+    return 0u;
+}
+uint32_t Win::gl_draw_elements(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t idx_va = arg(regs, 3);
+    const void* idx = _gl_bound_ibo ? reinterpret_cast<const void*>(static_cast<uintptr_t>(idx_va)) : gptr(idx_va, 1u);
+    if (_gl_active) glDrawElements(arg(regs, 0), static_cast<GLsizei>(arg(regs, 1)), arg(regs, 2), idx);
+    return 0u;
+}
+uint32_t Win::gl_array_element(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glArrayElement(static_cast<GLint>(arg(regs, 0))); return 0u; }
+uint32_t Win::gl_lock_arrays_ext(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glLockArraysEXT(static_cast<GLint>(arg(regs, 0)), static_cast<GLsizei>(arg(regs, 1)));
+    return 0u;
+}
+uint32_t Win::gl_unlock_arrays_ext(Machine&, abi::x86::VmRegs&) { if (_gl_active) glUnlockArraysEXT(); return 0u; }
+
+uint32_t Win::gl_gen_buffers(Machine&, abi::x86::VmRegs& regs) {
+    const GLsizei n = static_cast<GLsizei>(arg(regs, 0));
+    const uint32_t dst = arg(regs, 1);
+    if (_gl_active && n > 0 && n <= 4096 && dst && gptr(dst, static_cast<uint32_t>(n) * 4u)) {
+        std::vector<GLuint> ids(static_cast<size_t>(n));
+        glGenBuffers(n, ids.data());
+        memcpy(gptr(dst, static_cast<uint32_t>(n) * 4u), ids.data(), static_cast<size_t>(n) * 4u);
+    }
+    return 0u;
+}
+uint32_t Win::gl_delete_buffers(Machine&, abi::x86::VmRegs& regs) {
+    const GLsizei n = static_cast<GLsizei>(arg(regs, 0));
+    const uint32_t src = arg(regs, 1);
+    if (_gl_active && n > 0 && n <= 4096 && src && gptr(src, static_cast<uint32_t>(n) * 4u)) {
+        std::vector<GLuint> ids(static_cast<size_t>(n));
+        memcpy(ids.data(), gptr(src, static_cast<uint32_t>(n) * 4u), static_cast<size_t>(n) * 4u);
+        glDeleteBuffers(n, ids.data());
+    }
+    return 0u;
+}
+uint32_t Win::gl_bind_buffer(Machine&, abi::x86::VmRegs& regs) {
+    const GLenum target = arg(regs, 0);
+    const GLuint id = arg(regs, 1);
+    if (target == GL_ARRAY_BUFFER) _gl_bound_vbo = id;
+    else if (target == GL_ELEMENT_ARRAY_BUFFER) _gl_bound_ibo = id;
+    if (_gl_active) glBindBuffer(target, id);
+    return 0u;
+}
+uint32_t Win::gl_buffer_data(Machine&, abi::x86::VmRegs& regs) {
+    const GLsizeiptr sz = static_cast<GLsizeiptr>(arg(regs, 1));
+    const uint32_t data_va = arg(regs, 2);
+    const void* p = (data_va && sz > 0) ? gptr(data_va, static_cast<uint32_t>(sz)) : nullptr;
+    if (_gl_active && sz >= 0) glBufferData(arg(regs, 0), sz, p, arg(regs, 3));
+    return 0u;
+}
+uint32_t Win::gl_buffer_sub_data(Machine&, abi::x86::VmRegs& regs) {
+    const GLintptr off = static_cast<GLintptr>(arg(regs, 1));
+    const GLsizeiptr sz = static_cast<GLsizeiptr>(arg(regs, 2));
+    const uint32_t data_va = arg(regs, 3);
+    const void* p = (data_va && sz > 0) ? gptr(data_va, static_cast<uint32_t>(sz)) : nullptr;
+    if (_gl_active && p && sz > 0) glBufferSubData(arg(regs, 0), off, sz, p);
+    return 0u;
+}
+
+uint32_t Win::gl_lightf(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glLightf(arg(regs, 0), arg(regs, 1), farg(*this, regs, 2)); return 0u; }
+uint32_t Win::gl_lighti(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glLightf(arg(regs, 0), arg(regs, 1), static_cast<GLfloat>(static_cast<int32_t>(arg(regs, 2)))); return 0u; }
+uint32_t Win::gl_lightfv(Machine&, abi::x86::VmRegs& regs) {
+    const GLenum p = arg(regs, 1);
+    const uint32_t n = (p == GL_SPOT_DIRECTION) ? 3u : ((p == GL_AMBIENT || p == GL_DIFFUSE || p == GL_SPECULAR || p == GL_POSITION) ? 4u : 1u);
+    if (_gl_active) if (const uint8_t* ptr = gptr(arg(regs, 2), n * 4u)) { GLfloat v[4]{}; memcpy(v, ptr, n * 4u); glLightfv(arg(regs, 0), p, v); }
+    return 0u;
+}
+uint32_t Win::gl_light_modelf(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glLightModelf(arg(regs, 0), farg(*this, regs, 1)); return 0u; }
+uint32_t Win::gl_light_modeli(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glLightModeli(arg(regs, 0), static_cast<GLint>(arg(regs, 1))); return 0u; }
+uint32_t Win::gl_light_modelfv(Machine&, abi::x86::VmRegs& regs) {
+    const GLenum p = arg(regs, 0);
+    const uint32_t n = (p == GL_LIGHT_MODEL_AMBIENT) ? 4u : 1u;
+    if (_gl_active) if (const uint8_t* ptr = gptr(arg(regs, 1), n * 4u)) { GLfloat v[4]{}; memcpy(v, ptr, n * 4u); glLightModelfv(p, v); }
+    return 0u;
+}
+uint32_t Win::gl_materialf(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glMaterialf(arg(regs, 0), arg(regs, 1), farg(*this, regs, 2)); return 0u; }
+uint32_t Win::gl_materiali(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glMateriali(arg(regs, 0), arg(regs, 1), static_cast<GLint>(arg(regs, 2))); return 0u; }
+uint32_t Win::gl_materialfv(Machine&, abi::x86::VmRegs& regs) {
+    const GLenum p = arg(regs, 1);
+    const uint32_t n = (p == GL_SHININESS) ? 1u : 4u;
+    if (_gl_active) if (const uint8_t* ptr = gptr(arg(regs, 2), n * 4u)) { GLfloat v[4]{}; memcpy(v, ptr, n * 4u); glMaterialfv(arg(regs, 0), p, v); }
+    return 0u;
+}
+uint32_t Win::gl_color_material(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glColorMaterial(arg(regs, 0), arg(regs, 1)); return 0u; }
+
+uint32_t Win::gl_gen_textures(Machine&, abi::x86::VmRegs& regs) {
+    const GLsizei n = static_cast<GLsizei>(arg(regs, 0));
+    const uint32_t dst = arg(regs, 1);
+    if (_gl_active && n > 0 && n <= 8192 && dst && gptr(dst, static_cast<uint32_t>(n) * 4u)) {
+        std::vector<GLuint> ids(static_cast<size_t>(n));
+        glGenTextures(n, ids.data());
+        memcpy(gptr(dst, static_cast<uint32_t>(n) * 4u), ids.data(), static_cast<size_t>(n) * 4u);
+    }
+    return 0u;
+}
+uint32_t Win::gl_delete_textures(Machine&, abi::x86::VmRegs& regs) {
+    const GLsizei n = static_cast<GLsizei>(arg(regs, 0));
+    const uint32_t src = arg(regs, 1);
+    if (_gl_active && n > 0 && n <= 8192 && src && gptr(src, static_cast<uint32_t>(n) * 4u)) {
+        std::vector<GLuint> ids(static_cast<size_t>(n));
+        memcpy(ids.data(), gptr(src, static_cast<uint32_t>(n) * 4u), static_cast<size_t>(n) * 4u);
+        glDeleteTextures(n, ids.data());
+    }
+    return 0u;
+}
+uint32_t Win::gl_bind_texture(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glBindTexture(arg(regs, 0), arg(regs, 1)); return 0u; }
+uint32_t Win::gl_is_texture(Machine&, abi::x86::VmRegs& regs) { return _gl_active ? glIsTexture(arg(regs, 0)) : 0u; }
+uint32_t Win::gl_tex_image_2d(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t pva = arg(regs, 8);
+    const void* p = pva ? gptr(pva, 1u) : nullptr;
+    if (_gl_active) glTexImage2D(arg(regs, 0), static_cast<GLint>(arg(regs, 1)), static_cast<GLint>(arg(regs, 2)),
+                                 static_cast<GLsizei>(arg(regs, 3)), static_cast<GLsizei>(arg(regs, 4)),
+                                 static_cast<GLint>(arg(regs, 5)), arg(regs, 6), arg(regs, 7), p);
+    return 0u;
+}
+uint32_t Win::gl_tex_sub_image_2d(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t pva = arg(regs, 8);
+    const void* p = pva ? gptr(pva, 1u) : nullptr;
+    if (_gl_active && p) glTexSubImage2D(arg(regs, 0), static_cast<GLint>(arg(regs, 1)), static_cast<GLint>(arg(regs, 2)),
+                                         static_cast<GLint>(arg(regs, 3)), static_cast<GLsizei>(arg(regs, 4)),
+                                         static_cast<GLsizei>(arg(regs, 5)), arg(regs, 6), arg(regs, 7), p);
+    return 0u;
+}
+uint32_t Win::gl_copy_tex_image_2d(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glCopyTexImage2D(arg(regs, 0), static_cast<GLint>(arg(regs, 1)), arg(regs, 2),
+                                     static_cast<GLint>(arg(regs, 3)), static_cast<GLint>(arg(regs, 4)),
+                                     static_cast<GLsizei>(arg(regs, 5)), static_cast<GLsizei>(arg(regs, 6)),
+                                     static_cast<GLint>(arg(regs, 7)));
+    return 0u;
+}
+uint32_t Win::gl_copy_tex_sub_image_2d(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glCopyTexSubImage2D(arg(regs, 0), static_cast<GLint>(arg(regs, 1)), static_cast<GLint>(arg(regs, 2)),
+                                        static_cast<GLint>(arg(regs, 3)), static_cast<GLint>(arg(regs, 4)),
+                                        static_cast<GLint>(arg(regs, 5)), static_cast<GLsizei>(arg(regs, 6)),
+                                        static_cast<GLsizei>(arg(regs, 7)));
+    return 0u;
+}
+uint32_t Win::gl_tex_parameteri(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glTexParameteri(arg(regs, 0), arg(regs, 1), static_cast<GLint>(arg(regs, 2)));
+    return 0u;
+}
+uint32_t Win::gl_tex_parameterf(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glTexParameterf(arg(regs, 0), arg(regs, 1), farg(*this, regs, 2));
+    return 0u;
+}
+uint32_t Win::gl_tex_parameterfv(Machine&, abi::x86::VmRegs& regs) {
+    const GLenum p = arg(regs, 1);
+    const uint32_t n = (p == GL_TEXTURE_BORDER_COLOR) ? 4u : 1u;
+    if (_gl_active) if (const uint8_t* ptr = gptr(arg(regs, 2), n * 4u)) { GLfloat v[4]{}; memcpy(v, ptr, n * 4u); glTexParameterfv(arg(regs, 0), p, v); }
+    return 0u;
+}
+uint32_t Win::gl_tex_envi(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glTexEnvi(arg(regs, 0), arg(regs, 1), static_cast<GLint>(arg(regs, 2)));
+    return 0u;
+}
+uint32_t Win::gl_tex_envf(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glTexEnvf(arg(regs, 0), arg(regs, 1), farg(*this, regs, 2));
+    return 0u;
+}
+uint32_t Win::gl_tex_envfv(Machine&, abi::x86::VmRegs& regs) {
+    const GLenum p = arg(regs, 1);
+    const uint32_t n = (p == GL_TEXTURE_ENV_COLOR) ? 4u : 1u;
+    if (_gl_active) if (const uint8_t* ptr = gptr(arg(regs, 2), n * 4u)) { GLfloat v[4]{}; memcpy(v, ptr, n * 4u); glTexEnvfv(arg(regs, 0), p, v); }
+    return 0u;
+}
+uint32_t Win::gl_pixel_storei(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glPixelStorei(arg(regs, 0), static_cast<GLint>(arg(regs, 1)));
+    return 0u;
+}
+uint32_t Win::gl_active_texture(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glActiveTexture(arg(regs, 0)); return 0u; }
+uint32_t Win::gl_client_active_texture(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glClientActiveTexture(arg(regs, 0)); return 0u; }
+uint32_t Win::gl_read_pixels(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t dst = arg(regs, 6);
+    if (_gl_active && dst) if (uint8_t* p = gptr(dst, 1u)) {
+        glReadPixels(static_cast<GLint>(arg(regs, 0)), static_cast<GLint>(arg(regs, 1)),
+                     static_cast<GLsizei>(arg(regs, 2)), static_cast<GLsizei>(arg(regs, 3)),
+                     arg(regs, 4), arg(regs, 5), p);
+    }
+    return 0u;
+}
+uint32_t Win::gl_draw_pixels(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t src = arg(regs, 4);
+    if (_gl_active && src) if (const uint8_t* p = gptr(src, 1u)) {
+        glDrawPixels(static_cast<GLsizei>(arg(regs, 0)), static_cast<GLsizei>(arg(regs, 1)), arg(regs, 2), arg(regs, 3), p);
+    }
+    return 0u;
+}
+uint32_t Win::gl_raster_pos2i(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glRasterPos2i(static_cast<GLint>(arg(regs, 0)), static_cast<GLint>(arg(regs, 1)));
+    return 0u;
+}
+uint32_t Win::gl_raster_pos2f(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glRasterPos2f(farg(*this, regs, 0), farg(*this, regs, 1));
+    return 0u;
+}
+
+uint32_t Win::gl_gen_lists(Machine&, abi::x86::VmRegs& regs) { return _gl_active ? glGenLists(static_cast<GLsizei>(arg(regs, 0))) : 0u; }
+uint32_t Win::gl_delete_lists(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glDeleteLists(arg(regs, 0), static_cast<GLsizei>(arg(regs, 1))); return 0u; }
+uint32_t Win::gl_new_list(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glNewList(arg(regs, 0), arg(regs, 1)); return 0u; }
+uint32_t Win::gl_end_list(Machine&, abi::x86::VmRegs&) { if (_gl_active) glEndList(); return 0u; }
+uint32_t Win::gl_call_list(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glCallList(arg(regs, 0)); return 0u; }
+uint32_t Win::gl_call_lists(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t pva = arg(regs, 2);
+    if (_gl_active && pva) if (const uint8_t* p = gptr(pva, 1u)) glCallLists(static_cast<GLsizei>(arg(regs, 0)), arg(regs, 1), p);
+    return 0u;
+}
+uint32_t Win::gl_list_base(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) glListBase(arg(regs, 0)); return 0u; }
+
+// ============================================================================
+// GLU32 helpers (gluPerspective, gluLookAt, gluOrtho2D, gluBuild2DMipmaps)
+// ============================================================================
+
+uint32_t Win::glu_perspective(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0u;
+    const double fovy = darg(*this, regs, 0);
+    const double aspect = darg(*this, regs, 2);
+    const double znear = darg(*this, regs, 4);
+    const double zfar = darg(*this, regs, 6);
+    if (znear <= 0.0 || zfar <= znear || aspect <= 0.0) return 0u;
+    const float rad = static_cast<float>(fovy * 0.5 * (3.14159265358979323846 / 180.0));
+    const float s = usr::sinf(rad), c = usr::cosf(rad);
+    if (c == 0.0f) return 0u;
+    const double top = znear * static_cast<double>(s / c);
+    const double right = top * aspect;
+    glFrustum(-right, right, -top, top, znear, zfar);
+    return 0u;
+}
+
+uint32_t Win::glu_look_at(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0u;
+    const float ex = static_cast<float>(darg(*this, regs, 0));
+    const float ey = static_cast<float>(darg(*this, regs, 2));
+    const float ez = static_cast<float>(darg(*this, regs, 4));
+    const float cx = static_cast<float>(darg(*this, regs, 6));
+    const float cy = static_cast<float>(darg(*this, regs, 8));
+    const float cz = static_cast<float>(darg(*this, regs, 10));
+    const float ux = static_cast<float>(darg(*this, regs, 12));
+    const float uy = static_cast<float>(darg(*this, regs, 14));
+    const float uz = static_cast<float>(darg(*this, regs, 16));
+    float fx = cx - ex, fy = cy - ey, fz = cz - ez;
+    const float fl = usr::sqrtf(fx * fx + fy * fy + fz * fz);
+    if (fl > 0.0f) { fx /= fl; fy /= fl; fz /= fl; }
+    float sx = fy * uz - fz * uy, sy = fz * ux - fx * uz, sz = fx * uy - fy * ux;
+    const float sl = usr::sqrtf(sx * sx + sy * sy + sz * sz);
+    if (sl > 0.0f) { sx /= sl; sy /= sl; sz /= sl; }
+    const float vx = sy * fz - sz * fy, vy = sz * fx - sx * fz, vz = sx * fy - sy * fx;
+    const GLfloat m[16] = {
+        sx, vx, -fx, 0.0f,
+        sy, vy, -fy, 0.0f,
+        sz, vz, -fz, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    glMultMatrixf(m);
+    glTranslatef(-ex, -ey, -ez);
+    return 0u;
+}
+
+uint32_t Win::glu_ortho2d(Machine&, abi::x86::VmRegs& regs) {
+    if (_gl_active) glOrtho(darg(*this, regs, 0), darg(*this, regs, 2), darg(*this, regs, 4), darg(*this, regs, 6), -1.0, 1.0);
+    return 0u;
+}
+
+uint32_t Win::glu_build_2d_mipmaps(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t pva = arg(regs, 6);
+    const void* p = pva ? gptr(pva, 1u) : nullptr;
+    if (_gl_active && p) {
+        glTexImage2D(arg(regs, 0), 0, static_cast<GLint>(arg(regs, 1)),
+                     static_cast<GLsizei>(arg(regs, 2)), static_cast<GLsizei>(arg(regs, 3)),
+                     0, arg(regs, 4), arg(regs, 5), p);
+    }
+    return 0u;
+}
+
+uint32_t Win::glu_error_string(Machine&, abi::x86::VmRegs&) {
+    constexpr uint32_t kKey = 0xFFFF0001u;
+    const auto it = _gl_string_cache.find(kKey);
+    if (it != _gl_string_cache.end()) return it->second;
+    const uint32_t va = heap_alloc(16u, true);
+    if (va) {
+        write_cstr(va, 16u, "no error");
+        _gl_string_cache[kKey] = va;
+    }
+    return va;
+}
+
+} // namespace vrtl
