@@ -26,6 +26,7 @@ inline constexpr uint32_t kMediaGsi = 0x380000;
 
 inline constexpr uint64_t kLmemReserved = 1ull << 20; // legacy low memory (intel_region_lmem.c:156-166)
 inline constexpr uint32_t kGsmOffset = 8u << 20;      // GGTT PTEs at BAR0 + 8 MiB (intel_ggtt.c:1190)
+inline constexpr uint64_t kRegBytes = 16ull << 20;    // BAR0: registers [0, 8 MiB), GSM [8 MiB, 16 MiB)
 inline constexpr uint64_t kPage = 4096, kBigPage = 2ull << 20; // PPGTT page sizes in use
 
 enum class Platform : uint8_t { kDg1, kTgl, kRkl, kAdlS, kAdlP, kAdlN, kRplS, kRplP, kBmg };
@@ -76,6 +77,9 @@ struct Device {
     uint32_t vdbox = 0, vebox = 0; // enabled media engines of the media GT
     uint32_t uc_mocs = 1;          // MOCS index of the uncached entry, for commands and the CCTL defaults
     bool vf = false;  // SR-IOV VF: no pcode/forcewake access (Linux IS_SRIOV_VF)
+    uint32_t vf_guc_ver = 0; // VF: GuC interface version matched (branch/major/minor/patch)
+    uint64_t vf_lmem_size = 0; // VF: LMEM bytes provisioned by the PF (GuC VF_CFG_LMEM_SIZE)
+    uint64_t vf_ggtt_start = 0, vf_ggtt_size = 0; // VF: GGTT slice provisioned by the PF (GuC VF_CFG_GGTT_*)
     bool gop_fb = false; // scans out the firmware GOP framebuffer inside BAR2 (no Xe2 modeset yet)
     uint32_t gop_w = 0, gop_h = 0, gop_pitch = 0;
     volatile uint8_t* lmem_cpu = nullptr; // BAR2, CPU view of LMEM [0, lmem_bar)
@@ -137,6 +141,9 @@ struct Device {
     // GMD_ID, MCR selector with steering semaphore, GT forcewake ack 0xdfc, standalone media GT (12.70 on)
     [[nodiscard]] bool gmd() const { return gfx >= 1270; }
 };
+
+// sriov.cc: VF2GUC MMIO bootstrap and KLV config query (GMD_ID, LMEM size, GGTT slice)
+bool vf_guc_init(Device& d);
 
 // uncore.cc
 uint32_t fw_domains_for(uint32_t reg);
