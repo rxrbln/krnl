@@ -1,4 +1,4 @@
-// Intel Xe (DG1, Meteor Lake): commands and indirect state that draws and dispatches share
+// Intel Xe (DG1, Meteor Lake, Xe2): commands and indirect state that draws and dispatches share
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -7,7 +7,7 @@
 #include "drivers/intel-common/render_state.h"
 #include "render_gen.h"
 
-// render_state.cc, render_depth.cc and render_compute.cc are built once per generation; *125.cc set XE_VERX10
+// render_state.cc, render_depth.cc and render_compute.cc are built once per generation; *125.cc and *200.cc set XE_VERX10
 #ifndef XE_VERX10
 #define XE_VERX10 120
 #endif
@@ -16,6 +16,14 @@
 #define XE_GEN g125
 namespace fb::xe::g125 {
 namespace gx = gx125;
+}
+#elif XE_VERX10 >= 200
+#include "xe_genxml200.h"
+#define XE_GEN g200
+namespace fb::xe::g200 {
+namespace gx = gx200;
+// Gfx20+ replaces 3DSTATE_DRAWING_RECTANGLE with the FAST form of the same fields (Mesa: _3DSTATE_DRAWING_RECTANGLE)
+using T3DSTATE_DRAWING_RECTANGLE = gx200::T3DSTATE_DRAWING_RECTANGLE_FAST;
 }
 #else
 #include "xe_genxml.h"

@@ -21,11 +21,11 @@ namespace {
 Reg packed(Type t) { return region(grf(0, t), 4, 4, 1); }
 
 // Channels c to c + 3 of an operand
-Opnd quad(Opnd o, uint32_t c) {
+Opnd quad(Opnd o, uint32_t c, const Gen& g) {
     Reg& r = o.r;
     if (!r.is_grf() || (!r.vstride && !r.hstride)) return o;
     const uint32_t w = r.width, v = r.vstride;
-    r = offset(r, (c / w * v + c % w * r.hstride) * type_size(r.type));
+    r = offset(r, (c / w * v + c % w * r.hstride) * type_size(r.type), g.grf_bytes);
     if (w > 4) r = region(r, 4u * r.hstride, 4, r.hstride);
     return o;
 }
@@ -87,7 +87,7 @@ void Isel::dbl_mov(const Dbl& d, const Dbl& s) {
 void Isel::dbl_put(const Dbl& d, uint32_t w, Opnd v, bool fresh) {
     for (uint32_t c = 0; c < simd; c += 4) {
         const Opnd to{region(grf(c / 4 % 2, Type::kUD, 4 * w), 8, 4, 2), d.h[c / 8].v};
-        width(emit(Op::kMov, to, quad(typed(v, Type::kUD), c)), 4, c).partial = !fresh;
+        width(emit(Op::kMov, to, quad(typed(v, Type::kUD), c, g)), 4, c).partial = !fresh;
     }
 }
 
@@ -143,7 +143,7 @@ Opnd Isel::dbl_word(const Dbl& d, uint32_t h, uint32_t w) {
     Opnd o = d.h[h];
     if (o.r.is_imm()) return imm(static_cast<uint32_t>(o.r.imm >> 32 * w), Type::kUD);
     const bool one = uniform(o.r);
-    o.r = offset(retype(o.r, Type::kUD), 4 * w);
+    o.r = offset(retype(o.r, Type::kUD), 4 * w, g.grf_bytes);
     o.r = one ? scalar(o.r) : region(o.r, 8, 4, 2);
     return o;
 }
@@ -215,7 +215,7 @@ void Isel::dbl_op(const S::Inst& in) {
             for (uint32_t c = 0; c < simd; c += n) {
                 Opnd d = r.h[c / 8];
                 d.r.nr = static_cast<uint8_t>(c / 4 % 2);
-                fin(width(emit(op, d, quad(s, c)), n, c));
+                fin(width(emit(op, d, quad(s, c, g)), n, c));
             }
             continue;
         }

@@ -223,12 +223,15 @@ bool first_request(Device& d) {
         ring_emit(e, kMiNoop);
     }
     emit_barrier(e);
-    ring_emit(e, kMiLri1);
-    ring_emit(e, kL3Alloc);
-    ring_emit(e, kL3FullWayAllocationEnable);
-    ring_emit(e, kMiNoop);
-    ring_emit(e, d.gfx >= 1250 && d.gfx < 2000 ? kPipelineSelect3d125 : kPipelineSelect3d);
-    ring_emit(e, kMiNoop);
+    if (!d.bmg) { // Xe2 has no L3ALLOC register (xe2.xml excludes it, Mesa anv emit_l3_config is GFX_VER < 20); Bspec 55860:
+                  // Xe2+ no longer requires PIPELINE_SELECT (iris emit_pipeline_select)
+        ring_emit(e, kMiLri1);
+        ring_emit(e, kL3Alloc);
+        ring_emit(e, kL3FullWayAllocationEnable);
+        ring_emit(e, kMiNoop);
+        ring_emit(e, d.gfx >= 1250 ? kPipelineSelect3d125 : kPipelineSelect3d);
+        ring_emit(e, kMiNoop);
+    }
     return request_end(e) && engine_idle(e);
 }
 

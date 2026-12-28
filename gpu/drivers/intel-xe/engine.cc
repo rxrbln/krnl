@@ -194,7 +194,7 @@ void csb_process(Engine& e) {
         }
         p[0] = ~0u;
         p[1] = ~0u;
-        if (e.d->mtl) { // Xe-HP: SW context IDs in bits 25:10, switch to the new queue in bit 1 of the upper dword
+        if (e.d->mtl || e.d->bmg) { // Xe-HP: SW context IDs in bits 25:10, switch to the new queue in bit 1 of the upper dword
             const bool to_valid = (lo >> 10 & 0xffff) != kCsbIdleXehp, away_valid = (hi >> 10 & 0xffff) != kCsbIdleXehp;
             if (!away_valid || (hi & 2)) e.pending = false;
             e.active = to_valid;

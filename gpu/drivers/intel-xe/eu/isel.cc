@@ -49,7 +49,8 @@ Opnd Isel::whole(Opnd a) {
 }
 
 Opnd Isel::part(Opnd o, uint32_t half) {
-    if (o.r.is_grf() && o.r.hstride) o.r = offset(o.r, 8 * half * type_size(o.r.type) * o.r.hstride);
+    if (o.r.is_grf() && o.r.hstride)
+        o.r = offset(o.r, 8 * half * type_size(o.r.type) * o.r.hstride, g.grf_bytes);
     return o;
 }
 
@@ -296,7 +297,8 @@ void Isel::cmp(uint8_t cm, Opnd a, Opnd b) {
 
 Opnd Isel::push_const(uint32_t slot, uint32_t comp, Type t) {
     Opnd o;
-    o.r = scalar(grf(push_base + slot / 2, t, (slot % 2) * 16 + comp * 4));
+    const uint32_t per = g.grf_bytes / 16; // vec4s per GRF: 2 before Gfx12.5, 4 on Xe2
+    o.r = scalar(grf(push_base + slot / per, t, (slot % per) * 16 + comp * 4));
     return o;
 }
 
@@ -528,15 +530,15 @@ void Isel::imul(Opnd d, Opnd a, Opnd b, bool word_a, bool word_b) {
         auto words = [&](Reg r) { return one ? scalar(r) : region(r, 16, 8, 2); };
         b0.r = words(retype(b.r, Type::kUW));
         if (word_b) return mul_word(typed(d, Type::kUD), a, b0);
-        b1.r = words(offset(retype(b.r, Type::kUW), 2));
+        b1.r = words(offset(retype(b.r, Type::kUW), 2, g.grf_bytes));
         mul_word(lo, a, b0);
         mul_word(hi, a, b1);
     }
     Opnd lw = lo, hw = hi;
-    lw.r = region(offset(retype(lo.r, Type::kUW), 2), 16, 8, 2);
+    lw.r = region(offset(retype(lo.r, Type::kUW), 2, g.grf_bytes), 16, 8, 2);
     hw.r = region(retype(hi.r, Type::kUW), 16, 8, 2);
     Opnd ld = lo;
-    ld.r = offset(retype(lo.r, Type::kUW), 2), ld.r.hstride = 2;
+    ld.r = offset(retype(lo.r, Type::kUW), 2, g.grf_bytes), ld.r.hstride = 2;
     VInst& add = emit(Op::kAdd, ld, lw, hw);
     add.partial = true;
     emit(Op::kMov, typed(d, Type::kUD), lo);
@@ -550,6 +552,64 @@ void Isel::idiv(Opnd d, Opnd a, Opnd b, bool sign, bool rem) {
     if (a.r.is_imm() || a.r.neg || a.r.abs) a = materialize(a);
     if (b.r.is_imm() || b.r.neg || b.r.abs) b = materialize(b);
     if (g.verx10 < 70) a = whole(a);
+    // Gfx12.5 removed the MATH integer divide functions: exact 32-bit restoring division.
+    if (g.verx10 >= 125) {
+        const Opnd oa = a, ob = b;
+        const auto mag = [&](Opnd x) {
+            Opnd s = typed(x, Type::kUD), nx = vtmp(Type::kUD), m = vtmp(Type::kUD);
+            s.r.neg = !s.r.neg;
+            emit(Op::kMov, nx, s);
+            emit(Op::kMov, m, typed(x, Type::kUD));
+            cmp(kCmL, x, imm(0, Type::kD));
+            pmov(m, nx);
+            return m;
+        };
+        const Opnd ua = sign ? mag(oa) : typed(oa, Type::kUD);
+        const Opnd ub = sign ? mag(ob) : typed(ob, Type::kUD);
+        const Opnd den = vtmp(Type::kUD);
+        emit(Op::kMov, den, ub);
+        cmp(kCmZ, ub, imm(0, Type::kUD));
+        pmov(den, imm(1, Type::kUD));
+        Opnd q = vtmp(Type::kUD), r = vtmp(Type::kUD);
+        emit(Op::kMov, q, imm(0, Type::kUD));
+        emit(Op::kMov, r, imm(0, Type::kUD));
+        for (int bit = 31; bit >= 0; --bit) {
+            emit(Op::kShl, r, r, imm(1, Type::kUD));
+            const Opnd t1 = vtmp(Type::kUD), rr = vtmp(Type::kUD), qb = vtmp(Type::kUD);
+            if (bit) emit(Op::kShr, t1, ua, imm(static_cast<uint32_t>(bit), Type::kUD));
+            else emit(Op::kMov, t1, ua);
+            emit(Op::kAnd, t1, t1, imm(1, Type::kUD));
+            emit(Op::kOr, r, r, t1);
+            Opnd neg = den;
+            neg.r.neg = true;
+            emit(Op::kAdd, rr, r, neg);
+            emit(Op::kAdd, qb, q, imm(1u << bit, Type::kUD));
+            cmp(kCmGe, r, den);
+            pmov(r, rr);
+            pmov(q, qb);
+        }
+        Opnd res = rem ? r : q;
+        if (sign) {
+            Opnd sres = res;
+            sres.r.neg = true;
+            const Opnd neg = vtmp(Type::kUD);
+            emit(Op::kMov, neg, sres);
+            if (rem) {
+                cmp(kCmL, oa, imm(0, Type::kD));
+            } else {
+                const Opnd sg = vtmp(Type::kUD);
+                emit(Op::kXor, sg, typed(oa, Type::kUD), typed(ob, Type::kUD));
+                cmp(kCmL, typed(sg, Type::kD), imm(0, Type::kD));
+            }
+            pmov(res, neg);
+            cmp(kCmZ, ob, imm(0, Type::kD));
+        } else {
+            cmp(kCmZ, ob, imm(0, Type::kUD));
+        }
+        pmov(res, imm(0, Type::kUD));
+        emit(Op::kMov, typed(d, t), typed(res, t));
+        return;
+    }
     // safe divisor: 1 where b == 0 (and b == -1 when signed)
     const Opnd sb = vtmp(t), q = vtmp(t);
     emit(Op::kMov, sb, b);
@@ -559,7 +619,7 @@ void Isel::idiv(Opnd d, Opnd a, Opnd b, bool sign, bool rem) {
         cmp(kCmZ, b, imm(0xffffffffu, t));
         pmov(sb, imm(1, t));
     }
-    for (uint32_t h = 0; h < wr; ++h) width(emit(Op::kMath, part(q, h), part(a, h), part(sb, h)), 8, 8 * h).i.cmod = rem ? kMathIdivR : kMathIdivQ;
+    for (uint32_t h = 0; h < chunks; ++h) width(emit(Op::kMath, part(q, h), part(a, h), part(sb, h)), 8, 8 * h).i.cmod = rem ? kMathIdivR : kMathIdivQ;
     cmp(kCmZ, b, imm(0, t));
     pmov(q, imm(0, t));
     if (sign) {
@@ -691,7 +751,7 @@ void Isel::alu(const S::Inst& in, uint32_t c, Opnd d) {
         } else if (in.op == S::Op::kDdx) {
             // fine: pixels 0/1 get p1 - p0, pixels 2/3 get p3 - p2 (generate_ddx, <2;2,0>)
             Opnd s0 = s, s1 = s;
-            s0.r = region(offset(s.r, 4), 2, 2, 0), s1.r = region(s.r, 2, 2, 0);
+            s0.r = region(offset(s.r, 4, g.grf_bytes), 2, 2, 0), s1.r = region(s.r, 2, 2, 0);
             s1.r.neg = !s1.r.neg;
             fin(emit(Op::kAdd, df, s0, s1));
         } else {
@@ -699,8 +759,8 @@ void Isel::alu(const S::Inst& in, uint32_t c, Opnd d) {
             const Opnd t = vtmp(Type::kF);
             for (uint32_t q = 0; q < simd; q += 4) {
                 Opnd dg = t, a0 = s, a2 = s;
-                dg.r = offset(t.r, q * 4);
-                a0.r = region(offset(s.r, q * 4), 0, 2, 1), a2.r = region(offset(s.r, (q + 2) * 4), 0, 2, 1);
+                dg.r = offset(t.r, q * 4, g.grf_bytes);
+                a0.r = region(offset(s.r, q * 4, g.grf_bytes), 0, 2, 1), a2.r = region(offset(s.r, (q + 2) * 4, g.grf_bytes), 0, 2, 1);
                 a0.r.neg = !a0.r.neg;
                 width(emit(Op::kAdd, dg, a0, a2), 4, q).partial = q % 8 != 0;
             }

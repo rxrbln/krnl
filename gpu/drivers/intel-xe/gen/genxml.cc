@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// usage: genxml <mesa-genxml-dir> <out-driver.h> <out-decode.h> [gen120 | gen125 | gen75 | gen70 | gen60]
+// usage: genxml <mesa-genxml-dir> <out-driver.h> <out-decode.h> [gen120 | gen125 | xe2 | gen75 | gen70 | gen60]
 
 #include <algorithm>
 #include <cctype>
@@ -78,6 +78,8 @@ const char* const kSinceGfx125[] = {"STATE_COMPUTE_MODE", "CFE_STATE", "COMPUTE_
     "3DSTATE_URB_ALLOC_MESH", "3DSTATE_URB_ALLOC_TASK", "3DSTATE_BTD", "3DSTATE_CPSIZE_CONTROL_BUFFER",
     "3DSTATE_VFG", "3DSTATE_3D_MODE", "3DSTATE_SLICE_TABLE_STATE_POINTERS", "3DPRIMITIVE_EXTENDED", "SLICE_HASH_TABLE",
     "POSTSYNC_DATA", "CPS_STATE"};
+// Added by Xe2
+const char* const kSinceXe2[] = {"3DSTATE_DRAWING_RECTANGLE_FAST", "STATE_SYSTEM_MEM_FENCE_ADDRESS"};
 std::vector<std::string_view> selection(std::begin(kWhitelist), std::end(kWhitelist));
 
 [[noreturn]] void fail(const std::string& msg) { throw std::runtime_error(msg); }
@@ -1076,6 +1078,8 @@ const Target kTargets[] = {
     {"gen120", "gen120.xml", "Intel Gen12 (DG1)", "Intel Gen12", "fb::xe::gx", "xe_decode", {}},
     {"gen125", "gen125.xml", "Intel Gfx12.5 (DG2, Meteor Lake)", "Intel Gfx12.5 (DG2, Meteor Lake)", "fb::xe::gx125",
      "xe125_decode", {LIST(kSinceGfx125)}},
+    {"xe2", "xe2.xml", "Intel Xe2 (Battlemage)", "Intel Xe2 (Battlemage)", "fb::xe::gx200", "xe2_decode",
+     {LIST(kSinceGfx125), LIST(kSinceXe2)}},
     {"gen75", "gen75.xml", "Intel Gen7.5 (Haswell)", "Intel Gen7.5 (Haswell)", "fb::gen6::gx75", "gen75_decode",
      {LIST(kBeforeGfx8)}},
     {"gen70", "gen70.xml", "Intel Gen7 (Ivy Bridge)", "Intel Gen7 (Ivy Bridge)", "fb::gen6::gx70", "gen70_decode",
@@ -1090,7 +1094,7 @@ int main(int argc, char** argv) {
     for (const Target& k : kTargets)
         if (argc == 5 && std::string_view(argv[4]) == k.arg) t = &k;
     if (!t) {
-        std::fprintf(stderr, "usage: %s <mesa-genxml-dir> <out-driver.h> <out-decode.h> [gen120 | gen125 | gen75 | gen70 | gen60]\n",
+        std::fprintf(stderr, "usage: %s <mesa-genxml-dir> <out-driver.h> <out-decode.h> [gen120 | gen125 | xe2 | gen75 | gen70 | gen60]\n",
                      argv[0]);
         return 2;
     }

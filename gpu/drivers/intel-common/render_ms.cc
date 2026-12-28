@@ -157,6 +157,8 @@ bool depth_blit(Device& d, const P::Surface& dst, const P::Surface& src, const P
         !zs_target(d, dst, ShadowKind::kDepth, true, full, to))
         return false;
     from.format = fmt_tex(src.fmt == P::PipeFmt::kZ32FloatS8X24Uint && !one ? P::PipeFmt::kZ32Float : src.fmt);
+    from.levels = src.levels > src.level ? src.levels - src.level : 1;
+    from.min_lod = src.level;
     return rect_blit(d, to, dr, from, b, b.filter, false, true);
 }
 

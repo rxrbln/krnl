@@ -413,6 +413,14 @@ Tested on the DG1: several replacements in a row, and a kill followed by a new g
 - **SIMD16 FS:** built beside SIMD8 when it needs no spilling. Both kernels share push constants, setup data and
   bindings; the hardware picks one per thread. The SIMD16 kernel is KSP 2 in `3DSTATE_PS` with its own dispatch
   start register. Integer division and gradient samples run as two SIMD8 halves. `CgOptions::simd16` turns it off.
+- **Xe2:** SIMD16 is the minimum width, so VS and FS compile as one SIMD16 kernel with 64-byte GRFs (one GRF per
+  dword of 16 channels). Push/setup/payload offsets use `Gen::grf_bytes`, not 32. VS writes its VUE through LSC URB
+  stores (`vue_write`), FS reads the 16-byte R0 header (subspan origins in R0.10-13, dispatch mask in R0.15, facing
+  and viewport/layer in R0.9) and Xe2 packed vertex setup data (5 scalars per GRF, `{a0, a1-a0, a2-a0}`
+  per component). Math divide is the exact restoring sequence (Gfx12.5+ has no `MATH` IDIV). Sampling uses the
+  SIMD16 sampler messages; `txf` and normal samples work on native Tile4 depth/colour planes. Geometry and
+  tessellation shaders are rejected, and storage buffers/images, compute, sample shading, explicit interpolation
+  and spilling on Xe2 are not implemented yet (reflected in `HwCaps` and `driver.cc` fallbacks).
 - **Samplers:** messages for every IR target. Gradients on cube maps become an explicit level of detail in the
   shader, as Mesa does on every generation; other gradients use `sample_d` and `sample_d_c`. `resinfo` counts
   whole cubes for cube arrays, as the surface's Depth field does.
@@ -975,11 +983,14 @@ tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
 
 `gen/genxml.cc` writes the genxml state packers and the host test decode tables. Its targets are `gen120`
 (`xe_genxml.h`, namespace `fb::xe::gx`), `gen125` (`xe_genxml125.h`, `fb::xe::gx125`, Gfx12.5 DG2 and Meteor
-Lake, not used by the driver yet), `gen75` and `gen60` (`intel-gen6`). Each target packs the shared whitelist
-plus its own list. On Gfx12.5 that list adds `STATE_COMPUTE_MODE`, `CFE_STATE`, `COMPUTE_WALKER` and the
-mesh, task, BTD, CPS and slice hash state. The `MEDIA_*`, `GPGPU_WALKER` and `3DSTATE_PUSH_CONSTANT_ALLOC_PS`
-instructions are left out there, because `gen125.xml` excludes them. Struct fields declared one bit wider than
-their struct (`COMPUTE_WALKER` body `1216:0`) are clamped to the struct length, as Mesa packs them:
+Lake), `xe2` (`xe_genxml200.h`, `fb::xe::gx200`, Xe2 Battlemage, from Mesa 26.3.2 `xe2.xml`, which imports
+`gen125.xml` and excludes `3DSTATE_CLEAR_PARAMS`, `CLEAR_COLOR` and `L3ALLOC`), `gen75` and `gen60`
+(`intel-gen6`). Each target packs the shared whitelist plus its own list. On Gfx12.5 that list adds
+`STATE_COMPUTE_MODE`, `CFE_STATE`, `COMPUTE_WALKER` and the mesh, task, BTD, CPS and slice hash state; on Xe2
+also `3DSTATE_DRAWING_RECTANGLE_FAST` and `STATE_SYSTEM_MEM_FENCE_ADDRESS`. The `MEDIA_*`, `GPGPU_WALKER` and
+`3DSTATE_PUSH_CONSTANT_ALLOC_PS` instructions are left out there, because `gen125.xml` and `xe2.xml` exclude
+them. Struct fields declared one bit wider than their struct (`COMPUTE_WALKER` body `1216:0`) are clamped to
+the struct length, as Mesa packs them:
 
 ```
 clang++ -std=c++20 -O1 -Wall -Wextra -o objs/genxml gpu/drivers/intel-xe/gen/genxml.cc
@@ -1083,10 +1094,22 @@ Working status 2026-12-21 (QEMU with the real B70 PF passed through; real-hardwa
   `XY_FAST_COLOR_BLT` with tiling 2 and pitch in dwords, and tiled/mixed copies use the Xe2 22-dword
   `XY_BLOCK_COPY_BLT` with 2D surface state fields (width/height, qpitch, HALIGN/VALIGN). Linear copies still use
   `MEM_COPY`. The BCS0 self-test covers linear and Tile4 fills/copies for 8..128 bpp. BCS0 self-tests pass.
-- **RCS0:** self-test and batch execution pass, and reset works. The DG1 3D pipeline state does not complete a
-  primitive on Xe2 (the end-of-batch `PIPE_CONTROL` stalls waiting for the draw), so `render_init`/`rect_init`
-  are skipped on BMG and `gpu-srv` reports `3d sw` and uses its software 3D backend (`glgears --verify` passes).
-  Native Xe2 3D state is the next big piece.
+- **RCS0 / 3D:** self-test, batch execution and reset pass. Native Xe2 3D is enabled: `render_state.cc`,
+  `render_depth.cc` and `render_compute.cc` build a third time for Xe2 (`render_*200.cc`, `XE_VERX10` 200,
+  `xe_genxml200.h`), selected by `StateGen g200` for `gfx >= 2000`, and the EU compiler generates SIMD16 Xe2
+  VS/FS programs. Xe2 packet differences applied from Mesa `xe2.xml`/iris/anv: `PIPE_CONTROL` uses
+  `ForceDeviceCoherency` (no `DCFlushEnable`/`TileCacheFlushEnable`); `3DSTATE_DRAWING_RECTANGLE_FAST`; no
+  `DispatchMode`/`SIMD8DispatchEnable` on VS/HS/GS; `3DSTATE_TE` with two regions per patch and
+  `TEDLEVEL_REGION`; `3DSTATE_PS` kernel 0/1 fields (`Kernel0SIMDWidth` `PS_SIMD16` with `POLY_PACK16_FIXED`);
+  no `AttributeEnable`/`PixelShaderPullsBary` in `PS_EXTRA`; no `3DSTATE_CLEAR_PARAMS` (depth clear value in
+  `3DSTATE_WM_HZ_OP.DepthClearValue`, then the closing empty HZ_OP with its own `PIPE_CONTROL`); no RCS
+  `L3ALLOC` LRI and no `PIPELINE_SELECT` (Bspec 55860, Xe2 removed the L3ALLOC register). Each batch also
+  allocates the Xe2 binding-table pool (`3DSTATE_BINDING_TABLE_POOL_ALLOC`), since binding-table pointers resolve
+  through that pool base. Surfaces and native textures use Tile4 on Gfx12.5+ (including depth/stencil planes,
+  direct texture writes and native copies). `gltest` (31/31), `glsuite` (123 passed, 0 failed, 100 OpenGL 3.2
+  tests skipped), `glgears --verify` and `tri3d --once` pass on the B70 VF; `pipe_sw=0`, `timeout=0`.
+  Remaining Xe2 gaps are geometry/tessellation shaders, sample shading and explicit interpolation, compute,
+  storage buffers/images, MSAA (sample counts stay 1) and register spilling; `HwCaps` disables those features.
 - **Display:** The DG1 `Xe2_LPD` display core differences are not implemented yet. When the UEFI GOP
   framebuffer is inside BAR2 (`PciDevInfo.fb_boot_off`, `fb_boot_bar == 2`), the driver looks up the GGTT
   run the firmware plane scans out, reserves that GGTT range and the matching VRAM pool, and draws into the

@@ -76,7 +76,7 @@ float start_error(const Gen& g); // largest relative error of INV, RSQ and SQRT,
 inline constexpr uint32_t kDoubleDenormals = 1u << 6, kHalfDenormals = 1u << 10; // cr0.0 (SKL vol 7, ICL vol 9)
 Inst keep_denormals(uint32_t bits); // first instruction of programs on doubles in stages whose state has no such bit, or on HF
 // Immediates of instructions that take none, and all doubles become scalars of registers written at the start of the program.
-const char* lower_constants(Vec<VInst>& code, Vec<VReg>& regs);
+const char* lower_constants(Vec<VInst>& code, Vec<VReg>& regs, const Gen& g = gfx12());
 // Reorders each basic block for latency while the registers in use stay below limit (sched.cc).
 const char* schedule(Vec<VInst>& code, const Vec<VReg>& regs, uint32_t payload, uint32_t limit, const Gen& g);
 
