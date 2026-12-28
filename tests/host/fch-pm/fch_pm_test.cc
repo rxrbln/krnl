@@ -28,7 +28,7 @@ struct Reg {
 void expect(const Want& w, const std::vector<Reg>& regs) {
     const hw::fch::SmbusPm p = hw::fch::smbus_pm(w.vendor, w.device, w.rev, w.reg2f);
     ++g_checks;
-    if (p.sb800 != w.sb800 || (w.sb800 && (p.new_layout != w.new_layout || p.sel_reg != w.sel_reg || p.sel_mask != w.sel_mask ||
+    if (hw::fch::amd_aux(p, w.vendor) != (w.vendor == 0x1022 && w.new_layout) || p.sb800 != w.sb800 || (w.sb800 && (p.new_layout != w.new_layout || p.sel_reg != w.sel_reg || p.sel_mask != w.sel_mask ||
                                            p.ports != w.ports || (p.sel_mask >> p.sel_shift) != 3u))) {
         ++g_failed;
         std::printf("FAIL %s: sb800 %d layout %d select 0x%02x/0x%02x, %u ports\n", w.what, p.sb800, p.new_layout, p.sel_reg, p.sel_mask, p.ports);

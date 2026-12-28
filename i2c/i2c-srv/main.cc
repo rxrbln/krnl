@@ -20,6 +20,8 @@ KRNL_MOD_CAPS("server");
 KRNL_MOD_AUTO(1);
 KRNL_MATCH_PCI_CLASS("0c:05");
 KRNL_MATCH_PCI_CLASS("0c:80");
+// devmgr requires an exact match to enable a firmware-disabled PCI function.
+KRNL_MATCH_PCI("1022:790b"); // AMD FCH SMBus (piix4)
 KRNL_MATCH_PCI("8086:9d60");
 KRNL_MATCH_PCI("8086:9d61");
 KRNL_MATCH_ACPI("ACPI0001");

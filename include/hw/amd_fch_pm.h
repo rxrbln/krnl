@@ -43,6 +43,9 @@ inline SmbusPm smbus_pm(uint16_t vendor, uint16_t device, uint8_t rev, uint8_t r
     return p;
 }
 
+// New-layout AMD hosts decode the auxiliary controller immediately after the main one.
+inline bool amd_aux(const SmbusPm& p, uint16_t vendor) { return p.new_layout && vendor == 0x1022; }
+
 // Register for the SMBus base and enable of the main or the auxiliary host
 inline uint8_t smbus_pm_base_reg(const SmbusPm& p, bool aux) { return p.new_layout ? 0x00 : aux ? 0x28 : 0x2c; }
 
