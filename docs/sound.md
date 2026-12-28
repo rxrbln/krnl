@@ -8,7 +8,7 @@
 | `pcmC<N>D0c` | samples recorded by card N ([hda-capture.md](hda-capture.md)) |
 | `controlC<N>` | state of the card; commands `vol 0..100`, `mute 0/1`, `toggle`, `louder`, `quieter`, `beep` |
 | `seq` | simple tones: `note HZ MS` |
-| `opl3` | an FM synthesizer for each open |
+| `opl3` | exclusive access to an ISA OPL2 or OPL3 chip when present |
 | `midi` | the MIDI port, or a General MIDI synthesizer for each open |
 
 The interface is in `include/abi/audio.h`, a client for C++ in `user/common/pcm_stream.h`.
@@ -48,10 +48,14 @@ time. A read is answered when there are samples, with those that are there.
 
 ## FM synthesis
 
-A program writes registers to `/dev/snd/opl3`, either as `OplWrite` records with the time of each, or as text:
-`reg BANK REGISTER VALUE`, `note CHANNEL HZ 0/1`, `reset`. The first program has the real chip if the machine has an OPL3.
-All others, and all programs on other machines, have an emulated OPL3 each (`snd/snd-srv/opl3.cc`), which is mixed into
-card 0. Without a card, a real OPL2 is used, too. An `OplWrite` with the bank `kOplLevel` sets the volume of an emulated one.
+On machines with an ISA OPL2 or OPL3, `/dev/snd/opl3` accepts `OplWrite` records
+or text commands (`reg BANK REGISTER VALUE`, `note CHANNEL HZ 0/1`, `reset`).
+The hardware driver writes the registers immediately.
+
+For software synthesis, `midplay --opl` reads binary `OplWrite` records from
+standard input. It uses their timestamps to render the intervals between
+writes with `libsndsynth` and plays the resulting PCM on card 0. The QEMU
+sound test uses this path so it can measure the FM tone in the card's output.
 
 ## MIDI
 

@@ -10,16 +10,21 @@ import importlib
 import math
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 users = importlib.import_module("test-users")
-PROGRAMS = ["aplay", "sleep", "vrtl", "dd", "wc"]
+# QEMU audio diagnostics can interrupt a serial command echo.
+# Keep them on the host's stderr, separate from the guest console.
+SoundGuest = partial(users.Guest, stderr=None)
+PROGRAMS = ["aplay", "midplay", "sleep", "vrtl", "dd", "wc"]
 CARDS = {"hda": (["-device", "intel-hda", "-device", "hda-output,audiodev=a"], 1), "ac97": (["-device", "AC97,audiodev=a"], 1),
          "usb": (["-device", "qemu-xhci", "-device", "usb-audio,audiodev=a"], 1),
          "sb16": (["-device", "sb16,audiodev=a"], 0),  # not at 48 kHz: all is mixed
@@ -36,6 +41,25 @@ def make_tone(path, rate, channels, hz, seconds):
     with wave.open(str(path), "wb") as w:
         w.setnchannels(channels), w.setsampwidth(2), w.setframerate(rate)
         w.writeframes(array.array("h", [int(LOUD * 32767 * math.sin(2 * math.pi * hz * i / rate)) for i in range(rate * seconds) for _ in range(channels)]).tobytes())
+
+
+def make_fm_note(path):
+    # midplay --opl reads little-endian abi::OplWrite records. Use the
+    # single carrier from the host OPL test at block 5 (F-number 580, ~880 Hz).
+    with path.open("wb") as out:
+        def write(reg, value, at_us=0):
+            out.write(struct.pack("<BBBxI", 0, reg, value, at_us))
+
+        write(0xC0, 1)
+        for slot, level in ((0, 0x3F), (3, 0)):
+            write(0x20 + slot, 0x21)
+            write(0x40 + slot, level)
+            write(0x60 + slot, 0xF0)
+            write(0x80 + slot, 0x0F)
+        write(0xA0, 580 & 0xFF)
+        pitch = (5 << 2) | (580 >> 8)
+        write(0xB0, pitch | 0x20)
+        write(0xB0, pitch, 1_000_000)
 
 
 def loudest(path, hz):
@@ -62,7 +86,11 @@ def seconds_of(levels):
 
 def status(g):
     out = g.run("cat /dev/snd/controlC0")[0]
-    return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", out)}, out
+    # Each stream has its own rate and format, independent of the card.
+    card = next((line for line in out.splitlines() if line.startswith("card=0 ")), None)
+    if card is None:
+        raise RuntimeError(f"missing card 0 status: {out!r}")
+    return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", card)}, out
 
 
 def wait_for_card(g, start=False):
@@ -84,8 +112,9 @@ def test(card):
         (work / "root/snd").mkdir(parents=True)
         for name, tone in TONES.items():
             make_tone(work / f"root/snd/{name}.wav", *tone)
+        make_fm_note(work / "root/snd/note.opl")
         record = work / "out.wav"
-        g = users.Guest(users.make_disk(work, {}), users.free_port(), [],
+        g = SoundGuest(users.make_disk(work, {}), users.free_port(), [],
                         ["-audiodev", f"wav,id=a,path={record},out.frequency=48000,out.channels=2,out.format=s16", *args])
         report = []
 
@@ -109,7 +138,8 @@ def test(card):
             expect(all_three.get("direct") == (streams - 1 if streams > 1 else 0), f"mixed only without a free stream: {text.strip()}")
             expect(all_three.get("rate", 0) >= 44100, f"mixed at a rate for all of them: {text.strip()}")
             time.sleep(4)
-            g.run("sh -c 'echo note 0 880 1; sleep 1; echo note 0 880 0' > /dev/snd/opl3")
+            # /dev/snd/opl3 is hardware-only. Exercise the guest software synth over PCM.
+            g.check("midplay --opl < /snd/note.opl", True, "chip=libsndsynth-opl3")
             time.sleep(1)
             idle, text = status(g)
             g.check("mkdir -p /ext2/tmp && aplay --selftest", True, "aplay OK")
@@ -140,7 +170,7 @@ def test_dos(name):
         for tone in ("low", "mid") if audio else ():
             make_tone(work / f"root/dos/{tone}.wav", *TONES[tone])
         record = work / "out.wav"
-        g = users.Guest(users.make_disk(work, {}), users.free_port(), [],
+        g = SoundGuest(users.make_disk(work, {}), users.free_port(), [],
                         ["-m", "512M", "-audiodev", audio or f"wav,id=a,path={record},out.frequency=48000,out.channels=2,out.format=s16", "-device", "intel-hda", "-device", "hda-duplex,audiodev=a" if audio else "hda-output,audiodev=a"])
         report, mixed = [], 0
         try:
@@ -196,13 +226,14 @@ def test_guest(_name):
         shutil.copy(guest, host / "root/guest.img")
         shutil.copy("build/x86_64-efi/krnl.bzImage", host / "root/krnl")
         record = work / "out.wav"
-        g = users.Guest(users.make_disk(host, {}, "80M"), users.free_port(), [],
+        g = SoundGuest(users.make_disk(host, {}, "80M"), users.free_port(), [],
                         ["-m", "512M", "-audiodev", f"wav,id=a,path={record},out.frequency=48000,out.channels=2,out.format=s16", *CARDS["hda"][0]])
         report = []
         try:
             wait_for_card(g)
             g.run("echo -n 'vol 100' > /dev/snd/controlC0")
-            g.console.send(b"vrtl -m 128 --smp 2 --kernel /krnl --disk /guest.img,ro --append 'root=/dev/blk0'\r")
+            # init mounts root read-write. This disk is a disposable copy inside the test image.
+            g.console.send(b"vrtl -m 128 --smp 2 --kernel /krnl --disk /guest.img --append 'root=/dev/blk0'\r")
             prompt = b"\r$ \x1b[K"
             g.console.receive(40, prompt)
             time.sleep(1)

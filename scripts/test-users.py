@@ -78,7 +78,7 @@ def make_many(path):
 
 
 class Guest:
-    def __init__(self, disk, port, more_disks=(), more_args=()):
+    def __init__(self, disk, port, more_disks=(), more_args=(), *, stderr=subprocess.STDOUT):
         args = ["qemu-system-x86_64", "-machine", "pc", "-smp", "2", "-m", "256M", "-display", "none", "-serial", "stdio",
                 "-monitor", "none", "-no-reboot", "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:2323",
                 "-device", "virtio-net-pci,netdev=net0", "-kernel", "build/x86_64-efi/krnl.bzImage",
@@ -90,7 +90,7 @@ class Guest:
                      "-device", f"ide-hd,drive=hd{i},bus=ahci.{i}" if more_disks else f"virtio-blk-pci,drive=hd{i},disable-modern=on"]
         if os.access("/dev/kvm", os.W_OK):
             args += ["-accel", "kvm", "-cpu", "host"]
-        self.vm = subprocess.Popen(args + list(more_args), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.vm = subprocess.Popen(args + list(more_args), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
         self.failed = self.passed = 0
 
     def ready(self, login=("root", "secret-root")):
