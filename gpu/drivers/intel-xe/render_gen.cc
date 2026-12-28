@@ -8,11 +8,14 @@ namespace fb::xe {
 
 namespace {
 
-const StateGen& gen(const Device& d) { return d.gfx >= 1250 ? g125::kState : g120::kState; }
+const StateGen& gen(const Device& d) {
+    return d.gfx >= 2000 ? g200::kState : d.gfx >= 1250 ? g125::kState : g120::kState;
+}
 
-// UNVERIFIED: Mesa XEHP_PLACEHOLDER_THREADS_AND_URB (intel_device_info.c:1077-1090), GS Wa_18040209780, URB chosen low
+// UNVERIFIED: Mesa XEHP_PLACEHOLDER_THREADS_AND_URB (intel_device_info.c), GS Wa_18040209780, URB chosen low
 constexpr Gfx125Limits kGfx125Limits[] = {
     {1270, 1274, 546, 312, 336, 546, 64, 112, 256, 32}, // Meteor Lake, Arrow Lake
+    {2000, 2099, 546, 336, 336, 546, 64, 112, 256, 32}, // Battlemage (Xe2_HPG)
 };
 
 constexpr bool hs_threads_ok() {

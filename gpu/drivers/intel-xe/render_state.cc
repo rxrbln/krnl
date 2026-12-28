@@ -51,8 +51,14 @@ void pipe_control(Batch& b, const PIPE_CONTROL& pc, uint32_t scratch) {
 // End-of-pipe synchronisation with a post-sync write, as iris_emit_end_of_pipe_sync.
 void end_of_pipe(Batch& b, uint32_t scratch, bool depth) {
     PIPE_CONTROL pc;
+#if XE_VERX10 >= 200
+    // Xe2: ForceDeviceCoherency replaces the data and tile cache flushes (iris pipe_control)
+    pc.RenderTargetCacheFlushEnable = true, pc.ForceDeviceCoherency = true, pc.CommandStreamerStallEnable = true;
+    pc.HDCPipelineFlushEnable = true;
+#else
     pc.RenderTargetCacheFlushEnable = true, pc.DCFlushEnable = true, pc.CommandStreamerStallEnable = true;
     pc.HDCPipelineFlushEnable = pc.TileCacheFlushEnable = true; // batches of one request see each other's results
+#endif
     // Wa_1409600907 on Gfx12.0; Gfx12.5 wants the stall after depth clears (ACM vol 9 Depth Buffer Clear) and keeps it too
     pc.DepthCacheFlushEnable = depth, pc.DepthStallEnable = depth;
     pc.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
@@ -497,7 +503,10 @@ void emit_tessellation(Batch& b, const Render& r, const Limits& lim, const DrawS
         const uint32_t n = s.patch_vertices;
         h.Enable = h.IncludeVertexHandles = true, h.StatisticsEnable = s.statistics, h.IncludePrimitiveID = hs.gs_prim_id;
         h.KernelStartPointer = s.tcs->ksp, h.BindingTableEntryCount = hst.nbt, h.SamplerCount = sampler_count(hst.nsamp);
-        h.DispatchMode = T3DSTATE_HS::DISPATCH_MODE_8_PATCH, h.MaximumNumberofThreads = lim.hs - 1;
+#if XE_VERX10 < 200
+        h.DispatchMode = T3DSTATE_HS::DISPATCH_MODE_8_PATCH;
+#endif
+        h.MaximumNumberofThreads = lim.hs - 1;
         h.InstanceCount = hs.gs_invocations - 1;
         h.DispatchGRFStartRegisterForURBData = hs.grf_start & 31, h.DispatchGRFStartRegisterForURBData5 = hs.grf_start >> 5;
         h.PatchCountThreshold = n <= 4 ? 0 : n <= 6 ? 5 : n <= 8 ? 4 : n <= 10 ? 3 : n <= 14 ? 2 : 1; // brw get_patch_count_threshold
@@ -513,7 +522,11 @@ void emit_tessellation(Batch& b, const Render& r, const Limits& lim, const DrawS
         // the hardware names the winding with v down
         t.OutputTopology = s.point_mode ? T3DSTATE_TE::OUTPUT_POINT : lines ? T3DSTATE_TE::OUTPUT_LINE
                            : s.ccw ? T3DSTATE_TE::OUTPUT_TRI_CW : T3DSTATE_TE::OUTPUT_TRI_CCW;
-#if XE_VERX10 >= 125
+#if XE_VERX10 >= 200
+        // Xe2: two regions per patch, distribution over regions (iris_state.c iris_store_tes_state)
+        t.TessellationDistributionLevel = T3DSTATE_TE::TEDLEVEL_REGION, t.NumberOfRegionsPerPatch = 2;
+        t.SmallPatchThreshold = 3, t.TargetBlockSize = 8, t.LocalBOPAccumulatorThreshold = 1;
+#elif XE_VERX10 >= 125
         // distribution stays off with one geometry pipe (3DSTATE_VF); the thresholds of iris (iris_state.c iris_create_te_state)
         t.TessellationDistributionLevel = T3DSTATE_TE::TEDLEVEL_PATCH, t.SmallPatchThreshold = 3, t.TargetBlockSize = 8;
         t.LocalBOPAccumulatorThreshold = 1;
@@ -841,7 +854,10 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         x.BindingTableEntryCount = st[0].nbt, x.SamplerCount = sampler_count(st[0].nsamp);
         x.DispatchGRFStartRegisterForURBData = vs.grf_start;
         x.VertexURBEntryReadLength = vs.urb_read_regs, x.VertexURBEntryReadOffset = 0;
-        x.Enable = x.SIMD8DispatchEnable = true, x.StatisticsEnable = s.statistics;
+        x.Enable = true, x.StatisticsEnable = s.statistics;
+#if XE_VERX10 < 200
+        x.SIMD8DispatchEnable = true;
+#endif
         x.MaximumNumberofThreads = lim.vs - 1;
         if (vs.scratch) set_scratch(x, b, r, kScratchVs, lim);
         if (&last == &vs) x.UserClipDistanceClipTestEnableBitmask = clip_mask, x.UserClipDistanceCullTestEnableBitmask = vs.cull_mask;
@@ -852,7 +868,10 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
             g.KernelStartPointer = s.gs->ksp;
             g.BindingTableEntryCount = st[2].nbt, g.SamplerCount = sampler_count(st[2].nsamp);
             g.Enable = g.IncludeVertexHandles = true, g.StatisticsEnable = s.statistics, g.IncludePrimitiveID = gs->gs_prim_id;
-            g.DispatchMode = T3DSTATE_GS::DISPATCH_MODE_SIMD8, g.MaximumNumberofThreads = lim.gs - 1;
+#if XE_VERX10 < 200
+            g.DispatchMode = T3DSTATE_GS::DISPATCH_MODE_SIMD8;
+#endif
+            g.MaximumNumberofThreads = lim.gs - 1;
             g.DispatchGRFStartRegisterForURBData = gs->grf_start & 15, g.DispatchGRFStartRegisterForURBData54 = gs->grf_start >> 4;
             g.ExpectedVertexCount = S::gs_prim_vertices(s.gs_in), g.InstanceControl = gs->gs_invocations - 1;
             g.OutputTopology = s.gs_out == S::GsPrim::kPoints ? 1 : s.gs_out == S::GsPrim::kLines ? 3 : 5; // list or strips
@@ -944,10 +963,20 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         x.BindingTableEntryCount = st[1].nbt, x.SamplerCount = sampler_count(st[1].nsamp);
         x.MaximumNumberofThreadsPerPSD = lim.ps_per_psd;
         if (fs.scratch) set_scratch(x, b, r, kScratchFs, lim);
-        x.PushConstantEnable = fs.push_regs > 0;
-        x._8PixelDispatchEnable = true;
         x.DispatchGRFStartRegisterForConstantSetupData0 = fs.grf_start;
         if (fs.pos_offset) x.PositionXYOffsetSelect = T3DSTATE_PS::POSOFFSET_SAMPLE;
+#if XE_VERX10 >= 200
+        // Xe2 dispatches PS kernels as SIMD16 or SIMD32 (no SIMD8): kernel 0 is the primary kernel, kernel 1 the wider one
+        x.Kernel0Enable = true, x.Kernel0SIMDWidth = T3DSTATE_PS::PS_SIMD16;
+        x.Kernel0PolyPackingPolicy = T3DSTATE_PS::POLY_PACK16_FIXED;
+        if (fs.simd16) { // second, SIMD32 kernel (xe2: Program::simd16 is the offset of the wider kernel)
+            x.Kernel1Enable = true, x.Kernel1SIMDWidth = T3DSTATE_PS::PS_SIMD32;
+            x.KernelStartPointer1 = s.fs->ksp + fs.simd16;
+            x.DispatchGRFStartRegisterForConstantSetupData1 = fs.grf_start16;
+        }
+#else
+        x.PushConstantEnable = fs.push_regs > 0;
+        x._8PixelDispatchEnable = true;
         if (fs.per_sample && fs.simd16) { // only one width can be dispatched per sample
             x._8PixelDispatchEnable = false, x._16PixelDispatchEnable = true;
             x.KernelStartPointer0 = s.fs->ksp + fs.simd16;
@@ -957,16 +986,22 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
             x.KernelStartPointer2 = s.fs->ksp + fs.simd16;
             x.DispatchGRFStartRegisterForConstantSetupData2 = fs.grf_start16;
         }
+#endif
         put_cmd(b, x);
         T3DSTATE_PS_EXTRA e;
         e.PixelShaderValid = true;
         e.PixelShaderComputedDepthMode = fs.writes_depth ? T3DSTATE_PS_EXTRA::PSCDEPTH_ON : T3DSTATE_PS_EXTRA::PSCDEPTH_OFF;
         e.PixelShaderKillsPixel = fs.kills, e.PixelShaderHasUAV = fs.stores;
         e.PixelShaderUsesSourceDepth = fs.src_depth, e.PixelShaderUsesSourceW = fs.src_w;
-        e.PixelShaderIsPerSample = fs.per_sample, e.PixelShaderPullsBary = fs.pulls_bary;
+        e.PixelShaderIsPerSample = fs.per_sample;
+#if XE_VERX10 < 200
+        e.PixelShaderPullsBary = fs.pulls_bary;
+#endif
         e.InputCoverageMaskState = fs.sample_mask_in ? T3DSTATE_PS_EXTRA::ICMS_NORMAL : T3DSTATE_PS_EXTRA::ICMS_NONE;
         e.oMaskPresenttoRenderTarget = fs.sample_mask;
+#if XE_VERX10 < 200
         e.AttributeEnable = fs.fs_inputs.size() || !fs.push_regs;
+#endif
         put_cmd(b, e);
     }
     {
@@ -1051,7 +1086,12 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
     }
     if (s.so.nbuf) { // later batches and the CPU read the buffers
         PIPE_CONTROL pc;
-        pc.PipeControlFlushEnable = pc.DCFlushEnable = pc.CommandStreamerStallEnable = true;
+        pc.PipeControlFlushEnable = pc.CommandStreamerStallEnable = true;
+#if XE_VERX10 >= 200
+        pc.ForceDeviceCoherency = true;
+#else
+        pc.DCFlushEnable = true;
+#endif
         pc.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
         pipe_control(b, pc, scratch);
     }
@@ -1098,7 +1138,12 @@ bool emit_store(Device&, Batch& b, uint64_t va, uint64_t pitch, const void* data
 // Written once the commands before it have finished and their targets are flushed
 void timestamp(Device&, Batch& b, uint64_t addr) {
     PIPE_CONTROL pc;
-    pc.RenderTargetCacheFlushEnable = pc.DepthCacheFlushEnable = pc.DCFlushEnable = pc.CommandStreamerStallEnable = true;
+    pc.RenderTargetCacheFlushEnable = pc.DepthCacheFlushEnable = pc.CommandStreamerStallEnable = true;
+#if XE_VERX10 >= 200
+    pc.ForceDeviceCoherency = true;
+#else
+    pc.DCFlushEnable = true;
+#endif
     pc.DepthStallEnable = true; // Wa_1409600907
     pc.PostSyncOperation = PIPE_CONTROL::WriteTimestamp, pc.Address = addr;
     put_cmd(b, pc);

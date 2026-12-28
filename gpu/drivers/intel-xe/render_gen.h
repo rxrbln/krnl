@@ -8,7 +8,7 @@
 
 namespace fb::xe {
 
-// One per build of render_state.cc, render_depth.cc and render_compute.cc (g120: DG1, g125: Meteor Lake)
+// One per build of render_state.cc, render_depth.cc and render_compute.cc (g120: DG1, g125: Meteor Lake, g200: Xe2)
 struct StateGen {
     bool (*draw)(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows);
     void (*finish)(Device& d, Batch& b);
@@ -34,6 +34,9 @@ namespace g120 {
 extern const StateGen kState;
 }
 namespace g125 {
+extern const StateGen kState;
+}
+namespace g200 {
 extern const StateGen kState;
 }
 

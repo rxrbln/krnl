@@ -975,11 +975,14 @@ tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
 
 `gen/genxml.cc` writes the genxml state packers and the host test decode tables. Its targets are `gen120`
 (`xe_genxml.h`, namespace `fb::xe::gx`), `gen125` (`xe_genxml125.h`, `fb::xe::gx125`, Gfx12.5 DG2 and Meteor
-Lake, not used by the driver yet), `gen75` and `gen60` (`intel-gen6`). Each target packs the shared whitelist
-plus its own list. On Gfx12.5 that list adds `STATE_COMPUTE_MODE`, `CFE_STATE`, `COMPUTE_WALKER` and the
-mesh, task, BTD, CPS and slice hash state. The `MEDIA_*`, `GPGPU_WALKER` and `3DSTATE_PUSH_CONSTANT_ALLOC_PS`
-instructions are left out there, because `gen125.xml` excludes them. Struct fields declared one bit wider than
-their struct (`COMPUTE_WALKER` body `1216:0`) are clamped to the struct length, as Mesa packs them:
+Lake), `xe2` (`xe_genxml200.h`, `fb::xe::gx200`, Xe2 Battlemage, from Mesa 26.3.2 `xe2.xml`, which imports
+`gen125.xml` and excludes `3DSTATE_CLEAR_PARAMS`, `CLEAR_COLOR` and `L3ALLOC`), `gen75` and `gen60`
+(`intel-gen6`). Each target packs the shared whitelist plus its own list. On Gfx12.5 that list adds
+`STATE_COMPUTE_MODE`, `CFE_STATE`, `COMPUTE_WALKER` and the mesh, task, BTD, CPS and slice hash state; on Xe2
+also `3DSTATE_DRAWING_RECTANGLE_FAST` and `STATE_SYSTEM_MEM_FENCE_ADDRESS`. The `MEDIA_*`, `GPGPU_WALKER` and
+`3DSTATE_PUSH_CONSTANT_ALLOC_PS` instructions are left out there, because `gen125.xml` and `xe2.xml` exclude
+them. Struct fields declared one bit wider than their struct (`COMPUTE_WALKER` body `1216:0`) are clamped to
+the struct length, as Mesa packs them:
 
 ```
 clang++ -std=c++20 -O1 -Wall -Wextra -o objs/genxml gpu/drivers/intel-xe/gen/genxml.cc
@@ -1086,7 +1089,18 @@ Working status 2026-12-21 (QEMU with the real B70 PF passed through; real-hardwa
 - **RCS0:** self-test and batch execution pass, and reset works. The DG1 3D pipeline state does not complete a
   primitive on Xe2 (the end-of-batch `PIPE_CONTROL` stalls waiting for the draw), so `render_init`/`rect_init`
   are skipped on BMG and `gpu-srv` reports `3d sw` and uses its software 3D backend (`glgears --verify` passes).
-  Native Xe2 3D state is the next big piece.
+  The Xe2 3D state itself is being brought up: `render_state.cc`, `render_depth.cc` and `render_compute.cc` build
+  a third time for Xe2 (`render_*200.cc`, `XE_VERX10` 200, `xe_genxml200.h`), selected by `StateGen g200` for
+  `gfx >= 2000`. Xe2 packet differences applied from Mesa `xe2.xml`/iris/anv: `PIPE_CONTROL` uses
+  `ForceDeviceCoherency` (no `DCFlushEnable`/`TileCacheFlushEnable`); `3DSTATE_DRAWING_RECTANGLE_FAST`; no
+  `DispatchMode`/`SIMD8DispatchEnable` on VS/HS/GS; `3DSTATE_TE` with two regions per patch and
+  `TEDLEVEL_REGION`; `3DSTATE_PS` kernel 0/1 fields (`Kernel0SIMDWidth` `PS_SIMD16` with `POLY_PACK16_FIXED`);
+  no `AttributeEnable`/`PixelShaderPullsBary` in `PS_EXTRA`; no `3DSTATE_CLEAR_PARAMS` (depth clear value in
+  `3DSTATE_WM_HZ_OP.DepthClearValue`, then the closing empty HZ_OP with its own `PIPE_CONTROL`); no RCS
+  `L3ALLOC` LRI and no `PIPELINE_SELECT` (Bspec 55860, Xe2 removed the L3ALLOC register). Compute stays off on
+  Xe2 (`render_compute.cc` stub), sample counts stay 1. Still gated in `driver.cc`: the EU shader compiler has
+  no Xe2 code generation yet (needs SIMD16 minimum for all stages, 64-byte GRFs, and the Xe2 PS payload with
+  packed vertex setup data), so `render_init`/`rect_init` stay off on BMG until that lands.
 - **Display:** The DG1 `Xe2_LPD` display core differences are not implemented yet. When the UEFI GOP
   framebuffer is inside BAR2 (`PciDevInfo.fb_boot_off`, `fb_boot_bar == 2`), the driver looks up the GGTT
   run the firmware plane scans out, reserves that GGTT range and the matching VRAM pool, and draws into the

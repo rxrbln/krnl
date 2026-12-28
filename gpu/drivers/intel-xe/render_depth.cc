@@ -71,7 +71,9 @@ void depth_workarounds(Device& d, Batch& b, bool d16, uint32_t scratch) {
 void depth_buffers(Batch& b, const HwSurf* depth, const HwSurf* stencil, uint32_t scratch) {
     T3DSTATE_DEPTH_BUFFER db;
     T3DSTATE_HIER_DEPTH_BUFFER hz;
-    T3DSTATE_CLEAR_PARAMS clear;
+#if XE_VERX10 < 200
+    T3DSTATE_CLEAR_PARAMS clear; // Xe2 has no 3DSTATE_CLEAR_PARAMS: the value goes to 3DSTATE_WM_HZ_OP for clears
+#endif
     if (depth) {
         db.SurfaceType = T3DSTATE_DEPTH_BUFFER::SURFTYPE_2D, db.SurfaceFormat = depth->format;
         db.Width = depth->width - 1, db.Height = depth->height - 1, db.SurfacePitch = depth->pitch - 1;
@@ -91,7 +93,9 @@ void depth_buffers(Batch& b, const HwSurf* depth, const HwSurf* stencil, uint32_
 #if XE_VERX10 >= 125
         hz.TiledMode = T3DSTATE_HIER_DEPTH_BUFFER::TILE4; // the only one it supports
 #endif
+#if XE_VERX10 < 200
         clear.DepthClearValue = depth->hiz.clear, clear.DepthClearValueValid = true;
+#endif
     }
     db.MOCS = kMocs;
     put_cmd(b, db);
@@ -110,7 +114,9 @@ void depth_buffers(Batch& b, const HwSurf* depth, const HwSurf* stencil, uint32_
     }
     put_cmd(b, sb);
     put_cmd(b, hz);
+#if XE_VERX10 < 200
     put_cmd(b, clear);
+#endif
     PIPE_CONTROL w; // Wa_1408224581 (applied unconditionally like iris), Wa_14016712196 on Gfx12.5
     w.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
     pipe_control(b, w, scratch);
@@ -147,11 +153,23 @@ bool emit_hiz(Device& d, Batch& b, const HwSurf& depth, HizOp op, const HwSurf* 
     o.DepthBufferResolveEnable = op == HizOp::kResolve, o.HierarchicalDepthBufferResolveEnable = op == HizOp::kAmbiguate;
     o.StencilBufferClearEnable = stencil != nullptr, o.StencilClearValue = value;
     o.ClearRectangleXMax = w, o.ClearRectangleYMax = h, o.SampleMask = 0xffff;
+#if XE_VERX10 >= 200
+    if (op == HizOp::kClear) {
+        o.DepthClearValue = depth.hiz.clear;
+        if (o.DepthClearValue != o.DepthClearValue) o.DepthClearValue = 0; // Bspec 56437: a NaN clear value is invalid
+    }
+#endif
     put_cmd(b, o);
     PIPE_CONTROL pc;
     pc.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
     pipe_control(b, pc, scratch);
     put_cmd(b, T3DSTATE_WM_HZ_OP{});
+#if XE_VERX10 >= 200
+    // Bspec 56469 step 8: an empty 3DSTATE_WM_HZ_OP followed by the same PIPE_CONTROL commits the state on Xe2
+    PIPE_CONTROL done;
+    done.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
+    pipe_control(b, done, scratch);
+#endif
     return !b.oom;
 }
 
