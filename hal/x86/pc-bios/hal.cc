@@ -190,6 +190,7 @@ struct alignas(64) Cpu {
     bool sysenter_tf;            // user EFLAGS.TF was set on SYSENTER/SYSCALL entry
     hal::AspaceId loaded_aspace; // address space in CR3
     bool tss_io_open;
+    bool tr_truncated; // VMX VM-exit resets TR.limit to 0x67, cutting off IoTss32 iomap & vm86_irb
     hal::x86::IoLoaded io_loaded;
     uint64_t clock_checked; // of CycleClock::check()
     hal::x86::MsiVectors msi;
@@ -255,7 +256,14 @@ inline void write_xcr0(uint64_t val) {
 
 enum class IoMode : uint8_t { kNone, kAll, kRanges };
 
+void restore_tss_limit(Cpu& c) {
+    c.gdt[kGdtTss].access &= static_cast<uint8_t>(~0x02u); // clear TSS busy bit before LTR
+    asm volatile("ltr %%ax" : : "a"(static_cast<uint16_t>(kGdtTss * 8u)) : "memory");
+    c.tr_truncated = false;
+}
+
 void tss_set_io_bitmap(Cpu& c, IoMode mode) {
+    if (mode != IoMode::kNone && c.tr_truncated) restore_tss_limit(c);
     c.tss_io_open = mode != IoMode::kNone;
     c.tss.cpu.iomap_base = mode == IoMode::kAll      ? static_cast<uint16_t>(__builtin_offsetof(IoTss32, iomap))
                          : mode == IoMode::kRanges ? static_cast<uint16_t>(__builtin_offsetof(IoTss32, iomap_ranges))
@@ -2250,6 +2258,8 @@ void vm86_fpu_poll(Cpu& me) {
     }
 }
 
+void vmx_poll_cpu();
+
 void vm86_fpu_flush_cpu(int32_t target_cpu) {
     if (target_cpu < 0) return;
     Cpu& me = this_cpu();
@@ -2262,13 +2272,13 @@ void vm86_fpu_flush_cpu(int32_t target_cpu) {
     uint32_t expected = 0;
     while (!__atomic_compare_exchange_n(&dst.fpu_flush_req, &expected, 1u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
         expected = 0;
-        vm86_fpu_poll(me);
+        vmx_poll_cpu();
         asm volatile("pause");
     }
     ipi_send(static_cast<uint32_t>(target_cpu));
     uint32_t spins = 0;
     while (__atomic_load_n(&dst.fpu_flush_req, __ATOMIC_ACQUIRE) != 0) {
-        vm86_fpu_poll(me);
+        vmx_poll_cpu();
         asm volatile("pause");
         if (++spins == 100000u) {
             spins = 0;
@@ -2344,6 +2354,7 @@ abi::VmSeg vm_segment(const Vm86Vm& vm, uint32_t selector) {
 // Whether the entry to ring 3 will not fault in the kernel
 bool vm_can_enter(const Vm86Vm& vm) {
     constexpr uint16_t kPresent = 0x80, kCode = 8, kReadWrite = 2;
+    if ((vm.regs.cs & 3u) != 3u || (vm.regs.ss & 3u) != 3u) return false;
     const abi::VmSeg cs = vm_segment(vm, vm.regs.cs), ss = vm_segment(vm, vm.regs.ss);
     if (!(cs.attrib & kPresent) || !(cs.attrib & kCode) || vm.regs.eip > cs.limit) return false;
     if (!(ss.attrib & kPresent) || (ss.attrib & kCode) || !(ss.attrib & kReadWrite)) return false;
@@ -2609,7 +2620,9 @@ uint32_t vm86_emulate_pm_gp(Vm86Vm& vm, abi::VmExit* out) {
         const uint32_t lin = static_cast<uint32_t>(lin64);
         const uint32_t* pte = vm_pte(vm, lin);
         if (!pte || !(*pte & kPteP)) return false;
-        b = reinterpret_cast<const uint8_t*>(phys_ptr(*pte & ~0xFFFu))[lin & 0xFFFu];
+        const uintptr_t page = phys_ptr(*pte & ~0xFFFu);
+        if (!page) return false;
+        b = reinterpret_cast<const uint8_t*>(page)[lin & 0xFFFu];
         return true;
     };
     const bool d32 = (cs.attrib & hw::kSegDefault32) != 0;
@@ -2847,6 +2860,7 @@ bool vm86_run_op(Vm86Vm& vm, abi::VmRun* run) {
         if (!vm86_reflect(vm, run->event & 0xFFu)) return false;
     }
     Cpu& me = this_cpu();
+    if (me.tr_truncated) restore_tss_limit(me);
     if (me.fpu_vm == &vm) {
         // Fast path: hardware FPU already holds vm.fpu and host ctx->fpu is saved.
         cr0_set_ts(false);
@@ -3029,6 +3043,7 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
     ctx_store(me.ctx);
     fpu_restore(fpu);
     const bool ok = g_vmx.run(vcpu, me.id, me.vmx_vpids, me.loaded_vmcs_pa, 0, run, me.tss_io_open);
+    if (!me.tss_io_open) me.tr_truncated = true;
     fpu_save(fpu);
     ctx_load(me.ctx);
     return ok;

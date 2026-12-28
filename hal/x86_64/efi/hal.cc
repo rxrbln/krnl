@@ -388,6 +388,7 @@ struct alignas(4096) Cpu {
     hal::AspaceId loaded_aspace; // address space in CR3
     hal::TlbGenerations tlb;
     bool tss_io_open;
+    bool tr_truncated; // VMX VM-exit resets TR.limit to 0x67, cutting off Tss64 iomap
     hal::x86::IoLoaded io_loaded;
     bool vmx_active;
     uint64_t loaded_vmcs_pa;
@@ -430,7 +431,14 @@ hal::CpuId current_cpu_id() { return this_cpu().id; }
 
 enum class IoMode : uint8_t { kNone, kAll, kRanges };
 
+void restore_tss_limit(Cpu& c) {
+    c.gdt[5] &= ~(1ULL << 41); // clear TSS busy bit before LTR
+    asm volatile("ltr %%ax" : : "a"(static_cast<uint16_t>(5u * 8u)) : "memory");
+    c.tr_truncated = false;
+}
+
 void tss_set_io_bitmap(Cpu& c, IoMode mode) {
+    if (mode != IoMode::kNone && c.tr_truncated) restore_tss_limit(c);
     c.tss_io_open = mode != IoMode::kNone;
     c.tss.iomap_base = mode == IoMode::kAll      ? static_cast<uint16_t>(__builtin_offsetof(Tss64, iomap))
                      : mode == IoMode::kRanges ? static_cast<uint16_t>(__builtin_offsetof(Tss64, iomap_ranges))
@@ -1867,6 +1875,7 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
     const bool ok = g_amd_svm.available
         ? g_amd_svm.run(svm_vcpu(v), me.id, me.svm_asids, reinterpret_cast<uint64_t>(&me.svm_host_vmcb[0]), run)
         : g_intel_vmx.run(vmx_vcpu(v), me.id, me.vmx_vpids, me.loaded_vmcs_pa, fs_base, run, me.tss_io_open);
+    if (!g_amd_svm.available && !me.tss_io_open) me.tr_truncated = true;
     fpu_save(fpu);
     // Both SVM (VMLOAD host_vmcb) and VT-x (VMCS_HOST_FS_BASE) already restored IA32_FS_BASE.
     ctx_load_fpu(me.ctx);

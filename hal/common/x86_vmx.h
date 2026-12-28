@@ -336,8 +336,9 @@ struct IntelVmx : Vmcs {
         vmwrite(kVmcsHostSysenterCs, rdmsr(hw::kMsrSysenterCs));
         vmwrite(kVmcsHostSysenterEsp, rdmsr(hw::kMsrSysenterEsp));
         vmwrite(kVmcsHostSysenterEip, rdmsr(hw::kMsrSysenterEip));
-        vmwrite(kVmcsHostEfer, rdmsr(hw::kMsrEfer));
-        vmwrite(kVmcsHostPat, rdmsr(hw::kMsrPat));
+        const uint32_t exitc = static_cast<uint32_t>(vmread(kVmcsExitCtls));
+        if (exitc & kExitLoadEfer) vmwrite(kVmcsHostEfer, rdmsr(hw::kMsrEfer));
+        if (exitc & kExitLoadPat) vmwrite(kVmcsHostPat, rdmsr(hw::kMsrPat));
         vmwrite(kVmcsHostRip, reinterpret_cast<uintptr_t>(&hal_vmx_vmexit_entry));
         vcpu.host_cpu = cpu;
         vcpu.host_cr3 = cr3;
@@ -488,8 +489,9 @@ struct IntelVmx : Vmcs {
         }
         vmwrite(kVmcsGuestCr4, (cr4 | f4) & rdmsr(kMsrVmxCr4Fixed1));
         vmwrite(kVmcsGuestCr3, shadowed ? vcpu.shadow.root : vcpu.unpaged ? kIdentityPdGpa : cr3);
-        vmwrite(kVmcsGuestEfer, efer);
-        vmwrite(kVmcsEntryCtls, entry_ctls(efer));
+        const uint32_t entryc = entry_ctls(efer);
+        if ((entryc & kEntryLoadEfer) || (vmread(kVmcsExitCtls) & kExitSaveEfer)) vmwrite(kVmcsGuestEfer, efer);
+        vmwrite(kVmcsEntryCtls, entryc);
         const uint32_t proc = static_cast<uint32_t>(vmread(kVmcsProcCtls)) & ~kProcCr3;
         vmwrite(kVmcsProcCtls, adjust_ctl(proc | (vcpu.unpaged || shadowed ? kProcCr3 : 0u), true_ctls ? kMsrVmxTrueProcCtls : kMsrVmxProcCtls));
         if (!shadowed && paged && (cr4 & hw::kCr4Pae) && !(efer & hw::kEferLma)) load_pdptes(vcpu, cr3);
