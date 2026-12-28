@@ -164,7 +164,7 @@ path, following symbolic links across mounts. The target mount's
 Without arguments it reports
 the current root. This works with ext2 at either `/` or `/ext2`.
 
-The userspace `loop-srv` server exposes `/dev/loop.ctl` and `/dev/loop.ino`
+The userspace `loop-srv` server exposes `/dev/loop.ctl`, `/dev/loop.ino` and `/dev/loop.ids`
 so root can find, attach and detach file-backed devices. For example, in a
 guest with a writable current directory and no active mappings, run
 
@@ -177,11 +177,20 @@ losetup -d /dev/loop0
 ```
 
 `loop-srv` retains the open backing file descriptor across renames and
-process exit. `/dev/loop.ctl` lists active mappings and `/dev/loop.ino`
-exposes the backing file inodes so `fsck.ext2 -y` can check whether a
+process exit. `/dev/loop.ctl` lists active mappings and `/dev/loop.ids`
+reports each backing filesystem and inode so `fsck.ext2 -y` can check whether a
 regular image is currently attached. The exposed range extends from the
 byte offset (`-o`, default zero) to the file size at attachment. `-r`
-prevents writes. An open device cannot be detached.
+prevents writes. An open device cannot be detached. Multiple read-only
+attachments may share an image. A writable attachment requires sole use of its byte range.
+
+For an ext2 image, run `mount -o loop -t ext2 image DIR` or use
+`mount -r image DIR` for automatic detection with read-only access.
+Init reserves a specific slot and releases its mapping on `umount DIR`.
+If another process still has the device open, close it and retry unmount.
+Manually attached devices remain available after unmount until detached
+with `losetup -d`. Paths sent through init must fit its command buffer
+and cannot contain whitespace.
 
 `lsblk` lists disks, partitions and attached loop devices. `blkid` can
 read ext, FAT, exFAT, XFS and Btrfs signatures. `findmnt -T PATH`
@@ -213,9 +222,15 @@ written, flushed and verified by a second scan.
 
 Back up first. Unmount the device and stop other writers. For a regular
 image, detach its loop device before repairing the file directly.
-`fsck.ext2 -y` checks `/dev/loop.ino` and requires a definite negative
+`fsck.ext2 -y` checks `/dev/loop.ids` and requires a definite negative
 match before modifying a regular image file.
-The query checks current attachments and does not prevent new ones.
+The checker holds an exclusive file lock across the query and repair.
+The loop service checks for a conflicting lock before accepting an image.
+An unavailable or incompatible identity listing stops repair. The snapshot
+starts with `loop-ino 1`, contains one decimal filesystem ID and inode
+pair per attachment separated by a space, and ends with `end`. Each
+record, including the last, ends with a newline. Older tools can still
+read the inode-only listing at `/dev/loop.ino`.
 Rollback on write or verification failure is best effort. Power loss
 can leave a partial repair. Exit status is 0 for consistent metadata,
 1 for a successful repair, 4 for uncorrected errors, 8 for unsupported
@@ -304,7 +319,7 @@ The [additional cases](../scripts/rivr_cases.py) exercise the remaining
 136 by installed path, including names with a `-rivr` suffix. They check
 exit status, output or effects on the disposable disk. Both layouts
 check the exact bytes of `printf` fields containing escapes and NULs
-and the unpadded counts from `uniq -c`. Additional cases cover interpreter
+and GNU seven-column count padding from `uniq -c`. Additional cases cover interpreter
 arguments, nesting limits, interrupted waits, ignored signals across
 exec and native compilation. The metadata checks restore numeric owners
 and modes as root, and verify modification times for `cp -a`, `tar -x`

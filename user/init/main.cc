@@ -577,25 +577,8 @@ struct MountedVolume {
     int32_t pid;
     char at[64];
     int32_t loop_num = -1;
+    uint64_t loop_id = 0;
 };
-
-uint32_t loop_used_mask(abi::IoRing& ring) {
-    usr::Vec<char> text;
-    if (!usr::read_all(ring, "/dev/loop.ctl", text)) return 0u;
-    uint32_t mask = 0u;
-    for (const char* p = text.data(); *p;) {
-        if (starts_with(p, "/dev/loop")) {
-            uint32_t n = 0;
-            const char* q = p + 9;
-            if (*q >= '0' && *q <= '9') {
-                while (*q >= '0' && *q <= '9' && n < 32u) n = n * 10u + static_cast<uint32_t>(*q++ - '0');
-                if (n < 32u && *q == ' ') mask |= (1u << n);
-            }
-        }
-        while (*p && *p++ != '\n') {}
-    }
-    return mask;
-}
 
 int32_t write_loop_ctl(abi::IoRing& ring, const char* cmd, size_t len) {
     const int32_t fd = open_retry(ring, "/dev/loop.ctl", abi::kOpenWrite, 4);
@@ -614,52 +597,51 @@ int32_t write_loop_ctl(abi::IoRing& ring, const char* cmd, size_t len) {
         }
     }
     usr::close(ring, fd);
-    return r;
+    if (r < 0) return r;
+    return static_cast<size_t>(r) == len ? abi::kErrOk : abi::kErrIo;
 }
 
-void detach_loop_num(abi::IoRing& ring, int32_t loop_num) {
-    if (loop_num < 0) return;
-    char cmd[32]{};
-    (void)usr::fmt_buf(cmd, "detach %u", static_cast<unsigned>(loop_num));
-    (void)write_loop_ctl(ring, cmd, usr::cstr_len(cmd));
+// Keep the record after the filesystem exits until its loop claim is released.
+// A retry must not detach a new mapping that has since reused the slot.
+int32_t release_volume(abi::IoRing& ring, usr::Vec<MountedVolume>& volumes, size_t i) {
+    auto& v = volumes[i];
+    v.pid = 0;
+    if (v.loop_num >= 0) {
+        char cmd[64];
+        const size_t len = usr::fmt_buf(cmd, "detach_owned %u %llu", static_cast<unsigned>(v.loop_num),
+                                        static_cast<unsigned long long>(v.loop_id));
+        const int32_t r = write_loop_ctl(ring, cmd, len);
+        if (r < 0 && r != abi::kErrNoEnt) return r;
+    }
+    volumes[i] = volumes.back();
+    volumes.pop();
+    return abi::kErrOk;
 }
 
 int32_t attach_loop_file(abi::IoRing& ring, const char* path, bool rw, uint64_t offset,
-                         char (&dev_out)[usr::kDevicePath], int32_t& loop_num_out) {
+                         char (&dev_out)[usr::kDevicePath], MountedVolume& v) {
     // Ensure loop-srv is ready (spawn lazily if not running yet).
     if (!file_exists(ring, "/dev/loop.ctl")) {
         const int32_t lpid = spawn_with_caps(ring, "loop-srv", abi::kCapServer, abi::kSpawnServer);
         if (lpid >= 0) wait_for_service(ring, "/dev/loop.ctl", lpid);
     }
-    const uint32_t before = loop_used_mask(ring);
-    if (offset > 0) {
-        uint32_t num = 0;
-        while (num < 32u && ((before >> num) & 1u) != 0u) ++num;
-        if (num >= 32u) return abi::kErrNoMem;
-        char hdr[64]{};
-        (void)usr::fmt_buf(hdr, "attach_at %u %s %llu ", static_cast<unsigned>(num),
-                           rw ? "rw" : "ro", static_cast<unsigned long long>(offset));
-        usr::Vec<char> cmd;
-        if (!cmd.append(hdr, usr::cstr_len(hdr)) || !cmd.append(path, usr::cstr_len(path))) return abi::kErrNoMem;
+    static uint64_t next_id = 0; // Only the control worker allocates volumes.
+    v.loop_id = ++next_id;
+    usr::Vec<char> cmd;
+    for (unsigned num = 0; num < 32u; ++num) {
+        cmd.clear();
+        if (!cmd.fmt("attach_owned %u %llu %s %llu %s", num, static_cast<unsigned long long>(v.loop_id), rw ? "rw" : "ro",
+                     static_cast<unsigned long long>(offset), path))
+            return abi::kErrNoMem;
         const int32_t r = write_loop_ctl(ring, cmd.data(), cmd.size());
+        if (r == abi::kErrBusy) continue;
+        if (r == abi::kErrWouldBlock) return abi::kErrBusy;
         if (r < 0) return r;
         (void)usr::fmt_buf(dev_out, "/dev/loop%u", num);
-        loop_num_out = static_cast<int32_t>(num);
+        v.loop_num = static_cast<int32_t>(num);
         return abi::kErrOk;
     }
-    usr::Vec<char> cmd;
-    const char* pfx = rw ? "attach_rw " : "attach_ro ";
-    if (!cmd.append(pfx, usr::cstr_len(pfx)) || !cmd.append(path, usr::cstr_len(path))) return abi::kErrNoMem;
-    const int32_t r = write_loop_ctl(ring, cmd.data(), cmd.size());
-    if (r < 0) return r;
-    const uint32_t after = loop_used_mask(ring);
-    const uint32_t added = after & ~before;
-    if (!added) return abi::kErrIo;
-    uint32_t num = 0;
-    while (num < 32u && ((added >> num) & 1u) == 0u) ++num;
-    (void)usr::fmt_buf(dev_out, "/dev/loop%u", num);
-    loop_num_out = static_cast<int32_t>(num);
-    return abi::kErrOk;
+    return abi::kErrBusy;
 }
 
 // A posted command has no waiting client, but it has the same work budget.
@@ -746,7 +728,21 @@ int32_t mount_volume(const Request& req, abi::IoRing& ring, usr::Vec<MountedVolu
     if ((subvol_arg || subvolid_arg) && fs_type && !str_eq(fs_type, "btrfs")) return abi::kErrInval;
     if ((subvol_arg || subvolid_arg) && !fs_type) fs_type = "btrfs";
     char dev[usr::kDevicePath]{};
-    int32_t loop_num = -1;
+    usr::Vec<char> mounts;
+    if (!usr::read_all(ring, "/proc/mounts", mounts)) return abi::kErrIo;
+    if (usr::volume::served(mounts.data(), mnt_arg)) return abi::kErrBusy;
+    for (size_t i = volumes.size(); i-- > 0;) {
+        if (!str_eq(volumes[i].at, mnt_arg)) continue;
+        if (volumes[i].pid > 0 &&
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(volumes[i].pid), 0, 0, abi::kWaitNoHang, 36)) == abi::kErrAgain) {
+            return abi::kErrBusy;
+        }
+        const int32_t r = release_volume(ring, volumes, i);
+        if (r < 0) return r;
+    }
+    if (!volumes.reserve(volumes.size() + 1)) return abi::kErrNoMem;
+    MountedVolume v{"loop-srv", 0, {}};
+    __builtin_memcpy(v.at, mnt_arg, usr::cstr_len(mnt_arg));
     const bool is_dev_spec = starts_with(dev_arg, "/dev/") || starts_with(dev_arg, "UUID=") ||
                              starts_with(dev_arg, "LABEL=") || starts_with(dev_arg, "PARTUUID=");
     if (want_loop || (!is_dev_spec && dev_arg[0] == '/')) {
@@ -757,75 +753,59 @@ int32_t mount_volume(const Request& req, abi::IoRing& ring, usr::Vec<MountedVolu
         const int32_t sr = ring_call_retry(ring, ssq);
         if (sr < 0) return sr;
         if (st.kind != 1) return abi::kErrInval;
-        const int32_t lr = attach_loop_file(ring, dev_arg, rw, loop_offset, dev, loop_num);
+        const int32_t lr = attach_loop_file(ring, dev_arg, rw, loop_offset, dev, v);
         if (lr < 0) return lr;
     } else if (!usr::find_volume(ring, dev_arg, dev)) {
         return abi::kErrNoEnt;
     }
-    usr::Vec<char> mounts;
-    if (!usr::read_all(ring, "/proc/mounts", mounts)) {
-        detach_loop_num(ring, loop_num);
-        return abi::kErrIo;
-    }
-    if (usr::volume::served(mounts.data(), mnt_arg)) {
-        detach_loop_num(ring, loop_num);
-        return abi::kErrBusy;
-    }
-    for (size_t i = volumes.size(); i-- > 0;) { // its service has crashed
-        if (!str_eq(volumes[i].at, mnt_arg)) continue;
-        detach_loop_num(ring, volumes[i].loop_num);
-        volumes[i] = volumes[volumes.size() - 1u];
-        volumes.pop();
-    }
+    auto failed = [&](int32_t error) {
+        if (v.loop_num < 0) return error;
+        (void)volumes.push(v); // reserved before attaching
+        const int32_t r = release_volume(ring, volumes, volumes.size() - 1);
+        return r < 0 ? r : error;
+    };
     VolumeArgs args;
     const bool explicit_cdda = fs_type && str_eq(fs_type, "cdda");
     usr::Vec<char> opts_buf;
-    if ((rw || explicit_cdda) && !opts_buf.append(" rw", 3)) { detach_loop_num(ring, loop_num); return abi::kErrNoMem; }
-    if (subvol_arg && (!opts_buf.append(" subvol=", 8) || !opts_buf.append(subvol_arg, subvol_len))) { detach_loop_num(ring, loop_num); return abi::kErrNoMem; }
-    if (subvolid_arg && (!opts_buf.append(" subvolid=", 10) || !opts_buf.append(subvolid_arg, subvolid_len))) { detach_loop_num(ring, loop_num); return abi::kErrNoMem; }
-    if (!opts_buf.push('\0')) { detach_loop_num(ring, loop_num); return abi::kErrNoMem; }
+    if ((rw || explicit_cdda) && !opts_buf.append(" rw", 3)) return failed(abi::kErrNoMem);
+    if (subvol_arg && (!opts_buf.append(" subvol=", 8) || !opts_buf.append(subvol_arg, subvol_len))) return failed(abi::kErrNoMem);
+    if (subvolid_arg && (!opts_buf.append(" subvolid=", 10) || !opts_buf.append(subvolid_arg, subvolid_len))) return failed(abi::kErrNoMem);
+    if (!opts_buf.push('\0')) return failed(abi::kErrNoMem);
     args.set(dev, usr::cstr_len(dev), mnt_arg, opts_buf.data());
     static constexpr const char* kServices[] = {
         "ext2-srv", "fat-srv", "btrfs-srv", "reiserfs-srv", "udf-srv", "squashfs-srv", "iso9660-srv", "hfs-srv", "cdda-srv",
     };
-    if (!volumes.reserve(volumes.size() + 1)) {
-        detach_loop_num(ring, loop_num);
-        return abi::kErrNoMem;
-    }
+    if (args.text.failed()) return failed(abi::kErrNoMem);
     for (const char* name : kServices) {
         if (fs_type) {
             // Match "-t <type>" against "<type>-srv".
             const size_t tlen = usr::cstr_len(fs_type);
             if (usr::cstr_len(name) != tlen + 4u || __builtin_memcmp(name, fs_type, tlen) != 0) continue;
         }
-        if (!req.active(ring)) {
-            detach_loop_num(ring, loop_num);
-            return abi::kErrTimedOut;
-        }
+        if (!req.active(ring)) return failed(abi::kErrTimedOut);
         const int32_t pid = spawn_with_caps(ring, name, abi::kCapServer, abi::kSpawnServer, args.text.data());
         if (pid < 0) continue;
         for (;;) {
             if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid), 0, 0, abi::kWaitNoHang, 36)) != abi::kErrAgain) break;
             if (usr::read_all(ring, "/proc/mounts", mounts) && usr::volume::served(mounts.data(), mnt_arg)) {
-                MountedVolume v{name, pid, {}, loop_num};
-                __builtin_memcpy(v.at, mnt_arg, usr::cstr_len(mnt_arg));
-                if (!volumes.push(v)) {
-                    (void)stop_service(ring, name, pid);
-                    detach_loop_num(ring, loop_num);
-                    return abi::kErrNoMem;
-                }
+                v.service = name;
+                v.pid = pid;
+                (void)volumes.push(v);
                 return abi::kErrOk;
             }
             if (!req.active(ring)) {
-                (void)stop_service(ring, name, pid);
-                detach_loop_num(ring, loop_num);
-                return abi::kErrTimedOut;
+                if (!stop_service(ring, name, pid)) {
+                    v.service = name;
+                    v.pid = pid;
+                    (void)volumes.push(v);
+                    return abi::kErrBusy;
+                }
+                return failed(abi::kErrTimedOut);
             }
             sleep_ms(ring, 10);
         }
     }
-    detach_loop_num(ring, loop_num);
-    return abi::kErrInval;
+    return failed(abi::kErrInval);
 }
 
 // Services that write have to store what they hold first, and stay while files are open.
@@ -834,6 +814,7 @@ int32_t unmount_volume(const Request& req, abi::IoRing& ring, usr::Vec<MountedVo
     while (i < volumes.size() && !str_eq(volumes[i].at, at)) ++i;
     if (i == volumes.size()) return abi::kErrNoEnt;
     const MountedVolume v = volumes[i];
+    if (!v.pid) return release_volume(ring, volumes, i);
     if (str_eq(v.service, "ext2-srv") || str_eq(v.service, "fat-srv") || str_eq(v.service, "btrfs-srv") || str_eq(v.service, "reiserfs-srv")) {
         char ctl[sizeof(v.at) + 8]{};
         (void)usr::append_str(ctl, usr::append_str(ctl, 0, at), "/.ctl");
@@ -853,10 +834,7 @@ int32_t unmount_volume(const Request& req, abi::IoRing& ring, usr::Vec<MountedVo
     } else if (!stop_service(ring, v.service, v.pid)) {
         return abi::kErrBusy;
     }
-    detach_loop_num(ring, v.loop_num);
-    volumes[i] = volumes[volumes.size() - 1u];
-    volumes.pop();
-    return abi::kErrOk;
+    return release_volume(ring, volumes, i);
 }
 
 // The main loop remains the only receiver. The worker does the potentially
@@ -1671,9 +1649,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     for_each([&](ManagedSvc& s) { if (s.pid == pid) ended(s, static_cast<int32_t>(code), now); });
                     for (size_t i = 0; i < job.volumes.size(); ++i) {
                         if (job.volumes[i].pid != pid) continue;
-                        detach_loop_num(ring, job.volumes[i].loop_num);
-                        job.volumes[i] = job.volumes.back();
-                        job.volumes.pop();
+                        if (release_volume(ring, job.volumes, i) < 0)
+                            usr::KlogLine(ring).s("[init] retry umount ").s(job.volumes[i].at);
                         break;
                     }
                 }
@@ -1768,8 +1745,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     service_row(report, s, job.owns(&s), available(s), when);
                 });
                 if (job.status() == Control::Idle || (job.action != Action::Mount && job.action != Action::Unmount)) {
-                    for (const auto& v : job.volumes)
-                        report.fmt("%-15s %5d running    up          0   -     -           blk-srv    default %s\n", v.service, v.pid, v.at);
+                    for (const auto& v : job.volumes) {
+                        if (!v.pid) report.fmt("loop-srv            - detaching  down        0   -     -           -          default %s\n", v.at);
+                        else report.fmt("%-15s %5d running    up          0   -     -           blk-srv    default %s\n", v.service, v.pid, v.at);
+                    }
                 } else report.fmt("volumes               changing\n");
                 if (report.failed()) {
                     report.reset();

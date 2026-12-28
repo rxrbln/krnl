@@ -50,7 +50,7 @@ On `riscv64`, krnl preserves all 32 vector registers and vector control state ac
 make test                      # Host unit tests + multi-arch smoke suite
 make ARCH=x86 test-rivr        # Guest utilities, including POSIX cases when supplied by Rivr
 make ARCH=x86 test-rivr-shell-imports # Check tools-local imports in the generated shell
-make ARCH=x86_64 test-rivr-tools # Test shared tools, mount lookup, FIFO polling, ext2 recovery, loop identity, root pivots, bind mounts, locks and compression
+make ARCH=x86_64 test-rivr-tools # Test shared tools, mount lookup, FIFO polling, ext2 recovery, loop partitions and image mounts, root pivots, bind mounts, locks and compression
 make ARCH=x86_64 EXTRA_CODECS=1 test-rivr # Also build and test the optional xz and bzip2 filters
 make ARCH=x86_64 run-sh        # Interactive shell over serial console
 make ARCH=aarch64 PLATFORM=pine-a64-plus  # Board-specific image build

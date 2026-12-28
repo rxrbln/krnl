@@ -102,6 +102,10 @@ def cases():
     yield "umount", "% /rootview && test ! -e /rootview/proc/version"
     yield "losetup", "% -f", "^/dev/loop0$"
     yield "losetup", "printf ABCDEFGH > backing && % -o 2 /dev/loop0 backing"
+    yield "cat", "% /dev/loop.ino", "^[1-9][0-9]*$"
+    yield "cat", "% /dev/loop.ids", "^loop-ino 1\n[1-9][0-9]* [1-9][0-9]*\nend$"
+    yield "lsblk", "% -bnp /dev/loop0", "^/dev/loop0 6 loop$"
+    yield "lsblk", "% -bnp /dev/loop0.parts", "", 1
     yield "losetup", "% -a", r"/dev/loop0: .*/coverage/backing"
     yield "losetup", "% -f", "^/dev/loop1$"
     yield "losetup", "% /dev/loop0 backing", "busy", 1
@@ -111,9 +115,25 @@ def cases():
     yield "losetup", "% -d /dev/loop0 && test ! -e /dev/loop0"
     yield "losetup", "% -d /dev/loop0", "No such", 1
     yield "losetup", "% -r /dev/loop0 backing && cat /dev/loop0", "^ABxyzFGH$"
+    yield "losetup", "% -o 2 /dev/loop1 backing", "busy", 1
     yield "losetup", "if echo bad > /dev/loop0; then exit 1; fi; cat backing", "^ABxyzFGH$"
     yield "losetup", "% -r /dev/loop7 backing && % -d /dev/loop0 && % -f", "^/dev/loop0$"
-    yield "losetup", "cat /dev/loop7 && % -d /dev/loop7", "^ABxyzFGH$"
+    yield "losetup", "cat /dev/loop7", "^ABxyzFGH$"
+    yield "losetup", "% -d /dev/loop7"
+    yield "losetup", "flock backing % /dev/loop0 backing", "busy", 1
+    yield "losetup", "% -f", "^/dev/loop0$"
+    # Concurrent writable claims through two names must leave exactly one mapping.
+    yield "losetup", "ln backing alias-image && ( % /dev/loop3 backing & % /dev/loop4 alias-image; wait; test -e /dev/loop3 || test -e /dev/loop4 )", "busy"
+    yield "losetup", "% -a | wc -l", "^ *1$"
+    yield "losetup", "if test -e /dev/loop3; then % -d /dev/loop3; else % -d /dev/loop4; fi"
+    for scheme in ("mbr", "gpt"):
+        yield "fdisk", f"truncate -s 8M disk && % disk new {scheme} add 4M show", "partition 1"
+        yield "losetup", "% /dev/loop2 disk"
+        yield "lsblk", "% -bnp /dev/loop2p1", "^/dev/loop2p1 4194304 part$"
+        yield "lsblk", "% -bdnp | grep /dev/loop", "^/dev/loop2 8388608 loop$"
+        yield "blkid", 'mkfs.ext2 -F -q -b 1024 -I 256 -N 128 /dev/loop2p1 4M && % -s TYPE', '^/dev/loop2p1: TYPE="ext2"$'
+        yield "losetup", "% -d /dev/loop2 < /dev/loop2p1", "busy", 1
+        yield "losetup", "% -d /dev/loop2 && rm disk"
     yield "tty", "%", "^/dev/"
     yield "tty", "% </dev/null", "^not a tty$", 1
     yield "groups", '% > group-list && $B/id-rivr -Gn > ids && cmp group-list ids'
@@ -133,8 +153,10 @@ def cases():
     # The old name can disappear or refer to a different file of the same size.
     yield "fsck.ext2", "mv volume active && cp active clean && % -y clean", "allocation counts consistent"
     yield "fsck.ext2", "ln clean volume && % -y volume", "allocation counts consistent"
+    yield "losetup", "% -r /dev/loop1 active", "busy", 1
     yield "fsck.ext2", "% -y active", "loop backing", 8
     yield "fsck.ext2", "ln active othername && % -y othername", "loop backing", 8
+    yield "losetup", "% /dev/loop1 othername", "busy", 1
     yield "losetup", "% -d /dev/loop0 && rm volume othername && mv active volume"
     yield "fsck.ext2", "% -y volume", "allocation counts consistent"
     yield "dd", r"printf '\0\0\0\0' | % of=volume bs=1036 seek=1 conv=notrunc"
@@ -150,6 +172,19 @@ def cases():
     yield "umount", "% mpoint && mount -r -t ext2 /dev/loop0 mpoint && cat mpoint/item", "^disk$"
     yield "mount", "if echo bad > mpoint/item; then exit 1; fi; cat mpoint/item", "^disk$"
     yield "umount", "% mpoint && losetup -d /dev/loop0"
+    # Keep slot zero occupied while init selects and later releases its own slot.
+    yield "losetup", "% -r /dev/loop0 backing"
+    yield "mount", "% -o loop -t unknown volume mpoint", "", 1
+    yield "losetup", "% -f", "^/dev/loop1$"
+    yield "mount", "% -o loop -t ext2 ./volume mpoint && cat mpoint/item", "^disk$"
+    yield "losetup", "% -d /dev/loop1", "busy", 1
+    yield "umount", "% mpoint < /dev/loop1", "busy", 1
+    yield "umount", "% mpoint && test ! -e /dev/loop1 && test -e /dev/loop0"
+    yield "mount", "% -r volume mpoint && cat mpoint/item", "^disk$"
+    yield "mount", "if echo bad > mpoint/item; then exit 1; fi; cat mpoint/item", "^disk$"
+    yield "umount", "% mpoint && test ! -e /dev/loop1 && losetup -d /dev/loop0"
+    yield "mount", "dd if=volume of=padded bs=512 seek=1 && % -r -o loop,offset=512 -t ext2 padded mpoint && cat mpoint/item", "disk$"
+    yield "umount", "% mpoint && test ! -e /dev/loop0 && rm padded"
     # One group, with the inode table after the superblock, descriptor and two maps.
     table = 5 * 1024
     root = table + 128 * 256
@@ -223,7 +258,7 @@ def cases():
     yield "tr", "% a-z A-Z < a", "KRNL"
     yield "tsort", "echo 'a b' | %", "a\nb"
     yield "uniq", r"printf 'a\na\nb\n' | %", "a\nb"
-    yield "uniq", r"printf 'b\na\na\n' | % -c", "^1 b\n2 a$"
+    yield "uniq", r"printf 'b\na\na\n' | % -c", "^      1 b\n      2 a$"
     yield "wc", "% -c a", r"5\s+a"
     yield "xargs", "echo 3 | % seq 1", "1\n2\n3"
     yield "xxd", "% -p a", "6b726e6c0a"
