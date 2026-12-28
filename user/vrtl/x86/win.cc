@@ -1041,10 +1041,14 @@ bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force) {
                 return !(ti < _threads.size() && !_threads[ti].exited);
             }
             if (h->kind == HandleKind::kEvent) return h->flag1;
+            if (h->kind == HandleKind::kSemaphore) return h->aux0 > 0u;
             return true;
         };
         auto consume_handle = [&](uint32_t hv) {
-            if (HandleObj* h = get_handle(hv); h && h->kind == HandleKind::kEvent && !h->flag0) h->flag1 = false;
+            if (HandleObj* h = get_handle(hv)) {
+                if (h->kind == HandleKind::kEvent && !h->flag0) h->flag1 = false;
+                else if (h->kind == HandleKind::kSemaphore && h->aux0 > 0u) --h->aux0;
+            }
         };
         if (!t.wait_handles.empty()) {
             if (t.wait_all) {
@@ -1188,6 +1192,7 @@ bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/
         }
         const CallbackFrame f = _cb_frames.back();
         _cb_frames.pop_back();
+        if (f.is_mm_timer) _in_mm_timer = false;
         regs.rip = f.saved_rip;
         regs.rsp = f.saved_rsp;
         regs.rax = f.preserve_eax ? f.saved_eax : static_cast<uint32_t>(regs.rcx);
@@ -1236,8 +1241,12 @@ bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/
     // Only write EAX if handler did not push a callback, enter/exit a dialog, or switch threads
     if (_cb_frames.size() == depth_before && _cur_thread == thr_before && _dlg_stack.size() == dlg_before) {
         regs.rax = ret;
+        // Fire due multimedia timers (timeSetEvent) on the main thread
+        if (!_mm_timers.empty() && !_in_mm_timer && _cur_thread == 0u && _dlg_stack.empty()) {
+            (void)pump_mm_timers(regs);
+        }
         // Periodically time-slice between runnable guest threads
-        if (_threads.size() > 1u && (++_api_slice_ticks & 31u) == 0u) {
+        if (_cb_frames.size() == depth_before && _threads.size() > 1u && (++_api_slice_ticks & 31u) == 0u) {
             (void)yield_thread(machine, regs, false);
         }
     }

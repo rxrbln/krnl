@@ -486,7 +486,7 @@ void Win::register_dx() {
     const uint32_t dd4_surfdc   = m("IDirectDraw4::GetSurfaceFromDC",     3, &Win::k32_ret_efail);
     const uint32_t dd4_restall  = m("IDirectDraw4::RestoreAllSurfaces",   1, &Win::k32_ret_zero);
     const uint32_t dd4_testcoop = m("IDirectDraw4::TestCooperativeLevel", 1, &Win::k32_ret_zero);
-    const uint32_t dd4_devid    = m("IDirectDraw4::GetDeviceIdentifier",  3, &Win::k32_ret_zero);
+    const uint32_t dd4_devid    = m("IDirectDraw4::GetDeviceIdentifier",  3, &Win::dx_dd_get_device_identifier);
     _vt_ddraw2 = alloc_com_vtable({
         dd_qi, dd_addref, dd_rel, dd_compact, dd_clipper, dd_palette, dd_surface, dd_dupsurf,
         dd_enummode, dd_enumsurf, dd_flipgdi, dd_getcaps, dd_getmode, dd_fourcc, dd_getgdi,
@@ -581,6 +581,18 @@ void Win::register_dx() {
         m("IDirectDrawClipper::SetHWnd",           3, &Win::dx_ddc_set_hwnd),
     });
 
+    // IDirect3D7 vtable (8 slots)
+    _vt_d3d7 = alloc_com_vtable({
+        m("IDirect3D7::QueryInterface",        3, &Win::dx_dd_query_interface),
+        m("IDirect3D7::AddRef",                1, &Win::dx_dd_addref),
+        m("IDirect3D7::Release",               1, &Win::dx_d3d7_release),
+        m("IDirect3D7::EnumDevices",           3, &Win::dx_d3d7_enum_devices),
+        m("IDirect3D7::CreateDevice",          4, &Win::k32_ret_efail),
+        m("IDirect3D7::CreateVertexBuffer",    4, &Win::k32_ret_efail),
+        m("IDirect3D7::EnumZBufferFormats",    4, &Win::dx_d3d7_enum_zbuffer),
+        m("IDirect3D7::EvictManagedTextures",  1, &Win::k32_ret_zero),
+    });
+
     // IDirectSound vtable (11 slots)
     _vt_dsound = alloc_com_vtable({
         m("IDirectSound::QueryInterface",       3, &Win::dx_dd_query_interface),
@@ -603,7 +615,7 @@ void Win::register_dx() {
         m("IDirectSoundBuffer::Release",            1, &Win::dx_dsb_release),
         m("IDirectSoundBuffer::GetCaps",            2, &Win::dx_dsb_get_caps),
         m("IDirectSoundBuffer::GetCurrentPosition", 3, &Win::dx_dsb_get_pos),
-        m("IDirectSoundBuffer::GetFormat",          4, &Win::k32_ret_zero),
+        m("IDirectSoundBuffer::GetFormat",          4, &Win::dx_dsb_get_format),
         m("IDirectSoundBuffer::GetVolume",          2, &Win::k32_ret_zero),
         m("IDirectSoundBuffer::GetPan",             2, &Win::k32_ret_zero),
         m("IDirectSoundBuffer::GetFrequency",       2, &Win::k32_ret_zero),
@@ -612,7 +624,7 @@ void Win::register_dx() {
         m("IDirectSoundBuffer::Lock",               8, &Win::dx_dsb_lock),
         m("IDirectSoundBuffer::Play",               4, &Win::dx_dsb_play),
         m("IDirectSoundBuffer::SetCurrentPosition", 2, &Win::dx_dsb_set_pos),
-        m("IDirectSoundBuffer::SetFormat",          2, &Win::k32_ret_zero),
+        m("IDirectSoundBuffer::SetFormat",          2, &Win::dx_dsb_set_format),
         m("IDirectSoundBuffer::SetVolume",          2, &Win::dx_dsb_set_vol),
         m("IDirectSoundBuffer::SetPan",             2, &Win::dx_dsb_set_pan),
         m("IDirectSoundBuffer::SetFrequency",       2, &Win::dx_dsb_set_freq),
@@ -733,6 +745,9 @@ uint32_t Win::dx_dd_query_interface(Machine&, abi::x86::VmRegs& regs) {
     static constexpr uint8_t kIidDd7[16] = {
         0xC0, 0x5E, 0xE6, 0x15, 0x9C, 0x3B, 0xD2, 0x11, 0xB9, 0x2F, 0x00, 0x60, 0x97, 0x97, 0xEA, 0x5B
     };
+    static constexpr uint8_t kIidD3d7[16] = {
+        0x77, 0x9E, 0x04, 0xF5, 0x61, 0x48, 0xD2, 0x11, 0xA4, 0x07, 0x00, 0xA0, 0xC9, 0x06, 0x29, 0xA8
+    };
     static constexpr uint8_t kIidDds1[16] = {
         0x81, 0xDB, 0x14, 0x6C, 0x33, 0xA7, 0xCE, 0x11, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60
     };
@@ -795,7 +810,21 @@ uint32_t Win::dx_dd_query_interface(Machine&, abi::x86::VmRegs& regs) {
             if (!o->aux1) o->aux1 = alloc_com_object(*this, _vt_ddraw2, h);
             if (!o->aux1) return kDdErrOutOfMem;
             out_com = o->aux1;
+        } else if (memcmp(id, kIidD3d7, 16u) == 0) {
+            HandleObj d3d;
+            d3d.kind = HandleKind::kD3D7;
+            d3d.aux0 = 1u;
+            const uint32_t dh = alloc_handle(std::move(d3d));
+            if (!dh) return kDdErrOutOfMem;
+            const uint32_t dcom = alloc_com_object(*this, _vt_d3d7, dh);
+            if (!dcom) { close_handle(dh); return kDdErrOutOfMem; }
+            if (HandleObj* dobj = get_handle(dh, HandleKind::kD3D7)) dobj->aux2 = dcom;
+            wr32(ppv, dcom);
+            return kDdOk;
         }
+        break;
+    case HandleKind::kD3D7:
+        supported = supported || memcmp(id, kIidD3d7, 16u) == 0;
         break;
     case HandleKind::kDSurface:
         supported = supported || memcmp(id, kIidDds1, 16u) == 0 || memcmp(id, kIidDds2, 16u) == 0 ||
@@ -2316,6 +2345,82 @@ uint32_t Win::dx_did_get_info(Machine&, abi::x86::VmRegs& regs) {
     wr32(va + 36u, o->aux1 == 1u ? 0x0202u : 0x0403u);
     write_cstr(va + 40u, 260u, o->aux1 == 1u ? "Mouse" : "Keyboard");
     write_cstr(va + 300u, 260u, o->aux1 == 1u ? "Mouse" : "Keyboard");
+    return kDdOk;
+}
+
+uint32_t Win::dx_dd_get_device_identifier(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t va = arg(regs, 1);
+    if (!va) return kDdErrInvalid;
+    // DDDEVICEIDENTIFIER is 1068 bytes (DX6), DDDEVICEIDENTIFIER2 is 1072 bytes (DX7)
+    const uint32_t sz = gptr(va, 1072u) ? 1072u : (gptr(va, 1068u) ? 1068u : 0u);
+    if (!sz) return kDdErrInvalid;
+    memset(gptr(va, sz), 0, sz);
+    write_cstr(va + 0u, 512u, "vrtl_dd.dll");
+    write_cstr(va + 512u, 512u, "krnl vrtl DirectDraw");
+    wr32(va + 1024u, 0x000002BCu); // build 700
+    wr32(va + 1028u, 0x00040007u); // DirectX 4.07
+    wr32(va + 1032u, 0x00001AF4u); // dwVendorId (VirtIO)
+    wr32(va + 1036u, 0x00001050u); // dwDeviceId (VirtIO GPU)
+    wr32(va + 1040u, 0x11001AF4u); // dwSubSysId
+    wr32(va + 1044u, 0x00000001u); // dwRevision
+    wr32(va + 1048u, 0x5652544Cu); // guidDeviceIdentifier ("VRTL"...)
+    wr32(va + 1052u, 0x00071050u);
+    wr32(va + 1056u, 0x4B524E4Cu);
+    wr32(va + 1060u, 0x44445257u);
+    return kDdOk;
+}
+
+uint32_t Win::dx_dsb_get_format(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* o = get_handle(com_object_handle(arg(regs, 0)), HandleKind::kDSBuffer);
+    const uint32_t wfx_va = arg(regs, 1);
+    const uint32_t alloc_sz = arg(regs, 2);
+    const uint32_t written_va = arg(regs, 3);
+    if (!o || !o->dsb) return kDdErrInvalid;
+    if (written_va && gptr(written_va, 4u)) wr32(written_va, 18u);
+    if (wfx_va) {
+        if (alloc_sz < 16u || !gptr(wfx_va, 16u)) return kDdErrInvalid;
+        const DSoundBuffer& b = *o->dsb;
+        const uint16_t align = static_cast<uint16_t>(b.channels * (b.bits / 8u));
+        wr16(wfx_va + 0u, 1u); // WAVE_FORMAT_PCM
+        wr16(wfx_va + 2u, b.channels);
+        wr32(wfx_va + 4u, b.rate);
+        wr32(wfx_va + 8u, b.rate * align);
+        wr16(wfx_va + 12u, align);
+        wr16(wfx_va + 14u, b.bits);
+        if (alloc_sz >= 18u && gptr(wfx_va, 18u)) wr16(wfx_va + 16u, 0u);
+    }
+    return kDdOk;
+}
+
+uint32_t Win::dx_dsb_set_format(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* o = get_handle(com_object_handle(arg(regs, 0)), HandleKind::kDSBuffer);
+    const uint32_t wfx_va = arg(regs, 1);
+    if (!o || !o->dsb || !wfx_va || !gptr(wfx_va, 16u)) return kDdErrInvalid;
+    const uint16_t ch   = rd16(wfx_va + 2u);
+    const uint32_t rate = rd32(wfx_va + 4u);
+    const uint16_t bits = rd16(wfx_va + 14u);
+    if (ch == 1u || ch == 2u) o->dsb->channels = ch;
+    if (rate >= 4000u && rate <= 96000u) o->dsb->rate = rate;
+    if (bits == 8u || bits == 16u) o->dsb->bits = bits;
+    return kDdOk;
+}
+
+uint32_t Win::dx_d3d7_release(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t h = com_object_handle(arg(regs, 0));
+    if (HandleObj* o = get_handle(h, HandleKind::kD3D7)) {
+        if (o->aux0 > 1u) return --o->aux0;
+        if (o->aux2) (void)heap_free(o->aux2);
+        close_handle(h);
+    }
+    return 0u;
+}
+
+uint32_t Win::dx_d3d7_enum_devices(Machine&, abi::x86::VmRegs&) {
+    // No hardware D3D7 rasterizer enumerated -> games cleanly select their built-in software renderer
+    return kDdOk;
+}
+
+uint32_t Win::dx_d3d7_enum_zbuffer(Machine&, abi::x86::VmRegs&) {
     return kDdOk;
 }
 

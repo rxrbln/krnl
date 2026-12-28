@@ -140,7 +140,7 @@ public:
         kNone = 0, kFile, kMapping, kEvent, kMutex, kSemaphore, kFind, kRegKey,
         kWindow, kDc, kBitmap, kFont, kBrush, kPen, kResource, kRegion, kPalette, kThread,
         kSocket,
-        kDDraw, kDSurface, kDPalette, kDClipper, kDSound, kDSBuffer, kDInput, kDIDevice,
+        kDDraw, kDSurface, kDPalette, kDClipper, kD3D7, kDSound, kDSBuffer, kDInput, kDIDevice,
     };
     struct FindEntry {
         std::string name;
@@ -325,6 +325,7 @@ private:
         bool preserve_eax = false;
         uint32_t fn_va = 0;
         uint32_t arg0 = 0, arg1 = 0, arg2 = 0, arg3 = 0;
+        bool is_mm_timer = false;
     };
     struct GuestThread {
         uint32_t tid = 1001u;
@@ -395,6 +396,15 @@ private:
         uint32_t next_fire_ms = 0;
         uint32_t timer_proc = 0;
     };
+    struct MmTimer {
+        uint32_t id = 0;
+        uint32_t interval_ms = 16;
+        uint32_t next_fire_ms = 0;
+        uint32_t callback_va = 0;
+        uint32_t user_data = 0;
+        uint32_t flags = 0;
+    };
+    bool pump_mm_timers(abi::x86::VmRegs& regs);
 
     uint32_t handle_ctrl_msg(DialogState& d, DlgCtrl& c, uint32_t msg, uint32_t wp, uint32_t lp);
     uint64_t _last_dlg_render_ns = 0;
@@ -628,6 +638,10 @@ private:
     uint32_t dx_dd_set_display_mode(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dd_wait_vblank(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dd2_get_avail_vid_mem(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dd_get_device_identifier(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_d3d7_release(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_d3d7_enum_devices(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_d3d7_enum_zbuffer(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dds_addref(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dds_release(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dds_blt(Machine&, abi::x86::VmRegs&);
@@ -663,6 +677,8 @@ private:
     uint32_t dx_dsb_release(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dsb_get_caps(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dsb_get_pos(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dsb_get_format(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dsb_set_format(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dsb_get_status(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dsb_lock(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dsb_play(Machine&, abi::x86::VmRegs&);
@@ -738,6 +754,19 @@ private:
     uint32_t k32_get_system_dir_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_move_file_ex_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_remove_dir_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_create_semaphore_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_release_semaphore(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_env_var_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_global_handle(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_logical_drives(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_file_time(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_ft_to_dos_datetime(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_key_name_text_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_map_virtual_key_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_message_box_ex_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_char_lower_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_char_upper_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_load_image_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_create_process_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_exit_code_process(Machine&, abi::x86::VmRegs&);
     uint32_t k32_lstrcmp_a(Machine&, abi::x86::VmRegs&);
@@ -780,6 +809,8 @@ private:
     uint32_t gdi_line_to(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_set_map_mode(Machine&, abi::x86::VmRegs&);
     uint32_t mm_time_get_dev_caps(Machine&, abi::x86::VmRegs&);
+    uint32_t mm_time_set_event(Machine&, abi::x86::VmRegs&);
+    uint32_t mm_time_kill_event(Machine&, abi::x86::VmRegs&);
     uint32_t mm_joy_get_dev_caps_a(Machine&, abi::x86::VmRegs&);
     uint32_t ws_open_printer_a(Machine&, abi::x86::VmRegs&);
     uint32_t ws_enum_printers_a(Machine&, abi::x86::VmRegs&);
@@ -936,6 +967,9 @@ private:
     std::vector<WinMsg> _msg_queue;
     std::vector<WinTimer> _timers;
     uint32_t _next_timer_id = 1;
+    std::vector<MmTimer> _mm_timers;
+    uint32_t _next_mm_timer_id = 1;
+    bool _in_mm_timer = false;
     uint32_t _last_key_vk = 0;
     uint32_t _last_key_ch = 0;
     uint32_t _kbd_hook_va = 0;
@@ -952,7 +986,7 @@ private:
     uint32_t _quit_code = 0;
 
     // DirectDraw, DirectSound & DirectInput COM vtable VAs
-    uint32_t _vt_ddraw = 0, _vt_ddraw2 = 0, _vt_ddraw7 = 0, _vt_ddsurface = 0, _vt_ddpalette = 0, _vt_ddclipper = 0;
+    uint32_t _vt_ddraw = 0, _vt_ddraw2 = 0, _vt_ddraw7 = 0, _vt_ddsurface = 0, _vt_ddpalette = 0, _vt_ddclipper = 0, _vt_d3d7 = 0;
     uint32_t _vt_dsound = 0, _vt_dsbuffer = 0;
     uint32_t _vt_dinput = 0, _vt_didevice = 0;
     uint32_t _dd_enum_va = 0;

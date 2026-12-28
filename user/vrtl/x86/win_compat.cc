@@ -8,6 +8,7 @@
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
+#include "libc/sys/stat.h"
 #include "libc/time.h"
 #include "libc/unistd.h"
 
@@ -384,6 +385,15 @@ void Win::register_compat() {
     k("LoadModule",                2, &Win::k32_ret_zero);
     k("RaiseException",            4, &Win::k32_ret_zero);
     k("RtlUnwind",                 4, &Win::k32_ret_zero);
+    k("CreateSemaphoreA",          4, &Win::k32_create_semaphore_a);
+    k("ReleaseSemaphore",          3, &Win::k32_release_semaphore);
+    k("MoveFileA",                 2, &Win::k32_move_file_ex_a);
+    k("GetEnvironmentVariableA",   3, &Win::k32_get_env_var_a);
+    k("GlobalHandle",              1, &Win::k32_global_handle);
+    k("DebugBreak",                0, &Win::k32_ret_zero);
+    k("GetLogicalDrives",          0, &Win::k32_get_logical_drives);
+    k("GetFileTime",               4, &Win::k32_get_file_time);
+    k("FileTimeToDosDateTime",     3, &Win::k32_ft_to_dos_datetime);
 
     // --- Missing advapi32.dll APIs ---
     auto a = [&](const char* name, uint8_t n, ApiFn fn) { register_api("advapi32.dll", name, 0, n, fn); };
@@ -454,7 +464,7 @@ void Win::register_compat() {
     u("TranslateAcceleratorA",    3, &Win::k32_ret_zero);
     u("wvsprintfA",               3, &Win::u32_wvsprintf_a);
     u("WaitMessage",              0, &Win::u32_wait_message);
-    u("LoadImageA",               6, &Win::k32_ret_one);
+    u("LoadImageA",               6, &Win::u32_load_image_a);
     u("MessageBeep",              1, &Win::k32_ret_one);
     u("ExitWindowsEx",            2, &Win::k32_ret_one);
     u("DrawEdge",                 4, &Win::k32_ret_one);
@@ -483,6 +493,12 @@ void Win::register_compat() {
     u("IsZoomed",                 1, &Win::k32_ret_zero);
     u("MoveWindow",               6, &Win::u32_move_window);
     u("ChangeDisplaySettingsA",   2, &Win::u32_change_display_settings_a);
+    u("ReplyMessage",             1, &Win::k32_ret_one);
+    u("GetKeyNameTextA",          3, &Win::u32_get_key_name_text_a);
+    u("MapVirtualKeyA",           2, &Win::u32_map_virtual_key_a);
+    u("MessageBoxExA",            5, &Win::u32_message_box_ex_a);
+    u("CharLowerA",               1, &Win::u32_char_lower_a);
+    u("CharUpperA",               1, &Win::u32_char_upper_a);
 
     // --- Missing gdi32.dll APIs ---
     auto g = [&](const char* name, uint8_t n, ApiFn fn) { register_api("gdi32.dll", name, 0, n, fn); };
@@ -549,8 +565,8 @@ void Win::register_compat() {
 
     // --- Missing winmm.dll / shell32.dll / comdlg32.dll APIs ---
     auto mm = [&](const char* name, uint8_t n, ApiFn fn) { register_api("winmm.dll", name, 0, n, fn); };
-    mm("timeSetEvent",           5, &Win::k32_ret_one);
-    mm("timeKillEvent",          1, &Win::k32_ret_zero);
+    mm("timeSetEvent",           5, &Win::mm_time_set_event);
+    mm("timeKillEvent",          1, &Win::mm_time_kill_event);
     mm("timeGetDevCaps",         2, &Win::mm_time_get_dev_caps);
     mm("joyGetNumDevs",          0, &Win::k32_ret_zero);
     mm("joyGetDevCapsA",         3, &Win::mm_joy_get_dev_caps_a);
@@ -1231,10 +1247,14 @@ uint32_t Win::k32_wait_multiple(Machine& machine, abi::x86::VmRegs& regs) {
             if (!h) return true;
             if (h->kind == HandleKind::kThread) return !(h->aux0 < _threads.size() && !_threads[h->aux0].exited);
             if (h->kind == HandleKind::kEvent) return h->flag1;
+            if (h->kind == HandleKind::kSemaphore) return h->aux0 > 0u;
             return true;
         };
         auto consume = [&](uint32_t hv) {
-            if (HandleObj* h = get_handle(hv); h && h->kind == HandleKind::kEvent && !h->flag0) h->flag1 = false;
+            if (HandleObj* h = get_handle(hv)) {
+                if (h->kind == HandleKind::kEvent && !h->flag0) h->flag1 = false;
+                else if (h->kind == HandleKind::kSemaphore && h->aux0 > 0u) --h->aux0;
+            }
         };
         if (wait_all) {
             bool all_ok = true;
@@ -3431,6 +3451,439 @@ uint32_t Win::gdi_create_di_bitmap(Machine&, abi::x86::VmRegs& regs) {
             dib->palette[i] = (static_cast<uint32_t>(rd8(pal_bmi + pal_off + i * 4u + 2u)) << 16) |
                               (static_cast<uint32_t>(rd8(pal_bmi + pal_off + i * 4u + 1u)) << 8) |
                               rd8(pal_bmi + pal_off + i * 4u + 0u);
+        } else {
+            dib->palette[i] = _gdi_palette[i];
+        }
+    }
+
+    HandleObj obj;
+    obj.kind = HandleKind::kBitmap;
+    obj.aux0 = bits;
+    obj.aux1 = static_cast<uint32_t>(w);
+    obj.aux2 = h;
+    obj.dib = std::move(dib);
+    const uint32_t bh = alloc_handle(std::move(obj));
+    if (!bh) {
+        (void)vm_free(bits);
+        return 0u;
+    }
+    return bh;
+}
+
+uint32_t Win::k32_create_semaphore_a(Machine&, abi::x86::VmRegs& regs) {
+    const int32_t init_cnt = static_cast<int32_t>(arg(regs, 1));
+    const int32_t max_cnt  = static_cast<int32_t>(arg(regs, 2));
+    if (max_cnt <= 0 || init_cnt < 0 || init_cnt > max_cnt) {
+        set_last_error(87u /* ERROR_INVALID_PARAMETER */);
+        return 0u;
+    }
+    const uint32_t name_va = arg(regs, 3);
+    const std::string name = name_va ? to_lower(read_cstr(name_va)) : "";
+    if (!name.empty()) {
+        for (size_t i = 1; i < _handles.size(); ++i) {
+            if (_handles[i].kind == HandleKind::kSemaphore && _handles[i].str0 == name) {
+                set_last_error(183u /* ERROR_ALREADY_EXISTS */);
+                return static_cast<uint32_t>((i << 2) + 0x100u);
+            }
+        }
+    }
+    HandleObj o;
+    o.kind = HandleKind::kSemaphore;
+    o.aux0 = static_cast<uint32_t>(init_cnt);
+    o.aux1 = static_cast<uint32_t>(max_cnt);
+    o.str0 = name;
+    set_last_error(0u);
+    return alloc_handle(std::move(o));
+}
+
+uint32_t Win::k32_release_semaphore(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* o = get_handle(arg(regs, 0), HandleKind::kSemaphore);
+    const int32_t rel = static_cast<int32_t>(arg(regs, 1));
+    const uint32_t prev_va = arg(regs, 2);
+    if (!o || rel <= 0) {
+        set_last_error(87u);
+        return 0u;
+    }
+    const uint32_t prev = o->aux0;
+    const uint64_t next = static_cast<uint64_t>(prev) + static_cast<uint64_t>(rel);
+    if (next > o->aux1) {
+        set_last_error(298u /* ERROR_TOO_MANY_POSTS */);
+        return 0u;
+    }
+    if (prev_va && gptr(prev_va, 4u)) wr32(prev_va, prev);
+    o->aux0 = static_cast<uint32_t>(next);
+    set_last_error(0u);
+    return 1u;
+}
+
+uint32_t Win::k32_get_env_var_a(Machine&, abi::x86::VmRegs& regs) {
+    const std::string key = to_lower(read_cstr(arg(regs, 0), 256u));
+    const uint32_t dst = arg(regs, 1);
+    const uint32_t cap = arg(regs, 2);
+    if (key.empty() || !_env_va) {
+        set_last_error(203u /* ERROR_ENVVAR_NOT_FOUND */);
+        return 0u;
+    }
+    uint32_t p = _env_va;
+    for (uint32_t guard = 0; guard < 128u; ++guard) {
+        if (!gptr(p, 1u) || rd8(p) == 0u) break;
+        const std::string entry = read_cstr(p, 1024u);
+        p += static_cast<uint32_t>(entry.size() + 1u);
+        const size_t eq = entry.find('=');
+        if (eq == std::string::npos) continue;
+        if (to_lower(entry.substr(0, eq)) == key) {
+            const std::string val = entry.substr(eq + 1u);
+            set_last_error(0u);
+            if (cap <= val.size()) return static_cast<uint32_t>(val.size() + 1u);
+            if (dst) return write_cstr(dst, cap, val);
+            return static_cast<uint32_t>(val.size());
+        }
+    }
+    set_last_error(203u /* ERROR_ENVVAR_NOT_FOUND */);
+    return 0u;
+}
+
+uint32_t Win::k32_global_handle(Machine&, abi::x86::VmRegs& regs) {
+    return arg(regs, 0);
+}
+
+uint32_t Win::k32_get_logical_drives(Machine&, abi::x86::VmRegs&) {
+    uint32_t mask = 0u;
+    for (int i = 0; i < 26; ++i) {
+        if (_drives[i].dir_fd >= 0) mask |= (1u << i);
+    }
+    return mask ? mask : (1u << 2); // At least C:
+}
+
+uint32_t Win::k32_get_file_time(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* o = get_handle(arg(regs, 0), HandleKind::kFile);
+    if (!o || o->fd < 0) {
+        set_last_error(6u /* ERROR_INVALID_HANDLE */);
+        return 0u;
+    }
+    struct stat st{};
+    if (::fstat(o->fd, &st) != 0) {
+        set_last_error(5u);
+        return 0u;
+    }
+    auto write_ft = [&](uint32_t va, time_t sec) {
+        if (!va || !gptr(va, 8u)) return;
+        const uint64_t s = sec > 0 ? static_cast<uint64_t>(sec) : 946684800ull; // 2000-01-01 fallback
+        const uint64_t ft = (s + 11644473600ull) * 10'000'000ull;
+        wr32(va + 0u, static_cast<uint32_t>(ft & 0xFFFFFFFFu));
+        wr32(va + 4u, static_cast<uint32_t>(ft >> 32));
+    };
+    write_ft(arg(regs, 1), st.st_ctime);
+    write_ft(arg(regs, 2), st.st_atime);
+    write_ft(arg(regs, 3), st.st_mtime);
+    set_last_error(0u);
+    return 1u;
+}
+
+uint32_t Win::k32_ft_to_dos_datetime(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t in = arg(regs, 0);
+    const uint32_t pdate = arg(regs, 1);
+    const uint32_t ptime = arg(regs, 2);
+    if (!in || !gptr(in, 8u)) return 0u;
+    const uint64_t ft = static_cast<uint64_t>(rd32(in)) | (static_cast<uint64_t>(rd32(in + 4u)) << 32);
+    const uint64_t total_sec = ft / 10'000'000ull;
+    const uint64_t days_1601 = total_sec / 86400ull;
+    const uint32_t rem_sec = static_cast<uint32_t>(total_sec % 86400ull);
+
+    int64_t z = static_cast<int64_t>(days_1601) - 134774 + 719468;
+    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    const uint32_t doe = static_cast<uint32_t>(z - era * 146097);
+    const uint32_t yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+    int64_t y = static_cast<int64_t>(yoe) + era * 400;
+    const uint32_t doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+    const uint32_t mp = (5u * doy + 2u) / 153u;
+    const uint32_t d = doy - (153u * mp + 2u) / 5u + 1u;
+    const uint32_t m = mp < 10u ? mp + 3u : mp - 9u;
+    y += (m <= 2u);
+
+    if (y < 1980) y = 1980;
+    if (y > 2107) y = 2107;
+    const uint16_t fat_date = static_cast<uint16_t>(((y - 1980) << 9) | (m << 5) | d);
+    const uint32_t hr = rem_sec / 3600u;
+    const uint32_t mn = (rem_sec % 3600u) / 60u;
+    const uint32_t sc = rem_sec % 60u;
+    const uint16_t fat_time = static_cast<uint16_t>((hr << 11) | (mn << 5) | (sc >> 1));
+    if (pdate && gptr(pdate, 2u)) wr16(pdate, fat_date);
+    if (ptime && gptr(ptime, 2u)) wr16(ptime, fat_time);
+    return 1u;
+}
+
+uint32_t Win::u32_get_key_name_text_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t lparam = arg(regs, 0);
+    const uint32_t dst = arg(regs, 1);
+    const uint32_t cap = arg(regs, 2);
+    if (!dst || !cap) return 0u;
+    const uint32_t sc = (lparam >> 16) & 0x1FFu;
+    const char* name = nullptr;
+    switch (sc) {
+    case 0x01: name = "Esc"; break;
+    case 0x02: name = "1"; break; case 0x03: name = "2"; break; case 0x04: name = "3"; break;
+    case 0x05: name = "4"; break; case 0x06: name = "5"; break; case 0x07: name = "6"; break;
+    case 0x08: name = "7"; break; case 0x09: name = "8"; break; case 0x0A: name = "9"; break;
+    case 0x0B: name = "0"; break; case 0x0C: name = "-"; break; case 0x0D: name = "="; break;
+    case 0x0E: name = "Backspace"; break; case 0x0F: name = "Tab"; break;
+    case 0x10: name = "Q"; break; case 0x11: name = "W"; break; case 0x12: name = "E"; break;
+    case 0x13: name = "R"; break; case 0x14: name = "T"; break; case 0x15: name = "Y"; break;
+    case 0x16: name = "U"; break; case 0x17: name = "I"; break; case 0x18: name = "O"; break;
+    case 0x19: name = "P"; break; case 0x1A: name = "["; break; case 0x1B: name = "]"; break;
+    case 0x1C: name = "Enter"; break; case 0x1D: name = "Ctrl"; break;
+    case 0x1E: name = "A"; break; case 0x1F: name = "S"; break; case 0x20: name = "D"; break;
+    case 0x21: name = "F"; break; case 0x22: name = "G"; break; case 0x23: name = "H"; break;
+    case 0x24: name = "J"; break; case 0x25: name = "K"; break; case 0x26: name = "L"; break;
+    case 0x27: name = ";"; break; case 0x28: name = "'"; break; case 0x29: name = "`"; break;
+    case 0x2A: name = "Shift"; break; case 0x2B: name = "\\"; break;
+    case 0x2C: name = "Z"; break; case 0x2D: name = "X"; break; case 0x2E: name = "C"; break;
+    case 0x2F: name = "V"; break; case 0x30: name = "B"; break; case 0x31: name = "N"; break;
+    case 0x32: name = "M"; break; case 0x33: name = ","; break; case 0x34: name = "."; break;
+    case 0x35: name = "/"; break; case 0x36: name = "Right Shift"; break;
+    case 0x37: name = "Num *"; break; case 0x38: name = "Alt"; break;
+    case 0x39: name = "Space"; break; case 0x3A: name = "Caps Lock"; break;
+    case 0x3B: name = "F1"; break; case 0x3C: name = "F2"; break; case 0x3D: name = "F3"; break;
+    case 0x3E: name = "F4"; break; case 0x3F: name = "F5"; break; case 0x40: name = "F6"; break;
+    case 0x41: name = "F7"; break; case 0x42: name = "F8"; break; case 0x43: name = "F9"; break;
+    case 0x44: name = "F10"; break; case 0x57: name = "F11"; break; case 0x58: name = "F12"; break;
+    case 0x11C: name = "Num Enter"; break; case 0x11D: name = "Right Ctrl"; break;
+    case 0x138: name = "Right Alt"; break;
+    case 0x147: name = "Home"; break; case 0x148: name = "Up"; break; case 0x149: name = "Page Up"; break;
+    case 0x14B: name = "Left"; break; case 0x14D: name = "Right"; break;
+    case 0x14F: name = "End"; break; case 0x150: name = "Down"; break; case 0x151: name = "Page Down"; break;
+    case 0x152: name = "Insert"; break; case 0x153: name = "Delete"; break;
+    default: break;
+    }
+    char buf[16];
+    if (!name) {
+        snprintf(buf, sizeof(buf), "Key %02X", sc & 0xFFu);
+        name = buf;
+    }
+    return write_cstr(dst, cap, name);
+}
+
+uint32_t Win::u32_map_virtual_key_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t code = arg(regs, 0);
+    const uint32_t type = arg(regs, 1);
+    static constexpr struct { uint8_t vk, sc, ch; } kMap[] = {
+        {0x1B, 0x01, 0}, {'1', 0x02, '1'}, {'2', 0x03, '2'}, {'3', 0x04, '3'}, {'4', 0x05, '4'},
+        {'5', 0x06, '5'}, {'6', 0x07, '6'}, {'7', 0x08, '7'}, {'8', 0x09, '8'}, {'9', 0x0A, '9'},
+        {'0', 0x0B, '0'}, {0xBD, 0x0C, '-'}, {0xBB, 0x0D, '='}, {0x08, 0x0E, '\b'}, {0x09, 0x0F, '\t'},
+        {'Q', 0x10, 'Q'}, {'W', 0x11, 'W'}, {'E', 0x12, 'E'}, {'R', 0x13, 'R'}, {'T', 0x14, 'T'},
+        {'Y', 0x15, 'Y'}, {'U', 0x16, 'U'}, {'I', 0x17, 'I'}, {'O', 0x18, 'O'}, {'P', 0x19, 'P'},
+        {0xDB, 0x1A, '['}, {0xDD, 0x1B, ']'}, {0x0D, 0x1C, '\r'}, {0x11, 0x1D, 0},
+        {'A', 0x1E, 'A'}, {'S', 0x1F, 'S'}, {'D', 0x20, 'D'}, {'F', 0x21, 'F'}, {'G', 0x22, 'G'},
+        {'H', 0x23, 'H'}, {'J', 0x24, 'J'}, {'K', 0x25, 'K'}, {'L', 0x26, 'L'},
+        {0xBA, 0x27, ';'}, {0xDE, 0x28, '\''}, {0xC0, 0x29, '`'}, {0x10, 0x2A, 0}, {0xDC, 0x2B, '\\'},
+        {'Z', 0x2C, 'Z'}, {'X', 0x2D, 'X'}, {'C', 0x2E, 'C'}, {'V', 0x2F, 'V'}, {'B', 0x30, 'B'},
+        {'N', 0x31, 'N'}, {'M', 0x32, 'M'}, {0xBC, 0x33, ','}, {0xBE, 0x34, '.'}, {0xBF, 0x35, '/'},
+        {0x12, 0x38, 0}, {0x20, 0x39, ' '}, {0x14, 0x3A, 0},
+        {0x70, 0x3B, 0}, {0x71, 0x3C, 0}, {0x72, 0x3D, 0}, {0x73, 0x3E, 0}, {0x74, 0x3F, 0},
+        {0x75, 0x40, 0}, {0x76, 0x41, 0}, {0x77, 0x42, 0}, {0x78, 0x43, 0}, {0x79, 0x44, 0},
+        {0x7A, 0x57, 0}, {0x7B, 0x58, 0},
+        {0x24, 0x47, 0}, {0x26, 0x48, 0}, {0x21, 0x49, 0}, {0x25, 0x4B, 0}, {0x27, 0x4D, 0},
+        {0x23, 0x4F, 0}, {0x28, 0x50, 0}, {0x22, 0x51, 0}, {0x2D, 0x52, 0}, {0x2E, 0x53, 0},
+    };
+    if (type == 0u /* MAPVK_VK_TO_VSC */) {
+        for (const auto& m : kMap) if (m.vk == code) return m.sc;
+    } else if (type == 1u || type == 3u /* MAPVK_VSC_TO_VK[_EX] */) {
+        const uint8_t sc = static_cast<uint8_t>(code & 0x7Fu);
+        for (const auto& m : kMap) if (m.sc == sc) return m.vk;
+    } else if (type == 2u /* MAPVK_VK_TO_CHAR */) {
+        for (const auto& m : kMap) if (m.vk == code) return m.ch;
+    }
+    return 0u;
+}
+
+uint32_t Win::u32_message_box_ex_a(Machine& machine, abi::x86::VmRegs& regs) {
+    const size_t before = _dlg_stack.size();
+    const uint32_t r = u32_message_box_a(machine, regs);
+    // MessageBoxExA has 5 stdcall args (vs 4 for MessageBoxA), so pop the extra arg on modal return
+    if (_dlg_stack.size() > before) _dlg_stack.back().saved_rsp += 4u;
+    return r;
+}
+
+uint32_t Win::u32_char_lower_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t va = arg(regs, 0);
+    if ((va & 0xFFFF0000u) == 0u) {
+        const uint8_t c = static_cast<uint8_t>(va & 0xFFu);
+        return (c >= 'A' && c <= 'Z') ? static_cast<uint32_t>(c + 32u) : static_cast<uint32_t>(c);
+    }
+    for (uint32_t i = 0; i < 65536u; ++i) {
+        if (!gptr(va + i, 1u)) break;
+        const uint8_t c = rd8(va + i);
+        if (!c) break;
+        if (c >= 'A' && c <= 'Z') wr8(va + i, static_cast<uint8_t>(c + 32u));
+    }
+    return va;
+}
+
+uint32_t Win::u32_char_upper_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t va = arg(regs, 0);
+    if ((va & 0xFFFF0000u) == 0u) {
+        const uint8_t c = static_cast<uint8_t>(va & 0xFFu);
+        return (c >= 'a' && c <= 'z') ? static_cast<uint32_t>(c - 32u) : static_cast<uint32_t>(c);
+    }
+    for (uint32_t i = 0; i < 65536u; ++i) {
+        if (!gptr(va + i, 1u)) break;
+        const uint8_t c = rd8(va + i);
+        if (!c) break;
+        if (c >= 'a' && c <= 'z') wr8(va + i, static_cast<uint8_t>(c - 32u));
+    }
+    return va;
+}
+
+uint32_t Win::mm_time_set_event(Machine&, abi::x86::VmRegs& regs) {
+    uint32_t delay = arg(regs, 0);
+    const uint32_t cb = arg(regs, 2);
+    const uint32_t user = arg(regs, 3);
+    const uint32_t flags = arg(regs, 4);
+    if (!cb || _mm_timers.size() >= 32u) return 0u;
+    if (delay == 0u) delay = 1u;
+    const uint32_t id = _next_mm_timer_id++;
+    if (_next_mm_timer_id == 0u) _next_mm_timer_id = 1u;
+    _mm_timers.push_back({id, delay, tick_ms() + delay, cb, user, flags});
+    return id;
+}
+
+uint32_t Win::mm_time_kill_event(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t id = arg(regs, 0);
+    for (size_t i = 0; i < _mm_timers.size(); ++i) {
+        if (_mm_timers[i].id == id) {
+            _mm_timers.erase(_mm_timers.begin() + static_cast<ptrdiff_t>(i));
+            return 0u; // TIMERR_NOERROR
+        }
+    }
+    return 1u;
+}
+
+bool Win::pump_mm_timers(abi::x86::VmRegs& regs) {
+    if (_mm_timers.empty() || _in_mm_timer) return false;
+    const uint32_t now = tick_ms();
+    for (size_t i = 0; i < _mm_timers.size(); ++i) {
+        MmTimer mt = _mm_timers[i];
+        if (static_cast<int32_t>(now - mt.next_fire_ms) < 0) continue;
+        const bool periodic = (mt.flags & 0x0001u) != 0u;
+        if (periodic) {
+            uint32_t next = mt.next_fire_ms + mt.interval_ms;
+            if (static_cast<int32_t>(now - next) > 250) next = now;
+            _mm_timers[i].next_fire_ms = next;
+        } else {
+            _mm_timers.erase(_mm_timers.begin() + static_cast<ptrdiff_t>(i));
+        }
+        const uint32_t cb_type = mt.flags & 0x0030u;
+        if (cb_type == 0x0010u /* TIME_CALLBACK_EVENT_SET */ || cb_type == 0x0020u /* PULSE */) {
+            if (HandleObj* o = get_handle(mt.callback_va, HandleKind::kEvent)) o->flag1 = true;
+            return true;
+        }
+        if (cb_type == 0u /* TIME_CALLBACK_FUNCTION */ && mt.callback_va) {
+            const uint32_t cb_args[5] = {mt.id, 0u, mt.user_data, 0u, 0u};
+            const size_t before = _cb_frames.size();
+            invoke_callback(regs, mt.callback_va, cb_args, 5u, true);
+            if (_cb_frames.size() > before) {
+                _cb_frames.back().is_mm_timer = true;
+                _in_mm_timer = true;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+uint32_t Win::u32_load_image_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hinst = arg(regs, 0);
+    const uint32_t name_va = arg(regs, 1);
+    const uint32_t type = arg(regs, 2); // 0=IMAGE_BITMAP, 1=IMAGE_ICON, 2=IMAGE_CURSOR
+    const uint32_t fu_load = arg(regs, 5);
+    if (type != 0u) return 1u; // Icon/cursor placeholder handle
+
+    std::vector<uint8_t> raw;
+    uint32_t hdr_off = 0u;
+    uint32_t pix_off = 0u;
+    if (fu_load & 0x0010u /* LR_LOADFROMFILE */) {
+        const std::string path = read_cstr(name_va, 512u);
+        if (path.empty()) return 0u;
+        const int fd = win_open(path, O_RDONLY, 0u, false);
+        if (fd < 0) return 0u;
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || st.st_size < 54 || st.st_size > 16 * 1024 * 1024) {
+            ::close(fd);
+            return 0u;
+        }
+        raw.resize(static_cast<size_t>(st.st_size));
+        size_t got = 0;
+        while (got < raw.size()) {
+            const ssize_t n = ::read(fd, raw.data() + got, raw.size() - got);
+            if (n <= 0) break;
+            got += static_cast<size_t>(n);
+        }
+        ::close(fd);
+        if (got < 54u || raw[0] != 'B' || raw[1] != 'M') return 0u;
+        raw.resize(got);
+        hdr_off = 14u;
+        memcpy(&pix_off, raw.data() + 10u, 4u);
+    } else {
+        uint32_t rsz = 0;
+        const uint32_t name_id = (name_va < 0x10000u) ? name_va : 0u;
+        const std::string name_str = (name_va >= 0x10000u) ? read_cstr(name_va, 256u) : "";
+        const uint32_t rva = find_pe_resource(hinst ? hinst : _main_hmodule, 2u /* RT_BITMAP */, "", name_id, name_str, rsz);
+        if (!rva || rsz < 40u || !gptr(rva, rsz)) return 0u;
+        raw.resize(rsz);
+        memcpy(raw.data(), gptr(rva, rsz), rsz);
+        hdr_off = 0u;
+        uint32_t bih_sz = 0, clr_used = 0;
+        uint16_t bpp_r = 0;
+        memcpy(&bih_sz, raw.data() + 0u, 4u);
+        memcpy(&bpp_r, raw.data() + 14u, 2u);
+        memcpy(&clr_used, raw.data() + 32u, 4u);
+        const uint32_t n_pal = (bpp_r <= 8u) ? (clr_used ? clr_used : (1u << bpp_r)) : clr_used;
+        pix_off = bih_sz + n_pal * 4u;
+    }
+
+    if (hdr_off + 40u > raw.size()) return 0u;
+    uint32_t bih_sz = 0, compression = 0, clr_used = 0;
+    int32_t w = 0, raw_h = 0;
+    uint16_t bpp = 0;
+    memcpy(&bih_sz, raw.data() + hdr_off + 0u, 4u);
+    memcpy(&w, raw.data() + hdr_off + 4u, 4u);
+    memcpy(&raw_h, raw.data() + hdr_off + 8u, 4u);
+    memcpy(&bpp, raw.data() + hdr_off + 14u, 2u);
+    memcpy(&compression, raw.data() + hdr_off + 16u, 4u);
+    memcpy(&clr_used, raw.data() + hdr_off + 32u, 4u);
+    const bool top_down = raw_h < 0;
+    const int64_t h64 = top_down ? -static_cast<int64_t>(raw_h) : static_cast<int64_t>(raw_h);
+    if (w <= 0 || w > 4096 || h64 <= 0 || h64 > 4096 || compression != 0u) return 0u;
+    if (bpp != 8u && bpp != 16u && bpp != 24u && bpp != 32u) return 0u;
+    const uint32_t h = static_cast<uint32_t>(h64);
+    const uint32_t pitch = ((static_cast<uint32_t>(w) * bpp + 31u) / 32u) * 4u;
+    const uint64_t total = static_cast<uint64_t>(pitch) * h;
+    if (total == 0 || total > _arena_size || total > 0xFFFFF000ull) return 0u;
+    if (pix_off >= raw.size()) return 0u;
+
+    const uint32_t bits = vm_alloc(0, static_cast<uint32_t>(total), 4096u);
+    if (!bits) return 0u;
+    uint8_t* dst = gptr(bits, static_cast<uint32_t>(total));
+    if (!dst) { (void)vm_free(bits); return 0u; }
+    const size_t avail = raw.size() - pix_off;
+    const size_t copy_n = avail < static_cast<size_t>(total) ? avail : static_cast<size_t>(total);
+    memcpy(dst, raw.data() + pix_off, copy_n);
+
+    auto dib = std::make_unique<GdiBitmap>();
+    dib->bits_va = bits;
+    dib->width = static_cast<uint32_t>(w);
+    dib->height = h;
+    dib->bpp = bpp;
+    dib->pitch = pitch;
+    dib->top_down = top_down;
+    const uint32_t pal_off = hdr_off + (bih_sz >= 40u && bih_sz <= 124u ? bih_sz : 40u);
+    const uint32_t n_colors = (clr_used > 0 && clr_used <= 256u) ? clr_used : 256u;
+    for (uint32_t i = 0; i < 256u; ++i) {
+        if (bpp == 8u && i < n_colors && pal_off + i * 4u + 4u <= raw.size()) {
+            const uint8_t b = raw[pal_off + i * 4u + 0u];
+            const uint8_t g = raw[pal_off + i * 4u + 1u];
+            const uint8_t r = raw[pal_off + i * 4u + 2u];
+            dib->palette[i] = (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | b;
         } else {
             dib->palette[i] = _gdi_palette[i];
         }

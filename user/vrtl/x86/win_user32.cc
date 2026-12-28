@@ -755,6 +755,23 @@ uint32_t Win::u32_get_message_a(Machine& machine, abi::x86::VmRegs& regs) {
         mix_dsound_audio();
         if (_dd_present_dirty) present_ddraw_primary();
         idx = find_match();
+        if (idx == _msg_queue.size() && !_quit_posted && !_mm_timers.empty() && !_in_mm_timer && _cur_thread == 0u) {
+            const uint32_t now = tick_ms();
+            for (const MmTimer& mt : _mm_timers) {
+                if (static_cast<int32_t>(now - mt.next_fire_ms) >= 0) {
+                    if (msg_va) {
+                        wr32(msg_va + 0u, _main_hwnd);
+                        wr32(msg_va + 4u, 0u /* WM_NULL */);
+                        wr32(msg_va + 8u, 0u);
+                        wr32(msg_va + 12u, 0u);
+                        wr32(msg_va + 16u, now);
+                        wr32(msg_va + 20u, static_cast<uint32_t>(_cursor_x));
+                        wr32(msg_va + 24u, static_cast<uint32_t>(_cursor_y));
+                    }
+                    return 1u;
+                }
+            }
+        }
         if (idx == _msg_queue.size() && !_quit_posted && _threads.size() > 1u) {
             regs.rax = 1u;
             if (yield_thread(machine, regs, false)) {
