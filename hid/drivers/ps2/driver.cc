@@ -95,6 +95,10 @@ struct Ps2Dev {
         uint8_t axis = 0, tap = 0, frames = 0;
         int tap_x = 0, tap_y = 0;
     } pad;
+    struct {
+        uint8_t index = 0, contacts = 0;
+        int x[5]{}, y[5]{};
+    } elan;
     // The stick and pad can interleave bytes even in relative mode.
     uint8_t stick_pkt[3]{}, stick_idx = 0, stick_btns = 0;
     uint8_t injected_idx = 0;
@@ -286,26 +290,13 @@ void count_report(SynTrial& t, uint8_t b) {
     }
 }
 
-// Synaptics new-format absolute packets. Keep fractional movement between
-// reports but restart the baseline whenever the contact count changes.
-void pad_report(Ps2Dev& d, const EventSink& sink) {
+// Restart the movement baseline whenever the number of contacts changes.
+void pad_motion(Ps2Dev& d, const EventSink& sink, int x, int y, uint8_t fingers, uint8_t buttons, unsigned w) {
     auto& pad = d.pad;
-    const auto* b = pad.report;
-    const unsigned w = ((b[0] & 0x30) >> 2) | ((b[0] & 4) >> 1) | ((b[3] & 4) >> 2);
-    if (w == 2 || w == 3) return; // auxiliary and pass-through packets
-    ++d.aux.packets;
-    const int x = ((b[3] & 16) << 8) | ((b[1] & 15) << 8) | b[4];
-    const int y = ((b[3] & 32) << 7) | ((b[1] & 240) << 4) | b[5];
-    const uint8_t fingers = !b[2] ? 0 : w == 0 ? 2 : w == 1 ? 3 : 1;
     auto emit = [&](abi::InputEvType type, uint16_t code, int value) {
         if (sink.push_mouse) sink.push_mouse(sink.ctx, abi::InputEvent{
             static_cast<uint16_t>(type), code, value, 0, 0, 0});
     };
-    // SYN3027 has separate buttons. A clickpad instead reports its switch
-    // as a mismatch of the two L bits. Keep the chosen button through a drag.
-    const bool down = (b[0] ^ b[3]) & 1;
-    const uint8_t buttons = d.aux.mux ? b[0] & 3 :
-                            !down ? 0 : pad.button ? pad.button : fingers == 2 ? 2 : 1;
     for (unsigned i = 0; i < 2; ++i) {
         const unsigned mask = 1u << i;
         if (!((buttons ^ pad.button) & mask)) continue;
@@ -358,7 +349,7 @@ void pad_report(Ps2Dev& d, const EventSink& sink) {
         if (fingers == 1) {
             axis(pad.rx, dx, 5, 0);
             axis(pad.ry, -dy, 5, 1);
-        } else if (!pad.button && !d.aux.mux) {
+        } else if (!pad.button && !d.aux.mux && !d.aux.elan) {
             axis(pad.ry, dy, 100, 2);
         } else if (!pad.button) {
             // Lock to the dominant axis until the finger count changes.
@@ -377,6 +368,90 @@ void pad_report(Ps2Dev& d, const EventSink& sink) {
     pad.y = y;
 }
 
+// Synaptics new-format absolute packets.
+void pad_report(Ps2Dev& d, const EventSink& sink) {
+    auto& pad = d.pad;
+    const auto* b = pad.report;
+    const unsigned w = ((b[0] & 0x30) >> 2) | ((b[0] & 4) >> 1) | ((b[3] & 4) >> 2);
+    if (w == 2 || w == 3) return; // auxiliary and pass-through packets
+    ++d.aux.packets;
+    const int x = ((b[3] & 16) << 8) | ((b[1] & 15) << 8) | b[4];
+    const int y = ((b[3] & 32) << 7) | ((b[1] & 240) << 4) | b[5];
+    const uint8_t fingers = !b[2] ? 0 : w == 0 ? 2 : w == 1 ? 3 : 1;
+    // SYN3027 has separate buttons. A clickpad instead reports its switch
+    // as a mismatch of the two L bits. Keep the chosen button through a drag.
+    const bool down = (b[0] ^ b[3]) & 1;
+    const uint8_t buttons = d.aux.mux ? b[0] & 3 :
+                            !down ? 0 : pad.button ? pad.button : fingers == 2 ? 2 : 1;
+    pad_motion(d, sink, x, y, fingers, buttons, w);
+}
+
+// ELAN v4 interleaves six-byte TrackPoint reports with touchpad contacts.
+// Status releases slots, heads set absolute positions and motion updates up to two slots.
+bool elan_report(Ps2Dev& d, const EventSink& sink) {
+    const auto* b = d.pad.report;
+    if ((b[3] & 15) == 6) {
+        // The first byte carries standard PS/2 signs. The next two
+        // bytes and the fourth byte repeat them with inverted polarity.
+        const bool neg_x = b[0] & 0x10, neg_y = b[0] & 0x20;
+        if ((b[0] & 0xC8) || b[1] != (neg_x ? 0 : 128) || b[2] != (neg_y ? 0 : 128) ||
+            b[3] != (6 | (~b[0] & 0x30))) return false;
+        if ((b[4] >> 7) != neg_x || (b[5] >> 7) != neg_y || b[4] == 128 || b[5] == 128) return true;
+        const uint8_t flags = b[0] | 8;
+        mouse_byte(&d, flags, sink, true, true);
+        mouse_byte(&d, b[4], sink, true, true);
+        mouse_byte(&d, b[5], sink, true, true);
+        return true;
+    }
+    if (d.aux.elan_fw & 0x4000) {
+        if (b[3] & 8) return false;
+    } else if ((b[0] & 8) || (b[3] & 0x1c) != 0x10) return false;
+
+    auto& pad = d.elan;
+    const unsigned id = b[3] >> 5;
+    switch (b[3] & 3) {
+    case 0:
+        pad.contacts &= b[1] & 31;
+        break;
+    case 1:
+        if (!id || id > 5) return false;
+        pad.x[id - 1] = ((b[1] & 15) << 8) | b[2];
+        pad.y[id - 1] = ((b[4] & 15) << 8) | b[5];
+        pad.contacts |= 1u << (id - 1);
+        break;
+    case 2: {
+        const unsigned first = b[0] >> 5;
+        if (!first || first > 5 || id > 5) return false;
+        const int scale = b[0] & 16 ? 5 : 1;
+        auto move = [&](unsigned slot, int8_t dx, int8_t dy) {
+            if (!(pad.contacts & (1u << (slot - 1)))) return;
+            pad.x[slot - 1] += dx * scale;
+            pad.y[slot - 1] += dy * scale;
+        };
+        move(first, b[1], b[2]);
+        if (id) move(id, b[4], b[5]);
+        break;
+    }
+    default: return false;
+    }
+    ++d.aux.packets;
+    int x = 0, y = 0;
+    uint8_t fingers = 0;
+    for (unsigned i = 0; i < 5; ++i) {
+        if (!(pad.contacts & (1u << i))) continue;
+        x += pad.x[i];
+        y += pad.y[i];
+        ++fingers;
+    }
+    if (fingers) {
+        x /= fingers;
+        y /= fingers;
+    }
+    const uint8_t buttons = !(b[0] & 3) ? 0 : d.pad.button ? d.pad.button : fingers == 2 ? 2 : 1;
+    pad_motion(d, sink, x, y, fingers, buttons, 0);
+    return true;
+}
+
 void aux_byte(Ps2Dev* d, uint8_t status, uint8_t b, const EventSink& sink) {
     ++d->aux.bytes;
     if (d->aux.mux && !(status & kMuxError)) {
@@ -390,8 +465,22 @@ void aux_byte(Ps2Dev* d, uint8_t status, uint8_t b, const EventSink& sink) {
     } else if (d->aux.mux || (status & 0xC0u)) {
         ++d->aux.errors;
         d->stick_idx = d->pad.tap = d->pad.fingers = 0;
+        d->elan = {};
         d->aux.trial.index = 0;
         d->mouse_idx = 0;
+        return;
+    }
+    if (d->aux.elan) {
+        auto& index = d->elan.index;
+        d->pad.report[index++] = b;
+        if (index == 6) {
+            if (elan_report(*d, sink)) index = 0;
+            else {
+                ++d->aux.unsynced;
+                for (unsigned i = 1; i < 6; ++i) d->pad.report[i - 1] = d->pad.report[i];
+                index = 5;
+            }
+        }
         return;
     }
     auto& t = d->aux.trial;
@@ -632,6 +721,18 @@ auto syn_port(Ps2Dev& d, const EventSink& sink, int port = -1) {
     return SynCommands{send, receive};
 }
 
+template <class Port>
+bool elan_absolute(Port& io, Ps2AuxStats& aux) {
+    if (!io.send(0xF6) || !io.send(0xF5) || !io.send(0xE6) || !io.send(0xE6) ||
+        !io.send(0xE6) || !io.status(aux.elan_id)) return false;
+    if (aux.elan_id != 0x3c03c8 && aux.elan_id != 0x3c0300) return false;
+    if (!io.query(1, aux.elan_fw) || ((aux.elan_fw >> 16) & 15) < 6) return false;
+    // ELAN v4 register 7 selects six-byte absolute mode.
+    const uint8_t write[] = {0xF8, 0, 0xF8, 7, 0xF8, 0, 0xF8, 1, 0xE6, 0xF4};
+    for (auto b : write) if (!io.send(b)) return false;
+    return true;
+}
+
 bool trial_time(abi::IoRing& ring, uint64_t& now) {
     uint64_t sec;
     uint32_t ns;
@@ -695,6 +796,18 @@ int32_t probe_alps(const EventSink& sink, int tapping) {
         for (int i = 0; i < 3 && (g_io.status() & kPs2StatOutFull); ++i) (void)io.receive(dummy);
     };
     return read_alps(d.aux, io.send, io.receive, drain, tapping) ? 0 : abi::kErrIo;
+}
+
+void start_elan(const EventSink& sink) {
+    auto& d = g_ps2;
+    if (!d.aux.ack || !d.aux.stream_ack || d.aux.elan) return;
+    auto io = syn_port(d, sink);
+    d.mouse_idx = 0;
+    d.aux.elan = elan_absolute(io, d.aux);
+    if (!d.aux.elan) {
+        io.send(0xF6);
+        start_mouse(d.aux, io.send);
+    }
 }
 
 int32_t probe_synaptics(const EventSink& sink) {
@@ -829,6 +942,10 @@ void ps2_configure_controller(Ps2Dev& d, abi::IoRing& ring) {
 void ps2_resume(HidDev* self, abi::IoRing& ring) {
     if (!self->hw_present || g_io.status() == 0xFFu) return;
     auto& d = *reinterpret_cast<Ps2Dev*>(self);
+    d.elan = {};
+    d.aux.elan = false;
+    d.aux.elan_id = d.aux.elan_fw = 0;
+    d.pad = {};
     d.mouse_idx = d.stick_idx = 0;
     d.aux.alps = {};
     d.keyboard.left = d.keyboard.right = 0;

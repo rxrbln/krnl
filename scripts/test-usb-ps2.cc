@@ -235,6 +235,48 @@ void test_trial() {
     assert(io.finish(a) && a.syn.restored && !t.pending);
 }
 
+void test_elan() {
+    hid::Ps2Dev ps{};
+    ps.aux.elan = true;
+    ps.aux.elan_fw = 0x5f3001;
+    struct Events {
+        int dx = 0, dy = 0, wheel = 0;
+        unsigned clicks = 0;
+    } events;
+    hid::EventSink sink{};
+    sink.ctx = &events;
+    sink.push_mouse = [](void* ctx, const abi::InputEvent& ev) {
+        auto& e = *static_cast<Events*>(ctx);
+        if (ev.type == static_cast<unsigned>(abi::InputEvType::kBtn)) {
+            if (ev.value) ++e.clicks;
+        } else if (ev.code == 0) e.dx += ev.value;
+        else if (ev.code == 1) e.dy += ev.value;
+        else if (ev.code == 2) e.wheel += ev.value;
+    };
+    auto packet = [&](const uint8_t (&bytes)[6]) {
+        for (auto b : bytes) hid::aux_byte(&ps, 0x21, b, sink);
+    };
+    packet({0, 1, 0, 0x31, 1, 0});
+    packet({0x20, 10, 5, 0x12, 0, 0});
+    assert(events.dx == 2 && events.dy == -1);
+    packet({0, 4, 0, 0x51, 3, 0});
+    packet({0x30, 0, 40, 0x52, 0, 40});
+    assert(events.wheel == 2 && events.dx == 2 && events.dy == -1);
+    packet({0x30, 0, 216, 0x52, 0, 216});
+    assert(events.wheel == 0 && ps.aux.scroll == 2);
+    packet({0, 0, 0, 0x10, 0, 0});
+    packet({1, 0, 0, 0x10, 0, 0});
+    packet({0, 0, 0, 0x10, 0, 0});
+    packet({0x11, 0, 128, 0x26, 252, 3});
+    packet({0, 128, 128, 0x36, 0, 0});
+    assert(events.dx == -2 && events.dy == -4 && events.clicks == 2);
+    packet({0x20, 128, 0, 0x16, 4, 253});
+    packet({0x30, 0, 0, 0x06, 252, 253});
+    packet({0, 128, 128, 0x36, 4, 3});
+    assert(events.dx == 2 && events.dy == -1);
+    assert(ps.aux.stick == 5 && !ps.aux.unsynced);
+}
+
 void test_mux() {
     hid::Ps2Dev ps{};
     auto& a = ps.aux;
@@ -345,6 +387,7 @@ void test_alps() {
 
 int main() {
     test_alps();
+    test_elan();
     test_mux();
     test_trial();
     test_synaptics();

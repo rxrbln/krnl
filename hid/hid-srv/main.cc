@@ -33,8 +33,10 @@ usr::ShmVaMap g_shm;
 void start_pad(abi::IoRing& ring, const hid::EventSink& sink) {
     usr::Vec<char> devices;
     if (!usr::read_all(ring, "/dev/acpi/devices", devices)) return;
-    constexpr char pad[] = " hid=SYN3027 ", clickpad[] = " hid=SYN3098 ";
+    constexpr char elan[] = " hid=LEN2141 ", pad[] = " hid=SYN3027 ", clickpad[] = " hid=SYN3098 ";
     for (size_t i = 0; i + sizeof(pad) - 1 <= devices.size(); ++i) {
+        if (!__builtin_memcmp(devices.data() + i, elan, sizeof(elan) - 1))
+            return hid::start_elan(sink);
         if (!__builtin_memcmp(devices.data() + i, pad, sizeof(pad) - 1))
             return hid::start_syn3027(ring, sink);
         if (!__builtin_memcmp(devices.data() + i, clickpad, sizeof(clickpad) - 1)) {
@@ -394,6 +396,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         drv->ps2_aux->ack, drv->ps2_aux->packets, drv->ps2_aux->stream_ack,
                         drv->ps2_aux->bytes, drv->ps2_aux->errors, drv->ps2_aux->unsynced, drv->ps2_aux->moves);
                     const auto& aux = *drv->ps2_aux;
+                    if (aux.elan_id)
+                        p = usr::fmt_append(out, p, "\nelan=%u id=%06x fw=%06x stick=%u scroll=%u horizontal=%u left=%u right=%u",
+                                            aux.elan, aux.elan_id, aux.elan_fw, aux.stick, aux.scroll, aux.horizontal, aux.left, aux.right);
                     if (aux.mux)
                         p = usr::fmt_append(out, p, "\nmux=1 stick=%u scroll=%u horizontal=%u left=%u right=%u taps=%u,%u,%u",
                                             aux.stick, aux.scroll, aux.horizontal, aux.left, aux.right,
@@ -446,11 +451,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         idle.activity = true;
                         reply_code = static_cast<int32_t>(msg.len);
                     }
-                } else if (drv && drv->ps2_aux && (cmd("alpsprobe") || cmd("alpstap") || cmd("alpsnotap"))) {
+                } else if (drv && drv->ps2_aux && !drv->ps2_aux->elan && (cmd("alpsprobe") || cmd("alpstap") || cmd("alpsnotap"))) {
                     const int32_t rc = !abi::client_root(msg) ? abi::kErrPerm :
                         hid::probe_alps(sink, cmd("alpsprobe") ? -1 : cmd("alpstap") ? 1 : 0);
                     reply_code = rc < 0 ? rc : static_cast<int32_t>(msg.len);
-                } else if (drv && drv->ps2_aux && (cmd("synprobe") || cmd("syntest") || cmd("synpad") || cmd("synstop"))) {
+                } else if (drv && drv->ps2_aux && !drv->ps2_aux->elan && (cmd("synprobe") || cmd("syntest") || cmd("synpad") || cmd("synstop"))) {
                     if (!abi::client_root(msg)) {
                         reply_code = abi::kErrPerm;
                     } else {
