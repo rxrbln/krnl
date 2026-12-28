@@ -10,6 +10,8 @@
 #include <vector>
 
 #include "fs/reiserfs-srv/reiserfs.h"
+#include "user/common/record_lock.h"
+#include "user/common/volume.h"
 #include "user/ext2bin/mkfs_reiserfs.h"
 #include "user/ext2bin/fsck_reiserfs.h"
 
@@ -255,7 +257,18 @@ void test_large_dir_btree_splits_and_collapse() {
             CHECK(fs.unlink_in(bigdir, name, static_cast<size_t>(nlen)));
             if ((i % 25) == 0) CHECK(fs.verify_tree());
         }
-        CHECK(fs.verify_tree());
+        // Verify coalescing: DIRENTRY items and tree leaves should have merged cleanly!
+        size_t dir_items = 0;
+        CHECK(fs.scan_items(reiserfs::Key{bigdir.dir_id, bigdir.objectid, 0ULL, reiserfs::kTypeDirentry},
+                            reiserfs::Key{bigdir.dir_id, bigdir.objectid, ~0ULL >> 4, reiserfs::kTypeDirentry},
+                            [&](const reiserfs::Key&, uint16_t, uint16_t, const uint8_t*, uint16_t) {
+                                ++dir_items;
+                                return true;
+                            }));
+        CHECK(dir_items == 1u);
+        usr::Vec<uint32_t> final_nodes;
+        CHECK(fs.verify_tree(&final_nodes));
+        CHECK(final_nodes.size() <= 4u);
         CHECK(fs.commit_transaction());
     }
 
@@ -509,6 +522,232 @@ void test_randomized_fuzz() {
                 model.size(), ro.tree_height);
 }
 
+void test_tail_repack_orphans_xattrs_fifo_locks_and_uuid() {
+    RamDisk disk(8u << 20);
+    format_disk(disk, 4096u, reiserfs::kHashR5, reiserfs::kVersion2, 64u);
+
+    // 1. Verify UUID= and LABEL= superblock matching in user/common/volume.h!
+    {
+        const uint8_t* sb = disk.data.data() + reiserfs::kSuperOffset;
+        CHECK(usr::volume::super_matches_64k(sb, "krnl-reiser", true));
+        CHECK(!usr::volume::super_matches_64k(sb, "other-label", true));
+        char uuid_str[37]{};
+        size_t at = 0;
+        for (uint32_t i = 0; i < 16u; ++i) {
+            if (i == 4u || i == 6u || i == 8u || i == 10u) uuid_str[at++] = '-';
+            const uint8_t b = sb[reiserfs::kSbUuid + i];
+            uuid_str[at++] = "0123456789ABCDEF"[b >> 4];
+            uuid_str[at++] = "0123456789ABCDEF"[b & 15u];
+        }
+        CHECK(usr::volume::super_matches_64k(sb, uuid_str, false));
+        uuid_str[0] = (uuid_str[0] == '0') ? '1' : '0';
+        CHECK(!usr::volume::super_matches_64k(sb, uuid_str, false));
+    }
+
+    // 2. Large-file tail packing + shrink repacking + xattrs + FIFO + char device + safe-link orphan recovery!
+    uint32_t free_before_orphan = 0;
+    {
+        reiserfs::ReiserFs fs{};
+        fs.io = disk.blk_io(true);
+        CHECK(fs.probe_and_mount(true));
+
+        // Large file: 2 full 4 KiB blocks + 1500-byte tail.
+        reiserfs::Inode f{};
+        CHECK(fs.create_entry(fs.root_inode, "tailed.bin", 10, 0100644u, 0, 0, &f));
+        std::vector<uint8_t> data(4096u * 2u + 1500u);
+        for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>((i * 53u + 11u) & 0xFFu);
+        size_t w = 0, g = 0;
+        CHECK(fs.write_file(f, 0, data.data(), data.size(), &w) && w == data.size());
+
+        const uint32_t free_before_pack = fs.free_blocks;
+        CHECK(fs.pack_tail(f));
+        CHECK(fs.free_blocks == free_before_pack + 1u); // freed trailing 4 KiB block!
+
+        // Verify DIRECT tail exists at offset 8193 and full file reads back identically.
+        usr::Vec<uint8_t> tail_raw;
+        CHECK(fs.find_item(reiserfs::Key{f.dir_id, f.objectid, 8193ULL, reiserfs::kTypeDirect}, tail_raw));
+        CHECK(tail_raw.size() == 1500u);
+        std::vector<uint8_t> got(data.size());
+        CHECK(fs.read_file(f, 0, got.data(), got.size(), &g) && g == data.size());
+        CHECK(got == data);
+
+        // Shrink down to 600 bytes -> automatically repacks into single DIRECT item at offset 1 with 0 INDIRECT blocks!
+        CHECK(fs.truncate_file(f, 600u));
+        usr::Vec<reiserfs::ReiserFs::IndirectRun> inds;
+        usr::Vec<uint32_t> pa;
+        usr::Vec<reiserfs::Key> dirs;
+        CHECK(fs.collect_file_items(f, inds, pa, dirs));
+        CHECK(inds.empty() && dirs.size() == 1u && dirs[0].offset == 1ULL);
+        got.resize(600u);
+        CHECK(fs.read_file(f, 0, got.data(), 600u, &g) && g == 600u);
+        CHECK(std::memcmp(got.data(), data.data(), 600u) == 0);
+
+        // Extended attributes (.reiserfs_priv/xattrs/<dir>.<oid>/<name>)
+        const char* xval1 = "reiserfs-xattr-value";
+        const char* xval2 = "second";
+        CHECK(fs.set_xattr(f, "user.author", 11, reinterpret_cast<const uint8_t*>(xval1), std::strlen(xval1)));
+        CHECK(fs.set_xattr(f, "user.tag", 8, reinterpret_cast<const uint8_t*>(xval2), std::strlen(xval2)));
+        usr::Vec<uint8_t> xgot;
+        CHECK(fs.get_xattr(f, "user.author", 11, xgot));
+        CHECK(xgot.size() == std::strlen(xval1) && std::memcmp(xgot.data(), xval1, xgot.size()) == 0);
+        int xcnt = 0;
+        CHECK(fs.list_xattrs(f, [&](const char*, size_t) { ++xcnt; }));
+        CHECK(xcnt == 2);
+        CHECK(fs.remove_xattr(f, "user.tag", 8));
+        CHECK(!fs.get_xattr(f, "user.tag", 8, xgot));
+
+        // FIFO and character device node
+        reiserfs::Inode fifo{}, cdev{};
+        CHECK(fs.create_entry(fs.root_inode, "myfifo", 6, 0010644u, 0, 0, &fifo));
+        CHECK(fifo.is_fifo);
+        CHECK(fs.create_entry(fs.root_inode, "null0", 5, 0020666u, 0, 0, &cdev, nullptr, 0, 0x0103u));
+        CHECK(cdev.rdev == 0x0103u);
+
+        CHECK(fs.commit_transaction());
+        free_before_orphan = fs.free_blocks;
+
+        // Create a 32 KiB file, unlink with defer_destroy=true (writes safe-link!), commit, and "crash"!
+        reiserfs::Inode orph{};
+        CHECK(fs.create_entry(fs.root_inode, "orphan.bin", 10, 0100644u, 0, 0, &orph));
+        std::vector<uint8_t> obuf(32768u, 0xEEu);
+        CHECK(fs.write_file(orph, 0, obuf.data(), obuf.size(), &w) && w == obuf.size());
+        CHECK(fs.unlink_in(fs.root_inode, "orphan.bin", 10, true));
+        CHECK(fs.free_blocks < free_before_orphan); // blocks still held by open orphan!
+        CHECK(fs.commit_transaction());
+    }
+
+    // Remount RW -> finish_unfinished() must automatically reclaim the orphan's blocks & safe-link!
+    {
+        reiserfs::ReiserFs fs{};
+        fs.io = disk.blk_io(true);
+        CHECK(fs.probe_and_mount(true));
+        CHECK(fs.free_blocks >= free_before_orphan - 1u); // all 8 data blocks reclaimed!
+        CHECK(fs.verify_tree());
+
+        // Unlink tailed.bin and verify its xattrs are automatically deleted too.
+        reiserfs::Inode f{}, fifo{}, cdev{};
+        CHECK(fs.lookup(fs.root_inode, "tailed.bin", 10, &f));
+        CHECK(fs.lookup(fs.root_inode, "myfifo", 6, &fifo) && fifo.is_fifo);
+        CHECK(fs.lookup(fs.root_inode, "null0", 5, &cdev) && cdev.rdev == 0x0103u);
+        CHECK(fs.unlink_in(fs.root_inode, "tailed.bin", 10));
+        usr::Vec<uint8_t> xgot;
+        CHECK(!fs.get_xattr(f, "user.author", 11, xgot));
+        CHECK(fs.commit_transaction());
+    }
+    CHECK(reiserfs::check_volume(disk.vol_io(), false, disk.now) == usr::kFsckClean);
+
+    // 3. Test abort_changes rollback on I/O error!
+    {
+        RamDisk broken = disk;
+        reiserfs::ReiserFs fs{};
+        fs.io = broken.blk_io(true);
+        CHECK(fs.probe_and_mount(true));
+        reiserfs::Inode tmp{};
+        CHECK(fs.create_entry(fs.root_inode, "will_abort.txt", 14, 0100644u, 0, 0, &tmp));
+        broken.write_count = 0;
+        broken.fail_after_writes = 0; // fail immediately on commit!
+        CHECK(!fs.commit_transaction());
+        CHECK(fs.aborted);
+        CHECK(fs.read_only);
+        CHECK(!fs.lookup(fs.root_inode, "will_abort.txt", 14, &tmp)); // rolled back to last commit!
+    }
+
+    // 4. Verify shared POSIX record locks helper.
+    {
+        usr::RecordLocks locks;
+        abi::FileLock wr{0, 99, 1, 0};
+        CHECK(usr::record_lock(locks, 42, 1, wr, false) == 0);
+        abi::FileLock conflict{50, 150, 0, 0};
+        CHECK(usr::record_lock(locks, 42, 2, conflict, false) == abi::kErrWouldBlock);
+        usr::drop_locks(locks, 42, 1);
+        CHECK(usr::record_lock(locks, 42, 2, conflict, false) == 0);
+    }
+
+    std::printf("[PASS] ReiserFS tail packing/repacking, safe-link orphan recovery, xattrs, FIFOs, devices, abort rollback, locks & UUID/LABEL\n");
+}
+
+void test_fsck_rebuild_tree() {
+    RamDisk disk(8u << 20);
+    format_disk(disk, 1024u, reiserfs::kHashR5, reiserfs::kVersion2, 64u);
+
+    std::map<std::string, std::string> expected;
+    uint32_t root_blk = 0;
+    std::vector<uint32_t> internal_blks;
+
+    {
+        reiserfs::ReiserFs fs{};
+        fs.io = disk.blk_io(true);
+        CHECK(fs.probe_and_mount(true));
+
+        reiserfs::Inode sub{};
+        CHECK(fs.create_entry(fs.root_inode, "docs", 4, 0040755u, 0, 0, &sub));
+        for (int i = 0; i < 120; ++i) {
+            char name[32], val[64];
+            int nlen = std::snprintf(name, sizeof(name), "doc_%03d.txt", i);
+            int vlen = std::snprintf(val, sizeof(val), "rebuild-tree-content-%03d-verified", i);
+            reiserfs::Inode fi{};
+            CHECK(fs.create_entry(sub, name, static_cast<size_t>(nlen), 0100644u, 0, 0, &fi));
+            size_t w = 0;
+            CHECK(fs.write_file(fi, 0, reinterpret_cast<const uint8_t*>(val), static_cast<size_t>(vlen), &w));
+            expected[std::string("docs/") + name] = std::string(val, static_cast<size_t>(vlen));
+        }
+        // Also add a multi-block INDIRECT file to verify data blocks survive --rebuild-tree!
+        reiserfs::Inode big{};
+        CHECK(fs.create_entry(fs.root_inode, "big.dat", 7, 0100644u, 0, 0, &big));
+        std::string big_str(6000, 'R');
+        for (size_t i = 0; i < big_str.size(); ++i) big_str[i] = static_cast<char>('A' + (i % 26));
+        size_t w = 0;
+        CHECK(fs.write_file(big, 0, reinterpret_cast<const uint8_t*>(big_str.data()), big_str.size(), &w));
+        expected["big.dat"] = big_str;
+
+        CHECK(fs.tree_height >= 3u);
+        CHECK(fs.commit_transaction());
+
+        root_blk = fs.root_block;
+        usr::Vec<uint32_t> all_nodes;
+        CHECK(fs.verify_tree(&all_nodes));
+        usr::Vec<uint8_t> tmp;
+        CHECK(tmp.resize(fs.blocksize));
+        for (size_t i = 0; i < all_nodes.size(); ++i) {
+            CHECK(fs.read_block(all_nodes[i], tmp.data()));
+            if (reiserfs::ReiserFs::bh_level(tmp.data()) > reiserfs::kLeafLevel) {
+                internal_blks.push_back(all_nodes[i]);
+            }
+        }
+    }
+
+    CHECK(!internal_blks.empty());
+    // COMPLETELY ZERO OUT the root block and EVERY internal node of the S+ tree!
+    for (uint32_t ib : internal_blks) {
+        std::memset(disk.data.data() + static_cast<size_t>(ib) * 1024u, 0, 1024u);
+    }
+    std::memset(disk.data.data() + static_cast<size_t>(root_blk) * 1024u, 0, 1024u);
+
+    // Check detects damage; fsck -y rebuilds the entire S+ tree from intact leaves!
+    CHECK(reiserfs::check_volume(disk.vol_io(), false, disk.now) == usr::kFsckDamaged);
+    CHECK(reiserfs::check_volume(disk.vol_io(), true, disk.now) == usr::kFsckRepaired);
+    CHECK(reiserfs::check_volume(disk.vol_io(), false, disk.now) == usr::kFsckClean);
+
+    // Remount and verify 100% of all 121 files survived byte-for-byte!
+    {
+        reiserfs::ReiserFs fs{};
+        fs.io = disk.blk_io(false);
+        CHECK(fs.probe_and_mount(false));
+        CHECK(fs.verify_tree());
+        for (const auto& [path, want] : expected) {
+            reiserfs::Inode fi{};
+            CHECK(fs.resolve_path(path.c_str(), path.size(), &fi));
+            CHECK(fi.size == want.size());
+            std::string got(want.size(), '\0');
+            size_t g = 0;
+            CHECK(fs.read_file(fi, 0, reinterpret_cast<uint8_t*>(got.data()), got.size(), &g) && g == want.size());
+            CHECK(got == want);
+        }
+    }
+    std::printf("[PASS] ReiserFS fsck --rebuild-tree reconstructed destroyed root + %zu internal nodes (121/121 files recovered)\n",
+                internal_blks.size());
+}
+
 } // namespace
 
 int main() {
@@ -516,6 +755,8 @@ int main() {
     test_large_dir_btree_splits_and_collapse();
     test_v35_and_yura_hash();
     test_journal_crash_recovery_and_fsck_repair();
+    test_tail_repack_orphans_xattrs_fifo_locks_and_uuid();
+    test_fsck_rebuild_tree();
     test_randomized_fuzz();
     std::printf("ALL REISERFS TESTS PASSED\n");
     return 0;

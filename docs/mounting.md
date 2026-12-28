@@ -272,20 +272,28 @@ and `tests/compress_test.cc` cross-check the shared codecs against `zlib`, `libl
 ## ReiserFS
 
 `reiserfs-srv` reads and writes ReiserFS v3.6 (`ReIsEr2Fs` / `ReIsEr3Fs`, 64 KiB superblock) and legacy v3.5 (`ReIsErFs`, 64 KiB or 8 KiB
-superblock) volumes: `mount /dev/blk0p1 /reiserfs rw` (or `-t reiserfs`). All three directory hash functions (`r5`, `tea`, `rupasov`/`yura`),
-inline tail packing (`DIRECT` items for small files and symlinks), `INDIRECT` block runs with sparse holes, hard links, symlinks, multi-item
-directory splitting, and S+ tree balancing (leaf/internal splits, merges, and root collapse) are supported.
+superblock) volumes: `mount /dev/blk0p1 /reiserfs rw` (or `-t reiserfs`, `UUID=`, `LABEL=`, `PARTUUID=`). All three directory hash functions
+(`r5`, `tea`, `rupasov`/`yura`), inline tail packing (`DIRECT` items for small files, symlinks, large-file tails on close, and shrink
+repacking), `INDIRECT` block runs with sparse holes, hard links, symlinks, named FIFOs, device nodes, POSIX advisory record locks, extended
+attributes (Linux `.reiserfs_priv/xattrs/<dir_id>.<oid>/<name>`, hidden from root listings and accessed via `.ctl` `xattr-set`/`xattr-get`/`xattr-del`/`xattr-list`),
+multi-item directory splitting and coalescing, and full S+ tree balancing (leaf/internal splits, underfull leaf merging, internal borrow/merge,
+and root collapse) are supported.
 
 Changes are buffered in the block cache and committed atomically through the internal ReiserFS journal at most 5 s after the first change, or
-immediately on `sync`, `fsync`, `umount`, suspend, `poweroff`, and `reboot`. On a read-write mount after an unclean shutdown, committed
-transactions in the journal ring are replayed before serving requests; read-only mounts leave the journal untouched. External journal devices
-and volumes marked with filesystem errors mount read only.
+immediately on `sync`, `fsync`, `umount`, suspend, `poweroff`, and `reboot`. On a write I/O error during commit, dirty state is discarded and
+the mount falls back read only to the last committed generation. Unlinked-while-open files record Linux-compatible unlink safe-links
+(`0xFFFFFFFF`) and are reclaimed automatically on the next read-write mount after a crash. On a read-write mount after an unclean shutdown,
+committed transactions in the journal ring are replayed before serving requests; read-only mounts leave the journal untouched. External journal
+devices and volumes marked with filesystem errors mount read only.
 
 `mkfs.reiserfs /dev/blk0p2` formats a ReiserFS v3.6 (or `-v 3.5`) volume: `-l` sets the label, `-b` the block size (1024–8192, default 4096),
 `-s` the journal length in blocks, `-h` the directory hash (`r5`, `tea`, `rupasov`), `-B` the size when the device does not report it, and `-f`
-overwrites an existing filesystem. `fsck.reiserfs /dev/blk0p2` verifies the S+ tree, item ordering, separators, directories, and block bitmaps;
-`-y` replays any pending journal transactions and repairs bitmaps and superblock counters. `tests/reiserfs_test.cc` tests v3.5/v3.6 R/W, tail
-packing, 1 KiB B+ tree splits/collapse, journal crash recovery, `fsck.reiserfs` repair, and a randomized fuzz workload.
+overwrites an existing filesystem. `fsck.reiserfs /dev/blk0p2` verifies the S+ tree, item ordering, separators, directories, safe-links, and
+block bitmaps; `-y` replays any pending journal transactions, cleans orphans, repairs bitmaps and counters, and automatically rebuilds damaged
+S+ trees from intact leaf blocks (or force with `-r` / `--rebuild-tree`, reattaching unreferenced inodes into `/lost+found`).
+`tests/reiserfs_test.cc` tests v3.5/v3.6 R/W, tail packing/repacking, 1 KiB B+ tree splits/merging/collapse, safe-link orphan recovery, xattrs,
+FIFOs, device nodes, abort rollback, record locks, `UUID=`/`LABEL=`, journal crash recovery, `fsck.reiserfs --rebuild-tree`, and a randomized
+fuzz workload.
 
 ## FAT12, FAT16 and FAT32
 

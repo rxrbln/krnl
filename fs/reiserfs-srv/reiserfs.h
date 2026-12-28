@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "fs/reiserfs.h"
+#include "common/crc32c.h"
 #include "common/lru_cache.h"
 #include "common/sort.h"
 #include "common/vec.h"
@@ -37,9 +38,11 @@ struct Inode {
     uint32_t ctime    = 0;
     uint32_t blocks   = 0; // 512-byte sectors
     uint32_t rdev     = 0;
+    uint32_t first_direct_byte = 0xFFFFFFFFu;
     uint16_t sd_ver   = kKeyFmt36;
     bool     is_dir   = false;
     bool     is_symlink = false;
+    bool     is_fifo  = false;
 };
 
 struct DirEntry {
@@ -474,6 +477,17 @@ struct ReiserFs {
         return true;
     }
 
+    bool abort_changes(const char* why) {
+        log_msg("reiserfs: transaction failed, rolling back to last commit (read-only):");
+        log_msg(why);
+        dirty = false;
+        sb_dirty = false;
+        blocks.invalidate_all();
+        (void)probe_and_mount(false);
+        aborted = true;
+        return false;
+    }
+
     bool commit_transaction() {
         if (aborted) return false;
         if (read_only || (!dirty && !sb_dirty)) return true;
@@ -482,7 +496,7 @@ struct ReiserFs {
             sync_sb_fields();
             uint32_t sslot = 0;
             uint8_t* sblk = fetch_block(sb_block, true, &sslot);
-            if (!sblk) return false;
+            if (!sblk) return abort_changes("cannot cache superblock");
             __builtin_memcpy(sblk, sb_raw.data(), blocksize);
             blocks.mark_dirty(sslot);
             sb_dirty = false;
@@ -490,7 +504,7 @@ struct ReiserFs {
 
         usr::Vec<uint32_t> slots;
         for (uint32_t i = 0u; i < blocks.slot_count(); ++i) {
-            if (blocks.is_dirty(i) && !slots.push(i)) return false;
+            if (blocks.is_dirty(i) && !slots.push(i)) return abort_changes("out of memory");
         }
         if (slots.empty()) {
             dirty = false;
@@ -503,12 +517,12 @@ struct ReiserFs {
             uint32_t max_batch = j_trans_max ? j_trans_max : kJournalDefaultTransMax;
             if (th * 2u < max_batch) max_batch = th * 2u;
             if (j_size - 2u < max_batch) max_batch = j_size - 2u;
-            if (max_batch == 0u) return false;
+            if (max_batch == 0u) return abort_changes("invalid journal geometry");
 
             usr::Vec<uint8_t> desc, cmt, jh;
-            if (!desc.resize(blocksize) || !cmt.resize(blocksize) || !jh.resize(blocksize)) return false;
+            if (!desc.resize(blocksize) || !cmt.resize(blocksize) || !jh.resize(blocksize)) return abort_changes("out of memory");
             const uint64_t jh_blk = static_cast<uint64_t>(j_start) + j_size;
-            if (!read_phys(jh_blk * blocksize, jh.data(), blocksize)) return false;
+            if (!read_phys(jh_blk * blocksize, jh.data(), blocksize)) return abort_changes("cannot read journal header");
 
             for (size_t pos = 0u; pos < slots.size();) {
                 size_t n = slots.size() - pos;
@@ -534,21 +548,21 @@ struct ReiserFs {
                 }
 
                 // 1. Write descriptor + logged blocks + commit block to journal ring.
-                if (!write_phys((static_cast<uint64_t>(j_start) + d_off) * blocksize, desc.data(), blocksize)) return false;
+                if (!write_phys((static_cast<uint64_t>(j_start) + d_off) * blocksize, desc.data(), blocksize)) return abort_changes("journal descriptor write failed");
                 for (size_t i = 0u; i < n; ++i) {
                     const uint32_t j_off = (d_off + 1u + static_cast<uint32_t>(i)) % j_size;
                     if (!write_phys((static_cast<uint64_t>(j_start) + j_off) * blocksize,
-                                    blocks.slot_data(slots[pos + i]), blocksize)) return false;
+                                    blocks.slot_data(slots[pos + i]), blocksize)) return abort_changes("journal block write failed");
                 }
-                if (!write_phys((static_cast<uint64_t>(j_start) + c_off) * blocksize, cmt.data(), blocksize)) return false;
-                if (io.sync && !io.sync(io.ctx)) return false;
+                if (!write_phys((static_cast<uint64_t>(j_start) + c_off) * blocksize, cmt.data(), blocksize)) return abort_changes("journal commit write failed");
+                if (io.sync && !io.sync(io.ctx)) return abort_changes("journal sync failed");
 
                 // 2. Write logged blocks to their home locations on disk.
                 for (size_t i = 0u; i < n; ++i) {
                     const uint64_t rblk = blocks.slot_key(slots[pos + i]);
-                    if (!write_phys(rblk * blocksize, blocks.slot_data(slots[pos + i]), blocksize)) return false;
+                    if (!write_phys(rblk * blocksize, blocks.slot_data(slots[pos + i]), blocksize)) return abort_changes("home block write failed");
                 }
-                if (io.sync && !io.sync(io.ctx)) return false;
+                if (io.sync && !io.sync(io.ctx)) return abort_changes("home sync failed");
 
                 // 3. Advance journal header past the flushed transaction.
                 j_last_flush_id = tid;
@@ -556,8 +570,8 @@ struct ReiserFs {
                 wr_le32(jh.data() + kJhLastFlushId, j_last_flush_id);
                 wr_le32(jh.data() + kJhFirstUnflushed, j_next_off);
                 wr_le32(jh.data() + kJhMountId, j_mount_id);
-                if (!write_phys(jh_blk * blocksize, jh.data(), blocksize)) return false;
-                if (io.sync && !io.sync(io.ctx)) return false;
+                if (!write_phys(jh_blk * blocksize, jh.data(), blocksize)) return abort_changes("journal header write failed");
+                if (io.sync && !io.sync(io.ctx)) return abort_changes("journal header sync failed");
 
                 for (size_t i = 0u; i < n; ++i) blocks.mark_flushed(slots[pos + i]);
                 pos += n;
@@ -565,10 +579,10 @@ struct ReiserFs {
         } else {
             for (size_t i = 0u; i < slots.size(); ++i) {
                 const uint64_t rblk = blocks.slot_key(slots[i]);
-                if (!write_phys(rblk * blocksize, blocks.slot_data(slots[i]), blocksize)) return false;
+                if (!write_phys(rblk * blocksize, blocks.slot_data(slots[i]), blocksize)) return abort_changes("block write failed");
                 blocks.mark_flushed(slots[i]);
             }
-            if (io.sync && !io.sync(io.ctx)) return false;
+            if (io.sync && !io.sync(io.ctx)) return abort_changes("disk sync failed");
         }
         dirty = false;
         return true;
@@ -1159,6 +1173,59 @@ struct ReiserFs {
         return true;
     }
 
+    // Merges an underfull non-root leaf with an adjacent sibling when their combined payload fits cleanly.
+    bool try_merge_leaf(const PathStep* path, uint32_t leaf_depth, uint16_t leaf_used) {
+        if (leaf_depth == 0u) return true;
+        const size_t max_payload = blocksize - kBlockHeadSize;
+        if (leaf_used - kBlockHeadSize >= max_payload / 4u) return true;
+
+        const PathStep& p = path[leaf_depth - 1u];
+        usr::Vec<uint8_t> pbuf;
+        if (!pbuf.resize(blocksize) || !read_block(p.blk, pbuf.data())) return false;
+        const uint16_t nr = bh_nr_item(pbuf.data());
+        if (nr == 0u || p.child_idx > nr) return true;
+
+        const bool merge_with_left = (p.child_idx > 0u);
+        const uint16_t left_ci = merge_with_left ? static_cast<uint16_t>(p.child_idx - 1u) : p.child_idx;
+        const uint16_t right_ci = static_cast<uint16_t>(left_ci + 1u);
+        const uint32_t left_blk = rd_le32(internal_child_ptr(pbuf.data(), nr, left_ci));
+        const uint32_t right_blk = rd_le32(internal_child_ptr(pbuf.data(), nr, right_ci));
+
+        usr::Vec<uint8_t> lbuf, rbuf, arena;
+        if (!lbuf.resize(blocksize) || !rbuf.resize(blocksize)) return false;
+        if (!read_block(left_blk, lbuf.data()) || !read_block(right_blk, rbuf.data())) return false;
+
+        const size_t lpay = blocksize - bh_free_space(lbuf.data()) - kBlockHeadSize;
+        const size_t rpay = blocksize - bh_free_space(rbuf.data()) - kBlockHeadSize;
+        if (lpay + rpay > (max_payload * 7u) / 8u) return true;
+
+        usr::Vec<LeafItemOwned> litems, ritems;
+        if (!unpack_leaf(lbuf.data(), litems, arena)) return false;
+        usr::Vec<uint8_t> rarena;
+        if (!unpack_leaf(rbuf.data(), ritems, rarena)) return false;
+
+        const uint32_t base_off = static_cast<uint32_t>(arena.size());
+        if (!rarena.empty() && !arena.append(rarena.data(), rarena.size())) return false;
+        for (size_t i = 0u; i < ritems.size(); ++i) {
+            LeafItemOwned it = ritems[i];
+            it.body_off += base_off;
+            if (!litems.push(it)) return false;
+        }
+
+        uint16_t merged_used = 0u;
+        if (!pack_leaf(lbuf.data(), litems.data(), litems.size(), arena.data(), &merged_used)) return true;
+        if (!write_block(left_blk, lbuf.data())) return false;
+
+        // Update left child's dc_size in parent and detach freed right child.
+        PathStep rm_path[kMaxTreeHeight]{};
+        for (uint32_t i = 0u; i < leaf_depth; ++i) rm_path[i] = path[i];
+        rm_path[leaf_depth - 1u].child_idx = left_ci;
+        if (!update_parent_child_size(rm_path, leaf_depth, merged_used)) return false;
+        if (!free_block(right_blk)) return false;
+        rm_path[leaf_depth - 1u].child_idx = right_ci;
+        return remove_from_parent(rm_path, leaf_depth - 1u);
+    }
+
     bool del_item(const Key& key) {
         if (read_only) return false;
         if (!maybe_flush_pressure()) return false;
@@ -1188,6 +1255,9 @@ struct ReiserFs {
             if (!update_parent_child_size(path, leaf_depth, lused)) return false;
             if (pos == 0u && !items.empty()) {
                 if (!propagate_first_key(path, leaf_depth, items[0].key)) return false;
+            }
+            if (!items.empty() && leaf_depth > 0u) {
+                return try_merge_leaf(path, leaf_depth, lused);
             }
             return true;
         }
@@ -1221,6 +1291,7 @@ struct ReiserFs {
             ino.ctime = rd_le32(raw.data() + kSd1Ctime);
             ino.blocks = rd_le32(raw.data() + kSd1Blocks);
             ino.rdev = ino.blocks;
+            ino.first_direct_byte = rd_le32(raw.data() + kSd1FirstDirect);
         } else {
             if (raw.size() < kStatDataV2Size) return false;
             ino.sd_ver = kKeyFmt36;
@@ -1235,9 +1306,12 @@ struct ReiserFs {
             ino.ctime = rd_le32(raw.data() + kSd2Ctime);
             ino.blocks = rd_le32(raw.data() + kSd2Blocks);
             ino.rdev = rd_le32(raw.data() + kSd2Rdev);
+            ino.first_direct_byte = 0xFFFFFFFFu;
         }
-        ino.is_dir = (ino.mode & 0170000u) == 0040000u;
-        ino.is_symlink = (ino.mode & 0170000u) == 0120000u;
+        const uint16_t ft = ino.mode & 0170000u;
+        ino.is_dir = ft == 0040000u;
+        ino.is_symlink = ft == 0120000u;
+        ino.is_fifo = ft == 0010000u;
         *out = ino;
         return true;
     }
@@ -1245,6 +1319,8 @@ struct ReiserFs {
     bool write_inode(const Inode& ino) {
         if (read_only) return false;
         const uint16_t ver = version == kVersion1 ? kKeyFmt35 : ino.sd_ver;
+        const uint16_t ft = ino.mode & 0170000u;
+        const bool is_dev = (ft == 0020000u || ft == 0060000u);
         if (ver == kKeyFmt35) {
             uint8_t raw[kStatDataV1Size]{};
             wr_le16(raw + kSd1Mode, ino.mode);
@@ -1255,8 +1331,8 @@ struct ReiserFs {
             wr_le32(raw + kSd1Atime, ino.atime);
             wr_le32(raw + kSd1Mtime, ino.mtime);
             wr_le32(raw + kSd1Ctime, ino.ctime);
-            wr_le32(raw + kSd1Blocks, ino.blocks);
-            wr_le32(raw + kSd1FirstDirect, 0xFFFFFFFFu);
+            wr_le32(raw + kSd1Blocks, is_dev ? ino.rdev : ino.blocks);
+            wr_le32(raw + kSd1FirstDirect, ino.first_direct_byte);
             return put_item(Key{ino.dir_id, ino.objectid, 0ULL, kTypeStatData}, kMaxUsInt, kKeyFmt35, raw, sizeof(raw));
         }
         uint8_t raw[kStatDataV2Size]{};
@@ -1535,6 +1611,60 @@ struct ReiserFs {
         return write_inode(dir);
     }
 
+    // Coalesces an underfull DIRENTRY item with an adjacent DIRENTRY item of the same directory.
+    bool try_coalesce_dir_item(const Inode& dir, uint64_t item_off, size_t cur_len) {
+        if (cur_len >= max_dir_item_bytes() / 4u) return true;
+        usr::Vec<uint64_t> offs;
+        usr::Vec<uint16_t> lens;
+        if (!scan_items(Key{dir.dir_id, dir.objectid, 0ULL, kTypeDirentry},
+                        Key{dir.dir_id, dir.objectid, ~0ULL >> 4, kTypeDirentry},
+                        [&](const Key& k, uint16_t, uint16_t, const uint8_t*, uint16_t len) {
+                            return offs.push(k.offset) && lens.push(len);
+                        })) {
+            return false;
+        }
+        if (offs.size() < 2u) return true;
+        size_t idx = offs.size();
+        for (size_t i = 0u; i < offs.size(); ++i) {
+            if (offs[i] == item_off) { idx = i; break; }
+        }
+        if (idx >= offs.size()) return true;
+
+        size_t left_i = offs.size(), right_i = offs.size();
+        const size_t limit = (max_dir_item_bytes() * 3u) / 4u;
+        if (idx > 0u && static_cast<size_t>(lens[idx - 1u]) + lens[idx] <= limit) {
+            left_i = idx - 1u; right_i = idx;
+        } else if (idx + 1u < offs.size() && static_cast<size_t>(lens[idx]) + lens[idx + 1u] <= limit) {
+            left_i = idx; right_i = idx + 1u;
+        } else {
+            return true;
+        }
+
+        const Key lkey{dir.dir_id, dir.objectid, offs[left_i], kTypeDirentry};
+        const Key rkey{dir.dir_id, dir.objectid, offs[right_i], kTypeDirentry};
+        usr::Vec<uint8_t> lraw, rraw;
+        uint16_t lcnt = 0u, rcnt = 0u, lver = key_fmt, rver = key_fmt;
+        if (!find_item(lkey, lraw, &lcnt, &lver) || !find_item(rkey, rraw, &rcnt, &rver)) return false;
+
+        usr::Vec<DirEntry> lents, rents;
+        usr::Vec<char> lnames, rnames;
+        if (!parse_dir_item(lraw.data(), static_cast<uint16_t>(lraw.size()), lcnt, lents, lnames) ||
+            !parse_dir_item(rraw.data(), static_cast<uint16_t>(rraw.size()), rcnt, rents, rnames)) {
+            return false;
+        }
+        const uint32_t base = static_cast<uint32_t>(lnames.size());
+        if (!rnames.empty() && !lnames.append(rnames.data(), rnames.size())) return false;
+        for (size_t i = 0u; i < rents.size(); ++i) {
+            DirEntry e = rents[i];
+            e.name_off += base;
+            if (!lents.push(e)) return false;
+        }
+        usr::Vec<uint8_t> merged;
+        if (!pack_dir_item(lents.data(), lents.size(), lnames.data(), merged)) return true;
+        if (!del_item(rkey)) return false;
+        return put_item(lkey, static_cast<uint16_t>(lents.size()), lver, merged.data(), merged.size());
+    }
+
     bool remove_dir_entry(Inode& dir, const char* name, size_t nlen) {
         if (read_only || !dir.is_dir || nlen == 0u) return false;
         uint32_t deh_off = 0u;
@@ -1558,6 +1688,8 @@ struct ReiserFs {
         ents.pop();
 
         size_t new_len = 0u;
+        uint64_t kept_off = 0ULL;
+        bool kept = false;
         if (ents.empty()) {
             if (!del_item(ikey)) return false;
         } else {
@@ -1570,12 +1702,16 @@ struct ReiserFs {
                           static_cast<uint16_t>(ents.size()), ver, body.data(), body.size())) {
                 return false;
             }
+            kept_off = new_off;
+            kept = true;
         }
 
         const uint64_t shrink = old_len >= new_len ? static_cast<uint64_t>(old_len - new_len) : 0ULL;
         dir.size = dir.size >= shrink ? (dir.size - shrink) : 0ULL;
         dir.mtime = dir.ctime = now_sec();
-        return write_inode(dir);
+        if (!write_inode(dir)) return false;
+        if (kept) return try_coalesce_dir_item(dir, kept_off, new_len);
+        return true;
     }
 
     bool update_dotdot(Inode& dir, uint32_t new_parent_dir_id, uint32_t new_parent_oid) {
@@ -1892,22 +2028,99 @@ struct ReiserFs {
         }
 
         ino.size = new_size;
+        ino.first_direct_byte = 0xFFFFFFFFu;
         ino.mtime = ino.ctime = now_sec();
         if (!write_inode(ino)) return false;
         *written_out = len;
         return true;
     }
 
+    // Packs a small file or a large file's trailing partial block (<= blocksize/2) into an inline DIRECT tail item.
+    bool pack_tail(Inode& ino) {
+        if (read_only || ino.is_dir || ino.is_symlink || ino.is_fifo || ino.size == 0u) return true;
+        usr::Vec<IndirectRun> indirects;
+        usr::Vec<uint32_t> ptr_arena;
+        usr::Vec<Key> directs;
+        if (!collect_file_items(ino, indirects, ptr_arena, directs)) return false;
+        if (indirects.empty()) return true;
+
+        // Case 1: entire file fits in a single inline DIRECT item (e.g. after shrink).
+        if (ino.size <= max_direct_bytes()) {
+            usr::Vec<uint8_t> data;
+            size_t got = 0u;
+            if (!data.resize(static_cast<size_t>(ino.size)) ||
+                !read_file(ino, 0ULL, data.data(), data.size(), &got) || got != data.size()) {
+                return false;
+            }
+            for (size_t i = 0u; i < indirects.size(); ++i) {
+                for (uint32_t j = 0u; j < indirects[i].ptr_len; ++j) {
+                    const uint32_t b = ptr_arena[indirects[i].ptr_off + j];
+                    if (b != 0u && !free_block(b)) return false;
+                }
+                if (!del_item(indirects[i].key)) return false;
+            }
+            for (size_t i = 0u; i < directs.size(); ++i) {
+                if (!del_item(directs[i])) return false;
+            }
+            if (!put_item(Key{ino.dir_id, ino.objectid, 1ULL, kTypeDirect},
+                          kMaxUsInt, key_fmt, data.data(), data.size())) {
+                return false;
+            }
+            ino.blocks = static_cast<uint32_t>((ino.size + 511ULL) / 512ULL);
+            ino.first_direct_byte = 1u;
+            return write_inode(ino);
+        }
+
+        // Case 2: large file with a partial trailing block <= max_direct_bytes().
+        const size_t tail_len = static_cast<size_t>(ino.size % blocksize);
+        if (tail_len == 0u || tail_len > max_direct_bytes() || !directs.empty()) return true;
+        const uint64_t tail_blk_idx = ino.size / blocksize;
+        const uint32_t tail_blk_nr = get_indirect_block(indirects, ptr_arena, tail_blk_idx);
+        if (tail_blk_nr == 0u) return true; // trailing hole stays sparse
+
+        usr::Vec<uint8_t> blk_buf;
+        if (!blk_buf.resize(blocksize) || !read_block(tail_blk_nr, blk_buf.data())) return false;
+
+        // Detach trailing block from its INDIRECT run.
+        for (size_t i = 0u; i < indirects.size(); ++i) {
+            IndirectRun& r = indirects[i];
+            const uint64_t rblk = (r.key.offset - 1ULL) / blocksize;
+            if (tail_blk_idx < rblk || tail_blk_idx >= rblk + r.ptr_len) continue;
+            const uint32_t idx = static_cast<uint32_t>(tail_blk_idx - rblk);
+            ptr_arena[r.ptr_off + idx] = 0u;
+            while (r.ptr_len > 0u && ptr_arena[r.ptr_off + r.ptr_len - 1u] == 0u) --r.ptr_len;
+            if (r.ptr_len == 0u) {
+                if (!del_item(r.key)) return false;
+            } else {
+                if (!write_indirect_run(r, ptr_arena.data() + r.ptr_off)) return false;
+            }
+            break;
+        }
+        if (!free_block(tail_blk_nr)) return false;
+
+        const uint64_t tail_off = tail_blk_idx * blocksize + 1ULL;
+        if (!put_item(Key{ino.dir_id, ino.objectid, tail_off, kTypeDirect},
+                      kMaxUsInt, key_fmt, blk_buf.data(), tail_len)) {
+            return false;
+        }
+        const uint32_t bsecs = blocksize / 512u;
+        const uint32_t tsecs = static_cast<uint32_t>((tail_len + 511u) / 512u);
+        ino.blocks = ino.blocks >= bsecs ? (ino.blocks - bsecs + tsecs) : tsecs;
+        ino.first_direct_byte = tail_off <= 0xFFFFFFFFULL ? static_cast<uint32_t>(tail_off) : 0xFFFFFFFFu;
+        return write_inode(ino);
+    }
+
     bool truncate_file(Inode& ino, uint64_t new_size) {
         if (read_only || ino.is_dir) return false;
         if (version == kVersion1 && new_size > 0x7FFFFFFFULL) return false;
 
+        const bool shrinking = (new_size < ino.size);
         usr::Vec<IndirectRun> indirects;
         usr::Vec<uint32_t> ptr_arena;
         usr::Vec<Key> directs;
         if (!collect_file_items(ino, indirects, ptr_arena, directs)) return false;
 
-        if (new_size < ino.size) {
+        if (shrinking) {
             for (size_t i = 0u; i < directs.size(); ++i) {
                 const Key dk = directs[i];
                 const uint64_t dstart = dk.offset - 1ULL;
@@ -1982,6 +2195,7 @@ struct ReiserFs {
                 if (!put_item(Key{ino.dir_id, ino.objectid, 1ULL, kTypeDirect},
                               kMaxUsInt, key_fmt, buf.data(), buf.size())) return false;
                 ino.blocks = static_cast<uint32_t>((new_size + 511ULL) / 512ULL);
+                ino.first_direct_byte = 1u;
             } else if (!directs.empty()) {
                 uint32_t allocated_blks = 0u;
                 for (size_t i = 0u; i < indirects.size(); ++i) {
@@ -1990,20 +2204,195 @@ struct ReiserFs {
                     }
                 }
                 ino.blocks = allocated_blks * (blocksize / 512u);
+                ino.first_direct_byte = 0xFFFFFFFFu;
                 if (!unpack_direct_items(ino, indirects, ptr_arena, directs)) return false;
             }
         }
 
         ino.size = new_size;
+        if (new_size == 0u) ino.first_direct_byte = 0xFFFFFFFFu;
         ino.mtime = ino.ctime = now_sec();
-        return write_inode(ino);
+        if (!write_inode(ino)) return false;
+        if (shrinking) return pack_tail(ino);
+        return true;
+    }
+
+    // --- Safe-Link Orphan Recovery (Linux ReiserFS Unlink Safe Links) ---
+
+    bool add_safe_link(const Inode& ino) {
+        if (read_only) return false;
+        uint8_t body[4]{};
+        wr_le32(body, ino.dir_id);
+        return put_item(Key{kSafeLinkDirId, ino.objectid, ino.dir_id, kTypeIndirect},
+                        kMaxUsInt, key_fmt, body, sizeof(body));
+    }
+
+    void remove_safe_link(const Inode& ino) {
+        if (read_only) return;
+        (void)del_item(Key{kSafeLinkDirId, ino.objectid, ino.dir_id, kTypeIndirect});
+    }
+
+    bool finish_unfinished() {
+        if (read_only) return true;
+        usr::Vec<Key> links;
+        if (!scan_items(Key{kSafeLinkDirId, 0u, 0ULL, 0u},
+                        Key{kSafeLinkDirId, 0xFFFFFFFFu, ~0ULL >> 4, 15u},
+                        [&](const Key& k, uint16_t, uint16_t, const uint8_t*, uint16_t) {
+                            return links.push(k);
+                        })) {
+            return false;
+        }
+        if (links.empty()) return true;
+        for (size_t i = 0u; i < links.size(); ++i) {
+            const Key& lk = links[i];
+            if (lk.type == kTypeIndirect) {
+                Inode orphan{};
+                if (read_inode(static_cast<uint32_t>(lk.offset), lk.objectid, &orphan) && orphan.nlink == 0u) {
+                    if (!destroy_inode(orphan)) return false;
+                }
+            }
+            (void)del_item(lk);
+        }
+        log_msg("reiserfs: cleaned up orphan safe-links");
+        return commit_transaction();
+    }
+
+    // --- Extended Attributes (.reiserfs_priv/xattrs/<dir_id>.<oid>/<attr>) ---
+
+    static size_t fmt_hex_u32(char* dst, uint32_t v) {
+        char tmp[8];
+        size_t n = 0u;
+        do {
+            tmp[n++] = "0123456789abcdef"[v & 0xFu];
+            v >>= 4;
+        } while (v != 0u);
+        for (size_t i = 0u; i < n; ++i) dst[i] = tmp[n - 1u - i];
+        return n;
+    }
+
+    static size_t format_xattr_dir_name(uint32_t dir_id, uint32_t oid, char (&out)[24]) {
+        size_t p = fmt_hex_u32(out, dir_id);
+        out[p++] = '.';
+        p += fmt_hex_u32(out + p, oid);
+        out[p] = '\0';
+        return p;
+    }
+
+    bool find_xattr_dir(const Inode& ino, Inode* out) {
+        Inode priv{}, xroot{};
+        if (!lookup(root_inode, kPrivDirName, sizeof(kPrivDirName) - 1u, &priv) || !priv.is_dir) return false;
+        if (!lookup(priv, "xattrs", 6u, &xroot) || !xroot.is_dir) return false;
+        char dname[24]{};
+        const size_t dlen = format_xattr_dir_name(ino.dir_id, ino.objectid, dname);
+        return lookup(xroot, dname, dlen, out) && out->is_dir;
+    }
+
+    bool ensure_xattr_dir(const Inode& ino, Inode* out) {
+        if (read_only) return false;
+        Inode priv{}, xroot{};
+        if (!lookup(root_inode, kPrivDirName, sizeof(kPrivDirName) - 1u, &priv)) {
+            if (!create_entry(root_inode, kPrivDirName, sizeof(kPrivDirName) - 1u, 0040700u, 0u, 0u, &priv)) return false;
+        }
+        if (!priv.is_dir) return false;
+        if (!lookup(priv, "xattrs", 6u, &xroot)) {
+            if (!create_entry(priv, "xattrs", 6u, 0040700u, 0u, 0u, &xroot)) return false;
+        }
+        if (!xroot.is_dir) return false;
+        char dname[24]{};
+        const size_t dlen = format_xattr_dir_name(ino.dir_id, ino.objectid, dname);
+        if (!lookup(xroot, dname, dlen, out)) {
+            if (!create_entry(xroot, dname, dlen, 0040700u, 0u, 0u, out)) return false;
+        }
+        return out->is_dir;
+    }
+
+    bool set_xattr(const Inode& ino, const char* name, size_t nlen, const uint8_t* val, size_t vlen) {
+        if (read_only || nlen == 0u || nlen > 255u) return false;
+        Inode xdir{};
+        if (!ensure_xattr_dir(ino, &xdir)) return false;
+        Inode xf{};
+        if (!lookup(xdir, name, nlen, &xf)) {
+            if (!create_entry(xdir, name, nlen, 0100600u, 0u, 0u, &xf)) return false;
+        } else if (!truncate_file(xf, 0u)) {
+            return false;
+        }
+        usr::Vec<uint8_t> blob;
+        if (!blob.resize(kXattrHeaderSize + vlen)) return false;
+        wr_le32(blob.data() + 0u, kXattrMagic);
+        wr_le32(blob.data() + 4u, usr::crc32c(~0u, val, vlen));
+        if (vlen > 0u) __builtin_memcpy(blob.data() + kXattrHeaderSize, val, vlen);
+        size_t w = 0u;
+        return write_file(xf, 0ULL, blob.data(), blob.size(), &w) && w == blob.size();
+    }
+
+    bool get_xattr(const Inode& ino, const char* name, size_t nlen, usr::Vec<uint8_t>& out) {
+        out.clear();
+        if (nlen == 0u || nlen > 255u) return false;
+        Inode xdir{}, xf{};
+        if (!find_xattr_dir(ino, &xdir) || !lookup(xdir, name, nlen, &xf) || xf.is_dir) return false;
+        if (xf.size < kXattrHeaderSize || xf.size > (1u << 20)) return false;
+        usr::Vec<uint8_t> blob;
+        size_t got = 0u;
+        if (!blob.resize(static_cast<size_t>(xf.size)) ||
+            !read_file(xf, 0ULL, blob.data(), blob.size(), &got) || got != blob.size()) {
+            return false;
+        }
+        if (rd_le32(blob.data() + 0u) != kXattrMagic) return false;
+        const size_t vlen = blob.size() - kXattrHeaderSize;
+        if (rd_le32(blob.data() + 4u) != usr::crc32c(~0u, blob.data() + kXattrHeaderSize, vlen)) return false;
+        return vlen == 0u || out.append(blob.data() + kXattrHeaderSize, vlen);
+    }
+
+    bool remove_xattr(const Inode& ino, const char* name, size_t nlen) {
+        if (read_only || nlen == 0u) return false;
+        Inode priv{}, xroot{}, xdir{};
+        if (!lookup(root_inode, kPrivDirName, sizeof(kPrivDirName) - 1u, &priv) || !priv.is_dir) return false;
+        if (!lookup(priv, "xattrs", 6u, &xroot) || !xroot.is_dir) return false;
+        char dname[24]{};
+        const size_t dlen = format_xattr_dir_name(ino.dir_id, ino.objectid, dname);
+        if (!lookup(xroot, dname, dlen, &xdir) || !xdir.is_dir) return false;
+        if (!unlink_in(xdir, name, nlen)) return false;
+        if (dir_is_empty(xdir)) (void)unlink_in(xroot, dname, dlen);
+        return true;
+    }
+
+    template <class Fn>
+    bool list_xattrs(const Inode& ino, Fn&& fn) {
+        Inode xdir{};
+        if (!find_xattr_dir(ino, &xdir)) return true;
+        return list_dir(xdir, [&](const char* name, size_t len, uint32_t, uint32_t) { fn(name, len); });
+    }
+
+    void remove_all_xattrs(const Inode& ino) {
+        if (read_only) return;
+        Inode priv{}, xroot{}, xdir{};
+        if (!lookup(root_inode, kPrivDirName, sizeof(kPrivDirName) - 1u, &priv) || !priv.is_dir) return;
+        if (ino.dir_id == priv.objectid || ino.objectid == priv.objectid) return;
+        if (!lookup(priv, "xattrs", 6u, &xroot) || !xroot.is_dir) return;
+        if (ino.dir_id == xroot.objectid || ino.objectid == xroot.objectid) return;
+        char dname[24]{};
+        const size_t dlen = format_xattr_dir_name(ino.dir_id, ino.objectid, dname);
+        if (!lookup(xroot, dname, dlen, &xdir) || !xdir.is_dir) return;
+        if (ino.dir_id == xdir.objectid || ino.objectid == xdir.objectid) return;
+
+        usr::Vec<char> names_buf;
+        usr::Vec<uint32_t> name_offs;
+        usr::Vec<uint16_t> name_lens;
+        (void)list_dir(xdir, [&](const char* nm, size_t len, uint32_t, uint32_t) {
+            const uint32_t off = static_cast<uint32_t>(names_buf.size());
+            if (names_buf.append(nm, len) && name_offs.push(off)) (void)name_lens.push(static_cast<uint16_t>(len));
+        });
+        for (size_t i = 0u; i < name_offs.size(); ++i) {
+            (void)unlink_in(xdir, names_buf.data() + name_offs[i], name_lens[i]);
+        }
+        if (dir_is_empty(xdir)) (void)unlink_in(xroot, dname, dlen);
     }
 
     // --- Create / Symlink / Hard Link / Unlink / Rename / Destroy ---
 
     bool create_entry(Inode& dir, const char* name, size_t nlen, uint16_t mode,
                       uint32_t uid, uint32_t gid, Inode* out,
-                      const char* link_target = nullptr, size_t target_len = 0u) {
+                      const char* link_target = nullptr, size_t target_len = 0u, uint32_t rdev = 0u) {
         if (read_only || !dir.is_dir || nlen == 0u || nlen > 255u) return false;
         if (dir_lookup(dir, name, nlen, nullptr, nullptr)) return false;
         if (!maybe_flush_pressure()) return false;
@@ -2012,16 +2401,19 @@ struct ReiserFs {
         if (oid == 0u) return false;
 
         const uint32_t now = now_sec();
+        const uint16_t ft = mode & 0170000u;
         Inode ino{};
         ino.dir_id = dir.objectid;
         ino.objectid = oid;
         ino.mode = mode;
         ino.uid = uid;
         ino.gid = gid;
+        ino.rdev = rdev;
         ino.atime = ino.mtime = ino.ctime = now;
         ino.sd_ver = key_fmt;
-        ino.is_dir = (mode & 0170000u) == 0040000u;
-        ino.is_symlink = (mode & 0170000u) == 0120000u;
+        ino.is_dir = ft == 0040000u;
+        ino.is_symlink = ft == 0120000u;
+        ino.is_fifo = ft == 0010000u;
         ino.nlink = ino.is_dir ? 2u : 1u;
 
         if (ino.is_dir) {
@@ -2075,6 +2467,8 @@ struct ReiserFs {
 
     bool destroy_inode(const Inode& ino) {
         if (read_only) return false;
+        remove_all_xattrs(ino);
+        remove_safe_link(ino);
         usr::Vec<Key> all_keys;
         usr::Vec<uint32_t> data_blks;
         if (!scan_items(Key{ino.dir_id, ino.objectid, 0ULL, kTypeStatData},
@@ -2111,7 +2505,7 @@ struct ReiserFs {
     }
 
     // Unlinks `name` from `dir`. If `defer_destroy` is true and target's nlink hits 0,
-    // keeps the inode on disk (caller destroys it on last close).
+    // writes a Linux-compatible unlink safe-link so crash recovery reclaims it if closed unexpectedly.
     bool unlink_in(Inode& dir, const char* name, size_t nlen, bool defer_destroy = false, Inode* unlinked_out = nullptr) {
         if (read_only || !dir.is_dir) return false;
         Inode target{};
@@ -2127,7 +2521,7 @@ struct ReiserFs {
 
         if (unlinked_out) *unlinked_out = target;
         if (target.nlink == 0u) {
-            if (defer_destroy) return write_inode(target);
+            if (defer_destroy) return write_inode(target) && add_safe_link(target);
             return destroy_inode(target);
         }
         return write_inode(target);
@@ -2232,6 +2626,10 @@ struct ReiserFs {
         read_only = !want_rw;
         if (!read_inode(kRootParentDirId, kRootObjectId, &root_inode) || !root_inode.is_dir) {
             return false;
+        }
+        if (!read_only && !finish_unfinished()) {
+            log_msg("reiserfs: orphan cleanup failed; mounting read-only");
+            read_only = true;
         }
 
         mounted = true;

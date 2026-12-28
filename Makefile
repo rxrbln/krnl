@@ -2722,7 +2722,7 @@ $(USER_DIR)/ext2_mkfs.fat.elf $(USER_DIR)/ext2_fsck.fat.elf: user/ext2bin/mkfs_f
 $(USER_DIR)/ext2_mkfs.exfat.elf $(USER_DIR)/ext2_fsck.exfat.elf: user/ext2bin/mkfs_exfat.h user/ext2bin/fsck_exfat.h user/ext2bin/exfat_upcase.h include/fs/fat.h
 $(USER_DIR)/ext2_mkfs.btrfs.elf $(USER_DIR)/ext2_fsck.btrfs.elf: user/ext2bin/mkfs_btrfs.h user/ext2bin/fsck_btrfs.h $(wildcard fs/btrfs-srv/*.h) include/crypto/sha256.h include/crypto/blake2.h include/crypto/block_hash.h user/common/crc32c.h user/common/compress.h user/common/decompress.h user/common/lru_cache.h user/common/mem.h
 $(USER_DIR)/ext2_mkfs.btrfs.elf $(USER_DIR)/ext2_fsck.btrfs.elf: private USER_CXXFLAGS += -I.
-$(USER_DIR)/ext2_mkfs.reiserfs.elf $(USER_DIR)/ext2_fsck.reiserfs.elf: user/ext2bin/mkfs_reiserfs.h user/ext2bin/fsck_reiserfs.h fs/reiserfs-srv/reiserfs.h include/fs/reiserfs.h user/common/lru_cache.h user/common/mem.h
+$(USER_DIR)/ext2_mkfs.reiserfs.elf $(USER_DIR)/ext2_fsck.reiserfs.elf: user/ext2bin/mkfs_reiserfs.h user/ext2bin/fsck_reiserfs.h fs/reiserfs-srv/reiserfs.h include/fs/reiserfs.h user/common/crc32c.h user/common/lru_cache.h user/common/mem.h
 $(USER_DIR)/ext2_mkfs.reiserfs.elf $(USER_DIR)/ext2_fsck.reiserfs.elf: private USER_CXXFLAGS += -I.
 
 $(USER_DIR)/ext2_tcpdump.elf $(USER_DIR)/ext2_fw.elf: user/common/ring_client.h $(ABI_HDRS)
@@ -2900,7 +2900,7 @@ $(USER_DIR)/btrfs-srv.elf: fs/btrfs-srv/main.cc user/common/access.h user/common
 	$(CXX) $(USER_CXXFLAGS) -c fs/btrfs-srv/main.cc -o $(USER_DIR)/btrfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/btrfs-srv.o $(USER_LIB)
 
-$(USER_DIR)/reiserfs-srv.elf: fs/reiserfs-srv/main.cc fs/reiserfs-srv/reiserfs.h include/fs/reiserfs.h user/common/access.h user/common/path_walk.h user/common/lru_cache.h user/common/sort.h user/common/klog.h user/common/fs_space.h user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h user/common/pm_hook.h user/common/stop.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/reiserfs-srv.elf: fs/reiserfs-srv/main.cc fs/reiserfs-srv/reiserfs.h include/fs/reiserfs.h user/common/access.h user/common/path_walk.h user/common/crc32c.h user/common/record_lock.h user/common/lru_cache.h user/common/sort.h user/common/klog.h user/common/fs_space.h user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h user/common/pm_hook.h user/common/stop.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/reiserfs-srv/main.cc -o $(USER_DIR)/reiserfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/reiserfs-srv.o $(USER_LIB)

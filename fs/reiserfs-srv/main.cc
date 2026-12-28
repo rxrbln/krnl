@@ -13,6 +13,7 @@
 #include "common/open_files.h"
 #include "common/path_walk.h"
 #include "common/pm_hook.h"
+#include "common/record_lock.h"
 #include "common/ring_client.h"
 #include "common/stop.h"
 
@@ -152,12 +153,17 @@ using Walked = usr::Walked<reiserfs::Inode>;
 struct OpenFid {
     bool            used = false;
     bool            is_ctl = false;
+    bool            readable = false;
     bool            writable = false;
+    bool            lost = false;
+    bool            has_ctl_reply = false;
     reiserfs::Inode inode{};
 };
 
 usr::OpenFiles<OpenFid> g_fids;
 usr::ClientChains g_chains;
+usr::RecordLocks g_locks;
+usr::Vec<char> g_ctl_reply;
 
 bool is_inode_open(const reiserfs::Inode& ino) {
     for (size_t i = 0; i < g_fids.size(); ++i) {
@@ -174,17 +180,86 @@ void refresh_open_inodes(const reiserfs::Inode& updated) {
     }
 }
 
-void close_fid(reiserfs::ReiserFs& fs, uint32_t fid) {
-    if (!g_fids.open(fid)) return;
-    const OpenFid f = g_fids[fid - 1u];
-    g_fids.close(fid);
-    if (f.is_ctl || fs.read_only) return;
-    if (!is_inode_open(f.inode)) {
-        reiserfs::Inode cur{};
-        if (fs.read_inode(f.inode.dir_id, f.inode.objectid, &cur) && cur.nlink == 0u) {
-            (void)fs.destroy_inode(cur);
+void reload_open_inodes(reiserfs::ReiserFs& fs) {
+    for (size_t i = 0; i < g_fids.size(); ++i) {
+        OpenFid& f = g_fids[i];
+        if (f.used && !f.is_ctl) {
+            f.lost = !fs.read_inode(f.inode.dir_id, f.inode.objectid, &f.inode);
         }
     }
+}
+
+void close_fid(reiserfs::ReiserFs& fs, uint32_t fid, uint32_t client_id) {
+    if (!g_fids.open(fid)) return;
+    const OpenFid f = g_fids[fid - 1u];
+    if (!f.is_ctl) usr::drop_locks(g_locks, Tree::number(f.inode), client_id);
+    g_fids.close(fid);
+    if (f.is_ctl || f.lost || fs.read_only) return;
+    if (!is_inode_open(f.inode)) {
+        reiserfs::Inode cur{};
+        if (fs.read_inode(f.inode.dir_id, f.inode.objectid, &cur)) {
+            if (cur.nlink == 0u) (void)fs.destroy_inode(cur);
+            else if (f.writable) (void)fs.pack_tail(cur);
+        }
+    }
+}
+
+struct CtlWord {
+    const char* text;
+    size_t      len;
+};
+
+int32_t run_ctl_command(Tree& tree, const usr::Client& who, OpenFid& ctl, const char* text, size_t size) {
+    reiserfs::ReiserFs& fs = tree.fs;
+    usr::Vec<char> line;
+    usr::Vec<CtlWord> words;
+    if (!line.append(text, size)) return abi::kErrNoMem;
+    for (size_t start = 0, i = 0; i <= line.size(); ++i) {
+        if (i < line.size() && line[i] != '\0') continue;
+        if ((i < line.size() || i > start) && !words.push(CtlWord{line.data() + start, i - start})) return abi::kErrNoMem;
+        start = i + 1;
+    }
+    if (words.size() < 2u) return abi::kErrInval;
+    const auto is = [&](const auto& cmd) { return usr::str_eq(words[0].text, words[0].len, cmd); };
+    const char* sub = words[1].text;
+    size_t slen = words[1].len;
+    skip_mount(tree.at, sub, slen);
+    Walked at;
+    const int32_t st = usr::walk(tree, who, sub, slen, true, at);
+    if (st < 0) return st;
+
+    ctl.has_ctl_reply = false;
+    g_ctl_reply.clear();
+
+    if (is("xattr-set")) {
+        if (fs.read_only || !who.may(Tree::owner(at.node), usr::kMayWrite)) return abi::kErrPerm;
+        if (words.size() != 4u || words[2].len == 0u) return abi::kErrInval;
+        return fs.set_xattr(at.node, words[2].text, words[2].len,
+                            reinterpret_cast<const uint8_t*>(words[3].text), words[3].len) ? abi::kErrOk : abi::kErrIo;
+    }
+    if (is("xattr-get")) {
+        if (words.size() != 3u || words[2].len == 0u) return abi::kErrInval;
+        usr::Vec<uint8_t> val;
+        if (!fs.get_xattr(at.node, words[2].text, words[2].len, val)) return abi::kErrNoEnt;
+        if (!val.empty() && !g_ctl_reply.append(reinterpret_cast<const char*>(val.data()), val.size())) return abi::kErrNoMem;
+        ctl.has_ctl_reply = true;
+        return abi::kErrOk;
+    }
+    if (is("xattr-del")) {
+        if (fs.read_only || !who.may(Tree::owner(at.node), usr::kMayWrite)) return abi::kErrPerm;
+        if (words.size() != 3u || words[2].len == 0u) return abi::kErrInval;
+        return fs.remove_xattr(at.node, words[2].text, words[2].len) ? abi::kErrOk : abi::kErrNoEnt;
+    }
+    if (is("xattr-list")) {
+        if (words.size() != 2u) return abi::kErrInval;
+        if (!fs.list_xattrs(at.node, [&](const char* nm, size_t nlen) {
+                (void)g_ctl_reply.append(nm, nlen);
+                (void)g_ctl_reply.push('\n');
+            })) return abi::kErrIo;
+        ctl.has_ctl_reply = true;
+        return abi::kErrOk;
+    }
+    return abi::kErrInval;
 }
 
 bool describe(const reiserfs::ReiserFs& fs, usr::Vec<char>& out) {
@@ -200,10 +275,38 @@ bool describe(const reiserfs::ReiserFs& fs, usr::Vec<char>& out) {
 
 int32_t file_control(Tree& tree, abi::IoRing& ring, const abi::IpcMsg& msg, abi::FileControl op) {
     using Op = abi::FileControl;
-    if (op == Op::kGetLock || op == Op::kSetLock) return abi::kErrNotImpl;
     char* const page = map_client_shm(ring, static_cast<uint32_t>(msg.file_offset >> 32), 0, 4096);
     if (!page) return abi::kErrInval;
     const usr::Client who(ring, msg);
+
+    if (op == Op::kGetLock || op == Op::kSetLock) {
+        if (msg.fid == 0 || !g_fids.open(msg.fid)) return abi::kErrBadFd;
+        const OpenFid& f = g_fids[msg.fid - 1u];
+        if (f.is_ctl) return abi::kErrNotImpl;
+        if (f.lost) return abi::kErrIo;
+        return usr::file_lock(g_locks, Tree::number(f.inode), msg.client_id, op, page, f.readable, f.writable);
+    }
+
+    if (op == Op::kMkfifo) {
+        if (tree.fs.read_only) return usr::refuse_change<reiserfs::Inode>(tree, ring, msg);
+        if (msg.fid != 0) return abi::kErrInval;
+        const usr::IpcPathView pv(ring, msg);
+        if (!pv.ok()) return abi::kErrInval;
+        const char* sub = pv.data();
+        size_t slen = pv.len();
+        skip_mount(tree.at, sub, slen);
+        Walked at;
+        const int32_t st = usr::may_create(tree, who, usr::walk(tree, who, sub, slen, false, at), at);
+        if (st < 0) return st;
+        abi::FileAttributes a{};
+        __builtin_memcpy(&a, page, sizeof(a));
+        const usr::Owner f = who.creates(Tree::owner(at.dir), a.mode & 0777u, false);
+        if (!tree.fs.create_entry(at.dir, at.name, at.len, static_cast<uint16_t>(0010000u | f.mode), f.uid, f.gid, nullptr)) {
+            return abi::kErrIo;
+        }
+        if (Tree::same(at.dir, tree.fs.root_inode)) tree.fs.root_inode = at.dir;
+        return abi::kErrOk;
+    }
 
     if (op == Op::kSymlink) {
         if (tree.fs.read_only) return usr::refuse_change<reiserfs::Inode>(tree, ring, msg);
@@ -220,8 +323,10 @@ int32_t file_control(Tree& tree, abi::IoRing& ring, const abi::IpcMsg& msg, abi:
         const int32_t st = usr::may_create(tree, who, usr::walk(tree, who, sub, slen, false, at), at);
         if (st < 0) return st;
         const usr::Owner f = who.creates(Tree::owner(at.dir), 0777u, false);
-        return tree.fs.create_entry(at.dir, at.name, at.len, static_cast<uint16_t>(0120000u | f.mode),
-                                    f.uid, f.gid, nullptr, page, tlen) ? abi::kErrOk : abi::kErrIo;
+        if (!tree.fs.create_entry(at.dir, at.name, at.len, static_cast<uint16_t>(0120000u | f.mode),
+                                  f.uid, f.gid, nullptr, page, tlen)) return abi::kErrIo;
+        if (Tree::same(at.dir, tree.fs.root_inode)) tree.fs.root_inode = at.dir;
+        return abi::kErrOk;
     }
 
     Walked at;
@@ -229,6 +334,7 @@ int32_t file_control(Tree& tree, abi::IoRing& ring, const abi::IpcMsg& msg, abi:
     if (msg.fid != 0) {
         if (!g_fids.open(msg.fid)) return abi::kErrBadFd;
         if (g_fids[msg.fid - 1u].is_ctl) return abi::kErrNotImpl;
+        if (g_fids[msg.fid - 1u].lost) return abi::kErrIo;
         n = g_fids[msg.fid - 1u].inode;
         if (!tree.fs.read_inode(n.dir_id, n.objectid, &n)) return abi::kErrIo;
     } else {
@@ -334,7 +440,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
 
     Tree tree{fs, at};
     abi::IpcMsg msg{};
-    bool ending = false;
+    bool ending = false, was_aborted = false;
     uint64_t commit_at = 0;
 
     for (;;) {
@@ -351,6 +457,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             else wait_ms = static_cast<uint32_t>((commit_at - now) / 1000u) + 1u;
         }
         if (!fs.dirty) commit_at = 0;
+        if (fs.aborted && !was_aborted) reload_open_inodes(fs), was_aborted = true;
 
         abi::Sqe recv_sq = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg),
                                          wait_ms ? abi::kIpcRecvTimeout : 0u, 104);
@@ -380,7 +487,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             reply_status = abi::kErrNoEnt;
         } else if (ch && ch->err < 0) {
             if (op == static_cast<uint32_t>(abi::OpCode::kClose) && use_last_fid && g_fids.open(ch->fid)) {
-                close_fid(fs, ch->fid);
+                close_fid(fs, ch->fid, msg.client_id);
                 ch->fid = 0;
             }
             reply_status = ch->err;
@@ -398,25 +505,28 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                     const int32_t slot = g_fids.free_slot();
                     if (slot < 0) reply_status = abi::kErrNoMem;
                     else {
-                        g_fids[slot] = OpenFid{true, true, (msg.file_offset & abi::kOpenWrite) != 0, reiserfs::Inode{}};
+                        g_fids[slot] = OpenFid{true, true, true, (msg.file_offset & abi::kOpenWrite) != 0, false, false, reiserfs::Inode{}};
                         reply_status = slot + 1;
                     }
                 } else {
-                    const bool want_write = (msg.file_offset & abi::kOpenWrite) != 0;
-                    const bool want_create = (msg.file_offset & abi::kOpenCreate) != 0;
-                    const bool want_trunc = (msg.file_offset & abi::kOpenTrunc) != 0;
+                    const auto flags = static_cast<uint32_t>(msg.file_offset);
+                    const bool want_write = (flags & abi::kOpenWrite) != 0;
+                    const bool want_read = (flags & abi::kOpenRead) != 0 || !want_write;
+                    const bool want_create = (flags & abi::kOpenCreate) != 0;
+                    const bool want_trunc = (flags & abi::kOpenTrunc) != 0;
                     reiserfs::Inode unused{};
                     if ((want_write || want_create || want_trunc) && fs.read_only) {
                         reply_status = usr::open_read_only(tree, usr::Client(ring, msg), sub, slen, msg.file_offset, unused);
                         if (reply_status == abi::kErrOk) reply_status = abi::kErrPerm;
                     } else {
                         const usr::Client who(ring, msg);
-                        const auto flags = static_cast<uint32_t>(msg.file_offset);
                         Walked w;
                         const int32_t found = usr::walk(tree, who, sub, slen, abi::follow_open(flags), w);
                         reiserfs::Inode& ent = w.node;
                         reply_status = usr::may_open(tree, who, found, w, flags);
-                        if (reply_status == abi::kErrOk && found < 0) {
+                        if (reply_status == abi::kErrOk && found == abi::kErrOk && ent.is_fifo && is_linked) {
+                            reply_status = abi::kErrNoBatch;
+                        } else if (reply_status == abi::kErrOk && found < 0) {
                             const usr::Owner f = who.creates(Tree::owner(w.dir), abi::creation_mode(flags, 0644u), false);
                             if (!fs.create_entry(w.dir, w.name, w.len, static_cast<uint16_t>(0100000u | f.mode), f.uid, f.gid, &ent)) {
                                 reply_status = abi::kErrIo;
@@ -425,15 +535,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                             }
                         } else if (reply_status == abi::kErrOk && ent.is_dir && want_write) {
                             reply_status = abi::kErrPerm;
-                        } else if (reply_status == abi::kErrOk && !ent.is_dir && want_trunc) {
+                        } else if (reply_status == abi::kErrOk && !ent.is_dir && !ent.is_fifo && want_trunc) {
                             if (!fs.truncate_file(ent, 0)) reply_status = abi::kErrIo;
                             else refresh_open_inodes(ent);
                         }
                         const int32_t slot = reply_status == abi::kErrOk ? g_fids.free_slot() : 0;
                         if (slot < 0) reply_status = abi::kErrNoMem;
                         else if (reply_status == abi::kErrOk) {
-                            g_fids[slot] = OpenFid{true, false, want_write, ent};
+                            g_fids[slot] = OpenFid{true, false, want_read, want_write, false, false, ent};
                             reply_status = slot + 1;
+                            if (ent.is_fifo) {
+                                reply_sq.aux[0] = abi::kReplyFifo;
+                                reply_sq.aux[1] = Tree::number(ent);
+                            }
                         }
                     }
                 }
@@ -456,13 +570,23 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                 if (!dst) {
                     reply_status = abi::kErrInval;
                 } else if (g_fids[fid - 1u].is_ctl) {
-                    usr::Vec<char> info;
-                    reply_status = describe(fs, info)
-                        ? static_cast<int32_t>(usr::read_slice(info.data(), info.size(), msg.file_offset, dst + msg.shm_offset, msg.len))
-                        : static_cast<int32_t>(abi::kErrNoMem);
+                    if (g_fids[fid - 1u].has_ctl_reply) {
+                        reply_status = static_cast<int32_t>(usr::read_slice(g_ctl_reply.data(), g_ctl_reply.size(),
+                                                                            msg.file_offset, dst + msg.shm_offset, msg.len));
+                    } else {
+                        usr::Vec<char> info;
+                        reply_status = describe(fs, info)
+                            ? static_cast<int32_t>(usr::read_slice(info.data(), info.size(), msg.file_offset, dst + msg.shm_offset, msg.len))
+                            : static_cast<int32_t>(abi::kErrNoMem);
+                    }
+                } else if (g_fids[fid - 1u].lost) {
+                    reply_status = abi::kErrIo;
                 } else if (g_fids[fid - 1u].inode.is_dir) {
+                    const bool is_root_dir = Tree::same(g_fids[fid - 1u].inode, fs.root_inode);
                     reply_status = g_fids.read_dir(fid, msg.file_offset, dst + msg.shm_offset, msg.len, [&](usr::DirText& out) {
                         return fs.list_dir(g_fids[fid - 1u].inode, [&](const char* name, size_t len, uint32_t td, uint32_t to) {
+                            if (is_root_dir && len == sizeof(reiserfs::kPrivDirName) - 1u &&
+                                __builtin_memcmp(name, reiserfs::kPrivDirName, len) == 0) return;
                             reiserfs::Inode child{};
                             const bool is_dir = fs.read_inode(td, to, &child) && child.is_dir;
                             out.add(name, len, is_dir);
@@ -513,8 +637,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                             reply_status = static_cast<int32_t>(wlen);
                         }
                     } else {
-                        reply_status = abi::kErrInval;
+                        reply_status = run_ctl_command(tree, usr::Client(ring, msg), g_fids[fid - 1u], src, wlen);
+                        if (reply_status == abi::kErrOk) reply_status = static_cast<int32_t>(wlen);
                     }
+                } else if (g_fids[fid - 1u].lost) {
+                    reply_status = abi::kErrIo;
                 } else if (fs.read_only || !g_fids[fid - 1u].writable || g_fids[fid - 1u].inode.is_dir) {
                     reply_status = abi::kErrPerm;
                 } else {
@@ -532,6 +659,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         } else if (op == static_cast<uint32_t>(abi::OpCode::kFtruncate)) {
             if (fs.read_only) reply_status = abi::kErrPerm;
             else if (!g_fids.open(msg.fid) || !g_fids[msg.fid - 1u].writable) reply_status = abi::kErrBadFd;
+            else if (g_fids[msg.fid - 1u].lost) reply_status = abi::kErrIo;
             else if (g_fids[msg.fid - 1u].is_ctl || g_fids[msg.fid - 1u].inode.is_dir) reply_status = abi::kErrInval;
             else {
                 OpenFid& f = g_fids[msg.fid - 1u];
@@ -659,9 +787,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                 ? (fs.commit_transaction() ? abi::kErrOk : abi::kErrIo)
                 : file_control(tree, ring, msg, fop);
         } else if (op == static_cast<uint32_t>(abi::OpCode::kDropLocks)) {
-            // no advisory locks
+            if (g_fids.open(msg.fid) && !g_fids[msg.fid - 1u].is_ctl) {
+                usr::drop_locks(g_locks, Tree::number(g_fids[msg.fid - 1u].inode), msg.client_id);
+            }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
-            close_fid(fs, msg.fid);
+            close_fid(fs, msg.fid, msg.client_id);
             if (use_last_fid && ch) ch->fid = 0;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kStat)) {
             usr::IpcPathView pv(ring, msg);
@@ -689,7 +819,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             if (!found) {
                 if (reply_status == abi::kErrOk) reply_status = abi::kErrNoEnt;
             } else {
-                const uint32_t kind = is_ctl ? 4u : (ent.is_dir ? 2u : (ent.is_symlink ? 3u : 1u));
+                const uint32_t kind = is_ctl ? 4u : (ent.is_dir ? 2u : (ent.is_symlink ? 3u : (ent.is_fifo ? 5u : 1u)));
                 const uint64_t size64 = (is_ctl || ent.is_dir) ? 0ULL : ent.size;
                 const uint32_t size32 = size64 > 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<uint32_t>(size64);
                 abi::StatInfo st{};

@@ -6,7 +6,9 @@
 
 #include "common/read_all.h"
 #include "abi/endian.h"
+#include "fs/btrfs.h"
 #include "fs/ext2.h"
+#include "fs/reiserfs.h"
 
 namespace usr {
 
@@ -41,22 +43,42 @@ inline bool served(const char* mounts, const char* at) {
     return false;
 }
 
-// UUID= and LABEL= of ext2, ext3 and ext4
-inline bool super_matches(const uint8_t* sb, const char* want, bool label) {
-    if (abi::rd_le16(sb + ext2::kSbMagic) != ext2::kMagic) return false;
+inline bool uuid_matches(const uint8_t* raw_uuid, const char* want) {
     const size_t n = cstr_len(want);
-    if (label) {
-        const char* name = reinterpret_cast<const char*>(sb + ext2::kSbVolumeName);
-        return n > 0 && n <= 16u && same(name, want, n, false) && (n == 16u || name[n] == 0);
-    }
     char text[36];
     size_t at = 0;
     for (uint32_t i = 0; i < 16u; ++i) {
         if (i == 4u || i == 6u || i == 8u || i == 10u) text[at++] = '-';
-        const uint8_t b = sb[ext2::kSbUuid + i];
+        const uint8_t b = raw_uuid[i];
         text[at++] = "0123456789abcdef"[b >> 4], text[at++] = "0123456789abcdef"[b & 15u];
     }
     return n == sizeof(text) && same(text, want, n, true);
+}
+
+inline bool label_matches(const uint8_t* raw_label, size_t max_len, const char* want) {
+    const size_t n = cstr_len(want);
+    const char* name = reinterpret_cast<const char*>(raw_label);
+    return n > 0 && n <= max_len && same(name, want, n, false) && (n == max_len || name[n] == 0);
+}
+
+// UUID= and LABEL= of ext2, ext3 and ext4 (1024-byte superblock at offset 1024)
+inline bool super_matches(const uint8_t* sb, const char* want, bool label) {
+    if (abi::rd_le16(sb + ext2::kSbMagic) != ext2::kMagic) return false;
+    return label ? label_matches(sb + ext2::kSbVolumeName, 16u, want)
+                 : uuid_matches(sb + ext2::kSbUuid, want);
+}
+
+// UUID= and LABEL= of btrfs and ReiserFS v3.6 (4096-byte superblock at offset 65536)
+inline bool super_matches_64k(const uint8_t* sb, const char* want, bool label) {
+    if (abi::rd_le64(sb + btrfs::kSuperMagicAt) == btrfs::kSuperMagic) {
+        return label ? label_matches(sb + btrfs::kSuperLabel, btrfs::kSuperLabelSize, want)
+                     : uuid_matches(sb + btrfs::kSuperFsid, want);
+    }
+    if (reiserfs::magic_is_v2(sb)) {
+        return label ? label_matches(sb + reiserfs::kSbLabel, 16u, want)
+                     : uuid_matches(sb + reiserfs::kSbUuid, want);
+    }
+    return false;
 }
 
 } // namespace volume
@@ -89,8 +111,13 @@ inline bool find_volume(abi::IoRing& ring, const char* spec, char (&path)[kDevic
         name[n] = 0;
         const int32_t fd = p9_open(ring, name, abi::kOpenRead);
         if (fd < 0) return;
-        const bool ok = page.read(fd, ext2::kSuperOffset, true, 1024) == 1024 &&
-                        volume::super_matches(reinterpret_cast<const uint8_t*>(page.data()), uuid ? uuid : label, label != nullptr);
+        const char* const want = uuid ? uuid : label;
+        const bool is_label = label != nullptr;
+        bool ok = page.read(fd, ext2::kSuperOffset, true, 1024) == 1024 &&
+                  volume::super_matches(reinterpret_cast<const uint8_t*>(page.data()), want, is_label);
+        if (!ok && page.read(fd, btrfs::kSuperblockOffset, true, 4096) == 4096) {
+            ok = volume::super_matches_64k(reinterpret_cast<const uint8_t*>(page.data()), want, is_label);
+        }
         close(ring, fd);
         if (ok && ++found == 1u) __builtin_memcpy(path, name, n + 1u);
     };

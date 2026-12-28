@@ -74,9 +74,13 @@ constexpr uint32_t kHashTea         = 1u;
 constexpr uint32_t kHashYura        = 2u;
 constexpr uint32_t kHashR5          = 3u;
 
-// Well-known object IDs
+// Well-known object IDs & Linux ReiserFS safe-link / xattr constants
 constexpr uint32_t kRootParentDirId = 1u;
 constexpr uint32_t kRootObjectId    = 2u;
+constexpr uint32_t kSafeLinkDirId   = 0xFFFFFFFFu;
+constexpr uint32_t kXattrMagic      = 0x52465841u; // "AFXR" (REISERFS_XATTR_MAGIC)
+constexpr size_t   kXattrHeaderSize = 8u;          // u32 h_magic + u32 h_hash
+constexpr char     kPrivDirName[]   = ".reiserfs_priv";
 
 // Tree structure constants
 constexpr uint16_t kLeafLevel       = 1u;
