@@ -120,6 +120,7 @@ void run_timers() {
         NicBus bus;
         uint32_t unit;
         uint8_t mac[6];
+        bool mastering = false;
     };
     Vec<Adapter> expected;
     bool captured = false, resumed = true, missing_usb = false;
@@ -136,6 +137,11 @@ void run_timers() {
                         if (ifc->up && (nic->bus == NicBus::kUsb || nic->bus == NicBus::kPci)) {
                             Adapter a{nic->bus, nic->unit, {}};
                             __builtin_memcpy(a.mac, nic->mac, sizeof(a.mac));
+                            if (a.bus == NicBus::kPci) {
+                                uint16_t cmd = 0;
+                                if (!usr::pci_cfg_read16(g_ring, a.unit, abi::kPciRegCommand, &cmd) || cmd == 0xFFFFu) captured = false;
+                                else a.mastering = (cmd & abi::kPciCmdBusMaster) != 0;
+                            }
                             if (!expected.push(a)) captured = false;
                         }
                         if (ifc->nic->suspend) {
@@ -156,9 +162,21 @@ void run_timers() {
                             (void)usr::pci_set_power_state(g_ring, ifc->nic->unit, 0u);
                         }
                         if (ifc->up && ifc->nic->resume) {
-                            if (!ifc->nic->resume(ifc->nic, g_ring)) resumed = false;
-                            ifc->nic->pm_suspended = false;
+                            const bool ok = ifc->nic->resume(ifc->nic, g_ring);
+                            if (!ok) {
+                                usr::KlogLine(g_ring).s("net-srv: resume failed for ").s(ifc->name);
+                                resumed = false;
+                            }
+                            // A reset can lose association or change the attached network.
+                            // Recheck carrier and renew DHCP after the next link-up.
+                            if (ifc->nic->pm_suspended && ifc->link && ifc->nic->bus == NicBus::kPci) {
+                                ifc->link = false;
+                                if (ifc->bond_master) bond_select(ifc->bond_master);
+                                else link_changed(ifc);
+                            }
+                            ifc->nic->pm_suspended = !ok;
                             ifc->link_at = g_now;
+                            wake_at(g_now);
                         } else if (!ifc->up && ifc->nic->pm_suspended && ifc->nic->bus == NicBus::kPci) {
                             // Keep administratively downed NIC parked in D3hot across S3 wake.
                             (void)usr::pci_set_power_state(g_ring, ifc->nic->unit, 3u);
@@ -190,6 +208,12 @@ void run_timers() {
                             uint32_t id = 0;
                             if (!usr::pci_cfg_read32(g_ring, found->unit, 0, &id) || id == ~0u || !id)
                                 return abi::kErrReset;
+                            uint16_t cmd = 0;
+                            if (a.mastering && (!usr::pci_cfg_read16(g_ring, found->unit, abi::kPciRegCommand, &cmd) ||
+                                                 cmd == 0xFFFFu || !(cmd & abi::kPciCmdBusMaster))) {
+                                usr::KlogLine(g_ring).s("net-srv: bus mastering lost on PCI ").x(a.unit);
+                                return abi::kErrReset;
+                            }
                         }
                         // No carrier or association is normal for an idle adapter.
                         if (found->wifi && found->wifi->status) {
