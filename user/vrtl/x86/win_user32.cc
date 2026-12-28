@@ -55,7 +55,31 @@ void Win::pump_window_events() {
     if (!_window) return;
     _window->events([&](const abi::WmEvent& e) {
         const uint32_t now_ms = tick_ms();
-        const uint32_t target_hwnd = !_dlg_stack.empty() ? _dlg_stack.back().hdlg : _main_hwnd;
+        const uint32_t target_hwnd = !_dlg_stack.empty() ? _dlg_stack.back().hdlg : (_active_hwnd ? _active_hwnd : _main_hwnd);
+        auto mouse_target = [&](int32_t sx, int32_t sy, int32_t& lx, int32_t& ly) -> uint32_t {
+            uint32_t h = target_hwnd;
+            if (h && _dlg_stack.empty()) {
+                if (HandleObj* po = get_handle(h, HandleKind::kWindow); po && po->wnd) {
+                    for (size_t i = po->wnd->children.size(); i-- > 0;) {
+                        const uint32_t ch = po->wnd->children[i];
+                        HandleObj* co = get_handle(ch, HandleKind::kWindow);
+                        if (!co || !co->wnd || !co->wnd->visible || !co->wnd->enabled) continue;
+                        int32_t ox = 0, oy = 0;
+                        wnd_screen_origin(ch, ox, oy);
+                        if (sx >= ox && sx < ox + co->wnd->w && sy >= oy && sy < oy + co->wnd->h) {
+                            lx = sx - ox;
+                            ly = sy - oy;
+                            return ch;
+                        }
+                    }
+                }
+            }
+            int32_t ox = 0, oy = 0;
+            if (h && _dlg_stack.empty()) wnd_screen_origin(h, ox, oy);
+            lx = sx - ox;
+            ly = sy - oy;
+            return h;
+        };
         if (e.type == static_cast<uint16_t>(abi::WmEvType::kClose)) {
             if (target_hwnd) push_msg({target_hwnd, kWmClose, 0, 0, now_ms, _cursor_x, _cursor_y, 0});
             _quit_posted = true;
@@ -66,28 +90,34 @@ void Win::pump_window_events() {
             const uint8_t vk = evdev_to_vk(e.a);
             const bool down = e.b != 0;
             if (vk) _key_state[vk] = down ? 0x80u : 0x00u;
-            if (target_hwnd && vk) {
+            const uint32_t key_hwnd = (_dlg_stack.empty() && _focus_hwnd && get_handle(_focus_hwnd, HandleKind::kWindow))
+                                          ? _focus_hwnd : target_hwnd;
+            if (key_hwnd && vk) {
                 const uint32_t ascii = (down && e.c >= 0x20 && e.c < 0x7F) ? static_cast<uint32_t>(e.c) : 0u;
-                push_msg({target_hwnd, down ? kWmKeyDown : kWmKeyUp, vk, 1u, now_ms, _cursor_x, _cursor_y, ascii});
+                push_msg({key_hwnd, down ? kWmKeyDown : kWmKeyUp, vk, 1u, now_ms, _cursor_x, _cursor_y, ascii});
             }
             return;
         }
         if (e.type == static_cast<uint16_t>(abi::WmEvType::kPointerMove)) {
             _cursor_x = e.a;
             _cursor_y = e.b;
-            const uint32_t lp = (static_cast<uint32_t>(_cursor_y & 0xFFFF) << 16) | static_cast<uint32_t>(_cursor_x & 0xFFFF);
-            if (target_hwnd) push_msg({target_hwnd, kWmMouseMove, 0, lp, now_ms, _cursor_x, _cursor_y, 0});
+            int32_t lx = _cursor_x, ly = _cursor_y;
+            const uint32_t mh = mouse_target(_cursor_x, _cursor_y, lx, ly);
+            const uint32_t lp = (static_cast<uint32_t>(ly & 0xFFFF) << 16) | static_cast<uint32_t>(lx & 0xFFFF);
+            if (mh) push_msg({mh, kWmMouseMove, 0, lp, now_ms, _cursor_x, _cursor_y, 0});
             return;
         }
         if (e.type == static_cast<uint16_t>(abi::WmEvType::kPointerBtn)) {
             _cursor_x = e.c;
             _cursor_y = e.d;
             const bool down = e.b != 0;
-            const uint32_t lp = (static_cast<uint32_t>(_cursor_y & 0xFFFF) << 16) | static_cast<uint32_t>(_cursor_x & 0xFFFF);
+            int32_t lx = _cursor_x, ly = _cursor_y;
+            const uint32_t mh = mouse_target(_cursor_x, _cursor_y, lx, ly);
+            const uint32_t lp = (static_cast<uint32_t>(ly & 0xFFFF) << 16) | static_cast<uint32_t>(lx & 0xFFFF);
             uint32_t msg = 0;
             if (e.a == 0) { msg = down ? kWmLButtonDown : kWmLButtonUp; _key_state[0x01] = down ? 0x80u : 0u; }
             else if (e.a == 1) { msg = down ? kWmRButtonDown : kWmRButtonUp; _key_state[0x02] = down ? 0x80u : 0u; }
-            if (target_hwnd && msg) push_msg({target_hwnd, msg, down ? 1u : 0u, lp, now_ms, _cursor_x, _cursor_y, 0});
+            if (mh && msg) push_msg({mh, msg, down ? 1u : 0u, lp, now_ms, _cursor_x, _cursor_y, 0});
         }
     });
 }
@@ -114,13 +144,144 @@ void Win::pump_timers() {
     }
 }
 
-uint32_t Win::api_def_wndproc(Machine&, abi::x86::VmRegs& regs) {
-    const uint32_t msg = arg(regs, 1);
+uint32_t Win::def_wndproc_dispatch(abi::x86::VmRegs& regs, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+    if (msg == 0x0081u /* WM_NCCREATE */) return 1u;
     if (msg == kWmClose) {
         _quit_posted = true;
         _quit_code = 0;
+        return 0u;
     }
-    return 0;
+    HandleObj* o = get_handle(hwnd, HandleKind::kWindow);
+    if (!o || !o->wnd) return 0u;
+    WinWnd& w = *o->wnd;
+    if (msg == 0x000Cu /* WM_SETTEXT */) { w.title = read_cstr(lp); queue_paint_tree(hwnd); return 1u; }
+    if (msg == 0x000Du /* WM_GETTEXT */) return write_cstr(lp, wp, w.title);
+    if (msg == 0x000Eu /* WM_GETTEXTLENGTH */) return static_cast<uint32_t>(w.title.size());
+    if (w.class_name == "button" || w.class_name == "#128") {
+        if (msg == 0x0007u /* WM_SETFOCUS */) {
+            if (w.parent && (w.style & 0x4000u /* BS_NOTIFY */)) {
+                push_msg({w.parent, 0x0111u /* WM_COMMAND */, (6u << 16) | (w.ctrl_id & 0xFFFFu), hwnd, tick_ms(), _cursor_x, _cursor_y, 0});
+            }
+            queue_paint_tree(hwnd);
+            return 0u;
+        }
+        if (msg == 0x0008u /* WM_KILLFOCUS */) {
+            if (w.parent && (w.style & 0x4000u /* BS_NOTIFY */)) {
+                push_msg({w.parent, 0x0111u /* WM_COMMAND */, (7u << 16) | (w.ctrl_id & 0xFFFFu), hwnd, tick_ms(), _cursor_x, _cursor_y, 0});
+            }
+            queue_paint_tree(hwnd);
+            return 0u;
+        }
+        if (msg == kWmLButtonDown) {
+            const uint32_t old_f = _focus_hwnd;
+            if (old_f != hwnd) {
+                _focus_hwnd = hwnd;
+                if (old_f) push_msg({old_f, 0x0008u /* WM_KILLFOCUS */, hwnd, 0u, tick_ms(), _cursor_x, _cursor_y, 0});
+                push_msg({hwnd, 0x0007u /* WM_SETFOCUS */, old_f, 0u, tick_ms(), _cursor_x, _cursor_y, 0});
+            }
+            queue_paint_tree(hwnd);
+            return 0u;
+        }
+        if (msg == 0x0203u /* WM_LBUTTONDBLCLK */) {
+            if (w.parent && (w.style & 0x4000u /* BS_NOTIFY */)) {
+                push_msg({w.parent, 0x0111u /* WM_COMMAND */, (5u << 16) | (w.ctrl_id & 0xFFFFu), hwnd, tick_ms(), _cursor_x, _cursor_y, 0});
+            }
+            return 0u;
+        }
+        if (msg == kWmLButtonUp) {
+            if (w.parent) {
+                push_msg({w.parent, 0x0111u /* WM_COMMAND */, w.ctrl_id & 0xFFFFu, hwnd, tick_ms(), _cursor_x, _cursor_y, 0});
+            }
+            return 0u;
+        }
+        if (msg == kWmKeyDown && (wp == 0x20u || wp == 0x0Du)) {
+            if (w.parent) {
+                push_msg({w.parent, 0x0111u /* WM_COMMAND */, w.ctrl_id & 0xFFFFu, hwnd, tick_ms(), _cursor_x, _cursor_y, 0});
+            }
+            return 0u;
+        }
+    }
+    if (w.class_name == "edit" || w.class_name == "#129") {
+        if (msg == kWmLButtonDown) { _focus_hwnd = hwnd; return 0u; }
+        if (msg == kWmChar) {
+            if (wp == 0x08u) {
+                if (!w.title.empty()) w.title.pop_back();
+            } else if (wp >= 0x20u && wp < 0x7Fu && w.title.size() < 255u) {
+                w.title.push_back(static_cast<char>(wp));
+            } else {
+                return 0u;
+            }
+            queue_paint_tree(hwnd);
+            if (w.parent) {
+                push_msg({w.parent, 0x0111u /* WM_COMMAND */, (0x0300u << 16) | (w.ctrl_id & 0xFFFFu), hwnd, tick_ms(), _cursor_x, _cursor_y, 0});
+            }
+            return 0u;
+        }
+        if (msg == 0x00C5u /* EM_SETLIMITTEXT */) return 0u;
+    }
+    (void)regs;
+    return 0u;
+}
+
+uint32_t Win::api_def_wndproc(Machine&, abi::x86::VmRegs& regs) {
+    return def_wndproc_dispatch(regs, arg(regs, 0), arg(regs, 1), arg(regs, 2), arg(regs, 3));
+}
+
+void Win::queue_paint_tree(uint32_t hwnd) {
+    HandleObj* o = get_handle(hwnd, HandleKind::kWindow);
+    if (!o || !o->wnd || !o->wnd->visible) return;
+    // Remove stale WM_PAINT for hwnd and its descendants so parent ALWAYS paints before children.
+    std::vector<uint32_t> order;
+    auto collect = [&](auto&& self, uint32_t h, int depth) -> void {
+        if (depth > 8) return;
+        HandleObj* ho = get_handle(h, HandleKind::kWindow);
+        if (!ho || !ho->wnd || !ho->wnd->visible) return;
+        order.push_back(h);
+        for (uint32_t ch : ho->wnd->children) self(self, ch, depth + 1);
+    };
+    collect(collect, hwnd, 0);
+    for (size_t i = 0; i < _msg_queue.size();) {
+        bool rm = false;
+        if (_msg_queue[i].msg == kWmPaint) {
+            for (uint32_t h : order) if (_msg_queue[i].hwnd == h) { rm = true; break; }
+        }
+        if (rm) _msg_queue.erase(_msg_queue.begin() + static_cast<ptrdiff_t>(i));
+        else ++i;
+    }
+    const uint32_t t = tick_ms();
+    for (uint32_t h : order) push_msg({h, kWmPaint, 0, 0, t, _cursor_x, _cursor_y, 0});
+}
+
+uint32_t Win::u32_set_focus(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hwnd = arg(regs, 0);
+    const uint32_t prev = _focus_hwnd;
+    if (hwnd && !get_handle(hwnd, HandleKind::kWindow)) return prev;
+    _focus_hwnd = hwnd;
+    if (prev == hwnd) return prev;
+
+    uint32_t prev_proc = 0, new_proc = 0;
+    if (prev) {
+        if (HandleObj* po = get_handle(prev, HandleKind::kWindow); po && po->wnd) {
+            if (po->wnd->wndproc && po->wnd->wndproc != _def_wndproc_va) prev_proc = po->wnd->wndproc;
+            else (void)def_wndproc_dispatch(regs, prev, 0x0008u /* WM_KILLFOCUS */, hwnd, 0u);
+        }
+    }
+    if (hwnd) {
+        if (HandleObj* no = get_handle(hwnd, HandleKind::kWindow); no && no->wnd) {
+            if (no->wnd->wndproc && no->wnd->wndproc != _def_wndproc_va) new_proc = no->wnd->wndproc;
+            else (void)def_wndproc_dispatch(regs, hwnd, 0x0007u /* WM_SETFOCUS */, prev, 0u);
+        }
+    }
+    regs.rax = prev;
+    if (new_proc) {
+        const uint32_t cb_set[4] = {hwnd, 0x0007u /* WM_SETFOCUS */, prev, 0u};
+        invoke_callback(regs, new_proc, cb_set, 4u, true);
+    }
+    if (prev_proc) {
+        const uint32_t cb_kill[4] = {prev, 0x0008u /* WM_KILLFOCUS */, hwnd, 0u};
+        invoke_callback(regs, prev_proc, cb_kill, 4u, !new_proc);
+    }
+    return prev;
 }
 
 void Win::register_user32() {
@@ -158,7 +319,7 @@ void Win::register_user32() {
     u("GetActiveWindow",     0, &Win::u32_get_active_window);
     u("GetForegroundWindow", 0, &Win::u32_get_active_window);
     u("SetForegroundWindow", 1, &Win::k32_ret_one);
-    u("SetFocus",            1, &Win::u32_get_active_window);
+    u("SetFocus",            1, &Win::u32_set_focus);
     u("SetCapture",          1, &Win::u32_get_active_window);
     u("ReleaseCapture",      0, &Win::k32_ret_one);
     u("LoadCursorA",         2, &Win::k32_ret_one);
@@ -228,6 +389,9 @@ void Win::register_wsock32() {
         if (!register_native_stub(dll, "htonl", kHtonlCode, sizeof(kHtonlCode), 8)) reg(dll, "htonl", 8, 1, &Win::ws_htonl);
         if (!register_native_stub(dll, "ntohl", kHtonlCode, sizeof(kHtonlCode), 14)) reg(dll, "ntohl", 14, 1, &Win::ws_htonl);
         reg(dll, "inet_addr",         11, 1, &Win::ws_inet_addr);
+        reg(dll, "getpeername",        5, 3, &Win::ws_getpeername);
+        reg(dll, "inet_ntoa",         10, 1, &Win::ws_inet_ntoa);
+        reg(dll, "gethostbyname",     52, 1, &Win::ws_gethostbyname);
     }
 }
 
@@ -264,46 +428,116 @@ uint32_t Win::u32_register_class_ex_a(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::u32_create_window_ex_a(Machine&, abi::x86::VmRegs& regs) {
     auto w = std::make_unique<WinWnd>();
     w->ex_style = arg(regs, 0);
-    w->class_name = to_lower(read_cstr(arg(regs, 1)));
-    w->title = read_cstr(arg(regs, 2));
+    const uint32_t cls_arg = arg(regs, 1);
+    const uint32_t title_arg = arg(regs, 2);
+    w->class_name = (cls_arg < 0x10000u) ? ("#" + std::to_string(cls_arg)) : to_lower(read_cstr(cls_arg));
+    w->title = title_arg ? read_cstr(title_arg) : "";
     w->style = arg(regs, 3);
-    w->x = static_cast<int32_t>(arg(regs, 4));
-    w->y = static_cast<int32_t>(arg(regs, 5));
-    const int32_t width = static_cast<int32_t>(arg(regs, 6));
-    const int32_t height = static_cast<int32_t>(arg(regs, 7));
-    w->w = (width > 0 && width <= 4096) ? width : 640;
-    w->h = (height > 0 && height <= 4096) ? height : 480;
+    const int32_t raw_x = static_cast<int32_t>(arg(regs, 4));
+    const int32_t raw_y = static_cast<int32_t>(arg(regs, 5));
+    const int32_t raw_w = static_cast<int32_t>(arg(regs, 6));
+    const int32_t raw_h = static_cast<int32_t>(arg(regs, 7));
+    w->x = (static_cast<uint32_t>(raw_x) == 0x80000000u) ? 0 : raw_x;
+    w->y = (static_cast<uint32_t>(raw_y) == 0x80000000u) ? 0 : raw_y;
+    w->w = (static_cast<uint32_t>(raw_w) == 0x80000000u) ? 640 : (raw_w >= 0 && raw_w <= 4096 ? raw_w : 640);
+    w->h = (static_cast<uint32_t>(raw_h) == 0x80000000u) ? 480 : (raw_h >= 0 && raw_h <= 4096 ? raw_h : 480);
+    w->parent = arg(regs, 8);
+    w->ctrl_id = arg(regs, 9);
+    w->hinstance = arg(regs, 10);
+    w->visible = (w->style & 0x10000000u /* WS_VISIBLE */) != 0u;
+    const uint32_t create_param = arg(regs, 11);
     const auto it = _classes.find(w->class_name);
     w->wndproc = (it != _classes.end() && it->second.wndproc) ? it->second.wndproc : _def_wndproc_va;
     const uint32_t wndproc = w->wndproc;
+    const uint32_t parent_h = w->parent;
+    const uint32_t ex_style = w->ex_style;
+    const uint32_t style = w->style;
+    const int32_t wx = w->x, wy = w->y, ww = w->w, wh = w->h;
+    const uint32_t hmenu = w->ctrl_id, hinst = w->hinstance;
 
     HandleObj o;
     o.kind = HandleKind::kWindow;
     o.wnd = std::move(w);
     const uint32_t hwnd = alloc_handle(std::move(o));
-    if (!_main_hwnd) _main_hwnd = hwnd;
+    if (!hwnd) return 0u;
+    if (!_main_hwnd && !(style & 0x40000000u /* WS_CHILD */)) {
+        _main_hwnd = hwnd;
+        _active_hwnd = hwnd;
+    }
+    if (parent_h) {
+        if (HandleObj* po = get_handle(parent_h, HandleKind::kWindow); po && po->wnd) {
+            po->wnd->children.push_back(hwnd);
+        }
+    }
 
-    // Invoke WM_CREATE synchronously if the window has a guest WndProc, preserving hwnd as CreateWindowExA return value
+    // Invoke WM_NCCREATE followed by WM_CREATE synchronously with a real CREATESTRUCTA,
+    // preserving hwnd as CreateWindowExA's final return value.
     if (wndproc && wndproc != _def_wndproc_va) {
+        if (!_createstruct_pool_va) _createstruct_pool_va = heap_alloc(16u * 48u, true);
+        uint32_t cs_va = 0;
+        if (_createstruct_pool_va) {
+            cs_va = _createstruct_pool_va + ((_createstruct_slot++ & 15u) * 48u);
+            wr32(cs_va +  0u, create_param);
+            wr32(cs_va +  4u, hinst);
+            wr32(cs_va +  8u, hmenu);
+            wr32(cs_va + 12u, parent_h);
+            wr32(cs_va + 16u, static_cast<uint32_t>(wh));
+            wr32(cs_va + 20u, static_cast<uint32_t>(ww));
+            wr32(cs_va + 24u, static_cast<uint32_t>(wy));
+            wr32(cs_va + 28u, static_cast<uint32_t>(wx));
+            wr32(cs_va + 32u, style);
+            wr32(cs_va + 36u, title_arg);
+            wr32(cs_va + 40u, cls_arg);
+            wr32(cs_va + 44u, ex_style);
+        }
         regs.rax = hwnd;
-        const uint32_t cb_args[4] = {hwnd, kWmCreate, 0u, 0u};
-        invoke_callback(regs, wndproc, cb_args, 4u, true);
+        const uint32_t cb_create[4]   = {hwnd, kWmCreate, 0u, cs_va};
+        const uint32_t cb_nccreate[4] = {hwnd, 0x0081u /* WM_NCCREATE */, 0u, cs_va};
+        invoke_callback(regs, wndproc, cb_create, 4u, true);
+        invoke_callback(regs, wndproc, cb_nccreate, 4u, false);
     }
     return hwnd;
 }
 
 uint32_t Win::u32_destroy_window(Machine&, abi::x86::VmRegs& regs) {
-    const uint32_t hwnd = arg(regs, 0);
-    if (hwnd == _main_hwnd) _main_hwnd = 0;
-    if (auto it = _wnd_props.find(hwnd); it != _wnd_props.end()) {
-        _wnd_props_count -= it->second.size();
-        _wnd_props.erase(it);
-    }
-    for (size_t i = 0; i < _timers.size();) {
-        if (_timers[i].hwnd == hwnd) _timers.erase(_timers.begin() + static_cast<ptrdiff_t>(i));
-        else ++i;
-    }
-    (void)close_handle(hwnd);
+    const uint32_t root = arg(regs, 0);
+    auto destroy_one = [&](auto&& self, uint32_t hwnd, int depth) -> void {
+        if (depth > 16 || !hwnd) return;
+        std::vector<uint32_t> kids;
+        uint32_t parent_h = 0;
+        if (HandleObj* o = get_handle(hwnd, HandleKind::kWindow); o && o->wnd) {
+            kids = o->wnd->children;
+            o->wnd->children.clear();
+            parent_h = o->wnd->parent;
+        }
+        for (uint32_t ch : kids) self(self, ch, depth + 1);
+        if (parent_h) {
+            if (HandleObj* po = get_handle(parent_h, HandleKind::kWindow); po && po->wnd) {
+                auto& ch = po->wnd->children;
+                for (size_t i = 0; i < ch.size(); ++i) {
+                    if (ch[i] == hwnd) { ch.erase(ch.begin() + static_cast<ptrdiff_t>(i)); break; }
+                }
+            }
+            if (depth == 0) queue_paint_tree(parent_h);
+        }
+        if (hwnd == _focus_hwnd) _focus_hwnd = 0;
+        if (hwnd == _active_hwnd) _active_hwnd = _main_hwnd;
+        if (hwnd == _main_hwnd) { _main_hwnd = 0; if (_active_hwnd == hwnd) _active_hwnd = 0; }
+        if (auto it = _wnd_props.find(hwnd); it != _wnd_props.end()) {
+            _wnd_props_count -= it->second.size();
+            _wnd_props.erase(it);
+        }
+        for (size_t i = 0; i < _timers.size();) {
+            if (_timers[i].hwnd == hwnd) _timers.erase(_timers.begin() + static_cast<ptrdiff_t>(i));
+            else ++i;
+        }
+        for (size_t i = 0; i < _msg_queue.size();) {
+            if (_msg_queue[i].hwnd == hwnd) _msg_queue.erase(_msg_queue.begin() + static_cast<ptrdiff_t>(i));
+            else ++i;
+        }
+        (void)close_handle(hwnd);
+    };
+    destroy_one(destroy_one, root, 0);
     return 1u;
 }
 
@@ -313,15 +547,34 @@ uint32_t Win::u32_show_window(Machine&, abi::x86::VmRegs& regs) {
         const bool was_vis = o->wnd->visible;
         o->wnd->visible = arg(regs, 1) != 0;
         if (o->wnd->visible) {
+            if (!(o->wnd->style & 0x40000000u /* WS_CHILD */)) {
+                _active_hwnd = hwnd;
+                // If no child of this top-level window currently has focus, default focus to first WS_TABSTOP child (or hwnd)
+                bool focus_inside = (_focus_hwnd == hwnd);
+                for (uint32_t ch : o->wnd->children) if (ch == _focus_hwnd) { focus_inside = true; break; }
+                if (!focus_inside) {
+                    uint32_t first_tab = 0;
+                    for (uint32_t ch : o->wnd->children) {
+                        if (HandleObj* co = get_handle(ch, HandleKind::kWindow); co && co->wnd && co->wnd->visible && co->wnd->enabled && (co->wnd->style & 0x00010000u /* WS_TABSTOP */)) {
+                            first_tab = ch;
+                            break;
+                        }
+                    }
+                    _focus_hwnd = first_tab ? first_tab : hwnd;
+                }
+            }
             const uint32_t t = tick_ms();
-            if (!was_vis) {
+            if (!was_vis && !(o->wnd->style & 0x40000000u)) {
                 push_msg({hwnd, 0x001Cu /* WM_ACTIVATEAPP */, 1u, 0u, t, _cursor_x, _cursor_y, 0});
                 push_msg({hwnd, 0x0006u /* WM_ACTIVATE */,    1u, 0u, t, _cursor_x, _cursor_y, 0});
                 push_msg({hwnd, 0x0007u /* WM_SETFOCUS */,    0u, 0u, t, _cursor_x, _cursor_y, 0});
+                if (_focus_hwnd && _focus_hwnd != hwnd) {
+                    push_msg({_focus_hwnd, 0x0007u /* WM_SETFOCUS */, 0u, 0u, t, _cursor_x, _cursor_y, 0});
+                }
             }
-            bool has_paint = false;
-            for (const WinMsg& m : _msg_queue) if (m.hwnd == hwnd && m.msg == kWmPaint) { has_paint = true; break; }
-            if (!has_paint) push_msg({hwnd, kWmPaint, 0, 0, t, _cursor_x, _cursor_y, 0});
+            queue_paint_tree(hwnd);
+        } else if (was_vis && o->wnd->parent) {
+            queue_paint_tree(o->wnd->parent);
         }
         return 1u;
     }
@@ -331,9 +584,7 @@ uint32_t Win::u32_show_window(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::u32_update_window(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t hwnd = arg(regs, 0) ? arg(regs, 0) : _main_hwnd;
     if (HandleObj* o = get_handle(hwnd, HandleKind::kWindow); o && o->wnd) {
-        bool has_paint = false;
-        for (const WinMsg& m : _msg_queue) if (m.hwnd == hwnd && m.msg == kWmPaint) { has_paint = true; break; }
-        if (!has_paint) push_msg({hwnd, kWmPaint, 0, 0, tick_ms(), _cursor_x, _cursor_y, 0});
+        queue_paint_tree(hwnd);
         return 1u;
     }
     return 0;
@@ -343,11 +594,40 @@ uint32_t Win::u32_peek_message_a(Machine& machine, abi::x86::VmRegs& regs) {
     pump_window_events();
     pump_timers();
     mix_dsound_audio();
-    const uint32_t msg_va = arg(regs, 0), remove = arg(regs, 4);
-    if (_msg_queue.empty()) {
-        if (_quit_posted) {
+    const uint32_t msg_va = arg(regs, 0);
+    const uint32_t filter_hwnd = arg(regs, 1);
+    const uint32_t filter_min = arg(regs, 2);
+    const uint32_t filter_max = arg(regs, 3);
+    const uint32_t remove = arg(regs, 4);
+    auto match_msg = [&](const WinMsg& m) -> bool {
+        if (filter_hwnd && filter_hwnd != 0xFFFFFFFFu && m.hwnd != filter_hwnd) {
+            // Also match descendants of filter_hwnd
+            bool is_desc = false;
+            uint32_t cur = m.hwnd;
+            for (int d = 0; d < 16 && cur; ++d) {
+                HandleObj* ho = get_handle(cur, HandleKind::kWindow);
+                if (!ho || !ho->wnd) break;
+                if (ho->wnd->parent == filter_hwnd) { is_desc = true; break; }
+                cur = ho->wnd->parent;
+            }
+            if (!is_desc) return false;
+        }
+        if (filter_min || filter_max) {
+            const uint32_t hi = filter_max ? filter_max : 0xFFFFFFFFu;
+            if (m.msg < filter_min || m.msg > hi) return false;
+        }
+        return true;
+    };
+
+    size_t match_idx = _msg_queue.size();
+    for (size_t i = 0; i < _msg_queue.size(); ++i) {
+        if (match_msg(_msg_queue[i])) { match_idx = i; break; }
+    }
+    if (match_idx == _msg_queue.size()) {
+        if (_quit_posted && (!filter_min && !filter_max) && !filter_hwnd) {
             _quit_posted = false;
             push_msg({_main_hwnd, kWmQuit, _quit_code, 0, tick_ms(), _cursor_x, _cursor_y, 0});
+            match_idx = _msg_queue.size() - 1u;
         } else {
             if (_threads.size() > 1u) {
                 regs.rax = 0u;
@@ -356,9 +636,9 @@ uint32_t Win::u32_peek_message_a(Machine& machine, abi::x86::VmRegs& regs) {
             return 0u;
         }
     }
-    const WinMsg m = _msg_queue.front();
+    const WinMsg m = _msg_queue[match_idx];
     if (remove & 1u /* PM_REMOVE */) {
-        _msg_queue.erase(_msg_queue.begin());
+        _msg_queue.erase(_msg_queue.begin() + static_cast<ptrdiff_t>(match_idx));
         if (m.msg == kWmKeyDown) {
             _last_key_vk = m.wparam;
             _last_key_ch = m.ch;
@@ -378,12 +658,28 @@ uint32_t Win::u32_peek_message_a(Machine& machine, abi::x86::VmRegs& regs) {
 
 uint32_t Win::u32_get_message_a(Machine& machine, abi::x86::VmRegs& regs) {
     const uint32_t msg_va = arg(regs, 0);
-    while (_msg_queue.empty() && !_quit_posted) {
+    const uint32_t filter_hwnd = arg(regs, 1);
+    const uint32_t filter_min = arg(regs, 2);
+    const uint32_t filter_max = arg(regs, 3);
+    auto find_match = [&]() -> size_t {
+        for (size_t i = 0; i < _msg_queue.size(); ++i) {
+            const WinMsg& m = _msg_queue[i];
+            if (filter_hwnd && filter_hwnd != 0xFFFFFFFFu && m.hwnd != filter_hwnd) continue;
+            if (filter_min || filter_max) {
+                const uint32_t hi = filter_max ? filter_max : 0xFFFFFFFFu;
+                if (m.msg < filter_min || m.msg > hi) continue;
+            }
+            return i;
+        }
+        return _msg_queue.size();
+    };
+    size_t idx = find_match();
+    while (idx == _msg_queue.size() && !_quit_posted) {
         pump_window_events();
         pump_timers();
         mix_dsound_audio();
-        if (_msg_queue.empty() && !_quit_posted && _threads.size() > 1u) {
-            // Yield to background worker threads instead of starving them in a blocking UI loop
+        idx = find_match();
+        if (idx == _msg_queue.size() && !_quit_posted && _threads.size() > 1u) {
             if (msg_va) {
                 wr32(msg_va + 0u, _main_hwnd);
                 wr32(msg_va + 4u, 0u /* WM_NULL */);
@@ -397,14 +693,15 @@ uint32_t Win::u32_get_message_a(Machine& machine, abi::x86::VmRegs& regs) {
             (void)yield_thread(machine, regs, false);
             return 1u;
         }
-        if (_msg_queue.empty() && !_quit_posted) poll(nullptr, 0, 5);
+        if (idx == _msg_queue.size() && !_quit_posted) poll(nullptr, 0, 5);
     }
-    if (_msg_queue.empty() && _quit_posted) {
+    if (idx == _msg_queue.size() && _quit_posted) {
         _quit_posted = false;
         push_msg({_main_hwnd, kWmQuit, _quit_code, 0, tick_ms(), _cursor_x, _cursor_y, 0});
+        idx = _msg_queue.size() - 1u;
     }
-    const WinMsg m = _msg_queue.front();
-    _msg_queue.erase(_msg_queue.begin());
+    const WinMsg m = _msg_queue[idx];
+    _msg_queue.erase(_msg_queue.begin() + static_cast<ptrdiff_t>(idx));
     if (m.msg == kWmKeyDown) {
         _last_key_vk = m.wparam;
         _last_key_ch = m.ch;
@@ -452,7 +749,8 @@ uint32_t Win::u32_dispatch_message_a(Machine&, abi::x86::VmRegs& regs) {
         return 0;
     }
     HandleObj* o = get_handle(hwnd, HandleKind::kWindow);
-    if (!o || !o->wnd || !o->wnd->wndproc || o->wnd->wndproc == _def_wndproc_va) return 0;
+    if (!o || !o->wnd || !o->wnd->wndproc) return 0;
+    if (o->wnd->wndproc == _def_wndproc_va) return def_wndproc_dispatch(regs, hwnd, msg, wp, lp);
     const uint32_t cb_args[4] = {hwnd, msg, wp, lp};
     invoke_callback(regs, o->wnd->wndproc, cb_args, 4u, false);
     return 0;
@@ -474,7 +772,7 @@ uint32_t Win::u32_send_message_a(Machine&, abi::x86::VmRegs& regs) {
         if (msg == 0x000Eu /* WM_GETTEXTLENGTH */) return static_cast<uint32_t>(o->wnd->title.size());
         return 0u;
     }
-    if (o->wnd->wndproc == _def_wndproc_va) return 0;
+    if (o->wnd->wndproc == _def_wndproc_va) return def_wndproc_dispatch(regs, hwnd, msg, wp, lp);
     const uint32_t cb_args[4] = {hwnd, msg, wp, lp};
     invoke_callback(regs, o->wnd->wndproc, cb_args, 4u, false);
     return 0;
@@ -499,7 +797,35 @@ uint32_t Win::u32_get_client_rect(Machine&, abi::x86::VmRegs& regs) {
     return 1u;
 }
 
-uint32_t Win::u32_get_window_rect(Machine& m, abi::x86::VmRegs& r) { return u32_get_client_rect(m, r); }
+void Win::wnd_screen_origin(uint32_t hwnd, int32_t& ox, int32_t& oy) const {
+    ox = 0; oy = 0;
+    uint32_t cur = hwnd;
+    for (int depth = 0; depth < 32 && cur; ++depth) {
+        const size_t idx = (cur >= 0x100u && (cur & 3u) == 0u) ? ((cur - 0x100u) >> 2) : 0u;
+        if (idx == 0 || idx >= _handles.size() || _handles[idx].kind != HandleKind::kWindow || !_handles[idx].wnd) break;
+        const WinWnd& w = *_handles[idx].wnd;
+        ox += w.x;
+        oy += w.y;
+        cur = w.parent;
+    }
+}
+
+uint32_t Win::u32_get_window_rect(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hwnd = arg(regs, 0), rva = arg(regs, 1);
+    int32_t ox = 0, oy = 0, w = static_cast<int32_t>(_dd_width), h = static_cast<int32_t>(_dd_height);
+    if (HandleObj* o = get_handle(hwnd, HandleKind::kWindow); o && o->wnd) {
+        wnd_screen_origin(hwnd, ox, oy);
+        w = o->wnd->w;
+        h = o->wnd->h;
+    }
+    if (rva && gptr(rva, 16u)) {
+        wr32(rva + 0u, static_cast<uint32_t>(ox));
+        wr32(rva + 4u, static_cast<uint32_t>(oy));
+        wr32(rva + 8u, static_cast<uint32_t>(ox + w));
+        wr32(rva + 12u, static_cast<uint32_t>(oy + h));
+    }
+    return 1u;
+}
 uint32_t Win::u32_adjust_window_rect(Machine&, abi::x86::VmRegs&) { return 1u; }
 
 uint32_t Win::u32_get_system_metrics(Machine&, abi::x86::VmRegs& regs) {
@@ -566,15 +892,26 @@ uint32_t Win::u32_end_paint(Machine&, abi::x86::VmRegs& regs) {
     return 1u;
 }
 
-uint32_t Win::u32_get_active_window(Machine&, abi::x86::VmRegs&) { return _main_hwnd; }
+uint32_t Win::u32_get_active_window(Machine&, abi::x86::VmRegs&) { return _active_hwnd ? _active_hwnd : _main_hwnd; }
 
 uint32_t Win::u32_set_window_long_a(Machine&, abi::x86::VmRegs& regs) {
     HandleObj* o = get_handle(arg(regs, 0), HandleKind::kWindow);
     if (!o || !o->wnd) return 0;
     const int32_t idx = static_cast<int32_t>(arg(regs, 1));
     const uint32_t val = arg(regs, 2);
-    if (idx == -4 /* GWL_WNDPROC */) { const uint32_t old = o->wnd->wndproc; o->wnd->wndproc = val; return old; }
-    if (idx == -21 /* GWL_USERDATA */) { const uint32_t old = o->wnd->user_data; o->wnd->user_data = val; return old; }
+    if (idx == -4  /* GWL_WNDPROC */)    { const uint32_t old = o->wnd->wndproc;   o->wnd->wndproc = val;   return old; }
+    if (idx == -6  /* GWL_HINSTANCE */)  { const uint32_t old = o->wnd->hinstance; o->wnd->hinstance = val; return old; }
+    if (idx == -8  /* GWL_HWNDPARENT */) { const uint32_t old = o->wnd->parent;    o->wnd->parent = val;    return old; }
+    if (idx == -12 /* GWL_ID */)         { const uint32_t old = o->wnd->ctrl_id;   o->wnd->ctrl_id = val;   return old; }
+    if (idx == -16 /* GWL_STYLE */)      { const uint32_t old = o->wnd->style;     o->wnd->style = val;     return old; }
+    if (idx == -20 /* GWL_EXSTYLE */)    { const uint32_t old = o->wnd->ex_style;  o->wnd->ex_style = val;  return old; }
+    if (idx == -21 /* GWL_USERDATA */)   { const uint32_t old = o->wnd->user_data; o->wnd->user_data = val; return old; }
+    if (idx >= 0 && idx <= 60) {
+        uint32_t old = 0;
+        memcpy(&old, o->wnd->extra + idx, 4u);
+        memcpy(o->wnd->extra + idx, &val, 4u);
+        return old;
+    }
     return 0;
 }
 
@@ -582,9 +919,18 @@ uint32_t Win::u32_get_window_long_a(Machine&, abi::x86::VmRegs& regs) {
     HandleObj* o = get_handle(arg(regs, 0), HandleKind::kWindow);
     if (!o || !o->wnd) return 0;
     const int32_t idx = static_cast<int32_t>(arg(regs, 1));
-    if (idx == -4) return o->wnd->wndproc;
-    if (idx == -21) return o->wnd->user_data;
+    if (idx == -4)  return o->wnd->wndproc;
+    if (idx == -6)  return o->wnd->hinstance;
+    if (idx == -8)  return o->wnd->parent;
+    if (idx == -12) return o->wnd->ctrl_id;
     if (idx == -16) return o->wnd->style;
+    if (idx == -20) return o->wnd->ex_style;
+    if (idx == -21) return o->wnd->user_data;
+    if (idx >= 0 && idx <= 60) {
+        uint32_t v = 0;
+        memcpy(&v, o->wnd->extra + idx, 4u);
+        return v;
+    }
     return 0;
 }
 
@@ -671,6 +1017,11 @@ uint32_t Win::gdi_select_object(Machine&, abi::x86::VmRegs& regs) {
         if (ho->kind == HandleKind::kPalette) {
             const uint32_t prev = dc->aux2;
             dc->aux2 = obj;
+            return prev ? prev : 1u;
+        }
+        if (ho->kind == HandleKind::kFont) {
+            const uint32_t prev = dc->font_h;
+            dc->font_h = obj;
             return prev ? prev : 1u;
         }
     }
@@ -924,20 +1275,52 @@ uint32_t Win::gdi_bit_blt(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t src_dc_h = arg(regs, 5);
     int32_t sx              = static_cast<int32_t>(arg(regs, 6));
     int32_t sy              = static_cast<int32_t>(arg(regs, 7));
+    const uint32_t rop      = arg(regs, 8);
 
-    HandleObj* sdc = get_handle(src_dc_h, HandleKind::kDc);
-    HandleObj* sbmp = (sdc && sdc->aux1) ? get_handle(sdc->aux1, HandleKind::kBitmap) : nullptr;
-    if (!sbmp || !sbmp->dib || w <= 0 || h <= 0) return 1u;
+    if (w <= 0 || h <= 0) return 1u;
 
     HandleObj* ddc = get_handle(dst_dc_h, HandleKind::kDc);
     HandleObj* dbmp = (ddc && ddc->aux1) ? get_handle(ddc->aux1, HandleKind::kBitmap) : nullptr;
-    if (dbmp && dbmp->dib && dbmp->dib->bpp == sbmp->dib->bpp) {
-        // Memory DC -> Memory DC copy (pre-clipped row memcpy)
+
+    // Handle destination-only ROPs (BLACKNESS / WHITENESS) even without a source bitmap
+    if (rop == 0x00000042u /* BLACKNESS */ || rop == 0x00FF0062u /* WHITENESS */) {
+        const uint32_t fill32 = (rop == 0x00FF0062u) ? 0xFFFFFFFFu : 0xFF000000u;
+        const uint8_t fill8 = (rop == 0x00FF0062u) ? 0xFFu : 0x00u;
+        if (dbmp && dbmp->dib) {
+            GdiBitmap& d = *dbmp->dib;
+            const uint64_t d_total = static_cast<uint64_t>(d.pitch) * d.height;
+            uint8_t* dp = (d_total <= _arena_size && d_total <= 0xFFFFF000ull) ? gptr(d.bits_va, static_cast<uint32_t>(d_total)) : nullptr;
+            if (dp) {
+                int64_t x0 = dx < 0 ? 0 : dx;
+                int64_t y0 = dy < 0 ? 0 : dy;
+                int64_t x1 = static_cast<int64_t>(dx) + w; if (x1 > static_cast<int64_t>(d.width)) x1 = d.width;
+                int64_t y1 = static_cast<int64_t>(dy) + h; if (y1 > static_cast<int64_t>(d.height)) y1 = d.height;
+                for (int64_t y = y0; y < y1; ++y) {
+                    const uint32_t dr = d.top_down ? static_cast<uint32_t>(y) : (d.height - 1u - static_cast<uint32_t>(y));
+                    uint8_t* row = dp + static_cast<size_t>(dr) * d.pitch;
+                    if (d.bpp == 32u) {
+                        for (int64_t x = x0; x < x1; ++x) memcpy(row + static_cast<size_t>(x) * 4u, &fill32, 4u);
+                    } else {
+                        const size_t by = d.bpp / 8u;
+                        if (x1 > x0 && by > 0) memset(row + static_cast<size_t>(x0) * by, fill8, static_cast<size_t>(x1 - x0) * by);
+                    }
+                }
+            }
+        }
+        return 1u;
+    }
+
+    HandleObj* sdc = get_handle(src_dc_h, HandleKind::kDc);
+    HandleObj* sbmp = (sdc && sdc->aux1) ? get_handle(sdc->aux1, HandleKind::kBitmap) : nullptr;
+    if (!sbmp || !sbmp->dib) return 1u;
+
+    if (dbmp && dbmp->dib) {
+        // Memory DC -> Memory DC copy (same-bpp fast path + cross-bpp + ROPs)
         const GdiBitmap& s = *sbmp->dib;
         GdiBitmap& d = *dbmp->dib;
         const uint64_t s_total = static_cast<uint64_t>(s.pitch) * s.height;
         const uint64_t d_total = static_cast<uint64_t>(d.pitch) * d.height;
-        if (s_total > _arena_size || d_total > _arena_size) return 1u;
+        if (s_total > _arena_size || d_total > _arena_size || s_total > 0xFFFFF000ull || d_total > 0xFFFFF000ull) return 1u;
         const uint8_t* sp = gptr(s.bits_va, static_cast<uint32_t>(s_total));
         uint8_t* dp = gptr(d.bits_va, static_cast<uint32_t>(d_total));
         if (sp && dp) {
@@ -951,21 +1334,83 @@ uint32_t Win::gdi_bit_blt(Machine&, abi::x86::VmRegs& regs) {
             if (cx0 + cw > static_cast<int64_t>(d.width))  cw = static_cast<int64_t>(d.width) - cx0;
             if (cy0 + ch > static_cast<int64_t>(d.height)) ch = static_cast<int64_t>(d.height) - cy0;
             if (cw > 0 && ch > 0) {
-                const size_t by = s.bpp / 8u;
-                const size_t row_bytes = static_cast<size_t>(cw) * by;
+                const bool is_srccopy = (rop == 0u || rop == 0x00CC0020u);
                 const bool rev_y = (s.bits_va == d.bits_va && s.top_down == d.top_down &&
                                     (s.top_down ? (cy0 > csy) : (cy0 < csy)));
                 const int64_t y_beg = rev_y ? (ch - 1) : 0;
                 const int64_t y_end = rev_y ? -1 : ch;
                 const int64_t y_step = rev_y ? -1 : 1;
-                for (int64_t y = y_beg; y != y_end; y += y_step) {
-                    const uint32_t ry = static_cast<uint32_t>(csy + y);
-                    const uint32_t ty = static_cast<uint32_t>(cy0 + y);
-                    const uint32_t sr = s.top_down ? ry : (s.height - 1u - ry);
-                    const uint32_t dr = d.top_down ? ty : (d.height - 1u - ty);
-                    memmove(dp + static_cast<size_t>(dr) * d.pitch + static_cast<size_t>(cx0) * by,
-                            sp + static_cast<size_t>(sr) * s.pitch + static_cast<size_t>(csx) * by,
-                            row_bytes);
+                if (d.bpp == s.bpp && is_srccopy) {
+                    const size_t by = s.bpp / 8u;
+                    const size_t row_bytes = static_cast<size_t>(cw) * by;
+                    for (int64_t y = y_beg; y != y_end; y += y_step) {
+                        const uint32_t ry = static_cast<uint32_t>(csy + y);
+                        const uint32_t ty = static_cast<uint32_t>(cy0 + y);
+                        const uint32_t sr = s.top_down ? ry : (s.height - 1u - ry);
+                        const uint32_t dr = d.top_down ? ty : (d.height - 1u - ty);
+                        memmove(dp + static_cast<size_t>(dr) * d.pitch + static_cast<size_t>(cx0) * by,
+                                sp + static_cast<size_t>(sr) * s.pitch + static_cast<size_t>(csx) * by,
+                                row_bytes);
+                    }
+                } else if (d.bpp == 32u) {
+                    auto apply_rop = [&](uint32_t dst_rgb, uint32_t src_rgb) -> uint32_t {
+                        switch (rop) {
+                        case 0x008800C6u: return 0xFF000000u | ((dst_rgb & src_rgb) & 0x00FFFFFFu); // SRCAND
+                        case 0x00EE0086u: return 0xFF000000u | ((dst_rgb | src_rgb) & 0x00FFFFFFu); // SRCPAINT
+                        case 0x00660046u: return 0xFF000000u | ((dst_rgb ^ src_rgb) & 0x00FFFFFFu); // SRCINVERT
+                        case 0x00440328u: return 0xFF000000u | ((src_rgb & ~dst_rgb) & 0x00FFFFFFu);// SRCERASE
+                        case 0x00330008u: return 0xFF000000u | ((~src_rgb) & 0x00FFFFFFu);          // NOTSRCCOPY
+                        default:          return 0xFF000000u | (src_rgb & 0x00FFFFFFu);             // SRCCOPY
+                        }
+                    };
+                    for (int64_t y = y_beg; y != y_end; y += y_step) {
+                        const uint32_t ry = static_cast<uint32_t>(csy + y);
+                        const uint32_t ty = static_cast<uint32_t>(cy0 + y);
+                        const uint32_t sr = s.top_down ? ry : (s.height - 1u - ry);
+                        const uint32_t dr = d.top_down ? ty : (d.height - 1u - ty);
+                        const uint8_t* srow = sp + static_cast<size_t>(sr) * s.pitch;
+                        uint8_t* drow = dp + static_cast<size_t>(dr) * d.pitch;
+                        for (int64_t x = 0; x < cw; ++x) {
+                            const size_t sxp = static_cast<size_t>(csx + x);
+                            const size_t dxp = static_cast<size_t>(cx0 + x);
+                            uint32_t src_rgb = 0;
+                            if (s.bpp == 8u) src_rgb = s.palette[srow[sxp]];
+                            else if (s.bpp == 16u) {
+                                uint16_t p16 = 0; memcpy(&p16, srow + sxp * 2u, 2u);
+                                const uint32_t r5 = (p16 >> 10) & 31u, g5 = (p16 >> 5) & 31u, b5 = p16 & 31u;
+                                src_rgb = (((r5 << 3) | (r5 >> 2)) << 16) | (((g5 << 3) | (g5 >> 2)) << 8) | ((b5 << 3) | (b5 >> 2));
+                            } else if (s.bpp == 24u) {
+                                src_rgb = (static_cast<uint32_t>(srow[sxp * 3u + 2u]) << 16) |
+                                          (static_cast<uint32_t>(srow[sxp * 3u + 1u]) << 8) |
+                                          srow[sxp * 3u + 0u];
+                            } else {
+                                memcpy(&src_rgb, srow + sxp * 4u, 4u);
+                            }
+                            uint32_t out_px = 0;
+                            if (is_srccopy) {
+                                out_px = 0xFF000000u | (src_rgb & 0x00FFFFFFu);
+                            } else {
+                                uint32_t dst_px = 0; memcpy(&dst_px, drow + dxp * 4u, 4u);
+                                out_px = apply_rop(dst_px, src_rgb);
+                            }
+                            memcpy(drow + dxp * 4u, &out_px, 4u);
+                        }
+                    }
+                } else if (d.bpp == s.bpp && d.bpp == 8u) {
+                    for (int64_t y = y_beg; y != y_end; y += y_step) {
+                        const uint32_t ry = static_cast<uint32_t>(csy + y);
+                        const uint32_t ty = static_cast<uint32_t>(cy0 + y);
+                        const uint32_t sr = s.top_down ? ry : (s.height - 1u - ry);
+                        const uint32_t dr = d.top_down ? ty : (d.height - 1u - ty);
+                        const uint8_t* srow = sp + static_cast<size_t>(sr) * s.pitch + static_cast<size_t>(csx);
+                        uint8_t* drow = dp + static_cast<size_t>(dr) * d.pitch + static_cast<size_t>(cx0);
+                        for (int64_t x = 0; x < cw; ++x) {
+                            if (rop == 0x008800C6u) drow[x] &= srow[x];
+                            else if (rop == 0x00EE0086u) drow[x] |= srow[x];
+                            else if (rop == 0x00660046u) drow[x] ^= srow[x];
+                            else drow[x] = srow[x];
+                        }
+                    }
                 }
             }
         }
@@ -1355,6 +1800,34 @@ uint32_t Win::ws_htonl(Machine&, abi::x86::VmRegs& regs) {
 }
 uint32_t Win::ws_inet_addr(Machine&, abi::x86::VmRegs& regs) {
     return static_cast<uint32_t>(::inet_addr(read_cstr(arg(regs, 0)).c_str()));
+}
+uint32_t Win::ws_getpeername(Machine&, abi::x86::VmRegs& regs) {
+    const int fd = get_socket_fd(arg(regs, 0));
+    if (fd < 0) return 0xFFFFFFFFu;
+    const uint32_t ava = arg(regs, 1), lva = arg(regs, 2);
+    if (!ava || !lva || !gptr(lva, 4u)) { _wsa_error = 10014u; return 0xFFFFFFFFu; }
+    sockaddr_storage ss{};
+    socklen_t sl = sizeof(ss);
+    if (::getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &sl) != 0) {
+        _wsa_error = static_cast<uint32_t>(errno);
+        return 0xFFFFFFFFu;
+    }
+    const uint32_t cap = rd32(lva), cpy = sl < cap ? sl : cap;
+    if (uint8_t* dst = gptr(ava, cpy)) memcpy(dst, &ss, cpy);
+    wr32(lva, cpy);
+    return 0u;
+}
+uint32_t Win::ws_inet_ntoa(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t ip = arg(regs, 0);
+    char buf[32]{};
+    snprintf(buf, sizeof(buf), "%u.%u.%u.%u", ip & 0xFFu, (ip >> 8) & 0xFFu, (ip >> 16) & 0xFFu, (ip >> 24) & 0xFFu);
+    const uint32_t va = heap_alloc(32u, true);
+    if (va) write_cstr(va, 32u, buf);
+    return va;
+}
+uint32_t Win::ws_gethostbyname(Machine&, abi::x86::VmRegs&) {
+    _wsa_error = 11001u; // WSAHOST_NOT_FOUND
+    return 0u;
 }
 
 } // namespace vrtl

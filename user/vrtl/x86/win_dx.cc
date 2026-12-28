@@ -589,7 +589,7 @@ void Win::register_dx() {
     register_api("ole32.dll",   "CoUninitialize",        0, 0, &Win::k32_ret_zero);
     register_api("ole32.dll",   "CoCreateInstance",      0, 5, &Win::ole_co_create_instance);
     register_api("dinput.dll",  "DirectInputCreateA",    0, 4, &Win::k32_ret_efail);
-    register_api("shell32.dll", "ShellExecuteA",         0, 6, &Win::k32_ret_one);
+    register_api("shell32.dll", "ShellExecuteA",         0, 6, &Win::sh_shell_execute_a);
     register_api("shell32.dll", "SHGetFolderPathA",      0, 5, &Win::k32_ret_zero);
     register_api("version.dll", "GetFileVersionInfoSizeA", 0, 2, &Win::k32_ret_zero);
     register_api("version.dll", "GetFileVersionInfoA",   0, 4, &Win::k32_ret_zero);

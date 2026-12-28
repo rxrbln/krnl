@@ -213,6 +213,7 @@ void Win::register_kernel32() {
     k("SetErrorMode",               1, &Win::k32_ret_zero);
     k("SetUnhandledExceptionFilter",1, &Win::k32_ret_zero);
     k("SetThreadPriority",          2, &Win::k32_ret_one);
+    k("GetThreadPriority",          1, &Win::k32_ret_zero);
     k("SetPriorityClass",           2, &Win::k32_ret_one);
     k("GetCPInfo",                  2, &Win::k32_ret_one);
 }

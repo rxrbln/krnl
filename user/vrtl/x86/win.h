@@ -171,7 +171,13 @@ public:
         uint32_t style = 0, ex_style = 0;
         int32_t x = 0, y = 0, w = 640, h = 480;
         bool visible = false;
+        bool enabled = true;
         uint32_t user_data = 0;
+        uint32_t parent = 0;
+        uint32_t ctrl_id = 0;
+        uint32_t hinstance = 0;
+        uint8_t  extra[64]{};
+        std::vector<uint32_t> children;
     };
     struct DDrawSurface {
         uint32_t com_va = 0;
@@ -215,6 +221,11 @@ public:
         HandleKind kind = HandleKind::kNone;
         int fd = -1;
         uint32_t aux0 = 0, aux1 = 0, aux2 = 0;
+        int32_t  rgn_l = 0, rgn_t = 0, rgn_r = 0, rgn_b = 0; // kRegion rect
+        uint32_t text_color = 0x00000000u; // COLORREF (0x00BBGGRR), Win32 default black
+        uint32_t bk_color = 0x00FFFFFFu;   // COLORREF (0x00BBGGRR), Win32 default white
+        uint32_t bk_mode = 2u;             // OPAQUE=2, TRANSPARENT=1
+        uint32_t font_h = 0u;              // selected HFONT for kDc
         bool flag0 = false, flag1 = false;
         std::string str0;
         std::unique_ptr<FindState> find;
@@ -674,6 +685,15 @@ private:
     uint32_t k32_compare_ft(Machine&, abi::x86::VmRegs&);
     uint32_t k32_format_message_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_profile_int_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_private_profile_str_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_computer_name_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_duplicate_handle(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_terminate_thread(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_msg_wait_for_multiple(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_get_current_pos_ex(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_getpeername(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_inet_ntoa(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_gethostbyname(Machine&, abi::x86::VmRegs&);
     uint32_t k32_create_thread(Machine&, abi::x86::VmRegs&);
     uint32_t k32_exit_thread(Machine&, abi::x86::VmRegs&);
     uint32_t k32_resume_thread(Machine&, abi::x86::VmRegs&);
@@ -700,6 +720,11 @@ private:
     uint32_t u32_wait_message(Machine&, abi::x86::VmRegs&);
     uint32_t u32_dialog_box_param_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_end_dialog(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_def_dlg_proc_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_is_dialog_message_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_set_focus(Machine&, abi::x86::VmRegs&);
+    uint32_t def_wndproc_dispatch(abi::x86::VmRegs& regs, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
+    void queue_paint_tree(uint32_t hwnd);
     uint32_t u32_get_dlg_item(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_dlg_ctrl_id(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_dlg_item_text_a(Machine&, abi::x86::VmRegs&);
@@ -709,6 +734,16 @@ private:
     uint32_t gdi_set_palette_entries(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_stretch_blt(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_stretch_dibits(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_set_dibits_to_device(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_get_nearest_palette_index(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_pat_blt(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_set_text_color(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_set_bk_color(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_set_bk_mode(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_text_out_a(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_ext_text_out_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_draw_text_a(Machine&, abi::x86::VmRegs&);
+    uint32_t sh_shell_execute_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_load_string_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_call_wndproc_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_set_prop_a(Machine&, abi::x86::VmRegs&);
@@ -716,9 +751,21 @@ private:
     uint32_t u32_remove_prop_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_find_window_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_window_text_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_window_text_len_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_set_window_text_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_is_window(Machine&, abi::x86::VmRegs&);
     uint32_t u32_is_window_visible(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_is_window_enabled(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_enable_window(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_is_child(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_parent(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_desktop_window(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_top_window(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_window(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_set_window_pos(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_client_to_screen(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_screen_to_client(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_set_active_window(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_class_info_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_class_name_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_window_thread_pid(Machine&, abi::x86::VmRegs&);
@@ -733,6 +780,10 @@ private:
     uint32_t u32_get_focus(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_create_palette(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_create_rect_rgn(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_combine_rgn(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_rect_in_region(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_get_region_data(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_update_rgn(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_get_text_extent_a(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_get_text_metrics_a(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_get_object_a(Machine&, abi::x86::VmRegs&);
@@ -830,7 +881,13 @@ private:
     uint32_t _next_timer_id = 1;
     uint32_t _last_key_vk = 0;
     uint32_t _last_key_ch = 0;
+    void wnd_screen_origin(uint32_t hwnd, int32_t& ox, int32_t& oy) const;
     uint32_t _main_hwnd = 0;
+    uint32_t _active_hwnd = 0;
+    uint32_t _focus_hwnd = 0;
+    uint32_t _desktop_hwnd = 0;
+    uint32_t _createstruct_pool_va = 0;
+    uint32_t _createstruct_slot = 0;
     int32_t _cursor_x = 320, _cursor_y = 240;
     uint8_t _key_state[256]{};
     bool _quit_posted = false;

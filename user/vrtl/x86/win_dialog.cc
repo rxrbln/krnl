@@ -142,8 +142,8 @@ void Win::register_dialogs() {
     auto u = [&](const char* name, uint8_t n, ApiFn fn) { register_api("user32.dll", name, 0, n, fn); };
     u("DialogBoxParamA",     5, &Win::u32_dialog_box_param_a);
     u("EndDialog",           2, &Win::u32_end_dialog);
-    u("DefDlgProcA",         4, &Win::k32_ret_zero);
-    u("IsDialogMessageA",    2, &Win::k32_ret_zero);
+    u("DefDlgProcA",         4, &Win::u32_def_dlg_proc_a);
+    u("IsDialogMessageA",    2, &Win::u32_is_dialog_message_a);
     u("GetDlgItem",          2, &Win::u32_get_dlg_item);
     u("GetDlgCtrlID",        1, &Win::u32_get_dlg_ctrl_id);
     u("GetDlgItemTextA",     4, &Win::u32_get_dlg_item_text_a);
@@ -687,6 +687,93 @@ void Win::handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs) {
     }
 }
 
+uint32_t Win::u32_def_dlg_proc_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hwnd = arg(regs, 0);
+    const uint32_t msg  = arg(regs, 1);
+    const uint32_t wp   = arg(regs, 2);
+    const uint32_t lp   = arg(regs, 3);
+    if (msg == 0x0081u /* WM_NCCREATE */) return 1u;
+    if (HandleObj* o = get_handle(hwnd, HandleKind::kWindow); o && o->wnd) {
+        uint32_t dlgproc = 0;
+        memcpy(&dlgproc, o->wnd->extra + 4u, 4u); // DWL_DLGPROC
+        if (dlgproc && dlgproc != _def_wndproc_va) {
+            const uint32_t cb_args[4] = {hwnd, msg, wp, lp};
+            invoke_callback(regs, dlgproc, cb_args, 4u, false);
+            return 0u;
+        }
+    }
+    return 0u;
+}
+
+uint32_t Win::u32_is_dialog_message_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hdlg = arg(regs, 0);
+    const uint32_t msg_va = arg(regs, 1);
+    if (!hdlg || !msg_va || !gptr(msg_va, 28u)) return 0u;
+    HandleObj* dho = get_handle(hdlg, HandleKind::kWindow);
+    if (!dho || !dho->wnd) return 0u;
+    const uint32_t msg = rd32(msg_va + 4u);
+    const uint32_t wp  = rd32(msg_va + 8u);
+    if (msg != kWmKeyDown) return 0u;
+
+    // Collect visible, enabled WS_TABSTOP controls inside hdlg
+    std::vector<uint32_t> tabs;
+    uint32_t idok_h = 0, idcancel_h = 0;
+    for (uint32_t ch : dho->wnd->children) {
+        HandleObj* co = get_handle(ch, HandleKind::kWindow);
+        if (!co || !co->wnd || !co->wnd->visible || !co->wnd->enabled) continue;
+        if (co->wnd->style & 0x00010000u /* WS_TABSTOP */) tabs.push_back(ch);
+        if (co->wnd->ctrl_id == 1u) idok_h = ch;
+        if (co->wnd->ctrl_id == 2u) idcancel_h = ch;
+    }
+    if (tabs.empty() && !idok_h && !idcancel_h) return 0u;
+
+    if (wp == 0x09u /* VK_TAB */ || wp == 0x28u /* VK_DOWN */ || wp == 0x27u /* VK_RIGHT */ ||
+        wp == 0x26u /* VK_UP */  || wp == 0x25u /* VK_LEFT */) {
+        if (tabs.empty()) return 0u;
+        const bool backwards = (wp == 0x26u || wp == 0x25u) || (wp == 0x09u && (_key_state[0x10] & 0x80u));
+        size_t cur = 0;
+        bool found = false;
+        for (size_t i = 0; i < tabs.size(); ++i) if (tabs[i] == _focus_hwnd) { cur = i; found = true; break; }
+        const size_t next = !found ? 0u : (backwards ? (cur + tabs.size() - 1u) % tabs.size() : (cur + 1u) % tabs.size());
+        const uint32_t old_f = _focus_hwnd;
+        const uint32_t new_f = tabs[next];
+        _focus_hwnd = new_f;
+        if (old_f && old_f != new_f) {
+            push_msg({old_f, 0x0008u /* WM_KILLFOCUS */, new_f, 0u, tick_ms(), _cursor_x, _cursor_y, 0});
+            queue_paint_tree(old_f);
+        }
+        push_msg({new_f, 0x0007u /* WM_SETFOCUS */, old_f, 0u, tick_ms(), _cursor_x, _cursor_y, 0});
+        queue_paint_tree(new_f);
+        return 1u;
+    }
+    if (wp == 0x0Du /* VK_RETURN */) {
+        // In Win32 dialogs, Return dispatches WM_COMMAND(IDOK=1) unless a default pushbutton overrides it.
+        push_msg({hdlg, kWmCommand, 1u, idok_h, tick_ms(), _cursor_x, _cursor_y, 0});
+        return 1u;
+    }
+    if (wp == 0x20u /* VK_SPACE */) {
+        if (_focus_hwnd) {
+            for (uint32_t ch : tabs) {
+                if (ch == _focus_hwnd) {
+                    HandleObj* co = get_handle(ch, HandleKind::kWindow);
+                    if (co && co->wnd && (co->wnd->class_name == "button" || co->wnd->class_name == "#128")) {
+                        const uint32_t cid = co->wnd->ctrl_id & 0xFFFFu;
+                        push_msg({hdlg, kWmCommand, cid ? cid : 1u, ch, tick_ms(), _cursor_x, _cursor_y, 0});
+                        return 1u;
+                    }
+                    break;
+                }
+            }
+        }
+        return 0u;
+    }
+    if (wp == 0x1Bu /* VK_ESCAPE */) {
+        push_msg({hdlg, kWmCommand, 2u, idcancel_h, tick_ms(), _cursor_x, _cursor_y, 0});
+        return 1u;
+    }
+    return 0u;
+}
+
 uint32_t Win::u32_end_dialog(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t hdlg = arg(regs, 0), res = arg(regs, 1);
     for (size_t i = _dlg_stack.size(); i-- > 0;) {
@@ -706,12 +793,20 @@ uint32_t Win::u32_get_dlg_item(Machine&, abi::x86::VmRegs& regs) {
             for (const DlgCtrl& c : d.ctrls) if (c.id == id) return c.hwnd;
         }
     }
+    if (HandleObj* po = get_handle(hdlg, HandleKind::kWindow); po && po->wnd) {
+        for (uint32_t ch : po->wnd->children) {
+            if (HandleObj* co = get_handle(ch, HandleKind::kWindow); co && co->wnd && co->wnd->ctrl_id == id) {
+                return ch;
+            }
+        }
+    }
     return 0u;
 }
 
 uint32_t Win::u32_get_dlg_ctrl_id(Machine&, abi::x86::VmRegs& regs) {
     HandleObj* h = get_handle(arg(regs, 0), HandleKind::kWindow);
-    return (h && h->wnd) ? h->wnd->user_data : 0u;
+    if (!h || !h->wnd) return 0u;
+    return h->wnd->ctrl_id ? h->wnd->ctrl_id : h->wnd->user_data;
 }
 
 uint32_t Win::u32_get_dlg_item_text_a(Machine&, abi::x86::VmRegs& regs) {
@@ -720,6 +815,13 @@ uint32_t Win::u32_get_dlg_item_text_a(Machine&, abi::x86::VmRegs& regs) {
         if (d.hdlg == hdlg) {
             for (const DlgCtrl& c : d.ctrls) {
                 if (c.id == id) return write_cstr(dst, cap, c.text);
+            }
+        }
+    }
+    if (HandleObj* po = get_handle(hdlg, HandleKind::kWindow); po && po->wnd) {
+        for (uint32_t ch : po->wnd->children) {
+            if (HandleObj* co = get_handle(ch, HandleKind::kWindow); co && co->wnd && co->wnd->ctrl_id == id) {
+                return write_cstr(dst, cap, co->wnd->title);
             }
         }
     }
@@ -740,6 +842,19 @@ uint32_t Win::u32_set_dlg_item_text_a(Machine&, abi::x86::VmRegs& regs) {
                     maybe_render_active_dialog(false);
                     return 1u;
                 }
+            }
+        }
+    }
+    if (HandleObj* po = get_handle(hdlg, HandleKind::kWindow); po && po->wnd) {
+        for (uint32_t ch : po->wnd->children) {
+            if (HandleObj* co = get_handle(ch, HandleKind::kWindow); co && co->wnd && co->wnd->ctrl_id == id) {
+                co->wnd->title = txt;
+                queue_paint_tree(ch);
+                if (co->wnd->wndproc && co->wnd->wndproc != _def_wndproc_va) {
+                    const uint32_t cb_args[4] = {ch, kWmSetText, 0u, arg(regs, 2)};
+                    invoke_callback(regs, co->wnd->wndproc, cb_args, 4u, false);
+                }
+                return 1u;
             }
         }
     }
@@ -827,6 +942,18 @@ uint32_t Win::u32_send_dlg_item_msg_a(Machine&, abi::x86::VmRegs& regs) {
         for (DlgCtrl& c : d.ctrls) {
             if (c.id != id) continue;
             return handle_ctrl_msg(d, c, msg, wp, lp);
+        }
+    }
+    if (HandleObj* po = get_handle(hdlg, HandleKind::kWindow); po && po->wnd) {
+        for (uint32_t ch : po->wnd->children) {
+            if (HandleObj* co = get_handle(ch, HandleKind::kWindow); co && co->wnd && co->wnd->ctrl_id == id) {
+                if (co->wnd->wndproc && co->wnd->wndproc != _def_wndproc_va) {
+                    const uint32_t cb_args[4] = {ch, msg, wp, lp};
+                    invoke_callback(regs, co->wnd->wndproc, cb_args, 4u, false);
+                    return 0u;
+                }
+                return def_wndproc_dispatch(regs, ch, msg, wp, lp);
+            }
         }
     }
     return 0u;

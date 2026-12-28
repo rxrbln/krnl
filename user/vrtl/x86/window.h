@@ -18,7 +18,12 @@ namespace vrtl {
 
 class Window {
 public:
-    Window(abi::IoRing& ring, const char* title) : _drm(_present_ring), _event_ring(ring), _page(ring), _title(title) {
+    Window(abi::IoRing& ring, const char* title) : _drm(_present_ring), _event_ring(ring), _page(ring) {
+        if (title) {
+            size_t i = 0;
+            for (; i + 1u < sizeof(_title) && title[i]; ++i) _title[i] = title[i];
+            _title[i] = '\0';
+        }
         usr::ring_init(_present_ring);
     }
     ~Window() { hide(); }
@@ -189,7 +194,7 @@ private:
     usr::Drm2d _drm;
     abi::IoRing& _event_ring;
     usr::SharedPage _page; // for events
-    const char* _title;
+    char _title[64]{};
     Mutex _mutex{}, _session_mutex{};
     Event _wake{};
     Thread _thread{};
