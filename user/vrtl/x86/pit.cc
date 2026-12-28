@@ -28,7 +28,10 @@ static inline uint64_t half_period_fp(uint8_t mode, uint32_t reload, bool high) 
     return uint64_t{ticks ? ticks : 1u} << 16;
 }
 
-uint64_t to_ticks(uint64_t ns) { return ns / kSecond * kPitBaseHz + ns % kSecond * kPitBaseHz / kSecond; }
+uint64_t to_ticks(uint64_t ns) {
+    if (ns <= (1ull << 40)) return ns_to_pit_fp(ns) >> 16;
+    return ns / kSecond * kPitBaseHz + ns % kSecond * kPitBaseHz / kSecond;
+}
 uint64_t to_ns(uint64_t ticks) { return ticks / kPitBaseHz * kSecond + (ticks % kPitBaseHz * kSecond + kPitBaseHz - 1u) / kPitBaseHz; }
 
 uint64_t Pit::Channel::ticks(uint64_t now) const { return gate ? (now > start ? to_ticks(now - start) : 0u) : start; }
@@ -159,7 +162,9 @@ void Pit::apply_speaker_event(const SpeakerEvent& e) {
 bool Pit::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
     if (port == kPort61) {
         if (in) {
-            const bool refresh = now / 15'000u % 2u;
+            // Fixed-point reciprocal: ((now >> 3) * 8948) >> 24 ≈ now / 15000 (0.0017% error, avoids 64-bit div).
+            const uint64_t q = now < (1ull << 53) ? (((now >> 3) * 8948ull) >> 24) : (now / 15'000u);
+            const bool refresh = (q & 1u) != 0;
             v = static_cast<uint8_t>((_port61 & (kPort61Gate2 | kPort61Speaker)) | (refresh ? kPort61Refresh : 0u) | (_channels[2].out(now) ? kPort61Out2 : 0u));
         } else {
             const uint8_t changed = static_cast<uint8_t>((_port61 ^ v) & (kPort61Gate2 | kPort61Speaker));

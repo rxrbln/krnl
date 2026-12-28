@@ -23,7 +23,7 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
         }
         if (_shape.direct & 16u) {
             Block* const in_arena = _b.block();
-            const Value lim = bytes == 1 ? _arena_size : _b.op(::Op::Sub, _arena_size, _b.c64(bytes - 1u));
+            const Value lim = bytes == 1 ? _arena_size : bytes <= 4 ? _arena_end4 : _b.op(::Op::Sub, _arena_size, _b.c64(bytes - 1u));
             _b.br(is(::Op::LtU, va, lim), in_arena, slow, RirBuilder::kAlways);
             _b.bb = in_arena;
             if (write) {
@@ -55,7 +55,7 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
         if (!(_shape.flat >> seg & 1u)) va = _b.sum(offset, seg_base(seg));
         const Value va_w = _b.zext(va, 4);
         Block* const in_arena = _b.block();
-        const Value lim = bytes == 1 ? _arena_size : _b.op(::Op::Sub, _arena_size, _b.word(bytes - 1u));
+        const Value lim = bytes == 1 ? _arena_size : bytes <= 4 ? _arena_end4 : _b.op(::Op::Sub, _arena_size, _b.word(bytes - 1u));
         _b.br(is(::Op::LtU, va_w, lim), in_arena, slow, RirBuilder::kAlways);
         _b.bb = in_arena;
         if (write) {
@@ -73,7 +73,7 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
     }
     if (!(_shape.flat >> seg & 1u)) {
         Block* const inside = _b.block();
-        const Value end = write ? _seg_store_end[seg] : _seg_load_end[seg];
+        const Value end = (_shape.direct & 64u) ? _b.c(0xFFFDu) : (write ? _seg_store_end[seg] : _seg_load_end[seg]);
         if (bytes <= 4) {
             _b.br(is(::Op::LtU, offset, end), inside, slow, RirBuilder::kAlways);
         } else {
@@ -87,6 +87,29 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
         va = _b.sum(offset, seg_base(seg));
     }
     if (_shape.mode == 4 && (_shape.direct & 3u) == 3u) {
+        if (va->op == ::Op::Const && is_const_direct32_ram(static_cast<uint32_t>(va->imm), bytes)) {
+            const uint32_t cva = static_cast<uint32_t>(va->imm);
+            if (write) {
+                Block *const clean = _b.block(), *const chk_granule = _b.block();
+                const uint32_t pg0 = cva >> JitState::kPageShift;
+                Value pmark = _b.load(1, _b.at(_page_map, pg0));
+                if (bytes > 16) {
+                    const uint32_t pg1 = (cva + bytes - 1u) >> JitState::kPageShift;
+                    if (pg1 != pg0) pmark = _b.op(::Op::Or, pmark, _b.load(1, _b.at(_page_map, pg1)));
+                }
+                _b.br(is(::Op::Eq, pmark, _b.c(0)), clean, chk_granule, RirBuilder::kAlways);
+                _b.bb = chk_granule;
+                const Value cmap = kept(sizeof(uintptr_t), offsetof(JitState, code_map));
+                const uint32_t g0 = cva >> Jit::kCodeGranuleShift;
+                const uint32_t g1 = bytes > 4 ? ((cva + bytes - 1u) >> Jit::kCodeGranuleShift) : g0;
+                Value gmark = _b.load(1, _b.at(cmap, g0));
+                for (uint32_t g = g0 + 1u; g <= g1; ++g)
+                    gmark = _b.op(::Op::Or, gmark, _b.load(1, _b.at(cmap, g)));
+                _b.br(is(::Op::Eq, gmark, _b.c(0)), clean, slow, RirBuilder::kAlways);
+                _b.bb = clean;
+            }
+            return _b.at(_direct_ram, cva);
+        }
         // 32-bit flat/DPMI code: single-branch fast path for high RAM [0x100000, ram_size), cold check for low RAM [0, 0xA0000).
         Block *const in_ram = _b.block(), *const chk_low = _b.block();
         const Value rel = _b.zext(_b.op(::Op::Sub, va, _b.c(0x100000u)), 4);
@@ -94,8 +117,9 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
                                        : _b.select(is(::Op::LtU, _high_span, _b.c(bytes - 4u)), _b.c(0), _b.op(::Op::Sub, _high_span, _b.c(bytes - 4u)));
         _b.br(is(::Op::LtU, rel, hspan), in_ram, chk_low, RirBuilder::kAlways);
         _b.bb = chk_low;
-        const Value low_lim = bytes <= 4 ? _direct_end
-                                         : _b.select(is(::Op::LtU, _direct_end, _b.c(bytes - 4u)), _b.c(0), _b.op(::Op::Sub, _direct_end, _b.c(bytes - 4u)));
+        const Value dend = kept(4, offsetof(JitState, direct_end));
+        const Value low_lim = bytes <= 4 ? dend
+                                         : _b.select(is(::Op::LtU, dend, _b.c(bytes - 4u)), _b.c(0), _b.op(::Op::Sub, dend, _b.c(bytes - 4u)));
         _b.br(is(::Op::LtU, va, low_lim), in_ram, slow, RirBuilder::kNever);
         _b.bb = in_ram;
         if (write) {
@@ -107,9 +131,12 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
             }
             _b.br(is(::Op::Eq, pmark, _b.c(0)), clean, chk_granule, RirBuilder::kAlways);
             _b.bb = chk_granule;
-            Value gmark = _b.load(1, _b.op(::Op::Add, _code_map, _b.op(::Op::ShrL, va, _b.c(Jit::kCodeGranuleShift))));
+            const Value cmap = kept(sizeof(uintptr_t), offsetof(JitState, code_map));
+            Value gmark = _b.load(1, _b.op(::Op::Add, cmap, _b.op(::Op::ShrL, va, _b.c(Jit::kCodeGranuleShift))));
             if (bytes > 4) {
-                const Value gmark2 = _b.load(1, _b.op(::Op::Add, _code_map, _b.op(::Op::ShrL, _b.sum(va, _b.c(bytes - 1u)), _b.c(Jit::kCodeGranuleShift))));
+                for (uint32_t off = 16; off < bytes - 1u; off += 16)
+                    gmark = _b.op(::Op::Or, gmark, _b.load(1, _b.op(::Op::Add, cmap, _b.op(::Op::ShrL, _b.sum(va, _b.c(off)), _b.c(Jit::kCodeGranuleShift)))));
+                const Value gmark2 = _b.load(1, _b.op(::Op::Add, cmap, _b.op(::Op::ShrL, _b.sum(va, _b.c(bytes - 1u)), _b.c(Jit::kCodeGranuleShift))));
                 gmark = _b.op(::Op::Or, gmark, gmark2);
             }
             _b.br(is(::Op::Eq, gmark, _b.c(0)), clean, slow, RirBuilder::kAlways);
@@ -132,9 +159,12 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
             }
             _b.br(is(::Op::Eq, pmark, _b.c(0)), clean, chk_granule, RirBuilder::kAlways);
             _b.bb = chk_granule;
-            Value gmark = _b.load(1, _b.op(::Op::Add, _code_map, _b.op(::Op::ShrL, va, _b.c(Jit::kCodeGranuleShift))));
+            const Value cmap = kept(sizeof(uintptr_t), offsetof(JitState, code_map));
+            Value gmark = _b.load(1, _b.op(::Op::Add, cmap, _b.op(::Op::ShrL, va, _b.c(Jit::kCodeGranuleShift))));
             if (bytes > 4) {
-                const Value gmark2 = _b.load(1, _b.op(::Op::Add, _code_map, _b.op(::Op::ShrL, _b.sum(va, _b.c(bytes - 1u)), _b.c(Jit::kCodeGranuleShift))));
+                for (uint32_t off = 16; off < bytes - 1u; off += 16)
+                    gmark = _b.op(::Op::Or, gmark, _b.load(1, _b.op(::Op::Add, cmap, _b.op(::Op::ShrL, _b.sum(va, _b.c(off)), _b.c(Jit::kCodeGranuleShift)))));
+                const Value gmark2 = _b.load(1, _b.op(::Op::Add, cmap, _b.op(::Op::ShrL, _b.sum(va, _b.c(bytes - 1u)), _b.c(Jit::kCodeGranuleShift))));
                 gmark = _b.op(::Op::Or, gmark, gmark2);
             }
             _b.br(is(::Op::Eq, gmark, _b.c(0)), clean, slow, RirBuilder::kAlways);
@@ -170,7 +200,8 @@ Value Lowering::load(Seg seg, Value offset, uint32_t bytes) {
 void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
     const bool bail = !(_shape.direct & 3u) || ((_shape.direct & 3u) == 3u && !_region.no_bail);
     const bool flat = (_shape.flat >> seg & 1u) != 0;
-    const bool vga = (_shape.direct & 4u) && seg != kSs && (bytes == 1 || bytes == 2 || bytes == 4);
+    const bool const_ram = flat && offset->op == ::Op::Const && is_const_direct32_ram(static_cast<uint32_t>(offset->imm), bytes);
+    const bool vga = !const_ram && (_shape.direct & 4u) && seg != kSs && (bytes == 1 || bytes == 2 || bytes == 4);
     if (bail && !vga) return _b.store(bytes, access(seg, offset, bytes, true, retry()), v);
     Block *const slow = _b.block(), *const join = _b.block();
     _b.store(bytes, access(seg, offset, bytes, true, slow), v);
@@ -182,17 +213,19 @@ void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
         Value va = offset;
         if (!flat) {
             Block* const seg_ok = _b.block();
-            _b.br(is(::Op::LtU, offset, _seg_store_end[seg]), seg_ok, call_slow, RirBuilder::kAlways);
+            const Value send = (_shape.direct & 64u) ? _b.c(0xFFFDu) : _seg_store_end[seg];
+            _b.br(is(::Op::LtU, offset, send), seg_ok, call_slow, RirBuilder::kAlways);
             _b.bb = seg_ok;
             va = _b.sum(offset, seg_base(seg));
         }
+        const Value vd = _vga_direct ? _vga_direct : kept(sizeof(uintptr_t), offsetof(JitState, vga_direct));
         const Value ofs = _b.zext(_b.op(::Op::Sub, va, _b.c(Vga::kWindow)), 4);
-        const Value lim = _b.load(4, _b.at(_vga_direct, static_cast<uint32_t>(offsetof(Vga::Direct, limit) + lim_idx * 4u)));
+        const Value lim = _vga_limit[lim_idx] ? _vga_limit[lim_idx] : _b.load(4, _b.at(vd, static_cast<uint32_t>(offsetof(Vga::Direct, limit) + lim_idx * 4u)));
         _b.br(is(::Op::LtU, ofs, lim), vga_fast, call_slow, RirBuilder::kAlways);
         _b.bb = vga_fast;
-        const Value base = _b.load(sizeof(uintptr_t), _b.at(_vga_direct, static_cast<uint32_t>(offsetof(Vga::Direct, base))));
+        const Value base = _vga_base ? _vga_base : _b.load(sizeof(uintptr_t), _b.at(vd, static_cast<uint32_t>(offsetof(Vga::Direct, base))));
         const Value dst = _b.op(::Op::Add, base, _b.op(::Op::Shl, ofs, _b.c(2)));
-        const Value all_p = _b.load(4, _b.at(_vga_direct, static_cast<uint32_t>(offsetof(Vga::Direct, all_planes))));
+        const Value all_p = _vga_all_planes ? _vga_all_planes : _b.load(4, _b.at(vd, static_cast<uint32_t>(offsetof(Vga::Direct, all_planes))));
         Block *const vga_all = _b.block(), *const vga_one = _b.block(), *const vga_done = _b.block();
         _b.br(is(::Op::Ne, all_p, _b.c(0)), vga_all, vga_one);
         _b.bb = vga_one;
@@ -206,7 +239,7 @@ void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
         }
         _b.br(vga_done);
         _b.bb = vga_done;
-        _b.store(4, _b.at(_vga_direct, static_cast<uint32_t>(offsetof(Vga::Direct, dirty))), _b.c(1));
+        _b.store(4, _b.at(vd, static_cast<uint32_t>(offsetof(Vga::Direct, dirty))), _b.c(1));
         _b.br(join);
         if (bail) {
             _b.bb = join;
@@ -214,6 +247,7 @@ void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
         }
         _b.bb = call_slow;
     }
+    keep_region();
     _b.call(helper(Helper::kStore), {_state, _b.c(seg), offset, _b.c(bytes), v}, false);
     _b.br(kept(4, offsetof(JitState, failed)), retry(), join, RirBuilder::kNever);
     _b.bb = join;
@@ -249,6 +283,7 @@ void Lowering::store_f64(Seg seg, Value offset, Value v) {
     _b.fstore(8, access(seg, offset, 8, true, slow), v);
     _b.br(join);
     _b.bb = slow;
+    keep_region();
     _b.fstore(8, _x87_tmp_slot, v);
     const Value lo = _b.load(4, _x87_tmp_slot);
     const Value hi = _b.load(4, _b.at(_x87_tmp_slot, 4));
@@ -307,31 +342,46 @@ static uint32_t max_u8(Value v, bool wide) {
 
 Value Lowering::cached_addr(const Insn& in, uint32_t bytes, bool write) {
     const bool direct32_bail = _shape.mode == 4 && (_shape.direct & 3u) == 3u && !_region.no_bail;
-    const bool can_cache = !(_shape.direct & 3u) || (direct32_bail && (!write || !(_shape.direct & 4u) || in.seg == kSs));
+    const bool const_ram = in.base == kNoReg && in.index == kNoReg && !in.rip && !(_insn && _insn->patched && in.disp_bytes) &&
+                           (_shape.flat >> in.seg & 1u) && is_const_direct32_ram(static_cast<uint32_t>(in.disp), bytes);
+    const bool can_cache = !(_shape.direct & 3u) || (direct32_bail && (!write || !(_shape.direct & 4u) || in.seg == kSs || const_ram));
     if (!can_cache || in.mod == 3 || in.rip || in.address != _shape.mode || (_insn && _insn->patched && in.disp_bytes)) return nullptr;
     const Value bv = in.base != kNoReg ? gpr(in.base) : nullptr;
     const Value iv = in.index != kNoReg ? gpr(in.index) : nullptr;
     const int64_t disp = in.disp;
-    if (!write && _num_hoisted && !_env.no_hoist && in.base != kNoReg && (in.seg == kDs || in.seg == kSs)) {
+    if (_num_hoisted && !_env.no_hoist && in.base != kNoReg && (in.seg == kDs || in.seg == kSs)) {
         const uint32_t idx_max = in.index == kNoReg ? 0u : max_u8(iv, _b.wide);
         if (idx_max <= 255u && in.scale <= 2) {
             const uint32_t need = (idx_max << in.scale) + bytes - 1u;
             for (uint32_t h = 0; h < _num_hoisted; ++h) {
                 const HoistedBase& hb = _hoisted[h];
+                if (write && !hb.write) continue;
                 const int64_t rel_disp = disp - hb.disp;
                 if (hb.host && hb.base_reg == in.base && !(_env.dirty >> hb.base_reg & 1u) && rel_disp >= 0 &&
                     static_cast<uint64_t>(rel_disp) + need <= hb.span) {
+                    auto compute_faddr = [&] {
+                        Value faddr = rel_disp ? _b.at(hb.host, static_cast<uint32_t>(rel_disp)) : hb.host;
+                        if (in.index != kNoReg) {
+                            const Value scaled = in.scale ? _b.op(::Op::Shl, iv, _b.c(in.scale)) : iv;
+                            faddr = _b.op(::Op::Add, faddr, scaled);
+                        }
+                        return faddr;
+                    };
+                    if (_env.hoist_ok >> h & 1u) return compute_faddr();
+                    if ((_shape.direct & 16u) || direct32_bail || hb.span == 0) {
+                        Block* const fast = _b.block();
+                        _b.br(is(::Op::Ne, hb.host, _b.word(0)), fast, retry(), RirBuilder::kAlways);
+                        _b.bb = fast;
+                        _env.hoist_ok = static_cast<uint8_t>(_env.hoist_ok | (1u << h));
+                        return compute_faddr();
+                    }
                     Block *const fast = _b.block(), *const slow = _b.block(), *const join = _b.block();
                     _b.br(is(::Op::Ne, hb.host, _b.word(0)), fast, slow, RirBuilder::kAlways);
                     _b.bb = fast;
-                    Value faddr = rel_disp ? _b.at(hb.host, static_cast<uint32_t>(rel_disp)) : hb.host;
-                    if (in.index != kNoReg) {
-                        const Value scaled = in.scale ? _b.op(::Op::Shl, iv, _b.c(in.scale)) : iv;
-                        faddr = _b.op(::Op::Add, faddr, scaled);
-                    }
+                    const Value faddr = compute_faddr();
                     _b.br(join);
                     _b.bb = slow;
-                    const Value saddr = access(in.seg, offset(in), bytes, false, retry());
+                    const Value saddr = access(in.seg, offset(in), bytes, write, retry());
                     _b.br(join);
                     _b.bb = join;
                     const Value res = _b.f->newInst(::Op::Phi, IT_W, join);

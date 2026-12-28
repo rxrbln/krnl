@@ -6,6 +6,7 @@
 #include "dos.h"
 #include "dpmi.h"
 
+#include "hw/i8259.h"
 #include "libc/stdio.h"
 
 #include <iterator>
@@ -69,6 +70,18 @@ void Dpmi::enter_protected(abi::x86::VmRegs& g, const Address& to) {
 
 void Dpmi::reflect(abi::x86::VmRegs& g, uint32_t vector, Kind kind) {
     const uint16_t ip = _vm.get<uint16_t>(vector * 4u), cs = _vm.get<uint16_t>(vector * 4u + 2u);
+    if (kind == Kind::kRealInterrupt && vector == 0x08u && cs == kRom && ip == kHandlers + kTimer * kHandler) {
+        constexpr uint32_t kDefault1c = (static_cast<uint32_t>(kRom) << 16) | (0x1Cu * kStub);
+        if (_vectors[0x1Cu].selector == kHostSelector &&
+            _vm.get<uint32_t>(0x1Cu * 4u) == kDefault1c &&
+            _vm.get<uint8_t>(linear(kRom, 0x1Cu * kStub)) == 0xCFu) {
+            const uint32_t ticks = _vm.get<uint32_t>(0x400u + kTicks) + 1u;
+            _vm.put(0x400u + kTicks, ticks < kTicksPerDay ? ticks : 0u);
+            uint32_t eoi = kPicEoi;
+            _machine->port_io(kPic1Cmd, false, 1u, eoi);
+            return;
+        }
+    }
     if (kind == Kind::kReflected && cs == kRom) {
         if (vector == 0x1Au && (ip == 0x1Au * kStub || ip == kFastInt1A) && ((g.rax >> 8) & 0xFFu) == 0) {
             const uint32_t ticks = _vm.get<uint32_t>(0x400u + kTicks);
@@ -76,6 +89,19 @@ void Dpmi::reflect(abi::x86::VmRegs& g, uint32_t vector, Kind kind) {
             g.rax &= ~0xFFull;
             g.rflags &= ~kEflagsCf;
             return;
+        }
+        if (vector == 0x16u && (ip == 0x16u * kStub || ip == kFastInt16)) {
+            const uint8_t fn = static_cast<uint8_t>(g.rax >> 8);
+            if (fn == 0x01u || fn == 0x11u) {
+                const uint16_t head = _vm.get<uint16_t>(0x400u + kHead), tail = _vm.get<uint16_t>(0x400u + kTail);
+                if (head == tail) g.rflags |= kEflagsZf;
+                else low(g.rax, _vm.get<uint16_t>(0x400u + head)), g.rflags &= ~kEflagsZf;
+                return;
+            }
+            if (fn == 0x02u || fn == 0x12u) {
+                g.rax = (g.rax & ~0xFFull) | _vm.get<uint8_t>(0x400u + kShift);
+                return;
+            }
         }
         if (vector == Mouse::kVector && ip == Mouse::kVector * kStub && _dos.mouse()) {
             const uint16_t ax = static_cast<uint16_t>(g.rax);
@@ -180,6 +206,26 @@ void Dpmi::call_real(abi::x86::VmRegs& g, bool interrupt, bool vector) {
             _vm.put(block, c);
             g.rflags &= ~kEflagsCf;
             return;
+        }
+        if (which == 0x16u && (ip == 0x16u * kStub || ip == kFastInt16)) {
+            const uint8_t fn = static_cast<uint8_t>(c.eax >> 8);
+            if (fn == 0x01u || fn == 0x11u) {
+                const uint16_t head = _vm.get<uint16_t>(0x400u + kHead), tail = _vm.get<uint16_t>(0x400u + kTail);
+                if (head == tail) c.flags |= static_cast<uint16_t>(kEflagsZf);
+                else {
+                    c.eax = (c.eax & ~0xFFFFu) | _vm.get<uint16_t>(0x400u + head);
+                    c.flags &= ~static_cast<uint16_t>(kEflagsZf);
+                }
+                _vm.put(block, c);
+                g.rflags &= ~kEflagsCf;
+                return;
+            }
+            if (fn == 0x02u || fn == 0x12u) {
+                c.eax = (c.eax & ~0xFFu) | _vm.get<uint8_t>(0x400u + kShift);
+                _vm.put(block, c);
+                g.rflags &= ~kEflagsCf;
+                return;
+            }
         }
     }
     if (!save(g, Kind::kCalled, block)) {

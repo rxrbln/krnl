@@ -47,10 +47,14 @@ Value Lowering::carry() {
     constexpr uint32_t kBelow = 2;
     const uint32_t def_sz = _shape.mode;
     const uint32_t kAddDef = static_cast<uint32_t>(FlagOp::kAdd) | (def_sz << 8);
+    const uint32_t kShlDef = static_cast<uint32_t>(FlagOp::kShl) | (def_sz << 8);
+    const uint32_t kShrDef = static_cast<uint32_t>(FlagOp::kShr) | (def_sz << 8);
+    const uint32_t kSarDef = static_cast<uint32_t>(FlagOp::kSar) | (def_sz << 8);
     flush_flags();
     Block *const settled = _b.block(), *const not_settled = _b.block(), *const is_incdec = _b.block(), *const chk_logic = _b.block(),
           *const is_logic = _b.block(), *const chk_sub = _b.block(), *const is_sub = _b.block(), *const chk_add = _b.block(), *const is_add = _b.block(),
-          *const chk_prod = _b.block(), *const is_prod = _b.block(), *const slow = _b.block(), *const join = _b.block();
+          *const chk_prod = _b.block(), *const is_prod = _b.block(), *const chk_shl = _b.block(), *const is_shl = _b.block(),
+          *const chk_shr = _b.block(), *const is_shr = _b.block(), *const slow = _b.block(), *const join = _b.block();
     const Value pending = load_flag_slot(0);
     const Value op = _b.op(::Op::And, pending, _b.c(0xFFu));
     _b.br(is(::Op::Eq, op, _b.c(0)), settled, not_settled, RirBuilder::kLikely);
@@ -82,9 +86,23 @@ Value Lowering::carry() {
     const Value add_cf = is(::Op::LtU, _b.sum(aa, ab, def_sz), aa);
     _b.br(join);
     _b.bb = chk_prod;
-    _b.br(is(::Op::Eq, op, _b.c(static_cast<uint32_t>(FlagOp::kProduct))), is_prod, slow, RirBuilder::kAlways);
+    _b.br(is(::Op::Eq, op, _b.c(static_cast<uint32_t>(FlagOp::kProduct))), is_prod, chk_shl, RirBuilder::kLikely);
     _b.bb = is_prod;
     const Value prod_cf = load_flag_slot(1);
+    _b.br(join);
+    _b.bb = chk_shl;
+    Value shl_ok = is(::Op::Eq, pending, _b.c(kShlDef));
+    if (def_sz < 4) shl_ok = _b.op(::Op::And, shl_ok, is(::Op::LtU, load_flag_slot(2), _b.c(def_sz * 8u)));
+    _b.br(shl_ok, is_shl, chk_shr, RirBuilder::kLikely);
+    _b.bb = is_shl;
+    const Value shl_cf = _b.op(::Op::And, _b.op(::Op::ShrL, load_flag_slot(1), _b.op(::Op::Sub, _b.c(def_sz * 8u), load_flag_slot(2))), _b.c(1));
+    _b.br(join);
+    _b.bb = chk_shr;
+    Value shr_ok = _b.op(::Op::Or, is(::Op::Eq, pending, _b.c(kShrDef)), is(::Op::Eq, pending, _b.c(kSarDef)));
+    if (def_sz < 4) shr_ok = _b.op(::Op::And, shr_ok, is(::Op::LtU, load_flag_slot(2), _b.c(def_sz * 8u)));
+    _b.br(shr_ok, is_shr, slow, RirBuilder::kAlways);
+    _b.bb = is_shr;
+    const Value shr_cf = _b.op(::Op::And, _b.op(::Op::ShrL, load_flag_slot(1), _b.op(::Op::Sub, load_flag_slot(2), _b.c(1))), _b.c(1));
     _b.br(join);
     _b.bb = slow;
     sync_flags();
@@ -93,7 +111,7 @@ Value Lowering::carry() {
     _b.br(join);
     _b.bb = join;
     const Value v = _b.f->newInst(::Op::Phi, IT_W, join);
-    addArg(v, fast), addArg(v, kept_cf), addArg(v, zero_cf), addArg(v, sub_cf), addArg(v, add_cf), addArg(v, prod_cf), addArg(v, called);
+    addArg(v, fast), addArg(v, kept_cf), addArg(v, zero_cf), addArg(v, sub_cf), addArg(v, add_cf), addArg(v, prod_cf), addArg(v, shl_cf), addArg(v, shr_cf), addArg(v, called);
     return _b.add(v);
 }
 
@@ -172,7 +190,7 @@ Value Lowering::condition(uint32_t cc) {
     _b.br(is(::Op::Eq, pending, _b.c(0)), settled, not_settled, RirBuilder::kLikely);
     _b.bb = settled;
     const Value fast = read_rflags();
-    Value phi_vals[6]{};
+    Value phi_vals[16]{};
     uint32_t nphi = 0;
     auto join_val = [&](Value x) {
         phi_vals[nphi++] = x;
@@ -187,9 +205,18 @@ Value Lowering::condition(uint32_t cc) {
     const uint32_t kAddDef = static_cast<uint32_t>(FlagOp::kAdd) | (def_sz << 8);
     const uint32_t kIncDef = static_cast<uint32_t>(FlagOp::kInc) | (def_sz << 8);
     const uint32_t kDecDef = static_cast<uint32_t>(FlagOp::kDec) | (def_sz << 8);
+    const uint32_t kShlDef = static_cast<uint32_t>(FlagOp::kShl) | (def_sz << 8);
+    const uint32_t kShrDef = static_cast<uint32_t>(FlagOp::kShr) | (def_sz << 8);
+    const uint32_t kSarDef = static_cast<uint32_t>(FlagOp::kSar) | (def_sz << 8);
+    constexpr uint32_t kLogic1 = static_cast<uint32_t>(FlagOp::kLogic) | (1u << 8);
+    constexpr uint32_t kSub1 = static_cast<uint32_t>(FlagOp::kSub) | (1u << 8);
+    auto guard_shift = [&](Value cond) {
+        return def_sz < 4 ? _b.op(::Op::And, cond, is(::Op::LtU, load_flag_slot(2), _b.c(def_sz * 8u))) : cond;
+    };
     if (cc == 0x4) {
         Block *const is_logic = _b.block(), *const chk_sub = _b.block(), *const is_sub = _b.block(), *const chk_dec = _b.block(), *const is_dec = _b.block(),
-              *const chk_add = _b.block(), *const is_add = _b.block();
+              *const chk_add = _b.block(), *const is_add = _b.block(), *const chk_shl = _b.block(), *const is_shl = _b.block(),
+              *const chk_shr = _b.block(), *const is_shr = _b.block(), *const chk_sar = _b.block(), *const is_sar = _b.block();
         _b.br(is(::Op::Eq, fop, _b.c(static_cast<uint32_t>(FlagOp::kLogic))), is_logic, chk_sub, RirBuilder::kLikely);
         _b.bb = is_logic;
         join_val(is(::Op::Eq, load_flag_slot(1), _b.c(0)));
@@ -205,10 +232,22 @@ Value Lowering::condition(uint32_t cc) {
         _b.bb = chk_add;
         const Value add_noc = _b.op(::Op::And, is(::Op::Eq, pending, _b.c(kAddDef)), is(::Op::Eq, load_flag_slot(3), _b.c(0)));
         const Value is_inc = is(::Op::Eq, pending, _b.c(kIncDef));
-        _b.br(_b.op(::Op::Or, add_noc, is_inc), is_add, slow, RirBuilder::kAlways);
+        _b.br(_b.op(::Op::Or, add_noc, is_inc), is_add, chk_shl, RirBuilder::kLikely);
         _b.bb = is_add;
         const Value add_b = _b.select(is_inc, _b.c(1), load_flag_slot(2));
         join_val(is(::Op::Eq, _b.sum(load_flag_slot(1), add_b, def_sz), _b.c(0)));
+        _b.bb = chk_shl;
+        _b.br(guard_shift(is(::Op::Eq, pending, _b.c(kShlDef))), is_shl, chk_shr, RirBuilder::kLikely);
+        _b.bb = is_shl;
+        join_val(is(::Op::Eq, _b.zext(_b.op(::Op::Shl, load_flag_slot(1), load_flag_slot(2)), def_sz), _b.c(0)));
+        _b.bb = chk_shr;
+        _b.br(guard_shift(is(::Op::Eq, pending, _b.c(kShrDef))), is_shr, chk_sar, RirBuilder::kLikely);
+        _b.bb = is_shr;
+        join_val(is(::Op::Eq, _b.op(::Op::ShrL, load_flag_slot(1), load_flag_slot(2)), _b.c(0)));
+        _b.bb = chk_sar;
+        _b.br(guard_shift(is(::Op::Eq, pending, _b.c(kSarDef))), is_sar, slow, RirBuilder::kAlways);
+        _b.bb = is_sar;
+        join_val(is(::Op::Eq, _b.zext(_b.op(::Op::ShrA, _b.sext(load_flag_slot(1), def_sz), load_flag_slot(2)), def_sz), _b.c(0)));
     } else if (cc == 0x2 || cc == 0x6) {
         Block *const is_sub = _b.block(), *const chk_logic = _b.block(), *const is_logic = _b.block();
         const Value sub_noc = _b.op(::Op::And, is(::Op::Eq, fop, _b.c(static_cast<uint32_t>(FlagOp::kSub))), is(::Op::Eq, load_flag_slot(3), _b.c(0)));
@@ -218,26 +257,54 @@ Value Lowering::condition(uint32_t cc) {
         join_val(cc == 0x2 ? is(::Op::LtU, a, b) : is(::Op::LeU, a, b));
         _b.bb = chk_logic;
         if (cc == 0x2) {
-            Block *const chk_prod = _b.block(), *const is_prod = _b.block();
+            Block *const chk_prod = _b.block(), *const is_prod = _b.block(), *const chk_shl = _b.block(), *const is_shl = _b.block(),
+                  *const chk_shr = _b.block(), *const is_shr = _b.block();
             _b.br(is(::Op::Eq, fop, _b.c(static_cast<uint32_t>(FlagOp::kLogic))), is_logic, chk_prod, RirBuilder::kLikely);
             _b.bb = is_logic;
             join_val(_b.c(0));
             _b.bb = chk_prod;
-            _b.br(is(::Op::Eq, fop, _b.c(static_cast<uint32_t>(FlagOp::kProduct))), is_prod, slow, RirBuilder::kAlways);
+            _b.br(is(::Op::Eq, fop, _b.c(static_cast<uint32_t>(FlagOp::kProduct))), is_prod, chk_shl, RirBuilder::kLikely);
             _b.bb = is_prod;
             join_val(load_flag_slot(1));
+            _b.bb = chk_shl;
+            _b.br(guard_shift(is(::Op::Eq, pending, _b.c(kShlDef))), is_shl, chk_shr, RirBuilder::kLikely);
+            _b.bb = is_shl;
+            join_val(_b.op(::Op::And, _b.op(::Op::ShrL, load_flag_slot(1), _b.op(::Op::Sub, _b.c(def_sz * 8u), load_flag_slot(2))), _b.c(1)));
+            _b.bb = chk_shr;
+            _b.br(guard_shift(_b.op(::Op::Or, is(::Op::Eq, pending, _b.c(kShrDef)), is(::Op::Eq, pending, _b.c(kSarDef)))), is_shr, slow, RirBuilder::kAlways);
+            _b.bb = is_shr;
+            join_val(_b.op(::Op::And, _b.op(::Op::ShrL, load_flag_slot(1), _b.op(::Op::Sub, load_flag_slot(2), _b.c(1))), _b.c(1)));
         } else {
             _b.br(is(::Op::Eq, fop, _b.c(static_cast<uint32_t>(FlagOp::kLogic))), is_logic, slow, RirBuilder::kAlways);
             _b.bb = is_logic;
             join_val(is(::Op::Eq, load_flag_slot(1), _b.c(0)));
         }
     } else if (cc == 0x0) {
-        Block* const is_prod = _b.block();
+        Block *const is_logic = _b.block(), *const chk_prod = _b.block(), *const is_prod = _b.block();
+        _b.br(is(::Op::Eq, fop, _b.c(static_cast<uint32_t>(FlagOp::kLogic))), is_logic, chk_prod, RirBuilder::kLikely);
+        _b.bb = is_logic;
+        join_val(_b.c(0));
+        _b.bb = chk_prod;
         _b.br(is(::Op::Eq, fop, _b.c(static_cast<uint32_t>(FlagOp::kProduct))), is_prod, slow, RirBuilder::kAlways);
         _b.bb = is_prod;
         join_val(load_flag_slot(1));
+    } else if (cc == 0xA) {
+        auto parity_of = [&](Value r) {
+            const Value x = _b.op(::Op::And, _b.op(::Op::Xor, r, _b.op(::Op::ShrL, r, _b.c(4))), _b.c(15));
+            return _b.op(::Op::And, _b.op(::Op::ShrL, _b.c(0x9669u), x), _b.c(1));
+        };
+        Block *const is_logic = _b.block(), *const chk_sub = _b.block(), *const is_sub = _b.block();
+        _b.br(is(::Op::Eq, fop, _b.c(static_cast<uint32_t>(FlagOp::kLogic))), is_logic, chk_sub, RirBuilder::kLikely);
+        _b.bb = is_logic;
+        join_val(parity_of(load_flag_slot(1)));
+        _b.bb = chk_sub;
+        const Value sub_noc = _b.op(::Op::And, is(::Op::Eq, fop, _b.c(static_cast<uint32_t>(FlagOp::kSub))), is(::Op::Eq, load_flag_slot(3), _b.c(0)));
+        _b.br(sub_noc, is_sub, slow, RirBuilder::kAlways);
+        _b.bb = is_sub;
+        join_val(parity_of(_b.op(::Op::Sub, load_flag_slot(1), load_flag_slot(2))));
     } else if (cc == 0xC || cc == 0xE) {
-        Block *const is_sub = _b.block(), *const chk_logic = _b.block(), *const is_logic = _b.block();
+        Block *const is_sub = _b.block(), *const chk_logic = _b.block(), *const is_logic = _b.block(),
+              *const chk_sub1 = _b.block(), *const is_sub1 = _b.block(), *const chk_l1 = _b.block(), *const is_l1 = _b.block();
         const Value sub_noc = _b.op(::Op::And, is(::Op::Eq, pending, _b.c(kSubDef)), is(::Op::Eq, load_flag_slot(3), _b.c(0)));
         _b.br(sub_noc, is_sub, chk_logic, RirBuilder::kLikely);
         _b.bb = is_sub;
@@ -258,18 +325,31 @@ Value Lowering::condition(uint32_t cc) {
             const Value la = load_flag_slot(1);
             join_val(cc == 0xC ? top(la, def_sz) : _b.op(::Op::Or, top(la, def_sz), is(::Op::Eq, la, _b.c(0))));
             _b.bb = chk_l4;
-            _b.br(is(::Op::Eq, pending, _b.c(kLogic4)), is_l4, slow, RirBuilder::kAlways);
+            _b.br(is(::Op::Eq, pending, _b.c(kLogic4)), is_l4, chk_sub1, RirBuilder::kLikely);
             _b.bb = is_l4;
             const Value la4 = load_flag_slot(1);
             join_val(cc == 0xC ? top(la4, 4) : _b.op(::Op::Or, top(la4, 4), is(::Op::Eq, la4, _b.c(0))));
         } else {
-            _b.br(is(::Op::Eq, pending, _b.c(kLogicDef)), is_logic, slow, RirBuilder::kAlways);
+            _b.br(is(::Op::Eq, pending, _b.c(kLogicDef)), is_logic, chk_sub1, RirBuilder::kLikely);
             _b.bb = is_logic;
             const Value la = load_flag_slot(1);
             join_val(cc == 0xC ? top(la, def_sz) : _b.op(::Op::Or, top(la, def_sz), is(::Op::Eq, la, _b.c(0))));
         }
+        _b.bb = chk_sub1;
+        const Value sub1_noc = _b.op(::Op::And, is(::Op::Eq, pending, _b.c(kSub1)), is(::Op::Eq, load_flag_slot(3), _b.c(0)));
+        _b.br(sub1_noc, is_sub1, chk_l1, RirBuilder::kLikely);
+        _b.bb = is_sub1;
+        join_val(is(cc == 0xC ? ::Op::LtS : ::Op::LeS, _b.sext(load_flag_slot(1), 1), _b.sext(load_flag_slot(2), 1)));
+        _b.bb = chk_l1;
+        _b.br(is(::Op::Eq, pending, _b.c(kLogic1)), is_l1, slow, RirBuilder::kAlways);
+        _b.bb = is_l1;
+        const Value la1 = load_flag_slot(1);
+        join_val(cc == 0xC ? top(la1, 1) : _b.op(::Op::Or, top(la1, 1), is(::Op::Eq, la1, _b.c(0))));
     } else if (cc == 0x8) {
-        Block *const is_logic = _b.block(), *const chk_sub = _b.block(), *const is_sub = _b.block(), *const chk_add = _b.block(), *const is_add = _b.block();
+        Block *const is_logic = _b.block(), *const chk_sub = _b.block(), *const is_sub = _b.block(), *const chk_add = _b.block(), *const is_add = _b.block(),
+              *const chk_l1 = _b.block(), *const is_l1 = _b.block(), *const chk_sub1 = _b.block(), *const is_sub1 = _b.block(),
+              *const chk_shl = _b.block(), *const is_shl = _b.block(), *const chk_shr = _b.block(), *const is_shr = _b.block(),
+              *const chk_sar = _b.block(), *const is_sar = _b.block();
         _b.br(is(::Op::Eq, pending, _b.c(kLogicDef)), is_logic, chk_sub, RirBuilder::kLikely);
         _b.bb = is_logic;
         join_val(top(load_flag_slot(1), def_sz));
@@ -289,15 +369,36 @@ Value Lowering::condition(uint32_t cc) {
             const Value add_b = _b.select(is_dec, _b.c64(~0ull), load_flag_slot(2));
             join_val(top(_b.sum(load_flag_slot(1), add_b, def_sz), def_sz));
             _b.bb = chk_l4;
-            _b.br(is(::Op::Eq, pending, _b.c(kLogic4)), is_l4, slow, RirBuilder::kAlways);
+            _b.br(is(::Op::Eq, pending, _b.c(kLogic4)), is_l4, chk_l1, RirBuilder::kLikely);
             _b.bb = is_l4;
             join_val(top(load_flag_slot(1), 4));
         } else {
-            _b.br(_b.op(::Op::Or, add_noc, is_dec), is_add, slow, RirBuilder::kAlways);
+            _b.br(_b.op(::Op::Or, add_noc, is_dec), is_add, chk_l1, RirBuilder::kLikely);
             _b.bb = is_add;
             const Value add_b = _b.select(is_dec, _b.c(0xFFFFFFFFu), load_flag_slot(2));
             join_val(top(_b.sum(load_flag_slot(1), add_b, def_sz), def_sz));
         }
+        _b.bb = chk_l1;
+        _b.br(is(::Op::Eq, pending, _b.c(kLogic1)), is_l1, chk_sub1, RirBuilder::kLikely);
+        _b.bb = is_l1;
+        join_val(top(load_flag_slot(1), 1));
+        _b.bb = chk_sub1;
+        const Value sub1_noc = _b.op(::Op::And, is(::Op::Eq, pending, _b.c(kSub1)), is(::Op::Eq, load_flag_slot(3), _b.c(0)));
+        _b.br(sub1_noc, is_sub1, chk_shl, RirBuilder::kLikely);
+        _b.bb = is_sub1;
+        join_val(top(_b.zext(_b.op(::Op::Sub, load_flag_slot(1), load_flag_slot(2)), 1), 1));
+        _b.bb = chk_shl;
+        _b.br(guard_shift(is(::Op::Eq, pending, _b.c(kShlDef))), is_shl, chk_shr, RirBuilder::kLikely);
+        _b.bb = is_shl;
+        join_val(top(_b.zext(_b.op(::Op::Shl, load_flag_slot(1), load_flag_slot(2)), def_sz), def_sz));
+        _b.bb = chk_shr;
+        _b.br(guard_shift(is(::Op::Eq, pending, _b.c(kShrDef))), is_shr, chk_sar, RirBuilder::kLikely);
+        _b.bb = is_shr;
+        join_val(_b.c(0));
+        _b.bb = chk_sar;
+        _b.br(guard_shift(is(::Op::Eq, pending, _b.c(kSarDef))), is_sar, slow, RirBuilder::kAlways);
+        _b.bb = is_sar;
+        join_val(top(load_flag_slot(1), def_sz));
     } else {
         _b.br(slow);
     }

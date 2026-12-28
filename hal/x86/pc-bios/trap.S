@@ -114,11 +114,16 @@ hal_syscall_entry:
     pushl $0x80           /* vector 0x80 = syscall */
     jmp hal_trap_common
 
+/* Byte offset of Cpu::vm86_host_esp above &Cpu::stack[sizeof(Cpu::stack)] (checked by static_assert in hal.cc). */
+.equ CPU_VM86_HOST_ESP_OFF, 0
+
 /*
  * Intel/AMD 32-bit SYSENTER entry (vDSO at 0xFF000000):
  *   eax = num, ebx = arg0, ecx = arg1, edx = user_eip (0xFF00000A), ebp = user_esp
  */
 hal_sysenter_entry:
+    cmpl $0, %ss:CPU_VM86_HOST_ESP_OFF(%esp)
+    jne .Lsysenter_from_vm
     pushl $0x23           /* user_ss */
     pushl %ebp            /* user_esp */
     pushfl                /* eflags */
@@ -136,8 +141,6 @@ hal_sysenter_entry:
     mov $0x10, %ax
     mov %ax, %ds
     mov %ax, %es
-    mov %ax, %fs
-    mov %ax, %gs
     push %esp
     call hal_trap_handler
     add $4, %esp
@@ -164,6 +167,8 @@ hal_sysenter_entry:
  */
 hal_amd_syscall_entry:
     xchg %esp, %ss:hal_amd_kstack
+    cmpl $0, %ss:CPU_VM86_HOST_ESP_OFF(%esp)
+    jne .Lamd_syscall_from_vm
     pushl $0x23           /* user_ss */
     pushl %ss:hal_amd_kstack /* user_esp */
     pushfl
@@ -185,8 +190,6 @@ hal_amd_syscall_entry:
     mov $0x10, %ax
     mov %ax, %ds
     mov %ax, %es
-    mov %ax, %fs
-    mov %ax, %gs
     push %esp
     call hal_trap_handler
     add $4, %esp
@@ -214,6 +217,21 @@ hal_amd_syscall_entry:
     popa
     add $8, %esp
     iret
+
+/* Guest in VM86/ring-3 executed SYSENTER or AMD SYSCALL: bounce back to vm86_run() as #GP(0) without touching cpu.stack. */
+.Lamd_syscall_from_vm:
+    mov %esp, %ss:hal_amd_kstack
+.Lsysenter_from_vm:
+    cld
+    mov $0x10, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    xor %eax, %eax
+    mov %ax, %fs
+    mov %ax, %gs
+    mov %ss:CPU_VM86_HOST_ESP_OFF(%esp), %ecx
+    movl $0, %ss:CPU_VM86_HOST_ESP_OFF(%esp)
+    jmp .Lvm86_return_regs
 
 .section .data
 .balign 4
@@ -259,8 +277,6 @@ hal_trap_common:
     mov $0x10, %ax
     mov %ax, %ds
     mov %ax, %es
-    mov %ax, %fs
-    mov %ax, %gs
 
     /* Harden NMI/#MC landing in .Lvm_ring3_espfix while %ss == kGdtEspFix*8: convert %esp to flat linear address. */
     mov %ss, %ax
@@ -470,6 +486,7 @@ hal_vm86_enter:
 hal_vm86_return:
     mov 4(%esp), %ecx     /* host_esp */
     mov 8(%esp), %eax     /* return value = Vm86TrapFrame* */
+.Lvm86_return_regs:
     mov %ecx, %esp
     popfl
     pop %edi

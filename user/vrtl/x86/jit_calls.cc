@@ -161,7 +161,7 @@ uintptr_t JitCalls::rep_string(JitState* s, const void* insn) {
         constexpr uint32_t kBatch = 65536;
         uint32_t left = kBatch;
         if (compares) {
-            if (!rev && in.size == 1) {
+            if (!rev && in.size <= 4) {
                 while (left && (i._g.rcx & mask)) {
                     bool finished = false;
                     const uint32_t done = i.ram_scan_cmp(in, left, finished);

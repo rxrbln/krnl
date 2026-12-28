@@ -200,18 +200,20 @@ struct alignas(64) Cpu {
     Tss32 df_tss;
     alignas(16) uint8_t df_stack[8192];
     alignas(16) uint8_t stack[16384]; // secondary boot stack, then trap stack
+    uint32_t vm86_host_esp;           // sits at offset 0 above stack[] for SYSENTER/SYSCALL VM guard in trap.S
     uint32_t vmxon_pa; // region for VMX operation, from its first use on
     bool vmx_active;
     bool started;
-    uint64_t loaded_vmcs_pa;
-    volatile uint64_t vmcs_clear_req;
+    alignas(8) uint64_t loaded_vmcs_pa;
+    alignas(8) volatile uint64_t vmcs_clear_req;
     volatile uint32_t ap_entered;
     hal::x86::IntelVmx::CpuVpids vmx_vpids;
-    uint32_t vm86_host_esp;
     uint32_t vm86_host_cr3;
     uint32_t vm86_pending[8]; // bitmask of host IRQ vectors EOI'd during VM86 runs, awaiting kernel callbacks
     bool vm86_pending_any;
     bool vm86_irb_dpmi;
+    bool cr0_ts; // tracks actual hardware CR0.TS to avoid redundant MOV %cr0 / CLTS
+    uint32_t ldt_limit; // cached limit programmed into gdt[kGdtLdt] (0 = uninitialized)
     uint32_t vm86_guest_pc;
     uint32_t vm86_guest_cs;
     Vm86Vm* fpu_vm;
@@ -221,10 +223,13 @@ struct alignas(64) Cpu {
     uint8_t irq_mode; // 0 = none, 1 = user, 2 = kernel, 3 = guest
     alignas(16) uint8_t vm86_stack[4096];
 };
+static_assert(__builtin_offsetof(Cpu, vm86_host_esp) - (__builtin_offsetof(Cpu, stack) + sizeof(Cpu::stack)) == 0u,
+              "Cpu::vm86_host_esp must match CPU_VM86_HOST_ESP_OFF in trap.S");
 hal::PerCpu<Cpu> g_cpu;
 
 // The CPU id is the segment limit of a GDT slot: LSL reads it without memory-mapped I/O.
 hal::CpuId current_cpu_id() {
+    if (g_cpu.count() <= 1u) return 0u;
     uint32_t id = 0;
     asm("lsl %1, %0" : "+r"(id) : "r"(kGdtCpuId * 8u) : "cc");
     return id;
@@ -406,6 +411,8 @@ void init_cpu_record(Cpu& c, uint32_t id, uint32_t hw_id) {
         __builtin_memset(c.tss.vm86_irb, 0, sizeof(c.tss.vm86_irb));
     }
     c.vm86_irb_dpmi = false;
+    c.cr0_ts = false;
+    c.ldt_limit = 0u;
     c.tss.cpu.iomap_base = static_cast<uint16_t>(sizeof(IoTss32));
 
     c.df_tss.ss0 = c.df_tss.ss = c.df_tss.ds = c.df_tss.es = c.df_tss.fs = c.df_tss.gs = 0x10;
@@ -1306,13 +1313,15 @@ void fpu_restore(const uint8_t* area) {
     }
 }
 
-inline void cr0_set_ts(bool on) {
+inline void set_cpu_ts(Cpu& me, bool on) {
+    if (me.cr0_ts == on) return;
     if (on) {
         uint32_t c;
         asm volatile("mov %%cr0, %0; or $8, %0; mov %0, %%cr0" : "=&r"(c) :: "memory");
     } else {
         asm volatile("clts" ::: "memory");
     }
+    me.cr0_ts = on;
 }
 
 void (*g_vm86_fpu_flush)(Cpu& me, bool restore_host) = nullptr;
@@ -1325,6 +1334,7 @@ void ctx_store(hal::TaskContext* ctx) {
         g_vm86_fpu_flush(me, true);
         return;
     }
+    set_cpu_ts(me, false);
     if (g_xsave_mask && !ctx->fpu_valid) {
         for (size_t i = 512; i < 576; ++i) ctx->fpu[i] = 0;
     }
@@ -1336,6 +1346,7 @@ void ctx_load(const hal::TaskContext* ctx) {
     Cpu& me = this_cpu();
     if (!ctx || me.ctx != ctx) return;
     if (me.fpu_vm && g_vm86_fpu_flush) g_vm86_fpu_flush(me, false);
+    set_cpu_ts(me, false);
     fpu_restore(ctx->fpu_valid ? ctx->fpu : nullptr);
     // %gs is loaded with the frame
     set_gdt_entry(me.gdt[kGdtTls], static_cast<uint32_t>(ctx->tls), 0xFFFFF, 0xF2, 0xCF);
@@ -1353,6 +1364,7 @@ hal::Word ctx_get_tls(const hal::TaskContext* ctx) { return ctx->tls; }
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     Cpu& me = this_cpu();
     if (!g_zero_fpu_ready && g_has_fxsr) {
+        set_cpu_ts(me, false);
         g_zero_fpu_ready = true;
         asm volatile("fninit; fxsave %0" : "=m"(g_zero_fpu) :: "memory");
         for (size_t i = 160; i < 288; ++i) g_zero_fpu[i] = 0; // zero XMM0..7
@@ -1739,6 +1751,7 @@ int32_t suspend_s3(uint32_t wake_secs) {
     asm volatile("cli" ::: "memory");
     stop_vmx_for_kexec();
     if (g_cpu[0].fpu_vm && g_vm86_fpu_flush) g_vm86_fpu_flush(g_cpu[0], true);
+    set_cpu_ts(g_cpu[0], false);
 
     const uint64_t saved_ticks = timer_now();
     const uint8_t saved_pic1 = inb(kPic1Data);
@@ -1811,6 +1824,7 @@ int32_t suspend_s3(uint32_t wake_secs) {
 
     load_gdt_and_tss(g_cpu[0]);
     g_cpu[0].tr_truncated = false;
+    g_cpu[0].cr0_ts = false;
     if (g_xsave_mask) write_xcr0(g_xsave_mask);
     asm volatile("fninit" ::: "memory");
     init_pat();
@@ -1888,6 +1902,7 @@ int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec
     asm volatile("cli" ::: "memory");
     stop_vmx_for_kexec();
     if (g_cpu[0].fpu_vm && g_vm86_fpu_flush) g_vm86_fpu_flush(g_cpu[0], true);
+    set_cpu_ts(g_cpu[0], false);
 
     const uint64_t saved_ticks = timer_now();
     const uint8_t saved_pic1 = inb(kPic1Data);
@@ -1942,6 +1957,7 @@ int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec
 
     load_gdt_and_tss(g_cpu[0]);
     g_cpu[0].tr_truncated = false;
+    g_cpu[0].cr0_ts = false;
     if (g_xsave_mask) write_xcr0(g_xsave_mask);
     asm volatile("fninit" ::: "memory");
     init_pat();
@@ -2224,6 +2240,8 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
     g_lapic.init_cpu();
     cpu->loaded_aspace = 0;
     cpu->tr_truncated = false;
+    cpu->cr0_ts = false;
+    cpu->ldt_limit = 0u;
     cpu->fpu_vm = nullptr;
     __atomic_store_n(&cpu->fpu_flush_req, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&cpu->vmx_active, false, __ATOMIC_RELEASE);
@@ -2296,7 +2314,7 @@ Vm86Vm g_vm86_vms[kMaxVm86Vms]{};
 void vm86_fpu_flush_local(Cpu& me, bool restore_host) {
     Vm86Vm* const vm = me.fpu_vm;
     if (!vm) return;
-    cr0_set_ts(false);
+    set_cpu_ts(me, false);
     fpu_save(vm->fpu);
     me.fpu_vm = nullptr;
     __atomic_store_n(&vm->fpu_cpu, -1, __ATOMIC_RELEASE);
@@ -2439,17 +2457,6 @@ bool vm_verify_pm_segs(Vm86Vm& vm) {
     return vm.cached_can_enter && vm.regs.eip <= vm.cached_cs_limit;
 }
 
-// Without these MSRs SYSENTER and SYSCALL of a guest fault, instead of using the kernel stack of the run.
-void vm_fast_syscall(bool on) {
-    if (g_fast_syscall == FastSyscall::kSysenter) {
-        asm volatile("wrmsr" : : "c"(hw::kMsrSysenterCs), "a"(on ? 0x08u : 0u), "d"(0u) : "memory");
-    } else if (g_fast_syscall == FastSyscall::kAmdSyscall) {
-        uint32_t lo = 0, hi = 0;
-        asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(hw::kMsrEfer));
-        asm volatile("wrmsr" : : "c"(hw::kMsrEfer), "a"(on ? lo | 1u : lo & ~1u), "d"(hi) : "memory");
-    }
-}
-
 struct Vm86Memory { // for Vm86Monitor
     const Vm86Vm& vm;
     uint8_t* at(uint32_t gpa, uint32_t rights) const {
@@ -2504,10 +2511,12 @@ Vm86Vm* vm86_create_op() {
         vm.regs.eflags = 0x00020202u; // VM=1, IF=1, IOPL=0, bit1=1
         vm.regs.eip = 0x0000u;
         vm.regs.esp = 0x7000u;
-        ctx_store(this_cpu().ctx);
+        Cpu& me = this_cpu();
+        ctx_store(me.ctx);
+        set_cpu_ts(me, false);
         fpu_restore(nullptr);
         fpu_save(vm.fpu);
-        ctx_load(this_cpu().ctx);
+        ctx_load(me.ctx);
         return &vm;
     }
     return nullptr;
@@ -2550,6 +2559,7 @@ bool vm86_get_regs_op(const Vm86Vm& vm, abi::VmRegs* out) {
         out->ss = vm_segment(vm, vm.regs.ss), out->fs = vm_segment(vm, vm.regs.fs), out->gs = vm_segment(vm, vm.regs.gs);
         return true;
     }
+    out->cr0 = vm.cr0;
     out->cs = {static_cast<uint16_t>(vm.regs.cs), 0x009Bu, 0xFFFFu, static_cast<uint64_t>(vm.regs.cs & 0xFFFFu) << 4};
     out->ds = {static_cast<uint16_t>(vm.regs.ds), 0x0093u, 0xFFFFu, static_cast<uint64_t>(vm.regs.ds & 0xFFFFu) << 4};
     out->es = {static_cast<uint16_t>(vm.regs.es), 0x0093u, 0xFFFFu, static_cast<uint64_t>(vm.regs.es & 0xFFFFu) << 4};
@@ -2708,6 +2718,7 @@ bool drain_vm86_pending(Cpu& me) {
 // Fast-path ring-3 protected-mode #GP(0) for STI and scalar IN/OUT (avoids kVmGetRegs + interpreter + kVmSetRegs on every port I/O in DPMI/DOOM).
 // Returns: 0 = fallback to kVmExitFault, 1 = handled in-kernel (continue running), 2 = filled out with kVmExitIo (return to caller).
 uint32_t vm86_emulate_pm_gp(Vm86Vm& vm, abi::VmExit* out) {
+    out->vendor_info2 = 0u;
     if (vm.regs.eflags & hw::kEflagsTf) return 0u;
     uint32_t cs_base = 0, cs_limit = 0;
     uint16_t cs_attrib = 0;
@@ -2738,6 +2749,10 @@ uint32_t vm86_emulate_pm_gp(Vm86Vm& vm, abi::VmExit* out) {
     uint8_t op = 0;
     uint32_t len = 0;
     if (!read_code(len++, op)) return 0u;
+    if (op == 0xF4u) { // DPMI PM HLT stub: tag for userspace so it skips wasted interpreter run
+        out->vendor_info2 = 0xF4u;
+        return 0u;
+    }
     if (op == 0xFAu || op == 0xFBu) { // CLI / STI
         vm.vif = (op == 0xFBu);
         vm.sti_shadow = (op == 0xFBu);
@@ -2870,18 +2885,16 @@ bool vm86_run(Vm86Vm& vm, bool window, bool trap_dpmi_ints, abi::VmExit* out) {
         uint16_t iomap;
         uint32_t host_cr3;
         bool cr3_loaded;
-        bool ts_is_set;
         ~TssGuard() {
             if (cr3_loaded) {
                 asm volatile("mov %0, %%cr3" : : "r"(host_cr3) : "memory");
                 c.vm86_host_cr3 = 0u;
             }
-            const bool want_ts = (c.fpu_vm != nullptr);
-            if (want_ts != ts_is_set) cr0_set_ts(want_ts);
+            if (cr3_loaded || c.fpu_vm != nullptr) set_cpu_ts(c, true);
             c.tss.cpu.esp0 = esp0;
             c.tss.cpu.iomap_base = iomap;
         }
-    } tss_guard{me, saved_esp0, saved_iomap, host_cr3, false, me.fpu_vm != nullptr};
+    } tss_guard{me, saved_esp0, saved_iomap, host_cr3, false};
 
     constexpr uint32_t kMaxInternalExits = 64u;
     for (uint32_t internal_exits = 0;;) {
@@ -2925,14 +2938,17 @@ bool vm86_run(Vm86Vm& vm, bool window, bool trap_dpmi_ints, abi::VmExit* out) {
             me.vm86_host_cr3 = host_cr3;
             asm volatile("mov %0, %%cr3" : : "r"(vm_cr3) : "memory");
             tss_guard.cr3_loaded = true;
-            const bool want_ts = (me.fpu_vm != &vm);
-            if (want_ts != tss_guard.ts_is_set) {
-                cr0_set_ts(want_ts);
-                tss_guard.ts_is_set = want_ts;
-            }
+            set_cpu_ts(me, me.fpu_vm != &vm);
         }
         const uint32_t entry_eip = vm.regs.eip, entry_cs = vm.regs.cs;
         Vm86TrapFrame* f = hal_vm86_enter(&vm.regs, &me.vm86_host_esp, espfix_ss);
+        if (!f) {
+            me.sysenter_tf = false;
+            out->reason = abi::kVmExitFault;
+            out->mmio_gpa = kVecGp;
+            out->vendor_info1 = 0;
+            return true;
+        }
         if (shadow_step) f->eflags &= ~static_cast<uint32_t>(hw::kEflagsTf);
 
         // Copy updated VM86 guest state back
@@ -2959,8 +2975,7 @@ bool vm86_run(Vm86Vm& vm, bool window, bool trap_dpmi_ints, abi::VmExit* out) {
         if (f->vector == hw::kVecNm && me.fpu_vm != &vm) {
             const int32_t owner = __atomic_load_n(&vm.fpu_cpu, __ATOMIC_ACQUIRE);
             if (owner >= 0 && owner != static_cast<int32_t>(me.id)) vm86_fpu_flush_cpu(owner);
-            cr0_set_ts(false);
-            tss_guard.ts_is_set = false;
+            set_cpu_ts(me, false);
             if (me.fpu_vm) vm86_fpu_flush_local(me, false);
             else ctx_store(me.ctx);
             fpu_restore(vm.fpu);
@@ -2988,6 +3003,7 @@ bool vm86_run(Vm86Vm& vm, bool window, bool trap_dpmi_ints, abi::VmExit* out) {
             return true;
         }
         if (!real && f->vector != kVecPf && f->vector != kVecMf) {
+            out->vendor_info2 = 0u;
             if (f->vector == kVecGp && f->error_code == 0u) {
                 const uint32_t emu = vm86_emulate_pm_gp(vm, out);
                 if (emu == 1u) continue;
@@ -3041,19 +3057,25 @@ bool vm86_run_op(Vm86Vm& vm, abi::VmRun* run) {
     }
     Cpu& me = this_cpu();
     if (me.tr_truncated) restore_tss_limit(me);
-    vm_fast_syscall(false);
     static_assert(kGdtTls * 8u == 0x40u);
     const GdtEntry saved_gdt8 = me.gdt[kGdtTls];
     if (vm.protected_mode) set_gdt_entry(me.gdt[kGdtTls], 0x400u, 0xFFFFu, 0xF2u, 0x00u); // DPMI BDA selector 0040h
     const bool load_ldt = vm.protected_mode && vm.descriptors != 0u;
     if (load_ldt) {
-        set_gdt_entry(me.gdt[kGdtLdt], kVmLdt, vm.descriptors * 8u - 1u, 0x82, 0x00);
+        const uint32_t limit = vm.descriptors * 8u - 1u;
+        if (me.ldt_limit != limit) {
+            set_gdt_entry(me.gdt[kGdtLdt], kVmLdt, limit, 0x82, 0x00);
+            me.ldt_limit = limit;
+        }
         asm volatile("lldt %w0" : : "r"(kGdtLdt * 8u));
     }
     const bool ok = vm86_run(vm, (run->flags & abi::kVmRunIrqWindow) != 0, (run->flags & abi::kVmRunTrapDpmiInts) != 0, &run->exit);
-    if (load_ldt) asm volatile("lldt %w0" : : "r"(0u));
-    if (vm.protected_mode) me.gdt[kGdtTls] = saved_gdt8;
-    vm_fast_syscall(true);
+    if (vm.protected_mode) {
+        // Clear guest LDT/BDA selectors from %fs/%gs before clearing LDTR or restoring kGdtTls.
+        asm volatile("xor %%eax, %%eax; mov %%ax, %%fs; mov %%ax, %%gs" ::: "eax");
+        if (load_ldt) asm volatile("lldt %w0" : : "r"(0u));
+        me.gdt[kGdtTls] = saved_gdt8;
+    }
     run->rax = vm.regs.eax; run->rbx = vm.regs.ebx; run->rcx = vm.regs.ecx; run->rdx = vm.regs.edx;
     run->rip = vm.regs.eip;
     run->rflags = (vm.regs.eflags & ~static_cast<uint32_t>(kEflagsIf | kEflagsVm)) | (vm.vif ? kEflagsIf : 0u);
@@ -3188,6 +3210,7 @@ hal::Vcpu* vcpu_create_op(hal::Vm& vm) {
     IntelVmx::Vcpu* v = g_vmx.create_vcpu(static_cast<IntelVmx::Vm&>(vm), me.id, me.loaded_vmcs_pa);
     if (!v) return nullptr;
     ctx_store(me.ctx);
+    set_cpu_ts(me, false);
     fpu_restore(nullptr);
     fpu_save(g_vmx.at<uint8_t>(v->fpu_pa));
     ctx_load(me.ctx);
@@ -3215,9 +3238,12 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
     auto& vcpu = static_cast<IntelVmx::Vcpu&>(v);
     auto* fpu = g_vmx.at<uint8_t>(vcpu.fpu_pa);
     ctx_store(me.ctx);
+    set_cpu_ts(me, false);
     fpu_restore(fpu);
+    asm volatile("mov %w0, %%fs; mov %w0, %%gs" : : "r"(0x10u));
     const bool ok = g_vmx.run(vcpu, me.id, me.vmx_vpids, me.loaded_vmcs_pa, 0, run, me.tss_io_open);
     if (!me.tss_io_open) me.tr_truncated = true;
+    set_cpu_ts(me, false);
     fpu_save(fpu);
     ctx_load(me.ctx);
     return ok;
@@ -3419,9 +3445,15 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         return;
     }
 
-    if (frame->vector == hw::kVecNm && me.fpu_vm) {
-        vm86_fpu_flush_local(me, true);
-        return;
+    if (frame->vector == hw::kVecNm) {
+        if (me.fpu_vm) {
+            vm86_fpu_flush_local(me, true);
+            return;
+        }
+        if (me.cr0_ts) {
+            set_cpu_ts(me, false);
+            return;
+        }
     }
 
     if (from_user && me.task && (frame->vector == 1 || frame->vector == 3)) {

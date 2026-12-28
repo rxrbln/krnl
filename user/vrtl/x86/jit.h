@@ -135,12 +135,12 @@ public:
     JitState::Dispatch* dispatch_table() { return _dispatch; }
     static uint32_t dispatch_index(uint64_t rip) { return static_cast<uint32_t>((rip ^ (rip >> JitState::kDispatchShift)) & (JitState::kDispatchSize - 1u)); }
     void clear_dispatch();
-    void set_dispatch(uint64_t rip, uintptr_t tag, void (*code)(JitState*)) {
+    void set_dispatch(uint64_t rip, uint64_t va, uintptr_t tag, void (*code)(JitState*)) {
         if (tag == ~uintptr_t{0} || !code) return;
         JitState::Dispatch& d = _dispatch[dispatch_index(rip)];
         if (d.tag == tag && d.code == code) return;
         d = {tag, code};
-        if (_dispatched.size() < kMaxDispatched) _dispatched.push_back(rip);
+        if (_dispatched.size() < kMaxDispatched) _dispatched.push_back({rip, va});
     }
     struct IcSlot {
         uintptr_t tag = ~uintptr_t{0};
@@ -193,7 +193,7 @@ public:
     void evict_dispatch(const Region& r) {
         JitState::Dispatch& d = _dispatch[dispatch_index(r.rip)];
         if (d.code == r.code) d = JitState::Dispatch{};
-        unlink_rip(r.rip);
+        unlink_rip(r.base + r.rip);
         if (r.code && has_ics()) clear_ics_code(r.code);
     }
     static uint64_t tier2_threshold(const Region& r) { return r.has_loop ? kTier2LoopInsns : kTier2Insns; }
@@ -222,7 +222,7 @@ public:
         if (r->tier == 1 && !r->rejit_pending && r->executed >= tier2_threshold(*r)) return nullptr; // promote to Tier 2 via enter()
         if (r->tier == 2 && !r->rejit_pending && r->executed >= tier3_threshold(*r)) return nullptr; // promote to Tier 3 via enter()
         if (!r->no_bail && !r->rejit_pending && (r->shape.direct & 3u) == 3u && r->retries >= 16u) return nullptr; // recompile with inline slow calls via enter()
-        set_dispatch(r->rip, shape.mode == 8 ? static_cast<uintptr_t>(r->rip) : (state.dispatch_tag | static_cast<uintptr_t>(r->rip)), r->code);
+        set_dispatch(r->rip, r->base + r->rip, shape.mode == 8 ? static_cast<uintptr_t>(r->rip) : (state.dispatch_tag | static_cast<uintptr_t>(r->rip)), r->code);
         state.region = r;
         state.budget = r->tier >= 2 ? hot_budget_val : budget_val;
         state.failed = 0;
@@ -385,7 +385,7 @@ private:
     uint32_t _next_dispatch_id = 1;
     bool _dispatch_64 = false;
     static constexpr size_t kMaxDispatched = JitState::kDispatchSize / 8u;
-    std::vector<uint64_t> _dispatched{}; // entries to clear, all of them if it is full
+    std::vector<std::pair<uint64_t, uint64_t>> _dispatched{}; // (rip, linear va) entries to clear, all of them if it is full
     std::vector<std::unique_ptr<Region>> _regions{};
     std::vector<Region*> _region_ht{};
     std::unordered_set<uint64_t> _patched{};

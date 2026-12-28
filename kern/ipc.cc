@@ -1723,6 +1723,8 @@ static bool vm_cut_lazy(VmObject& vm, uint64_t gpa, uint64_t pages) {
     return true;
 }
 
+void* call_pin_kptr(Task* t);
+
 // After an access of the guest to memory that is not mapped: 1 if it is now, 0 if none belongs there
 static int32_t vm_fill(VmObject& vm, uint64_t gpa, bool write) {
     for (const VmLazyRange& m : vm.lazy) {
@@ -1731,21 +1733,45 @@ static int32_t vm_fill(VmObject& vm, uint64_t gpa, bool write) {
         const size_t page = m.first + static_cast<size_t>((gpa - m.gpa) / 4096u), block = page & ~(kShmBlock - 1u);
         hal::PhysAddr pa = shm_page_pa(m.shm_id, page);
         if (pa == 0) return abi::kErrNoMem;
-        bool whole = block >= m.first && block + kShmBlock <= m.first + m.pages;
+        size_t first = page;
+        size_t count = 1u;
         {
             kern::SpinLockGuard sg(g_shm_lock);
             const ShmObject* o = shm_obj_locked(m.shm_id);
             if (!o) return abi::kErrNoMem;
-            if (block + kShmBlock > o->npages) whole = false;
+            bool whole = block >= m.first && block + kShmBlock <= m.first + m.pages && block + kShmBlock <= o->npages;
             for (size_t i = 0; whole && i < kShmBlock; ++i) {
                 const hal::PhysAddr bpa = o->page(block + i);
                 whole = bpa != 0 && bpa + static_cast<hal::PhysAddr>(page - block) * 4096u ==
                                         pa + static_cast<hal::PhysAddr>(i) * 4096u;
             }
+            if (whole) {
+                first = block;
+                count = kShmBlock;
+            } else {
+                const size_t lo = block > m.first ? block : m.first;
+                size_t hi = block + kShmBlock;
+                if (m.first + m.pages < hi) hi = m.first + m.pages;
+                if (o->npages < hi) hi = o->npages;
+                size_t run_lo = page;
+                while (run_lo > lo) {
+                    const size_t prev = run_lo - 1u;
+                    const hal::PhysAddr prev_pa = o->page(prev);
+                    if (prev_pa == 0 || prev_pa + static_cast<hal::PhysAddr>(page - prev) * 4096u != pa) break;
+                    run_lo = prev;
+                }
+                size_t run_hi = page + 1u;
+                while (run_hi < hi) {
+                    const hal::PhysAddr next_pa = o->page(run_hi);
+                    if (next_pa == 0 || next_pa != pa + static_cast<hal::PhysAddr>(run_hi - page) * 4096u) break;
+                    ++run_hi;
+                }
+                first = run_lo;
+                count = run_hi - run_lo;
+            }
         }
-        const size_t first = whole ? block : page;
         pa -= static_cast<hal::PhysAddr>(page - first) * 4096u;
-        return g_hal->vm_map(*vm.hal, m.gpa + static_cast<uint64_t>(first - m.first) * 4096u, pa, whole ? kShmBlock : 1u, m.writable) ? 1 : abi::kErrNoMem;
+        return g_hal->vm_map(*vm.hal, m.gpa + static_cast<uint64_t>(first - m.first) * 4096u, pa, count, m.writable) ? 1 : abi::kErrNoMem;
     }
     return 0;
 }
@@ -1841,7 +1867,22 @@ int32_t vm_run(Task* t, const abi::Sqe& sqe, uint32_t vm_id, VcpuObject& v, bool
     abi::VmRun run{};
     const CallPin out(t, addr, sizeof(run)); // the exit goes there after the guest ran, without g_kern_lock
     if (!out.ok()) return out.err();
-    if (addr == 0 || !copy_from_user(&run, addr, sizeof(run))) return abi::kErrPerm;
+    if (addr == 0) return abi::kErrPerm;
+    if (const void* kp = call_pin_kptr(t)) {
+#if defined(__x86_64__) || defined(__i386__)
+        const auto* src = static_cast<const uint8_t*>(kp);
+        constexpr size_t kExitOff = offsetof(abi::VmRun, exit);
+        constexpr size_t kAfterExit = kExitOff + sizeof(abi::VmExit);
+        memcpy(&run, src, kExitOff);
+        if constexpr (sizeof(abi::VmRun) > kAfterExit) {
+            memcpy(reinterpret_cast<uint8_t*>(&run) + kAfterExit, src + kAfterExit, sizeof(abi::VmRun) - kAfterExit);
+        }
+#else
+        memcpy(&run, kp, sizeof(run));
+#endif
+    } else if (!copy_from_user(&run, addr, sizeof(run))) {
+        return abi::kErrPerm;
+    }
     ++g_vms[vm_id].refs;
     v.running = true;
     v.resumer = 0;
@@ -1915,15 +1956,15 @@ int32_t vm_run(Task* t, const abi::Sqe& sqe, uint32_t vm_id, VcpuObject& v, bool
                 limit_timer(target < ~uint64_t{0} ? target + 1u : target);
             }
         }
-        __atomic_add_fetch(&v.entries, 1u, __ATOMIC_SEQ_CST);
-        __atomic_fetch_add(&g_perf_vm_entries, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&v.entries, v.entries + 1u, __ATOMIC_RELEASE);
+        ++g_perf_vm_entries;
         const hal::CpuId run_cpu = current_cpu();
-        __atomic_store_n(&v.cpu, run_cpu + 1u, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&v.cpu, run_cpu + 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_per_cpu[run_cpu].in_guest, 1u, __ATOMIC_RELEASE);
         kern_lock_release(); // other CPUs go on while the guest runs
         ok = g_hal->vcpu_run(*v.hal, &run);
         __atomic_store_n(&g_per_cpu[run_cpu].in_guest, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&v.cpu, 0u, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&v.cpu, 0u, __ATOMIC_RELEASE);
         kern_lock_acquire();
         if (ok) {
             const uint32_t reason = run.exit.reason;
@@ -2053,7 +2094,9 @@ int32_t vm_run(Task* t, const abi::Sqe& sqe, uint32_t vm_id, VcpuObject& v, bool
     }
     // Copy run state out to userspace BEFORE blocking in WaitOn::kVcpu or arming v.resumer
     // so a copy_to_user() failure never leaves the task blocked on kVcpu.
-    if (!copy_to_user(addr, &run, sizeof(run))) {
+    if (void* kp = call_pin_kptr(t)) {
+        memcpy(kp, &run, sizeof(run));
+    } else if (!copy_to_user(addr, &run, sizeof(run))) {
         v.kicked = false;
         vm_release(vm_id);
         return abi::kErrPerm;

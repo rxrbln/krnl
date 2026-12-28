@@ -405,6 +405,9 @@ struct alignas(4096) Cpu {
     bool svm_host_saved;
     hal::x86::IntelVmx::CpuVpids vmx_vpids;
     hal::Vcpu* last_vcpu;
+    hal::Vcpu* fpu_vcpu;
+    volatile uint32_t fpu_flush_req;
+    bool cr0_ts;
     uint64_t user_gs_base;
     uint64_t gdt[7]; // null, kernel code/data, user data/code, TSS (two slots)
     Tss64 tss;
@@ -782,6 +785,7 @@ void init_paging() {
     }
     uint32_t max_leaf = 0, lb = 0, lc = 0, ld = 0;
     asm volatile("cpuid" : "+a"(max_leaf), "=b"(lb), "=c"(lc), "=d"(ld));
+    const bool is_intel = (lb == 0x756E6547u && ld == 0x49656E69u && lc == 0x6C65746Eu); // "GenuineIntel"
     bool has_xsave = false;
     if (max_leaf >= 1u) {
         uint32_t a1 = 1u, b1 = 0, c1 = 0, d1 = 0;
@@ -796,14 +800,19 @@ void init_paging() {
         if (b7 & (1u << 20)) cr4 |= hw::kCr4Smap;                                // CR4.SMAP
         if (c7 & (1u << 2))  { cr4 |= hw::kCr4Umip;     g_has_umip = true; }     // CR4.UMIP
         if (c7 & (1u << 22)) g_has_tsc_aux = true;                               // RDPID
-        if (d7 & (1u << 10)) g_vm_md_clear = 1u;  // MD_CLEAR (VERW clears CPU buffers)
-        if (d7 & (1u << 28)) {                    // L1D_FLUSH (IA32_FLUSH_CMD)
-            uint64_t arch_cap = 0;
-            if (d7 & (1u << 29)) {                // IA32_ARCH_CAPABILITIES
-                uint32_t ac_lo = 0, ac_hi = 0;
-                asm volatile("rdmsr" : "=a"(ac_lo), "=d"(ac_hi) : "c"(hw::kMsrArchCapabilities));
-                arch_cap = (static_cast<uint64_t>(ac_hi) << 32) | ac_lo;
+        uint64_t arch_cap = 0;
+        if (d7 & (1u << 29)) {                    // IA32_ARCH_CAPABILITIES
+            uint32_t ac_lo = 0, ac_hi = 0;
+            asm volatile("rdmsr" : "=a"(ac_lo), "=d"(ac_hi) : "c"(hw::kMsrArchCapabilities));
+            arch_cap = (static_cast<uint64_t>(ac_hi) << 32) | ac_lo;
+        }
+        if (is_intel && (d7 & (1u << 10))) {      // MD_CLEAR (VERW clears CPU buffers on affected Intel CPUs)
+            constexpr uint64_t kMdsNo = 1ULL << 5, kTaaNo = 1ULL << 8, kFbClear = 1ULL << 17;
+            if ((arch_cap & (kMdsNo | kTaaNo)) != (kMdsNo | kTaaNo) || (arch_cap & kFbClear) != 0ULL) {
+                g_vm_md_clear = 1u;
             }
+        }
+        if (d7 & (1u << 28)) {                    // L1D_FLUSH (IA32_FLUSH_CMD)
             constexpr uint64_t kRdclNo = 1ULL << 0, kSkipL1dflVmentry = 1ULL << 3;
             if ((arch_cap & (kRdclNo | kSkipL1dflVmentry)) == 0ULL) g_vm_l1d_flush = 1u;
         }
@@ -1636,8 +1645,10 @@ hal::x86::IntelVmx     g_intel_vmx;
 
 void ipi_send(hal::CpuId target_cpu);
 uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset);
+void vcpu_fpu_poll();
 
 void vmx_poll_cpu() {
+    vcpu_fpu_poll();
     Cpu& me = this_cpu();
     const uint64_t req = __atomic_load_n(&me.vmcs_clear_req, __ATOMIC_ACQUIRE);
     if (req == 0) return;
@@ -1795,6 +1806,89 @@ AmdSvm::Vcpu& svm_vcpu(hal::Vcpu& v) { return static_cast<AmdSvm::Vcpu&>(v); }
 IntelVmx::Vm& vmx_vm(hal::Vm& vm) { return static_cast<IntelVmx::Vm&>(vm); }
 IntelVmx::Vcpu& vmx_vcpu(hal::Vcpu& v) { return static_cast<IntelVmx::Vcpu&>(v); }
 
+constexpr uint64_t kGuestFpuMask = 0x3ULL; // x87 + SSE only (guest CR4.OSXSAVE is disallowed)
+
+inline uint64_t vcpu_fpu_pa(const hal::Vcpu& v) {
+    return g_amd_svm.available ? static_cast<const AmdSvm::Vcpu&>(v).fpu_pa
+                               : static_cast<const IntelVmx::Vcpu&>(v).fpu_pa;
+}
+
+inline uint8_t* vcpu_fpu_area(const hal::Vcpu& v) {
+    return reinterpret_cast<uint8_t*>(phys_ptr(vcpu_fpu_pa(v)));
+}
+
+// Tail of each vCPU's 4 KiB fpu_pa page holds its lazy FPU owner CPU (-1 if none).
+inline volatile int32_t& vcpu_fpu_cpu(const hal::Vcpu& v) {
+    static_assert(sizeof(hal::TaskContext::fpu) <= 4096u - 64u);
+    return *reinterpret_cast<volatile int32_t*>(vcpu_fpu_area(v) + 4092u);
+}
+
+inline void cr0_set_ts(Cpu& me) {
+    if (!me.cr0_ts) {
+        uint64_t cr0 = 0;
+        asm volatile("mov %%cr0, %0" : "=r"(cr0));
+        asm volatile("mov %0, %%cr0" : : "r"(cr0 | (1ULL << 3)) : "memory");
+        me.cr0_ts = true;
+    }
+}
+
+inline void cr0_clear_ts(Cpu& me) {
+    if (me.cr0_ts) {
+        asm volatile("clts" ::: "memory");
+        me.cr0_ts = false;
+    }
+}
+
+void vcpu_fpu_flush_local(Cpu& me, bool restore_host) {
+    hal::Vcpu* const v = me.fpu_vcpu;
+    if (!v) {
+        cr0_clear_ts(me);
+        return;
+    }
+    cr0_clear_ts(me);
+    fpu_save_mask(vcpu_fpu_area(*v), kGuestFpuMask);
+    me.fpu_vcpu = nullptr;
+    __atomic_store_n(&vcpu_fpu_cpu(*v), -1, __ATOMIC_RELEASE);
+    if (restore_host && me.ctx) {
+        if (g_xsave_mask != 0 && me.ctx->fpu_valid != 0) fpu_restore_mask(me.ctx->fpu, kGuestFpuMask);
+        else fpu_restore(me.ctx->fpu_valid ? me.ctx->fpu : g_zero_fxsave);
+    }
+}
+
+void vcpu_fpu_poll() {
+    Cpu& me = this_cpu();
+    if (__atomic_load_n(&me.fpu_flush_req, __ATOMIC_ACQUIRE) != 0u) {
+        vcpu_fpu_flush_local(me, true);
+        __atomic_store_n(&me.fpu_flush_req, 0u, __ATOMIC_RELEASE);
+    }
+}
+
+void vcpu_fpu_flush_cpu(int32_t target_cpu) {
+    if (target_cpu < 0 || !g_cpu.has(static_cast<uint32_t>(target_cpu))) return;
+    Cpu& me = this_cpu();
+    if (static_cast<uint32_t>(target_cpu) == me.id) {
+        vcpu_fpu_flush_local(me, true);
+        return;
+    }
+    Cpu& dst = g_cpu[static_cast<uint32_t>(target_cpu)];
+    uint32_t expected = 0u;
+    while (!__atomic_compare_exchange_n(&dst.fpu_flush_req, &expected, 1u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+        expected = 0u;
+        vmx_poll_cpu();
+        asm volatile("pause");
+    }
+    ipi_send(static_cast<uint32_t>(target_cpu));
+    uint32_t spins = 0;
+    while (__atomic_load_n(&dst.fpu_flush_req, __ATOMIC_ACQUIRE) != 0u) {
+        vmx_poll_cpu();
+        asm volatile("pause");
+        if (++spins == 100000u) {
+            spins = 0;
+            ipi_send(static_cast<uint32_t>(target_cpu));
+        }
+    }
+}
+
 hal::Vm* vm_create_op(uint32_t flags) {
     if (flags != 0) return nullptr;
     if (g_amd_svm.available) return g_amd_svm.create_vm();
@@ -1802,6 +1896,17 @@ hal::Vm* vm_create_op(uint32_t flags) {
 }
 
 void vm_destroy_op(hal::Vm& vm) {
+    if (g_amd_svm.available) {
+        for (AmdSvm::Vcpu* v = svm_vm(vm).vcpus; v; v = v->next) {
+            const int32_t owner = __atomic_load_n(&vcpu_fpu_cpu(*v), __ATOMIC_ACQUIRE);
+            if (owner >= 0) vcpu_fpu_flush_cpu(owner);
+        }
+    } else {
+        for (IntelVmx::Vcpu* v = vmx_vm(vm).vcpus; v; v = v->next) {
+            const int32_t owner = __atomic_load_n(&vcpu_fpu_cpu(*v), __ATOMIC_ACQUIRE);
+            if (owner >= 0) vcpu_fpu_flush_cpu(owner);
+        }
+    }
     for (uint32_t c = 0; c < g_cpu.count(); ++c) {
         __atomic_store_n(&g_cpu[c].last_vcpu, nullptr, __ATOMIC_RELEASE);
     }
@@ -1851,6 +1956,7 @@ hal::Vcpu* vcpu_create_op(hal::Vm& vm) {
     if (!created) return nullptr;
     memset(reinterpret_cast<void*>(phys_ptr(fpu)), 0, 4096);
     memcpy(reinterpret_cast<void*>(phys_ptr(fpu)), g_zero_fxsave, 512);
+    __atomic_store_n(&vcpu_fpu_cpu(*created), -1, __ATOMIC_RELEASE);
     return created;
 }
 
@@ -1875,26 +1981,41 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
         wrmsr(hw::kMsrPredCmd, 1ULL);
         __atomic_store_n(&me.last_vcpu, &v, __ATOMIC_RELEASE);
     }
-    constexpr uint64_t kGuestFpuMask = 0x3ULL; // x87 + SSE only (guest CR4.OSXSAVE is disallowed)
-    auto* fpu = reinterpret_cast<uint8_t*>(phys_ptr(g_amd_svm.available ? svm_vcpu(v).fpu_pa : vmx_vcpu(v).fpu_pa));
-    const bool fast_host_fpu = g_xsave_mask != 0 && me.ctx != nullptr && me.ctx->fpu_valid != 0;
-    if (fast_host_fpu) fpu_save_mask(me.ctx->fpu, kGuestFpuMask);
-    else ctx_store_fpu(me.ctx);
-    fpu_restore_mask(fpu, kGuestFpuMask);
+    if (me.fpu_vcpu != &v) {
+        const int32_t owner = __atomic_load_n(&vcpu_fpu_cpu(v), __ATOMIC_ACQUIRE);
+        if (owner >= 0 && owner != static_cast<int32_t>(me.id)) vcpu_fpu_flush_cpu(owner);
+        if (me.fpu_vcpu) {
+            vcpu_fpu_flush_local(me, false);
+        } else {
+            cr0_clear_ts(me);
+            if (me.ctx) {
+                if (g_xsave_mask && !me.ctx->fpu_valid) {
+                    for (size_t i = 512; i < 576; ++i) me.ctx->fpu[i] = 0;
+                }
+                fpu_save(me.ctx->fpu);
+                me.ctx->fpu_valid = 1;
+            }
+        }
+        fpu_restore_mask(vcpu_fpu_area(v), kGuestFpuMask);
+        me.fpu_vcpu = &v;
+        __atomic_store_n(&vcpu_fpu_cpu(v), static_cast<int32_t>(me.id), __ATOMIC_RELEASE);
+        cr0_set_ts(me);
+    }
     bool ok = false;
     const uint64_t fs_base = g_has_fsgsbase ? read_fs_base() : (me.ctx ? me.ctx->tls : read_fs_base());
     if (g_amd_svm.available) {
-        const uint64_t kgs_base = g_has_fsgsbase ? rdmsr(hw::kMsrKernelGsBase) : me.user_gs_base;
+        // VMRUN saves/restores host CR0 (with TS=1) via HSAVE automatically on #VMEXIT.
         ok = g_amd_svm.run(svm_vcpu(v), me.id, me.svm_asids, reinterpret_cast<uint64_t>(&me.svm_host_vmcb[0]),
-                           me.svm_host_saved, fs_base, kgs_base, run);
+                           me.svm_host_saved, fs_base, me.user_gs_base, g_has_fsgsbase, run);
     } else {
         ok = g_intel_vmx.run(vmx_vcpu(v), me.id, me.vmx_vpids, me.loaded_vmcs_pa, fs_base, run, me.tss_io_open, !g_has_fsgsbase, me.user_gs_base);
         if (!me.tss_io_open) me.tr_truncated = true;
+        // VMCS_HOST_CR0 may have TS=0 if initialized before CR0.TS was set; guarantee hardware CR0.TS=1.
+        uint64_t cr0 = 0;
+        asm volatile("mov %%cr0, %0" : "=r"(cr0));
+        if ((cr0 & (1ULL << 3)) == 0) asm volatile("mov %0, %%cr0" : : "r"(cr0 | (1ULL << 3)) : "memory");
+        me.cr0_ts = true;
     }
-    fpu_save_mask(fpu, kGuestFpuMask);
-    // Both SVM (VMLOAD host_vmcb) and VT-x (VMCS_HOST_FS_BASE + host_kgs) already restored FS_BASE & KERNEL_GS_BASE.
-    if (fast_host_fpu) fpu_restore_mask(me.ctx->fpu, kGuestFpuMask);
-    else ctx_load_fpu(me.ctx);
     return ok;
 }
 
@@ -2184,6 +2305,12 @@ void fpu_restore(const uint8_t* area) { fpu_restore_mask(area, g_xsave_mask); }
 void ctx_store_fpu(hal::TaskContext* ctx) {
     Cpu& me = this_cpu();
     if (!ctx || me.ctx != ctx) return;
+    if (me.fpu_vcpu) {
+        // Host ctx->fpu was already saved in full when me.fpu_vcpu took hardware FPU ownership.
+        vcpu_fpu_flush_local(me, true);
+        return;
+    }
+    cr0_clear_ts(me);
     if (g_xsave_mask && !ctx->fpu_valid) {
         for (size_t i = 512; i < 576; ++i) ctx->fpu[i] = 0;
     }
@@ -2203,7 +2330,10 @@ void ctx_store(hal::TaskContext* ctx) {
 }
 
 void ctx_load_fpu(const hal::TaskContext* ctx) {
-    if (!ctx || this_cpu().ctx != ctx) return;
+    Cpu& me = this_cpu();
+    if (!ctx || me.ctx != ctx) return;
+    if (me.fpu_vcpu) vcpu_fpu_flush_local(me, false);
+    else cr0_clear_ts(me);
     fpu_restore(ctx->fpu_valid ? ctx->fpu : g_zero_fxsave);
 }
 
@@ -2233,13 +2363,27 @@ hal::Word ctx_get_tls(const hal::TaskContext* ctx) {
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     Cpu& me = this_cpu();
     if (!g_zero_fxsave_ready) {
+        cr0_clear_ts(me);
         g_zero_fxsave_ready = true;
         asm volatile("fninit; fxsave64 %0" : "=m"(g_zero_fxsave) :: "memory");
         for (size_t i = 160; i < 416; ++i) g_zero_fxsave[i] = 0;
     }
     const bool changed = me.ctx != ctx;
-    if (changed) ctx_store(me.ctx);
+    if (changed) {
+        if (me.fpu_vcpu) {
+            // Old host ctx->fpu is already saved; flush guest FPU without restoring old host FPU.
+            vcpu_fpu_flush_local(me, false);
+            if (me.ctx && g_has_fsgsbase) {
+                me.ctx->tls = read_fs_base();
+                me.ctx->gs_base = rdmsr(hw::kMsrKernelGsBase);
+                me.user_gs_base = me.ctx->gs_base;
+            }
+        } else {
+            ctx_store(me.ctx);
+        }
+    }
     if (!ctx) {
+        if (me.fpu_vcpu) vcpu_fpu_flush_local(me, false);
         me.ctx = nullptr;
         me.task = nullptr;
         me.aspace = hal::kInvalidAspace;
@@ -2556,6 +2700,7 @@ int32_t suspend_s3(uint32_t wake_secs) {
     if (facs[0] != 'F' || facs[1] != 'A' || facs[2] != 'C' || facs[3] != 'S') return -1;
 
     asm volatile("cli" ::: "memory");
+    vcpu_fpu_flush_local(g_cpu[0], true);
 
     // VMCLEAR all live vCPUs and leave VMX root on BSP + all APs before S3 so VMCSes flush to RAM
     // and APs are never left blocking INIT IPIs if S3 fails.
@@ -2634,6 +2779,9 @@ int32_t suspend_s3(uint32_t wake_secs) {
         g_cpu[c].vmx_vpids = {};
         g_cpu[c].svm_asids = {};
         g_cpu[c].svm_host_saved = false;
+        g_cpu[c].fpu_vcpu = nullptr;
+        g_cpu[c].cr0_ts = false;
+        __atomic_store_n(&g_cpu[c].fpu_flush_req, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_cpu[c].last_vcpu, nullptr, __ATOMIC_RELEASE);
         __atomic_store_n(&g_cpu[c].vmx_active, false, __ATOMIC_RELEASE);
     }
@@ -2666,6 +2814,10 @@ int32_t suspend_s3(uint32_t wake_secs) {
     // Restore BSP CPU state, MSRs, FPU/XSAVE, serial, PIC, LAPIC, IOAPIC, HPET, and clocks.
     load_gdt_and_tss(g_cpu[0]);
     g_cpu[0].tr_truncated = false;
+    g_cpu[0].fpu_vcpu = nullptr;
+    g_cpu[0].cr0_ts = false;
+    __atomic_store_n(&g_cpu[0].fpu_flush_req, 0u, __ATOMIC_RELEASE);
+    asm volatile("clts" ::: "memory");
     if (g_xsave_mask) write_xcr0(g_xsave_mask);
     asm volatile("fninit" ::: "memory");
     init_cpu_gs(g_cpu[0]);
@@ -2786,6 +2938,7 @@ uint32_t hibernate_boot_mods(hal::MemRegion* out, uint32_t max_out) {
 int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec), void* ctx) {
     if (this_cpu().id != 0 || !cb) return -1;
     asm volatile("cli" ::: "memory");
+    vcpu_fpu_flush_local(g_cpu[0], true);
 
     // VMCLEAR all live vCPUs and leave VMX root on all CPUs before snapshotting RAM.
     const bool had_vmx = g_intel_vmx.available;
@@ -2837,6 +2990,9 @@ int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec
             g_cpu[c].loaded_vmcs_pa = 0;
             g_cpu[c].vmx_vpids = {};
             g_cpu[c].svm_asids = {};
+            g_cpu[c].fpu_vcpu = nullptr;
+            g_cpu[c].cr0_ts = false;
+            __atomic_store_n(&g_cpu[c].fpu_flush_req, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&g_cpu[c].last_vcpu, nullptr, __ATOMIC_RELEASE);
             __atomic_store_n(&g_cpu[c].vmx_active, false, __ATOMIC_RELEASE);
         }
@@ -2867,11 +3023,18 @@ int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec
         g_cpu[c].vmx_vpids = {};
         g_cpu[c].svm_asids = {};
         g_cpu[c].svm_host_saved = false;
+        g_cpu[c].fpu_vcpu = nullptr;
+        g_cpu[c].cr0_ts = false;
+        __atomic_store_n(&g_cpu[c].fpu_flush_req, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_cpu[c].last_vcpu, nullptr, __ATOMIC_RELEASE);
         __atomic_store_n(&g_cpu[c].vmx_active, false, __ATOMIC_RELEASE);
     }
     load_gdt_and_tss(g_cpu[0]);
     g_cpu[0].tr_truncated = false;
+    g_cpu[0].fpu_vcpu = nullptr;
+    g_cpu[0].cr0_ts = false;
+    __atomic_store_n(&g_cpu[0].fpu_flush_req, 0u, __ATOMIC_RELEASE);
+    asm volatile("clts" ::: "memory");
     if (g_xsave_mask) write_xcr0(g_xsave_mask);
     asm volatile("fninit" ::: "memory");
     init_cpu_gs(g_cpu[0]);
@@ -2948,6 +3111,7 @@ int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec
                                     uint64_t resume_entry, uint64_t resume_ctx,
                                     const uint64_t* safe_pt_pas, uint32_t safe_pt_count) {
     asm volatile("cli" ::: "memory");
+    vcpu_fpu_flush_local(g_cpu[0], false);
     // Leave VMX root on BSP and all APs BEFORE reset_secondary_cpus() (VMX root blocks INIT IPIs).
     stop_vmx_for_kexec();
     if (g_amd_svm.available) hal::x86::AmdSvm::leave_cpu();
@@ -3400,6 +3564,7 @@ bool kexec(uint32_t entry, hal::PhysAddr scratch, bool execute) {
     }
 
     asm volatile("cli" ::: "memory");
+    vcpu_fpu_flush_local(g_cpu[0], false);
     if (!stop_firmware_dma()) reboot();
     stop_vmx_for_kexec();
     if (g_amd_svm.available) hal::x86::AmdSvm::leave_cpu();
@@ -3699,6 +3864,9 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
     cpu->vmx_vpids = {};
     cpu->svm_asids = {};
     cpu->svm_host_saved = false;
+    cpu->fpu_vcpu = nullptr;
+    cpu->cr0_ts = false;
+    __atomic_store_n(&cpu->fpu_flush_req, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&cpu->last_vcpu, nullptr, __ATOMIC_RELEASE);
     __atomic_store_n(&cpu->vmx_active, false, __ATOMIC_RELEASE);
     if (g_amd_svm.available) {
@@ -3847,6 +4015,17 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         return same_task ? 1ULL : 0ULL;
     }
 
+    if (frame->vector == hw::kVecNm) {
+        if (me.fpu_vcpu != nullptr) {
+            vcpu_fpu_flush_local(me, true);
+            return 0;
+        }
+        if (me.cr0_ts) {
+            cr0_clear_ts(me);
+            return 0;
+        }
+    }
+
     if (from_user && me.task && (frame->vector == 1 || frame->vector == 3)) {
         const bool step = frame->vector == 1;
         if (!step) --caller->rip; // the address of INT3
@@ -3950,6 +4129,7 @@ void hold_low_ram() {
     const bool tsc = g_hpet.active && hal::x86::use_cycles(g_clock, hal::x86::native_source(), g_cmdline);
     if (tsc) g_clock.begin();
     g_lapic_timer.calibrate(g_lapic, g_hpet, g_hpet.active ? g_hpet.freq_hz : kPitBaseHz);
+    if (g_lapic.active()) g_lapic.timer_restore_oneshot(hal::x86::LapicTimer::kVector);
     if (!g_clock_from_pit && g_lapic_timer.active()) pit_stop();
     if (tsc && g_lapic_timer.active()) g_clock.start(g_hpet.freq_hz);
     g_idle.init(hal::x86::native_source(), idle_use());

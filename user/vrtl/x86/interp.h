@@ -30,7 +30,7 @@ public:
     // False if that is already the first one.
     // With masked only while interrupts are off. With other CPUs in the machine it carries out just one, as its accesses
     // to RAM are not atomic.
-    bool run(uint64_t until, bool masked = false);
+    bool run(uint64_t until, bool masked = false, abi::x86::VmRegs* preloaded = nullptr);
     bool deliver_event(uint32_t vector, bool has_err, uint32_t err);
     bool translate_va(uint64_t va, uint64_t& gpa) { return translate(va, false, gpa); }
     void translate(bool on);

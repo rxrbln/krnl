@@ -142,8 +142,9 @@ struct AmdSvm {
     static constexpr uint32_t kIntFerrFreeze = 1u << 30;
     static constexpr uint32_t kIntShutdown   = 1u << 31;
 
-    // Intercept misc2 bits (0x010): VMRUN, VMMCALL, VMLOAD, VMSAVE, STGI, CLGI, SKINIT; WBINVD; MONITOR, both MWAITs, XSETBV
+    // Intercept misc2 bits (0x010): VMRUN, VMMCALL, VMLOAD, VMSAVE, STGI, CLGI, SKINIT; RDTSCP; WBINVD; MONITOR, both MWAITs, XSETBV
     static constexpr uint32_t kIntSvmInsns   = 0x7Fu;
+    static constexpr uint32_t kIntRdtscp     = 1u << 7;
     static constexpr uint32_t kIntWbinvd     = 1u << 9;
     static constexpr uint32_t kIntMonitor    = 0xFu << 10;
 
@@ -187,7 +188,7 @@ struct AmdSvm {
         kExitReadDr0 = 0x20, kExitWriteDr0 = 0x30, kExitDr3 = 0x33, kExitExc0 = 0x40, kExitExcEnd = 0x60,
         kExitIntr = 0x60, kExitNmi = 0x61, kExitVintr = 0x64, kExitCr0SelWrite = 0x65, kExitRdpmc = 0x6F, kExitCpuid = 0x72, kExitInvd = 0x76, kExitPause = 0x77,
         kExitHlt = 0x78, kExitInvlpga = 0x7A, kExitIoio = 0x7B, kExitMsr = 0x7C, kExitFerrFreeze = 0x7E, kExitShutdown = 0x7F, kExitVmrun = 0x80,
-        kExitVmmcall = 0x81, kExitSkinit = 0x86, kExitWbinvd = 0x89, kExitMonitor = 0x8A, kExitXsetbv = 0x8D, kExitNpf = 0x400,
+        kExitVmmcall = 0x81, kExitSkinit = 0x86, kExitRdtscp = 0x87, kExitWbinvd = 0x89, kExitMonitor = 0x8A, kExitXsetbv = 0x8D, kExitNpf = 0x400,
     };
 
     // NPT page table bits (standard x86_64 4-level paging; NPT requires US=1)
@@ -223,6 +224,7 @@ struct AmdSvm {
         bool         flush_tlb = false;    // guest CR3 changed via set_regs()
         bool         flush_tlb_global = false; // guest paging mode (CR0/CR4/EFER) changed via set_regs()
         bool         uses_dr = false;      // the guest has touched DR0-DR3
+        bool         uses_tsc_aux = false; // the guest has executed RDTSCP and needs hardware IA32_TSC_AUX switched
         uint64_t     tsc_aux = 0;          // guest IA32_TSC_AUX when RDTSCP is passed through
         uint64_t     pending = 0;          // event whose delivery an exit interrupted, as for EVENTINJ
         bool         pending_nmi = false;  // queued NMI deferred until v.pending == 0
@@ -364,7 +366,6 @@ struct AmdSvm {
         for (const uint32_t msr : passed) {
             pass_msr(msrpm, msr);
         }
-        if (rdtscp_available) pass_msr_read(msrpm, hw::kMsrTscAux);
         iopm_pa = reinterpret_cast<uintptr_t>(iopm);
         msrpm_pa = reinterpret_cast<uintptr_t>(msrpm);
         available = true;
@@ -405,7 +406,7 @@ struct AmdSvm {
         vmcb->intercept_exc = (1u << hw::kVecDb) | (1u << hw::kVecAc) | (1u << hw::kVecMc);
         vmcb->intercept_misc1 = kIntIntr | kIntNmi | kIntRdpmc | kIntCr0SelWrite | kIntCpuid | kIntInvd | kIntHlt | kIntInvlpga | kIntIoio | kIntMsr | kIntFerrFreeze | kIntShutdown |
                                 (pause_filter ? kIntPause : 0u);
-        vmcb->intercept_misc2 = kIntSvmInsns | kIntWbinvd | kIntMonitor;
+        vmcb->intercept_misc2 = kIntSvmInsns | kIntRdtscp | kIntWbinvd | kIntMonitor;
         if (pause_filter) {
             vmcb->pause_filter_count = 128u;
             if (pause_filter_thresh) vmcb->pause_filter_thresh = 4096u;
@@ -588,7 +589,7 @@ struct AmdSvm {
 
     // Runs the guest up to an exit for the caller. Host interrupts stay pending until the host enables them.
     bool run(Vcpu& v, uint32_t cpu, CpuAsids& asids, uint64_t host_vmcb_pa, bool& host_saved,
-             uint64_t host_fs_base, uint64_t host_kgs_base, abi::VmRun* io) {
+             uint64_t host_fs_base, uint64_t host_kgs_base, bool has_fsgsbase, abi::VmRun* io) {
         auto* vmcb = at<SvmVmcb>(v.vmcb_pa);
         auto irq_ready = [&] { return (vmcb->rflags & hw::kEflagsIf) != 0 && (vmcb->interrupt_shadow & kShadow) == 0 && v.pending == 0; };
 
@@ -625,12 +626,22 @@ struct AmdSvm {
         } else {
             auto* host_vmcb = at<SvmVmcb>(host_vmcb_pa);
             host_vmcb->fs.base = host_fs_base;
-            host_vmcb->kernel_gs_base = host_kgs_base;
             asm volatile("clgi" ::: "memory");
+            if (has_fsgsbase) {
+                uint64_t kgs = 0;
+                asm volatile("swapgs\n\trdgsbase %0\n\tswapgs" : "=r"(kgs) :: "memory");
+                host_vmcb->kernel_gs_base = kgs;
+            } else {
+                host_vmcb->kernel_gs_base = host_kgs_base;
+            }
         }
         asm volatile("vmload %%rax" : : "a"(v.vmcb_pa) : "memory");
         const uint64_t host_tsc_aux = static_cast<uint64_t>(cpu);
-        if (rdtscp_available && v.tsc_aux != host_tsc_aux) wrmsr(hw::kMsrTscAux, v.tsc_aux);
+        bool tsc_aux_switched = false;
+        if (rdtscp_available && v.uses_tsc_aux && v.tsc_aux != host_tsc_aux) {
+            wrmsr(hw::kMsrTscAux, v.tsc_aux);
+            tsc_aux_switched = true;
+        }
         uint32_t internal_exits = 0;
         for (bool again = true; again;) {
             again = false;
@@ -681,6 +692,7 @@ struct AmdSvm {
             vmcb->clean_bits = vmcb_clean ? (~v.dirty & kCleanSupported) : 0u;
             v.dirty = 0;
             if (v.uses_dr && !dr_loaded) {
+                host_dr7 = read_dr7();
                 save_dr(host_dr);
                 load_dr(v.dr);
                 dr_loaded = true;
@@ -692,7 +704,7 @@ struct AmdSvm {
                 v.pending = (vmcb->exitintinfo & kEventMask) |
                             ((vmcb->exitintinfo & abi::kVmEventError) ? (vmcb->exitintinfo & 0xFFFFFFFF00000000ULL) : 0ULL);
             }
-            again = resume_after(v, vmcb, out, host_mc);
+            again = resume_after(v, vmcb, out, host_mc, host_tsc_aux, tsc_aux_switched);
             if (host_mc) break;
             if (again && ++internal_exits >= kMaxInternalExits) {
                 *out = abi::VmExit{};
@@ -700,7 +712,7 @@ struct AmdSvm {
                 again = false;
             }
         }
-        if (rdtscp_available && v.tsc_aux != host_tsc_aux) wrmsr(hw::kMsrTscAux, host_tsc_aux);
+        if (tsc_aux_switched) wrmsr(hw::kMsrTscAux, host_tsc_aux);
         asm volatile("vmsave %%rax" : : "a"(v.vmcb_pa) : "memory");
         asm volatile("vmload %%rax\n\tstgi" : : "a"(host_vmcb_pa) : "memory");
         if (dr_loaded) {
@@ -1040,7 +1052,7 @@ private:
     }
 
     // Fills in the exit; true if it needs nothing from the caller.
-    bool resume_after(Vcpu& v, SvmVmcb* vmcb, abi::VmExit* out, bool& host_mc) {
+    bool resume_after(Vcpu& v, SvmVmcb* vmcb, abi::VmExit* out, bool& host_mc, uint64_t host_tsc_aux, bool& tsc_aux_switched) {
         const uint64_t code = vmcb->exitcode, info = vmcb->exitinfo1;
         *out = abi::VmExit{};
         out->vendor_code = code;
@@ -1104,15 +1116,40 @@ private:
             out->io_data = static_cast<uint32_t>(vmcb->rax);
             out->insn_len = skip_to(v, vmcb, vmcb->exitinfo2);
             break;
+        case kExitRdtscp:
+            if (!rdtscp_available) {
+                v.pending = abi::kVmEventFault | hw::kVecUd;
+                return true;
+            }
+            v.uses_tsc_aux = true;
+            vmcb->intercept_misc2 &= ~kIntRdtscp;
+            v.dirty |= kCleanI;
+            if (!tsc_aux_switched && v.tsc_aux != host_tsc_aux) {
+                wrmsr(hw::kMsrTscAux, v.tsc_aux);
+                tsc_aux_switched = true;
+            }
+            return true;
         case kExitMsr:
-            if (rdtscp_available && info != 0 && (v.regs.rcx & 0xFFFFFFFFu) == hw::kMsrTscAux) {
-                const uint64_t val = (vmcb->rax & 0xFFFFFFFFu) | (v.regs.rdx << 32);
-                if ((val >> 32) != 0) {
+            if (rdtscp_available && (v.regs.rcx & 0xFFFFFFFFu) == hw::kMsrTscAux) {
+                if (vmcb->cpl != 0) {
                     v.pending = abi::kVmEventFault | abi::kVmEventError | hw::kVecGp;
                     return true;
                 }
-                v.tsc_aux = val;
-                wrmsr(hw::kMsrTscAux, val);
+                if (info == 0) {
+                    vmcb->rax = v.tsc_aux & 0xFFFFFFFFu;
+                    v.regs.rdx = 0;
+                } else {
+                    const uint64_t val = (vmcb->rax & 0xFFFFFFFFu) | (v.regs.rdx << 32);
+                    if ((val >> 32) != 0) {
+                        v.pending = abi::kVmEventFault | abi::kVmEventError | hw::kVecGp;
+                        return true;
+                    }
+                    v.tsc_aux = val;
+                    if (v.uses_tsc_aux && (tsc_aux_switched || val != host_tsc_aux)) {
+                        wrmsr(hw::kMsrTscAux, val);
+                        tsc_aux_switched = (val != host_tsc_aux);
+                    }
+                }
                 (void)finish_insn(v, vmcb, 2u);
                 return true;
             }

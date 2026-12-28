@@ -87,8 +87,12 @@ void Machine::update_lines() {
         set_irq(irq, pci >> irq & 1u);
     }
     const bool pending = _pics.pending();
-    const bool was = __atomic_exchange_n(&_pic_pending, pending, __ATOMIC_SEQ_CST);
-    if (_apic && pending && !was) _cpus[0]->signal();
+    if (_apic) {
+        const bool was = __atomic_exchange_n(&_pic_pending, pending, __ATOMIC_SEQ_CST);
+        if (pending && !was) _cpus[0]->signal();
+    } else {
+        __atomic_store_n(&_pic_pending, pending, __ATOMIC_RELAXED);
+    }
 }
 
 uint64_t Machine::update_deadlines() {
@@ -114,8 +118,12 @@ void Machine::fpu_error() {
     Guard guard(_mutex);
     set_irq(kIrqFpu, true);
     const bool pending = _pics.pending();
-    const bool was = __atomic_exchange_n(&_pic_pending, pending, __ATOMIC_SEQ_CST);
-    if (_apic && pending && !was) _cpus[0]->signal();
+    if (_apic) {
+        const bool was = __atomic_exchange_n(&_pic_pending, pending, __ATOMIC_SEQ_CST);
+        if (pending && !was) _cpus[0]->signal();
+    } else {
+        __atomic_store_n(&_pic_pending, pending, __ATOMIC_RELAXED);
+    }
 }
 
 bool Machine::tick_slow(uint64_t now, uint64_t& due) {
@@ -131,14 +139,14 @@ bool Machine::tick_slow(uint64_t now, uint64_t& due) {
     if (!_apic) update_lines(); // keys come without a port being used
     due = update_deadlines();
     const bool pending = _pics.pending();
-    __atomic_store_n(&_pic_pending, pending, __ATOMIC_RELEASE);
+    __atomic_store_n(&_pic_pending, pending, _apic ? __ATOMIC_RELEASE : __ATOMIC_RELAXED);
     return pending;
 }
 
 int32_t Machine::pic_ack() {
     Guard guard(_mutex);
     const int32_t vector = _pics.pending() ? _pics.ack() : -1;
-    __atomic_store_n(&_pic_pending, _pics.pending(), __ATOMIC_RELEASE);
+    __atomic_store_n(&_pic_pending, _pics.pending(), _apic ? __ATOMIC_RELEASE : __ATOMIC_RELAXED);
     return vector;
 }
 
@@ -315,7 +323,11 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
             else if (is_opl_out) {
                 if (_sound->due() != prev_sound_due) other_touched = true, deadline_touched = true;
             } else if (!(in && ((p >= kPitCh0 && p <= kPitCmd) || p == kPort61 ||
-                                (_sound && ((Sb16::is_opl(p) && !_sound->opl_timers_active()) || p == Sb16::kBase + 0x0Cu))))) {
+                                p == kPic1Cmd || p == kPic1Data || p == kPic2Cmd || p == kPic2Data ||
+                                p == kPs2Stat || p == kLpt1Base + 1u ||
+                                (_sound && ((Sb16::is_opl(p) && !_sound->opl_timers_active()) || p == Sb16::kBase + 0x0Cu)))) &&
+                       p != kGameport &&
+                       !(!in && p == kPitCmd && ((b & kPitLowHigh) == kPitLatch || (b & kPitReadBack) == kPitReadBack))) {
                 other_touched = true;
                 if (p >= kCom1 && p < kCom1 + kUartRegs) uart_touched = true;
                 if (p >= kPitCh0 && p <= kPitCmd) pit_touched = true;

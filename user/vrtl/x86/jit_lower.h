@@ -19,9 +19,9 @@ public:
         void* ctx = nullptr;
         uint32_t chain_sig = 0;
     };
-    Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls, bool fast_tier = false, Jit* jit = nullptr, bool has_mulhs = true, const CompileSink* sink = nullptr)
+    Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls, bool fast_tier = false, Jit* jit = nullptr, bool has_mulhs = true, const CompileSink* sink = nullptr, uint8_t fround_modes = 0)
         : _b{f, nullptr, wide}, _region(region), _region_owner(sink && sink->region_owner ? sink->region_owner : &region), _shape(region.shape),
-          _mode64(region.shape.mode == 8), _has_mulhs(has_mulhs), _calls(calls), _jit(jit), _sink(sink), _fast_tier(fast_tier) {
+          _mode64(region.shape.mode == 8), _has_mulhs(has_mulhs), _fround_modes(fround_modes), _calls(calls), _jit(jit), _sink(sink), _fast_tier(fast_tier) {
         for (uint32_t& id : _helper_id) id = ~0u;
     }
     void run();
@@ -48,6 +48,7 @@ private:
         int32_t disp = 0;
         uint32_t span = 0; // max byte offset from base+disp
         Value host = nullptr; // verified host pointer to base+disp, or 0 if miss/cross-page
+        bool write = false; // also verified writable & code-free
     };
     static constexpr uint32_t kMaxHoisted = 4;
     struct AddrCache {
@@ -70,6 +71,7 @@ private:
         uint8_t x87_empty = 0;
         AddrCache addrs[kAddrCache]{};
         uint8_t addr_next = 0;
+        uint8_t hoist_ok = 0;
         bool no_hoist = false;
     };
     struct Place { // of an operand
@@ -86,7 +88,16 @@ private:
 
     // State
     void keep(uint32_t bytes, size_t offset, Value v) { _b.store(bytes, _b.at(_state, static_cast<uint32_t>(offset)), v); }
+    void keep_region() { keep(sizeof(uintptr_t), offsetof(JitState, region), _b.word(reinterpret_cast<intptr_t>(_region_owner))); }
     Value kept(uint32_t bytes, size_t offset) { return _b.load(bytes, _b.at(_state, static_cast<uint32_t>(offset))); }
+    bool has_fround(FRoundMode m) const { return (_fround_modes >> m & 1u) != 0; }
+    bool is_const_direct32_ram(uint32_t cva, uint32_t bytes) const {
+        if (_shape.mode != 4 || (_shape.direct & 3u) != 3u) return false;
+        const uint64_t end = uint64_t{cva} + bytes;
+        if (_region.high_end > 0x100000u && cva >= 0x100000u && end <= uint64_t{_region.high_end} + 3u) return true;
+        if (_region.direct_end && end <= uint64_t{_region.direct_end} + 3u) return true;
+        return false;
+    }
     uint32_t helper(Helper h) {
         uint32_t& id = _helper_id[static_cast<size_t>(h)];
         if (id == ~0u) id = _calls.resolve(_calls.ctx, h);
@@ -165,12 +176,15 @@ private:
     void x87_push(Value v);
     void x87_pop();
     void x87_cmp(Value a, Value b);
+    Value x87_round(Value v, bool for_ftoi, uint32_t int_bytes = 8);
     void step(const JitInsn& n);
 
     // Control flow
     void block(uint32_t i);
     void end(const JitBlock& b, const JitInsn& n);
     bool joins(int32_t block) const { return block >= 0 && _region.blocks[static_cast<uint32_t>(block)].edges > 1; }
+    Block* edge_bb(int32_t to, uint64_t rip, uint32_t cost, uint64_t from_rip);
+    void emit_branch(Value k, bool flip, const JitBlock& b, uint64_t from_rip, uint32_t cost);
     void leave(Value rip, uint32_t chain_cost, bool is_ret = false);
     void leave_to(Value rip); // that is checked against the limit
     Value checked(Value rip, uint32_t bytes);
@@ -178,7 +192,7 @@ private:
 
     bool can_link() const { return (_sink && _sink->alloc_link) || _jit != nullptr; }
     bool can_ic() const { return (_sink && _sink->alloc_ic) || _jit != nullptr; }
-    void (**alloc_link(uint64_t rip))(JitState*) { return (_sink && _sink->alloc_link) ? _sink->alloc_link(_sink->ctx, rip) : _jit->alloc_link(rip); }
+    void (**alloc_link(uint64_t va))(JitState*) { return (_sink && _sink->alloc_link) ? _sink->alloc_link(_sink->ctx, va) : _jit->alloc_link(va); }
     Jit::IcSlot* alloc_ic() { return (_sink && _sink->alloc_ic) ? _sink->alloc_ic(_sink->ctx) : _jit->alloc_ic(); }
 
     RirBuilder _b;
@@ -186,6 +200,7 @@ private:
     const Region* _region_owner;
     const JitShape _shape;
     const bool _mode64, _has_mulhs;
+    const uint8_t _fround_modes;
     const Calls _calls;
     uint32_t _helper_id[static_cast<size_t>(Helper::kCount)]{};
     Jit* _jit = nullptr;
@@ -196,11 +211,11 @@ private:
     Value _xmm_slot[kGprs]{};
     Value _budget_slot = nullptr, _x87_top_slot = nullptr, _x87_tmp_slot = nullptr;
     Value _flag_slot[4]{};
-    Value _direct_ram = nullptr, _arena_size = nullptr, _direct_end = nullptr, _high_end = nullptr, _high_span = nullptr, _code_map = nullptr, _page_map = nullptr, _vga_direct = nullptr, _lines_base = nullptr;
+    Value _direct_ram = nullptr, _arena_size = nullptr, _arena_end4 = nullptr, _direct_end = nullptr, _high_end = nullptr, _high_span = nullptr, _page_map = nullptr, _vga_direct = nullptr, _vga_base = nullptr, _vga_all_planes = nullptr, _vga_limit[3]{}, _lines_base = nullptr;
     Value _seg_base[6]{}, _seg_load_end[6]{}, _seg_store_end[6]{};
     uint16_t _used_gprs = 0xFFFF, _written_gprs = 0xFFFF, _xmm_slots_mask = 0, _xmm_slots_written = 0;
-    uint8_t _seg_written = 0;
-    bool _uses_mem = true, _uses_flags = true, _writes_flags = true, _uses_x87 = false, _has_loop = false, _pure_leaf = false, _fast_tier = false;
+    uint8_t _seg_written = 0, _used_segs = 0x3Fu;
+    bool _uses_mem = true, _writes_mem = true, _uses_flags = true, _writes_flags = true, _uses_x87 = false, _has_loop = false, _pure_leaf = false, _fast_tier = false;
     HoistedBase _hoisted[kMaxHoisted]{};
     uint32_t _num_hoisted = 0;
     Block *_retry_bb = nullptr, *_chain_bb = nullptr, *_reentry_bb = nullptr;

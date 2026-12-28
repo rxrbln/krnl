@@ -507,7 +507,16 @@ void note_timer_deadline(uint64_t at) {
 // Interrupts this CPU at the given time at the latest, whatever it runs.
 void limit_timer(uint64_t at) {
     PerCpu& pc = g_per_cpu[current_cpu()];
-    if (at < pc.timer_at) set_timer(pc, at);
+    if (at < pc.timer_at) {
+        static uint64_t cached_freq = 0;
+        static uint64_t cached_slop = 0;
+        const uint64_t freq = g_boot->timer_freq_hz;
+        if (freq != cached_freq) {
+            cached_freq = freq;
+            cached_slop = freq / 1'000'000ULL;
+        }
+        if (pc.timer_at - at > cached_slop) set_timer(pc, at);
+    }
 }
 
 void arm_sleep(Task& t, const abi::Sqe& sqe, uint64_t ms, bool lazy) {
@@ -2947,10 +2956,23 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
         ring_va + sizeof(abi::IoRing) > g_boot->user_vbase + g_boot->user_vsize) {
         return false;
     }
+    abi::IoRing* k_ring = nullptr;
+    if (caller->pinned_ring_ptr != nullptr && caller->pinned_ring_va == ring_va &&
+        caller->vm_slot == caller->slot && __atomic_load_n(&caller->threads, __ATOMIC_ACQUIRE) == 0u) {
+        k_ring = caller->pinned_ring_ptr;
+    }
     struct RingHdr {
         uint32_t sq_head, sq_tail, cq_head, cq_tail;
     } hdr{};
-    if (!g_hal->copy_from_user(&hdr, ring_va, sizeof(hdr))) return false;
+    if (k_ring != nullptr) {
+        if (k_ring->capacity != abi::kRingCapacity || k_ring->mask != abi::kRingMask) return false;
+        hdr.sq_head = k_ring->sq_head;
+        hdr.sq_tail = k_ring->sq_tail;
+        hdr.cq_head = k_ring->cq_head;
+        hdr.cq_tail = k_ring->cq_tail;
+    } else if (!g_hal->copy_from_user(&hdr, ring_va, sizeof(hdr))) {
+        return false;
+    }
     const uint32_t avail = hdr.sq_tail - hdr.sq_head;
     if (avail == 0u || avail > abi::kRingCapacity) return false;
 
@@ -2960,9 +2982,13 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
 
     while (done < avail && (cq_t - hdr.cq_head) < abi::kRingCapacity) {
         abi::Sqe sqe{};
-        const hal::VirtAddr sqe_va = ring_va + offsetof(abi::IoRing, sq) +
-                                     static_cast<hal::VirtAddr>((sq_h & abi::kRingMask) * sizeof(abi::Sqe));
-        if (!g_hal->copy_from_user(&sqe, sqe_va, sizeof(sqe))) break;
+        if (k_ring != nullptr) {
+            sqe = k_ring->sq[sq_h & abi::kRingMask];
+        } else {
+            const hal::VirtAddr sqe_va = ring_va + offsetof(abi::IoRing, sq) +
+                                         static_cast<hal::VirtAddr>((sq_h & abi::kRingMask) * sizeof(abi::Sqe));
+            if (!g_hal->copy_from_user(&sqe, sqe_va, sizeof(sqe))) break;
+        }
         if (sqe.flags != 0) break;
 
         int32_t res = 0;
@@ -3027,9 +3053,13 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
         }
 
         const abi::Cqe cqe{.user_data = sqe.user_data, .result = res, .flags = 0};
-        const hal::VirtAddr cqe_va = ring_va + offsetof(abi::IoRing, cq) +
-                                     static_cast<hal::VirtAddr>((cq_t & abi::kRingMask) * sizeof(abi::Cqe));
-        if (!g_hal->copy_to_user(cqe_va, &cqe, sizeof(cqe))) break;
+        if (k_ring != nullptr) {
+            k_ring->cq[cq_t & abi::kRingMask] = cqe;
+        } else {
+            const hal::VirtAddr cqe_va = ring_va + offsetof(abi::IoRing, cq) +
+                                         static_cast<hal::VirtAddr>((cq_t & abi::kRingMask) * sizeof(abi::Cqe));
+            if (!g_hal->copy_to_user(cqe_va, &cqe, sizeof(cqe))) break;
+        }
         ++sq_h;
         ++cq_t;
         ++done;
@@ -3037,8 +3067,11 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
     }
 
     if (done == 0u) return false;
-    if (!g_hal->copy_to_user(ring_va + offsetof(abi::IoRing, sq_head), &sq_h, sizeof(sq_h)) ||
-        !g_hal->copy_to_user(ring_va + offsetof(abi::IoRing, cq_tail), &cq_t, sizeof(cq_t))) {
+    if (k_ring != nullptr) {
+        k_ring->sq_head = sq_h;
+        k_ring->cq_tail = cq_t;
+    } else if (!g_hal->copy_to_user(ring_va + offsetof(abi::IoRing, sq_head), &sq_h, sizeof(sq_h)) ||
+               !g_hal->copy_to_user(ring_va + offsetof(abi::IoRing, cq_tail), &cq_t, sizeof(cq_t))) {
         return false;
     }
     ++pc.syscalls;

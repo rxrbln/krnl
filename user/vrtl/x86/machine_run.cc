@@ -111,6 +111,7 @@ void Machine::run_alone() {
         return;
     }
     _next_frame = kNever;
+    const bool vm86 = !_vm.software() && _vm.caps().backend == abi::kVmBackendVm86;
     uint64_t next_input = _console.is_terminal() && !_console.at_end() ? 0 : kNever;
     uint64_t cycle_origin = now_ns(), cycle_total = 0;
     abi::x86::VmRun r{};
@@ -141,22 +142,29 @@ void Machine::run_alone() {
             }
         }
         until = min(until, min(next_input, _next_frame));
-        // On HW ring-3 (user32) with interrupts off and a pending IRQ, the CPU would not tell about a POPF that opens them.
-        if (!_vm.software() && _firmware->protected_mode() && !r.exit.irq_ready && (r.flags & abi::x86::kVmRunIrqWindow)) {
-            if (!cpu.flush_gprs(r)) return stop(Stop::kError);
-            if (cpu.interpreter().run(until, true)) {
+        // On VM86 ring-3 (user32) with interrupts off and a pending IRQ, the CPU would not tell about a POPF that opens them.
+        if (vm86 && _firmware->protected_mode() && !r.exit.irq_ready && (r.flags & abi::x86::kVmRunIrqWindow)) {
+            abi::x86::VmRegs regs{};
+            if (!cpu.get_regs(regs)) return stop(Stop::kError);
+            if (r.flags & abi::x86::kVmRunGprs) regs.rax = r.rax, regs.rbx = r.rbx, regs.rcx = r.rcx, regs.rdx = r.rdx, regs.rip = r.rip;
+            if (cpu.interpreter().run(until, true, &regs)) {
                 r.exit.irq_ready = cpu.interpreter().if_flag() ? 1u : 0u;
-                r.flags &= ~abi::x86::kVmRunIrqWindow;
+                r.flags &= ~(abi::x86::kVmRunIrqWindow | abi::x86::kVmRunGprs);
                 continue;
             }
         }
-        if (_firmware && !_firmware->protected_mode() &&
+        if (vm86 && _firmware && !_firmware->protected_mode() &&
             (_firmware->takes(0x1Cu) || _firmware->takes(0x23u) || _firmware->takes(0x24u))) {
             r.flags |= abi::x86::kVmRunTrapDpmiInts;
         }
         if (until > now) {
-            const uint64_t us = (until - now) / 1000u + 1u;
-            r.limit_us = us > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(us);
+            const uint64_t dt = until - now;
+            if (dt <= 0xFFFFFFFFull) {
+                r.limit_us = static_cast<uint32_t>(dt) / 1000u + 1u;
+            } else {
+                const uint64_t us = dt / 1000u + 1u;
+                r.limit_us = us > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(us);
+            }
         } else {
             r.limit_us = 1u;
         }

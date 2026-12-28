@@ -1475,6 +1475,7 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
 }
 
 void invalidate_pinned_rings(Task& leader, hal::VirtAddr start, hal::VirtAddr end) {
+    __atomic_fetch_add(&leader.page_changes, 1u, __ATOMIC_RELEASE);
     auto drop = [&](Task& t) {
         if (t.pinned_ring_ptr == nullptr || t.pinned_ring_va + sizeof(abi::IoRing) <= start || t.pinned_ring_va >= end) return;
         t.pinned_ring_ptr = nullptr;
@@ -3274,28 +3275,17 @@ bool fault_was_raced(Task* t, hal::VirtAddr page_va) {
     return g_hal->aspace_map_page(t->aspace, page_va, pa, clean); // drops the old translation
 }
 
-CallPin::CallPin(Task* t, hal::VirtAddr va, size_t len) : t_(t) {
-    if (va == 0) return;
-    // A thread runs one call at a time and each handler pins once with a fixed size: else a kernel bug, not the caller's
-    if (len > g_boot->page_size || t->call_pin_va != 0) {
-        klog_fmt_unlocked_kern("[kern] BUG: CallPin of task #%u: %u bytes, %s\n", t->id, static_cast<unsigned>(len), t->call_pin_va ? "nested" : "over a page");
-        err_ = abi::kErrBusy;
-        return;
-    }
-    if (!fault_user_range(t, va, len, true)) {
-        err_ = abi::kErrPerm;
-        return;
-    }
-    t->call_pin_va = va;
-    t->call_pin_len = static_cast<uint32_t>(len);
-    held_ = true;
-}
+namespace {
+struct CallPinCache {
+    const Task* t;
+    void* kptr;
+    uint32_t page_changes;
+};
+constexpr size_t kCallPinCacheCap = 256u;
+CallPinCache g_call_pin_cache[kCallPinCacheCap]{};
 
-CallPin::~CallPin() {
-    if (held_) t_->call_pin_va = 0, t_->call_pin_len = 0;
-}
-
-bool fault_user_range(Task* t, hal::VirtAddr va, size_t len, bool for_write) {
+bool fault_user_range_pin(Task* t, hal::VirtAddr va, size_t len, bool for_write,
+                          hal::PhysAddr* out_pa, uint32_t* out_flags) {
     if (!t || len == 0) return false;
     const hal::VirtAddr end = va + len;
     if (end < va) return false;
@@ -3304,11 +3294,15 @@ bool fault_user_range(Task* t, hal::VirtAddr va, size_t len, bool for_write) {
     if (va < ubase || end > uend) return false;
     const uint32_t page_sz = g_boot->page_size;
     hal::VirtAddr page_va = va & ~static_cast<hal::VirtAddr>(page_sz - 1u);
+    const bool capture = out_pa != nullptr && out_flags != nullptr &&
+                         (va & static_cast<hal::VirtAddr>(page_sz - 1u)) + len <= page_sz;
+    if (out_pa) *out_pa = 0;
+    if (out_flags) *out_flags = 0;
     while (page_va < end) {
         bool resident = false;
+        hal::PhysAddr pa = 0;
+        uint32_t hw_flags = 0;
         if (g_hal->aspace_query_page != nullptr) {
-            hal::PhysAddr pa = 0;
-            uint32_t hw_flags = 0;
             if (g_hal->aspace_query_page(t->aspace, page_va, &pa, &hw_flags) && pa != 0 &&
                 (hw_flags & hal::kMapProtNone) == 0 &&
                 (!for_write || (hw_flags & hal::kMapWrite) != 0)) {
@@ -3320,13 +3314,77 @@ bool fault_user_range(Task* t, hal::VirtAddr va, size_t len, bool for_write) {
             if (swap_copy_missed(t, page_va, res)) return false;
             if (res == PageFault::kNoPage && begin_exit(process_of(t), kExitNoMemory, abi::kSigKill)) log_process("no free page: killing task #", 0, *t);
             if (res != PageFault::kResolved) return false;
-            __atomic_fetch_add(&process_of(t).page_changes, 1u, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&process_of(t).page_changes, 1u, __ATOMIC_RELEASE);
+            if (capture && g_hal->aspace_query_page != nullptr) {
+                (void)g_hal->aspace_query_page(t->aspace, page_va, &pa, &hw_flags);
+            }
+        }
+        if (capture) {
+            *out_pa = pa;
+            *out_flags = hw_flags;
         }
         const hal::VirtAddr next = page_va + page_sz;
         if (next < page_va) break;
         page_va = next;
     }
     return true;
+}
+} // namespace
+
+void* call_pin_kptr(Task* t) {
+    if (!t || t->call_pin_va == 0) return nullptr;
+    const hal::CpuId cpu = current_cpu();
+    if (cpu >= kCallPinCacheCap) return nullptr;
+    const CallPinCache& c = g_call_pin_cache[cpu];
+    if (c.t != t || c.kptr == nullptr) return nullptr;
+    if (__atomic_load_n(&process_of(t).page_changes, __ATOMIC_ACQUIRE) != c.page_changes) return nullptr;
+    return c.kptr;
+}
+
+CallPin::CallPin(Task* t, hal::VirtAddr va, size_t len) : t_(t) {
+    if (va == 0) return;
+    // A thread runs one call at a time and each handler pins once with a fixed size: else a kernel bug, not the caller's
+    if (len > g_boot->page_size || t->call_pin_va != 0) {
+        klog_fmt_unlocked_kern("[kern] BUG: CallPin of task #%u: %u bytes, %s\n", t->id, static_cast<unsigned>(len), t->call_pin_va ? "nested" : "over a page");
+        err_ = abi::kErrBusy;
+        return;
+    }
+    hal::PhysAddr pa = 0;
+    uint32_t hw_flags = 0;
+    if (!fault_user_range_pin(t, va, len, true, &pa, &hw_flags)) {
+        err_ = abi::kErrPerm;
+        return;
+    }
+    t->call_pin_va = va;
+    t->call_pin_len = static_cast<uint32_t>(len);
+    const hal::CpuId cpu = current_cpu();
+    if (cpu < kCallPinCacheCap) {
+        const uint32_t page_sz = g_boot->page_size;
+        const hal::VirtAddr page_off = va & static_cast<hal::VirtAddr>(page_sz - 1u);
+        void* kptr = nullptr;
+        if (page_off + len <= page_sz && pa != 0 &&
+            (hw_flags & (hal::kMapWrite | hal::kMapProtNone | hal::kMapDevice)) == hal::kMapWrite &&
+            (!kern::PageHeap::high_mem || pa < kern::PageHeap::high_mem) &&
+            g_pmm.ref_count(pa) != 0u) {
+            kptr = static_cast<uint8_t*>(kern::PageHeap::ptr(pa)) + page_off;
+        }
+        g_call_pin_cache[cpu] = CallPinCache{t, kptr, __atomic_load_n(&process_of(t).page_changes, __ATOMIC_ACQUIRE)};
+    }
+    held_ = true;
+}
+
+CallPin::~CallPin() {
+    if (held_) {
+        const hal::CpuId cpu = current_cpu();
+        if (cpu < kCallPinCacheCap && g_call_pin_cache[cpu].t == t_) {
+            g_call_pin_cache[cpu] = CallPinCache{};
+        }
+        t_->call_pin_va = 0, t_->call_pin_len = 0;
+    }
+}
+
+bool fault_user_range(Task* t, hal::VirtAddr va, size_t len, bool for_write) {
+    return fault_user_range_pin(t, va, len, for_write, nullptr, nullptr);
 }
 
 hal::PhysAddr pmm_alloc_pt_page() {

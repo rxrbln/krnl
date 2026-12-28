@@ -4,6 +4,7 @@
 
 #include "cpu.h"
 
+#include "bios_data.h"
 #include "hw/kvm_para.h"
 #include "hw/x86_regs.h"
 #include "libc/stdio.h"
@@ -332,8 +333,30 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
                 }
                 if (!put) ++_stats->fw_other;
             }
-            if (ex.io_port == kFirmwarePort) firmware->service(_machine, regs);
-            else firmware->video_service(_machine, regs, static_cast<uint8_t>(ex.io_data));
+            if (ex.io_port == kFirmwarePort) {
+                firmware->service(_machine, regs);
+                // Fold real-mode ROM IRET directly into regs before set_regs (saves a VM86 #GP + kVmRun roundtrip).
+                if (!(regs.cr0 & kCr0Pe) && regs.cs.selector == kRom && !(regs.rflags & kEflagsTf)) {
+                    const uint8_t* const op = _vm.at((static_cast<uint32_t>(kRom) << 4) + (regs.rip & 0xFFFFu), 1);
+                    const uint32_t sp = static_cast<uint32_t>(regs.rsp & 0xFFFFu);
+                    if (op && *op == 0xCFu && sp <= 0xFFFAu) {
+                        if (const uint8_t* const st = _vm.at((static_cast<uint32_t>(regs.ss.selector) << 4) + sp, 6)) {
+                            const uint16_t ip = static_cast<uint16_t>(st[0] | (static_cast<uint16_t>(st[1]) << 8));
+                            const uint16_t cs = static_cast<uint16_t>(st[2] | (static_cast<uint16_t>(st[3]) << 8));
+                            const uint16_t fl = static_cast<uint16_t>(st[4] | (static_cast<uint16_t>(st[5]) << 8));
+                            constexpr uint64_t kRmIretFlags = kEflagsCf | kEflagsPf | kEflagsAf | kEflagsZf | kEflagsSf |
+                                                              kEflagsTf | kEflagsIf | kEflagsDf | kEflagsOf | kEflagsIopl | kEflagsNt;
+                            regs.rip = ip;
+                            regs.cs.selector = cs;
+                            regs.cs.base = static_cast<uint64_t>(cs) << 4;
+                            regs.rsp = (regs.rsp & ~0xFFFFull) | static_cast<uint16_t>(sp + 6u);
+                            regs.rflags = (regs.rflags & ~0xFFFFull) | (fl & kRmIretFlags) | kEflagsFixed;
+                        }
+                    }
+                }
+            } else {
+                firmware->video_service(_machine, regs, static_cast<uint8_t>(ex.io_data));
+            }
             r.exit.irq_ready = (regs.rflags & kEflagsIf) ? 1u : 0u;
             return set_regs(regs);
         }
@@ -373,11 +396,11 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
             abi::x86::VmRegs regs{};
             if (get_regs(regs)) {
                 regs.rax = (regs.rax & ~mask) | (v & (mask & 0xFFFFFFFFu));
-                if (set_regs(regs)) {
-                    if (ex.io_port == hw::kVgaStatus) _vga_status_polls &= ~0xFFFFu;
-                    _vga_status_polls &= ~kVgaPortStreakBit;
-                    if (_stats) ++_stats->interp_runs;
-                    if (_interpreter.run(until)) r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
+                if (ex.io_port == hw::kVgaStatus) _vga_status_polls &= ~0xFFFFu;
+                _vga_status_polls &= ~kVgaPortStreakBit;
+                if (_stats) ++_stats->interp_runs;
+                if (_interpreter.run(until, false, &regs)) {
+                    r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
                     return true;
                 }
             }
@@ -438,13 +461,19 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
             r.exit.irq_ready = (regs.rflags & kEflagsIf) ? 1u : 0u;
             return set_regs(regs);
         }
-        // Ports and flags
-        if (ex.mmio_gpa == kVecGp && ex.vendor_info1 == 0 && _interpreter.run(until)) {
+        // Ports and flags (skip interpreter on DPMI PM HLT stubs tagged vendor_info2 == 0xF4)
+        if (ex.mmio_gpa == kVecGp && ex.vendor_info1 == 0 && ex.vendor_info2 != 0xF4u && _interpreter.run(until)) {
             r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
             return true;
         }
         r.exit.irq_ready = 0;
         return fault(r, static_cast<uint32_t>(ex.mmio_gpa), static_cast<uint32_t>(ex.vendor_info1));
+    case abi::kVmExitVendor:
+        if (_vm.caps().backend == abi::kVmBackendVm86 && ex.vendor_code == kVecGp && _interpreter.run(until)) {
+            r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
+            return true;
+        }
+        return false;
     case abi::kVmExitVmmcall:
         if (firmware && firmware->linux_user()) {
             abi::x86::VmRegs regs{};
@@ -477,7 +506,11 @@ bool Cpu::flush_gprs(abi::x86::VmRun& r) {
 bool Cpu::interrupt(abi::x86::VmRun& r, uint32_t vector) {
     Firmware* const firmware = _machine.firmware();
     abi::x86::VmRegs regs{};
-    if (!firmware || !firmware->takes(vector) || !flush_gprs(r) || !get_regs(regs)) return false;
+    if (!firmware || !firmware->takes(vector) || !get_regs(regs)) return false;
+    if (r.flags & abi::x86::kVmRunGprs) {
+        regs.rax = r.rax, regs.rbx = r.rbx, regs.rcx = r.rcx, regs.rdx = r.rdx, regs.rip = r.rip;
+        r.flags &= ~abi::x86::kVmRunGprs;
+    }
     firmware->interrupt(regs, vector);
     r.exit.irq_ready = (regs.rflags & kEflagsIf) ? 1u : 0u;
     return set_regs(regs);

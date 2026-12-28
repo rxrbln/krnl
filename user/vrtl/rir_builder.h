@@ -35,8 +35,18 @@ struct RirBuilder {
         return add(i);
     }
     Value op(::Op o, Value a, Value b) { return add(f->newInst(o, IT_W, bb, IRFunc::zeroLoc, a, b)); }
+    Value op(::Op o, Value a, Value b, int64_t imm) {
+        const Value i = f->newInst(o, IT_W, bb, IRFunc::zeroLoc, a, b);
+        i->imm = imm;
+        return add(i);
+    }
     Value fop(::Op o, Value a, Value b, u8 ty = IT_F64) { return add(f->newInst(o, ty, bb, IRFunc::zeroLoc, a, b)); }
     Value funary(::Op o, Value a, u8 ty = IT_F64) { return add(f->newInst(o, ty, bb, IRFunc::zeroLoc, a)); }
+    Value fround(Value a, FRoundMode mode, u8 ty = IT_F64) {
+        const Value i = f->newInst(::Op::FRound, ty, bb, IRFunc::zeroLoc, a);
+        i->imm = mode;
+        return add(i);
+    }
     Value fcmp(::Op o, Value a, Value b) { return add(f->newInst(o, IT_W, bb, IRFunc::zeroLoc, a, b)); }
     Value itof(Value a, u8 ty = IT_F64) {
         const Value i = f->newInst(::Op::IToF, ty, bb, IRFunc::zeroLoc, a);
@@ -66,7 +76,29 @@ struct RirBuilder {
     // The low bytes of v, extended
     Value zext(Value v, uint32_t bytes) {
         if (bytes == 8) return v;
-        return bytes == 4 ? (wide ? op(::Op::ZExt, v, 32) : v) : op(::Op::And, v, c(bytes == 1 ? 0xFFu : 0xFFFFu));
+        if (v->op == ::Op::Const) {
+            const uint32_t mask = bytes == 1 ? 0xFFu : bytes == 2 ? 0xFFFFu : 0xFFFFFFFFu;
+            const uint64_t raw = static_cast<uint64_t>(v->imm);
+            const uint64_t masked = raw & mask;
+            if (wide ? raw == masked : (bytes == 4 || (raw & 0xFFFFFFFFull) == masked)) return v;
+            return c(static_cast<uint32_t>(masked));
+        }
+        if (bytes == 4) {
+            if (!wide) return v;
+            if ((v->op == ::Op::ZExt && v->imm <= 32) || (v->op == ::Op::Load && v->size <= 4 && !v->sign) ||
+                (v->op == ::Op::And && v->args.n >= 2 && v->args[1]->op == ::Op::Const && static_cast<uint64_t>(v->args[1]->imm) <= 0xFFFFFFFFull) ||
+                (v->op == ::Op::ShrL && v->args.n >= 2 && v->args[1]->op == ::Op::Const && v->args[1]->imm >= 32 && v->args[1]->imm < 64) ||
+                (v->op >= ::Op::Eq && v->op <= ::Op::LeU) ||
+                ((v->op == ::Op::RotL || v->op == ::Op::RotR || v->op == ::Op::Bswap || v->op == ::Op::Clz || v->op == ::Op::Ctz || v->op == ::Op::Popcnt) && v->imm <= 32))
+                return v;
+            return op(::Op::ZExt, v, 32);
+        }
+        const uint32_t mask = bytes == 1 ? 0xFFu : 0xFFFFu;
+        if ((v->op == ::Op::Load && v->size <= bytes && !v->sign) ||
+            (v->op == ::Op::And && v->args.n >= 2 && v->args[1]->op == ::Op::Const && static_cast<uint64_t>(v->args[1]->imm) <= mask) ||
+            (v->op >= ::Op::Eq && v->op <= ::Op::LeU))
+            return v;
+        return op(::Op::And, v, c(mask));
     }
     Value sext(Value v, uint32_t bytes) {
         if (bytes == 8 || (bytes == 4 && !wide)) return v;

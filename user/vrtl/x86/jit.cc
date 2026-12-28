@@ -97,7 +97,7 @@ const uint8_t* Jit::page_map(uint64_t ram_size) {
 void Jit::clear_dispatch() {
     if (_dispatched.size() < kMaxDispatched) {
         // Links lead to code that was in the table only.
-        for (const uint64_t rip : _dispatched) _dispatch[dispatch_index(rip)] = JitState::Dispatch{}, unlink_rip(rip);
+        for (const auto& [rip, va] : _dispatched) _dispatch[dispatch_index(rip)] = JitState::Dispatch{}, unlink_rip(va);
     } else {
         for (JitState::Dispatch& d : _dispatch) d = JitState::Dispatch{};
         _link_pool.reset_all(nullptr);
@@ -230,7 +230,7 @@ uintptr_t Jit::dispatch_tag_for(uint64_t base, uint32_t limit, const JitShape& s
 void Jit::register_dispatch(const Region& r, uint32_t cs_limit) {
     const uintptr_t tag = dispatch_tag_for(r.base, cs_limit, r.shape);
     _i._state.dispatch_tag = tag;
-    set_dispatch(r.rip, r.shape.mode == 8 ? static_cast<uintptr_t>(r.rip) : (tag | static_cast<uintptr_t>(r.rip)), r.code);
+    set_dispatch(r.rip, r.base + r.rip, r.shape.mode == 8 ? static_cast<uintptr_t>(r.rip) : (tag | static_cast<uintptr_t>(r.rip)), r.code);
 }
 
 void Jit::clear() {
@@ -372,19 +372,20 @@ bool Jit::explore(Region& r, uint32_t max_insns, uint32_t inline_max) {
     auto add_cold = [&](uint64_t target) { cold.push_back(target), all_leads.push_back(target); };
     auto insn_flow = [&](const Insn& in) {
         if (real_mode) {
-            if (in.op == 0x07 || in.op == 0x1F || in.op == (kOp0F | 0xA1) || in.op == (kOp0F | 0xA9)) return Flow::kPlain;
+            if (in.op == 0x07 || in.op == 0x1F || in.op == (kOp0F | 0xA1) || in.op == (kOp0F | 0xA9) || in.op == 0x9D) return Flow::kPlain;
             if (in.op == 0x8E && (in.reg & 7u) < 6 && (in.reg & 7u) != 1 && (in.reg & 7u) != 2) return Flow::kPlain;
             if ((in.op == 0xC4 || in.op == 0xC5) && in.mod != 3 && in.size == 2) return Flow::kPlain;
         }
+        if (r.shape.mode == 4 && (r.shape.direct & 3u) == 3u && in.op == 0x9D) return Flow::kPlain;
         if (fast_sys) {
             if ((!mode64 && in.op == 0xCD && (in.imm & 0xFF) == 0x80) || in.op == 0xCF || (mode64 && (in.op == (kOp0F | 0x05) || in.op == (kOp0F | 0x07)))) return Flow::kLeave;
-            if (in.op == 0xFA || in.op == 0xFB) return Flow::kPlain;
+            if (in.op == 0xFA || in.op == 0xFB || in.op == 0x9D) return Flow::kPlain;
             if (!mode64 && (in.op == 0x07 || in.op == 0x1F || in.op == (kOp0F | 0xA1) || in.op == (kOp0F | 0xA9))) return Flow::kPlain;
             if (!mode64 && in.op == 0x8E && (in.reg & 7u) < 6 && (in.reg & 7u) != 1 && (in.reg & 7u) != 2) return Flow::kPlain;
             if (in.op == (kOp0F | 0x20) && in.mod == 3 && in.reg == 2) return Flow::kPlain;
             if (in.op == (kOp0F | 0x01) && in.mod != 3 && (in.reg & 7u) == 7) return Flow::kPlain;
             if (mode64 && in.op == (kOp0F | 0x01) && in.mod == 3 && (in.reg & 7u) == 7 && (in.rm & 7u) == 0) return Flow::kPlain;
-            if (mode64 && (in.op == (kOp0F | 0x31) || in.op == 0x9D)) return Flow::kPlain;
+            if (sizeof(uintptr_t) == 8 && (mode64 || linux_user) && in.op == (kOp0F | 0x31)) return Flow::kPlain;
         }
         return flow(in);
     };
@@ -610,7 +611,7 @@ void Jit::invalidate_page(uint64_t gpa) {
         if (e.region == r) e.gen = 0, e.region = nullptr;
         JitState::Dispatch& d = _dispatch[dispatch_index(r->rip)];
         if (d.code == r->code) d = JitState::Dispatch{};
-        unlink_rip(r->rip);
+        unlink_rip(r->base + r->rip);
     }
     if (has_ics()) clear_invalid_ics();
     _page_regions.erase(it);
@@ -708,7 +709,7 @@ void Jit::switch_cr3() {
         if (e.region == r) e.gen = 0, e.region = nullptr;
         JitState::Dispatch& d = _dispatch[dispatch_index(r->rip)];
         if (d.code == r->code) d = JitState::Dispatch{};
-        unlink_rip(r->rip);
+        unlink_rip(r->base + r->rip);
     }
     if (has_ics()) clear_invalid_ics();
     _non_global_regions.clear();
