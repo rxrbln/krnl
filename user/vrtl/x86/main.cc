@@ -10,6 +10,7 @@
 #include "options.h"
 #include "snapshot.h"
 #include "virtio_9p.h"
+#include "virtio_console.h"
 #include "virtio_fs.h"
 #include "virtio_gpu.h"
 #include "virtio_snd.h"
@@ -18,10 +19,17 @@
 #include "vga_screen.h"
 #include "win.h"
 
+#include "libc/errno.h"
+#include "libc/fcntl.h"
+#include "libc/poll.h"
 #include "libc/signal.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
+#include "libc/unistd.h"
+
+#include <string>
+#include <string_view>
 
 using namespace vrtl;
 
@@ -56,6 +64,7 @@ int usage(FILE* to) {
           "      --screen auto|none          auto has a graphics card with keyboard and mouse if the host has a display\n"
           "      --console serial|virtio     console device (default serial)\n"
           "      --bios FILE                 boot a BIOS / UEFI (OVMF) NOR flash image\n"
+          "      --pflash-vars FILE[,ro]     attach a second writable UEFI NVRAM pflash (VARS)\n"
           "DOS / PC booting:\n"
           "  -f, --floppy FILE[,ro]          attach a floppy image (A:/B:)\n"
           "      --boot                      boot MBR/floppy from attached --disk / --floppy\n"
@@ -82,6 +91,7 @@ constexpr option kOptions[] = {
     {"console", required_argument, nullptr, 0},
     {"bios", required_argument, nullptr, 0},
     {"pflash", required_argument, nullptr, 0},
+    {"pflash-vars", required_argument, nullptr, 0},
     {"floppy", required_argument, nullptr, 'f'},
     {"boot", no_argument, nullptr, 0},
     {"load-state", required_argument, nullptr, 0},
@@ -96,13 +106,156 @@ constexpr option kOptions[] = {
     {nullptr, 0, nullptr, 0},
 };
 
+int open_bios_image(const char* spec, bool force_ro, uint64_t min_bytes, const char* kind, uint64_t& bytes, bool& read_only) {
+    constexpr std::string_view kReadOnly = ",ro";
+    std::string path = spec;
+    const bool has_ro = path.size() > kReadOnly.size() && std::string_view(path).substr(path.size() - kReadOnly.size()) == kReadOnly;
+    if (has_ro) path.resize(path.size() - kReadOnly.size());
+    read_only = force_ro || has_ro;
+    const int fd = open(path.c_str(), (read_only ? O_RDONLY : O_RDWR) | O_CLOEXEC);
+    const off_t len = fd < 0 ? -1 : lseek(fd, 0, SEEK_END);
+    if (len < static_cast<off_t>(min_bytes)) {
+        fprintf(stderr, "vrtl: cannot use %s as %s: %s\n", path.c_str(), kind, len < 0 ? strerror(errno) : "it is too small");
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    bytes = static_cast<uint64_t>(len);
+    return fd;
+}
+
+class VirtioConsoleRx {
+public:
+    VirtioConsoleRx(Console& console, VirtioConsole& vcon, Machine& machine)
+        : _console(console), _vcon(vcon), _machine(machine) {}
+
+    bool start() { return _thread.start<VirtioConsoleRx, &VirtioConsoleRx::work>(*this); }
+    void join() { _thread.join(); }
+
+private:
+    static constexpr size_t kMaxPending = 4096, kChunk = 64;
+
+    void flush_pending() {
+        while (!_pending.empty() && !_machine.stopped()) {
+            const size_t n = _pending.size() < kChunk ? _pending.size() : kChunk;
+            if (!_vcon.push_input(_pending.data(), n)) break;
+            _pending.erase(_pending.begin(), _pending.begin() + static_cast<ptrdiff_t>(n));
+        }
+    }
+
+    void work() {
+        while (!_machine.stopped()) {
+            flush_pending();
+            if (_console.at_end()) {
+                if (_pending.empty()) break;
+                poll(nullptr, 0, 20);
+                continue;
+            }
+            const int c = _console.read(_pending.empty() ? 20 : 5);
+            if (_console.quit()) {
+                _machine.stop(Machine::Stop::kQuit);
+                break;
+            }
+            if (c < 0) continue;
+            if (_pending.size() < kMaxPending) _pending.push_back(static_cast<uint8_t>(c));
+            while (_pending.size() < kMaxPending && _console.waits(0)) {
+                const int next = _console.read(0);
+                if (_console.quit()) {
+                    _machine.stop(Machine::Stop::kQuit);
+                    return;
+                }
+                if (next < 0) break;
+                _pending.push_back(static_cast<uint8_t>(next));
+            }
+            flush_pending();
+        }
+    }
+
+    Console& _console;
+    VirtioConsole& _vcon;
+    Machine& _machine;
+    std::vector<uint8_t> _pending;
+    Thread _thread;
+};
+
+class BiosVga {
+public:
+    BiosVga(Machine& machine, Console& console, const char* title, bool window_text, bool term, bool auto_gpu)
+        : _machine(machine), _console(console), _title(title), _window_text(window_text), _term(term), _auto_gpu(auto_gpu) {
+        usr::ring_init(_ring);
+    }
+
+    bool start() { return _thread.start<BiosVga, &BiosVga::work>(*this); }
+    void join() { _thread.join(); }
+
+private:
+    void work() {
+        if (_term) {
+            TermScreen text(_console, false);
+            while (!_machine.stopped()) {
+                const uint64_t now = now_ns();
+                if (!_machine.vga().graphics() && !_machine.vga().text_active()) _machine.vga().poll_text(_machine.vm());
+                text.frame(_machine, now);
+                poll(nullptr, 0, 16);
+            }
+            return;
+        }
+        if (!Window::possible(_ring)) return;
+        Window win(_ring, _title);
+        Picture pic{};
+        constexpr struct { uint8_t code, scan; } kExtended[] = {
+            {96, 0x1C}, {97, 0x1D}, {98, 0x35}, {100, 0x38}, {102, 0x47}, {103, 0x48}, {104, 0x49},
+            {105, 0x4B}, {106, 0x4D}, {107, 0x4F}, {108, 0x50}, {109, 0x51}, {110, 0x52}, {111, 0x53}};
+        constexpr uint8_t kPrefix = 0xE0, kRelease = 0x80, kPlainKeys = 88;
+        while (!_machine.stopped()) {
+            const uint64_t now = now_ns();
+            if (!_machine.vga().graphics() && !_machine.vga().text_active()) _machine.vga().poll_text(_machine.vm());
+            const bool want = !win.failed() && (_window_text || _machine.vga().graphics() || (_auto_gpu && _machine.vga().text_active()));
+            if (want) {
+                if (_machine.vga().render_if_changed(_machine.vm(), now, pic, !win.shown())) (void)win.show(pic, true);
+                bool keyed = false;
+                win.events([&](const abi::WmEvent& e) {
+                    if (e.type == static_cast<uint16_t>(abi::WmEvType::kClose)) {
+                        _machine.stop(Machine::Stop::kQuit);
+                        return;
+                    }
+                    if (e.type != static_cast<uint16_t>(abi::WmEvType::kKey)) return;
+                    const uint8_t up = e.b ? 0 : kRelease;
+                    if (e.a > 0 && e.a <= kPlainKeys) {
+                        _machine.ps2().key(static_cast<uint8_t>(e.a | up));
+                        keyed = true;
+                    }
+                    for (const auto& k : kExtended) {
+                        if (e.a == k.code) {
+                            _machine.ps2().key(kPrefix);
+                            _machine.ps2().key(static_cast<uint8_t>(k.scan | up));
+                            keyed = true;
+                        }
+                    }
+                });
+                if (keyed) _machine.lines_changed();
+            } else if (win.shown()) {
+                win.hide();
+            }
+            poll(nullptr, 0, 16);
+        }
+        win.hide();
+    }
+
+    abi::IoRing _ring{};
+    Machine& _machine;
+    Console& _console;
+    const char* _title;
+    bool _window_text, _term, _auto_gpu;
+    Thread _thread;
+};
+
 } // namespace
 
 extern "C" int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc > 1 && !strcmp(argv[1], "run")) return run_container(argc - 1, argv + 1);
     const char *kernel = nullptr, *append = "", *initrd = nullptr, *sysroot = nullptr;
-    const char *bios_path = nullptr, *load_state = nullptr, *save_state = nullptr;
+    const char *bios_path = nullptr, *vars_path = nullptr, *load_state = nullptr, *save_state = nullptr;
     GuestSpec spec;
     bool window = true, window_text = false, term = false, jit = true, software = false, custom_mib = false, boot_mbr = false;
     unsigned long mib = 128, cpus = 1, ems = 8, cycles = 0, mhz = 0;
@@ -118,7 +271,11 @@ extern "C" int main(int argc, char** argv) {
         else if (is("append")) append = value;
         else if (is("initrd")) initrd = value;
         else if (is("sysroot")) sysroot = value;
-        else if (is("bios") || is("pflash")) bios_path = value;
+        else if (is("bios")) bios_path = value;
+        else if (is("pflash")) {
+            if (!bios_path) bios_path = value;
+            else vars_path = value;
+        } else if (is("pflash-vars")) vars_path = value;
         else if (is("load-state")) load_state = value;
         else if (is("save-state")) save_state = value;
         else if (is("floppy")) floppies.push_back(value);
@@ -143,19 +300,60 @@ extern "C" int main(int argc, char** argv) {
         if (!(software ? vm.create_software(static_cast<uint64_t>(mib) << 20, true) : vm.create(static_cast<uint64_t>(mib) << 20))) return 1;
         Devices devices;
         if (!spec.add(vm, devices, static_cast<uint32_t>(cpus))) return 1;
-        if (spec.virtio_console && !devices.add_console(vm, console)) return 1;
+        Console serial_console;
+        VirtioConsole* vcon = nullptr;
+        if (spec.virtio_console) {
+            serial_console.record(true);
+            vcon = new VirtioConsole(vm, console);
+            if (!devices.add(vcon)) return 1;
+        }
         VirtioGpu* gpu = nullptr;
         VirtioInput* input = nullptr;
-        if (window && VirtioGpu::possible(vm)) {
+        if (window && !term && VirtioGpu::possible(vm)) {
             gpu = new VirtioGpu(vm, bios_path), input = new VirtioInput(vm);
             if (!devices.add(gpu) || !devices.add(input)) return 1;
         }
-        Machine machine(vm, console, devices.pci);
+        Machine machine(vm, vcon ? serial_console : console, devices.pci);
         if (gpu) gpu->connect(machine, *input);
+        for (size_t i = 0; i < cdroms.size() && i < 2; ++i) {
+            uint64_t bytes = 0;
+            bool ro = true;
+            const int fd = open_bios_image(cdroms[i], true, 2048u, "a CD-ROM", bytes, ro);
+            if (fd < 0) return 1;
+            machine.ide().attach_disk(static_cast<int>(i), fd, bytes, true, true);
+        }
+        for (size_t i = 0; i < floppies.size() && i < 2; ++i) {
+            uint64_t bytes = 0;
+            bool ro = false;
+            const int fd = open_bios_image(floppies[i], false, 512u, "a floppy", bytes, ro);
+            if (fd < 0) return 1;
+            machine.fdc().attach_floppy(static_cast<int>(i), fd, bytes, ro);
+        }
         if (!machine.set_cpus(static_cast<uint32_t>(cpus)) || !machine.boot_pflash(bios_path)) return 1;
+        if (vars_path) {
+            constexpr std::string_view kReadOnly = ",ro";
+            std::string path = vars_path;
+            const bool vars_ro = path.size() > kReadOnly.size() && std::string_view(path).substr(path.size() - kReadOnly.size()) == kReadOnly;
+            if (vars_ro) path.resize(path.size() - kReadOnly.size());
+            if (!machine.pflash().load_vars(path.c_str(), vars_ro)) return 1;
+        }
         console.open();
+        std::unique_ptr<VirtioConsoleRx> vcon_rx;
+        if (vcon) {
+            vcon_rx = std::make_unique<VirtioConsoleRx>(console, *vcon, machine);
+            (void)vcon_rx->start();
+        }
+        const bool auto_mode = window && !window_text && !term;
+        const bool auto_gpu = auto_mode && Window::possible(vm.ring());
+        std::unique_ptr<BiosVga> vga_pump;
+        if (window && (term || window_text || auto_gpu)) {
+            vga_pump = std::make_unique<BiosVga>(machine, console, bios_path, window_text, term, auto_gpu);
+            (void)vga_pump->start();
+        }
         machine.translate(jit);
         const Machine::Stop stop = machine.run();
+        if (vga_pump) vga_pump->join();
+        if (vcon_rx) vcon_rx->join();
         fprintf(stderr, "\r\nvrtl: firmware %s\r\n", Machine::stop_name(stop));
         console.close();
         exit(stop == Machine::Stop::kError ? 1 : 0);
@@ -279,18 +477,30 @@ extern "C" int main(int argc, char** argv) {
     Devices devices;
     VirtioInput* input = nullptr;
     if (!spec.add(vm, devices, static_cast<uint32_t>(cpus))) return 1;
-    if (spec.virtio_console && !devices.add_console(vm, console)) return 1;
+    Console serial_console;
+    VirtioConsole* vcon = nullptr;
+    if (spec.virtio_console) {
+        serial_console.record(true);
+        vcon = new VirtioConsole(vm, console);
+        if (!devices.add(vcon)) return 1;
+    }
     VirtioGpu* gpu = nullptr;
     if (window && VirtioGpu::possible(vm)) {
         gpu = new VirtioGpu(vm, kernel), input = new VirtioInput(vm);
         if (!devices.add(gpu) || !devices.add(input)) return 1;
     }
-    Machine machine(vm, console, devices.pci);
+    Machine machine(vm, vcon ? serial_console : console, devices.pci);
     if (gpu) gpu->connect(machine, *input);
     if (!machine.set_cpus(static_cast<uint32_t>(cpus))) return 1;
     console.open();
+    std::unique_ptr<VirtioConsoleRx> vcon_rx;
+    if (vcon) {
+        vcon_rx = std::make_unique<VirtioConsoleRx>(console, *vcon, machine);
+        (void)vcon_rx->start();
+    }
     machine.translate(jit);
     const Machine::Stop stop = machine.run();
+    if (vcon_rx) vcon_rx->join();
     fprintf(stderr, "\r\nvrtl: guest %s\r\n", Machine::stop_name(stop));
     console.close();
     exit(stop == Machine::Stop::kError ? 1 : 0); // the threads of the devices still run

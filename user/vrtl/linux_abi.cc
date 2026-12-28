@@ -43,7 +43,7 @@ constexpr bool page_up_checked(uint64_t x, uint64_t& out) {
 constexpr uint8_t kElfClass32 = 1, kElfClass64 = 2;
 constexpr uint16_t kEtExec = 2, kEtDyn = 3, kEm386 = 3, kEmPpc64 = 21, kEmX86_64 = 62, kEmAArch64 = 183, kEmRiscv = 243;
 constexpr uint32_t kPtLoad = 1, kPtInterp = 3, kPtPhdr = 6, kPfExec = 1;
-constexpr uint32_t kLinuxMapFixed = 0x10u, kLinuxMapAnon = 0x20u;
+constexpr uint32_t kLinuxMapShared = 0x01u, kLinuxMapFixed = 0x10u, kLinuxMapAnon = 0x20u;
 constexpr uint16_t kLinuxAfUnix = 1, kLinuxAfNetlink = 16, kLinuxAfPacket = 17;
 constexpr size_t kSunPathMax = 108;
 constexpr int kMaxSymlinkDepth = 40;
@@ -303,6 +303,78 @@ bool read_all(int fd, void* dst, size_t n, off_t off) {
     return true;
 }
 
+bool write_all(int fd, const void* src, size_t n, off_t off) {
+    const uint8_t* p = static_cast<const uint8_t*>(src);
+    size_t done = 0;
+    while (done < n) {
+        const ssize_t r = pwrite(fd, p + done, n - done, off + static_cast<off_t>(done));
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            return false;
+        }
+        done += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+int dup_cloexec(int hfd) {
+#if defined(__linux__) && defined(F_DUPFD_CLOEXEC)
+    return fcntl(hfd, F_DUPFD_CLOEXEC, 0);
+#else
+    const int nh = dup(hfd);
+    if (nh >= 0) (void)fcntl(nh, F_SETFD, FD_CLOEXEC);
+    return nh;
+#endif
+}
+
+uint64_t timerfd_now_ns(int clockid) {
+    if (clockid == 0 || clockid == 8) { // CLOCK_REALTIME / CLOCK_REALTIME_ALARM
+        timespec ts{};
+        if (clock_gettime(CLOCK_REALTIME, &ts) == 0 && ts.tv_sec >= 0)
+            return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ull + static_cast<uint64_t>(ts.tv_nsec);
+    }
+    return now_ns();
+}
+
+struct GuestMsghdr64 {
+    uint64_t msg_name;
+    uint32_t msg_namelen;
+    uint32_t pad0;
+    uint64_t msg_iov;
+    uint64_t msg_iovlen;
+    uint64_t msg_control;
+    uint64_t msg_controllen;
+    int32_t msg_flags;
+    uint32_t pad1;
+};
+static_assert(sizeof(GuestMsghdr64) == 56);
+
+struct GuestMsghdr32 {
+    uint32_t msg_name;
+    uint32_t msg_namelen;
+    uint32_t msg_iov;
+    uint32_t msg_iovlen;
+    uint32_t msg_control;
+    uint32_t msg_controllen;
+    int32_t msg_flags;
+};
+static_assert(sizeof(GuestMsghdr32) == 28);
+
+struct LinuxTermiosGeneric {
+    uint32_t c_iflag, c_oflag, c_cflag, c_lflag;
+    uint8_t c_line;
+    uint8_t c_cc[19];
+};
+static_assert(sizeof(LinuxTermiosGeneric) == 36);
+
+struct LinuxTermiosPpc {
+    uint32_t c_iflag, c_oflag, c_cflag, c_lflag;
+    uint8_t c_cc[19];
+    uint8_t c_line;
+    uint32_t c_ispeed, c_ospeed;
+};
+static_assert(sizeof(LinuxTermiosPpc) == 44);
+
 void fill_random(uint8_t* dst, size_t len) {
     size_t done = 0;
     const int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
@@ -393,6 +465,7 @@ LinuxAbi::LinuxAbi(const char* sysroot) : _fds{0, 1, 2} {
 }
 
 LinuxAbi::~LinuxAbi() {
+    clear_shared_maps(true);
     for (auto& [gfd, ds] : _dirs)
         if (ds.dir) closedir(static_cast<DIR*>(ds.dir));
     _dirs.clear();
@@ -400,6 +473,10 @@ LinuxAbi::~LinuxAbi() {
         if (ef.used && ef.write_hfd >= 0) close(ef.write_hfd);
     _eventfds.clear();
     _eventfd_map.clear();
+    for (auto& tf : _timerfds)
+        if (tf.used && tf.write_hfd >= 0) close(tf.write_hfd);
+    _timerfds.clear();
+    _timerfd_map.clear();
     for (size_t i = 0; i < _fds.size(); ++i) {
         const int hfd = _fds[i];
         _fds[i] = -1;
@@ -735,6 +812,14 @@ int64_t LinuxAbi::sys_close(int gfd) {
             _eventfds[idx] = EventFdInst{};
         }
     }
+    if (const auto it = _timerfd_map.find(gfd); it != _timerfd_map.end()) {
+        const size_t idx = it->second;
+        _timerfd_map.erase(it);
+        if (idx < _timerfds.size() && _timerfds[idx].used && --_timerfds[idx].refs == 0) {
+            if (_timerfds[idx].write_hfd >= 0) close(_timerfds[idx].write_hfd);
+            _timerfds[idx] = TimerFdInst{};
+        }
+    }
     const int hfd = to_host_fd(gfd);
     if (hfd < 0) return -EBADF;
     _fds[static_cast<size_t>(gfd)] = -1;
@@ -759,6 +844,10 @@ int64_t LinuxAbi::sys_dup(int gfd, int min_fd, bool cloexec) {
             _eventfd_map[ngfd] = it->second;
             ++_eventfds[it->second].refs;
         }
+        if (const auto it = _timerfd_map.find(gfd); it != _timerfd_map.end()) {
+            _timerfd_map[ngfd] = it->second;
+            ++_timerfds[it->second].refs;
+        }
     }
     return ngfd;
 }
@@ -779,6 +868,10 @@ int64_t LinuxAbi::sys_dup2(int old_gfd, int new_gfd, bool cloexec, bool is_dup3)
     if (const auto it = _eventfd_map.find(old_gfd); it != _eventfd_map.end()) {
         _eventfd_map[new_gfd] = it->second;
         ++_eventfds[it->second].refs;
+    }
+    if (const auto it = _timerfd_map.find(old_gfd); it != _timerfd_map.end()) {
+        _timerfd_map[new_gfd] = it->second;
+        ++_timerfds[it->second].refs;
     }
     return new_gfd;
 }
@@ -804,25 +897,104 @@ int64_t LinuxAbi::sys_pipe2(uint64_t fds_va, uint32_t flags, bool alt_bits) {
     return 0;
 }
 
+int64_t LinuxAbi::poll_with_timers(void* pfds_ptr, const int* gfds, size_t n, int timeout, bool has_immediate) {
+    pollfd* const pfds = static_cast<pollfd*>(pfds_ptr);
+    if (_timerfd_map.empty() || n == 0 || !gfds)
+        return ret_errno(poll(n ? pfds : nullptr, static_cast<nfds_t>(n), has_immediate ? 0 : timeout));
+
+    const uint64_t end_ns = timeout > 0 ? (now_ns() + static_cast<uint64_t>(timeout) * 1'000'000ull) : 0;
+    for (;;) {
+        int step_timeout = has_immediate ? 0 : timeout;
+        if (!has_immediate && timeout > 0) {
+            const uint64_t cur = now_ns();
+            if (cur >= end_ns) step_timeout = 0;
+            else {
+                const uint64_t rem_ms = ((end_ns - cur) + 999'999ull) / 1'000'000ull;
+                step_timeout = rem_ms > 0x7FFFFFFFull ? 0x7FFFFFFF : static_cast<int>(rem_ms);
+            }
+        }
+        bool waited_for_timer = false;
+        uint64_t min_rem_ns = ~0ull;
+        for (size_t i = 0; i < n; ++i) {
+            if (pfds[i].fd < 0 || gfds[i] < 0) continue;
+            const auto it = _timerfd_map.find(gfds[i]);
+            if (it == _timerfd_map.end() || it->second >= _timerfds.size() || !_timerfds[it->second].used) continue;
+            timerfd_sync(it->second, pfds[i].fd);
+            const TimerFdInst& tf = _timerfds[it->second];
+            if ((pfds[i].events & POLLIN) == 0) continue;
+            if (tf.expirations > 0) {
+                step_timeout = 0;
+            } else if (tf.deadline_ns != 0) {
+                const uint64_t now = timerfd_now_ns(tf.clockid);
+                const uint64_t rem_ns = tf.deadline_ns > now ? (tf.deadline_ns - now) : 0;
+                if (rem_ns < min_rem_ns) min_rem_ns = rem_ns;
+            }
+        }
+        if (min_rem_ns != ~0ull && step_timeout != 0) {
+            const uint64_t t_ms = (min_rem_ns + 999'999ull) / 1'000'000ull;
+            const int clamped = t_ms > 0x7FFFFFFFull ? 0x7FFFFFFF : static_cast<int>(t_ms);
+            if (step_timeout < 0 || clamped < step_timeout) {
+                step_timeout = clamped;
+                waited_for_timer = true;
+            }
+        }
+        const int rc = poll(pfds, static_cast<nfds_t>(n), step_timeout);
+        if (rc < 0) return ret_errno(rc);
+        int64_t ready = rc;
+        uint64_t post_min_rem = ~0ull;
+        for (size_t i = 0; i < n; ++i) {
+            if (pfds[i].fd < 0 || gfds[i] < 0) continue;
+            const auto it = _timerfd_map.find(gfds[i]);
+            if (it == _timerfd_map.end() || it->second >= _timerfds.size() || !_timerfds[it->second].used) continue;
+            timerfd_sync(it->second, pfds[i].fd);
+            const TimerFdInst& tf = _timerfds[it->second];
+            if ((pfds[i].events & POLLIN) == 0) continue;
+            if (tf.expirations > 0) {
+                if ((pfds[i].revents & POLLIN) == 0) {
+                    if (pfds[i].revents == 0) ++ready;
+                    pfds[i].revents |= POLLIN;
+                }
+            } else if (tf.deadline_ns != 0) {
+                const uint64_t now = timerfd_now_ns(tf.clockid);
+                const uint64_t rem_ns = tf.deadline_ns > now ? (tf.deadline_ns - now) : 0;
+                if (rem_ns < post_min_rem) post_min_rem = rem_ns;
+            }
+        }
+        if (ready > 0 || has_immediate || !waited_for_timer || timeout == 0 || (timeout > 0 && now_ns() >= end_ns))
+            return ready;
+        if (post_min_rem != ~0ull && post_min_rem > 0 && step_timeout == 0) {
+            const uint64_t nap_ns = post_min_rem < 1'000'000ull ? post_min_rem : 1'000'000ull;
+            timespec nap{0, static_cast<long>(nap_ns)};
+            if (nanosleep(&nap, nullptr) < 0 && errno == EINTR) return -EINTR;
+        }
+    }
+}
+
 int64_t LinuxAbi::sys_poll(uint64_t fds_va, uint64_t nfds, int timeout) {
     if (nfds > 1024u) return -EINVAL;
     if (!nfds) return ret_errno(poll(nullptr, 0, timeout));
     uint8_t* const raw = guest_slice(fds_va, nfds * sizeof(pollfd));
     if (!raw) return -EFAULT;
     pollfd small[16]{};
+    int gfd_small[16]{};
     std::vector<pollfd> big;
+    std::vector<int> gfd_big;
     pollfd* pfds = small;
+    int* gfds = gfd_small;
     if (nfds > 16u) {
         big.resize(static_cast<size_t>(nfds));
+        gfd_big.resize(static_cast<size_t>(nfds));
         pfds = big.data();
+        gfds = gfd_big.data();
     }
     memcpy(pfds, raw, static_cast<size_t>(nfds * sizeof(pollfd)));
     bool bad[16]{};
     bool ef_out[16]{};
     std::vector<bool> bad_big, ef_out_big;
     if (nfds > 16u) bad_big.resize(static_cast<size_t>(nfds), false), ef_out_big.resize(static_cast<size_t>(nfds), false);
-    int eff_timeout = timeout;
+    bool has_immediate = false;
     for (uint64_t i = 0; i < nfds; ++i) {
+        gfds[i] = -1;
         if (pfds[i].fd >= 0) {
             const int gfd = pfds[i].fd;
             const int hfd = to_host_fd(gfd);
@@ -830,20 +1002,22 @@ int64_t LinuxAbi::sys_poll(uint64_t fds_va, uint64_t nfds, int timeout) {
                 pfds[i].fd = -1;
                 if (nfds > 16u) bad_big[static_cast<size_t>(i)] = true;
                 else bad[i] = true;
+                has_immediate = true;
             } else {
+                gfds[i] = gfd;
                 if ((pfds[i].events & POLLOUT) != 0) {
                     if (const auto it = _eventfd_map.find(gfd); it != _eventfd_map.end() && it->second < _eventfds.size() &&
                         _eventfds[it->second].used && _eventfds[it->second].counter < ~uint64_t{0} - 1ull) {
                         if (nfds > 16u) ef_out_big[static_cast<size_t>(i)] = true;
                         else ef_out[i] = true;
-                        eff_timeout = 0;
+                        has_immediate = true;
                     }
                 }
                 pfds[i].fd = hfd;
             }
         }
     }
-    int64_t rc = ret_errno(poll(pfds, static_cast<nfds_t>(nfds), eff_timeout));
+    int64_t rc = poll_with_timers(pfds, gfds, static_cast<size_t>(nfds), timeout, has_immediate);
     if (rc < 0) return rc;
     pollfd orig{};
     for (uint64_t i = 0; i < nfds; ++i) {
@@ -937,8 +1111,8 @@ int64_t LinuxAbi::sys_select(int nfds, uint64_t r_va, uint64_t w_va, uint64_t e_
         pfds.push_back({hfd, ev, 0});
         gfds.push_back(fd);
     }
-    const int rc = poll(pfds.empty() ? nullptr : pfds.data(), static_cast<nfds_t>(pfds.size()), timeout);
-    if (rc < 0) return ret_errno(rc);
+    const int64_t rc = poll_with_timers(pfds.empty() ? nullptr : pfds.data(), gfds.empty() ? nullptr : gfds.data(), pfds.size(), timeout, false);
+    if (rc < 0) return rc;
     if (rb) memset(rb, 0, nbytes);
     if (wb) memset(wb, 0, nbytes);
     if (eb) memset(eb, 0, nbytes);
@@ -1158,6 +1332,177 @@ int64_t LinuxAbi::sys_recvfrom(int gfd, uint64_t buf_va, size_t len, int flags, 
     return static_cast<int64_t>(r);
 }
 
+int64_t LinuxAbi::sys_sendmsg(int gfd, uint64_t msg_va, int flags) {
+    const int hfd = to_host_fd(gfd);
+    if (hfd < 0) return -EBADF;
+    uint64_t name_va = 0, iov_va = 0, iovlen = 0, ctrl_va = 0, ctrllen = 0;
+    uint32_t namelen = 0;
+    if (_mode64) {
+        GuestMsghdr64 gm{};
+        const uint8_t* const p = guest_slice(msg_va, sizeof(gm));
+        if (!p) return -EFAULT;
+        memcpy(&gm, p, sizeof(gm));
+        name_va = gm.msg_name, namelen = gm.msg_namelen;
+        iov_va = gm.msg_iov, iovlen = gm.msg_iovlen;
+        ctrl_va = gm.msg_control, ctrllen = gm.msg_controllen;
+    } else {
+        GuestMsghdr32 gm{};
+        const uint8_t* const p = guest_slice(msg_va, sizeof(gm));
+        if (!p) return -EFAULT;
+        memcpy(&gm, p, sizeof(gm));
+        name_va = gm.msg_name, namelen = gm.msg_namelen;
+        iov_va = gm.msg_iov, iovlen = gm.msg_iovlen;
+        ctrl_va = gm.msg_control, ctrllen = gm.msg_controllen;
+    }
+    if (iovlen > 1024u) return -EMSGSIZE;
+    if (ctrllen > 4096u) return -EINVAL;
+    if (ctrllen && (!ctrl_va || !guest_slice(ctrl_va, ctrllen))) return -EFAULT;
+
+    iovec small[16]{};
+    std::vector<iovec> big;
+    iovec* iov = small;
+    if (iovlen > 16u) {
+        big.resize(static_cast<size_t>(iovlen));
+        iov = big.data();
+    }
+    if (iovlen) {
+        const uint64_t ent_size = _mode64 ? 16u : 8u;
+        const uint8_t* const table = guest_slice(iov_va, iovlen * ent_size);
+        if (!table) return -EFAULT;
+        for (uint64_t i = 0; i < iovlen; ++i) {
+            uint64_t base = 0, len = 0;
+            if (_mode64) {
+                uint64_t pair[2]{};
+                memcpy(pair, table + static_cast<size_t>(i) * 16u, 16);
+                base = pair[0], len = pair[1];
+            } else {
+                uint32_t pair[2]{};
+                memcpy(pair, table + static_cast<size_t>(i) * 8u, 8);
+                base = pair[0], len = pair[1];
+            }
+            uint8_t* ptr = nullptr;
+            if (len) {
+                ptr = guest_slice(base, len);
+                if (!ptr) return -EFAULT;
+            }
+            iov[i] = {ptr, static_cast<size_t>(len)};
+        }
+    }
+
+    msghdr hm{};
+    sockaddr_storage ss{};
+    if (namelen) {
+        if (!name_va) return -EINVAL;
+        if (namelen > sizeof(sockaddr_storage)) return -EINVAL;
+        const uint8_t* const ap = guest_slice(name_va, namelen);
+        if (!ap) return -EFAULT;
+        uint32_t hlen = 0;
+        int err = 0;
+        if (!translate_sockaddr(true, ap, namelen, &ss, hlen, err)) return -err;
+        hm.msg_name = &ss;
+        hm.msg_namelen = hlen;
+    }
+    hm.msg_iov = iovlen ? iov : nullptr;
+    hm.msg_iovlen = static_cast<decltype(hm.msg_iovlen)>(iovlen);
+    return ret_errno(sendmsg(hfd, &hm, flags));
+}
+
+int64_t LinuxAbi::sys_recvmsg(int gfd, uint64_t msg_va, int flags) {
+    const int hfd = to_host_fd(gfd);
+    if (hfd < 0) return -EBADF;
+    GuestMsghdr64 gm64{};
+    GuestMsghdr32 gm32{};
+    uint64_t name_va = 0, iov_va = 0, iovlen = 0, ctrl_va = 0, ctrllen = 0;
+    uint32_t namelen = 0;
+    if (_mode64) {
+        const uint8_t* const p = guest_slice(msg_va, sizeof(gm64));
+        if (!p) return -EFAULT;
+        memcpy(&gm64, p, sizeof(gm64));
+        name_va = gm64.msg_name, namelen = gm64.msg_namelen;
+        iov_va = gm64.msg_iov, iovlen = gm64.msg_iovlen;
+        ctrl_va = gm64.msg_control, ctrllen = gm64.msg_controllen;
+    } else {
+        const uint8_t* const p = guest_slice(msg_va, sizeof(gm32));
+        if (!p) return -EFAULT;
+        memcpy(&gm32, p, sizeof(gm32));
+        name_va = gm32.msg_name, namelen = gm32.msg_namelen;
+        iov_va = gm32.msg_iov, iovlen = gm32.msg_iovlen;
+        ctrl_va = gm32.msg_control, ctrllen = gm32.msg_controllen;
+    }
+    if (iovlen > 1024u) return -EMSGSIZE;
+    if (ctrllen && (!ctrl_va || !guest_slice(ctrl_va, ctrllen))) return -EFAULT;
+
+    iovec small[16]{};
+    std::vector<iovec> big;
+    iovec* iov = small;
+    if (iovlen > 16u) {
+        big.resize(static_cast<size_t>(iovlen));
+        iov = big.data();
+    }
+    if (iovlen) {
+        const uint64_t ent_size = _mode64 ? 16u : 8u;
+        const uint8_t* const table = guest_slice(iov_va, iovlen * ent_size);
+        if (!table) return -EFAULT;
+        for (uint64_t i = 0; i < iovlen; ++i) {
+            uint64_t base = 0, len = 0;
+            if (_mode64) {
+                uint64_t pair[2]{};
+                memcpy(pair, table + static_cast<size_t>(i) * 16u, 16);
+                base = pair[0], len = pair[1];
+            } else {
+                uint32_t pair[2]{};
+                memcpy(pair, table + static_cast<size_t>(i) * 8u, 8);
+                base = pair[0], len = pair[1];
+            }
+            uint8_t* ptr = nullptr;
+            if (len) {
+                ptr = guest_slice(base, len);
+                if (!ptr) return -EFAULT;
+            }
+            iov[i] = {ptr, static_cast<size_t>(len)};
+        }
+    }
+
+    msghdr hm{};
+    sockaddr_storage ss{};
+    if (name_va && namelen) {
+        hm.msg_name = &ss;
+        hm.msg_namelen = sizeof(ss);
+    }
+    hm.msg_iov = iovlen ? iov : nullptr;
+    hm.msg_iovlen = static_cast<decltype(hm.msg_iovlen)>(iovlen);
+    const ssize_t r = recvmsg(hfd, &hm, flags);
+    if (r < 0) return ret_errno(r);
+
+    uint32_t out_namelen = namelen;
+    if (name_va && namelen) {
+        out_namelen = hm.msg_namelen;
+        untranslate_sockaddr(&ss, out_namelen);
+        const uint32_t copy = out_namelen < namelen ? out_namelen : namelen;
+        if (copy) {
+            uint8_t* const adst = guest_slice(name_va, copy);
+            if (!adst) return -EFAULT;
+            memcpy(adst, &ss, copy);
+        }
+    }
+    if (_mode64) {
+        if (name_va && namelen) gm64.msg_namelen = out_namelen;
+        gm64.msg_controllen = 0;
+        gm64.msg_flags = hm.msg_flags;
+        uint8_t* const dst = guest_slice(msg_va, sizeof(gm64));
+        if (!dst) return -EFAULT;
+        memcpy(dst, &gm64, sizeof(gm64));
+    } else {
+        if (name_va && namelen) gm32.msg_namelen = out_namelen;
+        gm32.msg_controllen = 0;
+        gm32.msg_flags = hm.msg_flags;
+        uint8_t* const dst = guest_slice(msg_va, sizeof(gm32));
+        if (!dst) return -EFAULT;
+        memcpy(dst, &gm32, sizeof(gm32));
+    }
+    return static_cast<int64_t>(r);
+}
+
 int64_t LinuxAbi::sys_shutdown(int gfd, int how) {
     const int hfd = to_host_fd(gfd);
     return hfd < 0 ? -EBADF : ret_errno(shutdown(hfd, how));
@@ -1275,7 +1620,10 @@ int64_t LinuxAbi::sys_epoll_wait(int epfd, uint64_t evs_va, int maxevents, int t
     uint8_t* const dst = guest_slice(evs_va, static_cast<uint64_t>(maxevents) * ev_size);
     if (!dst) return -EFAULT;
     std::vector<pollfd> pfds;
+    std::vector<int> gfds;
     std::vector<uint64_t> datas;
+    std::vector<bool> ef_out;
+    bool has_immediate = false;
     for (const auto& [gfd, e] : _epolls[idx].entries) {
         const int hfd = to_host_fd(gfd);
         if (hfd < 0) continue;
@@ -1285,24 +1633,37 @@ int64_t LinuxAbi::sys_epoll_wait(int epfd, uint64_t evs_va, int maxevents, int t
 #ifdef POLLPRI
         if (e.events & 2u) pev |= POLLPRI;
 #endif
+        bool add_out = false;
+        if ((e.events & 4u) != 0) {
+            if (const auto it = _eventfd_map.find(gfd); it != _eventfd_map.end() && it->second < _eventfds.size() &&
+                _eventfds[it->second].used && _eventfds[it->second].counter < ~uint64_t{0} - 1ull) {
+                add_out = true;
+                has_immediate = true;
+            }
+        }
         pfds.push_back({hfd, pev, 0});
+        gfds.push_back(gfd);
         datas.push_back(e.data);
+        ef_out.push_back(add_out);
     }
-    const int rc = poll(pfds.empty() ? nullptr : pfds.data(), static_cast<nfds_t>(pfds.size()), timeout);
-    if (rc <= 0) return ret_errno(rc);
+    const int64_t rc = poll_with_timers(pfds.empty() ? nullptr : pfds.data(), gfds.empty() ? nullptr : gfds.data(), pfds.size(), timeout, has_immediate);
+    if (rc < 0) return rc;
+    if (rc == 0 && !has_immediate) return 0;
     int out = 0;
     for (size_t i = 0; i < pfds.size() && out < maxevents; ++i) {
-        if (!pfds[i].revents) continue;
+        short rev_p = pfds[i].revents;
+        if (ef_out[i]) rev_p |= POLLOUT;
+        if (!rev_p) continue;
         uint32_t rev = 0;
-        if (pfds[i].revents & POLLIN) rev |= 1u;
+        if (rev_p & POLLIN) rev |= 1u;
 #ifdef POLLPRI
-        if (pfds[i].revents & POLLPRI) rev |= 2u;
+        if (rev_p & POLLPRI) rev |= 2u;
 #endif
-        if (pfds[i].revents & POLLOUT) rev |= 4u;
+        if (rev_p & POLLOUT) rev |= 4u;
 #ifdef POLLERR
-        if (pfds[i].revents & POLLERR) rev |= 8u;
+        if (rev_p & POLLERR) rev |= 8u;
 #endif
-        if (pfds[i].revents & POLLHUP) rev |= 16u;
+        if (rev_p & POLLHUP) rev |= 16u;
         uint8_t* const slot = dst + static_cast<size_t>(out) * ev_size;
         memset(slot, 0, ev_size);
         memcpy(slot, &rev, 4);
@@ -1367,11 +1728,277 @@ int64_t LinuxAbi::eventfd_write(size_t idx, uint64_t val) {
     return 8;
 }
 
-int64_t LinuxAbi::sys_kill(int pid, int sig) {
-    if (pid != 0 && pid != getpid()) return -ESRCH;
-    if (sig == 0) return 0;
-    if (sig == 6 || sig == 9 || sig == 11 || sig == 15) _exit_code = 128 + sig, _stopped = true;
+void LinuxAbi::timerfd_sync(size_t idx, int hfd) {
+    if (idx >= _timerfds.size() || !_timerfds[idx].used) return;
+    TimerFdInst& tf = _timerfds[idx];
+    if (tf.deadline_ns != 0) {
+        const uint64_t now = timerfd_now_ns(tf.clockid);
+        if (now >= tf.deadline_ns) {
+            if (tf.interval_ns > 0) {
+                const uint64_t fires = 1ull + (now - tf.deadline_ns) / tf.interval_ns;
+                tf.expirations += fires;
+                tf.deadline_ns += fires * tf.interval_ns;
+            } else {
+                tf.expirations += 1ull;
+                tf.deadline_ns = 0;
+            }
+        }
+    }
+    if (tf.expirations > 0 && !tf.signaled) {
+        if (tf.write_hfd >= 0) {
+            const uint8_t tok = 1;
+            (void)write(tf.write_hfd, &tok, 1);
+            tf.signaled = true;
+        }
+    } else if (tf.expirations == 0 && tf.signaled) {
+        uint8_t drain[16];
+        while (read(hfd, drain, sizeof(drain)) > 0) {}
+        tf.signaled = false;
+    }
+}
+
+int64_t LinuxAbi::timerfd_read(size_t idx, int hfd, uint64_t& val_out) {
+    if (idx >= _timerfds.size() || !_timerfds[idx].used) return -EBADF;
+    TimerFdInst& tf = _timerfds[idx];
+    timerfd_sync(idx, hfd);
+    while (tf.expirations == 0) {
+        if (tf.nonblock) return -EAGAIN;
+        if (tf.deadline_ns == 0) {
+            pollfd pfd{hfd, POLLIN, 0};
+            const int rc = poll(&pfd, 1, -1);
+            if (rc < 0) return ret_errno(rc);
+            timerfd_sync(idx, hfd);
+            if (tf.expirations == 0) return -EAGAIN;
+            break;
+        }
+        const uint64_t now = timerfd_now_ns(tf.clockid);
+        if (now < tf.deadline_ns) {
+            const uint64_t rem = tf.deadline_ns - now;
+            timespec req{static_cast<time_t>(rem / 1'000'000'000ull), static_cast<long>(rem % 1'000'000'000ull)};
+            if (nanosleep(&req, nullptr) < 0) return ret_errno(-1);
+        }
+        timerfd_sync(idx, hfd);
+    }
+    val_out = tf.expirations;
+    tf.expirations = 0;
+    uint8_t drain[16];
+    while (read(hfd, drain, sizeof(drain)) > 0) {}
+    tf.signaled = false;
+    return 8;
+}
+
+int64_t LinuxAbi::sys_timerfd_create(int clockid, uint32_t flags) {
+    if (clockid != 0 && clockid != 1 && clockid != 7 && clockid != 8 && clockid != 9) return -EINVAL;
+    if ((flags & ~(00004000u | 02000000u)) != 0) return -EINVAL;
+    int p[2]{-1, -1};
+    const int pflags = O_NONBLOCK | ((flags & 02000000u) ? O_CLOEXEC : 0);
+    if (pipe2(p, pflags) < 0) return ret_errno(-1);
+    size_t idx = 0;
+    while (idx < _timerfds.size() && _timerfds[idx].used) ++idx;
+    if (idx == _timerfds.size()) _timerfds.emplace_back();
+    const int gfd = alloc_guest_fd(p[0]);
+    if (gfd < 0) {
+        close(p[1]);
+        return gfd;
+    }
+    _timerfds[idx] = TimerFdInst{true, p[1], clockid, 0, 0, 0, (flags & 00004000u) != 0, false, 1u};
+    _timerfd_map[gfd] = idx;
+    return gfd;
+}
+
+int64_t LinuxAbi::sys_timerfd_gettime(int gfd, uint64_t cur_va, bool time64) {
+    const int hfd = to_host_fd(gfd);
+    if (hfd < 0) return -EBADF;
+    const auto it = _timerfd_map.find(gfd);
+    if (it == _timerfd_map.end() || it->second >= _timerfds.size() || !_timerfds[it->second].used) return -EINVAL;
+    if (!cur_va) return -EFAULT;
+    timerfd_sync(it->second, hfd);
+    const TimerFdInst& tf = _timerfds[it->second];
+    uint64_t rem_ns = 0;
+    if (tf.deadline_ns != 0) {
+        const uint64_t now = timerfd_now_ns(tf.clockid);
+        rem_ns = tf.deadline_ns > now ? (tf.deadline_ns - now) : 0;
+    }
+    if (time64) {
+        int64_t out[4] = {
+            static_cast<int64_t>(tf.interval_ns / 1'000'000'000ull),
+            static_cast<int64_t>(tf.interval_ns % 1'000'000'000ull),
+            static_cast<int64_t>(rem_ns / 1'000'000'000ull),
+            static_cast<int64_t>(rem_ns % 1'000'000'000ull),
+        };
+        uint8_t* const dst = guest_slice(cur_va, sizeof(out));
+        if (!dst) return -EFAULT;
+        memcpy(dst, out, sizeof(out));
+    } else {
+        int32_t out[4] = {
+            static_cast<int32_t>(tf.interval_ns / 1'000'000'000ull),
+            static_cast<int32_t>(tf.interval_ns % 1'000'000'000ull),
+            static_cast<int32_t>(rem_ns / 1'000'000'000ull),
+            static_cast<int32_t>(rem_ns % 1'000'000'000ull),
+        };
+        uint8_t* const dst = guest_slice(cur_va, sizeof(out));
+        if (!dst) return -EFAULT;
+        memcpy(dst, out, sizeof(out));
+    }
     return 0;
+}
+
+int64_t LinuxAbi::sys_timerfd_settime(int gfd, int flags, uint64_t new_va, uint64_t old_va, bool time64) {
+    const int hfd = to_host_fd(gfd);
+    if (hfd < 0) return -EBADF;
+    const auto it = _timerfd_map.find(gfd);
+    if (it == _timerfd_map.end() || it->second >= _timerfds.size() || !_timerfds[it->second].used) return -EINVAL;
+    if ((flags & ~3) != 0) return -EINVAL;
+    if (!new_va) return -EFAULT;
+    int64_t v[4]{};
+    if (time64) {
+        const uint8_t* const p = guest_slice(new_va, sizeof(v));
+        if (!p) return -EFAULT;
+        memcpy(v, p, sizeof(v));
+    } else {
+        int32_t v32[4]{};
+        const uint8_t* const p = guest_slice(new_va, sizeof(v32));
+        if (!p) return -EFAULT;
+        memcpy(v32, p, sizeof(v32));
+        for (int i = 0; i < 4; ++i) v[i] = v32[i];
+    }
+    if (v[0] < 0 || v[1] < 0 || v[1] >= 1'000'000'000 || v[2] < 0 || v[3] < 0 || v[3] >= 1'000'000'000) return -EINVAL;
+    if (old_va) {
+        const int64_t grc = sys_timerfd_gettime(gfd, old_va, time64);
+        if (grc < 0) return grc;
+    }
+    TimerFdInst& tf = _timerfds[it->second];
+    tf.expirations = 0;
+    if (tf.signaled) {
+        uint8_t drain[16];
+        while (read(hfd, drain, sizeof(drain)) > 0) {}
+        tf.signaled = false;
+    }
+    auto to_ns = [](int64_t s, int64_t ns) -> uint64_t {
+        if (s > 18'000'000'000ll) return ~uint64_t{0} - 1'000'000'000ull;
+        return static_cast<uint64_t>(s) * 1'000'000'000ull + static_cast<uint64_t>(ns);
+    };
+    tf.interval_ns = to_ns(v[0], v[1]);
+    if (v[2] == 0 && v[3] == 0) {
+        tf.deadline_ns = 0;
+    } else {
+        const uint64_t val_ns = to_ns(v[2], v[3]);
+        if ((flags & 1) != 0) { // TFD_TIMER_ABSTIME
+            tf.deadline_ns = val_ns;
+        } else {
+            const uint64_t now = timerfd_now_ns(tf.clockid);
+            tf.deadline_ns = (val_ns > ~uint64_t{0} - now) ? ~uint64_t{0} : (now + val_ns);
+        }
+    }
+    timerfd_sync(it->second, hfd);
+    return 0;
+}
+
+int64_t LinuxAbi::sys_rt_sigaction(int sig, uint64_t act_va, uint64_t oldact_va, uint64_t sigsetsize) {
+    if (sig < 1 || sig > 64 || sigsetsize != 8u) return -EINVAL;
+    if (act_va && (sig == 9 || sig == 19)) return -EINVAL; // SIGKILL / SIGSTOP cannot be caught or ignored
+    const bool has_restorer = _arch != LinuxArch::kRiscv64;
+    const size_t sa_sz = !_mode64 ? 20u : (has_restorer ? 32u : 24u);
+    SigAction next{};
+    if (act_va) {
+        const uint8_t* const src = guest_slice(act_va, sa_sz);
+        if (!src) return -EFAULT;
+        if (!_mode64) {
+            uint32_t h = 0, fl = 0, rst = 0;
+            uint64_t m = 0;
+            memcpy(&h, src, 4);
+            memcpy(&fl, src + 4, 4);
+            memcpy(&rst, src + 8, 4);
+            memcpy(&m, src + 12, 8);
+            next = {h, fl, rst, m};
+        } else if (has_restorer) {
+            uint64_t q[4]{};
+            memcpy(q, src, 32);
+            next = {q[0], q[1], q[2], q[3]};
+        } else {
+            uint64_t q[3]{};
+            memcpy(q, src, 24);
+            next = {q[0], q[1], 0, q[2]};
+        }
+        next.mask &= ~((1ull << 8) | (1ull << 18));
+    }
+    const SigAction prev = _sigactions[sig - 1];
+    if (oldact_va) {
+        uint8_t* const dst = guest_slice(oldact_va, sa_sz);
+        if (!dst) return -EFAULT;
+        if (!_mode64) {
+            const uint32_t h = static_cast<uint32_t>(prev.handler);
+            const uint32_t fl = static_cast<uint32_t>(prev.flags);
+            const uint32_t rst = static_cast<uint32_t>(prev.restorer);
+            memcpy(dst, &h, 4);
+            memcpy(dst + 4, &fl, 4);
+            memcpy(dst + 8, &rst, 4);
+            memcpy(dst + 12, &prev.mask, 8);
+        } else if (has_restorer) {
+            const uint64_t q[4] = {prev.handler, prev.flags, prev.restorer, prev.mask};
+            memcpy(dst, q, 32);
+        } else {
+            const uint64_t q[3] = {prev.handler, prev.flags, prev.mask};
+            memcpy(dst, q, 24);
+        }
+    }
+    if (act_va) _sigactions[sig - 1] = next;
+    return 0;
+}
+
+int64_t LinuxAbi::sys_rt_sigprocmask(int how, uint64_t set_va, uint64_t oldset_va, uint64_t sigsetsize) {
+    if (sigsetsize != 8u) return -EINVAL;
+    uint64_t new_set = 0;
+    if (set_va) {
+        if (how != 0 && how != 1 && how != 2) return -EINVAL;
+        const uint8_t* const src = guest_slice(set_va, 8);
+        if (!src) return -EFAULT;
+        memcpy(&new_set, src, 8);
+    }
+    const uint64_t prev = _sigmask;
+    if (oldset_va) {
+        uint8_t* const dst = guest_slice(oldset_va, 8);
+        if (!dst) return -EFAULT;
+        memcpy(dst, &prev, 8);
+    }
+    if (set_va) {
+        if (how == 0) _sigmask |= new_set;       // SIG_BLOCK
+        else if (how == 1) _sigmask &= ~new_set; // SIG_UNBLOCK
+        else _sigmask = new_set;                 // SIG_SETMASK
+        _sigmask &= ~((1ull << 8) | (1ull << 18)); // SIGKILL / SIGSTOP cannot be blocked
+    }
+    return 0;
+}
+
+int64_t LinuxAbi::sys_kill(int pid, int sig) {
+    if (sig < 0 || sig > 64) return -EINVAL;
+    const int self = static_cast<int>(getpid());
+    if (pid != 0 && pid != -1 && pid != self && pid != -self) return -ESRCH;
+    if (sig == 0) return 0;
+    if (sig == 9) {
+        _exit_code = 128 + sig;
+        _stopped = true;
+        return 0;
+    }
+    const uint64_t bit = 1ull << static_cast<unsigned>(sig - 1);
+    if ((_sigmask & bit) != 0) return 0;
+    const uint64_t handler = _sigactions[sig - 1].handler;
+    if (handler == 1u) return 0; // SIG_IGN
+    if (sig == 1 || sig == 2 || sig == 3 || sig == 4 || sig == 5 || sig == 6 || sig == 7 || sig == 8 ||
+        sig == 11 || sig == 13 || sig == 14 || sig == 15) {
+        if (handler == 0u || sig == 6 || sig == 11 || sig == 15) {
+            _exit_code = 128 + sig;
+            _stopped = true;
+        }
+    }
+    return 0;
+}
+
+int64_t LinuxAbi::sys_tgkill(int tgid, int tid, int sig) {
+    if (tgid <= 0 || tid <= 0 || sig < 0 || sig > 64) return -EINVAL;
+    const int self = static_cast<int>(getpid());
+    if (tgid != self || tid != self) return -ESRCH;
+    return sys_kill(self, sig);
 }
 
 void LinuxAbi::note_exec_map(uint64_t start, uint64_t end) {
@@ -1536,6 +2163,9 @@ bool LinuxAbi::load(LinuxArch arch, const char* path, int argc, char* const* arg
     }
     _stopped = false;
     _exit_code = 0;
+    clear_shared_maps(false);
+    for (auto& sa : _sigactions) sa = SigAction{};
+    _sigmask = 0;
     _free_maps.clear();
     _exec_maps.clear();
     _dirty_exec.clear();
@@ -1708,23 +2338,101 @@ int64_t LinuxAbi::sys_brk(uint64_t addr) {
     return static_cast<int64_t>(_brk_cur);
 }
 
+int64_t LinuxAbi::flush_shared_maps(uint64_t start, uint64_t end, bool do_fsync) {
+    if (end <= start) return 0;
+    for (const SharedMap& m : _shared_maps) {
+        if (m.hfd < 0 || !m.writable) continue;
+        const uint64_t lo = start > m.start ? start : m.start;
+        const uint64_t hi_lim = m.map_end < m.end ? m.map_end : m.end;
+        const uint64_t hi = end < hi_lim ? end : hi_lim;
+        if (lo >= hi) continue;
+        struct stat st{};
+        if (fstat(m.hfd, &st) < 0) return ret_errno(-1);
+        if (st.st_size <= 0) continue;
+        const uint64_t fsize = static_cast<uint64_t>(st.st_size);
+        const uint64_t off = m.file_off + (lo - m.start);
+        if (off >= fsize) continue;
+        const uint64_t avail = fsize - off;
+        const uint64_t n = (hi - lo) < avail ? (hi - lo) : avail;
+        const uint8_t* const src = guest_slice(lo, n);
+        if (!src) continue;
+        if (!write_all(m.hfd, src, static_cast<size_t>(n), static_cast<off_t>(off))) return ret_errno(-1);
+        if (do_fsync && fsync(m.hfd) < 0) return ret_errno(-1);
+    }
+    return 0;
+}
+
+void LinuxAbi::unmap_shared_overlap(uint64_t start, uint64_t end) {
+    if (_shared_maps.empty() || end <= start) return;
+    (void)flush_shared_maps(start, end, false);
+    for (size_t i = 0; i < _shared_maps.size();) {
+        SharedMap& m = _shared_maps[i];
+        if (m.end <= start || m.start >= end) {
+            ++i;
+            continue;
+        }
+        if (m.start < start && m.end > end) {
+            SharedMap right = m;
+            right.start = end;
+            right.file_off = m.file_off + (end - m.start);
+            right.hfd = m.hfd >= 0 ? dup_cloexec(m.hfd) : -1;
+            m.end = start;
+            if (m.map_end > start) m.map_end = start;
+            if (right.hfd >= 0) _shared_maps.push_back(right);
+            ++i;
+        } else if (m.start < start) {
+            m.end = start;
+            if (m.map_end > start) m.map_end = start;
+            ++i;
+        } else if (m.end > end) {
+            m.file_off += (end - m.start);
+            m.start = end;
+            if (m.map_end < end) m.map_end = end;
+            ++i;
+        } else {
+            if (m.hfd >= 0) close(m.hfd);
+            _shared_maps.erase(_shared_maps.begin() + static_cast<ptrdiff_t>(i));
+        }
+    }
+}
+
+void LinuxAbi::clear_shared_maps(bool flush) {
+    if (flush && !_shared_maps.empty()) (void)flush_shared_maps(0, _arena_size, false);
+    for (SharedMap& m : _shared_maps)
+        if (m.hfd >= 0) close(m.hfd), m.hfd = -1;
+    _shared_maps.clear();
+}
+
 int64_t LinuxAbi::sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, uint64_t off) {
     if (!len) return -EINVAL;
     uint64_t span = 0;
     if (!page_up_checked(len, span) || span > _arena_size) return -ENOMEM;
     const bool anon = (flags & kLinuxMapAnon) != 0, fixed = (flags & kLinuxMapFixed) != 0;
+    const bool shared = !anon && (flags & kLinuxMapShared) != 0;
     int hfd = -1;
+    int sh_fd = -1;
     if (!anon) {
         hfd = to_host_fd(fd);
         if (hfd < 0) return -EBADF;
+        if (shared) {
+            sh_fd = dup_cloexec(hfd);
+            if (sh_fd < 0) return ret_errno(sh_fd);
+        }
     }
     uint64_t va = 0;
     bool fresh_zero = false;
     if (fixed && addr) {
         if (!_mode64) addr &= 0xFFFFFFFFu;
-        if (addr & (kPage - 1u)) return -EINVAL;
+        if (addr & (kPage - 1u)) {
+            if (sh_fd >= 0) close(sh_fd);
+            return -EINVAL;
+        }
         va = addr;
-        if (!va || va > _arena_size || span > _arena_size - va) return -ENOMEM;
+        if (!va || va > _arena_size || span > _arena_size - va) {
+            if (sh_fd >= 0) close(sh_fd);
+            return -ENOMEM;
+        }
+        unmap_shared_overlap(va, va + span);
         claim_free_map_overlap(va, va + span);
         if (unmap_exec_overlap(va, va + span)) _code_dirty = true, _dirty_exec.push_back({va, va + span});
     } else {
@@ -1739,7 +2447,10 @@ int64_t LinuxAbi::sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int
             }
         }
         if (!va) {
-            if (span >= _mmap_top || _mmap_top - span <= _brk_cur + kPage) return -ENOMEM;
+            if (span >= _mmap_top || _mmap_top - span <= _brk_cur + kPage) {
+                if (sh_fd >= 0) close(sh_fd);
+                return -ENOMEM;
+            }
             _mmap_top = page_down(_mmap_top - span);
             va = _mmap_top;
             if (_arena_mmap && va + span <= _mmap_touched) {
@@ -1749,7 +2460,10 @@ int64_t LinuxAbi::sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int
         }
     }
     uint8_t* const dst = guest_slice(va, span);
-    if (!dst) return -ENOMEM;
+    if (!dst) {
+        if (sh_fd >= 0) close(sh_fd);
+        return -ENOMEM;
+    }
     if (!fresh_zero) memset(dst, 0, static_cast<size_t>(span));
     if (!anon) {
         size_t done = 0;
@@ -1759,6 +2473,7 @@ int64_t LinuxAbi::sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int
             done += static_cast<size_t>(r);
         }
     }
+    if (sh_fd >= 0) _shared_maps.push_back(SharedMap{va, va + span, va + len, off, sh_fd, (prot & 2) != 0});
     if (prot & 4) {
         note_exec_map(va, va + span);
         _code_dirty = true;
@@ -1773,6 +2488,7 @@ int64_t LinuxAbi::sys_munmap(uint64_t addr, uint64_t len) {
     uint64_t end = 0;
     const uint64_t start = page_down(addr);
     if (addr > ~uint64_t{0} - len || !page_up_checked(addr + len, end) || start >= _arena_size || end > _arena_size) return -EINVAL;
+    unmap_shared_overlap(start, end);
     if (unmap_exec_overlap(start, end)) _code_dirty = true, _dirty_exec.push_back({start, end});
     if (start >= _mmap_top && end <= _mmap_hi && start < end) {
 #if defined(__linux__) && defined(MADV_DONTNEED)
@@ -1796,12 +2512,26 @@ int64_t LinuxAbi::sys_munmap(uint64_t addr, uint64_t len) {
     return 0;
 }
 
+int64_t LinuxAbi::sys_msync(uint64_t addr, uint64_t len, int flags) {
+    if (!_mode64) addr &= 0xFFFFFFFFu;
+    if ((addr & (kPage - 1u)) != 0) return -EINVAL;
+    if ((flags & ~7) != 0 || (flags & 5) == 5) return -EINVAL;
+    if (!len) return 0;
+    uint64_t end = 0;
+    if (addr > ~uint64_t{0} - len || !page_up_checked(addr + len, end) || addr >= _arena_size || end > _arena_size) return -ENOMEM;
+    return flush_shared_maps(addr, end, (flags & 4) != 0);
+}
+
 int64_t LinuxAbi::sys_mprotect(uint64_t addr, uint64_t len, int prot) {
     if (!len) return 0;
     if (!_mode64) addr &= 0xFFFFFFFFu;
     uint64_t end = 0;
     const uint64_t start = page_down(addr);
     if (addr > ~uint64_t{0} - len || !page_up_checked(addr + len, end) || end > _arena_size) return -ENOMEM;
+    if (prot & 2) {
+        for (SharedMap& m : _shared_maps)
+            if (m.end > start && m.start < end) m.writable = true;
+    }
     if (prot & 4) {
         note_exec_map(start, end);
         _code_dirty = true;
@@ -1836,12 +2566,57 @@ int64_t LinuxAbi::sys_ioctl(int fd, uint32_t cmd, uint64_t arg) {
     const int hfd = to_host_fd(fd);
     if (hfd < 0) return -EBADF;
     if (cmd == 0x5401u || cmd == 0x402C7413u) { // TCGETS (x86/generic + PowerPC)
-        termios t{};
-        if (tcgetattr(hfd, &t) < 0) return -ENOTTY;
+        if (!isatty(hfd)) return -ENOTTY;
         if (arg) {
-            uint8_t* const dst = guest_slice(arg, 36);
-            if (!dst) return -EFAULT;
-            memset(dst, 0, 36);
+            if (cmd == 0x402C7413u) { // PowerPC 44-byte struct termios
+                uint8_t* const dst = guest_slice(arg, sizeof(LinuxTermiosPpc));
+                if (!dst) return -EFAULT;
+                LinuxTermiosPpc t{};
+                t.c_iflag = 0x0300u; // ICRNL | IXON
+                t.c_oflag = 0x0003u; // OPOST | ONLCR
+                t.c_cflag = 0x0B0Fu; // CS8 | CREAD | B38400
+                t.c_lflag = 0x058Eu; // ISIG | ICANON | ECHO | ECHOE | ECHOK | IEXTEN
+                t.c_cc[0] = 3;       // VINTR (^C)
+                t.c_cc[1] = 28;      // VQUIT (^\)
+                t.c_cc[2] = 127;     // VERASE (DEL)
+                t.c_cc[3] = 21;      // VKILL (^U)
+                t.c_cc[4] = 4;       // VEOF (^D)
+                t.c_cc[5] = 1;       // VMIN
+                t.c_cc[7] = 0;       // VTIME
+                t.c_cc[10] = 23;     // VWERASE (^W)
+                t.c_cc[11] = 18;     // VREPRINT (^R)
+                t.c_cc[12] = 26;     // VSUSP (^Z)
+                t.c_cc[13] = 17;     // VSTART (^Q)
+                t.c_cc[14] = 19;     // VSTOP (^S)
+                t.c_cc[15] = 22;     // VLNEXT (^V)
+                t.c_cc[16] = 15;     // VDISCARD (^O)
+                t.c_ispeed = 38400u;
+                t.c_ospeed = 38400u;
+                memcpy(dst, &t, sizeof(t));
+            } else { // x86/generic 36-byte struct termios
+                uint8_t* const dst = guest_slice(arg, sizeof(LinuxTermiosGeneric));
+                if (!dst) return -EFAULT;
+                LinuxTermiosGeneric t{};
+                t.c_iflag = 0x0500u; // ICRNL | IXON
+                t.c_oflag = 0x0005u; // OPOST | ONLCR
+                t.c_cflag = 0x00BFu; // CS8 | CREAD | B38400
+                t.c_lflag = 0x8A3Bu; // ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN
+                t.c_cc[0] = 3;       // VINTR (^C)
+                t.c_cc[1] = 28;      // VQUIT (^\)
+                t.c_cc[2] = 127;     // VERASE (DEL)
+                t.c_cc[3] = 21;      // VKILL (^U)
+                t.c_cc[4] = 4;       // VEOF (^D)
+                t.c_cc[5] = 0;       // VTIME
+                t.c_cc[6] = 1;       // VMIN
+                t.c_cc[8] = 17;      // VSTART (^Q)
+                t.c_cc[9] = 19;      // VSTOP (^S)
+                t.c_cc[10] = 26;     // VSUSP (^Z)
+                t.c_cc[12] = 18;     // VREPRINT (^R)
+                t.c_cc[13] = 15;     // VDISCARD (^O)
+                t.c_cc[14] = 23;     // VWERASE (^W)
+                t.c_cc[15] = 22;     // VLNEXT (^V)
+                memcpy(dst, &t, sizeof(t));
+            }
         }
         return 0;
     }
@@ -1855,6 +2630,61 @@ int64_t LinuxAbi::sys_ioctl(int fd, uint32_t cmd, uint64_t arg) {
         }
         return 0;
     }
+    if (cmd == 0x5421u || cmd == 0x8004667Eu) { // FIONBIO (x86/generic + PowerPC)
+        const uint8_t* const src = guest_slice(arg, 4);
+        if (!src) return -EFAULT;
+        int32_t nb = 0;
+        memcpy(&nb, src, 4);
+        if (const auto it = _eventfd_map.find(fd); it != _eventfd_map.end() && it->second < _eventfds.size()) {
+            _eventfds[it->second].nonblock = nb != 0;
+            return 0;
+        }
+        if (const auto it = _timerfd_map.find(fd); it != _timerfd_map.end() && it->second < _timerfds.size()) {
+            _timerfds[it->second].nonblock = nb != 0;
+            return 0;
+        }
+        if (hfd <= 2) return 0;
+        const int fl = fcntl(hfd, F_GETFL);
+        if (fl < 0) return ret_errno(fl);
+        return ret_errno(fcntl(hfd, F_SETFL, nb ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK)));
+    }
+    if (cmd == 0x541Bu || cmd == 0x4004667Fu) { // FIONREAD (x86/generic + PowerPC)
+        uint8_t* const dst = guest_slice(arg, 4);
+        if (!dst) return -EFAULT;
+        if (const auto it = _eventfd_map.find(fd); it != _eventfd_map.end() && it->second < _eventfds.size() && _eventfds[it->second].used) {
+            const int32_t out = _eventfds[it->second].counter > 0 ? 8 : 0;
+            memcpy(dst, &out, 4);
+            return 0;
+        }
+        if (const auto it = _timerfd_map.find(fd); it != _timerfd_map.end() && it->second < _timerfds.size() && _timerfds[it->second].used) {
+            timerfd_sync(it->second, hfd);
+            const int32_t out = _timerfds[it->second].expirations > 0 ? 8 : 0;
+            memcpy(dst, &out, 4);
+            return 0;
+        }
+#if defined(__linux__)
+        int n = 0;
+        if (ioctl(hfd, FIONREAD, &n) < 0) return ret_errno(-1);
+        const int32_t out = static_cast<int32_t>(n);
+        memcpy(dst, &out, 4);
+        return 0;
+#else
+        struct stat st{};
+        int32_t out = 0;
+        if (fstat(hfd, &st) == 0 && S_ISREG(st.st_mode)) {
+            const off_t cur = lseek(hfd, 0, SEEK_CUR);
+            if (cur >= 0 && st.st_size > cur) {
+                const off_t rem = st.st_size - cur;
+                out = rem > 0x7FFFFFFF ? 0x7FFFFFFF : static_cast<int32_t>(rem);
+            }
+        } else {
+            pollfd pfd{hfd, POLLIN, 0};
+            if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) out = 1;
+        }
+        memcpy(dst, &out, 4);
+        return 0;
+#endif
+    }
     return -ENOTTY;
 }
 
@@ -1865,11 +2695,21 @@ int64_t LinuxAbi::sys_fcntl(int fd, int cmd, uint64_t arg) {
     if (cmd == 0) return sys_dup(fd, static_cast<int>(arg), false);
     if (cmd == 1) return ret_errno(fcntl(hfd, F_GETFD));
     if (cmd == 2) return ret_errno(fcntl(hfd, F_SETFD, static_cast<int>(arg)));
-    if (cmd == 3) return ret_errno(fcntl(hfd, F_GETFL));
+    if (cmd == 3) {
+        if (const auto it = _eventfd_map.find(fd); it != _eventfd_map.end() && it->second < _eventfds.size() && _eventfds[it->second].used)
+            return 2 | (_eventfds[it->second].nonblock ? 00004000 : 0);
+        if (const auto it = _timerfd_map.find(fd); it != _timerfd_map.end() && it->second < _timerfds.size() && _timerfds[it->second].used)
+            return 2 | (_timerfds[it->second].nonblock ? 00004000 : 0);
+        return ret_errno(fcntl(hfd, F_GETFL));
+    }
     if (cmd == 4) {
         const int hflags = translate_open_flags(static_cast<uint32_t>(arg), alt_open_bits);
         if (const auto it = _eventfd_map.find(fd); it != _eventfd_map.end() && it->second < _eventfds.size()) {
             _eventfds[it->second].nonblock = (hflags & O_NONBLOCK) != 0;
+            return 0;
+        }
+        if (const auto it = _timerfd_map.find(fd); it != _timerfd_map.end() && it->second < _timerfds.size()) {
+            _timerfds[it->second].nonblock = (hflags & O_NONBLOCK) != 0;
             return 0;
         }
         return hfd <= 2 ? 0 : ret_errno(fcntl(hfd, F_SETFL, hflags));
@@ -1928,6 +2768,21 @@ int64_t LinuxAbi::sys_readv_writev(bool is_write, int fd, uint64_t iov_va, int c
         }
         uint64_t val = 0;
         const int64_t r = eventfd_read(it->second, hfd, val);
+        if (r < 0) return r;
+        uint8_t raw[8]{};
+        memcpy(raw, &val, 8u);
+        size_t put = 0;
+        for (int i = 0; i < cnt && put < 8u; ++i) {
+            const size_t n = iov[i].iov_len < (8u - put) ? iov[i].iov_len : (8u - put);
+            if (n) memcpy(iov[i].iov_base, raw + put, n), put += n;
+        }
+        return r;
+    }
+    if (const auto it = _timerfd_map.find(fd); it != _timerfd_map.end()) {
+        if (is_write) return -EINVAL;
+        if (total_len < 8u) return -EINVAL;
+        uint64_t val = 0;
+        const int64_t r = timerfd_read(it->second, hfd, val);
         if (r < 0) return r;
         uint8_t raw[8]{};
         memcpy(raw, &val, 8u);
@@ -2624,6 +3479,13 @@ int64_t LinuxAbi::syscall_generic(uint64_t nr, uint64_t a0, uint64_t a1, uint64_
             if (r >= 0) memcpy(dst, &val, 8u);
             return r;
         }
+        if (const auto it = _timerfd_map.find(gfd); it != _timerfd_map.end()) {
+            if (a2 < 8u) return -EINVAL;
+            uint64_t val = 0;
+            const int64_t r = timerfd_read(it->second, hfd, val);
+            if (r >= 0) memcpy(dst, &val, 8u);
+            return r;
+        }
         return ret_errno(read(hfd, dst, static_cast<size_t>(a2)));
     }
     case 64: {
@@ -2638,6 +3500,7 @@ int64_t LinuxAbi::syscall_generic(uint64_t nr, uint64_t a0, uint64_t a1, uint64_
             memcpy(&val, src, 8u);
             return eventfd_write(it->second, val);
         }
+        if (_timerfd_map.find(gfd) != _timerfd_map.end()) return -EINVAL;
         return ret_errno(write(hfd, src, static_cast<size_t>(a2)));
     }
     case 65: return sys_readv_writev(false, static_cast<int>(a0), a1, static_cast<int>(a2));
@@ -2687,6 +3550,9 @@ int64_t LinuxAbi::syscall_generic(uint64_t nr, uint64_t a0, uint64_t a1, uint64_
         const int hfd = to_host_fd(static_cast<int>(a0));
         return hfd < 0 ? -EBADF : ret_errno(fsync(hfd));
     }
+    case 85: return sys_timerfd_create(static_cast<int>(a0), static_cast<uint32_t>(a1));
+    case 86: return sys_timerfd_settime(static_cast<int>(a0), static_cast<int>(a1), a2, a3, true);
+    case 87: return sys_timerfd_gettime(static_cast<int>(a0), a1, true);
     case 88: return sys_utimensat(static_cast<int32_t>(a0), a1, a2, static_cast<uint32_t>(a3), true);
     case 93: case 94: _exit_code = static_cast<int>(a0 & 0xFFu), _stopped = true; return 0; // exit / exit_group
     case 96: return static_cast<int64_t>(getpid()); // set_tid_address
@@ -2718,7 +3584,9 @@ int64_t LinuxAbi::syscall_generic(uint64_t nr, uint64_t a0, uint64_t a1, uint64_
         return 8;
     }
     case 124: return 0; // sched_yield
-    case 132: case 134: case 135: return 0; // sigaltstack, rt_sigaction, rt_sigprocmask
+    case 132: return 0; // sigaltstack
+    case 134: return sys_rt_sigaction(static_cast<int>(a0), a1, a2, a3);
+    case 135: return sys_rt_sigprocmask(static_cast<int>(a0), a1, a2, a3);
     case 160: return sys_uname(a0, platform_for(_arch));
     case 166: return sys_umask(static_cast<uint32_t>(a0));
     case 167: return 0; // prctl
@@ -2739,7 +3607,7 @@ int64_t LinuxAbi::syscall_generic(uint64_t nr, uint64_t a0, uint64_t a1, uint64_
         return 0;
     }
     case 129: return sys_kill(static_cast<int>(a0), static_cast<int>(a1));
-    case 131: return sys_kill(static_cast<int>(a0), static_cast<int>(a2));
+    case 131: return sys_tgkill(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2));
     case 172: case 173: case 178: return static_cast<int64_t>(getpid()); // getpid / getppid / gettid
     case 174: return static_cast<int64_t>(getuid());
     case 175: return static_cast<int64_t>(geteuid());
@@ -2759,11 +3627,14 @@ int64_t LinuxAbi::syscall_generic(uint64_t nr, uint64_t a0, uint64_t a1, uint64_
     case 208: return sys_setsockopt(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2), a3, static_cast<uint32_t>(a4));
     case 209: return sys_getsockopt(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2), a3, a4);
     case 210: return sys_shutdown(static_cast<int>(a0), static_cast<int>(a1));
+    case 211: return sys_sendmsg(static_cast<int>(a0), a1, static_cast<int>(a2));
+    case 212: return sys_recvmsg(static_cast<int>(a0), a1, static_cast<int>(a2));
     case 214: return sys_brk(a0);
     case 215: return sys_munmap(a0, a1);
     case 216: return sys_mremap(a0, a1, a2, a3, a4);
     case 222: return sys_mmap(a0, a1, static_cast<int>(a2), static_cast<int>(a3), static_cast<int>(a4), a5);
     case 226: return sys_mprotect(a0, a1, static_cast<int>(a2));
+    case 227: return sys_msync(a0, a1, static_cast<int>(a2));
     case 233: return 0; // madvise
     case 242: return sys_accept4(static_cast<int>(a0), a1, a2, static_cast<int>(a3));
     case 260: return -ECHILD; // wait4
@@ -2823,7 +3694,9 @@ int64_t LinuxAbi::syscall_x86_64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t
     case 10: return sys_mprotect(a0, a1, static_cast<int>(a2));
     case 11: return sys_munmap(a0, a1);
     case 12: return sys_brk(a0);
-    case 13: case 14: case 131: return 0;
+    case 13: return sys_rt_sigaction(static_cast<int>(a0), a1, a2, a3);
+    case 14: return sys_rt_sigprocmask(static_cast<int>(a0), a1, a2, a3);
+    case 131: return 0; // sigaltstack
     case 16: return sys_ioctl(static_cast<int>(a0), static_cast<uint32_t>(a1), a2);
     case 17: return syscall_generic(67, a0, a1, a2, a3, 0, 0);
     case 18: return syscall_generic(68, a0, a1, a2, a3, 0, 0);
@@ -2834,6 +3707,7 @@ int64_t LinuxAbi::syscall_x86_64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t
     case 23: return sys_select(static_cast<int>(a0), a1, a2, a3, a4, false, true);
     case 24: case 28: return 0;
     case 25: return sys_mremap(a0, a1, a2, a3, a4);
+    case 26: return sys_msync(a0, a1, static_cast<int>(a2));
     case 32: return sys_dup(static_cast<int>(a0));
     case 33: return sys_dup2(static_cast<int>(a0), static_cast<int>(a1), false, false);
     case 35: return syscall_generic(101, a0, a1, 0, 0, 0, 0);
@@ -2843,6 +3717,8 @@ int64_t LinuxAbi::syscall_x86_64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t
     case 43: return sys_accept4(static_cast<int>(a0), a1, a2, 0);
     case 44: return sys_sendto(static_cast<int>(a0), a1, static_cast<size_t>(a2), static_cast<int>(a3), a4, static_cast<uint32_t>(a5));
     case 45: return sys_recvfrom(static_cast<int>(a0), a1, static_cast<size_t>(a2), static_cast<int>(a3), a4, a5);
+    case 46: return sys_sendmsg(static_cast<int>(a0), a1, static_cast<int>(a2));
+    case 47: return sys_recvmsg(static_cast<int>(a0), a1, static_cast<int>(a2));
     case 48: return sys_shutdown(static_cast<int>(a0), static_cast<int>(a1));
     case 49: return sys_bind_connect(false, static_cast<int>(a0), a1, static_cast<uint32_t>(a2));
     case 50: return sys_listen(static_cast<int>(a0), static_cast<int>(a1));
@@ -2915,7 +3791,7 @@ int64_t LinuxAbi::syscall_x86_64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t
     case 229: return sys_clock_get(true, a0, a1, true);
     case 232: return sys_epoll_wait(static_cast<int>(a0), a1, static_cast<int>(a2), static_cast<int>(a3));
     case 233: return sys_epoll_ctl(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2), a3);
-    case 234: return sys_kill(static_cast<int>(a0), static_cast<int>(a2));
+    case 234: return sys_tgkill(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2));
     case 257: return syscall_generic(56, a0, a1, a2, a3, 0, 0);
     case 258: return sys_mkdirat(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2));
     case 262: { // newfstatat (x86-64 stat layout)
@@ -2940,7 +3816,10 @@ int64_t LinuxAbi::syscall_x86_64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t
     case 271: return sys_ppoll(a0, a1, a2, true);
     case 280: return sys_utimensat(static_cast<int32_t>(a0), a1, a2, static_cast<uint32_t>(a3), true);
     case 281: return sys_epoll_wait(static_cast<int>(a0), a1, static_cast<int>(a2), static_cast<int>(a3));
+    case 283: return sys_timerfd_create(static_cast<int>(a0), static_cast<uint32_t>(a1));
     case 284: return sys_eventfd2(static_cast<uint32_t>(a0), 0);
+    case 286: return sys_timerfd_settime(static_cast<int>(a0), static_cast<int>(a1), a2, a3, true);
+    case 287: return sys_timerfd_gettime(static_cast<int>(a0), a1, true);
     case 288: return sys_accept4(static_cast<int>(a0), a1, a2, static_cast<int>(a3));
     case 290: return sys_eventfd2(static_cast<uint32_t>(a0), static_cast<uint32_t>(a1));
     case 291: return sys_epoll_create1(static_cast<uint32_t>(a0));
@@ -3046,6 +3925,7 @@ int64_t LinuxAbi::syscall_i386(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a
     case 122: return sys_uname(a0, "i686");
     case 125: return sys_mprotect(a0, a1, static_cast<int>(a2));
     case 142: return sys_select(static_cast<int>(a0), a1, a2, a3, a4, false, false);
+    case 144: return sys_msync(a0, a1, static_cast<int>(a2));
     case 140: {
         const int hfd = to_host_fd(static_cast<int>(a0));
         if (hfd < 0) return -EBADF;
@@ -3077,7 +3957,9 @@ int64_t LinuxAbi::syscall_i386(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a
     }
     case 163: return sys_mremap(a0, a1, a2, a3, a4);
     case 168: return sys_poll(a0, a1, static_cast<int>(a2));
-    case 174: case 175: case 186: case 219: case 240: case 311: case 422: return 0;
+    case 174: return sys_rt_sigaction(static_cast<int>(a0), a1, a2, a3);
+    case 175: return sys_rt_sigprocmask(static_cast<int>(a0), a1, a2, a3);
+    case 186: case 219: case 240: case 311: case 422: return 0;
     case 183: return syscall_generic(17, a0, a1, 0, 0, 0, 0);
     case 191: {
         if (a1) {
@@ -3131,7 +4013,7 @@ int64_t LinuxAbi::syscall_i386(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a
     case 266: return sys_clock_get(true, a0, a1, false);
     case 268: return a1 == sizeof(LinuxStatfs64_32) ? sys_statfs(a0, a2, 2) : -EINVAL;
     case 269: return a1 == sizeof(LinuxStatfs64_32) ? sys_fstatfs(static_cast<int>(a0), a2, 2) : -EINVAL;
-    case 270: return sys_kill(static_cast<int>(a0), static_cast<int>(a2));
+    case 270: return sys_tgkill(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2));
     case 295: return syscall_generic(56, a0, a1, a2, a3, 0, 0);
     case 296: return sys_mkdirat(static_cast<int32_t>(a0), a1, a2);
     case 300: {
@@ -3156,7 +4038,10 @@ int64_t LinuxAbi::syscall_i386(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a
     case 309: return sys_ppoll(a0, a1, a2, false);
     case 319: return sys_epoll_wait(static_cast<int>(a0), a1, static_cast<int>(a2), static_cast<int>(a3));
     case 320: return sys_utimensat(static_cast<int32_t>(a0), a1, a2, a3, false);
+    case 322: return sys_timerfd_create(static_cast<int>(a0), a1);
     case 323: return sys_eventfd2(a0, 0);
+    case 325: return sys_timerfd_settime(static_cast<int>(a0), static_cast<int>(a1), a2, a3, false);
+    case 326: return sys_timerfd_gettime(static_cast<int>(a0), a1, false);
     case 328: return sys_eventfd2(a0, a1);
     case 329: return sys_epoll_create1(a0);
     case 330: return syscall_generic(24, a0, a1, a2, 0, 0, 0);
@@ -3175,12 +4060,16 @@ int64_t LinuxAbi::syscall_i386(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a
     case 367: return sys_sockname(false, static_cast<int>(a0), a1, a2);
     case 368: return sys_sockname(true, static_cast<int>(a0), a1, a2);
     case 369: return sys_sendto(static_cast<int>(a0), a1, a2, static_cast<int>(a3), a4, a5);
+    case 370: return sys_sendmsg(static_cast<int>(a0), a1, static_cast<int>(a2));
     case 371: return sys_recvfrom(static_cast<int>(a0), a1, a2, static_cast<int>(a3), a4, a5);
+    case 372: return sys_recvmsg(static_cast<int>(a0), a1, static_cast<int>(a2));
     case 373: return sys_shutdown(static_cast<int>(a0), static_cast<int>(a1));
     case 383: return sys_statx(static_cast<int32_t>(a0), a1, a2, a4);
     case 386: return -ENOSYS;
     case 403: return sys_clock_get(false, a0, a1, true);
     case 406: return sys_clock_get(true, a0, a1, true);
+    case 410: return sys_timerfd_gettime(static_cast<int>(a0), a1, true);
+    case 411: return sys_timerfd_settime(static_cast<int>(a0), static_cast<int>(a1), a2, a3, true);
     case 412: return sys_utimensat(static_cast<int32_t>(a0), a1, a2, a3, true);
     default: return -ENOSYS;
     }
@@ -3256,12 +4145,15 @@ int64_t LinuxAbi::syscall_ppc64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t 
     case 116: return sys_sysinfo(a0, true);                                                    // sysinfo
     case 122: return sys_uname(a0, platform_for(_arch));
     case 125: return sys_mprotect(a0, a1, static_cast<int>(a2));
+    case 144: return sys_msync(a0, a1, static_cast<int>(a2));
     case 145: return sys_readv_writev(false, static_cast<int>(a0), a1, static_cast<int>(a2));
     case 146: return sys_readv_writev(true, static_cast<int>(a0), a1, static_cast<int>(a2));
     case 162: return syscall_generic(101, a0, a1, 0, 0, 0, 0);                                 // nanosleep
     case 163: return sys_mremap(a0, a1, a2, a3, a4);
     case 167: return sys_poll(a0, a1, static_cast<int>(a2));                                   // poll
-    case 173: case 174: case 185: case 205: case 221: case 300: return 0;                      // signals, madvise, futex, robust_list
+    case 173: return sys_rt_sigaction(static_cast<int>(a0), a1, a2, a3);                       // rt_sigaction
+    case 174: return sys_rt_sigprocmask(static_cast<int>(a0), a1, a2, a3);                     // rt_sigprocmask
+    case 185: case 205: case 221: case 300: return 0;                                          // sigaltstack, madvise, futex, robust_list
     case 179: return syscall_generic(67, a0, a1, a2, a3, 0, 0);                                // pread64
     case 180: return syscall_generic(68, a0, a1, a2, a3, 0, 0);                                // pwrite64
     case 182: return syscall_generic(17, a0, a1, 0, 0, 0, 0);                                  // getcwd
@@ -3309,16 +4201,21 @@ int64_t LinuxAbi::syscall_ppc64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t 
     case 338: return sys_shutdown(static_cast<int>(a0), static_cast<int>(a1));
     case 339: return sys_setsockopt(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2), a3, static_cast<uint32_t>(a4));
     case 340: return sys_getsockopt(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2), a3, a4);
+    case 341: return sys_sendmsg(static_cast<int>(a0), a1, static_cast<int>(a2));
+    case 342: return sys_recvmsg(static_cast<int>(a0), a1, static_cast<int>(a2));
     case 344: return sys_accept4(static_cast<int>(a0), a1, a2, static_cast<int>(a3));
     case 236: return sys_epoll_create1(0);
     case 237: return sys_epoll_ctl(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2), a3);
     case 238: case 303: return sys_epoll_wait(static_cast<int>(a0), a1, static_cast<int>(a2), static_cast<int>(a3));
     case 280: return sys_select(static_cast<int>(a0), a1, a2, a3, a4, true, true);
     case 281: return sys_ppoll(a0, a1, a2, true);
+    case 306: return sys_timerfd_create(static_cast<int>(a0), static_cast<uint32_t>(a1));
     case 307: return sys_eventfd2(static_cast<uint32_t>(a0), 0);
+    case 311: return sys_timerfd_settime(static_cast<int>(a0), static_cast<int>(a1), a2, a3, true);
+    case 312: return sys_timerfd_gettime(static_cast<int>(a0), a1, true);
     case 314: return sys_eventfd2(static_cast<uint32_t>(a0), static_cast<uint32_t>(a1));
     case 315: return sys_epoll_create1(static_cast<uint32_t>(a0));
-    case 250: return sys_kill(static_cast<int>(a0), static_cast<int>(a2));
+    case 250: return sys_tgkill(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2));
     case 114: return -ECHILD;
     case 359: return sys_getrandom(a0, static_cast<size_t>(a1));
     case 383: return sys_statx(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2), a4);

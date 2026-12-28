@@ -43,6 +43,8 @@ public:
     // Its interrupt line, which is off with MSI-X
     bool irq() const { return __atomic_load_n(&_line, __ATOMIC_SEQ_CST) && !msix_enabled(); }
     uint8_t irq_line() const { return _irq_line; }
+    uint16_t vendor_id() const;
+    uint16_t device_id() const;
 
 protected:
     // For the constructor: adds a capability of n bytes and returns its address.
@@ -57,7 +59,8 @@ private:
     static constexpr uint32_t kConfigBytes = 256;
 
     // What the firmware of a PC would do
-    void assign(IrqSink& sink, uint16_t port, uint32_t memory, uint8_t irq);
+    void assign(IrqSink& sink, uint16_t port, uint32_t memory, uint8_t irq, bool msix);
+    void disable_msix();
     uint32_t config_read(uint32_t reg) const;
     void config_write(uint32_t reg, uint32_t v, uint32_t mask);
     void table_io(uint32_t at, bool in, uint32_t size, uint32_t& v);
@@ -98,6 +101,8 @@ public:
     // The bus does not own its devices. Each gets a slot, addresses and an interrupt; false if none are left.
     bool add(PciDevice& device);
     void connect(IrqSink& sink);
+    bool supports_msix() const { return _msix; }
+    void set_msix(bool on);
     size_t size() const { return _devices.size(); }
     PciDevice& operator[](size_t i) const { return *_devices[i]; }
 
@@ -120,6 +125,7 @@ private:
     uint32_t _address = 0, _memory;
     uint16_t _level_irqs = 0;
     uint8_t _first_irq;
+    bool _msix = true;
 };
 
 } // namespace vrtl

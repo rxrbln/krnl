@@ -19,6 +19,8 @@ public:
 
     void init(const Vm& vm, uint32_t cpus);
     void add_file(const char* name, const void* data, size_t size);
+    bool add_acpi_from_vm(const Vm& vm);
+    void add_smbios();
     bool io(uint16_t port, bool in, uint32_t size, uint32_t& v, Vm& vm);
 
 private:

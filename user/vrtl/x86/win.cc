@@ -652,30 +652,70 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
     const char* tr = ::getenv("VRTL_WIN_TRACE");
     _trace = (tr && tr[0] >= '1' && tr[0] <= '9') ? static_cast<uint8_t>(tr[0] - '0') : 0u;
     _exe_path = path;
+    if (!_exe_path.empty() && _exe_path[0] != '/') {
+        char cwd_buf[512]{};
+        if (::getcwd(cwd_buf, sizeof(cwd_buf))) {
+            std::string base(cwd_buf);
+            if (!base.empty() && base.back() != '/') base.push_back('/');
+            if (_exe_path.size() >= 2u && _exe_path[0] == '.' && _exe_path[1] == '/') _exe_path = base + _exe_path.substr(2u);
+            else _exe_path = base + _exe_path;
+        }
+    }
     const size_t slash = _exe_path.find_last_of('/');
     _exe_dir = slash == std::string::npos ? "." : (slash == 0 ? "/" : _exe_path.substr(0, slash));
     if (_exe_dir_fd >= 0) { ::close(_exe_dir_fd); _exe_dir_fd = -1; }
     _exe_dir_fd = ::open(_exe_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    // Initialize guest Windows CWD from mapped drive matching _exe_dir, else "C:\"
+
+    // Default drive C: to the current working directory (matching DOS) so launching an installer
+    // from a read-only --cdrom D: mount still has a writable C:\ install target.
+    auto matches_prefix = [](const std::string& p, const std::string& root) -> bool {
+        if (root.empty()) return false;
+        if (root == "/") return !p.empty() && p[0] == '/';
+        return p.size() >= root.size() && p.compare(0, root.size(), root) == 0 &&
+               (p.size() == root.size() || p[root.size()] == '/');
+    };
+    if (_drives['C' - 'A'].host_dir.empty()) {
+        bool on_other_drive = false;
+        for (int d = 0; d < 26; ++d) {
+            if (d != 'C' - 'A' && matches_prefix(_exe_dir, _drives[d].host_dir)) {
+                on_other_drive = true;
+                break;
+            }
+        }
+        char cwd_buf[512]{};
+        const std::string host_cwd = ::getcwd(cwd_buf, sizeof(cwd_buf)) ? std::string(cwd_buf) : std::string(".");
+        if (on_other_drive || matches_prefix(_exe_dir, host_cwd)) {
+            add_drive('C', host_cwd.c_str(), false);
+        } else {
+            add_drive('C', _exe_dir.c_str(), false);
+        }
+    }
+
+    // Initialize guest Windows CWD from longest matching mapped drive (preferring non-C: on tie)
     _cur_drive = 'C';
     _win_cwd = "C:\\";
     _cwd = !_drives['C' - 'A'].host_dir.empty() ? _drives['C' - 'A'].host_dir : _exe_dir;
+    int best_d = -1;
+    size_t best_len = 0;
     for (int d = 0; d < 26; ++d) {
         const std::string& hd = _drives[d].host_dir;
-        if (hd.empty()) continue;
-        if (_exe_dir.size() >= hd.size() && _exe_dir.compare(0, hd.size(), hd) == 0 &&
-            (_exe_dir.size() == hd.size() || _exe_dir[hd.size()] == '/')) {
-            _cur_drive = static_cast<char>('A' + d);
-            std::string rel = _exe_dir.substr(hd.size());
-            for (char& c : rel) if (c == '/') c = '\\';
-            if (rel.empty() || rel[0] != '\\') rel.insert(rel.begin(), '\\');
-            _win_cwd.clear();
-            _win_cwd.push_back(_cur_drive);
-            _win_cwd.push_back(':');
-            _win_cwd += rel;
-            _cwd = _exe_dir;
-            break;
+        if (!matches_prefix(_exe_dir, hd)) continue;
+        if (best_d < 0 || hd.size() > best_len || (hd.size() == best_len && d != 'C' - 'A')) {
+            best_d = d;
+            best_len = hd.size();
         }
+    }
+    if (best_d >= 0) {
+        const std::string& hd = _drives[best_d].host_dir;
+        _cur_drive = static_cast<char>('A' + best_d);
+        std::string rel = (hd == "/") ? _exe_dir : _exe_dir.substr(hd.size());
+        for (char& c : rel) if (c == '/') c = '\\';
+        if (rel.empty() || rel[0] != '\\') rel.insert(rel.begin(), '\\');
+        _win_cwd.clear();
+        _win_cwd.push_back(_cur_drive);
+        _win_cwd.push_back(':');
+        _win_cwd += rel;
+        _cwd = _exe_dir;
     }
 
     // Select execution mode: native hardware VT-x/SVM, native Ring-3 kVmCapUser32, or software VM

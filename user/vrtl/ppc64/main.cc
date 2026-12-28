@@ -6,6 +6,7 @@
 #include "devices.h"
 #include "linux_abi.h"
 #include "options.h"
+#include "virtio_console.h"
 #include "vm.h"
 
 #include "abi/endian.h"
@@ -39,6 +40,7 @@ int usage(FILE* to) {
           "  -p, --publish [ADDRESS:]PORT:GUEST-PORT[/udp]\n"
           "      --vsock on|[ADDRESS:]PORT:GUEST-PORT\n"
           "      --sound auto|none           auto has a sound card if the host has one\n"
+          "      --console serial|virtio     console device (default serial)\n"
           "  -h, --help\n",
           to);
     return to == stdout ? 0 : 2;
@@ -50,7 +52,7 @@ constexpr option kOptions[] = {
     {"disk", required_argument, nullptr, 'd'},   {"share", required_argument, nullptr, 0},    {"9p", required_argument, nullptr, 0},
     {"net", required_argument, nullptr, 0},      {"mac", required_argument, nullptr, 0},      {"dns", required_argument, nullptr, 0},
     {"publish", required_argument, nullptr, 'p'}, {"vsock", required_argument, nullptr, 0},   {"sound", required_argument, nullptr, 0},
-    {"sysroot", required_argument, nullptr, 'L'},
+    {"console", required_argument, nullptr, 0},   {"sysroot", required_argument, nullptr, 'L'},
     {nullptr, 0, nullptr, 0},
 };
 
@@ -176,7 +178,13 @@ extern "C" int main(int argc, char** argv) {
         !vm.create(static_cast<uint64_t>(mib) << 20, false, ppc64::Machine::kRam)) return 1;
     Devices devices(ppc64::Machine::kPciMmio, ppc64::Machine::kPciIrqBase);
     if (!spec.add(vm, devices, static_cast<uint32_t>(cpus))) return 1;
+    VirtioConsole* vcon = nullptr;
+    if (spec.virtio_console) {
+        vcon = new VirtioConsole(vm, console);
+        if (!devices.add(vcon)) return 1;
+    }
     ppc64::Machine machine(vm, console, devices.pci, static_cast<uint32_t>(cpus));
+    if (vcon) machine.set_virtio_console(vcon);
     if (!machine.load(image, ramdisk, append)) return 1;
     console.open();
     const Stop stop = machine.run();

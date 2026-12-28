@@ -5,6 +5,7 @@
 #include "devices.h"
 #include "machine.h"
 #include "options.h"
+#include "virtio_console.h"
 #include "../linux_abi.h"
 
 #include "libc/signal.h"
@@ -31,9 +32,11 @@ int usage(FILE* to) {
           "      --9p NAME=DIRECTORY[,ro]       by 9P\n"
           "      --net none|user|bridge=INTERFACE\n"
           "      --mac ADDRESS\n"
+          "      --dns ADDRESS\n"
           "  -p, --publish [ADDRESS:]PORT:GUEST-PORT[/udp]\n"
           "      --vsock on|[ADDRESS:]PORT:GUEST-PORT\n"
           "      --sound auto|none           auto has a sound card if the host has one\n"
+          "      --console serial|virtio     console device (default serial)\n"
           "  -h, --help\n",
           to);
     return to == stdout ? 0 : 2;
@@ -120,8 +123,13 @@ extern "C" int main(int argc, char** argv) {
     if (!image.read(kernel) || (initrd && !ramdisk.read(initrd)) || !vm.create(static_cast<uint64_t>(mib) << 20, false, Machine::kRam)) return 1;
     Devices devices(Machine::kPciMemory, Machine::kPciIrq);
     if (!spec.add(vm, devices, static_cast<uint32_t>(harts))) return 1;
-    if (spec.virtio_console && !devices.add_console(vm, console)) return 1;
+    VirtioConsole* vcon = nullptr;
+    if (spec.virtio_console) {
+        vcon = new VirtioConsole(vm, console);
+        if (!devices.add(vcon)) return 1;
+    }
     Machine machine(vm, console, devices.pci, static_cast<uint32_t>(harts));
+    if (vcon) machine.set_virtio_console(vcon);
     if (!machine.load(image, ramdisk, append)) return 1;
     console.open();
     const Stop stop = machine.run();

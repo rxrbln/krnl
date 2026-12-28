@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "board.h"
+#include "virtio_console.h"
 
+#include "abi/pci.h"
 #include "libc/poll.h"
 #include "libc/stdio.h"
 
@@ -114,6 +116,14 @@ void Board::pci_node(FdtWriter& t, uint64_t ecam, uint64_t ports, const std::vec
 
 Stop Board::run() {
     if (!_waker.open()) return Stop::kError;
+    if (!_virtio_console) {
+        for (size_t i = 0; i < _pci.size(); ++i) {
+            if (_pci[i].vendor_id() == hw::kVirtioPciVendor && _pci[i].device_id() == abi::kPciDevVirtioConsModern) {
+                _virtio_console = static_cast<VirtioConsole*>(&_pci[i]);
+                break;
+            }
+        }
+    }
     for (size_t i = 0; i < _pci.size(); ++i) _pci[i].start();
     if (!start_cpus()) {
         fprintf(stderr, "vrtl: no thread for a CPU\r\n");
@@ -123,7 +133,7 @@ Stop Board::run() {
         bool typing = false;
         {
             Guard guard(_mutex);
-            typing = _uart.room() != 0 && !_console.at_end();
+            typing = !_console.at_end() && (_virtio_console != nullptr || _uart.room() != 0);
             _full = !typing;
         }
         pollfd fds[] = {{_waker.fd(), POLLIN, 0}, {0, POLLIN, 0}};
@@ -131,9 +141,11 @@ Stop Board::run() {
         _waker.clear((fds[0].revents & POLLIN) != 0);
         const int c = typing && fds[1].revents ? _console.read(0) : -1;
         if (_console.quit()) stop(Stop::kQuit);
+        const uint8_t ch = static_cast<uint8_t>(c);
+        const bool delivered = c >= 0 && _virtio_console && _virtio_console->push_input(&ch, 1);
         Guard guard(_mutex);
-        if (c >= 0) {
-            _uart.receive(static_cast<uint8_t>(c));
+        if (c >= 0 && !delivered && _uart.room() != 0) {
+            _uart.receive(ch);
             update_lines();
         }
         _uart.flush();

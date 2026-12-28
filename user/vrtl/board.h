@@ -16,18 +16,24 @@
 
 namespace vrtl {
 
+class VirtioConsole;
+
 class Board : public IrqSink {
 public:
     Stop run();          // until it stops: starts the devices and the CPUs, and is the thread of the console
     void stop(Stop why); // from any thread; the first reason counts
     bool stopped() const { return __atomic_load_n(&_stop, __ATOMIC_RELAXED) != Stop::kNone; }
     void console_write(const uint8_t* p, size_t n);
+    void set_virtio_console(VirtioConsole* vc) { _virtio_console = vc; }
 
     void message(uint64_t, uint32_t) override {} // there is no controller for message-signaled interrupts
     void lines_changed() override;
 
 protected:
-    Board(Vm& vm, Console& console, PciBus& pci) : _vm(vm), _console(console), _pci(pci) { _pci.connect(*this); }
+    Board(Vm& vm, Console& console, PciBus& pci, bool msix = false) : _vm(vm), _console(console), _pci(pci) {
+        _pci.set_msix(msix);
+        _pci.connect(*this);
+    }
     ~Board() = default;
 
     virtual bool start_cpus() = 0;
@@ -66,6 +72,7 @@ private:
     static constexpr uint32_t kFdtSlotShift = 11, kFdtPinA = 1;
     void pci_node(FdtWriter& t, uint64_t ecam, uint64_t ports, const std::vector<uint32_t>& map) const;
 
+    VirtioConsole* _virtio_console = nullptr;
     Waker _waker; // of the thread of the console
     bool _full = false; // input waits for room in the UART
     Stop _stop = Stop::kNone;

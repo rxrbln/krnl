@@ -108,6 +108,12 @@ private:
     int64_t stat_at(int32_t dfd, uint64_t path_va, uint32_t flags, void* st_out) const;
     int64_t eventfd_read(size_t idx, int hfd, uint64_t& val_out);
     int64_t eventfd_write(size_t idx, uint64_t val);
+    void timerfd_sync(size_t idx, int hfd);
+    int64_t timerfd_read(size_t idx, int hfd, uint64_t& val_out);
+    int64_t poll_with_timers(void* pfds_ptr, const int* gfds, size_t n, int timeout, bool has_immediate);
+    int64_t flush_shared_maps(uint64_t start, uint64_t end, bool do_fsync);
+    void unmap_shared_overlap(uint64_t start, uint64_t end);
+    void clear_shared_maps(bool flush);
     void claim_free_map_overlap(uint64_t start, uint64_t end);
     int64_t sys_close(int gfd);
     int64_t sys_dup(int gfd, int min_fd = 0, bool cloexec = false);
@@ -123,6 +129,8 @@ private:
     int64_t sys_accept4(int gfd, uint64_t addr_va, uint64_t len_va, int flags);
     int64_t sys_sendto(int gfd, uint64_t buf_va, size_t len, int flags, uint64_t addr_va, uint32_t addrlen);
     int64_t sys_recvfrom(int gfd, uint64_t buf_va, size_t len, int flags, uint64_t addr_va, uint64_t len_va);
+    int64_t sys_sendmsg(int gfd, uint64_t msg_va, int flags);
+    int64_t sys_recvmsg(int gfd, uint64_t msg_va, int flags);
     int64_t sys_shutdown(int gfd, int how);
     int64_t sys_sockname(bool peer, int gfd, uint64_t addr_va, uint64_t len_va);
     int64_t sys_setsockopt(int gfd, int level, int optname, uint64_t val_va, uint32_t optlen);
@@ -131,13 +139,20 @@ private:
     int64_t sys_epoll_ctl(int epfd, int op, int fd, uint64_t ev_va);
     int64_t sys_epoll_wait(int epfd, uint64_t evs_va, int maxevents, int timeout);
     int64_t sys_eventfd2(uint32_t initval, uint32_t flags);
+    int64_t sys_timerfd_create(int clockid, uint32_t flags);
+    int64_t sys_timerfd_settime(int gfd, int flags, uint64_t new_va, uint64_t old_va, bool time64);
+    int64_t sys_timerfd_gettime(int gfd, uint64_t cur_va, bool time64);
+    int64_t sys_rt_sigaction(int sig, uint64_t act_va, uint64_t oldact_va, uint64_t sigsetsize);
+    int64_t sys_rt_sigprocmask(int how, uint64_t set_va, uint64_t oldset_va, uint64_t sigsetsize);
     int64_t sys_kill(int pid, int sig);
+    int64_t sys_tgkill(int tgid, int tid, int sig);
     void note_exec_map(uint64_t start, uint64_t end);
     bool unmap_exec_overlap(uint64_t start, uint64_t end);
 
     int64_t sys_brk(uint64_t addr);
     int64_t sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, uint64_t off);
     int64_t sys_munmap(uint64_t addr, uint64_t len);
+    int64_t sys_msync(uint64_t addr, uint64_t len, int flags);
     int64_t sys_mprotect(uint64_t addr, uint64_t len, int prot);
     int64_t sys_mremap(uint64_t old_addr, uint64_t old_len, uint64_t new_len, uint64_t flags, uint64_t new_addr);
     int64_t sys_ioctl(int fd, uint32_t cmd, uint64_t arg);
@@ -183,6 +198,31 @@ private:
         bool nonblock = false;
         uint32_t refs = 0;
     };
+    struct TimerFdInst {
+        bool used = false;
+        int write_hfd = -1;
+        int clockid = 1;
+        uint64_t deadline_ns = 0;
+        uint64_t interval_ns = 0;
+        uint64_t expirations = 0;
+        bool nonblock = false;
+        bool signaled = false;
+        uint32_t refs = 0;
+    };
+    struct SharedMap {
+        uint64_t start = 0;
+        uint64_t end = 0;
+        uint64_t map_end = 0;
+        uint64_t file_off = 0;
+        int hfd = -1;
+        bool writable = false;
+    };
+    struct SigAction {
+        uint64_t handler = 0;
+        uint64_t flags = 0;
+        uint64_t restorer = 0;
+        uint64_t mask = 0;
+    };
     struct DirState {
         std::string host_path{};
         std::string guest_path{};
@@ -196,10 +236,15 @@ private:
     std::vector<EpollInst> _epolls{};
     std::vector<EventFdInst> _eventfds{};
     std::unordered_map<int, size_t> _eventfd_map{};
+    std::vector<TimerFdInst> _timerfds{};
+    std::unordered_map<int, size_t> _timerfd_map{};
     std::unordered_map<int, DirState> _dirs{};
+    std::vector<SharedMap> _shared_maps{};
     std::vector<std::pair<uint64_t, uint64_t>> _free_maps{};
     std::vector<std::pair<uint64_t, uint64_t>> _exec_maps{};
     std::vector<std::pair<uint64_t, uint64_t>> _dirty_exec{};
+    SigAction _sigactions[64]{};
+    uint64_t _sigmask = 0;
     int _exit_code = 0;
 };
 

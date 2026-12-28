@@ -40,9 +40,32 @@ uint32_t PciDevice::add_capability(const void* bytes, uint32_t n) {
     return at;
 }
 
-void PciDevice::assign(IrqSink& sink, uint16_t port, uint32_t memory, uint8_t irq) {
+uint16_t PciDevice::vendor_id() const { return static_cast<uint16_t>(get32(abi::kPciRegVendorId)); }
+
+uint16_t PciDevice::device_id() const { return static_cast<uint16_t>(get32(abi::kPciRegVendorId) >> 16); }
+
+void PciDevice::disable_msix() {
+    if (!_msix_at) return;
+    uint32_t prev = abi::kPciRegCapPtr;
+    for (uint8_t cur = _config[prev]; cur && cur + 1u < kConfigBytes; prev = cur + 1u, cur = _config[prev]) {
+        if (cur == _msix_at) {
+            _config[prev] = _config[cur + 1u];
+            if (_last_capability == _msix_at) _last_capability = prev == abi::kPciRegCapPtr ? 0u : prev - 1u;
+            break;
+        }
+    }
+    if (_config[abi::kPciRegCapPtr] == 0) set32(abi::kPciRegCommand, get32(abi::kPciRegCommand) & ~(kStatusCaps << 16));
+    memset(_config + _msix_at, 0, kMsixCapBytes);
+    _msix_at = 0;
+    __atomic_store_n(&_msix_control, uint16_t{0}, __ATOMIC_SEQ_CST);
+    _table.clear();
+    _pending.clear();
+}
+
+void PciDevice::assign(IrqSink& sink, uint16_t port, uint32_t memory, uint8_t irq, bool msix) {
     _sink = &sink;
     _irq_line = irq;
+    if (!msix) disable_msix();
     config_write(abi::kPciRegBar0, port, ~0u);
     config_write(abi::kPciRegBar1, memory, ~0u);
     config_write(abi::kPciRegIrq, irq, 0xFFu);
@@ -59,7 +82,7 @@ void PciDevice::config_write(uint32_t reg, uint32_t v, uint32_t mask) {
     else if (reg == abi::kPciRegBar1) set32(reg, (v & ~(_memory - 1u)) | kBarMem64);
     else if (reg == abi::kPciRegBar1 + 4u) set32(reg, v); // upper 32 bits of 64-bit BAR1
     else if (reg == abi::kPciRegIrq) set32(reg, (old & ~0xFFu) | (v & 0xFFu));
-    else if (reg == _msix_at) {
+    else if (_msix_at && reg == _msix_at) {
         constexpr uint32_t kWritable = kMsixEnable | kMsixMaskAll;
         set32(reg, (old & ~(kWritable << 16)) | (v & kWritable << 16));
         __atomic_store_n(&_msix_control, static_cast<uint16_t>(v >> 16), __ATOMIC_SEQ_CST);
@@ -78,7 +101,7 @@ void PciDevice::set_line(bool on) {
 }
 
 void PciDevice::message(uint32_t vector) {
-    if (vector >= _table.size()) return;
+    if (!_sink || vector >= _table.size()) return;
     // Lock-free seqlock fast path for unmasked MSI-X delivery (avoids _table_mutex on every VirtIO/NVMe IRQ).
     for (uint32_t tries = 0; tries < 4u; ++tries) {
         const uint32_t seq0 = __atomic_load_n(&_table_seq, __ATOMIC_ACQUIRE);
@@ -144,10 +167,16 @@ uint8_t PciBus::irq_of(uint32_t slot) { return kIrqs[(slot - 1u) % sizeof(kIrqs)
 
 bool PciBus::add(PciDevice& device) { return _devices.size() < kLastSlot && _devices.push(&device); }
 
+void PciBus::set_msix(bool on) {
+    _msix = on;
+    if (!on)
+        for (PciDevice* d : _devices) d->disable_msix();
+}
+
 void PciBus::connect(IrqSink& sink) {
     for (uint32_t n = 0; n < _devices.size(); ++n) {
         const uint8_t irq = irq_for(n + 1u);
-        _devices[n]->assign(sink, static_cast<uint16_t>(kFirstPort + n * kPortsPerDevice), _memory + n * kMemoryPerDevice, irq);
+        _devices[n]->assign(sink, static_cast<uint16_t>(kFirstPort + n * kPortsPerDevice), _memory + n * kMemoryPerDevice, irq, _msix);
         if (!_first_irq) _level_irqs |= static_cast<uint16_t>(1u << irq);
     }
 }

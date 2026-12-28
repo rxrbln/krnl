@@ -81,6 +81,15 @@ void Win::add_drive(char letter, const char* host_path, bool is_cdrom) {
     if (letter >= 'a' && letter <= 'z') letter = static_cast<char>(letter - 'a' + 'A');
     if (letter < 'A' || letter > 'Z') return;
     std::string dir(host_path);
+    if (dir[0] != '/') {
+        char cwd_buf[512]{};
+        if (::getcwd(cwd_buf, sizeof(cwd_buf))) {
+            std::string base(cwd_buf);
+            if (dir == ".") dir = base;
+            else if (dir.size() >= 2u && dir[0] == '.' && dir[1] == '/') dir = join_host_path(base, dir.substr(2u));
+            else dir = join_host_path(base, dir);
+        }
+    }
     while (dir.size() > 1u && dir.back() == '/') dir.pop_back();
     DriveMap& dm = _drives[letter - 'A'];
     if (dm.dir_fd >= 0) {

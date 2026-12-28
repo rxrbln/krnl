@@ -683,22 +683,33 @@ uint32_t Win::k32_get_module_handle_a(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::k32_get_module_filename_a(Machine&, abi::x86::VmRegs& regs) {
     Module* m = find_module_by_handle(arg(regs, 0));
     if (!m) return write_cstr(arg(regs, 1), arg(regs, 2), "C:\\app.exe");
-    // Reverse-map host_path against mapped Windows drives (e.g. /cd/install.exe -> D:\install.exe)
+    // Reverse-map host_path against mapped Windows drives (longest prefix, preferring non-C: on tie)
     if (!m->host_path.empty()) {
+        int best_d = -1;
+        size_t best_len = 0;
         for (int d = 0; d < 26; ++d) {
             const std::string& hd = _drives[d].host_dir;
             if (hd.empty()) continue;
-            if (m->host_path.size() >= hd.size() && m->host_path.compare(0, hd.size(), hd) == 0 &&
-                (m->host_path.size() == hd.size() || m->host_path[hd.size()] == '/')) {
-                std::string rel = m->host_path.substr(hd.size());
-                for (char& c : rel) if (c == '/') c = '\\';
-                if (rel.empty() || rel[0] != '\\') rel.insert(rel.begin(), '\\');
-                std::string wp;
-                wp.push_back(static_cast<char>('A' + d));
-                wp.push_back(':');
-                wp += rel;
-                return write_cstr(arg(regs, 1), arg(regs, 2), wp);
+            const bool match = (hd == "/")
+                ? (m->host_path[0] == '/')
+                : (m->host_path.size() >= hd.size() && m->host_path.compare(0, hd.size(), hd) == 0 &&
+                   (m->host_path.size() == hd.size() || m->host_path[hd.size()] == '/'));
+            if (!match) continue;
+            if (best_d < 0 || hd.size() > best_len || (hd.size() == best_len && d != 'C' - 'A')) {
+                best_d = d;
+                best_len = hd.size();
             }
+        }
+        if (best_d >= 0) {
+            const std::string& hd = _drives[best_d].host_dir;
+            std::string rel = (hd == "/") ? m->host_path : m->host_path.substr(hd.size());
+            for (char& c : rel) if (c == '/') c = '\\';
+            if (rel.empty() || rel[0] != '\\') rel.insert(rel.begin(), '\\');
+            std::string wp;
+            wp.push_back(static_cast<char>('A' + best_d));
+            wp.push_back(':');
+            wp += rel;
+            return write_cstr(arg(regs, 1), arg(regs, 2), wp);
         }
     }
     return write_cstr(arg(regs, 1), arg(regs, 2), "C:\\" + m->name);
