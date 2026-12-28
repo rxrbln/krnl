@@ -145,9 +145,9 @@ struct AmdIommu {
         dte[0] = q0;
     }
 
-    // Passthrough DTE: V=1 (bit 0), TV=0 (bit 1), Mode=0 (bits 11:9), IR=1 (bit 61), IW=1 (bit 62).
+    // Mode 0 passes DMA addresses through. TV must be set for IR and IW to grant access.
     void set_dte_passthrough(uint16_t bdf) {
-        const uint64_t q0 = (1ULL << 0) | (1ULL << 61) | (1ULL << 62);
+        const uint64_t q0 = (1ULL << 0) | (1ULL << 1) | (1ULL << 61) | (1ULL << 62);
         write_dte(bdf, q0, 0, 0, 0);
     }
 

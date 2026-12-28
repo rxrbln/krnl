@@ -730,6 +730,12 @@ g++ -std=c++20 -g -O1 -Wall -Wextra -fsanitize=address,undefined \
 build/test-pmu-report
 rm -f build/test-pmu-report
 
+echo "=== AMD-Vi passthrough permissions (host) ==="
+g++ -std=c++20 -O2 -Wall -Wextra -fsanitize=undefined -fno-sanitize-recover=undefined -Iinclude \
+    -o build/test-amd-dte scripts/test-amd-dte.cc
+build/test-amd-dte
+rm -f build/test-amd-dte
+
 echo "=== Kernel-only AMD K7 SYSCFG and IORR allow-list (host) ==="
 g++ -std=c++20 -g -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -Iinclude -I. \
     -o build/test-k7-regs scripts/test-k7-regs.cc
