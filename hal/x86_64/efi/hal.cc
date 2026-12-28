@@ -16,6 +16,7 @@
 #include "../../common/acpi.h"
 #include "../../common/x86_pci.h"
 #include "../../common/x86_vga.h"
+#include "../../common/fb_text.h"
 #include "../../common/x86_rtc.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/x86_iomap.h"
@@ -3521,107 +3522,7 @@ uint32_t pci_route_irq(uint8_t bus, uint8_t slot, uint8_t /*func*/, uint8_t pin,
     return hal::x86::pci_route_irq_acpi(g_acpi, pci_read32, irq_of_line, bus, slot, pin, legacy_irq);
 }
 
-uint32_t g_early_fb_x = 0;
-utf8::Decoder g_early_fb_text;
-uint32_t g_early_fb_y = 0;
-bool g_early_fb_cleared = false;
-
-extern "C" const uint8_t g_mod_font8x8_start[];
-extern "C" const uint8_t g_mod_font8x8_end[];
-
-void early_fb_clear_cells(volatile uint8_t* fb, uint32_t y, uint32_t first_x, uint32_t end_x) {
-    const uint32_t bg = 0x00101820u;
-    for (uint32_t r = 0; r < 8 && y + r < g_gop_fb_h; ++r) {
-        auto* row = reinterpret_cast<volatile uint32_t*>(fb + static_cast<size_t>(y + r) * g_gop_fb_pitch);
-        for (uint32_t x = first_x; x < end_x; ++x) row[x] = bg;
-    }
-}
-
-void early_fb_clear_row(volatile uint8_t* fb, uint32_t y) {
-    early_fb_clear_cells(fb, y, 0, g_gop_fb_w);
-}
-
-void early_fb_clear_screen(volatile uint8_t* fb) {
-    for (uint32_t y = 0; y < g_gop_fb_h; y += 8) early_fb_clear_row(fb, y);
-}
-
-bool early_fb_escape(volatile uint8_t* fb, char c) {
-    enum class State : uint8_t { kText, kEscape, kCsi };
-    static State state = State::kText;
-    static uint32_t params[2]{};
-    static unsigned param = 0;
-    static bool ignore = false;
-    if (c == '\x1b') {
-        state = State::kEscape;
-        return true;
-    }
-    if (state == State::kText) return false;
-    if (state == State::kEscape) {
-        state = c == '[' ? State::kCsi : State::kText;
-        params[0] = params[1] = 0;
-        param = 0;
-        ignore = false;
-        return true;
-    }
-    if (c >= '0' && c <= '9') {
-        if (!ignore && params[param] < 10000u)
-            params[param] = params[param] * 10u + static_cast<uint32_t>(c - '0');
-        return true;
-    }
-    if (c == ';' && param == 0) {
-        param = 1;
-        return true;
-    }
-    if (c >= ' ' && c < '@') {
-        ignore = true;
-        return true;
-    }
-    state = State::kText;
-    if (ignore) return true;
-
-    if (g_gop_fb_w < 8u || g_gop_fb_h < 8u) return true;
-    const uint32_t last_x = (g_gop_fb_w / 8u - 1u) * 8u;
-    const uint32_t last_y = (g_gop_fb_h / 8u - 1u) * 8u;
-    const uint32_t step = (params[0] ? params[0] : 1u) * 8u;
-    auto min = [](uint32_t a, uint32_t b) { return a < b ? a : b; };
-    switch (c) {
-        case 'K':
-            if (params[0] == 0) early_fb_clear_cells(fb, g_early_fb_y, g_early_fb_x, g_gop_fb_w);
-            if (params[0] == 1) early_fb_clear_cells(fb, g_early_fb_y, 0, min(g_early_fb_x + 8u, g_gop_fb_w));
-            if (params[0] == 2) early_fb_clear_row(fb, g_early_fb_y);
-            break;
-        case 'A': g_early_fb_y -= min(g_early_fb_y, step); break;
-        case 'B': g_early_fb_y = min(g_early_fb_y + step, last_y); break;
-        case 'C': g_early_fb_x = min(g_early_fb_x + step, last_x); break;
-        case 'D': g_early_fb_x -= min(g_early_fb_x, step); break;
-        case 'H':
-        case 'f':
-            g_early_fb_y = min(params[0] ? (params[0] - 1u) * 8u : 0u, last_y);
-            g_early_fb_x = min(params[1] ? (params[1] - 1u) * 8u : 0u, last_x);
-            break;
-        case 'J':
-            if (params[0] == 2) early_fb_clear_screen(fb);
-            break;
-    }
-    return true;
-}
-
-void early_fb_cell(volatile uint8_t* fb, uint8_t code) {
-    const uint32_t fg = 0x00E0F0FFu, bg = 0x00101820u;
-    const uint8_t* const glyph = g_mod_font8x8_start + 4u + code * 8u; // PSF1 with 256 glyphs
-    for (uint32_t r = 0; r < 8; ++r) {
-        auto* row = reinterpret_cast<volatile uint32_t*>(fb + static_cast<size_t>(g_early_fb_y + r) * g_gop_fb_pitch +
-                                                         static_cast<size_t>(g_early_fb_x) * 4u);
-        for (uint32_t col = 0; col < 8; ++col) row[col] = (glyph[r] & (1u << (7u - col))) ? fg : bg;
-    }
-    g_early_fb_x += 8;
-    if (g_early_fb_x + 8 > g_gop_fb_w) {
-        g_early_fb_x = 0;
-        g_early_fb_y += 8;
-        if (g_early_fb_y + 8 > g_gop_fb_h) g_early_fb_y = 0;
-        early_fb_clear_row(fb, g_early_fb_y);
-    }
-}
+hal::FramebufferText<8> g_early_fb;
 
 void early_fb_putc(char c) {
     if (g_screen_released) return;
@@ -3635,22 +3536,17 @@ void early_fb_putc(char c) {
     if (va == 0 || g_gop_fb_w < 8 || g_gop_fb_h < 8 || g_gop_fb_pitch < g_gop_fb_w * 4u) {
         return;
     }
-    auto* fb = reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(va));
-    if (!g_early_fb_cleared) {
-        g_early_fb_cleared = true;
-        early_fb_clear_screen(fb);
+    if (!g_early_fb.pixels) {
+        g_early_fb.width = g_gop_fb_w;
+        g_early_fb.height = g_gop_fb_h;
+        g_early_fb.stride = g_gop_fb_pitch / 4u;
+        g_early_fb.fg = 0x00E0F0FFu;
+        g_early_fb.bg = 0x00101820u;
+        g_early_fb.attach(va);
     }
-    if (early_fb_escape(fb, c)) return;
-    if (c == '\r') { g_early_fb_x = 0; return; }
-    if (c == '\b') { if (g_early_fb_x >= 8) g_early_fb_x -= 8; return; }
-    if (c == '\n') {
-        g_early_fb_x = 0;
-        g_early_fb_y += 8;
-        if (g_early_fb_y + 8 > g_gop_fb_h) g_early_fb_y = 0;
-        early_fb_clear_row(fb, g_early_fb_y);
-        return;
-    }
-    if (static_cast<uint8_t>(c) >= ' ') hal::text_cells(g_early_fb_text, c, [&](uint8_t code) { early_fb_cell(fb, code); });
+    // The mapping changes when the kernel installs its page tables.
+    g_early_fb.pixels = reinterpret_cast<volatile uint32_t*>(va);
+    g_early_fb.feed(c);
 }
 
 } // namespace

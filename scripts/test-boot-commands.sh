@@ -3,7 +3,7 @@
 set -e
 PATH=/boot
 export PATH
-for cmd in ps top uptime dmesg free mounts svc lsdrv ticks id whoami reboot poweroff halt shutdown; do
+for cmd in ps top uptime dmesg clear free mounts svc lsdrv ticks id whoami reboot poweroff halt shutdown; do
     command -v "$cmd" || exit 1
 done
 ps | grep init
