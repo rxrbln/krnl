@@ -43,6 +43,8 @@ is optional. The driver ignores unavailable pins and out-of-range values.
 
 ## Testing a microphone
 
+For a level-only full-duplex check, see [Testing playback and recording together](audio-bringup.md#check-playback-and-recording-together).
+
 Use the input number for the connected jack. Omit the filename to measure
 the peak without saving samples. With the ALC892, use `-w 2` to let the mic
 bias settle for two seconds before recording or measuring the level.

@@ -390,6 +390,10 @@ the DG1 as a display, so nothing is on the screen before `gpu-srv` runs, and onl
 The firmware leaves the 4 GiB BAR unassigned; the kernel places it and logs every register it changes
 (`DESIGN.md`). An `INTERACTIVE=1` build starts neither `gpu-srv` nor `nfs-srv`: use `svc start`.
 
+### Sound cards
+
+See [Audio bring-up and troubleshooting](audio-bringup.md) for playback, capture, jack switching and QEMU checks.
+
 ### HP EliteBook 1040 G4 touchpad
 
 Check `cat /dev/drivers` for `i2c-srv` on 00:15.0 and 00:15.1
