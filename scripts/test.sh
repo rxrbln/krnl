@@ -741,6 +741,12 @@ g++ -std=c++20 -g -O2 -Wall -Wextra -fsanitize=undefined -fno-sanitize-recover=u
 build/test-clock
 rm -f build/test-clock
 
+echo "=== AMD-Vi IVHD discovery (host) ==="
+g++ -std=c++20 -O2 -Wall -Wextra -fsanitize=undefined -fno-sanitize-recover=undefined -Iinclude \
+    -o build/test-amd-ivhd scripts/test-amd-ivhd.cc
+build/test-amd-ivhd
+rm -f build/test-amd-ivhd
+
 echo "=== ACPI interpreter, events, idle states and speed control (host) ==="
 if ! command -v iasl > /dev/null; then
     echo "SKIP: iasl not installed"
