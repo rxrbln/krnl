@@ -5,6 +5,8 @@ Copyright (C) 2026 René Rebe <rene@exactco.de>
 How to build krnl, run it in QEMU, and put a build on the lab test machine with its serial
 console and remote reset.
 
+See also [Diagnosing slow Ethernet, graphics and CPU scaling](device-performance.md).
+
 ## 1. Building
 
 - **Toolchain:** `clang++`, `clang` (assembler) and `ld.lld` for every target; the `rivr`

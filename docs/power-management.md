@@ -75,6 +75,8 @@ the default. Keep a recovery boot available in case the chipset loses IRQ0 in C2
 
 ## CPU speed
 
+See also [Diagnosing CPU scaling under load](device-performance.md#cpu-scaling).
+
 `cpu-power-drv` takes the first method that works on the machine:
 
 | | Control | Who chooses the speed |

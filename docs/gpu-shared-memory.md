@@ -175,6 +175,8 @@ of the client. The order of the first and the last does not matter.
 
 ## Measured
 
+See also [Checking GPU core, memory and fabric clocks](device-performance.md#gpu-clocks-and-rendering).
+
 Microseconds for one transfer, until the GPU is done. The program checks the data of every transfer. Median over at least 500 ms per line,
 from `xferbench -t 500`.
 
