@@ -786,7 +786,7 @@ int32_t mount_volume(const Request& req, abi::IoRing& ring, usr::Vec<MountedVolu
     if (!opts_buf.push('\0')) { detach_loop_num(ring, loop_num); return abi::kErrNoMem; }
     args.set(dev, usr::cstr_len(dev), mnt_arg, opts_buf.data());
     static constexpr const char* kServices[] = {
-        "ext2-srv", "fat-srv", "btrfs-srv", "udf-srv", "squashfs-srv", "iso9660-srv", "hfs-srv", "cdda-srv",
+        "ext2-srv", "fat-srv", "btrfs-srv", "reiserfs-srv", "udf-srv", "squashfs-srv", "iso9660-srv", "hfs-srv", "cdda-srv",
     };
     if (!volumes.reserve(volumes.size() + 1)) {
         detach_loop_num(ring, loop_num);
@@ -834,7 +834,7 @@ int32_t unmount_volume(const Request& req, abi::IoRing& ring, usr::Vec<MountedVo
     while (i < volumes.size() && !str_eq(volumes[i].at, at)) ++i;
     if (i == volumes.size()) return abi::kErrNoEnt;
     const MountedVolume v = volumes[i];
-    if (str_eq(v.service, "ext2-srv") || str_eq(v.service, "fat-srv") || str_eq(v.service, "btrfs-srv")) {
+    if (str_eq(v.service, "ext2-srv") || str_eq(v.service, "fat-srv") || str_eq(v.service, "btrfs-srv") || str_eq(v.service, "reiserfs-srv")) {
         char ctl[sizeof(v.at) + 8]{};
         (void)usr::append_str(ctl, usr::append_str(ctl, 0, at), "/.ctl");
         const int32_t fd = usr::p9_open(ring, ctl, abi::kOpenWrite);

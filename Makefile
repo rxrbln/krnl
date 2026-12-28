@@ -697,6 +697,7 @@ USER_ELFS := \
 	$(USER_DIR)/udf-srv.elf \
 	$(USER_DIR)/squashfs-srv.elf \
 	$(USER_DIR)/btrfs-srv.elf \
+	$(USER_DIR)/reiserfs-srv.elf \
 	$(USER_DIR)/smb-srv.elf \
 	$(USER_DIR)/cdda-srv.elf \
 	$(USER_DIR)/p9-srv.elf \
@@ -816,7 +817,7 @@ TEST_IMAGE ?= 1
 else
 TEST_IMAGE ?= 0
 endif
-EXT2_CXX_TOOLS := zstd h264enc $(SYSINFO_TOOLS) login su passwd chown chgrp arecord df top dmesg $(if $(RIVR_TARGET),,env losetup mount umount) fetch httpd fw ifconfig wg luks tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2 mkfs.fat mkfs.exfat mkfs.btrfs fsck.fat fsck.exfat fsck.btrfs btrfs swapon swapoff mt nand kpkg
+EXT2_CXX_TOOLS := zstd h264enc $(SYSINFO_TOOLS) login su passwd chown chgrp arecord df top dmesg $(if $(RIVR_TARGET),,env losetup mount umount) fetch httpd fw ifconfig wg luks tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2 mkfs.fat mkfs.exfat mkfs.btrfs mkfs.reiserfs fsck.fat fsck.exfat fsck.btrfs fsck.reiserfs btrfs swapon swapoff mt nand kpkg
 
 ifeq ($(TEST_IMAGE),1)
 TESTS_RIVR_TOOLS := $(ALL_TESTS_RIVR_TOOLS) krnl_io
@@ -2714,13 +2715,15 @@ $(USER_DIR)/ext2_cpupower.elf: user/ext2bin/cpupower.cc $(ACPI_HDRS) $(USER_DIR)
 	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $(USER_DIR)/ext2_cpupower.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_cpupower.o $(USER_DIR)/power_cpu_perf.o $(LIBC_LIB) $(USER_LIB)
 
-VOLUME_TOOLS := $(patsubst %,$(USER_DIR)/ext2_%.elf,mkfs.ext2 mkfs.fat mkfs.exfat mkfs.btrfs fsck.fat fsck.exfat fsck.btrfs)
-$(VOLUME_TOOLS): user/common/block_dev.h user/common/blk_link.h user/common/klog.h user/common/volume_io.h user/common/disk_size.h user/common/parse_num.h user/common/vec.h user/common/sort.h include/fs/btrfs.h include/fs/exfat.h include/fs/upcase.h include/fs/ext2.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+VOLUME_TOOLS := $(patsubst %,$(USER_DIR)/ext2_%.elf,mkfs.ext2 mkfs.fat mkfs.exfat mkfs.btrfs mkfs.reiserfs fsck.fat fsck.exfat fsck.btrfs fsck.reiserfs)
+$(VOLUME_TOOLS): user/common/block_dev.h user/common/blk_link.h user/common/klog.h user/common/volume_io.h user/common/disk_size.h user/common/parse_num.h user/common/vec.h user/common/sort.h include/fs/btrfs.h include/fs/exfat.h include/fs/upcase.h include/fs/ext2.h include/fs/reiserfs.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/ext2_mkfs.ext2.elf: user/ext2bin/mkfs_ext2.h
 $(USER_DIR)/ext2_mkfs.fat.elf $(USER_DIR)/ext2_fsck.fat.elf: user/ext2bin/mkfs_fat.h user/ext2bin/fsck_fat.h include/fs/fat.h
 $(USER_DIR)/ext2_mkfs.exfat.elf $(USER_DIR)/ext2_fsck.exfat.elf: user/ext2bin/mkfs_exfat.h user/ext2bin/fsck_exfat.h user/ext2bin/exfat_upcase.h include/fs/fat.h
 $(USER_DIR)/ext2_mkfs.btrfs.elf $(USER_DIR)/ext2_fsck.btrfs.elf: user/ext2bin/mkfs_btrfs.h user/ext2bin/fsck_btrfs.h $(wildcard fs/btrfs-srv/*.h) include/crypto/sha256.h include/crypto/blake2.h include/crypto/block_hash.h user/common/crc32c.h user/common/compress.h user/common/decompress.h user/common/lru_cache.h user/common/mem.h
 $(USER_DIR)/ext2_mkfs.btrfs.elf $(USER_DIR)/ext2_fsck.btrfs.elf: private USER_CXXFLAGS += -I.
+$(USER_DIR)/ext2_mkfs.reiserfs.elf $(USER_DIR)/ext2_fsck.reiserfs.elf: user/ext2bin/mkfs_reiserfs.h user/ext2bin/fsck_reiserfs.h fs/reiserfs-srv/reiserfs.h include/fs/reiserfs.h user/common/lru_cache.h user/common/mem.h
+$(USER_DIR)/ext2_mkfs.reiserfs.elf $(USER_DIR)/ext2_fsck.reiserfs.elf: private USER_CXXFLAGS += -I.
 
 $(USER_DIR)/ext2_tcpdump.elf $(USER_DIR)/ext2_fw.elf: user/common/ring_client.h $(ABI_HDRS)
 $(USER_DIR)/video_client.o: user/common/video.cc user/common/video.h user/common/drm2d.h user/common/ring_client.h $(ABI_HDRS)
@@ -2896,6 +2899,11 @@ $(USER_DIR)/btrfs-srv.elf: fs/btrfs-srv/main.cc user/common/access.h user/common
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/btrfs-srv/main.cc -o $(USER_DIR)/btrfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/btrfs-srv.o $(USER_LIB)
+
+$(USER_DIR)/reiserfs-srv.elf: fs/reiserfs-srv/main.cc fs/reiserfs-srv/reiserfs.h include/fs/reiserfs.h user/common/access.h user/common/path_walk.h user/common/lru_cache.h user/common/sort.h user/common/klog.h user/common/fs_space.h user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h user/common/pm_hook.h user/common/stop.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c fs/reiserfs-srv/main.cc -o $(USER_DIR)/reiserfs-srv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/reiserfs-srv.o $(USER_LIB)
 
 $(USER_DIR)/smb-srv.elf: fs/smb-srv/main.cc include/fs/upcase.h user/common/access.h $(wildcard include/crypto/*.h) user/common/mount_args.h user/common/open_files.h user/common/vec.h user/common/klog.h user/common/random.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

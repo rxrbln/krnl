@@ -99,6 +99,8 @@ extern const uint8_t g_mod_nfs_srv_start[];
 extern const uint8_t g_mod_nfs_srv_end[];
 extern const uint8_t g_mod_btrfs_srv_start[];
 extern const uint8_t g_mod_btrfs_srv_end[];
+extern const uint8_t g_mod_reiserfs_srv_start[];
+extern const uint8_t g_mod_reiserfs_srv_end[];
 extern const uint8_t g_mod_squashfs_srv_start[];
 extern const uint8_t g_mod_squashfs_srv_end[];
 extern const uint8_t g_mod_udf_srv_start[];
@@ -250,6 +252,7 @@ template <class Add> constexpr void each_boot_module(Add add) {
 #if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__m68k__) && !defined(__i860__) && !defined(KRNL_COMPACT_BOOT_MODS)
     add("gpu-srv",   g_mod_gpu_srv_start,   g_mod_gpu_srv_end);
     add("btrfs-srv", g_mod_btrfs_srv_start, g_mod_btrfs_srv_end);
+    add("reiserfs-srv", g_mod_reiserfs_srv_start, g_mod_reiserfs_srv_end);
     add("squashfs-srv", g_mod_squashfs_srv_start, g_mod_squashfs_srv_end);
     add("udf-srv", g_mod_udf_srv_start, g_mod_udf_srv_end);
     add("smb-srv", g_mod_smb_srv_start, g_mod_smb_srv_end);

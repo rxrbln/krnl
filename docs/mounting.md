@@ -269,6 +269,24 @@ compares what its replay of the log makes of them with that of the service and o
 `mkfs.btrfs`, damages volumes at random, and has `btrfs check` judge the repair, and scrub find and repair damaged copies. `tests/zstd_test.cc`
 and `tests/compress_test.cc` cross-check the shared codecs against `zlib`, `liblzo2`, and `libzstd`.
 
+## ReiserFS
+
+`reiserfs-srv` reads and writes ReiserFS v3.6 (`ReIsEr2Fs` / `ReIsEr3Fs`, 64 KiB superblock) and legacy v3.5 (`ReIsErFs`, 64 KiB or 8 KiB
+superblock) volumes: `mount /dev/blk0p1 /reiserfs rw` (or `-t reiserfs`). All three directory hash functions (`r5`, `tea`, `rupasov`/`yura`),
+inline tail packing (`DIRECT` items for small files and symlinks), `INDIRECT` block runs with sparse holes, hard links, symlinks, multi-item
+directory splitting, and S+ tree balancing (leaf/internal splits, merges, and root collapse) are supported.
+
+Changes are buffered in the block cache and committed atomically through the internal ReiserFS journal at most 5 s after the first change, or
+immediately on `sync`, `fsync`, `umount`, suspend, `poweroff`, and `reboot`. On a read-write mount after an unclean shutdown, committed
+transactions in the journal ring are replayed before serving requests; read-only mounts leave the journal untouched. External journal devices
+and volumes marked with filesystem errors mount read only.
+
+`mkfs.reiserfs /dev/blk0p2` formats a ReiserFS v3.6 (or `-v 3.5`) volume: `-l` sets the label, `-b` the block size (1024–8192, default 4096),
+`-s` the journal length in blocks, `-h` the directory hash (`r5`, `tea`, `rupasov`), `-B` the size when the device does not report it, and `-f`
+overwrites an existing filesystem. `fsck.reiserfs /dev/blk0p2` verifies the S+ tree, item ordering, separators, directories, and block bitmaps;
+`-y` replays any pending journal transactions and repairs bitmaps and superblock counters. `tests/reiserfs_test.cc` tests v3.5/v3.6 R/W, tail
+packing, 1 KiB B+ tree splits/collapse, journal crash recovery, `fsck.reiserfs` repair, and a randomized fuzz workload.
+
 ## FAT12, FAT16 and FAT32
 
 `fat-srv` mounts all three, with long names (VFAT), on a partition or on a disk without a partition table, as a floppy disk is:

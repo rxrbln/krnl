@@ -360,6 +360,13 @@ g_mod_btrfs_srv_start:
 g_mod_btrfs_srv_end:
 
 .balign 16
+.global g_mod_reiserfs_srv_start
+.global g_mod_reiserfs_srv_end
+g_mod_reiserfs_srv_start:
+    .incbin "reiserfs-srv.elf"
+g_mod_reiserfs_srv_end:
+
+.balign 16
 .global g_mod_squashfs_srv_start
 .global g_mod_squashfs_srv_end
 g_mod_squashfs_srv_start:

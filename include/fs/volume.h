@@ -9,6 +9,7 @@
 #include "fs/btrfs.h"
 #include "fs/exfat.h"
 #include "fs/ext2.h"
+#include "fs/reiserfs.h"
 
 namespace volume {
 
@@ -20,6 +21,7 @@ inline const char* content(const uint8_t* b) {
     const auto has = [&](size_t at, const char* mark, size_t n) { return __builtin_memcmp(b + at, mark, n) == 0; };
     if (abi::rd_le16(b + ext2::kSuperOffset + ext2::kSbMagic) == ext2::kMagic) return "an ext2, ext3 or ext4 file system";
     if (abi::rd_le64(b + btrfs::kSuperblockOffset + btrfs::kSuperMagicAt) == btrfs::kSuperMagic) return "a btrfs file system";
+    if (reiserfs::magic_valid(b + reiserfs::kSuperOffset) || reiserfs::magic_valid(b + reiserfs::kSuperOffsetOld)) return "a ReiserFS file system";
     if (has(0, "LUKS\xBA\xBE", 6)) return "an encrypted volume";
     if (has(exfat::kBsFsName, exfat::kFsName, exfat::kFsNameSize)) return "an exFAT file system";
     if (has(54, "FAT1", 4) || has(82, "FAT32", 5)) return "a FAT file system";
