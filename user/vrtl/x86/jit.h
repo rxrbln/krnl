@@ -101,6 +101,7 @@ struct CodeArena {
     bool unavailable = false;
 
     ~CodeArena();
+    uint8_t* peek_rx(size_t est, size_t align);
     uint8_t* alloc(size_t bytes, size_t align, Chunk*& out_chunk, uint8_t*& out_rx);
     bool seal(Chunk& chunk);
     bool full() const { return total_bytes >= kMaxBytes; }
@@ -274,7 +275,7 @@ public:
 
 private:
     static constexpr uint32_t kPage = 1u << JitState::kPageShift, kTier1Insns = 48, kRegionInsns = 128, kCacheSize = 8192;
-    static constexpr uint64_t kTier2LoopInsns = 65536, kTier2Insns = 262144;
+    static constexpr uint64_t kTier2LoopInsns = 65536, kTier2Insns = 131072;
     static constexpr size_t kMaxRegions = 16384, kMaxPatched = 2048;
 
     struct Key {

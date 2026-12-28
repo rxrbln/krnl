@@ -176,7 +176,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             return true;
         }
         Block* const same = _b.block();
-        _b.br(is(::Op::Eq, sel, kept(2, offsetof(JitState, g) + seg_off)), same, retry(), RirBuilder::kLikely);
+        _b.br(is(::Op::Eq, sel, kept(2, offsetof(JitState, g) + seg_off)), same, retry(), RirBuilder::kAlways);
         _b.bb = same;
         set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)), true);
         return true;
@@ -199,7 +199,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             return true;
         }
         Block* const same = _b.block();
-        _b.br(is(::Op::Eq, sel, kept(2, offsetof(JitState, g) + kSegOff[which])), same, retry(), RirBuilder::kLikely);
+        _b.br(is(::Op::Eq, sel, kept(2, offsetof(JitState, g) + kSegOff[which])), same, retry(), RirBuilder::kAlways);
         _b.bb = same;
         return true;
     }
@@ -213,11 +213,11 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
     case 0xEC: case 0xED: {
         const Value ok = _b.call(helper(Helper::kPortIn), {_state, reg(kDx, 2, true), _b.c(bytes)}, true);
         Block *const next = _b.block(), *const fail = _b.block();
-        _b.br(ok, next, fail, RirBuilder::kLikely);
+        _b.br(ok, next, fail, RirBuilder::kAlways);
         const Env saved = _env;
         _b.bb = fail;
         Block* const done = _b.block();
-        _b.br(kept(4, offsetof(JitState, retry)), retry(), done, RirBuilder::kLikely);
+        _b.br(kept(4, offsetof(JitState, retry)), retry(), done, RirBuilder::kNever);
         _b.bb = done;
         set_reg(kAx, bytes, kept(bytes, offsetof(JitState, io_val)), true);
         _b.br(leaving(rip_const(n.rip + in.len), false));
@@ -229,9 +229,9 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
     case 0xEE: case 0xEF: {
         const Value ok = _b.call(helper(Helper::kPortOut), {_state, reg(kDx, 2, true), reg(kAx, bytes, true), _b.c(bytes)}, true);
         Block *const next = _b.block(), *const fail = _b.block();
-        _b.br(ok, next, fail, RirBuilder::kLikely);
+        _b.br(ok, next, fail, RirBuilder::kAlways);
         _b.bb = fail;
-        _b.br(kept(4, offsetof(JitState, retry)), retry(), leaving(rip_const(n.rip + in.len), false), RirBuilder::kLikely);
+        _b.br(kept(4, offsetof(JitState, retry)), retry(), leaving(rip_const(n.rip + in.len), false), RirBuilder::kNever);
         _b.bb = next;
         return true;
     }
@@ -241,7 +241,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             ? _b.op(::Op::And, is(::Op::Eq, cpl, _b.c(0)), is(::Op::Eq, kept(4, offsetof(JitState, irq_pending)), _b.c(0)))
             : is(::Op::Eq, cpl, _b.c(0));
         Block* const ring0 = _b.block();
-        _b.br(ok, ring0, retry(), RirBuilder::kLikely);
+        _b.br(ok, ring0, retry(), RirBuilder::kAlways);
         _b.bb = ring0;
         const size_t rf = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
         const Value f = kept(4, rf);
@@ -397,7 +397,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
                                _b.op(::Op::And, is(::Op::Eq, cpl, _b.c(0)), is(::Op::Eq, _b.op(::Op::And, v, _b.c64(hw::kEflagsTf)), _b.c64(0))),
                                is(::Op::Eq, irq_block, _b.c(0)));
         Block* const fast = _b.block();
-        _b.br(ok, fast, retry(), RirBuilder::kLikely);
+        _b.br(ok, fast, retry(), RirBuilder::kAlways);
         _b.bb = fast;
         set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)), true);
         constexpr uint64_t kMay = 0x247FD5ull; // Alu::kAll | TF | IF | DF | NT | IOPL | AC | ID
@@ -439,9 +439,9 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         if (from) set_reg(kSi, gb, kept(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rsi)), true);
         if (in.rep) set_reg(kCx, gb, kept(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rcx)), true);
         Block *const next = _b.block(), *const fail = _b.block();
-        _b.br(ok, next, fail, RirBuilder::kLikely);
+        _b.br(ok, next, fail, RirBuilder::kAlways);
         _b.bb = fail;
-        _b.br(kept(4, offsetof(JitState, retry)), retry(), leaving(rip_const(n.rip + in.len), false), RirBuilder::kLikely);
+        _b.br(kept(4, offsetof(JitState, retry)), retry(), leaving(rip_const(n.rip + in.len), false), RirBuilder::kNever);
         _b.bb = next;
         for (AddrCache& c : _env.addrs) c = AddrCache{};
         return true;
@@ -479,9 +479,9 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         if (is_cmps) set_reg(kSi, gb, kept(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rsi)), true);
         set_reg(kCx, gb, kept(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rcx)), true);
         Block *const next = _b.block(), *const fail = _b.block();
-        _b.br(ok, next, fail, RirBuilder::kLikely);
+        _b.br(ok, next, fail, RirBuilder::kAlways);
         _b.bb = fail;
-        _b.br(kept(4, offsetof(JitState, retry)), retry(), leaving(rip_const(n.rip + in.len), false), RirBuilder::kLikely);
+        _b.br(kept(4, offsetof(JitState, retry)), retry(), leaving(rip_const(n.rip + in.len), false), RirBuilder::kNever);
         _b.bb = next;
         for (AddrCache& c : _env.addrs) c = AddrCache{};
         return true;
@@ -702,7 +702,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         const bool sign = which == 7;
         const Value div_raw = get(place(in), bytes, in.rex);
         Block* const nz = _b.block();
-        _b.br(is(::Op::Eq, div_raw, bytes == 8 ? _b.c64(0) : _b.c(0)), retry(), nz, 1);
+        _b.br(is(::Op::Eq, div_raw, bytes == 8 ? _b.c64(0) : _b.c(0)), retry(), nz, RirBuilder::kNever);
         _b.bb = nz;
         if (bytes == 1) {
             const Value num = sign ? _b.sext(reg(kAx, 2, true), 2) : reg(kAx, 2, true);
@@ -710,7 +710,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             const Value q = _b.op(sign ? ::Op::DivS : ::Op::DivU, num, den);
             const Value fits = sign ? is(::Op::Eq, _b.sext(q, 1), q) : is(::Op::Eq, _b.zext(q, 1), q);
             Block* const ok = _b.block();
-            _b.br(fits, ok, retry(), RirBuilder::kLikely);
+            _b.br(fits, ok, retry(), RirBuilder::kAlways);
             _b.bb = ok;
             const Value r = _b.op(::Op::Sub, num, _b.op(::Op::Mul, q, den));
             set_reg(kAx, 2, _b.op(::Op::Or, _b.zext(q, 1), _b.op(::Op::Shl, _b.zext(r, 1), _b.c(8))), true);
@@ -723,13 +723,13 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             if (sign && !_b.wide) {
                 Block* const safe = _b.block();
                 const Value min_neg = _b.op(::Op::And, is(::Op::Eq, num, _b.c(0x80000000u)), is(::Op::Eq, den, _b.c(0xFFFFFFFFu)));
-                _b.br(min_neg, retry(), safe, 1);
+                _b.br(min_neg, retry(), safe, RirBuilder::kNever);
                 _b.bb = safe;
             }
             const Value q = _b.op(sign ? ::Op::DivS : ::Op::DivU, num, den);
             const Value fits = sign ? is(::Op::Eq, _b.sext(q, 2), q) : is(::Op::Eq, _b.zext(q, 2), q);
             Block* const ok = _b.block();
-            _b.br(fits, ok, retry(), RirBuilder::kLikely);
+            _b.br(fits, ok, retry(), RirBuilder::kAlways);
             _b.bb = ok;
             const Value r = _b.op(::Op::Sub, num, _b.op(::Op::Mul, q, den));
             set_reg(kAx, 2, _b.zext(q, 2), true);
@@ -745,7 +745,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
                                                   _b.c(1)))
                                     : is(::Op::Eq, hi, _b.c64(0));
             Block* const ok = _b.block();
-            _b.br(fast, ok, retry(), RirBuilder::kLikely);
+            _b.br(fast, ok, retry(), RirBuilder::kAlways);
             _b.bb = ok;
             const Value q = _b.op(sign ? ::Op::DivS : ::Op::DivU, lo, div_raw);
             const Value r = _b.op(::Op::Sub, lo, _b.op(::Op::Mul, q, div_raw));
@@ -760,13 +760,13 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             // Avoid host INT64_MIN / -1 trap (cannot fit in 32-bit quotient anyway).
             Block* const safe = _b.block();
             const Value min_neg = _b.op(::Op::And, is(::Op::Eq, num, _b.word(static_cast<intptr_t>(1ull << 63))), is(::Op::Eq, den, _b.word(-1)));
-            _b.br(min_neg, retry(), safe, 1);
+            _b.br(min_neg, retry(), safe, RirBuilder::kNever);
             _b.bb = safe;
         }
         const Value q = _b.op(sign ? ::Op::DivS : ::Op::DivU, num, den);
         const Value fits = sign ? is(::Op::Eq, _b.sext(q, 4), q) : is(::Op::Eq, _b.zext(q, 4), q);
         Block* const ok = _b.block();
-        _b.br(fits, ok, retry(), RirBuilder::kLikely);
+        _b.br(fits, ok, retry(), RirBuilder::kAlways);
         _b.bb = ok;
         const Value r = _b.op(::Op::Sub, num, _b.op(::Op::Mul, q, den));
         set_reg(kAx, 4, _b.zext(q, 4), true);
@@ -825,7 +825,7 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
         if ((in.reg & 7u) != 7) return false;
         const Value cpl = _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, cs) + offsetof(abi::x86::VmSeg, attrib)), _b.c(5)), _b.c(3));
         Block* const ring0 = _b.block();
-        _b.br(is(::Op::Eq, cpl, _b.c(0)), ring0, retry(), RirBuilder::kLikely);
+        _b.br(is(::Op::Eq, cpl, _b.c(0)), ring0, retry(), RirBuilder::kAlways);
         _b.bb = ring0;
         if (in.mod == 3) {
             if (!_mode64 || (in.rm & 7u) != 0) return false; // SWAPGS
@@ -849,7 +849,7 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
         if (in.mod != 3 || in.reg != 2) return false;
         const Value cpl = _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, cs) + offsetof(abi::x86::VmSeg, attrib)), _b.c(5)), _b.c(3));
         Block* const ring0 = _b.block();
-        _b.br(is(::Op::Eq, cpl, _b.c(0)), ring0, retry(), RirBuilder::kLikely);
+        _b.br(is(::Op::Eq, cpl, _b.c(0)), ring0, retry(), RirBuilder::kAlways);
         _b.bb = ring0;
         set_reg(in.rm, gpr_bytes(), kept(gpr_bytes(), offsetof(JitState, cr2)), true);
         return true;
@@ -875,7 +875,7 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
             return true;
         }
         Block* const same = _b.block();
-        _b.br(is(::Op::Eq, sel, kept(2, offsetof(JitState, g) + off)), same, retry(), RirBuilder::kLikely);
+        _b.br(is(::Op::Eq, sel, kept(2, offsetof(JitState, g) + off)), same, retry(), RirBuilder::kAlways);
         _b.bb = same;
         set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)), true);
         return true;
@@ -1552,7 +1552,7 @@ bool Lowering::plain_x87(const JitInsn& n) {
         Block *const nearest_bb = _b.block(), *const not_nearest_bb = _b.block(), *const trunc_bb = _b.block(), *const convert_bb = _b.block();
         _b.br(is(::Op::Eq, rc, _b.c(0)), nearest_bb, not_nearest_bb, RirBuilder::kLikely);
         _b.bb = not_nearest_bb;
-        _b.br(is(::Op::Eq, rc, _b.c(3)), trunc_bb, retry(), RirBuilder::kLikely);
+        _b.br(is(::Op::Eq, rc, _b.c(3)), trunc_bb, retry(), RirBuilder::kAlways);
         _b.bb = nearest_bb;
         Value r_near = v;
         {

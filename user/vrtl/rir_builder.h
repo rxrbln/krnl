@@ -102,6 +102,7 @@ struct RirBuilder {
     void tail_call_ind(uint32_t sig, Value fn, Value arg) {
         const Value i = f->newInst(::Op::CallInd, IT_VOID, bb);
         i->imm = sig;
+        i->aux |= CALL_TAIL;
         addArg(i, fn), addArg(i, arg);
         add(i);
         ret();
@@ -118,7 +119,7 @@ struct RirBuilder {
         add(i);
         link(to);
     }
-    static constexpr uint32_t kUnknown = 0, kLikely = 1000; // aux of CondBr: 1 + the probability in 1/1000
+    static constexpr uint32_t kUnknown = 0, kNever = 1, kUnlikely = 2, kLikely = 1000, kAlways = 1001; // aux of CondBr: 1 + the probability in 1/1000
     void br(Value k, Block* yes, Block* no, uint32_t probability = kUnknown) {
         const Value i = f->newInst(::Op::CondBr, IT_VOID, bb, IRFunc::zeroLoc, k);
         i->tgt[0] = yes, i->tgt[1] = no;

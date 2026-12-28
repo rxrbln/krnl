@@ -172,7 +172,7 @@ Block* Lowering::shared_chain() {
         const Value tag = _b.load(sizeof(uintptr_t), entry);
         const Value want = _mode64 ? rip : _b.op(::Op::Or, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
         Block* const non_sentinel = _b.block();
-        _b.br(is(::Op::Eq, want, _b.word(-1)), miss, non_sentinel, 1);
+        _b.br(is(::Op::Eq, want, _b.word(-1)), miss, non_sentinel, RirBuilder::kNever);
         _b.bb = non_sentinel;
         _b.br(is(::Op::Eq, tag, want), hit, miss, RirBuilder::kLikely);
         _b.bb = hit;
@@ -238,7 +238,7 @@ void Lowering::leave(Value rip, uint32_t chain_cost, bool is_ret) {
         const Value want = _mode64 ? rip : _b.op(::Op::Or, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
         if (rip->op != ::Op::Const || (_mode64 ? const_rip == ~0ull : (!_b.wide && const_rip == 0xFFFFFFFFu))) {
             Block* const non_sentinel = _b.block();
-            _b.br(is(::Op::Eq, want, _b.word(-1)), miss, non_sentinel, 1);
+            _b.br(is(::Op::Eq, want, _b.word(-1)), miss, non_sentinel, RirBuilder::kNever);
             _b.bb = non_sentinel;
         }
         if (is_ret && (_shape.flat >> kCs & 1u)) {
@@ -343,7 +343,7 @@ void Lowering::step(const JitInsn& n) {
     keep(rip_bytes(), kRegs + offsetof(abi::x86::VmRegs, rip), rip_const(n.rip));
     const Value ok = _b.call(helper(Helper::kStep), {_state, _b.word(reinterpret_cast<intptr_t>(&n.in))}, true);
     Block *const next = _b.block(), *const leave = _b.block();
-    _b.br(ok, next, leave, RirBuilder::kLikely);
+    _b.br(ok, next, leave, RirBuilder::kAlways);
     _b.bb = leave;
     _b.ret();
     _b.bb = next;
@@ -385,13 +385,13 @@ Value Lowering::checked(Value rip, uint32_t bytes) {
         if (_shape.direct & 16u) return rip;
         const Value canon = _b.op(::Op::ShrA, _b.op(::Op::Shl, rip, _b.c(16)), _b.c(16));
         Block* const inside = _b.block();
-        _b.br(is(::Op::Eq, canon, rip), inside, retry(), RirBuilder::kLikely);
+        _b.br(is(::Op::Eq, canon, rip), inside, retry(), RirBuilder::kAlways);
         _b.bb = inside;
         return rip;
     }
     if (_shape.flat >> kCs & 1u) return rip;
     Block* const inside = _b.block();
-    _b.br(is(::Op::LeU, rip, kept(4, kRegs + offsetof(abi::x86::VmRegs, cs) + offsetof(abi::x86::VmSeg, limit))), inside, retry(), RirBuilder::kLikely);
+    _b.br(is(::Op::LeU, rip, kept(4, kRegs + offsetof(abi::x86::VmRegs, cs) + offsetof(abi::x86::VmSeg, limit))), inside, retry(), RirBuilder::kAlways);
     _b.bb = inside;
     return rip;
 }
@@ -476,7 +476,7 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
             const Value tag = _b.load(sizeof(uintptr_t), entry);
             const Value want = _mode64 ? to : _b.op(::Op::Or, to, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
             Block* const non_sentinel = _b.block();
-            _b.br(is(::Op::Eq, want, _b.word(-1)), miss, non_sentinel, 1);
+            _b.br(is(::Op::Eq, want, _b.word(-1)), miss, non_sentinel, RirBuilder::kNever);
             _b.bb = non_sentinel;
             _b.br(is(::Op::Eq, tag, want), hit, miss, RirBuilder::kLikely);
             _b.bb = hit;
@@ -1077,7 +1077,7 @@ void Lowering::block(uint32_t i) {
         const Value budget = _b.op(::Op::Sub, _b.sext(load_budget(), 4), _b.c(b.loop));
         store_budget(budget);
         Block* const on = _b.block();
-        _b.br(is(::Op::LtS, budget, _b.c(0)), leaving(rip_const(_region.insns[b.first].rip), false), on, 1);
+        _b.br(is(::Op::LtS, budget, _b.c(0)), leaving(rip_const(_region.insns[b.first].rip), false), on, RirBuilder::kNever);
         _b.bb = on;
     }
     const uint32_t sw = _shape.stack;
@@ -1327,35 +1327,15 @@ void CodeArena::reset() {
     total_bytes = 0;
 }
 
-uint8_t* CodeArena::alloc(size_t bytes, size_t align, Chunk*& out_chunk, uint8_t*& out_rx) {
-    out_chunk = nullptr;
-    out_rx = nullptr;
-    if (unavailable || !bytes || bytes > kMaxBytes) return nullptr;
+uint8_t* CodeArena::peek_rx(size_t est, size_t align) {
+    if (unavailable || !est || est > kMaxBytes) return nullptr;
     // Allocate only from the active tail chunk so sealed older chunks are never re-toggled RW->RX.
     if (!chunks.empty()) {
-        Chunk& c = chunks.back();
+        const Chunk& c = chunks.back();
         const size_t at = (c.used + align - 1u) & ~(align - 1u);
-        if (at <= c.size && bytes <= c.size - at) {
-            if (c.rx == c.rw) {
-                const size_t lo = at & ~size_t{4095u};
-                const size_t hi = (at + bytes + 4095u) & ~size_t{4095u};
-                if (lo < c.sealed_end) {
-                    const size_t unseal_hi = hi < c.sealed_end ? hi : c.sealed_end;
-                    if (mprotect(c.rw + lo, unseal_hi - lo, PROT_READ | PROT_WRITE) != 0) {
-                        unavailable = true;
-                        return nullptr;
-                    }
-                }
-                c.dirty_lo = c.dirty_hi ? (lo < c.dirty_lo ? lo : c.dirty_lo) : lo;
-                c.dirty_hi = c.dirty_hi ? (hi > c.dirty_hi ? hi : c.dirty_hi) : hi;
-            }
-            c.used = at + bytes;
-            out_chunk = &c;
-            out_rx = c.rx + at;
-            return c.rw + at;
-        }
+        if (at <= c.size && est <= c.size - at) return c.rx + at;
     }
-    const size_t sz = bytes > kChunk ? ((bytes + 4095u) & ~size_t{4095u}) : kChunk;
+    const size_t sz = est > kChunk ? ((est + 4095u) & ~size_t{4095u}) : kChunk;
     if (sz > kMaxBytes || total_bytes > kMaxBytes - sz) return nullptr;
 #if defined(__linux__) && defined(MFD_CLOEXEC)
     // Dual RW + RX alias mapping via memfd eliminates per-region mprotect() while preserving W^X.
@@ -1367,10 +1347,8 @@ uint8_t* CodeArena::alloc(size_t bytes, size_t align, Chunk*& out_chunk, uint8_t
             close(fd);
             if (rw != MAP_FAILED && rx != MAP_FAILED) {
                 total_bytes += sz;
-                chunks.push_back({static_cast<uint8_t*>(rw), static_cast<uint8_t*>(rx), sz, bytes, 0, 0, 0});
-                out_chunk = &chunks.back();
-                out_rx = static_cast<uint8_t*>(rx);
-                return static_cast<uint8_t*>(rw);
+                chunks.push_back({static_cast<uint8_t*>(rw), static_cast<uint8_t*>(rx), sz, 0, 0, 0, 0});
+                return static_cast<uint8_t*>(rx);
             }
             if (rw != MAP_FAILED) munmap(rw, sz);
             if (rx != MAP_FAILED) munmap(rx, sz);
@@ -1386,11 +1364,33 @@ uint8_t* CodeArena::alloc(size_t bytes, size_t align, Chunk*& out_chunk, uint8_t
         return nullptr;
     }
     total_bytes += sz;
-    const size_t hi = (bytes + 4095u) & ~size_t{4095u};
-    chunks.push_back({static_cast<uint8_t*>(p), static_cast<uint8_t*>(p), sz, bytes, 0, 0, hi});
-    out_chunk = &chunks.back();
-    out_rx = static_cast<uint8_t*>(p);
+    chunks.push_back({static_cast<uint8_t*>(p), static_cast<uint8_t*>(p), sz, 0, 0, 0, 0});
     return static_cast<uint8_t*>(p);
+}
+
+uint8_t* CodeArena::alloc(size_t bytes, size_t align, Chunk*& out_chunk, uint8_t*& out_rx) {
+    out_chunk = nullptr;
+    out_rx = nullptr;
+    if (!peek_rx(bytes, align)) return nullptr;
+    Chunk& c = chunks.back();
+    const size_t at = (c.used + align - 1u) & ~(align - 1u);
+    if (c.rx == c.rw) {
+        const size_t lo = at & ~size_t{4095u};
+        const size_t hi = (at + bytes + 4095u) & ~size_t{4095u};
+        if (lo < c.sealed_end) {
+            const size_t unseal_hi = hi < c.sealed_end ? hi : c.sealed_end;
+            if (mprotect(c.rw + lo, unseal_hi - lo, PROT_READ | PROT_WRITE) != 0) {
+                unavailable = true;
+                return nullptr;
+            }
+        }
+        c.dirty_lo = c.dirty_hi ? (lo < c.dirty_lo ? lo : c.dirty_lo) : lo;
+        c.dirty_hi = c.dirty_hi ? (hi > c.dirty_hi ? hi : c.dirty_hi) : hi;
+    }
+    c.used = at + bytes;
+    out_chunk = &c;
+    out_rx = c.rx + at;
+    return c.rw + at;
 }
 
 bool CodeArena::seal(Chunk& chunk) {
@@ -1436,6 +1436,8 @@ static void reset_obj(Obj& o) {
     o.dataName.clear();
     o.dataSection.clear();
     o.lines.clear();
+    o.safepoints.clear();
+    o.safepointLocs.clear();
     o.fdesc.clear();
     o.importWords = false;
     o.got = -1;
@@ -1456,7 +1458,9 @@ struct CompileCache {
     ::Vec<JitSym> symbols;
     ::Vec<u32> ext_fns;
     ::Vec<void*> ext_addrs;
+    ::Vec<void*> direct_ext;
     ::Vec<i32> fn_slot;
+    ::Vec<u8> needs_plt;
     ::Vec<u8> stub;
 };
 
@@ -1471,12 +1475,17 @@ static ArenaLoad load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<
     const u32 plt_ent = pltStubSize(t), got_ent = t.wordBits() / 8u;
     ::Vec<u32>& ext_fns = cc.ext_fns;
     ::Vec<void*>& ext_addrs = cc.ext_addrs;
+    ::Vec<void*>& direct_ext = cc.direct_ext;
     ::Vec<i32>& fn_slot = cc.fn_slot;
+    ::Vec<u8>& needs_plt = cc.needs_plt;
     ext_fns.n = 0, ext_addrs.n = 0;
     fn_slot.assign(o.funcs.n, -1);
+    needs_plt.assign(o.funcs.n, 0);
     for (const Reloc& rel : o.relocs) {
         if (rel.skind == RS_DATA && o.dataSec[rel.sym] == Global::NONE) return ArenaLoad::kFallback;
-        if ((rel.skind != RS_FUNC && rel.skind != RS_FDESC) || o.funcs[rel.sym].emitted || fn_slot[rel.sym] >= 0) continue;
+        if ((rel.skind != RS_FUNC && rel.skind != RS_FDESC) || o.funcs[rel.sym].emitted) continue;
+        if (rel.skind == RS_FDESC) needs_plt[rel.sym] = 1;
+        if (fn_slot[rel.sym] >= 0) continue;
         void* addr = nullptr;
         const std::string_view sv(S(o.funcs[rel.sym].name));
         for (const JitSym& sym : symbols)
@@ -1486,8 +1495,36 @@ static ArenaLoad load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<
         ext_fns.push(rel.sym);
         ext_addrs.push(addr);
     }
-    if (ext_fns.n && !plt_ent) return ArenaLoad::kFallback;
     const u32 plt_base = static_cast<u32>(alignUp(o.text.n, 16));
+    const u64 est_text = ext_fns.n ? static_cast<u64>(plt_base) + static_cast<u64>(ext_fns.n) * (plt_ent ? plt_ent : 16u) : o.text.n;
+    const u64 est_total = alignUp(alignUp(alignUp(est_text, 16) + o.rodata.n, 16) + o.relro.n, got_ent) + static_cast<u64>(got_ent) * ext_fns.n;
+    if (!est_total || est_total > CodeArena::kMaxBytes) return ArenaLoad::kFallback;
+    uint8_t* const rx_peek = arena.peek_rx(static_cast<size_t>(est_total), 16);
+    if (!rx_peek) return ArenaLoad::kFallback;
+    bool has_direct = false;
+    if (ext_fns.n && (t.elfMachine == EM_X86_64 || t.elfMachine == EM_386) && o.text.n < (1u << 29)) {
+        direct_ext.assign(o.funcs.n, nullptr);
+        u32 keep = 0;
+        for (u32 k = 0; k < ext_fns.n; ++k) {
+            const u32 sym = ext_fns[k];
+            void* const addr = ext_addrs[k];
+            const int64_t dist = static_cast<int64_t>(reinterpret_cast<uintptr_t>(addr)) - static_cast<int64_t>(reinterpret_cast<uintptr_t>(rx_peek));
+            const bool in_range = t.elfMachine == EM_386 || (dist >= -(1ll << 30) && dist <= (1ll << 30));
+            if (!needs_plt[sym] && in_range) {
+                direct_ext[sym] = addr;
+                fn_slot[sym] = -1;
+                has_direct = true;
+            } else {
+                ext_fns[keep] = sym;
+                ext_addrs[keep] = addr;
+                fn_slot[sym] = static_cast<i32>(keep);
+                ++keep;
+            }
+        }
+        ext_fns.n = keep;
+        ext_addrs.n = keep;
+    }
+    if (ext_fns.n && !plt_ent) return ArenaLoad::kFallback;
     const u64 text_sz = ext_fns.n ? static_cast<u64>(plt_base) + static_cast<u64>(ext_fns.n) * plt_ent : o.text.n;
     const u64 ro_off = alignUp(text_sz, 16);
     const u64 relro_off = alignUp(ro_off + o.rodata.n, 16);
@@ -1509,6 +1546,12 @@ static ArenaLoad load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<
     L.relroVA = L.textVA + relro_off;
     L.dataVA = L.bssVA = L.loadVA = L.roVA;
     link(o, t, L);
+    if (has_direct) {
+        const u64 wrap = t.ptrBits() == 32 ? 0xFFFFFFFFull : ~0ull;
+        for (const Reloc& rel : o.relocs)
+            if (rel.skind == RS_FUNC && rel.sym < direct_ext.n && direct_ext[rel.sym])
+                t.applyReloc(o, rel, L.textVA + rel.off, (static_cast<u64>(reinterpret_cast<uintptr_t>(direct_ext[rel.sym])) + rel.addend) & wrap);
+    }
     if (ext_fns.n) {
         ::Vec<u8>& stub = cc.stub;
         for (u32 k = 0; k < ext_fns.n; ++k) {
@@ -1558,6 +1601,7 @@ bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit) {
     if (!cc->target) {
         const char* const host = hostTarget();
         cc->target.reset(host ? targetByName(host) : nullptr);
+        if (cc->target) enableHostExts(*cc->target, false);
     }
     Target* const t = cc->target.get();
     if (!t) return false;
@@ -1615,12 +1659,15 @@ bool compile(Region& r, uint32_t opt_level, CodeArena* arena, Jit* jit) {
     constexpr const char* kEntry = "vrtl_region";
     IRFunc* const f = function(m, kEntry, IT_VOID, 1);
     f->exported = true;
+    f->contract = 0; // preserve strict guest x87/SSE IEEE-754 rounding without host FMA contraction
     Lowering(f, m.wordBits == 64, r, calls, opt_level == 0, jit, (t->features & FT_MULHS) != 0).run();
 
     CompileOptions options;
     options.optLevel = opt_level;
+    options.jitFast = opt_level >= 2 && (!r.has_loop || f->blocks.n > 160u);
     options.noLoopVec = options.noSlp = options.noInline = true;
     options.unroll = 0;
+    options.contract = false;
     options.exceptions = options.mathErrno = false;
     Obj& object = cc->object;
     reset_obj(object);
