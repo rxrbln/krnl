@@ -274,78 +274,95 @@ inline uint32_t r5_hash(const char* name, size_t len) {
     return a;
 }
 
-// TEA hash (Davies-Meyer 16-round TEA over 16-byte chunks)
+// TEA hash (ReiserFS keyed_hash: Davies-Meyer TEA, 6 rounds per 16-byte block, 10 rounds final)
 inline uint32_t tea_hash(const char* name, size_t len) {
     constexpr uint32_t kDelta = 0x9E3779B9u;
-    uint32_t h0 = 0x67452301u;
-    uint32_t h1 = 0xEFCDAB89u;
-    const auto* msg = reinterpret_cast<const uint8_t*>(name);
-    const uint32_t pad_byte = static_cast<uint32_t>(len & 0xFFu);
-    const uint32_t pad = pad_byte | (pad_byte << 8) | (pad_byte << 16) | (pad_byte << 24);
+    constexpr uint32_t kPartRounds = 6u;
+    constexpr uint32_t kFullRounds = 10u;
+    constexpr uint32_t kInit0 = 0x9464A485u;
+    constexpr uint32_t kInit1 = 0x542E1A94u;
 
-    size_t pos = 0;
-    while (len - pos >= 16u) {
-        const uint32_t a = static_cast<uint32_t>(static_cast<int8_t>(msg[pos + 0])) |
-                           (static_cast<uint32_t>(static_cast<int8_t>(msg[pos + 1])) << 8) |
-                           (static_cast<uint32_t>(static_cast<int8_t>(msg[pos + 2])) << 16) |
-                           (static_cast<uint32_t>(static_cast<int8_t>(msg[pos + 3])) << 24);
-        const uint32_t b = static_cast<uint32_t>(static_cast<int8_t>(msg[pos + 4])) |
-                           (static_cast<uint32_t>(static_cast<int8_t>(msg[pos + 5])) << 8) |
-                           (static_cast<uint32_t>(static_cast<int8_t>(msg[pos + 6])) << 16) |
-                           (static_cast<uint32_t>(static_cast<int8_t>(msg[pos + 7])) << 24);
-        const uint32_t c = static_cast<uint32_t>(static_cast<int8_t>(msg[pos + 8])) |
-                           (static_cast<uint32_t>(static_cast<int8_t>(msg[pos + 9])) << 8) |
-                           (static_cast<uint32_t>(static_cast<int8_t>(msg[pos + 10])) << 16) |
-                           (static_cast<uint32_t>(static_cast<int8_t>(msg[pos + 11])) << 24);
-        const uint32_t d = static_cast<uint32_t>(static_cast<int8_t>(msg[pos + 12])) |
-                           (static_cast<uint32_t>(static_cast<int8_t>(msg[pos + 13])) << 8) |
-                           (static_cast<uint32_t>(static_cast<int8_t>(msg[pos + 14])) << 16) |
-                           (static_cast<uint32_t>(static_cast<int8_t>(msg[pos + 15])) << 24);
-        uint32_t sum = 0, x = h0, y = h1;
-        for (int r = 0; r < 16; ++r) {
+    auto sbyte = [](char ch) -> uint32_t {
+        return static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(ch)));
+    };
+    auto teacore = [&](uint32_t& h0, uint32_t& h1, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t rounds) {
+        uint32_t sum = 0u;
+        uint32_t b0 = h0;
+        uint32_t b1 = h1;
+        for (uint32_t r = 0u; r < rounds; ++r) {
             sum += kDelta;
-            x += ((y << 4) + a) ^ (y + sum) ^ ((y >> 5) + b);
-            y += ((x << 4) + c) ^ (x + sum) ^ ((x >> 5) + d);
+            b0 += ((b1 << 4) + a) ^ (b1 + sum) ^ ((b1 >> 5) + b);
+            b1 += ((b0 << 4) + c) ^ (b0 + sum) ^ ((b0 >> 5) + d);
         }
-        h0 += x;
-        h1 += y;
+        h0 += b0;
+        h1 += b1;
+    };
+
+    uint32_t h0 = kInit0;
+    uint32_t h1 = kInit1;
+    uint32_t pad = static_cast<uint32_t>(len) | (static_cast<uint32_t>(len) << 8);
+    pad |= pad << 16;
+
+    size_t pos = 0u;
+    size_t rem = len;
+    while (rem >= 16u) {
+        const uint32_t a = sbyte(name[pos + 0]) | (sbyte(name[pos + 1]) << 8) |
+                           (sbyte(name[pos + 2]) << 16) | (sbyte(name[pos + 3]) << 24);
+        const uint32_t b = sbyte(name[pos + 4]) | (sbyte(name[pos + 5]) << 8) |
+                           (sbyte(name[pos + 6]) << 16) | (sbyte(name[pos + 7]) << 24);
+        const uint32_t c = sbyte(name[pos + 8]) | (sbyte(name[pos + 9]) << 8) |
+                           (sbyte(name[pos + 10]) << 16) | (sbyte(name[pos + 11]) << 24);
+        const uint32_t d = sbyte(name[pos + 12]) | (sbyte(name[pos + 13]) << 8) |
+                           (sbyte(name[pos + 14]) << 16) | (sbyte(name[pos + 15]) << 24);
+        teacore(h0, h1, a, b, c, d, kPartRounds);
         pos += 16u;
+        rem -= 16u;
     }
 
     uint32_t w[4] = {pad, pad, pad, pad};
-    size_t rem = len - pos;
-    for (size_t i = 0; i < 4u && rem > 0u; ++i) {
+    size_t wi = 0u;
+    while (rem >= 4u) {
+        w[wi++] = sbyte(name[pos + 0]) | (sbyte(name[pos + 1]) << 8) |
+                  (sbyte(name[pos + 2]) << 16) | (sbyte(name[pos + 3]) << 24);
+        pos += 4u;
+        rem -= 4u;
+    }
+    if (rem > 0u) {
         uint32_t v = pad;
-        for (size_t j = 0; j < 4u && rem > 0u; ++j, --rem, ++pos) {
-            v = (v << 8) | static_cast<uint32_t>(static_cast<uint8_t>(msg[pos]));
+        for (size_t i = 0u; i < rem; ++i) {
+            v = (v << 8) | sbyte(name[pos + i]);
         }
-        w[i] = v;
+        w[wi] = v;
     }
-    uint32_t sum = 0, x = h0, y = h1;
-    for (int r = 0; r < 16; ++r) {
-        sum += kDelta;
-        x += ((y << 4) + w[0]) ^ (y + sum) ^ ((y >> 5) + w[1]);
-        y += ((x << 4) + w[2]) ^ (x + sum) ^ ((x >> 5) + w[3]);
-    }
-    h0 += x;
-    h1 += y;
-    return (h0 ^ h1);
+    teacore(h0, h1, w[0], w[1], w[2], w[3], kFullRounds);
+    return h0 ^ h1;
 }
 
 // Yura (Rupasov) hash
 inline uint32_t yura_hash(const char* name, size_t len) {
-    uint32_t a = 0;
-    uint32_t pow = 1;
-    for (size_t i = 0; i < len; ++i) {
-        const uint32_t c = static_cast<uint8_t>(name[i]);
-        const uint32_t c4 = c << 4;
-        for (size_t j = i + 1u; j < len; ++j) {
-            const uint32_t d = static_cast<uint8_t>(name[j]);
-            a += (c4 + d) * pow;
-            pow = (pow << 7) - pow;
+    uint32_t pow = 1u;
+    for (size_t i = 1u; i < len; ++i) {
+        pow *= 10u;
+    }
+    uint32_t a = 0u;
+    if (len > 0u) {
+        const uint32_t c0 = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(name[0])) - 48);
+        a = (len == 1u) ? c0 : (c0 * pow);
+    }
+    size_t i = 1u;
+    for (; i < len; ++i) {
+        const uint32_t c = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(name[i])) - 48);
+        pow = 1u;
+        for (size_t j = i; j + 1u < len; ++j) {
+            pow *= 10u;
         }
         a += c * pow;
-        pow = (pow << 7) - pow;
+    }
+    if (i < 40u) {
+        i = 40u;
+    }
+    for (; i < 256u; ++i) {
+        a += static_cast<uint32_t>(i);
     }
     return a << 7;
 }

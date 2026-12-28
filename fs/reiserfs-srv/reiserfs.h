@@ -135,8 +135,7 @@ struct ReiserFs {
             : 0u;
     }
     size_t max_dir_item_bytes() const {
-        const size_t lim = max_leaf_item_bytes();
-        return lim > 64u ? lim - 64u : lim;
+        return max_leaf_item_bytes();
     }
     size_t max_direct_bytes() const {
         return blocksize / 2u;
@@ -807,7 +806,7 @@ struct ReiserFs {
             wr_le16(ih + kIhVersion, items[i].version);
             if (len > 0u) __builtin_memcpy(out + loc, arena + items[i].body_off, len);
         }
-        if (used_size_out) *used_size_out = static_cast<uint16_t>(need);
+        if (used_size_out) *used_size_out = static_cast<uint16_t>(need - kBlockHeadSize);
         return true;
     }
 
@@ -828,7 +827,7 @@ struct ReiserFs {
             wr_le16(cp + 4, children[i].used_size);
             wr_le16(cp + 6, 0u);
         }
-        if (used_size_out) *used_size_out = static_cast<uint16_t>(need);
+        if (used_size_out) *used_size_out = static_cast<uint16_t>(need - kBlockHeadSize);
         return true;
     }
 
@@ -941,6 +940,34 @@ struct ReiserFs {
         return insert_into_parent(path, child_depth - 1u, p.blk, lused, promote, new_right, rused);
     }
 
+    // Merges two adjacent DIRENTRY LeafItemOwned entries belonging to the same directory.
+    // Returns 1 if merged into `dst`, 0 if combined size exceeds max_dir_item_bytes(), -1 on error.
+    int merge_dir_leaf_items(LeafItemOwned& dst, const LeafItemOwned& src,
+                             usr::Vec<uint8_t>& arena, uint32_t src_arena_base) {
+        usr::Vec<DirEntry> lents, rents;
+        usr::Vec<char> lnames, rnames;
+        if (!parse_dir_item(arena.data() + dst.body_off, dst.body_len, dst.count_or_free, lents, lnames) ||
+            !parse_dir_item(arena.data() + src_arena_base + src.body_off, src.body_len, src.count_or_free, rents, rnames)) {
+            return -1;
+        }
+        const uint32_t nbase = static_cast<uint32_t>(lnames.size());
+        if (!rnames.empty() && !lnames.append(rnames.data(), rnames.size())) return -1;
+        for (size_t i = 0u; i < rents.size(); ++i) {
+            DirEntry e = rents[i];
+            e.name_off += nbase;
+            if (!lents.push(e)) return -1;
+        }
+        if (packed_dir_item_size(lents.data(), lents.size()) > max_dir_item_bytes()) return 0;
+        usr::Vec<uint8_t> merged;
+        if (!pack_dir_item(lents.data(), lents.size(), lnames.data(), merged)) return -1;
+        dst.key.offset = lents[0].deh_offset;
+        dst.body_off = static_cast<uint32_t>(arena.size());
+        dst.body_len = static_cast<uint16_t>(merged.size());
+        dst.count_or_free = static_cast<uint16_t>(lents.size());
+        if (!arena.append(merged.data(), merged.size())) return -1;
+        return 1;
+    }
+
     bool put_item(const Key& key, uint16_t count_or_free, uint16_t ver, const uint8_t* data, size_t len) {
         if (read_only || len > max_leaf_item_bytes()) return false;
         if (!maybe_flush_pressure()) return false;
@@ -977,9 +1004,31 @@ struct ReiserFs {
             items[pos] = fresh;
         }
 
-        // Fast path: fits in single leaf.
+        // Enforce ReiserFS invariant: no two DIRENTRY items of the same directory in one leaf.
+        // Coalesce adjacent same-dir DIRENTRY items if they fit; otherwise record forced leaf split.
+        size_t force_split = 0u;
+        if (key.type == kTypeDirentry) {
+            for (size_t i = 0u; i + 1u < items.size(); ) {
+                if (items[i].key.dir_id == key.dir_id && items[i].key.objectid == key.objectid &&
+                    items[i].key.type == kTypeDirentry &&
+                    items[i + 1u].key.dir_id == key.dir_id && items[i + 1u].key.objectid == key.objectid &&
+                    items[i + 1u].key.type == kTypeDirentry) {
+                    const int mr = merge_dir_leaf_items(items[i], items[i + 1u], arena, 0u);
+                    if (mr < 0) return false;
+                    if (mr > 0) {
+                        for (size_t j = i + 1u; j + 1u < items.size(); ++j) items[j] = items[j + 1u];
+                        items.pop();
+                        continue;
+                    }
+                    force_split = i + 1u;
+                }
+                ++i;
+            }
+        }
+
+        // Fast path: fits in single leaf and no forced DIRENTRY split.
         uint16_t lused = 0u;
-        if (pack_leaf(lbuf.data(), items.data(), items.size(), arena.data(), &lused)) {
+        if (force_split == 0u && pack_leaf(lbuf.data(), items.data(), items.size(), arena.data(), &lused)) {
             if (!write_block(leaf_blk, lbuf.data())) return false;
             if (!update_parent_child_size(path, leaf_depth, lused)) return false;
             if (had_items && cmp_key(items[0].key, old_first) != 0) {
@@ -988,40 +1037,75 @@ struct ReiserFs {
             return true;
         }
 
-        // Split leaf around half the total byte budget.
+        const size_t max_pay = blocksize - kBlockHeadSize;
         size_t total_bytes = 0u;
         for (size_t i = 0u; i < items.size(); ++i) total_bytes += kItemHeadSize + items[i].body_len;
+
         size_t split = 0u, acc = 0u;
-        while (split + 1u < items.size()) {
-            const size_t next = acc + kItemHeadSize + items[split].body_len;
-            if (split > 0u && (next > blocksize - kBlockHeadSize || next * 2u > total_bytes)) break;
-            acc = next;
-            ++split;
-        }
-        if (split == 0u) split = 1u;
-        // Verify right half fits; if not, shift split right by one.
-        size_t right_bytes = total_bytes - acc;
-        while (right_bytes > blocksize - kBlockHeadSize && split + 1u < items.size()) {
-            const size_t mv = kItemHeadSize + items[split].body_len;
-            acc += mv;
-            right_bytes -= mv;
-            ++split;
+        if (force_split != 0u) {
+            split = force_split;
+            for (size_t i = 0u; i < split; ++i) acc += kItemHeadSize + items[i].body_len;
+        } else {
+            while (split + 1u < items.size()) {
+                const size_t next = acc + kItemHeadSize + items[split].body_len;
+                if (split > 0u && (next > max_pay || next * 2u > total_bytes)) break;
+                acc = next;
+                ++split;
+            }
+            if (split == 0u) split = 1u;
+            size_t right_bytes = total_bytes - acc;
+            while (right_bytes > max_pay && split + 1u < items.size()) {
+                const size_t mv = kItemHeadSize + items[split].body_len;
+                acc += mv;
+                right_bytes -= mv;
+                ++split;
+            }
         }
 
-        uint32_t right_blk = 0u;
-        if (!alloc_block(&right_blk, true)) return false;
-        usr::Vec<uint8_t> rbuf;
-        if (!rbuf.resize(blocksize)) return false;
-        uint16_t rused = 0u;
-        if (!pack_leaf(lbuf.data(), items.data(), split, arena.data(), &lused) ||
-            !pack_leaf(rbuf.data(), items.data() + split, items.size() - split, arena.data(), &rused)) {
+        const size_t right_bytes = total_bytes - acc;
+        if (acc <= max_pay && right_bytes <= max_pay) {
+            uint32_t right_blk = 0u;
+            if (!alloc_block(&right_blk, true)) return false;
+            usr::Vec<uint8_t> rbuf;
+            if (!rbuf.resize(blocksize)) return false;
+            uint16_t rused = 0u;
+            if (!pack_leaf(lbuf.data(), items.data(), split, arena.data(), &lused) ||
+                !pack_leaf(rbuf.data(), items.data() + split, items.size() - split, arena.data(), &rused)) {
+                return false;
+            }
+            if (!write_block(leaf_blk, lbuf.data()) || !write_block(right_blk, rbuf.data())) return false;
+            if (had_items && cmp_key(items[0].key, old_first) != 0) {
+                if (!propagate_first_key(path, leaf_depth, items[0].key)) return false;
+            }
+            return insert_into_parent(path, leaf_depth, leaf_blk, lused, items[split].key, right_blk, rused);
+        }
+
+        // 3-way split when a forced DIRENTRY split leaves one side exceeding max_pay.
+        const size_t s1 = (acc > max_pay) ? (split - 1u) : split;
+        const size_t s2 = (acc > max_pay) ? split : (split + 1u);
+        uint32_t mid_blk = 0u, right_blk = 0u;
+        if (!alloc_block(&mid_blk, true) || !alloc_block(&right_blk, true)) return false;
+        usr::Vec<uint8_t> mbuf, rbuf;
+        if (!mbuf.resize(blocksize) || !rbuf.resize(blocksize)) return false;
+        uint16_t mused = 0u, rused = 0u;
+        if (!pack_leaf(lbuf.data(), items.data(), s1, arena.data(), &lused) ||
+            !pack_leaf(mbuf.data(), items.data() + s1, s2 - s1, arena.data(), &mused) ||
+            !pack_leaf(rbuf.data(), items.data() + s2, items.size() - s2, arena.data(), &rused)) {
             return false;
         }
-        if (!write_block(leaf_blk, lbuf.data()) || !write_block(right_blk, rbuf.data())) return false;
+        if (!write_block(leaf_blk, lbuf.data()) || !write_block(mid_blk, mbuf.data()) ||
+            !write_block(right_blk, rbuf.data())) {
+            return false;
+        }
         if (had_items && cmp_key(items[0].key, old_first) != 0) {
             if (!propagate_first_key(path, leaf_depth, items[0].key)) return false;
         }
-        return insert_into_parent(path, leaf_depth, leaf_blk, lused, items[split].key, right_blk, rused);
+        if (!insert_into_parent(path, leaf_depth, leaf_blk, lused, items[s1].key, mid_blk, mused)) return false;
+        // Re-descend to mid_blk to attach right_blk cleanly even if the parent split above.
+        PathStep path2[kMaxTreeHeight]{};
+        uint32_t depth2 = 0u;
+        if (!descend_path(items[s1].key, path2, &depth2) || depth2 == 0u) return false;
+        return insert_into_parent(path2, depth2 - 1u, mid_blk, mused, items[s2].key, right_blk, rused);
     }
 
     bool min_key_of_subtree(uint32_t blk, Key* out) {
@@ -1177,7 +1261,7 @@ struct ReiserFs {
     bool try_merge_leaf(const PathStep* path, uint32_t leaf_depth, uint16_t leaf_used) {
         if (leaf_depth == 0u) return true;
         const size_t max_payload = blocksize - kBlockHeadSize;
-        if (leaf_used - kBlockHeadSize >= max_payload / 4u) return true;
+        if (leaf_used >= max_payload / 4u) return true;
 
         const PathStep& p = path[leaf_depth - 1u];
         usr::Vec<uint8_t> pbuf;
@@ -1206,7 +1290,35 @@ struct ReiserFs {
 
         const uint32_t base_off = static_cast<uint32_t>(arena.size());
         if (!rarena.empty() && !arena.append(rarena.data(), rarena.size())) return false;
-        for (size_t i = 0u; i < ritems.size(); ++i) {
+        size_t rstart = 0u;
+        if (!litems.empty() && !ritems.empty()) {
+            LeafItemOwned& lb = litems[litems.size() - 1u];
+            const LeafItemOwned& rf = ritems[0];
+            if (lb.key.dir_id == rf.key.dir_id && lb.key.objectid == rf.key.objectid && lb.key.type == rf.key.type) {
+                if (lb.key.type == kTypeDirentry) {
+                    const int mr = merge_dir_leaf_items(lb, rf, arena, base_off);
+                    if (mr < 0) return false;
+                    if (mr == 0) return true;
+                    rstart = 1u;
+                } else if (lb.key.type == kTypeIndirect) {
+                    const uint64_t lb_end = lb.key.offset + static_cast<uint64_t>(lb.body_len / 4u) * blocksize;
+                    if (lb_end != rf.key.offset || static_cast<size_t>(lb.body_len) + rf.body_len > max_leaf_item_bytes()) {
+                        return true;
+                    }
+                    const uint32_t new_off = static_cast<uint32_t>(arena.size());
+                    const uint32_t lb_old_off = lb.body_off;
+                    const uint32_t rf_old_off = base_off + rf.body_off;
+                    if (!arena.reserve(arena.size() + lb.body_len + rf.body_len)) return false;
+                    if (lb.body_len > 0u && !arena.append(arena.data() + lb_old_off, lb.body_len)) return false;
+                    if (rf.body_len > 0u && !arena.append(arena.data() + rf_old_off, rf.body_len)) return false;
+                    lb.body_off = new_off;
+                    lb.body_len = static_cast<uint16_t>(lb.body_len + rf.body_len);
+                    lb.count_or_free = rf.count_or_free;
+                    rstart = 1u;
+                }
+            }
+        }
+        for (size_t i = rstart; i < ritems.size(); ++i) {
             LeafItemOwned it = ritems[i];
             it.body_off += base_off;
             if (!litems.push(it)) return false;
@@ -1477,6 +1589,10 @@ struct ReiserFs {
     bool lookup(const Inode& dir, const char* name, size_t nlen, Inode* out) {
         uint32_t td = 0u, to = 0u;
         if (!dir_lookup(dir, name, nlen, &td, &to)) return false;
+        if (td == 0u && to == kRootParentDirId) {
+            *out = root_inode;
+            return true;
+        }
         return read_inode(td, to, out);
     }
 
@@ -1607,6 +1723,7 @@ struct ReiserFs {
 
         const uint64_t delta = static_cast<uint64_t>(new_sz - target_old_len);
         dir.size += delta;
+        dir.blocks = static_cast<uint32_t>((dir.size + 511ULL) / 512ULL);
         dir.mtime = dir.ctime = now_sec();
         return write_inode(dir);
     }
@@ -1708,6 +1825,7 @@ struct ReiserFs {
 
         const uint64_t shrink = old_len >= new_len ? static_cast<uint64_t>(old_len - new_len) : 0ULL;
         dir.size = dir.size >= shrink ? (dir.size - shrink) : 0ULL;
+        dir.blocks = static_cast<uint32_t>((dir.size + 511ULL) / 512ULL);
         dir.mtime = dir.ctime = now_sec();
         if (!write_inode(dir)) return false;
         if (kept) return try_coalesce_dir_item(dir, kept_off, new_len);
@@ -1837,7 +1955,6 @@ struct ReiserFs {
 
     bool set_indirect_block(Inode& ino, usr::Vec<IndirectRun>& indirects, usr::Vec<uint32_t>& ptr_arena,
                             uint64_t blk_idx, uint32_t new_blk) {
-        const uint64_t byte_off = blk_idx * blocksize;
         const size_t max_p = max_indirect_ptrs();
 
         // Check existing indirect runs.
@@ -1850,44 +1967,59 @@ struct ReiserFs {
             }
         }
 
-        // Extend immediately preceding contiguous run if it has room and does not collide with next run.
-        for (size_t i = 0u; i < indirects.size(); ++i) {
-            const uint64_t rblk = (indirects[i].key.offset - 1ULL) / blocksize;
-            const uint64_t rend = rblk + indirects[i].ptr_len;
-            if (blk_idx >= rend && blk_idx - rblk < max_p) {
-                const bool hits_next = (i + 1u < indirects.size()) &&
-                                       ((indirects[i + 1u].key.offset - 1ULL) / blocksize <= blk_idx);
-                if (!hits_next) {
-                    const size_t need = static_cast<size_t>(blk_idx - rblk + 1u);
-                    const uint32_t new_off = static_cast<uint32_t>(ptr_arena.size());
-                    for (uint32_t j = 0u; j < indirects[i].ptr_len; ++j) {
-                        const uint32_t v = ptr_arena[indirects[i].ptr_off + j];
-                        if (!ptr_arena.push(v)) return false;
-                    }
-                    while (ptr_arena.size() - new_off < need) {
-                        if (!ptr_arena.push(0u)) return false;
-                    }
-                    ptr_arena[new_off + need - 1u] = new_blk;
-                    indirects[i].ptr_off = new_off;
-                    indirects[i].ptr_len = static_cast<uint32_t>(need);
-                    return write_indirect_run(indirects[i], ptr_arena.data() + indirects[i].ptr_off);
+        // ReiserFS requires INDIRECT items to cover [0 .. blk_idx] contiguously without offset gaps
+        // (sparse holes are encoded as 0u entries inside INDIRECT items).
+        uint64_t cur_end = 0ULL;
+        if (!indirects.empty()) {
+            const IndirectRun& last = indirects.back();
+            cur_end = (last.key.offset - 1ULL) / blocksize + last.ptr_len;
+        }
+
+        // Extend the trailing run up to min(blk_idx + 1, last_start + max_p) if any.
+        if (!indirects.empty() && blk_idx >= cur_end) {
+            IndirectRun& last = indirects.back();
+            const uint64_t rblk = (last.key.offset - 1ULL) / blocksize;
+            if (last.ptr_len < max_p) {
+                const uint64_t target_end = blk_idx + 1ULL;
+                const uint64_t lim = rblk + max_p;
+                const uint64_t new_end = target_end < lim ? target_end : lim;
+                const size_t need = static_cast<size_t>(new_end - rblk);
+                const uint32_t new_off = static_cast<uint32_t>(ptr_arena.size());
+                for (uint32_t j = 0u; j < last.ptr_len; ++j) {
+                    const uint32_t v = ptr_arena[last.ptr_off + j];
+                    if (!ptr_arena.push(v)) return false;
                 }
+                while (ptr_arena.size() - new_off < need) {
+                    if (!ptr_arena.push(0u)) return false;
+                }
+                if (blk_idx < new_end) ptr_arena[new_off + static_cast<size_t>(blk_idx - rblk)] = new_blk;
+                last.ptr_off = new_off;
+                last.ptr_len = static_cast<uint32_t>(need);
+                if (!write_indirect_run(last, ptr_arena.data() + last.ptr_off)) return false;
+                cur_end = new_end;
+                if (blk_idx < cur_end) return true;
             }
         }
 
-        // Create a new INDIRECT item starting at blk_idx.
-        IndirectRun nr{};
-        nr.key = Key{ino.dir_id, ino.objectid, byte_off + 1ULL, kTypeIndirect};
-        nr.ver = key_fmt;
-        nr.ptr_off = static_cast<uint32_t>(ptr_arena.size());
-        nr.ptr_len = 1u;
-        if (!ptr_arena.push(new_blk)) return false;
-        if (!write_indirect_run(nr, ptr_arena.data() + nr.ptr_off)) return false;
-        size_t pos = 0u;
-        while (pos < indirects.size() && indirects[pos].key.offset < nr.key.offset) ++pos;
-        if (!indirects.push(IndirectRun{})) return false;
-        for (size_t i = indirects.size() - 1u; i > pos; --i) indirects[i] = indirects[i - 1u];
-        indirects[pos] = nr;
+        // Create contiguous INDIRECT items covering [cur_end .. blk_idx].
+        while (cur_end <= blk_idx) {
+            const uint64_t rem = blk_idx - cur_end + 1ULL;
+            const size_t take = rem > max_p ? max_p : static_cast<size_t>(rem);
+            IndirectRun nr{};
+            nr.key = Key{ino.dir_id, ino.objectid, cur_end * blocksize + 1ULL, kTypeIndirect};
+            nr.ver = key_fmt;
+            nr.ptr_off = static_cast<uint32_t>(ptr_arena.size());
+            nr.ptr_len = static_cast<uint32_t>(take);
+            for (size_t j = 0u; j < take; ++j) {
+                if (!ptr_arena.push(0u)) return false;
+            }
+            if (cur_end + take > blk_idx) {
+                ptr_arena[nr.ptr_off + static_cast<size_t>(blk_idx - cur_end)] = new_blk;
+            }
+            if (!write_indirect_run(nr, ptr_arena.data() + nr.ptr_off)) return false;
+            if (!indirects.push(nr)) return false;
+            cur_end += take;
+        }
         return true;
     }
 
@@ -1972,7 +2104,8 @@ struct ReiserFs {
                 return false;
             }
             ino.size = new_size;
-            ino.blocks = static_cast<uint32_t>((new_size + 511ULL) / 512ULL);
+            ino.blocks = new_size > 0u ? (blocksize / 512u) : 0u;
+            ino.first_direct_byte = new_size > 0u ? 1u : 0xFFFFFFFFu;
             ino.mtime = ino.ctime = now_sec();
             if (!write_inode(ino)) return false;
             *written_out = len;
@@ -2066,7 +2199,7 @@ struct ReiserFs {
                           kMaxUsInt, key_fmt, data.data(), data.size())) {
                 return false;
             }
-            ino.blocks = static_cast<uint32_t>((ino.size + 511ULL) / 512ULL);
+            ino.blocks = blocksize / 512u;
             ino.first_direct_byte = 1u;
             return write_inode(ino);
         }
@@ -2103,9 +2236,7 @@ struct ReiserFs {
                       kMaxUsInt, key_fmt, blk_buf.data(), tail_len)) {
             return false;
         }
-        const uint32_t bsecs = blocksize / 512u;
-        const uint32_t tsecs = static_cast<uint32_t>((tail_len + 511u) / 512u);
-        ino.blocks = ino.blocks >= bsecs ? (ino.blocks - bsecs + tsecs) : tsecs;
+        // In ReiserFS, a DIRECT tail item still counts as one full filesystem block (blocksize / 512 sectors) in sd_blocks.
         ino.first_direct_byte = tail_off <= 0xFFFFFFFFULL ? static_cast<uint32_t>(tail_off) : 0xFFFFFFFFu;
         return write_inode(ino);
     }
@@ -2178,8 +2309,11 @@ struct ReiserFs {
                     if (ptr_arena[r.ptr_off + j] != 0u) ++kept_alloc;
                 }
             }
-            if (kept_alloc > 0u) ino.blocks = kept_alloc * (blocksize / 512u);
-            else ino.blocks = static_cast<uint32_t>((new_size + 511ULL) / 512ULL);
+            bool has_direct = false;
+            for (size_t i = 0u; i < directs.size(); ++i) {
+                if (directs[i].offset - 1ULL < new_size) has_direct = true;
+            }
+            ino.blocks = (kept_alloc + (has_direct ? 1u : 0u)) * (blocksize / 512u);
         } else if (new_size > ino.size) {
             if (indirects.empty() && new_size <= max_direct_bytes() &&
                 (directs.empty() || (directs.size() == 1u && directs[0].offset == 1ULL))) {
@@ -2194,7 +2328,7 @@ struct ReiserFs {
                 }
                 if (!put_item(Key{ino.dir_id, ino.objectid, 1ULL, kTypeDirect},
                               kMaxUsInt, key_fmt, buf.data(), buf.size())) return false;
-                ino.blocks = static_cast<uint32_t>((new_size + 511ULL) / 512ULL);
+                ino.blocks = blocksize / 512u;
                 ino.first_direct_byte = 1u;
             } else if (!directs.empty()) {
                 uint32_t allocated_blks = 0u;
@@ -2395,7 +2529,7 @@ struct ReiserFs {
         static constexpr char kDotNames[] = "...";
         DirEntry dots[2]{};
         dots[0] = DirEntry{kDotOffset, kRootParentDirId, kRootObjectId, kDehVisibleBit, 0u, 1u};
-        dots[1] = DirEntry{kDotDotOffset, kRootParentDirId, kRootObjectId, kDehVisibleBit, 1u, 2u};
+        dots[1] = DirEntry{kDotDotOffset, 0u, kRootParentDirId, kDehVisibleBit, 1u, 2u};
         usr::Vec<uint8_t> dbody;
         if (!pack_dir_item(dots, 2u, kDotNames, dbody)) return false;
         Inode root{};
@@ -2468,12 +2602,14 @@ struct ReiserFs {
             if (!put_item(Key{ino.dir_id, ino.objectid, kDotOffset, kTypeDirentry},
                           2u, key_fmt, dbody.data(), dbody.size())) return false;
         } else if (ino.is_symlink && link_target && target_len > 0u) {
+            // ReiserFS symlinks always store their DIRECT item in 3.5 key format (reiserfsck vpf-10732).
             ino.size = target_len;
             ino.blocks = static_cast<uint32_t>((target_len + 511ULL) / 512ULL);
+            ino.first_direct_byte = 1u;
             if (!write_inode(ino)) return false;
             if (target_len <= max_direct_bytes()) {
                 if (!put_item(Key{ino.dir_id, ino.objectid, 1ULL, kTypeDirect},
-                              kMaxUsInt, key_fmt, reinterpret_cast<const uint8_t*>(link_target), target_len)) {
+                              kMaxUsInt, kKeyFmt35, reinterpret_cast<const uint8_t*>(link_target), target_len)) {
                     return false;
                 }
             } else {
@@ -2691,13 +2827,17 @@ struct ReiserFs {
                 expected_loc = static_cast<uint16_t>(expected_loc - len);
                 if (loc != expected_loc) return false;
                 if (i > 0u && cmp_key(prev, k) >= 0) return false;
+                if (i > 0u && prev.dir_id == k.dir_id && prev.objectid == k.objectid && prev.type == k.type &&
+                    (k.type == kTypeDirentry || k.type == kTypeIndirect)) {
+                    return false;
+                }
                 if (i == 0u && has_min && cmp_key(k, min_k) != 0) return false;
                 if (has_max && cmp_key(k, max_k) >= 0) return false;
                 prev = k;
             }
             const size_t used = kBlockHeadSize + static_cast<size_t>(nr) * kItemHeadSize + (blocksize - expected_loc);
             if (used > blocksize || free_sp != static_cast<uint16_t>(blocksize - used)) return false;
-            if (actual_used_out) *actual_used_out = static_cast<uint16_t>(used);
+            if (actual_used_out) *actual_used_out = static_cast<uint16_t>(used - kBlockHeadSize);
             return true;
         }
 
@@ -2724,7 +2864,7 @@ struct ReiserFs {
             }
             if (actual_child_used != csize) return false;
         }
-        if (actual_used_out) *actual_used_out = static_cast<uint16_t>(used);
+        if (actual_used_out) *actual_used_out = static_cast<uint16_t>(used - kBlockHeadSize);
         return true;
     }
 

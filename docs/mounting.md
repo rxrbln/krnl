@@ -293,7 +293,8 @@ block bitmaps; `-y` replays any pending journal transactions, cleans orphans, re
 S+ trees from intact leaf blocks (or force with `-r` / `--rebuild-tree`, reattaching unreferenced inodes into `/lost+found`).
 `tests/reiserfs_test.cc` tests v3.5/v3.6 R/W, tail packing/repacking, 1 KiB B+ tree splits/merging/collapse, safe-link orphan recovery, xattrs,
 FIFOs, device nodes, abort rollback, record locks, `UUID=`/`LABEL=`, journal crash recovery, `fsck.reiserfs --rebuild-tree`, and a randomized
-fuzz workload.
+fuzz workload. `scripts/test-reiserfs.sh` cross-checks `mkfs.reiserfs`, `reiserfs-srv`, and `fsck.reiserfs --rebuild-tree` (including dirty
+journal replay across `r5`, `tea`, and `rupasov` hashes and v3.5/v3.6 formats) against host `mkreiserfs` and `reiserfsck --check`.
 
 ## FAT12, FAT16 and FAT32
 
