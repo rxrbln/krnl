@@ -1760,6 +1760,11 @@ bool iommu_detach_device_op(uint16_t bdf) {
     return true;
 }
 
+bool guest_xsave_available() {
+    return (g_xsave_mask & 7u) == 7u &&
+           (g_amd_svm.available || (g_intel_vmx.available && (g_intel_vmx.cr4_fixed1 & hw::kCr4Osxsave)));
+}
+
 bool vm_query_op(abi::VmCaps* out) {
     if (!out) return false;
     *out = abi::VmCaps{};
@@ -1781,6 +1786,7 @@ bool vm_query_op(abi::VmCaps* out) {
         out->max_vcpus = ~0u;
         out->max_gpa = 1ULL << 48;
     }
+    if (guest_xsave_available()) out->caps |= abi::kVmCapXsaveAvx;
     if (g_amd_iommu.ready || g_intel_vtd.ready) out->caps |= abi::kVmCapIommu;
     out->iommu_units = static_cast<uint32_t>(g_amd_iommu.ready ? g_amd_iommu.unit_count : g_intel_vtd.unit_count);
     out->iommu_faults = g_amd_iommu.ready ? g_amd_iommu.faults : g_intel_vtd.faults;
@@ -1806,7 +1812,7 @@ AmdSvm::Vcpu& svm_vcpu(hal::Vcpu& v) { return static_cast<AmdSvm::Vcpu&>(v); }
 IntelVmx::Vm& vmx_vm(hal::Vm& vm) { return static_cast<IntelVmx::Vm&>(vm); }
 IntelVmx::Vcpu& vmx_vcpu(hal::Vcpu& v) { return static_cast<IntelVmx::Vcpu&>(v); }
 
-constexpr uint64_t kGuestFpuMask = 0x3ULL; // x87 + SSE only (guest CR4.OSXSAVE is disallowed)
+constexpr uint64_t kGuestFpuMask = 0x7ULL; // x87, SSE and YMM, intersected with host XCR0
 
 inline uint64_t vcpu_fpu_pa(const hal::Vcpu& v) {
     return g_amd_svm.available ? static_cast<const AmdSvm::Vcpu&>(v).fpu_pa
@@ -1954,6 +1960,10 @@ hal::Vcpu* vcpu_create_op(hal::Vm& vm) {
         if (v) fpu = v->fpu_pa, created = v;
     }
     if (!created) return nullptr;
+    if (guest_xsave_available()) {
+        auto& state = g_amd_svm.available ? svm_vcpu(*created).xsave : vmx_vcpu(*created).xsave;
+        state.xcr0 = 1;
+    }
     memset(reinterpret_cast<void*>(phys_ptr(fpu)), 0, 4096);
     memcpy(reinterpret_cast<void*>(phys_ptr(fpu)), g_zero_fxsave, 512);
     __atomic_store_n(&vcpu_fpu_cpu(*created), -1, __ATOMIC_RELEASE);
@@ -2001,6 +2011,10 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
         __atomic_store_n(&vcpu_fpu_cpu(v), static_cast<int32_t>(me.id), __ATOMIC_RELEASE);
         cr0_set_ts(me);
     }
+    // Keep the lazy FPU owner across exits. Only the enabled components are
+    // guest-specific while running. Always restore host XCR0 before a flush.
+    auto& state = g_amd_svm.available ? svm_vcpu(v).xsave : vmx_vcpu(v).xsave;
+    if (state.xcr0 && state.xcr0 != g_xsave_mask) write_xcr0(state.xcr0);
     bool ok = false;
     const uint64_t fs_base = g_has_fsgsbase ? read_fs_base() : (me.ctx ? me.ctx->tls : read_fs_base());
     if (g_amd_svm.available) {
@@ -2016,6 +2030,8 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
         if ((cr0 & (1ULL << 3)) == 0) asm volatile("mov %0, %%cr0" : : "r"(cr0 | (1ULL << 3)) : "memory");
         me.cr0_ts = true;
     }
+    if (state.xcr0 && state.xcr0 != g_xsave_mask) write_xcr0(g_xsave_mask);
+    run->xcr0 = state.xcr0;
     return ok;
 }
 

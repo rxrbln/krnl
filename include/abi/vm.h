@@ -47,6 +47,7 @@ constexpr uint32_t kVmCapMsr          = 1u << 6; // MSR intercept
 constexpr uint32_t kVmCapIommu        = 1u << 7; // IOMMU PCI passthrough (AMD-Vi / VT-d)
 constexpr uint32_t kVmCapNative       = 1u << 9; // guests of the host's own architecture in its supervisor mode (all but x86, which tells its modes)
 constexpr uint32_t kVmCapGicV2        = 1u << 10; // kVmCreateIrqChip makes a GICv2
+constexpr uint32_t kVmCapXsaveAvx     = 1u << 12; // x86: virtual XCR0 with x87, SSE and YMM state
 constexpr uint32_t kVmCapGicV3        = 1u << 11; // kVmCreateIrqChip makes a GICv3
 
 // kVmCreate flags

@@ -62,7 +62,8 @@ struct VmRun {
     uint64_t rflags;       // out
     VmExit   exit;         // out
     uint8_t  cr8;          // in/out: task priority (CR8[3:0] <-> LAPIC TPR[7:4])
-    uint8_t  pad[7];
+    uint8_t  xcr0;         // out: enabled guest state with kVmCapXsaveAvx
+    uint8_t  pad[6];
 };
 
 inline bool vm_exit_writes(const VmExit& e) { return e.io_is_in == 0; } // kVmExitMmio

@@ -10,6 +10,7 @@
 #include "abi/vm.h"
 #include "hal/hal.h"
 #include "hw/x86_regs.h"
+#include "x86_guest_xsave.h"
 #include "x86_nested.h"
 
 namespace hal::x86 {
@@ -213,6 +214,7 @@ struct AmdSvm {
     };
 
     struct Vcpu : hal::Vcpu {
+        GuestXsave   xsave{};
         Vm*          vm = nullptr;
         Vcpu*        next = nullptr;
         uint64_t     vmcb_pa = 0;
@@ -344,7 +346,7 @@ struct AmdSvm {
         pause_filter_thresh = (d & (1u << 12)) != 0u;
         if (max_asid < 2u || !npt_available) return;
 
-        allowed_cr4 = 0x7FFULL; // VME..OSXMMEXCPT (standard on all x86-64 SVM CPUs; VMXE and OSXSAVE stay disallowed)
+        allowed_cr4 = 0x7FFULL; // VME..OSXMMEXCPT (standard on all x86-64 SVM CPUs; OSXSAVE is checked per vCPU)
         cpuid(0u, a, b, c, d);
         const uint32_t max_std = a;
         if (max_std >= 1u) {
@@ -509,7 +511,7 @@ struct AmdSvm {
             !is_canonical(in.fs.base) || !is_canonical(in.gs.base) || !is_canonical(in.ldtr.base) || !is_canonical(in.tr.base) ||
             !is_canonical(in.gdtr.base) || !is_canonical(in.idtr.base)) return false;
         const uint64_t new_cr0 = in.cr0 & ~(kCr0Cd | kCr0Nw);
-        const uint64_t new_cr4 = in.cr4 & ~hw::kCr4Osxsave;
+        const uint64_t new_cr4 = in.cr4 & ~v.xsave.forbidden();
         constexpr uint64_t kAllowedEfer = hw::kEferSce | hw::kEferLme | hw::kEferLma | hw::kEferNxe;
         if ((new_cr0 >> 32) != 0 || (new_cr4 >> 32) != 0 || (new_cr4 & hw::kCr4Vmxe) != 0 || (in.efer & ~kAllowedEfer) != 0) return false;
         if ((new_cr0 & hw::kCr0Pg) && !(new_cr0 & hw::kCr0Pe)) return false;
@@ -684,9 +686,8 @@ struct AmdSvm {
                 v.flush_tlb = false;
                 v.flush_tlb_global = false;
             }
-            if ((vmcb->cr0 & (kCr0Cd | kCr0Nw)) != 0 || (vmcb->cr4 & hw::kCr4Osxsave) != 0) {
+            if ((vmcb->cr0 & (kCr0Cd | kCr0Nw)) != 0) {
                 vmcb->cr0 &= ~(kCr0Cd | kCr0Nw);
-                vmcb->cr4 &= ~hw::kCr4Osxsave;
                 v.dirty |= kCleanCrx;
             }
             vmcb->clean_bits = vmcb_clean ? (~v.dirty & kCleanSupported) : 0u;
@@ -1033,7 +1034,8 @@ private:
             v.dirty |= kCleanCrx;
         } else {
             const uint64_t old_cr4 = vmcb->cr4, efer = vmcb->efer;
-            if ((val & ~allowed_cr4) != 0 ||
+            const uint64_t allowed = allowed_cr4 | (v.xsave.xcr0 ? hw::kCr4Osxsave : 0);
+            if ((val & ~allowed) != 0 ||
                 ((val & hw::kCr4Pcide) && !(efer & hw::kEferLma)) ||
                 ((val & hw::kCr4Pcide) && !(old_cr4 & hw::kCr4Pcide) && (vmcb->cr3 & 0xFFFu) != 0) ||
                 (!(val & hw::kCr4Pae) && (efer & hw::kEferLma))) {
@@ -1078,7 +1080,12 @@ private:
                 v.pending = abi::kVmEventFault | vector | (vector == hw::kVecAc ? abi::kVmEventError | (info << 32) : 0u);
             return true;
         }
-        if ((code >= kExitVmrun && code <= kExitSkinit && code != kExitVmmcall) || (code >= kExitMonitor && code <= kExitXsetbv) || code == kExitInvlpga) {
+        if (code == kExitXsetbv) {
+            if (v.xsave.set(vmcb->cr4, vmcb->cpl, v.regs.rcx, vmcb->rax, v.regs.rdx, v.pending))
+                (void)finish_insn(v, vmcb, 3);
+            return true;
+        }
+        if ((code >= kExitVmrun && code <= kExitSkinit && code != kExitVmmcall) || (code >= kExitMonitor && code < kExitXsetbv) || code == kExitInvlpga) {
             v.pending = abi::kVmEventFault | hw::kVecUd; // CPUID does not report them
             return true;
         }

@@ -10,6 +10,7 @@
 #include "abi/vm.h"
 #include "hal/hal.h"
 #include "hw/x86_regs.h"
+#include "x86_guest_xsave.h"
 #include "x86_nested.h"
 #include "x86_shadow.h"
 #include "x86_vm86.h"
@@ -66,6 +67,7 @@ struct IntelVmx : Vmcs {
     };
 
     struct Vcpu : hal::Vcpu {
+        GuestXsave   xsave{};
         Vm*          vm = nullptr;
         Vcpu*        next = nullptr;
         bool         vm86_emul = false; // Pre-Westmere VT-x: running real-mode via guest VM86
@@ -589,8 +591,8 @@ struct IntelVmx : Vmcs {
         vmwrite(kVmcsCr0Shadow, cr0);
         vmwrite(kVmcsGuestCr0, ((cr0 & ~(kCr0Cd | kCr0Nw)) | force1) & cr0_fixed1);
         vmwrite(kVmcsCr4Mask, vcpu.unpaged ? ~0ULL : shadowed ? f4 | kPagingCr4 | hw::kCr4Osxsave : f4 | hw::kCr4Osxsave);
-        vmwrite(kVmcsCr4Shadow, cr4 & ~hw::kCr4Osxsave);
-        cr4 &= ~hw::kCr4Osxsave;
+        cr4 &= ~vcpu.xsave.forbidden();
+        vmwrite(kVmcsCr4Shadow, cr4);
         if (shadowed) {
             cr4 &= ~(kPagingCr4 | hw::kCr4Pcide);
         } else if (vcpu.unpaged) {
@@ -876,7 +878,7 @@ struct IntelVmx : Vmcs {
                 !is_canonical(in.gdtr.base) || !is_canonical(in.idtr.base)) return false;
         }
         const uint64_t new_cr0 = in.cr0 & ~(kCr0Cd | kCr0Nw);
-        const uint64_t new_cr4 = in.cr4 & ~hw::kCr4Osxsave;
+        const uint64_t new_cr4 = in.cr4 & ~vcpu.xsave.forbidden();
         constexpr uint64_t kAllowedEfer = hw::kEferSce | hw::kEferLme | hw::kEferLma | hw::kEferNxe;
         if ((new_cr0 >> 32) != 0 || (new_cr4 >> 32) != 0 || (new_cr4 & hw::kCr4Vmxe) != 0 || (in.efer & ~kAllowedEfer) != 0) return false;
         if ((new_cr0 & hw::kCr0Pg) && !(new_cr0 & hw::kCr0Pe)) return false;
@@ -1422,6 +1424,10 @@ private:
             (void)finish_insn(ec);
             out->reason = abi::kVmExitIntr;
             return false;
+        case kExitXsetbv:
+            if (vcpu.xsave.set(guest_cr4(vcpu), vmread(kVmcsGuestCsSel) & 3u, vcpu.regs.rcx,
+                               vcpu.regs.rax, vcpu.regs.rdx, vcpu.pending)) (void)finish_insn(ec);
+            return true;
         case kExitTripleFault:
             out->reason = abi::kVmExitShutdown;
             return false;
@@ -1550,7 +1556,7 @@ private:
         }
         default:
             if ((raw_reason >= kExitVmxFirst && raw_reason <= kExitVmxLast) || raw_reason == kExitGetsec || raw_reason == kExitMwaitInsn ||
-                raw_reason == kExitMonitorInsn || raw_reason == kExitInvept || raw_reason == kExitInvvpid || raw_reason == kExitXsetbv) {
+                raw_reason == kExitMonitorInsn || raw_reason == kExitInvept || raw_reason == kExitInvvpid) {
                 vcpu.pending = abi::kVmEventFault | hw::kVecUd; // CPUID does not report them
                 return true;
             }
@@ -1602,7 +1608,7 @@ private:
             cr0 = v;
         } else if (cr == 3u) cr3 = v & ~(1ULL << 63);
         else if (cr == 4u) {
-            const uint64_t allowed_cr4 = cr4_fixed1 & ~(hw::kCr4Vmxe | hw::kCr4Osxsave);
+            const uint64_t allowed_cr4 = cr4_fixed1 & ~(hw::kCr4Vmxe | vcpu.xsave.forbidden());
             if ((v & ~allowed_cr4) != 0 ||
                 ((v & hw::kCr4Pcide) && !(efer & hw::kEferLma)) ||
                 ((v & hw::kCr4Pcide) && !(old_cr4 & hw::kCr4Pcide) && (cr3 & 0xFFFu) != 0) ||
