@@ -753,7 +753,8 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     constexpr uint32_t kPipeStencil = abi::kDrmCapPipe | abi::kDrmCapStencil;
     const bool z24 = (want_depth == 16 && !sw_display(g.caps))
         ? false
-        : ((g.caps & abi::kDrmCapDepth24) != 0u || (g.caps & kPipeStencil) == kPipeStencil || sw_display(g.caps));
+        : ((g.caps & abi::kDrmCapDepth24) != 0u || (g.caps & kPipeStencil) == kPipeStencil || sw_display(g.caps) ||
+           ((g.caps & abi::kDrmCapPipe) && (pipe_fmt_caps_of(g, abi::PipeFmt::kZ24UnormS8Uint) & abi::kFmtCapRender)));
     abi::DrmReq zgc{};
     zgc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     zgc.flags = abi::kGemFlagVram | (z24 ? abi::kGemFlagDepth24S8 : abi::kGemFlagDepth);

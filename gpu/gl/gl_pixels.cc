@@ -298,6 +298,7 @@ abi::PipeFmt ds_fmt(GLenum ifmt) {
 }
 
 DsTexel ds_load(abi::PipeFmt f, const uint32_t* p) {
+    if (f == abi::PipeFmt::kZ16Unorm) return {(p[0] & 0xffffu) / 65535.0, 0u};
     if (fmt_words(f) == 1u) return {(p[0] & 0xffffffu) / kD24, p[0] >> 24};
     float z;
     __builtin_memcpy(&z, p, 4);

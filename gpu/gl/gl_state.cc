@@ -1016,7 +1016,7 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         window_color_bits(g, bits);
         params[0] = bits[pname == GL_RED_BITS ? 0 : pname == GL_GREEN_BITS ? 1 : pname == GL_BLUE_BITS ? 2 : 3];
     } else if (pname == GL_DEPTH_BITS) {
-        params[0] = (g.z_is_24s8 || has_glsl(g)) ? 24 : 16;
+        params[0] = g.z_is_24s8 ? 24 : 16;
     } else if (pname == GL_STENCIL_BITS) {
         params[0] = (g.z_is_24s8 || has_glsl(g) || (g.caps & abi::kDrmCapStencil)) ? stencil_bits(g) : 0;
     } else if (pname == GL_SAMPLES || pname == GL_SAMPLE_BUFFERS) {
