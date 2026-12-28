@@ -463,34 +463,15 @@ uint32_t Win::u32_send_message_a(Machine&, abi::x86::VmRegs& regs) {
     HandleObj* o = get_handle(hwnd, HandleKind::kWindow);
     if (!o || !o->wnd) return 0;
     if (!o->wnd->wndproc) {
-        // Built-in control (dialog child EDIT/STATIC/BUTTON)
-        if (msg == 0x000Cu /* WM_SETTEXT */) {
-            o->wnd->title = read_cstr(lp);
-            for (DialogState& d : _dlg_stack) {
-                for (DlgCtrl& c : d.ctrls) if (c.hwnd == hwnd) { c.text = o->wnd->title; d.dirty = true; }
+        // Built-in control (dialog child EDIT/STATIC/BUTTON/PROGRESS)
+        for (DialogState& d : _dlg_stack) {
+            for (DlgCtrl& c : d.ctrls) {
+                if (c.hwnd == hwnd) return handle_ctrl_msg(d, c, msg, wp, lp);
             }
-            return 1u;
         }
+        if (msg == 0x000Cu /* WM_SETTEXT */) { o->wnd->title = read_cstr(lp); return 1u; }
         if (msg == 0x000Du /* WM_GETTEXT */) return write_cstr(lp, wp, o->wnd->title);
         if (msg == 0x000Eu /* WM_GETTEXTLENGTH */) return static_cast<uint32_t>(o->wnd->title.size());
-        if (msg == 0x00C5u /* EM_SETLIMITTEXT */) {
-            for (DialogState& d : _dlg_stack) {
-                for (DlgCtrl& c : d.ctrls) if (c.hwnd == hwnd) c.max_chars = wp ? wp : 256u;
-            }
-            return 1u;
-        }
-        if (msg == 0x00F0u /* BM_GETCHECK */) {
-            for (const DialogState& d : _dlg_stack) {
-                for (const DlgCtrl& c : d.ctrls) if (c.hwnd == hwnd) return c.checked ? 1u : 0u;
-            }
-            return 0u;
-        }
-        if (msg == 0x00F1u /* BM_SETCHECK */) {
-            for (DialogState& d : _dlg_stack) {
-                for (DlgCtrl& c : d.ctrls) if (c.hwnd == hwnd) { c.checked = wp != 0u; d.dirty = true; }
-            }
-            return 0u;
-        }
         return 0u;
     }
     if (o->wnd->wndproc == _def_wndproc_va) return 0;
@@ -549,13 +530,6 @@ uint32_t Win::u32_set_cursor_pos(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::u32_show_cursor(Machine&, abi::x86::VmRegs& regs) { return arg(regs, 0) ? 0u : 0xFFFFFFFFu; }
-
-uint32_t Win::u32_message_box_a(Machine&, abi::x86::VmRegs& regs) {
-    const std::string text = read_cstr(arg(regs, 1));
-    const std::string cap  = read_cstr(arg(regs, 2));
-    fprintf(stderr, "vrtl[win:MsgBox] [%s]: %s\n", cap.c_str(), text.c_str());
-    return 1u; // IDOK
-}
 
 uint32_t Win::u32_get_dc(Machine&, abi::x86::VmRegs& regs) {
     HandleObj o; o.kind = HandleKind::kDc; o.aux0 = arg(regs, 0);

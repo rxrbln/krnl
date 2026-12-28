@@ -243,6 +243,7 @@ public:
     void exit_current_thread(Machine& machine, abi::x86::VmRegs& regs, uint32_t code);
     void handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs);
     void render_active_dialog();
+    void maybe_render_active_dialog(bool force = false);
     void present_gdi_bitmap(const GdiBitmap& src, int32_t dx, int32_t dy, int32_t w, int32_t h, int32_t sx, int32_t sy);
     void present_gdi_bitmap_stretch(const GdiBitmap& src, int32_t dx, int32_t dy, int32_t dw, int32_t dh,
                                     int32_t sx, int32_t sy, int32_t sw, int32_t sh);
@@ -325,13 +326,17 @@ private:
     };
     struct DlgCtrl {
         uint16_t id = 0;
-        uint16_t atom = 0; // 0x80=BUTTON, 0x81=EDIT, 0x82=STATIC, 0x83=LISTBOX, 0x85=COMBOBOX
+        uint16_t atom = 0; // 0x80=BUTTON, 0x81=EDIT, 0x82=STATIC, 0x83=LISTBOX, 0x85=COMBOBOX, 0x86=PROGRESS
         int32_t  x = 0, y = 0, w = 0, h = 0;
         uint32_t style = 0;
         uint32_t hwnd = 0;
         std::string text;
         bool checked = false;
         uint32_t max_chars = 256u;
+        int32_t  prog_min = 0;
+        int32_t  prog_max = 100;
+        int32_t  prog_pos = 0;
+        int32_t  prog_step = 10;
     };
     struct DialogState {
         uint32_t hdlg = 0;
@@ -366,6 +371,9 @@ private:
         uint32_t next_fire_ms = 0;
         uint32_t timer_proc = 0;
     };
+
+    uint32_t handle_ctrl_msg(DialogState& d, DlgCtrl& c, uint32_t msg, uint32_t wp, uint32_t lp);
+    uint64_t _last_dlg_render_ns = 0;
 
     uint32_t emit_thunk_stub(uint32_t id, uint8_t arg_count, bool is_cdecl);
     uint32_t api_unimplemented(Machine&, abi::x86::VmRegs&);

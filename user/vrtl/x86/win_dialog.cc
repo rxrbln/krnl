@@ -15,15 +15,25 @@ namespace {
 constexpr uint32_t kWmGetText       = 0x000Du;
 constexpr uint32_t kWmGetTextLength = 0x000Eu;
 constexpr uint32_t kWmSetText       = 0x000Cu;
+constexpr uint32_t kWmPaint         = 0x000Fu;
 constexpr uint32_t kWmClose         = 0x0010u;
 constexpr uint32_t kWmKeyDown       = 0x0100u;
 constexpr uint32_t kWmChar          = 0x0102u;
 constexpr uint32_t kWmInitDialog    = 0x0110u;
 constexpr uint32_t kWmCommand       = 0x0111u;
+constexpr uint32_t kWmTimer         = 0x0113u;
 constexpr uint32_t kWmLButtonDown   = 0x0201u;
 constexpr uint32_t kEmSetLimitText  = 0x00C5u;
 constexpr uint32_t kBmGetCheck      = 0x00F0u;
 constexpr uint32_t kBmSetCheck      = 0x00F1u;
+constexpr uint32_t kPbmSetRange     = 0x0401u;
+constexpr uint32_t kPbmSetPos       = 0x0402u;
+constexpr uint32_t kPbmDeltaPos     = 0x0403u;
+constexpr uint32_t kPbmSetStep      = 0x0404u;
+constexpr uint32_t kPbmStepIt       = 0x0405u;
+constexpr uint32_t kPbmSetRange32   = 0x0406u;
+constexpr uint32_t kPbmGetRange     = 0x0407u;
+constexpr uint32_t kPbmGetPos       = 0x0408u;
 
 // Minimal compact 5x7 ASCII font (0x20..0x7E) stored as 5 column bytes per glyph (LSB = top row)
 const uint8_t kFont5x7[95][5] = {
@@ -252,8 +262,9 @@ uint32_t Win::u32_dialog_box_param_a(Machine&, abi::x86::VmRegs& regs) {
             if (cl == "button") c.atom = 0x0080u;
             else if (cl == "edit") c.atom = 0x0081u;
             else if (cl == "static") c.atom = 0x0082u;
-            else if (cl == "listbox") c.atom = 0x0083u;
+            else if (cl == "listbox" || cl == "systreeview32") c.atom = 0x0083u;
             else if (cl == "combobox") c.atom = 0x0085u;
+            else if (cl == "msctls_progress32" || cl == "msctls_progress") c.atom = 0x0086u;
             else c.atom = 0x0082u;
         }
         c.text = read_dlg_sz_or_ord(*this, rva, off, rsz);
@@ -328,7 +339,8 @@ void Win::render_active_dialog() {
     fill_rect(_pic, dlg.x, dlg.y, dlg.w, dlg.h, 0xFFC0C0C0u);
     draw_bevel(_pic, dlg.x, dlg.y, dlg.w, dlg.h, false);
     fill_rect(_pic, dlg.x + 3, dlg.y + 3, dlg.w - 6, 18, 0xFF000080u);
-    draw_text(_pic, dlg.x + 8, dlg.y + 8, dlg.w - 16, 10, dlg.title, 0xFFFFFFFFu);
+    const std::string title = dlg.title.empty() ? "Setup" : dlg.title;
+    draw_text(_pic, dlg.x + 8, dlg.y + 8, dlg.w - 16, 10, title, 0xFFFFFFFFu);
 
     const int32_t ox = dlg.x + 8;
     const int32_t oy = dlg.y + 24;
@@ -343,6 +355,26 @@ void Win::render_active_dialog() {
             if (focused) shown.push_back('_');
             draw_text(_pic, cx + 4, cy + 4, c.w - 8, c.h - 4, shown, 0xFF000000u);
             if (focused) draw_bevel(_pic, cx - 1, cy - 1, c.w + 2, c.h + 2, false);
+        } else if (c.atom == 0x0086u) { // PROGRESS BAR (msctls_progress32)
+            fill_rect(_pic, cx, cy, c.w, c.h, 0xFFE0E0E0u);
+            draw_bevel(_pic, cx, cy, c.w, c.h, true);
+            const int64_t span = static_cast<int64_t>(c.prog_max) - static_cast<int64_t>(c.prog_min);
+            int64_t rel = static_cast<int64_t>(c.prog_pos) - static_cast<int64_t>(c.prog_min);
+            if (rel < 0) rel = 0;
+            if (span > 0 && rel > span) rel = span;
+            const int32_t inner_w = c.w > 4 ? c.w - 4 : 0;
+            const int32_t inner_h = c.h > 4 ? c.h - 4 : 0;
+            const int32_t fill_w = (span > 0 && inner_w > 0) ? static_cast<int32_t>((rel * inner_w) / span) : 0;
+            if (fill_w > 0 && inner_h > 0) {
+                for (int32_t bx = 0; bx < fill_w; bx += 10) {
+                    const int32_t bw = (bx + 8 <= fill_w) ? 8 : (fill_w - bx);
+                    fill_rect(_pic, cx + 2 + bx, cy + 2, bw, inner_h, 0xFF000080u);
+                }
+            }
+        } else if (c.atom == 0x0083u) { // LISTBOX / TREEVIEW
+            fill_rect(_pic, cx, cy, c.w, c.h, 0xFFFFFFFFu);
+            draw_bevel(_pic, cx, cy, c.w, c.h, true);
+            if (!c.text.empty()) draw_text(_pic, cx + 4, cy + 4, c.w - 8, c.h - 8, c.text, 0xFF000000u);
         } else if (c.atom == 0x0080u) { // BUTTON
             const uint32_t btype = c.style & 0x0Fu;
             if (btype == 2u || btype == 3u || btype == 4u || btype == 9u) { // checkbox / radio
@@ -359,7 +391,105 @@ void Win::render_active_dialog() {
             draw_text(_pic, cx, cy, c.w, c.h, c.text, 0xFF000000u);
         }
     }
+    _last_dlg_render_ns = qpc_now() * 1000ull;
     _window->show(_pic, false);
+}
+
+void Win::maybe_render_active_dialog(bool force) {
+    if (_dlg_stack.empty() || !_dlg_stack.back().dirty) return;
+    const uint64_t now_ns = qpc_now() * 1000ull;
+    if (force || now_ns - _last_dlg_render_ns >= 33'000'000ull) {
+        render_active_dialog();
+    }
+}
+
+uint32_t Win::u32_message_box_a(Machine&, abi::x86::VmRegs& regs) {
+    const std::string text = read_cstr(arg(regs, 1), 2048u);
+    const std::string cap  = read_cstr(arg(regs, 2), 256u);
+    const uint32_t utype   = arg(regs, 3);
+    fprintf(stderr, "vrtl[win:MsgBox] [%s]: %s\n", cap.c_str(), text.c_str());
+
+    const uint32_t btn_type = utype & 0x0Fu;
+    const uint32_t headless_ret = (btn_type == 3u || btn_type == 4u) ? 6u /* IDYES */ : 1u /* IDOK */;
+    if (!_allow_window || (!_window && !Window::possible(_vm.ring()))) {
+        return headless_ret;
+    }
+
+    DialogState dlg;
+    dlg.dlg_proc = 0u; // Built-in modal MessageBox (handled directly by handle_dialog_loop)
+    dlg.saved_rip = rd32(static_cast<uint32_t>(regs.rsp));
+    dlg.saved_rsp = static_cast<uint32_t>(regs.rsp) + 4u + 4u * 4u;
+    dlg.title = cap.empty() ? "Message" : cap;
+
+    // Estimate wrapped line count at ~68 chars per line (420px text width, 6px/char)
+    int32_t lines = 1, col = 0;
+    for (char ch : text) {
+        if (ch == '\r') continue;
+        if (ch == '\n' || col >= 68) { ++lines; col = 0; }
+        else ++col;
+    }
+    if (lines < 2) lines = 2;
+    if (lines > 24) lines = 24;
+    const int32_t text_w = 420;
+    const int32_t text_h = lines * 10 + 12;
+    dlg.w = text_w + 28;
+    dlg.h = text_h + 68;
+    if (dlg.h < 110) dlg.h = 110;
+    if (dlg.h > 420) dlg.h = 420;
+    dlg.x = (640 - dlg.w) / 2;
+    dlg.y = (480 - dlg.h) / 2;
+
+    {
+        auto wnd = std::make_unique<WinWnd>();
+        wnd->class_name = "#32770";
+        wnd->title = dlg.title;
+        wnd->x = dlg.x; wnd->y = dlg.y; wnd->w = dlg.w; wnd->h = dlg.h;
+        wnd->visible = true;
+        HandleObj ho;
+        ho.kind = HandleKind::kWindow;
+        ho.wnd = std::move(wnd);
+        dlg.hdlg = alloc_handle(std::move(ho));
+    }
+
+    auto add_ctrl = [&](uint16_t id, uint16_t atom, int32_t x, int32_t y, int32_t w, int32_t h, const std::string& t) {
+        DlgCtrl c;
+        c.id = id; c.atom = atom; c.x = x; c.y = y; c.w = w; c.h = h; c.text = t;
+        auto cw = std::make_unique<WinWnd>();
+        cw->title = t; cw->x = x; cw->y = y; cw->w = w; cw->h = h; cw->user_data = id; cw->visible = true;
+        HandleObj cho; cho.kind = HandleKind::kWindow; cho.wnd = std::move(cw);
+        c.hwnd = alloc_handle(std::move(cho));
+        dlg.ctrls.push_back(std::move(c));
+    };
+
+    add_ctrl(0xFFFFu, 0x0082u, 6, 8, text_w, dlg.h - 68, text);
+
+    struct BtnSpec { uint16_t id; const char* label; };
+    std::vector<BtnSpec> btns;
+    switch (btn_type) {
+    case 1u: btns = {{1u, "OK"}, {2u, "Cancel"}}; break;                         // MB_OKCANCEL
+    case 2u: btns = {{3u, "Abort"}, {4u, "Retry"}, {5u, "Ignore"}}; break;       // MB_ABORTRETRYIGNORE
+    case 3u: btns = {{6u, "Yes"}, {7u, "No"}, {2u, "Cancel"}}; break;            // MB_YESNOCANCEL
+    case 4u: btns = {{6u, "Yes"}, {7u, "No"}}; break;                            // MB_YESNO
+    case 5u: btns = {{4u, "Retry"}, {2u, "Cancel"}}; break;                      // MB_RETRYCANCEL
+    default: btns = {{1u, "OK"}}; break;                                         // MB_OK
+    }
+    const int32_t bw = 76, bh = 24, gap = 10;
+    const int32_t total_bw = static_cast<int32_t>(btns.size()) * bw + static_cast<int32_t>(btns.size() - 1u) * gap;
+    int32_t bx = (dlg.w - 16 - total_bw) / 2;
+    const int32_t by = dlg.h - 24 - bh - 10;
+    dlg.focus_idx = static_cast<int32_t>(dlg.ctrls.size());
+    for (const BtnSpec& b : btns) {
+        add_ctrl(b.id, 0x0080u, bx, by, bw, bh, b.label);
+        bx += bw + gap;
+    }
+
+    dlg.saved_bg = _pic.pixels;
+    dlg.saved_bg_w = _pic.width;
+    dlg.saved_bg_h = _pic.height;
+    _dlg_stack.push_back(std::move(dlg));
+    regs.rip = _dlg_loop_stub_va;
+    regs.rsp = _dlg_stack.back().saved_rsp;
+    return 0u;
 }
 
 void Win::handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs) {
@@ -414,8 +544,30 @@ void Win::handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs) {
             dlg.result = 2u;
             return;
         }
+        if (m.msg == kWmTimer) {
+            if (m.lparam != 0) {
+                const uint32_t args[4] = {m.hwnd, kWmTimer, m.wparam, tick_ms()};
+                invoke_callback(regs, m.lparam, args, 4u, false);
+                return;
+            }
+            if (m.hwnd == dlg.hdlg && dlg.dlg_proc) {
+                const uint32_t args[4] = {dlg.hdlg, kWmTimer, m.wparam, 0u};
+                invoke_callback(regs, dlg.dlg_proc, args, 4u);
+                return;
+            }
+            if (HandleObj* o = get_handle(m.hwnd, HandleKind::kWindow); o && o->wnd && o->wnd->wndproc && o->wnd->wndproc != _def_wndproc_va) {
+                const uint32_t args[4] = {m.hwnd, kWmTimer, m.wparam, 0u};
+                invoke_callback(regs, o->wnd->wndproc, args, 4u, false);
+                return;
+            }
+            continue;
+        }
+        if (m.msg == kWmPaint) {
+            if (m.hwnd == dlg.hdlg) dlg.dirty = true;
+            continue;
+        }
         if (m.hwnd == dlg.hdlg && m.msg >= 0x0400u) {
-            // Forward posted WM_USER / WM_APP messages (e.g. worker thread completion) to DlgProc
+            // Forward posted WM_USER / WM_APP messages (e.g. worker thread completion / progress) to DlgProc
             if (dlg.dlg_proc) {
                 const uint32_t args[4] = {dlg.hdlg, m.msg, m.wparam, m.lparam};
                 invoke_callback(regs, dlg.dlg_proc, args, 4u);
@@ -423,9 +575,16 @@ void Win::handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs) {
             }
         }
         if (m.msg == kWmKeyDown) {
-            if (m.wparam == 0x1Bu) { // Escape -> IDCANCEL
-                const uint32_t args[4] = {dlg.hdlg, kWmCommand, 2u, 0u};
-                if (dlg.dlg_proc) invoke_callback(regs, dlg.dlg_proc, args, 4u);
+            if (m.wparam == 0x1Bu) { // Escape -> IDCANCEL (or single button for MB_OK)
+                if (dlg.dlg_proc) {
+                    const uint32_t args[4] = {dlg.hdlg, kWmCommand, 2u, 0u};
+                    invoke_callback(regs, dlg.dlg_proc, args, 4u);
+                } else {
+                    uint32_t esc_id = 1u;
+                    for (const DlgCtrl& c : dlg.ctrls) if (c.atom == 0x0080u && c.id == 2u) esc_id = 2u;
+                    dlg.ended = true;
+                    dlg.result = esc_id;
+                }
                 return;
             }
             if (m.wparam == 0x09u && !dlg.ctrls.empty()) { // Tab -> cycle EDIT/BUTTON focus
@@ -450,8 +609,13 @@ void Win::handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs) {
                     cmd_id = dlg.ctrls[static_cast<size_t>(dlg.focus_idx)].id;
                     cmd_hwnd = dlg.ctrls[static_cast<size_t>(dlg.focus_idx)].hwnd;
                 }
-                const uint32_t args[4] = {dlg.hdlg, kWmCommand, cmd_id, cmd_hwnd};
-                if (dlg.dlg_proc) invoke_callback(regs, dlg.dlg_proc, args, 4u);
+                if (dlg.dlg_proc) {
+                    const uint32_t args[4] = {dlg.hdlg, kWmCommand, cmd_id, cmd_hwnd};
+                    invoke_callback(regs, dlg.dlg_proc, args, 4u);
+                } else {
+                    dlg.ended = true;
+                    dlg.result = cmd_id;
+                }
                 return;
             } else if (m.msg == kWmKeyDown && dlg.focus_idx >= 0) {
                 uint32_t ch = m.ch;
@@ -492,8 +656,13 @@ void Win::handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs) {
                         const uint32_t btype = c.style & 0x0Fu;
                         if (btype == 2u || btype == 3u) c.checked = !c.checked;
                         dlg.dirty = true;
-                        const uint32_t args[4] = {dlg.hdlg, kWmCommand, c.id, c.hwnd};
-                        if (dlg.dlg_proc) invoke_callback(regs, dlg.dlg_proc, args, 4u);
+                        if (dlg.dlg_proc) {
+                            const uint32_t args[4] = {dlg.hdlg, kWmCommand, c.id, c.hwnd};
+                            invoke_callback(regs, dlg.dlg_proc, args, 4u);
+                        } else {
+                            dlg.ended = true;
+                            dlg.result = c.id;
+                        }
                         return;
                     }
                     break;
@@ -559,11 +728,80 @@ uint32_t Win::u32_set_dlg_item_text_a(Machine&, abi::x86::VmRegs& regs) {
                     c.text = txt;
                     if (HandleObj* ho = get_handle(c.hwnd, HandleKind::kWindow); ho && ho->wnd) ho->wnd->title = txt;
                     d.dirty = true;
+                    maybe_render_active_dialog(false);
                     return 1u;
                 }
             }
         }
     }
+    return 0u;
+}
+
+uint32_t Win::handle_ctrl_msg(DialogState& d, DlgCtrl& c, uint32_t msg, uint32_t wp, uint32_t lp) {
+    if (msg == kWmSetText) {
+        c.text = read_cstr(lp);
+        if (HandleObj* ho = get_handle(c.hwnd, HandleKind::kWindow); ho && ho->wnd) ho->wnd->title = c.text;
+        d.dirty = true;
+        maybe_render_active_dialog(false);
+        return 1u;
+    }
+    if (msg == kWmGetText) return write_cstr(lp, wp, c.text);
+    if (msg == kWmGetTextLength) return static_cast<uint32_t>(c.text.size());
+    if (msg == kEmSetLimitText) { c.max_chars = wp ? wp : 256u; return 1u; }
+    if (msg == kBmGetCheck) return c.checked ? 1u : 0u;
+    if (msg == kBmSetCheck) { c.checked = wp != 0u; d.dirty = true; maybe_render_active_dialog(false); return 0u; }
+    if (msg == kPbmSetRange) {
+        const uint32_t prev = (static_cast<uint32_t>(c.prog_min) & 0xFFFFu) | ((static_cast<uint32_t>(c.prog_max) & 0xFFFFu) << 16);
+        c.prog_min = static_cast<int32_t>(lp & 0xFFFFu);
+        c.prog_max = static_cast<int32_t>((lp >> 16) & 0xFFFFu);
+        if (c.prog_max <= c.prog_min) c.prog_max = c.prog_min + 100;
+        d.dirty = true;
+        maybe_render_active_dialog(false);
+        return prev;
+    }
+    if (msg == kPbmSetRange32) {
+        c.prog_min = static_cast<int32_t>(wp);
+        c.prog_max = static_cast<int32_t>(lp);
+        if (c.prog_max <= c.prog_min) c.prog_max = c.prog_min + 100;
+        d.dirty = true;
+        maybe_render_active_dialog(false);
+        return 0u;
+    }
+    if (msg == kPbmSetPos) {
+        const uint32_t prev = static_cast<uint32_t>(c.prog_pos);
+        c.prog_pos = static_cast<int32_t>(wp);
+        d.dirty = true;
+        maybe_render_active_dialog(false);
+        return prev;
+    }
+    if (msg == kPbmDeltaPos) {
+        const uint32_t prev = static_cast<uint32_t>(c.prog_pos);
+        c.prog_pos += static_cast<int32_t>(wp);
+        d.dirty = true;
+        maybe_render_active_dialog(false);
+        return prev;
+    }
+    if (msg == kPbmSetStep) {
+        const uint32_t prev = static_cast<uint32_t>(c.prog_step);
+        c.prog_step = static_cast<int32_t>(wp);
+        return prev;
+    }
+    if (msg == kPbmStepIt) {
+        const uint32_t prev = static_cast<uint32_t>(c.prog_pos);
+        c.prog_pos += c.prog_step;
+        if (c.prog_pos > c.prog_max) c.prog_pos = c.prog_min;
+        d.dirty = true;
+        maybe_render_active_dialog(false);
+        return prev;
+    }
+    if (msg == kPbmGetRange) {
+        if (lp && gptr(lp, 8u)) {
+            wr32(lp + 0u, static_cast<uint32_t>(c.prog_min));
+            wr32(lp + 4u, static_cast<uint32_t>(c.prog_max));
+        }
+        return static_cast<uint32_t>(wp ? c.prog_min : c.prog_max);
+    }
+    if (msg == kPbmGetPos) return static_cast<uint32_t>(c.prog_pos);
     return 0u;
 }
 
@@ -573,18 +811,7 @@ uint32_t Win::u32_send_dlg_item_msg_a(Machine&, abi::x86::VmRegs& regs) {
         if (d.hdlg != hdlg) continue;
         for (DlgCtrl& c : d.ctrls) {
             if (c.id != id) continue;
-            if (msg == kWmSetText) {
-                c.text = read_cstr(lp);
-                if (HandleObj* ho = get_handle(c.hwnd, HandleKind::kWindow); ho && ho->wnd) ho->wnd->title = c.text;
-                d.dirty = true;
-                return 1u;
-            }
-            if (msg == kWmGetText) return write_cstr(lp, wp, c.text);
-            if (msg == kWmGetTextLength) return static_cast<uint32_t>(c.text.size());
-            if (msg == kEmSetLimitText) { c.max_chars = wp ? wp : 256u; return 1u; }
-            if (msg == kBmGetCheck) return c.checked ? 1u : 0u;
-            if (msg == kBmSetCheck) { c.checked = wp != 0u; d.dirty = true; return 0u; }
-            return 0u;
+            return handle_ctrl_msg(d, c, msg, wp, lp);
         }
     }
     return 0u;

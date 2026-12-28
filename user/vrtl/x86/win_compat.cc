@@ -1643,12 +1643,14 @@ uint32_t Win::u32_get_window_text_a(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::u32_set_window_text_a(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t hwnd = arg(regs, 0);
     const std::string txt = read_cstr(arg(regs, 1));
+    bool hit_dlg = false;
     for (DialogState& d : _dlg_stack) {
-        if (d.hdlg == hwnd) { d.title = txt; d.dirty = true; }
+        if (d.hdlg == hwnd) { d.title = txt; d.dirty = true; hit_dlg = true; }
         for (DlgCtrl& c : d.ctrls) {
-            if (c.hwnd == hwnd) { c.text = txt; d.dirty = true; }
+            if (c.hwnd == hwnd) { c.text = txt; d.dirty = true; hit_dlg = true; }
         }
     }
+    if (hit_dlg) maybe_render_active_dialog(false);
     HandleObj* h = get_handle(hwnd, HandleKind::kWindow);
     if (!h || !h->wnd) return 0u;
     h->wnd->title = txt;
