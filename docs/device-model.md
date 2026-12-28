@@ -67,6 +67,17 @@ on the way to them: `/dev/snd` exists because `snd-srv` serves `/dev/snd/seq`.
 
 `scripts/test-dev.py` tests this in QEMU.
 
+### AMD-Vi DMA faults
+
+On AMD-Vi, `cat /dev/iommu` shows the total number of I/O page faults and the most recent fault
+(`last_code=0x2`). After the two summary lines, each `DMA` row identifies a requester by PCI
+segment, bus, device and function. For example, `0000:02:00.0` is device 0 on bus 2 of segment 0.
+Compare `faults` before and after exercising the device. The latest fault for that requester
+supplies `info` (the second 32-bit event word) and `addr` (the faulting DMA address).
+
+The first eight requesters keep their rows. `untracked_faults` counts faults from additional
+requesters. Reading the file leaves the counts intact.
+
 ### Who may open a device
 
 Only uid 0 may open a path in `/dev`, unless its server passes other permissions to `kServe` (`usr::with_mode()`): sensors, battery and `/dev/drivers` are readable for all, screens and cameras belong to the group `video`, sound to `audio`, and keyboard, mouse and joystick to `input`. The kernel checks this when the file is opened. A new driver is therefore closed to normal users until somebody decides otherwise. See [users.md](users.md).

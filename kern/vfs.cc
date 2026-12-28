@@ -3138,6 +3138,13 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         out.fmt("\nvm=%s caps=0x%x rev=%u max_vcpus=%u max_gpa=0x%llx\n",
                 abi::vm_backend_name(vc.backend), vc.caps, vc.revision, vc.max_vcpus,
                 static_cast<unsigned long long>(vc.max_gpa));
+        for (const auto& source : st.fault_log.sources) {
+            if (!source.count) break;
+            out.fmt("DMA %04x:%02x:%02x.%x faults=%u info=0x%08x addr=0x%llx\n",
+                    source.segment, source.bdf >> 8, (source.bdf >> 3) & 31, source.bdf & 7,
+                    source.count, source.info, static_cast<unsigned long long>(source.address));
+        }
+        if (st.fault_log.untracked) out.fmt("DMA untracked_faults=%u\n", st.fault_log.untracked);
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcVersion) {

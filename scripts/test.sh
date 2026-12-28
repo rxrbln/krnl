@@ -720,6 +720,12 @@ g++ -std=c++20 -g -O1 -Wall -Wextra -Wno-missing-field-initializers -fsanitize=a
 build/test-cpu-power
 rm -f build/test-cpu-power
 
+echo "=== AMD-Vi fault reporting (host) ==="
+g++ -std=c++20 -O2 -Wall -Wextra -fsanitize=undefined -fno-sanitize-recover=undefined -Iinclude \
+    -o build/test-amd-faults scripts/test-amd-faults.cc
+build/test-amd-faults
+rm -f build/test-amd-faults
+
 echo "=== Intel performance counters (host) ==="
 g++ -std=c++20 -g -O1 -Wall -Wextra -Wno-missing-field-initializers -fsanitize=address,undefined \
     -fno-sanitize-recover=undefined -Iinclude -I. -o build/test-llc scripts/test-llc.cc

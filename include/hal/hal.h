@@ -365,6 +365,16 @@ enum class MemCacheType : uint8_t {
     kWriteBack    = 6,
 };
 
+struct IommuFaultLog {
+    struct Source {
+        uint16_t segment = 0, bdf = 0;
+        uint32_t count = 0, info = 0;
+        uint64_t address = 0;
+    };
+    Source sources[8]{};
+    uint32_t untracked = 0;
+};
+
 struct IommuStatus {
     const char* kind = "none";
     uint32_t units = 0;
@@ -374,6 +384,7 @@ struct IommuStatus {
     uint32_t last_event_code = 0;
     uint16_t last_event_bdf = 0;
     uint64_t last_event_addr = 0;
+    IommuFaultLog fault_log{};
 };
 
 // Direct-call operations table exported by the same-privilege HAL.

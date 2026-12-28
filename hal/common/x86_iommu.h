@@ -114,6 +114,8 @@ struct AmdIommu {
     size_t   unit_count = 0;
     Domain   domains[kMaxDomains]{};
     uint32_t ivmd_count = 0;
+    static constexpr uint32_t kIoPageFault = 2;
+    IommuFaultLog fault_log{};
     uint32_t faults = 0;
     uint16_t last_fault_bdf = 0;
     uint64_t last_fault_addr = 0;
@@ -502,6 +504,24 @@ struct AmdIommu {
         if (dom_id != 0) inval_pages(dom_id, 0, true);
     }
 
+    // Keep the first eight requesters, even during a fault storm. Count
+    // faults beyond the table without evicting an earlier device.
+    void record_fault(uint16_t segment, uint16_t bdf, uint32_t info, uint64_t address) {
+        ++faults;
+        last_fault_bdf = bdf;
+        last_fault_addr = address;
+        for (auto& source : fault_log.sources) {
+            if (source.count && (source.segment != segment || source.bdf != bdf)) continue;
+            source.segment = segment;
+            source.bdf = bdf;
+            if (source.count != UINT32_MAX) ++source.count;
+            source.info = info;
+            source.address = address;
+            return;
+        }
+        if (fault_log.untracked != UINT32_MAX) ++fault_log.untracked;
+    }
+
     void poll_events() {
         if (!ready) return;
         for (size_t i = 0; i < unit_count; ++i) {
@@ -510,11 +530,10 @@ struct AmdIommu {
             const uint32_t tail = static_cast<uint32_t>(rd64(u.mmio, kRegEvtTail) & (kEvtRingBytes - 1u));
             while (u.evt_head != tail) {
                 const auto* ev = reinterpret_cast<const volatile uint32_t*>(u.evt_log + u.evt_head);
-                const uint32_t code = (ev[1] >> 28) & 0xFu;
-                if (code == 2u) { // IO_PAGE_FAULT
-                    ++faults;
-                    last_fault_bdf = static_cast<uint16_t>(ev[0] & 0xFFFFu);
-                    last_fault_addr = static_cast<uint64_t>(ev[2]) | (static_cast<uint64_t>(ev[3]) << 32);
+                const uint32_t info = ev[1];
+                if ((info >> 28) == kIoPageFault) {
+                    const uint64_t address = ev[2] | (static_cast<uint64_t>(ev[3]) << 32);
+                    record_fault(u.seg, static_cast<uint16_t>(ev[0]), info, address);
                 }
                 u.evt_head = (u.evt_head + 16u) & (kEvtRingBytes - 1u);
             }

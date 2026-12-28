@@ -1687,7 +1687,8 @@ bool iommu_status_op(hal::IommuStatus* out) {
             if (g_amd_iommu.domains[i].used) ++doms;
         out->domains = doms;
         out->events = g_amd_iommu.faults;
-        out->last_event_code = 0;
+        out->last_event_code = out->events ? hal::x86::AmdIommu::kIoPageFault : 0;
+        out->fault_log = g_amd_iommu.fault_log;
         out->last_event_bdf = g_amd_iommu.last_fault_bdf;
         out->last_event_addr = g_amd_iommu.last_fault_addr;
         return true;
