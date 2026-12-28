@@ -120,7 +120,7 @@ public:
     bool update_window(); // after a change of the VGA's registers
 
     // Interrupts. shorthand and from as an APIC's command has them
-    void interrupt(const Interrupt& i, uint32_t shorthand = 0, uint32_t from = 0);
+    bool interrupt(const Interrupt& i, uint32_t shorthand = 0, uint32_t from = 0);
     void end_of_interrupt(uint32_t vector);
     void message(uint64_t address, uint32_t data) override;
     void lines_changed() override;

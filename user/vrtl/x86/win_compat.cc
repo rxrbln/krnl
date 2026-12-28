@@ -359,6 +359,7 @@ void Win::register_compat() {
     k("CreateThread",              6, &Win::k32_create_thread);
     k("ExitThread",                1, &Win::k32_exit_thread);
     k("ResumeThread",              1, &Win::k32_resume_thread);
+    k("SuspendThread",             1, &Win::k32_suspend_thread);
     k("OpenEventA",                3, &Win::k32_open_event_a);
     k("WaitForMultipleObjects",    4, &Win::k32_wait_multiple);
     k("GetFullPathNameA",          4, &Win::k32_get_full_path_name_a);
@@ -463,6 +464,24 @@ void Win::register_compat() {
     u("SetSysColors",             3, &Win::k32_ret_one);
     u("GetCapture",               0, &Win::k32_ret_zero);
     u("MsgWaitForMultipleObjects",5, &Win::u32_msg_wait_for_multiple);
+    u("DrawFrameControl",         4, &Win::k32_ret_one);
+    u("DrawIconEx",               9, &Win::k32_ret_one);
+    u("FillRect",                 3, &Win::u32_fill_rect);
+    u("HideCaret",                1, &Win::k32_ret_one);
+    u("SetWindowsHookExA",        4, &Win::u32_set_windows_hook_ex_a);
+    u("UnhookWindowsHookEx",      1, &Win::u32_unhook_windows_hook_ex);
+    u("CallNextHookEx",           4, &Win::k32_ret_zero);
+    u("CreateMenu",               0, &Win::u32_create_menu);
+    u("DestroyMenu",              1, &Win::k32_ret_one);
+    u("SetMenu",                  2, &Win::k32_ret_one);
+    u("DrawMenuBar",              1, &Win::k32_ret_one);
+    u("InsertMenuItemA",          4, &Win::k32_ret_one);
+    u("DeleteMenu",               3, &Win::k32_ret_zero);
+    u("RemoveMenu",               3, &Win::k32_ret_zero);
+    u("RedrawWindow",             4, &Win::u32_redraw_window);
+    u("LockWindowUpdate",         1, &Win::k32_ret_one);
+    u("IsZoomed",                 1, &Win::k32_ret_zero);
+    u("MoveWindow",               6, &Win::u32_move_window);
 
     // --- Missing gdi32.dll APIs ---
     auto g = [&](const char* name, uint8_t n, ApiFn fn) { register_api("gdi32.dll", name, 0, n, fn); };
@@ -472,8 +491,17 @@ void Win::register_compat() {
     g("GetPaletteEntries",        4, &Win::k32_ret_zero);
     g("SetPaletteEntries",        4, &Win::gdi_set_palette_entries);
     g("SetDIBColorTable",         4, &Win::gdi_set_dib_color_table);
+    g("GetDIBColorTable",         4, &Win::gdi_get_dib_color_table);
     g("GetSystemPaletteEntries",  4, &Win::k32_ret_zero);
     g("GetSystemPaletteUse",      1, &Win::k32_ret_one);
+    g("SetSystemPaletteUse",      2, &Win::k32_ret_one);
+    g("SaveDC",                   1, &Win::k32_ret_one);
+    g("RestoreDC",                2, &Win::k32_ret_one);
+    g("GetClipRgn",               2, &Win::k32_ret_zero);
+    g("ExcludeClipRect",          5, &Win::k32_ret_two);
+    g("OffsetClipRgn",            3, &Win::k32_ret_two);
+    g("SelectClipRgn",            2, &Win::k32_ret_two);
+    g("CreateRectRgnIndirect",    1, &Win::gdi_create_rect_rgn_indirect);
     g("CreateCompatibleBitmap",   3, &Win::gdi_create_compat_bitmap);
     g("CreateDIBitmap",           6, &Win::gdi_create_di_bitmap);
     g("GetDIBits",                7, &Win::k32_ret_zero);
@@ -1147,6 +1175,15 @@ uint32_t Win::k32_resume_thread(Machine&, abi::x86::VmRegs& regs) {
     return prev;
 }
 
+uint32_t Win::k32_suspend_thread(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* h = get_handle(arg(regs, 0), HandleKind::kThread);
+    if (!h || h->aux0 >= _threads.size()) return 0xFFFFFFFFu;
+    GuestThread& gt = _threads[h->aux0];
+    const uint32_t prev = gt.suspend_count;
+    ++gt.suspend_count;
+    return prev;
+}
+
 uint32_t Win::k32_open_event_a(Machine&, abi::x86::VmRegs& regs) {
     const std::string name = to_lower(read_cstr(arg(regs, 2)));
     if (!name.empty()) {
@@ -1368,9 +1405,11 @@ uint32_t Win::k32_duplicate_handle(Machine&, abi::x86::VmRegs& regs) {
         if (o->kind == HandleKind::kFile && o->fd >= 0) {
             const int nfd = ::dup(o->fd);
             if (nfd >= 0) {
+                (void)::fcntl(nfd, F_SETFD, FD_CLOEXEC);
                 HandleObj nh;
                 nh.kind = o->kind;
                 nh.fd = nfd;
+                nh.flag1 = o->flag1;
                 nh.str0 = o->str0;
                 const uint32_t h = alloc_handle(std::move(nh));
                 if (h) { wr32(out_va, h); return 1u; }
@@ -1407,8 +1446,12 @@ uint32_t Win::u32_msg_wait_for_multiple(Machine& machine, abi::x86::VmRegs& regs
     if (count > 0 && handles) {
         for (uint32_t i = 0; i < count && i < 64u; ++i) {
             HandleObj* h = get_handle(rd32(handles + i * 4u));
-            if (h && (h->kind == HandleKind::kEvent || h->kind == HandleKind::kThread) && h->flag0) {
-                if (h->kind == HandleKind::kEvent && !h->flag1) h->flag0 = false;
+            if (!h) continue;
+            if (h->kind == HandleKind::kEvent && h->flag1) {
+                if (!h->flag0) h->flag1 = false;
+                return i;
+            }
+            if (h->kind == HandleKind::kThread && (h->aux0 >= _threads.size() || _threads[h->aux0].exited)) {
                 return i;
             }
         }
@@ -1416,7 +1459,7 @@ uint32_t Win::u32_msg_wait_for_multiple(Machine& machine, abi::x86::VmRegs& regs
     if (ms > 0) {
         if (_threads.size() > 1u) {
             regs.rax = 0x00000102u;
-            (void)yield_thread(machine, regs, false);
+            if (yield_thread(machine, regs, false)) return 0u;
         }
         timespec ts{0, static_cast<long>((ms > 20u ? 20u : ms) * 1'000'000u)};
         nanosleep(&ts, nullptr);
@@ -1472,10 +1515,10 @@ uint32_t Win::adv_reg_open_legacy_a(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::adv_reg_delete_value_a(Machine&, abi::x86::VmRegs& regs) {
-    HandleObj* h = get_handle(arg(regs, 0), HandleKind::kRegKey);
-    if (!h) return 6u;
+    std::string base;
+    if (!resolve_reg_key(arg(regs, 0), base)) return 6u;
     const std::string name = to_lower(read_cstr(arg(regs, 1)));
-    auto it = _registry.find(h->str0);
+    auto it = _registry.find(base);
     if (it != _registry.end()) {
         it->second.erase(name);
         save_registry();
@@ -1517,9 +1560,9 @@ uint32_t Win::adv_reg_enum_key_a(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::adv_reg_enum_value_a(Machine&, abi::x86::VmRegs& regs) {
-    HandleObj* h = get_handle(arg(regs, 0), HandleKind::kRegKey);
-    if (!h) return 259u;
-    auto it = _registry.find(h->str0);
+    std::string base;
+    if (!resolve_reg_key(arg(regs, 0), base)) return 259u;
+    auto it = _registry.find(base);
     if (it == _registry.end()) return 259u;
     const uint32_t want = arg(regs, 1);
     uint32_t idx = 0;
@@ -1545,10 +1588,10 @@ uint32_t Win::adv_reg_enum_value_a(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::adv_reg_query_info_key_a(Machine&, abi::x86::VmRegs& regs) {
-    HandleObj* h = get_handle(arg(regs, 0), HandleKind::kRegKey);
+    std::string base;
     uint32_t nvals = 0;
-    if (h) {
-        if (auto it = _registry.find(h->str0); it != _registry.end()) nvals = static_cast<uint32_t>(it->second.size());
+    if (resolve_reg_key(arg(regs, 0), base)) {
+        if (auto it = _registry.find(base); it != _registry.end()) nvals = static_cast<uint32_t>(it->second.size());
     }
     if (const uint32_t p = arg(regs, 4)) wr32(p, 0u);
     if (const uint32_t p = arg(regs, 5)) wr32(p, 64u);
@@ -1601,6 +1644,25 @@ uint32_t Win::gdi_set_dib_color_table(Machine&, abi::x86::VmRegs& regs) {
         ++set_n;
     }
     return set_n;
+}
+
+uint32_t Win::gdi_get_dib_color_table(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hdc = arg(regs, 0), start = arg(regs, 1), count = arg(regs, 2), out = arg(regs, 3);
+    if (!out || start >= 256u) return 0u;
+    HandleObj* dc = get_handle(hdc, HandleKind::kDc);
+    HandleObj* bmp = (dc && dc->aux1) ? get_handle(dc->aux1, HandleKind::kBitmap) : nullptr;
+    const uint32_t* pal = (bmp && bmp->dib) ? bmp->dib->palette : _gdi_palette;
+    uint32_t written = 0;
+    for (uint32_t i = 0; i < count && start + i < 256u; ++i) {
+        if (!gptr(out + i * 4u, 4u)) break;
+        const uint32_t rgb = pal[start + i];
+        wr8(out + i * 4u + 0u, static_cast<uint8_t>(rgb & 0xFFu));
+        wr8(out + i * 4u + 1u, static_cast<uint8_t>((rgb >> 8) & 0xFFu));
+        wr8(out + i * 4u + 2u, static_cast<uint8_t>((rgb >> 16) & 0xFFu));
+        wr8(out + i * 4u + 3u, 0u);
+        ++written;
+    }
+    return written;
 }
 
 uint32_t Win::gdi_set_palette_entries(Machine&, abi::x86::VmRegs& regs) {
@@ -1690,19 +1752,26 @@ uint32_t Win::gdi_stretch_blt(Machine&, abi::x86::VmRegs& regs) {
         return 1u;
     }
 
-    present_gdi_bitmap_stretch(*sbmp->dib, dx, dy, dw, dh, sx, sy, sw, sh);
+    int32_t ox = 0, oy = 0;
+    if (ddc && ddc->aux0) {
+        if (HandleObj* wo = get_handle(ddc->aux0, HandleKind::kWindow); wo && wo->wnd && wo->wnd->parent) {
+            wnd_screen_origin(ddc->aux0, ox, oy);
+        }
+    }
+    present_gdi_bitmap_stretch(*sbmp->dib, dx + ox, dy + oy, dw, dh, sx, sy, sw, sh);
     return 1u;
 }
 
 uint32_t Win::gdi_stretch_dibits(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hdc_h = arg(regs, 0);
     const int32_t dx = static_cast<int32_t>(arg(regs, 1));
     const int32_t dy = static_cast<int32_t>(arg(regs, 2));
-    const int32_t dw = static_cast<int32_t>(arg(regs, 3));
-    const int32_t dh = static_cast<int32_t>(arg(regs, 4));
+    const int32_t dw_raw = static_cast<int32_t>(arg(regs, 3));
+    const int32_t dh_raw = static_cast<int32_t>(arg(regs, 4));
     const int32_t sx = static_cast<int32_t>(arg(regs, 5));
     const int32_t sy = static_cast<int32_t>(arg(regs, 6));
-    const int32_t sw = static_cast<int32_t>(arg(regs, 7));
-    const int32_t sh = static_cast<int32_t>(arg(regs, 8));
+    const int32_t sw_raw = static_cast<int32_t>(arg(regs, 7));
+    const int32_t sh_raw = static_cast<int32_t>(arg(regs, 8));
     const uint32_t bits = arg(regs, 9), bmi = arg(regs, 10);
     if (!bits || !bmi || !gptr(bmi, 40u)) return 0u;
     const uint32_t hdr_sz = rd32(bmi + 0u);
@@ -1741,23 +1810,89 @@ uint32_t Win::gdi_stretch_dibits(Machine&, abi::x86::VmRegs& regs) {
             tmp.palette[i] = _gdi_palette[i];
         }
     }
-    present_gdi_bitmap_stretch(tmp, dx, dy, dw > 0 ? dw : w, dh > 0 ? dh : static_cast<int32_t>(h),
-                               sx, sy, sw > 0 ? sw : w, sh > 0 ? sh : static_cast<int32_t>(h));
+
+    const int32_t dw = dw_raw > 0 ? dw_raw : w;
+    const int32_t dh = dh_raw > 0 ? dh_raw : static_cast<int32_t>(h);
+    const int32_t sw = sw_raw > 0 ? sw_raw : w;
+    const int32_t sh = sh_raw > 0 ? sh_raw : static_cast<int32_t>(h);
+
+    HandleObj* ddc = get_handle(hdc_h, HandleKind::kDc);
+    HandleObj* dbmp = (ddc && ddc->aux1) ? get_handle(ddc->aux1, HandleKind::kBitmap) : nullptr;
+    if (dbmp && dbmp->dib && dbmp->dib->bits_va) {
+        GdiBitmap& d = *dbmp->dib;
+        if (d.bpp == 8u && bpp == 8u) memcpy(d.palette, tmp.palette, sizeof(d.palette));
+        const uint64_t d_total = static_cast<uint64_t>(d.pitch) * d.height;
+        const uint8_t* sp = gptr(tmp.bits_va, static_cast<uint32_t>(total));
+        uint8_t* dp = (d_total <= _arena_size && d_total <= 0xFFFFF000ull) ? gptr(d.bits_va, static_cast<uint32_t>(d_total)) : nullptr;
+        if (sp && dp && dw > 0 && dh > 0 && sw > 0 && sh > 0) {
+            const size_t by = tmp.bpp / 8u;
+            const uint64_t step_x = (static_cast<uint64_t>(static_cast<uint32_t>(sw)) << 16) / static_cast<uint32_t>(dw);
+            const uint64_t step_y = (static_cast<uint64_t>(static_cast<uint32_t>(sh)) << 16) / static_cast<uint32_t>(dh);
+            const int64_t y_start = dy < 0 ? -static_cast<int64_t>(dy) : 0;
+            const int64_t y_end = (static_cast<int64_t>(dy) + dh > static_cast<int64_t>(d.height))
+                                      ? (static_cast<int64_t>(d.height) - dy) : static_cast<int64_t>(dh);
+            const int64_t x_start = dx < 0 ? -static_cast<int64_t>(dx) : 0;
+            const int64_t x_end = (static_cast<int64_t>(dx) + dw > static_cast<int64_t>(d.width))
+                                      ? (static_cast<int64_t>(d.width) - dx) : static_cast<int64_t>(dw);
+            if (x_start < x_end && y_start < y_end) {
+                uint64_t acc_y = static_cast<uint64_t>(y_start) * step_y;
+                for (int64_t y = y_start; y < y_end; ++y, acc_y += step_y) {
+                    const int64_t ry = static_cast<int64_t>(sy) + static_cast<int64_t>(acc_y >> 16);
+                    if (ry < 0 || ry >= static_cast<int64_t>(tmp.height)) continue;
+                    const uint32_t sr = tmp.top_down ? static_cast<uint32_t>(ry) : (tmp.height - 1u - static_cast<uint32_t>(ry));
+                    const uint32_t ty = static_cast<uint32_t>(static_cast<int64_t>(dy) + y);
+                    const uint32_t dr = d.top_down ? ty : (d.height - 1u - ty);
+                    const uint8_t* srow = sp + static_cast<size_t>(sr) * tmp.pitch;
+                    uint8_t* drow = dp + static_cast<size_t>(dr) * d.pitch;
+                    uint64_t acc_x = static_cast<uint64_t>(x_start) * step_x;
+                    for (int64_t x = x_start; x < x_end; ++x, acc_x += step_x) {
+                        const int64_t rx = static_cast<int64_t>(sx) + static_cast<int64_t>(acc_x >> 16);
+                        if (rx < 0 || rx >= static_cast<int64_t>(tmp.width)) continue;
+                        const size_t dxp = static_cast<size_t>(static_cast<int64_t>(dx) + x);
+                        if (d.bpp == tmp.bpp) {
+                            memcpy(drow + dxp * by, srow + static_cast<size_t>(rx) * by, by);
+                        } else if (d.bpp == 32u) {
+                            uint32_t rgb = 0;
+                            if (tmp.bpp == 8u) rgb = tmp.palette[srow[rx]];
+                            else if (tmp.bpp == 24u) rgb = (static_cast<uint32_t>(srow[rx * 3 + 2]) << 16) | (static_cast<uint32_t>(srow[rx * 3 + 1]) << 8) | srow[rx * 3];
+                            else if (tmp.bpp == 16u) {
+                                uint16_t p16 = 0; memcpy(&p16, srow + rx * 2, 2);
+                                const uint32_t r5 = (p16 >> 10) & 31u, g5 = (p16 >> 5) & 31u, b5 = p16 & 31u;
+                                rgb = (((r5 << 3) | (r5 >> 2)) << 16) | (((g5 << 3) | (g5 >> 2)) << 8) | ((b5 << 3) | (b5 >> 2));
+                            }
+                            const uint32_t px = 0xFF000000u | rgb;
+                            memcpy(drow + dxp * 4u, &px, 4u);
+                        }
+                    }
+                }
+            }
+        }
+        return h;
+    }
+
+    int32_t ox = 0, oy = 0;
+    if (ddc && ddc->aux0) {
+        if (HandleObj* wo = get_handle(ddc->aux0, HandleKind::kWindow); wo && wo->wnd && wo->wnd->parent) {
+            wnd_screen_origin(ddc->aux0, ox, oy);
+        }
+    }
+    present_gdi_bitmap_stretch(tmp, dx + ox, dy + oy, dw, dh, sx, sy, sw, sh);
     return h;
 }
 
 uint32_t Win::gdi_set_dibits_to_device(Machine&, abi::x86::VmRegs& regs) {
     // int SetDIBitsToDevice(hdc, xDest, yDest, w, h, xSrc, ySrc, StartScan, cLines, lpvBits, lpbmi, ColorUse)
-    const uint32_t hdc_h  = arg(regs, 0);
-    const int32_t dx      = static_cast<int32_t>(arg(regs, 1));
-    const int32_t dy      = static_cast<int32_t>(arg(regs, 2));
-    const int32_t dw      = static_cast<int32_t>(arg(regs, 3));
-    const int32_t dh      = static_cast<int32_t>(arg(regs, 4));
-    const int32_t sx      = static_cast<int32_t>(arg(regs, 5));
-    const int32_t sy      = static_cast<int32_t>(arg(regs, 6));
-    const uint32_t cLines = arg(regs, 8);
-    const uint32_t bits   = arg(regs, 9);
-    const uint32_t bmi    = arg(regs, 10);
+    const uint32_t hdc_h      = arg(regs, 0);
+    const int32_t dx          = static_cast<int32_t>(arg(regs, 1));
+    const int32_t dy          = static_cast<int32_t>(arg(regs, 2));
+    const int32_t dw          = static_cast<int32_t>(arg(regs, 3));
+    const int32_t dh          = static_cast<int32_t>(arg(regs, 4));
+    const int32_t sx          = static_cast<int32_t>(arg(regs, 5));
+    const int32_t sy          = static_cast<int32_t>(arg(regs, 6));
+    const uint32_t uStartScan = arg(regs, 7);
+    const uint32_t cLines     = arg(regs, 8);
+    const uint32_t bits       = arg(regs, 9);
+    const uint32_t bmi        = arg(regs, 10);
     if (!bits || !bmi || !gptr(bmi, 40u) || dw <= 0 || dh <= 0) return 0u;
     const uint32_t hdr_sz = rd32(bmi + 0u);
     const int32_t w = static_cast<int32_t>(rd32(bmi + 4u));
@@ -1773,6 +1908,20 @@ uint32_t Win::gdi_set_dibits_to_device(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t scan_h = (cLines > 0 && cLines < h) ? cLines : h;
     const uint64_t total = static_cast<uint64_t>(pitch) * scan_h;
     if (total == 0 || total > _arena_size || total > 0xFFFFF000ull || !gptr(bits, static_cast<uint32_t>(total))) return 0u;
+
+    // Intersect source scanline range [sy, sy + dh) with provided band [uStartScan, uStartScan + scan_h)
+    const int64_t s_lo = static_cast<int64_t>(sy) > static_cast<int64_t>(uStartScan)
+                             ? static_cast<int64_t>(sy) : static_cast<int64_t>(uStartScan);
+    const int64_t s_hi = (static_cast<int64_t>(sy) + dh) < (static_cast<int64_t>(uStartScan) + scan_h)
+                             ? (static_cast<int64_t>(sy) + dh) : (static_cast<int64_t>(uStartScan) + scan_h);
+    if (s_lo >= s_hi) return 0u;
+    const int32_t band_h = static_cast<int32_t>(s_hi - s_lo);
+    const int32_t tmp_sy = top_down
+                               ? static_cast<int32_t>(s_lo - static_cast<int64_t>(uStartScan))
+                               : static_cast<int32_t>(static_cast<int64_t>(uStartScan) + scan_h - s_hi);
+    const int32_t dest_y = top_down
+                               ? static_cast<int32_t>(static_cast<int64_t>(dy) + (s_lo - static_cast<int64_t>(sy)))
+                               : static_cast<int32_t>(static_cast<int64_t>(dy) + (static_cast<int64_t>(sy) + dh - s_hi));
 
     GdiBitmap tmp{};
     tmp.bits_va = bits;
@@ -1807,9 +1956,9 @@ uint32_t Win::gdi_set_dibits_to_device(Machine&, abi::x86::VmRegs& regs) {
         uint8_t* dp = (dsz <= 0xFFFFF000ull) ? gptr(d.bits_va, static_cast<uint32_t>(dsz)) : nullptr;
         const uint8_t* sp = gptr(tmp.bits_va, static_cast<uint32_t>(total));
         if (dp && sp) {
-            for (int32_t y = 0; y < dh; ++y) {
-                const int64_t ty = static_cast<int64_t>(dy) + y;
-                const int64_t ry = static_cast<int64_t>(sy) + y;
+            for (int32_t y = 0; y < band_h; ++y) {
+                const int64_t ty = static_cast<int64_t>(dest_y) + y;
+                const int64_t ry = static_cast<int64_t>(tmp_sy) + y;
                 if (ty < 0 || ty >= static_cast<int64_t>(d.height) || ry < 0 || ry >= static_cast<int64_t>(tmp.height)) continue;
                 const uint32_t sr = tmp.top_down ? static_cast<uint32_t>(ry) : (tmp.height - 1u - static_cast<uint32_t>(ry));
                 const uint32_t dr = d.top_down ? static_cast<uint32_t>(ty) : (d.height - 1u - static_cast<uint32_t>(ty));
@@ -1836,11 +1985,17 @@ uint32_t Win::gdi_set_dibits_to_device(Machine&, abi::x86::VmRegs& regs) {
                 }
             }
         }
-        return scan_h;
+        return static_cast<uint32_t>(band_h);
     }
 
-    present_gdi_bitmap_stretch(tmp, dx, dy, dw, dh, sx, sy, dw, dh);
-    return scan_h;
+    int32_t ox = 0, oy = 0;
+    if (ddc && ddc->aux0) {
+        if (HandleObj* wo = get_handle(ddc->aux0, HandleKind::kWindow); wo && wo->wnd && wo->wnd->parent) {
+            wnd_screen_origin(ddc->aux0, ox, oy);
+        }
+    }
+    present_gdi_bitmap(tmp, dx + ox, dest_y + oy, dw, band_h, sx, tmp_sy);
+    return static_cast<uint32_t>(band_h);
 }
 
 uint32_t Win::gdi_get_nearest_palette_index(Machine&, abi::x86::VmRegs& regs) {
@@ -2212,7 +2367,15 @@ uint32_t Win::u32_remove_prop_a(Machine&, abi::x86::VmRegs& regs) {
 
 uint32_t Win::u32_find_window_a(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t cls_va = arg(regs, 0), title_va = arg(regs, 1);
-    const std::string want_cls = cls_va ? to_lower(read_cstr(cls_va)) : "";
+    std::string want_cls;
+    if (cls_va) {
+        if (cls_va < 0x10000u) {
+            auto ait = _class_atoms.find(static_cast<uint16_t>(cls_va));
+            want_cls = (ait != _class_atoms.end()) ? ait->second : ("#" + std::to_string(cls_va));
+        } else {
+            want_cls = to_lower(read_cstr(cls_va));
+        }
+    }
     const std::string want_title = title_va ? to_lower(read_cstr(title_va)) : "";
     for (size_t i = 1; i < _handles.size(); ++i) {
         if (_handles[i].kind != HandleKind::kWindow || !_handles[i].wnd) continue;
@@ -2269,14 +2432,65 @@ uint32_t Win::sh_enum_next(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::ole_co_create_instance(Machine&, abi::x86::VmRegs& regs) {
-    const uint32_t ppv = arg(regs, 4);
+    const uint32_t rclsid = arg(regs, 0);
+    const uint32_t riid   = arg(regs, 3);
+    const uint32_t ppv    = arg(regs, 4);
     if (!ppv) return 0x80070057u;
-    if (!_sh_link_obj) {
-        _sh_link_obj = heap_alloc(8u, true);
-        if (_sh_link_obj) wr32(_sh_link_obj, _vt_shlink);
+    wr32(ppv, 0u);
+
+    const uint8_t* clsid = rclsid ? gptr(rclsid, 16u) : nullptr;
+    const uint8_t* iid   = riid ? gptr(riid, 16u) : nullptr;
+
+    static constexpr uint8_t kClsidDSound[16] = {
+        0x46, 0xD9, 0xD4, 0x47, 0xE8, 0x62, 0xCF, 0x11, 0x93, 0xBC, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00
+    };
+    static constexpr uint8_t kIidDSound[16] = {
+        0x83, 0xFA, 0x9A, 0x27, 0x81, 0x49, 0xCE, 0x11, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60
+    };
+    static constexpr uint8_t kClsidDDraw[16] = {
+        0xE0, 0x0E, 0xB7, 0xD7, 0x40, 0x43, 0xCF, 0x11, 0xB0, 0x63, 0x00, 0x20, 0xAF, 0xC2, 0xCD, 0x35
+    };
+    static constexpr uint8_t kClsidShellLink[16] = {
+        0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
+    };
+
+    if ((clsid && memcmp(clsid, kClsidDSound, 16u) == 0) || (iid && memcmp(iid, kIidDSound, 16u) == 0)) {
+        HandleObj obj;
+        obj.kind = HandleKind::kDSound;
+        obj.aux0 = 1u;
+        const uint32_t h = alloc_handle(std::move(obj));
+        if (!h) return 0x8007000Eu;
+        const uint32_t com_va = heap_alloc(8u, true);
+        if (!com_va) { close_handle(h); return 0x8007000Eu; }
+        wr32(com_va + 0u, _vt_dsound);
+        wr32(com_va + 4u, h);
+        if (HandleObj* o = get_handle(h, HandleKind::kDSound)) o->aux2 = com_va;
+        wr32(ppv, com_va);
+        return 0u;
     }
-    wr32(ppv, _sh_link_obj);
-    return _sh_link_obj ? 0u : 0x8007000Eu;
+    if (clsid && memcmp(clsid, kClsidDDraw, 16u) == 0) {
+        HandleObj obj;
+        obj.kind = HandleKind::kDDraw;
+        obj.aux0 = 1u;
+        const uint32_t h = alloc_handle(std::move(obj));
+        if (!h) return 0x8007000Eu;
+        const uint32_t com_va = heap_alloc(8u, true);
+        if (!com_va) { close_handle(h); return 0x8007000Eu; }
+        wr32(com_va + 0u, _vt_ddraw);
+        wr32(com_va + 4u, h);
+        if (HandleObj* o = get_handle(h, HandleKind::kDDraw)) o->aux2 = com_va;
+        wr32(ppv, com_va);
+        return 0u;
+    }
+    if (!clsid || memcmp(clsid, kClsidShellLink, 16u) == 0) {
+        if (!_sh_link_obj) {
+            _sh_link_obj = heap_alloc(8u, true);
+            if (_sh_link_obj) wr32(_sh_link_obj, _vt_shlink);
+        }
+        wr32(ppv, _sh_link_obj);
+        return _sh_link_obj ? 0u : 0x8007000Eu;
+    }
+    return 0x80040154u; // REGDB_E_CLASSNOTREG
 }
 
 uint32_t Win::sh_link_qi(Machine&, abi::x86::VmRegs& regs) {
@@ -2480,7 +2694,14 @@ uint32_t Win::u32_set_active_window(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::u32_get_class_info_a(Machine&, abi::x86::VmRegs& regs) {
-    const std::string name = to_lower(read_cstr(arg(regs, 1)));
+    const uint32_t cls_arg = arg(regs, 1);
+    std::string name;
+    if (cls_arg < 0x10000u) {
+        auto ait = _class_atoms.find(static_cast<uint16_t>(cls_arg));
+        if (ait != _class_atoms.end()) name = ait->second;
+    } else {
+        name = to_lower(read_cstr(cls_arg));
+    }
     const uint32_t out = arg(regs, 2);
     auto it = _classes.find(name);
     if (it == _classes.end()) return 0u;
@@ -2491,7 +2712,7 @@ uint32_t Win::u32_get_class_info_a(Machine&, abi::x86::VmRegs& regs) {
         wr32(out + 16u, it->second.hinstance);
         wr32(out + 28u, it->second.hbrush);
     }
-    return 1u;
+    return it->second.atom ? it->second.atom : 1u;
 }
 
 uint32_t Win::u32_get_class_name_a(Machine&, abi::x86::VmRegs& regs) {
@@ -2617,6 +2838,153 @@ uint32_t Win::gdi_create_rect_rgn(Machine&, abi::x86::VmRegs& regs) {
     obj.rgn_r = static_cast<int32_t>(arg(regs, 2));
     obj.rgn_b = static_cast<int32_t>(arg(regs, 3));
     return alloc_handle(std::move(obj));
+}
+
+uint32_t Win::gdi_create_rect_rgn_indirect(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t rva = arg(regs, 0);
+    if (!rva || !gptr(rva, 16u)) return 0u;
+    HandleObj obj;
+    obj.kind = HandleKind::kRegion;
+    obj.rgn_l = static_cast<int32_t>(rd32(rva + 0u));
+    obj.rgn_t = static_cast<int32_t>(rd32(rva + 4u));
+    obj.rgn_r = static_cast<int32_t>(rd32(rva + 8u));
+    obj.rgn_b = static_cast<int32_t>(rd32(rva + 12u));
+    return alloc_handle(std::move(obj));
+}
+
+uint32_t Win::u32_fill_rect(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hdc = arg(regs, 0);
+    const uint32_t rva = arg(regs, 1);
+    const uint32_t hbr = arg(regs, 2);
+    if (!rva || !gptr(rva, 16u)) return 1u;
+    const int32_t l = static_cast<int32_t>(rd32(rva + 0u));
+    const int32_t t = static_cast<int32_t>(rd32(rva + 4u));
+    const int32_t r = static_cast<int32_t>(rd32(rva + 8u));
+    const int32_t b = static_cast<int32_t>(rd32(rva + 12u));
+    if (l >= r || t >= b) return 1u;
+
+    uint32_t cr = 0x00000000u; // COLORREF (0x00BBGGRR)
+    if ((hbr & 0xFFFFFF00u) == 0x80000000u) {
+        switch (hbr & 0xFFu) {
+        case 0u: cr = 0x00FFFFFFu; break; // WHITE_BRUSH
+        case 1u: cr = 0x00C0C0C0u; break; // LTGRAY_BRUSH
+        case 2u: cr = 0x00808080u; break; // GRAY_BRUSH
+        case 3u: cr = 0x00404040u; break; // DKGRAY_BRUSH
+        case 4u: cr = 0x00000000u; break; // BLACK_BRUSH
+        case 5u: return 1u;               // NULL_BRUSH / HOLLOW_BRUSH
+        default: cr = 0x00000000u; break;
+        }
+    } else if (HandleObj* bo = get_handle(hbr, HandleKind::kBrush)) {
+        cr = bo->aux0;
+    } else if (hbr >= 1u && hbr <= 30u) {
+        cr = (hbr == 6u) ? 0x00FFFFFFu : (hbr == 7u ? 0x00000000u : 0x00C0C0C0u);
+    }
+    const uint32_t argb = gdi_colorref_to_argb(cr);
+
+    HandleObj* ddc = get_handle(hdc, HandleKind::kDc);
+    HandleObj* dbmp = (ddc && ddc->aux1) ? get_handle(ddc->aux1, HandleKind::kBitmap) : nullptr;
+    if (dbmp && dbmp->dib && dbmp->dib->bits_va) {
+        GdiBitmap& d = *dbmp->dib;
+        const uint64_t dsz = static_cast<uint64_t>(d.pitch) * d.height;
+        uint8_t* dp = (dsz <= _arena_size && dsz <= 0xFFFFF000ull) ? gptr(d.bits_va, static_cast<uint32_t>(dsz)) : nullptr;
+        if (!dp) return 1u;
+        const int64_t x0 = l < 0 ? 0 : l;
+        const int64_t y0 = t < 0 ? 0 : t;
+        const int64_t x1 = r > static_cast<int32_t>(d.width) ? static_cast<int64_t>(d.width) : r;
+        const int64_t y1 = b > static_cast<int32_t>(d.height) ? static_cast<int64_t>(d.height) : b;
+        if (x0 >= x1 || y0 >= y1) return 1u;
+        const uint8_t cr_r = static_cast<uint8_t>(cr & 0xFFu);
+        const uint8_t cr_g = static_cast<uint8_t>((cr >> 8) & 0xFFu);
+        const uint8_t cr_b = static_cast<uint8_t>((cr >> 16) & 0xFFu);
+        const uint16_t c16 = static_cast<uint16_t>(((cr_r >> 3) << 10) | ((cr_g >> 3) << 5) | (cr_b >> 3));
+        uint8_t c8 = 0;
+        if (d.bpp == 8u) {
+            int32_t best_d = 0x7FFFFFFF;
+            for (uint32_t i = 0; i < 256u; ++i) {
+                const int32_t pr = static_cast<int32_t>((d.palette[i] >> 16) & 0xFFu);
+                const int32_t pg = static_cast<int32_t>((d.palette[i] >> 8) & 0xFFu);
+                const int32_t pb = static_cast<int32_t>(d.palette[i] & 0xFFu);
+                const int32_t dist = (pr - cr_r) * (pr - cr_r) + (pg - cr_g) * (pg - cr_g) + (pb - cr_b) * (pb - cr_b);
+                if (dist < best_d) { best_d = dist; c8 = static_cast<uint8_t>(i); if (dist == 0) break; }
+            }
+        }
+        for (int64_t y = y0; y < y1; ++y) {
+            const uint32_t dr = d.top_down ? static_cast<uint32_t>(y) : (d.height - 1u - static_cast<uint32_t>(y));
+            uint8_t* row = dp + static_cast<size_t>(dr) * d.pitch;
+            if (d.bpp == 32u) {
+                for (int64_t x = x0; x < x1; ++x) memcpy(row + static_cast<size_t>(x) * 4u, &argb, 4u);
+            } else if (d.bpp == 24u) {
+                for (int64_t x = x0; x < x1; ++x) {
+                    row[static_cast<size_t>(x) * 3u + 0u] = cr_b;
+                    row[static_cast<size_t>(x) * 3u + 1u] = cr_g;
+                    row[static_cast<size_t>(x) * 3u + 2u] = cr_r;
+                }
+            } else if (d.bpp == 16u) {
+                for (int64_t x = x0; x < x1; ++x) memcpy(row + static_cast<size_t>(x) * 2u, &c16, 2u);
+            } else if (d.bpp == 8u) {
+                memset(row + static_cast<size_t>(x0), c8, static_cast<size_t>(x1 - x0));
+            }
+        }
+        return 1u;
+    }
+
+    int32_t ox = 0, oy = 0;
+    if (ddc && ddc->aux0) {
+        if (HandleObj* wo = get_handle(ddc->aux0, HandleKind::kWindow); wo && wo->wnd && wo->wnd->parent) {
+            wnd_screen_origin(ddc->aux0, ox, oy);
+        }
+    }
+    if (_pic.width && _pic.height && _pic.pixels.size() == size_t{_pic.width} * _pic.height) {
+        const int64_t x0 = (static_cast<int64_t>(l) + ox) < 0 ? 0 : (static_cast<int64_t>(l) + ox);
+        const int64_t y0 = (static_cast<int64_t>(t) + oy) < 0 ? 0 : (static_cast<int64_t>(t) + oy);
+        const int64_t x1 = (static_cast<int64_t>(r) + ox) > static_cast<int64_t>(_pic.width) ? static_cast<int64_t>(_pic.width) : (static_cast<int64_t>(r) + ox);
+        const int64_t y1 = (static_cast<int64_t>(b) + oy) > static_cast<int64_t>(_pic.height) ? static_cast<int64_t>(_pic.height) : (static_cast<int64_t>(b) + oy);
+        if (x0 < x1 && y0 < y1) {
+            for (int64_t y = y0; y < y1; ++y) {
+                uint32_t* row = _pic.pixels.data() + static_cast<size_t>(y) * _pic.width;
+                for (int64_t x = x0; x < x1; ++x) row[static_cast<size_t>(x)] = argb;
+            }
+            if (_allow_window && _window) {
+                _window->show(_pic, false, static_cast<uint32_t>(y0), static_cast<uint32_t>(y1));
+            }
+        }
+    }
+    return 1u;
+}
+
+uint32_t Win::u32_set_windows_hook_ex_a(Machine&, abi::x86::VmRegs& regs) {
+    const int32_t id_hook = static_cast<int32_t>(arg(regs, 0));
+    const uint32_t lpfn = arg(regs, 1);
+    if (id_hook == 2 /* WH_KEYBOARD */ && lpfn) {
+        _kbd_hook_va = lpfn;
+        return 0x4002u;
+    }
+    return 0x4001u;
+}
+uint32_t Win::u32_unhook_windows_hook_ex(Machine&, abi::x86::VmRegs& regs) {
+    if (arg(regs, 0) == 0x4002u) _kbd_hook_va = 0u;
+    return 1u;
+}
+uint32_t Win::u32_create_menu(Machine&, abi::x86::VmRegs&) { return 0x5001u; }
+
+uint32_t Win::u32_redraw_window(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hwnd = arg(regs, 0);
+    if (hwnd) queue_paint_tree(hwnd);
+    return 1u;
+}
+
+uint32_t Win::u32_move_window(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hwnd = arg(regs, 0);
+    HandleObj* h = get_handle(hwnd, HandleKind::kWindow);
+    if (!h || !h->wnd) return 0u;
+    h->wnd->x = static_cast<int32_t>(arg(regs, 1));
+    h->wnd->y = static_cast<int32_t>(arg(regs, 2));
+    const int32_t nw = static_cast<int32_t>(arg(regs, 3));
+    const int32_t nh = static_cast<int32_t>(arg(regs, 4));
+    if (nw >= 0 && nw <= 4096) h->wnd->w = nw;
+    if (nh >= 0 && nh <= 4096) h->wnd->h = nh;
+    if (arg(regs, 5) != 0u) queue_paint_tree(hwnd);
+    return 1u;
 }
 
 uint32_t Win::u32_get_update_rgn(Machine&, abi::x86::VmRegs& regs) {

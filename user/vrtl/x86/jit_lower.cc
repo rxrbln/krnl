@@ -381,7 +381,15 @@ Block* Lowering::target(int32_t block, uint64_t rip, uint32_t chain_cost) {
 
 Value Lowering::checked(Value rip, uint32_t bytes) {
     rip = _b.zext(rip, bytes);
-    if (_mode64 || bytes != 4 || (_shape.flat >> kCs & 1u)) return rip; // flat 4 GiB CS, 64-bit, or 16-bit cannot exceed limit
+    if (_mode64) {
+        if (_shape.direct & 16u) return rip;
+        const Value canon = _b.op(::Op::ShrA, _b.op(::Op::Shl, rip, _b.c(16)), _b.c(16));
+        Block* const inside = _b.block();
+        _b.br(is(::Op::Eq, canon, rip), inside, retry(), RirBuilder::kLikely);
+        _b.bb = inside;
+        return rip;
+    }
+    if (_shape.flat >> kCs & 1u) return rip;
     Block* const inside = _b.block();
     _b.br(is(::Op::LeU, rip, kept(4, kRegs + offsetof(abi::x86::VmRegs, cs) + offsetof(abi::x86::VmSeg, limit))), inside, retry(), RirBuilder::kLikely);
     _b.bb = inside;
@@ -952,7 +960,7 @@ void Lowering::analyze() {
             break;
         case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
             if ((_shape.direct & 8u) && supports_x87(in)) {
-                uses_x87 = true;
+                if (!(op == 0xD9 && in.mod != 3 && (which == 5 || which == 7))) uses_x87 = true;
                 if (op == 0xDF && in.mod == 3 && (in.reg & 7u) == 4 && (in.rm & 7u) == 0) used |= 1u, written |= 1u;
                 if ((op == 0xDB || op == 0xDF) && in.mod == 3 && ((in.reg & 7u) == 5 || (in.reg & 7u) == 6)) inf.writes = kAllFlags, writes_flags = true;
             } else {

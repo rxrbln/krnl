@@ -764,7 +764,11 @@ void close_drm_file(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file) {
     const bool shows = c->shown_turn != 0u && c->shown_turn == g_shown_turn;
     g_work.forget(c->losses), g_pace.forget(c->pace);
     if (c->cs_busy) reply(ring, c->cs_req, abi::kErrInval); // its process may live on
-    for (const abi::IpcMsg& m : c->waiting) reply(ring, m.req_id, abi::kErrInval);
+    for (const abi::IpcMsg& m : c->waiting) {
+        if ((m.reserved & abi::kIpcFlagPassFd) != 0 && m.file_offset != 0xFFFFFFFFull)
+            (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(m.file_offset), 0, 0, 0, 109));
+        reply(ring, m.req_id, abi::kErrInval);
+    }
     const uint32_t pid = c->client_pid;
     if (c->losses.guilty) // the process keeps them for its other and later files
         g_offenders.keep(pid, g_offenders.guilty(pid) + c->losses.guilty, [&](uint32_t p) { return process_lives(ring, p); });
@@ -788,7 +792,38 @@ static void note_cpu_client(fb::FbDev* dev, DrmClientCtx& c, const SurfaceView& 
     if (dev->hw_cpu_client) dev->hw_cpu_client(dev);
 }
 
+static bool valid_scanout_rect(const fb::FbDev* dev, const SurfaceView& s, uint32_t x, uint32_t y,
+                               uint32_t mw, uint32_t mh, uint32_t& spitch, uint32_t& vram_off) {
+    if (!s.is_vram || s.color.tiling || !valid_surface_bounds(dev, s)) return false;
+    if (mw == 0u || mh == 0u || x >= s.width || y >= s.height || mw > s.width - x || mh > s.height - y) return false;
+    const uint32_t bpp_bytes = s.bpp >= 8u ? s.bpp / 8u : 4u;
+    const uint64_t pitch64 = uint64_t{s.stride} * bpp_bytes;
+    if (pitch64 == 0u || pitch64 > UINT32_MAX) return false;
+    const uint64_t rel_start = uint64_t{y} * pitch64 + uint64_t{x} * bpp_bytes;
+    const uint64_t span = uint64_t{mh - 1u} * pitch64 + uint64_t{mw} * bpp_bytes;
+    if (rel_start > s.size || span > s.size - rel_start) return false;
+    const uint64_t off64 = uint64_t{s.vram_off} + rel_start;
+    const uint64_t vt = vram_total(dev);
+    if (off64 > UINT32_MAX || off64 > vt || span > vt - off64) return false;
+    spitch = static_cast<uint32_t>(pitch64);
+    vram_off = static_cast<uint32_t>(off64);
+    return true;
+}
+
 void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const char* buf, size_t len, int32_t pass_fd) {
+    struct PassFdGuard {
+        abi::IoRing& ring;
+        int32_t fd;
+        ~PassFdGuard() {
+            if (fd >= 0)
+                (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 109));
+        }
+        int32_t release() {
+            const int32_t f = fd;
+            fd = -1;
+            return f;
+        }
+    } pass_guard{ring, pass_fd};
     abi::DrmResp resp{};
     resp.status = abi::kErrInval;
     cctx.reply_pass_fd = -1;
@@ -904,12 +939,13 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             }
         }
     } else if (op == abi::DrmOp::kGemImport) {
-        if (pass_fd < 0) {
+        const int32_t import_fd = pass_guard.release();
+        if (import_fd < 0) {
             resp.status = abi::kErrBadFd;
         } else {
             uint64_t tag = 0;
-            const int32_t rc = usr::cap_inspect(ring, static_cast<uint32_t>(pass_fd), &tag);
-            (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pass_fd), 0, 0, 0, 109));
+            const int32_t rc = usr::cap_inspect(ring, static_cast<uint32_t>(import_fd), &tag);
+            (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(import_fd), 0, 0, 0, 109));
             if (rc < 0) {
                 resp.status = rc;
             } else if (GemBo* bo = gem_find(static_cast<uint32_t>(tag))) {
@@ -962,30 +998,17 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 cctx.last_resp = resp;
                 return;
             }
-            if (!s.is_vram || s.color.tiling) {
-                resp.status = abi::kErrInval;
-                cctx.last_resp = resp;
-                return;
-            }
-            const uint32_t bpp_bytes = s.bpp >= 8u ? s.bpp / 8u : 4u;
-            const uint32_t spitch = s.stride * bpp_bytes;
             const uint32_t depth = req.bpp ? req.bpp : dev->depth();
             abi::DrmCrtcInfo ci{};
             (void)crtc_info(dev, cid, ci);
             const uint32_t mw = req.width ? req.width : (ci.width ? ci.width : (ci.preferred_w ? ci.preferred_w : s.width));
             const uint32_t mh = req.height ? req.height : (ci.height ? ci.height : (ci.preferred_h ? ci.preferred_h : s.height));
-            if (req.x >= s.width || req.y >= s.height || mw > s.width - req.x || mh > s.height - req.y) {
+            uint32_t spitch = 0u, vram_off = 0u;
+            if (!valid_scanout_rect(dev, s, req.x, req.y, mw, mh, spitch, vram_off)) {
                 resp.status = abi::kErrInval;
                 cctx.last_resp = resp;
                 return;
             }
-            const uint64_t off64 = uint64_t{s.vram_off} + uint64_t{req.y} * spitch + uint64_t{req.x} * bpp_bytes;
-            if (off64 >= vram_total(dev)) {
-                resp.status = abi::kErrInval;
-                cctx.last_resp = resp;
-                return;
-            }
-            const uint32_t vram_off = static_cast<uint32_t>(off64);
             note_cpu_client(dev, cctx, s);
             if (!crtc_set_secondary(dev, cid, mw, mh, depth, bind_h, req.x, req.y, spitch, vram_off, clone)) {
                 resp.status = abi::kErrInval;
@@ -1051,17 +1074,16 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 cctx.last_resp = resp;
                 return;
             }
-            const uint32_t bpp_bytes = src.bpp >= 8u ? src.bpp / 8u : 4u;
-            const uint32_t spitch = src.stride * bpp_bytes;
-            const uint64_t off64 = uint64_t{src.vram_off} + uint64_t{req.y} * spitch + uint64_t{req.x} * bpp_bytes;
-            if (!src.is_vram || src.color.tiling || req.x >= src.width || req.y >= src.height ||
-                off64 >= vram_total(dev) || !dev->hw_crtc_set_scanout) {
+            abi::DrmCrtcInfo ci{};
+            uint32_t spitch = 0u, off = 0u;
+            if (!dev->hw_crtc_set_scanout || !crtc_info(dev, req.target, ci) ||
+                !(ci.flags & abi::kCrtcFlagEnabled) ||
+                !valid_scanout_rect(dev, src, req.x, req.y, ci.width, ci.height, spitch, off)) {
                 resp.status = abi::kErrInval;
                 cctx.last_resp = resp;
                 return;
             }
             note_cpu_client(dev, cctx, src);
-            const uint32_t off = static_cast<uint32_t>(off64);
             if (!dev->hw_crtc_set_scanout(dev, req.target, off, spitch, (req.flags & abi::kPageFlipFlagVsync) != 0u)) {
                 resp.status = abi::kErrIo;
                 cctx.last_resp = resp;
@@ -1291,18 +1313,18 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                     cctx.last_resp = resp;
                     return;
                 }
-                const bool copied = fits && !as_2d && s.is_vram && s.bpp >= 32u && dev->hw_read_rect && !dev->hw_lost &&
-                                    dev->hw_read_rect(dev, s.vram_off, loff, lp * words * 4u, req.x * words, req.y,
-                                                      rw * words, rh, out);
-                // Only the read rectangle of level 0 needs to be current; other cases wait for all GPU work
-                const bool region = !copied && s.is_vram && loff == 0 && dev->hw_sync_read && !dev->hw_lost &&
-                                    dev->hw_sync_read(dev, s.vram_off, req.x, req.y, rw, rh);
-                if (!copied && !region) gpusrv::gpu_wait_idle(dev);
                 if (!fits) {
                     resp.status = abi::kErrNoMem;
-                } else if (!as_2d && (uint64_t{loff} + (uint64_t{req.y + rh - 1u} * lp + req.x + rw) * (s.bpp / 8u) > s.size)) {
+                } else if (!as_2d && (uint64_t{loff} + ((uint64_t{req.y} + rh - 1u) * lp + req.x + rw) * (s.bpp / 8u) > s.size)) {
                     resp.status = abi::kErrInval;
                 } else {
+                    const bool copied = !as_2d && s.is_vram && s.bpp >= 32u && dev->hw_read_rect && !dev->hw_lost &&
+                                        dev->hw_read_rect(dev, s.vram_off, loff, lp * words * 4u, req.x * words, req.y,
+                                                          rw * words, rh, out);
+                    // Only the read rectangle of level 0 needs to be current; other cases wait for all GPU work
+                    const bool region = !copied && s.is_vram && loff == 0 && dev->hw_sync_read && !dev->hw_lost &&
+                                        dev->hw_sync_read(dev, s.vram_off, req.x, req.y, rw, rh);
+                    if (!copied && !region) gpusrv::gpu_wait_idle(dev);
                     // A virtual GPU may keep the rendered front/back buffer entirely on the host.
                     if (!copied && s.width == dev->width && s.height == dev->height && dev->hw_sync_front &&
                         !dev->hw_sync_front(dev, s.vram_off, req.x, req.y, rw, rh)) {

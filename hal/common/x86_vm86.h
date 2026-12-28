@@ -21,6 +21,7 @@ template <class Memory> struct Vm86Monitor {
     uint32_t      ip, cs, ss, sp, flags; // flags: kVm86Flags
     uint32_t      kept;                  // kVm86Kept
     bool          vif;                   // the guest's IF
+    bool          sti_shadow;            // 1-instruction interrupt shadow after emulated STI
     uint32_t      eax, edx;
     mutable uint32_t fault_gpa = 0;
     mutable bool     fault_write = false;
@@ -120,6 +121,7 @@ template <class Memory> struct Vm86Monitor {
         ip = handler & 0xFFFFu;
         cs = handler >> 16;
         vif = false;
+        sti_shadow = false;
         flags &= ~static_cast<uint32_t>(hw::kEflagsTf);
         return true;
     }
@@ -176,13 +178,16 @@ template <class Memory> struct Vm86Monitor {
             out->io_size = static_cast<uint8_t>(op & 1u ? slot : 1u);
             out->io_port = port;
             out->io_data = out->io_size == 4u ? eax : eax & ((1u << out->io_size * 8u) - 1u);
+            sti_shadow = false;
         } else switch (op) {
         case 0xFA: // CLI
         case 0xFB: // STI
             vif = op == 0xFBu;
+            sti_shadow = op == 0xFBu;
             break;
         case 0x9C: // PUSHF
             if (!push(image(), slot)) return fail(abi::kVmExitMmio);
+            sti_shadow = false;
             break;
         case 0xCF: { // IRET
             uint32_t new_ip = 0, new_cs = 0;
@@ -207,6 +212,7 @@ template <class Memory> struct Vm86Monitor {
                 }
             }
             set_flags(popped);
+            sti_shadow = false;
             ip = new_ip & 0xFFFFu;
             cs = new_cs & 0xFFFFu;
             return !step || interrupt(hw::kVecDb) || fail(abi::kVmExitMmio);
@@ -214,8 +220,10 @@ template <class Memory> struct Vm86Monitor {
         case 0x9D: // POPF
             if (!pop(popped, slot)) return fail(abi::kVmExitMmio);
             set_flags(popped);
+            sti_shadow = false;
             break;
         case 0xF4: // HLT
+            sti_shadow = false;
             out->reason = abi::kVmExitHlt;
             break;
         case 0xCD: // INT n
@@ -228,6 +236,7 @@ template <class Memory> struct Vm86Monitor {
                 ip = start;
                 return fail(abi::kVmExitMmio);
             }
+            sti_shadow = false;
             out->reason = abi::kVmExitInt;
             out->mmio_gpa = imm;
             break;
@@ -246,6 +255,7 @@ template <class Memory> struct Vm86Monitor {
             }
             if (sio < 0) return fail(abi::kVmExitMmio);
             if (sio == 0) return fail(abi::kVmExitVendor);
+            sti_shadow = false;
             out->reason = abi::kVmExitIo;
             return false;
         }

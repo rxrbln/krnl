@@ -287,6 +287,28 @@ bool Interpreter::step_x87(const Insn& in) {
             }
             case 0x32: _x87.reg(0) = tan(_x87.reg(0)); _x87.refresh_tag(0); _x87.push(1.0); _x87.sw &= static_cast<uint16_t>(~kC2); break;
             case 0x33: { const double x = _x87.pop(); _x87.reg(0) = atan2(_x87.reg(0), x); _x87.refresh_tag(0); break; }
+            case 0x34: { // FXTRACT
+                const double v = _x87.reg(0);
+                if (isnan(v)) {
+                    _x87.push(v);
+                } else if (isinf(v)) {
+                    _x87.reg(0) = INFINITY;
+                    _x87.refresh_tag(0);
+                    _x87.push(v);
+                } else if (v == 0.0) {
+                    _x87.raise(X87::kExcZeroDiv);
+                    _x87.reg(0) = -INFINITY;
+                    _x87.refresh_tag(0);
+                    _x87.push(v);
+                } else {
+                    int exp = 0;
+                    const double m = frexp(v, &exp);
+                    _x87.reg(0) = static_cast<double>(exp - 1);
+                    _x87.refresh_tag(0);
+                    _x87.push(m * 2.0);
+                }
+                break;
+            }
             case 0x35: { // FPREM1
                 int q = 0;
                 const double a = _x87.reg(0), b = _x87.reg(1);
@@ -300,6 +322,14 @@ bool Interpreter::step_x87(const Insn& in) {
                 if (uq & 4u) _x87.sw |= kC0;
                 break;
             }
+            case 0x36: // FDECSTP
+                _x87.set_top((_x87.top() - 1u) & 7u);
+                _x87.sw &= static_cast<uint16_t>(~kC1);
+                break;
+            case 0x37: // FINCSTP
+                _x87.set_top((_x87.top() + 1u) & 7u);
+                _x87.sw &= static_cast<uint16_t>(~kC1);
+                break;
             case 0x38: { // FPREM
                 const double a = _x87.reg(0), b = _x87.reg(1);
                 if (b == 0.0 || isinf(a)) _x87.raise(X87::kExcInvalid);
@@ -317,6 +347,14 @@ bool Interpreter::step_x87(const Insn& in) {
                     if (uq & 2u) _x87.sw |= kC3;
                     if (uq & 4u) _x87.sw |= kC0;
                 }
+                break;
+            }
+            case 0x39: { // FYL2XP1
+                const double x = _x87.pop();
+                if (x < -1.0 || (_x87.reg(0) == 0.0 && (x == -1.0 || isinf(x)))) _x87.raise(X87::kExcInvalid);
+                else if (x == -1.0) _x87.raise(X87::kExcZeroDiv);
+                _x87.reg(0) *= log1p(x) * 1.44269504088896340736;
+                _x87.refresh_tag(0);
                 break;
             }
             case 0x3A: {

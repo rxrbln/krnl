@@ -226,11 +226,27 @@ uint16_t Dpmi::dos_memory(abi::x86::VmRegs& g) {
         return 0;
     }
     if ((g.rax & 0xFFu) == 2) {
-        if (bytes > 0x10000u) return 8; // needs more selectors behind this one
+        const uint32_t first = static_cast<uint32_t>(g.rdx & 0xFFFFu) >> 3;
+        uint32_t old_n = 0;
+        for (uint32_t i = first, at = base(*d);
+             i < _table.size() && _used[i] == 1 && !protected_selector((i << 3) | 7u) && base(_table[i]) == at; ++i, at += 0x10000u)
+            ++old_n;
+        const uint32_t need_n = bytes ? ((bytes + 0xFFFFu) >> 16) : 1u;
+        if (need_n > old_n) return low(g.rbx, old_n >= 16u ? 0xFFFFu : old_n * 0x1000u), uint16_t{8}; // needs more selectors behind this one
         if (const uint16_t error = _dos.resize(segment, paragraphs, largest)) return low(g.rbx, largest), error;
-        uint64_t& entry = *descriptor(static_cast<uint32_t>(g.rdx));
-        set_limit(entry, bytes ? bytes - 1u : 0u);
-        update(static_cast<uint32_t>(g.rdx));
+        for (uint32_t i = 0; i < need_n; ++i) {
+            const uint32_t left = bytes > (i << 16) ? bytes - (i << 16) : 0u;
+            const uint32_t limit = left ? (i && left > 0x10000u ? 0x10000u : left) - 1u : 0u;
+            set_limit(_table[first + i], limit);
+            update((first + i) << 3);
+        }
+        for (uint32_t i = first + need_n; i < first + old_n; ++i) {
+            const uint16_t sel = static_cast<uint16_t>((i << 3) | 7u);
+            _table[i] = 0, _used[i] = 0;
+            update(i << 3);
+            for (abi::x86::VmSeg* s : {&g.ds, &g.es, &g.fs, &g.gs})
+                if ((s->selector ^ sel) < 4u) *s = {};
+        }
         return 0;
     }
     return kUnsupported;

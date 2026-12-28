@@ -82,7 +82,10 @@ void JitCalls::store(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t byt
     }
     if (i._ok) i.store(va, n, v);
     s->failed = !i._ok;
-    if (i._ok) i.fill(va);
+    if (i._ok) {
+        i.fill(va);
+        if (i._device && !i._linux_user) s->irq_pending = (i._machine.irq_pending() || i._cpu.lapic().pending() >= 0) ? 1u : 0u;
+    }
     i._ok = true;
 }
 
@@ -101,6 +104,7 @@ uintptr_t JitCalls::step(JitState* s, const void* insn) {
         s->retry = 1;
         return 0;
     }
+    if (!i._linux_user) s->irq_pending = (i._machine.irq_pending() || i._cpu.lapic().pending() >= 0) ? 1u : 0u;
     return s->g.rip == next && !i._last && !i._region_changed && !i._machine.stopped();
 }
 
@@ -163,37 +167,20 @@ uintptr_t JitCalls::sys_flow(JitState* s, const void* insn) {
         s->retry = 0;
         return 0;
     }
+    if (!i._linux_user) s->irq_pending = (i._machine.irq_pending() || i._cpu.lapic().pending() >= 0) ? 1u : 0u;
     return 1;
 }
 
 uintptr_t JitCalls::invlpg(JitState* s, uintptr_t seg, uintptr_t off) {
     Interpreter& i = *s->interpreter;
-    const uint64_t va = i.linear(static_cast<Seg>(seg), off, 1, false) & ~0xFFFull;
-    i._ok = true;
-    const uint32_t idx = JitState::line_index(static_cast<uint32_t>(va));
-    if (i._pages[0][idx].va == va) i._pages[0][idx] = Interpreter::Page{};
-    if (i._pages[1][idx].va == va) i._pages[1][idx] = Interpreter::Page{};
-    if (i._mode == 8) {
-        const uint32_t idx64 = JitState::line64_index(va);
-        s->tlb64[0][idx64] = JitState::Line64{};
-        s->tlb64[1][idx64] = JitState::Line64{};
-    } else {
-        s->tlb[0][idx] = JitState::Line{};
-        s->tlb[1][idx] = JitState::Line{};
-    }
-    uint64_t old_gpa_pg = 0;
-    if (i._jit.code_va_gpa(va, old_gpa_pg)) {
-        uint64_t new_gpa = 0;
-        const bool prev_sup = i._supervisor, prev_pf = i._pf_fault;
-        i._supervisor = true;
-        const bool ok = i.translate(va, false, new_gpa);
-        i._supervisor = prev_sup, i._pf_fault = prev_pf;
-        if (!ok || (new_gpa >> JitState::kPageShift) != old_gpa_pg) {
-            i._jit.invalidate_page(old_gpa_pg << JitState::kPageShift);
-            return 0;
-        }
-    }
-    return 1;
+    const bool prev_fault = i._fault;
+    const uint64_t va = i.linear(static_cast<Seg>(seg), off, 1, false);
+    const bool valid = i._ok;
+    i._ok = true, i._fault = prev_fault;
+    if (!valid) return 1; // non-canonical / out-of-limit INVLPG is architecturally a NOP
+    const uint64_t inv = i._jit.counts().invalidations;
+    i.invlpg(va);
+    return i._jit.counts().invalidations == inv ? 1u : 0u;
 }
 
 uintptr_t JitCalls::rdtsc(JitState*) { return static_cast<uintptr_t>(vrtl::rdtsc()); }
@@ -215,6 +202,7 @@ uintptr_t JitCalls::port_in(JitState* s, uintptr_t port, uintptr_t bytes) {
         i._last = true;
         return s->retry = 0, 0;
     }
+    if (!i._linux_user) s->irq_pending = (i._machine.irq_pending() || i._cpu.lapic().pending() >= 0) ? 1u : 0u;
     return 1;
 }
 
@@ -234,6 +222,7 @@ uintptr_t JitCalls::port_out(JitState* s, uintptr_t port, uintptr_t val, uintptr
         i._last = true;
         return s->retry = 0, 0;
     }
+    if (!i._linux_user) s->irq_pending = (i._machine.irq_pending() || i._cpu.lapic().pending() >= 0) ? 1u : 0u;
     return 1;
 }
 

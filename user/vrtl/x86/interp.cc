@@ -353,8 +353,9 @@ bool Interpreter::deliver_pm(uint32_t vec, bool has_err, uint32_t err, uint64_t 
         _g.cs.selector = static_cast<uint16_t>((to_cs & ~3u) | new_cpl);
         _g.rip = to_ip;
         _g.rflags &= ~(kEflagsTf | kEflagsNt | kEflagsVm | kEflagsRf | (type == 0xEu ? kEflagsIf : 0u));
+        const uint8_t prev_cpl = _cpl;
         if (new_cpl != old_cpl) update_cpl();
-        if (prev_mode != 8 || prev_stack != 8 || _shape.mode != 8) set_shape();
+        if (prev_mode != 8 || prev_stack != 8 || _shape.mode != 8 || _cpl != prev_cpl) set_shape();
         return true;
     }
     if (vec * 8u + 7u > _g.idtr.limit) return false;
@@ -411,8 +412,9 @@ bool Interpreter::deliver_pm(uint32_t vec, bool has_err, uint32_t err, uint64_t 
     _mode = (_g.cs.attrib & kSegDefault32) ? 4 : 2;
     _g.rip = to_ip;
     _g.rflags &= ~(kEflagsTf | kEflagsNt | kEflagsVm | ((type == 0xEu || type == 0x6u) ? kEflagsIf : 0u));
+    const uint8_t prev_cpl = _cpl;
     if (new_cpl != old_cpl) update_cpl();
-    if (!flat_same) set_shape();
+    if (!flat_same || _cpl != prev_cpl) set_shape();
     return true;
 }
 
@@ -1010,7 +1012,7 @@ bool Interpreter::step_0f(const Insn& in) {
                 if (!_ok) return false;
                 const uint64_t old_cr0 = _g.cr0;
                 _g.cr0 = (_g.cr0 & ~0xFu) | (v & 0xFu) | (_g.cr0 & kCr0Pe);
-                if ((old_cr0 ^ _g.cr0) & kCr0Pe) flush();
+                if ((old_cr0 ^ _g.cr0) & kCr0Pe) flush(), update_cpl();
                 set_shape();
                 break;
             }
@@ -1047,8 +1049,9 @@ bool Interpreter::step_0f(const Insn& in) {
             const bool tlb_changed = _mode != 8;
             _mode = 8, _stack = 8;
             if (tlb_changed) flush_tlb(false);
+            const uint8_t prev_cpl = _cpl;
             update_cpl();
-            if (mode_changed) set_shape();
+            if (mode_changed || _cpl != prev_cpl) set_shape();
             return true;
         }
         case 0x07: { // SYSRET
@@ -1070,8 +1073,9 @@ bool Interpreter::step_0f(const Insn& in) {
             const bool tlb_changed = (_mode == 8) != (new_mode == 8);
             _mode = new_mode, _stack = new_mode;
             if (tlb_changed) flush_tlb(false);
+            const uint8_t prev_cpl = _cpl;
             update_cpl();
-            if (mode_changed) set_shape();
+            if (mode_changed || _cpl != prev_cpl) set_shape();
             if (!(old_flags & kEflagsIf) && (_g.rflags & kEflagsIf) && (_machine.irq_pending() || _cpu.lapic().pending() >= 0)) _last = true;
             return true;
         }
@@ -1254,6 +1258,7 @@ bool Interpreter::step_0f(const Insn& in) {
                             if (!(_g.cr4 & kCr4Pge)) _jit.invalidate_verified();
                         }
                     }
+                    if (cr == 0 && ((old_cr0 ^ _g.cr0) & kCr0Pe)) update_cpl();
                     set_shape();
                 }
             }
@@ -1307,8 +1312,9 @@ bool Interpreter::step_0f(const Insn& in) {
             _g.rip = lma ? _cpu.sysenter_eip() : (_cpu.sysenter_eip() & 0xFFFFFFFFu);
             _mode = new_mode, _stack = new_mode;
             if (tlb_changed) flush_tlb(false);
+            const uint8_t prev_cpl = _cpl;
             update_cpl();
-            if (mode_changed) set_shape();
+            if (mode_changed || _cpl != prev_cpl) set_shape();
             return true;
         }
         case 0x35: { // SYSEXIT
@@ -1328,8 +1334,9 @@ bool Interpreter::step_0f(const Insn& in) {
             _g.rsp = ret64 ? _g.rcx : (_g.rcx & 0xFFFFFFFFu);
             _mode = new_mode, _stack = new_mode;
             if (tlb_changed) flush_tlb(false);
+            const uint8_t prev_cpl = _cpl;
             update_cpl();
-            if (mode_changed) set_shape();
+            if (mode_changed || _cpl != prev_cpl) set_shape();
             return true;
         }
         case 0x31: {
@@ -2030,7 +2037,19 @@ bool Interpreter::step(const Insn& in) {
             push(n, v);
             break;
         }
-        if (which == 2) push(n, next);
+        if (which == 2) {
+            const uint64_t target = v & low(n);
+            if (_mode == 8) {
+                if (!_linux_user && !is_canonical(target)) return raise_fault(kVecGp, true, 0);
+            } else if (target > _g.cs.limit) {
+                if ((_g.cr0 & kCr0Pe) && !(_g.rflags & kEflagsVm)) return raise_fault(kVecGp, true, 0);
+                return false;
+            }
+            push(n, next);
+            if (!_ok) return false;
+            _g.rip = target;
+            return true;
+        }
         jump(v, n);
         return _ok;
     }
@@ -2094,13 +2113,13 @@ void Interpreter::set_shape() {
         _state.page_map = arena_ok ? _jit.page_map(arena_size) : nullptr;
         _state.vga_direct = nullptr;
         if (_mode == 8) {
-            JitShape shape{8, 8, 0x0Fu, static_cast<uint8_t>(8u | (arena_ok ? (16u | 32u) : 0u))};
+            JitShape shape{8, 8, 0x0Fu, static_cast<uint8_t>(8u | (arena_ok ? (16u | 32u) : 0u) | (_cpl ? 128u : 0u))};
             _state.dispatch = _jit.dispatch_table();
             _state.dispatch_tag = _jit.dispatch_tag_for(0, 0xFFFFFFFFu, shape);
             _shape = shape;
             return;
         }
-        JitShape shape{_mode, _stack, 0, static_cast<uint8_t>(8u | (arena_ok ? 16u : 0u))};
+        JitShape shape{_mode, _stack, 0, static_cast<uint8_t>(8u | (arena_ok ? 16u : 0u) | (_cpl ? 128u : 0u))};
         const abi::x86::VmSeg* const segments[] = {&_g.es, &_g.cs, &_g.ss, &_g.ds, &_g.fs, &_g.gs};
         for (uint32_t i = 0; i < 6; ++i) {
             JitState::Segment& s = _state.segments[i];
@@ -2119,14 +2138,14 @@ void Interpreter::set_shape() {
         _state.code_map = nullptr;
         _state.page_map = nullptr;
         _state.vga_direct = nullptr;
-        JitShape shape{8, 8, 0x0Fu, 0};
+        JitShape shape{8, 8, 0x0Fu, static_cast<uint8_t>(_cpl ? 128u : 0u)};
         if (_machine.vm().software() && !(_g.cr0 & kCr0Ts)) shape.direct |= 8u;
         _state.dispatch = _jit.dispatch_table();
         _state.dispatch_tag = _jit.dispatch_tag_for(0, 0xFFFFFFFFu, shape);
         _shape = shape;
         return;
     }
-    JitShape shape{_mode, _stack, 0, 0};
+    JitShape shape{_mode, _stack, 0, static_cast<uint8_t>(_cpl ? 128u : 0u)};
     const abi::x86::VmSeg* const segments[] = {&_g.es, &_g.cs, &_g.ss, &_g.ds, &_g.fs, &_g.gs};
     constexpr uint32_t kMost = 4;
     const bool real = !(_g.cr0 & kCr0Pe);
@@ -2221,6 +2240,7 @@ bool Interpreter::run_region(Region& r, uint32_t& instructions) {
     const int32_t start = _jit.budget();
     const auto* const vga_d = static_cast<const Vga::Direct*>(_state.vga_direct);
     if (vga_d && vga_d->dirty) vga_d->dirty = 0, _machine.vga().note_dirty();
+    _state.irq_pending = (!_linux_user && (_machine.irq_pending() || _cpu.lapic().pending() >= 0)) ? 1u : 0u;
     _pf_fault = false;
     r.code(&_state);
     if (vga_d && vga_d->dirty) _device = true;

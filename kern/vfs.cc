@@ -9,6 +9,8 @@
 
 namespace kern_int {
 
+bool validate_shm_range(uint32_t shm_id, uint64_t offset, uint32_t len, uint64_t* out_cap, bool for_write);
+
 // The open file of a descriptor, nullptr without memory. Pipes keep their state themselves.
 OpenFile* open_file(FdEntry& fd) {
     if (fd.file == 0) {
@@ -1299,7 +1301,7 @@ int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flag
     ServiceEndpoint& svc = g_services[svc_idx];
     if (op == abi::OpCode::kFileControl) {
         if (!svc.file_control || svc.remote_cpu) return abi::kErrNotImpl;
-        if (!validate_shm_range(payload, 0, 4096)) return abi::kErrInval;
+        if (!validate_shm_range(payload, 0, 4096, nullptr, true)) return abi::kErrInval;
     }
     if (!svc.room()) return wait_service_space(t, svc_idx, op, should_resched);
     abi::IpcMsg& msg = svc.at(svc.tail);
@@ -1620,16 +1622,27 @@ void shm_grant_core1(uint32_t shm_id) {
     if (ShmObject* o = shm_obj_locked(shm_id)) (void)o->allowed.add(kShmCore1);
 }
 
-bool validate_shm_range(uint32_t shm_id, uint64_t offset, uint32_t len, uint64_t* out_cap) {
+bool validate_shm_range(uint32_t shm_id, uint64_t offset, uint32_t len, uint64_t* out_cap, bool for_write) {
     kern::SpinLockGuard sg(g_shm_lock);
     if (!shm_can_access_locked(process_idx(), shm_id)) return false;
-    const uint64_t cap = static_cast<uint64_t>(g_shm[shm_id - 1u].npages) * g_boot->page_size;
+    const ShmObject& o = g_shm[shm_id - 1u];
+    if (for_write && o.sealed) return false;
+    const uint64_t cap = static_cast<uint64_t>(o.npages) * g_boot->page_size;
     if (offset > cap || static_cast<uint64_t>(len) > cap - offset) return false;
     if (out_cap) *out_cap = cap;
     return true;
 }
 
+bool validate_shm_range(uint32_t shm_id, uint64_t offset, uint32_t len, uint64_t* out_cap) {
+    return validate_shm_range(shm_id, offset, len, out_cap, false);
+}
+
 void shm_write_bytes(uint32_t shm_id, uint64_t offset, const void* src, size_t len) {
+    {
+        kern::SpinLockGuard sg(g_shm_lock);
+        const ShmObject* o = shm_obj_locked(shm_id);
+        if (!o || o->sealed) return;
+    }
     const size_t psz = g_boot->page_size;
     const auto* bytes = static_cast<const uint8_t*>(src);
     size_t done = 0;
@@ -1650,7 +1663,7 @@ int32_t emit_read_span(const abi::Sqe& sqe, const void* data, size_t rem, bool n
     const size_t copy_len = (rem < sqe.len) ? rem : sqe.len;
     if ((sqe.flags & abi::kSqeFlagShm) != 0) {
         const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-        if (!validate_shm_range(shm_id, sqe.offset, sqe.len)) {
+        if (!validate_shm_range(shm_id, sqe.offset, sqe.len, nullptr, true)) {
             return abi::kErrInval;
         }
         if (copy_len > 0) {
@@ -2153,7 +2166,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         g_perf_irq_timeouts = 0;
         g_perf_irq_hits = 0;
         g_cow_faults = 0;
-        g_demand_faults = 0;
+        __atomic_store_n(&g_demand_faults, 0u, __ATOMIC_RELAXED);
         g_thp_faults = 0;
         __atomic_store_n(&g_kern_lock_spins, 0u, __ATOMIC_RELAXED);
         for (size_t i = 0; i < g_task_count; ++i) {
@@ -2655,7 +2668,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         if (use_shm) {
             const uint32_t sid = static_cast<uint32_t>(sqe.aux[0]);
             const hal::VirtAddr sva = shm_user_va(t, sid);
-            if (!validate_shm_range(sid, sqe.offset, n) || sva == 0) {
+            if (!validate_shm_range(sid, sqe.offset, n, nullptr, true) || sva == 0) {
                 return abi::kErrInval;
             }
             dst_va = sva + static_cast<hal::VirtAddr>(sqe.offset);
@@ -2736,7 +2749,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 static_cast<unsigned long long>(g_timer_ticks),
                 g_context_switches, g_perf_syscalls, g_ipc_replies, g_zero_copy_writes,
                 g_perf_irq_waits, g_perf_irq_hits, g_perf_irq_timeouts,
-                g_cow_faults, g_demand_faults, g_online_cpu_count,
+                g_cow_faults, __atomic_load_n(&g_demand_faults, __ATOMIC_RELAXED), g_online_cpu_count,
                 static_cast<unsigned long long>(__atomic_load_n(&g_kern_lock_spins, __ATOMIC_RELAXED)));
         for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
             const bool idle = __atomic_load_n(&g_per_cpu[c].idle, __ATOMIC_RELAXED) != 0u;
@@ -2958,7 +2971,8 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 static_cast<unsigned long long>(g_pmm.free_pages()),
                 static_cast<unsigned long long>(g_pmm.total_usable_bytes() >> 12),
                 shm_active, static_cast<uint32_t>(g_c1_pmm.count), active_tasks,
-                g_cow_faults, g_demand_faults, g_thp_faults, g_pt_pages_alloc, g_stack_grows);
+                g_cow_faults, __atomic_load_n(&g_demand_faults, __ATOMIC_RELAXED), g_thp_faults,
+                g_pt_pages_alloc, __atomic_load_n(&g_stack_grows, __ATOMIC_RELAXED));
         uint32_t zombies = 0;
         size_t zombie_pages = 0;
         for (uint32_t i : tasks_in(TaskState::kExited)) {
@@ -3057,7 +3071,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         if (__atomic_load_n(&g_kcons_owner_id, __ATOMIC_ACQUIRE) != static_cast<int32_t>(t->pid)) return abi::kErrBadFd;
         const bool shm = (sqe.flags & abi::kSqeFlagShm) != 0;
         const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-        if (shm && !validate_shm_range(shm_id, sqe.offset, sqe.len)) return abi::kErrInval;
+        if (shm && !validate_shm_range(shm_id, sqe.offset, sqe.len, nullptr, true)) return abi::kErrInval;
         size_t done = 0;
         while (done < sqe.len) {
             char tmp[512];
@@ -3082,7 +3096,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         // Copied out in pieces: the SHM and user copies must not run under g_klog_lock.
         const bool shm = (sqe.flags & abi::kSqeFlagShm) != 0;
         const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-        if (shm && !validate_shm_range(shm_id, sqe.offset, sqe.len)) return abi::kErrInval;
+        if (shm && !validate_shm_range(shm_id, sqe.offset, sqe.len, nullptr, true)) return abi::kErrInval;
         const size_t off = static_cast<size_t>(sqe.aux[1]);
         size_t done = 0;
         while (done < sqe.len) {
@@ -3106,7 +3120,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (fd.kind == FdKind::kDevNull) {
         if ((sqe.flags & abi::kSqeFlagShm) != 0 && sqe.len > 0) {
             const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-            if (validate_shm_range(shm_id, sqe.offset, 1u)) {
+            if (validate_shm_range(shm_id, sqe.offset, 1u, nullptr, true)) {
                 const char nul = '\0';
                 shm_write_bytes(shm_id, sqe.offset, &nul, 1);
             }
@@ -3119,7 +3133,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         size_t rem = (sqe.len > kMaxZeroRead) ? kMaxZeroRead : sqe.len;
         if ((sqe.flags & abi::kSqeFlagShm) != 0) {
             const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-            if (!validate_shm_range(shm_id, sqe.offset, static_cast<uint32_t>(rem))) return abi::kErrInval;
+            if (!validate_shm_range(shm_id, sqe.offset, static_cast<uint32_t>(rem), nullptr, true)) return abi::kErrInval;
             size_t done = 0;
             while (done < rem) {
                 const size_t c = (rem - done > sizeof(kZeros)) ? sizeof(kZeros) : (rem - done);
@@ -3563,7 +3577,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrInval;
         }
         const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
-        if (!validate_shm_range(shm_id, sqe.offset, sqe.len)) {
+        if (!validate_shm_range(shm_id, sqe.offset, sqe.len, nullptr, true)) {
             return abi::kErrInval;
         }
         svc.last_client_slot = process_idx();
@@ -3670,8 +3684,10 @@ int32_t handle_terminal(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 break;
             default: return abi::kErrNotTty;
         }
+        const bool for_write = sqe.op_flags == static_cast<uint32_t>(abi::TtyControl::kGetAttributes) ||
+                               sqe.op_flags == static_cast<uint32_t>(abi::TtyControl::kGetWindow);
         if (sqe.len != bytes || (bytes && (!(sqe.flags & abi::kSqeFlagShm) ||
-            !validate_shm_range(static_cast<uint32_t>(sqe.aux[0]), sqe.offset, bytes)))) return abi::kErrInval;
+            !validate_shm_range(static_cast<uint32_t>(sqe.aux[0]), sqe.offset, bytes, nullptr, for_write)))) return abi::kErrInval;
     }
 
     ServiceEndpoint& svc = *server;

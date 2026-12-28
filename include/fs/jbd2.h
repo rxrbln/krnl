@@ -63,10 +63,10 @@ constexpr uint32_t kFlagEscape   = 1; // the copy began with the magic number, w
 constexpr uint32_t kFlagSameUuid = 2; // no UUID follows
 constexpr uint32_t kFlagLastTag  = 8;
 
-// Version 2 grew by the 16 bits of a checksum that has its place in the tag anyway.
+// Version 2 reuses the upper 16 bits of the flags word for its checksum, so it adds no extra bytes.
 constexpr uint32_t tag_bytes(uint32_t incompat) {
     if (incompat & kIncompatCsumV3) return 16u;
-    return 8u + (incompat & kIncompatCsumV2 ? 2u : 0u) + (incompat & kIncompat64Bit ? 4u : 0u);
+    return 8u + (incompat & kIncompat64Bit ? 4u : 0u);
 }
 
 // Revoke block: a header, then block numbers of 4 bytes, or 8 with kIncompat64Bit

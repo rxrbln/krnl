@@ -22,8 +22,8 @@ void IoApic::deliver(uint32_t pin) {
     if (mode == kApicExtInt) return; // the 8259A reach the first vCPU by its LINT0
     const uint32_t vec = static_cast<uint32_t>(e & 0xFFu);
     if ((mode == kApicFixed || mode == kApicLowest) && vec < 16u) return; // never latch RemoteIrr on illegal vector
-    if (level) e |= kIoApicRemoteIrr;
-    _machine.interrupt({.dest = static_cast<uint32_t>(e >> 56), .vector = vec, .mode = static_cast<ApicMode>(mode), .logical = (e & kApicLogical) != 0, .level = level});
+    const bool accepted = _machine.interrupt({.dest = static_cast<uint32_t>(e >> 56), .vector = vec, .mode = static_cast<ApicMode>(mode), .logical = (e & kApicLogical) != 0, .level = level});
+    if (accepted && level && (mode == kApicFixed || mode == kApicLowest)) e |= kIoApicRemoteIrr;
 }
 
 void IoApic::set(uint32_t pin, bool on) {

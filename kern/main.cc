@@ -629,6 +629,8 @@ bool starts_open_fd_io_batch(const abi::Sqe& sqe) {
     return true;
 }
 
+bool validate_shm_range(uint32_t shm_id, uint64_t offset, uint32_t len, uint64_t* out_cap, bool for_write);
+
 // Enqueues 2..Task::kMaxIpcBatch independent SHM kRead/kWrite SQEs on open service fds
 // owned by the same local server in a single sys_ring_enter round-trip (true async multi-in-flight I/O).
 bool try_open_fd_io_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
@@ -664,7 +666,7 @@ bool try_open_fd_io_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
             break;
         }
         const uint32_t sid = static_cast<uint32_t>(sj.aux[0]);
-        if (!validate_shm_range(sid, sj.offset, sj.len)) break;
+        if (!validate_shm_range(sid, sj.offset, sj.len, nullptr, op == abi::OpCode::kRead)) break;
 
         // Count how many entries in this batch already target fd->service_idx.
         uint32_t need = 1u;
@@ -843,7 +845,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
         if (opj == abi::OpCode::kRead) {
             if ((sj.flags & abi::kSqeFlagShm) == 0) return false;
             const uint32_t sid = static_cast<uint32_t>(sj.aux[0]);
-            if (!validate_shm_range(sid, sj.offset, sj.len)) return false;
+            if (!validate_shm_range(sid, sj.offset, sj.len, nullptr, true)) return false;
             msgs[j].len = sj.len;
             msgs[j].shm_id = sid;
             msgs[j].shm_offset = static_cast<uint32_t>(sj.offset);
@@ -1380,8 +1382,14 @@ void secondary_kernel_main(hal::CpuId cpu_id) {
         g_hal->wait_for_interrupt();
     }
     __atomic_store_n(&g_per_cpu[cpu_id].idle, 0u, __ATOMIC_RELEASE);
-    start_ticks(cpu_id);
     kern_lock_acquire();
+    if (!g_online_cpus.test(cpu_id)) {
+        __atomic_store_n(&g_per_cpu[cpu_id].online, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_per_cpu[cpu_id].idle, 1u, __ATOMIC_RELEASE);
+        kern_lock_release();
+        for (;;) g_hal->halt();
+    }
+    start_ticks(cpu_id);
     schedule_next();
     kern_lock_release();
     g_hal->task_run_current();

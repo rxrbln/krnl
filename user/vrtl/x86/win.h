@@ -163,6 +163,7 @@ public:
         uint32_t wndproc = 0;
         uint32_t hinstance = 0;
         uint32_t hbrush = 0;
+        uint16_t atom = 0;
     };
     struct WinWnd {
         std::string class_name;
@@ -215,12 +216,14 @@ public:
         uint32_t bits_va = 0;
         uint32_t width = 0, height = 0, bpp = 8, pitch = 0;
         bool     top_down = false;
+        bool     owns_bits = true;
         uint32_t palette[256]{}; // 0x00RRGGBB
     };
     struct HandleObj {
         HandleKind kind = HandleKind::kNone;
         int fd = -1;
         uint32_t aux0 = 0, aux1 = 0, aux2 = 0;
+        uint32_t temp_bmp = 0u;
         int32_t  rgn_l = 0, rgn_t = 0, rgn_r = 0, rgn_b = 0; // kRegion rect
         uint32_t text_color = 0x00000000u; // COLORREF (0x00BBGGRR), Win32 default black
         uint32_t bk_color = 0x00FFFFFFu;   // COLORREF (0x00BBGGRR), Win32 default white
@@ -317,6 +320,8 @@ private:
         uint32_t saved_rsp = 0;
         uint32_t saved_eax = 0;
         bool preserve_eax = false;
+        uint32_t fn_va = 0;
+        uint32_t arg0 = 0, arg1 = 0, arg2 = 0, arg3 = 0;
     };
     struct GuestThread {
         uint32_t tid = 1001u;
@@ -376,7 +381,7 @@ private:
     struct MappedView {
         uint32_t va = 0;
         uint32_t size = 0;
-        uint32_t file_handle = 0;
+        int fd = -1;
         uint64_t offset = 0;
         bool writable = false;
     };
@@ -492,6 +497,7 @@ private:
     uint32_t k32_is_bad_ptr(Machine&, abi::x86::VmRegs&);
     uint32_t k32_ret_zero(Machine&, abi::x86::VmRegs&);
     uint32_t k32_ret_one(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_ret_two(Machine&, abi::x86::VmRegs&);
     uint32_t k32_ret_efail(Machine&, abi::x86::VmRegs&);
     uint32_t sh_get_desktop_folder(Machine&, abi::x86::VmRegs&);
     uint32_t sh_get_malloc(Machine&, abi::x86::VmRegs&);
@@ -579,6 +585,16 @@ private:
     uint32_t ws_ioctlsocket(Machine&, abi::x86::VmRegs&);
     uint32_t ws_setsockopt(Machine&, abi::x86::VmRegs&);
     uint32_t ws_getsockopt(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_getsockname(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_gethostname(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_wsa_async_select(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_wsa_async_gethostbyname(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_wsa_set_last_error(Machine&, abi::x86::VmRegs&);
+    uint32_t mm_wave_out_get_position(Machine&, abi::x86::VmRegs&);
+    uint32_t mm_wave_out_get_dev_caps_a(Machine&, abi::x86::VmRegs&);
+    uint32_t mm_joy_get_pos(Machine&, abi::x86::VmRegs&);
+    bool msg_matches_filter(const WinMsg& m, uint32_t filter_hwnd, uint32_t filter_min, uint32_t filter_max) const;
+    void set_dsb_playing(DSoundBuffer& b, bool playing);
 
     // DirectDraw / DirectSound COM (win_dx.cc)
     uint32_t dx_ddraw_create(Machine&, abi::x86::VmRegs&);
@@ -697,6 +713,7 @@ private:
     uint32_t k32_create_thread(Machine&, abi::x86::VmRegs&);
     uint32_t k32_exit_thread(Machine&, abi::x86::VmRegs&);
     uint32_t k32_resume_thread(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_suspend_thread(Machine&, abi::x86::VmRegs&);
     uint32_t k32_open_event_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_wait_multiple(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_full_path_name_a(Machine&, abi::x86::VmRegs&);
@@ -719,6 +736,7 @@ private:
     uint32_t u32_wvsprintf_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_wait_message(Machine&, abi::x86::VmRegs&);
     uint32_t u32_dialog_box_param_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_create_dialog_param_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_end_dialog(Machine&, abi::x86::VmRegs&);
     uint32_t u32_def_dlg_proc_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_is_dialog_message_a(Machine&, abi::x86::VmRegs&);
@@ -731,6 +749,14 @@ private:
     uint32_t u32_set_dlg_item_text_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_send_dlg_item_msg_a(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_set_dib_color_table(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_get_dib_color_table(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_create_rect_rgn_indirect(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_fill_rect(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_set_windows_hook_ex_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_unhook_windows_hook_ex(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_create_menu(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_redraw_window(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_move_window(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_set_palette_entries(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_stretch_blt(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_stretch_dibits(Machine&, abi::x86::VmRegs&);
@@ -839,6 +865,8 @@ private:
     uint32_t _thread_exit_stub_va = 0;
     uint32_t _dlg_loop_stub_va = 0;
     uint32_t _def_wndproc_va = 0;
+    uint32_t _def_dlg_proc_va = 0;
+    uint32_t _inet_ntoa_va = 0;
     std::vector<ThunkEntry> _thunks;
     std::unordered_map<std::string, uint32_t> _api_by_name; // "dll!func" -> stub_va
     std::unordered_map<std::string, uint32_t> _api_by_ord;  // "dll@#ord" -> stub_va
@@ -876,11 +904,14 @@ private:
     uint64_t _last_pump_us = 0;
     Picture _pic{};
     std::unordered_map<std::string, WinClass> _classes;
+    std::unordered_map<uint16_t, std::string> _class_atoms;
+    uint16_t _next_class_atom = 0xC001u;
     std::vector<WinMsg> _msg_queue;
     std::vector<WinTimer> _timers;
     uint32_t _next_timer_id = 1;
     uint32_t _last_key_vk = 0;
     uint32_t _last_key_ch = 0;
+    uint32_t _kbd_hook_va = 0;
     void wnd_screen_origin(uint32_t hwnd, int32_t& ox, int32_t& oy) const;
     uint32_t _main_hwnd = 0;
     uint32_t _active_hwnd = 0;
@@ -903,7 +934,10 @@ private:
     uint32_t _dd_primary = 0;
     uint32_t _dd_palette = 0;
     uint64_t _last_present_ns = 0;
+    bool _dd_present_dirty = false;
     std::vector<uint32_t> _dd_lut565;
+    std::vector<uint32_t> _dsb_handles;
+    uint32_t _dsb_playing_count = 0;
 };
 
 } // namespace vrtl

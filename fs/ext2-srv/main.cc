@@ -90,34 +90,6 @@ bool blk_read_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* s
     return true;
 }
 
-bool blk_write_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* shm_buf,
-                      uint32_t part_sector, const uint8_t in[512]) {
-    if (g_use_mem_disk) {
-        const size_t max_sec = mem_disk_bytes() / 512u;
-        if (part_sector >= max_sec) return false;
-        uint8_t* base = g_tftp_disk ? g_tftp_disk : g_mem_disk;
-        if (!base) return false;
-        uint8_t* dst = base + static_cast<size_t>(part_sector) * 512;
-        for (size_t i = 0; i < 512; ++i) dst[i] = in[i];
-        return true;
-    }
-    constexpr uint32_t kWriteOff = kSectorBounceOff + 512u;
-    for (size_t i = 0; i < 512; ++i) shm_buf[kWriteOff + i] = static_cast<char>(in[i]);
-    abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(blk_fd), 0, 512, 0, 301);
-    wr.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply; // the answer tells of errors, and that the buffer is free
-    wr.aux[0] = shm_id;
-    wr.offset = kWriteOff;
-    wr.aux[1] = static_cast<uint64_t>(part_sector) << 9;
-    (void)ring;
-    if (g_blk.io(wr, in) < 0) return false;
-    // Sync barrier against blk-srv before reusing SHM slot.
-    abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
-    sync.flags = abi::kSqeFlagShm;
-    sync.aux[0] = shm_id;
-    sync.offset = 0;
-    return g_blk.flush(sync) >= 0;
-}
-
 struct Ext2Fs {
     abi::IoRing* ring;
     struct BlockRun { uint64_t blk; uint32_t n; };
@@ -587,15 +559,10 @@ struct Ext2Fs {
         const uint32_t desc_per_blk = block_size / desc_size;
         if (block_size == 1024u) {
             if (!write_block(1u, sb_raw)) return false;
-        } else if (commit) {
+        } else {
             uint8_t* block = cache_acquire_for_write(super_block(), true);
             if (!block) return false;
             __builtin_memcpy(block + super_in_block(), sb_raw, sizeof(sb_raw));
-        } else {
-            if (!blk_write_sector(*ring, blk_fd, shm_id, shm_buf, ext2::kSuperOffset / 512u, sb_raw) ||
-                !blk_write_sector(*ring, blk_fd, shm_id, shm_buf, ext2::kSuperOffset / 512u + 1u, sb_raw + 512)) {
-                return false;
-            }
         }
         sb_gd_dirty = false;
         const bool have_dirty_bits = !gd_dirty_bits.empty();
@@ -2907,6 +2874,9 @@ struct Ext2Fs {
                     if (cap_blocks > shm_blocks) cap_blocks = shm_blocks;
                 }
                 usr::BlkBatchReq breqs[kMaxExtents]{};
+                struct NewRun { uint32_t lbn; uint64_t phys; uint32_t n; };
+                NewRun new_runs[kMaxExtents]{};
+                size_t n_new_runs = 0;
                 size_t nruns = 0;
                 uint32_t total_blks = 0;
                 bool io_err = false;
@@ -2940,19 +2910,7 @@ struct Ext2Fs {
                             nomem_err = true;
                             break;
                         }
-                        uint32_t assigned = 0;
-                        while (assigned < run_n) {
-                            const uint32_t n = set_inode_blocks(ino, ino_raw, run_lbn + assigned, run_phys + assigned, run_n - assigned);
-                            nomem_err = n == 0;
-                            if (nomem_err) break;
-                            assigned += n;
-                        }
-                        if (assigned < run_n) {
-                            free_blocks(run_phys + assigned, run_n - assigned);
-                            run_n = assigned;
-                        }
-                        if (run_n == 0) break;
-                        add_inode_blocks(ino_raw, static_cast<int64_t>(run_n));
+                        new_runs[n_new_runs++] = NewRun{run_lbn, run_phys, run_n};
                         alloc_goal = run_phys + run_n;
                     } else {
                         run_phys = p0;
@@ -2967,7 +2925,6 @@ struct Ext2Fs {
                     breqs[nruns++] = usr::BlkBatchReq{
                         true, base_off + rel_off, disk_offset(run_phys), bytes};
                     total_blks += run_n;
-                    if (nomem_err) break;
                 }
                 if (nruns > 0) {
                     bool ok = false;
@@ -2985,10 +2942,31 @@ struct Ext2Fs {
                         ok = g_blk.batch(run_shm_id, run_buf, breqs, nruns);
                     }
                     if (!ok) {
+                        for (size_t k = 0; k < n_new_runs; ++k) free_blocks(new_runs[k].phys, new_runs[k].n);
                         reply_status = abi::kErrIo;
                         break;
                     }
-                    written += static_cast<size_t>(total_blks) * block_size;
+                    uint32_t mapped_end_lbn = lbn + total_blks;
+                    for (size_t k = 0; k < n_new_runs; ++k) {
+                        uint32_t assigned = 0;
+                        while (assigned < new_runs[k].n) {
+                            const uint32_t n = set_inode_blocks(ino, ino_raw, new_runs[k].lbn + assigned,
+                                                                new_runs[k].phys + assigned, new_runs[k].n - assigned);
+                            if (n == 0) {
+                                nomem_err = true;
+                                break;
+                            }
+                            assigned += n;
+                        }
+                        if (assigned > 0) add_inode_blocks(ino_raw, static_cast<int64_t>(assigned));
+                        if (assigned < new_runs[k].n) {
+                            free_blocks(new_runs[k].phys + assigned, new_runs[k].n - assigned);
+                            mapped_end_lbn = new_runs[k].lbn + assigned;
+                            for (size_t m = k + 1u; m < n_new_runs; ++m) free_blocks(new_runs[m].phys, new_runs[m].n);
+                            break;
+                        }
+                    }
+                    written += static_cast<size_t>(mapped_end_lbn - lbn) * block_size;
                     if (io_err) { reply_status = abi::kErrIo; break; }
                     if (nomem_err) { reply_status = abi::kErrNoMem; break; }
                     continue;
@@ -3986,11 +3964,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     usr::RecordLocks locks;
     usr::Vec<uint32_t> map_ids;
     abi::IpcMsg msg;
+    abi::Sqe pending_reply{};
+    bool has_reply = false;
     for (bool ending = false;;) {
         fs.journal.end_op();
         auto recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 103);
         fs.journal.ends_wait(recv);
-        if (usr::ipc_recv(ring, recv) <= 0) continue;
+        int32_t r = has_reply ? usr::ipc_reply_and_recv(ring, recv, &pending_reply) : usr::ring_call(ring, recv);
+        has_reply = false;
+        if (r == abi::kErrAgain) r = usr::ring_call(ring, recv);
+        if (r <= 0) continue;
         if (pm.handle_checked(
                 ring, msg,
                 [&]() -> int32_t {
@@ -4483,8 +4466,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             reply.aux[1] = stat_high;
         }
         usr::reply_link(reply);
-        usr::ring_call(ring, reply);
-        if (op == static_cast<uint32_t>(abi::OpCode::kMap) && reply_status < 0) fs.flush_pages(true);
-        if (ending) usr::exit(ring, 0);
+        if (ending || op == static_cast<uint32_t>(abi::OpCode::kMap)) {
+            usr::ring_call(ring, reply);
+            if (op == static_cast<uint32_t>(abi::OpCode::kMap) && reply_status < 0) fs.flush_pages(true);
+            if (ending) usr::exit(ring, 0);
+        } else {
+            pending_reply = reply;
+            has_reply = true;
+        }
     }
 }

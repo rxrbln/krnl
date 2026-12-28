@@ -432,13 +432,28 @@ uint32_t Win::k32_write_file(Machine&, abi::x86::VmRegs& regs) {
 
 uint32_t Win::k32_set_file_pointer(Machine&, abi::x86::VmRegs& regs) {
     HandleObj* o = get_handle(arg(regs, 0), HandleKind::kFile);
-    if (!o || o->fd < 0) return 0xFFFFFFFFu;
-    const int32_t dist = static_cast<int32_t>(arg(regs, 1));
+    if (!o || o->fd < 0) {
+        set_last_error(6u /* ERROR_INVALID_HANDLE */);
+        return 0xFFFFFFFFu;
+    }
+    const uint32_t lo = arg(regs, 1);
+    const uint32_t hi_va = arg(regs, 2);
     const uint32_t method = arg(regs, 3);
+    int64_t dist = 0;
+    if (hi_va && gptr(hi_va, 4u)) {
+        const int32_t hi = static_cast<int32_t>(rd32(hi_va));
+        dist = (static_cast<int64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+    } else {
+        dist = static_cast<int64_t>(static_cast<int32_t>(lo));
+    }
     const int whence = method == 1u ? SEEK_CUR : (method == 2u ? SEEK_END : SEEK_SET);
-    const off_t pos = ::lseek(o->fd, dist, whence);
-    if (pos < 0) return 0xFFFFFFFFu;
-    if (const uint32_t hi = arg(regs, 2)) wr32(hi, static_cast<uint32_t>(static_cast<uint64_t>(pos) >> 32));
+    const off_t pos = ::lseek(o->fd, static_cast<off_t>(dist), whence);
+    if (pos < 0) {
+        set_last_error(131u /* ERROR_NEGATIVE_SEEK */);
+        return 0xFFFFFFFFu;
+    }
+    if (hi_va && gptr(hi_va, 4u)) wr32(hi_va, static_cast<uint32_t>(static_cast<uint64_t>(pos) >> 32));
+    set_last_error(0u);
     return static_cast<uint32_t>(pos);
 }
 
@@ -583,15 +598,29 @@ uint32_t Win::k32_create_file_mapping_a(Machine&, abi::x86::VmRegs& regs) {
     o.aux0 = hfile;
     o.aux1 = max_lo;
     o.flag0 = (prot == 0x04u /* PAGE_READWRITE */ || prot == 0x40u /* PAGE_EXECUTE_READWRITE */);
+    int nfd = -1;
     if (hfile != kInvalidHandle) {
-        if (HandleObj* f = get_handle(hfile, HandleKind::kFile)) {
-            if (f->flag1) o.flag0 = false; // read-only file cannot produce writable mapping
-            struct stat st{};
-            if (::fstat(f->fd, &st) == 0 && o.aux1 == 0) o.aux1 = static_cast<uint32_t>(st.st_size);
+        HandleObj* f = get_handle(hfile, HandleKind::kFile);
+        if (!f || f->fd < 0) {
+            set_last_error(6u /* ERROR_INVALID_HANDLE */);
+            return 0u;
         }
+        nfd = ::dup(f->fd);
+        if (nfd < 0) {
+            set_last_error(4u /* ERROR_TOO_MANY_OPEN_FILES */);
+            return 0u;
+        }
+        (void)::fcntl(nfd, F_SETFD, FD_CLOEXEC);
+        o.fd = nfd;
+        o.flag1 = f->flag1; // read-only flag
+        if (f->flag1) o.flag0 = false; // read-only file cannot produce writable mapping
+        struct stat st{};
+        if (::fstat(nfd, &st) == 0 && o.aux1 == 0) o.aux1 = static_cast<uint32_t>(st.st_size);
     }
     if (o.aux1 == 0) o.aux1 = 4096u;
-    return alloc_handle(std::move(o));
+    const uint32_t h = alloc_handle(std::move(o));
+    if (!h && nfd >= 0) ::close(nfd);
+    return h;
 }
 
 uint32_t Win::k32_map_view_of_file(Machine&, abi::x86::VmRegs& regs) {
@@ -615,23 +644,28 @@ uint32_t Win::k32_map_view_of_file(Machine&, abi::x86::VmRegs& regs) {
         (void)vm_free(va);
         return 0;
     }
-    bool writable = m->flag0 && ((desired & 0x0002u /* FILE_MAP_WRITE */) != 0 || desired == 0x000F001Fu);
-    if (m->aux0 != kInvalidHandle) {
-        if (HandleObj* f = get_handle(m->aux0, HandleKind::kFile)) {
-            if (f->flag1) writable = false;
-            const off_t saved = ::lseek(f->fd, 0, SEEK_CUR);
-            if (::lseek(f->fd, static_cast<off_t>(off), SEEK_SET) >= 0) {
-                size_t got = 0;
-                while (got < bytes) {
-                    const ssize_t n = ::read(f->fd, dst + got, bytes - got);
-                    if (n <= 0) break;
-                    got += static_cast<size_t>(n);
-                }
-            }
-            if (saved >= 0) (void)::lseek(f->fd, saved, SEEK_SET);
+    bool writable = m->flag0 && !m->flag1 && ((desired & 0x0002u /* FILE_MAP_WRITE */) != 0 || desired == 0x000F001Fu);
+    int view_fd = -1;
+    if (m->fd >= 0) {
+        view_fd = ::dup(m->fd);
+        if (view_fd < 0) {
+            (void)vm_free(va);
+            set_last_error(4u);
+            return 0;
         }
+        (void)::fcntl(view_fd, F_SETFD, FD_CLOEXEC);
+        const off_t saved = ::lseek(view_fd, 0, SEEK_CUR);
+        if (::lseek(view_fd, static_cast<off_t>(off), SEEK_SET) >= 0) {
+            size_t got = 0;
+            while (got < bytes) {
+                const ssize_t n = ::read(view_fd, dst + got, bytes - got);
+                if (n <= 0) break;
+                got += static_cast<size_t>(n);
+            }
+        }
+        if (saved >= 0) (void)::lseek(view_fd, saved, SEEK_SET);
     }
-    _mapped_views.push_back({va, bytes, m->aux0, off, writable});
+    _mapped_views.push_back({va, bytes, view_fd, off, writable});
     return va;
 }
 
@@ -641,22 +675,21 @@ uint32_t Win::k32_unmap_view_of_file(Machine&, abi::x86::VmRegs& regs) {
         if (_mapped_views[i].va == va) {
             const MappedView mv = _mapped_views[i];
             _mapped_views.erase(_mapped_views.begin() + static_cast<ptrdiff_t>(i));
-            if (mv.writable && mv.file_handle != kInvalidHandle) {
-                if (HandleObj* f = get_handle(mv.file_handle, HandleKind::kFile); f && f->fd >= 0 && !f->flag1) {
-                    if (const uint8_t* src = gptr(mv.va, mv.size)) {
-                        const off_t saved = ::lseek(f->fd, 0, SEEK_CUR);
-                        if (::lseek(f->fd, static_cast<off_t>(mv.offset), SEEK_SET) >= 0) {
-                            size_t put = 0;
-                            while (put < mv.size) {
-                                const ssize_t n = ::write(f->fd, src + put, mv.size - put);
-                                if (n <= 0) break;
-                                put += static_cast<size_t>(n);
-                            }
+            if (mv.writable && mv.fd >= 0) {
+                if (const uint8_t* src = gptr(mv.va, mv.size)) {
+                    const off_t saved = ::lseek(mv.fd, 0, SEEK_CUR);
+                    if (::lseek(mv.fd, static_cast<off_t>(mv.offset), SEEK_SET) >= 0) {
+                        size_t put = 0;
+                        while (put < mv.size) {
+                            const ssize_t n = ::write(mv.fd, src + put, mv.size - put);
+                            if (n <= 0) break;
+                            put += static_cast<size_t>(n);
                         }
-                        if (saved >= 0) (void)::lseek(f->fd, saved, SEEK_SET);
                     }
+                    if (saved >= 0) (void)::lseek(mv.fd, saved, SEEK_SET);
                 }
             }
+            if (mv.fd >= 0) ::close(mv.fd);
             break;
         }
     }
@@ -846,6 +879,7 @@ uint32_t Win::k32_sleep(Machine& machine, abi::x86::VmRegs& regs) {
     const uint32_t ms = arg(regs, 0);
     pump_window_events();
     mix_dsound_audio();
+    if (_dd_present_dirty) present_ddraw_primary();
     if (_threads.size() > 1u) {
         regs.rax = 0;
         if (ms > 0) _threads[_cur_thread].sleep_until_ns = qpc_now() * 1000ull + static_cast<uint64_t>(ms) * 1'000'000ull;
@@ -1232,6 +1266,7 @@ uint32_t Win::k32_is_bad_ptr(Machine&, abi::x86::VmRegs& regs) {
 }
 uint32_t Win::k32_ret_zero(Machine&, abi::x86::VmRegs&) { return 0u; }
 uint32_t Win::k32_ret_one(Machine&, abi::x86::VmRegs&) { return 1u; }
+uint32_t Win::k32_ret_two(Machine&, abi::x86::VmRegs&) { return 2u; }
 
 // --- advapi32 (in-memory registry) ---
 
@@ -1305,10 +1340,10 @@ uint32_t Win::adv_reg_create_a(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::adv_reg_query_a(Machine&, abi::x86::VmRegs& regs) {
-    HandleObj* k = get_handle(arg(regs, 0), HandleKind::kRegKey);
-    if (!k) return kErrInvalidParam;
+    std::string key_path;
+    if (!resolve_reg_key(arg(regs, 0), key_path)) return kErrInvalidParam;
     const std::string vname = to_lower(read_cstr(arg(regs, 1)));
-    const auto kit = _registry.find(k->str0);
+    const auto kit = _registry.find(key_path);
     if (kit == _registry.end()) return kErrFileNotFound;
     const auto vit = kit->second.find(vname);
     if (vit == kit->second.end()) return kErrFileNotFound;
@@ -1327,14 +1362,14 @@ uint32_t Win::adv_reg_query_a(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::adv_reg_set_a(Machine&, abi::x86::VmRegs& regs) {
     constexpr size_t kMaxRegKeys = 4096u;
     constexpr size_t kMaxValsPerKey = 1024u;
-    HandleObj* k = get_handle(arg(regs, 0), HandleKind::kRegKey);
-    if (!k) return kErrInvalidParam;
+    std::string key_path;
+    if (!resolve_reg_key(arg(regs, 0), key_path)) return kErrInvalidParam;
     const std::string vname = to_lower(read_cstr(arg(regs, 1)));
     const uint32_t type = arg(regs, 3), dva = arg(regs, 4), len = arg(regs, 5);
-    auto kit = _registry.find(k->str0);
+    auto kit = _registry.find(key_path);
     if (kit == _registry.end()) {
         if (_registry.size() >= kMaxRegKeys) return 8u;
-        kit = _registry.emplace(k->str0, std::unordered_map<std::string, RegValue>{}).first;
+        kit = _registry.emplace(key_path, std::unordered_map<std::string, RegValue>{}).first;
     }
     if (kit->second.find(vname) == kit->second.end() && kit->second.size() >= kMaxValsPerKey) return 8u;
     RegValue rv;
@@ -1417,28 +1452,38 @@ void Win::save_registry() const {
     const int fd = ::openat(wfd, "vrtl_reg.dat", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
     ::close(wfd);
     if (fd < 0) return;
-    auto wr_exact = [&](const void* p, size_t n) {
-        if (n) (void)::write(fd, p, n);
+    std::vector<uint8_t> buf;
+    buf.reserve(4096u);
+    auto append_bytes = [&](const void* p, size_t n) {
+        if (!n) return;
+        const auto* b = static_cast<const uint8_t*>(p);
+        buf.insert(buf.end(), b, b + n);
     };
     const uint32_t magic = 0x47455256u;
     const uint32_t nkeys = static_cast<uint32_t>(_registry.size());
-    wr_exact(&magic, 4u);
-    wr_exact(&nkeys, 4u);
+    append_bytes(&magic, 4u);
+    append_bytes(&nkeys, 4u);
     for (const auto& kv : _registry) {
         const uint32_t klen = static_cast<uint32_t>(kv.first.size());
         const uint32_t nvals = static_cast<uint32_t>(kv.second.size());
-        wr_exact(&klen, 4u);
-        wr_exact(kv.first.data(), klen);
-        wr_exact(&nvals, 4u);
+        append_bytes(&klen, 4u);
+        append_bytes(kv.first.data(), klen);
+        append_bytes(&nvals, 4u);
         for (const auto& vv : kv.second) {
             const uint32_t vlen = static_cast<uint32_t>(vv.first.size());
             const uint32_t dlen = static_cast<uint32_t>(vv.second.data.size());
-            wr_exact(&vlen, 4u);
-            wr_exact(vv.first.data(), vlen);
-            wr_exact(&vv.second.type, 4u);
-            wr_exact(&dlen, 4u);
-            wr_exact(vv.second.data.data(), dlen);
+            append_bytes(&vlen, 4u);
+            append_bytes(vv.first.data(), vlen);
+            append_bytes(&vv.second.type, 4u);
+            append_bytes(&dlen, 4u);
+            append_bytes(vv.second.data.data(), dlen);
         }
+    }
+    size_t written = 0;
+    while (written < buf.size()) {
+        const ssize_t n = ::write(fd, buf.data() + written, buf.size() - written);
+        if (n <= 0) break;
+        written += static_cast<size_t>(n);
     }
     ::close(fd);
 }

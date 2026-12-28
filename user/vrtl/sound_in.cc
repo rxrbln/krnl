@@ -4,15 +4,37 @@
 
 #include "sound_in.h"
 
+#include "libc/errno.h"
 #include "libc/fcntl.h"
+#include "libc/poll.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
 #include "libc/unistd.h"
 
 namespace vrtl {
 
+SoundIn::~SoundIn() {
+    __atomic_store_n(&_stopping, true, __ATOMIC_SEQ_CST);
+    if (_waker.fd() >= 0) _waker.wake();
+    int fd = -1;
+    {
+        Guard guard(_mutex);
+        fd = _fd;
+        _fd = -1;
+    }
+    if (fd >= 0) close(fd);
+    _thread.join();
+    {
+        Guard guard(_mutex);
+        fd = _fd;
+        _fd = -1;
+    }
+    if (fd >= 0) close(fd);
+}
+
 // The card says in which format it records.
 bool SoundIn::open() {
+    if (__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE)) return false;
     snd::PcmFormat format{};
     constexpr char kState[] = "/dev/snd/controlC0", kDevice[] = "/dev/snd/pcmC0D0c", kFormat[] = "capture=";
     char text[1024] = {};
@@ -24,26 +46,77 @@ bool SoundIn::open() {
     if (at && *end == '/') format.channels = static_cast<uint32_t>(strtoul(end + 1, &end, 10));
     if (at && *end == '/') format.bits = static_cast<uint32_t>(strtoul(end + 1, &end, 10));
     if (!at || !format.rate || !format.channels || !format.frame() || format.frame() > 64u) return false;
-    if ((_fd = ::open(kDevice, O_RDONLY | O_CLOEXEC)) < 0) return false;
+    const int fd = ::open(kDevice, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return false;
     Guard guard(_mutex);
-    _format = format, _ready = true;
+    if (__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE)) {
+        close(fd);
+        return false;
+    }
+    _fd = fd;
+    _format = format;
+    _ready = true;
     return true;
 }
 
 void SoundIn::work() {
     if (!open()) return;
+    int fd = -1;
+    size_t frame = 1u;
+    {
+        Guard guard(_mutex);
+        fd = _fd;
+        frame = _format.frame();
+    }
+    if (fd < 0 || !frame) return;
     uint8_t bytes[4096];
-    for (ssize_t n; (n = read(_fd, bytes, sizeof(bytes))) > 0;) {
+    const size_t read_max = (sizeof(bytes) / frame) * frame;
+    while (!__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE)) {
+        pollfd fds[2] = {{fd, POLLIN, 0}, {_waker.fd(), POLLIN, 0}};
+        const nfds_t nfds = _waker.fd() >= 0 ? 2u : 1u;
+        const int rc = poll(fds, nfds, _waker.fd() >= 0 ? -1 : 20);
+        if (__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE)) break;
+        if (rc <= 0) continue;
+        if (nfds == 2u && (fds[1].revents & POLLIN)) {
+            _waker.clear(true);
+            continue;
+        }
+        if (fds[0].revents & (POLLHUP | POLLNVAL)) break;
+        if (!(fds[0].revents & POLLIN)) continue;
+        const ssize_t n = read(fd, bytes, read_max);
+        if (n == 0) break;
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EINTR) continue;
+            break;
+        }
+        const size_t got = static_cast<size_t>(n);
         Guard guard(_mutex);
         const size_t most = _format.bytes(1000); // what nobody takes within a second is lost
-        if (_recorded.size() + static_cast<size_t>(n) > most) _recorded.consume(_recorded.size() < static_cast<size_t>(n) ? _recorded.size() : static_cast<size_t>(n));
-        (void)_recorded.append(bytes, static_cast<size_t>(n));
+        if (_recorded.size() + got > most) {
+            const size_t excess = _recorded.size() + got - most;
+            size_t drop = ((excess + frame - 1u) / frame) * frame;
+            const size_t whole = (_recorded.size() / frame) * frame;
+            if (drop > whole) drop = whole;
+            _recorded.consume(drop);
+        }
+        (void)_recorded.append(bytes, got);
     }
+    int close_fd = -1;
+    {
+        Guard guard(_mutex);
+        close_fd = _fd;
+        _fd = -1;
+    }
+    if (close_fd >= 0) close(close_fd);
 }
 
 void SoundIn::fill(uint32_t rate) {
     _count = _next = 0;
-    if (!_started) _started = true, (void)_thread.start<SoundIn, &SoundIn::work>(*this);
+    if (!_started) {
+        _started = true;
+        (void)_waker.open();
+        (void)_thread.start<SoundIn, &SoundIn::work>(*this);
+    }
     {
         Guard guard(_mutex);
         if (rate != _rate && _ready) _rate = rate, (void)_reader.set(_format, rate, 2);

@@ -2559,7 +2559,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
             return fork_failed("page of child ring", *parent);
         }
     }
-    ++parent->page_changes;
+    __atomic_fetch_add(&parent->page_changes, 1u, __ATOMIC_RELAXED);
     tlb_shootdown_broadcast(parent->aspace);
 
     if (g_hal->ctx_store) g_hal->ctx_store(&caller->ctx);
@@ -3009,6 +3009,7 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
                 sqe.addr + sizeof(uint32_t) > g_boot->user_vbase + g_boot->user_vsize) {
                 break;
             }
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
             if (__atomic_load_n(&g_futex_waiter_count, __ATOMIC_SEQ_CST) != 0u) break;
             res = 0;
         } else if (op == abi::OpCode::kFutexWait) {

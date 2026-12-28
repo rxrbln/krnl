@@ -139,10 +139,11 @@ std::string read_dlg_sz_or_ord(const Win& w, uint32_t base, uint32_t& off, uint3
 } // namespace
 
 void Win::register_dialogs() {
-    auto u = [&](const char* name, uint8_t n, ApiFn fn) { register_api("user32.dll", name, 0, n, fn); };
+    auto u = [&](const char* name, uint8_t n, ApiFn fn) { return register_api("user32.dll", name, 0, n, fn); };
     u("DialogBoxParamA",     5, &Win::u32_dialog_box_param_a);
+    u("CreateDialogParamA",  5, &Win::u32_create_dialog_param_a);
     u("EndDialog",           2, &Win::u32_end_dialog);
-    u("DefDlgProcA",         4, &Win::u32_def_dlg_proc_a);
+    _def_dlg_proc_va = u("DefDlgProcA", 4, &Win::u32_def_dlg_proc_a);
     u("IsDialogMessageA",    2, &Win::u32_is_dialog_message_a);
     u("GetDlgItem",          2, &Win::u32_get_dlg_item);
     u("GetDlgCtrlID",        1, &Win::u32_get_dlg_ctrl_id);
@@ -311,9 +312,11 @@ uint32_t Win::u32_dialog_box_param_a(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t hdlg = dlg.hdlg;
     const uint32_t first_ctrl = (dlg.focus_idx >= 0 && static_cast<size_t>(dlg.focus_idx) < dlg.ctrls.size())
                                 ? dlg.ctrls[static_cast<size_t>(dlg.focus_idx)].hwnd : 0u;
-    dlg.saved_bg = _pic.pixels;
-    dlg.saved_bg_w = _pic.width;
-    dlg.saved_bg_h = _pic.height;
+    if (_pic.width && _pic.height && _pic.pixels.size() == size_t{_pic.width} * _pic.height) {
+        dlg.saved_bg = _pic.pixels;
+        dlg.saved_bg_w = _pic.width;
+        dlg.saved_bg_h = _pic.height;
+    }
     _dlg_stack.push_back(std::move(dlg));
 
     // Point execution at the modal dialog loop stub, then invoke WM_INITDIALOG on top of it
@@ -324,6 +327,149 @@ uint32_t Win::u32_dialog_box_param_a(Machine&, abi::x86::VmRegs& regs) {
         invoke_callback(regs, dlg_proc, args, 4u);
     }
     return 0u;
+}
+
+uint32_t Win::u32_create_dialog_param_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hinst      = arg(regs, 0);
+    const uint32_t tmpl_arg   = arg(regs, 1);
+    const uint32_t parent_h   = arg(regs, 2);
+    const uint32_t dlg_proc   = arg(regs, 3);
+    const uint32_t init_param = arg(regs, 4);
+
+    std::string rname;
+    uint32_t nid = 0;
+    if (tmpl_arg < 0x10000u) nid = tmpl_arg; else rname = read_cstr(tmpl_arg);
+    uint32_t rsz = 0;
+    const uint32_t rva = find_pe_resource(hinst, 5u /* RT_DIALOG */, {}, nid, rname, rsz);
+    if (!rva || rsz < 18u) return 0u;
+
+    uint32_t off = 0;
+    const uint16_t sig0 = rd16(rva + 0u), sig1 = rd16(rva + 2u);
+    const bool is_ex = (sig0 == 1u && sig1 == 0xFFFFu);
+    if (is_ex && rsz < 26u) return 0u;
+    uint32_t style = 0;
+    uint16_t n_items = 0;
+    int16_t dx = 0, dy = 0, dcx = 240, dcy = 160;
+    if (is_ex) {
+        style   = rd32(rva + 12u);
+        n_items = rd16(rva + 16u);
+        dx  = static_cast<int16_t>(rd16(rva + 18u));
+        dy  = static_cast<int16_t>(rd16(rva + 20u));
+        dcx = static_cast<int16_t>(rd16(rva + 22u));
+        dcy = static_cast<int16_t>(rd16(rva + 24u));
+        off = 26u;
+    } else {
+        style   = rd32(rva + 0u);
+        n_items = rd16(rva + 8u);
+        dx  = static_cast<int16_t>(rd16(rva + 10u));
+        dy  = static_cast<int16_t>(rd16(rva + 12u));
+        dcx = static_cast<int16_t>(rd16(rva + 14u));
+        dcy = static_cast<int16_t>(rd16(rva + 16u));
+        off = 18u;
+    }
+    int32_t wx = (static_cast<int32_t>(dx) * 7) / 4;
+    int32_t wy = (static_cast<int32_t>(dy) * 7) / 4;
+    int32_t ww = (static_cast<int32_t>(dcx) * 7) / 4 + 16;
+    int32_t wh = (static_cast<int32_t>(dcy) * 7) / 4 + 34;
+    if (ww < 64) ww = 64;
+    if (ww > 4096) ww = 4096;
+    if (wh < 32) wh = 32;
+    if (wh > 4096) wh = 4096;
+
+    (void)read_dlg_sz_or_ord(*this, rva, off, rsz); // menu
+    (void)read_dlg_sz_or_ord(*this, rva, off, rsz); // window class
+    const std::string title = read_dlg_sz_or_ord(*this, rva, off, rsz);
+    if (style & 0x0040u /* DS_SETFONT */) {
+        if (off + 2u <= rsz) off += 2u;
+        if (is_ex && off + 4u <= rsz) off += 4u;
+        (void)read_dlg_sz_or_ord(*this, rva, off, rsz);
+    }
+
+    auto wnd = std::make_unique<WinWnd>();
+    wnd->class_name = "#32770";
+    wnd->title = title;
+    wnd->wndproc = _def_dlg_proc_va ? _def_dlg_proc_va : _def_wndproc_va;
+    wnd->style = style;
+    wnd->parent = parent_h;
+    wnd->hinstance = hinst;
+    wnd->x = wx; wnd->y = wy; wnd->w = ww; wnd->h = wh;
+    wnd->visible = (style & 0x10000000u /* WS_VISIBLE */) != 0u;
+    if (dlg_proc) memcpy(wnd->extra + 4u, &dlg_proc, 4u); // DWL_DLGPROC
+    HandleObj ho;
+    ho.kind = HandleKind::kWindow;
+    ho.wnd = std::move(wnd);
+    const uint32_t hdlg = alloc_handle(std::move(ho));
+    if (!hdlg) return 0u;
+    if (parent_h) {
+        if (HandleObj* po = get_handle(parent_h, HandleKind::kWindow); po && po->wnd) {
+            po->wnd->children.push_back(hdlg);
+        }
+    }
+
+    uint32_t first_ctrl = 0u;
+    if (n_items > 256u) n_items = 256u;
+    for (uint16_t i = 0; i < n_items; ++i) {
+        if (off > rsz || (off + 3u) < off) break;
+        off = (off + 3u) & ~3u;
+        const uint32_t item_hdr = is_ex ? 24u : 18u;
+        if (off > rsz || rsz - off < item_hdr) break;
+        uint32_t cstyle = 0;
+        int32_t cx = 0, cy = 0, cw_v = 0, ch_v = 0;
+        uint16_t cid = 0;
+        if (is_ex) {
+            cstyle = rd32(rva + off + 8u);
+            cx = (static_cast<int16_t>(rd16(rva + off + 12u)) * 7) / 4;
+            cy = (static_cast<int16_t>(rd16(rva + off + 14u)) * 7) / 4;
+            cw_v = (static_cast<int16_t>(rd16(rva + off + 16u)) * 7) / 4;
+            ch_v = (static_cast<int16_t>(rd16(rva + off + 18u)) * 7) / 4;
+            cid = static_cast<uint16_t>(rd32(rva + off + 20u));
+            off += 24u;
+        } else {
+            cstyle = rd32(rva + off + 0u);
+            cx = (static_cast<int16_t>(rd16(rva + off + 8u)) * 7) / 4;
+            cy = (static_cast<int16_t>(rd16(rva + off + 10u)) * 7) / 4;
+            cw_v = (static_cast<int16_t>(rd16(rva + off + 12u)) * 7) / 4;
+            ch_v = (static_cast<int16_t>(rd16(rva + off + 14u)) * 7) / 4;
+            cid = rd16(rva + off + 16u);
+            off += 18u;
+        }
+        uint16_t cls_ord = 0;
+        const std::string cls_str = read_dlg_sz_or_ord(*this, rva, off, rsz, &cls_ord);
+        const std::string ctext = read_dlg_sz_or_ord(*this, rva, off, rsz);
+        if (off + 2u <= rsz) {
+            const uint16_t extra = rd16(rva + off);
+            off += 2u;
+            if (extra > rsz - off) break;
+            off += extra;
+        }
+        auto cw = std::make_unique<WinWnd>();
+        cw->class_name = cls_ord ? ("#" + std::to_string(cls_ord)) : to_lower(cls_str);
+        cw->title = ctext;
+        cw->wndproc = _def_wndproc_va;
+        cw->parent = hdlg;
+        cw->ctrl_id = cid;
+        cw->user_data = cid;
+        cw->style = cstyle;
+        cw->x = cx; cw->y = cy; cw->w = cw_v; cw->h = ch_v;
+        cw->visible = (cstyle & 0x10000000u) != 0u;
+        HandleObj cho;
+        cho.kind = HandleKind::kWindow;
+        cho.wnd = std::move(cw);
+        const uint32_t ch = alloc_handle(std::move(cho));
+        if (ch) {
+            if (!first_ctrl && (cstyle & 0x00010000u /* WS_TABSTOP */)) first_ctrl = ch;
+            if (HandleObj* do_h = get_handle(hdlg, HandleKind::kWindow); do_h && do_h->wnd) {
+                do_h->wnd->children.push_back(ch);
+            }
+        }
+    }
+
+    regs.rax = hdlg;
+    if (dlg_proc) {
+        const uint32_t args[4] = {hdlg, kWmInitDialog, first_ctrl, init_param};
+        invoke_callback(regs, dlg_proc, args, 4u, true);
+    }
+    return hdlg;
 }
 
 void Win::render_active_dialog() {
@@ -491,9 +637,11 @@ uint32_t Win::u32_message_box_a(Machine&, abi::x86::VmRegs& regs) {
         bx += bw + gap;
     }
 
-    dlg.saved_bg = _pic.pixels;
-    dlg.saved_bg_w = _pic.width;
-    dlg.saved_bg_h = _pic.height;
+    if (_pic.width && _pic.height && _pic.pixels.size() == size_t{_pic.width} * _pic.height) {
+        dlg.saved_bg = _pic.pixels;
+        dlg.saved_bg_w = _pic.width;
+        dlg.saved_bg_h = _pic.height;
+    }
     _dlg_stack.push_back(std::move(dlg));
     regs.rip = _dlg_loop_stub_va;
     regs.rsp = _dlg_stack.back().saved_rsp;
@@ -510,7 +658,7 @@ void Win::handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs) {
         const uint32_t ret_rip = dlg.saved_rip;
         const uint32_t ret_rsp = dlg.saved_rsp;
         const uint32_t ret_val = dlg.result;
-        if (!dlg.saved_bg.empty()) {
+        if (dlg.saved_bg_w && dlg.saved_bg_h && dlg.saved_bg.size() == size_t{dlg.saved_bg_w} * dlg.saved_bg_h) {
             _pic.width = dlg.saved_bg_w;
             _pic.height = dlg.saved_bg_h;
             _pic.pixels = std::move(dlg.saved_bg);
@@ -696,13 +844,23 @@ uint32_t Win::u32_def_dlg_proc_a(Machine&, abi::x86::VmRegs& regs) {
     if (HandleObj* o = get_handle(hwnd, HandleKind::kWindow); o && o->wnd) {
         uint32_t dlgproc = 0;
         memcpy(&dlgproc, o->wnd->extra + 4u, 4u); // DWL_DLGPROC
-        if (dlgproc && dlgproc != _def_wndproc_va) {
-            const uint32_t cb_args[4] = {hwnd, msg, wp, lp};
-            invoke_callback(regs, dlgproc, cb_args, 4u, false);
-            return 0u;
+        if (dlgproc && dlgproc != _def_wndproc_va && dlgproc != _def_dlg_proc_va) {
+            bool active = false;
+            for (const CallbackFrame& cf : _cb_frames) {
+                if (cf.fn_va == dlgproc && cf.arg0 == hwnd && cf.arg1 == msg && cf.arg2 == wp && cf.arg3 == lp) {
+                    active = true;
+                    break;
+                }
+            }
+            if (!active) {
+                const size_t before = _cb_frames.size();
+                const uint32_t cb_args[4] = {hwnd, msg, wp, lp};
+                invoke_callback(regs, dlgproc, cb_args, 4u, false);
+                if (_cb_frames.size() > before) return 0u;
+            }
         }
     }
-    return 0u;
+    return def_wndproc_dispatch(regs, hwnd, msg, wp, lp);
 }
 
 uint32_t Win::u32_is_dialog_message_a(Machine&, abi::x86::VmRegs& regs) {
@@ -729,6 +887,12 @@ uint32_t Win::u32_is_dialog_message_a(Machine&, abi::x86::VmRegs& regs) {
 
     if (wp == 0x09u /* VK_TAB */ || wp == 0x28u /* VK_DOWN */ || wp == 0x27u /* VK_RIGHT */ ||
         wp == 0x26u /* VK_UP */  || wp == 0x25u /* VK_LEFT */) {
+        if ((wp == 0x25u || wp == 0x27u) && _focus_hwnd) {
+            if (HandleObj* fo = get_handle(_focus_hwnd, HandleKind::kWindow);
+                fo && fo->wnd && (fo->wnd->class_name == "edit" || fo->wnd->class_name == "#129")) {
+                return 0u;
+            }
+        }
         if (tabs.empty()) return 0u;
         const bool backwards = (wp == 0x26u || wp == 0x25u) || (wp == 0x09u && (_key_state[0x10] & 0x80u));
         size_t cur = 0;

@@ -556,8 +556,8 @@ void Pmm::free_page(hal::PhysAddr pa) {
     if (idx < dma_zone_.end) {
         lock();
         set_free(idx);
-        unlock();
         __atomic_fetch_add(&free_pages_, 1u, __ATOMIC_RELAXED);
+        unlock();
         return;
     }
 
@@ -567,8 +567,8 @@ void Pmm::free_page(hal::PhysAddr pa) {
     mag.lock.lock();
     if (mag.count < kPerCpuMagCap) {
         mag.pages[mag.count++] = pa;
-        mag.lock.unlock();
         __atomic_fetch_add(&free_pages_, 1u, __ATOMIC_RELAXED);
+        mag.lock.unlock();
         return;
     }
 
@@ -583,8 +583,8 @@ void Pmm::free_page(hal::PhysAddr pa) {
 
     lock();
     free_batch_locked(spill, n);
-    unlock();
     __atomic_fetch_add(&free_pages_, 1u, __ATOMIC_RELAXED);
+    unlock();
 }
 
 } // namespace kern

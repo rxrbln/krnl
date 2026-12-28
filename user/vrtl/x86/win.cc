@@ -33,8 +33,15 @@ Win::Win(Vm& vm, Console& console, bool allow_window, bool allow_sound)
 }
 
 Win::~Win() {
+    for (MappedView& mv : _mapped_views) {
+        if (mv.fd >= 0) {
+            ::close(mv.fd);
+            mv.fd = -1;
+        }
+    }
     for (size_t i = 1; i < _handles.size(); ++i) {
-        if ((_handles[i].kind == HandleKind::kFile || _handles[i].kind == HandleKind::kSocket) &&
+        if ((_handles[i].kind == HandleKind::kFile || _handles[i].kind == HandleKind::kMapping ||
+             _handles[i].kind == HandleKind::kSocket) &&
             _handles[i].fd >= 0) {
             ::close(_handles[i].fd);
             _handles[i].fd = -1;
@@ -182,9 +189,9 @@ std::string Win::read_wstr_ascii(uint32_t va, size_t max_chars) const {
 
 uint32_t Win::write_cstr(uint32_t va, uint32_t cap, const std::string& s) {
     if (!va || !cap) return 0;
-    uint8_t* dst = gptr(va, cap);
-    if (!dst) return 0;
     const uint32_t n = s.size() < cap - 1u ? static_cast<uint32_t>(s.size()) : cap - 1u;
+    uint8_t* dst = gptr(va, n + 1u);
+    if (!dst) return 0;
     if (n) memcpy(dst, s.data(), n);
     dst[n] = '\0';
     return n;
@@ -203,6 +210,7 @@ uint32_t Win::arg(const abi::x86::VmRegs& regs, uint32_t index) const {
 }
 
 uint32_t Win::vm_alloc(uint32_t prefer_va, uint32_t size, uint32_t align) {
+    if (prefer_va != 0 && prefer_va < kExeDefaultVa) return 0;
     if (size > 0xFFFFF000u || static_cast<uint64_t>(size) > _arena_size) return 0;
     if (size == 0) size = 4096u;
     if (align < 4096u) align = 4096u;
@@ -230,7 +238,7 @@ uint32_t Win::vm_alloc(uint32_t prefer_va, uint32_t size, uint32_t align) {
         }
     };
 
-    if (prefer_va != 0 && (prefer_va & (align - 1u)) == 0 &&
+    if (prefer_va >= kExeDefaultVa && (prefer_va & (align - 1u)) == 0 &&
         static_cast<uint64_t>(prefer_va) + aligned_sz <= _arena_size) {
         const uint64_t req_end = static_cast<uint64_t>(prefer_va) + aligned_sz;
         bool clash = false;
@@ -465,7 +473,9 @@ Win::HandleObj* Win::get_handle(uint32_t h, HandleKind expect) {
 bool Win::close_handle(uint32_t h) {
     HandleObj* o = get_handle(h);
     if (!o) return false;
-    if ((o->kind == HandleKind::kFile || o->kind == HandleKind::kSocket) && o->fd >= 0) ::close(o->fd);
+    if ((o->kind == HandleKind::kFile || o->kind == HandleKind::kMapping || o->kind == HandleKind::kSocket) && o->fd >= 0) {
+        ::close(o->fd);
+    }
     *o = HandleObj{};
     return true;
 }
@@ -607,9 +617,17 @@ uint32_t Win::api_unimplemented(Machine&, abi::x86::VmRegs& regs) {
 }
 
 void Win::invoke_callback(abi::x86::VmRegs& regs, uint32_t fn_va, const uint32_t* args, uint32_t n_args, bool preserve_eax) {
-    if (!fn_va) return;
-    _cb_frames.push_back({static_cast<uint32_t>(regs.rip), static_cast<uint32_t>(regs.rsp), static_cast<uint32_t>(regs.rax), preserve_eax});
-    uint32_t sp = static_cast<uint32_t>(regs.rsp);
+    if (!fn_va || _cb_frames.size() >= 256u) return;
+    const uint32_t sp_cur = static_cast<uint32_t>(regs.rsp);
+    const uint32_t need = (n_args + 1u) * 4u;
+    if (sp_cur < need || !gptr(sp_cur - need, need)) return;
+    _cb_frames.push_back({static_cast<uint32_t>(regs.rip), sp_cur, static_cast<uint32_t>(regs.rax), preserve_eax,
+                          fn_va,
+                          n_args > 0 ? args[0] : 0u,
+                          n_args > 1 ? args[1] : 0u,
+                          n_args > 2 ? args[2] : 0u,
+                          n_args > 3 ? args[3] : 0u});
+    uint32_t sp = sp_cur;
     for (uint32_t i = n_args; i-- > 0;) {
         sp -= 4u;
         wr32(sp, args[i]);

@@ -158,7 +158,7 @@ bool debug_page(Task& p, hal::VirtAddr va, bool write, hal::PhysAddr* pa) {
     if (write && (flags & kPageFlagShared) != 0) return false;
     if (!g_hal->aspace_query_page(p.aspace, va, pa, nullptr) || *pa == 0) {
         if (fault_user_page(&p, va, false) != PageFault::kResolved || !g_hal->aspace_query_page(p.aspace, va, pa, nullptr)) return false;
-        ++p.page_changes;
+        __atomic_fetch_add(&p.page_changes, 1u, __ATOMIC_RELAXED);
     }
     if (!write || g_pmm.ref_count(*pa) <= 1) return true;
     const hal::PhysAddr copy = g_pmm.alloc_page(kern::PageUse::kUser);
@@ -171,7 +171,7 @@ bool debug_page(Task& p, hal::VirtAddr va, bool write, hal::PhysAddr* pa) {
     g_hal->phys_write(copy, g_debug_buf, page_sz);
     if (own) own->pa = copy, own->flags = prot;
     invalidate_pinned_rings(p, va, va + page_sz);
-    ++p.page_changes;
+    __atomic_fetch_add(&p.page_changes, 1u, __ATOMIC_RELAXED);
     tlb_shootdown_broadcast(p.aspace);
     g_pmm.free_page(*pa);
     *pa = copy;
@@ -586,7 +586,7 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
     PageFault res = prev_swap_err ? PageFault::kNoPage : fault_user_page(t, page_va, false);
     trace(TraceEvent::PageFault, t->id, 0, static_cast<uint32_t>(cause), static_cast<uint8_t>(res));
     if (res == PageFault::kResolved) {
-        ++process_of(t).page_changes;
+        __atomic_fetch_add(&process_of(t).page_changes, 1u, __ATOMIC_RELAXED);
         t->swap_nomem_since = 0;
         return;
     }
@@ -608,7 +608,7 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
         // Reclaimed synchronously or nothing left: retry faulting instruction if memory is now free.
         const PageFault again = fault_user_page(t, page_va, false);
         if (again == PageFault::kResolved) {
-            ++process_of(t).page_changes;
+            __atomic_fetch_add(&process_of(t).page_changes, 1u, __ATOMIC_RELAXED);
             return;
         }
         if (again == PageFault::kSwapReclaim && swap_wait_reclaim(t)) {
@@ -672,10 +672,22 @@ void on_ipi(hal::CpuId cpu_id) {
                 return;
             }
         }
-        for (uint32_t i : tasks_in(TaskState::kRunnable)) {
-            if (i != cur_idx && task_eligible_for_cpu(i, cpu_id)) {
-                schedule_next();
-                return;
+        if (__atomic_load_n(&g_per_cpu[cpu_id].rq_count, __ATOMIC_RELAXED) != 0u) {
+            schedule_next();
+            return;
+        }
+        if (__atomic_load_n(&g_rq_total, __ATOMIC_RELAXED) != 0u) {
+            for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
+                uint64_t levels = g_per_cpu[c].rq_levels;
+                for (; levels != 0; levels &= levels - 1u) {
+                    const uint32_t level = static_cast<uint32_t>(__builtin_ctzll(levels));
+                    for (uint32_t idx1 = g_per_cpu[c].rq_lists[level].head; idx1 != 0; idx1 = g_tasks[idx1 - 1u].rq_next) {
+                        if (idx1 - 1u != cur_idx && task_eligible_for_cpu(idx1 - 1u, cpu_id)) {
+                            schedule_next();
+                            return;
+                        }
+                    }
+                }
             }
         }
     }

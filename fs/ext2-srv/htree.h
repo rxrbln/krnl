@@ -207,6 +207,7 @@ public:
         if (nlen == 0 || nlen > kMaxName) return;
         const uint32_t h = hash_key(dir_ino, name, nlen);
         Entry* set = sets_[h & (kSets - 1u)];
+        size_t empty = kWays;
         size_t victim = 0;
         uint32_t best_lru = ~0u;
         for (size_t w = 0; w < kWays; ++w) {
@@ -218,15 +219,15 @@ public:
                 return;
             }
             if (!e.valid) {
-                victim = w;
-                break;
+                if (empty == kWays) empty = w;
+                continue;
             }
             if (e.lru < best_lru) {
                 best_lru = e.lru;
                 victim = w;
             }
         }
-        Entry& dst = set[victim];
+        Entry& dst = set[empty < kWays ? empty : victim];
         dst.dir_ino = dir_ino;
         dst.child_ino = child_ino;
         dst.hash = h;

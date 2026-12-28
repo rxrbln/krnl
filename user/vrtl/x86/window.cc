@@ -338,6 +338,7 @@ void Window::present_loop() {
 
 bool Window::show(Picture& p, bool consume, uint32_t dirty_y0, uint32_t dirty_y1) {
     if (__atomic_load_n(&_failed, __ATOMIC_ACQUIRE)) return false;
+    if (!p.width || !p.height || p.pixels.size() < size_t{p.width} * p.height) return false;
     const bool req_dirty = dirty_y1 != ~0u && p.height <= kMaxDirtyRows;
     bool run_sync = false;
     {

@@ -616,9 +616,12 @@ void Cpu::work() {
             r.flags &= ~abi::x86::kVmRunIrqWindow;
             continue;
         }
+        const uint8_t tpr_in = static_cast<uint8_t>((_lapic.read(kApicTpr) >> 4) & 0xFu);
+        r.cr8 = tpr_in;
         const bool ok = run(r);
         __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_SEQ_CST);
         if (!ok) return _machine.stop(Machine::Stop::kError);
+        if ((r.cr8 & 0xFu) != tpr_in) _lapic.write(kApicTpr, uint32_t{r.cr8 & 0xFu} << 4);
         r.flags = 0;
         r.event = 0;
         if (!handle(r, until) && !_machine.stopped()) {

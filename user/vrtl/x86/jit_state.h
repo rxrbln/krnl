@@ -65,8 +65,9 @@ struct JitState {
     uintptr_t a = 0, b = 0, c = 0;
     int32_t budget = 0;  // instructions until the code returns, counted in loops
     uint32_t failed = 0; // the access has to be left to the interpreter
-    uint32_t retry = 0;  // the code returned before an instruction that the interpreter has to carry out
-    uint32_t io_val = 0; // result of JitCalls::port_in
+    uint32_t retry = 0;       // the code returned before an instruction that the interpreter has to carry out
+    uint32_t io_val = 0;      // result of JitCalls::port_in
+    uint32_t irq_pending = 0; // non-zero if PIC or LAPIC has a pending interrupt
     Segment segments[6]{};
     Line* lines = tlb[0];       // active CPL TLB (tlb[0]=supervisor, tlb[1]=user)
     Line64* lines64 = tlb64[0]; // active CPL 64-bit TLB (overlaid on tlb)

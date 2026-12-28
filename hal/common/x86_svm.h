@@ -146,6 +146,8 @@ struct AmdSvm {
     static constexpr uint32_t kIntWbinvd     = 1u << 9;
     static constexpr uint32_t kIntMonitor    = 0xFu << 10;
 
+    static constexpr uint32_t kIntWriteCr0   = 1u << 16;
+    static constexpr uint32_t kIntWriteCr4   = 1u << 20;
     static constexpr uint32_t kIntDr0to3     = 0x000F000Fu; // reads and writes
 
     // v_tpr_irq (0x060)
@@ -180,6 +182,7 @@ struct AmdSvm {
     static constexpr uint64_t kIoString      = 1u << 2;
 
     enum ExitCode : uint64_t {
+        kExitWriteCr0 = 0x10, kExitWriteCr4 = 0x14,
         kExitReadDr0 = 0x20, kExitWriteDr0 = 0x30, kExitDr3 = 0x33, kExitExc0 = 0x40, kExitExcEnd = 0x60,
         kExitIntr = 0x60, kExitNmi = 0x61, kExitVintr = 0x64, kExitRdpmc = 0x6F, kExitCpuid = 0x72, kExitInvd = 0x76, kExitPause = 0x77,
         kExitHlt = 0x78, kExitInvlpga = 0x7A, kExitIoio = 0x7B, kExitMsr = 0x7C, kExitFerrFreeze = 0x7E, kExitShutdown = 0x7F, kExitVmrun = 0x80,
@@ -219,6 +222,7 @@ struct AmdSvm {
         bool         uses_dr = false;      // the guest has touched DR0-DR3
         uint64_t     tsc_aux = 0;          // guest IA32_TSC_AUX when RDTSCP is passed through
         uint64_t     pending = 0;          // event whose delivery an exit interrupted, as for EVENTINJ
+        bool         pending_nmi = false;  // queued NMI deferred until v.pending == 0
         uint64_t     dr[4]{};
         SvmGuestRegs regs{};
     };
@@ -234,11 +238,13 @@ struct AmdSvm {
     bool     next_rip = false;
     bool     vmcb_clean = false;
     bool     flush_by_asid = false;
+    bool     decode_assists = false;
     bool     pause_filter = false;
     bool     pause_filter_thresh = false;
     bool     rdtscp_available = false;
     uint32_t svm_rev = 0;
     uint32_t max_asid = 0;
+    uint64_t allowed_cr4 = 0x7FFULL;
     uint64_t iopm_pa = 0;  // I/O permission map, all ports intercepted
     uint64_t msrpm_pa = 0; // MSR permission map: only what VMLOAD and the VMCB switch is the guest's
     uintptr_t phys_base = 0;
@@ -328,9 +334,25 @@ struct AmdSvm {
         next_rip = (d & (1u << 3)) != 0u;
         vmcb_clean = (d & (1u << 5)) != 0u;
         flush_by_asid = (d & (1u << 6)) != 0u;
+        decode_assists = (d & (1u << 7)) != 0u;
         pause_filter = (d & (1u << 10)) != 0u;
         pause_filter_thresh = (d & (1u << 12)) != 0u;
         if (max_asid < 2u || !npt_available) return;
+
+        allowed_cr4 = 0x7FFULL; // VME..OSXMMEXCPT (standard on all x86-64 SVM CPUs; VMXE and OSXSAVE stay disallowed)
+        cpuid(0u, a, b, c, d);
+        const uint32_t max_std = a;
+        if (max_std >= 1u) {
+            cpuid(1u, a, b, c, d);
+            if (c & (1u << 17)) allowed_cr4 |= hw::kCr4Pcide;
+        }
+        if (max_std >= 7u) {
+            cpuid(7u, a, b, c, d);
+            if (b & (1u << 0)) allowed_cr4 |= hw::kCr4Fsgsbase;
+            if (b & (1u << 7)) allowed_cr4 |= hw::kCr4Smep;
+            if (b & (1u << 20)) allowed_cr4 |= hw::kCr4Smap;
+            if (c & (1u << 2)) allowed_cr4 |= hw::kCr4Umip;
+        }
 
         memset(iopm, 0xFF, kIopmBytes);
         memset(msrpm, 0xFF, kMsrpmBytes);
@@ -374,6 +396,7 @@ struct AmdSvm {
         auto* vmcb = at<SvmVmcb>(pas[1]);
         memset(vmcb, 0, sizeof(SvmVmcb));
 
+        vmcb->intercept_cr = kIntWriteCr0 | kIntWriteCr4;
         vmcb->intercept_dr = kIntDr0to3;
         // Delivery of #AC and #DB can loop in the CPU forever; a machine check is the host's.
         vmcb->intercept_exc = (1u << hw::kVecDb) | (1u << hw::kVecAc) | (1u << hw::kVecMc);
@@ -528,6 +551,7 @@ struct AmdSvm {
         vmcb->cpl = new_cpl;
         vmcb->interrupt_shadow = 0;
         v.pending = 0;
+        v.pending_nmi = false;
         if (crx_changed) v.dirty |= kCleanCrx;
         if (dt_changed) v.dirty |= kCleanDt;
         if (seg_changed) v.dirty |= kCleanSeg;
@@ -568,10 +592,19 @@ struct AmdSvm {
             vmcb->rax = io->rax; v.regs.rbx = io->rbx; v.regs.rcx = io->rcx; v.regs.rdx = io->rdx;
             vmcb->rip = io->rip;
         }
+        const uint64_t in_tpr = (vmcb->v_tpr_irq & ~0xFFULL) | (io->cr8 & 0xFu);
+        if (in_tpr != vmcb->v_tpr_irq) {
+            vmcb->v_tpr_irq = in_tpr;
+            v.dirty |= kCleanTpr;
+        }
         if (io->event & abi::kVmEventValid) {
-            if (v.pending == kStep && (io->event & 0x700u) == (abi::kVmEventFault & 0x700u)) v.pending = 0; // the instruction faults instead
-            if (v.pending != 0 || ((io->event & 0x700u) == 0 && !irq_ready())) return false;
-            v.pending = (io->event & kEventMask) | (static_cast<uint64_t>(io->event_error) << 32);
+            if ((io->event & 0x700u) == (abi::kVmEventNmi & 0x700u)) {
+                v.pending_nmi = true;
+            } else {
+                if (v.pending == kStep && (io->event & 0x700u) == (abi::kVmEventFault & 0x700u)) v.pending = 0; // the instruction faults instead
+                if (v.pending != 0 || ((io->event & 0x700u) == 0 && !irq_ready())) return false;
+                v.pending = (io->event & kEventMask) | (static_cast<uint64_t>(io->event_error) << 32);
+            }
         }
         abi::VmExit* out = &io->exit;
         bool dr_loaded = false, host_mc = false;
@@ -589,6 +622,10 @@ struct AmdSvm {
         uint32_t internal_exits = 0;
         for (bool again = true; again;) {
             again = false;
+            if (v.pending == 0 && v.pending_nmi) {
+                v.pending = abi::kVmEventNmi | hw::kVecNmi;
+                v.pending_nmi = false;
+            }
             vmcb->eventinj = v.pending;
             v.pending = 0;
             const bool window = (io->flags & abi::kVmRunIrqWindow) != 0;
@@ -597,7 +634,7 @@ struct AmdSvm {
                 vmcb->intercept_misc1 = new_misc1;
                 v.dirty |= kCleanI;
             }
-            const uint64_t new_tpr = (vmcb->v_tpr_irq & 0xFFu) | kVintrMasking | (window ? (kVirq | kVirqIgnoreTpr) : 0u);
+            const uint64_t new_tpr = (vmcb->v_tpr_irq & 0xFu) | kVintrMasking | (window ? (kVirq | kVirqIgnoreTpr) : 0u);
             if (new_tpr != vmcb->v_tpr_irq) {
                 vmcb->v_tpr_irq = new_tpr;
                 v.dirty |= kCleanTpr;
@@ -662,11 +699,325 @@ struct AmdSvm {
         if (host_mc) asm volatile("int $18");
         io->rax = vmcb->rax; io->rbx = v.regs.rbx; io->rcx = v.regs.rcx; io->rdx = v.regs.rdx;
         io->rip = vmcb->rip; io->rflags = vmcb->rflags;
+        io->cr8 = static_cast<uint8_t>(vmcb->v_tpr_irq & 0xFu);
         out->irq_ready = irq_ready() ? 1u : 0u;
         return true;
     }
 
 private:
+    static uint64_t read_gpr(const Vcpu& v, const SvmVmcb* vmcb, uint32_t i) {
+        switch (i & 15u) {
+        case 0: return vmcb->rax;
+        case 1: return v.regs.rcx;
+        case 2: return v.regs.rdx;
+        case 3: return v.regs.rbx;
+        case 4: return vmcb->rsp;
+        case 5: return v.regs.rbp;
+        case 6: return v.regs.rsi;
+        case 7: return v.regs.rdi;
+        case 8: return v.regs.r8;
+        case 9: return v.regs.r9;
+        case 10: return v.regs.r10;
+        case 11: return v.regs.r11;
+        case 12: return v.regs.r12;
+        case 13: return v.regs.r13;
+        case 14: return v.regs.r14;
+        default: return v.regs.r15;
+        }
+    }
+
+    uint64_t npt_translate(const Vm& vm, uint64_t gpa) const {
+        if ((gpa >> 48) != 0) return 0;
+        lock_npt(vm);
+        uint64_t hpa = 0, tbl = vm.npt_root_pa;
+        for (int level = 3; level >= 0; --level) {
+            const uint64_t entry = __atomic_load_n(&at<const uint64_t>(tbl)[(gpa >> (12 + level * 9)) & 511u], __ATOMIC_ACQUIRE);
+            if ((entry & kNptP) == 0) break;
+            if (level == 0 || ((entry & kNptLarge) && (level == 1 || level == 2))) {
+                const uint64_t mask = (4096ULL << (level * 9)) - 1u;
+                hpa = (entry & kNptAddrMask & ~mask) | (gpa & mask);
+                break;
+            }
+            tbl = entry & kNptAddrMask;
+        }
+        unlock_npt(vm);
+        return hpa;
+    }
+
+    bool guest_read_phys(const Vm& vm, uint64_t gpa, void* dst, size_t n) const {
+        auto* out = static_cast<uint8_t*>(dst);
+        while (n != 0) {
+            const uint64_t hpa = npt_translate(vm, gpa);
+            if (hpa == 0) return false;
+            const size_t avail = static_cast<size_t>(4096u - (gpa & 0xFFFu));
+            const size_t chunk = avail < n ? avail : n;
+            memcpy(out, at<const uint8_t>(hpa), chunk);
+            out += chunk;
+            gpa += chunk;
+            n -= chunk;
+        }
+        return true;
+    }
+
+    bool guest_va_to_gpa(const Vm& vm, const SvmVmcb* vmcb, uint64_t va, uint64_t& gpa) const {
+        if (!(vmcb->cr0 & hw::kCr0Pg)) {
+            gpa = (vmcb->efer & hw::kEferLma) ? va : (va & 0xFFFFFFFFULL);
+            return true;
+        }
+        if (vmcb->efer & hw::kEferLma) {
+            if (!is_canonical(va)) return false;
+            uint64_t tbl = vmcb->cr3 & kNptAddrMask;
+            for (int level = 3; level >= 0; --level) {
+                uint64_t e = 0;
+                if (!guest_read_phys(vm, tbl + (((va >> (12 + level * 9)) & 511u) * 8u), &e, 8u) || !(e & 1u)) return false;
+                if (level == 0 || ((e & (1ULL << 7)) && (level == 1 || level == 2))) {
+                    const uint64_t mask = (4096ULL << (level * 9)) - 1u;
+                    gpa = (e & kNptAddrMask & ~mask) | (va & mask);
+                    return true;
+                }
+                tbl = e & kNptAddrMask;
+            }
+            return false;
+        }
+        va &= 0xFFFFFFFFULL;
+        if (vmcb->cr4 & hw::kCr4Pae) {
+            uint64_t pdpte = 0;
+            if (!guest_read_phys(vm, (vmcb->cr3 & 0xFFFFFFE0ULL) + (((va >> 30) & 3u) * 8u), &pdpte, 8u) || !(pdpte & 1u)) return false;
+            uint64_t tbl = pdpte & kNptAddrMask;
+            for (int level = 1; level >= 0; --level) {
+                uint64_t e = 0;
+                if (!guest_read_phys(vm, tbl + (((va >> (12 + level * 9)) & 511u) * 8u), &e, 8u) || !(e & 1u)) return false;
+                if (level == 0 || (e & (1ULL << 7))) {
+                    const uint64_t mask = (4096ULL << (level * 9)) - 1u;
+                    gpa = (e & kNptAddrMask & ~mask) | (va & mask);
+                    return true;
+                }
+                tbl = e & kNptAddrMask;
+            }
+            return false;
+        }
+        uint32_t pde = 0;
+        if (!guest_read_phys(vm, (vmcb->cr3 & 0xFFFFF000ULL) + (((va >> 22) & 1023u) * 4u), &pde, 4u) || !(pde & 1u)) return false;
+        if ((vmcb->cr4 & hw::kCr4Pse) && (pde & (1u << 7))) {
+            gpa = (static_cast<uint64_t>(pde & 0xFFC00000u) | (static_cast<uint64_t>(pde & 0x001FE000u) << 19)) | (va & 0x3FFFFFu);
+            return true;
+        }
+        uint32_t pte = 0;
+        if (!guest_read_phys(vm, (pde & 0xFFFFF000ULL) + (((va >> 12) & 1023u) * 4u), &pte, 4u) || !(pte & 1u)) return false;
+        gpa = (pte & 0xFFFFF000ULL) | (va & 0xFFFu);
+        return true;
+    }
+
+    bool guest_read_va(const Vm& vm, const SvmVmcb* vmcb, uint64_t va, void* dst, size_t n) const {
+        auto* out = static_cast<uint8_t*>(dst);
+        while (n != 0) {
+            uint64_t gpa = 0;
+            if (!guest_va_to_gpa(vm, vmcb, va, gpa)) return false;
+            const size_t avail = static_cast<size_t>(4096u - (va & 0xFFFu));
+            const size_t chunk = avail < n ? avail : n;
+            if (!guest_read_phys(vm, gpa, out, chunk)) return false;
+            out += chunk;
+            va += chunk;
+            n -= chunk;
+        }
+        return true;
+    }
+
+    bool handle_cr_write(Vcpu& v, SvmVmcb* vmcb, uint32_t cr) {
+        if (vmcb->cpl != 0) {
+            v.pending = abi::kVmEventFault | abi::kVmEventError | hw::kVecGp;
+            return true;
+        }
+        const bool mode64 = (vmcb->efer & hw::kEferLma) != 0 && (vmcb->cs.attrib & hw::kSegLong) != 0;
+        const bool def32 = !mode64 && (vmcb->cs.attrib & hw::kSegDefault32) != 0;
+        uint64_t val = 0;
+        uint32_t insn_len = 0;
+        const bool fast_mov = decode_assists && next_rip && (vmcb->exitinfo1 & (1ULL << 63)) != 0 &&
+                              vmcb->next_rip > vmcb->rip && (vmcb->next_rip - vmcb->rip) <= 15u;
+        if (fast_mov) {
+            val = read_gpr(v, vmcb, static_cast<uint32_t>(vmcb->exitinfo1 & 0xFu));
+            if (!mode64) val &= 0xFFFFFFFFULL;
+            insn_len = static_cast<uint32_t>(vmcb->next_rip - vmcb->rip);
+        } else {
+            uint8_t buf[15]{};
+            size_t avail = 0;
+            for (; avail < 15u; ++avail) {
+                const uint64_t off = mode64 ? (vmcb->rip + avail) : ((vmcb->rip + avail) & (def32 ? 0xFFFFFFFFULL : 0xFFFFULL));
+                const uint64_t bva = mode64 ? off : ((vmcb->cs.base + off) & 0xFFFFFFFFULL);
+                if (!guest_read_va(*v.vm, vmcb, bva, &buf[avail], 1u)) break;
+            }
+            uint32_t pos = 0;
+            uint8_t rex = 0;
+            bool addr_override = false, lock_prefix = false;
+            int seg_override = -1; // 0=ES, 1=CS, 2=SS, 3=DS, 4=FS, 5=GS
+            while (pos < avail) {
+                const uint8_t b = buf[pos];
+                if (b == 0x66u || b == 0xF2u || b == 0xF3u) { ++pos; continue; }
+                if (b == 0x67u) { addr_override = true; ++pos; continue; }
+                if (b == 0xF0u) { lock_prefix = true; ++pos; continue; }
+                if ((b & 0xE7u) == 0x26u) { seg_override = (b >> 3) & 3; ++pos; continue; }
+                if (b == 0x64u || b == 0x65u) { seg_override = b - 0x64u + 4; ++pos; continue; }
+                if (mode64 && (b & 0xF0u) == 0x40u) { rex = b; ++pos; continue; }
+                break;
+            }
+            if (pos + 2u > avail || buf[pos] != 0x0Fu) return false;
+            const uint8_t op2 = buf[pos + 1u];
+            pos += 2u;
+            if (cr == 0u && op2 == 0x06u) { // CLTS
+                if (lock_prefix) {
+                    v.pending = abi::kVmEventFault | hw::kVecUd;
+                    return true;
+                }
+                vmcb->cr0 &= ~hw::kCr0Ts;
+                v.dirty |= kCleanCrx;
+                (void)finish_insn(v, vmcb, pos);
+                return true;
+            } else if (op2 == 0x22u) { // MOV CRn, r32/r64
+                if (pos >= avail) return false;
+                const uint8_t modrm = buf[pos++];
+                const uint32_t reg_cr = ((modrm >> 3) & 7u) | ((rex & 4u) ? 8u : 0u);
+                if (reg_cr != cr) return false;
+                const uint32_t rm = (modrm & 7u) | ((rex & 1u) ? 8u : 0u);
+                val = read_gpr(v, vmcb, rm);
+                if (!mode64) val &= 0xFFFFFFFFULL;
+                insn_len = pos;
+            } else if (cr == 0u && op2 == 0x01u) { // LMSW r/m16
+                if (pos >= avail) return false;
+                const uint8_t modrm = buf[pos++];
+                const uint32_t mod = modrm >> 6, field = (modrm >> 3) & 7u, rm_low = modrm & 7u;
+                if (field != 6u) return false;
+                uint16_t msw = 0;
+                if (mod == 3u) {
+                    msw = static_cast<uint16_t>(read_gpr(v, vmcb, rm_low | ((rex & 1u) ? 8u : 0u)));
+                } else {
+                    const bool addr64 = mode64 && !addr_override;
+                    const bool addr32 = mode64 ? addr_override : (def32 != addr_override);
+                    uint64_t ea = 0;
+                    bool use_ss = false;
+                    auto fetch_le = [&](size_t bytes, uint64_t& out_v) -> bool {
+                        if (pos + bytes > avail) return false;
+                        out_v = 0;
+                        for (size_t i = 0; i < bytes; ++i) out_v |= static_cast<uint64_t>(buf[pos++]) << (i * 8u);
+                        return true;
+                    };
+                    if (!addr64 && !addr32) {
+                        static constexpr uint8_t kBase[8] = {3, 3, 5, 5, 6, 7, 5, 3}, kIdx[8] = {6, 7, 6, 7, 255, 255, 255, 255};
+                        if (mod == 0u && rm_low == 6u) {
+                            uint64_t disp = 0;
+                            if (!fetch_le(2u, disp)) return false;
+                            ea = disp;
+                        } else {
+                            use_ss = (kBase[rm_low] == 5u);
+                            ea = read_gpr(v, vmcb, kBase[rm_low]);
+                            if (kIdx[rm_low] != 255u) ea += read_gpr(v, vmcb, kIdx[rm_low]);
+                            if (mod == 1u) {
+                                uint64_t d = 0;
+                                if (!fetch_le(1u, d)) return false;
+                                ea += static_cast<int64_t>(static_cast<int8_t>(d));
+                            } else if (mod == 2u) {
+                                uint64_t d = 0;
+                                if (!fetch_le(2u, d)) return false;
+                                ea += d;
+                            }
+                        }
+                        ea &= 0xFFFFu;
+                    } else {
+                        bool rip_rel = false;
+                        int64_t disp = 0;
+                        if (rm_low == 4u) {
+                            if (pos >= avail) return false;
+                            const uint8_t sib = buf[pos++];
+                            const uint32_t scale = sib >> 6;
+                            const uint32_t idx = ((sib >> 3) & 7u) | ((rex & 2u) ? 8u : 0u);
+                            const uint32_t base = (sib & 7u) | ((rex & 1u) ? 8u : 0u);
+                            if (idx != 4u) ea += read_gpr(v, vmcb, idx) << scale;
+                            if (mod == 0u && (sib & 7u) == 5u) {
+                                uint64_t d = 0;
+                                if (!fetch_le(4u, d)) return false;
+                                disp = static_cast<int32_t>(d);
+                            } else {
+                                use_ss = (base == 4u || base == 5u);
+                                ea += read_gpr(v, vmcb, base);
+                            }
+                        } else if (mod == 0u && rm_low == 5u) {
+                            uint64_t d = 0;
+                            if (!fetch_le(4u, d)) return false;
+                            disp = static_cast<int32_t>(d);
+                            rip_rel = mode64;
+                        } else {
+                            const uint32_t base = rm_low | ((rex & 1u) ? 8u : 0u);
+                            use_ss = (base == 5u);
+                            ea += read_gpr(v, vmcb, base);
+                        }
+                        if (mod == 1u) {
+                            uint64_t d = 0;
+                            if (!fetch_le(1u, d)) return false;
+                            disp = static_cast<int8_t>(d);
+                        } else if (mod == 2u) {
+                            uint64_t d = 0;
+                            if (!fetch_le(4u, d)) return false;
+                            disp = static_cast<int32_t>(d);
+                        }
+                        ea = (rip_rel ? (vmcb->rip + pos) : ea) + static_cast<uint64_t>(disp);
+                        if (addr32) ea &= 0xFFFFFFFFULL;
+                    }
+                    const int seg = seg_override >= 0 ? seg_override : (use_ss ? 2 : 3);
+                    uint64_t seg_base = 0;
+                    if (mode64) {
+                        if (seg == 4) seg_base = vmcb->fs.base;
+                        else if (seg == 5) seg_base = vmcb->gs.base;
+                    } else {
+                        const SvmSegReg* segs[6] = {&vmcb->es, &vmcb->cs, &vmcb->ss, &vmcb->ds, &vmcb->fs, &vmcb->gs};
+                        seg_base = segs[seg]->base;
+                    }
+                    const uint64_t va = mode64 ? (seg_base + ea) : ((seg_base + ea) & 0xFFFFFFFFULL);
+                    if (!guest_read_va(*v.vm, vmcb, va, &msw, 2u)) return false;
+                }
+                val = (vmcb->cr0 & ~0xEULL) | (msw & 0xFu);
+                insn_len = pos;
+            } else {
+                return false;
+            }
+        }
+        if (cr == 0u) {
+            const uint64_t old_cr0 = vmcb->cr0, cr4 = vmcb->cr4, efer = vmcb->efer;
+            const bool cs_long = (vmcb->cs.attrib & hw::kSegLong) != 0;
+            if ((val >> 32) != 0 || ((val & hw::kCr0Pg) && !(val & hw::kCr0Pe)) ||
+                ((val & kCr0Nw) && !(val & kCr0Cd)) ||
+                ((val & hw::kCr0Pg) && !(old_cr0 & hw::kCr0Pg) && (efer & hw::kEferLme) && (!(cr4 & hw::kCr4Pae) || cs_long)) ||
+                (!(val & hw::kCr0Pg) && (old_cr0 & hw::kCr0Pg) && ((cr4 & hw::kCr4Pcide) || ((efer & hw::kEferLma) && cs_long)))) {
+                v.pending = abi::kVmEventFault | abi::kVmEventError | hw::kVecGp;
+                return true;
+            }
+            const uint64_t new_cr0 = val & ~(kCr0Cd | kCr0Nw);
+            const uint64_t new_efer = ((new_cr0 & hw::kCr0Pg) && (efer & hw::kEferLme)) ? (efer | hw::kEferLma) : (efer & ~hw::kEferLma);
+            if (((old_cr0 ^ new_cr0) & (hw::kCr0Pg | hw::kCr0Wp)) != 0 || ((efer ^ new_efer) & hw::kEferLma) != 0) {
+                v.flush_tlb = true;
+                v.flush_tlb_global = true;
+            }
+            vmcb->cr0 = new_cr0;
+            vmcb->efer = new_efer;
+            v.dirty |= kCleanCrx;
+        } else {
+            const uint64_t old_cr4 = vmcb->cr4, efer = vmcb->efer;
+            if ((val & ~allowed_cr4) != 0 ||
+                ((val & hw::kCr4Pcide) && !(efer & hw::kEferLma)) ||
+                ((val & hw::kCr4Pcide) && !(old_cr4 & hw::kCr4Pcide) && (vmcb->cr3 & 0xFFFu) != 0) ||
+                (!(val & hw::kCr4Pae) && (efer & hw::kEferLma))) {
+                v.pending = abi::kVmEventFault | abi::kVmEventError | hw::kVecGp;
+                return true;
+            }
+            if (((old_cr4 ^ val) & (hw::kCr4Pse | hw::kCr4Pae | hw::kCr4Pge | hw::kCr4Pcide | hw::kCr4Smep | hw::kCr4Smap)) != 0) {
+                v.flush_tlb = true;
+                v.flush_tlb_global = true;
+            }
+            vmcb->cr4 = val;
+            v.dirty |= kCleanCrx;
+        }
+        (void)finish_insn(v, vmcb, insn_len);
+        return true;
+    }
+
     // Fills in the exit; true if it needs nothing from the caller.
     bool resume_after(Vcpu& v, SvmVmcb* vmcb, abi::VmExit* out, bool& host_mc) {
         const uint64_t code = vmcb->exitcode, info = vmcb->exitinfo1;
@@ -675,19 +1026,23 @@ private:
         out->vendor_info1 = info;
         out->vendor_info2 = vmcb->exitinfo2;
         out->reason = abi::kVmExitVendor;
+        if (code == kExitWriteCr0 || code == kExitWriteCr4) {
+            return handle_cr_write(v, vmcb, code == kExitWriteCr0 ? 0u : 4u);
+        }
         if (code >= kExitReadDr0 && code <= kExitDr3) { // DR0-DR3
             v.uses_dr = true;
             vmcb->intercept_dr = 0;
             v.dirty |= kCleanI;
             return true;
         }
-        if (code < kExitExcEnd) {
+        if (code >= kExitExc0 && code < kExitExcEnd) {
             const uint32_t vector = static_cast<uint32_t>(code - kExitExc0);
             if (vector == hw::kVecMc) {
                 host_mc = true;
                 return false;
             }
-            v.pending = abi::kVmEventFault | vector | (vector == hw::kVecAc ? abi::kVmEventError | (info << 32) : 0u);
+            if (v.pending == 0)
+                v.pending = abi::kVmEventFault | vector | (vector == hw::kVecAc ? abi::kVmEventError | (info << 32) : 0u);
             return true;
         }
         if ((code >= kExitVmrun && code <= kExitSkinit && code != kExitVmmcall) || (code >= kExitMonitor && code <= kExitXsetbv) || code == kExitInvlpga) {

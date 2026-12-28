@@ -237,8 +237,11 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
     }
     case 0xFA: case 0xFB: {
         const Value cpl = _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, cs) + offsetof(abi::x86::VmSeg, attrib)), _b.c(5)), _b.c(3));
+        const Value ok = op == 0xFB
+            ? _b.op(::Op::And, is(::Op::Eq, cpl, _b.c(0)), is(::Op::Eq, kept(4, offsetof(JitState, irq_pending)), _b.c(0)))
+            : is(::Op::Eq, cpl, _b.c(0));
         Block* const ring0 = _b.block();
-        _b.br(is(::Op::Eq, cpl, _b.c(0)), ring0, retry(), RirBuilder::kLikely);
+        _b.br(ok, ring0, retry(), RirBuilder::kLikely);
         _b.bb = ring0;
         const size_t rf = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
         const Value f = kept(4, rf);
@@ -385,14 +388,20 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         if (!_mode64) return false;
         const Value cpl = _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, cs) + offsetof(abi::x86::VmSeg, attrib)), _b.c(5)), _b.c(3));
         const Value sp = stack(0), v = load(kSs, sp, bytes);
-        const Value ok = _b.op(::Op::And, is(::Op::Eq, cpl, _b.c(0)), is(::Op::Eq, _b.op(::Op::And, v, _b.c64(hw::kEflagsTf)), _b.c64(0)));
+        const size_t rf = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
+        const Value cur_rf = kept(bytes, rf);
+        const Value enabling_if = _b.op(::Op::And, _b.op(::Op::Not, cur_rf), v);
+        const Value irq_block = _b.op(::Op::And, is(::Op::Ne, _b.op(::Op::And, enabling_if, _b.c64(hw::kEflagsIf)), _b.c64(0)),
+                                      is(::Op::Ne, kept(4, offsetof(JitState, irq_pending)), _b.c(0)));
+        const Value ok = _b.op(::Op::And,
+                               _b.op(::Op::And, is(::Op::Eq, cpl, _b.c(0)), is(::Op::Eq, _b.op(::Op::And, v, _b.c64(hw::kEflagsTf)), _b.c64(0))),
+                               is(::Op::Eq, irq_block, _b.c(0)));
         Block* const fast = _b.block();
         _b.br(ok, fast, retry(), RirBuilder::kLikely);
         _b.bb = fast;
         set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)), true);
         constexpr uint64_t kMay = 0x247FD5ull; // Alu::kAll | TF | IF | DF | NT | IOPL | AC | ID
-        const size_t rf = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
-        keep(bytes, rf, _b.op(::Op::Or, _b.op(::Op::And, kept(bytes, rf), _b.c64(~kMay)), _b.op(::Op::And, v, _b.c64(kMay))));
+        keep(bytes, rf, _b.op(::Op::Or, _b.op(::Op::And, cur_rf, _b.c64(~kMay)), _b.op(::Op::And, v, _b.c64(kMay))));
         set_flags({});
         return true;
     }
@@ -1451,7 +1460,7 @@ bool Lowering::supports_x87(const Insn& in) const {
     switch (op) {
     case 0xD8: return true;
     case 0xD9:
-        if (mem) return r == 0 || r == 2 || r == 3;
+        if (mem) return r == 0 || r == 2 || r == 3 || r == 5 || r == 7;
         if (r <= 1) return true;
         {
             const uint32_t sub = r << 3 | rm;
@@ -1607,7 +1616,10 @@ bool Lowering::plain_x87(const JitInsn& n) {
     }
     case 0xD9:
         if (mem) {
+            const size_t cw_off = offsetof(JitState, x87) + offsetof(X87, cw);
             if (r == 0) x87_push(ld_f32());
+            else if (r == 5) keep(2, cw_off, load(in.seg, offset(in), 2));
+            else if (r == 7) store(in.seg, offset(in), 2, kept(2, cw_off));
             else {
                 const Value bits = _b.bitcast(IT_W, _b.fconv(IT_F32, x87_get(0)));
                 store(in.seg, offset(in), 4, bits);

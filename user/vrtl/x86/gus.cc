@@ -711,6 +711,8 @@ void Gus::mix(int32_t* stereo_accum, size_t frames, uint32_t rate) {
                         vc.pos = vc.start;
                         vc.ctrl |= 0x01u;
                         refresh_active();
+                    } else {
+                        vc.pos = (vc.pos - delta) & ((kDramBytes << 9) - 1u);
                     }
                 } else {
                     vc.pos -= delta;

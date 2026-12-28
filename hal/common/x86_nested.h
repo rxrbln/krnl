@@ -68,7 +68,8 @@ bool map_nested(Memory& m, uint64_t root, const NestedBits& bits, uint64_t gpa, 
                     }
                     return false;
                 }
-                for (uint64_t i = 0; i < kEntries; ++i) m.template at<uint64_t>(table)[i] = old ? (old & ~bits.large) + i * kPage : 0;
+                const uint64_t restore = bits.large_leaf ? (bits.leaf & ~bits.large_leaf) : 0;
+                for (uint64_t i = 0; i < kEntries; ++i) m.template at<uint64_t>(table)[i] = old ? ((old & ~bits.large) | restore) + i * kPage : 0;
                 set(*entry, table | bits.table);
             }
             entry = m.template at<uint64_t>(*entry & bits.address) + (gpa >> (shift - 9u) & 511u);

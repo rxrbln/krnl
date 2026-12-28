@@ -135,6 +135,44 @@ void unserve(int32_t& ep) {
     }
 }
 
+int32_t backing_read_shm(int32_t fd, uint64_t off, uint32_t shm_id, uint64_t shm_off, uint32_t len, uint32_t* got_out = nullptr) {
+    uint32_t done = 0;
+    while (done < len) {
+        const uint32_t chunk = (len - done) > kIoChunk ? kIoChunk : (len - done);
+        abi::Sqe sq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, chunk, 0, 201);
+        sq.flags = abi::kSqeFlagShm;
+        sq.aux[0] = shm_id;
+        sq.offset = shm_off + done;
+        sq.aux[1] = off + done;
+        const int32_t r = usr::call_service(g_ring, sq);
+        if (r < 0) return (done == 0 && r == abi::kErrInval) ? abi::kErrInval : abi::kErrIo;
+        if (r == 0) break;
+        const uint32_t n = static_cast<uint32_t>(r) > chunk ? chunk : static_cast<uint32_t>(r);
+        done += n;
+        if (n < chunk) break;
+    }
+    if (got_out) *got_out = done;
+    return abi::kErrOk;
+}
+
+int32_t backing_write_shm(int32_t fd, uint64_t off, uint32_t shm_id, uint64_t shm_off, uint32_t len) {
+    uint32_t done = 0;
+    while (done < len) {
+        const uint32_t chunk = (len - done) > kIoChunk ? kIoChunk : (len - done);
+        abi::Sqe sq = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), 0, chunk, 0, 202);
+        sq.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+        sq.aux[0] = shm_id;
+        sq.offset = shm_off + done;
+        sq.aux[1] = off + done;
+        const int32_t r = usr::call_service(g_ring, sq);
+        if (r != static_cast<int32_t>(chunk)) {
+            return (done == 0 && r == abi::kErrInval) ? abi::kErrInval : abi::kErrIo;
+        }
+        done += chunk;
+    }
+    return abi::kErrOk;
+}
+
 bool backing_read(int32_t fd, uint64_t off, uint8_t* dst, uint32_t len, uint32_t* got_out = nullptr) {
     uint32_t done = 0;
     while (done < len) {
@@ -524,18 +562,21 @@ int32_t handle_rw(LoopDev& d, uint64_t base_byte, uint64_t range_bytes, const ab
     const uint32_t len = msg.len < avail ? msg.len : static_cast<uint32_t>(avail);
     const uint64_t off = d.offset + base_byte + msg.file_offset;
     if (write) {
-        const uint8_t* src = msg.shm_id ? reinterpret_cast<const uint8_t*>(client_data(msg))
-                                        : (len <= sizeof(msg.data) ? reinterpret_cast<const uint8_t*>(msg.data) : nullptr);
+        if (msg.shm_id != 0) {
+            const int32_t r = backing_write_shm(d.fd, off, msg.shm_id, msg.shm_offset, len);
+            if (r != abi::kErrInval) d.written = true; // A later chunk can fail after an earlier one reached the backing file.
+            return r == abi::kErrOk ? static_cast<int32_t>(len) : r;
+        }
+        const uint8_t* src = len <= sizeof(msg.data) ? reinterpret_cast<const uint8_t*>(msg.data) : nullptr;
         if (!src) return abi::kErrInval;
         d.written = true; // A later chunk can fail after an earlier one reached the backing file.
         if (!backing_write(d.fd, off, src, len)) return abi::kErrIo;
         return static_cast<int32_t>(len);
     }
-    char* mem = client_data(msg);
-    if (!mem) return abi::kErrInval;
+    if (msg.shm_id == 0) return abi::kErrInval;
     uint32_t got = 0;
-    if (!backing_read(d.fd, off, reinterpret_cast<uint8_t*>(mem), len, &got)) return abi::kErrIo;
-    return static_cast<int32_t>(got);
+    const int32_t r = backing_read_shm(d.fd, off, msg.shm_id, msg.shm_offset, len, &got);
+    return r == abi::kErrOk ? static_cast<int32_t>(got) : r;
 }
 
 int32_t handle_msg(const abi::IpcMsg& msg, int32_t ep_ctl, int32_t ep_ino, int32_t ep_ids) {

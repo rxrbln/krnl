@@ -2274,6 +2274,7 @@ struct Vm86Vm : hal::Vm, hal::Vcpu { // with one CPU
     bool      used = false, has_vcpu = false;
     uint32_t* pd = nullptr;
     bool      vif = false;
+    bool      sti_shadow = false;
     uint32_t  kept = 0;               // IOPL and NT, which real mode can set without an effect: programs detect a 386 by them
     uint32_t  cr0 = hw::kCr0Et;       // real-mode shadow CR0 (PE=0)
     bool      protected_mode = false; // in ring 3, with addresses as paged below kVmLdt
@@ -2444,11 +2445,11 @@ struct Vm86Memory { // for Vm86Monitor
 // Calls f with the monitor of the guest's real mode and takes over what that has changed.
 template <class F> bool vm86_monitor(Vm86Vm& vm, F f) {
     const Vm86Memory memory{vm};
-    hal::x86::Vm86Monitor<Vm86Memory> m{memory, vm.regs.eip & 0xFFFFu, vm.regs.cs & 0xFFFFu, vm.regs.ss & 0xFFFFu, vm.regs.esp & 0xFFFFu, vm.regs.eflags & kEflagsRing3, vm.kept, vm.vif, vm.regs.eax, vm.regs.edx};
+    hal::x86::Vm86Monitor<Vm86Memory> m{memory, vm.regs.eip & 0xFFFFu, vm.regs.cs & 0xFFFFu, vm.regs.ss & 0xFFFFu, vm.regs.esp & 0xFFFFu, vm.regs.eflags & kEflagsRing3, vm.kept, vm.vif, vm.sti_shadow, vm.regs.eax, vm.regs.edx};
     const bool ok = f(m);
     vm.regs.eip = m.ip, vm.regs.cs = m.cs, vm.regs.esp = m.sp;
     vm.regs.eflags = m.flags | static_cast<uint32_t>(kEflagsVm | kEflagsIf | kEflagsFixed);
-    vm.kept = m.kept, vm.vif = m.vif;
+    vm.kept = m.kept, vm.vif = m.vif, vm.sti_shadow = m.sti_shadow;
     return ok;
 }
 
@@ -2470,6 +2471,7 @@ Vm86Vm* vm86_create_op() {
         vm.pd = pd;
         spin_unlock(g_kpd_lock);
         vm.vif = false;
+        vm.sti_shadow = false;
         vm.regs.eflags = 0x00020202u; // VM=1, IF=1, IOPL=0, bit1=1
         vm.regs.eip = 0x0000u;
         vm.regs.esp = 0x7000u;
@@ -2548,6 +2550,7 @@ bool vm86_set_regs_op(Vm86Vm& vm, const abi::VmRegs& in) {
     vm.regs.fs  = in.fs.selector;
     vm.regs.gs  = in.gs.selector;
     vm.vif = (in.rflags & 0x200ULL) != 0ULL;
+    vm.sti_shadow = false;
     // Hardware VM86 always runs with VM=1, IF=1 (so host IRQs work), IOPL=0 (so I/O & flags trap).
     vm.regs.eflags = (static_cast<uint32_t>(in.rflags) & kEflagsRing3) | kEflagsFixed | kEflagsIf | (vm.protected_mode ? 0u : kEflagsVm);
     return true;
@@ -2694,6 +2697,7 @@ uint32_t vm86_emulate_pm_gp(Vm86Vm& vm, abi::VmExit* out) {
     if (!read_code(len++, op)) return 0u;
     if (op == 0xFAu || op == 0xFBu) { // CLI / STI
         vm.vif = (op == 0xFBu);
+        vm.sti_shadow = (op == 0xFBu);
         vm.regs.eip = (vm.regs.eip + 1u) & (d32 ? ~0u : 0xFFFFu);
         return 1u;
     }
@@ -2715,6 +2719,7 @@ uint32_t vm86_emulate_pm_gp(Vm86Vm& vm, abi::VmExit* out) {
     out->io_port = port;
     out->io_data = out->io_size == 4u ? vm.regs.eax : vm.regs.eax & ((1u << (out->io_size * 8u)) - 1u);
     out->insn_len = static_cast<uint8_t>(len);
+    vm.sti_shadow = false;
     vm.regs.eip = (vm.regs.eip + len) & (d32 ? ~0u : 0xFFFFu);
     return 2u;
 }
@@ -2741,6 +2746,7 @@ uint32_t vm86_emulate_rm_system(Vm86Vm& vm, abi::VmExit* out) {
     if (op != 0x0Fu || !fetch(op)) return 0u;
     uint32_t* const gprs[8] = {&vm.regs.eax, &vm.regs.ecx, &vm.regs.edx, &vm.regs.ebx, &vm.regs.esp, &vm.regs.ebp, &vm.regs.esi, &vm.regs.edi};
     auto finish = [&]() -> uint32_t {
+        vm.sti_shadow = false;
         vm.regs.eip = (start + len) & 0xFFFFu;
         *out = abi::VmExit{};
         if ((vm.regs.eflags & hw::kEflagsTf) && !vm86_reflect(vm, hw::kVecDb, out)) return 2u;
@@ -2751,6 +2757,7 @@ uint32_t vm86_emulate_rm_system(Vm86Vm& vm, abi::VmExit* out) {
         return finish();
     }
     if (op == 0x30u || op == 0x32u) { // WRMSR / RDMSR
+        vm.sti_shadow = false;
         vm.regs.eip = (start + len) & 0xFFFFu;
         *out = abi::VmExit{};
         out->reason = abi::kVmExitMsr;
@@ -2815,7 +2822,7 @@ bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
 
     constexpr uint32_t kMaxInternalExits = 64u;
     for (uint32_t internal_exits = 0;;) {
-        if (window && vm.vif) {
+        if (window && vm.vif && !vm.sti_shadow) {
             out->reason = abi::kVmExitIntr;
             return true;
         }
@@ -2850,6 +2857,7 @@ bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
             frame[4] = vm.regs.ss;
             espfix_ss = kGdtEspFix * 8u;
         }
+        const uint32_t entry_eip = vm.regs.eip, entry_cs = vm.regs.cs;
         Vm86TrapFrame* f = hal_vm86_enter(&vm.regs, vm_cr3, &me.vm86_host_esp, espfix_ss);
 
         // Copy updated VM86 guest state back
@@ -2859,6 +2867,7 @@ bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
         vm.regs.esp = f->user_esp & (wide ? ~0u : 0xFFFFu);
         vm.regs.eip = f->eip & (real ? 0xFFFFu : ~0u);
         vm.regs.cs  = f->cs & 0xFFFFu;
+        if (vm.sti_shadow && (vm.regs.eip != entry_eip || vm.regs.cs != entry_cs)) vm.sti_shadow = false;
         vm.regs.ss  = f->user_ss & 0xFFFFu;
         vm.regs.es  = (real ? f->vm86_es : f->es) & 0xFFFFu;
         vm.regs.ds  = (real ? f->vm86_ds : f->ds) & 0xFFFFu;
@@ -2933,7 +2942,7 @@ bool vm86_run_op(Vm86Vm& vm, abi::VmRun* run) {
         vm.regs.eip = static_cast<uint32_t>(run->rip) & (vm.protected_mode ? ~0u : 0xFFFFu);
     }
     if (run->event & abi::kVmEventValid) {
-        if (vm.protected_mode || ((run->event & 0x700u) == 0 && !vm.vif)) return false;
+        if (vm.protected_mode || ((run->event & 0x700u) == 0 && (!vm.vif || vm.sti_shadow))) return false;
         if (!vm86_reflect(vm, run->event & 0xFFu)) return false;
     }
     Cpu& me = this_cpu();
@@ -2968,7 +2977,7 @@ bool vm86_run_op(Vm86Vm& vm, abi::VmRun* run) {
     run->rax = vm.regs.eax; run->rbx = vm.regs.ebx; run->rcx = vm.regs.ecx; run->rdx = vm.regs.edx;
     run->rip = vm.regs.eip;
     run->rflags = (vm.regs.eflags & ~static_cast<uint32_t>(kEflagsIf | kEflagsVm)) | (vm.vif ? kEflagsIf : 0u);
-    run->exit.irq_ready = vm.vif ? 1u : 0u;
+    run->exit.irq_ready = (vm.vif && !vm.sti_shadow) ? 1u : 0u;
     return ok;
 }
 

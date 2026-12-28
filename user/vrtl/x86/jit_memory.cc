@@ -180,8 +180,20 @@ void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
         _b.bb = vga_fast;
         const Value base = _b.load(sizeof(uintptr_t), _b.at(_vga_direct, static_cast<uint32_t>(offsetof(Vga::Direct, base))));
         const Value dst = _b.op(::Op::Add, base, _b.op(::Op::Shl, ofs, _b.c(2)));
+        const Value all_p = _b.load(4, _b.at(_vga_direct, static_cast<uint32_t>(offsetof(Vga::Direct, all_planes))));
+        Block *const vga_all = _b.block(), *const vga_one = _b.block(), *const vga_done = _b.block();
+        _b.br(is(::Op::Ne, all_p, _b.c(0)), vga_all, vga_one);
+        _b.bb = vga_one;
         for (uint32_t b = 0; b < bytes; ++b)
             _b.store(1, _b.at(dst, b * 4u), b ? _b.op(::Op::ShrL, v, _b.c(b * 8u)) : v);
+        _b.br(vga_done);
+        _b.bb = vga_all;
+        for (uint32_t b = 0; b < bytes; ++b) {
+            const Value bv = _b.zext(b ? _b.op(::Op::ShrL, v, _b.c(b * 8u)) : v, 1);
+            _b.store(4, _b.at(dst, b * 4u), _b.op(::Op::Mul, bv, _b.c(0x01010101u)));
+        }
+        _b.br(vga_done);
+        _b.bb = vga_done;
         _b.store(4, _b.at(_vga_direct, static_cast<uint32_t>(offsetof(Vga::Direct, dirty))), _b.c(1));
         _b.br(join);
         if (bail) {

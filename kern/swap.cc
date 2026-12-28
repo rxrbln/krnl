@@ -669,7 +669,7 @@ bool swap_try_reclaim_one(Task* locked_mm) {
                     phys_copy_page(g_swap.out_shm_pa, pa, page_sz);
                     g_swap.slot_hash[slot] = page_hash(g_swap.out_shm_pa);
                     (void)p.vm.swap_set(va, slot, g_swap.gen);
-                    ++p.page_changes;
+                    __atomic_fetch_add(&p.page_changes, 1u, __ATOMIC_RELAXED);
                 }
                 if (!unmapped) {
                     swap_slot_release(slot);
@@ -781,7 +781,7 @@ bool swap_await_operands(Task* t, hal::VirtAddr ring, abi::Sqe& sqe) {
                 const bool there = g_hal->aspace_query_page(t->aspace, va, &pa, &flags) && pa != 0;
                 if (slot_at(vm, va) != 0 || (there && (op != abi::OpCode::kRead || (flags & hal::kMapWrite) != 0))) continue;
                 const PageFault res = fault_user_page(t, va, op == abi::OpCode::kRead);
-                if (res == PageFault::kResolved) ++process_of(t).page_changes;
+                if (res == PageFault::kResolved) __atomic_fetch_add(&process_of(t).page_changes, 1u, __ATOMIC_RELAXED);
                 if (res == PageFault::kSwapReclaim && swap_wait_reclaim(t)) return true;
             }
             return false;
@@ -927,11 +927,14 @@ bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner) {
                         const uint32_t orig_flags = vm_entry
                             ? static_cast<uint32_t>(vm_entry->flags & (hal::kMapRead | hal::kMapWrite | hal::kMapExec))
                             : 0u;
-                        if (vm_entry && map_filled_page(vt.aspace, va, pa, orig_flags)) {
+                        const uint32_t eff_flags = orig_flags
+                            ? orig_flags
+                            : (g_hal->prot_none_supported ? hal::kMapProtNone : 0u);
+                        if (vm_entry && eff_flags != 0u && map_filled_page(vt.aspace, va, pa, eff_flags)) {
                             vm_entry->note_mapped(va, va + page_sz);
                             (void)vt.vm.swap_erase(va);
                             swap_slot_release(slot);
-                            ++vt.page_changes;
+                            __atomic_fetch_add(&vt.page_changes, 1u, __ATOMIC_RELAXED);
                             ++g_swap.pages_in;
                         } else {
                             g_pmm.free_page(pa);

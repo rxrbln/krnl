@@ -15,6 +15,7 @@ namespace vrtl {
 // Time is in nanoseconds of CLOCK_MONOTONIC.
 class Pit {
 public:
+    Pit() { _channels[2].gate = false; }
     bool io(uint16_t port, bool in, uint8_t& v, uint64_t now);
     uint64_t next_irq() const { return _channels[0].due; }
     bool irq_due(uint64_t now); // takes one interrupt of channel 0

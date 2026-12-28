@@ -135,6 +135,22 @@ void Lapic::start_timer(uint64_t now) {
 
 void Lapic::tick(uint64_t now) {
     if (now < _due) return;
+    if (tsc_deadline_mode() && _tsc_deadline != 0) {
+        const uint64_t tsc = rdtsc();
+        if (tsc < _tsc_deadline) {
+            const uint64_t left = _tsc_deadline - tsc;
+            const uint64_t khz = _tsc_khz ? _tsc_khz : 1u, room = kNever - now;
+            const uint64_t q = left / khz, r = left % khz;
+            if (q > room / 1'000'000u) {
+                _due = kNever;
+            } else {
+                const uint64_t hi = q * 1'000'000u, lo = r * 1'000'000u / khz;
+                const uint64_t delta = lo >= room - hi ? room : hi + lo;
+                _due = delta == 0 ? (now < kNever ? now + 1u : kNever) : (delta >= room ? kNever : now + delta);
+            }
+            return;
+        }
+    }
     const uint32_t timer = _lvts[kLvtTimer];
     if (!(timer & kApicLvtMasked)) raise(timer & 0xFFu, false);
     _tsc_deadline = 0;

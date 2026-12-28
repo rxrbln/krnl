@@ -10,9 +10,10 @@
 
 namespace vrtl {
 
-// A thread of its own waits for the samples, which ends with the process.
+// A thread of its own waits for the samples and stops cleanly on destruction.
 class SoundIn {
 public:
+    ~SoundIn();
     // The next frame at a rate, both sides; silence while the host has none
     void frame(uint32_t rate, int16_t (&sides)[2]);
 
@@ -24,6 +25,8 @@ private:
     static constexpr size_t kFrames = 64;
     int _fd = -1;
     bool _started = false, _ready = false; // _ready: the format is known
+    bool _stopping = false;
+    Waker _waker;
     Thread _thread;
     Mutex _mutex; // for _ready, the samples and their format
     usr::ByteQueue _recorded;

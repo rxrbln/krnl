@@ -179,6 +179,9 @@ bool Vga::set_mode(Vm& vm, const VbeMode& mode) {
     for (size_t n = kPlane; !text && n < size_t{columns} * lines; n *= 2)
         if (_cells.size() < n * 2u) _cells.assign(n * 2u, 0);
     ++_dirty_gen, ++_reg_gen;
+    sync_latch();
+    update_direct();
+    update_beam();
     return true;
 }
 

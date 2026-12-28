@@ -189,8 +189,12 @@ void Win::present_ddraw_primary() {
     if (!src) return;
 
     const uint64_t now = monotonic_ns();
-    if (_last_present_ns && now - _last_present_ns < 8'000'000ull) return; // cap at ~120 Hz
+    if (_last_present_ns && now - _last_present_ns < 8'000'000ull) {
+        _dd_present_dirty = true;
+        return; // cap at ~120 Hz
+    }
     _last_present_ns = now;
+    _dd_present_dirty = false;
 
     if (!_window) {
         if (!Window::possible(_vm.ring())) return;
@@ -298,17 +302,25 @@ void Win::present_ddraw_primary() {
     _window->show(_pic, true);
 }
 
-void Win::mix_dsound_audio() {
-    bool any_playing = false;
-    for (size_t i = 1; i < _handles.size(); ++i) {
-        if (_handles[i].kind == HandleKind::kDSBuffer && _handles[i].dsb &&
-            _handles[i].dsb->playing && !_handles[i].dsb->primary && _handles[i].dsb->size > 0) {
-            any_playing = true;
-            break;
+void Win::set_dsb_playing(DSoundBuffer& b, bool playing) {
+    if (b.playing == playing) return;
+    b.playing = playing;
+    if (!b.primary && b.size > 0) {
+        if (playing) {
+            ++_dsb_playing_count;
+        } else if (_dsb_playing_count > 0) {
+            --_dsb_playing_count;
         }
     }
+}
+
+void Win::mix_dsound_audio() {
+    if (_dsb_playing_count == 0u) {
+        _last_audio_ns = 0u;
+        return;
+    }
     const uint64_t now = monotonic_ns();
-    if (!any_playing) {
+    if (_last_audio_ns == 0u) {
         _last_audio_ns = now;
         return;
     }
@@ -318,9 +330,10 @@ void Win::mix_dsound_audio() {
         // Headless/silent mode: still advance DirectSound play cursors in real time for audio-synced video (Smacker)
         _last_audio_ns = now;
         const uint64_t clamped_ns = dt_ns > 80'000'000ull ? 80'000'000ull : dt_ns;
-        for (size_t i = 1; i < _handles.size(); ++i) {
-            if (_handles[i].kind != HandleKind::kDSBuffer || !_handles[i].dsb) continue;
-            DSoundBuffer& b = *_handles[i].dsb;
+        for (uint32_t dh : _dsb_handles) {
+            HandleObj* ho = get_handle(dh, HandleKind::kDSBuffer);
+            if (!ho || !ho->dsb) continue;
+            DSoundBuffer& b = *ho->dsb;
             if (!b.playing || b.primary || b.size == 0) continue;
             const uint32_t ch = b.channels >= 2u ? 2u : 1u;
             const uint32_t bps = b.bits == 8u ? 1u : 2u;
@@ -331,7 +344,7 @@ void Win::mix_dsound_audio() {
             if (b.looping) {
                 b.play_pos = static_cast<uint32_t>((b.play_pos + adv_bytes) % b.size);
             } else if (b.play_pos + adv_bytes >= b.size) {
-                b.playing = false;
+                set_dsb_playing(b, false);
                 b.play_pos = 0;
             } else {
                 b.play_pos += static_cast<uint32_t>(adv_bytes);
@@ -358,9 +371,10 @@ void Win::mix_dsound_audio() {
     int32_t accum[4096 * 2];
     memset(accum, 0, static_cast<size_t>(n) * 2u * sizeof(int32_t));
 
-    for (size_t i = 1; i < _handles.size(); ++i) {
-        if (_handles[i].kind != HandleKind::kDSBuffer || !_handles[i].dsb) continue;
-        DSoundBuffer& b = *_handles[i].dsb;
+    for (uint32_t dh : _dsb_handles) {
+        HandleObj* ho = get_handle(dh, HandleKind::kDSBuffer);
+        if (!ho || !ho->dsb) continue;
+        DSoundBuffer& b = *ho->dsb;
         if (!b.playing || b.primary || !b.data_va || b.size == 0) continue;
         const uint8_t* pcm = gptr(b.data_va, b.size);
         if (!pcm) continue;
@@ -386,7 +400,7 @@ void Win::mix_dsound_audio() {
                     src_frame %= total_frames;
                     pos_fp = (static_cast<uint64_t>(src_frame) << 16) | (pos_fp & 0xFFFFu);
                 } else {
-                    b.playing = false;
+                    set_dsb_playing(b, false);
                     b.play_pos = 0;
                     break;
                 }
@@ -409,8 +423,13 @@ void Win::mix_dsound_audio() {
             pos_fp += step_fp;
         }
         if (b.playing) {
-            const uint32_t end_frame = static_cast<uint32_t>(pos_fp >> 16) % total_frames;
-            b.play_pos = end_frame * frame_bytes;
+            const uint32_t ef = static_cast<uint32_t>(pos_fp >> 16);
+            if (!b.looping && ef >= total_frames) {
+                set_dsb_playing(b, false);
+                b.play_pos = 0;
+            } else {
+                b.play_pos = (ef % total_frames) * frame_bytes;
+            }
         }
     }
 
@@ -512,6 +531,9 @@ void Win::register_dx() {
         m("IDirectDrawSurface::UpdateOverlay",        6, &Win::k32_ret_zero),
         m("IDirectDrawSurface::UpdateOverlayDisplay", 2, &Win::k32_ret_zero),
         m("IDirectDrawSurface::UpdateOverlayZOrder",  3, &Win::k32_ret_zero),
+        m("IDirectDrawSurface2::GetDDInterface",      2, &Win::k32_ret_efail),
+        m("IDirectDrawSurface2::PageLock",            2, &Win::k32_ret_zero),
+        m("IDirectDrawSurface2::PageUnlock",          2, &Win::k32_ret_zero),
     });
 
     // IDirectDrawPalette vtable (7 slots)
@@ -613,6 +635,7 @@ uint32_t Win::dx_ddraw_create(Machine&, abi::x86::VmRegs& regs) {
         close_handle(h);
         return kDdErrOutOfMem;
     }
+    if (HandleObj* o = get_handle(h, HandleKind::kDDraw)) o->aux2 = com_va;
     wr32(pp_dd, com_va);
     return kDdOk;
 }
@@ -622,35 +645,90 @@ uint32_t Win::dx_dd_query_interface(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t riid = arg(regs, 1);
     const uint32_t ppv  = arg(regs, 2);
     if (!ppv) return kDdErrInvalid;
+    wr32(ppv, 0u);
 
+    const uint8_t* id = riid ? gptr(riid, 16u) : nullptr;
     const uint32_t h = com_object_handle(self);
     HandleObj* o = get_handle(h);
+    if (!id || !o) return 0x80004002u; // E_NOINTERFACE
+
+    static constexpr uint8_t kIidUnknown[16] = {
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
+    };
+    static constexpr uint8_t kIidDd1[16] = {
+        0x80, 0xDB, 0x14, 0x6C, 0x33, 0xA7, 0xCE, 0x11, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60
+    };
+    static constexpr uint8_t kIidDd2[16] = {
+        0xE0, 0xF3, 0xA6, 0xB3, 0x43, 0x2B, 0xCF, 0x11, 0xA2, 0xDE, 0x00, 0xAA, 0x00, 0xB9, 0x33, 0x56
+    };
+    static constexpr uint8_t kIidDd4[16] = {
+        0x9A, 0x50, 0x59, 0x9C, 0xBD, 0x39, 0xD1, 0x11, 0x8C, 0x4A, 0x00, 0xC0, 0x4F, 0xD9, 0x30, 0xC5
+    };
+    static constexpr uint8_t kIidDd7[16] = {
+        0xC0, 0x5E, 0xE6, 0x15, 0x9C, 0x3B, 0xD2, 0x11, 0xB9, 0x2F, 0x00, 0x60, 0x97, 0x97, 0xEA, 0x5B
+    };
+    static constexpr uint8_t kIidDds1[16] = {
+        0x81, 0xDB, 0x14, 0x6C, 0x33, 0xA7, 0xCE, 0x11, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60
+    };
+    static constexpr uint8_t kIidDds2[16] = {
+        0x85, 0x58, 0x80, 0x57, 0xEC, 0x6E, 0xCF, 0x11, 0x94, 0x41, 0xA8, 0x23, 0x03, 0xC1, 0x0E, 0x27
+    };
+    static constexpr uint8_t kIidDdp[16] = {
+        0x84, 0xDB, 0x14, 0x6C, 0x33, 0xA7, 0xCE, 0x11, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60
+    };
+    static constexpr uint8_t kIidDdc[16] = {
+        0x85, 0xDB, 0x14, 0x6C, 0x33, 0xA7, 0xCE, 0x11, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60
+    };
+    static constexpr uint8_t kIidDs[16] = {
+        0x83, 0xFA, 0x9A, 0x27, 0x81, 0x49, 0xCE, 0x11, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60
+    };
+    static constexpr uint8_t kIidDsb[16] = {
+        0x85, 0xFA, 0x9A, 0x27, 0x81, 0x49, 0xCE, 0x11, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60
+    };
+
+    const bool is_unk = (memcmp(id, kIidUnknown, 16u) == 0);
+    bool supported = is_unk;
     uint32_t out_com = self;
 
-    if (o) {
-        if (o->kind == HandleKind::kDDraw && riid && gptr(riid, 16u)) {
-            static constexpr uint8_t kIidDd2[16] = {
-                0xE0, 0xF3, 0xA6, 0xB3, 0x43, 0x2B, 0xCF, 0x11, 0xA2, 0xDE, 0x00, 0xAA, 0x00, 0xB9, 0x33, 0x56
-            };
-            static constexpr uint8_t kIidDd4[16] = {
-                0x9A, 0x50, 0x59, 0x9C, 0xBD, 0x39, 0xD1, 0x11, 0x8C, 0x4A, 0x00, 0xC0, 0x4F, 0xD9, 0x30, 0xC5
-            };
-            static constexpr uint8_t kIidDd7[16] = {
-                0xC0, 0x5E, 0xE6, 0x15, 0x9C, 0x3B, 0xD2, 0x11, 0xB9, 0x2F, 0x00, 0x60, 0x97, 0x97, 0xEA, 0x5B
-            };
-            const uint8_t* id = gptr(riid, 16u);
-            if (memcmp(id, kIidDd2, 16u) == 0 || memcmp(id, kIidDd4, 16u) == 0 || memcmp(id, kIidDd7, 16u) == 0) {
-                if (!o->aux1) o->aux1 = alloc_com_object(*this, _vt_ddraw2, h);
-                if (!o->aux1) return kDdErrOutOfMem;
-                out_com = o->aux1;
-            }
+    switch (o->kind) {
+    case HandleKind::kDDraw:
+        if (memcmp(id, kIidDd1, 16u) == 0) {
+            supported = true;
+            if (o->aux2) out_com = o->aux2;
+        } else if (memcmp(id, kIidDd2, 16u) == 0 || memcmp(id, kIidDd4, 16u) == 0 || memcmp(id, kIidDd7, 16u) == 0) {
+            supported = true;
+            if (!o->aux1) o->aux1 = alloc_com_object(*this, _vt_ddraw2, h);
+            if (!o->aux1) return kDdErrOutOfMem;
+            out_com = o->aux1;
         }
-        switch (o->kind) {
-        case HandleKind::kDSurface: if (o->dds) ++o->dds->ref_count; break;
-        case HandleKind::kDPalette: if (o->ddp) ++o->ddp->ref_count; break;
-        case HandleKind::kDSBuffer: if (o->dsb) ++o->dsb->ref_count; break;
-        default: ++o->aux0; break;
-        }
+        break;
+    case HandleKind::kDSurface:
+        supported = supported || memcmp(id, kIidDds1, 16u) == 0 || memcmp(id, kIidDds2, 16u) == 0;
+        break;
+    case HandleKind::kDPalette:
+        supported = supported || memcmp(id, kIidDdp, 16u) == 0;
+        break;
+    case HandleKind::kDClipper:
+        supported = supported || memcmp(id, kIidDdc, 16u) == 0;
+        break;
+    case HandleKind::kDSound:
+        supported = supported || memcmp(id, kIidDs, 16u) == 0;
+        break;
+    case HandleKind::kDSBuffer:
+        supported = supported || memcmp(id, kIidDsb, 16u) == 0;
+        break;
+    default:
+        supported = false;
+        break;
+    }
+
+    if (!supported) return 0x80004002u; // E_NOINTERFACE
+
+    switch (o->kind) {
+    case HandleKind::kDSurface: if (o->dds) ++o->dds->ref_count; break;
+    case HandleKind::kDPalette: if (o->ddp) ++o->ddp->ref_count; break;
+    case HandleKind::kDSBuffer: if (o->dsb) ++o->dsb->ref_count; break;
+    default: ++o->aux0; break;
     }
 
     wr32(ppv, out_com);
@@ -666,6 +744,8 @@ uint32_t Win::dx_dd_release(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t h = com_object_handle(arg(regs, 0));
     if (HandleObj* o = get_handle(h, HandleKind::kDDraw)) {
         if (o->aux0 > 1u) return --o->aux0;
+        if (o->aux1) (void)heap_free(o->aux1);
+        if (o->aux2) (void)heap_free(o->aux2);
         close_handle(h);
         return 0u;
     }
@@ -685,6 +765,7 @@ uint32_t Win::dx_dd_create_clipper(Machine&, abi::x86::VmRegs& regs) {
         close_handle(h);
         return kDdErrOutOfMem;
     }
+    if (HandleObj* o = get_handle(h, HandleKind::kDClipper)) o->aux2 = com_va;
     wr32(pp, com_va);
     return kDdOk;
 }
@@ -925,12 +1006,19 @@ uint32_t Win::dx_dds_release(Machine&, abi::x86::VmRegs& regs) {
     HandleObj* o = get_handle(h, HandleKind::kDSurface);
     if (!o || !o->dds) return 0u;
     if (o->dds->ref_count > 1u) return --o->dds->ref_count;
-    if (o->dds->pixel_va) vm_free(o->dds->pixel_va);
+    if (o->dds->pixel_va) (void)vm_free(o->dds->pixel_va);
+    if (o->dds->com_va) (void)heap_free(o->dds->com_va);
     if (o->dds->back_handle) {
-        if (HandleObj* bo = get_handle(o->dds->back_handle, HandleKind::kDSurface); bo && bo->dds && bo->dds->pixel_va) {
-            vm_free(bo->dds->pixel_va);
+        const uint32_t bh = o->dds->back_handle;
+        if (HandleObj* bo = get_handle(bh, HandleKind::kDSurface); bo && bo->dds) {
+            if (bo->dds->ref_count > 1u) {
+                --bo->dds->ref_count;
+            } else {
+                if (bo->dds->pixel_va) (void)vm_free(bo->dds->pixel_va);
+                if (bo->dds->com_va) (void)heap_free(bo->dds->com_va);
+                close_handle(bh);
+            }
         }
-        close_handle(o->dds->back_handle);
     }
     if (_dd_primary == h) _dd_primary = 0;
     close_handle(h);
@@ -949,27 +1037,31 @@ uint32_t Win::dx_dds_blt(Machine&, abi::x86::VmRegs& regs) {
     if (!dh || !dh->dds) return kDdErrInvalid;
     DDrawSurface& dst = *dh->dds;
 
-    int32_t dx0 = 0, dy0 = 0, dx1 = static_cast<int32_t>(dst.width), dy1 = static_cast<int32_t>(dst.height);
+    int32_t raw_dx0 = 0, raw_dy0 = 0, raw_dx1 = static_cast<int32_t>(dst.width), raw_dy1 = static_cast<int32_t>(dst.height);
     if (dst_rc) {
-        dx0 = static_cast<int32_t>(rd32(dst_rc + 0u));
-        dy0 = static_cast<int32_t>(rd32(dst_rc + 4u));
-        dx1 = static_cast<int32_t>(rd32(dst_rc + 8u));
-        dy1 = static_cast<int32_t>(rd32(dst_rc + 12u));
+        raw_dx0 = static_cast<int32_t>(rd32(dst_rc + 0u));
+        raw_dy0 = static_cast<int32_t>(rd32(dst_rc + 4u));
+        raw_dx1 = static_cast<int32_t>(rd32(dst_rc + 8u));
+        raw_dy1 = static_cast<int32_t>(rd32(dst_rc + 12u));
     }
-    if (dx0 < 0) dx0 = 0;
-    if (dy0 < 0) dy0 = 0;
-    if (dx1 > static_cast<int32_t>(dst.width))  dx1 = static_cast<int32_t>(dst.width);
-    if (dy1 > static_cast<int32_t>(dst.height)) dy1 = static_cast<int32_t>(dst.height);
-    if (dx1 <= dx0 || dy1 <= dy0) return kDdOk;
+    const int64_t raw_dw64 = static_cast<int64_t>(raw_dx1) - raw_dx0;
+    const int64_t raw_dh64 = static_cast<int64_t>(raw_dy1) - raw_dy0;
+    if (raw_dw64 <= 0 || raw_dh64 <= 0 || raw_dw64 > 65536 || raw_dh64 > 65536) return kDdOk;
+    const int32_t raw_dw = static_cast<int32_t>(raw_dw64), raw_dhh = static_cast<int32_t>(raw_dh64);
 
     const uint64_t d_total = static_cast<uint64_t>(dst.pitch) * dst.height;
     if (d_total == 0 || d_total > _arena_size || d_total > 0xFFFFF000ull) return kDdErrGeneric;
     uint8_t* dp = gptr(dst.pixel_va, static_cast<uint32_t>(d_total));
     if (!dp) return kDdErrGeneric;
     const uint32_t bpp_bytes = dst.bpp / 8u;
-    const int32_t dw = dx1 - dx0, dhh = dy1 - dy0;
 
     if ((flags & kDdbltColorFill) && bltfx) {
+        int32_t dx0 = raw_dx0 < 0 ? 0 : raw_dx0;
+        int32_t dy0 = raw_dy0 < 0 ? 0 : raw_dy0;
+        int32_t dx1 = raw_dx1 > static_cast<int32_t>(dst.width) ? static_cast<int32_t>(dst.width) : raw_dx1;
+        int32_t dy1 = raw_dy1 > static_cast<int32_t>(dst.height) ? static_cast<int32_t>(dst.height) : raw_dy1;
+        if (dx1 <= dx0 || dy1 <= dy0) return kDdOk;
+        const int32_t dw = dx1 - dx0;
         // DDBLTFX::dwFillColor is at offset 80
         const uint32_t color = rd32(bltfx + 80u);
         if (bpp_bytes == 1u) {
@@ -1031,13 +1123,17 @@ uint32_t Win::dx_dds_blt(Machine&, abi::x86::VmRegs& regs) {
     const bool ckey = (flags & kDdbltKeySrc) != 0u && src.has_src_ckey;
     const uint32_t ck = src.color_key_src;
 
-    // Fast 1:1 non-stretched path (with or without color-key, handles overlapping self-blits)
-    if (sw == dw && shh == dhh) {
-        int64_t cx0 = dx0, cy0 = dy0, csx = sx0, csy = sy0, cw = dw, ch = dhh;
+    // Fast 1:1 non-stretched path (with or without color-key, handles edge clipping & overlapping self-blits)
+    if (sw == raw_dw && shh == raw_dhh) {
+        int64_t cx0 = raw_dx0, cy0 = raw_dy0, csx = sx0, csy = sy0, cw = raw_dw, ch = raw_dhh;
         if (csx < 0) { cx0 -= csx; cw += csx; csx = 0; }
         if (csy < 0) { cy0 -= csy; ch += csy; csy = 0; }
+        if (cx0 < 0) { csx -= cx0; cw += cx0; cx0 = 0; }
+        if (cy0 < 0) { csy -= cy0; ch += cy0; cy0 = 0; }
         if (csx + cw > static_cast<int64_t>(src.width))  cw = static_cast<int64_t>(src.width) - csx;
         if (csy + ch > static_cast<int64_t>(src.height)) ch = static_cast<int64_t>(src.height) - csy;
+        if (cx0 + cw > static_cast<int64_t>(dst.width))  cw = static_cast<int64_t>(dst.width) - cx0;
+        if (cy0 + ch > static_cast<int64_t>(dst.height)) ch = static_cast<int64_t>(dst.height) - cy0;
         if (cw > 0 && ch > 0) {
             const int32_t w = static_cast<int32_t>(cw), h = static_cast<int32_t>(ch);
             const bool rev_y = (src.pixel_va == dst.pixel_va && cy0 > csy);
@@ -1096,59 +1192,68 @@ uint32_t Win::dx_dds_blt(Machine&, abi::x86::VmRegs& regs) {
         return kDdOk;
     }
 
-    const uint64_t step_x = (static_cast<uint64_t>(static_cast<uint32_t>(sw)) << 16) / static_cast<uint32_t>(dw);
-    const uint64_t step_y = (static_cast<uint64_t>(static_cast<uint32_t>(shh)) << 16) / static_cast<uint32_t>(dhh);
-    const bool fast_row = (sw == dw && !ckey && sx0 >= 0 && static_cast<int64_t>(sx0) + dw <= static_cast<int64_t>(src.width));
+    const uint64_t step_x = (static_cast<uint64_t>(static_cast<uint32_t>(sw)) << 16) / static_cast<uint32_t>(raw_dw);
+    const uint64_t step_y = (static_cast<uint64_t>(static_cast<uint32_t>(shh)) << 16) / static_cast<uint32_t>(raw_dhh);
+    const int64_t y_start = raw_dy0 < 0 ? -static_cast<int64_t>(raw_dy0) : 0;
+    const int64_t y_end = (static_cast<int64_t>(raw_dy0) + raw_dhh > static_cast<int64_t>(dst.height))
+                              ? (static_cast<int64_t>(dst.height) - raw_dy0) : static_cast<int64_t>(raw_dhh);
+    const int64_t x_start = raw_dx0 < 0 ? -static_cast<int64_t>(raw_dx0) : 0;
+    const int64_t x_end = (static_cast<int64_t>(raw_dx0) + raw_dw > static_cast<int64_t>(dst.width))
+                              ? (static_cast<int64_t>(dst.width) - raw_dx0) : static_cast<int64_t>(raw_dw);
+    if (x_start >= x_end || y_start >= y_end) return kDdOk;
 
-    uint64_t acc_y = 0;
-    for (int32_t y = 0; y < dhh; ++y, acc_y += step_y) {
+    const bool fast_row = (sw == raw_dw && !ckey && static_cast<int64_t>(sx0) + x_start >= 0 &&
+                           static_cast<int64_t>(sx0) + x_end <= static_cast<int64_t>(src.width));
+
+    uint64_t acc_y = static_cast<uint64_t>(y_start) * step_y;
+    for (int64_t y = y_start; y < y_end; ++y, acc_y += step_y) {
         const int64_t sy = static_cast<int64_t>(sy0) + static_cast<int64_t>(acc_y >> 16);
         if (sy < 0 || sy >= static_cast<int64_t>(src.height)) continue;
         const uint8_t* srow = sp + static_cast<size_t>(sy) * src.pitch;
-        uint8_t* drow = dp + static_cast<size_t>(dy0 + y) * dst.pitch;
+        uint8_t* drow = dp + static_cast<size_t>(static_cast<int64_t>(raw_dy0) + y) * dst.pitch;
         if (fast_row) {
-            memmove(drow + static_cast<size_t>(dx0) * bpp_bytes,
-                    srow + static_cast<size_t>(sx0) * bpp_bytes,
-                    static_cast<size_t>(dw) * bpp_bytes);
+            memmove(drow + static_cast<size_t>(static_cast<int64_t>(raw_dx0) + x_start) * bpp_bytes,
+                    srow + static_cast<size_t>(static_cast<int64_t>(sx0) + x_start) * bpp_bytes,
+                    static_cast<size_t>(x_end - x_start) * bpp_bytes);
             continue;
         }
-        uint64_t acc_x = 0;
+        uint64_t acc_x = static_cast<uint64_t>(x_start) * step_x;
         if (bpp_bytes == 1u) {
             const uint8_t ck8 = static_cast<uint8_t>(ck);
-            for (int32_t x = 0; x < dw; ++x, acc_x += step_x) {
+            for (int64_t x = x_start; x < x_end; ++x, acc_x += step_x) {
                 const int64_t sx = static_cast<int64_t>(sx0) + static_cast<int64_t>(acc_x >> 16);
                 if (sx < 0 || sx >= static_cast<int64_t>(src.width)) continue;
                 const uint8_t px = srow[sx];
                 if (ckey && px == ck8) continue;
-                drow[dx0 + x] = px;
+                drow[static_cast<size_t>(static_cast<int64_t>(raw_dx0) + x)] = px;
             }
         } else if (bpp_bytes == 2u) {
             const uint16_t ck16 = static_cast<uint16_t>(ck);
-            for (int32_t x = 0; x < dw; ++x, acc_x += step_x) {
+            for (int64_t x = x_start; x < x_end; ++x, acc_x += step_x) {
                 const int64_t sx = static_cast<int64_t>(sx0) + static_cast<int64_t>(acc_x >> 16);
                 if (sx < 0 || sx >= static_cast<int64_t>(src.width)) continue;
                 uint16_t px = 0;
                 memcpy(&px, srow + static_cast<size_t>(sx) * 2u, 2u);
                 if (ckey && px == ck16) continue;
-                memcpy(drow + static_cast<size_t>(dx0 + x) * 2u, &px, 2u);
+                memcpy(drow + static_cast<size_t>(static_cast<int64_t>(raw_dx0) + x) * 2u, &px, 2u);
             }
         } else if (bpp_bytes == 4u) {
-            for (int32_t x = 0; x < dw; ++x, acc_x += step_x) {
+            for (int64_t x = x_start; x < x_end; ++x, acc_x += step_x) {
                 const int64_t sx = static_cast<int64_t>(sx0) + static_cast<int64_t>(acc_x >> 16);
                 if (sx < 0 || sx >= static_cast<int64_t>(src.width)) continue;
                 uint32_t px = 0;
                 memcpy(&px, srow + static_cast<size_t>(sx) * 4u, 4u);
                 if (ckey && px == ck) continue;
-                memcpy(drow + static_cast<size_t>(dx0 + x) * 4u, &px, 4u);
+                memcpy(drow + static_cast<size_t>(static_cast<int64_t>(raw_dx0) + x) * 4u, &px, 4u);
             }
         } else {
-            for (int32_t x = 0; x < dw; ++x, acc_x += step_x) {
+            for (int64_t x = x_start; x < x_end; ++x, acc_x += step_x) {
                 const int64_t sx = static_cast<int64_t>(sx0) + static_cast<int64_t>(acc_x >> 16);
                 if (sx < 0 || sx >= static_cast<int64_t>(src.width)) continue;
                 uint32_t px = 0;
                 memcpy(&px, srow + static_cast<size_t>(sx) * 3u, 3u);
                 if (ckey && px == (ck & 0x00FFFFFFu)) continue;
-                memcpy(drow + static_cast<size_t>(dx0 + x) * 3u, &px, 3u);
+                memcpy(drow + static_cast<size_t>(static_cast<int64_t>(raw_dx0) + x) * 3u, &px, 3u);
             }
         }
     }
@@ -1307,19 +1412,56 @@ uint32_t Win::dx_dds_get_dc(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t h   = com_object_handle(arg(regs, 0));
     const uint32_t pdc = arg(regs, 1);
     if (!pdc) return kDdErrInvalid;
+    HandleObj* so = get_handle(h, HandleKind::kDSurface);
+    if (!so || !so->dds || !so->dds->pixel_va) return kDdErrInvalid;
+
+    auto dib = std::make_unique<GdiBitmap>();
+    dib->bits_va = so->dds->pixel_va;
+    dib->width = so->dds->width;
+    dib->height = so->dds->height;
+    dib->bpp = so->dds->bpp;
+    dib->pitch = so->dds->pitch;
+    dib->top_down = true;
+    dib->owns_bits = false;
+    const uint32_t pal_h = so->dds->palette_handle ? so->dds->palette_handle : _dd_palette;
+    if (HandleObj* ph = pal_h ? get_handle(pal_h, HandleKind::kDPalette) : nullptr; ph && ph->ddp) {
+        memcpy(dib->palette, ph->ddp->entries, sizeof(dib->palette));
+    } else {
+        memcpy(dib->palette, _gdi_palette, sizeof(dib->palette));
+    }
+
+    HandleObj bobj;
+    bobj.kind = HandleKind::kBitmap;
+    bobj.aux0 = so->dds->pixel_va;
+    bobj.aux1 = so->dds->width;
+    bobj.aux2 = so->dds->height;
+    bobj.dib = std::move(dib);
+    const uint32_t bh = alloc_handle(std::move(bobj));
+    if (!bh) return kDdErrOutOfMem;
+
     HandleObj obj;
     obj.kind = HandleKind::kDc;
     obj.aux0 = h;
+    obj.aux1 = bh;
+    obj.temp_bmp = bh;
     const uint32_t dc = alloc_handle(std::move(obj));
-    if (!dc) return kDdErrOutOfMem;
+    if (!dc) {
+        close_handle(bh);
+        return kDdErrOutOfMem;
+    }
     wr32(pdc, dc);
     return kDdOk;
 }
 
 uint32_t Win::dx_dds_release_dc(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t h  = com_object_handle(arg(regs, 0));
     const uint32_t dc = arg(regs, 1);
+    if (HandleObj* dco = get_handle(dc, HandleKind::kDc); dco && dco->temp_bmp) {
+        close_handle(dco->temp_bmp);
+        dco->temp_bmp = 0;
+    }
     close_handle(dc);
-    present_ddraw_primary();
+    if (h == _dd_primary) present_ddraw_primary();
     return kDdOk;
 }
 
@@ -1437,6 +1579,7 @@ uint32_t Win::dx_ddp_release(Machine&, abi::x86::VmRegs& regs) {
     HandleObj* o = get_handle(h, HandleKind::kDPalette);
     if (!o || !o->ddp) return 0u;
     if (o->ddp->ref_count > 1u) return --o->ddp->ref_count;
+    if (o->ddp->com_va) (void)heap_free(o->ddp->com_va);
     if (_dd_palette == h) _dd_palette = 0;
     close_handle(h);
     return 0u;
@@ -1480,6 +1623,7 @@ uint32_t Win::dx_ddc_release(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t h = com_object_handle(arg(regs, 0));
     if (HandleObj* o = get_handle(h, HandleKind::kDClipper)) {
         if (o->aux0 > 1u) return --o->aux0;
+        if (o->aux2) (void)heap_free(o->aux2);
         close_handle(h);
     }
     return 0u;
@@ -1509,6 +1653,7 @@ uint32_t Win::dx_dsound_create(Machine&, abi::x86::VmRegs& regs) {
         close_handle(h);
         return kDdErrOutOfMem;
     }
+    if (HandleObj* o = get_handle(h, HandleKind::kDSound)) o->aux2 = com_va;
     wr32(pp_ds, com_va);
     return kDdOk;
 }
@@ -1517,6 +1662,7 @@ uint32_t Win::dx_ds_release(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t h = com_object_handle(arg(regs, 0));
     if (HandleObj* o = get_handle(h, HandleKind::kDSound)) {
         if (o->aux0 > 1u) return --o->aux0;
+        if (o->aux2) (void)heap_free(o->aux2);
         close_handle(h);
     }
     return 0u;
@@ -1575,6 +1721,7 @@ uint32_t Win::dx_ds_create_buf(Machine&, abi::x86::VmRegs& regs) {
         return kDdErrOutOfMem;
     }
     dh->dsb->com_va = com_va;
+    _dsb_handles.push_back(h);
     wr32(pp_buf, com_va);
     return kDdOk;
 }
@@ -1621,6 +1768,7 @@ uint32_t Win::dx_ds_dup_buf(Machine&, abi::x86::VmRegs& regs) {
         return kDdErrOutOfMem;
     }
     get_handle(h)->dsb->com_va = com_va;
+    _dsb_handles.push_back(h);
     wr32(pp_dup, com_va);
     return kDdOk;
 }
@@ -1653,7 +1801,16 @@ uint32_t Win::dx_dsb_release(Machine&, abi::x86::VmRegs& regs) {
     HandleObj* o = get_handle(h, HandleKind::kDSBuffer);
     if (!o || !o->dsb) return 0u;
     if (o->dsb->ref_count > 1u) return --o->dsb->ref_count;
-    if (o->dsb->data_va) vm_free(o->dsb->data_va);
+    set_dsb_playing(*o->dsb, false);
+    if (o->dsb->data_va) (void)vm_free(o->dsb->data_va);
+    if (o->dsb->com_va) (void)heap_free(o->dsb->com_va);
+    for (size_t i = 0; i < _dsb_handles.size(); ++i) {
+        if (_dsb_handles[i] == h) {
+            _dsb_handles[i] = _dsb_handles.back();
+            _dsb_handles.pop_back();
+            break;
+        }
+    }
     close_handle(h);
     return 0u;
 }
@@ -1730,8 +1887,8 @@ uint32_t Win::dx_dsb_play(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t flags = arg(regs, 3);
     HandleObj* o = get_handle(h, HandleKind::kDSBuffer);
     if (!o || !o->dsb) return kDdErrInvalid;
-    o->dsb->playing = true;
     o->dsb->looping = (flags & kDsbPlayLooping) != 0u;
+    set_dsb_playing(*o->dsb, true);
     mix_dsound_audio();
     return kDdOk;
 }
@@ -1773,7 +1930,7 @@ uint32_t Win::dx_dsb_set_freq(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::dx_dsb_stop(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t h = com_object_handle(arg(regs, 0));
     if (HandleObj* o = get_handle(h, HandleKind::kDSBuffer); o && o->dsb) {
-        o->dsb->playing = false;
+        set_dsb_playing(*o->dsb, false);
     }
     return kDdOk;
 }

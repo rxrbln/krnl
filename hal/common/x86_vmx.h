@@ -37,6 +37,10 @@ struct IntelVmx : Vmcs {
     };
     static constexpr uint64_t kPatReset = 0x0007040600070406ull;
     static constexpr uint32_t kVmcsVpid = 0x0000u;
+    static constexpr uint32_t kPinVirtNmi = 1u << 5;
+    static constexpr uint32_t kProcNmiWindow = 1u << 22;
+    static constexpr uint32_t kExitNmiWindow = 8u;
+    static constexpr uint64_t kIntStateMovSs = 1ULL << 1, kIntStateNmiBlock = 1ULL << 3;
     static constexpr uint64_t kCr0Nw = 1ULL << 29, kCr0Cd = 1ULL << 30;
     static constexpr uint32_t kMaxInternalExits = 16u;
 
@@ -46,6 +50,8 @@ struct IntelVmx : Vmcs {
     struct CpuVpids {
         uint64_t round;
         uint32_t next;
+        uint64_t cstar;
+        bool     cstar_valid;
     };
 
     // Each in a page of its own
@@ -65,6 +71,7 @@ struct IntelVmx : Vmcs {
         bool         vm86_emul = false; // Pre-Westmere VT-x: running real-mode via guest VM86
         bool         unpaged = false;   // so is a guest without paging: it runs on an identity map
         bool         vif = false;       // Virtual IF while vm86_emul is active
+        bool         sti_shadow = false; // 1-instruction interrupt shadow after emulated STI in vm86_emul
         uint32_t     kept = 0;          // and kVm86Kept
         uint64_t     vmcs_pa = 0;
         ShadowTables shadow{};             // without EPT: what the CPU runs on
@@ -95,6 +102,7 @@ struct IntelVmx : Vmcs {
         uint64_t     guest_msrs[kSwitchedCount]{};
         uint64_t     tsc_aux = 0;          // guest IA32_TSC_AUX when RDTSCP is passed through
         uint64_t     pending = 0;          // event whose delivery an exit interrupted: info, error code in the upper half
+        bool         pending_nmi = false;  // queued NMI deferred until vcpu.pending == 0 and NMI/MOV-SS blocking clears
         uintptr_t    dr[4]{};
         uintptr_t    dr6 = 0xFFFF0FF0u;
         VmxGuestRegs regs{};
@@ -112,6 +120,7 @@ struct IntelVmx : Vmcs {
     bool     ple_available = false;
     bool     ept_ad = false;
     bool     true_ctls = false;
+    bool     virt_nmi = false;
     uint32_t vmcs_rev = 0;
     uint32_t proc_ctls_lo = 0, proc_ctls_hi = 0;
     uint32_t exit_ctls = 0, entry_ctls_32 = 0, entry_ctls_64 = 0;
@@ -216,6 +225,7 @@ struct IntelVmx : Vmcs {
         invpcid_available = false;
         ple_available = false;
         ept_ad = false;
+        virt_nmi = false;
         ept_vpid_cap = 0;
         cr0_fixed0 = cr0_fixed1 = cr4_fixed0 = cr4_fixed1 = 0;
         msr_bitmap_pa = 0;
@@ -247,6 +257,8 @@ struct IntelVmx : Vmcs {
         const uint64_t proc = rdmsr(true_ctls ? kMsrVmxTrueProcCtls : kMsrVmxProcCtls);
         proc_ctls_lo = static_cast<uint32_t>(proc);
         proc_ctls_hi = static_cast<uint32_t>(proc >> 32);
+        const uint32_t pin_init = adjust_ctl(kPinIntr | kPinNmi | kPinVirtNmi, true_ctls ? kMsrVmxTruePinCtls : kMsrVmxPinCtls);
+        virt_nmi = (pin_init & kPinVirtNmi) != 0u;
         exit_ctls = adjust_ctl(kExitDebug | (kHost64 ? kExitHost64 : 0u) | kExitSavePat | kExitLoadPat | kExitSaveEfer | kExitLoadEfer,
                                true_ctls ? kMsrVmxTrueExitCtls : kMsrVmxExitCtls);
         const uint32_t entry_msr = true_ctls ? kMsrVmxTrueEntryCtls : kMsrVmxEntryCtls;
@@ -466,11 +478,18 @@ struct IntelVmx : Vmcs {
     static uint32_t low(uint32_t field) { return static_cast<uint32_t>(vmread(field) & 0xFFFFu); }
     Vm86Monitor<Vm86Memory> monitor(const Vcpu& vcpu, const Vm86Memory& memory) const {
         return {memory, low(kVmcsGuestRip), low(kVmcsGuestCsSel), low(kVmcsGuestSsSel), low(kVmcsGuestRsp), static_cast<uint32_t>(vmread(kVmcsGuestRflags)) & kVm86Flags,
-                vcpu.kept, vcpu.vif, static_cast<uint32_t>(vcpu.regs.rax), static_cast<uint32_t>(vcpu.regs.rdx)};
+                vcpu.kept, vcpu.vif, vcpu.sti_shadow, static_cast<uint32_t>(vcpu.regs.rax), static_cast<uint32_t>(vcpu.regs.rdx)};
     }
     static void put_back(Vcpu& vcpu, const Vm86Monitor<Vm86Memory>& m) {
         vcpu.kept = m.kept;
         vcpu.vif = m.vif;
+        vcpu.sti_shadow = m.sti_shadow;
+        const uint64_t int_state = vmread(kVmcsGuestIntState);
+        if (m.sti_shadow) {
+            if ((int_state & 1u) == 0) vmwrite(kVmcsGuestIntState, (int_state & ~kShadow) | 1u);
+        } else if (int_state & 1u) {
+            vmwrite(kVmcsGuestIntState, int_state & ~1ULL);
+        }
         vmwrite(kVmcsGuestRip, m.ip);
         vmwrite(kVmcsGuestCsSel, m.cs);
         vmwrite(kVmcsGuestCsBase, m.cs << 4);
@@ -599,10 +618,12 @@ struct IntelVmx : Vmcs {
             vcpu.exc_bitmap = exc_bmp;
         }
         if (!vcpu.vm86_emul) {
+            vcpu.sti_shadow = false;
             vmwrite(kVmcsGuestRflags, (rflags & ~hw::kEflagsVm) | hw::kEflagsFixed);
             return;
         }
         vcpu.vif = (rflags & hw::kEflagsIf) != 0;
+        vcpu.sti_shadow = false;
         vcpu.kept = static_cast<uint32_t>(rflags) & kVm86Kept;
         vmwrite(kVmcsGuestRflags, (rflags & kVm86Flags) | hw::kEflagsVm | hw::kEflagsIf | hw::kEflagsFixed); // IOPL 0
         set_seg_attribs(0xF3u, 0xF3u); // what VM entry wants for VM86
@@ -690,7 +711,7 @@ struct IntelVmx : Vmcs {
         v->host_cpu = ~0u;
         cpu_loaded_pa = v->vmcs_pa;
 
-        const uint32_t pin = adjust_ctl(kPinIntr | kPinNmi, true_ctls ? kMsrVmxTruePinCtls : kMsrVmxPinCtls);
+        const uint32_t pin = adjust_ctl(kPinIntr | kPinNmi | (virt_nmi ? kPinVirtNmi : 0u), true_ctls ? kMsrVmxTruePinCtls : kMsrVmxPinCtls);
         const uint32_t want_proc = kProcHlt | kProcMwait | kProcRdpmc | kProcMovDr | kProcIo | kProcMsrBitmap | kProcMonitor | kProcSecondary |
                                    (kHost64 ? kProcCr8 : 0u) | (ept_available ? 0u : kProcInvlpg);
         const uint32_t proc = (want_proc | proc_ctls_lo) & proc_ctls_hi;
@@ -886,6 +907,8 @@ struct IntelVmx : Vmcs {
         vmwrite(kVmcsGuestRip, in.rip);
         vmwrite(kVmcsGuestIntState, 0);
         vcpu.pending = 0;
+        vcpu.pending_nmi = false;
+        vcpu.sti_shadow = false;
         for_segs(in, [](uint32_t i, const abi::VmSeg& seg) {
             vmwrite(kVmcsGuestEsSel + i * 2u, seg.selector);
             vmwrite(kVmcsGuestEsBase + i * 2u, seg.base);
@@ -948,7 +971,7 @@ struct IntelVmx : Vmcs {
     }
 
     bool irq_ready(const Vcpu& vcpu) const {
-        const bool enabled = vcpu.vm86_emul ? vcpu.vif : (vmread(kVmcsGuestRflags) & hw::kEflagsIf) != 0;
+        const bool enabled = vcpu.vm86_emul ? (vcpu.vif && !vcpu.sti_shadow) : (vmread(kVmcsGuestRflags) & hw::kEflagsIf) != 0;
         return enabled && (vmread(kVmcsGuestIntState) & kShadow) == 0 && vcpu.pending == 0;
     }
 
@@ -1052,9 +1075,14 @@ private:
             vcpu.regs.rax = word(io->rax); vcpu.regs.rbx = word(io->rbx); vcpu.regs.rcx = word(io->rcx); vcpu.regs.rdx = word(io->rdx);
             vmwrite(kVmcsGuestRip, io->rip);
         }
+        vcpu.cr8 = io->cr8 & 0xFu;
         if (io->event & abi::kVmEventValid) {
-            if (vcpu.pending != 0 || ((io->event & 0x700u) == 0 && !irq_ready(vcpu))) return false;
-            vcpu.pending = (io->event & kEventMask) | (static_cast<uint64_t>(io->event_error) << 32);
+            if ((io->event & 0x700u) == (abi::kVmEventNmi & 0x700u)) {
+                vcpu.pending_nmi = true;
+            } else {
+                if (vcpu.pending != 0 || ((io->event & 0x700u) == 0 && !irq_ready(vcpu))) return false;
+                vcpu.pending = (io->event & kEventMask) | (static_cast<uint64_t>(io->event_error) << 32);
+            }
         }
         bool fresh_vpid = false;
         if (vpid_available && (vcpu.cpu != cpu || vcpu.vpid == 0 || vcpu.vpid_round != vpids.round)) {
@@ -1093,13 +1121,23 @@ private:
         if (rdtscp_available && vcpu.tsc_aux != host_tsc_aux) wrmsr(hw::kMsrTscAux, vcpu.tsc_aux);
         for (;;) {
             ec = ExitCache{};
+            bool want_nmi_window = false;
+            if (vcpu.pending_nmi) {
+                if (vcpu.pending == 0 && (vcpu.vm86_emul || (vmread(kVmcsGuestIntState) & (kIntStateMovSs | kIntStateNmiBlock)) == 0)) {
+                    vcpu.pending = abi::kVmEventNmi | hw::kVecNmi;
+                    vcpu.pending_nmi = false;
+                } else if (!vcpu.vm86_emul && virt_nmi && (proc_ctls_hi & kProcNmiWindow)) {
+                    want_nmi_window = true;
+                }
+            }
             if (window && vcpu.vm86_emul && irq_ready(vcpu)) {
                 io->exit = abi::VmExit{};
                 io->exit.reason = abi::kVmExitIntr;
                 break;
             }
-            const uint32_t want_proc = (vcpu.proc_ctls & ~(kProcIntrWindow | kProcMovDr)) |
-                                       (window && !vcpu.vm86_emul ? kProcIntrWindow : 0u) |
+            const uint32_t want_proc = (vcpu.proc_ctls & ~(kProcIntrWindow | kProcNmiWindow | kProcMovDr)) |
+                                       (window && (!vcpu.vm86_emul || (vcpu.vif && vcpu.sti_shadow)) ? kProcIntrWindow : 0u) |
+                                       (want_nmi_window ? kProcNmiWindow : 0u) |
                                        (!vcpu.uses_dr ? kProcMovDr : 0u);
             const uint32_t new_proc = (want_proc | proc_ctls_lo) & proc_ctls_hi;
             if (new_proc != vcpu.proc_ctls) {
@@ -1118,7 +1156,15 @@ private:
                 if (vcpu.uses_syscall_msrs && !syscall_msrs_loaded) {
                     if (!host_kgs_known) host_kgs = rdmsr(hw::kMsrKernelGsBase);
                     for (size_t m = 0; m < 4u; ++m) {
-                        if (vcpu.guest_msrs[m] != host_msrs[m]) wrmsr(kSwitched[m], vcpu.guest_msrs[m]);
+                        if (m == 2u) {
+                            if (!vpids.cstar_valid || vpids.cstar != vcpu.guest_msrs[2]) {
+                                wrmsr(hw::kMsrCstar, vcpu.guest_msrs[2]);
+                                vpids.cstar = vcpu.guest_msrs[2];
+                                vpids.cstar_valid = true;
+                            }
+                        } else if (vcpu.guest_msrs[m] != host_msrs[m]) {
+                            wrmsr(kSwitched[m], vcpu.guest_msrs[m]);
+                        }
                     }
                     if (vcpu.guest_msrs[4] != host_kgs) wrmsr(hw::kMsrKernelGsBase, vcpu.guest_msrs[4]);
                     if (!vcpu.msr_bitmap_lm) {
@@ -1174,12 +1220,13 @@ private:
                 break;
             }
             vcpu.entry_int_dirty = false; // Normal VM-exit clears bit 31 of VMCS_ENTRY_INT_INFO
+            if (vcpu.vm86_emul && vcpu.sti_shadow && (vmread(kVmcsGuestIntState) & 1u) == 0) vcpu.sti_shadow = false;
             const uint64_t vectoring = vmread(kVmcsIdtVecInfo);
             if (vectoring & abi::kVmEventValid) {
                 vcpu.pending = (vectoring & kEventMask) | ((vectoring & abi::kVmEventError) ? vmread(kVmcsIdtVecError) << 32 : 0u);
                 vmwrite(kVmcsEntryInstrLen, vmread(kVmcsExitInstrLen)); // for software interrupts
             }
-            if (!resume_after(vcpu, raw_reason, &io->exit, syscall_msrs_loaded, dr_loaded, host_vec, ec)) break;
+            if (!resume_after(vcpu, raw_reason, &io->exit, syscall_msrs_loaded, dr_loaded, host_vec, ec, vpids)) break;
             if (host_vec != 0) break;
             if (++internal_exits >= kMaxInternalExits) {
                 io->exit = abi::VmExit{};
@@ -1197,7 +1244,7 @@ private:
             if (syscall_msrs_loaded) {
                 vcpu.guest_msrs[4] = rdmsr(hw::kMsrKernelGsBase);
                 for (size_t m = 0; m < 4u; ++m) {
-                    if (vcpu.guest_msrs[m] != host_msrs[m]) wrmsr(kSwitched[m], host_msrs[m]);
+                    if (m != 2u && vcpu.guest_msrs[m] != host_msrs[m]) wrmsr(kSwitched[m], host_msrs[m]);
                 }
                 if (vcpu.guest_msrs[4] != host_kgs) wrmsr(hw::kMsrKernelGsBase, host_kgs);
             }
@@ -1212,7 +1259,8 @@ private:
         io->rip = ec.have_rip ? ec.rip : vmread(kVmcsGuestRip);
         const uint64_t raw_rflags = ec.have_rflags ? ec.rflags : vmread(kVmcsGuestRflags);
         io->rflags = vcpu.vm86_emul ? (raw_rflags & ~(hw::kEflagsIf | hw::kEflagsVm)) | (vcpu.vif ? hw::kEflagsIf : 0u) | vcpu.kept : raw_rflags;
-        const bool irq_en = vcpu.vm86_emul ? vcpu.vif : (raw_rflags & hw::kEflagsIf) != 0;
+        io->cr8 = static_cast<uint8_t>(vcpu.cr8 & 0xFu);
+        const bool irq_en = vcpu.vm86_emul ? (vcpu.vif && !vcpu.sti_shadow) : (raw_rflags & hw::kEflagsIf) != 0;
         io->exit.irq_ready = (irq_en && vcpu.pending == 0 && ((ec.have_int_state ? ec.int_state : vmread(kVmcsGuestIntState)) & kShadow) == 0) ? 1u : 0u;
         return true;
     }
@@ -1314,7 +1362,7 @@ private:
     }
 
     // Fills in the exit; true if it needs nothing from the caller.
-    bool resume_after(Vcpu& vcpu, uint32_t raw_reason, abi::VmExit* out, bool syscall_msrs_loaded, bool dr_loaded, uint32_t& host_vec, ExitCache& ec) {
+    bool resume_after(Vcpu& vcpu, uint32_t raw_reason, abi::VmExit* out, bool syscall_msrs_loaded, bool dr_loaded, uint32_t& host_vec, ExitCache& ec, CpuVpids& vpids) {
         *out = abi::VmExit{};
         out->vendor_code = raw_reason;
 
@@ -1358,10 +1406,14 @@ private:
                     vcpu.uses_dr = true;
                 }
             }
-            vcpu.pending = (info & kEventMask) | ((info & abi::kVmEventError) ? vmread(kVmcsExitIntError) << 32 : 0u);
-            if ((info & 0x700u) >= 0x400u) vmwrite(kVmcsEntryInstrLen, vmread(kVmcsExitInstrLen));
+            if (vcpu.pending == 0) {
+                vcpu.pending = (info & kEventMask) | ((info & abi::kVmEventError) ? vmread(kVmcsExitIntError) << 32 : 0u);
+                if ((info & 0x700u) >= 0x400u) vmwrite(kVmcsEntryInstrLen, vmread(kVmcsExitInstrLen));
+            }
             return true;
         }
+        case kExitNmiWindow:
+            return true;
         case kExitExtInt:
         case kExitIntrWindow:
             out->reason = abi::kVmExitIntr;
@@ -1447,7 +1499,13 @@ private:
                             return true;
                         }
                         vcpu.guest_msrs[sidx] = val;
-                        if (syscall_msrs_loaded) wrmsr(kSwitched[sidx], val);
+                        if (syscall_msrs_loaded) {
+                            wrmsr(kSwitched[sidx], val);
+                            if (sidx == 2u) {
+                                vpids.cstar = val;
+                                vpids.cstar_valid = true;
+                            }
+                        }
                         vcpu.uses_syscall_msrs = true;
                         (void)finish_insn(ec);
                         return true;
@@ -1460,6 +1518,7 @@ private:
                 }
             } else {
                 (void)syscall_msrs_loaded;
+                (void)vpids;
             }
             if (const int mrc = msr_access(vcpu, raw_reason == kExitRdmsr); mrc != 0) {
                 if (mrc == 1) (void)finish_insn(ec);
@@ -1611,6 +1670,7 @@ private:
         if (!ok || op != 0x0Fu) return false;
         op = fetch(1);
         auto finish = [&] {
+            vcpu.sti_shadow = false;
             vmwrite(kVmcsGuestRip, (start + len) & 0xFFFFu);
             const uint64_t int_state = vmread(kVmcsGuestIntState);
             if (int_state & kShadow) vmwrite(kVmcsGuestIntState, int_state & ~kShadow);

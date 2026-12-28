@@ -103,7 +103,22 @@ void VirtioSound::work() {
                 if (!s.started) continue;
                 if (idx == kInStream) {
                     capture(s);
-                    if (!s.buffers.empty() && kMaxStepNs < wait_ns) wait_ns = kMaxStepNs;
+                    if (!s.buffers.empty() && s.params.rate) {
+                        const uint32_t frame_bytes = (s.params.bits / 8u) * s.params.channels;
+                        const Buffer& b = s.buffers.front();
+                        const size_t avail = b.chain.writable() > sizeof(VirtioSoundPcmStatus)
+                                                 ? b.chain.writable() - sizeof(VirtioSoundPcmStatus)
+                                                 : 0u;
+                        const size_t full = frame_bytes ? (avail / frame_bytes) * frame_bytes : 0u;
+                        const size_t rem_frames = (frame_bytes && full > b.copied) ? (full - b.copied) / frame_bytes : 1u;
+                        const uint64_t need_ns = (uint64_t{rem_frames} * 1'000'000'000ULL + s.params.rate - 1u) / s.params.rate;
+                        const uint64_t now = now_ns();
+                        const uint64_t elapsed = (s.written && now > s.written) ? (now - s.written) : 0u;
+                        uint64_t step = need_ns > elapsed ? (need_ns - elapsed) : kMinStepNs;
+                        if (step < kMinStepNs) step = kMinStepNs;
+                        if (step > kMaxStepNs) step = kMaxStepNs;
+                        if (step < wait_ns) wait_ns = step;
+                    }
                     continue;
                 }
                 play(s);
@@ -162,8 +177,15 @@ uint32_t VirtioSound::request(const Chain& chain, Chain& answer, size_t& written
         if (!s.params.rate) return kVirtioSoundBadMessage;
         if (!is_in && !s.out && s.out.open(_ring, kSoundPath, s.params) < 0) return kVirtioSoundIoError;
         return kVirtioSoundOk;
-    case kVirtioSoundPcmStart: return (is_in ? s.params.rate != 0 : static_cast<bool>(s.out)) ? s.started = true, kVirtioSoundOk : kVirtioSoundBadMessage;
-    case kVirtioSoundPcmStop: return s.started = false, kVirtioSoundOk;
+    case kVirtioSoundPcmStart:
+        if (!(is_in ? s.params.rate != 0 : static_cast<bool>(s.out))) return kVirtioSoundBadMessage;
+        if (is_in && !s.started) s.written = now_ns();
+        s.started = true;
+        return kVirtioSoundOk;
+    case kVirtioSoundPcmStop:
+        s.started = false;
+        if (is_in) s.written = 0;
+        return kVirtioSoundOk;
     default: return release(s), kVirtioSoundOk;
     }
 }
@@ -212,15 +234,32 @@ void VirtioSound::queue_samples(Chain& chain, uint32_t limit, bool rx) {
 
 void VirtioSound::capture(Stream& s) {
     const uint32_t sample_bytes = s.params.bits / 8u, frame_bytes = sample_bytes * s.params.channels;
-    if (!frame_bytes) return;
-    while (!s.buffers.empty()) {
+    if (!frame_bytes || !s.params.rate) return;
+    const uint64_t now = now_ns();
+    if (s.buffers.empty()) {
+        s.written = now;
+        return;
+    }
+    if (!s.written || now < s.written) s.written = now;
+    uint64_t elapsed = now - s.written;
+    constexpr uint64_t kMaxElapsedNs = 250'000'000ULL;
+    if (elapsed > kMaxElapsedNs) {
+        s.written = now - kMaxElapsedNs;
+        elapsed = kMaxElapsedNs;
+    }
+    uint64_t due = (elapsed * s.params.rate) / 1'000'000'000ULL;
+    if (!due) return;
+    uint64_t produced = 0;
+    while (!s.buffers.empty() && due > 0) {
         Buffer& b = s.buffers.front();
-        const size_t avail = b.chain.writable() > sizeof(VirtioSoundPcmStatus) ? b.chain.writable() - sizeof(VirtioSoundPcmStatus) : 0u;
+        const size_t avail = b.chain.writable() > sizeof(VirtioSoundPcmStatus)
+                                 ? b.chain.writable() - sizeof(VirtioSoundPcmStatus)
+                                 : 0u;
+        const size_t full = (avail / frame_bytes) * frame_bytes;
         uint8_t tmp[512];
-        size_t pos = 0;
-        while (pos + frame_bytes <= avail) {
+        while (b.copied < full && due > 0) {
             size_t chunk = 0;
-            while (pos + chunk + frame_bytes <= avail && chunk + frame_bytes <= sizeof(tmp)) {
+            while (b.copied + chunk < full && chunk + frame_bytes <= sizeof(tmp) && due > 0) {
                 int16_t sides[2]{};
                 _in.frame(s.params.rate, sides);
                 for (uint32_t ch = 0; ch < s.params.channels; ++ch) {
@@ -230,13 +269,22 @@ void VirtioSound::capture(Stream& s) {
                     else if (s.params.bits == 24) tmp[chunk++] = 0, tmp[chunk++] = static_cast<uint8_t>(v), tmp[chunk++] = static_cast<uint8_t>(v >> 8);
                     else tmp[chunk++] = 0, tmp[chunk++] = 0, tmp[chunk++] = static_cast<uint8_t>(v), tmp[chunk++] = static_cast<uint8_t>(v >> 8);
                 }
+                --due;
+                ++produced;
             }
-            b.chain.write(pos, tmp, chunk);
-            pos += chunk;
+            b.chain.write(b.copied, tmp, chunk);
+            b.copied += chunk;
         }
-        finish(b, kVirtioSoundOk, 0, true);
-        s.buffers.pop_front();
+        if (b.copied >= full) {
+            finish(b, kVirtioSoundOk, 0, true);
+            s.buffers.pop_front();
+        }
     }
+    if (produced) {
+        s.written += (produced * 1'000'000'000ULL) / s.params.rate;
+        if (s.written > now) s.written = now;
+    }
+    if (s.buffers.empty()) s.written = now;
 }
 
 void VirtioSound::play(Stream& s) {

@@ -24,15 +24,19 @@ void Vga::update_direct() {
     _set_reset = planes(_gc[kVgaGcSet]);
     _set_enable = planes(_gc[kVgaGcSetEnable]);
     _simple_write0 = (_gc[kVgaGcMode] & 3u) == 0 && (_gc[kVgaGcRotate] & 0x1Fu) == 0 && _gc[kVgaGcMask] == 0xFFu && _gc[kVgaGcSetEnable] == 0;
-    if (view() == View::kPlanes && _simple_write0 && map && (map & (map - 1u)) == 0 &&
+    const bool single_plane = map && (map & (map - 1u)) == 0;
+    const bool all_planes = map == 0x0Fu;
+    if (view() == View::kPlanes && _simple_write0 && (single_plane || all_planes) &&
         _cells.size() >= kPlane && _bank < _cells.size() / kPlane) {
-        _direct.base = reinterpret_cast<uint8_t*>(&_cells[static_cast<size_t>(_bank) * kPlane]) + __builtin_ctz(map);
+        _direct.base = reinterpret_cast<uint8_t*>(&_cells[static_cast<size_t>(_bank) * kPlane]) + (single_plane ? __builtin_ctz(map) : 0);
         _direct.limit[0] = kPlane;
         _direct.limit[1] = kPlane - 1u;
         _direct.limit[2] = kPlane - 3u;
+        _direct.all_planes = all_planes ? 1u : 0u;
     } else {
         _direct.base = nullptr;
         _direct.limit[0] = _direct.limit[1] = _direct.limit[2] = 0;
+        _direct.all_planes = 0;
     }
 }
 

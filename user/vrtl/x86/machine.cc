@@ -142,30 +142,39 @@ int32_t Machine::pic_ack() {
     return vector;
 }
 
-void Machine::interrupt(const Interrupt& i, uint32_t shorthand, uint32_t from) {
+bool Machine::interrupt(const Interrupt& i, uint32_t shorthand, uint32_t from) {
     enum { kSelf = 1, kAll, kOthers };
+    bool delivered = false;
+    auto can_accept = [](Cpu* c) {
+        uint64_t base = 0;
+        return !c->dead() && c->lapic().msr(kMsrApicBase, true, base) && (base & kApicBaseEnable) != 0 &&
+               (c->lapic().read(kApicSvr) & kApicSvrEnable) != 0;
+    };
     auto deliver = [&](Cpu* c) {
         switch (i.mode) {
         case kApicFixed:
         case kApicLowest:
+            if (!can_accept(c)) return false;
             if (c->lapic().raise(i.vector, i.level)) c->signal();
+            if (i.vector >= 16u && i.vector < 256u) delivered = true;
             return i.mode == kApicLowest;
-        case kApicNmi: c->nmi(); break;
-        case kApicInit: c->init(); break;
-        case kApicStartup: c->startup(i.vector); break;
+        case kApicNmi: c->nmi(); delivered = true; break;
+        case kApicInit: c->init(); delivered = true; break;
+        case kApicStartup: c->startup(i.vector); delivered = true; break;
         default: break;
         }
         return false;
     };
     if (!shorthand && !i.logical && i.dest < _cpus.size() && _cpus[i.dest]->lapic().id() == i.dest) {
         (void)deliver(_cpus[i.dest]);
-        return;
+        return delivered;
     }
     for (Cpu* c : _cpus) {
         const uint32_t id = c->lapic().id();
         if (!(shorthand == kSelf ? id == from : shorthand == kAll || (shorthand == kOthers ? id != from : c->lapic().accepts(i.dest, i.logical)))) continue;
-        if (deliver(c)) return;
+        if (deliver(c)) return delivered;
     }
+    return delivered;
 }
 
 void Machine::end_of_interrupt(uint32_t vector) {

@@ -832,6 +832,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
         lost_watch(dev);
         if (r <= 0) continue;
+        struct PassFdGuard {
+            abi::IoRing& ring;
+            int32_t fd;
+            ~PassFdGuard() {
+                if (fd >= 0)
+                    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 109));
+            }
+            int32_t release() {
+                const int32_t f = fd;
+                fd = -1;
+                return f;
+            }
+        } pass_fd{ring, ((msg.reserved & abi::kIpcFlagPassFd) != 0 && msg.file_offset != 0xFFFFFFFFull)
+                            ? static_cast<int32_t>(msg.file_offset)
+                            : -1};
         if (pm.handle(
                 ring, msg,
                 [&]() -> int32_t {
@@ -878,6 +893,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (DrmClientCtx* c = ep == ep_drm && msg.op != static_cast<uint32_t>(abi::OpCode::kClose) ? find_drm_file({msg.fid}) : nullptr; c && c->cs_busy) {
             constexpr size_t kMaxWaiting = 256u;
             if (c->waiting.size() >= kMaxWaiting || !c->waiting.push(msg)) reply(ring, msg.req_id, abi::kErrNoMem); // requests of one file keep their order
+            else (void)pass_fd.release();
             continue;
         }
         char* shm = nullptr;
@@ -1398,13 +1414,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_code = abi::kErrInval;
                 }
             } else if (ep == ep_drm && buf) {
-                const int32_t pass_fd = ((msg.reserved & abi::kIpcFlagPassFd) != 0 && msg.file_offset != 0xFFFFFFFFull)
-                                            ? static_cast<int32_t>(msg.file_offset)
-                                            : -1;
                 DrmClientCtx* cctx = drm_file_of(msg, reply_code);
                 if (cctx) {
                     allow_client_shm(*cctx, msg.shm_id);
-                    handle_drm_req(ring, dev, *cctx, buf, msg.len, pass_fd);
+                    handle_drm_req(ring, dev, *cctx, buf, msg.len, pass_fd.release());
                     if (cctx->cs_busy) {
                         cctx->cs_req = msg.req_id, cctx->cs_len = msg.len;
                         continue;
@@ -1421,8 +1434,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(cfd), 0, 0, 0, 109));
                         continue;
                     }
-                } else if (pass_fd >= 0) {
-                    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pass_fd), 0, 0, 0, 109));
                 }
             } else if (ep == ep_data && buf && dev && dev->pixels) {
                 if (!can_access_scanout(msg.client_id, msg.client_uid)) {

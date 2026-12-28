@@ -313,10 +313,11 @@ bool Cpu::msr_io(uint32_t index, bool read, uint64_t& v, abi::x86::VmRegs& g) {
 }
 
 bool Cpu::msr(uint32_t index, bool read, uint64_t& v) {
+    const bool need_regs = index == kMsrEfer || index == kMsrFsBase || index == kMsrGsBase;
     abi::x86::VmRegs regs{};
-    if (!get_regs(regs)) return false;
+    if (need_regs && !get_regs(regs)) return false;
     const bool ok = msr_io(index, read, v, regs);
-    return ok && (read || set_regs(regs));
+    return ok && (!need_regs || read || set_regs(regs));
 }
 
 } // namespace vrtl

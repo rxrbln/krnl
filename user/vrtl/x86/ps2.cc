@@ -91,7 +91,7 @@ void Ps2::io(uint16_t port, bool in, uint8_t& v) {
             if (v == kPs2Echo) {
                 answer(kPs2Echo);
             } else if (v == 0xFF) {
-                _keys.clear(), _next = 0;
+                _head = _tail = 0;
                 answer(kPs2Ack);
                 _command = kPendingKbdReset;
             } else if (v == 0xF2) {
@@ -105,9 +105,8 @@ void Ps2::io(uint16_t port, bool in, uint8_t& v) {
 }
 
 void Ps2::next_key() {
-    if (_next == _keys.size() || (_status & kPs2StatOutFull)) return;
-    answer(_keys[_next++]);
-    if (_next == _keys.size()) _keys.clear(), _next = 0;
+    if (_head == _tail || (_status & kPs2StatOutFull)) return;
+    answer(_keys[_head++]);
 }
 
 } // namespace vrtl

@@ -234,21 +234,24 @@ int Win::win_open(const std::string& win_path, int flags, uint32_t mode, bool wr
     if (dir_fd < 0) return -1;
 
     std::string leaf = rp.comps.back();
-    std::string matched;
-    if (find_entry_ci_fd(dir_fd, parent_path, leaf, matched)) leaf = matched;
-
-    {
-        struct stat lst{};
-        if (stat_entry_nofollow(dir_fd, parent_path, leaf, lst)) {
-            if (S_ISLNK(lst.st_mode)) {
-                ::close(dir_fd);
-                return -1;
-            }
-            if (S_ISDIR(lst.st_mode)) {
-                if (out_is_dir) *out_is_dir = true;
-                ::close(dir_fd);
-                return -1;
-            }
+    struct stat lst{};
+    bool has_stat = stat_entry_nofollow(dir_fd, parent_path, leaf, lst);
+    if (!has_stat) {
+        std::string matched;
+        if (find_entry_ci_fd(dir_fd, parent_path, leaf, matched)) {
+            leaf = matched;
+            has_stat = stat_entry_nofollow(dir_fd, parent_path, leaf, lst);
+        }
+    }
+    if (has_stat) {
+        if (S_ISLNK(lst.st_mode)) {
+            ::close(dir_fd);
+            return -1;
+        }
+        if (S_ISDIR(lst.st_mode)) {
+            if (out_is_dir) *out_is_dir = true;
+            ::close(dir_fd);
+            return -1;
         }
     }
 
@@ -278,10 +281,15 @@ bool Win::win_stat(const std::string& win_path, struct stat& st, bool* out_ro) c
     if (dir_fd < 0) return false;
 
     std::string leaf = rp.comps.back();
-    std::string matched;
-    if (find_entry_ci_fd(dir_fd, parent_path, leaf, matched)) leaf = matched;
-
-    const bool ok = stat_entry_nofollow(dir_fd, parent_path, leaf, st) && !S_ISLNK(st.st_mode);
+    bool ok = stat_entry_nofollow(dir_fd, parent_path, leaf, st);
+    if (!ok) {
+        std::string matched;
+        if (find_entry_ci_fd(dir_fd, parent_path, leaf, matched)) {
+            leaf = matched;
+            ok = stat_entry_nofollow(dir_fd, parent_path, leaf, st);
+        }
+    }
+    ok = ok && !S_ISLNK(st.st_mode);
     ::close(dir_fd);
     return ok;
 }
@@ -298,11 +306,16 @@ bool Win::win_unlink(const std::string& win_path, bool* out_ro) const {
     if (dir_fd < 0) return false;
 
     std::string leaf = rp.comps.back();
-    std::string matched;
-    if (find_entry_ci_fd(dir_fd, parent_path, leaf, matched)) leaf = matched;
-
     struct stat st{};
-    if (!stat_entry_nofollow(dir_fd, parent_path, leaf, st) || S_ISLNK(st.st_mode) || S_ISDIR(st.st_mode)) {
+    bool has_st = stat_entry_nofollow(dir_fd, parent_path, leaf, st);
+    if (!has_st) {
+        std::string matched;
+        if (find_entry_ci_fd(dir_fd, parent_path, leaf, matched)) {
+            leaf = matched;
+            has_st = stat_entry_nofollow(dir_fd, parent_path, leaf, st);
+        }
+    }
+    if (!has_st || S_ISLNK(st.st_mode) || S_ISDIR(st.st_mode)) {
         ::close(dir_fd);
         return false;
     }
@@ -333,8 +346,9 @@ bool Win::win_mkdir(const std::string& win_path, uint32_t* out_err) const {
     if (dir_fd < 0) return false;
 
     const std::string& leaf = rp.comps.back();
+    struct stat st{};
     std::string matched;
-    if (find_entry_ci_fd(dir_fd, parent_path, leaf, matched)) {
+    if (stat_entry_nofollow(dir_fd, parent_path, leaf, st) || find_entry_ci_fd(dir_fd, parent_path, leaf, matched)) {
         if (out_err) *out_err = 183u; // ERROR_ALREADY_EXISTS
         ::close(dir_fd);
         return false;
@@ -371,11 +385,16 @@ bool Win::win_rmdir(const std::string& win_path, bool* out_ro) const {
     if (dir_fd < 0) return false;
 
     std::string leaf = rp.comps.back();
-    std::string matched;
-    if (find_entry_ci_fd(dir_fd, parent_path, leaf, matched)) leaf = matched;
-
     struct stat st{};
-    if (!stat_entry_nofollow(dir_fd, parent_path, leaf, st) || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
+    bool has_st = stat_entry_nofollow(dir_fd, parent_path, leaf, st);
+    if (!has_st) {
+        std::string matched;
+        if (find_entry_ci_fd(dir_fd, parent_path, leaf, matched)) {
+            leaf = matched;
+            has_st = stat_entry_nofollow(dir_fd, parent_path, leaf, st);
+        }
+    }
+    if (!has_st || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
         ::close(dir_fd);
         return false;
     }
@@ -409,18 +428,31 @@ bool Win::win_rename(const std::string& src_win, const std::string& dst_win, boo
 
     std::string src_leaf = srp.comps.back();
     std::string dst_leaf = drp.comps.back();
-    std::string matched;
-    if (find_entry_ci_fd(src_dfd, src_parent, src_leaf, matched)) src_leaf = matched;
-    if (find_entry_ci_fd(dst_dfd, dst_parent, dst_leaf, matched)) dst_leaf = matched;
-
     struct stat st{};
-    if (!stat_entry_nofollow(src_dfd, src_parent, src_leaf, st) || S_ISLNK(st.st_mode)) {
+    bool has_src = stat_entry_nofollow(src_dfd, src_parent, src_leaf, st);
+    if (!has_src) {
+        std::string matched;
+        if (find_entry_ci_fd(src_dfd, src_parent, src_leaf, matched)) {
+            src_leaf = matched;
+            has_src = stat_entry_nofollow(src_dfd, src_parent, src_leaf, st);
+        }
+    }
+    struct stat dst_st{};
+    bool has_dst = stat_entry_nofollow(dst_dfd, dst_parent, dst_leaf, dst_st);
+    if (!has_dst) {
+        std::string matched;
+        if (find_entry_ci_fd(dst_dfd, dst_parent, dst_leaf, matched)) {
+            dst_leaf = matched;
+            has_dst = stat_entry_nofollow(dst_dfd, dst_parent, dst_leaf, dst_st);
+        }
+    }
+
+    if (!has_src || S_ISLNK(st.st_mode)) {
         ::close(src_dfd);
         ::close(dst_dfd);
         return false;
     }
-    struct stat dst_st{};
-    if (stat_entry_nofollow(dst_dfd, dst_parent, dst_leaf, dst_st) && S_ISLNK(dst_st.st_mode)) {
+    if (has_dst && S_ISLNK(dst_st.st_mode)) {
         ::close(src_dfd);
         ::close(dst_dfd);
         return false;
@@ -494,8 +526,11 @@ std::string Win::translate_path(const std::string& win_path) const {
     if (dir_fd < 0) return {};
 
     std::string leaf = rp.comps.back();
-    std::string matched;
-    if (find_entry_ci_fd(dir_fd, parent_path, leaf, matched)) leaf = matched;
+    struct stat st{};
+    if (!stat_entry_nofollow(dir_fd, parent_path, leaf, st)) {
+        std::string matched;
+        if (find_entry_ci_fd(dir_fd, parent_path, leaf, matched)) leaf = matched;
+    }
     ::close(dir_fd);
     return join_host_path(parent_path, leaf);
 }
@@ -782,10 +817,15 @@ uint32_t Win::load_pe_module_fd(int fd, const std::string& host_path, const std:
                     int dfd = -1;
                     std::string dep_host;
                     if (_exe_dir_fd >= 0) {
-                        std::string matched;
-                        if (find_entry_ci_fd(_exe_dir_fd, _exe_dir, dll_name, matched)) {
-                            dfd = ::openat(_exe_dir_fd, matched.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-                            if (dfd >= 0) dep_host = join_host_path(_exe_dir, matched);
+                        dfd = ::openat(_exe_dir_fd, dll_name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                        if (dfd >= 0) {
+                            dep_host = join_host_path(_exe_dir, dll_name);
+                        } else {
+                            std::string matched;
+                            if (find_entry_ci_fd(_exe_dir_fd, _exe_dir, dll_name, matched)) {
+                                dfd = ::openat(_exe_dir_fd, matched.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                                if (dfd >= 0) dep_host = join_host_path(_exe_dir, matched);
+                            }
                         }
                     }
                     if (dfd < 0) {

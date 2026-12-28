@@ -1124,7 +1124,8 @@ int32_t pm_s4_resume_step(Task* t, const char* dev_path, size_t dev_len, size_t 
                 g_s4.reset();
                 return abi::kErrInval;
             }
-            if (g_s4.hdr.page_count == 0u || g_s4.hdr.page_count > kS4MaxPages) {
+            if (g_s4.hdr.page_count == 0u || g_s4.hdr.page_count > kS4MaxPages ||
+                g_s4.hdr.payload_bytes > static_cast<uint64_t>(kS4MaxPages) * psz) {
                 g_s4.reset();
                 return abi::kErrInval;
             }
@@ -1157,6 +1158,7 @@ int32_t pm_s4_resume_step(Task* t, const char* dev_path, size_t dev_len, size_t 
             const int32_t st = s4_take_reply(t);
             if (st <= 0) { g_s4.reset(); return st < 0 ? st : abi::kErrIo; }
             const uint32_t got_pages = static_cast<uint32_t>(st) / psz;
+            if (got_pages == 0u) { g_s4.reset(); return abi::kErrIo; }
             for (uint32_t i = 0; i < got_pages && g_s4.page_cursor + i < g_s4.desc_page_count; ++i) {
                 memcpy(kern::PageHeap::ptr(g_s4.desc_pages[g_s4.page_cursor + i]),
                        kern::PageHeap::ptr(shm_page_pa(g_s4.io_shm, i)), psz);

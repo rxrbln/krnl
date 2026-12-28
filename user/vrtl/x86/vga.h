@@ -67,9 +67,10 @@ public:
     View view() const;
     uint32_t bank() const { return _bank; } // of 64 KiB
     struct Direct {
-        uint8_t* base = nullptr;      // &_cells[_bank * kPlane] + single plane byte offset
+        uint8_t* base = nullptr;      // &_cells[_bank * kPlane] (+ single plane byte offset when all_planes == 0)
         uint32_t limit[3]{};          // valid offset limits for 1/2/4-byte Mode X writes (0 = inactive)
         mutable uint32_t dirty = 0;   // set to 1 by JIT inline Mode X stores
+        uint32_t all_planes = 0;      // 1 when map == 0x0F (broadcast byte to all 4 planes)
     };
     const Direct* direct() const { return &_direct; }
     void note_dirty() const { ++_dirty_gen; }
@@ -167,7 +168,7 @@ private:
     mutable uint32_t _latched_start = 0;
     mutable uint8_t _latched_preset = 0, _latched_pan = 0;
     mutable bool _pel_pan_used = false;
-    mutable uint64_t _frame_base = 0;
+    mutable uint64_t _frame_base = 0, _last_pan_ns = 0;
     mutable uint64_t _last_hash = 0, _last_reg_hash = 0;
     mutable uint32_t _last_gen = 0, _last_reg_gen = 0, _last_width = 0, _last_height = 0;
     mutable uint8_t _anim_streak = 0;

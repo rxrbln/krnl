@@ -55,6 +55,7 @@ struct Region {
     }
 
     // Subtract `cut` from every rectangle in this region (splitting into up to 4 non-overlapping pieces).
+    // Preserves full coverage on capacity overflow by collapsing a split to its bounding box instead of dropping rects.
     void subtract(Rect cut) {
         if (cut.empty() || count == 0) return;
         Region next{};
@@ -65,14 +66,30 @@ struct Region {
                 (void)next.add(r);
                 continue;
             }
+            Rect pieces[4]{};
+            size_t np = 0;
             // Top strip
-            if (hit.y0 > r.y0) (void)next.add(Rect{r.x0, r.y0, r.x1, hit.y0});
+            if (hit.y0 > r.y0) pieces[np++] = Rect{r.x0, r.y0, r.x1, hit.y0};
             // Bottom strip
-            if (hit.y1 < r.y1) (void)next.add(Rect{r.x0, hit.y1, r.x1, r.y1});
+            if (hit.y1 < r.y1) pieces[np++] = Rect{r.x0, hit.y1, r.x1, r.y1};
             // Left strip (between hit.y0 and hit.y1)
-            if (hit.x0 > r.x0) (void)next.add(Rect{r.x0, hit.y0, hit.x0, hit.y1});
+            if (hit.x0 > r.x0) pieces[np++] = Rect{r.x0, hit.y0, hit.x0, hit.y1};
             // Right strip (between hit.y0 and hit.y1)
-            if (hit.x1 < r.x1) (void)next.add(Rect{hit.x1, hit.y0, r.x1, hit.y1});
+            if (hit.x1 < r.x1) pieces[np++] = Rect{hit.x1, hit.y0, r.x1, hit.y1};
+            if (np == 0) continue;
+            const size_t rem = count - 1u - i;
+            if (next.count + np + rem <= kCap) {
+                for (size_t k = 0; k < np; ++k) (void)next.add(pieces[k]);
+            } else {
+                Rect bbox = pieces[0];
+                for (size_t k = 1; k < np; ++k) {
+                    if (pieces[k].x0 < bbox.x0) bbox.x0 = pieces[k].x0;
+                    if (pieces[k].y0 < bbox.y0) bbox.y0 = pieces[k].y0;
+                    if (pieces[k].x1 > bbox.x1) bbox.x1 = pieces[k].x1;
+                    if (pieces[k].y1 > bbox.y1) bbox.y1 = pieces[k].y1;
+                }
+                (void)next.add(bbox);
+            }
         }
         *this = next;
     }

@@ -1701,12 +1701,15 @@ uint64_t next_volume_work(uint64_t now) {
                         g_batch_ios += static_cast<uint32_t>(bcount);
                         g_dma_multi += static_cast<uint32_t>(bcount);
                     }
-                    for (size_t k = 0; k < bcount; ++k) {
+                    for (size_t k = bcount; k-- > 0;) {
                         const abi::IpcMsg& m = msgs[idx + k];
-                        const int32_t rc = ok ? static_cast<int32_t>(blens[k]) : static_cast<int32_t>(abi::kErrIo);
                         if (auto* e = g_shm.entry(m.shm_id)) {
                             e->owner = ok ? saved_owners[k] : m.client_id;
                         }
+                    }
+                    for (size_t k = 0; k < bcount; ++k) {
+                        const abi::IpcMsg& m = msgs[idx + k];
+                        const int32_t rc = ok ? static_cast<int32_t>(blens[k]) : static_cast<int32_t>(abi::kErrIo);
                         reply_ids[nreplies] = m.req_id;
                         reply_stats[nreplies] = static_cast<uint32_t>(rc);
                         ++nreplies;
@@ -1714,7 +1717,7 @@ uint64_t next_volume_work(uint64_t now) {
                     idx += bcount;
                     continue;
                 }
-                for (size_t k = 0; k < bcount; ++k) {
+                for (size_t k = bcount; k-- > 0;) {
                     if (auto* e = g_shm.entry(msgs[idx + k].shm_id)) e->owner = saved_owners[k];
                 }
             }

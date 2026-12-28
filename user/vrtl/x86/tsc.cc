@@ -11,7 +11,11 @@ namespace vrtl {
 #if defined(__x86_64__) || defined(__i386__)
 uint64_t rdtsc() {
     uint32_t lo, hi;
+#if defined(__x86_64__)
+    asm volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi));
+#else
     asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
+#endif
     return static_cast<uint64_t>(hi) << 32 | lo;
 }
 
@@ -35,9 +39,32 @@ uint32_t measure_tsc_khz() {
         const uint32_t mhz = a & 0xFFFFu;
         if (mhz) return mhz * 1000u;
     }
-    const uint64_t t0 = now_ns(), c0 = rdtsc();
+#if defined(__i386__)
+    bool has_sse2 = false;
+    if (max_leaf >= 1u) {
+        cpuid(1, a, b, c, d);
+        has_sse2 = (d & (1u << 26)) != 0u;
+    }
+#endif
+    auto rdtsc_serial = [&]() -> uint64_t {
+#if defined(__x86_64__)
+        uint32_t lo, hi;
+        asm volatile("lfence\n\trdtsc\n\tlfence" : "=a"(lo), "=d"(hi));
+        return static_cast<uint64_t>(hi) << 32 | lo;
+#else
+        if (has_sse2) {
+            uint32_t lo, hi;
+            asm volatile("lfence\n\trdtsc\n\tlfence" : "=a"(lo), "=d"(hi));
+            return static_cast<uint64_t>(hi) << 32 | lo;
+        }
+        uint32_t sa = 0, sb = 0, sc = 0, sd = 0;
+        cpuid(0, sa, sb, sc, sd);
+        return rdtsc();
+#endif
+    };
+    const uint64_t t0 = now_ns(), c0 = rdtsc_serial();
     poll(nullptr, 0, 5);
-    const uint64_t t1 = now_ns(), c1 = rdtsc();
+    const uint64_t t1 = now_ns(), c1 = rdtsc_serial();
     if (t1 <= t0 || c1 <= c0) return 1u;
     const uint64_t dt = t1 - t0, dc = c1 - c0;
     const uint64_t q = dc / dt;

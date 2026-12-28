@@ -129,6 +129,7 @@ namespace {
 
 constexpr uint32_t kMaxInlineCbuf = 65536; // bytes per inline constant binding
 constexpr uint32_t kMaxInstances = 1u << 24;
+constexpr uint32_t kMaxShaderWireBytes = 1u << 20; // cap transient wire buffer copy in kPipeShaderCreateBo
 
 struct ShaderObj {
     uint32_t id = 0;
@@ -1059,6 +1060,29 @@ bool gfx_storage_ok(fb::FbDev* dev, const shader::Module& m) {
     return true;
 }
 
+void unbind_shader(PipeClient& pc, uint32_t id, const shader::Module* old_ir, const shader::Stage* new_stage = nullptr) {
+    auto clear_slot = [&](uint32_t& slot_id, pipe::Shader*& hw, const shader::Module*& ir, shader::Stage stage) {
+        if (slot_id == id) {
+            if (!new_stage || *new_stage != stage) slot_id = 0;
+            hw = nullptr;
+            ir = nullptr;
+        } else if (old_ir && ir == old_ir) {
+            hw = nullptr;
+            ir = nullptr;
+        }
+    };
+    const bool was_tes = (pc.tes_id == id) || (old_ir && pc.st.tes_ir == old_ir);
+    clear_slot(pc.vs_id, pc.st.vs, pc.st.vs_ir, shader::Stage::kVertex);
+    clear_slot(pc.fs_id, pc.st.fs, pc.st.fs_ir, shader::Stage::kFragment);
+    clear_slot(pc.gs_id, pc.st.gs, pc.st.gs_ir, shader::Stage::kGeometry);
+    clear_slot(pc.tcs_id, pc.st.tcs, pc.st.tcs_ir, shader::Stage::kTessCtrl);
+    clear_slot(pc.tes_id, pc.st.tes, pc.st.tes_ir, shader::Stage::kTessEval);
+    if (was_tes && !pc.tcs_id) pc.st.tcs = nullptr, pc.st.tcs_ir = nullptr;
+    clear_slot(pc.cs_id, pc.st.cs, pc.st.cs_ir, shader::Stage::kCompute);
+    pc.resolved_draw = false;
+    pc.st.dirty |= pipe::kDirtyShaders | pipe::kDirtyCompute;
+}
+
 int32_t shader_create(fb::FbDev* dev, PipeClient& pc, uint32_t id, const uint8_t* wire, uint32_t nbytes) {
     if (!id) return abi::kErrInval;
     ShaderObj obj;
@@ -1092,10 +1116,13 @@ int32_t shader_create(fb::FbDev* dev, PipeClient& pc, uint32_t id, const uint8_t
     }
     if (const int32_t r = shader_compile(dev, obj)) return r;
     if (ShaderObj* old = find_shader(pc, id)) {
+        const shader::Module* const old_ir = old->ir;
+        const shader::Stage new_stage = obj.ir->stage;
         const uint64_t token = release_token(dev);
         pass_retire(dev, pc, id, token);
         shader_retire(dev, *old, token);
         *old = obj;
+        unbind_shader(pc, id, old_ir, &new_stage);
         return 0;
     }
     constexpr size_t kMaxClientShaders = 4096u;
@@ -1106,17 +1133,13 @@ int32_t shader_create(fb::FbDev* dev, PipeClient& pc, uint32_t id, const uint8_t
 int32_t shader_destroy(fb::FbDev* dev, PipeClient& pc, uint32_t id) {
     for (size_t i = 0; i < pc.shaders.size(); ++i) {
         if (pc.shaders[i].id != id) continue;
+        const shader::Module* const old_ir = pc.shaders[i].ir;
         const uint64_t token = release_token(dev);
         pass_retire(dev, pc, id, token);
         shader_retire(dev, pc.shaders[i], token);
         pc.shaders[i] = pc.shaders.back();
         pc.shaders.pop();
-        if (pc.vs_id == id) pc.vs_id = 0;
-        if (pc.fs_id == id) pc.fs_id = 0;
-        if (pc.cs_id == id) pc.cs_id = 0;
-        if (pc.gs_id == id) pc.gs_id = 0;
-        if (pc.tcs_id == id) pc.tcs_id = 0;
-        if (pc.tes_id == id) pc.tes_id = 0;
+        unbind_shader(pc, id, old_ir);
         return 0;
     }
     return abi::kErrNoEnt;
@@ -3176,7 +3199,9 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cm
     case GpuCmdOp::kPipeShaderCreateBo: {
         BoView v;
         const uint32_t off = arg(3), n = arg(4);
-        if (!need(5) || !bo_view(dev, arg(2), file, v) || !v.cpu || off > v.size || n > v.size - off) return abi::kErrInval;
+        if (!need(5) || n == 0 || n > kMaxShaderWireBytes || !bo_view(dev, arg(2), file, v) || !v.cpu ||
+            off > v.size || n > v.size - off)
+            return abi::kErrInval;
         if (hw_mode(dev) && v.in_vram) gpu_wait_idle(dev); // written through the GPU
         if (dev->hw_lost) return abi::kErrReset;
         gpu::Vec<uint8_t> wire; // the client may have the BO mapped

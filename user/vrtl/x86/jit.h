@@ -39,7 +39,7 @@ struct JitBlock {
 struct JitShape {
     uint8_t mode = 0, stack = 0; // bytes of addresses in the code and stack segments
     uint8_t flat = 0;            // the segments with all of the address space
-    uint8_t direct = 0;          // bit 0: low RAM (<0xA0000) direct, bit 1: high RAM (>=1 MiB) direct
+    uint8_t direct = 0;          // bit 0: low RAM (<0xA0000) direct, bit 1: high RAM (>=1 MiB) direct, ..., bit 7: user CPL (3)
     bool operator==(const JitShape&) const = default;
 };
 
@@ -164,12 +164,22 @@ public:
     void (**alloc_link(uint64_t target_rip))(JitState*);
     IcSlot* alloc_ic() { return _ic_pool.alloc(IcSlot{}); }
     void clear_ics() { _ic_pool.reset_all(IcSlot{}); }
+    void clear_ics_code(void (*code)(JitState*)) {
+        if (!code || _ic_pool.empty()) return;
+        for (size_t c = 0; c < _ic_pool.chunks.size(); ++c) {
+            const size_t n = (c + 1u == _ic_pool.chunks.size()) ? _ic_pool.used_in_last : 512u;
+            auto& arr = *_ic_pool.chunks[c];
+            for (size_t i = 0; i < n; ++i)
+                if (arr[i].code == code) arr[i] = IcSlot{};
+        }
+    }
+    void clear_invalid_ics();
     void unlink_rip(uint64_t rip);
     void evict_dispatch(const Region& r) {
         JitState::Dispatch& d = _dispatch[dispatch_index(r.rip)];
         if (d.code == r.code) d = JitState::Dispatch{};
         unlink_rip(r.rip);
-        if (!_ic_pool.empty()) clear_ics();
+        if (r.code && !_ic_pool.empty()) clear_ics_code(r.code);
     }
     static uint64_t tier2_threshold(const Region& r) { return r.has_loop ? kTier2LoopInsns : kTier2Insns; }
     void account(Region& entry, const Region* last, uint32_t insns) {
@@ -345,6 +355,7 @@ private:
     std::vector<Region*> _non_global_regions{};           // regions touching each physical page
     StablePool<void (*)(JitState*)> _link_pool{};
     StablePool<IcSlot> _ic_pool{};
+    std::unordered_map<void (*)(JitState*), const Region*> _code_region{};
     std::unordered_map<uint64_t, std::vector<void (**)(JitState*)>> _links_by_rip{};
     CodeArena _cold_arena{}, _hot_arena{};
     std::unique_ptr<CompileCache> _compile_cache;

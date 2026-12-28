@@ -184,6 +184,44 @@ struct Compositor {
     Window       wins[kMaxWins]{};
     uint32_t     z_order[kMaxWins]{}; // indices into wins[], 0 = topmost
     size_t       z_count = 0;
+    wm::Rect     dirty[2]{};
+
+    void damage(wm::Rect r) {
+        if (r.empty()) return;
+        for (uint32_t i = 0; i < 2u; ++i) {
+            if (dirty[i].empty()) {
+                dirty[i] = r;
+            } else {
+                if (r.x0 < dirty[i].x0) dirty[i].x0 = r.x0;
+                if (r.y0 < dirty[i].y0) dirty[i].y0 = r.y0;
+                if (r.x1 > dirty[i].x1) dirty[i].x1 = r.x1;
+                if (r.y1 > dirty[i].y1) dirty[i].y1 = r.y1;
+            }
+        }
+    }
+
+    void damage_all() {
+        damage(wm::Rect{0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height)});
+    }
+
+    uint32_t alloc_session_fid() {
+        constexpr uint32_t kMaxSessionFid = 0x7FFFFFFFu;
+        for (size_t tries = 0; tries <= kMaxWins; ++tries) {
+            if (next_session_fid < kNodeSessionBase || next_session_fid > kMaxSessionFid)
+                next_session_fid = kNodeSessionBase;
+            const uint32_t fid = next_session_fid;
+            next_session_fid = (fid == kMaxSessionFid) ? kNodeSessionBase : (fid + 1u);
+            bool in_use = false;
+            for (size_t i = 0; i < kMaxWins; ++i) {
+                if (wins[i].used && wins[i].session_fid == fid) {
+                    in_use = true;
+                    break;
+                }
+            }
+            if (!in_use) return fid;
+        }
+        return kNodeSessionBase;
+    }
 
     void update_hw_cursor() {
         if (fb_ctl_fd < 0 || !ring) return;
@@ -240,6 +278,7 @@ struct Compositor {
                 scan_bo[0] = scan_bo[1] = 0u;
             }
         }
+        damage_all();
     }
 
     int find_win_idx(uint32_t win_id) const {
@@ -252,11 +291,13 @@ struct Compositor {
         if (focused_id == new_focus_id) return;
         const int old_idx = focused_id > 0 ? find_win_idx(static_cast<uint32_t>(focused_id)) : -1;
         if (old_idx >= 0) {
+            damage(wins[old_idx].frame_rect());
             wins[old_idx].push_event(abi::WmEvent{static_cast<uint16_t>(abi::WmEvType::kFocus), 0, wins[old_idx].id, 0, 0, 0, 0});
         }
         focused_id = new_focus_id;
         const int new_idx = focused_id > 0 ? find_win_idx(static_cast<uint32_t>(focused_id)) : -1;
         if (new_idx >= 0) {
+            damage(wins[new_idx].frame_rect());
             wins[new_idx].push_event(abi::WmEvent{static_cast<uint16_t>(abi::WmEvType::kFocus), 0, wins[new_idx].id, 1, 0, 0, 0});
         }
     }
@@ -273,10 +314,12 @@ struct Compositor {
             for (size_t i = pos; i > 0; --i) z_order[i] = z_order[i - 1u];
             z_order[0] = idx;
         }
+        damage(wins[idx].frame_rect());
         set_focus(static_cast<int32_t>(wins[idx].id));
     }
 
     void remove_from_z(uint32_t idx) {
+        damage(wins[idx].frame_rect());
         if (drag_win_id == wins[idx].id) drag_win_id = 0u;
         if (resize_win_id == wins[idx].id) resize_win_id = 0u;
         for (size_t i = 0; i < z_count; ++i) {
@@ -378,8 +421,8 @@ struct Compositor {
         if (idx < 0) return abi::kErrNoEnt;
         if (session_fid != 0u && wins[idx].session_fid != session_fid) return abi::kErrPerm;
         release_win_bos(wins[idx]);
-        wins[idx] = Window{};
         remove_from_z(static_cast<uint32_t>(idx));
+        wins[idx] = Window{};
         composite();
         return 0;
     }
@@ -389,8 +432,8 @@ struct Compositor {
         for (size_t i = 0; i < kMaxWins; ++i) {
             if (wins[i].used && wins[i].session_fid == session_fid) {
                 release_win_bos(wins[i]);
-                wins[i] = Window{};
                 remove_from_z(static_cast<uint32_t>(i));
+                wins[i] = Window{};
                 changed = true;
             }
         }
@@ -514,8 +557,10 @@ struct Compositor {
         Window& w = wins[idx];
         clamp_size(new_w, new_h, (w.flags & abi::kWmFlagBorderless) != 0u);
         if (w.w == new_w && w.h == new_h) return;
+        damage(w.frame_rect());
         w.w = new_w;
         w.h = new_h;
+        damage(w.frame_rect());
         w.push_event(abi::WmEvent{static_cast<uint16_t>(abi::WmEvType::kResize), 0, w.id,
                                   static_cast<int32_t>(w.w), static_cast<int32_t>(w.h), 0, 0});
     }
@@ -524,6 +569,7 @@ struct Compositor {
         Window& w = wins[idx];
         const bool is_fs = (w.flags & abi::kWmFlagFullscreen) != 0u;
         if (enable == is_fs) return;
+        damage(w.frame_rect());
         if (enable) {
             if ((w.flags & abi::kWmFlagMaximized) == 0u) {
                 w.saved_x = w.x;
@@ -544,6 +590,7 @@ struct Compositor {
             w.y = w.saved_y;
             resize_window_idx(idx, w.saved_w, w.saved_h);
         }
+        damage(w.frame_rect());
     }
 
     void toggle_fullscreen(uint32_t idx) {
@@ -556,6 +603,7 @@ struct Compositor {
             set_fullscreen(idx, false);
             return;
         }
+        damage(w.frame_rect());
         if (w.flags & abi::kWmFlagMaximized) {
             w.flags &= ~abi::kWmFlagMaximized;
             w.x = w.saved_x;
@@ -574,6 +622,7 @@ struct Compositor {
             const uint32_t mh = bl ? height : (height > kTitleH + kBorder ? height - kTitleH - kBorder : height);
             resize_window_idx(idx, mw, mh);
         }
+        damage(w.frame_rect());
     }
 
     void composite() {
@@ -597,6 +646,7 @@ struct Compositor {
                 src_bo != 0u && bw == width && bh >= height &&
                 b_vram && pitch_ok) {
                 if (drm->page_flip(src_bo) == 0) {
+                    damage_all();
                     direct_active = true;
                     direct_scan_bo = src_bo;
                     ++direct_flips;
@@ -608,16 +658,20 @@ struct Compositor {
         direct_active = false;
         direct_scan_bo = 0u;
 
-        const uint32_t dst_bo = double_buf ? scan_bo[back_idx] : abi::kDrmHandleScanout;
+        const uint32_t buf_idx = double_buf ? back_idx : 0u;
+        const uint32_t dst_bo = double_buf ? scan_bo[buf_idx] : abi::kDrmHandleScanout;
         const wm::Rect screen{0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height)};
+        const wm::Rect clip = wm::intersect(dirty[buf_idx], screen);
+        if (clip.empty()) return;
+        dirty[buf_idx] = wm::Rect{};
 
-        // 1. Compute exact visible regions front-to-back (occlusion culling for opaque windows).
+        // 1. Compute exact visible regions front-to-back clipped to this buffer's damage rect.
         wm::Region<64> bg_vis{};
-        bg_vis.set(screen);
+        bg_vis.set(clip);
         wm::Region<64> win_vis[kMaxWins]{};
         for (size_t zi = 0; zi < z_count; ++zi) {
             const Window& w = wins[z_order[zi]];
-            const wm::Rect fr = wm::intersect(w.frame_rect(), screen);
+            const wm::Rect fr = wm::intersect(w.frame_rect(), clip);
             win_vis[zi].set(fr);
             for (size_t above = 0; above < zi; ++above) {
                 const Window& aw = wins[z_order[above]];
@@ -723,6 +777,7 @@ struct Compositor {
 
         bool need_composite = false;
         bool cursor_moved = false;
+        const int32_t old_cur_x = cur_x, old_cur_y = cur_y;
 
         if (mouse_fd >= 0 && io_page) {
             abi::InputEvent evs[16]{};
@@ -768,8 +823,10 @@ struct Compositor {
                             } else if (!tb.empty() && cur_x >= tb.x0 && cur_x < tb.x1 && cur_y >= tb.y0 && cur_y < tb.y1) {
                                 if (w.flags & abi::kWmFlagMaximized) {
                                     toggle_maximize(static_cast<uint32_t>(hit));
+                                    damage(w.frame_rect());
                                     w.x = cur_x - static_cast<int32_t>(w.w / 2u);
                                     w.y = static_cast<int32_t>(kTitleH);
+                                    damage(w.frame_rect());
                                 }
                                 drag_win_id = w.id;
                                 drag_off_x = cur_x - w.x;
@@ -810,7 +867,13 @@ struct Compositor {
             if (cur_x >= static_cast<int32_t>(width)) cur_x = static_cast<int32_t>(width) - 1;
             if (cur_y >= static_cast<int32_t>(height)) cur_y = static_cast<int32_t>(height) - 1;
             if (hw_cursor) update_hw_cursor();
-            else need_composite = true;
+            else {
+                if (cur_x != old_cur_x || cur_y != old_cur_y) {
+                    damage(wm::Rect::xywh(old_cur_x, old_cur_y, 10, 12));
+                    damage(wm::Rect::xywh(cur_x, cur_y, 10, 12));
+                }
+                need_composite = true;
+            }
 
             if (resize_win_id != 0u) {
                 const int idx = find_win_idx(resize_win_id);
@@ -833,8 +896,10 @@ struct Compositor {
                     int32_t ny = cur_y - drag_off_y;
                     if (ny < static_cast<int32_t>(kTitleH)) ny = static_cast<int32_t>(kTitleH);
                     if (ny > static_cast<int32_t>(height) - 16) ny = static_cast<int32_t>(height) - 16;
+                    damage(wins[idx].frame_rect());
                     wins[idx].x = nx;
                     wins[idx].y = ny;
+                    damage(wins[idx].frame_rect());
                     need_composite = true;
                 } else {
                     drag_win_id = 0u;
@@ -916,19 +981,12 @@ struct Compositor {
             return destroy_window(req.win_id, session_fid);
         }
         if (op == abi::WmOp::kAttachBuffer) {
-            if (pass_fd < 0 || req.slot > 1u || !drm_ready || !drm) {
-                if (pass_fd >= 0) (void)usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pass_fd), 0, 0, 0, 109));
-                return abi::kErrInval;
-            }
+            if (pass_fd < 0 || req.slot > 1u || !drm_ready || !drm) return abi::kErrInval;
             const int idx = find_win_idx(req.win_id);
-            if (idx < 0 || wins[idx].session_fid != session_fid) {
-                (void)usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pass_fd), 0, 0, 0, 109));
-                return idx < 0 ? abi::kErrNoEnt : abi::kErrPerm;
-            }
+            if (idx < 0 || wins[idx].session_fid != session_fid) return idx < 0 ? abi::kErrNoEnt : abi::kErrPerm;
             abi::DrmResp dr{};
             dr.status = -91;
             const uint32_t h = drm->import_bo(pass_fd, &dr);
-            (void)usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pass_fd), 0, 0, 0, 109));
             if (h == 0u) return dr.status ? dr.status : -92;
             Window& w = wins[idx];
             if (w.bo[req.slot] && w.bo[req.slot] != h) {
@@ -950,14 +1008,25 @@ struct Compositor {
             if (w.bo[req.slot] == 0u) return abi::kErrInval;
             w.active_slot = req.slot;
             w.has_buf = true;
+            damage(w.content_rect());
             composite();
             return 0;
         }
         if (op == abi::WmOp::kMoveWindow) {
             const int idx = find_win_idx(req.win_id);
             if (idx < 0 || wins[idx].session_fid != session_fid) return idx < 0 ? abi::kErrNoEnt : abi::kErrPerm;
-            wins[idx].x = req.x;
-            wins[idx].y = req.y;
+            const int32_t max_x = static_cast<int32_t>(width);
+            const int32_t max_y = static_cast<int32_t>(height);
+            int32_t nx = req.x;
+            int32_t ny = req.y;
+            if (nx < -max_x) nx = -max_x;
+            else if (nx > max_x) nx = max_x;
+            if (ny < -max_y) ny = -max_y;
+            else if (ny > max_y) ny = max_y;
+            damage(wins[idx].frame_rect());
+            wins[idx].x = nx;
+            wins[idx].y = ny;
+            damage(wins[idx].frame_rect());
             composite();
             return 0;
         }
@@ -971,6 +1040,7 @@ struct Compositor {
         if (op == abi::WmOp::kResizeWindow) {
             const int idx = find_win_idx(req.win_id);
             if (idx < 0 || wins[idx].session_fid != session_fid) return idx < 0 ? abi::kErrNoEnt : abi::kErrPerm;
+            damage(wins[idx].frame_rect());
             wins[idx].flags &= ~abi::kWmFlagMaximized;
             resize_window_idx(static_cast<uint32_t>(idx), req.width, req.height);
             composite();
@@ -1051,9 +1121,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
         const int32_t ep = static_cast<int32_t>(msg.reserved & 0xFFFFu);
         const auto op = static_cast<abi::OpCode>(msg.op);
-        const int32_t pass_fd = ((msg.reserved & abi::kIpcFlagPassFd) != 0 && msg.file_offset != 0xFFFFFFFFull)
-                                    ? static_cast<int32_t>(msg.file_offset)
-                                    : -1;
+        struct PassFdGuard {
+            abi::IoRing& ring;
+            int32_t fd;
+            void close() {
+                if (fd >= 0) {
+                    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 109));
+                    fd = -1;
+                }
+            }
+            ~PassFdGuard() { close(); }
+        } pass_fd{ring, ((msg.reserved & abi::kIpcFlagPassFd) != 0 && msg.file_offset != 0xFFFFFFFFull)
+                            ? static_cast<int32_t>(msg.file_offset)
+                            : -1};
         int32_t reply_code = abi::kErrNotImpl;
 
         if (ep == ep_wm) {
@@ -1069,7 +1149,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_code = (op == abi::OpCode::kStat) ? static_cast<int32_t>(4u << 28) : static_cast<int32_t>(kNodeStatus);
                 } else if (eq_str(p, n, "session")) {
                     reply_code = (op == abi::OpCode::kStat) ? static_cast<int32_t>(4u << 28)
-                                                            : static_cast<int32_t>(wm.next_session_fid++);
+                                                            : static_cast<int32_t>(wm.alloc_session_fid());
                 } else {
                     reply_code = abi::kErrNoEnt;
                 }
@@ -1100,15 +1180,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     src = msg.data;
                 }
                 if (!src || msg.len < sizeof(abi::WmReq)) {
-                    if (pass_fd >= 0) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pass_fd), 0, 0, 0, 109));
                     reply_code = abi::kErrInval;
                 } else {
                     abi::WmReq req{};
                     __builtin_memcpy(&req, src, sizeof(req));
-                    reply_code = wm.handle_wm_req(msg.fid, msg.client_id, req, pass_fd);
+                    reply_code = wm.handle_wm_req(msg.fid, msg.client_id, req, pass_fd.fd);
                 }
-            } else if (pass_fd >= 0) {
-                (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pass_fd), 0, 0, 0, 109));
             }
         } else if (ep == ep_legacy) {
             if (op == abi::OpCode::kRead) {
@@ -1164,6 +1241,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const uint32_t rh = parse_dec(src, n, &pos);
                     const int idx = wm.find_win_idx(id);
                     if (idx >= 0) {
+                        wm.damage(wm.wins[idx].frame_rect());
                         wm.wins[idx].flags &= ~abi::kWmFlagMaximized;
                         wm.resize_window_idx(static_cast<uint32_t>(idx), rw, rh);
                         wm.composite();
@@ -1177,6 +1255,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         }
 
+        pass_fd.close();
         (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0,
                                                  static_cast<uint32_t>(reply_code), 104));
     }
