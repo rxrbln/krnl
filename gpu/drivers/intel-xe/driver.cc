@@ -225,6 +225,7 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         }
     }
     if (!ggtt_init(d, d.igpu ? d.ggtt_size / kPage * 8 : kRegBytes - kGsmOffset) || !pool_init(d)) return nullptr;
+    if (d.vf && !guc_ctb_init(d)) return nullptr; // VF submission: CTB channel to the PF's GuC (guc.cc)
 
     FbDev& b = d.base;
     b.name = "intel-xe";
@@ -246,11 +247,8 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     set_info(d, "", b.height);
     if (d.gop_fb || d.fw_pipe >= 0) set_info(d, " gop-fb");
     if (!display_connected(d)) set_info(d, " no monitor");
-    if (d.vf) {
-        // VF engines are scheduled through the PF's GuC (Linux xe VFs require GuC submission); krnl drives the rings
-        // directly, so engine bring-up is skipped on VFs (docs/intel-xe.md)
-        set_info(d, " vf");
-    } else if (!gt_init(d)) {
+    if (d.vf) set_info(d, " vf");
+    if (!gt_init(d)) {
         set_info(d, " gt failed: ");
         set_info(d, d.status);
     } else {

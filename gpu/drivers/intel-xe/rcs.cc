@@ -193,7 +193,7 @@ void emit_barrier(Engine& e) {
 // First request: context workarounds, L3 allocation and the 3D pipeline; the context image saves them.
 bool first_request(Device& d) {
     Engine& e = *d.rcs;
-    engine_workarounds(d);
+    if (!d.vf) engine_workarounds(d);
     if (d.r3d) d.r3d->d16 = -1;
     usr::Vec<Wa> wa;
     if (!ctx_workarounds(d, wa)) return d.fail("rcs: out of memory");
@@ -281,8 +281,10 @@ bool clock_read(Device& d, uint64_t& ticks) {
 }
 
 bool rcs_init(Device& d) {
-    if (!d.mtl && !mcr_init(d)) return false; // 12.70 on: every MCR access is steered explicitly
-    gt_workarounds(d);
+    if (!d.vf) { // VFs can't access the shared GT MMIO registers; the PF's xe/GuC set them up
+        if (!d.mtl && !mcr_init(d)) return false; // 12.70 on: every MCR access is steered explicitly
+        gt_workarounds(d);
+    }
     auto* e = gpu::make<Engine>();
     if (!e) return d.fail("rcs: out of memory");
     e->name = "rcs0", e->kind = EngineKind::kRender, e->base = T::RENDER_RING_BASE, e->tlb_inv = T::GEN12_GFX_TLB_INV_CR;

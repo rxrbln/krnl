@@ -248,7 +248,10 @@ bool ggtt_map(Device& d, Mem& m, uint64_t align) {
 // GUC_TLB_INV_CR of both GTs (guc_ggtt_invalidate(), intel_ggtt.c:241-259).
 void ggtt_flush(Device& d) {
     (void)d.mmio.rd(kGsmOffset);
-    if (d.vf) return; // Linux VFs invalidate through the GuC relay (xe_guc_tlb_inval.c); the descriptor is PF-only
+    if (d.vf) { // the GuC owns the VF's GGTT TLB: invalidate through it once the CTB channel is up
+        if (d.guc_ready) (void)guc_tlb_invalidate(d, reg::kGucTlbInvalGuc);
+        return;
+    }
     if (d.igpu) d.wr(reg::kGfxFlshCnt, 1);
     if (d.mtl) {
         constexpr uint32_t kGucTlbInvCr = 0xcee8;

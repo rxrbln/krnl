@@ -120,6 +120,10 @@ bool set_pte(Device& d, uint64_t va, uint64_t pte, bool big) {
 }
 
 void tlb_invalidate_all(Device& d) {
+    if (d.vf) { // engine TLBs within this VF are invalidated through the GuC (xe_guc_tlb_inval.c)
+        if (d.guc_ready) (void)guc_tlb_invalidate(d, reg::kGucTlbInvalFull);
+        return;
+    }
     if (d.bcs && d.bcs->ok) engine_tlb_invalidate(*d.bcs);
     if (d.rcs && d.rcs->ok) engine_tlb_invalidate(*d.rcs);
 }
@@ -219,6 +223,13 @@ bool ring_enter(Engine& e, uint32_t half) {
 // execlists_submit_ports(): port 1 empty, port 0 our context, then load (L/gt/intel_execlists_submission.c:905-939).
 bool submit(Engine& e) {
     Device& d = *e.d;
+    if (d.vf) {
+        // GuC submission: publish the ring tail in the LRC context image and ask the GuC to schedule the context
+        put(lrc_regs(e) + kCtxRingTail + 1, e.tail);
+        wmb();
+        if (d.bmg) d.wr(reg::kVfCap, 0); // flush WC writes before the GuC reads the context image
+        return guc_submit(d, e);
+    }
     while (!d.wait_for([&] {
         csb_process(e);
         return !e.pending || d.sys.stopping();
@@ -470,6 +481,10 @@ void seed_ring(Engine& e) {
 // count as complete.
 bool engine_reset(Engine& e) {
     Device& d = *e.d;
+    if (d.vf) { // no engine reset on a VF: GDRST resets the whole GT, the PF and every other VF
+        d.log(e.name, ~0ull, ": request timed out on VF, not resetting");
+        return e.ok = false;
+    }
     if (e.resetting) return e.ok = false;
     e.resetting = true;
     e.watch.restart();
@@ -508,6 +523,7 @@ bool rest_hook(FbDev* self) {
 
 void stop_hook(FbDev* self) {
     Device& d = dev(self);
+    if (d.vf) return; // GuC schedules the VF's contexts; GDRST would reset the whole GT
     if (self->hw_cursor_move) (void)self->hw_cursor_move(self, 0, 0, false);
     if (self->hw_set_scanout) (void)self->hw_set_scanout(self, 0, true);
     Engine* const engines[] = {d.rcs, d.bcs};
@@ -608,6 +624,7 @@ volatile uint8_t* pool_cpu(const Device& d, uint64_t off) {
 }
 
 bool seqno_passed(Engine& e, uint32_t s) {
+    if (e.d->vf) guc_poll(*e.d); // drain GuC G2H events while waiting for the request
     if (static_cast<int32_t>(e.done - s) >= 0) return true;
     e.done = ld(hws(e) + kHwsSeqno);
     return static_cast<int32_t>(e.done - s) >= 0;
@@ -808,6 +825,7 @@ void gt_set_max_clock(Device& d) {
 
 // An earlier instance of the driver may have left engines running on memory that others use next.
 bool engines_stop(Device& d) {
+    if (d.vf) return false; // GDRST resets the whole GT: the PF and every VF
     const FwGuard fw(d, kFwGt | kFwRender);
     if (!fw.ok()) return false;
     if (d.bmg) { // xe do_gt_reset(): GRDOM_FULL clears GuC/boot-firmware engine state too
@@ -826,7 +844,9 @@ bool engines_stop(Device& d) {
 bool gt_init(Device& d) {
     if (!fw_get(d, kFwGt | kFwRender)) return d.fail("gt: forcewake failed"); // held while the engines are in use
     bool pat_mocs_ok = true;
-    if (d.bmg) {
+    if (d.vf) {
+        pat_mocs_ok = false; // the PF's xe/GuC owns the shared PAT/MOCS tables, a VF must not write them
+    } else if (d.bmg) {
         // Xe2 PAT entries 0..31 (xe_pat.c xe2_pat_table; MCR registers, entries 16..19 reserved).
         static constexpr uint32_t kPatXe2[] = {
             0x00C, 0x00E, 0x00F, 0x03C, 0x032, 0x03E, 0x41C, 0x033, 0x030, 0x20C, 0x230, 0x61C, 0x23C, 0x000, 0x200, 0x614,
@@ -851,12 +871,12 @@ bool gt_init(Device& d) {
         static constexpr uint32_t kPat[] = {3, 1, 2, 0, 3, 3, 3, 3}; // WB, WC, WT, UC (L/gt/intel_gtt.c:540-551)
         for (uint32_t i = 0; i < 8; ++i) d.wr(kPatIndex + 4 * i, kPat[i]);
     }
-    if (!l3_mocs(d)) pat_mocs_ok = false;
+    if (!d.vf && !l3_mocs(d)) pat_mocs_ok = false;
     if (d.gmd() && pat_mocs_ok) d.log("gt: PAT/MOCS readback ok");
     if (!(d.ppgtt = gpu::make<Ppgtt>()) || !(d.ppgtt->root = table_page(d))) return d.fail("gt: PPGTT allocation failed");
     for (const Mem& m : d.maps)
         if (!ppgtt_map(d, m)) return d.fail("gt: PPGTT mapping failed");
-    gt_set_max_clock(d);
+    if (!d.vf) gt_set_max_clock(d);
     d.base.hw_status = gt_status, d.base.hw_stop = stop_hook, d.base.hw_rest = rest_hook;
     d.on_map = on_map;
     d.on_unmap = on_unmap;
@@ -872,9 +892,14 @@ bool engine_start(Device& d, Engine& e) {
     fill_page(d, e.hwsp, 0);
     if (!ggtt_map(d, e.hwsp) || !ggtt_map(d, e.ring) || !ggtt_map(d, e.lrc)) return d.fail("engine: GGTT mapping failed");
     lrc_init(e);
-    engine_hw_init(e);
-    seed_ring(e);
-    engine_tlb_invalidate(e);
+    if (d.vf) { // no engine MMIO: register the LRC context with the GuC instead (guc.cc)
+        seed_ring(e);
+        if (!guc_context_init(d, e)) return false;
+    } else {
+        engine_hw_init(e);
+        seed_ring(e);
+        engine_tlb_invalidate(e);
+    }
     e.ok = true;
     return true;
 }
