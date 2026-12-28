@@ -743,8 +743,12 @@ void scan_and_bind(abi::IoRing& ring, Registry& reg, Report& report, const Repor
         const uint8_t sub = static_cast<uint8_t>(sub16);
         const bool off = (sen[0] == '0' && sen[1] == '\0');
         ModInfo* m = reg.match_pci(vend, dev, cls, sub, false);
-        // Binding enables BAR decoding. Only wake an explicitly matched I2C controller.
-        if (off && (!m || !m->auto_bind || !usr::str_eq(m->role, "i2c") || reg.pci_score(*m, vend, dev, cls, sub) != 4)) m = nullptr;
+        // Only wake explicitly matched I2C controllers. Host bridge temperature
+        // providers use PCI configuration space and need no decoded BAR.
+        if (off && m) {
+            const bool monitor = cls == abi::kPciClassBridge && sub == 0 && usr::str_eq(m->role, "hwmon");
+            if (!m->auto_bind || (!monitor && !usr::str_eq(m->role, "i2c")) || reg.pci_score(*m, vend, dev, cls, sub) != 4) m = nullptr;
+        }
 
         // A server may drive the device itself, though there is also a driver of its own for it.
         const bool taken = sdrv[0] && !usr::str_eq(sdrv, "none") && !(m && usr::str_eq(sdrv, m->name));
