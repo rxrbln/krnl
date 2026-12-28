@@ -111,7 +111,7 @@ template <class D> bool dp_sink_power_on(D& d, const AuxCh& ch) {
 // the platform side: levels(l) programs l.vswing/l.preemph, lanes_up(l) powers the PHY lanes, enable(l) starts
 // DP_TP_CTL with pattern 1 and the DDI buffer, pattern(n) selects source pattern 1-4, 0 for normal. Optional:
 // max_swing() and max_preemph(vs), the highest levels the source drives.
-template <class D, class Port> bool dp_link_train(D& d, const AuxCh& ch, DpLink& l, Port& port) {
+template <class D, class Port> bool dp_link_train(D& d, const AuxCh& ch, DpLink& l, Port& port, uint8_t rate_index = 0xff) {
     using namespace dp;
     const uint32_t lanes = l.lanes;
     for (uint32_t ln = 0; ln < 4; ++ln) l.vswing[ln] = l.preemph[ln] = 0;
@@ -121,7 +121,11 @@ template <class D, class Port> bool dp_link_train(D& d, const AuxCh& ch, DpLink&
 
     uint8_t cfg[2] = {static_cast<uint8_t>(l.rate / 27000), static_cast<uint8_t>(lanes | (l.enhanced ? 0x80 : 0))};
     const uint8_t spread[2] = {0, 1}; // DOWNSPREAD_CTRL 0, MAIN_LINK_CHANNEL_CODING_SET 8b/10b
-    if (!dpcd_write(d, ch, kLinkBwSet, cfg, 2) || !dpcd_write(d, ch, kDownspreadCtrl, spread, 2))
+    // eDP 1.4 indexed rates must leave LINK_BW_SET untouched.
+    const bool configured = rate_index == 0xff ? dpcd_write(d, ch, kLinkBwSet, cfg, 2) :
+        rate_index < 8 && dpcd_write(d, ch, kLinkBwSet + 1, cfg + 1, 1) &&
+        dpcd_write(d, ch, 0x115, &rate_index, 1);
+    if (!configured || !dpcd_write(d, ch, kDownspreadCtrl, spread, 2))
         return d.fail("dp: link configuration write failed");
     port.enable(l);
 

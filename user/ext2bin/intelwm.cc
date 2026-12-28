@@ -2,14 +2,23 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/acpi.h"
+#include "common/klog.h"
+#include "common/pm_hook.h"
+#include "../../gpu/drivers/intel-gen8/console_resume.h"
 #include "common/pci_client.h"
 #include "libc/fcntl.h"
 #include "libc/internal.h"
 #include "libc/stdio.h"
+#include "libc/stdlib.h"
 #include "libc/string.h"
 #include "libc/time.h"
 #include "libc/unistd.h"
 #include "../../gpu/drivers/intel-gen8/watermarks.h"
+
+namespace usr {
+void* malloc(size_t n) { return ::malloc(n); }
+void free(void* p) { ::free(p); }
+} // namespace usr
 
 namespace {
 using namespace fb::gen8;
@@ -21,6 +30,7 @@ uint64_t now_us() {
 }
 
 struct Console {
+    uint16_t device = 0;
     volatile uint32_t* mmio = nullptr;
     uint32_t rd(uint32_t r) const { return mmio[r / 4]; }
     void wr(uint32_t r, uint32_t v) { mmio[r / 4] = v; }
@@ -34,6 +44,16 @@ struct Console {
     }
     bool wait(uint32_t r, uint32_t mask, uint32_t v, uint32_t us) const {
         return wait_for([&] { return (rd(r) & mask) == v; }, us);
+    }
+
+    void rmw(uint32_t r, uint32_t clear, uint32_t set) { wr(r, (rd(r) & ~clear) | set); }
+    void delay_us(uint32_t us) { if (us) usleep(us); }
+    bool fail(const char* reason) {
+        usr::KlogLine(krnl_libc::ring()).s("intelwm: ").s(reason);
+        return false;
+    }
+    void log(const char* msg, uint32_t rate, const char* label, uint32_t lanes) {
+        usr::KlogLine(krnl_libc::ring()).s("intelwm: ").s(msg).u(rate).s(label).u(lanes);
     }
 
     bool open() {
@@ -57,13 +77,70 @@ struct Console {
         q.aux[0] = base;
         q.aux[1] = 0x139000;
         if (usr::ring_call(ring, q) < 0 || !addr) return false;
+        device = id >> 16;
         mmio = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(addr));
         return true;
     }
 };
+
+int monitor_panel() {
+    auto& ring = krnl_libc::ring();
+    Console d;
+    ConsoleResume saved;
+    if (!d.open() || !saved.save(d, d.device)) return 1;
+    usr::PmHook pm;
+    if (!pm.init(ring, "55-edp")) return 1;
+    bool armed = false, attempted = false;
+    auto available = [] {
+        const int fd = ::open("/dev/fb0/ctl", O_RDONLY);
+        if (fd < 0) return true;
+        close(fd);
+        return false;
+    };
+    abi::IpcMsg msg{};
+    const auto recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg),
+                                    sizeof(msg), 0, 1);
+    while (true) {
+        if (usr::ipc_recv(ring, recv) <= 0) continue;
+        pm.handle_checked(ring, msg, [&]() -> int32_t {
+            attempted = false;
+            armed = false;
+            const int fd = ::open("/dev/fb0/ctl", O_RDONLY);
+            if (fd >= 0) {
+                close(fd);
+                return 0;
+            }
+            if (msg.file_offset == abi::kPmActionSuspend) {
+                armed = saved.save(d, d.device);
+                if (!armed) d.fail("skipping unsupported panel state");
+            }
+            return 0;
+        }, [&]() -> int32_t {
+            if (!armed) return 0;
+            armed = false;
+            attempted = true;
+            const bool ok = saved.restore(d);
+            usr::KlogLine(ring).s(ok ? "intelwm: eDP resumed" : "intelwm: eDP resume failed");
+            // Defer the verdict until the link and clock can be read back.
+            return 0;
+        }, [&]() -> int32_t {
+            if (!attempted || !available()) return abi::kErrNotImpl;
+            ConsoleResume live{};
+            if (!live.save(d, d.device) || live.pll != saved.pll || live.surface != saved.surface ||
+                live.duty != saved.duty || live.period != saved.period ||
+                !(live.pp & reg::kPpBacklight) || !(d.rd(reg::kPpStatus) & reg::kPpStatusOn))
+                return abi::kErrIo;
+            return abi::kErrOk;
+        }, [&]() -> int32_t {
+            if (!available() || (d.rd(ConsoleResume::trans) & reg::kTransEnable)) return abi::kErrNotImpl;
+            return saved.restore(d) ? abi::kErrOk : abi::kErrIo;
+        });
+    }
+}
 } // namespace
 
 extern "C" int main(int argc, char** argv) {
+    if (argc == 2 && !strcmp(argv[1], "console-pm")) return monitor_panel();
     const bool test = argc == 2 && !strcmp(argv[1], "test");
     const bool apply = argc == 2 && !strcmp(argv[1], "apply");
     if (!test && !apply && argc != 1) return puts("usage: intelwm [test|apply]"), 2;

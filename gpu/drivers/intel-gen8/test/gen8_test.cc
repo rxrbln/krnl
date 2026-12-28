@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "model.h"
+#include "drivers/intel-gen8/console_resume.h"
 #include "drivers/intel-common/ddi.h"
 #include "drivers/intel-common/render.h"
 #include "drivers/intel-gen8/pll.h"
@@ -1124,6 +1125,49 @@ void edp_panel() {
     Model::at(reg::kPpDivisor) = 0x4af00u << 8 | 6;
 }
 
+// Firmware console on pipe A, scaled to an eDP panel on DDI A.
+void test_console_snapshot() {
+    namespace ddi = fb::intel::ddi;
+    SklFw f(Platform::kKbl, 0x5916, 0, reg::kDdiModeDpSst, make_edid_modes({k1080}, false), 675);
+    edp_panel();
+    using namespace reg;
+    Model::at(0x41000) = 1u << 31;
+    Model::at(kDdiFuncCtl) = 0;
+    Model::at(kDdiFuncCtlEdp) = 0x82210002;
+    Model::at(kPipeConf + kTransEdp) = kTransEnable | kTransState;
+    Model::at(kHtotal + kTransEdp) = 0x08c9077f;
+    Model::at(kVtotal + kTransEdp) = 0x046b0437;
+    Model::at(kPipeSrc) = 0x03ff02ff;
+    Model::at(kPsCtrl) = 0x90800000;
+    Model::at(kPsWinSize) = 0x07800438;
+    Model::at(kPlaneCtl) = kPlaneEnable | kFmtXrgb8888Gen9;
+    Model::at(kPlaneSize) = 0x02ff03ff;
+    Model::at(kPlaneStride) = 64;
+    Model::at(kPlaneBufCfg) = 445u << 16;
+    Model::at(kWmLinetime) = 120;
+    Model::at(kPwmCtl) = kPwmEnable;
+    Model::at(kPwmPeriodDuty) = 7500u << 16 | 2250;
+    Model::at(ddi::kDpllCtrl1) = 3;
+    Model::at(ddi::kDpllCtrl2) = 1;
+    Model::at(ddi::buf_ctl(0)) = 0x80000003;
+    Model::at(ddi::dp_tp_ctl(0)) = 0x80040300;
+    ConsoleResume saved;
+    CHECK(saved.save(f.d, 0x5916));
+    CHECK(saved.duty == 2250 && saved.pll == 3);
+    CHECK(!saved.save(f.d, 0x1912));
+    Model::at(ddi::kDpllCtrl1) = 9;
+    Model::at(kPwmPeriodDuty) = 24000;
+    Model::at(kPwmPeriodDuty + 4) = 7200;
+    CHECK(saved.save(f.d, 0x3ea0) && saved.pll == 9 && saved.duty == 7200);
+    Model::at(ddi::kDpllCtrl1) = 3;
+    Model::at(kPwmPeriodDuty) = 7500u << 16 | 2250;
+    Model::at(ddi::kDpllCtrl2) = 3;
+    CHECK(!saved.save(f.d, 0x5916));
+    Model::at(ddi::kDpllCtrl2) = 1;
+    Model::at(kPwmPeriodDuty) = 7500u << 16 | 7501;
+    CHECK(!saved.save(f.d, 0x5916));
+}
+
 void test_panel_pwm() {
     SklFw f(Platform::kKbl, 0x5916, 0, reg::kDdiModeDpSst, make_edid_modes({k1080}, false), 675);
     edp_panel();
@@ -1466,6 +1510,7 @@ int main() {
     test_firmware_wm(true);
     test_skl_latency();
     test_panel_pwm();
+    test_console_snapshot();
     test_skl_tmds(true);
     test_skl_tmds(false);
     test_skl_dp();

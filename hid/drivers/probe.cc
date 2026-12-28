@@ -58,6 +58,17 @@ HidDev* wrap_with_secondary(HidDev* primary, HidDev* secondary) {
     } else {
         comp.base.poll_ms = primary->poll_ms ? primary->poll_ms : secondary->poll_ms;
     }
+    comp.base.suspend = [](HidDev* self, abi::IoRing& ring) {
+        auto* c = reinterpret_cast<CompositeHidDev*>(self);
+        if (c->secondary->suspend) c->secondary->suspend(c->secondary, ring);
+        if (c->primary->suspend) c->primary->suspend(c->primary, ring);
+    };
+    comp.base.resume = [](HidDev* self, abi::IoRing& ring) {
+        auto* c = reinterpret_cast<CompositeHidDev*>(self);
+        if (c->primary->resume) c->primary->resume(c->primary, ring);
+        if (c->secondary->resume) c->secondary->resume(c->secondary, ring);
+        self->ps2_aux = c->primary->ps2_aux;
+    };
     comp.base.event           = primary->event;
     comp.base.arm             = primary->arm ? composite_arm : nullptr;
     comp.base.poll_hw         = composite_poll_hw;
