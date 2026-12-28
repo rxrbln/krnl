@@ -786,8 +786,11 @@ void rtl8111_hw_start(Rtl8111Dev& d, abi::IoRing& ring, const Chip& chip) {
     w32(d.mmio, kRegRcr, (r32(d.mmio, kRegRcr) & ~0x3Fu) | 0x0Eu | (d.promisc ? 1u : 0u));
     if (is_8125) {
         w32(d.mmio, kRegMisc, r32(d.mmio, kRegMisc) & ~kMiscRxdvGate);
+    }
+    // A previous OS can leave the RTL8168GU PHY powered down across a warm boot.
+    if (is_8125 || chip.xid == 0x509u) {
         uint16_t bmcr = 0;
-        if (rtl_gphy_ocp_read(d.mmio, 0xA400u, &bmcr) && ((bmcr & 0x0800u) != 0u || (bmcr & 0x1000u) == 0u)) {
+        if (rtl_gphy_ocp_read(d.mmio, 0xA400u, &bmcr) && bmcr != 0xFFFFu && ((bmcr & 0x0800u) != 0u || (bmcr & 0x1000u) == 0u)) {
             rtl_gphy_ocp_write(d.mmio, 0xA400u, static_cast<uint16_t>((bmcr & ~0x0800u) | 0x1200u));
         }
     }
