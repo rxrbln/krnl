@@ -118,6 +118,14 @@ extern const uint8_t g_mod_snd_srv_end[];
 #ifdef KRNL_SOF_CNL
 extern const uint8_t g_mod_sof_cnl_start[], g_mod_sof_cnl_end[];
 #endif
+#ifdef KRNL_RENOIR_SDMA_FW
+extern const uint8_t g_mod_renoir_sdma_start[], g_mod_renoir_sdma_end[];
+#endif
+#ifdef KRNL_RENOIR_GFX_FW
+#define DECLARE_RENOIR(id) extern const uint8_t g_mod_##id##_start[], g_mod_##id##_end[];
+KRNL_RENOIR_GFX_FW(DECLARE_RENOIR)
+#undef DECLARE_RENOIR
+#endif
 #if defined(__x86_64__)
 #include "intel_7260_bt_files.h"
 #define DECLARE_BT_FILE(id, name) extern const uint8_t g_mod_##id##_start[], g_mod_##id##_end[];
@@ -234,6 +242,14 @@ template <class Add> constexpr void each_boot_module(Add add) {
     add("snd-srv",   g_mod_snd_srv_start,   g_mod_snd_srv_end);
 #ifdef KRNL_SOF_CNL
     add("sof-cnl.ri", g_mod_sof_cnl_start, g_mod_sof_cnl_end);
+#endif
+#ifdef KRNL_RENOIR_SDMA_FW
+    add("renoir_sdma.bin", g_mod_renoir_sdma_start, g_mod_renoir_sdma_end);
+#endif
+#ifdef KRNL_RENOIR_GFX_FW
+#define ADD_RENOIR(id) add(#id ".bin", g_mod_##id##_start, g_mod_##id##_end);
+    KRNL_RENOIR_GFX_FW(ADD_RENOIR)
+#undef ADD_RENOIR
 #endif
 #if defined(__x86_64__)
 #define ADD_BT_FILE(id, name) add(#name, g_mod_##id##_start, g_mod_##id##_end);

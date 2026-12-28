@@ -3413,7 +3413,7 @@ XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drive
 	$(ABI_HDRS) user/common/ring_client.h user/common/stop.h user/common/shm_map.h
 
 RDNA_SRCS := driver rdna_vcn rdna_vcn_packets rdna_enc_packets rdna_av1 rdna_av1_cdf rdna_hevc rdna_jpeg \
-             rdna_device rdna_gart rdna_cg rdna_queue rdna_fw rdna_pipe rdna_pipe3d rdna_pipe3d_draw rdna_gfx_ring rdna_graphics_cg rdna_format rdna_draw rdna_raster rdna_discovery rdna_gfx11 rdna_smu rdna_dcn
+             rdna_device rdna_gart rdna_cg rdna_queue rdna_fw rdna_pipe rdna_pipe3d rdna_pipe3d_draw rdna_gfx_ring rdna_graphics_cg rdna_format rdna_draw rdna_raster rdna_discovery rdna_gfx11 rdna_smu rdna_dcn renoir_sdma renoir_cp
 RDNA_OBJS := $(patsubst %,$(USER_DIR)/fb_rdna_%.o,$(RDNA_SRCS))
 SGI_IMPACT_SRCS := driver impact_board impact_fifo impact_dma impact_display impact_2d impact_mode impact_vfc impact_ddc impact_ge impact_ge_fw impact_3d impact_tex
 SGI_IMPACT_OBJS := $(patsubst %,$(USER_DIR)/fb_sgi_impact_%.o,$(SGI_IMPACT_SRCS))
@@ -3642,6 +3642,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_r600_msaa.o \
 	$(RDNA_OBJS) \
 	$(USER_DIR)/fb_gcn.o \
+	$(USER_DIR)/fb_renoir_draw.o \
 	$(USER_DIR)/fb_gcn_display.o \
 	$(USER_DIR)/fb_gcn_2d.o \
 	$(USER_DIR)/fb_gcn_3d.o \
@@ -4181,6 +4182,10 @@ $(USER_DIR)/fb_gcn.o: gpu/drivers/amd-gcn/driver.cc $(GCN_HDRS) gpu/drivers/comm
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
+$(USER_DIR)/fb_renoir_draw.o: gpu/drivers/amd-gcn/renoir_draw.cc $(GCN_HDRS) $(RDNA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
 $(USER_DIR)/fb_gcn_%.o: gpu/drivers/amd-gcn/gcn_%.cc $(GCN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
@@ -4643,6 +4648,34 @@ $(USER_DIR)/boot/sof-cnl.ri: FORCE
 $(BUILD_DIR)/hal/hal.o $(BUILD_DIR)/hal/boot_mods.o: $(USER_DIR)/boot/sof-cnl.ri
 ifneq ($(strip $(SOF_CNL_FW)),)
 BOOT_TOOL_FLAGS += -DKRNL_SOF_CNL
+endif
+
+# Optional AMD-signed SDMA firmware for Renoir, including diskless boots.
+$(USER_DIR)/boot/renoir_sdma.bin: FORCE
+	@mkdir -p $(dir $@)
+	@if [ -n "$(RENOIR_SDMA_FW)" ]; then \
+		test -s "$(RENOIR_SDMA_FW)" || { echo "Missing RENOIR_SDMA_FW: $(RENOIR_SDMA_FW)" >&2; exit 1; }; \
+		cmp -s "$(RENOIR_SDMA_FW)" "$@" || cp "$(RENOIR_SDMA_FW)" "$@"; \
+	elif [ ! -e "$@" ] || [ -s "$@" ]; then : > "$@"; fi
+$(BUILD_DIR)/hal/hal.o $(BUILD_DIR)/hal/boot_mods.o: $(USER_DIR)/boot/renoir_sdma.bin
+ifneq ($(strip $(RENOIR_SDMA_FW)),)
+BOOT_TOOL_FLAGS += -DKRNL_RENOIR_SDMA_FW
+endif
+
+# Optional graphics firmware for diskless Renoir. Keep the set in sync with
+# renoir_graphics_firmware and drop stale blobs when the option is removed.
+RENOIR_GFX_NAMES := renoir_ce renoir_pfp renoir_me renoir_mec renoir_rlc
+RENOIR_GFX_FILES := $(RENOIR_GFX_NAMES:%=$(USER_DIR)/boot/%.bin)
+$(RENOIR_GFX_FILES): FORCE
+	@mkdir -p $(dir $@)
+	@if [ -n "$(RENOIR_GFX_FW_DIR)" ]; then \
+		src="$(RENOIR_GFX_FW_DIR)/$(@F)"; \
+		test -s "$$src" || { echo "Missing Renoir graphics firmware: $$src" >&2; exit 1; }; \
+		cmp -s "$$src" "$@" || cp "$$src" "$@"; \
+	elif [ ! -e "$@" ] || [ -s "$@" ]; then : > "$@"; fi
+$(BUILD_DIR)/hal/hal.o $(BUILD_DIR)/hal/boot_mods.o: $(RENOIR_GFX_FILES)
+ifneq ($(strip $(RENOIR_GFX_FW_DIR)),)
+BOOT_TOOL_FLAGS += '-DKRNL_RENOIR_GFX_FW(X)=$(foreach name,$(RENOIR_GFX_NAMES),X($(name)))'
 endif
 endif
 # Optional station firmware for Intel PRO/Wireless 2200BG and 2915ABG.

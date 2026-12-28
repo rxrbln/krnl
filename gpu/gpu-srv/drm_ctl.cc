@@ -359,6 +359,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     abi::Fmt2d fmt = abi::Fmt2d::kNative;
     uint32_t mip_rel[abi::kMaxTexLevels - 1]{};
     gpu::pipe::Texture tex;
+    auto depth_fmt = gpu::pipe::PipeFmt::kNone;
     uint64_t layout_align = 4096; // of textures and depth in the driver's layout
     resp.status = abi::kErrInval;
     // Uses hint the layout of textures and of the colour and depth buffers clients draw to and flip
@@ -371,6 +372,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         if (!bytes || bytes > kMaxBoBytes) return;
     } else if (req.flags & abi::kGemFlagTexture) {
         if (!texture_desc(dev, req, cctx.pipe, tex, bytes) || !(layout_align = gpusrv::layout_align(dev, tex))) return;
+        if (tex.driver_zs) depth_fmt = tex.fmt;
         w = tex.width, h = tex.height;
         bpp = gpu::pipe::fmt_info(tex.fmt).bytes * 8u;
         pitch = gpu::pipe::fmt_info(tex.fmt).compressed ? 0u : gpu::pipe::linear_pitch(tex, 0);
@@ -425,7 +427,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         }
         pitch = static_cast<uint32_t>(pitch64);
         if (is_depth_bo && !(req.flags & abi::kGemFlagMipmap)) {
-            const auto depth_fmt = is_z24s8 ? gpu::pipe::PipeFmt::kZ24UnormS8Uint : gpu::pipe::PipeFmt::kZ16Unorm;
+            depth_fmt = is_z24s8 ? gpu::pipe::PipeFmt::kZ24UnormS8Uint : gpu::pipe::PipeFmt::kZ16Unorm;
             // GL allocates the window depth buffer before negotiating fixed-function capabilities.
             const uint64_t zb = dev->draw_fixed && dev->pipe_zs_size ? dev->pipe_zs_size(dev, depth_fmt, w, h, pitch)
                 : gpusrv::zs_layout_bytes(dev, depth_fmt, w, h, pitch, cctx.pipe);
@@ -639,6 +641,10 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         allow_client_shm(cctx, bo.shm_id);
         bo.pixels = reinterpret_cast<volatile uint32_t*>(va);
     }
+    if (dev->init_metadata && bo.in_vram && !bo.sys && !bo.high && !bo.keyed && bo.alloc_sz) {
+        if (depth_fmt != gpu::pipe::PipeFmt::kNone || bo.color.tiling)
+            dev->init_metadata(dev, bo.vram_off, bo.size, bo.width, bo.height, depth_fmt, bo.color);
+    }
     bo.handle = g_next_gem_handle++;
     (void)g_gem_index.put(bo.handle, slot); // room reserved above
     g_gem_bos[slot] = bo;
@@ -802,7 +808,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     resp.caps = abi::kDrmCapDumbBuffer | abi::kDrmCapVramBo | abi::kDrmCapPageFlip | abi::kDrmCap2dAccel |
                 (dev->hw_set_scanout ? abi::kDrmCapHwScanout : 0u) |
                 (dev->scanout_dma && dev->pipe_raster_present ? abi::kDrmCapPrivateWindow : 0u) |
-                (mailbox_supported(dev) ? abi::kDrmCapMailbox : 0u) |
+                (mailbox_supported(dev) ? abi::kDrmCapMailbox | abi::kDrmCapCsPrevious : 0u) |
                 ((dev->hw_flip_fenced || dev->hw_queue_scanout || dev->color_queue) ? abi::kDrmCapBufferedFlip : 0u) |
                 (dev->hw_3d_accel ? abi::kDrmCap3dAccel : 0u) |
                 (dev->hw_stencil  ? abi::kDrmCapStencil : 0u) |
@@ -830,6 +836,10 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     if (op != abi::DrmOp::kCsSubmit && !query && !submit_video && op != abi::DrmOp::kH264Encode &&
         (op != abi::DrmOp::kVideoReceive || (req.flags & abi::kVideoXrgb)))
         finish_flip(dev);
+    // Requests on this file wait behind all continuations. Keep both
+    // results when a client queued presentation behind an unread flush.
+    if (op == abi::DrmOp::kCsSubmit && (req.flags & abi::kCsSubmitPrevious))
+        resp.vram_off = static_cast<uint32_t>(cctx.last_resp.op == req.op ? cctx.last_resp.status : abi::kErrInval);
     if (op == abi::DrmOp::kCsSubmit && cctx.flip_error) {
         resp.status = cctx.flip_error;
         cctx.flip_error = 0;

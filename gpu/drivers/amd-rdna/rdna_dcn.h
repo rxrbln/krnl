@@ -1,4 +1,4 @@
-// AMD DCN 3 display controller (scanout flips, EDID, modesetting and cursor).
+// AMD DCN 2.1 and 3 display controller (scanout flips, EDID, modesetting and cursor).
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 
@@ -10,7 +10,7 @@ namespace fb::rdna {
 struct Device;
 
 struct DcnCursor {
-    uint32_t hubp = 0, dpp = 0, lock = 0, ref_to_pixel = 0;
+    uint32_t hubp = 0, dpp = 0, lock = 0, settings = 0, ref_to_pixel = 0;
     uint32_t image = 0, hot_x = 0, hot_y = 0;
     int32_t x = 0, y = 0;
     bool loaded = false, visible = false, enabled = false;

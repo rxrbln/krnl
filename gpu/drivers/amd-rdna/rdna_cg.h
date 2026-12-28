@@ -7,7 +7,7 @@
 
 namespace fb::rdna {
 
-enum class Isa : uint8_t { kGfx101, kGfx103, kGfx11 };
+enum class Isa : uint8_t { kGfx101, kGfx103, kGfx11, kGfx9Display };
 
 // Physical wave32 allocation. PGM_RSRC1 encodes VGPRS in units of 8 on GFX10.x.
 constexpr uint32_t wave32_vgpr_alloc(Isa isa, uint32_t count) {

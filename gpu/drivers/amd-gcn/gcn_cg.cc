@@ -1,4 +1,4 @@
-// AMD Radeon GCN (GFX6 SI / GFX7 CIK / GFX8 VI) shader IR compiler for gpu::pipe
+// AMD Radeon GCN (GFX6 SI / GFX7 CIK / GFX8 VI / GFX9 wave64) shader IR compiler for gpu::pipe
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -328,6 +328,10 @@ using namespace fb::gcn::cg;
 bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                              GcnShaderProg& out_prog, GcnPipeShader& out_meta,
                              GcnCgOpts opts) {
+    // GFX9 combines LS/HS and ES/GS into merged programs. Only expose
+    // standalone VS and PS until the merged stage ABI is implemented.
+    if (gen == GcnGen::kGfx9 && ((ir.stage != S::Stage::kVertex && ir.stage != S::Stage::kFragment) ||
+                                 opts.ls || opts.es || opts.gs_copy_max)) return false;
     // doubles the hardware lacks (division and roots: v_rcp/v_sqrt_f64 are approximations, fract and sign; the
     // rounding ops before GFX7) become native ones first
     if (const uint32_t used = S::double_ops(ir); used & ~gcn_native_doubles(gen)) {

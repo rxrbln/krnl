@@ -1,4 +1,4 @@
-// AMD DCN 3 display controller (cursor, scanout flips, EDID via DP AUX / DDC GPIO, modesetting).
+// AMD DCN 2.1 and 3 display controller (cursor, scanout flips, EDID via DP AUX / DDC GPIO, modesetting).
 // Scanout offsets verified against live DCN 3.2.1 (Navi 33) and dcn_3_2_0_offset.h (segment 2).
 // SPDX-License-Identifier: GPL-2.0-only
 #include "drivers/amd-rdna/rdna_dcn.h"
@@ -251,10 +251,10 @@ bool probe_edid(Device& d) {
     return false;
 }
 
-// DCN 3.0.2, 3.1.5 and 3.2.1 (dcn_*_offset.h and dcn_*_sh_mask.h).
+// DCN 2.1, 3.0.2, 3.1.5 and 3.2.1 (dcn_*_offset.h and dcn_*_sh_mask.h).
 // CURSOR0 fetches the pixels at the HUBP. CNVC_CUR blends them at the
 // corresponding DPP. The cursor update lock belongs to the output (OPP).
-constexpr uint32_t kNavi23Dcn = 0x34c0, kNavi23Mpc = 0x9000;
+constexpr uint32_t kFixedDcn = 0x34c0, kNavi23Mpc = 0x9000;
 constexpr uint32_t kCursor = 0x678, kDppCursor = 0xcf1, kDppStride = 0x16b;
 constexpr uint32_t kImageBytes = 64 * 64 * 4;
 // Straight alpha ARGB8888, 64 pixel pitch (0), eight lines per chunk (3).
@@ -276,7 +276,7 @@ void update_cursor(Device& d, bool shape) {
         d.write(cur + 3, (64u << 16) | 64u);
         const bool navi33 = d.isa == Isa::kGfx11;
         // CURSOR_SETTINGS: no vertical delay, request deadline adjustment 3.
-        d.write(c.hubp + (navi33 ? 0x65b : 0x65c), 3u << 8);
+        d.write(c.settings, 3u << 8);
         // 16 KiB fits in the cursor buffer without the MALL on DCN 3.2.
         if (navi33) d.write(c.hubp + 0x5f6, d.read(c.hubp + 0x5f6) & ~4u);
     }
@@ -295,7 +295,7 @@ void update_cursor(Device& d, bool shape) {
     if (shape || on != c.enabled) {
         // DCN 3.1 requests during prefetch. Preserve the firmware request
         // mode on DCN 3.2. DCN 3.0 has no such field.
-        const uint32_t request = d.apu ? 4u : d.isa == Isa::kGfx11 ? d.read(cur) & 4u : 0u;
+        const uint32_t request = d.apu && d.isa == Isa::kGfx103 ? 4u : d.isa == Isa::kGfx11 ? d.read(cur) & 4u : 0u;
         d.write(cur, kFetch | request | on);
         d.write(c.dpp, kBlend | on);
         c.enabled = on;
@@ -458,8 +458,8 @@ uint32_t dcn_boot_plane(const Device& d) {
     const auto& b = d.base;
     const bool navi23 = !d.apu && d.isa == Isa::kGfx103;
     const bool navi33 = d.isa == Isa::kGfx11;
-    const uint32_t base = navi23 ? kNavi23Dcn : d.dcn.base;
-    const uint32_t fb = base + (navi23 ? 0x493 : 0x475);
+    const uint32_t base = navi23 ? kFixedDcn : d.dcn.base;
+    const uint32_t fb = base + (navi23 || d.isa == Isa::kGfx9Display ? 0x493 : 0x475);
     const uint64_t boot = reinterpret_cast<uintptr_t>(b.pixels) - d.vram;
     const uint64_t limit = uint64_t{(d.read(fb + 1) & 0xffffffu) + 1} << 24;
     if ((boot & 255u) || (uint64_t{d.read(fb) & 0xffffffu} << 24) != d.mc || d.mc + d.bytes > limit ||
@@ -488,10 +488,12 @@ uint32_t dcn_boot_plane(const Device& d) {
 void dcn_attach_cursor(Device& d) {
     const bool navi33 = d.isa == Isa::kGfx11;
     const bool navi23 = !navi33 && !d.apu;
-    const uint32_t mpc = navi23 ? kNavi23Mpc : d.ip.base(kHwDmu, 3);
+    const bool renoir = d.isa == Isa::kGfx9Display;
+    if (renoir) d.dcn.base = kFixedDcn;
+    const uint32_t mpc = renoir ? d.dcn.base + 0x1271 : navi23 ? kNavi23Mpc : d.ip.base(kHwDmu, 3);
     // Probe guarantees at least 0x20000 dwords in BAR5.
     if (d.base.hw_cursor || !mpc || mpc > 0x1f000 || d.base.width > kMaxModeW || d.base.height > kMaxModeH) return;
-    if (!navi23 && (!d.dcn.active || !d.dcn.base || d.dcn.base > 0x1e000 ||
+    if (!renoir && !navi23 && (!d.dcn.active || !d.dcn.base || d.dcn.base > 0x1e000 ||
         d.ip.version(kHwDmu) != (navi33 ? ip_version(3, 2, 1) : ip_version(3, 1, 5)))) return;
     uint32_t h = dcn_boot_plane(d);
     if (!h) {
@@ -499,14 +501,26 @@ void dcn_attach_cursor(Device& d) {
         h = dcn_boot_plane(d);
     }
     if (!h) return;
-    const uint32_t base = navi23 ? kNavi23Dcn : d.dcn.base;
+    const uint32_t base = navi23 ? kFixedDcn : d.dcn.base;
     const uint32_t pipe = (h - base) / kHubpStride;
-    if (!navi23 && pipe != d.dcn.pipe) return;
-    const uint32_t mpcc = mpc + pipe * (navi33 ? 0x15 : 0x20);
+    if (!renoir && !navi23 && pipe != d.dcn.pipe) return;
+    const uint32_t mpcc = mpc + pipe * (renoir ? 0x1b : navi33 ? 0x15 : 0x20);
     const uint32_t opp = d.read(mpcc + 2) & 15u;
     if ((d.read(mpcc) & 15u) != pipe || opp >= (navi23 ? 5u : 4u)) return;
-    const uint32_t lock = mpc + (navi33 ? 0x3ab : 0x513) + 5 * opp;
-    const uint32_t dpp = base + kDppCursor + pipe * kDppStride;
+    if (renoir) {
+        // DCN 2.1 puts MPCC and CUR_VUPDATE_LOCK in segment 2.
+        // Require a single, unshared output before using private VRAM.
+        if (opp != pipe) return;
+        for (uint32_t i = 0; i < 4; ++i) {
+            if (bool(d.read(base + i * kOtgStride + kOtgControl) & 1u) != (i == pipe)) return;
+            const uint32_t other = base + i * kHubpStride;
+            if (i != pipe && d.read(other + kHubpVpDim) && !(d.read(other + 0x5f3) & 5u)) return;
+        }
+        d.dcn.pipe = pipe;
+        d.dcn.fb_off = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram);
+    }
+    const uint32_t lock = (renoir ? base + 0x1361 : mpc + (navi33 ? 0x3ab : 0x513)) + 5 * opp;
+    const uint32_t dpp = base + (renoir ? 0xce0 : kDppCursor) + pipe * kDppStride;
     if ((d.read(lock) | d.read(h + kCursor) | d.read(h + kCursor + 6) | d.read(dpp)) & 1u) return;
 
     const uint32_t image = d.alloc(2 * kImageBytes, 2 * kImageBytes);
@@ -515,11 +529,13 @@ void dcn_attach_cursor(Device& d) {
     c.hubp = h;
     c.dpp = dpp;
     c.lock = lock;
-    c.ref_to_pixel = d.read(h + (navi33 ? 0x65c : 0x65d)) & 0x1fffff;
+    c.settings = h + (renoir ? 0x65e : navi33 ? 0x65b : 0x65c);
+    c.ref_to_pixel = d.read(c.settings + 1) & 0x1fffff;
     c.image = image;
     d.base.hw_cursor_set = cursor_set;
     d.base.hw_cursor_move = cursor_move;
     d.base.hw_cursor = true;
+    if (renoir) d.dcn.active = true;
 }
 
 void dcn_init(Device& d, uint32_t boot_fb_off) {
@@ -585,6 +601,23 @@ void dcn_status(const Device& d, gpu::Vec<char>& out) {
         for (int n = 28; n >= 0; n -= 4) (void)out.push("0123456789abcdef"[value >> n & 15u]);
     };
 
+    if (d.isa == Isa::kGfx9Display) {
+        const uint32_t base = kFixedDcn;
+        hex(" boot=", static_cast<uint32_t>(reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram));
+        hex(" dcn_base=", d.read(base + 0x493));
+        hex(" dcn_top=", d.read(base + 0x494));
+        hex(" dcn_off=", d.read(base + 0x495));
+        if (d.dcn.active) {
+            const auto& c = d.dcn.cursor;
+            hex(" dcn_pipe=", d.dcn.pipe);
+            hex(" otg_fc=", d.read(otg_reg(d.dcn, kOtgFrameCount)));
+            hex(" hubp_inuse=", d.read(c.hubp + 0x625));
+            hex(" cur=", d.read(c.hubp + kCursor));
+            hex(" pos=", d.read(c.hubp + kCursor + 4));
+            hex(" dpp=", d.read(c.dpp));
+        }
+        return;
+    }
     const uint32_t dcn = d.ip.base(kHwDmu, 2);
     if (!dcn) return;
     hex(" dcn_fb_base=", d.read(dcn + 0x475));

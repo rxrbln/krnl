@@ -1,4 +1,4 @@
-// Shared AMD Radeon GCN (GFX6 SI / GFX7 CIK / GFX8 VI) internal structures, ISA & PM4 helpers
+// Shared AMD Radeon GCN (GFX6 SI / GFX7 CIK / GFX8 VI / GFX9 wave64) internal structures, ISA & PM4 helpers
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -20,6 +20,7 @@ enum class GcnGen : uint8_t {
     kSi  = 0, // GFX6: Southern Islands (DCE6)
     kCik = 1, // GFX7: Sea Islands / CIK (DCE8) - Bonaire, Hawaii, Kabini, Kaveri, Mullins
     kVi  = 2, // GFX8: Volcanic Islands / VI (DCE10-11) - Tonga, Fiji, Polaris, Carrizo, Stoney
+    kGfx9 = 3, // Vega wave64 ISA for Renoir, independent of the SI-VI device driver
 };
 
 // --- MMIO Register Byte Offsets (BAR5 on CIK/VI, BAR2 on SI) ---
@@ -1137,7 +1138,7 @@ bool     gcn_mem_sys(const GcnDev* d, uint64_t off, uint64_t bytes);
 // Before CP DMA reads [off, off + bytes): L2 invalidated when the range is in system pages
 bool     gcn_sys_read_sync(GcnDev* d, uint64_t off, uint64_t bytes);
 
-// --- GCN ISA Shader Encoder (GFX6 SI / GFX7 CIK / GFX8 VI) ---
+// --- GCN ISA Shader Encoder (GFX6 SI / GFX7 CIK / GFX8 VI / GFX9 wave64) ---
 struct GcnShaderProg {
     gpu::Vec<uint32_t> code;
     uint32_t count = 0u;
@@ -1163,13 +1164,14 @@ struct GcnShaderProg {
     void s_waitcnt(uint8_t vmcnt, uint8_t expcnt, uint8_t lgkmcnt) {
         const uint16_t imm = static_cast<uint16_t>((vmcnt & 0xFu) |
                                                    ((expcnt & 0x7u) << 4) |
-                                                   ((lgkmcnt & 0xFu) << 8));
+                                                   ((lgkmcnt & 0xFu) << 8) |
+                                                   (gen == GcnGen::kGfx9 ? (vmcnt & 0x30u) << 10 : 0u));
         emit(0xBF8C0000u | imm);
     }
 
     // SOP1 (32-bit): 1011 1110 1 | SDST[6:0] | OP[7:0] | SSRC0[7:0]
     void sop1(uint32_t op_si_cik, uint32_t op_vi, uint8_t sdst, uint8_t ssrc0) {
-        const uint32_t op = (gen == GcnGen::kVi) ? op_vi : op_si_cik;
+        const uint32_t op = (gen >= GcnGen::kVi) ? op_vi : op_si_cik;
         emit(0xBE800000u | ((sdst & 0x7Fu) << 16) | ((op & 0xFFu) << 8) | ssrc0);
     }
     void s_mov_b32(uint8_t sdst, uint8_t ssrc0)        { sop1(3u,  0u,  sdst, ssrc0); }
@@ -1179,7 +1181,7 @@ struct GcnShaderProg {
 
     // SOP2 (32-bit): 10 | OP[6:0] | SDST[6:0] | SSRC1[7:0] | SSRC0[7:0]
     void sop2(uint32_t op_si_cik, uint32_t op_vi, uint8_t sdst, uint8_t ssrc0, uint8_t ssrc1) {
-        const uint32_t op = (gen == GcnGen::kVi) ? op_vi : op_si_cik;
+        const uint32_t op = (gen >= GcnGen::kVi) ? op_vi : op_si_cik;
         emit(0x80000000u | ((op & 0x7Fu) << 23) | ((sdst & 0x7Fu) << 16) |
              ((ssrc1 & 0xFFu) << 8) | (ssrc0 & 0xFFu));
     }
@@ -1190,7 +1192,7 @@ struct GcnShaderProg {
 
     // SMRD (SI/CIK 32-bit) / SMEM (VI 64-bit): op_si_cik: 0=dword, 1=dwordx2, 2=dwordx4, 3=dwordx8
     void s_load_dwords(uint8_t op_si_cik, uint8_t sdst, uint8_t sbase_sgpr, uint8_t imm_dw) {
-        if (gen == GcnGen::kVi) {
+        if (gen >= GcnGen::kVi) {
             emit(0xC0000000u | (static_cast<uint32_t>(op_si_cik & 0xFFu) << 18) | (1u << 17) |
                  ((sdst & 0x7Fu) << 6) | ((sbase_sgpr >> 1) & 0x3Fu));
             emit(static_cast<uint32_t>(imm_dw) * 4u);
@@ -1204,24 +1206,24 @@ struct GcnShaderProg {
     // VOPC (32-bit): v_cmp_OP_{f32,i32,u32} vcc, src0, vsrc1
     // op: 1=LT, 2=EQ, 3=LE, 4=GT, 5=NE/LG, 6=GE
     void v_cmp_f32(uint8_t op, uint16_t src0, uint8_t vsrc1) {
-        const uint32_t op_enc = (gen == GcnGen::kVi) ? (0x40u + op) : op;
+        const uint32_t op_enc = (gen >= GcnGen::kVi) ? (0x40u + op) : op;
         emit(0x7C000000u | ((op_enc & 0xFFu) << 17) |
              (static_cast<uint32_t>(vsrc1) << 9) | (src0 & 0x1FFu));
     }
     void v_cmp_i32(uint8_t op, uint16_t src0, uint8_t vsrc1) {
-        const uint32_t op_enc = (gen == GcnGen::kVi) ? (0xC0u + op) : (0x80u + op);
+        const uint32_t op_enc = (gen >= GcnGen::kVi) ? (0xC0u + op) : (0x80u + op);
         emit(0x7C000000u | ((op_enc & 0xFFu) << 17) |
              (static_cast<uint32_t>(vsrc1) << 9) | (src0 & 0x1FFu));
     }
     void v_cmp_u32(uint8_t op, uint16_t src0, uint8_t vsrc1) {
-        const uint32_t op_enc = (gen == GcnGen::kVi) ? (0xC8u + op) : (0xC0u + op);
+        const uint32_t op_enc = (gen >= GcnGen::kVi) ? (0xC8u + op) : (0xC0u + op);
         emit(0x7C000000u | ((op_enc & 0xFFu) << 17) |
              (static_cast<uint32_t>(vsrc1) << 9) | (src0 & 0x1FFu));
     }
 
     // VOP1 (32-bit): 0111 111 | VDST[7:0] | OP[7:0] | SRC0[8:0]
     void vop1(uint32_t op_si_cik, uint32_t op_vi, uint8_t vdst, uint16_t src0) {
-        const uint32_t op = (gen == GcnGen::kVi) ? op_vi : op_si_cik;
+        const uint32_t op = (gen >= GcnGen::kVi) ? op_vi : op_si_cik;
         emit(0x7E000000u | (static_cast<uint32_t>(vdst) << 17) | ((op & 0xFFu) << 9) | (src0 & 0x1FFu));
     }
     void v_mov_b32(uint8_t d, uint16_t s0)     { vop1(1u,  1u,  d, s0); }
@@ -1250,7 +1252,7 @@ struct GcnShaderProg {
 
     // VOP2 (32-bit): 0 | OP[5:0] | VDST[7:0] | VSRC1[7:0] | SRC0[8:0]
     void vop2(uint32_t op_si_cik, uint32_t op_vi, uint8_t vdst, uint16_t src0, uint8_t vsrc1) {
-        const uint32_t op = (gen == GcnGen::kVi) ? op_vi : op_si_cik;
+        const uint32_t op = (gen >= GcnGen::kVi) ? op_vi : op_si_cik;
         emit(((op & 0x3Fu) << 25) | (static_cast<uint32_t>(vdst) << 17) |
              (static_cast<uint32_t>(vsrc1) << 9) | (src0 & 0x1FFu));
     }
@@ -1282,7 +1284,7 @@ struct GcnShaderProg {
     // VOP3a (64-bit): OP[25:17] on SI/CIK, OP[25:16] on VI; ABS[10:8]; SRC0..2 9-bit, NEG[31:29]
     void vop3(uint32_t op_si_cik, uint32_t op_vi, uint8_t d, uint16_t s0, uint16_t s1, uint16_t s2 = 0u,
               uint8_t abs = 0u, uint8_t neg = 0u) {
-        if (gen == GcnGen::kVi) emit(0xD0000000u | ((op_vi & 0x3FFu) << 16) | ((abs & 7u) << 8) | d);
+        if (gen >= GcnGen::kVi) emit(0xD0000000u | ((op_vi & 0x3FFu) << 16) | ((abs & 7u) << 8) | d);
         else                    emit(0xD0000000u | ((op_si_cik & 0x1FFu) << 17) | ((abs & 7u) << 8) | d);
         emit((s0 & 0x1FFu) | ((static_cast<uint32_t>(s1) & 0x1FFu) << 9) | ((static_cast<uint32_t>(s2) & 0x1FFu) << 18) |
              ((neg & 7u) << 29));
@@ -1298,7 +1300,7 @@ struct GcnShaderProg {
 
     // VINTRP (32-bit): PS attribute interpolation
     void v_interp(uint32_t op, uint8_t vdst, uint8_t vsrc, uint8_t attr, uint8_t chan) {
-        const uint32_t prefix = (gen == GcnGen::kVi) ? 0xD4000000u : 0xC8000000u;
+        const uint32_t prefix = (gen >= GcnGen::kVi) ? 0xD4000000u : 0xC8000000u;
         emit(prefix | (static_cast<uint32_t>(vdst) << 18) | ((op & 3u) << 16) |
              ((attr & 0x3Fu) << 10) | ((chan & 3u) << 8) | vsrc);
     }
@@ -1330,8 +1332,8 @@ struct GcnShaderProg {
     // DS_SWIZZLE_B32 (64-bit): quad-lane swizzle for dFdx / dFdy without LDS allocation
     // Opcode is 53 (0x35) at bit 18 on SI/CIK, and 61 (0x3D) at bit 17 on VI.
     void ds_swizzle_b32(uint8_t vdst, uint8_t vsrc, uint16_t offset16) {
-        const uint32_t op = (gen == GcnGen::kVi) ? 61u : 53u;
-        const uint32_t op_shift = (gen == GcnGen::kVi) ? 17u : 18u;
+        const uint32_t op = (gen >= GcnGen::kVi) ? 61u : 53u;
+        const uint32_t op_shift = (gen >= GcnGen::kVi) ? 17u : 18u;
         emit(0xD8000000u | (op << op_shift) | static_cast<uint32_t>(offset16));
         emit((static_cast<uint32_t>(vdst) << 24) | static_cast<uint32_t>(vsrc));
     }
@@ -1366,7 +1368,7 @@ struct GcnShaderProg {
     // EXP (64-bit)
     void exp_out(uint8_t target, uint8_t v0, uint8_t v1, uint8_t v2, uint8_t v3,
                  bool done, bool vm, uint8_t en = 0xFu, bool compr = false) {
-        const uint32_t prefix = (gen == GcnGen::kVi) ? 0xC4000000u : 0xF8000000u;
+        const uint32_t prefix = (gen >= GcnGen::kVi) ? 0xC4000000u : 0xF8000000u;
         const uint32_t w0 = prefix | (en & 0xFu) | ((target & 0x3Fu) << 4) |
                             (compr ? (1u << 10) : 0u) |
                             (done ? (1u << 11) : 0u) | (vm ? (1u << 12) : 0u);
@@ -1379,7 +1381,7 @@ struct GcnShaderProg {
 
     // Pack two f32 VGPRs into one fp16x2 VGPR (RTZ)
     void v_cvt_pkrtz_f16_f32(uint8_t vdst, uint8_t vsrc0, uint8_t vsrc1) {
-        if (gen == GcnGen::kVi) {
+        if (gen >= GcnGen::kVi) {
             emit(0xD0000000u | (0x296u << 16) | vdst);
             emit((256u + static_cast<uint32_t>(vsrc0)) |
                  ((256u + static_cast<uint32_t>(vsrc1)) << 9));

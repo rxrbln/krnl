@@ -1,4 +1,4 @@
-// AMD Radeon GCN (GFX6 SI / GFX7 CIK / GFX8 VI) shader IR analysis, register allocation, and ISA encoding
+// AMD Radeon GCN (GFX6 SI / GFX7 CIK / GFX8 VI / GFX9 wave64) shader IR analysis, register allocation, and ISA encoding
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -722,6 +722,86 @@ struct Alloc {
         return true;
     }
 
+    // tex_desc + mimg normally serializes every sample behind two waits.
+    // On GFX9 issue the descriptor loads before interpolation and coordinate
+    // arithmetic. Pair independent samples (e.g. base map + lightmap) so
+    // they share the scalar and vector waits. Do this before allocation:
+    // the two sets of descriptors and both results must coexist.
+    void schedule_samples(const Vec<MInst>& src) {
+        auto wait = [](const MInst& m, uint32_t imm) {
+            return m.k == Mk::kSopp && m.op == kPWait && m.a == imm;
+        };
+        auto sample = [&](uint32_t i, uint32_t end) {
+            if (end - i < 5) return false;
+            const MInst* m = &src[i];
+            return m[0].k == Mk::kSmrd && m[0].op == kSmLoad8 && same(m[0].s[0], R(g.r_tab)) &&
+                   m[1].k == Mk::kSmrd && m[1].op == kSmLoad4 && same(m[1].s[0], R(g.r_tab)) &&
+                   wait(m[2], 0x007f) && m[3].k == Mk::kMimg && m[3].op == 0x20 &&
+                   same(m[3].s[1], m[0].d) && same(m[3].s[2], m[1].d) && wait(m[4], 0x0f70);
+        };
+        // These instructions cannot change the descriptor table pointer or EXEC.
+        auto coord = [&](const MInst& m) {
+            return (m.k == Mk::kValu || m.k == Mk::kCopy || m.k == Mk::kIntrp) &&
+                   m.d.k == Opd::kReg && g.regs[m.d.v].rc == Rc::kV;
+        };
+        uint32_t out = 0;
+        for (uint32_t b = 0; b < g.blk_start.size(); ++b) {
+            uint32_t i = g.blk_start[b], end = blk_end(b);
+            g.blk_start[b] = out;
+            while (i < end) {
+                const uint32_t begin = i;
+                while (i < end && coord(src[i])) ++i;
+                if (!sample(i, end)) {
+                    if (i < end) ++i;
+                    for (uint32_t k = begin; k < i; ++k) g.code[out++] = src[k];
+                    continue;
+                }
+                const MInst load = src[i], sampler = src[i + 1], image = src[i + 3];
+                // isel unpacks a sample with up to four copies. Delay those
+                // copies only when the next address neither uses nor redefines them.
+                uint32_t unpack = i + 5;
+                while (unpack < end && unpack < i + 9 && src[unpack].k == Mk::kCopy &&
+                       src[unpack].s[0].k == Opd::kReg && src[unpack].s[0].v == image.d.v &&
+                       coord(src[unpack])) ++unpack;
+                auto pending = [&](uint32_t v) {
+                    if (v == image.d.v) return true;
+                    for (uint32_t k = i + 5; k < unpack; ++k)
+                        if (v == src[k].d.v) return true;
+                    return false;
+                };
+                uint32_t j = unpack;
+                while (j < end && coord(src[j])) {
+                    bool dependent = pending(src[j].d.v);
+                    for_uses(src[j], [&](uint32_t u) { dependent |= pending(u); });
+                    if (dependent) break;
+                    ++j;
+                }
+                const bool pair = sample(j, end) && !pending(src[j + 3].s[0].v);
+                g.code[out++] = load;
+                g.code[out++] = sampler;
+                if (pair) {
+                    g.code[out++] = src[j];
+                    g.code[out++] = src[j + 1];
+                }
+                for (uint32_t k = begin; k < i; ++k) g.code[out++] = src[k];
+                g.code[out++] = src[i + 2];
+                g.code[out++] = image;
+                if (pair) {
+                    g.regs[image.d.v].flags |= kRegWhole;
+                    for (uint32_t k = unpack; k < j; ++k) g.code[out++] = src[k];
+                    g.code[out++] = src[j + 3];
+                    g.code[out++] = src[j + 4];
+                    for (uint32_t k = i + 5; k < unpack; ++k) g.code[out++] = src[k];
+                    i = j;
+                } else {
+                    g.code[out++] = src[i + 4];
+                }
+                i += 5;
+            }
+        }
+        while (g.code.size() > out) g.code.pop();
+    }
+
     bool run() {
         if (!dce()) return false;
         // spilled classes would carry their copies' short temps to memory too: spilling code allocates uncoalesced
@@ -729,6 +809,7 @@ struct Alloc {
         Vec<uint32_t> blk0;
         Vec<VReg> regs0;
         if (!code0.copy_from(g.code) || !blk0.copy_from(g.blk_start) || !regs0.copy_from(g.regs)) return false;
+        if (g.gen == GcnGen::kGfx9 && g.fs && g.meta.tex_mask) schedule_samples(code0);
         if (!liveness() || !coalesce()) return false;
         for (uint32_t round = 0; round < 8; ++round) {
             if (!liveness()) return false;
@@ -808,11 +889,16 @@ struct Enc {
             words.push(0xD0000000u | (vi ? (op3 << 16) | (clamp << 15) : (op3 << 17) | (clamp << 11)) |
                        (static_cast<uint32_t>(abs) << 8) | d);
             const bool two = v.fmt == kV1;
-            words.push(s0 | (two ? 0u : s1 << 9) | ((v.fmt == kV3 || op == VOp::kCndmask) ? s2 << 18 : 0u) |
+            // Binary VOP3 instructions such as v_mul_hi_u32 reserve SRC2.
+            // Leave those bits clear instead of encoding an inline zero.
+            words.push(s0 | (two ? 0u : s1 << 9) | (m.s[2].k == Opd::kNo ? 0u : s2 << 18) |
                        (static_cast<uint32_t>(neg) << 29));
             return true;
         }
-        const uint32_t opc = vi ? v.vi : v.si;
+        // Integer arithmetic in the IR only consumes the sum or difference.
+        // GFX9 has VOP2 forms which leave VCC untouched.
+        const uint32_t opc = g.gen == GcnGen::kGfx9 && (v.fl & kCarry) ? 0x34u + (v.vi - 0x19u)
+                                                                      : vi ? v.vi : v.si;
         switch (v.fmt) {
             case kV1: words.push(0x7E000000u | (reg(m.d) << 17) | (opc << 9) | s0); break;
             case kV2: words.push((opc << 25) | (reg(m.d) << 17) | ((s1 - 256u) << 9) | s0); break;
@@ -846,6 +932,12 @@ struct Enc {
         return true;
     }
 
+    // GFX9 extends VM_CNT to six bits. Preserve the no-wait value
+    // when waiting only on scalar loads or exports.
+    uint32_t wait_imm(uint32_t imm) const {
+        return g.gen == GcnGen::kGfx9 && (imm & 15u) == 15u ? imm | 0xc000u : imm;
+    }
+
     bool encode(const MInst& m) {
         switch (m.k) {
             case Mk::kValu: return valu(m);
@@ -867,7 +959,11 @@ struct Enc {
                 if (has_lit) words.push(lit);
                 return true;
             }
-            case Mk::kSopp: words.push(0xBF800000u | (static_cast<uint32_t>(m.op) << 16) | (m.a & 0xFFFFu)); return true;
+            case Mk::kSopp: {
+                const uint32_t imm = m.op == kPWait ? wait_imm(m.a) : m.a;
+                words.push(0xBF800000u | (static_cast<uint32_t>(m.op) << 16) | (imm & 0xFFFFu));
+                return true;
+            }
             case Mk::kSmrd: {
                 const uint32_t d = reg(m.d), base = m.s[0].k == Opd::kReg ? reg(m.s[0]) : m.s[0].v;
                 const bool imm = m.s[1].k == Opd::kNo;
@@ -995,7 +1091,7 @@ struct Enc {
             const MInst& mi = g.code[i];
             const bool any = exp_busy[0] | exp_busy[1] | exp_busy[2] | exp_busy[3];
             if (any && (mi.k == Mk::kLabel || mi.k == Mk::kBranch || (mi.k != Mk::kExp && busy_range(mi.d, false)))) {
-                words.push(0xBF8C0000u | 0x0F0Fu); // s_waitcnt expcnt(0)
+                words.push(0xBF8C0000u | wait_imm(0x0F0Fu)); // s_waitcnt expcnt(0)
                 exp_busy[0] = exp_busy[1] = exp_busy[2] = exp_busy[3] = 0;
             }
             if (mi.k == Mk::kExp)
@@ -1081,9 +1177,9 @@ bool cg_zero_entry_temps(Cg& g) {
 
 bool cg_ra_and_encode(Cg& g, GcnGen gen, const S::Module& ir, const GcnCgOpts& opts,
                       uint32_t hw_sgprs, uint32_t hw_vgprs, GcnShaderProg& out_prog, GcnPipeShader& out_meta) {
-    // Addressable SGPRs (Mesa ac_gpu_info / ACO get_addr_regs_from_waves): 104 on GFX6-7, 102 on GFX8, 94 with
+    // Addressable SGPRs (Mesa ac_gpu_info / ACO get_addr_regs_from_waves): 104 on GFX6-7, 102 on GFX8-9, 94 with
     // the Tonga/Iceland SGPR init bug; two stay free for long jumps
-    const uint32_t s_addr = opts.sgpr_init_bug ? 94u : gen == GcnGen::kVi ? 102u : 104u;
+    const uint32_t s_addr = opts.sgpr_init_bug ? 94u : gen >= GcnGen::kVi ? 102u : 104u;
     Alloc a(g);
     a.s_limit = s_addr - 2u;
     // all waves of a workgroup share one CU: 256 VGPRs per SIMD for the waves each of the 4 SIMDs takes
@@ -1101,8 +1197,8 @@ bool cg_ra_and_encode(Cg& g, GcnGen gen, const S::Module& ir, const GcnCgOpts& o
     uint32_t vg = a.v_used > hw_vgprs ? a.v_used : hw_vgprs;
     uint32_t sg = a.s_used > hw_sgprs ? a.s_used : hw_sgprs;
     if (e.long_used) sg = e.pair + 2u;
-    // VCC counts (ACO get_extra_sgprs); allocation granules of 8 (GFX6-7) and 16 (GFX8) SGPRs, 4 VGPRs
-    const uint32_t gran = gen == GcnGen::kVi ? 16u : 8u;
+    // VCC counts (ACO get_extra_sgprs); allocation granules of 8 (GFX6-7) and 16 (GFX8-9) SGPRs, 4 VGPRs
+    const uint32_t gran = gen >= GcnGen::kVi ? 16u : 8u;
     sg = ((sg + 2u + gran - 1u) / gran) * gran;
     if (opts.sgpr_init_bug) sg = 96u;
     out_meta.num_sgprs = sg;

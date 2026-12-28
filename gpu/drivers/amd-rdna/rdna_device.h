@@ -76,6 +76,10 @@ struct Device {
     uint32_t s_offset = 0;
     uint32_t z_queued = 0, z_loads = 0, z_stores = 0, z_idle = 0, z_host = 0;
     uint32_t hubp = 0, boot_flip = 0, flip_timeouts = 0;
+    uint32_t renoir_batches = 0;
+    uint32_t htile_draws = 0, htile_clears = 0, htile_expands = 0, dcc_draws = 0;
+    uint32_t resolve_base = 0, resolve_next = 0, resolve_count = 0;
+    uint64_t queued_plane = 0, plane_started = 0;
     uint64_t boot_scanout = 0;
     uint32_t arena = 0, psp_status = 0;
     abi::IoRing* ring = nullptr;

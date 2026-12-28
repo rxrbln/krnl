@@ -681,6 +681,21 @@ void paths() {
     std::vector<uint8_t> was(at(x.vram_off), at(x.vram_off) + x.alloc_sz);
     g_off = 0, g_no_clear = true;
     check(c.submit(GpuCmdOp::kPipeSetTargets, {1, kPipeNone, 0, 0, t, 0, 0}) >= 0 && c.submit(GpuCmdOp::kPipeClear, {1, 0x3f800000, 0, 0, 0, 0, 0}) < 0, "a clear that the driver declines");
+    // A native clear can share the preceding draw batch only by opt-in.
+    // The command stream must still retire the work at its boundary.
+    static unsigned drains, before_clear;
+    g_card.pipe_raster_flush = [](fb::FbDev*, bool) { ++drains; return true; };
+    g_card.pipe_clear = [](fb::FbDev*, P::State&, const P::Clear&) { before_clear = drains; return true; };
+    g_card.pipe_native_only = true;
+    for (bool batch : {false, true}) {
+        g_card.pipe_batch_clear = batch;
+        check(c.submit(GpuCmdOp::kPipeSetTargets, {1, kPipeNone, 0, 0, t, 0, 0}) >= 0, "bind before native clear");
+        drains = 0, before_clear = ~0u;
+        check(c.submit(GpuCmdOp::kPipeClear, {1, 0, 0, 0, 0, 0, 0}) >= 0 &&
+              (batch ? before_clear == 0 : before_clear > 0) && drains > before_clear, "native clear ordering");
+    }
+    g_card.pipe_native_only = g_card.pipe_batch_clear = false;
+    g_card.pipe_clear = card_clear, g_card.pipe_raster_flush = nullptr;
     g_no_clear = false, g_off = kBlit;
     check(c.submit(GpuCmdOp::kPipeBlit, {t, 0, 0, 0, 0, 100, 100, l, 0, 0, 0, 0, 100, 100, 0}) < 0, "a blit that it declines");
     check(!memcmp(was.data(), at(x.vram_off), was.size()), "both leave the buffer alone");

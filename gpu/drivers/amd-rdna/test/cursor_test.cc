@@ -21,7 +21,7 @@ namespace {
 constexpr uint32_t kBase = 0x34c0, kMpc = 0x9000, kBoot = 0x1000;
 uint32_t mmio[0x20000], vram[0x40000], shape[4096];
 
-void check(bool navi33, bool apu, uint32_t pipe) {
+void check(bool navi33, bool apu, uint32_t pipe, bool renoir = false) {
     std::memset(mmio, 0, sizeof(mmio));
     Device d{};
     auto& b = d.base;
@@ -30,7 +30,7 @@ void check(bool navi33, bool apu, uint32_t pipe) {
     d.mc = 0x123400000000ull;
     d.physical = 0x80000000;
     d.bytes = sizeof(vram);
-    d.isa = navi33 ? Isa::kGfx11 : Isa::kGfx103;
+    d.isa = renoir ? Isa::kGfx9Display : navi33 ? Isa::kGfx11 : Isa::kGfx103;
     d.apu = apu;
     b.pixels = reinterpret_cast<volatile uint32_t*>(d.vram + kBoot);
     b.width = 512;
@@ -38,14 +38,16 @@ void check(bool navi33, bool apu, uint32_t pipe) {
     b.pitch = 2048;
     b.fb_bytes = b.pitch * b.height;
     d.floor = kBoot + b.fb_bytes;
-    if (navi33 || apu) {
+    if (renoir) {
+        mmio[kBase + 0x1b41 + pipe * 0x80] = 1;
+    } else if (navi33 || apu) {
         assert(d.ip.ips.push({kHwDmu, 0, 3, uint8_t(navi33 ? 2 : 1), uint8_t(navi33 ? 1 : 5), 0, 0, 4}));
         for (uint32_t base : {0x12u, 0xc0u, kBase, kMpc}) assert(d.ip.base_list.push(base));
         d.dcn.active = true;
         d.dcn.base = kBase;
         d.dcn.pipe = pipe;
     }
-    const uint32_t fb = kBase + (navi33 || apu ? 0x475 : 0x493);
+    const uint32_t fb = kBase + (navi33 || (apu && !renoir) ? 0x475 : 0x493);
     mmio[fb] = mmio[fb + 1] = d.mc >> 24;
     mmio[fb + 2] = d.physical >> 24;
     const uint32_t h = kBase + pipe * 0xdc, inuse = h + (navi33 ? 0x624 : 0x625);
@@ -55,13 +57,13 @@ void check(bool navi33, bool apu, uint32_t pipe) {
     mmio[h + 0x5ea] = b.width | (b.height << 16);
     mmio[h + 0x607] = b.pitch / 4 - (navi33 || apu);
     mmio[h + 0x5f6] = 7;
-    const uint32_t settings = h + (navi33 ? 0x65b : 0x65c);
+    const uint32_t settings = h + (renoir ? 0x65e : navi33 ? 0x65b : 0x65c);
     mmio[settings + 1] = 1u << 18; // half a reference cycle per pixel
-    const uint32_t mpcc = kMpc + pipe * (navi33 ? 0x15 : 0x20);
+    const uint32_t mpcc = renoir ? kBase + 0x1271 + pipe * 0x1b : kMpc + pipe * (navi33 ? 0x15 : 0x20);
     mmio[mpcc] = pipe;
     mmio[mpcc + 2] = 1;
-    const uint32_t lock = kMpc + (navi33 ? 0x3b0 : 0x518);
-    const uint32_t cur = h + 0x678, dpp = kBase + 0xcf1 + pipe * 0x16b;
+    const uint32_t lock = renoir ? kBase + 0x1366 : kMpc + (navi33 ? 0x3b0 : 0x518);
+    const uint32_t cur = h + 0x678, dpp = kBase + (renoir ? 0xce0 : 0xcf1) + pipe * 0x16b;
 
     // No private allocation, cursor writes or advertised hooks on rejection.
     auto reject = [&](uint32_t reg, uint32_t value) {
@@ -87,7 +89,12 @@ void check(bool navi33, bool apu, uint32_t pipe) {
     reject(dpp, 1);
     mmio[kBase + 0x60b] = d.mc >> 32;
     reject(kBase + 0x60a, kBoot); // another pipe reading the boot surface
-    if (!navi33 && !apu) {
+    if (renoir) {
+        reject(kBase + 0x5ea, 640 | (480 << 16));
+        reject(kBase + 0x1b41, 1);
+        reject(kBase + 0x1b41 + pipe * 0x80, 0);
+        reject(mpcc + 2, 0);
+    } else if (!navi33 && !apu) {
         --mmio[h + 0x607];
         assert(dcn_boot_plane(d) == h);
         ++mmio[h + 0x607];
@@ -106,6 +113,7 @@ void check(bool navi33, bool apu, uint32_t pipe) {
     assert(!b.hw_cursor && d.bytes == d.floor + 4096);
     d.bytes = sizeof(vram);
     dcn_attach_cursor(d);
+    if (renoir) assert(d.dcn.active && d.dcn.pipe == pipe && d.dcn.fb_off == kBoot);
     assert(b.hw_cursor && b.hw_cursor_set && b.hw_cursor_move);
     assert(d.bytes == sizeof(vram) - 32768 && !mmio[cur] && !mmio[dpp]);
     assert(b.hw_cursor_move(&b, 103, 54, true) && !mmio[cur]);
@@ -114,7 +122,7 @@ void check(bool navi33, bool apu, uint32_t pipe) {
     shape[0] = 0xff102030;
     shape[4095] = 0x80603010;
     assert(b.hw_cursor_set(&b, shape, 3, 4));
-    assert(mmio[cur] == (navi33 || apu ? 0x03000305u : 0x03000301u) && mmio[dpp] == 0x31 && !mmio[lock]);
+    assert(mmio[cur] == (navi33 || (apu && !renoir) ? 0x03000305u : 0x03000301u) && mmio[dpp] == 0x31 && !mmio[lock]);
     assert(mmio[cur + 1] == d.bytes && mmio[cur + 2] == d.mc >> 32);
     assert(mmio[cur + 3] == 0x00400040 && mmio[cur + 4] == 0x00670036);
     assert(mmio[cur + 5] == 0x30004 && mmio[cur + 7] == 50);
@@ -159,6 +167,7 @@ void check(bool navi33, bool apu, uint32_t pipe) {
 } // namespace
 
 int main() {
+    check(false, true, 1, true);
     check(false, false, 4);
     check(false, true, 2);
     check(true, false, 3);

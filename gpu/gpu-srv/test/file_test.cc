@@ -68,13 +68,20 @@ struct File {
     }
     int32_t copy(uint32_t to, uint32_t from) { return submit({to, 0, from, 0, 4}, GpuCmdOp::kPipeCopyBuffer); }
     // A copy behind the request header, with the losses the client knows (libvk's inline submission)
-    int32_t copy_inline(uint32_t to, uint32_t from, uint32_t losses) {
+    int32_t copy_inline(uint32_t to, uint32_t from, uint32_t losses, uint32_t extra = 0) {
         const uint32_t cmd[] = {static_cast<uint32_t>(GpuCmdOp::kPipeCopyBuffer) | 6u << 16, to, 0, from, 0, 4};
         abi::DrmReq r{};
-        r.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit), r.flags = abi::kCsSubmitLosses, r.handle = losses;
+        r.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit), r.flags = abi::kCsSubmitLosses | extra, r.handle = losses;
         r.cs_bytes = sizeof(cmd);
         memcpy(mem(), &r, sizeof(r)), memcpy(mem() + sizeof(r), cmd, sizeof(cmd));
         return post(abi::OpCode::kWrite, sizeof(r) + sizeof(cmd));
+    }
+    bool reply_pair(int32_t previous, int32_t current) {
+        abi::DrmResp a{};
+        if (post(abi::OpCode::kRead, sizeof(a)) != static_cast<int32_t>(sizeof(a))) return false;
+        memcpy(&a, mem(), sizeof(a));
+        return a.op == static_cast<uint32_t>(abi::DrmOp::kCsSubmit) &&
+               a.status == current && a.vram_off == static_cast<uint32_t>(previous);
     }
     bool holds(uint32_t h, uint32_t value) {
         abi::DrmReq r{};
@@ -178,8 +185,10 @@ void guilty() {
     idle(), check(b.copy(xb, xb) >= 0, "b"), hang();
     check(a.copy_inline(xa, xa, 0) == abi::kErrReset && b.copy_inline(xb, xb, 0) == abi::kErrReset && c.copy_inline(xc, xc, 0) >= 0,
           "a submission with the losses known before the reset tells of it");
-    check(a.copy_inline(xa, xa, 1) >= 0 && b.copy_inline(xb, xb, 1) >= 0 && c.copy_inline(xc, xc, 1) == abi::kErrReset,
+    check(a.copy_inline(xa, xa, 1, abi::kCsSubmitPrevious) >= 0 && b.copy_inline(xb, xb, 1) >= 0 && c.copy_inline(xc, xc, 1, abi::kCsSubmitPrevious) == abi::kErrReset,
           "with the current ones it succeeds");
+    check(a.reply_pair(abi::kErrReset, 0) && c.reply_pair(0, abi::kErrReset), "one read reports errors in either submission");
+    check(b.reply_pair(0, 0), "an ordinary submission leaves previous errors behind");
     idle(), check(a.copy(xa, xa) >= 0, "a again"), hang();
     const auto la = a.losses(), lb = b.losses(), lc = c.losses();
     check(la.size() == 4 && la[0] == 2 && la[1] == 0 && la[2] == 0, "each file counts its own guilty resets");

@@ -397,6 +397,7 @@ struct FbDev {
     // from linear_pitch/linear_level_bytes; amd-gcn (gcn_pipe.cc) and nv-tesla (compute.cc, pipe.cc) still use the
     // tight level_bytes, right only at 0.
     uint32_t pipe_tex_row_align = 0;
+    bool pipe_batch_clear = false; // native clears order their own work against pending raster draws
     bool pipe_native_only = false; // reject unsupported operations instead of running them in software
     bool pipe_cpu_upload = false; // CPU writes to VRAM without queued users reach the next draw, no pipe_write needed
     bool pipe_buf_sys = false;    // driver reads kGemFlagBuffer on the CPU; keep buffers in cached system memory
@@ -440,6 +441,9 @@ struct FbDev {
     bool tile_scanout = false; // whether BOs for the display get the layout of color_layout() before `set tile_scanout`
     // Optional, all four or none: driver layout of plain colour BOs, see docs/gpu-3d-interface.md. Chosen once from the usage
     // hints, when the BO is made; false keeps linear rows. hw_set_scanout always shows linear rows of the screen's pitch.
+    // After zeroing an aperture BO, initialize any driver-private compression metadata.
+    void (*init_metadata)(FbDev*, uint64_t off, uint64_t bytes, uint32_t w, uint32_t h,
+                          abi::PipeFmt depth, const ColorSurf&) = nullptr;
     bool (*color_layout)(FbDev* self, ColorSurf& s) = nullptr;
     // Arm a tiled flip. Poll hw_scanout_pending, then retire with color_show on the same surface.
     bool (*color_queue)(FbDev* self, const ColorSurf& s) = nullptr;

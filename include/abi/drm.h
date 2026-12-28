@@ -66,6 +66,7 @@ constexpr uint32_t kDrmCapPageFlip   = 1u << 2; // KMS page flip & damage presen
 constexpr uint32_t kDrmCap2dAccel    = 1u << 3; // 2D command stream (fill, blit, text)
 constexpr uint32_t kDrmCap3dAccel    = 1u << 4; // 3D command stream (VirGL/Matrox)
 constexpr uint32_t kDrmCapMultiCrtc  = 1u << 5; // Multiple display CRTCs via kModeGetCrtcs and DrmReq::target
+constexpr uint32_t kDrmCapCsPrevious = 1u << 6; // kCsSubmitPrevious returns the preceding CS status
 constexpr uint32_t kDrmCapPipe       = 1u << 9;  // Programmable pipeline commands (0x0200+), software fallback included
 constexpr uint32_t kDrmCapPipeHw     = 1u << 10; // Programmable pipeline executed by the GPU
 constexpr uint32_t kDrmCapStencil    = 1u << 8; // Hardware 24-bit Z + 8-bit stencil (Matrox G400/G450/G550)
@@ -175,6 +176,10 @@ constexpr uint32_t kReadPixelsRaw = 1u << 0;
 // kCsSubmit flags: DrmReq::handle holds the sum of DrmResetStatus counts the client knows. The answer is kErrReset when the
 // file's sum differs, so a submission whose answer is not read still tells of lost work.
 constexpr uint32_t kCsSubmitLosses = 1u << 0;
+// The next write to a file normally replaces its last reply. With this flag
+// the new kCsSubmit also returns the preceding kCsSubmit's status in vram_off
+// (zero on success, nonzero on error or if the previous op was not a CS).
+constexpr uint32_t kCsSubmitPrevious = 1u << 1;
 
 // kModeSetCrtc flags (DrmReq::flags)
 constexpr uint32_t kModeCrtcDisable = 1u << 0; // Turn off the target CRTC

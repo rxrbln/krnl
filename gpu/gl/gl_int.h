@@ -752,6 +752,8 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     char*     other_buf;
     size_t    other_bytes;
     bool      cs_pending;
+    uint32_t  render_spare; // safe to render into before the mailbox reply
+    uint32_t  pending_front; // predecessor of the outstanding present
     int32_t   up_id;    // upload SHM of bulk submissions (0 = none yet), grown up to abi::kDrmShmBulkBytes
     char*     up_buf;
     size_t    up_bytes;
@@ -1548,7 +1550,7 @@ private:
 // SHM) after flushing the queued commands; upload_submit sends its first cs_bytes in one round trip.
 uint8_t* upload_cs(size_t want, size_t& avail);
 bool upload_submit(size_t cs_bytes);
-void flush_cs(bool wait = false, uint32_t* dropped = nullptr);
+bool flush_cs(bool wait = false, uint32_t* dropped = nullptr);
 void drm_release_cs();
 void cs_reserve(size_t bytes);
 void cs_push(uint32_t v);
