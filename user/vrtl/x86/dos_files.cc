@@ -946,6 +946,7 @@ int Dos::open_host(const std::string& host, int flags, uint16_t& error, uint8_t 
 }
 
 uint16_t Dos::open_index(const std::string& name, uint8_t mode, int flags, size_t& index) {
+    if (name.empty()) return kNoFile;
     File f{File::kHost, -1, 1, {}};
     if (const Device d = device(name, _ems.installed())) {
         f.kind = d == kCon ? File::kConsole : File::kNull;
