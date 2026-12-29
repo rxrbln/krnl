@@ -1472,10 +1472,9 @@ uint32_t platform_cap(uint32_t kind) {
         kind == abi::kPlatformIngenicNand)
         return kCapBlk;
     if (kind == abi::kPlatformBcmI2c || kind == abi::kPlatformSunxiTwi ||
-        kind == abi::kPlatformJh7110I2c)
+        kind == abi::kPlatformJh7110I2c || kind == abi::kPlatformAppleI2c)
         return kCapServer;
     if (kind == abi::kPlatformBcmThermal) return abi::kCapSuper; // the mailbox also sets clocks and voltages
-    if (kind == abi::kPlatformPvrRogue) return kCapConsole;
     return kCapConsole;
 }
 
