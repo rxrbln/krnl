@@ -1892,6 +1892,7 @@ bool swap_repeat_call(Task* t, int32_t& result);
 void swap_leave_call();
 bool swap_wait_for_memory(Task* t);
 bool swap_wait_page_memory(Task* t);
+bool swap_may_wait(const Task& process);
 bool swap_should_throttle(const Task* t, bool no_page = false);
 bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner);
 void swap_on_service_close(uint32_t svc_idx);

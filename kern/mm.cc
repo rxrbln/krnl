@@ -2416,7 +2416,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const bool is_shared = (sqe.op_flags & abi::kMapShared) != 0;
     const bool is_file = (sqe.op_flags & abi::kMapFile) != 0;
     const bool is_guard = (sqe.op_flags & abi::kMapGuard) != 0;
-    const bool is_lazy = (sqe.op_flags & abi::kMapLazy) != 0 && (!is_file || use_vma) && !is_shared;
+    bool is_lazy = (sqe.op_flags & abi::kMapLazy) != 0 && (!is_file || use_vma) && !is_shared;
     const uint32_t prot_bits = sqe.op_flags & (abi::kProtRead | abi::kProtWrite | abi::kProtExec);
     uint32_t map_flags = hal::kMapRead | hal::kMapWrite;
     if (prot_bits != 0) {
@@ -2466,6 +2466,8 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         if (reserve_bytes64 > max_lazy) return abi::kErrNoMem;
     }
     if (!is_lazy && !may_take(t, num_pages)) return abi::kErrNoMem;
+    // Nothing is swapped out during the call: what does not fit yet comes with the first touch of each page.
+    if (use_vma && !is_shared && num_pages > g_pmm.free_pages() && swap_free_slots() != 0 && swap_may_wait(process_of(t))) is_lazy = true;
     const size_t reserve_pages = num_pages + (is_guard ? 1u : 0u);
     const size_t map_bytes = static_cast<size_t>(map_bytes64);
     const size_t reserve_bytes = static_cast<size_t>(reserve_bytes64);

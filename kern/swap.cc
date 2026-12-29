@@ -761,12 +761,16 @@ bool swap_begin_fault_in(Task* t, hal::VirtAddr page_va) {
     return true;
 }
 
+// Servers never wait for memory, as others wait for them, nor does a process without swap.
+bool swap_may_wait(const Task& process) {
+    return !process.no_swap && !process.is_server && (process.caps & kCapServer) == 0 && process.slot != g_swap.owner_task_idx;
+}
+
 // no_page: an allocation for it failed already, also above the emergency reserve (the allocator keeps reserves of its own)
 bool swap_should_throttle(const Task* t, bool no_page) {
     if (!t || !g_swap.active || g_swap.stopping || g_swap.detached) return false;
     if (g_swap.used_slots >= g_swap.total_slots && !g_swap.out_busy) return false;
-    const Task& p = process_of(t);
-    if (p.no_swap || p.is_server || (p.caps & kCapServer) != 0 || p.slot == g_swap.owner_task_idx) return false;
+    if (!swap_may_wait(process_of(t))) return false;
     return no_page || g_pmm.free_pages() < kSwapEmergencyReserve;
 }
 
