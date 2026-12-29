@@ -2529,8 +2529,6 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     for (size_t s = 0; s < 32; ++s) child.sig_handlers[s] = parent->sig_handlers[s];
     child.sig_stack_top = caller->sig_stack_top;
     child.pending_sig_mask = 0;
-    child.in_signal = false;
-    (void)set_sig_uctx_va(child.slot, 0);
     child.blocked_futex_va = 0;
     child.vm.mmap_base = parent->vm.mmap_base;
     child.is_server = false;
@@ -2797,6 +2795,13 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
 
     if (g_hal->ctx_store) g_hal->ctx_store(&caller->ctx);
     child.ctx = caller->ctx;
+    // Forked in a signal handler, the child returns from it as well.
+    child.in_signal = caller->in_signal;
+    child.saved_sig_ctx = caller->saved_sig_ctx;
+    (void)set_sig_uctx_va(child.slot, get_sig_uctx_va(caller->slot)); // without it from saved_sig_ctx
+    child.saved_sleep_until = caller->saved_sleep_until;
+    child.saved_sleep_call = caller->saved_sleep_call;
+    child.saved_sleep_lazy = caller->saved_sleep_lazy;
     for (size_t i = 0; i < sizeof(child.name); ++i) child.name[i] = parent->name[i];
     release_task_strings(child);
     child.umask = parent->umask;
