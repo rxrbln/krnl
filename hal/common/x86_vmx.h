@@ -1261,6 +1261,9 @@ private:
         io->rip = ec.have_rip ? ec.rip : vmread(kVmcsGuestRip);
         const uint64_t raw_rflags = ec.have_rflags ? ec.rflags : vmread(kVmcsGuestRflags);
         io->rflags = vcpu.vm86_emul ? (raw_rflags & ~(hw::kEflagsIf | hw::kEflagsVm)) | (vcpu.vif ? hw::kEflagsIf : 0u) | vcpu.kept : raw_rflags;
+        // CR4.OSXSAVE is always masked in set_mode, so the shadow is authoritative.
+        if (io->exit.reason == abi::kVmExitCpuid && static_cast<uint32_t>(io->rax) == 1u)
+            io->osxsave = (vmread(kVmcsCr4Shadow) & hw::kCr4Osxsave) ? 2u : 1u;
         io->cr8 = static_cast<uint8_t>(vcpu.cr8 & 0xFu);
         const bool irq_en = vcpu.vm86_emul ? (vcpu.vif && !vcpu.sti_shadow) : (raw_rflags & hw::kEflagsIf) != 0;
         io->exit.irq_ready = (irq_en && vcpu.pending == 0 && ((ec.have_int_state ? ec.int_state : vmread(kVmcsGuestIntState)) & kShadow) == 0) ? 1u : 0u;

@@ -150,9 +150,11 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
             c &= ~bits(12, 26, 27, 28, 29); // FMA XSAVE OSXSAVE AVX F16C
         } else {
             c &= ~bits(27); // OSXSAVE reflects guest CR4, never the host value
-            abi::x86::VmRegs regs{};
-            if (const_cast<Cpu*>(this)->get_regs(regs)) {
-                if (regs.cr4 & kCr4Osxsave) c |= bits(27);
+            if (r.osxsave == 2u) c |= bits(27);
+            else if (!r.osxsave) {
+                // Older XSAVE-capable kernels did not return this bit on the exit.
+                abi::x86::VmRegs regs{};
+                if (const_cast<Cpu*>(this)->get_regs(regs) && (regs.cr4 & kCr4Osxsave)) c |= bits(27);
             }
         }
         c |= bits(31);

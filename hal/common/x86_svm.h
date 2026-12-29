@@ -724,6 +724,8 @@ struct AmdSvm {
         if (host_mc) asm volatile("int $18");
         io->rax = vmcb->rax; io->rbx = v.regs.rbx; io->rcx = v.regs.rcx; io->rdx = v.regs.rdx;
         io->rip = vmcb->rip; io->rflags = vmcb->rflags;
+        if (io->exit.reason == abi::kVmExitCpuid && static_cast<uint32_t>(io->rax) == 1u)
+            io->osxsave = (vmcb->cr4 & hw::kCr4Osxsave) ? 2u : 1u;
         io->cr8 = static_cast<uint8_t>(vmcb->v_tpr_irq & 0xFu);
         out->irq_ready = irq_ready() ? 1u : 0u;
         return true;

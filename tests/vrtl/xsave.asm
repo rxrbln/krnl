@@ -59,6 +59,18 @@ _start:
     cpuid
     test ecx, 1 << 27
     jz fail
+    mov eax, 0x600             ; clear OSXSAVE and query again on the same vCPU
+    mov cr4, eax
+    mov eax, 1
+    cpuid
+    test ecx, 1 << 27
+    jnz fail
+    mov eax, 0x40600
+    mov cr4, eax
+    mov eax, 1
+    cpuid
+    test ecx, 1 << 27
+    jz fail
     xor ecx, ecx
     xgetbv
     cmp eax, 1
