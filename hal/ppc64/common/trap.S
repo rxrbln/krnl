@@ -28,47 +28,57 @@
  *
  * Vector trampoline at 0x00000X00 saves r0 -> SPRG0, ctr -> SPRG1, then jumps here
  * in 64-bit Real Mode (MSR.SF=1, IR=0, DR=0; MSR.LE=1 on ppc64le via H_SET_MODE).
+ * The entries are aligned: clang takes the low three bits of a function's address for zero on ppc64 (BE).
  */
+.balign 8
 hal_vec_dsi:
     mtsprg  3, %r3
     li      %r3, 0x300
     b       hal_trap_common
 
+.balign 8
 hal_vec_dslb:
     mtsprg  3, %r3
     li      %r3, 0x380
     b       hal_trap_common
 
+.balign 8
 hal_vec_isi:
     mtsprg  3, %r3
     li      %r3, 0x400
     b       hal_trap_common
 
+.balign 8
 hal_vec_islb:
     mtsprg  3, %r3
     li      %r3, 0x480
     b       hal_trap_common
 
+.balign 8
 hal_vec_prog:
     mtsprg  3, %r3
     li      %r3, 0x700
     b       hal_trap_common
 
+.balign 8
 hal_vec_ext:
     mtsprg  3, %r3
     li      %r3, 0x500
     b       hal_trap_common
 
+.balign 8
 hal_vec_dec:
     mtsprg  3, %r3
     li      %r3, 0x900
     b       hal_trap_common
 
+.balign 8
 hal_vec_sc:
     mtsprg  3, %r3
     li      %r3, 0xC00
     b       hal_trap_common
 
+.balign 8
 hal_vec_trace:
     mtsprg  3, %r3
     li      %r3, 0xD00
