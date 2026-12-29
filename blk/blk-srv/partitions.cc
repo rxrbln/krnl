@@ -136,7 +136,6 @@ void read_mbr(const Reader& r, const uint8_t* sec0, usr::Vec<Partition>* out) {
             add(out, number++, at + p_off, p_cnt, "Logical", nullptr, disk);
         if (!next[part::kMbrEntTypeOff] || !abi::rd_le32(next + part::kMbrEntLbaOff)) break;
         const uint64_t next_at = static_cast<uint64_t>(extended) + abi::rd_le32(next + part::kMbrEntLbaOff);
-        if (next_at <= at) break;
         at = next_at;
     }
 }
