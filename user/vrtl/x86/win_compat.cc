@@ -352,7 +352,12 @@ void Win::register_compat() {
     k("CompareFileTime",           2, &Win::k32_compare_ft);
     k("FormatMessageA",            7, &Win::k32_format_message_a);
     k("SetEnvironmentVariableA",   2, &Win::k32_ret_one);
+    k("GetProfileStringA",         5, &Win::k32_get_profile_string_a);
+    k("GetSystemDefaultLangID",    0, &Win::k32_system_lang_id);
+    k("GetExitCodeThread",         2, &Win::k32_get_exit_code_thread);
+    k("WaitForMultipleObjectsEx",  5, &Win::k32_wait_multiple);
     k("GetProfileIntA",            3, &Win::k32_get_profile_int_a);
+    k("WriteProfileStringA",       3, &Win::k32_ret_one);
     k("VirtualLock",               2, &Win::k32_ret_one);
     k("VirtualUnlock",             2, &Win::k32_ret_one);
     k("UnhandledExceptionFilter",  1, &Win::k32_ret_zero);
@@ -370,6 +375,7 @@ void Win::register_compat() {
     k("MoveFileExA",               3, &Win::k32_move_file_ex_a);
     k("RemoveDirectoryA",          1, &Win::k32_remove_dir_a);
     k("SetVolumeLabelA",           2, &Win::k32_ret_one);
+    k("GetPrivateProfileIntA",     4, &Win::k32_get_private_profile_int_a);
     k("GetPrivateProfileStringA",  6, &Win::k32_get_private_profile_str_a);
     k("WritePrivateProfileStringA",4, &Win::k32_ret_one);
     k("GetComputerNameA",          2, &Win::k32_get_computer_name_a);
@@ -445,8 +451,13 @@ void Win::register_compat() {
     u("ClientToScreen",           2, &Win::u32_client_to_screen);
     u("ScreenToClient",           2, &Win::u32_screen_to_client);
     u("ClipCursor",               1, &Win::k32_ret_one);
+    u("GetClipCursor",            1, &Win::u32_get_clip_cursor);
     u("CreateCursor",             7, &Win::k32_ret_one);
     u("DestroyCursor",            1, &Win::k32_ret_one);
+    u("GetMenu",                   1, &Win::k32_ret_zero);
+    u("GetMessageTime",            0, &Win::k32_get_tick_count);
+    u("GetUpdateRect",             3, &Win::k32_ret_zero);
+    u("SetRectEmpty",              1, &Win::u32_set_rect_empty);
     u("SetRect",                  5, &Win::u32_set_rect);
     u("OffsetRect",               3, &Win::u32_offset_rect);
     u("PtInRect",                 3, &Win::u32_pt_in_rect);
@@ -498,6 +509,7 @@ void Win::register_compat() {
     u("MapVirtualKeyA",           2, &Win::u32_map_virtual_key_a);
     u("MessageBoxExA",            5, &Win::u32_message_box_ex_a);
     u("CharLowerA",               1, &Win::u32_char_lower_a);
+    u("CharUpperBuffA",           2, &Win::u32_char_upper_buff_a);
     u("CharUpperA",               1, &Win::u32_char_upper_a);
 
     // --- Missing gdi32.dll APIs ---
@@ -568,6 +580,17 @@ void Win::register_compat() {
     mm("timeSetEvent",           5, &Win::mm_time_set_event);
     mm("timeKillEvent",          1, &Win::mm_time_kill_event);
     mm("timeGetDevCaps",         2, &Win::mm_time_get_dev_caps);
+    mm("joySetCapture",          4, &Win::mm_joy_get_dev_caps_a);
+    mm("joyReleaseCapture",      1, &Win::mm_joy_get_dev_caps_a);
+    mm("mixerGetNumDevs",          0, &Win::k32_ret_zero);
+    mm("mmioOpenA",              3, &Win::mmio_open);
+    mm("mmioClose",              2, &Win::mmio_close);
+    mm("mmioSeek",               3, &Win::mmio_seek);
+    mm("mmioRead",               3, &Win::mmio_read);
+    mm("mmioGetInfo",            3, &Win::mmio_info);
+    mm("mmioDescend",            4, &Win::mmio_descend);
+    mm("mmioAscend",             3, &Win::mmio_ascend);
+    mm("midiOutGetNumDevs",        0, &Win::k32_ret_zero);
     mm("joyGetNumDevs",          0, &Win::k32_ret_zero);
     mm("joyGetDevCapsA",         3, &Win::mm_joy_get_dev_caps_a);
     mm("waveOutOpen",            6, &Win::k32_ret_one); // MMSYSERR_ERROR -> forces DirectSound path!
@@ -577,6 +600,7 @@ void Win::register_compat() {
     mm("waveOutWrite",           3, &Win::k32_ret_zero);
     mm("waveOutReset",           1, &Win::k32_ret_zero);
     mm("waveOutSetVolume",       2, &Win::k32_ret_zero);
+    mm("waveOutGetVolume",       2, &Win::mm_wave_out_get_volume);
     mm("waveOutGetID",           2, &Win::k32_ret_zero);
     register_api("winmm.dll",    "PlaySoundA",                2, 3, &Win::k32_ret_one);
     register_api("comctl32.dll", "InitCommonControls",       17, 0, &Win::k32_ret_zero);
@@ -1384,14 +1408,52 @@ uint32_t Win::k32_get_computer_name_a(Machine&, abi::x86::VmRegs& regs) {
     return 1u;
 }
 
+uint32_t Win::k32_get_profile_string_a(Machine&, abi::x86::VmRegs& regs) {
+    return write_cstr(arg(regs, 3), arg(regs, 4), read_cstr(arg(regs, 2)));
+}
+
+uint32_t Win::k32_system_lang_id(Machine&, abi::x86::VmRegs&) {
+    return 0x0409u; // English (United States)
+}
+
+uint32_t Win::k32_get_exit_code_thread(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* h = get_handle(arg(regs, 0), HandleKind::kThread);
+    const uint32_t dst = arg(regs, 1);
+    if (!h || h->aux0 >= _threads.size() || !dst || !gptr(dst, 4)) return 0;
+    const GuestThread& gt = _threads[h->aux0];
+    wr32(dst, gt.exited ? gt.exit_code : 259u /* STILL_ACTIVE */);
+    return 1;
+}
+
+uint32_t Win::u32_get_clip_cursor(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t dst = arg(regs, 0);
+    if (!dst || !gptr(dst, 16)) return 0;
+    wr32(dst, 0); wr32(dst + 4, 0);
+    wr32(dst + 8, _dd_width); wr32(dst + 12, _dd_height);
+    return 1;
+}
+
+uint32_t Win::u32_set_rect_empty(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t dst = arg(regs, 0);
+    if (!dst || !gptr(dst, 16)) return 0;
+    memset(gptr(dst, 16), 0, 16);
+    return 1;
+}
+
+uint32_t Win::k32_get_private_profile_int_a(Machine&, abi::x86::VmRegs& regs) {
+    const auto value = profile_value(arg(regs, 0), arg(regs, 1), arg(regs, 3));
+    return value.empty() ? arg(regs, 2) : static_cast<uint32_t>(strtoul(value.c_str(), nullptr, 0));
+}
+
 uint32_t Win::k32_get_private_profile_str_a(Machine&, abi::x86::VmRegs& regs) {
-    const std::string app = to_lower(read_cstr(arg(regs, 0)));
-    const std::string key = to_lower(read_cstr(arg(regs, 1)));
-    const std::string def = read_cstr(arg(regs, 2));
-    const uint32_t dst = arg(regs, 3);
-    const uint32_t cap = arg(regs, 4);
-    const std::string fname = read_cstr(arg(regs, 5));
-    std::string result = def;
+    const auto value = profile_value(arg(regs, 0), arg(regs, 1), arg(regs, 5), read_cstr(arg(regs, 2)));
+    return write_cstr(arg(regs, 3), arg(regs, 4), value);
+}
+
+std::string Win::profile_value(uint32_t section, uint32_t name, uint32_t file, std::string result) {
+    const auto app = to_lower(read_cstr(section));
+    const auto key = to_lower(read_cstr(name));
+    const auto fname = read_cstr(file);
     if (!fname.empty() && !app.empty() && !key.empty()) {
         int fd = win_open(fname, O_RDONLY, 0, false);
         if (fd >= 0) {
@@ -1434,7 +1496,7 @@ uint32_t Win::k32_get_private_profile_str_a(Machine&, abi::x86::VmRegs& regs) {
             }
         }
     }
-    return write_cstr(dst, cap, result);
+    return result;
 }
 
 uint32_t Win::k32_duplicate_handle(Machine&, abi::x86::VmRegs& regs) {
@@ -1646,6 +1708,104 @@ uint32_t Win::mm_time_get_dev_caps(Machine&, abi::x86::VmRegs& regs) {
     wr32(va + 0u, 1u);         // wPeriodMin = 1 ms
     wr32(va + 4u, 1000000u);   // wPeriodMax = 1,000,000 ms
     return 0u;                 // TIMERR_NOERROR
+}
+
+// Read-only WinMM memory streams (FOURCC_MEM). Offsets are relative to
+// pchBuffer. A sample header can be mapped without the whole data chunk.
+uint32_t Win::mmio_open(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t info = arg(regs, 1);
+    if (!gptr(info, 72) || rd32(info + 4) != 0x204d454du) return 0;
+    HandleObj o;
+    o.kind = HandleKind::kMmio;
+    o.aux0 = rd32(info + 24);
+    o.aux1 = rd32(info + 20);
+    if (!gptr(o.aux0, o.aux1)) return 0;
+    return alloc_handle(std::move(o));
+}
+
+uint32_t Win::mmio_close(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t h = arg(regs, 0);
+    if (!get_handle(h, HandleKind::kMmio)) return 5;
+    close_handle(h);
+    return 0;
+}
+
+uint32_t Win::mmio_info(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t h = arg(regs, 0), info = arg(regs, 1);
+    HandleObj* o = get_handle(h, HandleKind::kMmio);
+    if (!o || !gptr(info, 72)) return 5;
+    memset(gptr(info, 72), 0, 72);
+    wr32(info + 4, 0x204d454du);
+    wr32(info + 20, o->aux1);
+    wr32(info + 24, o->aux0);
+    wr32(info + 28, o->aux0 + o->aux2);
+    wr32(info + 32, o->aux0 + o->aux1);
+    wr32(info + 36, o->aux0 + o->aux1);
+    wr32(info + 68, h);
+    return 0;
+}
+
+uint32_t Win::mmio_seek(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* o = get_handle(arg(regs, 0), HandleKind::kMmio);
+    const uint32_t origin = arg(regs, 2);
+    if (!o || origin > 2) return 0xffffffffu;
+    int64_t pos = origin == 2 ? o->aux1 : (origin == 1 ? o->aux2 : 0);
+    pos += static_cast<int32_t>(arg(regs, 1));
+    if (pos < 0 || pos > o->aux1) return 0xffffffffu;
+    o->aux2 = static_cast<uint32_t>(pos);
+    return o->aux2;
+}
+
+uint32_t Win::mmio_read(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* o = get_handle(arg(regs, 0), HandleKind::kMmio);
+    if (!o) return 0xffffffffu;
+    uint32_t n = arg(regs, 2);
+    if (n > o->aux1 - o->aux2) n = o->aux1 - o->aux2;
+    uint8_t* dst = gptr(arg(regs, 1), n);
+    if (!dst) return 0xffffffffu;
+    memmove(dst, gptr(o->aux0 + o->aux2, n), n);
+    o->aux2 += n;
+    return n;
+}
+
+uint32_t Win::mmio_ascend(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* o = get_handle(arg(regs, 0), HandleKind::kMmio);
+    const uint32_t ck = arg(regs, 1);
+    if (!o || !gptr(ck, 20)) return 5;
+    const uint32_t size = rd32(ck + 4);
+    const uint64_t end = static_cast<uint64_t>(rd32(ck + 12)) + size + (size & 1u);
+    if (end > o->aux1) return 263;
+    o->aux2 = static_cast<uint32_t>(end);
+    return 0;
+}
+
+uint32_t Win::mmio_descend(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* o = get_handle(arg(regs, 0), HandleKind::kMmio);
+    const uint32_t ck = arg(regs, 1), parent = arg(regs, 2), flags = arg(regs, 3);
+    if (!o || !gptr(ck, 20) || (parent && !gptr(parent, 20))) return 5;
+    uint32_t end = o->aux1;
+    if (parent) {
+        const uint64_t limit = static_cast<uint64_t>(rd32(parent + 12)) + rd32(parent + 4);
+        if (limit < end) end = static_cast<uint32_t>(limit);
+    }
+    constexpr uint32_t riff = 0x46464952, list = 0x5453494c;
+    const uint32_t wanted = (flags & 0x20) ? riff : (flags & 0x40) ? list : rd32(ck);
+    uint32_t pos = o->aux2;
+    while (pos <= end && end - pos >= 8) {
+        const uint32_t p = o->aux0 + pos, id = rd32(p), size = rd32(p + 4);
+        const bool group = id == riff || id == list;
+        if (group && (size < 4 || end - pos < 12)) break;
+        const uint32_t type = group ? rd32(p + 8) : 0;
+        if (!(flags & 0x70) || (wanted == id && (!(flags & 0x60) || type == rd32(ck + 8)))) {
+            wr32(ck, id); wr32(ck + 4, size); wr32(ck + 8, type);
+            wr32(ck + 12, pos + 8); wr32(ck + 16, 0);
+            o->aux2 = pos + (group ? 12 : 8);
+            return 0;
+        }
+        if (size > end - pos - 8) break;
+        pos += 8 + size + (size & 1u);
+    }
+    return 265; // MMIOERR_CHUNKNOTFOUND
 }
 
 uint32_t Win::mm_joy_get_dev_caps_a(Machine&, abi::x86::VmRegs&) { return 165u; /* JOYERR_UNPLUGGED */ }
@@ -3717,6 +3877,23 @@ uint32_t Win::u32_char_lower_a(Machine&, abi::x86::VmRegs& regs) {
         if (c >= 'A' && c <= 'Z') wr8(va + i, static_cast<uint8_t>(c + 32u));
     }
     return va;
+}
+
+uint32_t Win::mm_wave_out_get_volume(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t dst = arg(regs, 1);
+    if (!dst || !gptr(dst, 4)) return 11u;
+    wr32(dst, 0xffffffffu);
+    return 0;
+}
+
+uint32_t Win::u32_char_upper_buff_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t n = arg(regs, 1);
+    uint8_t* p = gptr(arg(regs, 0), n);
+    if (!p) return 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (p[i] >= 'a' && p[i] <= 'z') p[i] -= 32;
+    }
+    return n;
 }
 
 uint32_t Win::u32_char_upper_a(Machine&, abi::x86::VmRegs& regs) {

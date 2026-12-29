@@ -142,6 +142,7 @@ public:
     enum class HandleKind : uint8_t {
         kNone = 0, kFile, kMapping, kEvent, kMutex, kSemaphore, kFind, kRegKey,
         kWindow, kDc, kBitmap, kFont, kBrush, kPen, kResource, kRegion, kPalette, kThread,
+        kMmio,
         kSocket,
         kDDraw, kDSurface, kDPalette, kDClipper, kD3D7, kD3DDevice7, kD3DVertexBuf7, kGlContext, kDSound, kDSBuffer, kDInput, kDIDevice,
     };
@@ -232,6 +233,7 @@ public:
         HandleKind kind = HandleKind::kNone;
         int fd = -1;
         uint32_t aux0 = 0, aux1 = 0, aux2 = 0;
+        uint32_t mouse_sequence = 0;
         uint32_t temp_bmp = 0u;
         int32_t  rgn_l = 0, rgn_t = 0, rgn_r = 0, rgn_b = 0; // kRegion rect
         uint32_t text_color = 0x00000000u; // COLORREF (0x00BBGGRR), Win32 default black
@@ -492,10 +494,21 @@ private:
     uint32_t k32_get_std_handle(Machine&, abi::x86::VmRegs&);
     uint32_t k32_write_console_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_module_handle_a(Machine&, abi::x86::VmRegs&);
+    std::string module_path(const std::string& path, const std::string& name) const;
     uint32_t k32_get_module_filename_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_load_library_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_free_library(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_proc_address(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_command_line_w(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_char_upper_buff_a(Machine&, abi::x86::VmRegs&);
+    uint32_t mmio_open(Machine&, abi::x86::VmRegs&);
+    uint32_t mmio_close(Machine&, abi::x86::VmRegs&);
+    uint32_t mmio_seek(Machine&, abi::x86::VmRegs&);
+    uint32_t mmio_read(Machine&, abi::x86::VmRegs&);
+    uint32_t mmio_info(Machine&, abi::x86::VmRegs&);
+    uint32_t mmio_descend(Machine&, abi::x86::VmRegs&);
+    uint32_t mmio_ascend(Machine&, abi::x86::VmRegs&);
+    uint32_t mm_wave_out_get_volume(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_command_line_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_env_strings_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_free_env_strings_a(Machine&, abi::x86::VmRegs&);
@@ -563,6 +576,8 @@ private:
 
     // advapi32
     uint32_t adv_reg_open_a(Machine&, abi::x86::VmRegs&);
+    uint32_t adv_reg_create_legacy_a(Machine&, abi::x86::VmRegs&);
+    uint32_t reg_create(uint32_t hkey, uint32_t sub_va, uint32_t out_va, uint32_t disp_va);
     uint32_t adv_reg_create_a(Machine&, abi::x86::VmRegs&);
     uint32_t adv_reg_query_a(Machine&, abi::x86::VmRegs&);
     uint32_t adv_reg_set_a(Machine&, abi::x86::VmRegs&);
@@ -586,6 +601,7 @@ private:
     uint32_t u32_get_client_rect(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_window_rect(Machine&, abi::x86::VmRegs&);
     uint32_t u32_adjust_window_rect(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_keyboard_type(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_system_metrics(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_async_key_state(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_cursor_pos(Machine&, abi::x86::VmRegs&);
@@ -981,6 +997,13 @@ private:
     uint32_t k32_compare_ft(Machine&, abi::x86::VmRegs&);
     uint32_t k32_format_message_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_profile_int_a(Machine&, abi::x86::VmRegs&);
+    std::string profile_value(uint32_t section, uint32_t key, uint32_t file, std::string result = {});
+    uint32_t k32_get_profile_string_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_system_lang_id(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_exit_code_thread(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_clip_cursor(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_set_rect_empty(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_private_profile_int_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_private_profile_str_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_computer_name_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_duplicate_handle(Machine&, abi::x86::VmRegs&);
@@ -1239,6 +1262,12 @@ private:
     uint32_t _createstruct_pool_va = 0;
     uint32_t _createstruct_slot = 0;
     int32_t _cursor_x = 320, _cursor_y = 240;
+    int32_t _host_x = -1, _host_y = -1;
+    bool _cursor_warped = false;
+    struct MouseRecord { uint32_t offset, value, time; };
+    static constexpr uint32_t kMouseQueue = 128;
+    MouseRecord _mouse_records[kMouseQueue]{};
+    uint32_t _mouse_sequence = 0;
     uint8_t _key_state[256]{};
     bool _quit_posted = false;
     uint32_t _quit_code = 0;

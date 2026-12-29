@@ -161,8 +161,21 @@ void Win::pump_window_events() {
             return;
         }
         if (e.type == static_cast<uint16_t>(abi::WmEvType::kPointerMove)) {
-            _cursor_x = e.a;
-            _cursor_y = e.b;
+            const int32_t dx = _host_x < 0 ? 0 : e.a - _host_x;
+            const int32_t dy = _host_y < 0 ? 0 : e.b - _host_y;
+            _host_x = e.a;
+            _host_y = e.b;
+            if (dx) _mouse_records[_mouse_sequence++ % kMouseQueue] = {0, static_cast<uint32_t>(dx), now_ms};
+            if (dy) _mouse_records[_mouse_sequence++ % kMouseQueue] = {4, static_cast<uint32_t>(dy), now_ms};
+            // SetCursorPos moves the guest pointer only. Keep the offset
+            // across reports until the next warp or display mode change.
+            if (_cursor_warped) {
+                _cursor_x += dx;
+                _cursor_y += dy;
+            } else {
+                _cursor_x = e.a;
+                _cursor_y = e.b;
+            }
             int32_t lx = _cursor_x, ly = _cursor_y;
             const uint32_t mh = mouse_target(_cursor_x, _cursor_y, lx, ly);
             const uint32_t lp = (static_cast<uint32_t>(ly & 0xFFFF) << 16) | static_cast<uint32_t>(lx & 0xFFFF);
@@ -170,8 +183,12 @@ void Win::pump_window_events() {
             return;
         }
         if (e.type == static_cast<uint16_t>(abi::WmEvType::kPointerBtn)) {
-            _cursor_x = e.c;
-            _cursor_y = e.d;
+            if (!_cursor_warped) {
+                _cursor_x = e.c;
+                _cursor_y = e.d;
+            }
+            _host_x = e.c;
+            _host_y = e.d;
             const bool down = e.b != 0;
             int32_t lx = _cursor_x, ly = _cursor_y;
             const uint32_t mh = mouse_target(_cursor_x, _cursor_y, lx, ly);
@@ -179,6 +196,7 @@ void Win::pump_window_events() {
             uint32_t msg = 0;
             if (e.a == 0) { msg = down ? kWmLButtonDown : kWmLButtonUp; _key_state[0x01] = down ? 0x80u : 0u; }
             else if (e.a == 1) { msg = down ? kWmRButtonDown : kWmRButtonUp; _key_state[0x02] = down ? 0x80u : 0u; }
+            if (msg) _mouse_records[_mouse_sequence++ % kMouseQueue] = {12u + static_cast<uint32_t>(e.a), down ? 128u : 0u, now_ms};
             if (mh && msg) push_msg({mh, msg, down ? 1u : 0u, lp, now_ms, _cursor_x, _cursor_y, 0});
         }
     };
@@ -380,6 +398,7 @@ void Win::register_user32() {
     u("GetWindowRect",       2, &Win::u32_get_window_rect);
     u("AdjustWindowRect",    3, &Win::u32_adjust_window_rect);
     u("GetSystemMetrics",    1, &Win::u32_get_system_metrics);
+    u("GetKeyboardType",     1, &Win::u32_get_keyboard_type);
     u("GetAsyncKeyState",    1, &Win::u32_get_async_key_state);
     u("GetKeyState",         1, &Win::u32_get_async_key_state);
     u("GetCursorPos",        1, &Win::u32_get_cursor_pos);
@@ -981,10 +1000,20 @@ uint32_t Win::u32_get_window_rect(Machine&, abi::x86::VmRegs& regs) {
 }
 uint32_t Win::u32_adjust_window_rect(Machine&, abi::x86::VmRegs&) { return 1u; }
 
+uint32_t Win::u32_get_keyboard_type(Machine&, abi::x86::VmRegs& regs) {
+    switch (arg(regs, 0)) {
+        case 0: return 4; // Enhanced 101/102-key keyboard
+        case 2: return 12; // Function keys
+        default: return 0;
+    }
+}
+
 uint32_t Win::u32_get_system_metrics(Machine&, abi::x86::VmRegs& regs) {
     switch (arg(regs, 0)) {
     case 0u: return _dd_width;  // SM_CXSCREEN
     case 1u: return _dd_height; // SM_CYSCREEN
+    case 19u: return 1u; // SM_MOUSEPRESENT
+    case 43u: return 3u; // SM_CMOUSEBUTTONS
     default: return 0u;
     }
 }
@@ -1003,6 +1032,7 @@ uint32_t Win::u32_get_cursor_pos(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::u32_set_cursor_pos(Machine&, abi::x86::VmRegs& regs) {
+    _cursor_warped = _host_x >= 0;
     _cursor_x = static_cast<int32_t>(arg(regs, 0));
     _cursor_y = static_cast<int32_t>(arg(regs, 1));
     return 1u;
