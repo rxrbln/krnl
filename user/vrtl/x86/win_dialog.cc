@@ -141,18 +141,27 @@ std::string read_dlg_sz_or_ord(const Win& w, uint32_t base, uint32_t& off, uint3
 void Win::register_dialogs() {
     auto u = [&](const char* name, uint8_t n, ApiFn fn) { return register_api("user32.dll", name, 0, n, fn); };
     u("DialogBoxParamA",     5, &Win::u32_dialog_box_param_a);
+    u("DialogBoxParamW",     5, &Win::u32_dialog_box_param_w);
     u("CreateDialogParamA",  5, &Win::u32_create_dialog_param_a);
     u("EndDialog",           2, &Win::u32_end_dialog);
     _def_dlg_proc_va = u("DefDlgProcA", 4, &Win::u32_def_dlg_proc_a);
+    u("DefDlgProcW",         4, &Win::u32_def_dlg_proc_a);
     u("IsDialogMessageA",    2, &Win::u32_is_dialog_message_a);
+    u("IsDialogMessageW",    2, &Win::u32_is_dialog_message_a);
     u("GetDlgItem",          2, &Win::u32_get_dlg_item);
     u("GetDlgCtrlID",        1, &Win::u32_get_dlg_ctrl_id);
     u("GetDlgItemTextA",     4, &Win::u32_get_dlg_item_text_a);
     u("SetDlgItemTextA",     3, &Win::u32_set_dlg_item_text_a);
     u("SendDlgItemMessageA", 5, &Win::u32_send_dlg_item_msg_a);
+    u("CheckDlgButton",      3, &Win::u32_check_dlg_button);
+    u("IsDlgButtonChecked",  2, &Win::u32_is_dlg_button_checked);
+    u("CheckRadioButton",    4, &Win::u32_check_radio_button);
 }
 
-uint32_t Win::u32_dialog_box_param_a(Machine&, abi::x86::VmRegs& regs) {
+uint32_t Win::u32_dialog_box_param_a(Machine&, abi::x86::VmRegs& regs) { return u32_dialog_box_common(regs, false); }
+uint32_t Win::u32_dialog_box_param_w(Machine&, abi::x86::VmRegs& regs) { return u32_dialog_box_common(regs, true); }
+
+uint32_t Win::u32_dialog_box_common(abi::x86::VmRegs& regs, bool wide) {
     const uint32_t hinst     = arg(regs, 0);
     const uint32_t tmpl_arg  = arg(regs, 1);
     const uint32_t dlg_proc  = arg(regs, 3);
@@ -160,7 +169,7 @@ uint32_t Win::u32_dialog_box_param_a(Machine&, abi::x86::VmRegs& regs) {
 
     std::string rname;
     uint32_t nid = 0;
-    if (tmpl_arg < 0x10000u) nid = tmpl_arg; else rname = read_cstr(tmpl_arg);
+    if (tmpl_arg < 0x10000u) nid = tmpl_arg; else rname = wide ? read_wstr_ascii(tmpl_arg) : read_cstr(tmpl_arg);
     if (_dlg_stack.size() >= 16u) return 0xFFFFFFFFu;
     uint32_t rsz = 0;
     const uint32_t rva = find_pe_resource(hinst, 5u /* RT_DIALOG */, {}, nid, rname, rsz);
@@ -557,9 +566,47 @@ void Win::maybe_render_active_dialog(bool force) {
     }
 }
 
-uint32_t Win::u32_message_box_a(Machine&, abi::x86::VmRegs& regs) {
-    const std::string text = read_cstr(arg(regs, 1), 2048u);
-    const std::string cap  = read_cstr(arg(regs, 2), 256u);
+uint32_t Win::u32_message_box_a(Machine&, abi::x86::VmRegs& regs) { return u32_message_box_common(regs, false); }
+uint32_t Win::u32_message_box_w(Machine&, abi::x86::VmRegs& regs) { return u32_message_box_common(regs, true); }
+
+uint32_t Win::u32_check_dlg_button(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hdlg = arg(regs, 0), id = arg(regs, 1), chk = arg(regs, 2);
+    for (DialogState& d : _dlg_stack) {
+        if (d.hdlg != hdlg) continue;
+        for (DlgCtrl& c : d.ctrls) {
+            if (c.id == id) { c.checked = (chk != 0u); d.dirty = true; return 1u; }
+        }
+    }
+    return 1u;
+}
+
+uint32_t Win::u32_is_dlg_button_checked(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hdlg = arg(regs, 0), id = arg(regs, 1);
+    for (const DialogState& d : _dlg_stack) {
+        if (d.hdlg != hdlg) continue;
+        for (const DlgCtrl& c : d.ctrls) {
+            if (c.id == id) return c.checked ? 1u : 0u;
+        }
+    }
+    return 0u;
+}
+
+uint32_t Win::u32_check_radio_button(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hdlg = arg(regs, 0), first = arg(regs, 1), last = arg(regs, 2), check = arg(regs, 3);
+    for (DialogState& d : _dlg_stack) {
+        if (d.hdlg != hdlg) continue;
+        for (DlgCtrl& c : d.ctrls) {
+            if (c.id >= first && c.id <= last) c.checked = (c.id == check);
+        }
+        d.dirty = true;
+        return 1u;
+    }
+    return 1u;
+}
+
+uint32_t Win::u32_message_box_common(abi::x86::VmRegs& regs, bool wide) {
+    const std::string text = wide ? read_wstr_ascii(arg(regs, 1), 2048u) : read_cstr(arg(regs, 1), 2048u);
+    const std::string cap  = wide ? read_wstr_ascii(arg(regs, 2), 256u) : read_cstr(arg(regs, 2), 256u);
     const uint32_t utype   = arg(regs, 3);
     fprintf(stderr, "vrtl[win:MsgBox] [%s]: %s\n", cap.c_str(), text.c_str());
 

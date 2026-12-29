@@ -436,7 +436,7 @@ extern "C" int main(int argc, char** argv) {
             fprintf(stderr, "vrtl: program %s\n", Machine::stop_name(stop));
             return 1;
         }
-        if (!boot_mbr && Win::is_pe32(argv[optind])) {
+        if (!boot_mbr && (Win::is_pe32(argv[optind]) || Win::is_ne16(argv[optind]))) {
             abi::VmCaps caps{};
             const bool has_hw = !software && Vm::query(caps) && caps.backend != abi::kVmBackendNone &&
                                 (caps.caps & (abi::kVmCapProtected32 | abi::kVmCapUser32));

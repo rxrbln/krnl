@@ -714,13 +714,13 @@ uint32_t Win::emit_thunk_stub(uint32_t id, uint8_t arg_count, bool is_cdecl) {
 Win::ThunkMode Win::classify_thunk_mode(ApiFn fn) {
     if (fn == &Win::dx_did_enum_objects) return Win::ThunkMode::kFull;
     if (fn == &Win::k32_create_thread || fn == &Win::k32_exit_thread || fn == &Win::k32_load_library_a ||
-        fn == &Win::u32_set_window_pos || fn == &Win::u32_set_focus || fn == &Win::u32_create_window_ex_a || fn == &Win::u32_get_message_a ||
+        fn == &Win::u32_set_window_pos || fn == &Win::u32_set_focus || fn == &Win::u32_create_window_ex_a || fn == &Win::u32_create_window_ex_w || fn == &Win::u32_get_message_a ||
         fn == &Win::u32_dispatch_message_a || fn == &Win::u32_send_message_a || fn == &Win::u32_wait_message ||
         fn == &Win::u32_msg_wait_for_multiple || fn == &Win::u32_call_wndproc_a ||
-        fn == &Win::u32_dialog_box_param_a || fn == &Win::u32_create_dialog_param_a || fn == &Win::u32_end_dialog ||
+        fn == &Win::u32_dialog_box_param_a || fn == &Win::u32_dialog_box_param_w || fn == &Win::u32_create_dialog_param_a || fn == &Win::u32_end_dialog ||
         fn == &Win::u32_def_dlg_proc_a || fn == &Win::u32_is_dialog_message_a ||
         fn == &Win::u32_set_dlg_item_text_a || fn == &Win::u32_get_dlg_item_text_a ||
-        fn == &Win::u32_send_dlg_item_msg_a || fn == &Win::u32_message_box_a || fn == &Win::u32_message_box_ex_a ||
+        fn == &Win::u32_send_dlg_item_msg_a || fn == &Win::u32_message_box_a || fn == &Win::u32_message_box_w || fn == &Win::u32_message_box_ex_a ||
         fn == &Win::dx_dd_enum_display_modes || fn == &Win::dx_ddraw_enum_a || fn == &Win::dx_ddraw_enum_ex_a ||
         fn == &Win::dx_di_enum_devices || fn == &Win::dx_d3d7_enum_devices || fn == &Win::dx_d3d7_enum_zbuffer ||
         fn == &Win::legacy_enum || fn == &Win::d3d_dev_enum_tex_formats) {
@@ -913,6 +913,7 @@ uint32_t Win::last_error() const {
 }
 
 bool Win::user_segment(uint16_t sel, abi::x86::VmSeg& out) const {
+    if (_win16 && win16_lookup_seg(sel, out)) return true;
     const uint16_t idx = sel & 0xFFFCu;
     if (_cur_thread < _threads.size() && idx == (_threads[_cur_thread].fs_sel & 0xFFFCu)) {
         const uint32_t teb = _threads[_cur_thread].teb_va ? _threads[_cur_thread].teb_va : kTebVa;
@@ -1054,6 +1055,10 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
         fprintf(stderr, "vrtl[win]: mode=%s backend=%s\n",
                 _hw_vmx_svm ? "hw-vm" : (_hw_user32 ? "hw-user32" : "software"),
                 abi::vm_backend_name(_vm.caps().backend));
+    }
+
+    if (is_ne16(_exe_path.c_str())) {
+        return start_win16(machine, path, argc, argv);
     }
 
     // Emit callback return sentinel stub:
@@ -1486,6 +1491,12 @@ bool Win::user_exception(abi::x86::VmRegs& r, uint32_t code, uint32_t address, b
 
 bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/) {
     const uint32_t id = static_cast<uint32_t>(regs.rax);
+    if (id == kApiWin16CbReturn) {
+        return win16_callback_return(machine, regs);
+    }
+    if (id >= kApiWin16Base && id < kApiWin16Base + 0x10000u) {
+        return win16_dispatch(machine, regs, id - kApiWin16Base);
+    }
     if (id == kApiCallbackReturn) {
         // Discard SEH frames that unwound out of their handler via longjmp/RtlUnwind.
         while (!_cb_frames.empty() && _cb_frames.back().exception_context &&
@@ -1598,6 +1609,7 @@ bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/
 }
 
 int Win::user_syscall_fast(Machine& machine, abi::x86::VmRun& run) {
+    if (_win16) return 0;
     if (!_hw_vmx_svm) return 0;
     const uint32_t id = static_cast<uint32_t>(run.rax);
     if (id >= _thunks.size()) return 0; // sentinel (callback return / thread exit / dialog loop) or invalid

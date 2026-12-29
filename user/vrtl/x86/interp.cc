@@ -110,6 +110,9 @@ bool Interpreter::read_desc(uint16_t sel, abi::x86::VmSeg& out, bool system16, b
         out = {sel, 0, 0, 0};
         return true;
     }
+    if (_machine.firmware() && _machine.firmware()->linux_user()) {
+        return _machine.firmware()->user_segment(sel, out);
+    }
     if (_machine.firmware() && _machine.firmware()->protected_mode()) {
         if ((sel & 0xFFFCu) == 0x0040u) {
             out = {sel, static_cast<uint16_t>(kSegData16 | 0x60u), 0xFFFFu, 0x400u};
@@ -2508,8 +2511,8 @@ void Interpreter::set_shape() {
         _shape_cache.user_size == user_size &&
         memcmp(_shape_cache.segs, &_g.cs, sizeof(_shape_cache.segs)) == 0) {
         _state.dispatch_tag = _jit.dispatch_tag_for(
-            (is_linux_user || _mode == 8) ? 0u : static_cast<uint32_t>(_g.cs.base),
-            (is_linux_user || _mode == 8) ? 0xFFFFFFFFu : _g.cs.limit,
+            ((is_linux_user && _g.cs.base == 0) || _mode == 8) ? 0u : static_cast<uint32_t>(_g.cs.base),
+            ((is_linux_user && _g.cs.base == 0) || _mode == 8) ? 0xFFFFFFFFu : _g.cs.limit,
             _shape);
         return;
     }
@@ -2554,7 +2557,8 @@ void Interpreter::set_shape() {
             if (s.base == 0) shape.flat = static_cast<uint8_t>(shape.flat | (1u << i));
         }
         _state.dispatch = _jit.dispatch_table();
-        _state.dispatch_tag = _jit.dispatch_tag_for(0, 0xFFFFFFFFu, shape);
+        _state.dispatch_tag = _jit.dispatch_tag_for(_g.cs.base ? static_cast<uint32_t>(_g.cs.base) : 0u,
+                                                    _g.cs.base ? _g.cs.limit : 0xFFFFFFFFu, shape);
         _shape = shape;
         save_cache();
         return;
@@ -2569,7 +2573,8 @@ void Interpreter::set_shape() {
         JitShape shape{8, 8, 0x0Fu, static_cast<uint8_t>(_cpl ? 128u : 0u)};
         if (_machine.vm().software() && !(_g.cr0 & kCr0Ts)) shape.direct |= 8u;
         _state.dispatch = _jit.dispatch_table();
-        _state.dispatch_tag = _jit.dispatch_tag_for(0, 0xFFFFFFFFu, shape);
+        _state.dispatch_tag = _jit.dispatch_tag_for(_g.cs.base ? static_cast<uint32_t>(_g.cs.base) : 0u,
+                                                    _g.cs.base ? _g.cs.limit : 0xFFFFFFFFu, shape);
         _shape = shape;
         save_cache();
         return;

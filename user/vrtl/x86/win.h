@@ -27,6 +27,8 @@ public:
 
     // True when `path` is a valid 32-bit x86 (i386) PE32 executable ("MZ" + "PE\0\0" + 0x014C + 0x010B).
     static bool is_pe32(const char* path);
+    // True when `path` is a valid 16-bit Windows NE executable ("MZ" + "NE").
+    static bool is_ne16(const char* path);
 
     bool start(Machine& machine, const char* path, int argc, char* const* argv);
     void add_drive(char letter, const char* host_path, bool is_cdrom = false, bool read_only = false);
@@ -70,6 +72,8 @@ public:
     static constexpr uint32_t kApiCallbackReturn = 0x00FFFFFFu;
     static constexpr uint32_t kApiThreadExit     = 0x00FFFFFEu;
     static constexpr uint32_t kApiDialogLoop     = 0x00FFFFFDu;
+    static constexpr uint32_t kApiWin16CbReturn  = 0x00FFFFFCu;
+    static constexpr uint32_t kApiWin16Base      = 0x00FE0000u;
 
     // Guest memory accessors (bounds-checked against _arena_size)
     uint8_t* gptr(uint32_t va, uint32_t len = 1u) const;
@@ -100,6 +104,8 @@ public:
     uint32_t register_com_method(const char* label, uint8_t arg_count, ApiFn fn);
     uint32_t alloc_com_vtable(const std::vector<uint32_t>& method_stubs);
     uint32_t resolve_api(const std::string& dll_lower, const std::string& name, uint16_t ordinal, bool allow_stub = true);
+
+    uint32_t win16_far_to_va(uint16_t sel, uint16_t off) const;
 
     // Guest stdcall callback chaining (WndProc / DllMain without nested interpreter recursion)
     void invoke_callback(abi::x86::VmRegs& regs, uint32_t fn_va, const uint32_t* args, uint32_t n_args, bool preserve_eax = false);
@@ -238,6 +244,7 @@ public:
         uint32_t width = 0, height = 0, bpp = 8, pitch = 0;
         bool     top_down = false;
         bool     owns_bits = true;
+        bool     mono = false;
         uint32_t palette[256]{}; // 0x00RRGGBB
     };
     struct HandleObj {
@@ -256,6 +263,8 @@ public:
         uint32_t pen_h = 0x80000007u;      // BLACK_PEN (Win32 default)
         int32_t  cur_x = 0, cur_y = 0;     // current pen position for kDc
         uint32_t map_mode = 1u;            // MM_TEXT = 1 for kDc
+        uint32_t rop2 = 13u;               // R2_COPYPEN = 13 for kDc
+        int32_t  brush_org_x = 0, brush_org_y = 0;
         uint32_t key_sequence = 0;
         bool flag0 = false, flag1 = false;
         std::string str0;
@@ -304,9 +313,15 @@ public:
     void handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs);
     void render_active_dialog();
     void maybe_render_active_dialog(bool force = false);
-    void present_gdi_bitmap(const GdiBitmap& src, int32_t dx, int32_t dy, int32_t w, int32_t h, int32_t sx, int32_t sy);
+    void present_gdi_bitmap(const GdiBitmap& src, int32_t dx, int32_t dy, int32_t w, int32_t h, int32_t sx, int32_t sy,
+                            uint32_t rop = 0x00CC0020u, uint32_t fg_colorref = 0x00000000u, uint32_t bg_colorref = 0x00FFFFFFu,
+                            uint32_t pat_colorref = 0x00000000u);
     void present_gdi_bitmap_stretch(const GdiBitmap& src, int32_t dx, int32_t dy, int32_t dw, int32_t dh,
                                     int32_t sx, int32_t sy, int32_t sw, int32_t sh);
+    void ensure_pic(uint32_t w, uint32_t h);
+    uint32_t resolve_brush_colorref(uint32_t hbr, bool& is_null);
+    uint32_t create_bitmap_from_dib(const uint8_t* raw, size_t sz, uint32_t hdr_off, uint32_t pix_off);
+    uint32_t load_bitmap_resource(uint32_t hinst, uint32_t name_id, const std::string& name_str);
 
     uint32_t find_pe_resource(uint32_t hmod, uint32_t type_id, const std::string& type_name,
                               uint32_t name_id, const std::string& res_name, uint32_t& out_size) const;
@@ -1214,6 +1229,44 @@ private:
     uint32_t gdi_create_font(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_create_compat_bitmap(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_create_di_bitmap(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_get_pixel(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_set_pixel(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_set_rop2(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_set_brush_org_ex(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_get_dc_org_ex(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_text_out_w(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_get_text_metrics_w(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_line_dda(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_load_bitmap_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_load_image_w(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_register_class_w(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_register_class_ex_w(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_create_window_ex_w(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_create_window_common(abi::x86::VmRegs&, bool wide);
+    uint32_t u32_load_string_w(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_draw_text_w(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_draw_text_common(abi::x86::VmRegs&, bool wide);
+    uint32_t u32_invert_rect(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_frame_rect(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_message_box_w(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_message_box_common(abi::x86::VmRegs&, bool wide);
+    uint32_t u32_dialog_box_param_w(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_dialog_box_common(abi::x86::VmRegs&, bool wide);
+    uint32_t u32_check_dlg_button(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_is_dlg_button_checked(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_check_radio_button(Machine&, abi::x86::VmRegs&);
+    uint32_t adv_reg_create_w(Machine&, abi::x86::VmRegs&);
+    uint32_t adv_reg_query_w(Machine&, abi::x86::VmRegs&);
+    uint32_t adv_reg_set_w(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_lstrlen_w(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_controlfp(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_p_fmode(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_p_commode(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_getmainargs(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_srand(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_rand(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_time(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_exit(Machine&, abi::x86::VmRegs&);
 
     Vm& _vm;
     Console& _console;
@@ -1237,7 +1290,63 @@ private:
         bool read_only = false;
     };
     DriveMap _drives[26]{};
+    struct Win16Seg {
+        uint16_t sel = 0;
+        uint32_t base = 0;
+        uint32_t limit = 0;
+        uint16_t attrib = 0;
+    };
+    struct Win16Rsrc {
+        uint16_t type_id = 0;
+        uint16_t name_id = 0;
+        std::string name_str;
+        uint32_t va = 0;
+        uint32_t size = 0;
+        uint16_t sel = 0;
+    };
+    struct Win16CbFrame {
+        abi::x86::VmSeg saved_cs{}, saved_ss{}, saved_ds{}, saved_es{};
+        uint32_t saved_rip = 0, saved_rsp = 0;
+        uint32_t saved_rax = 0, saved_rdx = 0;
+        bool preserve_ret = false;
+    };
+    struct Win16Thunk {
+        std::string mod;
+        uint16_t ord = 0;
+        uint16_t arg_bytes = 0;
+        bool is_cdecl = false;
+    };
+    bool start_win16(Machine& machine, const char* path, int argc, char* const* argv);
+    uint16_t win16_alloc_seg(uint32_t base, uint32_t limit, bool code);
+    bool win16_lookup_seg(uint16_t sel, abi::x86::VmSeg& out) const;
+    uint16_t win16_emit_thunk(const std::string& mod, uint16_t ord, uint16_t arg_bytes, bool is_cdecl);
+    void win16_invoke_wndproc(abi::x86::VmRegs& regs, uint32_t farproc, uint16_t hwnd, uint16_t msg, uint16_t wp, uint32_t lp, bool preserve_ret = false);
+    bool win16_callback_return(Machine& machine, abi::x86::VmRegs& regs);
+    bool win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_id);
+
+    bool _win16 = false;
+    uint16_t _win16_next_slot = 8u;
+    uint16_t _win16_thunk_sel = 0;
+    uint32_t _win16_thunk_va = 0;
+    uint16_t _win16_dgroup_sel = 0;
+    uint32_t _win16_dgroup_va = 0;
+    uint16_t _win16_psp_sel = 0;
+    uint16_t _win16_stack_sz = 0x2000u;
+    uint32_t _win16_def_wndproc = 0;
+    uint16_t _win16_capture_hwnd = 0;
+    std::vector<Win16Seg> _win16_segs;
+    std::vector<Win16Rsrc> _win16_rsrcs;
+    std::vector<Win16Thunk> _win16_thunks;
+    std::vector<Win16CbFrame> _win16_cb_frames;
+    std::unordered_map<std::string, uint16_t> _win16_thunk_off;
+    std::unordered_map<std::string, std::string> _win16_ini;
+
     uint32_t _cmdline_va = 0;
+    uint32_t _crt_rand_seed = 1u;
+    uint32_t _crt_fmode_va = 0;
+    uint32_t _crt_commode_va = 0;
+    uint32_t _crt_acmdln_va = 0;
+    uint32_t _crt_adjust_fdiv_va = 0;
     uint32_t _env_va = 0;
     uint32_t _env_w_va = 0;
     uint32_t _main_hmodule = 0;

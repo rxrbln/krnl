@@ -236,8 +236,11 @@ void Win::register_advapi32() {
     a("RegOpenKeyExA",    5, &Win::adv_reg_open_a);
     a("RegCreateKeyA",    3, &Win::adv_reg_create_legacy_a);
     a("RegCreateKeyExA",  9, &Win::adv_reg_create_a);
+    a("RegCreateKeyExW",  9, &Win::adv_reg_create_w);
     a("RegQueryValueExA", 6, &Win::adv_reg_query_a);
+    a("RegQueryValueExW", 6, &Win::adv_reg_query_w);
     a("RegSetValueExA",   6, &Win::adv_reg_set_a);
+    a("RegSetValueExW",   6, &Win::adv_reg_set_w);
     a("RegCloseKey",      1, &Win::adv_reg_close);
 }
 
@@ -1475,6 +1478,90 @@ uint32_t Win::adv_reg_create_legacy_a(Machine&, abi::x86::VmRegs& regs) {
 
 uint32_t Win::adv_reg_create_a(Machine&, abi::x86::VmRegs& regs) {
     return reg_create(arg(regs, 0), arg(regs, 1), arg(regs, 7), arg(regs, 8));
+}
+
+uint32_t Win::adv_reg_create_w(Machine&, abi::x86::VmRegs& regs) {
+    constexpr size_t kMaxRegKeys = 4096u;
+    std::string prefix;
+    if (!resolve_reg_key(arg(regs, 0), prefix)) return kErrInvalidParam;
+    std::string sub = read_wstr_ascii(arg(regs, 1));
+    while (!sub.empty() && sub.front() == '\\') sub.erase(sub.begin());
+    while (!sub.empty() && sub.back() == '\\') sub.pop_back();
+    const std::string full = to_lower(sub.empty() ? prefix : (prefix + "\\" + sub));
+    const bool existed = _registry.find(full) != _registry.end();
+    if (!existed && _registry.size() >= kMaxRegKeys) return 8u;
+    for (size_t pos = full.find('\\'); pos != std::string::npos; pos = full.find('\\', pos + 1u)) {
+        const std::string anc = full.substr(0, pos);
+        if (_registry.find(anc) == _registry.end() && _registry.size() < kMaxRegKeys) (void)_registry[anc];
+    }
+    if (!existed && _registry.size() >= kMaxRegKeys) return 8u;
+    (void)_registry[full];
+    HandleObj o;
+    o.kind = HandleKind::kRegKey;
+    o.str0 = full;
+    const uint32_t h = alloc_handle(std::move(o));
+    if (!h) return 8u;
+    if (const uint32_t out_va = arg(regs, 7)) wr32(out_va, h);
+    if (const uint32_t disp_va = arg(regs, 8)) wr32(disp_va, existed ? 2u : 1u);
+    return 0u;
+}
+
+uint32_t Win::adv_reg_query_w(Machine&, abi::x86::VmRegs& regs) {
+    std::string key_path;
+    if (!resolve_reg_key(arg(regs, 0), key_path)) return kErrInvalidParam;
+    const std::string vname = to_lower(read_wstr_ascii(arg(regs, 1)));
+    const auto kit = _registry.find(key_path);
+    if (kit == _registry.end()) return kErrFileNotFound;
+    const auto vit = kit->second.find(vname);
+    if (vit == kit->second.end()) return kErrFileNotFound;
+    const RegValue& rv = vit->second;
+    if (const uint32_t tva = arg(regs, 3)) wr32(tva, rv.type);
+    const uint32_t dva = arg(regs, 4), sva = arg(regs, 5);
+    const uint32_t cap = sva ? rd32(sva) : 0u;
+    if (rv.type == 1u || rv.type == 2u) {
+        std::string s(reinterpret_cast<const char*>(rv.data.data()), rv.data.size());
+        while (!s.empty() && s.back() == '\0') s.pop_back();
+        const uint32_t need = static_cast<uint32_t>(s.size() + 1u) * 2u;
+        if (sva) wr32(sva, need);
+        if (dva) {
+            if (cap < need) return 234u;
+            write_wstr_ascii(dva, cap / 2u, s);
+        }
+        return 0u;
+    }
+    if (sva) wr32(sva, static_cast<uint32_t>(rv.data.size()));
+    if (dva && !rv.data.empty()) {
+        if (cap < rv.data.size()) return 234u;
+        if (uint8_t* dst = gptr(dva, static_cast<uint32_t>(rv.data.size()))) memcpy(dst, rv.data.data(), rv.data.size());
+    }
+    return 0u;
+}
+
+uint32_t Win::adv_reg_set_w(Machine&, abi::x86::VmRegs& regs) {
+    constexpr size_t kMaxRegKeys = 4096u;
+    constexpr size_t kMaxValsPerKey = 1024u;
+    std::string key_path;
+    if (!resolve_reg_key(arg(regs, 0), key_path)) return kErrInvalidParam;
+    const std::string vname = to_lower(read_wstr_ascii(arg(regs, 1)));
+    const uint32_t type = arg(regs, 3), dva = arg(regs, 4), len = arg(regs, 5);
+    auto kit = _registry.find(key_path);
+    if (kit == _registry.end()) {
+        if (_registry.size() >= kMaxRegKeys) return 8u;
+        kit = _registry.emplace(key_path, std::unordered_map<std::string, RegValue>{}).first;
+    }
+    if (kit->second.find(vname) == kit->second.end() && kit->second.size() >= kMaxValsPerKey) return 8u;
+    RegValue rv;
+    rv.type = type;
+    if ((type == 1u || type == 2u) && dva && len >= 2u && len <= 65536u) {
+        const std::string s = read_wstr_ascii(dva, len / 2u);
+        rv.data.assign(s.begin(), s.end());
+        rv.data.push_back(0);
+    } else if (len > 0 && len <= 65536u) {
+        if (const uint8_t* src = gptr(dva, len)) rv.data.assign(src, src + len);
+    }
+    kit->second[vname] = std::move(rv);
+    save_registry();
+    return 0u;
 }
 
 uint32_t Win::reg_create(uint32_t hkey, uint32_t sub_va, uint32_t out_va, uint32_t disp_va) {
