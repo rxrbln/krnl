@@ -983,14 +983,16 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
     load_registry();
 
     // Build command line and environment block in kProcDataVa
-    std::string cmdline;
-    for (int i = 0; i < argc; ++i) {
-        if (i) cmdline.push_back(' ');
+    std::string exe_base_name = slash == std::string::npos ? _exe_path : _exe_path.substr(slash + 1u);
+    std::string cmdline = module_path(_exe_path, exe_base_name);
+    if (cmdline.find(' ') != std::string::npos) cmdline = "\"" + cmdline + "\"";
+    for (int i = 1; i < argc; ++i) {
+        cmdline.push_back(' ');
         if (argv[i]) cmdline += argv[i];
     }
-    if (cmdline.empty()) cmdline = path;
     _cmdline_va = kProcDataVa;
     write_cstr(_cmdline_va, 2048u, cmdline);
+    write_wstr_ascii(_cmdline_va + 2048u, 1024u, cmdline);
 
     _env_va = kProcDataVa + 0x1000u;
     const char* env_init = "PATH=C:\\WINDOWS;C:\\WINDOWS\\SYSTEM\0WINDIR=C:\\WINDOWS\0TEMP=C:\\TEMP\0\0";
@@ -1041,7 +1043,6 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
     register_fast_stubs();
 
     // Load the main PE32 executable (and any guest DLLs it imports, e.g. Storm.dll)
-    std::string exe_base_name = slash == std::string::npos ? _exe_path : _exe_path.substr(slash + 1u);
     _gl_title = exe_base_name;
     std::vector<uint32_t> init_dlls;
     _main_hmodule = load_pe_module(_exe_path, to_lower(exe_base_name), true, &init_dlls);

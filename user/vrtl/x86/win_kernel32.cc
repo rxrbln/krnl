@@ -149,6 +149,7 @@ void Win::register_kernel32() {
     k("FreeLibrary",                1, &Win::k32_free_library);
     k("GetProcAddress",             2, &Win::k32_get_proc_address);
 
+    k("GetCommandLineW",            0, &Win::k32_get_command_line_w);
     k("GetCommandLineA",            0, &Win::k32_get_command_line_a);
     k("GetEnvironmentStrings",      0, &Win::k32_get_env_strings_a);
     k("GetEnvironmentStringsA",     0, &Win::k32_get_env_strings_a);
@@ -160,6 +161,7 @@ void Win::register_kernel32() {
     k("GetTickCount",               0, &Win::k32_get_tick_count);
     k("QueryPerformanceCounter",    1, &Win::k32_qpc);
     k("QueryPerformanceFrequency",  1, &Win::k32_qpf);
+    k("SleepEx",                    2, &Win::k32_sleep);
     k("Sleep",                      1, &Win::k32_sleep);
     k("GetSystemTime",              1, &Win::k32_get_system_time);
     k("GetLocalTime",               1, &Win::k32_get_local_time);
@@ -221,6 +223,7 @@ void Win::register_kernel32() {
 void Win::register_advapi32() {
     auto a = [&](const char* name, uint8_t n, ApiFn fn) { register_api("advapi32.dll", name, 0, n, fn); };
     a("RegOpenKeyExA",    5, &Win::adv_reg_open_a);
+    a("RegCreateKeyA",    3, &Win::adv_reg_create_legacy_a);
     a("RegCreateKeyExA",  9, &Win::adv_reg_create_a);
     a("RegQueryValueExA", 6, &Win::adv_reg_query_a);
     a("RegSetValueExA",   6, &Win::adv_reg_set_a);
@@ -722,17 +725,21 @@ uint32_t Win::k32_get_module_handle_a(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::k32_get_module_filename_a(Machine&, abi::x86::VmRegs& regs) {
     Module* m = find_module_by_handle(arg(regs, 0));
     if (!m) return write_cstr(arg(regs, 1), arg(regs, 2), "C:\\app.exe");
+    return write_cstr(arg(regs, 1), arg(regs, 2), module_path(m->host_path, m->name));
+}
+
+std::string Win::module_path(const std::string& path, const std::string& name) const {
     // Reverse-map host_path against mapped Windows drives (longest prefix, preferring non-C: on tie)
-    if (!m->host_path.empty()) {
+    if (!path.empty()) {
         int best_d = -1;
         size_t best_len = 0;
         for (int d = 0; d < 26; ++d) {
             const std::string& hd = _drives[d].host_dir;
             if (hd.empty()) continue;
             const bool match = (hd == "/")
-                ? (m->host_path[0] == '/')
-                : (m->host_path.size() >= hd.size() && m->host_path.compare(0, hd.size(), hd) == 0 &&
-                   (m->host_path.size() == hd.size() || m->host_path[hd.size()] == '/'));
+                ? (path[0] == '/')
+                : (path.size() >= hd.size() && path.compare(0, hd.size(), hd) == 0 &&
+                   (path.size() == hd.size() || path[hd.size()] == '/'));
             if (!match) continue;
             if (best_d < 0 || hd.size() > best_len || (hd.size() == best_len && d != 'C' - 'A')) {
                 best_d = d;
@@ -741,17 +748,17 @@ uint32_t Win::k32_get_module_filename_a(Machine&, abi::x86::VmRegs& regs) {
         }
         if (best_d >= 0) {
             const std::string& hd = _drives[best_d].host_dir;
-            std::string rel = (hd == "/") ? m->host_path : m->host_path.substr(hd.size());
+            std::string rel = (hd == "/") ? path : path.substr(hd.size());
             for (char& c : rel) if (c == '/') c = '\\';
             if (rel.empty() || rel[0] != '\\') rel.insert(rel.begin(), '\\');
             std::string wp;
             wp.push_back(static_cast<char>('A' + best_d));
             wp.push_back(':');
             wp += rel;
-            return write_cstr(arg(regs, 1), arg(regs, 2), wp);
+            return wp;
         }
     }
-    return write_cstr(arg(regs, 1), arg(regs, 2), "C:\\" + m->name);
+    return "C:\\" + name;
 }
 
 uint32_t Win::k32_load_library_a(Machine&, abi::x86::VmRegs& regs) {
@@ -827,6 +834,7 @@ uint32_t Win::k32_get_proc_address(Machine&, abi::x86::VmRegs& regs) {
     return addr;
 }
 
+uint32_t Win::k32_get_command_line_w(Machine&, abi::x86::VmRegs&) { return _cmdline_va + 2048u; }
 uint32_t Win::k32_get_command_line_a(Machine&, abi::x86::VmRegs&) { return _cmdline_va; }
 uint32_t Win::k32_get_env_strings_a(Machine&, abi::x86::VmRegs&) { return _env_va; }
 uint32_t Win::k32_free_env_strings_a(Machine&, abi::x86::VmRegs&) { return 1u; }
@@ -1332,9 +1340,16 @@ uint32_t Win::adv_reg_open_a(Machine&, abi::x86::VmRegs& regs) {
     return 0u;
 }
 
+uint32_t Win::adv_reg_create_legacy_a(Machine&, abi::x86::VmRegs& regs) {
+    return reg_create(arg(regs, 0), arg(regs, 1), arg(regs, 2), 0);
+}
+
 uint32_t Win::adv_reg_create_a(Machine&, abi::x86::VmRegs& regs) {
+    return reg_create(arg(regs, 0), arg(regs, 1), arg(regs, 7), arg(regs, 8));
+}
+
+uint32_t Win::reg_create(uint32_t hkey, uint32_t sub_va, uint32_t out_va, uint32_t disp_va) {
     constexpr size_t kMaxRegKeys = 4096u;
-    const uint32_t hkey = arg(regs, 0), sub_va = arg(regs, 1), out_va = arg(regs, 7), disp_va = arg(regs, 8);
     std::string prefix;
     if (!resolve_reg_key(hkey, prefix)) return kErrInvalidParam;
     std::string sub = read_cstr(sub_va);

@@ -1232,6 +1232,7 @@ uint32_t Win::dx_dd_enum_display_modes(Machine&, abi::x86::VmRegs& regs) {
 
     struct ModeSpec { uint32_t w, h, bpp; };
     static constexpr ModeSpec kModes[] = {
+        {320u, 200u, 8u}, {320u, 240u, 8u}, {640u, 400u, 8u},
         {640u, 480u, 8u}, {640u, 480u, 16u}, {640u, 480u, 32u},
         {800u, 600u, 8u}, {800u, 600u, 16u}, {800u, 600u, 32u},
         {1024u, 768u, 16u}, {1024u, 768u, 32u},
@@ -1242,7 +1243,7 @@ uint32_t Win::dx_dd_enum_display_modes(Machine&, abi::x86::VmRegs& regs) {
         matched.push_back(ms);
     }
     if (matched.empty()) return kDdOk;
-    if (!_dd_enum_va) _dd_enum_va = heap_alloc(8u * 128u, true);
+    if (!_dd_enum_va) _dd_enum_va = heap_alloc(sizeof(kModes) / sizeof(kModes[0]) * 128u, true);
     if (!_dd_enum_va) return kDdErrOutOfMem;
 
     const bool is_dd7 = (arg(regs, 0) && rd32(arg(regs, 0)) == _vt_ddraw7) ||
@@ -1322,6 +1323,17 @@ uint32_t Win::dx_dd_set_display_mode(Machine&, abi::x86::VmRegs& regs) {
     if (w >= 64u && w <= 2048u) _dd_width = w;
     if (h >= 64u && h <= 2048u) _dd_height = h;
     if (bpp == 8u || bpp == 16u || bpp == 24u || bpp == 32u) _dd_bpp = bpp;
+    // A game may reset its software pointer even when re-entering the
+    // same mode. Seed its WM_MOUSEMOVE baseline before the next host
+    // report, so it measures motion from the new screen centre.
+    if (_main_hwnd && w == _dd_width && h == _dd_height) {
+        _cursor_x = w / 2;
+        _cursor_y = h / 2;
+        _host_x = _host_y = -1;
+        _cursor_warped = false;
+        const uint32_t pos = ((h / 2) << 16) | (w / 2);
+        push_msg({_main_hwnd, 0x0200u /* WM_MOUSEMOVE */, 0, pos, tick_ms(), _cursor_x, _cursor_y, 0});
+    }
     return kDdOk;
 }
 
@@ -2478,6 +2490,7 @@ uint32_t Win::dx_di_create_device(Machine&, abi::x86::VmRegs& regs) {
     HandleObj obj;
     obj.kind = HandleKind::kDIDevice;
     obj.aux0 = 1u;       // refcount
+    obj.mouse_sequence = _mouse_sequence;
     obj.aux1 = dev_type; // 1=mouse, 2=keyboard
     obj.cur_x = _cursor_x;
     obj.cur_y = _cursor_y;
@@ -2603,8 +2616,29 @@ uint32_t Win::dx_did_get_state(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::dx_did_get_data(Machine&, abi::x86::VmRegs& regs) {
-    const uint32_t pinout = arg(regs, 3);
-    if (pinout && gptr(pinout, 4u)) wr32(pinout, 0u);
+    pump_window_events_throttled();
+    auto* device = get_handle(com_object_handle(arg(regs, 0)), HandleKind::kDIDevice);
+    const uint32_t stride = arg(regs, 1), dst = arg(regs, 2), pinout = arg(regs, 3);
+    if (!device || !gptr(pinout, 4) || (stride != 16 && stride != 20)) return kDdErrInvalid;
+    uint32_t n = 0;
+    if (device->aux1 == 1u) {
+        uint32_t first = device->mouse_sequence;
+        if (_mouse_sequence - first > kMouseQueue) first = _mouse_sequence - kMouseQueue;
+        n = _mouse_sequence - first;
+        if (n > rd32(pinout)) n = rd32(pinout);
+        if (dst && !gptr(dst, n * stride)) return kDdErrInvalid;
+        for (uint32_t i = 0; dst && i < n; ++i) {
+            const MouseRecord& rec = _mouse_records[(first + i) % kMouseQueue];
+            const uint32_t p = dst + i * stride;
+            wr32(p, rec.offset);
+            wr32(p + 4, rec.value);
+            wr32(p + 8, rec.time);
+            wr32(p + 12, first + i);
+            if (stride == 20) wr32(p + 16, 0);
+        }
+        if (!(arg(regs, 4) & 1u /* DIGDD_PEEK */)) device->mouse_sequence = first + n;
+    }
+    wr32(pinout, n);
     return kDdOk;
 }
 
