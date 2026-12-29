@@ -32,6 +32,13 @@ start:
         jne .next
         jmp fail
 .found:
+        ; Sierra audio drivers test the critical error flag immediately before InDOS.
+        mov ah, 0x34
+        int 0x21
+        test bx, bx
+        jz fail
+        cmp word [es:bx - 1], 0
+        jne fail
         push cs
         pop es
 
