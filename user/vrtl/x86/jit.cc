@@ -666,7 +666,8 @@ bool Jit::explore_with(Region& r, uint32_t max_insns, uint32_t inline_max, uint3
         if (r.shape.mode == 4 && (r.shape.direct & 3u) == 3u && in.op == 0x9D) return Flow::kPlain;
         if (fast_sys) {
             if ((!mode64 && in.op == 0xCD && (in.imm & 0xFF) == 0x80) || in.op == 0xCF || (mode64 && (in.op == (kOp0F | 0x05) || in.op == (kOp0F | 0x07)))) return Flow::kLeave;
-            if (in.op == 0xFA || in.op == 0xFB || in.op == 0x9D) return Flow::kPlain;
+            // Leave STI to the interpreter so its interrupt shadow spans region boundaries.
+            if (in.op == 0xFA || in.op == 0x9D) return Flow::kPlain;
             if (!mode64 && (in.op == 0x07 || in.op == 0x1F || in.op == (kOp0F | 0xA1) || in.op == (kOp0F | 0xA9))) return Flow::kPlain;
             if (!mode64 && in.op == 0x8E && (in.reg & 7u) < 6 && (in.reg & 7u) != 1 && (in.reg & 7u) != 2) return Flow::kPlain;
             if (in.op == (kOp0F | 0x20) && in.mod == 3 && in.reg == 2) return Flow::kPlain;
