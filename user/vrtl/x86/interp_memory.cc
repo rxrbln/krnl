@@ -263,6 +263,8 @@ uint64_t Interpreter::load(uint64_t va, uint32_t bytes) {
     if (_linux_user) {
         const uint8_t* const p = user_ptr(va, bytes);
         if (!p) {
+            _read_fault = true;
+            _read_address = static_cast<uint32_t>(va);
             _ok = false;
             return 0;
         }

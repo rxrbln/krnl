@@ -2579,6 +2579,7 @@ bool Interpreter::run_region(Region& r, uint32_t& instructions) {
 }
 
 bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) {
+    _read_fault = false;
     if (preloaded) _g = *preloaded;
     else if (!_cpu.get_regs(_g)) return false;
     if (masked && (_g.rflags & kEflagsIf)) return false;

@@ -40,6 +40,7 @@ public:
     bool linux_user() const override { return true; }
     uint8_t* user_host_base() const override { return _base; }
     uint64_t user_arena_size() const override { return _arena_size; }
+    bool user_exception(abi::x86::VmRegs&, uint32_t, uint32_t) override;
     bool user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool mode64) override;
     int  user_syscall_fast(Machine& machine, abi::x86::VmRun& run) override;
     bool user_segment(uint16_t sel, abi::x86::VmSeg& out) const override;
@@ -343,6 +344,7 @@ private:
         bool free = false;
     };
     struct CallbackFrame {
+        uint32_t exception_context = 0;
         uint32_t saved_rip = 0;
         uint32_t saved_rsp = 0;
         uint32_t saved_eax = 0;
