@@ -2527,7 +2527,12 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
     const int32_t jit_budget = _jit.budget(1), jit_hot_budget = _jit.budget(2);
     const uint32_t clock_limit = continuous ? kSoftClock : kClock;
     const uint32_t linger = _machine.vga().view() == Vga::View::kPlanes ? 4096u : kLinger;
+    // A single-byte DSP probe needs a few instructions to arm its IRQ flag.
+    // Keep its short polling loop out of the JIT until the next device tick.
+    constexpr uint32_t kDmaTurnaround = 16;
+    uint32_t turnaround = _machine.single_irq_pending() ? kDmaTurnaround : 0;
     for (uint32_t left = linger, clock = 0; (continuous || left) && !_last && !_machine.stopped();) {
+        if (turnaround) alone = true;
         uint32_t n = 1;
         _device = false;
         Region* r = nullptr;
@@ -2664,6 +2669,13 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
         clock += n;
         _executed += n;
         if (shared || (_g.rflags & kEflagsTf)) break;
+        if (turnaround) {
+            if (!--turnaround) break;
+            continue;
+        } else if (_device && _machine.single_irq_pending()) {
+            turnaround = kDmaTurnaround;
+            continue;
+        }
         const uint32_t cyc = _machine.cycles_per_ms();
         if (cyc && _executed >= cyc) break;
         if (clock >= clock_limit) {

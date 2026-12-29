@@ -30,6 +30,8 @@ bool Dos::start(Machine& machine, const char* path, int argc, char** argv) {
     _vm.put(linear(kFirstBlock, 0), Mcb{'M', kSystem, static_cast<uint16_t>(kProgramArea - kFirstBlock - 1u), {}, {}});
     _vm.put(linear(kProgramArea, 0), Mcb{'Z', 0, static_cast<uint16_t>(kMemoryTop - kProgramArea - 1u), {}, {}});
     _vm.put(linear(kDosData, kLists - 2u), kFirstBlock);
+    // DOS drivers check both InDOS and the critical-error byte at ES:[BX-1] before reading from an IRQ.
+    _vm.put(linear(kDosData, kCritErr), static_cast<uint16_t>(0));
     // In-guest INT 21h fast path for empty-buffer AH=0Bh and AH=06h/DL=FFh polls (0 VM exits).
     _vm.put(linear(kDosData, kFastKeySlow), static_cast<uint8_t>(_console.is_terminal() ? 0u : 1u));
     static constexpr uint8_t fast21[] = {

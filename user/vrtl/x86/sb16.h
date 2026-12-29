@@ -68,6 +68,7 @@ public:
     }
     uint32_t irq_line() const { return __atomic_load_n(&_irq_line, __ATOMIC_ACQUIRE); }
     bool irq() const { return __atomic_load_n(&_irq_flag, __ATOMIC_ACQUIRE); }
+    bool single_irq_pending() const { return __atomic_load_n(&_single_irq_flag, __ATOMIC_ACQUIRE); }
     bool gus_irq();
     Mutex& mutex() { return _audio_mutex; }
 
@@ -144,6 +145,7 @@ private:
     Transfer _transfer;
     bool _right = false; // the next sample is of that side, also when a block has ended between the two
     int32_t _level[2] = {}; // of both sides: the converter holds it between blocks
+    bool _single_irq = false;
     uint8_t _interrupts = 0;
     uint32_t _irq_line = 5;
 
@@ -154,6 +156,7 @@ private:
     bool _irq_flag = false;
     bool _dma_active_flag = false;
     bool _opl_timers_flag = false;
+    bool _single_irq_flag = false;
 };
 
 } // namespace vrtl

@@ -32,6 +32,13 @@ start:
         jne .next
         jmp fail
 .found:
+        ; Sierra audio drivers test the critical error flag immediately before InDOS.
+        mov ah, 0x34
+        int 0x21
+        test bx, bx
+        jz fail
+        cmp word [es:bx - 1], 0
+        jne fail
         push cs
         pop es
 
@@ -104,6 +111,21 @@ start:
         add eax, BUFFER
         add word [buffer_at], BUFFER
 .fits:  mov [physical], eax
+
+        ; A one-byte IRQ probe clears its flag just after starting playback.
+        call dma8
+        dsp 0x40
+        dsp 100
+        dsp 0x14
+        dsp 0
+        dsp 0
+        mov word [interrupts], 0
+        mov cx, 2048
+.probe: cmp word [interrupts], 1
+        je .detected
+        loop .probe
+        jmp fail
+.detected:
 
         step 6 ; 8 bits, mono, 11025 Hz: 689 Hz by auto-init DMA, 20 blocks of 1024 bytes in 1.86 s
         mov di, [buffer_at]

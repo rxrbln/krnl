@@ -57,6 +57,7 @@ void Sb16::refresh_atomics_locked() {
     __atomic_store_n(&_irq_flag, irq_locked(), __ATOMIC_RELEASE);
     __atomic_store_n(&_dma_active_flag, _active && _transfer.on && !_transfer.paused, __ATOMIC_RELEASE);
     __atomic_store_n(&_opl_timers_flag, _opl.timers_active(), __ATOMIC_RELEASE);
+    __atomic_store_n(&_single_irq_flag, _single_irq, __ATOMIC_RELEASE);
 }
 
 void Sb16::notify_extra_locked(uint64_t now) {
@@ -235,6 +236,7 @@ uint32_t Sb16::channel(bool wide) const {
 // --- DSP ---
 
 void Sb16::reset() {
+    _single_irq = false;
     _answers.consume(_answers.size());
     _missing = 0, _transfer = {}, _interrupts = 0, _end_grace_until = 0, _speaker = _right = _midi_uart = _midi_reads = _midi_interrupts = _midi_stamps = false, _adpcm = {};
     _e2_value = 0xAA, _e2_count = 0;
@@ -419,8 +421,8 @@ void Sb16::begin(const Transfer& t, uint32_t units, uint32_t rate) {
     _end_grace_until = 0;
     if (t.packed < 2u) _adpcm = {};
     _transfer.block = _transfer.left = units;
-    // Single-byte single-cycle DMA (used by CT-VOICE/iMUSE/AIL IRQ probes and SB Pro stereo setup):
-    // real DSP fetches the first byte immediately, raising TC/IRQ before tight CPU spinloops time out.
+    // Fetch a single sample immediately, but signal completion on the next device tick.
+    // Sierra drivers clear their IRQ flag just after writing the final DSP parameter.
     if (!t.automatic && !t.record && t.packed == 1u && units == 1u) {
         const uint32_t dma = channel(t.wide);
         const uint32_t need = t.wide && dma < kDmaPerController ? 2u : 1u;
@@ -428,10 +430,17 @@ void Sb16::begin(const Transfer& t, uint32_t units, uint32_t rate) {
         if (_dma.read(dma, bytes, need) == need) {
             const uint16_t raw = static_cast<uint16_t>(bytes[0] | bytes[1] << 8);
             const int32_t v = t.wide ? static_cast<int16_t>(t.is_signed ? raw : raw ^ 0x8000u) : static_cast<int16_t>((t.is_signed ? raw : raw ^ 0x80u) << 8);
-            _level[0] = _level[1] = v;
+            // IRQ probes can transfer an arbitrary byte with the DSP speaker off.
+            _level[0] = _level[1] = _speaker ? v : 0;
             _right = false;
             _transfer.left = 0;
-            end_block();
+            if (t.wide) {
+                end_block();
+            } else {
+                _transfer.on = false;
+                _single_irq = true;
+                if (_machine) _machine->request_tick();
+            }
             return;
         }
     }
@@ -605,7 +614,12 @@ void Sb16::make(int16_t* to, uint32_t frames) {
         const bool plays = (_transfer.on || !_adpcm.empty()) && !_transfer.paused;
         if (plays) frame(_level);
         for (uint32_t side = 0; side < 2; ++side) {
-            if (!plays) _level[side] -= _level[side] / 1024; // to silence, without a click
+            if (!plays) {
+                // Round away from zero so the fade cannot stall at a DC offset.
+                constexpr int32_t kDecay = 1024;
+                int32_t& level = _level[side];
+                level -= (level + (level < 0 ? 1 - kDecay : kDecay - 1)) / kDecay;
+            }
             *to++ = static_cast<int16_t>(static_cast<int64_t>(_level[side]) * _gain[side] >> 16);
         }
         ++i;
@@ -744,6 +758,10 @@ void Sb16::run(uint64_t now) {
     {
         Guard guard(_audio_mutex);
         _now = now;
+        if (_single_irq) {
+            _single_irq = false;
+            _interrupts |= kSbIrq8;
+        }
         _mpu.tick(now);
         if (_gus) _gus->tick(now);
         take_midi();
@@ -776,6 +794,7 @@ void Sb16::run(uint64_t now) {
 }
 
 uint64_t Sb16::compute_due_locked() const {
+    if (_single_irq) return 0u;
     // Only wake the vCPU for guest-visible IRQs / timers (DMA TC, GUS timers, MPU-401 clock, MIDI-in polling).
     // No artificial 10 ms vCPU wakeup while OPL/GUS/MIDI/PC-speaker run on the decoupled audio worker thread!
     uint64_t at = kNever;
