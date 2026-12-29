@@ -308,8 +308,9 @@ Every port has its own interrupt or shares one with others. Output waits in a qu
 interrupt while the server goes on, and its writer gets the answer once all of it is with the port; drivers
 without that interrupt (`zilog-z8530`, `apple-s5l`) make the server wait, which takes the input of all ports
 meanwhile. `/dev/ttyS<n>ctl` sets a port (`baud 9600`, `fmt 8n1`, `dtr 0`, `rts 1`) and answers with an error
-what it cannot do: only the PC ports take a speed and format so far, the other drivers have no clock rate to
-compute a divisor from and keep what the firmware or the HAL set. `com <n>` in `/dev/consctl` moves the
+what it cannot do: only 16550s with a known clock take a speed and format so far, the PC ports and those that a
+HAL lists beside the console (`kPlatform16550`, as Malta's second port); the others keep what the firmware or
+the HAL set. `com <n>` in `/dev/consctl` moves the
 console to the n-th port. `scripts/test-serial.py` runs the four ports of a PC at once.
 
 ## 3. Planned Next Step: Scoped Per-Device Hardware Capabilities

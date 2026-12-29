@@ -435,6 +435,11 @@ extern "C" [[noreturn]] void hal_main(uint32_t argc, uint32_t argv, uint32_t env
     boot.console_kind = abi::kConsole16550Mmio;
     boot.console_irq = kUartIrq;
     boot.console_phys = kPciIoPhys + hw::kCom1;
+    static const hal::PlatformDevice devices[] = {
+        {.phys = kPciIoPhys + hw::kCom2, .size = hw::kUartRegs, .irq = 3u, .kind = abi::kPlatform16550, .clock_khz = 16u * hw::kUartBaseBaud / 1000u},
+    };
+    boot.platform_devices = devices;
+    boot.platform_device_count = 1u;
     boot.arch_name = abi::is_big_endian() ? "mips" : "mipsel";
     boot.platform_name = "malta";
     boot.pci_io_phys = kPciIoPhys;

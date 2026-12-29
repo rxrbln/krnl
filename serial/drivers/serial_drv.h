@@ -48,9 +48,11 @@ struct Ns16550Layout {
     bool burst = true;     // takes 16 bytes when it reports its transmitter empty, if the FIFO is on
     uint8_t fcr_keep = 0;  // further bits the FIFO control register needs
     uint8_t ier_keep = 0;  // and the interrupt enable register
+    uint32_t clock_hz = 0; // 16 times the highest speed; unknown: the port keeps its speed
 };
 
-SerialDev* probe_ns16550_mmio(uintptr_t base, uint32_t irq, const Ns16550Layout& layout);
+// optional: null where no UART answers.
+SerialDev* probe_ns16550_mmio(uintptr_t base, uint32_t irq, const Ns16550Layout& layout, bool optional = false);
 // A PC port by address, for the console: returned as absent if nothing answers.
 SerialDev* probe_ns16550_io(uint32_t port, uint32_t irq);
 // COM1.. by index, null where no UART answers. kNs16550PcPorts is their number.
@@ -64,6 +66,6 @@ SerialDev* probe_zilog_z8530(uintptr_t base, uint32_t irq, uint32_t ctrl, uint32
 SerialDev* probe_apple_s5l(uintptr_t base, uint32_t irq);
 
 // The ports of the machine: [0] is the console the kernel reported, null if it has none; further entries may be null too.
-bool probe_ports(const abi::ConsoleDevInfo& console, usr::Vec<SerialDev*>& ports);
+bool probe_ports(abi::IoRing& ring, const abi::ConsoleDevInfo& console, usr::Vec<SerialDev*>& ports);
 
 } // namespace serial

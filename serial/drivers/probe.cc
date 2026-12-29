@@ -2,7 +2,10 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/platform.h"
+#include "common/pci_client.h"
 #include "drivers/serial_drv.h"
+#include "hw/uart16550.h"
 
 namespace serial {
 namespace {
@@ -30,7 +33,7 @@ SerialDev* probe_console(const abi::ConsoleDevInfo& c) {
 
 } // namespace
 
-bool probe_ports(const abi::ConsoleDevInfo& console, usr::Vec<SerialDev*>& ports) {
+bool probe_ports(abi::IoRing& ring, const abi::ConsoleDevInfo& console, usr::Vec<SerialDev*>& ports) {
     if (!ports.push(probe_console(console))) return false;
     // A PC has up to four ports at fixed addresses; each keeps its number whichever is the console.
     if (console.kind == abi::kConsoleCom1Io) {
@@ -40,7 +43,12 @@ bool probe_ports(const abi::ConsoleDevInfo& console, usr::Vec<SerialDev*>& ports
         }
         while (ports.size() > 1u && !ports[ports.size() - 1u]) (void)ports.resize(ports.size() - 1u);
     }
-    return true;
+    bool ok = true;
+    usr::for_each_platform_dev(ring, [&](uint32_t, const abi::PlatformDevInfo& p) {
+        const auto shift = static_cast<uint8_t>(__builtin_ctz(p.mmio_size / hw::kUartRegs));
+        return ok = ports.push(probe_ns16550_mmio(static_cast<uintptr_t>(p.mmio_va), p.irq, {.shift = shift, .clock_hz = p.clock_hz}, true));
+    }, abi::kPlatform16550, UINT32_MAX);
+    return ok;
 }
 
 } // namespace serial

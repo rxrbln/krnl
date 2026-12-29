@@ -83,12 +83,12 @@ void ns_tx_irq(SerialDev* self, bool on) {
     d->set_ier();
 }
 
-// The divisor counts from the PC's 1.8432 MHz clock. A speed off by more than 3 % is no speed of this port.
+// A speed off by more than 3 % is no speed of this port.
 bool ns_configure(SerialDev* self, const LineConfig& line) {
     auto* d = static_cast<Ns16550*>(self);
-    const uint32_t div = line.baud ? (hw::kUartBaseBaud + line.baud / 2u) / line.baud : 0u;
+    const uint32_t fastest = d->layout.clock_hz / 16u, div = line.baud ? (fastest + line.baud / 2u) / line.baud : 0u;
     if (div == 0 || div > 65535u) return false;
-    const uint32_t baud = hw::kUartBaseBaud / div, off = baud > line.baud ? baud - line.baud : line.baud - baud;
+    const uint32_t baud = fastest / div, off = baud > line.baud ? baud - line.baud : line.baud - baud;
     if (off > line.baud / 32u) return false;
     for (uint32_t i = 0; i < 100000u && !(d->rd(hw::kUartLsr) & hw::kUartLsrTemt); ++i) {} // what is sent keeps its speed
     uint8_t lcr = static_cast<uint8_t>(line.data_bits >= 5 && line.data_bits <= 8 ? line.data_bits - 5u : 3u);
@@ -100,7 +100,7 @@ bool ns_configure(SerialDev* self, const LineConfig& line) {
     d->wr(hw::kUartDll, div & 0xFFu);
     d->wr(hw::kUartDlm, div >> 8);
     d->wr(hw::kUartLcr, lcr);
-    d->wr(hw::kUartFcr, hw::kUartFcrEnable | hw::kUartFcrClearRx | hw::kUartFcrClearTx | hw::kUartFcrTrigger8);
+    d->wr(hw::kUartFcr, hw::kUartFcrEnable | hw::kUartFcrClearRx | hw::kUartFcrClearTx | hw::kUartFcrTrigger8 | d->layout.fcr_keep);
     d->wr(hw::kUartMcr, hw::kUartMcrOut2 | (line.dtr ? hw::kUartMcrDtr : 0u) | (line.rts ? hw::kUartMcrRts : 0u));
     d->room = 0;
     d->set_ier();
@@ -121,20 +121,37 @@ Ns16550* create(uintptr_t base, uint32_t port, uint32_t irq, const Ns16550Layout
         d->rx_irq_enable = ns_rx_irq_enable;
         d->tx_irq = ns_tx_irq;
     }
-    if (!base) d->configure = ns_configure;
+    if (layout.clock_hz) d->configure = ns_configure;
     return d;
+}
+
+// The scratch register keeps what was written only where a UART is.
+bool answers(const Ns16550& d) {
+    const uint32_t saved = d.rd(hw::kUartScr);
+    d.wr(hw::kUartScr, 0x5Au);
+    const uint32_t first = d.rd(hw::kUartScr);
+    d.wr(hw::kUartScr, 0xA5u);
+    const bool found = first == 0x5Au && d.rd(hw::kUartScr) == 0xA5u;
+    d.wr(hw::kUartScr, saved);
+    return found;
+}
+Ns16550* if_answers(Ns16550* d) {
+    if (!d || answers(*d)) return d;
+    usr::destroy(d);
+    return nullptr;
 }
 
 } // namespace
 
-SerialDev* probe_ns16550_mmio(uintptr_t base, uint32_t irq, const Ns16550Layout& layout) {
-    return base ? create(base, 0, irq, layout) : nullptr;
+SerialDev* probe_ns16550_mmio(uintptr_t base, uint32_t irq, const Ns16550Layout& layout, bool optional) {
+    Ns16550* const d = base ? create(base, 0, irq, layout) : nullptr;
+    return optional ? if_answers(d) : d;
 }
 
 SerialDev* probe_ns16550_io(uint32_t port, uint32_t irq) {
 #if defined(__i386__) || defined(__x86_64__)
     if (!port) return nullptr;
-    Ns16550* d = create(0, port, irq, Ns16550Layout{});
+    Ns16550* d = create(0, port, irq, {.clock_hz = 16u * hw::kUartBaseBaud});
     if (d) d->absent = d->gone(d->rd(hw::kUartLsr));
     return d;
 #else
@@ -146,25 +163,8 @@ SerialDev* probe_ns16550_io(uint32_t port, uint32_t irq) {
 
 uint32_t ns16550_pc_port(uint32_t index) { return index < kNs16550PcPorts ? kPcPorts[index] : 0u; }
 
-// The scratch register keeps what was written only where a UART is.
 SerialDev* probe_ns16550_pc(uint32_t index) {
-    if (index >= kNs16550PcPorts) return nullptr;
-    Ns16550* d = static_cast<Ns16550*>(probe_ns16550_io(kPcPorts[index], kPcIrqs[index]));
-    if (!d) return nullptr;
-    bool found = !d->absent;
-    if (found) {
-        const uint32_t saved = d->rd(hw::kUartScr);
-        d->wr(hw::kUartScr, 0x5Au);
-        const uint32_t first = d->rd(hw::kUartScr);
-        d->wr(hw::kUartScr, 0xA5u);
-        found = first == 0x5Au && d->rd(hw::kUartScr) == 0xA5u;
-        d->wr(hw::kUartScr, saved);
-    }
-    if (!found) {
-        usr::destroy(d);
-        return nullptr;
-    }
-    return d;
+    return index < kNs16550PcPorts ? if_answers(static_cast<Ns16550*>(probe_ns16550_io(kPcPorts[index], kPcIrqs[index]))) : nullptr;
 }
 
 } // namespace serial

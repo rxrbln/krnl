@@ -129,6 +129,7 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformSgiNewport = 109,  // SGI Indy/Indigo2 Newport (NG1) REX3/VC2/XMAP9/CMAP graphics on GIO64
     kPlatformSunCg6 = 110,      // Sun SBus cg6 / GX / GXplus / TurboGX accelerated 8-bit graphics
     kPlatformSunTcx = 111,      // Sun SBus TCX / S24 8-bit + 24-bit CPlane framebuffer
+    kPlatform16550 = 112,       // 16550 port beside the console: 8 registers over the range, clock_hz: its input clock
 };
 
 // Compat of kPlatformBcmPwmAudio: left side on its first channel, or the right one

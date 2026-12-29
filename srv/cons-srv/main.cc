@@ -882,7 +882,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                        sizeof(dev), 0, 100));
     usr::init_heap(&ring);
     usr::Vec<serial::SerialDev*> ports;
-    (void)serial::probe_ports(dev, ports);
+    (void)serial::probe_ports(ring, dev, ports);
     static constexpr char kCtlPath[]   = "/dev/consctl";
     static constexpr char kPtsPath[]   = "/dev/pts";
     static constexpr char kTtyPath[]   = "/dev/tty";
