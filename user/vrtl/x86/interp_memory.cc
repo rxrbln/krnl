@@ -389,7 +389,7 @@ void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
                 const bool hits = _jit.has_code_bytes(p->gpa + at, n);
                 if (hits && _state.region && Jit::overlaps(*_state.region, p->host + at, n)) _region_changed = true;
                 memcpy(p->host + at, src, n);
-                if (hits) _jit.invalidate_range(p->gpa + at, n);
+                if (hits && !_jit.refresh_fields(p->gpa + at, n, p->host)) _jit.invalidate_range(p->gpa + at, n);
             }
         } else if (p->planes) {
             _device = true;
