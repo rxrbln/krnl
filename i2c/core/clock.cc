@@ -116,6 +116,7 @@ uint64_t now_us() {
         const uint64_t rem = c % g_ticks_per_ms;
         return ms * 1000u + (rem * 1000u) / g_ticks_per_ms;
     }
+    udelay(1); // a loop that waits for a deadline and does nothing else gets there
     return g_virtual_us;
 }
 
