@@ -245,6 +245,7 @@ struct Psp {
         for (uint32_t i = 0; i < 3 * kPage / 4u; ++i) memory(queue)[i] = 0;
         dev.flush();
         const uint64_t mc = dev.mc + queue;
+        dev.write(dev.regs.psp + kWritePtr, 0);
         dev.write(dev.regs.psp + 69, static_cast<uint32_t>(mc));
         dev.write(dev.regs.psp + 70, static_cast<uint32_t>(mc >> 32));
         dev.write(dev.regs.psp + 71, kPage);
@@ -392,6 +393,24 @@ bool file_names(const Device& dev, const char* prefix, FileName (&names)[kParts]
 
 } // namespace
 
+// A surviving PSP queue does not imply that GC or SDMA retained microcode.
+// Release only our own completed KM queue after both engines are halted.
+bool renoir_suspend_firmware(Device& d) {
+    const auto p = d.regs.psp;
+    Psp psp{d};
+    psp.queue = d.vcn.psp_queue;
+    psp.seq = d.vcn.psp_seq;
+    if (!psp.queue || p != 0x16040 || d.read(p + kControl) != 0x80020000u ||
+        (d.read(p + 69) | (uint64_t{d.read(p + 70)} << 32)) != d.mc + psp.queue ||
+        d.read(p + 71) != kPage || d.read(p + kWritePtr) != psp.seq * 16 ||
+        abi::le32_to_cpu(*psp.memory(psp.queue + 2 * kPage)) != psp.seq) return false;
+    if (!psp.submit(7)) return false; // DESTROY_TMR
+    d.write(p + kControl, 0x30000); // DESTROY_RINGS
+    if (!psp.response(kControl)) return false;
+    d.vcn.psp_queue = d.vcn.psp_seq = 0;
+    return true;
+}
+
 // PSP 12 is started by the platform. It has a fixed 4 MiB TMR and
 // authenticates each IP separately, without the RDNA TOC or RLC autoload.
 const char* renoir_firmware(Device& d) {
@@ -416,7 +435,7 @@ const char* renoir_firmware(Device& d) {
         d.vcn.psp_seq = seq;
         return nullptr;
     }
-    if (d.read(p + kControl) != kResponse) return "busy-psp";
+    if (d.read(p + kControl) != kResponse && d.read(p + kControl) != (kResponse | 0x30000u)) return "busy-psp";
     const char* why = nullptr;
     fw::Reader reader(*d.ring);
     struct File {

@@ -847,7 +847,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } pass_fd{ring, ((msg.reserved & abi::kIpcFlagPassFd) != 0 && msg.file_offset != 0xFFFFFFFFull)
                             ? static_cast<int32_t>(msg.file_offset)
                             : -1};
-        if (pm.handle(
+        if (pm.handle_checked(
                 ring, msg,
                 [&]() -> int32_t {
                     if (dev) {
@@ -862,7 +862,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             dev->power_deadline_us = 0;
                             dev->hw_power_timeout(dev);
                         }
-                        if (dev->hw_suspend) (void)dev->hw_suspend(dev);
+                        if (dev->hw_suspend) { if (!dev->hw_suspend(dev)) return abi::kErrIo; }
                         else if (dev->hw_rest) (void)dev->hw_rest(dev);
                     }
                     cons_log(ring, "pm: suspended", nullptr, nullptr, 0, "");
@@ -872,7 +872,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (scope.bdf != fb::kAnyPci) (void)usr::pci_set_power_state(ring, scope.bdf, 0u);
                     if (dev) {
                         if (dev->hw_resume) {
-                            (void)dev->hw_resume(dev);
+                            if (!dev->hw_resume(dev)) return abi::kErrIo;
                         } else if (dev->hw_set_mode && pm_saved_w && pm_saved_h) {
                             (void)set_mode(dev, pm_saved_w, pm_saved_h, pm_saved_depth);
                             if (pm_saved_scanout != 0u) (void)set_scanout(dev, pm_saved_scanout, true);
@@ -883,7 +883,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                     cons_log(ring, "pm: resumed", nullptr, nullptr, 0, "");
                     return abi::kErrOk;
-                })) {
+                },
+                [&]() -> int32_t {
+                    if (!dev || !dev->hw_resume_check) return abi::kErrNotImpl;
+                    return dev->hw_resume_check(dev) ? abi::kErrOk : abi::kErrIo;
+                },
+                []() -> int32_t { return abi::kErrNotImpl; })) {
             continue;
         }
         awake = true;

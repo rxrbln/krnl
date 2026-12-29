@@ -8,6 +8,7 @@
 namespace fb::rdna {
 
 struct Device;
+bool renoir_suspend_firmware(Device& d);
 const char* renoir_firmware(Device& d);
 const char* renoir_graphics_firmware(Device& d);
 

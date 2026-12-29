@@ -33,6 +33,7 @@ struct DcnState {
 
 uint32_t dcn_boot_plane(const Device& d);
 void dcn_attach_cursor(Device& d);
+void dcn_restore_cursor(Device& d);
 void dcn_init(Device& d, uint32_t boot_fb_off);
 void dcn_status(const Device& d, gpu::Vec<char>& out);
 

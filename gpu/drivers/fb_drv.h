@@ -155,6 +155,7 @@ struct FbDev {
     // Optional system S3 suspend/resume hooks (if null, gpu-srv idles, stops audio, and re-runs set_mode on resume).
     bool (*hw_suspend)(FbDev* self) = nullptr;
     bool (*hw_resume)(FbDev* self) = nullptr;
+    bool (*hw_resume_check)(FbDev* self) = nullptr;
     // One-shot power deadline, independent of unrelated client traffic.
     // Set to zero to cancel. The server clears it before calling the driver.
     uint64_t power_deadline_us = 0;

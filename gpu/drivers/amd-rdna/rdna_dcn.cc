@@ -452,6 +452,13 @@ bool hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
 
 } // namespace
 
+void dcn_restore_cursor(Device& d) {
+    auto& c = d.dcn.cursor;
+    if (!c.loaded) return;
+    c.enabled = false;
+    update_cursor(d, true);
+}
+
 // Only adopt a unique, running, linear VMID 0 plane reading the firmware
 // framebuffer. Navi 23 has five pipes and a fixed DCN segment 2.
 uint32_t dcn_boot_plane(const Device& d) {

@@ -3,6 +3,7 @@
 #include "common/cmdline.h"
 #include "drivers/amd-rdna/rdna_device.h"
 #include "drivers/amd-rdna/rdna_gfx11.h"
+#include "drivers/amd-rdna/renoir_panel.h"
 #include "drivers/amd-rdna/rdna_smu.h"
 #include "drivers/amd-rdna/rdna_dcn.h"
 #include "drivers/amd-rdna/rdna_fw.h"
@@ -136,6 +137,143 @@ void attach_scanout(Device& d) {
     b.hw_flip_fenced = flip_fenced;
 }
 
+// Renoir S3 loses GC and SDMA even when the VRAM aperture survives.
+// Replay startup allocations inside the original private ranges only.
+struct RenoirPm {
+    RenoirPanel edp;
+    bool released;
+    uint32_t visible, sdma_end, sdma_floor, cp_end, cp_floor;
+    uint64_t plane;
+    bool saved, sdma, gfx, display;
+    uint32_t clock, rate, phase, modulo, control, blank, hub, panel;
+    static constexpr unsigned timing[] = {0x2a,0x2b,0x2c,0x2d,0x2e,0x2f,0x30,0x31,0x32,0x33,0x36,0x37,0x38};
+    static constexpr unsigned surface[] = {0x5e5,0x5e7,0x5e9,0x5ea,0x607};
+    uint32_t t[sizeof(timing)/sizeof(unsigned)], s[sizeof(surface)/sizeof(unsigned)];
+    uint32_t wake_control, wake_clock, wake_panel;
+} pm{};
+
+uint32_t timing_base(const Device& d) { return 0x34c0 + 0x1b00 + 0x80 * d.dcn.pipe; }
+constexpr uint32_t kPanel = 0x34c0 + 0x2883;
+
+bool frames(Device& d) {
+    const auto reg = timing_base(d) + 0x4c;
+    const auto first = d.read(reg);
+    for (unsigned i = 0; i < 50; ++i) {
+        d.delay(1000);
+        const auto next = d.read(reg);
+        if (next == UINT32_MAX) return false;
+        if (next != first) return true;
+    }
+    return false;
+}
+
+bool suspend_renoir(FbDev* b) {
+    auto& d = *reinterpret_cast<Device*>(b);
+    if (b->hw_wait_idle) b->hw_wait_idle(b);
+    if (d.queued_plane && !finish_plane(d, d.queued_plane)) return false;
+    d.queued_plane = 0;
+    const auto otg = timing_base(d), pix = 0x140u + 4 * d.dcn.pipe;
+    pm.plane = plane_address(d, d.hubp + kPrimary);
+    pm.control = d.read(otg + 0x41);
+    if (!(pm.control & 1) || pm.control == UINT32_MAX || pm.plane < d.mc ||
+        pm.plane + b->fb_bytes > d.mc + pm.visible || !frames(d)) return false;
+    pm.clock = d.read(otg + 0x86);
+    pm.blank = d.read(otg + 0x42);
+    pm.rate = d.read(pix);
+    pm.phase = d.read(pix + 1);
+    pm.modulo = d.read(pix + 2);
+    pm.hub = d.read(d.hubp + 0x5f3);
+    pm.panel = d.read(kPanel);
+    unsigned i = 0;
+    for (auto r : pm.timing) pm.t[i++] = d.read(otg + r);
+    i = 0;
+    for (auto r : pm.surface) pm.s[i++] = d.read(d.hubp + r);
+    pm.edp.save(d);
+    pm.sdma = b->hw_2d_accel;
+    pm.gfx = b->hw_3d_accel;
+    pm.saved = true;
+    pm.display = false;
+    renoir_cp_stop(d);
+    d.gc_on = false;
+    sdma_stop(d);
+    pm.released = !pm.sdma || (!b->hw_lost && renoir_suspend_firmware(d));
+    return !b->hw_lost && pm.released;
+}
+
+bool restore_display(Device& d) {
+    const auto otg = timing_base(d), pix = 0x140u + 4 * d.dcn.pipe;
+    pm.wake_control = d.read(otg + 0x41);
+    pm.wake_clock = d.read(otg + 0x86);
+    pm.wake_panel = d.read(kPanel);
+    if (pm.wake_control == UINT32_MAX || pm.wake_clock == UINT32_MAX) return false;
+    auto update = [&](uint32_t reg, uint32_t mask, uint32_t value) {
+        const auto old = d.read(reg);
+        if ((old ^ value) & mask) d.write(reg, (old & ~mask) | (value & mask));
+    };
+    // Only reprogram stopped timing on the firmware's original single pipe.
+    if (!(pm.wake_control & 1)) {
+        for (unsigned i = 0; i < 4; ++i)
+            if (d.read(0x34c0 + 0x1b41 + 0x80 * i) & 1) return false;
+        pm.edp.prepare(d);
+        if (pm.rate & 16) {
+            d.write(pix + 2, pm.modulo);
+            d.write(pix + 1, pm.phase);
+        }
+        update(pix, 0x833, pm.rate);
+        update(otg + 0x86, 3, pm.clock);
+        if (!d.wait(otg + 0x86, 0x100, 0x100, 50000)) return false;
+        unsigned i = 0;
+        for (auto r : pm.timing) d.write(otg + r, pm.t[i++]);
+        i = 0;
+        for (auto r : pm.surface) d.write(d.hubp + r, pm.s[i++]);
+        update(d.hubp + 0x5f3, 0xf3f5, pm.hub);
+        arm_flip(d, pm.plane, false);
+        update(otg + 0x41, 0x01007301, pm.control);
+    }
+    update(otg + 0x42, 0x100, pm.blank);
+    if ((pm.panel & 17) == 17 && (pm.wake_panel & 1)) update(kPanel, 16, pm.panel);
+    const bool running = frames(d);
+    const bool panel = running && (!pm.edp.active || ((d.read(0x34c0+0x210c) & 0x10001) == 0x10001) || pm.edp.start(d));
+    if (!running || !plane_flip(d, pm.plane, false) || !panel) return false;
+    dcn_restore_cursor(d);
+    return true;
+}
+
+bool resume_renoir(FbDev* b) {
+    auto& d = *reinterpret_cast<Device*>(b);
+    d.gc_on = false;
+    if (!pm.saved || (uint64_t{d.read(0x1a82c)} << 24) != d.mc ||
+        (uint64_t{d.read(0x1a817)} << 24) != d.physical) {
+        pm.saved = false;
+        pm.display = false;
+        b->hw_2d_accel = b->hw_3d_accel = false;
+        b->hw_lost = true;
+        return false;
+    }
+    pm.saved = false;
+    pm.display = restore_display(d);
+    const auto floor = d.floor, end = d.bytes;
+    b->hw_2d_accel = b->hw_3d_accel = false;
+    if (pm.gfx) d.graphics_info = "sdma-resume";
+    if (pm.sdma && pm.released) {
+        d.floor = pm.sdma_floor;
+        d.bytes = pm.sdma_end;
+        sdma_start(d, pm.visible);
+    }
+    if (pm.gfx && b->hw_2d_accel) {
+        d.floor = pm.cp_floor;
+        d.bytes = pm.cp_end;
+        const char* why = renoir_graphics_firmware(d);
+        if (!why && !renoir_cp_start(d)) why = "cp-resume";
+        d.graphics_info = why ? why : "cp-ready";
+        b->hw_3d_accel = !why;
+    }
+    d.floor = floor;
+    d.bytes = end;
+    b->hw_lost = (pm.sdma && !b->hw_2d_accel) || (pm.gfx && !b->hw_3d_accel);
+    return !b->hw_lost && pm.display;
+}
+
 // Renoir shares DCN with newer GPUs. Preserve the firmware panel
 // timings. MMHUB 1.0 and DCN must agree on the VMID 0 map.
 const char* start_renoir(Device& d, uint64_t visible, uint64_t end) {
@@ -160,7 +298,16 @@ const char* start_renoir(Device& d, uint64_t visible, uint64_t end) {
     d.hubp = d.dcn.cursor.hubp;
     d.boot_flip = d.read(d.hubp + kFlip);
     d.boot_scanout = d.mc + d.dcn.fb_off;
-    sdma_start(d, static_cast<uint32_t>(visible > UINT32_MAX ? UINT32_MAX : visible));
+    pm.visible = static_cast<uint32_t>(visible > UINT32_MAX ? UINT32_MAX : visible);
+    pm.edp.save(d);
+    pm.sdma_end = d.bytes;
+    sdma_start(d, pm.visible);
+    pm.sdma_floor = d.bytes;
+    b.hw_suspend = suspend_renoir;
+    b.hw_resume = resume_renoir;
+    b.hw_resume_check = [](FbDev* self) {
+        return pm.display && !self->hw_lost && frames(*reinterpret_cast<Device*>(self));
+    };
     b.vram_bytes = d.bytes - d.dcn.fb_off;
     if (b.hw_2d_accel && visible >= (128u << 20)) {
         const char* why = renoir_graphics_firmware(d);
@@ -169,8 +316,10 @@ const char* start_renoir(Device& d, uint64_t visible, uint64_t end) {
             // resident PSP allocations at their original offsets.
             d.floor = static_cast<uint32_t>((end + (40u << 20) + 4095) & ~4095ull);
             d.bytes = static_cast<uint32_t>(visible > (224u << 20) ? 224u << 20 : visible);
+            pm.cp_end = d.bytes;
             if (d.floor >= d.bytes || !renoir_cp_start(d)) why = "cp-start";
             else {
+                pm.cp_floor = d.bytes;
                 why = renoir_draw_start(d);
                 if (!why) {
                     b.pipe_native_only = b.hw_3d_accel = true;
@@ -256,6 +405,65 @@ void status(FbDev* self, gpu::Vec<char>& out) {
         for (int n = 28; n >= 0; n -= 4) (void)out.push("0123456789abcdef"[value >> n & 15u]);
     };
     if (d.isa == Isa::kGfx9Display) {
+        const auto otg = timing_base(d);
+        hex(" otg=", d.read(otg + 0x41));
+        hex(" clk=", d.read(otg + 0x86));
+        hex(" htotal=", d.read(otg + 0x2a));
+        hex(" vtotal=", d.read(otg + 0x2f));
+        hex(" pix=", d.read(0x140 + 4 * d.dcn.pipe));
+        hex(" hub=", d.read(d.hubp + 0x5f3));
+        hex(" mpcc=", d.read(0x34c0 + 0x1271 + 0x1b * d.dcn.pipe));
+        hex(" panel=", d.read(kPanel));
+        hex(" pstate=", d.read(kPanel + 1));
+        hex(" dp0=", d.read(0x34c0 + 0x210c));
+        hex(" dp1=", d.read(0x34c0 + 0x220c));
+        hex(" dp2=", d.read(0x34c0 + 0x230c));
+        hex(" dp3=", d.read(0x34c0 + 0x240c));
+        hex(" wake_otg=", pm.wake_control);
+        hex(" wake_clk=", pm.wake_clock);
+        hex(" wake_panel=", pm.wake_panel);
+        hex(" psp_ctl=", d.read(0x16080));
+        hex(" released=", pm.released);
+        hex(" panel_active=", pm.edp.active);
+        hex(" vtg=",d.read(0x39e8));
+        hex(" dispclk=",d.read(0x16e8a));
+        hex(" dppclk=",d.read(0x16e8b));
+        hex(" smu=",d.read(0x1629b));
+        hex(" dset=",pm.edp.actual[0]);
+        hex(" pset=",pm.edp.actual[1]);
+        hex(" pattern=",d.read(0x552b));
+        hex(" adjust=",pm.edp.feedback);
+        hex(" inuse_hi=",d.read(0x3ae6));
+        hex(" stage=", pm.edp.stage);
+        hex(" vfct=",pm.edp.read_size);
+        hex(" tx_entry=",pm.edp.tx.entry);
+        hex(" tx_action=",pm.edp.tx.action);
+        hex(" tx_pc=",pm.edp.tx.step);
+        hex(" pad=",d.read(0x34c0+0x28d0));
+        hex(" auxpad=",d.read(0x34c0+0x28ff));
+        hex(" phy_clk=",d.read(0x5df1));
+        hex(" phy_err=",d.read(0x5df7));
+        hex(" phy0=",d.read(0x5e00));
+        hex(" phy3=",d.read(0x5e03));
+        hex(" phy6=",d.read(0x5e06));
+        hex(" pll_lock=",d.read(0x5e0c));
+        hex(" aux=", pm.edp.status);
+        hex(" auxctl=",d.read(RenoirPanel::aux));
+        hex(" caps=",pm.edp.caps);
+        hex(" extra=",pm.edp.extra);
+        hex(" reply=", pm.edp.reply);
+        hex(" dp_cfg=", d.read(0x34c0+0x210b));
+        hex(" dp_m=", d.read(0x34c0+0x2112));
+        hex(" dp_n=", d.read(0x34c0+0x2111));
+        hex(" rate=", pm.edp.rate);
+        hex(" link_cfg=", (uint32_t{pm.edp.config[0]} << 8) | pm.edp.config[1]);
+        hex(" known=", pm.edp.known);
+        hex(" sink=", pm.edp.sink);
+        hex(" sym=", d.read(0x160));
+        hex(" dig=", d.read(0x34c0+0x20b0));
+        hex(" lanes=", d.read(0x34c0+0x20e1));
+        hex(" link=", d.read(0x34c0+0x2108));
+        hex(" pwm=", d.read(0x34c0+0x2888));
         text(" gfx9="); text(d.graphics_info);
         hex(" psp_seq=", d.vcn.psp_seq);
         hex(" gfxoff=", d.read(0x168c8));

@@ -156,6 +156,8 @@ bool smoke(Device& d, uint32_t count) {
 } // namespace
 
 bool renoir_cp_start(Device& d) {
+    if (!cp.started && cp.cpu && d.bytes >= kBytes && cp.mc == d.mc + d.floor &&
+        ((d.bytes - kBytes) & ~4095u) == d.floor) cp = Ring{};
     if (cp.started || cp.cpu || !d.mmio || !d.vram || !d.ring || (d.mc & 4095) ||
         d.mc > (1ull << 48) - d.bytes || sizeof(uintptr_t) < 8) return false;
     cp.state = "busy";
