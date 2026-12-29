@@ -404,29 +404,47 @@ uint32_t Win::heap_alloc(uint32_t size, bool zero) {
     if (sz64 > 0xFFFFF000ull || sz64 > _arena_size) return 0;
     const uint32_t sz = static_cast<uint32_t>(sz64);
 
+    const uint64_t chunk64 = sz > 65536u ? ((sz64 + 4095ull) & ~4095ull) : 65536ull;
+    const uint64_t limit = _arena_size < 0xFFFFF000ull ? _arena_size : 0xFFFFF000ull;
+    const uint64_t tail = _next_vm_va < limit ? limit - _next_vm_va : 0ull;
+    // Prefer the smaller arena tail over splitting a free span that
+    // could no longer be allocated there (e.g. a replay buffer).
+    auto preserve_span = [&](uint32_t bsz) -> bool {
+        return bsz > tail && chunk64 <= tail && bsz - sz >= 65536u;
+    };
+
     uint32_t found = kHeapNoNode;
     if (_heap_bin_mask != 0) {
         const uint32_t b = heap_bin_for(sz);
         // Check a few entries in the exact size class for a tight fit.
         uint32_t cur = _heap_bins[b];
         for (uint32_t probe = 0; cur != kHeapNoNode && probe < 4u; ++probe) {
-            if (_heap_nodes[cur].size >= sz) {
+            const uint32_t bsz = _heap_nodes[cur].size;
+            if (bsz >= sz && !preserve_span(bsz)) {
                 found = cur;
                 break;
             }
             cur = _heap_nodes[cur].next_free;
         }
-        // Otherwise grab the head of the smallest non-empty larger bin in O(1) (guaranteed >= sz).
+        // Otherwise grab a non-preserved block from the smallest non-empty larger bin in O(1).
         if (found == kHeapNoNode && b + 1u < kHeapBins) {
-            const uint32_t hi_mask = _heap_bin_mask & (~0u << (b + 1u));
-            if (hi_mask != 0) {
+            uint32_t hi_mask = _heap_bin_mask & (~0u << (b + 1u));
+            while (hi_mask != 0 && found == kHeapNoNode) {
                 const uint32_t nb = static_cast<uint32_t>(__builtin_ctz(hi_mask));
-                found = _heap_bins[nb];
+                hi_mask &= hi_mask - 1u;
+                for (uint32_t hcur = _heap_bins[nb], probe = 0; hcur != kHeapNoNode && probe < 4u; ++probe) {
+                    if (!preserve_span(_heap_nodes[hcur].size)) {
+                        found = hcur;
+                        break;
+                    }
+                    hcur = _heap_nodes[hcur].next_free;
+                }
             }
         }
         // Rare fallback: scan remaining blocks in bin b only if no larger bin is available.
         while (found == kHeapNoNode && cur != kHeapNoNode) {
-            if (_heap_nodes[cur].size >= sz) {
+            const uint32_t bsz = _heap_nodes[cur].size;
+            if (bsz >= sz && !preserve_span(bsz)) {
                 found = cur;
                 break;
             }
@@ -458,7 +476,6 @@ uint32_t Win::heap_alloc(uint32_t size, bool zero) {
     }
 
     // Carve new 64 KiB+ chunk from virtual arena
-    const uint64_t chunk64 = sz > 65536u ? ((static_cast<uint64_t>(sz) + 4095ull) & ~4095ull) : 65536ull;
     if (chunk64 > 0xFFFFF000ull || chunk64 > _arena_size) return 0;
     const uint32_t chunk = static_cast<uint32_t>(chunk64);
     const uint32_t base = vm_alloc(0, chunk, 4096u);
