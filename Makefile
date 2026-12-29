@@ -946,12 +946,6 @@ HAL_OBJS := \
 ifneq ($(filter riscv32 mipsel mips,$(ARCH)),)
 LDFLAGS  += --defsym=KRNL_BASE=$(KRNL_BASE)
 endif
-ifeq ($(ARCH),arm)
-$(BUILD_DIR)/hal/trap.o: hal/arm/common/trap.S
-endif
-ifneq ($(filter mipsel mips,$(ARCH)),)
-$(BUILD_DIR)/hal/start.o $(BUILD_DIR)/hal/trap.o: $(wildcard hal/mips/common/*.S hal/mips/common/*.h)
-endif
 
 ifeq ($(PLATFORM),ci20)
 # Legacy U-Boot image for bootm: make ARCH=mipsel PLATFORM=ci20 INTERACTIVE=1 ci20-uimage
@@ -1236,12 +1230,9 @@ $(BUILD_DIR)/next-disk.img: $(BUILD_DIR)/nextboot $(BUILD_DIR)/mkbootdisk
 	$(BUILD_DIR)/mkbootdisk $@ $(BUILD_DIR)/nextboot
 endif
 
-# The stub in EL2 and the kernel share the layout of what they switch
-HAL_EL2_DEPS := $(if $(filter aarch64,$(ARCH)),hal/common/arm_el2.h include/hw/arm_el2.h)
-
-$(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S $(HAL_EL2_DEPS)
+$(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S
 	@mkdir -p $(dir $@)
-	$(AS) $(ASFLAGS) $(HAL_PLATFORM_FLAGS) -c $< -o $@
+	$(AS) $(ASFLAGS) $(HAL_PLATFORM_FLAGS) -MMD -MP -c $< -o $@
 
 run: $(TARGET) $(if $(filter ia64,$(ARCH)),$(BUILD_DIR)/krnl.bin) $(if $(SD_IMG),$(BUILD_DIR)/$(firstword $(PI_IMG)) $(SD_IMG) $(RASPI_DTB)) $(DISK_IMG)
 ifeq ($(ARCH),i860)
@@ -4917,11 +4908,11 @@ $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(BOOT_ELFS) assets/console
 ifeq ($(ARCH),m68k)
 $(BUILD_DIR)/hal/trap.o: hal/m68k/common/trap.S
 	@mkdir -p $(dir $@)
-	$(AS) $(ASFLAGS) -c $< -o $@
+	$(AS) $(ASFLAGS) -MMD -MP -c $< -o $@
 else
-$(BUILD_DIR)/hal/trap.o: $(HAL_DIR)/trap.S $(HAL_EL2_DEPS)
+$(BUILD_DIR)/hal/trap.o: $(HAL_DIR)/trap.S
 	@mkdir -p $(dir $@)
-	$(AS) $(ASFLAGS) -c $< -o $@
+	$(AS) $(ASFLAGS) -MMD -MP -c $< -o $@
 endif
 
 # Rewritten only when the version or source revision changes, so the objects that print it are rebuilt then

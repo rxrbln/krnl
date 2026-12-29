@@ -1,1 +1,1 @@
-.include "hal/mips64/common/start.S"
+#include "../common/start.S"

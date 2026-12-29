@@ -1,1 +1,1 @@
-.include "hal/mips64/common/trap.S"
+#include "../common/trap.S"
