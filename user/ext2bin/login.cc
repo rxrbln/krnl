@@ -243,7 +243,14 @@ int passwd(const usr::Accounts& accounts, const char* name) {
         wipe_shadow();
         return 1;
     }
-    (void)usr::read_all(krnl_libc::ring(), path.data(), old);
+    const bool have = usr::read_all(krnl_libc::ring(), path.data(), old);
+    struct stat st{};
+    // The accounts of a file that was not read to its end would be lost.
+    if (stat(path.data(), &st) != 0 ? errno != ENOENT : st.st_size > 0 && (!have || old.size() != static_cast<size_t>(st.st_size) + 1)) {
+        wipe_shadow();
+        perror("passwd: cannot read the shadow file");
+        return 1;
+    }
     bool found = false;
     auto put_user = [&](const char* rest) {
         found = true;
