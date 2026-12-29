@@ -196,6 +196,8 @@ private:
 } // namespace media
 
 #include "media/video_h264.h"
+#include "media/video_vp9.h"
+#include "media/video_av1.h"
 
 namespace media {
 
@@ -218,6 +220,12 @@ inline std::unique_ptr<VideoDecoder> create_video_decoder(const StreamInfo& stre
         break;
     case CodecId::H264:
         dec = std::make_unique<H264VideoDecoder>();
+        break;
+    case CodecId::Vp9:
+        dec = std::make_unique<Vp9VideoDecoder>();
+        break;
+    case CodecId::Av1:
+        dec = std::make_unique<Av1VideoDecoder>();
         break;
     case CodecId::RawRgba8:
     case CodecId::RawBgra8:

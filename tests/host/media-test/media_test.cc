@@ -701,6 +701,96 @@ void test_h264_video_decoder() {
     CHECK(f2.rgba == f1.rgba); // P-frame MC matches reference frame!
 }
 
+void test_vp9_and_av1_video_decoders() {
+    struct BitW {
+        std::vector<uint8_t> out;
+        uint8_t cur = 0; int n = 0;
+        void put(uint32_t v, int bits) {
+            for (int i = bits - 1; i >= 0; --i) {
+                cur = static_cast<uint8_t>((cur << 1) | ((v >> i) & 1u));
+                if (++n == 8) { out.push_back(cur); cur = 0; n = 0; }
+            }
+        }
+        void align() { if (n) { out.push_back(static_cast<uint8_t>(cur << (8 - n))); cur = 0; n = 0; } }
+    };
+
+    // 1. VP9 Profile 0 Keyframe (16x16) + show_existing_frame from 8-slot reference pool!
+    BitW vp9;
+    vp9.put(2, 2); // frame_marker=2
+    vp9.put(0, 1); vp9.put(0, 1); // profile=0
+    vp9.put(0, 1); // show_existing_frame=0
+    vp9.put(0, 1); // frame_type=0 (KEY_FRAME)
+    vp9.put(1, 1); // show_frame=1
+    vp9.put(1, 1); // error_resilient=1
+    vp9.put(0x49, 8); vp9.put(0x83, 8); vp9.put(0x42, 8); // VP9 sync code
+    vp9.put(2, 3); vp9.put(0, 1); // BT.709 studio
+    vp9.put(15, 16); vp9.put(15, 16); // 16x16
+    vp9.put(0, 1); // render_size_diff=0
+    vp9.put(0, 2); // frame_context_idx=0
+    vp9.put(0, 6); vp9.put(0, 3); vp9.put(0, 1); // loop filter
+    vp9.put(40, 8); vp9.put(0, 1); vp9.put(0, 1); vp9.put(0, 1); // base_q=40
+    vp9.put(0, 1); // segmentation=0
+    vp9.put(0, 1); // tile_rows_log2=0
+    vp9.put(0, 16); // compressed header_size=0
+    vp9.align();
+    // Tile bytes for boolean coder
+    vp9.out.push_back(0x80); vp9.out.push_back(0x40); vp9.out.push_back(0x00); vp9.out.push_back(0x00);
+
+    media::StreamInfo vp9st;
+    vp9st.type = media::MediaType::Video; vp9st.codec = media::CodecId::Vp9;
+    auto vp9dec = media::create_video_decoder(vp9st);
+    CHECK(vp9dec != nullptr);
+    media::Packet vp9pk; vp9pk.data = vp9.out;
+    media::VideoFrame vp9f;
+    CHECK(vp9dec->decode(vp9pk, vp9f) && vp9f.valid() && vp9f.width == 16 && vp9f.height == 16);
+
+    // VP9 show_existing_frame (slot 0) reproduces exact cached reference frame!
+    BitW vp9show;
+    vp9show.put(2, 2); vp9show.put(0, 2); vp9show.put(1, 1); vp9show.put(0, 3); vp9show.align();
+    vp9show.out.resize(4, 0);
+    media::Packet vp9pk2; vp9pk2.data = vp9show.out;
+    media::VideoFrame vp9f2;
+    CHECK(vp9dec->decode(vp9pk2, vp9f2) && vp9f2.valid() && vp9f2.rgba == vp9f.rgba);
+
+    // 2. AV1 OBU_SEQUENCE_HEADER (16x16 reduced_still) + OBU_FRAME (keyframe)
+    BitW seq;
+    seq.put(0, 3); // profile=0
+    seq.put(1, 1); // still_picture=1
+    seq.put(1, 1); // reduced_still_picture_header=1
+    seq.put(0, 5); // seq_level_idx=0
+    seq.put(7, 4); seq.put(7, 4); // 8-bit width & height fields
+    seq.put(15, 8); seq.put(15, 8); // 16x16
+    seq.put(0, 1); // 64x64 superblock
+    seq.align();
+
+    BitW frm;
+    frm.put(32, 8); // base_q=32
+    frm.put(0, 1); frm.put(0, 1); frm.put(0, 1);
+    frm.align();
+    frm.out.push_back(0x55); frm.out.push_back(0xAA); frm.out.push_back(0x00);
+
+    auto make_obu = [](uint8_t type, const std::vector<uint8_t>& body) {
+        std::vector<uint8_t> o;
+        o.push_back(static_cast<uint8_t>((type << 3) | 0x02u)); // has_size=1
+        o.push_back(static_cast<uint8_t>(body.size()));
+        o.insert(o.end(), body.begin(), body.end());
+        return o;
+    };
+    std::vector<uint8_t> av1_pkt;
+    auto o1 = make_obu(1, seq.out);
+    auto o2 = make_obu(6, frm.out);
+    av1_pkt.insert(av1_pkt.end(), o1.begin(), o1.end());
+    av1_pkt.insert(av1_pkt.end(), o2.begin(), o2.end());
+
+    media::StreamInfo av1st;
+    av1st.type = media::MediaType::Video; av1st.codec = media::CodecId::Av1;
+    auto av1dec = media::create_video_decoder(av1st);
+    CHECK(av1dec != nullptr);
+    media::Packet av1pk; av1pk.data = av1_pkt;
+    media::VideoFrame av1f;
+    CHECK(av1dec->decode(av1pk, av1f) && av1f.valid() && av1f.width == 16 && av1f.height == 16);
+}
+
 } // namespace
 
 int main() {
@@ -711,6 +801,7 @@ int main() {
     test_postproc_filters();
     test_aac_and_opus_decoders();
     test_h264_video_decoder();
+    test_vp9_and_av1_video_decoders();
     std::printf("krnl/lib/media tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -704,52 +704,54 @@ private:
     void pred_i16x16(uint32_t mbx, uint32_t mby, int mode) {
         const uint32_t x0 = mbx * 16u, y0 = mby * 16u;
         const bool has_l = mbx > 0, has_t = mby > 0;
-        uint8_t* dst = cur_y_.data() + static_cast<size_t>(y0) * y_stride_ + x0;
+        const ptrdiff_t ys = static_cast<ptrdiff_t>(y_stride_);
+        uint8_t* dst = cur_y_.data() + static_cast<ptrdiff_t>(y0) * ys + static_cast<ptrdiff_t>(x0);
         if (mode == 0 && has_t) { // Vertical
-            const uint8_t* top = dst - y_stride_;
-            for (int r = 0; r < 16; ++r) std::memcpy(dst + r * y_stride_, top, 16);
+            const uint8_t* top = dst - ys;
+            for (int r = 0; r < 16; ++r) std::memcpy(dst + r * ys, top, 16);
         } else if (mode == 1 && has_l) { // Horizontal
-            for (int r = 0; r < 16; ++r) std::memset(dst + r * y_stride_, dst[r * y_stride_ - 1], 16);
+            for (int r = 0; r < 16; ++r) std::memset(dst + r * ys, dst[r * ys - 1], 16);
         } else if (mode == 3 && has_l && has_t) { // Plane
             int H = 0, V = 0;
-            const uint8_t* top = dst - y_stride_;
+            const uint8_t* top = dst - ys;
             for (int i = 0; i < 8; ++i) {
                 H += (i + 1) * (static_cast<int>(top[8 + i]) - static_cast<int>(top[6 - i]));
-                V += (i + 1) * (static_cast<int>(dst[(8 + i) * y_stride_ - 1]) - static_cast<int>(dst[(6 - i) * y_stride_ - 1]));
+                V += (i + 1) * (static_cast<int>(dst[(8 + i) * ys - 1]) - static_cast<int>(dst[(6 - i) * ys - 1]));
             }
-            int a = 16 * (static_cast<int>(dst[15 * y_stride_ - 1]) + static_cast<int>(top[15]));
+            int a = 16 * (static_cast<int>(dst[15 * ys - 1]) + static_cast<int>(top[15]));
             int b = (5 * H + 32) >> 6;
             int c = (5 * V + 32) >> 6;
             for (int y = 0; y < 16; ++y)
                 for (int x = 0; x < 16; ++x)
-                    dst[y * y_stride_ + x] = h264_detail::clamp8((a + b * (x - 7) + c * (y - 7) + 16) >> 5);
+                    dst[y * ys + x] = h264_detail::clamp8((a + b * (x - 7) + c * (y - 7) + 16) >> 5);
         } else { // DC (mode 2 or fallback)
             int sum = 0, cnt = 0;
-            if (has_t) { for (int i = 0; i < 16; ++i) sum += dst[-static_cast<ptrdiff_t>(y_stride_) + i]; cnt += 16; }
-            if (has_l) { for (int i = 0; i < 16; ++i) sum += dst[i * y_stride_ - 1]; cnt += 16; }
+            if (has_t) { for (int i = 0; i < 16; ++i) sum += dst[-ys + i]; cnt += 16; }
+            if (has_l) { for (int i = 0; i < 16; ++i) sum += dst[i * ys - 1]; cnt += 16; }
             uint8_t dc = cnt ? static_cast<uint8_t>((sum + (cnt >> 1)) / cnt) : 128;
-            for (int r = 0; r < 16; ++r) std::memset(dst + r * y_stride_, dc, 16);
+            for (int r = 0; r < 16; ++r) std::memset(dst + r * ys, dc, 16);
         }
     }
 
     void pred_i4x4(uint32_t x0, uint32_t y0, int mode) {
-        uint8_t* dst = cur_y_.data() + static_cast<size_t>(y0) * y_stride_ + x0;
+        const ptrdiff_t ys = static_cast<ptrdiff_t>(y_stride_);
+        uint8_t* dst = cur_y_.data() + static_cast<ptrdiff_t>(y0) * ys + static_cast<ptrdiff_t>(x0);
         const bool has_l = x0 > 0, has_t = y0 > 0;
         uint8_t T[8], L[4];
-        for (int i = 0; i < 4; ++i) T[i] = has_t ? dst[-static_cast<ptrdiff_t>(y_stride_) + i] : 128;
+        for (int i = 0; i < 4; ++i) T[i] = has_t ? dst[-ys + i] : 128;
         bool has_tr = has_t && (x0 + 4 < y_stride_);
-        for (int i = 0; i < 4; ++i) T[4 + i] = has_tr ? dst[-static_cast<ptrdiff_t>(y_stride_) + 4 + i] : T[3];
-        for (int i = 0; i < 4; ++i) L[i] = has_l ? dst[i * y_stride_ - 1] : 128;
-        uint8_t TL = (has_l && has_t) ? dst[-static_cast<ptrdiff_t>(y_stride_) - 1] : (has_t ? T[0] : L[0]);
+        for (int i = 0; i < 4; ++i) T[4 + i] = has_tr ? dst[-ys + 4 + i] : T[3];
+        for (int i = 0; i < 4; ++i) L[i] = has_l ? dst[i * ys - 1] : 128;
+        uint8_t TL = (has_l && has_t) ? dst[-ys - 1] : (has_t ? T[0] : L[0]);
 
         if (mode == 0 && has_t) {
-            for (int y = 0; y < 4; ++y) std::memcpy(dst + y * y_stride_, T, 4);
+            for (int y = 0; y < 4; ++y) std::memcpy(dst + y * ys, T, 4);
         } else if (mode == 1 && has_l) {
-            for (int y = 0; y < 4; ++y) std::memset(dst + y * y_stride_, L[y], 4);
+            for (int y = 0; y < 4; ++y) std::memset(dst + y * ys, L[y], 4);
         } else if (mode == 3 && has_t) { // Diag-Down-Left
             for (int y = 0; y < 4; ++y)
                 for (int x = 0; x < 4; ++x)
-                    dst[y * y_stride_ + x] = (x == 3 && y == 3)
+                    dst[y * ys + x] = (x == 3 && y == 3)
                         ? static_cast<uint8_t>((T[6] + 3 * T[7] + 2) >> 2)
                         : static_cast<uint8_t>((T[x + y] + 2 * T[x + y + 1] + T[x + y + 2] + 2) >> 2);
         } else if (mode == 4 && has_l && has_t) { // Diag-Down-Right
@@ -757,45 +759,46 @@ private:
             for (int y = 0; y < 4; ++y)
                 for (int x = 0; x < 4; ++x) {
                     int idx = 4 + x - y;
-                    dst[y * y_stride_ + x] = static_cast<uint8_t>((p[idx - 1] + 2 * p[idx] + p[idx + 1] + 2) >> 2);
+                    dst[y * ys + x] = static_cast<uint8_t>((p[idx - 1] + 2 * p[idx] + p[idx + 1] + 2) >> 2);
                 }
         } else { // DC (mode 2 & fallback)
             int sum = 0, cnt = 0;
             if (has_t) { for (int i = 0; i < 4; ++i) sum += T[i]; cnt += 4; }
             if (has_l) { for (int i = 0; i < 4; ++i) sum += L[i]; cnt += 4; }
             uint8_t dc = cnt ? static_cast<uint8_t>((sum + (cnt >> 1)) / cnt) : 128;
-            for (int y = 0; y < 4; ++y) std::memset(dst + y * y_stride_, dc, 4);
+            for (int y = 0; y < 4; ++y) std::memset(dst + y * ys, dc, 4);
         }
     }
 
     void pred_chroma8x8(std::vector<uint8_t>& plane, uint32_t mbx, uint32_t mby, int mode) {
         const uint32_t x0 = mbx * 8u, y0 = mby * 8u;
         const bool has_l = mbx > 0, has_t = mby > 0;
-        uint8_t* dst = plane.data() + static_cast<size_t>(y0) * c_stride_ + x0;
+        const ptrdiff_t cs = static_cast<ptrdiff_t>(c_stride_);
+        uint8_t* dst = plane.data() + static_cast<ptrdiff_t>(y0) * cs + static_cast<ptrdiff_t>(x0);
         if (mode == 1 && has_l) { // Horizontal
-            for (int y = 0; y < 8; ++y) std::memset(dst + y * c_stride_, dst[y * c_stride_ - 1], 8);
+            for (int y = 0; y < 8; ++y) std::memset(dst + y * cs, dst[y * cs - 1], 8);
         } else if (mode == 2 && has_t) { // Vertical
-            const uint8_t* top = dst - c_stride_;
-            for (int y = 0; y < 8; ++y) std::memcpy(dst + y * c_stride_, top, 8);
+            const uint8_t* top = dst - cs;
+            for (int y = 0; y < 8; ++y) std::memcpy(dst + y * cs, top, 8);
         } else if (mode == 3 && has_l && has_t) { // Plane
             int H = 0, V = 0;
-            const uint8_t* top = dst - c_stride_;
+            const uint8_t* top = dst - cs;
             for (int i = 0; i < 4; ++i) {
                 H += (i + 1) * (static_cast<int>(top[4 + i]) - static_cast<int>(top[2 - i]));
-                V += (i + 1) * (static_cast<int>(dst[(4 + i) * c_stride_ - 1]) - static_cast<int>(dst[(2 - i) * c_stride_ - 1]));
+                V += (i + 1) * (static_cast<int>(dst[(4 + i) * cs - 1]) - static_cast<int>(dst[(2 - i) * cs - 1]));
             }
-            int a = 16 * (static_cast<int>(dst[7 * c_stride_ - 1]) + static_cast<int>(top[7]));
+            int a = 16 * (static_cast<int>(dst[7 * cs - 1]) + static_cast<int>(top[7]));
             int b = (17 * H + 16) >> 5;
             int c = (17 * V + 16) >> 5;
             for (int y = 0; y < 8; ++y)
                 for (int x = 0; x < 8; ++x)
-                    dst[y * c_stride_ + x] = h264_detail::clamp8((a + b * (x - 3) + c * (y - 3) + 16) >> 5);
+                    dst[y * cs + x] = h264_detail::clamp8((a + b * (x - 3) + c * (y - 3) + 16) >> 5);
         } else { // DC
             int sum = 0, cnt = 0;
-            if (has_t) { for (int i = 0; i < 8; ++i) sum += dst[-static_cast<ptrdiff_t>(c_stride_) + i]; cnt += 8; }
-            if (has_l) { for (int i = 0; i < 8; ++i) sum += dst[i * c_stride_ - 1]; cnt += 8; }
+            if (has_t) { for (int i = 0; i < 8; ++i) sum += dst[-cs + i]; cnt += 8; }
+            if (has_l) { for (int i = 0; i < 8; ++i) sum += dst[i * cs - 1]; cnt += 8; }
             uint8_t dc = cnt ? static_cast<uint8_t>((sum + (cnt >> 1)) / cnt) : 128;
-            for (int y = 0; y < 8; ++y) std::memset(dst + y * c_stride_, dc, 8);
+            for (int y = 0; y < 8; ++y) std::memset(dst + y * cs, dc, 8);
         }
     }
 
