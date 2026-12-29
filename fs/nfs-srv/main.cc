@@ -296,7 +296,7 @@ struct NfsClient {
         uint32_t seq = 1, id = 0, fid = 0, len = 0;
         bool pending = false, eof = false;
     } ahead[2];
-    uint32_t slots = 1, prefetched = 0;
+    uint32_t slots = 1, prefetched = 0, merged = 0;
     bool read_eof = false;
     bool     seq_pending = false;
     size_t   seq_off = 0;       // SEQUENCE op offset in the compound being encoded
@@ -1609,11 +1609,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep_mnt = usr::ring_call(ring, mnt_sq);
 
     mount_at_boot(ring);
-    abi::IpcMsg msg{};
+    abi::IpcMsg msg{}, next{};
+    bool queued = false;
     for (;;) {
-        const int32_t r = usr::ring_call(ring, usr::make_sqe(
+        if (queued) msg = next;
+        const int32_t r = queued ? 1 : usr::ring_call(ring, usr::make_sqe(
             abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
             reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 262));
+        queued = false;
         if (r <= 0) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 264));
             continue;
@@ -1660,12 +1663,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         out, p,
                         " rpcs=%u rahit=%u rafill=%u txsleep=%u rxsleep=%u wr=%u wrmax=%u wrinval=%u maxwr=%u"
                         " tcpshm=%u srvreq=%u srvresp=%u wrlast=%u wrsent=%u owner=%s recov=%u recov_st=%u"
-                        " prefetch=%u stale=%u delays=%u err=%s st=%u\n",
+                        " prefetch=%u merged=%u stale=%u delays=%u err=%s st=%u\n",
                         g_nfs.rpc_count, g_nfs.ra_hits, g_nfs.ra_fills, g_nfs.tx_sleeps, g_nfs.rx_sleeps,
                         g_nfs.wr_calls, g_nfs.wr_max, g_nfs.wr_inval, static_cast<unsigned>(g_nfs.max_nfs_write),
                         g_tcp_shm_bytes, g_nfs.srv_max_req, g_nfs.srv_max_resp, static_cast<unsigned>(g_nfs.wr_last),
                         g_nfs.wr_sent, g_nfs.owner, g_nfs.recoveries, g_nfs.recov_status,
-                        g_nfs.prefetched, g_nfs.stale_replies, g_nfs.delays, g_nfs.last_err, g_nfs.last_status);
+                        g_nfs.prefetched, g_nfs.merged, g_nfs.stale_replies, g_nfs.delays, g_nfs.last_err, g_nfs.last_status);
                     size_t start = 0;
                     const size_t n = usr::read_window(p, msg.file_offset, msg.len, &start);
                     for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = out[start + i];
@@ -1847,11 +1850,45 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_status = abi::kErrIo;
                     goto send_reply;
                 }
+                // Only gather already queued, independent writes into the same
+                // shared window. No successful completion before the server reply.
+                struct Piece { uint32_t id, len; };
+                Piece pieces[16]{{msg.req_id, msg.len}};
+                unsigned count = 1;
+                while (count < 16 && msg.shm_id && msg.len && wlen < g_nfs.max_nfs_write &&
+                       msg.reserved == static_cast<uint32_t>(ep_mnt) &&
+                       map_client_shm(ring, msg.shm_id, msg.shm_offset, wlen + 1)) {
+                    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
+                            reinterpret_cast<uintptr_t>(&next), sizeof(next), abi::kIpcRecvNoWait, 262)) <= 0) break;
+                    queued = true;
+                    if (next.op != op || next.reserved != msg.reserved || next.client_id != msg.client_id ||
+                        next.client_uid != msg.client_uid || next.client_gid != msg.client_gid || next.fid != fid ||
+                        next.shm_id != msg.shm_id || next.shm_offset != msg.shm_offset + wlen ||
+                        at + wlen < at || next.file_offset != at + wlen || !next.len ||
+                        next.len > g_nfs.max_nfs_write - wlen ||
+                        !map_client_shm(ring, msg.shm_id, msg.shm_offset, wlen + next.len)) break;
+                    queued = false;
+                    pieces[count++] = {next.req_id, next.len};
+                    wlen += next.len;
+                    ++g_nfs.merged;
+                    ++g_nfs.wr_calls;
+                }
                 g_nfs.ra_invalidate();
                 reply_status = g_nfs.write_file(ring, g_fids[fid - 1].fh, g_fids[fid - 1].sid,
                                                 at, src, static_cast<uint32_t>(wlen));
                 g_nfs.wr_last = reply_status;
                 if (reply_status > 0) g_fids[fid - 1].dirty = true;
+                if (count > 1) {
+                    int32_t left = reply_status;
+                    for (unsigned i = 0; i < count; ++i) {
+                        const int32_t len = static_cast<int32_t>(pieces[i].len);
+                        const int32_t part = left < len ? left : len;
+                        if (left > 0) left -= part;
+                        if (!i) reply_status = part;
+                        else usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, pieces[i].id, 0, 0,
+                                                               static_cast<uint32_t>(part), 263));
+                    }
+                }
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kFtruncate)) {
             if (!g_fids.open(msg.fid)) reply_status = abi::kErrBadFd;
