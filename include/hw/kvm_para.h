@@ -8,7 +8,8 @@
 
 namespace hw {
 
-inline constexpr uint32_t kKvmNopIoDelay = 1u << 1, kKvmClock2 = 1u << 3, kKvmClockStable = 1u << 24; // CPUID 0x40000001 EAX
+inline constexpr uint32_t kKvmNopIoDelay = 1u << 1, kKvmClock2 = 1u << 3, kKvmPvUnhalt = 1u << 7, kKvmPvSendIpi = 1u << 11,
+                          kKvmClockStable = 1u << 24; // CPUID 0x40000001 EAX
 inline constexpr uint32_t kMsrKvmWallClock = 0x4B564D00, kMsrKvmSystemTime = 0x4B564D01;             // take an address
 inline constexpr int32_t kKvmErrNoCall = 1000; // a hypercall the host does not know returns its negative
 inline constexpr uint64_t kKvmSystemTimeEnable = 1;                                                  // in that of the second

@@ -4,6 +4,7 @@
 
 #include "linux_user.h"
 
+#include "hw/x86_cpuid.h"
 #include "hw/x86_regs.h"
 #include "libc/stdio.h"
 #include "libc/string.h"
@@ -186,12 +187,22 @@ int LinuxUser::run_hw(Vm& vm, const char* path, int argc, char* const* argv, cha
             break;
         }
         case abi::kVmExitCpuid: {
+            using namespace hw::cpuid;
             const uint32_t leaf = static_cast<uint32_t>(run.rax);
             run.rax = run.rbx = run.rcx = run.rdx = 0;
-            if (leaf == 0u) run.rax = 7u, run.rbx = 0x756E6547u, run.rdx = 0x49656E69u, run.rcx = 0x6C65746Eu;
-            else if (leaf == 1u) run.rax = 0x000006F1u, run.rcx = (1u << 0) | (1u << 9) | (1u << 19) | (1u << 20) | (1u << 23), run.rdx = (1u << 0) | (1u << 4) | (1u << 8) | (1u << 15) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26);
-            else if (leaf == 0x80000000u) run.rax = 0x80000001u;
-            else if (leaf == 0x80000001u) run.rdx = (1u << 11) | (1u << 20) | (1u << 29);
+            if (leaf == kLeafVendor) {
+                run.rax = kLeafStructuredFeatures;
+                run.rbx = kVendorIntelEbx, run.rdx = kVendorIntelEdx, run.rcx = kVendorIntelEcx;
+            } else if (leaf == kLeafFeatures) {
+                run.rax = signature(6, 15, 1);
+                run.rcx = l1_ecx::kSse3 | l1_ecx::kSsse3 | l1_ecx::kSse41 | l1_ecx::kSse42 | l1_ecx::kPopcnt;
+                run.rdx = l1_edx::kFpu | l1_edx::kTsc | l1_edx::kCx8 | l1_edx::kCmov | l1_edx::kMmx | l1_edx::kFxsr |
+                          l1_edx::kSse | l1_edx::kSse2;
+            } else if (leaf == kLeafExtMax) {
+                run.rax = kLeafExtFeatures;
+            } else if (leaf == kLeafExtFeatures) {
+                run.rdx = ext1_edx::kSyscall | ext1_edx::kNx | ext1_edx::kLm;
+            }
             run.flags = abi::kVmRunGprs;
             break;
         }

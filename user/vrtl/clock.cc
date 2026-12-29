@@ -5,6 +5,7 @@
 #include "clock.h"
 
 #include "abi/vdso.h"
+#include "hw/x86_cpuid.h"
 #include "libc/time.h"
 
 namespace vrtl {
@@ -66,6 +67,7 @@ inline uint64_t clamp_monotonic(uint64_t ns) {
 }
 
 bool probe_invariant_tsc() {
+    using namespace hw::cpuid;
     auto cpuid = [](uint32_t leaf, uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
         a = leaf;
         c = 0;
@@ -73,15 +75,15 @@ bool probe_invariant_tsc() {
     };
     uint32_t a = 0, b = 0, c = 0, d = 0;
 #if defined(__i386__)
-    cpuid(0u, a, b, c, d);
-    if (a < 1u) return false;
-    cpuid(1u, a, b, c, d);
-    if ((d & (1u << 26)) == 0u) return false; // SSE2 required for lfence
+    cpuid(kLeafVendor, a, b, c, d);
+    if (a < kLeafFeatures) return false;
+    cpuid(kLeafFeatures, a, b, c, d);
+    if ((d & l1_edx::kSse2) == 0u) return false; // SSE2 required for lfence
 #endif
-    cpuid(0x80000000u, a, b, c, d);
-    if (a < 0x80000007u) return false;
-    cpuid(0x80000007u, a, b, c, d);
-    return (d & (1u << 8)) != 0u; // Invariant TSC
+    cpuid(kLeafExtMax, a, b, c, d);
+    if (a < kLeafExtPower) return false;
+    cpuid(kLeafExtPower, a, b, c, d);
+    return (d & ext7_edx::kInvariantTsc) != 0u;
 }
 
 #endif

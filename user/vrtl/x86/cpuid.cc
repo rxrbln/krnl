@@ -5,6 +5,7 @@
 #include "machine.h"
 
 #include "hw/kvm_para.h"
+#include "hw/x86_cpuid.h"
 #include "hw/x86_regs.h"
 #include "libc/string.h"
 
@@ -17,33 +18,35 @@ struct HostCpuidLeaf {
     uint32_t a, b, c, d;
 };
 struct HostCpuidCache {
-    HostCpuidLeaf l0, l1, l7_0, ld_0, ld_1, ld_2, ext[9];
+    HostCpuidLeaf l0, l1, l7_0, ld_0, ld_1, ld_2, ext[cpuid::kExtLeafCount];
 };
 static const HostCpuidCache& host_cpuid_cache() {
+    using namespace cpuid;
     static HostCpuidCache cache{};
-    static uint32_t state = 0;
-    if (__builtin_expect(__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2u, 0)) {
-        uint32_t expected = 0;
-        if (__atomic_compare_exchange_n(&state, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    enum : uint32_t { kCacheUninit = 0, kCacheIniting = 1, kCacheReady = 2 };
+    static uint32_t state = kCacheUninit;
+    if (__builtin_expect(__atomic_load_n(&state, __ATOMIC_ACQUIRE) != kCacheReady, 0)) {
+        uint32_t expected = kCacheUninit;
+        if (__atomic_compare_exchange_n(&state, &expected, kCacheIniting, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             auto raw = [](uint32_t leaf, uint32_t sub) -> HostCpuidLeaf {
                 HostCpuidLeaf r{leaf, 0, sub, 0};
                 asm volatile("cpuid" : "+a"(r.a), "=b"(r.b), "+c"(r.c), "=d"(r.d));
                 return r;
             };
-            cache.l0 = raw(0u, 0u);
-            cache.l1 = cache.l0.a >= 1u ? raw(1u, 0u) : HostCpuidLeaf{};
-            cache.l7_0 = cache.l0.a >= 7u ? raw(7u, 0u) : HostCpuidLeaf{};
-            cache.ld_0 = cache.l0.a >= 0xDu ? raw(0xDu, 0u) : HostCpuidLeaf{};
-            cache.ld_1 = cache.l0.a >= 0xDu ? raw(0xDu, 1u) : HostCpuidLeaf{};
-            cache.ld_2 = cache.l0.a >= 0xDu ? raw(0xDu, 2u) : HostCpuidLeaf{};
-            cache.ext[0] = raw(0x80000000u, 0u);
+            cache.l0 = raw(kLeafVendor, 0u);
+            cache.l1 = cache.l0.a >= kLeafFeatures ? raw(kLeafFeatures, 0u) : HostCpuidLeaf{};
+            cache.l7_0 = cache.l0.a >= kLeafStructuredFeatures ? raw(kLeafStructuredFeatures, 0u) : HostCpuidLeaf{};
+            cache.ld_0 = cache.l0.a >= kLeafXsave ? raw(kLeafXsave, xsave::kSubMain) : HostCpuidLeaf{};
+            cache.ld_1 = cache.l0.a >= kLeafXsave ? raw(kLeafXsave, xsave::kSubFeatures) : HostCpuidLeaf{};
+            cache.ld_2 = cache.l0.a >= kLeafXsave ? raw(kLeafXsave, xsave::kSubYmm) : HostCpuidLeaf{};
+            cache.ext[0] = raw(kLeafExtMax, 0u);
             const uint32_t max_ext = cache.ext[0].a;
-            for (uint32_t i = 1u; i < 9u; ++i) {
-                cache.ext[i] = max_ext >= 0x80000000u + i ? raw(0x80000000u + i, 0u) : HostCpuidLeaf{};
+            for (uint32_t i = 1u; i < kExtLeafCount; ++i) {
+                cache.ext[i] = max_ext >= kLeafExtMax + i ? raw(kLeafExtMax + i, 0u) : HostCpuidLeaf{};
             }
-            __atomic_store_n(&state, 2u, __ATOMIC_RELEASE);
+            __atomic_store_n(&state, kCacheReady, __ATOMIC_RELEASE);
         } else {
-            while (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2u) asm volatile("pause");
+            while (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != kCacheReady) asm volatile("pause");
         }
     }
     return cache;
@@ -54,16 +57,23 @@ static const HostCpuidCache& host_cpuid_cache() {
 // performance counters, nested virtualization. XSAVE/AVX/AVX2/FMA are exposed when kVmCapXsave is present.
 // All CPUs are cores of one package.
 static void fill_cpuid(const Vm& vm, const Machine& machine, uint32_t cpu_index, bool osxsave, uint8_t xcr0, abi::x86::VmRun& r) {
+    using namespace cpuid;
+    constexpr uint32_t kSoftCpuSignature = signature(6, 8, 3);
+    constexpr uint32_t kSoftClflushBytes = 64u;
+    constexpr uint32_t kSoftTscDenom = 1u, kSoftTscNumer = 100u, kSoftCrystalKhzDiv = 1000u / kSoftTscNumer;
+    constexpr uint32_t kSoftPhysAddrBits = 40u, kSoftVirtAddrBits = 48u;
+
     const uint32_t leaf = static_cast<uint32_t>(r.rax), sub = static_cast<uint32_t>(r.rcx);
     const bool apic = machine.has_apic();
     const bool hw_vm = !vm.software() && vm.caps().backend != abi::kVmBackendVm86;
     const bool hw_pcid = hw_vm && (vm.caps().caps & (abi::kVmCapLong64 | abi::kVmCapNestedPaging)) == (abi::kVmCapLong64 | abi::kVmCapNestedPaging);
-    auto bits = [](auto... n) { return ((1u << n) | ...); };
 #if defined(__x86_64__) || defined(__i386__)
     const HostCpuidCache& hc_all = host_cpuid_cache();
     const bool hw_xsave = hw_vm && (vm.caps().caps & abi::kVmCapXsave) != 0u &&
-                          hc_all.l0.a >= 0xDu && (hc_all.l1.c & bits(26)) != 0u && (hc_all.ld_0.a & 0x3u) == 0x3u;
-    const bool hw_avx = hw_xsave && (hc_all.l1.c & bits(28)) != 0u && (hc_all.ld_0.a & 0x7u) == 0x7u;
+                          hc_all.l0.a >= kLeafXsave && (hc_all.l1.c & l1_ecx::kXsave) != 0u &&
+                          (hc_all.ld_0.a & xsave::kXcr0LegacyMask) == xsave::kXcr0LegacyMask;
+    const bool hw_avx = hw_xsave && (hc_all.l1.c & l1_ecx::kAvx) != 0u &&
+                        (hc_all.ld_0.a & xsave::kXcr0AvxMask) == xsave::kXcr0AvxMask;
 #else
     const bool hw_xsave = false;
     const bool hw_avx = false;
@@ -71,206 +81,216 @@ static void fill_cpuid(const Vm& vm, const Machine& machine, uint32_t cpu_index,
     (void)xcr0;
 #endif
     const uint32_t cpus = machine.cpus(), id_bits = cpus > 1 ? 32u - static_cast<uint32_t>(__builtin_clz(cpus - 1u)) : 0u, ids = 1u << id_bits;
-    const uint32_t kMaxLeaf = hw_xsave ? 0xDu : (apic ? 0xBu : 7u);
-    constexpr uint32_t kHypervisor = 0x40000000, kTscLeaf = 0x40000010, kKvmLeaf = 0x40000100, kExtended = 0x80000000, kMaxExtended = 0x80000008;
+    const uint32_t max_leaf = hw_xsave ? kLeafXsave : (apic ? kLeafTopology : kLeafStructuredFeatures);
     uint32_t a = leaf, b = 0, c = sub, d = 0;
-    if (leaf >= kHypervisor && leaf < kExtended) {
+    if (leaf >= kLeafHypervisor && leaf < kLeafExtMax) {
         a = b = c = d = 0;
-        if (leaf == kHypervisor) {
-            a = kTscLeaf;
-            memcpy(&b, "vrtl", 4);
-            c = d = b;
-        } else if (leaf == kTscLeaf) {
+        if (leaf == kLeafHypervisor) {
+            a = kLeafHypervisorTsc;
+            b = c = d = fourcc("vrtl");
+        } else if (leaf == kLeafHypervisorTsc) {
             a = machine.tsc_khz();
-        } else if (leaf == kKvmLeaf && apic) { // Linux takes the x2APIC of hypervisors it knows
-            a = kKvmLeaf + 1u;
+        } else if (leaf == kLeafKvmBase && apic) { // Linux takes the x2APIC of hypervisors it knows
+            a = kLeafKvmFeatures;
             const char name[13] = "KVMKVMKVM\0\0";
             memcpy(&b, name, 4), memcpy(&c, name + 4, 4), memcpy(&d, name + 8, 4);
-        } else if (leaf == kKvmLeaf + 1u && apic) {
-            constexpr uint32_t kKvmPvUnhalt = 1u << 7, kKvmPvSendIpi = 1u << 11;
+        } else if (leaf == kLeafKvmFeatures && apic) {
             a = kKvmNopIoDelay | kKvmClock2 | kKvmClockStable | (vm.irqchip() ? (kKvmPvUnhalt | kKvmPvSendIpi) : 0u);
         }
     } else if (vm.software()) {
         // Software x86/x86-64 CPU: x86-64-v2 (SSE..SSE4.2, CX16, MOVBE, POPCNT, LAHF_LM, FXSR, PAE, PGE, CMOV, LM, SYSCALL, NX) + leaf 0x15 TSC.
         a = b = c = d = 0;
-        if (leaf == 0) {
-            a = 0x15;
-            memcpy(&b, "Genu", 4), memcpy(&d, "ineI", 4), memcpy(&c, "ntel", 4);
-        } else if (leaf == 1) {
-            a = 0x00000683; // family 6, model 8, stepping 3
-            b = 0x00000800; // CLFLUSH line size = 64 bytes
-            c = bits(0, 9, 13, 19, 20, 22, 23); // SSE3 SSSE3 CX16 SSE4.1 SSE4.2 MOVBE POPCNT
-            d = bits(0, 3, 4, 5, 6, 8, 11, 13, 15, 16, 17, 19, 23, 24, 25, 26); // FPU PSE TSC MSR PAE CX8 SEP PGE CMOV PAT PSE36 CLFSH MMX FXSR SSE SSE2
-        } else if (leaf == 0x15) {
-            a = 1;
-            b = 100;
-            c = machine.tsc_khz() * 10u;
-        } else if (leaf == kExtended) {
-            a = kMaxExtended;
-        } else if (leaf == 0x80000001) {
-            c = bits(0); // LAHF_LM
-            d = bits(0, 3, 4, 5, 6, 8, 11, 13, 15, 16, 17, 20, 23, 24, 29); // FPU PSE TSC MSR PAE CX8 SYSCALL PGE CMOV PAT PSE36 NX MMX FXSR LM
-        } else if (leaf >= 0x80000002 && leaf <= 0x80000004) {
+        if (leaf == kLeafVendor) {
+            a = kLeafTscCrystal;
+            b = kVendorIntelEbx, d = kVendorIntelEdx, c = kVendorIntelEcx;
+        } else if (leaf == kLeafFeatures) {
+            a = kSoftCpuSignature;
+            b = l1_ebx::clflush_bytes(kSoftClflushBytes);
+            c = l1_ecx::kSse3 | l1_ecx::kSsse3 | l1_ecx::kCx16 | l1_ecx::kSse41 | l1_ecx::kSse42 | l1_ecx::kMovbe | l1_ecx::kPopcnt;
+            d = l1_edx::kFpu | l1_edx::kPse | l1_edx::kTsc | l1_edx::kMsr | l1_edx::kPae | l1_edx::kCx8 | l1_edx::kSep | l1_edx::kPge |
+                l1_edx::kCmov | l1_edx::kPat | l1_edx::kPse36 | l1_edx::kClfsh | l1_edx::kMmx | l1_edx::kFxsr | l1_edx::kSse | l1_edx::kSse2;
+        } else if (leaf == kLeafTscCrystal) {
+            a = kSoftTscDenom;
+            b = kSoftTscNumer;
+            c = machine.tsc_khz() * kSoftCrystalKhzDiv;
+        } else if (leaf == kLeafExtMax) {
+            a = kLeafExtAddrSizes;
+        } else if (leaf == kLeafExtFeatures) {
+            c = ext1_ecx::kLahfLm;
+            d = ext1_edx::kFpu | ext1_edx::kPse | ext1_edx::kTsc | ext1_edx::kMsr | ext1_edx::kPae | ext1_edx::kCx8 | ext1_edx::kSyscall |
+                ext1_edx::kPge | ext1_edx::kCmov | ext1_edx::kPat | ext1_edx::kPse36 | ext1_edx::kNx | ext1_edx::kMmx | ext1_edx::kFxsr |
+                ext1_edx::kLm;
+        } else if (leaf >= kLeafBrand0 && leaf <= kLeafBrand2) {
             static const char kBrand[48] = "vrtl x86-64 Virtual CPU";
-            const char* const p = kBrand + (leaf - 0x80000002u) * 16u;
+            const char* const p = kBrand + (leaf - kLeafBrand0) * kBrandChunkBytes;
             memcpy(&a, p, 4), memcpy(&b, p + 4, 4), memcpy(&c, p + 8, 4), memcpy(&d, p + 12, 4);
-        } else if (leaf == 0x80000007) {
-            d = bits(8); // invariant TSC
-        } else if (leaf == 0x80000008) {
-            a = 0x00003028; // 40-bit phys, 48-bit virt
+        } else if (leaf == kLeafExtPower) {
+            d = ext7_edx::kInvariantTsc;
+        } else if (leaf == kLeafExtAddrSizes) {
+            a = ext8::addr_sizes(kSoftPhysAddrBits, kSoftVirtAddrBits);
         }
-        if (leaf >= 2 && leaf < kHypervisor) {
+        if (leaf >= kLeafCacheTlb && leaf < kLeafHypervisor) {
             r.rax = a, r.rbx = b, r.rcx = c, r.rdx = d;
             return;
         }
-    } else if (leaf > kMaxExtended || (leaf > kMaxLeaf && leaf < kExtended)) {
+    } else if (leaf > kLeafExtAddrSizes || (leaf > max_leaf && leaf < kLeafExtMax)) {
         a = b = c = d = 0;
     } else {
 #if defined(__x86_64__) || defined(__i386__)
         const HostCpuidCache& hc = hc_all;
-        if (leaf == 0u) {
+        if (leaf == kLeafVendor) {
             a = hc.l0.a, b = hc.l0.b, c = hc.l0.c, d = hc.l0.d;
-        } else if (leaf == 1u) {
+        } else if (leaf == kLeafFeatures) {
             a = hc.l1.a, b = hc.l1.b, c = hc.l1.c, d = hc.l1.d;
-        } else if (leaf == 7u) {
+        } else if (leaf == kLeafStructuredFeatures) {
             if (sub == 0u) a = hc.l7_0.a, b = hc.l7_0.b, c = hc.l7_0.c, d = hc.l7_0.d;
             else a = b = c = d = 0;
-        } else if (leaf == 0xDu) {
+        } else if (leaf == kLeafXsave) {
             a = b = c = d = 0;
-        } else if (leaf >= kExtended && leaf <= kMaxExtended) {
-            const HostCpuidLeaf& el = hc.ext[leaf - kExtended];
+        } else if (leaf >= kLeafExtMax && leaf <= kLeafExtAddrSizes) {
+            const HostCpuidLeaf& el = hc.ext[leaf - kLeafExtMax];
             a = el.a, b = el.b, c = el.c, d = el.d;
-        } else if (leaf == 5u || leaf == 6u || leaf == 8u || leaf == 9u || leaf == 10u || leaf == 0xBu || leaf == 0xCu) {
+        } else if (leaf == kLeafMonitor || leaf == kLeafThermalPower || leaf == kLeafReserved8 || leaf == kLeafDca ||
+                   leaf == kLeafPmu || leaf == kLeafTopology || leaf == kLeafReservedC) {
             a = b = c = d = 0;
         } else {
             asm volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
         }
 #else
         a = b = c = d = 0;
-        if (leaf == 0) {
-            a = 1;
-            memcpy(&b, "Genu", 4), memcpy(&d, "ineI", 4), memcpy(&c, "ntel", 4);
-        } else if (leaf == 1) {
-            a = 0x00000683;
-            d = bits(0, 4, 8, 15, 23); // FPU, TSC, CX8, CMOV, MMX
+        if (leaf == kLeafVendor) {
+            a = kLeafFeatures;
+            b = kVendorIntelEbx, d = kVendorIntelEdx, c = kVendorIntelEcx;
+        } else if (leaf == kLeafFeatures) {
+            a = kSoftCpuSignature;
+            d = l1_edx::kFpu | l1_edx::kTsc | l1_edx::kCx8 | l1_edx::kCmov | l1_edx::kMmx;
         }
 #endif
     }
     switch (leaf) {
-    case 0:
-        if (vm.software()) a = 0x15;
-        else if (a > kMaxLeaf || apic || hw_xsave) a = kMaxLeaf;
+    case kLeafVendor:
+        if (vm.software()) a = kLeafTscCrystal;
+        else if (a > max_leaf || apic || hw_xsave) a = max_leaf;
         break;
-    case 1: {
-        b = (b & 0xFF00u) | ids << 16 | cpu_index << 24; // CLFLUSH size, the CPUs and the ID of this one
-        c &= ~bits(2, 3, 5, 6, 7, 8, 14, 15, 18, 21, 24, 27); // DTES64 MONITOR VMX SMX EST TM2 xTPR PDCM DCA x2APIC TSC-deadline OSXSAVE
-        if (!hw_xsave) c &= ~bits(12, 26, 28, 29); // FMA XSAVE AVX F16C
+    case kLeafFeatures: {
+        b = (b & l1_ebx::kClflushSizeMask) | (ids << l1_ebx::kMaxLogicalIdsShift) | (cpu_index << l1_ebx::kInitialApicIdShift);
+        c &= ~(l1_ecx::kDtes64 | l1_ecx::kMonitor | l1_ecx::kVmx | l1_ecx::kSmx | l1_ecx::kEst | l1_ecx::kTm2 |
+               l1_ecx::kXtpr | l1_ecx::kPdcm | l1_ecx::kDca | l1_ecx::kX2apic | l1_ecx::kTscDeadline | l1_ecx::kOsxsave);
+        if (!hw_xsave) c &= ~(l1_ecx::kFma | l1_ecx::kXsave | l1_ecx::kAvx | l1_ecx::kF16c);
         else {
-            if (!hw_avx) c &= ~bits(12, 28, 29); // FMA AVX F16C require AVX in XCR0
-            if (osxsave) c |= bits(27);          // OSXSAVE mirrors guest CR4.OSXSAVE
+            if (!hw_avx) c &= ~(l1_ecx::kFma | l1_ecx::kAvx | l1_ecx::kF16c); // require AVX in XCR0
+            if (osxsave) c |= l1_ecx::kOsxsave;                               // mirrors guest CR4.OSXSAVE
         }
-        if (!hw_pcid) c &= ~bits(17); // PCID requires HW VM with 64-bit long mode and nested paging
-        c |= bits(31);
-        d &= ~bits(7, 9, 12, 14, 21, 22, 28, 29, 31); // MCE APIC MTRR MCA DS ACPI HTT TM PBE
+        if (!hw_pcid) c &= ~l1_ecx::kPcid; // requires HW VM with 64-bit long mode and nested paging
+        c |= l1_ecx::kHypervisor;
+        d &= ~(l1_edx::kMce | l1_edx::kApic | l1_edx::kMtrr | l1_edx::kMca | l1_edx::kDs | l1_edx::kAcpi |
+               l1_edx::kHtt | l1_edx::kTm | l1_edx::kPbe);
         if (apic) {
-            if (!vm.software()) c |= bits(21, 24);
-            d |= bits(9) | (cpus > 1 ? bits(28) : 0u);
+            if (!vm.software()) c |= l1_ecx::kX2apic | l1_ecx::kTscDeadline;
+            d |= l1_edx::kApic | (cpus > 1 ? l1_edx::kHtt : 0u);
         }
         break;
     }
-    case 4:
-        if ((a & 31u) == 0) break;
-        a = (a & 0x3FFFu) | ((a >> 5 & 7u) >= 3 ? ids - 1u : 0u) << 14 | (ids > 64 ? 63u : ids - 1u) << 26; // the last level is shared
+    case kLeafCacheParams:
+        if ((a & l4_eax::kTypeMask) == 0u) break;
+        a = (a & l4_eax::kAttrMask) |
+            ((((a >> l4_eax::kLevelShift) & l4_eax::kLevelMask) >= l4_eax::kLlcLevel ? ids - 1u : 0u) << l4_eax::kSharedShift) |
+            ((ids > l4_eax::kCoresMax + 1u ? l4_eax::kCoresMax : ids - 1u) << l4_eax::kCoresShift); // the last level is shared
         break;
-    case 5:
-    case 8:
-    case 9:
-    case 10:
-    case 0xC:
+    case kLeafMonitor:
+    case kLeafReserved8:
+    case kLeafDca:
+    case kLeafPmu:
+    case kLeafReservedC:
         a = b = c = d = 0;
         break;
-    case 0xD:
+    case kLeafXsave:
         a = b = c = d = 0;
 #if defined(__x86_64__) || defined(__i386__)
         if (hw_xsave) {
-            const uint32_t xcr0_mask = hc_all.ld_0.a & (hw_avx ? 0x7u : 0x3u);
-            const uint32_t ymm_sz = hc_all.ld_2.a ? hc_all.ld_2.a : 256u;
-            const uint32_t ymm_off = hc_all.ld_2.b ? hc_all.ld_2.b : 576u;
-            const uint32_t max_sz = (xcr0_mask & 4u) ? (ymm_off + ymm_sz) : 576u;
-            if (sub == 0u) {
+            const uint32_t xcr0_mask = hc_all.ld_0.a & (hw_avx ? xsave::kXcr0AvxMask : xsave::kXcr0LegacyMask);
+            const uint32_t ymm_sz = hc_all.ld_2.a ? hc_all.ld_2.a : xsave::kYmmDefaultSize;
+            const uint32_t ymm_off = hc_all.ld_2.b ? hc_all.ld_2.b : xsave::kLegacyAreaSize;
+            const uint32_t max_sz = (xcr0_mask & xsave::kXcr0Ymm) ? (ymm_off + ymm_sz) : xsave::kLegacyAreaSize;
+            if (sub == xsave::kSubMain) {
                 a = xcr0_mask;
-                b = ((xcr0 & 4u) && (xcr0_mask & 4u)) ? (ymm_off + ymm_sz) : 576u;
+                b = ((xcr0 & xsave::kXcr0Ymm) && (xcr0_mask & xsave::kXcr0Ymm)) ? (ymm_off + ymm_sz) : xsave::kLegacyAreaSize;
                 c = max_sz;
                 d = 0u;
-            } else if (sub == 1u) {
-                a = hc_all.ld_1.a & 1u; // XSAVEOPT
+            } else if (sub == xsave::kSubFeatures) {
+                a = hc_all.ld_1.a & xsave::kSub1EaxXsaveopt;
                 b = c = d = 0u;
-            } else if (sub == 2u && (xcr0_mask & 4u) != 0u) {
+            } else if (sub == xsave::kSubYmm && (xcr0_mask & xsave::kXcr0Ymm) != 0u) {
                 a = ymm_sz;
                 b = ymm_off;
-                c = hc_all.ld_2.c & 3u;
+                c = hc_all.ld_2.c & xsave::kCompEcxFlagsMask;
                 d = 0u;
             }
         }
 #endif
         break;
-    case 6:
-        a = apic ? bits(2) : 0u; // the APIC's timer never stops
+    case kLeafThermalPower:
+        a = apic ? l6_eax::kArat : 0u; // the APIC's timer never stops
         b = c = d = 0;
         break;
-    case 0xB: // threads of a core, cores of the package
+    case kLeafTopology: { // threads of a core, cores of the package
         if (!apic) {
             a = b = c = d = 0;
             break;
         }
-        a = sub == 1 ? id_bits : 0u;
-        b = sub == 0 ? 1u : sub == 1 ? cpus : 0u;
-        c = sub | (sub < 2 ? (sub + 1u) << 8 : 0u);
+        const uint32_t level_type = sub == topo::kSubSmt ? topo::kLevelSmt : sub == topo::kSubCore ? topo::kLevelCore : 0u;
+        a = sub == topo::kSubCore ? id_bits : 0u;
+        b = sub == topo::kSubSmt ? 1u : sub == topo::kSubCore ? cpus : 0u;
+        c = sub | (level_type << topo::kLevelTypeShift);
         d = cpu_index;
         break;
-    case 7:
-        if (sub != 0) {
+    }
+    case kLeafStructuredFeatures:
+        if (sub != 0u) {
             a = b = c = d = 0;
             break;
         }
         a = 0;
-        b &= bits(0, 3, 7, 8, 9, 18, 19, 20, 23, 24, 29) | (hw_pcid ? bits(10) : 0u) | (hw_avx ? bits(5) : 0u); // FSGSBASE BMI1 [AVX2] SMEP BMI2 ERMS [INVPCID] RDSEED ADX SMAP CLFLUSHOPT CLWB SHA
-        c &= bits(2, 8);                                  // UMIP GFNI
+        b &= (l7_ebx::kFsgsbase | l7_ebx::kBmi1 | l7_ebx::kSmep | l7_ebx::kBmi2 | l7_ebx::kErms | l7_ebx::kRdseed |
+              l7_ebx::kAdx | l7_ebx::kSmap | l7_ebx::kClflushopt | l7_ebx::kClwb | l7_ebx::kSha) |
+             (hw_pcid ? l7_ebx::kInvpcid : 0u) | (hw_avx ? l7_ebx::kAvx2 : 0u);
+        c &= l7_ecx::kUmip | l7_ecx::kGfni;
         d = 0;
         break;
-    case kExtended:
-        if (a > kMaxExtended) a = kMaxExtended;
+    case kLeafExtMax:
+        if (a > kLeafExtAddrSizes) a = kLeafExtAddrSizes;
         break;
-    case 0x80000001:
-        c &= bits(0, 4, 5, 6, 7, 8);      // LAHF CR8 LZCNT SSE4A MISALIGNSSE PREFETCHW
-        d &= ~bits(7, 9, 12, 14);         // MCE APIC MTRR MCA
-        if (!hw_vm) d &= ~bits(27);       // RDTSCP on HW VM only
-        if (apic) d |= bits(9);
+    case kLeafExtFeatures:
+        c &= ext1_ecx::kLahfLm | ext1_ecx::kCr8Legacy | ext1_ecx::kLzcnt | ext1_ecx::kSse4a |
+             ext1_ecx::kMisalignSse | ext1_ecx::kPrefetchw;
+        d &= ~(ext1_edx::kMce | ext1_edx::kApic | ext1_edx::kMtrr | ext1_edx::kMca);
+        if (!hw_vm) d &= ~ext1_edx::kRdtscp; // RDTSCP on HW VM only
+        if (apic) d |= ext1_edx::kApic;
         break;
-    case 0x80000007:
+    case kLeafExtPower:
         a = b = c = 0;
-        d &= bits(8); // invariant TSC
+        d &= ext7_edx::kInvariantTsc;
         break;
-    case 0x80000008:
+    case kLeafExtAddrSizes:
         b = d = 0;
-        c = apic ? (cpus - 1u) | id_bits << 12 : 0u;
+        c = apic ? (cpus - 1u) | (id_bits << ext8::kApicIdSizeShift) : 0u;
         break;
     default:
         break;
     }
-    if (leaf == 0x80000001 && !(vm.caps().caps & abi::kVmCapNestedPaging)) d &= ~bits(20); // NX: the kernel's shadow tables have none
-    if (leaf == 0x80000001 && !(vm.caps().caps & abi::kVmCapLong64)) d &= ~bits(11, 29);  // SYSCALL LM
+    if (leaf == kLeafExtFeatures && !(vm.caps().caps & abi::kVmCapNestedPaging)) d &= ~ext1_edx::kNx; // shadow tables have no NX
+    if (leaf == kLeafExtFeatures && !(vm.caps().caps & abi::kVmCapLong64)) d &= ~(ext1_edx::kSyscall | ext1_edx::kLm);
     r.rax = a, r.rbx = b, r.rcx = c, r.rdx = d;
 }
 
 void Cpu::cpuid(abi::x86::VmRun& r, bool osxsave) const {
-    fill_cpuid(_vm, _machine, _index, osxsave, r.xcr0 ? r.xcr0 : 1u, r);
+    fill_cpuid(_vm, _machine, _index, osxsave, r.xcr0 ? r.xcr0 : static_cast<uint8_t>(cpuid::xsave::kXcr0X87), r);
 }
 
 void Cpu::cpuid_io(abi::x86::VmRegs& g) const {
     abi::x86::VmRun r{};
     r.rax = g.rax, r.rcx = g.rcx;
-    fill_cpuid(_vm, _machine, _index, (g.cr4 & kCr4Osxsave) != 0u, 1u, r);
+    fill_cpuid(_vm, _machine, _index, (g.cr4 & kCr4Osxsave) != 0u, static_cast<uint8_t>(cpuid::xsave::kXcr0X87), r);
     g.rax = r.rax, g.rbx = r.rbx, g.rcx = r.rcx, g.rdx = r.rdx;
 }
 

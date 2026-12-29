@@ -5,6 +5,7 @@
 #include "clock.h"
 
 #include "abi/vdso.h"
+#include "hw/x86_cpuid.h"
 #include "libc/poll.h"
 
 namespace vrtl {
@@ -29,30 +30,31 @@ uint64_t rdtsc() {
 }
 
 uint32_t measure_tsc_khz() {
+    using namespace hw::cpuid;
     auto cpuid = [](uint32_t leaf, uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
         a = leaf, c = 0;
         asm volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
     };
     uint32_t a = 0, b = 0, c = 0, d = 0;
-    cpuid(0, a, b, c, d);
+    cpuid(kLeafVendor, a, b, c, d);
     const uint32_t max_leaf = a;
-    if (max_leaf >= 0x15) {
-        cpuid(0x15, a, b, c, d);
+    if (max_leaf >= kLeafTscCrystal) {
+        cpuid(kLeafTscCrystal, a, b, c, d);
         if (a && b && c) {
             const uint64_t khz = uint64_t{c} * b / a / 1000u;
             if (khz > 0 && khz <= 0xFFFFFFFFu) return static_cast<uint32_t>(khz);
         }
     }
-    if (max_leaf >= 0x16) {
-        cpuid(0x16, a, b, c, d);
-        const uint32_t mhz = a & 0xFFFFu;
+    if (max_leaf >= kLeafProcessorFreq) {
+        cpuid(kLeafProcessorFreq, a, b, c, d);
+        const uint32_t mhz = a & l16_eax::kBaseMhzMask;
         if (mhz) return mhz * 1000u;
     }
 #if defined(__i386__)
     bool has_sse2 = false;
-    if (max_leaf >= 1u) {
-        cpuid(1, a, b, c, d);
-        has_sse2 = (d & (1u << 26)) != 0u;
+    if (max_leaf >= kLeafFeatures) {
+        cpuid(kLeafFeatures, a, b, c, d);
+        has_sse2 = (d & l1_edx::kSse2) != 0u;
     }
 #endif
     auto rdtsc_serial = [&]() -> uint64_t {
@@ -74,7 +76,7 @@ uint32_t measure_tsc_khz() {
             return static_cast<uint64_t>(hi) << 32 | lo;
         }
         uint32_t sa = 0, sb = 0, sc = 0, sd = 0;
-        cpuid(0, sa, sb, sc, sd);
+        cpuid(kLeafVendor, sa, sb, sc, sd);
         return rdtsc();
 #endif
     };
