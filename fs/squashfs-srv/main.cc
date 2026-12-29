@@ -162,7 +162,8 @@ struct SquashFs {
         sq.offset = static_cast<uint32_t>(victim) * 2048u;
         sq.aux[1] = lba2k << 11;
         const int32_t r = link.io(sq, nullptr);
-        if (r < 0) return nullptr;
+        if (r <= 0) return nullptr;
+        if (r < 2048) __builtin_memset(shm_buf + sq.offset + r, 0, static_cast<size_t>(2048 - r)); // the image ends in this block
         disk_valid[victim] = true;
         disk_lba[victim] = lba2k;
         disk_age[victim] = ++disk_clock;

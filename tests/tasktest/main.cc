@@ -977,6 +977,20 @@ bool slow_replies() {
     bool ok = pipe(run) == 0;
     for (size_t i = 0; i < kS; ++i) ok &= (server[i] = slow_server(run, kServers[i].path, kServers[i].next, kServers[i].hold_ms, kServers[i].say_ms)) > 0;
     if (!ok) printf("[tasktest] slow replies: no servers, the test needs their rights\n");
+    // Their answer to a read is 0, the end of the file
+    for (int wait = 0; wait < 2; ++wait) {
+        static abi::IoRing ring;
+        usr::ring_init(ring);
+        const int fd = open("/dev/slow-last", O_RDONLY);
+        abi::Sqe ask = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 32, 0, 1);
+        ask.flags = abi::kSqeFlagShm | (wait ? abi::kSqeFlagWaitReply : 0);
+        const int32_t shm = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 1));
+        ask.aux[0] = static_cast<uint32_t>(shm);
+        const int32_t r = usr::call_service(ring, ask);
+        if (fd < 0 || r != 0) printf("[tasktest] end of a file, wait %d: fd %d, %d FAILED\n", wait, fd, static_cast<int>(r)), ok = false;
+        close(fd);
+        usr::shm_unmap(ring, static_cast<uint32_t>(shm));
+    }
     for (size_t i = 0; i < kC; ++i) {
         if ((client[i] = ok ? fork() : -1) != 0) continue;
         static abi::IoRing ring;

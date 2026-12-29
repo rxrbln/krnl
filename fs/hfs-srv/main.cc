@@ -61,8 +61,7 @@ bool blk_read_sectors(abi::IoRing&, uint32_t lba, uint32_t count, uint8_t* out) 
         sqe.offset = 0; // shm_offset
         sqe.aux[0] = g_hfs.blk_shm_id;
         sqe.aux[1] = (static_cast<uint64_t>(lba) + done) << 9; // byte offset
-        const int32_t r = g_hfs.link.io(sqe, nullptr);
-        if (r < 0) return false;
+        if (g_hfs.link.io(sqe, nullptr) != static_cast<int32_t>(chunk * 512u)) return false;
         for (uint32_t i = 0; i < chunk * 512u; ++i) out[done * 512u + i] = g_hfs.blk_shm[i];
         done += chunk;
     }

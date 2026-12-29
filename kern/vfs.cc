@@ -2687,9 +2687,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->pending_ipc_op = 0;
         t->cqe_flags = t->pending_ipc_flags;
         t->pending_ipc_flags = 0;
-        if (t->pending_ipc_status < 0) return t->pending_ipc_status;
-        if (t->pending_ipc_status > 0 || (sqe.flags & abi::kSqeFlagWaitReply) != 0) return t->pending_ipc_status;
-        return static_cast<int32_t>(sqe.len);
+        return t->pending_ipc_status; // 0 is the end of the file
     }
     if (!process_of(t).fds.open(sqe.handle)) {
         return abi::kErrBadFd;

@@ -92,7 +92,8 @@ struct Iso9660Fs {
         sq.offset = static_cast<uint32_t>(victim) * 2048u;
         sq.aux[1] = static_cast<uint64_t>(lba) << 11; // 2048 bytes per ISO block
         const int32_t r = link.io(sq, nullptr);
-        if (r < 0) return nullptr;
+        if (r <= 0) return nullptr;
+        if (r < 2048) __builtin_memset(shm_buf + sq.offset + r, 0, static_cast<size_t>(2048 - r)); // the image ends in this block
         cache_valid[victim] = true;
         cache_lba[victim] = lba;
         cache_age[victim] = ++cache_clock;
