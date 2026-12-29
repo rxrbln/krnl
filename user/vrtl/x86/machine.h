@@ -146,6 +146,8 @@ public:
         return tick_slow(now, due);
     }
     void request_tick() { __atomic_store_n(&_tick_pending, true, __ATOMIC_RELEASE); }
+    // Only the single-threaded PC loop can read channel 0 without the machine lock.
+    uint64_t retrace_pit_ns(uint64_t now) const { return !_apic && now < _vga_poll_until ? _pit.next_irq() : kNever; }
     uint64_t next_tick_ns() const { return _next_tick_ns.load(); }
     bool pic_pending() const { return __atomic_load_n(&_pic_pending, __ATOMIC_ACQUIRE); }
     bool irq_pending() const { return __atomic_load_n(&_pic_pending, __ATOMIC_ACQUIRE) || __atomic_load_n(&_tick_pending, __ATOMIC_ACQUIRE); }
@@ -247,6 +249,7 @@ private:
     bool _apic = false, _pic_pending = false, _tick_pending = true, _full = false; // _full: input waits for room in the UART
     uint8_t _port92 = 2; // A20 is open
     uint16_t _power_enable = 0;
+    uint64_t _vga_poll_until = 0;
     uint32_t _vga_poll_count = 0;
     uint8_t _vga_poll_seen = 0, _screen_state = 0xFFu;
     bool _vga_poll_retrace = false, _vga_poll_break = false;

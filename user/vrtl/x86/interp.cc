@@ -2728,8 +2728,21 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
     bool any = false, alone = false, probe_jit = true, backedge = false; // alone: the next instruction is one that its region could not carry out
     const bool shared = _machine.cpus() > 1, continuous = _machine.vm().software();
     const bool kernel_pm = continuous && (!_machine.firmware() || (!_machine.firmware()->linux_user() && !_machine.firmware()->protected_mode()));
-    const int32_t jit_budget = _jit.budget(1), jit_hot_budget = _jit.budget(2);
-    const uint32_t clock_limit = continuous ? kSoftClock : kClock;
+    const int32_t normal = _jit.budget(1), hot = _jit.budget(2);
+    int32_t jit_budget = normal, jit_hot_budget = hot;
+    uint32_t clock_limit = continuous ? kSoftClock : kClock;
+    // A long translated loop can run past a DOS timer interrupt and miss retrace.
+    // Bound both the region and the interval between clock reads near IRQ0.
+    const bool dos_timer = continuous && !_linux_user && _machine.firmware() && !_machine.has_apic() && !_machine.cycles_per_ms();
+    auto adjust_budget = [&](uint64_t now) {
+        const uint64_t due = _machine.retrace_pit_ns(now);
+        const uint64_t left = due > now ? due - now : 0;
+        const int32_t limit = left <= 2'000'000 ? 4096 : left <= 6'000'000 ? 16384 : hot;
+        jit_budget = std::min(normal, limit);
+        jit_hot_budget = limit;
+        clock_limit = std::min(kSoftClock, static_cast<uint32_t>(limit));
+    };
+    if (dos_timer) adjust_budget(now_ns());
     const uint32_t linger = _machine.vga().is_planes_view() ? 4096u : kLinger;
     auto clear_hw_stale = [&]() {
         _hw_jit_stale = false;
@@ -2796,6 +2809,7 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
             r = do_probe ? region(*c, backedge) : nullptr;
             alone = false, backedge = false;
             if (r) {
+                _state.budget = r->tier >= 2 ? jit_hot_budget : jit_budget;
                 any |= run_region(*r, n);
                 probe_jit = true, backedge = !_state.retry && _state.budget > 0;
                 if (_state.retry && kernel_pm && (_g.cr0 & kCr0Pe) && _pf_fault) {
@@ -2895,6 +2909,7 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
                 if (until != kNever || tick_due != kNever || lapic_due != kNever) {
                     const uint64_t now = now_ns();
                     if (now >= until || now >= tick_due || now >= lapic_due) break;
+                    if (dos_timer) adjust_budget(now);
                 }
             }
             clock = 0;
