@@ -9,6 +9,7 @@
 #include "virtio_balloon.h"
 #include "virtio_blk.h"
 #include "virtio_console.h"
+#include "virtio_mem.h"
 #include "virtio_net.h"
 #include "virtio_fs.h"
 #include "virtio_rng.h"
@@ -50,6 +51,20 @@ bool Devices::add(PciDevice* d) {
 bool Devices::add_common(Vm& vm) { return add(VirtioRng::open(vm)) && add(VirtioBalloon::open(vm)); }
 
 bool Devices::add_console(Vm& vm, Console& console) { return add(new VirtioConsole(vm, console)); }
+
+VirtioMem* Devices::virtio_mem(Vm& vm, uint64_t addr, uint64_t region_size, uint64_t requested_size, uint16_t node_id) {
+    VirtioMem* const mem = VirtioMem::open(vm, addr, region_size, requested_size, node_id);
+    if (!mem) return nullptr;
+    if (!all.push(mem)) {
+        delete mem;
+        return nullptr;
+    }
+    if (!pci.add(*mem)) {
+        fputs("vrtl: too many devices\n", stderr);
+        return nullptr;
+    }
+    return mem;
+}
 
 bool Devices::add_disk(Vm& vm, const char* spec, uint32_t cpus) {
     constexpr std::string_view kReadOnly = ",ro";

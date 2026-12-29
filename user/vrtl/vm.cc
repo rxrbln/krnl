@@ -34,7 +34,20 @@ int32_t Vm::call(abi::IoRing& ring, abi::VmOp op, void* arg, uint64_t aux0, uint
 bool Vm::add_vcpu() { return op(abi::kVmCreateVcpu, nullptr) > 0; }
 
 void Vm::kick(uint32_t vcpu) { call(thread_ring(), abi::kVmKick, nullptr, vcpu); }
-void Vm::set_irq(uint32_t irq, bool level, uint32_t vcpu) { call(thread_ring(), abi::kVmSetIrq, nullptr, irq, level, vcpu); }
+void Vm::set_irq(uint32_t irq, bool level, uint32_t vcpu) {
+    if (_software || _fd < 0 || !_irqchip) return;
+    call(thread_ring(), abi::kVmSetIrq, nullptr, irq, level, vcpu);
+}
+
+bool Vm::msi(uint64_t addr, uint32_t data) {
+    if (_software || _fd < 0 || !_irqchip) return false;
+    return call(thread_ring(), abi::kVmMsi, nullptr, addr, data) == 0;
+}
+
+bool Vm::register_ioevent(const abi::VmIoEvent& ev) {
+    if (_software || _fd < 0 || (_caps.caps & abi::kVmCapIoEvent) == 0) return false;
+    return call(thread_ring(), abi::kVmRegisterIoEvent, const_cast<abi::VmIoEvent*>(&ev), 0) == 0;
+}
 
 Vm::~Vm() {
     if (_fd >= 0) usr::ring_call(_ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(_fd), 0, 0, 0, 1));
@@ -48,10 +61,11 @@ bool Vm::query(abi::VmCaps& caps) {
 
 bool Vm::create_memory(uint64_t bytes, Memory& m) {
     if (bytes == 0 || bytes > ~size_t{0}) return false;
+    abi::IoRing& ring = thread_ring();
     const bool lazy = _caps.backend != abi::kVmBackendVm86; // which has no exits for missing pages
-    const int32_t shm = usr::shm_create(_ring, static_cast<size_t>(bytes), lazy ? abi::kShmLazy : 0u);
+    const int32_t shm = usr::shm_create(ring, static_cast<size_t>(bytes), lazy ? abi::kShmLazy : 0u);
     if (shm <= 0) return false;
-    m.host = reinterpret_cast<uint8_t*>(usr::shm_map(_ring, static_cast<uint32_t>(shm), static_cast<size_t>(bytes)));
+    m.host = reinterpret_cast<uint8_t*>(usr::shm_map(ring, static_cast<uint32_t>(shm), static_cast<size_t>(bytes)));
     m.shm = static_cast<uint32_t>(shm), m.bytes = m.host ? bytes : 0;
     return m.host != nullptr;
 }
@@ -85,13 +99,14 @@ void Vm::hide(uint64_t gpa, uint64_t bytes) {
     }
 }
 
-bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset) {
+bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset, bool writable) {
     if (!m.host || bytes == 0 || bytes > m.bytes || offset > m.bytes - bytes || gpa > ~uint64_t{0} - bytes) return false;
+    Guard guard(_shown_mutex);
     hide(gpa, bytes);
     if (_shown_count >= kMaxShown) return false;
     if (!_software) {
-        abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = m.shm, .flags = abi::kVmMapWritable, .offset = offset};
-        if (op(abi::kVmMapMem, &req) != 0) return false;
+        abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = m.shm, .flags = writable ? abi::kVmMapWritable : 0u, .offset = offset};
+        if (call(thread_ring(), abi::kVmMapMem, &req, 0) != 0) return false;
     }
     __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -104,14 +119,27 @@ bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset) {
     return true;
 }
 
+bool Vm::unmap(uint64_t gpa, uint64_t bytes) {
+    if (bytes == 0 || gpa > ~uint64_t{0} - bytes) return false;
+    Guard guard(_shown_mutex);
+    hide(gpa, bytes);
+    if (!_software) {
+        abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = 0, .flags = abi::kVmMapNone, .offset = 0};
+        if (call(thread_ring(), abi::kVmMapMem, &req, 0) != 0) return false;
+    }
+    __atomic_fetch_add(&_map_gen, 1u, __ATOMIC_RELEASE);
+    return true;
+}
+
 bool Vm::map(uint64_t gpa, uint64_t bytes, bool present) {
     if (bytes == 0 || gpa > ~uint64_t{0} - bytes || gpa < _ram_base) return false;
+    Guard guard(_shown_mutex);
     hide(gpa, bytes);
     if (!_software) {
         uint64_t offset = gpa - _ram_base;
         if (_ram_base == 0 && _ram_size > kPciHole && gpa >= kHighRam) offset = kPciHole + (gpa - kHighRam);
         abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = _shm, .flags = present ? abi::kVmMapWritable : abi::kVmMapNone, .offset = offset};
-        if (op(abi::kVmMapMem, &req) != 0) return false;
+        if (call(thread_ring(), abi::kVmMapMem, &req, 0) != 0) return false;
     }
     __atomic_fetch_add(&_map_gen, 1u, __ATOMIC_RELEASE);
     return true;

@@ -221,21 +221,90 @@ bool Virtqueue::wants_irq(Vm& vm) {
 
 VirtioDevice::VirtioDevice(Vm& vm, const PciId& id, uint64_t features, uint32_t queues)
     : PciDevice(id, kPorts, kMemory, queues + 1u), _vm(vm), _offered(features | kVirtioFVersion1 | kVirtioFIndirect | kVirtioFEventIdx), _queues(new Virtqueue[queues]), _queue_count(queues) {
-    auto capability = [this](VirtioPciCapType type, uint8_t bar, uint32_t offset, uint32_t length) {
+    auto capability = [this](VirtioPciCapType type, uint8_t bar, uint32_t offset, uint32_t length, uint32_t mult = 0u) {
         struct [[gnu::packed]] {
             VirtioPciCap cap;
-            uint32_t notify_multiplier; // 0: all queues share the port
-        } c{{kPciCapVendor, 0, static_cast<uint8_t>(type == kVirtioCapNotify ? sizeof(c) : sizeof(c.cap)), type, bar, 0, 0, offset, length}, 0};
+            uint32_t notify_multiplier;
+        } c{{kPciCapVendor, 0, static_cast<uint8_t>(type == kVirtioCapNotify ? sizeof(c) : sizeof(c.cap)), type, bar, 0, 0, offset, length}, mult};
         add_capability(&c, c.cap.bytes);
     };
     capability(kVirtioCapCommon, 1, 0, kVirtioCommonBytes);
     capability(kVirtioCapIsr, 1, kIsr, 1);
     capability(kVirtioCapDevice, 1, kDevice, 0x1000);
-    capability(kVirtioCapNotify, 0, kVirtioLegacyNotify, 2); // the first one is preferred, and a port needs no decoding
-    capability(kVirtioCapNotify, 1, kNotify, 2);
+    // MMIO BAR 1 notify first with multiplier = 4 so each queue q has doorbell notify_base + q * 4 (ioeventfd-friendly).
+    capability(kVirtioCapNotify, 1, kNotify, kNotifyBytes, kNotifyMultiplier);
+    capability(kVirtioCapNotify, 0, kVirtioLegacyNotify, 2, 0u);
 }
 
-VirtioDevice::~VirtioDevice() { delete[] _queues; }
+VirtioDevice::~VirtioDevice() {
+    unregister_ioevents();
+    delete[] _queues;
+}
+
+bool VirtioDevice::add_shm_region(uint8_t shm_id, uint64_t length) {
+    if (!add_shm_bar(length)) return false;
+    struct [[gnu::packed]] VirtioPciCap64 {
+        VirtioPciCap cap;
+        uint32_t offset_hi;
+        uint32_t length_hi;
+    } c{
+        {kPciCapVendor, 0, static_cast<uint8_t>(sizeof(VirtioPciCap64)), kVirtioCapShm, 4u, shm_id, 0u, 0u, static_cast<uint32_t>(length)},
+        0u,
+        static_cast<uint32_t>(length >> 32),
+    };
+    static_assert(sizeof(VirtioPciCap64) == 24u);
+    return add_capability(&c, sizeof(c)) != 0u;
+}
+
+void VirtioDevice::unregister_ioevents() {
+    Guard guard(_ioevent_mutex);
+    for (abi::VmIoEvent ev : _ioevents) {
+        ev.flags |= abi::kIoEventUnregister;
+        (void)_vm.register_ioevent(ev);
+    }
+    _ioevents.clear();
+    _ioevent_bar = 0u;
+}
+
+void VirtioDevice::register_ioevents() {
+    if ((_vm.caps().caps & abi::kVmCapIoEvent) == 0u) return;
+    uint32_t* const db = doorbell_word();
+    if (!db) return;
+    const uint64_t base = mem_bar();
+    Guard guard(_ioevent_mutex);
+    if (base == 0u) {
+        for (abi::VmIoEvent ev : _ioevents) {
+            ev.flags |= abi::kIoEventUnregister;
+            (void)_vm.register_ioevent(ev);
+        }
+        _ioevents.clear();
+        _ioevent_bar = 0u;
+        return;
+    }
+    if (base == _ioevent_bar && _ioevents.size() != 0u) return;
+    for (abi::VmIoEvent ev : _ioevents) {
+        ev.flags |= abi::kIoEventUnregister;
+        (void)_vm.register_ioevent(ev);
+    }
+    _ioevents.clear();
+    _ioevent_bar = base;
+    for (uint32_t q = 0; q < _queue_count; ++q) {
+        const uint32_t off = q * kNotifyMultiplier;
+        if (off >= kNotifyBytes) break;
+        abi::VmIoEvent ev{};
+        ev.addr = base + kNotify + off;
+        ev.size = 0u; // match 2-byte or 4-byte MMIO writes
+        ev.flags = abi::kIoEventMmio;
+        ev.datamatch = 0u;
+        ev.futex_va = reinterpret_cast<uintptr_t>(db);
+        if (_vm.register_ioevent(ev)) (void)_ioevents.push(ev);
+    }
+}
+
+void VirtioDevice::bar_mapped(uint64_t mem_base, uint32_t, uint64_t) {
+    if (mem_base == 0u) unregister_ioevents();
+    else if (running()) register_ioevents();
+}
 
 uint8_t VirtioDevice::take_isr() {
     Guard guard(_isr_mutex);
@@ -268,6 +337,7 @@ void VirtioDevice::config_changed() {
 void VirtioDevice::set_status(uint8_t v) {
     if (v == 0) {
         __atomic_store_n(&_status, uint8_t{0}, __ATOMIC_SEQ_CST);
+        unregister_ioevents();
         reset();
         for (uint32_t i = 0; i < _queue_count; ++i) {
             Guard guard(_queues[i].mutex);
@@ -290,7 +360,10 @@ void VirtioDevice::set_status(uint8_t v) {
         _queues[i].invalidate();
     }
     __atomic_store_n(&_status, v, __ATOMIC_SEQ_CST);
-    if (starts) activate();
+    if (starts) {
+        register_ioevents();
+        activate();
+    }
 }
 
 // The rings follow each other, the used one on the next page.
@@ -405,6 +478,7 @@ uint32_t VirtioDevice::common_read(uint32_t at) const {
     case kVirtioCommonQueueSize: return q->size;
     case kVirtioCommonQueueMsix: return q->vector;
     case kVirtioCommonQueueEnable: return q->enabled;
+    case kVirtioCommonQueueNotify: return _selected;
     case kVirtioCommonQueueDesc: return static_cast<uint32_t>(q->desc);
     case kVirtioCommonQueueDesc + 4u: return static_cast<uint32_t>(q->desc >> 32);
     case kVirtioCommonQueueAvail: return static_cast<uint32_t>(q->avail);
@@ -468,7 +542,10 @@ void VirtioDevice::memory_io(uint32_t at, bool in, uint32_t size, uint32_t& v) {
         v = take_isr();
         return;
     }
-    if (at == kNotify && !in) return kick(v);
+    if (at >= kNotify && at < kNotify + kNotifyBytes && !in) {
+        const uint32_t off = at - kNotify;
+        return kick(off == 0u ? (v & 0xFFFFu) : (off / kNotifyMultiplier));
+    }
     Guard guard(_mutex);
     if (at >= kDevice) config_io(at - kDevice, in, size, v);
     else if (at < kVirtioCommonBytes) common(at, in, size, v);

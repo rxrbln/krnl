@@ -22,6 +22,8 @@ enum VmOp : uint32_t {
     kVmKick      = 9, // handle = vm fd, aux[0] = vCPU: its kVmRun, or the next one if there is none, exits with kVmExitIntr
     kVmCreateIrqChip = 10, // handle = vm fd, aux[] as the architecture has them (vm_arm64.h) -> 0: the interrupt controller of the guest is the kernel's
     kVmSetIrq    = 11, // handle = vm fd, aux[0] = interrupt of that controller, aux[1] = its level, aux[2] = vCPU of a private one -> 0
+    kVmRegisterIoEvent = 12, // handle = vm fd, addr = const VmIoEvent* -> 0: register/unregister in-kernel I/O or MMIO doorbell futex
+    kVmMsi       = 13, // handle = vm fd, aux[0] = msi_addr, aux[1] = msi_data -> 0: inject MSI into in-kernel interrupt controller
     // kErrBusy for the registers of a vCPU that another thread runs; memory may change while they run
 };
 
@@ -48,6 +50,10 @@ constexpr uint32_t kVmCapIommu        = 1u << 7; // IOMMU PCI passthrough (AMD-V
 constexpr uint32_t kVmCapNative       = 1u << 9; // guests of the host's own architecture in its supervisor mode (all but x86, which tells its modes)
 constexpr uint32_t kVmCapGicV2        = 1u << 10; // kVmCreateIrqChip makes a GICv2
 constexpr uint32_t kVmCapGicV3        = 1u << 11; // kVmCreateIrqChip makes a GICv3
+constexpr uint32_t kVmCapXsave        = 1u << 12; // Guest CR4.OSXSAVE / XSETBV / AVX / AVX2 / FMA
+constexpr uint32_t kVmCapIoEvent      = 1u << 13; // In-kernel ioeventfd doorbell wakeups (kVmRegisterIoEvent)
+constexpr uint32_t kVmCapAvic         = 1u << 14; // Hardware APIC virtualization (AMD AVIC / Intel APICv)
+constexpr uint32_t kVmCapLapic        = 1u << 15; // In-kernel split-IRQChip Local APIC (kVmCreateIrqChip + kVmMsi)
 
 // kVmCreate flags
 constexpr uint32_t kVmCreateUser32 = 1u << 0; // needs kVmCapUser32
@@ -108,6 +114,20 @@ struct VmLdtReq {
 // VmMapReq::flags
 constexpr uint32_t kVmMapWritable = 1u << 0;
 constexpr uint32_t kVmMapNone     = 1u << 1; // takes size bytes at gpa away: accesses exit with kVmExitMmio
+
+// In-kernel I/O port or MMIO doorbell notification (kVmRegisterIoEvent)
+struct VmIoEvent {
+    uint64_t addr;      // I/O port or guest physical MMIO address
+    uint32_t size;      // Access width in bytes (0 = any, or 1/2/4/8)
+    uint32_t flags;     // kIoEvent*
+    uint64_t datamatch; // Matched write value when kIoEventDataMatch is set
+    uint64_t futex_va;  // Userspace 32-bit futex word VA incremented and woken on match
+};
+
+// VmIoEvent::flags
+constexpr uint32_t kIoEventMmio       = 1u << 0; // MMIO GPA (default: x86 I/O port)
+constexpr uint32_t kIoEventDataMatch  = 1u << 1; // Only trigger when written data == datamatch
+constexpr uint32_t kIoEventUnregister = 1u << 2; // Remove matching registered doorbell
 
 } // namespace abi
 

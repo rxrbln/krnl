@@ -32,8 +32,11 @@ private:
 
     struct Resource {
         uint32_t format = 0, width = 0, height = 0;
-        std::vector<uint32_t> pixels{}; // 0xAARRGGBB
+        std::vector<uint32_t> pixels{}; // 0xAARRGGBB (unused for BLOB_MEM_GUEST zero-copy resources)
         std::vector<hw::VgpuMemEntry> backing{};
+        bool blob = false, mapped = false, xfer_has = false;
+        uint32_t blob_mem = 0, blob_flags = 0, blob_stride = 0, blob_offset = 0;
+        uint64_t blob_size = 0, map_offset = 0, xfer_bands = 0;
     };
     struct Cursor {
         bool shown = false;
@@ -52,13 +55,20 @@ private:
     void give(uint32_t queue, const Chain& chain, size_t written);
     uint32_t control(const Chain& chain, Chain& answer, size_t& written);
     uint32_t create(const hw::VgpuResourceCreate2d& c);
+    uint32_t create_blob(const Chain& chain);
     uint32_t attach(const Chain& chain);
     uint32_t transfer(const hw::VgpuTransferToHost2d& t);
     uint32_t set_scanout(const hw::VgpuSetScanout& s);
+    uint32_t set_scanout_blob(const Chain& chain);
+    uint32_t map_blob(const Chain& chain, Chain& answer, size_t& written);
+    uint32_t unmap_blob(const Chain& chain);
     void cursor(const Chain& chain);
     Resource* resource(uint32_t id);
+    const uint8_t* contiguous_backing(const Resource& r, uint64_t offset, uint64_t bytes) const;
+    bool copy_backing_rows(const Resource& r, uint32_t y0, uint32_t y1, uint32_t* dst, uint32_t dst_stride_px) const;
     void mark_dirty(uint32_t y0, uint32_t y1);
-    void mark_dirty_all() { _dirty = true, _dirty_all = true; }
+    void mark_dirty_bands(uint32_t y0, uint32_t y1, uint64_t bands);
+    void mark_dirty_all() { _dirty = true, _dirty_all = true, _dirty_bands = ~0ull; }
     void show();
     void events();
 
@@ -80,6 +90,7 @@ private:
     Picture _picture;
     bool _dirty = false, _dirty_all = true;
     uint32_t _dirty_y0 = ~0u, _dirty_y1 = 0;
+    uint64_t _dirty_bands = ~0ull;
     uint32_t _last_cur_y0 = 0, _last_cur_y1 = 0;
     bool _last_cur_shown = false;
     uint64_t _next_frame = 0;

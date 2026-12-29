@@ -409,6 +409,7 @@ struct alignas(4096) Cpu {
     hal::Vcpu* fpu_vcpu;
     volatile uint32_t fpu_flush_req;
     bool cr0_ts;
+    uint64_t hw_xcr0;
     uint64_t user_gs_base;
     uint64_t gdt[7]; // null, kernel code/data, user data/code, TSS (two slots)
     Tss64 tss;
@@ -852,6 +853,7 @@ void init_paging() {
             }
         }
         g_xsave_mask = want;
+        g_cpu[0].hw_xcr0 = want;
         if (g_xsave_mask) {
             uint32_t a1 = 0xDu, b1 = 0, c1 = 1u, d1 = 0;
             asm volatile("cpuid" : "+a"(a1), "=b"(b1), "+c"(c1), "=d"(d1));
@@ -1767,8 +1769,11 @@ bool vm_query_op(abi::VmCaps* out) {
     if (g_amd_svm.available) {
         out->backend = abi::kVmBackendAmdSvm;
         out->caps = abi::kVmCapRealMode | abi::kVmCapProtected32 | abi::kVmCapLong64 |
-                    abi::kVmCapCpuid | abi::kVmCapMsr | abi::kVmCapIrqInject;
+                    abi::kVmCapCpuid | abi::kVmCapMsr | abi::kVmCapIrqInject |
+                    abi::kVmCapIoEvent | abi::kVmCapLapic;
         if (g_amd_svm.npt_available) out->caps |= abi::kVmCapNestedPaging;
+        if (g_xsave_mask != 0ULL) out->caps |= abi::kVmCapXsave;
+        if (g_amd_svm.avic_available) out->caps |= abi::kVmCapAvic;
         out->revision = g_amd_svm.svm_rev;
         out->max_vcpus = ~0u;
         out->max_gpa = 1ULL << 48;
@@ -1776,8 +1781,11 @@ bool vm_query_op(abi::VmCaps* out) {
         out->backend = abi::kVmBackendIntelVtx;
         // Real mode is native with Unrestricted Guest, or transparently via guest-VM86 on pre-Westmere VT-x.
         out->caps = abi::kVmCapRealMode | abi::kVmCapProtected32 | abi::kVmCapLong64 |
-                    abi::kVmCapCpuid | abi::kVmCapMsr | abi::kVmCapIrqInject;
+                    abi::kVmCapCpuid | abi::kVmCapMsr | abi::kVmCapIrqInject |
+                    abi::kVmCapIoEvent | abi::kVmCapLapic;
         if (g_intel_vmx.ept_available) out->caps |= abi::kVmCapNestedPaging;
+        if (g_xsave_mask != 0ULL) out->caps |= abi::kVmCapXsave;
+        if (g_intel_vmx.apicv_available) out->caps |= abi::kVmCapAvic;
         out->revision = g_intel_vmx.vmcs_rev;
         out->max_vcpus = ~0u;
         out->max_gpa = 1ULL << 48;
@@ -1807,11 +1815,30 @@ AmdSvm::Vcpu& svm_vcpu(hal::Vcpu& v) { return static_cast<AmdSvm::Vcpu&>(v); }
 IntelVmx::Vm& vmx_vm(hal::Vm& vm) { return static_cast<IntelVmx::Vm&>(vm); }
 IntelVmx::Vcpu& vmx_vcpu(hal::Vcpu& v) { return static_cast<IntelVmx::Vcpu&>(v); }
 
-constexpr uint64_t kGuestFpuMask = 0x3ULL; // x87 + SSE only (guest CR4.OSXSAVE is disallowed)
+constexpr uint64_t kGuestFpuMask = 0x3ULL; // x87 + SSE default when guest has not enabled AVX/XSAVE
 
 inline uint64_t vcpu_fpu_pa(const hal::Vcpu& v) {
     return g_amd_svm.available ? static_cast<const AmdSvm::Vcpu&>(v).fpu_pa
                                : static_cast<const IntelVmx::Vcpu&>(v).fpu_pa;
+}
+
+inline uint64_t vcpu_guest_xcr0(const hal::Vcpu& v) {
+    return g_amd_svm.available ? static_cast<const AmdSvm::Vcpu&>(v).guest_xcr0
+                               : static_cast<const IntelVmx::Vcpu&>(v).guest_xcr0;
+}
+
+inline uint64_t vcpu_fpu_mask(const hal::Vcpu& v) {
+    if (!g_xsave_mask) return kGuestFpuMask;
+    const uint64_t fm = g_amd_svm.available ? static_cast<const AmdSvm::Vcpu&>(v).fpu_mask
+                                            : static_cast<const IntelVmx::Vcpu&>(v).fpu_mask;
+    return (fm > kGuestFpuMask || vcpu_guest_xcr0(v) > kGuestFpuMask) ? g_xsave_mask : kGuestFpuMask;
+}
+
+inline void ensure_hw_xcr0(Cpu& me, uint64_t val) {
+    if (g_xsave_mask && me.hw_xcr0 != val) {
+        write_xcr0(val);
+        me.hw_xcr0 = val;
+    }
 }
 
 inline uint8_t* vcpu_fpu_area(const hal::Vcpu& v) {
@@ -1844,14 +1871,17 @@ void vcpu_fpu_flush_local(Cpu& me, bool restore_host) {
     hal::Vcpu* const v = me.fpu_vcpu;
     if (!v) {
         cr0_clear_ts(me);
+        ensure_hw_xcr0(me, g_xsave_mask);
         return;
     }
     cr0_clear_ts(me);
-    fpu_save_mask(vcpu_fpu_area(*v), kGuestFpuMask);
+    ensure_hw_xcr0(me, g_xsave_mask);
+    const uint64_t gmask = vcpu_fpu_mask(*v);
+    fpu_save_mask(vcpu_fpu_area(*v), gmask);
     me.fpu_vcpu = nullptr;
     __atomic_store_n(&vcpu_fpu_cpu(*v), -1, __ATOMIC_RELEASE);
     if (restore_host && me.ctx) {
-        if (g_xsave_mask != 0 && me.ctx->fpu_valid != 0) fpu_restore_mask(me.ctx->fpu, kGuestFpuMask);
+        if (g_xsave_mask != 0 && me.ctx->fpu_valid != 0) fpu_restore_mask(me.ctx->fpu, gmask);
         else fpu_restore(me.ctx->fpu_valid ? me.ctx->fpu : g_zero_fxsave);
     }
 }
@@ -1989,6 +2019,7 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
             vcpu_fpu_flush_local(me, false);
         } else {
             cr0_clear_ts(me);
+            ensure_hw_xcr0(me, g_xsave_mask);
             if (me.ctx) {
                 if (g_xsave_mask && !me.ctx->fpu_valid) {
                     for (size_t i = 512; i < 576; ++i) me.ctx->fpu[i] = 0;
@@ -1997,19 +2028,22 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
                 me.ctx->fpu_valid = 1;
             }
         }
-        fpu_restore_mask(vcpu_fpu_area(v), kGuestFpuMask);
+        ensure_hw_xcr0(me, g_xsave_mask);
+        fpu_restore_mask(vcpu_fpu_area(v), vcpu_fpu_mask(v));
         me.fpu_vcpu = &v;
         __atomic_store_n(&vcpu_fpu_cpu(v), static_cast<int32_t>(me.id), __ATOMIC_RELEASE);
         cr0_set_ts(me);
     }
+    if (g_xsave_mask) ensure_hw_xcr0(me, vcpu_guest_xcr0(v));
     bool ok = false;
     const uint64_t fs_base = g_has_fsgsbase ? read_fs_base() : (me.ctx ? me.ctx->tls : read_fs_base());
     if (g_amd_svm.available) {
         // VMRUN saves/restores host CR0 (with TS=1) via HSAVE automatically on #VMEXIT.
         ok = g_amd_svm.run(svm_vcpu(v), me.id, me.svm_asids, reinterpret_cast<uint64_t>(&me.svm_host_vmcb[0]),
-                           me.svm_host_saved, fs_base, me.user_gs_base, g_has_fsgsbase, run);
+                           me.svm_host_saved, fs_base, me.user_gs_base, g_has_fsgsbase, run, &me.hw_xcr0);
     } else {
-        ok = g_intel_vmx.run(vmx_vcpu(v), me.id, me.vmx_vpids, me.loaded_vmcs_pa, fs_base, run, me.tss_io_open, !g_has_fsgsbase, me.user_gs_base);
+        ok = g_intel_vmx.run(vmx_vcpu(v), me.id, me.vmx_vpids, me.loaded_vmcs_pa, fs_base, run, me.tss_io_open,
+                             !g_has_fsgsbase, me.user_gs_base, &me.hw_xcr0);
         if (!me.tss_io_open) me.tr_truncated = true;
         // VMCS_HOST_CR0 may have TS=0 if initialized before CR0.TS was set; guarantee hardware CR0.TS=1.
         uint64_t cr0 = 0;
@@ -2017,7 +2051,62 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
         if ((cr0 & (1ULL << 3)) == 0) asm volatile("mov %0, %%cr0" : : "r"(cr0 | (1ULL << 3)) : "memory");
         me.cr0_ts = true;
     }
+    if (g_xsave_mask) ensure_hw_xcr0(me, g_xsave_mask);
     return ok;
+}
+
+bool vm_irqchip_op(hal::Vm& vm, uint64_t a0, uint64_t, uint64_t) {
+    const uint64_t tsc_hz = g_clock.counter_hz();
+    const uint64_t timer_hz = g_hpet.active ? g_hpet.freq_hz : kPitBaseHz;
+    if (g_amd_svm.available) {
+        return g_amd_svm.enable_irqchip(svm_vm(vm), tsc_hz, timer_hz, timer_now, ipi_send, a0);
+    }
+    if (g_intel_vmx.available) {
+        Cpu& me = this_cpu();
+        return g_intel_vmx.enable_irqchip(vmx_vm(vm), me.vmx_active ? me.id : ~0u, me.loaded_vmcs_pa,
+                                          tsc_hz, timer_hz, timer_now, ipi_send, a0);
+    }
+    return false;
+}
+
+bool vm_set_irq_op(hal::Vm& vm, uint32_t vcpu, uint32_t irq, bool level) {
+    if (g_amd_svm.available) return svm_vm(vm).irqchip.set_irq(vcpu, irq, level);
+    if (g_intel_vmx.available) return vmx_vm(vm).irqchip.set_irq(vcpu, irq, level);
+    return false;
+}
+
+bool vm_msi_op(hal::Vm& vm, uint64_t addr, uint32_t data) {
+    if (g_amd_svm.available) return svm_vm(vm).irqchip.deliver_msi(addr, data);
+    if (g_intel_vmx.available) return vmx_vm(vm).irqchip.deliver_msi(addr, data);
+    return false;
+}
+
+bool vcpu_wait_op(hal::Vcpu& v, uint64_t* until) {
+    if (g_amd_svm.available) {
+        auto& sv = svm_vcpu(v);
+        return sv.vm->irqchip.vcpu_wait(sv.lapic, until);
+    }
+    if (g_intel_vmx.available) {
+        auto& vv = vmx_vcpu(v);
+        return vv.vm->irqchip.vcpu_wait(vv.lapic, until);
+    }
+    return false;
+}
+
+uint32_t vm_wake_op(hal::Vm& vm) {
+    if (g_amd_svm.available) return svm_vm(vm).irqchip.next_wake();
+    if (g_intel_vmx.available) return vmx_vm(vm).irqchip.next_wake();
+    return 0u;
+}
+
+bool vcpu_mmio_write_info_op(hal::Vcpu& v, uint64_t* out_val, uint8_t* out_size, bool advance) {
+    if (g_amd_svm.available) return g_amd_svm.mmio_write_info(svm_vcpu(v), out_val, out_size, advance);
+    if (g_intel_vmx.available) {
+        Cpu& me = this_cpu();
+        if (!me.vmx_active) return false;
+        return g_intel_vmx.mmio_write_info(vmx_vcpu(v), me.id, me.loaded_vmcs_pa, out_val, out_size, advance);
+    }
+    return false;
 }
 
 bool sync_nested_to_iommu(uint64_t table_pa, int level, uint64_t gpa_base, int32_t domain) {
@@ -2123,11 +2212,11 @@ void register_callbacks(const hal::KernelCallbacks* callbacks) {
                          hal::cmdline_has(g_cmdline, "iommu=strict"));
     }
     g_amd_svm.init(g_svm_iopm, g_svm_msrpm, reinterpret_cast<uint64_t>(&g_cpu[0].svm_hsave[0]),
-                   callbacks->alloc_pt_page, callbacks->free_pt_page, kDirectBase);
+                   callbacks->alloc_pt_page, callbacks->free_pt_page, kDirectBase, g_xsave_mask);
     if (!g_amd_svm.available) {
         g_intel_vmx.clear_remote_vmcs = vmx_remote_clear;
         g_intel_vmx.init(reinterpret_cast<uint64_t>(&g_cpu[0].svm_hsave[0]),
-                         callbacks->alloc_pt_page, callbacks->free_pt_page, kDirectBase);
+                         callbacks->alloc_pt_page, callbacks->free_pt_page, kDirectBase, g_xsave_mask);
         __atomic_store_n(&g_cpu[0].vmx_active, g_intel_vmx.available, __ATOMIC_RELEASE);
     }
 }
@@ -2648,7 +2737,8 @@ void boot_report(void (*put)(const char* s, size_t len)) {
          .s(" asids=").u(g_amd_svm.max_asid)
          .s(" npt=").u(g_amd_svm.npt_available ? 1u : 0u)
          .s(" pause_filter=").u(g_amd_svm.pause_filter ? 1u : 0u)
-         .s(" rdtscp=").u(g_amd_svm.rdtscp_available ? 1u : 0u).s("\n");
+         .s(" rdtscp=").u(g_amd_svm.rdtscp_available ? 1u : 0u)
+         .s(" avic=").u(g_amd_svm.avic_available ? 1u : 0u).s("\n");
     } else if (g_intel_vmx.available) {
         r.s("[vmx] vt-x rev=").u(g_intel_vmx.vmcs_rev)
          .s(" ept=").u(g_intel_vmx.ept_available ? 1u : 0u)
@@ -2657,7 +2747,8 @@ void boot_report(void (*put)(const char* s, size_t len)) {
          .s(" rdtscp=").u(g_intel_vmx.rdtscp_available ? 1u : 0u)
          .s(" invpcid=").u(g_intel_vmx.invpcid_available ? 1u : 0u)
          .s(" ple=").u(g_intel_vmx.ple_available ? 1u : 0u)
-         .s(" ept_ad=").u(g_intel_vmx.ept_ad ? 1u : 0u).s("\n");
+         .s(" ept_ad=").u(g_intel_vmx.ept_ad ? 1u : 0u)
+         .s(" apicv=").u(g_intel_vmx.apicv_available ? 1u : 0u).s("\n");
     }
     if (g_fb_source) {
         r.s("[hal] ").s(g_fb_source).s(" framebuffer at ").x(g_gop_fb_phys).s(" ").u(g_gop_fb_w).s("x").u(g_gop_fb_h);
@@ -2885,6 +2976,7 @@ int32_t suspend_s3(uint32_t wake_secs) {
     __atomic_store_n(&g_cpu[0].fpu_flush_req, 0u, __ATOMIC_RELEASE);
     asm volatile("clts" ::: "memory");
     if (g_xsave_mask) write_xcr0(g_xsave_mask);
+    g_cpu[0].hw_xcr0 = g_xsave_mask;
     asm volatile("fninit" ::: "memory");
     init_cpu_gs(g_cpu[0]);
     init_syscall_msrs();
@@ -3102,6 +3194,7 @@ int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec
     __atomic_store_n(&g_cpu[0].fpu_flush_req, 0u, __ATOMIC_RELEASE);
     asm volatile("clts" ::: "memory");
     if (g_xsave_mask) write_xcr0(g_xsave_mask);
+    g_cpu[0].hw_xcr0 = g_xsave_mask;
     asm volatile("fninit" ::: "memory");
     init_cpu_gs(g_cpu[0]);
     init_syscall_msrs();
@@ -3918,6 +4011,7 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
                          hw::kCr4Fsgsbase | hw::kCr4Pcide | hw::kCr4Osxsave | hw::kCr4Smep | hw::kCr4Smap));
     asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
     if (g_xsave_mask) write_xcr0(g_xsave_mask);
+    cpu->hw_xcr0 = g_xsave_mask;
     asm volatile("fninit");
     init_cpu_gs(*cpu);
     g_lapic.init_cpu();
@@ -4320,6 +4414,12 @@ void hold_low_ram() {
         .vcpu_get_regs = vcpu_get_regs_op,
         .vcpu_set_regs = vcpu_set_regs_op,
         .vcpu_run = vcpu_run_op,
+        .vm_irqchip = vm_irqchip_op,
+        .vm_set_irq = vm_set_irq_op,
+        .vcpu_wait = vcpu_wait_op,
+        .vm_wake = vm_wake_op,
+        .vm_msi = vm_msi_op,
+        .vcpu_mmio_write_info = vcpu_mmio_write_info_op,
         .random = hal::x86::random_op,
         .tlb_flush_global_cpu = tlb_flush_global_cpu,
         .probe_read = probe_read,

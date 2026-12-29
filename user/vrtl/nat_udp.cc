@@ -1,4 +1,4 @@
-// vrtl: NAT: UDP and DHCP
+// vrtl: NAT: UDP (IPv4 & IPv6) and DHCP
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -6,11 +6,37 @@
 
 #include "libc/errno.h"
 #include "libc/fcntl.h"
+#include "libc/netinet/in.h"
 #include "libc/string.h"
 #include "libc/sys/socket.h"
 #include "libc/unistd.h"
 
 namespace vrtl {
+
+namespace {
+
+constexpr size_t kIp6Bytes = 40;
+constexpr Nat::Ip6 kRouter6{{0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02}};
+constexpr Nat::Ip6 kDns6{{0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x03}};
+constexpr Nat::Ip6 kRouterLl6{{0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02}};
+constexpr Nat::Ip6 kRouterEui6{{0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0x50, 0x55, 0x0A, 0xFF, 0xFE, 0x00, 0x03, 0x02}};
+constexpr Nat::Ip6 kLoopback6{{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}};
+
+bool is_unspec6(const Nat::Ip6& a) {
+    uint8_t acc = 0;
+    for (uint8_t x : a.b) acc |= x;
+    return acc == 0;
+}
+bool is_multicast6(const Nat::Ip6& a) { return a.b[0] == 0xFFu; }
+bool is_link_local6(const Nat::Ip6& a) { return a.b[0] == 0xFEu && (a.b[1] & 0xC0u) == 0x80u; }
+bool is_fd00_prefix(const Nat::Ip6& a) {
+    if (a.b[0] != 0xFDu) return false;
+    for (int i = 1; i < 8; ++i)
+        if (a.b[i] != 0u) return false;
+    return true;
+}
+
+} // namespace
 
 void Nat::send_udp(uint32_t src, uint16_t sport, uint16_t dport, const uint8_t* data, size_t n, uint32_t dst) {
     uint8_t h[kUdpBytes];
@@ -24,6 +50,18 @@ void Nat::send_udp(uint32_t src, uint16_t sport, uint16_t dport, const uint8_t* 
         wr_be16(h + 6, c ? c : 0xFFFFu);
     }
     send_ip(src, kUdpProto, h, sizeof(h), data, n, dst);
+}
+
+void Nat::send_udp6(const Ip6& src, uint16_t sport, uint16_t dport, const uint8_t* data, size_t n, const Ip6& dst) {
+    uint8_t h[kUdpBytes];
+    if (n > kMtu - kIp6Bytes - sizeof(h)) return;
+    const size_t all = n + sizeof(h);
+    wr_be16(h, sport), wr_be16(h + 2, dport);
+    wr_be16(h + 4, static_cast<uint16_t>(all));
+    wr_be16(h + 6, 0);
+    const uint16_t c = fold(sum(data, n, sum(h, sizeof(h), pseudo6(src, dst, kUdpProto, all))));
+    wr_be16(h + 6, c ? c : 0xFFFFu);
+    send_ip6(src, kUdpProto, h, sizeof(h), data, n, dst);
 }
 
 Nat::Udp* Nat::find_published_udp(uint16_t port) const {
@@ -67,6 +105,7 @@ void Nat::udp(const Packet& p) {
             delete dead;
             _udp[oldest] = _udp[_udp.size() - 1u];
             _udp.resize(_udp.size() - 1u);
+            _fds_dirty = true;
         }
         const int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (fd < 0) return;
@@ -77,16 +116,85 @@ void Nat::udp(const Packet& p) {
             return;
         }
         _udp_map[udp_key(sport, alias)] = u;
+        _fds_dirty = true;
     }
     u->used = _now;
     const sockaddr_in a = address(to, dport);
     sendto(u->fd, data, n, MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&a), sizeof(a));
 }
 
+void Nat::udp6(const Packet6& p) {
+    if (p.size < kUdpBytes) return;
+    const uint16_t sport = rd_be16(p.data), dport = rd_be16(p.data + 2);
+    const size_t length = rd_be16(p.data + 4);
+    if (length < kUdpBytes || length > p.size || !dport) return;
+    const uint8_t* data = p.data + kUdpBytes;
+    const size_t n = length - kUdpBytes;
+
+    const bool is_dns = (p.dst == kDns6);
+    const bool is_router = (p.dst == kRouter6 || p.dst == kRouterLl6 || p.dst == kRouterEui6);
+    if (is_dns && dport != 53u) return;
+    uint32_t dns4 = 0;
+    Ip6 target = p.dst;
+    if (is_dns) {
+        dns4 = host_address(kDns);
+        if (!dns4) return;
+    } else if (is_router) {
+        if (!_allow_loopback) return;
+        target = kLoopback6;
+    } else if (is_multicast6(p.dst) || is_unspec6(p.dst) || is_link_local6(p.dst) || is_fd00_prefix(p.dst) ||
+               (p.dst == kLoopback6 && !_allow_loopback)) {
+        return;
+    }
+
+    const bool has_alias = is_dns || is_router;
+    Udp6* u = nullptr;
+    for (Udp6* cand : _udp6) {
+        if (cand->port == sport && cand->v4_dns == is_dns && cand->has_alias == has_alias && (!has_alias || cand->alias == p.dst)) {
+            u = cand;
+            break;
+        }
+    }
+    if (!u) {
+        if (_udp6.size() >= kMaxUdp) {
+            size_t oldest = 0;
+            for (size_t i = 1; i < _udp6.size(); ++i)
+                if (_udp6[i]->used < _udp6[oldest]->used) oldest = i;
+            close(_udp6[oldest]->fd);
+            delete _udp6[oldest];
+            _udp6[oldest] = _udp6[_udp6.size() - 1u];
+            _udp6.resize(_udp6.size() - 1u);
+            _fds_dirty = true;
+        }
+        const int fd = socket(is_dns ? AF_INET : AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (fd < 0) return;
+        u = new Udp6{sport, p.src, has_alias ? p.dst : Ip6{}, fd, _now, has_alias, is_dns};
+        if (!u || !_udp6.push(u)) {
+            close(fd);
+            delete u;
+            return;
+        }
+        _fds_dirty = true;
+    }
+    u->guest = p.src;
+    u->used = _now;
+    if (is_dns) {
+        const sockaddr_in a = address(dns4, dport);
+        sendto(u->fd, data, n, MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&a), sizeof(a));
+    } else {
+        sockaddr_in6 a{};
+        a.sin6_family = AF_INET6;
+        a.sin6_port = cpu_to_be16(dport);
+        memcpy(a.sin6_addr.s6_addr, target.b, 16);
+        sendto(u->fd, data, n, MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&a), sizeof(a));
+    }
+}
+
 bool Nat::publish(int fd, uint16_t guest_port) {
     Udp* u = new Udp{guest_port, 0, fd, _now, true};
     if (u && _udp.push(u)) {
         _udp_published[guest_port] = u;
+        _fds_dirty = true;
         return true;
     }
     delete u;

@@ -12,7 +12,8 @@ namespace vrtl {
 using namespace hw;
 
 constexpr uint32_t kCommandBits = abi::kPciCmdIoSpace | abi::kPciCmdMemSpace | abi::kPciCmdBusMaster | abi::kPciCmdIntxOff;
-constexpr uint32_t kStatusIntx = 1u << 3, kStatusCaps = 1u << 4, kBarIo = 1u, kBarMem64 = 4u, kPinA = 1u;
+constexpr uint32_t kStatusIntx = 1u << 3, kStatusCaps = 1u << 4, kBarIo = 1u, kBarMem64 = 4u, kBarMem64Pref = 4u | 8u, kPinA = 1u;
+constexpr uint32_t kPciRegBar4 = abi::kPciRegBar0 + 16u, kPciRegBar5 = abi::kPciRegBar0 + 20u;
 constexpr uint8_t kIrqs[] = {11, 10, 9, 5};
 constexpr uint32_t kHostBridge = 0x12378086, kHostBridgeClass = 0x06000002; // as the 440FX
 constexpr uint32_t kPendingBits = 2048; // from the MSI-X table on
@@ -45,6 +46,14 @@ uint32_t PciDevice::add_capability(const void* bytes, uint32_t n) {
     return at;
 }
 
+bool PciDevice::add_shm_bar(uint64_t size) {
+    if (size < 4096u || (size & (size - 1u)) != 0u || _shm_size != 0u) return false;
+    _shm_size = size;
+    set32(kPciRegBar4, kBarMem64Pref);
+    set32(kPciRegBar5, 0u);
+    return true;
+}
+
 uint16_t PciDevice::vendor_id() const { return static_cast<uint16_t>(get32(abi::kPciRegVendorId)); }
 
 uint16_t PciDevice::device_id() const { return static_cast<uint16_t>(get32(abi::kPciRegVendorId) >> 16); }
@@ -67,12 +76,16 @@ void PciDevice::disable_msix() {
     _pending.clear();
 }
 
-void PciDevice::assign(IrqSink& sink, uint16_t port, uint32_t memory, uint8_t irq, bool msix) {
+void PciDevice::assign(IrqSink& sink, uint16_t port, uint32_t memory, uint8_t irq, bool msix, uint64_t shm) {
     _sink = &sink;
     _irq_line = irq;
     if (!msix) disable_msix();
     config_write(abi::kPciRegBar0, port, ~0u);
     config_write(abi::kPciRegBar1, memory, ~0u);
+    if (_shm_size && shm) {
+        config_write(kPciRegBar4, static_cast<uint32_t>(shm), ~0u);
+        config_write(kPciRegBar5, static_cast<uint32_t>(shm >> 32), ~0u);
+    }
     config_write(abi::kPciRegIrq, irq, 0xFFu);
     config_write(abi::kPciRegCommand, abi::kPciCmdIoSpace | abi::kPciCmdMemSpace | abi::kPciCmdBusMaster, 0xFFFFu);
 }
@@ -84,12 +97,16 @@ uint32_t PciDevice::config_read(uint32_t reg) const {
 
 void PciDevice::config_write(uint32_t reg, uint32_t v, uint32_t mask) {
     if (reg > kConfigBytes - 4u || (reg & 3u)) return;
+    const uint64_t prev_mem = mem_bar(), prev_shm = shm_bar();
+    const uint32_t prev_port = io_bar();
     const uint32_t old = get32(reg);
     v = (old & ~mask) | (v & mask);
     if (reg == abi::kPciRegCommand) set32(reg, (old & 0xFFFF0000u) | (v & kCommandBits));
     else if (reg == abi::kPciRegBar0) set32(reg, (v & 0xFFFFu & ~(_ports - 1u)) | kBarIo);
     else if (reg == abi::kPciRegBar1) set32(reg, (v & ~(_memory - 1u)) | kBarMem64);
     else if (reg == abi::kPciRegBar1 + 4u) set32(reg, v); // upper 32 bits of 64-bit BAR1
+    else if (_shm_size && reg == kPciRegBar4) set32(reg, (v & static_cast<uint32_t>(~(_shm_size - 1u))) | kBarMem64Pref);
+    else if (_shm_size && reg == kPciRegBar5) set32(reg, v & static_cast<uint32_t>(~((_shm_size - 1u) >> 32)));
     else if (reg == abi::kPciRegIrq) set32(reg, (old & ~0xFFu) | (v & 0xFFu));
     else if (_msix_at && reg == _msix_at) {
         constexpr uint32_t kWritable = kMsixEnable | kMsixMaskAll;
@@ -106,10 +123,29 @@ void PciDevice::config_write(uint32_t reg, uint32_t v, uint32_t mask) {
         if (_sink) _sink->lines_changed();
     }
     const uint32_t command = get32(abi::kPciRegCommand);
-    __atomic_store_n(&_port_base, command & abi::kPciCmdIoSpace ? get32(abi::kPciRegBar0) & ~kBarIo : 0u, __ATOMIC_RELEASE);
+    const uint32_t next_port = command & abi::kPciCmdIoSpace ? get32(abi::kPciRegBar0) & ~kBarIo : 0u;
+    __atomic_store_n(&_port_base, next_port, __ATOMIC_RELEASE);
     const bool mem_on = (command & abi::kPciCmdMemSpace) != 0;
-    __atomic_store_n(&_mem_hi, mem_on ? get32(abi::kPciRegBar1 + 4u) : 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&_mem_lo, mem_on ? get32(abi::kPciRegBar1) & ~0xFu : 0u, __ATOMIC_RELEASE);
+    const uint32_t next_mem_hi = mem_on ? get32(abi::kPciRegBar1 + 4u) : 0u;
+    const uint32_t next_mem_lo = mem_on ? get32(abi::kPciRegBar1) & ~0xFu : 0u;
+    __atomic_store_n(&_mem_hi, next_mem_hi, __ATOMIC_RELEASE);
+    __atomic_store_n(&_mem_lo, next_mem_lo, __ATOMIC_RELEASE);
+    uint32_t next_shm_hi = 0u, next_shm_lo = 0u;
+    if (mem_on && _shm_size) {
+        const uint32_t lo = get32(kPciRegBar4) & ~0xFu;
+        const uint32_t hi = get32(kPciRegBar5);
+        // Ignore PCI size-probing writes (~0) where the aligned base would wrap past 64-bit space.
+        const uint64_t addr = (static_cast<uint64_t>(hi) << 32) | lo;
+        if (addr != 0u && addr <= ~uint64_t{0} - _shm_size) {
+            next_shm_hi = hi;
+            next_shm_lo = lo;
+        }
+    }
+    __atomic_store_n(&_shm_hi, next_shm_hi, __ATOMIC_RELEASE);
+    __atomic_store_n(&_shm_lo, next_shm_lo, __ATOMIC_RELEASE);
+    const uint64_t next_mem = (static_cast<uint64_t>(next_mem_hi) << 32) | next_mem_lo;
+    const uint64_t next_shm = (static_cast<uint64_t>(next_shm_hi) << 32) | next_shm_lo;
+    if (next_mem != prev_mem || next_port != prev_port || next_shm != prev_shm) bar_mapped(next_mem, next_port, next_shm);
 }
 
 void PciDevice::set_line(bool on) {
@@ -201,10 +237,26 @@ void PciBus::set_msix(bool on) {
         for (PciDevice* d : _devices) d->disable_msix();
 }
 
+uint64_t PciBus::allocate_shm_bar(uint64_t size) {
+    if (size < 4096u || (size & (size - 1u)) != 0u) return 0u;
+    if (_shm_cursor == 0u) {
+        _shm_cursor = static_cast<uint64_t>(_memory) + memory_bytes();
+        _shm_end = (_first_irq == 0 && _memory == kMemory) ? kMemoryEnd : _shm_cursor;
+    }
+    if (_shm_cursor > ~uint64_t{0} - (size - 1u)) return 0u;
+    const uint64_t aligned = (_shm_cursor + size - 1u) & ~(size - 1u);
+    if (aligned > _shm_end || size > _shm_end - aligned) return 0u;
+    _shm_cursor = aligned + size;
+    return aligned;
+}
+
 void PciBus::connect(IrqSink& sink) {
+    _shm_cursor = static_cast<uint64_t>(_memory) + memory_bytes();
+    _shm_end = (_first_irq == 0 && _memory == kMemory) ? kMemoryEnd : _shm_cursor;
     for (uint32_t n = 0; n < _devices.size(); ++n) {
         const uint8_t irq = irq_for(n + 1u);
-        _devices[n]->assign(sink, static_cast<uint16_t>(kFirstPort + n * kPortsPerDevice), _memory + n * kMemoryPerDevice, irq, _msix);
+        const uint64_t shm = _devices[n]->_shm_size ? allocate_shm_bar(_devices[n]->_shm_size) : 0u;
+        _devices[n]->assign(sink, static_cast<uint16_t>(kFirstPort + n * kPortsPerDevice), _memory + n * kMemoryPerDevice, irq, _msix, shm);
         if (!_first_irq) _level_irqs |= static_cast<uint16_t>(1u << irq);
     }
 }

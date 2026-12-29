@@ -13,6 +13,7 @@
 namespace vrtl {
 
 static constexpr uint32_t kFrame = 1u << hw::kVirtioBalloonShift;
+static constexpr uint64_t kHugeBytes = uint64_t{512u} * kFrame; // 2 MiB
 
 VirtioBalloon::VirtioBalloon(Vm& vm)
     : VirtioWorkers(vm, {hw::kVirtioPciVendor, hw::kVirtioPciBalloon, hw::kVirtioIdBalloon, 0x00, 0xFF}, hw::kVirtioBalloonFDeflateOnOom | hw::kVirtioBalloonFReporting, kQueues, 1) {
@@ -38,6 +39,8 @@ VirtioBalloon* VirtioBalloon::open(Vm& vm) {
 
 void VirtioBalloon::reset() {
     VirtioWorkers::reset();
+    _buckets.clear();
+    _bucket_seq = 0;
     __atomic_store_n(&_config.pages, uint32_t{0}, __ATOMIC_RELAXED);
     __atomic_store_n(&_config.actual, uint32_t{0}, __ATOMIC_RELAXED);
 }
@@ -48,21 +51,128 @@ void VirtioBalloon::config_write(uint32_t at, uint32_t size, uint32_t v) {
 
 size_t VirtioBalloon::request(uint32_t queue, Chain& chain) {
     if (queue == kInflate) inflate(chain);
-    if (queue == kReport) {
-        uint8_t* const base = _vm.ram_at(_vm.ram_base(), _vm.ram_low_size());
-        const uint64_t total_ram = _vm.ram_size();
-        if (base && total_ram <= ~size_t{0}) {
-            const size_t ram_size = static_cast<size_t>(total_ram);
-            const uintptr_t bp = reinterpret_cast<uintptr_t>(base);
-            chain.each(true, 0, chain.writable(), [&](uint8_t* p, size_t n) {
-                const uintptr_t pp = reinterpret_cast<uintptr_t>(p);
-                if (pp >= bp && pp - bp <= ram_size && n > 0 && n <= ram_size - (pp - bp) && (pp - bp) % kFrame == 0 && n % kFrame == 0)
-                    _vm.give_back(_ring, p, n);
-                return true;
-            });
+    else if (queue == kDeflate) deflate(chain);
+    else if (queue == kReport) report(chain);
+    return 0; // pages that leave the balloon come with their next use
+}
+
+void VirtioBalloon::flush_bucket(const HugeBucket& b) {
+    const uint64_t base_pfn = uint64_t{b.huge_pfn} * kHugePages;
+    if (b.count == kHugePages) {
+        if (uint8_t* p = _vm.ram_at(base_pfn * kFrame, kHugeBytes)) _vm.give_back(_ring, p, kHugeBytes);
+        return;
+    }
+    uint32_t i = 0;
+    while (i < kHugePages) {
+        if (!((b.mask[i >> 6] >> (i & 63u)) & 1ull)) {
+            if ((i & 63u) == 0u && b.mask[i >> 6] == 0ull) i += 64u;
+            else ++i;
+            continue;
+        }
+        uint32_t end = i + 1u;
+        while (end < kHugePages && ((b.mask[end >> 6] >> (end & 63u)) & 1ull)) ++end;
+        const uint64_t bytes = uint64_t{end - i} * kFrame;
+        if (uint8_t* p = _vm.ram_at((base_pfn + i) * kFrame, bytes)) _vm.give_back(_ring, p, bytes);
+        i = end;
+    }
+}
+
+void VirtioBalloon::evict_oldest_bucket() {
+    auto oldest = _buckets.end();
+    for (auto it = _buckets.begin(); it != _buckets.end(); ++it) {
+        if (oldest == _buckets.end() || static_cast<int32_t>(it->second.seq - oldest->second.seq) < 0) oldest = it;
+    }
+    if (oldest == _buckets.end()) return;
+    flush_bucket(oldest->second);
+    _buckets.erase(oldest);
+}
+
+void VirtioBalloon::accumulate_pfn(uint32_t pfn) {
+    const uint32_t huge_pfn = pfn / kHugePages;
+    const uint32_t sub = pfn % kHugePages;
+    auto it = _buckets.find(huge_pfn);
+    if (it == _buckets.end()) {
+        if (_buckets.size() >= kMaxBuckets) evict_oldest_bucket();
+        HugeBucket b{};
+        b.huge_pfn = huge_pfn;
+        b.seq = ++_bucket_seq;
+        it = _buckets.emplace(huge_pfn, b).first;
+    }
+    HugeBucket& b = it->second;
+    const uint64_t bit = uint64_t{1} << (sub & 63u);
+    if (!(b.mask[sub >> 6] & bit)) {
+        b.mask[sub >> 6] |= bit;
+        ++b.count;
+    }
+    b.seq = ++_bucket_seq;
+    if (b.count == kHugePages) {
+        const uint64_t gpa = uint64_t{huge_pfn} * kHugeBytes;
+        if (uint8_t* p = _vm.ram_at(gpa, kHugeBytes)) _vm.give_back(_ring, p, kHugeBytes);
+        _buckets.erase(it);
+    }
+}
+
+void VirtioBalloon::deflate(const Chain& chain) {
+    constexpr size_t kMaxFrames = 1024;
+    if (_buckets.empty()) return;
+    const size_t count = chain.readable() / sizeof(uint32_t);
+    if (!count || count > kMaxFrames) return;
+    _frames.clear();
+    if (!_frames.resize(count)) return;
+    chain.read(0, _frames.data(), _frames.size() * sizeof(uint32_t));
+    for (const uint32_t pfn : _frames) {
+        const auto it = _buckets.find(pfn / kHugePages);
+        if (it == _buckets.end()) continue;
+        const uint32_t sub = pfn % kHugePages;
+        const uint64_t bit = uint64_t{1} << (sub & 63u);
+        if (it->second.mask[sub >> 6] & bit) {
+            it->second.mask[sub >> 6] &= ~bit;
+            if (--it->second.count == 0u) _buckets.erase(it);
         }
     }
-    return 0; // pages that leave the balloon come with their next use
+}
+
+void VirtioBalloon::report(const Chain& chain) {
+    uint8_t* const base = _vm.ram_at(_vm.ram_base(), _vm.ram_low_size());
+    const uint64_t total_ram = _vm.ram_size();
+    if (!base || total_ram > ~size_t{0}) return;
+    const size_t ram_size = static_cast<size_t>(total_ram);
+    const uintptr_t bp = reinterpret_cast<uintptr_t>(base);
+    struct Span {
+        uintptr_t start;
+        size_t len;
+    };
+    usr::Vec<Span> spans;
+    chain.each(true, 0, chain.writable(), [&](uint8_t* p, size_t n) {
+        const uintptr_t pp = reinterpret_cast<uintptr_t>(p);
+        if (pp >= bp && pp - bp <= ram_size && n > 0 && n <= ram_size - (pp - bp) && (pp - bp) % kFrame == 0 && n % kFrame == 0)
+            (void)spans.push({pp, n});
+        return true;
+    });
+    if (spans.empty()) return;
+    usr::sort(spans, [](const Span& a, const Span& b) { return a.start < b.start; });
+    for (size_t i = 0; i < spans.size();) {
+        uintptr_t start = spans[i].start;
+        size_t len = spans[i].len;
+        ++i;
+        while (i < spans.size() && spans[i].start <= start + len) {
+            const uintptr_t end = spans[i].start + spans[i].len;
+            if (end > start + len) len = end - start;
+            ++i;
+        }
+        // Issue whole 2 MiB-aligned runs first so NPT/EPT PDEs unmap without shattering.
+        const uintptr_t rel = start - bp;
+        const uintptr_t aligned_rel = (rel + static_cast<uintptr_t>(kHugeBytes) - 1u) & ~(static_cast<uintptr_t>(kHugeBytes) - 1u);
+        const uintptr_t end_rel = rel + len;
+        const uintptr_t aligned_end = end_rel & ~(static_cast<uintptr_t>(kHugeBytes) - 1u);
+        if (aligned_end > aligned_rel) {
+            if (aligned_rel > rel) _vm.give_back(_ring, base + rel, aligned_rel - rel);
+            _vm.give_back(_ring, base + aligned_rel, aligned_end - aligned_rel);
+            if (end_rel > aligned_end) _vm.give_back(_ring, base + aligned_end, end_rel - aligned_end);
+        } else {
+            _vm.give_back(_ring, base + rel, len);
+        }
+    }
 }
 
 void VirtioBalloon::inflate(const Chain& chain) {
@@ -73,9 +183,30 @@ void VirtioBalloon::inflate(const Chain& chain) {
     if (!_frames.resize(count)) return;
     chain.read(0, _frames.data(), _frames.size() * sizeof(uint32_t));
     usr::sort(_frames, [](uint32_t a, uint32_t b) { return a < b; });
+    // Deduplicate sorted PFNs
+    size_t uniq = 0;
+    for (size_t i = 0; i < _frames.size(); ++i) {
+        if (uniq == 0 || _frames[i] != _frames[uniq - 1u]) _frames[uniq++] = _frames[i];
+    }
+    _frames.resize(uniq);
+
+    // Issue complete 2 MiB-aligned 512-page runs immediately; accumulate partial 2 MiB blocks
+    // across requests so Linux's 256-page batches coalesce into whole 2 MiB huge-page unmaps.
     for (size_t i = 0, n; i < _frames.size(); i += n) {
         for (n = 1; i + n < _frames.size() && static_cast<uint64_t>(_frames[i + n]) == static_cast<uint64_t>(_frames[i]) + n;) ++n;
-        if (uint8_t* p = _vm.ram_at(static_cast<uint64_t>(_frames[i]) * kFrame, n * kFrame)) _vm.give_back(_ring, p, n * kFrame);
+        const uint64_t run_start = _frames[i];
+        const uint64_t run_end = run_start + n;
+        const uint64_t aligned_start = (run_start + kHugePages - 1u) & ~uint64_t{kHugePages - 1u};
+        const uint64_t aligned_end = run_end & ~uint64_t{kHugePages - 1u};
+        if (aligned_end > aligned_start) {
+            for (uint64_t p = run_start; p < aligned_start; ++p) accumulate_pfn(static_cast<uint32_t>(p));
+            for (uint64_t hp = aligned_start / kHugePages; hp < aligned_end / kHugePages; ++hp) _buckets.erase(static_cast<uint32_t>(hp));
+            const uint64_t bytes = (aligned_end - aligned_start) * kFrame;
+            if (uint8_t* ptr = _vm.ram_at(aligned_start * kFrame, bytes)) _vm.give_back(_ring, ptr, bytes);
+            for (uint64_t p = aligned_end; p < run_end; ++p) accumulate_pfn(static_cast<uint32_t>(p));
+        } else {
+            for (uint64_t p = run_start; p < run_end; ++p) accumulate_pfn(static_cast<uint32_t>(p));
+        }
     }
 }
 

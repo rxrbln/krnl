@@ -3339,9 +3339,9 @@ uint32_t park_aps_for_sleep() {
             for (uint32_t vi = 0; vi < vm.vcpu_count; ++vi) {
                 VcpuObject& v = vm.vcpus[vi];
                 const uint32_t vcpu_cpu = __atomic_load_n(&v.cpu, __ATOMIC_SEQ_CST);
-                if (!v.running && vcpu_cpu == 0u) continue;
+                if (!__atomic_load_n(&v.running, __ATOMIC_ACQUIRE) && vcpu_cpu == 0u) continue;
                 any = true;
-                v.kicked = true;
+                __atomic_store_n(&v.kicked, true, __ATOMIC_RELEASE);
                 if (vcpu_cpu != 0u && g_hal->ipi_send) g_hal->ipi_send(vcpu_cpu - 1u);
             }
         }

@@ -38,6 +38,9 @@ bool Machine::set_cpus(uint32_t n) {
         return false;
     }
     _apic = true;
+    if (!_vm.irqchip() && !_vm.software() && (_vm.caps().caps & abi::kVmCapLapic) != 0u) {
+        (void)_vm.create_irqchip();
+    }
     _pci.connect(*this);
     write_acpi(_vm, n, _pci.level_irqs());
     _fw_cfg.init(_vm, n);
@@ -151,6 +154,13 @@ int32_t Machine::pic_ack() {
 }
 
 bool Machine::interrupt(const Interrupt& i, uint32_t shorthand, uint32_t from) {
+    if (_vm.irqchip() && shorthand == 0u) {
+        const uint64_t addr = kMsiAddress | (static_cast<uint64_t>(i.dest & 0xFFu) << kMsiDestShift) | (i.logical ? kMsiLogical : 0u);
+        const uint32_t data = (i.vector & 0xFFu) | (static_cast<uint32_t>(i.mode) << kApicModeShift) | (i.level ? kApicLevel : 0u);
+        const bool ok = _vm.msi(addr, data);
+        // In-kernel VirtLapic handles EOI without exiting to userspace; do not latch IOAPIC RemoteIRR permanently.
+        return i.level ? false : ok;
+    }
     enum { kSelf = 1, kAll, kOthers };
     bool delivered = false;
     auto can_accept = [](Cpu* c) {
@@ -192,6 +202,10 @@ void Machine::end_of_interrupt(uint32_t vector) {
 
 void Machine::message(uint64_t address, uint32_t data) {
     if ((address & kMsiAddressMask) != kMsiAddress) return;
+    if (_vm.irqchip()) {
+        (void)_vm.msi(address, data);
+        return;
+    }
     interrupt({.dest = static_cast<uint32_t>(address >> kMsiDestShift) & 0xFFu, .vector = data & 0xFFu, .mode = static_cast<ApicMode>((data & kApicModeMask) >> kApicModeShift),
                .logical = (address & kMsiLogical) != 0, .level = false});
 }

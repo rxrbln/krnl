@@ -127,11 +127,19 @@ protected:
     bool accepted(uint64_t feature) const { return (__atomic_load_n(&_accepted, __ATOMIC_ACQUIRE) & feature) == feature; }
     void interrupt(uint32_t queue); // if the guest wants one after push(); with the queue locked
     void offer(uint64_t features) { _offered |= features; }
+    // Optional VirtIO 1.2 shared-memory BAR (VIRTIO_PCI_CAP_SHARED_MEMORY_CFG, cap_type = 8) on BAR 4.
+    bool add_shm_region(uint8_t shm_id, uint64_t length);
+    // Optional userspace futex doorbell word for in-kernel ioeventfd wakeups (kVmRegisterIoEvent).
+    virtual uint32_t* doorbell_word() { return nullptr; }
+    void register_ioevents();
+    void unregister_ioevents();
+    void bar_mapped(uint64_t mem_base, uint32_t port_base, uint64_t shm_base) override;
 
     Vm& _vm;
 
 private:
     static constexpr uint32_t kPorts = 256, kMemory = 0x8000, kIsr = 0x1000, kDevice = 0x2000, kNotify = 0x3000;
+    static constexpr uint32_t kNotifyBytes = 0x1000, kNotifyMultiplier = 4;
 
     void set_status(uint8_t v);
     void set_legacy_queue(Virtqueue& q, uint32_t page);
@@ -149,6 +157,9 @@ private:
     uint32_t _queue_count;
     mutable Mutex _mutex; // for the registers
     Mutex _isr_mutex;
+    Mutex _ioevent_mutex;
+    usr::Vec<abi::VmIoEvent> _ioevents;
+    uint64_t _ioevent_bar = 0;
     uint32_t _offered_half = 0, _accepted_half = 0;
     uint16_t _selected = 0, _config_vector = hw::kVirtioNoVector;
     uint8_t _status = 0, _isr = 0, _config_gen = 0;

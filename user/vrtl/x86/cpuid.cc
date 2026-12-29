@@ -17,7 +17,7 @@ struct HostCpuidLeaf {
     uint32_t a, b, c, d;
 };
 struct HostCpuidCache {
-    HostCpuidLeaf l0, l1, l7_0, ext[9];
+    HostCpuidLeaf l0, l1, l7_0, ld_0, ld_1, ld_2, ext[9];
 };
 static const HostCpuidCache& host_cpuid_cache() {
     static HostCpuidCache cache{};
@@ -33,6 +33,9 @@ static const HostCpuidCache& host_cpuid_cache() {
             cache.l0 = raw(0u, 0u);
             cache.l1 = cache.l0.a >= 1u ? raw(1u, 0u) : HostCpuidLeaf{};
             cache.l7_0 = cache.l0.a >= 7u ? raw(7u, 0u) : HostCpuidLeaf{};
+            cache.ld_0 = cache.l0.a >= 0xDu ? raw(0xDu, 0u) : HostCpuidLeaf{};
+            cache.ld_1 = cache.l0.a >= 0xDu ? raw(0xDu, 1u) : HostCpuidLeaf{};
+            cache.ld_2 = cache.l0.a >= 0xDu ? raw(0xDu, 2u) : HostCpuidLeaf{};
             cache.ext[0] = raw(0x80000000u, 0u);
             const uint32_t max_ext = cache.ext[0].a;
             for (uint32_t i = 1u; i < 9u; ++i) {
@@ -48,16 +51,25 @@ static const HostCpuidCache& host_cpuid_cache() {
 #endif
 
 // The host's CPU without what this machine or the kernel's VM does not have: machine check, MTRRs,
-// performance counters, nested virtualization, XSAVE/AVX (SVM/VT-x disallow CR4.OSXSAVE).
+// performance counters, nested virtualization. XSAVE/AVX/AVX2/FMA are exposed when kVmCapXsave is present.
 // All CPUs are cores of one package.
-void Cpu::cpuid(abi::x86::VmRun& r) const {
+static void fill_cpuid(const Vm& vm, const Machine& machine, uint32_t cpu_index, bool osxsave, abi::x86::VmRun& r) {
     const uint32_t leaf = static_cast<uint32_t>(r.rax), sub = static_cast<uint32_t>(r.rcx);
-    const bool apic = _machine.has_apic();
-    const bool hw_vm = !_vm.software() && _vm.caps().backend != abi::kVmBackendVm86;
-    const bool hw_pcid = hw_vm && (_vm.caps().caps & (abi::kVmCapLong64 | abi::kVmCapNestedPaging)) == (abi::kVmCapLong64 | abi::kVmCapNestedPaging);
+    const bool apic = machine.has_apic();
+    const bool hw_vm = !vm.software() && vm.caps().backend != abi::kVmBackendVm86;
+    const bool hw_pcid = hw_vm && (vm.caps().caps & (abi::kVmCapLong64 | abi::kVmCapNestedPaging)) == (abi::kVmCapLong64 | abi::kVmCapNestedPaging);
     auto bits = [](auto... n) { return ((1u << n) | ...); };
-    constexpr bool hw_xsave = false;
-    const uint32_t cpus = _machine.cpus(), id_bits = cpus > 1 ? 32u - static_cast<uint32_t>(__builtin_clz(cpus - 1u)) : 0u, ids = 1u << id_bits;
+#if defined(__x86_64__) || defined(__i386__)
+    const HostCpuidCache& hc_all = host_cpuid_cache();
+    const bool hw_xsave = hw_vm && (vm.caps().caps & abi::kVmCapXsave) != 0u &&
+                          hc_all.l0.a >= 0xDu && (hc_all.l1.c & bits(26)) != 0u && (hc_all.ld_0.a & 0x3u) == 0x3u;
+    const bool hw_avx = hw_xsave && (hc_all.l1.c & bits(28)) != 0u && (hc_all.ld_0.a & 0x7u) == 0x7u;
+#else
+    const bool hw_xsave = false;
+    const bool hw_avx = false;
+    (void)osxsave;
+#endif
+    const uint32_t cpus = machine.cpus(), id_bits = cpus > 1 ? 32u - static_cast<uint32_t>(__builtin_clz(cpus - 1u)) : 0u, ids = 1u << id_bits;
     const uint32_t kMaxLeaf = hw_xsave ? 0xDu : (apic ? 0xBu : 7u);
     constexpr uint32_t kHypervisor = 0x40000000, kTscLeaf = 0x40000010, kKvmLeaf = 0x40000100, kExtended = 0x80000000, kMaxExtended = 0x80000008;
     uint32_t a = leaf, b = 0, c = sub, d = 0;
@@ -68,15 +80,16 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
             memcpy(&b, "vrtl", 4);
             c = d = b;
         } else if (leaf == kTscLeaf) {
-            a = _machine.tsc_khz();
+            a = machine.tsc_khz();
         } else if (leaf == kKvmLeaf && apic) { // Linux takes the x2APIC of hypervisors it knows
             a = kKvmLeaf + 1u;
             const char name[13] = "KVMKVMKVM\0\0";
             memcpy(&b, name, 4), memcpy(&c, name + 4, 4), memcpy(&d, name + 8, 4);
         } else if (leaf == kKvmLeaf + 1u && apic) {
-            a = kKvmNopIoDelay | kKvmClock2 | kKvmClockStable;
+            constexpr uint32_t kKvmPvUnhalt = 1u << 7, kKvmPvSendIpi = 1u << 11;
+            a = kKvmNopIoDelay | kKvmClock2 | kKvmClockStable | (vm.irqchip() ? (kKvmPvUnhalt | kKvmPvSendIpi) : 0u);
         }
-    } else if (_vm.software()) {
+    } else if (vm.software()) {
         // Software x86/x86-64 CPU: x86-64-v2 (SSE..SSE4.2, CX16, MOVBE, POPCNT, LAHF_LM, FXSR, PAE, PGE, CMOV, LM, SYSCALL, NX) + leaf 0x15 TSC.
         a = b = c = d = 0;
         if (leaf == 0) {
@@ -90,7 +103,7 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
         } else if (leaf == 0x15) {
             a = 1;
             b = 100;
-            c = _machine.tsc_khz() * 10u;
+            c = machine.tsc_khz() * 10u;
         } else if (leaf == kExtended) {
             a = kMaxExtended;
         } else if (leaf == 0x80000001) {
@@ -113,7 +126,7 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
         a = b = c = d = 0;
     } else {
 #if defined(__x86_64__) || defined(__i386__)
-        const HostCpuidCache& hc = host_cpuid_cache();
+        const HostCpuidCache& hc = hc_all;
         if (leaf == 0u) {
             a = hc.l0.a, b = hc.l0.b, c = hc.l0.c, d = hc.l0.d;
         } else if (leaf == 1u) {
@@ -121,6 +134,8 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
         } else if (leaf == 7u) {
             if (sub == 0u) a = hc.l7_0.a, b = hc.l7_0.b, c = hc.l7_0.c, d = hc.l7_0.d;
             else a = b = c = d = 0;
+        } else if (leaf == 0xDu) {
+            a = b = c = d = 0;
         } else if (leaf >= kExtended && leaf <= kMaxExtended) {
             const HostCpuidLeaf& el = hc.ext[leaf - kExtended];
             a = el.a, b = el.b, c = el.c, d = el.d;
@@ -142,17 +157,22 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
     }
     switch (leaf) {
     case 0:
-        if (_vm.software()) a = 0x15;
-        else if (a > kMaxLeaf || apic) a = kMaxLeaf;
+        if (vm.software()) a = 0x15;
+        else if (a > kMaxLeaf || apic || hw_xsave) a = kMaxLeaf;
         break;
     case 1: {
-        b = (b & 0xFF00u) | ids << 16 | _index << 24; // CLFLUSH size, the CPUs and the ID of this one
-        c &= ~bits(2, 3, 5, 6, 7, 8, 12, 14, 15, 18, 21, 24, 26, 27, 28, 29); // DTES64 MONITOR VMX SMX EST TM2 FMA xTPR PDCM DCA x2APIC TSC-deadline XSAVE OSXSAVE AVX F16C
+        b = (b & 0xFF00u) | ids << 16 | cpu_index << 24; // CLFLUSH size, the CPUs and the ID of this one
+        c &= ~bits(2, 3, 5, 6, 7, 8, 14, 15, 18, 21, 24, 27); // DTES64 MONITOR VMX SMX EST TM2 xTPR PDCM DCA x2APIC TSC-deadline OSXSAVE
+        if (!hw_xsave) c &= ~bits(12, 26, 28, 29); // FMA XSAVE AVX F16C
+        else {
+            if (!hw_avx) c &= ~bits(12, 28, 29); // FMA AVX F16C require AVX in XCR0
+            if (osxsave) c |= bits(27);          // OSXSAVE mirrors guest CR4.OSXSAVE
+        }
         if (!hw_pcid) c &= ~bits(17); // PCID requires HW VM with 64-bit long mode and nested paging
         c |= bits(31);
         d &= ~bits(7, 9, 12, 14, 21, 22, 28, 29, 31); // MCE APIC MTRR MCA DS ACPI HTT TM PBE
         if (apic) {
-            if (!_vm.software()) c |= bits(21, 24);
+            if (!vm.software()) c |= bits(21, 24);
             d |= bits(9) | (cpus > 1 ? bits(28) : 0u);
         }
         break;
@@ -166,8 +186,32 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
     case 9:
     case 10:
     case 0xC:
+        a = b = c = d = 0;
+        break;
     case 0xD:
         a = b = c = d = 0;
+#if defined(__x86_64__) || defined(__i386__)
+        if (hw_xsave) {
+            const uint32_t xcr0_mask = hc_all.ld_0.a & (hw_avx ? 0x7u : 0x3u);
+            const uint32_t ymm_sz = hc_all.ld_2.a ? hc_all.ld_2.a : 256u;
+            const uint32_t ymm_off = hc_all.ld_2.b ? hc_all.ld_2.b : 576u;
+            const uint32_t max_sz = (xcr0_mask & 4u) ? (ymm_off + ymm_sz) : 576u;
+            if (sub == 0u) {
+                a = xcr0_mask;
+                b = osxsave ? max_sz : 576u;
+                c = max_sz;
+                d = 0u;
+            } else if (sub == 1u) {
+                a = hc_all.ld_1.a & 1u; // XSAVEOPT
+                b = c = d = 0u;
+            } else if (sub == 2u && (xcr0_mask & 4u) != 0u) {
+                a = ymm_sz;
+                b = ymm_off;
+                c = hc_all.ld_2.c & 3u;
+                d = 0u;
+            }
+        }
+#endif
         break;
     case 6:
         a = apic ? bits(2) : 0u; // the APIC's timer never stops
@@ -181,7 +225,7 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
         a = sub == 1 ? id_bits : 0u;
         b = sub == 0 ? 1u : sub == 1 ? cpus : 0u;
         c = sub | (sub < 2 ? (sub + 1u) << 8 : 0u);
-        d = _index;
+        d = cpu_index;
         break;
     case 7:
         if (sub != 0) {
@@ -189,7 +233,7 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
             break;
         }
         a = 0;
-        b &= bits(0, 3, 7, 8, 9, 18, 19, 20, 23, 24, 29) | (hw_pcid ? bits(10) : 0u); // FSGSBASE BMI1 SMEP BMI2 ERMS [INVPCID] RDSEED ADX SMAP CLFLUSHOPT CLWB SHA
+        b &= bits(0, 3, 7, 8, 9, 18, 19, 20, 23, 24, 29) | (hw_pcid ? bits(10) : 0u) | (hw_avx ? bits(5) : 0u); // FSGSBASE BMI1 [AVX2] SMEP BMI2 ERMS [INVPCID] RDSEED ADX SMAP CLFLUSHOPT CLWB SHA
         c &= bits(2, 8);                                  // UMIP GFNI
         d = 0;
         break;
@@ -213,15 +257,26 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
     default:
         break;
     }
-    if (leaf == 0x80000001 && !(_vm.caps().caps & abi::kVmCapNestedPaging)) d &= ~bits(20); // NX: the kernel's shadow tables have none
-    if (leaf == 0x80000001 && !(_vm.caps().caps & abi::kVmCapLong64)) d &= ~bits(11, 29);  // SYSCALL LM
+    if (leaf == 0x80000001 && !(vm.caps().caps & abi::kVmCapNestedPaging)) d &= ~bits(20); // NX: the kernel's shadow tables have none
+    if (leaf == 0x80000001 && !(vm.caps().caps & abi::kVmCapLong64)) d &= ~bits(11, 29);  // SYSCALL LM
     r.rax = a, r.rbx = b, r.rcx = c, r.rdx = d;
+}
+
+void Cpu::cpuid(abi::x86::VmRun& r) const {
+    const uint32_t leaf = static_cast<uint32_t>(r.rax);
+    bool osxsave = false;
+    if (!_vm.software() && _vm.caps().backend != abi::kVmBackendVm86 &&
+        (_vm.caps().caps & abi::kVmCapXsave) != 0u && (leaf == 1u || leaf == 0xDu)) {
+        abi::x86::VmRegs regs{};
+        if (const_cast<Cpu*>(this)->get_regs(regs)) osxsave = (regs.cr4 & kCr4Osxsave) != 0u;
+    }
+    fill_cpuid(_vm, _machine, _index, osxsave, r);
 }
 
 void Cpu::cpuid_io(abi::x86::VmRegs& g) const {
     abi::x86::VmRun r{};
     r.rax = g.rax, r.rcx = g.rcx;
-    cpuid(r);
+    fill_cpuid(_vm, _machine, _index, (g.cr4 & kCr4Osxsave) != 0u, r);
     g.rax = r.rax, g.rbx = r.rbx, g.rcx = r.rcx, g.rdx = r.rdx;
 }
 

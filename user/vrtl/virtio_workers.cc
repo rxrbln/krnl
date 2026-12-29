@@ -6,13 +6,25 @@
 
 namespace vrtl {
 
+void VirtioWorkers::work_signal(uint32_t threads) {
+    __atomic_add_fetch(&_doorbell, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&_waiting, __ATOMIC_SEQ_CST)) futex_wake(_doorbell, threads);
+}
+
+void VirtioWorkers::work_wait(uint32_t seen) {
+    __atomic_add_fetch(&_waiting, 1u, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&_doorbell, __ATOMIC_SEQ_CST) == seen) futex_wait(_doorbell, seen);
+    __atomic_sub_fetch(&_waiting, 1u, __ATOMIC_SEQ_CST);
+}
+
 void VirtioWorkers::start() {
     for (uint32_t i = 0; i < _thread_count; ++i) _threads[i].start<VirtioWorkers, &VirtioWorkers::work>(*this);
 }
 
 void VirtioWorkers::stop() {
+    unregister_ioevents();
     if (__atomic_exchange_n(&_stopping, true, __ATOMIC_SEQ_CST)) return;
-    _work.signal(0);
+    work_signal(0);
     for (uint32_t i = 0; i < _thread_count; ++i) _threads[i].join();
 }
 
@@ -28,7 +40,7 @@ void VirtioWorkers::work() {
     uint32_t start = __atomic_fetch_add(&_worker_next, 1u, __ATOMIC_RELAXED) % nq;
     Chain chain;
     while (!__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE)) {
-        const uint32_t seen = _work.count();
+        const uint32_t seen = work_count();
         bool any = false;
         auto drain = [&](uint32_t i) -> bool {
             if (!take(i, chain)) return false;
@@ -68,7 +80,7 @@ void VirtioWorkers::work() {
             if (!running() || __atomic_load_n(&_queue_active[i], __ATOMIC_ACQUIRE)) continue;
             waits |= queue(i).ask(_vm, true);
         }
-        if (!waits && !__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE)) _work.wait(seen);
+        if (!waits && !__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE)) work_wait(seen);
         __atomic_sub_fetch(&_idle, 1u, __ATOMIC_SEQ_CST);
     }
 }
@@ -80,7 +92,7 @@ bool VirtioWorkers::take(uint32_t i, Chain& chain) {
     (void)q.ask(_vm, false);
     __atomic_add_fetch(&_queue_active[i], 1u, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&_busy, 1u, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&_idle, __ATOMIC_RELAXED) && q.waiting(_vm)) _work.signal(1);
+    if (__atomic_load_n(&_idle, __ATOMIC_RELAXED) && q.waiting(_vm)) work_signal(1);
     return true;
 }
 
@@ -97,7 +109,7 @@ bool VirtioWorkers::finish_and_take(uint32_t i, uint16_t head, size_t written, C
         }
         const bool alive = !__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE) && running();
         if (alive && q.pop(_vm, next)) {
-            if (__atomic_load_n(&_idle, __ATOMIC_RELAXED) && q.waiting(_vm)) _work.signal(1);
+            if (__atomic_load_n(&_idle, __ATOMIC_RELAXED) && q.waiting(_vm)) work_signal(1);
             return true;
         }
         if (pending) {
@@ -108,7 +120,7 @@ bool VirtioWorkers::finish_and_take(uint32_t i, uint16_t head, size_t written, C
         if (__atomic_sub_fetch(&_queue_active[i], 1u, __ATOMIC_SEQ_CST) == 0u && alive && q.ask(_vm, true) && running() && q.pop(_vm, next)) {
             __atomic_add_fetch(&_queue_active[i], 1u, __ATOMIC_SEQ_CST);
             (void)q.ask(_vm, false);
-            if (__atomic_load_n(&_idle, __ATOMIC_RELAXED) && q.waiting(_vm)) _work.signal(1);
+            if (__atomic_load_n(&_idle, __ATOMIC_RELAXED) && q.waiting(_vm)) work_signal(1);
             return true;
         }
     }

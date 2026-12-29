@@ -7,6 +7,7 @@
 #include "pci.h"
 #include "publish.h"
 #include "share.h"
+#include "virtio_mem.h"
 #include "vm.h"
 
 namespace vrtl {
@@ -38,6 +39,7 @@ struct Devices {
     bool add_console(Vm& vm, Console& console);
     bool add_disk(Vm& vm, const char* spec, uint32_t cpus); // FILE or FILE,ro
     bool add_net(Vm& vm, NetSpec& spec, uint32_t cpus);
+    VirtioMem* virtio_mem(Vm& vm, uint64_t addr, uint64_t region_size, uint64_t requested_size = 0, uint16_t node_id = 0);
 };
 
 // The devices of a guest with a kernel, as the options of the command line ask for them

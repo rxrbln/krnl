@@ -19,6 +19,27 @@ namespace {
 
 static_assert(Share::kRoot == kFuseRoot);
 
+constexpr uint32_t kFuseSetupMapping = 48u;
+constexpr uint32_t kFuseRemoveMapping = 49u;
+constexpr uint64_t kFuseSetupMappingWrite = 1ull << 0;
+constexpr uint64_t kFuseSetupMappingRead = 1ull << 1;
+
+struct FuseSetupMappingIn {
+    uint64_t fh;
+    uint64_t foffset;
+    uint64_t len;
+    uint64_t flags;
+    uint64_t moffset;
+};
+struct FuseRemoveMappingIn {
+    uint32_t count;
+};
+struct FuseRemoveMappingOne {
+    uint64_t moffset;
+    uint64_t len;
+};
+static_assert(sizeof(FuseSetupMappingIn) == 40u && sizeof(FuseRemoveMappingIn) == 4u && sizeof(FuseRemoveMappingOne) == 16u);
+
 FuseAttr attributes_of(const struct stat& st) {
     FuseAttr a{};
     a.ino = st.st_ino, a.size = st.st_size, a.blocks = st.st_blocks;
@@ -72,6 +93,16 @@ VirtioFs::VirtioFs(Vm& vm, Share* share, const ShareSpec& spec, uint32_t queues)
       _share(share), _valid(spec.unchanging ? 86400 : 1), _open_flags(spec.unchanging ? kFuseOpenKeepCache | kFuseOpenCacheDir | kFuseOpenNoFlush : 0) {
     memcpy(_config.tag, spec.tag.data(), spec.tag.size());
     _config.request_queues = queues;
+    if constexpr (sizeof(void*) == 8u) {
+        if (!_vm.software() && (_vm.caps().caps & abi::kVmCapNestedPaging) != 0u) {
+            (void)add_shm_region(0u, kDaxBytes);
+        }
+    }
+}
+
+VirtioFs::~VirtioFs() {
+    stop();
+    clear_dax();
 }
 
 FuseEntryOut VirtioFs::entry_of(Share::Id id, const struct stat& st) const { return {id, 0, _valid, _valid, 0, 0, attributes_of(st)}; }
@@ -199,8 +230,95 @@ void VirtioFs::release(uint64_t handle) {
     }
 }
 
+void VirtioFs::clear_dax() {
+    Guard guard(_dax_mutex);
+    if (_dax_has_maps && _dax_mapped_gpa && shm_size()) {
+        (void)_vm.unmap(_dax_mapped_gpa, shm_size());
+    }
+    _dax_has_maps = false;
+    _dax_mapped_gpa = 0;
+    if (_dax_mem.host) {
+        if (!_dax_ring_ready) {
+            usr::ring_init(_dax_ring);
+            _dax_ring_ready = true;
+        }
+        _vm.give_back(_dax_ring, _dax_mem.host, _dax_mem.bytes);
+    }
+}
+
+int VirtioFs::setup_mapping(const FuseInHeader& h, const Chain& chain) {
+    const uint64_t dax_gpa = shm_bar();
+    const uint64_t dax_len = shm_size();
+    if (!dax_gpa || !dax_len) return ENOSYS;
+    FuseSetupMappingIn in{};
+    if (!chain.get(sizeof(FuseInHeader), in)) return EINVAL;
+    if (in.flags & ~(kFuseSetupMappingRead | kFuseSetupMappingWrite)) return EINVAL;
+    if (in.flags & kFuseSetupMappingWrite) return EOPNOTSUPP;
+    if (in.len == 0u || (in.foffset & (kPage - 1u)) != 0u || (in.moffset & (kPage - 1u)) != 0u || (in.len & (kPage - 1u)) != 0u) return EINVAL;
+    if (in.moffset >= dax_len || in.len > dax_len - in.moffset) return EINVAL;
+    if (in.foffset > static_cast<uint64_t>(INT64_MAX) || in.len > static_cast<uint64_t>(INT64_MAX) - in.foffset) return EINVAL;
+    if (static_cast<uint64_t>(static_cast<off_t>(in.foffset + in.len)) != in.foffset + in.len) return EINVAL;
+
+    ShareFilePtr f = file(in.fh);
+    if (!f && __atomic_load_n(&_no_open, __ATOMIC_ACQUIRE)) {
+        int error = 0;
+        f = open_cached(h.nodeid, error);
+        if (error) return error;
+    }
+    if (!f || f->fd < 0) return EBADF;
+
+    Guard guard(_dax_mutex);
+    if (!_dax_mem.host && !_vm.create_memory(dax_len, _dax_mem)) return ENOMEM;
+    uint8_t* const dst = _dax_mem.host + static_cast<size_t>(in.moffset);
+    size_t done = 0;
+    const size_t total = static_cast<size_t>(in.len);
+    while (done < total) {
+        const ssize_t r = pread(f->fd, dst + done, total - done, static_cast<off_t>(in.foffset + done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return errno ? errno : EIO;
+        }
+        if (r == 0) {
+            memset(dst + done, 0, total - done);
+            break;
+        }
+        done += static_cast<size_t>(r);
+    }
+    if (!_vm.show(dax_gpa + in.moffset, in.len, _dax_mem, in.moffset, false)) return EIO;
+    _dax_mapped_gpa = dax_gpa;
+    _dax_has_maps = true;
+    return 0;
+}
+
+int VirtioFs::remove_mapping(const Chain& chain) {
+    const uint64_t dax_gpa = shm_bar();
+    const uint64_t dax_len = shm_size();
+    if (!dax_gpa || !dax_len) return ENOSYS;
+    FuseRemoveMappingIn in{};
+    size_t at = sizeof(FuseInHeader);
+    if (!chain.get(at, in)) return EINVAL;
+    at += sizeof(in);
+    constexpr uint32_t kMaxRemove = 1024u;
+    const uint32_t count = in.count < kMaxRemove ? in.count : kMaxRemove;
+    Guard guard(_dax_mutex);
+    if (_dax_mem.host && !_dax_ring_ready) {
+        usr::ring_init(_dax_ring);
+        _dax_ring_ready = true;
+    }
+    for (uint32_t i = 0; i < count; ++i, at += sizeof(FuseRemoveMappingOne)) {
+        FuseRemoveMappingOne one{};
+        if (!chain.get(at, one)) return EINVAL;
+        if (one.len == 0u || (one.moffset & (kPage - 1u)) != 0u || (one.len & (kPage - 1u)) != 0u) continue;
+        if (one.moffset >= dax_len || one.len > dax_len - one.moffset) continue;
+        (void)_vm.unmap(dax_gpa + one.moffset, one.len);
+        if (_dax_mem.host) _vm.give_back(_dax_ring, _dax_mem.host + static_cast<size_t>(one.moffset), one.len);
+    }
+    return 0;
+}
+
 void VirtioFs::reset() {
     VirtioWorkers::reset();
+    clear_dax();
     __atomic_store_n(&_no_open, false, __ATOMIC_RELEASE);
     std::unordered_map<uint64_t, ShareFilePtr> all;
     std::vector<ShareFilePtr> cached;
@@ -339,6 +457,7 @@ int VirtioFs::carry_out(const FuseInHeader& h, Chain& chain, size_t& written) {
             out.max_write = (in.flags & kFuseMaxPages ? kMaxPages : 32u) * kPage;
             out.time_gran = 1'000'000'000;
             out.max_pages = kMaxPages;
+            if (shm_bar() != 0u) out.map_alignment = 12u;
         }
         return answer(out);
     }
@@ -534,6 +653,10 @@ int VirtioFs::carry_out(const FuseInHeader& h, Chain& chain, size_t& written) {
         const uint64_t out_off = static_cast<uint64_t>(pos);
         return answer(out_off);
     }
+    case kFuseSetupMapping:
+        return setup_mapping(h, chain);
+    case kFuseRemoveMapping:
+        return remove_mapping(chain);
     default: return ENOSYS; // the guest does not ask for this again
     }
 }

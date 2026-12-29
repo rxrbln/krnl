@@ -576,6 +576,10 @@ struct HalOps {
     bool (*vcpu_wait)(Vcpu& vcpu, uint64_t* until) = nullptr;
     // After vm_set_irq and each vcpu_run, until it returns 0: the number + 1 of a vCPU whose thread goes on
     uint32_t (*vm_wake)(Vm& vm) = nullptr;
+    // Injects an MSI into the VM's in-kernel interrupt controller (abi::kVmMsi)
+    bool (*vm_msi)(Vm& vm, uint64_t addr, uint32_t data) = nullptr;
+    // Decodes the current faulting MMIO store instruction (value + width); when advance is true, moves guest RIP past it.
+    bool (*vcpu_mmio_write_info)(Vcpu& vcpu, uint64_t* out_val, uint8_t* out_size, bool advance) = nullptr;
 
     // kDevMapPlatformCall for the driver of dev; data holds call.data_len bytes, copied back after the call.
     // Refuses by default: kErrNotImpl for kinds without ops. Each kind's ops are an allowlist that checks its

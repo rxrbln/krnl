@@ -186,11 +186,22 @@ void Machine::run_cpus() {
     if (!_waker.open()) return stop(Stop::kError);
     for (size_t i = 0; i < _pci.size(); ++i) _pci[i].start();
     for (Cpu* c : _cpus) c->lapic().set_tsc_khz(_tsc_khz);
-    for (Cpu* c : _cpus)
-        if (!c->start()) {
+    if (_vm.irqchip()) {
+        // Park APs in in-kernel wait-for-SIPI so BSP's in-kernel INIT/SIPI wakes them directly.
+        for (size_t i = 1; i < _cpus.size(); ++i) {
+            const uint64_t addr = hw::kMsiAddress | (static_cast<uint64_t>(i & 0xFFu) << hw::kMsiDestShift);
+            const uint32_t data = static_cast<uint32_t>(hw::kApicInit) << hw::kApicModeShift;
+            (void)_vm.msi(addr, data);
+        }
+    }
+    for (size_t i = _cpus.size(); i-- > 0;) {
+        if (!_cpus[i]->start()) {
             fprintf(stderr, "vrtl: no thread for a CPU\r\n");
             stop(Stop::kError);
+        } else if (i > 0 && _vm.irqchip()) {
+            _cpus[i]->startup(0);
         }
+    }
     while (!stopped()) {
         bool typing = false;
         {

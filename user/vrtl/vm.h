@@ -7,6 +7,7 @@
 #include "abi/vm.h"
 #include "abi/vm_x86.h"
 #include "common/ring_client.h"
+#include "sync.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -40,8 +41,10 @@ public:
         uint32_t shm = 0;
     };
     bool create_memory(uint64_t bytes, Memory& m);
-    // Shows a part of it at gpa, instead of what was there, until map() there.
-    bool show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset);
+    // Shows a part of it at gpa, instead of what was there, until map()/unmap() there.
+    bool show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset, bool writable = true);
+    // Unmaps a GPA range (such as a device BAR/DAX window) so accesses exit or fault cleanly.
+    bool unmap(uint64_t gpa, uint64_t bytes);
 
     // Guest memory at gpa, or nullptr if not all of it is RAM or shown memory.
     // Seq-lock over fixed-size _shown avoids reallocation races with VirtIO worker threads.
@@ -143,11 +146,20 @@ public:
     bool add_vcpu();
     void kick(uint32_t vcpu);
     // The interrupt controller of the kernel, as the architecture has it, and the level of one of its interrupts
-    bool create_irq_chip(uint64_t a0, uint64_t a1, uint64_t a2) { return call(_ring, abi::kVmCreateIrqChip, nullptr, a0, a1, a2) == 0; }
+    bool create_irq_chip(uint64_t a0 = 0, uint64_t a1 = 0, uint64_t a2 = 0) {
+        if (_software || _fd < 0) return false;
+        if (call(_ring, abi::kVmCreateIrqChip, nullptr, a0, a1, a2) != 0) return false;
+        _irqchip = true;
+        return true;
+    }
+    bool create_irqchip(uint64_t a0 = 0, uint64_t a1 = 0, uint64_t a2 = 0) { return create_irq_chip(a0, a1, a2); }
+    bool irqchip() const { return _irqchip; }
     void set_irq(uint32_t irq, bool level, uint32_t vcpu = 0);
+    bool msi(uint64_t addr, uint32_t data);
+    bool register_ioevent(const abi::VmIoEvent& ev);
 
 private:
-    static constexpr uint32_t kMaxShown = 16;
+    static constexpr uint32_t kMaxShown = 64;
     struct alignas(8) Shown {
         alignas(8) uint64_t gpa;
         alignas(8) uint64_t bytes;
@@ -162,11 +174,13 @@ private:
     uint32_t _shm = 0;
     uint8_t* _ram = nullptr;
     uint64_t _ram_size = 0, _ram_base = 0;
+    Mutex _shown_mutex;
     Shown _shown[kMaxShown]{};
     uint32_t _shown_count = 0;
     uint32_t _shown_seq = 0;
     uint32_t _map_gen = 0;
     bool _software = false;
+    bool _irqchip = false;
     abi::x86::VmRegs _soft_regs{};
     std::vector<uint64_t> _ldt{};
 };

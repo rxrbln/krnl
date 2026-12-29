@@ -49,6 +49,19 @@ public:
 protected:
     // For the constructor: adds a capability of n bytes and returns its address.
     uint32_t add_capability(const void* bytes, uint32_t n);
+    // Optional 64-bit prefetchable shared-memory BAR (BAR 4 + BAR 5), power-of-2 bytes >= 4096.
+    bool add_shm_bar(uint64_t size);
+    uint64_t mem_bar() const {
+        return (static_cast<uint64_t>(__atomic_load_n(&_mem_hi, __ATOMIC_ACQUIRE)) << 32) |
+               __atomic_load_n(&_mem_lo, __ATOMIC_ACQUIRE);
+    }
+    uint32_t io_bar() const { return __atomic_load_n(&_port_base, __ATOMIC_ACQUIRE); }
+    uint64_t shm_bar() const {
+        return (static_cast<uint64_t>(__atomic_load_n(&_shm_hi, __ATOMIC_ACQUIRE)) << 32) |
+               __atomic_load_n(&_shm_lo, __ATOMIC_ACQUIRE);
+    }
+    uint64_t shm_size() const { return _shm_size; }
+    virtual void bar_mapped(uint64_t /*mem_base*/, uint32_t /*port_base*/, uint64_t /*shm_base*/) {}
     bool msix_enabled() const { return __atomic_load_n(&_msix_control, __ATOMIC_SEQ_CST) & hw::kMsixEnable; }
     uint32_t vectors() const { return static_cast<uint32_t>(_table.size()); }
     void set_line(bool on);
@@ -57,9 +70,10 @@ protected:
 private:
     friend class PciBus;
     static constexpr uint32_t kConfigBytes = 256;
+    static constexpr uint8_t kShmBarIndex = 4;
 
     // What the firmware of a PC would do
-    void assign(IrqSink& sink, uint16_t port, uint32_t memory, uint8_t irq, bool msix);
+    void assign(IrqSink& sink, uint16_t port, uint32_t memory, uint8_t irq, bool msix, uint64_t shm = 0);
     void disable_msix();
     uint32_t config_read(uint32_t reg) const;
     void config_write(uint32_t reg, uint32_t v, uint32_t mask);
@@ -76,7 +90,9 @@ private:
     uint8_t _config[kConfigBytes]{};
     uint32_t _next_capability = 0x40, _last_capability = 0;
     uint32_t _ports, _memory, _table_at;
+    uint64_t _shm_size = 0;
     uint32_t _port_base = 0, _mem_lo = 0, _mem_hi = 0; // where the device decodes, 0: nowhere
+    uint32_t _shm_lo = 0, _shm_hi = 0;
     uint32_t _msix_at = 0;
     uint16_t _msix_control = 0;
     uint8_t _irq_line = 0;
@@ -106,6 +122,9 @@ public:
     size_t size() const { return _devices.size(); }
     PciDevice& operator[](size_t i) const { return *_devices[i]; }
 
+    // Allocates an aligned 64-bit PCI MMIO range for a shared-memory BAR (0 if no room).
+    uint64_t allocate_shm_bar(uint64_t size);
+
     // The configuration ports and those of the devices; false if the port is neither
     bool io(uint16_t port, bool in, uint32_t size, uint32_t& v);
     bool memory(uint64_t gpa, bool in, uint32_t size, uint32_t& v);
@@ -123,6 +142,7 @@ private:
     usr::Vec<PciDevice*> _devices; // slot 1 and up
     Mutex _mutex;                  // for the configuration
     uint32_t _address = 0, _memory;
+    uint64_t _shm_cursor = 0, _shm_end = 0;
     uint16_t _level_irqs = 0;
     uint8_t _first_irq;
     bool _msix = true;

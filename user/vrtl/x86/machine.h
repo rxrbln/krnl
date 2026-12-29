@@ -110,6 +110,7 @@ public:
     uint32_t cpus() const { return static_cast<uint32_t>(_cpus.size()); }
     Cpu& cpu(uint32_t i) { return *_cpus[i]; }
     bool has_apic() const { return _apic; }
+    bool has_irqchip() const { return _vm.irqchip(); }
     uint32_t tsc_khz() const { return _tsc_khz; }
     const KvmClock& clock() const { return _clock; }
 

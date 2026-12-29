@@ -108,8 +108,9 @@ void VirtioNet::reset() {
     __atomic_store_n(&_pairs, 1u, __ATOMIC_SEQ_CST);
 }
 
-// The guest tells how many pairs it uses.
+// The guest tells how many pairs it uses (and prepares for VIRTIO_NET_F_RSS config).
 void VirtioNet::control() {
+    constexpr uint8_t kCtrlMqRssConfig = 1;
     Virtqueue& q = queue(control_queue());
     Guard guard(q.mutex);
     Chain chain;
@@ -122,10 +123,31 @@ void VirtioNet::control() {
             any = true;
             struct [[gnu::packed]] {
                 uint8_t type, command;
-                uint16_t pairs;
-            } request{};
-            const bool ok = accepted(kVirtioNetFMultiQueue) && chain.get(0, request) && request.type == kVirtioNetCtrlMq && request.command == kVirtioNetCtrlMqPairs && request.pairs && request.pairs <= _lane_count;
-            if (ok) __atomic_store_n(&_pairs, uint32_t{request.pairs}, __ATOMIC_SEQ_CST);
+            } hdr{};
+            bool ok = false;
+            if (chain.get(0, hdr) && hdr.type == kVirtioNetCtrlMq) {
+                if (hdr.command == kVirtioNetCtrlMqPairs) {
+                    uint16_t pairs = 0;
+                    ok = accepted(kVirtioNetFMultiQueue) && chain.get(sizeof(hdr), pairs) && pairs && pairs <= _lane_count;
+                    if (ok) __atomic_store_n(&_pairs, uint32_t{pairs}, __ATOMIC_SEQ_CST);
+                } else if (hdr.command == kCtrlMqRssConfig) {
+                    // VIRTIO_NET_CTRL_MQ_RSS_CONFIG layout: hash_types(4), indirection_table_mask(2),
+                    // unclassified_queue(2), indirection_table[(mask+1)*2], max_tx_vq(2), ...
+                    struct [[gnu::packed]] {
+                        uint32_t hash_types;
+                        uint16_t indirection_mask;
+                        uint16_t unclassified_queue;
+                    } rss{};
+                    if (chain.get(sizeof(hdr), rss)) {
+                        const size_t table_bytes = (size_t{rss.indirection_mask} + 1u) * sizeof(uint16_t);
+                        uint16_t max_tx_vq = 0;
+                        if (chain.get(sizeof(hdr) + sizeof(rss) + table_bytes, max_tx_vq) && max_tx_vq && max_tx_vq <= _lane_count) {
+                            __atomic_store_n(&_pairs, uint32_t{max_tx_vq}, __ATOMIC_SEQ_CST);
+                            ok = true;
+                        }
+                    }
+                }
+            }
             q.put(_vm, chain.head(), chain.put(0, ok ? kVirtioNetCtrlOk : kVirtioNetCtrlError));
         }
         if (any) {
@@ -345,16 +367,17 @@ void VirtioNet::Lane::work() {
     std::vector<uint16_t> deferred_heads;
     std::vector<PendingAccept> accepts;
     usr::Vec<pollfd> fds;
+    // Build the fixed pollfd prefix once (waker + published TCP listeners) and cache NAT fds incrementally.
+    const size_t listeners = index == 0 ? card->_ports.size() : 0;
+    fds.push({waker.fd(), POLLIN, 0});
+    for (size_t i = 0; i < listeners; ++i) fds.push({card->_ports[i].fd, POLLIN, 0});
+    const size_t prefix_len = fds.size();
     bool wake_in = false, first_iter = true;
     while (!__atomic_load_n(&card->_stopping, __ATOMIC_ACQUIRE)) {
         const bool was_woken = wake_in || first_iter;
         first_iter = false;
         waker.clear(wake_in);
         wake_in = false;
-        fds.clear();
-        fds.push({waker.fd(), POLLIN, 0});
-        const size_t listeners = index == 0 ? card->_ports.size() : 0;
-        for (size_t i = 0; i < listeners; ++i) fds.push({card->_ports[i].fd, POLLIN, 0});
         if (index == 0 && card->_lane_count > 1 && card->running()) card->control();
         bool more = false;
         uint64_t due = kNever;
@@ -402,7 +425,12 @@ void VirtioNet::Lane::work() {
             } else {
                 for (const PendingAccept& a : accepts) close(a.fd);
             }
-            if (net) net->add_fds(fds);
+            if (nat) {
+                nat->sync_fds(fds, prefix_len);
+            } else {
+                fds.resize(prefix_len);
+                if (net) net->add_fds(fds);
+            }
             seen = resets;
             due = net ? net->deadline() : kNever;
         }
@@ -420,7 +448,7 @@ void VirtioNet::Lane::work() {
         if (r > 0) wake_in = (fds[0].revents & POLLIN) != 0;
         if (r > 0 && listeners) card->accept_connections(fds.data() + 1);
         Guard guard(mutex);
-        const pollfd* ready = fds.data() + 1 + listeners;
+        const pollfd* ready = fds.data() + prefix_len;
         const pollfd* const end = fds.data() + fds.size();
         if (card->running() && seen == resets) {
             bool sock_ready = false;

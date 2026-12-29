@@ -19,10 +19,11 @@ public:
 
     // Prints why it cannot share the directory.
     static VirtioFs* open(Vm& vm, const ShareSpec& spec, uint32_t queues = 1);
-    ~VirtioFs() override { stop(); }
+    ~VirtioFs() override;
 
 private:
     static constexpr uint32_t kPage = 4096, kMaxPages = 128; // of a read or write
+    static constexpr uint64_t kDaxBytes = 64ull << 20;       // 64 MiB read-only DAX SHM window (BAR 4)
     static constexpr size_t kMaxFiles = 2048, kFdCacheSize = 128, kFdMaskWords = (kFdCacheSize + 63u) / 64u, kMaxTotalDirEntries = 131072u;
 
     struct CachedFd {
@@ -44,6 +45,9 @@ private:
     int carry_out(const abi::FuseInHeader& h, Chain& chain, size_t& written);
     int change(const abi::FuseInHeader& h, const Chain& chain, abi::FuseAttrOut& out);
     int read_directory(uint64_t node, const abi::FuseReadIn& in, bool plus, Chain& chain, size_t& written);
+    int setup_mapping(const abi::FuseInHeader& h, const Chain& chain);
+    int remove_mapping(const Chain& chain);
+    void clear_dax();
     void forget(const abi::FuseInHeader& h, const Chain& chain);
 
     abi::FuseEntryOut entry_of(Share::Id id, const struct stat& st) const;
@@ -69,6 +73,11 @@ private:
     uint64_t _fd_used_mask[kFdMaskWords]{};
     int16_t _fd_head = -1, _fd_tail = -1;
     uint64_t _next = 1, _cache_gen = 0;
+    Mutex _dax_mutex;
+    abi::IoRing _dax_ring{};
+    Vm::Memory _dax_mem{};
+    uint64_t _dax_mapped_gpa = 0;
+    bool _dax_ring_ready = false, _dax_has_maps = false;
 };
 
 } // namespace vrtl
