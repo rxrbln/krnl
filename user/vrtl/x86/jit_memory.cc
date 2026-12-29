@@ -9,6 +9,11 @@
 
 namespace vrtl {
 
+Value Lowering::seg_relative(Seg seg, Value offset) {
+    // Offsets below first wrap above the valid span. Only bias the bounds check.
+    return _seg_first[seg] ? _b.zext(_b.op(::Op::Sub, offset, _seg_first[seg]), 4) : offset;
+}
+
 Value Lowering::seg_base(Seg seg) {
     return (_seg_written >> seg & 1u) ? kept(4, offsetof(JitState, segments) + seg * sizeof(JitState::Segment) + offsetof(JitState::Segment, base)) : _seg_base[seg];
 }
@@ -74,14 +79,15 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
     if (!(_shape.flat >> seg & 1u)) {
         Block* const inside = _b.block();
         const Value end = (_shape.direct & 64u) ? _b.c(0xFFFDu) : (write ? _seg_store_end[seg] : _seg_load_end[seg]);
+        const Value relative = seg_relative(seg, offset);
         if (bytes <= 4) {
-            _b.br(is(::Op::LtU, offset, end), inside, slow, RirBuilder::kAlways);
+            _b.br(is(::Op::LtU, relative, end), inside, slow, RirBuilder::kAlways);
         } else {
             Block* const no_wrap = _b.block();
             const Value extra = _b.c(bytes - 4u);
             _b.br(is(::Op::LtU, extra, end), no_wrap, slow, RirBuilder::kAlways);
             _b.bb = no_wrap;
-            _b.br(is(::Op::LtU, offset, _b.op(::Op::Sub, end, extra)), inside, slow, RirBuilder::kAlways);
+            _b.br(is(::Op::LtU, relative, _b.op(::Op::Sub, end, extra)), inside, slow, RirBuilder::kAlways);
         }
         _b.bb = inside;
         va = _b.sum(offset, seg_base(seg));
@@ -228,7 +234,8 @@ void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
         if (!flat) {
             Block* const seg_ok = _b.block();
             const Value send = (_shape.direct & 64u) ? _b.c(0xFFFDu) : _seg_store_end[seg];
-            _b.br(is(::Op::LtU, offset, send), seg_ok, call_slow, RirBuilder::kAlways);
+            const Value relative = seg_relative(seg, offset);
+            _b.br(is(::Op::LtU, relative, send), seg_ok, call_slow, RirBuilder::kAlways);
             _b.bb = seg_ok;
             va = _b.sum(offset, seg_base(seg));
         }

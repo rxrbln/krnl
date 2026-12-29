@@ -1941,6 +1941,7 @@ void Lowering::run() {
                 const size_t off = offsetof(JitState, segments) + s * sizeof(JitState::Segment);
                 if (!(_seg_written >> s & 1u)) _seg_base[s] = kept(4, off + offsetof(JitState::Segment, base));
                 if (!(_shape.direct & (16u | 64u))) {
+                    _seg_first[s] = kept(4, off + offsetof(JitState::Segment, first));
                     _seg_load_end[s] = kept(4, off + offsetof(JitState::Segment, load_end));
                     if (_writes_mem) _seg_store_end[s] = kept(4, off + offsetof(JitState::Segment, store_end));
                 }

@@ -25,9 +25,9 @@ struct JitState {
     static constexpr uint32_t line_index(uint32_t tag) { return (tag >> kPageShift) & (kLines - 1u); }
     static constexpr uint32_t line64_index(uint64_t tag) { return static_cast<uint32_t>((tag >> kPageShift) & (kLines64 - 1u)); }
 
-    // Offsets below the ends need no more checks for accesses of up to 4 bytes.
+    // An unsigned (offset - first) below the corresponding end permits up to four bytes.
     struct Segment {
-        uint32_t base = 0, load_end = 0, store_end = 0;
+        uint32_t base = 0, load_end = 0, store_end = 0, first = 0;
     };
     // Pages of RAM: the host's address is host plus the guest's
     struct alignas(16) Line {
