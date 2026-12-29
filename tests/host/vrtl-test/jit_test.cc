@@ -1770,6 +1770,21 @@ bool test_retro_hw_rtc_pit_mouse_xms() {
         rtc.io(0x71, true, reg_c, due);
         if ((reg_c & 0xC0u) != 0xC0u || rtc.irq()) return false;
     }
+    // Descent II programs channel 0 for about 120 Hz. Each deadline must
+    // advance by one period even after many seconds of fractional ticks.
+    {
+        Pit pit;
+        uint8_t cmd = 0x34, lo = 9943 & 0xFF, hi = 9943 >> 8;
+        pit.io(0x43, false, cmd, 1000);
+        pit.io(0x40, false, lo, 1000);
+        pit.io(0x40, false, hi, 1000);
+        for (unsigned i = 0; i < 3600; ++i) {
+            const uint64_t due = pit.next_irq();
+            if (pit.irq_due(due - 1) || !pit.irq_due(due)) return false;
+            const uint64_t delta = pit.next_irq() - due;
+            if (delta < 8'330'000 || delta > 8'340'000) return false;
+        }
+    }
     // 2) PC speaker PIT channel 2 square wave
     {
         Pit pit;
