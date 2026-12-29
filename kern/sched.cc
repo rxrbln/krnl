@@ -1240,46 +1240,14 @@ void free_task_vmas(Task& t, hal::AspaceId aspace) {
         t.vm.vmas.clear();
         return;
     }
-    const uint32_t page_sz = g_boot->page_size;
-    hal::PhysAddr defer_free[64];
-    size_t defer_n = 0;
-    hal::PhysAddr defer_huge[16];
-    size_t defer_huge_n = 0;
-    auto flush_deferred = [&]() {
-        if (defer_n == 0 && defer_huge_n == 0) return;
-        if (t.threads == 0 && g_hal->tlb_flush_cpu) g_hal->tlb_flush_cpu();
-        else tlb_shootdown_broadcast(aspace);
-        for (size_t d = 0; d < defer_n; ++d) g_pmm.free_page(defer_free[d]);
-        defer_n = 0;
-        for (size_t h = 0; h < defer_huge_n; ++h) {
-            for (size_t k = 0; k < kHugePages; ++k) g_pmm.free_page(defer_huge[h] + static_cast<hal::PhysAddr>(k) * page_sz);
-        }
-        defer_huge_n = 0;
-    };
+    UnmappedPages gone{aspace, true, t.threads == 0};
     for (const Vma& v : t.vm.vmas) {
         if (!v.has_mapped()) continue;
         const hal::VirtAddr lo = v.mapped_lo > v.start ? v.mapped_lo : v.start;
         const hal::VirtAddr hi = v.mapped_hi < v.end ? v.mapped_hi : v.end;
-        for (hal::VirtAddr va = lo; va < hi;) {
-            hal::PhysAddr pa = 0;
-            uint32_t hflags = 0;
-            if (g_hal->aspace_map_huge && (va & (kHugePageSize - 1u)) == 0 && hi - va >= kHugePageSize &&
-                g_hal->aspace_query_page(aspace, va, &pa, &hflags) && (hflags & hal::kMapHuge) != 0 && pa != 0) {
-                g_hal->aspace_map_huge(aspace, va, 0, 0);
-                if (defer_huge_n == 16) flush_deferred();
-                defer_huge[defer_huge_n++] = pa;
-                va += kHugePageSize;
-                continue;
-            }
-            if (g_hal->aspace_query_page(aspace, va, &pa, nullptr) && pa != 0) {
-                g_hal->aspace_map_page(aspace, va, 0, 0);
-                if (defer_n == 64) flush_deferred();
-                defer_free[defer_n++] = pa;
-            }
-            va += page_sz;
-        }
+        gone.take(lo, hi);
     }
-    flush_deferred();
+    gone.flush();
     for (const Vma& v : t.vm.vmas) file_pages_released(v);
     t.vm.vmas.clear();
 }

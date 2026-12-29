@@ -1414,6 +1414,23 @@ hal::Word pc_caller(hal::Word fp);
 bool map_filled_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags);
 void tlb_shootdown_broadcast(uint32_t aspace);
 void tlb_shootdown_all();
+
+// Pages taken out of an address space. They are freed after no CPU can reach them any more.
+struct UnmappedPages {
+    // dying: nothing runs in it any more, so a page goes even if its entry cannot
+    // alone: no other CPU can have it loaded, and a CPU that loads it later sees that it has changed
+    explicit UnmappedPages(hal::AspaceId space, bool is_dying = false, bool is_alone = false) : aspace(space), dying(is_dying), alone(is_alone) {}
+    bool take(hal::VirtAddr lo, hal::VirtAddr hi); // false at a huge page that cannot be split
+    void add(hal::PhysAddr page, size_t pages = 1);
+    void flush();
+    void finish() { flush(); if (!shot_down) shoot_down(); } // also for a changed mapping without pages
+    void shoot_down();
+
+    hal::AspaceId aspace;
+    bool dying, alone, shot_down = false;
+    size_t n = 0, taken = 0;
+    hal::PhysAddr pa[64];
+};
 #ifdef KRNL_SELFTEST
 void tlb_selftest();
 void nx_selftest(const hal::BootInfo& boot, const kern::Vec<uint8_t>& held);
