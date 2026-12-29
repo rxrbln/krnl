@@ -532,6 +532,7 @@ struct SquashFs {
         if (!read_disk_bytes(disk_off, scratch_buf.data(), dsize)) return nullptr;
 
         size_t decoded = 0u;
+        data_valid = false;
         if (!decompress_payload(scratch_buf.data(), dsize, uncompressed,
                                 data_buf.data(), sb.block_size, &decoded)) {
             return nullptr;
