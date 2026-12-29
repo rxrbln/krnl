@@ -1195,6 +1195,16 @@ static bool load_dependencies(abi::IoRing& ring, size_t start_idx, bool global, 
 
 // ---- Static TLS layout across all startup modules ----
 
+#if defined(__aarch64__) || defined(__arm__) || defined(__ia64__) || defined(__alpha__) || defined(__hppa__)
+constexpr intptr_t kTlsReserved = 2 * sizeof(uintptr_t), kTpOffset = 0;
+#elif defined(__riscv)
+constexpr intptr_t kTlsReserved = 0, kTpOffset = 0;
+#elif defined(__powerpc__) || defined(__mips__) || defined(__m68k__)
+constexpr intptr_t kTlsReserved = 0, kTpOffset = 0x7000;
+#elif !defined(__i386__) && !defined(__x86_64__) && !defined(__sparc__) && !defined(__i860__)
+#error "thread-local storage layout of this architecture"
+#endif
+
 static void assign_static_tls() {
 #if defined(__i386__) || defined(__x86_64__) || defined(__sparc__) || defined(__i860__)
     // Variant II: TLS blocks sit below TP (negative offsets).
@@ -1208,38 +1218,15 @@ static void assign_static_tls() {
         m.tls_offset = -static_cast<intptr_t>(off);
     }
     g_static_tls_total = align_up(off, kTlsAlign);
-#elif defined(__aarch64__) || defined(__arm__)
-    // Variant I: 2-word (16-byte) TCB at TP, TLS blocks immediately above TP aligned to each module's p_align.
-    uintptr_t off = 2u * sizeof(uintptr_t);
+#else
+    // Variant I: the blocks follow the reserved words at the start, from which tp may be offset.
+    uintptr_t off = kTlsReserved;
     for (size_t i = 0; i < g_mod_count; ++i) {
         Module& m = g_mods[i];
         if (!m.active || m.tls_memsz == 0) continue;
         const uintptr_t a = m.tls_align ? m.tls_align : 1u;
         off = align_up(off, a);
-        m.tls_offset = static_cast<intptr_t>(off);
-        off += m.tls_memsz;
-    }
-    g_static_tls_total = align_up(off, kTlsAlign);
-#elif defined(__riscv) || defined(__ia64__) || defined(__alpha__) || defined(__hppa__)
-    uintptr_t off = 0;
-    for (size_t i = 0; i < g_mod_count; ++i) {
-        Module& m = g_mods[i];
-        if (!m.active || m.tls_memsz == 0) continue;
-        const uintptr_t a = m.tls_align ? m.tls_align : 1u;
-        off = align_up(off, a);
-        m.tls_offset = static_cast<intptr_t>(off);
-        off += m.tls_memsz;
-    }
-    g_static_tls_total = align_up(off, kTlsAlign);
-#elif defined(__powerpc__) || defined(__mips__) || defined(__m68k__)
-    // Variant I with 0x7000 bias: TP = block_base + 0x7000, TLS starts at block_base (offset -0x7000).
-    uintptr_t off = 0;
-    for (size_t i = 0; i < g_mod_count; ++i) {
-        Module& m = g_mods[i];
-        if (!m.active || m.tls_memsz == 0) continue;
-        const uintptr_t a = m.tls_align ? m.tls_align : 1u;
-        off = align_up(off, a);
-        m.tls_offset = static_cast<intptr_t>(off) - 0x7000;
+        m.tls_offset = static_cast<intptr_t>(off) - kTpOffset;
         off += m.tls_memsz;
     }
     g_static_tls_total = align_up(off, kTlsAlign);
@@ -1263,18 +1250,8 @@ static uintptr_t ld_tls_init(uintptr_t at) {
         if (m.tls_filesz > 0) mcpy(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(m.tls_image), m.tls_filesz);
     }
     return tp;
-#elif defined(__aarch64__) || defined(__arm__) || defined(__riscv) || defined(__ia64__) || defined(__alpha__) || defined(__hppa__)
-    const uintptr_t tp = at;
-    mzero(reinterpret_cast<void*>(at), align_up(g_static_tls_total, kTlsAlign) + kTlsAlign);
-    for (size_t i = 0; i < g_mod_count; ++i) {
-        const Module& m = g_mods[i];
-        if (!m.active || m.tls_memsz == 0) continue;
-        const uintptr_t dst = static_cast<uintptr_t>(static_cast<intptr_t>(tp) + m.tls_offset);
-        if (m.tls_filesz > 0) mcpy(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(m.tls_image), m.tls_filesz);
-    }
-    return tp;
-#elif defined(__powerpc__) || defined(__mips__) || defined(__m68k__)
-    const uintptr_t tp = at + 0x7000u;
+#else
+    const uintptr_t tp = at + kTpOffset;
     mzero(reinterpret_cast<void*>(at), align_up(g_static_tls_total, kTlsAlign) + kTlsAlign);
     for (size_t i = 0; i < g_mod_count; ++i) {
         const Module& m = g_mods[i];
@@ -1541,6 +1518,15 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             uintptr_t s = 0;
             if (!resolve(false, &s, nullptr, nullptr)) return false;
             *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            return true;
+        }
+        case 42u: { // R_68K_TLS_TPREL32
+            uintptr_t s = 0;
+            const Module* sm = &m;
+            const ElfSym* sym = nullptr;
+            if (!resolve(false, &s, &sm, &sym)) return false;
+            const intptr_t sv = sym ? static_cast<intptr_t>(sym->st_value) : 0;
+            *where = static_cast<uintptr_t>((sm ? sm->tls_offset : 0) + sv + A);
             return true;
         }
         default: break;
