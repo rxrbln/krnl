@@ -15,8 +15,8 @@ SerialDev* probe_console(const abi::ConsoleDevInfo& c) {
     case abi::kConsole16550Stride8:   return probe_ns16550_mmio(base, c.irq, {.shift = 3, .fifo = false});
     case abi::kConsoleDwApbMmio:      return probe_ns16550_mmio(base, c.irq, {.shift = 2, .wide = true});
     // bit 4 of the FIFO control register is the unit enable of the Ingenic UART
-    case abi::kConsoleIngenicMmio:    return probe_ns16550_mmio(base, c.irq, {.shift = 2, .wide = true, .fcr_keep = 0x10});
-    case abi::kConsoleBcmAuxMmio:     return probe_ns16550_mmio(base, c.irq, {.shift = 2, .wide = true, .ier_keep = 0x04});
+    case abi::kConsoleIngenicMmio:    return probe_ns16550_mmio(base, c.irq, {.shift = 2, .wide = true, .burst = false, .fcr_keep = 0x10});
+    case abi::kConsoleBcmAuxMmio:     return probe_ns16550_mmio(base, c.irq, {.shift = 2, .wide = true, .burst = false, .ier_keep = 0x04});
     case abi::kConsoleCom1Io:         return probe_ns16550_io(c.io_port, c.irq);
     case abi::kConsolePl011Mmio:      return probe_arm_pl011(base, c.irq);
     case abi::kConsoleEsccMmio:       return probe_zilog_z8530(base, c.irq, 0x20, 0x30);

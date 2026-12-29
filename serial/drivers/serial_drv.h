@@ -32,10 +32,11 @@ struct SerialDev {
     bool (*rx)(SerialDev* self, uint8_t* out) = nullptr;
     // Optional: interrupt on received bytes.
     void (*rx_irq_enable)(SerialDev* self) = nullptr;
+    // Optional: interrupt while the transmitter takes bytes.
+    void (*tx_irq)(SerialDev* self, bool on) = nullptr;
     // Optional: line speed, frame format and modem lines; without it the port keeps the setup of the firmware.
-    void (*configure)(SerialDev* self, const LineConfig& line) = nullptr;
-    // Optional: moves this instance to another port of its bus, counted from 0.
-    bool (*select_port)(SerialDev* self, uint32_t index) = nullptr;
+    // False: the port cannot do that, nothing was changed.
+    bool (*configure)(SerialDev* self, const LineConfig& line) = nullptr;
 };
 
 // Register layout of a 16550 compatible port in memory.
@@ -44,6 +45,7 @@ struct Ns16550Layout {
     bool wide = false;     // 32-bit accesses
     bool fifo = true;      // false for a 16450
     bool rx_irq = true;
+    bool burst = true;     // takes 16 bytes when it reports its transmitter empty, if the FIFO is on
     uint8_t fcr_keep = 0;  // further bits the FIFO control register needs
     uint8_t ier_keep = 0;  // and the interrupt enable register
 };

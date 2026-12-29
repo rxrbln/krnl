@@ -8,7 +8,7 @@ namespace serial {
 namespace {
 
 constexpr uint32_t kDr = 0x00u, kFr = 0x18u, kImsc = 0x38u;
-constexpr uint32_t kFrTxFull = 1u << 5, kFrRxEmpty = 1u << 4, kImscRx = (1u << 4) | (1u << 6);
+constexpr uint32_t kFrTxFull = 1u << 5, kFrRxEmpty = 1u << 4, kImscRx = (1u << 4) | (1u << 6), kImscTx = 1u << 5;
 
 struct Pl011 : SerialDev {
     uintptr_t base = 0;
@@ -33,6 +33,7 @@ bool pl_rx(SerialDev* self, uint8_t* out) {
 }
 
 void pl_rx_irq_enable(SerialDev* self) { static_cast<Pl011*>(self)->reg(kImsc) = kImscRx; }
+void pl_tx_irq(SerialDev* self, bool on) { static_cast<Pl011*>(self)->reg(kImsc) = kImscRx | (on ? kImscTx : 0u); }
 
 } // namespace
 
@@ -46,6 +47,7 @@ SerialDev* probe_arm_pl011(uintptr_t base, uint32_t irq) {
     d->tx = pl_tx;
     d->rx = pl_rx;
     d->rx_irq_enable = pl_rx_irq_enable;
+    d->tx_irq = pl_tx_irq;
     return d;
 }
 

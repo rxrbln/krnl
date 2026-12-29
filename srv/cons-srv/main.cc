@@ -155,49 +155,6 @@ private:
     bool raw_ = false;
 };
 
-// The serial ports come from the drivers in serial/drivers; no hardware is known here.
-// While the transmitter is busy, received bytes move to rx_stage so the receive FIFO cannot overrun.
-void hw_putc_raw(serial::SerialDev* dev, char c, ByteQueue* rx_stage = nullptr) {
-    constexpr uint32_t kTxSpinLimit = 100000u;
-    if (!dev) return;
-    for (uint32_t s = 0; s < kTxSpinLimit; ++s) {
-        if (dev->tx(dev, static_cast<uint8_t>(c)) != serial::Tx::kBusy) return;
-        uint8_t ch = 0;
-        if (rx_stage && dev->rx(dev, &ch)) (void)rx_stage->push(static_cast<char>(ch));
-    }
-}
-
-[[maybe_unused]] abi::IoRing* g_cons_ring = nullptr;
-[[maybe_unused]] int32_t g_klog_fd = -1;
-
-void hw_write(serial::SerialDev* dev, const char* s, size_t len, ByteQueue* rx_stage = nullptr) {
-    if (!dev || dev->absent) {
-        if (g_klog_fd >= 0 && g_cons_ring && len > 0) {
-            // /dev/klog accepts only a bufferful at a time, even for a single TTY write.
-            while (len) {
-                const auto sqe = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g_klog_fd),
-                                               reinterpret_cast<uintptr_t>(s), len, 0, 29);
-                const int32_t n = usr::ring_call(*g_cons_ring, sqe);
-                if (n <= 0 || static_cast<size_t>(n) > len) break;
-                s += n;
-                len -= static_cast<size_t>(n);
-            }
-        }
-        return;
-    }
-    for (size_t i = 0; i < len; ++i) {
-        if (s[i] == '\n') hw_putc_raw(dev, '\r', rx_stage);
-        hw_putc_raw(dev, s[i], rx_stage);
-    }
-}
-
-bool hw_getc_nonblock(serial::SerialDev* dev, char* out) {
-    uint8_t c = 0;
-    if (!dev || !dev->rx(dev, &c)) return false;
-    *out = static_cast<char>(c);
-    return true;
-}
-
 // Interactive reads waiting for input, answered in order.
 class ParkedReads {
 public:
@@ -235,6 +192,133 @@ struct Terminal {
 
     bool echoes(const LineQueue& input) const { return echo && (!input.raw() || echo_raw); }
 };
+
+// A serial port with its terminal. The ports come from the drivers in serial/drivers; no hardware is known here.
+struct UartPort {
+    static constexpr uint32_t kRxLimit = 4096; // one client SHM page: the longest line a read can return
+    static constexpr uint32_t kTxLimit = 8192; // the page of a client, with '\r' before each '\n'
+    static constexpr uint32_t kPollMs = 10, kCheckMs = 1000, kProof = 3;
+    struct Answer {
+        uint32_t req_id, status;
+    };
+
+    explicit UartPort(serial::SerialDev* d) : dev(d) {}
+
+    serial::SerialDev* dev;
+    serial::LineConfig line{};
+    Terminal tty{};
+    LineQueue rx{kRxLimit};
+    ByteQueue stage{kRxLimit}; // received while the server waited for a transmitter, before the line discipline ran
+    ByteQueue tx{kTxLimit};    // waits for the transmit interrupt
+    ParkedReads parked;
+    gpu::Vec<Answer> writers;  // answered when tx is empty
+    uint32_t fg_pid = 0, uid = 0; // uid may control it besides root
+    int32_t ep_data = -1, ep_ctl = -1;
+    bool flush_parked = false; // Ctrl-C: answer parked reads empty
+    bool irq = false, queues = false, tx_irq = false;
+    uint32_t check_ms = 0;     // how long a read waits before the port is looked at without an interrupt, 0: for ever
+    uint32_t rx_irqs = 0, tx_late = 0;
+
+    bool absent() const { return !dev || dev->absent; }
+
+    // Ports may share an interrupt.
+    void claim(abi::IoRing& ring) {
+        irq = dev && dev->irq != 0 &&
+              usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, dev->irq, 0, 0, 0, 106)) == abi::kErrOk;
+        queues = irq && dev->tx_irq;
+        check_ms = absent() ? 0 : irq ? kCheckMs : kPollMs;
+        rx_irqs = tx_late = 0;
+        if (irq && dev->rx_irq_enable) dev->rx_irq_enable(dev);
+    }
+
+    int32_t configure(const serial::LineConfig& next) {
+        if (!dev || !dev->configure) return abi::kErrNotImpl;
+        flush();
+        if (!dev->configure(dev, next)) return abi::kErrInval;
+        line = next;
+        return abi::kErrOk;
+    }
+
+    bool sent(char c) { return dev->tx(dev, static_cast<uint8_t>(c)) != serial::Tx::kBusy; }
+
+    // Moves what the transmitter takes; its interrupt stays on for the rest.
+    bool pump() {
+        bool moved = false;
+        for (char c; !tx.empty() && sent(tx.at(0)); moved = true) (void)tx.pop(&c, 1);
+        if (dev && dev->tx_irq && tx_irq == tx.empty()) dev->tx_irq(dev, tx_irq = !tx.empty());
+        return moved;
+    }
+
+    bool receive(char* out) {
+        uint8_t c = 0;
+        if (!dev || !dev->rx(dev, &c)) return false;
+        *out = static_cast<char>(c);
+        return true;
+    }
+
+    // Waits until done() while all ports go on. A transmitter that stands still ends it.
+    template <typename Done> static void wait(Done done);
+    void flush() { wait([&] { return tx.empty(); }); }
+
+    // queue: the byte may wait in tx. Without a transmit interrupt or with tx full the server waits.
+    void put(char c, bool queue = true) {
+        if (dev) wait([&] { return (tx.empty() && sent(c)) || (queue && queues && tx.push(c)); });
+    }
+    void write(const char* s, size_t n, bool queue = true) {
+        for (size_t i = 0; i < n; ++i) {
+            if (s[i] == '\n') put('\r', queue);
+            put(s[i], queue);
+        }
+    }
+
+    // Bytes that a timeout found show that there is no interrupt, received ones beside a few interrupts that there is.
+    void timed_out(bool received, bool sent) {
+        if (received && check_ms) check_ms = kPollMs;
+        if (sent && ++tx_late == kProof) queues = false;
+    }
+    void interrupted() {
+        if (irq && check_ms == kCheckMs && ++rx_irqs == kProof) check_ms = 0;
+    }
+};
+
+usr::Vec<UartPort*> g_uarts; // [0]: the console, also without a port; an entry may be null
+
+template <typename Done> void UartPort::wait(Done done) {
+    constexpr uint32_t kSpinLimit = 100000u;
+    for (uint32_t s = 0; !done() && s < kSpinLimit; ++s) {
+        for (UartPort* u : g_uarts) {
+            if (!u) continue;
+            char c = 0;
+            if (!u->stage.full() && u->receive(&c)) (void)u->stage.push(c);
+            if (u->pump()) s = 0;
+        }
+    }
+}
+
+int32_t g_klog_fd = -1; // for a console without a port
+
+// queue: see UartPort::put(); the kernel's lines do not wait, nothing of them is missing when the machine stops.
+void console_write(abi::IoRing& ring, const char* s, size_t len, bool queue = true) {
+    if (!g_uarts[0]->absent()) {
+        g_uarts[0]->write(s, len, queue);
+        return;
+    }
+    // /dev/klog accepts only a bufferful at a time, even for a single TTY write.
+    while (g_klog_fd >= 0 && len) {
+        const auto sqe = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g_klog_fd),
+                                       reinterpret_cast<uintptr_t>(s), len, 0, 29);
+        const int32_t n = usr::ring_call(ring, sqe);
+        if (n <= 0 || static_cast<size_t>(n) > len) break;
+        s += n;
+        len -= static_cast<size_t>(n);
+    }
+}
+
+uint32_t decimal(const char* s, size_t n) {
+    uint32_t v = 0;
+    for (size_t i = 0; i < n && s[i] >= '0' && s[i] <= '9'; ++i) v = v * 10u + static_cast<uint32_t>(s[i] - '0');
+    return v;
+}
 
 int32_t tty_control(Terminal& tty, LineQueue& input, const abi::IpcMsg& msg, char* page,
                     bool& resized, uint32_t& fg_pid) {
@@ -799,11 +883,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::init_heap(&ring);
     usr::Vec<serial::SerialDev*> ports;
     (void)serial::probe_ports(dev, ports);
-    serial::SerialDev* const console = ports.size() ? ports[0] : nullptr;
-    const int32_t irq_ok = (console && console->irq != 0)
-        ? usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, console->irq, 0, 0, 0, 106))
-        : -1;
-
     static constexpr char kCtlPath[]   = "/dev/consctl";
     static constexpr char kPtsPath[]   = "/dev/pts";
     static constexpr char kTtyPath[]   = "/dev/tty";
@@ -819,73 +898,36 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                               reinterpret_cast<uintptr_t>(kTtyPath),
                                                               sizeof(kTtyPath) - 1, abi::kServeTerminal | abi::kServePoll, 114), 0666));
 
-    // Per-port UART driver instances (/dev/ttyS0..3 and /dev/ttyS0ctl..3ctl).
-    // uarts[0] is backed by the primary console UART (/dev/cons; the VFS resolves /dev/tty per process).
-    constexpr uint32_t kRxLimit = 4096;    // one client SHM page: the longest line a read can return
-    constexpr uint32_t kStageLimit = 4096; // received during transmit, before the line discipline ran
-    constexpr size_t kMaxUarts = 4;
-    struct UartPort {
-        Terminal tty{};
-        serial::SerialDev* dev = nullptr;
-        bool     present = false;
-        bool     dtr = true;
-        bool     rts = true;
-        uint32_t baud = 115200u;
-        uint8_t  data_bits = 8u;
-        uint8_t  stop_bits = 1u;
-        char     parity = 'n';
-        uint32_t fg_pid = 0;
-        uint32_t uid = 0;
-        int32_t  ep_data = -1;
-        int32_t  ep_ctl = -1;
-        LineQueue rx{kRxLimit};
-        ByteQueue stage{kStageLimit};
-        ParkedReads parked;
-        bool     flush_parked = false;   // Ctrl-C: answer parked reads empty
-
-        void set_line() const {
-            if (dev && dev->configure) dev->configure(dev, {baud, data_bits, stop_bits, parity, dtr, rts});
+    // Port n is /dev/ttyS<n> with its control file /dev/ttyS<n>ctl, the first one also /dev/cons.
+    // The VFS resolves /dev/tty per process.
+    auto serve = [&](const char* suffix, size_t n, uint32_t flags) {
+        char path[32];
+        const size_t len = usr::fmt_buf(path, "/dev/ttyS%u%s", static_cast<unsigned>(n), suffix);
+        const abi::Sqe sqe = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(path), len, flags, 120);
+        return usr::ring_call(ring, flags ? sqe : usr::with_mode(sqe, 0666));
+    };
+    for (size_t i = 0; i == 0 || i < ports.size(); ++i) {
+        serial::SerialDev* const d = i < ports.size() ? ports[i] : nullptr;
+        UartPort* const u = d || i == 0 ? usr::make<UartPort>(d) : nullptr;
+        if (!g_uarts.push(u)) usr::exit(ring, 1);
+        if (!u) continue;
+        u->ep_data = serve("", i, abi::kServeTerminal | abi::kServePoll);
+        u->ep_ctl = serve("ctl", i, 0);
+        if (i == 0) {
+            u->tty.echo = true;
+        } else {
+            u->rx.set_raw(true); // Secondary serial ports default to raw mode
+            (void)u->configure(u->line);
         }
-    };
-    UartPort uarts[kMaxUarts]{};
-    uarts[0].dev = console;
-    uarts[0].present = true;
-    uarts[0].tty.echo = true;
-    g_cons_ring = &ring;
-    if (!console || console->absent) g_klog_fd = usr::p9_open(ring, "/dev/klog", abi::kOpenWrite);
-
-    for (size_t i = 1; i < kMaxUarts && i < ports.size(); ++i) {
-        if (!ports[i]) continue;
-        uarts[i].dev = ports[i];
-        uarts[i].present = true;
-        uarts[i].rx.set_raw(true); // Secondary serial ports default to raw mode
-        uarts[i].set_line();
+        u->claim(ring);
     }
-
-    static constexpr const char* kTtySPaths[kMaxUarts] = {
-        "/dev/ttyS0", "/dev/ttyS1", "/dev/ttyS2", "/dev/ttyS3"
-    };
-    static constexpr const char* kTtySCtlPaths[kMaxUarts] = {
-        "/dev/ttyS0ctl", "/dev/ttyS1ctl", "/dev/ttyS2ctl", "/dev/ttyS3ctl"
-    };
-    for (size_t i = 0; i < kMaxUarts; ++i) {
-        if (!uarts[i].present) continue;
-        uarts[i].ep_data = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                              reinterpret_cast<uintptr_t>(kTtySPaths[i]),
-                                                              10, abi::kServeTerminal | abi::kServePoll, static_cast<uint32_t>(120 + i * 2)));
-        uarts[i].ep_ctl = usr::ring_call(ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0,
-                                                             reinterpret_cast<uintptr_t>(kTtySCtlPaths[i]),
-                                                             13, 0, static_cast<uint32_t>(121 + i * 2)), 0666));
-    }
-
-    if (irq_ok == 0) {
-        if (console->rx_irq_enable) console->rx_irq_enable(console);
-        static constexpr char kReady[] = "[cons-srv] driving UART directly from U-mode (zero-copy SHM + IRQ delegated, /dev/ttyS0..)\n";
-        hw_write(uarts[0].dev, kReady, sizeof(kReady) - 1);
-    } else {
-        static constexpr char kReady[] = "[cons-srv] driving UART directly from U-mode (zero-copy SHM ready, /dev/ttyS0..)\n";
-        hw_write(uarts[0].dev, kReady, sizeof(kReady) - 1);
-    }
+    if (!g_uarts[0]) usr::exit(ring, 1);
+    UartPort& console = *g_uarts[0];
+    if (console.absent()) g_klog_fd = usr::p9_open(ring, "/dev/klog", abi::kOpenWrite);
+    static constexpr char kReady[] = "[cons-srv] driving UART directly from U-mode (zero-copy SHM + IRQ delegated, /dev/ttyS0..)\n";
+    static constexpr char kReadyPolled[] = "[cons-srv] driving UART directly from U-mode (zero-copy SHM ready, /dev/ttyS0..)\n";
+    if (console.irq) console_write(ring, kReady, sizeof(kReady) - 1, false);
+    else console_write(ring, kReadyPolled, sizeof(kReadyPolled) - 1, false);
 
     // init uses /dev/cons as the signal that the UART banner is complete.
     const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
@@ -913,16 +955,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             text += written;
         }
     };
-    auto drain_klog = [&]() {
-        if (kcons_fd < 0) return;
+    auto drain_klog = [&] { // whether there was something
+        bool any = false;
         char kbuf[512];
-        for (;;) {
+        while (kcons_fd >= 0) {
             const int32_t n = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(kcons_fd),
                                                                  reinterpret_cast<uintptr_t>(kbuf), sizeof(kbuf), 0, 117));
             if (n <= 0) break;
-            hw_write(uarts[0].dev, kbuf, static_cast<uint32_t>(n), &uarts[0].stage);
+            any = true;
+            console_write(ring, kbuf, static_cast<uint32_t>(n), false);
             if (static_cast<size_t>(n) < sizeof(kbuf)) break;
         }
+        return any;
     };
 
     auto send_sigint = [&](UartPort& u) {
@@ -953,8 +997,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
 
     auto tty_write = [&](UartPort& u, const char* text, size_t n) {
-        hw_write(u.dev, text, n, &u.stage);
-        if (&u == &uarts[0]) write_screen(text, n);
+        if (&u != &console) {
+            u.write(text, n);
+            return;
+        }
+        console_write(ring, text, n);
+        write_screen(text, n);
     };
     auto rx_input = [&](UartPort& u, char ch) {
         const bool echo = u.tty.echoes(u.rx);
@@ -962,7 +1010,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (echo || u.rx.raw()) tty_write(u, "^C\n", 3);
             send_sigint(u);
         } else if (u.rx.raw()) {
-            if (echo) hw_putc_raw(u.dev, ch, &u.stage);
+            if (echo) u.put(ch);
             push_rx_char(u, ch);
         } else if (ch == kCtrlD) {
             push_rx_char(u, ch);
@@ -999,20 +1047,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const auto& key = keys[i];
             if (key.type != static_cast<uint16_t>(abi::InputEvType::kKey) || key.value != 1) continue;
             if (const char* sequence = usr::terminal_key_sequence(key))
-                uarts[0].rx.push_key_sequence(sequence, usr::cstr_len(sequence));
+                console.rx.push_key_sequence(sequence, usr::cstr_len(sequence));
             else if (key.ascii)
-                rx_input(uarts[0], usr::terminal_ascii(key));
+                rx_input(console, usr::terminal_ascii(key));
         }
     };
 
     // Bytes staged during transmit were received before those still in the FIFO.
     auto drain_uart_rx = [&](UartPort& u) {
         uint32_t n = 0;
-        if (!u.present) return n;
         char ch = 0;
-        for (; n < kRxLimit; ++n) {
+        for (; n < UartPort::kRxLimit; ++n) {
             if (!u.stage.empty()) (void)u.stage.pop(&ch, 1);
-            else if (!hw_getc_nonblock(u.dev, &ch)) break;
+            else if (!u.receive(&ch)) break;
             rx_input(u, ch);
         }
         return n;
@@ -1035,64 +1082,70 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             });
     };
 
-    // How long a parked read waits before the UART is looked at without an interrupt. Input found that way shows that
-    // there is none, input beside a few interrupts that there is.
-    constexpr uint32_t kRxPollMs = 10, kRxCheckMs = 1000, kRxProof = 3;
-    uint32_t rx_irqs = 0;
-    uint32_t rx_wait_ms = (!console || console->absent) ? 0 : irq_ok == 0 ? kRxCheckMs : kRxPollMs;
-
     auto uart_of = [&](uint32_t endpoint) -> UartPort& {
-        for (size_t i = 1; i < kMaxUarts; ++i)
-            if (uarts[i].present && static_cast<int32_t>(endpoint) == uarts[i].ep_data) return uarts[i];
-        return uarts[0];
+        for (UartPort* u : g_uarts)
+            if (u && static_cast<int32_t>(endpoint) == u->ep_data) return *u;
+        return console;
     };
     usr::ReadyFiles polled;
     auto events_of = [&](uint32_t endpoint, uint32_t fid) -> uint32_t {
         if (static_cast<int32_t>(endpoint) == ep_pts) return ptys.events(fid);
-        return abi::kPollOut | (uart_of(endpoint).rx.ready() ? uint32_t{abi::kPollIn} : 0u);
+        const UartPort& u = uart_of(endpoint);
+        return (u.tx.empty() ? uint32_t{abi::kPollOut} : 0u) | (u.rx.ready() ? uint32_t{abi::kPollIn} : 0u);
     };
     auto input_polled = [&](const UartPort& u) {
         return (u.ep_data >= 0 && polled.waiting_for(static_cast<uint32_t>(u.ep_data), abi::kPollIn)) ||
-               (&u == &uarts[0] && (polled.waiting_for(static_cast<uint32_t>(ep), abi::kPollIn) ||
+               (&u == &console && (polled.waiting_for(static_cast<uint32_t>(ep), abi::kPollIn) ||
                                     polled.waiting_for(static_cast<uint32_t>(ep_tty), abi::kPollIn)));
     };
 
     abi::IpcMsg msg;
     int32_t r = 1;
+    bool logged = drain_klog(); // later the wait below reports new lines, too
     for (;;) {
-        drain_klog();
         // Leave HID events for the graphical terminal when nobody is reading the console.
-        const bool kbd_wanted = keys && (!uarts[0].parked.empty() || input_polled(uarts[0]) || uarts[0].fg_pid != 0);
+        const bool kbd_wanted = keys && (!console.parked.empty() || input_polled(console) || console.fg_pid != 0);
         if (kbd_wanted) drain_keyboard();
-        // Poll UART RX on all present ports even while no task is reading so Ctrl-C
-        // terminates the running foreground process immediately and secondary ports don't overrun.
-        bool parked = false;
-        for (size_t i = 0; i < kMaxUarts; ++i) {
-            if (!uarts[i].present) continue;
-            if (drain_uart_rx(uarts[i]) && i == 0 && rx_wait_ms == kRxCheckMs && r <= 0) {
-                if (r != 0) rx_wait_ms = kRxPollMs;
-                else if (++rx_irqs == kRxProof) rx_wait_ms = 0;
+        // All ports, also those no task reads: Ctrl-C ends the running foreground process, and no receive FIFO overruns.
+        uint32_t wait_ms = kbd_wanted ? UartPort::kPollMs : 0, moved = 0, irqs = 0;
+        UartPort* received = nullptr;
+        for (UartPort* u : g_uarts) {
+            if (!u) continue;
+            const bool in = drain_uart_rx(*u) != 0, out = u->pump();
+            moved += in || out;
+            irqs += u->irq;
+            if (in) received = u;
+            if (r < 0) u->timed_out(in, out);
+            else if (out) u->tx_late = 0;
+            reply_parked(*u);
+            for (; u->tx.empty() && !u->writers.empty(); u->writers.pop()) {
+                const UartPort::Answer& a = u->writers.back();
+                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, a.req_id, 0, 0, a.status, 104));
             }
-            reply_parked(uarts[i]);
-            parked = parked || !uarts[i].parked.empty() || input_polled(uarts[i]);
+            uint32_t ms = !u->parked.empty() || input_polled(*u) ? u->check_ms : 0;
+            if (!u->tx.empty()) ms = UartPort::kPollMs;
+            if (ms && (!wait_ms || ms < wait_ms)) wait_ms = ms;
         }
+        if (r == 0 && !logged && moved == 1 && received) received->interrupted();
         polled.update(ring, events_of);
-        // The console IRQ ends the wait so the 16-byte receive FIFO is drained in time.
+        // An interrupt ends the wait, so that the receive FIFOs are drained in time. Ports that share a line which reports
+        // edges raise it again only after all of them were idle at once: go round until none has anything.
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
                                       reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 102);
-        if (irq_ok == 0) {
-            recv.op_flags = abi::kIpcRecvWakeIrq;
-            recv.aux[0] = uarts[0].dev->irq;
-        }
+        const bool again = moved != 0 && irqs != 0;
+        if (again) recv.op_flags = abi::kIpcRecvNoWait;
+        else if (irqs) recv.op_flags = abi::kIpcRecvWakeIrq;
+        recv.aux[0] = abi::kIrqAny;
         if (kcons_fd >= 0) recv.op_flags |= abi::kIpcRecvWakeKlog;
-        if (kbd_wanted || (parked && rx_wait_ms)) {
+        if (wait_ms) {
             recv.op_flags |= abi::kIpcRecvTimeout;
-            recv.aux[1] = kbd_wanted ? kRxPollMs : rx_wait_ms;
+            recv.aux[1] = wait_ms;
         }
-        r = usr::ipc_recv(ring, recv);
+        const int32_t got = usr::ipc_recv(ring, recv);
+        r = again && got == abi::kErrAgain ? 1 : got; // without a wait there was no timeout
         // Kernel lines logged before this request was sent print before its text.
-        drain_klog();
-        if (r > 0) {
+        logged = drain_klog();
+        if (got > 0) {
             if (msg.op == static_cast<uint32_t>(abi::OpCode::kPoll)) {
                 polled.add(ring, msg, events_of(usr::msg_endpoint(msg), msg.fid));
                 continue;
@@ -1114,99 +1167,80 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 ptys.serve(msg, client_page, [&] { polled.update(ring, events_of); });
                 continue;
             } else {
-                // Match /dev/consctl or /dev/ttyS<0..3>ctl
-                int32_t ctl_u = -1;
-                if (static_cast<int32_t>(usr::msg_endpoint(msg)) == ep_ctl) ctl_u = 0;
-                else {
-                    for (size_t i = 0; i < kMaxUarts; ++i) {
-                        if (uarts[i].present && static_cast<int32_t>(usr::msg_endpoint(msg)) == uarts[i].ep_ctl) {
-                            ctl_u = static_cast<int32_t>(i);
-                            break;
-                        }
-                    }
-                }
-                if (ctl_u >= 0) {
-                    UartPort& u = uarts[ctl_u];
+                const int32_t to = static_cast<int32_t>(usr::msg_endpoint(msg));
+                UartPort* ctl = to == ep_ctl ? &console : nullptr; // /dev/consctl or a /dev/ttyS<n>ctl
+                for (UartPort* p : g_uarts)
+                    if (p && to == p->ep_ctl) ctl = p;
+                if (ctl) {
+                    UartPort& u = *ctl;
                     if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
                         const char* src = client_page ? client_page + msg.shm_offset : msg.data;
                         size_t n = msg.len;
                         if (!client_page && n > sizeof(msg.data)) {
                             n = sizeof(msg.data);
                         }
-                        const bool owner = abi::client_root(msg) || msg.client_uid == u.uid;
-                        if (usr::starts_with(src, n, "fg ")) {
-                            uint32_t pid = 0;
-                            for (size_t i = 3; i < n && src[i] >= '0' && src[i] <= '9'; ++i) {
-                                pid = pid * 10u + static_cast<uint32_t>(src[i] - '0');
-                            }
-                            if (!owner) {
-                                reply_status = static_cast<uint32_t>(abi::kErrPerm);
-                            } else {
-                                u.fg_pid = pid;
-                                reply_status = static_cast<uint32_t>(n);
-                            }
+                        reply_status = static_cast<uint32_t>(n);
+                        serial::LineConfig line = u.line;
+                        bool set = false;
+                        if (!abi::client_root(msg) && msg.client_uid != u.uid) {
+                            reply_status = static_cast<uint32_t>(abi::kErrPerm);
+                        } else if (usr::starts_with(src, n, "fg ")) {
+                            u.fg_pid = decimal(src + 3, n - 3);
                         } else if (usr::starts_with(src, n, "rawon")) {
-                            if (!owner) {
-                                reply_status = static_cast<uint32_t>(abi::kErrPerm);
-                            } else {
-                                u.rx.set_raw(true);
-                                u.tty.echo_raw = false;
-                                u.tty.signals = true;
-                                u.tty.min_byte = true;
-                                reply_status = static_cast<uint32_t>(n);
-                            }
+                            u.rx.set_raw(true);
+                            u.tty.echo_raw = false;
+                            u.tty.signals = true;
+                            u.tty.min_byte = true;
                         } else if (usr::starts_with(src, n, "rawoff")) {
-                            if (!owner) {
-                                reply_status = static_cast<uint32_t>(abi::kErrPerm);
-                            } else {
-                                u.rx.set_raw(false);
-                                u.tty.signals = true;
-                                reply_status = static_cast<uint32_t>(n);
-                            }
+                            u.rx.set_raw(false);
+                            u.tty.signals = true;
                         } else if (!abi::client_root(msg)) {
                             reply_status = static_cast<uint32_t>(abi::kErrPerm);
                         } else if (usr::starts_with(src, n, "inject ")) {
                             for (size_t i = 7; i < n; ++i) push_rx_char(u, src[i]);
-                            reply_status = static_cast<uint32_t>(n);
                         } else if (usr::starts_with(src, n, "ctrlc")) {
                             send_sigint(u);
-                            reply_status = static_cast<uint32_t>(n);
                         } else if (usr::starts_with(src, n, "baud ")) {
-                            uint32_t b = 0;
-                            for (size_t i = 5; i < n && src[i] >= '0' && src[i] <= '9'; ++i) {
-                                b = b * 10u + static_cast<uint32_t>(src[i] - '0');
-                            }
-                            if (b >= 300u && b <= 115200u) {
-                                u.baud = b;
-                                u.set_line();
-                            }
-                            reply_status = static_cast<uint32_t>(n);
+                            line.baud = decimal(src + 5, n - 5);
+                            set = true;
                         } else if (usr::starts_with(src, n, "fmt ") && n >= 7) {
                             // e.g. "fmt 8n1", "fmt 7e1", "fmt 8o2"
-                            const char db = src[4], pa = src[5], sb = src[6];
-                            if (db >= '5' && db <= '8' &&
-                                (pa == 'n' || pa == 'e' || pa == 'o' || pa == 'N' || pa == 'E' || pa == 'O') &&
-                                (sb == '1' || sb == '2')) {
-                                u.data_bits = static_cast<uint8_t>(db - '0');
-                                u.parity = (pa >= 'A' && pa <= 'Z') ? static_cast<char>(pa - 'A' + 'a') : pa;
-                                u.stop_bits = static_cast<uint8_t>(sb - '0');
-                                u.set_line();
-                            }
-                            reply_status = static_cast<uint32_t>(n);
+                            const char db = src[4], pa = static_cast<char>(src[5] | 0x20), sb = src[6];
+                            set = db >= '5' && db <= '8' && (pa == 'n' || pa == 'e' || pa == 'o') && (sb == '1' || sb == '2');
+                            if (!set) reply_status = static_cast<uint32_t>(abi::kErrInval);
+                            line.data_bits = static_cast<uint8_t>(db - '0');
+                            line.parity = pa;
+                            line.stop_bits = static_cast<uint8_t>(sb - '0');
                         } else if (usr::starts_with(src, n, "dtr ") && n >= 5) {
-                            u.dtr = (src[4] != '0');
-                            u.set_line();
-                            reply_status = static_cast<uint32_t>(n);
+                            line.dtr = src[4] != '0';
+                            set = true;
                         } else if (usr::starts_with(src, n, "rts ") && n >= 5) {
-                            u.rts = (src[4] != '0');
-                            u.set_line();
-                            reply_status = static_cast<uint32_t>(n);
-                        } else if (ctl_u == 0 && usr::starts_with(src, n, "com ") && n >= 5 &&
-                                   src[4] >= '1' && src[4] <= '4') {
-                            const uint32_t cidx = static_cast<uint32_t>(src[4] - '1');
-                            if (u.dev && u.dev->select_port && u.dev->select_port(u.dev, cidx)) u.set_line();
-                            reply_status = static_cast<uint32_t>(n);
+                            line.rts = src[4] != '0';
+                            set = true;
+                        } else if (&u == &console && usr::starts_with(src, n, "com ")) {
+                            // The console and the terminal that had port <n> change places.
+                            const uint32_t port = decimal(src + 4, n - 4) - 1u;
+                            UartPort* other = nullptr;
+                            for (UartPort* p : g_uarts)
+                                if (p && p->dev && port < ports.size() && p->dev == ports[port]) other = p;
+                            if (other && other != &u) {
+                                u.flush();
+                                other->flush();
+                                serial::SerialDev* const d = u.dev;
+                                u.dev = other->dev;
+                                other->dev = d;
+                                UartPort* const both[] = {&u, other};
+                                for (UartPort* p : both) {
+                                    (void)p->configure(p->line);
+                                    p->claim(ring);
+                                }
+                            }
+                            if (!other) reply_status = static_cast<uint32_t>(abi::kErrNoEnt);
+                        } else {
+                            reply_status = static_cast<uint32_t>(abi::kErrInval);
                         }
+                        if (const int32_t rc = set ? u.configure(line) : abi::kErrOk; rc != abi::kErrOk)
+                            reply_status = static_cast<uint32_t>(rc);
                     } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
                         char* base = client_page;
                         if (!abi::client_root(msg) && msg.client_uid != u.uid) {
@@ -1216,9 +1250,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         } else {
                             char st[96];
                             size_t pos = usr::fmt_buf(st, "mode=%s fg=%u baud=%u fmt=%u%c%u",
-                                                      u.rx.raw() ? "raw" : "cooked", u.fg_pid, u.baud,
-                                                      static_cast<unsigned>(u.data_bits), u.parity,
-                                                      static_cast<unsigned>(u.stop_bits));
+                                                      u.rx.raw() ? "raw" : "cooked", u.fg_pid, u.line.baud,
+                                                      static_cast<unsigned>(u.line.data_bits), u.line.parity,
+                                                      static_cast<unsigned>(u.line.stop_bits));
                             if (u.dev && u.dev->io_port) {
                                 pos = usr::fmt_append(st, pos, " port=0x%03x", static_cast<unsigned>(static_cast<uint16_t>(u.dev->io_port)));
                             }
@@ -1238,7 +1272,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
             }
             UartPort& u = uart_of(usr::msg_endpoint(msg));
-            const bool console = &u == &uarts[0];
             bool resized = false;
             if (msg.op == static_cast<uint32_t>(abi::OpCode::kIsatty)) {
                 reply_status = 1u;
@@ -1262,12 +1295,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (msg.shm_id == 0 || !client_page || msg.shm_offset > 4096u || msg.len > 4096u - msg.shm_offset) {
                     reply_status = static_cast<uint32_t>(abi::kErrInval);
                 } else {
-                    if (&u == &uarts[0]) drain_keyboard();
+                    if (&u == &console) drain_keyboard();
                     drain_uart_rx(u);
                     // Interactive reads wait for input in order, without holding up other clients.
                     const bool waits = !u.rx.ready() || !u.parked.empty();
                     const bool immediate = u.rx.raw() && !u.tty.min_byte;
-                    if (console && msg.file_offset == 1 && waits && !immediate && !nonblock &&
+                    if (msg.file_offset == 1 && waits && !immediate && !nonblock &&
                         u.parked.add(msg)) {
                         continue;
                     }
@@ -1281,19 +1314,24 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (!client_page && n > sizeof(msg.data)) {
                     n = sizeof(msg.data);
                 }
-                if (u.rx.raw() && !console) {
-                    for (size_t i = 0; i < n; ++i) hw_putc_raw(u.dev, src[i], &u.stage);
+                if (nonblock && !u.tx.empty()) {
+                    reply_status = static_cast<uint32_t>(abi::kErrWouldBlock);
                 } else {
-                    tty_write(u, src, n);
+                    if (u.rx.raw() && &u != &console) {
+                        for (size_t i = 0; i < n; ++i) u.put(src[i]);
+                    } else {
+                        tty_write(u, src, n);
+                    }
+                    reply_status = static_cast<uint32_t>(n);
+                    if (!nonblock && !u.tx.empty() && u.writers.push({msg.req_id, reply_status})) continue;
                 }
-                reply_status = static_cast<uint32_t>(n);
             }
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
                                                0, 0, reply_status, 104));
             if (resized && u.fg_pid != 0) {
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, u.fg_pid, 0, 0, abi::kSigWinch, 110));
             }
-        } else if (r < 0 && r != abi::kErrAgain) {
+        } else if (got < 0 && got != abi::kErrAgain) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 115));
         }
     }

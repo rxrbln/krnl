@@ -14,6 +14,8 @@ constexpr uint32_t kPcIrqs[kNs16550PcPorts] = {4u, 3u, 4u, 3u};
 struct Ns16550 : SerialDev {
     uintptr_t base = 0; // 0: port I/O at io_port
     Ns16550Layout layout{};
+    uint32_t burst = 1, room = 0; // bytes it takes at once, and still takes now
+    bool tx_wanted = false;
 
     uint32_t rd(uint32_t reg) const {
         if (base) {
@@ -41,13 +43,18 @@ struct Ns16550 : SerialDev {
     }
     // All bits set: no device drives the bus.
     bool gone(uint32_t v) const { return v == (base && layout.wide ? 0xFFFFFFFFu : 0xFFu); }
+    void set_ier() const { wr(hw::kUartIer, hw::kUartIerRx | (tx_wanted ? hw::kUartIerThre : 0u) | layout.ier_keep); }
 };
 
 Tx ns_tx(SerialDev* self, uint8_t c) {
     auto* d = static_cast<Ns16550*>(self);
-    const uint32_t lsr = d->rd(hw::kUartLsr);
-    if (d->gone(lsr)) return Tx::kGone;
-    if (!(lsr & hw::kUartLsrThre)) return Tx::kBusy;
+    if (d->room == 0) {
+        const uint32_t lsr = d->rd(hw::kUartLsr);
+        if (d->gone(lsr)) return Tx::kGone;
+        if (!(lsr & hw::kUartLsrThre)) return Tx::kBusy;
+        d->room = d->burst;
+    }
+    --d->room;
     d->wr(hw::kUartThr, c);
     return Tx::kSent;
 }
@@ -63,16 +70,27 @@ bool ns_rx(SerialDev* self, uint8_t* out) {
 // FIFO trigger at 8 of 16 bytes leaves 8 byte times (0.7 ms at 115200) to service the interrupt.
 void ns_rx_irq_enable(SerialDev* self) {
     auto* d = static_cast<Ns16550*>(self);
-    if (d->layout.fifo) d->wr(hw::kUartFcr, hw::kUartFcrEnable | hw::kUartFcrTrigger8 | d->layout.fcr_keep);
-    d->wr(hw::kUartIer, hw::kUartIerRx | d->layout.ier_keep);
+    if (d->layout.fifo) {
+        d->wr(hw::kUartFcr, hw::kUartFcrEnable | hw::kUartFcrTrigger8 | d->layout.fcr_keep);
+        if (d->layout.burst && (d->rd(hw::kUartIir) & hw::kUartIirFifo) == hw::kUartIirFifo) d->burst = 16;
+    }
+    d->set_ier();
 }
 
-// The divisor counts from the PC's 1.8432 MHz clock.
-void ns_configure(SerialDev* self, const LineConfig& line) {
+void ns_tx_irq(SerialDev* self, bool on) {
     auto* d = static_cast<Ns16550*>(self);
-    uint32_t div = hw::kUartBaseBaud / (line.baud ? line.baud : hw::kUartBaseBaud);
-    if (div == 0) div = 1;
-    if (div > 65535u) div = 65535u;
+    d->tx_wanted = on;
+    d->set_ier();
+}
+
+// The divisor counts from the PC's 1.8432 MHz clock. A speed off by more than 3 % is no speed of this port.
+bool ns_configure(SerialDev* self, const LineConfig& line) {
+    auto* d = static_cast<Ns16550*>(self);
+    const uint32_t div = line.baud ? (hw::kUartBaseBaud + line.baud / 2u) / line.baud : 0u;
+    if (div == 0 || div > 65535u) return false;
+    const uint32_t baud = hw::kUartBaseBaud / div, off = baud > line.baud ? baud - line.baud : line.baud - baud;
+    if (off > line.baud / 32u) return false;
+    for (uint32_t i = 0; i < 100000u && !(d->rd(hw::kUartLsr) & hw::kUartLsrTemt); ++i) {} // what is sent keeps its speed
     uint8_t lcr = static_cast<uint8_t>(line.data_bits >= 5 && line.data_bits <= 8 ? line.data_bits - 5u : 3u);
     if (line.stop_bits == 2u) lcr |= hw::kUartLcrStop2;
     if (line.parity == 'o' || line.parity == 'O') lcr |= hw::kUartLcrParity;
@@ -84,13 +102,8 @@ void ns_configure(SerialDev* self, const LineConfig& line) {
     d->wr(hw::kUartLcr, lcr);
     d->wr(hw::kUartFcr, hw::kUartFcrEnable | hw::kUartFcrClearRx | hw::kUartFcrClearTx | hw::kUartFcrTrigger8);
     d->wr(hw::kUartMcr, hw::kUartMcrOut2 | (line.dtr ? hw::kUartMcrDtr : 0u) | (line.rts ? hw::kUartMcrRts : 0u));
-    d->wr(hw::kUartIer, hw::kUartIerRx);
-}
-
-bool ns_select_port(SerialDev* self, uint32_t index) {
-    if (index >= kNs16550PcPorts) return false;
-    self->io_port = kPcPorts[index];
-    self->irq = kPcIrqs[index];
+    d->room = 0;
+    d->set_ier();
     return true;
 }
 
@@ -104,11 +117,11 @@ Ns16550* create(uintptr_t base, uint32_t port, uint32_t irq, const Ns16550Layout
     d->layout = layout;
     d->tx = ns_tx;
     d->rx = ns_rx;
-    if (layout.rx_irq) d->rx_irq_enable = ns_rx_irq_enable;
-    if (!base) {
-        d->configure = ns_configure;
-        d->select_port = ns_select_port;
+    if (layout.rx_irq) {
+        d->rx_irq_enable = ns_rx_irq_enable;
+        d->tx_irq = ns_tx_irq;
     }
+    if (!base) d->configure = ns_configure;
     return d;
 }
 

@@ -304,8 +304,13 @@ one that does not answer, console text goes to the kernel log.
 | `zilog-z8530` | Z8530 SCC and Z85C30 ESCC channels (Power Mac, Sun4m, NeXT, X68030) |
 | `apple-s5l` | Apple Silicon UART |
 
-Only the PC ports take a speed and format so far: the other drivers have no clock rate to compute
-a divisor from and keep what the firmware or the HAL set. `cons-srv` serves at most four ports.
+Every port has its own interrupt or shares one with others. Output waits in a queue for the transmit
+interrupt while the server goes on, and its writer gets the answer once all of it is with the port; drivers
+without that interrupt (`zilog-z8530`, `apple-s5l`) make the server wait, which takes the input of all ports
+meanwhile. `/dev/ttyS<n>ctl` sets a port (`baud 9600`, `fmt 8n1`, `dtr 0`, `rts 1`) and answers with an error
+what it cannot do: only the PC ports take a speed and format so far, the other drivers have no clock rate to
+compute a divisor from and keep what the firmware or the HAL set. `com <n>` in `/dev/consctl` moves the
+console to the n-th port. `scripts/test-serial.py` runs the four ports of a PC at once.
 
 ## 3. Planned Next Step: Scoped Per-Device Hardware Capabilities
 
