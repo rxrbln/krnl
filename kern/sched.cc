@@ -354,6 +354,11 @@ bool waits_for_cpu(const Task& t) {
     return !__atomic_load_n(&t.stopped, __ATOMIC_RELAXED) && __atomic_load_n(&t.held_by, __ATOMIC_RELAXED) == 0 && __atomic_load_n(&t.running_on_cpu, __ATOMIC_ACQUIRE) == -1;
 }
 
+// One for which a CPU is idle that may run it. A busy CPU was told when the task woke, another time would cut a slice short.
+bool waits_beside_idle(const Task& t) {
+    return waits_for_cpu(t) && (t.rt_prio != 0 || pick_idle_cpu(t) != kern::CpuSet::kNone);
+}
+
 // Lock-free hint for an idle CPU: something to run here, a deadline, or another CPU asked for a look. May be
 // stale, so the caller decides again under the kern lock.
 bool idle_cpu_has_work(hal::CpuId cpu) {
@@ -1108,7 +1113,7 @@ void schedule_next() {
         if (old_idx < g_task_count && g_tasks[old_idx].runnable()) kick_idle_cpu_for(old_idx);
         shutdown_if_finished();
         // Whoever made other tasks ready may have left them to CPUs that sleep now.
-        for (uint32_t i : tasks_in(TaskState::kRunnable)) if (waits_for_cpu(g_tasks[i])) kick_idle_cpu_for(i);
+        for (uint32_t i : tasks_in(TaskState::kRunnable)) if (waits_beside_idle(g_tasks[i])) kick_idle_cpu_for(i);
         if (g_place_due) place_ready_tasks(); // before this CPU counts as idle: nothing of it can run here
         __atomic_store_n(&g_per_cpu[cpu].need_resched, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_per_cpu[cpu].idle, 1u, __ATOMIC_RELEASE);
@@ -3040,7 +3045,7 @@ void on_timer_tick() {
                    !load_sample_due() && !kcons_due && !release &&
                    __atomic_load_n(&g_s3_quiesce, __ATOMIC_ACQUIRE) == 0u;
     if (g_idle_cpus.next(0) != kern::CpuSet::kNone) {
-        for (uint32_t i : tasks_in(TaskState::kRunnable)) if (waits_for_cpu(g_tasks[i])) fast_ok = false;
+        for (uint32_t i : tasks_in(TaskState::kRunnable)) if (waits_beside_idle(g_tasks[i])) fast_ok = false;
     }
     if (!tick) {
         fast_ok = fast_ok && !idle;
@@ -3107,7 +3112,7 @@ void on_timer_tick() {
     KernLockGuard guard;
     kcons_kick_locked();
     clock_work(!idle);
-    for (uint32_t i : tasks_in(TaskState::kRunnable)) if (waits_for_cpu(g_tasks[i])) kick_idle_cpu_for(i);
+    for (uint32_t i : tasks_in(TaskState::kRunnable)) if (waits_beside_idle(g_tasks[i])) kick_idle_cpu_for(i);
     if (idle) return; // the idle loop looks at the run queue
     const size_t locked_cur = g_per_cpu[cpu].current_idx;
     if (locked_cur < g_task_count) deliver_pending_signal(g_tasks[locked_cur]);
