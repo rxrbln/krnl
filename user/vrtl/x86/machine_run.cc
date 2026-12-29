@@ -20,7 +20,7 @@ void Machine::stop(Stop why) {
 }
 
 Machine::Stop Machine::run() {
-    _tsc_khz = measure_tsc_khz();
+    calibrate_tsc();
     _clock.start(_tsc_khz);
     _pics.set_level(_pci.level_irqs());
     _apic ? run_cpus() : run_alone();

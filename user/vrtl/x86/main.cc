@@ -84,6 +84,7 @@ int usage(FILE* to) {
           "  -D, --drive LETTER=DIR[,ro]     map an extra DOS drive letter\n"
           "      --cdrom ISO_CUE_OR_DIR      mount a CD-ROM ISO/CUE image or directory with MSCDEX\n"
           "      --cycles N                  throttle DOS CPU to N instructions/ms (0: full speed)\n"
+          "      --tsc-max-mhz auto|N        limit Win32 timestamp rate (VT-x/SVM, 0: native)\n"
           "      --mhz N                     throttle DOS CPU to roughly N MHz (0: full speed)\n",
           to);
     return to == stdout ? 0 : 2;
@@ -110,6 +111,7 @@ constexpr option kOptions[] = {
     {"drive", required_argument, nullptr, 'D'},
     {"cdrom", required_argument, nullptr, 0},
     {"cycles", required_argument, nullptr, 0},
+    {"tsc-max-mhz", required_argument, nullptr, 0},
     {"mhz", required_argument, nullptr, 0},
     {"sysroot", required_argument, nullptr, 'L'},
     {nullptr, 0, nullptr, 0},
@@ -282,7 +284,7 @@ extern "C" int main(int argc, char** argv) {
     GuestSpec spec;
     bool gameport = true;
     bool window = true, window_text = false, term = false, jit = true, software = false, custom_mib = false, boot_mbr = false;
-    unsigned long mib = 128, cpus = 1, ems = 8, cycles = 0, mhz = 0;
+    unsigned long mib = 128, cpus = 1, ems = 8, cycles = 0, mhz = 0, tsc_max_mhz = 0;
     int dpmi_mode = 0;
     std::vector<const char*> drives, cdroms, floppies;
     constexpr unsigned long kMinMib = 2;
@@ -311,6 +313,13 @@ extern "C" int main(int argc, char** argv) {
         else if (parse_switch(name, "jit", jit) || spec.parse(name, value)) continue;
         else if (is("no-gameport")) gameport = false;
         else if (is("screen") && (!strcmp(value, "auto") || !strcmp(value, "window") || !strcmp(value, "term") || !strcmp(value, "none"))) window = value[0] != 'n', window_text = value[0] == 'w', term = value[0] == 't';
+        else if (is("tsc-max-mhz")) {
+            // Legacy games such as Grand Prix Legends round the counter
+            // frequency in MHz, then form 3 * MHz * 1,000,000 in a DWORD.
+            if (!strcmp(value, "auto")) tsc_max_mhz = UINT32_MAX / 3'000'000u;
+            else if (!parse_number(name, value, 0, UINT32_MAX / 1'000'000u, tsc_max_mhz))
+                return bad_option(name, value), 2;
+        }
         else if (is("filter")) filter_arg = value;
         else if (is("memory") && parse_number(name, value, kMinMib, kMaxMib, mib)) custom_mib = true;
         else if ((is("smp") && parse_number(name, value, 1, kMaxCpus, cpus)) || (is("ems") && parse_number(name, value, 0, Ems::kMostMib, ems)) ||
@@ -318,6 +327,8 @@ extern "C" int main(int argc, char** argv) {
         else return bad_option(name, value), 2;
     }
     if (!bios_path && !boot_mbr && ((kernel == nullptr) == (optind == argc))) return usage(stderr);
+    if (tsc_max_mhz && (software || kernel || bios_path || boot_mbr || optind == argc || !Win::is_pe32(argv[optind])))
+        return fputs("vrtl: --tsc-max-mhz requires a Win32 program on VT-x or SVM\n", stderr), 2;
     if (!spec.net.valid()) return fputs("vrtl: the options of the network do not fit together\n", stderr), 2;
 
     auto load_filter_file = [](const char* path, std::vector<uint8_t>& bytes) -> bool {
@@ -463,7 +474,7 @@ extern "C" int main(int argc, char** argv) {
             }
             Machine machine(vm, console, none, &win);
             machine.translate(jit);
-            if (!win.start(machine, argv[optind], argc - optind, argv + optind)) return 1;
+            if (!win.start(machine, argv[optind], argc - optind, argv + optind, static_cast<uint32_t>(tsc_max_mhz))) return 1;
             const Machine::Stop stop = machine.run();
             if (stop == Machine::Stop::kPowerOff) return win.exit_code();
             fprintf(stderr, "vrtl: win32 program %s\n", Machine::stop_name(stop));

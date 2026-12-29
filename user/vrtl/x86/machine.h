@@ -118,6 +118,10 @@ public:
     Cpu& cpu(uint32_t i) { return *_cpus[i]; }
     bool has_apic() const { return _apic; }
     bool has_irqchip() const { return _vm.irqchip(); }
+    uint32_t calibrate_tsc() {
+        if (!_tsc_khz) _tsc_khz = measure_tsc_khz();
+        return _tsc_khz;
+    }
     uint32_t tsc_khz() const { return _firmware ? _firmware->guest_tsc_khz(_tsc_khz) : _tsc_khz; }
     const KvmClock& clock() const { return _clock; }
 

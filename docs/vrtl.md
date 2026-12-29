@@ -193,6 +193,19 @@ hardware breakpoints and single steps in the guest (its debug registers are not 
 window that booting.rst asks for with more than 32 GiB of memory. Tested in QEMU (TCG) only, with `-cpu cortex-a57`
 and `max`.
 
+## Win32 timestamp counter
+
+On VT-x and SVM, `--tsc-max-mhz auto` keeps the Win32 timestamp counter within the
+range of legacy calculations that triple a frequency in Hz using unsigned 32-bit
+arithmetic. Grand Prix Legends does this while rounding the frequency. The limit
+is 1431 MHz. This opt-in mode selects the smallest power-of-two divisor that
+fits the host rate under the limit. For example, 3300 MHz becomes 825 MHz.
+A slower host already under the limit keeps native counter reads.
+
+Use `--tsc-max-mhz N` to set another ceiling in MHz or omit it for native timing.
+The option scales RDTSC, RDTSCP and the reported counter rate together.
+The DOS options `--mhz` and `--cycles` pace instruction execution separately.
+
 ## DOS
 
 `vrtl FILE [ARGS]` runs a `.COM` or `.EXE` program (which of them, the file itself tells) with a BIOS and DOS 5 of

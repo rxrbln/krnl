@@ -28,7 +28,7 @@ public:
     // True when `path` is a valid 32-bit x86 (i386) PE32 executable ("MZ" + "PE\0\0" + 0x014C + 0x010B).
     static bool is_pe32(const char* path);
 
-    bool start(Machine& machine, const char* path, int argc, char* const* argv);
+    bool start(Machine& machine, const char* path, int argc, char* const* argv, uint32_t tsc_max_mhz);
     void add_drive(char letter, const char* host_path, bool is_cdrom = false, bool read_only = false);
     int exit_code() const { return _exit_code; }
 
@@ -1237,8 +1237,8 @@ private:
     TrapMode _trap_mode = TrapMode::kInt80;
     bool _hw_user32 = false;
     bool _hw_vmx_svm = false;
-    bool _quarter_tsc = false;
-    uint32_t guest_tsc_khz(uint32_t khz) const override { return _quarter_tsc ? khz / 4u : khz; }
+    uint8_t _tsc_shift = 0;
+    uint32_t guest_tsc_khz(uint32_t khz) const override { return khz >> _tsc_shift; }
     uint16_t _cs_sel = kCsSel;
     uint16_t _ds_sel = kDsSel;
     uint16_t _fs_sel = kFsSel;
