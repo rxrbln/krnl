@@ -482,7 +482,7 @@ void Win::advance_dsound_locked(uint64_t now, int16_t* out_pcm, uint32_t& out_fr
                 b.play_pos = static_cast<uint32_t>((b.play_pos + adv_bytes) % b.size);
             } else if (b.play_pos + adv_bytes >= b.size) {
                 set_dsb_playing(b, false);
-                b.play_pos = 0;
+                b.play_pos = b.play_frac = 0;
             } else {
                 b.play_pos += static_cast<uint32_t>(adv_bytes);
             }
@@ -523,7 +523,7 @@ void Win::advance_dsound_locked(uint64_t now, int16_t* out_pcm, uint32_t& out_fr
 
         // 16.16 fixed-point resampling from b.rate -> kOutRate
         const uint32_t step_fp = static_cast<uint32_t>((static_cast<uint64_t>(b.rate ? b.rate : 22050u) << 16) / kOutRate);
-        uint64_t pos_fp = static_cast<uint64_t>(b.play_pos / frame_bytes) << 16;
+        uint64_t pos_fp = (static_cast<uint64_t>(b.play_pos / frame_bytes) << 16) | b.play_frac;
 
         for (uint32_t f = 0; f < n; ++f) {
             uint32_t src_frame = static_cast<uint32_t>(pos_fp >> 16);
@@ -533,7 +533,7 @@ void Win::advance_dsound_locked(uint64_t now, int16_t* out_pcm, uint32_t& out_fr
                     pos_fp = (static_cast<uint64_t>(src_frame) << 16) | (pos_fp & 0xFFFFu);
                 } else {
                     set_dsb_playing(b, false);
-                    b.play_pos = 0;
+                    b.play_pos = b.play_frac = 0;
                     break;
                 }
             }
@@ -558,9 +558,10 @@ void Win::advance_dsound_locked(uint64_t now, int16_t* out_pcm, uint32_t& out_fr
             const uint32_t ef = static_cast<uint32_t>(pos_fp >> 16);
             if (!b.looping && ef >= total_frames) {
                 set_dsb_playing(b, false);
-                b.play_pos = 0;
+                b.play_pos = b.play_frac = 0;
             } else {
                 b.play_pos = (ef % total_frames) * frame_bytes;
+                b.play_frac = static_cast<uint16_t>(pos_fp);
             }
         }
     }
@@ -2309,6 +2310,7 @@ uint32_t Win::dx_dsb_set_pos(Machine&, abi::x86::VmRegs& regs) {
     HandleObj* o = get_handle(h, HandleKind::kDSBuffer);
     if (!o || !o->dsb) return kDdErrInvalid;
     Guard guard(_dsound_mutex);
+    o->dsb->play_frac = 0;
     o->dsb->play_pos = o->dsb->size ? (pos % o->dsb->size) : 0u;
     return kDdOk;
 }

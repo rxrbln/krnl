@@ -212,6 +212,7 @@ public:
         uint16_t channels = 1;
         uint16_t bits = 16;
         uint32_t play_pos = 0;
+        uint16_t play_frac = 0; // Low 16 bits of the source frame position between mixer callbacks.
         int32_t  volume_mb = 0; // millibels (-10000..0)
         int32_t  pan_mb = 0;    // millibels (-10000..10000)
         bool     playing = false;
