@@ -421,6 +421,7 @@ private:
         uint32_t stack_base = 0u;
         uint32_t stack_size = 0u;
         uint32_t teb_va = 0u;
+        uint32_t fx_va = 0u;
         uint16_t fs_sel = kFsSel;
         abi::x86::VmRegs regs{};
         std::vector<CallbackFrame> cb_frames;

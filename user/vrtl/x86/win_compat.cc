@@ -1390,7 +1390,7 @@ uint32_t Win::k32_create_thread(Machine&, abi::x86::VmRegs& regs) {
 
     const uint32_t stack_sz = req_stack >= 262144u ? ((req_stack + 4095u) & ~4095u) : 262144u;
     const uint32_t stack_base = vm_alloc(0, stack_sz, 4096u);
-    const uint32_t teb_va = vm_alloc(0, 4096u, 4096u);
+    const uint32_t teb_va = vm_alloc(0, _hw_vmx_svm ? 8192u : 4096u, 4096u);
     if (!stack_base || !teb_va) {
         if (stack_base) (void)vm_free(stack_base);
         if (teb_va) (void)vm_free(teb_va);
@@ -1425,6 +1425,11 @@ uint32_t Win::k32_create_thread(Machine&, abi::x86::VmRegs& regs) {
     gt.stack_base = stack_base;
     gt.stack_size = stack_sz;
     gt.teb_va = teb_va;
+    if (_hw_vmx_svm) {
+        gt.fx_va = teb_va + 4096u;
+        wr16(gt.fx_va, 0x37fu); // initial x87 control word
+        wr32(gt.fx_va + 24u, 0x1f80u); // initial MXCSR
+    }
     gt.fs_sel = fs_sel;
     gt.regs = regs;
     gt.regs.rip = start_va;
