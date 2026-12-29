@@ -412,7 +412,6 @@ struct HalOps {
     // Optional UP vDSO TSC rescale: new_mhz==0 pauses vDSO TSC before a frequency change; >0 re-anchors & rescales.
     void (*clock_rescale)(uint32_t new_mhz, uint32_t nominal_mhz) = nullptr;
     void (*timer_set_next)(uint64_t deadline_ticks);
-    uint64_t (*rtc_read_epoch)();
     void (*register_callbacks)(const KernelCallbacks* callbacks);
     bool (*irq_enable)(IrqId irq);
 
@@ -504,7 +503,9 @@ struct HalOps {
     // pa != 0 && flags != 0 maps a new 2 MiB leaf (or updates flags in-place if already mapped to the same pa).
     bool (*aspace_map_huge)(AspaceId aspace, VirtAddr va, PhysAddr pa, uint32_t flags) = nullptr;
     bool prot_none_supported = false;
+    // The machine's clock, 0 = it has no valid time; null without a clock, or one that cannot be set.
     uint64_t (*rtc_unix_secs)() = nullptr;
+    void (*rtc_set_unix_secs)(uint64_t secs) = nullptr;
     uint32_t (*pci_route_irq)(uint8_t bus, uint8_t slot, uint8_t func, uint8_t pin, uint8_t legacy_irq) = nullptr;
     // Interrupt number of an input of the interrupt controller, 0 when it has none; and how the input works.
     IrqId (*irq_of_line)(uint32_t line) = nullptr;

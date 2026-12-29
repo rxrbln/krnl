@@ -61,6 +61,10 @@ uint64_t rtc_read_epoch() {
     return mmio_r32(kRtcBase + 0x00u);
 }
 
+void rtc_set_unix_secs(uint64_t secs) {
+    *reinterpret_cast<volatile uint32_t*>(kRtcBase + 0x08u) = static_cast<uint32_t>(secs); // RTCLR
+}
+
 hal::arm::Gic g_gic;
 hal::arm::GicCpu g_gic_cpu{};
 
@@ -149,7 +153,6 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
         .console_write_screen = nullptr,
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
-        .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = hal::arm::register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = hal::arm::aspace_create,
@@ -186,6 +189,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
         .reboot = reboot,
         .aspace_query_page = hal::arm::aspace_query_page,
         .rtc_unix_secs = rtc_read_epoch,
+        .rtc_set_unix_secs = rtc_set_unix_secs,
         .wait_for_interrupt = hal::arm::wait_for_interrupt,
     };
 

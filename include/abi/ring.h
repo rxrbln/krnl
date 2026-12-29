@@ -22,6 +22,7 @@ inline constexpr uint32_t kIpcRecvTimeout = 4u; // kIpcRecvAny op_flags: wait at
                                                 // returns that, too, see usr::ipc_recv()
 inline constexpr uint32_t kIpcRecvLazy = 32u; // with kIpcRecvTimeout: the timeout wakes no idle CPU, it waits for one that has work
 inline constexpr uint32_t kIpcRecvWakeFutex = 16u; // kIpcRecvAny op_flags: a change of the uint32_t at aux[2] from `offset`, with kFutexWake, ends the wait -> 0
+inline constexpr uint32_t kIpcRecvWakeClock = 64u; // kIpcRecvAny op_flags: the clock was set (/dev/rtc), for servers of clock chips, ends the wait -> 0
 inline constexpr uint32_t kShmDma = 1u; // kShmCreate op_flags: contiguous memory, of any length while there is a free run
 inline constexpr uint32_t kShmDmaPages = 2u; // kShmCreate op_flags: single pages that a device can reach, of any number
 inline constexpr uint32_t kShmPrivate = 4u; // kShmCreate: no implicit grant to a server's last client

@@ -217,6 +217,7 @@ asm(
 constexpr bool kAppleSilicon = false;
 #endif
 constexpr uint64_t kDirectBase  = 0xFFFF000000000000ULL;
+constexpr uintptr_t kPl031 = kDirectBase + 0x09010000; // clock of the virtual machine
 constexpr uintptr_t kUartBase = kDirectBase + (kPine ? 0x01c28000 : kRk3326 ? 0xff160000 : 0x09000000);
 
 constexpr uint32_t kIpiSgi   = 0;
@@ -1291,17 +1292,6 @@ void fpu_restore(const uint8_t* p) {
         : "memory");
 }
 
-uint64_t rtc_read_epoch() {
-    if (kPine) {
-        const uint64_t sec = hal::sunxi_rtc_unix_secs(kDirectBase + 0x01F00000ULL, false);
-        return (sec >= 1577836800ULL) ? sec : 1767225600ULL;
-    }
-    if (kRaspi || kAppleSilicon) return 1767225600ULL;
-    // ARM PL031 RTC at 0x09010000 on QEMU virt: RTCDR (+0x00) gives Unix epoch seconds.
-    const uint32_t sec = *reinterpret_cast<const volatile uint32_t*>(kDirectBase + 0x09010000UL);
-    return (sec >= 1577836800u) ? static_cast<uint64_t>(sec) : 1767225600ULL;
-}
-
 void register_callbacks(const hal::KernelCallbacks* callbacks) {
     g_callbacks = callbacks;
     // ASID 0 belongs to the kernel.
@@ -1811,7 +1801,6 @@ void restart_secondary_cpus() {
 
 void pl031_arm_alarm(uint32_t wake_secs) {
     if (kPine || kRaspi || kRk3326 || kAppleSilicon || wake_secs == 0u) return;
-    constexpr uintptr_t kPl031 = kDirectBase + 0x09010000ULL;
     const uint32_t now = mmio_read32(kPl031 + 0x00u);
     mmio_write32(kPl031 + 0x1Cu, 1u);             // RTCICR: clear stale interrupt
     mmio_write32(kPl031 + 0x04u, now + wake_secs); // RTCMR: alarm match value
@@ -1820,7 +1809,6 @@ void pl031_arm_alarm(uint32_t wake_secs) {
 
 void pl031_disarm_alarm() {
     if (kPine || kRaspi || kRk3326 || kAppleSilicon) return;
-    constexpr uintptr_t kPl031 = kDirectBase + 0x09010000ULL;
     mmio_write32(kPl031 + 0x10u, 0u); // RTCIMSC: mask alarm IRQ
     mmio_write32(kPl031 + 0x1Cu, 1u); // RTCICR: clear interrupt
 }
@@ -2568,7 +2556,6 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
 #endif
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
-        .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = aspace_create,
@@ -2622,8 +2609,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
                              return hal::sunxi_rtc_unix_secs(kDirectBase + 0x01F00000ULL, false);
                          }
                        : +[]() -> uint64_t {
-                             return mmio_read32(kDirectBase + 0x09010000);
+                             return mmio_read32(kPl031);
                          },
+        .rtc_set_unix_secs = (kRaspi || kRk3326 || kAppleSilicon || kPine) ? nullptr : +[](uint64_t secs) {
+            mmio_write32(kPl031 + 0x08u, static_cast<uint32_t>(secs)); // RTCLR
+        },
 #ifdef KRNL_RASPI
         .msi_alloc = [](hal::CpuId, hal::MsiRoute* out) {
             uint32_t spi = 0, message = 0;

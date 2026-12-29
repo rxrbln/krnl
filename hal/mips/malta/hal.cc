@@ -272,12 +272,18 @@ void timer_measure() {
     g_timer_measured = true;
 }
 
-uint64_t rtc_read_epoch() {
-    return hal::mc146818_unix_secs([](uint8_t reg) {
-        outb(kRtcIndex, reg);
-        return inb(kRtcData);
-    });
+uint8_t rtc_r(uint8_t reg) {
+    outb(kRtcIndex, reg);
+    return inb(kRtcData);
 }
+
+void rtc_w(uint8_t reg, uint8_t v) {
+    outb(kRtcIndex, reg);
+    outb(kRtcData, v);
+}
+
+uint64_t rtc_read_epoch() { return hal::mc146818_unix_secs(rtc_r); }
+void rtc_set_unix_secs(uint64_t secs) { hal::mc146818_set_unix_secs(rtc_r, rtc_w, secs); }
 
 [[noreturn]] void reboot() {
     *reinterpret_cast<volatile uint32_t*>(device_ptr(kSoftRes)) = abi::cpu_to_le32(kSoftResGo);
@@ -377,7 +383,6 @@ extern "C" [[noreturn]] void hal_main(uint32_t argc, uint32_t argv, uint32_t env
         .timer_now = timer_now,
         .clock_source = []() -> const char* { return "cp0-count"; },
         .timer_set_next = timer_set_next,
-        .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = aspace_create,
@@ -413,6 +418,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t argc, uint32_t argv, uint32_t env
         .reboot = reboot,
         .aspace_query_page = aspace_query_page,
         .rtc_unix_secs = rtc_read_epoch,
+        .rtc_set_unix_secs = rtc_set_unix_secs,
         .pci_route_irq = pci_route_irq,
         .map_mmio = map_mmio,
         .wait_for_interrupt = wait_for_interrupt,

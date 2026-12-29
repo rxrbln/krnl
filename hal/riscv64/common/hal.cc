@@ -1669,7 +1669,6 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .console_write_screen = nullptr,
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
-        .rtc_read_epoch = riscv::kBoard.rtc_secs,
         .register_callbacks = register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = aspace_create,
@@ -1714,6 +1713,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .aspace_map_huge = aspace_map_huge,
         .prot_none_supported = true,
         .rtc_unix_secs = riscv::kBoard.rtc_secs,
+        .rtc_set_unix_secs = riscv::kBoard.rtc_set_secs,
         .wait_for_interrupt = wait_for_interrupt,
         .cpu_topology = cpu_topology,
         .pci_host_window = [](uint32_t index, hal::PciHostWindow* out) {

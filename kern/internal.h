@@ -752,6 +752,8 @@ struct Task {
     uint32_t last_cpu;
     hal::VirtAddr blocked_futex_va; // in shared memory offset | 1, 0 = none
     uint32_t blocked_futex_shm;     // object of a futex in shared memory, else 0
+    bool blocked_clock;             // kIpcRecvWakeClock
+    uint32_t clock_seen;            // g_clock_sets when that last ended a wait
     bool is_server;
     bool no_swap; // its pages never go out: init, servers, kSpawnNoSwap; swapping must not wait on them
     bool is_thread;
@@ -1126,12 +1128,12 @@ extern uint32_t g_alarm_cpu;
 extern uint64_t g_alarm_at;
 extern uint32_t g_load_due;
 extern uint32_t g_load_avg[3];
-extern uint64_t g_rtc_base_secs;
+extern uint64_t g_rtc_base_secs; // UTC at the boot
+extern uint32_t g_clock_sets;    // how often it was set since
+extern int32_t g_rtc_offset;     // rtc.offset=, from the machine's clock to UTC
 extern uint64_t g_boot_epoch;
 inline abi::ClockTime realtime() {
     const uint64_t ticks = g_timer_ticks;
-    if (!g_rtc_base_secs)
-        return {g_hal->rtc_read_epoch ? g_hal->rtc_read_epoch() : 1767225600ULL, 0, 0};
     return {g_rtc_base_secs + ticks / 100u, static_cast<uint32_t>(ticks % 100u) * 10000000u, 0};
 }
 extern kern::Vec<ShmObject> g_shm;
@@ -1462,6 +1464,8 @@ void wake_cpu_for(const Task& t);
 void place_ready_tasks();
 bool smt_should_move(const Task& t, uint32_t cpu);
 void kcons_kick_locked();
+void read_machine_clock();
+void set_clock(uint64_t secs);
 uint64_t load_deadline(const uint64_t& from);
 void store_deadline(uint64_t& to, uint64_t at);
 void note_local_deadline(PerCpu& pc, uint64_t at);

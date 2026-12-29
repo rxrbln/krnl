@@ -15,6 +15,7 @@
 #include "../../common/usercopy.h"
 #include "../../common/fdt_cpus.h"
 #include "../../common/fdt_platform.h"
+#include "../../common/goldfish_rtc.h"
 #include "../../common/percpu.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -270,11 +271,11 @@ void timer_set_next(uint64_t deadline_ticks) {
 }
 
 uint64_t rtc_read_epoch() {
-    if (!g_hw.rtc_base) return 0;
-    auto* const rtc = reinterpret_cast<volatile uint32_t*>(phys_ptr(g_hw.rtc_base));
-    const uint32_t lo = rtc[0];
-    const uint32_t hi = rtc[1];
-    return ((uint64_t{hi} << 32) | lo) / 1'000'000'000ULL;
+    return g_hw.rtc_base ? hal::goldfish_unix_secs(phys_ptr(g_hw.rtc_base)) : 0;
+}
+
+void rtc_set(uint64_t secs) {
+    if (g_hw.rtc_base) hal::goldfish_set_unix_secs(phys_ptr(g_hw.rtc_base), secs);
 }
 
 // PLIC helpers
@@ -872,7 +873,6 @@ extern "C" [[noreturn]] void hal_main(uint32_t hart_id, uint32_t dtb_pa) {
         .console_write_screen = nullptr,
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
-        .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = aspace_create,
@@ -909,6 +909,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t hart_id, uint32_t dtb_pa) {
         .reboot = reboot,
         .aspace_query_page = aspace_query_page,
         .rtc_unix_secs = rtc_read_epoch,
+        .rtc_set_unix_secs = rtc_set,
         .wait_for_interrupt = wait_for_interrupt,
         .cpu_topology = cpu_topology,
         .pci_host_window = [](uint32_t index, hal::PciHostWindow* out) { return hal::fdt::pci_memory_range(g_pci_tree, index, out); },

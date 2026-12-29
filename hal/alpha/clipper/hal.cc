@@ -254,27 +254,19 @@ void init_rtc_clock() {
     (void)mmio_r8(rtc + 1); // Clear pending IRQ
 }
 
-uint64_t rtc_read_epoch() {
-    const uint64_t rtc = rtc_base();
-    auto cmos_rd = [&](uint8_t reg) -> uint8_t {
-        mmio_w8(rtc + 0, reg);
-        return mmio_r8(rtc + 1);
-    };
-    for (uint32_t i = 0; i < 10000u; ++i) {
-        if ((cmos_rd(0x0A) & 0x80u) == 0) break;
-    }
-    const uint8_t sec  = cmos_rd(0x00);
-    const uint8_t min  = cmos_rd(0x02);
-    const uint8_t hour = cmos_rd(0x04);
-    const uint8_t day  = cmos_rd(0x07);
-    const uint8_t mon  = cmos_rd(0x08);
-    const uint8_t yr   = cmos_rd(0x09);
-    const uint8_t regb = cmos_rd(0x0B);
-    auto cvt = [&](uint8_t v) -> uint32_t { return (regb & 0x04u) ? v : hal::bcd_to_bin(v); };
-    const uint32_t y = cvt(yr);
-    const uint32_t year = (y >= 70u ? 1900u : 2000u) + y;
-    return hal::civil_to_unix(year, cvt(mon), cvt(day), cvt(hour), cvt(min), cvt(sec));
+uint8_t cmos_rd(uint8_t reg) {
+    mmio_w8(rtc_base() + 0, reg);
+    return mmio_r8(rtc_base() + 1);
 }
+
+void cmos_wr(uint8_t reg, uint8_t v) {
+    mmio_w8(rtc_base() + 0, reg);
+    mmio_w8(rtc_base() + 1, v);
+}
+
+void rtc_set(uint64_t secs) { hal::mc146818_set_unix_secs(cmos_rd, cmos_wr, secs); }
+
+uint64_t rtc_read_epoch() { return hal::mc146818_unix_secs(cmos_rd); }
 
 void register_callbacks(const hal::KernelCallbacks* cb) {
     g_callbacks = cb;
@@ -862,7 +854,6 @@ extern "C" [[noreturn]] void hal_main() {
         .console_write_screen = nullptr,
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
-        .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = aspace_create,
@@ -897,6 +888,7 @@ extern "C" [[noreturn]] void hal_main() {
         .reboot = reboot,
         .aspace_query_page = aspace_query_page,
         .rtc_unix_secs = rtc_read_epoch,
+        .rtc_set_unix_secs = rtc_set,
         .wait_for_interrupt = wait_for_interrupt,
     };
 

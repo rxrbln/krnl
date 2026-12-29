@@ -314,7 +314,6 @@ extern "C" [[noreturn]] void hal_main(uint32_t a0, uint32_t a1, uint32_t, uint32
         .timer_now = ost_now,
         .clock_source = []() -> const char* { return "ingenic-ost"; },
         .timer_set_next = tick_set_next,
-        .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = aspace_create,

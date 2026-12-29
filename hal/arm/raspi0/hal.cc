@@ -223,7 +223,6 @@ void uart_init() {
 
 hal::MemMap g_mem{hal::arm::kKernVirtBase >> 1, hal::arm::kKernVirtBase};
 
-uint64_t rtc_read_epoch() { return 0; }
 
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
@@ -404,7 +403,6 @@ extern "C" [[noreturn]] void hal_main(uint32_t blob_pa) {
         .console_write_screen = nullptr,
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
-        .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = hal::arm::register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = hal::arm::aspace_create,
@@ -440,7 +438,6 @@ extern "C" [[noreturn]] void hal_main(uint32_t blob_pa) {
         .shutdown = hal::arm::shutdown,
         .reboot = reboot,
         .aspace_query_page = hal::arm::aspace_query_page,
-        .rtc_unix_secs = rtc_read_epoch,
         .wait_for_interrupt = hal::arm::wait_for_interrupt,
         .random = [](uint64_t* out) { return g_rng.get(out); },
     };

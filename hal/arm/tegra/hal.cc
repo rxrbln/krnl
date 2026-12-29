@@ -62,7 +62,6 @@ void puthex(uint32_t v) {
 
 uint64_t timer_now() { return g_timer.now(); }
 void timer_set_next(uint64_t deadline) { g_timer.set_next(deadline); }
-uint64_t rtc_read_epoch() { return 0; } // the Tegra RTC counts from power on; the PMIC RTC needs I2C
 
 bool irq_enable(hal::IrqId irq) {
     if (irq < 32u || irq >= g_gic.lines()) return false;
@@ -253,7 +252,6 @@ extern "C" [[noreturn]] void hal_main(uintptr_t blob_pa, uint32_t ram_base, uint
         .console_write_screen = nullptr,
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
-        .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = hal::arm::register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = hal::arm::aspace_create,
@@ -289,7 +287,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t blob_pa, uint32_t ram_base, uint
         .shutdown = hal::arm::halt, // power off needs the PMIC on I2C
         .reboot = reboot,
         .aspace_query_page = hal::arm::aspace_query_page,
-        .rtc_unix_secs = rtc_read_epoch,
+        // no rtc_unix_secs: the Tegra RTC counts from power on, the PMIC RTC needs I2C
         .wait_for_interrupt = hal::arm::wait_for_interrupt,
     };
 

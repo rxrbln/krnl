@@ -82,7 +82,6 @@ void register_callbacks(const hal::KernelCallbacks* cb) {
 }
 
 bool irq_enable(hal::IrqId) { return false; }
-uint64_t rtc_read_epoch() { return 0; }
 
 hal::AspaceId aspace_create() {
     const hal::AspaceId id = g_aspaces.alloc();
@@ -303,7 +302,6 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
         .console_write_screen = nullptr,
         .timer_now = hal::ppc64::timer_now,
         .timer_set_next = hal::ppc64::timer_set_next,
-        .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = aspace_create,
@@ -338,7 +336,6 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
         .shutdown = shutdown,
         .reboot = reboot,
         .aspace_query_page = aspace_query_page,
-        .rtc_unix_secs = rtc_read_epoch,
         .wait_for_interrupt = wait_for_interrupt,
         .vm_query = vm_query_op,
         .vm_create = vm_create_op,

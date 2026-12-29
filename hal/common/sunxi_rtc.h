@@ -48,7 +48,7 @@ inline uint64_t sunxi_rtc_unix_secs_rd(Rd rd, bool linear_day = false, uint32_t 
     const uint32_t month = (ymd >> 8) & 0x0Fu;
     const uint32_t day   = ymd & 0x1Fu;
     if (month < 1u || month > 12u || day < 1u || day > 31u) return 0;
-    return ymd_to_epoch(year, month, day, hour, min, sec);
+    return abi::civil_to_unix(year, month, day, hour, min, sec);
 }
 
 // MMIO convenience wrapper around sunxi_rtc_unix_secs_rd().

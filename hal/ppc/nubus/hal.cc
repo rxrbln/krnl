@@ -1102,7 +1102,6 @@ extern "C" [[noreturn]] void hal_main(uint32_t boot_magic, uint32_t boot_arg) {
         .timer_now = timer_now,
         .clock_source = []() -> const char* { return g_is_601 ? "ppc601-rtc" : "ppc603-tb"; },
         .timer_set_next = timer_set_next,
-        .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = aspace_create,

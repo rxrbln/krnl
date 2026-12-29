@@ -495,5 +495,15 @@ For a board with a known fixed clock error, add `rtc.offset=<seconds>` to
 its kernel command line. The signed decimal value is added once to the RTC
 reading at startup. For example, `rtc.offset=-3600` corrects a clock one
 hour ahead of UTC. The kernel ignores malformed values and offsets outside
-±86400 seconds. It leaves the hardware clock unchanged. Remove the option
-when the RTC is corrected. This does not compensate for drift.
+±86400 seconds. The option itself leaves the hardware clock unchanged; when
+the time is set (`date -s`, `ntpdate`, `/net/ntp`), a PC's clock and the PL031
+get it less the offset. Remove the option when the RTC is corrected. This does
+not compensate for drift.
+
+## Clock chips on I2C
+
+A board whose clock is a chip on an I2C bus names it on the kernel command
+line: `i2c.clock=MODEL@BUS:ADDRESS`, with the bus as in `/dev/i2c/ctl` and the
+address in hex, for example `i2c.clock=m41t81s@0:68`. Models: `ds1307` (also
+DS1338), `m41t81s`, `mcp7940n`. `i2c-srv` sets the kernel's clock from the chip
+when it starts, and the chip whenever the time is set.

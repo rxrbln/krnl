@@ -194,7 +194,7 @@ uint64_t clock_chip_secs() {
     const uint32_t sec = hal::bcd_to_bin(v[1] & 0x7Fu), min = hal::bcd_to_bin(v[2] & 0x7Fu), hour = hal::bcd_to_bin(v[3] & 0x3Fu);
     const uint32_t day = hal::bcd_to_bin(v[5] & 0x3Fu), month = hal::bcd_to_bin(v[6] & 0x1Fu), year = 1968u + hal::bcd_to_bin(v[7]);
     if (year < 1970u || month < 1u || month > 12u || day < 1u || day > 31u || hour > 23u || min > 59u || sec > 59u) return 0;
-    return hal::ymd_to_epoch(year, month, day, hour, min, sec);
+    return abi::civil_to_unix(year, month, day, hour, min, sec);
 }
 
 hal::BootClock g_clock;
@@ -741,7 +741,6 @@ extern "C" [[noreturn]] void hal_main(uint64_t /*of_entry*/) {
         .console_write_screen = nullptr,
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
-        .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = aspace_create,

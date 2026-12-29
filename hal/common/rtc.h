@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 
+#include "abi/calendar.h"
 #include "abi/syscall.h"
 #include "hw/mc146818.h"
 
@@ -29,35 +30,7 @@ private:
     bool read_ = false;
 };
 
-inline uint8_t bcd_to_bin(uint8_t v) {
-    return static_cast<uint8_t>((v & 0x0Fu) + ((v >> 4) * 10u));
-}
-
-inline bool is_leap_year(uint32_t y) {
-    return ((y % 4u) == 0u && (y % 100u) != 0u) || ((y % 400u) == 0u);
-}
-
-// Convert UTC calendar date (year >= 1970) to Unix epoch seconds (32-bit safe, no 64-bit div).
-inline uint64_t ymd_to_epoch(uint32_t year, uint32_t month, uint32_t day,
-                             uint32_t hour, uint32_t min, uint32_t sec) {
-    if (year < 1970u || month < 1u || month > 12u || day < 1u || day > 31u) {
-        return 1767225600ULL; // 2026-01-01 00:00:00 UTC fallback
-    }
-    static constexpr uint16_t kMonthDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    uint32_t days = 0;
-    for (uint32_t y = 1970u; y < year; ++y) {
-        days += is_leap_year(y) ? 366u : 365u;
-    }
-    for (uint32_t m = 1u; m < month; ++m) {
-        days += kMonthDays[m - 1u];
-        if (m == 2u && is_leap_year(year)) ++days;
-    }
-    days += (day - 1u);
-    return static_cast<uint64_t>(days) * 86400ULL +
-           static_cast<uint64_t>(hour) * 3600ULL +
-           static_cast<uint64_t>(min) * 60ULL +
-           static_cast<uint64_t>(sec);
-}
+using abi::bcd_to_bin;
 
 // Reads an MC146818-compatible clock through rd(reg); 0 when the chip reports no valid time.
 // The two-digit year is taken as 20yy, as on the PC CMOS and the SGI O2.
@@ -75,10 +48,29 @@ uint64_t mc146818_unix_secs(Rd rd) {
         s = bcd_to_bin(s); mi = bcd_to_bin(mi); h = static_cast<uint8_t>((h & hw::kRtcHoursPm) | bcd_to_bin(h & 0x7Fu));
         d = bcd_to_bin(d); mo = bcd_to_bin(mo); y = bcd_to_bin(y);
     }
-    if ((regb & hw::kRtcB24h) == 0u && (h & hw::kRtcHoursPm) != 0u) h = static_cast<uint8_t>(((h & 0x7Fu) + 12u) % 24u);
-    h &= 0x7Fu;
+    if ((regb & hw::kRtcB24h) == 0u) h = static_cast<uint8_t>((h & 0x7Fu) % 12u + ((h & hw::kRtcHoursPm) != 0u ? 12u : 0u));
     if (y > 99u || mo < 1u || mo > 12u || d < 1u || d > 31u || h > 23u || mi > 59u || s > 59u) return 0;
-    return ymd_to_epoch(2000u + y, mo, d, h, mi, s);
+    return abi::civil_to_unix(2000u + y, mo, d, h, mi, s);
+}
+
+// Sets such a clock through rd(reg) and wr(reg, value), in the format that its registers have.
+template <typename Rd, typename Wr>
+void mc146818_set_unix_secs(Rd rd, Wr wr, uint64_t secs) {
+    const abi::CivilTime t = abi::unix_to_civil(secs);
+    if (t.year < 2000u || t.year > 2099u) return;
+    const uint8_t regb = rd(hw::kRtcRegB);
+    const auto num = [regb](uint32_t v) {
+        const auto b = static_cast<uint8_t>(v);
+        return (regb & hw::kRtcBBinary) != 0u ? b : abi::bin_to_bcd(b);
+    };
+    uint8_t hours = num(t.hour);
+    if ((regb & hw::kRtcB24h) == 0u)
+        hours = static_cast<uint8_t>(num(t.hour % 12u != 0u ? t.hour % 12u : 12u) | (t.hour >= 12u ? hw::kRtcHoursPm : 0u));
+    wr(hw::kRtcRegB, static_cast<uint8_t>(regb | hw::kRtcBSet)); // the clock waits
+    wr(hw::kRtcSeconds, num(t.sec)); wr(hw::kRtcMinutes, num(t.min)); wr(hw::kRtcHours, hours);
+    wr(hw::kRtcWeekday, num(t.weekday + 1u)); wr(hw::kRtcDay, num(t.day)); wr(hw::kRtcMonth, num(t.month));
+    wr(hw::kRtcYear, num(t.year - 2000u));
+    wr(hw::kRtcRegB, static_cast<uint8_t>(regb & ~hw::kRtcBSet));
 }
 
 } // namespace hal

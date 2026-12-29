@@ -41,7 +41,7 @@ bool mix_hardware() {
 void begin() {
     if (g_random_begun) return;
     g_random_begun = true;
-    const uint64_t w[] = {g_hal->timer_now(), g_hal->rtc_read_epoch ? g_hal->rtc_read_epoch() : 0, g_context_switches, g_timer_ticks, g_ipc_replies};
+    const uint64_t w[] = {g_hal->timer_now(), g_rtc_base_secs, g_context_switches, g_timer_ticks, g_ipc_replies};
     mix_key(w, sizeof(w)); // can be guessed: counts for nothing
     if (mix_hardware()) g_random_seeded = true;
 }

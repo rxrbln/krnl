@@ -95,6 +95,7 @@ struct Board {
     void (*node)(const hal::fdt::Node& n, Platform& hw); // looks for devices only this board has; may be null
     void (*devices)(hal::BootInfo& boot);    // enters them; may be null
     uint64_t (*rtc_secs)();                  // Unix time; null without a clock
+    void (*rtc_set_secs)(uint64_t secs) = nullptr;
     bool (*framebuffer)(hal::MemMap& mem, BootFb& fb) = nullptr; // reconfigure/describe the firmware framebuffer
     void (*cache_clean)(hal::PhysAddr pa, size_t len) = nullptr; // write back CPU cache for scanout/device reads
     bool (*pci_addr_valid)(uint8_t bus, uint8_t slot) = nullptr; // false where an ECAM access would hang

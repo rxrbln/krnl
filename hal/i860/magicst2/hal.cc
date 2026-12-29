@@ -991,7 +991,6 @@ I860Frame* i860_trap_dispatch(I860Frame* f) {
         .timer_now = timer_now,
         .clock_source = []() -> const char* { return "82380-counter3"; },
         .timer_set_next = timer_set_next,
-        .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = aspace_create,

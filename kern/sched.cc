@@ -308,6 +308,17 @@ bool smt_should_move(const Task& t, uint32_t cpu) {
     return shared && pick_idle_cpu(t, true) != kern::CpuSet::kNone;
 }
 
+// Ends a wait of the task in kIpcRecvAny.
+static void end_receive(size_t i) {
+    Task& t = g_tasks[i];
+    if (t.state != TaskState::kBlocked || t.blocked_svc_idx != -2) return;
+    t.set_state(TaskState::kRunnable);
+    t.blocked_irq = -1;
+    t.blocked_svc_idx = -1;
+    t.sleep_until = 0;
+    kick_idle_cpu_for(i);
+}
+
 // Wakes the console server for new log text (kern lock held).
 void kcons_kick_locked() {
     if (!g_kcons_waiting || __atomic_load_n(&g_kcons_pending, __ATOMIC_ACQUIRE) == 0u) return;
@@ -316,15 +327,26 @@ void kcons_kick_locked() {
     for (size_t i = 0; id >= 0 && i < g_task_count; ++i) {
         Task& t = g_tasks[i];
         if (t.id != static_cast<uint32_t>(id) || t.state == TaskState::kUnused) continue;
-        if (t.state == TaskState::kBlocked && t.blocked_svc_idx == -2) {
-            t.set_state(TaskState::kRunnable);
-            t.blocked_irq = -1;
-            t.blocked_svc_idx = -1;
-            t.sleep_until = 0;
-            kick_idle_cpu_for(i);
-        }
+        end_receive(i);
         break;
     }
+}
+
+// Takes the time of the machine's clock, if it has one that is valid.
+void read_machine_clock() {
+    const uint64_t secs = g_hal->rtc_unix_secs ? g_hal->rtc_unix_secs() : 0;
+    const int64_t base = static_cast<int64_t>(secs) + g_rtc_offset - static_cast<int64_t>(g_timer_ticks / 100u);
+    if (secs != 0 && base > 0) g_rtc_base_secs = static_cast<uint64_t>(base);
+}
+
+// Sets the time, also that of the machine's clock, and tells the servers that keep another one (kern lock held).
+void set_clock(uint64_t secs) {
+    const uint64_t elapsed = g_timer_ticks / 100u;
+    g_rtc_base_secs = secs > elapsed ? secs - elapsed : 0;
+    const int64_t machine = static_cast<int64_t>(secs) - g_rtc_offset;
+    if (g_hal->rtc_set_unix_secs && machine > 0) g_hal->rtc_set_unix_secs(static_cast<uint64_t>(machine));
+    ++g_clock_sets;
+    for (size_t i = 0; i < g_task_count; ++i) if (g_tasks[i].blocked_clock) end_receive(i);
 }
 
 uint64_t load_deadline(const uint64_t& from) {
@@ -3644,11 +3666,7 @@ void unpark_aps_after_sleep(bool resumed) {
     start_ticks(bsp);
     if (resumed) {
         pci_refresh_pm_states();
-        if (g_hal->rtc_unix_secs) {
-            const uint64_t rtc = g_hal->rtc_unix_secs();
-            const uint64_t elapsed = g_timer_ticks / 100u;
-            g_rtc_base_secs = (rtc > elapsed) ? (rtc - elapsed) : 0ULL;
-        }
+        read_machine_clock();
     }
 }
 

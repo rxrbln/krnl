@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "abi/calendar.h"
 #include "abi/cp437.h"
 #include "abi/endian.h"
 #include "fs/upcase.h"
@@ -276,14 +277,9 @@ inline bool is_bad_name_char(uint8_t c) {
 inline void encode_time(uint64_t secs, uint16_t* date, uint16_t* time) {
     *date = *time = 0;
     if (secs < 315532800u || secs >= 4354819200u) return;
-    // Civil from days (Howard Hinnant)
-    const uint32_t tod = static_cast<uint32_t>(secs % 86400u);
-    const uint32_t z = static_cast<uint32_t>(secs / 86400u) + 719468u, era = z / 146097u, doe = z - era * 146097u;
-    const uint32_t yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
-    const uint32_t doy = doe - (365u * yoe + yoe / 4u - yoe / 100u), mp = (5u * doy + 2u) / 153u;
-    const uint32_t d = doy - (153u * mp + 2u) / 5u + 1u, m = mp < 10u ? mp + 3u : mp - 9u, y = yoe + era * 400u + (m <= 2u);
-    *date = static_cast<uint16_t>((y - 1980u) << 9 | m << 5 | d);
-    *time = static_cast<uint16_t>(tod / 3600u << 11 | tod % 3600u / 60u << 5 | tod % 60u / 2u);
+    const abi::CivilTime t = abi::unix_to_civil(secs);
+    *date = static_cast<uint16_t>((t.year - 1980u) << 9 | t.month << 5 | t.day);
+    *time = static_cast<uint16_t>(t.hour << 11 | t.min << 5 | t.sec / 2u);
 }
 
 } // namespace fat

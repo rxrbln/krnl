@@ -1166,9 +1166,8 @@ void pit_stop() {
     outb(kPitCh0, 0);
 }
 
-uint64_t rtc_read_epoch() {
-    return hal::x86::cmos_rtc_read_epoch(inb, outb);
-}
+uint64_t rtc_unix_secs() { return hal::x86::cmos_rtc_unix_secs(inb, outb); }
+void rtc_set_unix_secs(uint64_t secs) { hal::x86::cmos_rtc_set_unix_secs(inb, outb, secs); }
 
 void register_callbacks(const hal::KernelCallbacks* callbacks) {
     g_callbacks = callbacks;
@@ -3854,7 +3853,6 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .clock_source = []() -> const char* { return ref_active() ? g_clock.source() : "pit"; },
         .clock_rescale = clock_rescale,
         .timer_set_next = timer_set_next,
-        .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = aspace_create,
@@ -3904,9 +3902,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .reboot_poll = vmx_poll_cpu,
         .aspace_query_page = aspace_query_page,
         .prot_none_supported = true,
-        .rtc_unix_secs = []() -> uint64_t {
-            return hal::mc146818_unix_secs([](uint8_t reg) -> uint8_t { outb(kCmosIndex, reg); return inb(kCmosData); });
-        },
+        .rtc_unix_secs = rtc_unix_secs,
+        .rtc_set_unix_secs = rtc_set_unix_secs,
         .pci_route_irq = pci_route_irq,
         .irq_of_line = irq_of_line,
         .irq_set_mode = irq_set_mode,

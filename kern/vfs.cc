@@ -2235,9 +2235,8 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             val = val * 10ULL + static_cast<uint64_t>(cmd[i] - '0');
             any = true;
         }
-        if (!any) return abi::kErrInval;
-        const uint64_t elapsed = g_timer_ticks / 100u;
-        g_rtc_base_secs = (val > elapsed) ? (val - elapsed) : 0ULL;
+        if (!any || val > abi::kUnixMax) return abi::kErrInval;
+        set_clock(val);
         return static_cast<int32_t>(sqe.len);
     }
     if (fd.kind == FdKind::kDevPower) {
@@ -3529,37 +3528,9 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (fd.kind == FdKind::kDevRtc) {
         const uint64_t epoch = realtime().sec;
-        uint64_t days = epoch / 86400u;
-        const uint32_t sec_of_day = static_cast<uint32_t>(epoch % 86400u);
-        // Clamp to 1 billion years (2,500,000 Gregorian 400-year cycles) to prevent u32 year overflow.
-        constexpr uint64_t kMaxRtcDays = 365242500000ULL;
-        if (days > kMaxRtcDays) days = kMaxRtcDays;
-        const uint32_t hour = sec_of_day / 3600u, min  = (sec_of_day % 3600u) / 60u;
-        const uint32_t sec  = sec_of_day % 60u;
-        const uint64_t cycles400 = days / 146097u;
-        uint32_t rem_days = static_cast<uint32_t>(days % 146097u);
-        uint32_t year = 1970u + static_cast<uint32_t>(cycles400) * 400u;
-        auto is_leap = [](uint32_t y) { return ((y % 4u) == 0u && (y % 100u) != 0u) || ((y % 400u) == 0u); };
-        for (uint32_t iter = 0; iter < 400u; ++iter) {
-            const uint32_t dy = is_leap(year) ? 366u : 365u;
-            if (rem_days < dy) break;
-            rem_days -= dy;
-            ++year;
-        }
-        static constexpr uint8_t kMd[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-        uint32_t month = 1u;
-        for (size_t m = 0; m < 12; ++m) {
-            uint32_t dm = kMd[m];
-            if (m == 1 && is_leap(year)) ++dm;
-            if (rem_days < dm) break;
-            rem_days -= dm;
-            ++month;
-        }
-        const uint32_t day = rem_days + 1u;
-
+        const abi::CivilTime c = abi::unix_to_civil(epoch);
         kern::String out;
-        out.fmt("epoch=%llu %u-%02u-%02u %02u:%02u:%02u UTC",
-                static_cast<unsigned long long>(epoch), year, month, day, hour, min, sec);
+        out.fmt("epoch=%llu %u-%02u-%02u %02u:%02u:%02u UTC", static_cast<unsigned long long>(epoch), c.year, c.month, c.day, c.hour, c.min, c.sec);
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kDevTime) {

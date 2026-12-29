@@ -50,9 +50,10 @@ uint32_t g_load_due = 500;    // tick of the next load sample
 // Runnable tasks, sampled every five seconds in units of 1/2048 task.
 uint32_t g_load_avg[3]{};
 uint64_t g_boot_epoch = 0;
-uint64_t g_rtc_base_secs = 0;
+uint64_t g_rtc_base_secs = 1767225600; // 2026, where the machine has no clock
+uint32_t g_clock_sets = 0;
+int32_t g_rtc_offset = 0;
 
-// Signed seconds added to a board's RTC at boot. Never alter the hardware clock.
 // Whether word stands alone on the command line
 static bool cmdline_word(const char* cmd, const char* word) {
     size_t len = 0;
@@ -66,6 +67,7 @@ static bool cmdline_word(const char* cmd, const char* word) {
     return false;
 }
 
+// Signed seconds added to a board's RTC
 static int32_t rtc_offset(const char* cmd) {
     constexpr char key[] = "rtc.offset=";
     while (cmd && *cmd) {
@@ -1903,10 +1905,8 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     g_hold_time = boot.timer_freq_hz / 4000u;
     g_clock_start = ops.timer_now();
     g_clock_due = g_clock_start + g_tick_interval;
-    if (g_hal->rtc_unix_secs) g_rtc_base_secs = g_hal->rtc_unix_secs();
-    const int32_t correction = rtc_offset(boot.cmdline);
-    if (g_rtc_base_secs && (correction >= 0 || g_rtc_base_secs > static_cast<uint32_t>(-correction)))
-        g_rtc_base_secs += correction;
+    g_rtc_offset = rtc_offset(boot.cmdline);
+    read_machine_clock();
 
     kwrite("[kern] krnl booting on %s (%u-bit) / %s " KRNL_VERSION KRNL_CONFIG " (" KRNL_GIT_REV ", " __DATE__ " " __TIME__ ")\n",
            boot.arch_name, boot.word_bits, boot.platform_name);

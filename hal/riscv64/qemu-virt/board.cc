@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "../common/platform.h"
+#include "../../common/goldfish_rtc.h"
 
 namespace {
 
@@ -40,13 +41,8 @@ void enter_virtio(hal::BootInfo& boot) {
     boot.net_irq = virtio_irq(boot.net_mmio_phys);
 }
 
-// TIME_LOW latches TIME_HIGH, in nanoseconds.
-uint64_t goldfish_secs() {
-    const uint32_t lo = *reinterpret_cast<const volatile uint32_t*>(riscv::phys_ptr(kGoldfishRtc + 0x00));
-    const uint32_t hi = *reinterpret_cast<const volatile uint32_t*>(riscv::phys_ptr(kGoldfishRtc + 0x04));
-    const uint64_t sec = ((static_cast<uint64_t>(hi) << 32) | lo) / 1000000000ULL;
-    return sec >= 1577836800ULL ? sec : 1767225600ULL;
-}
+uint64_t goldfish_secs() { return hal::goldfish_unix_secs(riscv::phys_ptr(kGoldfishRtc)); }
+void goldfish_set(uint64_t secs) { hal::goldfish_set_unix_secs(riscv::phys_ptr(kGoldfishRtc), secs); }
 
 } // namespace
 
@@ -60,4 +56,5 @@ constinit const riscv::Board riscv::kBoard{
     .node = find_virtio,
     .devices = enter_virtio,
     .rtc_secs = goldfish_secs,
+    .rtc_set_secs = goldfish_set,
 };

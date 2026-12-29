@@ -1693,6 +1693,12 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
         if (kcons_owner) g_kcons_waiting = false;
         const bool wake_klog = kcons_owner && (sqe.op_flags & abi::kIpcRecvWakeKlog) != 0;
         if (wake_klog && __atomic_load_n(&g_kcons_pending, __ATOMIC_ACQUIRE) != 0u) return ended(0);
+        const bool wake_clock = (sqe.op_flags & abi::kIpcRecvWakeClock) != 0;
+        t->blocked_clock = false;
+        if (wake_clock && t->clock_seen != g_clock_sets) {
+            t->clock_seen = g_clock_sets;
+            return ended(0);
+        }
         if ((sqe.op_flags & abi::kIpcRecvNoWait) != 0) {
             return ended(abi::kErrAgain); // Non-blocking poll for batched server drain
         }
@@ -1730,6 +1736,7 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
         t->blocked_irq = wake_irq;
         t->blocked_futex_va = futex.va;
         t->blocked_futex_shm = futex.shm;
+        t->blocked_clock = wake_clock;
         if (kcons_owner) g_kcons_waiting = wake_klog; // other servers' waits must not clear the console's
         if (!timed) {
             t->sleep_until = 0;

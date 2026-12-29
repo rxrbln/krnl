@@ -1688,9 +1688,8 @@ void atom_alarm_irq() {
     if (due & 2u) ipi_send(1);
 }
 
-uint64_t rtc_read_epoch() {
-    return hal::x86::cmos_rtc_read_epoch(inb, outb);
-}
+uint64_t rtc_unix_secs() { return hal::x86::cmos_rtc_unix_secs(inb, outb); }
+void rtc_set_unix_secs(uint64_t secs) { hal::x86::cmos_rtc_set_unix_secs(inb, outb, secs); }
 
 alignas(4096) uint8_t  g_iommu_devtab[hal::x86::AmdIommu::kDevTabBytes];
 alignas(4096) uint8_t  g_iommu_cmd[hal::x86::AmdIommu::kMaxUnits * hal::x86::AmdIommu::kCmdRingBytes];
@@ -5104,7 +5103,6 @@ void hold_low_ram() {
         .timer_now = timer_now,
         .clock_source = []() -> const char* { return g_hpet.active ? g_clock.source() : g_clock_from_pit ? "pit" : "tsc, no hpet"; },
         .timer_set_next = timer_set_next,
-        .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = aspace_create,
@@ -5156,9 +5154,8 @@ void hold_low_ram() {
         .aspace_query_page = aspace_query_page,
         .aspace_map_huge = aspace_map_huge,
         .prot_none_supported = true,
-        .rtc_unix_secs = []() -> uint64_t {
-            return hal::mc146818_unix_secs([](uint8_t reg) -> uint8_t { outb(kCmosIndex, reg); return inb(kCmosData); });
-        },
+        .rtc_unix_secs = rtc_unix_secs,
+        .rtc_set_unix_secs = rtc_set_unix_secs,
         .pci_route_irq = pci_route_irq,
         .irq_of_line = irq_of_line,
         .irq_set_mode = irq_set_mode,
