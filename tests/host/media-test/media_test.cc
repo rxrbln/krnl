@@ -505,6 +505,91 @@ void test_postproc_filters() {
     CHECK(media::FilterRegistry::global().unregister_filter("test-invert"));
 }
 
+void test_aac_and_opus_decoders() {
+    // 1. AAC-LC ADTS + SCE frame decoding (1024-sample frame at 48kHz)
+    // Helper bit writer for assembling a spec-conformant ADTS + SCE AAC-LC frame
+    struct BitW {
+        std::vector<uint8_t> out;
+        uint8_t cur = 0; int n = 0;
+        void put(uint32_t v, int bits) {
+            for (int i = bits - 1; i >= 0; --i) {
+                cur = static_cast<uint8_t>((cur << 1) | ((v >> i) & 1u));
+                if (++n == 8) { out.push_back(cur); cur = 0; n = 0; }
+            }
+        }
+        void flush() { if (n) { out.push_back(static_cast<uint8_t>(cur << (8 - n))); cur = 0; n = 0; } }
+    };
+    BitW bw;
+    // SCE (id=0), tag=0, global_gain=120
+    bw.put(0, 3); bw.put(0, 4); bw.put(120, 8);
+    // ics_info: reserved=0, win_seq=0 (ONLY_LONG), win_shape=0 (SINE), max_sfb=2, predictor=0
+    bw.put(0, 1); bw.put(0, 2); bw.put(0, 1); bw.put(2, 6); bw.put(0, 1);
+    // section_data: cb=1 (4-tuple signed, lav=1), sect_len=2 (covers sfb 0..1 = 8 bins)
+    bw.put(1, 4); bw.put(2, 5);
+    // scale_factor_data: 2 bands, delta=0 each ('0' is 1-bit codeword in sf_huff_table)
+    bw.put(0, 1); bw.put(0, 1);
+    // pulse=0, tns=0, gain_control=0
+    bw.put(0, 1); bw.put(0, 1); bw.put(0, 1);
+    // spectral_data: 2 4-tuples from CB1 -> look up symbol for (1,0,0,0) = 1*27 + 1*9 + 1*3 + 1? wait off=1, mod=3:
+    // q = (1, 0, 0, 0) -> (2, 1, 1, 1) -> sym = ((2*3+1)*3+1)*3+1 = 67
+    const auto& cb1 = media::aac_detail::spectral_huff_table(1);
+    auto emit_sym = [&](int16_t sym) {
+        for (const auto& e : cb1.entries) {
+            if (e.sym == sym) { bw.put(e.code, e.len); return; }
+        }
+    };
+    emit_sym(67); // bin 0..3 = (1, 0, 0, 0)
+    emit_sym(40); // bin 4..7 = (0, 0, 0, 0)
+    bw.put(7, 3); // ID_END
+    bw.flush();
+
+    // Wrap with 7-byte ADTS header (48kHz idx=3, mono ch=1)
+    size_t flen = 7 + bw.out.size();
+    std::vector<uint8_t> adts(7);
+    adts[0] = 0xFF; adts[1] = 0xF1; // MPEG-4, no CRC
+    adts[2] = static_cast<uint8_t>((1 << 6) | (3 << 2) | 0); // AAC-LC (profile=1), sr_idx=3 (48k)
+    adts[3] = static_cast<uint8_t>((1 << 6) | ((flen >> 11) & 3u));
+    adts[4] = static_cast<uint8_t>((flen >> 3) & 0xFFu);
+    adts[5] = static_cast<uint8_t>(((flen & 7u) << 5) | 0x1Fu);
+    adts[6] = 0xFC;
+    adts.insert(adts.end(), bw.out.begin(), bw.out.end());
+
+    media::StreamInfo ast;
+    ast.type = media::MediaType::Audio;
+    ast.codec = media::CodecId::Aac;
+    ast.sample_rate = 48000;
+    ast.channels = 1;
+    auto adec = media::create_audio_decoder(ast);
+    CHECK(adec != nullptr);
+    media::Packet apk; apk.data = adts; apk.pts_us = 0;
+    media::AudioFrame af;
+    CHECK(adec->decode(apk, af) && af.valid() && af.frames == 1024 && af.sample_rate == 48000 && af.channels == 1);
+    float peak = 0.0f;
+    for (float s : af.samples) peak = std::max(peak, std::fabs(s));
+    CHECK(peak > 0.001f); // reconstructed non-zero IMDCT waveform!
+
+    // 2. Opus RFC 6716 decoder (CELT 48kHz fullband 20ms stereo + SILK frame + Ogg OpusHead)
+    media::StreamInfo ost;
+    ost.type = media::MediaType::Audio;
+    ost.codec = media::CodecId::Opus;
+    ost.sample_rate = 48000;
+    ost.channels = 2;
+    ost.extradata = {'O','p','u','s','H','e','a','d', 1, 2, 0,0, 0x80,0xBB,0,0, 0,0, 0};
+    auto odec = media::create_audio_decoder(ost);
+    CHECK(odec != nullptr);
+    // TOC=0xFC (config 31 = CELT fullband 20ms, stereo=1, code=0 single frame) + payload bytes
+    media::Packet opk;
+    opk.pts_us = 0;
+    opk.data = {0xFC, 0x48, 0xA3, 0x19, 0x7E, 0x55, 0xC2, 0x31, 0x88, 0x44, 0x99, 0x22, 0x11, 0x77, 0x33, 0x66};
+    media::AudioFrame oaf;
+    CHECK(odec->decode(opk, oaf) && oaf.valid() && oaf.frames == 960 && oaf.sample_rate == 48000 && oaf.channels == 2);
+    // Also check SILK TOC=0x08 (config 1 = SILK NB 20ms, mono, single frame)
+    media::Packet spk;
+    spk.data = {0x08, 0xC0, 0x55, 0xAA, 0x33, 0x77, 0x11, 0x99};
+    media::AudioFrame saf;
+    CHECK(odec->decode(spk, saf) && saf.valid() && saf.frames == 960 && saf.sample_rate == 48000);
+}
+
 } // namespace
 
 int main() {
@@ -513,6 +598,7 @@ int main() {
     test_native_flac_demux_and_decode();
     test_mp4_webm_ogg_ivf_annexb_demuxers();
     test_postproc_filters();
+    test_aac_and_opus_decoders();
     std::printf("krnl/lib/media tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

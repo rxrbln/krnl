@@ -571,10 +571,21 @@ public:
     }
 };
 
+} // namespace media
+
+#include "media/audio_aac.h"
+#include "media/audio_opus.h"
+
+namespace media {
+
 inline std::unique_ptr<AudioDecoder> create_audio_decoder(const StreamInfo& stream) {
     std::unique_ptr<AudioDecoder> dec;
     if (stream.codec == CodecId::Flac) {
         dec = std::make_unique<FlacAudioDecoder>();
+    } else if (stream.codec == CodecId::Aac) {
+        dec = std::make_unique<AacAudioDecoder>();
+    } else if (stream.codec == CodecId::Opus) {
+        dec = std::make_unique<OpusAudioDecoder>();
     } else {
         dec = std::make_unique<PcmAudioDecoder>();
     }
