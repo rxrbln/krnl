@@ -584,7 +584,8 @@ void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, bool was_encrypt
     if (is_pairwise && !has_mic && !has_install) {
         if (!s->have_pmk) return;
         if (s->state == WifiState::kConnected && !was_encrypted) return;
-        if (!fill_random(s, s->snonce, 32)) return; // the AP repeats the message
+        const bool repeated = s->ptk_fresh && crypto::equal(nonce, s->anonce, 32);
+        if (!repeated && !fill_random(s, s->snonce, 32)) return; // the AP repeats the message
         __builtin_memcpy(s->anonce, nonce, 32);
         const size_t ptk_len = (s->pairwise_cipher == WifiCipher::kTkip) ? 64u : 48u;
         // Derive into pending_ptk so a spoofed/unauthenticated M1 never clobbers the active s->ptk.
