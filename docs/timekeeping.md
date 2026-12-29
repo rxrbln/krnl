@@ -1,5 +1,7 @@
 # System clock
 
+Copyright (C) 2026 René Rebe <rene@exactco.de>
+
 `HalOps::timer_now()` is the only clock of the kernel: deadlines, ticks, uptime and `clock_gettime()` come from it. Its rate is
 `BootInfo::timer_freq_hz`. `HalOps::clock_source()` names what it reads. The kernel logs that at boot and when it changes:
 
