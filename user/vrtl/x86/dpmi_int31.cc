@@ -44,8 +44,8 @@ void Dpmi::int31(abi::x86::VmRegs& g) {
                 constexpr char kVendor[] = "vrtl DPMI 1.0";
                 memcpy(info + 2, kVendor, sizeof(kVendor));
                 _vm.copy_to(buf, info, sizeof(info));
-                // Bit 0: Page Accessed/Dirty, Bit 2: Device Mapping, Bit 3: Conventional Memory Mapping, Bit 4: Demand Zero Fill
-                low(g.rax, 0x001Du), low(g.rcx, 0), low(g.rdx, 0);
+                // Bit 0: Page Accessed/Dirty, Bit 4: Demand Zero Fill
+                low(g.rax, 0x0011u), low(g.rcx, 0), low(g.rdx, 0);
             }
         } else {
             error = kUnsupported;
@@ -122,6 +122,7 @@ uint16_t Dpmi::translate(abi::x86::VmRegs& g) {
     auto index_register = [&](uint64_t& r, uint32_t v) { _wide ? void(r = v) : low(r, v); };
     switch (g.rax & 0xFFu) {
     case 0x03:
+        if (!descriptor(g.ds.selector) || !descriptor(g.es.selector)) return 0x8022;
         for (uint32_t i = 0; i < kDpmiCallbacks; ++i) {
             Callback& c = _callbacks[i];
             if (c.code.selector) continue;

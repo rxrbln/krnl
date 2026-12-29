@@ -452,7 +452,7 @@ uint32_t Win::heap_alloc(uint32_t size, bool zero) {
             _heap_by_va[va + sz] = ridx;
             heap_free_link(ridx);
         }
-        if (zero) memset(_base + va, 0, sz);
+        if (zero) memset(_base + va, 0, _heap_nodes[found].size);
         return va;
     }
 

@@ -7,12 +7,14 @@
 #include "libc/string.h"
 #include "machine.h"
 
+#include <algorithm>
+
 namespace vrtl {
 
 uint32_t HighMemory::allocate(uint64_t bytes, Owner owner) {
     if (!bytes || bytes > 0xFFFFF000u) return 0;
     bytes = (bytes + kPage - 1u) & ~uint64_t{kPage - 1u};
-    const uint64_t limit = _vm.ram_size() < 0x100000000ull ? _vm.ram_size() : 0x100000000ull;
+    const uint64_t limit = _vm.ram_low_size();
     if (bytes > limit) return 0;
     uint64_t at = kRealMemory;
     size_t i = 0;
@@ -22,10 +24,31 @@ uint32_t HighMemory::allocate(uint64_t bytes, Owner owner) {
     return static_cast<uint32_t>(at);
 }
 
+uint32_t HighMemory::allocate_at(uint32_t addr, uint64_t bytes, Owner owner) {
+    if (!bytes || bytes > 0xFFFFF000u || (addr & (kPage - 1u)) != 0u || addr < kRealMemory) return 0;
+    bytes = (bytes + kPage - 1u) & ~uint64_t{kPage - 1u};
+    const uint64_t limit = _vm.ram_low_size();
+    if (uint64_t{addr} > limit || bytes > limit - addr) return 0;
+    const uint64_t req_end = uint64_t{addr} + bytes;
+    const auto it = std::lower_bound(_blocks.begin(), _blocks.end(), addr, [](const Block& b, uint32_t a) { return b.base < a; });
+    if (it != _blocks.begin()) {
+        const Block& prev = *(it - 1);
+        if (uint64_t{prev.base} + prev.size > addr) return 0;
+    }
+    if (it != _blocks.end() && it->base < req_end) return 0;
+    _blocks.insert(it, Block{addr, static_cast<uint32_t>(bytes), owner});
+    return addr;
+}
+
 size_t HighMemory::find(uint32_t base) const {
-    size_t i = 0;
-    while (i < _blocks.size() && _blocks[i].base != base) ++i;
-    return i;
+    const auto it = std::lower_bound(_blocks.begin(), _blocks.end(), base, [](const Block& b, uint32_t a) { return b.base < a; });
+    if (it != _blocks.end() && it->base == base) return static_cast<size_t>(it - _blocks.begin());
+    return _blocks.size();
+}
+
+bool HighMemory::owns(uint32_t base, Owner owner) const {
+    const size_t i = find(base);
+    return i < _blocks.size() && _blocks[i].owner == owner;
 }
 
 bool HighMemory::free(uint32_t base) {
@@ -53,9 +76,8 @@ uint32_t HighMemory::resize(uint32_t base, uint64_t bytes) {
     const uint8_t* const src = _vm.at(base, kept);
     if (!dst || !src) {
         if (to) free(to);
-        size_t at = 0;
-        while (at < _blocks.size() && _blocks[at].base < b.base) ++at;
-        _blocks.insert(_blocks.begin() + static_cast<ptrdiff_t>(at), b);
+        const auto ins = std::lower_bound(_blocks.begin(), _blocks.end(), b.base, [](const Block& x, uint32_t a) { return x.base < a; });
+        _blocks.insert(ins, b);
         return 0;
     }
     if (to != base) memmove(dst, src, kept);
@@ -63,19 +85,21 @@ uint32_t HighMemory::resize(uint32_t base, uint64_t bytes) {
 }
 
 uint32_t HighMemory::largest() const {
+    const uint64_t limit = _vm.ram_low_size();
     uint64_t at = kRealMemory, most = 0;
     for (const Block& b : _blocks) {
         if (b.base - at > most) most = b.base - at;
         at = uint64_t{b.base} + b.size;
     }
-    if (_vm.ram_size() > at && _vm.ram_size() - at > most) most = _vm.ram_size() - at;
+    if (limit > at && limit - at > most) most = limit - at;
     return static_cast<uint32_t>(most < 0xFFFFF000u ? most : 0xFFFFF000u);
 }
 
 uint64_t HighMemory::free_bytes() const {
+    const uint64_t limit = _vm.ram_low_size();
     uint64_t used = 0;
     for (const Block& b : _blocks) used += b.size;
-    return _vm.ram_size() > kRealMemory + used ? _vm.ram_size() - kRealMemory - used : 0;
+    return limit > kRealMemory + used ? limit - kRealMemory - used : 0;
 }
 
 } // namespace vrtl

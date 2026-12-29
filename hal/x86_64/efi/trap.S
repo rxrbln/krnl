@@ -1053,6 +1053,7 @@ hal_user32_trap_common:
     swapgs
 .Luser32_r0_noswap:
     popq %rax
+    movq (%rsp), %r8           /* pushed u32_vec */
     mov $0x10, %ax
     mov %ax, %ds
     mov %ax, %es
@@ -1063,7 +1064,27 @@ hal_user32_trap_common:
     movq $0, %gs:32
     movq %rcx, %cr3
     movq %rdx, %rsp
-    xor %eax, %eax             /* return nullptr -> #GP exit */
+    xor %eax, %eax             /* default nullptr -> #GP exit */
+    cmpq $2, %r8               /* NMI? */
+    je .Luser32_r0_host_vec
+    cmpq $8, %r8               /* #DF? */
+    je .Luser32_r0_host_vec
+    cmpq $18, %r8              /* #MC? */
+    jne .Luser32_ret
+.Luser32_r0_host_vec:
+    movq %r8, %rax             /* small integer 1..255 -> deferred host exception */
+    cmpq $2, %r8
+    jne .Luser32_ret
+    /* Unblock hardware NMI latch via self-targeting iretq before returning. */
+    movq %rsp, %rcx
+    pushq $0x10
+    pushq %rcx
+    pushfq
+    pushq $0x08
+    lea .Luser32_ret(%rip), %rcx
+    pushq %rcx
+    iretq
+.Luser32_ret:
     popfq
     popq %r15
     popq %r14
@@ -1111,18 +1132,19 @@ hal_user32_trap_common:
     mov %ax, %fs
 
     movq %rsp, %rax            /* return User32TrapFrame* (kDirectBase-aliased) */
+    movq 152(%rsp), %r8        /* f->vector */
     movq %gs:40, %rcx          /* host_cr3 */
     movq %gs:32, %rdx          /* host_rsp */
     movq $0, %gs:32
     movq %rcx, %cr3            /* restore host page tables */
     movq %rdx, %rsp            /* restore original host stack */
-    popfq
-    popq %r15
-    popq %r14
-    popq %r13
-    popq %r12
-    popq %rsi
-    popq %rdi
-    popq %rbp
-    popq %rbx
-    ret
+    cmpq $2, %r8               /* NMI from Ring 3? Unblock hardware NMI latch */
+    jne .Luser32_ret
+    movq %rsp, %rcx
+    pushq $0x10
+    pushq %rcx
+    pushfq
+    pushq $0x08
+    lea .Luser32_ret(%rip), %rcx
+    pushq %rcx
+    iretq

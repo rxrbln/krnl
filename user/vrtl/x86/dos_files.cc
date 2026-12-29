@@ -435,7 +435,7 @@ bool Dos::mscdex() {
         if (!_vm.at(req, 18)) return set_flag(kEflagsCf, true), true;
         const uint8_t cmd = _vm.get<uint8_t>(req + 2u);
         uint16_t status = 0x0100u; // DONE
-        if (_cdda_playing && !_cdda_paused) status |= 0x0200u; // BUSY (audio playing)
+        if (cdda_playing()) status |= 0x0200u; // BUSY (audio playing)
         if (cmd == 3) { // IOCTL_INPUT
             const uint32_t xfer = linear(_vm.get<uint16_t>(req + 16u), _vm.get<uint16_t>(req + 14u));
             const uint8_t sub = _vm.get<uint8_t>(xfer);
@@ -457,20 +457,26 @@ bool Dos::mscdex() {
                 _vm.put(xfer + 2u, lba_to_msf_bcd(start));
                 _vm.put(xfer + 6u, ctrl);
             } else if (sub == 12) { // Audio Q-Channel Info
+                uint32_t cur_lba = 0;
+                {
+                    Guard g(_cdda_mutex);
+                    cur_lba = _cdda_cur_lba;
+                }
                 uint8_t trk = first_trk;
                 uint32_t rel = 0;
                 for (const CueTrack& t : dp->tracks)
-                    if (_cdda_cur_lba >= t.start_lba && _cdda_cur_lba < t.start_lba + t.length_lba) {
-                        trk = t.number, rel = _cdda_cur_lba - t.start_lba;
+                    if (cur_lba >= t.start_lba && cur_lba < t.start_lba + t.length_lba) {
+                        trk = t.number, rel = cur_lba - t.start_lba;
                         break;
                     }
-                const uint32_t rmsf = lba_to_msf_bcd(rel), amsf = lba_to_msf_bcd(_cdda_cur_lba);
+                const uint32_t rmin = rel / (75u * 60u), rsec = (rel / 75u) % 60u, rfrm = rel % 75u;
+                const uint32_t amsf = lba_to_msf_bcd(cur_lba);
                 _vm.put(xfer + 1u, uint8_t{0x01});
                 _vm.put(xfer + 2u, trk);
                 _vm.put(xfer + 3u, uint8_t{1});
-                _vm.put(xfer + 4u, static_cast<uint8_t>(rmsf >> 16));
-                _vm.put(xfer + 5u, static_cast<uint8_t>(rmsf >> 8));
-                _vm.put(xfer + 6u, static_cast<uint8_t>(rmsf));
+                _vm.put(xfer + 4u, static_cast<uint8_t>(rmin));
+                _vm.put(xfer + 5u, static_cast<uint8_t>(rsec));
+                _vm.put(xfer + 6u, static_cast<uint8_t>(rfrm));
                 _vm.put(xfer + 7u, uint8_t{0});
                 _vm.put(xfer + 8u, static_cast<uint8_t>(amsf >> 16));
                 _vm.put(xfer + 9u, static_cast<uint8_t>(amsf >> 8));
@@ -478,8 +484,8 @@ bool Dos::mscdex() {
             } else if (sub == 15) { // Audio Status Info
                 Guard g(_cdda_mutex);
                 _vm.put(xfer + 1u, static_cast<uint16_t>(_cdda_paused ? 1u : 0u));
-                _vm.put(xfer + 3u, _cdda_cur_lba);
-                _vm.put(xfer + 7u, _cdda_end_lba);
+                _vm.put(xfer + 3u, lba_to_msf_bcd(_cdda_cur_lba));
+                _vm.put(xfer + 7u, lba_to_msf_bcd(_cdda_end_lba));
             }
         } else if (cmd == 132 && _vm.at(req, 22)) { // Play Audio
             const uint8_t addr_mode = _vm.get<uint8_t>(req + 13u);
@@ -498,20 +504,24 @@ bool Dos::mscdex() {
                 _cdda_sample_pos = uint64_t{start} * 588u;
                 _cdda_sample_end = uint64_t{_cdda_end_lba} * 588u;
                 _cdda_frac = 0;
-                _cdda_playing = nsec > 0, _cdda_paused = false;
+                __atomic_store_n(&_cdda_playing, nsec > 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&_cdda_paused, false, __ATOMIC_RELEASE);
             }
             if (nsec > 0 && _machine && _machine->sound()) _machine->sound()->notify_extra(now_ns());
             status = 0x0300u;
         } else if (cmd == 133) { // Stop / Pause Audio
             Guard g(_cdda_mutex);
-            if (_cdda_playing && !_cdda_paused) _cdda_paused = true;
-            else _cdda_playing = _cdda_paused = false;
+            if (_cdda_playing && !_cdda_paused) __atomic_store_n(&_cdda_paused, true, __ATOMIC_RELEASE);
+            else {
+                __atomic_store_n(&_cdda_playing, false, __ATOMIC_RELEASE);
+                __atomic_store_n(&_cdda_paused, false, __ATOMIC_RELEASE);
+            }
             status = 0x0100u;
         } else if (cmd == 136) { // Resume Audio
             bool resumed = false;
             {
                 Guard g(_cdda_mutex);
-                if (_cdda_playing) _cdda_paused = false, status = 0x0300u, resumed = true;
+                if (_cdda_playing) __atomic_store_n(&_cdda_paused, false, __ATOMIC_RELEASE), status = 0x0300u, resumed = true;
             }
             if (resumed && _machine && _machine->sound()) _machine->sound()->notify_extra(now_ns());
         }
@@ -528,29 +538,28 @@ void Dos::mix_cdda(int32_t* stereo_accum, size_t frames, uint32_t rate) {
     const Drive& d = _drives[_cdda_drive];
     constexpr uint64_t kCdRate = 44100u;
     const uint64_t step = (kCdRate << 16) / rate;
-    int16_t sector_pcm[588 * 2]{};
-    uint32_t cached_lba = ~0u;
     for (size_t i = 0; i < frames; ++i) {
         if (_cdda_sample_pos >= _cdda_sample_end) {
-            _cdda_playing = false;
+            __atomic_store_n(&_cdda_playing, false, __ATOMIC_RELEASE);
             break;
         }
         const uint32_t lba = static_cast<uint32_t>(_cdda_sample_pos / 588u);
         const uint32_t s_in = static_cast<uint32_t>(_cdda_sample_pos % 588u);
         _cdda_cur_lba = lba;
-        if (lba != cached_lba) {
-            memset(sector_pcm, 0, sizeof(sector_pcm));
+        if (lba != _cdda_cache_lba || _cdda_drive != _cdda_cache_drive) {
+            memset(_cdda_cache_pcm, 0, sizeof(_cdda_cache_pcm));
             for (const CueTrack& t : d.tracks) {
                 if (t.audio && t.fd >= 0 && lba >= t.start_lba && lba < t.start_lba + t.length_lba) {
                     const off_t off = static_cast<off_t>(t.byte_offset + uint64_t{lba - t.start_lba} * 2352u);
-                    (void)pread(t.fd, sector_pcm, 2352, off);
+                    (void)pread(t.fd, _cdda_cache_pcm, 2352, off);
                     break;
                 }
             }
-            cached_lba = lba;
+            _cdda_cache_lba = lba;
+            _cdda_cache_drive = _cdda_drive;
         }
-        stereo_accum[i * 2] += sector_pcm[s_in * 2];
-        stereo_accum[i * 2 + 1] += sector_pcm[s_in * 2 + 1];
+        stereo_accum[i * 2] += _cdda_cache_pcm[s_in * 2];
+        stereo_accum[i * 2 + 1] += _cdda_cache_pcm[s_in * 2 + 1];
         _cdda_frac += step;
         _cdda_sample_pos += _cdda_frac >> 16;
         _cdda_frac &= 0xFFFFu;

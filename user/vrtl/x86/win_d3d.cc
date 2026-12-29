@@ -1552,6 +1552,8 @@ void emit_d3d_vertices(Win& win, Win::D3dState& st, uint32_t gl_w, uint32_t gl_h
     }
 
     const GLenum gl_pt = d3d_prim_to_gl(pt);
+    const uint32_t tex0_fmt = (fvf >> 16u) & 3u;
+    const uint32_t tex0_comps = (tex0_fmt == 3u) ? 1u : 2u;
     glBindBuffer(GL_ARRAY_BUFFER, 0u);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0u);
     glClientActiveTexture(GL_TEXTURE0);
@@ -1598,7 +1600,7 @@ void emit_d3d_vertices(Win& win, Win::D3dState& st, uint32_t gl_w, uint32_t gl_h
         }
         if (tex_on) {
             glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-            glTexCoordPointer(2, GL_FLOAT, static_cast<GLsizei>(stride), vbase + off_tex0);
+            glTexCoordPointer(static_cast<GLint>(tex0_comps), GL_FLOAT, static_cast<GLsizei>(stride), vbase + off_tex0);
         }
         glDrawArrays(gl_pt, 0, static_cast<GLsizei>(vcount));
     } else {
@@ -1641,7 +1643,14 @@ void emit_d3d_vertices(Win& win, Win::D3dState& st, uint32_t gl_w, uint32_t gl_h
                     }
                     if (has_norm) memcpy(&st.va_norm[static_cast<size_t>(k) * 3u], vp + off_norm, 12u);
                     if (has_diff) st.va_col[k] = pack_bgra_to_rgba(vp, off_diff);
-                    if (tex_on)   memcpy(&st.va_uv[static_cast<size_t>(k) * 2u], vp + off_tex0, 8u);
+                    if (tex_on) {
+                        if (tex0_comps == 1u) {
+                            memcpy(&st.va_uv[static_cast<size_t>(k) * 2u], vp + off_tex0, 4u);
+                            st.va_uv[static_cast<size_t>(k) * 2u + 1u] = 0.0f;
+                        } else {
+                            memcpy(&st.va_uv[static_cast<size_t>(k) * 2u], vp + off_tex0, 8u);
+                        }
+                    }
                     ++k;
                 }
                 glVertexPointer(static_cast<GLint>(pos_comp), GL_FLOAT, 0, st.va_pos.data());
@@ -1682,7 +1691,7 @@ void emit_d3d_vertices(Win& win, Win::D3dState& st, uint32_t gl_w, uint32_t gl_h
                 }
                 if (tex_on) {
                     glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-                    glTexCoordPointer(2, GL_FLOAT, static_cast<GLsizei>(stride), vptr + off_tex0);
+                    glTexCoordPointer(static_cast<GLint>(tex0_comps), GL_FLOAT, static_cast<GLsizei>(stride), vptr + off_tex0);
                 }
                 const uint16_t* idx_ptr = indices;
                 if (!all_valid || base_vi != 0u) {

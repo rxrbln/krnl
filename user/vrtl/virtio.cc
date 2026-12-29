@@ -94,7 +94,7 @@ bool Virtqueue::ensure_rings(Vm& vm) {
     uint8_t* const dp = vm.at(desc, desc_bytes);
     uint8_t* const ap = vm.at(avail, avail_bytes);
     uint8_t* const up = vm.at(used, used_bytes);
-    if (!dp || !ap || !up) {
+    if (!dp || !ap || !up || (vm.has_shown() && vm.is_readonly_shown(used, used_bytes))) {
         invalidate();
         return false;
     }
@@ -149,7 +149,8 @@ bool Virtqueue::pop(Vm& vm, Chain& chain) {
         if (d_len > most_bytes || chain._readable + chain._writable > most_bytes - d_len) break;
         uint8_t* data = vm.at(d_addr, d_len);
         const bool writable = (d_flags & kVringDescFWrite) != 0u;
-        if (!data || (!writable && chain._writable) || !chain._spans.push({data, d_len})) break;
+        if (!data || (writable && d_len > 0u && vm.has_shown() && vm.is_readonly_shown(d_addr, d_len)) ||
+            (!writable && chain._writable) || !chain._spans.push({data, d_len})) break;
         (writable ? chain._writable : chain._readable) += d_len;
         if (!writable) chain._first_writable = chain._spans.size();
         if (!(d_flags & kVringDescFNext)) return true;

@@ -159,10 +159,19 @@ template <class Memory> struct Vm86Monitor {
             out_byte = code_base[gpa & 0xFFFu];
             return true;
         };
-        if (!fetch_code(start, op)) return fail(abi::kVmExitMmio);
-        const bool wide = op == 0x66u;
-        if (wide && !fetch_code(start + ++len, op)) return fail(abi::kVmExitMmio);
-        ++len;
+        bool wide = false;
+        while (len < 15u) {
+            if (!fetch_code(start + len, op)) return fail(abi::kVmExitMmio);
+            ++len;
+            if (op == 0x66u) {
+                wide = true;
+                continue;
+            }
+            if (op == 0x67u || (op & 0xE7u) == 0x26u || op == 0x64u || op == 0x65u) continue;
+            break;
+        }
+        if (len >= 15u && (op == 0x66u || op == 0x67u || (op & 0xE7u) == 0x26u || op == 0x64u || op == 0x65u))
+            return fail(abi::kVmExitVendor);
         // PUSHF, POPF and IRET take words, or with an operand size prefix doublewords whose upper half is 0 or ignored.
         const uint32_t slot = wide ? 4u : 2u;
         uint32_t popped = 0;
@@ -261,11 +270,10 @@ template <class Memory> struct Vm86Monitor {
         }
         }
         ip = (start + len) & 0xFFFFu;
-        if (step && (io || out->reason == abi::kVmExitNone) && !interrupt(hw::kVecDb)) {
-            if (io) ip = start;
-            return fail(abi::kVmExitMmio);
+        if (out->reason == abi::kVmExitNone) {
+            if (step && !interrupt(hw::kVecDb)) return fail(abi::kVmExitMmio);
+            return true;
         }
-        if (out->reason == abi::kVmExitNone) return true;
         out->insn_len = static_cast<uint8_t>(len);
         return false;
     }

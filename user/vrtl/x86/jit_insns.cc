@@ -860,21 +860,27 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             const Value r = _b.op(which == 0 ? ::Op::RotL : ::Op::RotR, a, cnt, bits);
             put(p, bytes, r, in.rex);
             if (!flags_dead) {
-                settle_rflags();
-                Block *const nz = _b.block(), *const done = _b.block();
-                _b.br(is(::Op::Ne, cnt, _b.c(0)), nz, done, RirBuilder::kLikely);
-                _b.bb = nz;
-                const Value cf = which == 0 ? _b.op(::Op::And, r, _b.c(1)) : top(r, bytes);
-                const Value of = which == 0 ? _b.op(::Op::Xor, top(r, bytes), cf)
-                                            : _b.op(::Op::Xor, top(r, bytes), _b.op(::Op::And, _b.op(::Op::ShrL, r, _b.c(bits - 2u)), _b.c(1)));
-                const size_t rf_off = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
-                const Value rf = _b.op(::Op::And, kept(4, rf_off), _b.c(~static_cast<uint32_t>(hw::kEflagsCf | hw::kEflagsOf)));
-                keep(4, rf_off, _b.op(::Op::Or, rf, _b.op(::Op::Or, cf, _b.op(::Op::Shl, of, _b.c(11)))));
-                _b.br(done);
-                _b.bb = done;
-                _env.flags = {};
-                _env.reach_flags = {};
-                _env.flags_dirty = false;
+                if (!(live_flags & ~kCf)) {
+                    const Value rot_cf = which == 0 ? _b.op(::Op::And, r, _b.c(1)) : top(r, bytes);
+                    const Value cf = _b.select(is(::Op::Ne, cnt, _b.c(0)), rot_cf, carry());
+                    set_flags({FlagOp::kProduct, static_cast<uint8_t>(bytes), cf, nullptr, nullptr, nullptr});
+                } else {
+                    settle_rflags();
+                    Block *const nz = _b.block(), *const done = _b.block();
+                    _b.br(is(::Op::Ne, cnt, _b.c(0)), nz, done, RirBuilder::kLikely);
+                    _b.bb = nz;
+                    const Value cf = which == 0 ? _b.op(::Op::And, r, _b.c(1)) : top(r, bytes);
+                    const Value of = which == 0 ? _b.op(::Op::Xor, top(r, bytes), cf)
+                                                : _b.op(::Op::Xor, top(r, bytes), _b.op(::Op::And, _b.op(::Op::ShrL, r, _b.c(bits - 2u)), _b.c(1)));
+                    const size_t rf_off = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
+                    const Value rf = _b.op(::Op::And, kept(4, rf_off), _b.c(~static_cast<uint32_t>(hw::kEflagsCf | hw::kEflagsOf)));
+                    keep(4, rf_off, _b.op(::Op::Or, rf, _b.op(::Op::Or, cf, _b.op(::Op::Shl, of, _b.c(11)))));
+                    _b.br(done);
+                    _b.bb = done;
+                    _env.flags = {};
+                    _env.reach_flags = {};
+                    _env.flags_dirty = false;
+                }
             }
             return true;
         }
@@ -2062,8 +2068,6 @@ bool Lowering::plain_sse(const JitInsn& n) {
             return true;
         }
         if (dst_sd || src_sd || dst_ss || src_ss) {
-            if (src_sd) _b.fstore(8, xmm_ptr(src), _b.fload(8, _xmm_slot[src]));
-            else if (src_ss) _b.fstore(4, xmm_ptr(src), _b.fload(4, _xmm_slot[src]));
             if (dst_sd && src_sd) {
                 _b.fstore(8, _xmm_slot[dst], _b.fload(8, _xmm_slot[src]));
                 keep(8, xmm_off(dst) + 8u, kept(8, xmm_off(src) + 8u));
@@ -2072,6 +2076,8 @@ bool Lowering::plain_sse(const JitInsn& n) {
                 keep(4, xmm_off(dst) + 4u, kept(4, xmm_off(src) + 4u));
                 keep(8, xmm_off(dst) + 8u, kept(8, xmm_off(src) + 8u));
             } else {
+                if (src_sd) _b.fstore(8, xmm_ptr(src), _b.fload(8, _xmm_slot[src]));
+                else if (src_ss) _b.fstore(4, xmm_ptr(src), _b.fload(4, _xmm_slot[src]));
                 const Value lo = kept(8, xmm_off(src)), hi = kept(8, xmm_off(src) + 8u);
                 keep(8, xmm_off(dst), lo);
                 keep(8, xmm_off(dst) + 8u, hi);

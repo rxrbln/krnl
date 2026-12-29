@@ -676,6 +676,9 @@ private:
     uint32_t u32_release_dc(Machine&, abi::x86::VmRegs&);
     uint32_t u32_begin_paint(Machine&, abi::x86::VmRegs&);
     uint32_t u32_end_paint(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_set_capture(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_release_capture(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_capture(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_active_window(Machine&, abi::x86::VmRegs&);
     uint32_t u32_set_window_long_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_window_long_a(Machine&, abi::x86::VmRegs&);
@@ -1455,7 +1458,9 @@ private:
     uint32_t _main_hwnd = 0;
     uint32_t _active_hwnd = 0;
     uint32_t _focus_hwnd = 0;
+    uint32_t _capture_hwnd = 0;
     uint32_t _desktop_hwnd = 0;
+    uint32_t _paint_depth = 0;
     uint32_t _createstruct_pool_va = 0;
     uint32_t _createstruct_slot = 0;
     int32_t _cursor_x = 320, _cursor_y = 240;

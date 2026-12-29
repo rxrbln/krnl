@@ -576,7 +576,8 @@ bool Window::show(Picture& p, bool consume, uint32_t dirty_y0, uint32_t dirty_y1
             const size_t row_bytes = size_t{p.width} * (is16 ? 2u : 4u);
             auto* dst_base = static_cast<uint8_t*>(_pending.data());
             const auto* src_base = static_cast<const uint8_t*>(p.data());
-            if (merge_partial || (partial && (!_has_pending || _pending_dirty.active))) {
+            const bool need_full_copy = !same_dims || ((_pipe_filter.ready() || _sw_filter_active) && !_has_pending);
+            if (!need_full_copy && (merge_partial || (partial && (!_has_pending || _pending_dirty.active)))) {
                 if (req_bands) {
                     const uint32_t band_h = (p.height + 63u) >> 6;
                     for (uint64_t rem = dirty_bands; rem;) {

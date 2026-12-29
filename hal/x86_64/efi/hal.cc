@@ -2247,7 +2247,7 @@ bool user32_map_op(User32Vm& vm, uint64_t gpa, hal::PhysAddr hpa, size_t pages, 
             if (hpa == 0) continue;
             return false;
         }
-        *pte = hpa ? ((hpa + static_cast<uint64_t>(i) * 4096ULL) | 0x5ULL | (writable ? 0x2ULL : 0ULL)) : 0ULL;
+        __atomic_store_n(pte, hpa ? ((hpa + static_cast<uint64_t>(i) * 4096ULL) | 0x5ULL | (writable ? 0x2ULL : 0ULL)) : 0ULL, __ATOMIC_RELEASE);
     }
     return true;
 }
@@ -2545,6 +2545,12 @@ bool user32_run(User32Vm& vm, bool window, abi::VmExit* out, uint32_t* deferred_
 
         const uint64_t entry_rip = vm.regs.rip, entry_cs = vm.regs.cs;
         User32TrapFrame* f = hal_user32_enter(regs_hi, vm_cr3, host_cr3);
+        const uintptr_t raw_f = reinterpret_cast<uintptr_t>(f);
+        if (raw_f > 0u && raw_f < 256u) {
+            if (deferred_host_vec) *deferred_host_vec = static_cast<uint32_t>(raw_f);
+            out->reason = abi::kVmExitIntr;
+            return true;
+        }
         if (!f) {
             out->reason = abi::kVmExitFault;
             out->mmio_gpa = hw::kVecGp;
@@ -2670,10 +2676,11 @@ bool user32_run_op(User32Vm& vm, abi::VmRun* run) {
     if (run->event & abi::kVmEventValid) return false;
     uint32_t deferred_host_vec = 0u;
     const bool ok = user32_run(vm, (run->flags & abi::kVmRunIrqWindow) != 0, &run->exit, &deferred_host_vec);
-    // User32Guard has restored host IDT/GDT/CR3/GS; deliver deferred host NMI/#MC and pending IRQs/IPIs.
+    // User32Guard has restored host IDT/GDT/CR3/GS; deliver deferred host NMI/#MC.
+    // Pending host IRQs/IPIs are drained on syscall exit (after handle_ring_enter finishes)
+    // so on_timer_tick() cannot call schedule_next() while inside ring_enter/vm_run.
     if (deferred_host_vec == hw::kVecNmi) asm volatile("int $2");
     else if (deferred_host_vec == hw::kVecMc) asm volatile("int $18");
-    (void)drain_user32_pending(this_cpu());
     run->rax = vm.regs.rax;
     run->rbx = vm.regs.rbx;
     run->rcx = vm.regs.rcx;
@@ -2690,7 +2697,7 @@ hal::Vm* vm_create_op(uint32_t flags) {
         if (g_amd_svm.available) return g_amd_svm.create_vm();
         return g_intel_vmx.create_vm();
     }
-    if ((flags & ~abi::kVmCreateUser32) != 0u) return nullptr;
+    if (flags != abi::kVmCreateUser32) return nullptr;
     return user32_create_vm();
 }
 
@@ -2924,7 +2931,7 @@ bool sync_nested_to_iommu(uint64_t table_pa, int level, uint64_t gpa_base, int32
                                  : g_intel_vtd.map_range(domain, gpa, addr, count, true, wr);
     };
     for (size_t i = 0; i < 512u;) {
-        const uint64_t e = entries[i];
+        const uint64_t e = __atomic_load_n(&entries[i], __ATOMIC_ACQUIRE);
         if ((e & 1ULL) == 0) {
             ++i;
             continue;
@@ -2935,7 +2942,7 @@ bool sync_nested_to_iommu(uint64_t table_pa, int level, uint64_t gpa_base, int32
         if (level == 0) {
             size_t run = 1u;
             while (i + run < 512u) {
-                const uint64_t ne = entries[i + run];
+                const uint64_t ne = __atomic_load_n(&entries[i + run], __ATOMIC_ACQUIRE);
                 if ((ne & 1ULL) == 0 || ((ne & 2ULL) != 0) != writable ||
                     (ne & 0x000FFFFFFFFFF000ULL) != addr + static_cast<uint64_t>(run) * 4096u) break;
                 ++run;

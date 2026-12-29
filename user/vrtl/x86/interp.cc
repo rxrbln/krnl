@@ -161,7 +161,14 @@ bool Interpreter::load_seg(Seg seg, uint16_t sel) {
         if (seg == kSs && null_sel && (!lma || cpl == 3 || rpl != cpl)) return raise_fault(kVecGp, true, 0);
         if (_machine.firmware() && _machine.firmware()->linux_user() && _machine.firmware()->user_segment(sel, next)) {
             if (memcmp(&next, s[seg], sizeof(next)) == 0) return true;
+            const uint8_t old_mode = _mode;
             *s[seg] = next;
+            if (seg == kCs) {
+                _mode = lma && (_g.cs.attrib & kSegLong) ? 8 : (_g.cs.attrib & kSegDefault32) ? 4 : 2;
+                if (_mode == 8) _stack = 8;
+                if ((old_mode == 8) != (_mode == 8)) flush_tlb(false);
+            }
+            if (seg == kSs) _stack = _mode == 8 ? 8 : (_g.ss.attrib & kSegDefault32) ? 4 : 2;
             if (_mode == 8) {
                 if (_shape.mode != 8 || _shape.stack != 8) set_shape();
             } else {
@@ -179,6 +186,11 @@ bool Interpreter::load_seg(Seg seg, uint16_t sel) {
             if ((next.attrib & 0x18u) != 0x18u) return raise_fault(kVecGp, true, err);
             if (lma && (next.attrib & kSegLong) && (next.attrib & kSegDefault32)) return raise_fault(kVecGp, true, err);
             if (not_present) return raise_fault(11u, true, err); // #NP
+            if (next.attrib & 4u) {
+                // Conforming code segment retains current CPL (never elevates privilege to DPL).
+                next.attrib = static_cast<uint16_t>((next.attrib & ~0x60u) | (cpl << 5));
+                next.selector = static_cast<uint16_t>((sel & ~3u) | cpl);
+            }
         } else if (seg == kSs) {
             if (!null_sel) {
                 if ((next.attrib & 0x1Au) != 0x12u) return raise_fault(kVecGp, true, err);
@@ -372,6 +384,7 @@ bool Interpreter::check_far_target(uint16_t to_cs, uint64_t to_ip, bool is_ret, 
         return raise_fault(kVecGp, true, 0);
     }
     cs_desc.selector = static_cast<uint16_t>((to_cs & ~3u) | new_cpl);
+    cs_desc.attrib = static_cast<uint16_t>((cs_desc.attrib & ~0x60u) | (new_cpl << 5));
     return true;
 }
 
@@ -451,6 +464,7 @@ bool Interpreter::deliver_pm(uint32_t vec, bool has_err, uint32_t err, uint64_t 
         }
         _g.cs = cs_desc;
         _g.cs.selector = static_cast<uint16_t>((to_cs & ~3u) | new_cpl);
+        _g.cs.attrib = static_cast<uint16_t>((cs_desc.attrib & ~0x60u) | (new_cpl << 5));
         _g.rip = to_ip;
         _g.rflags &= ~(kEflagsTf | kEflagsNt | kEflagsVm | kEflagsRf | (type == 0xEu ? kEflagsIf : 0u));
         const uint8_t prev_cpl = _cpl;
@@ -512,6 +526,7 @@ bool Interpreter::deliver_pm(uint32_t vec, bool has_err, uint32_t err, uint64_t 
                            _g.ss.base == 0 && _g.ss.limit == 0xFFFFFFFFu && (_g.ss.attrib & kSegDefault32);
     _g.cs = cs_desc;
     _g.cs.selector = static_cast<uint16_t>((to_cs & ~3u) | new_cpl);
+    _g.cs.attrib = static_cast<uint16_t>((cs_desc.attrib & ~0x60u) | (new_cpl << 5));
     _mode = (_g.cs.attrib & kSegDefault32) ? 4 : 2;
     _g.rip = to_ip;
     _g.rflags &= ~(kEflagsTf | kEflagsNt | kEflagsVm | ((type == 0xEu || type == 0x6u) ? kEflagsIf : 0u));
@@ -727,7 +742,35 @@ uint32_t Interpreter::ram_run_rev(const Insn& in, bool from, uint32_t most) {
     uint8_t* dst_hi = nullptr;
     const uint8_t* src_hi = nullptr;
     uint64_t dst_gpa_hi = 0, n = 0;
-    if (!(_g.cr0 & kCr0Pg) && _state.direct_ram) {
+    if (_linux_user) {
+        const uint64_t arena = _machine.firmware()->user_arena_size();
+        const uint64_t eff_dst = _mode == 8 ? target : static_cast<uint32_t>(target);
+        if (eff_dst + in.size <= arena) {
+            n = std::min<uint64_t>({_g.rcx & low(in.address), eff_dst / in.size + 1u, di / in.size + 1u, most});
+            uint64_t eff_src = 0;
+            if (from) {
+                const uint64_t source = linear(in.seg, si, in.size, false);
+                eff_src = _mode == 8 ? source : static_cast<uint32_t>(source);
+                if (!_ok || eff_src + in.size > arena) n = 0;
+                else n = std::min<uint64_t>({n, eff_src / in.size + 1u, si / in.size + 1u});
+            }
+            if (n > 1) {
+                const uint32_t step_bytes = static_cast<uint32_t>((n - 1u) * in.size);
+                uint8_t* const dlo = user_ptr(eff_dst - step_bytes, static_cast<uint32_t>(n * in.size));
+                const uint8_t* const slo = from ? user_ptr(eff_src - step_bytes, static_cast<uint32_t>(n * in.size)) : nullptr;
+                if (dlo && (!from || slo)) {
+                    dst_hi = dlo + step_bytes;
+                    dst_gpa_hi = eff_dst;
+                    if (from) src_hi = slo + step_bytes;
+                } else {
+                    n = 0;
+                }
+            } else {
+                _ok = true;
+                n = 0;
+            }
+        }
+    } else if (!(_g.cr0 & kCr0Pg) && _state.direct_ram) {
         auto direct_lo_of = [&](uint64_t va, uint64_t& lo_out) -> bool {
             if (_state.high_end && va >= 0x100000u && va + in.size <= static_cast<uint64_t>(_state.high_end) + 3u) {
                 lo_out = 0x100000u;
@@ -822,7 +865,7 @@ uint32_t Interpreter::ram_run_rev(const Insn& in, bool from, uint32_t most) {
 
 uint32_t Interpreter::ram_scan_cmp(const Insn& in, uint32_t most, bool& finished) {
     finished = false;
-    if (in.size != 1 && in.size != 2 && in.size != 4) return 0u;
+    if (in.size != 1 && in.size != 2 && in.size != 4 && in.size != 8) return 0u;
     const bool is_cmps = (in.op & 0xFEu) == 0xA6;
     const uint64_t si = _g.rsi & low(in.address), di = _g.rdi & low(in.address), target = linear(kEs, di, in.size, false);
     if (!_ok) return _ok = true, 0u;
@@ -971,7 +1014,7 @@ uint32_t Interpreter::ram_scan_cmp(const Insn& in, uint32_t most, bool& finished
             }
             Alu{_g.rflags, 2}.sub(sa, db);
         }
-    } else { // size == 4
+    } else if (in.size == 4) { // size == 4
         if (!is_cmps) { // SCASD
             const uint32_t eax = static_cast<uint32_t>(_g.rax);
             uint32_t last = 0;
@@ -1005,6 +1048,41 @@ uint32_t Interpreter::ram_scan_cmp(const Insn& in, uint32_t most, bool& finished
                 }
             }
             Alu{_g.rflags, 4}.sub(sa, db);
+        }
+    } else { // size == 8
+        if (!is_cmps) { // SCASQ
+            const uint64_t rax = _g.rax;
+            uint64_t last = 0;
+            if (in.rep == 0xF2) {
+                for (uint32_t i = 0; i < len; ++i) {
+                    memcpy(&last, dst + size_t{i} * 8u, 8);
+                    if (last == rax) { consumed = i + 1u, finished = true; break; }
+                }
+            } else {
+                for (uint32_t i = 0; i < len; ++i) {
+                    memcpy(&last, dst + size_t{i} * 8u, 8);
+                    if (last != rax) { consumed = i + 1u, finished = true; break; }
+                }
+            }
+            Alu{_g.rflags, 8}.sub(rax, last);
+        } else { // CMPSQ
+            uint64_t sa = 0, db = 0;
+            if (in.rep == 0xF3) {
+                if (memcmp(src, dst, size_t{len} * 8u) != 0) {
+                    for (uint32_t i = 0; i < len; ++i) {
+                        memcpy(&sa, src + size_t{i} * 8u, 8), memcpy(&db, dst + size_t{i} * 8u, 8);
+                        if (sa != db) { consumed = i + 1u, finished = true; break; }
+                    }
+                } else {
+                    memcpy(&sa, src + size_t{len - 1u} * 8u, 8), memcpy(&db, dst + size_t{len - 1u} * 8u, 8);
+                }
+            } else {
+                for (uint32_t i = 0; i < len; ++i) {
+                    memcpy(&sa, src + size_t{i} * 8u, 8), memcpy(&db, dst + size_t{i} * 8u, 8);
+                    if (sa == db) { consumed = i + 1u, finished = true; break; }
+                }
+            }
+            Alu{_g.rflags, 8}.sub(sa, db);
         }
     }
     const uint32_t bytes = consumed * in.size;
@@ -1504,9 +1582,35 @@ bool Interpreter::step_0f(const Insn& in) {
                     store(va + 24, 4, _sse.mxcsr);
                     store(va + 28, 4, 0xFFFFu); // MXCSR_MASK
                     for (uint32_t i = 0; i < 8; ++i) {
+                        uint8_t b[10]{};
                         uint64_t bits = 0;
-                        memcpy(&bits, &_x87.st[i], 8);
-                        store(va + 32u + i * 16u, 8, bits);
+                        const double dv = _x87.reg(i);
+                        memcpy(&bits, &dv, 8);
+                        const uint16_t sign = static_cast<uint16_t>((bits >> 48) & 0x8000u);
+                        const uint64_t exp64 = (bits >> 52) & 0x7FFu;
+                        const uint64_t frac = bits & 0x000FFFFFFFFFFFFFull;
+                        uint64_t sig = 0;
+                        uint16_t se = sign;
+                        if (exp64 == 0) {
+                            if (frac != 0) {
+                                int e = 16383 - 1022;
+                                uint64_t m = frac << 11;
+                                while ((m & (1ull << 63)) == 0) m <<= 1, --e;
+                                sig = m, se = static_cast<uint16_t>(sign | static_cast<uint16_t>(e));
+                            }
+                        } else if (exp64 == 0x7FFu) {
+                            se = static_cast<uint16_t>(sign | 0x7FFFu);
+                            sig = (1ull << 63) | (frac << 11);
+                        } else {
+                            se = static_cast<uint16_t>(sign | static_cast<uint16_t>(exp64 - 1023u + 16383u));
+                            sig = (1ull << 63) | (frac << 11);
+                        }
+                        memcpy(b, &sig, 8);
+                        memcpy(b + 8, &se, 2);
+                        store(va + 32u + i * 16u, 8, sig);
+                        store(va + 40u + i * 16u, 2, se);
+                        store(va + 42u + i * 16u, 4, 0u);
+                        store(va + 46u + i * 16u, 2, 0u);
                     }
                     const uint32_t nxmm = _mode == 8 ? 16u : 8u;
                     for (uint32_t i = 0; i < nxmm; ++i) {
@@ -1518,8 +1622,12 @@ bool Interpreter::step_0f(const Insn& in) {
                     const uint16_t sw = static_cast<uint16_t>(load(va + 2, 2));
                     const uint8_t ftw = static_cast<uint8_t>(load(va + 4, 1));
                     const uint32_t mx = static_cast<uint32_t>(load(va + 24, 4));
-                    uint64_t st_bits[8]{};
-                    for (uint32_t i = 0; i < 8; ++i) st_bits[i] = load(va + 32u + i * 16u, 8);
+                    uint64_t st_sig[8]{};
+                    uint16_t st_se[8]{};
+                    for (uint32_t i = 0; i < 8; ++i) {
+                        st_sig[i] = load(va + 32u + i * 16u, 8);
+                        st_se[i] = static_cast<uint16_t>(load(va + 40u + i * 16u, 2));
+                    }
                     uint64_t xmm_tmp[16][2]{};
                     const uint32_t nxmm = _mode == 8 ? 16u : 8u;
                     for (uint32_t i = 0; i < nxmm; ++i) {
@@ -1530,10 +1638,38 @@ bool Interpreter::step_0f(const Insn& in) {
                     if (mx & ~0xFFFFu) return raise_fault(kVecGp, true, 0);
                     _x87.cw = cw, _x87.sw = sw, _sse.mxcsr = mx;
                     uint16_t tw = 0;
+                    const uint32_t top = _x87.top();
                     for (uint32_t i = 0; i < 8; ++i) {
-                        memcpy(&_x87.st[i], &st_bits[i], 8);
-                        const uint16_t t = (ftw & (1u << i)) ? X87::tag_for(_x87.st[i]) : 3u;
-                        tw |= static_cast<uint16_t>(t << (i * 2u));
+                        const uint64_t sig = st_sig[i];
+                        const uint16_t se = st_se[i];
+                        const bool sign = (se & 0x8000u) != 0;
+                        const int exp = se & 0x7FFFu;
+                        double dv = 0.0;
+                        if (exp == 0 && sig == 0) {
+                            dv = sign ? -0.0 : 0.0;
+                        } else if (exp == 0x7FFF) {
+                            const uint64_t raw = (sign ? (1ull << 63) : 0ull) | (0x7FFull << 52) | ((sig & 0x7FFFFFFFFFFFFFFFull) >> 11);
+                            memcpy(&dv, &raw, 8);
+                        } else {
+                            const int e64 = (exp == 0 ? 1 : exp) - 16383 + 1023;
+                            if (e64 >= 0x7FF) {
+                                const uint64_t raw = (sign ? (1ull << 63) : 0ull) | (0x7FFull << 52);
+                                memcpy(&dv, &raw, 8);
+                            } else if (e64 <= 0) {
+                                const int shift = 11 + (1 - e64);
+                                const uint64_t frac = shift < 64 ? (sig >> shift) : 0ull;
+                                const uint64_t raw = (sign ? (1ull << 63) : 0ull) | (frac & 0x000FFFFFFFFFFFFFull);
+                                memcpy(&dv, &raw, 8);
+                            } else {
+                                const uint64_t raw = (sign ? (1ull << 63) : 0ull) | (static_cast<uint64_t>(e64) << 52) | ((sig >> 11) & 0x000FFFFFFFFFFFFFull);
+                                memcpy(&dv, &raw, 8);
+                            }
+                        }
+                        _x87.st[(top + i) & 7u] = dv;
+                    }
+                    for (uint32_t p = 0; p < 8; ++p) {
+                        const uint16_t t = (ftw & (1u << p)) ? X87::tag_for(_x87.st[p]) : 3u;
+                        tw |= static_cast<uint16_t>(t << (p * 2u));
                     }
                     _x87.tw = tw;
                     for (uint32_t i = 0; i < nxmm; ++i) _sse.xmm[i][0] = xmm_tmp[i][0], _sse.xmm[i][1] = xmm_tmp[i][1];
@@ -1735,9 +1871,19 @@ bool Interpreter::step_0f(const Insn& in) {
             const Operand o = operand(in, n, true);
             const uint64_t dst = get(o, n, in.rex), acc = reg(kAx, n, in.rex);
             if (!_ok) return false;
-            alu.sub(acc, dst);
-            if (acc == dst) put(o, n, in.rex, reg(in.reg, n, in.rex));
-            else set_reg(kAx, n, in.rex, dst);
+            if (acc == dst) {
+                put(o, n, in.rex, reg(in.reg, n, in.rex));
+                if (!_ok) return false;
+                alu.sub(acc, dst);
+            } else {
+                // Intel SDM: CMPXCHG always writes the memory operand (checks write permission even on mismatch).
+                if (o.memory) {
+                    put(o, n, in.rex, dst);
+                    if (!_ok) return false;
+                }
+                alu.sub(acc, dst);
+                set_reg(kAx, n, in.rex, dst);
+            }
             break;
         }
         case 0xC0: case 0xC1: { // XADD
@@ -1996,7 +2142,21 @@ bool Interpreter::step(const Insn& in) {
         break;
     }
     case 0x63: {
-        if (_mode != 8) return false;
+        if (_mode != 8) { // ARPL r/m16, r16 (valid only in protected mode)
+            if (!(_g.cr0 & kCr0Pe) || (_g.rflags & kEflagsVm)) return raise_fault(6);
+            const Operand o = operand(in, 2, true);
+            const uint16_t dst = static_cast<uint16_t>(get(o, 2, in.rex));
+            if (!_ok) return false;
+            const uint16_t src = static_cast<uint16_t>(reg(in.reg, 2, in.rex));
+            if ((dst & 3u) < (src & 3u)) {
+                put(o, 2, in.rex, (dst & ~3u) | (src & 3u));
+                if (!_ok) return false;
+                _g.rflags |= kEflagsZf;
+            } else {
+                _g.rflags &= ~kEflagsZf;
+            }
+            break;
+        }
         const uint32_t from = n == 2 ? 2u : 4u;
         const uint64_t v = get(operand(in, from, false), from, in.rex);
         if (!_ok) return false;
@@ -2557,8 +2717,7 @@ void Interpreter::set_shape() {
             if (s.base == 0) shape.flat = static_cast<uint8_t>(shape.flat | (1u << i));
         }
         _state.dispatch = _jit.dispatch_table();
-        _state.dispatch_tag = _jit.dispatch_tag_for(_g.cs.base ? static_cast<uint32_t>(_g.cs.base) : 0u,
-                                                    _g.cs.base ? _g.cs.limit : 0xFFFFFFFFu, shape);
+        _state.dispatch_tag = _jit.dispatch_tag_for(0u, 0xFFFFFFFFu, shape);
         _shape = shape;
         save_cache();
         return;
@@ -2573,8 +2732,7 @@ void Interpreter::set_shape() {
         JitShape shape{8, 8, 0x0Fu, static_cast<uint8_t>(_cpl ? 128u : 0u)};
         if (_machine.vm().software() && !(_g.cr0 & kCr0Ts)) shape.direct |= 8u;
         _state.dispatch = _jit.dispatch_table();
-        _state.dispatch_tag = _jit.dispatch_tag_for(_g.cs.base ? static_cast<uint32_t>(_g.cs.base) : 0u,
-                                                    _g.cs.base ? _g.cs.limit : 0xFFFFFFFFu, shape);
+        _state.dispatch_tag = _jit.dispatch_tag_for(0u, 0xFFFFFFFFu, shape);
         _shape = shape;
         save_cache();
         return;

@@ -717,6 +717,7 @@ bool VirtioGpu::rw_backing_bytes(const Resource& r, uint64_t offset, uint8_t* bu
         if (boff > ~uint64_t{0} - e.addr) return false;
         uint8_t* const guest = _vm.at(e.addr + boff, part);
         if (!guest) return false;
+        if (!from_guest && _vm.has_shown() && _vm.is_readonly_shown(e.addr + boff, part)) return false;
         if (from_guest) memcpy(buf, guest, part);
         else memcpy(guest, buf, part);
         buf += part;
@@ -963,6 +964,7 @@ uint32_t VirtioGpu::transfer(const VgpuTransferToHost2d& t) {
     Resource* const r = resource(t.resource_id);
     if (!r) return kVgpuRespErrResource;
     if (r->blob) return kVgpuRespOkNoData; // guest-backed blobs are read directly on flush/show
+    if (r->pixels.empty()) return kVgpuRespErrParameter;
     if (t.r.x > r->width || t.r.width > r->width - t.r.x || t.r.y > r->height || t.r.height > r->height - t.r.y) return kVgpuRespErrParameter;
     if (!t.r.height || !t.r.width) return kVgpuRespOkNoData;
     const uint64_t stride = uint64_t{r->width} * 4u, row_bytes = uint64_t{t.r.width} * 4u, gap = stride - row_bytes;
@@ -1144,6 +1146,7 @@ uint32_t VirtioGpu::set_scanout(const VgpuSetScanout& s) {
     if (!s.resource_id) return _scanout = 0, mark_dirty_all(), kVgpuRespOkNoData;
     const Resource* const r = resource(s.resource_id);
     if (!r) return kVgpuRespErrResource;
+    if (!r->blob && r->pixels.empty()) return kVgpuRespErrParameter;
     if (!s.r.width || !s.r.height || s.r.x > r->width || s.r.width > r->width - s.r.x || s.r.y > r->height || s.r.height > r->height - s.r.y) return kVgpuRespErrParameter;
     _scanout = s.resource_id, _view = s.r;
     mark_dirty_all();
@@ -1180,7 +1183,7 @@ void VirtioGpu::show() {
     uint64_t bands = full ? ~0ull : _dirty_bands;
     _dirty_all = false, _dirty_y0 = ~0u, _dirty_y1 = 0, _dirty_bands = 0ull;
     Resource* const r = resource(_scanout);
-    if (!r) {
+    if (!r || (!r->blob && r->pixels.empty())) {
         if (_window.shown()) _window.hide();
         _last_cur_shown = false, _last_cur_y0 = _last_cur_y1 = 0;
         return;

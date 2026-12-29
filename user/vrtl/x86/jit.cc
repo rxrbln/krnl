@@ -187,6 +187,7 @@ void Jit::clear_dispatch() {
                     if (!pl->retired) ++_pending_patch_links;
                     unpatched = true;
                 }
+                pl->in_patched_links = false;
             }
             _patched_links.clear();
             if (unpatched && ++_patch_pending_gen == 0) _patch_pending_gen = 1;

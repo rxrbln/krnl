@@ -115,6 +115,16 @@ void Win::pump_window_events() {
         const uint32_t now_ms = tick_ms();
         const uint32_t target_hwnd = !_dlg_stack.empty() ? _dlg_stack.back().hdlg : (_active_hwnd ? _active_hwnd : _main_hwnd);
         auto mouse_target = [&](int32_t sx, int32_t sy, int32_t& lx, int32_t& ly) -> uint32_t {
+            if (_dlg_stack.empty()) {
+                const uint32_t cap = _win16 ? static_cast<uint32_t>(_win16_capture_hwnd) : _capture_hwnd;
+                if (cap && get_handle(cap, HandleKind::kWindow)) {
+                    int32_t ox = 0, oy = 0;
+                    wnd_screen_origin(cap, ox, oy);
+                    lx = sx - ox;
+                    ly = sy - oy;
+                    return cap;
+                }
+            }
             uint32_t h = target_hwnd;
             if (h && _dlg_stack.empty()) {
                 if (HandleObj* po = get_handle(h, HandleKind::kWindow); po && po->wnd) {
@@ -194,10 +204,19 @@ void Win::pump_window_events() {
                 _cursor_x = e.a;
                 _cursor_y = e.b;
             }
+            auto mk_flags = [&]() -> uint32_t {
+                uint32_t f = 0u;
+                if (_key_state[0x01] & 0x80u) f |= 0x0001u; // MK_LBUTTON
+                if (_key_state[0x02] & 0x80u) f |= 0x0002u; // MK_RBUTTON
+                if (_key_state[0x10] & 0x80u) f |= 0x0004u; // MK_SHIFT
+                if (_key_state[0x11] & 0x80u) f |= 0x0008u; // MK_CONTROL
+                if (_key_state[0x04] & 0x80u) f |= 0x0010u; // MK_MBUTTON
+                return f;
+            };
             int32_t lx = _cursor_x, ly = _cursor_y;
             const uint32_t mh = mouse_target(_cursor_x, _cursor_y, lx, ly);
             const uint32_t lp = (static_cast<uint32_t>(ly & 0xFFFF) << 16) | static_cast<uint32_t>(lx & 0xFFFF);
-            if (mh) push_msg({mh, kWmMouseMove, 0, lp, now_ms, _cursor_x, _cursor_y, 0});
+            if (mh) push_msg({mh, kWmMouseMove, mk_flags(), lp, now_ms, _cursor_x, _cursor_y, 0});
             return;
         }
         if (e.type == static_cast<uint16_t>(abi::WmEvType::kPointerBtn)) {
@@ -214,8 +233,15 @@ void Win::pump_window_events() {
             uint32_t msg = 0;
             if (e.a == 0) { msg = down ? kWmLButtonDown : kWmLButtonUp; _key_state[0x01] = down ? 0x80u : 0u; }
             else if (e.a == 1) { msg = down ? kWmRButtonDown : kWmRButtonUp; _key_state[0x02] = down ? 0x80u : 0u; }
+            else if (e.a == 2) { _key_state[0x04] = down ? 0x80u : 0u; }
             if (msg) _mouse_records[_mouse_sequence++ % kMouseQueue] = {12u + static_cast<uint32_t>(e.a), down ? 128u : 0u, now_ms};
-            if (mh && msg) push_msg({mh, msg, down ? 1u : 0u, lp, now_ms, _cursor_x, _cursor_y, 0});
+            uint32_t mk = 0u;
+            if (_key_state[0x01] & 0x80u) mk |= 0x0001u;
+            if (_key_state[0x02] & 0x80u) mk |= 0x0002u;
+            if (_key_state[0x10] & 0x80u) mk |= 0x0004u;
+            if (_key_state[0x11] & 0x80u) mk |= 0x0008u;
+            if (_key_state[0x04] & 0x80u) mk |= 0x0010u;
+            if (mh && msg) push_msg({mh, msg, mk, lp, now_ms, _cursor_x, _cursor_y, 0});
         }
     };
     if (_gl_active) {
@@ -462,8 +488,8 @@ void Win::register_user32() {
     u("GetForegroundWindow", 0, &Win::u32_get_active_window);
     u("SetForegroundWindow", 1, &Win::k32_ret_one);
     u("SetFocus",            1, &Win::u32_set_focus);
-    u("SetCapture",          1, &Win::u32_get_active_window);
-    u("ReleaseCapture",      0, &Win::k32_ret_one);
+    u("SetCapture",          1, &Win::u32_set_capture);
+    u("ReleaseCapture",      0, &Win::u32_release_capture);
     u("LoadCursorA",         2, &Win::k32_ret_one);
     u("LoadCursorW",         2, &Win::k32_ret_one);
     u("LoadIconA",           2, &Win::k32_ret_one);
@@ -1214,6 +1240,21 @@ uint32_t Win::u32_end_paint(Machine&, abi::x86::VmRegs& regs) {
         if (_window) _window->show(_pic, false, 0u, ~0u);
     }
     return 1u;
+}
+
+uint32_t Win::u32_set_capture(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t prev = _capture_hwnd;
+    _capture_hwnd = arg(regs, 0);
+    return prev;
+}
+
+uint32_t Win::u32_release_capture(Machine&, abi::x86::VmRegs&) {
+    _capture_hwnd = 0u;
+    return 1u;
+}
+
+uint32_t Win::u32_get_capture(Machine&, abi::x86::VmRegs&) {
+    return _capture_hwnd;
 }
 
 uint32_t Win::u32_get_active_window(Machine&, abi::x86::VmRegs&) { return _active_hwnd ? _active_hwnd : _main_hwnd; }

@@ -100,16 +100,46 @@ bool Vm::create_memory(uint64_t bytes, Memory& m) {
 void Vm::hide(uint64_t gpa, uint64_t bytes) {
     if (bytes == 0) return;
     const uint64_t end = gpa > ~uint64_t{0} - bytes ? ~uint64_t{0} : gpa + bytes;
-    bool removed = false;
+    bool changed = false;
+    auto begin_mut = [&]() {
+        if (!changed) {
+            __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            changed = true;
+        }
+    };
     for (uint32_t i = 0; i < _shown_count;) {
         const uint64_t sgpa = _shown[i].gpa;
-        const uint64_t send = sgpa + _shown[i].bytes;
-        if (gpa < send && sgpa < end) {
-            if (!removed) {
-                __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELAXED);
-                __atomic_thread_fence(__ATOMIC_RELEASE);
-                removed = true;
-            }
+        const uint64_t sbytes = _shown[i].bytes;
+        const uint64_t send = sgpa + sbytes;
+        if (gpa >= send || sgpa >= end) {
+            ++i;
+            continue;
+        }
+        begin_mut();
+        uint8_t* const shost = _shown[i].host;
+        const uint8_t swrit = _shown[i].writable;
+        const bool keep_left = sgpa < gpa;
+        const bool keep_right = send > end;
+        if (keep_left && keep_right && _shown_count < kMaxShown) {
+            // Split into left [sgpa, gpa) in-place and right [end, send) appended
+            __atomic_store_n(&_shown[i].bytes, gpa - sgpa, __ATOMIC_RELAXED);
+            const uint32_t r = _shown_count;
+            __atomic_store_n(&_shown[r].gpa, end, __ATOMIC_RELAXED);
+            __atomic_store_n(&_shown[r].bytes, send - end, __ATOMIC_RELAXED);
+            __atomic_store_n(&_shown[r].host, shost + (end - sgpa), __ATOMIC_RELAXED);
+            __atomic_store_n(&_shown[r].writable, swrit, __ATOMIC_RELAXED);
+            __atomic_store_n(&_shown_count, r + 1u, __ATOMIC_RELAXED);
+            ++i;
+        } else if (keep_left) {
+            __atomic_store_n(&_shown[i].bytes, gpa - sgpa, __ATOMIC_RELAXED);
+            ++i;
+        } else if (keep_right) {
+            __atomic_store_n(&_shown[i].gpa, end, __ATOMIC_RELAXED);
+            __atomic_store_n(&_shown[i].bytes, send - end, __ATOMIC_RELAXED);
+            __atomic_store_n(&_shown[i].host, shost + (end - sgpa), __ATOMIC_RELAXED);
+            ++i;
+        } else {
             for (uint32_t j = i + 1u; j < _shown_count; ++j) {
                 __atomic_store_n(&_shown[j - 1u].gpa, _shown[j].gpa, __ATOMIC_RELAXED);
                 __atomic_store_n(&_shown[j - 1u].bytes, _shown[j].bytes, __ATOMIC_RELAXED);
@@ -117,11 +147,9 @@ void Vm::hide(uint64_t gpa, uint64_t bytes) {
                 __atomic_store_n(&_shown[j - 1u].writable, _shown[j].writable, __ATOMIC_RELAXED);
             }
             __atomic_store_n(&_shown_count, _shown_count - 1u, __ATOMIC_RELAXED);
-            continue;
         }
-        ++i;
     }
-    if (removed) {
+    if (changed) {
         __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELEASE);
         __atomic_fetch_add(&_map_gen, 1u, __ATOMIC_RELEASE);
     }
@@ -131,11 +159,15 @@ bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset, bo
     if (!m.host || bytes == 0 || bytes > m.bytes || offset > m.bytes - bytes || gpa > ~uint64_t{0} - bytes) return false;
     Guard guard(_shown_mutex);
     const uint64_t end = gpa + bytes;
-    uint32_t overlapping = 0;
+    int32_t delta = 1; // new entry
     for (uint32_t i = 0; i < _shown_count; ++i) {
-        if (gpa < _shown[i].gpa + _shown[i].bytes && _shown[i].gpa < end) ++overlapping;
+        const uint64_t sgpa = _shown[i].gpa, send = sgpa + _shown[i].bytes;
+        if (gpa < send && sgpa < end) {
+            if (sgpa < gpa && send > end) ++delta; // splitting an existing entry adds one more
+            else if (sgpa >= gpa && send <= end) --delta; // fully covered entry is removed
+        }
     }
-    if (_shown_count - overlapping >= kMaxShown) return false;
+    if (static_cast<int32_t>(_shown_count) + delta > static_cast<int32_t>(kMaxShown)) return false;
     if (!_software) {
         abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = m.shm, .flags = writable ? abi::kVmMapWritable : 0u, .offset = offset};
         if (call(thread_ring(), abi::kVmMapMem, &req, 0) != 0) return false;
@@ -198,7 +230,6 @@ bool Vm::set_ldt(uint32_t first, uint32_t count, const uint64_t* descriptors) {
     constexpr uint32_t kMaxLdt = 8192u;
     constexpr uint32_t kUserSegment = 0x7000u; // S=1 (bit 44) and DPL=3 (bits 45..46)
     if (first > kMaxLdt || count > kMaxLdt - first) return false;
-    if (!descriptors && count > 0 && !_software) return false;
     if (descriptors) {
         for (uint32_t i = 0; i < count; ++i) {
             const uint64_t d = descriptors[i];
@@ -291,9 +322,14 @@ bool Vm::create(uint64_t bytes, bool user, uint64_t base) {
     }
     // The CPU's own real mode needs Unrestricted Guest: where the kernel has VM86, DOS programs run on that.
     user = user && (_caps.caps & abi::kVmCapUser32);
+    if (!user && !(_caps.caps & (abi::kVmCapProtected32 | abi::kVmCapNative))) {
+        if (base == 0) return create_software(bytes, false);
+        fprintf(stderr, "vrtl: this CPU or kernel has no full-system virtualization\n");
+        return false;
+    }
     if (user) {
         _caps.backend = abi::kVmBackendVm86;
-        _caps.caps = abi::kVmCapRealMode | abi::kVmCapUser32 | abi::kVmCapIrqInject;
+        _caps.caps &= (abi::kVmCapRealMode | abi::kVmCapUser32 | abi::kVmCapIrqInject | abi::kVmCapIoEvent);
     }
     const bool split = base == 0 && bytes > kPciHole;
     if (!split && bytes > ~uint64_t{0} - base) return false;
@@ -312,6 +348,7 @@ bool Vm::create(uint64_t bytes, bool user, uint64_t base) {
     _ram = shm > 0 ? reinterpret_cast<uint8_t*>(usr::shm_map(_ring, static_cast<uint32_t>(shm), static_cast<size_t>(bytes))) : nullptr;
     _shm = static_cast<uint32_t>(shm);
     _ram_base = base;
+    _ram_size = _ram ? bytes : 0;
     bool mapped = _ram != nullptr;
     if (mapped && split) {
         abi::VmMapReq low_req{.gpa = 0, .size = kPciHole, .shm_id = _shm, .flags = abi::kVmMapWritable, .offset = 0};
@@ -322,10 +359,10 @@ bool Vm::create(uint64_t bytes, bool user, uint64_t base) {
         mapped = map(base, bytes, true);
     }
     if (!mapped) {
+        _ram_size = 0;
         fprintf(stderr, "vrtl: no memory for a guest of %llu KiB\n", static_cast<unsigned long long>(bytes >> 10));
         return false;
     }
-    _ram_size = bytes;
     return true;
 }
 

@@ -794,7 +794,7 @@ struct AmdSvm {
                     }
                 }
             }
-            if (v.pending == 0 && v.pending_nmi) {
+            if (v.pending == 0 && v.pending_nmi && (vmcb->interrupt_shadow & kShadow) == 0) {
                 v.pending = abi::kVmEventNmi | hw::kVecNmi;
                 v.pending_nmi = false;
             }
@@ -1502,12 +1502,12 @@ private:
             }
             return true;
         case kExitMsr: {
+            if (vmcb->cpl != 0) {
+                v.pending = abi::kVmEventFault | abi::kVmEventError | hw::kVecGp;
+                return true;
+            }
             const uint32_t msr = static_cast<uint32_t>(v.regs.rcx & 0xFFFFFFFFu);
             if (v.vm->irqchip.enabled && is_lapic_msr(msr)) {
-                if (vmcb->cpl != 0) {
-                    v.pending = abi::kVmEventFault | abi::kVmEventError | hw::kVecGp;
-                    return true;
-                }
                 bool ok = false;
                 if (info == 0) {
                     uint64_t val = 0;
@@ -1525,13 +1525,15 @@ private:
                     return true;
                 }
                 (void)finish_insn(v, vmcb, 2u);
+                const int32_t eoi_vec = v.lapic.take_level_eoi();
+                if (eoi_vec >= 0) {
+                    out->reason = abi::kVmExitEoi;
+                    out->mmio_gpa = static_cast<uint64_t>(eoi_vec);
+                    return false;
+                }
                 return true;
             }
             if (rdtscp_available && msr == hw::kMsrTscAux) {
-                if (vmcb->cpl != 0) {
-                    v.pending = abi::kVmEventFault | abi::kVmEventError | hw::kVecGp;
-                    return true;
-                }
                 if (info == 0) {
                     vmcb->rax = v.tsc_aux & 0xFFFFFFFFu;
                     v.regs.rdx = 0;
@@ -1591,6 +1593,12 @@ private:
             if (final_data_access && v.vm->irqchip.enabled && v.lapic.in_memory()) {
                 const uint64_t base = v.lapic.base_addr();
                 if (gpa >= base && gpa < base + hw::kLapicBytes && handle_lapic_mmio(v, vmcb, gpa)) {
+                    const int32_t eoi_vec = v.lapic.take_level_eoi();
+                    if (eoi_vec >= 0) {
+                        out->reason = abi::kVmExitEoi;
+                        out->mmio_gpa = static_cast<uint64_t>(eoi_vec);
+                        return false;
+                    }
                     return true;
                 }
             }

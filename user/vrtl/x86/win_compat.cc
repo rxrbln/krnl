@@ -553,7 +553,7 @@ void Win::register_compat() {
     u("FrameRect",                3, &Win::u32_frame_rect);
     u("ShowOwnedPopups",          2, &Win::k32_ret_one);
     u("SetSysColors",             3, &Win::k32_ret_one);
-    u("GetCapture",               0, &Win::k32_ret_zero);
+    u("GetCapture",               0, &Win::u32_get_capture);
     u("MsgWaitForMultipleObjects",5, &Win::u32_msg_wait_for_multiple);
     u("DrawFrameControl",         4, &Win::k32_ret_one);
     u("DrawIconEx",               9, &Win::k32_ret_one);
@@ -4130,9 +4130,16 @@ uint32_t Win::u32_frame_rect(Machine&, abi::x86::VmRegs& regs) {
         if (_pic.width && _pic.height && sx >= 0 && sy >= 0 && sx < static_cast<int32_t>(_pic.width) && sy < static_cast<int32_t>(_pic.height))
             _pic.pixels[static_cast<size_t>(sy) * _pic.width + static_cast<size_t>(sx)] = argb;
     };
-    for (int32_t x = l; x < r; ++x) { plot(x, t); plot(x, b - 1); }
-    for (int32_t y = t; y < b; ++y) { plot(l, y); plot(r - 1, y); }
-    if (_allow_window && _window && _pic.width && _pic.height) _window->show(_pic, false, 0u, ~0u);
+    if (_pic.width && _pic.height) {
+        const int32_t pw = static_cast<int32_t>(_pic.width), ph = static_cast<int32_t>(_pic.height);
+        const int64_t x0 = std::max<int64_t>(l, -static_cast<int64_t>(ox));
+        const int64_t x1 = std::min<int64_t>(r, static_cast<int64_t>(pw) - ox);
+        const int64_t y0 = std::max<int64_t>(t, -static_cast<int64_t>(oy));
+        const int64_t y1 = std::min<int64_t>(b, static_cast<int64_t>(ph) - oy);
+        for (int64_t x = x0; x < x1; ++x) { plot(static_cast<int32_t>(x), t); plot(static_cast<int32_t>(x), b - 1); }
+        for (int64_t y = y0; y < y1; ++y) { plot(l, static_cast<int32_t>(y)); plot(r - 1, static_cast<int32_t>(y)); }
+        if (_allow_window && _window) _window->show(_pic, false, 0u, ~0u);
+    }
     return 1u;
 }
 
@@ -4677,7 +4684,7 @@ uint32_t Win::create_bitmap_from_dib(const uint8_t* raw, size_t sz, uint32_t hdr
         memcpy(&bpp, raw + hdr_off + 10u, 2u);
         w = cw;
         raw_h = ch;
-    } else if (bih_sz >= 40u && hdr_off + 40u <= sz) {
+    } else if (bih_sz >= 40u && bih_sz <= 4096u && bih_sz <= sz - hdr_off) {
         memcpy(&w, raw + hdr_off + 4u, 4u);
         memcpy(&raw_h, raw + hdr_off + 8u, 4u);
         memcpy(&bpp, raw + hdr_off + 14u, 2u);
@@ -4693,11 +4700,13 @@ uint32_t Win::create_bitmap_from_dib(const uint8_t* raw, size_t sz, uint32_t hdr
     const uint32_t uw = static_cast<uint32_t>(w);
     const uint32_t uh = static_cast<uint32_t>(h64);
     const uint32_t pal_entry_sz = core ? 3u : 4u;
-    const uint32_t pal_off = hdr_off + bih_sz;
+    const uint64_t pal_off = static_cast<uint64_t>(hdr_off) + bih_sz;
     const uint32_t max_pal = (bpp <= 8u) ? (1u << bpp) : 0u;
-    const uint32_t n_pal = (bpp <= 8u) ? (clr_used ? (clr_used < max_pal ? clr_used : max_pal) : max_pal) : clr_used;
-    if (pix_off == 0u) pix_off = pal_off + n_pal * pal_entry_sz;
-    if (pix_off >= sz) return 0u;
+    const uint32_t n_pal = (bpp <= 8u) ? (clr_used ? (clr_used < max_pal ? clr_used : max_pal) : max_pal)
+                                       : (clr_used < 256u ? clr_used : 256u);
+    const uint64_t calc_pix = pix_off ? static_cast<uint64_t>(pix_off) : (pal_off + static_cast<uint64_t>(n_pal) * pal_entry_sz);
+    if (calc_pix >= sz) return 0u;
+    pix_off = static_cast<uint32_t>(calc_pix);
 
     const uint32_t src_pitch = ((uw * bpp + 31u) / 32u) * 4u;
     const uint32_t dst_bpp = (bpp < 8u) ? 8u : bpp;
@@ -4745,10 +4754,11 @@ uint32_t Win::create_bitmap_from_dib(const uint8_t* raw, size_t sz, uint32_t hdr
     dib->top_down = top_down;
     dib->mono = false;
     for (uint32_t i = 0; i < 256u; ++i) {
-        if (bpp <= 8u && i < n_pal && pal_off + i * pal_entry_sz + 3u <= sz) {
-            const uint8_t b = raw[pal_off + i * pal_entry_sz + 0u];
-            const uint8_t g = raw[pal_off + i * pal_entry_sz + 1u];
-            const uint8_t r = raw[pal_off + i * pal_entry_sz + 2u];
+        if (bpp <= 8u && i < n_pal && pal_off + static_cast<uint64_t>(i) * pal_entry_sz + 3u <= sz) {
+            const size_t po = static_cast<size_t>(pal_off + static_cast<uint64_t>(i) * pal_entry_sz);
+            const uint8_t b = raw[po + 0u];
+            const uint8_t g = raw[po + 1u];
+            const uint8_t r = raw[po + 2u];
             dib->palette[i] = (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | b;
         } else if (bpp == 1u && i <= 1u) {
             dib->palette[i] = i ? 0x00FFFFFFu : 0x00000000u;

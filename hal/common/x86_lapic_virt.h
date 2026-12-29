@@ -198,12 +198,21 @@ struct VirtLapic {
         isr[vec / 32u] |= bit;
     }
 
+    int32_t eoi_level_vec = -1;
+
     void eoi() {
         const int32_t vec = highest_local(isr);
         if (vec < 0) return;
         const uint32_t word = static_cast<uint32_t>(vec) / 32u;
         const uint32_t bit = 1u << (vec % 32);
         isr[word] &= ~bit;
+        if (__atomic_load_n(&tmr[word], __ATOMIC_ACQUIRE) & bit) eoi_level_vec = vec;
+    }
+
+    int32_t take_level_eoi() {
+        const int32_t v = eoi_level_vec;
+        eoi_level_vec = -1;
+        return v;
     }
 
     bool take_pending_nmi() {

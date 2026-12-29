@@ -202,8 +202,8 @@ uint16_t Dos::find(bool first) {
     } else if (!resume_search(s.directory)) {
         return kNoMoreFiles;
     }
-    for (; s.next < _listing.size(); ++s.next) {
-        const Entry& e = _listing[s.next];
+    for (size_t idx = s.next; idx < _listing.size() && idx < 0xFFFFu; ++idx) {
+        const Entry& e = _listing[idx];
         if (e.attribute & (kHidden | kSystemFile | kDirectory) & ~s.attribute) continue;
         char name[kName + kExtension];
         if (e.name[0] == '.') memset(name, ' ', sizeof(name)), memcpy(name, e.name, strlen(e.name));
@@ -211,7 +211,7 @@ uint16_t Dos::find(bool first) {
         bool same = true;
         for (size_t i = 0; i < sizeof(name); ++i) same = same && (s.pattern[i] == '?' || s.pattern[i] == name[i]);
         if (!same) continue;
-        ++s.next;
+        s.next = static_cast<uint16_t>(idx + 1u);
         s.found = e.attribute, s.time = e.time, s.date = e.date, s.size = e.size;
         memcpy(s.name, e.name, sizeof(s.name));
         _vm.put(at, s);

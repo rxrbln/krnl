@@ -68,18 +68,20 @@ uint16_t Dos::allocate(uint32_t paragraphs, uint16_t owner, uint16_t& largest) {
 }
 
 uint16_t Dos::release(uint16_t segment) {
+    if (segment <= kFirstBlock || segment >= kMemoryTop) return kBadBlock;
     Mcb m = _vm.get<Mcb>(linear(static_cast<uint16_t>(segment - 1u), 0));
-    if (segment <= kFirstBlock || (m.type != 'M' && m.type != 'Z')) return kBadBlock;
+    if (m.type != 'M' && m.type != 'Z') return kBadBlock;
     m.owner = 0;
     _vm.put(linear(static_cast<uint16_t>(segment - 1u), 0), m);
     return kOk;
 }
 
 uint16_t Dos::resize(uint16_t segment, uint32_t paragraphs, uint16_t& largest) {
+    if (segment <= kFirstBlock || segment >= kMemoryTop) return kBadBlock;
     const uint16_t at = static_cast<uint16_t>(segment - 1u);
-    Mcb m = _vm.get<Mcb>(linear(at, 0));
-    if (segment <= kFirstBlock || (m.type != 'M' && m.type != 'Z')) return kBadBlock;
     merge_free();
+    Mcb m = _vm.get<Mcb>(linear(at, 0));
+    if (m.type != 'M' && m.type != 'Z') return kBadBlock;
     if (m.type == 'M') {
         const uint32_t next32 = uint32_t{segment} + m.size;
         if (next32 < kMemoryTop && next32 > at) {
@@ -90,13 +92,13 @@ uint16_t Dos::resize(uint16_t segment, uint32_t paragraphs, uint16_t& largest) {
         }
     }
     largest = m.size;
-    const bool fits = paragraphs <= m.size;
-    if (paragraphs < m.size && fits) {
+    if (paragraphs > m.size) return kNoMemory;
+    if (paragraphs < m.size) {
         _vm.put(linear(static_cast<uint16_t>(segment + paragraphs), 0), Mcb{m.type, 0, static_cast<uint16_t>(m.size - paragraphs - 1u), {}, {}});
         m.type = 'M', m.size = static_cast<uint16_t>(paragraphs);
     }
-    _vm.put(linear(at, 0), m); // DOS keeps all it found, also if that is too little
-    return fits ? kOk : kNoMemory;
+    _vm.put(linear(at, 0), m);
+    return kOk;
 }
 
 } // namespace vrtl

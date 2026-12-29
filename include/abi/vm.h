@@ -74,6 +74,7 @@ enum VmExitReason : uint32_t {
     kVmExitVendor   = 10, // Unabstracted backend-specific exit (see vendor_code/vendor_info*)
     kVmExitFpu      = 11, // An x87 instruction waits with an error pending and CR0.NE = 0: a PC raises IRQ 13
     kVmExitFault    = 12, // kVmCapUser32: an exception at rip: mmio_gpa = vector, vendor_info1 = error code
+    kVmExitEoi      = 13, // Split-IRQChip level-triggered LAPIC EOI broadcast: mmio_gpa = vector
 };
 
 inline const char* vm_backend_name(uint32_t backend) {

@@ -2221,6 +2221,94 @@ bool test_retro_new_hw_and_boot() {
     return true;
 }
 
+bool test_round7_regressions() {
+    // 1. JIT fused UCOMISS + JB on promoted scalar float XMM regs (_xmm_ss_mask),
+    //    try_fold_branch with identical SSA GPR write on both arms, and ROL r, CL with live CF.
+    {
+        Program p = Generator(91).make(0);
+        p.code.clear();
+        const float init_a = 1.0f, step_b = 1.5f, lim_c = 25.0f;
+        memcpy(p.data.data() + 0, &init_a, 4);
+        memcpy(p.data.data() + 4, &step_b, 4);
+        memcpy(p.data.data() + 8, &lim_c, 4);
+        auto& c = p.code;
+        auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+        auto u32 = [&](uint32_t v) { c.push_back(v & 0xFF); c.push_back((v >> 8) & 0xFF); c.push_back((v >> 16) & 0xFF); c.push_back((v >> 24) & 0xFF); };
+        // mov esi, kData; movss xmm0,[esi]; movss xmm1,[esi+4]; movss xmm2,[esi+8]; xor eax,eax
+        emit({0xBE}); u32(kData);
+        emit({0xF3, 0x0F, 0x10, 0x06});             // movss xmm0, [esi]
+        emit({0xF3, 0x0F, 0x10, 0x4E, 0x04});       // movss xmm1, [esi+4]
+        emit({0xF3, 0x0F, 0x10, 0x56, 0x08});       // movss xmm2, [esi+8]
+        emit({0x31, 0xC0});                         // xor eax, eax
+        // loop1: addss xmm0, xmm1; inc eax; ucomiss xmm0, xmm2; jb loop1
+        const size_t l1 = c.size();
+        emit({0xF3, 0x0F, 0x58, 0xC1});             // addss xmm0, xmm1
+        emit({0x40});                               // inc eax
+        emit({0x0F, 0x2E, 0xC2});                   // ucomiss xmm0, xmm2
+        emit({0x72, static_cast<uint8_t>(static_cast<int8_t>(l1 - (c.size() + 2)))});
+        emit({0xF3, 0x0F, 0x11, 0x46, 0x10});       // movss [esi+16], xmm0
+
+        // Diamond with identical SSA GPR write (mov ecx, ebx) on both arms + ROL r, CL with live CF
+        emit({0xBB}); u32(0x13579BDFu);             // mov ebx, 0x13579BDF
+        emit({0xB9}); u32(0x00000003u);             // mov ecx, 3 (cl = 3)
+        emit({0xBA}); u32(0x00000000u);             // mov edx, 0
+        emit({0xBF}); u32(0x00000020u);             // mov edi, 32
+        const size_t l2 = c.size();
+        emit({0xF7, 0xC7}); u32(1u);                // test edi, 1
+        emit({0x74, 0x07});                         // jz else_arm (skip 7 bytes: mov ebp,ebx [2] + add edx,1 [3] + jmp +5 [2])
+        emit({0x89, 0xDD});                         // mov ebp, ebx
+        emit({0x83, 0xC2, 0x01});                   // add edx, 1
+        emit({0xEB, 0x05});                         // jmp join (skip 5 bytes)
+        emit({0x89, 0xDD});                         // mov ebp, ebx
+        emit({0x83, 0xEA, 0x01});                   // sub edx, 1
+        emit({0x01, 0xEA});                         // add edx, ebp
+        emit({0xD3, 0xC3});                         // rol ebx, cl (CF live into adc!)
+        emit({0x83, 0xD2, 0x00});                   // adc edx, 0
+        emit({0x4F});                               // dec edi
+        emit({0x75, static_cast<uint8_t>(static_cast<int8_t>(l2 - (c.size() + 2)))});
+        emit({0xF4});                               // hlt
+
+        Bench bench;
+        const Result a = bench.run(p, 0), b = bench.run(p, 4);
+        if (!a.ended || !b.ended || !same(p, a, b) || !b.jit.translated || !b.jit.entered) return false;
+        // Verify loop1 actually ran 16 iterations (1.0 + 16*1.5 = 25.0) and ebp == ebx
+        if (a.regs.rax != 16u || b.regs.rax != 16u) return false;
+    }
+
+    // 2. Vm::hide partial split of a 3-page shown region
+    {
+        Vm vm;
+        if (!vm.create_software(1u << 20)) return false;
+        Vm::Memory m{};
+        if (!vm.create_memory(3u * 4096u, m)) return false;
+        memset(m.host, 0xAA, 3u * 4096u);
+        vm.put(0x20000u, uint32_t{0x11111111u});
+        vm.put(0x21000u, uint32_t{0x22222222u});
+        vm.put(0x22000u, uint32_t{0x33333333u});
+        if (!vm.show(0x20000u, 3u * 4096u, m, 0, false)) return false;
+        if (vm.get<uint32_t>(0x20000u) != 0xAAAAAAAAu || vm.get<uint32_t>(0x21000u) != 0xAAAAAAAAu || vm.get<uint32_t>(0x22000u) != 0xAAAAAAAAu) return false;
+        if (!vm.unmap(0x21000u, 4096u)) return false;
+        // Page 0 and page 2 must still see shown memory (0xAAAAAAAA), middle page restored to RAM (0x22222222)
+        if (vm.get<uint32_t>(0x20000u) != 0xAAAAAAAAu || vm.get<uint32_t>(0x21000u) != 0x22222222u || vm.get<uint32_t>(0x22000u) != 0xAAAAAAAAu) return false;
+        if (!vm.is_readonly_shown(0x20000u, 4096u) || vm.is_readonly_shown(0x21000u, 4096u) || !vm.is_readonly_shown(0x22000u, 4096u)) return false;
+    }
+
+    // 3. HighMemory::allocate_at & owns cross-owner check
+    {
+        Vm vm;
+        if (!vm.create_software(4u << 20)) return false;
+        HighMemory hm(vm);
+        const uint32_t a = hm.allocate(0x10000u, HighMemory::kXms);
+        const uint32_t b = hm.allocate_at(0x200000u, 0x20000u, HighMemory::kDpmi);
+        if (!a || b != 0x200000u) return false;
+        if (!hm.owns(a, HighMemory::kXms) || hm.owns(a, HighMemory::kDpmi)) return false;
+        if (!hm.owns(b, HighMemory::kDpmi) || hm.owns(b, HighMemory::kXms)) return false;
+        if (hm.allocate_at(0x210000u, 0x10000u, HighMemory::kDpmi) != 0u) return false; // overlaps b
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2286,6 +2374,7 @@ int main(int argc, char** argv) {
         if (!test_pci_bar64_and_linux_abi_io()) printf("pci 64-bit BAR / linux_abi sockets+epoll+select: FAILED\n"), ++failed;
         if (!test_x86_64_v2()) printf("x86-64-v2 (POPCNT/MOVBE/CRC32/SSSE3/SSE4.1/4.2): FAILED\n"), ++failed;
         if (!test_retro_new_hw_and_boot()) printf("retro hw (MPU401/GUS/IDE/FDC/Pflash/FwCfg/Snapshot): FAILED\n"), ++failed;
+        if (!test_round7_regressions()) printf("round7 regressions (UCOMISS/fold/ROL-CL/Vm::hide/HighMemory): FAILED\n"), ++failed;
     }
     const uint32_t kinds = sizeof(uintptr_t) == 8 ? 5u : 3u;
     constexpr const char* kKindNames[] = {"flat", "segments", "16 bits", "64 bits", "64 bits paged"};

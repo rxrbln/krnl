@@ -70,7 +70,7 @@ private:
         uint64_t va = ~0ull, gpa = 0;
         uint8_t* host = nullptr; // or a device
         uint32_t gen = 0;
-        bool write = false, global = false, exec = false;
+        bool write = false, global = false, exec = false, ro_shown = false;
         Vga* planes = nullptr; // the device, if it is the VGA's planes and needs no lock
     };
     struct Cached {

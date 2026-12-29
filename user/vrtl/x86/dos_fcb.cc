@@ -101,13 +101,17 @@ void Dos::fcb() {
         }
         struct stat st{};
         (void)fstat(_files[index].fd, &st);
+        _files[index].fcb_owned = true;
+        _files[index].fcb_psp = _psp;
         f.drive = static_cast<uint8_t>(drv + 1u), f.block = 0, f.record_size = 128, f.size = static_cast<uint32_t>(st.st_size), f.file = static_cast<uint8_t>(index + 1u);
         dos_time(st.st_mtime, f.time, f.date);
         _vm.put(at, f);
         return answer(kDone);
     }
     case 0x10:
-        if (!f.file || f.file > _files.size() || _files[f.file - 1u].kind != File::kHost) return answer(kFailed);
+        if (!f.file || f.file > _files.size() || _files[f.file - 1u].kind != File::kHost || !_files[f.file - 1u].fcb_owned) return answer(kFailed);
+        _files[f.file - 1u].fcb_owned = false;
+        _files[f.file - 1u].fcb_psp = 0;
         close_index(static_cast<uint8_t>(f.file - 1u));
         f.file = 0;
         _vm.put(at, f);
@@ -159,7 +163,7 @@ void Dos::fcb() {
 uint8_t Dos::fcb_transfer(uint32_t at, uint32_t records, bool random, bool write, uint32_t& done) {
     Fcb f = _vm.get<Fcb>(at);
     const bool block = ah() == 0x27 || ah() == 0x28;
-    if (!f.file || f.file > _files.size() || _files[f.file - 1u].kind != File::kHost || !f.record_size) return kNothing;
+    if (!f.file || f.file > _files.size() || _files[f.file - 1u].kind != File::kHost || !_files[f.file - 1u].fcb_owned || !f.record_size) return kNothing;
     const int fd = _files[f.file - 1u].fd;
     uint32_t record = random ? random_of(f) : f.block * kBlockRecords + f.record;
     const uint64_t position = uint64_t{record} * f.record_size, bytes = uint64_t{records} * f.record_size;
@@ -167,6 +171,7 @@ uint8_t Dos::fcb_transfer(uint32_t at, uint32_t records, bool random, bool write
     uint8_t status = kDone;
     if (!data || uint32_t{_dta[1]} + bytes > 0x10000u) return kNoRoom;
     if (write && !records) { // sets the size of the file
+        if (position > 0xFFFFFFFFull) return kNothing;
         if (ftruncate(fd, static_cast<off_t>(position)) != 0) return kNothing;
         f.size = static_cast<uint32_t>(position);
     } else if (write) {
@@ -213,10 +218,10 @@ uint8_t Dos::fcb_search(uint32_t at, bool extended, uint8_t attribute, bool firs
     if (first ? !start_search(cur_dir, f.directory) : !resume_search(f.directory)) return kFailed;
     if (!first && f.directory < _searched.size() && _searched[f.directory].size() >= 2u && _searched[f.directory][1] == ':')
         drv = static_cast<uint8_t>(upper(_searched[f.directory][0]) - 'A');
-    for (; f.next < _listing.size(); ++f.next) {
-        const Entry& e = _listing[f.next];
+    for (size_t idx = f.next; idx < _listing.size() && idx < 0xFFFFu; ++idx) {
+        const Entry& e = _listing[idx];
         if ((e.attribute & (kHidden | kSystemFile | kDirectory) & ~attribute) || e.name[0] == '.' || !matches(f.name, e.name)) continue;
-        ++f.next;
+        f.next = static_cast<uint16_t>(idx + 1u);
         _vm.put(at, f);
         Found found{};
         found.drive = static_cast<uint8_t>(drv + 1u), found.attribute = e.attribute, found.time = e.time, found.date = e.date, found.size = e.size;

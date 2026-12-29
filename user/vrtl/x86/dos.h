@@ -143,7 +143,7 @@ public:
     void set_dpmi(int mode) { _dpmi_mode = mode; } // -1=off, 0=auto, 1=on
     bool add_drive(char letter, const char* path, bool read_only = false, bool is_cd = false);
     bool add_cdrom(const char* path);
-    bool cdda_playing() const { return _cdda_playing && !_cdda_paused; }
+    bool cdda_playing() const { return __atomic_load_n(&_cdda_playing, __ATOMIC_ACQUIRE) && !__atomic_load_n(&_cdda_paused, __ATOMIC_ACQUIRE); }
     void mix_cdda(int32_t* stereo_accum, size_t frames, uint32_t rate);
     bool audio_active() const override { return cdda_playing(); }
     void mix_audio(int32_t* stereo_accum, size_t frames, uint32_t rate) override { mix_cdda(stereo_accum, frames, rate); }
@@ -171,6 +171,8 @@ private:
         std::string path; // of the host
         uint8_t drive = 0;
         bool read_only = false;
+        bool fcb_owned = false;
+        uint16_t fcb_psp = 0;
         uint8_t iso_drive = 0;
         uint64_t iso_offset = 0;
         uint32_t iso_size = 0, iso_pos = 0;
@@ -303,6 +305,9 @@ private:
     bool _cdda_playing = false, _cdda_paused = false;
     uint32_t _cdda_start_lba = 0, _cdda_end_lba = 0, _cdda_cur_lba = 0;
     uint64_t _cdda_sample_pos = 0, _cdda_sample_end = 0, _cdda_frac = 0;
+    uint32_t _cdda_cache_lba = ~0u;
+    uint8_t _cdda_cache_drive = 0xFFu;
+    int16_t _cdda_cache_pcm[588 * 2]{};
 };
 
 } // namespace vrtl

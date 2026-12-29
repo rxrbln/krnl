@@ -118,7 +118,7 @@ uint8_t Ems::carry_out(abi::x86::VmRegs& g) {
 
 uint32_t Ems::vcpi_free_pages() const {
     if (_high) return static_cast<uint32_t>(_high->free_bytes() / kVcpiPage);
-    const uint64_t end = _vm.ram_size() > 0xFFFFF000ull ? 0xFFFFF000ull : _vm.ram_size();
+    const uint64_t end = _vm.ram_low_size();
     const uint64_t avail = end > _vcpi_bump ? (end - _vcpi_bump) / kVcpiPage : 0;
     return static_cast<uint32_t>(avail + _vcpi_free_pool.size());
 }
@@ -136,7 +136,7 @@ bool Ems::vcpi_alloc_page(uint32_t& addr) {
         _vcpi_pages.push_back(addr);
         return true;
     }
-    const uint64_t end = _vm.ram_size() > 0xFFFFF000ull ? 0xFFFFF000ull : _vm.ram_size();
+    const uint64_t end = _vm.ram_low_size();
     if (_vcpi_bump + kVcpiPage > end) return false;
     addr = _vcpi_bump;
     _vcpi_bump += kVcpiPage;
@@ -196,7 +196,7 @@ uint8_t Ems::vcpi(abi::x86::VmRegs& g) {
         return kOk;
     }
     case 0x02: { // Get Maximum Physical Memory Address
-        const uint64_t ram = _vm.ram_size();
+        const uint64_t ram = _vm.ram_low_size();
         const uint64_t top = ram >= kVcpiPage ? ((ram - kVcpiPage) & ~uint64_t{kVcpiPage - 1u}) : 0u;
         g.rdx = top > 0xFFFFF000ull ? 0xFFFFF000u : static_cast<uint32_t>(top);
         return kOk;
@@ -234,11 +234,53 @@ uint8_t Ems::vcpi(abi::x86::VmRegs& g) {
         _pic_slave = static_cast<uint16_t>(low16(g.rcx));
         return kOk;
     case 0x0C: { // Switch V86 <-> Protected Mode
+        auto vcpi_translate = [&](uint32_t la, uint64_t& gpa) -> bool {
+            if (!(g.cr0 & kCr0Pg)) { gpa = la; return true; }
+            const uint32_t pde = _vm.get<uint32_t>((g.cr3 & 0xFFFFF000u) + ((la >> 22) * 4u));
+            if (!(pde & 1u)) return false;
+            if ((pde & 0x80u) && (g.cr4 & kCr4Pse)) {
+                gpa = (pde & 0xFFC00000u) | (la & 0x3FFFFFu);
+                return true;
+            }
+            const uint32_t pte = _vm.get<uint32_t>((pde & 0xFFFFF000u) + (((la >> 12) & 0x3FFu) * 4u));
+            if (!(pte & 1u)) return false;
+            gpa = (pte & 0xFFFFF000u) | (la & 0xFFFu);
+            return true;
+        };
+        auto vcpi_copy_from = [&](void* dst, uint32_t la, size_t n) -> bool {
+            auto* out = static_cast<uint8_t*>(dst);
+            while (n) {
+                uint64_t gpa = 0;
+                if (!vcpi_translate(la, gpa)) return false;
+                const size_t chunk = std::min<size_t>(n, 4096u - (la & 0xFFFu));
+                if (!_vm.copy_from(out, gpa, chunk)) return false;
+                out += chunk;
+                la += static_cast<uint32_t>(chunk);
+                n -= chunk;
+            }
+            return true;
+        };
+        auto vcpi_decode_desc = [&](uint32_t table_base, uint32_t table_limit, uint16_t sel) -> abi::x86::VmSeg {
+            abi::x86::VmSeg seg{};
+            seg.selector = sel;
+            const uint32_t off = sel & ~7u;
+            if (!off || off + 7u > table_limit) return seg;
+            uint64_t d = 0;
+            if (!vcpi_copy_from(&d, table_base + off, 8u)) return seg;
+            const uint32_t base = static_cast<uint32_t>(((d >> 16) & 0xFFFFFFu) | ((d >> 32) & 0xFF000000u));
+            uint32_t limit = static_cast<uint32_t>((d & 0xFFFFu) | ((d >> 32) & 0xF0000u));
+            const uint16_t attrib = static_cast<uint16_t>(((d >> 40) & 0xFFu) | ((d >> 44) & 0xF00u));
+            if (attrib & 0x800u) limit = (limit << 12) | 0xFFFu;
+            seg.attrib = attrib;
+            seg.limit = limit;
+            seg.base = base;
+            return seg;
+        };
         if (g.cr0 & kCr0Pe) {
-            // PM -> V86/Real Mode switch using stack frame (EIP, CS, EFLAGS, ESP, SS, ES, DS, FS, GS)
-            const uint64_t sp = g.ss.base + static_cast<uint32_t>(g.rsp);
+            // PM -> V86/Real Mode switch: skip 8-byte 32-bit CALL FAR return address on stack before frame[9]
+            const uint32_t sp = static_cast<uint32_t>(g.ss.base + static_cast<uint32_t>(g.rsp) + 8u);
             uint32_t frame[9]{};
-            if (!_vm.copy_from(frame, sp, sizeof(frame))) return kTooFar;
+            if (!vcpi_copy_from(frame, sp, sizeof(frame))) return kTooFar;
             g.cr0 &= ~(kCr0Pe | kCr0Pg);
             auto real_seg = [](uint16_t sel, uint16_t attr) -> abi::x86::VmSeg {
                 return {sel, attr, 0xFFFFu, static_cast<uint64_t>(sel) << 4};
@@ -275,11 +317,11 @@ uint8_t Ems::vcpi(abi::x86::VmRegs& g) {
         g.cr0 |= kCr0Pe | kCr0Pg;
         g.gdtr = {0, 0, gdtr.limit, gdtr.base};
         g.idtr = {0, 0, idtr.limit, idtr.base};
-        g.ldtr = decode_descriptor(gdtr.base, gdtr.limit, sw.ldtr);
-        g.tr = decode_descriptor(gdtr.base, gdtr.limit, sw.tr);
+        g.ldtr = vcpi_decode_desc(gdtr.base, gdtr.limit, sw.ldtr);
+        g.tr = vcpi_decode_desc(gdtr.base, gdtr.limit, sw.tr);
         if ((g.tr.attrib & 0x0Fu) == 0x09u) g.tr.attrib = static_cast<uint16_t>((g.tr.attrib & ~0x0Fu) | 0x0Bu); // mark 32-bit TSS busy
-        if (sw.cs & 4u) g.cs = decode_descriptor(g.ldtr.base, g.ldtr.limit, sw.cs);
-        else g.cs = decode_descriptor(gdtr.base, gdtr.limit, sw.cs);
+        if (sw.cs & 4u) g.cs = vcpi_decode_desc(static_cast<uint32_t>(g.ldtr.base), g.ldtr.limit, sw.cs);
+        else g.cs = vcpi_decode_desc(gdtr.base, gdtr.limit, sw.cs);
         g.rip = sw.eip;
         g.rflags &= ~(kEflagsVm | kEflagsIf);
         return kOk;
@@ -358,7 +400,7 @@ uint8_t Ems::names(abi::x86::VmRegs& g) {
         const size_t i = find(name);
         return i < _handles.size() ? set16(g.rdx, static_cast<uint32_t>(i)), kOk : kNoName;
     }
-    if (sub == 2) return set16(g.rbx, static_cast<uint32_t>(_handles.size())), kOk;
+    if (sub == 2) return set16(g.rbx, 255u), kOk;
     if (sub) return kBadSubfunction;
     uint32_t n = 0;
     for (size_t i = 0; i < _handles.size(); ++i) {
@@ -399,15 +441,18 @@ uint8_t Ems::map_page(Handle& h, uint32_t window, uint16_t page) {
 uint8_t Ems::map_pages(abi::x86::VmRegs& g, Handle& h) {
     const uint8_t sub = static_cast<uint8_t>(g.rax);
     if (sub > 1) return kBadSubfunction;
+    Map map = _map;
     for (uint32_t i = 0; i < low16(g.rcx); ++i) {
         struct Entry {
             uint16_t page, window;
         };
         const Entry e = _vm.get<Entry>(linear(g.ds.selector, g.rsi + i * sizeof(Entry)));
-        const uint8_t status = map_page(h, sub ? window_at(e.window) : e.window, e.page);
-        if (status != kOk) return status;
+        const uint32_t window = sub ? window_at(e.window) : e.window;
+        if (window >= kWindows) return kBadWindow;
+        if (e.page != kNone && e.page >= h.pages.size()) return kBadPage;
+        map.pages[window] = e.page == kNone ? kNone : h.pages[e.page];
     }
-    return kOk;
+    return set(map) ? kOk : kBadMap;
 }
 
 uint8_t Ems::page_map(abi::x86::VmRegs& g) {
@@ -442,8 +487,21 @@ uint8_t Ems::partial_map(abi::x86::VmRegs& g) {
 
 template <class F> uint8_t Ems::each(const Region& r, uint32_t bytes, F&& f) {
     if (!r.expanded) {
-        uint8_t* const p = _vm.at((static_cast<uint32_t>(r.place) << 4) + r.offset, bytes);
-        return p ? f(p, bytes), kOk : kTooFar;
+        uint32_t addr = (static_cast<uint32_t>(r.place) << 4) + r.offset;
+        if (uint64_t{addr} + bytes > 0x100000ull) return kTooFar;
+        while (bytes) {
+            const uint32_t chunk = (addr >= linear(kFrame, 0) && addr < linear(kFrame, 0) + kWindows * kPage)
+                                       ? std::min<uint32_t>(bytes, kPage - (addr & (kPage - 1u)))
+                                       : ((addr < linear(kFrame, 0) && addr + bytes > linear(kFrame, 0))
+                                              ? (linear(kFrame, 0) - addr)
+                                              : bytes);
+            uint8_t* const p = _vm.at(addr, chunk);
+            if (!p) return kTooFar;
+            f(p, chunk);
+            addr += chunk;
+            bytes -= chunk;
+        }
+        return kOk;
     }
     Handle* const h = handle(r.handle);
     if (!h) return kBadHandle;
@@ -467,25 +525,32 @@ uint8_t Ems::move(abi::x86::VmRegs& g) {
     const uint8_t sub = static_cast<uint8_t>(g.rax);
     if (sub > 1) return kBadSubfunction;
     const Request q = _vm.get<Request>(linear(g.ds.selector, g.rsi));
+    if (q.from.expanded > 1u || q.to.expanded > 1u) return 0x98;
     if (q.bytes > 1024u * 1024u) return 0x96;
     if (q.bytes == 0) return kOk;
+    const uint32_t frame_lo = linear(kFrame, 0), frame_hi = frame_lo + kWindows * kPage;
+    auto overlaps_frame = [&](uint32_t addr, uint32_t len) { return addr < frame_hi && addr + len > frame_lo; };
     // Fast zero-allocation direct memcpy path for non-overlapping Move (sub == 0)
     if (sub == 0 && (q.from.expanded != q.to.expanded || (q.from.expanded && q.from.handle != q.to.handle))) {
         if (!q.from.expanded && q.to.expanded) {
             const uint32_t src_addr = linear(q.from.place, q.from.offset);
             if (src_addr + q.bytes > 0x100000u) return kTooFar;
-            const uint8_t* src = _vm.at(src_addr, q.bytes);
-            if (!src) return kTooFar;
-            return each(q.to, q.bytes, [&src](uint8_t* dst, uint32_t n) { memcpy(dst, src, n), src += n; });
+            if (!overlaps_frame(src_addr, q.bytes)) {
+                const uint8_t* src = _vm.at(src_addr, q.bytes);
+                if (!src) return kTooFar;
+                return each(q.to, q.bytes, [&src](uint8_t* dst, uint32_t n) { memcpy(dst, src, n), src += n; });
+            }
         }
         if (q.from.expanded && !q.to.expanded) {
             const uint32_t dst_addr = linear(q.to.place, q.to.offset);
             if (dst_addr + q.bytes > 0x100000u) return kTooFar;
-            uint8_t* dst = _vm.at(dst_addr, q.bytes);
-            if (!dst) return kTooFar;
-            const uint8_t st = each(q.from, q.bytes, [&dst](const uint8_t* src, uint32_t n) { memcpy(dst, src, n), dst += n; });
-            if (st == kOk) note_dirty(dst_addr, q.bytes);
-            return st;
+            if (!overlaps_frame(dst_addr, q.bytes)) {
+                uint8_t* dst = _vm.at(dst_addr, q.bytes);
+                if (!dst) return kTooFar;
+                const uint8_t st = each(q.from, q.bytes, [&dst](const uint8_t* src, uint32_t n) { memcpy(dst, src, n), dst += n; });
+                if (st == kOk) note_dirty(dst_addr, q.bytes);
+                return st;
+            }
         }
     }
     const auto load = [&](const Region& r, std::vector<uint8_t>& to) { return each(r, q.bytes, [&to](const uint8_t* p, uint32_t n) { to.insert(to.end(), p, p + n); }); };

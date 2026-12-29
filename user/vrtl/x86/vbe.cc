@@ -36,7 +36,7 @@ bool Vbe::open(Vm& vm) {
     for (uint32_t n = kMost; !_memory.host && n >= kLeast; n /= 2)
         if (vm.create_memory(n, _memory)) {
             const uint64_t top = vm.caps().max_gpa < kTop ? vm.caps().max_gpa : kTop, at = (top - n) & ~uint64_t{kMost - 1u};
-            if (top > n && at >= vm.ram_size() && vm.show(at, n, _memory, 0)) _address = at;
+            if (top > n && at >= vm.ram_low_size() && vm.show(at, n, _memory, 0)) _address = at;
         }
     return _memory.host != nullptr;
 }
@@ -105,18 +105,33 @@ uint64_t hash_vbe_bytes(uint64_t h, const void* data, size_t len) {
         }
         return static_cast<uint64_t>(hi ^ (hi >> 16)) << 32 | (lo ^ (lo >> 16));
     }
-    constexpr uint64_t kMul = 0x9E3779B97F4A7C15ull;
+    constexpr uint64_t kMul1 = 0x9E3779B97F4A7C15ull;
+    constexpr uint64_t kMul2 = 0xBF58476D1CE4E5B9ull;
+    uint64_t h0 = h, h1 = h ^ 0x94D049BB133111EBull;
+    while (len >= 32) {
+        uint64_t w0, w1, w2, w3;
+        __builtin_memcpy(&w0, p, 8);
+        __builtin_memcpy(&w1, p + 8, 8);
+        __builtin_memcpy(&w2, p + 16, 8);
+        __builtin_memcpy(&w3, p + 24, 8);
+        h0 = (h0 ^ w0) * kMul1;
+        h1 = (h1 ^ w1) * kMul2;
+        h0 = (h0 ^ w2) * kMul1;
+        h1 = (h1 ^ w3) * kMul2;
+        p += 32, len -= 32;
+    }
+    h = (h0 ^ (h0 >> 32)) ^ ((h1 ^ (h1 >> 32)) * kMul1);
     while (len >= 8) {
         uint64_t w;
         __builtin_memcpy(&w, p, 8);
-        h = (h ^ w) * kMul;
+        h = (h ^ w) * kMul1;
         h ^= h >> 32;
         p += 8, len -= 8;
     }
     if (len) {
         uint64_t w = 0;
         __builtin_memcpy(&w, p, len);
-        h = (h ^ w) * kMul;
+        h = (h ^ w) * kMul1;
         h ^= h >> 32;
     }
     return h;

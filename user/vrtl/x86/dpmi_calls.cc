@@ -237,8 +237,8 @@ void Dpmi::call_real(abi::x86::VmRegs& g, bool interrupt, bool vector) {
         return;
     }
     load(g, c);
-    if (interrupt) g.rflags &= ~kEflagsIf;
     enter_real(g, cs, ip, interrupt);
+    if (interrupt) g.rflags &= ~kEflagsIf;
     const uint32_t frame = interrupt ? 6 : 4;
     const uint16_t dst_ss = c.ss || c.sp ? c.ss : _real_stack;
     const uint16_t dst_sp = c.ss || c.sp ? c.sp : static_cast<uint16_t>(g.rsp + frame);
@@ -388,8 +388,14 @@ void Dpmi::fault(abi::x86::VmRegs& g, uint32_t vector, uint32_t error) {
     }
     if (vector == kVecGp && (error & 7u) == kInt) {
         const uint32_t at = address(g.cs.selector, g.rip);
-        for (uint32_t i = 0; i < kMaxInsn && _vm.get<uint8_t>(at + i) != 0xCD; ++i) ++g.rip; // behind prefixes
-        g.rip += 2u;
+        uint32_t len = 2u;
+        for (uint32_t i = 0; i < kMaxInsn; ++i) {
+            const uint8_t b = _vm.get<uint8_t>(at + i);
+            if (b == 0xCDu) { len = 2u; break; }
+            if (b == 0xCEu) { len = 1u; break; }
+            ++g.rip; // behind prefixes
+        }
+        g.rip += len;
         vector = error >> 3 & 0xFFu;
     } else if (vector == kVecGp && error == 0 && (g.rflags & kEflagsIf) && _vm.get<uint8_t>(address(g.cs.selector, g.rip)) == 0xF4) { // HLT
         ++g.rip;

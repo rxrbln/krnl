@@ -138,7 +138,9 @@ uint32_t Bios::save_video(uint32_t at, bool save, bool restore) {
         _layout = linear ? Layout::kLinear : s.layout < static_cast<uint8_t>(Layout::kLinear) ? static_cast<Layout>(s.layout) : Layout::kText;
         if (linear) {
             _width = mode->width, _height = mode->height;
+            _vbe_mode = mode->number;
         } else {
+            _vbe_mode = 0;
             if (s.width > 0 && s.width <= 4096) _width = s.width;
             if (s.height > 0 && s.height <= 4096) _height = s.height;
         }
@@ -356,14 +358,31 @@ void Bios::video() {
         if (text_mode()) _machine->vga().mark_text_active();
         const bool attributes = al() & 2u;
         uint32_t from = linear(_g->es.selector, _g->rbp);
-        set_bda(cursor, dx);
-        for (uint32_t i = 0; i < cx; ++i) {
+        const uint32_t cols = columns(), rws = rows();
+        uint32_t r = dx >> 8, col = dx & 0xFFu;
+        for (uint32_t i = 0; i < cx && cols && rws; ++i) {
             const uint8_t c = _vm.get<uint8_t>(from++), a = attributes ? _vm.get<uint8_t>(from++) : bl;
-            const uint16_t to = bda<uint16_t>(cursor);
-            if (c >= ' ' && text_mode()) _vm.put(cell(page, to >> 8, to & 0xFFu) + 1u, a);
-            put_char(c, a);
+            if (c == '\b') { if (col) --col; }
+            else if (c == '\r') col = 0;
+            else if (c == '\n') ++r;
+            else if (c != 7) {
+                if (text_mode()) {
+                    const uint32_t addr = cell(page, r, col);
+                    _vm.put(addr, static_cast<uint16_t>((uint16_t{a} << 8) | c));
+                    _machine->vga().sync_text_byte(addr, c);
+                } else {
+                    draw(page, c, a, r, col);
+                }
+                if (++col >= cols) col = 0, ++r;
+            }
+            if (r >= rws) {
+                r = rws - 1u;
+                scroll(1, text_mode() ? a : 0, 0, 0, r, cols - 1u, false);
+            }
+            if (!_machine->screen_shown()) _console.write(c);
         }
-        if (!(al() & 1u)) set_bda(cursor, at), show_cursor();
+        set_bda(cursor, (al() & 1u) ? static_cast<uint16_t>((r << 8) | col) : at);
+        show_cursor();
         return;
     }
     case 0x1A:

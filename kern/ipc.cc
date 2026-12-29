@@ -2141,6 +2141,14 @@ static bool vm_ioevent_try(VmExt& ext, VcpuObject& v, const abi::VmRun& run,
         }
 #endif
     } else if (is_mmio_write && g_hal->vcpu_mmio_write_info) {
+#if defined(__x86_64__) || defined(__i386__)
+        // Reject EPT/NPT page-table walk faults (non-final data access) from matching MMIO doorbells.
+        if (run.exit.io_size == 0u && run.exit.vendor_info1 != 0u &&
+            (run.exit.vendor_info1 & ((1ULL << 8) | (1ULL << 32))) == 0u) {
+            ext.vm_lock.unlock();
+            return false;
+        }
+#endif
         const uint64_t gpa = run.exit.mmio_gpa;
         uint32_t first_idx = n;
         for (uint32_t i = 0; i < n; ++i) {
@@ -2393,7 +2401,7 @@ static VmRunOutcome vm_run_loop(Task* t, uint32_t vm_id, VmObject& vm, VcpuObjec
         }
         if (__atomic_load_n(&g_s3_quiesce, __ATOMIC_ACQUIRE) != 0u) {
             if (irqchip && !has_buffered_out()) {
-                clear_reenter_flags();
+                if (iters > 0) clear_reenter_flags();
                 out.again = true;
             } else {
                 run.exit = abi::VmExit{};
@@ -2403,7 +2411,7 @@ static VmRunOutcome vm_run_loop(Task* t, uint32_t vm_id, VmObject& vm, VcpuObjec
             break;
         }
         const bool kicked_now = __atomic_load_n(&v.kicked, __ATOMIC_ACQUIRE);
-        if (limit_tick != 0 && __atomic_load_n(&g_timer_ticks, __ATOMIC_RELAXED) >= limit_tick) {
+        if (iters > 0 && limit_tick != 0 && __atomic_load_n(&g_timer_ticks, __ATOMIC_RELAXED) >= limit_tick) {
             run.exit = abi::VmExit{};
             run.exit.reason = abi::kVmExitIntr;
             break;

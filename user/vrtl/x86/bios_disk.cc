@@ -117,8 +117,28 @@ uint8_t Bios::disk_transfer(const Disk& d, uint64_t sector, uint32_t count, uint
     done = 0;
     if (how == 1 && d.read_only) return kProtected;
     const uint64_t start = at;
-    uint64_t cur = at;
     uint8_t status = kOk;
+    if (count > 0 && sector < d.sectors) {
+        const uint32_t avail = static_cast<uint32_t>(std::min<uint64_t>(count, d.sectors - sector));
+        const uint64_t total_bytes = uint64_t{avail} * kSector;
+        if (total_bytes <= 0xFFFFFFFFull - start) {
+            if (uint8_t* const bulk = _vm.at(start, total_bytes)) {
+                if (how == 2) {
+                    done = avail;
+                    status = (avail == count) ? kOk : kNotFound;
+                    return status;
+                }
+                const off_t where = static_cast<off_t>(sector * kSector);
+                const ssize_t n = (how == 0) ? pread(d.fd, bulk, static_cast<size_t>(total_bytes), where)
+                                             : pwrite(d.fd, bulk, static_cast<size_t>(total_bytes), where);
+                if (n > 0) done = static_cast<uint32_t>(n / kSector);
+                if (done < count) status = kNotFound;
+                if (how == 0 && done && _vm.software()) _machine->cpu(0).interpreter().jit().invalidate_range(start, uint64_t{done} * kSector);
+                return status;
+            }
+        }
+    }
+    uint64_t cur = at;
     for (; done < count; ++done, ++sector, cur += kSector) {
         if (cur > ~uint32_t{0} - kSector) { status = kNotFound; break; }
         uint8_t* const p = _vm.at(cur, kSector);

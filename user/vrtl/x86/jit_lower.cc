@@ -454,10 +454,12 @@ void Lowering::leave(Value rip, uint32_t chain_cost, bool is_ret) {
         auto compute_want = [&] {
             want = _mode64 ? _b.op(::Op::Xor, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)))
                            : _b.op(::Op::Or, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
-            if (rip->op != ::Op::Const || (_mode64 ? const_rip == ~0ull : (!_b.wide && const_rip == 0xFFFFFFFFu))) {
-                Block* const non_sentinel = _b.block();
-                _b.br(is(::Op::Eq, want, _b.word(-1)), miss, non_sentinel, RirBuilder::kNever);
-                _b.bb = non_sentinel;
+            if (_mode64 || !_b.wide) {
+                if (rip->op != ::Op::Const || (_mode64 ? const_rip == ~0ull : const_rip == 0xFFFFFFFFu)) {
+                    Block* const non_sentinel = _b.block();
+                    _b.br(is(::Op::Eq, want, _b.word(-1)), miss, non_sentinel, RirBuilder::kNever);
+                    _b.bb = non_sentinel;
+                }
             }
         };
         if (is_ret && link_cs) {
@@ -735,17 +737,38 @@ bool Lowering::try_fold_branch(Value k, bool flip, const JitBlock& b, uint64_t f
         const JitInsn& last = _region.insns[ab.first + ab.count - 1u];
         const Flow lf = region_flow(last.in);
         if (lf == Flow::kJump) {
-            if (ab.taken < 0 || ab.count > 3u) return false;
+            if (ab.taken < 0 || ab.count > 4u) return false;
             join_out = ab.taken, join_rip_out = ab.taken_rip, exec_count_out = ab.count - 1u;
         } else if (lf == Flow::kPlain) {
-            if (ab.next < 0 || ab.count > 2u) return false;
+            if (ab.next < 0 || ab.count > 3u) return false;
             join_out = ab.next, join_rip_out = ab.next_rip, exec_count_out = ab.count;
         } else {
             return false;
         }
-        return exec_count_out <= 2u;
+        return exec_count_out <= 3u;
     };
-    auto is_pure_reg_insn = [&](const JitInsn& ji) -> bool {
+    auto is_flag_preserving_reg_insn = [&](const JitInsn& ji) -> bool {
+        if (ji.patched) return false;
+        const Insn& x = ji.in;
+        if (region_flow(x) != Flow::kPlain) return false;
+        const uint32_t op = x.op, which = x.reg & 7u;
+        if (op == 0x88 || op == 0x89 || op == 0x8A || op == 0x8B) return x.mod == 3;
+        if (op == 0x8D) return x.mod != 3;
+        if (op >= 0xB0 && op <= 0xBF) return true;
+        if ((op == 0xC6 || op == 0xC7) && which == 0) return x.mod == 3;
+        if (op == 0x98 || op == 0x99) return true;
+        if ((op == 0x86 || op == 0x87) && x.mod == 3) return true;
+        if (op >= 0x90 && op <= 0x97) return true;
+        if (op == 0x63 && _mode64) return x.mod == 3;
+        if ((op & ~0xFFu) == kOp0F) {
+            const uint32_t o2 = op & 0xFFu;
+            if ((o2 == 0xB6 || o2 == 0xB7 || o2 == 0xBE || o2 == 0xBF) && x.mod == 3) return true;
+            if ((o2 & 0xF8u) == 0xC8 && (x.size == 4 || x.size == 8)) return true;
+        }
+        return false;
+    };
+    auto is_pure_reg_insn = [&](const JitInsn& ji, bool allow_partial_flags) -> bool {
+        if (is_flag_preserving_reg_insn(ji)) return true;
         if (ji.patched) return false;
         const Insn& x = ji.in;
         if (region_flow(x) != Flow::kPlain) return false;
@@ -754,31 +777,33 @@ bool Lowering::try_fold_branch(Value k, bool flip, const JitBlock& b, uint64_t f
             const uint32_t kind = op >> 3;
             return kind != 2 && kind != 3 && ((op & 4u) || x.mod == 3);
         }
+        if (allow_partial_flags && ((op >= 0x40 && op <= 0x4F) || ((op == 0xFE || op == 0xFF) && x.mod == 3 && which < 2)))
+            return true;
         if (op == 0x80 || op == 0x81 || op == 0x83) return x.mod == 3 && which != 2 && which != 3;
-        if (op == 0x84 || op == 0x85 || op == 0x88 || op == 0x89 || op == 0x8A || op == 0x8B || op == 0xA8 || op == 0xA9)
+        if (op == 0x84 || op == 0x85 || op == 0xA8 || op == 0xA9)
             return (op == 0xA8 || op == 0xA9) || x.mod == 3;
-        if (op == 0x8D) return x.mod != 3;
-        if (op >= 0xB0 && op <= 0xBF) return true;
-        if (op == 0x63 && _mode64) return x.mod == 3;
         if (op == 0x69 || op == 0x6B) return x.mod == 3 && (x.size != 8 || _has_mulhs);
-        if ((op == 0xC0 || op == 0xC1 || op == 0xD0 || op == 0xD1) && x.mod == 3 && which >= 4) {
-            const uint32_t smask = x.size == 8 ? 63u : 31u;
-            const uint32_t by = op < 0xD0 ? static_cast<uint32_t>(x.imm) & smask : 1u;
-            return by > 0 && by < x.size * 8u;
+        if ((op == 0xC0 || op == 0xC1 || op == 0xD0 || op == 0xD1) && x.mod == 3) {
+            if (which >= 4) {
+                const uint32_t smask = x.size == 8 ? 63u : 31u;
+                const uint32_t by = op < 0xD0 ? static_cast<uint32_t>(x.imm) & smask : 1u;
+                return by > 0 && by < x.size * 8u;
+            }
+            if (allow_partial_flags && which < 2) return true;
         }
         if ((op == 0xF6 || op == 0xF7) && x.mod == 3 && (which <= 3 || (which <= 5 && (x.size != 8 || _has_mulhs)))) return true;
         if ((op & ~0xFFu) == kOp0F) {
             const uint32_t o2 = op & 0xFFu;
             if (o2 == 0xAF && x.mod == 3 && (x.size != 8 || _has_mulhs)) return true;
-            if ((o2 == 0xB6 || o2 == 0xB7 || o2 == 0xBE || o2 == 0xBF) && x.mod == 3) return true;
-            if ((o2 & 0xF8u) == 0xC8 && (x.size == 4 || x.size == 8)) return true;
         }
         return false;
     };
-    auto check_arm = [&](int32_t bi, uint32_t n) -> bool {
+    auto check_arm = [&](int32_t bi, uint32_t n, bool preserve_only, bool allow_partial) -> bool {
         const JitBlock& ab = _region.blocks[static_cast<uint32_t>(bi)];
-        for (uint32_t i = 0; i < n; ++i)
-            if (!is_pure_reg_insn(_region.insns[ab.first + i])) return false;
+        for (uint32_t i = 0; i < n; ++i) {
+            const JitInsn& ji = _region.insns[ab.first + i];
+            if (preserve_only ? !is_flag_preserving_reg_insn(ji) : !is_pure_reg_insn(ji, allow_partial)) return false;
+        }
         return true;
     };
 
@@ -803,12 +828,12 @@ bool Lowering::try_fold_branch(Value k, bool flip, const JitBlock& b, uint64_t f
     }
     const uint32_t ji = static_cast<uint32_t>(join_blk);
     if (_blocks[ji] || join_rip <= from_rip) return false;
-    // Only fold when flags are NOT read on the normal path after join (e.g., dead except for cold retry).
-    if (_block_in_live_normal[ji] != 0) return false;
-    if (t_arm >= 0 && !check_arm(t_arm, t_cnt)) return false;
-    if (n_arm >= 0 && !check_arm(n_arm, n_cnt)) return false;
+    // If flags are live on the normal path after join, only fold when both arms preserve flags unchanged.
+    const bool flags_live_normal = _block_in_live_normal[ji] != 0;
+    const bool need_retry_flags = !flags_live_normal && _block_in_live[ji] != 0;
+    if (t_arm >= 0 && !check_arm(t_arm, t_cnt, flags_live_normal, !need_retry_flags)) return false;
+    if (n_arm >= 0 && !check_arm(n_arm, n_cnt, flags_live_normal, !need_retry_flags)) return false;
     // Pre-verify that if flags are needed for cold retry in join, both arms will have a concrete FlagOp.
-    const bool need_retry_flags = _block_in_live[ji] != 0;
     if (need_retry_flags && (t_arm < 0 || n_arm < 0) && _env.flags.op == FlagOp::kNone) return false;
 
     // Pre-load any GPRs potentially touched by either arm so both arms and merge share the base value.
@@ -851,6 +876,9 @@ bool Lowering::try_fold_branch(Value k, bool flip, const JitBlock& b, uint64_t f
     for (uint32_t i = 0; i < gpr_count(); ++i) {
         if (env_t.gpr[i] != env_n.gpr[i]) {
             _env.gpr[i] = _b.select(cond, env_t.gpr[i], env_n.gpr[i]);
+            _env.dirty = static_cast<uint16_t>(_env.dirty | (1u << i));
+        } else if (env_t.gpr[i] != base_env.gpr[i]) {
+            _env.gpr[i] = env_t.gpr[i];
             _env.dirty = static_cast<uint16_t>(_env.dirty | (1u << i));
         }
     }
@@ -972,9 +1000,11 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
             const Value tag = _b.load(sizeof(uintptr_t), entry);
             const Value want = _mode64 ? _b.op(::Op::Xor, to, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)))
                                        : _b.op(::Op::Or, to, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
-            Block* const non_sentinel = _b.block();
-            _b.br(is(::Op::Eq, want, _b.word(-1)), miss, non_sentinel, RirBuilder::kNever);
-            _b.bb = non_sentinel;
+            if (_mode64 || !_b.wide) {
+                Block* const non_sentinel = _b.block();
+                _b.br(is(::Op::Eq, want, _b.word(-1)), miss, non_sentinel, RirBuilder::kNever);
+                _b.bb = non_sentinel;
+            }
             _b.br(is(::Op::Eq, tag, want), hit, miss, RirBuilder::kLikely);
             _b.bb = hit;
             const Value fn = _b.load(sizeof(uintptr_t), _b.at(entry, static_cast<uint32_t>(offsetof(JitState::Dispatch, code))));
@@ -1814,15 +1844,15 @@ void Lowering::analyze() {
         }
         uint32_t hoist_const_cnt[kMaxHoisted]{};
         auto add_hoist = [&](uint8_t base_reg, int32_t disp, uint32_t span, bool coalesce, bool is_write, bool is_const_disp) {
-            if (span > 4096u) return;
+            if (span > 4095u) return;
             const int64_t lo = disp, hi = static_cast<int64_t>(disp) + span;
             for (uint32_t i = 0; i < _num_hoisted; ++i) {
                 HoistedBase& h = _hoisted[i];
                 if (h.base_reg != base_reg) continue;
                 const int64_t hlo = h.disp, hhi = static_cast<int64_t>(h.disp) + h.span;
                 const int64_t nlo = lo < hlo ? lo : hlo, nhi = hi > hhi ? hi : hhi;
-                if (h.disp == disp || (coalesce && nhi - nlo <= 4096 && nlo >= INT32_MIN && nlo <= INT32_MAX)) {
-                    if (nhi - nlo > 4096) return;
+                if (h.disp == disp || (coalesce && nhi - nlo <= 4095 && nlo >= INT32_MIN && nlo <= INT32_MAX)) {
+                    if (nhi - nlo > 4095) return;
                     h.disp = static_cast<int32_t>(nlo);
                     h.span = static_cast<uint32_t>(nhi - nlo);
                     if (is_write) h.write = true;
@@ -2040,13 +2070,16 @@ void Lowering::block(uint32_t i) {
                 const bool is_sd = n.in.p66, mem = n.in.mod != 3;
                 const uint32_t r = n.in.reg & 15u, rm = n.in.rm & 15u;
                 auto xmm_p = [&](uint32_t idx) {
-                    return (is_sd && (_xmm_slots_mask >> idx & 1u))
+                    const uint16_t mask = is_sd ? _xmm_slots_mask : _xmm_ss_mask;
+                    return (mask >> idx & 1u)
                                ? _xmm_slot[idx]
                                : _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + idx * 16u));
                 };
                 const Value a = _b.fload(is_sd ? 8u : 4u, xmm_p(r));
-                const Value bv = mem ? (is_sd ? load_f64(n.in.seg, offset(n.in)) : _b.fload(4, access(n.in.seg, offset(n.in), 4, false, retry())))
-                                     : _b.fload(is_sd ? 8u : 4u, xmm_p(rm));
+                Value bv = nullptr;
+                if (!mem) bv = _b.fload(is_sd ? 8u : 4u, xmm_p(rm));
+                else if (const Value ca = cached_addr(n.in, is_sd ? 8u : 4u, false)) bv = _b.fload(is_sd ? 8u : 4u, ca);
+                else bv = is_sd ? load_f64(n.in.seg, offset(n.in)) : _b.fload(4, access(n.in.seg, offset(n.in), 4, false, retry()));
                 const Value cmp = _b.fcmp((cc == 6 || cc == 7) ? ::Op::FLt : ::Op::FLe, bv, a);
                 const bool flip = cc == 2 || cc == 6;
                 const uint32_t cost = b.count ? b.count : 1u;
@@ -2144,6 +2177,8 @@ void Lowering::run() {
             const size_t cw_off = offsetof(JitState, x87) + offsetof(X87, cw);
             _x87_rc = _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, cw_off), _b.c(10)), _b.c(3));
         }
+    } else if ((_shape.direct & 8u) && (_shape.direct & 3u) && !((_shape.direct & 3u) == 3u && !_region.no_bail)) {
+        _x87_tmp_slot = _b.slot(8, 8);
     }
     if (_uses_mem) {
         if (_shape.direct & 16u) {

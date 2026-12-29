@@ -204,7 +204,7 @@ bool Win::is_ne16(const char* path) {
 
 uint16_t Win::win16_alloc_seg(uint32_t base, uint32_t limit, bool code) {
     if (_win16_next_slot >= 127u) return 0;
-    const uint16_t slot = _win16_next_slot++;
+    const uint16_t slot = _win16_next_slot;
     const uint16_t dpl = _hw_user32 ? 0x60u : 0u;
     const uint16_t attrib = static_cast<uint16_t>((code ? hw::kSegCode16 : hw::kSegData16) | dpl);
     const uint16_t sel = _hw_vmx_svm ? static_cast<uint16_t>(slot << 3)
@@ -216,6 +216,7 @@ uint16_t Win::win16_alloc_seg(uint32_t base, uint32_t limit, bool code) {
     } else if (_hw_user32) {
         if (!_vm.set_ldt(slot, 1u, &desc)) return 0;
     }
+    ++_win16_next_slot;
     _win16_segs.push_back({sel, base, lim, attrib});
     return sel;
 }
@@ -234,7 +235,7 @@ bool Win::win16_lookup_seg(uint16_t sel, abi::x86::VmSeg& out) const {
 uint32_t Win::win16_far_to_va(uint16_t sel, uint16_t off) const {
     const uint16_t masked = sel & 0xFFF8u;
     for (const Win16Seg& s : _win16_segs) {
-        if ((s.sel & 0xFFF8u) == masked) return s.base + off;
+        if ((s.sel & 0xFFF8u) == masked) return off <= s.limit ? (s.base + off) : 0u;
     }
     return 0;
 }
@@ -267,10 +268,13 @@ uint16_t Win::win16_emit_thunk(const std::string& mod, uint16_t ord, uint16_t ar
 }
 
 void Win::win16_invoke_wndproc(abi::x86::VmRegs& regs, uint32_t farproc, uint16_t hwnd, uint16_t msg, uint16_t wp, uint32_t lp, bool preserve_ret) {
+    if (_win16_cb_frames.size() >= 64u) return;
     const uint16_t proc_off = static_cast<uint16_t>(farproc & 0xFFFFu);
     const uint16_t proc_sel = static_cast<uint16_t>((farproc >> 16) & 0xFFFFu);
     abi::x86::VmSeg cs_seg{};
     if (!proc_sel || !win16_lookup_seg(proc_sel, cs_seg)) return;
+    uint16_t sp = static_cast<uint16_t>(regs.rsp & 0xFFFFu);
+    if (sp < 14u) return;
 
     Win16CbFrame f;
     f.saved_cs = regs.cs;
@@ -284,7 +288,6 @@ void Win::win16_invoke_wndproc(abi::x86::VmRegs& regs, uint32_t farproc, uint16_
     f.preserve_ret = preserve_ret;
     _win16_cb_frames.push_back(f);
 
-    uint16_t sp = static_cast<uint16_t>(regs.rsp & 0xFFFFu);
     const uint32_t ss_base = static_cast<uint32_t>(regs.ss.base);
     auto push16 = [&](uint16_t v) {
         sp = static_cast<uint16_t>(sp - 2u);
@@ -302,6 +305,7 @@ void Win::win16_invoke_wndproc(abi::x86::VmRegs& regs, uint32_t farproc, uint16_
     regs.rsp = (regs.rsp & ~0xFFFFull) | sp;
     regs.cs = cs_seg;
     regs.rip = proc_off;
+    regs.rflags &= ~hw::kEflagsDf;
     abi::x86::VmSeg ds_seg{};
     if (win16_lookup_seg(_win16_dgroup_sel, ds_seg)) regs.ds = ds_seg;
     regs.rax = (regs.rax & ~0xFFFFull) | _win16_dgroup_sel;
@@ -352,7 +356,7 @@ bool Win::start_win16(Machine& machine, const char* path, int argc, char* const*
     img.resize(got);
     if (img.size() < 128u || img[0] != 'M' || img[1] != 'Z') return false;
     const uint32_t ne = u32le(img.data() + 0x3Cu);
-    if (ne + 64u > img.size() || img[ne] != 'N' || img[ne + 1u] != 'E') return false;
+    if (ne > img.size() || img.size() - ne < 64u || img[ne] != 'N' || img[ne + 1u] != 'E') return false;
 
     const uint16_t auto_ds = u16le(img.data() + ne + 0x0Eu);
     const uint16_t stack_sz = u16le(img.data() + ne + 0x12u);
@@ -368,7 +372,7 @@ bool Win::start_win16(Machine& machine, const char* path, int argc, char* const*
     const uint32_t imp_off = ne + u16le(img.data() + ne + 0x2Au);
     const uint16_t shift   = u16le(img.data() + ne + 0x32u);
 
-    if (seg_cnt == 0 || seg_off + seg_cnt * 8u > img.size()) return false;
+    if (shift >= 16u || seg_cnt == 0 || seg_off > img.size() || static_cast<uint64_t>(seg_cnt) * 8u > img.size() - seg_off) return false;
     _win16_stack_sz = stack_sz ? stack_sz : 0x2000u;
 
     // Set up GDT/PD for hardware VT-x/SVM if active
@@ -416,6 +420,7 @@ bool Win::start_win16(Machine& machine, const char* path, int argc, char* const*
     // Allocate & load every NE segment (1-based)
     std::vector<uint16_t> seg_sels(seg_cnt + 1u, 0);
     std::vector<uint32_t> seg_vas(seg_cnt + 1u, 0);
+    std::vector<uint32_t> seg_alloc_szs(seg_cnt + 1u, 0);
     std::vector<uint32_t> seg_data_end(seg_cnt + 1u, 0);
     for (uint16_t s = 1; s <= seg_cnt; ++s) {
         const uint8_t* se = img.data() + seg_off + (s - 1u) * 8u;
@@ -432,14 +437,15 @@ bool Win::start_win16(Machine& machine, const char* path, int argc, char* const*
         const uint32_t va = vm_alloc(0, alloc_sz, 4096u);
         if (!va) return false;
         memset(_base + va, 0, alloc_sz);
-        const uint32_t foff = static_cast<uint32_t>(sec) << shift;
-        if (sec != 0 && fsz > 0 && foff + fsz <= img.size()) {
+        const uint64_t foff = static_cast<uint64_t>(sec) << shift;
+        if (sec != 0 && fsz > 0 && foff <= img.size() && fsz <= img.size() - foff) {
             memcpy(_base + va, img.data() + foff, fsz);
         }
         const uint16_t sel = win16_alloc_seg(va, alloc_sz - 1u, !is_data);
         if (!sel) return false;
         seg_sels[s] = sel;
         seg_vas[s] = va;
+        seg_alloc_szs[s] = alloc_sz;
         seg_data_end[s] = msz;
     }
 
@@ -450,12 +456,12 @@ bool Win::start_win16(Machine& machine, const char* path, int argc, char* const*
         const uint32_t fsz = (sec != 0) ? (u16le(se + 2u) ? u16le(se + 2u) : 0x10000u) : 0u;
         const uint16_t sfl = u16le(se + 4u);
         if (!(sfl & 0x0100u) || sec == 0) continue;
-        const uint32_t ro = (static_cast<uint32_t>(sec) << shift) + fsz;
-        if (ro + 2u > img.size()) continue;
+        const uint64_t ro = (static_cast<uint64_t>(sec) << shift) + fsz;
+        if (ro > img.size() || img.size() - ro < 2u) continue;
         const uint16_t rc = u16le(img.data() + ro);
         for (uint16_t r = 0; r < rc; ++r) {
-            const uint32_t re = ro + 2u + r * 8u;
-            if (re + 8u > img.size()) break;
+            const uint64_t re = ro + 2u + static_cast<uint64_t>(r) * 8u;
+            if (re > img.size() || img.size() - re < 8u) break;
             const uint8_t addr_t = img[re + 0u];
             const uint8_t rel_t  = img[re + 1u];
             const uint16_t off   = u16le(img.data() + re + 2u);
@@ -484,8 +490,10 @@ bool Win::start_win16(Machine& machine, const char* path, int argc, char* const*
                 tgt_off = win16_emit_thunk(mname, b, 0u, false);
             }
 
+            const uint32_t patch_sz = (addr_t == 3u) ? 4u : 2u;
             uint16_t cur = off;
             for (uint32_t guard = 0; guard < 4096u && cur != 0xFFFFu; ++guard) {
+                if (static_cast<uint32_t>(cur) + patch_sz > seg_alloc_szs[s]) break;
                 const uint32_t patch_va = seg_vas[s] + cur;
                 const uint16_t nxt = additive ? 0xFFFFu : rd16(patch_va);
                 if (addr_t == 2u) { // SELECTOR
@@ -502,43 +510,7 @@ bool Win::start_win16(Machine& machine, const char* path, int argc, char* const*
         }
     }
 
-    // Parse NE resource table into guest memory with 16-bit selectors
-    if (res_off + 2u <= img.size() && res_off < ne + u16le(img.data() + ne + 0x26u)) {
-        const uint16_t rshift = u16le(img.data() + res_off);
-        uint32_t p = res_off + 2u;
-        while (p + 2u <= img.size()) {
-            const uint16_t rt = u16le(img.data() + p);
-            if (rt == 0) break;
-            if (p + 8u > img.size()) break;
-            const uint16_t cnt = u16le(img.data() + p + 2u);
-            p += 8u;
-            for (uint16_t i = 0; i < cnt && p + 12u <= img.size(); ++i, p += 12u) {
-                const uint32_t roff = static_cast<uint32_t>(u16le(img.data() + p + 0u)) << rshift;
-                const uint32_t rlen = static_cast<uint32_t>(u16le(img.data() + p + 2u)) << rshift;
-                const uint16_t rid  = u16le(img.data() + p + 6u);
-                if (rlen == 0 || roff + rlen > img.size()) continue;
-                const uint32_t alloc_sz = (rlen + 4095u) & ~4095u;
-                const uint32_t rva = vm_alloc(0, alloc_sz, 4096u);
-                if (!rva) continue;
-                memcpy(_base + rva, img.data() + roff, rlen);
-                Win16Rsrc res;
-                res.type_id = (rt & 0x8000u) ? static_cast<uint16_t>(rt & 0x7FFFu) : 0u;
-                if (rid & 0x8000u) {
-                    res.name_id = static_cast<uint16_t>(rid & 0x7FFFu);
-                } else if (res_off + rid < img.size()) {
-                    const uint8_t ln = img[res_off + rid];
-                    if (res_off + rid + 1u + ln <= img.size())
-                        res.name_str = to_lower(std::string(reinterpret_cast<const char*>(img.data() + res_off + rid + 1u), ln));
-                }
-                res.va = rva;
-                res.size = rlen;
-                res.sel = win16_alloc_seg(rva, rlen > 0xFFFFu ? 0xFFFFu : (rlen - 1u), false);
-                _win16_rsrcs.push_back(std::move(res));
-            }
-        }
-    }
-
-    // Build minimal DOS PSP segment for InitTask()
+    // Build minimal DOS PSP segment for InitTask() BEFORE resources so PSP always gets a selector
     const uint32_t psp_va = vm_alloc(0, 4096u, 4096u);
     if (!psp_va) return false;
     memset(_base + psp_va, 0, 4096u);
@@ -552,6 +524,43 @@ bool Win::start_win16(Machine& machine, const char* path, int argc, char* const*
     if (!cmd_tail.empty()) memcpy(_base + psp_va + 0x81u, cmd_tail.data(), cmd_tail.size());
     wr8(psp_va + 0x81u + static_cast<uint32_t>(cmd_tail.size()), '\r');
     _win16_psp_sel = win16_alloc_seg(psp_va, 0x0FFFu, false);
+    if (!_win16_psp_sel) return false;
+
+    // Parse NE resource table into guest memory (16-bit selectors allocated lazily on LockResource)
+    if (res_off + 2u <= img.size() && res_off < ne + u16le(img.data() + ne + 0x26u)) {
+        const uint16_t rshift = u16le(img.data() + res_off);
+        uint32_t p = res_off + 2u;
+        while (rshift < 16u && p + 2u <= img.size()) {
+            const uint16_t rt = u16le(img.data() + p);
+            if (rt == 0) break;
+            if (p + 8u > img.size()) break;
+            const uint16_t cnt = u16le(img.data() + p + 2u);
+            p += 8u;
+            for (uint16_t i = 0; i < cnt && p + 12u <= img.size(); ++i, p += 12u) {
+                const uint64_t roff = static_cast<uint64_t>(u16le(img.data() + p + 0u)) << rshift;
+                const uint64_t rlen = static_cast<uint64_t>(u16le(img.data() + p + 2u)) << rshift;
+                const uint16_t rid  = u16le(img.data() + p + 6u);
+                if (rlen == 0 || rlen > (16u << 20) || roff > img.size() || rlen > img.size() - roff) continue;
+                const uint32_t alloc_sz = (static_cast<uint32_t>(rlen) + 4095u) & ~4095u;
+                const uint32_t rva = vm_alloc(0, alloc_sz, 4096u);
+                if (!rva) continue;
+                memcpy(_base + rva, img.data() + roff, static_cast<size_t>(rlen));
+                Win16Rsrc res;
+                res.type_id = (rt & 0x8000u) ? static_cast<uint16_t>(rt & 0x7FFFu) : 0u;
+                if (rid & 0x8000u) {
+                    res.name_id = static_cast<uint16_t>(rid & 0x7FFFu);
+                } else if (res_off + rid < img.size()) {
+                    const uint8_t ln = img[res_off + rid];
+                    if (res_off + rid + 1u + ln <= img.size())
+                        res.name_str = to_lower(std::string(reinterpret_cast<const char*>(img.data() + res_off + rid + 1u), ln));
+                }
+                res.va = rva;
+                res.size = static_cast<uint32_t>(rlen);
+                res.sel = 0; // allocated lazily on LockResource
+                _win16_rsrcs.push_back(std::move(res));
+            }
+        }
+    }
 
     if (init_cs < 1u || init_cs > seg_cnt) return false;
     const uint16_t dgroup_idx = (auto_ds >= 1u && auto_ds <= seg_cnt) ? auto_ds : ((init_ss >= 1u && init_ss <= seg_cnt) ? init_ss : 1u);
@@ -576,13 +585,14 @@ bool Win::start_win16(Machine& machine, const char* path, int argc, char* const*
     r.rsi = 0u;                // hPrevInstance
     r.rcx = _win16_stack_sz;
     r.rdx = 1u;                // SW_SHOWNORMAL
-    r.rflags = hw::kEflagsFixed | hw::kEflagsIf;
+    r.rflags = _hw_vmx_svm ? hw::kEflagsFixed : (hw::kEflagsFixed | hw::kEflagsIf);
     r.cr0 = hw::kCr0Pe | hw::kCr0Et | hw::kCr0Ne;
     if (_hw_vmx_svm) {
         r.cr0 |= hw::kCr0Pg;
         r.cr3 = kPdVa;
         r.cr4 = hw::kCr4Pse | hw::kCr4Osfxsr | hw::kCr4Osxmmexcpt;
         r.tr = {0x18u, hw::kSegTss32, 0x0067u, 0};
+        r.ldtr = {0, hw::kSegLdt, 0xFFFFu, 0};
         r.gdtr = {0, 0, 0x03FFu, kGdtVa};
     } else if (!_hw_user32) {
         r.cr4 = hw::kCr4Osfxsr | hw::kCr4Osxmmexcpt;
@@ -591,6 +601,8 @@ bool Win::start_win16(Machine& machine, const char* path, int argc, char* const*
     (void)win16_lookup_seg(seg_sels[ss_idx], r.ss);
     (void)win16_lookup_seg(_win16_dgroup_sel, r.ds);
     (void)win16_lookup_seg(_win16_psp_sel, r.es);
+    r.fs = r.ds;
+    r.gs = r.ds;
 
     _threads.clear();
     GuestThread main_t;
@@ -664,7 +676,10 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
         case 62: { // LockResource(hRes) -> FAR* (sel:0)
             const uint16_t hr = a.u16();
             if (hr >= 1u && hr <= _win16_rsrcs.size()) {
-                ret = static_cast<uint32_t>(_win16_rsrcs[hr - 1u].sel) << 16;
+                Win16Rsrc& res = _win16_rsrcs[hr - 1u];
+                if (!res.sel && res.size)
+                    res.sel = win16_alloc_seg(res.va, res.size > 0xFFFFu ? 0xFFFFu : (res.size - 1u), false);
+                ret = static_cast<uint32_t>(res.sel) << 16;
             }
             break;
         }
@@ -923,20 +938,26 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                 const int32_t bh = static_cast<int32_t>(rd32(hdr_va + 8u));
                 const uint16_t bpp = rd16(hdr_va + 14u);
                 const uint32_t clr_used = rd32(hdr_va + 32u);
-                const uint32_t ah = static_cast<uint32_t>(bh < 0 ? -bh : bh);
-                const uint32_t spitch = ((static_cast<uint32_t>(bw) * bpp + 31u) / 32u) * 4u;
-                const uint32_t n_pal = (bpp <= 8u) ? (clr_used ? clr_used : (1u << bpp)) : clr_used;
-                const uint32_t hdr_total = bih_sz + n_pal * 4u;
-                const uint32_t bits_total = spitch * ah;
-                if (bw > 0 && bw <= 4096 && ah > 0 && ah <= 4096 && hdr_total <= 65536u && bits_total <= (16u << 20)) {
-                    std::vector<uint8_t> tmp(hdr_total + bits_total, 0u);
-                    if (const uint8_t* hp = gptr(hdr_va, hdr_total)) memcpy(tmp.data(), hp, hdr_total);
-                    if ((fdw_init & 4u /* CBM_INIT */) && bits_va) {
-                        const uint32_t avail = static_cast<uint32_t>(_arena_size - bits_va);
-                        const uint32_t cn = bits_total < avail ? bits_total : avail;
-                        if (const uint8_t* bp = gptr(bits_va, cn)) memcpy(tmp.data() + hdr_total, bp, cn);
+                const int64_t ah64 = bh < 0 ? -static_cast<int64_t>(bh) : static_cast<int64_t>(bh);
+                if (bih_sz >= 40u && bih_sz <= 124u && bw > 0 && bw <= 4096 && ah64 > 0 && ah64 <= 4096 &&
+                    (bpp == 1u || bpp == 4u || bpp == 8u || bpp == 16u || bpp == 24u || bpp == 32u)) {
+                    const uint32_t ah = static_cast<uint32_t>(ah64);
+                    const uint64_t spitch = ((static_cast<uint64_t>(bw) * bpp + 31u) / 32u) * 4u;
+                    const uint32_t max_pal = (bpp <= 8u) ? (1u << bpp) : 0u;
+                    const uint32_t n_pal = (bpp <= 8u) ? (clr_used ? (clr_used < max_pal ? clr_used : max_pal) : max_pal)
+                                                       : (clr_used < 256u ? clr_used : 256u);
+                    const uint64_t hdr_total = static_cast<uint64_t>(bih_sz) + static_cast<uint64_t>(n_pal) * 4u;
+                    const uint64_t bits_total = spitch * ah;
+                    if (hdr_total <= 65536u && bits_total <= (16u << 20)) {
+                        std::vector<uint8_t> tmp(static_cast<size_t>(hdr_total + bits_total), 0u);
+                        if (const uint8_t* hp = gptr(hdr_va, static_cast<uint32_t>(hdr_total))) memcpy(tmp.data(), hp, static_cast<size_t>(hdr_total));
+                        if ((fdw_init & 4u /* CBM_INIT */) && bits_va && bits_va < _arena_size) {
+                            const uint64_t avail = _arena_size - bits_va;
+                            const uint32_t cn = static_cast<uint32_t>(bits_total < avail ? bits_total : avail);
+                            if (const uint8_t* bp = gptr(bits_va, cn)) memcpy(tmp.data() + hdr_total, bp, cn);
+                        }
+                        ret = create_bitmap_from_dib(tmp.data(), tmp.size(), 0u, static_cast<uint32_t>(hdr_total));
                     }
-                    ret = create_bitmap_from_dib(tmp.data(), tmp.size(), 0u, hdr_total);
                 }
             }
             break;
@@ -955,44 +976,55 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                 const int32_t bw = static_cast<int32_t>(rd32(bmi_va + 4u));
                 const uint16_t bpp = rd16(bmi_va + 14u);
                 const uint32_t clr_used = rd32(bmi_va + 32u);
-                const uint32_t n_pal = (bpp <= 8u) ? (clr_used ? clr_used : (1u << bpp)) : clr_used;
-                const uint32_t pal_off = bmi_va + bih_sz;
-                uint32_t pal32[256]{};
-                for (uint32_t i = 0; i < n_pal && i < 256u; ++i) {
-                    if (const uint8_t* pe = gptr(pal_off + i * 4u, 4u)) {
-                        pal32[i] = 0xFF000000u | (uint32_t{pe[2]} << 16) | (uint32_t{pe[1]} << 8) | pe[0];
-                    }
-                }
-                const uint32_t spitch = ((static_cast<uint32_t>(bw) * bpp + 31u) / 32u) * 4u;
-                const uint32_t rows = cscans ? cscans : static_cast<uint32_t>(h);
-                ensure_pic(static_cast<uint32_t>(dx + w > 200 ? dx + w : 200),
-                           static_cast<uint32_t>(dy + h > 200 ? dy + h : 200));
-                if (const uint8_t* bp = gptr(bits_va, spitch * rows)) {
-                    for (int32_t y = 0; y < h; ++y) {
-                        const int32_t dyy = dy + y;
-                        const int32_t srow_idx = static_cast<int32_t>(rows) - 1 - (sy + y);
-                        if (dyy < 0 || dyy >= static_cast<int32_t>(_pic.height) || srow_idx < 0 || srow_idx >= static_cast<int32_t>(rows)) continue;
-                        const uint8_t* srow = bp + static_cast<size_t>(srow_idx) * spitch;
-                        uint32_t* drow = _pic.pixels.data() + static_cast<size_t>(dyy) * _pic.width;
-                        for (int32_t x = 0; x < w; ++x) {
-                            const int32_t dxx = dx + x, sxx = sx + x;
-                            if (dxx < 0 || dxx >= static_cast<int32_t>(_pic.width) || sxx < 0 || sxx >= bw) continue;
-                            uint32_t px = 0xFF000000u;
-                            if (bpp == 4u) {
-                                const uint8_t bv = srow[sxx >> 1];
-                                px = pal32[(sxx & 1) ? (bv & 0x0Fu) : (bv >> 4)];
-                            } else if (bpp == 1u) {
-                                const uint8_t bit = (srow[sxx >> 3] >> (7 - (sxx & 7))) & 1u;
-                                px = pal32[bit];
-                            } else if (bpp == 8u) {
-                                px = pal32[srow[sxx]];
-                            } else if (bpp == 24u) {
-                                px = 0xFF000000u | (uint32_t{srow[sxx * 3 + 2]} << 16) | (uint32_t{srow[sxx * 3 + 1]} << 8) | srow[sxx * 3];
+                if (bih_sz >= 40u && bih_sz <= 124u && bw > 0 && bw <= 4096 &&
+                    (bpp == 1u || bpp == 4u || bpp == 8u || bpp == 24u)) {
+                    const uint32_t max_pal = (bpp <= 8u) ? (1u << bpp) : 0u;
+                    const uint32_t n_pal = (bpp <= 8u) ? (clr_used ? (clr_used < max_pal ? clr_used : max_pal) : max_pal) : 0u;
+                    const uint64_t pal_off = static_cast<uint64_t>(bmi_va) + bih_sz;
+                    uint32_t pal32[256]{};
+                    for (uint32_t i = 0; i < n_pal && i < 256u; ++i) {
+                        const uint64_t pe_va = pal_off + static_cast<uint64_t>(i) * 4u;
+                        if (pe_va <= 0xFFFFFFFBu) {
+                            if (const uint8_t* pe = gptr(static_cast<uint32_t>(pe_va), 4u)) {
+                                pal32[i] = 0xFF000000u | (uint32_t{pe[2]} << 16) | (uint32_t{pe[1]} << 8) | pe[0];
                             }
-                            drow[dxx] = px;
                         }
                     }
-                    if (_allow_window && _window) _window->show(_pic, false, static_cast<uint32_t>(dy < 0 ? 0 : dy), static_cast<uint32_t>(dy + h));
+                    const uint64_t spitch = ((static_cast<uint64_t>(bw) * bpp + 31u) / 32u) * 4u;
+                    const uint32_t rows = cscans ? cscans : static_cast<uint32_t>(h);
+                    const uint64_t total_bits = spitch * rows;
+                    ensure_pic(static_cast<uint32_t>(dx + w > 200 ? dx + w : 200),
+                               static_cast<uint32_t>(dy + h > 200 ? dy + h : 200));
+                    if (total_bits <= _arena_size && total_bits <= 0xFFFFF000ull) {
+                        if (const uint8_t* bp = gptr(bits_va, static_cast<uint32_t>(total_bits))) {
+                            for (int32_t y = 0; y < h; ++y) {
+                                const int32_t dyy = dy + y;
+                                const int32_t srow_idx = static_cast<int32_t>(rows) - 1 - (sy + y);
+                                if (dyy < 0 || dyy >= static_cast<int32_t>(_pic.height) || srow_idx < 0 || srow_idx >= static_cast<int32_t>(rows)) continue;
+                                const uint8_t* srow = bp + static_cast<size_t>(srow_idx) * static_cast<size_t>(spitch);
+                                uint32_t* drow = _pic.pixels.data() + static_cast<size_t>(dyy) * _pic.width;
+                                for (int32_t x = 0; x < w; ++x) {
+                                    const int32_t dxx = dx + x, sxx = sx + x;
+                                    if (dxx < 0 || dxx >= static_cast<int32_t>(_pic.width) || sxx < 0 || sxx >= bw) continue;
+                                    uint32_t px = 0xFF000000u;
+                                    if (bpp == 4u) {
+                                        const uint8_t bv = srow[sxx >> 1];
+                                        px = pal32[(sxx & 1) ? (bv & 0x0Fu) : (bv >> 4)];
+                                    } else if (bpp == 1u) {
+                                        const uint8_t bit = (srow[sxx >> 3] >> (7 - (sxx & 7))) & 1u;
+                                        px = pal32[bit];
+                                    } else if (bpp == 8u) {
+                                        px = pal32[srow[sxx]];
+                                    } else if (bpp == 24u) {
+                                        px = 0xFF000000u | (uint32_t{srow[sxx * 3 + 2]} << 16) | (uint32_t{srow[sxx * 3 + 1]} << 8) | srow[sxx * 3];
+                                    }
+                                    drow[dxx] = px;
+                                }
+                            }
+                            if (_allow_window && _window && dy + h > 0 && _paint_depth == 0u)
+                                _window->show(_pic, false, static_cast<uint32_t>(dy < 0 ? 0 : dy), static_cast<uint32_t>(dy + h));
+                        }
+                    }
                 }
             }
             ret = cscans;
@@ -1049,6 +1081,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
         case 28: ret = 1u; break; // ClientToScreen(hwnd, lppt) -> client == screen (0,0)
         case 31: ret = 0u; break; // IsIconic(hwnd)
         case 39: { // BeginPaint(hwnd, lpps)
+            ++_paint_depth;
             const uint16_t hwnd = a.u16();
             const uint32_t ps_va = a.far_va();
             int32_t w = 200, h = 200;
@@ -1087,6 +1120,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             break;
         }
         case 40: { // EndPaint(hwnd, lpps)
+            if (_paint_depth > 0u) --_paint_depth;
             (void)a.u16();
             const uint32_t ps_va = a.far_va();
             if (ps_va && gptr(ps_va, 2u)) (void)close_handle(rd16(ps_va));
@@ -1162,7 +1196,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                 wo->wnd->x = x; wo->wnd->y = y;
                 if (w > 0) wo->wnd->w = w;
                 if (h > 0) wo->wnd->h = h;
-                if (w > 0 && h > 0) {
+                if (w > 0 && h > 0 && !wo->wnd->parent) {
                     _pic.width = 0; _pic.height = 0; _pic.pixels.clear();
                     ensure_pic(static_cast<uint32_t>(w), static_cast<uint32_t>(h));
                 }
@@ -1256,6 +1290,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             (void)a.u16(); (void)a.u16(); (void)a.u16();
             while (_msg_queue.empty() && !machine.stopped() && !_quit_posted) {
                 pump_window_events();
+                pump_timers();
                 if (!_msg_queue.empty()) break;
                 timespec ts{0, 5'000'000L};
                 nanosleep(&ts, nullptr);
@@ -1283,6 +1318,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             (void)a.u16(); (void)a.u16(); (void)a.u16();
             const uint16_t rem = a.u16();
             pump_window_events();
+            pump_timers();
             if (_msg_queue.empty()) { ret = 0u; break; }
             const WinMsg m = _msg_queue.front();
             if (rem & 1u) _msg_queue.erase(_msg_queue.begin());
@@ -1314,7 +1350,23 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             }
             break;
         }
-        case 113: ret = 0u; break; // TranslateMessage
+        case 113: { // TranslateMessage(lpmsg)
+            const uint32_t mva = a.far_va();
+            if (mva && gptr(mva, 18u) && rd16(mva + 2u) == 0x0100u /* WM_KEYDOWN */) {
+                const uint16_t hwnd = rd16(mva + 0u);
+                const uint16_t vk = rd16(mva + 4u);
+                const uint32_t lp = rd32(mva + 6u);
+                uint32_t ch = 0;
+                if (vk >= 'A' && vk <= 'Z') ch = (_key_state[0x10] & 0x80u) ? vk : (vk + 32u);
+                else if (vk >= '0' && vk <= '9') ch = vk;
+                else if (vk == 0x20u || vk == 0x0Du || vk == 0x08u || vk == 0x09u || vk == 0x1Bu) ch = vk;
+                if (ch && _msg_queue.size() < 4096u) {
+                    _msg_queue.insert(_msg_queue.begin(), {hwnd, 0x0102u /* WM_CHAR */, ch, lp, tick_ms(), _cursor_x, _cursor_y, 0});
+                    ret = 1u;
+                }
+            }
+            break;
+        }
         case 114: { // DispatchMessage(lpmsg)
             const uint32_t mva = a.far_va();
             if (mva && gptr(mva, 18u)) {
@@ -1322,7 +1374,9 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                 const uint16_t msg  = rd16(mva + 2u);
                 const uint16_t wp   = rd16(mva + 4u);
                 const uint32_t lp   = rd32(mva + 6u);
-                if (HandleObj* wo = get_handle(hwnd, HandleKind::kWindow); wo && wo->wnd && wo->wnd->wndproc &&
+                if (msg == 0x0113u /* WM_TIMER */ && lp != 0u) {
+                    win16_invoke_wndproc(regs, lp, hwnd, msg, wp, tick_ms(), false);
+                } else if (HandleObj* wo = get_handle(hwnd, HandleKind::kWindow); wo && wo->wnd && wo->wnd->wndproc &&
                     wo->wnd->wndproc != _win16_def_wndproc) {
                     win16_invoke_wndproc(regs, wo->wnd->wndproc, hwnd, msg, wp, lp, false);
                 }

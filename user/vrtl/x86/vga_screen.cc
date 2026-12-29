@@ -32,8 +32,20 @@ void VgaScreen::keys(Machine& machine) {
 
 void VgaScreen::frame(Machine& machine, uint64_t now) {
     if (!shows(machine.vga())) return hide();
+    // Restore any previous cursor patch before render_if_changed() so partial VRAM updates
+    // are never overwritten by a stale pre-render cursor patch.
+    const bool had_patch = _has_patch && !_consumed;
+    const uint32_t old_py0 = _patch_y, old_py1 = _patch_y + _patch_h;
+    if (had_patch) restore_patch();
     const bool changed = machine.vga().render_if_changed(machine.vm(), now, _picture, !_window.shown());
-    if (changed) _consumed = false;
+    if (changed) {
+        _consumed = false;
+        if (had_patch) _patch_y = old_py0, _patch_h = old_py1 - old_py0, _has_patch = true;
+    } else if (had_patch) {
+        // Screen didn't change: re-save will happen if pointer moved; if pointer didn't move, redraw patch below.
+        _patch_y = old_py0, _patch_h = old_py1 - old_py0;
+        _pointer[0] = -2; // force cursor redraw if still visible
+    }
     if (!show(machine, now, changed)) return;
     keys(machine);
 }
@@ -91,12 +103,10 @@ bool VgaScreen::show(Machine& machine, uint64_t now, bool changed) {
     bool cursor_only = false;
     if (changed) {
         if (dirty_bands != ~0ull && _has_patch) {
-            // Partial VRAM update: restore old cursor patch before drawing new cursor so old cursor isn't baked in!
+            // Partial VRAM update: mark old cursor rows dirty (patch was already restored before render_if_changed).
             dirty_bands |= dirty_band_bits(_patch_y, _patch_y + _patch_h, _picture.height);
-            restore_patch();
-        } else {
-            _has_patch = false;
         }
+        _has_patch = false;
     } else if (!_consumed && _picture.count() == size_t{_picture.width} * _picture.height) {
         // Cursor-only move (or hide) on an unchanged screen: restore old 16x16 patch instead of re-rendering VGA/VBE.
         cursor_only = true;

@@ -2595,7 +2595,7 @@ bool vm86_map_page_op(Vm86Vm& vm, uint64_t gpa, hal::PhysAddr hpa, bool writable
     if ((gpa & 0xFFFu) != 0 || (hpa & 0xFFFu) != 0 || gpa >= kVmLdt || hpa >= 0x100000000ULL) return false;
     uint32_t* pte = vm_pte(vm, static_cast<uint32_t>(gpa), hpa != 0);
     if (!pte) return hpa == 0;
-    *pte = hpa ? static_cast<uint32_t>(hpa) | kPteP | kPteU | (writable ? kPteW : 0u) : 0u;
+    __atomic_store_n(pte, hpa ? static_cast<uint32_t>(hpa) | kPteP | kPteU | (writable ? kPteW : 0u) : 0u, __ATOMIC_RELEASE);
     return true;
 }
 
@@ -3231,7 +3231,16 @@ bool vm86_run_op(Vm86Vm& vm, abi::VmRun* run) {
     }
     if (run->event & abi::kVmEventValid) {
         if (vm.protected_mode || ((run->event & 0x700u) == 0 && (!vm.vif || vm.sti_shadow))) return false;
-        if (!vm86_reflect(vm, run->event & 0xFFu)) return false;
+        if (!vm86_reflect(vm, run->event & 0xFFu, &run->exit)) {
+            if (run->exit.reason == abi::kVmExitMmio) {
+                run->rax = vm.regs.eax; run->rbx = vm.regs.ebx; run->rcx = vm.regs.ecx; run->rdx = vm.regs.edx;
+                run->rip = vm.regs.eip;
+                run->rflags = (vm.regs.eflags & ~0x200u) | (vm.vif ? 0x200u : 0u) | vm.kept;
+                run->exit.irq_ready = (vm.vif && !vm.sti_shadow) ? 1u : 0u;
+                return true;
+            }
+            return false;
+        }
     }
     Cpu& me = this_cpu();
     if (me.tr_truncated) restore_tss_limit(me);

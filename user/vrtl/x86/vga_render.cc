@@ -341,18 +341,33 @@ uint64_t mix_bytes(uint64_t h, const void* data, size_t len) {
         }
         return static_cast<uint64_t>(hi ^ (hi >> 16)) << 32 | (lo ^ (lo >> 16));
     }
-    constexpr uint64_t kMul = 0x9E3779B97F4A7C15ull;
+    constexpr uint64_t kMul1 = 0x9E3779B97F4A7C15ull;
+    constexpr uint64_t kMul2 = 0xBF58476D1CE4E5B9ull;
+    uint64_t h0 = h, h1 = h ^ 0x94D049BB133111EBull;
+    while (len >= 32) {
+        uint64_t w0, w1, w2, w3;
+        __builtin_memcpy(&w0, p, 8);
+        __builtin_memcpy(&w1, p + 8, 8);
+        __builtin_memcpy(&w2, p + 16, 8);
+        __builtin_memcpy(&w3, p + 24, 8);
+        h0 = (h0 ^ w0) * kMul1;
+        h1 = (h1 ^ w1) * kMul2;
+        h0 = (h0 ^ w2) * kMul1;
+        h1 = (h1 ^ w3) * kMul2;
+        p += 32, len -= 32;
+    }
+    h = (h0 ^ (h0 >> 32)) ^ ((h1 ^ (h1 >> 32)) * kMul1);
     while (len >= 8) {
         uint64_t w;
         __builtin_memcpy(&w, p, 8);
-        h = (h ^ w) * kMul;
+        h = (h ^ w) * kMul1;
         h ^= h >> 32;
         p += 8, len -= 8;
     }
     if (len) {
         uint64_t w = 0;
         __builtin_memcpy(&w, p, len);
-        h = (h ^ w) * kMul;
+        h = (h ^ w) * kMul1;
         h ^= h >> 32;
     }
     return h;
@@ -614,7 +629,10 @@ bool Vga::render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force) const 
     _last_reg_gen = _reg_gen;
 
     // Planar memory only changes via tracked VGA writes: skip scanning VRAM entirely when untouched!
-    if (planar && !force && !first_frame && gen == _last_gen && !reg_changed) return false;
+    if (planar && !force && !first_frame && gen == _last_gen && !reg_changed) {
+        _anim_streak = 0;
+        return false;
+    }
 
     if (force || first_frame || reg_changed) {
         _vbe.invalidate_bands();
@@ -625,9 +643,9 @@ bool Vga::render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force) const 
         _last_width = p.width, _last_height = p.height, _last_fmt = p.format, _last_pixels_ptr = p.data();
         return true;
     }
-    // Planar fast path during sustained animation: skip band hashing when writes occur every frame
-    if (planar && _anim_streak >= 2u) {
-        _anim_streak = _anim_streak < 240u ? static_cast<uint8_t>(_anim_streak + 1u) : 2u;
+    // Planar fast path during sustained animation: probe every 16th frame so partial/HUD updates recover
+    if (planar && _anim_streak >= 2u && (_anim_streak & 15u) != 0u) {
+        ++_anim_streak;
         _last_gen = gen, _last_reg_hash = reg_h;
         _last_dirty_bands = ~0ull;
         render(vm, now, p, ~0ull);

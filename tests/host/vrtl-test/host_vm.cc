@@ -31,25 +31,43 @@ bool Vm::create_software(uint64_t bytes, bool user) {
     _ram_base = 0;
     return _ram != nullptr;
 }
-void Vm::hide(uint64_t gpa, uint64_t) {
-    for (uint32_t i = 0; i < _shown_count; ++i) {
-        if (_shown[i].gpa == gpa) {
+void Vm::hide(uint64_t gpa, uint64_t bytes) {
+    if (bytes == 0) return;
+    const uint64_t end = gpa > ~uint64_t{0} - bytes ? ~uint64_t{0} : gpa + bytes;
+    bool changed = false;
+    for (uint32_t i = 0; i < _shown_count;) {
+        const uint64_t sgpa = _shown[i].gpa, send = sgpa + _shown[i].bytes;
+        if (gpa >= send || sgpa >= end) { ++i; continue; }
+        changed = true;
+        uint8_t* const shost = _shown[i].host;
+        const uint8_t swrit = _shown[i].writable;
+        const bool keep_left = sgpa < gpa, keep_right = send > end;
+        if (keep_left && keep_right && _shown_count < kMaxShown) {
+            _shown[i].bytes = gpa - sgpa;
+            _shown[_shown_count++] = {end, send - end, shost + (end - sgpa), swrit};
+            ++i;
+        } else if (keep_left) {
+            _shown[i].bytes = gpa - sgpa;
+            ++i;
+        } else if (keep_right) {
+            _shown[i] = {end, send - end, shost + (end - sgpa), swrit};
+            ++i;
+        } else {
             for (uint32_t j = i + 1u; j < _shown_count; ++j) _shown[j - 1u] = _shown[j];
             --_shown_count;
-            _shown_seq += 2u;
-            ++_map_gen;
-            return;
         }
     }
+    if (changed) _shown_seq += 2u, ++_map_gen;
 }
-bool Vm::map(uint64_t gpa, uint64_t, bool) { return hide(gpa), ++_map_gen, true; }
+bool Vm::map(uint64_t gpa, uint64_t bytes, bool) { return hide(gpa, bytes), ++_map_gen, true; }
+bool Vm::unmap(uint64_t gpa, uint64_t bytes) { return hide(gpa, bytes), ++_map_gen, true; }
 bool Vm::create_memory(uint64_t bytes, Memory& m) {
     m = {static_cast<uint8_t*>(calloc(1, bytes)), bytes, 1};
     return m.host;
 }
 bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset, bool writable) {
     if (!m.host || bytes == 0 || bytes > m.bytes || offset > m.bytes - bytes) return false;
-    hide(gpa);
+    hide(gpa, bytes);
     if (_shown_count >= kMaxShown) return false;
     _shown[_shown_count++] = {gpa, bytes, m.host + offset, static_cast<uint8_t>(writable ? 1u : 0u)};
     _shown_seq += 2u;

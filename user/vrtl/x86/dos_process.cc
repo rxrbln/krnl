@@ -200,6 +200,7 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
     const uint16_t env = allocate(static_cast<uint32_t>((strings.size() + 15u) / 16u), kSystem, largest);
     const uint32_t body = static_cast<uint32_t>((bytes + 15u) / 16u) + kPspBytes / 16u, need = body + (is_exe ? exe.min_extra : 0x10u);
     uint32_t want = is_exe ? body + exe.max_extra : 0xFFFFu;
+    if (want < need) want = need;
     uint16_t psp = env ? allocate(0xFFFF, 0, largest) : 0;
     if (want > largest) want = largest;
     if (env && want >= need) psp = allocate(want, 0, largest);
@@ -290,6 +291,13 @@ void Dos::end(uint8_t code, uint8_t how, uint32_t keep) {
         if (_dpmi.active()) _dpmi.on_dos_end(_psp);
         uint32_t at = 0;
         for (uint16_t i = 0, n = jft(_psp, at); i < n; ++i) close_index(_vm.get<uint8_t>(at + i));
+        for (size_t idx = 0; idx < _files.size(); ++idx) {
+            if (_files[idx].fcb_owned && _files[idx].fcb_psp == _psp) {
+                _files[idx].fcb_owned = false;
+                _files[idx].fcb_psp = 0;
+                close_index(static_cast<uint8_t>(idx));
+            }
+        }
         uint16_t block = kFirstBlock;
         for (uint32_t steps = 0; steps < 0x10000u; ++steps) {
             Mcb m = _vm.get<Mcb>(linear(block, 0));

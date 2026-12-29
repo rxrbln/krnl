@@ -1304,7 +1304,12 @@ uint32_t Win::gl_draw_elements(Machine&, abi::x86::VmRegs& regs) {
             }
         }
     }
-    if (!_gl_bound_ibo) {
+    if (_gl_bound_ibo) {
+        // Reject unvalidated client-side vertex arrays when indices live in a GPU IBO.
+        for (uint32_t i = 0; i < 4u; ++i) {
+            if ((_gl_array_enabled & (1u << i)) && !_gl_arrays[i].vbo) return 0u;
+        }
+    } else {
         for (uint32_t i = 0; i < 4u; ++i) {
             if (!(_gl_array_enabled & (1u << i)) || _gl_arrays[i].vbo) continue;
             const uint32_t tb = gl_type_bytes(_gl_arrays[i].type);
@@ -1319,7 +1324,23 @@ uint32_t Win::gl_draw_elements(Machine&, abi::x86::VmRegs& regs) {
     glDrawElements(mode, count, type, idx);
     return 0u;
 }
-uint32_t Win::gl_array_element(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) { gl_ring_flush(); glArrayElement(static_cast<GLint>(arg(regs, 0))); } return 0u; }
+uint32_t Win::gl_array_element(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0u;
+    const GLint idx = static_cast<GLint>(arg(regs, 0));
+    if (idx < 0) return 0u;
+    for (uint32_t i = 0; i < 4u; ++i) {
+        if (!(_gl_array_enabled & (1u << i)) || _gl_arrays[i].vbo) continue;
+        const uint32_t tb = gl_type_bytes(_gl_arrays[i].type);
+        if (!tb || _gl_arrays[i].size == 0 || _gl_arrays[i].size > 4u || !_gl_arrays[i].va) return 0u;
+        const uint64_t elem = static_cast<uint64_t>(_gl_arrays[i].size) * tb;
+        const uint64_t step = _gl_arrays[i].stride ? _gl_arrays[i].stride : elem;
+        const uint64_t need = static_cast<uint64_t>(idx) * step + elem;
+        if (need > _arena_size || !gptr(_gl_arrays[i].va, static_cast<uint32_t>(need))) return 0u;
+    }
+    gl_ring_flush();
+    glArrayElement(idx);
+    return 0u;
+}
 uint32_t Win::gl_lock_arrays_ext(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active) { gl_ring_flush(); glLockArraysEXT(static_cast<GLint>(arg(regs, 0)), static_cast<GLsizei>(arg(regs, 1))); }
     return 0u;
@@ -1357,18 +1378,25 @@ uint32_t Win::gl_bind_buffer(Machine&, abi::x86::VmRegs& regs) {
     return 0u;
 }
 uint32_t Win::gl_buffer_data(Machine&, abi::x86::VmRegs& regs) {
-    const GLsizeiptr sz = static_cast<GLsizeiptr>(arg(regs, 1));
+    const int32_t sz32 = static_cast<int32_t>(arg(regs, 1));
+    if (sz32 < 0 || static_cast<uint32_t>(sz32) > _arena_size) return 0u;
+    const GLsizeiptr sz = static_cast<GLsizeiptr>(sz32);
     const uint32_t data_va = arg(regs, 2);
-    const void* p = (data_va && sz > 0) ? gptr(data_va, static_cast<uint32_t>(sz)) : nullptr;
-    if (_gl_active && sz >= 0) { gl_ring_flush(); glBufferData(arg(regs, 0), sz, p, arg(regs, 3)); }
+    const void* p = nullptr;
+    if (data_va && sz > 0) {
+        p = gptr(data_va, static_cast<uint32_t>(sz));
+        if (!p) return 0u;
+    }
+    if (_gl_active) { gl_ring_flush(); glBufferData(arg(regs, 0), sz, p, arg(regs, 3)); }
     return 0u;
 }
 uint32_t Win::gl_buffer_sub_data(Machine&, abi::x86::VmRegs& regs) {
-    const GLintptr off = static_cast<GLintptr>(arg(regs, 1));
-    const GLsizeiptr sz = static_cast<GLsizeiptr>(arg(regs, 2));
+    const int32_t off32 = static_cast<int32_t>(arg(regs, 1));
+    const int32_t sz32 = static_cast<int32_t>(arg(regs, 2));
+    if (off32 < 0 || sz32 <= 0 || static_cast<uint32_t>(sz32) > _arena_size) return 0u;
     const uint32_t data_va = arg(regs, 3);
-    const void* p = (data_va && sz > 0) ? gptr(data_va, static_cast<uint32_t>(sz)) : nullptr;
-    if (_gl_active && p && sz > 0) { gl_ring_flush(); glBufferSubData(arg(regs, 0), off, sz, p); }
+    const void* p = data_va ? gptr(data_va, static_cast<uint32_t>(sz32)) : nullptr;
+    if (_gl_active && p) { gl_ring_flush(); glBufferSubData(arg(regs, 0), static_cast<GLintptr>(off32), static_cast<GLsizeiptr>(sz32), p); }
     return 0u;
 }
 

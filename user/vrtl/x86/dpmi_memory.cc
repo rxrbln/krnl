@@ -4,6 +4,7 @@
 
 #include "dos.h"
 #include "dpmi.h"
+#include "machine.h"
 
 #include "libc/string.h"
 
@@ -52,7 +53,7 @@ uint16_t Dpmi::memory(abi::x86::VmRegs& g) {
     }
     case 0x0502: {
         const uint32_t at = pair(g.rsi, g.rdi);
-        if (at == _locked_base || !_memory.free(at)) return kBadHandle;
+        if (at == _locked_base || !_memory.owns(at, client_owner()) || !find_linear(at) || !_memory.free(at)) return kBadHandle;
         for (size_t i = 0; i < _linear_blocks.size(); ++i) {
             if (_linear_blocks[i].base == at) {
                 _linear_blocks[i] = std::move(_linear_blocks.back());
@@ -64,18 +65,21 @@ uint16_t Dpmi::memory(abi::x86::VmRegs& g) {
     }
     case 0x0503: {
         const uint32_t at = pair(g.rsi, g.rdi);
-        if (at == _locked_base) return kBadHandle;
+        LinearBlock* const existing = (at == _locked_base || !_memory.owns(at, client_owner())) ? nullptr : find_linear(at);
+        if (!existing) return kBadHandle;
         const uint32_t req = pair(g.rbx, g.rcx);
         if (!req || req > 0xFFFFF000u) return !req ? kBadValue : kNoMemoryLeft;
+        const uint32_t old_size = existing->size;
         const uint32_t to = _memory.resize(at, req);
         if (!to) return kNoMemoryLeft;
         const uint32_t pages = (req + kDpmiPage - 1u) / kDpmiPage;
-        if (LinearBlock* const b = find_linear(at)) {
-            b->base = to, b->size = pages * kDpmiPage;
-            b->attrs.resize(pages, 0x0009u);
-        } else {
-            _linear_blocks.push_back({to, pages * kDpmiPage, std::vector<uint16_t>(pages, 0x0009u)});
+        const uint32_t aligned = pages * kDpmiPage;
+        if (_vm.software() && _machine && to != at) {
+            const uint32_t kept = old_size < aligned ? old_size : aligned;
+            _machine->cpu(0).interpreter().jit().invalidate_range(to, kept);
         }
+        existing->base = to, existing->size = aligned;
+        existing->attrs.resize(pages, 0x0009u);
         set_pair(g.rbx, g.rcx, to), set_pair(g.rsi, g.rdi, to);
         return 0;
     }
@@ -87,13 +91,10 @@ uint16_t Dpmi::memory(abi::x86::VmRegs& g) {
         if (size > 0xFFFFF000u) return kNoMemoryLeft;
         const uint32_t pages = (size + kDpmiPage - 1u) / kDpmiPage;
         const uint32_t aligned = pages * kDpmiPage;
-        const uint32_t at = _memory.allocate(aligned, client_owner());
-        if (!at) return kNoMemoryLeft;
-        if (req_addr && at != req_addr) {
-            _memory.free(at);
-            return kBadLinear;
-        }
+        const uint32_t at = req_addr ? _memory.allocate_at(req_addr, aligned, client_owner()) : _memory.allocate(aligned, client_owner());
+        if (!at) return req_addr ? kBadLinear : kNoMemoryLeft;
         _vm.zero(at, aligned);
+        if (_vm.software() && _machine) _machine->cpu(0).interpreter().jit().invalidate_range(at, aligned);
         const uint16_t init_attr = (flags & 1u) ? 0x0009u : 0x0008u; // committed/uncommitted R/W
         _linear_blocks.push_back({at, aligned, std::vector<uint16_t>(pages, init_attr)});
         g.rbx = at, g.rsi = at;
@@ -105,7 +106,7 @@ uint16_t Dpmi::memory(abi::x86::VmRegs& g) {
         const uint32_t flags = static_cast<uint32_t>(g.rdx);
         if (!new_size || (flags & ~3u) != 0) return kBadValue;
         if (new_size > 0xFFFFF000u) return kNoMemoryLeft;
-        if (handle == _locked_base) return kBadHandle;
+        if (handle == _locked_base || !_memory.owns(handle, client_owner())) return kBadHandle;
         LinearBlock* const existing = find_linear(handle);
         if (!existing) return kBadHandle;
         const uint32_t old_base = existing->base, old_size = existing->size;
@@ -114,10 +115,15 @@ uint16_t Dpmi::memory(abi::x86::VmRegs& g) {
         const uint32_t to = _memory.resize(handle, aligned);
         if (!to) return kNoMemoryLeft;
         if (aligned > old_size) _vm.zero(to + old_size, aligned - old_size);
+        if (_vm.software() && _machine) {
+            if (to != old_base) _machine->cpu(0).interpreter().jit().invalidate_range(to, aligned);
+            else if (aligned > old_size) _machine->cpu(0).interpreter().jit().invalidate_range(to + old_size, aligned - old_size);
+        }
         existing->base = to, existing->size = aligned;
         existing->attrs.resize(new_pages, (flags & 1u) ? 0x0009u : 0x0008u);
         if ((flags & 2u) && to != old_base) {
-            const uint32_t count = static_cast<uint32_t>(g.rdi);
+            const uint32_t raw_count = static_cast<uint32_t>(g.rdi);
+            const uint32_t count = raw_count <= 8192u ? raw_count : 8192u;
             const uint32_t list_addr = address(g.es.selector, reach(g.rbx));
             if (_vm.at(list_addr, uint64_t{count} * 2u)) {
                 for (uint32_t i = 0; i < count; ++i) {
@@ -212,10 +218,18 @@ uint16_t Dpmi::dos_memory(abi::x86::VmRegs& g) {
     }
     const uint64_t* d = descriptor(static_cast<uint32_t>(g.rdx));
     if (!d || protected_selector(static_cast<uint32_t>(g.rdx))) return 9;
-    const uint16_t segment = static_cast<uint16_t>(base(*d) >> 4);
+    const uint32_t raw_base = base(*d);
+    if (raw_base >= 0x100000u || (raw_base & 0xFu) != 0u) return 9;
+    const uint16_t segment = static_cast<uint16_t>(raw_base >> 4);
     if ((g.rax & 0xFFu) == 1) {
+        const uint32_t first_idx = static_cast<uint32_t>(g.rdx & 0xFFFFu) >> 3;
+        for (uint32_t i = first_idx, at = raw_base;
+             i < _table.size() && _used[i] == 1 && !protected_selector((i << 3) | 7u) && base(_table[i]) == at; ++i, at += 0x10000u) {
+            const uint16_t sel = static_cast<uint16_t>((i << 3) | 7u);
+            if ((g.cs.selector ^ sel) < 4u || (g.ss.selector ^ sel) < 4u) return 0x8022;
+        }
         if (const uint16_t error = _dos.release(segment)) return error;
-        for (uint32_t i = static_cast<uint32_t>(g.rdx & 0xFFFFu) >> 3, at = base(*d);
+        for (uint32_t i = first_idx, at = raw_base;
              i < _table.size() && _used[i] == 1 && !protected_selector(i << 3 | 7u) && base(_table[i]) == at; ++i, at += 0x10000u) {
             const uint16_t sel = static_cast<uint16_t>((i << 3) | 7u);
             _table[i] = 0, _used[i] = 0;

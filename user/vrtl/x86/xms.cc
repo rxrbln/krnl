@@ -42,7 +42,8 @@ void Xms::call(abi::x86::VmRegs& g) {
 uint32_t Xms::free_handles() const {
     size_t used = 0;
     for (const Handle& h : _handles) used += h.used;
-    return static_cast<uint32_t>(kMostHandles - used);
+    const size_t avail = kMostHandles > 1u ? kMostHandles - 1u : 0u;
+    return used < avail ? static_cast<uint32_t>(avail - used) : 0u;
 }
 
 uint8_t Xms::carry_out(abi::x86::VmRegs& g, bool& status) {
@@ -92,7 +93,10 @@ uint8_t Xms::carry_out(abi::x86::VmRegs& g, bool& status) {
     case 0x10: return umb_alloc(static_cast<uint16_t>(g.rdx), g.rbx, g.rdx);
     case 0x11: return umb_free(static_cast<uint16_t>(g.rdx));
     case 0x12: return umb_resize(static_cast<uint16_t>(g.rdx), static_cast<uint16_t>(g.rbx), g.rdx);
-    case 0x88: return status = false, set32(g.rax, largest), set32(g.rdx, total), set32(g.rcx, _memory.end() - 1u), total ? kOk : kNoMemory;
+    case 0x88: {
+        const uint64_t end_addr = _memory.end() > 0 ? _memory.end() - 1u : 0u;
+        return status = false, set32(g.rax, largest), set32(g.rdx, total), set32(g.rcx, end_addr > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(end_addr)), total ? kOk : kNoMemory;
+    }
     default: return kNotImplemented;
     }
 }
@@ -163,6 +167,7 @@ uint8_t Xms::umb_free(uint16_t seg) {
 }
 
 uint8_t Xms::umb_resize(uint16_t seg, uint16_t want, uint64_t& dx) {
+    if (want == 0) return umb_free(seg);
     umb_merge();
     for (size_t i = 0; i < _umbs.size(); ++i) {
         if (!_umbs[i].used || _umbs[i].seg != seg) continue;
@@ -202,8 +207,9 @@ uint8_t* Xms::place(uint16_t n, uint32_t offset, uint32_t bytes, uint8_t bad_han
     const uint64_t size = uint64_t{h->kib} << 10;
     if (offset > size) return error = bad_handle + 1u, nullptr;
     if (bytes > size - offset) return error = kBadLength, nullptr;
-    if (gpa_out) *gpa_out = h->base + offset;
-    return bytes ? _vm.at(h->base + offset, bytes) : _vm.at(0, 0);
+    const uint64_t gpa = uint64_t{h->base} + offset;
+    if (gpa_out) *gpa_out = gpa;
+    return bytes ? _vm.at(gpa, bytes) : _vm.at(0, 0);
 }
 
 uint8_t Xms::move(const Move& m) {

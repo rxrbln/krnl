@@ -511,8 +511,20 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now) {
             r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
             return true;
         }
+        // Kernel advanced guest RIP for decoded MMIO writes; restore RIP before reporting/faulting non-device writes.
+        if (abi::vm_exit_writes(ex) && ex.io_size != 0u && ex.insn_len != 0u) {
+            r.rip -= ex.insn_len;
+            abi::x86::VmRegs regs{};
+            if (get_regs(regs)) {
+                regs.rip -= ex.insn_len;
+                (void)set_regs(regs);
+            }
+        }
         r.exit.irq_ready = 0;
         return fault(r, kVecPf, static_cast<uint32_t>(ex.vendor_info1));
+    case abi::kVmExitEoi:
+        _machine.end_of_interrupt(static_cast<uint32_t>(ex.mmio_gpa));
+        return true;
     case abi::kVmExitFault:
         now = 0;
         // Native Ring-3 (kVmCapUser32) INT 0x80 for Win32 / Linux user-mode API thunks
@@ -769,7 +781,9 @@ void Cpu::work() {
                 now = now_ns();
                 pic = _machine.tick(now, until);
             }
-            if (pic && !_cli_hlt) {
+            const bool user_only = (_machine.firmware() && _machine.firmware()->linux_user()) ||
+                                   (!_vm.software() && !(_vm.caps().caps & abi::kVmCapIrqInject));
+            if (pic && !user_only && !_cli_hlt) {
                 _halted = false;
                 if (!r.exit.irq_ready || (r.event & abi::x86::kVmEventValid)) r.flags |= abi::x86::kVmRunIrqWindow;
                 else if (const int32_t from_pic = _machine.pic_ack(); from_pic >= 0) r.event = abi::x86::kVmEventIrq | static_cast<uint32_t>(from_pic);
@@ -815,8 +829,10 @@ void Cpu::work() {
         const uint64_t now = need_now ? now_ns() : 0;
         if (lapic_due != kNever) _lapic.tick(now);
         uint64_t until = kNever;
-        const bool pic = machine_need && _machine.tick(now, until) && _lapic.takes_pic();
-        const int32_t vector = pic ? 0 : _lapic.pending();
+        const bool user_only = (_machine.firmware() && _machine.firmware()->linux_user()) ||
+                               (!_vm.software() && !(_vm.caps().caps & abi::kVmCapIrqInject));
+        const bool pic = machine_need && _machine.tick(now, until) && !user_only && _lapic.takes_pic();
+        const int32_t vector = user_only ? -1 : (pic ? 0 : _lapic.pending());
         until = min(until, _lapic.deadline());
         if (vector >= 0 && !_cli_hlt) {
             _halted = false;

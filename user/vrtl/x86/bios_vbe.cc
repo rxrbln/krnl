@@ -140,7 +140,7 @@ bool Bios::vbe_start() {
     if (!planes && !vbe.mode()) return false;
     const uint32_t pitch = planes ? vga.crtc(kVgaCrtcOffset) * 2u : vbe.pitch(), start = planes ? vga.start() : vbe.start();
     if (!pitch) return false;
-    if (bl == 1) {
+    if ((bl & 0x7Fu) == 1) {
         set16(_g->rbx, 0), set16(_g->rdx, start / pitch);
         return set16(_g->rcx, planes ? start % pitch * 8u : start % pitch / vbe.mode()->bytes()), true;
     }

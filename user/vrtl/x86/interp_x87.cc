@@ -660,6 +660,9 @@ bool Interpreter::step_x87(const Insn& in) {
             }
             default: return false;
             }
+        } else if (reg == 0) { // FFREEP ST(i) (0xDF C0+i)
+            _x87.set_tag_phys(_x87.phys(rm), 3u);
+            _x87.pop();
         } else if (reg == 4 && rm == 0) { // FNSTSW AX
             set_reg(0, 2, true, _x87.sw);
         } else if (reg == 5 || reg == 6) { // FUCOMIP / FCOMIP
