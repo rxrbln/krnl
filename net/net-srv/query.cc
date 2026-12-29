@@ -246,6 +246,7 @@ void ntp_reply(void* ctx, const Rx& rx, uint16_t port, const uint8_t* m, size_t 
     if (q->stage != Stage::kRunning || port != 123 || len < 48 || !(rx.src == q->target)) return;
     if ((m[0] & 7u) != 4 || !m[1] || rd_be32(m + 24) != q->block_size) return; // mode, stratum, our transmit time
     const uint32_t s = rd_be32(m + 40);
+    if (m[0] >> 6 == 3 || m[1] > 15 || !s) return; // the server has no time itself (RFC 4330, 5)
     const uint64_t unix_time = static_cast<uint64_t>(s) + (s & 0x80000000u ? 0 : 1ULL << 32) - 2208988800ULL;
     set_clock(unix_time);
     q->result.str("ntp=").num(unix_time).str(" synced\n");
