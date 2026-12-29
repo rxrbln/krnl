@@ -8,7 +8,7 @@ namespace serial {
 namespace {
 
 constexpr uint32_t kDr = 0x00u, kFr = 0x18u, kImsc = 0x38u;
-constexpr uint32_t kFrTxFull = 1u << 5, kFrRxEmpty = 1u << 4, kImscRx = 1u << 4;
+constexpr uint32_t kFrTxFull = 1u << 5, kFrRxEmpty = 1u << 4, kImscRx = (1u << 4) | (1u << 6);
 
 struct Pl011 : SerialDev {
     uintptr_t base = 0;
