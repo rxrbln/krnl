@@ -1440,7 +1440,19 @@ uint32_t Win::k32_get_private_profile_str_a(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::k32_duplicate_handle(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t src_h = arg(regs, 1);
     const uint32_t out_va = arg(regs, 3);
-    if (!out_va) return 0u;
+    if (!out_va || !gptr(out_va, 4u)) return 0u;
+    // DuplicateHandle resolves GetCurrentThread in the calling thread.
+    // A worker using the result must still refer to that original thread.
+    if (src_h == 0xfffffffeu && _cur_thread < _threads.size()) {
+        HandleObj thread;
+        thread.kind = HandleKind::kThread;
+        thread.aux0 = static_cast<uint32_t>(_cur_thread);
+        thread.aux1 = _threads[_cur_thread].tid;
+        const uint32_t h = alloc_handle(std::move(thread));
+        if (!h) return 0u;
+        wr32(out_va, h);
+        return 1u;
+    }
     if (HandleObj* o = get_handle(src_h)) {
         if (o->kind == HandleKind::kFile && o->fd >= 0) {
             const int nfd = ::dup(o->fd);
