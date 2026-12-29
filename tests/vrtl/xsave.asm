@@ -1,6 +1,8 @@
 ; Multiboot guest for the hardware vrtl backends.
-; nasm -f elf32 xsave.asm -o xsave.o && ld -m elf_i386 -Ttext 0x101000 -o xsave xsave.o
+; Copyright (C) 2026 René Rebe <rene@exactco.de>
 ; SPDX-License-Identifier: GPL-2.0-only
+
+; nasm -f elf32 xsave.asm -o xsave.o && ld -m elf_i386 -Ttext 0x101000 -o xsave xsave.o
 ; Define SECOND for a different live YMM value when testing concurrent VMs.
 %ifdef SECOND
 %define INPUT 3.0
