@@ -342,7 +342,8 @@ void Sb16::begin(const Transfer& t, uint32_t units, uint32_t rate) {
         if (_dma.read(dma, bytes, need) == need) {
             const uint16_t raw = static_cast<uint16_t>(bytes[0] | bytes[1] << 8);
             const int32_t v = t.wide ? static_cast<int16_t>(t.is_signed ? raw : raw ^ 0x8000u) : static_cast<int16_t>((t.is_signed ? raw : raw ^ 0x80u) << 8);
-            _level[0] = _level[1] = v;
+            // IRQ probes can transfer an arbitrary byte with the DSP speaker off.
+            _level[0] = _level[1] = _speaker ? v : 0;
             _right = false;
             _transfer.left = 0;
             if (t.wide) {
@@ -524,7 +525,12 @@ void Sb16::make(int16_t* to, uint32_t frames) {
         const bool plays = (_transfer.on || !_adpcm.empty()) && !_transfer.paused;
         if (plays) frame(_level);
         for (uint32_t side = 0; side < 2; ++side) {
-            if (!plays) _level[side] -= _level[side] / 1024; // to silence, without a click
+            if (!plays) {
+                // Round away from zero so the fade cannot stall at a DC offset.
+                constexpr int32_t kDecay = 1024;
+                int32_t& level = _level[side];
+                level -= (level + (level < 0 ? 1 - kDecay : kDecay - 1)) / kDecay;
+            }
             *to++ = static_cast<int16_t>(static_cast<int64_t>(_level[side]) * _gain[side] >> 16);
         }
         ++i;
