@@ -1011,7 +1011,8 @@ struct NfsClient {
 
     // Lookup path relative to root_fh and optionally fetch FH + TYPE + SIZE
     bool lookup_path(abi::IoRing& ring, const char* path, size_t plen,
-                     NfsFh* out_fh, uint32_t* out_type, uint64_t* out_size, StatAttrs* attrs = nullptr) {
+                     NfsFh* out_fh, uint32_t* out_type, uint64_t* out_size, StatAttrs* attrs = nullptr,
+                     NfsFh* parent = nullptr) {
         if (!mounted) return false;
         uint32_t comps = 0;
         size_t pos = 0;
@@ -1023,18 +1024,24 @@ struct NfsClient {
             if (pos - s == 1u && path[s] == '.') continue;
             ++comps;
         }
-        const uint32_t nops = 2u + comps + (out_fh ? 1u : 0u) + ((out_type || out_size || attrs) ? 1u : 0u);
+        // Cache the parent only for this open. Preserve the operation
+        // budget of deep lookups, and never reuse handles across callers.
+        if (parent && comps == 1) *parent = root_fh;
+        const bool save_parent = parent && comps > 1 && comps <= 11;
+        const uint32_t nops = 2u + comps + save_parent + (out_fh ? 1u : 0u) + ((out_type || out_size || attrs) ? 1u : 0u);
         XdrEnc enc = begin_compound(nops);
         put_sequence(enc);
         enc.put_u32(kOpPutFh);
         enc.put_opaque(root_fh.data, root_fh.len);
         pos = 0;
+        uint32_t remaining = comps;
         while (pos < plen) {
             while (pos < plen && path[pos] == '/') ++pos;
             if (pos >= plen) break;
             const size_t s = pos;
             while (pos < plen && path[pos] != '/') ++pos;
             if (pos - s == 1u && path[s] == '.') continue;
+            if (save_parent && --remaining == 0) enc.put_u32(kOpGetFh);
             enc.put_u32(kOpLookup);
             enc.put_str(path + s, pos - s);
         }
@@ -1052,6 +1059,12 @@ struct NfsClient {
         if (!parse_sequence(dec) || cst != kNfs4Ok) return false;
         if (dec.get_u32() != kOpPutFh || dec.get_u32() != kNfs4Ok) return false;
         for (uint32_t i = 0; i < comps; ++i) {
+            if (save_parent && i + 1 == comps) {
+                if (dec.get_u32() != kOpGetFh || dec.get_u32() != kNfs4Ok) return false;
+                const uint32_t len = dec.get_opaque(parent->data, sizeof(parent->data));
+                if (!dec.ok || !len || len > kMaxFhLen) return false;
+                parent->len = len;
+            }
             if (dec.get_u32() != kOpLookup || dec.get_u32() != kNfs4Ok) return false;
         }
         if (out_fh) {
@@ -1605,7 +1618,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 g_nfs.last_status = 0;
                 uint32_t ftype = kNf4Reg;
                 NfsFh fh{};
-                const bool exists = g_nfs.lookup_path(ring, pdata, plen, &fh, &ftype, nullptr);
+                NfsFh dir_fh{};
+                const bool exists = g_nfs.lookup_path(ring, pdata, plen, &fh, &ftype, nullptr, nullptr, &dir_fh);
                 if (exists && abi::must_create(msg.file_offset)) {
                     f.used = false;
                     reply_status = abi::kErrExists;
@@ -1616,9 +1630,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else {
                     const char* par = nullptr; const char* leaf = nullptr;
                     size_t parl = 0, leafl = 0;
-                    NfsFh dir_fh{};
                     if (!split_parent(pdata, plen, &par, &parl, &leaf, &leafl) ||
-                        !g_nfs.lookup_path(ring, par, parl, &dir_fh, nullptr, nullptr) ||
+                        (!dir_fh.len && !g_nfs.lookup_path(ring, par, parl, &dir_fh, nullptr, nullptr)) ||
                         !g_nfs.open_file(ring, dir_fh, leaf, leafl, msg.file_offset, fid, &f.fh, &f.sid)) {
                         f.used = false;
                         reply_status = g_nfs.path_error();
