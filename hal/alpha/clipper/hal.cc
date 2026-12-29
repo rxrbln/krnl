@@ -15,6 +15,7 @@
 extern "C" {
 extern char _kernel_end[];
 extern char _stack_top[];
+extern char alpha_entInt[], alpha_trap_return[]; // trap.S: between them the registers of the interrupted code are saved
 
 struct TrapFrame64 {
     uint64_t r[31];       // $0..$30 (r[29]=gp, r[30]=usp)
@@ -571,7 +572,19 @@ const char* cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return "unsupported"; 
 void ipi_send(hal::CpuId) {}
 void cpu_idle() { asm volatile("nop"); }
 
+// An interrupt that came inside the entry of a trap, see hal_trap_dispatch()
+TrapFrame64 g_held{};
+bool g_holds = false;
+void handle_trap(TrapFrame64* frame);
+bool handle_held() {
+    if (!g_holds) return false;
+    g_holds = false;
+    handle_trap(&g_held);
+    return true;
+}
+
 void wait_for_interrupt() {
+    if (handle_held()) return;
     const uint64_t prev = pal_swpipl(0);
     pal_wtint();
     (void)pal_swpipl(prev);
@@ -590,9 +603,7 @@ void print_hex(uint64_t v) {
     for (int s = 60; s >= 0; s -= 4) console_putc(hex[(v >> s) & 0xFu]);
 }
 
-} // namespace
-
-extern "C" void hal_trap_dispatch(TrapFrame64* frame) {
+void handle_trap(TrapFrame64* frame) {
     const bool from_user = (frame->ps & 8ULL) != 0;
     TrapFrame64* caller = (from_user && g_current_task) ? g_current_task : nullptr;
     if (caller) *caller = *frame;
@@ -706,6 +717,23 @@ extern "C" void hal_trap_dispatch(TrapFrame64* frame) {
         }
     }
     halt();
+}
+
+} // namespace
+
+extern "C" void hal_trap_dispatch(TrapFrame64* frame) {
+    const bool from_user = (frame->ps & 8ULL) != 0;
+    // The PALcode enters a trap of a program with interrupts enabled. One that comes before SAVE_TRAP masks them must
+    // not switch tasks, the registers are not saved yet: it is handled at the end of that trap or when that waits.
+    if (!from_user && frame->trap_kind == 0ULL && frame->arg0 != 2ULL &&
+        frame->pc >= reinterpret_cast<uintptr_t>(alpha_entInt) && frame->pc < reinterpret_cast<uintptr_t>(alpha_trap_return)) {
+        g_held = *frame;
+        g_holds = true;
+        frame->ps |= 7ULL; // IPL 7: no second one
+        return;
+    }
+    handle_trap(frame);
+    if (handle_held() && from_user && g_current_task) *frame = *g_current_task;
 }
 
 extern "C" [[noreturn]] void hal_main() {

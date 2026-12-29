@@ -129,6 +129,7 @@ alpha_entSys:
     SAVE_TRAP 5
 
     .align 4
+    .globl alpha_trap_return
 alpha_trap_return:
     /* Write back USP and unique (TLS) if returning to user mode (ps & 8). */
     ldq     $1, 248($sp)
