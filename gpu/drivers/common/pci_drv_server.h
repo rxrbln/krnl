@@ -77,10 +77,10 @@ inline bool pci_drv_wait_map(abi::IoRing& ring, uint32_t bdf, abi::PciDevInfo& p
             size_t start = 0;
             const size_t n = usr::read_window(info_len, msg.file_offset, msg.len, &start);
             if (msg.shm_id != 0) {
-                char* dst = shm_cache.map(ring, msg.shm_id);
+                char* dst = shm_cache.slice(ring, msg.shm_id, msg.shm_offset, msg.len);
                 if (dst) {
-                    for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = info[start + i];
-                    if (n < msg.len) dst[msg.shm_offset + n] = '\0';
+                    for (size_t i = 0; i < n; ++i) dst[i] = info[start + i];
+                    if (n < msg.len) dst[n] = '\0';
                     status = static_cast<int32_t>(n);
                 } else {
                     status = abi::kErrNoMem;
