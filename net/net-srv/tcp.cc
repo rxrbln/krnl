@@ -61,7 +61,7 @@ namespace {
 
 constexpr uint8_t kFin = 1, kSyn = 2, kRst = 4, kPsh = 8, kAck = 16;
 constexpr size_t kHdr = 20;
-constexpr uint32_t kMinRto = 50, kMaxRto = 60000, kGiveUp = 120000, kLinger = 30000, kTimeWait = 5000, kFinWait2 = 60000;
+constexpr uint32_t kMinRto = 50, kMaxRto = 60000, kGiveUp = 120000, kLinger = 30000, kTimeWait = 5000;
 constexpr uint32_t kSynTries = 4, kBacklog = 128, kMaxHalfOpen = 256;
 constexpr size_t kMaxOooSpans = 128;
 constexpr bool kSmall = sizeof(void*) == 4;
@@ -548,6 +548,7 @@ void shrink(Conn* c) {
 void ack_input(Conn* c, uint32_t ack, bool pure, bool same_window) {
     if (!before(c->una, ack)) {
         if (ack != c->una || !pure || !same_window || c->max == c->una) return;
+        if (!c->wnd) return void(c->progress = g_now); // the answer to a probe of the closed window
         ++c->dupacks;
         if (c->recovering) {
             if (c->cwnd < 0x3FFFFFFFu - c->mss) c->cwnd += c->mss;
@@ -569,6 +570,7 @@ void ack_input(Conn* c, uint32_t ack, bool pure, bool same_window) {
     c->dupacks = 0;
     c->tries = 0;
     c->progress = g_now;
+    if (c->dying) c->die_at = g_now + kLinger;
     if (c->timing && !before(ack, c->timed_seq)) c->timing = false, rtt_sample(c, g_now - c->timed_at);
     else reset_rto(c);
     if (c->recovering) {
@@ -682,7 +684,6 @@ void fin_input(Conn* c) {
 void fin_acked(Conn* c) {
     if (c->state == TcpState::kFinWait1) {
         c->state = TcpState::kFinWait2;
-        set_timer(c, kFinWait2);
     } else if (c->state == TcpState::kClosing) {
         time_wait(c);
     } else if (c->state == TcpState::kLastAck) {
@@ -1110,10 +1111,6 @@ void tcp_timers() {
         c->timer = false;
         if (c->state == TcpState::kTimeWait) {
             closed(c, abi::kErrOk);
-            continue;
-        }
-        if (c->state == TcpState::kFinWait2) {
-            closed(c, abi::kErrTimedOut);
             continue;
         }
         ++c->tries;
