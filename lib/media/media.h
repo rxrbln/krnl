@@ -8,6 +8,7 @@
 #include "media/demux.h"
 #include "media/filter.h"
 #include "media/image.h"
+#include "media/jit.h"
 #include "media/types.h"
 #include "media/video.h"
 

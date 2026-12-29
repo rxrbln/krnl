@@ -5,6 +5,7 @@
 #pragma once
 
 #include "abi/endian.h"
+#include "media/jit.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -329,14 +330,14 @@ inline void yuv420p_to_rgba(const uint8_t* y_plane, uint32_t y_stride,
                             const uint8_t* v_plane, uint32_t v_stride,
                             uint32_t width, uint32_t height, ColorSpace cs,
                             uint8_t* dst_rgba) {
+    const auto row_fn = dsp_ops().yuv420p_to_rgba_row;
+    const int cs_i = static_cast<int>(cs);
     for (uint32_t y = 0; y < height; ++y) {
         const uint8_t* yr = y_plane + static_cast<size_t>(y) * y_stride;
         const uint8_t* ur = u_plane + static_cast<size_t>(y >> 1) * u_stride;
         const uint8_t* vr = v_plane + static_cast<size_t>(y >> 1) * v_stride;
         uint8_t* out = dst_rgba + static_cast<size_t>(y) * width * 4;
-        for (uint32_t x = 0; x < width; ++x) {
-            yuv_pixel_to_rgba(yr[x], ur[x >> 1], vr[x >> 1], cs, out + x * 4);
-        }
+        row_fn(yr, ur, vr, out, width, cs_i);
     }
 }
 
