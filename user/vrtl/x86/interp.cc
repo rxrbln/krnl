@@ -215,19 +215,11 @@ bool Interpreter::load_seg(Seg seg, uint16_t sel) {
         return true;
     }
     if ((_g.cr0 & kCr0Pg) && seg != kCs && seg != kSs && _shape.mode == _mode) {
-        constexpr uint32_t kMost = 4;
         const uint64_t limit = next.limit;
         const uint8_t old_flat = _shape.flat;
         _shape.flat = static_cast<uint8_t>(old_flat & ~(1u << seg));
-        auto end = [&](bool write) {
-            if (limit < kMost) return 0u;
-            linear(seg, 0, 1, write);
-            const bool ok = _ok;
-            _ok = true, _fault = false;
-            return ok ? static_cast<uint32_t>(limit - (kMost - 2u)) : 0u;
-        };
         JitState::Segment& js = _state.segments[seg];
-        js = {static_cast<uint32_t>(next.base), end(false), end(true)};
+        js = jit_segment(seg, next);
         const bool flat = js.base == 0 && limit == 0xFFFFFFFFu && js.load_end && js.store_end;
         const uint8_t new_flat = flat ? static_cast<uint8_t>(old_flat | (1u << seg)) : static_cast<uint8_t>(old_flat & ~(1u << seg));
         _shape.flat = new_flat;
@@ -2324,7 +2316,21 @@ bool Interpreter::attempt(const Insn& in) {
     return false;
 }
 
-// The segments as translated code uses them, which does not change them
+// Probe permissions at the first legal offset. Expand-down data segments exclude the limit.
+JitState::Segment Interpreter::jit_segment(Seg seg, const abi::x86::VmSeg& desc) {
+    const bool down = (_g.cr0 & kCr0Pe) && !(_g.rflags & kEflagsVm) && (desc.attrib & 0xcu) == 4u;
+    const uint64_t first = down ? uint64_t{desc.limit} + 1u : 0;
+    const uint64_t last = down ? ((desc.attrib & kSegDefault32) ? 0xffffffffu : 0xffffu) : desc.limit;
+    auto end = [&](bool write) {
+        if (first + 3 > last) return 0u;
+        linear(seg, first, 1, write);
+        const bool ok = _ok;
+        _ok = true, _fault = false;
+        return ok ? static_cast<uint32_t>(last - first - 2) : 0u;
+    };
+    return {static_cast<uint32_t>(desc.base), end(false), end(true), static_cast<uint32_t>(first)};
+}
+
 void Interpreter::set_shape() {
     _shape.flat = 0;
     if (_machine.firmware() && _machine.firmware()->linux_user()) {
@@ -2373,7 +2379,6 @@ void Interpreter::set_shape() {
     }
     JitShape shape{_mode, _stack, 0, static_cast<uint8_t>(_cpl ? 128u : 0u)};
     const abi::x86::VmSeg* const segments[] = {&_g.es, &_g.cs, &_g.ss, &_g.ds, &_g.fs, &_g.gs};
-    constexpr uint32_t kMost = 4;
     const bool real = !(_g.cr0 & kCr0Pe);
     bool real64k = real;
     for (uint32_t i = 0; i < 6; ++i) {
@@ -2384,14 +2389,7 @@ void Interpreter::set_shape() {
             s = {static_cast<uint32_t>(segments[i]->base), 0xFFFDu, 0xFFFDu};
             continue;
         }
-        auto end = [&](bool write) {
-            if (limit < kMost) return 0u;
-            linear(static_cast<Seg>(i), 0, 1, write); // the rights, and segments that grow down fail
-            const bool ok = _ok;
-            _ok = true, _fault = false;
-            return ok ? static_cast<uint32_t>(limit - (kMost - 2u)) : 0u;
-        };
-        s = {static_cast<uint32_t>(segments[i]->base), end(false), end(true)};
+        s = jit_segment(static_cast<Seg>(i), *segments[i]);
         if (s.base == 0 && limit == 0xFFFFFFFFu && s.load_end && s.store_end) shape.flat = static_cast<uint8_t>(shape.flat | 1u << i);
     }
     if (real64k) shape.direct |= 64u;

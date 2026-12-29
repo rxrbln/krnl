@@ -97,6 +97,7 @@ private:
     size_t code(uint64_t va, const uint8_t*& p, uint8_t (&joined)[kMaxInsn]); // bytes of code at p, or 0
     Cached* fetch();
     void set_shape();
+    JitState::Segment jit_segment(Seg seg, const abi::x86::VmSeg& desc);
     Region* region(Cached& c, bool backedge = false);
     bool run_region(Region& r, uint32_t& instructions);
 

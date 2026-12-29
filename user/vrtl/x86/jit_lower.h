@@ -143,6 +143,7 @@ private:
     // Memory (jit_memory.cc); it comes first in each instruction, which can be left there.
     Value access(Seg seg, Value offset, uint32_t bytes, bool write, Block* slow); // the host's address
     Value seg_base(Seg seg);
+    Value seg_relative(Seg seg, Value offset);
     void set_real_seg(uint32_t seg, Value sel);
     Value load(Seg seg, Value offset, uint32_t bytes);
     void store(Seg seg, Value offset, uint32_t bytes, Value v);
@@ -231,7 +232,7 @@ private:
     Value _budget_slot = nullptr, _x87_top_slot = nullptr, _x87_tmp_slot = nullptr;
     Value _flag_slot[4]{};
     Value _direct_ram = nullptr, _arena_size = nullptr, _arena_end4 = nullptr, _direct_end = nullptr, _high_end = nullptr, _high_span = nullptr, _page_map = nullptr, _vga_direct = nullptr, _vga_base = nullptr, _vga_all_planes = nullptr, _vga_limit[3]{}, _lines_base = nullptr;
-    Value _seg_base[6]{}, _seg_load_end[6]{}, _seg_store_end[6]{};
+    Value _seg_first[6]{}, _seg_base[6]{}, _seg_load_end[6]{}, _seg_store_end[6]{};
     uint16_t _used_gprs = 0xFFFF, _written_gprs = 0xFFFF, _xmm_slots_mask = 0, _xmm_slots_written = 0;
     uint8_t _seg_written = 0, _used_segs = 0x3Fu;
     bool _uses_mem = true, _writes_mem = true, _uses_flags = true, _writes_flags = true, _uses_x87 = false, _has_loop = false, _pure_leaf = false, _fast_tier = false, _hoisted_invariant = false, _self_reentry = false;
