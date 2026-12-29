@@ -293,6 +293,7 @@ public:
     }
     void switch_cr3();
     uint32_t translate_gen() const { return _translate_gen; }
+    bool refresh_fields(uint64_t gpa, uint32_t bytes, const uint8_t* page);
     void invalidate_page(uint64_t gpa);
     void invalidate_page_range(uint64_t gpa, uint32_t bytes);
     void invalidate_range(uint64_t gpa, uint64_t bytes) {
