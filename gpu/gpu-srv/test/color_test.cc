@@ -659,6 +659,30 @@ void commands(uint32_t rounds) {
 
 // --- who does it, and what is left ---
 
+// The desktop may start before the driver enables its drawing pipe.
+void scaled_composite() {
+    Client c(63);
+    const uint32_t dst = c.make(kW, kH, abi::kGemFlagVram), src = c.make(kW / 2, kH / 2, abi::kGemFlagVram);
+    const std::vector<uint32_t> cmd{dst, src, kPipeNone, static_cast<uint32_t>(abi::CompOp::kSrc), 0, 0, 0xffffffff, 0, 0, kW, kH,
+                                    0, 0, 320, 100, 0, 0, 160, 50, 0, 100, 320, 100, 0, 50, 160, 50};
+    const auto draw = g_card.pipe_draw;
+    const auto caps = g_card.pipe_caps;
+    const auto supported = g_card.pipe_draw_supported;
+    g_card.pipe_draw = nullptr, g_card.pipe_caps = nullptr;
+    const auto sw = gpusrv::g_2d_sw;
+    check(c.submit(GpuCmdOp::kComposite, cmd) >= 0 && gpusrv::g_2d_sw == sw + 1, "scale before pipe enable");
+    g_card.pipe_draw = draw, g_card.pipe_caps = caps;
+    g_card.pipe_draw_supported = [](fb::FbDev*, const P::State& st, const P::Draw& draw) {
+        const auto& vb = st.vb[0];
+        return draw.count == 12 && vb.stride && vb.mem.size == draw.count * vb.stride &&
+               vb.mem.vram < kVram && vb.mem.size <= kVram - vb.mem.vram;
+    };
+    const auto hw = gpusrv::g_2d_hw;
+    check(c.submit(GpuCmdOp::kComposite, cmd) >= 0 && gpusrv::g_2d_hw == hw + 1, "probe the bound vertices of both scaled rectangles");
+    g_card.pipe_draw_supported = supported;
+    c.leave();
+}
+
 void paths() {
     Client c(30);
     const uint32_t t = c.make(kW, kH, abi::kGemFlagVram, abi::kTexUseTarget | abi::kTexUseScanout), l = c.make(kW, kH, abi::kGemFlagVram);
@@ -1074,6 +1098,7 @@ void tex_view_caps() {
 int main(int argc, char** argv) {
     if (argc > 2) g_seed = strtoull(argv[2], nullptr, 0);
     std::thread(server_main, 0).detach();
+    scaled_composite();
     display();
     geometry_versions();
     display_fence(false);

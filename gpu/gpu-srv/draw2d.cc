@@ -77,6 +77,8 @@ struct Context {
 constinit Context* g_ctx = nullptr;
 
 Context* context(fb::FbDev* dev) {
+    // The driver can enable the pipe after the desktop starts. Do not cache its caps before then.
+    if (!dev->pipe_draw) return nullptr;
     if (g_ctx) return g_ctx;
     if (!(g_ctx = make<Context>())) return nullptr;
     g_ctx->caps = {};
@@ -151,7 +153,7 @@ bool cpu_only(const Surf& s) {
 uint32_t texels(const Fmt2dInfo& f, uint32_t w) { return f.bpp == 24 ? w * 3 : f.bpp == 1 ? (w + 7) / 8 : w; }
 
 bool target_ok(const fb::FbDev* dev, const Context& c, const Surf& d) {
-    if (dev->hw_lost || !dev->pipe_2d_pitch || !dev->pipe_draw || !(dev->pipe_cpu_upload || dev->pipe_write) || !d.v.in_vram ||
+    if (dev->hw_lost || !dev->pipe_2d_pitch || !(dev->pipe_cpu_upload || dev->pipe_write) || !d.v.in_vram ||
         cpu_only(d))
         return false;
     const uint32_t bytes = pipe::fmt_info(d.info().pipe).bytes, w = texels(d.info(), d.v.width);
@@ -407,15 +409,13 @@ struct Pass {
     float ndc_x(uint32_t x) const { return static_cast<float>(2.0 * x / d.v.width - 1.0); }
     float ndc_y(uint32_t y) const { return static_cast<float>(2.0 * y / d.v.height - 1.0); }
 
-    // The program pair and resolved state run on the GPU. Constants and textures are set.
+    // Resolve the programs before collecting vertices.
     bool ready() {
         c.st.vs = program(dev, c, true, static_cast<uint32_t>(layout), nullptr, layout, &c.st.vs_ir);
         c.st.fs = program(dev, c, false, v.key(), &v, layout, &c.st.fs_ir);
         c.st.vb[0] = {};
         c.st.vb[0].stride = stride;
-        pipe::Draw dr;
-        dr.count = 6;
-        return c.st.vs && c.st.fs && (!dev->pipe_draw_supported || dev->pipe_draw_supported(dev, c.st, dr));
+        return c.st.vs && c.st.fs;
     }
 
     // Draws the collected vertices (whole rectangles).
@@ -429,7 +429,13 @@ struct Pass {
             c.st.dirty = pipe::kDirtyAll;
             pipe::Draw dr;
             dr.count = static_cast<uint32_t>(bytes / stride);
-            ok = dev->pipe_draw && dev->pipe_draw(dev, c.st, dr);
+            // Drivers such as RDNA validate the vertex buffer range as part of the draw.
+            // Probe the actual batch only after binding its slice of the ring.
+            if (dev->pipe_draw_supported) {
+                dr.supported = dev->pipe_draw_supported(dev, c.st, dr);
+                ok = dr.supported;
+            }
+            if (ok) ok = dev->pipe_draw(dev, c.st, dr);
             if (ok) done += dr.count;
         }
         c.vtx.clear();
