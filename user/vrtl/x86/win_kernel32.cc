@@ -314,12 +314,16 @@ uint32_t Win::k32_virtual_protect(Machine&, abi::x86::VmRegs& regs) {
 
 uint32_t Win::k32_virtual_query(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t addr = arg(regs, 0), buf = arg(regs, 1), len = arg(regs, 2);
-    if (!buf || len < 28u) return 0;
+    // A successful query must advance callers walking the address space.
+    if (!buf || len < 28u || addr >= _arena_size) {
+        set_last_error(kErrInvalidParam);
+        return 0;
+    }
     const uint32_t base = addr & ~4095u;
     wr32(buf + 0u, base);
     wr32(buf + 4u, base);
     wr32(buf + 8u, 0x40u);
-    wr32(buf + 12u, base < _arena_size ? static_cast<uint32_t>(_arena_size - base) : 0u);
+    wr32(buf + 12u, static_cast<uint32_t>(_arena_size - base));
     wr32(buf + 16u, 0x1000u /* MEM_COMMIT */);
     wr32(buf + 20u, 0x40u);
     wr32(buf + 24u, 0x20000u /* MEM_PRIVATE */);
