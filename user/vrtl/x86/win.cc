@@ -1133,6 +1133,10 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
         main_t.stack_base = kStackBaseVa;
         main_t.stack_size = kStackTopVa - kStackBaseVa;
         main_t.teb_va = kTebVa;
+        if (_hw_vmx_svm) {
+            main_t.fx_va = vm_alloc(0, 4096u, 4096u);
+            if (!main_t.fx_va) return false;
+        }
         main_t.fs_sel = r.fs.selector;
         main_t.regs = r;
         main_t.alive = true;
@@ -1245,6 +1249,12 @@ bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force) {
         return n;
     };
 
+    // A timer interrupt can arrive before the incoming thread finishes
+    // the save/restore trampoline. Let it finish before switching again.
+    if (_hw_vmx_svm) {
+        const uint32_t stub = _threads[_cur_thread].fx_va + 512u;
+        if (regs.rip >= stub && regs.rip < stub + 19u) return false;
+    }
     size_t next = pick_next(qpc_now() * 1000ull);
     while (next == n && force && !machine.stopped() && !_quit_posted) {
         uint64_t earliest_ns = ~0ull;
@@ -1296,6 +1306,22 @@ bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force) {
     _cur_thread = next;
     GuestThread& nxt = _threads[_cur_thread];
     regs = nxt.regs;
+    if (_hw_vmx_svm) {
+        // VmRegs only carries integer state. Switch the guest x87 and SSE
+        // state in the vCPU before continuing the incoming thread.
+        const uint32_t save = cur.fx_va, restore = nxt.fx_va;
+        const uint32_t code = restore + 512u;
+        const uint8_t stub[] = {
+            0x0f, 0xae, 0x05, 0, 0, 0, 0, // fxsave [save]
+            0x0f, 0xae, 0x0d, 0, 0, 0, 0, // fxrstor [restore]
+            0xe9, 0, 0, 0, 0,             // jmp original EIP
+        };
+        memcpy(gptr(code, sizeof(stub)), stub, sizeof(stub));
+        wr32(code + 3u, save);
+        wr32(code + 10u, restore);
+        wr32(code + 15u, static_cast<uint32_t>(regs.rip) - code - sizeof(stub));
+        regs.rip = code;
+    }
     regs.fs = {nxt.fs_sel, _fs_attrib, 0x00000FFFu, nxt.teb_va};
     _cb_frames = std::move(nxt.cb_frames);
     _tls_vals = std::move(nxt.tls_vals);
