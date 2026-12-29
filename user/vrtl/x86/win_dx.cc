@@ -628,6 +628,54 @@ void Win::mix_dsound_audio() {
     }
 }
 
+// The stereo backend keeps source and listener state for callers querying their settings.
+// DS3D_DEFERRED updates become visible together at CommitDeferredSettings.
+template<unsigned Offset, unsigned Count, bool Set>
+uint32_t Win::dx_spatial(Machine&, abi::x86::VmRegs& regs) {
+    auto* o = get_handle(com_object_handle(arg(regs, 0)), HandleKind::kDSBuffer);
+    if (!o || !o->dsb || !o->dsb->spatial_va) return kDdErrInvalid;
+    auto& b = *o->dsb;
+    if constexpr (!Count) {
+        Guard guard(_dsound_mutex);
+        for (DSoundBuffer* buf : _dsb_list) {
+            if (!buf || !buf->deferred) continue;
+            for (unsigned i = 0; i < 16; ++i)
+                if (buf->deferred & (1u << i)) buf->spatial[i] = buf->pending[i];
+            buf->deferred = 0;
+        }
+        return kDdOk;
+    }
+    const uint32_t p = arg(regs, 1);
+    if constexpr (Count == 16) {
+        if (!p || !gptr(p, 64) || rd32(p) != 64) return kDdErrInvalid;
+    }
+    if constexpr (Set) {
+        const uint32_t apply = arg(regs, Count == 16 ? 2 : Count + 1);
+        if (apply > 1) return kDdErrInvalid;
+        for (unsigned i = 0; i < Count; ++i) {
+            const uint32_t v = Count == 16 ? rd32(p + 4 * i) : arg(regs, i + 1);
+            if (apply) {
+                b.pending[Offset + i] = v;
+                b.deferred |= 1u << (Offset + i);
+            } else {
+                b.spatial[Offset + i] = v;
+                b.deferred &= ~(1u << (Offset + i));
+            }
+        }
+    } else {
+        // GetOrientation and GetConeAngles each use two output pointers.
+        constexpr unsigned words = Count == 6 ? 3 : Count == 2 ? 1 : Count;
+        if (!p || !gptr(p, words * 4)) return kDdErrInvalid;
+        if constexpr (Count == 6 || Count == 2) {
+            const uint32_t up = arg(regs, 2);
+            if (!up || !gptr(up, words * 4)) return kDdErrInvalid;
+            memcpy(gptr(up, words * 4), b.spatial + Offset + words, words * 4);
+        }
+        memcpy(gptr(p, words * 4), b.spatial + Offset, words * 4);
+    }
+    return kDdOk;
+}
+
 void Win::register_dx() {
     auto m = [&](const char* label, uint8_t argc, ApiFn fn) {
         return register_com_method(label, argc, fn);
@@ -803,7 +851,7 @@ void Win::register_dx() {
         m("IDirectSoundBuffer::GetFormat",          4, &Win::dx_dsb_get_format),
         m("IDirectSoundBuffer::GetVolume",          2, &Win::k32_ret_zero),
         m("IDirectSoundBuffer::GetPan",             2, &Win::k32_ret_zero),
-        m("IDirectSoundBuffer::GetFrequency",       2, &Win::k32_ret_zero),
+        m("IDirectSoundBuffer::GetFrequency",       2, &Win::dx_dsb_get_freq),
         m("IDirectSoundBuffer::GetStatus",          2, &Win::dx_dsb_get_status),
         m("IDirectSoundBuffer::Initialize",         3, &Win::k32_ret_zero),
         m("IDirectSoundBuffer::Lock",               8, &Win::dx_dsb_lock),
@@ -816,6 +864,53 @@ void Win::register_dx() {
         m("IDirectSoundBuffer::Stop",               1, &Win::dx_dsb_stop),
         m("IDirectSoundBuffer::Unlock",             5, &Win::dx_dsb_unlock),
         m("IDirectSoundBuffer::Restore",            1, &Win::dx_dsb_restore),
+    });
+
+    // Allow titles that require a 3D listener to use the stereo mixer.
+    // No hardware 3D voices are advertised.
+    _vt_listener = alloc_com_vtable({
+        m("IDirectSound3DListener::QueryInterface", 3, &Win::dx_dd_query_interface),
+        m("IDirectSound3DListener::AddRef", 1, &Win::dx_dsb_addref),
+        m("IDirectSound3DListener::Release", 1, &Win::dx_dsb_release),
+        m("IDirectSound3DListener::GetAllParameters", 2, &Win::dx_spatial<0, 16, false>),
+        m("IDirectSound3DListener::GetDistanceFactor", 2, &Win::dx_spatial<13, 1, false>),
+        m("IDirectSound3DListener::GetDopplerFactor", 2, &Win::dx_spatial<15, 1, false>),
+        m("IDirectSound3DListener::GetOrientation", 3, &Win::dx_spatial<7, 6, false>),
+        m("IDirectSound3DListener::GetPosition", 2, &Win::dx_spatial<1, 3, false>),
+        m("IDirectSound3DListener::GetRolloffFactor", 2, &Win::dx_spatial<14, 1, false>),
+        m("IDirectSound3DListener::GetVelocity", 2, &Win::dx_spatial<4, 3, false>),
+        m("IDirectSound3DListener::SetAllParameters", 3, &Win::dx_spatial<0, 16, true>),
+        m("IDirectSound3DListener::SetDistanceFactor", 3, &Win::dx_spatial<13, 1, true>),
+        m("IDirectSound3DListener::SetDopplerFactor", 3, &Win::dx_spatial<15, 1, true>),
+        m("IDirectSound3DListener::SetOrientation", 8, &Win::dx_spatial<7, 6, true>),
+        m("IDirectSound3DListener::SetPosition", 5, &Win::dx_spatial<1, 3, true>),
+        m("IDirectSound3DListener::SetRolloffFactor", 3, &Win::dx_spatial<14, 1, true>),
+        m("IDirectSound3DListener::SetVelocity", 5, &Win::dx_spatial<4, 3, true>),
+        m("IDirectSound3DListener::CommitDeferredSettings", 1, &Win::dx_spatial<0, 0, true>),
+    });
+
+    _vt_source = alloc_com_vtable({
+        m("IDirectSound3DBuffer::QueryInterface", 3, &Win::dx_dd_query_interface),
+        m("IDirectSound3DBuffer::AddRef", 1, &Win::dx_dsb_addref),
+        m("IDirectSound3DBuffer::Release", 1, &Win::dx_dsb_release),
+        m("IDirectSound3DBuffer::GetAllParameters", 2, &Win::dx_spatial<0, 16, false>),
+        m("IDirectSound3DBuffer::GetConeAngles", 3, &Win::dx_spatial<7, 2, false>),
+        m("IDirectSound3DBuffer::GetConeOrientation", 2, &Win::dx_spatial<9, 3, false>),
+        m("IDirectSound3DBuffer::GetConeOutsideVolume", 2, &Win::dx_spatial<12, 1, false>),
+        m("IDirectSound3DBuffer::GetMaxDistance", 2, &Win::dx_spatial<14, 1, false>),
+        m("IDirectSound3DBuffer::GetMinDistance", 2, &Win::dx_spatial<13, 1, false>),
+        m("IDirectSound3DBuffer::GetMode", 2, &Win::dx_spatial<15, 1, false>),
+        m("IDirectSound3DBuffer::GetPosition", 2, &Win::dx_spatial<1, 3, false>),
+        m("IDirectSound3DBuffer::GetVelocity", 2, &Win::dx_spatial<4, 3, false>),
+        m("IDirectSound3DBuffer::SetAllParameters", 3, &Win::dx_spatial<0, 16, true>),
+        m("IDirectSound3DBuffer::SetConeAngles", 4, &Win::dx_spatial<7, 2, true>),
+        m("IDirectSound3DBuffer::SetConeOrientation", 5, &Win::dx_spatial<9, 3, true>),
+        m("IDirectSound3DBuffer::SetConeOutsideVolume", 3, &Win::dx_spatial<12, 1, true>),
+        m("IDirectSound3DBuffer::SetMaxDistance", 3, &Win::dx_spatial<14, 1, true>),
+        m("IDirectSound3DBuffer::SetMinDistance", 3, &Win::dx_spatial<13, 1, true>),
+        m("IDirectSound3DBuffer::SetMode", 3, &Win::dx_spatial<15, 1, true>),
+        m("IDirectSound3DBuffer::SetPosition", 5, &Win::dx_spatial<1, 3, true>),
+        m("IDirectSound3DBuffer::SetVelocity", 5, &Win::dx_spatial<4, 3, true>),
     });
 
     // IDirectInputA / IDirectInput7A vtable (8 slots)
@@ -1033,7 +1128,19 @@ uint32_t Win::dx_dd_query_interface(Machine&, abi::x86::VmRegs& regs) {
         supported = supported || memcmp(id, kIidDs, 16u) == 0;
         break;
     case HandleKind::kDSBuffer:
-        supported = supported || memcmp(id, kIidDsb, 16u) == 0;
+        if (!o->dsb) return kDdErrInvalid;
+        if (is_unk || !memcmp(id, kIidDsb, 16u)) {
+            supported = true;
+            out_com = o->dsb->com_va;
+        } else if (o->dsb->ctrl3d && id[0] == (o->dsb->primary ? 0x84 : 0x86) &&
+                   !memcmp(id + 1, kIidDsb + 1, 15u)) {
+            // IID_IDirectSound3DListener and IID_IDirectSound3DBuffer
+            const uint32_t vt = o->dsb->primary ? _vt_listener : _vt_source;
+            if (!o->dsb->spatial_va) o->dsb->spatial_va = alloc_com_object(*this, vt, h);
+            if (!o->dsb->spatial_va) return kDdErrOutOfMem;
+            out_com = o->dsb->spatial_va;
+            supported = true;
+        }
         break;
     default:
         supported = false;
@@ -2060,6 +2167,13 @@ uint32_t Win::dx_ds_create_buf(Machine&, abi::x86::VmRegs& regs) {
 
     auto buf = std::make_unique<DSoundBuffer>();
     buf->primary = primary;
+    buf->ctrl3d = (flags & 0x10u /* DSBCAPS_CTRL3D */) != 0;
+    if (buf->ctrl3d && !primary) {
+        // DS3DBUFFER defaults: omnidirectional, min 1, max 1e9, normal mode.
+        const uint32_t source[16] = {64, 0,0,0, 0,0,0, 360,360, 0,0,0x3f800000,
+                                     0, 0x3f800000, 0x4e6e6b28, 0};
+        memcpy(buf->spatial, source, sizeof(source));
+    }
     if (wfx_va) {
         // WAVEFORMATEX: +2 nChannels, +4 nSamplesPerSec, +14 wBitsPerSample
         const uint16_t ch   = rd16(wfx_va + 2u);
@@ -2069,6 +2183,7 @@ uint32_t Win::dx_ds_create_buf(Machine&, abi::x86::VmRegs& regs) {
         if (rate >= 4000u && rate <= 96000u) buf->rate = rate;
         if (bits == 8u || bits == 16u) buf->bits = bits;
     }
+    buf->original_rate = buf->rate;
     if (primary && bytes == 0) bytes = 32768u;
     if (bytes > 16u * 1024u * 1024u) return kDdErrOutOfMem;
     if (bytes > 0) {
@@ -2125,6 +2240,9 @@ uint32_t Win::dx_ds_dup_buf(Machine&, abi::x86::VmRegs& regs) {
     buf->volume_mb = src.volume_mb;
     buf->pan_mb = src.pan_mb;
     buf->primary = false;
+    buf->ctrl3d = src.ctrl3d;
+    buf->original_rate = src.original_rate;
+    memcpy(buf->spatial, src.spatial, sizeof(buf->spatial));
     if (src.size > 0 && src.data_va) {
         const uint32_t data_va = vm_alloc(0, src.size);
         if (!data_va) return kDdErrOutOfMem;
@@ -2202,6 +2320,7 @@ uint32_t Win::dx_dsb_release(Machine&, abi::x86::VmRegs& regs) {
         }
     }
     if (o->dsb->data_va) (void)vm_free(o->dsb->data_va);
+    if (o->dsb->spatial_va) (void)heap_free(o->dsb->spatial_va);
     if (o->dsb->com_va) (void)heap_free(o->dsb->com_va);
     for (size_t i = 0; i < _dsb_handles.size(); ++i) {
         if (_dsb_handles[i] == h) {
@@ -2219,7 +2338,7 @@ uint32_t Win::dx_dsb_get_caps(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t caps_va = arg(regs, 1);
     HandleObj* o = get_handle(h, HandleKind::kDSBuffer);
     if (!o || !o->dsb || !caps_va) return kDdErrInvalid;
-    wr32(caps_va + 4u, o->dsb->primary ? kDsbcapsPrimary : 0u);
+    wr32(caps_va + 4u, (o->dsb->primary ? kDsbcapsPrimary : 0u) | (o->dsb->ctrl3d ? 0x10u : 0u));
     wr32(caps_va + 8u, o->dsb->size);
     return kDdOk;
 }
@@ -2331,13 +2450,21 @@ uint32_t Win::dx_dsb_set_pan(Machine&, abi::x86::VmRegs& regs) {
     return kDdOk;
 }
 
+uint32_t Win::dx_dsb_get_freq(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* o = get_handle(com_object_handle(arg(regs, 0)), HandleKind::kDSBuffer);
+    const uint32_t dst = arg(regs, 1);
+    if (!o || !o->dsb || !dst || !gptr(dst, 4u)) return kDdErrInvalid;
+    Guard guard(_dsound_mutex);
+    wr32(dst, o->dsb->rate);
+    return kDdOk;
+}
+
 uint32_t Win::dx_dsb_set_freq(Machine&, abi::x86::VmRegs& regs) {
-    const uint32_t h    = com_object_handle(arg(regs, 0));
+    HandleObj* o = get_handle(com_object_handle(arg(regs, 0)), HandleKind::kDSBuffer);
     const uint32_t freq = arg(regs, 1);
-    if (HandleObj* o = get_handle(h, HandleKind::kDSBuffer); o && o->dsb && freq >= 4000u && freq <= 96000u) {
-        Guard guard(_dsound_mutex);
-        o->dsb->rate = freq;
-    }
+    if (!o || !o->dsb || (freq && (freq < 100u || freq > 100000u))) return kDdErrInvalid;
+    Guard guard(_dsound_mutex);
+    o->dsb->rate = freq ? freq : o->dsb->original_rate; // DSBFREQUENCY_ORIGINAL
     return kDdOk;
 }
 
@@ -2663,8 +2790,8 @@ uint32_t Win::dx_dsb_get_format(Machine&, abi::x86::VmRegs& regs) {
         const uint16_t align = static_cast<uint16_t>(b.channels * (b.bits / 8u));
         wr16(wfx_va + 0u, 1u); // WAVE_FORMAT_PCM
         wr16(wfx_va + 2u, b.channels);
-        wr32(wfx_va + 4u, b.rate);
-        wr32(wfx_va + 8u, b.rate * align);
+        wr32(wfx_va + 4u, b.original_rate);
+        wr32(wfx_va + 8u, b.original_rate * align);
         wr16(wfx_va + 12u, align);
         wr16(wfx_va + 14u, b.bits);
         if (alloc_sz >= 18u && gptr(wfx_va, 18u)) wr16(wfx_va + 16u, 0u);
@@ -2681,7 +2808,7 @@ uint32_t Win::dx_dsb_set_format(Machine&, abi::x86::VmRegs& regs) {
     const uint16_t bits = rd16(wfx_va + 14u);
     Guard guard(_dsound_mutex);
     if (ch == 1u || ch == 2u) o->dsb->channels = ch;
-    if (rate >= 4000u && rate <= 96000u) o->dsb->rate = rate;
+    if (rate >= 4000u && rate <= 96000u) o->dsb->original_rate = o->dsb->rate = rate;
     if (bits == 8u || bits == 16u) o->dsb->bits = bits;
     return kDdOk;
 }

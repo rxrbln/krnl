@@ -205,6 +205,14 @@ public:
         uint32_t ref_count = 1;
     };
     struct DSoundBuffer {
+        uint32_t spatial_va = 0;
+        bool ctrl3d = false;
+        uint32_t original_rate = 22050;
+        // DS3DLISTENER in guest DWORDs, facing +Z with +Y up and unit factors.
+        uint32_t spatial[16] = {64, 0,0,0, 0,0,0, 0,0,0x3f800000, 0,0x3f800000,0,
+                                 0x3f800000, 0x3f800000, 0x3f800000};
+        uint32_t pending[16]{};
+        uint32_t deferred = 0;
         uint32_t com_va = 0;
         uint32_t data_va = 0;
         uint32_t size = 0;
@@ -915,6 +923,9 @@ private:
     uint32_t dx_ds_set_coop(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dsb_addref(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dsb_release(Machine&, abi::x86::VmRegs&);
+    template<unsigned Offset, unsigned Count, bool Set>
+    uint32_t dx_spatial(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_dsb_get_freq(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dsb_get_caps(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dsb_get_pos(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dsb_get_format(Machine&, abi::x86::VmRegs&);
@@ -1238,7 +1249,7 @@ private:
     // DirectDraw, DirectSound & DirectInput COM vtable VAs
     uint32_t _vt_ddraw = 0, _vt_ddraw2 = 0, _vt_ddraw7 = 0, _vt_ddsurface = 0, _vt_ddpalette = 0, _vt_ddclipper = 0;
     uint32_t _vt_d3d7 = 0, _vt_d3ddev7 = 0, _vt_d3dvb7 = 0;
-    uint32_t _vt_dsound = 0, _vt_dsbuffer = 0;
+    uint32_t _vt_dsound = 0, _vt_dsbuffer = 0, _vt_listener = 0, _vt_source = 0;
     uint32_t _vt_dinput = 0, _vt_didevice = 0;
     uint32_t _dd_enum_va = 0;
     uint32_t _dd_enum_str_va = 0;
