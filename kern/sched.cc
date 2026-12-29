@@ -1667,6 +1667,20 @@ bool init_task_vm(Task& t, hal::VirtAddr bss_start, hal::VirtAddr bss_end, hal::
 #endif
 }
 
+// copy_from_user() of the calling process without g_kern_lock. Its pages stay until they are copied: who unmaps one
+// waits for this CPU, or takes the lock of the address space.
+static bool copy_from_own(void* dst, hal::VirtAddr src, size_t len) {
+    if constexpr (!kTlbBroadcast) return g_hal->copy_from_user(dst, src, len);
+    kern::SpinLock& mm_lock = process_of(current_task()).mm_lock;
+    for (size_t at = 0, n; at < len; at += n) {
+        n = kern::Pmm::kPageSize - (src + at) % kern::Pmm::kPageSize;
+        if (n > len - at) n = len - at;
+        kern::SpinLockGuard guard(mm_lock);
+        if (!g_hal->copy_from_user(static_cast<uint8_t*>(dst) + at, src + at, n)) return false;
+    }
+    return true;
+}
+
 struct DynamicElfStage {
     hal::PhysAddr pa = 0;
     size_t pages = 0;
@@ -1679,14 +1693,14 @@ struct DynamicElfStage {
         pa = g_pmm.alloc_contiguous(pages);
         if (pa == 0) { pages = 0; return false; }
         data = reinterpret_cast<uint8_t*>(kern::PageHeap::direct_base + static_cast<uintptr_t>(pa));
-        if (!g_hal->copy_from_user(data, user_va, len)) {
+        if (!copy_from_own(data, user_va, len)) {
             bool faulted = false;
             {
                 KernLockGuard guard;
                 Task* t = current_task();
                 faulted = (t != nullptr && fault_user_range(t, user_va, len, false));
             }
-            if (!faulted || !g_hal->copy_from_user(data, user_va, len)) {
+            if (!faulted || !copy_from_own(data, user_va, len)) {
                 release();
                 return false;
             }
@@ -3141,6 +3155,21 @@ void on_timer_tick() {
     }
 }
 
+// The copies of the fast path look up their page themselves. Where whoever unmaps it does not wait for this CPU
+// (kTlbBroadcast), only the lock of the address space keeps the page. Taken without g_kern_lock, so never held while taking that.
+class FastCopyLock {
+public:
+    explicit FastCopyLock(kern::SpinLock& mm_lock) : lock_(mm_lock) {}
+    ~FastCopyLock() { drop(); }
+    bool try_take() { return !kTlbBroadcast || (held_ = lock_.try_lock()); }
+    void take() { if (kTlbBroadcast) lock_.lock(), held_ = true; }
+    void drop() { if (held_) held_ = false, lock_.unlock(); }
+
+private:
+    kern::SpinLock& lock_;
+    bool held_ = false;
+};
+
 // Lock-free fast path for pure/uncontended syscalls (supports multi-SQE fast batches without g_kern_lock):
 // kNop, kGetId, kClockRead, kClockRealtime, kSetTls, uncontended kYield, uncontended kFutexWake,
 // and non-blocking kFutexWait (value already changed).
@@ -3175,6 +3204,8 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
         ~RingPinGuard() { release(); }
     } pin_guard{caller, true};
     __atomic_store_n(&caller->ring_pin_busy, 1u, __ATOMIC_SEQ_CST);
+    FastCopyLock copies(leader.mm_lock);
+    if (!copies.try_take()) return false;
     const uint32_t ring_gen = __atomic_load_n(&leader.page_changes, __ATOMIC_ACQUIRE);
     abi::IoRing* k_ring = __atomic_load_n(&caller->pinned_ring_ptr, __ATOMIC_ACQUIRE);
     if (k_ring != nullptr) {
@@ -3204,7 +3235,6 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
     uint32_t done = 0;
     bool retry_in_place = false;
     bool need_sched = false;
-    bool ring_committed = false;
 
     while (done < avail && (cq_t - hdr.cq_head) < abi::kRingCapacity) {
         abi::Sqe sqe{};
@@ -3276,10 +3306,12 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
             if (cur_val == sqe.op_flags) break; // must block -> fall back to g_kern_lock
             res = abi::kErrOk;
         } else if (op == abi::OpCode::kVm) {
-            // Drop ring_pin_busy before entering vCPU execution so sibling unmaps cannot stall on us.
+            // Running the guest may take g_kern_lock, and siblings that unmap wait for the pin.
             pin_guard.release();
             k_ring = nullptr;
+            copies.drop();
             const int vrc = try_fast_vm_sqe(cpu, caller, sqe, res, need_sched);
+            copies.take();
             if (vrc == 0) break;
             if (vrc == 2) {
                 if (sqe.opcode < kPerfOpMax) __atomic_fetch_add(&g_perf_opcodes[sqe.opcode], 1u, __ATOMIC_RELAXED);
@@ -3297,20 +3329,14 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
             const hal::VirtAddr cqe_va = ring_va + offsetof(abi::IoRing, cq) +
                                          static_cast<hal::VirtAddr>((cq_t & abi::kRingMask) * sizeof(abi::Cqe));
             if (!g_hal->copy_to_user(cqe_va, &cqe, sizeof(cqe))) {
-                if (op == abi::OpCode::kVm) {
-                    // kVm SQE already executed: commit the computed CQE under g_kern_lock instead of re-executing.
-                    kern_lock_acquire();
+                if (op != abi::OpCode::kVm) break;
+                // It has run already: the kernel's copy brings the page in.
+                copies.drop();
+                {
+                    KernLockGuard guard;
                     (void)copy_to_user(cqe_va, &cqe, sizeof(cqe));
-                    ++sq_h;
-                    ++cq_t;
-                    ++done;
-                    (void)copy_to_user(ring_va + offsetof(abi::IoRing, sq_head), &sq_h, sizeof(sq_h));
-                    (void)copy_to_user(ring_va + offsetof(abi::IoRing, cq_tail), &cq_t, sizeof(cq_t));
-                    if (sqe.opcode < kPerfOpMax) __atomic_fetch_add(&g_perf_opcodes[sqe.opcode], 1u, __ATOMIC_RELAXED);
-                    kern_lock_release();
-                    ring_committed = true;
                 }
-                break;
+                copies.take();
             }
         }
         ++sq_h;
@@ -3321,16 +3347,21 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
     }
 
     if (done == 0u && !retry_in_place) return false;
-    if (done > 0u && !ring_committed) {
+    if (done > 0u) {
         if (k_ring != nullptr) {
             k_ring->sq_head = sq_h;
             k_ring->cq_tail = cq_t;
         } else if (!g_hal->copy_to_user(ring_va + offsetof(abi::IoRing, sq_head), &sq_h, sizeof(sq_h)) ||
                    !g_hal->copy_to_user(ring_va + offsetof(abi::IoRing, cq_tail), &cq_t, sizeof(cq_t))) {
-            return false;
+            // The entries have run: the slow path must not run them again.
+            copies.drop();
+            KernLockGuard guard;
+            (void)copy_to_user(ring_va + offsetof(abi::IoRing, sq_head), &sq_h, sizeof(sq_h));
+            (void)copy_to_user(ring_va + offsetof(abi::IoRing, cq_tail), &cq_t, sizeof(cq_t));
         }
     }
     pin_guard.release();
+    copies.drop();
     ++pc.syscalls;
     ++caller->syscalls;
     __atomic_fetch_add(&g_perf_syscalls, 1u, __ATOMIC_RELAXED);

@@ -11,11 +11,7 @@ namespace kern_int {
 namespace {
 
 template <class Pick> void tlb_shootdown(Pick pick, [[maybe_unused]] bool global = false) {
-#if defined(__aarch64__)
-    (void)pick;
-    return; // ARM64 tlbi *is already broadcasts across all inner-shareable cores in hardware.
-#else
-    if (g_online_cpu_count <= 1u || !g_hal || !g_hal->ipi_send) return;
+    if (kTlbBroadcast || g_online_cpu_count <= 1u || !g_hal || !g_hal->ipi_send) return;
     const hal::CpuId me = current_cpu();
     bool sent = false;
     g_online_cpus.for_each([&](uint32_t c) {
@@ -50,7 +46,6 @@ template <class Pick> void tlb_shootdown(Pick pick, [[maybe_unused]] bool global
             }
         }
     });
-#endif
 }
 
 } // namespace

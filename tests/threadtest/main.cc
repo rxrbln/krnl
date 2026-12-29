@@ -10,6 +10,7 @@
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
+#include "libc/sys/mman.h"
 #include "libc/sys/stat.h"
 #include "libc/sys/wait.h"
 #include "libc/unistd.h"
@@ -592,6 +593,34 @@ void test_processes() {
     check(r == 0, "exec in a thread", r);
 }
 
+// One thread in system calls all the time while another one sends it signals and changes the memory map
+void test_calls() {
+    static volatile sig_atomic_t signals = 0;
+    static bool stop = false;
+    signal(SIGUSR1, [](int) { signals = signals + 1; });
+    pthread_t t;
+    if (!check(pthread_create(&t, nullptr, [](void*) {
+            uintptr_t bad = 0;
+            while (!__atomic_load_n(&stop, __ATOMIC_RELAXED))
+                bad += usr::ring_call(*usr::heap_ring(), usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 0, 1)) != getpid();
+            return result(bad);
+        }, nullptr) == 0, "create")) return;
+    int maps = 0;
+    for (const long t0 = ms_now(); ms_now() - t0 < 1000; ++maps) {
+        pthread_kill(t, SIGUSR1);
+        void* const p = mmap(nullptr, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (!check(p != MAP_FAILED, "mmap", maps)) break;
+        *static_cast<volatile char*>(p) = 1;
+        munmap(p, 16384);
+    }
+    __atomic_store_n(&stop, true, __ATOMIC_RELAXED);
+    void* bad = nullptr;
+    pthread_join(t, &bad);
+    signal(SIGUSR1, SIG_DFL);
+    check(number(bad) == 0, "calls between signals", static_cast<long>(number(bad)));
+    check(signals != 0, "signals", maps);
+}
+
 } // namespace
 
 extern "C" int main() {
@@ -600,7 +629,7 @@ extern "C" int main() {
         void (*run)();
     } const tests[] = {{"local", test_local_data}, {"locks", test_locks}, {"waits", test_waits}, {"files", test_files}, {"heap", test_heap},
                        {"usr heap", test_usr_heap}, {"sessions", test_sessions},
-                       {"detached", test_detached}, {"exit", test_exit}, {"processes", test_processes}};
+                       {"detached", test_detached}, {"exit", test_exit}, {"calls", test_calls}, {"processes", test_processes}};
     for (const auto& t : tests) {
         const long t0 = ms_now();
         t.run();
