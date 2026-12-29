@@ -22,6 +22,9 @@ using namespace hw;
 bool Dos::start(Machine& machine, const char* path, int argc, char** argv) {
     if (!_drives[2].mounted && !add_drive('C', ".")) return false;
     install(machine);
+    // Leave DOS user interrupt vectors free. DOS/4GW needs a null vector
+    // to install its protected-mode mouse callback bridge. INT 67h is EMS.
+    for (uint32_t v = 0x60; v < 0x67; ++v) _vm.put(v * 4u, uint32_t{0});
     _ems.install(_ems_mib);
     const bool want_dpmi = _dpmi_mode > 0 || (_dpmi_mode == 0 && Dpmi::wanted(_vm.caps()));
     if (want_dpmi) _dpmi.install(machine);
