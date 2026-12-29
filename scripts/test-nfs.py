@@ -7,6 +7,7 @@ Needs make INTERACTIVE=1, the ext2_* programs of test-users.py and those in PROG
 the kernel of the host with its modules. usage: test-nfs.py
 """
 import importlib
+import lzma
 import platform
 import re
 import shutil
@@ -26,7 +27,10 @@ def start_server(work, port):
     root.mkdir()
     subprocess.run(["cc", "-O1", "-static", "-o", root / "init", "scripts/linux-nfsd.c"], check=True)
     for i, module in enumerate(links.modules_in_order(["virtio_pci", "virtio_net", "nfsd"])):
-        shutil.copy(module, root / f"{i}.ko")
+        if module.suffix == ".xz":
+            (root / f"{i}.ko").write_bytes(lzma.decompress(module.read_bytes()))
+        else:
+            shutil.copy(module, root / f"{i}.ko")
     for name in ("rpc.nfsd", "rpc.mountd", "exportfs"):
         program = users.tool(name)
         libs = re.findall(r"(/\S+) \(0x", subprocess.run(["ldd", program], check=True, capture_output=True, text=True).stdout)

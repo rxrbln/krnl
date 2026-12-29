@@ -1,4 +1,4 @@
-// NFSv4.0 network filesystem client server over TCP
+// NFSv4.1 network filesystem client server over TCP
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -48,6 +48,9 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint3
     return w.map(ring, shm_id, off, len);
 }
 
+// Keep unread record bytes below the transmit region. A pipelined
+// connection can send another request before it consumes the next reply.
+constexpr uint32_t kTcpPrefix = 2048u;
 uint32_t g_tcp_shm_bytes = 0;
 uint32_t g_tcp_shm_id = 0;
 uint8_t* g_tcp_shm_buf = nullptr;
@@ -288,6 +291,16 @@ struct NfsClient {
     uint32_t create_seq = 0;
     uint8_t  session_id[16]{};
     uint32_t slot_seq = 1;
+    // Slot zero is reserved for demand I/O and recovery. Never retry a
+    // speculative READ with an uncertain sequence number.
+    struct Ahead {
+        uint8_t* data = nullptr;
+        uint64_t offset = 0;
+        uint32_t seq = 1, id = 0, fid = 0, len = 0;
+        bool pending = false, eof = false;
+    } ahead[2];
+    uint32_t slots = 1, prefetched = 0, merged = 0;
+    bool read_eof = false;
     bool     seq_pending = false;
     size_t   seq_off = 0;       // SEQUENCE op offset in the compound being encoded
     size_t   tx_off = 0;        // compounds are encoded at tx_buf + tx_off (behind a request kept for resend)
@@ -314,6 +327,7 @@ struct NfsClient {
     bool     ra_eof = false;
 
     void ra_invalidate(uint32_t fid = 0) {
+        for (auto& a : ahead) if (!fid || a.fid == fid) a.fid = 0;
         if (fid == 0 || ra_fid == fid) ra_fid = 0, ra_len = 0, ra_eof = false;
     }
 
@@ -372,6 +386,11 @@ struct NfsClient {
 
     void close_tcp(abi::IoRing& ring, bool keep_mounted = false) {
         ra_invalidate();
+        buffered = 0;
+        for (auto& a : ahead) {
+            if (a.pending) slots = 1;
+            a.pending = false;
+        }
         if (data_fd >= 0) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(data_fd), 0, 0, 0, 210));
             data_fd = -1;
@@ -390,20 +409,20 @@ struct NfsClient {
     bool tcp_write_all(abi::IoRing& ring, const uint8_t* data, size_t len) {
         if (data_fd < 0 || !ensure_tcp_shm(ring)) return false;
         size_t off = 0;
-        const size_t max_chunk = (g_tcp_shm_bytes > 2048u) ? (g_tcp_shm_bytes - 2048u) : 1460u;
+        const size_t max_chunk = (g_tcp_shm_bytes > kTcpPrefix) ? (g_tcp_shm_bytes - kTcpPrefix) : 1460u;
         while (off < len) {
             size_t chunk = len - off;
             if (chunk > max_chunk) chunk = max_chunk;
-            nfs_fast_copy(g_tcp_shm_buf + 2048u, data + off, chunk);
+            nfs_fast_copy(g_tcp_shm_buf + kTcpPrefix, data + off, chunk);
             abi::Sqe sqe = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(data_fd),
                                          0, static_cast<uint32_t>(chunk), 0, 213);
             sqe.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply; // the next chunk uses the same buffer
-            sqe.offset = 2048u;
+            sqe.offset = kTcpPrefix;
             sqe.aux[0] = g_tcp_shm_id;
             int32_t w = abi::kErrAgain;
             for (int tries = 0; tries < 500 && w == abi::kErrAgain; ++tries) {
                 w = usr::ring_call(ring, sqe);
-                if (w == abi::kErrAgain) {
+                if (w == abi::kErrAgain && tries != 0) {
                     if (tries < 64) {
                         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 214));
                     } else {
@@ -419,34 +438,56 @@ struct NfsClient {
         return true;
     }
 
-    bool tcp_read_exact(abi::IoRing& ring, uint8_t* dst, size_t len) {
+    size_t buffered = 0, cursor = 0;
+
+    bool tcp_read_exact(abi::IoRing& ring, uint8_t* dst, size_t len, unsigned probes = 0) {
         if (data_fd < 0 || !ensure_tcp_shm(ring)) return false;
         size_t off = 0;
         int empty_tries = 0;
         while (off < len) {
-            size_t chunk = len - off;
+            const size_t remaining = len - off;
+            if (buffered) {
+                const size_t take = remaining < buffered ? remaining : buffered;
+                nfs_fast_copy(dst + off, g_tcp_shm_buf + cursor, take);
+                cursor += take;
+                buffered -= take;
+                off += take;
+                continue;
+            }
+            // Fetch the record marker and short replies in one net-srv IPC.
+            // Larger reads request only the current fragment, so any surplus
+            // is always confined to the reserved prefix.
+            size_t chunk = remaining < kTcpPrefix ? kTcpPrefix : remaining;
             if (chunk > g_tcp_shm_bytes) chunk = g_tcp_shm_bytes;
             abi::Sqe sqe = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(data_fd),
                                          0, static_cast<uint32_t>(chunk), 0, 215);
             sqe.flags = abi::kSqeFlagShm;
+            if (probes) sqe.flags |= abi::kSqeFlagNonBlock;
             sqe.offset = 0;
             sqe.aux[0] = g_tcp_shm_id;
             const int32_t r = usr::ring_call(ring, sqe);
+            if (r == abi::kErrWouldBlock && probes) {
+                --probes;
+                empty_tries = 0;
+                continue;
+            }
             if (r == abi::kErrAgain) {
-                if (++empty_tries > 600) { last_status = static_cast<uint32_t>(-r); return false; }
-                if (empty_tries > 64) {
-                    ++rx_sleeps;
-                    usr::sleep_ms(ring, 2u);
-                } else {
-                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 216));
-                }
+                // Reissue the sleeping IPC to collect its reply before polling.
+                // A normal net-srv read already waits for TCP data.
+                if (++empty_tries <= 4) continue;
+                if (empty_tries > 8) { last_status = static_cast<uint32_t>(-r); return false; }
+                abi::PollFd fd{data_fd, abi::kPollIn, 0};
+                ++rx_sleeps;
+                if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kPoll, 0, reinterpret_cast<uintptr_t>(&fd),
+                                                       1, 1000, 216)) < 0) return false;
                 continue;
             }
             if (r <= 0) { last_status = static_cast<uint32_t>(r < 0 ? -r : 0); return false; }
             empty_tries = 0;
-            const size_t got = (static_cast<size_t>(r) < chunk) ? static_cast<size_t>(r) : chunk;
-            nfs_fast_copy(dst + off, g_tcp_shm_buf, got);
-            off += got;
+            if (static_cast<size_t>(r) > chunk) return false;
+            probes = 0;
+            buffered = static_cast<size_t>(r);
+            cursor = 0;
         }
         return true;
     }
@@ -530,12 +571,12 @@ struct NfsClient {
 
         char cmd[96];
         const size_t p = usr::fmt_buf(cmd, "connect %s!%s!%u", ip, port, static_cast<unsigned>(lport));
-        for (size_t i = 0; i < p; ++i) g_tcp_shm_buf[2048u + i] = static_cast<uint8_t>(cmd[i]);
+        for (size_t i = 0; i < p; ++i) g_tcp_shm_buf[kTcpPrefix + i] = static_cast<uint8_t>(cmd[i]);
 
         abi::Sqe wsqe = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(ctl_fd),
                                       0, static_cast<uint32_t>(p), 0, 217);
         wsqe.flags = abi::kSqeFlagShm;
-        wsqe.offset = 2048u;
+        wsqe.offset = kTcpPrefix;
         wsqe.aux[0] = g_tcp_shm_id;
         int32_t cw = abi::kErrAgain;
         for (int tries = 0; tries < 500 && cw == abi::kErrAgain; ++tries) {
@@ -589,14 +630,14 @@ struct NfsClient {
         return enc;
     }
 
-    void put_sequence(XdrEnc& enc) {
+    void put_sequence(XdrEnc& enc, uint32_t slot = 0) {
         seq_pending = true;
         seq_off = enc.pos;
         enc.put_u32(kOpSequence);
         enc.put_fixed(session_id, 16);
-        enc.put_u32(slot_seq);      // sa_sequenceid
-        enc.put_u32(0u);            // sa_slotid
-        enc.put_u32(0u);            // sa_highest_slotid
+        enc.put_u32(slot ? ahead[slot - 1].seq : slot_seq);      // sa_sequenceid
+        enc.put_u32(slot);          // sa_slotid
+        enc.put_u32(slots - 1);     // sa_highest_slotid
         enc.put_u32(0u);            // sa_cachethis = false
     }
 
@@ -608,14 +649,87 @@ struct NfsClient {
         (void)dec.get_u32();        // sr_sequenceid
         (void)dec.get_u32();        // sr_slotid
         (void)dec.get_u32();        // sr_highest_slotid
-        (void)dec.get_u32();        // sr_target_highest_slotid
+        const uint32_t target = dec.get_u32();
+        if (target < slots - 1) slots = target + 1;
         (void)dec.get_u32();        // sr_status_flags
         return dec.ok;
     }
 
+    bool receive_record(abi::IoRing& ring, size_t& total, unsigned probes = 0) {
+        total = 0;
+        bool last = false;
+        for (int frags = 0; !last && frags < 64; ++frags) {
+            uint8_t hdr[4]{};
+            if (!tcp_read_exact(ring, hdr, 4u, frags == 0 ? probes : 0)) {
+                last_err = "rx_hdr";
+                return false;
+            }
+            const uint32_t f = (static_cast<uint32_t>(hdr[0]) << 24) |
+                               (static_cast<uint32_t>(hdr[1]) << 16) |
+                               (static_cast<uint32_t>(hdr[2]) << 8) |
+                               static_cast<uint32_t>(hdr[3]);
+            last = (f & 0x80000000u) != 0;
+            const size_t flen = static_cast<size_t>(f & 0x7FFFFFFFu);
+            if (flen > rpc_buf_cap - total) {
+                last_err = "rx_big"; last_status = static_cast<uint32_t>(flen);
+                return false;
+            }
+            if (flen > 0 && !tcp_read_exact(ring, rx_buf + total, flen)) {
+                last_err = "rx_body";
+                return false;
+            }
+            total += flen;
+        }
+        if (!last || total < 4) { last_err = "rx_frag"; return false; }
+        return true;
+    }
+
+    // A reply may overtake an earlier READ or arrive during a foreground call.
+    // Even discarded reads must advance their slot after a successful SEQUENCE.
+    bool accept_ahead(uint32_t id, size_t total) {
+        for (uint32_t i = 0; i < 2; ++i) {
+            Ahead& a = ahead[i];
+            if (!a.pending || a.id != id) continue;
+            ++rpc_count;
+            a.pending = false;
+            const uint32_t fid = a.fid;
+            a.fid = 0;
+            XdrDec d(rx_buf, total);
+            d.skip(4);
+            if (d.get_u32() != 1 || d.get_u32() != 0) { slots = 1; return true; }
+            d.skip(4);
+            d.get_opaque(nullptr, 0);
+            if (d.get_u32() != 0) { slots = 1; return true; }
+            const uint32_t status = d.get_u32();
+            d.get_opaque(nullptr, 0);
+            const uint32_t ops = d.get_u32();
+            if (!ops || d.get_u32() != kOpSequence || d.get_u32() != kNfs4Ok) {
+                slots = 1;
+                return true;
+            }
+            for (uint8_t b : session_id) {
+                if (d.pos >= d.len || d.buf[d.pos++] != b) { slots = 1; return true; }
+            }
+            if (d.get_u32() != a.seq || d.get_u32() != i + 1 || !d.ok) { slots = 1; return true; }
+            ++a.seq;
+            d.skip(4);
+            const uint32_t target = d.get_u32();
+            if (target < slots - 1) slots = target + 1;
+            d.skip(4);
+            if (!fid || status || ops != 3 || d.get_u32() != kOpPutFh || d.get_u32() ||
+                d.get_u32() != kOpRead || d.get_u32()) return true;
+            a.eof = d.get_u32() != 0;
+            a.len = d.get_opaque(a.data, max_nfs_read);
+            if (d.ok && a.len <= max_nfs_read && (a.len || a.eof)) a.fid = fid;
+            return true;
+        }
+        return false;
+    }
+
     // Transmit tx_buf with Record Marking, receive full reply, validate RPC header & COMPOUND status.
     // Automatically reconnects TCP and retries once if an idle mounted connection was dropped by nfsd.
-    bool call_compound(abi::IoRing& ring, const XdrEnc& enc, XdrDec& out_dec, uint32_t* out_status, uint32_t* out_res_ops) {
+    bool call_compound(abi::IoRing& ring, const XdrEnc& enc, XdrDec& out_dec, uint32_t* out_status,
+                       uint32_t* out_res_ops, unsigned probes = 0) {
         if (!enc.ok) { seq_pending = false; return false; }
         uint8_t* const msg = enc.buf - 4;
         const uint32_t rm = 0x80000000u | static_cast<uint32_t>(enc.pos);
@@ -643,45 +757,16 @@ struct NfsClient {
                 return false;
             }
 
-            bool last = false;
-            bool rx_ok = true;
+            bool matched = false;
             // Replies to earlier transmissions of a resent call can arrive first: skip records of other xids.
-            for (uint32_t stale = 0; rx_ok && stale < 64; ++stale) {
-                total = 0;
-                last = false;
-                for (int frags = 0; !last && frags < 64; ++frags) {
-                    uint8_t hdr[4]{};
-                    if (!tcp_read_exact(ring, hdr, 4u)) {
-                        last_err = "rx_hdr";
-                        rx_ok = false;
-                        break;
-                    }
-                    const uint32_t f = (static_cast<uint32_t>(hdr[0]) << 24) |
-                                       (static_cast<uint32_t>(hdr[1]) << 16) |
-                                       (static_cast<uint32_t>(hdr[2]) << 8) |
-                                       static_cast<uint32_t>(hdr[3]);
-                    last = (f & 0x80000000u) != 0;
-                    const size_t flen = static_cast<size_t>(f & 0x7FFFFFFFu);
-                    if (flen > rpc_buf_cap - total) {
-                        last_err = "rx_big"; last_status = static_cast<uint32_t>(flen);
-                        rx_ok = false;
-                        break;
-                    }
-                    if (flen > 0 && !tcp_read_exact(ring, rx_buf + total, flen)) {
-                        last_err = "rx_body";
-                        rx_ok = false;
-                        break;
-                    }
-                    total += flen;
-                }
-                if (!rx_ok || !last || total < 4u) break;
-                const uint32_t rx_xid = static_cast<uint32_t>(rx_buf[0]) << 24 | static_cast<uint32_t>(rx_buf[1]) << 16 |
-                                        static_cast<uint32_t>(rx_buf[2]) << 8 | rx_buf[3];
-                if (rx_xid == xid) break;
+            for (uint32_t stale = 0; stale < 64; ++stale) {
+                if (!receive_record(ring, total, stale == 0 ? probes : 0)) break;
+                const uint32_t rx_xid = XdrDec(rx_buf, total).get_u32();
+                if (accept_ahead(rx_xid, total)) continue;
+                if (rx_xid == xid) { matched = true; break; }
                 ++stale_replies;
             }
-            if (!rx_ok || !last) {
-                if (rx_ok && !last) last_err = "rx_frag";
+            if (!matched) {
                 if (was_mounted) close_tcp(ring, /*keep_mounted=*/true);
                 if (attempt + 1 < max_attempts) continue;
                 return false;
@@ -905,6 +990,10 @@ struct NfsClient {
                 if (max_req > kRpcIoSlack && max_nfs_write > max_req - kRpcIoSlack) max_nfs_write = max_req - kRpcIoSlack;
                 if (max_resp > kRpcIoSlack && max_nfs_read > max_resp - kRpcIoSlack) max_nfs_read = max_resp - kRpcIoSlack;
             }
+            dec.skip(8); // cached response size and max operations
+            const uint32_t requests = dec.get_u32();
+            slots = dec.ok && requests > 1 ? (requests > 3 ? 3 : requests) : 1;
+            for (auto& a : ahead) a.seq = 1;
             slot_seq = 1u;
         }
 
@@ -1011,7 +1100,8 @@ struct NfsClient {
 
     // Lookup path relative to root_fh and optionally fetch FH + TYPE + SIZE
     bool lookup_path(abi::IoRing& ring, const char* path, size_t plen,
-                     NfsFh* out_fh, uint32_t* out_type, uint64_t* out_size, StatAttrs* attrs = nullptr) {
+                     NfsFh* out_fh, uint32_t* out_type, uint64_t* out_size, StatAttrs* attrs = nullptr,
+                     NfsFh* parent = nullptr) {
         if (!mounted) return false;
         uint32_t comps = 0;
         size_t pos = 0;
@@ -1023,18 +1113,24 @@ struct NfsClient {
             if (pos - s == 1u && path[s] == '.') continue;
             ++comps;
         }
-        const uint32_t nops = 2u + comps + (out_fh ? 1u : 0u) + ((out_type || out_size || attrs) ? 1u : 0u);
+        // Cache the parent only for this open. Preserve the operation
+        // budget of deep lookups, and never reuse handles across callers.
+        if (parent && comps == 1) *parent = root_fh;
+        const bool save_parent = parent && comps > 1 && comps <= 11;
+        const uint32_t nops = 2u + comps + save_parent + (out_fh ? 1u : 0u) + ((out_type || out_size || attrs) ? 1u : 0u);
         XdrEnc enc = begin_compound(nops);
         put_sequence(enc);
         enc.put_u32(kOpPutFh);
         enc.put_opaque(root_fh.data, root_fh.len);
         pos = 0;
+        uint32_t remaining = comps;
         while (pos < plen) {
             while (pos < plen && path[pos] == '/') ++pos;
             if (pos >= plen) break;
             const size_t s = pos;
             while (pos < plen && path[pos] != '/') ++pos;
             if (pos - s == 1u && path[s] == '.') continue;
+            if (save_parent && --remaining == 0) enc.put_u32(kOpGetFh);
             enc.put_u32(kOpLookup);
             enc.put_str(path + s, pos - s);
         }
@@ -1052,6 +1148,12 @@ struct NfsClient {
         if (!parse_sequence(dec) || cst != kNfs4Ok) return false;
         if (dec.get_u32() != kOpPutFh || dec.get_u32() != kNfs4Ok) return false;
         for (uint32_t i = 0; i < comps; ++i) {
+            if (save_parent && i + 1 == comps) {
+                if (dec.get_u32() != kOpGetFh || dec.get_u32() != kNfs4Ok) return false;
+                const uint32_t len = dec.get_opaque(parent->data, sizeof(parent->data));
+                if (!dec.ok || !len || len > kMaxFhLen) return false;
+                parent->len = len;
+            }
             if (dec.get_u32() != kOpLookup || dec.get_u32() != kNfs4Ok) return false;
         }
         if (out_fh) {
@@ -1152,6 +1254,7 @@ struct NfsClient {
         if (!dec.ok || out_fh->len == 0 || out_fh->len > kMaxFhLen) return false;
         if ((open_flags & abi::kOpenTrunc) != 0u) {
             if (!setattr_size(ring, *out_fh, *out_sid, 0u)) return false;
+            ra_invalidate();
         }
         return true;
     }
@@ -1204,8 +1307,57 @@ struct NfsClient {
     // Stateids of the client a session recovery replaced: I/O retries with the anonymous stateid (RFC 5661 8.2.3).
     static bool stateid_lost(uint32_t st) { return st == 10011 || st == 10023 || st == 10025 || st == 10047; }
 
-    int32_t read_file(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid,
+    void prefetch(abi::IoRing& ring, uint32_t fid, const NfsFh& fh, const NfsStateId& sid, uint64_t offset) {
+        for (uint32_t n = 1; n < slots; ++n, offset += max_nfs_read) {
+            Ahead* free = nullptr;
+            bool found = false;
+            for (uint32_t i = 0; i + 1 < slots; ++i) {
+                Ahead& a = ahead[i];
+                if (a.fid == fid && a.offset == offset) found = true;
+                if (!a.pending && !a.fid) free = &a;
+            }
+            if (found) continue;
+            if (!free || offset + max_nfs_read < offset) break;
+            Ahead& a = *free;
+            if (!a.data) a.data = static_cast<uint8_t*>(usr::malloc(65536));
+            if (!a.data) break;
+            XdrEnc enc = begin_compound(3);
+            put_sequence(enc, 1 + (&a - ahead));
+            seq_pending = false;
+            put_read(enc, fh, sid, offset, max_nfs_read);
+            if (!enc.ok) break;
+            XdrEnc header(tx_buf, 4);
+            header.put_u32(0x80000000u | static_cast<uint32_t>(enc.pos));
+            a.pending = true;
+            a.fid = fid;
+            a.id = xid;
+            a.offset = offset;
+            if (!tcp_write_all(ring, tx_buf, enc.pos + 4)) {
+                close_tcp(ring, true);
+                break;
+            }
+        }
+    }
+
+    int32_t read_file(abi::IoRing& ring, uint32_t fid, const NfsFh& fh, const NfsStateId& sid,
                       uint64_t offset, uint32_t count, char* dst) {
+        for (auto& a : ahead) {
+            if (a.fid != fid || a.offset != offset || count < max_nfs_read) continue;
+            while (a.pending) {
+                size_t total;
+                if (!receive_record(ring, total) || !accept_ahead(XdrDec(rx_buf, total).get_u32(), total)) {
+                    close_tcp(ring, true);
+                    break;
+                }
+            }
+            if (!a.fid) break;
+            nfs_fast_copy(reinterpret_cast<uint8_t*>(dst), a.data, a.len);
+            read_eof = a.eof;
+            a.fid = 0;
+            ++prefetched;
+            return static_cast<int32_t>(a.len);
+        }
+        for (auto& a : ahead) a.fid = 0;
         const int32_t r = read_file_sid(ring, fh, sid, offset, count, dst);
         return r == abi::kErrInval && stateid_lost(last_status) ? read_file_sid(ring, fh, NfsStateId{}, offset, count, dst) : r;
     }
@@ -1216,12 +1368,7 @@ struct NfsClient {
         return r == abi::kErrInval && stateid_lost(last_status) ? write_file_sid(ring, fh, NfsStateId{}, offset, src, count) : r;
     }
 
-    int32_t read_file_sid(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid,
-                          uint64_t offset, uint32_t count, char* dst) {
-        if (!mounted) return abi::kErrInval;
-        if (count > max_nfs_read) count = static_cast<uint32_t>(max_nfs_read);
-        XdrEnc enc = begin_compound(3u);
-        put_sequence(enc);
+    void put_read(XdrEnc& enc, const NfsFh& fh, const NfsStateId& sid, uint64_t offset, uint32_t count) {
         enc.put_u32(kOpPutFh);
         enc.put_opaque(fh.data, fh.len);
         enc.put_u32(kOpRead);
@@ -1229,14 +1376,22 @@ struct NfsClient {
         enc.put_fixed(sid.other, 12);
         enc.put_u64(offset);
         enc.put_u32(count);
+    }
 
+    int32_t read_file_sid(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid,
+                          uint64_t offset, uint32_t count, char* dst) {
+        if (!mounted) return abi::kErrInval;
+        if (count > max_nfs_read) count = static_cast<uint32_t>(max_nfs_read);
+        XdrEnc enc = begin_compound(3u);
+        put_sequence(enc);
+        put_read(enc, fh, sid, offset, count);
         XdrDec dec(nullptr, 0);
         uint32_t cst = 1, nres = 0;
         if (!call_compound(ring, enc, dec, &cst, &nres)) return abi::kErrInval;
         if (!parse_sequence(dec) || cst != kNfs4Ok) return abi::kErrInval;
         if (dec.get_u32() != kOpPutFh || dec.get_u32() != kNfs4Ok) return abi::kErrInval;
         if (dec.get_u32() != kOpRead || dec.get_u32() != kNfs4Ok) return abi::kErrInval;
-        (void)dec.get_u32(); // eof
+        read_eof = dec.get_u32() != 0;
         const uint32_t n = dec.get_opaque(dst, count);
         const uint32_t clamped = (n < count) ? n : count;
         return dec.ok ? static_cast<int32_t>(clamped) : abi::kErrInval;
@@ -1260,7 +1415,12 @@ struct NfsClient {
 
         XdrDec dec(nullptr, 0);
         uint32_t cst = 1, nres = 0;
-        if (!call_compound(ring, enc, dec, &cst, &nres)) return abi::kErrInval;
+        // For a small synchronous write the reply often arrives as net-srv
+        // finishes transmitting. Give it a few chances to pick up the frame
+        // before waiting for an interrupt. Only the first record marker uses
+        // this budget. The write still completes on the server's reply.
+        const unsigned probes = count <= 8192u ? 4u : 0u;
+        if (!call_compound(ring, enc, dec, &cst, &nres, probes)) return abi::kErrInval;
         if (!parse_sequence(dec) || cst != kNfs4Ok) return abi::kErrInval;
         if (dec.get_u32() != kOpPutFh || dec.get_u32() != kNfs4Ok) return abi::kErrInval;
         if (dec.get_u32() != kOpWrite || dec.get_u32() != kNfs4Ok) return abi::kErrInval;
@@ -1398,6 +1558,7 @@ struct OpenFid {
     bool       used = false;
     bool       is_dir = false;
     bool       dirty = false;
+    uint64_t   next_read = 0;
     NfsFh      fh{};
     NfsStateId sid{};
 };
@@ -1480,20 +1641,26 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep_mnt = usr::ring_call(ring, mnt_sq);
 
     mount_at_boot(ring);
-    abi::IpcMsg msg{};
+    abi::IpcMsg msg{}, next{};
+    bool queued = false, has_reply = false;
+    abi::Sqe reply{};
     for (;;) {
-        const int32_t r = usr::ring_call(ring, usr::make_sqe(
-            abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
-            reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 262));
-        if (r <= 0) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 264));
-            continue;
+        if (queued) {
+            // Write gathering has already taken the next message off the queue.
+            usr::ring_call(ring, reply);
+            msg = next;
+            queued = false;
+        } else {
+            const int32_t r = usr::ipc_reply_and_recv(ring, abi::kIpcRecvAny, &msg, has_reply ? &reply : nullptr);
+            has_reply = false;
+            if (r <= 0) continue;
         }
 
         const int32_t ep = static_cast<int32_t>(msg.reserved & 0xFFFFu);
         const uint32_t op = msg.op;
         int32_t reply_status = abi::kErrOk;
-        auto reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, 0, 263);
+        reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, 0, 263);
+        if (g_nfs.cur_uid != msg.client_uid || g_nfs.cur_gid != msg.client_gid) g_nfs.ra_invalidate();
         g_nfs.cur_uid = msg.client_uid;
         g_nfs.cur_gid = msg.client_gid;
 
@@ -1530,12 +1697,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         out, p,
                         " rpcs=%u rahit=%u rafill=%u txsleep=%u rxsleep=%u wr=%u wrmax=%u wrinval=%u maxwr=%u"
                         " tcpshm=%u srvreq=%u srvresp=%u wrlast=%u wrsent=%u owner=%s recov=%u recov_st=%u"
-                        " stale=%u delays=%u err=%s st=%u\n",
+                        " prefetch=%u merged=%u stale=%u delays=%u err=%s st=%u\n",
                         g_nfs.rpc_count, g_nfs.ra_hits, g_nfs.ra_fills, g_nfs.tx_sleeps, g_nfs.rx_sleeps,
                         g_nfs.wr_calls, g_nfs.wr_max, g_nfs.wr_inval, static_cast<unsigned>(g_nfs.max_nfs_write),
                         g_tcp_shm_bytes, g_nfs.srv_max_req, g_nfs.srv_max_resp, static_cast<unsigned>(g_nfs.wr_last),
                         g_nfs.wr_sent, g_nfs.owner, g_nfs.recoveries, g_nfs.recov_status,
-                        g_nfs.stale_replies, g_nfs.delays, g_nfs.last_err, g_nfs.last_status);
+                        g_nfs.prefetched, g_nfs.merged, g_nfs.stale_replies, g_nfs.delays, g_nfs.last_err, g_nfs.last_status);
                     size_t start = 0;
                     const size_t n = usr::read_window(p, msg.file_offset, msg.len, &start);
                     for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = out[start + i];
@@ -1605,7 +1772,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 g_nfs.last_status = 0;
                 uint32_t ftype = kNf4Reg;
                 NfsFh fh{};
-                const bool exists = g_nfs.lookup_path(ring, pdata, plen, &fh, &ftype, nullptr);
+                NfsFh dir_fh{};
+                const bool exists = g_nfs.lookup_path(ring, pdata, plen, &fh, &ftype, nullptr, nullptr, &dir_fh);
                 if (exists && abi::must_create(msg.file_offset)) {
                     f.used = false;
                     reply_status = abi::kErrExists;
@@ -1616,9 +1784,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else {
                     const char* par = nullptr; const char* leaf = nullptr;
                     size_t parl = 0, leafl = 0;
-                    NfsFh dir_fh{};
                     if (!split_parent(pdata, plen, &par, &parl, &leaf, &leafl) ||
-                        !g_nfs.lookup_path(ring, par, parl, &dir_fh, nullptr, nullptr) ||
+                        (!dir_fh.len && !g_nfs.lookup_path(ring, par, parl, &dir_fh, nullptr, nullptr)) ||
                         !g_nfs.open_file(ring, dir_fh, leaf, leafl, msg.file_offset, fid, &f.fh, &f.sid)) {
                         f.used = false;
                         reply_status = g_nfs.path_error();
@@ -1637,7 +1804,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (!dst) {
                     reply_status = abi::kErrInval;
                 } else {
-                    const OpenFid& f = g_fids[fid - 1];
+                    OpenFid& f = g_fids[fid - 1];
                     if (f.is_dir) {
                         reply_status = g_fids.read_dir(fid, msg.file_offset, dst + msg.shm_offset, msg.len, [&](usr::DirText& out) {
                             return g_nfs.readdir_list(ring, f.fh, out) ? abi::kErrOk : abi::kErrIo;
@@ -1646,6 +1813,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         int32_t n = 0;
                         char* out = dst + msg.shm_offset;
                         const uint32_t want = msg.len;
+                        const bool sequential = msg.file_offset && msg.file_offset == f.next_read;
                         // Serve from 64 KiB read-ahead buffer if present; fill ahead on small reads
                         if (want > 0u && want < g_nfs.max_nfs_read && g_nfs.ensure_ra_buf(ring)) {
                             uint32_t done = 0;
@@ -1665,7 +1833,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 const uint32_t fetch = (g_nfs.ra_cap < g_nfs.max_nfs_read)
                                                            ? g_nfs.ra_cap
                                                            : static_cast<uint32_t>(g_nfs.max_nfs_read);
-                                const int32_t got = g_nfs.read_file(ring, f.fh, f.sid, pos, fetch,
+                                const int32_t got = g_nfs.read_file(ring, fid, f.fh, f.sid, pos, fetch,
                                                                     reinterpret_cast<char*>(g_nfs.ra_buf));
                                 if (got < 0) {
                                     n = (done > 0u) ? static_cast<int32_t>(done) : got;
@@ -1675,14 +1843,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 g_nfs.ra_fid = fid;
                                 g_nfs.ra_off = pos;
                                 g_nfs.ra_len = static_cast<uint32_t>(got);
-                                g_nfs.ra_eof = (static_cast<uint32_t>(got) < fetch);
+                                g_nfs.ra_eof = g_nfs.read_eof;
+                                if (sequential && !g_nfs.ra_eof && got == static_cast<int32_t>(fetch))
+                                    g_nfs.prefetch(ring, fid, f.fh, f.sid, pos + fetch);
                                 if (got == 0) break;
                             }
                             n = static_cast<int32_t>(done);
                         } else {
-                            n = g_nfs.read_file(ring, f.fh, f.sid, msg.file_offset, want, out);
+                            n = g_nfs.read_file(ring, fid, f.fh, f.sid, msg.file_offset, want, out);
+                            if (sequential && n > 0 && !g_nfs.read_eof && static_cast<size_t>(n) == g_nfs.max_nfs_read)
+                                g_nfs.prefetch(ring, fid, f.fh, f.sid, msg.file_offset + n);
                         }
                     read_done:
+                        f.next_read = n > 0 ? msg.file_offset + n : 0;
                         if (n >= 0 && dst && static_cast<uint32_t>(n) < msg.len) {
                             dst[msg.shm_offset + static_cast<uint32_t>(n)] = '\0';
                         }
@@ -1711,16 +1884,50 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_status = abi::kErrIo;
                     goto send_reply;
                 }
-                g_nfs.ra_invalidate(fid);
+                // Only gather already queued, independent writes into the same
+                // shared window. No successful completion before the server reply.
+                struct Piece { uint32_t id, len; };
+                Piece pieces[16]{{msg.req_id, msg.len}};
+                unsigned count = 1;
+                while (count < 16 && msg.shm_id && msg.len && wlen < g_nfs.max_nfs_write &&
+                       msg.reserved == static_cast<uint32_t>(ep_mnt) &&
+                       map_client_shm(ring, msg.shm_id, msg.shm_offset, wlen + 1)) {
+                    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
+                            reinterpret_cast<uintptr_t>(&next), sizeof(next), abi::kIpcRecvNoWait, 262)) <= 0) break;
+                    queued = true;
+                    if (next.op != op || next.reserved != msg.reserved || next.client_id != msg.client_id ||
+                        next.client_uid != msg.client_uid || next.client_gid != msg.client_gid || next.fid != fid ||
+                        next.shm_id != msg.shm_id || next.shm_offset != msg.shm_offset + wlen ||
+                        at + wlen < at || next.file_offset != at + wlen || !next.len ||
+                        next.len > g_nfs.max_nfs_write - wlen ||
+                        !map_client_shm(ring, msg.shm_id, msg.shm_offset, wlen + next.len)) break;
+                    queued = false;
+                    pieces[count++] = {next.req_id, next.len};
+                    wlen += next.len;
+                    ++g_nfs.merged;
+                    ++g_nfs.wr_calls;
+                }
+                g_nfs.ra_invalidate();
                 reply_status = g_nfs.write_file(ring, g_fids[fid - 1].fh, g_fids[fid - 1].sid,
                                                 at, src, static_cast<uint32_t>(wlen));
                 g_nfs.wr_last = reply_status;
                 if (reply_status > 0) g_fids[fid - 1].dirty = true;
+                if (count > 1) {
+                    int32_t left = reply_status;
+                    for (unsigned i = 0; i < count; ++i) {
+                        const int32_t len = static_cast<int32_t>(pieces[i].len);
+                        const int32_t part = left < len ? left : len;
+                        if (left > 0) left -= part;
+                        if (!i) reply_status = part;
+                        else usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, pieces[i].id, 0, 0,
+                                                               static_cast<uint32_t>(part), 263));
+                    }
+                }
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kFtruncate)) {
             if (!g_fids.open(msg.fid)) reply_status = abi::kErrBadFd;
             else if (const OpenFid& f = g_fids[msg.fid - 1u]; f.is_dir || !g_nfs.setattr_size(ring, f.fh, f.sid, msg.file_offset)) reply_status = abi::kErrInval;
-            else g_nfs.ra_invalidate(msg.fid);
+            else g_nfs.ra_invalidate();
         } else if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             const uint32_t fid = msg.fid;
             if (g_fids.open(fid)) {
@@ -1845,6 +2052,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         }
         reply.op_flags = static_cast<uint32_t>(reply_status);
-        usr::ring_call(ring, reply);
+        has_reply = true;
     }
 }
