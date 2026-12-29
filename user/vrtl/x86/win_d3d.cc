@@ -1,4 +1,4 @@
-// vrtl: Direct3D 7 (IDirect3D7 / IDirect3DDevice7 / IDirect3DVertexBuffer7) -> krnl libGL hardware GPU bridge
+// vrtl: Direct3D 7 via libGL and Direct3D 1 execute buffers via DirectDraw
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -135,9 +135,9 @@ inline uint8_t extract_mask_channel(uint32_t px, uint32_t mask) {
     uint32_t shift = 0u;
     while (((mask >> shift) & 1u) == 0u && shift < 32u) ++shift;
     uint32_t bits = 0u;
-    while (((mask >> (shift + bits)) & 1u) != 0u && (shift + bits) < 32u) ++bits;
+    while (shift + bits < 32u && ((mask >> (shift + bits)) & 1u) != 0u) ++bits;
     if (!bits) return 255u;
-    const uint32_t maxv = (1u << bits) - 1u;
+    const uint32_t maxv = 0xffffffffu >> (32u - bits);
     const uint32_t val = (px & mask) >> shift;
     return static_cast<uint8_t>((val * 255u + maxv / 2u) / maxv);
 }
@@ -252,6 +252,7 @@ struct Win::D3dState {
     bool light_enabled[8]{};
     float clip_planes[6][4]{};
     uint32_t next_sb = 1u;
+    std::vector<float> depth;
     std::vector<float> va_pos;
     std::vector<float> va_norm;
     std::vector<float> va_uv;
@@ -288,6 +289,82 @@ void Win::register_d3d() {
     auto m = [&](const char* label, uint8_t argc, ApiFn fn) {
         return register_com_method(label, argc, fn);
     };
+
+    _vt_d3d1 = alloc_com_vtable({
+        m("IDirect3D::QueryInterface", 3, &Win::dx_dd_query_interface),
+        m("IDirect3D::AddRef", 1, &Win::dx_dd_addref),
+        m("IDirect3D::Release", 1, &Win::dx_d3d7_release),
+        m("IDirect3D::Initialize", 2, &Win::k32_ret_efail),
+        m("IDirect3D::EnumDevices", 3, &Win::legacy_enum),
+        m("IDirect3D::CreateLight", 3, &Win::k32_ret_efail),
+        m("IDirect3D::CreateMaterial", 3, &Win::k32_ret_efail),
+        m("IDirect3D::CreateViewport", 3, &Win::legacy_viewport),
+        m("IDirect3D::FindDevice", 3, &Win::k32_ret_efail),
+    });
+    _vt_dev1 = alloc_com_vtable({
+        m("IDirect3DDevice::QueryInterface", 3, &Win::dx_dd_query_interface),
+        m("IDirect3DDevice::AddRef", 1, &Win::dx_dd_addref),
+        m("IDirect3DDevice::Release", 1, &Win::d3d_dev_release),
+        m("IDirect3DDevice::Initialize", 4, &Win::k32_ret_efail),
+        m("IDirect3DDevice::GetCaps", 3, &Win::legacy_caps),
+        m("IDirect3DDevice::SwapTextureHandles", 3, &Win::k32_ret_efail),
+        m("IDirect3DDevice::CreateExecuteBuffer", 4, &Win::legacy_buffer),
+        m("IDirect3DDevice::GetStats", 2, &Win::k32_ret_efail),
+        m("IDirect3DDevice::Execute", 4, &Win::legacy_execute),
+        m("IDirect3DDevice::AddViewport", 2, &Win::k32_ret_zero),
+        m("IDirect3DDevice::DeleteViewport", 2, &Win::k32_ret_zero),
+        m("IDirect3DDevice::NextViewport", 4, &Win::k32_ret_efail),
+        m("IDirect3DDevice::Pick", 5, &Win::k32_ret_efail),
+        m("IDirect3DDevice::GetPickRecords", 3, &Win::k32_ret_efail),
+        m("IDirect3DDevice::EnumTextureFormats", 3, &Win::d3d_dev_enum_tex_formats),
+        m("IDirect3DDevice::CreateMatrix", 2, &Win::k32_ret_efail),
+        m("IDirect3DDevice::SetMatrix", 3, &Win::k32_ret_efail),
+        m("IDirect3DDevice::GetMatrix", 3, &Win::k32_ret_efail),
+        m("IDirect3DDevice::DeleteMatrix", 2, &Win::k32_ret_efail),
+        m("IDirect3DDevice::BeginScene", 1, &Win::d3d_dev_begin_scene),
+        m("IDirect3DDevice::EndScene", 1, &Win::d3d_dev_end_scene),
+        m("IDirect3DDevice::GetDirect3D", 2, &Win::d3d_dev_get_d3d),
+    });
+    _vt_view1 = alloc_com_vtable({
+        m("IDirect3DViewport::QueryInterface", 3, &Win::dx_dd_query_interface),
+        m("IDirect3DViewport::AddRef", 1, &Win::dx_dd_addref),
+        m("IDirect3DViewport::Release", 1, &Win::legacy_release),
+        m("IDirect3DViewport::Initialize", 2, &Win::k32_ret_efail),
+        m("IDirect3DViewport::GetViewport", 2, &Win::k32_ret_efail),
+        m("IDirect3DViewport::SetViewport", 2, &Win::legacy_set_view),
+        m("IDirect3DViewport::TransformVertices", 5, &Win::k32_ret_efail),
+        m("IDirect3DViewport::LightElements", 3, &Win::k32_ret_efail),
+        m("IDirect3DViewport::SetBackground", 2, &Win::k32_ret_zero),
+        m("IDirect3DViewport::GetBackground", 3, &Win::k32_ret_efail),
+        m("IDirect3DViewport::SetBackgroundDepth", 2, &Win::k32_ret_zero),
+        m("IDirect3DViewport::GetBackgroundDepth", 3, &Win::k32_ret_efail),
+        m("IDirect3DViewport::Clear", 4, &Win::legacy_clear),
+        m("IDirect3DViewport::AddLight", 2, &Win::k32_ret_efail),
+        m("IDirect3DViewport::DeleteLight", 2, &Win::k32_ret_efail),
+        m("IDirect3DViewport::NextLight", 4, &Win::k32_ret_efail),
+    });
+    _vt_buf1 = alloc_com_vtable({
+        m("IDirect3DExecuteBuffer::QueryInterface", 3, &Win::dx_dd_query_interface),
+        m("IDirect3DExecuteBuffer::AddRef", 1, &Win::dx_dd_addref),
+        m("IDirect3DExecuteBuffer::Release", 1, &Win::legacy_release),
+        m("IDirect3DExecuteBuffer::Initialize", 3, &Win::k32_ret_efail),
+        m("IDirect3DExecuteBuffer::Lock", 2, &Win::legacy_lock),
+        m("IDirect3DExecuteBuffer::Unlock", 1, &Win::k32_ret_zero),
+        m("IDirect3DExecuteBuffer::SetExecuteData", 2, &Win::legacy_set_data),
+        m("IDirect3DExecuteBuffer::GetExecuteData", 2, &Win::legacy_get_data),
+        m("IDirect3DExecuteBuffer::Validate", 5, &Win::k32_ret_efail),
+        m("IDirect3DExecuteBuffer::Optimize", 2, &Win::k32_ret_efail),
+    });
+    _vt_tex1 = alloc_com_vtable({
+        m("IDirect3DTexture::QueryInterface", 3, &Win::dx_dd_query_interface),
+        m("IDirect3DTexture::AddRef", 1, &Win::dx_dd_addref),
+        m("IDirect3DTexture::Release", 1, &Win::dx_dds_release),
+        m("IDirect3DTexture::Initialize", 3, &Win::k32_ret_efail),
+        m("IDirect3DTexture::GetHandle", 3, &Win::legacy_tex_handle),
+        m("IDirect3DTexture::PaletteChanged", 3, &Win::k32_ret_zero),
+        m("IDirect3DTexture::Load", 2, &Win::legacy_tex_load),
+        m("IDirect3DTexture::Unload", 1, &Win::k32_ret_zero),
+    });
 
     // IDirect3DDevice7 vtable (49 slots — exact DX7 SDK order!)
     _vt_d3ddev7 = alloc_com_vtable({
@@ -583,6 +660,10 @@ uint32_t Win::dx_d3d7_create_device(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t d3d_com = arg(regs, 0);
     const uint32_t rt_com  = arg(regs, 2);
     const uint32_t pp_dev  = arg(regs, 3);
+    return create_d3d_device(d3d_com, rt_com, pp_dev, _vt_d3ddev7);
+}
+
+uint32_t Win::create_d3d_device(uint32_t d3d_com, uint32_t rt_com, uint32_t pp_dev, uint32_t vt) {
     if (!rt_com || !pp_dev) return kD3dErrInvalid;
     wr32(pp_dev, 0u);
 
@@ -592,7 +673,7 @@ uint32_t Win::dx_d3d7_create_device(Machine&, abi::x86::VmRegs& regs) {
 
     const uint32_t w = rto->dds->width ? rto->dds->width : _dd_width;
     const uint32_t h = rto->dds->height ? rto->dds->height : _dd_height;
-    if (!ensure_gl_context(w, h)) return kD3dErrGeneric;
+    if (vt != _vt_dev1 && !ensure_gl_context(w, h)) return kD3dErrGeneric;
 
     HandleObj obj;
     obj.kind = HandleKind::kD3DDevice7;
@@ -600,7 +681,7 @@ uint32_t Win::dx_d3d7_create_device(Machine&, abi::x86::VmRegs& regs) {
     obj.aux1 = rt_h;
     const uint32_t dh = alloc_handle(std::move(obj));
     if (!dh) return kD3dErrOutOfMem;
-    const uint32_t com_va = dx_alloc_com(_vt_d3ddev7, dh);
+    const uint32_t com_va = dx_alloc_com(vt, dh);
     if (!com_va) { close_handle(dh); return kD3dErrOutOfMem; }
     if (HandleObj* o = get_handle(dh, HandleKind::kD3DDevice7)) o->aux2 = com_va;
 
@@ -617,6 +698,11 @@ uint32_t Win::dx_d3d7_create_device(Machine&, abi::x86::VmRegs& regs) {
     _d3d_scene_rendered = false;
     _d3d_overlays.clear();
 
+    if (vt == _vt_dev1) {
+        _d3d->depth.resize(w * h, 1.0f);
+        wr32(pp_dev, com_va);
+        return 0;
+    }
     glViewport(0, 0, static_cast<GLsizei>(_gl_width), static_cast<GLsizei>(_gl_height));
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
@@ -705,11 +791,16 @@ uint32_t Win::d3d_dev_enum_tex_formats(Machine&, abi::x86::VmRegs& regs) {
         {0x41u, 32u, 0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0xFF000000u}, // ARGB8888
         {0x60u, 8u,  0u, 0u, 0u, 0u},                           // PAL8
     };
-    const uint32_t buf = heap_alloc(6u * 32u, true);
+    const bool legacy = rd32(arg(regs, 0)) == _vt_dev1;
+    const uint32_t stride = legacy ? 108u : 32u;
+    const uint32_t formats = legacy ? 3u : 6u; // Legacy rasterizer accepts 16-bit textures.
+    const uint32_t buf = heap_alloc(formats * stride, true);
     if (!buf) return kD3dErrOutOfMem;
     regs.rax = kD3dOk;
-    for (size_t i = 6; i-- > 0;) {
-        const uint32_t p = buf + static_cast<uint32_t>(i) * 32u;
+    for (size_t i = formats; i-- > 0;) {
+        const uint32_t desc = buf + static_cast<uint32_t>(i) * stride;
+        if (legacy) { wr32(desc, 108); wr32(desc + 4, 0x1000); }
+        const uint32_t p = desc + (legacy ? 72u : 0u);
         wr32(p + 0u, 32u);
         wr32(p + 4u, kFmts[i].flags);
         wr32(p + 12u, kFmts[i].bpp);
@@ -717,7 +808,7 @@ uint32_t Win::d3d_dev_enum_tex_formats(Machine&, abi::x86::VmRegs& regs) {
         wr32(p + 20u, kFmts[i].g);
         wr32(p + 24u, kFmts[i].b);
         wr32(p + 28u, kFmts[i].a);
-        const uint32_t cb_args[2] = {p, ctx};
+        const uint32_t cb_args[2] = {desc, ctx};
         invoke_callback(regs, cb_va, cb_args, 2u, true);
     }
     return kD3dOk;
@@ -731,7 +822,7 @@ uint32_t Win::d3d_dev_begin_scene(Machine&, abi::x86::VmRegs&) {
 
 uint32_t Win::d3d_dev_end_scene(Machine&, abi::x86::VmRegs&) {
     _d3d_in_scene = false;
-    _d3d_scene_rendered = true;
+    _d3d_scene_rendered = _gl_active;
     return kD3dOk;
 }
 
@@ -971,6 +1062,10 @@ uint32_t Win::d3d_dev_get_light_enable(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::d3d_dev_set_rs(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t state = arg(regs, 1);
     const uint32_t val = arg(regs, 2);
+    return set_render_state(state, val);
+}
+
+uint32_t Win::set_render_state(uint32_t state, uint32_t val) {
     if (!_d3d || state >= 256u) return kD3dOk;
     _d3d->rs[state] = val;
     if (!_gl_active) return kD3dOk;
@@ -1075,6 +1170,10 @@ uint32_t Win::d3d_dev_set_texture(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t tex_com = arg(regs, 2);
     if (!_d3d || stage >= 8u) return kD3dErrInvalid;
     const uint32_t th = tex_com ? com_object_handle(tex_com) : 0u;
+    return set_texture(stage, th);
+}
+
+uint32_t Win::set_texture(uint32_t stage, uint32_t th) {
     _d3d->tex_handle[stage] = th;
     if (_gl_active && stage == 0u) {
         if (th) {
@@ -1655,6 +1754,289 @@ uint32_t Win::d3d_vb_get_desc(Machine&, abi::x86::VmRegs& regs) {
     wr32(va + 8u, o->aux1);
     wr32(va + 12u, o->temp_bmp);
     return kD3dOk;
+}
+
+// Direct3D 1 uses a six-argument enumeration callback and two D3DDEVICEDESCs.
+uint32_t Win::legacy_enum(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t cb = arg(regs, 1);
+    if (!cb) return kD3dErrInvalid;
+    if (!_legacy_desc) _legacy_desc = heap_alloc(1024, true);
+    const uint32_t p = _legacy_desc;
+    if (!p) return kD3dErrOutOfMem;
+    write_d3d_device_desc7(*this, p + 640);
+    wr32(p, 172); wr32(p + 4, 0x7ff); wr32(p + 8, 2);
+    wr32(p + 12, rd32(p + 640));
+    wr32(p + 16, 8); wr32(p + 28, 16);
+    memcpy(gptr(p + 44, 112), gptr(p + 644, 112), 112);
+    wr32(p + 156, 0x500); wr32(p + 160, 0x400);
+    wr32(p + 164, 0x100000); wr32(p + 168, 65535);
+    wr32(p + 256, 172);
+    memcpy(gptr(p + 512, 16), kIidHalDevice, 16);
+    write_cstr(p + 528, 64, "krnl DirectDraw RGB rasterizer");
+    write_cstr(p + 592, 48, "Direct3D HAL");
+    const uint32_t args[] = {p + 512, p + 528, p + 592, p, p + 256, arg(regs, 2)};
+    regs.rax = 0;
+    invoke_callback(regs, cb, args, 6, true);
+    return 0;
+}
+
+uint32_t Win::legacy_device(uint32_t surface, uint32_t dst) {
+    return create_d3d_device(0, surface, dst, _vt_dev1);
+}
+
+uint32_t Win::legacy_caps(Machine&, abi::x86::VmRegs& regs) {
+    if (!_legacy_desc) return kD3dErrInvalid;
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint32_t dst = arg(regs, i + 1);
+        if (!dst) continue;
+        const uint32_t n = rd32(dst) < 172 ? rd32(dst) : 172;
+        if (!gptr(dst, n)) return kD3dErrInvalid;
+        memmove(gptr(dst, n), gptr(_legacy_desc + 256 * i, n), n);
+    }
+    return 0;
+}
+
+uint32_t Win::legacy_object(uint32_t vt, uint32_t dst, uint32_t size) {
+    if (!dst || !gptr(dst, 4)) return kD3dErrInvalid;
+    HandleObj obj;
+    obj.kind = HandleKind::kD3DLegacy;
+    obj.aux0 = 1;
+    obj.aux1 = size;
+    const uint32_t h = alloc_handle(std::move(obj));
+    if (!h) return kD3dErrOutOfMem;
+    HandleObj* o = get_handle(h);
+    o->aux2 = vm_alloc(0, size + 64);
+    if (!o->aux2) { close_handle(h); return kD3dErrOutOfMem; }
+    const uint32_t com = dx_alloc_com(vt, h);
+    if (!com) { vm_free(o->aux2); close_handle(h); return kD3dErrOutOfMem; }
+    wr32(dst, com);
+    return 0;
+}
+
+uint32_t Win::legacy_release(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t com = arg(regs, 0), h = com_object_handle(com);
+    HandleObj* o = get_handle(h, HandleKind::kD3DLegacy);
+    if (!o) return 0;
+    if (o->aux0 > 1) return --o->aux0;
+    vm_free(o->aux2);
+    heap_free(com);
+    close_handle(h);
+    return 0;
+}
+
+uint32_t Win::legacy_viewport(Machine&, abi::x86::VmRegs& regs) {
+    return legacy_object(_vt_view1, arg(regs, 1), 0);
+}
+
+uint32_t Win::legacy_set_view(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t p = arg(regs, 1);
+    if (!_d3d || !gptr(p, 44)) return kD3dErrInvalid;
+    _d3d->vp_x = rd32(p+4); _d3d->vp_y = rd32(p+8);
+    _d3d->vp_w = rd32(p+12); _d3d->vp_h = rd32(p+16);
+    return 0;
+}
+
+void Win::legacy_clear_depth() {
+    if (_d3d) for (float& z : _d3d->depth) z = 1.0f;
+}
+
+uint32_t Win::legacy_clear(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t flags = arg(regs, 3);
+    if (!_d3d) return kD3dErrInvalid;
+    if (flags & 2) legacy_clear_depth();
+    if (flags & 1) {
+        auto* rt = get_handle(_d3d_rt_handle, HandleKind::kDSurface);
+        if (!rt || !rt->dds) return kD3dErrInvalid;
+        const uint32_t len = rt->dds->height * rt->dds->pitch;
+        if (auto* data = gptr(rt->dds->pixel_va, len)) memset(data, 0, len);
+    }
+    return 0;
+}
+
+uint32_t Win::legacy_buffer(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t p = arg(regs, 1);
+    if (!gptr(p, 20)) return kD3dErrInvalid;
+    const uint32_t size = rd32(p + 12);
+    if (!size || size > _arena_size - 64) return kD3dErrInvalid;
+    return legacy_object(_vt_buf1, arg(regs, 2), size);
+}
+
+uint32_t Win::legacy_lock(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* o = get_handle(com_object_handle(arg(regs, 0)), HandleKind::kD3DLegacy);
+    const uint32_t dst = arg(regs, 1);
+    if (!o || !gptr(dst, 20)) return kD3dErrInvalid;
+    wr32(dst, 20); wr32(dst + 4, 7); wr32(dst + 8, 1);
+    wr32(dst + 12, o->aux1); wr32(dst + 16, o->aux2 + 64);
+    return 0;
+}
+
+uint32_t Win::legacy_set_data(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* o = get_handle(com_object_handle(arg(regs, 0)), HandleKind::kD3DLegacy);
+    const uint32_t src = arg(regs, 1);
+    if (!o || !gptr(src, 48)) return kD3dErrInvalid;
+    memmove(gptr(o->aux2, 48), gptr(src, 48), 48);
+    return 0;
+}
+
+uint32_t Win::legacy_get_data(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* o = get_handle(com_object_handle(arg(regs, 0)), HandleKind::kD3DLegacy);
+    const uint32_t dst = arg(regs, 1);
+    if (!o || !gptr(dst, 48)) return kD3dErrInvalid;
+    memmove(gptr(dst, 48), gptr(o->aux2, 48), 48);
+    return 0;
+}
+
+uint32_t Win::legacy_tex_handle(Machine&, abi::x86::VmRegs& regs) {
+    wr32(arg(regs, 2), com_object_handle(arg(regs, 0)));
+    return 0;
+}
+
+uint32_t Win::legacy_tex_load(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* d = get_handle(com_object_handle(arg(regs, 0)), HandleKind::kDSurface);
+    HandleObj* s = get_handle(com_object_handle(arg(regs, 1)), HandleKind::kDSurface);
+    if (!d || !s || !d->dds || !s->dds) return kD3dErrInvalid;
+    auto& dst = *d->dds;
+    auto& src = *s->dds;
+    if (src.pitch != dst.pitch || src.height != dst.height) return kD3dErrInvalid;
+    const uint32_t bytes = src.pitch * src.height;
+    if (!gptr(src.pixel_va, bytes) || !gptr(dst.pixel_va, bytes)) return kD3dErrInvalid;
+    memmove(gptr(dst.pixel_va, bytes), gptr(src.pixel_va, bytes), bytes);
+    dst.has_src_ckey = src.has_src_ckey;
+    dst.color_key_src = src.color_key_src;
+    dst.gl_tex_dirty = true;
+    return 0;
+}
+
+// D3DTLVERTEX contains screen coordinates, reciprocal W and packed ARGB.
+// Execute buffers target the DirectDraw back buffer, which may be locked
+// for CPU drawing between scenes. Keep it coherent without a GL readback.
+void Win::legacy_triangle(uint32_t a, uint32_t b, uint32_t c) {
+    HandleObj* rt = get_handle(_d3d_rt_handle, HandleKind::kDSurface);
+    if (!rt || !rt->dds || rt->dds->bpp != 16) return;
+    auto& dst = *rt->dds;
+    auto* pixels = gptr(dst.pixel_va, dst.height * dst.pitch);
+    if (!pixels || _d3d->depth.size() != dst.width * dst.height) return;
+    struct Vertex {
+        float x, y, z, rw;
+        uint32_t color, spec;
+        float u, v;
+    };
+    Vertex verts[3];
+    unsigned i = 0;
+    for (uint32_t va : {a, b, c}) {
+        auto& p = verts[i++];
+        memcpy(&p, gptr(va, 32), 32);
+        if (!(p.x >= -65536 && p.x <= 65536 && p.y >= -65536 && p.y <= 65536)) return;
+    }
+    const auto& p = verts[0];
+    const auto& q = verts[1];
+    const auto& r = verts[2];
+    const float area = (q.x-p.x)*(r.y-p.y) - (q.y-p.y)*(r.x-p.x);
+    if (area > -0.0001f && area < 0.0001f) return;
+    int left = static_cast<int>(dst.width), top = static_cast<int>(dst.height), right = 0, bottom = 0;
+    for (const auto& t : verts) {
+        const int x = static_cast<int>(t.x), y = static_cast<int>(t.y);
+        if (x < left) left = x;
+        if (x > right) right = x;
+        if (y < top) top = y;
+        if (y > bottom) bottom = y;
+    }
+    if (left < 0) left = 0;
+    if (top < 0) top = 0;
+    if (right >= static_cast<int>(dst.width)) right = static_cast<int>(dst.width) - 1;
+    if (bottom >= static_cast<int>(dst.height)) bottom = static_cast<int>(dst.height) - 1;
+    auto* h = get_handle(_d3d->tex_handle[0], HandleKind::kDSurface);
+    const auto* tex = h && h->dds ? h->dds.get() : nullptr;
+    const auto* image = tex ? gptr(tex->pixel_va, tex->pitch * tex->height) : nullptr;
+    const auto& rs = _d3d->rs;
+    const float inv = 1.0f / area;
+    for (int y = top; y <= bottom; ++y) {
+        auto* row = reinterpret_cast<uint16_t*>(pixels + y * dst.pitch);
+        for (int x = left; x <= right; ++x) {
+            const float dx = x - p.x, dy = y - p.y;
+            const float w1 = (dx*(r.y-p.y) - dy*(r.x-p.x))*inv;
+            const float w2 = (dy*(q.x-p.x) - dx*(q.y-p.y))*inv;
+            const float w0 = 1 - w1 - w2;
+            if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+            const float z = p.z*w0 + q.z*w1 + r.z*w2;
+            float& depth = _d3d->depth[y * dst.width + x];
+            if (rs[kRsZEnable] && rs[kRsZFunc] != 8 && z > depth) continue;
+            auto channel = [&](unsigned shift) {
+                return static_cast<unsigned>(((p.color >> shift) & 255) * w0 +
+                                             ((q.color >> shift) & 255) * w1 +
+                                             ((r.color >> shift) & 255) * w2 + 0.5f);
+            };
+            unsigned red = channel(16), green = channel(8), blue = channel(0), alpha = channel(24);
+            if (image && (tex->bpp == 16 || tex->bpp == 32)) {
+                const float f0 = p.rw*w0, f1 = q.rw*w1, f2 = r.rw*w2;
+                const float recip = 1.0f / (f0 + f1 + f2);
+                auto coord = [](float t, unsigned size) -> unsigned {
+                    if (!(t >= -10000 && t <= 10000)) return 0;
+                    float frac = t - static_cast<int>(t);
+                    if (frac < 0) frac += 1;
+                    return static_cast<unsigned>(frac * size) % size;
+                };
+                const unsigned tx = coord((p.u*f0 + q.u*f1 + r.u*f2)*recip, tex->width);
+                const unsigned ty = coord((p.v*f0 + q.v*f1 + r.v*f2)*recip, tex->height);
+                const unsigned bytes = tex->bpp / 8;
+                uint32_t sample = 0;
+                memcpy(&sample, image + ty * tex->pitch + tx * bytes, bytes);
+                if (rs[kRsColorKeyEnable] && tex->has_src_ckey && sample == tex->color_key_src) continue;
+                red = red * extract_mask_channel(sample, tex->r_mask) / 255;
+                green = green * extract_mask_channel(sample, tex->g_mask) / 255;
+                blue = blue * extract_mask_channel(sample, tex->b_mask) / 255;
+                if (tex->a_mask) alpha = alpha * extract_mask_channel(sample, tex->a_mask) / 255;
+            }
+            if (rs[kRsAlphaTestEnable] && alpha <= rs[kRsAlphaRef]) continue;
+            if (rs[kRsZEnable] && rs[kRsZWriteEnable]) depth = z;
+            if (rs[kRsAlphaBlendEnable]) {
+                auto blend = [&](unsigned src, unsigned old) {
+                    const unsigned sf = rs[kRsSrcBlend] == 5 ? alpha : 255;
+                    const unsigned df = rs[kRsDestBlend] == 6 ? 255 - alpha : (rs[kRsDestBlend] == 2 ? 255 : 0);
+                    const unsigned val = (src * sf + old * df) / 255;
+                    return val > 255 ? 255u : val;
+                };
+                red = blend(red, (row[x] >> 8) & 248);
+                green = blend(green, (row[x] >> 3) & 252);
+                blue = blend(blue, (row[x] << 3) & 248);
+            }
+            row[x] = static_cast<uint16_t>(((red & 248) << 8) | ((green & 252) << 3) | (blue >> 3));
+        }
+    }
+}
+
+uint32_t Win::legacy_execute(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* o = get_handle(com_object_handle(arg(regs, 1)), HandleKind::kD3DLegacy);
+    if (!o || !_d3d) return kD3dErrInvalid;
+    const uint32_t data = o->aux2, base = data + 64, size = o->aux1;
+    const uint32_t vo = rd32(data + 4), count = rd32(data + 8);
+    uint32_t off = rd32(data + 12);
+    const uint32_t len = rd32(data + 16);
+    if (vo > size || count > (size - vo) / 32 || off > size || len > size - off) return kD3dErrInvalid;
+    const uint32_t end = off + len;
+    while (end - off >= 4) {
+        const uint32_t op = rd8(base + off), stride = rd8(base + off + 1), n = rd16(base + off + 2);
+        off += 4;
+        if (op == 11) break; // D3DOP_EXIT
+        if (stride * n > end - off) return kD3dErrInvalid;
+        if (op == 8 && stride == 8) { // D3DOP_STATERENDER
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t p = base + off + i * 8;
+                const uint32_t state = rd32(p), val = rd32(p + 4);
+                if (state == 1) set_texture(0, val);
+                else set_render_state(state, val);
+            }
+        } else if (op == 3 && stride == 8 && n && count) { // D3DOP_TRIANGLE
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t tri = base + off + i * 8;
+                const uint32_t a = rd16(tri), b = rd16(tri + 2), c = rd16(tri + 4);
+                if (a >= count || b >= count || c >= count) return kD3dErrInvalid;
+                legacy_triangle(base + vo + a * 32, base + vo + b * 32, base + vo + c * 32);
+            }
+        }
+        off += stride * n;
+    }
+    return 0;
 }
 
 } // namespace vrtl

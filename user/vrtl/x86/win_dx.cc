@@ -1136,6 +1136,15 @@ uint32_t Win::dx_dd_query_interface(Machine&, abi::x86::VmRegs& regs) {
     static constexpr uint8_t kIidDd7[16] = {
         0xC0, 0x5E, 0xE6, 0x15, 0x9C, 0x3B, 0xD2, 0x11, 0xB9, 0x2F, 0x00, 0x60, 0x97, 0x97, 0xEA, 0x5B
     };
+    static constexpr uint8_t kIidD3d1[16] = {
+        0x80,0x00,0xba,0x3b,0x21,0x24,0xcf,0x11,0xa3,0x1a,0x00,0xaa,0x00,0xb9,0x33,0x56
+    };
+    static constexpr uint8_t kIidHal[16] = {
+        0xe0,0x3d,0xe6,0x84,0xaa,0x46,0xcf,0x11,0x81,0x6f,0x00,0x00,0xc0,0x20,0x15,0x6e
+    };
+    static constexpr uint8_t kIidTexture[16] = {
+        0xe0,0xd9,0xdc,0x2c,0xa0,0x25,0xcf,0x11,0xa3,0x1a,0x00,0xaa,0x00,0xb9,0x33,0x56
+    };
     static constexpr uint8_t kIidD3d7[16] = {
         0x77, 0x9E, 0x04, 0xF5, 0x61, 0x48, 0xD2, 0x11, 0xA4, 0x07, 0x00, 0xA0, 0xC9, 0x06, 0x29, 0xA8
     };
@@ -1201,13 +1210,13 @@ uint32_t Win::dx_dd_query_interface(Machine&, abi::x86::VmRegs& regs) {
             if (!o->aux1) o->aux1 = alloc_com_object(*this, _vt_ddraw2, h);
             if (!o->aux1) return kDdErrOutOfMem;
             out_com = o->aux1;
-        } else if (memcmp(id, kIidD3d7, 16u) == 0) {
+        } else if (!memcmp(id, kIidD3d1, 16u) || !memcmp(id, kIidD3d7, 16u)) {
             HandleObj d3d;
             d3d.kind = HandleKind::kD3D7;
             d3d.aux0 = 1u;
             const uint32_t dh = alloc_handle(std::move(d3d));
             if (!dh) return kDdErrOutOfMem;
-            const uint32_t dcom = alloc_com_object(*this, _vt_d3d7, dh);
+            const uint32_t dcom = alloc_com_object(*this, !memcmp(id, kIidD3d1, 16u) ? _vt_d3d1 : _vt_d3d7, dh);
             if (!dcom) { close_handle(dh); return kDdErrOutOfMem; }
             if (HandleObj* dobj = get_handle(dh, HandleKind::kD3D7)) dobj->aux2 = dcom;
             wr32(ppv, dcom);
@@ -1218,6 +1227,13 @@ uint32_t Win::dx_dd_query_interface(Machine&, abi::x86::VmRegs& regs) {
         supported = supported || memcmp(id, kIidD3d7, 16u) == 0;
         break;
     case HandleKind::kDSurface:
+        if (!memcmp(id, kIidHal, 16u)) return legacy_device(self, ppv);
+        if (!memcmp(id, kIidTexture, 16u)) {
+            if (!o->aux2) o->aux2 = dx_alloc_com(_vt_tex1, h);
+            if (!o->aux2) return kDdErrOutOfMem;
+            out_com = o->aux2;
+            supported = true;
+        }
         supported = supported || memcmp(id, kIidDds1, 16u) == 0 || memcmp(id, kIidDds2, 16u) == 0 ||
                     memcmp(id, kIidDds4, 16u) == 0 || memcmp(id, kIidDds7, 16u) == 0;
         break;
@@ -1587,6 +1603,7 @@ uint32_t Win::dx_dds_release(Machine&, abi::x86::VmRegs& regs) {
     d3d_on_surface_release(*o->dds);
     if (o->dds->pixel_va) (void)vm_free(o->dds->pixel_va);
     if (o->dds->com_va) (void)heap_free(o->dds->com_va);
+    if (o->aux2) (void)heap_free(o->aux2);
     if (o->dds->back_handle) {
         const uint32_t bh = o->dds->back_handle;
         if (HandleObj* bo = get_handle(bh, HandleKind::kDSurface); bo && bo->dds) {
@@ -1634,6 +1651,10 @@ uint32_t Win::dx_dds_blt(Machine&, abi::x86::VmRegs& regs) {
     if (!dp) return kDdErrGeneric;
     const uint32_t bpp_bytes = dst.bpp / 8u;
 
+    if ((dst.caps & 0x20000u) && (flags & (0x02000000u | kDdbltColorFill))) {
+        legacy_clear_depth();
+        return kDdOk;
+    }
     if ((flags & kDdbltColorFill) && bltfx) {
         int32_t dx0 = raw_dx0 < 0 ? 0 : raw_dx0;
         int32_t dy0 = raw_dy0 < 0 ? 0 : raw_dy0;
