@@ -2763,6 +2763,11 @@ $(USER_DIR)/ext2_nettest.elf: tests/nettest.cc user/common/ring_client.h $(ABI_H
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_nettest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_nettest.o $(LIBC_LIB)
 
+$(USER_DIR)/ext2_nfsbench.elf: tests/nfsbench.cc user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_nfsbench.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_nfsbench.o $(LIBC_LIB)
+
 $(USER_DIR)/ext2_usertest.elf: tests/usertest.cc user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_usertest.o
