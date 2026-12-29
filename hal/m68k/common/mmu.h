@@ -28,6 +28,7 @@ static_assert(sizeof(TrapFrame32) == 96);
 static_assert(sizeof(TrapFrame32) <= sizeof(hal::TaskContext::storage));
 
 extern const uint32_t m68k_vbr[256];
+extern char m68k_vec_tls[], m68k_trap_entry[];
 extern uint32_t g_m68k_current_tls;
 extern TrapFrame32* g_m68k_resume_frame;
 
@@ -392,27 +393,31 @@ inline void print_hex(uint32_t v) {
     for (int s = 28; s >= 0; s -= 4) g_board.console_putc(hex[(v >> s) & 0xFu]);
 }
 
+// The vector of an interrupt that came inside the entry of a trap, see hal_trap_dispatch()
+inline uint32_t g_held_vec = 0;
+inline bool handle_held() {
+    const uint32_t vec = g_held_vec;
+    g_held_vec = 0;
+    if (vec != 0u && g_board.handle_irq) g_board.handle_irq(vec);
+    return vec != 0u;
+}
+
 inline void wait_for_interrupt() {
+    if (handle_held()) return;
     // Enable interrupts atomically and halt CPU until next interrupt arrives.
     asm volatile("stop #0x2000\n\tori.w #0x0700, %%sr" ::: "memory");
 }
 
-} // namespace m68k
+// Hardware interrupts: autovectors 24..31 (NeXT) and user vectors 64..255 (X68030).
+inline bool is_irq(uint32_t vec) { return (vec >= 24u && vec <= 31u) || vec >= 64u; }
 
-extern "C" {
-
-uint32_t g_m68k_current_tls = 0;
-TrapFrame32* g_m68k_resume_frame = nullptr;
-
-int32_t hal_trap_dispatch(TrapFrame32* frame) {
-    using namespace m68k;
+inline int32_t handle_trap(TrapFrame32* frame) {
     const bool from_user = (frame->sr & 0x2000u) == 0u;
     const uint32_t vec = (frame->fmt_vec & 0x0FFFu) >> 2;
     TrapFrame32* caller = (from_user && g_current_task) ? g_current_task : nullptr;
     if (caller) *caller = *frame;
 
-    // Hardware interrupts: autovectors 24..31 (NeXT) and user vectors 64..255 (X68030).
-    if ((vec >= 24u && vec <= 31u) || vec >= 64u) {
+    if (is_irq(vec)) {
         if (g_board.handle_irq) g_board.handle_irq(vec);
         if (!from_user) return 1;
         if (g_current_task == caller) {
@@ -450,6 +455,13 @@ int32_t hal_trap_dispatch(TrapFrame32* frame) {
             g_m68k_resume_frame = g_current_task;
             return 0;
         }
+    }
+
+    // Vector 34: trap #2, only when an interrupt came in m68k_vec_tls.
+    if (from_user && vec == 34u && caller) {
+        caller->a[0] = caller->tls;
+        *frame = *caller;
+        return 1;
     }
 
     // Vector 9: Trace single-step trap.
@@ -499,6 +511,37 @@ int32_t hal_trap_dispatch(TrapFrame32* frame) {
     }
     if (g_board.halt) g_board.halt();
     for (;;) asm volatile("stop #0x2700");
+}
+
+} // namespace m68k
+
+extern "C" {
+
+uint32_t g_m68k_current_tls = 0;
+TrapFrame32* g_m68k_resume_frame = nullptr;
+
+int32_t hal_trap_dispatch(TrapFrame32* frame) {
+    using namespace m68k;
+    const bool from_user = (frame->sr & 0x2000u) == 0u;
+    const uint32_t vec = (frame->fmt_vec & 0x0FFFu) >> 2;
+    // A trap of a program leaves the interrupt mask as it is. An interrupt before the first instruction of m68k_trap_entry
+    // must not switch tasks, the registers are not saved yet: it is handled at the end of that trap or when that waits.
+    if (!from_user && is_irq(vec) && frame->pc >= reinterpret_cast<uintptr_t>(m68k_vec_tls) &&
+        frame->pc <= reinterpret_cast<uintptr_t>(m68k_trap_entry)) {
+        g_held_vec = vec;
+        frame->pc = reinterpret_cast<uintptr_t>(m68k_trap_entry); // m68k_vec_tls has no end to handle it at
+        frame->sr |= 0x0700u;
+        return 1;
+    }
+    TrapFrame32* const caller = g_current_task;
+    const int32_t resume = handle_trap(frame);
+    if (!handle_held() || !from_user) return resume;
+    if (resume == 1 && g_current_task == caller && caller->pc == frame->pc) {
+        *frame = *caller;
+        return 1;
+    }
+    g_m68k_resume_frame = g_current_task;
+    return 0;
 }
 
 } // extern "C"
