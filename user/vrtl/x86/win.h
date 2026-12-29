@@ -358,10 +358,23 @@ private:
         uint32_t va = 0, size = 0;
         bool free = false;
     };
-    struct HeapBlock {
+    static constexpr uint32_t kHeapNoNode = 0u;
+    static constexpr uint32_t kHeapBins = 28u;
+    struct HeapNode {
         uint32_t va = 0, size = 0;
+        uint32_t prev_phys = kHeapNoNode, next_phys = kHeapNoNode;
+        uint32_t prev_free = kHeapNoNode, next_free = kHeapNoNode;
         bool free = false;
     };
+    static uint32_t heap_bin_for(uint32_t sz) {
+        if (sz <= 16u) return 0u;
+        const uint32_t b = 31u - static_cast<uint32_t>(__builtin_clz(sz)) - 4u;
+        return b < kHeapBins ? b : (kHeapBins - 1u);
+    }
+    uint32_t heap_new_node();
+    void heap_release_node(uint32_t idx);
+    void heap_free_link(uint32_t idx);
+    void heap_free_unlink(uint32_t idx);
     struct CallbackFrame {
         uint32_t exception_context = 0;
         uint32_t saved_rip = 0;
@@ -1269,9 +1282,11 @@ private:
     uint32_t _next_dll_va = kDllRegionVa;
     uint32_t _next_vm_va = kHeapRegionVa;
     std::vector<VmBlock> _vm_blocks;
-    std::vector<HeapBlock> _heap_blocks;
-    size_t _heap_cursor = 0;
-    size_t _heap_free_count = 0;
+    std::vector<HeapNode> _heap_nodes;
+    std::vector<uint32_t> _heap_free_nodes;
+    uint32_t _heap_bins[kHeapBins]{};
+    uint32_t _heap_bin_mask = 0;
+    std::unordered_map<uint32_t, uint32_t> _heap_by_va;
     std::vector<MappedView> _mapped_views;
 
     // Modules, TLS, handles, registry

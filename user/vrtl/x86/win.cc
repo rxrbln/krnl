@@ -357,60 +357,145 @@ bool Win::vm_free(uint32_t va) {
     return true;
 }
 
+uint32_t Win::heap_new_node() {
+    if (_heap_nodes.empty()) _heap_nodes.push_back(HeapNode{}); // index 0 = kHeapNoNode sentinel
+    if (!_heap_free_nodes.empty()) {
+        const uint32_t idx = _heap_free_nodes.back();
+        _heap_free_nodes.pop_back();
+        _heap_nodes[idx] = HeapNode{};
+        return idx;
+    }
+    const uint32_t idx = static_cast<uint32_t>(_heap_nodes.size());
+    _heap_nodes.push_back(HeapNode{});
+    return idx;
+}
+
+void Win::heap_release_node(uint32_t idx) {
+    _heap_nodes[idx] = HeapNode{};
+    _heap_free_nodes.push_back(idx);
+}
+
+void Win::heap_free_link(uint32_t idx) {
+    const uint32_t b = heap_bin_for(_heap_nodes[idx].size);
+    const uint32_t head = _heap_bins[b];
+    _heap_nodes[idx].prev_free = kHeapNoNode;
+    _heap_nodes[idx].next_free = head;
+    if (head != kHeapNoNode) _heap_nodes[head].prev_free = idx;
+    _heap_bins[b] = idx;
+    _heap_bin_mask |= (1u << b);
+}
+
+void Win::heap_free_unlink(uint32_t idx) {
+    const uint32_t b = heap_bin_for(_heap_nodes[idx].size);
+    const uint32_t pf = _heap_nodes[idx].prev_free;
+    const uint32_t nf = _heap_nodes[idx].next_free;
+    if (pf != kHeapNoNode) _heap_nodes[pf].next_free = nf;
+    else _heap_bins[b] = nf;
+    if (nf != kHeapNoNode) _heap_nodes[nf].prev_free = pf;
+    if (_heap_bins[b] == kHeapNoNode) _heap_bin_mask &= ~(1u << b);
+    _heap_nodes[idx].prev_free = kHeapNoNode;
+    _heap_nodes[idx].next_free = kHeapNoNode;
+}
+
 uint32_t Win::heap_alloc(uint32_t size, bool zero) {
     if (size > 0xFFFFF000u || static_cast<uint64_t>(size) > _arena_size) return 0;
     const uint64_t sz64 = size == 0 ? 16ull : ((static_cast<uint64_t>(size) + 15ull) & ~15ull);
     if (sz64 > 0xFFFFF000ull || sz64 > _arena_size) return 0;
     const uint32_t sz = static_cast<uint32_t>(sz64);
 
-    const size_t n = _heap_blocks.size();
-    if (n > 0 && _heap_free_count > 0) {
-        if (_heap_cursor >= n) _heap_cursor = 0;
-        for (size_t step = 0; step < n; ++step) {
-            const size_t i = (_heap_cursor + step) % n;
-            HeapBlock& b = _heap_blocks[i];
-            if (b.free && b.size >= sz) {
-                const uint32_t va = b.va;
-                const uint32_t rem = b.size - sz;
-                b.size = sz;
-                b.free = false;
-                if (rem >= 32u) {
-                    _heap_blocks.insert(_heap_blocks.begin() + static_cast<ptrdiff_t>(i + 1u), {va + sz, rem, true});
-                    _heap_cursor = i + 1u;
-                } else {
-                    b.size += rem;
-                    --_heap_free_count;
-                    _heap_cursor = (i + 1u < _heap_blocks.size()) ? (i + 1u) : 0u;
-                }
-                if (zero) memset(_base + va, 0, sz);
-                return va;
+    uint32_t found = kHeapNoNode;
+    if (_heap_bin_mask != 0) {
+        const uint32_t b = heap_bin_for(sz);
+        // Check a few entries in the exact size class for a tight fit.
+        uint32_t cur = _heap_bins[b];
+        for (uint32_t probe = 0; cur != kHeapNoNode && probe < 4u; ++probe) {
+            if (_heap_nodes[cur].size >= sz) {
+                found = cur;
+                break;
+            }
+            cur = _heap_nodes[cur].next_free;
+        }
+        // Otherwise grab the head of the smallest non-empty larger bin in O(1) (guaranteed >= sz).
+        if (found == kHeapNoNode && b + 1u < kHeapBins) {
+            const uint32_t hi_mask = _heap_bin_mask & (~0u << (b + 1u));
+            if (hi_mask != 0) {
+                const uint32_t nb = static_cast<uint32_t>(__builtin_ctz(hi_mask));
+                found = _heap_bins[nb];
             }
         }
+        // Rare fallback: scan remaining blocks in bin b only if no larger bin is available.
+        while (found == kHeapNoNode && cur != kHeapNoNode) {
+            if (_heap_nodes[cur].size >= sz) {
+                found = cur;
+                break;
+            }
+            cur = _heap_nodes[cur].next_free;
+        }
     }
+
+    if (found != kHeapNoNode) {
+        heap_free_unlink(found);
+        const uint32_t va = _heap_nodes[found].va;
+        const uint32_t rem = _heap_nodes[found].size - sz;
+        _heap_nodes[found].free = false;
+        if (rem >= 32u) {
+            const uint32_t old_next = _heap_nodes[found].next_phys;
+            _heap_nodes[found].size = sz;
+            const uint32_t ridx = heap_new_node();
+            _heap_nodes[ridx].va = va + sz;
+            _heap_nodes[ridx].size = rem;
+            _heap_nodes[ridx].prev_phys = found;
+            _heap_nodes[ridx].next_phys = old_next;
+            _heap_nodes[ridx].free = true;
+            _heap_nodes[found].next_phys = ridx;
+            if (old_next != kHeapNoNode) _heap_nodes[old_next].prev_phys = ridx;
+            _heap_by_va[va + sz] = ridx;
+            heap_free_link(ridx);
+        }
+        if (zero) memset(_base + va, 0, sz);
+        return va;
+    }
+
     // Carve new 64 KiB+ chunk from virtual arena
     const uint64_t chunk64 = sz > 65536u ? ((static_cast<uint64_t>(sz) + 4095ull) & ~4095ull) : 65536ull;
     if (chunk64 > 0xFFFFF000ull || chunk64 > _arena_size) return 0;
     const uint32_t chunk = static_cast<uint32_t>(chunk64);
     const uint32_t base = vm_alloc(0, chunk, 4096u);
     if (!base) return 0;
-    auto it = std::lower_bound(_heap_blocks.begin(), _heap_blocks.end(), base,
-                               [](const HeapBlock& b, uint32_t v) { return b.va < v; });
-    const size_t pos = static_cast<size_t>(it - _heap_blocks.begin());
-    _heap_blocks.insert(it, {base, sz, false});
+
+    const uint32_t idx = heap_new_node();
+    _heap_nodes[idx].va = base;
+    _heap_nodes[idx].size = sz;
+    _heap_nodes[idx].free = false;
+    _heap_by_va[base] = idx;
+
     if (chunk > sz) {
-        const size_t rem_pos = pos + 1u;
-        _heap_blocks.insert(_heap_blocks.begin() + static_cast<ptrdiff_t>(rem_pos), {base + sz, chunk - sz, true});
-        ++_heap_free_count;
-        if (rem_pos + 1u < _heap_blocks.size() && _heap_blocks[rem_pos + 1u].free &&
-            static_cast<uint64_t>(_heap_blocks[rem_pos].va) + _heap_blocks[rem_pos].size == _heap_blocks[rem_pos + 1u].va) {
-            _heap_blocks[rem_pos].size += _heap_blocks[rem_pos + 1u].size;
-            _heap_blocks.erase(_heap_blocks.begin() + static_cast<ptrdiff_t>(rem_pos + 1u));
-            --_heap_free_count;
+        const uint32_t ridx = heap_new_node();
+        const uint32_t rva = base + sz;
+        uint32_t rsz = chunk - sz;
+        _heap_nodes[ridx].va = rva;
+        _heap_nodes[ridx].size = rsz;
+        _heap_nodes[ridx].prev_phys = idx;
+        _heap_nodes[ridx].free = true;
+        _heap_nodes[idx].next_phys = ridx;
+        _heap_by_va[rva] = ridx;
+        // Coalesce right if another free chunk happens to start right at base + chunk
+        auto it_next = _heap_by_va.find(base + chunk);
+        if (it_next != _heap_by_va.end()) {
+            const uint32_t nidx = it_next->second;
+            if (_heap_nodes[nidx].free && _heap_nodes[nidx].prev_phys == kHeapNoNode) {
+                heap_free_unlink(nidx);
+                const uint32_t nnext = _heap_nodes[nidx].next_phys;
+                _heap_nodes[ridx].size += _heap_nodes[nidx].size;
+                _heap_nodes[ridx].next_phys = nnext;
+                if (nnext != kHeapNoNode) _heap_nodes[nnext].prev_phys = ridx;
+                _heap_by_va.erase(it_next);
+                heap_release_node(nidx);
+            }
         }
-        _heap_cursor = rem_pos;
-    } else {
-        _heap_cursor = pos;
+        heap_free_link(ridx);
     }
+    if (zero) memset(_base + base, 0, sz);
     return base;
 }
 
@@ -420,29 +505,37 @@ uint32_t Win::heap_realloc(uint32_t va, uint32_t new_size, bool zero) {
     const uint64_t sz64 = new_size == 0 ? 16ull : ((static_cast<uint64_t>(new_size) + 15ull) & ~15ull);
     if (sz64 > 0xFFFFF000ull || sz64 > _arena_size) return 0;
     const uint32_t want = static_cast<uint32_t>(sz64);
-    auto it = std::lower_bound(_heap_blocks.begin(), _heap_blocks.end(), va,
-                               [](const HeapBlock& b, uint32_t v) { return b.va < v; });
-    if (it == _heap_blocks.end() || it->va != va || it->free) return 0;
-    const uint32_t old_sz = it->size;
+    auto it = _heap_by_va.find(va);
+    if (it == _heap_by_va.end()) return 0;
+    const uint32_t idx = it->second;
+    if (_heap_nodes[idx].free) return 0;
+    const uint32_t old_sz = _heap_nodes[idx].size;
     if (old_sz >= want) return va;
-    // Fast in-place expansion into immediately following free block
-    const size_t i = static_cast<size_t>(it - _heap_blocks.begin());
-    if (i + 1u < _heap_blocks.size() && _heap_blocks[i + 1u].free &&
-        static_cast<uint64_t>(_heap_blocks[i].va) + old_sz == _heap_blocks[i + 1u].va) {
+
+    // Fast O(1) in-place expansion into immediately following free physical block
+    const uint32_t nxt = _heap_nodes[idx].next_phys;
+    if (nxt != kHeapNoNode && _heap_nodes[nxt].free &&
+        static_cast<uint64_t>(va) + old_sz == _heap_nodes[nxt].va) {
         const uint32_t need = want - old_sz;
-        if (_heap_blocks[i + 1u].size >= need) {
-            const uint32_t rem = _heap_blocks[i + 1u].size - need;
+        if (_heap_nodes[nxt].size >= need) {
+            heap_free_unlink(nxt);
+            const uint32_t rem = _heap_nodes[nxt].size - need;
             if (rem >= 32u) {
-                _heap_blocks[i].size = want;
-                _heap_blocks[i + 1u].va += need;
-                _heap_blocks[i + 1u].size = rem;
+                _heap_by_va.erase(_heap_nodes[nxt].va);
+                _heap_nodes[idx].size = want;
+                _heap_nodes[nxt].va += need;
+                _heap_nodes[nxt].size = rem;
+                _heap_by_va[_heap_nodes[nxt].va] = nxt;
+                heap_free_link(nxt);
             } else {
-                _heap_blocks[i].size += _heap_blocks[i + 1u].size;
-                _heap_blocks.erase(_heap_blocks.begin() + static_cast<ptrdiff_t>(i + 1u));
-                --_heap_free_count;
-                if (_heap_cursor >= _heap_blocks.size()) _heap_cursor = 0;
+                const uint32_t nnext = _heap_nodes[nxt].next_phys;
+                _heap_nodes[idx].size += _heap_nodes[nxt].size;
+                _heap_nodes[idx].next_phys = nnext;
+                if (nnext != kHeapNoNode) _heap_nodes[nnext].prev_phys = idx;
+                _heap_by_va.erase(_heap_nodes[nxt].va);
+                heap_release_node(nxt);
             }
-            if (zero) memset(_base + va + old_sz, 0, _heap_blocks[i].size - old_sz);
+            if (zero) memset(_base + va + old_sz, 0, _heap_nodes[idx].size - old_sz);
             return va;
         }
     }
@@ -455,33 +548,44 @@ uint32_t Win::heap_realloc(uint32_t va, uint32_t new_size, bool zero) {
 
 bool Win::heap_free(uint32_t va) {
     if (!va) return true;
-    auto it = std::lower_bound(_heap_blocks.begin(), _heap_blocks.end(), va,
-                               [](const HeapBlock& b, uint32_t v) { return b.va < v; });
-    if (it == _heap_blocks.end() || it->va != va || it->free) return false;
-    size_t i = static_cast<size_t>(it - _heap_blocks.begin());
-    _heap_blocks[i].free = true;
-    ++_heap_free_count;
-    if (i + 1u < _heap_blocks.size() && _heap_blocks[i + 1u].free &&
-        static_cast<uint64_t>(_heap_blocks[i].va) + _heap_blocks[i].size == _heap_blocks[i + 1u].va) {
-        _heap_blocks[i].size += _heap_blocks[i + 1u].size;
-        _heap_blocks.erase(_heap_blocks.begin() + static_cast<ptrdiff_t>(i + 1u));
-        --_heap_free_count;
+    auto it = _heap_by_va.find(va);
+    if (it == _heap_by_va.end()) return false;
+    uint32_t idx = it->second;
+    if (_heap_nodes[idx].free) return false;
+    _heap_nodes[idx].free = true;
+
+    // Coalesce with immediately following free block
+    const uint32_t nxt = _heap_nodes[idx].next_phys;
+    if (nxt != kHeapNoNode && _heap_nodes[nxt].free &&
+        static_cast<uint64_t>(_heap_nodes[idx].va) + _heap_nodes[idx].size == _heap_nodes[nxt].va) {
+        heap_free_unlink(nxt);
+        const uint32_t nnext = _heap_nodes[nxt].next_phys;
+        _heap_nodes[idx].size += _heap_nodes[nxt].size;
+        _heap_nodes[idx].next_phys = nnext;
+        if (nnext != kHeapNoNode) _heap_nodes[nnext].prev_phys = idx;
+        _heap_by_va.erase(_heap_nodes[nxt].va);
+        heap_release_node(nxt);
     }
-    if (i > 0u && _heap_blocks[i - 1u].free &&
-        static_cast<uint64_t>(_heap_blocks[i - 1u].va) + _heap_blocks[i - 1u].size == _heap_blocks[i].va) {
-        _heap_blocks[i - 1u].size += _heap_blocks[i].size;
-        _heap_blocks.erase(_heap_blocks.begin() + static_cast<ptrdiff_t>(i));
-        --_heap_free_count;
-        --i;
+    // Coalesce with immediately preceding free block
+    const uint32_t prv = _heap_nodes[idx].prev_phys;
+    if (prv != kHeapNoNode && _heap_nodes[prv].free &&
+        static_cast<uint64_t>(_heap_nodes[prv].va) + _heap_nodes[prv].size == _heap_nodes[idx].va) {
+        heap_free_unlink(prv);
+        const uint32_t inext = _heap_nodes[idx].next_phys;
+        _heap_nodes[prv].size += _heap_nodes[idx].size;
+        _heap_nodes[prv].next_phys = inext;
+        if (inext != kHeapNoNode) _heap_nodes[inext].prev_phys = prv;
+        _heap_by_va.erase(_heap_nodes[idx].va);
+        heap_release_node(idx);
+        idx = prv;
     }
-    if (_heap_cursor >= _heap_blocks.size() || i < _heap_cursor) _heap_cursor = i;
+    heap_free_link(idx);
     return true;
 }
 
 uint32_t Win::heap_size(uint32_t va) const {
-    auto it = std::lower_bound(_heap_blocks.begin(), _heap_blocks.end(), va,
-                               [](const HeapBlock& b, uint32_t v) { return b.va < v; });
-    if (it != _heap_blocks.end() && it->va == va && !it->free) return it->size;
+    auto it = _heap_by_va.find(va);
+    if (it != _heap_by_va.end() && !_heap_nodes[it->second].free) return _heap_nodes[it->second].size;
     return 0;
 }
 

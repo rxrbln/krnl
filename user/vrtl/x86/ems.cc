@@ -383,6 +383,7 @@ bool Ems::set(const Map& map) {
         const uint64_t at = linear(kFrame, 0) + uint64_t{i} * kPage;
         if (!(page == kNone ? _vm.map(at, kPage, true) : _vm.show(at, kPage, _memory, uint64_t{page} * kPage))) return false;
         _map.pages[i] = page;
+        note_dirty(at, kPage);
     }
     return true;
 }

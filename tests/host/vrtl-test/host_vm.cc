@@ -47,11 +47,11 @@ bool Vm::create_memory(uint64_t bytes, Memory& m) {
     m = {static_cast<uint8_t*>(calloc(1, bytes)), bytes, 1};
     return m.host;
 }
-bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset, bool) {
+bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset, bool writable) {
     if (!m.host || bytes == 0 || bytes > m.bytes || offset > m.bytes - bytes) return false;
     hide(gpa);
     if (_shown_count >= kMaxShown) return false;
-    _shown[_shown_count++] = {gpa, bytes, m.host + offset};
+    _shown[_shown_count++] = {gpa, bytes, m.host + offset, static_cast<uint8_t>(writable ? 1u : 0u)};
     _shown_seq += 2u;
     ++_map_gen;
     return true;

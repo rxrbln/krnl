@@ -38,8 +38,23 @@ Value Lowering::load_flag_slot(uint32_t i) { return _fast_tier ? kept(flag_slot_
 void Lowering::store_flag_slot(uint32_t i, Value v) { _fast_tier ? keep(flag_slot_bytes(i), kFlagOffset[i], v) : _b.store(flag_slot_bytes(i), _flag_slot[i], v); }
 
 void Lowering::flush_flags() {
-    const Flags& f = _env.flags;
     if (!_env.flags_dirty) return;
+    if (_env.sel_flags.active) {
+        const Value c = _env.sel_flags.cond;
+        const Flags& t = _env.sel_flags.t;
+        const Flags& n = _env.sel_flags.n;
+        const Value th = _b.c(static_cast<uint32_t>(t.op) | static_cast<uint32_t>(t.size) << 8);
+        const Value nh = _b.c(static_cast<uint32_t>(n.op) | static_cast<uint32_t>(n.size) << 8);
+        const Value z = _b.wide ? _b.c64(0) : _b.c(0);
+        store_flag_slot(0, _b.select(c, th, nh));
+        store_flag_slot(1, _b.select(c, t.a ? t.a : z, n.a ? n.a : z));
+        store_flag_slot(2, _b.select(c, t.b ? t.b : z, n.b ? n.b : z));
+        store_flag_slot(3, _b.select(c, t.c ? t.c : z, n.c ? n.c : z));
+        _env.sel_flags = {};
+        _env.flags_dirty = false;
+        return;
+    }
+    const Flags& f = _env.flags;
     store_flag_slot(0, _b.c(static_cast<uint32_t>(f.op) | static_cast<uint32_t>(f.size) << 8));
     if (f.a) store_flag_slot(1, f.a);
     if (f.b) store_flag_slot(2, f.b);
@@ -86,7 +101,7 @@ void Lowering::flush(bool keep_flags) {
         if (_env.dirty >> i & 1u) store_gpr_slot(i, _env.gpr[i]);
     _env.dirty = 0;
     if (keep_flags) flush_flags();
-    else _env.flags_dirty = false, _env.flags_settled = false;
+    else _env.sel_flags = {}, _env.flags_dirty = false, _env.flags_settled = false;
     flush_x87();
 }
 
@@ -97,6 +112,17 @@ void Lowering::sync_flags() {
         return;
     }
     if (_env.flags_dirty) {
+        if (_env.sel_flags.active) {
+            flush_flags();
+            if (_writes_flags) {
+                const uint32_t fb = flag_bytes();
+                keep(4, offsetof(JitState, flags), _b.load(4, _flag_slot[0]));
+                keep(fb, offsetof(JitState, a), _b.load(fb, _flag_slot[1]));
+                keep(fb, offsetof(JitState, b), _b.load(fb, _flag_slot[2]));
+                keep(fb, offsetof(JitState, c), _b.load(fb, _flag_slot[3]));
+            }
+            return;
+        }
         const Flags& f = _env.flags;
         const uint32_t fb = flag_bytes();
         const Value hdr = _b.c(static_cast<uint32_t>(f.op) | static_cast<uint32_t>(f.size) << 8);
@@ -209,6 +235,8 @@ void Lowering::sync_slots_to_state(bool sync_budget, bool sync_pinned) {
         for (uint32_t i = 0; i < kGprs; ++i) {
             if (_xmm_slots_written >> i & 1u)
                 _b.fstore(8, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u)), _b.fload(8, _xmm_slot[i]));
+            else if (_xmm_ss_written >> i & 1u)
+                _b.fstore(4, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u)), _b.fload(4, _xmm_slot[i]));
             else if (_xmm_v128_written >> i & 1u)
                 _b.vstore(IT_V32, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u)), _b.vload(IT_V32, _xmm_slot[i]));
         }
@@ -260,6 +288,8 @@ void Lowering::sync_state(bool sync_budget, bool sync_pinned) {
     for (uint32_t i = 0; i < kGprs; ++i) {
         if (_xmm_slots_written >> i & 1u)
             _b.fstore(8, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u)), _b.fload(8, _xmm_slot[i]));
+        else if (_xmm_ss_written >> i & 1u)
+            _b.fstore(4, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u)), _b.fload(4, _xmm_slot[i]));
         else if (_xmm_v128_written >> i & 1u)
             _b.vstore(IT_V32, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u)), _b.vload(IT_V32, _xmm_slot[i]));
     }
@@ -603,6 +633,8 @@ void Lowering::step(const JitInsn& n) {
         for (uint32_t i = 0; i < kGprs; ++i) {
             if (_xmm_slots_mask >> i & 1u)
                 _b.fstore(8, _xmm_slot[i], _b.fload(8, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u))));
+            else if (_xmm_ss_mask >> i & 1u)
+                _b.fstore(4, _xmm_slot[i], _b.fload(4, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u))));
             else if (_xmm_v128_mask >> i & 1u)
                 _b.vstore(IT_V32, _xmm_slot[i], _b.vload(IT_V32, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u))));
         }
@@ -695,7 +727,159 @@ Block* Lowering::edge_bb(int32_t to, uint64_t rip, uint32_t cost, uint64_t from_
     return tr;
 }
 
+bool Lowering::try_fold_branch(Value k, bool flip, const JitBlock& b, uint64_t from_rip, uint32_t cost) {
+    if (_fast_tier || b.taken < 0 || b.next < 0) return false;
+    auto arm_target = [&](int32_t bi, int32_t& join_out, uint64_t& join_rip_out, uint32_t& exec_count_out) -> bool {
+        const JitBlock& ab = _region.blocks[static_cast<uint32_t>(bi)];
+        if (ab.edges != 1 || ab.loop != 0 || ab.count == 0 || ab.count > 3u) return false;
+        const JitInsn& last = _region.insns[ab.first + ab.count - 1u];
+        const Flow lf = region_flow(last.in);
+        if (lf == Flow::kJump) {
+            if (ab.taken < 0 || ab.count > 3u) return false;
+            join_out = ab.taken, join_rip_out = ab.taken_rip, exec_count_out = ab.count - 1u;
+        } else if (lf == Flow::kPlain) {
+            if (ab.next < 0 || ab.count > 2u) return false;
+            join_out = ab.next, join_rip_out = ab.next_rip, exec_count_out = ab.count;
+        } else {
+            return false;
+        }
+        return exec_count_out <= 2u;
+    };
+    auto is_pure_reg_insn = [&](const JitInsn& ji) -> bool {
+        if (ji.patched) return false;
+        const Insn& x = ji.in;
+        if (region_flow(x) != Flow::kPlain) return false;
+        const uint32_t op = x.op, which = x.reg & 7u;
+        if (op < 0x40 && (op & 7u) < 6) {
+            const uint32_t kind = op >> 3;
+            return kind != 2 && kind != 3 && ((op & 4u) || x.mod == 3);
+        }
+        if (op == 0x80 || op == 0x81 || op == 0x83) return x.mod == 3 && which != 2 && which != 3;
+        if (op == 0x84 || op == 0x85 || op == 0x88 || op == 0x89 || op == 0x8A || op == 0x8B || op == 0xA8 || op == 0xA9)
+            return (op == 0xA8 || op == 0xA9) || x.mod == 3;
+        if (op == 0x8D) return x.mod != 3;
+        if (op >= 0xB0 && op <= 0xBF) return true;
+        if (op == 0x63 && _mode64) return x.mod == 3;
+        if (op == 0x69 || op == 0x6B) return x.mod == 3 && (x.size != 8 || _has_mulhs);
+        if ((op == 0xC0 || op == 0xC1 || op == 0xD0 || op == 0xD1) && x.mod == 3 && which >= 4) {
+            const uint32_t smask = x.size == 8 ? 63u : 31u;
+            const uint32_t by = op < 0xD0 ? static_cast<uint32_t>(x.imm) & smask : 1u;
+            return by > 0 && by < x.size * 8u;
+        }
+        if ((op == 0xF6 || op == 0xF7) && x.mod == 3 && (which <= 3 || (which <= 5 && (x.size != 8 || _has_mulhs)))) return true;
+        if ((op & ~0xFFu) == kOp0F) {
+            const uint32_t o2 = op & 0xFFu;
+            if (o2 == 0xAF && x.mod == 3 && (x.size != 8 || _has_mulhs)) return true;
+            if ((o2 == 0xB6 || o2 == 0xB7 || o2 == 0xBE || o2 == 0xBF) && x.mod == 3) return true;
+            if ((o2 & 0xF8u) == 0xC8 && (x.size == 4 || x.size == 8)) return true;
+        }
+        return false;
+    };
+    auto check_arm = [&](int32_t bi, uint32_t n) -> bool {
+        const JitBlock& ab = _region.blocks[static_cast<uint32_t>(bi)];
+        for (uint32_t i = 0; i < n; ++i)
+            if (!is_pure_reg_insn(_region.insns[ab.first + i])) return false;
+        return true;
+    };
+
+    int32_t join_blk = -1;
+    uint64_t join_rip = 0;
+    int32_t t_arm = -1, n_arm = -1;
+    uint32_t t_cnt = 0, n_cnt = 0;
+
+    int32_t tj = -1, nj = -1;
+    uint64_t tr = 0, nr = 0;
+    uint32_t tc = 0, nc = 0;
+    const bool t_ok = arm_target(b.taken, tj, tr, tc);
+    const bool n_ok = arm_target(b.next, nj, nr, nc);
+    if (t_ok && n_ok && tj == nj) {
+        join_blk = tj, join_rip = tr, t_arm = b.taken, n_arm = b.next, t_cnt = tc, n_cnt = nc;
+    } else if (t_ok && tj == b.next) {
+        join_blk = b.next, join_rip = b.next_rip, t_arm = b.taken, t_cnt = tc;
+    } else if (n_ok && nj == b.taken) {
+        join_blk = b.taken, join_rip = b.taken_rip, n_arm = b.next, n_cnt = nc;
+    } else {
+        return false;
+    }
+    const uint32_t ji = static_cast<uint32_t>(join_blk);
+    if (_blocks[ji] || join_rip <= from_rip) return false;
+    // Only fold when flags are NOT read on the normal path after join (e.g., dead except for cold retry).
+    if (_block_in_live_normal[ji] != 0) return false;
+    if (t_arm >= 0 && !check_arm(t_arm, t_cnt)) return false;
+    if (n_arm >= 0 && !check_arm(n_arm, n_cnt)) return false;
+    // Pre-verify that if flags are needed for cold retry in join, both arms will have a concrete FlagOp.
+    const bool need_retry_flags = _block_in_live[ji] != 0;
+    if (need_retry_flags && (t_arm < 0 || n_arm < 0) && _env.flags.op == FlagOp::kNone) return false;
+
+    // Pre-load any GPRs potentially touched by either arm so both arms and merge share the base value.
+    const Value cond = flip ? _b.flip(k) : k;
+    for (uint32_t i = 0; i < gpr_count(); ++i)
+        if ((_used_gprs >> i & 1u) && !_env.gpr[i]) _env.gpr[i] = load_gpr_slot(i);
+    const Env base_env = _env;
+    const JitInsn* const saved_insn = _insn;
+
+    bool arm_ok = true;
+    auto run_arm = [&](int32_t bi, uint32_t cnt) -> Env {
+        _env = base_env;
+        if (bi < 0) return _env;
+        const JitBlock& ab = _region.blocks[static_cast<uint32_t>(bi)];
+        const uint8_t lf = need_retry_flags ? kAllFlags : 0u;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            const uint32_t k_idx = ab.first + i;
+            const JitInsn& ji_insn = _region.insns[k_idx];
+            _insn = &ji_insn;
+            const bool handled = (ji_insn.in.op & ~0xFFu) == kOp0F ? plain_0f(ji_insn, lf) : plain(ji_insn, lf);
+            if (!handled) {
+                arm_ok = false;
+                return _env;
+            }
+        }
+        return _env;
+    };
+
+    const Env env_t = run_arm(t_arm, t_cnt);
+    const Env env_n = arm_ok ? run_arm(n_arm, n_cnt) : base_env;
+    _insn = saved_insn;
+
+    if (!arm_ok || (need_retry_flags && (env_t.flags.op == FlagOp::kNone || env_n.flags.op == FlagOp::kNone))) {
+        // Fallback if an arm could not be lowered or did not set flags and base_env had none.
+        _env = base_env;
+        return false;
+    }
+
+    _env = base_env;
+    for (uint32_t i = 0; i < gpr_count(); ++i) {
+        if (env_t.gpr[i] != env_n.gpr[i]) {
+            _env.gpr[i] = _b.select(cond, env_t.gpr[i], env_n.gpr[i]);
+            _env.dirty = static_cast<uint16_t>(_env.dirty | (1u << i));
+        }
+    }
+    if (need_retry_flags) {
+        _env.flags = {};
+        _env.reach_flags = {};
+        _env.sel_flags = {cond, env_t.flags, env_n.flags, true};
+        _env.flags_dirty = true;
+        _env.flags_settled = false;
+    } else {
+        _env.flags = {};
+        _env.sel_flags = {};
+        _env.flags_dirty = false;
+        _env.flags_settled = false;
+    }
+
+    // If join only had these two incoming edges, fold it straight through without a join flush!
+    if (_region.blocks[ji].edges == 2u && !(ji == 0 && _self_reentry)) {
+        _folded_join[ji] = 1;
+        _b.br(target(join_blk, join_rip, cost));
+    } else {
+        flush(_block_in_live[ji] != 0);
+        _b.br(target(join_blk, join_rip, cost));
+    }
+    return true;
+}
+
 void Lowering::emit_branch(Value k, bool flip, const JitBlock& b, uint64_t from_rip, uint32_t cost) {
+    if (try_fold_branch(k, flip, b, from_rip, cost)) return;
     const bool t_back = b.taken >= 0 && b.taken_rip <= from_rip && _region.blocks[static_cast<uint32_t>(b.taken)].loop != 0;
     const bool n_back = b.next >= 0 && b.next_rip <= from_rip && _region.blocks[static_cast<uint32_t>(b.next)].loop != 0;
     if (!t_back && !n_back && joins(b.taken) && joins(b.next) &&
@@ -853,7 +1037,7 @@ void Lowering::analyze() {
         return static_cast<uint16_t>(1u << (r & 15u));
     };
 
-    uint16_t used = 0, written = 0, xmm_sd_used = 0, xmm_sd_written = 0, xmm_v128_used = 0, xmm_v128_written = 0;
+    uint16_t used = 0, written = 0, xmm_sd_used = 0, xmm_sd_written = 0, xmm_ss_used = 0, xmm_ss_written = 0, xmm_v128_used = 0, xmm_v128_written = 0;
     uint16_t xmm_copy_used = 0, xmm_copy_written = 0, xmm_zero_written = 0, xmm_other = 0;
     uint8_t seg_written = 0, used_segs = 0;
     bool uses_mem = false, writes_mem = false, uses_flags = false, writes_flags = false, uses_x87 = false, writes_x87_cw = false, uses_x87_round = false;
@@ -1005,6 +1189,8 @@ void Lowering::analyze() {
                 const bool reg_is_gpr = op2 == 0x2C || op2 == 0x50 || op2 == 0xD7 || op2 == 0x72 || op2 == 0x73;
                 const bool sd_arith = f2 && (op2 == 0x10 || op2 == 0x11 || op2 == 0x2A || op2 == 0x2C || op2 == 0x51 || op2 == 0x58 || op2 == 0x59 || op2 == 0x5C || op2 == 0x5D || op2 == 0x5E || op2 == 0x5F);
                 const bool sd_cmp = p66 && (op2 == 0x2E || op2 == 0x2F);
+                const bool ss_arith = f3 && (op2 == 0x10 || op2 == 0x11 || op2 == 0x2A || op2 == 0x2C || op2 == 0x51 || op2 == 0x58 || op2 == 0x59 || op2 == 0x5C || op2 == 0x5D || op2 == 0x5E || op2 == 0x5F);
+                const bool ss_cmp = !p66 && !f2 && !f3 && (op2 == 0x2E || op2 == 0x2F);
                 const bool self_zero = ((op2 == 0x57 && !f2 && !f3) || (op2 == 0xEF && p66)) && in.mod == 3 && rb == rmb;
                 const bool reg_mov = (op2 == 0x28 || op2 == 0x29) && !f2 && !f3 && in.mod == 3;
                 const bool is_v128_op = _has_v128 && (
@@ -1026,6 +1212,11 @@ void Lowering::analyze() {
                     if (in.mod == 3 && op2 != 0x2A) xmm_sd_used |= rmb;
                     if (sd_arith && op2 != 0x11 && !reg_is_gpr) xmm_sd_written |= rb;
                     else if (f2 && op2 == 0x11 && in.mod == 3) xmm_sd_written |= rmb;
+                } else if (ss_arith || ss_cmp) {
+                    if (!reg_is_gpr) xmm_ss_used |= rb;
+                    if (in.mod == 3 && op2 != 0x2A) xmm_ss_used |= rmb;
+                    if (ss_arith && op2 != 0x11 && !reg_is_gpr) xmm_ss_written |= rb;
+                    else if (f3 && op2 == 0x11 && in.mod == 3) xmm_ss_written |= rmb;
                 } else if (is_v128_op) {
                     if (!reg_is_gpr) xmm_v128_used |= rb;
                     if (in.mod == 3) xmm_v128_used |= rmb;
@@ -1414,6 +1605,31 @@ void Lowering::analyze() {
     }
 
     _block_in_live = std::move(in_live);
+    _folded_join.assign(nblocks, 0);
+
+    // Normal-path flag liveness (excluding cold retry exits) for diamond if-conversion.
+    std::vector<uint8_t> in_norm(nblocks, 0);
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t bi = nblocks; bi-- > 0;) {
+            const JitBlock& b = _region.blocks[bi];
+            const Flow fl = region_flow(_region.insns[b.first + b.count - 1u].in);
+            uint8_t live = 0;
+            if (fl == Flow::kLeave) {
+                live = b.taken >= 0 ? in_norm[static_cast<size_t>(b.taken)] : kAllFlags;
+            } else {
+                if (fl == Flow::kBranch || fl == Flow::kJump) live |= b.taken < 0 ? kAllFlags : in_norm[static_cast<size_t>(b.taken)];
+                if (fl == Flow::kBranch || fl == Flow::kPlain) live |= b.next < 0 ? kAllFlags : in_norm[static_cast<size_t>(b.next)];
+            }
+            for (uint32_t k = b.first + b.count; k-- > b.first;) {
+                const Info& inf = info[k];
+                if (inf.calls_step) live = kAllFlags;
+                else live = static_cast<uint8_t>((live & ~inf.writes) | inf.reads);
+            }
+            if (live != in_norm[bi]) in_norm[bi] = live, changed = true;
+        }
+    }
+    _block_in_live_normal = std::move(in_norm);
 
     // Forward fixed-point reaching-FlagOp analysis across region blocks so join blocks
     // whose predecessors all agree on the same FlagOp skip the dynamic dispatch ladder.
@@ -1536,10 +1752,13 @@ void Lowering::analyze() {
     _written_gprs = written;
     _seg_written = (_shape.direct & 64u) ? seg_written : 0u;
     _used_segs = used_segs;
-    const uint16_t sd_all = static_cast<uint16_t>((xmm_sd_used | (xmm_sd_used ? (xmm_copy_used | xmm_zero_written) : 0u)) & ~(xmm_v128_used | xmm_other));
-    const uint16_t v128_all = _has_v128 ? static_cast<uint16_t>((xmm_v128_used | (xmm_v128_used ? (xmm_copy_used | xmm_zero_written) : 0u)) & ~(xmm_sd_used | xmm_other | sd_all)) : 0u;
+    const uint16_t sd_all = static_cast<uint16_t>((xmm_sd_used | (xmm_sd_used ? (xmm_copy_used | xmm_zero_written) : 0u)) & ~(xmm_ss_used | xmm_v128_used | xmm_other));
+    const uint16_t ss_all = static_cast<uint16_t>((xmm_ss_used | (xmm_ss_used ? (xmm_copy_used | xmm_zero_written) : 0u)) & ~(xmm_sd_used | xmm_v128_used | xmm_other | sd_all));
+    const uint16_t v128_all = _has_v128 ? static_cast<uint16_t>((xmm_v128_used | (xmm_v128_used ? (xmm_copy_used | xmm_zero_written) : 0u)) & ~(xmm_sd_used | xmm_ss_used | xmm_other | sd_all | ss_all)) : 0u;
     _xmm_slots_mask = _fast_tier ? 0u : sd_all;
     _xmm_slots_written = static_cast<uint16_t>((xmm_sd_written | xmm_copy_written | xmm_zero_written) & _xmm_slots_mask);
+    _xmm_ss_mask = _fast_tier ? 0u : ss_all;
+    _xmm_ss_written = static_cast<uint16_t>((xmm_ss_written | xmm_copy_written | xmm_zero_written) & _xmm_ss_mask);
     _xmm_v128_mask = _fast_tier ? 0u : v128_all;
     _xmm_v128_written = static_cast<uint16_t>((xmm_v128_written | xmm_copy_written | xmm_zero_written) & _xmm_v128_mask);
     _uses_mem = uses_mem;
@@ -1890,6 +2109,7 @@ void Lowering::run() {
             if (_used_gprs >> i & 1u) _gpr_slot[i] = _b.slot(gb, gb);
         for (uint32_t i = 0; i < kGprs; ++i) {
             if (_xmm_slots_mask >> i & 1u) _xmm_slot[i] = _b.slot(8, 8);
+            else if (_xmm_ss_mask >> i & 1u) _xmm_slot[i] = _b.slot(4, 4);
             else if (_xmm_v128_mask >> i & 1u) _xmm_slot[i] = _b.slot(16, 16);
         }
         _budget_slot = _b.slot(4, 4);
@@ -1985,6 +2205,8 @@ void Lowering::run() {
         for (uint32_t i = 0; i < kGprs; ++i) {
             if (_xmm_slots_mask >> i & 1u)
                 _b.fstore(8, _xmm_slot[i], _b.fload(8, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u))));
+            else if (_xmm_ss_mask >> i & 1u)
+                _b.fstore(4, _xmm_slot[i], _b.fload(4, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u))));
             else if (_xmm_v128_mask >> i & 1u)
                 _b.vstore(IT_V32, _xmm_slot[i], _b.vload(IT_V32, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u))));
         }

@@ -77,10 +77,16 @@ private:
     };
     static constexpr uint32_t kAddrCache = 4;
     // Values of the registers that differ from the state or that code has read
+    struct SelFlags {
+        Value cond = nullptr;
+        Flags t{}, n{};
+        bool active = false;
+    };
     struct Env {
         Value gpr[kGprs]{};
         uint16_t dirty = 0;
         Flags flags{};
+        SelFlags sel_flags{};
         FlagSummary reach_flags{};
         bool flags_dirty = false;
         bool flags_settled = false;
@@ -202,7 +208,8 @@ private:
 
     // Flags (jit_flags.cc)
     void set_flags(const Flags& flags) {
-        if (flags.op == FlagOp::kNone && _env.flags_settled && !_env.flags_dirty) return;
+        if (flags.op == FlagOp::kNone && _env.flags_settled && !_env.flags_dirty && !_env.sel_flags.active) return;
+        _env.sel_flags = {};
         _env.flags = flags;
         _env.reach_flags = {};
         _env.flags_dirty = true;
@@ -245,7 +252,13 @@ private:
     // Control flow
     void block(uint32_t i);
     void end(const JitBlock& b, const JitInsn& n);
-    bool joins(int32_t block) const { return block >= 0 && (_region.blocks[static_cast<uint32_t>(block)].edges > 1 || (block == 0 && _self_reentry)); }
+    bool try_fold_branch(Value k, bool flip, const JitBlock& b, uint64_t from_rip, uint32_t cost);
+    bool joins(int32_t block) const {
+        if (block < 0) return false;
+        const uint32_t idx = static_cast<uint32_t>(block);
+        if (idx < _folded_join.size() && _folded_join[idx]) return false;
+        return _region.blocks[idx].edges > 1 || (block == 0 && _self_reentry);
+    }
     Block* edge_bb(int32_t to, uint64_t rip, uint32_t cost, uint64_t from_rip);
     void emit_branch(Value k, bool flip, const JitBlock& b, uint64_t from_rip, uint32_t cost);
     void leave(Value rip, uint32_t chain_cost, bool is_ret = false);
@@ -277,13 +290,13 @@ private:
     Value _flag_slot[4]{};
     Value _direct_ram = nullptr, _arena_size = nullptr, _arena_end4 = nullptr, _direct_end = nullptr, _high_end = nullptr, _high_span = nullptr, _page_map = nullptr, _vga_direct = nullptr, _vga_base = nullptr, _vga_all_planes = nullptr, _vga_limit[3]{}, _lines_base = nullptr;
     Value _seg_first[6]{}, _seg_base[6]{}, _seg_load_end[6]{}, _seg_store_end[6]{};
-    uint16_t _used_gprs = 0xFFFF, _written_gprs = 0xFFFF, _xmm_slots_mask = 0, _xmm_slots_written = 0, _xmm_v128_mask = 0, _xmm_v128_written = 0;
+    uint16_t _used_gprs = 0xFFFF, _written_gprs = 0xFFFF, _xmm_slots_mask = 0, _xmm_slots_written = 0, _xmm_ss_mask = 0, _xmm_ss_written = 0, _xmm_v128_mask = 0, _xmm_v128_written = 0;
     uint8_t _seg_written = 0, _used_segs = 0x3Fu, _spilled_unused_pin = 0;
     bool _uses_mem = true, _writes_mem = true, _uses_flags = true, _writes_flags = true, _uses_x87 = false, _writes_x87_cw = false, _uses_x87_round = false, _has_loop = false, _pure_leaf = false, _fast_tier = false, _hoisted_invariant = false, _self_reentry = false;
     HoistedBase _hoisted[kMaxHoisted]{};
     uint32_t _num_hoisted = 0;
     Block *_retry_bb = nullptr, *_chain_bb = nullptr, *_reentry_bb = nullptr;
-    std::vector<uint8_t> _live_flags{}, _block_in_live{};
+    std::vector<uint8_t> _live_flags{}, _block_in_live{}, _block_in_live_normal{}, _folded_join{};
     std::vector<FlagSummary> _block_in_flag{};
     Env _env{};
     std::vector<Block*> _blocks{};

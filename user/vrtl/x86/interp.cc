@@ -665,7 +665,7 @@ uint32_t Interpreter::ram_run(const Insn& in, bool from, uint32_t most) {
     }
     if (!dst) {
         const Page* const t = page(target, true);
-        if (!t || !t->host) return _ok = true, 0u;
+        if (!t || !t->host || !t->write) return _ok = true, 0u;
         const uint32_t to_at = static_cast<uint32_t>(target % kPage);
         dst = t->host + to_at;
         dst_gpa = t->gpa + to_at;
@@ -765,7 +765,7 @@ uint32_t Interpreter::ram_run_rev(const Insn& in, bool from, uint32_t most) {
     }
     if (!dst_hi) {
         const Page* const t = page(target, true);
-        if (!t || !t->host) return _ok = true, 0u;
+        if (!t || !t->host || !t->write) return _ok = true, 0u;
         const uint32_t to_at = static_cast<uint32_t>(target % kPage);
         if (to_at + in.size > kPage) return _ok = true, 0u;
         dst_hi = t->host + to_at;

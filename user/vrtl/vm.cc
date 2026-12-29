@@ -114,6 +114,7 @@ void Vm::hide(uint64_t gpa, uint64_t bytes) {
                 __atomic_store_n(&_shown[j - 1u].gpa, _shown[j].gpa, __ATOMIC_RELAXED);
                 __atomic_store_n(&_shown[j - 1u].bytes, _shown[j].bytes, __ATOMIC_RELAXED);
                 __atomic_store_n(&_shown[j - 1u].host, _shown[j].host, __ATOMIC_RELAXED);
+                __atomic_store_n(&_shown[j - 1u].writable, _shown[j].writable, __ATOMIC_RELAXED);
             }
             __atomic_store_n(&_shown_count, _shown_count - 1u, __ATOMIC_RELAXED);
             continue;
@@ -145,6 +146,7 @@ bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset, bo
     __atomic_store_n(&_shown[_shown_count].gpa, gpa, __ATOMIC_RELAXED);
     __atomic_store_n(&_shown[_shown_count].bytes, bytes, __ATOMIC_RELAXED);
     __atomic_store_n(&_shown[_shown_count].host, m.host + offset, __ATOMIC_RELAXED);
+    __atomic_store_n(&_shown[_shown_count].writable, static_cast<uint8_t>(writable ? 1u : 0u), __ATOMIC_RELAXED);
     __atomic_store_n(&_shown_count, _shown_count + 1u, __ATOMIC_RELAXED);
     __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&_map_gen, 1u, __ATOMIC_RELEASE);

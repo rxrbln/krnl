@@ -1482,6 +1482,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
     auto xmm_off = [](uint32_t idx) { return offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + (idx & 15u) * 16u; };
     auto xmm_ptr = [&](uint32_t idx) { return _b.at(_state, static_cast<uint32_t>(xmm_off(idx))); };
     auto xmm_sd = [&](uint32_t idx) { return (_xmm_slots_mask >> (idx & 15u) & 1u) ? _xmm_slot[idx & 15u] : xmm_ptr(idx); };
+    auto xmm_ss = [&](uint32_t idx) { return (_xmm_ss_mask >> (idx & 15u) & 1u) ? _xmm_slot[idx & 15u] : xmm_ptr(idx); };
     auto xmm_v128 = [&](uint32_t idx) { return (_xmm_v128_mask >> (idx & 15u) & 1u) ? _xmm_slot[idx & 15u] : xmm_ptr(idx); };
     auto zero_q = [&](size_t off) {
         if (_b.wide) keep(8, off, _b.c64(0));
@@ -1542,7 +1543,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
     if ((f2 || f3) && op != 0x5B && op != 0x6F && op != 0x7E && op != 0x7F) {
         const uint32_t fb = f2 ? 8u : 4u;
         const u8 fty = f2 ? IT_F64 : IT_F32;
-        auto dst_fp = [&](uint32_t idx) { return f2 ? xmm_sd(idx) : xmm_ptr(idx); };
+        auto dst_fp = [&](uint32_t idx) { return f2 ? xmm_sd(idx) : xmm_ss(idx); };
         auto load_fp = [&] {
             if (!mem) return _b.fload(fb, dst_fp(rm));
             if (const Value ca = cached_addr(in, fb, false)) return _b.fload(fb, ca);
@@ -1608,9 +1609,9 @@ bool Lowering::plain_sse(const JitInsn& n) {
     }
     if (op == 0x2E || op == 0x2F) { // UCOMISD/SS / COMISD/SS
         const bool is_sd = in.p66;
-        const Value a = _b.fload(is_sd ? 8u : 4u, is_sd ? xmm_sd(r) : xmm_ptr(r));
+        const Value a = _b.fload(is_sd ? 8u : 4u, is_sd ? xmm_sd(r) : xmm_ss(r));
         Value b = nullptr;
-        if (!mem) b = _b.fload(is_sd ? 8u : 4u, is_sd ? xmm_sd(rm) : xmm_ptr(rm));
+        if (!mem) b = _b.fload(is_sd ? 8u : 4u, is_sd ? xmm_sd(rm) : xmm_ss(rm));
         else if (const Value ca = cached_addr(in, is_sd ? 8u : 4u, false)) b = _b.fload(is_sd ? 8u : 4u, ca);
         else b = is_sd ? load_f64(in.seg, offset(in)) : _b.fload(4, access(in.seg, offset(in), 4, false, retry()));
         const Value lt = _b.fcmp(::Op::FLt, a, b);
@@ -1628,6 +1629,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
     if ((op == 0x57 || op == 0xEF) && !mem && r == rm) { // XORPS/PD / PXOR self-zero
         if (_xmm_v128_mask >> r & 1u) _b.vstore(IT_V32, _xmm_slot[r], vsplat(IT_V32, _b.c(0)));
         else if (_xmm_slots_mask >> r & 1u) _b.fstore(8, _xmm_slot[r], _b.f64(0)), zero_q(xmm_off(r) + 8u);
+        else if (_xmm_ss_mask >> r & 1u) _b.fstore(4, _xmm_slot[r], _b.f32(0)), keep(4, xmm_off(r) + 4u, _b.c(0)), zero_q(xmm_off(r) + 8u);
         else zero_q(xmm_off(r)), zero_q(xmm_off(r) + 8u);
         return true;
     }
@@ -2045,20 +2047,37 @@ bool Lowering::plain_sse(const JitInsn& n) {
     if (!mem && (op == 0x28 || op == 0x29)) {
         const uint32_t dst = is_store ? rm : r, src = is_store ? r : rm;
         const bool dst_sd = (_xmm_slots_mask >> dst & 1u) != 0, src_sd = (_xmm_slots_mask >> src & 1u) != 0;
+        const bool dst_ss = (_xmm_ss_mask >> dst & 1u) != 0, src_ss = (_xmm_ss_mask >> src & 1u) != 0;
         const bool dst_v = (_xmm_v128_mask >> dst & 1u) != 0, src_v = (_xmm_v128_mask >> src & 1u) != 0;
-        if (dst_v && src_sd) {
-            _b.fstore(8, xmm_ptr(src), _b.fload(8, _xmm_slot[src]));
+        if (dst_v && (src_sd || src_ss)) {
+            if (src_sd) _b.fstore(8, xmm_ptr(src), _b.fload(8, _xmm_slot[src]));
+            else _b.fstore(4, xmm_ptr(src), _b.fload(4, _xmm_slot[src]));
             _b.vstore(IT_V32, _xmm_slot[dst], _b.vload(IT_V32, xmm_ptr(src)));
             return true;
         }
-        if (src_v && dst_sd) {
+        if (src_v && (dst_sd || dst_ss)) {
             _b.vstore(IT_V32, xmm_ptr(dst), _b.vload(IT_V32, _xmm_slot[src]));
-            _b.fstore(8, _xmm_slot[dst], _b.fload(8, xmm_ptr(dst)));
+            if (dst_sd) _b.fstore(8, _xmm_slot[dst], _b.fload(8, xmm_ptr(dst)));
+            else _b.fstore(4, _xmm_slot[dst], _b.fload(4, xmm_ptr(dst)));
             return true;
         }
-        if (dst_sd || src_sd) {
-            _b.fstore(8, xmm_sd(dst), _b.fload(8, xmm_sd(src)));
-            keep(8, xmm_off(dst) + 8u, kept(8, xmm_off(src) + 8u));
+        if (dst_sd || src_sd || dst_ss || src_ss) {
+            if (src_sd) _b.fstore(8, xmm_ptr(src), _b.fload(8, _xmm_slot[src]));
+            else if (src_ss) _b.fstore(4, xmm_ptr(src), _b.fload(4, _xmm_slot[src]));
+            if (dst_sd && src_sd) {
+                _b.fstore(8, _xmm_slot[dst], _b.fload(8, _xmm_slot[src]));
+                keep(8, xmm_off(dst) + 8u, kept(8, xmm_off(src) + 8u));
+            } else if (dst_ss && src_ss) {
+                _b.fstore(4, _xmm_slot[dst], _b.fload(4, _xmm_slot[src]));
+                keep(4, xmm_off(dst) + 4u, kept(4, xmm_off(src) + 4u));
+                keep(8, xmm_off(dst) + 8u, kept(8, xmm_off(src) + 8u));
+            } else {
+                const Value lo = kept(8, xmm_off(src)), hi = kept(8, xmm_off(src) + 8u);
+                keep(8, xmm_off(dst), lo);
+                keep(8, xmm_off(dst) + 8u, hi);
+                if (dst_sd) _b.fstore(8, _xmm_slot[dst], _b.fload(8, xmm_ptr(dst)));
+                else if (dst_ss) _b.fstore(4, _xmm_slot[dst], _b.fload(4, xmm_ptr(dst)));
+            }
             return true;
         }
     }

@@ -116,6 +116,32 @@ public:
     }
     uint32_t map_generation() const { return __atomic_load_n(&_map_gen, __ATOMIC_ACQUIRE); }
     bool has_shown() const { return __atomic_load_n(&_shown_count, __ATOMIC_ACQUIRE) != 0; }
+    bool is_readonly_shown(uint64_t gpa, uint64_t bytes) const {
+        if (bytes == 0 || gpa > ~uint64_t{0} - bytes) return false;
+        const uint32_t fast_seq = __atomic_load_n(&_shown_seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect((fast_seq & 1u) == 0u && __atomic_load_n(&_shown_count, __ATOMIC_RELAXED) == 0u, 1)) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__builtin_expect(__atomic_load_n(&_shown_seq, __ATOMIC_RELAXED) == fast_seq, 1)) return false;
+        }
+        const uint64_t end = gpa + bytes;
+        for (;;) {
+            const uint32_t seq0 = __atomic_load_n(&_shown_seq, __ATOMIC_ACQUIRE);
+            if (seq0 & 1u) continue;
+            const uint32_t count = __atomic_load_n(&_shown_count, __ATOMIC_RELAXED);
+            bool ro = false;
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint64_t sgpa = __atomic_load_n(&_shown[i].gpa, __ATOMIC_RELAXED);
+                const uint64_t sbytes = __atomic_load_n(&_shown[i].bytes, __ATOMIC_RELAXED);
+                const uint8_t sw = __atomic_load_n(&_shown[i].writable, __ATOMIC_RELAXED);
+                if (!sw && gpa < sgpa + sbytes && sgpa < end) {
+                    ro = true;
+                    break;
+                }
+            }
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&_shown_seq, __ATOMIC_RELAXED) == seq0) return ro;
+        }
+    }
     template <class T> bool put(uint64_t gpa, const T& v) {
         uint8_t* p = at(gpa, sizeof(v));
         if (p) __builtin_memcpy(p, &v, sizeof(v));
@@ -166,6 +192,7 @@ private:
         alignas(8) uint64_t gpa;
         alignas(8) uint64_t bytes;
         uint8_t* host;
+        uint8_t writable;
     };
     int32_t op(abi::VmOp op, void* arg) { return call(_ring, op, arg, 0); }
     void hide(uint64_t gpa, uint64_t bytes = 1);

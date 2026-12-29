@@ -191,9 +191,11 @@ const Interpreter::Page* Interpreter::page(uint64_t va, bool write, bool exec) {
         return nullptr;
     }
     gpa &= ~(kPageBytes - 1u);
-    const bool is_write = (tflags & kTfWrite) != 0, is_global = (tflags & kTfGlobal) != 0, is_exec = (tflags & kTfExec) != 0;
+    bool is_write = (tflags & kTfWrite) != 0;
+    const bool is_global = (tflags & kTfGlobal) != 0, is_exec = (tflags & kTfExec) != 0;
     const uint32_t shift = (tflags >> kTfShiftPos) & 0x3Fu;
     uint8_t* const host = _cpu.device(gpa) ? nullptr : _machine.vm().at(gpa, kPageBytes);
+    if (host && is_write && _machine.vm().has_shown() && _machine.vm().is_readonly_shown(gpa, kPageBytes)) is_write = false;
     if (tflags & kTfNoCache) {
         Page& slot = _user_pages[_user_page_idx];
         _user_page_idx ^= 1u;
@@ -399,6 +401,10 @@ void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
         const uint64_t at = cur % kPageBytes;
         const uint32_t n = kPageBytes - at < bytes - done ? static_cast<uint32_t>(kPageBytes - at) : bytes - done;
         if (p->host) {
+            if (!p->write) {
+                done += n;
+                continue;
+            }
             const uint8_t* const src = reinterpret_cast<const uint8_t*>(&v) + done;
             if (!_jit.code_page(p->gpa)) {
                 memcpy(p->host + at, src, n);
