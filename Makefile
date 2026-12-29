@@ -485,6 +485,12 @@ HAL_DIR   := hal/riscv64/common
 KRNL_BASE := $(if $(filter spacemit-k3,$(PLATFORM)),0x102000000,$(if $(filter visionfive2 mangopi-mq-pro,$(PLATFORM)),0x48000000,$(if $(filter milkv-duos,$(PLATFORM)),0x80200000,0x80400000)))
 endif
 
+# The platforms of an architecture share its objects. Those of ppc64 have different CPUs: the objects for another one go.
+CPU_STAMP := build/$(ARCH)/cpu
+CPU_SYNC  := $(shell mkdir -p $(dir $(CPU_STAMP)); was=$$(cat $(CPU_STAMP) 2>/dev/null); [ "$$was" = "$(strip $(ARCHFLAGS))" ] || { \
+	[ -z "$$was" ] || find build/$(ARCH) -name '*.[oad]' -delete -o -name '*.so' -delete -o -name '*.elf' -delete; \
+	printf '%s\n' "$(strip $(ARCHFLAGS))" > $(CPU_STAMP); })
+
 # VisionFive 2 I2C buses are enabled by default only for that board.
 # Override VF2_I2C=0/1 to disable or enable them explicitly.
 VF2_I2C ?= $(if $(filter visionfive2,$(PLATFORM)),1,0)
