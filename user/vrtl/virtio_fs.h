@@ -15,18 +15,20 @@ namespace vrtl {
 
 class VirtioFs : public VirtioWorkers {
 public:
+    static constexpr uint32_t kMaxQueues = 8;
+
     // Prints why it cannot share the directory.
     static VirtioFs* open(Vm& vm, const ShareSpec& spec, uint32_t queues = 1);
     ~VirtioFs() override { stop(); }
 
 private:
-    static constexpr uint32_t kPage = 4096, kMaxPages = 128, kMaxQueues = 4; // of a read or write
-    static constexpr size_t kMaxFiles = 512, kFdCacheSize = 32, kMaxTotalDirEntries = 131072u;
+    static constexpr uint32_t kPage = 4096, kMaxPages = 128; // of a read or write
+    static constexpr size_t kMaxFiles = 2048, kFdCacheSize = 128, kFdMaskWords = (kFdCacheSize + 63u) / 64u, kMaxTotalDirEntries = 131072u;
 
     struct CachedFd {
         Share::Id id = 0;
         ShareFilePtr file;
-        int8_t prev = -1, next = -1;
+        int16_t prev = -1, next = -1;
     };
 
     VirtioFs(Vm& vm, Share* share, const ShareSpec& spec, uint32_t queues);
@@ -48,9 +50,9 @@ private:
     ShareFilePtr file(uint64_t handle);
     ShareFilePtr open_cached(Share::Id id, int& error);
     void evict_cache(Share::Id id);
-    void clear_cache();
-    void unlink_cache(int8_t idx);
-    void push_front_cache(int8_t idx);
+    int16_t alloc_cache_slot();
+    void unlink_cache(int16_t idx);
+    void push_front_cache(int16_t idx);
     uint64_t add(ShareFilePtr file, int& error);
     void release(uint64_t handle);
 
@@ -63,9 +65,9 @@ private:
     std::unordered_map<uint64_t, ShareFilePtr> _files;
     size_t _dir_entries = 0;
     CachedFd _fd_cache[kFdCacheSize]{};
-    std::unordered_map<Share::Id, int8_t> _fd_cache_map;
-    uint32_t _fd_used_mask = 0;
-    int8_t _fd_head = -1, _fd_tail = -1;
+    std::unordered_map<Share::Id, int16_t> _fd_cache_map;
+    uint64_t _fd_used_mask[kFdMaskWords]{};
+    int16_t _fd_head = -1, _fd_tail = -1;
     uint64_t _next = 1, _cache_gen = 0;
 };
 

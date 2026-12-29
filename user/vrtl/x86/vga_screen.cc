@@ -49,17 +49,29 @@ void VgaScreen::save_patch(int32_t x0, int32_t y0, uint32_t w, uint32_t h) {
     }
     _patch_x = static_cast<uint32_t>(rx0), _patch_y = static_cast<uint32_t>(ry0);
     _patch_w = static_cast<uint32_t>(rx1 - rx0), _patch_h = static_cast<uint32_t>(ry1 - ry0);
-    for (uint32_t r = 0; r < _patch_h; ++r)
-        memcpy(&_saved_patch[size_t{r} * _patch_w], &_picture.pixels[size_t{_patch_y + r} * _picture.width + _patch_x], size_t{_patch_w} * sizeof(uint32_t));
+    if (_picture.is16()) {
+        auto* dst16 = reinterpret_cast<uint16_t*>(_saved_patch);
+        for (uint32_t r = 0; r < _patch_h; ++r)
+            memcpy(&dst16[size_t{r} * _patch_w], &_picture.pixels16[size_t{_patch_y + r} * _picture.width + _patch_x], size_t{_patch_w} * sizeof(uint16_t));
+    } else {
+        for (uint32_t r = 0; r < _patch_h; ++r)
+            memcpy(&_saved_patch[size_t{r} * _patch_w], &_picture.pixels[size_t{_patch_y + r} * _picture.width + _patch_x], size_t{_patch_w} * sizeof(uint32_t));
+    }
     _has_patch = true;
 }
 
 void VgaScreen::restore_patch() {
     if (!_has_patch) return;
     if (_patch_y + _patch_h <= _picture.height && _patch_x + _patch_w <= _picture.width &&
-        _picture.pixels.size() == size_t{_picture.width} * _picture.height) {
-        for (uint32_t r = 0; r < _patch_h; ++r)
-            memcpy(&_picture.pixels[size_t{_patch_y + r} * _picture.width + _patch_x], &_saved_patch[size_t{r} * _patch_w], size_t{_patch_w} * sizeof(uint32_t));
+        _picture.count() == size_t{_picture.width} * _picture.height) {
+        if (_picture.is16()) {
+            const auto* src16 = reinterpret_cast<const uint16_t*>(_saved_patch);
+            for (uint32_t r = 0; r < _patch_h; ++r)
+                memcpy(&_picture.pixels16[size_t{_patch_y + r} * _picture.width + _patch_x], &src16[size_t{r} * _patch_w], size_t{_patch_w} * sizeof(uint16_t));
+        } else {
+            for (uint32_t r = 0; r < _patch_h; ++r)
+                memcpy(&_picture.pixels[size_t{_patch_y + r} * _picture.width + _patch_x], &_saved_patch[size_t{r} * _patch_w], size_t{_patch_w} * sizeof(uint32_t));
+        }
     }
     _has_patch = false;
 }
@@ -75,11 +87,17 @@ bool VgaScreen::show(Machine& machine, uint64_t now, bool changed) {
     _pointer[0] = at[0], _pointer[1] = at[1];
 
     uint32_t dirty_y0 = _picture.height, dirty_y1 = 0;
+    uint64_t dirty_bands = changed ? machine.vga().last_dirty_bands() : 0ull;
     bool cursor_only = false;
     if (changed) {
-        // Freshly rendered full framebuffer: previous patch is obsolete.
-        _has_patch = false;
-    } else if (!_consumed && _picture.pixels.size() == size_t{_picture.width} * _picture.height) {
+        if (dirty_bands != ~0ull && _has_patch) {
+            // Partial VRAM update: restore old cursor patch before drawing new cursor so old cursor isn't baked in!
+            dirty_bands |= dirty_band_bits(_patch_y, _patch_y + _patch_h, _picture.height);
+            restore_patch();
+        } else {
+            _has_patch = false;
+        }
+    } else if (!_consumed && _picture.count() == size_t{_picture.width} * _picture.height) {
         // Cursor-only move (or hide) on an unchanged screen: restore old 16x16 patch instead of re-rendering VGA/VBE.
         cursor_only = true;
         if (_has_patch) {
@@ -92,8 +110,11 @@ bool VgaScreen::show(Machine& machine, uint64_t now, bool changed) {
         machine.vga().render(machine.vm(), now, _picture);
         _consumed = false;
         _has_patch = false;
+        dirty_bands = ~0ull;
     }
 
+    const bool is16 = _picture.is16();
+    const uint16_t white16 = _picture.format == abi::Fmt2d::kXrgb1555 ? 0x7FFFu : 0xFFFFu;
     if (at[0] >= 0) {
         int16_t hot_x = 0, hot_y = 0;
         uint16_t smask[16]{}, cmask[16]{};
@@ -104,10 +125,18 @@ bool VgaScreen::show(Machine& machine, uint64_t now, bool changed) {
                     const int32_t px = at[0] - hot_x + static_cast<int32_t>(col), py = at[1] - hot_y + static_cast<int32_t>(row);
                     if (px < 0 || py < 0 || static_cast<uint32_t>(px) >= _picture.width || static_cast<uint32_t>(py) >= _picture.height) continue;
                     const bool sbit = (smask[row] >> (15u - col)) & 1u, cbit = (cmask[row] >> (15u - col)) & 1u;
-                    uint32_t& dst = _picture.pixels[static_cast<size_t>(py) * _picture.width + static_cast<uint32_t>(px)];
-                    if (!sbit && !cbit) dst = 0x000000u;
-                    else if (!sbit && cbit) dst = 0xFFFFFFu;
-                    else if (sbit && cbit) dst ^= 0xFFFFFFu;
+                    const size_t idx = static_cast<size_t>(py) * _picture.width + static_cast<uint32_t>(px);
+                    if (is16) {
+                        uint16_t& dst = _picture.pixels16[idx];
+                        if (!sbit && !cbit) dst = 0u;
+                        else if (!sbit && cbit) dst = white16;
+                        else if (sbit && cbit) dst ^= white16;
+                    } else {
+                        uint32_t& dst = _picture.pixels[idx];
+                        if (!sbit && !cbit) dst = 0x000000u;
+                        else if (!sbit && cbit) dst = 0xFFFFFFu;
+                        else if (sbit && cbit) dst ^= 0xFFFFFFu;
+                    }
                 }
         } else {
             save_patch(at[0], at[1], kRows, kRows);
@@ -116,12 +145,15 @@ bool VgaScreen::show(Machine& machine, uint64_t now, bool changed) {
                     const int32_t px = at[0] + static_cast<int32_t>(column), py = at[1] + static_cast<int32_t>(row);
                     if (px < 0 || py < 0 || static_cast<uint32_t>(px) >= _picture.width || static_cast<uint32_t>(py) >= _picture.height || !(kShape[row] << column & 0x800u)) continue;
                     const bool edge = column == 0 || !(kShape[row] << (column - 1u) & 0x800u) || !(kShape[row] << (column + 1u) & 0x800u) || row + 1u == kRows || !(kShape[row + 1u] << column & 0x800u);
-                    _picture.pixels[static_cast<size_t>(py) * _picture.width + static_cast<uint32_t>(px)] = edge ? 0x000000u : 0xFFFFFFu;
+                    const size_t idx = static_cast<size_t>(py) * _picture.width + static_cast<uint32_t>(px);
+                    if (is16) _picture.pixels16[idx] = edge ? 0u : white16;
+                    else _picture.pixels[idx] = edge ? 0x000000u : 0xFFFFFFu;
                 }
         }
         if (_has_patch) {
             if (_patch_y < dirty_y0) dirty_y0 = _patch_y;
             if (_patch_y + _patch_h > dirty_y1) dirty_y1 = _patch_y + _patch_h;
+            dirty_bands |= dirty_band_bits(_patch_y, _patch_y + _patch_h, _picture.height);
         }
     }
     if (cursor_only) {
@@ -131,7 +163,12 @@ bool VgaScreen::show(Machine& machine, uint64_t now, bool changed) {
     if (at[0] >= 0) {
         // Keep _picture intact so future cursor-only moves can patch without re-rendering.
         _consumed = false;
-        return _window.show(_picture, false);
+        return _window.show(_picture, false, 0u, ~0u, dirty_bands == ~0ull ? 0ull : dirty_bands);
+    }
+    if (dirty_bands != ~0ull && dirty_bands != 0ull) {
+        // Partial VRAM band update: keep _picture intact for subsequent partial updates and upload only dirty bands!
+        _consumed = false;
+        return _window.show(_picture, false, 0u, ~0u, dirty_bands);
     }
     _consumed = true;
     return _window.show(_picture, true);

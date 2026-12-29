@@ -476,6 +476,9 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
         return false;
     case abi::kVmExitVmmcall:
         if (firmware && firmware->linux_user()) {
+            const int fast = firmware->user_syscall_fast(_machine, r);
+            if (fast > 0) return true;
+            if (fast < 0) return false;
             abi::x86::VmRegs regs{};
             if (!get_regs(regs)) return false;
             if (!firmware->user_syscall(_machine, regs, false)) return false;

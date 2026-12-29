@@ -562,6 +562,8 @@ bool on_debug_trap(hal::DebugTrap kind) {
     return true;
 }
 
+bool deliver_fault_signal(Task& t, hal::Word cause, hal::VirtAddr fault_addr, bool accerr);
+
 void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) {
     // Fast path: resolve demand-zero anonymous faults under per-process mm_lock without g_kern_lock.
     if (g_boot) {
@@ -621,6 +623,29 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
     if (debug_report(*t, abi::kDebugFault, static_cast<uint32_t>(cause), fault_addr)) {
         schedule_next();
         return;
+    }
+    if (res == PageFault::kRefused) {
+        Task& p = process_of(t);
+        if (p.sig_handlers[abi::kSigSegv] != abi::kSigDfl && p.sig_handlers[abi::kSigSegv] != abi::kSigIgn) {
+            bool accerr = false;
+            if (g_hal->ctx_to_sigmcontext) {
+                abi::SigMContext mc{};
+                g_hal->ctx_to_sigmcontext(&t->ctx, &mc);
+                if (cause == 14u && (mc.gregs[abi::kSigRegErr] & 1u) != 0) accerr = true;
+            }
+            if (!accerr) {
+                kern::SpinLockGuard mm_guard(p.mm_lock);
+                if (p.vm.find(page_va) != nullptr) {
+                    accerr = true;
+                } else if (const kern::ShmRef* r = p.vm.shm_overlap(page_va, page_va + 1u, page_sz);
+                           r && page_va - r->va < static_cast<hal::VirtAddr>(r->pages) * page_sz) {
+                    accerr = true;
+                }
+            }
+            if (deliver_fault_signal(*t, cause, fault_addr, accerr)) {
+                return;
+            }
+        }
     }
     trace(TraceEvent::FatalFault, t->id, 0, static_cast<uint32_t>(cause), static_cast<uint8_t>(res));
     {

@@ -2362,6 +2362,14 @@ void* mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset)
         return MAP_FAILED;
     }
     auto* result = reinterpret_cast<char*>(static_cast<uintptr_t>(va));
+    if (!file && (prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0) {
+        if (mprotect(result, aligned, PROT_NONE) != 0) {
+            const int e = errno;
+            munmap(result, aligned);
+            errno = e;
+            return MAP_FAILED;
+        }
+    }
     // Private file mappings start as a snapshot. pread preserves the file position.
     if (file && !shared) {
         size_t done = 0;

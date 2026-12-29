@@ -5,6 +5,10 @@
 #include "share.h"
 
 #include "common/fs_space.h"
+#if !defined(__linux__)
+#include "common/ring_client.h"
+#include "common/shm_map.h"
+#endif
 #include "libc/dirent.h"
 #include "libc/errno.h"
 #include "libc/fcntl.h"
@@ -273,15 +277,17 @@ void Share::reset() {
 }
 
 // The name leads to something else from now on.
-void Share::detach(Id directory, std::string_view name) {
+Share::Id Share::detach(Id directory, std::string_view name) {
     Guard guard(_mutex);
     const auto it = _names.find(key(directory, name));
-    if (it == _names.end()) return;
-    Node& n = _nodes.find(it->second)->second;
+    if (it == _names.end()) return 0;
+    const Id id = it->second;
+    Node& n = _nodes.find(id)->second;
     n.gone = true;
     if (n.dir_fd && n.dir_fd->owned) n.dir_fd.reset(), --_cached_dirs;
     _names.erase(it);
     __atomic_add_fetch(&_gen, 1u, __ATOMIC_RELEASE);
+    return id;
 }
 
 int Share::look(Id id, const std::string& path, struct stat& st) const {
@@ -660,7 +666,8 @@ int Share::read_link(Id id, std::string& target) {
     return 0;
 }
 
-int Share::remove(Id directory, std::string_view name, bool is_directory) {
+int Share::remove(Id directory, std::string_view name, bool is_directory, Id* removed) {
+    if (removed) *removed = 0;
     if (_read_only) return EROFS;
     if (!is_name(name)) return EINVAL;
     Paths paths(*this, true);
@@ -675,11 +682,14 @@ int Share::remove(Id directory, std::string_view name, bool is_directory) {
     if (const int error = verify_no_symlinks(path, false)) return error;
     if ((is_directory ? rmdir(path.c_str()) : unlink(path.c_str())) != 0) return errno;
 #endif
-    detach(directory, name);
+    const Id id = detach(directory, name);
+    if (removed) *removed = id;
     return 0;
 }
 
-int Share::rename(Id from, std::string_view name, Id to, std::string_view new_name, bool replace) {
+int Share::rename(Id from, std::string_view name, Id to, std::string_view new_name, bool replace, Id* replaced, Id* abandoned) {
+    if (replaced) *replaced = 0;
+    if (abandoned) *abandoned = 0;
     struct stat st{};
     if (_read_only) return EROFS;
     if (!is_name(name) || !is_name(new_name)) return EINVAL;
@@ -703,7 +713,8 @@ int Share::rename(Id from, std::string_view name, Id to, std::string_view new_na
     if (!replace && lstat(new_path.c_str(), &st) == 0) return EEXIST;
     if (::rename(old_path.c_str(), new_path.c_str()) != 0) return errno;
 #endif
-    detach(to, new_name);
+    const Id rep = detach(to, new_name);
+    if (replaced) *replaced = rep;
     Id left = 0;
     {
         Guard guard(_mutex);
@@ -716,6 +727,7 @@ int Share::rename(Id from, std::string_view name, Id to, std::string_view new_na
         if (parent == _nodes.end()) { // forgotten meanwhile
             n.gone = true;
             if (n.dir_fd && n.dir_fd->owned) n.dir_fd.reset(), --_cached_dirs;
+            if (abandoned) *abandoned = id;
             return 0;
         }
         ++parent->second.child_refs;
@@ -794,12 +806,77 @@ ShareFile::~ShareFile() {
     if (fd >= 0) close(fd);
 }
 
+#if !defined(__linux__)
+namespace {
+
+int share_err_from_abi(int32_t r) {
+    switch (r) {
+    case abi::kErrNoEnt: return ENOENT;
+    case abi::kErrTooBig: return E2BIG;
+    case abi::kErrExists: return EEXIST;
+    case abi::kErrBusy: return EBUSY;
+    case abi::kErrXDev: return EXDEV;
+    case abi::kErrNotEmpty: return ENOTEMPTY;
+    case abi::kErrNotDir: return ENOTDIR;
+    case abi::kErrWouldBlock: return EAGAIN;
+    case abi::kErrBadFd: return EBADF;
+    case abi::kErrPerm: return EPERM;
+    case abi::kErrNoMem: return ENOMEM;
+    case abi::kErrReset: return EPIPE;
+    case abi::kErrInval: return EINVAL;
+    case abi::kErrNotImpl: return ENOSYS;
+    case abi::kErrTimedOut: return ETIMEDOUT;
+    default: return EIO;
+    }
+}
+
+struct ShareIoBuf {
+    abi::IoRing ring;
+    uint32_t shm_id;
+    uint8_t* shm_buf;
+    bool ring_ready;
+    bool shm_failed;
+
+    void ensure_ring() {
+        if (!ring_ready) {
+            usr::ring_init(ring);
+            ring_ready = true;
+        }
+    }
+
+    bool ensure_shm() {
+        ensure_ring();
+        if (shm_buf) return true;
+        if (shm_failed) return false;
+        const int32_t sid = usr::shm_create(ring, usr::kClientShmWindow);
+        if (sid <= 0) {
+            shm_failed = true;
+            return false;
+        }
+        const uintptr_t va = usr::shm_map(ring, static_cast<uint32_t>(sid), usr::kClientShmWindow);
+        if (!va) {
+            (void)usr::shm_unmap(ring, static_cast<uint32_t>(sid));
+            shm_failed = true;
+            return false;
+        }
+        shm_id = static_cast<uint32_t>(sid);
+        shm_buf = reinterpret_cast<uint8_t*>(va);
+        return true;
+    }
+};
+
+ShareIoBuf& thread_share_io() {
+    static thread_local ShareIoBuf io{};
+    return io;
+}
+
+} // namespace
+#endif
+
 int64_t ShareFile::transfer(const Chain& chain, bool in, size_t from, size_t n, uint64_t at) const {
     if (fd < 0) return -EBADF;
     if (at > static_cast<uint64_t>(INT64_MAX) || n > static_cast<uint64_t>(INT64_MAX) - at) return -EINVAL;
-#if !defined(__linux__)
-    if (at > ~size_t{0} || n > ~size_t{0} - at) return -EFBIG;
-#endif
+    if (n == 0) return 0;
     size_t done = 0;
     int error = 0;
 #if defined(__linux__)
@@ -835,12 +912,57 @@ int64_t ShareFile::transfer(const Chain& chain, bool in, size_t from, size_t n, 
     });
     if (ok && queued) (void)flush();
 #else
+    ShareIoBuf& io = thread_share_io();
+    int8_t srv = __atomic_load_n(&_server, __ATOMIC_RELAXED);
+    if (srv < 0) {
+        io.ensure_ring();
+        const int32_t st = usr::ring_call(io.ring, usr::make_sqe(abi::OpCode::kFileStatus, static_cast<uint32_t>(fd), 0, 0, abi::kStatusGet, 1));
+        srv = (st >= 0 && (static_cast<uint32_t>(st) & (abi::kStatusServer | abi::kStatusPipe | abi::kStatusTerminal)) == abi::kStatusServer) ? 1 : 0;
+        __atomic_store_n(&_server, srv, __ATOMIC_RELAXED);
+    }
+    if (srv == 1 && io.ensure_shm()) {
+        Chain& mut_chain = const_cast<Chain&>(chain);
+        while (done < n) {
+            const size_t rem = n - done;
+            const uint32_t chunk = rem < usr::kClientShmWindow ? static_cast<uint32_t>(rem) : usr::kClientShmWindow;
+            if (!in) {
+                const size_t copied = chain.read(from + done, io.shm_buf, chunk);
+                if (copied != chunk) {
+                    error = EIO;
+                    break;
+                }
+            }
+            abi::Sqe sq = usr::make_sqe(in ? abi::OpCode::kRead : abi::OpCode::kWrite, static_cast<uint32_t>(fd), 0, chunk, 0, 2);
+            sq.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+            sq.offset = 0;
+            sq.aux[0] = io.shm_id;
+            sq.aux[1] = at + done;
+            const int32_t r = usr::call_service(io.ring, sq);
+            if (r == abi::kErrReset && in) break;
+            if (r < 0) {
+                error = share_err_from_abi(r);
+                break;
+            }
+            if (r == 0) break;
+            const size_t got = static_cast<size_t>(r) < chunk ? static_cast<size_t>(r) : chunk;
+            if (in) {
+                const size_t copied = mut_chain.write(from + done, io.shm_buf, got);
+                if (copied != got) {
+                    error = EIO;
+                    break;
+                }
+            }
+            done += got;
+            if (got < chunk) break;
+        }
+        return error && !done ? -error : static_cast<int64_t>(done);
+    }
     uint8_t* run_ptr = nullptr;
     size_t run_len = 0;
     auto flush = [&]() -> bool {
         ssize_t r;
         do {
-            r = in ? pread(fd, run_ptr, run_len, static_cast<size_t>(at + done)) : pwrite(fd, run_ptr, run_len, static_cast<size_t>(at + done));
+            r = in ? pread(fd, run_ptr, run_len, static_cast<off_t>(at + done)) : pwrite(fd, run_ptr, run_len, static_cast<off_t>(at + done));
         } while (r < 0 && errno == EINTR);
         const size_t expected = run_len;
         run_ptr = nullptr, run_len = 0;

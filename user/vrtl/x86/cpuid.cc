@@ -47,12 +47,14 @@ static const HostCpuidCache& host_cpuid_cache() {
 }
 #endif
 
-// The host's CPU without what this machine or the kernel's VM does not have: TSC_AUX, machine check, MTRRs,
+// The host's CPU without what this machine or the kernel's VM does not have: machine check, MTRRs,
 // performance counters, nested virtualization, XSAVE/AVX (SVM/VT-x disallow CR4.OSXSAVE).
 // All CPUs are cores of one package.
 void Cpu::cpuid(abi::x86::VmRun& r) const {
     const uint32_t leaf = static_cast<uint32_t>(r.rax), sub = static_cast<uint32_t>(r.rcx);
     const bool apic = _machine.has_apic();
+    const bool hw_vm = !_vm.software() && _vm.caps().backend != abi::kVmBackendVm86;
+    const bool hw_pcid = hw_vm && (_vm.caps().caps & (abi::kVmCapLong64 | abi::kVmCapNestedPaging)) == (abi::kVmCapLong64 | abi::kVmCapNestedPaging);
     auto bits = [](auto... n) { return ((1u << n) | ...); };
     constexpr bool hw_xsave = false;
     const uint32_t cpus = _machine.cpus(), id_bits = cpus > 1 ? 32u - static_cast<uint32_t>(__builtin_clz(cpus - 1u)) : 0u, ids = 1u << id_bits;
@@ -145,7 +147,8 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
         break;
     case 1: {
         b = (b & 0xFF00u) | ids << 16 | _index << 24; // CLFLUSH size, the CPUs and the ID of this one
-        c &= ~bits(2, 3, 5, 6, 7, 8, 12, 14, 15, 17, 18, 21, 24, 26, 27, 28, 29); // DTES64 MONITOR VMX SMX EST TM2 FMA xTPR PDCM PCID DCA x2APIC TSC-deadline XSAVE OSXSAVE AVX F16C
+        c &= ~bits(2, 3, 5, 6, 7, 8, 12, 14, 15, 18, 21, 24, 26, 27, 28, 29); // DTES64 MONITOR VMX SMX EST TM2 FMA xTPR PDCM DCA x2APIC TSC-deadline XSAVE OSXSAVE AVX F16C
+        if (!hw_pcid) c &= ~bits(17); // PCID requires HW VM with 64-bit long mode and nested paging
         c |= bits(31);
         d &= ~bits(7, 9, 12, 14, 21, 22, 28, 29, 31); // MCE APIC MTRR MCA DS ACPI HTT TM PBE
         if (apic) {
@@ -186,7 +189,7 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
             break;
         }
         a = 0;
-        b &= bits(0, 3, 7, 8, 9, 18, 19, 20, 23, 24, 29); // FSGSBASE BMI1 SMEP BMI2 ERMS RDSEED ADX SMAP CLFLUSHOPT CLWB SHA
+        b &= bits(0, 3, 7, 8, 9, 18, 19, 20, 23, 24, 29) | (hw_pcid ? bits(10) : 0u); // FSGSBASE BMI1 SMEP BMI2 ERMS [INVPCID] RDSEED ADX SMAP CLFLUSHOPT CLWB SHA
         c &= bits(2, 8);                                  // UMIP GFNI
         d = 0;
         break;
@@ -195,7 +198,8 @@ void Cpu::cpuid(abi::x86::VmRun& r) const {
         break;
     case 0x80000001:
         c &= bits(0, 4, 5, 6, 7, 8);      // LAHF CR8 LZCNT SSE4A MISALIGNSSE PREFETCHW
-        d &= ~bits(7, 9, 12, 14, 27);     // MCE APIC MTRR MCA RDTSCP
+        d &= ~bits(7, 9, 12, 14);         // MCE APIC MTRR MCA
+        if (!hw_vm) d &= ~bits(27);       // RDTSCP on HW VM only
         if (apic) d |= bits(9);
         break;
     case 0x80000007:

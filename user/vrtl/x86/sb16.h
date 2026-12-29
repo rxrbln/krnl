@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "abi/ring.h"
 #include "common/byte_queue.h"
 #include "dma.h"
 #include "gus.h"
@@ -14,17 +15,22 @@
 #include "sb_adpcm.h"
 #include "sound_in.h"
 #include "sound_out.h"
+#include "sync.h"
+
+#include <vector>
 
 namespace vrtl {
 
 class Firmware;
+class Machine;
 
 class Sb16 {
 public:
     static constexpr uint16_t kBase = 0x220;
     static constexpr char kBlaster[] = "BLASTER=A220 I5 D1 H5 P330 T6"; // for DOS programs
 
-    Sb16(Vm& vm, Dma& dma, Pit* pit = nullptr, Gus* gus = nullptr, Firmware* fw = nullptr);
+    Sb16(Vm& vm, Dma& dma, Pit* pit = nullptr, Gus* gus = nullptr, Firmware* fw = nullptr, Machine* machine = nullptr);
+    ~Sb16();
     static bool available() { return SoundOut::available() || Opl::available(); } // the host has something to play it
 
     static bool has(uint16_t port) { return (port >= kBase && port < kBase + hw::kSbPorts) || (port >= hw::kAdLibBase && port < hw::kAdLibBase + hw::kOplPorts) || Mpu401::has(port); }
@@ -32,18 +38,26 @@ public:
         return (port >= hw::kAdLibBase && port < hw::kAdLibBase + hw::kOplPorts) ||
                (port >= kBase && port < kBase + hw::kOplPorts) || (port == kBase + 8u || port == kBase + 9u);
     }
-    bool opl_timers_active() const { return _opl.timers_active(); }
-    bool dma_active() const { return _active && _transfer.on && !_transfer.paused; }
+    bool opl_timers_active() const { return __atomic_load_n(&_opl_timers_flag, __ATOMIC_ACQUIRE); }
+    bool dma_active() const { return __atomic_load_n(&_dma_active_flag, __ATOMIC_ACQUIRE); }
     void io(uint16_t port, bool in, uint8_t& v, uint64_t now);
     void covox_write(uint8_t v, uint64_t now);
     void notify_speaker(uint64_t now);
+    void notify_speaker_locked(uint64_t now);
     void notify_extra(uint64_t now);
+    void notify_extra_locked(uint64_t now);
+    void refresh_due_locked() { refresh_atomics_locked(); }
+    void wake_worker() { _wake.signal(1); }
+    void sync_dma_locked(uint64_t now);
+    void stop_worker();
 
-    // Plays until now. The next call is due when a block ends.
+    // Advances guest-visible timers and DMA TC IRQs up to now (software mixing + snd-srv IPC run on audio worker thread).
     void run(uint64_t now);
-    uint64_t due() const;
-    uint32_t irq_line() const { return _irq_line; }
-    bool irq() const { return _interrupts || _mpu_irq || _mpu.irq(); }
+    uint64_t due() const { return __atomic_load_n(&_cached_due, __ATOMIC_ACQUIRE); }
+    uint32_t irq_line() const { return __atomic_load_n(&_irq_line, __ATOMIC_ACQUIRE); }
+    bool irq() const { return __atomic_load_n(&_irq_flag, __ATOMIC_ACQUIRE); }
+    bool gus_irq();
+    Mutex& mutex() { return _audio_mutex; }
 
 private:
     struct Transfer {
@@ -59,6 +73,12 @@ private:
     void carry_out(uint64_t now);
     void begin(const Transfer& t, uint32_t units, uint32_t rate);
     void activate(uint32_t rate);
+    void ensure_worker_locked();
+    void audio_loop();
+    void mix_into_buffer_locked(uint64_t now, uint32_t eff_rate, std::vector<int16_t>& dst, bool sync_dma_now);
+    void refresh_atomics_locked();
+    uint64_t compute_due_locked() const;
+    bool irq_locked() const { return _interrupts || _mpu_irq || _mpu.irq(); }
     static constexpr size_t kMaxAnswers = 256;
     void answer(uint8_t v) {
         if (_answers.size() < kMaxAnswers) (void)_answers.append(&v, 1);
@@ -78,12 +98,22 @@ private:
     Pit* _pit = nullptr;
     Gus* _gus = nullptr;
     Firmware* _fw = nullptr;
+    Machine* _machine = nullptr;
+    abi::IoRing _audio_ring{};
     SoundOut _out;
     Opl _opl;
     MidiPort _midi;
     SoundIn _in;
     Mpu401 _mpu{_midi};
     SbAdpcm _adpcm;
+    Mutex _audio_mutex{};
+    Event _wake{};
+    Thread _thread{};
+    bool _worker_started = false;
+    bool _worker_quit = false;
+    bool _need_start = false;
+    std::vector<int16_t> _pcm_queue;
+    uint64_t _mix_rest = 0;
     uint64_t _now = 0, _time = 0, _last_sound = 0, _end_grace_until = 0, _covox_until = 0; // _time: played until then
     bool _active = false;
     uint32_t _rate = 0; // of the output
@@ -107,6 +137,11 @@ private:
 
     uint8_t _mixer_index = 0, _mixer[256] = {};
     int32_t _gain[2] = {}; // in 1 / 65536
+
+    alignas(8) uint64_t _cached_due = kNever;
+    bool _irq_flag = false;
+    bool _dma_active_flag = false;
+    bool _opl_timers_flag = false;
 };
 
 } // namespace vrtl

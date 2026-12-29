@@ -1167,7 +1167,10 @@ void Win::present_gdi_bitmap(const GdiBitmap& src, int32_t dx, int32_t dy, int32
     const uint32_t want_w = static_cast<uint32_t>(end_x) > _pic.width ? static_cast<uint32_t>(end_x) : _pic.width;
     const uint32_t want_h = static_cast<uint32_t>(end_y) > _pic.height ? static_cast<uint32_t>(end_y) : _pic.height;
     bool full_dirty = false;
-    if (_pic.width < want_w || _pic.height < want_h || _pic.pixels.size() != static_cast<size_t>(_pic.width) * _pic.height) {
+    _dd_pic_valid = false;
+    if (_pic.format != abi::Fmt2d::kXrgb8888 || _pic.width < want_w || _pic.height < want_h ||
+        _pic.pixels.size() != static_cast<size_t>(_pic.width) * _pic.height) {
+        _pic.format = abi::Fmt2d::kXrgb8888;
         _pic.width = want_w;
         _pic.height = want_h;
         _pic.pixels.assign(static_cast<size_t>(_pic.width) * _pic.height, 0xFF000000u);
@@ -1301,7 +1304,10 @@ void Win::present_gdi_bitmap_stretch(const GdiBitmap& src, int32_t dx, int32_t d
     const uint32_t want_w = static_cast<uint32_t>(end_x) > _pic.width ? static_cast<uint32_t>(end_x) : _pic.width;
     const uint32_t want_h = static_cast<uint32_t>(end_y) > _pic.height ? static_cast<uint32_t>(end_y) : _pic.height;
     bool full_dirty = false;
-    if (_pic.width < want_w || _pic.height < want_h || _pic.pixels.size() != static_cast<size_t>(_pic.width) * _pic.height) {
+    _dd_pic_valid = false;
+    if (_pic.format != abi::Fmt2d::kXrgb8888 || _pic.width < want_w || _pic.height < want_h ||
+        _pic.pixels.size() != static_cast<size_t>(_pic.width) * _pic.height) {
+        _pic.format = abi::Fmt2d::kXrgb8888;
         _pic.width = want_w;
         _pic.height = want_h;
         _pic.pixels.assign(static_cast<size_t>(_pic.width) * _pic.height, 0xFF000000u);

@@ -30,9 +30,9 @@ public:
     static bool possible(abi::IoRing& ring); // the host has a display
 
     // Queues a picture for asynchronous presentation (drops stale frames if gpu-srv is busy so CPU & audio never stall).
-    // With consume=true, swaps p.pixels into the presenter without copying on the emulation thread.
-    // Optional [dirty_y0, dirty_y1) skips full-screen _shown diffing when the caller knows the changed band.
-    bool show(Picture& p, bool consume = false, uint32_t dirty_y0 = 0, uint32_t dirty_y1 = ~0u);
+    // With consume=true, swaps p.pixels/p.pixels16 into the presenter without copying on the emulation thread.
+    // Optional [dirty_y0, dirty_y1) or 64-bit dirty_bands skips full-screen _shown diffing when the caller knows changed bands.
+    bool show(Picture& p, bool consume = false, uint32_t dirty_y0 = 0, uint32_t dirty_y1 = ~0u, uint64_t dirty_bands = 0ull);
     void hide();
     bool shown() const { return __atomic_load_n(&_shown_flag, __ATOMIC_ACQUIRE); }
     bool failed() const { return __atomic_load_n(&_failed, __ATOMIC_ACQUIRE); }
@@ -165,6 +165,22 @@ private:
             const uint32_t tail = y1 & 63u;
             words[w1] |= tail ? ((uint64_t{1} << tail) - 1u) : ~uint64_t{0};
         }
+        void mark_bands(uint64_t bands, uint32_t height) {
+            if (!bands || !height) return;
+            if (height > kMaxDirtyRows) height = kMaxDirtyRows;
+            if (bands == ~0ull) return mark(0u, height);
+            const uint32_t band_h = (height + 63u) >> 6;
+            for (uint64_t rem = bands; rem;) {
+                const uint32_t b0 = static_cast<uint32_t>(__builtin_ctzll(rem));
+                const uint64_t shifted = rem >> b0;
+                const uint32_t run = (shifted == ~0ull) ? (64u - b0) : static_cast<uint32_t>(__builtin_ctzll(~shifted));
+                rem &= (b0 + run >= 64u) ? 0ull : ~(((uint64_t{1} << run) - 1u) << b0);
+                const uint32_t y0 = b0 * band_h;
+                if (y0 >= height) break;
+                const uint32_t y1 = (b0 + run) * band_h < height ? (b0 + run) * band_h : height;
+                mark(y0, y1);
+            }
+        }
         void move_to(DirtyMask& dst) {
             dst.clear();
             if (!active) return;
@@ -177,7 +193,7 @@ private:
         }
     };
 
-    bool open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t surf_h);
+    bool open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t surf_h, abi::Fmt2d fmt);
     void close_drm();
     void close_input();
     void fit(Picture& p, uint32_t& out_w, uint32_t& out_h) const;
@@ -188,6 +204,8 @@ private:
     void present_loop();
     void recycle_buffer(std::vector<uint32_t>& buf);
     void take_buffer(std::vector<uint32_t>& dst);
+    void recycle_buffer16(std::vector<uint16_t>& buf);
+    void take_buffer16(std::vector<uint16_t>& dst);
     int32_t request(abi::WmOp op, int32_t pass_fd = -1);
 
     abi::IoRing _present_ring{};
@@ -201,15 +219,17 @@ private:
     Picture _pending{};
     DirtyMask _pending_dirty{}, _cur_dirty{};
     std::vector<uint32_t> _free_pixels[2]{};
-    uint32_t _free_count = 0;
+    std::vector<uint16_t> _free_pixels16[2]{};
+    uint32_t _free_count = 0, _free_count16 = 0;
     bool _failed = false, _fresh = false, _gpu_scale = false, _shown_stale = false;
     bool _shown_flag = false, _bare_console = false, _has_pending = false, _quit = false, _started = false;
     bool _kbd_tried = false, _kbd_escape = false, _mouse_tried = false, _mouse_has_pos = false;
     int32_t _session = -1, _wm_session = -1, _kbd_fd = -1, _mouse_fd = -1, _mouse_x = 0, _mouse_y = 0;
     uint32_t _window = 0, _wm_window = 0, _surface = 0, _width = 0, _height = 0, _surf_w = 0, _surf_h = 0;
+    abi::Fmt2d _surf_fmt = abi::Fmt2d::kXrgb8888, _req_fmt = abi::Fmt2d::kXrgb8888, _pic_fmt = abi::Fmt2d::kXrgb8888;
     uint32_t _pic_w = 0, _pic_h = 0, _last_sx = 0, _last_sy = 0;
     uint8_t _full_streak = 0;
-    std::vector<uint32_t> _shown{};
+    std::vector<uint8_t> _shown{};
 };
 
 } // namespace vrtl

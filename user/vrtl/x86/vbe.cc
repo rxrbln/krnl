@@ -45,6 +45,7 @@ bool Vbe::set_pitch(uint32_t bytes) {
     if (!_mode || bytes < _mode->width * _mode->bytes() || uint64_t{bytes} * _mode->height > this->bytes()) return false;
     _pitch = bytes;
     ++_dirty_gen;
+    _dirty_bands = ~0ull, _band_hashes_valid = false;
     if (!set_start(_start)) _start = 0;
     return true;
 }
@@ -53,6 +54,7 @@ bool Vbe::set_start(uint32_t offset) {
     if (!_mode || uint64_t{offset} + uint64_t{_pitch} * (_mode->height - 1u) + _mode->width * _mode->bytes() > bytes()) return false;
     _start = offset;
     ++_dirty_gen;
+    _dirty_bands = ~0ull, _band_hashes_valid = false;
     return true;
 }
 
@@ -69,73 +71,186 @@ uint32_t Vbe::pixel(uint32_t x, uint32_t y) const {
 }
 
 void Vbe::set_pixel(uint32_t x, uint32_t y, uint32_t v) {
-    if (uint8_t* p = pixel_at(x, y)) memcpy(p, &v, _mode->bytes()), ++_dirty_gen;
+    if (uint8_t* p = pixel_at(x, y)) {
+        memcpy(p, &v, _mode->bytes());
+        _dirty_bands |= dirty_band_bits(y, y + 1u, _mode->height);
+        ++_dirty_gen;
+    }
 }
 
-void Vbe::render(const uint32_t (&colors)[256], Picture& p) const {
-    if (!_mode || !_memory.host) return;
-    const uint32_t w = p.width = _mode->width;
-    p.height = _mode->height;
-    p.sx = p.sy = w <= 512 ? 2 : 1;
-    p.pixels.resize(size_t{w} * p.height);
-    const uint8_t bits = _mode->bits;
-    if ((bits == 15 || bits == 16) && _lut_bits != bits) {
-        _lut16.resize(65536u);
-        const uint32_t green = bits == 15 ? 5u : 6u, gmask = (1u << green) - 1u;
-        auto wide = [](uint32_t v, uint32_t b) { return (v << (8u - b) | v >> (2u * b - 8u)) & 0xFFu; };
-        for (uint32_t v = 0; v < 65536u; ++v)
-            _lut16[v] = wide((v >> (5u + green)) & 31u, 5u) << 16 | wide((v >> 5u) & gmask, green) << 8 | wide(v & 31u, 5u);
-        _lut_bits = bits;
+namespace {
+
+uint64_t hash_vbe_bytes(uint64_t h, const void* data, size_t len) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    if constexpr (sizeof(uintptr_t) < 8) {
+        uint32_t lo = static_cast<uint32_t>(h), hi = static_cast<uint32_t>(h >> 32);
+        while (len >= 8) {
+            uint32_t w0, w1;
+            __builtin_memcpy(&w0, p, 4);
+            __builtin_memcpy(&w1, p + 4, 4);
+            lo = (lo ^ w0) * 0x9E3779B1u;
+            hi = (hi ^ w1) * 0x85EBCA77u;
+            p += 8, len -= 8;
+        }
+        if (len >= 4) {
+            uint32_t w0;
+            __builtin_memcpy(&w0, p, 4);
+            lo = (lo ^ w0) * 0x9E3779B1u;
+            p += 4, len -= 4;
+        }
+        if (len) {
+            uint32_t w = 0;
+            __builtin_memcpy(&w, p, len);
+            hi = (hi ^ w) * 0x85EBCA77u;
+        }
+        return static_cast<uint64_t>(hi ^ (hi >> 16)) << 32 | (lo ^ (lo >> 16));
     }
-    uint32_t* to = p.pixels.data();
-    for (uint32_t y = 0; y < p.height; ++y, to += w) {
-        const uint8_t* from = _memory.host + _start + size_t{y} * _pitch;
-        switch (bits) {
-        case 8: {
-            uint32_t x = 0;
-            for (; x + 4u <= w; x += 4u) {
-                to[x] = colors[from[x]];
-                to[x + 1u] = colors[from[x + 1u]];
-                to[x + 2u] = colors[from[x + 2u]];
-                to[x + 3u] = colors[from[x + 3u]];
-            }
-            for (; x < w; ++x) to[x] = colors[from[x]];
-            break;
+    constexpr uint64_t kMul = 0x9E3779B97F4A7C15ull;
+    while (len >= 8) {
+        uint64_t w;
+        __builtin_memcpy(&w, p, 8);
+        h = (h ^ w) * kMul;
+        h ^= h >> 32;
+        p += 8, len -= 8;
+    }
+    if (len) {
+        uint64_t w = 0;
+        __builtin_memcpy(&w, p, len);
+        h = (h ^ w) * kMul;
+        h ^= h >> 32;
+    }
+    return h;
+}
+
+} // namespace
+
+uint64_t Vbe::scan_dirty_bands(uint64_t reg_h) const {
+    if (!_mode || !_memory.host || !_mode->height) return 0ull;
+    const uint32_t h = _mode->height;
+    const uint32_t row_bytes = _mode->width * _mode->bytes();
+    const uint32_t band_h = (h + 63u) >> 6;
+    const bool reg_diff = (_mode->bits == 8u && reg_h != _last_scan_reg_h);
+    const bool init = !_band_hashes_valid || reg_diff;
+    uint64_t dirty = init ? ~0ull : _dirty_bands;
+    _dirty_bands = 0ull;
+    _last_scan_reg_h = reg_h;
+
+    for (uint32_t b = 0; b < 64u; ++b) {
+        const uint32_t y0 = b * band_h;
+        if (y0 >= h) break;
+        const uint32_t y1 = y0 + band_h < h ? y0 + band_h : h;
+        uint64_t bh = 0xCBF29CE484222325ull ^ b;
+        if (_pitch == row_bytes) {
+            bh = hash_vbe_bytes(bh, _memory.host + _start + size_t{y0} * _pitch, size_t{y1 - y0} * row_bytes);
+        } else {
+            for (uint32_t y = y0; y < y1; ++y)
+                bh = hash_vbe_bytes(bh, _memory.host + _start + size_t{y} * _pitch, row_bytes);
         }
-        case 15:
-        case 16: {
-            const uint32_t* const lut = _lut16.data();
-            uint32_t x = 0;
-            for (; x + 4u <= w; x += 4u) {
-                uint64_t q;
-                memcpy(&q, from + x * 2u, 8);
-                to[x] = lut[q & 0xFFFFu];
-                to[x + 1u] = lut[(q >> 16) & 0xFFFFu];
-                to[x + 2u] = lut[(q >> 32) & 0xFFFFu];
-                to[x + 3u] = lut[q >> 48];
-            }
-            for (; x < w; ++x) {
-                uint16_t v;
-                memcpy(&v, from + x * 2u, 2);
-                to[x] = lut[v];
-            }
-            break;
+        if (init || bh != _band_hashes[b]) {
+            _band_hashes[b] = bh;
+            dirty |= uint64_t{1} << b;
         }
-        case 24: {
-            uint32_t x = 0;
-            for (; x + 1u < w; ++x, from += 3) {
-                uint32_t v;
-                memcpy(&v, from, 4);
-                to[x] = v & 0xFFFFFFu;
+    }
+    _band_hashes_valid = true;
+    return dirty;
+}
+
+void Vbe::render(const uint32_t (&colors)[256], Picture& p, uint64_t dirty_bands) const {
+    if (!_mode || !_memory.host) return;
+    const uint32_t w = _mode->width;
+    const uint32_t h = _mode->height;
+    const uint8_t bits = _mode->bits;
+    const abi::Fmt2d want_fmt = (bits == 15) ? abi::Fmt2d::kXrgb1555
+                              : (bits == 16) ? abi::Fmt2d::kRgb565
+                                             : abi::Fmt2d::kXrgb8888;
+    const size_t npix = size_t{w} * h;
+    const bool same_buf = (p.width == w && p.height == h && p.format == want_fmt && p.count() == npix);
+    if (!same_buf) dirty_bands = ~0ull;
+
+    p.width = w;
+    p.height = h;
+    p.sx = p.sy = w <= 512 ? 2 : 1;
+    p.format = want_fmt;
+
+    const uint32_t band_h = h ? ((h + 63u) >> 6) : 1u;
+    if (bits == 15 || bits == 16) {
+        if (p.pixels16.size() != npix) p.pixels16.resize(npix);
+        uint16_t* const base16 = p.pixels16.data();
+        const size_t row_bytes = size_t{w} * 2u;
+        if (dirty_bands == ~0ull) {
+            if (_pitch == row_bytes) {
+                memcpy(base16, _memory.host + _start, size_t{h} * row_bytes);
+            } else {
+                for (uint32_t y = 0; y < h; ++y)
+                    memcpy(base16 + size_t{y} * w, _memory.host + _start + size_t{y} * _pitch, row_bytes);
             }
-            if (x < w) to[x] = static_cast<uint32_t>(from[2]) << 16 | static_cast<uint32_t>(from[1]) << 8 | from[0];
-            break;
+            return;
         }
-        default:
-            memcpy(to, from, size_t{w} * 4u);
-            for (uint32_t x = 0; x < w; ++x) to[x] &= 0xFFFFFFu;
-            break;
+        for (uint64_t rem = dirty_bands; rem;) {
+            const uint32_t b0 = static_cast<uint32_t>(__builtin_ctzll(rem));
+            const uint64_t shifted = rem >> b0;
+            const uint32_t run = (shifted == ~0ull) ? (64u - b0) : static_cast<uint32_t>(__builtin_ctzll(~shifted));
+            rem &= (b0 + run >= 64u) ? 0ull : ~(((uint64_t{1} << run) - 1u) << b0);
+            const uint32_t y0 = b0 * band_h;
+            if (y0 >= h) break;
+            const uint32_t y1 = (b0 + run) * band_h < h ? (b0 + run) * band_h : h;
+            if (_pitch == row_bytes) {
+                memcpy(base16 + size_t{y0} * w, _memory.host + _start + size_t{y0} * _pitch, size_t{y1 - y0} * row_bytes);
+            } else {
+                for (uint32_t y = y0; y < y1; ++y)
+                    memcpy(base16 + size_t{y} * w, _memory.host + _start + size_t{y} * _pitch, row_bytes);
+            }
         }
+        return;
+    }
+
+    if (p.pixels.size() != npix) p.pixels.resize(npix);
+    auto render_rows = [&](uint32_t y0, uint32_t y1) {
+        uint32_t* to = p.pixels.data() + size_t{y0} * w;
+        for (uint32_t y = y0; y < y1; ++y, to += w) {
+            const uint8_t* from = _memory.host + _start + size_t{y} * _pitch;
+            switch (bits) {
+            case 8: {
+                uint32_t x = 0;
+                for (; x + 4u <= w; x += 4u) {
+                    to[x] = colors[from[x]];
+                    to[x + 1u] = colors[from[x + 1u]];
+                    to[x + 2u] = colors[from[x + 2u]];
+                    to[x + 3u] = colors[from[x + 3u]];
+                }
+                for (; x < w; ++x) to[x] = colors[from[x]];
+                break;
+            }
+            case 24: {
+                uint32_t x = 0;
+                for (; x + 1u < w; ++x, from += 3) {
+                    uint32_t v;
+                    memcpy(&v, from, 4);
+                    to[x] = v & 0xFFFFFFu;
+                }
+                if (x < w) to[x] = static_cast<uint32_t>(from[2]) << 16 | static_cast<uint32_t>(from[1]) << 8 | from[0];
+                break;
+            }
+            default:
+                memcpy(to, from, size_t{w} * 4u);
+                for (uint32_t x = 0; x < w; ++x) to[x] &= 0xFFFFFFu;
+                break;
+            }
+        }
+    };
+    if (dirty_bands == ~0ull) {
+        render_rows(0u, h);
+        return;
+    }
+    for (uint64_t rem = dirty_bands; rem;) {
+        const uint32_t b0 = static_cast<uint32_t>(__builtin_ctzll(rem));
+        const uint64_t shifted = rem >> b0;
+        const uint32_t run = (shifted == ~0ull) ? (64u - b0) : static_cast<uint32_t>(__builtin_ctzll(~shifted));
+        rem &= (b0 + run >= 64u) ? 0ull : ~(((uint64_t{1} << run) - 1u) << b0);
+        const uint32_t y0 = b0 * band_h;
+        if (y0 >= h) break;
+        const uint32_t y1 = (b0 + run) * band_h < h ? (b0 + run) * band_h : h;
+        render_rows(y0, y1);
     }
 }
 

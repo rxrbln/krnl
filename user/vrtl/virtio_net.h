@@ -13,6 +13,7 @@
 
 namespace vrtl {
 
+class Bridge;
 class Nat;
 
 // A pair of queues for each lane, up to one per CPU. A lane is a thread that carries the frames of its sending queue to the
@@ -23,14 +24,21 @@ public:
 
     // On NATs with some ports of the host, or on an interface of it; nullptr if that does not work
     static VirtioNet* user(Vm& vm, uint32_t lanes, const uint8_t* mac, usr::Vec<PublishedPort>& ports, uint32_t dns_ip = 0);
-    static VirtioNet* bridged(Vm& vm, const uint8_t* mac, const char* interface);
+    static VirtioNet* bridged(Vm& vm, const uint8_t* mac, const char* interface, uint32_t lanes = 1);
     ~VirtioNet() override;
 
 private:
     struct TxBatch {
         std::vector<uint8_t> data;
         std::vector<uint32_t> ends;
-        void clear() { data.clear(), ends.clear(); }
+        std::vector<hw::VirtioNetHdr> hdrs;
+        void clear() { data.clear(), ends.clear(), hdrs.clear(); }
+    };
+    struct LocalTxFrame {
+        const uint8_t* direct_ptr; // non-null: zero-copy directly from guest RAM; null: in local_tx.data at offset
+        uint32_t offset;
+        uint32_t len;
+        hw::VirtioNetHdr hdr;
     };
     struct PendingAccept {
         int fd;
@@ -40,6 +48,7 @@ private:
     };
     struct Slice {
         uint32_t start, len;
+        hw::VirtioNetHdr hdr;
     };
     struct Lane final : Link {
         static constexpr size_t kMaxPendingTx = 256, kMaxPendingAccepts = 64;
@@ -47,10 +56,11 @@ private:
         VirtioNet* card = nullptr;
         Net* net = nullptr;
         Nat* nat = nullptr;
+        Bridge* bridge = nullptr;
         uint32_t index = 0;
         Thread thread;
         Waker waker;
-        Mutex mutex; // for net and what follows; comes before rx queue mutex and tx_mutex
+        Mutex mutex; // for net and what follows; comes before queue mutexes and tx_mutex
         Mutex tx_mutex; // for cross-lane pending_tx and pending_accepts
         TxBatch pending_tx;
         std::vector<PendingAccept> pending_accepts;
@@ -82,7 +92,8 @@ private:
     Virtqueue& receiving(uint32_t lane) { return queue(receiving_index(lane)); }
     uint32_t receiving_index(uint32_t lane) const { return lane % __atomic_load_n(&_pairs, __ATOMIC_SEQ_CST) * 2u; }
     size_t header() const { return sizeof(hw::VirtioNetHdr) + (accepted(hw::kVirtioFVersion1) || accepted(hw::kVirtioNetFMergeable) ? sizeof(uint16_t) : 0u); }
-    bool transmit(Lane& lane, Chain& chain, TxBatch& local_tx, TxBatch& scratch);
+    bool transmit(Lane& lane, Chain& chain, TxBatch& local_tx, std::vector<LocalTxFrame>& local_frames, std::vector<uint16_t>& deferred_heads, TxBatch& scratch);
+    bool finish_tx(Lane& lane, const std::vector<uint16_t>& deferred_heads);
     void control();
     void accept_connections(const pollfd* fds);
 

@@ -1723,7 +1723,9 @@ void name_from_argv0(char (&name)[32], const StrBlock& args) {
     name[n] = '\0';
 }
 
-[[gnu::noinline]] bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* name,
+[[gnu::noinline]] static bool set_sig_uctx_va(uint32_t slot, hal::VirtAddr va);
+
+bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* name,
                      const uint8_t* elf_data, size_t elf_size, uint32_t caps,
                      bool is_server, hal::Word entry_arg, const Task* parent,
                      const StrBlock& args) {
@@ -1833,6 +1835,7 @@ void name_from_argv0(char (&name)[32], const StrBlock& args) {
     t.sig_stack_top = 0;
     t.pending_sig_mask = 0;
     t.in_signal = false;
+    (void)set_sig_uctx_va(t.slot, 0);
     t.blocked_futex_va = 0;
     t.is_thread = false;
     t.blocked_pipe_idx = -1;
@@ -2000,6 +2003,28 @@ int32_t handle_kill(Task* caller, const abi::Sqe& sqe) {
     return abi::kErrOk;
 }
 
+// Per-task user VA of the active signal ucontext_t (0 when none / arch without SA_SIGINFO).
+static kern::Vec<hal::VirtAddr> g_sig_uctx_va;
+
+static bool set_sig_uctx_va(uint32_t slot, hal::VirtAddr va) {
+    if (va == 0 && slot >= g_sig_uctx_va.size()) return true;
+    while (g_sig_uctx_va.size() <= slot) {
+        if (!g_sig_uctx_va.push_back(0)) return false;
+    }
+    g_sig_uctx_va[slot] = va;
+    return true;
+}
+
+static hal::VirtAddr get_sig_uctx_va(uint32_t slot) {
+    return slot < g_sig_uctx_va.size() ? g_sig_uctx_va[slot] : 0;
+}
+
+struct SigFrame {
+    abi::SigInfo     info;
+    abi::SigUContext uctx;
+};
+static_assert(sizeof(SigFrame) % 16 == 0, "SigFrame must be 16-byte aligned");
+
 // Stack pointer for a function that starts on the stack below top.
 hal::VirtAddr call_sp(hal::VirtAddr top) { return (top - g_boot->call_frame) & ~static_cast<hal::VirtAddr>(15); }
 
@@ -2010,9 +2035,96 @@ hal::VirtAddr own_signal_stack(const Task& t) {
         if (r.role != hal::RegRole::kSp) continue;
         hal::VirtAddr sp = static_cast<hal::VirtAddr>(r.value);
         if (sp & 1u) sp += 2047u; // SPARC V9 stack bias
-        return sp > g_boot->user_vbase + 4096u ? (sp - 512u) & ~hal::VirtAddr{15} : 0;
+        const hal::VirtAddr hi = g_boot->user_vbase + g_boot->user_vsize;
+        return (sp > g_boot->user_vbase + 4096u && sp <= hi) ? (sp - 512u) & ~hal::VirtAddr{15} : 0;
     }
     return 0;
+}
+
+static bool write_sig_user(Task& t, hal::VirtAddr dst, const void* src, size_t len) {
+    if (g_hal->copy_to_user(dst, src, len)) return true;
+    return fault_user_range(&t, dst, len, true) && g_hal->copy_to_user(dst, src, len);
+}
+
+// Writes SigFrame onto t's signal stack (in t's already-active address space) and initializes t.ctx.
+// Returns false without mutating t.ctx or g_sig_uctx_va if the stack is unusable.
+static bool init_siginfo_frame(Task& t, hal::VirtAddr handler, hal::VirtAddr stack,
+                               uint32_t sig, const abi::SigInfo& info,
+                               const hal::TaskContext& saved_ctx, hal::VirtAddr fault_addr) {
+    const hal::VirtAddr lo = g_boot->user_vbase;
+    const hal::VirtAddr hi = lo + g_boot->user_vsize;
+    if (stack <= lo + sizeof(SigFrame) + g_boot->call_frame + 64u || stack > hi) return false;
+    const hal::VirtAddr frame_va = (stack - sizeof(SigFrame)) & ~static_cast<hal::VirtAddr>(15u);
+    const hal::VirtAddr handler_sp_top = call_sp(frame_va);
+    if (handler_sp_top < lo + 64u) return false;
+    const hal::VirtAddr info_va = frame_va + offsetof(SigFrame, info);
+    const hal::VirtAddr uctx_va = frame_va + offsetof(SigFrame, uctx);
+
+    SigFrame frame{};
+    frame.info = info;
+    if (g_hal->ctx_to_sigmcontext) {
+        g_hal->ctx_to_sigmcontext(&saved_ctx, &frame.uctx.uc_mcontext);
+        if (fault_addr != 0) frame.uctx.uc_mcontext.gregs[abi::kSigRegCr2] = static_cast<uint64_t>(fault_addr);
+        if (frame.info.si_error == 0) {
+            frame.info.si_error = static_cast<uint32_t>(frame.uctx.uc_mcontext.gregs[abi::kSigRegErr]);
+        }
+    }
+
+    static constexpr uint8_t kZeroSlot[16]{};
+    if (!write_sig_user(t, frame_va, &frame, sizeof(frame)) ||
+        !write_sig_user(t, handler_sp_top - sizeof(kZeroSlot), kZeroSlot, sizeof(kZeroSlot))) {
+        return false;
+    }
+    if (g_hal->ctx_from_sigmcontext) {
+        if (!set_sig_uctx_va(t.slot, uctx_va)) return false;
+    } else {
+        (void)set_sig_uctx_va(t.slot, 0);
+    }
+    if (g_hal->task_init_signal_context) {
+        g_hal->task_init_signal_context(&t.ctx, handler, handler_sp_top,
+                                        static_cast<hal::Word>(sig),
+                                        static_cast<hal::Word>(info_va),
+                                        static_cast<hal::Word>(uctx_va));
+    } else {
+        g_hal->task_init_context(&t.ctx, handler, handler_sp_top, static_cast<hal::Word>(sig));
+    }
+    return true;
+}
+
+// Synchronous fault delivery (SIGSEGV) for unresolved user faults. Returns true iff delivered to a custom handler.
+bool deliver_fault_signal(Task& t, hal::Word cause, hal::VirtAddr fault_addr, bool accerr) {
+    if (t.state == TaskState::kUnused || t.state == TaskState::kExited) return false;
+    if (!takes_signals(t)) return false; // refuses recursive fault while already in_signal
+    Task& p = process_of(&t);
+    const hal::VirtAddr handler = p.sig_handlers[abi::kSigSegv];
+    if (handler == abi::kSigDfl || handler == abi::kSigIgn) return false;
+    const hal::VirtAddr stack = t.sig_stack_top ? t.sig_stack_top : own_signal_stack(t);
+    if (stack == 0) return false;
+
+    if (g_hal->ctx_store) g_hal->ctx_store(&t.ctx);
+    const hal::TaskContext saved = t.ctx;
+    abi::SigInfo info{};
+    info.si_signo = static_cast<int32_t>(abi::kSigSegv);
+    info.si_errno = 0;
+    info.si_code = static_cast<int32_t>(accerr ? abi::kSegvAccErr : abi::kSegvMapErr);
+    info.si_addr = static_cast<uint64_t>(fault_addr);
+    info.si_trapno = static_cast<uint64_t>(cause);
+
+    Task* cur = current_task();
+    const hal::AspaceId prev_as = cur ? cur->aspace : hal::kInvalidAspace;
+    if (t.aspace != prev_as) g_hal->aspace_switch(t.aspace);
+    const bool ok = init_siginfo_frame(t, handler, stack, abi::kSigSegv, info, saved, fault_addr);
+    if (ok) {
+        t.saved_sig_ctx = saved;
+        t.saved_sleep_until = t.sleep_until;
+        t.saved_sleep_call = t.sleep_call;
+        t.saved_sleep_lazy = t.sleep_lazy;
+        t.sleep_until = 0;
+        t.in_signal = true;
+        g_hal->ctx_set_tls(&t.ctx, g_hal->ctx_get_tls(&t.saved_sig_ctx));
+    }
+    if (t.aspace != prev_as) g_hal->aspace_switch(prev_as);
+    return ok;
 }
 
 void deliver_signal(size_t task_idx, uint32_t sig) {
@@ -2059,7 +2171,20 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
         Task* cur = current_task();
         const hal::AspaceId prev_as = cur ? cur->aspace : hal::kInvalidAspace;
         if (t.aspace != prev_as) g_hal->aspace_switch(t.aspace);
-        g_hal->task_init_context(&t.ctx, handler, call_sp(stack), static_cast<hal::Word>(sig));
+        abi::SigInfo info{};
+        info.si_signo = static_cast<int32_t>(sig);
+        bool frame_ok = false;
+        if (g_hal->task_init_signal_context && g_hal->ctx_to_sigmcontext) {
+            frame_ok = init_siginfo_frame(t, handler, stack, sig, info, t.saved_sig_ctx, 0);
+        }
+        if (!frame_ok) {
+            (void)set_sig_uctx_va(t.slot, 0);
+            if (g_hal->task_init_signal_context) {
+                g_hal->task_init_signal_context(&t.ctx, handler, call_sp(stack), static_cast<hal::Word>(sig), 0, 0);
+            } else {
+                g_hal->task_init_context(&t.ctx, handler, call_sp(stack), static_cast<hal::Word>(sig));
+            }
+        }
         g_hal->ctx_set_tls(&t.ctx, g_hal->ctx_get_tls(&t.saved_sig_ctx));
         if (t.aspace != prev_as) g_hal->aspace_switch(prev_as);
         if (t.state == TaskState::kBlocked) {
@@ -2114,7 +2239,15 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
 
 // The interrupted program goes on, with the rest of its timeout if it was in a wait.
 void leave_signal(Task& t) {
+    const hal::VirtAddr uctx_va = get_sig_uctx_va(t.slot);
+    (void)set_sig_uctx_va(t.slot, 0);
     t.ctx = t.saved_sig_ctx;
+    if (uctx_va != 0 && g_hal->ctx_from_sigmcontext) {
+        abi::SigUContext uctx{};
+        if (copy_from_user(&uctx, uctx_va, sizeof(uctx))) {
+            (void)g_hal->ctx_from_sigmcontext(&t.ctx, uctx.uc_mcontext);
+        }
+    }
     if (g_hal->ctx_load) g_hal->ctx_load(&t.ctx);
     t.sleep_until = t.saved_sleep_until;
     t.sleep_call = t.saved_sleep_call;
@@ -2345,6 +2478,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.sig_stack_top = caller->sig_stack_top;
     child.pending_sig_mask = 0;
     child.in_signal = false;
+    (void)set_sig_uctx_va(child.slot, 0);
     child.blocked_futex_va = 0;
     child.vm.mmap_base = parent->vm.mmap_base;
     child.is_server = false;
@@ -2708,6 +2842,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     p.sig_stack_top = 0;
     p.pending_sig_mask = 0;
     p.in_signal = false;
+    (void)set_sig_uctx_va(p.slot, 0);
     p.no_swap = p.is_server; // kSpawnNoSwap holds for the program it started, not for what that one runs
     end_hold(p);
     size_t nlen = 0;
@@ -3119,7 +3254,20 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
         const intptr_t result = handle_ring_enter(static_cast<hal::VirtAddr>(arg0), resched);
         caller->ring_result_due = false;
         // The one place for the result, before anything switches away; a signal handler entered by the call saved its context.
-        if (g_hal->ctx_set_retval) g_hal->ctx_set_retval(!in_signal && caller->in_signal ? &caller->saved_sig_ctx : &caller->ctx, result);
+        if (g_hal->ctx_set_retval) {
+            const bool entered_sig = !in_signal && caller->in_signal;
+            g_hal->ctx_set_retval(entered_sig ? &caller->saved_sig_ctx : &caller->ctx, result);
+            if (entered_sig) {
+                const hal::VirtAddr uctx_va = get_sig_uctx_va(caller->slot);
+                if (uctx_va != 0) {
+                    const uint64_t rax = static_cast<uint64_t>(result);
+                    const hal::VirtAddr rax_va = uctx_va + offsetof(abi::SigUContext, uc_mcontext) +
+                                                 offsetof(abi::SigMContext, gregs) +
+                                                 static_cast<hal::VirtAddr>(abi::kSigRegRax) * sizeof(uint64_t);
+                    (void)copy_to_user(rax_va, &rax, sizeof(rax));
+                }
+            }
+        }
         if (resched != RingResched::kNone) {
             if (resched == RingResched::kSignalThenSwitch) deliver_pending_signal(*caller); // it ends the wait of the call
             schedule_next();

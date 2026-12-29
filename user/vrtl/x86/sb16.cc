@@ -11,90 +11,173 @@ using namespace hw;
 
 constexpr uint64_t kNsPerSecond = 1'000'000'000;
 
-Sb16::Sb16(Vm& vm, Dma& dma, Pit* pit, Gus* gus, Firmware* fw) : _dma(dma), _pit(pit), _gus(gus), _fw(fw), _out(vm.ring()) {
+Sb16::Sb16(Vm& /*vm*/, Dma& dma, Pit* pit, Gus* gus, Firmware* fw, Machine* machine)
+    : _dma(dma), _pit(pit), _gus(gus), _fw(fw), _machine(machine), _out(_audio_ring) {
+    usr::ring_init(_audio_ring);
     _mixer[kSbMixerIrq] = 0x02, _mixer[kSbMixerDma] = 0x22; // interrupt 5, channels 1 and 5
     mixer_defaults();
+    refresh_atomics_locked();
 }
 
-void Sb16::notify_extra(uint64_t now) {
+Sb16::~Sb16() {
+    stop_worker();
+}
+
+void Sb16::stop_worker() {
+    bool join = false;
+    {
+        Guard guard(_audio_mutex);
+        if (_worker_started) {
+            _worker_quit = true;
+            join = true;
+        }
+    }
+    if (join) {
+        _wake.signal();
+        _thread.join();
+    }
+    Guard guard(_audio_mutex);
+    _worker_started = false;
+    _worker_quit = false;
+}
+
+bool Sb16::gus_irq() {
+    if (!_gus) return false;
+    Guard guard(_audio_mutex);
+    return _gus->irq();
+}
+
+void Sb16::ensure_worker_locked() {
+    if (_worker_started || _worker_quit) return;
+    _worker_started = _thread.start<Sb16, &Sb16::audio_loop>(*this);
+}
+
+void Sb16::refresh_atomics_locked() {
+    __atomic_store_n(&_cached_due, compute_due_locked(), __ATOMIC_RELEASE);
+    __atomic_store_n(&_irq_flag, irq_locked(), __ATOMIC_RELEASE);
+    __atomic_store_n(&_dma_active_flag, _active && _transfer.on && !_transfer.paused, __ATOMIC_RELEASE);
+    __atomic_store_n(&_opl_timers_flag, _opl.timers_active(), __ATOMIC_RELEASE);
+}
+
+void Sb16::notify_extra_locked(uint64_t now) {
     _now = now;
     if (!_active) activate(_rate ? _rate : 44100u);
     _last_sound = now;
+    refresh_atomics_locked();
+}
+
+void Sb16::notify_extra(uint64_t now) {
+    {
+        Guard guard(_audio_mutex);
+        notify_extra_locked(now);
+    }
+    _wake.signal(1);
 }
 
 void Sb16::covox_write(uint8_t v, uint64_t now) {
-    _now = now;
-    _covox_level = (static_cast<int32_t>(v) - 128) * 192;
-    _covox_until = now + kNsPerSecond / 4;
-    if (!_active) activate(_rate ? _rate : 22050u);
-    _last_sound = now;
+    bool wake = false;
+    {
+        Guard guard(_audio_mutex);
+        _now = now;
+        _covox_level = (static_cast<int32_t>(v) - 128) * 192;
+        _covox_until = now + kNsPerSecond / 4;
+        if (!_active) activate(_rate ? _rate : 22050u), wake = true;
+        _last_sound = now;
+        refresh_atomics_locked();
+    }
+    if (wake) _wake.signal(1);
 }
 
-void Sb16::notify_speaker(uint64_t now) {
+void Sb16::notify_speaker_locked(uint64_t now) {
     _now = now;
     if (_pit && _pit->speaker_active()) {
         if (!_active) activate(_rate ? _rate : 44100u);
         _last_sound = now;
+        refresh_atomics_locked();
     }
+}
+
+void Sb16::notify_speaker(uint64_t now) {
+    bool wake = false;
+    {
+        Guard guard(_audio_mutex);
+        const bool was = _active;
+        notify_speaker_locked(now);
+        wake = !was && _active;
+    }
+    if (wake) _wake.signal(1);
 }
 
 // --- Ports ---
 
 void Sb16::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
-    if (port >= kAdLibBase) {
-        _opl.io(port - kAdLibBase, in, v, now);
-        if (!in && !_active && _opl.active()) notify_extra(now ? now : now_ns());
-        return;
+    bool wake = false;
+    {
+        Guard guard(_audio_mutex);
+        if (port >= kAdLibBase) {
+            _opl.io(port - kAdLibBase, in, v, now);
+            if (!in && !_active && _opl.active()) notify_extra_locked(now ? now : now_ns()), wake = true;
+            else refresh_atomics_locked();
+        } else if (Mpu401::has(port)) {
+            _mpu.io(port, in, v, now);
+            if (!in && !_active && _midi.active()) notify_extra_locked(now), wake = true;
+            else refresh_atomics_locked();
+        } else {
+            const uint32_t reg = port - kBase;
+            if (reg < kOplPorts) {
+                _opl.io(reg, in, v, now);
+                if (!in && !_active && _opl.active()) notify_extra_locked(now ? now : now_ns()), wake = true;
+                else refresh_atomics_locked();
+            } else if (reg >= 8u && reg < 10u) {
+                _opl.io(reg - 8u, in, v, now);
+                if (!in && !_active && _opl.active()) notify_extra_locked(now ? now : now_ns()), wake = true;
+                else refresh_atomics_locked();
+            } else {
+                const bool was_active = _active;
+                const uint32_t prev_q = static_cast<uint32_t>(_pcm_queue.size());
+                _now = now;
+                if (_active && _transfer.on && !_transfer.paused) {
+                    mix_into_buffer_locked(now, _rate ? _rate : 22050u, _pcm_queue, true);
+                }
+                take_midi();
+                if (in) v = 0xFF;
+                switch (reg) {
+                case kSbMixerAddr:
+                    if (in) v = _mixer_index;
+                    else _mixer_index = v;
+                    break;
+                case kSbMixerData:
+                    if (!in) mixer_write(v);
+                    else v = _mixer_index == kSbMixerIrqStatus ? _interrupts | (_mpu_irq ? kSbIrqMpu : 0) : _mixer[_mixer_index];
+                    break;
+                case kSbDspReset:
+                    if (in) break;
+                    if (!(v & 1u) && _resetting) reset(), answer(kSbDspReady);
+                    _resetting = v & 1u;
+                    break;
+                case kSbDspRead:
+                    if (!in) break;
+                    if (_answers.size()) _last_answer = *_answers.data(), _answers.consume(1);
+                    v = _last_answer;
+                    break;
+                case kSbDspWrite:
+                    if (in) v = 0x7F; // ready
+                    else command(v);
+                    break;
+                case kSbDspStat:
+                    if (in) v = _answers.size() ? 0xFF : 0x7F, _interrupts &= static_cast<uint8_t>(~kSbIrq8);
+                    break;
+                case kSbDspAck16:
+                    if (in) _interrupts &= static_cast<uint8_t>(~kSbIrq16);
+                    break;
+                default: break;
+                }
+                if ((!was_active && _active) || _need_start || _pcm_queue.size() != prev_q) wake = true;
+                refresh_atomics_locked();
+            }
+        }
     }
-    if (Mpu401::has(port)) {
-        _mpu.io(port, in, v, now);
-        if (!in && !_active && _midi.active()) notify_extra(now);
-        return;
-    }
-    const uint32_t reg = port - kBase;
-    if (reg < kOplPorts) {
-        _opl.io(reg, in, v, now);
-        if (!in && !_active && _opl.active()) notify_extra(now ? now : now_ns());
-        return;
-    }
-    if (reg >= 8u && reg < 10u) {
-        _opl.io(reg - 8u, in, v, now);
-        if (!in && !_active && _opl.active()) notify_extra(now ? now : now_ns());
-        return;
-    }
-    run(now);
-    if (in) v = 0xFF;
-    switch (reg) {
-    case kSbMixerAddr:
-        if (in) v = _mixer_index;
-        else _mixer_index = v;
-        break;
-    case kSbMixerData:
-        if (!in) mixer_write(v);
-        else v = _mixer_index == kSbMixerIrqStatus ? _interrupts | (_mpu_irq ? kSbIrqMpu : 0) : _mixer[_mixer_index];
-        break;
-    case kSbDspReset:
-        if (in) break;
-        if (!(v & 1u) && _resetting) reset(), answer(kSbDspReady);
-        _resetting = v & 1u;
-        break;
-    case kSbDspRead:
-        if (!in) break;
-        if (_answers.size()) _last_answer = *_answers.data(), _answers.consume(1);
-        v = _last_answer;
-        break;
-    case kSbDspWrite:
-        if (in) v = 0x7F; // ready
-        else command(v);
-        break;
-    case kSbDspStat:
-        if (in) v = _answers.size() ? 0xFF : 0x7F, _interrupts &= static_cast<uint8_t>(~kSbIrq8);
-        break;
-    case kSbDspAck16:
-        if (in) _interrupts &= static_cast<uint8_t>(~kSbIrq16);
-        break;
-    default: break;
-    }
+    if (wake) _wake.signal(1);
 }
 
 // --- Mixer ---
@@ -123,7 +206,7 @@ void Sb16::mixer_write(uint8_t v) {
     }
     if (reg == kSbMixerIrq)
         for (uint32_t i = 0; i < sizeof(kSbIrqs) / sizeof(kSbIrqs[0]); ++i)
-            if (v >> i & 1u) _irq_line = kSbIrqs[i];
+            if (v >> i & 1u) __atomic_store_n(&_irq_line, kSbIrqs[i], __ATOMIC_RELEASE);
     set_gains();
 }
 
@@ -186,7 +269,7 @@ uint32_t Sb16::arguments(uint8_t c) const {
 void Sb16::command(uint8_t v) {
     if (_midi_uart) {
         _midi.put(v, _now);
-        if (!_active && _midi.active()) notify_extra(_now);
+        if (!_active && _midi.active()) notify_extra_locked(_now);
         return;
     }
     if (_missing) {
@@ -257,7 +340,7 @@ void Sb16::carry_out(uint64_t now) {
         break;
     case kSbMidiOut:
         _midi.put(_args[0], now);
-        if (!_active && _midi.active()) notify_extra(now);
+        if (!_active && _midi.active()) notify_extra_locked(now);
         break;
     case kSbTimeConstant: {
         const uint32_t rate = 1'000'000u / (256u - _args[0]);
@@ -320,9 +403,13 @@ void Sb16::carry_out(uint64_t now) {
 // --- Playing ---
 
 void Sb16::activate(uint32_t rate) {
-    if (_active && rate == _rate) return;
-    _rate = rate, _active = true, _time = _last_sound = _now;
-    _out.start(rate);
+    if (_active && rate == _rate) {
+        ensure_worker_locked();
+        return;
+    }
+    if (rate != _rate) _mix_rest = 0;
+    _rate = rate, _active = true, _time = _last_sound = _now, _need_start = true;
+    ensure_worker_locked();
 }
 
 void Sb16::begin(const Transfer& t, uint32_t units, uint32_t rate) {
@@ -525,23 +612,9 @@ void Sb16::make(int16_t* to, uint32_t frames) {
     }
 }
 
-void Sb16::run(uint64_t now) {
+void Sb16::mix_into_buffer_locked(uint64_t now, uint32_t eff_rate, std::vector<int16_t>& dst, bool sync_dma_now) {
     constexpr uint64_t kLongest = kNsPerSecond / 10, kPause = kNsPerSecond / 2, kIrqGrace = kNsPerSecond / 500;
     _now = now;
-    if (_active && !_midi_reads) {
-        const uint32_t cur_rate = _rate ? _rate : 22050u;
-        const uint64_t dt = now > _time ? now - _time : 0u;
-        if (dt < (64ull * kNsPerSecond) / cur_rate) {
-            bool block_due = false;
-            if (dt && _transfer.on && !_transfer.paused && _transfer.packed >= 1u) {
-                const uint64_t bf = (uint64_t{_transfer.left} * _transfer.packed + _transfer.samples() - 1u) / _transfer.samples();
-                const uint64_t end_dt = (bf * kNsPerSecond + cur_rate - 1u) / cur_rate;
-                block_due = dt >= end_dt;
-            }
-            if (!block_due && now < _opl.due() && now < _midi.due() && now < _mpu.due() && (!_gus || now < _gus->due()))
-                return;
-        }
-    }
     _opl.run(now), _midi.run(now), _mpu.tick(now);
     if (_gus) _gus->tick(now);
     take_midi();
@@ -566,9 +639,11 @@ void Sb16::run(uint64_t now) {
         if (dt >= end_dt) dt = end_dt, ending = true;
         if (bf < ~0u) max_frames = static_cast<uint32_t>(bf);
     }
-    // Batch tiny non-ending intervals before advancing _out._rest to avoid frequent small host PCM IPC commits.
-    if (!ending && dt < (64ull * kNsPerSecond) / cur_rate) return;
-    const uint32_t want = _out.frames_in(dt);
+    if (!ending && !sync_dma_now && dt < (64ull * kNsPerSecond) / cur_rate) return;
+    const uint32_t rate_for_frames = eff_rate ? eff_rate : cur_rate;
+    _mix_rest += dt * rate_for_frames;
+    const uint32_t want = static_cast<uint32_t>(_mix_rest / kNsPerSecond);
+    _mix_rest %= kNsPerSecond;
     const uint32_t todo = want < max_frames ? want : max_frames;
     const bool mix_covox = _covox_until && now < _covox_until;
     int16_t samples[1024 * 2];
@@ -576,6 +651,8 @@ void Sb16::run(uint64_t now) {
     constexpr uint32_t kMost = sizeof(samples) / sizeof(samples[0]) / 2u;
     uint64_t cur_t = _time;
     const uint64_t step_ns = kNsPerSecond / cur_rate;
+    // Cap queued buffer to ~100 ms to avoid unbounded growth if host audio stalls
+    constexpr size_t kMaxQueueSamples = 8192u * 2u;
     for (uint32_t left = todo; left;) {
         const uint32_t n = left < kMost ? left : kMost;
         make(samples, n);
@@ -597,7 +674,9 @@ void Sb16::run(uint64_t now) {
             }
             cur_t += uint64_t{n} * step_ns;
         }
-        _out.play(samples, n);
+        if (dst.size() < kMaxQueueSamples) {
+            dst.insert(dst.end(), samples, samples + size_t{n} * 2u);
+        }
         left -= n;
     }
     _time += dt;
@@ -610,18 +689,111 @@ void Sb16::run(uint64_t now) {
     if (now - _last_sound > kPause) _active = false, _level[0] = _level[1] = 0;
 }
 
-uint64_t Sb16::due() const {
-    constexpr uint64_t kStep = kNsPerSecond / 100;
-    uint64_t at = _active ? _time + kStep : kNever;
+void Sb16::sync_dma_locked(uint64_t now) {
+    if (_active && _transfer.on && !_transfer.paused) {
+        const size_t prev = _pcm_queue.size();
+        mix_into_buffer_locked(now, _rate ? _rate : 22050u, _pcm_queue, true);
+        refresh_atomics_locked();
+        if (_pcm_queue.size() != prev) _wake.signal(1);
+    }
+}
+
+void Sb16::audio_loop() {
+    constexpr uint64_t kCadenceNs = 8'000'000ull; // ~8 ms real-time audio cadence
+    std::vector<int16_t> out_buf;
+    out_buf.reserve(2048u * 2u);
+    for (;;) {
+        const uint32_t seen = _wake.count();
+        out_buf.clear();
+        uint32_t start_rate = 0u;
+        bool active = false;
+        bool raise_irq = false;
+        {
+            Guard guard(_audio_mutex);
+            if (_worker_quit) break;
+            if (!_pcm_queue.empty()) out_buf.swap(_pcm_queue);
+            const uint64_t now = now_ns();
+            const bool prev_irq = irq_locked() || (_gus && _gus->irq());
+            if (_active || (_pit && _pit->speaker_active()) || (_gus && _gus->active()) ||
+                (_fw && _fw->audio_active()) || _opl.active() || _midi.active()) {
+                mix_into_buffer_locked(now, _rate ? _rate : 22050u, out_buf, false);
+            }
+            if (_need_start && _rate) {
+                start_rate = _rate;
+                _need_start = false;
+            }
+            active = _active;
+            refresh_atomics_locked();
+            const bool now_irq = irq_locked() || (_gus && _gus->irq());
+            raise_irq = now_irq && !prev_irq;
+        }
+        // Submit PCM stream to snd-srv strictly OUTSIDE _audio_mutex so vCPU never stalls on audio IPC!
+        if (start_rate) _out.start(start_rate);
+        if (!out_buf.empty()) _out.play(out_buf.data(), static_cast<uint32_t>(out_buf.size() / 2u));
+        if (raise_irq && _machine) _machine->request_tick();
+        _wake.wait(seen, active ? kCadenceNs : kNever);
+    }
+}
+
+void Sb16::run(uint64_t now) {
+    // Runs on the vCPU thread: ONLY handles guest-visible timer/IRQ ticks and exact DMA block-end boundaries;
+    // steady-state OPL/GUS/MIDI/PCM mixing & snd-srv IPC execute on the decoupled audio_loop() worker thread!
+    bool wake = false;
+    std::vector<int16_t> fallback_pcm;
+    uint32_t fallback_start = 0u;
+    {
+        Guard guard(_audio_mutex);
+        _now = now;
+        _mpu.tick(now);
+        if (_gus) _gus->tick(now);
+        take_midi();
+
+        bool dma_due = false;
+        if (_active && _transfer.on && !_transfer.paused && _transfer.packed >= 1u && now > _time) {
+            const uint32_t cur_rate = _rate ? _rate : 22050u;
+            const uint64_t bf = (uint64_t{_transfer.left} * _transfer.packed + _transfer.samples() - 1u) / _transfer.samples();
+            const uint64_t end_dt = (bf * kNsPerSecond + cur_rate - 1u) / cur_rate;
+            dma_due = (now - _time) >= end_dt;
+        }
+        if (dma_due) {
+            if (_worker_started) {
+                mix_into_buffer_locked(now, _rate ? _rate : 22050u, _pcm_queue, true);
+                wake = !_pcm_queue.empty() || _need_start;
+            } else {
+                mix_into_buffer_locked(now, _rate ? _rate : 22050u, fallback_pcm, true);
+                if (_need_start && _rate) fallback_start = _rate, _need_start = false;
+            }
+        } else if (!_worker_started && _active) {
+            // Fallback synchronous mode only if worker thread failed to spawn
+            mix_into_buffer_locked(now, _rate ? _rate : 22050u, fallback_pcm, false);
+            if (_need_start && _rate) fallback_start = _rate, _need_start = false;
+        }
+        refresh_atomics_locked();
+    }
+    if (wake) _wake.signal(1);
+    if (fallback_start) _out.start(fallback_start);
+    if (!fallback_pcm.empty()) _out.play(fallback_pcm.data(), static_cast<uint32_t>(fallback_pcm.size() / 2u));
+}
+
+uint64_t Sb16::compute_due_locked() const {
+    // Only wake the vCPU for guest-visible IRQs / timers (DMA TC, GUS timers, MPU-401 clock, MIDI-in polling).
+    // No artificial 10 ms vCPU wakeup while OPL/GUS/MIDI/PC-speaker run on the decoupled audio worker thread!
+    uint64_t at = kNever;
     if (_active && _transfer.on && !_transfer.paused) {
         const uint32_t cur_rate = _rate ? _rate : 22050u;
-        const uint64_t frames = uint64_t{_transfer.left} * (_transfer.packed ? _transfer.packed : 1u) / _transfer.samples() + 1u, end = _time + frames * kNsPerSecond / cur_rate;
+        const uint64_t frames = uint64_t{_transfer.left} * (_transfer.packed ? _transfer.packed : 1u) / _transfer.samples() + 1u;
+        const uint64_t end = _time + frames * kNsPerSecond / cur_rate;
         if (end < at) at = end;
     } else if (_active && _end_grace_until && _end_grace_until < at) {
         at = _end_grace_until;
     }
-    for (const uint64_t due : {_opl.due(), _midi.due(), _mpu.due(), _gus ? _gus->due() : kNever})
-        if (due < at) at = due;
+    if (_midi_reads && _midi.due() < at) at = _midi.due();
+    if (_mpu.due() < at) at = _mpu.due();
+    if (_gus && _gus->due() < at) at = _gus->due();
+    if (!_worker_started && _active) {
+        constexpr uint64_t kStep = kNsPerSecond / 100;
+        if (_time + kStep < at) at = _time + kStep;
+    }
     return at;
 }
 

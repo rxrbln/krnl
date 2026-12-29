@@ -695,12 +695,52 @@ struct hostent* gethostbyname(const char* name) {
 struct hostent* gethostbyaddr(const void* /*addr*/, socklen_t /*len*/, int /*type*/) { return nullptr; }
 
 // Signals & termios
-static sighandler_t signal_callbacks[32];
+static_assert(sizeof(siginfo_t) == sizeof(abi::SigInfo), "siginfo_t ABI mismatch");
+static_assert(sizeof(ucontext_t) == sizeof(abi::SigUContext), "ucontext_t ABI mismatch");
+static_assert(offsetof(ucontext_t, uc_mcontext) == offsetof(abi::SigUContext, uc_mcontext), "ucontext_t offset mismatch");
 
+static uintptr_t signal_callbacks[32];
+static int signal_flags[32];
+static sigset_t signal_masks[32];
+
+#if defined(__x86_64__)
+[[noreturn]] static void dispatch_signal(int signum, siginfo_t* info, void* uctx) {
+#else
 [[noreturn]] static void dispatch_signal(int signum) {
+    siginfo_t* info = nullptr;
+    void* uctx = nullptr;
+#endif
     const int saved_errno = errno;
-    const auto callback = __atomic_load_n(&signal_callbacks[signum], __ATOMIC_ACQUIRE);
-    if (callback != SIG_DFL && callback != SIG_IGN) callback(signum);
+    const uintptr_t callback = __atomic_load_n(&signal_callbacks[signum], __ATOMIC_ACQUIRE);
+    const int flags = __atomic_load_n(&signal_flags[signum], __ATOMIC_ACQUIRE);
+    if ((static_cast<uint32_t>(flags) & abi::kSaResethand) != 0 && signum != SIGILL && signum != SIGTRAP) {
+        __atomic_store_n(&signal_flags[signum], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&signal_masks[signum], 0, __ATOMIC_RELEASE);
+        auto rsq = usr::make_sqe(abi::OpCode::kSigAction, static_cast<uint32_t>(signum),
+                                 abi::kSigDfl, 0, 0, 0);
+        rsq.aux[1] = reinterpret_cast<uintptr_t>(&signal_callbacks[signum]);
+        rsq.offset = static_cast<uint64_t>(abi::kSigDfl);
+        abi::IoRing reset_ring;
+        usr::ring_init(reset_ring);
+        (void)usr::ring_call(reset_ring, rsq);
+    }
+    if (callback != reinterpret_cast<uintptr_t>(SIG_DFL) && callback != reinterpret_cast<uintptr_t>(SIG_IGN)) {
+        if ((flags & SA_SIGINFO) != 0) {
+            siginfo_t fallback_info{};
+            ucontext_t fallback_uctx{};
+            if (!info) {
+                fallback_info.si_signo = signum;
+                info = &fallback_info;
+            }
+            if (!uctx) {
+                uctx = &fallback_uctx;
+            }
+            const auto action = reinterpret_cast<void (*)(int, siginfo_t*, void*)>(callback);
+            action(signum, info, uctx);
+        } else {
+            reinterpret_cast<sighandler_t>(callback)(signum);
+        }
+    }
     errno = saved_errno;
     // The interrupted libc operation may have left work in the thread's ring.
     abi::IoRing ring;
@@ -710,21 +750,67 @@ static sighandler_t signal_callbacks[32];
     for (;;) {}
 }
 
+int sigaction(int signum, const struct sigaction* act, struct sigaction* oldact) {
+    if (signum <= 0 || signum >= 32 || (act && signum == SIGKILL)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (!act) {
+        if (oldact) {
+            oldact->sa_handler = reinterpret_cast<sighandler_t>(__atomic_load_n(&signal_callbacks[signum], __ATOMIC_ACQUIRE));
+            oldact->sa_flags = __atomic_load_n(&signal_flags[signum], __ATOMIC_ACQUIRE);
+            oldact->sa_mask = __atomic_load_n(&signal_masks[signum], __ATOMIC_ACQUIRE);
+        }
+        return 0;
+    }
+    const uintptr_t handler = (act->sa_flags & SA_SIGINFO) != 0
+        ? reinterpret_cast<uintptr_t>(act->sa_sigaction)
+        : reinterpret_cast<uintptr_t>(act->sa_handler);
+    if (handler == reinterpret_cast<uintptr_t>(SIG_ERR)) {
+        errno = EINVAL;
+        return -1;
+    }
+    const int prev_flags = __atomic_load_n(&signal_flags[signum], __ATOMIC_ACQUIRE);
+    const sigset_t prev_mask = __atomic_load_n(&signal_masks[signum], __ATOMIC_ACQUIRE);
+    __atomic_store_n(&signal_flags[signum], act->sa_flags, __ATOMIC_RELEASE);
+    __atomic_store_n(&signal_masks[signum], act->sa_mask, __ATOMIC_RELEASE);
+
+    uintptr_t previous = 0;
+    const uintptr_t entry = (handler == reinterpret_cast<uintptr_t>(SIG_DFL) ||
+                             handler == reinterpret_cast<uintptr_t>(SIG_IGN))
+        ? handler
+        : reinterpret_cast<uintptr_t>(dispatch_signal);
+    auto sq = usr::make_sqe(abi::OpCode::kSigAction, static_cast<uint32_t>(signum),
+                            entry, 0, 0, 0);
+    sq.aux[1] = reinterpret_cast<uintptr_t>(&signal_callbacks[signum]);
+    sq.aux[2] = reinterpret_cast<uintptr_t>(&previous);
+    sq.offset = handler;
+    abi::IoRing ring;
+    usr::ring_init(ring);
+    if (terminal_error(usr::ring_call(ring, sq)) < 0) {
+        __atomic_store_n(&signal_flags[signum], prev_flags, __ATOMIC_RELEASE);
+        __atomic_store_n(&signal_masks[signum], prev_mask, __ATOMIC_RELEASE);
+        return -1;
+    }
+    if (oldact) {
+        oldact->sa_handler = reinterpret_cast<sighandler_t>(previous);
+        oldact->sa_flags = prev_flags;
+        oldact->sa_mask = prev_mask;
+    }
+    return 0;
+}
+
 sighandler_t signal(int signum, sighandler_t handler) {
     if (signum <= 0 || signum >= 32 || signum == SIGKILL || handler == SIG_ERR) {
         errno = EINVAL;
         return SIG_ERR;
     }
-    sighandler_t previous = SIG_DFL;
-    const auto entry = handler == SIG_DFL || handler == SIG_IGN ? handler : dispatch_signal;
-    auto sq = usr::make_sqe(abi::OpCode::kSigAction, static_cast<uint32_t>(signum),
-                            reinterpret_cast<uintptr_t>(entry), 0, 0, 0);
-    sq.aux[1] = reinterpret_cast<uintptr_t>(&signal_callbacks[signum]);
-    sq.aux[2] = reinterpret_cast<uintptr_t>(&previous);
-    sq.offset = reinterpret_cast<uintptr_t>(handler);
-    abi::IoRing ring;
-    usr::ring_init(ring);
-    return terminal_error(usr::ring_call(ring, sq)) < 0 ? SIG_ERR : previous;
+    struct sigaction act{};
+    struct sigaction oldact{};
+    act.sa_handler = handler;
+    act.sa_flags = 0;
+    act.sa_mask = 0;
+    return sigaction(signum, &act, &oldact) < 0 ? SIG_ERR : oldact.sa_handler;
 }
 
 static_assert(ISIG == abi::kTtySignals && ICANON == abi::kTtyCanonical && ECHO == abi::kTtyEcho);

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "hal/hal.h"
+#include "abi/ring.h"
 #include "abi/vdso.h"
 #include "hw/i8042.h"
 #include "hw/i8254.h"
@@ -2230,6 +2231,71 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     f->rdi = static_cast<uint64_t>(arg0);
 }
 
+void task_init_signal_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp,
+                              hal::Word arg0, hal::Word arg1, hal::Word arg2) {
+    task_init_context(ctx, entry, user_sp, arg0);
+    auto* f = reinterpret_cast<TrapFrame64*>(ctx->storage);
+    f->rsi = static_cast<uint64_t>(arg1);
+    f->rdx = static_cast<uint64_t>(arg2);
+}
+
+void ctx_to_sigmcontext(const hal::TaskContext* ctx, abi::SigMContext* out) {
+    if (!ctx || !out) return;
+    const auto* f = reinterpret_cast<const TrapFrame64*>(ctx->storage);
+    for (uint32_t i = 0; i < abi::kSigRegCount; ++i) out->gregs[i] = 0;
+    out->gregs[abi::kSigRegR8]     = f->r8;
+    out->gregs[abi::kSigRegR9]     = f->r9;
+    out->gregs[abi::kSigRegR10]    = f->r10;
+    out->gregs[abi::kSigRegR11]    = f->r11;
+    out->gregs[abi::kSigRegR12]    = f->r12;
+    out->gregs[abi::kSigRegR13]    = f->r13;
+    out->gregs[abi::kSigRegR14]    = f->r14;
+    out->gregs[abi::kSigRegR15]    = f->r15;
+    out->gregs[abi::kSigRegRdi]    = f->rdi;
+    out->gregs[abi::kSigRegRsi]    = f->rsi;
+    out->gregs[abi::kSigRegRbp]    = f->rbp;
+    out->gregs[abi::kSigRegRbx]    = f->rbx;
+    out->gregs[abi::kSigRegRdx]    = f->rdx;
+    out->gregs[abi::kSigRegRax]    = f->rax;
+    out->gregs[abi::kSigRegRcx]    = f->rcx;
+    out->gregs[abi::kSigRegRsp]    = f->rsp;
+    out->gregs[abi::kSigRegRip]    = f->rip;
+    out->gregs[abi::kSigRegEfl]    = f->rflags;
+    out->gregs[abi::kSigRegCsGsFs] = f->cs & 0xFFFFULL;
+    out->gregs[abi::kSigRegErr]    = f->error_code;
+    out->gregs[abi::kSigRegTrapno] = f->vector;
+}
+
+bool ctx_from_sigmcontext(hal::TaskContext* ctx, const abi::SigMContext& in) {
+    if (!ctx) return false;
+    const uint64_t new_rip = in.gregs[abi::kSigRegRip];
+    const uint64_t new_rsp = in.gregs[abi::kSigRegRsp];
+    // Reject non-canonical or kernel-half RIP/RSP so iretq can never #GP in Ring 0.
+    if ((new_rip >> 47) != 0 || (new_rsp >> 47) != 0) return false;
+    auto* f = reinterpret_cast<TrapFrame64*>(ctx->storage);
+    f->r8     = in.gregs[abi::kSigRegR8];
+    f->r9     = in.gregs[abi::kSigRegR9];
+    f->r10    = in.gregs[abi::kSigRegR10];
+    f->r11    = in.gregs[abi::kSigRegR11];
+    f->r12    = in.gregs[abi::kSigRegR12];
+    f->r13    = in.gregs[abi::kSigRegR13];
+    f->r14    = in.gregs[abi::kSigRegR14];
+    f->r15    = in.gregs[abi::kSigRegR15];
+    f->rdi    = in.gregs[abi::kSigRegRdi];
+    f->rsi    = in.gregs[abi::kSigRegRsi];
+    f->rbp    = in.gregs[abi::kSigRegRbp];
+    f->rbx    = in.gregs[abi::kSigRegRbx];
+    f->rdx    = in.gregs[abi::kSigRegRdx];
+    f->rax    = in.gregs[abi::kSigRegRax];
+    f->rcx    = in.gregs[abi::kSigRegRcx];
+    f->rsp    = new_rsp;
+    f->rip    = new_rip;
+    constexpr uint64_t kUserRflagsMask = 0xCD5ULL;
+    f->rflags = (f->rflags & ~kUserRflagsMask) | (in.gregs[abi::kSigRegEfl] & kUserRflagsMask);
+    f->vector = 0; // Force iretq so RCX, R11, and all GPRs are restored verbatim.
+    return true;
+}
+
 hal::Word ctx_get_retval(const hal::TaskContext* ctx) {
     return reinterpret_cast<const TrapFrame64*>(ctx)->rax;
 }
@@ -4267,6 +4333,9 @@ void hold_low_ram() {
 #endif
         .trace_tsc_hz = [] { return g_clock.counter_hz(); },
         .irq_sample = irq_sample_op,
+        .task_init_signal_context = task_init_signal_context,
+        .ctx_to_sigmcontext = ctx_to_sigmcontext,
+        .ctx_from_sigmcontext = ctx_from_sigmcontext,
     };
 
     hold_low_ram();

@@ -150,14 +150,17 @@ void Nat::arp(const uint8_t* p, size_t n) {
 }
 
 void Nat::ip(const uint8_t* p, size_t n) {
-    if (n < kIpBytes || p[0] >> 4 != 4) return;
-    const size_t head = (p[0] & 15u) * 4u, total = rd_be16(p + 2);
+    if (n < kIpBytes) return;
+    const uint8_t ver_ihl = p[0];
+    if (ver_ihl >> 4 != 4) return;
+    const size_t head = (ver_ihl & 15u) * 4u, total = rd_be16(p + 2);
     // A segment to be cut by the card may have more bytes than the length field can tell.
     const size_t end = total && total <= n ? total : n;
     if (head < kIpBytes || end < head) return;
+    const uint16_t frag = rd_be16(p + 6);
     Packet q{rd_be32(p + 12), rd_be32(p + 16), p[9], p + head, end - head};
-    const uint32_t offset = (rd_be16(p + 6) & 0x1FFFu) * 8u;
-    const bool more = rd_be16(p + 6) & 0x2000u;
+    const uint32_t offset = (frag & 0x1FFFu) * 8u;
+    const bool more = (frag & 0x2000u) != 0u;
     bool reassembled = false;
     if (offset || more) { // the link keeps their order
         const uint32_t id = static_cast<uint32_t>(rd_be16(p + 4)) << 8 | q.proto;

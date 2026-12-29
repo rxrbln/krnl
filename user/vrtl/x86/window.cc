@@ -9,7 +9,29 @@
 
 namespace vrtl {
 
-constexpr abi::Fmt2d kFormat = abi::Fmt2d::kXrgb8888;
+namespace {
+
+constexpr abi::Fmt2d sanitize_fmt(abi::Fmt2d f) {
+    return (f == abi::Fmt2d::kRgb565 || f == abi::Fmt2d::kXrgb1555) ? f : abi::Fmt2d::kXrgb8888;
+}
+
+void expand_16_to_xrgb8888(uint32_t* dst, const uint16_t* src, size_t n, abi::Fmt2d fmt) {
+    if (fmt == abi::Fmt2d::kXrgb1555) {
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t p = src[i];
+            const uint32_t r5 = (p >> 10) & 31u, g5 = (p >> 5) & 31u, b5 = p & 31u;
+            dst[i] = (((r5 << 3) | (r5 >> 2)) << 16) | (((g5 << 3) | (g5 >> 2)) << 8) | ((b5 << 3) | (b5 >> 2));
+        }
+    } else {
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t p = src[i];
+            const uint32_t r5 = (p >> 11) & 31u, g6 = (p >> 5) & 63u, b5 = p & 31u;
+            dst[i] = (((r5 << 3) | (r5 >> 2)) << 16) | (((g6 << 2) | (g6 >> 4)) << 8) | ((b5 << 3) | (b5 >> 2));
+        }
+    }
+}
+
+} // namespace
 
 bool Window::possible(abi::IoRing& ring) {
     usr::Drm2d drm(ring);
@@ -40,16 +62,23 @@ void Window::connect() {
     _wm_session = sess;
 }
 
-bool Window::open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t surf_h) {
+bool Window::open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t surf_h, abi::Fmt2d fmt) {
     auto close_fd = [this](int32_t fd) { usr::ring_call(_present_ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 1)); };
     close_drm();
     connect();
     _width = width, _height = height;
+    _req_fmt = sanitize_fmt(fmt);
     // Always let gpu-srv / wm-srv scale directly from the native VGA surface (no SW double-scan, 4x-9x less SHM upload).
     _gpu_scale = (_drm.caps & abi::kDrmCapComposite) != 0 && (surf_w != width || surf_h != height);
     _surf_w = _gpu_scale ? surf_w : width;
     _surf_h = _gpu_scale ? surf_h : height;
-    if (!(_surface = _drm.create(kFormat, _surf_w, _surf_h))) return false;
+    _surf_fmt = _req_fmt;
+    _surface = _drm.create(_surf_fmt, _surf_w, _surf_h);
+    if (!_surface && _surf_fmt != abi::Fmt2d::kXrgb8888) {
+        _surf_fmt = abi::Fmt2d::kXrgb8888;
+        _surface = _drm.create(_surf_fmt, _surf_w, _surf_h);
+    }
+    if (!_surface) return false;
     _fresh = true, _shown_stale = false, _full_streak = 0;
     if (_session < 0) { // no desktop
         _drm.begin(abi::GpuCmdOp::kFillRect);
@@ -143,16 +172,33 @@ void Window::fit(Picture& p, uint32_t& out_w, uint32_t& out_h) const {
     out_w = p.width * p.sx, out_h = p.height * p.sy;
 }
 
-// Uploads native VGA rows directly into bulk SHM (gpu-srv / wm-srv handles all scaling via kComposite).
+// Uploads native VGA/VBE/DDraw rows directly into bulk SHM (including native 16-bit RGB565/XRGB1555 -> 2x less SHM traffic).
 // During sustained full-screen animation/scrolling, skips _shown diff/copy to cut RAM traffic by ~60%.
 bool Window::draw(const Picture& p, const DirtyMask& dirty) {
-    const size_t row_bytes = p.width * sizeof(uint32_t);
+    const size_t px_bytes = p.pixel_bytes();
+    const size_t row_bytes = size_t{p.width} * px_bytes;
+    const size_t total_bytes = row_bytes * p.height;
+    const auto* src_bytes = static_cast<const uint8_t*>(p.data());
+    if (!src_bytes || !total_bytes) return true;
+    const bool direct_fmt = (p.format == _surf_fmt);
+
     auto upload_band = [&](uint32_t y, uint32_t end) -> bool {
+        if (direct_fmt) {
+            for (uint32_t cur = y; cur < end;) {
+                uint32_t out_h = end - cur;
+                uint8_t* const raw = _drm.begin_tex_write(_surface, _surf_fmt, 0, cur, _surf_w, out_h, 1u);
+                if (!raw) return _drm.write(_surface, _surf_fmt, 0, cur, _surf_w, end - cur, src_bytes + size_t{cur} * row_bytes, static_cast<uint32_t>(row_bytes));
+                memcpy(raw, src_bytes + size_t{cur} * row_bytes, size_t{out_h} * row_bytes);
+                cur += out_h;
+            }
+            return true;
+        }
+        // Fallback if gpu-srv rejected 16-bit 2D BO and fell back to 32-bit XRGB8888
         for (uint32_t cur = y; cur < end;) {
             uint32_t out_h = end - cur;
-            uint8_t* const raw = _drm.begin_tex_write(_surface, kFormat, 0, cur, _surf_w, out_h, 1u);
-            if (!raw) return _drm.write(_surface, kFormat, 0, cur, _surf_w, end - cur, &p.pixels[size_t{cur} * p.width], static_cast<uint32_t>(row_bytes));
-            memcpy(raw, &p.pixels[size_t{cur} * p.width], size_t{out_h} * row_bytes);
+            uint8_t* const raw = _drm.begin_tex_write(_surface, _surf_fmt, 0, cur, _surf_w, out_h, 1u);
+            if (!raw) return false;
+            expand_16_to_xrgb8888(reinterpret_cast<uint32_t*>(raw), &p.pixels16[size_t{cur} * p.width], size_t{out_h} * p.width, p.format);
             cur += out_h;
         }
         return true;
@@ -160,7 +206,7 @@ bool Window::draw(const Picture& p, const DirtyMask& dirty) {
 
     bool any = false;
     uint32_t dirty_y0 = p.height, dirty_y1 = 0;
-    const bool size_mismatch = _fresh || _shown.size() != p.pixels.size();
+    const bool size_mismatch = _fresh || _shown.size() != total_bytes;
     if (dirty.active) {
         if (_fresh) {
             _fresh = false, _shown_stale = true, _full_streak = 0;
@@ -168,7 +214,7 @@ bool Window::draw(const Picture& p, const DirtyMask& dirty) {
             any = p.height != 0, dirty_y0 = 0, dirty_y1 = p.height;
         } else if (dirty.min_y < dirty.max_y) {
             const uint32_t lim = dirty.max_y < p.height ? dirty.max_y : p.height;
-            const bool keep_shown = !_shown_stale && _shown.size() == p.pixels.size();
+            const bool keep_shown = !_shown_stale && _shown.size() == total_bytes;
             for (uint32_t y = dirty.min_y; y < lim;) {
                 if (!(dirty.words[y >> 6] & (uint64_t{1} << (y & 63u)))) {
                     if ((y & 63u) == 0u && dirty.words[y >> 6] == 0u) {
@@ -187,8 +233,8 @@ bool Window::draw(const Picture& p, const DirtyMask& dirty) {
                     ++end;
                 }
                 if (keep_shown) {
-                    const size_t from = size_t{y} * p.width, count = size_t{end - y} * p.width;
-                    memcpy(&_shown[from], &p.pixels[from], count * sizeof(uint32_t));
+                    const size_t from_b = size_t{y} * row_bytes, len_b = size_t{end - y} * row_bytes;
+                    memcpy(&_shown[from_b], src_bytes + from_b, len_b);
                 }
                 if (y < dirty_y0) dirty_y0 = y;
                 if (end > dirty_y1) dirty_y1 = end;
@@ -200,8 +246,8 @@ bool Window::draw(const Picture& p, const DirtyMask& dirty) {
             _full_streak = 0;
         }
     } else if (size_mismatch) {
-        _shown.resize(p.pixels.size());
-        if (!p.pixels.empty()) memcpy(_shown.data(), p.pixels.data(), p.pixels.size() * sizeof(uint32_t));
+        _shown.resize(total_bytes);
+        memcpy(_shown.data(), src_bytes, total_bytes);
         _fresh = false, _shown_stale = false, _full_streak = 1u;
         if (!upload_band(0, p.height)) return false;
         any = true, dirty_y0 = 0, dirty_y1 = p.height;
@@ -213,19 +259,19 @@ bool Window::draw(const Picture& p, const DirtyMask& dirty) {
         _full_streak = _full_streak < 254u ? static_cast<uint8_t>(_full_streak + 1u) : 2u;
     } else if (_shown_stale) {
         // Refresh _shown on probe frame so the next frame can detect if animation stopped.
-        if (!p.pixels.empty()) memcpy(_shown.data(), p.pixels.data(), p.pixels.size() * sizeof(uint32_t));
+        memcpy(_shown.data(), src_bytes, total_bytes);
         if (!upload_band(0, p.height)) return false;
         any = true, dirty_y0 = 0, dirty_y1 = p.height;
         _shown_stale = false, _full_streak = 1u;
     } else {
-        auto same = [&](uint32_t y) { return !memcmp(&_shown[size_t{y} * p.width], &p.pixels[size_t{y} * p.width], row_bytes); };
+        auto same = [&](uint32_t y) { return !memcmp(&_shown[size_t{y} * row_bytes], src_bytes + size_t{y} * row_bytes, row_bytes); };
         uint32_t changed_rows = 0;
         for (uint32_t y = 0; y < p.height; ++y) {
             if (same(y)) continue;
             uint32_t end = y + 1u;
             while (end < p.height && !same(end)) ++end;
-            const size_t from = size_t{y} * p.width, count = size_t{end - y} * p.width;
-            memcpy(&_shown[from], &p.pixels[from], count * sizeof(uint32_t));
+            const size_t from_b = size_t{y} * row_bytes, len_b = size_t{end - y} * row_bytes;
+            memcpy(&_shown[from_b], src_bytes + from_b, len_b);
             if (y < dirty_y0) dirty_y0 = y;
             if (end > dirty_y1) dirty_y1 = end;
             if (!upload_band(y, end)) return false;
@@ -276,8 +322,9 @@ bool Window::present_one(Picture& p, const DirtyMask& dirty) {
     const bool want_gpu_scale = has_comp && (p.width != width || p.height != height);
     const uint32_t want_sw = want_gpu_scale ? p.width : width;
     const uint32_t want_sh = want_gpu_scale ? p.height : height;
-    return (((_surface && width == _width && height == _height && want_sw == _surf_w && want_sh == _surf_h) ||
-             open(width, height, p.width, p.height)) &&
+    const abi::Fmt2d want_fmt = sanitize_fmt(p.format);
+    return (((_surface && width == _width && height == _height && want_sw == _surf_w && want_sh == _surf_h && want_fmt == _req_fmt) ||
+             open(width, height, p.width, p.height, want_fmt)) &&
             draw(p, dirty)) ||
            fail();
 }
@@ -303,6 +350,27 @@ void Window::take_buffer(std::vector<uint32_t>& dst) {
     }
 }
 
+void Window::recycle_buffer16(std::vector<uint16_t>& buf) {
+    if (!buf.capacity()) return;
+    if (_free_count16 < 2u) {
+        _free_pixels16[_free_count16++].swap(buf);
+    } else {
+        const uint32_t slot = _free_pixels16[0].capacity() <= _free_pixels16[1].capacity() ? 0u : 1u;
+        if (_free_pixels16[slot].capacity() < buf.capacity()) _free_pixels16[slot].swap(buf);
+    }
+}
+
+void Window::take_buffer16(std::vector<uint16_t>& dst) {
+    if (!_free_count16) return;
+    const uint32_t best = (_free_count16 == 2u && _free_pixels16[1].capacity() > _free_pixels16[0].capacity()) ? 1u : 0u;
+    if (_free_pixels16[best].capacity() <= dst.capacity() && (!dst.empty() || _free_pixels16[best].empty())) return;
+    dst.swap(_free_pixels16[best]);
+    if (!_free_pixels16[best].capacity()) {
+        if (best == 0u && _free_count16 == 2u) _free_pixels16[0].swap(_free_pixels16[1]);
+        --_free_count16;
+    }
+}
+
 void Window::present_loop() {
     Picture cur{};
     for (;;) {
@@ -314,7 +382,9 @@ void Window::present_loop() {
                 // Unlock before waiting on futex.
             } else {
                 cur.width = _pending.width, cur.height = _pending.height, cur.sx = _pending.sx, cur.sy = _pending.sy;
-                cur.pixels.swap(_pending.pixels);
+                cur.format = _pending.format;
+                if (cur.is16()) cur.pixels16.swap(_pending.pixels16);
+                else cur.pixels.swap(_pending.pixels);
                 _pending_dirty.move_to(_cur_dirty);
                 _has_pending = false;
                 goto have_frame;
@@ -325,9 +395,10 @@ void Window::present_loop() {
     have_frame:
         const bool ok = present_one(cur, _cur_dirty);
         Guard guard(_mutex);
-        if (!_has_pending) _pic_w = cur.width, _pic_h = cur.height;
+        if (!_has_pending) _pic_w = cur.width, _pic_h = cur.height, _pic_fmt = cur.format;
         _last_sx = cur.sx, _last_sy = cur.sy;
-        recycle_buffer(cur.pixels);
+        if (cur.is16()) recycle_buffer16(cur.pixels16);
+        else recycle_buffer(cur.pixels);
         if (!ok) __atomic_store_n(&_shown_flag, false, __ATOMIC_RELEASE);
     }
     close_drm();
@@ -336,52 +407,90 @@ void Window::present_loop() {
     _started = false;
 }
 
-bool Window::show(Picture& p, bool consume, uint32_t dirty_y0, uint32_t dirty_y1) {
+bool Window::show(Picture& p, bool consume, uint32_t dirty_y0, uint32_t dirty_y1, uint64_t dirty_bands) {
     if (__atomic_load_n(&_failed, __ATOMIC_ACQUIRE)) return false;
-    if (!p.width || !p.height || p.pixels.size() < size_t{p.width} * p.height) return false;
-    const bool req_dirty = dirty_y1 != ~0u && p.height <= kMaxDirtyRows;
+    const size_t npix = size_t{p.width} * p.height;
+    if (!p.width || !p.height || p.count() < npix) return false;
+    const abi::Fmt2d fmt = sanitize_fmt(p.format);
+    const bool is16 = (fmt == abi::Fmt2d::kRgb565 || fmt == abi::Fmt2d::kXrgb1555);
+    const bool req_bands = dirty_bands != 0ull && dirty_bands != ~0ull && p.height <= kMaxDirtyRows;
+    const bool req_range = !req_bands && dirty_y1 != ~0u && p.height <= kMaxDirtyRows;
+    const bool req_dirty = req_bands || req_range;
     bool run_sync = false;
     {
         Guard guard(_mutex);
         if (__atomic_load_n(&_failed, __ATOMIC_ACQUIRE)) return false;
         const bool same_dims = _started && __atomic_load_n(&_shown_flag, __ATOMIC_RELAXED) &&
-                               p.width == _pic_w && p.height == _pic_h;
+                               p.width == _pic_w && p.height == _pic_h && fmt == _pic_fmt;
         uint32_t cy0 = 0, cy1 = p.height;
-        if (req_dirty && same_dims) {
+        if (req_range && same_dims) {
             cy1 = dirty_y1 < p.height ? dirty_y1 : p.height;
             cy0 = dirty_y0 < cy1 ? dirty_y0 : cy1;
             if (cy0 == cy1) return true;
         }
-        const bool partial = req_dirty && same_dims && (cy0 > 0 || cy1 < p.height);
+        const bool partial = same_dims && ((req_bands) || (req_range && (cy0 > 0 || cy1 < p.height)));
         _pending.width = p.width, _pending.height = p.height, _pending.sx = p.sx, _pending.sy = p.sy;
-        _pic_w = p.width, _pic_h = p.height;
+        _pending.format = fmt;
+        _pic_w = p.width, _pic_h = p.height, _pic_fmt = fmt;
         if (!same_dims) _pending_dirty.clear();
 
-        const bool merge_partial = partial && _has_pending && _pending.pixels.size() == p.pixels.size();
+        const size_t pend_count = is16 ? _pending.pixels16.size() : _pending.pixels.size();
+        const bool merge_partial = partial && _has_pending && pend_count == npix;
         if (consume && !merge_partial) {
-            _pending.pixels.swap(p.pixels);
-            take_buffer(p.pixels);
+            if (is16) {
+                _pending.pixels16.swap(p.pixels16);
+                take_buffer16(p.pixels16);
+            } else {
+                _pending.pixels.swap(p.pixels);
+                take_buffer(p.pixels);
+            }
             if (req_dirty) {
                 if (!_has_pending || !_pending_dirty.active) _pending_dirty.clear();
-                if (partial) _pending_dirty.mark(cy0, cy1);
+                if (req_bands && same_dims) _pending_dirty.mark_bands(dirty_bands, p.height);
+                else if (partial) _pending_dirty.mark(cy0, cy1);
                 else _pending_dirty.mark(0, p.height);
             } else {
                 _pending_dirty.clear();
             }
         } else {
-            if (_pending.pixels.size() != p.pixels.size()) {
-                take_buffer(_pending.pixels);
-                _pending.pixels.resize(p.pixels.size());
-            }
-            if (merge_partial || (partial && (!_has_pending || _pending_dirty.active))) {
-                const size_t row_bytes = size_t{p.width} * sizeof(uint32_t);
-                if (row_bytes && cy1 > cy0)
-                    memcpy(&_pending.pixels[size_t{cy0} * p.width], &p.pixels[size_t{cy0} * p.width], size_t{cy1 - cy0} * row_bytes);
-                if (!merge_partial || _pending_dirty.active) _pending_dirty.mark(cy0, cy1);
+            if (is16) {
+                if (_pending.pixels16.size() != npix) {
+                    take_buffer16(_pending.pixels16);
+                    _pending.pixels16.resize(npix);
+                }
             } else {
-                if (!p.pixels.empty()) memcpy(_pending.pixels.data(), p.pixels.data(), p.pixels.size() * sizeof(uint32_t));
+                if (_pending.pixels.size() != npix) {
+                    take_buffer(_pending.pixels);
+                    _pending.pixels.resize(npix);
+                }
+            }
+            const size_t row_bytes = size_t{p.width} * (is16 ? 2u : 4u);
+            auto* dst_base = static_cast<uint8_t*>(_pending.data());
+            const auto* src_base = static_cast<const uint8_t*>(p.data());
+            if (merge_partial || (partial && (!_has_pending || _pending_dirty.active))) {
+                if (req_bands) {
+                    const uint32_t band_h = (p.height + 63u) >> 6;
+                    for (uint64_t rem = dirty_bands; rem;) {
+                        const uint32_t b0 = static_cast<uint32_t>(__builtin_ctzll(rem));
+                        const uint64_t shifted = rem >> b0;
+                        const uint32_t run = (shifted == ~0ull) ? (64u - b0) : static_cast<uint32_t>(__builtin_ctzll(~shifted));
+                        rem &= (b0 + run >= 64u) ? 0ull : ~(((uint64_t{1} << run) - 1u) << b0);
+                        const uint32_t y0 = b0 * band_h;
+                        if (y0 >= p.height) break;
+                        const uint32_t y1 = (b0 + run) * band_h < p.height ? (b0 + run) * band_h : p.height;
+                        memcpy(dst_base + size_t{y0} * row_bytes, src_base + size_t{y0} * row_bytes, size_t{y1 - y0} * row_bytes);
+                    }
+                    if (!merge_partial || _pending_dirty.active) _pending_dirty.mark_bands(dirty_bands, p.height);
+                } else {
+                    if (row_bytes && cy1 > cy0)
+                        memcpy(dst_base + size_t{cy0} * row_bytes, src_base + size_t{cy0} * row_bytes, size_t{cy1 - cy0} * row_bytes);
+                    if (!merge_partial || _pending_dirty.active) _pending_dirty.mark(cy0, cy1);
+                }
+            } else {
+                memcpy(dst_base, src_base, size_t{p.height} * row_bytes);
                 _pending_dirty.clear();
-                if (req_dirty) _pending_dirty.mark(0, p.height);
+                if (req_bands && same_dims) _pending_dirty.mark_bands(dirty_bands, p.height);
+                else if (req_dirty) _pending_dirty.mark(0, p.height);
             }
         }
         _has_pending = true;
@@ -399,7 +508,8 @@ bool Window::show(Picture& p, bool consume, uint32_t dirty_y0, uint32_t dirty_y1
     if (run_sync) {
         const bool ok = present_one(_pending, _cur_dirty);
         if (consume) {
-            _pending.pixels.swap(p.pixels);
+            if (is16) _pending.pixels16.swap(p.pixels16);
+            else _pending.pixels.swap(p.pixels);
             p.sx = _pending.sx, p.sy = _pending.sy;
         }
         return ok;

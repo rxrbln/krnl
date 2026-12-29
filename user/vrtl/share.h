@@ -44,6 +44,9 @@ struct ShareFile {
 
     int fd = -1;
     std::vector<ShareEntry> entries; // of a directory
+#if !defined(__linux__)
+    mutable int8_t _server = -1;
+#endif
 };
 
 using ShareFilePtr = std::shared_ptr<ShareFile>;
@@ -89,8 +92,8 @@ public:
     int make_link(Id directory, std::string_view name, const std::string& target, Id& id, struct stat& st);
     int hard_link(Id target_id, Id directory, std::string_view name, Id& id, struct stat& st);
     int read_link(Id id, std::string& target);
-    int remove(Id directory, std::string_view name, bool is_directory);
-    int rename(Id from, std::string_view name, Id to, std::string_view new_name, bool replace);
+    int remove(Id directory, std::string_view name, bool is_directory, Id* removed = nullptr);
+    int rename(Id from, std::string_view name, Id to, std::string_view new_name, bool replace, Id* replaced = nullptr, Id* abandoned = nullptr);
     int space(abi::FsSpace& space);
 
 private:
@@ -141,7 +144,7 @@ private:
     int enter(Id directory, std::string_view name, const std::string& path, Id& id, struct stat& st);
     int list(Id id, const std::string& path, std::vector<ShareEntry>& entries); // with . and ..
     void opened(Id id, const ShareFilePtr& file);
-    void detach(Id directory, std::string_view name);
+    Id detach(Id directory, std::string_view name);
     int look(Id id, const std::string& path, struct stat& st) const; // without following a link, but the share itself may be one
 
     std::string _directory;

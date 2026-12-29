@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "abi/drm.h"
 #include "hw/vga.h"
 #include "vbe.h"
 
@@ -14,10 +15,30 @@ namespace vrtl {
 
 class Vm;
 
+inline uint64_t dirty_band_bits(uint32_t y0, uint32_t y1, uint32_t h) {
+    if (!h || y0 >= y1 || y0 >= h) return 0ull;
+    if (y1 > h) y1 = h;
+    const uint32_t band_h = (h + 63u) >> 6;
+    const uint32_t b0 = y0 / band_h;
+    const uint32_t b1 = (y1 - 1u) / band_h;
+    if (b0 >= 64u) return 0ull;
+    const uint32_t last = b1 < 64u ? b1 : 63u;
+    const uint32_t cnt = last - b0 + 1u;
+    return cnt >= 64u ? ~0ull : (((uint64_t{1} << cnt) - 1u) << b0);
+}
+
 struct Picture {
     uint32_t width = 0, height = 0; // pixels
     uint32_t sx = 1, sy = 1;        // the size of each on the screen
-    std::vector<uint32_t> pixels{}; // 0x00RRGGBB
+    abi::Fmt2d format = abi::Fmt2d::kXrgb8888; // native pixel format (kXrgb8888, kRgb565, or kXrgb1555)
+    std::vector<uint32_t> pixels{};   // 0x00RRGGBB (when format == kXrgb8888)
+    std::vector<uint16_t> pixels16{}; // packed 16-bit pixels (when format == kRgb565 or kXrgb1555)
+
+    bool is16() const { return format == abi::Fmt2d::kRgb565 || format == abi::Fmt2d::kXrgb1555; }
+    size_t pixel_bytes() const { return is16() ? 2u : 4u; }
+    const void* data() const { return is16() ? static_cast<const void*>(pixels16.data()) : static_cast<const void*>(pixels.data()); }
+    void* data() { return is16() ? static_cast<void*>(pixels16.data()) : static_cast<void*>(pixels.data()); }
+    size_t count() const { return is16() ? pixels16.size() : pixels.size(); }
 };
 
 class Vga {
@@ -98,6 +119,7 @@ public:
     bool poll_text(Vm& vm);
     void render(Vm& vm, uint64_t now, Picture& p) const;
     bool render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force = false) const;
+    uint64_t last_dirty_bands() const { return _last_dirty_bands; }
     // The screen of a text mode: the character of each cell with its attribute above, and the cursor if it is shown
     struct Text {
         uint32_t columns = 0, rows = 0;
@@ -151,6 +173,7 @@ private:
     void render_256(Vm& vm, Picture& p) const;
     uint64_t reg_fingerprint() const;
     uint64_t fingerprint(Vm& vm, uint64_t now, uint64_t reg_h) const;
+    uint64_t scan_dirty_bands(Vm& vm, uint64_t now, uint64_t reg_h) const;
 
     uint8_t _seq[hw::kVgaSeqRegs]{}, _crtc[hw::kVgaCrtcRegs]{}, _gc[hw::kVgaGcRegs]{}, _attr[hw::kVgaAttrRegs]{};
     uint8_t _seq_index = 0, _crtc_index = 0, _gc_index = 0, _attr_index = 0, _misc = 0;
@@ -170,6 +193,10 @@ private:
     mutable bool _pel_pan_used = false;
     mutable uint64_t _frame_base = 0, _last_pan_ns = 0;
     mutable uint64_t _last_hash = 0, _last_reg_hash = 0;
+    mutable uint64_t _last_dirty_bands = ~0ull;
+    mutable uint64_t _band_hashes[64]{};
+    mutable bool _band_hashes_valid = false;
+    mutable abi::Fmt2d _last_fmt = abi::Fmt2d::kXrgb8888;
     mutable uint32_t _last_gen = 0, _last_reg_gen = 0, _last_width = 0, _last_height = 0;
     mutable uint8_t _anim_streak = 0;
     mutable std::vector<uint32_t> _line_buf;

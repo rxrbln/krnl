@@ -41,6 +41,7 @@ public:
     uint8_t* user_host_base() const override { return _base; }
     uint64_t user_arena_size() const override { return _arena_size; }
     bool user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool mode64) override;
+    int  user_syscall_fast(Machine& machine, abi::x86::VmRun& run) override;
     bool user_segment(uint16_t sel, abi::x86::VmSeg& out) const override;
 
     // Fixed guest virtual address map (inside flat arena, default 64 MiB+)
@@ -126,7 +127,7 @@ public:
     uint32_t tick_ms() const;
     uint64_t qpc_now() const;
     void set_last_error(uint32_t err);
-    uint32_t last_error() const { return _last_error; }
+    uint32_t last_error() const;
 
     // Window & audio pump helpers (called from PeekMessage / Flip / Sleep)
     void pump_window_events();
@@ -194,6 +195,8 @@ public:
         bool gl_tex_dirty = true;
         bool has_src_ckey = false;
         bool locked = false;
+        uint32_t lock_y0 = 0, lock_y1 = 0;
+        uint64_t dirty_bands = ~0ull;
         uint32_t ref_count = 1;
     };
     struct DDrawPalette {
@@ -320,12 +323,14 @@ public:
     void save_registry() const;
 
 private:
+    enum class ThunkMode : uint8_t { kFast = 0, kFullIfMt, kFull };
     struct ThunkEntry {
         std::string dll;
         std::string name;
         uint16_t ordinal = 0;
         uint8_t arg_count = 0;
         bool is_cdecl = false;
+        ThunkMode mode = ThunkMode::kFast;
         uint32_t stub_va = 0;
         ApiFn fn = nullptr;
     };
@@ -429,6 +434,13 @@ private:
     uint64_t _last_dlg_render_ns = 0;
 
     uint32_t emit_thunk_stub(uint32_t id, uint8_t arg_count, bool is_cdecl);
+    static ThunkMode classify_thunk_mode(ApiFn fn);
+    void register_fast_stubs();
+    void sync_tls_teb(uint32_t id, uint32_t ret, uint32_t arg0);
+    void start_dsound_worker();
+    void stop_dsound_worker();
+    void dsound_audio_loop();
+    void advance_dsound_locked(uint64_t now, int16_t* out_pcm, uint32_t& out_frames, bool& need_start);
     uint32_t api_unimplemented(Machine&, abi::x86::VmRegs&);
     uint32_t api_def_wndproc(Machine&, abi::x86::VmRegs&);
 
@@ -1153,6 +1165,8 @@ private:
     uint32_t _def_wndproc_va = 0;
     uint32_t _def_dlg_proc_va = 0;
     uint32_t _inet_ntoa_va = 0;
+    uint32_t _tls_alloc_id = ~0u;
+    uint32_t _tls_free_id = ~0u;
     std::vector<ThunkEntry> _thunks;
     std::unordered_map<std::string, uint32_t> _api_by_name; // "dll!func" -> stub_va
     std::unordered_map<std::string, uint32_t> _api_by_ord;  // "dll@#ord" -> stub_va
@@ -1184,11 +1198,19 @@ private:
     bool _allow_sound = true;
     uint8_t _trace = 0;
     std::unique_ptr<Window> _window;
+    abi::IoRing _audio_ring{};
+    Mutex _dsound_mutex{};
+    Event _dsound_wake{};
+    Thread _dsound_thread{};
+    bool _dsound_started = false;
+    bool _dsound_quit = false;
     std::unique_ptr<SoundOut> _sound;
     bool _sound_started = false;
     uint64_t _last_audio_ns = 0;
+    uint64_t _dsound_rest = 0;
     uint64_t _last_pump_us = 0;
     Picture _pic{};
+    bool _dd_pic_valid = false;
     std::unordered_map<std::string, WinClass> _classes;
     std::unordered_map<uint16_t, std::string> _class_atoms;
     uint16_t _next_class_atom = 0xC001u;
@@ -1253,6 +1275,7 @@ private:
     bool _dd_present_dirty = false;
     std::vector<uint32_t> _dd_lut565;
     std::vector<uint32_t> _dsb_handles;
+    std::vector<DSoundBuffer*> _dsb_list;
     uint32_t _dsb_playing_count = 0;
 };
 

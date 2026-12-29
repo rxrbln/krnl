@@ -370,62 +370,221 @@ uint64_t Vga::fingerprint(Vm& vm, uint64_t now, uint64_t reg_h) const {
     return h;
 }
 
+uint64_t Vga::scan_dirty_bands(Vm& vm, uint64_t now, uint64_t reg_h) const {
+    if (_vbe.mode()) return _vbe.scan_dirty_bands(reg_h);
+    const bool init = !_band_hashes_valid || reg_h != _last_reg_hash;
+    uint64_t dirty = init ? ~0ull : 0ull;
+
+    if (!graphics()) {
+        constexpr uint64_t kBlinkNs = 266'000'000;
+        const bool blinks = _attr[kVgaAttrMode] & kVgaAttrBlink;
+        const bool cursor_on = !(_crtc[kVgaCrtcCursorStart] & kVgaCrtcCursorOff);
+        const uint32_t phase = static_cast<uint32_t>((cursor_on ? (now / kBlinkNs & 1u) : 0u) | (blinks ? (now / kBlinkNs & 2u) : 0u));
+        const uint8_t* const mem = vm.at(base(), 0x8000u);
+        if (!mem) return init ? ~0ull : 0ull;
+        const uint32_t cols = _crtc[kVgaCrtcColumns] + 1u;
+        const uint32_t h = lines() / doubled();
+        const uint32_t sc = scans();
+        const uint32_t rows = sc ? h / sc : 0u;
+        const uint32_t band_h = h ? ((h + 63u) >> 6) : 1u;
+        const uint32_t cursor = static_cast<uint32_t>(_crtc[kVgaCrtcCursorHigh]) << 8 | _crtc[kVgaCrtcCursorLow];
+        const uint32_t start_cell = _latched_start;
+        for (uint32_t b = 0; b < 64u; ++b) {
+            const uint32_t y0 = b * band_h;
+            if (y0 >= h) break;
+            const uint32_t y1 = y0 + band_h < h ? y0 + band_h : h;
+            const uint32_t r0 = sc ? y0 / sc : 0u;
+            const uint32_t r1 = sc ? ((y1 - 1u) / sc + 1u) : 0u;
+            uint64_t bh = 0xCBF29CE484222325ull ^ b;
+            for (uint32_t r = r0; r < r1 && r < rows; ++r) {
+                const uint32_t row_off = ((start_cell + r * cols) & 0x3FFFu) * 2u;
+                const uint32_t bytes = cols * 2u;
+                if (row_off + bytes <= 0x8000u) bh = mix_bytes(bh, mem + row_off, bytes);
+                else bh = mix_bytes(bh, mem, 0x8000u);
+                if (cursor_on && cursor >= ((start_cell + r * cols) & 0x3FFFu) &&
+                    cursor < (((start_cell + r * cols) & 0x3FFFu) + cols)) {
+                    bh = mix_bytes(bh, &phase, sizeof(phase));
+                }
+            }
+            if (blinks) bh = mix_bytes(bh, &phase, sizeof(phase));
+            if (init || bh != _band_hashes[b]) {
+                _band_hashes[b] = bh;
+                dirty |= uint64_t{1} << b;
+            }
+        }
+        _band_hashes_valid = true;
+        return dirty;
+    }
+
+    const uint32_t step = doubled() * scans();
+    const uint32_t h = step ? lines() / step : 0u;
+    if (!h) return init ? ~0ull : 0ull;
+    const uint32_t band_h = (h + 63u) >> 6;
+    const uint32_t pitch = static_cast<uint32_t>(_crtc[kVgaCrtcOffset]) * 2u;
+    const uint32_t compare = _crtc[kVgaCrtcCompare] | (_crtc[kVgaCrtcOverflow] & 0x10u) << 4 | (_crtc[kVgaCrtcMaxScan] & 0x40u) << 3;
+    const bool may_split = (h - 1u) * step > compare;
+
+    if ((_gc[kVgaGcMode] & kVgaGcShift256) && view() == View::kChained && shift() == 2u && !may_split) {
+        const uint8_t* const linear = vm.at(kWindow, kPlane);
+        if (!linear) return init ? ~0ull : 0ull;
+        const uint32_t w = (_crtc[kVgaCrtcColumns] + 1u) * 4u;
+        const uint32_t byte_pan = static_cast<uint32_t>(_latched_preset >> 5 & 3u);
+        const uint32_t x0 = (_latched_pan & 15u) / 2u;
+        const uint32_t base_addr = _latched_start + byte_pan;
+        for (uint32_t b = 0; b < 64u; ++b) {
+            const uint32_t y0 = b * band_h;
+            if (y0 >= h) break;
+            const uint32_t y1 = y0 + band_h < h ? y0 + band_h : h;
+            uint64_t bh = 0xCBF29CE484222325ull ^ b;
+            for (uint32_t y = y0; y < y1; ++y) {
+                const uint32_t off = (((base_addr + y * pitch) << 2) + x0) & 0xFFFFu;
+                if (off + w <= kPlane) bh = mix_bytes(bh, linear + off, w);
+                else {
+                    const uint32_t part = kPlane - off;
+                    bh = mix_bytes(bh, linear + off, part);
+                    bh = mix_bytes(bh, linear, w - part);
+                }
+            }
+            if (init || bh != _band_hashes[b]) {
+                _band_hashes[b] = bh;
+                dirty |= uint64_t{1} << b;
+            }
+        }
+        _band_hashes_valid = true;
+        return dirty;
+    }
+
+    if ((view() == View::kPlanes) && ((_gc[kVgaGcMode] & kVgaGcShift256) || (_crtc[kVgaCrtcMode] & kVgaCrtcNoCga)) &&
+        shift() == 0u && !may_split) {
+        const uint32_t cols = _crtc[kVgaCrtcColumns] + 1u;
+        const uint32_t cmask = static_cast<uint32_t>(_cells.size()) - 1u;
+        const uint32_t* const cell_data = _cells.data();
+        const uint32_t byte_pan = static_cast<uint32_t>(_latched_preset >> 5 & 3u);
+        const uint32_t base_addr = _latched_start + byte_pan;
+        const uint32_t row_cells = cols + 1u;
+        for (uint32_t b = 0; b < 64u; ++b) {
+            const uint32_t y0 = b * band_h;
+            if (y0 >= h) break;
+            const uint32_t y1 = y0 + band_h < h ? y0 + band_h : h;
+            uint64_t bh = 0xCBF29CE484222325ull ^ b;
+            for (uint32_t y = y0; y < y1; ++y) {
+                const uint32_t idx = (base_addr + y * pitch) & cmask;
+                if (idx + row_cells <= _cells.size()) {
+                    bh = mix_bytes(bh, cell_data + idx, size_t{row_cells} * sizeof(uint32_t));
+                } else {
+                    const uint32_t part = static_cast<uint32_t>(_cells.size()) - idx;
+                    bh = mix_bytes(bh, cell_data + idx, size_t{part} * sizeof(uint32_t));
+                    bh = mix_bytes(bh, cell_data, size_t{row_cells - part} * sizeof(uint32_t));
+                }
+            }
+            if (init || bh != _band_hashes[b]) {
+                _band_hashes[b] = bh;
+                dirty |= uint64_t{1} << b;
+            }
+        }
+        _band_hashes_valid = true;
+        return dirty;
+    }
+
+    // Fallback (CGA, split-screen, non-zero shift): fall back to whole-frame fingerprint
+    const uint64_t fh = fingerprint(vm, now, reg_h);
+    const bool same = !init && _last_hash != 0 && fh == _last_hash;
+    _last_hash = fh;
+    _band_hashes_valid = false;
+    return same ? 0ull : ~0ull;
+}
+
 bool Vga::render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force) const {
     if (_direct.dirty) _direct.dirty = 0, ++_dirty_gen;
     const uint32_t gen = _dirty_gen + _vbe.dirty_gen();
-    const bool first_frame = _last_width == 0 || _last_height == 0 || p.width != _last_width || p.height != _last_height;
+    const bool buf_mismatch = _last_width == 0 || _last_height == 0 ||
+                              p.width != _last_width || p.height != _last_height ||
+                              p.format != _last_fmt || p.count() != size_t{_last_width} * _last_height;
+    const bool first_frame = buf_mismatch;
     const bool planar = !_vbe.mode() && graphics() && view() == View::kPlanes && ((_gc[kVgaGcMode] & kVgaGcShift256) || (_crtc[kVgaCrtcMode] & kVgaCrtcNoCga));
     const uint64_t reg_h = _reg_gen != _last_reg_gen ? reg_fingerprint() : _last_reg_hash;
     const bool reg_changed = _reg_gen != _last_reg_gen && reg_h != _last_reg_hash;
     _last_reg_gen = _reg_gen;
-    if (planar) {
-        if (!force && !first_frame && gen == _last_gen && !reg_changed) return false;
-        // Planar memory only changes via tracked VGA writes: skip hashing all 256 KiB of _cells.
-        _last_gen = gen, _last_reg_hash = reg_h;
-        render(vm, now, p);
-        _last_width = p.width, _last_height = p.height;
-        return true;
-    }
+
+    // Planar memory only changes via tracked VGA writes: skip scanning VRAM entirely when untouched!
+    if (planar && !force && !first_frame && gen == _last_gen && !reg_changed) return false;
+
     if (force || first_frame || reg_changed) {
+        _vbe.invalidate_bands();
+        _band_hashes_valid = false;
         _last_gen = gen, _last_reg_hash = reg_h, _last_hash = 0, _anim_streak = 0;
+        _last_dirty_bands = ~0ull;
         render(vm, now, p);
-        _last_width = p.width, _last_height = p.height;
+        _last_width = p.width, _last_height = p.height, _last_fmt = p.format;
         return true;
     }
-    // During sustained animation, probe the full-framebuffer hash every 16th frame instead of scanning VRAM twice per frame.
+    // During sustained full-screen animation, skip VRAM hashing on 15 of every 16 frames.
     if (_anim_streak >= 2u && (_anim_streak & 15u) != 0u) {
         ++_anim_streak;
         _last_gen = gen;
+        _last_dirty_bands = ~0ull;
         render(vm, now, p);
-        _last_width = p.width, _last_height = p.height;
+        _last_width = p.width, _last_height = p.height, _last_fmt = p.format;
         return true;
     }
-    const uint64_t h = fingerprint(vm, now, reg_h);
-    const bool same = _last_hash != 0 && h == _last_hash;
-    _last_gen = gen, _last_reg_hash = reg_h, _last_hash = h;
-    if (same) {
+    // Planar fast path during sustained animation: skip band hashing when writes occur every frame
+    if (planar && _anim_streak >= 2u) {
+        _anim_streak = _anim_streak < 240u ? static_cast<uint8_t>(_anim_streak + 1u) : 2u;
+        _last_gen = gen, _last_reg_hash = reg_h;
+        _last_dirty_bands = ~0ull;
+        render(vm, now, p);
+        _last_width = p.width, _last_height = p.height, _last_fmt = p.format;
+        return true;
+    }
+
+    const uint64_t bands = scan_dirty_bands(vm, now, reg_h);
+    _last_gen = gen, _last_reg_hash = reg_h;
+    if (bands == 0ull) {
         _anim_streak = 0;
         return false;
     }
-    if (_anim_streak < 240u) ++_anim_streak;
-    else _anim_streak = 2u;
-    render(vm, now, p);
-    _last_width = p.width, _last_height = p.height;
+    const int pop = __builtin_popcountll(bands);
+    if (pop >= 48) {
+        if (_anim_streak < 240u) ++_anim_streak;
+        else _anim_streak = 2u;
+        _last_dirty_bands = ~0ull;
+        render(vm, now, p);
+    } else {
+        _anim_streak = 0;
+        _last_dirty_bands = bands;
+        if (_vbe.mode()) {
+            p.sx = p.sy = 1;
+            _vbe.render(dac_rgb(), p, bands);
+            if (_seq[kVgaSeqClock] & kVgaSeqScreenOff) {
+                if (p.is16()) p.pixels16.assign(p.pixels16.size(), 0);
+                else p.pixels.assign(p.pixels.size(), 0);
+                _last_dirty_bands = ~0ull;
+            }
+        } else {
+            render(vm, now, p);
+        }
+    }
+    if (p.width != _last_width || p.height != _last_height || p.format != _last_fmt) _last_dirty_bands = ~0ull;
+    _last_width = p.width, _last_height = p.height, _last_fmt = p.format;
     return true;
 }
 
 void Vga::render(Vm& vm, uint64_t now, Picture& p) const {
     p.sx = p.sy = 1;
     if (_vbe.mode()) {
-        _vbe.render(dac_rgb(), p);
+        _vbe.render(dac_rgb(), p, ~0ull);
     } else {
+        p.format = abi::Fmt2d::kXrgb8888;
         if (!graphics()) render_text(vm, now, p);
         else if (_gc[kVgaGcMode] & kVgaGcShift256) render_256(vm, p);
         else if (_crtc[kVgaCrtcMode] & kVgaCrtcNoCga) render_16(p);
         else render_cga(vm, p);
         p.sx = p.width <= 400 ? 2 : 1;
     }
-    if (_seq[kVgaSeqClock] & kVgaSeqScreenOff) p.pixels.assign(p.pixels.size(), 0);
+    if (_seq[kVgaSeqClock] & kVgaSeqScreenOff) {
+        if (p.is16()) p.pixels16.assign(p.pixels16.size(), 0);
+        else p.pixels.assign(p.pixels.size(), 0);
+    }
 }
 
 } // namespace vrtl

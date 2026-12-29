@@ -658,6 +658,65 @@ struct DebugReg {
 inline constexpr uint64_t kSigDfl = 0;
 inline constexpr uint64_t kSigIgn = 1;
 
+inline constexpr uint32_t kSegvMapErr = 1; // address not mapped to object
+inline constexpr uint32_t kSegvAccErr = 2; // invalid permissions for mapped object
+
+inline constexpr uint32_t kSaSigInfo   = 4u;
+inline constexpr uint32_t kSaOnStack   = 0x08000000u;
+inline constexpr uint32_t kSaRestart   = 0x10000000u;
+inline constexpr uint32_t kSaNodefer   = 0x40000000u;
+inline constexpr uint32_t kSaResethand = 0x80000000u;
+
+struct SigInfo {
+    int32_t  si_signo;
+    int32_t  si_errno;
+    int32_t  si_code;
+    uint32_t si_error;  // arch fault error code (x86_64 #PF: bit 0=P, bit 1=W/R, bit 2=U/S, bit 4=I/D)
+    uint64_t si_addr;   // faulting virtual address
+    uint64_t si_trapno; // arch exception vector / cause
+};
+static_assert(sizeof(SigInfo) == 32, "SigInfo layout");
+
+// Register slots matching Linux x86_64 ucontext_t::uc_mcontext.gregs[]
+enum SigRegX64 : uint32_t {
+    kSigRegR8 = 0,
+    kSigRegR9 = 1,
+    kSigRegR10 = 2,
+    kSigRegR11 = 3,
+    kSigRegR12 = 4,
+    kSigRegR13 = 5,
+    kSigRegR14 = 6,
+    kSigRegR15 = 7,
+    kSigRegRdi = 8,
+    kSigRegRsi = 9,
+    kSigRegRbp = 10,
+    kSigRegRbx = 11,
+    kSigRegRdx = 12,
+    kSigRegRax = 13,
+    kSigRegRcx = 14,
+    kSigRegRsp = 15,
+    kSigRegRip = 16,
+    kSigRegEfl = 17,
+    kSigRegCsGsFs = 18,
+    kSigRegErr = 19,
+    kSigRegTrapno = 20,
+    kSigRegOldmask = 21,
+    kSigRegCr2 = 22,
+    kSigRegCount = 23,
+};
+
+struct SigMContext {
+    uint64_t gregs[kSigRegCount];
+};
+
+struct SigUContext {
+    uint64_t    uc_flags;
+    uint64_t    uc_link;
+    uint64_t    uc_sigmask;
+    SigMContext uc_mcontext;
+};
+static_assert(sizeof(SigUContext) == 208, "SigUContext layout");
+
 enum ErrCode : int32_t {
     kErrOk       = 0,
     kErrInval    = -1,

@@ -35,10 +35,12 @@ public:
     uint8_t* at(uint32_t offset, uint32_t n) const { return offset <= bytes() && n <= bytes() - offset ? _memory.host + offset : nullptr; }
 
     bool fits(const VbeMode& m) const { return !m.linear() || m.width * m.bytes() * m.height <= bytes(); }
-    void enter(const VbeMode& m) { _mode = &m, _pitch = m.width * m.bytes(), _start = 0, ++_dirty_gen; }
-    void leave() { _mode = nullptr, ++_dirty_gen; }
+    void enter(const VbeMode& m) { _mode = &m, _pitch = m.width * m.bytes(), _start = 0, ++_dirty_gen, _dirty_bands = ~0ull, _band_hashes_valid = false; }
+    void leave() { _mode = nullptr, ++_dirty_gen, _dirty_bands = ~0ull, _band_hashes_valid = false; }
     const VbeMode* mode() const { return _mode; } // one with linear memory, else null
     uint32_t dirty_gen() const { return _dirty_gen; }
+    void invalidate_bands() const { _dirty_bands = ~0ull, _band_hashes_valid = false; }
+    uint64_t scan_dirty_bands(uint64_t reg_h) const;
 
     uint32_t pitch() const { return _pitch; }
     uint32_t start() const { return _start; }
@@ -47,7 +49,7 @@ public:
     uint32_t pixel(uint32_t x, uint32_t y) const;
     void set_pixel(uint32_t x, uint32_t y, uint32_t v);
 
-    void render(const uint32_t (&colors)[256], Picture& p) const;
+    void render(const uint32_t (&colors)[256], Picture& p, uint64_t dirty_bands = ~0ull) const;
 
 private:
     uint8_t* pixel_at(uint32_t x, uint32_t y) const;
@@ -56,8 +58,10 @@ private:
     uint64_t _address = 0;
     const VbeMode* _mode = nullptr;
     uint32_t _pitch = 0, _start = 0, _dirty_gen = 0;
-    mutable std::vector<uint32_t> _lut16{};
-    mutable uint8_t _lut_bits = 0;
+    mutable uint64_t _dirty_bands = ~0ull;
+    mutable uint64_t _band_hashes[64]{};
+    mutable uint64_t _last_scan_reg_h = 0;
+    mutable bool _band_hashes_valid = false;
 };
 
 } // namespace vrtl

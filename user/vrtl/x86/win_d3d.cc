@@ -252,6 +252,11 @@ struct Win::D3dState {
     bool light_enabled[8]{};
     float clip_planes[6][4]{};
     uint32_t next_sb = 1u;
+    std::vector<float> va_pos;
+    std::vector<float> va_norm;
+    std::vector<float> va_uv;
+    std::vector<uint32_t> va_col;
+    std::vector<uint16_t> va_idx;
 
     D3dState() {
         rs[kRsZEnable] = 1u;
@@ -1237,43 +1242,163 @@ void emit_d3d_vertices(Win& win, Win::D3dState& st, uint32_t gl_w, uint32_t gl_h
     }
 
     const uint32_t count = indices ? icount : vcount;
-    glBegin(d3d_prim_to_gl(pt));
+    if (!count || !vcount) {
+        if (ck_alpha) glDisable(GL_ALPHA_TEST);
+        return;
+    }
+
+    const GLenum gl_pt = d3d_prim_to_gl(pt);
+    glBindBuffer(GL_ARRAY_BUFFER, 0u);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0u);
+    glClientActiveTexture(GL_TEXTURE0);
+    glDisableClientState(GL_NORMAL_ARRAY);
+    glDisableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    glEnableClientState(GL_VERTEX_ARRAY);
+
     if (!has_diff) glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t vi = indices ? indices[i] : i;
-        if (vi >= vcount) continue;
-        const uint8_t* vp = vbase + static_cast<size_t>(vi) * stride;
+
+    auto pack_bgra_to_rgba = [](const uint8_t* vp, uint32_t off_d) -> uint32_t {
+        uint32_t argb = 0xFFFFFFFFu;
+        memcpy(&argb, vp + off_d, 4u);
+        return (argb & 0xFF00FF00u) | ((argb & 0x00FF0000u) >> 16) | ((argb & 0x000000FFu) << 16);
+    };
+
+    if (!indices) {
+        if (is_rhw) {
+            st.va_pos.resize(static_cast<size_t>(vcount) * 4u);
+            float* dst = st.va_pos.data();
+            for (uint32_t i = 0; i < vcount; ++i) {
+                float p[4];
+                memcpy(p, vbase + static_cast<size_t>(i) * stride, 16u);
+                const float rhw = p[3];
+                const float w = (rhw > 1.0e-6f && rhw < 1.0e6f) ? (1.0f / rhw) : 1.0f;
+                dst[0] = p[0] * w; dst[1] = p[1] * w; dst[2] = p[2] * w; dst[3] = w;
+                dst += 4;
+            }
+            glVertexPointer(4, GL_FLOAT, 0, st.va_pos.data());
+        } else {
+            glVertexPointer(3, GL_FLOAT, static_cast<GLsizei>(stride), vbase);
+        }
         if (has_norm) {
-            float n[3];
-            memcpy(n, vp + off_norm, 12u);
-            glNormal3f(n[0], n[1], n[2]);
+            glEnableClientState(GL_NORMAL_ARRAY);
+            glNormalPointer(GL_FLOAT, static_cast<GLsizei>(stride), vbase + off_norm);
         }
         if (has_diff) {
-            uint32_t argb = 0xFFFFFFFFu;
-            memcpy(&argb, vp + off_diff, 4u);
-            glColor4ub(static_cast<GLubyte>((argb >> 16) & 0xFFu),
-                       static_cast<GLubyte>((argb >> 8) & 0xFFu),
-                       static_cast<GLubyte>(argb & 0xFFu),
-                       static_cast<GLubyte>((argb >> 24) & 0xFFu));
+            st.va_col.resize(vcount);
+            for (uint32_t i = 0; i < vcount; ++i) {
+                st.va_col[i] = pack_bgra_to_rgba(vbase + static_cast<size_t>(i) * stride, off_diff);
+            }
+            glEnableClientState(GL_COLOR_ARRAY);
+            glColorPointer(4, GL_UNSIGNED_BYTE, 0, st.va_col.data());
         }
         if (tex_on) {
-            float uv[2];
-            memcpy(uv, vp + off_tex0, 8u);
-            glTexCoord2f(uv[0], uv[1]);
+            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+            glTexCoordPointer(2, GL_FLOAT, static_cast<GLsizei>(stride), vbase + off_tex0);
         }
-        if (is_rhw) {
-            float p[4];
-            memcpy(p, vp, 16u);
-            const float rhw = p[3];
-            const float w = (rhw > 1.0e-6f && rhw < 1.0e6f) ? (1.0f / rhw) : 1.0f;
-            glVertex4f(p[0] * w, p[1] * w, p[2] * w, w);
-        } else {
-            float p[3];
-            memcpy(p, vp, 12u);
-            glVertex3f(p[0], p[1], p[2]);
+        glDrawArrays(gl_pt, 0, static_cast<GLsizei>(vcount));
+    } else {
+        uint32_t min_vi = vcount, max_vi = 0, valid_cnt = 0;
+        bool all_valid = true;
+        for (uint32_t i = 0; i < icount; ++i) {
+            const uint32_t vi = indices[i];
+            if (vi >= vcount) {
+                all_valid = false;
+                continue;
+            }
+            if (vi < min_vi) min_vi = vi;
+            if (vi > max_vi) max_vi = vi;
+            ++valid_cnt;
+        }
+        if (valid_cnt > 0u) {
+            const uint32_t span = max_vi - min_vi + 1u;
+            const bool sparse_convert = (is_rhw || has_diff) && span > valid_cnt * 2u;
+            if (sparse_convert) {
+                // Gather only referenced vertices for small draws from large shared vertex buffers
+                const uint32_t pos_comp = is_rhw ? 4u : 3u;
+                st.va_pos.resize(static_cast<size_t>(valid_cnt) * pos_comp);
+                if (has_norm) st.va_norm.resize(static_cast<size_t>(valid_cnt) * 3u);
+                if (has_diff) st.va_col.resize(valid_cnt);
+                if (tex_on)   st.va_uv.resize(static_cast<size_t>(valid_cnt) * 2u);
+                uint32_t k = 0;
+                for (uint32_t i = 0; i < icount; ++i) {
+                    const uint32_t vi = indices[i];
+                    if (vi >= vcount) continue;
+                    const uint8_t* vp = vbase + static_cast<size_t>(vi) * stride;
+                    if (is_rhw) {
+                        float p[4];
+                        memcpy(p, vp, 16u);
+                        const float rhw = p[3];
+                        const float w = (rhw > 1.0e-6f && rhw < 1.0e6f) ? (1.0f / rhw) : 1.0f;
+                        float* dp = &st.va_pos[static_cast<size_t>(k) * 4u];
+                        dp[0] = p[0] * w; dp[1] = p[1] * w; dp[2] = p[2] * w; dp[3] = w;
+                    } else {
+                        memcpy(&st.va_pos[static_cast<size_t>(k) * 3u], vp, 12u);
+                    }
+                    if (has_norm) memcpy(&st.va_norm[static_cast<size_t>(k) * 3u], vp + off_norm, 12u);
+                    if (has_diff) st.va_col[k] = pack_bgra_to_rgba(vp, off_diff);
+                    if (tex_on)   memcpy(&st.va_uv[static_cast<size_t>(k) * 2u], vp + off_tex0, 8u);
+                    ++k;
+                }
+                glVertexPointer(static_cast<GLint>(pos_comp), GL_FLOAT, 0, st.va_pos.data());
+                if (has_norm) { glEnableClientState(GL_NORMAL_ARRAY); glNormalPointer(GL_FLOAT, 0, st.va_norm.data()); }
+                if (has_diff) { glEnableClientState(GL_COLOR_ARRAY); glColorPointer(4, GL_UNSIGNED_BYTE, 0, st.va_col.data()); }
+                if (tex_on)   { glEnableClientState(GL_TEXTURE_COORD_ARRAY); glTexCoordPointer(2, GL_FLOAT, 0, st.va_uv.data()); }
+                glDrawArrays(gl_pt, 0, static_cast<GLsizei>(valid_cnt));
+            } else {
+                const uint32_t base_vi = (is_rhw || has_diff) ? min_vi : 0u;
+                const uint32_t conv_cnt = (is_rhw || has_diff) ? span : vcount;
+                const uint8_t* vptr = vbase + static_cast<size_t>(base_vi) * stride;
+                if (is_rhw) {
+                    st.va_pos.resize(static_cast<size_t>(conv_cnt) * 4u);
+                    float* dst = st.va_pos.data();
+                    for (uint32_t i = 0; i < conv_cnt; ++i) {
+                        float p[4];
+                        memcpy(p, vptr + static_cast<size_t>(i) * stride, 16u);
+                        const float rhw = p[3];
+                        const float w = (rhw > 1.0e-6f && rhw < 1.0e6f) ? (1.0f / rhw) : 1.0f;
+                        dst[0] = p[0] * w; dst[1] = p[1] * w; dst[2] = p[2] * w; dst[3] = w;
+                        dst += 4;
+                    }
+                    glVertexPointer(4, GL_FLOAT, 0, st.va_pos.data());
+                } else {
+                    glVertexPointer(3, GL_FLOAT, static_cast<GLsizei>(stride), vptr);
+                }
+                if (has_norm) {
+                    glEnableClientState(GL_NORMAL_ARRAY);
+                    glNormalPointer(GL_FLOAT, static_cast<GLsizei>(stride), vptr + off_norm);
+                }
+                if (has_diff) {
+                    st.va_col.resize(conv_cnt);
+                    for (uint32_t i = 0; i < conv_cnt; ++i) {
+                        st.va_col[i] = pack_bgra_to_rgba(vptr + static_cast<size_t>(i) * stride, off_diff);
+                    }
+                    glEnableClientState(GL_COLOR_ARRAY);
+                    glColorPointer(4, GL_UNSIGNED_BYTE, 0, st.va_col.data());
+                }
+                if (tex_on) {
+                    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+                    glTexCoordPointer(2, GL_FLOAT, static_cast<GLsizei>(stride), vptr + off_tex0);
+                }
+                const uint16_t* idx_ptr = indices;
+                if (!all_valid || base_vi != 0u) {
+                    st.va_idx.resize(valid_cnt);
+                    uint32_t k = 0;
+                    for (uint32_t i = 0; i < icount; ++i) {
+                        const uint32_t vi = indices[i];
+                        if (vi < vcount) st.va_idx[k++] = static_cast<uint16_t>(vi - base_vi);
+                    }
+                    idx_ptr = st.va_idx.data();
+                }
+                glDrawElements(gl_pt, static_cast<GLsizei>(valid_cnt), GL_UNSIGNED_SHORT, idx_ptr);
+            }
         }
     }
-    glEnd();
+
+    glDisableClientState(GL_VERTEX_ARRAY);
+    glDisableClientState(GL_NORMAL_ARRAY);
+    glDisableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
     if (ck_alpha) glDisable(GL_ALPHA_TEST);
 }
 

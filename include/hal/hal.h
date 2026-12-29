@@ -12,6 +12,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+namespace abi {
+struct SigMContext;
+}
+
 namespace hal {
 
 // Word-size-agnostic types for 32-bit and 64-bit portability.
@@ -603,6 +607,12 @@ struct HalOps {
     uint64_t (*trace_tsc_hz)() = nullptr;
     // Interrupted frame during on_timer_tick(): mode 1 = user (aux = fp), 2 = kernel (aux = caller), 3 = guest (aux = cs).
     bool (*irq_sample)(Word& pc, Word& aux, uint8_t& mode) = nullptr;
+    // Optional 3-argument signal entry setup (arg0=sig, arg1=siginfo*, arg2=ucontext*).
+    void (*task_init_signal_context)(TaskContext* ctx, VirtAddr entry, VirtAddr user_sp,
+                                     Word arg0, Word arg1, Word arg2) = nullptr;
+    // Optional snapshot/restore of editable user CPU registers for SA_SIGINFO / ucontext_t.
+    void (*ctx_to_sigmcontext)(const TaskContext* ctx, abi::SigMContext* out) = nullptr;
+    bool (*ctx_from_sigmcontext)(TaskContext* ctx, const abi::SigMContext& in) = nullptr;
 };
 
 using abi::civil_to_unix;

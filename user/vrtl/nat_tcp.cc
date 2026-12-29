@@ -105,7 +105,9 @@ bool Nat::open_tcp(const Packet& p) {
     }
     c->rcv = rd_be32(p.data + 4) + 1u;
     c->window = rd_be16(p.data + 14);
-    c->read_options(p.data, (p.data[12] >> 4) * 4u);
+    size_t opt_len = static_cast<size_t>(p.data[12] >> 4) * 4u;
+    if (opt_len > p.size) opt_len = p.size;
+    c->read_options(p.data, opt_len);
     c->timer = _now + 15 * kSecond;
     return true;
 }

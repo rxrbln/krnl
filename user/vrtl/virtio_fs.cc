@@ -82,7 +82,22 @@ ShareFilePtr VirtioFs::file(uint64_t handle) {
     return it == _files.end() ? nullptr : it->second;
 }
 
-void VirtioFs::unlink_cache(int8_t idx) {
+int16_t VirtioFs::alloc_cache_slot() {
+    for (size_t w = 0; w < kFdMaskWords; ++w) {
+        const uint64_t free_bits = ~_fd_used_mask[w];
+        if (free_bits) {
+            const unsigned bit = static_cast<unsigned>(__builtin_ctzll(free_bits));
+            const size_t idx = w * 64u + bit;
+            if (idx < kFdCacheSize) {
+                _fd_used_mask[w] |= uint64_t{1} << bit;
+                return static_cast<int16_t>(idx);
+            }
+        }
+    }
+    return -1;
+}
+
+void VirtioFs::unlink_cache(int16_t idx) {
     CachedFd& e = _fd_cache[idx];
     if (e.prev >= 0) _fd_cache[e.prev].next = e.next;
     else _fd_head = e.next;
@@ -91,7 +106,7 @@ void VirtioFs::unlink_cache(int8_t idx) {
     e.prev = e.next = -1;
 }
 
-void VirtioFs::push_front_cache(int8_t idx) {
+void VirtioFs::push_front_cache(int16_t idx) {
     CachedFd& e = _fd_cache[idx];
     e.prev = -1, e.next = _fd_head;
     if (_fd_head >= 0) _fd_cache[_fd_head].prev = idx;
@@ -104,7 +119,7 @@ ShareFilePtr VirtioFs::open_cached(Share::Id id, int& error) {
     {
         Guard guard(_mutex);
         if (const auto it = _fd_cache_map.find(id); it != _fd_cache_map.end()) {
-            const int8_t idx = it->second;
+            const int16_t idx = it->second;
             if (idx != _fd_head) unlink_cache(idx), push_front_cache(idx);
             return _fd_cache[idx].file;
         }
@@ -118,20 +133,21 @@ ShareFilePtr VirtioFs::open_cached(Share::Id id, int& error) {
     {
         Guard guard(_mutex);
         if (_cache_gen == gen && _share->generation() == share_gen && _fd_cache_map.find(id) == _fd_cache_map.end()) {
-            int8_t idx = -1;
+            int16_t idx = -1;
             if (_fd_cache_map.size() >= kFdCacheSize) {
                 idx = _fd_tail;
                 evicted = std::move(_fd_cache[idx].file);
                 _fd_cache_map.erase(_fd_cache[idx].id);
                 unlink_cache(idx);
             } else {
-                idx = static_cast<int8_t>(__builtin_ctz(~_fd_used_mask));
-                _fd_used_mask |= 1u << idx;
+                idx = alloc_cache_slot();
             }
-            _fd_cache[idx].id = id;
-            _fd_cache[idx].file = f;
-            push_front_cache(idx);
-            _fd_cache_map[id] = idx;
+            if (idx >= 0) {
+                _fd_cache[idx].id = id;
+                _fd_cache[idx].file = f;
+                push_front_cache(idx);
+                _fd_cache_map[id] = idx;
+            }
         }
     }
     return f;
@@ -143,26 +159,12 @@ void VirtioFs::evict_cache(Share::Id id) {
     ++_cache_gen;
     const auto it = _fd_cache_map.find(id);
     if (it == _fd_cache_map.end()) return;
-    const int8_t idx = it->second;
+    const int16_t idx = it->second;
     evicted = std::move(_fd_cache[idx].file);
     unlink_cache(idx);
-    _fd_used_mask &= ~(1u << idx);
+    const size_t u = static_cast<size_t>(idx);
+    _fd_used_mask[u / 64u] &= ~(uint64_t{1} << (u % 64u));
     _fd_cache_map.erase(it);
-}
-
-void VirtioFs::clear_cache() {
-    std::vector<ShareFilePtr> evicted;
-    Guard guard(_mutex);
-    ++_cache_gen;
-    if (_fd_cache_map.empty()) return;
-    evicted.reserve(_fd_cache_map.size());
-    for (CachedFd& e : _fd_cache) {
-        if (e.file) evicted.push_back(std::move(e.file));
-        e.id = 0, e.prev = e.next = -1;
-    }
-    _fd_cache_map.clear();
-    _fd_used_mask = 0;
-    _fd_head = _fd_tail = -1;
 }
 
 uint64_t VirtioFs::add(ShareFilePtr file, int& error) {
@@ -211,7 +213,7 @@ void VirtioFs::reset() {
             e.id = 0, e.prev = e.next = -1;
         }
         _fd_cache_map.clear();
-        _fd_used_mask = 0;
+        memset(_fd_used_mask, 0, sizeof(_fd_used_mask));
         _fd_head = _fd_tail = -1;
         ++_cache_gen;
     }
@@ -409,8 +411,9 @@ int VirtioFs::carry_out(const FuseInHeader& h, Chain& chain, size_t& written) {
     case kFuseUnlink:
     case kFuseRmdir: {
         if (!names(chain, kIn, name, 1)) return EINVAL;
-        const int error = _share->remove(h.nodeid, name[0], h.opcode == kFuseRmdir);
-        if (!error) clear_cache();
+        Share::Id removed = 0;
+        const int error = _share->remove(h.nodeid, name[0], h.opcode == kFuseRmdir, &removed);
+        if (!error && removed) evict_cache(removed);
         return error;
     }
     case kFuseRename:
@@ -418,8 +421,12 @@ int VirtioFs::carry_out(const FuseInHeader& h, Chain& chain, size_t& written) {
         FuseRename2In in{};
         const size_t size = h.opcode == kFuseRename ? sizeof(FuseRenameIn) : sizeof(in);
         if (chain.read(kIn, &in, size) != size || !names(chain, kIn + size, name, 2) || in.flags & ~kFuseRenameNoReplace) return EINVAL;
-        const int error = _share->rename(h.nodeid, name[0], in.newdir, name[1], !(in.flags & kFuseRenameNoReplace));
-        if (!error) clear_cache();
+        Share::Id replaced = 0, abandoned = 0;
+        const int error = _share->rename(h.nodeid, name[0], in.newdir, name[1], !(in.flags & kFuseRenameNoReplace), &replaced, &abandoned);
+        if (!error) {
+            if (replaced) evict_cache(replaced);
+            if (abandoned) evict_cache(abandoned);
+        }
         return error;
     }
     case kFuseOpen:

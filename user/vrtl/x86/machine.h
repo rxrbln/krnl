@@ -53,6 +53,9 @@ public:
     virtual uint8_t* user_host_base() const { return nullptr; }
     virtual uint64_t user_arena_size() const { return 0; }
     virtual bool user_syscall(Machine& /*machine*/, abi::x86::VmRegs& /*regs*/, bool /*mode64*/) { return false; }
+    // Optional fast path for kVmExitVmmcall that avoids get_regs()/set_regs() kernel round-trips.
+    // Returns 1 if handled (run.rax / run.flags updated), 0 to fall back to full get_regs/user_syscall/set_regs, -1 to stop.
+    virtual int  user_syscall_fast(Machine& /*machine*/, abi::x86::VmRun& /*run*/) { return 0; }
     virtual bool user_segment(uint16_t /*sel*/, abi::x86::VmSeg& /*out*/) const { return false; }
     virtual bool audio_active() const { return false; }
     virtual void mix_audio(int32_t* /*stereo_accum*/, size_t /*frames*/, uint32_t /*rate*/) {}

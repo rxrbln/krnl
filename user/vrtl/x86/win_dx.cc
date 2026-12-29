@@ -194,7 +194,7 @@ void Win::present_ddraw_primary() {
     if (!_allow_window || !_dd_primary) return;
     HandleObj* h = get_handle(_dd_primary, HandleKind::kDSurface);
     if (!h || !h->dds || !h->dds->pixel_va) return;
-    const DDrawSurface& s = *h->dds;
+    DDrawSurface& s = *h->dds;
     if (s.width == 0 || s.width > 4096u || s.height == 0 || s.height > 4096u) return;
     if (s.bpp != 8u && s.bpp != 16u && s.bpp != 24u && s.bpp != 32u) return;
     const uint64_t total = static_cast<uint64_t>(s.pitch) * s.height;
@@ -205,7 +205,7 @@ void Win::present_ddraw_primary() {
     const uint64_t now = monotonic_ns();
     if (_last_present_ns && now - _last_present_ns < 8'000'000ull) {
         _dd_present_dirty = true;
-        return; // cap at ~120 Hz
+        return; // cap at ~120 Hz; s.dirty_bands accumulates across skipped frames
     }
     _last_present_ns = now;
     _dd_present_dirty = false;
@@ -217,10 +217,78 @@ void Win::present_ddraw_primary() {
 
     const uint32_t w = s.width, hh = s.height;
     const size_t npix = static_cast<size_t>(w) * hh;
+    uint64_t bands = s.dirty_bands;
+    s.dirty_bands = 0ull;
+
+    // Select native 16-bit DRM format (RGB565 or XRGB1555) when presenting via Window (2x less SHM traffic, zero CPU LUT)
+    abi::Fmt2d want_fmt = abi::Fmt2d::kXrgb8888;
+    if (!_gl_active && s.bpp == 16u) {
+        const bool is1555 = (s.r_mask == 0x7C00u && s.g_mask == 0x03E0u && s.b_mask == 0x001Fu);
+        const bool is565 = (s.r_mask == 0u || s.r_mask == 0xF800u) &&
+                           (s.g_mask == 0u || s.g_mask == 0x07E0u) &&
+                           (s.b_mask == 0u || s.b_mask == 0x001Fu);
+        if (is1555) want_fmt = abi::Fmt2d::kXrgb1555;
+        else if (is565) want_fmt = abi::Fmt2d::kRgb565;
+    }
+
+    const bool win_ready = !_gl_active && _window && _window->shown();
+    const bool same_pic = _dd_pic_valid && _pic.width == w && _pic.height == hh &&
+                          _pic.format == want_fmt && _pic.count() == npix;
+    if (bands == 0ull && win_ready && same_pic) return;
+    const bool partial = !_gl_active && win_ready && same_pic && bands != ~0ull && bands != 0ull &&
+                         __builtin_popcountll(bands) < 48;
+    if (!partial) bands = ~0ull;
+
     _pic.width = w;
     _pic.height = hh;
-    if (_pic.pixels.size() != npix) _pic.pixels.resize(npix);
+    _pic.sx = _pic.sy = 1u;
+    _pic.format = want_fmt;
 
+    const uint32_t band_h = hh ? ((hh + 63u) >> 6) : 1u;
+    auto for_dirty_ranges = [&](auto&& fn) {
+        if (bands == ~0ull) {
+            fn(0u, hh);
+            return;
+        }
+        for (uint64_t rem = bands; rem;) {
+            const uint32_t b0 = static_cast<uint32_t>(__builtin_ctzll(rem));
+            const uint64_t shifted = rem >> b0;
+            const uint32_t run = (shifted == ~0ull) ? (64u - b0) : static_cast<uint32_t>(__builtin_ctzll(~shifted));
+            rem &= (b0 + run >= 64u) ? 0ull : ~(((uint64_t{1} << run) - 1u) << b0);
+            const uint32_t y0 = b0 * band_h;
+            if (y0 >= hh) break;
+            const uint32_t y1 = (b0 + run) * band_h < hh ? (b0 + run) * band_h : hh;
+            fn(y0, y1);
+        }
+    };
+
+    if (want_fmt == abi::Fmt2d::kRgb565 || want_fmt == abi::Fmt2d::kXrgb1555) {
+        if (_pic.pixels16.size() != npix) _pic.pixels16.resize(npix);
+        const size_t row_bytes = static_cast<size_t>(w) * 2u;
+        uint16_t* const base16 = _pic.pixels16.data();
+        for_dirty_ranges([&](uint32_t y0, uint32_t y1) {
+            if (s.pitch == row_bytes) {
+                memcpy(base16 + static_cast<size_t>(y0) * w, src + static_cast<size_t>(y0) * s.pitch,
+                       static_cast<size_t>(y1 - y0) * row_bytes);
+            } else {
+                for (uint32_t y = y0; y < y1; ++y) {
+                    memcpy(base16 + static_cast<size_t>(y) * w, src + static_cast<size_t>(y) * s.pitch, row_bytes);
+                }
+            }
+        });
+        if (_window) {
+            if (partial) {
+                _dd_pic_valid = true;
+                _window->show(_pic, false, 0u, ~0u, bands);
+            } else {
+                _dd_pic_valid = false;
+                _window->show(_pic, true);
+            }
+        }
+        return;
+    }
+
+    if (_pic.pixels.size() != npix) _pic.pixels.resize(npix);
     const DDrawPalette* pal = nullptr;
     const uint32_t pal_h = s.palette_handle ? s.palette_handle : _dd_palette;
     if (pal_h) {
@@ -235,18 +303,20 @@ void Win::present_ddraw_primary() {
         } else {
             for (uint32_t i = 0; i < 256u; ++i) pal32[i] = 0xFF000000u | (i << 16) | (i << 8) | i;
         }
-        for (uint32_t y = 0; y < hh; ++y) {
-            const uint8_t* row = src + static_cast<size_t>(y) * s.pitch;
-            uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(y) * w;
-            uint32_t x = 0;
-            for (; x + 4u <= w; x += 4u) {
-                dst[x + 0u] = pal32[row[x + 0u]];
-                dst[x + 1u] = pal32[row[x + 1u]];
-                dst[x + 2u] = pal32[row[x + 2u]];
-                dst[x + 3u] = pal32[row[x + 3u]];
+        for_dirty_ranges([&](uint32_t y0, uint32_t y1) {
+            for (uint32_t y = y0; y < y1; ++y) {
+                const uint8_t* row = src + static_cast<size_t>(y) * s.pitch;
+                uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(y) * w;
+                uint32_t x = 0;
+                for (; x + 4u <= w; x += 4u) {
+                    dst[x + 0u] = pal32[row[x + 0u]];
+                    dst[x + 1u] = pal32[row[x + 1u]];
+                    dst[x + 2u] = pal32[row[x + 2u]];
+                    dst[x + 3u] = pal32[row[x + 3u]];
+                }
+                for (; x < w; ++x) dst[x] = pal32[row[x]];
             }
-            for (; x < w; ++x) dst[x] = pal32[row[x]];
-        }
+        });
     } else if (s.bpp == 16u) {
         if (_dd_lut565.empty()) {
             _dd_lut565.resize(65536u);
@@ -261,62 +331,75 @@ void Win::present_ddraw_primary() {
             }
         }
         const uint32_t* lut = _dd_lut565.data();
-        for (uint32_t y = 0; y < hh; ++y) {
-            const uint8_t* row = src + static_cast<size_t>(y) * s.pitch;
-            uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(y) * w;
-            uint32_t x = 0;
-            for (; x + 4u <= w; x += 4u) {
-                uint64_t q = 0;
-                memcpy(&q, row + static_cast<size_t>(x) * 2u, 8u);
-                dst[x + 0u] = lut[q & 0xFFFFu];
-                dst[x + 1u] = lut[(q >> 16) & 0xFFFFu];
-                dst[x + 2u] = lut[(q >> 32) & 0xFFFFu];
-                dst[x + 3u] = lut[q >> 48];
+        for_dirty_ranges([&](uint32_t y0, uint32_t y1) {
+            for (uint32_t y = y0; y < y1; ++y) {
+                const uint8_t* row = src + static_cast<size_t>(y) * s.pitch;
+                uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(y) * w;
+                uint32_t x = 0;
+                for (; x + 4u <= w; x += 4u) {
+                    uint64_t q = 0;
+                    memcpy(&q, row + static_cast<size_t>(x) * 2u, 8u);
+                    dst[x + 0u] = lut[q & 0xFFFFu];
+                    dst[x + 1u] = lut[(q >> 16) & 0xFFFFu];
+                    dst[x + 2u] = lut[(q >> 32) & 0xFFFFu];
+                    dst[x + 3u] = lut[q >> 48];
+                }
+                for (; x < w; ++x) {
+                    uint16_t p = 0;
+                    memcpy(&p, row + static_cast<size_t>(x) * 2u, 2u);
+                    dst[x] = lut[p];
+                }
             }
-            for (; x < w; ++x) {
-                uint16_t p = 0;
-                memcpy(&p, row + static_cast<size_t>(x) * 2u, 2u);
-                dst[x] = lut[p];
-            }
-        }
+        });
     } else if (s.bpp == 24u) {
-        for (uint32_t y = 0; y < hh; ++y) {
-            const uint8_t* row = src + static_cast<size_t>(y) * s.pitch;
-            uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(y) * w;
-            for (uint32_t x = 0; x < w; ++x) {
-                const uint32_t b = row[static_cast<size_t>(x) * 3u + 0u];
-                const uint32_t g = row[static_cast<size_t>(x) * 3u + 1u];
-                const uint32_t r = row[static_cast<size_t>(x) * 3u + 2u];
-                dst[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        for_dirty_ranges([&](uint32_t y0, uint32_t y1) {
+            for (uint32_t y = y0; y < y1; ++y) {
+                const uint8_t* row = src + static_cast<size_t>(y) * s.pitch;
+                uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(y) * w;
+                for (uint32_t x = 0; x < w; ++x) {
+                    const uint32_t b = row[static_cast<size_t>(x) * 3u + 0u];
+                    const uint32_t g = row[static_cast<size_t>(x) * 3u + 1u];
+                    const uint32_t r = row[static_cast<size_t>(x) * 3u + 2u];
+                    dst[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                }
             }
-        }
+        });
     } else {
-        for (uint32_t y = 0; y < hh; ++y) {
-            const uint8_t* row = src + static_cast<size_t>(y) * s.pitch;
-            uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(y) * w;
-            uint32_t x = 0;
-            for (; x + 4u <= w; x += 4u) {
-                uint32_t p0, p1, p2, p3;
-                memcpy(&p0, row + static_cast<size_t>(x + 0u) * 4u, 4u);
-                memcpy(&p1, row + static_cast<size_t>(x + 1u) * 4u, 4u);
-                memcpy(&p2, row + static_cast<size_t>(x + 2u) * 4u, 4u);
-                memcpy(&p3, row + static_cast<size_t>(x + 3u) * 4u, 4u);
-                dst[x + 0u] = 0xFF000000u | p0;
-                dst[x + 1u] = 0xFF000000u | p1;
-                dst[x + 2u] = 0xFF000000u | p2;
-                dst[x + 3u] = 0xFF000000u | p3;
+        for_dirty_ranges([&](uint32_t y0, uint32_t y1) {
+            for (uint32_t y = y0; y < y1; ++y) {
+                const uint8_t* row = src + static_cast<size_t>(y) * s.pitch;
+                uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(y) * w;
+                uint32_t x = 0;
+                for (; x + 4u <= w; x += 4u) {
+                    uint32_t p0, p1, p2, p3;
+                    memcpy(&p0, row + static_cast<size_t>(x + 0u) * 4u, 4u);
+                    memcpy(&p1, row + static_cast<size_t>(x + 1u) * 4u, 4u);
+                    memcpy(&p2, row + static_cast<size_t>(x + 2u) * 4u, 4u);
+                    memcpy(&p3, row + static_cast<size_t>(x + 3u) * 4u, 4u);
+                    dst[x + 0u] = 0xFF000000u | p0;
+                    dst[x + 1u] = 0xFF000000u | p1;
+                    dst[x + 2u] = 0xFF000000u | p2;
+                    dst[x + 3u] = 0xFF000000u | p3;
+                }
+                for (; x < w; ++x) {
+                    uint32_t p = 0;
+                    memcpy(&p, row + static_cast<size_t>(x) * 4u, 4u);
+                    dst[x] = 0xFF000000u | p;
+                }
             }
-            for (; x < w; ++x) {
-                uint32_t p = 0;
-                memcpy(&p, row + static_cast<size_t>(x) * 4u, 4u);
-                dst[x] = 0xFF000000u | p;
-            }
-        }
+        });
     }
     if (_gl_active) {
+        _dd_pic_valid = true;
         present_ddraw_via_gl(_pic.pixels.data(), w, hh);
     } else if (_window) {
-        _window->show(_pic, true);
+        if (partial) {
+            _dd_pic_valid = true;
+            _window->show(_pic, false, 0u, ~0u, bands);
+        } else {
+            _dd_pic_valid = false;
+            _window->show(_pic, true);
+        }
     }
 }
 
@@ -332,26 +415,62 @@ void Win::set_dsb_playing(DSoundBuffer& b, bool playing) {
     }
 }
 
-void Win::mix_dsound_audio() {
+void Win::start_dsound_worker() {
+    if (_dsound_started) return;
+    _dsound_quit = false;
+    _dsound_started = _dsound_thread.start<Win, &Win::dsound_audio_loop>(*this);
+}
+
+void Win::stop_dsound_worker() {
+    bool join = false;
+    {
+        Guard guard(_dsound_mutex);
+        if (_dsound_started) {
+            _dsound_quit = true;
+            join = true;
+        }
+    }
+    if (join) {
+        _dsound_wake.signal();
+        _dsound_thread.join();
+    }
+    {
+        Guard guard(_dsound_mutex);
+        _dsound_started = false;
+        _dsound_quit = false;
+        _sound_started = false;
+        _last_audio_ns = 0u;
+        _dsound_rest = 0u;
+    }
+    _sound.reset();
+}
+
+void Win::advance_dsound_locked(uint64_t now, int16_t* out_pcm, uint32_t& out_frames, bool& need_start) {
+    out_frames = 0u;
+    need_start = false;
     if (_dsb_playing_count == 0u) {
         _last_audio_ns = 0u;
+        _dsound_rest = 0u;
         return;
     }
-    const uint64_t now = monotonic_ns();
     if (_last_audio_ns == 0u) {
         _last_audio_ns = now;
+        if (_allow_sound && SoundOut::available() && !_sound_started) {
+            _sound_started = true;
+            need_start = true;
+        }
         return;
     }
     const uint64_t dt_ns = now > _last_audio_ns ? (now - _last_audio_ns) : 0ull;
-    if (dt_ns < 5'000'000ull) return; // mix/advance in >=5 ms slices
+    if (dt_ns < 4'000'000ull) return;
+    _last_audio_ns = now;
+    const uint64_t clamped_ns = dt_ns > 80'000'000ull ? 80'000'000ull : dt_ns;
+
     if (!_allow_sound || !SoundOut::available()) {
         // Headless/silent mode: still advance DirectSound play cursors in real time for audio-synced video (Smacker)
-        _last_audio_ns = now;
-        const uint64_t clamped_ns = dt_ns > 80'000'000ull ? 80'000'000ull : dt_ns;
-        for (uint32_t dh : _dsb_handles) {
-            HandleObj* ho = get_handle(dh, HandleKind::kDSBuffer);
-            if (!ho || !ho->dsb) continue;
-            DSoundBuffer& b = *ho->dsb;
+        for (DSoundBuffer* bp : _dsb_list) {
+            if (!bp) continue;
+            DSoundBuffer& b = *bp;
             if (!b.playing || b.primary || b.size == 0) continue;
             const uint32_t ch = b.channels >= 2u ? 2u : 1u;
             const uint32_t bps = b.bits == 8u ? 1u : 2u;
@@ -370,29 +489,24 @@ void Win::mix_dsound_audio() {
         }
         return;
     }
-    if (!_sound) {
-        _sound = std::make_unique<SoundOut>(_vm.ring());
-    }
+
     constexpr uint32_t kOutRate = 44100u;
     if (!_sound_started) {
-        _sound->start(kOutRate);
         _sound_started = true;
-        _last_audio_ns = now;
-        return;
+        need_start = true;
     }
-    _last_audio_ns = now;
-    const uint64_t clamped_ns = dt_ns > 80'000'000ull ? 80'000'000ull : dt_ns;
-    const uint32_t frames = _sound->frames_in(clamped_ns);
+    _dsound_rest += clamped_ns * kOutRate;
+    const uint32_t frames = static_cast<uint32_t>(_dsound_rest / 1'000'000'000ull);
+    _dsound_rest %= 1'000'000'000ull;
     if (!frames) return;
     const uint32_t n = frames > 4096u ? 4096u : frames;
 
     int32_t accum[4096 * 2];
     memset(accum, 0, static_cast<size_t>(n) * 2u * sizeof(int32_t));
 
-    for (uint32_t dh : _dsb_handles) {
-        HandleObj* ho = get_handle(dh, HandleKind::kDSBuffer);
-        if (!ho || !ho->dsb) continue;
-        DSoundBuffer& b = *ho->dsb;
+    for (DSoundBuffer* bp : _dsb_list) {
+        if (!bp) continue;
+        DSoundBuffer& b = *bp;
         if (!b.playing || b.primary || !b.data_va || b.size == 0) continue;
         const uint8_t* pcm = gptr(b.data_va, b.size);
         if (!pcm) continue;
@@ -451,14 +565,67 @@ void Win::mix_dsound_audio() {
         }
     }
 
-    int16_t out[4096 * 2];
     for (uint32_t i = 0; i < n * 2u; ++i) {
         int32_t v = accum[i];
         if (v > 32767) v = 32767;
         else if (v < -32768) v = -32768;
-        out[i] = static_cast<int16_t>(v);
+        out_pcm[i] = static_cast<int16_t>(v);
     }
-    _sound->play(out, n);
+    out_frames = n;
+}
+
+void Win::dsound_audio_loop() {
+    constexpr uint32_t kOutRate = 44100u;
+    constexpr uint64_t kCadenceNs = 8'000'000ull; // ~8 ms real-time mixing cadence
+    int16_t pcm[4096 * 2];
+    for (;;) {
+        const uint32_t seen = _dsound_wake.count();
+        uint32_t frames = 0u;
+        bool need_start = false;
+        bool active = false;
+        {
+            Guard guard(_dsound_mutex);
+            if (_dsound_quit) break;
+            active = _dsb_playing_count > 0u;
+            if (active) advance_dsound_locked(monotonic_ns(), pcm, frames, need_start);
+            else _last_audio_ns = 0u;
+        }
+        // Perform snd-srv IPC strictly OUTSIDE _dsound_mutex so the vCPU thread never blocks!
+        if (need_start || frames > 0u) {
+            if (!_sound && _allow_sound && SoundOut::available()) {
+                _sound = std::make_unique<SoundOut>(_audio_ring);
+            }
+            if (_sound) {
+                if (need_start) _sound->start(kOutRate);
+                if (frames > 0u) _sound->play(pcm, frames);
+            }
+        }
+        _dsound_wake.wait(seen, active ? kCadenceNs : kNever);
+    }
+}
+
+void Win::mix_dsound_audio() {
+    // Decoupled onto dsound_audio_loop(): PeekMessage / Flip / SwapBuffers never block on mixing or snd-srv IPC!
+    if (_dsound_started) return;
+    Guard guard(_dsound_mutex);
+    if (_dsb_playing_count == 0u) return;
+    start_dsound_worker();
+    if (_dsound_started) {
+        _dsound_wake.signal(1);
+        return;
+    }
+    // Fallback if thread creation failed
+    int16_t pcm[4096 * 2];
+    uint32_t frames = 0u;
+    bool need_start = false;
+    advance_dsound_locked(monotonic_ns(), pcm, frames, need_start);
+    if (need_start || frames > 0u) {
+        if (!_sound && _allow_sound && SoundOut::available()) _sound = std::make_unique<SoundOut>(_audio_ring);
+        if (_sound) {
+            if (need_start) _sound->start(44100u);
+            if (frames > 0u) _sound->play(pcm, frames);
+        }
+    }
 }
 
 void Win::register_dx() {
@@ -1268,6 +1435,7 @@ uint32_t Win::dx_dds_blt(Machine&, abi::x86::VmRegs& regs) {
                 }
             }
         }
+        dst.dirty_bands |= dirty_band_bits(static_cast<uint32_t>(dy0), static_cast<uint32_t>(dy1), dst.height);
         if (dst_h == _dd_primary) present_ddraw_primary();
         return kDdOk;
     }
@@ -1358,6 +1526,7 @@ uint32_t Win::dx_dds_blt(Machine&, abi::x86::VmRegs& regs) {
                     }
                 }
             }
+            dst.dirty_bands |= dirty_band_bits(static_cast<uint32_t>(cy0), static_cast<uint32_t>(cy0 + h), dst.height);
         }
         dst.gl_tex_dirty = true;
         if (_d3d_scene_rendered && (dst_h == _d3d_rt_handle || dst_h == _dd_primary)) {
@@ -1432,6 +1601,8 @@ uint32_t Win::dx_dds_blt(Machine&, abi::x86::VmRegs& regs) {
             }
         }
     }
+    dst.dirty_bands |= dirty_band_bits(static_cast<uint32_t>(static_cast<int64_t>(raw_dy0) + y_start),
+                                       static_cast<uint32_t>(static_cast<int64_t>(raw_dy0) + y_end), dst.height);
     dst.gl_tex_dirty = true;
     if (_d3d_scene_rendered && (dst_h == _d3d_rt_handle || dst_h == _dd_primary)) {
         d3d_on_ddraw_blt(dst_h, com_object_handle(src_com), raw_dx0, raw_dy0, raw_dw, raw_dhh, sx0, sy0, sw, shh, ckey);
@@ -1544,6 +1715,7 @@ uint32_t Win::dx_dds_blt_fast(Machine&, abi::x86::VmRegs& regs) {
             }
         }
     }
+    dst.dirty_bands |= dirty_band_bits(static_cast<uint32_t>(dy), static_cast<uint32_t>(dy + h), dst.height);
     dst.gl_tex_dirty = true;
     if (_d3d_scene_rendered && (dst_h == _d3d_rt_handle || dst_h == _dd_primary)) {
         d3d_on_ddraw_blt(dst_h, com_object_handle(src_com), dx, dy, w, h, sx0, sy0, w, h, ckey);
@@ -1568,6 +1740,7 @@ uint32_t Win::dx_dds_flip(Machine&, abi::x86::VmRegs& regs) {
             bo->dds->pixel_va = tmp;
         }
     }
+    o->dds->dirty_bands = ~0ull;
     present_ddraw_primary();
     pump_window_events();
     mix_dsound_audio();
@@ -1649,6 +1822,7 @@ uint32_t Win::dx_dds_release_dc(Machine&, abi::x86::VmRegs& regs) {
         dco->temp_bmp = 0;
     }
     close_handle(dc);
+    if (HandleObj* so = get_handle(h, HandleKind::kDSurface); so && so->dds) so->dds->dirty_bands = ~0ull;
     if (h == _dd_primary) present_ddraw_primary();
     return kDdOk;
 }
@@ -1701,12 +1875,19 @@ uint32_t Win::dx_dds_lock(Machine&, abi::x86::VmRegs& regs) {
     if (!o || !o->dds || !desc_va) return kDdErrInvalid;
     DDrawSurface& s = *o->dds;
     s.locked = true;
+    s.lock_y0 = 0u;
+    s.lock_y1 = s.height;
     write_surface_desc(*this, desc_va, s, true);
     if (rect_va) {
         const uint32_t rx = rd32(rect_va + 0u);
         const uint32_t ry = rd32(rect_va + 4u);
+        const uint32_t ry1 = rd32(rect_va + 12u);
         if (rx < s.width && ry < s.height) {
             wr32(desc_va + 36u, s.pixel_va + ry * s.pitch + rx * (s.bpp / 8u));
+        }
+        if (ry < s.height) {
+            s.lock_y0 = ry;
+            s.lock_y1 = (ry1 > ry && ry1 <= s.height) ? ry1 : s.height;
         }
     }
     return kDdOk;
@@ -1718,6 +1899,7 @@ uint32_t Win::dx_dds_unlock(Machine&, abi::x86::VmRegs& regs) {
     if (!o || !o->dds) return kDdErrInvalid;
     o->dds->locked = false;
     o->dds->gl_tex_dirty = true;
+    o->dds->dirty_bands |= dirty_band_bits(o->dds->lock_y0, o->dds->lock_y1, o->dds->height);
     if (h == _dd_primary && !_d3d_scene_rendered) {
         present_ddraw_primary();
         pump_window_events();
@@ -1751,6 +1933,7 @@ uint32_t Win::dx_dds_set_palette(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t ph = palcom ? com_object_handle(palcom) : 0u;
     o->dds->palette_handle = ph;
     o->dds->gl_tex_dirty = true;
+    o->dds->dirty_bands = ~0ull;
     if (h == _dd_primary && ph) {
         _dd_palette = ph;
         present_ddraw_primary();
@@ -1806,7 +1989,12 @@ uint32_t Win::dx_ddp_set_entries(Machine&, abi::x86::VmRegs& regs) {
         const uint32_t b = rd8(in + i * 4u + 2u);
         o->ddp->entries[start + i] = (r << 16) | (g << 8) | b;
     }
-    if (h == _dd_palette) present_ddraw_primary();
+    if (h == _dd_palette) {
+        if (HandleObj* po = _dd_primary ? get_handle(_dd_primary, HandleKind::kDSurface) : nullptr; po && po->dds) {
+            po->dds->dirty_bands = ~0ull;
+        }
+        present_ddraw_primary();
+    }
     return kDdOk;
 }
 
@@ -1913,6 +2101,10 @@ uint32_t Win::dx_ds_create_buf(Machine&, abi::x86::VmRegs& regs) {
     }
     dh->dsb->com_va = com_va;
     _dsb_handles.push_back(h);
+    {
+        Guard guard(_dsound_mutex);
+        _dsb_list.push_back(dh->dsb.get());
+    }
     wr32(pp_buf, com_va);
     return kDdOk;
 }
@@ -1958,8 +2150,13 @@ uint32_t Win::dx_ds_dup_buf(Machine&, abi::x86::VmRegs& regs) {
         close_handle(h);
         return kDdErrOutOfMem;
     }
-    get_handle(h)->dsb->com_va = com_va;
+    HandleObj* dup_h = get_handle(h, HandleKind::kDSBuffer);
+    dup_h->dsb->com_va = com_va;
     _dsb_handles.push_back(h);
+    {
+        Guard guard(_dsound_mutex);
+        _dsb_list.push_back(dup_h->dsb.get());
+    }
     wr32(pp_dup, com_va);
     return kDdOk;
 }
@@ -1992,7 +2189,18 @@ uint32_t Win::dx_dsb_release(Machine&, abi::x86::VmRegs& regs) {
     HandleObj* o = get_handle(h, HandleKind::kDSBuffer);
     if (!o || !o->dsb) return 0u;
     if (o->dsb->ref_count > 1u) return --o->dsb->ref_count;
-    set_dsb_playing(*o->dsb, false);
+    {
+        Guard guard(_dsound_mutex);
+        set_dsb_playing(*o->dsb, false);
+        DSoundBuffer* const target = o->dsb.get();
+        for (size_t i = 0; i < _dsb_list.size(); ++i) {
+            if (_dsb_list[i] == target) {
+                _dsb_list[i] = _dsb_list.back();
+                _dsb_list.pop_back();
+                break;
+            }
+        }
+    }
     if (o->dsb->data_va) (void)vm_free(o->dsb->data_va);
     if (o->dsb->com_va) (void)heap_free(o->dsb->com_va);
     for (size_t i = 0; i < _dsb_handles.size(); ++i) {
@@ -2017,15 +2225,18 @@ uint32_t Win::dx_dsb_get_caps(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::dx_dsb_get_pos(Machine&, abi::x86::VmRegs& regs) {
-    mix_dsound_audio();
     const uint32_t h        = com_object_handle(arg(regs, 0));
     const uint32_t p_play   = arg(regs, 1);
     const uint32_t p_write  = arg(regs, 2);
     HandleObj* o = get_handle(h, HandleKind::kDSBuffer);
     if (!o || !o->dsb) return kDdErrInvalid;
-    const uint32_t sz = o->dsb->size ? o->dsb->size : 1u;
-    const uint32_t play = o->dsb->play_pos % sz;
-    const uint32_t write = (play + 1024u) % sz;
+    uint32_t play = 0u, write = 0u;
+    {
+        Guard guard(_dsound_mutex);
+        const uint32_t sz = o->dsb->size ? o->dsb->size : 1u;
+        play = o->dsb->play_pos % sz;
+        write = (play + 1024u) % sz;
+    }
     if (p_play)  wr32(p_play, play);
     if (p_write) wr32(p_write, write);
     return kDdOk;
@@ -2037,8 +2248,11 @@ uint32_t Win::dx_dsb_get_status(Machine&, abi::x86::VmRegs& regs) {
     HandleObj* o = get_handle(h, HandleKind::kDSBuffer);
     if (!o || !o->dsb || !out) return kDdErrInvalid;
     uint32_t st = 0;
-    if (o->dsb->playing) st |= kDsbStatusPlay;
-    if (o->dsb->playing && o->dsb->looping) st |= kDsbStatusLoop;
+    {
+        Guard guard(_dsound_mutex);
+        if (o->dsb->playing) st |= kDsbStatusPlay;
+        if (o->dsb->playing && o->dsb->looping) st |= kDsbStatusLoop;
+    }
     wr32(out, st);
     return kDdOk;
 }
@@ -2060,6 +2274,7 @@ uint32_t Win::dx_dsb_lock(Machine&, abi::x86::VmRegs& regs) {
         off = 0;
         bytes = sz;
     } else if (flags & 0x00000001u) { // DSBLOCK_FROMWRITECURSOR
+        Guard guard(_dsound_mutex);
         off = o->dsb->play_pos % sz;
     }
     if (off >= sz) off %= sz;
@@ -2078,9 +2293,13 @@ uint32_t Win::dx_dsb_play(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t flags = arg(regs, 3);
     HandleObj* o = get_handle(h, HandleKind::kDSBuffer);
     if (!o || !o->dsb) return kDdErrInvalid;
-    o->dsb->looping = (flags & kDsbPlayLooping) != 0u;
-    set_dsb_playing(*o->dsb, true);
-    mix_dsound_audio();
+    {
+        Guard guard(_dsound_mutex);
+        o->dsb->looping = (flags & kDsbPlayLooping) != 0u;
+        set_dsb_playing(*o->dsb, true);
+        if (!_dsound_started) start_dsound_worker();
+    }
+    _dsound_wake.signal(1);
     return kDdOk;
 }
 
@@ -2089,6 +2308,7 @@ uint32_t Win::dx_dsb_set_pos(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t pos = arg(regs, 1);
     HandleObj* o = get_handle(h, HandleKind::kDSBuffer);
     if (!o || !o->dsb) return kDdErrInvalid;
+    Guard guard(_dsound_mutex);
     o->dsb->play_pos = o->dsb->size ? (pos % o->dsb->size) : 0u;
     return kDdOk;
 }
@@ -2096,6 +2316,7 @@ uint32_t Win::dx_dsb_set_pos(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::dx_dsb_set_vol(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t h = com_object_handle(arg(regs, 0));
     if (HandleObj* o = get_handle(h, HandleKind::kDSBuffer); o && o->dsb) {
+        Guard guard(_dsound_mutex);
         o->dsb->volume_mb = static_cast<int32_t>(arg(regs, 1));
     }
     return kDdOk;
@@ -2104,6 +2325,7 @@ uint32_t Win::dx_dsb_set_vol(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::dx_dsb_set_pan(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t h = com_object_handle(arg(regs, 0));
     if (HandleObj* o = get_handle(h, HandleKind::kDSBuffer); o && o->dsb) {
+        Guard guard(_dsound_mutex);
         o->dsb->pan_mb = static_cast<int32_t>(arg(regs, 1));
     }
     return kDdOk;
@@ -2113,6 +2335,7 @@ uint32_t Win::dx_dsb_set_freq(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t h    = com_object_handle(arg(regs, 0));
     const uint32_t freq = arg(regs, 1);
     if (HandleObj* o = get_handle(h, HandleKind::kDSBuffer); o && o->dsb && freq >= 4000u && freq <= 96000u) {
+        Guard guard(_dsound_mutex);
         o->dsb->rate = freq;
     }
     return kDdOk;
@@ -2121,6 +2344,7 @@ uint32_t Win::dx_dsb_set_freq(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::dx_dsb_stop(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t h = com_object_handle(arg(regs, 0));
     if (HandleObj* o = get_handle(h, HandleKind::kDSBuffer); o && o->dsb) {
+        Guard guard(_dsound_mutex);
         set_dsb_playing(*o->dsb, false);
     }
     return kDdOk;
@@ -2455,6 +2679,7 @@ uint32_t Win::dx_dsb_set_format(Machine&, abi::x86::VmRegs& regs) {
     const uint16_t ch   = rd16(wfx_va + 2u);
     const uint32_t rate = rd32(wfx_va + 4u);
     const uint16_t bits = rd16(wfx_va + 14u);
+    Guard guard(_dsound_mutex);
     if (ch == 1u || ch == 2u) o->dsb->channels = ch;
     if (rate >= 4000u && rate <= 96000u) o->dsb->rate = rate;
     if (bits == 8u || bits == 16u) o->dsb->bits = bits;

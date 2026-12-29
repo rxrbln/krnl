@@ -61,7 +61,7 @@ void Machine::translate(bool on) {
     for (Cpu* c : _cpus) c->interpreter().translate(on && cpus() == 1);
 }
 
-void Machine::add_sound() { _sound = std::make_unique<Sb16>(_vm, _dma, &_pit, &_gus, _firmware); }
+void Machine::add_sound() { _sound = std::make_unique<Sb16>(_vm, _dma, &_pit, &_gus, _firmware, this); }
 
 // --- Interrupts ---
 
@@ -77,7 +77,7 @@ void Machine::update_lines() {
     set_irq(kIrqRtc, _rtc.irq());
     set_irq(kIrqAux, _ps2.aux_irq() || _mouse_irq);
     if (_sound) set_irq(_sound->irq_line(), _sound->irq());
-    set_irq(_gus.irq_line(), _gus.irq());
+    set_irq(_gus.irq_line(), _sound ? _sound->gus_irq() : _gus.irq());
     set_irq(Ide::kIrqLine, _ide.irq());
     set_irq(Fdc::kIrqLine, _fdc.irq());
     uint32_t pci = 0;
@@ -401,10 +401,16 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
             return true;
         }
         if (_sound && Gus::has(port)) {
-            const bool was_active = _gus.active();
-            const uint64_t now = _gus.needs_now(port, in) ? now_ns() : 0;
-            _gus.io(port, in, v, _dma, now);
-            if (!in && !was_active && _gus.active()) _sound->notify_extra(now ? now : now_ns());
+            bool wake = false;
+            {
+                Guard ag(_sound->mutex());
+                const bool was_active = _gus.active();
+                const uint64_t now = _gus.needs_now(port, in) ? now_ns() : 0;
+                _gus.io(port, in, v, _dma, now);
+                if (!in && !was_active && _gus.active()) _sound->notify_extra_locked(now ? now : now_ns()), wake = true;
+                else _sound->refresh_due_locked();
+            }
+            if (wake) _sound->wake_worker();
             return true;
         }
         if (port >= kCom1 && port < kCom1 + kUartRegs) {
@@ -443,8 +449,18 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
     if (_pics.io(port, in, v)) return true;
     if (port == kPort61 || (port >= kPitCh0 && port <= kPitCmd)) {
         const uint64_t now = now_ns();
-        const bool ok = _pit.io(port, in, v, now);
-        if (ok && !in && _sound && _pit.take_speaker_touched()) _sound->notify_speaker(now);
+        const bool lock_spk = _sound && (port == kPort61 || port == kPitCh2 || port == kPitCmd);
+        bool ok = false;
+        bool wake_spk = false;
+        if (lock_spk) {
+            Guard ag(_sound->mutex());
+            ok = _pit.io(port, in, v, now);
+            if (ok && !in && _pit.take_speaker_touched()) _sound->notify_speaker_locked(now), wake_spk = true;
+        } else {
+            ok = _pit.io(port, in, v, now);
+            if (ok && !in && _sound && _pit.take_speaker_touched()) _sound->notify_speaker(now);
+        }
+        if (wake_spk) _sound->wake_worker();
         return ok;
     }
     if (port == kPs2Data || port == kPs2Stat) {
@@ -453,8 +469,13 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
         return true;
     }
     if (Dma::has(port)) {
-        if (_sound && _sound->dma_active()) _sound->run(now_ns());
-        _dma.io(port, in, v);
+        if (_sound) {
+            Guard ag(_sound->mutex());
+            if (_sound->dma_active()) _sound->sync_dma_locked(now_ns());
+            _dma.io(port, in, v);
+        } else {
+            _dma.io(port, in, v);
+        }
         return true;
     }
     if (port == kCmosIndex || port == kCmosData) {

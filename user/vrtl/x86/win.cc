@@ -29,10 +29,12 @@ uint64_t monotonic_ns() {
 
 Win::Win(Vm& vm, Console& console, bool allow_window, bool allow_sound)
     : _vm(vm), _console(console), _allow_window(allow_window), _allow_sound(allow_sound) {
+    usr::ring_init(_audio_ring);
     _handles.emplace_back(); // slot 0 reserved (invalid handle)
 }
 
 Win::~Win() {
+    stop_dsound_worker();
     d3d_shutdown();
     destroy_gl_context();
     for (MappedView& mv : _mapped_views) {
@@ -548,12 +550,17 @@ uint32_t Win::emit_thunk_stub(uint32_t id, uint8_t arg_count, bool is_cdecl) {
     _next_thunk_va += 16u;
     uint8_t* p = _base + va;
     // B8 <id:u32>   mov eax, id
+    // [89 E1]       mov ecx, esp   (HW VT-x/SVM: passes guest ESP in r.rcx -> zero get_regs/set_regs!)
     // <trap>        int 0x80 / vmcall / vmmcall
     // C2 <n*4:u16>  ret n*4   (or C3 ret for cdecl / 0-arg)
     p[0] = 0xB8u;
     memcpy(p + 1, &id, 4u);
-    const uint8_t tlen = emit_trap_bytes(p + 5u);
-    const uint8_t off = static_cast<uint8_t>(5u + tlen);
+    uint8_t off = 5u;
+    if (_hw_vmx_svm) {
+        p[off++] = 0x89u;
+        p[off++] = 0xE1u;
+    }
+    off = static_cast<uint8_t>(off + emit_trap_bytes(p + off));
     if (!is_cdecl && arg_count > 0) {
         const uint16_t pop = static_cast<uint16_t>(arg_count * 4u);
         p[off] = 0xC2u;
@@ -566,12 +573,35 @@ uint32_t Win::emit_thunk_stub(uint32_t id, uint8_t arg_count, bool is_cdecl) {
     return va;
 }
 
+Win::ThunkMode Win::classify_thunk_mode(ApiFn fn) {
+    if (fn == &Win::k32_create_thread || fn == &Win::k32_exit_thread || fn == &Win::k32_load_library_a ||
+        fn == &Win::u32_set_focus || fn == &Win::u32_create_window_ex_a || fn == &Win::u32_get_message_a ||
+        fn == &Win::u32_dispatch_message_a || fn == &Win::u32_send_message_a || fn == &Win::u32_wait_message ||
+        fn == &Win::u32_msg_wait_for_multiple || fn == &Win::u32_call_wndproc_a ||
+        fn == &Win::u32_dialog_box_param_a || fn == &Win::u32_create_dialog_param_a || fn == &Win::u32_end_dialog ||
+        fn == &Win::u32_def_dlg_proc_a || fn == &Win::u32_is_dialog_message_a ||
+        fn == &Win::u32_set_dlg_item_text_a || fn == &Win::u32_get_dlg_item_text_a ||
+        fn == &Win::u32_send_dlg_item_msg_a || fn == &Win::u32_message_box_a || fn == &Win::u32_message_box_ex_a ||
+        fn == &Win::dx_dd_enum_display_modes || fn == &Win::dx_ddraw_enum_a || fn == &Win::dx_ddraw_enum_ex_a ||
+        fn == &Win::dx_di_enum_devices || fn == &Win::dx_d3d7_enum_devices || fn == &Win::dx_d3d7_enum_zbuffer ||
+        fn == &Win::d3d_dev_enum_tex_formats) {
+        return Win::ThunkMode::kFull;
+    }
+    if (fn == &Win::k32_sleep || fn == &Win::k32_enter_cs || fn == &Win::k32_wait_single ||
+        fn == &Win::k32_wait_multiple || fn == &Win::u32_peek_message_a) {
+        return Win::ThunkMode::kFullIfMt;
+    }
+    return Win::ThunkMode::kFast;
+}
+
 uint32_t Win::register_api(const char* dll, const char* name, uint16_t ordinal, uint8_t arg_count, ApiFn fn, bool is_cdecl) {
     const uint32_t id = static_cast<uint32_t>(_thunks.size());
     const uint32_t stub = emit_thunk_stub(id, arg_count, is_cdecl);
     if (!stub) return 0;
     const std::string dl = to_lower(dll);
-    _thunks.push_back({dl, name ? name : "", ordinal, arg_count, is_cdecl, stub, fn});
+    _thunks.push_back({dl, name ? name : "", ordinal, arg_count, is_cdecl, classify_thunk_mode(fn), stub, fn});
+    if (fn == &Win::k32_tls_alloc) _tls_alloc_id = id;
+    else if (fn == &Win::k32_tls_free) _tls_free_id = id;
     if (name && *name) _api_by_name[dl + "!" + name] = stub;
     if (ordinal != 0) _api_by_ord[dl + "#" + std::to_string(ordinal)] = stub;
     return stub;
@@ -581,8 +611,91 @@ uint32_t Win::register_com_method(const char* label, uint8_t arg_count, ApiFn fn
     const uint32_t id = static_cast<uint32_t>(_thunks.size());
     const uint32_t stub = emit_thunk_stub(id, arg_count, false);
     if (!stub) return 0;
-    _thunks.push_back({"com", label ? label : "", 0, arg_count, false, stub, fn});
+    _thunks.push_back({"com", label ? label : "", 0, arg_count, false, classify_thunk_mode(fn), stub, fn});
     return stub;
+}
+
+void Win::register_fast_stubs() {
+    // Pure 32-bit in-guest machine-code fast-path stubs (0 VM exits, 0 JIT bailouts)
+    static constexpr uint8_t kGetCurPidCode[] = {
+        0x64, 0xA1, 0x20, 0x00, 0x00, 0x00, // mov eax, fs:[0x20] (TEB.ClientId.UniqueProcess)
+        0xC3                                // ret
+    };
+    static constexpr uint8_t kSetLastErrorCode[] = {
+        0x8B, 0x44, 0x24, 0x04,             // mov eax, [esp+4]
+        0x64, 0xA3, 0x34, 0x00, 0x00, 0x00, // mov fs:[0x34], eax (TEB.LastErrorValue)
+        0xC2, 0x04, 0x00                    // ret 4
+    };
+    static constexpr uint8_t kInterlockedXaddCode[] = {
+        0x8B, 0x4C, 0x24, 0x04,             // mov ecx, [esp+4] (Addend)
+        0x8B, 0x44, 0x24, 0x08,             // mov eax, [esp+8] (Value)
+        0xF0, 0x0F, 0xC1, 0x01,             // lock xadd [ecx], eax -> eax = initial *Addend
+        0xC2, 0x08, 0x00                    // ret 8
+    };
+    static constexpr uint8_t kInterlockedCmpxchgCode[] = {
+        0x8B, 0x4C, 0x24, 0x04,             // mov ecx, [esp+4]  (Destination)
+        0x8B, 0x54, 0x24, 0x08,             // mov edx, [esp+8]  (Exchange)
+        0x8B, 0x44, 0x24, 0x0C,             // mov eax, [esp+12] (Comperand)
+        0xF0, 0x0F, 0xB1, 0x11,             // lock cmpxchg [ecx], edx
+        0xC2, 0x0C, 0x00                    // ret 12
+    };
+    (void)register_native_stub("kernel32.dll", "GetCurrentProcessId", kGetCurPidCode, sizeof(kGetCurPidCode));
+    (void)register_native_stub("kernel32.dll", "SetLastError", kSetLastErrorCode, sizeof(kSetLastErrorCode));
+    (void)register_native_stub("kernel32.dll", "InterlockedExchangeAdd", kInterlockedXaddCode, sizeof(kInterlockedXaddCode));
+    (void)register_native_stub("kernel32.dll", "InterlockedCompareExchange", kInterlockedCmpxchgCode, sizeof(kInterlockedCmpxchgCode));
+
+    // TlsGetValue fast path for index < 64: clear fs:[0x34], read fs:[0xE10 + idx*4]; jae fallback thunk on idx >= 64
+    if (const auto it = _api_by_name.find("kernel32.dll!TlsGetValue"); it != _api_by_name.end()) {
+        const uint32_t fallback_va = it->second;
+        uint8_t code[] = {
+            0x8B, 0x4C, 0x24, 0x04,                   // mov ecx, [esp+4]
+            0x83, 0xF9, 0x40,                         // cmp ecx, 64
+            0x0F, 0x83, 0x00, 0x00, 0x00, 0x00,       // jae fallback_va (rel32 at +9, next ip at +13)
+            0x31, 0xC0,                               // xor eax, eax
+            0x64, 0xA3, 0x34, 0x00, 0x00, 0x00,       // mov fs:[0x34], eax (clear LastError)
+            0x64, 0x8B, 0x04, 0x8D, 0x10, 0x0E, 0x00, 0x00, // mov eax, fs:[ecx*4 + 0xE10]
+            0xC2, 0x04, 0x00                          // ret 4
+        };
+        const uint32_t stub_va = (_next_thunk_va + 15u) & ~15u;
+        if (stub_va + sizeof(code) <= kThunkLimitVa) {
+            const int32_t rel = static_cast<int32_t>(fallback_va - (stub_va + 13u));
+            memcpy(code + 9u, &rel, 4u);
+            (void)register_native_stub("kernel32.dll", "TlsGetValue", code, sizeof(code));
+        }
+    }
+    // TlsSetValue fast path for index < 64: write fs:[0xE10 + idx*4], return 1; jae fallback thunk on idx >= 64
+    if (const auto it = _api_by_name.find("kernel32.dll!TlsSetValue"); it != _api_by_name.end()) {
+        const uint32_t fallback_va = it->second;
+        uint8_t code[] = {
+            0x8B, 0x4C, 0x24, 0x04,                   // mov ecx, [esp+4]
+            0x83, 0xF9, 0x40,                         // cmp ecx, 64
+            0x0F, 0x83, 0x00, 0x00, 0x00, 0x00,       // jae fallback_va (rel32 at +9, next ip at +13)
+            0x8B, 0x44, 0x24, 0x08,                   // mov eax, [esp+8]
+            0x64, 0x89, 0x04, 0x8D, 0x10, 0x0E, 0x00, 0x00, // mov fs:[ecx*4 + 0xE10], eax
+            0xB8, 0x01, 0x00, 0x00, 0x00,             // mov eax, 1
+            0xC2, 0x08, 0x00                          // ret 8
+        };
+        const uint32_t stub_va = (_next_thunk_va + 15u) & ~15u;
+        if (stub_va + sizeof(code) <= kThunkLimitVa) {
+            const int32_t rel = static_cast<int32_t>(fallback_va - (stub_va + 13u));
+            memcpy(code + 9u, &rel, 4u);
+            (void)register_native_stub("kernel32.dll", "TlsSetValue", code, sizeof(code));
+        }
+    }
+}
+
+void Win::sync_tls_teb(uint32_t id, uint32_t ret, uint32_t arg0) {
+    uint32_t idx = ~0u;
+    if (id == _tls_alloc_id && ret < 64u) idx = ret;
+    else if (id == _tls_free_id && ret != 0u && arg0 < 64u) idx = arg0;
+    if (idx >= 64u) return;
+    if (_threads.empty()) {
+        wr32(kTebVa + 0xE10u + idx * 4u, 0u);
+    } else {
+        for (const GuestThread& t : _threads) {
+            if (t.teb_va) wr32(t.teb_va + 0xE10u + idx * 4u, 0u);
+        }
+    }
 }
 
 uint32_t Win::alloc_com_vtable(const std::vector<uint32_t>& method_stubs) {
@@ -652,6 +765,12 @@ void Win::set_last_error(uint32_t err) {
     _last_error = err;
     const uint32_t teb = (_cur_thread < _threads.size() && _threads[_cur_thread].teb_va) ? _threads[_cur_thread].teb_va : kTebVa;
     wr32(teb + 0x34u, err); // TEB.LastErrorValue
+}
+
+uint32_t Win::last_error() const {
+    if (!_base) return _last_error;
+    const uint32_t teb = (_cur_thread < _threads.size() && _threads[_cur_thread].teb_va) ? _threads[_cur_thread].teb_va : kTebVa;
+    return rd32(teb + 0x34u);
 }
 
 bool Win::user_segment(uint16_t sel, abi::x86::VmSeg& out) const {
@@ -919,6 +1038,7 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
     register_d3d();
     register_compat();
     register_dialogs();
+    register_fast_stubs();
 
     // Load the main PE32 executable (and any guest DLLs it imports, e.g. Storm.dll)
     std::string exe_base_name = slash == std::string::npos ? _exe_path : _exe_path.substr(slash + 1u);
@@ -1017,7 +1137,7 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
         _window = std::make_unique<Window>(_vm.ring(), exe_base_name.c_str());
     }
     if (_allow_sound && SoundOut::available()) {
-        _sound = std::make_unique<SoundOut>(_vm.ring());
+        _sound = std::make_unique<SoundOut>(_audio_ring);
     }
 
     return machine.cpu(0).set_regs(r);
@@ -1163,7 +1283,7 @@ bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force) {
     cur.regs = regs;
     cur.cb_frames = std::move(_cb_frames);
     cur.tls_vals = std::move(_tls_vals);
-    cur.last_error = _last_error;
+    cur.last_error = cur.teb_va ? rd32(cur.teb_va + 0x34u) : _last_error;
 
     // Switch to next thread
     _cur_thread = next;
@@ -1172,7 +1292,7 @@ bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force) {
     regs.fs = {nxt.fs_sel, _fs_attrib, 0x00000FFFu, nxt.teb_va};
     _cb_frames = std::move(nxt.cb_frames);
     _tls_vals = std::move(nxt.tls_vals);
-    _last_error = nxt.last_error;
+    _last_error = nxt.teb_va ? rd32(nxt.teb_va + 0x34u) : nxt.last_error;
     return true;
 }
 
@@ -1219,9 +1339,10 @@ bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/
     const size_t depth_before = _cb_frames.size();
     const size_t thr_before = _cur_thread;
     const size_t dlg_before = _dlg_stack.size();
-    const uint32_t a0 = _trace ? arg(regs, 0) : 0u;
+    const uint32_t a0 = (_trace || id == _tls_free_id) ? arg(regs, 0) : 0u;
     const uint32_t a1 = _trace ? arg(regs, 1) : 0u;
     const uint32_t ret = (this->*_thunks[id].fn)(machine, regs);
+    if (id == _tls_alloc_id || id == _tls_free_id) sync_tls_teb(id, ret, a0);
     if (_trace) {
         const ThunkEntry& te = _thunks[id];
         if (te.name != "EnterCriticalSection" && te.name != "LeaveCriticalSection" &&
@@ -1257,6 +1378,56 @@ bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/
     }
     if (machine.stopped()) return false;
     return true;
+}
+
+int Win::user_syscall_fast(Machine& machine, abi::x86::VmRun& run) {
+    if (!_hw_vmx_svm) return 0;
+    const uint32_t id = static_cast<uint32_t>(run.rax);
+    if (id >= _thunks.size()) return 0; // sentinel (callback return / thread exit / dialog loop) or invalid
+    const ThunkEntry& te = _thunks[id];
+    if (!te.fn || te.mode == ThunkMode::kFull) return 0;
+    if (te.mode == ThunkMode::kFullIfMt && (_threads.size() > 1u || _kbd_hook_va != 0u)) return 0;
+    if (_threads.size() > 1u && ((_api_slice_ticks + 1u) & 31u) == 0u) return 0;
+    if (!_mm_timers.empty() && !_in_mm_timer && _cur_thread == 0u && _dlg_stack.empty()) {
+        const uint32_t now = tick_ms();
+        for (const MmTimer& mt : _mm_timers) {
+            if (static_cast<int32_t>(now - mt.next_fire_ms) >= 0) return 0;
+        }
+    }
+
+    abi::x86::VmRegs tmp{};
+    tmp.rax = run.rax;
+    tmp.rsp = static_cast<uint32_t>(run.rcx);
+    tmp.rip = run.rip;
+    const uint32_t a0 = (_trace || id == _tls_free_id) ? arg(tmp, 0) : 0u;
+    const uint32_t a1 = _trace ? arg(tmp, 1) : 0u;
+    const uint32_t ret = (this->*te.fn)(machine, tmp);
+    if (id == _tls_alloc_id || id == _tls_free_id) sync_tls_teb(id, ret, a0);
+    if (_trace) {
+        if (te.name != "EnterCriticalSection" && te.name != "LeaveCriticalSection" &&
+            te.name != "InitializeCriticalSection" && (_trace >= 3u || te.name != "toupper")) {
+            if (te.name == "CreateFileA" || te.name == "GetFileAttributesA" ||
+                te.name == "GetDriveTypeA" || te.name == "LoadLibraryA" ||
+                te.name == "GetModuleHandleA" || te.name == "FindFirstFileA") {
+                fprintf(stderr, "win: %s!%s(\"%s\", 0x%x) -> 0x%x\n",
+                        te.dll.c_str(), te.name.c_str(), a0 ? read_cstr(a0, 128u).c_str() : "", a1, ret);
+            } else if (te.name == "RegOpenKeyExA" || te.name == "RegCreateKeyExA" ||
+                       te.name == "RegQueryValueExA" || te.name == "RegSetValueExA") {
+                fprintf(stderr, "win: %s!%s(0x%x, \"%s\") -> 0x%x\n",
+                        te.dll.c_str(), te.name.c_str(), a0, a1 ? read_cstr(a1, 128u).c_str() : "", ret);
+            } else if (te.name == "ReadFile" && _trace >= 2u) {
+                fprintf(stderr, "win: kernel32.dll!ReadFile(h=0x%x, dst=0x%x, want=0x%x, ovl=0x%x) -> 0x%x\n",
+                        a0, a1, arg(tmp, 2), arg(tmp, 4), ret);
+            } else if (_trace >= 2u || (te.name != "SetFilePointer" && te.name != "ReadFile")) {
+                fprintf(stderr, "win: %s!%s(0x%x, 0x%x) -> 0x%x\n", te.dll.c_str(), te.name.c_str(), a0, a1, ret);
+            }
+        }
+    }
+    if (_threads.size() > 1u) ++_api_slice_ticks;
+    if (machine.stopped()) return -1;
+    run.rax = ret;
+    run.flags |= abi::x86::kVmRunGprs;
+    return 1;
 }
 
 } // namespace vrtl

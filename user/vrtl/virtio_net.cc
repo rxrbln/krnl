@@ -61,9 +61,16 @@ VirtioNet* VirtioNet::user(Vm& vm, uint32_t lanes, const uint8_t* mac, usr::Vec<
     return card;
 }
 
-VirtioNet* VirtioNet::bridged(Vm& vm, const uint8_t* mac, const char* interface) {
-    VirtioNet* card = new VirtioNet(vm, 1, 0, mac);
-    if ((card->_lanes[0].net = Bridge::open(card->_lanes[0], interface)) != nullptr) return card;
+VirtioNet* VirtioNet::bridged(Vm& vm, const uint8_t* mac, const char* interface, uint32_t lanes) {
+    if (!lanes) lanes = 1;
+    if (lanes > kMaxLanes) lanes = kMaxLanes;
+    VirtioNet* card = new VirtioNet(vm, lanes, kVirtioNetFCsum | kVirtioNetFGuestCsum | kVirtioNetFHostTso4 | kVirtioNetFGuestTso4, mac);
+    Bridge* bridge = Bridge::open(card->_lanes[0], interface);
+    if (bridge) {
+        card->_lanes[0].net = bridge;
+        card->_lanes[0].bridge = bridge;
+        return card;
+    }
     delete card;
     return nullptr;
 }
@@ -91,7 +98,7 @@ void VirtioNet::reset() {
         Guard guard(_lanes[i].mutex);
         ++_lanes[i].resets; // the descriptors of its poll() are gone
         _lanes[i].sent_queues = 0;
-        _lanes[i].net->reset();
+        if (_lanes[i].net) _lanes[i].net->reset();
         Guard tx_guard(_lanes[i].tx_mutex);
         _lanes[i].pending_tx.clear();
         for (const PendingAccept& a : _lanes[i].pending_accepts) close(a.fd);
@@ -156,59 +163,126 @@ void VirtioNet::accept_connections(const pollfd* fds) {
 }
 
 // Returns whether more frames wait. Releases tx_queue.mutex before delivering frames.
-bool VirtioNet::transmit(Lane& lane, Chain& chain, TxBatch& local_tx, TxBatch& scratch) {
+// For contiguous single-lane or local-flow frames, records direct guest-RAM pointers in local_frames
+// and defers returning their descriptor heads until after delivery (finish_tx), avoiding TxBatch copies.
+bool VirtioNet::transmit(Lane& lane, Chain& chain, TxBatch& local_tx, std::vector<LocalTxFrame>& local_frames, std::vector<uint16_t>& deferred_heads, TxBatch& scratch) {
     constexpr size_t kEthBytes = 14, kMaxTxFrame = 65535u + kEthBytes, kMaxBatchBytes = 2u << 20;
     const uint32_t i = lane.index * 2u + 1u;
     const size_t hdr = header();
     const bool single_lane = _lane_count == 1;
-    TxBatch& dst = single_lane ? local_tx : scratch;
-    dst.clear();
+    const bool need_hdr = !lane.nat;
+    local_tx.clear();
+    local_frames.clear();
+    deferred_heads.clear();
+    scratch.clear();
+    if (!single_lane) {
+        for (uint32_t target = 0; target < _lane_count; ++target) lane.remote_scratch[target].clear();
+    }
+    auto reserve_buf = [&](std::vector<uint8_t>& buf, size_t need) {
+        if (need > buf.capacity()) {
+            const size_t doubled = buf.capacity() ? buf.capacity() * 2u : 65536u;
+            const size_t cap = doubled > kMaxBatchBytes ? kMaxBatchBytes : doubled;
+            buf.reserve(need > cap ? need : cap);
+        }
+    };
     bool more = false;
+    bool has_remote = false;
     {
         Virtqueue& q = queue(i);
         Guard guard(q.mutex);
         const uint32_t limit = q.size;
         bool any = false;
-        for (uint32_t count = 0; count < limit && dst.data.size() < kMaxBatchBytes && running() && q.pop(_vm, chain); ++count, any = true) {
-            if (chain.readable() > hdr) {
-                const size_t bytes = chain.readable() - hdr;
-                if (bytes <= kMaxTxFrame) {
-                    const size_t base = dst.data.size(), need = base + bytes;
-                    if (need > dst.data.capacity()) {
-                        const size_t doubled = dst.data.capacity() ? dst.data.capacity() * 2u : 65536u;
-                        const size_t cap = doubled > kMaxBatchBytes ? kMaxBatchBytes : doubled;
-                        dst.data.reserve(need > cap ? need : cap);
-                    }
-                    dst.data.resize(need);
-                    chain.read(hdr, dst.data.data() + base, bytes);
-                    dst.ends.push_back(static_cast<uint32_t>(need));
-                }
+        size_t batch_bytes = 0;
+        for (uint32_t count = 0; count < limit && batch_bytes < kMaxBatchBytes && running() && q.pop(_vm, chain); ++count, any = true) {
+            if (chain.readable() <= hdr) {
+                q.put(_vm, chain.head(), 0);
+                continue;
             }
+            const size_t bytes = chain.readable() - hdr;
+            if (bytes > kMaxTxFrame) {
+                q.put(_vm, chain.head(), 0);
+                continue;
+            }
+            VirtioNetHdr nhdr{};
+            if (need_hdr) (void)chain.get(0, nhdr);
+            const uint8_t* direct_ptr = nullptr;
+            size_t direct_len = 0;
+            uint32_t spans = 0;
+            chain.each(false, hdr, bytes, [&](uint8_t* data, size_t part) {
+                if (spans++ == 0u) {
+                    direct_ptr = data;
+                    direct_len = part;
+                    return true;
+                }
+                return false;
+            });
+            const bool contiguous = (spans == 1u && direct_len == bytes);
+            if (contiguous) {
+                const uint32_t target = single_lane ? lane.index : (!lane.nat ? 0u : Nat::hash(direct_ptr, bytes) % _lane_count);
+                if (target == lane.index) {
+                    local_frames.push_back({direct_ptr, 0u, static_cast<uint32_t>(bytes), nhdr});
+                    deferred_heads.push_back(chain.head());
+                    batch_bytes += bytes;
+                    continue;
+                }
+                const size_t base = scratch.data.size(), need = base + bytes;
+                reserve_buf(scratch.data, need);
+                scratch.data.resize(need);
+                memcpy(scratch.data.data() + base, direct_ptr, bytes);
+                lane.remote_scratch[target].push_back({static_cast<uint32_t>(base), static_cast<uint32_t>(bytes), nhdr});
+                has_remote = true;
+                batch_bytes += bytes;
+                q.put(_vm, chain.head(), 0);
+                continue;
+            }
+            if (single_lane || !lane.nat) {
+                const uint32_t target = single_lane ? lane.index : 0u;
+                if (target == lane.index) {
+                    const size_t base = local_tx.data.size(), need = base + bytes;
+                    reserve_buf(local_tx.data, need);
+                    local_tx.data.resize(need);
+                    chain.read(hdr, local_tx.data.data() + base, bytes);
+                    local_frames.push_back({nullptr, static_cast<uint32_t>(base), static_cast<uint32_t>(bytes), nhdr});
+                } else {
+                    const size_t base = scratch.data.size(), need = base + bytes;
+                    reserve_buf(scratch.data, need);
+                    scratch.data.resize(need);
+                    chain.read(hdr, scratch.data.data() + base, bytes);
+                    lane.remote_scratch[target].push_back({static_cast<uint32_t>(base), static_cast<uint32_t>(bytes), nhdr});
+                    has_remote = true;
+                }
+                batch_bytes += bytes;
+                q.put(_vm, chain.head(), 0);
+                continue;
+            }
+            const size_t base = scratch.data.size(), need = base + bytes;
+            reserve_buf(scratch.data, need);
+            scratch.data.resize(need);
+            chain.read(hdr, scratch.data.data() + base, bytes);
+            const uint32_t target = Nat::hash(scratch.data.data() + base, bytes) % _lane_count;
+            if (target == lane.index) {
+                const size_t lbase = local_tx.data.size(), lneed = lbase + bytes;
+                reserve_buf(local_tx.data, lneed);
+                local_tx.data.resize(lneed);
+                memcpy(local_tx.data.data() + lbase, scratch.data.data() + base, bytes);
+                local_frames.push_back({nullptr, static_cast<uint32_t>(lbase), static_cast<uint32_t>(bytes), nhdr});
+                scratch.data.resize(base);
+            } else {
+                lane.remote_scratch[target].push_back({static_cast<uint32_t>(base), static_cast<uint32_t>(bytes), nhdr});
+                has_remote = true;
+            }
+            batch_bytes += bytes;
             q.put(_vm, chain.head(), 0);
         }
-        if (any) {
-            q.publish(_vm);
-            if (running()) interrupt(i);
+        if (deferred_heads.empty()) {
+            if (any) {
+                q.publish(_vm);
+                if (running()) interrupt(i);
+            }
+            more = running() && q.ask(_vm, true);
         }
-        more = running() && q.ask(_vm, true);
     }
-    if (single_lane) return more;
-    for (uint32_t target = 0; target < _lane_count; ++target) lane.remote_scratch[target].clear();
-    uint32_t start = 0;
-    for (const uint32_t end : scratch.ends) {
-        const uint8_t* const ptr = scratch.data.data() + start;
-        const uint32_t len = end - start;
-        const uint32_t target = Nat::hash(ptr, len) % _lane_count;
-        if (target == lane.index) {
-            const size_t base = local_tx.data.size();
-            local_tx.data.resize(base + len);
-            memcpy(local_tx.data.data() + base, ptr, len);
-            local_tx.ends.push_back(static_cast<uint32_t>(base + len));
-        } else {
-            lane.remote_scratch[target].push_back({start, len});
-        }
-        start = end;
-    }
+    if (!has_remote) return more;
     for (uint32_t target = 0; target < _lane_count; ++target) {
         if (target == lane.index || lane.remote_scratch[target].empty()) continue;
         Lane& to = _lanes[target];
@@ -223,6 +297,7 @@ bool VirtioNet::transmit(Lane& lane, Chain& chain, TxBatch& local_tx, TxBatch& s
                     to.pending_tx.data.resize(base + s.len);
                     memcpy(to.pending_tx.data.data() + base, ptr, s.len);
                     to.pending_tx.ends.push_back(static_cast<uint32_t>(base + s.len));
+                    to.pending_tx.hdrs.push_back(s.hdr);
                     wake = true;
                 }
             }
@@ -230,6 +305,17 @@ bool VirtioNet::transmit(Lane& lane, Chain& chain, TxBatch& local_tx, TxBatch& s
         if (wake) to.waker.wake();
     }
     return more;
+}
+
+bool VirtioNet::finish_tx(Lane& lane, const std::vector<uint16_t>& deferred_heads) {
+    const uint32_t i = lane.index * 2u + 1u;
+    Virtqueue& q = queue(i);
+    Guard guard(q.mutex);
+    if (!running()) return false;
+    for (const uint16_t head : deferred_heads) q.put(_vm, head, 0);
+    q.publish(_vm);
+    interrupt(i);
+    return q.ask(_vm, true);
 }
 
 void VirtioNet::Lane::flush_rx(bool include_current) {
@@ -255,6 +341,8 @@ void VirtioNet::Lane::flush_rx(bool include_current) {
 void VirtioNet::Lane::work() {
     Chain chain;
     TxBatch local_tx, scratch, remote_tx;
+    std::vector<LocalTxFrame> local_frames;
+    std::vector<uint16_t> deferred_heads;
     std::vector<PendingAccept> accepts;
     usr::Vec<pollfd> fds;
     bool wake_in = false, first_iter = true;
@@ -268,49 +356,55 @@ void VirtioNet::Lane::work() {
         const size_t listeners = index == 0 ? card->_ports.size() : 0;
         for (size_t i = 0; i < listeners; ++i) fds.push({card->_ports[i].fd, POLLIN, 0});
         if (index == 0 && card->_lane_count > 1 && card->running()) card->control();
-        local_tx.clear();
-        const bool more = card->running() && card->transmit(*this, chain, local_tx, scratch);
-        remote_tx.clear();
-        accepts.clear();
-        {
-            Guard tx_guard(tx_mutex);
-            remote_tx.data.swap(pending_tx.data);
-            remote_tx.ends.swap(pending_tx.ends);
-            accepts.swap(pending_accepts);
-        }
+        bool more = false;
         uint64_t due = kNever;
         uint32_t seen = 0;
         {
             Guard guard(mutex);
+            remote_tx.clear();
+            accepts.clear();
+            {
+                Guard tx_guard(tx_mutex);
+                remote_tx.data.swap(pending_tx.data);
+                remote_tx.ends.swap(pending_tx.ends);
+                remote_tx.hdrs.swap(pending_tx.hdrs);
+                accepts.swap(pending_accepts);
+            }
             if (card->running()) {
+                more = card->transmit(*this, chain, local_tx, local_frames, deferred_heads, scratch);
                 for (const PendingAccept& a : accepts) {
                     if (nat) nat->accept(a.fd, a.guest_port, a.remote, a.remote_port);
                     else close(a.fd);
                 }
-                const bool has_tx = !local_tx.ends.empty() || !remote_tx.ends.empty();
+                const bool has_tx = !local_frames.empty() || !remote_tx.ends.empty();
                 if (nat && has_tx) nat->set_now(now_ns());
+                for (const LocalTxFrame& f : local_frames) {
+                    const uint8_t* const ptr = f.direct_ptr ? f.direct_ptr : (local_tx.data.data() + f.offset);
+                    if (nat) nat->input_at(ptr, f.len);
+                    else if (bridge) bridge->input_offload(ptr, f.len, f.hdr);
+                    else if (net) net->input(ptr, f.len);
+                }
                 uint32_t pos = 0;
-                for (const uint32_t end : local_tx.ends) {
-                    if (nat) nat->input_at(local_tx.data.data() + pos, end - pos);
-                    else net->input(local_tx.data.data() + pos, end - pos);
+                for (size_t idx = 0; idx < remote_tx.ends.size(); ++idx) {
+                    const uint32_t end = remote_tx.ends[idx];
+                    const uint8_t* const ptr = remote_tx.data.data() + pos;
+                    const size_t len = end - pos;
+                    if (nat) nat->input_at(ptr, len);
+                    else if (bridge) bridge->input_offload(ptr, len, idx < remote_tx.hdrs.size() ? remote_tx.hdrs[idx] : VirtioNetHdr{});
+                    else if (net) net->input(ptr, len);
                     pos = end;
                 }
-                pos = 0;
-                for (const uint32_t end : remote_tx.ends) {
-                    if (nat) nat->input_at(remote_tx.data.data() + pos, end - pos);
-                    else net->input(remote_tx.data.data() + pos, end - pos);
-                    pos = end;
-                }
+                if (!deferred_heads.empty()) more = card->finish_tx(*this, deferred_heads);
                 if (has_tx || !accepts.empty() || was_woken) {
-                    net->flush();
+                    if (net) net->flush();
                     flush_rx(true);
                 }
             } else {
                 for (const PendingAccept& a : accepts) close(a.fd);
             }
-            net->add_fds(fds);
+            if (net) net->add_fds(fds);
             seen = resets;
-            due = net->deadline();
+            due = net ? net->deadline() : kNever;
         }
         const uint64_t now = now_ns();
         int ms = -1;
@@ -344,7 +438,7 @@ void VirtioNet::Lane::work() {
                     nat->service(ready, end, svc_now);
                     flush_rx(false);
                 }
-            } else if (sock_ready) {
+            } else if (net && sock_ready) {
                 net->service(ready, now_ns());
                 flush_rx(false);
             }
@@ -421,7 +515,7 @@ bool VirtioNet::Lane::send(const Frame& f) {
     if (f.checksum_at) {
         constexpr uint16_t kTcpChecksum = 16;
         h.flags = kVirtioNetHdrNeedsCsum, h.csum_start = f.checksum_at, h.csum_offset = kTcpChecksum;
-    } else if (completes_checksums()) {
+    } else if (nat && completes_checksums()) {
         h.flags = kVirtioNetHdrDataValid;
     }
     if (f.segment) h.gso_type = kVirtioNetGsoTcp4, h.gso_size = f.segment, h.hdr_len = static_cast<uint16_t>(f.head_bytes);

@@ -24,6 +24,7 @@ Machine::Stop Machine::run() {
     _clock.start(_tsc_khz);
     _pics.set_level(_pci.level_irqs());
     _apic ? run_cpus() : run_alone();
+    if (_sound) _sound->stop_worker();
     flush_output();
     return _stop;
 }

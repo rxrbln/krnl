@@ -1359,7 +1359,16 @@ static int32_t shm_give_back(Task* t, const kern::ShmRef& r, size_t first, size_
     const size_t page_sz = g_boot->page_size;
     {
         kern::SpinLockGuard mm_guard(process_of(t).mm_lock);
-        for (size_t p = first; p < first + pages; ++p) g_hal->aspace_map_page(t->aspace, r.va + p * page_sz, 0, 0);
+        for (size_t p = first; p < first + pages;) {
+            const hal::VirtAddr pva = r.va + static_cast<hal::VirtAddr>(p) * page_sz;
+            if (g_hal->aspace_map_huge && (pva & (kHugePageSize - 1u)) == 0 && (first + pages) - p >= kHugePages &&
+                g_hal->aspace_map_huge(t->aspace, pva, 0, 0)) {
+                p += kHugePages;
+                continue;
+            }
+            g_hal->aspace_map_page(t->aspace, pva, 0, 0);
+            ++p;
+        }
     }
     tlb_shootdown_broadcast(t->aspace);
     if (!vm_unmap_shm(r.id, first, pages)) return abi::kErrNoMem;
@@ -1618,8 +1627,15 @@ int32_t handle_shm_unmap(Task* t, const abi::Sqe& sqe) {
             invalidate_pinned_rings(process_of(t), va, va + static_cast<hal::VirtAddr>(np * page_sz));
             {
                 kern::SpinLockGuard mm_guard(process_of(t).mm_lock);
-                for (size_t p = 0; p < np; ++p) {
-                    g_hal->aspace_map_page(t->aspace, va + p * page_sz, 0, 0);
+                for (size_t p = 0; p < np;) {
+                    const hal::VirtAddr pva = va + static_cast<hal::VirtAddr>(p) * page_sz;
+                    if (g_hal->aspace_map_huge && (pva & (kHugePageSize - 1u)) == 0 && np - p >= kHugePages &&
+                        g_hal->aspace_map_huge(t->aspace, pva, 0, 0)) {
+                        p += kHugePages;
+                        continue;
+                    }
+                    g_hal->aspace_map_page(t->aspace, pva, 0, 0);
+                    ++p;
                 }
             }
             tlb_shootdown_broadcast(t->aspace);
@@ -2389,6 +2405,15 @@ int32_t handle_unmap(Task* t, const abi::Sqe& sqe) {
     return abi::kErrInval;
 }
 
+static void flush_protect_tlb(const Task& m, hal::AspaceId aspace) {
+    // Single-threaded process: no other CPU can have this address space loaded, so flush only the local TLB.
+    if (m.threads == 0) {
+        if (g_hal && g_hal->tlb_flush_cpu) g_hal->tlb_flush_cpu();
+        return;
+    }
+    tlb_shootdown_broadcast(aspace);
+}
+
 int32_t handle_protect(Task* t, const abi::Sqe& sqe) {
     const uint32_t page_sz = g_boot->page_size;
     if (sqe.len == 0 || (sqe.addr & (page_sz - 1u)) != 0) {
@@ -2447,7 +2472,7 @@ int32_t handle_protect(Task* t, const abi::Sqe& sqe) {
                     right.file_off += static_cast<uint32_t>(cut - vmas[i].start);
                 }
                 if (!vmas.insert(i + 1u, right)) {
-                    if (updated > 0) tlb_shootdown_broadcast(t->aspace);
+                    if (updated > 0) flush_protect_tlb(m, t->aspace);
                     return abi::kErrNoMem;
                 }
                 vmas[i].end = cut;
@@ -2535,7 +2560,7 @@ int32_t handle_protect(Task* t, const abi::Sqe& sqe) {
         }
     }
     if (updated > 0) {
-        tlb_shootdown_broadcast(t->aspace);
+        flush_protect_tlb(m, t->aspace);
         return abi::kErrOk;
     }
     return abi::kErrInval;
@@ -3004,7 +3029,7 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     return static_cast<int32_t>(t.id);
 }
 
-// Maps a page of a lazy object, and the ones around it that are present.
+// Maps a page of a lazy object, and the ones around it that are present (or a whole 2 MiB huge page when contiguous).
 static PageFault fault_shm_page(Task* t, const kern::ShmRef& r, hal::VirtAddr page_va) {
     constexpr size_t kAround = 16;
     const size_t page_sz = g_boot->page_size, page = static_cast<size_t>(page_va - r.va) / page_sz;
@@ -3016,6 +3041,41 @@ static PageFault fault_shm_page(Task* t, const kern::ShmRef& r, hal::VirtAddr pa
     if (g_hal->aspace_query_page(t->aspace, page_va, nullptr, nullptr)) return PageFault::kRefused;
     if (shm_page_pa(r.id, page) == 0) return PageFault::kNoPage;
     kern::SpinLockGuard mm_guard(process_of(t).mm_lock);
+    hal::PhysAddr huge_pa = 0;
+    hal::VirtAddr va_block = 0;
+    {
+        kern::SpinLockGuard sg(g_shm_lock);
+        const ShmObject* o = shm_obj_locked(r.id);
+        if (!o) return PageFault::kRefused;
+        if (g_hal->aspace_map_huge != nullptr && page_sz * kHugePages == kHugePageSize) {
+            va_block = page_va & ~static_cast<hal::VirtAddr>(kHugePageSize - 1u);
+            const hal::VirtAddr va_end = va_block + kHugePageSize;
+            const hal::VirtAddr r_end = r.va + static_cast<hal::VirtAddr>(r.pages) * page_sz;
+            if (va_block >= r.va && va_end > va_block && va_end <= r_end) {
+                const size_t block = static_cast<size_t>(va_block - r.va) / page_sz;
+                if ((block & (kShmBlock - 1u)) == 0 && block + kHugePages <= r.pages && block + kHugePages <= o->npages) {
+                    const hal::PhysAddr base = o->page(block);
+                    if (base != 0 && (base & (kHugePageSize - 1u)) == 0) {
+                        bool contiguous = true;
+                        for (size_t i = 1; i < kHugePages; ++i) {
+                            if (o->page(block + i) != base + static_cast<hal::PhysAddr>(i) * page_sz) {
+                                contiguous = false;
+                                break;
+                            }
+                        }
+                        if (contiguous) huge_pa = base;
+                    }
+                }
+            }
+        }
+    }
+    if (huge_pa != 0 &&
+        g_hal->aspace_map_huge(t->aspace, va_block, 0, hal::kMapRead | hal::kMapWrite) &&
+        g_hal->aspace_map_huge(t->aspace, va_block, huge_pa, hal::kMapRead | hal::kMapWrite)) {
+        __atomic_fetch_add(&g_demand_faults, 1u, __ATOMIC_RELAXED);
+        ++g_thp_faults;
+        return PageFault::kResolved;
+    }
     kern::SpinLockGuard sg(g_shm_lock);
     const ShmObject* o = shm_obj_locked(r.id);
     if (!o) return PageFault::kRefused;

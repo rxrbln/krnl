@@ -5,6 +5,7 @@
 #pragma once
 
 #include "abi/ring.h"
+#include "hw/virtio.h"
 #include "net.h"
 
 namespace vrtl {
@@ -16,6 +17,7 @@ public:
     ~Bridge() override;
 
     void input(const uint8_t* frame, size_t n) override;
+    void input_offload(const uint8_t* frame, size_t n, const hw::VirtioNetHdr& hdr);
     void flush() override;
     void reset() override { _out = _in = _at = 0; }
     void add_fds(usr::Vec<pollfd>& fds) override;
