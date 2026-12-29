@@ -137,24 +137,27 @@ struct alignas(64) OsfPcb {
     uint64_t res2;
 };
 
+// The OSF/1 PALcode calls may change these besides $16 (and $0, which some return a value in).
+#define PAL_SCRATCH "$1", "$22", "$23", "$24", "$25", "memory"
+
 inline void pal_swpctx_keep_sp(OsfPcb* pcb) {
     uint64_t sp = 0;
     asm volatile("mov $sp, %0" : "=r"(sp));
     pcb->ksp = sp;
     register uint64_t a0 asm("$16") = virt_to_phys(reinterpret_cast<uintptr_t>(pcb));
-    asm volatile("call_pal 0x30" : "+r"(a0) : : "$0", "memory");
+    asm volatile("call_pal 0x30" : "+r"(a0) : : "$0", PAL_SCRATCH);
 }
 
 inline void pal_tbi(int64_t op, uint64_t va = 0) {
     register int64_t a0 asm("$16") = op;
     register uint64_t a1 asm("$17") = va;
-    asm volatile("call_pal 0x33" : "+r"(a0), "+r"(a1) : : "memory");
+    asm volatile("call_pal 0x33" : "+r"(a0), "+r"(a1) : : PAL_SCRATCH);
 }
 
 inline uint64_t pal_swpipl(uint64_t ipl) {
     register uint64_t a0 asm("$16") = ipl;
     register uint64_t v0 asm("$0");
-    asm volatile("call_pal 0x35" : "=r"(v0), "+r"(a0) : : "memory");
+    asm volatile("call_pal 0x35" : "=r"(v0), "+r"(a0) : : PAL_SCRATCH);
     return v0;
 }
 
@@ -164,12 +167,12 @@ inline void pal_imb() {
 
 inline void pal_wrfen(uint64_t enable) {
     register uint64_t a0 asm("$16") = enable;
-    asm volatile("call_pal 0x2b" : "+r"(a0) : : "memory");
+    asm volatile("call_pal 0x2b" : "+r"(a0) : : PAL_SCRATCH);
 }
 
 inline void pal_wtint() {
     register uint64_t a0 asm("$16") = 0;
-    asm volatile("call_pal 0x3e" : "+r"(a0) : : "$0", "memory");
+    asm volatile("call_pal 0x3e" : "+r"(a0) : : "$0", PAL_SCRATCH);
 }
 
 struct AspaceRec {

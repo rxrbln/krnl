@@ -198,10 +198,13 @@ hal_enter_user_mode_asm:
     bic     $2, 7, $2
     ldq     $sp, 0($2)
     lda     $sp, -48($sp)
+    stq     $1, 0($sp)      /* the PALcode calls may change $1 */
     ldq     $16, 240($1)
     call_pal 0x38           /* wrusp */
+    ldq     $1, 0($sp)
     ldq     $16, 264($1)
     call_pal 0x9f           /* wrunique */
+    ldq     $1, 0($sp)
 
     ldq     $2, 248($1)     /* ps (8 = user mode, IPL 0) */
     ldq     $3, 256($1)     /* pc */
