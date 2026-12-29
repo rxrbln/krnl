@@ -482,6 +482,15 @@ private:
     uint32_t k32_global_lock(Machine&, abi::x86::VmRegs&);
     uint32_t k32_global_unlock(Machine&, abi::x86::VmRegs&);
     uint32_t k32_global_memory_status(Machine&, abi::x86::VmRegs&);
+    uint32_t open_file(const std::string&, uint32_t, uint32_t);
+    uint32_t k32_open_file(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_open_process(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_lopen(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_lcreat(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_lclose(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_llseek(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_hread(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_hwrite(Machine&, abi::x86::VmRegs&);
     uint32_t k32_create_file_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_read_file(Machine&, abi::x86::VmRegs&);
     uint32_t k32_write_file(Machine&, abi::x86::VmRegs&);

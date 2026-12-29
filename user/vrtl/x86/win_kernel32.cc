@@ -121,6 +121,14 @@ void Win::register_kernel32() {
     k("LocalUnlock",                1, &Win::k32_global_unlock);
     k("GlobalMemoryStatus",         1, &Win::k32_global_memory_status);
 
+    k("OpenFile", 3, &Win::k32_open_file);
+    k("OpenProcess", 3, &Win::k32_open_process);
+    k("_lopen", 2, &Win::k32_lopen);
+    k("_lcreat", 2, &Win::k32_lcreat);
+    k("_lclose", 1, &Win::k32_lclose);
+    k("_llseek", 3, &Win::k32_llseek);
+    k("_hread", 3, &Win::k32_hread);
+    k("_hwrite", 3, &Win::k32_hwrite);
     k("CreateFileA",                7, &Win::k32_create_file_a);
     k("ReadFile",                   5, &Win::k32_read_file);
     k("WriteFile",                  5, &Win::k32_write_file);
@@ -375,6 +383,72 @@ uint32_t Win::k32_create_file_a(Machine&, abi::x86::VmRegs& regs) {
     const std::string wpath = read_cstr(arg(regs, 0));
     const uint32_t access = arg(regs, 1);
     const uint32_t disp   = arg(regs, 4);
+    return open_file(wpath, access, disp);
+}
+uint32_t Win::k32_open_process(Machine& m, abi::x86::VmRegs& r) {
+    return arg(r, 2) == k32_get_current_process_id(m, r) ? k32_get_current_process(m, r) : 0;
+}
+
+uint32_t Win::k32_open_file(Machine&, abi::x86::VmRegs& r) {
+    const uint32_t info = arg(r, 1), style = arg(r, 2);
+    if (!info || !gptr(info, 136) || (style & 0x200u)) return kInvalidHandle;
+    const auto name = read_cstr((style & 0x8000u) ? info + 8 : arg(r, 0));
+    if (name.empty() || name.size() >= 128) return kInvalidHandle;
+    wr32(info, 136u | 0x100u);
+    wr32(info + 4, 0);
+    memcpy(gptr(info + 8, 128), name.c_str(), name.size() + 1);
+    if (style & 0x100u) return 0;
+    const uint32_t mode = style & 3u;
+    const uint32_t access = mode == 0 ? 0x80000000u : mode == 1 ? 0x40000000u : 0xc0000000u;
+    const uint32_t h = open_file(name, (style & 0x1000u) ? 0xc0000000u : access, (style & 0x1000u) ? 2 : 3);
+    if (h == kInvalidHandle) wr16(info + 2, 2);
+    else if (style & 0x4000u) close_handle(h);
+    return h;
+}
+
+
+uint32_t Win::k32_lopen(Machine&, abi::x86::VmRegs& r) {
+    const uint32_t mode = arg(r, 1) & 3u;
+    return open_file(read_cstr(arg(r, 0)), mode == 0 ? 0x80000000u : mode == 1 ? 0x40000000u : 0xc0000000u, 3);
+}
+uint32_t Win::k32_lcreat(Machine&, abi::x86::VmRegs& r) {
+    return open_file(read_cstr(arg(r, 0)), 0xc0000000u, 2);
+}
+uint32_t Win::k32_lclose(Machine&, abi::x86::VmRegs& r) {
+    return close_handle(arg(r, 0)) ? 0u : kInvalidHandle;
+}
+uint32_t Win::k32_llseek(Machine&, abi::x86::VmRegs& r) {
+    auto* h = get_handle(arg(r, 0), HandleKind::kFile);
+    return h ? static_cast<uint32_t>(::lseek(h->fd, static_cast<int32_t>(arg(r, 1)), arg(r, 2))) : kInvalidHandle;
+}
+// Synchronous Win32 disk reads run to EOF or the requested byte count.
+// A host filesystem may return one transport chunk at a time.
+static ssize_t read_disk(int fd, uint8_t* dst, uint32_t bytes) {
+    uint32_t done = 0;
+    while (done < bytes) {
+        const ssize_t n = ::read(fd, dst + done, bytes - done);
+        if (n < 0) return -1;
+        if (!n) break;
+        done += static_cast<uint32_t>(n);
+    }
+    return done;
+}
+
+uint32_t Win::k32_hread(Machine&, abi::x86::VmRegs& r) {
+    auto* h = get_handle(arg(r, 0), HandleKind::kFile);
+    const uint32_t n = arg(r, 2);
+    auto* dst = gptr(arg(r, 1), n);
+    return h && dst ? static_cast<uint32_t>(read_disk(h->fd, dst, n)) : kInvalidHandle;
+}
+uint32_t Win::k32_hwrite(Machine& m, abi::x86::VmRegs& r) {
+    auto* h = get_handle(arg(r, 0), HandleKind::kFile);
+    const uint32_t n = arg(r, 2);
+    if (!n) return k32_set_end_of_file(m, r) ? 0u : kInvalidHandle;
+    auto* src = gptr(arg(r, 1), n);
+    return h && src ? static_cast<uint32_t>(::write(h->fd, src, n)) : kInvalidHandle;
+}
+
+uint32_t Win::open_file(const std::string& wpath, uint32_t access, uint32_t disp) {
     int flags = O_RDONLY;
     const bool rd = (access & 0x80000000u) != 0 || (access & 0x10000000u) != 0;
     const bool wr = (access & 0x40000000u) != 0 || (access & 0x10000000u) != 0;
@@ -424,7 +498,7 @@ uint32_t Win::k32_read_file(Machine&, abi::x86::VmRegs& regs) {
     if (h == 0xFFFFFFF6u /* STD_INPUT_HANDLE */) fd = 0;
     else if (HandleObj* o = get_handle(h, HandleKind::kFile)) fd = o->fd;
     if (fd < 0) return 0;
-    const ssize_t n = want ? ::read(fd, dst, want) : 0;
+    const ssize_t n = !want ? 0 : fd == 0 ? ::read(fd, dst, want) : read_disk(fd, dst, want);
     if (n < 0) return 0;
     if (out_va) wr32(out_va, static_cast<uint32_t>(n));
     return 1u;

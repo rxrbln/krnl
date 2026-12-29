@@ -381,6 +381,8 @@ void Win::register_compat() {
     k("SetVolumeLabelA",           2, &Win::k32_ret_one);
     k("GetPrivateProfileIntA",     4, &Win::k32_get_private_profile_int_a);
     k("GetPrivateProfileStringA",  6, &Win::k32_get_private_profile_str_a);
+    k("GetPrivateProfileStructA",   5, &Win::k32_ret_zero);
+    k("WritePrivateProfileStructA", 5, &Win::k32_ret_zero);
     k("WritePrivateProfileStringA",4, &Win::k32_ret_one);
     k("GetComputerNameA",          2, &Win::k32_get_computer_name_a);
     k("DuplicateHandle",           7, &Win::k32_duplicate_handle);
