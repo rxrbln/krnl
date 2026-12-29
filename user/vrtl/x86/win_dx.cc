@@ -521,47 +521,68 @@ void Win::advance_dsound_locked(uint64_t now, int16_t* out_pcm, uint32_t& out_fr
         const uint32_t gain_l = b.pan_mb > 0 ? (vol * mb_to_gain256(-b.pan_mb)) >> 8 : vol;
         const uint32_t gain_r = b.pan_mb < 0 ? (vol * mb_to_gain256(b.pan_mb)) >> 8 : vol;
 
-        // 16.16 fixed-point resampling from b.rate -> kOutRate
-        const uint32_t step_fp = static_cast<uint32_t>((static_cast<uint64_t>(b.rate ? b.rate : 22050u) << 16) / kOutRate);
-        uint64_t pos_fp = static_cast<uint64_t>(b.play_pos / frame_bytes) << 16;
-
+        // Keep the fractional frame across worker wakeups. Rounding each
+        // block back to a byte position repeats samples at its boundary.
+        uint32_t frame = b.play_pos / frame_bytes;
+        uint32_t phase = b.phase;
+        auto sample = [&](uint32_t index, uint32_t channel) -> int32_t {
+            const uint8_t* p = pcm + index * frame_bytes + channel * bps;
+            if (bps == 1u) return (static_cast<int32_t>(*p) - 128) * 256;
+            int16_t value;
+            memcpy(&value, p, sizeof(value));
+            return value;
+        };
         for (uint32_t f = 0; f < n; ++f) {
-            uint32_t src_frame = static_cast<uint32_t>(pos_fp >> 16);
-            if (src_frame >= total_frames) {
-                if (b.looping) {
-                    src_frame %= total_frames;
-                    pos_fp = (static_cast<uint64_t>(src_frame) << 16) | (pos_fp & 0xFFFFu);
-                } else {
-                    set_dsb_playing(b, false);
-                    b.play_pos = 0;
-                    break;
+            if (frame >= total_frames) {
+                if (!b.looping) break;
+                frame %= total_frames;
+            }
+            // Interpolate through a loop boundary, but hold the last
+            // frame of a one-shot sample until its playback time ends.
+            const uint32_t next = frame + 1 < total_frames ? frame + 1 : (b.looping ? 0 : frame);
+            auto channel_sample = [&](uint32_t channel) {
+                const int32_t a = sample(frame, channel);
+                if (!phase) return a;
+                // At 2x and 4x, suppress spectral images above the source
+                // Nyquist frequency with a 16-tap Blackman-windowed sinc.
+                // Q15 coefficients sum to unity. The 3/4 phase mirrors 1/4.
+                if ((b.rate == 11025u || b.rate == 22050u) && phase % (kOutRate / 4) == 0) {
+                    static constexpr int16_t quarter[16] = {
+                        -8, 58, -196, 508, -1131, 2365, -5342, 29383, 9489, -3465, 1639, -768, 323, -112, 26, -1
+                    };
+                    static constexpr int16_t half[16] = {
+                        -5, 56, -212, 576, -1322, 2783, -6023, 20531, 20531, -6023, 2783, -1322, 576, -212, 56, -5
+                    };
+                    const auto* taps = phase == kOutRate / 2 ? half : quarter;
+                    int64_t sum = 0;
+                    for (int i = 0; i < 16; ++i) {
+                        int index = static_cast<int>(frame) + i - 7;
+                        const int length = static_cast<int>(total_frames);
+                        if (index < 0 || index >= length) {
+                            if (b.looping) index = (index % length + length) % length;
+                            else index = index < 0 ? 0 : length - 1;
+                        }
+                        sum += static_cast<int64_t>(sample(index, channel)) * taps[phase > kOutRate / 2 ? 15 - i : i];
+                    }
+                    return static_cast<int32_t>((sum + 16384) >> 15);
                 }
-            }
-            const uint8_t* sp = pcm + src_frame * frame_bytes;
-            int32_t sl = 0, sr = 0;
-            if (bps == 1u) {
-                sl = (static_cast<int32_t>(sp[0]) - 128) << 8;
-                sr = ch == 2u ? ((static_cast<int32_t>(sp[1]) - 128) << 8) : sl;
-            } else {
-                int16_t v0 = 0, v1 = 0;
-                memcpy(&v0, sp, 2u);
-                if (ch == 2u) memcpy(&v1, sp + 2u, 2u);
-                else v1 = v0;
-                sl = v0;
-                sr = v1;
-            }
+                const int32_t delta = sample(next, channel) - a;
+                return a + static_cast<int32_t>(static_cast<int64_t>(delta) * phase / kOutRate);
+            };
+            const int32_t sl = channel_sample(0);
+            const int32_t sr = ch == 2u ? channel_sample(1) : sl;
             accum[f * 2u + 0u] += (sl * static_cast<int32_t>(gain_l)) >> 8;
             accum[f * 2u + 1u] += (sr * static_cast<int32_t>(gain_r)) >> 8;
-            pos_fp += step_fp;
+            phase += b.rate;
+            frame += phase / kOutRate;
+            phase %= kOutRate;
         }
-        if (b.playing) {
-            const uint32_t ef = static_cast<uint32_t>(pos_fp >> 16);
-            if (!b.looping && ef >= total_frames) {
-                set_dsb_playing(b, false);
-                b.play_pos = 0;
-            } else {
-                b.play_pos = (ef % total_frames) * frame_bytes;
-            }
+        if (!b.looping && frame >= total_frames) {
+            set_dsb_playing(b, false);
+            b.play_pos = b.phase = 0;
+        } else {
+            b.play_pos = (frame % total_frames) * frame_bytes;
+            b.phase = phase;
         }
     }
 
@@ -2309,6 +2330,7 @@ uint32_t Win::dx_dsb_set_pos(Machine&, abi::x86::VmRegs& regs) {
     HandleObj* o = get_handle(h, HandleKind::kDSBuffer);
     if (!o || !o->dsb) return kDdErrInvalid;
     Guard guard(_dsound_mutex);
+    o->dsb->phase = 0;
     o->dsb->play_pos = o->dsb->size ? (pos % o->dsb->size) : 0u;
     return kDdOk;
 }
