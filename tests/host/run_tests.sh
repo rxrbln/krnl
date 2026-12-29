@@ -207,6 +207,8 @@ built usb_dma_cache tests/host/usb-dma-cache/build.sh && check usb_dma_cache obj
 built agp_gart tests/host/agp-gart/build.sh && check agp_gart objs/host/agp-gart/agp_gart_test
 # Open Firmware: the device tree flattener against synthetic trees
 built ofw_fdt tests/host/ofw-fdt/build.sh && check ofw_fdt objs/host/ofw-fdt/ofw_fdt_test
+# Shared media library: image/audio/video codecs, container demuxers, and pipeline
+built media_test tests/host/media-test/build.sh && check media_test objs/host/media-test/media_test
 # Boot modules packed in BOOTX64.EFI: aliases unpacked and given back once
 built boot_frames tests/host/boot-frames/build.sh && check boot_frames objs/host/boot-frames/boot_frames_test
 built eu_test tests/host/eu-test/build.sh && check eu_test objs/host/eu-test/eu_test

@@ -523,6 +523,7 @@ USER_CXXFLAGS := \
 	-ftls-model=local-exec \
 	-Iinclude \
 	-Iuser \
+	-Ilib \
 	-Wall -Wextra -Werror \
 	-std=c++20 \
 	$(if $(filter hppa,$(ARCH)),-O1,-O2) \
@@ -542,6 +543,7 @@ USER_PIE_CXXFLAGS := \
 	-fPIE \
 	-Iinclude \
 	-Iuser \
+	-Ilib \
 	-Wall -Wextra -Werror \
 	-std=c++20 \
 	$(if $(filter hppa,$(ARCH)),-O1,-O2) \
@@ -562,6 +564,7 @@ USER_PIC_CXXFLAGS := \
 	-ftls-model=initial-exec \
 	-Iinclude \
 	-Iuser \
+	-Ilib \
 	-Wall -Wextra -Werror \
 	-std=c++20 \
 	$(if $(filter hppa,$(ARCH)),-O1,-O2) \

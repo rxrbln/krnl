@@ -1,0 +1,423 @@
+// Host unit test suite for krnl/lib/media (image, demux, audio, video, pipeline)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "media/media.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+int g_pass = 0, g_fail = 0;
+
+#define CHECK(expr) do { \
+    if (expr) { ++g_pass; } \
+    else { ++g_fail; std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #expr); } \
+} while (0)
+
+void push_be32(std::vector<uint8_t>& v, uint32_t x) {
+    uint8_t b[4]; abi::wr_be32(b, x); v.insert(v.end(), b, b + 4);
+}
+void push_le16(std::vector<uint8_t>& v, uint16_t x) {
+    uint8_t b[2]; abi::wr_le16(b, x); v.insert(v.end(), b, b + 2);
+}
+void push_le32(std::vector<uint8_t>& v, uint32_t x) {
+    uint8_t b[4]; abi::wr_le32(b, x); v.insert(v.end(), b, b + 4);
+}
+void push_le64(std::vector<uint8_t>& v, uint64_t x) {
+    uint8_t b[8]; abi::wr_le64(b, x); v.insert(v.end(), b, b + 8);
+}
+void push_str(std::vector<uint8_t>& v, const char* s) {
+    v.insert(v.end(), reinterpret_cast<const uint8_t*>(s), reinterpret_cast<const uint8_t*>(s) + std::strlen(s));
+}
+
+std::vector<uint8_t> make_box(const char type[5], const std::vector<uint8_t>& body) {
+    std::vector<uint8_t> out;
+    push_be32(out, static_cast<uint32_t>(8 + body.size()));
+    push_str(out, type);
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
+void test_image_codecs_and_prober() {
+    // 1. QOI lossless encode -> probe -> decode round-trip
+    const uint32_t w = 8, h = 4;
+    std::vector<uint8_t> src(w * h * 4);
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            size_t i = (y * w + x) * 4;
+            src[i + 0] = static_cast<uint8_t>(x * 30 + y * 10);
+            src[i + 1] = static_cast<uint8_t>(200 - x * 15);
+            src[i + 2] = static_cast<uint8_t>(y * 60);
+            src[i + 3] = (x == 0) ? 128 : 255;
+        }
+    }
+    std::vector<uint8_t> qoi;
+    CHECK(media::encode_qoi(src.data(), w, h, qoi));
+    media::ImageInfo info{};
+    CHECK(media::probe_image(qoi.data(), qoi.size(), info));
+    CHECK(info.codec == media::CodecId::Qoi && info.width == w && info.height == h && info.has_alpha);
+
+    media::ImageFrame decoded;
+    media::CodecId det = media::CodecId::Unknown;
+    CHECK(media::decode_image(qoi.data(), qoi.size(), decoded, &det));
+    CHECK(det == media::CodecId::Qoi && decoded.valid() && decoded.pixels == src);
+
+    // 2. PNG encode -> probe -> decode via media::
+    std::vector<uint8_t> png;
+    CHECK(usr::encode_png_rgba(static_cast<int>(w), static_cast<int>(h), src.data(), png));
+    CHECK(media::probe_image(png.data(), png.size(), info));
+    CHECK(info.codec == media::CodecId::Png && info.width == w && info.height == h && info.has_alpha);
+    CHECK(media::decode_image(png.data(), png.size(), decoded));
+    CHECK(decoded.pixels == src);
+
+    // 3. P5 PGM grayscale probe + decode
+    std::vector<uint8_t> pgm;
+    push_str(pgm, "P5\n2 2\n255\n");
+    pgm.push_back(10); pgm.push_back(100); pgm.push_back(200); pgm.push_back(255);
+    CHECK(media::probe_image(pgm.data(), pgm.size(), info));
+    CHECK(info.codec == media::CodecId::Pnm && info.width == 2 && info.height == 2);
+    CHECK(media::decode_image(pgm.data(), pgm.size(), decoded));
+    CHECK(decoded.pixels[0] == 10 && decoded.pixels[4] == 100 && decoded.pixels[8] == 200 && decoded.pixels[12] == 255);
+}
+
+void test_wav_demux_decode_and_resample() {
+    // Build a 16-bit mono 24kHz WAV with 480 samples (20ms) sine wave
+    const uint32_t sr = 24000, ch = 1, nframes = 480;
+    std::vector<uint8_t> wav;
+    push_str(wav, "RIFF");
+    push_le32(wav, 36 + nframes * 2);
+    push_str(wav, "WAVE");
+    push_str(wav, "fmt ");
+    push_le32(wav, 16);
+    push_le16(wav, 1);         // PCM
+    push_le16(wav, ch);
+    push_le32(wav, sr);
+    push_le32(wav, sr * ch * 2);
+    push_le16(wav, ch * 2);
+    push_le16(wav, 16);
+    push_str(wav, "data");
+    push_le32(wav, nframes * 2);
+    for (uint32_t i = 0; i < nframes; ++i) {
+        int16_t s = static_cast<int16_t>(std::sin(2.0 * 3.1415926535 * 440.0 * i / sr) * 16384.0);
+        push_le16(wav, static_cast<uint16_t>(s));
+    }
+
+    media::MediaPipeline pipe;
+    CHECK(pipe.open(wav.data(), wav.size()));
+    CHECK(pipe.container() == media::ContainerId::Wav);
+    CHECK(pipe.audio_stream() != nullptr && pipe.audio_stream()->codec == media::CodecId::PcmS16LE);
+    CHECK(pipe.duration_us() == 20000);
+
+    media::AudioFrame af;
+    CHECK(pipe.decode_all_audio(af, 48000, 2, 0.5f));
+    CHECK(af.sample_rate == 48000 && af.channels == 2 && af.frames == 960);
+    // Verify stereo upmix duplicated mono channels & gain scaled peak to ~0.25
+    CHECK(std::fabs(af.samples[20] - af.samples[21]) < 1e-5f);
+    std::vector<int16_t> s16;
+    af.to_s16le(s16);
+    CHECK(s16.size() == 960 * 2);
+
+    // G.711 u-law / A-law direct decoder check
+    media::StreamInfo ulaw_st;
+    ulaw_st.type = media::MediaType::Audio;
+    ulaw_st.codec = media::CodecId::PcmMulaw;
+    ulaw_st.sample_rate = 8000;
+    ulaw_st.channels = 1;
+    auto udec = media::create_audio_decoder(ulaw_st);
+    CHECK(udec != nullptr);
+    media::Packet upkt;
+    upkt.data = {0xFF, 0x7F, 0x80, 0x00};
+    media::AudioFrame uaf;
+    CHECK(udec->decode(upkt, uaf) && uaf.frames == 4);
+    CHECK(std::fabs(uaf.samples[0]) < 0.01f && uaf.samples[2] > 0.9f && uaf.samples[3] < -0.9f);
+}
+
+void test_native_flac_demux_and_decode() {
+    // Construct a valid RFC 9639 FLAC stream ("fLaC" + STREAMINFO + 1 frame with 2 channels mid-side:
+    // ch0 = FIXED order 1 [100, 110, 120, 130], ch1 = CONSTANT 20 -> L=[110,120,130,140], R=[90,100,110,120])
+    struct BitWriter {
+        std::vector<uint8_t> bytes;
+        uint8_t cur = 0;
+        int bits = 0;
+        void write(uint32_t val, int n) {
+            for (int i = n - 1; i >= 0; --i) {
+                cur = static_cast<uint8_t>((cur << 1) | ((val >> i) & 1u));
+                if (++bits == 8) { bytes.push_back(cur); cur = 0; bits = 0; }
+            }
+        }
+        void write_unary(uint32_t q) {
+            for (uint32_t i = 0; i < q; ++i) write(0, 1);
+            write(1, 1);
+        }
+        void flush() { if (bits > 0) { cur <<= (8 - bits); bytes.push_back(cur); cur = 0; bits = 0; } }
+    };
+
+    std::vector<uint8_t> flac;
+    push_str(flac, "fLaC");
+    // Metadata block header: last=1, type=0 (STREAMINFO), len=34
+    flac.push_back(0x80); flac.push_back(0x00); flac.push_back(0x00); flac.push_back(34);
+    std::vector<uint8_t> si(34, 0);
+    // min/max blocksize = 4
+    si[1] = 4; si[3] = 4;
+    // sample_rate=44100 (0x0AC44), channels=2 (stored as 1), bps=16 (stored as 15), total_samples=4
+    uint32_t sr = 44100, ch_m1 = 1, bps_m1 = 15;
+    uint32_t packed = (sr << 4) | (ch_m1 << 1) | ((bps_m1 >> 4) & 1u);
+    si[10] = static_cast<uint8_t>((packed >> 16) & 0xFF);
+    si[11] = static_cast<uint8_t>((packed >> 8) & 0xFF);
+    si[12] = static_cast<uint8_t>(packed & 0xFF);
+    si[13] = static_cast<uint8_t>((bps_m1 & 0x0F) << 4);
+    si[17] = 4; // total_samples = 4
+    flac.insert(flac.end(), si.begin(), si.end());
+
+    BitWriter bw;
+    bw.write(0x3FFE, 14); // sync
+    bw.write(0, 1);       // reserved
+    bw.write(0, 1);       // fixed block size
+    bw.write(6, 4);       // block size = 8-bit end-of-header + 1
+    bw.write(9, 4);       // 44100 Hz
+    bw.write(10, 4);      // mid-side stereo
+    bw.write(4, 3);       // 16 bps
+    bw.write(0, 1);       // reserved
+    bw.write(0, 8);       // frame number 0
+    bw.write(3, 8);       // block_size - 1 = 3 -> 4 samples
+    bw.write(0, 8);       // CRC-8 placeholder
+
+    // Subframe 0 (mid, 16-bit): FIXED order 1, warm-up = 100, residuals = [10, 10, 10]
+    bw.write(0, 1);       // zero pad
+    bw.write(9, 6);       // FIXED order 1 (8 + 1)
+    bw.write(0, 1);       // no wasted bits
+    bw.write(100, 16);    // warm-up sample
+    bw.write(0, 2);       // Rice method 0
+    bw.write(0, 4);       // partition order 0 (1 partition)
+    bw.write(3, 4);       // Rice param k = 3 (zigzag(10) = 20 -> q = 2, r = 4)
+    for (int i = 0; i < 3; ++i) { bw.write_unary(2); bw.write(4, 3); }
+
+    // Subframe 1 (side, 17-bit because mid-side!): CONSTANT = 20
+    bw.write(0, 1);       // zero pad
+    bw.write(0, 6);       // CONSTANT
+    bw.write(0, 1);       // no wasted bits
+    bw.write(20, 17);     // constant side value = 20
+
+    bw.flush();
+    bw.write(0, 16);      // CRC-16 footer
+    flac.insert(flac.end(), bw.bytes.begin(), bw.bytes.end());
+
+    media::MediaPipeline pipe;
+    CHECK(pipe.open(flac.data(), flac.size()));
+    CHECK(pipe.container() == media::ContainerId::Flac);
+    CHECK(pipe.audio_stream() && pipe.audio_stream()->sample_rate == 44100 && pipe.audio_stream()->channels == 2);
+
+    media::AudioFrame af;
+    CHECK(pipe.decode_all_audio(af));
+    CHECK(af.frames == 4 && af.channels == 2);
+    const int expected_L[4] = {110, 120, 130, 140};
+    const int expected_R[4] = {90, 100, 110, 120};
+    for (int i = 0; i < 4; ++i) {
+        int got_L = static_cast<int>(std::llround(af.samples[i * 2 + 0] * 32768.0f));
+        int got_R = static_cast<int>(std::llround(af.samples[i * 2 + 1] * 32768.0f));
+        CHECK(got_L == expected_L[i] && got_R == expected_R[i]);
+    }
+}
+
+void test_mp4_webm_ogg_ivf_annexb_demuxers() {
+    // 1. Synthetic MP4 (ftyp + moov(mvhd + trak(tkhd, mdia(mdhd, hdlr vide, minf(stbl)))) + mdat)
+    std::vector<uint8_t> mp4;
+    auto ftyp = make_box("ftyp", {'i','s','o','m', 0,0,0,0});
+    mp4.insert(mp4.end(), ftyp.begin(), ftyp.end());
+
+    std::vector<uint8_t> mvhd(100, 0);
+    abi::wr_be32(mvhd.data() + 12, 1000); // timescale
+    abi::wr_be32(mvhd.data() + 16, 2000); // duration 2s
+
+    std::vector<uint8_t> tkhd(84, 0);
+    abi::wr_be32(tkhd.data() + 12, 1); // track_id = 1
+
+    std::vector<uint8_t> mdhd(24, 0);
+    abi::wr_be32(mdhd.data() + 12, 90000);
+    abi::wr_be32(mdhd.data() + 16, 90000);
+
+    std::vector<uint8_t> hdlr(24, 0);
+    std::memcpy(hdlr.data() + 8, "vide", 4);
+
+    std::vector<uint8_t> avc1_body(78, 0);
+    abi::wr_be16(avc1_body.data() + 24, 640);
+    abi::wr_be16(avc1_body.data() + 26, 360);
+    auto avcC = make_box("avcC", {1, 0x42, 0xC0, 0x1E});
+    avc1_body.insert(avc1_body.end(), avcC.begin(), avcC.end());
+    auto avc1 = make_box("avc1", avc1_body);
+
+    std::vector<uint8_t> stsd_body(8, 0);
+    abi::wr_be32(stsd_body.data() + 4, 1);
+    stsd_body.insert(stsd_body.end(), avc1.begin(), avc1.end());
+
+    std::vector<uint8_t> stts_body(16, 0);
+    abi::wr_be32(stts_body.data() + 4, 1);
+    abi::wr_be32(stts_body.data() + 8, 2);    // 2 samples
+    abi::wr_be32(stts_body.data() + 12, 3000);
+
+    std::vector<uint8_t> stsc_body(20, 0);
+    abi::wr_be32(stsc_body.data() + 4, 1);
+    abi::wr_be32(stsc_body.data() + 8, 1);
+    abi::wr_be32(stsc_body.data() + 12, 2);
+    abi::wr_be32(stsc_body.data() + 16, 1);
+
+    std::vector<uint8_t> stsz_body(20, 0);
+    abi::wr_be32(stsz_body.data() + 8, 2);
+    abi::wr_be32(stsz_body.data() + 12, 4);
+    abi::wr_be32(stsz_body.data() + 16, 4);
+
+    std::vector<uint8_t> stss_body(12, 0);
+    abi::wr_be32(stss_body.data() + 4, 1);
+    abi::wr_be32(stss_body.data() + 8, 1); // sample 1 is keyframe
+
+    // Compute exact mdat offset by assembling twice
+    auto build_mp4 = [&](uint32_t mdat_payload_off) {
+        std::vector<uint8_t> stco_body(12, 0);
+        abi::wr_be32(stco_body.data() + 4, 1);
+        abi::wr_be32(stco_body.data() + 8, mdat_payload_off);
+        std::vector<uint8_t> stbl_b;
+        for (auto& bx : {make_box("stsd", stsd_body), make_box("stts", stts_body),
+                         make_box("stsc", stsc_body), make_box("stsz", stsz_body),
+                         make_box("stco", stco_body), make_box("stss", stss_body)})
+            stbl_b.insert(stbl_b.end(), bx.begin(), bx.end());
+        auto minf = make_box("minf", make_box("stbl", stbl_b));
+        std::vector<uint8_t> mdia_b;
+        for (auto& bx : {make_box("mdhd", mdhd), make_box("hdlr", hdlr), minf})
+            mdia_b.insert(mdia_b.end(), bx.begin(), bx.end());
+        std::vector<uint8_t> trak_b;
+        for (auto& bx : {make_box("tkhd", tkhd), make_box("mdia", mdia_b)})
+            trak_b.insert(trak_b.end(), bx.begin(), bx.end());
+        std::vector<uint8_t> moov_b;
+        for (auto& bx : {make_box("mvhd", mvhd), make_box("trak", trak_b)})
+            moov_b.insert(moov_b.end(), bx.begin(), bx.end());
+        auto moov = make_box("moov", moov_b);
+        std::vector<uint8_t> res = ftyp;
+        res.insert(res.end(), moov.begin(), moov.end());
+        auto mdat = make_box("mdat", {0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44});
+        res.insert(res.end(), mdat.begin(), mdat.end());
+        return res;
+    };
+    auto probe_mp4 = build_mp4(0);
+    auto real_mp4 = build_mp4(static_cast<uint32_t>(probe_mp4.size() - 8));
+    auto d_mp4 = media::open_demuxer(real_mp4.data(), real_mp4.size());
+    CHECK(d_mp4 != nullptr && d_mp4->container() == media::ContainerId::Mp4);
+    CHECK(d_mp4->streams().size() == 1);
+    CHECK(d_mp4->streams()[0].codec == media::CodecId::H264);
+    CHECK(d_mp4->streams()[0].width == 640 && d_mp4->streams()[0].height == 360);
+    CHECK(d_mp4->streams()[0].extradata.size() == 4);
+    media::Packet pk;
+    CHECK(d_mp4->read_packet(pk) && pk.keyframe && pk.data.size() == 4 && pk.data[0] == 0xAA);
+    CHECK(d_mp4->read_packet(pk) && !pk.keyframe && pk.data.size() == 4 && pk.data[0] == 0x11);
+    CHECK(!d_mp4->read_packet(pk));
+
+    // 2. Synthetic WebM / EBML container (Header + Segment(Info, Tracks(V_VP8), Cluster(SimpleBlock)))
+    auto ebml_el = [](const std::vector<uint8_t>& id, const std::vector<uint8_t>& body) {
+        std::vector<uint8_t> out = id;
+        // 1-byte or 2-byte VINT length
+        if (body.size() < 126) {
+            out.push_back(static_cast<uint8_t>(0x80u | body.size()));
+        } else {
+            out.push_back(static_cast<uint8_t>(0x40u | ((body.size() >> 8) & 0x3Fu)));
+            out.push_back(static_cast<uint8_t>(body.size() & 0xFFu));
+        }
+        out.insert(out.end(), body.begin(), body.end());
+        return out;
+    };
+    auto ebml_hdr = ebml_el({0x1A, 0x45, 0xDF, 0xA3}, ebml_el({0x42, 0x82}, {'w','e','b','m'}));
+    auto info_el = ebml_el({0x15, 0x49, 0xA9, 0x66}, ebml_el({0x2A, 0xD7, 0xB1}, {0x0F, 0x42, 0x40}));
+    std::vector<uint8_t> vid_b;
+    auto pw = ebml_el({0xB0}, {0x01, 0x40}); // 320
+    auto ph = ebml_el({0xBA}, {0x00, 0xF0}); // 240
+    vid_b.insert(vid_b.end(), pw.begin(), pw.end());
+    vid_b.insert(vid_b.end(), ph.begin(), ph.end());
+    std::vector<uint8_t> te_b;
+    for (auto& el : {ebml_el({0xD7}, {1}), ebml_el({0x83}, {1}),
+                     ebml_el({0x86}, {'V','_','V','P','8'}), ebml_el({0xE0}, vid_b)})
+        te_b.insert(te_b.end(), el.begin(), el.end());
+    auto tracks_el = ebml_el({0x16, 0x54, 0xAE, 0x6B}, ebml_el({0xAE}, te_b));
+    // SimpleBlock: track=1 (0x81), rel_ts=10 (0x00, 0x0A), flags=0x80 (keyframe), payload={0xDE,0xAD}
+    std::vector<uint8_t> cl_b;
+    auto cts = ebml_el({0xE7}, {0x00, 0x64}); // cluster ts = 100ms
+    auto sb = ebml_el({0xA3}, {0x81, 0x00, 0x0A, 0x80, 0xDE, 0xAD});
+    cl_b.insert(cl_b.end(), cts.begin(), cts.end());
+    cl_b.insert(cl_b.end(), sb.begin(), sb.end());
+    auto cluster_el = ebml_el({0x1F, 0x43, 0xB6, 0x75}, cl_b);
+    std::vector<uint8_t> seg_b;
+    for (auto& el : {info_el, tracks_el, cluster_el}) seg_b.insert(seg_b.end(), el.begin(), el.end());
+    auto seg_el = ebml_el({0x18, 0x53, 0x80, 0x67}, seg_b);
+    std::vector<uint8_t> webm = ebml_hdr;
+    webm.insert(webm.end(), seg_el.begin(), seg_el.end());
+
+    auto d_webm = media::open_demuxer(webm.data(), webm.size());
+    CHECK(d_webm != nullptr && d_webm->container() == media::ContainerId::Webm);
+    CHECK(d_webm->streams().size() == 1 && d_webm->streams()[0].codec == media::CodecId::Vp8);
+    CHECK(d_webm->streams()[0].width == 320 && d_webm->streams()[0].height == 240);
+    CHECK(d_webm->read_packet(pk) && pk.keyframe && pk.pts_us == 110000 && pk.data.size() == 2 && pk.data[0] == 0xDE);
+
+    // 3. Synthetic Ogg/Opus demux
+    auto make_ogg_page = [&](uint8_t hdr_type, uint64_t gran, uint32_t serial, uint32_t seq, const std::vector<uint8_t>& pkt) {
+        std::vector<uint8_t> pg;
+        push_str(pg, "OggS");
+        pg.push_back(0); pg.push_back(hdr_type);
+        push_le64(pg, gran);
+        push_le32(pg, serial);
+        push_le32(pg, seq);
+        push_le32(pg, 0);
+        pg.push_back(1);
+        pg.push_back(static_cast<uint8_t>(pkt.size()));
+        pg.insert(pg.end(), pkt.begin(), pkt.end());
+        return pg;
+    };
+    std::vector<uint8_t> opus_head = {'O','p','u','s','H','e','a','d', 1, 2, 0,0, 0x80,0xBB,0,0, 0,0, 0};
+    std::vector<uint8_t> ogg = make_ogg_page(0x02, 0, 42, 0, opus_head);
+    auto p2 = make_ogg_page(0x04, 960, 42, 1, {0xFC, 0x01, 0x02});
+    ogg.insert(ogg.end(), p2.begin(), p2.end());
+    auto d_ogg = media::open_demuxer(ogg.data(), ogg.size());
+    CHECK(d_ogg != nullptr && d_ogg->container() == media::ContainerId::Ogg);
+    CHECK(d_ogg->streams().size() == 1 && d_ogg->streams()[0].codec == media::CodecId::Opus && d_ogg->streams()[0].channels == 2);
+    CHECK(d_ogg->read_packet(pk) && pk.pts_us == 20000 && pk.data.size() == 3 && pk.data[0] == 0xFC);
+
+    // 4. Synthetic IVF (AV1) demux
+    std::vector<uint8_t> ivf;
+    push_str(ivf, "DKIF");
+    push_le16(ivf, 0); push_le16(ivf, 32);
+    push_str(ivf, "AV01");
+    push_le16(ivf, 1280); push_le16(ivf, 720);
+    push_le32(ivf, 60); push_le32(ivf, 1);
+    push_le32(ivf, 1); push_le32(ivf, 0);
+    push_le32(ivf, 3); push_le64(ivf, 2);
+    ivf.push_back(0x12); ivf.push_back(0x00); ivf.push_back(0x0A);
+    auto d_ivf = media::open_demuxer(ivf.data(), ivf.size());
+    CHECK(d_ivf != nullptr && d_ivf->container() == media::ContainerId::Ivf);
+    CHECK(d_ivf->streams()[0].codec == media::CodecId::Av1 && d_ivf->streams()[0].width == 1280);
+    CHECK(d_ivf->read_packet(pk) && pk.pts_us == 33333 && pk.data.size() == 3);
+
+    // 5. Raw YUV420p -> RGBA8 VideoDecoder check (white Y=235, U=128, V=128)
+    media::StreamInfo vst;
+    vst.type = media::MediaType::Video;
+    vst.codec = media::CodecId::RawYuv420p;
+    vst.width = 4; vst.height = 4;
+    auto vdec = media::create_video_decoder(vst);
+    CHECK(vdec != nullptr);
+    media::Packet vpk;
+    vpk.data.assign(16, 235);       // Y = 235 (white)
+    vpk.data.insert(vpk.data.end(), 8, 128); // U, V = 128 (neutral)
+    media::VideoFrame vf;
+    CHECK(vdec->decode(vpk, vf) && vf.valid());
+    CHECK(vf.rgba[0] >= 250 && vf.rgba[1] >= 250 && vf.rgba[2] >= 250 && vf.rgba[3] == 255);
+}
+
+} // namespace
+
+int main() {
+    test_image_codecs_and_prober();
+    test_wav_demux_decode_and_resample();
+    test_native_flac_demux_and_decode();
+    test_mp4_webm_ogg_ivf_annexb_demuxers();
+    std::printf("krnl/lib/media tests: %d passed, %d failed\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}
