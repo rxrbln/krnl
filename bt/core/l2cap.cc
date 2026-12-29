@@ -454,7 +454,8 @@ void L2cap::handle_disconn_req(uint16_t conn_handle, uint8_t id, const uint8_t* 
     put_le16(rsp + 2, scid);
     send_sig(conn_handle, kL2capDisconnRsp, id, rsp, sizeof(rsp));
 
-    if (Channel* ch = find_channel_mut(dcid)) {
+    Channel* ch = find_channel_mut(dcid);
+    if (ch && ch->conn_handle == (conn_handle & 0x0FFFu)) {
         close_channel(ch, true);
     }
 }
