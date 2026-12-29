@@ -406,7 +406,7 @@ void Win::present_ddraw_primary() {
 void Win::set_dsb_playing(DSoundBuffer& b, bool playing) {
     if (b.playing == playing) return;
     b.playing = playing;
-    if (!b.primary && b.size > 0) {
+    if ((!b.primary || b.primary_written) && b.size > 0) {
         if (playing) {
             ++_dsb_playing_count;
         } else if (_dsb_playing_count > 0) {
@@ -445,10 +445,116 @@ void Win::stop_dsound_worker() {
     _sound.reset();
 }
 
+uint32_t Win::mm_wave_open(Machine&, abi::x86::VmRegs& r) {
+    const uint32_t dst = arg(r, 0), fmt = arg(r, 2), flags = arg(r, 5);
+    if (!gptr(fmt, 16) || rd16(fmt) != 1) return 32;
+    const uint32_t channels = rd16(fmt + 2), rate = rd32(fmt + 4), bits = rd16(fmt + 14);
+    if ((channels != 1 && channels != 2) || (bits != 8 && bits != 16) || rate < 4000 || rate > 96000) return 32;
+    if (flags & 1) return 0;
+    if (flags & 0x70000u || !dst || !gptr(dst, 4)) return 11;
+    Guard guard(_dsound_mutex);
+    if (_wave_rate) return 4;
+    _wave_rate = rate;
+    _wave_channels = channels;
+    _wave_bytes = bits / 8;
+    wr32(dst, 1);
+    return 0;
+}
+
+uint32_t Win::mm_wave_prepare(Machine&, abi::x86::VmRegs& r) {
+    const uint32_t h = arg(r, 1);
+    if (!h || !gptr(h, 32)) return 11;
+    wr32(h + 16, rd32(h + 16) | 2);
+    return 0;
+}
+
+uint32_t Win::mm_wave_unprepare(Machine&, abi::x86::VmRegs& r) {
+    const uint32_t h = arg(r, 1);
+    if (!h || !gptr(h, 32)) return 11;
+    Guard guard(_dsound_mutex);
+    if (rd32(h + 16) & 16) return 33;
+    wr32(h + 16, rd32(h + 16) & ~2u);
+    return 0;
+}
+
+uint32_t Win::mm_wave_write(Machine&, abi::x86::VmRegs& r) {
+    const uint32_t h = arg(r, 1);
+    if (!h || !gptr(h, 32)) return 11;
+    {
+        Guard guard(_dsound_mutex);
+        if (!_wave_rate) return 5;
+        const uint32_t flags = rd32(h + 16);
+        if (!(flags & 2)) return 34;
+        if (flags & 16) return 33;
+        const uint32_t addr = rd32(h), len = rd32(h + 4);
+        if (!gptr(addr, len) || len < _wave_bytes * _wave_channels) return 11;
+        _wave_queue.push_back({h, addr, len / (_wave_bytes * _wave_channels)});
+        wr32(h + 16, (flags & ~1u) | 16);
+    }
+    mix_dsound_audio();
+    _dsound_wake.signal();
+    return 0;
+}
+
+void Win::wave_done() {
+    const uint32_t h = _wave_queue.front().header;
+    _wave_queue.erase(_wave_queue.begin());
+    wr32(h + 16, (rd32(h + 16) & ~16u) | 1);
+}
+
+uint32_t Win::mm_wave_reset(Machine&, abi::x86::VmRegs&) {
+    Guard guard(_dsound_mutex);
+    while (!_wave_queue.empty()) wave_done();
+    _wave_pos = 0;
+    _wave_paused = false;
+    return 0;
+}
+
+uint32_t Win::mm_wave_close(Machine&, abi::x86::VmRegs&) {
+    Guard guard(_dsound_mutex);
+    if (!_wave_queue.empty()) return 33;
+    _wave_rate = _wave_pos = 0;
+    _wave_paused = false;
+    return 0;
+}
+
+uint32_t Win::mm_wave_pause(Machine&, abi::x86::VmRegs&) {
+    Guard guard(_dsound_mutex);
+    _wave_paused = true;
+    return 0;
+}
+
+uint32_t Win::mm_wave_restart(Machine&, abi::x86::VmRegs&) {
+    Guard guard(_dsound_mutex);
+    _wave_paused = false;
+    _dsound_wake.signal();
+    return 0;
+}
+
+void Win::mix_wave(int32_t* dst, uint32_t frames) {
+    if (_wave_paused) return;
+    for (uint32_t i = 0; i < frames && !_wave_queue.empty(); ++i) {
+        const auto& w = _wave_queue.front();
+        const uint32_t addr = w.addr + (_wave_pos / 44100) * _wave_channels * _wave_bytes;
+        auto sample = [&](uint32_t a) -> int32_t {
+            return _wave_bytes == 1 ? (static_cast<int32_t>(rd8(a)) - 128) * 256 : static_cast<int16_t>(rd16(a));
+        };
+        if (dst) {
+            dst[2*i] += sample(addr);
+            dst[2*i+1] += sample(addr + (_wave_channels - 1) * _wave_bytes);
+        }
+        _wave_pos += _wave_rate;
+        while (!_wave_queue.empty() && _wave_pos / 44100 >= _wave_queue.front().frames) {
+            _wave_pos -= uint64_t{44100} * _wave_queue.front().frames;
+            wave_done();
+        }
+    }
+}
+
 void Win::advance_dsound_locked(uint64_t now, int16_t* out_pcm, uint32_t& out_frames, bool& need_start) {
     out_frames = 0u;
     need_start = false;
-    if (_dsb_playing_count == 0u) {
+    if (!mixer_active()) {
         _last_audio_ns = 0u;
         _dsound_rest = 0u;
         return;
@@ -467,11 +573,12 @@ void Win::advance_dsound_locked(uint64_t now, int16_t* out_pcm, uint32_t& out_fr
     const uint64_t clamped_ns = dt_ns > 80'000'000ull ? 80'000'000ull : dt_ns;
 
     if (!_allow_sound || !SoundOut::available()) {
+        mix_wave(nullptr, static_cast<uint32_t>(clamped_ns * 44100 / 1000000000));
         // Headless/silent mode: still advance DirectSound play cursors in real time for audio-synced video (Smacker)
         for (DSoundBuffer* bp : _dsb_list) {
             if (!bp) continue;
             DSoundBuffer& b = *bp;
-            if (!b.playing || b.primary || b.size == 0) continue;
+            if (!b.playing || (b.primary && !b.primary_written) || b.size == 0) continue;
             const uint32_t ch = b.channels >= 2u ? 2u : 1u;
             const uint32_t bps = b.bits == 8u ? 1u : 2u;
             const uint32_t frame_bytes = ch * bps;
@@ -503,11 +610,12 @@ void Win::advance_dsound_locked(uint64_t now, int16_t* out_pcm, uint32_t& out_fr
 
     int32_t accum[4096 * 2];
     memset(accum, 0, static_cast<size_t>(n) * 2u * sizeof(int32_t));
+    mix_wave(accum, n);
 
     for (DSoundBuffer* bp : _dsb_list) {
         if (!bp) continue;
         DSoundBuffer& b = *bp;
-        if (!b.playing || b.primary || !b.data_va || b.size == 0) continue;
+        if (!b.playing || (b.primary && !b.primary_written) || !b.data_va || b.size == 0) continue;
         const uint8_t* pcm = gptr(b.data_va, b.size);
         if (!pcm) continue;
 
@@ -587,7 +695,7 @@ void Win::dsound_audio_loop() {
         {
             Guard guard(_dsound_mutex);
             if (_dsound_quit) break;
-            active = _dsb_playing_count > 0u;
+            active = mixer_active();
             if (active) advance_dsound_locked(monotonic_ns(), pcm, frames, need_start);
             else _last_audio_ns = 0u;
         }
@@ -609,7 +717,7 @@ void Win::mix_dsound_audio() {
     // Decoupled onto dsound_audio_loop(): PeekMessage / Flip / SwapBuffers never block on mixing or snd-srv IPC!
     if (_dsound_started) return;
     Guard guard(_dsound_mutex);
-    if (_dsb_playing_count == 0u) return;
+    if (!mixer_active()) return;
     start_dsound_worker();
     if (_dsound_started) {
         _dsound_wake.signal(1);
@@ -2401,6 +2509,14 @@ uint32_t Win::dx_dsb_lock(Machine&, abi::x86::VmRegs& regs) {
 
     HandleObj* o = get_handle(h, HandleKind::kDSBuffer);
     if (!o || !o->dsb || !o->dsb->data_va || !o->dsb->size) return kDdErrInvalid;
+    if (o->dsb->primary) {
+        Guard guard(_dsound_mutex);
+        if (!o->dsb->primary_written && o->dsb->playing) {
+            ++_dsb_playing_count;
+            _dsound_wake.signal(1);
+        }
+        o->dsb->primary_written = true;
+    }
     const uint32_t sz = o->dsb->size;
     if (flags & 0x00000002u) { // DSBLOCK_ENTIREBUFFER
         off = 0;

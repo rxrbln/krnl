@@ -589,7 +589,7 @@ void Win::register_compat() {
     mm("joySetCapture",          4, &Win::mm_joy_get_dev_caps_a);
     mm("joyReleaseCapture",      1, &Win::mm_joy_get_dev_caps_a);
     mm("mixerGetNumDevs",          0, &Win::k32_ret_zero);
-    mm("mmioOpenA",              3, &Win::mmio_open);
+    mm("mmioOpenA",              3, &Win::mm_open_source);
     mm("mmioClose",              2, &Win::mmio_close);
     mm("mmioSeek",               3, &Win::mmio_seek);
     mm("mmioRead",               3, &Win::mmio_read);
@@ -599,12 +599,14 @@ void Win::register_compat() {
     mm("midiOutGetNumDevs",        0, &Win::k32_ret_zero);
     mm("joyGetNumDevs",          0, &Win::k32_ret_zero);
     mm("joyGetDevCapsA",         3, &Win::mm_joy_get_dev_caps_a);
-    mm("waveOutOpen",            6, &Win::k32_ret_one); // MMSYSERR_ERROR -> forces DirectSound path!
-    mm("waveOutClose",           1, &Win::k32_ret_zero);
-    mm("waveOutPrepareHeader",   3, &Win::k32_ret_zero);
-    mm("waveOutUnprepareHeader", 3, &Win::k32_ret_zero);
-    mm("waveOutWrite",           3, &Win::k32_ret_zero);
-    mm("waveOutReset",           1, &Win::k32_ret_zero);
+    mm("waveOutOpen", 6, &Win::mm_wave_open);
+    mm("waveOutClose", 1, &Win::mm_wave_close);
+    mm("waveOutPrepareHeader", 3, &Win::mm_wave_prepare);
+    mm("waveOutUnprepareHeader", 3, &Win::mm_wave_unprepare);
+    mm("waveOutWrite", 3, &Win::mm_wave_write);
+    mm("waveOutReset", 1, &Win::mm_wave_reset);
+    mm("waveOutPause", 1, &Win::mm_wave_pause);
+    mm("waveOutRestart", 1, &Win::mm_wave_restart);
     mm("waveOutSetVolume",       2, &Win::k32_ret_zero);
     mm("waveOutGetVolume",       2, &Win::mm_wave_out_get_volume);
     mm("waveOutGetID",           2, &Win::k32_ret_zero);
@@ -1735,6 +1737,38 @@ uint32_t Win::gdi_set_map_mode(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t mode = arg(regs, 1);
     if (mode >= 1u && mode <= 8u) dc->map_mode = mode;
     return prev;
+}
+
+uint32_t Win::mm_open_source(Machine& m, abi::x86::VmRegs& regs) {
+    const uint32_t filename = arg(regs, 0), info = arg(regs, 1), flags = arg(regs, 2);
+    if (info && !gptr(info, 72)) return 0;
+    if (info && rd32(info + 4) == 0x204d454du /* FOURCC_MEM */) return mmio_open(m, regs);
+    HandleObj o;
+    o.kind = HandleKind::kMmio;
+    // Read-only files use the same bounded RIFF reader as caller-owned buffers.
+    if (!filename || (flags & 3u) || (info && rd32(info + 8))) return 0;
+    const int fd = win_open(read_cstr(filename), O_RDONLY, 0, false);
+    if (fd < 0) return 0;
+    struct stat st{};
+    if (::fstat(fd, &st) || st.st_size <= 0 || st.st_size > 0x7fffffff || static_cast<uint64_t>(st.st_size) > _arena_size) {
+        ::close(fd);
+        return 0;
+    }
+    const uint32_t size = static_cast<uint32_t>(st.st_size);
+    const uint32_t va = vm_alloc(0, size);
+    uint32_t done = 0;
+    while (va && done < size) {
+        const ssize_t n = ::read(fd, gptr(va + done, size - done), size - done);
+        if (n <= 0) break;
+        done += static_cast<uint32_t>(n);
+    }
+    ::close(fd);
+    o.aux0 = va;
+    o.aux1 = size;
+    o.mmio_owned = true;
+    const uint32_t h = done == size ? alloc_handle(std::move(o)) : 0;
+    if (!h && va) vm_free(va);
+    return h;
 }
 
 uint32_t Win::mm_time_get_dev_caps(Machine&, abi::x86::VmRegs& regs) {

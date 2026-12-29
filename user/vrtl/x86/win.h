@@ -229,6 +229,7 @@ public:
         bool     playing = false;
         bool     looping = false;
         bool     primary = false;
+        bool     primary_written = false;
         uint32_t ref_count = 1;
     };
     struct GdiBitmap {
@@ -254,6 +255,7 @@ public:
         uint32_t map_mode = 1u;            // MM_TEXT = 1 for kDc
         bool flag0 = false, flag1 = false;
         std::string str0;
+        bool mmio_owned = false;
         std::unique_ptr<FindState> find;
         std::unique_ptr<WinWnd> wnd;
         std::unique_ptr<GdiBitmap> dib;
@@ -1105,6 +1107,7 @@ private:
     uint32_t gdi_move_to_ex(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_line_to(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_set_map_mode(Machine&, abi::x86::VmRegs&);
+    uint32_t mm_open_source(Machine&, abi::x86::VmRegs&);
     uint32_t mm_time_get_dev_caps(Machine&, abi::x86::VmRegs&);
     uint32_t mm_time_set_event(Machine&, abi::x86::VmRegs&);
     uint32_t mm_time_kill_event(Machine&, abi::x86::VmRegs&);
@@ -1256,6 +1259,22 @@ private:
     uint8_t _trace = 0;
     std::unique_ptr<Window> _window;
     abi::IoRing _audio_ring{};
+    struct WaveBlock { uint32_t header, addr, frames; };
+    std::vector<WaveBlock> _wave_queue;
+    uint32_t _wave_rate = 0, _wave_channels = 0, _wave_bytes = 0;
+    uint64_t _wave_pos = 0;
+    bool _wave_paused = false;
+    bool mixer_active() const { return _dsb_playing_count || (!_wave_paused && !_wave_queue.empty()); }
+    void wave_done();
+    void mix_wave(int32_t*, uint32_t);
+    uint32_t mm_wave_open(Machine&, abi::x86::VmRegs&);
+    uint32_t mm_wave_close(Machine&, abi::x86::VmRegs&);
+    uint32_t mm_wave_prepare(Machine&, abi::x86::VmRegs&);
+    uint32_t mm_wave_unprepare(Machine&, abi::x86::VmRegs&);
+    uint32_t mm_wave_write(Machine&, abi::x86::VmRegs&);
+    uint32_t mm_wave_reset(Machine&, abi::x86::VmRegs&);
+    uint32_t mm_wave_pause(Machine&, abi::x86::VmRegs&);
+    uint32_t mm_wave_restart(Machine&, abi::x86::VmRegs&);
     Mutex _dsound_mutex{};
     Event _dsound_wake{};
     Thread _dsound_thread{};
