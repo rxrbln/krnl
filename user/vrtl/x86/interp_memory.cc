@@ -161,7 +161,7 @@ const Interpreter::Page* Interpreter::page(uint64_t va, bool write, bool exec) {
                     if (l.load == JitState::kNoPage) _state.note_dirty(ring, idx);
                     if (!p.global) _state.note_non_global(ring, idx);
                     l.load = tag;
-                    l.store = p.write && !_jit.code_page(p.gpa) ? tag : JitState::kNoPage;
+                    l.store = _jit.store_tag(tag, p.gpa, p.write);
                     l.host = reinterpret_cast<uintptr_t>(p.host) - tag;
                 }
             } else if constexpr (sizeof(uintptr_t) == 8) {
@@ -204,7 +204,7 @@ const Interpreter::Page* Interpreter::page(uint64_t va, bool write, bool exec) {
             if (l.load == JitState::kNoPage) _state.note_dirty(ring, idx);
             if (!is_global) _state.note_non_global(ring, idx);
             l.load = tag;
-            l.store = is_write && !_jit.code_page(gpa) ? tag : JitState::kNoPage;
+            l.store = _jit.store_tag(tag, gpa, is_write);
             l.host = reinterpret_cast<uintptr_t>(p.host) - tag;
         } else if constexpr (sizeof(uintptr_t) == 8) {
             const uint32_t idx64 = JitState::line64_index(va);
@@ -537,7 +537,7 @@ void Interpreter::fill(uint64_t va) {
     if (l.load == JitState::kNoPage) _state.note_dirty(_cpl, idx);
     if (!p.global) _state.note_non_global(_cpl, idx);
     l.load = tag;
-    l.store = p.write && !_jit.code_page(p.gpa) ? tag : JitState::kNoPage;
+    l.store = _jit.store_tag(tag, p.gpa, p.write);
     l.host = reinterpret_cast<uintptr_t>(p.host) - tag;
 }
 

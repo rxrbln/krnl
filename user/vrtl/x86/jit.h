@@ -310,6 +310,14 @@ public:
         }
     }
     void clear();
+    // A writable mixed page uses a tagged physical base. This cannot match
+    // a normal page-aligned store tag or the all-ones invalid sentinel.
+    uint32_t store_tag(uint32_t tag, uint64_t gpa, bool writable) const {
+        if (!writable) return JitState::kNoPage;
+        if (!code_page(gpa)) return tag;
+        if (gpa > 0xfffff000u || ((gpa + kPage - 1u) >> kCodeGranuleShift) >= _code_map.size()) return JitState::kNoPage;
+        return static_cast<uint32_t>(gpa) | 1u;
+    }
     bool code_page(uint64_t gpa) const { return gpa / kPage < _code_pages.size() && _code_pages[gpa / kPage]; }
     bool has_code_va(uint64_t va) const {
         const uint64_t pg = va >> JitState::kPageShift;
