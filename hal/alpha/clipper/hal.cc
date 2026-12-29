@@ -234,10 +234,7 @@ uint64_t timer_now() {
     return (g_clock_irqs * 1'000'000ULL) / g_clock_hz;
 }
 
-void timer_set_next(uint64_t delta_ticks) {
-    const uint64_t now = timer_now();
-    g_next_tick_us = now + (delta_ticks ? delta_ticks : 1000ULL);
-}
+void timer_set_next(uint64_t deadline_ticks) { g_next_tick_us = deadline_ticks; }
 
 void init_rtc_clock() {
     // Program MC146818 RTC for 1024 Hz periodic clock interrupts (entInt arg0=1).

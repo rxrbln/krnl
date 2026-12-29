@@ -149,13 +149,13 @@ uint64_t timer_now() {
     return g_timer_base_us + us;
 }
 
-void timer_set_next(uint64_t delta_ticks) {
+void timer_set_next(uint64_t deadline_ticks) {
     // Writing the Slavio Limit register resets the hardware counter to 0;
     // fold the elapsed microseconds into g_timer_base_us so timer_now() never stalls.
     const uint32_t elapsed = (mmio_r32(kSysTimerBase + 4u) >> 9) & 0x001FFFFFu;
     g_timer_base_us += elapsed;
-    uint32_t us = (delta_ticks > 500000u) ? 500000u : static_cast<uint32_t>(delta_ticks);
-    if (us < 1000u) us = 1000u;
+    const uint64_t wait = deadline_ticks > g_timer_base_us ? deadline_ticks - g_timer_base_us : 0u;
+    const uint32_t us = wait > 500000u ? 500000u : wait < 1000u ? 1000u : static_cast<uint32_t>(wait);
     g_timer_period_us = us;
     mmio_w32(kSysTimerBase + 0u, us << 9);
     // Unmask Level 10 system timer and clear master interrupt disable.

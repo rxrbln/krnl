@@ -156,8 +156,9 @@ uint64_t timer_now() {
     return read_it_64() / 250ULL; // 250 MHz -> microseconds
 }
 
-void timer_set_next(uint64_t delta_ticks) {
-    const uint64_t us = delta_ticks ? delta_ticks : 1000ULL;
+void timer_set_next(uint64_t deadline_ticks) {
+    const uint64_t now = timer_now();
+    const uint64_t us = deadline_ticks > now + 100u ? deadline_ticks - now : 100u; // never behind the counter
     const uint64_t cycles = (us > 10'000'000ULL ? 10'000'000ULL : us) * 250ULL;
     wr_cr16(rd_cr16() + static_cast<uint32_t>(cycles));
     wr_eiem(g_eiem);
