@@ -56,6 +56,8 @@ public:
     // Optional fast path for kVmExitVmmcall that avoids get_regs()/set_regs() kernel round-trips.
     // Returns 1 if handled (run.rax / run.flags updated), 0 to fall back to full get_regs/user_syscall/set_regs, -1 to stop.
     virtual int  user_syscall_fast(Machine& /*machine*/, abi::x86::VmRun& /*run*/) { return 0; }
+    virtual uint32_t user_run_limit_us() const { return 0; }
+    virtual bool user_timer(abi::x86::VmRegs&) { return false; }
     virtual bool user_segment(uint16_t /*sel*/, abi::x86::VmSeg& /*out*/) const { return false; }
     virtual bool audio_active() const { return false; }
     virtual void mix_audio(int32_t* /*stereo_accum*/, size_t /*frames*/, uint32_t /*rate*/) {}

@@ -3758,6 +3758,18 @@ uint32_t Win::mm_time_kill_event(Machine&, abi::x86::VmRegs& regs) {
     return 1u;
 }
 
+uint32_t Win::user_run_limit_us() const {
+    if (_mm_timers.empty() || _in_mm_timer || _cur_thread || !_dlg_stack.empty()) return 0;
+    const uint32_t now = tick_ms();
+    uint32_t delay = 1000u;
+    for (const MmTimer& mt : _mm_timers) {
+        const int32_t remaining = static_cast<int32_t>(mt.next_fire_ms - now);
+        if (remaining <= 0) return 1u;
+        if (static_cast<uint32_t>(remaining) < delay) delay = remaining;
+    }
+    return delay * 1000u;
+}
+
 bool Win::pump_mm_timers(abi::x86::VmRegs& regs) {
     if (_mm_timers.empty() || _in_mm_timer) return false;
     const uint32_t now = tick_ms();
@@ -3782,7 +3794,14 @@ bool Win::pump_mm_timers(abi::x86::VmRegs& regs) {
             const size_t before = _cb_frames.size();
             invoke_callback(regs, mt.callback_va, cb_args, 5u, true);
             if (_cb_frames.size() > before) {
-                _cb_frames.back().is_mm_timer = true;
+                // A timer may interrupt ordinary code between instructions.
+                // stdcall preserves the nonvolatile registers only.
+                CallbackFrame& frame = _cb_frames.back();
+                frame.is_mm_timer = true;
+                frame.saved_ecx = regs.rcx;
+                frame.saved_edx = regs.rdx;
+                frame.saved_flags = regs.rflags;
+                regs.rflags &= ~0x400u; // enter the callback with DF clear
                 _in_mm_timer = true;
                 return true;
             }

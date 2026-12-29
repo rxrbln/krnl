@@ -90,6 +90,22 @@ uint8_t evdev_to_vk(int32_t code, int32_t ascii, bool& extended) {
     return 0;
 }
 
+// US keyboard fallback when no character was supplied by the host.
+uint32_t key_ascii(uint32_t vk, const uint8_t* state) {
+    const bool shift = (state[0x10] & 0x80u) != 0;
+    if (vk >= 'A' && vk <= 'Z') {
+        if (state[0x11] & 0x80u) return vk - 'A' + 1u;
+        const bool caps = (state[0x14] & 1u) != 0;
+        return shift != caps ? vk : vk - 'A' + 'a';
+    }
+    if (vk >= '0' && vk <= '9') return shift ? ")!@#$%^&*("[vk - '0'] : vk;
+    if (vk == 0x1Bu || vk == 0x0Du || vk == 0x08u || vk == 0x09u || vk == 0x20u) return vk;
+    if (vk >= 0x60u && vk <= 0x69u && (state[0x90] & 1u)) return vk - 0x60u + '0';
+    if (vk >= 0xBAu && vk <= 0xC0u) return (shift ? ":+<_>?~" : ";=,-./`")[vk - 0xBAu];
+    if (vk >= 0xDBu && vk <= 0xDEu) return (shift ? "{|}\"" : "[\\]'")[vk - 0xDBu];
+    return 0;
+}
+
 } // namespace
 
 void Win::pump_window_events() {
@@ -336,11 +352,16 @@ uint32_t Win::u32_set_focus(Machine&, abi::x86::VmRegs& regs) {
     return prev;
 }
 
+uint32_t Win::u32_dde_initialize(Machine&, abi::x86::VmRegs&) {
+    return 0x400fu; // DMLERR_SYS_ERROR: no DDE service available
+}
+
 void Win::register_user32() {
     auto u = [&](const char* name, uint8_t n, ApiFn fn, bool is_cdecl = false) {
         return register_api("user32.dll", name, 0, n, fn, is_cdecl);
     };
     _def_wndproc_va = u("DefWindowProcA", 4, &Win::api_def_wndproc);
+    u("RegisterWindowMessageA", 1, &Win::k32_ret_zero);
     u("RegisterClassA",      1, &Win::u32_register_class_a);
     u("RegisterClassExA",    1, &Win::u32_register_class_ex_a);
     u("CreateWindowExA",    12, &Win::u32_create_window_ex_a);
@@ -349,6 +370,7 @@ void Win::register_user32() {
     u("UpdateWindow",        1, &Win::u32_update_window);
     u("PeekMessageA",        5, &Win::u32_peek_message_a);
     u("GetMessageA",         4, &Win::u32_get_message_a);
+    u("ToAscii",             5, &Win::u32_to_ascii);
     u("TranslateMessage",    1, &Win::u32_translate_message);
     u("DispatchMessageA",    1, &Win::u32_dispatch_message_a);
     u("SendMessageA",        4, &Win::u32_send_message_a);
@@ -364,6 +386,22 @@ void Win::register_user32() {
     u("SetCursorPos",        2, &Win::u32_set_cursor_pos);
     u("ShowCursor",          1, &Win::u32_show_cursor);
     u("MessageBoxA",         4, &Win::u32_message_box_a);
+    // DDE is unavailable. Keep stdcall cleanup even for callers that
+    // continue after DdeInitialize fails.
+    u("DdeInitializeA",      4, &Win::u32_dde_initialize);
+    u("DdeInitializeW",      4, &Win::u32_dde_initialize);
+    u("DdeUninitialize",     1, &Win::k32_ret_zero);
+    u("DdeCreateStringHandleA", 3, &Win::k32_ret_zero);
+    u("DdeCreateStringHandleW", 3, &Win::k32_ret_zero);
+    u("DdeFreeStringHandle", 2, &Win::k32_ret_zero);
+    u("DdeQueryStringA",     5, &Win::k32_ret_zero);
+    u("DdeQueryStringW",     5, &Win::k32_ret_zero);
+    u("DdeConnect",          4, &Win::k32_ret_zero);
+    u("DdeDisconnect",       1, &Win::k32_ret_zero);
+    u("DdeNameService",      4, &Win::k32_ret_zero);
+    u("DdeClientTransaction", 8, &Win::k32_ret_zero);
+    u("DdeAccessData",       2, &Win::k32_ret_zero);
+    u("DdeUnaccessData",     1, &Win::k32_ret_zero);
     u("GetDC",               1, &Win::u32_get_dc);
     u("GetWindowDC",         1, &Win::u32_get_dc);
     u("ReleaseDC",           2, &Win::u32_release_dc);
@@ -825,6 +863,16 @@ uint32_t Win::u32_get_message_a(Machine& machine, abi::x86::VmRegs& regs) {
     return ret;
 }
 
+uint32_t Win::u32_to_ascii(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t state_va = arg(regs, 2), out = arg(regs, 3);
+    const uint8_t* state = state_va ? gptr(state_va, 256u) : _key_state;
+    if (!state || !out || !gptr(out, 2u) || (arg(regs, 1) & 0x8000u)) return 0;
+    const uint32_t ch = key_ascii(arg(regs, 0), state);
+    if (!ch) return 0;
+    wr16(out, static_cast<uint16_t>(ch));
+    return 1u;
+}
+
 uint32_t Win::u32_translate_message(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t msg_va = arg(regs, 0);
     if (msg_va && rd32(msg_va + 4u) == kWmKeyDown) {
@@ -835,9 +883,7 @@ uint32_t Win::u32_translate_message(Machine&, abi::x86::VmRegs& regs) {
             ch = _last_key_ch;
             _last_key_ch = 0;
         } else {
-            if (vk == 0x1Bu || vk == 0x0Du || vk == 0x08u || vk == 0x09u || vk == 0x20u) ch = vk;
-            else if (vk >= '0' && vk <= '9') ch = vk;
-            else if (vk >= 'A' && vk <= 'Z') ch = (_key_state[0x10] & 0x80u) ? vk : (vk - 'A' + 'a');
+            ch = key_ascii(vk, _key_state);
         }
         if (ch && _msg_queue.size() < 4096u) {
             _msg_queue.insert(_msg_queue.begin(), {hwnd, kWmChar, ch, rd32(msg_va + 12u), tick_ms(), _cursor_x, _cursor_y, 0});
