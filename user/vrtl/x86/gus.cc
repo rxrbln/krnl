@@ -146,7 +146,10 @@ void Gus::write_reg(uint8_t reg, uint16_t val, bool wide, Dma& dma, uint64_t now
     case 0x03: vc.start = (vc.start & 0x1FFF0000u) | val; break;
     case 0x04: vc.end = (vc.end & 0x0000FFFFu) | (static_cast<uint32_t>(val & 0x1FFFu) << 16); break;
     case 0x05: vc.end = (vc.end & 0x1FFF0000u) | val; break;
-    case 0x06: vc.ramp_rate = b; break;
+    case 0x06:
+        vc.ramp_rate = b;
+        refresh_active();
+        break;
     case 0x07: vc.ramp_start = b; break;
     case 0x08: vc.ramp_end = b; break;
     case 0x09: vc.vol = val; break;
@@ -156,6 +159,7 @@ void Gus::write_reg(uint8_t reg, uint16_t val, bool wide, Dma& dma, uint64_t now
     case 0x0D:
         vc.ramp_ctrl = static_cast<uint8_t>((vc.ramp_ctrl & 0x80u) | (b & 0x7Fu));
         if (b & 0x02u) vc.ramp_ctrl |= 0x01u;
+        refresh_active();
         break;
     case 0x0E: {
         uint8_t n = static_cast<uint8_t>((b & 0x1Fu) + 1u);
@@ -260,7 +264,10 @@ void Gus::refresh_active() {
         return;
     }
     for (uint32_t i = 0; i < _active_voices; ++i) {
-        if ((_voices[i].ctrl & 0x03u) == 0) {
+        // Drivers can wait for a volume ramp to finish before starting the waveform.
+        const Voice& vc = _voices[i];
+        const bool ramp = (vc.ramp_ctrl & 0x03u) == 0 && (vc.ramp_rate & 0x3Fu);
+        if ((vc.ctrl & 0x03u) == 0 || ramp) {
             _active = true;
             return;
         }
@@ -652,6 +659,7 @@ void Gus::mix(int32_t* stereo_accum, size_t frames, uint32_t rate) {
                             } else {
                                 vc.vol = static_cast<uint16_t>(r_hi);
                                 vc.ramp_ctrl |= 0x01u;
+                                refresh_active();
                             }
                         } else {
                             vc.vol = static_cast<uint16_t>(nv);
@@ -665,6 +673,7 @@ void Gus::mix(int32_t* stereo_accum, size_t frames, uint32_t rate) {
                             } else {
                                 vc.vol = static_cast<uint16_t>(r_lo);
                                 vc.ramp_ctrl |= 0x01u;
+                                refresh_active();
                             }
                         } else {
                             vc.vol = static_cast<uint16_t>(vc.vol - dv);
