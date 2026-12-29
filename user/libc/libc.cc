@@ -2528,22 +2528,29 @@ void abort(void) {
 }
 
 int usleep(uint32_t usec) {
-    if (usec == 0) {
-        usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 242));
-        return 0;
-    }
-    const uint64_t ms = (static_cast<uint64_t>(usec) + 999ULL) / 1000ULL;
-    (void)ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, static_cast<uint32_t>(ms), 242));
-    return 0;
+    const struct timespec t{static_cast<time_t>(usec / 1000000u), static_cast<long>(usec % 1000000u * 1000u)};
+    return nanosleep(&t, nullptr);
 }
 
 unsigned int sleep(unsigned int seconds) {
-    uint64_t rem_ms = static_cast<uint64_t>(seconds) * 1000ULL;
-    while (rem_ms > 0) {
-        const uint32_t chunk = rem_ms > 0x7FFFFFFFu ? 0x7FFFFFFFu : static_cast<uint32_t>(rem_ms);
-        (void)ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, chunk, 242));
-        rem_ms -= chunk;
+    const struct timespec t{static_cast<time_t>(seconds), 0};
+    if (seconds > 0) nanosleep(&t, nullptr);
+    return 0;
+}
+
+int nanosleep(const struct timespec* req, struct timespec* rem) {
+    if (!req || req->tv_sec < 0 || req->tv_nsec < 0 || req->tv_nsec >= 1000000000L) {
+        errno = EINVAL;
+        return -1;
     }
+    uint64_t ms = static_cast<uint64_t>(req->tv_sec) * 1000u + (static_cast<uint32_t>(req->tv_nsec) + 999999u) / 1000000u;
+    if (ms == 0) usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 242));
+    while (ms > 0) { // a request takes 32 bits
+        const uint32_t n = ms < UINT32_MAX ? static_cast<uint32_t>(ms) : UINT32_MAX;
+        (void)ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, n, 242));
+        ms -= n;
+    }
+    if (rem) *rem = {};
     return 0;
 }
 
