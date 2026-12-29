@@ -136,12 +136,14 @@ bool valid_format(uint32_t format) {
 
 static void convert_row(uint32_t* row, size_t count, uint32_t format);
 
-VirtioGpu::VirtioGpu(Vm& vm, const char* title)
+VirtioGpu::VirtioGpu(Vm& vm, const char* title, uint32_t width, uint32_t height, const char* gpu3d_mode)
     : VirtioDevice(vm, {kVirtioPciVendor, kVirtioPciModern + kVirtioIdGpu, kVirtioIdGpu, 0x03, 0x80, 1},
                    kVgpuFeatEdid | kVgpuFeatResourceBlob, kVgpuQueues),
+      _disp_w(width >= 64u && width <= kMaxSide ? width : kWidth),
+      _disp_h(height >= 64u && height <= kMaxSide ? height : kHeight),
       _window(_ring, title), _gpu3d_drm(_ring) {
     usr::ring_init(_ring);
-    init_3d_caps();
+    init_3d_caps(gpu3d_mode);
 }
 
 VirtioGpu::~VirtioGpu() {
@@ -181,10 +183,11 @@ void VirtioGpu::release_gpu3d_shm() {
     _gpu3d_shm_bytes = 0u;
 }
 
-void VirtioGpu::init_3d_caps() {
+void VirtioGpu::init_3d_caps(const char* mode_override) {
     if (const char* t = getenv("VRTL_GPU_3D_TRACE"); t && t[0] && t[0] != '0') _gpu3d_trace = true;
-    const char* const opt = getenv("VRTL_GPU_3D");
-    if (!opt || !opt[0] || !strcmp(opt, "0") || !strcmp(opt, "off") || !strcmp(opt, "none")) return;
+    const char* const env_opt = getenv("VRTL_GPU_3D");
+    const char* const opt = (mode_override && mode_override[0]) ? mode_override : env_opt;
+    if (!opt || !opt[0] || !strcmp(opt, "0") || !strcmp(opt, "off") || !strcmp(opt, "none") || !strcmp(opt, "2d")) return;
     const bool mode_auto = !strcmp(opt, "auto");
     const bool mode_venus_only = !strcmp(opt, "venus");
     const bool mode_virgl = !strcmp(opt, "1") || !strcmp(opt, "virgl") || !strcmp(opt, "on");
@@ -1273,7 +1276,15 @@ void VirtioGpu::show() {
 
 void VirtioGpu::events() {
     constexpr uint16_t kInputRelWheel = 8;
-    _window.events([this](const abi::WmEvent& e) {
+    constexpr uint16_t kKeyVolDown = 114, kKeyVolUp = 115, kKeyBack = 158, kKeyHome = 172, kKeyAppSelect = 580;
+    auto scale_xy = [this](int32_t x, int32_t y, uint32_t& ox, uint32_t& oy) {
+        const uint32_t w = _picture.width ? _picture.width : _disp_w, h = _picture.height ? _picture.height : _disp_h;
+        const uint32_t cx = x < 0 ? 0u : static_cast<uint32_t>(x) >= w ? w - 1u : static_cast<uint32_t>(x);
+        const uint32_t cy = y < 0 ? 0u : static_cast<uint32_t>(y) >= h ? h - 1u : static_cast<uint32_t>(y);
+        ox = w > 1u ? cx * 32767u / (w - 1u) : 0u;
+        oy = h > 1u ? cy * 32767u / (h - 1u) : 0u;
+    };
+    _window.events([this, &scale_xy](const abi::WmEvent& e) {
         if (e.type == Window::kEvWheel) {
             if (_input && e.a) _input->send(kInputRel, kInputRelWheel, static_cast<uint32_t>(e.a));
             return;
@@ -1284,15 +1295,26 @@ void VirtioGpu::events() {
             else if (_board) _board->stop(Stop::kQuit);
             break;
         case abi::WmEvType::kKey:
-            if (_input && e.a > 0) _input->send(kInputKey, static_cast<uint16_t>(e.a), e.b ? 1 : 0);
+            if (_input && e.a > 0) {
+                uint16_t code = static_cast<uint16_t>(e.a);
+                if (_android_keys) {
+                    if (code == 1u) code = kKeyBack;          // Esc -> Android Back
+                    else if (code == 60u) code = kKeyAppSelect; // F2 -> Recents
+                    else if (code == 61u) code = kKeyVolDown;   // F3 -> Volume-
+                    else if (code == 62u) code = kKeyVolUp;     // F4 -> Volume+
+                    else if (code == 125u || code == 126u) code = kKeyHome; // Super -> Home
+                }
+                _input->send(kInputKey, code, e.b ? 1 : 0);
+            }
             break;
         case abi::WmEvType::kPointerMove: {
             const int32_t now[2] = {e.a, e.b};
-            if (_input) {
-                const uint32_t w = _picture.width ? _picture.width : _disp_w, h = _picture.height ? _picture.height : _disp_h;
-                const uint32_t cx = now[0] < 0 ? 0u : static_cast<uint32_t>(now[0]) >= w ? w - 1u : static_cast<uint32_t>(now[0]);
-                const uint32_t cy = now[1] < 0 ? 0u : static_cast<uint32_t>(now[1]) >= h ? h - 1u : static_cast<uint32_t>(now[1]);
-                _input->send_abs(w > 1u ? cx * 32767u / (w - 1u) : 0u, h > 1u ? cy * 32767u / (h - 1u) : 0u);
+            uint32_t tx = 0, ty = 0;
+            scale_xy(now[0], now[1], tx, ty);
+            if (_touch) {
+                if (_touch_active) _touch->send_touch_move(0u, tx, ty);
+            } else if (_input) {
+                _input->send_abs(tx, ty);
             }
             _pointer[0] = now[0], _pointer[1] = now[1];
             break;
@@ -1313,7 +1335,25 @@ void VirtioGpu::events() {
             break;
         }
         case abi::WmEvType::kPointerBtn:
-            if (_input && e.a >= 0 && e.a < 3) _input->send(kInputKey, static_cast<uint16_t>(kInputButtonLeft + e.a), e.b ? 1 : 0);
+            if (_touch && e.a == 0) {
+                const int32_t px = _pointer[0] >= 0 ? _pointer[0] : e.c;
+                const int32_t py = _pointer[1] >= 0 ? _pointer[1] : e.d;
+                uint32_t tx = 0, ty = 0;
+                scale_xy(px, py, tx, ty);
+                if (e.b) {
+                    _touch_active = true;
+                    _touch_id = (_touch_id + 1) & 0xFFFF;
+                    _touch->send_touch_down(0u, _touch_id, tx, ty);
+                } else if (_touch_active) {
+                    _touch_active = false;
+                    _touch->send_touch_up(0u);
+                }
+            } else if (_android_keys && _input && e.a == 1) {
+                // Right-click -> Android Back button
+                _input->send(kInputKey, kKeyBack, e.b ? 1 : 0);
+            } else if (_input && e.a >= 0 && e.a < 3) {
+                _input->send(kInputKey, static_cast<uint16_t>(kInputButtonLeft + e.a), e.b ? 1 : 0);
+            }
             break;
         default: break;
         }

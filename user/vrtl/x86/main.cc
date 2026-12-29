@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "android.h"
 #include "container.h"
 #include "devices.h"
 #include "dos.h"
@@ -39,8 +40,10 @@ int usage(FILE* to) {
     fputs("usage: vrtl [OPTIONS] --kernel FILE\n"
           "       vrtl [OPTIONS] PROGRAM [ARGS]\n"
           "       vrtl run [OPTIONS] IMAGE [COMMAND [ARGS]]\n"
+          "       vrtl android [OPTIONS] IMAGE [APK_OR_PACKAGE]\n"
           "Runs a Linux bzImage or a Multiboot kernel with a serial console, a Linux x86/x86-64 ELF binary,\n"
-          "a Win32 PE32 executable, a DOS program whose drive C is the current directory, or a program of a container image (see vrtl run --help).\n"
+          "a Win32 PE32 executable, a DOS program whose drive C is the current directory, a Linux container\n"
+          "(see vrtl run --help), or an Android app VM (see vrtl android --help).\n"
           "Ctrl-A x ends it.\n"
           "  -m, --memory MIB\n"
           "  -L, --sysroot DIR               sysroot prefix for dynamically linked Linux x86/x86-64 ELFs\n"
@@ -267,6 +270,7 @@ private:
 extern "C" int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc > 1 && !strcmp(argv[1], "run")) return run_container(argc - 1, argv + 1);
+    if (argc > 1 && !strcmp(argv[1], "android")) return run_android(argc - 1, argv + 1);
     const char *kernel = nullptr, *append = "", *initrd = nullptr, *sysroot = nullptr;
     const char *bios_path = nullptr, *vars_path = nullptr, *load_state = nullptr, *save_state = nullptr;
     GuestSpec spec;

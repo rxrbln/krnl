@@ -12,9 +12,17 @@ using namespace hw;
 
 constexpr uint16_t kLastKey = 0x7F; // of a keyboard, in Linux's numbers
 constexpr uint16_t kInputAbs = 3, kInputAbsX = 0, kInputAbsY = 1, kInputRelWheel = 8;
-constexpr uint32_t kAbsMax = 32767;
+constexpr uint16_t kInputAbsMtSlot = 0x2F, kInputAbsMtTouchMajor = 0x30, kInputAbsMtPosX = 0x35,
+                   kInputAbsMtPosY = 0x36, kInputAbsMtTrackingId = 0x39, kInputAbsMtPressure = 0x3A;
+constexpr uint16_t kInputBtnTouch = 0x14A;
+constexpr uint32_t kInputPropDirect = 0x01;
+constexpr uint32_t kAbsMax = 32767, kMtMaxSlots = 9;
+// Android navigation & hardware keys (Linux input-event-codes.h)
+constexpr uint32_t kAndroidExtraKeys[] = {114, 115, 116, 139, 158, 172, 217, 580};
 
-VirtioInput::VirtioInput(Vm& vm) : VirtioDevice(vm, {kVirtioPciVendor, kVirtioPciModern + kVirtioIdInput, kVirtioIdInput, 0x09, 0x80, 1}, 0, kVirtioInputQueues) {}
+VirtioInput::VirtioInput(Vm& vm, Mode mode)
+    : VirtioDevice(vm, {kVirtioPciVendor, kVirtioPciModern + kVirtioIdInput, kVirtioIdInput, 0x09, 0x80, 1}, 0, kVirtioInputQueues),
+      _mode(mode) {}
 
 void VirtioInput::reset() {
     Guard guard(_mutex);
@@ -32,40 +40,86 @@ void VirtioInput::config_write(uint32_t at, uint32_t size, uint32_t v) {
 }
 
 void VirtioInput::answer() {
-    constexpr char kName[] = "vrtl keyboard and mouse";
     memset(_config.data, 0, sizeof(_config.data));
     size_t n = 0;
     const auto set = [&](uint32_t bit) {
+        if (bit / 8u >= sizeof(_config.data)) return;
         _config.data[bit / 8u] |= static_cast<uint8_t>(1u << bit % 8u);
         if (bit / 8u + 1u > n) n = bit / 8u + 1u;
     };
+    const auto put_str = [&](const char* s) {
+        n = strlen(s);
+        if (n > sizeof(_config.data)) n = sizeof(_config.data);
+        memcpy(_config.data, s, n);
+    };
     switch (_config.select) {
-    case kVirtioInputName: memcpy(_config.data, kName, n = sizeof(kName) - 1u); break;
+    case kVirtioInputName:
+        put_str(_mode == Mode::kTouchscreen     ? "vrtl touchscreen"
+              : _mode == Mode::kAndroidKeyboard ? "vrtl android keyboard"
+                                                : "vrtl keyboard and mouse");
+        break;
+    case kVirtioInputSerial:
+        put_str(_mode == Mode::kTouchscreen ? "vrtl-touch0" : "vrtl-kbd0");
+        break;
     case kVirtioInputIds: {
-        const VirtioInputIds ids{kInputBusVirtual, kVirtioPciVendor, 1, 1};
+        const uint16_t prod = _mode == Mode::kTouchscreen ? 2u : _mode == Mode::kAndroidKeyboard ? 3u : 1u;
+        const VirtioInputIds ids{kInputBusVirtual, kVirtioPciVendor, prod, 1};
         memcpy(_config.data, &ids, n = sizeof(ids));
         break;
     }
+    case kVirtioInputProperties:
+        if (_mode == Mode::kTouchscreen) set(kInputPropDirect);
+        break;
     case kVirtioInputEventBits:
+        if (_mode == Mode::kTouchscreen) {
+            if (_config.subsel == kInputKey) set(kInputBtnTouch);
+            if (_config.subsel == kInputAbs) {
+                set(kInputAbsX);
+                set(kInputAbsY);
+                set(kInputAbsMtSlot);
+                set(kInputAbsMtTouchMajor);
+                set(kInputAbsMtPosX);
+                set(kInputAbsMtPosY);
+                set(kInputAbsMtTrackingId);
+                set(kInputAbsMtPressure);
+            }
+            break;
+        }
         if (_config.subsel == kInputKey) {
             for (uint32_t key = 1; key <= kLastKey; ++key) set(key);
             for (const uint32_t button : {kInputButtonLeft, kInputButtonRight, kInputButtonMiddle}) set(button);
+            if (_mode == Mode::kAndroidKeyboard)
+                for (const uint32_t key : kAndroidExtraKeys) set(key);
         }
         if (_config.subsel == kInputRel) set(kInputRelX), set(kInputRelY), set(kInputRelWheel);
         if (_config.subsel == kInputAbs) set(kInputAbsX), set(kInputAbsY);
         break;
-    case kVirtioInputAbsInfo:
-        if (_config.subsel == kInputAbsX || _config.subsel == kInputAbsY) {
-            const struct { uint32_t min, max, fuzz, flat, res; } info{0, kAbsMax, 0, 0, 0};
+    case kVirtioInputAbsInfo: {
+        struct AbsInfo { uint32_t min, max, fuzz, flat, res; };
+        if (_config.subsel == kInputAbsX || _config.subsel == kInputAbsY ||
+            (_mode == Mode::kTouchscreen && (_config.subsel == kInputAbsMtPosX || _config.subsel == kInputAbsMtPosY))) {
+            const AbsInfo info{0, kAbsMax, 0, 0, 0};
+            memcpy(_config.data, &info, n = sizeof(info));
+        } else if (_mode == Mode::kTouchscreen && _config.subsel == kInputAbsMtSlot) {
+            const AbsInfo info{0, kMtMaxSlots, 0, 0, 0};
+            memcpy(_config.data, &info, n = sizeof(info));
+        } else if (_mode == Mode::kTouchscreen && _config.subsel == kInputAbsMtTrackingId) {
+            const AbsInfo info{0, 65535u, 0, 0, 0};
+            memcpy(_config.data, &info, n = sizeof(info));
+        } else if (_mode == Mode::kTouchscreen &&
+                   (_config.subsel == kInputAbsMtTouchMajor || _config.subsel == kInputAbsMtPressure)) {
+            const AbsInfo info{0, 255u, 0, 0, 0};
             memcpy(_config.data, &info, n = sizeof(info));
         }
         break;
+    }
     default: break;
     }
     _config.size = static_cast<uint8_t>(n);
 }
 
 void VirtioInput::send_batch(const VirtioInputEvent* events, size_t count) {
+    if (count > sizeof(_ev_chains) / sizeof(_ev_chains[0])) return;
     Virtqueue& q = queue(kVirtioInputEvents);
     Guard guard(q.mutex);
     if (!running()) return;
@@ -92,6 +146,43 @@ void VirtioInput::send(uint16_t type, uint16_t code, uint32_t value) {
 void VirtioInput::send_abs(uint32_t x, uint32_t y) {
     const VirtioInputEvent ev[3] = {{kInputAbs, kInputAbsX, x}, {kInputAbs, kInputAbsY, y}, {kInputSyn, 0, 0}};
     send_batch(ev, 3);
+}
+
+void VirtioInput::send_touch_down(uint32_t slot, int32_t tracking_id, uint32_t x, uint32_t y) {
+    const VirtioInputEvent ev[9] = {
+        {kInputAbs, kInputAbsMtSlot, slot},
+        {kInputAbs, kInputAbsMtTrackingId, static_cast<uint32_t>(tracking_id)},
+        {kInputAbs, kInputAbsMtPosX, x},
+        {kInputAbs, kInputAbsMtPosY, y},
+        {kInputAbs, kInputAbsMtPressure, 128u},
+        {kInputKey, kInputBtnTouch, 1u},
+        {kInputAbs, kInputAbsX, x},
+        {kInputAbs, kInputAbsY, y},
+        {kInputSyn, 0, 0},
+    };
+    send_batch(ev, 9);
+}
+
+void VirtioInput::send_touch_move(uint32_t slot, uint32_t x, uint32_t y) {
+    const VirtioInputEvent ev[6] = {
+        {kInputAbs, kInputAbsMtSlot, slot},
+        {kInputAbs, kInputAbsMtPosX, x},
+        {kInputAbs, kInputAbsMtPosY, y},
+        {kInputAbs, kInputAbsX, x},
+        {kInputAbs, kInputAbsY, y},
+        {kInputSyn, 0, 0},
+    };
+    send_batch(ev, 6);
+}
+
+void VirtioInput::send_touch_up(uint32_t slot) {
+    const VirtioInputEvent ev[4] = {
+        {kInputAbs, kInputAbsMtSlot, slot},
+        {kInputAbs, kInputAbsMtTrackingId, 0xFFFFFFFFu}, // -1 releases contact in MT-B
+        {kInputKey, kInputBtnTouch, 0u},
+        {kInputSyn, 0, 0},
+    };
+    send_batch(ev, 4);
 }
 
 // What the driver sends, such as the state of LEDs, is taken and not used.

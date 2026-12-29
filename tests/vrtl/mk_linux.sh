@@ -7,7 +7,7 @@
 
 set -euo pipefail
 arch=${3:-i386}
-[[ $# -ge 2 && ( $arch == i386 || $arch == x86_64 || $arch == riscv64 || $arch == aarch64 ) ]] || { echo "usage: $0 LINUX-SOURCE OBJECT-DIR [i386|x86_64|riscv64|aarch64]" >&2; exit 2; }
+[[ $# -ge 2 && ( $arch == i386 || $arch == x86_64 || $arch == android-x86_64 || $arch == riscv64 || $arch == aarch64 ) ]] || { echo "usage: $0 LINUX-SOURCE OBJECT-DIR [i386|x86_64|android-x86_64|riscv64|aarch64]" >&2; exit 2; }
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$2"
 src=$(cd "$1" && pwd) obj=$(cd "$2" && pwd)
@@ -17,13 +17,13 @@ karch=$arch image=bzImage headers=$src/usr/include machine=
 make=(make -s -C "$src" O="$obj")
 case $arch in
 i386) cc=("${CC:-gcc}" -m32 -march=i486) libs=(-lgcc) ;;
-x86_64) cc=("${CC:-gcc}" -m64) libs=(-lgcc) ;;
+x86_64|android-x86_64) karch=x86_64 cc=("${CC:-gcc}" -m64) libs=(-lgcc) ;;
 riscv64)
     karch=riscv machine=$'CONFIG_64BIT=y\nCONFIG_FPU=y\nCONFIG_RISCV_ISA_C=y\nCONFIG_RISCV_SBI=y\nCONFIG_SOC_VIRT=y'
     ;;
 aarch64) karch=arm64 ;; # its GIC, timer and PSCI are always there
 esac
-if [[ $karch != "$arch" ]]; then
+if [[ $karch != "$arch" && $arch != android-x86_64 ]]; then
     image=Image headers=$obj/usr/include
     cc=(clang --target=$arch-linux-gnu -fuse-ld=lld) libs=()
     make+=(LLVM=1)
@@ -45,6 +45,10 @@ if [[ $arch == x86_64 ]]; then
     compile "$here/../../user/vrtl/guest/init.c" "$obj/container-init"
     sed "s|$obj/guest-init |$obj/container-init |" "$obj/initramfs.list" > "$obj/container.list"
     cp "$here/linux-x86_64.config" "$obj/vrtl.config"
+elif [[ $arch == android-x86_64 ]]; then
+    compile "$here/../../user/vrtl/guest/android_init.c" "$obj/android-init"
+    sed "s|$obj/guest-init |$obj/android-init |" "$obj/initramfs.list" > "$obj/android.list"
+    cp "$here/linux-android-x86_64.config" "$obj/vrtl.config"
 elif [[ $image == Image ]]; then
     cat > "$obj/vrtl.config" <<EOF
 $machine
@@ -127,5 +131,7 @@ if [[ $arch != i386 ]]; then
 fi
 if [[ $arch == x86_64 ]]; then
     "$obj/usr/gen_init_cpio" "$obj/container.list" | gzip -9 > "$obj/container-initrd"
+elif [[ $arch == android-x86_64 ]]; then
+    "$obj/usr/gen_init_cpio" "$obj/android.list" | gzip -9 > "$obj/android-initrd"
 fi
 ls -l "$obj/arch/$([[ $image == Image ]] && echo $karch || echo x86)/boot/$image"

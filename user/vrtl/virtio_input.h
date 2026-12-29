@@ -12,11 +12,17 @@ namespace vrtl {
 
 class VirtioInput : public VirtioDevice {
 public:
-    explicit VirtioInput(Vm& vm);
+    enum class Mode : uint8_t { kKeyboardMouse, kTouchscreen, kAndroidKeyboard };
+
+    explicit VirtioInput(Vm& vm, Mode mode = Mode::kKeyboardMouse);
 
     // From any thread: an event and the report that ends it. It is lost if the guest has no buffer.
     void send(uint16_t type, uint16_t code, uint32_t value);
     void send_abs(uint32_t x, uint32_t y);
+    // Linux Multi-Touch Type B (MT-B) protocol events for Android InputFlinger touchscreens.
+    void send_touch_down(uint32_t slot, int32_t tracking_id, uint32_t x, uint32_t y);
+    void send_touch_move(uint32_t slot, uint32_t x, uint32_t y);
+    void send_touch_up(uint32_t slot);
 
 private:
     void notify(uint32_t queue) override;
@@ -26,9 +32,10 @@ private:
     void answer();
     void send_batch(const hw::VirtioInputEvent* events, size_t count);
 
+    Mode _mode = Mode::kKeyboardMouse;
     Mutex _mutex; // for the configuration
     hw::VirtioInputConfig _config{};
-    Chain _ev_chains[3]; // protected by queue(kVirtioInputEvents).mutex
+    Chain _ev_chains[12]; // protected by queue(kVirtioInputEvents).mutex
 };
 
 } // namespace vrtl

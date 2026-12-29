@@ -21,12 +21,14 @@ class Machine;
 // One screen. A thread carries out the requests and shows what the guest has flushed, up to 60 times a second.
 class VirtioGpu : public VirtioDevice {
 public:
-    VirtioGpu(Vm& vm, const char* title);
+    VirtioGpu(Vm& vm, const char* title, uint32_t width = kWidth, uint32_t height = kHeight, const char* gpu3d_mode = nullptr);
     ~VirtioGpu() override;
     static bool possible(Vm& vm) { return Window::possible(vm.ring()); }
     // Where the events of the window go: the machine ends when the window is closed.
     void connect(Machine& machine, VirtioInput& input) { _machine = &machine, _input = &input; }
     void connect(Board& board, VirtioInput& input) { _board = &board, _input = &input; }
+    void connect_touch(VirtioInput& touch) { _touch = &touch; }
+    void set_android_keys(bool on) { _android_keys = on; }
 
 private:
     static constexpr uint32_t kWidth = 1024, kHeight = 768, kMaxSide = 8192;
@@ -70,7 +72,7 @@ private:
     const uint8_t* config(size_t& size) const override { return size = sizeof(_config), reinterpret_cast<const uint8_t*>(&_config); }
     void config_write(uint32_t at, uint32_t size, uint32_t v) override;
 
-    void init_3d_caps();
+    void init_3d_caps(const char* mode_override);
     bool ensure_gpu3d_shm(uint32_t min_bytes);
     void release_gpu3d_shm();
     bool forward_venus_3d(const uint8_t* payload, uint32_t size);
@@ -119,6 +121,9 @@ private:
     Machine* _machine = nullptr;
     Board* _board = nullptr;
     VirtioInput* _input = nullptr;
+    VirtioInput* _touch = nullptr;
+    bool _android_keys = false, _touch_active = false;
+    int32_t _touch_id = 0;
     std::unordered_map<uint32_t, Resource> _resources;
     std::unordered_map<uint32_t, Ctx3d> _contexts;
     std::vector<CapsetDesc> _capsets;

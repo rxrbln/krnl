@@ -2822,7 +2822,7 @@ $(USER_DIR)/ext2_luks.elf: user/common/luks.h user/common/json.h user/common/vec
 # On AArch64 we also include the x86 PC/DOS/interpreter/RIR JIT stack so DOS programs run via RIR.
 VRTL_MACHINE := $(if $(filter riscv64,$(ARCH)),riscv)$(if $(filter aarch64,$(ARCH)),arm64)$(if $(filter ppc64 ppc64le,$(ARCH)),ppc64)
 ifeq ($(VRTL_MACHINE),arm64)
-VRTL_SRCS := $(wildcard user/vrtl/*.cc) $(filter-out user/vrtl/x86/main.cc user/vrtl/x86/load.cc user/vrtl/x86/container.cc,$(wildcard user/vrtl/x86/*.cc)) $(wildcard user/vrtl/arm64/*.cc)
+VRTL_SRCS := $(wildcard user/vrtl/*.cc) $(filter-out user/vrtl/x86/main.cc user/vrtl/x86/load.cc user/vrtl/x86/container.cc user/vrtl/x86/android.cc,$(wildcard user/vrtl/x86/*.cc)) $(wildcard user/vrtl/arm64/*.cc)
 else ifneq ($(VRTL_MACHINE),)
 VRTL_SRCS := $(wildcard user/vrtl/*.cc) $(wildcard user/vrtl/$(VRTL_MACHINE)/*.cc)
 else

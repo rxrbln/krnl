@@ -7,6 +7,7 @@
 vrtl [OPTIONS] --kernel FILE            # Linux or krnl
 vrtl [OPTIONS] PROGRAM [ARGS]          # a DOS program
 vrtl run [OPTIONS] IMAGE [COMMAND [ARGS]]
+vrtl android [OPTIONS] IMAGE [APK_OR_PACKAGE]
 ```
 
 `--kernel` takes a Linux bzImage (boot protocol 2.02 or later, entered in 32-bit protected mode), which krnl's own bzImage
@@ -51,6 +52,18 @@ mounts the image, runs the program as process 1 of a namespace, and carries its 
 terminal in the messages of `user/vrtl/guest/agent.h`. The third SIGINT or SIGTERM ends a guest that does not react.
 
 There are no registries: images come from the network by other means. Volumes are directories, not files.
+
+## Android
+
+`vrtl android` runs modern Android apps inside a hardware-virtualized x86_64 Linux guest with VirtIO-GPU (2D/3D VirGL or Venus, configurable `--display WxH` and `--dpi`), a dedicated multi-touch `VirtioInput` touchscreen (`INPUT_PROP_DIRECT` + Linux MT-B protocol), Android hardware/navigation keys (`Esc` = Back, `Super` = Home, `F2` = Recents, `F3`/`F4` = Volume, right-click = Back), VirtIO-sound, VirtIO-fs, automatic ADB port forwarding (`127.0.0.1:5555 -> guest:5555`), and a vsock host↔guest bridge (`user/vrtl/guest/android_agent.h`, port 5560):
+
+```sh
+vrtl android inspect app.apk
+vrtl android --display 540x960 --data ./android-data ./android-img app.apk
+vrtl android --boot-img boot.img --system system.img --vendor vendor.img --userdata userdata.img
+```
+
+`IMAGE` can be a directory containing `system.img` (plus optional `vendor.img`, `userdata.img`, `boot.img`), an unpacked Android rootfs directory shared via `virtio-fs`, or a raw disk image. `--boot-img` parses Android `ANDROID!` boot images (v0–v4) directly for kernel, ramdisk, and command line; otherwise `tests/vrtl/mk_linux.sh LINUX-SRC OBJ android-x86_64` builds an Android-enabled Linux kernel (`tests/vrtl/linux-android-x86_64.config`: Binder/binderfs, dma-buf heaps, squashfs/erofs/f2fs/overlayfs/virtio-fs, VirtIO-GPU/input/sound/vsock) and `android-initrd` (`user/vrtl/guest/android_init.c`).
 
 ## Backends
 
