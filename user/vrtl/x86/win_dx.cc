@@ -915,6 +915,18 @@ uint32_t Win::dx_dd_query_interface(Machine&, abi::x86::VmRegs& regs) {
     HandleObj* o = get_handle(h);
     if (!id || !o) return 0x80004002u; // E_NOINTERFACE
 
+    static constexpr uint8_t kIidDevice1[16] = {
+        0x00,0x88,0x10,0x64,0x7d,0x95,0xd0,0x11,0x89,0xab,0x00,0xa0,0xc9,0x05,0x41,0x29
+    };
+    static constexpr uint8_t kIidD3d3[16] = {
+        0x40,0x32,0x22,0xbb,0x2b,0xe7,0xd0,0x11,0xa9,0xb4,0x00,0xaa,0x00,0xc0,0x99,0x3e
+    };
+    static constexpr uint8_t kIidD3d2[16] = {
+        0xc1,0x1e,0xae,0x6a,0x2a,0x66,0xd0,0x11,0x88,0x9d,0x00,0xaa,0x00,0xbb,0xb7,0x6a
+    };
+    static constexpr uint8_t kIidTexture2[16] = {
+        0x02,0x15,0x28,0x93,0xf8,0x8c,0xd0,0x11,0x89,0xab,0x00,0xa0,0xc9,0x05,0x41,0x29
+    };
     static constexpr uint8_t kIidUnknown[16] = {
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46
     };
@@ -976,6 +988,26 @@ uint32_t Win::dx_dd_query_interface(Machine&, abi::x86::VmRegs& regs) {
         0x85, 0xFA, 0x9A, 0x27, 0x81, 0x49, 0xCE, 0x11, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60
     };
 
+    if (o->kind == HandleKind::kDDraw && (!memcmp(id, kIidD3d2, 16u) || !memcmp(id, kIidD3d3, 16u))) {
+        const uint32_t vt = !memcmp(id, kIidD3d2, 16u) ? _vt_d3d2 : _vt_d3d3;
+        HandleObj d3d;
+        d3d.kind = HandleKind::kD3D7;
+        d3d.aux0 = 1;
+        const uint32_t dh = alloc_handle(std::move(d3d));
+        if (!dh) return kDdErrOutOfMem;
+        const uint32_t com = alloc_com_object(*this, vt, dh);
+        if (!com) { close_handle(dh); return kDdErrOutOfMem; }
+        get_handle(dh, HandleKind::kD3D7)->aux2 = com;
+        wr32(ppv, com);
+        return kDdOk;
+    }
+    if (o->kind == HandleKind::kDSurface && o->dds && !memcmp(id, kIidTexture2, 16u)) {
+        if (!o->legacy_com) o->legacy_com = dx_alloc_com(_vt_tex2, h);
+        if (!o->legacy_com) return kDdErrOutOfMem;
+        ++o->dds->ref_count;
+        wr32(ppv, o->legacy_com);
+        return kDdOk;
+    }
     const bool is_unk = (memcmp(id, kIidUnknown, 16u) == 0);
     bool supported = is_unk;
     uint32_t out_com = self;
@@ -1006,6 +1038,14 @@ uint32_t Win::dx_dd_query_interface(Machine&, abi::x86::VmRegs& regs) {
             if (HandleObj* dobj = get_handle(dh, HandleKind::kD3D7)) dobj->aux2 = dcom;
             wr32(ppv, dcom);
             return kDdOk;
+        }
+        break;
+    case HandleKind::kD3DDevice7:
+        if (rd32(self) == _vt_dev2 && !memcmp(id, kIidDevice1, 16u)) {
+            if (!o->legacy_com) o->legacy_com = dx_alloc_com(_vt_dev1, h);
+            if (!o->legacy_com) return kDdErrOutOfMem;
+            out_com = o->legacy_com;
+            supported = true;
         }
         break;
     case HandleKind::kD3D7:
@@ -1343,6 +1383,7 @@ uint32_t Win::dx_dds_release(Machine&, abi::x86::VmRegs& regs) {
     HandleObj* o = get_handle(h, HandleKind::kDSurface);
     if (!o || !o->dds) return 0u;
     if (o->dds->ref_count > 1u) return --o->dds->ref_count;
+    if (o->legacy_com) (void)heap_free(o->legacy_com);
     d3d_on_surface_release(*o->dds);
     if (o->dds->pixel_va) (void)vm_free(o->dds->pixel_va);
     if (o->dds->com_va) (void)heap_free(o->dds->com_va);

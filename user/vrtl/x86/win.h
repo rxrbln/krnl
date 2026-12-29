@@ -244,6 +244,7 @@ public:
         std::unique_ptr<FindState> find;
         std::unique_ptr<WinWnd> wnd;
         std::unique_ptr<GdiBitmap> dib;
+        uint32_t legacy_com = 0;
         std::unique_ptr<DDrawSurface> dds;
         std::unique_ptr<DDrawPalette> ddp;
         std::unique_ptr<DSoundBuffer> dsb;
@@ -1240,6 +1241,14 @@ private:
     uint32_t _vt_d3d7 = 0, _vt_d3ddev7 = 0, _vt_d3dvb7 = 0;
     uint32_t _vt_dsound = 0, _vt_dsbuffer = 0;
     uint32_t _vt_dinput = 0, _vt_didevice = 0;
+    uint32_t _vt_d3d3 = 0, _vt_dev3 = 0;
+    uint32_t _vt_d3d2 = 0, _vt_dev2 = 0, _vt_tex2 = 0;
+    uint32_t legacy_create2(Machine&, abi::x86::VmRegs&);
+    uint32_t _vt_mat1 = 0, _vt_mat2 = 0;
+    uint32_t legacy_material(Machine&, abi::x86::VmRegs&);
+    uint32_t legacy_set_material(Machine&, abi::x86::VmRegs&);
+    uint32_t legacy_get_material(Machine&, abi::x86::VmRegs&);
+    uint32_t legacy_view_clear(Machine&, abi::x86::VmRegs&);
     uint32_t _dd_enum_va = 0;
     uint32_t _dd_enum_str_va = 0;
     uint32_t _d3d_enum_va = 0;
