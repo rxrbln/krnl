@@ -232,7 +232,7 @@ void start_lookup(Query* q) {
 // --- SNTP (RFC 4330) ---
 
 void set_clock(uint64_t seconds) {
-    const int32_t fd = usr::p9_open(g_ring, "/proc/rtc", abi::kOpenWrite);
+    const int32_t fd = usr::p9_open(g_ring, "/dev/rtc", abi::kOpenWrite);
     if (fd < 0) return;
     char t[24];
     size_t n = usr::append_uint(t, 0, seconds);
