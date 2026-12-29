@@ -791,7 +791,7 @@ endif
 SYSINFO_TOOLS := mounts svc lsdrv ticks id whoami
 ifneq ($(INTERACTIVE)$(GUI),00)
 ifneq ($(RIVR_TARGET),)
-BOOT_TOOLS := ps top uptime dmesg reboot poweroff login
+BOOT_TOOLS := ps top uptime dmesg reboot poweroff login clear
 ifneq ($(filter x86 x86_64,$(ARCH)),)
 BOOT_TOOLS += intelwm
 endif
@@ -4704,7 +4704,7 @@ endif
 endif
 $(BUILD_DIR)/hal/hal.o: private CXXFLAGS += $(BOOT_TOOL_FLAGS)
 $(BUILD_DIR)/hal/boot_mods.o: private ASFLAGS += $(BOOT_TOOL_FLAGS)
-$(BUILD_DIR)/hal/hal.o $(BUILD_DIR)/hal/boot_mods.o: $(USER_DIR)/.interactive_mode
+$(BUILD_DIR)/hal/hal.o $(BUILD_DIR)/hal/boot_mods.o: Makefile $(USER_DIR)/.interactive_mode
 
 BOOT_ELFS := $(patsubst $(USER_DIR)/%,$(USER_DIR)/boot/%,$(USER_ELFS))
 $(USER_DIR)/boot/%.elf: $(USER_DIR)/%.elf

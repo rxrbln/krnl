@@ -115,8 +115,31 @@ void test_framebuffer() {
     check(!underlined(f, kWidth, 2, 5) && !underlined(f, kWidth, 0, 0), "cursor inverts the character below");
     put("\x1b[?25l");
     check(underlined(f, kWidth, 0, 0), "hidden cursor leaves the character");
-    put("\x1b[2J\x1b[4;1H1\n2");
-    check(lit(f, kWidth, 3, 0) && lit(f, kWidth, 1, 0), "goes on in the second row");
+    put("\x1b[2J\x1b[Ha\nbb\nccc\ndddd");
+    uint32_t top, bottom;
+    t.take_dirty(top, bottom);
+    put("\nX");
+    check(t.row == 3 && t.col == 1 && lit(f, kWidth, 0, 1) && lit(f, kWidth, 1, 2) &&
+          lit(f, kWidth, 2, 3) && lit(f, kWidth, 3, 0) && !lit(f, kWidth, 3, 1), "newline scrolls and clears the last row");
+    check(t.take_dirty(top, bottom) && top == 0 && bottom == 64, "scroll dirties all complete rows");
+    put("123456789");
+    check(lit(f, kWidth, 3, 9) && !lit(f, kWidth, 2, 9), "full bottom row waits for more text");
+    put("z");
+    check(t.row == 3 && t.col == 1 && lit(f, kWidth, 2, 9) && !lit(f, kWidth, 3, 1), "long line scrolls once");
+}
+
+void test_efi_scroll() {
+    hal::FramebufferText<8> t;
+    t.width = 16, t.height = 19, t.stride = 20;
+    t.bg = 0x101820;
+    std::vector<uint32_t> f(t.stride * t.height, 0xdeadbeef);
+    t.attach(reinterpret_cast<uintptr_t>(f.data()));
+    for (char c : std::string("aa\n\x1b[32mbb\nX")) t.feed(c);
+    check(t.row == 1 && t.col == 1 && f[0] == t.rgb(2) && f[8] == t.rgb(2) &&
+          f[8 * t.stride] == t.rgb(2) && f[8 * t.stride + 8] == t.bg, "EFI scrolls once after a full line");
+    check(f[16] == 0xdeadbeef && f[16 * t.stride] == t.bg, "scroll preserves pitch padding and partial rows");
+    t.feed('\n');
+    check(f[0] == t.rgb(2) && f[8] == t.bg && f[8 * t.stride] == t.bg, "repeated scroll clears stale cells");
 }
 
 } // namespace
@@ -125,6 +148,7 @@ int main() {
     if (mmap(reinterpret_cast<void*>(kText), 4096 * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == MAP_FAILED) return 2;
     test_vga();
     test_framebuffer();
+    test_efi_scroll();
     std::printf("%s: %d checks, %d failed\n", g_fails ? "FAIL" : "PASS", g_checks, g_fails);
     return g_fails != 0;
 }

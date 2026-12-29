@@ -70,10 +70,19 @@ struct TermCell {
 
 // Cell grid sized from the framebuffer mode (grid_alloc), row-major g_grid_cols x g_grid_rows.
 TermCell* g_cells = nullptr;
+uint32_t g_first_row = 0;
+// Redraw state stays at fixed screen positions as the cell rows rotate.
 uint16_t* g_row_drawn = nullptr;
 uint8_t*  g_row_dirty = nullptr;
 
-TermCell& cell(uint32_t r, uint32_t c) { return g_cells[static_cast<size_t>(r) * g_grid_cols + c]; }
+uint32_t storage_row(uint32_t row, uint32_t first, uint32_t rows) {
+    row += first;
+    return row < rows ? row : row - rows;
+}
+
+TermCell& cell(uint32_t r, uint32_t c) {
+    return g_cells[static_cast<size_t>(storage_row(r, g_first_row, g_grid_rows)) * g_grid_cols + c];
+}
 bool     g_cur_enabled = false;
 bool     g_cur_visible = false;
 uint32_t g_cur_col = 0;
@@ -101,6 +110,7 @@ uint32_t idx_to_rgb(uint8_t idx, bool is_fg) {
 }
 
 void grid_clear_all() {
+    g_first_row = 0;
     for (uint32_t r = 0; r < g_grid_rows; ++r) {
         for (uint32_t c = 0; c < g_grid_cols; ++c) {
             cell(r, c) = TermCell{kBlankCell, 8u, 8u};
@@ -131,12 +141,14 @@ bool grid_alloc(uint32_t cols, uint32_t rows) {
 bool grid_resize(uint32_t cols, uint32_t rows) {
     if (cols == g_grid_cols && rows == g_grid_rows) return true;
     TermCell* const old = g_cells;
-    const uint32_t had_cols = g_grid_cols, had_rows = g_grid_rows;
+    const uint32_t had_cols = g_grid_cols, had_rows = g_grid_rows, had_first = g_first_row;
     const uint32_t first = g_cur_row < rows ? 0u : g_cur_row + 1u - rows;
     g_cells = nullptr;
     const bool ok = grid_alloc(cols, rows);
-    for (uint32_t r = 0; ok && r < rows && first + r < had_rows; ++r)
-        for (uint32_t c = 0; c < cols && c < had_cols; ++c) cell(r, c) = old[(first + r) * had_cols + c];
+    for (uint32_t r = 0; ok && r < rows && first + r < had_rows; ++r) {
+        const size_t src = storage_row(first + r, had_first, had_rows);
+        for (uint32_t c = 0; c < cols && c < had_cols; ++c) cell(r, c) = old[src * had_cols + c];
+    }
     usr::free(old);
     g_cur_row -= first;
     return ok;
@@ -373,33 +385,21 @@ void fb_clear_screen(abi::IoRing& ring, int32_t /*cfd*/, uint32_t shm_id, char* 
 
 // Scrolls the grid only: several lines of output are drawn by one flush.
 void grid_scroll_line() {
-    if (g_grid_rows < 2u) return;
-    for (uint32_t r = 0; r + 1u < g_grid_rows; ++r) {
-        bool changed = (g_row_drawn[r] != g_row_drawn[r + 1u]);
-        for (uint32_t c = 0; c < g_grid_cols; ++c) {
-            const TermCell& nc = cell(r + 1u, c);
-            if (cell(r, c).glyph != nc.glyph || cell(r, c).fg_idx != nc.fg_idx ||
-                cell(r, c).bg_idx != nc.bg_idx) {
-                cell(r, c) = nc;
-                changed = true;
-            }
-        }
-        if (changed) g_row_dirty[r] = 1;
-    }
+    if (!g_grid_rows) return;
+    if (++g_first_row == g_grid_rows) g_first_row = 0;
     const uint32_t bot = g_grid_rows - 1u;
-    for (uint32_t c = 0; c < g_grid_cols; ++c) {
-        cell(bot, c) = TermCell{kBlankCell, 8u, 8u};
-    }
-    if (g_row_drawn[bot] > 0) g_row_dirty[bot] = 1;
+    for (uint32_t c = 0; c < g_grid_cols; ++c) cell(bot, c) = TermCell{kBlankCell, 8u, 8u};
+    for (uint32_t r = 0; r < g_grid_rows; ++r) g_row_dirty[r] = 1;
 }
 
 void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id, char* shm_buf,
                 uint32_t width, uint32_t height, uint32_t /*pitch*/, TermState& ts, const char* s) {
-    auto wrap_if_bottom = [&]() {
+    const uint32_t last_y = g_grid_rows ? (g_grid_rows - 1u) * g_font_h : 0u;
+    auto scroll_if_bottom = [&]() {
         if (ts.cy + g_font_h > height) {
             grid_scroll_line();
             ts.cx = 0;
-            ts.cy = (height >= g_font_h) ? (height - g_font_h) : 0u;
+            ts.cy = last_y;
         }
     };
     auto put = [&](uint32_t c) {
@@ -413,7 +413,7 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id
         if (ts.cx + cells * kFontW > width) {
             ts.cx = 0;
             ts.cy += g_font_h;
-            wrap_if_bottom();
+            scroll_if_bottom();
         }
         const uint32_t col = ts.cx / kFontW, row = ts.cy / g_font_h;
         ts.cx += cells * kFontW;
@@ -480,14 +480,14 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id
                 ts.cx = col * kFontW;
                 ts.cy = row * g_font_h;
                 if (ts.cx + kFontW > width) ts.cx = (width >= kFontW) ? (width - kFontW) : 0u;
-                if (ts.cy + g_font_h > height) ts.cy = (height >= g_font_h) ? (height - g_font_h) : 0u;
+                if (ts.cy + g_font_h > height) ts.cy = last_y;
             } else if (ch == 'A') {
                 const uint32_t n = (ts.nparams >= 1 && ts.params[0] > 0) ? ts.params[0] : 1u;
                 ts.cy = (ts.cy >= n * g_font_h) ? (ts.cy - n * g_font_h) : 0u;
             } else if (ch == 'B') {
                 const uint32_t n = (ts.nparams >= 1 && ts.params[0] > 0) ? ts.params[0] : 1u;
                 ts.cy += n * g_font_h;
-                if (ts.cy + g_font_h > height) ts.cy = (height >= g_font_h) ? (height - g_font_h) : 0u;
+                if (ts.cy + g_font_h > height) ts.cy = last_y;
             } else if (ch == 'C') {
                 const uint32_t n = (ts.nparams >= 1 && ts.params[0] > 0) ? ts.params[0] : 1u;
                 ts.cx += n * kFontW;
@@ -528,7 +528,7 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id
         if (ch == '\n') {
             ts.cx = 0;
             ts.cy += g_font_h;
-            wrap_if_bottom();
+            scroll_if_bottom();
             continue;
         }
         if (ch == '\t') {
@@ -1048,10 +1048,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         };
         const bool fg_found = cell_has_color(0u, kFg);
         const bool ansi_ok  = cell_has_color(2u * g_font_h, kAnsiColors[2]);
-        // Verify accelerated scroll-up shifts the green 'A' from row 3 to row 2 (y=g_font_h).
-        grid_scroll_line();
-        term_flush(ring, static_cast<uint32_t>(shm_id), shm_buf);
-        const bool scroll_ok = cell_has_color(1u * g_font_h, kAnsiColors[2]);
+        // A newline on the last row moves the green 'A' up and leaves the cursor at the bottom.
+        term_write(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, ts,
+                   "\x1b[9999;1H\n");
+        const bool scroll_ok = cell_has_color(g_font_h, kAnsiColors[2]) && ts.cy + g_font_h == g_grid_rows * g_font_h;
         // Verify GEM SHM BO allocation + CPU zero-copy write + 2D Blit2d + PageFlip + GemClose.
         bool gem_blit_ok = false;
         if (drm_ok) {
