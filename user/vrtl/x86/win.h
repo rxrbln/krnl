@@ -236,6 +236,8 @@ public:
         uint32_t bk_color = 0x00FFFFFFu;   // COLORREF (0x00BBGGRR), Win32 default white
         uint32_t bk_mode = 2u;             // OPAQUE=2, TRANSPARENT=1
         uint32_t font_h = 0u;              // selected HFONT for kDc
+        uint32_t text_align = 0;
+        uint32_t brush_h = 0;
         uint32_t pen_h = 0u;               // selected HPEN for kDc
         int32_t  cur_x = 0, cur_y = 0;     // current pen position for kDc
         uint32_t map_mode = 1u;            // MM_TEXT = 1 for kDc
@@ -577,6 +579,8 @@ private:
     uint32_t u32_post_message_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_post_quit_message(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_client_rect(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_sys_color_brush(Machine&, abi::x86::VmRegs&);
+    uint32_t _system_brushes[32]{};
     uint32_t u32_get_window_rect(Machine&, abi::x86::VmRegs&);
     uint32_t u32_adjust_window_rect(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_system_metrics(Machine&, abi::x86::VmRegs&);
@@ -1044,6 +1048,11 @@ private:
     uint32_t u32_move_window(Machine&, abi::x86::VmRegs&);
     uint32_t u32_change_display_settings_a(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_create_dc_a(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_shape(abi::x86::VmRegs&, bool);
+    uint32_t gdi_rectangle(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_ellipse(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_text_align(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_create_brush(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_create_pen(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_move_to_ex(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_line_to(Machine&, abi::x86::VmRegs&);
@@ -1055,6 +1064,7 @@ private:
     uint32_t ws_open_printer_a(Machine&, abi::x86::VmRegs&);
     uint32_t ws_enum_printers_a(Machine&, abi::x86::VmRegs&);
     uint32_t ws_doc_properties_a(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_get_palette_entries(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_set_palette_entries(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_stretch_blt(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_stretch_dibits(Machine&, abi::x86::VmRegs&);
@@ -1093,6 +1103,9 @@ private:
     uint32_t u32_get_class_info_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_class_name_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_window_thread_pid(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_inflate_rect(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_equal_rect(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_copy_rect(Machine&, abi::x86::VmRegs&);
     uint32_t u32_set_rect(Machine&, abi::x86::VmRegs&);
     uint32_t u32_offset_rect(Machine&, abi::x86::VmRegs&);
     uint32_t u32_pt_in_rect(Machine&, abi::x86::VmRegs&);

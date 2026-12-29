@@ -575,7 +575,7 @@ uint32_t Win::emit_thunk_stub(uint32_t id, uint8_t arg_count, bool is_cdecl) {
 
 Win::ThunkMode Win::classify_thunk_mode(ApiFn fn) {
     if (fn == &Win::k32_create_thread || fn == &Win::k32_exit_thread || fn == &Win::k32_load_library_a ||
-        fn == &Win::u32_set_focus || fn == &Win::u32_create_window_ex_a || fn == &Win::u32_get_message_a ||
+        fn == &Win::u32_set_window_pos || fn == &Win::u32_set_focus || fn == &Win::u32_create_window_ex_a || fn == &Win::u32_get_message_a ||
         fn == &Win::u32_dispatch_message_a || fn == &Win::u32_send_message_a || fn == &Win::u32_wait_message ||
         fn == &Win::u32_msg_wait_for_multiple || fn == &Win::u32_call_wndproc_a ||
         fn == &Win::u32_dialog_box_param_a || fn == &Win::u32_create_dialog_param_a || fn == &Win::u32_end_dialog ||

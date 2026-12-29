@@ -937,6 +937,8 @@ uint32_t Win::u32_adjust_window_rect(Machine&, abi::x86::VmRegs&) { return 1u; }
 
 uint32_t Win::u32_get_system_metrics(Machine&, abi::x86::VmRegs& regs) {
     switch (arg(regs, 0)) {
+    case 2u: case 3u: return 16u; // scrollbars
+    case 11u: case 12u: return 32u; // icons
     case 0u: return _dd_width;  // SM_CXSCREEN
     case 1u: return _dd_height; // SM_CYSCREEN
     default: return 0u;
@@ -1115,6 +1117,12 @@ uint32_t Win::gdi_select_object(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t hdc = arg(regs, 0), obj = arg(regs, 1);
     HandleObj* dc = get_handle(hdc, HandleKind::kDc);
     HandleObj* ho = get_handle(obj);
+    if (dc && obj >= 0x80000000u && obj <= 0x80000008u) {
+        auto& field = obj <= 0x80000005u ? dc->brush_h : dc->pen_h;
+        const auto old = field;
+        field = obj;
+        return old ? old : obj;
+    }
     if (dc && ho) {
         if (ho->kind == HandleKind::kBitmap) {
             const uint32_t prev = dc->aux1;
@@ -1131,6 +1139,11 @@ uint32_t Win::gdi_select_object(Machine&, abi::x86::VmRegs& regs) {
             dc->font_h = obj;
             return prev ? prev : 1u;
         }
+        if (ho->kind == HandleKind::kBrush) {
+            const uint32_t prev = dc->brush_h;
+            dc->brush_h = obj;
+            return prev ? prev : 1u;
+        }
         if (ho->kind == HandleKind::kPen) {
             const uint32_t prev = dc->pen_h;
             dc->pen_h = obj;
@@ -1142,6 +1155,7 @@ uint32_t Win::gdi_select_object(Machine&, abi::x86::VmRegs& regs) {
 
 uint32_t Win::gdi_delete_object(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t h = arg(regs, 0);
+    for (uint32_t brush : _system_brushes) if (h && h == brush) return 1;
     if (HandleObj* o = get_handle(h, HandleKind::kBitmap); o && o->dib && o->dib->bits_va && o->dib->owns_bits) {
         vm_free(o->dib->bits_va);
     }
@@ -1557,6 +1571,7 @@ uint32_t Win::gdi_get_device_caps(Machine&, abi::x86::VmRegs& regs) {
     case 10u: return _dd_height; // VERTRES
     case 12u: return _dd_bpp;    // BITSPIXEL
     case 14u: return 1u;         // PLANES
+    case 88u: case 90u: return 96u; // LOGPIXELSX, LOGPIXELSY
     default:  return 0u;
     }
 }
