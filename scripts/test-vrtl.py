@@ -306,6 +306,15 @@ def test_undefined(console, _peer):
     console.receive()
 
 
+def test_xsave(console, _peer):
+    """Hardware guest on a host with AVX, or the fallback on a CPU without XSAVE."""
+    flags = console.run("cat /dev/cpu/cpu0/info").split()
+    output = console.run("vrtl --kernel /xsave")
+    expected = b"XSAVE AVX OK" if b"avx" in flags and b"xsave" in flags else b"XSAVE hidden OK"
+    if expected not in output or b"guest powered off" not in output:
+        raise RuntimeError(f"Expected {expected!r} and a clean shutdown")
+
+
 def test_krnl(console, peer):
     console.send(b"vrtl -m 128 --smp 2 --kernel /krnl --disk /guest.img,ro --9p host=/,ro " + (b"--net user" if peer else b"") + b" --append 'guest=1 root=/dev/blk0'\r")
     console.expect(b"\r$ \x1b[K", 60)
@@ -475,6 +484,11 @@ def test(options, directory):
         subprocess.run(["nasm", "-f", "bin", "-o", root / "dos/MOUSETST.COM", "tests/vrtl/mousetest.asm"], check=True)
     kernel = build / ("krnl.bzImage" if arch == "x86_64" else "krnl.elf")
     tests = [test_interface, test_dos] if pc else [test_interface]
+    if arch == "x86_64" and not options.bochs and options.only in (None, "xsave"):
+        obj = directory / "xsave.o"
+        subprocess.run(["nasm", "-f", "elf32", "tests/vrtl/xsave.asm", "-o", obj], check=True)
+        subprocess.run(["ld", "-m", "elf_i386", "-Ttext", "0x101000", "-o", root / "xsave", obj], check=True)
+        tests.append(test_xsave)
     if arch == "aarch64":
         subprocess.run(["clang", "--target=aarch64-none-elf", "-nostdlib", "-static", "-fuse-ld=lld", "-Wl,--image-base=0x40000000", "-Wl,--build-id=none",
                         "-o", root / "bare", "tests/vrtl/arm64_guest.S"], check=True)
@@ -525,7 +539,7 @@ if __name__ == "__main__":
     parser.add_argument("--linux", help="also start this 32-bit Linux bzImage, built with tests/vrtl/init.c as its /init")
     parser.add_argument("--linux64", help="also start this 64-bit one of the architecture with several CPUs")
     parser.add_argument("--image", help="also run programs of this container image, a directory with Alpine Linux")
-    parser.add_argument("--only", choices=("interface", "dos", "undefined", "linux", "smp", "share", "container", "krnl", "bridge", "screen"), help="run one of the tests")
+    parser.add_argument("--only", choices=("interface", "xsave", "dos", "undefined", "linux", "smp", "share", "container", "krnl", "bridge", "screen"), help="run one of the tests")
     parser.add_argument("--accel", default="kvm")
     parser.add_argument("--cpu", help="QEMU's CPU model: host by default, for aarch64 cortex-a57")
     parser.add_argument("--gic", choices=("2", "3"), default="2", help="aarch64: the version of the host's GIC, and so of the guests'")

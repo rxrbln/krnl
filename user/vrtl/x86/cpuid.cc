@@ -53,7 +53,7 @@ static const HostCpuidCache& host_cpuid_cache() {
 // The host's CPU without what this machine or the kernel's VM does not have: machine check, MTRRs,
 // performance counters, nested virtualization. XSAVE/AVX/AVX2/FMA are exposed when kVmCapXsave is present.
 // All CPUs are cores of one package.
-static void fill_cpuid(const Vm& vm, const Machine& machine, uint32_t cpu_index, bool osxsave, abi::x86::VmRun& r) {
+static void fill_cpuid(const Vm& vm, const Machine& machine, uint32_t cpu_index, bool osxsave, uint8_t xcr0, abi::x86::VmRun& r) {
     const uint32_t leaf = static_cast<uint32_t>(r.rax), sub = static_cast<uint32_t>(r.rcx);
     const bool apic = machine.has_apic();
     const bool hw_vm = !vm.software() && vm.caps().backend != abi::kVmBackendVm86;
@@ -68,6 +68,7 @@ static void fill_cpuid(const Vm& vm, const Machine& machine, uint32_t cpu_index,
     const bool hw_xsave = false;
     const bool hw_avx = false;
     (void)osxsave;
+    (void)xcr0;
 #endif
     const uint32_t cpus = machine.cpus(), id_bits = cpus > 1 ? 32u - static_cast<uint32_t>(__builtin_clz(cpus - 1u)) : 0u, ids = 1u << id_bits;
     const uint32_t kMaxLeaf = hw_xsave ? 0xDu : (apic ? 0xBu : 7u);
@@ -198,7 +199,7 @@ static void fill_cpuid(const Vm& vm, const Machine& machine, uint32_t cpu_index,
             const uint32_t max_sz = (xcr0_mask & 4u) ? (ymm_off + ymm_sz) : 576u;
             if (sub == 0u) {
                 a = xcr0_mask;
-                b = osxsave ? max_sz : 576u;
+                b = ((xcr0 & 4u) && (xcr0_mask & 4u)) ? (ymm_off + ymm_sz) : 576u;
                 c = max_sz;
                 d = 0u;
             } else if (sub == 1u) {
@@ -263,13 +264,13 @@ static void fill_cpuid(const Vm& vm, const Machine& machine, uint32_t cpu_index,
 }
 
 void Cpu::cpuid(abi::x86::VmRun& r, bool osxsave) const {
-    fill_cpuid(_vm, _machine, _index, osxsave, r);
+    fill_cpuid(_vm, _machine, _index, osxsave, r.xcr0 ? r.xcr0 : 1u, r);
 }
 
 void Cpu::cpuid_io(abi::x86::VmRegs& g) const {
     abi::x86::VmRun r{};
     r.rax = g.rax, r.rcx = g.rcx;
-    fill_cpuid(_vm, _machine, _index, (g.cr4 & kCr4Osxsave) != 0u, r);
+    fill_cpuid(_vm, _machine, _index, (g.cr4 & kCr4Osxsave) != 0u, 1u, r);
     g.rax = r.rax, g.rbx = r.rbx, g.rcx = r.rcx, g.rdx = r.rdx;
 }
 

@@ -1555,6 +1555,8 @@ private:
         const uint64_t raw_rflags = ec.have_rflags ? ec.rflags : vmread(kVmcsGuestRflags);
         io->rflags = vcpu.vm86_emul ? (raw_rflags & ~(hw::kEflagsIf | hw::kEflagsVm)) | (vcpu.vif ? hw::kEflagsIf : 0u) | vcpu.kept : raw_rflags;
         io->cr8 = static_cast<uint8_t>(irqchip ? ((vcpu.lapic.tpr >> 4) & 0xFu) : (vcpu.cr8 & 0xFu));
+        if ((guest_cr4(vcpu) & hw::kCr4Osxsave) != 0ULL) io->exit_flags |= abi::x86::kVmExitFlagOsxsave;
+        io->xcr0 = static_cast<uint8_t>(vcpu.guest_xcr0);
         const bool irq_en = vcpu.vm86_emul ? (vcpu.vif && !vcpu.sti_shadow) : (raw_rflags & hw::kEflagsIf) != 0;
         io->exit.irq_ready = (irq_en && vcpu.pending == 0 && ((ec.have_int_state ? ec.int_state : vmread(kVmcsGuestIntState)) & kShadow) == 0) ? 1u : 0u;
         return true;
@@ -1752,13 +1754,13 @@ private:
             out->insn_len = finish_insn(ec);
             return false;
         case kExitXsetbv: {
-            if (host_xsave_mask == 0ULL) {
+            if (host_xsave_mask == 0ULL || (guest_cr4(vcpu) & hw::kCr4Osxsave) == 0ULL) {
                 vcpu.pending = abi::kVmEventFault | hw::kVecUd;
                 return true;
             }
             const uint32_t cpl = static_cast<uint32_t>((vmread(kVmcsGuestSsAr) >> 5) & 3u);
             const uint64_t val = (vcpu.regs.rax & 0xFFFFFFFFu) | (vcpu.regs.rdx << 32);
-            const bool valid = cpl == 0 && (guest_cr4(vcpu) & hw::kCr4Osxsave) != 0 &&
+            const bool valid = cpl == 0 &&
                                (vcpu.regs.rcx & 0xFFFFFFFFu) == 0 &&
                                (val & 1ULL) != 0 && (val & ~host_xsave_mask) == 0 &&
                                (!(val & 4ULL) || (val & 2ULL)) &&

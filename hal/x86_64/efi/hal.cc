@@ -1822,7 +1822,7 @@ bool vm_query_op(abi::VmCaps* out) {
                     abi::kVmCapCpuid | abi::kVmCapMsr | abi::kVmCapIrqInject |
                     abi::kVmCapIoEvent | abi::kVmCapLapic;
         if (g_intel_vmx.ept_available) out->caps |= abi::kVmCapNestedPaging;
-        if (g_xsave_mask != 0ULL) out->caps |= abi::kVmCapXsave;
+        if (g_xsave_mask != 0ULL && (g_intel_vmx.cr4_fixed1 & hw::kCr4Osxsave) != 0ULL) out->caps |= abi::kVmCapXsave;
         if (g_intel_vmx.apicv_available) out->caps |= abi::kVmCapAvic;
         out->revision = g_intel_vmx.vmcs_rev;
         out->max_vcpus = ~0u;
@@ -1977,7 +1977,7 @@ void vcpu_fpu_flush_local(Cpu& me, bool restore_host) {
     me.fpu_vcpu = nullptr;
     __atomic_store_n(&vcpu_fpu_cpu(*v), -1, __ATOMIC_RELEASE);
     if (restore_host && me.ctx) {
-        if (g_xsave_mask != 0 && me.ctx->fpu_valid != 0) fpu_restore_mask(me.ctx->fpu, gmask);
+        if (g_xsave_mask != 0 && me.ctx->fpu_valid != 0) fpu_restore_mask(me.ctx->fpu, g_xsave_mask);
         else fpu_restore(me.ctx->fpu_valid ? me.ctx->fpu : g_zero_fxsave);
     }
 }

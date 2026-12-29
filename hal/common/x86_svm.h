@@ -849,6 +849,7 @@ struct AmdSvm {
         io->rip = vmcb->rip; io->rflags = vmcb->rflags;
         io->cr8 = static_cast<uint8_t>(irqchip ? ((v.lapic.tpr >> 4) & 0xFu) : (vmcb->v_tpr_irq & 0xFu));
         if ((vmcb->cr4 & hw::kCr4Osxsave) != 0ULL) io->exit_flags |= abi::x86::kVmExitFlagOsxsave;
+        io->xcr0 = static_cast<uint8_t>(v.guest_xcr0);
         out->irq_ready = irq_ready() ? 1u : 0u;
         return true;
     }
@@ -1333,12 +1334,12 @@ private:
             return handle_cr_write(v, vmcb, code == kExitWriteCr4 ? 4u : 0u, code != kExitCr0SelWrite);
         }
         if (code == kExitXsetbv) {
-            if (host_xsave_mask == 0ULL) {
+            if (host_xsave_mask == 0ULL || (vmcb->cr4 & hw::kCr4Osxsave) == 0ULL) {
                 v.pending = abi::kVmEventFault | hw::kVecUd;
                 return true;
             }
             const uint64_t val = (vmcb->rax & 0xFFFFFFFFu) | (v.regs.rdx << 32);
-            const bool valid = vmcb->cpl == 0 && (vmcb->cr4 & hw::kCr4Osxsave) != 0 &&
+            const bool valid = vmcb->cpl == 0 &&
                                (v.regs.rcx & 0xFFFFFFFFu) == 0 &&
                                (val & 1ULL) != 0 && (val & ~host_xsave_mask) == 0 &&
                                (!(val & 4ULL) || (val & 2ULL)) &&

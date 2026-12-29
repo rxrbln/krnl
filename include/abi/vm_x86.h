@@ -67,7 +67,8 @@ struct VmRun {
     VmExit   exit;         // out
     uint8_t  cr8;          // in/out: task priority (CR8[3:0] <-> LAPIC TPR[7:4])
     uint8_t  exit_flags;   // out: kVmExitFlag*
-    uint8_t  pad[6];
+    uint8_t  xcr0;         // out: live guest XCR0 low byte when kVmCapXsave is supported
+    uint8_t  pad[5];
 };
 
 inline bool vm_exit_writes(const VmExit& e) { return e.io_is_in == 0; } // kVmExitMmio
