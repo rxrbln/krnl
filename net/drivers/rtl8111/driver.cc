@@ -477,6 +477,15 @@ void rtl_hw_start_8125(uintptr_t mmio, Setup setup, uint32_t pci_func) {
     rtl_mac_ocp_modify(mmio, 0xE860u, 0x0000u, 0x0080u);
 }
 
+void rtl_write_mac(uintptr_t mmio, uint32_t lo, uint16_t hi) {
+    w8(mmio, kRegCr9346, kCr9346Unlock);
+    w32(mmio, kRegMac4, hi);
+    (void)r32(mmio, kRegMac4);
+    w32(mmio, kRegMac0, lo);
+    (void)r32(mmio, kRegMac0);
+    w8(mmio, kRegCr9346, kCr9346Normal);
+}
+
 // The factory address is in a backup register from RTL8168G on (ERI 0xE0/0xE4) and RTL8125 on (MMIO 0x19E0);
 // the chip may have lost the working copy.
 bool rtl_read_mac(uintptr_t mmio, bool has_eri_backup, bool is_8125, uint8_t* mac) {
@@ -493,12 +502,7 @@ bool rtl_read_mac(uintptr_t mmio, bool has_eri_backup, bool is_8125, uint8_t* ma
         };
         if (nic_mac_valid(bmac) && (blo != lo || bhi != hi)) {
             lo = blo, hi = bhi;
-            w8(mmio, kRegCr9346, kCr9346Unlock);
-            w32(mmio, kRegMac4, hi);
-            (void)r32(mmio, kRegMac4);
-            w32(mmio, kRegMac0, lo);
-            (void)r32(mmio, kRegMac0);
-            w8(mmio, kRegCr9346, kCr9346Normal);
+            rtl_write_mac(mmio, lo, hi);
         }
     }
     for (uint32_t i = 0; i < 4u; ++i) mac[i] = static_cast<uint8_t>(lo >> (i * 8u));
@@ -823,6 +827,11 @@ bool rtl8111_resume(NicDev* self, abi::IoRing& ring) {
     auto* d = reinterpret_cast<Rtl8111Dev*>(self);
     const Chip chip = rtl_identify(d->xid, d->pci_dev);
     const bool is_8168g_up = chip.setup != Setup::kBasic;
+    uint16_t cmd = 0;
+    if (!usr::pci_cfg_read16(ring, self->unit, abi::kPciRegCommand, &cmd) || cmd == 0xFFFFu || !(cmd & abi::kPciCmdMemSpace)) {
+        usr::KlogLine(ring).s("rtl8111: resume MMIO unavailable, PCI command ").x(cmd, 4);
+        return false;
+    }
     w32(d->mmio, kRegRcr, d->rcr_base);
     if (d->is_8125) {
         w32(d->mmio, kRegImr8125, 0u);
@@ -839,8 +848,33 @@ bool rtl8111_resume(NicDev* self, abi::IoRing& ring) {
         if ((r8(d->mmio, kRegCmd) & kCmdRst) == 0u) break;
         nic_mb();
     }
+    if (r8(d->mmio, kRegCmd) & kCmdRst) {
+        usr::KlogLine(ring).s("rtl8111: resume reset timed out");
+        return false;
+    }
+
+    // S3 can return the device in D0 with bus mastering still disabled by
+    // the D3 transition. Request DMA after reset, just as at initial probe.
+    const uint16_t before = cmd;
+    usr::pci_dma_on(ring, self->unit);
+    if (!usr::pci_cfg_read16(ring, self->unit, abi::kPciRegCommand, &cmd) || cmd == 0xFFFFu || !(cmd & abi::kPciCmdBusMaster)) {
+        usr::KlogLine(ring).s("rtl8111: resume DMA unavailable, PCI command ").x(cmd, 4);
+        return false;
+    }
+    // Recover the receive filter if firmware lost the station address.
+    const auto* mac = self->mac;
+    const uint32_t lo = mac[0] | (mac[1] << 8) | (mac[2] << 16) | (uint32_t{mac[3]} << 24);
+    const uint16_t hi = static_cast<uint16_t>(mac[4] | (mac[5] << 8));
+    if (r32(d->mmio, kRegMac0) != lo || r16(d->mmio, kRegMac4) != hi) rtl_write_mac(d->mmio, lo, hi);
     rtl8111_hw_start(*d, ring, chip);
-    return true;
+    const uint8_t state = r8(d->mmio, kRegCmd);
+    const bool ready = state != 0xFFu && (state & (kCmdRe | kCmdTe)) == (kCmdRe | kCmdTe) &&
+                       r32(d->mmio, kRegMac0) == lo && r16(d->mmio, kRegMac4) == hi &&
+                       r32(d->mmio, kRegRdsarLo) == static_cast<uint32_t>(d->rxq_pa) &&
+                       r32(d->mmio, kRegTnpdsLo) == static_cast<uint32_t>(d->txq_pa);
+    usr::KlogLine(ring).s("rtl8111: resume PCI command ").x(before, 4).s(" -> ").x(cmd, 4)
+        .s(" MAC command ").x(state, 2).s(ready ? " ready" : " readback failed");
+    return ready;
 }
 
 void rtl8111_ack_irq(NicDev* self) {
