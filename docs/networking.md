@@ -21,6 +21,8 @@ that grow with their use.
 
 ## 1. Interfaces
 
+See also [Diagnosing Ethernet throughput](device-performance.md#ethernet).
+
 Wired cards are named `eth0`, `eth1`, ... and wireless ones `wlan0`, ...; `lo` is the loopback. A command
 also takes the PCI address of a card instead of its name.
 

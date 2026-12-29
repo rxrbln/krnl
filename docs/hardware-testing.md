@@ -7,6 +7,8 @@ console and remote reset.
 
 For S3 tests, start with [Bringing up a device after suspend to RAM](suspend-resume.md).
 
+See also [Diagnosing slow Ethernet, graphics and CPU scaling](device-performance.md).
+
 ## 1. Building
 
 - **Toolchain:** `clang++`, `clang` (assembler) and `ld.lld` for every target; the `rivr`
