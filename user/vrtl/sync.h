@@ -13,6 +13,7 @@ namespace vrtl {
 
 class Mutex {
 public:
+    bool try_lock() { return pthread_mutex_trylock(&_mutex) == 0; }
     void lock() { pthread_mutex_lock(&_mutex); }
     void unlock() { pthread_mutex_unlock(&_mutex); }
 

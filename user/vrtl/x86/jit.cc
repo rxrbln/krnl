@@ -311,6 +311,18 @@ Region* Jit::translate(uint64_t va) {
     if (k.shape.mode == 8 && sizeof(uintptr_t) < 8) return nullptr;
     const uint64_t cr3 = active_cr3();
     if (_cold_arena.full()) clear();
+    // Background optimization can hold the compiler lock for hundreds of milliseconds.
+    // DOS must keep interpreting and servicing audio until the compiler is free.
+    const bool audio = _i._machine.has_sound();
+    struct CompilerLock {
+        Mutex* held = nullptr;
+        ~CompilerLock() { if (held) held->unlock(); }
+        bool acquire(Mutex& mutex) {
+            if (!mutex.try_lock()) return false;
+            held = &mutex;
+            return true;
+        }
+    } lock;
     if (Region* const existing = ht_find(k)) {
         Region& r = *existing;
         if (r.code) {
@@ -318,13 +330,14 @@ Region* Jit::translate(uint64_t va) {
             return &r;
         }
         if (r.wait) return --r.wait, nullptr;
+        if (audio && !lock.acquire(_rivr_mutex)) return nullptr;
         if (!explore(r, kTier1Insns)) {
             if (_i._insns[k.va % Interpreter::kInsns].region == &r) _i._insns[k.va % Interpreter::kInsns].region = nullptr;
             r.wait = 16;
             return nullptr;
         }
         keep_code(r);
-        const bool ok = compile(r, 0u, &_cold_arena, this, nullptr, nullptr, &_rivr_mutex);
+        const bool ok = compile(r, 0u, &_cold_arena, this, nullptr, nullptr, audio ? nullptr : &_rivr_mutex);
         ++(ok ? _counts.translated : _counts.failed);
         if (!ok) {
             if (_i._insns[k.va % Interpreter::kInsns].region == &r) _i._insns[k.va % Interpreter::kInsns].region = nullptr;
@@ -339,11 +352,12 @@ Region* Jit::translate(uint64_t va) {
         return &r;
     }
     if (_regions.size() >= kMaxRegions) clear();
+    if (audio && !lock.acquire(_rivr_mutex)) return nullptr;
     auto r = std::make_unique<Region>();
     r->rip = _i._g.rip, r->base = k.base, r->gpa_page = k.gpa_page, r->shape = k.shape;
     if (!explore(*r, kTier1Insns)) return nullptr;
     keep_code(*r);
-    const bool ok = compile(*r, 0u, &_cold_arena, this, nullptr, nullptr, &_rivr_mutex);
+    const bool ok = compile(*r, 0u, &_cold_arena, this, nullptr, nullptr, audio ? nullptr : &_rivr_mutex);
     ++(ok ? _counts.translated : _counts.failed);
     if (!ok) return nullptr;
     r->tier = 1, r->entries = 0, r->executed = 0;
