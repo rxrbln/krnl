@@ -385,7 +385,7 @@ bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint3
         if (!l0_pa) return false;
         l0 = reinterpret_cast<uint32_t*>(phys_ptr(l0_pa));
         for (uint32_t i = 0; i < 1024u; ++i) l0[i] = 0u;
-        rec->l1[vpn1] = sv32_pte(static_cast<uint32_t>(l0_pa), kPteV);
+        __atomic_store_n(&rec->l1[vpn1], sv32_pte(static_cast<uint32_t>(l0_pa), kPteV), __ATOMIC_RELEASE);
     } else {
         const uint32_t l0_pa = (rec->l1[vpn1] >> 10) << 12;
         l0 = reinterpret_cast<uint32_t*>(phys_ptr(l0_pa));
@@ -399,7 +399,7 @@ bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint3
         if (flags & hal::kMapRead) pte_flags |= kPteR;
         if (flags & hal::kMapWrite) pte_flags |= kPteW | kPteD;
         if (flags & hal::kMapExec) pte_flags |= kPteX;
-        l0[vpn0] = sv32_pte(static_cast<uint32_t>(pa), pte_flags);
+        __atomic_store_n(&l0[vpn0], sv32_pte(static_cast<uint32_t>(pa), pte_flags), __ATOMIC_RELEASE);
     }
     asm volatile("sfence.vma %0, zero" :: "r"(va) : "memory");
     return true;

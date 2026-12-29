@@ -356,7 +356,7 @@ bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint3
         const hal::PhysAddr p = g_callbacks->alloc_pt_page();
         if (!p) return false;
         memset(reinterpret_cast<void*>(p), 0, kPageSize);
-        l1[i1] = p;
+        __atomic_store_n(&l1[i1], p, __ATOMIC_RELEASE);
     }
     auto* l2 = reinterpret_cast<uint64_t*>(l1[i1]);
     if (!l2[i2]) {
@@ -364,10 +364,13 @@ bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint3
         const hal::PhysAddr p = g_callbacks->alloc_pt_page();
         if (!p) return false;
         memset(reinterpret_cast<void*>(p), 0, kPageSize);
-        l2[i2] = p;
+        __atomic_store_n(&l2[i2], p, __ATOMIC_RELEASE);
     }
     auto* l3 = reinterpret_cast<uint64_t*>(l2[i2]);
-    l3[i3] = (flags == 0u) ? 0ULL : make_ia64_pte(pa, flags);
+    const uint64_t old = l3[i3];
+    __atomic_store_n(&l3[i3], (flags == 0u) ? 0ULL : make_ia64_pte(pa, flags), __ATOMIC_RELEASE);
+    // No TLB holds a page that was not mapped. First touches come without the kernel lock, which keeps purges apart.
+    if (old == 0) return true;
 
     // ptc.ga purges the page under the region ID in rr0, on every CPU: an aspace not loaded here lends its ID
     const uint32_t cpu = hw_cpu_id();

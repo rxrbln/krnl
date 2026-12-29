@@ -841,7 +841,7 @@ uint64_t* next_table(uint64_t& e, bool allocate) {
         if (pt_pa == 0) return nullptr;
         auto* p = reinterpret_cast<uint64_t*>(phys_ptr(pt_pa));
         for (size_t i = 0; i < 512; ++i) p[i] = 0;
-        e = static_cast<uint64_t>(pt_pa) | kDescValid | kDescTable;
+        __atomic_store_n(&e, static_cast<uint64_t>(pt_pa) | kDescValid | kDescTable, __ATOMIC_RELEASE);
     }
     return reinterpret_cast<uint64_t*>(phys_ptr(e & 0x0000FFFFFFFFF000ULL));
 }
@@ -1050,7 +1050,7 @@ bool aspace_map_huge(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
             return false;
         }
     }
-    *l2e = encode_user_desc(pa, flags, true);
+    __atomic_store_n(l2e, encode_user_desc(pa, flags, true), __ATOMIC_RELEASE);
     asm volatile("dsb ishst; tlbi vae1is, %0; dsb ish; isb" : : "r"(tlbi_arg) : "memory");
     if (reclaim_l3) free_table(reclaim_l3);
     return true;
@@ -1072,14 +1072,10 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     }
     uint64_t* pte_ptr = walk_or_alloc_l3_pte(aspace, va, flags != 0);
     if (!pte_ptr) return (flags == 0);
-    if (flags == 0) {
-        *pte_ptr = 0;
-        asm volatile("dsb ishst; tlbi vae1is, %0; dsb ish; isb" : : "r"(tlbi_arg) : "memory");
-        return true;
-    }
-
-    *pte_ptr = encode_user_desc(pa, flags, false);
-    asm volatile("dsb ishst; tlbi vae1is, %0; dsb ish; isb" : : "r"(tlbi_arg) : "memory");
+    const bool was_valid = (*pte_ptr & kDescValid) != 0; // no TLB holds an entry that was not
+    __atomic_store_n(pte_ptr, flags == 0 ? 0 : encode_user_desc(pa, flags, false), __ATOMIC_RELEASE);
+    if (was_valid) asm volatile("dsb ishst; tlbi vae1is, %0; dsb ish; isb" : : "r"(tlbi_arg) : "memory");
+    else asm volatile("dsb ishst; isb" : : : "memory");
     return true;
 }
 

@@ -519,7 +519,7 @@ uint64_t* next_table(uint64_t& e, bool allocate) {
         if (pt_pa == 0) return nullptr;
         auto* p = reinterpret_cast<uint64_t*>(phys_ptr(pt_pa));
         for (size_t i = 0; i < 512; ++i) p[i] = 0;
-        e = make_pte(static_cast<uintptr_t>(pt_pa), kPteV);
+        __atomic_store_n(&e, make_pte(static_cast<uintptr_t>(pt_pa), kPteV), __ATOMIC_RELEASE);
     }
     return reinterpret_cast<uint64_t*>(phys_ptr(pte_phys(e)));
 }
@@ -695,7 +695,7 @@ bool aspace_map_huge(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
             return false;
         }
     }
-    *l1e = encode_user_pte(pa, flags);
+    __atomic_store_n(l1e, encode_user_pte(pa, flags), __ATOMIC_RELEASE);
     tlb_page_changed(r, aspace, va);
     if (reclaim_l0) {
         if (g_callbacks && g_callbacks->tlb_shootdown_all) g_callbacks->tlb_shootdown_all();
@@ -725,7 +725,7 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
         return true;
     }
 
-    *pte_ptr = encode_user_pte(pa, flags);
+    __atomic_store_n(pte_ptr, encode_user_pte(pa, flags), __ATOMIC_RELEASE);
     tlb_page_changed(r, aspace, va);
     return true;
 }
