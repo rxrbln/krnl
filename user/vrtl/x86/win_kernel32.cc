@@ -108,6 +108,7 @@ void Win::register_kernel32() {
     k("HeapReAlloc",                4, &Win::k32_heap_realloc);
     k("HeapFree",                   3, &Win::k32_heap_free);
     k("HeapSize",                   3, &Win::k32_heap_size);
+    k("GlobalSize",                 1, &Win::k32_global_size);
     k("GlobalAlloc",                2, &Win::k32_global_alloc);
     k("GlobalReAlloc",              3, &Win::k32_global_realloc);
     k("GlobalFree",                 1, &Win::k32_global_free);
@@ -155,6 +156,7 @@ void Win::register_kernel32() {
     k("GetEnvironmentStringsA",     0, &Win::k32_get_env_strings_a);
     k("FreeEnvironmentStringsA",    1, &Win::k32_free_env_strings_a);
     k("GetStartupInfoA",            1, &Win::k32_get_startup_info_a);
+    k("GetProcessVersion",          1, &Win::k32_get_process_version);
     k("GetVersion",                 0, &Win::k32_get_version);
     k("GetVersionExA",              1, &Win::k32_get_version_ex_a);
 
@@ -276,7 +278,7 @@ uint32_t Win::k32_virtual_alloc(Machine&, abi::x86::VmRegs& regs) {
             return aligned;
         }
     }
-    const uint32_t align = (alloc_type & 0x2000u) ? 65536u : 4096u;
+    const uint32_t align = (!addr || (alloc_type & 0x2000u)) ? 65536u : 4096u;
     const uint32_t va = vm_alloc(addr, size, align);
     if (!va) set_last_error(8u /* ERROR_NOT_ENOUGH_MEMORY */);
     return va;
@@ -284,7 +286,15 @@ uint32_t Win::k32_virtual_alloc(Machine&, abi::x86::VmRegs& regs) {
 
 uint32_t Win::k32_virtual_free(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t addr = arg(regs, 0), free_type = arg(regs, 2);
-    if (free_type & 0x8000u /* MEM_RELEASE */) (void)vm_free(addr);
+    if (free_type != 0x8000u && free_type != 0x4000u) {
+        set_last_error(kErrInvalidParam);
+        return 0;
+    }
+    if (free_type == 0x8000u /* MEM_RELEASE */) {
+        if (!arg(regs, 1) && vm_free(addr)) return 1;
+        set_last_error(kErrInvalidParam);
+        return 0;
+    }
     return 1u;
 }
 
@@ -327,6 +337,8 @@ uint32_t Win::k32_heap_free(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::k32_heap_size(Machine&, abi::x86::VmRegs& regs) {
     return heap_size(arg(regs, 2));
 }
+
+uint32_t Win::k32_global_size(Machine&, abi::x86::VmRegs& regs) { return heap_size(arg(regs, 0)); }
 
 uint32_t Win::k32_global_alloc(Machine&, abi::x86::VmRegs& regs) {
     return heap_alloc(arg(regs, 1), (arg(regs, 0) & 0x40u /* GMEM_ZEROINIT */) != 0);
@@ -763,13 +775,17 @@ std::string Win::module_path(const std::string& path, const std::string& name) c
 }
 
 uint32_t Win::k32_load_library_a(Machine&, abi::x86::VmRegs& regs) {
-    const std::string raw = read_cstr(arg(regs, 0));
+    std::string raw = read_cstr(arg(regs, 0));
     if (raw.empty()) return 0;
     std::string base = raw;
     for (char& c : base) if (c == '\\') c = '/';
     const size_t sl = base.find_last_of('/');
     std::string bname = to_lower(sl == std::string::npos ? base : base.substr(sl + 1u));
-    if (bname.find('.') == std::string::npos) bname += ".dll";
+    if (bname.empty()) return 0;
+    if (bname.find('.') == std::string::npos) {
+        bname += ".dll";
+        raw += ".dll";
+    }
     if (Module* m = find_module_by_name(bname)) {
         ++m->ref_count;
         return m->base;
@@ -824,7 +840,17 @@ uint32_t Win::k32_load_library_a(Machine&, abi::x86::VmRegs& regs) {
     return hmod;
 }
 
-uint32_t Win::k32_free_library(Machine&, abi::x86::VmRegs&) { return 1u; }
+uint32_t Win::k32_free_library(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t h = arg(regs, 0);
+    Module* m = h ? find_module_by_handle(h) : nullptr;
+    if (!m || !m->ref_count) {
+        set_last_error(6u /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+    // Keep mapped images resident while callbacks or imported functions may still point into them.
+    --m->ref_count;
+    return 1;
+}
 
 uint32_t Win::k32_get_proc_address(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t hmod = arg(regs, 0), proc = arg(regs, 1);
@@ -849,6 +875,12 @@ uint32_t Win::k32_get_startup_info_a(Machine&, abi::x86::VmRegs& regs) {
         wr16(va + 48u, 1u /* SW_SHOWNORMAL */);
     }
     return 0;
+}
+
+uint32_t Win::k32_get_process_version(Machine& m, abi::x86::VmRegs& r) {
+    if (arg(r, 0) && arg(r, 0) != k32_get_current_process_id(m, r)) return 0;
+    const uint32_t opt = _main_hmodule + rd32(_main_hmodule + 60) + 24;
+    return (static_cast<uint32_t>(rd16(opt + 48)) << 16) | rd16(opt + 50);
 }
 
 uint32_t Win::k32_get_version(Machine&, abi::x86::VmRegs&) {

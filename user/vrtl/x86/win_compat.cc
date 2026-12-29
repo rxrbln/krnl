@@ -299,6 +299,10 @@ void Win::register_compat() {
     for (const char* crt : {"crtdll.dll", "msvcrt.dll"}) {
         register_native_stub(crt, "_ftol",  kFtolCode,  sizeof(kFtolCode));
         register_native_stub(crt, "_CIpow", kCiPowCode, sizeof(kCiPowCode));
+        register_api(crt, "malloc",    0, 1, &Win::crt_malloc, true);
+        register_api(crt, "calloc",    0, 2, &Win::crt_calloc, true);
+        register_api(crt, "realloc",   0, 2, &Win::crt_realloc, true);
+        register_api(crt, "free",      0, 1, &Win::k32_global_free, true);
         register_api(crt, "_strupr",   0, 1, &Win::crt_strupr,   true);
         register_api(crt, "_stricmp",  0, 2, &Win::crt_stricmp,  true);
         register_api(crt, "_strnicmp", 0, 3, &Win::crt_strnicmp, true);
@@ -689,6 +693,23 @@ void Win::register_compat() {
 
 // ============================================================================
 // crtdll / msvcrt implementations
+uint32_t Win::crt_malloc(Machine&, abi::x86::VmRegs& r) {
+    return heap_alloc(arg(r, 0), false);
+}
+
+uint32_t Win::crt_calloc(Machine&, abi::x86::VmRegs& r) {
+    const uint64_t size = uint64_t{arg(r, 0)} * arg(r, 1);
+    return size > 0xffffffffu ? 0 : heap_alloc(static_cast<uint32_t>(size), true);
+}
+
+uint32_t Win::crt_realloc(Machine&, abi::x86::VmRegs& r) {
+    const uint32_t ptr = arg(r, 0), size = arg(r, 1);
+    if (!ptr) return heap_alloc(size, false);
+    if (size) return heap_realloc(ptr, size, false);
+    (void)heap_free(ptr);
+    return 0;
+}
+
 // ============================================================================
 
 uint32_t Win::crt_strupr(Machine&, abi::x86::VmRegs& regs) {

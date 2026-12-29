@@ -475,6 +475,7 @@ private:
     uint32_t k32_heap_realloc(Machine&, abi::x86::VmRegs&);
     uint32_t k32_heap_free(Machine&, abi::x86::VmRegs&);
     uint32_t k32_heap_size(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_global_size(Machine&, abi::x86::VmRegs&);
     uint32_t k32_global_alloc(Machine&, abi::x86::VmRegs&);
     uint32_t k32_global_realloc(Machine&, abi::x86::VmRegs&);
     uint32_t k32_global_free(Machine&, abi::x86::VmRegs&);
@@ -521,6 +522,7 @@ private:
     uint32_t k32_get_command_line_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_env_strings_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_free_env_strings_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_process_version(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_startup_info_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_version(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_version_ex_a(Machine&, abi::x86::VmRegs&);
@@ -969,6 +971,9 @@ private:
     uint32_t com_object_handle(uint32_t this_va) const;
 
     // Extended Win9x/StarCraft compatibility handlers (win_compat.cc)
+    uint32_t crt_malloc(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_calloc(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_realloc(Machine&, abi::x86::VmRegs&);
     uint32_t crt_strupr(Machine&, abi::x86::VmRegs&);
     uint32_t crt_stricmp(Machine&, abi::x86::VmRegs&);
     uint32_t crt_strnicmp(Machine&, abi::x86::VmRegs&);
