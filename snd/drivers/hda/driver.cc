@@ -345,7 +345,8 @@ bool hda_setup_codec(HdaDev* d, uint8_t cad) {
     const auto start_dac = [&](const HdaWidget& w) {
         hda_unmute_node(d, w, 0);
         (void)hda_verb(d, cad, w.nid, 0x706u, 0x10u, nullptr); // stream 1, channel 0
-        (void)hda_verb(d, cad, w.nid, 0x02u, kHdaFmt16Stereo, nullptr);
+        // Resume rebuilds the routes, but hda_open skips a rate already in the cache.
+        (void)hda_verb(d, cad, w.nid, 0x02u, kHdaFmt16Stereo | d->rate_code, nullptr);
         uint32_t pcm = 0;
         if (!(w.wcaps & 1u << 4) || !param(w.nid, 0x0Au, pcm) || !pcm) pcm = afg_pcm; // format override
         d->rates &= pcm | kRate48;
