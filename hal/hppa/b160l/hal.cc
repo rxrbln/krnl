@@ -224,6 +224,10 @@ void aspace_destroy(hal::AspaceId id) {
     AspaceRec* rec = g_aspaces.get(id);
     if (!rec) return;
     if (g_current_aspace == id) g_current_aspace = 0;
+    // The next address space gets the number, and with it what the TLB still holds of this one.
+    rec->pt.for_each(id_to_virt, [&](size_t page, uint64_t) {
+        hppa_tlb_purge_page(static_cast<uint32_t>(id), kUserVirtBase + (static_cast<uint32_t>(page) << kPageShift));
+    });
     if (g_callbacks && g_callbacks->free_pt_page) {
         rec->pt.release(g_callbacks, id_to_virt);
     }

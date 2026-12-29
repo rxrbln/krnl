@@ -47,6 +47,16 @@ public:
         return true;
     }
 
+    // fn(index, entry) for each mapped page.
+    template <typename Fn>
+    void for_each(ToVirt to_virt, Fn fn) const {
+        for (size_t i = 0; root_ && i < kFan; ++i) {
+            const uint64_t leaf = table(root_, to_virt)[i];
+            for (size_t j = 0; leaf && j < kFan; ++j)
+                if (const uint64_t e = table(static_cast<PhysAddr>(leaf), to_virt)[j]) fn(i * kFan + j, e);
+        }
+    }
+
 private:
     static uint64_t* table(PhysAddr pa, ToVirt to_virt) { return reinterpret_cast<uint64_t*>(to_virt(pa)); }
 
