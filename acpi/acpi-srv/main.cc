@@ -746,6 +746,7 @@ int32_t Service::pm_suspend(uint64_t state) {
     if (Node* const gts = aml.find("\\_GTS")) {
         (void)aml.eval(gts, &sx, 1);
     }
+    if (started && state == 3) events.suspend();
     return abi::kErrOk;
 }
 
