@@ -3159,7 +3159,7 @@ int32_t handle_remap(Task* t, const abi::Sqe& sqe) {
                 moved.end   = new_va + new_bytes;
                 moved.flags |= kPageFlagLazy; // Grown tail pages fault in on demand
                 if (Vma* ins = vm.insert(moved, page_sz)) vm.merge_around(static_cast<size_t>(ins - vm.vmas.begin()));
-                (void)swap_remap_range(proc, old_va, new_va, old_bytes, new_bytes);
+                swap_remap_range(proc, old_va, new_va, old_bytes, new_bytes);
                 tlb_shootdown_broadcast(t->aspace);
                 result_va = new_va;
             }

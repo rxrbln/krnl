@@ -1885,7 +1885,7 @@ void swap_slot_retain(uint32_t slot);
 void swap_slot_release(uint32_t slot);
 void swap_drop_range(Task& p, hal::VirtAddr start_va, hal::VirtAddr end_va);
 void swap_drop_all(Task& p);
-bool swap_remap_range(Task& p, hal::VirtAddr old_va, hal::VirtAddr new_va, size_t old_bytes, size_t new_bytes);
+void swap_remap_range(Task& p, hal::VirtAddr old_va, hal::VirtAddr new_va, size_t old_bytes, size_t new_bytes);
 bool swap_clone_vmas(Task& parent, Task& child);
 bool swap_has_pending_io();
 bool swap_out_running();

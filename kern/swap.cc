@@ -600,37 +600,31 @@ void swap_drop_all(Task& p) {
     p.vm.swaps.clear();
 }
 
-bool swap_remap_range(Task& p, hal::VirtAddr old_va, hal::VirtAddr new_va, size_t old_bytes, size_t new_bytes) {
-    if (p.vm.swaps.empty()) return true;
+void swap_remap_range(Task& p, hal::VirtAddr old_va, hal::VirtAddr new_va, size_t old_bytes, size_t new_bytes) {
+    auto& swaps = p.vm.swaps;
+    if (swaps.empty()) return;
     const hal::VirtAddr old_end = old_va + old_bytes;
     const size_t keep_bytes = new_bytes < old_bytes ? new_bytes : old_bytes;
     const hal::VirtAddr keep_end = old_va + keep_bytes;
 
     // Drop any swapped pages in the truncated tail.
     if (keep_end < old_end) swap_drop_range(p, keep_end, old_end);
-    if (old_va == new_va) return true;
+    if (old_va == new_va) return;
 
-    // Extract entries in [old_va, keep_end) and reinsert at new_va + (va - old_va).
-    kern::Vec<kern::SwapEntry> moved;
-    size_t i = p.vm.swap_index(old_va);
-    while (i < p.vm.swaps.size() && p.vm.swaps[i].va < keep_end) {
-        if (!moved.push_back(p.vm.swaps[i])) {
-            // Best-effort rollback: keep remaining entries untouched.
-            moved.release();
-            return false;
+    // The entries are one run in the sorted list; three reversals move it past the entries between.
+    const size_t first = p.vm.swap_index(old_va), last = p.vm.swap_index(keep_end), to = p.vm.swap_index(new_va);
+    for (size_t i = first; i < last; ++i) swaps[i].va = new_va + (swaps[i].va - old_va);
+    auto reverse = [&](size_t from, size_t end) {
+        for (; from + 1u < end; ++from) {
+            const kern::SwapEntry e = swaps[from];
+            swaps[from] = swaps[--end], swaps[end] = e;
         }
-        p.vm.swaps.erase(i);
-    }
-    for (const kern::SwapEntry& e : moved) {
-        const hal::VirtAddr dst_va = new_va + (e.va - old_va);
-        if (!p.vm.swap_set(dst_va, e.slot, e.gen)) {
-            if (live_slot(e) != kLostSlot) swap_slot_release(e.slot);
-            moved.release();
-            return false;
-        }
-    }
-    moved.release();
-    return true;
+    };
+    const size_t lo = to < first ? to : first, mid = to < first ? first : last, hi = to < first ? last : to;
+    if (mid >= hi) return;
+    reverse(lo, mid);
+    reverse(mid, hi);
+    reverse(lo, hi);
 }
 
 bool swap_clone_vmas(Task& parent, Task& child) {
