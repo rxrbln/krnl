@@ -673,11 +673,13 @@ struct Context {
     bool snapshots_file(char* out, size_t cap) const { return join_path(out, cap, root, "var/lib/kpkg/snapshots.txt"); }
     bool backups_dir(char* out, size_t cap) const { return join_path(out, cap, root, "var/lib/kpkg/backups"); }
 
+    static bool manifest_file(const char* name, char* rel, size_t cap) { // below the root
+        const int n = snprintf(rel, cap, "var/lib/kpkg/manifests/%s.manifest", name);
+        return n > 0 && static_cast<size_t>(n) < cap;
+    }
     bool manifest_path(const char* name, char* out, size_t cap) const {
         char rel[kPathMax];
-        const int n = snprintf(rel, sizeof(rel), "var/lib/kpkg/manifests/%s.manifest", name);
-        if (n <= 0 || static_cast<size_t>(n) >= sizeof(rel)) return false;
-        return join_path(out, cap, root, rel);
+        return manifest_file(name, rel, sizeof(rel)) && join_path(out, cap, root, rel);
     }
 
     bool ensure_db_dirs() const {
@@ -687,12 +689,19 @@ struct Context {
                backups_dir(p, sizeof(p)) && mkdir_p(p);
     }
 
+    // A list that does not exist yet is empty, any other that cannot be read is an error.
+    static bool missing(const char* path) {
+        if (errno == ENOENT) return true;
+        fprintf(stderr, "kpkg: cannot read %s: %s\n", path, strerror(errno));
+        return false;
+    }
+
     bool load_db(List<PkgMeta>& pkgs) const {
         pkgs.clear();
         char p[kPathMax];
         if (!db_file(p, sizeof(p))) return false;
         ByteBuf raw;
-        if (!read_entire_file(p, raw)) return true; // empty DB if not yet created
+        if (!read_entire_file(p, raw)) return missing(p);
 
         const char* text = raw.c_str();
         size_t pos = 0;
@@ -716,10 +725,9 @@ struct Context {
                     *tab = '\0';
                     cur = tab + 1;
                 }
-                if (nf >= 7) {
-                    PkgMeta m{};
-                    copy_str(m.name, sizeof(m.name), fields[0]);
-                    if (!is_valid_pkg_name(m.name)) continue;
+                PkgMeta m{};
+                copy_str(m.name, sizeof(m.name), fields[0]);
+                if (nf >= 7 && is_valid_pkg_name(m.name)) {
                     copy_str(m.version, sizeof(m.version), fields[1]);
                     copy_str(m.arch, sizeof(m.arch), fields[2]);
                     copy_str(m.depends, sizeof(m.depends), fields[3]);
@@ -765,7 +773,7 @@ struct Context {
         char p[kPathMax];
         if (!snapshots_file(p, sizeof(p))) return false;
         ByteBuf raw;
-        if (!read_entire_file(p, raw)) return true;
+        if (!read_entire_file(p, raw)) return missing(p);
 
         const char* text = raw.c_str();
         size_t pos = 0;
@@ -940,7 +948,7 @@ inline bool take_pre_tx_snapshot(const Context& ctx, const char* action, const c
             }
         }
     }
-    return true;
+    return out.has_btrfs || out.has_backup;
 }
 
 // Per-file journal entry for immediate atomic rollback on write/extraction failure.
@@ -950,6 +958,31 @@ struct JournalEntry {
     char backup_file[kPathMax];
     uint32_t old_mode;
 };
+
+// The file rel, which is written next, and its copy
+inline bool enter_journal(const Context& ctx, const TxSnapshot& snap, const char* rel, List<JournalEntry>& journal) {
+    char dst[kPathMax];
+    if (!join_path(dst, sizeof(dst), ctx.root, rel)) return false;
+    JournalEntry je{};
+    copy_str(je.relpath, sizeof(je.relpath), rel);
+    struct stat st{};
+    if (lstat(dst, &st) == 0) {
+        if (!S_ISREG(st.st_mode)) {
+            fprintf(stderr, "kpkg: '/%s' is no regular file\n", rel);
+            return false;
+        }
+        je.existed_before = true;
+        je.old_mode = st.st_mode & 07777u;
+        if (snap.backup_root[0] && join_path(je.backup_file, sizeof(je.backup_file), snap.backup_root, rel)) {
+            struct stat bst{};
+            if (stat(je.backup_file, &bst) != 0 && !copy_file_atomic(dst, je.backup_file, je.old_mode)) {
+                fprintf(stderr, "kpkg: cannot save '/%s': %s\n", rel, strerror(errno));
+                return false;
+            }
+        }
+    }
+    return journal.push(je);
+}
 
 inline void rollback_journal(const Context& ctx, const List<JournalEntry>& journal) {
     for (size_t i = journal.count; i > 0; --i) {
@@ -1220,7 +1253,10 @@ inline int install_or_upgrade(const Context& ctx, const char* pkg_path, bool is_
 
     // Take pre-transaction snapshot (Btrfs if available + backup tree).
     TxSnapshot snap;
-    (void)take_pre_tx_snapshot(ctx, is_upgrade ? "upgrade" : "install", arch.meta.name, snap);
+    if (!take_pre_tx_snapshot(ctx, is_upgrade ? "upgrade" : "install", arch.meta.name, snap)) {
+        fprintf(stderr, "kpkg: cannot save the installed files: %s\n", strerror(errno));
+        return 1;
+    }
 
     // Extract files atomically while recording a per-file rollback journal.
     List<JournalEntry> journal;
@@ -1236,20 +1272,7 @@ inline int install_or_upgrade(const Context& ctx, const char* pkg_path, bool is_
         char dst[kPathMax];
         if (!join_path(dst, sizeof(dst), ctx.root, fe.relpath)) { failed = true; break; }
 
-        JournalEntry je{};
-        copy_str(je.relpath, sizeof(je.relpath), fe.relpath);
-        struct stat st{};
-        if (stat(dst, &st) == 0 && S_ISREG(st.st_mode)) {
-            je.existed_before = true;
-            je.old_mode = st.st_mode & 07777u;
-            if (snap.has_backup && join_path(je.backup_file, sizeof(je.backup_file), snap.backup_root, fe.relpath)) {
-                struct stat bst{};
-                if (stat(je.backup_file, &bst) != 0) {
-                    (void)copy_file_atomic(dst, je.backup_file, je.old_mode);
-                }
-            }
-        }
-        if (!journal.push(je)) { failed = true; break; }
+        if (!enter_journal(ctx, snap, fe.relpath, journal)) { failed = true; break; }
 
         if (!write_file_atomic(dst, arch.raw.data + fe.payload_off, static_cast<size_t>(fe.size), fe.mode)) {
             fprintf(stderr, "kpkg: failed to extract '/%s': %s\n", fe.relpath, strerror(errno));
@@ -1274,9 +1297,9 @@ inline int install_or_upgrade(const Context& ctx, const char* pkg_path, bool is_
 
     // Write manifest & update DB atomically BEFORE removing obsolete upgrade files so rollback preserves old files.
     arch.meta.install_time = static_cast<uint64_t>(time(nullptr));
-    char mp[kPathMax];
-    if (!ctx.manifest_path(arch.meta.name, mp, sizeof(mp)) ||
-        !write_file_atomic(mp, arch.manifest_text.data, arch.manifest_text.len, 0644u)) {
+    char mp[kPathMax], rel[kPathMax];
+    if (!ctx.manifest_file(arch.meta.name, rel, sizeof(rel)) || !join_path(mp, sizeof(mp), ctx.root, rel) ||
+        !enter_journal(ctx, snap, rel, journal) || !write_file_atomic(mp, arch.manifest_text.data, arch.manifest_text.len, 0644u)) {
         fprintf(stderr, "kpkg: failed to write manifest — rolling back '%s'...\n", arch.meta.name);
         rollback_journal(ctx, journal);
         return 1;
@@ -1347,7 +1370,10 @@ inline int cmd_remove(const Context& ctx, const char* name) {
     }
 
     TxSnapshot snap;
-    (void)take_pre_tx_snapshot(ctx, "remove", name, snap);
+    if (!take_pre_tx_snapshot(ctx, "remove", name, snap)) {
+        fprintf(stderr, "kpkg: cannot save the installed files: %s\n", strerror(errno));
+        return 1;
+    }
 
     PkgMeta meta{};
     List<FileEntry> files;
