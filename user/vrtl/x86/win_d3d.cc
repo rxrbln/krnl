@@ -297,7 +297,7 @@ void Win::register_d3d() {
         m("IDirect3D::Initialize", 2, &Win::k32_ret_efail),
         m("IDirect3D::EnumDevices", 3, &Win::legacy_enum),
         m("IDirect3D::CreateLight", 3, &Win::k32_ret_efail),
-        m("IDirect3D::CreateMaterial", 3, &Win::k32_ret_efail),
+        m("IDirect3D::CreateMaterial", 3, &Win::legacy_material),
         m("IDirect3D::CreateViewport", 3, &Win::legacy_viewport),
         m("IDirect3D::FindDevice", 3, &Win::k32_ret_efail),
     });
@@ -338,10 +338,15 @@ void Win::register_d3d() {
         m("IDirect3DViewport::GetBackground", 3, &Win::k32_ret_efail),
         m("IDirect3DViewport::SetBackgroundDepth", 2, &Win::k32_ret_zero),
         m("IDirect3DViewport::GetBackgroundDepth", 3, &Win::k32_ret_efail),
-        m("IDirect3DViewport::Clear", 4, &Win::legacy_clear),
+        m("IDirect3DViewport::Clear", 4, &Win::legacy_view_clear),
         m("IDirect3DViewport::AddLight", 2, &Win::k32_ret_efail),
         m("IDirect3DViewport::DeleteLight", 2, &Win::k32_ret_efail),
         m("IDirect3DViewport::NextLight", 4, &Win::k32_ret_efail),
+        m("IDirect3DViewport2::GetViewport2", 2, &Win::k32_ret_efail),
+        m("IDirect3DViewport2::SetViewport2", 2, &Win::legacy_set_view),
+        m("IDirect3DViewport3::SetBackgroundDepth2", 2, &Win::k32_ret_efail),
+        m("IDirect3DViewport3::GetBackgroundDepth2", 3, &Win::k32_ret_efail),
+        m("IDirect3DViewport3::Clear2", 7, &Win::d3d_dev_clear),
     });
     _vt_buf1 = alloc_com_vtable({
         m("IDirect3DExecuteBuffer::QueryInterface", 3, &Win::dx_dd_query_interface),
@@ -430,6 +435,138 @@ void Win::register_d3d() {
         m("IDirect3DVertexBuffer7::GetVertexBufferDesc",   2, &Win::d3d_vb_get_desc),
         m("IDirect3DVertexBuffer7::Optimize",              3, &Win::k32_ret_zero),
         m("IDirect3DVertexBuffer7::ProcessVerticesStrided",8, &Win::k32_ret_zero),
+    });
+
+    _vt_mat2 = alloc_com_vtable({
+        m("IDirect3DMaterial2::QueryInterface", 3, &Win::dx_dd_query_interface),
+        m("IDirect3DMaterial2::AddRef", 1, &Win::dx_dd_addref),
+        m("IDirect3DMaterial2::Release", 1, &Win::legacy_release),
+        m("IDirect3DMaterial2::SetMaterial", 2, &Win::legacy_set_material),
+        m("IDirect3DMaterial2::GetMaterial", 2, &Win::legacy_get_material),
+        m("IDirect3DMaterial2::GetHandle", 3, &Win::legacy_tex_handle),
+    });
+    _vt_mat1 = alloc_com_vtable({
+        m("IDirect3DMaterial::QueryInterface", 3, &Win::dx_dd_query_interface),
+        m("IDirect3DMaterial::AddRef", 1, &Win::dx_dd_addref),
+        m("IDirect3DMaterial::Release", 1, &Win::legacy_release),
+        m("IDirect3DMaterial::Initialize", 2, &Win::k32_ret_efail),
+        m("IDirect3DMaterial::SetMaterial", 2, &Win::legacy_set_material),
+        m("IDirect3DMaterial::GetMaterial", 2, &Win::legacy_get_material),
+        m("IDirect3DMaterial::GetHandle", 3, &Win::legacy_tex_handle),
+        m("IDirect3DMaterial::Reserve", 1, &Win::k32_ret_zero),
+        m("IDirect3DMaterial::Unreserve", 1, &Win::k32_ret_zero),
+    });
+    _vt_d3d2 = alloc_com_vtable({
+        m("IDirect3D2::QueryInterface", 3, &Win::dx_dd_query_interface),
+        m("IDirect3D2::AddRef", 1, &Win::dx_dd_addref),
+        m("IDirect3D2::Release", 1, &Win::dx_d3d7_release),
+        m("IDirect3D2::EnumDevices", 3, &Win::legacy_enum),
+        m("IDirect3D2::CreateLight", 3, &Win::k32_ret_efail),
+        m("IDirect3D2::CreateMaterial", 3, &Win::legacy_material),
+        m("IDirect3D2::CreateViewport", 3, &Win::legacy_viewport),
+        m("IDirect3D2::FindDevice", 3, &Win::k32_ret_efail),
+        m("IDirect3D2::CreateDevice", 4, &Win::legacy_create2),
+    });
+    _vt_d3d3 = alloc_com_vtable({
+        m("IDirect3D3::QueryInterface", 3, &Win::dx_dd_query_interface),
+        m("IDirect3D3::AddRef", 1, &Win::dx_dd_addref),
+        m("IDirect3D3::Release", 1, &Win::dx_d3d7_release),
+        m("IDirect3D3::EnumDevices", 3, &Win::legacy_enum),
+        m("IDirect3D3::CreateLight", 3, &Win::k32_ret_efail),
+        m("IDirect3D3::CreateMaterial", 3, &Win::legacy_material),
+        m("IDirect3D3::CreateViewport", 3, &Win::legacy_viewport),
+        m("IDirect3D3::FindDevice", 3, &Win::k32_ret_efail),
+        m("IDirect3D3::CreateDevice", 5, &Win::legacy_create2),
+        m("IDirect3D3::CreateVertexBuffer", 5, &Win::dx_d3d7_create_vb),
+        m("IDirect3D3::EnumZBufferFormats", 4, &Win::dx_d3d7_enum_zbuffer),
+        m("IDirect3D3::EvictManagedTextures", 1, &Win::k32_ret_zero),
+    });
+    _vt_tex2 = alloc_com_vtable({
+        m("IDirect3DTexture2::QueryInterface", 3, &Win::dx_dd_query_interface),
+        m("IDirect3DTexture2::AddRef", 1, &Win::dx_dd_addref),
+        m("IDirect3DTexture2::Release", 1, &Win::dx_dds_release),
+        m("IDirect3DTexture2::GetHandle", 3, &Win::legacy_tex_handle),
+        m("IDirect3DTexture2::PaletteChanged", 3, &Win::k32_ret_zero),
+        m("IDirect3DTexture2::Load", 2, &Win::legacy_tex_load),
+    });
+    _vt_dev2 = alloc_com_vtable({
+        m("IDirect3DDevice2::QueryInterface", 3, &Win::dx_dd_query_interface),
+        m("IDirect3DDevice2::AddRef", 1, &Win::dx_dd_addref),
+        m("IDirect3DDevice2::Release", 1, &Win::d3d_dev_release),
+        m("IDirect3DDevice2::GetCaps", 3, &Win::legacy_caps),
+        m("IDirect3DDevice2::SwapTextureHandles", 3, &Win::k32_ret_efail),
+        m("IDirect3DDevice2::GetStats", 2, &Win::k32_ret_efail),
+        m("IDirect3DDevice2::AddViewport", 2, &Win::k32_ret_zero),
+        m("IDirect3DDevice2::DeleteViewport", 2, &Win::k32_ret_zero),
+        m("IDirect3DDevice2::NextViewport", 4, &Win::k32_ret_efail),
+        m("IDirect3DDevice2::EnumTextureFormats", 3, &Win::d3d_dev_enum_tex_formats),
+        m("IDirect3DDevice2::BeginScene", 1, &Win::d3d_dev_begin_scene),
+        m("IDirect3DDevice2::EndScene", 1, &Win::d3d_dev_end_scene),
+        m("IDirect3DDevice2::GetDirect3D", 2, &Win::d3d_dev_get_d3d),
+        m("IDirect3DDevice2::SetCurrentViewport", 2, &Win::k32_ret_zero),
+        m("IDirect3DDevice2::GetCurrentViewport", 2, &Win::k32_ret_efail),
+        m("IDirect3DDevice2::SetRenderTarget", 3, &Win::d3d_dev_set_rt),
+        m("IDirect3DDevice2::GetRenderTarget", 2, &Win::d3d_dev_get_rt),
+        m("IDirect3DDevice2::Begin", 4, &Win::k32_ret_efail),
+        m("IDirect3DDevice2::BeginIndexed", 6, &Win::k32_ret_efail),
+        m("IDirect3DDevice2::Vertex", 2, &Win::k32_ret_efail),
+        m("IDirect3DDevice2::Index", 2, &Win::k32_ret_efail),
+        m("IDirect3DDevice2::End", 2, &Win::k32_ret_efail),
+        m("IDirect3DDevice2::GetRenderState", 3, &Win::d3d_dev_get_rs),
+        m("IDirect3DDevice2::SetRenderState", 3, &Win::d3d_dev_set_rs),
+        m("IDirect3DDevice2::GetLightState", 3, &Win::k32_ret_efail),
+        m("IDirect3DDevice2::SetLightState", 3, &Win::k32_ret_zero),
+        m("IDirect3DDevice2::SetTransform", 3, &Win::d3d_dev_set_transform),
+        m("IDirect3DDevice2::GetTransform", 3, &Win::d3d_dev_get_transform),
+        m("IDirect3DDevice2::MultiplyTransform", 3, &Win::d3d_dev_mul_transform),
+        m("IDirect3DDevice2::DrawPrimitive", 6, &Win::d3d_dev_draw_prim),
+        m("IDirect3DDevice2::DrawIndexedPrimitive", 8, &Win::d3d_dev_draw_indexed_prim),
+        m("IDirect3DDevice2::SetClipStatus", 2, &Win::k32_ret_efail),
+        m("IDirect3DDevice2::GetClipStatus", 2, &Win::k32_ret_efail),
+    });
+    _vt_dev3 = alloc_com_vtable({
+        m("IDirect3DDevice3::QueryInterface", 3, &Win::dx_dd_query_interface),
+        m("IDirect3DDevice3::AddRef", 1, &Win::dx_dd_addref),
+        m("IDirect3DDevice3::Release", 1, &Win::d3d_dev_release),
+        m("IDirect3DDevice3::GetCaps", 3, &Win::legacy_caps),
+        m("IDirect3DDevice3::GetStats", 2, &Win::k32_ret_efail),
+        m("IDirect3DDevice3::AddViewport", 2, &Win::k32_ret_zero),
+        m("IDirect3DDevice3::DeleteViewport", 2, &Win::k32_ret_zero),
+        m("IDirect3DDevice3::NextViewport", 4, &Win::k32_ret_efail),
+        m("IDirect3DDevice3::EnumTextureFormats", 3, &Win::d3d_dev_enum_tex_formats),
+        m("IDirect3DDevice3::BeginScene", 1, &Win::d3d_dev_begin_scene),
+        m("IDirect3DDevice3::EndScene", 1, &Win::d3d_dev_end_scene),
+        m("IDirect3DDevice3::GetDirect3D", 2, &Win::d3d_dev_get_d3d),
+        m("IDirect3DDevice3::SetCurrentViewport", 2, &Win::k32_ret_zero),
+        m("IDirect3DDevice3::GetCurrentViewport", 2, &Win::k32_ret_efail),
+        m("IDirect3DDevice3::SetRenderTarget", 3, &Win::d3d_dev_set_rt),
+        m("IDirect3DDevice3::GetRenderTarget", 2, &Win::d3d_dev_get_rt),
+        m("IDirect3DDevice3::Begin", 4, &Win::k32_ret_efail),
+        m("IDirect3DDevice3::BeginIndexed", 6, &Win::k32_ret_efail),
+        m("IDirect3DDevice3::Vertex", 2, &Win::k32_ret_efail),
+        m("IDirect3DDevice3::Index", 2, &Win::k32_ret_efail),
+        m("IDirect3DDevice3::End", 2, &Win::k32_ret_efail),
+        m("IDirect3DDevice3::GetRenderState", 3, &Win::d3d_dev_get_rs),
+        m("IDirect3DDevice3::SetRenderState", 3, &Win::d3d_dev_set_rs),
+        m("IDirect3DDevice3::GetLightState", 3, &Win::k32_ret_efail),
+        m("IDirect3DDevice3::SetLightState", 3, &Win::k32_ret_zero),
+        m("IDirect3DDevice3::SetTransform", 3, &Win::d3d_dev_set_transform),
+        m("IDirect3DDevice3::GetTransform", 3, &Win::d3d_dev_get_transform),
+        m("IDirect3DDevice3::MultiplyTransform", 3, &Win::d3d_dev_mul_transform),
+        m("IDirect3DDevice3::DrawPrimitive", 6, &Win::d3d_dev_draw_prim),
+        m("IDirect3DDevice3::DrawIndexedPrimitive", 8, &Win::d3d_dev_draw_indexed_prim),
+        m("IDirect3DDevice3::SetClipStatus", 2, &Win::k32_ret_efail),
+        m("IDirect3DDevice3::GetClipStatus", 2, &Win::k32_ret_efail),
+        m("IDirect3DDevice3::DrawPrimitiveStrided", 6, &Win::k32_ret_efail),
+        m("IDirect3DDevice3::DrawIndexedPrimitiveStrided", 8, &Win::k32_ret_efail),
+        m("IDirect3DDevice3::DrawPrimitiveVB", 6, &Win::d3d_dev_draw_prim_vb),
+        m("IDirect3DDevice3::DrawIndexedPrimitiveVB", 6, &Win::k32_ret_efail),
+        m("IDirect3DDevice3::ComputeSphereVisibility", 6, &Win::k32_ret_efail),
+        m("IDirect3DDevice3::GetTexture", 3, &Win::d3d_dev_get_texture),
+        m("IDirect3DDevice3::SetTexture", 3, &Win::d3d_dev_set_texture),
+        m("IDirect3DDevice3::GetTextureStageState", 4, &Win::d3d_dev_get_tss),
+        m("IDirect3DDevice3::SetTextureStageState", 4, &Win::d3d_dev_set_tss),
+        m("IDirect3DDevice3::ValidateDevice", 2, &Win::d3d_dev_validate),
     });
 }
 
@@ -752,6 +889,7 @@ uint32_t Win::d3d_dev_release(Machine&, abi::x86::VmRegs& regs) {
     if (HandleObj* o = get_handle(h, HandleKind::kD3DDevice7)) {
         if (o->aux0 > 1u) return --o->aux0;
         if (o->aux2) (void)heap_free(o->aux2);
+        if (o->legacy_com) (void)heap_free(o->legacy_com);
         if (_d3d_active_dev == h) {
             _d3d_active_dev = 0u;
             _d3d_rt_handle = 0u;
@@ -778,6 +916,37 @@ uint32_t Win::d3d_dev_get_caps(Machine&, abi::x86::VmRegs& regs) {
     return kD3dOk;
 }
 
+uint32_t Win::legacy_create2(Machine&, abi::x86::VmRegs& r) {
+    return create_d3d_device(arg(r, 0), arg(r, 2), arg(r, 3), rd32(arg(r, 0)) == _vt_d3d3 ? _vt_dev3 : _vt_dev2);
+}
+
+uint32_t Win::legacy_material(Machine&, abi::x86::VmRegs& r) {
+    return legacy_object(rd32(arg(r, 0)) == _vt_d3d1 ? _vt_mat1 : _vt_mat2, arg(r, 1), 80);
+}
+
+uint32_t Win::legacy_set_material(Machine&, abi::x86::VmRegs& r) {
+    auto* o = get_handle(com_object_handle(arg(r, 0)), HandleKind::kD3DLegacy);
+    const uint32_t src = arg(r, 1);
+    if (!o || !src || !gptr(src, 80) || rd32(src) != 80) return kD3dErrInvalid;
+    memmove(gptr(o->aux2, 80), gptr(src, 80), 80);
+    return 0;
+}
+
+uint32_t Win::legacy_get_material(Machine&, abi::x86::VmRegs& r) {
+    auto* o = get_handle(com_object_handle(arg(r, 0)), HandleKind::kD3DLegacy);
+    const uint32_t dst = arg(r, 1);
+    if (!o || !dst || !gptr(dst, 80) || rd32(dst) != 80) return kD3dErrInvalid;
+    memmove(gptr(dst, 80), gptr(o->aux2, 80), 80);
+    return 0;
+}
+
+uint32_t Win::legacy_view_clear(Machine& m, abi::x86::VmRegs& regs) {
+    if (!_gl_active || !_d3d) return legacy_clear(m, regs);
+    const uint32_t flags = arg(regs, 3);
+    glClear(((flags & 2) ? GL_DEPTH_BUFFER_BIT : 0) | ((flags & 1) ? GL_COLOR_BUFFER_BIT : 0));
+    return kD3dOk;
+}
+
 uint32_t Win::d3d_dev_enum_tex_formats(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t cb_va = arg(regs, 1);
     const uint32_t ctx   = arg(regs, 2);
@@ -791,7 +960,8 @@ uint32_t Win::d3d_dev_enum_tex_formats(Machine&, abi::x86::VmRegs& regs) {
         {0x41u, 32u, 0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0xFF000000u}, // ARGB8888
         {0x60u, 8u,  0u, 0u, 0u, 0u},                           // PAL8
     };
-    const bool legacy = rd32(arg(regs, 0)) == _vt_dev1;
+    const uint32_t vt = rd32(arg(regs, 0));
+    const bool legacy = (vt == _vt_dev1 || vt == _vt_dev2);
     const uint32_t stride = legacy ? 108u : 32u;
     const uint32_t formats = legacy ? 3u : 6u; // Legacy rasterizer accepts 16-bit textures.
     const uint32_t buf = heap_alloc(formats * stride, true);
@@ -1060,8 +1230,13 @@ uint32_t Win::d3d_dev_get_light_enable(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::d3d_dev_set_rs(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t vt = rd32(arg(regs, 0));
     const uint32_t state = arg(regs, 1);
     const uint32_t val = arg(regs, 2);
+    if (vt == _vt_dev2 && state == 1) return set_texture(0, val);
+    // Screen-space vertices supply fog in specular alpha, not GL eye-space depth.
+    if ((vt == _vt_dev2 || vt == _vt_dev3) && state == kRsFogEnable && _d3d && !_d3d->rs[kRsFogTableMode])
+        return set_render_state(kRsFogEnable, 0);
     return set_render_state(state, val);
 }
 
@@ -1326,7 +1501,7 @@ void emit_d3d_vertices(Win& win, Win::D3dState& st, uint32_t gl_w, uint32_t gl_h
         glMatrixMode(GL_MODELVIEW);
         glLoadIdentity();
     } else {
-        if (st.rs[kRsLighting]) glEnable(GL_LIGHTING); else glDisable(GL_LIGHTING);
+        if (has_norm && st.rs[kRsLighting]) glEnable(GL_LIGHTING); else glDisable(GL_LIGHTING);
         // D3D row-vector v * M == GL column-vector M^T * v; row-major storage IS already M^T in GL column-major!
         // Remap D3D Z [0,1] -> GL Z [-1,1] via z_gl = 2*z_d3d - w_d3d
         Mat4 zremap = Mat4::identity();
@@ -1503,10 +1678,20 @@ void emit_d3d_vertices(Win& win, Win::D3dState& st, uint32_t gl_w, uint32_t gl_h
 
 } // namespace
 
+// D3D2 passes a D3DVERTEXTYPE in the slot later used for FVF flags.
+static uint32_t legacy_fvf(uint32_t type) {
+    switch (type) {
+    case 1: return 0x112; // VERTEX
+    case 2: return 0x1e2; // LVERTEX
+    case 3: return 0x1c4; // TLVERTEX
+    default: return 0;
+    }
+}
+
 uint32_t Win::d3d_dev_draw_prim(Machine&, abi::x86::VmRegs& regs) {
     if (!_gl_active || !_d3d) return kD3dOk;
     const uint32_t pt     = arg(regs, 1);
-    const uint32_t fvf    = arg(regs, 2);
+    const uint32_t fvf    = rd32(arg(regs, 0)) == _vt_dev2 ? legacy_fvf(arg(regs, 2)) : arg(regs, 2);
     const uint32_t vva    = arg(regs, 3);
     const uint32_t vcount = arg(regs, 4);
     const uint32_t stride = fvf_vertex_stride(fvf);
@@ -1522,7 +1707,7 @@ uint32_t Win::d3d_dev_draw_prim(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::d3d_dev_draw_indexed_prim(Machine&, abi::x86::VmRegs& regs) {
     if (!_gl_active || !_d3d) return kD3dOk;
     const uint32_t pt     = arg(regs, 1);
-    const uint32_t fvf    = arg(regs, 2);
+    const uint32_t fvf    = rd32(arg(regs, 0)) == _vt_dev2 ? legacy_fvf(arg(regs, 2)) : arg(regs, 2);
     const uint32_t vva    = arg(regs, 3);
     const uint32_t vcount = arg(regs, 4);
     const uint32_t iva    = arg(regs, 5);
