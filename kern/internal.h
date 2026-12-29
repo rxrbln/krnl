@@ -1412,6 +1412,7 @@ kern::CpuSet& affinity(Task& t);
 void inherit_affinity(Task& t, const Task* parent);
 hal::Word pc_caller(hal::Word fp);
 bool map_filled_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags);
+bool replace_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr old_pa, hal::PhysAddr new_pa, uint32_t flags);
 void tlb_shootdown_broadcast(uint32_t aspace);
 void tlb_shootdown_all();
 

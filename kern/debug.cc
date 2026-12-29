@@ -211,26 +211,19 @@ bool debug_page(Task& p, hal::VirtAddr va, bool write, hal::PhysAddr* pa) {
     const hal::PhysAddr copy = g_pmm.alloc_page(kern::PageUse::kUser);
     if (copy == 0) return false;
     const auto prot = static_cast<uint8_t>(flags & (hal::kMapRead | hal::kMapWrite | hal::kMapExec));
-    if (!read_aspace(p.aspace, va, page_sz)) {
-        g_pmm.free_page(copy);
-        return false;
-    }
-    // Initialize copy BEFORE mapping into p.aspace so sibling threads never see uninitialized RAM.
-    g_hal->phys_write(copy, g_debug_buf, page_sz);
-    bool mapped = false;
-    {
+    invalidate_pinned_rings(p, va, va + page_sz);
+    bool replaced = read_aspace(p.aspace, va, page_sz);
+    if (replaced) {
+        g_hal->phys_write(copy, g_debug_buf, page_sz);
         kern::SpinLockGuard mm_guard(p.mm_lock);
-        mapped = g_hal->aspace_map_page(p.aspace, va, copy, prot);
+        replaced = replace_page(p.aspace, va, *pa, copy, prot);
     }
-    if (!mapped) {
+    if (!replaced) {
         g_pmm.free_page(copy);
         return false;
     }
     if (own) own->pa = copy, own->flags = prot;
-    invalidate_pinned_rings(p, va, va + page_sz);
     __atomic_fetch_add(&p.page_changes, 1u, __ATOMIC_RELAXED);
-    tlb_shootdown_broadcast(p.aspace);
-    g_pmm.free_page(*pa);
     *pa = copy;
     return true;
 }

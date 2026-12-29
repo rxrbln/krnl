@@ -3547,9 +3547,7 @@ PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write, bool c
                     if (new_pa == 0) return no_page();
                     if (g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
                         g_hal->phys_write(new_pa, g_fork_page_buf, page_sz);
-                        if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, orig_flags)) {
-                            tlb_shootdown_broadcast(t->aspace);
-                            g_pmm.free_page(old_pa);
+                        if (replace_page(t->aspace, page_va, old_pa, new_pa, orig_flags)) {
                             ++g_cow_faults;
                             swap_maybe_reclaim(&vt);
                             return PageFault::kResolved;
@@ -3630,9 +3628,7 @@ PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write, bool c
                 if (new_pa == 0) return no_page();
                 if (g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
                     g_hal->phys_write(new_pa, g_fork_page_buf, page_sz);
-                    if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, orig_flags)) {
-                        tlb_shootdown_broadcast(t->aspace);
-                        g_pmm.free_page(old_pa);
+                    if (replace_page(t->aspace, page_va, old_pa, new_pa, orig_flags)) {
                         vt.owned[i].pa = new_pa;
                         vt.owned[i].flags = static_cast<uint8_t>(orig_flags);
                         ++g_cow_faults;
