@@ -75,6 +75,8 @@ int usage(FILE* to) {
           "      --save-state FILE           save VM/DOS snapshot on exit\n"
           "      --screen auto|window|term|none   auto shows graphics and text-mode menus on the GPU (or terminal\n"
           "                                  fallback); term draws all text modes on the terminal\n"
+          "      --filter SPEC               post-processing upscaling filter: none|nearest|linear|epx|crt|\n"
+          "                                  FILE.glsl|FILE.comp|FILE.spv (optional +compute/+fragment and :p0,p1,p2,p3)\n"
           "      --ems MIB                   expanded memory (8), 0: none\n"
           "      --dpmi auto|on|off          DPMI 1.0 host (auto)\n"
           "  -D, --drive LETTER=DIR[,ro]     map an extra DOS drive letter\n"
@@ -90,6 +92,7 @@ constexpr option kOptions[] = {
     {"kernel", required_argument, nullptr, 'k'}, {"append", required_argument, nullptr, 'a'}, {"initrd", required_argument, nullptr, 'i'}, {"smp", required_argument, nullptr, 0},
     {"disk", required_argument, nullptr, 'd'},   {"share", required_argument, nullptr, 0},   {"9p", required_argument, nullptr, 0},     {"net", required_argument, nullptr, 0},
     {"mac", required_argument, nullptr, 0},      {"dns", required_argument, nullptr, 0},    {"publish", required_argument, nullptr, 'p'}, {"vsock", required_argument, nullptr, 0},  {"screen", required_argument, nullptr, 0},
+    {"filter", required_argument, nullptr, 0},
     {"sound", required_argument, nullptr, 0},
     {"console", required_argument, nullptr, 0},
     {"bios", required_argument, nullptr, 0},
@@ -272,7 +275,7 @@ extern "C" int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "run")) return run_container(argc - 1, argv + 1);
     if (argc > 1 && !strcmp(argv[1], "android")) return run_android(argc - 1, argv + 1);
     const char *kernel = nullptr, *append = "", *initrd = nullptr, *sysroot = nullptr;
-    const char *bios_path = nullptr, *vars_path = nullptr, *load_state = nullptr, *save_state = nullptr;
+    const char *bios_path = nullptr, *vars_path = nullptr, *load_state = nullptr, *save_state = nullptr, *filter_arg = nullptr;
     GuestSpec spec;
     bool window = true, window_text = false, term = false, jit = true, software = false, custom_mib = false, boot_mbr = false;
     unsigned long mib = 128, cpus = 1, ems = 8, cycles = 0, mhz = 0;
@@ -303,6 +306,7 @@ extern "C" int main(int argc, char** argv) {
         else if (is("dpmi") && (!strcmp(value, "auto") || !strcmp(value, "on") || !strcmp(value, "off"))) dpmi_mode = value[0] == 'a' ? 0 : value[1] == 'n' ? 1 : -1;
         else if (parse_switch(name, "jit", jit) || spec.parse(name, value)) continue;
         else if (is("screen") && (!strcmp(value, "auto") || !strcmp(value, "window") || !strcmp(value, "term") || !strcmp(value, "none"))) window = value[0] != 'n', window_text = value[0] == 'w', term = value[0] == 't';
+        else if (is("filter")) filter_arg = value;
         else if (is("memory") && parse_number(name, value, kMinMib, kMaxMib, mib)) custom_mib = true;
         else if ((is("smp") && parse_number(name, value, 1, kMaxCpus, cpus)) || (is("ems") && parse_number(name, value, 0, Ems::kMostMib, ems)) ||
                  (is("cycles") && parse_number(name, value, 0, 10'000'000, cycles)) || (is("mhz") && parse_number(name, value, 0, 1000, mhz))) continue;
@@ -310,6 +314,33 @@ extern "C" int main(int argc, char** argv) {
     }
     if (!bios_path && !boot_mbr && ((kernel == nullptr) == (optind == argc))) return usage(stderr);
     if (!spec.net.valid()) return fputs("vrtl: the options of the network do not fit together\n", stderr), 2;
+
+    auto load_filter_file = [](const char* path, std::vector<uint8_t>& bytes) -> bool {
+        const int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        const off_t sz = lseek(fd, 0, SEEK_END);
+        if (sz <= 0 || sz > (1 << 20)) { close(fd); return false; }
+        lseek(fd, 0, SEEK_SET);
+        bytes.resize(static_cast<size_t>(sz));
+        size_t got = 0;
+        while (got < bytes.size()) {
+            const ssize_t n = read(fd, bytes.data() + got, bytes.size() - got);
+            if (n <= 0) break;
+            got += static_cast<size_t>(n);
+        }
+        close(fd);
+        return got == bytes.size();
+    };
+    media::FilterSpec filter_spec{};
+    if (filter_arg) {
+        if (!media::parse_filter_spec(filter_arg, filter_spec, load_filter_file)) {
+            fprintf(stderr, "vrtl: invalid --filter '%s' (expected none|nearest|linear|epx|crt|FILE.glsl|FILE.spv)\n", filter_arg);
+            return 2;
+        }
+        Window::set_default_filter(filter_spec);
+    } else if (media::resolve_env_filter(filter_spec, load_filter_file, "VRTL_FILTER")) {
+        Window::set_default_filter(filter_spec);
+    }
 
     Vm vm;
     Console console;

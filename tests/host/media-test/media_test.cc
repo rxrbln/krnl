@@ -411,6 +411,100 @@ void test_mp4_webm_ogg_ivf_annexb_demuxers() {
     CHECK(vf.rgba[0] >= 250 && vf.rgba[1] >= 250 && vf.rgba[2] >= 250 && vf.rgba[3] == 255);
 }
 
+void test_postproc_filters() {
+    // 1. Spec parser + registry
+    media::FilterSpec sp;
+    CHECK(media::parse_filter_spec("epx", sp) && sp.kind == media::FilterKind::Epx && sp.active());
+    CHECK(media::parse_filter_spec("crt+compute:0.15,0.5,0.25,1.1", sp) &&
+          sp.kind == media::FilterKind::Crt && sp.stage == media::FilterStage::Compute &&
+          sp.has_params && std::fabs(sp.params[0] - 0.15f) < 1e-4f && std::fabs(sp.params[1] - 0.5f) < 1e-4f);
+    CHECK(media::parse_filter_spec("none", sp) && !sp.active());
+
+    // 2. EPX / Scale2x exact corner smoothing on a 3x3 diagonal pattern -> 6x6
+    // Pattern:
+    //   0 1 0
+    //   1 0 0
+    //   0 0 0
+    // Center pixel (1,1)=black has A=(1,0)=white, C=(0,1)=white, B=(2,1)=black, D=(1,2)=black.
+    // Top-left subpixel (2,2) must smooth to white; (3,2), (2,3), (3,3) stay black.
+    media::VideoFrame src;
+    src.width = 3; src.height = 3; src.format = media::PixelFormat::Rgba8;
+    src.rgba.assign(3 * 3 * 4, 0);
+    auto set_px = [&](uint32_t x, uint32_t y, uint8_t r, uint8_t g, uint8_t b) {
+        size_t o = (y * src.width + x) * 4;
+        src.rgba[o] = r; src.rgba[o + 1] = g; src.rgba[o + 2] = b; src.rgba[o + 3] = 255;
+    };
+    set_px(1, 0, 255, 255, 255);
+    set_px(0, 1, 255, 255, 255);
+
+    media::SwVideoFilter epx;
+    CHECK(media::parse_filter_spec("epx", sp) && epx.init(sp));
+    media::VideoFrame dst;
+    CHECK(epx.apply_frame(src, dst, 6, 6));
+    auto px_r = [&](const media::VideoFrame& f, uint32_t x, uint32_t y) { return f.rgba[(y * f.width + x) * 4]; };
+    CHECK(px_r(dst, 2, 2) == 255); // smoothed top-left corner
+    CHECK(px_r(dst, 3, 2) == 0);   // top-right stays black
+    CHECK(px_r(dst, 2, 3) == 0);   // bottom-left stays black
+    CHECK(px_r(dst, 3, 3) == 0);   // bottom-right stays black
+
+    // 3. CRT emulation: solid bright gray 16x12 -> 48x36
+    media::VideoFrame crt_src;
+    crt_src.width = 16; crt_src.height = 12; crt_src.format = media::PixelFormat::Rgba8;
+    crt_src.rgba.resize(16 * 12 * 4);
+    for (size_t i = 0; i < 16 * 12; ++i) {
+        crt_src.rgba[i * 4 + 0] = 200;
+        crt_src.rgba[i * 4 + 1] = 200;
+        crt_src.rgba[i * 4 + 2] = 200;
+        crt_src.rgba[i * 4 + 3] = 255;
+    }
+    media::SwVideoFilter crt;
+    CHECK(media::parse_filter_spec("crt", sp) && crt.init(sp));
+    media::VideoFrame crt_dst;
+    CHECK(crt.apply_frame(crt_src, crt_dst, 48, 36));
+    // Curvature overscan mask darkens extreme corner (0,0) vs bright center
+    CHECK(px_r(crt_dst, 0, 0) == 0);
+    // Center RGB phosphor triads: x=24 (24%3==0 -> R boost), x=25 (G boost), x=26 (B boost)
+    const size_t c0 = (18 * 48 + 24) * 4, c1 = (18 * 48 + 25) * 4, c2 = (18 * 48 + 26) * 4;
+    CHECK(crt_dst.rgba[c0 + 0] > crt_dst.rgba[c0 + 1]); // R triad
+    CHECK(crt_dst.rgba[c1 + 1] > crt_dst.rgba[c1 + 0]); // G triad
+    CHECK(crt_dst.rgba[c2 + 2] > crt_dst.rgba[c2 + 1]); // B triad
+    // Scanline modulation: center of source row (y=19, fract=0.5) brighter than row edge (y=18, fract=0.167)
+    const uint32_t l_edge = crt_dst.rgba[(18 * 48 + 24) * 4 + 1];
+    const uint32_t l_mid  = crt_dst.rgba[(19 * 48 + 24) * 4 + 1];
+    CHECK(l_mid > l_edge);
+
+    // 4. Custom shared callback filter registered in FilterRegistry
+    struct InvertCtx { uint32_t calls = 0; } ctx{};
+    media::FilterSpec custom{};
+    custom.kind = media::FilterKind::Callback;
+    custom.callback = [](const media::FilterSurface& d, const media::FilterSurface& s,
+                         const media::FilterParams&, void* user) {
+        auto* c = static_cast<InvertCtx*>(user);
+        ++c->calls;
+        for (uint32_t y = 0; y < d.height; ++y) {
+            for (uint32_t x = 0; x < d.width; ++x) {
+                const uint32_t sx = x * s.width / d.width, sy = y * s.height / d.height;
+                const uint8_t* spx = s.data + sy * s.row_bytes() + sx * 4u;
+                uint8_t* dpx = d.data + y * d.row_bytes() + x * 4u;
+                dpx[0] = static_cast<uint8_t>(255u - spx[0]);
+                dpx[1] = static_cast<uint8_t>(255u - spx[1]);
+                dpx[2] = static_cast<uint8_t>(255u - spx[2]);
+                dpx[3] = 255u;
+            }
+        }
+    };
+    custom.callback_user = &ctx;
+    media::FilterRegistry::global().register_filter("test-invert", custom);
+    media::FilterSpec looked_up;
+    CHECK(media::parse_filter_spec("test-invert", looked_up) && looked_up.kind == media::FilterKind::Callback);
+    media::SwVideoFilter inv;
+    CHECK(inv.init(looked_up));
+    media::VideoFrame inv_dst;
+    CHECK(inv.apply_frame(src, inv_dst, 6, 6) && ctx.calls == 1u);
+    CHECK(px_r(inv_dst, 2, 0) == 0 && px_r(inv_dst, 0, 0) == 255);
+    CHECK(media::FilterRegistry::global().unregister_filter("test-invert"));
+}
+
 } // namespace
 
 int main() {
@@ -418,6 +512,7 @@ int main() {
     test_wav_demux_decode_and_resample();
     test_native_flac_demux_and_decode();
     test_mp4_webm_ogg_ivf_annexb_demuxers();
+    test_postproc_filters();
     std::printf("krnl/lib/media tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

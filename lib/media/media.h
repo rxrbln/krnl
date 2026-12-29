@@ -6,6 +6,7 @@
 
 #include "media/audio.h"
 #include "media/demux.h"
+#include "media/filter.h"
 #include "media/image.h"
 #include "media/types.h"
 #include "media/video.h"

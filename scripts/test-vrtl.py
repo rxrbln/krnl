@@ -375,6 +375,10 @@ def test_bridge(console, peer):
 def test_screen(console, _peer):
     """With a display on the host a krnl guest has a graphics card, which its driver sets a mode on."""
     console.run("echo start gpu-srv > /proc/svc; sleep 2")
+    for flt in ("epx", "crt", "epx+compute"):
+        out = console.run(f"vrtl --filter {flt} /dos/VIDTEST.COM", 30)
+        if b"vid: done" not in out or b"fallback:" in out or b"cannot show the screen" in out:
+            raise RuntimeError(f"vrtl --filter {flt} failed: {out[-400:].decode(errors='replace')}")
     console.send(b"vrtl -m 128 --kernel /krnl --disk /guest.img,ro --append 'guest=1 root=/dev/blk0'\r")
     console.expect(b"\r$ \x1b[K", 60)
     console.send(b"echo start gpu-srv > /proc/svc; /boot/sh -c 'sleep 2; cat /dev/fb0/ctl'\r")

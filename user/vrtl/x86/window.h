@@ -4,11 +4,13 @@
 
 #pragma once
 
+#define MEDIA_ENABLE_DRM_PIPE 1
 #include "abi/input.h"
 #include "abi/wm.h"
 #include "common/drm2d.h"
 #include "common/shm_map.h"
 #include "libc/string.h"
+#include "media/filter_drm.h"
 #include "sync.h"
 #include "vga.h"
 
@@ -18,7 +20,7 @@ namespace vrtl {
 
 class Window {
 public:
-    Window(abi::IoRing& ring, const char* title) : _drm(_present_ring), _event_ring(ring), _page(ring) {
+    Window(abi::IoRing& ring, const char* title) : _drm(_present_ring), _event_ring(ring), _page(ring), _filter_spec(default_filter()) {
         if (title) {
             size_t i = 0;
             for (; i + 1u < sizeof(_title) && title[i]; ++i) _title[i] = title[i];
@@ -28,6 +30,9 @@ public:
     }
     ~Window() { hide(); }
     static bool possible(abi::IoRing& ring); // the host has a display
+    static void set_default_filter(const media::FilterSpec& spec);
+    static const media::FilterSpec& default_filter();
+    void set_filter(const media::FilterSpec& spec);
 
     // Queues a picture for asynchronous presentation (drops stale frames if gpu-srv is busy so CPU & audio never stall).
     // With consume=true, swaps p.pixels/p.pixels16 into the presenter without copying on the emulation thread.
@@ -230,6 +235,12 @@ private:
     uint32_t _pic_w = 0, _pic_h = 0, _last_sx = 0, _last_sy = 0;
     uint8_t _full_streak = 0;
     std::vector<uint8_t> _shown{};
+    media::FilterSpec _filter_spec{};
+    media::DrmPipeVideoFilter _pipe_filter{};
+    media::SwVideoFilter _sw_filter{};
+    bool _pipe_filter_tried = false, _sw_filter_active = false;
+    uint32_t _filter_frame = 0;
+    std::vector<uint32_t> _sw_filter_buf{};
 };
 
 } // namespace vrtl

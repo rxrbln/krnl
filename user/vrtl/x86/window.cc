@@ -11,8 +11,16 @@ namespace vrtl {
 
 namespace {
 
+media::FilterSpec g_default_filter{};
+
 constexpr abi::Fmt2d sanitize_fmt(abi::Fmt2d f) {
     return (f == abi::Fmt2d::kRgb565 || f == abi::Fmt2d::kXrgb1555) ? f : abi::Fmt2d::kXrgb8888;
+}
+
+constexpr media::FilterPixelFmt to_filter_fmt(abi::Fmt2d f) {
+    if (f == abi::Fmt2d::kRgb565) return media::FilterPixelFmt::Rgb565;
+    if (f == abi::Fmt2d::kXrgb1555) return media::FilterPixelFmt::Xrgb1555;
+    return media::FilterPixelFmt::Bgra8;
 }
 
 void expand_16_to_xrgb8888(uint32_t* dst, const uint16_t* src, size_t n, abi::Fmt2d fmt) {
@@ -36,6 +44,15 @@ void expand_16_to_xrgb8888(uint32_t* dst, const uint16_t* src, size_t n, abi::Fm
 bool Window::possible(abi::IoRing& ring) {
     usr::Drm2d drm(ring);
     return drm.open();
+}
+
+void Window::set_default_filter(const media::FilterSpec& spec) { g_default_filter = spec; }
+const media::FilterSpec& Window::default_filter() { return g_default_filter; }
+void Window::set_filter(const media::FilterSpec& spec) {
+    Guard guard(_mutex);
+    _filter_spec = spec;
+    _pipe_filter_tried = false;
+    _sw_filter_active = false;
 }
 
 int32_t Window::request(abi::WmOp op, int32_t pass_fd) {
@@ -68,11 +85,25 @@ bool Window::open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t sur
     connect();
     _width = width, _height = height;
     _req_fmt = sanitize_fmt(fmt);
+    _pipe_filter_tried = false;
+    _sw_filter_active = false;
+    if (_filter_spec.active()) {
+        if ((_drm.caps & abi::kDrmCapPipe) != 0 && _filter_spec.kind != media::FilterKind::Callback) {
+            _pipe_filter_tried = true;
+            if (!_pipe_filter.init(_drm, _filter_spec)) {
+                fprintf(stderr, "vrtl: post-processing filter '%s' GPU/JIT shader fallback: %s\n",
+                        _filter_spec.name.c_str(), _pipe_filter.last_error().c_str());
+            }
+        }
+        if (!_pipe_filter.ready()) _sw_filter_active = _sw_filter.init(_filter_spec);
+    }
+    const bool filter_active = _pipe_filter.ready() || _sw_filter_active;
     // Always let gpu-srv / wm-srv scale directly from the native VGA surface (no SW double-scan, 4x-9x less SHM upload).
-    _gpu_scale = (_drm.caps & abi::kDrmCapComposite) != 0 && (surf_w != width || surf_h != height);
+    // When a client-side post-processing filter is active, output directly at display/window size (no double-scaling).
+    _gpu_scale = !filter_active && (_drm.caps & abi::kDrmCapComposite) != 0 && (surf_w != width || surf_h != height);
     _surf_w = _gpu_scale ? surf_w : width;
     _surf_h = _gpu_scale ? surf_h : height;
-    _surf_fmt = _req_fmt;
+    _surf_fmt = filter_active ? abi::Fmt2d::kXrgb8888 : _req_fmt;
     _surface = _drm.create(_surf_fmt, _surf_w, _surf_h);
     if (!_surface && _surf_fmt != abi::Fmt2d::kXrgb8888) {
         _surf_fmt = abi::Fmt2d::kXrgb8888;
@@ -110,6 +141,8 @@ void Window::close_drm() {
         if (_session >= 0) usr::ring_call(_present_ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(_session), 0, 0, 0, 1));
         _session = -1, _window = 0;
     }
+    _pipe_filter.destroy(_drm);
+    _pipe_filter_tried = false, _sw_filter_active = false;
     _drm.destroy(_surface);
     _surface = _width = _height = _surf_w = _surf_h = 0, _gpu_scale = false;
 }
@@ -180,6 +213,73 @@ bool Window::draw(const Picture& p, const DirtyMask& dirty) {
     const size_t total_bytes = row_bytes * p.height;
     const auto* src_bytes = static_cast<const uint8_t*>(p.data());
     if (!src_bytes || !total_bytes) return true;
+
+    // Client-side post-processing upscaling filter path (lib/media):
+    //  1. GPU hardware or gpu-srv Rivr-JIT shader/compute path via DrmPipeVideoFilter (zero CPU readback).
+    //  2. Software / custom JIT callback fallback via SwVideoFilter.
+    if (_pipe_filter.ready()) {
+        const uint32_t src_tex = _pipe_filter.ensure_source(_drm, p.width, p.height, p.format);
+        if (!src_tex) return false;
+        const bool need_full = _fresh || _filter_spec.full_frame || _pipe_filter.is_compute() || !dirty.active;
+        const uint32_t sy0 = (!need_full && dirty.min_y < dirty.max_y) ? dirty.min_y : 0u;
+        const uint32_t sy1 = (!need_full && dirty.min_y < dirty.max_y && dirty.max_y < p.height) ? dirty.max_y : p.height;
+        _fresh = false;
+        if (sy0 >= sy1) return true;
+        for (uint32_t cur = sy0; cur < sy1;) {
+            uint32_t out_h = sy1 - cur;
+            uint8_t* const raw = _drm.begin_tex_write(src_tex, p.format, 0, cur, p.width, out_h, 1u);
+            if (!raw) return false;
+            memcpy(raw, src_bytes + size_t{cur} * row_bytes, size_t{out_h} * row_bytes);
+            cur += out_h;
+        }
+        const uint32_t w = _window ? _width : (_width < _drm.width ? _width : _drm.width);
+        const uint32_t h = _window ? _height : (_height < _drm.height ? _height : _drm.height);
+        const uint32_t x = _window ? 0u : (_drm.width - w) / 2u;
+        const uint32_t y0 = _window ? 0u : (_drm.height - h) / 2u;
+        // Expand dirty clip by +/-2 source rows for neighborhood filters like EPX; full rect for distortion/compute filters.
+        const uint32_t pad_sy0 = need_full ? 0u : (sy0 > 2u ? sy0 - 2u : 0u);
+        const uint32_t pad_sy1 = need_full ? p.height : (sy1 + 2u < p.height ? sy1 + 2u : p.height);
+        const uint32_t dy0 = need_full ? 0u : static_cast<uint32_t>(uint64_t{pad_sy0} * h / p.height);
+        const uint32_t dy1_raw = need_full ? h : static_cast<uint32_t>((uint64_t{pad_sy1} * h + p.height - 1u) / p.height);
+        const uint32_t dy = dy0 < h ? dy0 : h, dy1 = dy1_raw < h ? dy1_raw : h, dh = dy1 > dy ? dy1 - dy : 0u;
+        if (!dh) return true;
+        const uint32_t dst_handle = _window ? _surface : abi::kDrmHandleScanout;
+        if (!_pipe_filter.emit(_drm, dst_handle, src_tex, p.width, p.height,
+                               x, y0, w, h, x, y0 + dy, w, dh, _filter_frame++))
+            return false;
+        if (_window) return _drm.submit() == 0 && request(abi::WmOp::kCommit) == 0;
+        _drm.begin(abi::GpuCmdOp::kPresent);
+        _drm.put(abi::kDrmHandleScanout, x, y0 + dy, w, dh, 0u);
+        _drm.end();
+        return _drm.submit() == 0;
+    }
+    if (_sw_filter_active) {
+        const uint32_t w = _window ? _width : (_width < _drm.width ? _width : _drm.width);
+        const uint32_t h = _window ? _height : (_height < _drm.height ? _height : _drm.height);
+        _sw_filter_buf.resize(size_t{w} * h);
+        media::FilterSurface s{const_cast<uint8_t*>(src_bytes), p.width, p.height, static_cast<uint32_t>(row_bytes), to_filter_fmt(p.format)};
+        media::FilterSurface d{reinterpret_cast<uint8_t*>(_sw_filter_buf.data()), w, h, w * 4u, media::FilterPixelFmt::Bgra8};
+        if (!_sw_filter.apply(d, s, _filter_frame++)) return false;
+        _fresh = false;
+        const auto* out_bytes = reinterpret_cast<const uint8_t*>(_sw_filter_buf.data());
+        for (uint32_t cur = 0; cur < h;) {
+            uint32_t out_h = h - cur;
+            uint8_t* const raw = _drm.begin_tex_write(_surface, _surf_fmt, 0, cur, w, out_h, 1u);
+            if (!raw) return false;
+            memcpy(raw, out_bytes + size_t{cur} * w * 4u, size_t{out_h} * w * 4u);
+            cur += out_h;
+        }
+        if (_window) return _drm.submit() == 0 && request(abi::WmOp::kCommit) == 0;
+        const uint32_t x = (_drm.width - w) / 2u, y0 = (_drm.height - h) / 2u;
+        _drm.begin(abi::GpuCmdOp::kBlit2d);
+        _drm.put(abi::kDrmHandleScanout, _surface, x, y0, 0u, 0u, w, h);
+        _drm.end();
+        _drm.begin(abi::GpuCmdOp::kPresent);
+        _drm.put(abi::kDrmHandleScanout, x, y0, w, h, 0u);
+        _drm.end();
+        return _drm.submit() == 0;
+    }
+
     const bool direct_fmt = (p.format == _surf_fmt);
 
     auto upload_band = [&](uint32_t y, uint32_t end) -> bool {
@@ -319,7 +419,8 @@ bool Window::present_one(Picture& p, const DirtyMask& dirty) {
     if (!width || !height) return true;
     const bool has_comp = (_drm.caps & abi::kDrmCapComposite) != 0;
     if (!has_comp) width = p.width, height = p.height;
-    const bool want_gpu_scale = has_comp && (p.width != width || p.height != height);
+    const bool filter_active = _filter_spec.active();
+    const bool want_gpu_scale = !filter_active && has_comp && (p.width != width || p.height != height);
     const uint32_t want_sw = want_gpu_scale ? p.width : width;
     const uint32_t want_sh = want_gpu_scale ? p.height : height;
     const abi::Fmt2d want_fmt = sanitize_fmt(p.format);
