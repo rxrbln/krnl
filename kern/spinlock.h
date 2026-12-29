@@ -15,7 +15,7 @@ inline void cpu_relax() {
 #elif defined(__aarch64__)
     asm volatile("yield" ::: "memory");
 #elif defined(__riscv)
-    asm volatile("nop" ::: "memory");
+    asm volatile(".4byte 0x0100000F" ::: "memory"); // pause (Zihintpause), a fence without effect elsewhere
 #else
     asm volatile("" ::: "memory");
 #endif
