@@ -183,6 +183,8 @@ struct WifiRadio {
     bool (*rx_80211)(void* ctx, const uint8_t** frame_out, uint32_t* len_out,
                      int16_t* rssi_dbm_out, uint32_t* token_out) = nullptr;
     bool (*set_rx_ccmp)(void* ctx, const uint8_t tk[16]) = nullptr;
+    // A driver that verifies group CCMP must retain the IV and MIC for the station.
+    bool (*set_group_ccmp)(void* ctx, uint8_t id, const uint8_t gtk[16]) = nullptr;
     // Called only on the original receive buffer before repost or reordering.
     RxCrypto (*rx_crypto)(void* ctx, const uint8_t* frame, size_t len) = nullptr;
     void (*rx_repost)(void* ctx, uint32_t token) = nullptr;
@@ -192,6 +194,8 @@ struct WifiRadio {
     void (*diag)(void* ctx, char* buf, size_t max_len) = nullptr; // optional one-line hardware diag
     void (*stop)(void* ctx) = nullptr;
     void (*destroy)(void* ctx) = nullptr;
+    // Paired with restart for PCI D3/D0 transitions. Keep DMA buffers and the IRQ claim.
+    void (*suspend)(void* ctx) = nullptr;
     // A failed radio may replace its context at a station timer boundary.
     bool (*failed)(void* ctx) = nullptr;
     bool (*restart)(WifiRadio& radio) = nullptr;
@@ -360,7 +364,7 @@ struct WifiSta {
     // Drives scan channel hopping and auth/assoc/handshake timers. Returns next wake delta in ms (0 = idle).
     uint32_t tick(uint32_t now_ms);
     uint32_t tick_radio(uint32_t now_ms);
-    uint32_t recover_radio(uint32_t now_ms);
+    uint32_t recover_radio(uint32_t now_ms, bool resume = false);
     uint32_t tick_fullmac(uint32_t now_ms);
     uint32_t supervise(uint32_t now_ms);
     uint32_t reconnect(uint32_t now_ms);

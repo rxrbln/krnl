@@ -749,6 +749,53 @@ protected group frames in `rx_group_ok`. The `rx_replay_group` and
 `invalid_group` and `invalid_unicast` count failures to open protected
 data frames. Handshake errors also contribute to the total.
 
+### Realtek RTL8822CE
+
+The PCIe driver supports 10ec:c822 cut D with RF front end 1. It scans
+2.4 GHz channels 1–11 and non-DFS 5 GHz channels 36–48 and 149–165.
+It prefers a strong 5 GHz signal and negotiates up to 80 MHz on that
+band. It uses 20 MHz on 2.4 GHz. Wi-Fi has priority over Bluetooth
+while the interface is active.
+
+The RTL8822CE encrypts outgoing CCMP frames and checks incoming
+pairwise and group CCMP frames. The station still runs the WPA handshake,
+assigns transmit packet numbers and checks receive replay counters.
+
+The station negotiates transmit and receive Block Ack windows up to 64
+frames on TID 0. A dedicated best-effort queue lets the MAC aggregate
+QoS frames into A-MPDUs. When the peer allows it, the station can also
+pack several Ethernet packets into one MPDU using A-MSDU.
+
+Firmware selects HT and VHT data rates up to MCS 7 on two streams.
+VHT uses LDPC and 80 MHz short guard intervals when supported by the peer.
+Management frames use a basic rate. If the firmware mailbox is unavailable,
+the driver uses an explicit initial data rate with hardware retry fallback.
+
+In wlan status, `tx_rate` is the nominal PHY rate in Mbps. The initial
+estimate is replaced when the firmware reports a rate. In `hw_diag`,
+`ra` indicates firmware rate control, `reports` counts valid rate reports
+and `changes` tracks changes in rate code or speed. `ba=TR` indicates
+both Block Ack agreements are active. `ampdu` counts multi-frame batches
+submitted to the MAC, which can split or combine them. `ack` counts
+compressed Block Acks from the peer and `multi_ack` counts those with
+multiple sequence numbers acknowledged.
+
+For a local build, set `RTL8822CE_FIRMWARE` to the path of linux-firmware's
+`rtw88/rtw8822c_fw.bin` version 9.9.15. The build checks the image digest
+and embeds it in net-srv. The firmware is omitted by default.
+
+```sh
+make ARCH=x86_64 INTERACTIVE=1 RTL8822CE_FIRMWARE=/usr/lib/firmware/rtw88/rtw8822c_fw.bin all
+```
+
+Check `dmesg` for the chip revision, firmware and IRQ, then use the scan
+and connect commands above. The `hw_diag` counters include management
+frames and count submissions to the TX ring before completion. `cam=1`
+indicates an installed pairwise key. `aes_tx` counts hardware encryption
+submissions, `aes_rx` and `aes_group` count hardware-verified unicast
+and group frames before the station checks for replay. `rejected` counts
+frames rejected by the driver's offload checks.
+
 ## 6. WireGuard
 
 `wgN` interfaces join machines into one private network, and talk to every other implementation of

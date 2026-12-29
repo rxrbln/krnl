@@ -55,6 +55,7 @@ constexpr PciNicDriverEntry kPciNicDrivers[] = {
     {abi::kPciVendHoltek,  abi::kPciDevHoltek80229,     probe_ne2k_pci},
     {abi::kPciVendProlan,  abi::kPciDevProlanNe2k,      probe_ne2k_pci},
     {abi::kPciVendRealtek, abi::kPciDevRealtek8139,     probe_rtl8139_pci},
+    {abi::kPciVendRealtek, abi::kPciDevRtl8822ce,       probe_rtl8822ce_pci},
     {abi::kPciVendRealtek, abi::kPciDevRtl8111,         probe_rtl8111_pci},
     {abi::kPciVendRealtek, abi::kPciDevRtl8161,         probe_rtl8111_pci},
     {abi::kPciVendRealtek, abi::kPciDevRtl8136,         probe_rtl8111_pci},
