@@ -73,6 +73,7 @@ struct JitState {
     Line64* lines64 = tlb64[0]; // active CPL 64-bit TLB (overlaid on tlb)
     uint8_t* direct_ram = nullptr;
     uintptr_t arena_size = 0;          // guest arena limit in linux_user mode
+    const uint8_t* paged_code_map = nullptr; // physical granules for tagged writable TLB entries
     const uint8_t* code_map = nullptr; // 1 byte per 16 bytes of [0, ram_size), non-zero if code overlaps [va, va+3]
     const uint8_t* page_map = nullptr; // 1 byte per 16 bytes of [0, ram_size) for high RAM stores
     const void* vga_direct = nullptr;  // points to Vga::Direct when single-CPU Mode X inline writes allowed

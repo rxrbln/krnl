@@ -184,7 +184,23 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
     const Value tag = _b.load(4, _b.at(line, write ? offsetof(JitState::Line, store) : offsetof(JitState::Line, load)));
     const Value last = bytes == 1 ? va : _b.sum(va, _b.c(bytes - 1u)), page = _b.op(::Op::And, last, _b.c(0u - (1u << JitState::kPageShift)));
     Block* const fast = _b.block();
-    _b.br(is(::Op::Eq, tag, page), fast, slow, RirBuilder::kAlways);
+    // Check the virtual mapping before consulting the physical code map.
+    // Its granules cover all possible four-byte stores starting in them.
+    if (write && bytes <= 4 && _shape.mode == 4 && !(_shape.direct & (1u | 2u | 16u))) {
+        Block *const check = _b.block(), *const mapped = _b.block(), *const lookup = _b.block();
+        _b.br(is(::Op::Eq, tag, page), fast, check, RirBuilder::kAlways);
+        _b.bb = check;
+        _b.br(is(::Op::Eq, _b.op(::Op::And, tag, _b.c(4095)), _b.c(1)), mapped, slow);
+        _b.bb = mapped;
+        _b.br(is(::Op::Eq, _b.load(4, _b.at(line, offsetof(JitState::Line, load))), page), lookup, slow);
+        _b.bb = lookup;
+        const Value cmap = kept(sizeof(uintptr_t), offsetof(JitState, paged_code_map));
+        const Value physical = _b.op(::Op::Or, tag, _b.op(::Op::And, va, _b.c(4095)));
+        const Value mark = _b.load(1, _b.op(::Op::Add, cmap, _b.op(::Op::ShrL, physical, _b.c(Jit::kCodeGranuleShift))));
+        _b.br(is(::Op::Eq, mark, _b.c(0)), fast, slow);
+    } else {
+        _b.br(is(::Op::Eq, tag, page), fast, slow, RirBuilder::kAlways);
+    }
     _b.bb = fast;
     return _b.op(::Op::Add, _b.load(sizeof(uintptr_t), _b.at(line, offsetof(JitState::Line, host))), va);
 }

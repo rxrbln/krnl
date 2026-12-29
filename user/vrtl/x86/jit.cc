@@ -149,6 +149,7 @@ const uint8_t* Jit::code_map(uint64_t ram_size) {
             }
         }
     }
+    _i._state.paged_code_map = _code_map.data();
     return _code_map.data();
 }
 
