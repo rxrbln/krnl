@@ -396,8 +396,30 @@ else
   $(error Unsupported ARCH=$(ARCH). Supported: riscv64, riscv32, aarch64, arm, x86, x86_64, ppc, ppc64, ppc64le, mips64, mipsel, mips, sparc, sparc64, ia64, alpha, hppa, m68k, i860)
 endif
 
-KERN_DIR := build/$(ARCH)/kern
-KERN_LIB := build/$(ARCH)/libkern.a
+# Real-time scheduling class and its scheduler tweaks. Real-time is disabled by
+# default; each switch can be set to 0 or 1, with RT supplying the default for the
+# others (RT=1 turns all on, RT=0 turns all off).
+#   RT=0              no RT FIFO priority class, no CPU reservation, no local timers
+#   RT_CLASS=0        nice scheduling only (kSetSched refuses RT priorities)
+#   RT_RESERVE=0      no nice-task avoidance on CPUs reserved by pinned RT tasks
+#                     (inactive when RT_CLASS=0)
+#   RT_LOCAL_TIMER=0  no per-CPU next-deadline tracking for pinned RT tasks
+RT ?= 0
+RT_CLASS ?= $(RT)
+RT_RESERVE ?= $(RT)
+RT_LOCAL_TIMER ?= $(RT)
+
+# Switches of the kernel, 0 or 1. Its objects for others than the defaults have a directory of their own.
+KRNL_DEFAULTS := RT_CLASS=0 RT_RESERVE=0 RT_LOCAL_TIMER=0
+KRNL_SWITCHES := $(foreach d,$(KRNL_DEFAULTS),$(firstword $(subst =, ,$(d))))
+$(foreach s,$(KRNL_SWITCHES),$(if $(filter 0 1,$($(s))),,$(error $(s) is 0 or 1, not '$($(s))')))
+KRNL_SETTING  := $(foreach s,$(KRNL_SWITCHES),$(s)=$($(s)))
+KRNL_EMPTY    :=
+KRNL_CONFIG   := $(subst $(KRNL_EMPTY) ,,$(patsubst %=1,+%,$(patsubst %=0,-%,$(filter-out $(KRNL_DEFAULTS),$(KRNL_SETTING)))))
+KRNL_CONFIG   := $(subst +RT_CLASS+RT_RESERVE+RT_LOCAL_TIMER,+RT,$(KRNL_CONFIG))
+
+KERN_DIR := build/$(ARCH)/kern$(KRNL_CONFIG)
+KERN_LIB := build/$(ARCH)/libkern$(KRNL_CONFIG).a
 USER_DIR := build/$(ARCH)/user
 USER_LIB := build/$(ARCH)/libusr.a
 LIBC_LIB := build/$(ARCH)/libc.a
@@ -406,8 +428,8 @@ BUILD_DIR := build/$(ARCH)-$(PLATFORM)
 # SELFTEST=1: kernel and HAL with the test-only code (KRNL_SELFTEST) in their own directories; programs are shared
 SELFTEST ?= 0
 ifeq ($(SELFTEST),1)
-KERN_DIR := build/$(ARCH)/kern-selftest
-KERN_LIB := build/$(ARCH)/libkern-selftest.a
+KERN_DIR := build/$(ARCH)/kern-selftest$(KRNL_CONFIG)
+KERN_LIB := build/$(ARCH)/libkern-selftest$(KRNL_CONFIG).a
 BUILD_DIR := build/$(ARCH)-$(PLATFORM)-selftest
 endif
 HAL_DIR     := hal/$(ARCH)/$(PLATFORM)
@@ -469,19 +491,6 @@ VF2_I2C ?= $(if $(filter visionfive2,$(PLATFORM)),1,0)
 I2C_PLATFORM_FLAGS := -DKRNL_VF2_I2C=$(VF2_I2C)
 I2C_PLATFORM_STAMP := build/$(ARCH)/i2c_platform
 I2C_PLATFORM_SYNC := $(shell mkdir -p $(dir $(I2C_PLATFORM_STAMP)); [ "$$(cat $(I2C_PLATFORM_STAMP) 2>/dev/null)" = "$(VF2_I2C)" ] || printf '%s\n' "$(VF2_I2C)" > $(I2C_PLATFORM_STAMP))
-
-# Real-time scheduling class and its scheduler tweaks. Real-time is disabled by
-# default; each switch can be set to 0 or 1, with RT supplying the default for the
-# others (RT=1 turns all on, RT=0 turns all off).
-#   RT=0              no RT FIFO priority class, no CPU reservation, no local timers
-#   RT_CLASS=0        nice scheduling only (kSetSched refuses RT priorities)
-#   RT_RESERVE=0      no nice-task avoidance on CPUs reserved by pinned RT tasks
-#                     (inactive when RT_CLASS=0)
-#   RT_LOCAL_TIMER=0  no per-CPU next-deadline tracking for pinned RT tasks
-RT ?= 0
-RT_CLASS ?= $(RT)
-RT_RESERVE ?= $(RT)
-RT_LOCAL_TIMER ?= $(RT)
 
 COMMON_FLAGS := \
 	--target=$(TRIPLE) \
@@ -4919,7 +4928,7 @@ endif
 KRNL_REV_STAMP := $(BUILD_DIR)/krnl_rev
 $(KRNL_REV_STAMP): FORCE
 	@mkdir -p $(dir $@)
-	@echo '$(KRNL_VERSION) $(KRNL_GIT_REV)' | cmp -s - $@ || echo '$(KRNL_VERSION) $(KRNL_GIT_REV)' > $@
+	@echo '$(KRNL_VERSION)$(KRNL_CONFIG) $(KRNL_GIT_REV)' | cmp -s - $@ || echo '$(KRNL_VERSION)$(KRNL_CONFIG) $(KRNL_GIT_REV)' > $@
 
 $(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc $(KRNL_REV_STAMP) $(wildcard $(HAL_DIR)/*.h $(HAL_DIR)/../common/*.h hal/$(ARCH)/$(PLATFORM)/*.h hal/$(ARCH)/common/*.h hal/common/*.h include/hw/*.h include/hal/*.h include/abi/*.h) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
@@ -4943,17 +4952,13 @@ $(KERN_DIR)/pci.o: kern/pci.cc $(KERN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-
-# Rebuild all kernel objects when the RT build switches change. The stamp lives in
-# the arch-shared kernel build dir because KERN_DIR and KERN_LIB are shared by all
-# platforms of an architecture. Update it while parsing so unchanged settings keep
-# the stamp timestamp.
-KRNL_RT_STAMP := build/$(ARCH)/krnl_rt
-KRNL_RT_FLAGS := -DKRNL_RT_CLASS=$(RT_CLASS) -DKRNL_RT_RESERVE=$(RT_RESERVE) -DKRNL_RT_LOCAL_TIMER=$(RT_LOCAL_TIMER)
-KRNL_RT_CONFIG := $(RT_CLASS) $(RT_RESERVE) $(RT_LOCAL_TIMER)
-KRNL_RT_SYNC := $(shell mkdir -p $(dir $(KRNL_RT_STAMP)); [ "$$(cat $(KRNL_RT_STAMP) 2>/dev/null)" = "$(KRNL_RT_CONFIG)" ] || printf '%s\n' "$(KRNL_RT_CONFIG)" > $(KRNL_RT_STAMP))
-$(KERN_OBJS): private CXXFLAGS += $(KRNL_RT_FLAGS)
-$(KERN_OBJS): $(KRNL_RT_STAMP)
+# What the switches were, as the defaults can change
+KRNL_CONFIG_STAMP := $(KERN_DIR)/config
+$(KRNL_CONFIG_STAMP): FORCE
+	@mkdir -p $(dir $@)
+	@echo '$(KRNL_SETTING)' | cmp -s - $@ || echo '$(KRNL_SETTING)' > $@
+$(KERN_OBJS): private CXXFLAGS += $(KRNL_SETTING:%=-DKRNL_%) -DKRNL_CONFIG=\"$(KRNL_CONFIG)\"
+$(KERN_OBJS): $(KRNL_CONFIG_STAMP)
 
 $(KERN_DIR)/irq.o: $(KRNL_REV_STAMP)
 $(KERN_DIR)/main.o: kern/main.cc $(KERN_HDRS) $(KRNL_REV_STAMP)

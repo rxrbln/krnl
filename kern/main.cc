@@ -1899,7 +1899,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     if (g_rtc_base_secs && (correction >= 0 || g_rtc_base_secs > static_cast<uint32_t>(-correction)))
         g_rtc_base_secs += correction;
 
-    kwrite("[kern] krnl booting on %s (%u-bit) / %s " KRNL_VERSION " (" KRNL_GIT_REV ", " __DATE__ " " __TIME__ ")\n",
+    kwrite("[kern] krnl booting on %s (%u-bit) / %s " KRNL_VERSION KRNL_CONFIG " (" KRNL_GIT_REV ", " __DATE__ " " __TIME__ ")\n",
            boot.arch_name, boot.word_bits, boot.platform_name);
     if (ops.boot_report) ops.boot_report(kwrite_buf);
     g_boot_epoch = realtime().sec;

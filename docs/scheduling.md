@@ -152,4 +152,7 @@ kernel, `make ARCH=riscv64 PLATFORM=visionfive2 RT=1` builds the full RT kernel,
 `RT_LOCAL_TIMER=0` keeps RT scheduling and reservation but uses the shared alarm only.
 `bench_rt` and `latency-histogram` are still built for a non-RT kernel: `bench_rt` fails
 with `kErrNotImpl`, while `latency-histogram --no-rt` measures without RT scheduling.
-All kernel objects are rebuilt automatically when these settings change.
+Each combination has its own objects (`build/riscv64/kern+RT`), so changing back compiles nothing
+again, and `krnl.elf` is always the kernel of the last `make`. The first line of the boot messages
+names the switches that differ from the defaults: `krnl booting on ... 0.16+RT` for `RT=1`,
+`+RT_CLASS` for `RT_CLASS=1` alone. The switches work on all architectures.
