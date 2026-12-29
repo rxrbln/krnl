@@ -42,6 +42,7 @@ public:
     virtual void video_service(Machine& machine, abi::x86::VmRegs& regs, uint8_t function) = 0;
     virtual void type(Machine& machine, uint8_t c) = 0; // a byte of the terminal, which is the keyboard
     virtual bool room(Machine& machine) const = 0;      // for such a byte
+    virtual uint32_t guest_tsc_khz(uint32_t khz) const { return khz; }
     virtual Mouse* mouse() { return nullptr; }          // its driver for the pointer of the screen
     // Protected mode in ring 3 (kVmCapUser32), where the CPU leaves all interrupts and exceptions to the firmware
     virtual bool protected_mode() const { return false; }
@@ -117,7 +118,7 @@ public:
     Cpu& cpu(uint32_t i) { return *_cpus[i]; }
     bool has_apic() const { return _apic; }
     bool has_irqchip() const { return _vm.irqchip(); }
-    uint32_t tsc_khz() const { return _tsc_khz; }
+    uint32_t tsc_khz() const { return _firmware ? _firmware->guest_tsc_khz(_tsc_khz) : _tsc_khz; }
     const KvmClock& clock() const { return _clock; }
 
     // Memory of a device, or of nothing, and the ports; true if the devices' memory has changed its place

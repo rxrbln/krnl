@@ -1237,6 +1237,8 @@ private:
     TrapMode _trap_mode = TrapMode::kInt80;
     bool _hw_user32 = false;
     bool _hw_vmx_svm = false;
+    bool _quarter_tsc = false;
+    uint32_t guest_tsc_khz(uint32_t khz) const override { return _quarter_tsc ? khz / 4u : khz; }
     uint16_t _cs_sel = kCsSel;
     uint16_t _ds_sel = kDsSel;
     uint16_t _fs_sel = kFsSel;
