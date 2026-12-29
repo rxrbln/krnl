@@ -10,15 +10,12 @@ namespace hal {
 
 template <typename PhysPtrFn>
 inline void phys_write_bytes(PhysAddr pa, const void* src, size_t len, PhysPtrFn phys_ptr) {
-    auto* d = reinterpret_cast<uint8_t*>(phys_ptr(pa));
-    const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < len; ++i) d[i] = s[i];
+    memcpy(reinterpret_cast<void*>(phys_ptr(pa)), src, len);
 }
 
 template <typename PhysPtrFn>
 inline void phys_zero_bytes(PhysAddr pa, size_t len, PhysPtrFn phys_ptr) {
-    auto* d = reinterpret_cast<uint8_t*>(phys_ptr(pa));
-    for (size_t i = 0; i < len; ++i) d[i] = 0;
+    memset(reinterpret_cast<void*>(phys_ptr(pa)), 0, len);
 }
 
 inline bool user_range_valid(VirtAddr addr, size_t len, VirtAddr base, size_t size) {

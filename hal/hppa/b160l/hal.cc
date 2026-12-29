@@ -274,16 +274,8 @@ bool aspace_query_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr* out_pa
     return true;
 }
 
-void phys_write(hal::PhysAddr dst, const void* src, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(dst));
-    const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < len; ++i) d[i] = s[i];
-}
-
-void phys_zero(hal::PhysAddr dst, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(dst));
-    for (size_t i = 0; i < len; ++i) d[i] = 0;
-}
+void phys_write(hal::PhysAddr dst, const void* src, size_t len) { hal::phys_write_bytes(dst, src, len, id_to_virt); }
+void phys_zero(hal::PhysAddr dst, size_t len) { hal::phys_zero_bytes(dst, len, id_to_virt); }
 
 void icache_sync(hal::PhysAddr, size_t) {
     asm volatile("sync" ::: "memory");

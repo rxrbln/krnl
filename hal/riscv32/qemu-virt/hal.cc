@@ -443,16 +443,8 @@ void aspace_switch(hal::AspaceId id) {
     asm volatile("sfence.vma\ncsrw satp, %0\nsfence.vma" :: "r"(satp) : "memory");
 }
 
-void phys_write(hal::PhysAddr dst, const void* src, size_t n) {
-    auto* d = reinterpret_cast<uint8_t*>(phys_ptr(dst));
-    const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < n; ++i) d[i] = s[i];
-}
-
-void phys_zero(hal::PhysAddr dst, size_t n) {
-    auto* d = reinterpret_cast<uint8_t*>(phys_ptr(dst));
-    for (size_t i = 0; i < n; ++i) d[i] = 0;
-}
+void phys_write(hal::PhysAddr dst, const void* src, size_t len) { hal::phys_write_bytes(dst, src, len, phys_ptr); }
+void phys_zero(hal::PhysAddr dst, size_t len) { hal::phys_zero_bytes(dst, len, phys_ptr); }
 
 void icache_sync(hal::PhysAddr, size_t) {
     register uintptr_t a0 asm("a0") = 0;

@@ -267,16 +267,8 @@ inline bool aspace_query_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr*
     return true;
 }
 
-inline void phys_write(hal::PhysAddr dst, const void* src, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(dst));
-    const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < len; ++i) d[i] = s[i];
-}
-
-inline void phys_zero(hal::PhysAddr dst, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(dst));
-    for (size_t i = 0; i < len; ++i) d[i] = 0;
-}
+inline void phys_write(hal::PhysAddr dst, const void* src, size_t len) { hal::phys_write_bytes(dst, src, len, id_to_virt); }
+inline void phys_zero(hal::PhysAddr dst, size_t len) { hal::phys_zero_bytes(dst, len, id_to_virt); }
 
 inline void icache_sync(hal::PhysAddr, size_t) {
     cache_sync();
