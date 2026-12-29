@@ -132,6 +132,16 @@ void Win::pump_window_events() {
             bool extended = false;
             const uint8_t vk = evdev_to_vk(e.a, e.c, extended);
             const bool down = e.b != 0;
+            // DirectInput offsets are Set-1 scan codes with bit 7 marking E0 keys.
+            static constexpr uint8_t ext_dik[] = {
+                0x9c, 0x9d, 0xb5, 0xb7, 0xb8, 0, 0xc7, 0xc8, 0xc9, 0xcb, 0xcd, 0xcf, 0xd0, 0xd1, 0xd2, 0xd3
+            };
+            const uint32_t dik = (e.a >= 96 && e.a <= 111) ? ext_dik[e.a - 96] :
+                                 (e.a & 0x7fu) | (extended ? 0x80u : 0u);
+            if (dik && (extended || (e.a > 0 && e.a < 128))) {
+                _dik_state[dik] = down ? 0x80u : 0u;
+                _key_records[_key_sequence++ % kInputQueue] = {dik, down ? 0x80u : 0u, now_ms};
+            }
             if (vk) _key_state[vk] = down ? 0x80u : 0x00u;
             const uint32_t key_hwnd = (_dlg_stack.empty() && _focus_hwnd && get_handle(_focus_hwnd, HandleKind::kWindow))
                                           ? _focus_hwnd : target_hwnd;
@@ -359,6 +369,9 @@ void Win::register_user32() {
     u("AdjustWindowRect",    3, &Win::u32_adjust_window_rect);
     u("GetSystemMetrics",    1, &Win::u32_get_system_metrics);
     u("GetAsyncKeyState",    1, &Win::u32_get_async_key_state);
+    u("SetKeyboardState",    1, &Win::u32_set_keyboard_state);
+    u("VkKeyScanA",          1, &Win::u32_vk_key_scan);
+    u("GetKeyboardState",    1, &Win::u32_get_keyboard_state);
     u("GetKeyState",         1, &Win::u32_get_async_key_state);
     u("GetCursorPos",        1, &Win::u32_get_cursor_pos);
     u("SetCursorPos",        2, &Win::u32_set_cursor_pos);
@@ -941,6 +954,29 @@ uint32_t Win::u32_get_system_metrics(Machine&, abi::x86::VmRegs& regs) {
     case 1u: return _dd_height; // SM_CYSCREEN
     default: return 0u;
     }
+}
+
+uint32_t Win::u32_set_keyboard_state(Machine&, abi::x86::VmRegs& r) {
+    const uint32_t src = arg(r, 0);
+    if (!src || !gptr(src, 256)) return 0;
+    memcpy(_key_state, gptr(src, 256), 256);
+    return 1;
+}
+
+uint32_t Win::u32_vk_key_scan(Machine&, abi::x86::VmRegs& r) {
+    const uint32_t c = arg(r, 0) & 255u;
+    if (c >= 'a' && c <= 'z') return c - 'a' + 'A';
+    if (c >= 'A' && c <= 'Z') return c | 0x100;
+    if ((c >= '0' && c <= '9') || c == 8 || c == 9 || c == 13 || c == 27 || c == 32) return c;
+    return 0xffffffffu;
+}
+
+uint32_t Win::u32_get_keyboard_state(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t dst = arg(regs, 0);
+    if (!dst || !gptr(dst, 256)) return 0;
+    pump_window_events_throttled();
+    for (uint32_t i = 0; i < 256; ++i) wr8(dst + i, _key_state[i]);
+    return 1;
 }
 
 uint32_t Win::u32_get_async_key_state(Machine&, abi::x86::VmRegs& regs) {

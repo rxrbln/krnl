@@ -828,6 +828,8 @@ void Win::register_dx() {
         m("IDirectInputA::GetDeviceStatus", 2, &Win::k32_ret_zero),
         m("IDirectInputA::RunControlPanel", 3, &Win::k32_ret_zero),
         m("IDirectInputA::Initialize",      3, &Win::k32_ret_zero),
+        m("IDirectInput2A::FindDevice",     4, &Win::k32_ret_efail),
+        m("IDirectInput7A::CreateDeviceEx", 5, &Win::dx_di_create_device_ex),
     });
 
     // IDirectInputDeviceA / Device2A / Device7A vtable (26 slots)
@@ -836,13 +838,13 @@ void Win::register_dx() {
         m("IDirectInputDeviceA::AddRef",              1, &Win::dx_dd_addref),
         m("IDirectInputDeviceA::Release",             1, &Win::dx_did_release),
         m("IDirectInputDeviceA::GetCapabilities",     2, &Win::dx_did_get_caps),
-        m("IDirectInputDeviceA::EnumObjects",         4, &Win::k32_ret_zero),
+        m("IDirectInputDeviceA::EnumObjects",         4, &Win::dx_did_enum_objects),
         m("IDirectInputDeviceA::GetProperty",         3, &Win::k32_ret_zero),
         m("IDirectInputDeviceA::SetProperty",         3, &Win::k32_ret_zero),
         m("IDirectInputDeviceA::Acquire",             1, &Win::k32_ret_zero),
         m("IDirectInputDeviceA::Unacquire",           1, &Win::k32_ret_zero),
         m("IDirectInputDeviceA::GetDeviceState",      3, &Win::dx_did_get_state),
-        m("IDirectInputDeviceA::GetDeviceData",       5, &Win::dx_did_get_data),
+        m("IDirectInputDeviceA::GetDeviceData",       5, &Win::dx_read_device_data),
         m("IDirectInputDeviceA::SetDataFormat",       2, &Win::k32_ret_zero),
         m("IDirectInputDeviceA::SetEventNotification",2, &Win::k32_ret_zero),
         m("IDirectInputDeviceA::SetCooperativeLevel", 3, &Win::k32_ret_zero),
@@ -2459,8 +2461,14 @@ uint32_t Win::dx_di_release(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::dx_di_create_device(Machine&, abi::x86::VmRegs& regs) {
-    const uint32_t rguid = arg(regs, 1);
-    const uint32_t pp_dev = arg(regs, 2);
+    return di_make_device(arg(regs, 1), arg(regs, 2));
+}
+
+uint32_t Win::dx_di_create_device_ex(Machine&, abi::x86::VmRegs& regs) {
+    return di_make_device(arg(regs, 1), arg(regs, 3));
+}
+
+uint32_t Win::di_make_device(uint32_t rguid, uint32_t pp_dev) {
     if (!pp_dev) return kDdErrInvalid;
     wr32(pp_dev, 0u);
     static constexpr uint8_t kGuidSysMouse[16] = {
@@ -2479,6 +2487,7 @@ uint32_t Win::dx_di_create_device(Machine&, abi::x86::VmRegs& regs) {
     obj.kind = HandleKind::kDIDevice;
     obj.aux0 = 1u;       // refcount
     obj.aux1 = dev_type; // 1=mouse, 2=keyboard
+    if (dev_type == 2u) obj.key_sequence = _key_sequence;
     obj.cur_x = _cursor_x;
     obj.cur_y = _cursor_y;
     const uint32_t h = alloc_handle(std::move(obj));
@@ -2533,6 +2542,67 @@ uint32_t Win::dx_di_enum_devices(Machine&, abi::x86::VmRegs& regs) {
     return kDdOk;
 }
 
+uint32_t Win::dx_did_enum_objects(Machine&, abi::x86::VmRegs& regs) {
+    const auto* device = get_handle(com_object_handle(arg(regs, 0)), HandleKind::kDIDevice);
+    const uint32_t cb = arg(regs, 1), ctx = arg(regs, 2), flags = arg(regs, 3);
+    if (!device || !cb || _cb_frames.size() >= 256) return kDdErrInvalid;
+    const bool mouse = device->aux1 == 1;
+    const uint32_t buf = heap_alloc(316, true);
+    if (!buf) return kDdErrOutOfMem;
+    regs.rax = kDdOk;
+    enum_input_next(regs, cb, ctx, buf, mouse, flags, 0);
+    return kDdOk;
+}
+
+void Win::enum_input_next(abi::x86::VmRegs& r, uint32_t cb, uint32_t ctx, uint32_t buf,
+                          bool mouse, uint32_t flags, uint32_t first) {
+    // DIDEVICEOBJECTINSTANCEA. Reuse the buffer only after the guest callback returns.
+    static constexpr const char* buttons[] = {"X-axis", "Y-axis", "Button 0", "Button 1", "Button 2"};
+    static constexpr const char* keys[] = {
+        nullptr,"Esc","1","2","3","4","5","6","7","8","9","0","-","=","Backspace","Tab",
+        "Q","W","E","R","T","Y","U","I","O","P","[","]","Enter","Left Ctrl","A","S",
+        "D","F","G","H","J","K","L",";","'","`","Left Shift","\\","Z","X","C","V",
+        "B","N","M",",",".","/","Right Shift","Numpad *","Left Alt","Space","CapsLock","F1","F2","F3","F4","F5",
+        "F6","F7","F8","F9","F10","NumLock","Scroll Lock","Numpad 7","Numpad 8","Numpad 9","Numpad -","Numpad 4",
+        "Numpad 5","Numpad 6","Numpad +","Numpad 1","Numpad 2","Numpad 3","Numpad 0","Numpad ."
+    };
+    static constexpr struct { uint8_t dik; const char* name; } extra[] = {
+        {0x57,"F11"},{0x58,"F12"},{0x9c,"Numpad Enter"},{0x9d,"Right Ctrl"},{0xb5,"Numpad /"},
+        {0xb8,"Right Alt"},{0xc7,"Home"},{0xc8,"Up Arrow"},{0xc9,"PgUp"},{0xcb,"Left Arrow"},
+        {0xcd,"Right Arrow"},{0xcf,"End"},{0xd0,"Down Arrow"},{0xd1,"PgDn"},{0xd2,"Insert"},{0xd3,"Delete"}
+    };
+    const uint32_t nk = sizeof(keys) / sizeof(keys[0]);
+    const uint32_t count = mouse ? 5 : nk + sizeof(extra) / sizeof(extra[0]);
+    for (uint32_t i = first; i < count; ++i) {
+        const bool axis = mouse && i < 2;
+        const uint32_t type = axis ? 1u : 4u;
+        if ((flags & 0xffu) && !(flags & type)) continue;
+        if (!mouse && !i) continue;
+        const uint32_t instance = mouse ? (axis ? i : i - 2) : (i < nk ? i : extra[i - nk].dik);
+        const char* name = mouse ? buttons[i] : (i < nk ? keys[i] : extra[i - nk].name);
+        static constexpr uint8_t guid_tail[] = {0xcf,0x11,0xbf,0xc7,0x44,0x45,0x53,0x54,0,0};
+        wr32(buf, 316);
+        wr32(buf + 4, !mouse ? 0x55728220u : axis ? 0xa36d02e0u + i : 0xa36d02f0u);
+        wr16(buf + 8, mouse ? 0xc9f3 : 0xd33c);
+        memcpy(gptr(buf + 10, 10), guid_tail, 10);
+        wr32(buf + 20, mouse ? (axis ? i * 4 : 12 + instance) : instance);
+        wr32(buf + 24, type | (instance << 8));
+        write_cstr(buf + 32, 260, name);
+        const uint32_t args[] = {buf, ctx};
+        const size_t depth = _cb_frames.size();
+        invoke_callback(r, cb, args, 2, true);
+        if (_cb_frames.size() > depth) {
+            auto& f = _cb_frames.back();
+            f.enum_next = i + 1;
+            f.enum_mouse = mouse;
+            f.enum_flags = flags;
+            return;
+        }
+        break;
+    }
+    heap_free(buf);
+}
+
 uint32_t Win::dx_did_release(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t h = com_object_handle(arg(regs, 0));
     if (HandleObj* o = get_handle(h, HandleKind::kDIDevice)) {
@@ -2579,25 +2649,8 @@ uint32_t Win::dx_did_get_state(Machine&, abi::x86::VmRegs& regs) {
         wr8(dst + 12u, (_key_state[0x01] & 0x80u) ? 0x80u : 0u);
         wr8(dst + 13u, (_key_state[0x02] & 0x80u) ? 0x80u : 0u);
     } else if (o->aux1 == 2u && cb >= 256u) {
-        // Translate active VK_* state into DirectInput DIK_* scancodes
-        static constexpr struct { uint8_t vk, dik; } kVkToDik[] = {
-            {0x1B, 0x01}, {'1', 0x02}, {'2', 0x03}, {'3', 0x04}, {'4', 0x05}, {'5', 0x06},
-            {'6', 0x07}, {'7', 0x08}, {'8', 0x09}, {'9', 0x0A}, {'0', 0x0B}, {0xBD, 0x0C},
-            {0xBB, 0x0D}, {0x08, 0x0E}, {0x09, 0x0F}, {'Q', 0x10}, {'W', 0x11}, {'E', 0x12},
-            {'R', 0x13}, {'T', 0x14}, {'Y', 0x15}, {'U', 0x16}, {'I', 0x17}, {'O', 0x18},
-            {'P', 0x19}, {0xDB, 0x1A}, {0xDD, 0x1B}, {0x0D, 0x1C}, {0x11, 0x1D}, {'A', 0x1E},
-            {'S', 0x1F}, {'D', 0x20}, {'F', 0x21}, {'G', 0x22}, {'H', 0x23}, {'J', 0x24},
-            {'K', 0x25}, {'L', 0x26}, {0xBA, 0x27}, {0xDE, 0x28}, {0xC0, 0x29}, {0x10, 0x2A},
-            {0xDC, 0x2B}, {'Z', 0x2C}, {'X', 0x2D}, {'C', 0x2E}, {'V', 0x2F}, {'B', 0x30},
-            {'N', 0x31}, {'M', 0x32}, {0xBC, 0x33}, {0xBE, 0x34}, {0xBF, 0x35}, {0x12, 0x38},
-            {0x20, 0x39}, {0x14, 0x3A}, {0x70, 0x3B}, {0x71, 0x3C}, {0x72, 0x3D}, {0x73, 0x3E},
-            {0x74, 0x3F}, {0x75, 0x40}, {0x76, 0x41}, {0x77, 0x42}, {0x78, 0x43}, {0x79, 0x44},
-            {0x7A, 0x57}, {0x7B, 0x58}, {0x24, 0xC7}, {0x26, 0xC8}, {0x21, 0xC9}, {0x25, 0xCB},
-            {0x27, 0xCD}, {0x23, 0xCF}, {0x28, 0xD0}, {0x22, 0xD1}, {0x2D, 0xD2}, {0x2E, 0xD3},
-        };
-        for (const auto& m : kVkToDik) {
-            if (_key_state[m.vk] & 0x80u) p[m.dik] = 0x80u;
-        }
+        // Keep keypad and right-hand modifiers distinct from their virtual-key aliases.
+        memcpy(p, _dik_state, sizeof(_dik_state));
     }
     return kDdOk;
 }
@@ -2605,6 +2658,31 @@ uint32_t Win::dx_did_get_state(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::dx_did_get_data(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t pinout = arg(regs, 3);
     if (pinout && gptr(pinout, 4u)) wr32(pinout, 0u);
+    return kDdOk;
+}
+
+uint32_t Win::dx_read_device_data(Machine& m, abi::x86::VmRegs& regs) {
+    auto* device = get_handle(com_object_handle(arg(regs, 0)), HandleKind::kDIDevice);
+    if (!device || device->aux1 != 2u) return dx_did_get_data(m, regs);
+    pump_window_events_throttled();
+    const uint32_t stride = arg(regs, 1), dst = arg(regs, 2), pinout = arg(regs, 3);
+    if (!pinout || !gptr(pinout, 4) || (stride != 16 && stride != 20)) return kDdErrInvalid;
+    uint32_t first = device->key_sequence;
+    if (_key_sequence - first > kInputQueue) first = _key_sequence - kInputQueue;
+    uint32_t n = _key_sequence - first;
+    if (n > rd32(pinout)) n = rd32(pinout);
+    if (dst && !gptr(dst, n * stride)) return kDdErrInvalid;
+    for (uint32_t i = 0; dst && i < n; ++i) {
+        const KeyRecord& rec = _key_records[(first + i) % kInputQueue];
+        const uint32_t p = dst + i * stride;
+        wr32(p, rec.offset);
+        wr32(p + 4, rec.value);
+        wr32(p + 8, rec.time);
+        wr32(p + 12, first + i);
+        if (stride == 20) wr32(p + 16, 0);
+    }
+    if (!(arg(regs, 4) & 1u /* DIGDD_PEEK */)) device->key_sequence = first + n;
+    wr32(pinout, n);
     return kDdOk;
 }
 
