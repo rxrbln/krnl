@@ -1044,21 +1044,16 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 - **Block devices**: a virtio-blk timeout resets the device and programs queue 0 again, and the ISR is
   acknowledged before the used index is checked. AHCI state is per controller, and `BlkDev::release`
   stops a probed engine when the PCI bind is lost. devmgr kills and reaps a driver that lost its bind.
-- **4 MiB user windows** (ppc32 mac99, mips64 IP32, sparc64): the kernel places `kMap` regions from
-  `user_vbase + 0x140000`, where servers also keep fixed DMA and SHM VAs. Fixed mappings are refused
-  inside a VMA, so blk-srv allocates its bounce buffer before the block cache and caps the cache below its
-  SHM slots.
+- **Addresses of mappings**: the kernel chooses them for `kMap`, `kShmMap`, `kDmaAlloc` and device registers when a
+  program passes 0. Servers need no fixed addresses (`usr::DmaMem` in `user/common/dma_mem.h`). Fixed mappings are refused
+  inside a VMA.
 - **Wall clock**: mac99 reads CUDA GET_TIME once and advances it by the timebase. SGI O2 reads its
   DS17287 (MC146818 layout, register n at +n·0x100), and x86 reads the CMOS through the same
   `hal::mc146818_unix_secs`. Boards without an RTC report 0 instead of a fabricated date.
 - **UDP datagrams**: the receive queue is bounded by the connection buffer capacity. A short read
   returns the truncated datagram, with its length field set to the bytes delivered, and drops the rest.
-- **GPU driver DMA windows** (PR #25 merge): drivers keep fixed DMA VAs from `+0x1A0000`. The user
-  linker scripts export `__user_image_end`, and `fb::driver_fixed_va` slides all low windows up together
-  once the gpu-srv image reaches them, because the kernel refuses fixed maps over the image.
-- **User heap**: `usr::malloc` grows by half the mapped heap (at least 16 KiB), because each growth is
-  one VMA and a task has 32. Heap pages stay eagerly mapped, since kernel copies into user buffers do
-  not fault in lazy pages.
+- **User heap**: `usr::malloc` grows by half the mapped heap (at least 16 KiB), because each growth is one VMA. Kernel copies
+  into user buffers fault in lazy pages (`fault_user_range()`).
 - **Display lists**: chains of 128-op heap blocks in a growing name table, with a free list reused
   across recordings. A failed recompile keeps the previous list.
 - **Networking**: net-srv keeps any number of interfaces with a routing table, forwarding and a transport

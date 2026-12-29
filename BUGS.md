@@ -12,7 +12,7 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
 ### Remediation status (2026-12-14, branch `bugs-fix`)
 - **Kernel & HAL Critical (`C1`–`C6`)**: **Fixed** — unified bounds-checked `emit_read_result`/`validate_shm_range` (`C1`, `M5`, `D4`), per-SHM ACL + unmap/refcount + Core 1 CAS retain (`C2`, `C3`), `CR0.WP` + `handle_protect` `kPageFlagCow` propagation + D/W-bit checks in `copy_to_user` across x86/x86_64/ppc64/mips64/sparc64 (`C4`), `cld` + user-mode-only trap frame save + supervisor stack-switch guards across x86/x86_64/riscv64/aarch64/ppc/ppc64/mips64 (`C5`), and authenticated IPC replies (`C6`).
 - **Kernel & HAL High (`H1`–`H10`)**: **Fixed** — uid/gid inheritance on all spawn paths incl. Core 1 (`H1`), zeroed IPC msg credentials (`H2`), normalized path resolution (`H3`), saved `pending_open_flags` (`H4`), `kill_aspace_threads` on reap/exec (`H5`), isolated Core 1 fault handling + free-slot handoff (`H6`), exclusive PCI bind + MSI vector/arch validation + IRQ owner cleanup (`H7`), service squatting & global bind guards (`H8`), overflow-safe/cross-page ELF loader (`H9`), and full 64-entry MIPS64 TLB flush (`H10`).
-- **Kernel & Server Medium**: **Fixed** `M1`–`M6`, `M8` (CQ overflow guards), `M10`–`M11`, `M16` (RISC-V SUM), `M17` (x86 error-code stubs), `M18` (`rshd` now authenticates; see M18). Remaining lower-priority items: `M7` (`/proc` info filtering), `M9`, `M12` (FPU/SIMD context save), `M13`–`M15`, and long-term `D1`–`D7`.
+- **Kernel & Server Medium**: **Fixed** `M1`–`M6`, `M8` (CQ overflow guards), `M10`–`M11`, `M16` (RISC-V SUM), `M17` (x86 error-code stubs), `M18` (`rshd` now authenticates; see M18). Remaining lower-priority items: `M7` (`/proc` info filtering), `M13`, `M15`, and long-term `D1`–`D3`, `D5`, `D6`.
 - **PCI BAR infrastructure (DESIGN.md §27)**: `M10` now fully resolved — every BAR mapping is sized from the probed BAR in a per-arch device VA window (no fixed page counts, no `fb_vsize`). `G-M3` Intel part resolved — i915/i965 map the whole BAR0, so the GTT inspection path is live. GART remains open.
 - **GPU Critical & High (`G-C1`–`G-C5`, `G-H1`–`G-H9`)**: **Fixed** — BO/Z size validation & scissor clamping (`G-C1`), i965 mono length cap (`G-C2`), virtio-gpu lazy backing buffer (`G-C3`), int64/NaN-safe `sw_rast` (`G-C4`), exclusive PCI device ownership (`G-C5`), DRM master scanout/readback/modeset gating (`G-H1`), per-client SHM allowlist (`G-H2`), `RangeHeap` reclamation + GPU idle wait + `kClose` cleanup + no slot-0 eviction (`G-H3`), per-client shader ID namespacing & restore (`G-H4`), 64B-rounded pitch bounds checks (`G-H5`), 2 KiB i965 shader slots + overflow guard (`G-H6`), r300/r600 CP microcode guards (`G-H7`), GCN per-batch ring commits (`G-H8`), and a real GLSL 1.10/1.20 implementation on the programmable pipe ABI (`G-H9`, see below).
 - **GPU Medium**: **Fixed** `G-M1`, `G-M2`, `G-M5`, `G-M7`, `G-M9`, `G-M14`. Partially fixed: `G-M10` (`GL_POSITION` eye transform, scissor / colour mask honoured by clears on the pipe path), `G-M11` (GLSL object tables, uniforms, VBO GPU copies and streaming are dynamically sized). Remaining: `G-M3` (GART), `G-M4` (big-endian wire format), `G-M6`, `G-M8`, `G-M12`, `G-M13`.
@@ -24,14 +24,8 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
 ### Open after the PR #14–#24 merge (2026-12-14)
 - **Rivr nc over loopback**: `printf 'GET ...' | /ext2/bin/nc 127.0.0.1 8082` exits 1 against the
   loopback httpd with an empty capture; ext2test uses `httpget` until this is understood.
-- **Legacy write status**: for writes without `kSqeFlagWaitReply` the kernel still maps a server
+- **Legacy write status** (`M9`): for writes without `kSqeFlagWaitReply` the kernel still maps a server
   status of 0 to `sqe.len`, so a server cannot report a zero-byte write.
-- **Fixed VA layout on 4 MiB windows**: servers place DMA and SHM at fixed VAs inside the kernel's
-  `kMap` range (DESIGN.md §34). A kernel-chosen VA for `kShmMap` and `kDmaAlloc` would remove the
-  per-server layout constraints.
-- **Kernel copies and lazy pages**: `copy_to_user` and `copy_from_user` fail on not-yet-faulted
-  `kMapLazy` pages, so buffers passed to syscalls must be mapped eagerly (the user heap is).
-- **VMA limit**: `kMaxVmasPerTask` is a fixed 32 entries per task.
 - **Programs that a driver refuses**: libGL links a program before the driver compiles it, and the command that sends it has
   no answer. A shader beyond a limit of the driver, such as a loop longer than a jump reaches on Intel Gen6 and Gen7.5, links
   without an error, and its draws or dispatches fail with a line in the driver's log. The link should fail with that text in
@@ -238,6 +232,7 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
 - **M9** Service `kRead` returns `sqe.len` regardless of server result
   (`kern/main.cc:2658`); `kWrite` returns before the server processed it →
   errors and short reads are lost.
+  *Reads resolved (2026-12-29): a server's 0 is the end of the file. Writes: see "Legacy write status".*
 - **M10** MMIO/framebuffer mappings use fixed page counts (8/4/2/1, 80 FB pages,
   `fb_vsize`) independent of BAR size (`kern/main.cc:3024-3069`, `3174`) → may
   map neighbouring devices' registers.
@@ -246,18 +241,21 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
   at an unchecked caller VA (`kern/main.cc:3289-3296`).
 - **M12** FPU/SIMD state not saved: x86_64 XMM and i386 x87 leak across tasks;
   aarch64 depends on reset CPACR_EL1.
+  *Resolved: every HAL with an FPU saves and restores it, and a new task starts with a zero image.*
 - **M13** ppc32 installs only vectors 0x300/0x400/0x700/0x900/0xC00
   (`hal/ppc32/mac99/hal.cc:437-441`); FP-unavailable, alignment and external
   interrupt vectors run firmware leftovers.
 - **M14** Shared framebuffer page table `g_fb_pt` on i386/x86_64
   (`hal/x86/pc-bios/hal.cc:243/381`, `hal/x86_64/efi/hal.cc:393/516`): mappings
   outlive processes, unmap in one aspace affects all.
+  *Resolved: the framebuffer is mapped into each address space (`dev_map_alloc()`).*
 - **M15** Kernel register values leak on first user entry
   (`hal_enter_user_mode_asm` sets only pc/sp/arg on all arches; mips `k0` holds
   `&TrapFrame` after every eret).
 - **M16** No SMEP/SMAP/PAN/PXN; riscv kernel RAM mapped RWX
   (`hal/riscv64/qemu-virt/hal.cc:250`); riscv SUM left set if a copy faults;
   `aspace_map_page` never validates the PA.
+  *SMEP and SMAP, RISC-V's SUM and AArch64's PAN are in use (2026-12-29). Open: W^X for the memory of the kernel on ARM and RISC-V.*
 - **M17** x86 default exception stub pushes a dummy error code also for vectors
   8/10/11/12/17/21 → misaligned frames.
 - **M18** `rshd` (unauthenticated TCP 2323) holds `kCapSpawn | kCapBind` but only
@@ -295,6 +293,7 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
   mount/bind tables, pipes, sockets, PRNG. Most belongs into user-space servers.
 - **D4** 18 duplicated SHM/user output blocks in `handle_read` (why C1 exists 18
   times). Proposal: one checked `emit_read_result(sqe, buf, len)` helper.
+  *Resolved: `emit_read_span()` and `emit_read_result()` (`kern/vfs.cc`).*
 - **D5** Overloaded opcodes: `kDevMap` `op_flags` 1–7 with different permission
   rules; `/dev/pci` write as privileged control channel. Split into explicit,
   separately gated operations.
@@ -304,6 +303,7 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
   payload, 64-byte paths, 16-bit uid in `IpcMsg`.
 - **D7** Pathname semantics split between kernel and servers (normalization only
   for relative paths, raw subpaths with `..` forwarded).
+  *Resolved: `call_path()` normalizes all paths (`kern/vfs.cc`).*
 
 ---
 
