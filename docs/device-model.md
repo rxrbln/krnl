@@ -69,6 +69,8 @@ on the way to them: `/dev/snd` exists because `snd-srv` serves `/dev/snd/seq`.
 
 ### AMD-Vi DMA faults
 
+Detaching a device from a translated AMD-Vi domain blocks further DMA. A driver exit with no domain leaves the existing permissions in place, so a subsequent driver can restart a passthrough device after PCI bus mastering is re-enabled.
+
 On AMD-Vi, `cat /dev/iommu` shows the total number of I/O page faults and the most recent fault
 (`last_code=0x2`). After the two summary lines, each `DMA` row identifies a requester by PCI
 segment, bus, device and function. For example, `0000:02:00.0` is device 0 on bus 2 of segment 0.

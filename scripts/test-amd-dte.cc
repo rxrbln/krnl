@@ -20,6 +20,17 @@ int main() {
     constexpr uint64_t read_write = (1ULL << 61) | (1ULL << 62);
     iommu.set_dte_passthrough(bdf);
     assert(entry[0] == (valid | read_write));
-    iommu.set_dte_blocked(bdf);
+    iommu.ready = true;
+    iommu.detach_device(bdf);
+    assert(entry[0] == (valid | read_write));
+
+    auto& domain = iommu.domains[0];
+    domain.used = true;
+    domain.id = 1;
+    assert(iommu.attach_device(domain.id, bdf));
+    iommu.detach_device(bdf);
+    assert(!iommu.is_device_attached(bdf));
+    assert(entry[0] == valid);
+    iommu.detach_device(bdf); // a second detach must never reopen a blocked entry
     assert(entry[0] == valid);
 }

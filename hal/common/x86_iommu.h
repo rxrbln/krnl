@@ -503,9 +503,12 @@ struct AmdIommu {
                 break;
             }
         }
+        // A normal driver exit also calls detach in non-strict mode. No domain
+        // owned this device, so preserve its current permissions across rebind.
+        if (!dom_id) return;
         set_dte_blocked(bdf);
         inval_devtab(bdf);
-        if (dom_id != 0) inval_pages(dom_id, 0, true);
+        inval_pages(dom_id, 0, true);
     }
 
     // Keep the first eight requesters, even during a fault storm. Count
