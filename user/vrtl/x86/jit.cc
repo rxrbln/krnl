@@ -1067,7 +1067,8 @@ bool Jit::has_code_bytes(uint64_t gpa, uint32_t bytes) const {
 
 // A single-page write may only have changed operands already read at run time.
 bool Jit::refresh_fields(uint64_t gpa, uint32_t bytes, const uint8_t* page) {
-    const auto it = _page_regions.find(static_cast<uint32_t>(gpa >> JitState::kPageShift));
+    const uint32_t pg = static_cast<uint32_t>(gpa >> JitState::kPageShift);
+    const auto it = _page_regions.find(pg);
     if (it == _page_regions.end()) return false;
     bool found = false;
     for (Region* const r : it->second) {
@@ -1075,15 +1076,21 @@ bool Jit::refresh_fields(uint64_t gpa, uint32_t bytes, const uint8_t* page) {
             if (c.host && c.gpa < gpa + bytes && gpa < c.gpa + c.bytes) return false;
         for (const Region::Field& f : r->fields) {
             if (!f.host || f.gpa >= gpa + bytes || gpa >= f.gpa + f.bytes) continue;
-            const uint8_t* const src = page + f.gpa % kPage;
-            if (f.host != src) return false;
-            uint64_t v = 0;
-            memcpy(&v, src, f.bytes);
-            *f.value = extend(v, f.bytes);
+            const uint32_t foff = static_cast<uint32_t>(f.gpa & (kPage - 1u));
+            if ((f.gpa >> JitState::kPageShift) != pg || foff + f.bytes > kPage || f.host != page + foff) return false;
             found = true;
         }
     }
-    return found;
+    if (!found) return false;
+    for (Region* const r : it->second) {
+        for (const Region::Field& f : r->fields) {
+            if (!f.host || f.gpa >= gpa + bytes || gpa >= f.gpa + f.bytes) continue;
+            uint64_t v = 0;
+            memcpy(&v, f.host, f.bytes);
+            *f.value = extend(v, f.bytes);
+        }
+    }
+    return true;
 }
 
 void Jit::invalidate_page(uint64_t gpa) {

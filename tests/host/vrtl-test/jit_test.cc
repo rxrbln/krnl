@@ -502,12 +502,12 @@ struct Bench {
         if (p.paging64) setup_pml4(ram);
         memcpy(ram + kCode, p.code.data(), p.code.size());
         memcpy(ram + kData, p.data.data(), p.data.size());
-        g_regs = p.regs;
+        machine.cpu(0).set_regs(p.regs);
         Interpreter interpreter(machine, machine.cpu(0), hot);
         Result r;
         constexpr uint32_t kRuns = 1024; // of some thousand instructions: the time is over at once
         for (uint32_t i = 0; i < kRuns && !r.ended; ++i) r.ended = !interpreter.run(0);
-        r.regs = g_regs;
+        machine.cpu(0).get_regs(r.regs);
         r.jit = interpreter.jit().counts();
         r.ram.assign(ram, ram + kRam);
         return r;

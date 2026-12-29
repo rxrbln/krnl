@@ -152,11 +152,19 @@ void Win::pump_window_events() {
             static constexpr uint8_t ext_dik[] = {
                 0x9c, 0x9d, 0xb5, 0xb7, 0xb8, 0, 0xc7, 0xc8, 0xc9, 0xcb, 0xcd, 0xcf, 0xd0, 0xd1, 0xd2, 0xd3
             };
-            const uint32_t dik = (e.a >= 96 && e.a <= 111) ? ext_dik[e.a - 96] :
-                                 (e.a & 0x7fu) | (extended ? 0x80u : 0u);
-            if (dik && (extended || (e.a > 0 && e.a < 128))) {
-                _dik_state[dik] = down ? 0x80u : 0u;
-                _key_records[_key_sequence++ % kInputQueue] = {dik, down ? 0x80u : 0u, now_ms};
+            uint32_t dik = 0;
+            if (e.a >= 96 && e.a <= 111) dik = ext_dik[e.a - 96];
+            else if (e.a == 119) dik = 0xc5u; // KEY_PAUSE -> DIK_PAUSE
+            else if (e.a == 125) dik = 0xdbu; // KEY_LEFTMETA -> DIK_LWIN
+            else if (e.a == 126) dik = 0xdcu; // KEY_RIGHTMETA -> DIK_RWIN
+            else if (e.a == 127) dik = 0xddu; // KEY_COMPOSE -> DIK_APPS
+            else if (e.a > 0 && e.a < 96) dik = (e.a & 0x7fu) | (extended ? 0x80u : 0u);
+            if (dik) {
+                const uint8_t val = down ? 0x80u : 0u;
+                if (e.b != 2 && _dik_state[dik] != val) {
+                    _dik_state[dik] = val;
+                    _key_records[_key_sequence++ % kInputQueue] = {dik, val, now_ms};
+                }
             }
             if (vk) _key_state[vk] = down ? 0x80u : 0x00u;
             const uint32_t key_hwnd = (_dlg_stack.empty() && _focus_hwnd && get_handle(_focus_hwnd, HandleKind::kWindow))

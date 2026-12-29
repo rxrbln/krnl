@@ -419,7 +419,11 @@ uint32_t Win::k32_lclose(Machine&, abi::x86::VmRegs& r) {
 }
 uint32_t Win::k32_llseek(Machine&, abi::x86::VmRegs& r) {
     auto* h = get_handle(arg(r, 0), HandleKind::kFile);
-    return h ? static_cast<uint32_t>(::lseek(h->fd, static_cast<int32_t>(arg(r, 1)), arg(r, 2))) : kInvalidHandle;
+    const uint32_t origin = arg(r, 2);
+    if (!h || h->fd < 0 || origin > 2u) return kInvalidHandle;
+    const int whence = origin == 0u ? SEEK_SET : (origin == 1u ? SEEK_CUR : SEEK_END);
+    const off_t pos = ::lseek(h->fd, static_cast<int32_t>(arg(r, 1)), whence);
+    return pos < 0 ? kInvalidHandle : static_cast<uint32_t>(pos);
 }
 // Synchronous Win32 disk reads run to EOF or the requested byte count.
 // A host filesystem may return one transport chunk at a time.
@@ -427,7 +431,10 @@ static ssize_t read_disk(int fd, uint8_t* dst, uint32_t bytes) {
     uint32_t done = 0;
     while (done < bytes) {
         const ssize_t n = ::read(fd, dst + done, bytes - done);
-        if (n < 0) return -1;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
         if (!n) break;
         done += static_cast<uint32_t>(n);
     }
@@ -436,16 +443,19 @@ static ssize_t read_disk(int fd, uint8_t* dst, uint32_t bytes) {
 
 uint32_t Win::k32_hread(Machine&, abi::x86::VmRegs& r) {
     auto* h = get_handle(arg(r, 0), HandleKind::kFile);
+    if (!h || h->fd < 0) return kInvalidHandle;
     const uint32_t n = arg(r, 2);
+    if (!n) return 0u;
     auto* dst = gptr(arg(r, 1), n);
-    return h && dst ? static_cast<uint32_t>(read_disk(h->fd, dst, n)) : kInvalidHandle;
+    return dst ? static_cast<uint32_t>(read_disk(h->fd, dst, n)) : kInvalidHandle;
 }
 uint32_t Win::k32_hwrite(Machine& m, abi::x86::VmRegs& r) {
     auto* h = get_handle(arg(r, 0), HandleKind::kFile);
+    if (!h || h->fd < 0) return kInvalidHandle;
     const uint32_t n = arg(r, 2);
     if (!n) return k32_set_end_of_file(m, r) ? 0u : kInvalidHandle;
     auto* src = gptr(arg(r, 1), n);
-    return h && src ? static_cast<uint32_t>(::write(h->fd, src, n)) : kInvalidHandle;
+    return src ? static_cast<uint32_t>(::write(h->fd, src, n)) : kInvalidHandle;
 }
 
 uint32_t Win::open_file(const std::string& wpath, uint32_t access, uint32_t disp) {

@@ -220,6 +220,10 @@ void Bios::system() {
         set_high(_g->rax, 0);
         return set_flag(kEflagsCf, false);
     case 0x84: { // Gameport / analog joystick BIOS
+        if (!_machine->gameport()) {
+            set_high(_g->rax, 0x86u);
+            return set_flag(kEflagsCf, true);
+        }
         const uint16_t dx = static_cast<uint16_t>(_g->rdx);
         if (dx == 0) set_low(_g->rax, 0xF0u);
         else if (dx == 1) set16(_g->rax, 128u), set16(_g->rbx, 128u), set16(_g->rcx, 128u), set16(_g->rdx, 128u);

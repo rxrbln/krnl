@@ -295,10 +295,17 @@ struct NfsClient {
     // speculative READ with an uncertain sequence number.
     struct Ahead {
         uint8_t* data = nullptr;
+        uint32_t cap = 0;
         uint64_t offset = 0;
         uint32_t seq = 1, id = 0, fid = 0, len = 0;
         bool pending = false, eof = false;
     } ahead[2];
+    uint32_t highest_slot() const {
+        uint32_t hi = slots > 0 ? slots - 1u : 0u;
+        for (uint32_t i = 0; i < 2; ++i)
+            if (ahead[i].pending && i + 1u > hi) hi = i + 1u;
+        return hi;
+    }
     uint32_t slots = 1, prefetched = 0, merged = 0;
     bool read_eof = false;
     bool     seq_pending = false;
@@ -637,7 +644,8 @@ struct NfsClient {
         enc.put_fixed(session_id, 16);
         enc.put_u32(slot ? ahead[slot - 1].seq : slot_seq);      // sa_sequenceid
         enc.put_u32(slot);          // sa_slotid
-        enc.put_u32(slots - 1);     // sa_highest_slotid
+        const uint32_t hi = highest_slot();
+        enc.put_u32(slot > hi ? slot : hi); // sa_highest_slotid
         enc.put_u32(0u);            // sa_cachethis = false
     }
 
@@ -902,6 +910,7 @@ struct NfsClient {
         if (seq == kNoSeq) return;
         __builtin_memcpy(enc.buf + seq + 4, session_id, 16);
         put(enc.buf + seq + 20, slot_seq);
+        put(enc.buf + seq + 28, highest_slot());
     }
 
     // Establish NFSv4.1 session: EXCHANGE_ID -> CREATE_SESSION -> RECLAIM_COMPLETE + PUTROOTFH (+ export LOOKUP) + GETFH
@@ -1104,19 +1113,22 @@ struct NfsClient {
                      NfsFh* parent = nullptr) {
         if (!mounted) return false;
         uint32_t comps = 0;
+        bool last_is_dot = false;
         size_t pos = 0;
         while (pos < plen) {
             while (pos < plen && path[pos] == '/') ++pos;
             if (pos >= plen) break;
             const size_t s = pos;
             while (pos < plen && path[pos] != '/') ++pos;
-            if (pos - s == 1u && path[s] == '.') continue;
+            last_is_dot = (pos - s == 1u && path[s] == '.');
+            if (last_is_dot) continue;
             ++comps;
         }
         // Cache the parent only for this open. Preserve the operation
         // budget of deep lookups, and never reuse handles across callers.
-        if (parent && comps == 1) *parent = root_fh;
-        const bool save_parent = parent && comps > 1 && comps <= 11;
+        const bool allow_parent = parent && !last_is_dot;
+        if (allow_parent && comps == 1) *parent = root_fh;
+        const bool save_parent = allow_parent && comps > 1 && comps <= 11;
         const uint32_t nops = 2u + comps + save_parent + (out_fh ? 1u : 0u) + ((out_type || out_size || attrs) ? 1u : 0u);
         XdrEnc enc = begin_compound(nops);
         put_sequence(enc);
@@ -1319,20 +1331,26 @@ struct NfsClient {
             if (found) continue;
             if (!free || offset + max_nfs_read < offset) break;
             Ahead& a = *free;
-            if (!a.data) a.data = static_cast<uint8_t*>(usr::malloc(65536));
-            if (!a.data) break;
+            if (!a.data || a.cap < max_nfs_read) {
+                uint8_t* buf = static_cast<uint8_t*>(usr::malloc(max_nfs_read));
+                if (!buf) break;
+                if (a.data) usr::free(a.data);
+                a.data = buf;
+                a.cap = static_cast<uint32_t>(max_nfs_read);
+            }
             XdrEnc enc = begin_compound(3);
-            put_sequence(enc, 1 + (&a - ahead));
+            put_sequence(enc, 1 + static_cast<uint32_t>(&a - ahead));
             seq_pending = false;
             put_read(enc, fh, sid, offset, max_nfs_read);
             if (!enc.ok) break;
-            XdrEnc header(tx_buf, 4);
+            uint8_t* const msg = enc.buf - 4;
+            XdrEnc header(msg, 4);
             header.put_u32(0x80000000u | static_cast<uint32_t>(enc.pos));
             a.pending = true;
             a.fid = fid;
             a.id = xid;
             a.offset = offset;
-            if (!tcp_write_all(ring, tx_buf, enc.pos + 4)) {
+            if (!tcp_write_all(ring, msg, enc.pos + 4)) {
                 close_tcp(ring, true);
                 break;
             }
@@ -1343,11 +1361,20 @@ struct NfsClient {
                       uint64_t offset, uint32_t count, char* dst) {
         for (auto& a : ahead) {
             if (a.fid != fid || a.offset != offset || count < max_nfs_read) continue;
+            uint32_t stale = 0;
             while (a.pending) {
-                size_t total;
-                if (!receive_record(ring, total) || !accept_ahead(XdrDec(rx_buf, total).get_u32(), total)) {
+                size_t total = 0;
+                if (!receive_record(ring, total)) {
                     close_tcp(ring, true);
                     break;
+                }
+                const uint32_t rx_xid = XdrDec(rx_buf, total).get_u32();
+                if (!accept_ahead(rx_xid, total)) {
+                    ++stale_replies;
+                    if (++stale >= 64u) {
+                        close_tcp(ring, true);
+                        break;
+                    }
                 }
             }
             if (!a.fid) break;
@@ -1648,6 +1675,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (queued) {
             // Write gathering has already taken the next message off the queue.
             usr::ring_call(ring, reply);
+            has_reply = false;
             msg = next;
             queued = false;
         } else {

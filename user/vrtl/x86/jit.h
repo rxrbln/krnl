@@ -326,7 +326,7 @@ public:
     uint32_t store_tag(uint32_t tag, uint64_t gpa, bool writable) const {
         if (!writable) return JitState::kNoPage;
         if (!code_page(gpa)) return tag;
-        if (gpa > 0xfffff000u || ((gpa + kPage - 1u) >> kCodeGranuleShift) >= _code_map.size()) return JitState::kNoPage;
+        if ((gpa & (kPage - 1u)) != 0 || gpa > 0xfffff000u || ((gpa + kPage - 1u) >> kCodeGranuleShift) >= _code_map.size()) return JitState::kNoPage;
         return static_cast<uint32_t>(gpa) | 1u;
     }
     bool code_page(uint64_t gpa) const {

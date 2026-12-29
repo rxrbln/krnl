@@ -36,9 +36,10 @@ bool Dos::start(Machine& machine, const char* path, int argc, char** argv) {
     // DOS 3+ List of Lists, ES:BX+4. Loaders such as Wing Commander IV
     // walk the system file table headers to check CONFIG.SYS FILES.
     // File state lives in _files. Reserve room for 32 DOS 5 entries after the country tables.
-    constexpr uint16_t kSft = 0x250, kSlots = 32;
+    constexpr uint16_t kSlots = 32;
     static_assert(kSft + 6u + kSlots * 59u <= (kFirstBlock - kDosData) * 16u);
-    _vm.put(linear(kDosData, kLists + 4u), (uint32_t{kDosData} << 16) | kSft);
+    const uint16_t sft_ptr[2] = {static_cast<uint16_t>(kSft), kDosData};
+    _vm.put(linear(kDosData, kLists + 4u), sft_ptr);
     _vm.put(linear(kDosData, kSft), uint32_t{0xFFFFFFFF});
     _vm.put(linear(kDosData, kSft + 4u), kSlots);
     // DOS drivers check both InDOS and the critical-error byte at ES:[BX-1] before reading from an IRQ.

@@ -45,10 +45,11 @@ public:
         _executed = 0;
         return e;
     }
-    bool take_read_fault(uint32_t& address) {
-        if (!_read_fault) return false;
-        address = _read_address;
-        _read_fault = false;
+    bool take_access_fault(uint32_t& address, bool& is_write) {
+        if (!_access_fault) return false;
+        address = _access_address;
+        is_write = _access_write;
+        _access_fault = false;
         return true;
     }
     bool take_fault(uint32_t& vec, uint32_t& err) {
@@ -154,8 +155,8 @@ private:
     JitShape _shape{};
     uint8_t _mode = 0, _stack = 0, _cpl = 0; // bytes of addresses in the code and stack segments, active TLB ring (0=sup, 1=user)
     bool _ok = true, _device = false, _last = false, _supervisor = false, _linux_user = false;
-    bool _read_fault = false;
-    uint32_t _read_address = 0;
+    bool _access_fault = false, _access_write = false;
+    uint32_t _access_address = 0;
     bool _pf_fault = false, _fault = false, _fault_has_err = false;
     uint32_t _pf_err = 0, _fault_vec = 0, _fault_err = 0;
     uint64_t _pf_va = 0, _dr[8]{}, _executed = 0;

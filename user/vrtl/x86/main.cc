@@ -367,6 +367,7 @@ extern "C" int main(int argc, char** argv) {
             if (!devices.add(gpu) || !devices.add(input)) return 1;
         }
         Machine machine(vm, vcon ? serial_console : console, devices.pci);
+        if (!gameport) machine.disable_gameport();
         if (gpu) gpu->connect(machine, *input);
         for (size_t i = 0; i < cdroms.size() && i < 2; ++i) {
             uint64_t bytes = 0;

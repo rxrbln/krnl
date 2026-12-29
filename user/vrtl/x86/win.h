@@ -40,7 +40,7 @@ public:
     bool linux_user() const override { return true; }
     uint8_t* user_host_base() const override { return _base; }
     uint64_t user_arena_size() const override { return _arena_size; }
-    bool user_exception(abi::x86::VmRegs&, uint32_t, uint32_t) override;
+    bool user_exception(abi::x86::VmRegs&, uint32_t, uint32_t, bool = false) override;
     bool user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool mode64) override;
     uint32_t user_run_limit_us() const override;
     bool user_timer(abi::x86::VmRegs& regs) override { return pump_mm_timers(regs); }
@@ -252,8 +252,8 @@ public:
         uint32_t bk_mode = 2u;             // OPAQUE=2, TRANSPARENT=1
         uint32_t font_h = 0u;              // selected HFONT for kDc
         uint32_t text_align = 0;
-        uint32_t brush_h = 0;
-        uint32_t pen_h = 0u;               // selected HPEN for kDc
+        uint32_t brush_h = 0x80000000u;    // WHITE_BRUSH (Win32 default)
+        uint32_t pen_h = 0x80000007u;      // BLACK_PEN (Win32 default)
         int32_t  cur_x = 0, cur_y = 0;     // current pen position for kDc
         uint32_t map_mode = 1u;            // MM_TEXT = 1 for kDc
         uint32_t key_sequence = 0;
@@ -1377,6 +1377,7 @@ private:
     uint32_t set_render_state(uint32_t state, uint32_t val);
     uint32_t set_texture(uint32_t stage, uint32_t th);
     uint32_t _legacy_desc = 0;
+    uint32_t ensure_legacy_desc();
     uint32_t _vt_d3d7 = 0, _vt_d3ddev7 = 0, _vt_d3dvb7 = 0;
     uint32_t _vt_dsound = 0, _vt_dsbuffer = 0, _vt_listener = 0, _vt_source = 0;
     uint32_t _vt_dinput = 0, _vt_didevice = 0;

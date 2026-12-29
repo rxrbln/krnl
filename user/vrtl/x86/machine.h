@@ -52,7 +52,7 @@ public:
     virtual bool linux_user() const { return false; }
     virtual uint8_t* user_host_base() const { return nullptr; }
     virtual uint64_t user_arena_size() const { return 0; }
-    virtual bool user_exception(abi::x86::VmRegs&, uint32_t, uint32_t) { return false; }
+    virtual bool user_exception(abi::x86::VmRegs&, uint32_t, uint32_t, bool = false) { return false; }
     virtual bool user_syscall(Machine& /*machine*/, abi::x86::VmRegs& /*regs*/, bool /*mode64*/) { return false; }
     // Optional fast path for kVmExitVmmcall that avoids get_regs()/set_regs() kernel round-trips.
     // Returns 1 if handled (run.rax / run.flags updated), 0 to fall back to full get_regs/user_syscall/set_regs, -1 to stop.

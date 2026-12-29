@@ -464,6 +464,8 @@ uint32_t Win::mm_wave_open(Machine&, abi::x86::VmRegs& r) {
 uint32_t Win::mm_wave_prepare(Machine&, abi::x86::VmRegs& r) {
     const uint32_t h = arg(r, 1);
     if (!h || !gptr(h, 32)) return 11;
+    Guard guard(_dsound_mutex);
+    if (arg(r, 0) != 1u || !_wave_rate) return 5;
     wr32(h + 16, rd32(h + 16) | 2);
     return 0;
 }
@@ -472,6 +474,7 @@ uint32_t Win::mm_wave_unprepare(Machine&, abi::x86::VmRegs& r) {
     const uint32_t h = arg(r, 1);
     if (!h || !gptr(h, 32)) return 11;
     Guard guard(_dsound_mutex);
+    if (arg(r, 0) != 1u || !_wave_rate) return 5;
     if (rd32(h + 16) & 16) return 33;
     wr32(h + 16, rd32(h + 16) & ~2u);
     return 0;
@@ -482,7 +485,7 @@ uint32_t Win::mm_wave_write(Machine&, abi::x86::VmRegs& r) {
     if (!h || !gptr(h, 32)) return 11;
     {
         Guard guard(_dsound_mutex);
-        if (!_wave_rate) return 5;
+        if (arg(r, 0) != 1u || !_wave_rate) return 5;
         const uint32_t flags = rd32(h + 16);
         if (!(flags & 2)) return 34;
         if (flags & 16) return 33;
@@ -502,31 +505,38 @@ void Win::wave_done() {
     wr32(h + 16, (rd32(h + 16) & ~16u) | 1);
 }
 
-uint32_t Win::mm_wave_reset(Machine&, abi::x86::VmRegs&) {
+uint32_t Win::mm_wave_reset(Machine&, abi::x86::VmRegs& r) {
     Guard guard(_dsound_mutex);
+    if (arg(r, 0) != 1u || !_wave_rate) return 5;
     while (!_wave_queue.empty()) wave_done();
     _wave_pos = 0;
     _wave_paused = false;
     return 0;
 }
 
-uint32_t Win::mm_wave_close(Machine&, abi::x86::VmRegs&) {
+uint32_t Win::mm_wave_close(Machine&, abi::x86::VmRegs& r) {
     Guard guard(_dsound_mutex);
+    if (arg(r, 0) != 1u || !_wave_rate) return 5;
     if (!_wave_queue.empty()) return 33;
     _wave_rate = _wave_pos = 0;
     _wave_paused = false;
     return 0;
 }
 
-uint32_t Win::mm_wave_pause(Machine&, abi::x86::VmRegs&) {
+uint32_t Win::mm_wave_pause(Machine&, abi::x86::VmRegs& r) {
     Guard guard(_dsound_mutex);
+    if (arg(r, 0) != 1u || !_wave_rate) return 5;
     _wave_paused = true;
     return 0;
 }
 
-uint32_t Win::mm_wave_restart(Machine&, abi::x86::VmRegs&) {
-    Guard guard(_dsound_mutex);
-    _wave_paused = false;
+uint32_t Win::mm_wave_restart(Machine&, abi::x86::VmRegs& r) {
+    {
+        Guard guard(_dsound_mutex);
+        if (arg(r, 0) != 1u || !_wave_rate) return 5;
+        _wave_paused = false;
+    }
+    mix_dsound_audio();
     _dsound_wake.signal();
     return 0;
 }
@@ -535,7 +545,7 @@ void Win::mix_wave(int32_t* dst, uint32_t frames) {
     if (_wave_paused) return;
     for (uint32_t i = 0; i < frames && !_wave_queue.empty(); ++i) {
         const auto& w = _wave_queue.front();
-        const uint32_t addr = w.addr + (_wave_pos / 44100) * _wave_channels * _wave_bytes;
+        const uint32_t addr = w.addr + static_cast<uint32_t>(_wave_pos / 44100) * _wave_channels * _wave_bytes;
         auto sample = [&](uint32_t a) -> int32_t {
             return _wave_bytes == 1 ? (static_cast<int32_t>(rd8(a)) - 128) * 256 : static_cast<int16_t>(rd16(a));
         };
@@ -549,6 +559,7 @@ void Win::mix_wave(int32_t* dst, uint32_t frames) {
             wave_done();
         }
     }
+    if (_wave_queue.empty()) _wave_pos = 0;
 }
 
 void Win::advance_dsound_locked(uint64_t now, int16_t* out_pcm, uint32_t& out_frames, bool& need_start) {
@@ -1308,6 +1319,8 @@ uint32_t Win::dx_dd_query_interface(Machine&, abi::x86::VmRegs& regs) {
             out_com = o->dsb->spatial_va;
             supported = true;
         }
+        break;
+    case HandleKind::kD3DLegacy:
         break;
     default:
         supported = false;
@@ -3020,7 +3033,8 @@ uint32_t Win::dx_read_device_data(Machine& m, abi::x86::VmRegs& regs) {
     const uint32_t stride = arg(regs, 1), dst = arg(regs, 2), pinout = arg(regs, 3);
     if (!pinout || !gptr(pinout, 4) || (stride != 16 && stride != 20)) return kDdErrInvalid;
     uint32_t first = device->key_sequence;
-    if (_key_sequence - first > kInputQueue) first = _key_sequence - kInputQueue;
+    const bool overflow = (_key_sequence - first > kInputQueue);
+    if (overflow) first = _key_sequence - kInputQueue;
     uint32_t n = _key_sequence - first;
     if (n > rd32(pinout)) n = rd32(pinout);
     if (dst && !gptr(dst, n * stride)) return kDdErrInvalid;
@@ -3030,12 +3044,12 @@ uint32_t Win::dx_read_device_data(Machine& m, abi::x86::VmRegs& regs) {
         wr32(p, rec.offset);
         wr32(p + 4, rec.value);
         wr32(p + 8, rec.time);
-        wr32(p + 12, first + i);
+        wr32(p + 12, first + i + 1u);
         if (stride == 20) wr32(p + 16, 0);
     }
     if (!(arg(regs, 4) & 1u /* DIGDD_PEEK */)) device->key_sequence = first + n;
     wr32(pinout, n);
-    return kDdOk;
+    return overflow ? 1u /* DI_BUFFEROVERFLOW */ : kDdOk;
 }
 
 uint32_t Win::dx_did_get_info(Machine&, abi::x86::VmRegs& regs) {

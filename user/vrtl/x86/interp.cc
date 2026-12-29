@@ -295,7 +295,7 @@ bool Interpreter::call_gate(uint16_t sel, uint64_t gate, uint32_t next) {
         uint32_t args[31];
         const uint32_t count = (gate >> 32) & 31u;
         for (uint32_t i = 0; i < count; ++i) {
-            args[i] = load(linear(kSs, (old_sp & low(old_stack)) + 4u * i, 4, false), 4);
+            args[i] = load(linear(kSs, (old_sp + 4u * i) & low(old_stack), 4, false), 4);
             if (!_ok) return false;
         }
         _g.ss = stack;
@@ -317,6 +317,7 @@ bool Interpreter::call_gate(uint16_t sel, uint64_t gate, uint32_t next) {
     }
     _g.cs = cs;
     _g.cs.selector = target | cpl;
+    _g.cs.attrib = static_cast<uint16_t>((cs.attrib & ~0x60u) | (cpl << 5));
     _g.rip = offset;
     _mode = cs.attrib & kSegDefault32 ? 4 : 2;
     update_cpl();
@@ -339,7 +340,7 @@ bool Interpreter::check_far_target(uint16_t to_cs, uint64_t to_ip, bool is_ret, 
     if (!read_desc(to_cs, cs_desc, false, &not_present, &raw)) {
         if (!not_present) return raise_fault(kVecGp, true, err);
     }
-    if (gate && guest_tables() && !(_g.efer & kEferLma) && (cs_desc.attrib & 0x1fu) == 0x0cu) {
+    if (gate && guest_tables() && !(_g.efer & kEferLma) && !(_g.rflags & kEflagsVm) && (cs_desc.attrib & 0x1fu) == 0x0cu) {
         *gate = raw;
         return true;
     }
@@ -2593,6 +2594,8 @@ void Interpreter::set_shape() {
             _state.vga_direct = _machine.vga().direct();
             shape.direct |= 4u;
         }
+    } else if ((_g.cr0 & kCr0Pg) && _mode == 4 && _machine.vm().ram_size() > 0) {
+        (void)_jit.code_map(_machine.vm().ram_size());
     }
     if (_machine.vm().software() && !(_g.cr0 & kCr0Ts)) shape.direct |= 8u;
     _state.dispatch = _jit.dispatch_table();
@@ -2651,7 +2654,7 @@ bool Interpreter::run_region(Region& r, uint32_t& instructions) {
 }
 
 bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) {
-    _read_fault = false;
+    _access_fault = false;
     if (preloaded) _g = *preloaded;
     else if (!_cpu.get_regs(_g)) return false;
     if (masked && (_g.rflags & kEflagsIf)) return false;

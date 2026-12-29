@@ -31,7 +31,7 @@ bool Vm::create_software(uint64_t bytes, bool user) {
     _ram_base = 0;
     return _ram != nullptr;
 }
-void Vm::hide(uint64_t gpa) {
+void Vm::hide(uint64_t gpa, uint64_t) {
     for (uint32_t i = 0; i < _shown_count; ++i) {
         if (_shown[i].gpa == gpa) {
             for (uint32_t j = i + 1u; j < _shown_count; ++j) _shown[j - 1u] = _shown[j];
@@ -47,7 +47,7 @@ bool Vm::create_memory(uint64_t bytes, Memory& m) {
     m = {static_cast<uint8_t*>(calloc(1, bytes)), bytes, 1};
     return m.host;
 }
-bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset) {
+bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset, bool) {
     if (!m.host || bytes == 0 || bytes > m.bytes || offset > m.bytes - bytes) return false;
     hide(gpa);
     if (_shown_count >= kMaxShown) return false;
@@ -98,6 +98,8 @@ int32_t Vm::call(abi::IoRing&, abi::VmOp op, void* arg, uint64_t, uint64_t, uint
     op == abi::kVmGetRegs ? memcpy(arg, &g_regs, sizeof(g_regs)) : memcpy(&g_regs, arg, sizeof(g_regs));
     return 0;
 }
+int32_t Vm::run_with_regs(abi::IoRing&, uint32_t, const abi::x86::VmRegs&, abi::x86::VmRun&) { return -1; }
+bool Vm::msi(uint64_t, uint32_t) { return false; }
 bool Vm::add_vcpu() { return false; }
 void Vm::kick(uint32_t) {}
 

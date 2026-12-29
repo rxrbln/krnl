@@ -156,12 +156,15 @@ const Interpreter::Page* Interpreter::page(uint64_t va, bool write, bool exec) {
         if (p.host) {
             if (!use64) {
                 const uint32_t tag = static_cast<uint32_t>(va);
+                const uint32_t want_store = _jit.store_tag(tag, p.gpa, p.write);
                 JitState::Line& l = _state.tlb[ring][idx];
-                if (write ? l.store != tag : l.load != tag) {
-                    if (l.load == JitState::kNoPage) _state.note_dirty(ring, idx);
-                    if (!p.global) _state.note_non_global(ring, idx);
+                if (write ? l.store != want_store : l.load != tag) {
+                    if (l.load == JitState::kNoPage) {
+                        _state.note_dirty(ring, idx);
+                        if (!p.global) _state.note_non_global(ring, idx);
+                    }
                     l.load = tag;
-                    l.store = _jit.store_tag(tag, p.gpa, p.write);
+                    l.store = want_store;
                     l.host = reinterpret_cast<uintptr_t>(p.host) - tag;
                 }
             } else if constexpr (sizeof(uintptr_t) == 8) {
@@ -263,8 +266,9 @@ uint64_t Interpreter::load(uint64_t va, uint32_t bytes) {
     if (_linux_user) {
         const uint8_t* const p = user_ptr(va, bytes);
         if (!p) {
-            _read_fault = true;
-            _read_address = static_cast<uint32_t>(va);
+            _access_fault = true;
+            _access_write = false;
+            _access_address = static_cast<uint32_t>(va);
             _ok = false;
             return 0;
         }
@@ -326,6 +330,9 @@ void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
     if (_linux_user) {
         uint8_t* const p = user_ptr(va, bytes);
         if (!p) {
+            _access_fault = true;
+            _access_write = true;
+            _access_address = static_cast<uint32_t>(va);
             _ok = false;
             return;
         }

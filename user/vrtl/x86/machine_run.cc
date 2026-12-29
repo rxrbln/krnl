@@ -118,7 +118,7 @@ void Machine::run_alone() {
                 return stop(Stop::kError);
             }
             r.flags = 0, r.event = 0;
-            if (r.exit.reason == abi::kVmExitIntr && r.limit_us) {
+            if (!stopped() && r.exit.reason == abi::kVmExitIntr && r.limit_us) {
                 abi::x86::VmRegs regs{};
                 if (!cpu.get_regs(regs) || (_firmware->user_timer(regs) && !cpu.set_regs(regs))) {
                     cpu.flush_regs();

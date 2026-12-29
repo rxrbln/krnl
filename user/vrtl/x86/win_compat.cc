@@ -4,6 +4,7 @@
 
 #include "win.h"
 
+#include "libc/errno.h"
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
@@ -1661,27 +1662,43 @@ static uint8_t palette_index(const uint32_t* pal, uint32_t color) {
 
 uint32_t Win::gdi_shape(abi::x86::VmRegs& r, bool ellipse) {
     auto* dc = get_handle(arg(r, 0), HandleKind::kDc);
-    auto* bmp = dc ? get_handle(dc->aux1, HandleKind::kBitmap) : nullptr;
-    if (!bmp || !bmp->dib || bmp->dib->bpp != 8) return 0;
+    if (!dc) return 0;
+    auto* bmp = get_handle(dc->aux1, HandleKind::kBitmap);
+    if (!bmp || !bmp->dib || bmp->dib->bpp != 8) return 1;
     auto& d = *bmp->dib;
-    auto* p = gptr(d.bits_va, d.pitch * d.height);
+    const uint64_t dsz = static_cast<uint64_t>(d.pitch) * d.height;
+    if (!d.width || !d.height || d.pitch < d.width || dsz > _arena_size || dsz > 0xFFFFF000ull) return 0;
+    auto* p = gptr(d.bits_va, static_cast<uint32_t>(dsz));
     if (!p) return 0;
-    const int x0 = arg(r, 1), y0 = arg(r, 2), x1 = arg(r, 3), y1 = arg(r, 4);
-    const int64_t w = int64_t(x1)-x0, h = int64_t(y1)-y0;
-    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return 0;
+    const int x0 = static_cast<int>(arg(r, 1)), y0 = static_cast<int>(arg(r, 2));
+    const int x1 = static_cast<int>(arg(r, 3)), y1 = static_cast<int>(arg(r, 4));
+    const int64_t w = int64_t(x1) - x0, h = int64_t(y1) - y0;
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return 1;
     auto* br = get_handle(dc->brush_h, HandleKind::kBrush);
     auto* pen = get_handle(dc->pen_h, HandleKind::kPen);
-    const auto fill = palette_index(d.palette, br ? br->aux0 : dc->brush_h == 0x80000004 ? 0 : 0xffffff);
-    const auto line = palette_index(d.palette, pen ? pen->aux0 : dc->pen_h == 0x80000006 ? 0xffffff : 0);
+    const bool null_pen = (dc->pen_h == 0x80000008u) || (pen && pen->aux1 == 5u /* PS_NULL */);
+    const bool null_brush = (dc->brush_h == 0x80000005u);
+    const auto fill = palette_index(d.palette, br ? br->aux0 : dc->brush_h == 0x80000004u ? 0u : 0xffffffu);
+    const auto line = palette_index(d.palette, pen ? pen->aux0 : dc->pen_h == 0x80000006u ? 0xffffffu : 0u);
+    const int64_t rhs = w * w * h * h;
+    auto in_ellipse = [&](int64_t px, int64_t py) -> bool {
+        if (px < x0 || px >= x1 || py < y0 || py >= y1) return false;
+        const int64_t dx = (2 * px + 1 - int64_t(x0) - int64_t(x1)) * h;
+        const int64_t dy = (2 * py + 1 - int64_t(y0) - int64_t(y1)) * w;
+        return dx * dx + dy * dy <= rhs;
+    };
     for (int y = y0 < 0 ? 0 : y0; y < y1 && y < int(d.height); ++y) {
-        auto* row = p + (d.top_down ? y : d.height - 1 - y) * d.pitch;
+        auto* row = p + static_cast<size_t>(d.top_down ? y : d.height - 1 - y) * d.pitch;
         for (int x = x0 < 0 ? 0 : x0; x < x1 && x < int(d.width); ++x) {
+            bool on_border = false;
             if (ellipse) {
-                const int64_t dx = (2*x+1-x0-x1)*h, dy = (2*y+1-y0-y1)*w;
-                if (dx*dx+dy*dy > w*w*h*h) continue;
+                if (!in_ellipse(x, y)) continue;
+                on_border = !in_ellipse(x - 1, y) || !in_ellipse(x + 1, y) || !in_ellipse(x, y - 1) || !in_ellipse(x, y + 1);
+            } else {
+                on_border = (x == x0 || x == x1 - 1 || y == y0 || y == y1 - 1);
             }
-            if (dc->pen_h != 0x80000008 && (x == x0 || x == x1-1 || y == y0 || y == y1-1)) row[x] = line;
-            else if (dc->brush_h != 0x80000005) row[x] = fill;
+            if (!null_pen && on_border) row[x] = line;
+            else if (!null_brush) row[x] = fill;
         }
     }
     return 1;
@@ -1813,7 +1830,7 @@ uint32_t Win::mm_open_source(Machine& m, abi::x86::VmRegs& regs) {
     HandleObj o;
     o.kind = HandleKind::kMmio;
     // Read-only files use the same bounded RIFF reader as caller-owned buffers.
-    if (!filename || (flags & 3u) || (info && rd32(info + 8))) return 0;
+    if (!filename || (flags & (3u | 0x100u | 0x200u | 0x1000u)) || (info && rd32(info + 8))) return 0;
     const int fd = win_open(read_cstr(filename), O_RDONLY, 0, false);
     if (fd < 0) return 0;
     struct stat st{};
@@ -1826,7 +1843,11 @@ uint32_t Win::mm_open_source(Machine& m, abi::x86::VmRegs& regs) {
     uint32_t done = 0;
     while (va && done < size) {
         const ssize_t n = ::read(fd, gptr(va + done, size - done), size - done);
-        if (n <= 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
         done += static_cast<uint32_t>(n);
     }
     ::close(fd);
@@ -3177,7 +3198,8 @@ uint32_t Win::u32_set_window_pos(Machine&, abi::x86::VmRegs& regs) {
     if (flags & 0x0040u /* SWP_SHOWWINDOW */) h->wnd->visible = true;
     if (flags & 0x0080u /* SWP_HIDEWINDOW */) h->wnd->visible = false;
     if (!(flags & 1u) && h->wnd->wndproc && h->wnd->wndproc != _def_wndproc_va) {
-        const uint32_t args[] = {arg(regs, 0), 5u, 0u, static_cast<uint32_t>(h->wnd->w) | (static_cast<uint32_t>(h->wnd->h) << 16)};
+        const uint32_t lp = (static_cast<uint32_t>(h->wnd->w) & 0xFFFFu) | ((static_cast<uint32_t>(h->wnd->h) & 0xFFFFu) << 16);
+        const uint32_t args[] = {arg(regs, 0), 5u, 0u, lp};
         regs.rax = 1;
         invoke_callback(regs, h->wnd->wndproc, args, 4, true);
     }

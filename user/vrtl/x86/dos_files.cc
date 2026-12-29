@@ -994,6 +994,7 @@ uint16_t Dos::open_file(const std::string& name, uint8_t mode, int flags, uint16
 void Dos::extended_open() {
     const uint16_t action = static_cast<uint16_t>(_g->rdx);
     const std::string name = text(linear(_g->ds.selector, _g->rsi));
+    if (name.empty()) return fail(kNoFile);
     bool exists = false;
     if (device(name, _ems.installed()) != kNoDevice) {
         exists = true;
