@@ -193,6 +193,12 @@ private:
     StreamInfo stream_;
 };
 
+} // namespace media
+
+#include "media/video_h264.h"
+
+namespace media {
+
 // Optional external / hardware decoder factory hook (e.g. krnl DRM H.264/HEVC/AV1).
 using VideoDecoderFactory = std::unique_ptr<VideoDecoder>(*)(const StreamInfo&);
 
@@ -209,6 +215,9 @@ inline std::unique_ptr<VideoDecoder> create_video_decoder(const StreamInfo& stre
         break;
     case CodecId::Vp8:
         dec = std::make_unique<Vp8KeyframeVideoDecoder>();
+        break;
+    case CodecId::H264:
+        dec = std::make_unique<H264VideoDecoder>();
         break;
     case CodecId::RawRgba8:
     case CodecId::RawBgra8:

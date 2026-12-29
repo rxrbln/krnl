@@ -590,6 +590,117 @@ void test_aac_and_opus_decoders() {
     CHECK(odec->decode(spk, saf) && saf.valid() && saf.frames == 960 && saf.sample_rate == 48000);
 }
 
+void test_h264_video_decoder() {
+    // Assemble a spec-conformant Annex-B H.264 Baseline stream:
+    //   SPS (16x16), PPS (CAVLC, init_qp=26), IDR I-frame (I_PCM red frame Y=76,U=85,V=255),
+    //   and a P-frame with P_Skip referencing the IDR frame!
+    struct EgW {
+        std::vector<uint8_t> out;
+        uint8_t cur = 0; int n = 0;
+        void put(uint32_t v, int bits) {
+            for (int i = bits - 1; i >= 0; --i) {
+                cur = static_cast<uint8_t>((cur << 1) | ((v >> i) & 1u));
+                if (++n == 8) { out.push_back(cur); cur = 0; n = 0; }
+            }
+        }
+        void ue(uint32_t v) {
+            uint32_t x = v + 1u;
+            int bits = 0;
+            for (uint32_t t = x; t > 1; t >>= 1) ++bits;
+            put(0, bits);
+            put(x, bits + 1);
+        }
+        void se(int32_t v) { ue(v <= 0 ? static_cast<uint32_t>(-2 * v) : static_cast<uint32_t>(2 * v - 1)); }
+        void align() { if (n) { out.push_back(static_cast<uint8_t>(cur << (8 - n))); cur = 0; n = 0; } }
+        std::vector<uint8_t> rbsp_stop() { put(1, 1); align(); return out; }
+    };
+
+    auto annexb_nal = [](uint8_t hdr, const std::vector<uint8_t>& rbsp) {
+        std::vector<uint8_t> v = {0, 0, 0, 1, hdr};
+        int zeros = 0;
+        for (uint8_t b : rbsp) {
+            if (zeros == 2 && b <= 3) { v.push_back(3); zeros = 0; }
+            v.push_back(b);
+            zeros = (b == 0) ? (zeros + 1) : 0;
+        }
+        return v;
+    };
+
+    // SPS: Baseline profile_idc=66, level=30, 1x1 macroblock (16x16), frame_mbs_only=1
+    EgW sps;
+    sps.put(66, 8); sps.put(0xC0, 8); sps.put(30, 8);
+    sps.ue(0); // sps_id
+    sps.ue(0); // log2_max_frame_num_minus4
+    sps.ue(0); // poc_type=0
+    sps.ue(0); // log2_max_poc_lsb_minus4
+    sps.ue(1); // max_num_ref_frames
+    sps.put(0, 1); // gaps
+    sps.ue(0); // mb_w - 1 = 0 -> 16px
+    sps.ue(0); // mb_h - 1 = 0 -> 16px
+    sps.put(1, 1); // frame_mbs_only
+    sps.put(1, 1); // direct_8x8
+    sps.put(0, 1); // no crop
+    sps.put(0, 1); // no VUI
+    auto sps_nal = annexb_nal(0x67, sps.rbsp_stop());
+
+    // PPS: CAVLC, init_qp=26
+    EgW pps;
+    pps.ue(0); pps.ue(0); pps.put(0, 1); pps.put(0, 1);
+    pps.ue(0); pps.ue(0); pps.ue(0); pps.put(0, 1); pps.put(0, 2);
+    pps.se(0); pps.se(0); pps.se(0); pps.put(0, 1); pps.put(0, 1); pps.put(0, 1);
+    auto pps_nal = annexb_nal(0x68, pps.rbsp_stop());
+
+    // IDR I-slice with I_PCM macroblock (Y=81, U=90, V=240 -> vivid red!)
+    EgW idr;
+    idr.ue(0); // first_mb
+    idr.ue(2); // I-slice
+    idr.ue(0); // pps_id
+    idr.put(0, 4); // frame_num
+    idr.ue(0); // idr_pic_id
+    idr.put(0, 4); // poc_lsb
+    idr.put(0, 1); idr.put(0, 1); // dec_ref_pic_marking
+    idr.se(0); // slice_qp_delta
+    idr.ue(25); // I_PCM!
+    idr.align();
+    for (int i = 0; i < 256; ++i) idr.put(81, 8);
+    for (int i = 0; i < 64; ++i)  idr.put(90, 8);
+    for (int i = 0; i < 64; ++i)  idr.put(240, 8);
+    auto idr_nal = annexb_nal(0x65, idr.rbsp_stop());
+
+    // P-slice with P_Skip=1 (copies reference IDR frame via MC!)
+    EgW psl;
+    psl.ue(0); // first_mb
+    psl.ue(0); // P-slice
+    psl.ue(0); // pps_id
+    psl.put(1, 4); // frame_num
+    psl.put(2, 4); // poc_lsb
+    psl.put(0, 1); // num_ref_idx_override=0
+    psl.put(0, 1); // ref_pic_list_mod=0
+    psl.put(0, 1); // dec_ref_pic_marking=0
+    psl.se(0); // slice_qp_delta
+    psl.ue(1); // mb_skip_run = 1!
+    auto p_nal = annexb_nal(0x41, psl.rbsp_stop());
+
+    media::StreamInfo vst;
+    vst.type = media::MediaType::Video;
+    vst.codec = media::CodecId::H264;
+    auto dec = media::create_video_decoder(vst);
+    CHECK(dec != nullptr);
+
+    media::Packet pk1;
+    pk1.data.insert(pk1.data.end(), sps_nal.begin(), sps_nal.end());
+    pk1.data.insert(pk1.data.end(), pps_nal.begin(), pps_nal.end());
+    pk1.data.insert(pk1.data.end(), idr_nal.begin(), idr_nal.end());
+    media::VideoFrame f1;
+    CHECK(dec->decode(pk1, f1) && f1.valid() && f1.width == 16 && f1.height == 16);
+    CHECK(f1.rgba[0] >= 220 && f1.rgba[1] <= 30 && f1.rgba[2] <= 30 && f1.rgba[3] == 255); // Vivid red!
+
+    media::Packet pk2; pk2.data = p_nal; pk2.pts_us = 33333;
+    media::VideoFrame f2;
+    CHECK(dec->decode(pk2, f2) && f2.valid() && f2.width == 16 && f2.height == 16);
+    CHECK(f2.rgba == f1.rgba); // P-frame MC matches reference frame!
+}
+
 } // namespace
 
 int main() {
@@ -599,6 +710,7 @@ int main() {
     test_mp4_webm_ogg_ivf_annexb_demuxers();
     test_postproc_filters();
     test_aac_and_opus_decoders();
+    test_h264_video_decoder();
     std::printf("krnl/lib/media tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
