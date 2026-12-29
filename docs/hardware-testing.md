@@ -5,6 +5,8 @@ Copyright (C) 2026 René Rebe <rene@exactco.de>
 How to build krnl, run it in QEMU, and put a build on the lab test machine with its serial
 console and remote reset.
 
+For S3 tests, start with [Bringing up a device after suspend to RAM](suspend-resume.md).
+
 ## 1. Building
 
 - **Toolchain:** `clang++`, `clang` (assembler) and `ld.lld` for every target; the `rivr`

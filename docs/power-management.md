@@ -362,6 +362,9 @@ latency or identify which device prevented a transition.
 
 ## Checking drivers after S3
 
+For a timed test, failure symptoms and the driver source map, see
+[Bringing up a device after suspend to RAM](suspend-resume.md).
+
 Read `/dev/power` after a suspend-to-RAM cycle. The `last_pm` counts
 describe hook completion. Each `resume_check` line describes a hook from
 the suspended set, even if the service later disappears.
