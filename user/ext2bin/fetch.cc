@@ -142,11 +142,12 @@ extern "C" int main(int argc, char** argv) {
         return 7; // like curl: no connection, so a caller can tell it from other failures
     }
 
-    char req[1024]{};
-    const int rn = snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n", path, host);
-    if (rn <= 0 || static_cast<size_t>(rn) >= sizeof(req)) {
+    const size_t room = strlen(path) + strlen(host) + 64;
+    char* const req = static_cast<char*>(malloc(room));
+    const int rn = req ? snprintf(req, room, "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n", path, host) : 0;
+    if (rn <= 0) {
         close(s);
-        fprintf(stderr, "fetch: request too long\n");
+        fprintf(stderr, "fetch: out of memory\n");
         return 1;
     }
     for (size_t sent = 0; sent < static_cast<size_t>(rn);) {
@@ -157,6 +158,7 @@ extern "C" int main(int argc, char** argv) {
         }
         sent += static_cast<size_t>(w);
     }
+    free(req);
 
     // The header ends at the first empty line, the body behind it goes out as it arrives
     constexpr size_t kMaxHdrBytes = 65536u;
