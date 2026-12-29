@@ -312,6 +312,8 @@ bool Vm::create(uint64_t bytes, bool user, uint64_t base) {
     _ram = shm > 0 ? reinterpret_cast<uint8_t*>(usr::shm_map(_ring, static_cast<uint32_t>(shm), static_cast<size_t>(bytes))) : nullptr;
     _shm = static_cast<uint32_t>(shm);
     _ram_base = base;
+    // map() validates the initial mapping against the guest RAM bounds.
+    _ram_size = bytes;
     bool mapped = _ram != nullptr;
     if (mapped && split) {
         abi::VmMapReq low_req{.gpa = 0, .size = kPciHole, .shm_id = _shm, .flags = abi::kVmMapWritable, .offset = 0};
@@ -322,10 +324,10 @@ bool Vm::create(uint64_t bytes, bool user, uint64_t base) {
         mapped = map(base, bytes, true);
     }
     if (!mapped) {
+        _ram_size = 0;
         fprintf(stderr, "vrtl: no memory for a guest of %llu KiB\n", static_cast<unsigned long long>(bytes >> 10));
         return false;
     }
-    _ram_size = bytes;
     return true;
 }
 
