@@ -426,7 +426,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             }
                         }
                         if (copied < msg.len) dst[msg.shm_offset + copied] = '\0';
-                        reply_status = static_cast<int32_t>(copied);
+                        reply_status = copied || !to_read ? static_cast<int32_t>(copied) : static_cast<int32_t>(abi::kErrIo);
                     }
                 }
             }

@@ -978,7 +978,7 @@ struct UdfFs {
                             const uint8_t* bp = (ext_part < num_part_maps)
                                               ? read_block(ext_part, ext_lbn + blk_idx)
                                               : read_phys_block(fallback_phys_idx, ext_lbn + blk_idx);
-                            if (!bp) return copied;
+                            if (!bp) return copied + done;
                             __builtin_memcpy(dst + copied + done, bp + blk_off, step);
                             done += step;
                         }
@@ -1241,7 +1241,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             e, msg.file_offset,
                             reinterpret_cast<uint8_t*>(dst + msg.shm_offset), msg.len);
                         if (got < msg.len) dst[msg.shm_offset + got] = '\0';
-                        reply_status = static_cast<int32_t>(got);
+                        reply_status = got || !msg.len || msg.file_offset >= e.info_len ? static_cast<int32_t>(got)
+                                                                                        : static_cast<int32_t>(abi::kErrIo);
                     }
                 }
             }
