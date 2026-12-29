@@ -1089,7 +1089,7 @@ void pci_side_spans(const PciDevice& d, kern::Vec<PciDevice::IoSpan>& out) {
         // The PM registers stay with the kernel (kDevMapSmbusPm)
         if (!g_hal->io_read8 || !g_hal->io_write8) return;
         add(sb800_smbus_base(p, false), 0x20u);
-        if (p.ati) add(sb800_smbus_base(p, true), 0x20u);
+        if (p.ati || hw::fch::amd_aux(p, d.vendor)) add(sb800_smbus_base(p, true), 0x20u);
         // KERNCZ with an active IMC: its mailbox, to keep the IMC off the bus during block transfers
         if (hw::fch::imc_active(p, d.device, g_hal->pci_read32(d.bus, 0x14u, 3u, 0x40u))) add(hw::fch::kImcIndex, 2u);
         return;
@@ -1120,9 +1120,13 @@ void pci_io_bars(PciDevice& d, uint32_t pid, bool allow) {
         return;
     }
     const auto open = [&](uint32_t port, uint32_t len) {
-        if (!allow) return g_hal->aspace_io_revoke(t->aspace, port, len);
-        if (!g_hal->aspace_io_allow(t->aspace, port, len))
-            kwrite("[kern] pci %02x:%02x.%u: no ports 0x%x+%u for #%u\n", d.bus, d.slot, d.func, port, len, pid);
+        if (!allow) {
+            g_hal->aspace_io_revoke(t->aspace, port, len);
+            return true;
+        }
+        if (g_hal->aspace_io_allow(t->aspace, port, len)) return true;
+        kwrite("[kern] pci %02x:%02x.%u: no ports 0x%x+%u for #%u\n", d.bus, d.slot, d.func, port, len, pid);
+        return false;
     };
     for (const kern::pci::Bar& b : d.bars)
         if (pci_io_bar_grantable(b)) open(static_cast<uint32_t>(b.addr), static_cast<uint32_t>(b.size));
@@ -1132,7 +1136,8 @@ void pci_io_bars(PciDevice& d, uint32_t pid, bool allow) {
             if (!side_span_ok(d, d.io_side[i], pid)) d.io_side.erase(i);
         if (d.io_side.empty()) d.io_side.release();
     }
-    for (const PciDevice::IoSpan& s : d.io_side) open(s.port, s.len);
+    for (size_t i = d.io_side.size(); i-- > 0;)
+        if (!open(d.io_side[i].port, d.io_side[i].len)) d.io_side.erase(i);
     if (!allow) d.io_side.release();
 }
 
@@ -1149,10 +1154,19 @@ int32_t pci_smbus_pm(const PciDevice& d, const Task& t, uint32_t reg, uint8_t va
     if (reg == abi::kSmbusPmQuery) {
         if (!smbus_class(d)) return abi::kErrInval;
         const hw::fch::SmbusPm p = hw::fch::smbus_pm(d.vendor, d.device, d.rev, 0);
-        if (!g_hal->pci_read32 || !hw::fch::imc_active(p, d.device, g_hal->pci_read32(d.bus, 0x14u, 3u, 0x40u))) return 0;
+        uint32_t flags = 0;
+        if (hw::fch::amd_aux(p, d.vendor) && g_hal->io_read8 && g_hal->io_write8) {
+            const uint16_t aux = sb800_smbus_base(p, true);
+            if (aux != 0) {
+                if (full_port_io(&t)) flags |= abi::kSmbusPmAuxGranted;
+                for (const PciDevice::IoSpan& s : d.io_side)
+                    if (s.port == aux && s.len == 0x20u) flags |= abi::kSmbusPmAuxGranted;
+            }
+        }
+        if (!g_hal->pci_read32 || !hw::fch::imc_active(p, d.device, g_hal->pci_read32(d.bus, 0x14u, 3u, 0x40u))) return static_cast<int32_t>(flags);
         bool mailbox = full_port_io(&t);
         for (const PciDevice::IoSpan& s : d.io_side) mailbox |= s.port == hw::fch::kImcIndex;
-        return static_cast<int32_t>(abi::kSmbusPmImcActive | (mailbox ? abi::kSmbusPmImcMailbox : 0u));
+        return static_cast<int32_t>(flags | abi::kSmbusPmImcActive | (mailbox ? abi::kSmbusPmImcMailbox : 0u));
     }
     if (reg > 0xffu) return abi::kErrInval;
     if (!g_hal->io_read8 || !g_hal->io_write8) return abi::kErrNotImpl;

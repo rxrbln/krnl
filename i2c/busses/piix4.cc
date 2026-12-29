@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "acpi/client/client.h"
 #include "busses/busses.h"
 #include "common/ring_client.h"
 #include "hw/amd_fch_pm.h"
@@ -244,6 +245,35 @@ size_t setup_sb800(PciFn& fn, Vec<SmbusHost*>& out) {
     return added;
 }
 
+// Linux excludes the auxiliary controller when \\_SB.ASFC owns it. Check
+// the namespace (including disabled objects) without executing AML.
+bool amd_aux_available(abi::IoRing& ring) {
+    bool present = false;
+    acpi::Client(ring).each("SMB0001", [&](const char*) { present = true; });
+    if (!present) return false;
+    const int32_t fd = usr::p9_open(ring, "/dev/acpi/namespace", abi::kOpenRead);
+    if (fd < 0) return false;
+    usr::SharedPage page(ring);
+    constexpr char asf[] = "\\_SB.ASFC\t";
+    size_t at = 0, matched = 0;
+    int32_t n;
+    while ((n = page.read(fd, at)) > 0) {
+        for (int32_t i = 0; i < n; ++i) {
+            const char c = page.data()[i];
+            if (c == '\n') matched = 0;
+            else if (matched < sizeof(asf) - 1 && c == asf[matched]) {
+                if (++matched == sizeof(asf) - 1) {
+                    usr::close(ring, fd);
+                    return false;
+                }
+            } else matched = sizeof(asf);
+        }
+        at += n;
+    }
+    usr::close(ring, fd);
+    return n == 0 && at && matched == 0;
+}
+
 size_t setup_aux(PciFn& fn, Vec<SmbusHost*>& out, bool sb800) {
     const abi::PciDevInfo& p = fn.info;
     uint16_t base = 0;
@@ -256,9 +286,10 @@ size_t setup_aux(PciFn& fn, Vec<SmbusHost*>& out, bool sb800) {
         }
     } else if (p.vendor == piix4::kVendorIdAmd &&
                (p.device == piix4::kDeviceIdAmdHudson2Smbus || p.device == piix4::kDeviceIdAmdKernczSmbus)) {
-        // Linux skips the aux port when ACPI describes ASF (\_SB.ASFC); without ACPI we cannot tell.
-        Line().s("[i2c] piix4 ").bdf(p).s(": auxiliary port skipped (ASF ownership unknown)").log();
-        return 0;
+        const auto pm = hw::fch::smbus_pm(p.vendor, p.device, p.rev, 0);
+        const int32_t q = pm_update(*fn.ring, fn.bdf, abi::kSmbusPmQuery, 0, 0);
+        if (!hw::fch::amd_aux(pm, p.vendor) || q < 0 || !(q & abi::kSmbusPmAuxGranted) ||
+            !amd_aux_available(*fn.ring) || !sb800_base(fn, pm, true, &base)) return 0;
     } else {
         return 0;
     }
@@ -266,6 +297,7 @@ size_t setup_aux(PciFn& fn, Vec<SmbusHost*>& out, bool sb800) {
     SmbusHost* h = new_host(fn, base, sb800 ? " port 1" : "");
     if (!h) return 0;
     h->ad.port = 1;
+    if (p.vendor == piix4::kVendorIdAmd) h->ad.detect = false; // platform devices, no blind SPD scans
     if (!add(out, h)) return 0;
     Line().s("[i2c] ").bdf(p).s(" auxiliary ").s(h->ad.name).log();
     return 1;

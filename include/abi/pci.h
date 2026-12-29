@@ -94,11 +94,12 @@ inline constexpr uint32_t kDevMapPciDmaOn    = 17;
 inline constexpr uint32_t kDevMapPciUsbScan = 21;
 // aux[0]=bdf of an SB800/FCH SMBus host, aux[1]=PM register, aux[2]=value | mask << 8: masked write, mask 0 reads; returns
 // the previous value. Its driver may read the SMBus base and enable registers and write the port select bits.
-// aux[1]=kSmbusPmQuery, for any SMBus host: returns kSmbusPmImc* flags.
+// aux[1]=kSmbusPmQuery, for any SMBus host: returns IMC and auxiliary host access flags.
 inline constexpr uint32_t kDevMapSmbusPm = 26;
 inline constexpr uint32_t kSmbusPmQuery = 0x100;
 inline constexpr uint32_t kSmbusPmImcMailbox = 1u << 0; // the caller may use the IMC mailbox 0x3E/0x3F
 inline constexpr uint32_t kSmbusPmImcActive  = 1u << 1; // a KERNCZ IMC runs and uses the SMBus
+inline constexpr uint32_t kSmbusPmAuxGranted = 1u << 2; // new-layout AMD FCH auxiliary I/O window
 // AGP GART of the chipset, for the driver of a bound AGP display device at its AGP port (aux[0]=bdf), addr/len=AgpGart. The
 // kernel owns every table level: one caller at a time binds pages of its pinned shared memory, everything goes on unbind and
 // exit. One interface for all chipsets (docs/device-model.md); kErrNoEnt without a supported chipset, kErrNotImpl when the
