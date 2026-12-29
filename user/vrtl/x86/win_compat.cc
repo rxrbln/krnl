@@ -1308,7 +1308,72 @@ uint32_t Win::k32_compare_ft(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::k32_format_message_a(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t dst = arg(regs, 4);
     const uint32_t cap = arg(regs, 5);
-    return write_cstr(dst, cap, "Win32 error");
+    const uint32_t flags = arg(regs, 0);
+    std::string msg = "Win32 error";
+    if (flags & 0x800u /* FORMAT_MESSAGE_FROM_HMODULE */) {
+        const uint32_t id = arg(regs, 2);
+        uint32_t size = 0;
+        const uint32_t va = find_pe_resource(arg(regs, 1), 11u /* RT_MESSAGETABLE */, {}, 1u, {}, size);
+        std::string pattern;
+        if (va && size >= 4u && gptr(va, size) && rd32(va) <= (size - 4u) / 12u) {
+            for (uint32_t i = 0; i < rd32(va); ++i) {
+                const uint32_t block = va + 4u + i * 12u;
+                const uint32_t low = rd32(block);
+                if (id < low || id > rd32(block + 4u)) continue;
+                uint32_t off = rd32(block + 8u);
+                for (uint32_t n = low; off <= size - 4u; ++n) {
+                    const uint32_t len = rd16(va + off);
+                    if (len < 4u || len > size - off) break;
+                    if (n == id) {
+                        const uint32_t step = (rd16(va + off + 2u) & 1u) ? 2u : 1u;
+                        for (uint32_t j = 4; j + step <= len; j += step) {
+                            const uint32_t pos = va + off + j;
+                            const uint16_t ch = step == 2u ? rd16(pos) : *gptr(pos, 1);
+                            const char c = ch <= 255u ? static_cast<char>(ch) : '?';
+                            if (!c) break;
+                            pattern += c;
+                        }
+                        break;
+                    }
+                    off += len;
+                }
+                break;
+            }
+        }
+        if (pattern.empty()) {
+            set_last_error(317u /* ERROR_MR_MID_NOT_FOUND */);
+            return 0;
+        }
+        // On x86 the va_list points at consecutive 32-bit string arguments.
+        const uint32_t list = arg(regs, 6);
+        const uint32_t args = (flags & 0x2000u /* FORMAT_MESSAGE_ARGUMENT_ARRAY */) ? list : (list ? rd32(list) : 0u);
+        msg.clear();
+        for (size_t i = 0; i < pattern.size(); ++i) {
+            if (pattern[i] != '%' || i + 1 == pattern.size() || (flags & 0x200u)) {
+                msg += pattern[i];
+                continue;
+            }
+            const char code = pattern[++i];
+            if (code == '0') break;
+            if (code >= '1' && code <= '9') {
+                unsigned index = code - '1';
+                if (i + 1 < pattern.size() && pattern[i + 1] >= '0' && pattern[i + 1] <= '9')
+                    index = (index + 1) * 10 + (pattern[++i] - '0') - 1;
+                if (!args || !gptr(args, (index + 1) * 4u)) return 0;
+                msg += read_cstr(rd32(args + index * 4u), 65535u);
+                if (msg.size() > 65535u) return 0;
+            } else if (code == 'n') msg += "\r\n";
+            else msg += code;
+        }
+    }
+    if (flags & 0x100u /* FORMAT_MESSAGE_ALLOCATE_BUFFER */) {
+        if (!dst || !gptr(dst, 4u) || cap > _arena_size) return 0;
+        const uint32_t size = std::max(cap, static_cast<uint32_t>(msg.size() + 1u));
+        const uint32_t text = heap_alloc(size, true);
+        wr32(dst, text);
+        return text ? write_cstr(text, size, msg) : 0u;
+    }
+    return write_cstr(dst, cap, msg);
 }
 
 uint32_t Win::k32_get_profile_int_a(Machine&, abi::x86::VmRegs& regs) { return arg(regs, 2); }
