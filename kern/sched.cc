@@ -1203,6 +1203,7 @@ int32_t handle_affinity(Task* t, Task& target, const abi::Sqe& sqe, bool* should
         return static_cast<int32_t>(words * 4u);
     }
     if (&target != t && t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
+    if (buffer && sqe.len > g_boot->page_size) return abi::kErrInval; // read under the kernel lock
     const size_t n = buffer ? sqe.len / 4u : 1u;
     auto word = [&](size_t i, uint32_t& w) {
         w = sqe.op_flags;
