@@ -257,15 +257,18 @@ bool Pit::irq_due(uint64_t now) {
         c.due = kNever;
         return false;
     }
-    const uint64_t elapsed = now > c.start ? to_ticks(now - c.start) : 0u;
+    // Match the rounded-up deadlines from to_ns(). The fixed-point counter
+    // approximation can lag by several ticks and schedule the same IRQ twice.
+    const uint64_t ns = now > c.start ? now - c.start : 0;
+    const uint64_t elapsed = ns / kSecond * kPitBaseHz + ns % kSecond * kPitBaseHz / kSecond;
     const uint32_t r = c.reload;
     uint64_t periods = 0;
     if (r == 65536u) {
-        periods = (elapsed + 1u) >> 16;
+        periods = elapsed >> 16;
     } else if (__builtin_expect(elapsed < 0xFFFFFFFFull, 1)) {
-        periods = (static_cast<uint32_t>(elapsed) + 1u) / r;
+        periods = static_cast<uint32_t>(elapsed) / r;
     } else {
-        periods = (elapsed + 1u) / r;
+        periods = elapsed / r;
     }
     uint64_t next_ticks = (periods + 1u) * r;
     if (elapsed >= 0x40000000ull && periods > 0u) {
