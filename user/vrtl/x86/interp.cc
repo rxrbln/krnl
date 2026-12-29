@@ -104,7 +104,7 @@ void Interpreter::jump(uint64_t to, uint32_t bytes) {
     }
 }
 
-bool Interpreter::read_desc(uint16_t sel, abi::x86::VmSeg& out, bool system16, bool* not_present) {
+bool Interpreter::read_desc(uint16_t sel, abi::x86::VmSeg& out, bool system16, bool* not_present, uint64_t* raw) {
     if (not_present) *not_present = false;
     if ((sel & 0xFFFCu) == 0) {
         out = {sel, 0, 0, 0};
@@ -116,10 +116,6 @@ bool Interpreter::read_desc(uint16_t sel, abi::x86::VmSeg& out, bool system16, b
             return true;
         }
         return _machine.vm().decode_ldt(sel, out);
-    }
-    if ((sel & 0xFFFCu) == 0x0040u && _machine.firmware() && !_machine.firmware()->linux_user()) {
-        out = {sel, static_cast<uint16_t>(kSegData16 | 0x60u), 0xFFFFu, 0x400u}; // DPMI BIOS Data Area selector 0040h
-        return true;
     }
     const bool use_ldt = (sel & 4u) != 0;
     if (use_ldt && (!(_g.ldtr.attrib & 0x80u) || (_g.ldtr.selector & 0xFFFCu) == 0)) return false;
@@ -141,6 +137,7 @@ bool Interpreter::read_desc(uint16_t sel, abi::x86::VmSeg& out, bool system16, b
     uint32_t limit = static_cast<uint32_t>((d & 0xFFFFu) | ((d >> 32) & 0xF0000u));
     if (d & (1ull << 55)) limit = (limit << 12) | 0xFFFu;
     const uint16_t attrib = static_cast<uint16_t>((d >> 40 & 0xFFu) | (d >> 44 & 0xF00u));
+    if (raw) *raw = d;
     out = {sel, attrib, limit, base};
     if (!(d & (1ull << 47))) {
         if (not_present) *not_present = true;
@@ -243,7 +240,99 @@ bool Interpreter::load_seg(Seg seg, uint16_t sel) {
     return true;
 }
 
-bool Interpreter::check_far_target(uint16_t to_cs, uint64_t to_ip, bool is_ret, abi::x86::VmSeg& cs_desc, uint32_t& new_cpl) {
+// A DOS extender can own the descriptor tables even with BIOS firmware installed.
+bool Interpreter::guest_tables() const {
+    auto* fw = _machine.firmware();
+    return !fw || (!fw->protected_mode() && !fw->linux_user());
+}
+
+bool Interpreter::far_transfer(uint16_t sel, uint64_t ip, uint32_t bytes, uint64_t next, bool call) {
+    abi::x86::VmSeg cs{};
+    uint32_t cpl = 0;
+    uint64_t gate = 0;
+    if (!check_far_target(sel, ip, false, cs, cpl, call ? &gate : nullptr)) return false;
+    if (gate) return call_gate(sel, gate, static_cast<uint32_t>(next));
+    if (call) {
+        push(bytes, _g.cs.selector);
+        push(bytes, next & low(bytes));
+        if (!_ok) return false;
+    }
+    if (!load_seg(kCs, cs.selector)) return false;
+    _g.rip = ip;
+    return true;
+}
+
+// Legacy 386 call gate. The descriptor supplies the destination and frame width.
+bool Interpreter::call_gate(uint16_t sel, uint64_t gate, uint32_t next) {
+    const uint32_t old_cpl = (_g.cs.attrib >> 5) & 3u;
+    const uint32_t dpl = (gate >> 45) & 3u;
+    if (old_cpl > dpl || (sel & 3u) > dpl) return raise_fault(kVecGp, true, sel & 0xfffcu);
+    if (!(gate & (1ull << 47))) return raise_fault(11, true, sel & 0xfffcu);
+    const uint16_t target = (gate >> 16) & 0xfffcu;
+    const uint32_t offset = (gate & 0xffffu) | ((gate >> 32) & 0xffff0000u);
+    abi::x86::VmSeg cs{};
+    bool np = false;
+    if (!target || (!read_desc(target, cs, false, &np) && !np)) return raise_fault(kVecGp, true, target);
+    const uint32_t code_dpl = (cs.attrib >> 5) & 3u;
+    if ((cs.attrib & 0x18u) != 0x18u || code_dpl > old_cpl) return raise_fault(kVecGp, true, target);
+    if (np) return raise_fault(11, true, target);
+    if (offset > cs.limit) return raise_fault(kVecGp, true, 0);
+
+    const uint32_t cpl = cs.attrib & 4u ? old_cpl : code_dpl;
+    const auto old_ss = _g.ss;
+    const auto old_sp = _g.rsp;
+    const auto old_stack = _stack;
+    const bool prev = _supervisor;
+    if (cpl < old_cpl) {
+        // The TSS holds SS:ESP for each inner ring. Read the caller's parameters
+        // before switching stacks, with the caller's original access rights.
+        const uint32_t slot = 4u + 8u * cpl;
+        if ((_g.tr.attrib & 0x9du) != 0x89u || slot + 5u > _g.tr.limit)
+            return raise_fault(10, true, _g.tr.selector & 0xfffcu);
+        _supervisor = true;
+        const uint32_t sp = load(static_cast<uint32_t>(_g.tr.base + slot), 4);
+        const uint16_t ss = load(static_cast<uint32_t>(_g.tr.base + slot + 4), 2);
+        _supervisor = prev;
+        if (!_ok) return false;
+        const uint32_t err = ss & 0xfffcu;
+        abi::x86::VmSeg stack{};
+        if (!err || (ss & 3u) != cpl || (!read_desc(ss, stack, false, &np) && !np) ||
+            (stack.attrib & 0x1au) != 0x12u || ((stack.attrib >> 5) & 3u) != cpl)
+            return raise_fault(10, true, err);
+        if (np) return raise_fault(12, true, err);
+        uint32_t args[31];
+        const uint32_t count = (gate >> 32) & 31u;
+        for (uint32_t i = 0; i < count; ++i) {
+            args[i] = load(linear(kSs, (old_sp & low(old_stack)) + 4u * i, 4, false), 4);
+            if (!_ok) return false;
+        }
+        _g.ss = stack;
+        _stack = stack.attrib & kSegDefault32 ? 4 : 2;
+        _g.rsp = sp;
+        _supervisor = cpl < 3;
+        push(4, old_ss.selector);
+        push(4, old_sp);
+        for (uint32_t i = count; i; --i) push(4, args[i - 1]);
+    }
+    push(4, _g.cs.selector);
+    push(4, next);
+    _supervisor = prev;
+    if (!_ok) {
+        _g.ss = old_ss;
+        _g.rsp = old_sp;
+        _stack = old_stack;
+        return false;
+    }
+    _g.cs = cs;
+    _g.cs.selector = target | cpl;
+    _g.rip = offset;
+    _mode = cs.attrib & kSegDefault32 ? 4 : 2;
+    update_cpl();
+    set_shape();
+    return true;
+}
+
+bool Interpreter::check_far_target(uint16_t to_cs, uint64_t to_ip, bool is_ret, abi::x86::VmSeg& cs_desc, uint32_t& new_cpl, uint64_t* gate) {
     const uint32_t old_cpl = (_g.cr0 & kCr0Pe) ? ((_g.cs.attrib >> 5) & 3u) : 0u;
     new_cpl = old_cpl;
     if (!(_g.cr0 & kCr0Pe)) {
@@ -254,8 +343,13 @@ bool Interpreter::check_far_target(uint16_t to_cs, uint64_t to_ip, bool is_ret, 
     const uint32_t err = to_cs & 0xFFFCu;
     if (err == 0) return raise_fault(kVecGp, true, 0);
     bool not_present = false;
-    if (!read_desc(to_cs, cs_desc, false, &not_present)) {
+    uint64_t raw = 0;
+    if (!read_desc(to_cs, cs_desc, false, &not_present, &raw)) {
         if (!not_present) return raise_fault(kVecGp, true, err);
+    }
+    if (gate && guest_tables() && !(_g.efer & kEferLma) && (cs_desc.attrib & 0x1fu) == 0x0cu) {
+        *gate = raw;
+        return true;
     }
     if ((cs_desc.attrib & 0x18u) != 0x18u) return raise_fault(kVecGp, true, err);
     const bool lma = (_g.efer & kEferLma) != 0;
@@ -1982,17 +2076,7 @@ bool Interpreter::step(const Insn& in) {
         if ((_g.cr0 & kCr0Pe) && !_machine.vm().software()) return false;
         const uint64_t to_ip = static_cast<uint64_t>(in.disp) & low(n);
         const uint16_t to_cs = static_cast<uint16_t>(in.imm);
-        abi::x86::VmSeg cs_desc{};
-        uint32_t new_cpl = 0;
-        if (!check_far_target(to_cs, to_ip, false, cs_desc, new_cpl)) return false;
-        if (op == 0x9A) {
-            push(n, _g.cs.selector);
-            push(n, next & low(n));
-            if (!_ok) return false;
-        }
-        if (!load_seg(kCs, cs_desc.selector)) return false;
-        _g.rip = to_ip;
-        return true;
+        return far_transfer(to_cs, to_ip, n, next, op == 0x9A);
     }
     case 0x9E: {
         constexpr uint64_t kSahf = kEflagsSf | kEflagsZf | kEflagsAf | kEflagsPf | kEflagsCf;
@@ -2093,7 +2177,7 @@ bool Interpreter::step(const Insn& in) {
         if (!check_far_target(to_cs, to_ip, true, cs_desc, new_cpl)) return false;
         const uint64_t imm_add = op == 0xCA ? (static_cast<uint64_t>(in.imm) & 0xFFFFu) : 0u;
         if (imm_add) set_reg(kSp, _stack, true, _g.rsp + imm_add);
-        if ((_g.cr0 & kCr0Pe) && !_machine.firmware() && new_cpl > old_cpl) {
+        if ((_g.cr0 & kCr0Pe) && guest_tables() && new_cpl > old_cpl) {
             const uint64_t new_sp = pop(n);
             const uint16_t new_ss = static_cast<uint16_t>(pop(n));
             if (!_ok) return false;
@@ -2167,7 +2251,7 @@ bool Interpreter::step(const Insn& in) {
         uint64_t new_sp = 0;
         uint16_t new_ss = 0;
         const bool lm = (_g.efer & kEferLma) && _mode == 8;
-        const bool outer = lm || ((_g.cr0 & kCr0Pe) && !_machine.firmware() && new_cpl > old_cpl);
+        const bool outer = lm || ((_g.cr0 & kCr0Pe) && guest_tables() && new_cpl > old_cpl);
         abi::x86::VmSeg ss_desc{};
         if (outer) {
             new_sp = pop(n);
@@ -2289,17 +2373,7 @@ bool Interpreter::step(const Insn& in) {
             const uint64_t to_ip = load(va, n) & low(n);
             const uint16_t to_cs = static_cast<uint16_t>(load(va + n, 2));
             if (!_ok) return false;
-            abi::x86::VmSeg cs_desc{};
-            uint32_t new_cpl = 0;
-            if (!check_far_target(to_cs, to_ip, false, cs_desc, new_cpl)) return false;
-            if (which == 3) {
-                push(n, _g.cs.selector);
-                push(n, next & low(n));
-                if (!_ok) return false;
-            }
-            if (!load_seg(kCs, cs_desc.selector)) return false;
-            _g.rip = to_ip;
-            return true;
+            return far_transfer(to_cs, to_ip, n, next, which == 3);
         }
         const Operand o = operand(in, n, which < 2);
         const uint64_t v = get(o, n, in.rex);

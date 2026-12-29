@@ -128,9 +128,12 @@ private:
     void push(uint32_t bytes, uint64_t v);
     uint64_t pop(uint32_t bytes);
     void jump(uint64_t to, uint32_t bytes);
-    bool read_desc(uint16_t sel, abi::x86::VmSeg& out, bool system16 = false, bool* not_present = nullptr);
+    bool read_desc(uint16_t sel, abi::x86::VmSeg& out, bool system16 = false, bool* not_present = nullptr, uint64_t* raw = nullptr);
     bool load_seg(Seg seg, uint16_t sel);
-    bool check_far_target(uint16_t to_cs, uint64_t to_ip, bool is_ret, abi::x86::VmSeg& cs_desc, uint32_t& new_cpl);
+    bool check_far_target(uint16_t to_cs, uint64_t to_ip, bool is_ret, abi::x86::VmSeg& cs_desc, uint32_t& new_cpl, uint64_t* gate = nullptr);
+    bool guest_tables() const;
+    bool far_transfer(uint16_t sel, uint64_t ip, uint32_t bytes, uint64_t next, bool call);
+    bool call_gate(uint16_t sel, uint64_t gate, uint32_t next);
     void clear_priv_data_segs(uint32_t new_cpl);
     bool deliver_pm(uint32_t vec, bool has_err, uint32_t err, uint64_t ret_ip, bool soft_int = false);
     bool raise_fault(uint32_t vec, bool has_err = false, uint32_t err = 0);
