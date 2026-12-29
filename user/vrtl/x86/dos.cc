@@ -30,6 +30,14 @@ bool Dos::start(Machine& machine, const char* path, int argc, char** argv) {
     _vm.put(linear(kFirstBlock, 0), Mcb{'M', kSystem, static_cast<uint16_t>(kProgramArea - kFirstBlock - 1u), {}, {}});
     _vm.put(linear(kProgramArea, 0), Mcb{'Z', 0, static_cast<uint16_t>(kMemoryTop - kProgramArea - 1u), {}, {}});
     _vm.put(linear(kDosData, kLists - 2u), kFirstBlock);
+    // DOS 3+ List of Lists, ES:BX+4. Loaders such as Wing Commander IV
+    // walk the system file table headers to check CONFIG.SYS FILES.
+    // File state lives in _files. Reserve room for 32 DOS 5 entries after the country tables.
+    constexpr uint16_t kSft = 0x250, kSlots = 32;
+    static_assert(kSft + 6u + kSlots * 59u <= (kFirstBlock - kDosData) * 16u);
+    _vm.put(linear(kDosData, kLists + 4u), (uint32_t{kDosData} << 16) | kSft);
+    _vm.put(linear(kDosData, kSft), uint32_t{0xFFFFFFFF});
+    _vm.put(linear(kDosData, kSft + 4u), kSlots);
     // DOS drivers check both InDOS and the critical-error byte at ES:[BX-1] before reading from an IRQ.
     _vm.put(linear(kDosData, kCritErr), static_cast<uint16_t>(0));
     // In-guest INT 21h fast path for empty-buffer AH=0Bh and AH=06h/DL=FFh polls (0 VM exits).
