@@ -299,8 +299,10 @@ int32_t smbus_xfer(Adapter& ad, uint16_t addr, uint16_t flags, bool read, uint8_
     if (ad.ops->smbus_xfer && (ad.hw_func & need) && (!pec || (ad.hw_func & abi::kI2cFuncSmbusPec))) {
         return native_retry(ad, addr, flags, read, cmd, op, data);
     }
-    if (ad.ops->master_xfer) return smbus_emulated(ad, addr, flags, read, cmd, op, data);
-    return abi::kErrNotImpl;
+    // The length comes from the slave: only for controllers that know kI2cMsgRecvLen
+    const bool counted = (op == SmbusOp::kBlockData && read) || op == SmbusOp::kBlockProcCall;
+    if (!ad.ops->master_xfer || (counted && !(ad.hw_func & abi::kI2cFuncReadBlockData))) return abi::kErrNotImpl;
+    return smbus_emulated(ad, addr, flags, read, cmd, op, data);
 }
 
 int32_t smbus_quick(Adapter& ad, uint16_t addr, bool read) {

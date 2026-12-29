@@ -195,7 +195,7 @@ void bit_init(BitBang& bb, const BitBangOps* ops, void* ctx, const char* name) {
     bb.ctx = ctx;
     bb.ad.ops = &kBitOps;
     bb.ad.priv = &bb;
-    bb.ad.hw_func = abi::kI2cFunc10BitAddr | abi::kI2cFuncNoStart;
+    bb.ad.hw_func = abi::kI2cFunc10BitAddr | abi::kI2cFuncNoStart | abi::kI2cFuncReadBlockData;
     bb.ad.driver = "algo-bit";
     set_name(bb.ad, name);
 }

@@ -400,7 +400,7 @@ size_t probe_dw_i2c(abi::IoRing& /*ring*/, const abi::PlatformDevInfo& dev, Vec<
     Adapter& ad = dw->host.ad;
     ad.ops = &kDwI2cOps;
     ad.priv = dw;
-    ad.hw_func = abi::kI2cFuncI2c | (abi::kI2cFuncSmbusEmul & ~abi::kI2cFuncQuick);
+    ad.hw_func = abi::kI2cFuncI2c | (abi::kI2cFuncSmbusEmul & ~abi::kI2cFuncQuick) | abi::kI2cFuncReadBlockData;
     ad.no_zero_len = true;
     ad.timeout_us = 100'000u;
     ad.retries = 2;
@@ -487,7 +487,7 @@ size_t probe_dw_i2c_pci(PciFn& fn, Vec<SmbusHost*>& out) {
     ad.ops = &kDwI2cOps;
     ad.priv = dw;
     ad.pci_bdf = fn.bdf;
-    ad.hw_func = abi::kI2cFuncI2c | (abi::kI2cFuncSmbusEmul & ~abi::kI2cFuncQuick);
+    ad.hw_func = abi::kI2cFuncI2c | (abi::kI2cFuncSmbusEmul & ~abi::kI2cFuncQuick) | abi::kI2cFuncReadBlockData;
     ad.no_zero_len = true;
     ad.timeout_us = 100'000u;
     ad.retries = 2;

@@ -226,7 +226,7 @@ size_t probe_sunxi_twi(abi::IoRing& ring, const abi::PlatformDevInfo& dev, Vec<S
     Adapter& ad = twi->host.ad;
     ad.ops = &kSunxiTwiOps;
     ad.priv = twi;
-    ad.hw_func = abi::kI2cFuncI2c | abi::kI2cFuncSmbusEmul;
+    ad.hw_func = abi::kI2cFuncI2c | abi::kI2cFuncSmbusEmul | abi::kI2cFuncReadBlockData;
     ad.timeout_us = 100000;
     ad.retries = 2;
     ad.driver = "sunxi-twi";
