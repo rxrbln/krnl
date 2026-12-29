@@ -521,6 +521,29 @@ constexpr hal::RegDesc kRegs[] = {
     {"a0",  offsetof(TrapFrame64, r[16]), 8, hal::RegRole::kGp},
     {"a1",  offsetof(TrapFrame64, r[17]), 8, hal::RegRole::kGp},
     {"a2",  offsetof(TrapFrame64, r[18]), 8, hal::RegRole::kGp},
+    {"t0",  offsetof(TrapFrame64, r[1]),  8, hal::RegRole::kGp},
+    {"t1",  offsetof(TrapFrame64, r[2]),  8, hal::RegRole::kGp},
+    {"t2",  offsetof(TrapFrame64, r[3]),  8, hal::RegRole::kGp},
+    {"t3",  offsetof(TrapFrame64, r[4]),  8, hal::RegRole::kGp},
+    {"t4",  offsetof(TrapFrame64, r[5]),  8, hal::RegRole::kGp},
+    {"t5",  offsetof(TrapFrame64, r[6]),  8, hal::RegRole::kGp},
+    {"t6",  offsetof(TrapFrame64, r[7]),  8, hal::RegRole::kGp},
+    {"t7",  offsetof(TrapFrame64, r[8]),  8, hal::RegRole::kGp},
+    {"s0",  offsetof(TrapFrame64, r[9]),  8, hal::RegRole::kGp},
+    {"s1",  offsetof(TrapFrame64, r[10]), 8, hal::RegRole::kGp},
+    {"s2",  offsetof(TrapFrame64, r[11]), 8, hal::RegRole::kGp},
+    {"s3",  offsetof(TrapFrame64, r[12]), 8, hal::RegRole::kGp},
+    {"s4",  offsetof(TrapFrame64, r[13]), 8, hal::RegRole::kGp},
+    {"s5",  offsetof(TrapFrame64, r[14]), 8, hal::RegRole::kGp},
+    {"fp",  offsetof(TrapFrame64, r[15]), 8, hal::RegRole::kGp},
+    {"a3",  offsetof(TrapFrame64, r[19]), 8, hal::RegRole::kGp},
+    {"a4",  offsetof(TrapFrame64, r[20]), 8, hal::RegRole::kGp},
+    {"a5",  offsetof(TrapFrame64, r[21]), 8, hal::RegRole::kGp},
+    {"t8",  offsetof(TrapFrame64, r[22]), 8, hal::RegRole::kGp},
+    {"t9",  offsetof(TrapFrame64, r[23]), 8, hal::RegRole::kGp},
+    {"t10", offsetof(TrapFrame64, r[24]), 8, hal::RegRole::kGp},
+    {"t11", offsetof(TrapFrame64, r[25]), 8, hal::RegRole::kGp},
+    {"at",  offsetof(TrapFrame64, r[28]), 8, hal::RegRole::kGp},
     {"ps",  offsetof(TrapFrame64, ps),    8, hal::RegRole::kStatus, 0ULL},
 };
 
@@ -701,16 +724,18 @@ void handle_trap(TrapFrame64* frame) {
         halt();
     }
 
-    // 3 = entIF, arg0 == 0 -> bpt (call_pal 0x80)
-    if (frame->trap_kind == 3ULL && frame->arg0 == 0ULL && caller && g_callbacks &&
-        g_callbacks->on_debug_trap(hal::DebugTrap::kBreakpoint)) {
-        *frame = *g_current_task;
-        return;
+    // 3 = entIF, arg0 == 0 -> bpt (call_pal 0x80); the PC is behind it
+    if (frame->trap_kind == 3ULL && frame->arg0 == 0ULL && caller && g_callbacks) {
+        frame->pc = caller->pc -= 4u;
+        if (g_callbacks->on_debug_trap(hal::DebugTrap::kBreakpoint)) {
+            *frame = *g_current_task;
+            return;
+        }
     }
 
     if (g_callbacks && g_callbacks->on_user_fault) {
         const uint64_t fault_va = (frame->trap_kind == 2ULL || frame->trap_kind == 4ULL)
-                                      ? (frame->arg0 & ~(kPageSize - 1u))
+                                      ? frame->arg0
                                       : 0ULL;
         const uint64_t cause = (frame->trap_kind << 8) | (frame->arg1 & 0xFFu);
         g_callbacks->on_user_fault(cause, frame->pc, fault_va);

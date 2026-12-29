@@ -48,7 +48,7 @@ inline constexpr uint32_t kInsnAlign = 4;
 #endif
 
 // Without a trap flag in the CPU, stepping needs breakpoints at all places the instruction can lead to.
-#if defined(__riscv) || defined(__mips__) || defined(__sparc__) || defined(__arm__) || defined(__i860__)
+#if defined(__riscv) || defined(__mips__) || defined(__sparc__) || defined(__arm__) || defined(__i860__) || defined(__alpha__)
 inline constexpr bool kStepsInHardware = false;
 #else
 inline constexpr bool kStepsInHardware = true;
@@ -154,6 +154,24 @@ inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t* regs) {
         f.next = pc + 8u, f.target = pc + 4u + static_cast<uint64_t>(sign_extend(w & 0xFFFFu, 16)) * 4u;
     }
     f.locks = op == 48 || op == 52, f.stores = op == 56 || op == 60; // ll, lld, sc, scd
+    return f;
+}
+
+#elif defined(__alpha__)
+
+// regs: $0..$31
+inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t* regs) {
+    uint32_t w = 0;
+    __builtin_memcpy(&w, code, sizeof(w));
+    Flow f{pc + 4u};
+    const uint32_t op = w >> 26;
+    if (op == 0x1Au) { // jmp, jsr, ret
+        f.next = 0, f.target = regs[w >> 16 & 31u] & ~uint64_t{3};
+    } else if (op >= 0x30u) { // branches; br and bsr always
+        f.target = pc + 4u + static_cast<uint64_t>(sign_extend(w & 0x1FFFFFu, 21)) * 4u;
+        if (op == 0x30u || op == 0x34u) f.next = 0;
+    }
+    f.locks = (op & ~1u) == 0x2Au, f.stores = (op & ~1u) == 0x2Eu; // ldl_l, ldq_l, stl_c, stq_c
     return f;
 }
 

@@ -57,10 +57,15 @@ int32_t Process::set_pc(uint32_t tid, uint64_t value) {
 }
 
 int32_t Process::enter(uint32_t tid, uint64_t function) {
-#if defined(__powerpc64__)
-    usr::Vec<abi::DebugReg> r; // r12: a function finds its TOC with it
+#if defined(__powerpc64__) || defined(__alpha__)
+#if defined(__alpha__)
+    constexpr const char* kEntry = "pv"; // a function finds its GP with it
+#else
+    constexpr const char* kEntry = "r12"; // a function finds its TOC with it
+#endif
+    usr::Vec<abi::DebugReg> r;
     if (const int32_t rc = regs(tid, r); rc < 0) return rc;
-    if (const int32_t rc = set_reg(tid, static_cast<uint32_t>(find_reg(r, "r12")), function); rc < 0) return rc;
+    if (const int32_t rc = set_reg(tid, static_cast<uint32_t>(find_reg(r, kEntry)), function); rc < 0) return rc;
 #endif
     return set_pc(tid, function);
 }
@@ -217,7 +222,7 @@ bool Session::program_break(uint64_t pc) {
 // its store-conditional would cancel the reservation again and again, so these count as one.
 bool Session::plan(uint32_t tid, uint64_t pc, usr::Vec<uint64_t>& stops) {
     uint64_t numbers[32]{};
-#if defined(__riscv) || defined(__mips__) || defined(__sparc__) || defined(__arm__) || defined(__i860__)
+#if defined(__riscv) || defined(__mips__) || defined(__sparc__) || defined(__arm__) || defined(__i860__) || defined(__alpha__)
     usr::Vec<abi::DebugReg> r;
     if (regs(tid, r) < 0) return false;
 #if defined(__riscv)
@@ -229,6 +234,9 @@ bool Session::plan(uint32_t tid, uint64_t pc, usr::Vec<uint64_t>& stops) {
 #elif defined(__mips__)
     static constexpr const char* kNames[] = {"", "at", "v0", "v1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "t0", "t1", "t2", "t3",
                                              "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "s8", "ra"};
+#elif defined(__alpha__)
+    static constexpr const char* kNames[] = {"v0", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "s0", "s1", "s2", "s3", "s4", "s5", "fp",
+                                             "a0", "a1", "a2", "a3", "a4", "a5", "t8", "t9", "t10", "t11", "ra", "pv", "at", "gp", "sp"};
 #elif defined(__i860__)
     static constexpr const char* kNames[] = {"", "r1", "sp", "fp", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
                                              "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24", "r25", "r26", "r27", "r28", "r29", "r30", "r31"};
