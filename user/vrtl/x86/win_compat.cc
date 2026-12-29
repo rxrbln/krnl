@@ -1462,21 +1462,29 @@ uint32_t Win::k32_exit_thread(Machine& machine, abi::x86::VmRegs& regs) {
     return 0u;
 }
 
-uint32_t Win::k32_resume_thread(Machine&, abi::x86::VmRegs& regs) {
+uint32_t Win::k32_resume_thread(Machine& machine, abi::x86::VmRegs& regs) {
     HandleObj* h = get_handle(arg(regs, 0), HandleKind::kThread);
     if (!h || h->aux0 >= _threads.size()) return 0xFFFFFFFFu;
     GuestThread& gt = _threads[h->aux0];
     const uint32_t prev = gt.suspend_count;
     if (gt.suspend_count > 0u) --gt.suspend_count;
+    if (prev == 1u) {
+        regs.rax = prev;
+        (void)yield_thread(machine, regs, false, h->aux0);
+    }
     return prev;
 }
 
-uint32_t Win::k32_suspend_thread(Machine&, abi::x86::VmRegs& regs) {
+uint32_t Win::k32_suspend_thread(Machine& machine, abi::x86::VmRegs& regs) {
     HandleObj* h = get_handle(arg(regs, 0), HandleKind::kThread);
     if (!h || h->aux0 >= _threads.size()) return 0xFFFFFFFFu;
     GuestThread& gt = _threads[h->aux0];
     const uint32_t prev = gt.suspend_count;
     ++gt.suspend_count;
+    if (h->aux0 == _cur_thread) {
+        regs.rax = prev;
+        (void)yield_thread(machine, regs, true);
+    }
     return prev;
 }
 
@@ -4503,6 +4511,21 @@ uint32_t Win::k32_release_semaphore(Machine&, abi::x86::VmRegs& regs) {
     }
     if (prev_va && gptr(prev_va, 4u)) wr32(prev_va, prev);
     o->aux0 = static_cast<uint32_t>(next);
+    // Satisfy existing single-object waits before another caller can take
+    // the same permit, even if the waiter has not been scheduled yet.
+    const uint32_t handle = arg(regs, 0);
+    while (o->aux0) {
+        GuestThread* oldest = nullptr;
+        for (auto& t : _threads) {
+            if (!t.alive || t.exited || t.wait_handle != handle) continue;
+            if (!oldest || t.semaphore_order < oldest->semaphore_order) oldest = &t;
+        }
+        if (!oldest) break;
+        --o->aux0;
+        oldest->wait_handle = 0;
+        oldest->wait_deadline_ns = 0;
+        oldest->regs.rax = 0;
+    }
     set_last_error(0u);
     return 1u;
 }

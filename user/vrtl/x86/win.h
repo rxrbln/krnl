@@ -317,7 +317,7 @@ public:
     struct D3dState;
 
     // Cooperative guest multithreading & modal dialog loop helpers
-    bool yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force = false);
+    bool yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force = false, size_t preferred = static_cast<size_t>(-1));
     void exit_current_thread(Machine& machine, abi::x86::VmRegs& regs, uint32_t code);
     void handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs);
     void render_active_dialog();
@@ -432,6 +432,7 @@ private:
         bool exited = false;
         uint32_t exit_code = 0u;
         uint32_t wait_handle = 0u;
+        uint64_t semaphore_order = 0;
         std::vector<uint32_t> wait_handles;
         bool wait_all = false;
         uint32_t wait_cs = 0u;
@@ -1404,6 +1405,7 @@ private:
     std::vector<CallbackFrame> _cb_frames;
     std::vector<GuestThread> _threads;
     size_t _cur_thread = 0;
+    uint64_t _semaphore_order = 0;
     uint32_t _next_tid = 1002u;
     uint32_t _api_slice_ticks = 0;
     std::vector<DialogState> _dlg_stack;

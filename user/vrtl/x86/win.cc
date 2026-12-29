@@ -759,7 +759,7 @@ Win::ThunkMode Win::classify_thunk_mode(ApiFn fn) {
         fn == &Win::legacy_enum || fn == &Win::d3d_dev_enum_tex_formats) {
         return Win::ThunkMode::kFull;
     }
-    if (fn == &Win::k32_sleep || fn == &Win::k32_enter_cs || fn == &Win::k32_wait_single ||
+    if (fn == &Win::k32_resume_thread || fn == &Win::k32_suspend_thread || fn == &Win::k32_sleep || fn == &Win::k32_enter_cs || fn == &Win::k32_wait_single ||
         fn == &Win::k32_wait_multiple || fn == &Win::u32_peek_message_a) {
         return Win::ThunkMode::kFullIfMt;
     }
@@ -1405,7 +1405,7 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
     return machine.cpu(0).set_regs(r);
 }
 
-bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force) {
+bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force, size_t preferred) {
     if (_threads.size() <= 1u) return false;
     auto is_runnable = [&](GuestThread& t, uint64_t now, bool is_cur) -> bool {
         if (!t.alive || t.exited || t.suspend_count > 0u) return false;
@@ -1492,6 +1492,7 @@ bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force) {
 
     const size_t n = _threads.size();
     auto pick_next = [&](uint64_t now) -> size_t {
+        if (preferred < n && preferred != _cur_thread && is_runnable(_threads[preferred], now, false)) return preferred;
         for (size_t step = 1; step <= n; ++step) {
             const size_t cand = (_cur_thread + step) % n;
             if (cand == _cur_thread && !force) break;
@@ -1555,6 +1556,7 @@ bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force) {
 
     // Switch to next thread
     _cur_thread = next;
+    _api_slice_ticks = 0;
     GuestThread& nxt = _threads[_cur_thread];
     regs = nxt.regs;
     if (_hw_vmx_svm) {
