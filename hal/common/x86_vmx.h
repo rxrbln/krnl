@@ -116,6 +116,7 @@ struct IntelVmx : Vmcs {
         bool         entry_int_dirty = true;    // VMCS_ENTRY_INT_INFO bit 31 may still be set
         bool         flush_vpid = false;        // deferred VPID flush on the CPU actually entering the guest
         bool         flush_vpid_global = false; // flush global entries too (paging mode / shadow flush)
+        bool         cr2_dirty = false;         // host modified vcpu.cr2 and must reload hardware CR2 before VM-entry
         uint64_t     guest_msrs[kSwitchedCount]{};
         uint64_t     tsc_offset = 0;
         uint64_t     tsc_aux = 0;          // guest IA32_TSC_AUX when RDTSCP is passed through
@@ -136,6 +137,7 @@ struct IntelVmx : Vmcs {
     bool     ept_available = false;
     bool     unrestricted_guest = false;
     bool     large_pages = false;
+    bool     large_1g = false;
     bool     nx_huge_pages = false;
     bool     vpid_available = false;
     bool     wbinvd_exit = false;
@@ -317,8 +319,10 @@ struct IntelVmx : Vmcs {
             constexpr uint32_t kApicvBits = kProc2VirtApicAccess | kProc2ApicRegVirt | kProc2VirtIntrDeliv;
             apicv_available = ept_available && (proc_ctls_hi & kProcTprShadow) != 0u && (allowed1 & kApicvBits) == kApicvBits;
             const bool has_2m = ept_available && (ept_vpid_cap & (1ULL << 16)) != 0ULL;
+            const bool has_1g = ept_available && (ept_vpid_cap & (1ULL << 17)) != 0ULL;
             large_pages = has_2m;
             nx_huge_pages = has_2m && !safe_large_pages();
+            large_1g = has_1g && !nx_huge_pages;
         }
         if (!ept_available && kHost64) return; // the shadow tables reach 4 GiB of host memory
 
@@ -461,20 +465,21 @@ struct IntelVmx : Vmcs {
     };
     Mapping ept_translate(const Vm& vm, uint64_t gpa) const {
         if (gpa >> 48 != 0) return {};
-        lock_ept(vm);
+        if constexpr (sizeof(uintptr_t) != 8) lock_ept(vm);
         Mapping out{};
         uint64_t tbl = vm.ept_root_pa;
         for (int level = 3;; --level) {
             const uint64_t* slot = &at<const uint64_t>(tbl)[gpa >> (12 + level * 9) & 511u];
             const uint64_t entry = sizeof(uintptr_t) == 8 ? __atomic_load_n(slot, __ATOMIC_ACQUIRE) : *slot;
             if ((entry & kEptR) == 0) break;
-            if (level == 0 || (entry & kEptLarge && level == 1)) {
-                out = {(entry & kEptAddrMask) | (gpa & ((4096ULL << level * 9) - 1u)), (entry & kEptW) != 0};
+            if (level == 0 || ((entry & kEptLarge) && (level == 1 || level == 2))) {
+                const uint64_t mask = (4096ULL << level * 9) - 1u;
+                out = {(entry & kEptAddrMask & ~mask) | (gpa & mask), (entry & kEptW) != 0};
                 break;
             }
             tbl = entry & kEptAddrMask;
         }
-        unlock_ept(vm);
+        if constexpr (sizeof(uintptr_t) != 8) unlock_ept(vm);
         return out;
     }
 
@@ -638,7 +643,9 @@ struct IntelVmx : Vmcs {
             vcpu.cr0_shadow = cr0;
         }
         vmwrite(kVmcsGuestCr0, ((cr0 & ~(kCr0Cd | kCr0Nw)) | force1) & cr0_fixed1);
-        const uint64_t osxsave_mask = host_xsave_mask ? 0ULL : hw::kCr4Osxsave;
+        // Intercept CR4.OSXSAVE 0->1 transitions when XSAVE is supported so run_current()
+        // switches hardware XCR0 to guest_xcr0 before guest XGETBV/XSETBV/AVX executes.
+        const uint64_t osxsave_mask = (!host_xsave_mask || (cr4 & hw::kCr4Osxsave) == 0ULL) ? hw::kCr4Osxsave : 0ULL;
         const uint64_t c4_mask = vcpu.unpaged ? ~0ULL : shadowed ? f4 | kPagingCr4 | osxsave_mask : f4 | osxsave_mask;
         const uint64_t c4_shadow = cr4 & ~osxsave_mask;
         if (c4_mask != vcpu.cr4_mask) {
@@ -923,7 +930,8 @@ struct IntelVmx : Vmcs {
         lock_ept(vm);
         const bool ok = map_nested(*this, vm.ept_root_pa,
                                    {.table = kEptR | kEptW | kEptX, .leaf = leaf, .large = large_pages ? kEptLarge : 0,
-                                    .address = kEptAddrMask, .large_leaf = large_pages ? large_leaf : 0},
+                                    .address = kEptAddrMask, .large_leaf = large_pages ? large_leaf : 0,
+                                    .large_1g = large_1g},
                                    gpa, hpa, pages, stale, zap_on_oom);
         unlock_ept(vm);
         if (stale) __atomic_fetch_add(&vm.map_changes, 1u, __ATOMIC_SEQ_CST);
@@ -966,8 +974,9 @@ struct IntelVmx : Vmcs {
         }
         const uint64_t new_cr0 = in.cr0 & ~(kCr0Cd | kCr0Nw);
         const uint64_t new_cr4 = host_xsave_mask ? in.cr4 : (in.cr4 & ~hw::kCr4Osxsave);
+        const uint64_t allowed_cr4 = cr4_fixed1 & ~(hw::kCr4Vmxe | (host_xsave_mask ? 0ULL : hw::kCr4Osxsave));
         constexpr uint64_t kAllowedEfer = hw::kEferSce | hw::kEferLme | hw::kEferLma | hw::kEferNxe;
-        if ((new_cr0 >> 32) != 0 || (new_cr4 >> 32) != 0 || (new_cr4 & hw::kCr4Vmxe) != 0 || (in.efer & ~kAllowedEfer) != 0) return false;
+        if ((new_cr0 >> 32) != 0 || (new_cr4 & ~allowed_cr4) != 0 || (in.efer & ~kAllowedEfer) != 0) return false;
         if ((new_cr0 & hw::kCr0Pg) && !(new_cr0 & hw::kCr0Pe)) return false;
         const bool paged = (new_cr0 & hw::kCr0Pg) != 0;
         const uint64_t eff_efer = kHost64 ? in.efer : (in.efer & ~hw::kEferLme);
@@ -978,7 +987,7 @@ struct IntelVmx : Vmcs {
         const uint64_t new_efer = paged && (eff_efer & hw::kEferLme) ? (eff_efer | hw::kEferLma) : (eff_efer & ~hw::kEferLma);
         if ((new_cr4 & hw::kCr4Pcide) && !(new_efer & hw::kEferLma)) return false;
         if constexpr (kHost64) {
-            if ((new_efer & hw::kEferLma) && !is_canonical(in.rip)) return false;
+            if ((new_efer & hw::kEferLma) && (!is_canonical(in.rip) || (in.cr3 >> 52) != 0)) return false;
         }
 
         if (!load_vmcs(vcpu, cpu, cpu_loaded_pa)) return false;
@@ -1422,7 +1431,12 @@ private:
                      bool restore_tr, bool host_kgs_known, uint64_t host_kgs_val, uint64_t* hw_xcr0, bool has_fsgsbase) {
         vcpu.mmio_cached_len = 0;
         io->exit_flags = 0;
+        vcpu.lapic.tsc_offset = vcpu.tsc_offset;
         const bool irqchip = vcpu.vm->irqchip.enabled;
+        if (io->flags & abi::kVmRunGprs) {
+            vcpu.regs.rax = word(io->rax); vcpu.regs.rbx = word(io->rbx); vcpu.regs.rcx = word(io->rcx); vcpu.regs.rdx = word(io->rdx);
+            vmwrite(kVmcsGuestRip, io->rip);
+        }
         if (io->flags & abi::kVmRunMmioComplete) {
             if (vcpu.pending_mmio.valid && vmread(kVmcsGuestRip) == vcpu.pending_mmio.rip) {
                 const PendingMmio pm = vcpu.pending_mmio;
@@ -1441,10 +1455,6 @@ private:
             vcpu.pending_mmio.valid = false;
         } else {
             vcpu.pending_mmio.valid = false;
-        }
-        if (io->flags & abi::kVmRunGprs) {
-            vcpu.regs.rax = word(io->rax); vcpu.regs.rbx = word(io->rbx); vcpu.regs.rcx = word(io->rcx); vcpu.regs.rdx = word(io->rdx);
-            vmwrite(kVmcsGuestRip, io->rip);
         }
         if (irqchip) {
             __atomic_store_n(&vcpu.lapic.waiting, 0u, __ATOMIC_RELAXED);
@@ -1612,10 +1622,11 @@ private:
                 const uint32_t want_vtpr = irqchip ? (vcpu.lapic.tpr & 0xF0u) : static_cast<uint32_t>((vcpu.cr8 & 0xFu) << 4);
                 if (*vtpr_ptr != want_vtpr) *vtpr_ptr = want_vtpr;
             }
-            if (const uintptr_t want_cr2 = word(vcpu.cr2); !cr2_loaded || want_cr2 != loaded_cr2) {
-                asm volatile("mov %0, %%cr2" : : "r"(want_cr2));
-                loaded_cr2 = want_cr2;
+            if (!cr2_loaded || vcpu.cr2_dirty) {
+                loaded_cr2 = word(vcpu.cr2);
+                asm volatile("mov %0, %%cr2" : : "r"(loaded_cr2));
                 cr2_loaded = true;
+                vcpu.cr2_dirty = false;
             }
             if (vcpu.uses_dr && !dr_loaded) {
                 if (!entered) host_dr7 = read_dr7();
@@ -1629,8 +1640,6 @@ private:
             }
             const bool ok = hal_vmx_vmenter(&vcpu.regs, vcpu.launched ? 1u : 0u, &vcpu.host_rsp);
             entered |= ok;
-            loaded_cr2 = read_cr2();
-            vcpu.cr2 = loaded_cr2;
             if (!ok) {
                 io->exit = abi::VmExit{};
                 io->exit.reason = abi::kVmExitVendor;
@@ -1671,6 +1680,7 @@ private:
                 break;
             }
         }
+        if (entered && !vcpu.cr2_dirty) vcpu.cr2 = read_cr2();
         if (irqchip) __atomic_store_n(&vcpu.lapic.in_guest, 0u, __ATOMIC_SEQ_CST);
         if (dr_loaded) {
             save_dr(vcpu.dr, vcpu.dr6);
@@ -1714,6 +1724,7 @@ private:
         if (during == (kFault | hw::kVecDf)) return false;
         const bool twice = during == (kFault | hw::kVecPf);
         vcpu.cr2 = va;
+        vcpu.cr2_dirty = true;
         vcpu.pending = abi::kVmEventFault | abi::kVmEventError | (twice ? hw::kVecDf : hw::kVecPf) | static_cast<uint64_t>(twice ? 0u : error) << 32;
         return true;
     }
@@ -1725,7 +1736,8 @@ private:
         const size_t avail = fetch_guest_insn(vcpu, buf, mode64, def32);
         DecodedMmioInsn insn{};
         if (!decode_mmio_insn(buf, avail, mode64, def32, insn) ||
-            insn.has_lock || insn.has_seg_override || insn.kind == DecodedMmioInsn::Kind::kXchg) return;
+            insn.has_lock || insn.has_seg_override || insn.kind == DecodedMmioInsn::Kind::kXchg ||
+            (out->mmio_gpa & 0xFFFu) + insn.size > 4096u) return;
         const uint64_t rip = vmread(kVmcsGuestRip);
         ec.rip = rip;
         ec.have_rip = true;
@@ -1917,20 +1929,25 @@ private:
             out->insn_len = finish_insn(ec);
             return false;
         case kExitVmcall:
-            if (vcpu.vm->irqchip.enabled) {
+            if (vcpu.vm->irqchip.enabled &&
+                (vcpu.regs.rax == VirtIrqChip::kKvmHcKickCpu || vcpu.regs.rax == VirtIrqChip::kKvmHcSendIpi)) {
+                const uint32_t cpl = static_cast<uint32_t>((vmread(kVmcsGuestSsAr) >> 5) & 3u);
+                if (cpl != 0u) {
+                    vcpu.regs.rax = static_cast<uint64_t>(-1000LL); // KVM_EPERM
+                    (void)finish_insn(ec);
+                    return true;
+                }
                 if (vcpu.regs.rax == VirtIrqChip::kKvmHcKickCpu) {
                     vcpu.vm->irqchip.kick_vcpu(static_cast<uint32_t>(vcpu.regs.rcx), &vcpu.lapic);
                     vcpu.regs.rax = 0;
                     (void)finish_insn(ec);
                     return true;
                 }
-                if (vcpu.regs.rax == VirtIrqChip::kKvmHcSendIpi) {
-                    vcpu.vm->irqchip.send_ipi_pv(&vcpu.lapic, vcpu.regs.rbx, vcpu.regs.rcx,
-                                                 static_cast<uint32_t>(vcpu.regs.rdx), static_cast<uint32_t>(vcpu.regs.rsi));
-                    vcpu.regs.rax = 0;
-                    (void)finish_insn(ec);
-                    return true;
-                }
+                vcpu.vm->irqchip.send_ipi_pv(&vcpu.lapic, vcpu.regs.rbx, vcpu.regs.rcx,
+                                             static_cast<uint32_t>(vcpu.regs.rdx), static_cast<uint32_t>(vcpu.regs.rsi));
+                vcpu.regs.rax = 0;
+                (void)finish_insn(ec);
+                return true;
             }
             out->reason = abi::kVmExitVmmcall;
             out->insn_len = finish_insn(ec);
@@ -2087,9 +2104,10 @@ private:
         case kExitEpt: {
             const uint64_t qual = vmread(kVmcsExitQual);
             const uint64_t gpa = vmread(kVmcsGuestPhysAddr);
+            const bool final_data_access = (qual & (1ULL << 8)) != 0ULL && (qual & 4u) == 0u;
             out->vendor_info1 = qual;
             out->vendor_info2 = gpa;
-            if (vcpu.vm->irqchip.enabled && vcpu.lapic.in_memory()) {
+            if (final_data_access && vcpu.vm->irqchip.enabled && vcpu.lapic.in_memory()) {
                 const uint64_t base = vcpu.lapic.base_addr();
                 if (gpa >= base && gpa < base + hw::kLapicBytes && handle_lapic_mmio(vcpu, gpa, ec)) {
                     return true;
@@ -2106,7 +2124,7 @@ private:
             out->reason = abi::kVmExitMmio;
             out->mmio_gpa = gpa;
             out->io_is_in = (qual & 2u) ? 0u : 1u;
-            try_decode_mmio(vcpu, io, out, ec);
+            if (final_data_access) try_decode_mmio(vcpu, io, out, ec);
             return false;
         }
         default:
@@ -2152,6 +2170,7 @@ private:
             return true;
         } else if (cr == 2u) {
             vcpu.cr2 = v;
+            vcpu.cr2_dirty = true;
             return true;
         } else if (cr == 0u) {
             const bool cs_long = (vmread(kVmcsGuestCsAr) & (1u << 13)) != 0;
@@ -2163,8 +2182,13 @@ private:
                 return true;
             }
             cr0 = v;
-        } else if (cr == 3u) cr3 = v & ~(1ULL << 63);
-        else if (cr == 4u) {
+        } else if (cr == 3u) {
+            if ((efer & hw::kEferLma) && ((v & ~(1ULL << 63)) >> 52) != 0) {
+                vcpu.pending = abi::kVmEventFault | abi::kVmEventError | hw::kVecGp;
+                return true;
+            }
+            cr3 = v & ~(1ULL << 63);
+        } else if (cr == 4u) {
             const uint64_t allowed_cr4 = cr4_fixed1 & ~(hw::kCr4Vmxe | (host_xsave_mask ? 0ULL : hw::kCr4Osxsave));
             if ((v & ~allowed_cr4) != 0 ||
                 ((v & hw::kCr4Pcide) && !(efer & hw::kEferLma)) ||

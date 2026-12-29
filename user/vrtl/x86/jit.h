@@ -78,7 +78,7 @@ struct Region {
     void* desc[2]{}; // official function descriptor { entry_ip, gp }
 #endif
     uint32_t changed = 0, wait = 0, entries = 0, retries = 0, rejit_gen = 0, patch_checked_gen = 0; // how often its code has, requests until retranslate, tier-1 entries, direct-RAM bailouts, async re-JIT generation, and last pending PatchLink scan generation
-    uint64_t executed = 0;
+    uint64_t executed = 0, rejit_retry_at = 0;
     uint8_t tier = 0;
     bool no_bail = false, has_loop = false, in_non_global = false, rejit_pending = false, in_live_regions = false;
     uint64_t verified_gen = 0, marked_gen = 0;
@@ -123,6 +123,8 @@ struct PatchLink {
     uint64_t base = 0;
     JitShape shape{};
     bool patched = false;
+    void (*owner_code)(JitState*) = nullptr;
+    bool retired = false;
 };
 
 #if defined(__x86_64__)
@@ -219,6 +221,7 @@ public:
     void unlink_rip(uint64_t rip);
     void patch_links_for(const Region& r);
     void install_patch_links(const std::vector<PatchLink>& links);
+    void retire_patch_links(void (*owner_code)(JitState*));
     void unpatch_all_links();
     void exec(const Region& r, JitState& state);
     void evict_dispatch(const Region& r) {
@@ -233,6 +236,7 @@ public:
         if (__builtin_expect(__atomic_load_n(&_rejit_ready, __ATOMIC_ACQUIRE) != 0, 0)) install_completed();
         auto credit = [&](Region& r, uint32_t add) {
             r.executed += add;
+            if (r.executed < r.rejit_retry_at) return;
             if (r.tier == 1 && !r.rejit_pending && r.executed >= tier2_threshold(r)) evict_dispatch(r);
             else if (r.tier == 2 && !r.rejit_pending && r.executed >= tier3_threshold(r)) evict_dispatch(r);
         };
@@ -257,10 +261,10 @@ public:
         const CacheEntry& e = _cache[cache_index(va, base)];
         Region* const r = e.region;
         if (e.gen != _verified_gen || e.cr3 != cr3 || !r || e.key.va != va || e.key.base != base || !(e.key.shape == shape) || r->verified_gen != _verified_gen || (shape.mode != 8 && r->last > cs_limit)) return nullptr;
-        if (r->tier == 1 && !r->rejit_pending && r->executed >= tier2_threshold(*r)) return nullptr; // promote to Tier 2 via enter()
-        if (r->tier == 2 && !r->rejit_pending && r->executed >= tier3_threshold(*r)) return nullptr; // promote to Tier 3 via enter()
-        if (!r->no_bail && !r->rejit_pending && (r->shape.direct & 3u) == 3u && r->retries >= 16u) return nullptr; // recompile with inline slow calls via enter()
-        set_dispatch(r->rip, r->base + r->rip, shape.mode == 8 ? static_cast<uintptr_t>(r->rip) : (state.dispatch_tag | static_cast<uintptr_t>(r->rip)), r->code);
+        if (r->tier == 1 && !r->rejit_pending && r->executed >= tier2_threshold(*r) && r->executed >= r->rejit_retry_at) return nullptr; // promote to Tier 2 via enter()
+        if (r->tier == 2 && !r->rejit_pending && r->executed >= tier3_threshold(*r) && r->executed >= r->rejit_retry_at) return nullptr; // promote to Tier 3 via enter()
+        if (!r->no_bail && !r->rejit_pending && (r->shape.direct & 3u) == 3u && r->retries >= 16u && r->executed >= r->rejit_retry_at) return nullptr; // recompile with inline slow calls via enter()
+        set_dispatch(r->rip, r->base + r->rip, shape.mode == 8 ? (static_cast<uintptr_t>(r->rip) ^ state.dispatch_tag) : (state.dispatch_tag | static_cast<uintptr_t>(r->rip)), r->code);
         if (__builtin_expect(_pending_patch_links != 0 && r->patch_checked_gen != _patch_pending_gen, 0)) {
             patch_links_for(*r);
             r->patch_checked_gen = _patch_pending_gen;
@@ -316,7 +320,11 @@ public:
         }
     }
     void clear();
-    bool code_page(uint64_t gpa) const { return gpa / kPage < _code_pages.size() && _code_pages[gpa / kPage]; }
+    bool code_page(uint64_t gpa) const {
+        const uint64_t page = gpa / kPage;
+        return (page < _code_pages.size() && _code_pages[static_cast<size_t>(page)]) ||
+               (!_high_code_pages.empty() && _high_code_pages.count(page) != 0);
+    }
     bool has_code_va(uint64_t va) const {
         const uint64_t pg = va >> JitState::kPageShift;
         if (!((_code_va_bloom[(pg & 4095u) >> 6] >> (pg & 63u)) & 1u)) return false;
@@ -380,14 +388,16 @@ private:
     bool explore(Region& r, uint32_t max_insns = kRegionInsns, uint32_t inline_max = kTier2InlineMax);
     static bool explore_with(Region& r, uint32_t max_insns, uint32_t inline_max, uint32_t cs_limit, bool fast_sys,
                              const std::unordered_set<uint64_t>* patched,
-                             size_t (*read_code)(void*, uint64_t, const uint8_t*&, uint8_t (&)[kMaxInsn]), void* read_ctx);
+                             size_t (*read_code)(void*, uint64_t, const uint8_t*&, uint8_t (&)[kMaxInsn]), void* read_ctx,
+                             std::unordered_map<uint64_t, std::array<uint8_t, kMaxInsn>>* captured = nullptr);
     static void connect(Region& r, const std::unordered_map<uint64_t, uint32_t>& at,
                         const std::unordered_map<uint32_t, uint32_t>& inlined_calls,
                         const std::unordered_map<uint32_t, uint64_t>& inlined_rets,
                         const std::unordered_map<uint32_t, uint32_t>& clone_taken,
                         const std::unordered_map<uint32_t, uint32_t>& clone_next);
     void keep_code(Region& r);
-    static bool keep_code_direct(Region& r, const DirectCodeSnap& snap);
+    static bool keep_code_direct(Region& r, const DirectCodeSnap& snap,
+                                 const std::unordered_map<uint64_t, std::array<uint8_t, kMaxInsn>>* captured = nullptr);
     void reset_live_regions() {
         for (uint32_t i = 0; i < _live_region_count; ++i) _live_regions[i]->in_live_regions = false;
         _live_region_count = 0;
@@ -479,6 +489,8 @@ private:
     std::unordered_map<uint64_t, uint64_t> _code_vas{}; // addresses of such instructions
     std::unordered_map<uint32_t, std::vector<uint64_t>> _gpa_vas{}; // reverse map for O(1) invalidate_page
     std::vector<uint8_t> _code_pages{};                 // by guest physical page
+    std::unordered_set<uint64_t> _high_code_pages{};    // code pages above direct-RAM page_map cap
+    size_t _code_page_cap = 0;
     std::vector<uint8_t> _code_map{};                   // 64-byte code map for direct RAM
     std::unordered_map<uint32_t, std::array<uint64_t, kPage / 64u>> _page_bits{}; // exact 1-bit-per-byte immutable code map
     std::unordered_map<uint32_t, std::vector<Region*>> _page_regions{};
@@ -486,9 +498,11 @@ private:
     StablePool<void (*)(JitState*)> _link_pool{};
     StablePool<IcSlot> _ic_pool{};
     StablePool<PatchLink> _patch_link_pool{};
+    std::vector<PatchLink*> _patched_links{};
     std::unordered_map<void (*)(JitState*), const Region*> _code_region{};
     std::unordered_map<uint64_t, std::vector<void (**)(JitState*)>> _links_by_rip{};
     std::unordered_map<uint64_t, std::vector<PatchLink*>> _patch_links_by_rip{};
+    std::unordered_map<void (*)(JitState*), std::vector<PatchLink*>> _patch_links_by_owner{};
     CodeArena _cold_arena{}, _hot_arena{};
     std::unique_ptr<CompileCache> _compile_cache;
     std::unique_ptr<CompileCache> _rejit_cache;

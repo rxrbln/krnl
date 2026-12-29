@@ -290,6 +290,33 @@ static void test_apk_inspect() {
         CHECK(!inspect_apk(junk, sizeof(junk), info, &err));
         CHECK(!err.empty());
     }
+
+    // Stored DEFLATE block preceded by an empty fixed-Huffman block (tests BitReader::align_byte rewind)
+    {
+        const std::vector<uint8_t> axml = build_axml(true);
+        // Block 1: bfinal=0, btype=01 (fixed), EOB symbol 256 = 7 zero bits -> 10 bits total (2 bytes buffered)
+        // Wait: 1+2+7 = 10 bits: bit0=0 (bfinal=0), bit1..2=01 (fixed), bit3..9=0000000 (sym 256) => byte0=0x02, byte1=0x00 (top 6 bits unused)
+        // Actually Block 2 starts at bit 10 (inside byte1): bfinal=1 (bit10), btype=00 (bits11..12), pad bits13..15=0 -> byte1 = 0x04!
+        // Then LEN, NLEN, and raw axml bytes start at byte 2!
+        std::vector<uint8_t> mixed;
+        mixed.push_back(0x02u);
+        mixed.push_back(0x04u);
+        push16(mixed, static_cast<uint16_t>(axml.size()));
+        push16(mixed, static_cast<uint16_t>(~axml.size()));
+        mixed.insert(mixed.end(), axml.begin(), axml.end());
+        std::vector<uint8_t> out;
+        CHECK(inflate_raw(mixed.data(), mixed.size(), out, 1u << 20));
+        CHECK(out == axml);
+    }
+
+    // Reject DEFLATE bomb exceeding max_out cap
+    {
+        // Fixed-Huffman stream: literal 0 ('\0') followed by repeat length 258, dist 1 many times -> > 16 MiB
+        std::vector<uint8_t> raw(17u << 20, 0x41u);
+        std::vector<uint8_t> bomb = deflate_raw(raw);
+        std::vector<uint8_t> out;
+        CHECK(!inflate_raw(bomb.data(), bomb.size(), out, 16u << 20));
+    }
 }
 
 int main() {

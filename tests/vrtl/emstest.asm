@@ -152,7 +152,13 @@ org 0x100
         int 0x67
         cmp ah, 0x8B
         jne fail
-        mov ax, 0xDE00 ; no VCPI
+        mov ax, 0xDE00 ; VCPI 1.0 present
+        int 0x67
+        test ah, ah
+        jnz fail
+        cmp bx, 0x0100
+        jne fail
+        mov ax, 0xDF00 ; unsupported EMS function
         int 0x67
         cmp ah, 0x84
         jne fail

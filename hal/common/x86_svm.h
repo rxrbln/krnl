@@ -275,6 +275,7 @@ struct AmdSvm {
     bool     pause_filter = false;
     bool     pause_filter_thresh = false;
     bool     rdtscp_available = false;
+    bool     large_1g = false;
     bool     avic_available = false;
     uint32_t svm_rev = 0;
     uint32_t max_asid = 0;
@@ -351,6 +352,7 @@ struct AmdSvm {
         host_xsave_mask = xsave_mask;
         available = false;
         npt_available = false;
+        large_1g = false;
         avic_available = false;
         svm_rev = 0;
         max_asid = 0;
@@ -362,6 +364,7 @@ struct AmdSvm {
         if (a < 0x8000000Au) return;
         cpuid(0x80000001u, a, b, c, d);
         if ((c & (1u << 2)) == 0u) return; // CPUID Fn8000_0001_ECX[SVM]
+        large_1g = (d & (1u << 26)) != 0u;
         rdtscp_available = (d & (1u << 27)) != 0u;
 
         const uint64_t vm_cr = rdmsr(kMsrVmCr);
@@ -559,7 +562,10 @@ struct AmdSvm {
         const uint64_t leaf = kNptP | kNptUs | kNptA | (writable ? (kNptRw | kNptD) : 0ULL);
         bool stale = false;
         lock_npt(vm);
-        const bool ok = map_nested(*this, vm.npt_root_pa, {.table = kNptP | kNptRw | kNptUs | kNptA, .leaf = leaf, .large = kNptLarge, .address = kNptAddrMask}, gpa, hpa, pages, stale, zap_on_oom);
+        const bool ok = map_nested(*this, vm.npt_root_pa,
+                                   {.table = kNptP | kNptRw | kNptUs | kNptA, .leaf = leaf, .large = kNptLarge,
+                                    .address = kNptAddrMask, .large_1g = large_1g},
+                                   gpa, hpa, pages, stale, zap_on_oom);
         unlock_npt(vm);
         if (stale) __atomic_fetch_add(&vm.map_changes, 1u, __ATOMIC_SEQ_CST);
         return ok;
@@ -589,7 +595,7 @@ struct AmdSvm {
         const uint64_t new_cr0 = in.cr0 & ~(kCr0Cd | kCr0Nw);
         const uint64_t new_cr4 = host_xsave_mask ? in.cr4 : (in.cr4 & ~hw::kCr4Osxsave);
         constexpr uint64_t kAllowedEfer = hw::kEferSce | hw::kEferLme | hw::kEferLma | hw::kEferNxe;
-        if ((new_cr0 >> 32) != 0 || (new_cr4 >> 32) != 0 || (new_cr4 & hw::kCr4Vmxe) != 0 || (in.efer & ~kAllowedEfer) != 0) return false;
+        if ((new_cr0 >> 32) != 0 || (new_cr4 & ~allowed_cr4) != 0 || (in.efer & ~kAllowedEfer) != 0) return false;
         if ((new_cr0 & hw::kCr0Pg) && !(new_cr0 & hw::kCr0Pe)) return false;
         const bool paged = (new_cr0 & hw::kCr0Pg) != 0;
         if (paged && (in.efer & hw::kEferLme)) {
@@ -678,8 +684,14 @@ struct AmdSvm {
             vmcb->tsc_offset = tsc_offset;
             v.dirty |= kCleanI;
         }
+        v.lapic.tsc_offset = tsc_offset;
         const bool irqchip = v.vm->irqchip.enabled;
         auto irq_ready = [&] { return (vmcb->rflags & hw::kEflagsIf) != 0 && (vmcb->interrupt_shadow & kShadow) == 0 && v.pending == 0; };
+
+        if (io->flags & abi::kVmRunGprs) {
+            vmcb->rax = io->rax; v.regs.rbx = io->rbx; v.regs.rcx = io->rcx; v.regs.rdx = io->rdx;
+            vmcb->rip = io->rip;
+        }
 
         if (io->flags & abi::kVmRunMmioComplete) {
             if (v.pending_mmio.valid && vmcb->rip == v.pending_mmio.rip) {
@@ -699,11 +711,6 @@ struct AmdSvm {
             v.pending_mmio.valid = false;
         } else {
             v.pending_mmio.valid = false;
-        }
-
-        if (io->flags & abi::kVmRunGprs) {
-            vmcb->rax = io->rax; v.regs.rbx = io->rbx; v.regs.rcx = io->rcx; v.regs.rdx = io->rdx;
-            vmcb->rip = io->rip;
         }
         if (irqchip) {
             __atomic_store_n(&v.lapic.waiting, 0u, __ATOMIC_RELAXED);
@@ -1056,7 +1063,8 @@ private:
 
     uint64_t npt_translate(const Vm& vm, uint64_t gpa) const {
         if ((gpa >> 48) != 0) return 0;
-        lock_npt(vm);
+        // map_nested never frees intermediate NPT pages while the VM is alive and publishes
+        // 64-bit entries with release semantics, so 64-bit reads walk locklessly.
         uint64_t hpa = 0, tbl = vm.npt_root_pa;
         for (int level = 3; level >= 0; --level) {
             const uint64_t entry = __atomic_load_n(&at<const uint64_t>(tbl)[(gpa >> (12 + level * 9)) & 511u], __ATOMIC_ACQUIRE);
@@ -1068,7 +1076,6 @@ private:
             }
             tbl = entry & kNptAddrMask;
         }
-        unlock_npt(vm);
         return hpa;
     }
 
@@ -1530,27 +1537,32 @@ private:
             out->reason = abi::kVmExitShutdown;
             break;
         case kExitVmmcall:
-            if (v.vm->irqchip.enabled) {
+            if (v.vm->irqchip.enabled &&
+                (vmcb->rax == VirtIrqChip::kKvmHcKickCpu || vmcb->rax == VirtIrqChip::kKvmHcSendIpi)) {
+                if (vmcb->cpl != 0u) {
+                    vmcb->rax = static_cast<uint64_t>(-1000LL); // KVM_EPERM
+                    (void)finish_insn(v, vmcb, 3u);
+                    return true;
+                }
                 if (vmcb->rax == VirtIrqChip::kKvmHcKickCpu) {
                     v.vm->irqchip.kick_vcpu(static_cast<uint32_t>(v.regs.rcx), &v.lapic);
                     vmcb->rax = 0;
                     (void)finish_insn(v, vmcb, 3u);
                     return true;
                 }
-                if (vmcb->rax == VirtIrqChip::kKvmHcSendIpi) {
-                    v.vm->irqchip.send_ipi_pv(&v.lapic, v.regs.rbx, v.regs.rcx,
-                                              static_cast<uint32_t>(v.regs.rdx), static_cast<uint32_t>(v.regs.rsi));
-                    vmcb->rax = 0;
-                    (void)finish_insn(v, vmcb, 3u);
-                    return true;
-                }
+                v.vm->irqchip.send_ipi_pv(&v.lapic, v.regs.rbx, v.regs.rcx,
+                                          static_cast<uint32_t>(v.regs.rdx), static_cast<uint32_t>(v.regs.rsi));
+                vmcb->rax = 0;
+                (void)finish_insn(v, vmcb, 3u);
+                return true;
             }
             out->reason = abi::kVmExitVmmcall;
             out->insn_len = finish_insn(v, vmcb, 3u);
             break;
         case kExitNpf: {
             const uint64_t gpa = vmcb->exitinfo2;
-            if (v.vm->irqchip.enabled && v.lapic.in_memory()) {
+            const bool final_data_access = (info & (1ULL << 32)) != 0ULL && (info & (1u << 4)) == 0u;
+            if (final_data_access && v.vm->irqchip.enabled && v.lapic.in_memory()) {
                 const uint64_t base = v.lapic.base_addr();
                 if (gpa >= base && gpa < base + hw::kLapicBytes && handle_lapic_mmio(v, vmcb, gpa)) {
                     return true;
@@ -1559,13 +1571,14 @@ private:
             out->reason = abi::kVmExitMmio;
             out->mmio_gpa = gpa;
             out->io_is_in = (info & 2u) ? 0u : 1u;
-            if ((io->flags & abi::kVmRunMmio) != 0u) {
+            if (final_data_access && (io->flags & abi::kVmRunMmio) != 0u) {
                 uint8_t buf[15]{};
                 bool mode64 = false, def32 = false;
                 const size_t avail = fetch_guest_insn(*v.vm, vmcb, buf, mode64, def32);
                 DecodedMmioInsn insn{};
                 if (decode_mmio_insn(buf, avail, mode64, def32, insn) &&
-                    !insn.has_lock && !insn.has_seg_override && insn.kind != DecodedMmioInsn::Kind::kXchg) {
+                    !insn.has_lock && !insn.has_seg_override && insn.kind != DecodedMmioInsn::Kind::kXchg &&
+                    (gpa & 0xFFFu) + insn.size <= 4096u) {
                     if (out->io_is_in == 0u &&
                         (insn.kind == DecodedMmioInsn::Kind::kStoreReg || insn.kind == DecodedMmioInsn::Kind::kStoreImm)) {
                         const uint64_t gpr_val = (insn.kind == DecodedMmioInsn::Kind::kStoreReg)

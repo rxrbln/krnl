@@ -457,7 +457,8 @@ uint64_t Vga::scan_dirty_bands(Vm& vm, uint64_t now, uint64_t reg_h) const {
         const uint32_t blink = blink_step(now);
         const bool blinks = _attr[kVgaAttrMode] & kVgaAttrBlink;
         const bool cursor_on = !(_crtc[kVgaCrtcCursorStart] & kVgaCrtcCursorOff);
-        const uint32_t phase = static_cast<uint32_t>((cursor_on ? (blink & 1u) : 0u) | (blinks ? (blink & 2u) : 0u));
+        const uint32_t cur_phase = cursor_on ? (blink & 1u) : 0u;
+        const uint32_t blink_phase = blinks ? (blink & 2u) : 0u;
         const uint8_t* const mem = vm.at(base(), 0x8000u);
         if (!mem) return init ? ~0ull : 0ull;
         const uint32_t cols = _crtc[kVgaCrtcColumns] + 1u;
@@ -474,17 +475,27 @@ uint64_t Vga::scan_dirty_bands(Vm& vm, uint64_t now, uint64_t reg_h) const {
             const uint32_t r0 = sc ? y0 / sc : 0u;
             const uint32_t r1 = sc ? ((y1 - 1u) / sc + 1u) : 0u;
             uint64_t bh = 0xCBF29CE484222325ull ^ b;
+            bool band_has_blink = false;
             for (uint32_t r = r0; r < r1 && r < rows; ++r) {
-                const uint32_t row_off = ((start_cell + r * cols) & 0x3FFFu) * 2u;
+                const uint32_t row_cell = (start_cell + r * cols) & 0x3FFFu;
+                const uint32_t row_off = row_cell * 2u;
                 const uint32_t bytes = cols * 2u;
-                if (row_off + bytes <= 0x8000u) bh = mix_bytes(bh, mem + row_off, bytes);
-                else bh = mix_bytes(bh, mem, 0x8000u);
-                if (cursor_on && cursor >= ((start_cell + r * cols) & 0x3FFFu) &&
-                    cursor < (((start_cell + r * cols) & 0x3FFFu) + cols)) {
-                    bh = mix_bytes(bh, &phase, sizeof(phase));
+                if (row_off + bytes <= 0x8000u) {
+                    bh = mix_bytes(bh, mem + row_off, bytes);
+                    if (blinks && !band_has_blink) {
+                        for (uint32_t c = 0; c < cols; ++c) {
+                            if (mem[row_off + c * 2u + 1u] & 0x80u) { band_has_blink = true; break; }
+                        }
+                    }
+                } else {
+                    bh = mix_bytes(bh, mem, 0x8000u);
+                    if (blinks) band_has_blink = true;
+                }
+                if (cursor_on && cursor >= row_cell && cursor < row_cell + cols) {
+                    bh = mix_bytes(bh, &cur_phase, sizeof(cur_phase));
                 }
             }
-            if (blinks) bh = mix_bytes(bh, &phase, sizeof(phase));
+            if (band_has_blink) bh = mix_bytes(bh, &blink_phase, sizeof(blink_phase));
             if (init || bh != _band_hashes[b]) {
                 _band_hashes[b] = bh;
                 dirty |= uint64_t{1} << b;
@@ -534,6 +545,13 @@ uint64_t Vga::scan_dirty_bands(Vm& vm, uint64_t now, uint64_t reg_h) const {
 
     if ((view() == View::kPlanes) && ((_gc[kVgaGcMode] & kVgaGcShift256) || (_crtc[kVgaCrtcMode] & kVgaCrtcNoCga)) &&
         shift() == 0u && !may_split) {
+        if (_direct.dirty) {
+            _planar_dirty_pages = ~0ull;
+            _direct.dirty = 0;
+        }
+        const uint64_t dpages = init ? ~0ull : _planar_dirty_pages;
+        _planar_dirty_pages = 0ull;
+        if (!init && dpages == 0ull) return 0ull;
         const uint32_t cols = _crtc[kVgaCrtcColumns] + 1u;
         const uint32_t cmask = static_cast<uint32_t>(_cells.size()) - 1u;
         const uint32_t* const cell_data = _cells.data();
@@ -544,6 +562,16 @@ uint64_t Vga::scan_dirty_bands(Vm& vm, uint64_t now, uint64_t reg_h) const {
             const uint32_t y0 = b * band_h;
             if (y0 >= h) break;
             const uint32_t y1 = y0 + band_h < h ? y0 + band_h : h;
+            if (!init && dpages != ~0ull) {
+                const uint32_t a0 = (base_addr + y0 * pitch) & cmask;
+                const uint32_t span = (y1 > y0 ? (y1 - 1u - y0) * pitch : 0u) + row_cells;
+                uint64_t bmask = ~0ull;
+                if (span < 65536u) {
+                    const uint32_t p0 = (a0 >> 10) & 63u, p1 = ((a0 + span - 1u) >> 10) & 63u;
+                    bmask = p0 <= p1 ? ((~0ull >> (63u - (p1 - p0))) << p0) : ((~0ull << p0) | (~0ull >> (63u - p1)));
+                }
+                if ((dpages & bmask) == 0ull) continue;
+            }
             uint64_t bh = 0xCBF29CE484222325ull ^ b;
             for (uint32_t y = y0; y < y1; ++y) {
                 const uint32_t idx = (base_addr + y * pitch) & cmask;

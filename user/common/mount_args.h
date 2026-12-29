@@ -49,7 +49,11 @@ public:
             }
             sleep_ms(ring, kStepMs);
         }
-        const int32_t fd = p9_open(ring, path, open_flags());
+        int32_t fd = p9_open(ring, path, open_flags());
+        if (fd == abi::kErrPerm && rw) {
+            rw = false;
+            fd = p9_open(ring, path, open_flags());
+        }
         if (fd < 0) KlogLine(ring).s("[mount] ").s(path).s(": in use");
         if (path_out) __builtin_memcpy(*path_out, path, sizeof(path));
         return fd;
@@ -60,7 +64,8 @@ public:
     const char* at = nullptr;
     const char* subvol = nullptr;
     uint64_t subvolid = 0;
-    bool rw = false, root = false, has_subvolid = false;
+    mutable bool rw = false;
+    bool root = false, has_subvolid = false;
 
 private:
     Vec<char> text_{};

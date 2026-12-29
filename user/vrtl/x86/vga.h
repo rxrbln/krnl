@@ -114,7 +114,8 @@ public:
     void store_planes_copy(uint32_t to_at, uint32_t from_at, uint32_t total_bytes, uint32_t unit);
     void unchain(const uint8_t* from); // the planes take over the linear memory
     void chain(uint8_t* to) const;
-    void clear_planes() { _cells.assign(_cells.size(), 0), ++_dirty_gen; }
+    void clear_planes() { _cells.assign(_cells.size(), 0), _planar_dirty_pages = ~0ull, ++_dirty_gen; }
+    bool pel_pan_active() const { return _pel_pan_used; }
     // A pixel of the planes as a BIOS has it
     uint8_t pixel(uint32_t cell, uint32_t bit) const;
     void set_pixel(uint32_t cell, uint32_t bit, uint8_t color);
@@ -193,6 +194,14 @@ private:
     uint32_t _write_mask = 0xFFFFFFFFu, _bit_mask = 0xFFFFFFFFu, _set_reset = 0, _set_enable = 0;
     bool _simple_write0 = true;
     mutable uint32_t _dirty_gen = 1, _reg_gen = 1;
+    mutable uint64_t _planar_dirty_pages = ~0ull;
+    void mark_planar_cell(uint32_t idx) { _planar_dirty_pages |= uint64_t{1} << ((idx >> 10) & 63u); }
+    void mark_planar_range(uint32_t start, uint32_t count) {
+        if (count >= 65536u) { _planar_dirty_pages = ~0ull; return; }
+        const uint32_t p0 = (start >> 10) & 63u, p1 = ((start + count - 1u) >> 10) & 63u;
+        if (p0 <= p1) _planar_dirty_pages |= ((~0ull >> (63u - (p1 - p0))) << p0);
+        else _planar_dirty_pages |= (~0ull << p0) | (~0ull >> (63u - p1));
+    }
     mutable uint32_t _dac_rgb[256]{};
     mutable bool _dac_dirty = true;
     Direct _direct{};

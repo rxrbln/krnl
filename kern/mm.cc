@@ -1577,6 +1577,8 @@ int32_t handle_shm_clone(Task* t, const abi::Sqe& sqe) {
     const uint64_t meta_pages = (static_cast<uint64_t>(npages) * sizeof(hal::PhysAddr) + page_sz - 1u) / page_sz;
     if (!may_take(t, static_cast<size_t>(meta_pages))) return abi::kErrNoMem;
 
+    if (vm_has_dma_shm(src_id)) return abi::kErrBusy;
+
     ShmObject dst{};
     dst.npages = npages;
     dst.refs = 1;

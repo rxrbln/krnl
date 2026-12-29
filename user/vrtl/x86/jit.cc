@@ -154,14 +154,42 @@ const uint8_t* Jit::code_map(uint64_t ram_size) {
 
 const uint8_t* Jit::page_map(uint64_t ram_size) {
     const size_t pages = static_cast<size_t>((ram_size + kPage - 1u) / kPage);
-    if (_code_pages.size() < pages) _code_pages.resize(pages, 0);
+    if (pages > _code_page_cap) _code_page_cap = pages;
+    if (_code_pages.size() < pages) {
+        _code_pages.resize(pages, 0);
+        if (!_high_code_pages.empty()) {
+            for (auto it = _high_code_pages.begin(); it != _high_code_pages.end();) {
+                if (*it < pages) {
+                    _code_pages[static_cast<size_t>(*it)] = 1;
+                    it = _high_code_pages.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        _i._state.page_map = _code_pages.data();
+    }
     return _code_pages.data();
 }
 
 void Jit::clear_dispatch() {
     if (_dispatched.size() < kMaxDispatched) {
-        // Links lead to code that was in the table only.
+        // Links lead to code that was in the table only; also unpatch any PatchLink
+        // installed directly via ht_find() whose target was not in _dispatched.
         for (const auto& [rip, va] : _dispatched) _dispatch[dispatch_index(rip)] = JitState::Dispatch{}, unlink_rip(va);
+        if (!_patched_links.empty()) {
+            bool unpatched = false;
+            for (PatchLink* const pl : _patched_links) {
+                if (pl->patched) {
+                    (void)jitPatchBranch(pl->rw_site, pl->rx_site, pl->rx_fallback);
+                    pl->patched = false;
+                    if (!pl->retired) ++_pending_patch_links;
+                    unpatched = true;
+                }
+            }
+            _patched_links.clear();
+            if (unpatched && ++_patch_pending_gen == 0) _patch_pending_gen = 1;
+        }
     } else {
         for (JitState::Dispatch& d : _dispatch) d = JitState::Dispatch{};
         _link_pool.reset_all(nullptr);
@@ -196,7 +224,7 @@ void Jit::unlink_rip(uint64_t rip) {
             if (pl->patched) {
                 (void)jitPatchBranch(pl->rw_site, pl->rx_site, pl->rx_fallback);
                 pl->patched = false;
-                ++_pending_patch_links;
+                if (!pl->retired) ++_pending_patch_links;
                 unpatched = true;
             }
         }
@@ -211,9 +239,10 @@ void Jit::patch_links_for(const Region& r) {
     if (it == _patch_links_by_rip.end()) return;
     const void* const rx_target = reinterpret_cast<const void*>(r.code);
     for (PatchLink* const pl : it->second) {
-        if (!pl->patched && pl->base == r.base && pl->shape == r.shape) {
+        if (!pl->retired && !pl->patched && pl->base == r.base && pl->shape == r.shape) {
             if (jitPatchBranch(pl->rw_site, pl->rx_site, rx_target)) {
                 pl->patched = true;
+                _patched_links.push_back(pl);
                 if (_pending_patch_links) --_pending_patch_links;
             }
         }
@@ -226,6 +255,7 @@ void Jit::install_patch_links(const std::vector<PatchLink>& links) {
     for (const PatchLink& src : links) {
         PatchLink* const pl = _patch_link_pool.alloc(src);
         _patch_links_by_rip[pl->target_va].push_back(pl);
+        if (pl->owner_code) _patch_links_by_owner[pl->owner_code].push_back(pl);
         const uint64_t target_rip = pl->target_va - pl->base;
         const Region* tr = nullptr;
         const JitState::Dispatch& d = _dispatch[dispatch_index(target_rip)];
@@ -250,12 +280,34 @@ void Jit::install_patch_links(const std::vector<PatchLink>& links) {
         }
         if (tr && jitPatchBranch(pl->rw_site, pl->rx_site, reinterpret_cast<const void*>(tr->code))) {
             pl->patched = true;
+            _patched_links.push_back(pl);
         } else {
             ++_pending_patch_links;
             any_pending = true;
         }
     }
     if (any_pending && ++_patch_pending_gen == 0) _patch_pending_gen = 1;
+}
+
+void Jit::retire_patch_links(void (*owner_code)(JitState*)) {
+    if (!owner_code) return;
+    const auto oit = _patch_links_by_owner.find(owner_code);
+    if (oit == _patch_links_by_owner.end()) return;
+    for (PatchLink* const pl : oit->second) {
+        if (pl->patched) {
+            (void)jitPatchBranch(pl->rw_site, pl->rx_site, pl->rx_fallback);
+            pl->patched = false;
+        } else if (!pl->retired && _pending_patch_links) {
+            --_pending_patch_links;
+        }
+        pl->retired = true;
+        if (const auto rit = _patch_links_by_rip.find(pl->target_va); rit != _patch_links_by_rip.end()) {
+            auto& vec = rit->second;
+            vec.erase(std::remove(vec.begin(), vec.end(), pl), vec.end());
+            if (vec.empty()) _patch_links_by_rip.erase(rit);
+        }
+    }
+    _patch_links_by_owner.erase(oit);
 }
 
 void Jit::unpatch_all_links() {
@@ -269,11 +321,12 @@ void Jit::unpatch_all_links() {
             if (pl.patched) {
                 (void)jitPatchBranch(pl.rw_site, pl.rx_site, pl.rx_fallback);
                 pl.patched = false;
-                ++_pending_patch_links;
+                if (!pl.retired) ++_pending_patch_links;
                 unpatched = true;
             }
         }
     }
+    _patched_links.clear();
     if (unpatched && ++_patch_pending_gen == 0) _patch_pending_gen = 1;
 }
 
@@ -317,15 +370,25 @@ uintptr_t Jit::dispatch_tag_for(uint64_t base, uint32_t limit, const JitShape& s
         _dispatch_64 = mode64;
     }
     if (mode64) {
+        // Distinguish CPL 3 vs CPL 0 via bit 62 of the 64-bit dispatch tag (canonical user
+        // RIPs have bits 63..62 == 00 and kernel RIPs have 11, so XORing bit 62 for CPL 3
+        // yields 01 / 10 which never collides with CPL 0) — avoids wiping dispatch/IC/RAS
+        // on every SYSCALL / SYSRET / IRQ transition.
+        JitShape norm = shape;
+        norm.direct = static_cast<uint8_t>(norm.direct & ~128u);
         if (_dispatch_ctx_count == 0) {
-            _dispatch_mode64_shape = shape;
+            _dispatch_mode64_shape = norm;
             _dispatch_ctx_count = 1;
-        } else if (!(_dispatch_mode64_shape == shape)) {
+        } else if (!(_dispatch_mode64_shape == norm)) {
             clear_dispatch();
-            _dispatch_mode64_shape = shape;
+            _dispatch_mode64_shape = norm;
             _dispatch_ctx_count = 1;
         }
-        return remember(0);
+        uintptr_t tag = 0;
+        if constexpr (sizeof(uintptr_t) == 8) {
+            if (shape.direct & 128u) tag = uintptr_t{1} << 62;
+        }
+        return remember(tag);
     }
     constexpr uint32_t kMask = kDispatchCtxCap - 1u;
     if constexpr (sizeof(uintptr_t) < 8) {
@@ -380,7 +443,7 @@ uintptr_t Jit::dispatch_tag_for(uint64_t base, uint32_t limit, const JitShape& s
 void Jit::register_dispatch(const Region& r, uint32_t cs_limit) {
     const uintptr_t tag = dispatch_tag_for(r.base, cs_limit, r.shape);
     _i._state.dispatch_tag = tag;
-    set_dispatch(r.rip, r.base + r.rip, r.shape.mode == 8 ? static_cast<uintptr_t>(r.rip) : (tag | static_cast<uintptr_t>(r.rip)), r.code);
+    set_dispatch(r.rip, r.base + r.rip, r.shape.mode == 8 ? (static_cast<uintptr_t>(r.rip) ^ tag) : (tag | static_cast<uintptr_t>(r.rip)), r.code);
     patch_links_for(r);
 }
 
@@ -391,8 +454,11 @@ void Jit::clear() {
     memset(_va_bloom, 0, sizeof(_va_bloom));
     memset(_code_va_bloom, 0, sizeof(_code_va_bloom));
     for (CacheEntry& e : _cache) e = CacheEntry{};
+    _patched_links.clear();
+    _patch_links_by_owner.clear();
     _patch_links_by_rip.clear();
     _patch_link_pool.clear();
+    _high_code_pages.clear();
     _pending_patch_links = 0;
     _patch_pending_gen = 1;
     clear_dispatch();
@@ -563,7 +629,8 @@ bool Jit::explore(Region& r, uint32_t max_insns, uint32_t inline_max) {
 // Follows hot traces first (fallthrough, jumps, backward loop edges), then forward branches.
 bool Jit::explore_with(Region& r, uint32_t max_insns, uint32_t inline_max, uint32_t cs_limit, bool fast_sys,
                        const std::unordered_set<uint64_t>* patched,
-                       size_t (*read_code)(void*, uint64_t, const uint8_t*&, uint8_t (&)[kMaxInsn]), void* read_ctx) {
+                       size_t (*read_code)(void*, uint64_t, const uint8_t*&, uint8_t (&)[kMaxInsn]), void* read_ctx,
+                       std::unordered_map<uint64_t, std::array<uint8_t, kMaxInsn>>* captured) {
     const uint32_t kInlineMax = inline_max;
     const bool mode64 = r.shape.mode == 8;
     const bool real_mode = (r.shape.direct & 64u) != 0;
@@ -605,6 +672,11 @@ bool Jit::explore_with(Region& r, uint32_t max_insns, uint32_t inline_max, uint3
         const uint64_t end = r.base + rip + n.in.len; // a patched field is read at once
         if (n.patched && (end - n.in.imm_bytes - n.in.disp_bytes) / kPage != (end - 1u) / kPage) return false;
         if (f == Flow::kStop || (direct && (n.patched || (!mode64 && branch_target(n.in, rip) > cs_limit))) || (n.patched && (n.in.op == 0xC2 || n.in.op == 0xCD))) return false;
+        if (captured) {
+            std::array<uint8_t, kMaxInsn> raw{};
+            memcpy(raw.data(), code, n.in.len);
+            (*captured)[rip] = raw;
+        }
         return true;
     };
     auto inline_callee = [&](auto&& self, uint64_t callee, uint64_t ret_rip, uint32_t depth, uint32_t cap,
@@ -902,21 +974,23 @@ void Jit::keep_code(Region& r) {
     _i._ok = true, _i._pf_fault = prev_pf;
 }
 
-bool Jit::keep_code_direct(Region& r, const DirectCodeSnap& snap) {
+bool Jit::keep_code_direct(Region& r, const DirectCodeSnap& snap,
+                           const std::unordered_map<uint64_t, std::array<uint8_t, kMaxInsn>>* captured) {
     std::vector<JitInsn*> order{};
     for (JitInsn& n : r.insns) order.push_back(&n);
     std::sort(order.begin(), order.end(), [](const JitInsn* a, const JitInsn* b) { return a->rip < b->rip; });
     r.chunks.clear(), r.bytes.clear(), r.fields.clear();
     r.direct_end = snap.direct_end, r.high_end = snap.high_end;
     r.last = 0;
-    auto add = [&](uint64_t va, uint32_t bytes) {
+    auto add = [&](uint64_t va, uint32_t bytes, const uint8_t* src_bytes) {
+        uint32_t off = 0;
         while (bytes) {
             const uint32_t n = std::min<uint32_t>(bytes, kPage - static_cast<uint32_t>(va % kPage));
             Region::Chunk* const c = r.chunks.empty() ? nullptr : &r.chunks.back();
             if (c && c->va + c->bytes == va && va % kPage) c->bytes += n;
             else r.chunks.push_back({va, static_cast<uint32_t>(r.bytes.size()), n, 0, nullptr});
-            for (uint32_t i = 0; i < n; ++i) r.bytes.push_back(0);
-            va += n, bytes -= n;
+            for (uint32_t i = 0; i < n; ++i) r.bytes.push_back(src_bytes ? src_bytes[off + i] : 0);
+            va += n, bytes -= n, off += n;
         }
     };
     uint64_t prev_va = ~uint64_t{0};
@@ -925,17 +999,25 @@ bool Jit::keep_code_direct(Region& r, const DirectCodeSnap& snap) {
         const uint32_t kept = n->patched ? n->in.len - n->in.disp_bytes - n->in.imm_bytes : n->in.len;
         r.last = std::max(r.last, n->rip + n->in.len - 1u);
         if (va != prev_va) {
-            add(va, kept);
+            const uint8_t* raw_ptr = nullptr;
+            if (captured) {
+                const auto it = captured->find(n->rip);
+                if (it == captured->end()) return false;
+                raw_ptr = it->second.data();
+            }
+            add(va, kept, raw_ptr);
             prev_va = va;
         }
         if (!n->patched) continue;
         if (n->in.disp_bytes) r.fields.push_back({va + kept, n->in.disp_bytes, &n->in.disp, nullptr, 0});
         if (n->in.imm_bytes) r.fields.push_back({va + kept + n->in.disp_bytes, n->in.imm_bytes, &n->in.imm, nullptr, 0});
     }
-    for (const Region::Chunk& c : r.chunks) {
-        const uint8_t* const src = snap.host_range(c.va, c.bytes);
-        if (!src) return false;
-        memcpy(&r.bytes[c.at], src, c.bytes);
+    if (!captured) {
+        for (const Region::Chunk& c : r.chunks) {
+            const uint8_t* const src = snap.host_range(c.va, c.bytes);
+            if (!src) return false;
+            memcpy(&r.bytes[c.at], src, c.bytes);
+        }
     }
     return true;
 }
@@ -943,8 +1025,15 @@ bool Jit::keep_code_direct(Region& r, const DirectCodeSnap& snap) {
 void Jit::mark_code_page(uint64_t gpa) {
     const uint64_t page = gpa / kPage;
     if (code_page(gpa)) return;
-    if (page >= _code_pages.size()) _code_pages.resize(static_cast<size_t>(page + 1u));
-    _code_pages[static_cast<size_t>(page)] = 1;
+    if (page < _code_pages.size()) {
+        _code_pages[static_cast<size_t>(page)] = 1;
+    } else if (_code_page_cap == 0 && page < (1ull << 20)) {
+        _code_pages.resize(static_cast<size_t>(page + 1u), 0);
+        _code_pages[static_cast<size_t>(page)] = 1;
+        _i._state.page_map = _code_pages.data();
+    } else {
+        _high_code_pages.insert(page);
+    }
     _i._state.clear_stores(_i._state.tlb_is64);
 }
 
@@ -956,7 +1045,7 @@ bool Jit::has_code_bytes(uint64_t gpa, uint32_t bytes) const {
         const uint32_t pg = static_cast<uint32_t>(cur >> JitState::kPageShift);
         const uint32_t off = static_cast<uint32_t>(cur & (kPage - 1u));
         const uint32_t chunk = std::min<uint32_t>(bytes - done, kPage - off);
-        if (pg < _code_pages.size() && _code_pages[pg]) {
+        if (code_page(cur)) {
             if (const auto it = _page_bits.find(pg); it != _page_bits.end()) {
                 const auto& bits = it->second;
                 const uint32_t end = off + chunk - 1u, w0 = off >> 6, w1 = end >> 6;
@@ -1242,7 +1331,11 @@ bool Jit::enqueue_rejit(Region& r, bool set_no_bail, uint8_t target_tier) {
     if (!ensure_rejit_worker()) return false;
     {
         Guard g(_rejit_mutex);
-        if (rejit_queue_size_locked() >= kMaxRejitQueue) return true; // busy: keep running current tier without stalling
+        if (rejit_queue_size_locked() >= kMaxRejitQueue) {
+            // Back off before re-probing enter() / evict_dispatch() while async workers drain.
+            r.rejit_retry_at = r.executed + 20000u;
+            return true;
+        }
     }
     auto job = std::make_unique<RejitJob>();
     job->target = &r;
@@ -1308,6 +1401,7 @@ void Jit::install_completed() {
         if (!job->ok || !job->built.code) continue;
         if (r.code) {
             evict_dispatch(r);
+            retire_patch_links(r.code);
             _code_region.erase(r.code);
         }
         r.insns = std::move(job->built.insns);
@@ -1431,9 +1525,10 @@ void Jit::rejit_worker(uint32_t worker_id) {
             } else {
                 bool ready = true;
                 if (job->offload_explore) {
+                    std::unordered_map<uint64_t, std::array<uint8_t, kMaxInsn>> captured{};
                     ready = explore_with(job->built, job->max_insns, job->inline_max, job->snap.cs_limit, job->snap.fast_sys,
-                                         nullptr, read_snap_fn, &job->snap) &&
-                            keep_code_direct(job->built, job->snap);
+                                         nullptr, read_snap_fn, &job->snap, &captured) &&
+                            keep_code_direct(job->built, job->snap, &captured);
                 }
                 if (ready && __atomic_load_n(&_clear_gen, __ATOMIC_ACQUIRE) == job->clear_gen) {
                     CompileCache* const rcc = ensure_worker_cache(worker_id);
@@ -1484,13 +1579,14 @@ bool Jit::enter(Region& r) {
     if (__builtin_expect(__atomic_load_n(&_hot_arena_full, __ATOMIC_ACQUIRE) != 0, 0)) return clear(), false;
     const bool mode64 = r.shape.mode == 8;
     if (!r.code || (!mode64 && r.last > _i._g.cs.limit)) return false;
-    if (!r.no_bail && !r.rejit_pending && (r.shape.direct & 3u) == 3u && r.retries >= 16u) {
+    if (!r.no_bail && !r.rejit_pending && (r.shape.direct & 3u) == 3u && r.retries >= 16u && r.executed >= r.rejit_retry_at) {
         if (r.tier >= 2 && enqueue_rejit(r, true, r.tier)) {
             // Async Tier 2/3 no_bail re-JIT queued; keep running current code until ready.
         } else {
             r.no_bail = true;
             ++r.rejit_gen;
             evict_dispatch(r);
+            retire_patch_links(r.code);
             _code_region.erase(r.code);
             const int level = r.tier >= 3 ? 2 : r.tier == 2 ? 1 : -1;
             CodeArena& arena = level >= 1 ? _hot_arena : _cold_arena;
@@ -1507,10 +1603,10 @@ bool Jit::enter(Region& r) {
             }
         }
     }
-    if (r.tier == 2 && !r.rejit_pending && r.executed >= tier3_threshold(r)) {
+    if (r.tier == 2 && !r.rejit_pending && r.executed >= tier3_threshold(r) && r.executed >= r.rejit_retry_at) {
         (void)enqueue_rejit(r, false, 3);
     }
-    if (r.tier == 1 && !r.rejit_pending && r.executed >= tier2_threshold(r)) {
+    if (r.tier == 1 && !r.rejit_pending && r.executed >= tier2_threshold(r) && r.executed >= r.rejit_retry_at) {
         if (!enqueue_rejit(r, false, 2)) {
             // Synchronous fallback when background worker cannot be started.
             r.tier = 2;

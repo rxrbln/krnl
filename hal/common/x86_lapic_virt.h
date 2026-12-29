@@ -71,6 +71,9 @@ struct VirtLapic {
     uint64_t timer_deadline_tsc = 0;
     uint64_t timer_period_tsc = 0;
     uint64_t tsc_deadline = 0;
+    uint64_t tsc_offset = 0;
+
+    uint64_t guest_rdtsc() const { return lapic_rdtsc() + tsc_offset; }
 
     // Cross-vCPU synchronization & wakeup flags
     volatile uint32_t in_guest = 0;    // host CPU id + 1 while inside vCPU run loop
@@ -424,13 +427,14 @@ struct VirtIrqChip {
             while (mask != 0ULL) {
                 const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(mask));
                 mask &= mask - 1ULL;
+                if (bit > ~0u - base_id) continue;
                 if (VirtLapic* dst = by_id(base_id + bit)) {
                     (void)deliver_one(*dst, vec, mode, false, self);
                 }
             }
         };
         scan(mask_lo, min_apic_id);
-        scan(mask_hi, min_apic_id + 64u);
+        if (min_apic_id <= ~0u - 64u) scan(mask_hi, min_apic_id + 64u);
     }
 };
 
@@ -447,7 +451,7 @@ inline void VirtLapic::start_timer() {
     if (((lvt[kLvtTimer] >> 17) & 3u) == 1u && period_bus < min_bus) period_bus = min_bus;
     const uint64_t period_tsc = lapic_muldiv(period_bus, chip->tsc_hz, chip->bus_hz);
     timer_period_tsc = period_tsc;
-    const uint64_t now = lapic_rdtsc();
+    const uint64_t now = guest_rdtsc();
     const uint64_t delta = period_tsc ? period_tsc : 1u;
     timer_deadline_tsc = (~uint64_t{0} - now > delta) ? (now + delta) : ~uint64_t{0};
 }
@@ -456,7 +460,7 @@ inline void VirtLapic::tick_timer() {
     if (!chip) return;
     if (tsc_deadline_mode()) {
         if (tsc_deadline == 0ULL) return;
-        const uint64_t now = lapic_rdtsc();
+        const uint64_t now = guest_rdtsc();
         if (now >= tsc_deadline) {
             tsc_deadline = 0ULL;
             timer_deadline_tsc = 0ULL;
@@ -465,7 +469,7 @@ inline void VirtLapic::tick_timer() {
         return;
     }
     if (timer_deadline_tsc == 0ULL) return;
-    const uint64_t now = lapic_rdtsc();
+    const uint64_t now = guest_rdtsc();
     if (now < timer_deadline_tsc) return;
     if ((lvt[kLvtTimer] & hw::kApicLvtMasked) == 0u) raise(lvt[kLvtTimer] & 0xFFu, false);
     if (((lvt[kLvtTimer] >> 17) & 3u) == 1u && timer_init != 0u) {
@@ -493,7 +497,7 @@ inline uint64_t VirtLapic::next_deadline_ns() const {
     if (!chip || chip->tsc_hz == 0ULL) return 0ULL;
     const uint64_t dl = tsc_deadline_mode() ? tsc_deadline : timer_deadline_tsc;
     if (dl == 0ULL) return 0ULL;
-    const uint64_t now = lapic_rdtsc();
+    const uint64_t now = guest_rdtsc();
     if (dl <= now) return 1ULL;
     const uint64_t ns = lapic_muldiv(dl - now, 1'000'000'000ULL, chip->tsc_hz);
     return ns ? ns : 1ULL;
@@ -518,7 +522,7 @@ inline uint32_t VirtLapic::read_reg(uint32_t off) const {
     case hw::kApicTimerDiv: return timer_div;
     case hw::kApicTimerCount: {
         if (timer_deadline_tsc == 0ULL || tsc_deadline_mode() || !chip || chip->tsc_hz == 0ULL) return 0u;
-        const uint64_t now = lapic_rdtsc();
+        const uint64_t now = guest_rdtsc();
         if (timer_deadline_tsc <= now) return 0u;
         const uint64_t rem_bus = lapic_muldiv(timer_deadline_tsc - now, chip->bus_hz, chip->tsc_hz);
         const uint64_t cnt = rem_bus / divisor();
@@ -634,7 +638,7 @@ inline bool VirtLapic::write_msr(uint32_t msr, uint64_t val) {
         if (!tsc_deadline_mode()) return true;
         tsc_deadline = val;
         if (val == 0ULL) timer_deadline_tsc = 0ULL;
-        else if (val <= lapic_rdtsc()) tick_timer();
+        else if (val <= guest_rdtsc()) tick_timer();
         return true;
     }
     if (!x2() || msr < hw::kMsrX2Apic || msr >= hw::kMsrX2ApicEnd) return false;
@@ -644,7 +648,8 @@ inline bool VirtLapic::write_msr(uint32_t msr, uint64_t val) {
         reg == hw::kApicTimerCount || (reg >= hw::kApicIsr && reg < hw::kApicIrr + kWords * 16u)) {
         return false;
     }
-    if (reg == hw::kApicEoi && val != 0ULL) return false;
+    if (reg != hw::kApicIcrLow && (val >> 32) != 0ULL) return false;
+    if ((reg == hw::kApicEoi || reg == hw::kApicEsr) && val != 0ULL) return false;
     if (reg == hw::kApicIcrLow) icr_hi = static_cast<uint32_t>(val >> 32);
     write_reg(reg, static_cast<uint32_t>(val));
     return true;
@@ -660,11 +665,14 @@ inline bool is_lapic_msr(uint32_t msr) {
 }
 
 // Fire-and-forget VGA/OPL OUT port filter for kVmRunOutBuf batching (size 1 or 2, non-string OUT).
+// Note: 0x3C4 (Seq idx) and 0x3CE (GC idx) are only safe to batch at size 1 (index only), because
+// a 16-bit OUT writes 0x3C5/0x3CF data registers (Chain4 / Misc) that remap the A0000h VGA window.
 inline bool vm_out_port_batchable(uint32_t port, uint8_t size) {
     if (size != 1u && size != 2u) return false;
     if (port >= 0x3C6u && port <= 0x3C9u) return true; // VGA DAC
     if (port == 0x3D4u || port == 0x3D5u || port == 0x3B4u || port == 0x3B5u) return true; // VGA CRTC
-    if (port == 0x3C0u || port == 0x3C4u || port == 0x3CEu) return true; // VGA Attr / Seq idx / GC idx
+    if (port == 0x3C0u) return true; // VGA Attr
+    if ((port == 0x3C4u || port == 0x3CEu) && size == 1u) return true; // VGA Seq idx / GC idx only
     if (port == 0x388u || port == 0x389u || port == 0x228u || port == 0x229u) return true; // OPL2/3
     if (port >= 0x220u && port <= 0x223u) return true; // SB Pro OPL
     return false;

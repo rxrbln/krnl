@@ -146,7 +146,11 @@ org 0x100
         mov edx, 0x7FFFFFFF
         xms_error 0x89, 0xA0
         mov dx, 16
-        xms_error 0x10, 0xB1
+        xms 0x10
+        mov dx, bx
+        xms 0x11
+        mov dx, 0xFFFF
+        xms_error 0x10, 0xB0
         xms_error 0x77, 0x80
 
         step 8 ; all is given back

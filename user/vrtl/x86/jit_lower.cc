@@ -301,7 +301,8 @@ Block* Lowering::shared_chain() {
         const Value idx = _b.op(::Op::And, _b.op(::Op::Xor, rip, _b.op(::Op::ShrL, rip, _b.c(JitState::kDispatchShift))), _b.c(JitState::kDispatchSize - 1u));
         const Value entry = _b.op(::Op::Add, disp, _b.op(::Op::Shl, idx, _b.c(_b.wide ? 4u : 3u)));
         const Value tag = _b.load(sizeof(uintptr_t), entry);
-        const Value want = _mode64 ? rip : _b.op(::Op::Or, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
+        const Value want = _mode64 ? _b.op(::Op::Xor, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)))
+                                   : _b.op(::Op::Or, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
         Block* const non_sentinel = _b.block();
         _b.br(is(::Op::Eq, want, _b.word(-1)), miss, non_sentinel, RirBuilder::kNever);
         _b.bb = non_sentinel;
@@ -421,7 +422,8 @@ void Lowering::leave(Value rip, uint32_t chain_cost, bool is_ret) {
         Value ic_addr = nullptr;
         Value want = nullptr;
         auto compute_want = [&] {
-            want = _mode64 ? rip : _b.op(::Op::Or, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
+            want = _mode64 ? _b.op(::Op::Xor, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)))
+                           : _b.op(::Op::Or, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
             if (rip->op != ::Op::Const || (_mode64 ? const_rip == ~0ull : (!_b.wide && const_rip == 0xFFFFFFFFu))) {
                 Block* const non_sentinel = _b.block();
                 _b.br(is(::Op::Eq, want, _b.word(-1)), miss, non_sentinel, RirBuilder::kNever);
@@ -740,8 +742,10 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
             keep(4, offsetof(JitState, ras_top), next_top);
             const Value ras_base = _b.at(_state, static_cast<uint32_t>(offsetof(JitState, ras)));
             const Value ent = _b.op(::Op::Add, ras_base, _b.op(::Op::Shl, top, _b.c(_b.wide ? 4u : 3u)));
+            if (_fast_tier) return;
             const Value rrip = rip_const(ret_rip);
-            const Value rtag = _mode64 ? rrip : _b.op(::Op::Or, rrip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
+            const Value rtag = _mode64 ? _b.op(::Op::Xor, rrip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)))
+                                       : _b.op(::Op::Or, rrip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
             _b.store(sizeof(uintptr_t), ent, rtag);
             _b.store(sizeof(uintptr_t), _b.at(ent, static_cast<uint32_t>(offsetof(JitState::RasEntry, slot))),
                      _b.word(reinterpret_cast<intptr_t>(alloc_link(_region.base + ret_rip))));
@@ -783,7 +787,8 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
             const Value idx = _b.op(::Op::And, _b.op(::Op::Xor, to, _b.op(::Op::ShrL, to, _b.c(JitState::kDispatchShift))), _b.c(JitState::kDispatchSize - 1u));
             const Value entry = _b.op(::Op::Add, disp, _b.op(::Op::Shl, idx, _b.c(_b.wide ? 4u : 3u)));
             const Value tag = _b.load(sizeof(uintptr_t), entry);
-            const Value want = _mode64 ? to : _b.op(::Op::Or, to, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
+            const Value want = _mode64 ? _b.op(::Op::Xor, to, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)))
+                                       : _b.op(::Op::Or, to, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
             Block* const non_sentinel = _b.block();
             _b.br(is(::Op::Eq, want, _b.word(-1)), miss, non_sentinel, RirBuilder::kNever);
             _b.bb = non_sentinel;
@@ -1388,9 +1393,9 @@ void Lowering::analyze() {
             const Flow fl = region_flow(_region.insns[b.first + b.count - 1u].in);
             uint8_t live = 0;
             if (fl == Flow::kLeave) {
-                live = b.taken >= 0 ? in_live[static_cast<size_t>(b.taken)]
-                     : b.next >= 0  ? in_live[static_cast<size_t>(b.next)]
-                                    : kAllFlags;
+                // An inlined CALL has b.taken >= 0 (unconditional), whereas an inlined RET
+                // has b.next >= 0 AND a dynamic miss_ret exit edge where all flags are live.
+                live = b.taken >= 0 ? in_live[static_cast<size_t>(b.taken)] : kAllFlags;
             } else {
                 if (fl == Flow::kBranch || fl == Flow::kJump) live |= b.taken < 0 ? kAllFlags : in_live[static_cast<size_t>(b.taken)];
                 if (fl == Flow::kBranch || fl == Flow::kPlain) live |= b.next < 0 ? kAllFlags : in_live[static_cast<size_t>(b.next)];
@@ -2743,7 +2748,7 @@ bool compile(Region& r, int opt_level, CodeArena* arena, Jit* jit, CompileCache*
     m.sigs.push(std::move(csig));
     Mutex* const arena_mtx = sink ? sink->arena_mutex : nullptr;
     bool can_patch = false;
-    if (kUseCCJit && arena && (jit != nullptr || (sink && sink->alloc_link != nullptr)) && out_patch_links != nullptr) {
+    if (kUseCCJit && opt_level > 0 && arena && (jit != nullptr || (sink && sink->alloc_link != nullptr)) && out_patch_links != nullptr) {
         if (arena_mtx) arena_mtx->lock();
         can_patch = !arena->unavailable && !arena->full() &&
                     arena->total_bytes + (256u << 10) <= CodeArena::kMaxBytes && arena->dual_mapped();
@@ -2788,6 +2793,8 @@ bool compile(Region& r, int opt_level, CodeArena* arena, Jit* jit, CompileCache*
         if (arena_mtx) arena_mtx->unlock();
         if (al == ArenaLoad::kOk) {
             set_entry(fn_addr, fn_gp);
+            if (out_patch_links)
+                for (PatchLink& pl : *out_patch_links) pl.owner_code = r.code;
             r.image.reset();
             return r.code != nullptr;
         }

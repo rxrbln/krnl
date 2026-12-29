@@ -1813,7 +1813,6 @@ bool vm_query_op(abi::VmCaps* out) {
                     abi::kVmCapIoEvent | abi::kVmCapLapic;
         if (g_amd_svm.npt_available) out->caps |= abi::kVmCapNestedPaging;
         if (g_xsave_mask != 0ULL) out->caps |= abi::kVmCapXsave;
-        if (g_amd_svm.avic_available) out->caps |= abi::kVmCapAvic;
         out->revision = g_amd_svm.svm_rev;
         out->max_vcpus = ~0u;
         out->max_gpa = 1ULL << 48;
@@ -1825,7 +1824,6 @@ bool vm_query_op(abi::VmCaps* out) {
                     abi::kVmCapIoEvent | abi::kVmCapLapic;
         if (g_intel_vmx.ept_available) out->caps |= abi::kVmCapNestedPaging;
         if (g_xsave_mask != 0ULL && (g_intel_vmx.cr4_fixed1 & hw::kCr4Osxsave) != 0ULL) out->caps |= abi::kVmCapXsave;
-        if (g_intel_vmx.apicv_available) out->caps |= abi::kVmCapAvic;
         out->revision = g_intel_vmx.vmcs_rev;
         out->max_vcpus = ~0u;
         out->max_gpa = 1ULL << 48;
@@ -2453,7 +2451,7 @@ uint32_t user32_emulate_pm_gp(User32Vm& vm, abi::VmExit* out) {
     return 2u;
 }
 
-bool user32_run(User32Vm& vm, bool window, abi::VmExit* out) {
+bool user32_run(User32Vm& vm, bool window, abi::VmExit* out, uint32_t* deferred_host_vec = nullptr) {
     Cpu& me = this_cpu();
     uint64_t host_cr3 = 0;
     asm volatile("mov %%cr3, %0" : "=r"(host_cr3));
@@ -2598,10 +2596,17 @@ bool user32_run(User32Vm& vm, bool window, abi::VmExit* out) {
             }
             cr0_clear_ts(me);
             ensure_hw_xcr0(me, g_xsave_mask);
-            fpu_restore_mask(vcpu_fpu_area(vm), kGuestFpuMask);
+            // Restore full host XSAVE mask so hardware init-optimization zeroes YMM/ZMM/opmask
+            // components not enabled for this guest instead of leaking prior host/VM registers.
+            fpu_restore_mask(vcpu_fpu_area(vm), g_xsave_mask ? g_xsave_mask : kGuestFpuMask);
             me.fpu_vcpu = &vm;
             __atomic_store_n(&vcpu_fpu_cpu(vm), static_cast<int32_t>(me.id), __ATOMIC_RELEASE);
             continue;
+        }
+        if (f->vector == hw::kVecNmi || f->vector == hw::kVecDf || f->vector == hw::kVecMc) {
+            if (deferred_host_vec) *deferred_host_vec = static_cast<uint32_t>(f->vector);
+            out->reason = abi::kVmExitIntr;
+            return true;
         }
         if (f->vector == 0x80u) {
             vm.regs.rip = (vm.regs.rip - 2u) & 0xFFFFFFFFULL;
@@ -2662,7 +2667,12 @@ bool user32_run_op(User32Vm& vm, abi::VmRun* run) {
         vm.regs.rip = run->rip & 0xFFFFFFFFULL;
     }
     if (run->event & abi::kVmEventValid) return false;
-    const bool ok = user32_run(vm, (run->flags & abi::kVmRunIrqWindow) != 0, &run->exit);
+    uint32_t deferred_host_vec = 0u;
+    const bool ok = user32_run(vm, (run->flags & abi::kVmRunIrqWindow) != 0, &run->exit, &deferred_host_vec);
+    // User32Guard has restored host IDT/GDT/CR3/GS; deliver deferred host NMI/#MC and pending IRQs/IPIs.
+    if (deferred_host_vec == hw::kVecNmi) asm volatile("int $2");
+    else if (deferred_host_vec == hw::kVecMc) asm volatile("int $18");
+    (void)drain_user32_pending(this_cpu());
     run->rax = vm.regs.rax;
     run->rbx = vm.regs.rbx;
     run->rcx = vm.regs.rcx;
@@ -2823,7 +2833,9 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
             }
         }
         ensure_hw_xcr0(me, g_xsave_mask);
-        fpu_restore_mask(vcpu_fpu_area(v), vcpu_fpu_mask(v));
+        // Restore full host XSAVE mask so hardware init-optimization zeroes untouched YMM/ZMM/opmask
+        // components instead of leaking host or cross-VM register state into the guest.
+        fpu_restore_mask(vcpu_fpu_area(v), g_xsave_mask ? g_xsave_mask : vcpu_fpu_mask(v));
         me.fpu_vcpu = &v;
         __atomic_store_n(&vcpu_fpu_cpu(v), static_cast<int32_t>(me.id), __ATOMIC_RELEASE);
         cr0_set_ts(me);

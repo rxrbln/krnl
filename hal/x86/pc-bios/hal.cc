@@ -1337,6 +1337,7 @@ inline void set_cpu_ts(Cpu& me, bool on) {
 }
 
 void (*g_vm86_fpu_flush)(Cpu& me, bool restore_host) = nullptr;
+void (*g_vm86_fpu_flush_cpu)(int32_t target_cpu) = nullptr;
 
 inline void vmx_restore_user_msrs(Cpu& me) {
     if (__builtin_expect(me.vmx_vpids.tsc_aux_dirty, 0)) {
@@ -1769,6 +1770,9 @@ int32_t suspend_s3(uint32_t wake_secs) {
         return -1;
     }
 
+    for (uint32_t c = 1; c < g_cpu.count(); ++c) {
+        if ((g_cpu[c].fpu_vm || g_cpu[c].fpu_vcpu) && g_vm86_fpu_flush_cpu) g_vm86_fpu_flush_cpu(static_cast<int32_t>(c));
+    }
     asm volatile("cli" ::: "memory");
     stop_vmx_for_kexec();
     if ((g_cpu[0].fpu_vm || g_cpu[0].fpu_vcpu) && g_vm86_fpu_flush) g_vm86_fpu_flush(g_cpu[0], true);
@@ -1921,6 +1925,9 @@ uint64_t hibernate_id() {
 
 int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec), void* ctx) {
     if (this_cpu().id != 0 || !cb) return -1;
+    for (uint32_t c = 1; c < g_cpu.count(); ++c) {
+        if ((g_cpu[c].fpu_vm || g_cpu[c].fpu_vcpu) && g_vm86_fpu_flush_cpu) g_vm86_fpu_flush_cpu(static_cast<int32_t>(c));
+    }
     asm volatile("cli" ::: "memory");
     stop_vmx_for_kexec();
     if ((g_cpu[0].fpu_vm || g_cpu[0].fpu_vcpu) && g_vm86_fpu_flush) g_vm86_fpu_flush(g_cpu[0], true);
@@ -3077,7 +3084,13 @@ bool vm86_run(Vm86Vm& vm, bool window, bool trap_dpmi_ints, bool fast_dpmi_int31
             set_cpu_ts(me, me.fpu_vm != &vm);
         }
         const uint32_t entry_eip = vm.regs.eip, entry_cs = vm.regs.cs;
+        // With TF=1, Ring-3 SYSENTER clears IF/VM but leaves TF=1 so a Ring-0 #DB fires on
+        // Cpu::stack before hal_sysenter_entry runs, corrupting live vm86_run frames. Temporarily
+        // clearing IA32_SYSENTER_CS forces SYSENTER to #GP(0) in Ring-3 instead (0 cost when TF=0).
+        const bool mask_sysenter = g_fast_syscall == FastSyscall::kSysenter && (enter_eflags & hw::kEflagsTf) != 0u;
+        if (mask_sysenter) asm volatile("wrmsr" : : "c"(hw::kMsrSysenterCs), "a"(0u), "d"(0u) : "memory");
         Vm86TrapFrame* f = hal_vm86_enter(&vm.regs, &me.vm86_host_esp, espfix_ss);
+        if (mask_sysenter) asm volatile("wrmsr" : : "c"(hw::kMsrSysenterCs), "a"(0x08u), "d"(0u) : "memory");
         if (!f) {
             me.sysenter_tf = false;
             out->reason = abi::kVmExitFault;
@@ -3111,13 +3124,16 @@ bool vm86_run(Vm86Vm& vm, bool window, bool trap_dpmi_ints, bool fast_dpmi_int31
         if (f->vector == hw::kVecNm && me.fpu_vm != &vm) {
             const int32_t owner = __atomic_load_n(&vm.fpu_cpu, __ATOMIC_ACQUIRE);
             if (owner >= 0 && owner != static_cast<int32_t>(me.id)) vm86_fpu_flush_cpu(owner);
+            uint32_t irq_flags = 0u;
+            asm volatile("pushfl; popl %0; cli" : "=r"(irq_flags) :: "memory");
             set_cpu_ts(me, false);
             if (me.fpu_vm || me.fpu_vcpu) vm86_fpu_flush_local(me, false);
             else ctx_store(me.ctx);
             fpu_restore(vm.fpu);
-            g_vm86_fpu_flush = vm86_fpu_flush_local;
+            g_vm86_fpu_flush = vm86_fpu_flush_local; g_vm86_fpu_flush_cpu = vm86_fpu_flush_cpu;
             me.fpu_vm = &vm;
             __atomic_store_n(&vm.fpu_cpu, static_cast<int32_t>(me.id), __ATOMIC_RELEASE);
+            if (irq_flags & hw::kEflagsIf) asm volatile("sti" ::: "memory");
             continue;
         }
         if (f->vector == kVecSyscall && !real) { // the gate that ring 3 may use: tell it like the other INT n
@@ -3405,14 +3421,17 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
     if (me.fpu_vcpu != &vcpu) {
         const int32_t owner = __atomic_load_n(&vmx_fpu_cpu(vcpu), __ATOMIC_ACQUIRE);
         if (owner >= 0 && owner != static_cast<int32_t>(me.id)) vm86_fpu_flush_cpu(owner);
+        uint32_t irq_flags = 0u;
+        asm volatile("pushfl; popl %0; cli" : "=r"(irq_flags) :: "memory");
         if (me.fpu_vcpu || me.fpu_vm) vm86_fpu_flush_local(me, false);
         else ctx_store(me.ctx);
         set_cpu_ts(me, false);
         fpu_restore(g_vmx.at<uint8_t>(vcpu.fpu_pa));
-        g_vm86_fpu_flush = vm86_fpu_flush_local;
+        g_vm86_fpu_flush = vm86_fpu_flush_local; g_vm86_fpu_flush_cpu = vm86_fpu_flush_cpu;
         me.fpu_vcpu = &vcpu;
         __atomic_store_n(&vmx_fpu_cpu(vcpu), static_cast<int32_t>(me.id), __ATOMIC_RELEASE);
         set_cpu_ts(me, true);
+        if (irq_flags & hw::kEflagsIf) asm volatile("sti" ::: "memory");
     }
     asm volatile("mov %w0, %%fs; mov %w0, %%gs" : : "r"(0x10u));
     const bool ok = g_vmx.run(vcpu, me.id, me.vmx_vpids, me.loaded_vmcs_pa, 0, run, me.guest_tsc_offset, me.tss_io_open);

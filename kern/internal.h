@@ -1704,6 +1704,7 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe);
 int32_t handle_shm_clone(Task* t, const abi::Sqe& sqe);
 int32_t shm_cow_break(uint32_t shm_id, size_t page, hal::PhysAddr* out_pa);
 void vm_cow_protect_shm(uint32_t shm_id);
+bool vm_has_dma_shm(uint32_t shm_id);
 void invalidate_pinned_rings(Task& leader, hal::VirtAddr start, hal::VirtAddr end);
 int32_t handle_shm_map(Task* t, const abi::Sqe& sqe);
 int32_t handle_shm_unmap(Task* t, const abi::Sqe& sqe);

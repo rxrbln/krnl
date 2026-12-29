@@ -1183,8 +1183,8 @@ bool Interpreter::step_0f(const Insn& in) {
         else if (n == 4) set_reg(in.reg, n, in.rex, reg(in.reg, n, in.rex));
     } else if ((op & 0xF8u) == 0xC8) {
         const uint64_t v = gpr(in.rm);
-        if (n == 2) return false;
-        set_reg(in.rm, n, true, n == 8 ? __builtin_bswap64(v) : __builtin_bswap32(static_cast<uint32_t>(v)));
+        // Intel SDM: BSWAP with 16-bit operand size yields undefined result (zeroes low 16 bits on x86).
+        set_reg(in.rm, n, true, n == 8 ? __builtin_bswap64(v) : n == 4 ? __builtin_bswap32(static_cast<uint32_t>(v)) : 0u);
     } else if ((op >= 0x10 && op <= 0x17) || (op >= 0x28 && op <= 0x2F) || (op >= 0x50 && op <= 0x77) ||
                op == 0x7C || op == 0x7D || op == 0x7E || op == 0x7F ||
                op == 0xC2 || op == 0xC4 || op == 0xC5 || op == 0xC6 || (op >= 0xD0 && op <= 0xFF)) {
@@ -1483,8 +1483,9 @@ bool Interpreter::step_0f(const Insn& in) {
                     if (_mode == 8 && !(_g.cr4 & kCr4Pcide) && (v >> 52)) return raise_fault(kVecGp, true, 0);
                     _g.cr3 = _mode == 8 ? v : (v & 0xFFFFFFFFu);
                 } else if (cr == 4) {
-                    constexpr uint64_t kCr4Allowed = 0x00310FFFull; // VME..UMIP, FSGSBASE, SMEP, SMAP
+                    constexpr uint64_t kCr4Allowed = 0x00370FFFull; // VME..UMIP, FSGSBASE, PCIDE, OSXSAVE, SMEP, SMAP
                     if (v & ~kCr4Allowed) return raise_fault(kVecGp, true, 0);
+                    if ((v & kCr4Pcide) && !(_g.efer & kEferLma)) return raise_fault(kVecGp, true, 0);
                     if ((_g.efer & kEferLma) && !(v & kCr4Pae)) return raise_fault(kVecGp, true, 0);
                     _g.cr4 = v;
                 } else if (cr == 8 && _mode == 8) {
@@ -1698,10 +1699,14 @@ bool Interpreter::step_0f(const Insn& in) {
         }
         case 0xA4: case 0xA5: case 0xAC: case 0xAD: {
             const Operand o = operand(in, n, true);
-            const uint32_t count = static_cast<uint32_t>(op & 1u ? _g.rcx : static_cast<uint64_t>(in.imm)) & (n == 8 ? 63u : 31u);
-            if (count > n * 8u) return false;
+            uint32_t count = static_cast<uint32_t>(op & 1u ? _g.rcx : static_cast<uint64_t>(in.imm)) & (n == 8 ? 63u : 31u);
             const uint64_t v = get(o, n, in.rex);
-            if (count && _ok) put(o, n, in.rex, alu.shift_double(op & 8u, v, reg(in.reg, n, in.rex), count));
+            if (count && _ok) {
+                const uint32_t bits = n * 8u;
+                // Intel SDM: 16-bit SHLD/SHRD with count > 16 is architecturally undefined (wraps mod 16 on modern x86).
+                if (count > bits) count %= bits;
+                if (count) put(o, n, in.rex, alu.shift_double(op & 8u, v, reg(in.reg, n, in.rex), count));
+            }
             break;
         }
         case 0xAF: {

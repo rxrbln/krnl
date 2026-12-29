@@ -445,7 +445,9 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v, uint64_t& now) {
     };
     if (port >= 0x100u) {
         if (Vga::has(port)) {
-            const uint64_t t = in && (port == kVgaStatus || port == kVgaStatus - (kVgaColorFirst - kVgaFirst)) ? get_now() : 0;
+            const bool need_now = (in && (port == kVgaStatus || port == kVgaStatus - (kVgaColorFirst - kVgaFirst))) ||
+                                  (!in && (port == kVgaAttrIndex || port == kVgaCrtcData || port == kVgaCrtcData - (kVgaColorFirst - kVgaFirst)) && _vga.pel_pan_active());
+            const uint64_t t = need_now ? get_now() : 0;
             _vga.io(port, in, v, t);
             return true;
         }

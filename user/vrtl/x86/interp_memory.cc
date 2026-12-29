@@ -389,7 +389,7 @@ void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
                 const bool hits = _jit.has_code_bytes(p->gpa + at, n);
                 if (hits && _state.region && Jit::overlaps(*_state.region, p->host + at, n)) _region_changed = true;
                 memcpy(p->host + at, src, n);
-                if (hits) _jit.invalidate_page(p->gpa + at);
+                if (hits) _jit.invalidate_range(p->gpa + at, n);
             }
         } else if (p->planes) {
             _device = true;
@@ -462,13 +462,14 @@ void Interpreter::invlpg(uint64_t va) {
     }
     if (_large_overflow || (large_idx >= 0 && _large[large_idx].mask > ((1ull << 21) - 1u))) {
         flush_tlb(false);
+        _jit.invalidate_verified();
     } else if (large_idx >= 0) {
         const uint64_t base = _large[large_idx].base;
         _large[large_idx] = _large[--_large_count];
-        if (!_pages[0].empty()) {
-            const uint32_t start = static_cast<uint32_t>(base >> JitState::kPageShift);
-            for (uint32_t k = 0; k < 512u; ++k) {
-                const uint64_t pva = base + (uint64_t{k} << JitState::kPageShift);
+        for (uint32_t k = 0; k < 512u; ++k) {
+            const uint64_t pva = base + (uint64_t{k} << JitState::kPageShift);
+            if (!_pages[0].empty()) {
+                const uint32_t start = static_cast<uint32_t>(base >> JitState::kPageShift);
                 const uint32_t idx = (start + k) & (kPages - 1u);
                 if (_pages[0][idx].va == pva) _pages[0][idx] = Page{};
                 if (_pages[1][idx].va == pva) _pages[1][idx] = Page{};
@@ -482,7 +483,10 @@ void Interpreter::invlpg(uint64_t va) {
                     if (_state.tlb[1][idx].load == tag) _state.tlb[1][idx] = JitState::Line{};
                 }
             }
+            uint64_t old_gpa_pg = 0;
+            if (_jit.code_va_gpa(pva, old_gpa_pg)) _jit.invalidate_page(old_gpa_pg << JitState::kPageShift);
         }
+        return;
     } else if (!_pages[0].empty()) {
         const uint32_t idx = JitState::line_index(static_cast<uint32_t>(va));
         if (_pages[0][idx].va == va) _pages[0][idx] = Page{};
@@ -498,13 +502,8 @@ void Interpreter::invlpg(uint64_t va) {
     }
     uint64_t old_gpa_pg = 0;
     if (_jit.code_va_gpa(va, old_gpa_pg)) {
-        uint64_t new_gpa = 0;
-        const bool prev_sup = _supervisor, prev_pf = _pf_fault;
-        _supervisor = true;
-        const bool ok = translate(va, false, new_gpa, nullptr, true);
-        _supervisor = prev_sup, _pf_fault = prev_pf;
-        if (!ok || (new_gpa >> JitState::kPageShift) != old_gpa_pg)
-            _jit.invalidate_page(old_gpa_pg << JitState::kPageShift);
+        // Invalidate unconditionally on code-page INVLPG so U/S, NX, and multi-CR3 permission changes take effect.
+        _jit.invalidate_page(old_gpa_pg << JitState::kPageShift);
     }
 }
 

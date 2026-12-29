@@ -235,6 +235,9 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             set_real_seg(which, sel);
             return true;
         }
+        // In 32-bit protected mode (e.g. i386 Linux TLS), GDT entries for FS/GS can be
+        // updated in place and reloaded with the same selector; always fall back to load_seg().
+        if (which == 4 || which == 5) return false;
         Block* const same = _b.block();
         _b.br(is(::Op::Eq, sel, kept(2, offsetof(JitState, g) + kSegOff[which])), same, retry(), RirBuilder::kAlways);
         _b.bb = same;
@@ -273,7 +276,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         return true;
     }
     case 0xFA: case 0xFB: {
-        const Value cpl = _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, cs) + offsetof(abi::x86::VmSeg, attrib)), _b.c(5)), _b.c(3));
+        const Value cpl = _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, ss) + offsetof(abi::x86::VmSeg, attrib)), _b.c(5)), _b.c(3));
         const Value ok = op == 0xFB
             ? _b.op(::Op::And, is(::Op::Eq, cpl, _b.c(0)), is(::Op::Eq, kept(4, offsetof(JitState, irq_pending)), _b.c(0)))
             : is(::Op::Eq, cpl, _b.c(0));
@@ -317,6 +320,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             const uint32_t total = 8u * bytes;
             const Value new_sp = stack(-static_cast<int32_t>(total));
             const Value addr = access(kSs, new_sp, total, true, retry());
+            invalidate_cw_mem();
             for (uint32_t i = 0; i < 8; ++i) _b.store(bytes, _b.at(addr, (7u - i) * bytes), vals[i]);
             set_reg(kSp, _shape.stack, new_sp, true);
             return true;
@@ -503,7 +507,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             set_flags({});
             return true;
         }
-        const Value cpl = _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, cs) + offsetof(abi::x86::VmSeg, attrib)), _b.c(5)), _b.c(3));
+        const Value cpl = _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, ss) + offsetof(abi::x86::VmSeg, attrib)), _b.c(5)), _b.c(3));
         const Value ring0 = is(::Op::Eq, cpl, _b.c(0));
         Value priv_ok = ring0;
         if (!_mode64 && (_shape.direct & 3u) == 3u) {
@@ -624,6 +628,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             } else {
                 _b.add(_b.f->newInst(::Op::MemSet, IT_VOID, _b.bb, IRFunc::zeroLoc, dst_host, val_byte, byte_count));
             }
+            invalidate_cw_mem();
             fast_di = _mode64 ? _b.op(::Op::Add, orig_di, byte_count) : _b.zext(_b.op(::Op::Add, orig_di, byte_count), 4);
             fast_cx = _mode64 ? _b.c64(0) : _b.c(0);
             _b.br(done);
@@ -672,6 +677,8 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         set_reg(kCx, gb, res_cx, true);
         for (AddrCache& c : _env.addrs) c = AddrCache{};
         _env.hoist_ok = 0;
+        _env.no_hoist = true;
+        invalidate_cw_mem();
         return true;
     }
     case 0xA6: case 0xA7: case 0xAE: case 0xAF: {
@@ -1144,7 +1151,7 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
     switch (op) {
     case 0x01: {
         if ((in.reg & 7u) != 7) return false;
-        const Value cpl = _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, cs) + offsetof(abi::x86::VmSeg, attrib)), _b.c(5)), _b.c(3));
+        const Value cpl = _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, ss) + offsetof(abi::x86::VmSeg, attrib)), _b.c(5)), _b.c(3));
         Block* const ring0 = _b.block();
         _b.br(is(::Op::Eq, cpl, _b.c(0)), ring0, retry(), RirBuilder::kAlways);
         _b.bb = ring0;
@@ -1165,11 +1172,12 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
         _b.bb = cont;
         for (AddrCache& c : _env.addrs) c = AddrCache{};
         _env.hoist_ok = 0;
+        _env.no_hoist = true;
         return true;
     }
     case 0x20: {
         if (in.mod != 3 || in.reg != 2) return false;
-        const Value cpl = _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, cs) + offsetof(abi::x86::VmSeg, attrib)), _b.c(5)), _b.c(3));
+        const Value cpl = _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, ss) + offsetof(abi::x86::VmSeg, attrib)), _b.c(5)), _b.c(3));
         Block* const ring0 = _b.block();
         _b.br(is(::Op::Eq, cpl, _b.c(0)), ring0, retry(), RirBuilder::kAlways);
         _b.bb = ring0;
@@ -1189,17 +1197,10 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
         return true;
     }
     case 0xA1: case 0xA9: {
-        const size_t off = op == 0xA1 ? offsetof(abi::x86::VmRegs, fs) : offsetof(abi::x86::VmRegs, gs);
+        if (!(_shape.direct & 64u)) return false; // protected mode FS/GS POP must reload GDT descriptor
         const Value sp = stack(0), sel = _b.zext(load(kSs, sp, bytes), 2);
-        if (_shape.direct & 64u) {
-            set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)), true);
-            set_real_seg(op == 0xA1 ? kFs : kGs, sel);
-            return true;
-        }
-        Block* const same = _b.block();
-        _b.br(is(::Op::Eq, sel, kept(2, offsetof(JitState, g) + off)), same, retry(), RirBuilder::kAlways);
-        _b.bb = same;
         set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)), true);
+        set_real_seg(op == 0xA1 ? kFs : kGs, sel);
         return true;
     }
     case 0xA4: case 0xAC:

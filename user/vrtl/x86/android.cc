@@ -285,11 +285,14 @@ private:
     }
 
     void drain_in() {
+        static constexpr size_t kMaxInBuf = 256u * 1024u;
         uint8_t buf[4096];
-        for (;;) {
-            const ssize_t n = read(_from, buf, sizeof(buf));
+        for (size_t got = 0; got < kMaxInBuf && _in.size() < kMaxInBuf;) {
+            const size_t want = std::min(sizeof(buf), kMaxInBuf - _in.size());
+            const ssize_t n = read(_from, buf, want);
             if (n <= 0) break;
             _in.append(buf, static_cast<size_t>(n));
+            got += static_cast<size_t>(n);
         }
         while (_in.size() >= sizeof(AndroidMsgHeader)) {
             AndroidMsgHeader h{};
@@ -407,7 +410,8 @@ struct AndroidConfig {
                 const size_t colon = v.rfind(':');
                 const std::string host_dir = colon == v.npos ? std::string(v) : std::string(v.substr(0, colon));
                 if (host_dir.empty()) return bad_option(name, value), false;
-                shares.push_back({"host", host_dir, ro});
+                const std::string tag = "host" + std::to_string(shares.size());
+                shares.push_back({tag, host_dir, ro});
             } else if (parse_switch(name, "keep", keep) || parse_switch(name, "verbose", verbose) || net.parse(name, value)) {
                 continue;
             } else {
@@ -546,6 +550,11 @@ int run_android(int argc, char** argv) {
     // Load kernel + initrd from --boot-img (ANDROID! v0-v4) or explicit/default files.
     Image boot_file, kernel_file, initrd_file;
     Image kernel_view, initrd_view;
+    struct ViewGuard {
+        Image& k;
+        Image& i;
+        ~ViewGuard() { k.data = nullptr; k.size = 0; i.data = nullptr; i.size = 0; }
+    } view_guard{kernel_view, initrd_view};
     std::string boot_cmdline;
     bool using_boot_img = false;
 

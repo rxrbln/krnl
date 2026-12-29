@@ -72,9 +72,14 @@ struct BitReader {
     }
 
     void align_byte() {
+        // Rewind any already-buffered whole bytes back into the byte stream so stored
+        // DEFLATE blocks (RFC 1951 sec 3.2.4) read LEN/NLEN immediately after the pad bits.
         const int drop = bits & 7;
         buf >>= drop;
         bits -= drop;
+        pos -= static_cast<size_t>(bits >> 3);
+        buf = 0;
+        bits = 0;
     }
 };
 
@@ -195,17 +200,23 @@ void append_utf8(std::string& out, uint32_t cp) {
 }
 
 bool parse_string_pool(const uint8_t* chunk, size_t chunk_size, std::vector<std::string>& pool) {
+    static constexpr size_t kMaxPoolBytes = 16u << 20;
     if (chunk_size < 28u) return false;
     const uint32_t str_count = rd32(chunk + 8);
     const uint32_t flags = rd32(chunk + 16);
     const uint32_t strings_start = rd32(chunk + 20);
     if (str_count > 131072u || strings_start > chunk_size) return false;
-    if (28u + static_cast<size_t>(str_count) * 4u > strings_start) return false;
+    if (strings_start < 28u || static_cast<size_t>(str_count) > (strings_start - 28u) / 4u) return false;
     const bool is_utf8 = (flags & kStringPoolUtf8Flag) != 0u;
     pool.clear();
     pool.reserve(str_count);
+    size_t total_bytes = 0;
     for (uint32_t i = 0; i < str_count; ++i) {
         const uint32_t off = rd32(chunk + 28u + static_cast<size_t>(i) * 4u);
+        if (off > chunk_size - strings_start) {
+            pool.emplace_back();
+            continue;
+        }
         size_t at = static_cast<size_t>(strings_start) + off;
         if (at >= chunk_size) {
             pool.emplace_back();
@@ -223,21 +234,24 @@ bool parse_string_pool(const uint8_t* chunk, size_t chunk_size, std::vector<std:
                 if (at >= chunk_size) { pool.emplace_back(); continue; }
                 blen = ((blen & 0x7Fu) << 8) | chunk[at++];
             }
-            if (at + blen > chunk_size) blen = static_cast<uint32_t>(chunk_size - at);
+            if (blen > chunk_size - at) blen = static_cast<uint32_t>(chunk_size - at);
+            if (blen > kMaxPoolBytes - total_bytes) return false;
             s.assign(reinterpret_cast<const char*>(chunk + at), blen);
         } else {
-            if (at + 2u > chunk_size) { pool.emplace_back(); continue; }
+            if (chunk_size - at < 2u) { pool.emplace_back(); continue; }
             uint32_t ulen = rd16(chunk + at);
             at += 2u;
             if (ulen & 0x8000u) {
-                if (at + 2u > chunk_size) { pool.emplace_back(); continue; }
+                if (chunk_size - at < 2u) { pool.emplace_back(); continue; }
                 ulen = ((ulen & 0x7FFFu) << 16) | rd16(chunk + at);
                 at += 2u;
             }
-            for (uint32_t k = 0; k < ulen && at + 2u <= chunk_size; ++k, at += 2u) {
+            for (uint32_t k = 0; k < ulen && chunk_size - at >= 2u; ++k, at += 2u) {
                 append_utf8(s, rd16(chunk + at));
+                if (s.size() > kMaxPoolBytes - total_bytes) return false;
             }
         }
+        total_bytes += s.size();
         pool.push_back(std::move(s));
     }
     return true;
@@ -259,11 +273,11 @@ bool parse_axml_manifest(const uint8_t* buf, size_t size, ApkInfo& out) {
     bool saw_main_action = false, saw_launcher_cat = false;
     std::string cur_activity;
 
-    while (pos + 8u <= end) {
+    while (end - pos >= 8u) {
         const uint16_t type = rd16(buf + pos);
         const uint16_t hdr_size = rd16(buf + pos + 2);
         const uint32_t chunk_size = rd32(buf + pos + 4);
-        if (chunk_size < 8u || hdr_size < 8u || pos + chunk_size > end) break;
+        if (chunk_size < 8u || hdr_size < 8u || chunk_size > end - pos) break;
 
         if (type == kResStringPoolType) {
             (void)parse_string_pool(buf + pos, chunk_size, pool);
@@ -274,12 +288,14 @@ bool parse_axml_manifest(const uint8_t* buf, size_t size, ApkInfo& out) {
             const uint16_t attr_count = rd16(buf + pos + 28);
             const std::string tag = str_at(pool, name_idx);
 
+            const size_t chunk_end = pos + chunk_size;
             const size_t attrs_base = pos + 16u + attr_start;
             auto each_attr = [&](auto&& fn) {
-                if (attr_size < 20u) return;
+                if (attr_size < 20u || attrs_base > chunk_end) return;
                 for (uint16_t i = 0; i < attr_count; ++i) {
-                    const size_t a = attrs_base + static_cast<size_t>(i) * attr_size;
-                    if (a + 20u > pos + chunk_size) break;
+                    const size_t off_i = static_cast<size_t>(i) * attr_size;
+                    if (off_i > chunk_end - attrs_base || chunk_end - (attrs_base + off_i) < 20u) break;
+                    const size_t a = attrs_base + off_i;
                     const uint32_t aname = rd32(buf + a + 4);
                     const uint32_t raw_str = rd32(buf + a + 8);
                     const uint8_t vtype = buf[a + 15];
@@ -409,11 +425,11 @@ bool inflate_raw(const uint8_t* src, size_t src_len, std::vector<uint8_t>& dst, 
         if (!br.read(1, bfinal) || !br.read(2, btype)) return false;
         if (btype == 0u) {
             br.align_byte();
-            if (br.pos + 4u > br.len) return false;
+            if (br.len - br.pos < 4u) return false;
             const uint16_t len = rd16(br.src + br.pos);
             const uint16_t nlen = rd16(br.src + br.pos + 2);
             br.pos += 4u;
-            if ((len ^ nlen) != 0xFFFFu || br.pos + len > br.len || dst.size() + len > max_out) return false;
+            if ((len ^ nlen) != 0xFFFFu || len > br.len - br.pos || len > max_out - dst.size()) return false;
             dst.insert(dst.end(), br.src + br.pos, br.src + br.pos + len);
             br.pos += len;
         } else if (btype == 1u) {
@@ -563,8 +579,12 @@ bool inspect_apk(const uint8_t* data, size_t size, ApkInfo& out, std::string* er
     }
     const size_t lfh_nlen = rd16(data + man_lho + 26);
     const size_t lfh_elen = rd16(data + man_lho + 28);
+    if (30u + lfh_nlen + lfh_elen > size - man_lho) {
+        if (err) *err = "AndroidManifest.xml payload out of bounds";
+        return false;
+    }
     const size_t payload_off = static_cast<size_t>(man_lho) + 30u + lfh_nlen + lfh_elen;
-    if (payload_off > size || man_comp_size > size - payload_off) {
+    if (man_comp_size > size - payload_off) {
         if (err) *err = "AndroidManifest.xml payload out of bounds";
         return false;
     }
@@ -572,11 +592,13 @@ bool inspect_apk(const uint8_t* data, size_t size, ApkInfo& out, std::string* er
     std::vector<uint8_t> manifest_buf;
     const uint8_t* mdata = nullptr;
     size_t msize = 0;
+    static constexpr size_t kMaxManifestOut = 16u << 20;
     if (man_method == 0u) {
         mdata = data + payload_off;
         msize = man_comp_size;
     } else if (man_method == 8u) {
-        const size_t limit = man_uncomp_size ? std::max<size_t>(man_uncomp_size, 4096u) : (4u << 20);
+        const size_t raw_limit = man_uncomp_size ? std::max<size_t>(man_uncomp_size, 4096u) : (4u << 20);
+        const size_t limit = std::min<size_t>(raw_limit, kMaxManifestOut);
         if (!inflate_raw(data + payload_off, man_comp_size, manifest_buf, limit)) {
             if (err) *err = "failed to deflate AndroidManifest.xml";
             return false;

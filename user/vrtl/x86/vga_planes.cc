@@ -51,16 +51,17 @@ uint8_t Vga::load(uint32_t at) {
 void Vga::store(uint32_t at, uint8_t v) {
     const uint32_t written = _write_mask;
     const uint32_t mode = _gc[kVgaGcMode] & 3u;
+    const uint32_t idx = cells(at + _bank * kPlane);
     if (mode == 1u) {
-        uint32_t& cell = _cells[cells(at + _bank * kPlane)];
+        uint32_t& cell = _cells[idx];
         const uint32_t next = (cell & ~written) | (_latch & written);
-        if (next != cell) cell = next, ++_dirty_gen;
+        if (next != cell) cell = next, mark_planar_cell(idx), ++_dirty_gen;
         return;
     }
     if (_simple_write0) {
-        uint32_t& cell = _cells[cells(at + _bank * kPlane)];
+        uint32_t& cell = _cells[idx];
         const uint32_t next = (cell & ~written) | (repeat(v) & written);
-        if (next != cell) cell = next, ++_dirty_gen;
+        if (next != cell) cell = next, mark_planar_cell(idx), ++_dirty_gen;
         return;
     }
     const uint32_t rotate = _gc[kVgaGcRotate] & 7u;
@@ -80,9 +81,9 @@ void Vga::store(uint32_t at, uint8_t v) {
     default: break;
     }
     data = (data & mask) | (_latch & ~mask);
-    uint32_t& cell = _cells[cells(at + _bank * kPlane)];
+    uint32_t& cell = _cells[idx];
     const uint32_t next = (cell & ~written) | (data & written);
-    if (next != cell) cell = next, ++_dirty_gen;
+    if (next != cell) cell = next, mark_planar_cell(idx), ++_dirty_gen;
 }
 
 void Vga::store_bytes(uint32_t at, uint32_t n, uint64_t v) {
@@ -97,7 +98,7 @@ void Vga::store_bytes(uint32_t at, uint32_t n, uint64_t v) {
             const uint32_t next = (cell & keep) | fill;
             if (next != cell) cell = next, dirty = true;
         }
-        if (dirty) ++_dirty_gen;
+        if (dirty) mark_planar_range(base & mask, n), ++_dirty_gen;
         return;
     }
     if (_simple_write0) {
@@ -109,7 +110,7 @@ void Vga::store_bytes(uint32_t at, uint32_t n, uint64_t v) {
             const uint32_t next = (cell & keep) | (repeat(static_cast<uint8_t>(v >> (b * 8u))) & written);
             if (next != cell) cell = next, dirty = true;
         }
-        if (dirty) ++_dirty_gen;
+        if (dirty) mark_planar_range(base & mask, n), ++_dirty_gen;
         return;
     }
     for (uint32_t b = 0; b < n; ++b) store(at + b, static_cast<uint8_t>(v >> (b * 8u)));
@@ -143,6 +144,7 @@ void Vga::store_fill(uint32_t at, uint32_t count, uint64_t value, uint32_t size)
                 }
             }
         }
+        mark_planar_range(start, total);
         ++_dirty_gen;
         return;
     }
@@ -153,6 +155,7 @@ void Vga::store_fill(uint32_t at, uint32_t count, uint64_t value, uint32_t size)
         const uint32_t mask = static_cast<uint32_t>(_cells.size()) - 1u;
         uint32_t base = at + _bank * kPlane;
         const uint32_t start = base & mask;
+        const uint32_t range_len = total64 > _cells.size() ? static_cast<uint32_t>(_cells.size()) : static_cast<uint32_t>(total64);
         if (map == 0x0Fu) {
             const uint8_t b0 = static_cast<uint8_t>(value);
             bool uniform = true;
@@ -162,7 +165,7 @@ void Vga::store_fill(uint32_t at, uint32_t count, uint64_t value, uint32_t size)
             uint32_t* const c = _cells.data();
             if (uniform) {
                 const uint32_t rep = repeat(b0);
-                const uint32_t total = total64 > _cells.size() ? static_cast<uint32_t>(_cells.size()) : static_cast<uint32_t>(total64);
+                const uint32_t total = range_len;
                 if (total <= _cells.size() - start) {
                     for (uint32_t i = 0; i < total; ++i) c[start + i] = rep;
                 } else {
@@ -180,6 +183,7 @@ void Vga::store_fill(uint32_t at, uint32_t count, uint64_t value, uint32_t size)
                         for (uint32_t b = 0; b < size; ++b) c[(base + b) & mask] = pat[b];
                 }
             }
+            mark_planar_range(start, range_len);
             ++_dirty_gen;
             return;
         }
@@ -189,6 +193,7 @@ void Vga::store_fill(uint32_t at, uint32_t count, uint64_t value, uint32_t size)
             for (uint32_t b = 0; b < size; ++b) pat[b] = static_cast<uint8_t>(value >> (b * 8u));
             for (uint32_t i = 0; i < count; ++i)
                 for (uint32_t b = 0; b < size; ++b, dst += 4u) *dst = pat[b];
+            mark_planar_range(start, range_len);
             ++_dirty_gen;
             return;
         }
@@ -201,6 +206,7 @@ void Vga::store_fill(uint32_t at, uint32_t count, uint64_t value, uint32_t size)
                 uint32_t& cell = c[(base + b) & mask];
                 cell = (cell & keep) | pat[b];
             }
+        mark_planar_range(start, range_len);
         ++_dirty_gen;
         return;
     }
@@ -219,6 +225,7 @@ void Vga::store_copy(uint32_t at, const uint8_t* src, uint32_t total_bytes) {
         if ((map & (map - 1u)) == 0 && total_bytes <= _cells.size() - start) {
             uint8_t* dst = reinterpret_cast<uint8_t*>(&_cells[start]) + __builtin_ctz(map);
             for (uint32_t i = 0; i < total_bytes; ++i, dst += 4u) *dst = src[i];
+            mark_planar_range(start, total_bytes);
             ++_dirty_gen;
             return;
         }
@@ -236,6 +243,7 @@ void Vga::store_copy(uint32_t at, const uint8_t* src, uint32_t total_bytes) {
                 cell = (cell & keep) | (repeat(src[i]) & written);
             }
         }
+        mark_planar_range(start, total_bytes);
         ++_dirty_gen;
         return;
     }
@@ -253,6 +261,7 @@ void Vga::store_planes_copy(uint32_t to_at, uint32_t from_at, uint32_t total_byt
             !(to_base > from_base && to_base < from_base + total_bytes)) {
             __builtin_memmove(c + to_base, c + from_base, size_t{total_bytes} * sizeof(uint32_t));
             _latch = c[from_base + total_bytes - 1u];
+            mark_planar_range(to_base, total_bytes);
             ++_dirty_gen;
             return;
         }
@@ -262,6 +271,7 @@ void Vga::store_planes_copy(uint32_t to_at, uint32_t from_at, uint32_t total_byt
             uint32_t& dst = c[(to_base + i) & mask];
             dst = (dst & keep) | (v & written);
         }
+        mark_planar_range(to_base, total_bytes);
         ++_dirty_gen;
         return;
     }
@@ -276,6 +286,7 @@ void Vga::store_planes_copy(uint32_t to_at, uint32_t from_at, uint32_t total_byt
 void Vga::unchain(const uint8_t* from) {
     if (!from) return;
     for (uint32_t i = 0; i < kPlane; i += 4) __builtin_memcpy(&_cells[i], from + i, 4);
+    _planar_dirty_pages = ~0ull;
     ++_dirty_gen;
 }
 
@@ -287,9 +298,10 @@ void Vga::chain(uint8_t* to) const {
 uint8_t Vga::pixel(uint32_t cell, uint32_t bit) const { return static_cast<uint8_t>((_cells[cells(cell)] >> bit & 0x01010101u) * 0x10204080u >> 28); }
 
 void Vga::set_pixel(uint32_t cell, uint32_t bit, uint8_t color) {
-    uint32_t& c = _cells[cells(cell)];
+    const uint32_t idx = cells(cell);
+    uint32_t& c = _cells[idx];
     const uint32_t next = (c & ~(0x01010101u << bit)) | (planes(color) & 0x01010101u << bit);
-    if (next != c) c = next, ++_dirty_gen;
+    if (next != c) c = next, mark_planar_cell(idx), ++_dirty_gen;
 }
 
 } // namespace vrtl
