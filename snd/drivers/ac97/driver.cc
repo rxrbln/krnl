@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/snd_drv.h"
+#include "common/dma_mem.h"
 
 namespace snd {
 namespace {
@@ -93,16 +94,6 @@ struct Ac97Dev {
 };
 
 Ac97Dev g_ac97{};
-
-inline uintptr_t ac97_dma_va() {
-#if __SIZEOF_POINTER__ == 8
-    return 0x0000001000240000ULL;
-#elif defined(__i386__)
-    return 0x20080000U;
-#else
-    return 0x10240000U;
-#endif
-}
 
 inline void ac97_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
@@ -307,14 +298,8 @@ SndDev* probe_ac97_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         if (!codec_ready) return nullptr;
     }
 
-    // Descriptors below 4 GiB
-    const uintptr_t va = ac97_dma_va();
-    uint64_t pa64 = 0u;
-    abi::Sqe dsq = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, kAc97DmaBytes, 0u, 242);
-    dsq.aux[0] = reinterpret_cast<uintptr_t>(&pa64);
-    if (usr::ring_call(ring, dsq) != 0 || pa64 == 0u || pa64 + kAc97DmaBytes > 0xFFFFFFFFULL) {
-        return nullptr;
-    }
+    usr::DmaMem mem;
+    if (!mem.alloc(ring, kAc97DmaBytes, usr::kDma32)) return nullptr;
 
     g_ac97 = Ac97Dev{};
     g_ac97.nam          = nam;
@@ -323,8 +308,8 @@ SndDev* probe_ac97_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     g_ac97.po_sr_off    = po_sr_off;
     g_ac97.is_ali_5455  = is_ali;
     g_ac97.bdl_in_bytes = is_sis;
-    g_ac97.bdl          = reinterpret_cast<Ac97Bdl*>(va);
-    g_ac97.bdl_pa       = static_cast<uint32_t>(pa64);
+    g_ac97.bdl          = reinterpret_cast<Ac97Bdl*>(mem.va);
+    g_ac97.bdl_pa       = static_cast<uint32_t>(mem.pa);
 
     // Reset AC'97 2.x codec, unmute Master / Aux / Mono / PCM Out volumes
     ac97_codec_write(&g_ac97, kNamReset, 0x0000u);

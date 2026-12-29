@@ -39,11 +39,11 @@ struct Memory {
     explicit Memory(Faults& f) : fault(f) {}
     ~Memory() { for (Block& b : blocks) munmap(reinterpret_cast<void*>(b.va), b.ram.size()); }
 
-    bool alloc(uintptr_t va, uint32_t len, uint64_t* pa, bool uncached = false) {
-        void* const p = mmap(reinterpret_cast<void*>(va), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    bool alloc(uint32_t len, uint64_t* va, uint64_t* pa, bool uncached = false) {
+        void* const p = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) return false;
-        blocks.push_back({va, next_pa, Bytes(len), Bytes(len), uncached});
-        *pa = next_pa;
+        *va = reinterpret_cast<uintptr_t>(p), *pa = next_pa;
+        blocks.push_back({reinterpret_cast<uintptr_t>(p), next_pa, Bytes(len), Bytes(len), uncached});
         next_pa += len + 0x10000u;
         return true;
     }

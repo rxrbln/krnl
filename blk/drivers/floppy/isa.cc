@@ -103,19 +103,7 @@ BlkDev* probe_floppy_isa(abi::IoRing& ring) {
     fdc->bus.irq = kFdcIrq;
 
     // Memory the 8237 reaches: below 16 MiB, inside one 64 KiB page. Without it the data goes through the FIFO.
-    uint64_t pa = 0, va = 0;
-    abi::Sqe q = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, kDmaBytes, abi::kDmaIsa, 101);
-    q.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    q.aux[1] = reinterpret_cast<uintptr_t>(&va);
-    const bool mapped = usr::ring_call(ring, q) == 0 && pa && va;
-    if (mapped && pa + kDmaBytes <= (1u << 24) && ((pa ^ (pa + kDmaBytes - 1u)) >> 16) == 0u) {
-        fdc->dma.va = static_cast<uintptr_t>(va);
-        fdc->dma.pa = pa;
-        fdc->dma.bytes = kDmaBytes;
-        fdc->bus.dma_bytes = kDmaBytes;
-    } else if (va) {
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, static_cast<uintptr_t>(va), kDmaBytes, 0, 101));
-    }
+    if (fdc->dma.alloc(ring, kDmaBytes, 0, abi::kDmaIsa)) fdc->bus.dma_bytes = kDmaBytes;
     return attach_floppy(ring, &fdc->bus, 0);
 }
 

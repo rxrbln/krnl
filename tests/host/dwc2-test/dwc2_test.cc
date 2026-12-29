@@ -589,7 +589,7 @@ void test_unplug() {
 
 int32_t usr::host_ring_call(abi::IoRing&, const abi::Sqe& sqe) {
     switch (abi::OpCode(sqe.opcode)) {
-    case abi::OpCode::kDmaAlloc: return g_mem->alloc(uintptr_t(sqe.addr), uint32_t(sqe.len), reinterpret_cast<uint64_t*>(uintptr_t(sqe.aux[0]))) ? abi::kErrOk : abi::kErrExists;
+    case abi::OpCode::kDmaAlloc: return g_mem->alloc(uint32_t(sqe.len), reinterpret_cast<uint64_t*>(uintptr_t(sqe.aux[1])), reinterpret_cast<uint64_t*>(uintptr_t(sqe.aux[0]))) ? abi::kErrOk : abi::kErrNoMem;
     case abi::OpCode::kAdvise: g_mem->sync(uintptr_t(sqe.addr), sqe.len); return g_mem->noncoherent ? abi::kErrOk : abi::kErrNotImpl;
     case abi::OpCode::kIrqClaim: return 0;
     case abi::OpCode::kYield: return 0;

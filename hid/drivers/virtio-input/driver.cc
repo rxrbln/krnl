@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/dma_mem.h"
 #include "common/virtio.h"
 #include "drivers/hid_drv.h"
 
@@ -31,14 +32,6 @@ constexpr char kEvdevShift[64] = {
     'D','F','G','H','J','K','L',':','"','~', 0, '|','Z','X','C','V',
     'B','N','M','<','>','?', 0, '*', 0, ' ', 0,  0,  0,  0,  0,  0,
 };
-
-uintptr_t hid_dma_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000110000ULL;
-#else
-    return 0x10110000U;
-#endif
-}
 
 struct VirtioInputDev {
     HidDev base;
@@ -201,13 +194,11 @@ HidDev* probe_virtio_input_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
 
     const uintptr_t bar_va = abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx);
     if (!d.io.init_pci_modern(pinfo, bar_va)) return nullptr;
-    d.dma_va = hid_dma_va_base();
 
-    uint64_t pa = 0;
-    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, d.dma_va, 4096, 0, 124);
-    dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    if (usr::ring_call(ring, dma_sqe) != 0 || pa == 0) return nullptr;
-    d.dma_pa = pa;
+    usr::DmaMem mem;
+    if (!mem.alloc(ring, 4096)) return nullptr;
+    d.dma_va = mem.va;
+    d.dma_pa = mem.pa;
 
     d.io.reset();
     usr::pci_dma_on(ring, pinfo);

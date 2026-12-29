@@ -233,7 +233,7 @@ int32_t usr::host_ring_call(abi::IoRing&, const abi::Sqe& sqe) {
     switch (abi::OpCode(sqe.opcode)) {
     case abi::OpCode::kDmaAlloc: {
         const bool uncached = sqe.op_flags & abi::kDmaUncached;
-        if (!g_mem->alloc(uintptr_t(sqe.addr), uint32_t(sqe.len), reinterpret_cast<uint64_t*>(uintptr_t(sqe.aux[0])), uncached)) return abi::kErrExists;
+        if (!g_mem->alloc(uint32_t(sqe.len), reinterpret_cast<uint64_t*>(uintptr_t(sqe.aux[1])), reinterpret_cast<uint64_t*>(uintptr_t(sqe.aux[0])), uncached)) return abi::kErrNoMem;
         ++g_host->allocs;
         g_host->uncached += uncached;
         return abi::kErrOk;

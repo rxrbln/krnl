@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/access.h"
+#include "common/dma_mem.h"
 #include "common/open_files.h"
 #include "common/pci_client.h"
 #include "common/ring_client.h"
@@ -29,14 +30,6 @@ inline void p9_mb() {
     asm volatile("fence rw, rw" ::: "memory");
 #else
     asm volatile("" ::: "memory");
-#endif
-}
-
-uintptr_t p9_dma_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000100000ULL;
-#else
-    return 0x10100000U;
 #endif
 }
 
@@ -419,15 +412,10 @@ struct VirtioP9Dev {
         dm.aux[0] = found_bdf;
         if (usr::ring_call(r, dm) != 0 || pinfo.present == 0 || !pinfo.virtio.valid || abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx) == 0) return false;
 
-        uint64_t pa = 0;
-        abi::Sqe da = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, p9_dma_va(), sizeof(VirtioP9Dma), 0, 203);
-        da.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-        if (usr::ring_call(r, da) != 0 || pa == 0) return false;
-
-        dma = reinterpret_cast<VirtioP9Dma*>(p9_dma_va());
-        dma_pa = pa;
-        auto* raw = reinterpret_cast<uint8_t*>(p9_dma_va());
-        for (size_t k = 0; k < sizeof(VirtioP9Dma); ++k) raw[k] = 0;
+        usr::DmaMem mem;
+        if (!mem.alloc(r, sizeof(VirtioP9Dma))) return false;
+        dma = reinterpret_cast<VirtioP9Dma*>(mem.va);
+        dma_pa = mem.pa;
 
         const uintptr_t bar_va = abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx);
         cfg = bar_va + pinfo.virtio.common_off;
@@ -448,9 +436,9 @@ struct VirtioP9Dev {
         const uint16_t noff = r16(cfg + 0x1E);
         notify = bar_va + pinfo.virtio.notify_off + static_cast<uintptr_t>(noff) * pinfo.virtio.notify_mult;
 
-        const uint64_t desc_pa  = pa;
-        const uint64_t avail_pa = pa + 0x0100ULL;
-        const uint64_t used_pa  = pa + 0x1000ULL;
+        const uint64_t desc_pa  = dma_pa;
+        const uint64_t avail_pa = dma_pa + 0x0100ULL;
+        const uint64_t used_pa  = dma_pa + 0x1000ULL;
         w32(cfg + 0x20, static_cast<uint32_t>(desc_pa));
         w32(cfg + 0x24, static_cast<uint32_t>(desc_pa >> 32));
         w32(cfg + 0x28, static_cast<uint32_t>(avail_pa));

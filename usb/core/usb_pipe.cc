@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/usb.h"
+#include "common/dma_mem.h"
 
 namespace usb {
 
@@ -19,16 +20,7 @@ struct DmaBlock {
 };
 DmaBlock* g_dma = nullptr;
 
-#if defined(__x86_64__) || defined(__aarch64__) || defined(__riscv) || defined(__powerpc64__)
-constexpr uintptr_t kDmaWindow = static_cast<uintptr_t>(0x0000001008000000ULL);
-#elif defined(__mips64)
-constexpr uintptr_t kDmaWindow = static_cast<uintptr_t>(0x00000010002A0000ULL);
-#elif defined(__i386__)
-constexpr uintptr_t kDmaWindow = 0x18000000u;
-#else
-constexpr uintptr_t kDmaWindow = 0x102A0000u; // 4 MiB user window
-#endif
-constexpr uintptr_t kDmaStep = 0x2000u; // multiple of every page size
+constexpr uint32_t kDmaStep = 0x2000u; // multiple of every page size
 
 UsbPipe* find_pipe(UsbHcd* hcd, uint8_t addr, uint8_t ep, bool is_in) {
     for (UsbPipe* p = hcd->pipes; p; p = p->next) {
@@ -61,7 +53,7 @@ UsbPipe* sync_pipe(UsbHcd* hcd, const UsbDevice& dev, uint8_t ep, bool is_in, ui
 
 uintptr_t usb_dma_alloc(abi::IoRing& ring, uint32_t len, uint64_t* pa, uint64_t limit, bool uncached) {
     usr::init_heap(&ring);
-    len = (len + static_cast<uint32_t>(kDmaStep) - 1u) & ~(static_cast<uint32_t>(kDmaStep) - 1u);
+    len = (len + kDmaStep - 1u) & ~(kDmaStep - 1u);
     for (DmaBlock* b = g_dma; b; b = b->next) {
         if (b->used || b->uncached != uncached || b->len < len || b->pa + b->len > limit) continue;
         __builtin_memset(reinterpret_cast<void*>(b->va), 0, b->len);
@@ -71,24 +63,14 @@ uintptr_t usb_dma_alloc(abi::IoRing& ring, uint32_t len, uint64_t* pa, uint64_t 
     }
     auto* b = static_cast<DmaBlock*>(usr::malloc(sizeof(DmaBlock)));
     if (!b) return 0;
-    static uintptr_t next_va = kDmaWindow;
-    uint64_t got = 0;
-    for (;;) {
-        abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, next_va, len, uncached ? abi::kDmaUncached : 0u, 203);
-        sqe.aux[0] = reinterpret_cast<uintptr_t>(&got);
-        const int32_t rc = usr::ring_call(ring, sqe);
-        if (rc == abi::kErrOk) break;
-        if (rc != abi::kErrExists) {
-            usr::free(b);
-            return 0;
-        }
-        next_va += kDmaStep;
+    usr::DmaMem mem;
+    if (!mem.alloc(ring, len, limit, uncached ? abi::kDmaUncached : 0u)) {
+        usr::free(b);
+        return 0;
     }
-    *b = DmaBlock{next_va, got, len, got + len <= limit, uncached, g_dma};
+    *b = DmaBlock{mem.va, mem.pa, len, true, uncached, g_dma};
     g_dma = b;
-    next_va += len;
-    if (!b->used) return 0; // out of the controller's reach; kept for one without the limit
-    *pa = got;
+    *pa = b->pa;
     return b->va;
 }
 

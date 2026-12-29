@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "ohci/ohci.h"
+#include "common/dma_mem.h"
 
 namespace firewire {
 namespace {
@@ -182,14 +183,6 @@ struct OhciController {
 constexpr size_t kMaxOhciControllers = 2u;
 OhciController g_ohci[kMaxOhciControllers]{};
 size_t g_ohci_count = 0u;
-
-uintptr_t fw_ohci_dma_va(size_t idx) {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return 0x0000001000200000ULL + static_cast<uintptr_t>(idx) * 0x10000ULL;
-#else
-    return 0x10200000U + static_cast<uintptr_t>(idx) * 0x10000U;
-#endif
-}
 
 inline uint32_t r32(uintptr_t base, uintptr_t off) {
     return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(base + off));
@@ -792,18 +785,10 @@ FwHost* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
 
     // Allocate 24 KiB contiguous <4 GiB DMA memory (page-aligned => 2 KiB-aligned)
-    uint64_t pa = 0u;
-    const uintptr_t va = fw_ohci_dma_va(idx);
-    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, sizeof(OhciDmaMem), 0, 225);
-    sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    if (usr::ring_call(ring, sqe) != 0 || pa == 0u || pa + sizeof(OhciDmaMem) > 0xFFFFFFFFULL) {
-        return nullptr;
-    }
-
-    c.dma    = reinterpret_cast<OhciDmaMem*>(va);
-    c.dma_pa = static_cast<uint32_t>(pa);
-    auto* raw = reinterpret_cast<uint8_t*>(va);
-    for (size_t i = 0u; i < sizeof(OhciDmaMem); ++i) raw[i] = 0u;
+    usr::DmaMem mem;
+    if (!mem.alloc(ring, sizeof(OhciDmaMem), usr::kDma32)) return nullptr;
+    c.dma    = reinterpret_cast<OhciDmaMem*>(mem.va);
+    c.dma_pa = static_cast<uint32_t>(mem.pa);
 
     // 1. Soft reset OHCI controller
     w32(c.mmio, kRegIntMaskClear, 0xFFFFFFFFu);

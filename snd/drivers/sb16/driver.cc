@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/snd_drv.h"
+#include "common/dma_mem.h"
 #include "hw/i8237.h"
 #include "hw/sb16.h"
 
@@ -13,15 +14,7 @@ namespace {
 
 using namespace hw;
 
-constexpr size_t kSbDmaBufBytes = 8192u; // 8 KiB auto-init ISA DMA ring (2 x 4 KiB halves)
-
-inline uintptr_t sb_dma_va() {
-#if __SIZEOF_POINTER__ == 8
-    return 0x00000010001F0000ULL;
-#else
-    return 0x101F0000U;
-#endif
-}
+constexpr uint32_t kSbDmaBufBytes = 8192u; // 8 KiB auto-init ISA DMA ring (2 x 4 KiB halves)
 
 inline uint8_t inb(uint16_t port) {
     uint8_t v = 0;
@@ -331,24 +324,17 @@ SndDev* probe_sb16_isa(abi::IoRing& ring) {
         return nullptr;
     }
 
-    // Allocate 8 KiB ISA 24-bit (< 16 MiB, 64 KiB boundary safe) DMA buffer (op_flags=2).
-    const uintptr_t va = sb_dma_va();
-    uint64_t pa64 = 0;
-    abi::Sqe dsq = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, static_cast<uint32_t>(kSbDmaBufBytes), 2u, 237);
-    dsq.aux[0] = reinterpret_cast<uintptr_t>(&pa64);
-    if (usr::ring_call(ring, dsq) != 0 || pa64 == 0 ||
-        pa64 + kSbDmaBufBytes > 0x01000000ULL ||
-        ((pa64 ^ (pa64 + kSbDmaBufBytes - 1u)) & ~0xFFFFULL) != 0ULL) {
-        return nullptr;
-    }
+    // Below 16 MiB, inside one 64 KiB page
+    usr::DmaMem mem;
+    if (!mem.alloc(ring, kSbDmaBufBytes, 0, abi::kDmaIsa)) return nullptr;
 
     g_sb = SbDev{};
     g_sb.io_base   = found_base;
     g_sb.dsp_major = major;
     g_sb.dsp_minor = minor;
     g_sb.is_16bit  = (major >= 4u);
-    g_sb.dma_buf   = reinterpret_cast<uint8_t*>(va);
-    g_sb.dma_pa    = static_cast<uint32_t>(pa64);
+    g_sb.dma_buf   = reinterpret_cast<uint8_t*>(mem.va);
+    g_sb.dma_pa    = static_cast<uint32_t>(mem.pa);
 
     // Read configured IRQ / DMA channels from SB16 mixer registers 0x80 / 0x81 if available.
     if (major >= 4u) {
