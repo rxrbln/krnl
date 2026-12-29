@@ -30,9 +30,10 @@ Machine::Stop Machine::run() {
 }
 
 void Machine::flush_output() {
-    Guard guard(_mutex);
+    if (_apic) _mutex.lock();
     _uart.flush();
     _console.flush();
+    if (_apic) _mutex.unlock();
 }
 
 // --- DOS, in this thread ---
@@ -57,10 +58,20 @@ void Machine::take_input(int ms) {
 }
 
 void Machine::show_frame(uint64_t now, bool force_poll) {
-    if (_screen && !_vga.graphics() && !_vga.text_active() && (force_poll || now >= _next_text_poll)) {
+    if (!_screen) return;
+    const uint8_t state = static_cast<uint8_t>((_vga.graphics() ? 1u : 0u) | (_vga.text_active() ? 2u : 0u));
+    if (!force_poll && state == _screen_state) {
+        if (_next_frame != kNever) {
+            if (now < _next_frame) return;
+        } else if (now < _next_text_poll) {
+            return;
+        }
+    }
+    if (!_vga.graphics() && !_vga.text_active() && (force_poll || now >= _next_text_poll)) {
         _vga.poll_text(_vm);
         _next_text_poll = now + kFrameNs;
     }
+    _screen_state = static_cast<uint8_t>((_vga.graphics() ? 1u : 0u) | (_vga.text_active() ? 2u : 0u));
     if (!screen_shown()) {
         if (_next_frame != kNever) {
             _screen->hide();
@@ -117,6 +128,7 @@ void Machine::run_alone() {
         return;
     }
     _next_frame = kNever;
+    _screen_state = 0xFFu;
     const bool vm86 = !_vm.software() && _vm.caps().backend == abi::kVmBackendVm86;
     uint64_t next_input = _console.is_terminal() && !_console.at_end() ? 0 : kNever;
     uint64_t now = now_ns();
@@ -140,7 +152,7 @@ void Machine::run_alone() {
             take_input(0);
             next_input = _console.is_terminal() && !_console.at_end() ? now + kInputNs : kNever;
         }
-        show_frame(now);
+        if (_screen) show_frame(now);
         uint64_t until = 0;
         if (tick(now, until)) {
             if (!r.exit.irq_ready || (r.event & abi::x86::kVmEventValid)) r.flags |= abi::x86::kVmRunIrqWindow;
@@ -152,28 +164,16 @@ void Machine::run_alone() {
         until = min(until, min(next_input, _next_frame));
         const bool dpmi_pm = _firmware && _firmware->protected_mode();
         if (_firmware && !dpmi_pm) _dpmi_int31_hooked = _firmware->takes(0x31u);
-        // On VM86 ring-3 (user32) with interrupts off and a pending IRQ, the CPU would not tell about a POPF that opens them.
-        if (vm86 && dpmi_pm && !r.exit.irq_ready && (r.flags & abi::x86::kVmRunIrqWindow)) {
-            abi::x86::VmRegs regs{};
-            if (!cpu.get_regs(regs)) {
-                cpu.flush_regs();
-                return stop(Stop::kError);
-            }
-            if (r.flags & abi::x86::kVmRunGprs) regs.rax = r.rax, regs.rbx = r.rbx, regs.rcx = r.rcx, regs.rdx = r.rdx, regs.rip = r.rip;
-            if (cpu.interpreter().run(until, true, &regs)) {
-                r.exit.irq_ready = cpu.interpreter().if_flag() ? 1u : 0u;
-                r.flags &= ~(abi::x86::kVmRunIrqWindow | abi::x86::kVmRunGprs);
-                now = 0;
-                continue;
-            }
-        }
-        if (vm86 && _firmware) {
-            if (!dpmi_pm) {
-                if (_firmware->takes(0x1Cu) || _firmware->takes(0x23u) || _firmware->takes(0x24u)) {
-                    r.flags |= abi::x86::kVmRunTrapDpmiInts;
+        if (!_vm.software()) {
+            r.flags |= abi::x86::kVmRunOutBuf;
+            if (vm86 && _firmware) {
+                if (!dpmi_pm) {
+                    if (_firmware->takes(0x1Cu) || _firmware->takes(0x23u) || _firmware->takes(0x24u)) {
+                        r.flags |= abi::x86::kVmRunTrapDpmiInts;
+                    }
+                } else if (!_dpmi_int31_hooked) {
+                    r.flags |= abi::x86::kVmRunFastDpmiInt31;
                 }
-            } else if (!_dpmi_int31_hooked && !(r.flags & abi::x86::kVmRunIrqWindow)) {
-                r.flags |= abi::x86::kVmRunFastDpmiInt31;
             }
         }
         if (until > now) {

@@ -49,6 +49,8 @@ struct PciDevice;
 struct PerCpu;
 struct StrBlock;
 struct FaultDetail;
+struct VmObject;
+struct VmExt;
 
 #ifndef KRNL_RT_CLASS
 #define KRNL_RT_CLASS 1
@@ -629,6 +631,13 @@ struct Task {
     uint32_t call_pin_cache_len;
     uint32_t call_pin_cache_gen;   // matches process_of(this).page_changes
     void* call_pin_cache_kptr;
+    hal::PhysAddr call_pin_cache_pa; // PMM-retained page while call_pin_cache_kptr != nullptr
+    uint32_t call_pin_active;        // atomic: 1 while CallPin or lock-free kVmRun holds the cached page
+    kern::SpinLock call_pin_lock;    // serializes call_pin_cache_pa teardown vs lock-free reader
+    uint32_t fast_vm_fd;             // leader: lock-free cached VM fd (UINT32_MAX = none)
+    uint32_t fast_vm_id;             // leader: cached vm_id (0 = none)
+    uint32_t fast_vm_gen;            // leader: cached VmObject::gen (ABA guard)
+    VmObject* fast_vm_ptr;           // leader: stable pointer to &g_vms[fast_vm_id]
     abi::IoRing* pinned_ring_ptr;
     char name[16];
     // Runtime-sized per-task strings (released by release_task_strings()):
@@ -808,6 +817,7 @@ static_assert(kSchedLevels <= 64, "g_ready_levels has one bit per level");
 // Lists of waiting tasks by kind and id, first come first served.
 struct WaitList {
     uint32_t first, last; // slot + 1
+    uint32_t probes;      // atomic count of active waiters + in-flight futex_wait probes in this bucket
 };
 
 constexpr uint16_t kPollAny = 0xFFFF;
@@ -1246,15 +1256,26 @@ struct VmLazyRange { // memory of a kShmLazy object in a guest
     uint32_t shm_id;
     bool writable;
 };
+constexpr uint32_t kMaxVmVcpus = 64u;
 constexpr size_t kMaxVmPciBdfs = 16u;
+constexpr size_t kMaxVmLazySnap = 8u;
+struct VmLazyBounds {
+    uint64_t lo, hi;
+};
 struct VmObject {
-    uint32_t refs;                // descriptors, and the tasks that run its vCPUs
+    uint32_t refs;                // atomic refcount: descriptors, and the tasks that run its vCPUs
+    uint32_t gen;                 // monotonic generation (0 = free/tearing down) for lock-free ABA safety
     hal::Vm* hal;
+    VmExt* ext;                   // stable pointer to &g_vm_ext[vm_id]
     uint32_t vcpu_count;
     bool has_pci;                 // a PCI device is attached through the IOMMU
     bool irqchip;                 // the HAL has its interrupt controller
     uint8_t pci_bdf_count;
     uint16_t pci_bdfs[kMaxVmPciBdfs];
+    VcpuObject* fast_vcpus[kMaxVmVcpus]; // stable pointers to &vcpus[i] for lock-free lookup
+    uint32_t lazy_seq;            // seqlock (odd = updating) for lock-free MMIO lazy-range check
+    uint32_t lazy_snap_count;     // > kMaxVmLazySnap falls back to g_kern_lock vm_fill
+    VmLazyBounds lazy_snap[kMaxVmLazySnap];
     kern::Table<VcpuObject> vcpus;
     kern::Vec<uint32_t> shms;     // memory mapped into the guest
     kern::Vec<VmLazyRange> lazy;
@@ -1264,6 +1285,10 @@ void vm_release(uint32_t vm_id);
 bool vm_unmap_shm(uint32_t shm_id, size_t first, size_t pages);
 uint32_t vm_shm_refs(uint32_t shm_id);
 void limit_timer(uint64_t at);
+void drop_call_pin_cache(Task& t);
+bool acquire_call_pin_fast(Task* t, hal::VirtAddr va, size_t len, void*& out_kptr);
+void release_call_pin_fast(Task* t);
+int try_fast_vm_sqe(hal::CpuId cpu, Task* caller, const abi::Sqe& sqe, int32_t& out_res, bool& out_need_sched);
 extern IdleChoice* g_idle_choices;
 extern IdleUse* g_idle_use;
 extern uint32_t g_idle_count;

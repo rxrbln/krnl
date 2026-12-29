@@ -30,6 +30,7 @@ public:
         return _vm.call(_ring, abi::kVmGetRegs, &r, _index) == 0;
     }
     bool set_regs(const abi::x86::VmRegs& r) {
+        _mmio_complete_pending = false;
         if (_vm.software()) return _vm.set_regs(r);
         _pending_regs = r;
         _regs_dirty = true;
@@ -104,7 +105,8 @@ private:
     uint32_t _state = kBusy, _signals = 0, _asked = 0, _vga_status_polls = 0;
     bool _stopped = false; // waits for a startup message
     bool _halted = false, _cli_hlt = false, _dead = false;
-    bool _regs_dirty = false;
+    bool _regs_dirty = false, _mmio_complete_pending = false;
+    uint64_t _mmio_complete_data = 0;
     abi::x86::VmRegs _pending_regs{};
     uint64_t _misc_enable = 0, _pat = 0x0007040600070406ull;
     uint64_t _star = 0, _lstar = 0, _cstar = 0, _sfmask = 0;

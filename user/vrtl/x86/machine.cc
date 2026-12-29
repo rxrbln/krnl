@@ -19,6 +19,18 @@ namespace vrtl {
 
 using namespace hw;
 
+namespace {
+
+struct OptionalGuard {
+    Mutex* m;
+    explicit OptionalGuard(Mutex* mutex) : m(mutex) { if (m) m->lock(); }
+    ~OptionalGuard() { if (m) m->unlock(); }
+    OptionalGuard(const OptionalGuard&) = delete;
+    OptionalGuard& operator=(const OptionalGuard&) = delete;
+};
+
+} // namespace
+
 constexpr uint32_t kIrqTimer = 0, kIrqKbd = 1, kIrqUart = 4, kIrqRtc = 8, kIrqAux = 12, kIrqFpu = 13;
 constexpr uint32_t kTimerPin = 2; // of the I/O APIC
 constexpr uint16_t kPort92 = 0x92, kFpuBusy = 0xF0, kGameport = 0x201, kLpt1Base = 0x378;
@@ -117,18 +129,18 @@ uint64_t Machine::update_deadlines() {
 }
 
 void Machine::lines_changed() {
-    Guard guard(_mutex);
+    OptionalGuard guard(_apic ? &_mutex : nullptr);
     update_lines();
 }
 
 void Machine::mouse_irq(bool on) {
-    Guard guard(_mutex);
+    OptionalGuard guard(_apic ? &_mutex : nullptr);
     _mouse_irq = on;
     update_lines();
 }
 
 void Machine::fpu_error() {
-    Guard guard(_mutex);
+    OptionalGuard guard(_apic ? &_mutex : nullptr);
     set_irq(kIrqFpu, true);
     const bool pending = _pics.pending();
     if (_apic) {
@@ -140,7 +152,7 @@ void Machine::fpu_error() {
 }
 
 bool Machine::tick_slow(uint64_t now, uint64_t& due) {
-    Guard guard(_mutex);
+    OptionalGuard guard(_apic ? &_mutex : nullptr);
     _vga_poll_count = 0, _vga_poll_seen = 0;
     __atomic_exchange_n(&_tick_pending, false, __ATOMIC_ACQ_REL);
     if (_pit.irq_due(now)) {
@@ -157,7 +169,7 @@ bool Machine::tick_slow(uint64_t now, uint64_t& due) {
 }
 
 int32_t Machine::pic_ack() {
-    Guard guard(_mutex);
+    OptionalGuard guard(_apic ? &_mutex : nullptr);
     const int32_t vector = _pics.pending() ? _pics.ack() : -1;
     __atomic_store_n(&_pic_pending, _pics.pending(), _apic ? __ATOMIC_RELEASE : __ATOMIC_RELAXED);
     return vector;
@@ -232,7 +244,7 @@ uint64_t Machine::device_load(uint64_t gpa, uint32_t bytes) {
     if (bytes > 8u) bytes = 8u;
     uint64_t v = 0;
     if (in_window(gpa)) {
-        Guard guard(_mutex);
+        OptionalGuard guard(_apic ? &_mutex : nullptr);
         for (uint32_t i = 0; i < bytes; ++i) v |= static_cast<uint64_t>(in_window(gpa + i) ? _vga.load(static_cast<uint32_t>(gpa + i - Vga::kWindow)) : 0xFFu) << i * 8u;
         return v;
     }
@@ -241,7 +253,7 @@ uint64_t Machine::device_load(uint64_t gpa, uint32_t bytes) {
         return _ioapic.read(static_cast<uint32_t>(gpa - kIoApicBase));
     }
     if (_pflash.contains(gpa, bytes)) {
-        Guard guard(_mutex);
+        OptionalGuard guard(_apic ? &_mutex : nullptr);
         return _pflash.read(gpa, bytes);
     }
     if (gpa >= 0xB0000000ull && gpa < 0xB1000000ull) {
@@ -260,7 +272,7 @@ uint64_t Machine::device_load(uint64_t gpa, uint32_t bytes) {
 void Machine::device_store(uint64_t gpa, uint32_t bytes, uint64_t v) {
     if (bytes > 8u) bytes = 8u;
     if (in_window(gpa)) {
-        Guard guard(_mutex);
+        OptionalGuard guard(_apic ? &_mutex : nullptr);
         for (uint32_t i = 0; i < bytes && in_window(gpa + i); ++i) _vga.store(static_cast<uint32_t>(gpa + i - Vga::kWindow), static_cast<uint8_t>(v >> i * 8u));
     } else if (gpa - kIoApicBase < kIoApicBytes && _apic) {
         bool wake_timer = false;
@@ -285,7 +297,7 @@ void Machine::device_store(uint64_t gpa, uint32_t bytes, uint64_t v) {
         }
         if (wake_timer) _cpus[0]->signal();
     } else if (_pflash.contains(gpa, bytes)) {
-        Guard guard(_mutex);
+        OptionalGuard guard(_apic ? &_mutex : nullptr);
         _pflash.write(gpa, bytes, static_cast<uint32_t>(v));
     } else if (gpa >= 0xB0000000ull && gpa < 0xB1000000ull) {
         uint32_t part = static_cast<uint32_t>(v);
@@ -341,11 +353,7 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v, uint64
     const bool is_vga = Vga::has(port) && (size == 1u || Vga::has(static_cast<uint16_t>(port + size - 1u)));
     bool window_changed = false;
     {
-        struct OptionalGuard {
-            Mutex* m;
-            explicit OptionalGuard(Mutex* mutex) : m(mutex) { if (m) m->lock(); }
-            ~OptionalGuard() { if (m) m->unlock(); }
-        } guard(_apic ? &_mutex : nullptr);
+        OptionalGuard guard(_apic ? &_mutex : nullptr);
         if (!vga_status_in) _vga_poll_count = 0, _vga_poll_seen = 0;
         if (!is_vga) {
             if (power_io(port, in, size, v, now)) return false;
@@ -363,8 +371,9 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v, uint64
             const uint64_t prev_sound_due = is_opl_out ? _sound->due() : 0u;
             if (!port_byte(p, in, b, now)) continue;
             if (in) v = (v & ~(0xFFu << i * 8u)) | static_cast<uint32_t>(b) << i * 8u;
-            if (Vga::has(p)) vga_touched = true;
-            else if (is_opl_out) {
+            if (Vga::has(p)) {
+                if (!in && _vga.may_change_window(p)) vga_touched = true;
+            } else if (is_opl_out) {
                 if (_sound->due() != prev_sound_due) other_touched = true, deadline_touched = true;
             } else if (!(in && ((p >= kPitCh0 && p <= kPitCmd) || p == kPort61 ||
                                 p == kPic1Cmd || p == kPic1Data || p == kPic2Cmd || p == kPic2Data ||

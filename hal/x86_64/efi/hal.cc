@@ -417,6 +417,7 @@ struct alignas(4096) Cpu {
     hal::x86::MsiVectors msi;
     hal::x86::AmdSvm::CpuAsids svm_asids;
     bool svm_host_saved;
+    bool svm_host_fresh;
     hal::x86::IntelVmx::CpuVpids vmx_vpids;
     hal::Vcpu* last_vcpu;
     hal::Vcpu* fpu_vcpu;
@@ -2779,6 +2780,24 @@ bool vcpu_set_regs_op(hal::Vcpu& v, const abi::VmRegs& in) {
     return g_intel_vmx.set_regs(vmx_vcpu(v), me.id, me.loaded_vmcs_pa, in);
 }
 
+inline void vmx_restore_user_msrs(Cpu& me) {
+    auto& vp = me.vmx_vpids;
+    if (__builtin_expect(vp.msrs_dirty, 0)) {
+        for (size_t m = 0; m < 4u; ++m) {
+            if (m != 2u && vp.msrs[m] != g_intel_vmx.host_msrs[m]) {
+                wrmsr(hal::x86::IntelVmx::kSwitched[m], g_intel_vmx.host_msrs[m]);
+                vp.msrs[m] = g_intel_vmx.host_msrs[m];
+            }
+        }
+        vp.msrs_dirty = false;
+    }
+    if (__builtin_expect(vp.tsc_aux_dirty, 0)) {
+        wrmsr(hw::kMsrTscAux, static_cast<uint64_t>(me.id));
+        vp.tsc_aux = static_cast<uint64_t>(me.id);
+        vp.tsc_aux_dirty = false;
+    }
+}
+
 bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
     if (!has_hw_vm()) return user32_run_op(user32_vcpu(v), run);
     Cpu& me = this_cpu();
@@ -2812,19 +2831,18 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
     // AmdSvm::run / IntelVmx::run lazily switch XCR0 only when guest CR4.OSXSAVE == 1
     // (guests with CR4.OSXSAVE == 0 trap #UD on XGETBV/XSETBV/AVX regardless of host XCR0).
     bool ok = false;
-    const uint64_t fs_base = g_has_fsgsbase ? read_fs_base() : (me.ctx ? me.ctx->tls : read_fs_base());
     if (g_amd_svm.available) {
         // VMRUN saves/restores host CR0 (with TS=1) via HSAVE automatically on #VMEXIT.
+        const uint64_t fs_base = (me.svm_host_saved && me.svm_host_fresh) ? 0ULL
+                               : (g_has_fsgsbase ? read_fs_base() : (me.ctx ? me.ctx->tls : read_fs_base()));
         ok = g_amd_svm.run(svm_vcpu(v), me.id, me.svm_asids, reinterpret_cast<uint64_t>(&me.svm_host_vmcb[0]),
-                           me.svm_host_saved, fs_base, me.user_gs_base, g_has_fsgsbase, run, me.guest_tsc_offset, &me.hw_xcr0);
+                           me.svm_host_saved, me.svm_host_fresh, fs_base, me.user_gs_base, g_has_fsgsbase, run, me.guest_tsc_offset, &me.hw_xcr0);
     } else {
+        const uint64_t fs_base = g_has_fsgsbase ? read_fs_base() : (me.ctx ? me.ctx->tls : read_fs_base());
         ok = g_intel_vmx.run(vmx_vcpu(v), me.id, me.vmx_vpids, me.loaded_vmcs_pa, fs_base, run, me.guest_tsc_offset, me.tss_io_open,
-                             !g_has_fsgsbase, me.user_gs_base, &me.hw_xcr0);
+                             !g_has_fsgsbase, me.user_gs_base, &me.hw_xcr0, g_has_fsgsbase);
         if (!me.tss_io_open) me.tr_truncated = true;
-        // VMCS_HOST_CR0 may have TS=0 if initialized before CR0.TS was set; guarantee hardware CR0.TS=1.
-        uint64_t cr0 = 0;
-        asm volatile("mov %%cr0, %0" : "=r"(cr0));
-        if ((cr0 & (1ULL << 3)) == 0) asm volatile("mov %0, %%cr0" : : "r"(cr0 | (1ULL << 3)) : "memory");
+        // kVmcsHostCr0 includes CR0.TS=1, so hardware restores CR0.TS=1 on every VM-exit.
         me.cr0_ts = true;
     }
     return ok;
@@ -3280,6 +3298,7 @@ void ctx_load(const hal::TaskContext* ctx) {
         wrmsr(hw::kMsrKernelGsBase, ctx->gs_base);
         me.user_gs_base = ctx->gs_base;
     }
+    me.svm_host_fresh = false;
 }
 
 void ctx_set_tls(hal::TaskContext* ctx, hal::Word tls) {
@@ -3335,6 +3354,7 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
 
 [[noreturn]] void task_run_current() {
     Cpu& me = this_cpu();
+    vmx_restore_user_msrs(me);
     ensure_hw_xcr0(me, g_xsave_mask);
     aspace_switch(me.aspace);
     hal_resume_user_frame_asm(me.task, me.kstack_top);
@@ -3720,6 +3740,7 @@ int32_t suspend_s3(uint32_t wake_secs) {
         g_cpu[c].vmx_vpids = {};
         g_cpu[c].svm_asids = {};
         g_cpu[c].svm_host_saved = false;
+        g_cpu[c].svm_host_fresh = false;
         g_cpu[c].fpu_vcpu = nullptr;
         g_cpu[c].cr0_ts = false;
         __atomic_store_n(&g_cpu[c].fpu_flush_req, 0u, __ATOMIC_RELEASE);
@@ -3965,6 +3986,7 @@ int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec
         g_cpu[c].vmx_vpids = {};
         g_cpu[c].svm_asids = {};
         g_cpu[c].svm_host_saved = false;
+        g_cpu[c].svm_host_fresh = false;
         g_cpu[c].fpu_vcpu = nullptr;
         g_cpu[c].cr0_ts = false;
         __atomic_store_n(&g_cpu[c].fpu_flush_req, 0u, __ATOMIC_RELEASE);
@@ -4449,6 +4471,7 @@ void stop_vmx_for_kexec() {
         }
     }
     if (__atomic_load_n(&g_cpu[0].vmx_active, __ATOMIC_ACQUIRE)) {
+        vmx_restore_user_msrs(g_cpu[0]);
         g_intel_vmx.clear_cpu_vcpus(0u, g_cpu[0].loaded_vmcs_pa);
         hal::x86::IntelVmx::leave_cpu();
         __atomic_store_n(&g_cpu[0].vmx_active, false, __ATOMIC_RELEASE);
@@ -4703,6 +4726,7 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
     cpu->vmx_vpids = {};
     cpu->svm_asids = {};
     cpu->svm_host_saved = false;
+    cpu->svm_host_fresh = false;
     cpu->fpu_vcpu = nullptr;
     cpu->cr0_ts = false;
     __atomic_store_n(&cpu->fpu_flush_req, 0u, __ATOMIC_RELEASE);
@@ -4779,6 +4803,14 @@ bool irq_sample_op(hal::Word& pc, hal::Word& aux, uint8_t& mode) {
 extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     Cpu& me = this_cpu();
     const bool from_user = (frame->cs & 3u) == 3u;
+    if (from_user) me.svm_host_fresh = false;
+    struct UserMsrRestoreGuard {
+        Cpu& c;
+        const TrapFrame64* f;
+        ~UserMsrRestoreGuard() {
+            if ((f->cs & 3u) == 3u) vmx_restore_user_msrs(c);
+        }
+    } msr_guard{me, frame};
     if (from_user && me.task) *me.task = *frame;
     TrapFrame64* caller = from_user ? me.task : nullptr;
 

@@ -329,8 +329,8 @@ hal_wrmsr_insn:
     ret
 
 /*
- * bool hal_vmx_vmenter(VmxGuestRegs* regs, uint32_t launched), as on x86_64: the registers are the low halves of
- * 8-byte slots. False if the entry fails.
+ * bool hal_vmx_vmenter(VmxGuestRegs* regs, uint32_t launched, uintptr_t* host_rsp_cache), as on x86_64:
+ * the registers are the low halves of 8-byte slots. False if the entry fails.
  */
 hal_vmx_vmenter:
     push %ebp
@@ -338,8 +338,13 @@ hal_vmx_vmenter:
     push %esi
     push %edi
     pushl 20(%esp)        /* 0(%esp): regs */
+    mov 32(%esp), %edx    /* host_rsp_cache */
+    cmp %esp, (%edx)
+    je .Lvmx_rsp_ok
     mov $0x6C14, %eax     /* VMCS_HOST_RSP */
     vmwrite %esp, %eax
+    mov %esp, (%edx)
+.Lvmx_rsp_ok:
 
     mov (%esp), %ecx
     cmpl $0, 28(%esp)     /* launched; the MOVs keep the flags */

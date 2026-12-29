@@ -80,7 +80,7 @@ struct Region {
     uint32_t changed = 0, wait = 0, entries = 0, retries = 0, rejit_gen = 0, patch_checked_gen = 0; // how often its code has, requests until retranslate, tier-1 entries, direct-RAM bailouts, async re-JIT generation, and last pending PatchLink scan generation
     uint64_t executed = 0;
     uint8_t tier = 0;
-    bool no_bail = false, has_loop = false, in_non_global = false, rejit_pending = false;
+    bool no_bail = false, has_loop = false, in_non_global = false, rejit_pending = false, in_live_regions = false;
     uint64_t verified_gen = 0, marked_gen = 0;
 };
 
@@ -150,6 +150,7 @@ public:
     CompileCache* compile_cache() { return _compile_cache.get(); }
     void set_compile_cache(std::unique_ptr<CompileCache> c);
     CompileCache* ensure_rejit_cache();
+    CompileCache* ensure_worker_cache(uint32_t worker_id);
 
     int32_t budget(uint8_t tier = 1) const;
     const uint8_t* code_map(uint64_t ram_size);
@@ -164,10 +165,12 @@ public:
         d = {tag, code};
         if (_dispatched.size() < kMaxDispatched) _dispatched.push_back({rip, va});
     }
-    struct IcSlot {
-        uintptr_t tag = ~uintptr_t{0};
-        void (*code)(JitState*) = nullptr;
+    struct alignas(64) IcSlot {
+        static constexpr uint32_t kWays = 4;
+        uintptr_t tag[kWays] = {~uintptr_t{0}, ~uintptr_t{0}, ~uintptr_t{0}, ~uintptr_t{0}};
+        void (*code[kWays])(JitState*) = {};
     };
+    static_assert(sizeof(IcSlot) == 64);
     template <typename T, size_t kChunk = 512>
     struct StablePool {
         std::vector<std::unique_ptr<std::array<T, kChunk>>> chunks{};
@@ -199,16 +202,18 @@ public:
     }
     void clear_ics_code(void (*code)(JitState*)) {
         if (!code) return;
+        auto clear_slot = [&](IcSlot& slot) {
+            for (uint32_t w = 0; w < IcSlot::kWays; ++w)
+                if (slot.code[w] == code) slot.tag[w] = ~uintptr_t{0}, slot.code[w] = nullptr;
+        };
         if (!_ic_pool.empty()) {
             for (size_t c = 0; c < _ic_pool.chunks.size(); ++c) {
                 const size_t n = (c + 1u == _ic_pool.chunks.size()) ? _ic_pool.used_in_last : 512u;
                 auto& arr = *_ic_pool.chunks[c];
-                for (size_t i = 0; i < n; ++i)
-                    if (arr[i].code == code) arr[i] = IcSlot{};
+                for (size_t i = 0; i < n; ++i) clear_slot(arr[i]);
             }
         }
-        for (IcSlot* const ic : _installed_rejit_ics)
-            if (ic->code == code) *ic = IcSlot{};
+        for (IcSlot* const ic : _installed_rejit_ics) clear_slot(*ic);
     }
     void clear_invalid_ics();
     void unlink_rip(uint64_t rip);
@@ -276,11 +281,12 @@ public:
     }
     void invalidate_verified() {
         if (_regions.empty()) return;
-        ++_verified_gen, clear_dispatch();
+        ++_verified_gen, clear_dispatch(), reset_live_regions();
     }
+    bool reverify_hw_live();
     void invalidate_code() {
         if (_regions.empty()) return;
-        ++_code_gen, ++_verified_gen, ++_counts.invalidations, clear_dispatch();
+        ++_code_gen, ++_verified_gen, ++_counts.invalidations, clear_dispatch(), reset_live_regions();
         for (auto& r : _regions) {
             ++r->rejit_gen;
             r->rejit_pending = false;
@@ -339,9 +345,10 @@ public:
 
 private:
     static constexpr uint32_t kPage = 1u << JitState::kPageShift, kTier1Insns = 48, kTier2MaxInsns = 256, kTier3MaxInsns = 512, kRegionInsns = kTier2MaxInsns, kCacheSize = 8192;
-    static constexpr uint32_t kTier2InlineMax = 32, kTier3InlineMax = 64, kMaxInlineDepth = 2;
+    static constexpr uint32_t kTier2InlineMax = 32, kTier3InlineMax = 64, kCloneLeafMax = 16, kMaxInlineDepth = 2;
     static constexpr uint64_t kTier2LoopInsns = 65536, kTier2Insns = 262144, kTier3LoopInsns = 524288, kTier3Insns = 1572864;
-    static constexpr size_t kMaxRegions = 16384, kMaxPatched = 2048;
+    static constexpr size_t kMaxRegions = 16384, kMaxPatched = 2048, kMaxLiveRegions = 64;
+    static constexpr uint32_t kMaxRejitWorkers = 4;
 
     struct Key {
         uint64_t va, gpa_page, base;
@@ -362,10 +369,30 @@ private:
     static uint32_t cache_index(const Key& k) { return cache_index(k.va, k.base); }
     uint64_t active_cr3() const;
     Key key(uint64_t va) const;
+    struct DirectCodeSnap {
+        const uint8_t* direct_ram = nullptr;
+        uintptr_t arena_size = 0;
+        uint32_t direct_end = 0, high_end = 0, cs_limit = 0;
+        bool linux_user = false, fast_sys = false, valid = false;
+        size_t code(uint64_t va, const uint8_t*& out, uint8_t (&joined)[kMaxInsn]) const;
+        const uint8_t* host_range(uint64_t va, uint32_t bytes) const;
+    };
     bool explore(Region& r, uint32_t max_insns = kRegionInsns, uint32_t inline_max = kTier2InlineMax);
-    void connect(Region& r, const std::unordered_map<uint64_t, uint32_t>& at, const std::unordered_map<uint64_t, uint64_t>& inlined_calls,
-                 const std::unordered_map<uint64_t, uint64_t>& inlined_rets);
+    static bool explore_with(Region& r, uint32_t max_insns, uint32_t inline_max, uint32_t cs_limit, bool fast_sys,
+                             const std::unordered_set<uint64_t>* patched,
+                             size_t (*read_code)(void*, uint64_t, const uint8_t*&, uint8_t (&)[kMaxInsn]), void* read_ctx);
+    static void connect(Region& r, const std::unordered_map<uint64_t, uint32_t>& at,
+                        const std::unordered_map<uint32_t, uint32_t>& inlined_calls,
+                        const std::unordered_map<uint32_t, uint64_t>& inlined_rets,
+                        const std::unordered_map<uint32_t, uint32_t>& clone_taken,
+                        const std::unordered_map<uint32_t, uint32_t>& clone_next);
     void keep_code(Region& r);
+    static bool keep_code_direct(Region& r, const DirectCodeSnap& snap);
+    void reset_live_regions() {
+        for (uint32_t i = 0; i < _live_region_count; ++i) _live_regions[i]->in_live_regions = false;
+        _live_region_count = 0;
+        _live_regions_overflow = false;
+    }
     void mark_code_page(uint64_t gpa);
     void mark_code_range(Region& r, uint64_t gpa, uint32_t bytes);
     void rebuild_page_bits(uint32_t pg);
@@ -385,20 +412,38 @@ private:
         Region* target = nullptr;
         uint32_t clear_gen = 0;
         uint32_t rejit_gen = 0;
+        uint32_t max_insns = kRegionInsns;
+        uint32_t inline_max = kTier2InlineMax;
         uint8_t target_tier = 2;
         bool set_no_bail = false;
+        bool offload_explore = false;
         bool ok = false;
+        DirectCodeSnap snap{};
         Region built{};
         std::vector<std::pair<uint64_t, void (**)(JitState*)>> links{};
         std::vector<IcSlot*> ics{};
         std::vector<PatchLink> patch_links{};
+    };
+    struct RejitWorker {
+        RejitWorker();
+        ~RejitWorker();
+        Jit* jit = nullptr;
+        uint32_t id = 0;
+        Thread thread{};
+        std::unique_ptr<CompileCache> cache;
+        StablePool<void (*)(JitState*)> link_pool{};
+        StablePool<IcSlot> ic_pool{};
+        void run() { jit->rejit_worker(id); }
     };
     static constexpr size_t kMaxRejitQueue = 64;
     bool ensure_rejit_worker();
     bool enqueue_rejit(Region& r, bool set_no_bail, uint8_t target_tier = 2);
     void install_completed();
     void drain_rejit(bool stop_worker);
-    void rejit_worker();
+    void rejit_worker(uint32_t worker_id);
+    size_t rejit_queue_size_locked() const {
+        return _rejit_buckets[0].size() + _rejit_buckets[1].size() + _rejit_buckets[2].size() + _rejit_buckets[3].size();
+    }
 
     Interpreter& _i;
     Counts _counts{};
@@ -448,19 +493,25 @@ private:
     std::unique_ptr<CompileCache> _compile_cache;
     std::unique_ptr<CompileCache> _rejit_cache;
     Mutex _rejit_mutex{};
+    Mutex _arena_mutex{};
     Event _rejit_wake{}, _rejit_idle{};
-    Thread _rejit_thread{};
-    std::deque<std::unique_ptr<RejitJob>> _rejit_queue{}, _rejit_done{};
-    StablePool<void (*)(JitState*)> _rejit_link_pool{};
-    StablePool<IcSlot> _rejit_ic_pool{};
+    RejitWorker _rejit_workers[kMaxRejitWorkers]{};
+    uint32_t _rejit_worker_count = 0;
+    uint32_t _rejit_active = 0;
+    // 4 FIFO priority buckets: 0 = T2-loop, 1 = T2-other, 2 = T3-loop, 3 = T3-other
+    std::deque<std::unique_ptr<RejitJob>> _rejit_buckets[4]{};
+    std::deque<std::unique_ptr<RejitJob>> _rejit_done{};
     std::vector<void (**)(JitState*)> _installed_rejit_links{};
     std::vector<IcSlot*> _installed_rejit_ics{};
+    std::array<Region*, kMaxLiveRegions> _live_regions{};
+    uint32_t _live_region_count = 0;
+    bool _live_regions_overflow = false;
     uint32_t _clear_gen = 1;
     uint32_t _pending_patch_links = 0;
     uint32_t _patch_pending_gen = 1;
     uint32_t _rejit_ready = 0;
     uint32_t _hot_arena_full = 0;
-    bool _rejit_worker_started = false, _rejit_worker_failed = false, _rejit_stop = false, _rejit_busy = false;
+    bool _rejit_worker_started = false, _rejit_worker_failed = false, _rejit_stop = false;
 };
 
 struct CompileSink {
@@ -468,6 +519,7 @@ struct CompileSink {
     void (**(*alloc_link)(void*, uint64_t))(JitState*) = nullptr;
     Jit::IcSlot* (*alloc_ic)(void*) = nullptr;
     void* ctx = nullptr;
+    Mutex* arena_mutex = nullptr;
 };
 
 } // namespace vrtl

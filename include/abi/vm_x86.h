@@ -53,22 +53,37 @@ constexpr uint32_t kVmRunGprs          = 1u << 0; // rax, rbx, rcx, rdx and rip 
 constexpr uint32_t kVmRunIrqWindow     = 1u << 1; // exit with kVmExitIntr once irq_ready
 constexpr uint32_t kVmRunTrapDpmiInts  = 1u << 2; // VM86: trap INT 1Ch/23h/24h to userspace (DPMI hooks active)
 constexpr uint32_t kVmRunFastDpmiInt31 = 1u << 3; // VM86: emulate DPMI INT 31h AX=0900..0902 in-kernel
+constexpr uint32_t kVmRunOutBuf        = 1u << 4; // batch fire-and-forget VGA/OPL OUTs in out_buf[0..out_count-1]
+constexpr uint32_t kVmRunMmio          = 1u << 5; // decode simple MMIO (io_size != 0): stores advance RIP; loads await kVmRunMmioComplete
+constexpr uint32_t kVmRunMmioComplete  = 1u << 6; // apply mmio_data to pending decoded MMIO load and advance RIP
 
 // VmRun::exit_flags (out)
 constexpr uint8_t kVmExitFlagOsxsave = 1u << 0; // guest CR4.OSXSAVE is set
+constexpr uint8_t kVmExitFlagPause   = 1u << 1; // exit was PAUSE / PLE loop (yield)
+
+struct VmOutEntry {
+    uint16_t port;
+    uint8_t  size;
+    uint8_t  pad;
+    uint32_t data;
+};
+constexpr uint32_t kVmOutBufMax = 32;
 
 struct VmRun {
-    uint32_t flags;        // kVmRun*
-    uint32_t event;        // kVmEvent* | vector to deliver first; 0 = none
-    uint32_t event_error;
-    uint32_t limit_us;     // exit with kVmExitIntr after this time; 0 = only at host interrupts
-    uint64_t rax, rbx, rcx, rdx, rip; // out: always
-    uint64_t rflags;       // out
-    VmExit   exit;         // out
-    uint8_t  cr8;          // in/out: task priority (CR8[3:0] <-> LAPIC TPR[7:4])
-    uint8_t  exit_flags;   // out: kVmExitFlag*
-    uint8_t  xcr0;         // out: live guest XCR0 low byte when kVmCapXsave is supported
-    uint8_t  pad[5];
+    uint32_t   flags;      // kVmRun*
+    uint32_t   event;      // kVmEvent* | vector to deliver first; 0 = none
+    uint32_t   event_error;
+    uint32_t   limit_us;   // exit with kVmExitIntr after this time; 0 = only at host interrupts
+    uint64_t   rax, rbx, rcx, rdx, rip; // out: always
+    uint64_t   rflags;     // out
+    VmExit     exit;       // out
+    uint8_t    cr8;        // in/out: task priority (CR8[3:0] <-> LAPIC TPR[7:4])
+    uint8_t    exit_flags; // out: kVmExitFlag*
+    uint8_t    xcr0;       // out: live guest XCR0 low byte when kVmCapXsave is supported
+    uint8_t    out_count;  // out: valid entries in out_buf[] (0..kVmOutBufMax)
+    uint8_t    pad[4];
+    uint64_t   mmio_data;  // out on decoded MMIO write; in with kVmRunMmioComplete on MMIO read
+    VmOutEntry out_buf[kVmOutBufMax]; // out: trailing, kernel copies only out_count entries
 };
 
 inline bool vm_exit_writes(const VmExit& e) { return e.io_is_in == 0; } // kVmExitMmio
@@ -82,7 +97,9 @@ namespace abi {
 using x86::VmSeg;
 using x86::VmRegs;
 using x86::VmExit;
+using x86::VmOutEntry;
 using x86::VmRun;
+using x86::kVmOutBufMax;
 using x86::kVmEventValid;
 using x86::kVmEventError;
 using x86::kVmEventIrq;
@@ -93,7 +110,11 @@ using x86::kVmRunGprs;
 using x86::kVmRunIrqWindow;
 using x86::kVmRunTrapDpmiInts;
 using x86::kVmRunFastDpmiInt31;
+using x86::kVmRunOutBuf;
+using x86::kVmRunMmio;
+using x86::kVmRunMmioComplete;
 using x86::kVmExitFlagOsxsave;
+using x86::kVmExitFlagPause;
 using x86::vm_exit_writes;
 using x86::vm_run_again;
 

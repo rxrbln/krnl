@@ -659,15 +659,42 @@ inline bool is_lapic_msr(uint32_t msr) {
            (msr >= hw::kMsrX2Apic && msr < hw::kMsrX2ApicEnd);
 }
 
+// Fire-and-forget VGA/OPL OUT port filter for kVmRunOutBuf batching (size 1 or 2, non-string OUT).
+inline bool vm_out_port_batchable(uint32_t port, uint8_t size) {
+    if (size != 1u && size != 2u) return false;
+    if (port >= 0x3C6u && port <= 0x3C9u) return true; // VGA DAC
+    if (port == 0x3D4u || port == 0x3D5u || port == 0x3B4u || port == 0x3B5u) return true; // VGA CRTC
+    if (port == 0x3C0u || port == 0x3C4u || port == 0x3CEu) return true; // VGA Attr / Seq idx / GC idx
+    if (port == 0x388u || port == 0x389u || port == 0x228u || port == 0x229u) return true; // OPL2/3
+    if (port >= 0x220u && port <= 0x223u) return true; // SB Pro OPL
+    return false;
+}
+
+// Saved destination state for a single-syscall decoded MMIO load (kVmRunMmio / kVmRunMmioComplete).
+struct PendingMmio {
+    uint64_t rip = 0;
+    uint8_t  reg = 0;
+    uint8_t  size = 0;
+    uint8_t  dst_size = 0;
+    uint8_t  len = 0;
+    bool     valid = false;
+    bool     high_byte = false;
+    bool     zero_ext = false;
+    bool     mode64 = false;
+};
+
 // Compact x86/x86_64 MMIO load/store/xchg instruction decoder shared by SVM and VMX.
 // Supports MOV r/m<->r (88/89/8A/8B), MOV r/m,imm (C6/C7), MOVZX (0F B6/B7), XCHG (87), MOV moffs (A1/A3).
 struct DecodedMmioInsn {
     enum class Kind : uint8_t { kLoad, kStoreReg, kStoreImm, kXchg };
     Kind     kind = Kind::kLoad;
     uint8_t  size = 4;      // memory access width: 1, 2, 4, or 8
+    uint8_t  dst_size = 4;  // destination register width (for MOVZX: 2, 4, or 8)
     uint8_t  reg = 0;       // GPR index 0..15 (or 0..7 with high_byte for AH/CH/DH/BH)
     bool     high_byte = false;
     bool     zero_ext = false;
+    bool     has_lock = false;
+    bool     has_seg_override = false;
     uint8_t  len = 0;       // total instruction byte length
     uint64_t imm = 0;
 };
@@ -677,13 +704,14 @@ inline bool decode_mmio_insn(const uint8_t* buf, size_t avail, bool mode64, bool
     uint8_t rex = 0;
     bool has_rex = false;
     bool op_override = false, addr_override = false;
+    bool has_lock = false, has_seg_override = false;
     while (pos < avail) {
         const uint8_t b = buf[pos];
         if (b == 0x66u) { op_override = true; ++pos; continue; }
         if (b == 0x67u) { addr_override = true; ++pos; continue; }
-        if (b == 0xF0u) { ++pos; continue; } // LOCK
+        if (b == 0xF0u) { has_lock = true; ++pos; continue; } // LOCK
         if (b == 0xF2u || b == 0xF3u) return false; // REP/string: fall back to userspace
-        if ((b & 0xE7u) == 0x26u || b == 0x64u || b == 0x65u) { ++pos; continue; } // segment override
+        if ((b & 0xE7u) == 0x26u || b == 0x64u || b == 0x65u) { has_seg_override = true; ++pos; continue; } // segment override
         if (mode64 && (b & 0xF0u) == 0x40u) { rex = b; has_rex = true; ++pos; continue; }
         break;
     }
@@ -729,6 +757,8 @@ inline bool decode_mmio_insn(const uint8_t* buf, size_t avail, bool mode64, bool
 
     const uint8_t op = buf[pos++];
     out = DecodedMmioInsn{};
+    out.has_lock = has_lock;
+    out.has_seg_override = has_seg_override;
     if (op == 0x88u || op == 0x89u || op == 0x8Au || op == 0x8Bu || op == 0x87u) {
         uint8_t modrm = 0;
         if (!skip_modrm(modrm)) return false;
@@ -738,6 +768,7 @@ inline bool decode_mmio_insn(const uint8_t* buf, size_t avail, bool mode64, bool
                  : (op == 0x87u)                ? DecodedMmioInsn::Kind::kXchg
                                                 : DecodedMmioInsn::Kind::kStoreReg;
         out.size = byte_op ? 1u : op_size;
+        out.dst_size = out.size;
         out.high_byte = byte_op && !has_rex && r >= 4u && r < 8u;
         out.reg = out.high_byte ? static_cast<uint8_t>(r - 4u) : r;
         out.len = static_cast<uint8_t>(pos);
@@ -753,6 +784,7 @@ inline bool decode_mmio_insn(const uint8_t* buf, size_t avail, bool mode64, bool
         if (!fetch_le(imm_bytes, imm, sz == 8u)) return false;
         out.kind = DecodedMmioInsn::Kind::kStoreImm;
         out.size = sz;
+        out.dst_size = sz;
         out.imm = imm;
         out.len = static_cast<uint8_t>(pos);
         return true;
@@ -763,6 +795,7 @@ inline bool decode_mmio_insn(const uint8_t* buf, size_t avail, bool mode64, bool
         pos += moffs_bytes;
         out.kind = (op == 0xA1u) ? DecodedMmioInsn::Kind::kLoad : DecodedMmioInsn::Kind::kStoreReg;
         out.size = op_size;
+        out.dst_size = op_size;
         out.reg = 0u;
         out.len = static_cast<uint8_t>(pos);
         return true;
@@ -774,6 +807,7 @@ inline bool decode_mmio_insn(const uint8_t* buf, size_t avail, bool mode64, bool
             if (!skip_modrm(modrm)) return false;
             out.kind = DecodedMmioInsn::Kind::kLoad;
             out.size = (op2 == 0xB6u) ? 1u : 2u;
+            out.dst_size = op_size;
             out.reg = static_cast<uint8_t>(((modrm >> 3) & 7u) | ((rex & 4u) ? 8u : 0u));
             out.zero_ext = true;
             out.len = static_cast<uint8_t>(pos);
@@ -787,6 +821,7 @@ inline bool decode_mmio_insn(const uint8_t* buf, size_t avail, bool mode64, bool
 inline uint64_t mmio_merge_gpr(uint64_t cur, uint64_t val, const DecodedMmioInsn& insn, bool mode64) {
     if (insn.zero_ext) {
         const uint64_t z = (insn.size == 1u) ? (val & 0xFFULL) : (val & 0xFFFFULL);
+        if (insn.dst_size == 2u) return (cur & ~0xFFFFULL) | z;
         return mode64 ? z : ((cur & ~0xFFFFFFFFULL) | z);
     }
     switch (insn.size) {

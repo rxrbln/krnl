@@ -252,6 +252,7 @@ struct AmdSvm {
         bool         pending_nmi = false;  // queued NMI deferred until v.pending == 0
         uint64_t     mmio_cached_rip = 0;  // RIP of last mmio_write_info(..., advance=false) decode
         uint8_t      mmio_cached_len = 0;  // instruction length cached for single-decode ioeventfd advance
+        PendingMmio  pending_mmio{};       // pending decoded MMIO load awaiting kVmRunMmioComplete
         uint64_t     dr[4]{};
         SvmGuestRegs regs{};
         VirtLapic    lapic{};
@@ -634,6 +635,7 @@ struct AmdSvm {
         v.pending = 0;
         v.pending_nmi = false;
         v.mmio_cached_len = 0;
+        v.pending_mmio.valid = false;
         if (crx_changed) v.dirty |= kCleanCrx;
         if (dt_changed) v.dirty |= kCleanDt;
         if (seg_changed) v.dirty |= kCleanSeg;
@@ -666,7 +668,7 @@ struct AmdSvm {
     static void write_dr7(uint64_t v) { asm volatile("mov %0, %%dr7" : : "r"(v)); }
 
     // Runs the guest up to an exit for the caller. Host interrupts stay pending until the host enables them.
-    bool run(Vcpu& v, uint32_t cpu, CpuAsids& asids, uint64_t host_vmcb_pa, bool& host_saved,
+    bool run(Vcpu& v, uint32_t cpu, CpuAsids& asids, uint64_t host_vmcb_pa, bool& host_saved, bool& host_fresh,
              uint64_t host_fs_base, uint64_t host_kgs_base, bool has_fsgsbase, abi::VmRun* io,
              uint64_t tsc_offset = 0, uint64_t* hw_xcr0 = nullptr) {
         auto* vmcb = at<SvmVmcb>(v.vmcb_pa);
@@ -678,6 +680,26 @@ struct AmdSvm {
         }
         const bool irqchip = v.vm->irqchip.enabled;
         auto irq_ready = [&] { return (vmcb->rflags & hw::kEflagsIf) != 0 && (vmcb->interrupt_shadow & kShadow) == 0 && v.pending == 0; };
+
+        if (io->flags & abi::kVmRunMmioComplete) {
+            if (v.pending_mmio.valid && vmcb->rip == v.pending_mmio.rip) {
+                const PendingMmio pm = v.pending_mmio;
+                DecodedMmioInsn insn{};
+                insn.kind = DecodedMmioInsn::Kind::kLoad;
+                insn.size = pm.size;
+                insn.dst_size = pm.dst_size;
+                insn.reg = pm.reg;
+                insn.high_byte = pm.high_byte;
+                insn.zero_ext = pm.zero_ext;
+                insn.len = pm.len;
+                const uint64_t merged = mmio_merge_gpr(read_gpr(v, vmcb, pm.reg), io->mmio_data, insn, pm.mode64);
+                write_gpr(v, vmcb, pm.reg, merged);
+                (void)skip_to(v, vmcb, vmcb->rip + pm.len);
+            }
+            v.pending_mmio.valid = false;
+        } else {
+            v.pending_mmio.valid = false;
+        }
 
         if (io->flags & abi::kVmRunGprs) {
             vmcb->rax = io->rax; v.regs.rbx = io->rbx; v.regs.rcx = io->rcx; v.regs.rdx = io->rdx;
@@ -719,7 +741,8 @@ struct AmdSvm {
         if (!host_saved) {
             asm volatile("clgi\n\tvmsave %%rax" : : "a"(host_vmcb_pa) : "memory");
             host_saved = true;
-        } else {
+            host_fresh = true;
+        } else if (!host_fresh) {
             auto* host_vmcb = at<SvmVmcb>(host_vmcb_pa);
             host_vmcb->fs.base = host_fs_base;
             asm volatile("clgi" ::: "memory");
@@ -730,6 +753,9 @@ struct AmdSvm {
             } else {
                 host_vmcb->kernel_gs_base = host_kgs_base;
             }
+            host_fresh = true;
+        } else {
+            asm volatile("clgi" ::: "memory");
         }
         asm volatile("vmload %%rax" : : "a"(v.vmcb_pa) : "memory");
         const uint64_t host_tsc_aux = static_cast<uint64_t>(cpu);
@@ -832,9 +858,10 @@ struct AmdSvm {
                 v.pending = (vmcb->exitintinfo & kEventMask) |
                             ((vmcb->exitintinfo & abi::kVmEventError) ? (vmcb->exitintinfo & 0xFFFFFFFF00000000ULL) : 0ULL);
             }
-            again = resume_after(v, vmcb, out, host_mc, host_tsc_aux, tsc_aux_switched, caller_window, hw_xcr0);
+            bool buffered_out = false;
+            again = resume_after(v, vmcb, io, out, host_mc, host_tsc_aux, tsc_aux_switched, caller_window, hw_xcr0, buffered_out);
             if (host_mc) break;
-            if (again && ++internal_exits >= kMaxInternalExits) {
+            if (again && !buffered_out && ++internal_exits >= kMaxInternalExits) {
                 *out = abi::VmExit{};
                 out->reason = abi::kVmExitIntr;
                 again = false;
@@ -965,6 +992,8 @@ private:
                 v.regs = SvmGuestRegs{};
                 v.pending = 0;
                 v.pending_nmi = false;
+                v.mmio_cached_len = 0;
+                v.pending_mmio.valid = false;
                 v.flush_tlb = true;
                 v.flush_tlb_global = true;
                 v.dirty |= kCleanCrx | kCleanDt | kCleanSeg;
@@ -1327,8 +1356,8 @@ private:
     }
 
     // Fills in the exit; true if it needs nothing from the caller.
-    bool resume_after(Vcpu& v, SvmVmcb* vmcb, abi::VmExit* out, bool& host_mc, uint64_t host_tsc_aux,
-                      bool& tsc_aux_switched, bool caller_window, uint64_t* hw_xcr0) {
+    bool resume_after(Vcpu& v, SvmVmcb* vmcb, abi::VmRun* io, abi::VmExit* out, bool& host_mc, uint64_t host_tsc_aux,
+                      bool& tsc_aux_switched, bool caller_window, uint64_t* hw_xcr0, bool& buffered_out) {
         const uint64_t code = vmcb->exitcode, info = vmcb->exitinfo1;
         *out = abi::VmExit{};
         out->vendor_code = code;
@@ -1391,6 +1420,7 @@ private:
             break;
         case kExitPause:
             (void)finish_insn(v, vmcb, 2u);
+            io->exit_flags |= abi::x86::kVmExitFlagPause;
             out->reason = abi::kVmExitIntr;
             break;
         case kExitRdpmc:
@@ -1416,6 +1446,14 @@ private:
             out->io_port = static_cast<uint32_t>((info >> 16) & 0xFFFFu);
             out->io_data = static_cast<uint32_t>(vmcb->rax);
             out->insn_len = skip_to(v, vmcb, vmcb->exitinfo2);
+            if (out->io_is_in == 0u && (io->flags & abi::kVmRunOutBuf) != 0u &&
+                vm_out_port_batchable(out->io_port, out->io_size) && io->out_count < abi::kVmOutBufMax) {
+                const uint32_t masked = (out->io_size == 1u) ? (out->io_data & 0xFFu) : (out->io_data & 0xFFFFu);
+                io->out_buf[io->out_count++] = abi::VmOutEntry{
+                    static_cast<uint16_t>(out->io_port), out->io_size, 0u, masked};
+                buffered_out = true;
+                return true;
+            }
             break;
         case kExitRdtscp:
             if (!rdtscp_available) {
@@ -1521,6 +1559,31 @@ private:
             out->reason = abi::kVmExitMmio;
             out->mmio_gpa = gpa;
             out->io_is_in = (info & 2u) ? 0u : 1u;
+            if ((io->flags & abi::kVmRunMmio) != 0u) {
+                uint8_t buf[15]{};
+                bool mode64 = false, def32 = false;
+                const size_t avail = fetch_guest_insn(*v.vm, vmcb, buf, mode64, def32);
+                DecodedMmioInsn insn{};
+                if (decode_mmio_insn(buf, avail, mode64, def32, insn) &&
+                    !insn.has_lock && !insn.has_seg_override && insn.kind != DecodedMmioInsn::Kind::kXchg) {
+                    if (out->io_is_in == 0u &&
+                        (insn.kind == DecodedMmioInsn::Kind::kStoreReg || insn.kind == DecodedMmioInsn::Kind::kStoreImm)) {
+                        const uint64_t gpr_val = (insn.kind == DecodedMmioInsn::Kind::kStoreReg)
+                                               ? read_gpr(v, vmcb, insn.reg) : 0ULL;
+                        out->io_size = insn.size;
+                        out->insn_len = insn.len;
+                        io->mmio_data = mmio_extract_val(gpr_val, insn);
+                        v.mmio_cached_rip = vmcb->rip;
+                        v.mmio_cached_len = insn.len;
+                    } else if (out->io_is_in == 1u && insn.kind == DecodedMmioInsn::Kind::kLoad) {
+                        v.pending_mmio = PendingMmio{
+                            vmcb->rip, insn.reg, insn.size, insn.dst_size, insn.len,
+                            true, insn.high_byte, insn.zero_ext, mode64};
+                        out->io_size = insn.size;
+                        out->insn_len = insn.len;
+                    }
+                }
+            }
             break;
         }
         default:

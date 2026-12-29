@@ -149,16 +149,57 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
         return;
     case kVgaSeqIndex: return in ? void(v = _seq_index) : void(_seq_index = v);
     case kVgaSeqData:
-        reg(_seq, kVgaSeqRegs, _seq_index);
-        if (!in) {
-            update_direct();
-            if (_seq_index == kVgaSeqClock) update_beam();
+        if (in) {
+            if (_seq_index < kVgaSeqRegs) v = _seq[_seq_index];
+            return;
+        }
+        if (_seq_index == kVgaSeqMap) {
+            if (_seq[kVgaSeqMap] != v) {
+                _seq[kVgaSeqMap] = v;
+                const uint8_t map = v & 15u;
+                _write_mask = ((map * 0x00204081u) & 0x01010101u) * 0xFFu;
+                const bool single_plane = map != 0u && (map & (map - 1u)) == 0u;
+                const bool all_planes = map == 0x0Fu;
+                if (_simple_write0 && (single_plane || all_planes) && is_planes_view() &&
+                    _cells.size() >= kPlane && _bank < _cells.size() / kPlane) {
+                    _direct.base = reinterpret_cast<uint8_t*>(&_cells[static_cast<size_t>(_bank) * kPlane]) + (single_plane ? __builtin_ctz(map) : 0);
+                    _direct.limit[0] = kPlane;
+                    _direct.limit[1] = kPlane - 1u;
+                    _direct.limit[2] = kPlane - 3u;
+                    _direct.all_planes = all_planes ? 1u : 0u;
+                } else {
+                    _direct.base = nullptr;
+                    _direct.limit[0] = _direct.limit[1] = _direct.limit[2] = 0u;
+                    _direct.all_planes = 0u;
+                }
+            }
+            return;
+        }
+        if (_seq_index < kVgaSeqRegs && _seq[_seq_index] != v) {
+            _seq[_seq_index] = v;
+            if (_seq_index == kVgaSeqClock || _seq_index == kVgaSeqFont || _seq_index == kVgaSeqMemory) {
+                ++_dirty_gen, ++_reg_gen;
+            }
+            if (_seq_index == kVgaSeqMemory) update_direct();
+            else if (_seq_index == kVgaSeqClock) update_beam();
         }
         return;
     case kVgaGcIndex: return in ? void(v = _gc_index) : void(_gc_index = v);
     case kVgaGcData:
-        reg(_gc, kVgaGcRegs, _gc_index);
-        if (!in) update_direct();
+        if (in) {
+            if (_gc_index < kVgaGcRegs) v = _gc[_gc_index];
+            return;
+        }
+        if (_gc_index < kVgaGcRegs && _gc[_gc_index] != v) {
+            const uint8_t prev = _gc[_gc_index];
+            _gc[_gc_index] = v;
+            if (_gc_index == kVgaGcMisc || (_gc_index == kVgaGcMode && ((prev ^ v) & (kVgaGcShift2 | kVgaGcShift256)) != 0u)) {
+                ++_dirty_gen, ++_reg_gen;
+            }
+            if (_gc_index != kVgaGcCompare && _gc_index != kVgaGcReadMap && _gc_index != kVgaGcCare) {
+                update_direct();
+            }
+        }
         return;
     case kVgaCrtcIndex: return in ? void(v = _crtc_index) : void(_crtc_index = v);
     case kVgaCrtcData:
@@ -218,6 +259,40 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
     }
     default: return;
     }
+}
+
+void Vga::write_dac_bulk(const uint8_t* src, uint32_t count) {
+    if (!count || !src) return;
+    bool changed = false;
+    const uint8_t mask = _dac_bits == 8u ? 0xFFu : 0x3Fu;
+    uint8_t idx = _dac_write;
+    uint8_t part = _dac_part;
+    uint32_t i = 0;
+    while (i < count && part != 0u) {
+        const uint8_t next = src[i++] & mask;
+        if (_dac[idx][part] != next) _dac[idx][part] = next, changed = true;
+        if (++part == 3u) part = 0u, ++idx;
+    }
+    while (i + 3u <= count) {
+        const uint8_t r = src[i] & mask;
+        const uint8_t g = src[i + 1u] & mask;
+        const uint8_t b = src[i + 2u] & mask;
+        uint8_t* const d = _dac[idx];
+        if (d[0] != r || d[1] != g || d[2] != b) {
+            d[0] = r, d[1] = g, d[2] = b;
+            changed = true;
+        }
+        ++idx;
+        i += 3u;
+    }
+    while (i < count) {
+        const uint8_t next = src[i++] & mask;
+        if (_dac[idx][part] != next) _dac[idx][part] = next, changed = true;
+        if (++part == 3u) part = 0u, ++idx;
+    }
+    _dac_write = idx;
+    _dac_part = part;
+    if (changed) ++_dirty_gen, ++_reg_gen, _dac_dirty = true;
 }
 
 } // namespace vrtl

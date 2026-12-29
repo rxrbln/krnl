@@ -95,6 +95,7 @@ Cpu::~Cpu() {
 }
 
 bool Cpu::run_software(abi::x86::VmRun& r) {
+    r.out_count = 0;
     abi::x86::VmRegs g{};
     if (!get_regs(g)) return false;
     if (r.flags & abi::x86::kVmRunGprs) {
@@ -265,6 +266,13 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
 
 bool Cpu::run(abi::x86::VmRun& r) {
     if (_vm.software()) return run_software(r);
+    r.flags |= abi::x86::kVmRunMmio;
+    if (_mmio_complete_pending) {
+        r.flags |= abi::x86::kVmRunMmioComplete;
+        r.mmio_data = _mmio_complete_data;
+        _mmio_complete_pending = false;
+    }
+    r.out_count = 0;
     const uint64_t t0 = _stats ? now_ns() : 0;
     int32_t e = 0;
     if (_regs_dirty) {
@@ -313,6 +321,17 @@ bool Cpu::run(abi::x86::VmRun& r) {
 }
 
 bool Cpu::handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now) {
+    if (__builtin_expect(r.out_count != 0u, 0)) {
+        const uint32_t count = r.out_count > abi::x86::kVmOutBufMax ? abi::x86::kVmOutBufMax : r.out_count;
+        for (uint32_t i = 0; i < count; ++i) {
+            const abi::x86::VmOutEntry& e = r.out_buf[i];
+            if (e.size >= 1u && e.size <= 4u) {
+                uint32_t v = e.data;
+                _machine.port_io(e.port, false, e.size, v, now);
+            }
+        }
+        r.out_count = 0;
+    }
     const abi::x86::VmExit& ex = r.exit;
     Firmware* const firmware = _machine.firmware();
     constexpr uint32_t kVgaPortStreakBit = 1u << 16;
@@ -387,7 +406,7 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now) {
                 // Coalesce VGA DAC/Seq/CRTC/GC bursts, DMA programming, and SB16/OPL bursts on HW VMs to avoid
                 // kernel VM-exit roundtrips on every byte (now cheap since HW exits keep compiled JIT regions).
                 const uint16_t p = static_cast<uint16_t>(ex.io_port);
-                const bool planar = _machine.vga().view() == Vga::View::kPlanes;
+                const bool planar = _machine.vga().is_planes_view();
                 const bool vga_index = p == hw::kVgaDacWrite || p == hw::kVgaCrtcIndex;
                 const bool coalesce_vga = p == hw::kVgaDacData ||
                                           p == hw::kVgaCrtcData ||
@@ -468,6 +487,25 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now) {
         return true;
     }
     case abi::kVmExitMmio:
+        if (ex.io_size != 0u && ex.io_size <= 8u && device(ex.mmio_gpa)) {
+            const bool vga_planar_win = ex.mmio_gpa >= 0xA0000u && ex.mmio_gpa < 0xC0000u &&
+                                        !_vm.software() && firmware && _machine.vga().is_planes_view();
+            if (abi::vm_exit_writes(ex)) {
+                device_store(ex.mmio_gpa, ex.io_size, r.mmio_data);
+                if (vga_planar_win) {
+                    if (_stats) ++_stats->interp_runs;
+                    now = 0;
+                    if (_interpreter.run(until)) r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
+                }
+                return true;
+            }
+            if (!vga_planar_win) {
+                _mmio_complete_data = device_load(ex.mmio_gpa, ex.io_size);
+                _mmio_complete_pending = true;
+                r.exit.irq_ready = 0;
+                return true;
+            }
+        }
         now = 0;
         if (device(ex.mmio_gpa) && _interpreter.run(until)) {
             r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
@@ -634,7 +672,7 @@ void Cpu::take_signals(abi::x86::VmRun& r) {
     const uint32_t asked = __atomic_load_n(&_asked, __ATOMIC_SEQ_CST) ? __atomic_exchange_n(&_asked, 0u, __ATOMIC_SEQ_CST) : 0;
     if (asked & kInit) {
         _lapic.reset();
-        _stopped = true, _halted = false, _cli_hlt = false, _regs_dirty = false;
+        _stopped = true, _halted = false, _cli_hlt = false, _regs_dirty = false, _mmio_complete_pending = false;
         set_dead(true);
         r = abi::x86::VmRun{};
     }
@@ -648,6 +686,7 @@ void Cpu::take_signals(abi::x86::VmRun& r) {
         g.ldtr = {0, kSegLdt, 0xFFFF, 0};
         g.tr = {0, kSegTss32, 0xFFFF, 0};
         g.gdtr = g.idtr = {0, 0, 0xFFFF, 0};
+        _mmio_complete_pending = false;
         _stopped = !set_regs(g);
         _cli_hlt = false;
         set_dead(_stopped);

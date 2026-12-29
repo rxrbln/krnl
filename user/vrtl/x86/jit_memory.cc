@@ -204,6 +204,7 @@ Value Lowering::load(Seg seg, Value offset, uint32_t bytes) {
 }
 
 void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
+    invalidate_cw_mem();
     auto emit_st = [&](Value addr, Block* trap_bb) {
         _use_traps ? _b.store_trap(bytes, addr, v, trap_bb) : _b.store(bytes, addr, v);
     };
@@ -291,6 +292,7 @@ Value Lowering::load_f64(Seg seg, Value offset) {
 }
 
 void Lowering::store_f64(Seg seg, Value offset, Value v) {
+    invalidate_cw_mem();
     if (!(_shape.direct & 3u) || ((_shape.direct & 3u) == 3u && !_region.no_bail)) return _b.fstore(8, access(seg, offset, 8, true, retry()), v);
     Block *const slow = _b.block(), *const join = _b.block();
     _b.fstore(8, access(seg, offset, 8, true, slow), v);

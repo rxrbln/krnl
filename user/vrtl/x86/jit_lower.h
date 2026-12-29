@@ -22,9 +22,9 @@ public:
     };
     Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls, bool fast_tier = false, Jit* jit = nullptr,
              bool has_mulhs = true, const CompileSink* sink = nullptr, uint8_t fround_modes = 0,
-             bool cc_jit = false, bool has_v128 = false, bool has_carry = false, bool can_patch = false, bool use_traps = false)
+             bool cc_jit = false, bool has_v128 = false, bool has_vperm = false, bool has_carry = false, bool can_patch = false, bool use_traps = false)
         : _b{f, nullptr, wide}, _region(region), _region_owner(sink && sink->region_owner ? sink->region_owner : &region), _shape(region.shape),
-          _mode64(region.shape.mode == 8), _has_mulhs(has_mulhs), _cc_jit(cc_jit), _has_v128(has_v128), _has_carry(has_carry),
+          _mode64(region.shape.mode == 8), _has_mulhs(has_mulhs), _cc_jit(cc_jit), _has_v128(has_v128), _has_vperm(has_vperm), _has_carry(has_carry),
           _can_patch(can_patch), _use_traps(use_traps), _fround_modes(fround_modes), _calls(calls), _jit(jit), _sink(sink), _fast_tier(fast_tier) {
         for (uint32_t& id : _helper_id) id = ~0u;
     }
@@ -33,6 +33,10 @@ public:
 private:
     static constexpr uint32_t kGprs = 16;
     static constexpr uint8_t kCf = 1, kOther = 2, kAllFlags = 3;
+    // Pinned guest GPRs passed in CC_JIT R8..R11 (args 4..7): RSP(4), RAX(0), RCX(1), RDX(2)
+    static constexpr uint8_t kPinnedGprs[4] = {4, 0, 1, 2};
+    static constexpr bool is_pinned_gpr(uint32_t r) { return r == 4 || r == 0 || r == 1 || r == 2; }
+    bool is_paged() const { return _mode64 ? !(_shape.direct & 16u) : !(_shape.direct & 17u); }
     uint32_t gpr_count() const { return _mode64 ? 16u : 8u; }
     uint32_t gpr_bytes() const { return _mode64 ? 8u : 4u; }
     uint32_t rip_bytes() const { return _mode64 ? 8u : 4u; }
@@ -89,6 +93,9 @@ private:
         uint8_t addr_next = 0;
         uint8_t hoist_ok = 0;
         bool no_hoist = false;
+        int8_t x87_rc_const = -1;
+        Value cw_mem_addr = nullptr;
+        int8_t cw_mem_rc = -1;
     };
     struct Place { // of an operand
         bool memory;
@@ -125,13 +132,42 @@ private:
     void store_flag_slot(uint32_t i, Value v);
     Value load_budget() { return _budget_slot ? _b.load(4, _budget_slot) : kept(4, offsetof(JitState, budget)); }
     void store_budget(Value v) { _budget_slot ? _b.store(4, _budget_slot, v) : keep(4, offsetof(JitState, budget), v); }
-    void emit_tail_chain(Value fn, Value rem);
+    Value pinned_gpr_val(uint32_t r, bool use_env);
+    void spill_pinned(const Value pin_v[4]);
+    void emit_tail_chain(Value fn, Value rem, const Value pin_v[4] = nullptr);
     void flush(bool keep_flags = true);
     void flush_flags();
     void flush_x87();
     void sync_flags(); // flush_flags + copy flag slots to JitState (for vrtl_condition / exit / step)
-    void sync_state(bool sync_budget = true); // flush + copy GPR, budget, and flag slots to JitState (for exit / step)
-    void sync_slots_to_state(bool sync_budget = true); // copy GPR, budget, x87, and flag slots to JitState (for shared exit blocks)
+    void sync_state(bool sync_budget = true, bool sync_pinned = true); // flush + copy GPR, budget, and flag slots to JitState
+    void sync_slots_to_state(bool sync_budget = true, bool sync_pinned = true); // copy GPR, budget, x87, and flag slots to JitState
+    void invalidate_cw_mem() { _env.cw_mem_addr = nullptr, _env.cw_mem_rc = -1; }
+    // Additional V128 helpers (on top of RirBuilder)
+    Value vsplat(u8 ty, Value scalar) { return _b.add(_b.f->newInst(::Op::VSplat, ty, _b.bb, IRFunc::zeroLoc, scalar)); }
+    Value vmask(Value vec) { return _b.add(_b.f->newInst(::Op::VMask, IT_W, _b.bb, IRFunc::zeroLoc, vec)); }
+    Value vzip(u8 ty, Value a, Value b, int64_t imm) {
+        const Value i = _b.f->newInst(::Op::VZip, ty, _b.bb, IRFunc::zeroLoc, a, b);
+        i->imm = imm;
+        return _b.add(i);
+    }
+    Value vperm(u8 ty, Value a, Value ctl) { return _b.add(_b.f->newInst(::Op::VPerm, ty, _b.bb, IRFunc::zeroLoc, a, ctl)); }
+    Value vextract(Value vec, uint32_t lane, uint32_t bytes) {
+        const Value i = _b.f->newInst(::Op::VExtract, IT_W, _b.bb, IRFunc::zeroLoc, vec);
+        i->size = static_cast<u8>(bytes);
+        i->imm = lane;
+        return _b.add(i);
+    }
+    Value vswap(u8 ty, Value vec) { return _b.add(_b.f->newInst(::Op::VSwap, ty, _b.bb, IRFunc::zeroLoc, vec)); }
+    Value vitof(u8 ty, Value vec) {
+        const Value i = _b.f->newInst(::Op::IToF, ty, _b.bb, IRFunc::zeroLoc, vec);
+        i->sign = true;
+        return _b.add(i);
+    }
+    Value vftoi(u8 ty, Value vec) {
+        const Value i = _b.f->newInst(::Op::FToI, ty, _b.bb, IRFunc::zeroLoc, vec);
+        i->sign = true;
+        return _b.add(i);
+    }
     Block* leaving(Value rip, bool retry, uint32_t chain_cost = 0); // a block that returns or chains from here
     Block* retry();
     Block* shared_retry();
@@ -152,7 +188,14 @@ private:
     Place place(const Insn& in, uint32_t rmw_bytes = 0);
     Value cached_addr(const Insn& in, uint32_t bytes, bool write);
     Value get(const Place& p, uint32_t bytes, bool rex = false) { return p.memory ? (p.addr ? _b.load(bytes, p.addr) : load(p.seg, p.offset, bytes)) : reg(p.reg, bytes, rex); }
-    void put(const Place& p, uint32_t bytes, Value v, bool rex = false) { p.memory ? (p.addr ? _b.store(bytes, p.addr, v) : store(p.seg, p.offset, bytes, v)) : set_reg(p.reg, bytes, v, rex); }
+    void put(const Place& p, uint32_t bytes, Value v, bool rex = false) {
+        if (p.memory) {
+            invalidate_cw_mem();
+            p.addr ? _b.store(bytes, p.addr, v) : store(p.seg, p.offset, bytes, v);
+        } else {
+            set_reg(p.reg, bytes, v, rex);
+        }
+    }
     Value stack(int32_t offset);
     void push(uint32_t bytes, Value v);
 
@@ -218,23 +261,24 @@ private:
     const Region& _region;
     const Region* _region_owner;
     const JitShape _shape;
-    const bool _mode64, _has_mulhs, _cc_jit, _has_v128, _has_carry, _can_patch, _use_traps;
+    const bool _mode64, _has_mulhs, _cc_jit, _has_v128, _has_vperm, _has_carry, _can_patch, _use_traps;
     const uint8_t _fround_modes;
     const Calls _calls;
     uint32_t _helper_id[static_cast<size_t>(Helper::kCount)]{};
     Jit* _jit = nullptr;
     const CompileSink* _sink = nullptr;
     const JitInsn* _insn = nullptr;
-    Value _state = nullptr, _arg_direct_ram = nullptr, _arg_page_map = nullptr, _arg_budget = nullptr;
+    Value _state = nullptr, _arg_base = nullptr, _arg_aux = nullptr, _arg_budget = nullptr;
+    Value _arg_gpr[kGprs]{};
     Value _gpr_slot[kGprs]{};
     Value _xmm_slot[kGprs]{};
-    Value _budget_slot = nullptr, _x87_top_slot = nullptr, _x87_tmp_slot = nullptr;
+    Value _budget_slot = nullptr, _x87_top_slot = nullptr, _x87_tmp_slot = nullptr, _x87_rc = nullptr;
     Value _flag_slot[4]{};
     Value _direct_ram = nullptr, _arena_size = nullptr, _arena_end4 = nullptr, _direct_end = nullptr, _high_end = nullptr, _high_span = nullptr, _page_map = nullptr, _vga_direct = nullptr, _vga_base = nullptr, _vga_all_planes = nullptr, _vga_limit[3]{}, _lines_base = nullptr;
     Value _seg_base[6]{}, _seg_load_end[6]{}, _seg_store_end[6]{};
-    uint16_t _used_gprs = 0xFFFF, _written_gprs = 0xFFFF, _xmm_slots_mask = 0, _xmm_slots_written = 0;
-    uint8_t _seg_written = 0, _used_segs = 0x3Fu;
-    bool _uses_mem = true, _writes_mem = true, _uses_flags = true, _writes_flags = true, _uses_x87 = false, _has_loop = false, _pure_leaf = false, _fast_tier = false, _hoisted_invariant = false, _self_reentry = false;
+    uint16_t _used_gprs = 0xFFFF, _written_gprs = 0xFFFF, _xmm_slots_mask = 0, _xmm_slots_written = 0, _xmm_v128_mask = 0, _xmm_v128_written = 0;
+    uint8_t _seg_written = 0, _used_segs = 0x3Fu, _spilled_unused_pin = 0;
+    bool _uses_mem = true, _writes_mem = true, _uses_flags = true, _writes_flags = true, _uses_x87 = false, _writes_x87_cw = false, _uses_x87_round = false, _has_loop = false, _pure_leaf = false, _fast_tier = false, _hoisted_invariant = false, _self_reentry = false;
     HoistedBase _hoisted[kMaxHoisted]{};
     uint32_t _num_hoisted = 0;
     Block *_retry_bb = nullptr, *_chain_bb = nullptr, *_reentry_bb = nullptr;

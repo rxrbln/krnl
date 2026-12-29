@@ -497,8 +497,8 @@ hal_svm_vmenter:
     ret
 
 /*
- * bool hal_vmx_vmenter(VmxGuestRegs* regs, uint32_t launched)
- * MS x64 ABI: rcx = regs, edx = launched (0 = vmlaunch, 1 = vmresume).
+ * bool hal_vmx_vmenter(VmxGuestRegs* regs, uint32_t launched, uintptr_t* host_rsp_cache)
+ * MS x64 ABI: rcx = regs, edx = launched (0 = vmlaunch, 1 = vmresume), r8 = host_rsp_cache.
  * Returns true on VM-exit (via hal_vmx_vmexit_entry), false if vmlaunch/vmresume fails.
  */
 hal_vmx_vmenter:
@@ -512,10 +512,14 @@ hal_vmx_vmenter:
     pushq %r15
     pushq %rcx            /* 0(%rsp): VmxGuestRegs* regs */
 
+    cmpq %rsp, (%r8)
+    je .Lvmx_rsp_ok
     mov $0x6C14, %rax     /* VMCS_HOST_RSP */
     vmwrite %rsp, %rax
+    mov %rsp, (%r8)
+.Lvmx_rsp_ok:
 
-    mov %edx, %r8d        /* preserve launched across optional L1D flush */
+    mov %edx, %r9d        /* preserve launched across optional L1D flush */
     cmpl $0, g_vm_l1d_flush(%rip)
     jz .Lvmx_no_l1d
     mov $0x10B, %ecx      /* IA32_FLUSH_CMD */
@@ -524,7 +528,7 @@ hal_vmx_vmenter:
     wrmsr
     mov (%rsp), %rcx      /* reload regs */
 .Lvmx_no_l1d:
-    test %r8d, %r8d
+    test %r9d, %r9d
     jz .Lvmx_do_launch
 
     VMX_LOAD_GPRS

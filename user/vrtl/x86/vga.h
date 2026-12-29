@@ -47,6 +47,11 @@ public:
 
     static bool has(uint16_t port) { return port >= hw::kVgaFirst && port <= hw::kVgaLast; }
     void io(uint16_t port, bool in, uint8_t& v, uint64_t now);
+    void write_dac_bulk(const uint8_t* src, uint32_t count);
+    bool may_change_window(uint16_t port) const {
+        return (port == hw::kVgaSeqData && _seq_index == hw::kVgaSeqMemory) ||
+               (port == hw::kVgaGcData && _gc_index == hw::kVgaGcMisc);
+    }
 
     // As a BIOS does: registers, palette and font of a mode; false if there is no such mode. text_lines: 200, 350 or 400
     bool set_mode(uint8_t mode, uint32_t text_lines = 400);
@@ -86,6 +91,9 @@ public:
     // What the guest finds at kWindow: RAM, either any or the planes' memory by chain 4; the planes; or a bank of the linear memory
     enum class View : uint8_t { kRam, kChained, kPlanes, kBank };
     View view() const;
+    bool is_planes_view() const {
+        return !_vbe.mode() && ((_gc[hw::kVgaGcMisc] >> 2) & 3u) < 2u && !(_seq[hw::kVgaSeqMemory] & hw::kVgaSeqChain4);
+    }
     uint32_t bank() const { return _bank; } // of 64 KiB
     struct Direct {
         uint8_t* base = nullptr;      // &_cells[_bank * kPlane] (+ single plane byte offset when all_planes == 0)

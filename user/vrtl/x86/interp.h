@@ -158,6 +158,16 @@ private:
     abi::x86::VmRegs _hw_last_g{};
     uint32_t _hw_last_map_gen = 0;
     bool _hw_last_valid = false, _hw_jit_stale = false;
+    struct ShapeCache {
+        bool valid = false;
+        bool linux_user = false;
+        uint8_t mode = 0, stack = 0, cpl = 0, vga_planes = 0;
+        uint32_t map_gen = 0;
+        uint64_t cr0_bits = 0, rflags_vm = 0, efer_lma = 0;
+        abi::x86::VmSeg segs[6]{};
+        uint8_t* user_base = nullptr;
+        uint64_t user_size = 0;
+    } _shape_cache{};
     LargeRange _large[kMaxLarge]{};
     uint32_t _large_count = 0;
     bool _large_overflow = false;

@@ -242,7 +242,7 @@ private:
     uint8_t _port92 = 2; // A20 is open
     uint16_t _power_enable = 0;
     uint32_t _vga_poll_count = 0;
-    uint8_t _vga_poll_seen = 0;
+    uint8_t _vga_poll_seen = 0, _screen_state = 0xFFu;
     bool _vga_poll_retrace = false, _vga_poll_break = false;
     bool _ioapic_timer_masked = true, _dpmi_int31_hooked = false, _port_slept = false;
     uint32_t _ioapic_sel = 0;

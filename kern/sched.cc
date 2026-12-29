@@ -134,6 +134,10 @@ void set_task_id(Task& t, uint32_t id) {
     t.entered_ring_va = 0;
     t.call_pin_va = 0, t.call_pin_len = 0;
     t.call_pin_cache_va = 0, t.call_pin_cache_len = 0, t.call_pin_cache_gen = 0, t.call_pin_cache_kptr = nullptr;
+    t.call_pin_cache_pa = 0;
+    t.call_pin_active = 0;
+    t.call_pin_lock.reset();
+    t.fast_vm_fd = UINT32_MAX, t.fast_vm_id = 0, t.fast_vm_gen = 0, t.fast_vm_ptr = nullptr;
     t.id_next = g_id_heads[id & g_id_mask];
     g_id_heads[id & g_id_mask] = t.slot + 1u;
     t.id_linked = true;
@@ -1279,10 +1283,12 @@ void reap_task(Task& child) {
     child.batch_ready = false;
     child.pinned_ring_ptr = nullptr;
     child.pinned_ring_va = 0;
-    child.call_pin_cache_kptr = nullptr;
-    child.call_pin_cache_va = 0;
-    child.call_pin_cache_len = 0;
+    drop_call_pin_cache(child);
     child.call_pin_cache_gen = 0;
+    child.fast_vm_fd = UINT32_MAX;
+    child.fast_vm_id = 0;
+    child.fast_vm_gen = 0;
+    child.fast_vm_ptr = nullptr;
     child.opening_fifo = 0;
     child.fifo_ino = 0;
     child.pending_open_inode = 0;
@@ -2437,6 +2443,13 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.call_pin_cache_va = 0;
     child.call_pin_cache_len = 0;
     child.call_pin_cache_gen = 0;
+    child.call_pin_cache_pa = 0;
+    child.call_pin_active = 0;
+    child.call_pin_lock.reset();
+    child.fast_vm_fd = UINT32_MAX;
+    child.fast_vm_id = 0;
+    child.fast_vm_gen = 0;
+    child.fast_vm_ptr = nullptr;
     child.aspace = aspace;
     set_task_id(child, new_task_id());
     child.parent_tid = parent->pid;
@@ -2754,8 +2767,12 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     Task& p = process_of(t);
     __atomic_store_n(&t->pinned_ring_ptr, static_cast<abi::IoRing*>(nullptr), __ATOMIC_RELEASE);
     t->pinned_ring_va = 0;
-    t->call_pin_cache_kptr = nullptr;
-    p.call_pin_cache_kptr = nullptr;
+    drop_call_pin_cache(*t);
+    drop_call_pin_cache(p);
+    __atomic_store_n(&p.fast_vm_fd, UINT32_MAX, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&p.fast_vm_gen, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&p.fast_vm_id, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&p.fast_vm_ptr, static_cast<VmObject*>(nullptr), __ATOMIC_RELEASE);
     __atomic_fetch_add(&p.page_changes, 1u, __ATOMIC_SEQ_CST);
     const bool from_elf_buf = (sqe.op_flags & abi::kSpawnElfBuf) != 0;
     DynamicElfStage elf_stage;
@@ -2877,7 +2894,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     t->aspace = new_aspace;
     __atomic_store_n(&p.pinned_ring_ptr, static_cast<abi::IoRing*>(nullptr), __ATOMIC_RELEASE);
     p.pinned_ring_va = 0;
-    p.call_pin_cache_kptr = nullptr;
+    drop_call_pin_cache(p);
     __atomic_fetch_add(&p.page_changes, 1u, __ATOMIC_SEQ_CST);
     p.ending = false;
     stop_thread(*t);
@@ -3133,6 +3150,8 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
     uint32_t sq_h = hdr.sq_head;
     uint32_t cq_t = hdr.cq_tail;
     uint32_t done = 0;
+    bool retry_in_place = false;
+    bool need_sched = false;
 
     while (done < avail && (cq_t - hdr.cq_head) < abi::kRingCapacity) {
         abi::Sqe sqe{};
@@ -3202,6 +3221,19 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
             if (!g_hal->copy_from_user(&cur_val, static_cast<hal::VirtAddr>(sqe.addr), sizeof(cur_val))) break;
             if (cur_val == sqe.op_flags) break; // must block -> fall back to g_kern_lock
             res = abi::kErrOk;
+        } else if (op == abi::OpCode::kVm) {
+            const int vrc = try_fast_vm_sqe(cpu, caller, sqe, res, need_sched);
+            if (vrc == 0) break;
+            if (k_ring != nullptr &&
+                (__atomic_load_n(&caller->pinned_ring_ptr, __ATOMIC_ACQUIRE) != k_ring ||
+                 __atomic_load_n(&leader.page_changes, __ATOMIC_ACQUIRE) != ring_gen)) {
+                k_ring = nullptr;
+            }
+            if (vrc == 2) {
+                if (sqe.opcode < kPerfOpMax) __atomic_fetch_add(&g_perf_opcodes[sqe.opcode], 1u, __ATOMIC_RELAXED);
+                retry_in_place = true;
+                break;
+            }
         } else {
             break;
         }
@@ -3218,21 +3250,47 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
         ++cq_t;
         ++done;
         if (sqe.opcode < kPerfOpMax) __atomic_fetch_add(&g_perf_opcodes[sqe.opcode], 1u, __ATOMIC_RELAXED);
+        if (need_sched) break;
     }
 
-    if (done == 0u) return false;
-    if (k_ring != nullptr) {
-        k_ring->sq_head = sq_h;
-        k_ring->cq_tail = cq_t;
-    } else if (!g_hal->copy_to_user(ring_va + offsetof(abi::IoRing, sq_head), &sq_h, sizeof(sq_h)) ||
-               !g_hal->copy_to_user(ring_va + offsetof(abi::IoRing, cq_tail), &cq_t, sizeof(cq_t))) {
-        return false;
+    if (done == 0u && !retry_in_place) return false;
+    if (done > 0u) {
+        if (k_ring != nullptr) {
+            k_ring->sq_head = sq_h;
+            k_ring->cq_tail = cq_t;
+        } else if (!g_hal->copy_to_user(ring_va + offsetof(abi::IoRing, sq_head), &sq_h, sizeof(sq_h)) ||
+                   !g_hal->copy_to_user(ring_va + offsetof(abi::IoRing, cq_tail), &cq_t, sizeof(cq_t))) {
+            return false;
+        }
     }
     ++pc.syscalls;
     ++caller->syscalls;
     __atomic_fetch_add(&g_perf_syscalls, 1u, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&g_fast_syscalls, done, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_fast_syscalls, done + (retry_in_place ? 1u : 0u), __ATOMIC_RELAXED);
     if (g_hal->ctx_set_retval) g_hal->ctx_set_retval(&caller->ctx, static_cast<intptr_t>(done));
+    if (need_sched || __atomic_load_n(&pc.need_resched, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&caller->pending_sig_mask, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&caller->ending, __ATOMIC_ACQUIRE)) {
+        KernLockGuard guard;
+        const size_t caller_idx = pc.current_idx;
+        const uint32_t switches = pc.switches;
+        if (need_sched || !caller->runnable() || __atomic_load_n(&pc.need_resched, __ATOMIC_ACQUIRE) != 0u ||
+            caller->ending || (__atomic_load_n(&g_s3_quiesce, __ATOMIC_ACQUIRE) != 0u && cpu != g_boot->boot_cpu_id)) {
+            if (caller->pending_sig_mask != 0u && takes_signals(*caller)) deliver_pending_signal(*caller);
+            schedule_next();
+        } else if (caller->pending_sig_mask != 0u && takes_signals(*caller)) {
+            deliver_pending_signal(*caller);
+            if (!caller->runnable()) schedule_next();
+        }
+        if (pc.switches != switches && pc.current_idx == caller_idx && g_hal->ctx_get_retval) {
+            out_ret = static_cast<intptr_t>(g_hal->ctx_get_retval(&caller->ctx));
+            return true;
+        }
+        if (caller->in_signal && g_hal->ctx_get_retval) {
+            out_ret = static_cast<intptr_t>(g_hal->ctx_get_retval(&caller->ctx));
+            return true;
+        }
+    }
     out_ret = static_cast<intptr_t>(done);
     return true;
 }

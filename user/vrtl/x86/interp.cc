@@ -206,6 +206,7 @@ bool Interpreter::load_seg(Seg seg, uint16_t sel) {
         *s[seg] = next;
         if (_shape.direct & 64u) {
             _state.segments[seg] = {static_cast<uint32_t>(next.base), 0xFFFDu, 0xFFFDu};
+            _shape_cache.valid = false;
             if (seg == kCs) _state.dispatch_tag = _jit.dispatch_tag_for(static_cast<uint32_t>(_g.cs.base), _g.cs.limit, _shape);
             return true;
         }
@@ -231,6 +232,7 @@ bool Interpreter::load_seg(Seg seg, uint16_t sel) {
         const bool flat = js.base == 0 && limit == 0xFFFFFFFFu && js.load_end && js.store_end;
         const uint8_t new_flat = flat ? static_cast<uint8_t>(old_flat | (1u << seg)) : static_cast<uint8_t>(old_flat & ~(1u << seg));
         _shape.flat = new_flat;
+        _shape_cache.valid = false;
         if (new_flat != old_flat) _state.dispatch_tag = _jit.dispatch_tag_for(static_cast<uint32_t>(_g.cs.base), _g.cs.limit, _shape);
         return true;
     }
@@ -975,6 +977,48 @@ bool Interpreter::string_io(const Insn& in) {
     if (!ports_allowed()) return raise_fault(kVecGp, true, 0);
     if (_machine.firmware() && (port == kFirmwarePort || port == kVideoPort)) return false;
     const uint64_t next = _g.rip + in.len, step = _g.rflags & kEflagsDf ? 0 - uint64_t{n} : n;
+    // Bulk fast path for REP OUTSB to VGA DAC data (0x3C9): copies palette bytes straight into _dac[].
+    if (!input && in.rep && n == 1u && port == kVgaDacData && !(_g.rflags & (kEflagsDf | kEflagsTf))) {
+        uint64_t rem = _g.rcx & low(in.address);
+        if (rem > 1u) {
+            uint64_t si = _g.rsi & low(in.address);
+            uint32_t done_total = 0;
+            while (rem > 0u && done_total < kRounds) {
+                const uint64_t addr = linear(in.seg, si, 1u, false);
+                if (!_ok) {
+                    _ok = done_total != 0u;
+                    return _ok;
+                }
+                const Page* const p = page(addr, false);
+                if (!p || !p->host) break;
+                const uint32_t off = static_cast<uint32_t>(addr % kPage);
+                uint64_t chunk = std::min<uint64_t>({rem, kPage - off, uint64_t{kRounds - done_total}});
+                if (in.address < 8) chunk = std::min<uint64_t>(chunk, low(in.address) - si + 1u);
+                (void)linear(in.seg, si + chunk - 1u, 1u, false);
+                if (!_ok) {
+                    _ok = true;
+                    break;
+                }
+                const uint32_t bytes = static_cast<uint32_t>(chunk);
+                if (_machine.has_apic()) {
+                    Guard guard(_machine.device_mutex());
+                    _machine.vga().write_dac_bulk(p->host + off, bytes);
+                } else {
+                    _machine.vga().write_dac_bulk(p->host + off, bytes);
+                }
+                si = (si + bytes) & low(in.address);
+                rem -= bytes;
+                done_total += bytes;
+                set_reg(kSi, in.address, true, si);
+                set_reg(kCx, in.address, true, _g.rcx - bytes);
+            }
+            if (done_total > 0u) {
+                _device = true;
+                if (rem == 0u) _g.rip = next;
+                return true;
+            }
+        }
+    }
     const uint32_t index = input ? kDi : kSi;
     for (uint32_t round = 0;; ++round) {
         if (in.rep && (_g.rcx & low(in.address)) == 0) break;
@@ -2326,23 +2370,65 @@ bool Interpreter::attempt(const Insn& in) {
 
 // The segments as translated code uses them, which does not change them
 void Interpreter::set_shape() {
+    static_assert(offsetof(abi::x86::VmRegs, gs) == offsetof(abi::x86::VmRegs, cs) + 5u * sizeof(abi::x86::VmSeg));
+    const bool is_linux_user = _machine.firmware() && _machine.firmware()->linux_user();
+    const uint64_t cr0_bits = _g.cr0 & (kCr0Pe | kCr0Pg | kCr0Ts);
+    const uint64_t rflags_vm = _g.rflags & kEflagsVm;
+    const uint64_t efer_lma = _g.efer & kEferLma;
+    const uint32_t map_gen = _machine.vm().map_generation();
+    const uint8_t vga_planes = (_machine.cpus() == 1 && _machine.vga().is_planes_view()) ? 1u : 0u;
+    uint8_t* const user_base = is_linux_user ? _machine.firmware()->user_host_base() : nullptr;
+    const uint64_t user_size = is_linux_user ? _machine.firmware()->user_arena_size() : 0u;
+    if (_shape_cache.valid &&
+        _shape_cache.linux_user == is_linux_user &&
+        _shape_cache.mode == _mode &&
+        _shape_cache.stack == _stack &&
+        _shape_cache.cpl == _cpl &&
+        _shape_cache.vga_planes == vga_planes &&
+        _shape_cache.map_gen == map_gen &&
+        _shape_cache.cr0_bits == cr0_bits &&
+        _shape_cache.rflags_vm == rflags_vm &&
+        _shape_cache.efer_lma == efer_lma &&
+        _shape_cache.user_base == user_base &&
+        _shape_cache.user_size == user_size &&
+        memcmp(_shape_cache.segs, &_g.cs, sizeof(_shape_cache.segs)) == 0) {
+        _state.dispatch_tag = _jit.dispatch_tag_for(
+            (is_linux_user || _mode == 8) ? 0u : static_cast<uint32_t>(_g.cs.base),
+            (is_linux_user || _mode == 8) ? 0xFFFFFFFFu : _g.cs.limit,
+            _shape);
+        return;
+    }
+    auto save_cache = [&]() {
+        _shape_cache.valid = true;
+        _shape_cache.linux_user = is_linux_user;
+        _shape_cache.mode = _mode;
+        _shape_cache.stack = _stack;
+        _shape_cache.cpl = _cpl;
+        _shape_cache.vga_planes = vga_planes;
+        _shape_cache.map_gen = map_gen;
+        _shape_cache.cr0_bits = cr0_bits;
+        _shape_cache.rflags_vm = rflags_vm;
+        _shape_cache.efer_lma = efer_lma;
+        _shape_cache.user_base = user_base;
+        _shape_cache.user_size = user_size;
+        memcpy(_shape_cache.segs, &_g.cs, sizeof(_shape_cache.segs));
+    };
     _shape.flat = 0;
-    if (_machine.firmware() && _machine.firmware()->linux_user()) {
-        uint8_t* const base = _machine.firmware()->user_host_base();
-        const uint64_t arena_size = _machine.firmware()->user_arena_size();
-        const bool arena_ok = base && arena_size >= 4096u;
-        _state.direct_ram = base;
-        _state.arena_size = static_cast<uintptr_t>(arena_size);
+    if (is_linux_user) {
+        const bool arena_ok = user_base && user_size >= 4096u;
+        _state.direct_ram = user_base;
+        _state.arena_size = static_cast<uintptr_t>(user_size);
         _state.direct_end = 0;
         _state.high_end = 0;
         _state.code_map = nullptr;
-        _state.page_map = arena_ok ? _jit.page_map(arena_size) : nullptr;
+        _state.page_map = arena_ok ? _jit.page_map(user_size) : nullptr;
         _state.vga_direct = nullptr;
         if (_mode == 8) {
             JitShape shape{8, 8, 0x0Fu, static_cast<uint8_t>(8u | (arena_ok ? (16u | 32u) : 0u) | (_cpl ? 128u : 0u))};
             _state.dispatch = _jit.dispatch_table();
             _state.dispatch_tag = _jit.dispatch_tag_for(0, 0xFFFFFFFFu, shape);
             _shape = shape;
+            save_cache();
             return;
         }
         JitShape shape{_mode, _stack, 0, static_cast<uint8_t>(8u | (arena_ok ? 16u : 0u) | (_cpl ? 128u : 0u))};
@@ -2355,6 +2441,7 @@ void Interpreter::set_shape() {
         _state.dispatch = _jit.dispatch_table();
         _state.dispatch_tag = _jit.dispatch_tag_for(0, 0xFFFFFFFFu, shape);
         _shape = shape;
+        save_cache();
         return;
     }
     if (_mode == 8) {
@@ -2369,6 +2456,7 @@ void Interpreter::set_shape() {
         _state.dispatch = _jit.dispatch_table();
         _state.dispatch_tag = _jit.dispatch_tag_for(0, 0xFFFFFFFFu, shape);
         _shape = shape;
+        save_cache();
         return;
     }
     JitShape shape{_mode, _stack, 0, static_cast<uint8_t>(_cpl ? 128u : 0u)};
@@ -2424,7 +2512,7 @@ void Interpreter::set_shape() {
                 shape.direct |= 2u;
             }
         }
-        if (_machine.cpus() == 1 && _machine.vga().view() == Vga::View::kPlanes) {
+        if (vga_planes) {
             _state.vga_direct = _machine.vga().direct();
             shape.direct |= 4u;
         }
@@ -2433,6 +2521,7 @@ void Interpreter::set_shape() {
     _state.dispatch = _jit.dispatch_table();
     _state.dispatch_tag = _jit.dispatch_tag_for(static_cast<uint32_t>(_g.cs.base), _g.cs.limit, shape);
     _shape = shape;
+    save_cache();
 }
 
 // The translated region at a decoded instruction, or nullptr
@@ -2526,7 +2615,11 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
     const bool kernel_pm = continuous && (!_machine.firmware() || (!_machine.firmware()->linux_user() && !_machine.firmware()->protected_mode()));
     const int32_t jit_budget = _jit.budget(1), jit_hot_budget = _jit.budget(2);
     const uint32_t clock_limit = continuous ? kSoftClock : kClock;
-    const uint32_t linger = _machine.vga().view() == Vga::View::kPlanes ? 4096u : kLinger;
+    const uint32_t linger = _machine.vga().is_planes_view() ? 4096u : kLinger;
+    auto clear_hw_stale = [&]() {
+        _hw_jit_stale = false;
+        if ((_g.cr0 & kCr0Pg) || !_jit.reverify_hw_live()) _jit.invalidate_verified();
+    };
     // A single-byte DSP probe needs a few instructions to arm its IRQ flag.
     // Keep its short polling loop out of the JIT until the next device tick.
     constexpr uint32_t kDmaTurnaround = 16;
@@ -2539,7 +2632,7 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
         const uint64_t cs_base = _mode == 8 ? 0ull : static_cast<uint32_t>(_g.cs.base);
         const uint64_t cur_va = _mode == 8 ? _g.rip : static_cast<uint32_t>(cs_base + _g.rip);
         if (!alone && (_mode != 8 || sizeof(uintptr_t) == 8) && _hot && !(_g.rflags & kEflagsTf) && (_mode == 8 || _g.rip <= _g.cs.limit) && _jit.maybe_has_va(cur_va)) {
-            if (__builtin_expect(_hw_jit_stale, 0)) _jit.invalidate_verified(), _hw_jit_stale = false;
+            if (__builtin_expect(_hw_jit_stale, 0)) clear_hw_stale();
             const uint64_t cr3 = (_g.cr0 & kCr0Pg) ? _g.cr3 : 0ull;
             r = _jit.enter_fast(cur_va, cs_base, _shape, cr3, _g.cs.limit, jit_budget, jit_hot_budget, _state);
         }
@@ -2584,7 +2677,7 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
             }
             const bool do_probe = !alone && (probe_jit || _jit.maybe_has_va(c->va));
             const bool was_alone = alone;
-            if (do_probe && __builtin_expect(_hw_jit_stale, 0) && _jit.maybe_has_va(c->va)) _jit.invalidate_verified(), _hw_jit_stale = false;
+            if (do_probe && __builtin_expect(_hw_jit_stale, 0) && (_jit.maybe_has_va(c->va) || c->hits + (backedge ? 8u : 1u) >= _hot)) clear_hw_stale();
             r = do_probe ? region(*c, backedge) : nullptr;
             alone = false, backedge = false;
             if (r) {
