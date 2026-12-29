@@ -48,6 +48,9 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint3
     return w.map(ring, shm_id, off, len);
 }
 
+// Keep unread record bytes below the transmit region. A pipelined
+// connection can send another request before it consumes the next reply.
+constexpr uint32_t kTcpPrefix = 2048u;
 uint32_t g_tcp_shm_bytes = 0;
 uint32_t g_tcp_shm_id = 0;
 uint8_t* g_tcp_shm_buf = nullptr;
@@ -383,6 +386,7 @@ struct NfsClient {
 
     void close_tcp(abi::IoRing& ring, bool keep_mounted = false) {
         ra_invalidate();
+        buffered = 0;
         for (auto& a : ahead) {
             if (a.pending) slots = 1;
             a.pending = false;
@@ -405,20 +409,20 @@ struct NfsClient {
     bool tcp_write_all(abi::IoRing& ring, const uint8_t* data, size_t len) {
         if (data_fd < 0 || !ensure_tcp_shm(ring)) return false;
         size_t off = 0;
-        const size_t max_chunk = (g_tcp_shm_bytes > 2048u) ? (g_tcp_shm_bytes - 2048u) : 1460u;
+        const size_t max_chunk = (g_tcp_shm_bytes > kTcpPrefix) ? (g_tcp_shm_bytes - kTcpPrefix) : 1460u;
         while (off < len) {
             size_t chunk = len - off;
             if (chunk > max_chunk) chunk = max_chunk;
-            nfs_fast_copy(g_tcp_shm_buf + 2048u, data + off, chunk);
+            nfs_fast_copy(g_tcp_shm_buf + kTcpPrefix, data + off, chunk);
             abi::Sqe sqe = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(data_fd),
                                          0, static_cast<uint32_t>(chunk), 0, 213);
             sqe.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply; // the next chunk uses the same buffer
-            sqe.offset = 2048u;
+            sqe.offset = kTcpPrefix;
             sqe.aux[0] = g_tcp_shm_id;
             int32_t w = abi::kErrAgain;
             for (int tries = 0; tries < 500 && w == abi::kErrAgain; ++tries) {
                 w = usr::ring_call(ring, sqe);
-                if (w == abi::kErrAgain) {
+                if (w == abi::kErrAgain && tries != 0) {
                     if (tries < 64) {
                         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 214));
                     } else {
@@ -434,34 +438,56 @@ struct NfsClient {
         return true;
     }
 
-    bool tcp_read_exact(abi::IoRing& ring, uint8_t* dst, size_t len) {
+    size_t buffered = 0, cursor = 0;
+
+    bool tcp_read_exact(abi::IoRing& ring, uint8_t* dst, size_t len, unsigned probes = 0) {
         if (data_fd < 0 || !ensure_tcp_shm(ring)) return false;
         size_t off = 0;
         int empty_tries = 0;
         while (off < len) {
-            size_t chunk = len - off;
+            const size_t remaining = len - off;
+            if (buffered) {
+                const size_t take = remaining < buffered ? remaining : buffered;
+                nfs_fast_copy(dst + off, g_tcp_shm_buf + cursor, take);
+                cursor += take;
+                buffered -= take;
+                off += take;
+                continue;
+            }
+            // Fetch the record marker and short replies in one net-srv IPC.
+            // Larger reads request only the current fragment, so any surplus
+            // is always confined to the reserved prefix.
+            size_t chunk = remaining < kTcpPrefix ? kTcpPrefix : remaining;
             if (chunk > g_tcp_shm_bytes) chunk = g_tcp_shm_bytes;
             abi::Sqe sqe = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(data_fd),
                                          0, static_cast<uint32_t>(chunk), 0, 215);
             sqe.flags = abi::kSqeFlagShm;
+            if (probes) sqe.flags |= abi::kSqeFlagNonBlock;
             sqe.offset = 0;
             sqe.aux[0] = g_tcp_shm_id;
             const int32_t r = usr::ring_call(ring, sqe);
+            if (r == abi::kErrWouldBlock && probes) {
+                --probes;
+                empty_tries = 0;
+                continue;
+            }
             if (r == abi::kErrAgain) {
-                if (++empty_tries > 600) { last_status = static_cast<uint32_t>(-r); return false; }
-                if (empty_tries > 64) {
-                    ++rx_sleeps;
-                    usr::sleep_ms(ring, 2u);
-                } else {
-                    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 216));
-                }
+                // Reissue the sleeping IPC to collect its reply before polling.
+                // A normal net-srv read already waits for TCP data.
+                if (++empty_tries <= 4) continue;
+                if (empty_tries > 8) { last_status = static_cast<uint32_t>(-r); return false; }
+                abi::PollFd fd{data_fd, abi::kPollIn, 0};
+                ++rx_sleeps;
+                if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kPoll, 0, reinterpret_cast<uintptr_t>(&fd),
+                                                       1, 1000, 216)) < 0) return false;
                 continue;
             }
             if (r <= 0) { last_status = static_cast<uint32_t>(r < 0 ? -r : 0); return false; }
             empty_tries = 0;
-            const size_t got = (static_cast<size_t>(r) < chunk) ? static_cast<size_t>(r) : chunk;
-            nfs_fast_copy(dst + off, g_tcp_shm_buf, got);
-            off += got;
+            if (static_cast<size_t>(r) > chunk) return false;
+            probes = 0;
+            buffered = static_cast<size_t>(r);
+            cursor = 0;
         }
         return true;
     }
@@ -545,12 +571,12 @@ struct NfsClient {
 
         char cmd[96];
         const size_t p = usr::fmt_buf(cmd, "connect %s!%s!%u", ip, port, static_cast<unsigned>(lport));
-        for (size_t i = 0; i < p; ++i) g_tcp_shm_buf[2048u + i] = static_cast<uint8_t>(cmd[i]);
+        for (size_t i = 0; i < p; ++i) g_tcp_shm_buf[kTcpPrefix + i] = static_cast<uint8_t>(cmd[i]);
 
         abi::Sqe wsqe = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(ctl_fd),
                                       0, static_cast<uint32_t>(p), 0, 217);
         wsqe.flags = abi::kSqeFlagShm;
-        wsqe.offset = 2048u;
+        wsqe.offset = kTcpPrefix;
         wsqe.aux[0] = g_tcp_shm_id;
         int32_t cw = abi::kErrAgain;
         for (int tries = 0; tries < 500 && cw == abi::kErrAgain; ++tries) {
@@ -629,12 +655,12 @@ struct NfsClient {
         return dec.ok;
     }
 
-    bool receive_record(abi::IoRing& ring, size_t& total) {
+    bool receive_record(abi::IoRing& ring, size_t& total, unsigned probes = 0) {
         total = 0;
         bool last = false;
         for (int frags = 0; !last && frags < 64; ++frags) {
             uint8_t hdr[4]{};
-            if (!tcp_read_exact(ring, hdr, 4u)) {
+            if (!tcp_read_exact(ring, hdr, 4u, frags == 0 ? probes : 0)) {
                 last_err = "rx_hdr";
                 return false;
             }
@@ -702,7 +728,8 @@ struct NfsClient {
 
     // Transmit tx_buf with Record Marking, receive full reply, validate RPC header & COMPOUND status.
     // Automatically reconnects TCP and retries once if an idle mounted connection was dropped by nfsd.
-    bool call_compound(abi::IoRing& ring, const XdrEnc& enc, XdrDec& out_dec, uint32_t* out_status, uint32_t* out_res_ops) {
+    bool call_compound(abi::IoRing& ring, const XdrEnc& enc, XdrDec& out_dec, uint32_t* out_status,
+                       uint32_t* out_res_ops, unsigned probes = 0) {
         if (!enc.ok) { seq_pending = false; return false; }
         uint8_t* const msg = enc.buf - 4;
         const uint32_t rm = 0x80000000u | static_cast<uint32_t>(enc.pos);
@@ -733,7 +760,7 @@ struct NfsClient {
             bool matched = false;
             // Replies to earlier transmissions of a resent call can arrive first: skip records of other xids.
             for (uint32_t stale = 0; stale < 64; ++stale) {
-                if (!receive_record(ring, total)) break;
+                if (!receive_record(ring, total, stale == 0 ? probes : 0)) break;
                 const uint32_t rx_xid = XdrDec(rx_buf, total).get_u32();
                 if (accept_ahead(rx_xid, total)) continue;
                 if (rx_xid == xid) { matched = true; break; }
@@ -1388,7 +1415,12 @@ struct NfsClient {
 
         XdrDec dec(nullptr, 0);
         uint32_t cst = 1, nres = 0;
-        if (!call_compound(ring, enc, dec, &cst, &nres)) return abi::kErrInval;
+        // For a small synchronous write the reply often arrives as net-srv
+        // finishes transmitting. Give it a few chances to pick up the frame
+        // before waiting for an interrupt. Only the first record marker uses
+        // this budget. The write still completes on the server's reply.
+        const unsigned probes = count <= 8192u ? 4u : 0u;
+        if (!call_compound(ring, enc, dec, &cst, &nres, probes)) return abi::kErrInval;
         if (!parse_sequence(dec) || cst != kNfs4Ok) return abi::kErrInval;
         if (dec.get_u32() != kOpPutFh || dec.get_u32() != kNfs4Ok) return abi::kErrInval;
         if (dec.get_u32() != kOpWrite || dec.get_u32() != kNfs4Ok) return abi::kErrInval;
@@ -1610,22 +1642,24 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     mount_at_boot(ring);
     abi::IpcMsg msg{}, next{};
-    bool queued = false;
+    bool queued = false, has_reply = false;
+    abi::Sqe reply{};
     for (;;) {
-        if (queued) msg = next;
-        const int32_t r = queued ? 1 : usr::ring_call(ring, usr::make_sqe(
-            abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
-            reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 262));
-        queued = false;
-        if (r <= 0) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 264));
-            continue;
+        if (queued) {
+            // Write gathering has already taken the next message off the queue.
+            usr::ring_call(ring, reply);
+            msg = next;
+            queued = false;
+        } else {
+            const int32_t r = usr::ipc_reply_and_recv(ring, abi::kIpcRecvAny, &msg, has_reply ? &reply : nullptr);
+            has_reply = false;
+            if (r <= 0) continue;
         }
 
         const int32_t ep = static_cast<int32_t>(msg.reserved & 0xFFFFu);
         const uint32_t op = msg.op;
         int32_t reply_status = abi::kErrOk;
-        auto reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, 0, 263);
+        reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, 0, 263);
         if (g_nfs.cur_uid != msg.client_uid || g_nfs.cur_gid != msg.client_gid) g_nfs.ra_invalidate();
         g_nfs.cur_uid = msg.client_uid;
         g_nfs.cur_gid = msg.client_gid;
@@ -2018,6 +2052,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         }
         reply.op_flags = static_cast<uint32_t>(reply_status);
-        usr::ring_call(ring, reply);
+        has_reply = true;
     }
 }
