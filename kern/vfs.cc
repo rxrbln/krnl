@@ -2188,7 +2188,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         g_perf_syscalls = 0;
         memset(g_perf_opcodes, 0, sizeof(g_perf_opcodes));
         memset(g_perf_vm_ops, 0, sizeof(g_perf_vm_ops));
-        __atomic_store_n(&g_perf_vm_entries, 0ULL, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_perf_vm_entries, 0u, __ATOMIC_RELAXED);
         memset(g_perf_vm_exits, 0, sizeof(g_perf_vm_exits));
         g_perf_vm_fills = 0;
         memset(g_perf_vm_io, 0, sizeof(g_perf_vm_io));

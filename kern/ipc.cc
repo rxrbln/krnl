@@ -2456,7 +2456,7 @@ static void vm_run_prep_limits(VcpuObject& v, const abi::VmRun& run, bool resume
     } else if (run.limit_us >= 10000u) {
         // 100 Hz tick bounds wakeup to <= 10 ms; skip timer_now() and LAPIC timer reprogramming.
         v.limit_at = 0;
-        v.limit_tick = __atomic_load_n(&g_timer_ticks, __ATOMIC_RELAXED) + (run.limit_us / 10000u);
+        v.limit_tick = timer_ticks_unlocked() + (run.limit_us / 10000u);
     } else {
         v.limit_tick = 0;
         start = g_hal->timer_now();
@@ -2495,7 +2495,7 @@ static VmRunOutcome vm_run_loop(Task* t, uint32_t vm_id, VmObject& vm, VcpuObjec
     const uint64_t limit_at = v.limit_at;
     const uint64_t limit_tick = v.limit_tick;
     auto limit_passed = [&]() -> bool {
-        if (limit_tick != 0 && __atomic_load_n(&g_timer_ticks, __ATOMIC_RELAXED) >= limit_tick) return true;
+        if (limit_tick != 0 && timer_ticks_unlocked() >= limit_tick) return true;
         return has_passed(limit_at);
     };
     auto has_buffered_out = [&]() -> bool {
@@ -2535,7 +2535,7 @@ static VmRunOutcome vm_run_loop(Task* t, uint32_t vm_id, VmObject& vm, VcpuObjec
             break;
         }
         const bool kicked_now = __atomic_load_n(&v.kicked, __ATOMIC_ACQUIRE);
-        if (iters > 0 && limit_tick != 0 && __atomic_load_n(&g_timer_ticks, __ATOMIC_RELAXED) >= limit_tick) {
+        if (iters > 0 && limit_tick != 0 && timer_ticks_unlocked() >= limit_tick) {
             run.exit = abi::VmExit{};
             run.exit.reason = abi::kVmExitIntr;
             break;
@@ -3003,7 +3003,7 @@ int try_fast_vm_sqe(hal::CpuId cpu, Task* caller, const abi::Sqe& sqe, int32_t& 
                 caller->wait_on(WaitOn::kVcpu, vcpu_wait_id(vm_id, vcpu));
                 uint64_t hlt_limit = limit_at;
                 if (hlt_limit == 0 && limit_tick != 0) {
-                    const uint64_t now_t = __atomic_load_n(&g_timer_ticks, __ATOMIC_RELAXED);
+                    const uint64_t now_t = timer_ticks_unlocked();
                     const uint64_t rem = limit_tick > now_t ? limit_tick - now_t : 1u;
                     const uint64_t now = g_hal->timer_now();
                     const uint64_t delta = rem * g_tick_interval;
@@ -3113,7 +3113,7 @@ int32_t vm_run(Task* t, const abi::Sqe& sqe, uint32_t vm_id, VcpuObject& v, bool
             t->wait_on(WaitOn::kVcpu, vcpu_wait_id(vm_id, vcpu));
             uint64_t hlt_limit = limit_at;
             if (hlt_limit == 0 && limit_tick != 0) {
-                const uint64_t now_t = __atomic_load_n(&g_timer_ticks, __ATOMIC_RELAXED);
+                const uint64_t now_t = timer_ticks_unlocked();
                 const uint64_t rem = limit_tick > now_t ? limit_tick - now_t : 1u;
                 const uint64_t now = g_hal->timer_now();
                 const uint64_t delta = rem * g_tick_interval;

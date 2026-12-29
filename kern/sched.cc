@@ -3260,7 +3260,8 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
                    sqe.addr != 0u && g_hal->timer_now && g_boot->timer_freq_hz != 0) {
             abi::ClockTime ct{};
             if (sqe.op_flags == abi::kClockRealtime) {
-                const uint64_t rtc = __atomic_load_n(&g_rtc_base_secs, __ATOMIC_ACQUIRE);
+                uint64_t rtc = 0; // two words on 32-bit machines, read under the kernel lock
+                if constexpr (sizeof(uintptr_t) == 8) rtc = __atomic_load_n(&g_rtc_base_secs, __ATOMIC_ACQUIRE);
                 if (rtc == 0u) break;
                 timer_to_timespec(g_hal->timer_now() - g_clock_start, &ct.sec, &ct.nsec);
                 ct.sec += rtc;

@@ -910,7 +910,7 @@ static_assert(offsetof(ucontext_t, uc_mcontext) == offsetof(abi::SigUContext, uc
 
 static uintptr_t signal_callbacks[32];
 static int signal_flags[32];
-static sigset_t signal_masks[32];
+static uint32_t signal_masks[32]; // no signal is above 31
 
 #if defined(__x86_64__)
 [[noreturn]] static void dispatch_signal(int signum, siginfo_t* info, void* uctx) {
@@ -980,9 +980,9 @@ int sigaction(int signum, const struct sigaction* act, struct sigaction* oldact)
         return -1;
     }
     const int prev_flags = __atomic_load_n(&signal_flags[signum], __ATOMIC_ACQUIRE);
-    const sigset_t prev_mask = __atomic_load_n(&signal_masks[signum], __ATOMIC_ACQUIRE);
+    const uint32_t prev_mask = __atomic_load_n(&signal_masks[signum], __ATOMIC_ACQUIRE);
     __atomic_store_n(&signal_flags[signum], act->sa_flags, __ATOMIC_RELEASE);
-    __atomic_store_n(&signal_masks[signum], act->sa_mask, __ATOMIC_RELEASE);
+    __atomic_store_n(&signal_masks[signum], static_cast<uint32_t>(act->sa_mask), __ATOMIC_RELEASE);
 
     uintptr_t previous = 0;
     const uintptr_t entry = (handler == reinterpret_cast<uintptr_t>(SIG_DFL) ||

@@ -1105,14 +1105,20 @@ extern hal::CpuId g_trace_cpu; // valid while recording under g_kern_lock
 extern kern::SpinLock g_shm_lock;
 extern kern::SpinLock g_klog_lock;
 extern uintptr_t g_kern_lock_spins;
-extern uint64_t g_fast_syscalls;
-extern uint64_t g_fast_anon_faults;
+extern uintptr_t g_fast_syscalls;
+extern uintptr_t g_fast_anon_faults;
 bool try_fast_anon_fault(hal::CpuId cpu, hal::VirtAddr page_va);
 extern volatile uint32_t g_smp_sched_ready;
 extern uint64_t g_tick_interval;
 extern uint64_t g_brief_idle;
 extern uint64_t g_hold_time;
 extern volatile uint64_t g_timer_ticks;
+// Without the kernel lock: a 32-bit machine reads the halves one after the other
+inline uint64_t timer_ticks_unlocked() {
+    uint64_t t = g_timer_ticks;
+    if constexpr (sizeof(uintptr_t) < sizeof(t)) for (uint64_t again; (again = g_timer_ticks) != t; t = again) {}
+    return t;
+}
 extern kern::SpinLock g_clock_lock;
 extern uint64_t g_clock_start;
 extern hal::PhysAddr g_vdso_pa;
@@ -1176,7 +1182,7 @@ extern uint32_t g_pt_pages_alloc;
 extern uint32_t g_perf_syscalls;
 extern uint32_t g_perf_opcodes[kPerfOpMax];
 extern uint32_t g_perf_vm_ops[kPerfVmOps];
-extern uint64_t g_perf_vm_entries;
+extern uintptr_t g_perf_vm_entries;
 extern uint32_t g_perf_vm_exits[kPerfVmExits];
 extern uint32_t g_perf_vm_fills;
 extern PerfVmIoSlot g_perf_vm_io[kPerfVmIoSlots];
