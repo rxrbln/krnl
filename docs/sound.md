@@ -13,6 +13,8 @@
 
 The interface is in `include/abi/audio.h`, a client for C++ in `user/common/pcm_stream.h`.
 
+For silent output, dropouts and jack switching, see [Audio bring-up and troubleshooting](audio-bringup.md).
+
 ## Streams
 
 A stream has 48 kHz 16-bit stereo samples until its program writes a `PcmParams` at the file offset `kPcmParams`: 8 to 32
