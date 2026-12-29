@@ -112,7 +112,7 @@ bool read_fork_bytes(abi::IoRing& ring, const HfsExtent extents[8], uint64_t for
         pos += take;
     }
     *got_out = pos;
-    return true;
+    return pos > 0; // the ninth extent and later are in a file that is not read yet
 }
 
 bool read_cat_node(abi::IoRing& ring, uint32_t node_idx, uint8_t* out) {
@@ -471,7 +471,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                         msg.len, &got)) {
                         rc = static_cast<int32_t>(got);
                     } else {
-                        rc = abi::kErrInval;
+                        rc = abi::kErrIo;
                     }
                 }
             }
