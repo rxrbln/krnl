@@ -490,7 +490,7 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now) {
         if (ex.io_size != 0u && ex.io_size <= 8u && device(ex.mmio_gpa)) {
             const bool vga_planar_win = ex.mmio_gpa >= 0xA0000u && ex.mmio_gpa < 0xC0000u &&
                                         !_vm.software() && firmware && _machine.vga().is_planes_view();
-            if (abi::vm_exit_writes(ex)) {
+            if (abi::x86::vm_exit_writes(ex)) {
                 device_store(ex.mmio_gpa, ex.io_size, r.mmio_data);
                 if (vga_planar_win) {
                     if (_stats) ++_stats->interp_runs;
@@ -512,7 +512,7 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now) {
             return true;
         }
         // Kernel advanced guest RIP for decoded MMIO writes; restore RIP before reporting/faulting non-device writes.
-        if (abi::vm_exit_writes(ex) && ex.io_size != 0u && ex.insn_len != 0u) {
+        if (abi::x86::vm_exit_writes(ex) && ex.io_size != 0u && ex.insn_len != 0u) {
             r.rip -= ex.insn_len;
             abi::x86::VmRegs regs{};
             if (get_regs(regs)) {
