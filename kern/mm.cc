@@ -546,7 +546,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         const uint32_t want = static_cast<uint32_t>(sqe.aux[1]);
         for (size_t i = 0; i < g_pci_devs.size(); ++i) {
             PciDevice& d = g_pci_devs[i];
-            if (d.bus != ((bdf >> 8) & 0xFFu) || d.slot != ((bdf >> 3) & 0x1Fu) || d.func != (bdf & 0x7u)) continue;
+            if (d.removed || d.bus != ((bdf >> 8) & 0xFFu) || d.slot != ((bdf >> 3) & 0x1Fu) || d.func != (bdf & 0x7u)) continue;
             if ((t->caps & abi::kCapSuper) == 0 && d.owner_pid != t->pid && d.dma_pid != t->pid) return abi::kErrPerm;
             if (want == abi::kPciPmQuery) return d.pm_cap >= 0x40u ? static_cast<int32_t>(d.pm_state) : abi::kErrNotImpl;
             if (want > 3u) return abi::kErrInval;
@@ -565,7 +565,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         const uint32_t bdf = static_cast<uint32_t>(sqe.aux[0]);
         for (size_t i = 0; i < g_pci_devs.size(); ++i) {
             const PciDevice& d = g_pci_devs[i];
-            if (d.bus != ((bdf >> 8) & 0xFFu) || d.slot != ((bdf >> 3) & 0x1Fu) || d.func != (bdf & 0x7u)) continue;
+            if (d.removed || d.bus != ((bdf >> 8) & 0xFFu) || d.slot != ((bdf >> 3) & 0x1Fu) || d.func != (bdf & 0x7u)) continue;
             if ((t->caps & abi::kCapSuper) == 0 && d.owner_pid != t->pid && d.dma_pid != t->pid) return abi::kErrPerm;
             if ((t->caps & abi::kCapSuper) == 0 && pci_io_side_reg(d, reg)) return abi::kErrPerm;
             const uint32_t cur = g_hal->pci_read32(d.bus, d.slot, d.func, reg);
@@ -579,7 +579,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         const uint32_t bdf = static_cast<uint32_t>(sqe.aux[0]);
         if (sqe.aux[1] > abi::kSmbusPmQuery) return abi::kErrInval;
         for (const PciDevice& d : g_pci_devs)
-            if (d.bus == ((bdf >> 8) & 0xFFu) && d.slot == ((bdf >> 3) & 0x1Fu) && d.func == (bdf & 0x7u))
+            if (!d.removed && d.bus == ((bdf >> 8) & 0xFFu) && d.slot == ((bdf >> 3) & 0x1Fu) && d.func == (bdf & 0x7u))
                 return pci_smbus_pm(d, *t, static_cast<uint32_t>(sqe.aux[1]), static_cast<uint8_t>(sqe.aux[2]), static_cast<uint8_t>(sqe.aux[2] >> 8));
         return abi::kErrNoEnt;
     }
@@ -616,7 +616,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         const uint8_t func = static_cast<uint8_t>(bdf & 0x7u);
         for (size_t i = 0; i < g_pci_devs.size(); ++i) {
             const PciDevice& d = g_pci_devs[i];
-            if (d.bus == bus && d.slot == slot && d.func == func) {
+            if (!d.removed && d.bus == bus && d.slot == slot && d.func == func) {
                 const bool hwmon_bridge = (sqe.op_flags == 4 && d.cls == abi::kPciClassBridge && d.sub == 0x00u &&
                                            (t->caps & abi::kCapHwmon) != 0);
                 if (d.owner_pid != 0 && d.owner_pid != t->pid && (t->caps & abi::kCapSuper) == 0 && !hwmon_bridge) {
@@ -844,7 +844,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         const uint64_t io_bar = dev_io ? dev_io : (g_boot->pci_io_phys && dev_phys > g_boot->pci_io_phys) ? dev_phys - g_boot->pci_io_phys : 0;
         for (size_t i = 0; io_bar && i < g_pci_devs.size(); ++i) {
             PciDevice& d = g_pci_devs[i];
-            if (!(d.bars[0].flags & abi::kPciBarIo) || d.bars[0].addr != io_bar) continue;
+            if (d.removed || !(d.bars[0].flags & abi::kPciBarIo) || d.bars[0].addr != io_bar) continue;
             info.pci_bdf = abi::pci_encode_bdf(d.bus, d.slot, d.func) + 1u;
             if (d.dma_pid == 0) {
                 d.dma_pid = t->pid;
@@ -863,7 +863,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         const uint32_t bdf = static_cast<uint32_t>(sqe.aux[0]);
         for (size_t i = 0; i < g_pci_devs.size(); ++i) {
             PciDevice& d = g_pci_devs[i];
-            if (d.bus != ((bdf >> 8) & 0xFFu) || d.slot != ((bdf >> 3) & 0x1Fu) || d.func != (bdf & 0x7u)) continue;
+            if (d.removed || d.bus != ((bdf >> 8) & 0xFFu) || d.slot != ((bdf >> 3) & 0x1Fu) || d.func != (bdf & 0x7u)) continue;
             const bool allowed = pci_class_allowed(d, t->caps) || (d.owner_pid != 0 && d.owner_pid == t->pid);
             if (!allowed) return abi::kErrPerm;
             if (d.intx_irq == 0) return abi::kErrNoEnt;

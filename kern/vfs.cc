@@ -1555,7 +1555,7 @@ DmaKeep* dma_keep_of(uint32_t pid) {
 int32_t set_dma_keep(const Task& t, const abi::Sqe& sqe) {
     const uint32_t bdf = static_cast<uint32_t>(sqe.aux[0]);
     for (PciDevice& d : g_pci_devs) {
-        if (d.bus != ((bdf >> 8) & 0xFFu) || d.slot != ((bdf >> 3) & 0x1Fu) || d.func != (bdf & 0x7u)) continue;
+        if (d.removed || d.bus != ((bdf >> 8) & 0xFFu) || d.slot != ((bdf >> 3) & 0x1Fu) || d.func != (bdf & 0x7u)) continue;
         if (t.pid == 0 || (t.pid != d.owner_pid && t.pid != d.dma_pid)) return abi::kErrPerm;
         if (sqe.aux[1] > 2) return abi::kErrInval;
         if (sqe.aux[1] == 2 && d.dma_keep) return abi::kErrBusy;
