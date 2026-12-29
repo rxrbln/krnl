@@ -194,6 +194,7 @@ uint64_t       g_clock_hz     = 1024ULL;
 
 const hal::KernelCallbacks* g_callbacks = nullptr;
 TrapFrame64*  g_current_task = nullptr;
+hal::TaskContext* g_current_ctx = nullptr; // whose floating-point registers are loaded
 hal::AspaceId g_current_aspace = 0;
 uint64_t      g_clock_irqs = 0;
 uint64_t      g_next_tick_us = 0;
@@ -483,7 +484,8 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     f->r[27] = static_cast<uint64_t>(entry); // Alpha ABI: $pv ($27) = procedure entry address
     f->r[16] = static_cast<uint64_t>(arg0);  // $a0 ($16) = arg0
     f->r[30] = static_cast<uint64_t>(user_sp & ~15ULL); // $sp ($30) = 16-byte aligned user SP
-    ctx->fpu_valid = 0;
+    reinterpret_cast<uint64_t*>(ctx->fpu)[31] = 2ULL << 58; // FPCR: round to nearest
+    ctx->fpu_valid = 1;
     ctx->step = false;
     ctx->tls = 0;
 }
@@ -506,17 +508,11 @@ hal::Word ctx_get_tls(const hal::TaskContext* ctx) {
 }
 
 void ctx_store(hal::TaskContext* ctx) {
-    if (ctx) {
-        alpha_fpu_save(ctx->fpu);
-        ctx->fpu_valid = 1;
-    }
+    if (ctx && ctx == g_current_ctx) alpha_fpu_save(ctx->fpu);
 }
 
-alignas(16) uint8_t g_zero_fpu[sizeof(hal::TaskContext::fpu)]{};
-
 void ctx_load(const hal::TaskContext* ctx) {
-    if (!ctx) return;
-    alpha_fpu_load(ctx->fpu_valid ? ctx->fpu : g_zero_fpu);
+    if (ctx && ctx == g_current_ctx) alpha_fpu_load(ctx->fpu);
 }
 
 constexpr hal::RegDesc kRegs[] = {
@@ -542,6 +538,10 @@ bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
 
 void task_grant_io(hal::TaskContext*) {}
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
+    const bool changed = g_current_ctx != ctx;
+    if (changed) ctx_store(g_current_ctx);
+    g_current_ctx = ctx;
+    if (changed) ctx_load(ctx);
     g_current_task = ctx ? reinterpret_cast<TrapFrame64*>(ctx->storage) : nullptr;
     if (aspace != hal::kInvalidAspace) aspace_switch(aspace);
 }

@@ -57,6 +57,7 @@ constexpr uint32_t kPteD = 1u << 7;
 
 constexpr uint32_t kSstatusSpie = 1u << 5;
 constexpr uint32_t kSstatusFsInitial = 1u << 13;
+constexpr uint32_t kSstatusFsClean = 2u << 13;
 constexpr uint32_t kSstatusFsDirty = 3u << 13;
 constexpr uint32_t kSieSsie = 1u << 1;
 constexpr uint32_t kSieStie = 1u << 5;
@@ -126,6 +127,7 @@ struct Cpu {
     uint32_t id;
     uint32_t hart_id;
     TrapFrame* task;
+    hal::TaskContext* ctx; // whose floating-point registers are loaded
     void (*entry)(hal::CpuId);
     uint32_t cur_aspace;
     alignas(16) uint8_t stack[16384];
@@ -496,7 +498,8 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     tf->sp = static_cast<uint32_t>(sp);
     tf->a0 = static_cast<uint32_t>(arg);
     tf->sstatus = kSstatusSpie | kSstatusFsInitial;
-    ctx->fpu_valid = 0;
+    for (uint8_t& b : ctx->fpu) b = 0;
+    ctx->fpu_valid = 1;
     ctx->step = false;
     ctx->tls = 0;
 }
@@ -550,16 +553,15 @@ void fpu_load(const uint8_t* buf) {
 }
 
 void ctx_store(hal::TaskContext* ctx) {
+    if (!ctx || this_cpu().ctx != ctx) return;
     auto* tf = reinterpret_cast<TrapFrame*>(ctx->storage);
-    if ((tf->sstatus & kSstatusFsDirty) == kSstatusFsDirty) {
-        fpu_save(ctx->fpu);
-        ctx->fpu_valid = 1;
-    }
+    if ((tf->sstatus & kSstatusFsDirty) != kSstatusFsDirty) return;
+    fpu_save(ctx->fpu);
+    tf->sstatus = (tf->sstatus & ~kSstatusFsDirty) | kSstatusFsClean;
 }
 
 void ctx_load(const hal::TaskContext* ctx) {
-    alignas(16) static const uint8_t kZeroFpu[264]{};
-    fpu_load(ctx->fpu_valid ? ctx->fpu : kZeroFpu);
+    if (ctx && this_cpu().ctx == ctx) fpu_load(ctx->fpu);
 }
 
 bool ctx_reg(const hal::TaskContext* ctx, uint32_t index, hal::CtxReg& out) {
@@ -572,6 +574,10 @@ bool ctx_set_reg(hal::TaskContext* ctx, uint32_t index, hal::Word value) {
 void task_grant_io(hal::TaskContext*) {}
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     Cpu& me = this_cpu();
+    const bool changed = me.ctx != ctx;
+    if (changed) ctx_store(me.ctx);
+    me.ctx = ctx;
+    if (changed) ctx_load(ctx);
     me.task = ctx ? reinterpret_cast<TrapFrame*>(ctx->storage) : nullptr;
     if (aspace != me.cur_aspace) aspace_switch(aspace);
 }
