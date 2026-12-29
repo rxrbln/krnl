@@ -214,7 +214,8 @@ void Win::register_kernel32() {
     k("SetUnhandledExceptionFilter",1, &Win::k32_ret_zero);
     k("SetThreadPriority",          2, &Win::k32_ret_one);
     k("GetThreadPriority",          1, &Win::k32_ret_zero);
-    k("SetPriorityClass",           2, &Win::k32_ret_one);
+    k("GetPriorityClass",           1, &Win::k32_get_priority_class);
+    k("SetPriorityClass",           2, &Win::k32_set_priority_class);
     k("GetCPInfo",                  2, &Win::k32_ret_one);
 }
 
@@ -1218,10 +1219,11 @@ uint32_t Win::k32_get_disk_free_space_a(Machine&, abi::x86::VmRegs& regs) {
         if (const uint32_t a = arg(regs, 3)) wr32(a, 0u);      // FreeClusters (read-only CD)
         if (const uint32_t a = arg(regs, 4)) wr32(a, 327680u); // TotalClusters (~640 MiB)
     } else {
-        if (const uint32_t a = arg(regs, 1)) wr32(a, 8u);
+        // Keep the same 512 MiB volume with cluster counts that fit DOS diskfree_t.
+        if (const uint32_t a = arg(regs, 1)) wr32(a, 32u);
         if (const uint32_t a = arg(regs, 2)) wr32(a, 512u);
-        if (const uint32_t a = arg(regs, 3)) wr32(a, 65536u);
-        if (const uint32_t a = arg(regs, 4)) wr32(a, 131072u);
+        if (const uint32_t a = arg(regs, 3)) wr32(a, 16384u);
+        if (const uint32_t a = arg(regs, 4)) wr32(a, 32768u);
     }
     return 1u;
 }

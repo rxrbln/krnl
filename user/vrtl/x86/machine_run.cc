@@ -112,12 +112,19 @@ void Machine::run_alone() {
     if (_firmware && _firmware->linux_user()) {
         abi::x86::VmRun r{};
         while (!stopped()) {
-            r.limit_us = 0;
+            r.limit_us = _firmware->user_run_limit_us();
             if (!cpu.run(r)) {
                 cpu.flush_regs();
                 return stop(Stop::kError);
             }
             r.flags = 0, r.event = 0;
+            if (r.exit.reason == abi::kVmExitIntr && r.limit_us) {
+                abi::x86::VmRegs regs{};
+                if (!cpu.get_regs(regs) || (_firmware->user_timer(regs) && !cpu.set_regs(regs))) {
+                    cpu.flush_regs();
+                    return stop(Stop::kError);
+                }
+            }
             if (!cpu.handle(r, kNever) && !stopped()) {
                 cpu.report(r);
                 cpu.flush_regs();

@@ -41,6 +41,8 @@ public:
     uint8_t* user_host_base() const override { return _base; }
     uint64_t user_arena_size() const override { return _arena_size; }
     bool user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool mode64) override;
+    uint32_t user_run_limit_us() const override;
+    bool user_timer(abi::x86::VmRegs& regs) override { return pump_mm_timers(regs); }
     int  user_syscall_fast(Machine& machine, abi::x86::VmRun& run) override;
     bool user_segment(uint16_t sel, abi::x86::VmSeg& out) const override;
 
@@ -350,6 +352,7 @@ private:
         uint32_t fn_va = 0;
         uint32_t arg0 = 0, arg1 = 0, arg2 = 0, arg3 = 0;
         bool is_mm_timer = false;
+        uint32_t saved_ecx = 0, saved_edx = 0, saved_flags = 0;
     };
     struct GuestThread {
         uint32_t tid = 1001u;
@@ -540,6 +543,9 @@ private:
     uint32_t k32_lstrcmpi_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_is_bad_ptr(Machine&, abi::x86::VmRegs&);
     uint32_t k32_ret_zero(Machine&, abi::x86::VmRegs&);
+    uint32_t _priority_class = 0x20u; // NORMAL_PRIORITY_CLASS
+    uint32_t k32_get_priority_class(Machine&, abi::x86::VmRegs&) { return _priority_class; }
+    uint32_t k32_set_priority_class(Machine&, abi::x86::VmRegs& regs) { _priority_class = arg(regs, 1); return 1u; }
     uint32_t k32_ret_one(Machine&, abi::x86::VmRegs&);
     uint32_t k32_ret_two(Machine&, abi::x86::VmRegs&);
     uint32_t k32_ret_efail(Machine&, abi::x86::VmRegs&);
@@ -571,6 +577,7 @@ private:
     uint32_t u32_update_window(Machine&, abi::x86::VmRegs&);
     uint32_t u32_peek_message_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_message_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_to_ascii(Machine&, abi::x86::VmRegs&);
     uint32_t u32_translate_message(Machine&, abi::x86::VmRegs&);
     uint32_t u32_dispatch_message_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_send_message_a(Machine&, abi::x86::VmRegs&);
@@ -584,6 +591,7 @@ private:
     uint32_t u32_get_cursor_pos(Machine&, abi::x86::VmRegs&);
     uint32_t u32_set_cursor_pos(Machine&, abi::x86::VmRegs&);
     uint32_t u32_show_cursor(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_dde_initialize(Machine&, abi::x86::VmRegs&);
     uint32_t u32_message_box_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_dc(Machine&, abi::x86::VmRegs&);
     uint32_t u32_release_dc(Machine&, abi::x86::VmRegs&);

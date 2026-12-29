@@ -1317,7 +1317,12 @@ bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/
         }
         const CallbackFrame f = _cb_frames.back();
         _cb_frames.pop_back();
-        if (f.is_mm_timer) _in_mm_timer = false;
+        if (f.is_mm_timer) {
+            _in_mm_timer = false;
+            regs.rcx = f.saved_ecx;
+            regs.rdx = f.saved_edx;
+            regs.rflags = f.saved_flags;
+        }
         regs.rip = f.saved_rip;
         regs.rsp = f.saved_rsp;
         regs.rax = f.preserve_eax ? f.saved_eax : static_cast<uint32_t>(regs.rcx);
@@ -1389,6 +1394,7 @@ int Win::user_syscall_fast(Machine& machine, abi::x86::VmRun& run) {
     if (te.mode == ThunkMode::kFullIfMt && (_threads.size() > 1u || _kbd_hook_va != 0u)) return 0;
     if (_threads.size() > 1u && ((_api_slice_ticks + 1u) & 31u) == 0u) return 0;
     if (!_mm_timers.empty() && !_in_mm_timer && _cur_thread == 0u && _dlg_stack.empty()) {
+        if (te.fn == &Win::k32_sleep) return 0;
         const uint32_t now = tick_ms();
         for (const MmTimer& mt : _mm_timers) {
             if (static_cast<int32_t>(now - mt.next_fire_ms) >= 0) return 0;
