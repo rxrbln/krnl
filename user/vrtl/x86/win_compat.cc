@@ -4790,7 +4790,9 @@ uint32_t Win::mm_time_kill_event(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::user_run_limit_us() const {
-    if (_mm_timers.empty() || _in_mm_timer || _cur_thread || !_dlg_stack.empty()) return 0;
+    // A guest can spin waiting for a worker without ever entering an API.
+    const uint32_t slice = _threads.size() > 1u ? 4000u : 0u;
+    if (_mm_timers.empty() || _in_mm_timer || _cur_thread || !_dlg_stack.empty()) return slice;
     const uint32_t now = tick_ms();
     uint32_t delay = 1000u;
     for (const MmTimer& mt : _mm_timers) {
@@ -4798,7 +4800,14 @@ uint32_t Win::user_run_limit_us() const {
         if (remaining <= 0) return 1u;
         if (static_cast<uint32_t>(remaining) < delay) delay = remaining;
     }
-    return delay * 1000u;
+    return slice && delay * 1000u > slice ? slice : delay * 1000u;
+}
+
+bool Win::user_timer(Machine& machine, abi::x86::VmRegs& regs) {
+    // Defer callbacks and switches while executing a guest exception gate.
+    if (_hw_vmx_svm && regs.cs.selector != _cs_sel) return false;
+    if (!_cur_thread && _dlg_stack.empty() && pump_mm_timers(regs)) return true;
+    return yield_thread(machine, regs, false);
 }
 
 bool Win::pump_mm_timers(abi::x86::VmRegs& regs) {

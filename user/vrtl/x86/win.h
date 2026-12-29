@@ -46,7 +46,7 @@ public:
     bool user_exception(abi::x86::VmRegs&, uint32_t, uint32_t, bool = false) override;
     bool user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool mode64) override;
     uint32_t user_run_limit_us() const override;
-    bool user_timer(abi::x86::VmRegs& regs) override { return pump_mm_timers(regs); }
+    bool user_timer(Machine& machine, abi::x86::VmRegs& regs) override;
     int  user_syscall_fast(Machine& machine, abi::x86::VmRun& run) override;
     bool user_segment(uint16_t sel, abi::x86::VmSeg& out) const override;
 
