@@ -720,10 +720,10 @@ uint16_t Win::alloc_teb_selector(uint32_t teb_va) {
         return 0u;
     }
     if (_hw_vmx_svm) {
-        for (uint32_t idx = 4u; idx < 128u; ++idx) {
-            const uint16_t sel = static_cast<uint16_t>(idx << 3);
+        for (uint32_t idx = _tsc_shift ? 6u : 4u; idx < 128u; ++idx) {
+            const uint16_t sel = static_cast<uint16_t>((idx << 3) | (_tsc_shift ? 3u : 0u));
             if (selector_in_use(sel)) continue;
-            const uint64_t desc = make_desc(teb_va, 0x00000u, hw::kSegData32);
+            const uint64_t desc = make_desc(teb_va, 0x00000u, _fs_attrib);
             memcpy(_base + kGdtVa + idx * 8u, &desc, 8u);
             return sel;
         }
@@ -1057,7 +1057,7 @@ bool Win::user_segment(uint16_t sel, abi::x86::VmSeg& out) const {
         out = abi::x86::VmSeg{sel, _fs_attrib, 0x00000FFFu, teb};
         return true;
     }
-    const uint16_t dpl = _hw_user32 ? 0x60u : 0u;
+    const uint16_t dpl = (_hw_user32 || _tsc_shift) ? 0x60u : 0u;
     if (idx == (_ds_sel & 0xFFFCu) || idx == 0u) {
         out = abi::x86::VmSeg{sel, static_cast<uint16_t>(hw::kSegData32 | dpl), 0xFFFFFFFFu, 0};
         return true;
@@ -1069,7 +1069,7 @@ bool Win::user_segment(uint16_t sel, abi::x86::VmSeg& out) const {
     return false;
 }
 
-bool Win::start(Machine& machine, const char* path, int argc, char* const* argv) {
+bool Win::start(Machine& machine, const char* path, int argc, char* const* argv, uint32_t tsc_max_mhz) {
     _base = _vm.ram_at(0, _vm.ram_size());
     _arena_size = _vm.ram_size();
     if (!_base || _arena_size < (16u << 20)) {
@@ -1157,12 +1157,29 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
     _hw_user32 = !_vm.software() && _vm.caps().backend == abi::kVmBackendVm86;
     _hw_vmx_svm = !_vm.software() && (_vm.caps().backend == abi::kVmBackendIntelVtx ||
                                       _vm.caps().backend == abi::kVmBackendAmdSvm);
+    if (tsc_max_mhz) {
+        if (!_hw_vmx_svm) {
+            fprintf(stderr, "vrtl: --tsc-max-mhz requires VT-x or SVM\n");
+            return false;
+        }
+        const uint32_t host = machine.calibrate_tsc();
+        const uint32_t cap = tsc_max_mhz * 1000u;
+        while (_tsc_shift < 31u && static_cast<uint64_t>(host) > (static_cast<uint64_t>(cap) << _tsc_shift)) ++_tsc_shift;
+        if (_trace) fprintf(stderr, "vrtl[win]: TSC %u kHz, ceiling %u MHz, guest %u kHz (/%u)\n",
+                            host, tsc_max_mhz, guest_tsc_khz(host), 1u << _tsc_shift);
+    }
     if (_hw_vmx_svm) {
         _trap_mode = (_vm.caps().backend == abi::kVmBackendIntelVtx) ? TrapMode::kVmcall : TrapMode::kVmmcall;
         _cs_sel = 0x08u;
         _ds_sel = 0x10u;
         _fs_sel = 0x20u;
         _fs_attrib = hw::kSegData32;
+        if (_tsc_shift) {
+            _cs_sel = 0x23u;
+            _ds_sel = 0x2bu;
+            _fs_sel = 0x33u;
+            _fs_attrib |= 0x60u;
+        }
     } else if (_hw_user32) {
         _trap_mode = TrapMode::kInt80;
         _cs_sel = 0x0Fu; // LDT idx 1, TI=1, RPL=3
@@ -1356,6 +1373,40 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
         r.ldtr = {0, hw::kSegLdt, 0xFFFFu, 0};
         r.tr = {0x18u, hw::kSegTss32, 0x0067u, 0};
         r.gdtr = {0, 0, 0x03FFu, kGdtVa};
+        if (_tsc_shift) {
+            // Run application code at CPL3. CR4.TSD routes counter reads
+            // through a guest #GP gate, without modifying executable pages.
+            constexpr uint32_t tss = kGdtVa + 0x400u, idt = kGdtVa + 0x500u;
+            constexpr uint32_t handler = kGdtVa + 0x600u;
+            gdt[3] = 0x00008B0000000067ull | (static_cast<uint64_t>(tss & 0xFFFFFFu) << 16) |
+                     (static_cast<uint64_t>(tss & 0xFF000000u) << 32);
+            gdt[4] = 0x00CFFB000000FFFFull;
+            gdt[5] = 0x00CFF3000000FFFFull;
+            wr32(tss + 4, kGdtVa + 4096u); // ESP0
+            wr16(tss + 8, 0x10u); // SS0
+            wr16(tss + 102, 104u);
+            wr32(idt + 13 * 8, (handler & 0xffffu) | (8u << 16));
+            wr32(idt + 13 * 8 + 4, (handler & 0xffff0000u) | 0x8e00u);
+            const uint8_t gp[] = {
+                0x83,0x3c,0x24,0, 0x75,0x34, // reject nonzero error code
+                0x8b,0x44,0x24,4, // mov eax,[esp+4] (fault EIP)
+                0x66,0x81,0x38,0x0f,0x31, 0x75,9, // RDTSC?
+                0x0f,0x31, 0x83,0x44,0x24,4,2, 0xeb,0x15, // read and skip 2
+                0x66,0x81,0x38,0x0f,1, 0x75,0x19, // RDTSCP?
+                0x80,0x78,2,0xf9, 0x75,0x13,
+                0x0f,1,0xf9, 0x83,0x44,0x24,4,3, // read and skip 3
+                0x0f,0xac,0xd0,_tsc_shift, 0xc1,0xea,_tsc_shift, // shift EDX:EAX
+                0x83,0xc4,4, 0xcf, // pop error code and iret
+                0x0f,0x0b, // unrelated #GP remains fatal
+            };
+            memcpy(_base + handler, gp, sizeof(gp));
+            r.idtr = {0, 0, 14u * 8u - 1u, idt};
+            r.tr.base = tss;
+            r.cr4 |= 1u << 2; // TSD
+            r.cs.attrib |= 0x60u;
+            r.ds.attrib |= 0x60u;
+            r.es = r.ss = r.gs = r.ds;
+        }
     } else if (_hw_user32) {
         // Install Ring-3 flat LDT descriptors (idx 1 = CS 0x0F, idx 2 = DS/ES/SS 0x17, idx 3 = FS TEB 0x1F)
         const uint64_t ldt_cd[2] = {
