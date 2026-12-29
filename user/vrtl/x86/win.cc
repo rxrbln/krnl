@@ -363,12 +363,18 @@ uint32_t Win::heap_alloc(uint32_t size, bool zero) {
     if (sz64 > 0xFFFFF000ull || sz64 > _arena_size) return 0;
     const uint32_t sz = static_cast<uint32_t>(sz64);
 
+    const uint64_t chunk64 = sz > 65536u ? ((sz64 + 4095u) & ~4095ull) : 65536ull;
+    const uint64_t limit = _arena_size < 0xFFFFF000ull ? _arena_size : 0xFFFFF000ull;
+    const uint64_t tail = _next_vm_va < limit ? limit - _next_vm_va : 0u;
     const size_t n = _heap_blocks.size();
     if (n > 0) {
         if (_heap_cursor >= n) _heap_cursor = 0;
         for (size_t step = 0; step < n; ++step) {
             const size_t i = (_heap_cursor + step) % n;
             HeapBlock& b = _heap_blocks[i];
+            // Prefer the smaller arena tail over splitting a free span that
+            // could no longer be allocated there (e.g. a replay buffer).
+            if (b.free && b.size > tail && chunk64 <= tail && b.size - sz >= 65536u) continue;
             if (b.free && b.size >= sz) {
                 const uint32_t va = b.va;
                 const uint32_t rem = b.size - sz;
@@ -386,8 +392,6 @@ uint32_t Win::heap_alloc(uint32_t size, bool zero) {
             }
         }
     }
-    // Carve new 64 KiB+ chunk from virtual arena
-    const uint64_t chunk64 = sz > 65536u ? ((static_cast<uint64_t>(sz) + 4095ull) & ~4095ull) : 65536ull;
     if (chunk64 > 0xFFFFF000ull || chunk64 > _arena_size) return 0;
     const uint32_t chunk = static_cast<uint32_t>(chunk64);
     const uint32_t base = vm_alloc(0, chunk, 4096u);
