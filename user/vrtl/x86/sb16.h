@@ -34,6 +34,7 @@ public:
     }
     bool opl_timers_active() const { return _opl.timers_active(); }
     bool dma_active() const { return _active && _transfer.on && !_transfer.paused; }
+    bool single_irq_pending() const { return _single_irq; }
     void io(uint16_t port, bool in, uint8_t& v, uint64_t now);
     void covox_write(uint8_t v, uint64_t now);
     void notify_speaker(uint64_t now);
@@ -102,6 +103,7 @@ private:
     Transfer _transfer;
     bool _right = false; // the next sample is of that side, also when a block has ended between the two
     int32_t _level[2] = {}; // of both sides: the converter holds it between blocks
+    bool _single_irq = false;
     uint8_t _interrupts = 0;
     uint32_t _irq_line = 5;
 

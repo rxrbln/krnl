@@ -81,6 +81,7 @@ public:
     void translate(bool on);
     void add_sound(); // a Sound Blaster + Gravis UltraSound, for a DOS program
     bool has_sound() const { return _sound != nullptr; }
+    bool single_irq_pending() const { return _sound && _sound->single_irq_pending(); }
     Ide& ide() { return _ide; }
     Fdc& fdc() { return _fdc; }
     Gus& gus() { return _gus; }

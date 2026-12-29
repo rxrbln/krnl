@@ -152,6 +152,7 @@ uint32_t Sb16::channel(bool wide) const {
 // --- DSP ---
 
 void Sb16::reset() {
+    _single_irq = false;
     _answers.consume(_answers.size());
     _missing = 0, _transfer = {}, _interrupts = 0, _end_grace_until = 0, _speaker = _right = _midi_uart = _midi_reads = _midi_interrupts = _midi_stamps = false, _adpcm = {};
     _e2_value = 0xAA, _e2_count = 0;
@@ -332,8 +333,8 @@ void Sb16::begin(const Transfer& t, uint32_t units, uint32_t rate) {
     _end_grace_until = 0;
     if (t.packed < 2u) _adpcm = {};
     _transfer.block = _transfer.left = units;
-    // Single-byte single-cycle DMA (used by CT-VOICE/iMUSE/AIL IRQ probes and SB Pro stereo setup):
-    // real DSP fetches the first byte immediately, raising TC/IRQ before tight CPU spinloops time out.
+    // Fetch a single sample immediately, but signal completion on the next device tick.
+    // Sierra drivers clear their IRQ flag just after writing the final DSP parameter.
     if (!t.automatic && !t.record && t.packed == 1u && units == 1u) {
         const uint32_t dma = channel(t.wide);
         const uint32_t need = t.wide && dma < kDmaPerController ? 2u : 1u;
@@ -344,7 +345,12 @@ void Sb16::begin(const Transfer& t, uint32_t units, uint32_t rate) {
             _level[0] = _level[1] = v;
             _right = false;
             _transfer.left = 0;
-            end_block();
+            if (t.wide) {
+                end_block();
+            } else {
+                _transfer.on = false;
+                _single_irq = true;
+            }
             return;
         }
     }
@@ -528,6 +534,10 @@ void Sb16::make(int16_t* to, uint32_t frames) {
 void Sb16::run(uint64_t now) {
     constexpr uint64_t kLongest = kNsPerSecond / 10, kPause = kNsPerSecond / 2, kIrqGrace = kNsPerSecond / 500;
     _now = now;
+    if (_single_irq) {
+        _single_irq = false;
+        _interrupts |= kSbIrq8;
+    }
     if (_active && !_midi_reads) {
         const uint32_t cur_rate = _rate ? _rate : 22050u;
         const uint64_t dt = now > _time ? now - _time : 0u;
