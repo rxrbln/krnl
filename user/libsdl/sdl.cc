@@ -214,16 +214,28 @@ void open_input() {
     if (g_mouse_fd < 0) g_mouse_fd = open("/dev/mouse", O_RDONLY | O_EXCL | O_CLOEXEC);
 }
 
+// The device plays U8 and S16LSB.
+void to_device_format(uint8_t* p, uint32_t bytes) {
+    const bool wide = g_audio_spec.format & 16u, swap = wide && (g_audio_spec.format & 0x1000u);
+    const uint8_t flip = wide == bool(g_audio_spec.format & 0x8000u) ? 0u : 0x80u;
+    if (!swap && !flip) return;
+    for (uint32_t i = 0; i < bytes; i += 1u + wide) {
+        if (const uint8_t first = p[i]; swap) p[i] = p[i + 1], p[i + 1] = first;
+        p[i + wide] ^= flip;
+    }
+}
+
 void pump_audio_slice() {
-    constexpr uint32_t kAhead = 44100u * 4u / 1000u * 80u; // more than a frame of the slower games
     if (!g_audio || g_audio_paused || !g_audio_spec.callback) return;
-    while (g_audio.queued() < kAhead) {
+    const uint32_t frame = g_audio.frame(), ahead = static_cast<uint32_t>(g_audio_spec.freq) * 80u / 1000u * frame; // more than a frame of the slower games
+    while (g_audio.queued() < ahead) {
         uint32_t bytes = g_audio_spec.size;
         uint8_t* const to = g_audio.room(bytes);
-        bytes &= ~31u; // Align to channels * samplebits (2 * 16 = 32 B) for TyrQuake snd_sdl.c
+        bytes -= bytes % (8u * frame); // TyrQuake's snd_sdl.c wants multiples of channels * bits per sample
         if (!bytes) return;
         memset(to, g_audio_spec.silence, bytes);
         g_audio_spec.callback(g_audio_spec.userdata, to, static_cast<int>(bytes));
+        to_device_format(to, bytes);
         if (!g_audio.commit(g_audio_ring, bytes)) return;
     }
 }
@@ -625,17 +637,16 @@ Uint32 SDL_GetTicks(void) { return sdl_get_ticks_ms(); }
 
 int SDL_OpenAudio(SDL_AudioSpec* desired, SDL_AudioSpec* obtained) {
     if (!desired) return -1;
-    g_audio_spec = *desired;
-    g_audio_spec.freq = 44100;
-    g_audio_spec.format = AUDIO_S16LSB;
-    g_audio_spec.channels = 2;
-    g_audio_spec.samples = 512;
-    g_audio_spec.silence = 0;
-    g_audio_spec.size = 2048;
-    if (obtained) *obtained = g_audio_spec;
     SDL_CloseAudio();
+    const uint32_t bits = desired->format & 0xFFu;
+    if ((bits != 8u && bits != 16u) || desired->freq <= 0 || !desired->channels) return -1;
     usr::ring_init(g_audio_ring);
-    (void)g_audio.open(g_audio_ring, "/dev/snd/pcmC0D0p", {44100, 2, 16});
+    if (g_audio.open(g_audio_ring, "/dev/snd/pcmC0D0p", {static_cast<uint32_t>(desired->freq), desired->channels, static_cast<uint16_t>(bits)}) < 0) return -1;
+    g_audio_spec = *desired;
+    g_audio_spec.samples = 512;
+    g_audio_spec.silence = desired->format & 0x8000u ? 0u : 0x80u;
+    g_audio_spec.size = 512u * g_audio.frame();
+    if (obtained) *obtained = g_audio_spec;
     return 0;
 }
 

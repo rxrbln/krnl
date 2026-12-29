@@ -338,6 +338,7 @@ int              SDL_SetRelativeMouseMode(SDL_bool enabled);
 SDL_bool         SDL_GetRelativeMouseMode(void);
 void             SDL_WarpMouseInWindow(SDL_Window* window, int x, int y);
 const char*      SDL_GetKeyName(SDL_Keycode key);
+Uint32           SDL_GetTicks(void);
 const char*      SDL_GetScancodeName(SDL_Scancode scancode);
 
 #ifdef __cplusplus

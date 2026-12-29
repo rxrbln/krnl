@@ -503,9 +503,8 @@ GPU memory corruption equals physical memory access.
   slots with leaking grow (`gl_ctx.cc:35-50,2606-2611`), `kMaxGemBos` 512,
   `kMaxDrmClients` 8, 4 wm-srv windows, `fw_buf[20480]`,
   virtio `cb[3072]` silent drop, 512 texture slots with slot-0 eviction.
-- **G-M12** libSDL: `SDL_OpenAudio` forces 44.1k/S16/stereo and ignores open
-  failure (`sdl.cc:512-523`); audio pumped only from `SDL_GL_SwapWindow`;
-  `SDL_RenderCopy` no-op (`:321`).
+- **G-M12** libSDL: audio pumped only from `SDL_GL_SwapWindow`.
+  *Resolved: `SDL_OpenAudio` takes the format of the program and reports errors, `SDL_RenderCopy` draws.*
 - **G-M13** gpu-srv is single-threaded: large software-rasterized batches and
   `hw_wait_idle` stall every client; no time slicing per client.
 - **G-M14** wm-srv has no window ownership: any client can move, focus or print
