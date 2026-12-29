@@ -2581,7 +2581,7 @@ $(RIVR_ALIASES:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%-rivr.elf: rivr/test
 	@mkdir -p $(dir $@)
 	rivr/build/rivr --target $(RIVR_TARGET) $(RIVR_CPU_FLAG) -Os $< -o $@
 
-RIVR_STOCK_TOOLS := $(filter-out sh,$(RIVR_TOOLS))
+RIVR_STOCK_TOOLS := $(if $(RIVR_TARGET),$(filter-out sh,$(RIVR_TOOLS))) # else from user/ext2bin
 $(RIVR_STOCK_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: rivr/tests/tools/%.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
 	rivr/build/rivr --target $(RIVR_TARGET) $(RIVR_CPU_FLAG) -Os $< $(if $(filter awk bc,$*),rivr/lib/math.rv) -o $@
