@@ -6,6 +6,7 @@
 #include "common/open_files.h"
 #include "common/pci_client.h"
 #include "common/ring_client.h"
+#include "common/stat_reply.h"
 #include "abi/endian.h"
 #include "abi/p9.h"
 #include "abi/pci.h"
@@ -542,6 +543,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (r <= 0) continue;
 
         int32_t reply_status = abi::kErrOk;
+        usr::StatReply stat;
         const uint32_t op = msg.op;
         const bool is_linked = (msg.reserved & abi::kIpcFlagLink) != 0;
         const bool use_last_fid = (msg.reserved & abi::kIpcFlagLastFid) != 0;
@@ -748,20 +750,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_status = abi::kErrNoEnt;
                 } else {
                     const uint32_t kind = ((mode & 0xF000u) == 0x4000u) ? 2u : 1u;
-                    const uint32_t sz32 = (kind == 2u) ? 0u : static_cast<uint32_t>(size);
-                    abi::StatInfo st{};
-                    st.inode = 0;
-                    st.kind = kind;
-                    st.size = sz32;
-                    st.blocks = static_cast<uint32_t>(blocks);
-                    if (msg.shm_id != 0 && (msg.reserved & abi::kIpcFlagPathShm) == 0) {
-                        char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, sizeof(st));
-                        if (dst) {
-                            const auto* s = reinterpret_cast<const uint8_t*>(&st);
-                            for (size_t i = 0; i < sizeof(st); ++i) dst[msg.shm_offset + i] = static_cast<char>(s[i]);
-                        }
-                    }
-                    reply_status = static_cast<int32_t>((kind << 28) | (sz32 & 0x0FFFFFFFu));
+                    reply_status = stat.status(kind, kind == 2u ? 0u : size);
                 }
                 if (!by_fid) dev.p9_clunk(kP9TmpFid);
             }
@@ -783,7 +772,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             ch->err = 0;
         }
 
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
-                                           0, 0, static_cast<uint32_t>(reply_status), 105));
+        abi::Sqe reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(reply_status), 105);
+        stat.put(reply);
+        usr::ring_call(ring, reply);
     }
 }

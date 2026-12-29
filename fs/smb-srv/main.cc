@@ -9,6 +9,7 @@
 #include "common/open_files.h"
 #include "common/read_all.h"
 #include "common/ring_client.h"
+#include "common/stat_reply.h"
 #include "common/vec.h"
 #include "crypto/aes_modes.h"
 #include "crypto/hmac.h"
@@ -1351,30 +1352,16 @@ void close_all_fids(abi::IoRing& ring) {
     g_fids.close_all();
 }
 
-void fill_stat_reply(abi::IoRing& ring, const abi::IpcMsg& msg, abi::Sqe& reply, int32_t& reply_status,
-                     bool is_dir, uint64_t fsize, uint64_t mtime_ft) {
-    const uint32_t kind = is_dir ? 2u : 1u;
-    const uint32_t sz32 = is_dir ? 0u : static_cast<uint32_t>(fsize);
-    reply.aux[0] = abi::kReplyStat;
-    reply.aux[1] = sz32 >> 28;
-    reply.aux[2] = abi::kStatModeValid | (is_dir ? 0755u : 0644u);
-
+int32_t stat_reply(abi::Sqe& reply, bool is_dir, uint64_t size, uint64_t mtime_ft) {
+    usr::StatReply stat;
+    const int32_t status = stat.status(is_dir ? 2u : 1u, is_dir ? 0u : size);
+    stat.permissions(is_dir ? 0755u : 0644u);
     if (mtime_ft > kWinEpochDiff) {
         const uint64_t t = mtime_ft - kWinEpochDiff;
-        reply.aux[1] |= abi::kReplyStatMtime;
-        reply.offset = t / 10000000ULL;
-        reply.len = static_cast<uint32_t>((t % 10000000ULL) * 100ULL);
+        stat.modified(t / 10000000ULL, static_cast<uint32_t>(t % 10000000ULL) * 100u);
     }
-
-    abi::StatInfo st{};
-    st.kind = kind;
-    st.size = sz32;
-    st.blocks = (sz32 + 511u) / 512u;
-    if (msg.shm_id != 0 && (msg.reserved & abi::kIpcFlagPathShm) == 0) {
-        char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, sizeof(st));
-        if (dst) __builtin_memcpy(dst + msg.shm_offset, &st, sizeof(st));
-    }
-    reply_status = static_cast<int32_t>((kind << 28) | (sz32 & 0x0FFFFFFFu));
+    stat.put(reply);
+    return status;
 }
 
 int32_t serve_mount(abi::IoRing& ring, const char* path) {
@@ -1637,7 +1624,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_status = abi::kErrBadFd;
                 } else {
                     const OpenFid& f = g_fids[msg.fid - 1u];
-                    fill_stat_reply(ring, msg, reply, reply_status, f.is_dir, f.size, f.mtime);
+                    reply_status = stat_reply(reply, f.is_dir, f.size, f.mtime);
                 }
             } else {
                 usr::IpcPathView pv(ring, msg);
@@ -1646,7 +1633,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (!pv.ok() || !g_smb.smb_stat_path(ring, pv.data(), pv.len(), &is_dir, &fsize, &mtime)) {
                     reply_status = abi::kErrNoEnt;
                 } else {
-                    fill_stat_reply(ring, msg, reply, reply_status, is_dir, fsize, mtime);
+                    reply_status = stat_reply(reply, is_dir, fsize, mtime);
                 }
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {

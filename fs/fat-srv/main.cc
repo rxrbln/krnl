@@ -10,6 +10,7 @@
 #include "common/open_files.h"
 #include "common/pm_hook.h"
 #include "common/ring_client.h"
+#include "common/stat_reply.h"
 #include "common/vec.h"
 #include "abi/endian.h"
 #include "fs/fat.h"
@@ -1053,6 +1054,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         }
 
         int32_t reply_status = abi::kErrOk;
+        usr::StatReply stat;
         const uint32_t op = msg.op;
         const bool is_linked = (msg.reserved & abi::kIpcFlagLink) != 0;
         const bool use_last_fid = (msg.reserved & abi::kIpcFlagLastFid) != 0;
@@ -1391,19 +1393,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                 const uint32_t kind = (is_root || (loc.attr & kAttrDir) != 0) ? 2u : 1u;
                 // StatInfo has 32-bit sizes. Do not wrap a large exFAT file to a short one.
                 const uint32_t size = kind == 2u ? 0u : loc.size > 0xffffffffu ? 0xffffffffu : static_cast<uint32_t>(loc.size);
-                abi::StatInfo st{};
-                st.inode = loc.first_clus;
-                st.kind = kind;
-                st.size = size;
-                st.blocks = size / 512u + ((size & 511u) != 0);
-                if (msg.shm_id != 0 && (msg.reserved & abi::kIpcFlagPathShm) == 0) {
-                    char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, sizeof(st));
-                    if (dst) {
-                        const auto* s = reinterpret_cast<const uint8_t*>(&st);
-                        for (size_t i = 0; i < sizeof(st); ++i) dst[msg.shm_offset + i] = static_cast<char>(s[i]);
-                    }
-                }
-                reply_status = static_cast<int32_t>((kind << 28) | (size & 0x0FFFFFFFu));
+                reply_status = stat.status(kind, size);
             }
         } else {
             reply_status = abi::kErrNotImpl;
@@ -1423,8 +1413,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             ch->err = 0;
         }
 
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
-                                           0, 0, static_cast<uint32_t>(reply_status), 105));
+        abi::Sqe reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(reply_status), 105);
+        stat.put(reply);
+        usr::ring_call(ring, reply);
         if (ending) usr::exit(ring, 0);
     }
 }

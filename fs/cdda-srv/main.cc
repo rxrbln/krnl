@@ -7,6 +7,7 @@
 #include "common/mount_args.h"
 #include "common/open_files.h"
 #include "common/ring_client.h"
+#include "common/stat_reply.h"
 
 namespace {
 
@@ -335,6 +336,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
         const uint32_t op = msg.op;
         int32_t reply_status = abi::kErrOk;
+        usr::StatReply stat;
         const bool is_linked = (msg.reserved & abi::kIpcFlagLink) != 0;
         const bool use_last_fid = (msg.reserved & abi::kIpcFlagLastFid) != 0;
         usr::ClientChain* ch = (is_linked || use_last_fid) ? g_chains.get(msg.client_id) : nullptr;
@@ -449,19 +451,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else {
                 const uint32_t kind = is_dir ? 2u : 1u;
                 const uint32_t size = is_dir ? 0u : fs.tracks[idx].file_size;
-                abi::StatInfo st{};
-                st.inode = is_dir ? 1u : (fs.tracks[idx].number + 1u);
-                st.kind = kind;
-                st.size = size;
-                st.blocks = (size + 511u) / 512u;
-                if (msg.shm_id != 0 && (msg.reserved & abi::kIpcFlagPathShm) == 0) {
-                    char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, sizeof(st));
-                    if (dst) {
-                        const auto* s = reinterpret_cast<const uint8_t*>(&st);
-                        for (size_t i = 0; i < sizeof(st); ++i) dst[msg.shm_offset + i] = static_cast<char>(s[i]);
-                    }
-                }
-                reply_status = static_cast<int32_t>((kind << 28) | (size & 0x0FFFFFFFu));
+                reply_status = stat.status(kind, size);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kWrite) ||
                    op == static_cast<uint32_t>(abi::OpCode::kMkdir) ||
@@ -485,7 +475,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             ch->err = 0;
         }
 
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
-                                           0, 0, static_cast<uint32_t>(reply_status), 309));
+        abi::Sqe reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(reply_status), 309);
+        stat.put(reply);
+        usr::ring_call(ring, reply);
     }
 }

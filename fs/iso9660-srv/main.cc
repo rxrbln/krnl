@@ -8,6 +8,7 @@
 #include "common/open_files.h"
 #include "common/path_walk.h"
 #include "common/ring_client.h"
+#include "common/stat_reply.h"
 #include "abi/calendar.h"
 #include "abi/endian.h"
 
@@ -370,6 +371,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (r <= 0) continue;
 
         int32_t reply_status = abi::kErrOk;
+        usr::StatReply stat;
         const uint32_t op = msg.op;
         const bool is_linked = (msg.reserved & abi::kIpcFlagLink) != 0;
         const bool use_last_fid = (msg.reserved & abi::kIpcFlagLastFid) != 0;
@@ -441,19 +443,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (reply_status == abi::kErrOk) {
                 const uint32_t kind = ent.is_dir ? 2u : fs.is_link(ent) ? 3u : 1u;
                 const uint32_t size = ent.is_dir ? 0u : ent.data_len;
-                abi::StatInfo st{};
-                st.inode = ent.inode();
-                st.kind = kind;
-                st.size = size;
-                st.blocks = (size + 511u) / 512u;
-                if (msg.shm_id != 0 && (msg.reserved & abi::kIpcFlagPathShm) == 0) {
-                    char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, sizeof(st));
-                    if (dst) {
-                        const auto* s = reinterpret_cast<const uint8_t*>(&st);
-                        for (size_t i = 0; i < sizeof(st); ++i) dst[msg.shm_offset + i] = static_cast<char>(s[i]);
-                    }
-                }
-                reply_status = static_cast<int32_t>((kind << 28) | (size & 0x0FFFFFFFu));
+                reply_status = stat.status(kind, size);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kFileControl)) {
             reply_status = file_control(fs, ring, msg);
@@ -481,6 +471,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
 
         abi::Sqe reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(reply_status), 105);
+        stat.put(reply);
         usr::reply_link(reply);
         usr::ring_call(ring, reply);
     }

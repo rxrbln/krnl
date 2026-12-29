@@ -13,6 +13,7 @@
 #include "common/read_all.h"
 #include "common/record_lock.h"
 #include "common/ring_client.h"
+#include "common/stat_reply.h"
 #include "abi/endian.h"
 #include "fs/ext2.h"
 #include "htree.h"
@@ -4018,7 +4019,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         }
 
         int32_t reply_status = abi::kErrOk;
-        uint32_t stat_high = 0, fifo = 0, regular = 0;
+        uint32_t fifo = 0, regular = 0;
+        usr::StatReply stat;
         const uint32_t op = msg.op;
         const bool is_linked = (msg.reserved & abi::kIpcFlagLink) != 0;
         const bool use_last_fid = (msg.reserved & abi::kIpcFlagLastFid) != 0;
@@ -4438,28 +4440,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                 // no such file, or not for this client
             } else {
                 const uint16_t mode = rd_le16(raw + ext2::kInoMode);
-                const uint64_t size64 = Ext2Fs::size_of(raw);
-                const uint32_t size = size64 > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(size64);
                 const uint16_t type = mode & ext2::kSIfmt;
                 const uint32_t kind = type == ext2::kSIfdir ? 2u : type == ext2::kSIflnk ? 3u : type == ext2::kSIfifo ? 5u : 1u;
-                abi::StatInfo st{};
-                st.inode = msg.fid ? g_fids[msg.fid - 1].ino : at.node.ino;
-                st.size = size;
-                const uint64_t secs = fs.inode_sectors(raw);
-                st.blocks = secs > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(secs);
-                stat_high = size >> 28;
-                st.kind = kind;
-                if (!is_path_shm && msg.shm_id != 0) {
-                    if (msg.shm_offset > 4096u || sizeof(abi::StatInfo) > 4096u - msg.shm_offset || !client_page) {
-                        reply_status = abi::kErrInval;
-                    } else {
-                        const auto* s = reinterpret_cast<const uint8_t*>(&st);
-                        for (size_t i = 0; i < sizeof(st); ++i) client_page[msg.shm_offset + i] = static_cast<char>(s[i]);
-                        reply_status = static_cast<int32_t>((kind << 28) | (size & 0x0FFFFFFFu));
-                    }
-                } else {
-                    reply_status = static_cast<int32_t>((kind << 28) | (size & 0x0FFFFFFFu));
-                }
+                reply_status = stat.status(kind, Ext2Fs::size_of(raw));
             }
         } else {
             reply_status = abi::kErrNotImpl;
@@ -4489,10 +4472,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             reply.aux[0] = fifo ? abi::kReplyFifo : abi::kReplyRegular;
             reply.aux[1] = fifo ? fifo : regular;
         }
-        if (stat_high) {
-            reply.aux[0] = abi::kReplyStat;
-            reply.aux[1] = stat_high;
-        }
+        stat.put(reply);
         usr::reply_link(reply);
         if (ending || op == static_cast<uint32_t>(abi::OpCode::kMap)) {
             usr::ring_call(ring, reply);

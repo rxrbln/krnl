@@ -9,6 +9,7 @@
 #include "common/record_lock.h"
 #include "common/ring_client.h"
 #include "common/shm_map.h"
+#include "common/stat_reply.h"
 #include "usr/usr.h"
 
 namespace {
@@ -531,8 +532,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (r <= 0) continue;
 
         int32_t reply_status = abi::kErrInval;
-        uint32_t stat_high = 0u;
-        const Node* seen = nullptr;
+        usr::StatReply stat;
         const bool is_path_shm = (msg.reserved & abi::kIpcFlagPathShm) != 0u;
         const auto op = static_cast<abi::OpCode>(msg.op);
         char* client_page = is_path_shm || op == abi::OpCode::kFileControl
@@ -597,21 +597,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (op == abi::OpCode::kFileControl) {
             reply_status = file_control(locks, ring, msg);
         } else if (op == abi::OpCode::kStat) {
-            seen = find(ring, usr::Client(ring, msg), msg, !(msg.file_offset & abi::kStatNoFollow), reply_status);
-            if (seen) {
-                const uint32_t kind = seen->is_dir() ? 2u : seen->is_link() ? 3u : seen->type == kIfFifo ? 5u : 1u;
-                const uint32_t size = static_cast<uint32_t>(seen->size);
-                stat_high = size >> 28;
-                reply_status = static_cast<int32_t>((kind << 28) | (size & 0x0FFFFFFFu));
-                if (!is_path_shm && msg.shm_id != 0u) {
-                    abi::StatInfo st{};
-                    st.size = size;
-                    st.kind = kind;
-                    if (msg.shm_offset > 4096u || sizeof(abi::StatInfo) > 4096u - msg.shm_offset || !client_page)
-                        reply_status = abi::kErrInval;
-                    else
-                        __builtin_memcpy(client_page + msg.shm_offset, &st, sizeof(st));
-                }
+            if (const Node* node = find(ring, usr::Client(ring, msg), msg, !(msg.file_offset & abi::kStatNoFollow), reply_status)) {
+                reply_status = stat.status(node->is_dir() ? 2u : node->is_link() ? 3u : node->type == kIfFifo ? 5u : 1u, node->size);
+                stat.permissions(node->owner.mode);
+                stat.modified(node->mtime.sec, node->mtime.nsec);
             }
         } else {
             reply_status = abi::kErrNotImpl;
@@ -625,13 +614,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply.aux[1] = node.ino;
             }
         }
-        if (seen) {
-            reply.aux[0] = abi::kReplyStat;
-            reply.aux[1] = stat_high | abi::kReplyStatMtime;
-            reply.aux[2] = abi::kStatModeValid | seen->owner.mode;
-            reply.offset = seen->mtime.sec;
-            reply.len = seen->mtime.nsec;
-        }
+        stat.put(reply);
         usr::reply_link(reply);
         usr::ring_call(ring, reply);
     }

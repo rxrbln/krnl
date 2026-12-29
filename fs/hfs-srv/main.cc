@@ -13,6 +13,7 @@
 #include "common/open_files.h"
 #include "common/path_walk.h"
 #include "common/ring_client.h"
+#include "common/stat_reply.h"
 
 // Read-only HFS+ / HFSX (Mac OS Extended) filesystem server mounted at /hfs.
 // Parses big-endian HFS+ Volume Header ("H+"/"HX"), Catalog B-Tree Header & Leaf nodes,
@@ -402,6 +403,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         usr::ClientChain& ch = known ? *known : none;
         uint32_t fid = use_last ? ch.fid : msg.fid;
         int32_t rc = abi::kErrOk;
+        usr::StatReply stat;
 
         if (use_last && ch.err < 0) {
             rc = ch.err;
@@ -492,20 +494,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 node = w.node;
                 found = rc == abi::kErrOk;
             }
-            const uint32_t kind = is_ctl ? 4u : node.is_dir ? 2u : node.is_link ? 3u : 1u;
-            const uint32_t size = (is_ctl || node.is_dir) ? 0u : static_cast<uint32_t>(node.size > UINT32_MAX ? UINT32_MAX : node.size);
-            if (found) {
-                abi::StatInfo st{};
-                st.inode = is_ctl ? 0u : node.cnid;
-                st.kind = kind;
-                st.size = size;
-                st.blocks = static_cast<uint32_t>((static_cast<uint64_t>(size) + 511u) / 512u);
-                if (msg.shm_id != 0 && (msg.reserved & abi::kIpcFlagPathShm) == 0) {
-                    char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, sizeof(st));
-                    if (dst) __builtin_memcpy(dst + msg.shm_offset, &st, sizeof(st));
-                }
-            }
-            rc = found ? static_cast<int32_t>((kind << 28) | (size & 0x0FFFFFFFu)) : rc < 0 ? rc : static_cast<int32_t>(abi::kErrNoEnt);
+            if (found) rc = stat.status(is_ctl ? 4u : node.is_dir ? 2u : node.is_link ? 3u : 1u, is_ctl || node.is_dir ? 0u : node.size);
+            else if (rc >= 0) rc = abi::kErrNoEnt;
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             g_fids.close(fid);
             rc = abi::kErrOk;
@@ -522,6 +512,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (!is_link) { ch.fid = 0; ch.err = 0; }
         has_reply = true;
         reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(rc), 240);
+        stat.put(reply);
         usr::reply_link(reply);
     }
 }

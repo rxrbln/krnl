@@ -15,6 +15,7 @@
 #include "common/pm_hook.h"
 #include "common/record_lock.h"
 #include "common/ring_client.h"
+#include "common/stat_reply.h"
 #include "common/stop.h"
 
 namespace {
@@ -752,24 +753,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                 if (reply_status == abi::kErrOk) reply_status = abi::kErrNoEnt;
             } else {
                 const uint32_t kind = is_ctl ? 4u : (ent.is_dir ? 2u : (ent.is_symlink ? 3u : (ent.is_fifo ? 5u : 1u)));
-                const uint64_t size64 = (is_ctl || ent.is_dir) ? 0ULL : ent.size;
-                const uint32_t size32 = size64 > 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<uint32_t>(size64);
-                abi::StatInfo st{};
-                st.inode = is_ctl ? 0u : Tree::number(ent);
-                st.kind = kind;
-                st.size = size32;
-                st.blocks = ent.blocks;
-                if (msg.shm_id != 0 && (msg.reserved & abi::kIpcFlagPathShm) == 0) {
-                    char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, sizeof(st));
-                    if (dst) __builtin_memcpy(dst + msg.shm_offset, &st, sizeof(st));
-                }
-                reply_status = static_cast<int32_t>((kind << 28) | (size32 & 0x0FFFFFFFu));
+                usr::StatReply stat;
+                reply_status = stat.status(kind, is_ctl || ent.is_dir ? 0u : ent.size);
                 if (!is_ctl) {
-                    reply_sq.aux[0] = abi::kReplyStat;
-                    reply_sq.aux[1] = static_cast<uint64_t>(((size32 >> 28) & 0xFu) | abi::kReplyStatMtime);
-                    reply_sq.aux[2] = abi::kStatModeValid | (ent.mode & 0xFFFu);
-                    reply_sq.offset = ent.mtime;
-                    reply_sq.len = 0u;
+                    stat.permissions(ent.mode);
+                    stat.modified(ent.mtime, 0);
+                    stat.put(reply_sq);
                 }
             }
         } else {

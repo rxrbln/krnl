@@ -6,6 +6,7 @@
 #include "common/mount_args.h"
 #include "common/open_files.h"
 #include "common/ring_client.h"
+#include "common/stat_reply.h"
 
 namespace {
 
@@ -1993,35 +1994,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (!found) {
                 reply_status = abi::kErrNoEnt;
             } else {
-                const uint32_t kind = (ftype == kNf4Dir) ? 2u : 1u;
-                const uint32_t sz32 = (kind == 2u) ? 0u : static_cast<uint32_t>(fsize);
-                reply.aux[0] = abi::kReplyStat;
-                reply.aux[1] = sz32 >> 28;
-                abi::StatInfo st{};
-                if (attrs.mask & kFattrModeBit) {
-                    const uint32_t mode = attrs.values.get_u32();
-                    if (!attrs.values.ok) { reply_status = abi::kErrIo; goto send_reply; }
-                    reply.aux[2] = abi::kStatModeValid | (mode & 07777u);
-                }
-                st.kind = kind;
-                st.size = sz32;
-                st.blocks = (sz32 + 511u) / 512u;
+                usr::StatReply stat;
+                const bool is_dir = ftype == kNf4Dir;
+                if (attrs.mask & kFattrModeBit) stat.permissions(attrs.values.get_u32());
                 if (attrs.mask & kFattrMtimeBit) {
                     const uint64_t sec = attrs.values.get_u64();
-                    const uint32_t nsec = attrs.values.get_u32();
-                    if (!attrs.values.ok || nsec >= 1000000000u) { reply_status = abi::kErrIo; goto send_reply; }
-                    reply.aux[1] |= abi::kReplyStatMtime;
-                    reply.offset = sec;
-                    reply.len = nsec;
+                    stat.modified(sec, attrs.values.get_u32());
                 }
-                if (msg.shm_id != 0 && (msg.reserved & abi::kIpcFlagPathShm) == 0) {
-                    char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, sizeof(st));
-                    if (dst) {
-                        const auto* s = reinterpret_cast<const uint8_t*>(&st);
-                        for (size_t i = 0; i < sizeof(st); ++i) dst[msg.shm_offset + i] = static_cast<char>(s[i]);
-                    }
-                }
-                reply_status = static_cast<int32_t>((kind << 28) | (sz32 & 0x0FFFFFFFu));
+                if (!attrs.values.ok || stat.nsec >= 1000000000u) { reply_status = abi::kErrIo; goto send_reply; }
+                reply_status = stat.status(is_dir ? 2u : 1u, is_dir ? 0u : fsize);
+                stat.put(reply);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {
             usr::IpcPathView pv(ring, msg);
