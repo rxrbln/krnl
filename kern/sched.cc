@@ -1412,7 +1412,6 @@ hal::VirtAddr aslr_pie_bias(const hal::BootInfo& boot, uint32_t fallback_id) {
     if (!g_aslr_enabled || boot.user_vsize < 8u * 1024u * 1024u) {
         return boot.user_vbase + 0x40000 + ((fallback_id & 7u) * 0x10000);
     }
-    // Start cleanly above low fixed server MMIO slots (user_vbase + 0x100000..0x10C000).
     const hal::VirtAddr floor = boot.user_vbase + 0x200000u;
     uint64_t span = 0;
     if (sizeof(hal::VirtAddr) >= 8u && boot.user_vsize >= (1ULL << 30)) {

@@ -1678,8 +1678,6 @@ int32_t handle_ipc_reply(Task* t, const abi::Sqe& sqe);
 bool task_has_more_ipc(uint32_t owner_slot);
 int32_t handle_cap(Task* t, const abi::Sqe& sqe);
 int32_t handle_vm(Task* t, const abi::Sqe& sqe, bool* should_resched);
-int32_t dev_map_mmio_range(Task* t, hal::VirtAddr va, hal::PhysAddr pa,
-                           size_t num_pages, bool* out_newly_mapped = nullptr);
 void dev_maps_forget(hal::AspaceId aspace);
 bool dev_va_overlaps(hal::AspaceId aspace, hal::VirtAddr va, uint64_t bytes, hal::VirtAddr* next);
 int32_t dev_map_alloc(Task* t, hal::PhysAddr pa, uint64_t bytes, uint32_t attr, hal::VirtAddr* out_va,

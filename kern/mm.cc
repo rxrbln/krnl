@@ -836,8 +836,8 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         if (dev_phys != 0) {
             const hal::PhysAddr page_pa = dev_phys & ~static_cast<hal::PhysAddr>(g_boot->page_size - 1u);
             const uint64_t sub_off = dev_phys - page_pa;
-            const hal::VirtAddr mmio_va = g_boot->user_vbase + (is_net ? 0x108000 : 0x104000);
-            const int32_t rc = dev_map_mmio_range(t, mmio_va, page_pa, 1u);
+            hal::VirtAddr mmio_va = 0;
+            const int32_t rc = dev_map_alloc(t, page_pa, g_boot->page_size, hal::kMapDevice, &mmio_va);
             if (rc != abi::kErrOk) {
                 return rc;
             }
@@ -1051,9 +1051,9 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
     };
 
     if (g_boot->console_phys != 0) {
-        const hal::VirtAddr mmio_va = g_boot->user_vbase + 0x100000; // +1 MiB in server aspace
+        hal::VirtAddr mmio_va = 0;
         const hal::PhysAddr console_pa = g_boot->console_phys & ~static_cast<hal::PhysAddr>(g_boot->page_size - 1u);
-        const int32_t rc = dev_map_mmio_range(t, mmio_va, console_pa, 1u);
+        const int32_t rc = dev_map_alloc(t, console_pa, g_boot->page_size, hal::kMapDevice, &mmio_va);
         if (rc != abi::kErrOk) {
             return rc;
         }
@@ -2168,7 +2168,7 @@ Task* find_task_by_id(uint32_t tid) {
 
 hal::VirtAddr default_mmap_base() {
     if (g_boot && g_boot->user_vsize >= 8u * 1024u * 1024u) {
-        return g_boot->user_vbase + 0x400000u; // +4 MiB: cleanly above ELF + low SHM/MMIO
+        return g_boot->user_vbase + 0x400000u; // +4 MiB: cleanly above ELF + low SHM
     }
     return g_boot ? (g_boot->user_vbase + 0x140000u) : 0;
 }

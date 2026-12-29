@@ -3359,42 +3359,6 @@ int32_t handle_vm(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
 }
 
-int32_t dev_map_mmio_range(Task* t, hal::VirtAddr va, hal::PhysAddr pa,
-                           size_t num_pages, bool* out_newly_mapped) {
-    if (out_newly_mapped) *out_newly_mapped = false;
-    if (num_pages == 0) return abi::kErrOk;
-    const size_t page = g_boot->page_size;
-    if (task_va_range_busy(t, va, num_pages)) {
-        bool same = (g_hal->aspace_query_page != nullptr);
-        if (same) {
-            for (size_t p = 0; p < num_pages; ++p) {
-                hal::PhysAddr cur_pa = 0;
-                if (!g_hal->aspace_query_page(t->aspace, va + static_cast<hal::VirtAddr>(p) * page, &cur_pa, nullptr) ||
-                    cur_pa != pa + static_cast<hal::PhysAddr>(p) * page) {
-                    same = false;
-                    break;
-                }
-            }
-        }
-        return same ? abi::kErrOk : abi::kErrExists;
-    }
-    {
-        kern::SpinLockGuard mm_guard(process_of(t).mm_lock);
-        for (size_t p = 0; p < num_pages; ++p) {
-            if (!g_hal->aspace_map_page(t->aspace, va + static_cast<hal::VirtAddr>(p) * page,
-                                        pa + static_cast<hal::PhysAddr>(p) * page,
-                                        hal::kMapRead | hal::kMapWrite | hal::kMapDevice)) {
-                for (size_t u = 0; u < p; ++u) {
-                    g_hal->aspace_map_page(t->aspace, va + static_cast<hal::VirtAddr>(u) * page, 0, 0);
-                }
-                return abi::kErrNoMem;
-            }
-        }
-    }
-    if (out_newly_mapped) *out_newly_mapped = true;
-    return abi::kErrOk;
-}
-
 int32_t handle_unserve(Task* t, const abi::Sqe& sqe) {
     if (sqe.handle >= g_services.size() || !g_services[sqe.handle].active) return abi::kErrBadFd;
     const ServiceEndpoint& svc = g_services[sqe.handle];
