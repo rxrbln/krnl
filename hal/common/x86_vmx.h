@@ -1330,6 +1330,7 @@ private:
 
     bool run_current(Vcpu& vcpu, uint32_t cpu, CpuVpids& vpids, uint64_t host_fs_base, abi::VmRun* io,
                      bool restore_tr, bool host_kgs_known, uint64_t host_kgs_val, uint64_t* hw_xcr0) {
+        io->exit_flags = 0;
         const bool irqchip = vcpu.vm->irqchip.enabled;
         if (io->flags & abi::kVmRunGprs) {
             vcpu.regs.rax = word(io->rax); vcpu.regs.rbx = word(io->rbx); vcpu.regs.rcx = word(io->rcx); vcpu.regs.rdx = word(io->rdx);
