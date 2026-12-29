@@ -1263,8 +1263,8 @@ struct VmLazyBounds {
     uint64_t lo, hi;
 };
 struct VmObject {
-    uint32_t refs;                // atomic refcount: descriptors, and the tasks that run its vCPUs
-    uint32_t gen;                 // monotonic generation (0 = free/tearing down) for lock-free ABA safety
+    alignas(64) uint32_t refs;    // hot atomic refcount isolated on its own cache line (no SMP false sharing)
+    alignas(64) uint32_t gen;     // monotonic generation (0 = free/tearing down) for lock-free ABA safety
     hal::Vm* hal;
     VmExt* ext;                   // stable pointer to &g_vm_ext[vm_id]
     uint32_t vcpu_count;

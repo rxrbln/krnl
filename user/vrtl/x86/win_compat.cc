@@ -1346,8 +1346,7 @@ uint32_t Win::k32_wait_multiple(Machine& machine, abi::x86::VmRegs& regs) {
             return static_cast<uint32_t>(regs.rax);
         }
         if (ms != 0xFFFFFFFFu) {
-            timespec ts{0, static_cast<long>((ms > 50u ? 50u : ms) * 1'000'000u)};
-            nanosleep(&ts, nullptr);
+            sleep_pumped(ms);
             return 0x00000102u;
         }
     }
@@ -1550,13 +1549,17 @@ uint32_t Win::k32_duplicate_handle(Machine&, abi::x86::VmRegs& regs) {
         return 1u;
     }
     if (HandleObj* o = get_handle(src_h)) {
-        if (o->kind == HandleKind::kFile && o->fd >= 0) {
+        if ((o->kind == HandleKind::kFile || o->kind == HandleKind::kMapping || o->kind == HandleKind::kSocket) && o->fd >= 0) {
             const int nfd = ::dup(o->fd);
             if (nfd >= 0) {
                 (void)::fcntl(nfd, F_SETFD, FD_CLOEXEC);
                 HandleObj nh;
                 nh.kind = o->kind;
                 nh.fd = nfd;
+                nh.aux0 = o->aux0;
+                nh.aux1 = o->aux1;
+                nh.aux2 = o->aux2;
+                nh.flag0 = o->flag0;
                 nh.flag1 = o->flag1;
                 nh.str0 = o->str0;
                 const uint32_t h = alloc_handle(std::move(nh));
@@ -1564,6 +1567,7 @@ uint32_t Win::k32_duplicate_handle(Machine&, abi::x86::VmRegs& regs) {
                 ::close(nfd);
                 return 0u;
             }
+            return 0u;
         }
     }
     wr32(out_va, src_h);

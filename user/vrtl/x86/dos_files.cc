@@ -476,6 +476,7 @@ bool Dos::mscdex() {
                 _vm.put(xfer + 9u, static_cast<uint8_t>(amsf >> 8));
                 _vm.put(xfer + 10u, static_cast<uint8_t>(amsf));
             } else if (sub == 15) { // Audio Status Info
+                Guard g(_cdda_mutex);
                 _vm.put(xfer + 1u, static_cast<uint16_t>(_cdda_paused ? 1u : 0u));
                 _vm.put(xfer + 3u, _cdda_cur_lba);
                 _vm.put(xfer + 7u, _cdda_end_lba);
@@ -489,20 +490,30 @@ bool Dos::mscdex() {
                 start = lba >= 150u ? lba - 150u : 0u;
             }
             const uint64_t end64 = uint64_t{start} + nsec;
-            _cdda_drive = static_cast<uint8_t>(dp - _drives);
-            _cdda_start_lba = _cdda_cur_lba = start;
-            _cdda_end_lba = end64 > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(end64);
-            _cdda_sample_pos = uint64_t{start} * 588u;
-            _cdda_sample_end = uint64_t{_cdda_end_lba} * 588u;
-            _cdda_frac = 0;
-            _cdda_playing = nsec > 0, _cdda_paused = false;
+            {
+                Guard g(_cdda_mutex);
+                _cdda_drive = static_cast<uint8_t>(dp - _drives);
+                _cdda_start_lba = _cdda_cur_lba = start;
+                _cdda_end_lba = end64 > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(end64);
+                _cdda_sample_pos = uint64_t{start} * 588u;
+                _cdda_sample_end = uint64_t{_cdda_end_lba} * 588u;
+                _cdda_frac = 0;
+                _cdda_playing = nsec > 0, _cdda_paused = false;
+            }
+            if (nsec > 0 && _machine && _machine->sound()) _machine->sound()->notify_extra(now_ns());
             status = 0x0300u;
         } else if (cmd == 133) { // Stop / Pause Audio
+            Guard g(_cdda_mutex);
             if (_cdda_playing && !_cdda_paused) _cdda_paused = true;
             else _cdda_playing = _cdda_paused = false;
             status = 0x0100u;
         } else if (cmd == 136) { // Resume Audio
-            if (_cdda_playing) _cdda_paused = false, status = 0x0300u;
+            bool resumed = false;
+            {
+                Guard g(_cdda_mutex);
+                if (_cdda_playing) _cdda_paused = false, status = 0x0300u, resumed = true;
+            }
+            if (resumed && _machine && _machine->sound()) _machine->sound()->notify_extra(now_ns());
         }
         _vm.put(req + 3u, status);
         return set_flag(kEflagsCf, false), true;
@@ -512,6 +523,7 @@ bool Dos::mscdex() {
 }
 
 void Dos::mix_cdda(int32_t* stereo_accum, size_t frames, uint32_t rate) {
+    Guard g(_cdda_mutex);
     if (!_cdda_playing || _cdda_paused || !frames || !rate || _cdda_drive >= 26) return;
     const Drive& d = _drives[_cdda_drive];
     constexpr uint64_t kCdRate = 44100u;

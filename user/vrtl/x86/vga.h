@@ -102,7 +102,7 @@ public:
         uint32_t all_planes = 0;      // 1 when map == 0x0F (broadcast byte to all 4 planes)
     };
     const Direct* direct() const { return &_direct; }
-    void note_dirty() const { ++_dirty_gen; }
+    void note_dirty() const { _planar_dirty_pages = ~0ull; ++_dirty_gen; }
     void update_direct();
     void set_bank(uint32_t bank) { _bank = bank, ++_dirty_gen, ++_reg_gen, update_direct(); }
     uint32_t plane_bytes() const { return static_cast<uint32_t>(_cells.size()); }

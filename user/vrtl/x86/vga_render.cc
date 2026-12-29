@@ -601,7 +601,7 @@ uint64_t Vga::scan_dirty_bands(Vm& vm, uint64_t now, uint64_t reg_h) const {
 }
 
 bool Vga::render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force) const {
-    if (_direct.dirty) _direct.dirty = 0, ++_dirty_gen;
+    if (_direct.dirty) _direct.dirty = 0, _planar_dirty_pages = ~0ull, ++_dirty_gen;
     const uint32_t gen = _dirty_gen + _vbe.dirty_gen();
     const bool buf_mismatch = _last_width == 0 || _last_height == 0 ||
                               p.width != _last_width || p.height != _last_height ||
@@ -625,19 +625,19 @@ bool Vga::render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force) const 
         _last_width = p.width, _last_height = p.height, _last_fmt = p.format, _last_pixels_ptr = p.data();
         return true;
     }
-    // During sustained full-screen animation, skip VRAM hashing on 15 of every 16 frames.
-    if (_anim_streak >= 2u && (_anim_streak & 15u) != 0u) {
-        ++_anim_streak;
-        _last_gen = gen;
+    // Planar fast path during sustained animation: skip band hashing when writes occur every frame
+    if (planar && _anim_streak >= 2u) {
+        _anim_streak = _anim_streak < 240u ? static_cast<uint8_t>(_anim_streak + 1u) : 2u;
+        _last_gen = gen, _last_reg_hash = reg_h;
         _last_dirty_bands = ~0ull;
         render(vm, now, p, ~0ull);
         _last_width = p.width, _last_height = p.height, _last_fmt = p.format, _last_pixels_ptr = p.data();
         return true;
     }
-    // Planar fast path during sustained animation: skip band hashing when writes occur every frame
-    if (planar && _anim_streak >= 2u) {
-        _anim_streak = _anim_streak < 240u ? static_cast<uint8_t>(_anim_streak + 1u) : 2u;
-        _last_gen = gen, _last_reg_hash = reg_h;
+    // During sustained full-screen animation, skip VRAM hashing on 15 of every 16 frames.
+    if (_anim_streak >= 2u && (_anim_streak & 15u) != 0u) {
+        ++_anim_streak;
+        _last_gen = gen;
         _last_dirty_bands = ~0ull;
         render(vm, now, p, ~0ull);
         _last_width = p.width, _last_height = p.height, _last_fmt = p.format, _last_pixels_ptr = p.data();

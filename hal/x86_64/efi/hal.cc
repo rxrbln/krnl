@@ -1837,6 +1837,7 @@ bool vm_query_op(abi::VmCaps* out) {
     if (g_amd_iommu.ready || g_intel_vtd.ready) out->caps |= abi::kVmCapIommu;
     out->iommu_units = static_cast<uint32_t>(g_amd_iommu.ready ? g_amd_iommu.unit_count : g_intel_vtd.unit_count);
     out->iommu_faults = g_amd_iommu.ready ? g_amd_iommu.faults : g_intel_vtd.faults;
+    out->counter_hz = g_clock.counter_hz();
     return true;
 }
 
@@ -2915,6 +2916,7 @@ bool vcpu_mmio_write_info_op(hal::Vcpu& v, uint64_t* out_val, uint8_t* out_size,
 }
 
 bool sync_nested_to_iommu(uint64_t table_pa, int level, uint64_t gpa_base, int32_t domain) {
+    if (!direct_mapped(table_pa)) return false;
     const auto* entries = reinterpret_cast<const uint64_t*>(phys_ptr(table_pa));
     const uint64_t step = 4096ULL << (level * 9);
     auto map_rng = [&](uint64_t gpa, uint64_t addr, size_t count, bool wr) {
@@ -2942,6 +2944,9 @@ bool sync_nested_to_iommu(uint64_t table_pa, int level, uint64_t gpa_base, int32
             i += run;
         } else if (level == 1 && (e & (1ULL << 7)) != 0) {
             if (!map_rng(gpa, addr, 512u, writable)) return false;
+            ++i;
+        } else if (level == 2 && (e & (1ULL << 7)) != 0) {
+            if (!map_rng(gpa, addr, 512u * 512u, writable)) return false;
             ++i;
         } else {
             if (!sync_nested_to_iommu(addr, level - 1, gpa, domain)) return false;
@@ -4815,7 +4820,7 @@ bool irq_sample_op(hal::Word& pc, hal::Word& aux, uint8_t& mode) {
 extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     Cpu& me = this_cpu();
     const bool from_user = (frame->cs & 3u) == 3u;
-    if (from_user) me.svm_host_fresh = false;
+    if (from_user && g_has_fsgsbase) me.svm_host_fresh = false;
     struct UserMsrRestoreGuard {
         Cpu& c;
         const TrapFrame64* f;

@@ -28,9 +28,9 @@ bool Dpmi::protected_selector(uint32_t selector) const {
     return false;
 }
 
-void Dpmi::update(uint32_t selector) {
+bool Dpmi::update(uint32_t selector) {
     const uint32_t i = (selector & 0xFFFFu) >> 3;
-    _vm.set_ldt(i, 1, &_table[i]);
+    return _vm.set_ldt(i, 1, &_table[i]);
 }
 
 uint64_t Dpmi::make(uint32_t base, uint32_t limit, uint16_t attributes) {
@@ -113,10 +113,15 @@ uint16_t Dpmi::descriptors(abi::x86::VmRegs& g) {
     if (!d || bx >> 3 == kHostSelector >> 3) return kBadSelector;
     if (function != 0x06 && function != 0x0B && protected_selector(bx)) return kBadSelector;
     const uint32_t buffer = address(g.es.selector, reach(g.rdi));
+    const uint64_t old = *d;
     switch (function) {
     case 0x01:
+        if ((g.cs.selector ^ bx) < 4u || (g.ss.selector ^ bx) < 4u) return kBadSelector;
         *d = 0, _used[bx >> 3] = 0;
-        update(bx);
+        if (!update(bx)) {
+            *d = old, _used[bx >> 3] = 1;
+            return kBadValue;
+        }
         for (abi::x86::VmSeg* s : {&g.ds, &g.es, &g.fs, &g.gs})
             if ((s->selector ^ bx) < 4u) *s = {};
         return 0;
@@ -128,6 +133,7 @@ uint16_t Dpmi::descriptors(abi::x86::VmRegs& g) {
     case 0x09: {
         const uint16_t a = static_cast<uint16_t>((cx & 0xFFu) | (cx >> 4 & 0xF00u));
         if ((a & (kRing3 | 0x10u)) != (kRing3 | 0x10u)) return kBadValue;
+        if ((a & 0x08u) && (a & kSegLong)) return kBadValue;
         *d = (*d & ~(0xF0FFull << 40)) | static_cast<uint64_t>(a & 0xFFu) << 40 | static_cast<uint64_t>(a >> 8) << 52;
         break;
     }
@@ -136,20 +142,28 @@ uint16_t Dpmi::descriptors(abi::x86::VmRegs& g) {
         const uint16_t s = allocate_selectors(1);
         if (!s) return kNoDescriptor;
         *descriptor(s) = alias;
-        update(s);
+        if (!update(s)) {
+            *descriptor(s) = 0, _used[s >> 3] = 0;
+            return kNoDescriptor;
+        }
         return low(g.rax, s), uint16_t{0};
     }
     case 0x0B: return _vm.put(buffer, *d) ? 0 : kBadValue;
     case 0x0C: {
         if (!_vm.at(buffer, sizeof(uint64_t))) return kBadValue;
         const uint64_t v = _vm.get<uint64_t>(buffer);
-        if ((attributes(v) & (kRing3 | 0x10u)) != (kRing3 | 0x10u)) return kBadValue;
+        const uint16_t a = attributes(v);
+        if ((a & (kRing3 | 0x10u)) != (kRing3 | 0x10u)) return kBadValue;
+        if ((a & 0x08u) && (a & kSegLong)) return kBadValue;
         *d = v;
         break;
     }
     default: return 0x8001;
     }
-    update(bx);
+    if (!update(bx)) {
+        *d = old;
+        return kBadValue;
+    }
     return 0;
 }
 

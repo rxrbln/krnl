@@ -53,7 +53,21 @@ struct Test {
     }
     uint8_t peek(uint32_t at) { return machine->device(at) ? static_cast<uint8_t>(machine->device_load(at, 1)) : vm.get<uint8_t>(at); }
     void draw() { machine->vga().render(vm, 0, p); }
-    uint32_t shown(uint32_t x, uint32_t y) const { return x < p.width && y < p.height ? p.pixels[size_t{y} * p.width + x] : 0xFF000000; }
+    uint32_t shown(uint32_t x, uint32_t y) const {
+        if (x >= p.width || y >= p.height) return 0xFF000000;
+        const size_t idx = size_t{y} * p.width + x;
+        if (p.format == abi::Fmt2d::kXrgb1555) {
+            const uint16_t v = p.pixels16[idx];
+            const uint32_t r = (v >> 10) & 31u, g = (v >> 5) & 31u, b = v & 31u;
+            return ((r << 3 | r >> 2) << 16) | ((g << 3 | g >> 2) << 8) | (b << 3 | b >> 2);
+        }
+        if (p.format == abi::Fmt2d::kRgb565) {
+            const uint16_t v = p.pixels16[idx];
+            const uint32_t r = (v >> 11) & 31u, g = (v >> 5) & 63u, b = v & 31u;
+            return ((r << 3 | r >> 2) << 16) | ((g << 2 | g >> 4) << 8) | (b << 3 | b >> 2);
+        }
+        return p.pixels[idx];
+    }
 
     [[gnu::format(printf, 3, 4)]] bool check(bool ok, const char* format, ...) {
         ++checks;

@@ -1391,7 +1391,10 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
         for (size_t i = 160; i < 288; ++i) g_zero_fpu[i] = 0; // zero XMM0..7
     }
     const bool changed = me.ctx != ctx;
-    if (changed) ctx_store(me.ctx);
+    if (changed) {
+        if ((me.fpu_vm || me.fpu_vcpu) && g_vm86_fpu_flush) g_vm86_fpu_flush(me, false);
+        else ctx_store(me.ctx);
+    }
     if (!ctx) {
         me.ctx = nullptr;
         me.task = nullptr;
@@ -3088,8 +3091,17 @@ bool vm86_run(Vm86Vm& vm, bool window, bool trap_dpmi_ints, bool fast_dpmi_int31
         // Cpu::stack before hal_sysenter_entry runs, corrupting live vm86_run frames. Temporarily
         // clearing IA32_SYSENTER_CS forces SYSENTER to #GP(0) in Ring-3 instead (0 cost when TF=0).
         const bool mask_sysenter = g_fast_syscall == FastSyscall::kSysenter && (enter_eflags & hw::kEflagsTf) != 0u;
+        const bool mask_amd_syscall = g_fast_syscall == FastSyscall::kAmdSyscall && (enter_eflags & hw::kEflagsTf) != 0u;
+        uint32_t saved_efer_lo = 0, saved_efer_hi = 0;
         if (mask_sysenter) asm volatile("wrmsr" : : "c"(hw::kMsrSysenterCs), "a"(0u), "d"(0u) : "memory");
+        if (mask_amd_syscall) {
+            asm volatile("rdmsr" : "=a"(saved_efer_lo), "=d"(saved_efer_hi) : "c"(hw::kMsrEfer));
+            asm volatile("wrmsr" : : "c"(hw::kMsrEfer), "a"(saved_efer_lo & ~1u), "d"(saved_efer_hi) : "memory");
+        }
         Vm86TrapFrame* f = hal_vm86_enter(&vm.regs, &me.vm86_host_esp, espfix_ss);
+        if (mask_amd_syscall) {
+            asm volatile("wrmsr" : : "c"(hw::kMsrEfer), "a"(saved_efer_lo), "d"(saved_efer_hi) : "memory");
+        }
         if (mask_sysenter) asm volatile("wrmsr" : : "c"(hw::kMsrSysenterCs), "a"(0x08u), "d"(0u) : "memory");
         if (!f) {
             me.sysenter_tf = false;

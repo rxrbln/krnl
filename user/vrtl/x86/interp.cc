@@ -412,12 +412,20 @@ bool Interpreter::deliver_pm(uint32_t vec, bool has_err, uint32_t err, uint64_t 
         abi::x86::VmSeg cs_desc{};
         if (!read_desc(to_cs, cs_desc) || (cs_desc.attrib & 0x18u) != 0x18u || !(cs_desc.attrib & kSegLong)) return _supervisor = prev_sup, false;
         const uint32_t new_cpl = (cs_desc.attrib & 4u) ? old_cpl : ((cs_desc.attrib >> 5) & 3u);
+        if (new_cpl > old_cpl) return _supervisor = prev_sup, false;
         const abi::x86::VmSeg old_ss_seg = _g.ss;
         const uint16_t old_ss = _g.ss.selector, old_cs = _g.cs.selector;
         const uint64_t old_sp = _g.rsp, old_flags = _g.rflags;
         uint64_t new_sp = old_sp;
-        if (ist > 0) new_sp = load(_g.tr.base + 36u + (ist - 1u) * 8u, 8);
-        else if (new_cpl < old_cpl) new_sp = load(_g.tr.base + 4u + new_cpl * 8u, 8);
+        if (ist > 0) {
+            const uint32_t tss_off = 36u + (ist - 1u) * 8u;
+            if (tss_off + 7u > _g.tr.limit) return _supervisor = prev_sup, false;
+            new_sp = load(_g.tr.base + tss_off, 8);
+        } else if (new_cpl < old_cpl) {
+            const uint32_t tss_off = 4u + new_cpl * 8u;
+            if (tss_off + 7u > _g.tr.limit) return _supervisor = prev_sup, false;
+            new_sp = load(_g.tr.base + tss_off, 8);
+        }
         if (!_ok) return _supervisor = prev_sup, false;
         new_sp &= ~0xFull;
         const uint8_t prev_mode = _mode, prev_stack = _stack;
@@ -467,13 +475,16 @@ bool Interpreter::deliver_pm(uint32_t vec, bool has_err, uint32_t err, uint64_t 
     abi::x86::VmSeg cs_desc{};
     if (!read_desc(to_cs, cs_desc) || (cs_desc.attrib & 0x18u) != 0x18u) return _supervisor = prev_sup, false;
     const uint32_t new_cpl = (cs_desc.attrib & 4u) ? old_cpl : ((cs_desc.attrib >> 5) & 3u);
+    if (new_cpl > old_cpl) return _supervisor = prev_sup, false;
     const abi::x86::VmSeg old_ss_seg = _g.ss;
     const uint8_t prev_stack = _stack;
     const uint16_t old_ss = _g.ss.selector, old_cs = _g.cs.selector;
     const uint64_t old_sp = _g.rsp, old_flags = _g.rflags;
     if (new_cpl < old_cpl) {
-        const uint32_t esp0 = static_cast<uint32_t>(load((_g.tr.base + 4u + new_cpl * 8u) & 0xFFFFFFFFu, 4));
-        const uint16_t ss0 = static_cast<uint16_t>(load((_g.tr.base + 8u + new_cpl * 8u) & 0xFFFFFFFFu, 2));
+        const uint32_t tss_off = 4u + new_cpl * 8u;
+        if (tss_off + 5u > _g.tr.limit) return _supervisor = prev_sup, false;
+        const uint32_t esp0 = static_cast<uint32_t>(load((_g.tr.base + tss_off) & 0xFFFFFFFFu, 4));
+        const uint16_t ss0 = static_cast<uint16_t>(load((_g.tr.base + tss_off + 4u) & 0xFFFFFFFFu, 2));
         abi::x86::VmSeg ss_desc{};
         if (!_ok || !read_desc(ss0, ss_desc)) return _supervisor = prev_sup, false;
         _g.ss = ss_desc;
@@ -1401,7 +1412,7 @@ bool Interpreter::step_0f(const Insn& in) {
             _g.rflags &= ~(_cpu.sfmask() | kEflagsRf);
             _g.cs = {cs_sel, kSegCode64, 0xFFFFFFFFu, 0};
             _g.ss = {ss_sel, kSegData32, 0xFFFFFFFFu, 0};
-            _g.rip = _cpu.lstar();
+            _g.rip = (_mode == 8) ? _cpu.lstar() : _cpu.cstar();
             const bool mode_changed = _mode != 8 || _stack != 8;
             const bool tlb_changed = _mode != 8;
             _mode = 8, _stack = 8;
@@ -1467,7 +1478,10 @@ bool Interpreter::step_0f(const Insn& in) {
             break;
         case 0xAE: { // FXSAVE / FXRSTOR / LDMXCSR / STMXCSR / CLFLUSH / LFENCE / MFENCE / SFENCE
             const uint32_t sub = in.reg & 7u;
-            if (in.mod == 3) break; // LFENCE / MFENCE / SFENCE
+            if (in.mod == 3) {
+                if (sub >= 5) break; // LFENCE / MFENCE / SFENCE
+                return raise_fault(kVecUd);
+            }
             if (sub == 0 || sub == 1) { // FXSAVE / FXRSTOR
                 if ((_g.cr0 & kCr0Ts) && !_machine.firmware()) return raise_fault(7);
                 const uint64_t va = linear(in.seg, offset(in), 512, sub == 0);
@@ -1528,6 +1542,8 @@ bool Interpreter::step_0f(const Insn& in) {
                 _sse.mxcsr = v;
             } else if (sub == 3) { // STMXCSR
                 store(linear(in.seg, offset(in), 4, true), 4, _sse.mxcsr);
+            } else if (sub != 7) { // sub == 7 is CLFLUSH; others (XSAVE/XRSTOR/etc.) are unsupported
+                return raise_fault(kVecUd);
             }
             break;
         }
@@ -1588,12 +1604,17 @@ bool Interpreter::step_0f(const Insn& in) {
                     bool full = false;
                     const bool prev_sup = _supervisor, prev_pf = _pf_fault;
                     _supervisor = true;
-                    for (const auto& [va_pg, old_gpa_pg] : _jit.code_vas()) {
+                    for (const auto& [va_pg, old_gpas] : _jit.code_vas()) {
                         uint64_t gpa = 0;
-                        if (!translate(va_pg << JitState::kPageShift, false, gpa, nullptr, true) || (gpa >> JitState::kPageShift) != old_gpa_pg) {
-                            if (nstale < 16) stale[nstale++] = old_gpa_pg;
-                            else { full = true; break; }
+                        const bool ok = translate(va_pg << JitState::kPageShift, false, gpa, nullptr, true);
+                        const uint64_t cur_gpa_pg = gpa >> JitState::kPageShift;
+                        for (const uint64_t old_gpa_pg : old_gpas) {
+                            if (!ok || cur_gpa_pg != old_gpa_pg) {
+                                if (nstale < 16) stale[nstale++] = old_gpa_pg;
+                                else { full = true; break; }
+                            }
                         }
+                        if (full) break;
                     }
                     _supervisor = prev_sup, _pf_fault = prev_pf;
                     if (full) _jit.invalidate_code();
@@ -2406,12 +2427,18 @@ static bool no_save_insn(const Insn& in, bool flat_cs) {
     if (op & kOp0F) {
         if ((op & ~0xFFu) != kOp0F) return false;
         const uint32_t o2 = op & 0xFFu;
-        if (o2 == 0xB6 || o2 == 0xB7 || o2 == 0xBE || o2 == 0xBF) return true;
+        if (o2 == 0xB6 || o2 == 0xB7 || o2 == 0xBE || o2 == 0xBF || o2 == 0xAF || o2 == 0xBC || o2 == 0xBD) return true;
+        if ((o2 & 0xF8u) == 0xC8) return true; // BSWAP
+        if (o2 == 0xB8 && in.rep == 0xF3) return true; // POPCNT
         if ((o2 & 0xF0u) == 0x80) return flat_cs;
-        return in.mod == 3 && ((o2 & 0xF0u) == 0x40 || (o2 & 0xF0u) == 0x90);
+        if (in.mod != 3) return false;
+        return (o2 & 0xF0u) == 0x40 || (o2 & 0xF0u) == 0x90 ||
+               o2 == 0xA3 || o2 == 0xAB || o2 == 0xB3 || o2 == 0xBB || o2 == 0xBA ||
+               o2 == 0xA4 || o2 == 0xAC || o2 == 0xA5 || o2 == 0xAD ||
+               o2 == 0xB0 || o2 == 0xB1 || o2 == 0xC0 || o2 == 0xC1;
     }
     if (op < 0x40 && (op & 7u) < 6) return (op & 4u) || (op & 2u) || (op >> 3) == 7 || in.mod == 3;
-    if ((op >= 0x40 && op <= 0x5F) || op == 0x68 || op == 0x6A || (op >= 0x90 && op <= 0x99) || (op >= 0xA8 && op <= 0xBF)) return true;
+    if ((op >= 0x40 && op <= 0x5F) || op == 0x63 || op == 0x68 || op == 0x6A || (op >= 0x90 && op <= 0x99) || (op >= 0xA8 && op <= 0xBF)) return true;
     if ((op & 0xF0u) == 0x70 || op == 0xE8 || op == 0xE9 || op == 0xEB || op == 0xC3) return flat_cs;
     if (op == 0x84 || op == 0x85 || (op >= 0x88 && op <= 0x8B)) return true;
     if (op == 0x8D) return in.mod != 3;
@@ -2419,7 +2446,9 @@ static bool no_save_insn(const Insn& in, bool flat_cs) {
     if ((op == 0xC6 || op == 0xC7) && (in.reg & 7u) == 0) return true;
     if (op == 0xF5 || op == 0xF8 || op == 0xF9 || op == 0xFC || op == 0xFD) return true;
     if (in.mod != 3) return false;
-    return op == 0x80 || op == 0x81 || op == 0x83 || op == 0x86 || op == 0x87 ||
+    return op == 0x69 || op == 0x6B || op == 0x80 || op == 0x81 || op == 0x83 || op == 0x86 || op == 0x87 ||
+           ((op == 0xF6 || op == 0xF7) && (in.reg & 7u) <= 5) ||
+           ((op == 0xFE || op == 0xFF) && (in.reg & 7u) < 2) ||
            ((op == 0xC0 || op == 0xC1 || op == 0xD0 || op == 0xD1 || op == 0xD2 || op == 0xD3) && (in.reg & 7u) != 6);
 }
 

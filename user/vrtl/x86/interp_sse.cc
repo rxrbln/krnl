@@ -167,7 +167,17 @@ bool Interpreter::step_sse(const Insn& in) {
         }
         const uint64_t va2 = _mode == 8 ? (va + 8u) : ((va + 8u) & 0xFFFFFFFFu);
         const uint64_t end_va = _mode == 8 ? (va + 15u) : ((va + 15u) & 0xFFFFFFFFu);
-        if ((va & 0xFFFu) + 16u > 4096u && (!page(va, true) || !page(end_va, true))) return;
+        if (_linux_user) {
+            if (!user_ptr(va, 16u)) {
+                _access_fault = true;
+                _access_write = true;
+                _access_address = static_cast<uint32_t>(va);
+                _ok = false;
+                return;
+            }
+        } else if ((va & 0xFFFu) + 16u > 4096u && (!page(va, true) || !page(end_va, true))) {
+            return;
+        }
         store(va, 8, x.u64[0]), store(va2, 8, x.u64[1]);
     };
     auto ld64 = [&]() -> uint64_t {

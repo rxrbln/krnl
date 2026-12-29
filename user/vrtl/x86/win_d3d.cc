@@ -130,18 +130,6 @@ inline GLenum d3d_prim_to_gl(uint32_t pt) {
     }
 }
 
-inline uint8_t extract_mask_channel(uint32_t px, uint32_t mask) {
-    if (!mask) return 255u;
-    uint32_t shift = 0u;
-    while (((mask >> shift) & 1u) == 0u && shift < 32u) ++shift;
-    uint32_t bits = 0u;
-    while (shift + bits < 32u && ((mask >> (shift + bits)) & 1u) != 0u) ++bits;
-    if (!bits) return 255u;
-    const uint32_t maxv = 0xffffffffu >> (32u - bits);
-    const uint32_t val = (px & mask) >> shift;
-    return static_cast<uint8_t>((val * 255u + maxv / 2u) / maxv);
-}
-
 void write_d3d_device_desc7(Win& w, uint32_t va) {
     uint8_t* p = w.gptr(va, 236u);
     if (!p) return;
@@ -598,7 +586,8 @@ void Win::d3d_upload_surface_tex(DDrawSurface& s) {
     if (!src) return;
 
     const size_t npix = static_cast<size_t>(s.width) * s.height;
-    std::vector<uint8_t> rgba(npix * 4u);
+    _d3d_tex_scratch.resize(npix * 4u);
+    uint8_t* const rgba_data = _d3d_tex_scratch.data();
 
     const DDrawPalette* pal = nullptr;
     if (s.bpp == 8u) {
@@ -613,10 +602,29 @@ void Win::d3d_upload_surface_tex(DDrawSurface& s) {
     const bool has_alpha = (s.pf_flags & 0x00000001u /* DDPF_ALPHAPIXELS */) != 0u && am != 0u;
     const bool has_ck = s.has_src_ckey;
     const uint32_t ck = s.color_key_src;
+    struct ChanMask {
+        uint32_t mask, shift, maxv;
+        static ChanMask make(uint32_t m) {
+            if (!m) return {0u, 0u, 0u};
+            const uint32_t sh = static_cast<uint32_t>(__builtin_ctz(m));
+            return {m, sh, m >> sh};
+        }
+        uint8_t extract(uint32_t px) const {
+            if (!mask) return 255u;
+            const uint32_t v = (px & mask) >> shift;
+            if (maxv == 255u) return static_cast<uint8_t>(v);
+            if (maxv == 31u) return static_cast<uint8_t>((v << 3) | (v >> 2));
+            if (maxv == 63u) return static_cast<uint8_t>((v << 2) | (v >> 4));
+            if (maxv == 15u) return static_cast<uint8_t>((v << 4) | v);
+            if (maxv == 1u) return v ? 255u : 0u;
+            return static_cast<uint8_t>((v * 255u + (maxv >> 1)) / maxv);
+        }
+    };
+    const ChanMask cr = ChanMask::make(rm), cg = ChanMask::make(gm), cb = ChanMask::make(bm), ca = ChanMask::make(am);
 
     for (uint32_t y = 0; y < s.height; ++y) {
         const uint8_t* row = src + static_cast<size_t>(y) * s.pitch;
-        uint8_t* out = rgba.data() + static_cast<size_t>(y) * s.width * 4u;
+        uint8_t* out = rgba_data + static_cast<size_t>(y) * s.width * 4u;
         for (uint32_t x = 0; x < s.width; ++x) {
             uint8_t r = 255u, g = 255u, b = 255u, a = 255u;
             if (s.bpp == 8u) {
@@ -633,10 +641,10 @@ void Win::d3d_upload_surface_tex(DDrawSurface& s) {
             } else if (s.bpp == 16u) {
                 uint16_t px = 0;
                 memcpy(&px, row + static_cast<size_t>(x) * 2u, 2u);
-                r = extract_mask_channel(px, rm);
-                g = extract_mask_channel(px, gm);
-                b = extract_mask_channel(px, bm);
-                a = has_alpha ? extract_mask_channel(px, am) : 255u;
+                r = cr.extract(px);
+                g = cg.extract(px);
+                b = cb.extract(px);
+                a = has_alpha ? ca.extract(px) : 255u;
                 if (has_ck && px == (ck & 0xFFFFu)) a = 0u;
             } else if (s.bpp == 24u) {
                 b = row[static_cast<size_t>(x) * 3u + 0u];
@@ -647,10 +655,10 @@ void Win::d3d_upload_surface_tex(DDrawSurface& s) {
             } else {
                 uint32_t px = 0;
                 memcpy(&px, row + static_cast<size_t>(x) * 4u, 4u);
-                r = extract_mask_channel(px, rm);
-                g = extract_mask_channel(px, gm);
-                b = extract_mask_channel(px, bm);
-                a = has_alpha ? extract_mask_channel(px, am) : 255u;
+                r = cr.extract(px);
+                g = cg.extract(px);
+                b = cb.extract(px);
+                a = has_alpha ? ca.extract(px) : 255u;
                 if (has_ck && px == ck) a = 0u;
             }
             out[x * 4u + 0u] = r;
@@ -662,7 +670,7 @@ void Win::d3d_upload_surface_tex(DDrawSurface& s) {
 
     glBindTexture(GL_TEXTURE_2D, s.gl_tex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(s.width), static_cast<GLsizei>(s.height),
-                 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+                 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba_data);
     s.gl_tex_dirty = false;
 }
 
@@ -927,16 +935,22 @@ uint32_t Win::legacy_material(Machine&, abi::x86::VmRegs& r) {
 uint32_t Win::legacy_set_material(Machine&, abi::x86::VmRegs& r) {
     auto* o = get_handle(com_object_handle(arg(r, 0)), HandleKind::kD3DLegacy);
     const uint32_t src = arg(r, 1);
-    if (!o || !src || !gptr(src, 80) || rd32(src) != 80) return kD3dErrInvalid;
-    memmove(gptr(o->aux2, 80), gptr(src, 80), 80);
+    if (!o || o->aux1 < 80u || !o->aux2 || !src) return kD3dErrInvalid;
+    uint8_t* dstp = gptr(o->aux2, 80);
+    const uint8_t* srcp = gptr(src, 80);
+    if (!dstp || !srcp || rd32(src) != 80) return kD3dErrInvalid;
+    memmove(dstp, srcp, 80);
     return 0;
 }
 
 uint32_t Win::legacy_get_material(Machine&, abi::x86::VmRegs& r) {
     auto* o = get_handle(com_object_handle(arg(r, 0)), HandleKind::kD3DLegacy);
     const uint32_t dst = arg(r, 1);
-    if (!o || !dst || !gptr(dst, 80) || rd32(dst) != 80) return kD3dErrInvalid;
-    memmove(gptr(dst, 80), gptr(o->aux2, 80), 80);
+    if (!o || o->aux1 < 80u || !o->aux2 || !dst) return kD3dErrInvalid;
+    uint8_t* dstp = gptr(dst, 80);
+    const uint8_t* srcp = gptr(o->aux2, 80);
+    if (!dstp || !srcp || rd32(dst) != 80) return kD3dErrInvalid;
+    memmove(dstp, srcp, 80);
     return 0;
 }
 
@@ -1018,6 +1032,10 @@ uint32_t Win::d3d_dev_set_rt(Machine&, abi::x86::VmRegs& regs) {
         _d3d->vp_x = 0u; _d3d->vp_y = 0u;
         _d3d->vp_w = rto->dds->width;
         _d3d->vp_h = rto->dds->height;
+        if (!_gl_active && rto->dds->width && rto->dds->height) {
+            const uint64_t npix = static_cast<uint64_t>(rto->dds->width) * rto->dds->height;
+            if (npix <= 4096ull * 4096ull) _d3d->depth.assign(static_cast<size_t>(npix), 1.0f);
+        }
     }
     return kD3dOk;
 }
@@ -1349,6 +1367,7 @@ uint32_t Win::d3d_dev_set_texture(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::set_texture(uint32_t stage, uint32_t th) {
+    if (!_d3d || stage >= 8u) return kD3dErrInvalid;
     _d3d->tex_handle[stage] = th;
     if (_gl_active && stage == 0u) {
         if (th) {
@@ -1785,7 +1804,9 @@ uint32_t Win::d3d_dev_draw_indexed_prim_strided(Machine& m, abi::x86::VmRegs& re
     const uint32_t iva    = arg(regs, 5);
     const uint32_t icount = arg(regs, 6);
     if (!sva || !vcount || !iva || !icount || !gptr(sva, 32u)) return kD3dOk;
-    const uint8_t* ip = gptr(iva, icount * 2u);
+    const uint64_t ibytes = static_cast<uint64_t>(icount) * 2ull;
+    if (ibytes > _arena_size) return kD3dErrInvalid;
+    const uint8_t* ip = gptr(iva, static_cast<uint32_t>(ibytes));
     if (!ip) return kD3dErrInvalid;
     const uint32_t pos_va = rd32(sva + 0u), pos_st = rd32(sva + 4u);
     if (!pos_va || !pos_st) return kD3dOk;
@@ -1831,8 +1852,11 @@ uint32_t Win::d3d_dev_draw_prim_vb(Machine&, abi::x86::VmRegs& regs) {
     HandleObj* vo = vb_com ? get_handle(com_object_handle(vb_com), HandleKind::kD3DVertexBuf7) : nullptr;
     if (!vo || !vo->aux2 || !count) return kD3dErrInvalid;
     const uint32_t stride = fvf_vertex_stride(vo->aux1);
-    if (!stride || start + count > vo->temp_bmp) return kD3dErrInvalid;
-    const uint8_t* vp = gptr(vo->aux2 + start * stride, count * stride);
+    const uint64_t end_v = static_cast<uint64_t>(start) + count;
+    const uint64_t voff = static_cast<uint64_t>(start) * stride;
+    const uint64_t vbytes = static_cast<uint64_t>(count) * stride;
+    if (!stride || end_v > vo->temp_bmp || voff > 0xFFFFFFFFull || vo->aux2 > 0xFFFFFFFFull - voff || vbytes > _arena_size) return kD3dErrInvalid;
+    const uint8_t* vp = gptr(static_cast<uint32_t>(vo->aux2 + voff), static_cast<uint32_t>(vbytes));
     if (!vp) return kD3dErrInvalid;
     emit_d3d_vertices(*this, *_d3d, _gl_width, _gl_height, pt, vo->aux1, vp, stride, count, nullptr, 0u);
     return kD3dOk;
@@ -1849,9 +1873,13 @@ uint32_t Win::d3d_dev_draw_indexed_prim_vb(Machine&, abi::x86::VmRegs& regs) {
     HandleObj* vo = vb_com ? get_handle(com_object_handle(vb_com), HandleKind::kD3DVertexBuf7) : nullptr;
     if (!vo || !vo->aux2 || !vcount || !iva || !icount) return kD3dErrInvalid;
     const uint32_t stride = fvf_vertex_stride(vo->aux1);
-    if (!stride || start + vcount > vo->temp_bmp) return kD3dErrInvalid;
-    const uint8_t* vp = gptr(vo->aux2 + start * stride, vcount * stride);
-    const uint8_t* ip = gptr(iva, icount * 2u);
+    const uint64_t end_v = static_cast<uint64_t>(start) + vcount;
+    const uint64_t voff = static_cast<uint64_t>(start) * stride;
+    const uint64_t vbytes = static_cast<uint64_t>(vcount) * stride;
+    const uint64_t ibytes = static_cast<uint64_t>(icount) * 2ull;
+    if (!stride || end_v > vo->temp_bmp || voff > 0xFFFFFFFFull || vo->aux2 > 0xFFFFFFFFull - voff || vbytes > _arena_size || ibytes > _arena_size) return kD3dErrInvalid;
+    const uint8_t* vp = gptr(static_cast<uint32_t>(vo->aux2 + voff), static_cast<uint32_t>(vbytes));
+    const uint8_t* ip = gptr(iva, static_cast<uint32_t>(ibytes));
     if (!vp || !ip) return kD3dErrInvalid;
     emit_d3d_vertices(*this, *_d3d, _gl_width, _gl_height, pt, vo->aux1, vp, stride, vcount,
                       reinterpret_cast<const uint16_t*>(ip), icount);
@@ -1931,11 +1959,16 @@ uint32_t Win::d3d_vb_process_vertices(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t s_st = fvf_vertex_stride(src->aux1);
     const uint32_t d_st = fvf_vertex_stride(dst->aux1);
     if (!s_st || !d_st) return kD3dErrInvalid;
-    if (src_idx + count > src->temp_bmp || dst_idx + count > dst->temp_bmp) return kD3dErrInvalid;
+    if (static_cast<uint64_t>(src_idx) + count > src->temp_bmp || static_cast<uint64_t>(dst_idx) + count > dst->temp_bmp) return kD3dErrInvalid;
     if (src->aux1 == dst->aux1) {
-        const uint8_t* sp = gptr(src->aux2 + src_idx * s_st, count * s_st);
-        uint8_t* dp = gptr(dst->aux2 + dst_idx * d_st, count * d_st);
-        if (sp && dp) memcpy(dp, sp, count * s_st);
+        const uint64_t soff = static_cast<uint64_t>(src_idx) * s_st;
+        const uint64_t doff = static_cast<uint64_t>(dst_idx) * d_st;
+        const uint64_t bytes = static_cast<uint64_t>(count) * s_st;
+        if (soff > 0xFFFFFFFFull || doff > 0xFFFFFFFFull || src->aux2 > 0xFFFFFFFFull - soff || dst->aux2 > 0xFFFFFFFFull - doff || bytes > _arena_size)
+            return kD3dErrInvalid;
+        const uint8_t* sp = gptr(static_cast<uint32_t>(src->aux2 + soff), static_cast<uint32_t>(bytes));
+        uint8_t* dp = gptr(static_cast<uint32_t>(dst->aux2 + doff), static_cast<uint32_t>(bytes));
+        if (sp && dp) memmove(dp, sp, static_cast<size_t>(bytes));
     }
     return kD3dOk;
 }
@@ -2176,14 +2209,35 @@ void Win::legacy_triangle(uint32_t a, uint32_t b, uint32_t c) {
     }
     const auto& rs = _d3d->rs;
     const float inv = 1.0f / area;
-    for (int y = top; y <= bottom; ++y) {
+    const float dw1_dx = (r.y - p.y) * inv, dw1_dy = -(r.x - p.x) * inv;
+    const float dw2_dx = -(q.y - p.y) * inv, dw2_dy = (q.x - p.x) * inv;
+    const uint32_t t_rsh = tex && tex->r_mask ? static_cast<uint32_t>(__builtin_ctz(tex->r_mask)) : 0u;
+    const uint32_t t_gsh = tex && tex->g_mask ? static_cast<uint32_t>(__builtin_ctz(tex->g_mask)) : 0u;
+    const uint32_t t_bsh = tex && tex->b_mask ? static_cast<uint32_t>(__builtin_ctz(tex->b_mask)) : 0u;
+    const uint32_t t_ash = tex && tex->a_mask ? static_cast<uint32_t>(__builtin_ctz(tex->a_mask)) : 0u;
+    const uint32_t t_rmax = tex && tex->r_mask ? (tex->r_mask >> t_rsh) : 0u;
+    const uint32_t t_gmax = tex && tex->g_mask ? (tex->g_mask >> t_gsh) : 0u;
+    const uint32_t t_bmax = tex && tex->b_mask ? (tex->b_mask >> t_bsh) : 0u;
+    const uint32_t t_amax = tex && tex->a_mask ? (tex->a_mask >> t_ash) : 0u;
+    auto fast_ch = [](uint32_t px, uint32_t mask, uint32_t sh, uint32_t maxv) -> unsigned {
+        if (!mask) return 255u;
+        const uint32_t v = (px & mask) >> sh;
+        if (maxv == 255u) return v;
+        if (maxv == 31u) return (v << 3) | (v >> 2);
+        if (maxv == 63u) return (v << 2) | (v >> 4);
+        if (maxv == 15u) return (v << 4) | v;
+        if (maxv == 1u) return v ? 255u : 0u;
+        return (v * 255u + (maxv >> 1)) / maxv;
+    };
+    const float x0_off = static_cast<float>(left) - p.x;
+    float w1_row = x0_off * dw1_dx + (static_cast<float>(top) - p.y) * dw1_dy;
+    float w2_row = x0_off * dw2_dx + (static_cast<float>(top) - p.y) * dw2_dy;
+    for (int y = top; y <= bottom; ++y, w1_row += dw1_dy, w2_row += dw2_dy) {
         auto* row = reinterpret_cast<uint16_t*>(pixels + static_cast<size_t>(y) * dst.pitch);
-        for (int x = left; x <= right; ++x) {
-            const float dx = x - p.x, dy = y - p.y;
-            const float w1 = (dx*(r.y-p.y) - dy*(r.x-p.x))*inv;
-            const float w2 = (dy*(q.x-p.x) - dx*(q.y-p.y))*inv;
-            const float w0 = 1 - w1 - w2;
-            if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+        float w1 = w1_row, w2 = w2_row;
+        for (int x = left; x <= right; ++x, w1 += dw1_dx, w2 += dw2_dx) {
+            const float w0 = 1.0f - w1 - w2;
+            if (w0 < 0.0f || w1 < 0.0f || w2 < 0.0f) continue;
             const float z = p.z*w0 + q.z*w1 + r.z*w2;
             float& depth = _d3d->depth[static_cast<size_t>(y) * dst.width + static_cast<size_t>(x)];
             if (rs[kRsZEnable] && rs[kRsZFunc] != 8 && !(z <= depth)) continue;
@@ -2210,10 +2264,10 @@ void Win::legacy_triangle(uint32_t a, uint32_t b, uint32_t c) {
                 uint32_t sample = 0;
                 memcpy(&sample, image + static_cast<size_t>(ty) * tex->pitch + static_cast<size_t>(tx) * bytes, bytes);
                 if (rs[kRsColorKeyEnable] && tex->has_src_ckey && sample == tex->color_key_src) continue;
-                red = red * extract_mask_channel(sample, tex->r_mask) / 255;
-                green = green * extract_mask_channel(sample, tex->g_mask) / 255;
-                blue = blue * extract_mask_channel(sample, tex->b_mask) / 255;
-                if (tex->a_mask) alpha = alpha * extract_mask_channel(sample, tex->a_mask) / 255;
+                red = red * fast_ch(sample, tex->r_mask, t_rsh, t_rmax) / 255u;
+                green = green * fast_ch(sample, tex->g_mask, t_gsh, t_gmax) / 255u;
+                blue = blue * fast_ch(sample, tex->b_mask, t_bsh, t_bmax) / 255u;
+                if (tex->a_mask) alpha = alpha * fast_ch(sample, tex->a_mask, t_ash, t_amax) / 255u;
             }
             if (rs[kRsAlphaTestEnable] && alpha <= rs[kRsAlphaRef]) continue;
             if (rs[kRsZEnable] && rs[kRsZWriteEnable]) depth = z;

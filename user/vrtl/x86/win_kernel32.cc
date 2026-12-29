@@ -1000,6 +1000,21 @@ uint32_t Win::k32_qpf(Machine&, abi::x86::VmRegs& regs) {
     return 1u;
 }
 
+void Win::sleep_pumped(uint32_t ms) {
+    if (ms == 0u) return;
+    const uint64_t end_us = qpc_now() + static_cast<uint64_t>(ms) * 1000ull;
+    for (;;) {
+        const uint64_t now_us = qpc_now();
+        if (now_us >= end_us || _quit_posted) break;
+        const uint64_t rem_ms = (end_us - now_us + 999ull) / 1000ull;
+        const int slice = static_cast<int>(rem_ms > 25ull ? 25ull : rem_ms);
+        poll(nullptr, 0, slice);
+        pump_window_events();
+        mix_dsound_audio();
+        if (_dd_present_dirty) present_ddraw_primary();
+    }
+}
+
 uint32_t Win::k32_sleep(Machine& machine, abi::x86::VmRegs& regs) {
     const uint32_t ms = arg(regs, 0);
     pump_window_events();
@@ -1011,7 +1026,7 @@ uint32_t Win::k32_sleep(Machine& machine, abi::x86::VmRegs& regs) {
         (void)yield_thread(machine, regs, ms > 0);
         return 0;
     }
-    if (ms > 0) poll(nullptr, 0, static_cast<int>(ms > 50u ? 50u : ms));
+    if (ms > 0) sleep_pumped(ms);
     return 0;
 }
 
@@ -1226,9 +1241,7 @@ uint32_t Win::k32_wait_single(Machine& machine, abi::x86::VmRegs& regs) {
             return static_cast<uint32_t>(regs.rax);
         }
         if (ms != 0xFFFFFFFFu) {
-            pump_window_events();
-            mix_dsound_audio();
-            poll(nullptr, 0, static_cast<int>(ms > 50u ? 50u : ms));
+            sleep_pumped(ms);
             return 0x00000102u;
         }
         return 0u;
@@ -1247,9 +1260,7 @@ uint32_t Win::k32_wait_single(Machine& machine, abi::x86::VmRegs& regs) {
             return static_cast<uint32_t>(regs.rax);
         }
         if (ms != 0xFFFFFFFFu) {
-            pump_window_events();
-            mix_dsound_audio();
-            poll(nullptr, 0, static_cast<int>(ms > 50u ? 50u : ms));
+            sleep_pumped(ms);
             return 0x00000102u; // WAIT_TIMEOUT
         }
     }

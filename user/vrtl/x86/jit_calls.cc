@@ -225,8 +225,9 @@ uintptr_t JitCalls::invlpg(JitState* s, uintptr_t seg, uintptr_t off) {
     i._ok = true, i._fault = prev_fault;
     if (!valid) return 1; // non-canonical / out-of-limit INVLPG is architecturally a NOP
     const uint64_t inv = i._jit.counts().invalidations;
+    const uint64_t vgen = i._jit.verified_gen();
     i.invlpg(va);
-    return i._jit.counts().invalidations == inv ? 1u : 0u;
+    return (i._jit.counts().invalidations == inv && i._jit.verified_gen() == vgen) ? 1u : 0u;
 }
 
 uintptr_t JitCalls::rdtsc(JitState*) { return static_cast<uintptr_t>(vrtl::rdtsc()); }

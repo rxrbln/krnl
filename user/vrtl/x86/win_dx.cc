@@ -318,19 +318,37 @@ void Win::present_ddraw_primary() {
             }
         });
     } else if (s.bpp == 16u) {
-        if (_dd_lut565.empty()) {
-            _dd_lut565.resize(65536u);
-            for (uint32_t p = 0; p < 65536u; ++p) {
-                const uint32_t r5 = (p >> 11) & 0x1Fu;
-                const uint32_t g6 = (p >> 5) & 0x3Fu;
-                const uint32_t b5 = p & 0x1Fu;
-                const uint32_t r = (r5 << 3) | (r5 >> 2);
-                const uint32_t g = (g6 << 2) | (g6 >> 4);
-                const uint32_t b = (b5 << 3) | (b5 >> 2);
-                _dd_lut565[p] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        const bool is_555 = (s.r_mask == 0x7C00u);
+        const uint32_t* lut = nullptr;
+        if (is_555) {
+            if (_dd_lut555.empty()) {
+                _dd_lut555.resize(65536u);
+                for (uint32_t p = 0; p < 65536u; ++p) {
+                    const uint32_t r5 = (p >> 10) & 0x1Fu;
+                    const uint32_t g5 = (p >> 5) & 0x1Fu;
+                    const uint32_t b5 = p & 0x1Fu;
+                    const uint32_t r = (r5 << 3) | (r5 >> 2);
+                    const uint32_t g = (g5 << 3) | (g5 >> 2);
+                    const uint32_t b = (b5 << 3) | (b5 >> 2);
+                    _dd_lut555[p] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                }
             }
+            lut = _dd_lut555.data();
+        } else {
+            if (_dd_lut565.empty()) {
+                _dd_lut565.resize(65536u);
+                for (uint32_t p = 0; p < 65536u; ++p) {
+                    const uint32_t r5 = (p >> 11) & 0x1Fu;
+                    const uint32_t g6 = (p >> 5) & 0x3Fu;
+                    const uint32_t b5 = p & 0x1Fu;
+                    const uint32_t r = (r5 << 3) | (r5 >> 2);
+                    const uint32_t g = (g6 << 2) | (g6 >> 4);
+                    const uint32_t b = (b5 << 3) | (b5 >> 2);
+                    _dd_lut565[p] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                }
+            }
+            lut = _dd_lut565.data();
         }
-        const uint32_t* lut = _dd_lut565.data();
         for_dirty_ranges([&](uint32_t y0, uint32_t y1) {
             for (uint32_t y = y0; y < y1; ++y) {
                 const uint8_t* row = src + static_cast<size_t>(y) * s.pitch;
@@ -489,6 +507,7 @@ uint32_t Win::mm_wave_write(Machine&, abi::x86::VmRegs& r) {
         const uint32_t flags = rd32(h + 16);
         if (!(flags & 2)) return 34;
         if (flags & 16) return 33;
+        if (_wave_queue.size() >= 256u) return 7; // MMSYSERR_NOMEM
         const uint32_t addr = rd32(h), len = rd32(h + 4);
         if (!gptr(addr, len) || len < _wave_bytes * _wave_channels) return 11;
         _wave_queue.push_back({h, addr, len / (_wave_bytes * _wave_channels)});
@@ -1664,12 +1683,17 @@ uint32_t Win::dx_dds_release(Machine&, abi::x86::VmRegs& regs) {
             if (bo->dds->ref_count > 1u) {
                 --bo->dds->ref_count;
             } else {
+                if (bo->legacy_com) (void)heap_free(bo->legacy_com);
+                d3d_on_surface_release(*bo->dds);
                 if (bo->dds->pixel_va) (void)vm_free(bo->dds->pixel_va);
                 if (bo->dds->com_va) (void)heap_free(bo->dds->com_va);
+                if (bo->aux2) (void)heap_free(bo->aux2);
+                if (_d3d_rt_handle == bh) _d3d_rt_handle = 0;
                 close_handle(bh);
             }
         }
     }
+    if (_d3d_rt_handle == h) _d3d_rt_handle = 0;
     if (_dd_primary == h) _dd_primary = 0;
     close_handle(h);
     return 0u;

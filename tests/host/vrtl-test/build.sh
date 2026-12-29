@@ -20,7 +20,7 @@ else
 fi
 # The C library's headers are the host's here.
 INC=objs/host/vrtl-include
-mkdir -p $INC/libc/sys
+mkdir -p $INC/libc/sys $INC/libc/arpa $INC/libc/netinet
 for h in $(sed -n 's,^#include "libc/\(.*\)"$,\1,p' user/vrtl/*.cc user/vrtl/*.h user/vrtl/x86/*.cc user/vrtl/x86/*.h | sort -u); do echo "#include <$h>" > $INC/libc/$h; done
 for f in sync clock console pci uart sound_out sound_in image linux_abi; do
     SRC="$SRC user/vrtl/$f.cc"

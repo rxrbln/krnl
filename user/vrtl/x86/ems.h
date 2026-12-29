@@ -25,6 +25,12 @@ public:
     void install(uint32_t mib); // 0: none
     bool installed() const { return _total != 0; }
     void call(abi::x86::VmRegs& regs);
+    bool take_dirty(uint64_t& gpa, uint64_t& bytes) {
+        if (!_dirty_bytes) return false;
+        gpa = _dirty_gpa, bytes = _dirty_bytes;
+        _dirty_gpa = 0, _dirty_bytes = 0;
+        return true;
+    }
 
 private:
     static constexpr uint32_t kPage = 16384, kVcpiPage = 4096, kWindows = 4, kNameBytes = 8;
@@ -82,6 +88,18 @@ private:
     std::vector<uint8_t> _page_owned;
     std::vector<Handle> _handles; // the first one belongs to the system
     Map _map{};
+    uint64_t _dirty_gpa = 0, _dirty_bytes = 0;
+    void note_dirty(uint64_t gpa, uint64_t bytes) {
+        if (!bytes) return;
+        if (!_dirty_bytes) {
+            _dirty_gpa = gpa, _dirty_bytes = bytes;
+            return;
+        }
+        const uint64_t lo = gpa < _dirty_gpa ? gpa : _dirty_gpa;
+        const uint64_t hi1 = _dirty_gpa + _dirty_bytes, hi2 = gpa + bytes;
+        _dirty_gpa = lo;
+        _dirty_bytes = (hi1 > hi2 ? hi1 : hi2) - lo;
+    }
 
     // VCPI 1.0 state
     std::vector<uint32_t> _vcpi_pages;      // 4K pages allocated via DE04h

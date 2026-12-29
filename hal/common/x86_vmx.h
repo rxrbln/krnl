@@ -643,11 +643,12 @@ struct IntelVmx : Vmcs {
             vcpu.cr0_shadow = cr0;
         }
         vmwrite(kVmcsGuestCr0, ((cr0 & ~(kCr0Cd | kCr0Nw)) | force1) & cr0_fixed1);
-        // Intercept CR4.OSXSAVE 0->1 transitions when XSAVE is supported so run_current()
-        // switches hardware XCR0 to guest_xcr0 before guest XGETBV/XSETBV/AVX executes.
-        const uint64_t osxsave_mask = (!host_xsave_mask || (cr4 & hw::kCr4Osxsave) == 0ULL) ? hw::kCr4Osxsave : 0ULL;
-        const uint64_t c4_mask = vcpu.unpaged ? ~0ULL : shadowed ? f4 | kPagingCr4 | osxsave_mask : f4 | osxsave_mask;
-        const uint64_t c4_shadow = cr4 & ~osxsave_mask;
+        // Always intercept CR4.OSXSAVE transitions (both 0->1 and 1->0) so guest cannot
+        // toggle OSXSAVE behind our back to leak host XCR0 or corrupt AVX/AVX-512 state,
+        // and so run_current() can read (vcpu.cr4_shadow & kCr4Osxsave) without vmread.
+        const uint64_t c4_mask = vcpu.unpaged ? ~0ULL : shadowed ? (f4 | kPagingCr4 | hw::kCr4Osxsave) : (f4 | hw::kCr4Osxsave);
+        if (!host_xsave_mask) cr4 &= ~hw::kCr4Osxsave;
+        const uint64_t c4_shadow = cr4;
         if (c4_mask != vcpu.cr4_mask) {
             vmwrite(kVmcsCr4Mask, c4_mask);
             vcpu.cr4_mask = c4_mask;
@@ -656,7 +657,6 @@ struct IntelVmx : Vmcs {
             vmwrite(kVmcsCr4Shadow, c4_shadow);
             vcpu.cr4_shadow = c4_shadow;
         }
-        cr4 &= ~osxsave_mask;
         if (shadowed) {
             cr4 &= ~(kPagingCr4 | hw::kCr4Pcide);
         } else if (vcpu.unpaged) {
@@ -1361,7 +1361,7 @@ private:
     enum class SplitNx : uint8_t { kDone, kNotPresent, kNoMem };
 
     // Split a 2 MiB NX huge page into 512 executable 4 KiB pages on an EPT instruction-fetch violation (CVE-2018-12207).
-    SplitNx split_ept_nx(Vm& vm, uint64_t gpa) {
+    SplitNx split_ept_nx(Vm& vm, uint64_t gpa, int32_t cpu) {
         if ((gpa >> 48) != 0) return SplitNx::kNotPresent;
         bool split_pde = false;
         SplitNx rc = SplitNx::kNotPresent;
@@ -1396,9 +1396,16 @@ private:
             tbl = entry & kEptAddrMask;
         }
         unlock_ept(vm);
+        constexpr uint32_t kEptGenCap = sizeof(vm.ept_gen) / sizeof(vm.ept_gen[0]);
         if (split_pde) {
-            __atomic_fetch_add(&vm.map_changes, 1u, __ATOMIC_SEQ_CST);
+            const uint32_t gen = __atomic_add_fetch(&vm.map_changes, 1u, __ATOMIC_SEQ_CST);
             invept_vm(vm);
+            if (cpu >= 0 && static_cast<uint32_t>(cpu) < kEptGenCap) vm.ept_gen[cpu] = gen;
+        } else if (rc == SplitNx::kDone) {
+            // Remote vCPU split the page earlier: flush this CPU's stale 2 MiB NX EPT TLB immediately.
+            const uint32_t gen = __atomic_load_n(&vm.map_changes, __ATOMIC_SEQ_CST);
+            invept_vm(vm);
+            if (cpu >= 0 && static_cast<uint32_t>(cpu) < kEptGenCap) vm.ept_gen[cpu] = gen;
         }
         return rc;
     }
@@ -1634,7 +1641,7 @@ private:
                 load_dr(vcpu.dr, vcpu.dr6);
                 dr_loaded = true;
             }
-            if (host_xsave_mask != 0ULL && hw_xcr0 && *hw_xcr0 != vcpu.guest_xcr0 && (guest_cr4(vcpu) & hw::kCr4Osxsave) != 0ULL) {
+            if (host_xsave_mask != 0ULL && hw_xcr0 && *hw_xcr0 != vcpu.guest_xcr0 && (vcpu.cr4_shadow & hw::kCr4Osxsave) != 0ULL) {
                 write_xcr0(vcpu.guest_xcr0);
                 *hw_xcr0 = vcpu.guest_xcr0;
             }
@@ -1674,6 +1681,11 @@ private:
             bool buffered_out = false;
             if (!resume_after(vcpu, raw_reason, io, &io->exit, syscall_msrs_loaded, dr_loaded, host_vec, ec, vpids, caller_window, hw_xcr0, host_tsc_aux, buffered_out)) break;
             if (host_vec != 0) break;
+            if (irqchip && __atomic_load_n(&vcpu.vm->irqchip.wakes, __ATOMIC_ACQUIRE) != 0u) {
+                io->exit = abi::VmExit{};
+                io->exit.reason = abi::kVmExitNone;
+                break;
+            }
             if (!buffered_out && ++internal_exits >= kMaxInternalExits) {
                 io->exit = abi::VmExit{};
                 io->exit.reason = abi::kVmExitIntr;
@@ -1704,7 +1716,7 @@ private:
         const uint64_t raw_rflags = ec.have_rflags ? ec.rflags : vmread(kVmcsGuestRflags);
         io->rflags = vcpu.vm86_emul ? (raw_rflags & ~(hw::kEflagsIf | hw::kEflagsVm)) | (vcpu.vif ? hw::kEflagsIf : 0u) | vcpu.kept : raw_rflags;
         io->cr8 = static_cast<uint8_t>(irqchip ? ((vcpu.lapic.tpr >> 4) & 0xFu) : (vcpu.cr8 & 0xFu));
-        if ((guest_cr4(vcpu) & hw::kCr4Osxsave) != 0ULL) io->exit_flags |= abi::x86::kVmExitFlagOsxsave;
+        if ((vcpu.cr4_shadow & hw::kCr4Osxsave) != 0ULL) io->exit_flags |= abi::x86::kVmExitFlagOsxsave;
         io->xcr0 = static_cast<uint8_t>(vcpu.guest_xcr0);
         const bool irq_en = vcpu.vm86_emul ? (vcpu.vif && !vcpu.sti_shadow) : (raw_rflags & hw::kEflagsIf) != 0;
         io->exit.irq_ready = (irq_en && vcpu.pending == 0 && ((ec.have_int_state ? ec.int_state : vmread(kVmcsGuestIntState)) & kShadow) == 0) ? 1u : 0u;
@@ -2114,7 +2126,7 @@ private:
                 }
             }
             if (nx_huge_pages && (qual & (2u | 4u | 8u | 32u)) == (4u | 8u)) {
-                const SplitNx rc = split_ept_nx(*vcpu.vm, gpa);
+                const SplitNx rc = split_ept_nx(*vcpu.vm, gpa, vcpu.loaded_cpu);
                 if (rc == SplitNx::kDone) return true;
                 if (rc == SplitNx::kNoMem) {
                     out->reason = abi::kVmExitVendor;

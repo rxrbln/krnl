@@ -131,7 +131,11 @@ void Dpmi::default_handler(abi::x86::VmRegs& g, uint32_t vector) {
     const uint32_t ax = g.rax & 0xFFFFu;
     if (vector == 0x31) return int31(g);
     if (vector == 0x21 && ax >> 8 == 0x4C) return end(g, static_cast<uint8_t>(ax));
-    if (vector == 0x2F && ax == 0x1680) return void(g.rax &= ~0xFFull); // yield
+    if (vector == 0x2F && ax == 0x1680) {
+        g.rax &= ~0xFFull;
+        if (_machine && !_machine->pic_pending()) _machine->wait();
+        return;
+    }
     if (vector == 0x2F && ax == 0x1686) return low(g.rax, 0);          // in protected mode
     if (vector == Mouse::kVector) {
         if (ax == 0x0000 || ax == 0x0021) {

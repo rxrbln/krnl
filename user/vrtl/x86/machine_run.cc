@@ -200,7 +200,7 @@ void Machine::run_alone() {
         }
         r.flags = 0;
         r.event = 0;
-        now = now_ns();
+        now = 0;
         if (!cpu.handle(r, until, now)) {
             cpu.report(r);
             cpu.flush_regs();

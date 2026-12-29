@@ -1271,6 +1271,7 @@ private:
     std::vector<VmBlock> _vm_blocks;
     std::vector<HeapBlock> _heap_blocks;
     size_t _heap_cursor = 0;
+    size_t _heap_free_count = 0;
     std::vector<MappedView> _mapped_views;
 
     // Modules, TLS, handles, registry
@@ -1348,6 +1349,8 @@ private:
     uint8_t _dik_state[256]{};
     bool _quit_posted = false;
     uint32_t _quit_code = 0;
+    uint32_t _empty_peeks = 0;
+    void sleep_pumped(uint32_t ms);
 
     // DirectDraw, DirectSound & DirectInput COM vtable VAs
     uint32_t _vt_ddraw = 0, _vt_ddraw2 = 0, _vt_ddraw7 = 0, _vt_ddsurface = 0, _vt_ddpalette = 0, _vt_ddclipper = 0;
@@ -1399,6 +1402,12 @@ private:
     uint32_t _gl_current_hglrc = 0, _gl_current_hdc = 0;
     uint32_t _gl_2d_tex = 0, _gl_2d_tex_w = 0, _gl_2d_tex_h = 0;
     uint32_t _gl_bound_vbo = 0, _gl_bound_ibo = 0;
+    uint32_t _gl_pack_align = 4, _gl_pack_row_len = 0;
+    uint32_t _gl_unpack_align = 4, _gl_unpack_row_len = 0;
+    uint32_t _gl_array_enabled = 0;
+    struct GlArrayState { uint32_t va = 0, size = 0, type = 0, stride = 0; bool vbo = false; };
+    GlArrayState _gl_arrays[4]{};
+    std::vector<uint8_t> _d3d_tex_scratch;
     std::string _gl_title = "vrtl Win32";
     std::unordered_map<uint32_t, uint32_t> _gl_string_cache;
     uint32_t _wgl_ext_va = 0;
@@ -1423,6 +1432,7 @@ private:
     uint64_t _last_present_ns = 0;
     bool _dd_present_dirty = false;
     std::vector<uint32_t> _dd_lut565;
+    std::vector<uint32_t> _dd_lut555;
     std::vector<uint32_t> _dsb_handles;
     std::vector<DSoundBuffer*> _dsb_list;
     uint32_t _dsb_playing_count = 0;

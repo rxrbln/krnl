@@ -298,6 +298,7 @@ private:
     uint16_t _psp = 0, _dta[2] = {}, _last_error = 0, _child_code = 0, _strategy = 0;
     int _exit_code = -1;
     // CD-DA Redbook audio playback state (44.1 kHz stereo 16-bit PCM)
+    Mutex _cdda_mutex;
     uint8_t _cdda_drive = 0;
     bool _cdda_playing = false, _cdda_paused = false;
     uint32_t _cdda_start_lba = 0, _cdda_end_lba = 0, _cdda_cur_lba = 0;

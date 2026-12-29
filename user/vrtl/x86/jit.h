@@ -100,6 +100,7 @@ struct CodeArena {
     std::vector<Chunk> chunks{};
     size_t total_bytes = 0;
     bool unavailable = false;
+    bool exhausted = false;
     bool seal_once = false; // never unseal already-RX pages (required for concurrent execution during async re-JIT)
 
     ~CodeArena();
@@ -110,7 +111,7 @@ struct CodeArena {
     }
     uint8_t* alloc(size_t bytes, size_t align, Chunk*& out_chunk, uint8_t*& out_rx);
     bool seal(Chunk& chunk);
-    bool full() const { return total_bytes >= kMaxBytes; }
+    bool full() const { return exhausted || total_bytes >= kMaxBytes; }
     void reset();
 };
 
@@ -123,6 +124,7 @@ struct PatchLink {
     uint64_t base = 0;
     JitShape shape{};
     bool patched = false;
+    bool in_patched_links = false;
     void (*owner_code)(JitState*) = nullptr;
     bool retired = false;
 };
@@ -236,9 +238,13 @@ public:
         if (__builtin_expect(__atomic_load_n(&_rejit_ready, __ATOMIC_ACQUIRE) != 0, 0)) install_completed();
         auto credit = [&](Region& r, uint32_t add) {
             r.executed += add;
-            if (r.executed < r.rejit_retry_at) return;
-            if (r.tier == 1 && !r.rejit_pending && r.executed >= tier2_threshold(r)) evict_dispatch(r);
-            else if (r.tier == 2 && !r.rejit_pending && r.executed >= tier3_threshold(r)) evict_dispatch(r);
+            if (r.executed < r.rejit_retry_at || r.rejit_pending) return;
+            uint8_t want = 0;
+            if (r.tier == 1 && r.executed >= tier2_threshold(r)) want = 2;
+            else if (r.tier == 2 && r.executed >= tier3_threshold(r)) want = 3;
+            if (!want) return;
+            if (r.verified_gen == _verified_gen && enqueue_rejit(r, false, want)) return;
+            evict_dispatch(r);
         };
         if (last && last != &entry) {
             credit(*const_cast<Region*>(last), insns);
@@ -303,6 +309,7 @@ public:
     }
     void switch_cr3();
     uint32_t translate_gen() const { return _translate_gen; }
+    uint64_t verified_gen() const { return _verified_gen; }
     bool refresh_fields(uint64_t gpa, uint32_t bytes, const uint8_t* page);
     void invalidate_page(uint64_t gpa);
     void invalidate_page_range(uint64_t gpa, uint32_t bytes);
@@ -339,15 +346,15 @@ public:
         if (!((_code_va_bloom[(pg & 4095u) >> 6] >> (pg & 63u)) & 1u)) return false;
         return _code_vas.count(pg) != 0;
     }
-    bool code_va_gpa(uint64_t va, uint64_t& gpa_pg) const {
+    void invalidate_code_va(uint64_t va) {
         const uint64_t pg = va >> JitState::kPageShift;
-        if (!((_code_va_bloom[(pg & 4095u) >> 6] >> (pg & 63u)) & 1u)) return false;
+        if (!((_code_va_bloom[(pg & 4095u) >> 6] >> (pg & 63u)) & 1u)) return;
         const auto it = _code_vas.find(pg);
-        if (it == _code_vas.end()) return false;
-        gpa_pg = it->second;
-        return true;
+        if (it == _code_vas.end()) return;
+        const std::vector<uint64_t> gpas = it->second;
+        for (const uint64_t gpa_pg : gpas) invalidate_page(gpa_pg << JitState::kPageShift);
     }
-    const std::unordered_map<uint64_t, uint64_t>& code_vas() const { return _code_vas; }
+    const std::unordered_map<uint64_t, std::vector<uint64_t>>& code_vas() const { return _code_vas; }
     bool has_code_bytes(uint64_t gpa, uint32_t bytes) const;
     struct Counts {
         uint32_t translated = 0, failed = 0;
@@ -361,9 +368,9 @@ public:
     }
 
 private:
-    static constexpr uint32_t kPage = 1u << JitState::kPageShift, kTier1Insns = 48, kTier2MaxInsns = 256, kTier3MaxInsns = 512, kRegionInsns = kTier2MaxInsns, kCacheSize = 8192;
+    static constexpr uint32_t kPage = 1u << JitState::kPageShift, kTier1Insns = 64, kTier2MaxInsns = 256, kTier3MaxInsns = 512, kRegionInsns = kTier2MaxInsns, kCacheSize = 8192;
     static constexpr uint32_t kTier2InlineMax = 32, kTier3InlineMax = 64, kCloneLeafMax = 16, kMaxInlineDepth = 2;
-    static constexpr uint64_t kTier2LoopInsns = 65536, kTier2Insns = 262144, kTier3LoopInsns = 524288, kTier3Insns = 1572864;
+    static constexpr uint64_t kTier2LoopInsns = 65536, kTier2Insns = 131072, kTier3LoopInsns = 524288, kTier3Insns = 1572864;
     static constexpr size_t kMaxRegions = 16384, kMaxPatched = 2048, kMaxLiveRegions = 64;
     static constexpr uint32_t kMaxRejitWorkers = 4;
 
@@ -495,7 +502,7 @@ private:
     std::vector<std::unique_ptr<Region>> _regions{};
     std::vector<Region*> _region_ht{};
     std::unordered_set<uint64_t> _patched{};
-    std::unordered_map<uint64_t, uint64_t> _code_vas{}; // addresses of such instructions
+    std::unordered_map<uint64_t, std::vector<uint64_t>> _code_vas{}; // va_pg -> all active gpa_pg mappings across CR3s
     std::unordered_map<uint32_t, std::vector<uint64_t>> _gpa_vas{}; // reverse map for O(1) invalidate_page
     std::vector<uint8_t> _code_pages{};                 // by guest physical page
     std::unordered_set<uint64_t> _high_code_pages{};    // code pages above direct-RAM page_map cap

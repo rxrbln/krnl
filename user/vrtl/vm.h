@@ -62,9 +62,9 @@ public:
             uint8_t* hit = nullptr;
             bool straddle = false;
             for (uint32_t i = 0; i < count; ++i) {
-                const uint64_t sgpa = _shown[i].gpa;
-                const uint64_t sbytes = _shown[i].bytes;
-                uint8_t* const shost = _shown[i].host;
+                const uint64_t sgpa = __atomic_load_n(&_shown[i].gpa, __ATOMIC_RELAXED);
+                const uint64_t sbytes = __atomic_load_n(&_shown[i].bytes, __ATOMIC_RELAXED);
+                uint8_t* const shost = __atomic_load_n(&_shown[i].host, __ATOMIC_RELAXED);
                 if (gpa >= sgpa && gpa - sgpa < sbytes) {
                     if (bytes <= sbytes - (gpa - sgpa)) hit = shost + (gpa - sgpa);
                     else straddle = true;

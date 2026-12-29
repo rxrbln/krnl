@@ -111,9 +111,9 @@ void Vm::hide(uint64_t gpa, uint64_t bytes) {
                 removed = true;
             }
             for (uint32_t j = i + 1u; j < _shown_count; ++j) {
-                _shown[j - 1u].gpa = _shown[j].gpa;
-                _shown[j - 1u].bytes = _shown[j].bytes;
-                _shown[j - 1u].host = _shown[j].host;
+                __atomic_store_n(&_shown[j - 1u].gpa, _shown[j].gpa, __ATOMIC_RELAXED);
+                __atomic_store_n(&_shown[j - 1u].bytes, _shown[j].bytes, __ATOMIC_RELAXED);
+                __atomic_store_n(&_shown[j - 1u].host, _shown[j].host, __ATOMIC_RELAXED);
             }
             __atomic_store_n(&_shown_count, _shown_count - 1u, __ATOMIC_RELAXED);
             continue;
@@ -129,17 +129,22 @@ void Vm::hide(uint64_t gpa, uint64_t bytes) {
 bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset, bool writable) {
     if (!m.host || bytes == 0 || bytes > m.bytes || offset > m.bytes - bytes || gpa > ~uint64_t{0} - bytes) return false;
     Guard guard(_shown_mutex);
-    hide(gpa, bytes);
-    if (_shown_count >= kMaxShown) return false;
+    const uint64_t end = gpa + bytes;
+    uint32_t overlapping = 0;
+    for (uint32_t i = 0; i < _shown_count; ++i) {
+        if (gpa < _shown[i].gpa + _shown[i].bytes && _shown[i].gpa < end) ++overlapping;
+    }
+    if (_shown_count - overlapping >= kMaxShown) return false;
     if (!_software) {
         abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = m.shm, .flags = writable ? abi::kVmMapWritable : 0u, .offset = offset};
         if (call(thread_ring(), abi::kVmMapMem, &req, 0) != 0) return false;
     }
+    hide(gpa, bytes);
     __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    _shown[_shown_count].gpa = gpa;
-    _shown[_shown_count].bytes = bytes;
-    _shown[_shown_count].host = m.host + offset;
+    __atomic_store_n(&_shown[_shown_count].gpa, gpa, __ATOMIC_RELAXED);
+    __atomic_store_n(&_shown[_shown_count].bytes, bytes, __ATOMIC_RELAXED);
+    __atomic_store_n(&_shown[_shown_count].host, m.host + offset, __ATOMIC_RELAXED);
     __atomic_store_n(&_shown_count, _shown_count + 1u, __ATOMIC_RELAXED);
     __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&_map_gen, 1u, __ATOMIC_RELEASE);
@@ -149,25 +154,28 @@ bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset, bo
 bool Vm::unmap(uint64_t gpa, uint64_t bytes) {
     if (bytes == 0 || gpa > ~uint64_t{0} - bytes) return false;
     Guard guard(_shown_mutex);
-    hide(gpa, bytes);
     if (!_software) {
         abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = 0, .flags = abi::kVmMapNone, .offset = 0};
         if (call(thread_ring(), abi::kVmMapMem, &req, 0) != 0) return false;
     }
+    hide(gpa, bytes);
     __atomic_fetch_add(&_map_gen, 1u, __ATOMIC_RELEASE);
     return true;
 }
 
 bool Vm::map(uint64_t gpa, uint64_t bytes, bool present) {
     if (bytes == 0 || gpa > ~uint64_t{0} - bytes || gpa < _ram_base) return false;
+    const uint64_t low = ram_low_size(), high = ram_high_size();
+    const bool in_low = (bytes <= low && gpa - _ram_base <= low - bytes);
+    const bool in_high = (high != 0 && gpa >= kHighRam && bytes <= high && gpa - kHighRam <= high - bytes);
+    if (!in_low && !in_high) return false;
     Guard guard(_shown_mutex);
-    hide(gpa, bytes);
     if (!_software) {
-        uint64_t offset = gpa - _ram_base;
-        if (_ram_base == 0 && _ram_size > kPciHole && gpa >= kHighRam) offset = kPciHole + (gpa - kHighRam);
+        const uint64_t offset = in_high ? (kPciHole + (gpa - kHighRam)) : (gpa - _ram_base);
         abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = _shm, .flags = present ? abi::kVmMapWritable : abi::kVmMapNone, .offset = offset};
         if (call(thread_ring(), abi::kVmMapMem, &req, 0) != 0) return false;
     }
+    hide(gpa, bytes);
     __atomic_fetch_add(&_map_gen, 1u, __ATOMIC_RELEASE);
     return true;
 }

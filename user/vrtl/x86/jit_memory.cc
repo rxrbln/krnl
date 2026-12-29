@@ -394,7 +394,7 @@ Value Lowering::cached_addr(const Insn& in, uint32_t bytes, bool write) {
     const bool hoist_seg_ok = in.seg == kSs || (!real16 && !direct32_nobail && in.seg == kDs);
     if (_num_hoisted && !_env.no_hoist && in.base != kNoReg && hoist_seg_ok && (!real16 || in.index == kNoReg)) {
         const uint32_t idx_max = in.index == kNoReg ? 0u : max_u8(iv, _b.wide);
-        if (idx_max <= 255u && in.scale <= 2) {
+        if (idx_max <= 255u && in.scale <= 3) {
             const uint32_t need = (idx_max << in.scale) + bytes - 1u;
             for (uint32_t h = 0; h < _num_hoisted; ++h) {
                 const HoistedBase& hb = _hoisted[h];

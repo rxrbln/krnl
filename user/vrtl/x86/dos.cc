@@ -204,6 +204,8 @@ void Dos::rom_call(uint32_t at) {
         if (_vm.software() && _xms.take_dirty(gpa, bytes)) _machine->cpu(0).interpreter().jit().invalidate_range(gpa, bytes);
     } else if (at - Ems::kVcpiEntry < Ems::kVcpiEntryBytes) {
         _ems.call(*_g);
+        uint64_t gpa = 0, bytes = 0;
+        if (_vm.software() && _ems.take_dirty(gpa, bytes)) _machine->cpu(0).interpreter().jit().invalidate_range(gpa, bytes);
     }
 }
 
@@ -222,17 +224,31 @@ void Dos::dos(uint32_t vector) {
         return end(255, 2);
     }
     case Ems::kVector:
-        if (_ems.installed()) _ems.call(*_g);
+        if (_ems.installed()) {
+            _ems.call(*_g);
+            uint64_t gpa = 0, bytes = 0;
+            if (_vm.software() && _ems.take_dirty(gpa, bytes)) _machine->cpu(0).interpreter().jit().invalidate_range(gpa, bytes);
+        }
         return;
     case 0x20: return end(0, 0);
     case 0x21: return remember(), int21();
     case 0x23: return end(0, 1);
     case 0x24: return set_low(_g->rax, 3); // fail
     case 0x27: return end(0, 3, static_cast<uint32_t>((_g->rdx & 0xFFFFu) + 15u) / 16u);
+    case 0x28: { // DOS Idle
+        uint16_t code = 0;
+        if (_machine && !_machine->pic_pending() && _input_at >= _input.size() && !key(false, code)) _machine->wait();
+        return;
+    }
     case 0x29: return put_char(al());
     case 0x2F: {
         const uint16_t ax = static_cast<uint16_t>(_g->rax);
-        if (ax == 0x1680) return set_low(_g->rax, 0);    // release VM time-slice
+        if (ax == 0x1680) { // release VM time-slice
+            set_low(_g->rax, 0);
+            uint16_t code = 0;
+            if (_machine && !_machine->pic_pending() && _input_at >= _input.size() && !key(false, code)) _machine->wait();
+            return;
+        }
         if (ax == 0x1A00) return set_low(_g->rax, 0xFF); // ANSI.SYS installed
         if (ax == 0x1687 && _dpmi.installed()) _dpmi.describe(*_g);
         else if (!mscdex()) (void)_xms.multiplex(*_g);

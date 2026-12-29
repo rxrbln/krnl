@@ -868,6 +868,11 @@ struct AmdSvm {
             bool buffered_out = false;
             again = resume_after(v, vmcb, io, out, host_mc, host_tsc_aux, tsc_aux_switched, caller_window, hw_xcr0, buffered_out);
             if (host_mc) break;
+            if (again && irqchip && __atomic_load_n(&v.vm->irqchip.wakes, __ATOMIC_ACQUIRE) != 0u) {
+                *out = abi::VmExit{};
+                out->reason = abi::kVmExitNone;
+                again = false;
+            }
             if (again && !buffered_out && ++internal_exits >= kMaxInternalExits) {
                 *out = abi::VmExit{};
                 out->reason = abi::kVmExitIntr;
@@ -1216,16 +1221,37 @@ private:
                 v.dirty |= kCleanCrx;
                 (void)finish_insn(v, vmcb, pos);
                 return true;
-            } else if (op2 == 0x22u) { // MOV CRn, r32/r64
+            } else if (op2 == 0x22u) { // MOV CRn, r32/r64 (with LOCK prefix on CR0 = MOV CR8 on AMD64)
                 if (pos >= avail) return false;
                 const uint8_t modrm = buf[pos++];
                 const uint32_t reg_cr = ((modrm >> 3) & 7u) | ((rex & 4u) ? 8u : 0u);
+                if (lock_prefix) {
+                    if (reg_cr != 0u || cr != 0u) {
+                        v.pending = abi::kVmEventFault | hw::kVecUd;
+                        return true;
+                    }
+                    const uint32_t rm = (modrm & 7u) | ((rex & 1u) ? 8u : 0u);
+                    const uint64_t cr8_val = read_gpr(v, vmcb, rm);
+                    if (cr8_val > 15u) {
+                        v.pending = abi::kVmEventFault | abi::kVmEventError | hw::kVecGp;
+                        return true;
+                    }
+                    vmcb->v_tpr_irq = (vmcb->v_tpr_irq & ~0xFULL) | (cr8_val & 0xFULL);
+                    if (v.vm->irqchip.enabled) v.lapic.tpr = static_cast<uint32_t>(cr8_val << 4);
+                    v.dirty |= kCleanTpr;
+                    (void)finish_insn(v, vmcb, pos);
+                    return true;
+                }
                 if (reg_cr != cr) return false;
                 const uint32_t rm = (modrm & 7u) | ((rex & 1u) ? 8u : 0u);
                 val = read_gpr(v, vmcb, rm);
                 if (!mode64) val &= 0xFFFFFFFFULL;
                 insn_len = pos;
             } else if (cr == 0u && op2 == 0x01u) { // LMSW r/m16
+                if (lock_prefix) {
+                    v.pending = abi::kVmEventFault | hw::kVecUd;
+                    return true;
+                }
                 if (pos >= avail) return false;
                 const uint8_t modrm = buf[pos++];
                 const uint32_t mod = modrm >> 6, field = (modrm >> 3) & 7u, rm_low = modrm & 7u;

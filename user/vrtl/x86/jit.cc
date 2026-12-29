@@ -243,7 +243,10 @@ void Jit::patch_links_for(const Region& r) {
         if (!pl->retired && !pl->patched && pl->base == r.base && pl->shape == r.shape) {
             if (jitPatchBranch(pl->rw_site, pl->rx_site, rx_target)) {
                 pl->patched = true;
-                _patched_links.push_back(pl);
+                if (!pl->in_patched_links) {
+                    pl->in_patched_links = true;
+                    _patched_links.push_back(pl);
+                }
                 if (_pending_patch_links) --_pending_patch_links;
             }
         }
@@ -269,19 +272,29 @@ void Jit::install_patch_links(const std::vector<PatchLink>& links) {
         }
         if (!tr) {
             uint64_t gpa_page = 0;
+            bool lookup_ok = true;
             if (!(pl->shape.direct & 19u) && (_i._g.cr0 & hw::kCr0Pg) && !linux_user) {
-                const bool prev_pf = _i._pf_fault;
-                if (const Interpreter::Page* const p = _i.page(pl->target_va, false, true); p && p->host)
-                    gpa_page = p->gpa >> JitState::kPageShift;
-                _i._ok = true, _i._pf_fault = prev_pf;
+                if (pl->shape == _i._shape) {
+                    const bool prev_pf = _i._pf_fault;
+                    if (const Interpreter::Page* const p = _i.page(pl->target_va, false, true); p && p->host)
+                        gpa_page = p->gpa >> JitState::kPageShift;
+                    _i._ok = true, _i._pf_fault = prev_pf;
+                } else {
+                    lookup_ok = false;
+                }
             }
-            if (Region* const found = ht_find(Key{pl->target_va, gpa_page, pl->base, pl->shape});
-                found && found->code && found->verified_gen == _verified_gen)
-                tr = found;
+            if (lookup_ok) {
+                if (Region* const found = ht_find(Key{pl->target_va, gpa_page, pl->base, pl->shape});
+                    found && found->code && found->verified_gen == _verified_gen)
+                    tr = found;
+            }
         }
         if (tr && jitPatchBranch(pl->rw_site, pl->rx_site, reinterpret_cast<const void*>(tr->code))) {
             pl->patched = true;
-            _patched_links.push_back(pl);
+            if (!pl->in_patched_links) {
+                pl->in_patched_links = true;
+                _patched_links.push_back(pl);
+            }
         } else {
             ++_pending_patch_links;
             any_pending = true;
@@ -325,6 +338,7 @@ void Jit::unpatch_all_links() {
                 if (!pl.retired) ++_pending_patch_links;
                 unpatched = true;
             }
+            pl.in_patched_links = false;
         }
     }
     _patched_links.clear();
@@ -667,17 +681,21 @@ bool Jit::explore_with(Region& r, uint32_t max_insns, uint32_t inline_max, uint3
         uint8_t joined[kMaxInsn];
         const uint8_t* code = nullptr;
         const size_t bytes = read_code(read_ctx, r.base + rip, code, joined);
-        if (!bytes || !decode(code, bytes, r.shape.mode, n.in) || (!mode64 && (rip + n.in.len - 1u > cs_limit || r.base + rip + n.in.len > 0x100000000ull))) return false;
+        if (!bytes) return false;
+        std::array<uint8_t, kMaxInsn> raw{};
+        const uint8_t* src = code;
+        const size_t nbytes = bytes < kMaxInsn ? bytes : kMaxInsn;
+        if (captured) {
+            memcpy(raw.data(), code, nbytes);
+            src = raw.data();
+        }
+        if (!decode(src, nbytes, r.shape.mode, n.in) || (!mode64 && (rip + n.in.len - 1u > cs_limit || r.base + rip + n.in.len > 0x100000000ull))) return false;
         const Flow f = insn_flow(n.in);
         const bool direct = f == Flow::kBranch || f == Flow::kJump || n.in.op == 0xE8;
         const uint64_t end = r.base + rip + n.in.len; // a patched field is read at once
         if (n.patched && (end - n.in.imm_bytes - n.in.disp_bytes) / kPage != (end - 1u) / kPage) return false;
         if (f == Flow::kStop || (direct && (n.patched || (!mode64 && branch_target(n.in, rip) > cs_limit))) || (n.patched && (n.in.op == 0xC2 || n.in.op == 0xCD))) return false;
-        if (captured) {
-            std::array<uint8_t, kMaxInsn> raw{};
-            memcpy(raw.data(), code, n.in.len);
-            (*captured)[rip] = raw;
-        }
+        if (captured) (*captured)[rip] = raw;
         return true;
     };
     auto inline_callee = [&](auto&& self, uint64_t callee, uint64_t ret_rip, uint32_t depth, uint32_t cap,
@@ -1101,6 +1119,7 @@ void Jit::invalidate_page(uint64_t gpa) {
         _code_pages[pg] = has_code_bytes(static_cast<uint64_t>(pg + 1u) << JitState::kPageShift, 15u) ? 1u : 0u;
         if (pg > 0 && _page_bits.find(pg - 1u) == _page_bits.end()) _code_pages[pg - 1u] = 0;
     }
+    if (!_high_code_pages.empty()) _high_code_pages.erase(pg);
     if (!_code_map.empty()) {
         const size_t first = static_cast<size_t>(pg) << (JitState::kPageShift - kCodeGranuleShift);
         const size_t count = 1u << (JitState::kPageShift - kCodeGranuleShift);
@@ -1112,8 +1131,13 @@ void Jit::invalidate_page(uint64_t gpa) {
         }
     }
     if (const auto git = _gpa_vas.find(pg); git != _gpa_vas.end()) {
-        for (const uint64_t va_pg : git->second)
-            if (const auto vit = _code_vas.find(va_pg); vit != _code_vas.end() && vit->second == pg) _code_vas.erase(vit);
+        for (const uint64_t va_pg : git->second) {
+            if (const auto vit = _code_vas.find(va_pg); vit != _code_vas.end()) {
+                auto& vec = vit->second;
+                vec.erase(std::remove(vec.begin(), vec.end(), uint64_t{pg}), vec.end());
+                if (vec.empty()) _code_vas.erase(vit);
+            }
+        }
         _gpa_vas.erase(git);
     }
     const auto it = _page_regions.find(pg);
@@ -1213,6 +1237,7 @@ void Jit::invalidate_page_range(uint64_t gpa, uint32_t bytes) {
             _code_pages[pg] = has_code_bytes(static_cast<uint64_t>(pg + 1u) << JitState::kPageShift, 15u) ? 1u : 0u;
             if (pg > 0 && _page_bits.find(pg - 1u) == _page_bits.end()) _code_pages[pg - 1u] = 0;
         }
+        if (!_high_code_pages.empty()) _high_code_pages.erase(pg);
         if (!_code_map.empty()) {
             const size_t first = static_cast<size_t>(pg) << (JitState::kPageShift - kCodeGranuleShift);
             const size_t count = 1u << (JitState::kPageShift - kCodeGranuleShift);
@@ -1224,8 +1249,13 @@ void Jit::invalidate_page_range(uint64_t gpa, uint32_t bytes) {
             }
         }
         if (const auto git = _gpa_vas.find(pg); git != _gpa_vas.end()) {
-            for (const uint64_t va_pg : git->second)
-                if (const auto vit = _code_vas.find(va_pg); vit != _code_vas.end() && vit->second == pg) _code_vas.erase(vit);
+            for (const uint64_t va_pg : git->second) {
+                if (const auto vit = _code_vas.find(va_pg); vit != _code_vas.end()) {
+                    auto& vec = vit->second;
+                    vec.erase(std::remove(vec.begin(), vec.end(), uint64_t{pg}), vec.end());
+                    if (vec.empty()) _code_vas.erase(vit);
+                }
+            }
             _gpa_vas.erase(git);
         }
         return;
@@ -1277,7 +1307,10 @@ void Jit::rebuild_page_bits(uint32_t pg) {
                 _code_map[first + count - 1u] = 1;
         }
     }
-    if (!any_bits) _page_bits.erase(pg);
+    if (!any_bits) {
+        _page_bits.erase(pg);
+        if (!_high_code_pages.empty()) _high_code_pages.erase(pg);
+    }
     if (pg < _code_pages.size()) {
         _code_pages[pg] = (any_bits || has_code_bytes(static_cast<uint64_t>(pg + 1u) << JitState::kPageShift, 15u)) ? 1u : 0u;
         if (pg > 0 && _page_bits.find(pg - 1u) == _page_bits.end())
@@ -1298,7 +1331,10 @@ void Jit::changed(Region& r) {
     CacheEntry& e = _cache[cache_index(k)];
     if (e.region == &r) e.gen = 0, e.region = nullptr;
     evict_dispatch(r);
-    if (r.code) _code_region.erase(r.code);
+    if (r.code) {
+        retire_patch_links(r.code);
+        _code_region.erase(r.code);
+    }
     std::vector<uint32_t> pages;
     auto add_page = [&](uint64_t gpa) {
         const uint32_t pg = static_cast<uint32_t>(gpa >> JitState::kPageShift);
@@ -1401,7 +1437,10 @@ bool Jit::enqueue_rejit(Region& r, bool set_no_bail, uint8_t target_tier) {
         job->offload_explore = true;
         job->snap = snap;
     } else {
-        if (!explore(job->built, max_insns, inline_max)) return true; // keep running current tier
+        if (!explore(job->built, max_insns, inline_max)) {
+            r.rejit_retry_at = r.executed + 500000u;
+            return true; // keep running current tier
+        }
         keep_code(job->built);
     }
     r.rejit_pending = true;
@@ -1427,7 +1466,10 @@ void Jit::install_completed() {
         Region& r = *job->target;
         if (job->rejit_gen != r.rejit_gen) continue;
         r.rejit_pending = false;
-        if (!job->ok || !job->built.code) continue;
+        if (!job->ok || !job->built.code) {
+            r.rejit_retry_at = r.executed + 500000u;
+            continue;
+        }
         if (r.code) {
             evict_dispatch(r);
             retire_patch_links(r.code);
@@ -1641,6 +1683,7 @@ bool Jit::enter(Region& r) {
             r.tier = 2;
             ++r.rejit_gen;
             evict_dispatch(r);
+            retire_patch_links(r.code);
             _code_region.erase(r.code);
             if (!explore(r, kRegionInsns)) {
                 r.drop();
@@ -1677,9 +1720,9 @@ bool Jit::enter(Region& r) {
             if (!trust_same && memcmp(c.host, &r.bytes[c.at], c.bytes)) return changed(r), false;
             const uint64_t va_pg = c.va >> JitState::kPageShift, gpa_pg = c.gpa >> JitState::kPageShift;
             if (!same_gpa) {
-                const auto [vit, ins] = _code_vas.emplace(va_pg, gpa_pg);
-                if (ins || vit->second != gpa_pg) {
-                    vit->second = gpa_pg;
+                auto& gvec = _code_vas[va_pg];
+                if (std::find(gvec.begin(), gvec.end(), gpa_pg) == gvec.end()) {
+                    gvec.push_back(gpa_pg);
                     _gpa_vas[static_cast<uint32_t>(gpa_pg)].push_back(va_pg);
                 }
                 _code_va_bloom[(va_pg & 4095u) >> 6] |= uint64_t{1} << (va_pg & 63u);

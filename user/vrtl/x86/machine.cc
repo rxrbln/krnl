@@ -257,9 +257,12 @@ uint64_t Machine::device_load(uint64_t gpa, uint32_t bytes) {
         return _pflash.read(gpa, bytes);
     }
     if (gpa >= 0xB0000000ull && gpa < 0xB1000000ull) {
-        uint32_t part = 0;
-        _pci.ecam(static_cast<uint32_t>(gpa - 0xB0000000ull), true, bytes <= 4 ? bytes : 4, part);
-        return part;
+        for (uint32_t i = 0; i < bytes; i += 4) {
+            uint32_t part = 0;
+            _pci.ecam(static_cast<uint32_t>(gpa - 0xB0000000ull + i), true, bytes - i < 4 ? bytes - i : 4, part);
+            v |= static_cast<uint64_t>(part) << i * 8u;
+        }
+        return v;
     }
     for (uint32_t i = 0; i < bytes; i += 4) {
         uint32_t part = 0;
@@ -300,8 +303,10 @@ void Machine::device_store(uint64_t gpa, uint32_t bytes, uint64_t v) {
         OptionalGuard guard(_apic ? &_mutex : nullptr);
         _pflash.write(gpa, bytes, static_cast<uint32_t>(v));
     } else if (gpa >= 0xB0000000ull && gpa < 0xB1000000ull) {
-        uint32_t part = static_cast<uint32_t>(v);
-        _pci.ecam(static_cast<uint32_t>(gpa - 0xB0000000ull), false, bytes <= 4 ? bytes : 4, part);
+        for (uint32_t i = 0; i < bytes; i += 4) {
+            uint32_t part = static_cast<uint32_t>(v >> i * 8u);
+            _pci.ecam(static_cast<uint32_t>(gpa - 0xB0000000ull + i), false, bytes - i < 4 ? bytes - i : 4, part);
+        }
     } else {
         for (uint32_t i = 0; i < bytes; i += 4) {
             uint32_t part = static_cast<uint32_t>(v >> i * 8u);
@@ -387,7 +392,11 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v, uint64
                 if ((!in && ((p >= kPitCh0 && p <= kPitCmd) || p == kPort61 || p == kCmosData ||
                              (_vm.irqchip() && (p == kPic1Cmd || p == kPic1Data)) ||
                              (_sound && (Sb16::has(p) || p == kLpt1Base)))) ||
-                    (_sound && Dma::has(p)) || (_sound && Gus::has(p) && _gus.take_deadline_changed())) deadline_touched = true;
+                    (_sound && Dma::has(p))) deadline_touched = true;
+                else if (_sound && Gus::has(p)) {
+                    Guard ag(_sound->mutex());
+                    if (_gus.take_deadline_changed()) deadline_touched = true;
+                }
             }
         }
         window_changed = vga_touched && !in && update_window();
@@ -481,7 +490,14 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v, uint64_t& now) {
             _uart.io(port - kCom1, in, v);
             return true;
         }
-        if (Fdc::has(port) && _fdc.io(port, in, v, _dma)) return true;
+        if (Fdc::has(port)) {
+            if (_sound) {
+                Guard ag(_sound->mutex());
+                if (_fdc.io(port, in, v, _dma)) return true;
+            } else if (_fdc.io(port, in, v, _dma)) {
+                return true;
+            }
+        }
         if (port == kGameport) {
             if (!_gameport) { if (in) v = 0xffu; return true; }
             const uint64_t t = get_now();

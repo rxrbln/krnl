@@ -255,14 +255,21 @@ int Win::win_open(const std::string& win_path, int flags, uint32_t mode, bool wr
         }
     }
 
-    const int oflags = flags | O_NOFOLLOW | O_CLOEXEC;
+    const bool want_trunc = (flags & O_TRUNC) != 0;
+    const int oflags = (flags & ~O_TRUNC) | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC;
     const int fd = (oflags & O_CREAT) ? ::openat(dir_fd, leaf.c_str(), oflags, mode)
                                       : ::openat(dir_fd, leaf.c_str(), oflags);
     ::close(dir_fd);
     if (fd < 0) return -1;
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || S_ISLNK(st.st_mode) || S_ISDIR(st.st_mode)) {
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         if (out_is_dir && S_ISDIR(st.st_mode)) *out_is_dir = true;
+        ::close(fd);
+        return -1;
+    }
+    const int cur_fl = ::fcntl(fd, F_GETFL, 0);
+    if (cur_fl >= 0 && (cur_fl & O_NONBLOCK)) (void)::fcntl(fd, F_SETFL, cur_fl & ~O_NONBLOCK);
+    if (want_trunc && ::ftruncate(fd, 0) != 0) {
         ::close(fd);
         return -1;
     }

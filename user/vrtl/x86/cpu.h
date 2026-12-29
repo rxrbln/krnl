@@ -75,6 +75,7 @@ public:
     bool msr_io(uint32_t index, bool read, uint64_t& v, abi::x86::VmRegs& g);
     uint64_t star() const { return _star; }
     uint64_t lstar() const { return _lstar; }
+    uint64_t cstar() const { return _cstar; }
     uint64_t sfmask() const { return _sfmask; }
     uint64_t& kernel_gs_base() { return _interpreter.state().kernel_gs_base; }
     uint64_t tsc_aux() const { return _tsc_aux; }

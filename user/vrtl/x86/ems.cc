@@ -467,10 +467,32 @@ uint8_t Ems::move(abi::x86::VmRegs& g) {
     if (sub > 1) return kBadSubfunction;
     const Request q = _vm.get<Request>(linear(g.ds.selector, g.rsi));
     if (q.bytes > 1024u * 1024u) return 0x96;
+    if (q.bytes == 0) return kOk;
+    // Fast zero-allocation direct memcpy path for non-overlapping Move (sub == 0)
+    if (sub == 0 && (q.from.expanded != q.to.expanded || (q.from.expanded && q.from.handle != q.to.handle))) {
+        if (!q.from.expanded && q.to.expanded) {
+            const uint32_t src_addr = linear(q.from.place, q.from.offset);
+            if (src_addr + q.bytes > 0x100000u) return kTooFar;
+            const uint8_t* src = _vm.at(src_addr, q.bytes);
+            if (!src) return kTooFar;
+            return each(q.to, q.bytes, [&src](uint8_t* dst, uint32_t n) { memcpy(dst, src, n), src += n; });
+        }
+        if (q.from.expanded && !q.to.expanded) {
+            const uint32_t dst_addr = linear(q.to.place, q.to.offset);
+            if (dst_addr + q.bytes > 0x100000u) return kTooFar;
+            uint8_t* dst = _vm.at(dst_addr, q.bytes);
+            if (!dst) return kTooFar;
+            const uint8_t st = each(q.from, q.bytes, [&dst](const uint8_t* src, uint32_t n) { memcpy(dst, src, n), dst += n; });
+            if (st == kOk) note_dirty(dst_addr, q.bytes);
+            return st;
+        }
+    }
     const auto load = [&](const Region& r, std::vector<uint8_t>& to) { return each(r, q.bytes, [&to](const uint8_t* p, uint32_t n) { to.insert(to.end(), p, p + n); }); };
     const auto store = [&](const Region& r, const std::vector<uint8_t>& from) {
         const uint8_t* p = from.data();
-        return each(r, q.bytes, [&p](uint8_t* to, uint32_t n) { memcpy(to, p, n), p += n; });
+        const uint8_t st = each(r, q.bytes, [&p](uint8_t* to, uint32_t n) { memcpy(to, p, n), p += n; });
+        if (st == kOk && !r.expanded) note_dirty(linear(r.place, r.offset), q.bytes);
+        return st;
     };
     std::vector<uint8_t> first, second;
     first.reserve(q.bytes);

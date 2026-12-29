@@ -793,10 +793,14 @@ uint32_t Win::u32_peek_message_a(Machine& machine, abi::x86::VmRegs& regs) {
             if (_threads.size() > 1u) {
                 regs.rax = 0u;
                 (void)yield_thread(machine, regs, false);
+            } else if (++_empty_peeks >= 64u) {
+                _empty_peeks = 0u;
+                poll(nullptr, 0, 1);
             }
             return 0u;
         }
     }
+    _empty_peeks = 0u;
     const WinMsg m = _msg_queue[match_idx];
     if (remove & 1u /* PM_REMOVE */) {
         _msg_queue.erase(_msg_queue.begin() + static_cast<ptrdiff_t>(match_idx));

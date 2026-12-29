@@ -736,13 +736,12 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
     case Flow::kLeave: {
         const bool link_cs = (_shape.flat >> kCs & 1u) != 0 || (_shape.direct & 64u) != 0;
         auto push_ras = [&](uint64_t ret_rip) {
-            if (!can_link() || !link_cs) return;
+            if (_fast_tier || !can_link() || !link_cs) return;
             const Value top = kept(4, offsetof(JitState, ras_top));
             const Value next_top = _b.op(::Op::And, _b.op(::Op::Add, top, _b.c(1)), _b.c(JitState::kRasSize - 1u));
             keep(4, offsetof(JitState, ras_top), next_top);
             const Value ras_base = _b.at(_state, static_cast<uint32_t>(offsetof(JitState, ras)));
             const Value ent = _b.op(::Op::Add, ras_base, _b.op(::Op::Shl, top, _b.c(_b.wide ? 4u : 3u)));
-            if (_fast_tier) return;
             const Value rrip = rip_const(ret_rip);
             const Value rtag = _mode64 ? _b.op(::Op::Xor, rrip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)))
                                        : _b.op(::Op::Or, rrip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
@@ -1404,7 +1403,7 @@ void Lowering::analyze() {
             for (uint32_t k = b.first + b.count; k-- > b.first;) {
                 _live_flags[k] = live;
                 const Info& inf = info[k];
-                if (inf.calls_step) {
+                if (inf.calls_step || inf.retry) {
                     live = kAllFlags;
                 } else {
                     live = static_cast<uint8_t>((live & ~inf.writes) | inf.reads);
@@ -1721,7 +1720,7 @@ void Lowering::analyze() {
                 if (!is_read && !is_write) continue;
                 if (is_write && (_shape.direct & 4u) && in.base != kBp && in.base != kSp) continue;
                 if (in.index == kNoReg) add_hoist(in.base, static_cast<int32_t>(in.disp), mbytes - 1u, true, is_write, true);
-                else if (_has_loop && in.scale <= 2) add_hoist(in.base, static_cast<int32_t>(in.disp), (255u << in.scale) + mbytes - 1u, false, is_write, false);
+                else if (_has_loop && in.scale <= 3) add_hoist(in.base, static_cast<int32_t>(in.disp), (255u << in.scale) + mbytes - 1u, false, is_write, false);
             }
         }
         if (!_has_loop) {
@@ -2242,6 +2241,7 @@ void CodeArena::reset() {
     }
     chunks.clear();
     total_bytes = 0;
+    exhausted = false;
 }
 
 uint8_t* CodeArena::peek_rx(size_t est, size_t align) {
@@ -2254,7 +2254,10 @@ uint8_t* CodeArena::peek_rx(size_t est, size_t align) {
         if (at <= c.size && est <= c.size - at) return c.rx + at;
     }
     const size_t sz = est > kChunk ? ((est + 4095u) & ~size_t{4095u}) : kChunk;
-    if (sz > kMaxBytes || total_bytes > kMaxBytes - sz) return nullptr;
+    if (sz > kMaxBytes || total_bytes > kMaxBytes - sz) {
+        exhausted = true;
+        return nullptr;
+    }
     // Hint within +-512 MiB of .text on x86-64 so helper calls patch as direct rel32 without PLT/GOT.
     void* map_hint = nullptr;
 #if defined(__x86_64__)
