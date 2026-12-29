@@ -301,7 +301,9 @@ void Sb16::carry_out(uint64_t now) {
         Transfer t{};
         t.wide = _command < kSbDma8, t.automatic = _command & kSbDmaAuto, t.record = _command & kSbDmaRecord;
         t.is_signed = _args[0] & kSbFormatSigned, t.stereo = _args[0] & kSbFormatStereo;
-        return begin(t, units, _by_constant && t.stereo ? _sample_rate / 2u : _sample_rate);
+        // SB16 Bx/Cx commands use the programmed frame rate for both mono and stereo.
+        // Only the older SB Pro commands split the rate between channels.
+        return begin(t, units, _sample_rate);
     }
     switch (_command) {
     case kSbDirectOut:
@@ -346,13 +348,13 @@ void Sb16::carry_out(uint64_t now) {
         break;
     case kSbTimeConstant: {
         const uint32_t rate = 1'000'000u / (256u - _args[0]);
-        _sample_rate = rate < 5000u ? 5000u : rate > 45454u ? 45454u : rate, _by_constant = true;
+        _sample_rate = rate < 5000u ? 5000u : rate > 45454u ? 45454u : rate;
         break;
     }
     case kSbPlayRate:
     case kSbRecordRate: {
         const uint32_t rate = static_cast<uint32_t>(_args[0]) << 8 | _args[1];
-        _sample_rate = rate < 5000u ? 5000u : rate > 45454u ? 45454u : rate, _by_constant = false;
+        _sample_rate = rate < 5000u ? 5000u : rate > 45454u ? 45454u : rate;
         break;
     }
     case kSbBlockSize: _block = size; break;

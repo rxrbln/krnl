@@ -140,7 +140,6 @@ private:
     bool _midi_reads = false, _midi_interrupts = false, _midi_stamps = false, _mpu_irq = false; // of what comes in
     uint64_t _midi_since = 0;
     uint32_t _sample_rate = 11025;
-    bool _by_constant = false; // set by a time constant, for all channels together
     uint32_t _block = 1;
     Transfer _transfer;
     bool _right = false; // the next sample is of that side, also when a block has ended between the two
