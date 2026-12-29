@@ -2469,20 +2469,21 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
             return abi::kErrAgain;
         }
+        const uint32_t pshm = fd.kind == FdKind::kSocket && !use_shm ? static_cast<uint32_t>(sqe.aux[0]) : 0u;
+        if (pshm && !shm_retain_if_accessible(process_idx(), pshm)) return abi::kErrPerm;
         uint32_t done = 0;
         while (done < n) {
             const uint32_t at = p.tail & (p.cap - 1u);
             const uint32_t chunk = n - done < p.cap - at ? n - done : p.cap - at;
             if (!copy_from_user(p.buf + at, src_va + done, chunk)) {
-                if (done == 0) return abi::kErrPerm;
-                break;
+                if (done) break;
+                if (pshm) shm_unref(pshm, 1u);
+                return abi::kErrPerm;
             }
             p.tail += chunk;
             done += chunk;
         }
-        if (fd.kind == FdKind::kSocket && !use_shm && sqe.aux[0] != 0) {
-            const uint32_t pshm = static_cast<uint32_t>(sqe.aux[0]);
-            if (!shm_retain_if_accessible(process_idx(), pshm)) return abi::kErrPerm;
+        if (pshm) {
             if (p.passed_shm != 0) shm_unref(p.passed_shm, 1u);
             p.passed_shm = pshm;
         }
