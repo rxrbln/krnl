@@ -862,6 +862,8 @@ size_t pick_ready(hal::CpuId cpu, size_t old_idx, bool expired, bool leave) {
 void note_wait(Task& t) {
     if (t.woke && t.hands_over < kHandsOver) ++t.hands_over;
     t.woke = false;
+    t.time_slice = 0; // waiting ends a slice
+    t.computes = false;
 }
 
 // A program that answers or asks another one mostly waits next. Then the other one best goes on right here: an idle
@@ -960,11 +962,7 @@ void schedule_next() {
                                  : 0;
             }
             release_held(g_per_cpu[cpu]);
-            if (old_idx < g_task_count && !g_tasks[old_idx].runnable()) { // waiting ends a slice
-                note_wait(g_tasks[old_idx]);
-                g_tasks[old_idx].time_slice = 0;
-                g_tasks[old_idx].computes = false;
-            }
+            if (old_idx < g_task_count && !g_tasks[old_idx].runnable()) note_wait(g_tasks[old_idx]);
             if (old_idx < g_task_count && g_tasks[old_idx].running_on_cpu == static_cast<int32_t>(cpu)) {
                 g_tasks[old_idx].running_on_cpu = -1;
                 if (g_tasks[old_idx].runnable()) g_tasks[old_idx].enqueue_ready(false);
