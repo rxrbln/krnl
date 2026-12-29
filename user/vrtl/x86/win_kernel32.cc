@@ -1242,6 +1242,7 @@ uint32_t Win::k32_wait_single(Machine& machine, abi::x86::VmRegs& regs) {
         if (_threads.size() > 1u) {
             regs.rax = 0u;
             _threads[_cur_thread].wait_handle = hval;
+            _threads[_cur_thread].semaphore_order = ++_semaphore_order;
             _threads[_cur_thread].wait_deadline_ns = (ms == 0xFFFFFFFFu) ? 0ull : (qpc_now() * 1000ull + static_cast<uint64_t>(ms) * 1'000'000ull);
             if (yield_thread(machine, regs, true)) return 0u;
             return static_cast<uint32_t>(regs.rax);
