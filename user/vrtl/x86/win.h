@@ -141,7 +141,7 @@ public:
 
     // Handle table
     enum class HandleKind : uint8_t {
-        kNone = 0, kFile, kMapping, kEvent, kMutex, kSemaphore, kFind, kRegKey,
+        kNone = 0, kFile, kLegacyDevice, kMapping, kEvent, kMutex, kSemaphore, kFind, kRegKey,
         kWindow, kDc, kBitmap, kFont, kBrush, kPen, kResource, kRegion, kPalette, kThread,
         kMmio,
         kSocket,
@@ -506,6 +506,7 @@ private:
     uint32_t k32_write_file(Machine&, abi::x86::VmRegs&);
     uint32_t k32_set_file_pointer(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_file_size(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_device_io_control(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_file_type(Machine&, abi::x86::VmRegs&);
     uint32_t k32_flush_file_buffers(Machine&, abi::x86::VmRegs&);
     uint32_t k32_delete_file_a(Machine&, abi::x86::VmRegs&);

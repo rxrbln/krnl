@@ -134,6 +134,7 @@ void Win::register_kernel32() {
     k("WriteFile",                  5, &Win::k32_write_file);
     k("SetFilePointer",             4, &Win::k32_set_file_pointer);
     k("GetFileSize",                2, &Win::k32_get_file_size);
+    k("DeviceIoControl",            8, &Win::k32_device_io_control);
     k("GetFileType",                1, &Win::k32_get_file_type);
     k("FlushFileBuffers",           1, &Win::k32_flush_file_buffers);
     k("DeleteFileA",                1, &Win::k32_delete_file_a);
@@ -383,6 +384,15 @@ uint32_t Win::k32_create_file_a(Machine&, abi::x86::VmRegs& regs) {
     const std::string wpath = read_cstr(arg(regs, 0));
     const uint32_t access = arg(regs, 1);
     const uint32_t disp   = arg(regs, 4);
+    if (wpath.rfind("\\\\.\\", 0) == 0) {
+        const auto name = to_lower(wpath.substr(wpath.find_last_of('\\') + 1));
+        if (name == "vcpu.vxd" || name == "vjoy.vxd") {
+            HandleObj dev;
+            dev.kind = HandleKind::kLegacyDevice;
+            dev.str0 = name;
+            return alloc_handle(std::move(dev));
+        }
+    }
     return open_file(wpath, access, disp);
 }
 uint32_t Win::k32_open_process(Machine& m, abi::x86::VmRegs& r) {
@@ -564,6 +574,25 @@ uint32_t Win::k32_get_file_size(Machine&, abi::x86::VmRegs& regs) {
     if (::fstat(o->fd, &st) != 0) return 0xFFFFFFFFu;
     if (const uint32_t hi = arg(regs, 1)) wr32(hi, static_cast<uint32_t>(static_cast<uint64_t>(st.st_size) >> 32));
     return static_cast<uint32_t>(st.st_size);
+}
+
+uint32_t Win::k32_device_io_control(Machine& machine, abi::x86::VmRegs& regs) {
+    const uint32_t in = arg(regs, 2), out = arg(regs, 4), count = arg(regs, 6);
+    auto* dev = get_handle(arg(regs, 0), HandleKind::kLegacyDevice);
+    if (dev && arg(regs, 1) == 1 && arg(regs, 3) == 108 && arg(regs, 5) >= 108 &&
+        in && out && gptr(in, 108) && gptr(out, 108)) {
+        const uint32_t op = rd32(in + 16);
+        memset(gptr(out, 108), 0, 108);
+        // The legacy packet returns the counter frequency in Hz.
+        // VJOY receives the empty packet for absent joystick hardware.
+        if (dev->str0 == "vcpu.vxd" && op == 1) {
+            wr32(out + 28, machine.tsc_khz() * 1000u);
+        }
+        if (count) wr32(count, 108);
+        return 1;
+    }
+    set_last_error(arg(regs, 0) == 0xffffffffu ? 6u /* ERROR_INVALID_HANDLE */ : 1u /* ERROR_INVALID_FUNCTION */);
+    return 0;
 }
 
 uint32_t Win::k32_get_file_type(Machine&, abi::x86::VmRegs& regs) {
