@@ -179,11 +179,13 @@ void shutdown() { hal::ppc64::halt(); }
 void reboot() { hal::ppc64::halt(); }
 
 void wait_for_interrupt() {
-    // Move r1 past the ELFv2 288-byte red zone before enabling interrupts.
+    // H_CEDE enables interrupts and returns when one is due. r1 is past the ELFv2 288-byte red zone meanwhile.
+    register uint64_t r3 asm("r3") = kHCede;
     uint64_t msr = 0;
     asm volatile("mfmsr %0" : "=r"(msr));
-    asm volatile("addi 1, 1, -512\n sync\n mtmsrd %0, 1\n isync\n mtmsrd %1, 1\n isync\n addi 1, 1, 512"
-                 : : "r"(msr | hal::ppc64::kMsrEe), "r"(msr & ~hal::ppc64::kMsrEe) : "memory");
+    asm volatile("addi 1, 1, -512\n sc 1\n mtmsrd %1, 1\n isync\n addi 1, 1, 512" : "+r"(r3)
+                 : "r"(msr & ~hal::ppc64::kMsrEe)
+                 : "memory", "r0", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "ctr", "xer", "cr0");
 }
 
 uint32_t pci_read32(uint8_t, uint8_t, uint8_t, uint16_t) { return 0xFFFFFFFFu; }
