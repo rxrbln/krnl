@@ -75,8 +75,9 @@ int usage(FILE* to) {
           "      --save-state FILE           save VM/DOS snapshot on exit\n"
           "      --screen auto|window|term|none   auto shows graphics and text-mode menus on the GPU (or terminal\n"
           "                                  fallback); term draws all text modes on the terminal\n"
-          "      --filter SPEC               post-processing upscaling filter: none|nearest|linear|epx|crt|\n"
-          "                                  FILE.glsl|FILE.comp|FILE.spv (optional +compute/+fragment and :p0,p1,p2,p3)\n"
+          "      --filter SPEC               post-processing upscaling filter: none|nearest|linear|sharp|epx|scanlines|\n"
+          "                                  crt|trinitron|slotmask|lcd|cas|bicubic|mono|amber|green|FILE.glsl|FILE.comp|\n"
+          "                                  FILE.spv (optional +compute/+fragment and :p0,p1,p2,p3)\n"
           "      --ems MIB                   expanded memory (8), 0: none\n"
           "      --dpmi auto|on|off          DPMI 1.0 host (auto)\n"
           "  -D, --drive LETTER=DIR[,ro]     map an extra DOS drive letter\n"
@@ -334,7 +335,7 @@ extern "C" int main(int argc, char** argv) {
     media::FilterSpec filter_spec{};
     if (filter_arg) {
         if (!media::parse_filter_spec(filter_arg, filter_spec, load_filter_file)) {
-            fprintf(stderr, "vrtl: invalid --filter '%s' (expected none|nearest|linear|epx|crt|FILE.glsl|FILE.spv)\n", filter_arg);
+            fprintf(stderr, "vrtl: invalid --filter '%s' (expected none|nearest|linear|sharp|epx|scanlines|crt|slotmask|lcd|cas|bicubic|mono|amber|green|FILE.glsl|FILE.spv)\n", filter_arg);
             return 2;
         }
         Window::set_default_filter(filter_spec);

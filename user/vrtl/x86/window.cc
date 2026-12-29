@@ -88,7 +88,14 @@ bool Window::open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t sur
     _pipe_filter_tried = false;
     _sw_filter_active = false;
     if (_filter_spec.active()) {
-        if ((_drm.caps & abi::kDrmCapPipe) != 0 && _filter_spec.kind != media::FilterKind::Callback) {
+        // Use the GPU programmable shader/compute path on hardware 3D GPUs (zero CPU readback),
+        // for custom GLSL/SPIR-V shaders, or when the user explicitly requests +fragment/+compute.
+        // On software framebuffers (no kDrmCapPipeHw), built-in filters use the row-cached LUT SwVideoFilter (5x-16x faster).
+        const bool has_hw_pipe = (_drm.caps & abi::kDrmCapPipeHw) != 0;
+        const bool force_pipe = (_filter_spec.stage != media::FilterStage::Auto) ||
+                                !media::filter_is_builtin_shader(_filter_spec.kind);
+        if ((_drm.caps & abi::kDrmCapPipe) != 0 && _filter_spec.kind != media::FilterKind::Callback &&
+            (has_hw_pipe || force_pipe)) {
             _pipe_filter_tried = true;
             if (!_pipe_filter.init(_drm, _filter_spec)) {
                 fprintf(stderr, "vrtl: post-processing filter '%s' GPU/JIT shader fallback: %s\n",
@@ -218,9 +225,10 @@ bool Window::draw(const Picture& p, const DirtyMask& dirty) {
     //  1. GPU hardware or gpu-srv Rivr-JIT shader/compute path via DrmPipeVideoFilter (zero CPU readback).
     //  2. Software / custom JIT callback fallback via SwVideoFilter.
     if (_pipe_filter.ready()) {
-        const uint32_t src_tex = _pipe_filter.ensure_source(_drm, p.width, p.height, p.format);
+        bool src_created = false;
+        const uint32_t src_tex = _pipe_filter.ensure_source(_drm, p.width, p.height, p.format, &src_created);
         if (!src_tex) return false;
-        const bool need_full = _fresh || _filter_spec.full_frame || _pipe_filter.is_compute() || !dirty.active;
+        const bool need_full = _fresh || src_created || _filter_spec.full_frame || !dirty.active;
         const uint32_t sy0 = (!need_full && dirty.min_y < dirty.max_y) ? dirty.min_y : 0u;
         const uint32_t sy1 = (!need_full && dirty.min_y < dirty.max_y && dirty.max_y < p.height) ? dirty.max_y : p.height;
         _fresh = false;

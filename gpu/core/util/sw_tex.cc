@@ -767,11 +767,15 @@ void tex_sample(void* stage, const TexReq& q) {
     const int8_t* off = q.offset ? q.offset : kNoOffset;
     if (q.op == Op::kTxf) return tex_fetch(u, ti, q, off);
 
-    if (u.quad && q.quad && (q.op == Op::kTex || q.op == Op::kTxp) && !(off[0] | off[1]) && q.ret == TexRet::kFloat &&
+    const bool is_txl = q.op == Op::kTxl;
+    if (u.quad && ((q.quad && (q.op == Op::kTex || q.op == Op::kTxp)) || is_txl) && !(off[0] | off[1]) && q.ret == TexRet::kFloat &&
         (q.target == TexTarget::k2D || q.target == TexTarget::kRect)) {
         const bool rect = ti.rect || u.samp.unnormalized;
         const bool id_swz = u.tex.swizzle[0] == 0 && u.tex.swizzle[1] == 1 && u.tex.swizzle[2] == 2 && u.tex.swizzle[3] == 3;
-        if (!u.compare && id_swz && u.lv[u.base_level].ok) {
+        const bool txl_unif = !is_txl ||
+                              (q.src[1]->v[0][0] == q.src[1]->v[0][1] && q.src[1]->v[0][0] == q.src[1]->v[0][2] &&
+                               q.src[1]->v[0][0] == q.src[1]->v[0][3]);
+        if (!u.compare && id_swz && txl_unif && u.lv[u.base_level].ok) {
             alignas(16) float u4[4], v4[4];
             if (q.op == Op::kTxp) {
                 for (uint32_t l = 0; l < 4; ++l) {
@@ -785,7 +789,9 @@ void tex_sample(void* stage, const TexReq& q) {
             }
             const TexLevel& b0 = u.lv[u.base_level];
             float lod = 0.0f;
-            if (u.samp.mip != PipeMipFilter::kNone || u.samp.min != u.samp.mag) {
+            if (is_txl) {
+                lod = f(q.src[1]->v[0][0]);
+            } else if (u.samp.mip != PipeMipFilter::kNone || u.samp.min != u.samp.mag) {
                 const float sx = rect ? 1.0f : static_cast<float>(b0.w);
                 const float sy = rect ? 1.0f : static_cast<float>(b0.h);
                 const float dux = (u4[1] - u4[0]) * sx, dvx = (v4[1] - v4[0]) * sy;
@@ -844,7 +850,7 @@ void tex_sample(void* stage, const TexReq& q) {
                 }
             }
         }
-        return tex_quad(u, rect, q);
+        if (!is_txl) return tex_quad(u, rect, q);
     }
 
     // Coordinates per lane: c = s, t, r; cube directions become face coordinates.

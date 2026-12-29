@@ -141,6 +141,54 @@ void test_custom_glsl_as_callback() {
     CHECK(dst[0] == 30 && dst[1] == 100 && dst[2] == 240 && dst[3] == 255);
 }
 
+void test_all_builtin_filters_jit(bool compute) {
+    // Pattern with edges, gradients, and flat regions to test every built-in filter across JIT vs SW.
+    std::vector<uint8_t> src(16 * 12 * 4);
+    for (uint32_t y = 0; y < 12; ++y) {
+        for (uint32_t x = 0; x < 16; ++x) {
+            const size_t o = (y * 16 + x) * 4;
+            const bool hi = ((x / 4) ^ (y / 4)) & 1;
+            src[o + 0] = static_cast<uint8_t>(hi ? 210 : 40 + x * 8);
+            src[o + 1] = static_cast<uint8_t>(hi ? 160 : 50 + y * 10);
+            src[o + 2] = static_cast<uint8_t>(hi ? 90  : 180 - x * 6);
+            src[o + 3] = 255;
+        }
+    }
+    media::FilterSurface s{src.data(), 16, 12, 64, media::FilterPixelFmt::Rgba8};
+
+    const char* names[] = {"sharp", "scanlines", "slotmask", "lcd", "cas", "bicubic", "amber", "green"};
+    for (const char* name : names) {
+        media::FilterSpec sp;
+        CHECK(media::parse_filter_spec(name, sp));
+        media::JitShaderFilter jit;
+        const bool ok = jit.init(sp, compute);
+        if (!ok) std::fprintf(stderr, "%s %s compile error: %s\n", name, compute ? "compute" : "fragment", jit.last_error().c_str());
+        CHECK(ok && jit.is_compute() == compute);
+
+        std::vector<uint8_t> dst_jit(48 * 36 * 4, 0), dst_sw(48 * 36 * 4, 0);
+        media::FilterSurface dj{dst_jit.data(), 48, 36, 48 * 4, media::FilterPixelFmt::Rgba8};
+        media::FilterSurface ds{dst_sw.data(), 48, 36, 48 * 4, media::FilterPixelFmt::Rgba8};
+
+        CHECK(jit.apply(dj, s));
+        media::SwVideoFilter sw;
+        CHECK(sw.init(sp) && sw.apply(ds, s));
+
+        // Bicubic SW uses exact 16-tap separable while shader uses 5-tap bilinear Catmull-Rom;
+        // SlotMask fragment can differ by ~6 LSB on exact 3x integer row-center boundaries where f.y == +/-1e-7.
+        const int tol = (sp.kind == media::FilterKind::Bicubic) ? 24 :
+                        (sp.kind == media::FilterKind::SlotMask && !compute) ? 8 : 4;
+        int max_diff = 0;
+        for (size_t i = 0; i < dst_jit.size(); ++i) {
+            const int d = std::abs(static_cast<int>(dst_jit[i]) - static_cast<int>(dst_sw[i]));
+            if (d > max_diff) max_diff = d;
+        }
+        if (max_diff > tol) {
+            std::fprintf(stderr, "%s %s max_diff=%d (tol=%d)\n", name, compute ? "compute" : "fragment", max_diff, tol);
+        }
+        CHECK(max_diff <= tol);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -148,6 +196,8 @@ int main() {
     test_epx_jit(true);
     test_crt_jit(false);
     test_crt_jit(true);
+    test_all_builtin_filters_jit(false);
+    test_all_builtin_filters_jit(true);
     test_custom_glsl_as_callback();
     std::printf("krnl/lib/media Rivr-JIT shader filter tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

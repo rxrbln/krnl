@@ -104,8 +104,7 @@ inline bool compile_filter_ir(const FilterSpec& spec, CompiledFilterIr& out, boo
             return false;
         }
         src = spec.glsl_source.c_str();
-    } else if (spec.kind == FilterKind::Nearest || spec.kind == FilterKind::Linear ||
-               spec.kind == FilterKind::Epx || spec.kind == FilterKind::Crt) {
+    } else if (filter_is_builtin_shader(spec.kind)) {
         src = want_compute ? filter_cs_glsl(spec.kind) : filter_fs_glsl(spec.kind);
     } else {
         out.error = "unsupported filter kind for shader IR";
@@ -448,9 +447,12 @@ public:
     }
 
     // Ensures the internal kGemFlagTexture source BO matches (w, h, fmt).
-    uint32_t ensure_source(usr::Drm2d& drm, uint32_t w, uint32_t h, abi::Fmt2d fmt) {
+    uint32_t ensure_source(usr::Drm2d& drm, uint32_t w, uint32_t h, abi::Fmt2d fmt, bool* created = nullptr) {
         const abi::PipeFmt pf = to_pipe_fmt(fmt);
-        if (src_tex_ && src_w_ == w && src_h_ == h && src_fmt_ == pf) return src_tex_;
+        if (src_tex_ && src_w_ == w && src_h_ == h && src_fmt_ == pf) {
+            if (created) *created = false;
+            return src_tex_;
+        }
         if (src_tex_) { drm.destroy(src_tex_); src_tex_ = 0; }
         abi::DrmReq q{};
         q.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
@@ -471,6 +473,7 @@ public:
         src_w_ = w;
         src_h_ = h;
         src_fmt_ = pf;
+        if (created) *created = true;
         return src_tex_;
     }
 
@@ -495,7 +498,7 @@ public:
             const uint32_t swz = static_cast<uint32_t>(abi::kPipeSwzR) |
                                  (static_cast<uint32_t>(abi::kPipeSwzG) << 8) |
                                  (static_cast<uint32_t>(abi::kPipeSwzB) << 16) |
-                                 (static_cast<uint32_t>(abi::kPipeSwz1) << 24);
+                                 (static_cast<uint32_t>(abi::kPipeSwzA) << 24);
             drm.begin(abi::GpuCmdOp::kPipeSetTexture);
             drm.put(stage, 0u, src_tex_handle, static_cast<uint32_t>(abi::PipeTexTarget::k2D), swz, 0u, 0u);
             drm.end();
@@ -510,8 +513,13 @@ public:
 
         if (is_compute_) {
             if (!ensure_cs_dst(drm, dst_w, dst_h)) return false;
+            const uint32_t loc_cx = clip_x >= dst_x ? (clip_x - dst_x) : 0u;
+            const uint32_t loc_cy = clip_y >= dst_y ? (clip_y - dst_y) : 0u;
+            const uint32_t loc_cw = (loc_cx < dst_w) ? (clip_w < dst_w - loc_cx ? clip_w : dst_w - loc_cx) : 0u;
+            const uint32_t loc_ch = (loc_cy < dst_h) ? (clip_h < dst_h - loc_cy ? clip_h : dst_h - loc_cy) : 0u;
+            if (!loc_cw || !loc_ch) return true;
             FilterParams fp = make_filter_params(spec_, src_w, src_h, dst_w, dst_h,
-                                                 0u, 0u, dst_w, dst_h, 0u, 0u, src_w, src_h);
+                                                 loc_cx, loc_cy, loc_cw, loc_ch, 0u, 0u, src_w, src_h);
             if (!spec_.has_params && (spec_.kind == FilterKind::CustomGlsl || spec_.kind == FilterKind::CustomSpirv))
                 fp.p3 = static_cast<float>(frame_index);
             if (drm.room() < 128u && drm.submit() != 0) return false;
@@ -525,11 +533,11 @@ public:
             drm.put(2u, 0u, cs_dst_tex_, static_cast<uint32_t>(abi::PipeFmt::kB8G8R8A8Unorm), 0u, 0u, 1u);
             drm.end();
             drm.begin(abi::GpuCmdOp::kPipeDispatch);
-            drm.put((dst_w + local_x_ - 1u) / local_x_, (dst_h + local_y_ - 1u) / local_y_, 1u);
+            drm.put((loc_cw + local_x_ - 1u) / local_x_, (loc_ch + local_y_ - 1u) / local_y_, 1u);
             drm.end();
             drm.begin(abi::GpuCmdOp::kPipeBlit);
-            drm.put(dst_handle, 0u, 0u, dst_x, dst_y, dst_w, dst_h,
-                    cs_dst_tex_, 0u, 0u, 0u, 0u, dst_w, dst_h, static_cast<uint32_t>(abi::PipeFilter::kNearest));
+            drm.put(dst_handle, 0u, 0u, dst_x + loc_cx, dst_y + loc_cy, loc_cw, loc_ch,
+                    cs_dst_tex_, 0u, 0u, loc_cx, loc_cy, loc_cw, loc_ch, static_cast<uint32_t>(abi::PipeFilter::kNearest));
             drm.end();
             return true;
         }

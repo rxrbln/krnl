@@ -291,6 +291,31 @@ void mem_access(void* user, const ip::MemReq& q) {
     ip::Reg& d = *q.dst;
     const ip::Reg& a = *q.src[0];
     const ip::Reg& s = *q.src[1];
+    // Fast path for 2D RGBA8/BGRA8 storage image writes (common post-processing & compute output).
+    if (q.op == Op::kStImg && q.target == TexTarget::k2D) {
+        const ImgUnit& u = cs.img[q.unit];
+        if (u.ok && (u.fmt == PipeFmt::kR8G8B8A8Unorm || u.fmt == PipeFmt::kB8G8R8A8Unorm)) {
+            const uint32_t active = q.lanes & writers;
+            const bool bgra = u.fmt == PipeFmt::kB8G8R8A8Unorm;
+            auto to_u8 = [](uint32_t bits) -> uint8_t {
+                float v = fmath::from_bits(bits);
+                v = v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f;
+                return static_cast<uint8_t>(v * 255.0f + 0.5f);
+            };
+            for (uint32_t l = 0; l < ip::kLanes; ++l) {
+                if (!(active >> l & 1)) continue;
+                const uint32_t x = a.v[0][l], y = a.v[1][l];
+                if (x >= u.w || y >= u.h) continue;
+                uint8_t* p = u.base + uint64_t{y} * u.pitch + uint64_t{x} * 4u;
+                const uint8_t r = to_u8(s.v[0][l]), g = to_u8(s.v[1][l]), b = to_u8(s.v[2][l]), al = to_u8(s.v[3][l]);
+                p[0] = bgra ? b : r;
+                p[1] = g;
+                p[2] = bgra ? r : b;
+                p[3] = al;
+            }
+            return;
+        }
+    }
     for (uint32_t l = 0; l < ip::kLanes; ++l) {
         if (!(q.lanes >> l & 1)) continue;
         const bool w = writers >> l & 1;

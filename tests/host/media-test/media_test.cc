@@ -473,7 +473,37 @@ void test_postproc_filters() {
     const uint32_t l_mid  = crt_dst.rgba[(19 * 48 + 25) * 4 + 1];
     CHECK(l_mid > l_edge);
 
-    // 4. Custom shared callback filter registered in FilterRegistry
+    // 4. All new practical built-in filters (sharp, scanlines, slotmask, lcd, cas, bicubic, mono/amber/green)
+    for (const char* name : {"sharp", "scanlines", "slotmask", "lcd", "cas", "bicubic", "mono", "amber", "green"}) {
+        media::FilterSpec nsp;
+        CHECK(media::parse_filter_spec(name, nsp) && nsp.active() && media::filter_is_builtin_shader(nsp.kind));
+        media::SwVideoFilter nf;
+        CHECK(nf.init(nsp));
+        media::VideoFrame ndst;
+        CHECK(nf.apply_frame(crt_src, ndst, 48, 36));
+        CHECK(ndst.rgba[(19 * 48 + 25) * 4 + 3] == 255);
+    }
+    // Verify amber phosphor tint (R > G > B) and green phosphor tint (G > R, G > B)
+    {
+        media::FilterSpec asp, gsp;
+        media::SwVideoFilter af, gf;
+        media::VideoFrame adst, gdst;
+        CHECK(media::parse_filter_spec("amber", asp) && af.init(asp) && af.apply_frame(crt_src, adst, 48, 36));
+        CHECK(media::parse_filter_spec("green", gsp) && gf.init(gsp) && gf.apply_frame(crt_src, gdst, 48, 36));
+        const size_t mid = (19 * 48 + 24) * 4;
+        CHECK(adst.rgba[mid + 0] > adst.rgba[mid + 1] && adst.rgba[mid + 1] > adst.rgba[mid + 2]);
+        CHECK(gdst.rgba[mid + 1] > gdst.rgba[mid + 0] && gdst.rgba[mid + 1] > gdst.rgba[mid + 2]);
+    }
+    // Verify sharp-bilinear preserves solid center pixels cleanly on non-integer 16x12 -> 50x38
+    {
+        media::FilterSpec ssp;
+        media::SwVideoFilter sf;
+        media::VideoFrame sdst;
+        CHECK(media::parse_filter_spec("sharp-bilinear", ssp) && sf.init(ssp) && sf.apply_frame(crt_src, sdst, 50, 38));
+        CHECK(sdst.rgba[(19 * 50 + 25) * 4 + 0] == 200 && sdst.rgba[(19 * 50 + 25) * 4 + 1] == 200);
+    }
+
+    // 5. Custom shared callback filter registered in FilterRegistry
     struct InvertCtx { uint32_t calls = 0; } ctx{};
     media::FilterSpec custom{};
     custom.kind = media::FilterKind::Callback;

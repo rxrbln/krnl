@@ -46,8 +46,7 @@ public:
             if (spec_.glsl_source.empty()) return false;
             if (want_compute) cs_src = spec_.glsl_source.c_str();
             else fs_src = spec_.glsl_source.c_str();
-        } else if (spec_.kind == FilterKind::Nearest || spec_.kind == FilterKind::Linear ||
-                   spec_.kind == FilterKind::Epx || spec_.kind == FilterKind::Crt) {
+        } else if (filter_is_builtin_shader(spec_.kind)) {
             cs_src = want_compute ? filter_cs_glsl(spec_.kind) : nullptr;
             fs_src = filter_fs_glsl(spec_.kind);
         } else {
