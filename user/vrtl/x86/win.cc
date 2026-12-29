@@ -575,6 +575,7 @@ uint32_t Win::emit_thunk_stub(uint32_t id, uint8_t arg_count, bool is_cdecl) {
 }
 
 Win::ThunkMode Win::classify_thunk_mode(ApiFn fn) {
+    if (fn == &Win::dx_did_enum_objects) return Win::ThunkMode::kFull;
     if (fn == &Win::k32_create_thread || fn == &Win::k32_exit_thread || fn == &Win::k32_load_library_a ||
         fn == &Win::u32_set_focus || fn == &Win::u32_create_window_ex_a || fn == &Win::u32_get_message_a ||
         fn == &Win::u32_dispatch_message_a || fn == &Win::u32_send_message_a || fn == &Win::u32_wait_message ||
@@ -1371,6 +1372,10 @@ bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/
         regs.rip = f.saved_rip;
         regs.rsp = f.saved_rsp;
         regs.rax = f.preserve_eax ? f.saved_eax : static_cast<uint32_t>(regs.rcx);
+        if (f.enum_next) {
+            if (static_cast<uint32_t>(regs.rcx)) enum_input_next(regs, f.fn_va, f.arg1, f.arg0, f.enum_mouse, f.enum_flags, f.enum_next);
+            else heap_free(f.arg0);
+        }
         return true;
     }
     if (id == kApiThreadExit) {

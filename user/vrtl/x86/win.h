@@ -254,6 +254,7 @@ public:
         uint32_t pen_h = 0u;               // selected HPEN for kDc
         int32_t  cur_x = 0, cur_y = 0;     // current pen position for kDc
         uint32_t map_mode = 1u;            // MM_TEXT = 1 for kDc
+        uint32_t key_sequence = 0;
         bool flag0 = false, flag1 = false;
         std::string str0;
         bool mmio_owned = false;
@@ -366,6 +367,8 @@ private:
         bool preserve_eax = false;
         uint32_t fn_va = 0;
         uint32_t arg0 = 0, arg1 = 0, arg2 = 0, arg3 = 0;
+        uint32_t enum_next = 0, enum_flags = 0;
+        bool enum_mouse = false;
         bool is_mm_timer = false;
         uint32_t saved_ecx = 0, saved_edx = 0, saved_flags = 0;
     };
@@ -633,6 +636,9 @@ private:
     uint32_t u32_show_cursor(Machine&, abi::x86::VmRegs&);
     uint32_t u32_dde_initialize(Machine&, abi::x86::VmRegs&);
     uint32_t u32_message_box_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_set_keyboard_state(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_vk_key_scan(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_keyboard_state(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_dc(Machine&, abi::x86::VmRegs&);
     uint32_t u32_release_dc(Machine&, abi::x86::VmRegs&);
     uint32_t u32_begin_paint(Machine&, abi::x86::VmRegs&);
@@ -697,10 +703,15 @@ private:
     uint32_t dx_dinput_create_ex(Machine&, abi::x86::VmRegs&);
     uint32_t dx_di_release(Machine&, abi::x86::VmRegs&);
     uint32_t dx_di_create_device(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_di_create_device_ex(Machine&, abi::x86::VmRegs&);
+    uint32_t di_make_device(uint32_t rguid, uint32_t pp_dev);
+    uint32_t dx_did_enum_objects(Machine&, abi::x86::VmRegs&);
+    void enum_input_next(abi::x86::VmRegs&, uint32_t, uint32_t, uint32_t, bool, uint32_t, uint32_t);
     uint32_t dx_di_enum_devices(Machine&, abi::x86::VmRegs&);
     uint32_t dx_did_release(Machine&, abi::x86::VmRegs&);
     uint32_t dx_did_get_caps(Machine&, abi::x86::VmRegs&);
     uint32_t dx_did_get_state(Machine&, abi::x86::VmRegs&);
+    uint32_t dx_read_device_data(Machine&, abi::x86::VmRegs&);
     uint32_t dx_did_get_data(Machine&, abi::x86::VmRegs&);
     uint32_t dx_did_get_info(Machine&, abi::x86::VmRegs&);
     uint32_t dx_dd_query_interface(Machine&, abi::x86::VmRegs&);
@@ -1316,6 +1327,11 @@ private:
     MouseRecord _mouse_records[kMouseQueue]{};
     uint32_t _mouse_sequence = 0;
     uint8_t _key_state[256]{};
+    struct KeyRecord { uint32_t offset, value, time; };
+    static constexpr uint32_t kInputQueue = 128;
+    KeyRecord _key_records[kInputQueue]{};
+    uint32_t _key_sequence = 0;
+    uint8_t _dik_state[256]{};
     bool _quit_posted = false;
     uint32_t _quit_code = 0;
 
