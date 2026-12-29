@@ -171,6 +171,7 @@ constexpr uint32_t kClientShmWindow = 262144u;
 #else
 constexpr uint32_t kClientShmWindow = 65536u;
 #endif
+constexpr uint32_t kSocketShm = 69632u; // the buffer of a libc socket: holds the largest IPv6 UDP record (20 + 65527)
 
 struct ClientShmWindow {
     uint32_t window = kClientShmWindow; // bytes mapped at most, 0 = whole object

@@ -89,7 +89,9 @@ Query* g_last[static_cast<size_t>(QueryKind::kCount)];
 uint32_t g_last_uid[static_cast<size_t>(QueryKind::kCount)];
 
 constexpr size_t kWindows = sizeof(void*) == 4 ? 2 : 64; // cache active client SHM windows
-usr::ClientShmWindow g_windows[kWindows];
+struct Window : usr::ClientShmWindow {
+    constexpr Window() { if (window < usr::kSocketShm) window = usr::kSocketShm; } // a socket reads into all of its buffer
+} g_windows[kWindows];
 uint32_t g_window_used[kWindows];
 uint32_t g_window_clock = 0;
 

@@ -49,7 +49,7 @@ namespace {
 using krnl_libc::ring;
 using krnl_libc::Sock;
 
-constexpr uint32_t kShmSize = 69632; // holds the largest IPv6 UDP record (20 + 65527)
+constexpr uint32_t kShmSize = usr::kSocketShm;
 __thread uint32_t t_shm;
 __thread char* t_buf;
 
