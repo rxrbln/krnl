@@ -938,6 +938,11 @@ int32_t read_ring_batch(hal::VirtAddr addr, abi::IoRing& ring, uint32_t& pending
     return abi::kErrOk;
 }
 
+// A forked child returns from its parent's call: its copy of the registers still has the call's argument for the result.
+void set_child_result(Task& child, uint32_t processed) {
+    if (g_hal->ctx_set_retval) g_hal->ctx_set_retval(&child.ctx, static_cast<intptr_t>(processed));
+}
+
 bool write_ring_batch(hal::VirtAddr addr, const abi::IoRing& ring, uint32_t processed) {
     bool cq_ok = true;
     if (processed > 0) {
@@ -1130,6 +1135,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr, RingResched& resched) {
                     copy_to_user(ring_user_addr + offsetof(abi::IoRing, sq_head), &sq_head_after, sizeof(sq_head_after));
                     copy_to_user(ring_user_addr + offsetof(abi::IoRing, cq_tail), &new_cq_tail, sizeof(new_cq_tail));
                     g_hal->aspace_switch(t->aspace);
+                    set_child_result(*forked_child, processed);
                 }
                 break;
             }
@@ -1153,6 +1159,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr, RingResched& resched) {
                 g_hal->aspace_switch(forked_child->aspace);
                 copy_to_user(ring_user_addr, &child_ring, sizeof(child_ring));
                 g_hal->aspace_switch(t->aspace);
+                set_child_result(*forked_child, processed);
                 break;
             }
         }
@@ -1257,6 +1264,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr, RingResched& resched) {
         g_hal->aspace_switch(forked_child->aspace);
         write_ring_batch(ring_user_addr, ring, processed);
         g_hal->aspace_switch(t->aspace);
+        set_child_result(*forked_child, processed);
     }
     if (should_resched) resched = RingResched::kSignalThenSwitch;
     return static_cast<intptr_t>(processed);
