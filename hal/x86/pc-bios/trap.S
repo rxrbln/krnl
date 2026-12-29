@@ -451,8 +451,16 @@ hal_vm86_enter:
     pushl 32(%eax)        /* cs */
     pushl 28(%eax)        /* eip */
     mov 48(%eax), %es
-    mov 56(%eax), %fs
-    mov 60(%eax), %gs
+    movzwl 56(%eax), %ebx
+    testl %ebx, %ebx
+    jz 1f
+    mov %bx, %fs
+1:
+    movzwl 60(%eax), %ebx
+    testl %ebx, %ebx
+    jz 2f
+    mov %bx, %gs
+2:
     mov 4(%eax), %ebx
     mov 8(%eax), %ecx
     mov 12(%eax), %edx
@@ -469,8 +477,16 @@ hal_vm86_enter:
     pushl $0xE00          /* 0(%esp): 0xE00 (offset for atomic LSS, leaves ~3.5 KiB stack headroom for NMI/#MC) */
     pushl 52(%eax)        /* guest ds */
     mov 48(%eax), %es
-    mov 56(%eax), %fs
-    mov 60(%eax), %gs
+    movzwl 56(%eax), %ebx
+    testl %ebx, %ebx
+    jz 3f
+    mov %bx, %fs
+3:
+    movzwl 60(%eax), %ebx
+    testl %ebx, %ebx
+    jz 4f
+    mov %bx, %gs
+4:
     mov 4(%eax), %ebx
     mov 8(%eax), %ecx
     mov 12(%eax), %edx

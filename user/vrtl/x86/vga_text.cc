@@ -11,46 +11,67 @@ namespace vrtl {
 
 using namespace hw;
 
-void Vga::render_text(Vm& vm, uint64_t now, Picture& p) const {
-    constexpr uint64_t kBlinkNs = 266'000'000;
+void Vga::render_text(Vm& vm, uint64_t now, Picture& p, uint64_t dirty_bands) const {
     const uint32_t columns = _crtc[kVgaCrtcColumns] + 1u, dots = _seq[kVgaSeqClock] & kVgaSeqDots8 ? 8 : 9, height = scans();
     const uint32_t cursor = static_cast<uint32_t>(_crtc[kVgaCrtcCursorHigh]) << 8 | _crtc[kVgaCrtcCursorLow], first = _crtc[kVgaCrtcCursorStart] & 0x1Fu, last = _crtc[kVgaCrtcCursorEnd] & 0x1Fu;
     const uint32_t underline = _crtc[kVgaCrtcUnderline] & 0x1Fu;
-    const bool phase = now / kBlinkNs & 1u, slow = now / kBlinkNs & 2u, blinks = _attr[kVgaAttrMode] & kVgaAttrBlink, shown = phase && !(_crtc[kVgaCrtcCursorStart] & kVgaCrtcCursorOff);
+    const uint32_t blink = blink_step(now);
+    const bool phase = (blink & 1u) != 0u, slow = (blink & 2u) != 0u, blinks = _attr[kVgaAttrMode] & kVgaAttrBlink, shown = phase && !(_crtc[kVgaCrtcCursorStart] & kVgaCrtcCursorOff);
     // Bit 3 of the attribute selects one of two fonts.
     const uint8_t map = _seq[kVgaSeqFont];
     const uint32_t fonts[2] = {font((map & 3u) | (map >> 2 & 4u)), font((map >> 2 & 3u) | (map >> 3 & 4u))};
     uint32_t colors[16];
     for (uint32_t i = 0; i < 16; ++i) colors[i] = palette(i);
 
-    p.width = columns * dots, p.sy = doubled(), p.height = lines() / p.sy;
-    p.pixels.resize(size_t{p.width} * p.height);
+    const uint32_t w = columns * dots, sy = doubled(), h = lines() / sy;
+    const size_t npix = size_t{w} * h;
+    if (p.width != w || p.height != h || p.format != abi::Fmt2d::kXrgb8888 || p.pixels.size() != npix) dirty_bands = ~0ull;
+    p.width = w, p.sy = sy, p.height = h;
+    if (p.pixels.size() != npix) p.pixels.resize(npix);
+    if (!h) return;
     _line_buf.resize(size_t{columns + 1u} * dots); // a line, and what panning brings in
     const uint8_t* const mem = vm.at(base(), 0x8000u);
     const bool join_lines = (_attr[kVgaAttrMode] & kVgaAttrLines) != 0;
     const uint32_t* const cell_data = _cells.data();
-    for (uint32_t y = 0; y < p.height; ++y) {
-        const Row r = row(y, p.sy, height);
-        const uint32_t pan = dots == 8 ? r.pan & 7u : r.pan >= 8 ? 0 : r.pan + 1u;
-        uint32_t* const row_dst = &p.pixels[size_t{y} * p.width];
-        uint32_t* to = pan ? _line_buf.data() : row_dst;
-        const uint32_t col_end = pan ? columns + 1u : columns;
-        for (uint32_t column = 0; column < col_end; ++column, to += dots) {
-            const uint32_t at = (r.address + column) & 0x3FFFu;
-            const uint8_t c = mem ? mem[at * 2u] : 0, a = mem ? mem[at * 2u + 1u] : 0;
-            const uint32_t back = colors[a >> 4 & (blinks ? 7u : 15u)], fore = blinks && (a & 0x80u) && slow ? back : colors[a & 15u];
-            uint32_t bits = (cell_data[fonts[a >> 3 & 1u] + c * kGlyph + r.scan] >> 16 & 0xFFu) << 1;
-            if ((c & 0xE0u) == 0xC0u && join_lines) bits |= bits >> 1 & 1u; // joins line drawing
-            if ((r.scan == underline && (a & 0x77u) == 1u) || (shown && at == cursor && r.scan >= first && r.scan <= last)) bits = 0x1FF;
-            if (bits == 0u) {
-                for (uint32_t x = 0; x < dots; ++x) to[x] = back;
-            } else if (bits == 0x1FFu) {
-                for (uint32_t x = 0; x < dots; ++x) to[x] = fore;
-            } else {
-                for (uint32_t x = 0; x < dots; ++x) to[x] = bits & 0x100u >> x ? fore : back;
+    const uint32_t band_h = (h + 63u) >> 6;
+    auto render_rows = [&](uint32_t y0, uint32_t y1) {
+        for (uint32_t y = y0; y < y1; ++y) {
+            const Row r = row(y, p.sy, height);
+            const uint32_t pan = dots == 8 ? r.pan & 7u : r.pan >= 8 ? 0 : r.pan + 1u;
+            uint32_t* const row_dst = &p.pixels[size_t{y} * w];
+            uint32_t* to = pan ? _line_buf.data() : row_dst;
+            const uint32_t col_end = pan ? columns + 1u : columns;
+            for (uint32_t column = 0; column < col_end; ++column, to += dots) {
+                const uint32_t at = (r.address + column) & 0x3FFFu;
+                const uint8_t c = mem ? mem[at * 2u] : 0, a = mem ? mem[at * 2u + 1u] : 0;
+                const uint32_t back = colors[a >> 4 & (blinks ? 7u : 15u)], fore = blinks && (a & 0x80u) && slow ? back : colors[a & 15u];
+                uint32_t bits = (cell_data[fonts[a >> 3 & 1u] + c * kGlyph + r.scan] >> 16 & 0xFFu) << 1;
+                if ((c & 0xE0u) == 0xC0u && join_lines) bits |= bits >> 1 & 1u; // joins line drawing
+                if ((r.scan == underline && (a & 0x77u) == 1u) || (shown && at == cursor && r.scan >= first && r.scan <= last)) bits = 0x1FF;
+                if (bits == 0u) {
+                    for (uint32_t x = 0; x < dots; ++x) to[x] = back;
+                } else if (bits == 0x1FFu) {
+                    for (uint32_t x = 0; x < dots; ++x) to[x] = fore;
+                } else {
+                    for (uint32_t x = 0; x < dots; ++x) to[x] = bits & 0x100u >> x ? fore : back;
+                }
             }
+            if (pan) memcpy(row_dst, _line_buf.data() + pan, w * sizeof(uint32_t));
         }
-        if (pan) memcpy(row_dst, _line_buf.data() + pan, p.width * sizeof(uint32_t));
+    };
+    if (dirty_bands == ~0ull) {
+        render_rows(0u, h);
+        return;
+    }
+    for (uint64_t rem = dirty_bands; rem;) {
+        const uint32_t b0 = static_cast<uint32_t>(__builtin_ctzll(rem));
+        const uint64_t shifted = rem >> b0;
+        const uint32_t run = (shifted == ~0ull) ? (64u - b0) : static_cast<uint32_t>(__builtin_ctzll(~shifted));
+        rem &= (b0 + run >= 64u) ? 0ull : ~(((uint64_t{1} << run) - 1u) << b0);
+        const uint32_t y0 = b0 * band_h;
+        if (y0 >= h) break;
+        const uint32_t y1 = (b0 + run) * band_h < h ? (b0 + run) * band_h : h;
+        render_rows(y0, y1);
     }
 }
 

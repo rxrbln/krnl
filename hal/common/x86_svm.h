@@ -60,7 +60,8 @@ struct __attribute__((packed, aligned(4096))) SvmVmcb {
     uint32_t clean_bits;         // 0x0C0
     uint32_t pad3;
     uint64_t next_rip;           // 0x0C8
-    uint8_t  pad4a[0x0E0 - 0x0D0];
+    uint8_t  guest_insn_len;     // 0x0D0 (Decode Assists: Number of Bytes Fetched)
+    uint8_t  guest_insn_bytes[15]; // 0x0D1..0x0DF
     uint64_t avic_apic_bar;      // 0x0E0
     uint64_t pad4b;              // 0x0E8
     uint64_t avic_backing_page;  // 0x0F0
@@ -119,6 +120,7 @@ static_assert(__builtin_offsetof(SvmVmcb, exitcode) == 0x070, "VMCB exitcode off
 static_assert(__builtin_offsetof(SvmVmcb, np_enable) == 0x090, "VMCB np_enable offset");
 static_assert(__builtin_offsetof(SvmVmcb, n_cr3) == 0x0B0, "VMCB n_cr3 offset");
 static_assert(__builtin_offsetof(SvmVmcb, next_rip) == 0x0C8, "VMCB next_rip offset");
+static_assert(__builtin_offsetof(SvmVmcb, guest_insn_len) == 0x0D0, "VMCB guest_insn_len offset");
 static_assert(__builtin_offsetof(SvmVmcb, avic_apic_bar) == 0x0E0, "VMCB avic_apic_bar offset");
 static_assert(__builtin_offsetof(SvmVmcb, avic_backing_page) == 0x0F0, "VMCB avic_backing_page offset");
 static_assert(__builtin_offsetof(SvmVmcb, avic_logical_table) == 0x0F8, "VMCB avic_logical_table offset");
@@ -248,6 +250,8 @@ struct AmdSvm {
         uint64_t     tsc_aux = 0;          // guest IA32_TSC_AUX when RDTSCP is passed through
         uint64_t     pending = 0;          // event whose delivery an exit interrupted, as for EVENTINJ
         bool         pending_nmi = false;  // queued NMI deferred until v.pending == 0
+        uint64_t     mmio_cached_rip = 0;  // RIP of last mmio_write_info(..., advance=false) decode
+        uint8_t      mmio_cached_len = 0;  // instruction length cached for single-decode ioeventfd advance
         uint64_t     dr[4]{};
         SvmGuestRegs regs{};
         VirtLapic    lapic{};
@@ -398,6 +402,7 @@ struct AmdSvm {
         for (const uint32_t msr : passed) {
             pass_msr(msrpm, msr);
         }
+        pass_msr_read(msrpm, hw::kMsrTsc);
         iopm_pa = reinterpret_cast<uintptr_t>(iopm);
         msrpm_pa = reinterpret_cast<uintptr_t>(msrpm);
         available = true;
@@ -436,11 +441,10 @@ struct AmdSvm {
         vmcb->intercept_dr = kIntDr0to3;
         // Delivery of #AC and #DB can loop in the CPU forever; a machine check is the host's.
         vmcb->intercept_exc = (1u << hw::kVecDb) | (1u << hw::kVecAc) | (1u << hw::kVecMc);
-        vmcb->intercept_misc1 = kIntIntr | kIntNmi | kIntRdpmc | kIntCr0SelWrite | kIntCpuid | kIntInvd | kIntHlt | kIntInvlpga | kIntIoio | kIntMsr | kIntFerrFreeze | kIntShutdown |
-                                (pause_filter ? kIntPause : 0u);
+        vmcb->intercept_misc1 = kIntIntr | kIntNmi | kIntRdpmc | kIntCr0SelWrite | kIntCpuid | kIntInvd | kIntHlt | kIntInvlpga | kIntIoio | kIntMsr | kIntFerrFreeze | kIntShutdown;
         vmcb->intercept_misc2 = kIntSvmInsns | kIntRdtscp | kIntWbinvd | kIntMonitor;
         if (pause_filter) {
-            vmcb->pause_filter_count = 128u;
+            vmcb->pause_filter_count = 3000u;
             if (pause_filter_thresh) vmcb->pause_filter_thresh = 4096u;
         }
         vmcb->v_tpr_irq = kVintrMasking;
@@ -629,6 +633,7 @@ struct AmdSvm {
         vmcb->interrupt_shadow = 0;
         v.pending = 0;
         v.pending_nmi = false;
+        v.mmio_cached_len = 0;
         if (crx_changed) v.dirty |= kCleanCrx;
         if (dt_changed) v.dirty |= kCleanDt;
         if (seg_changed) v.dirty |= kCleanSeg;
@@ -664,6 +669,8 @@ struct AmdSvm {
     bool run(Vcpu& v, uint32_t cpu, CpuAsids& asids, uint64_t host_vmcb_pa, bool& host_saved,
              uint64_t host_fs_base, uint64_t host_kgs_base, bool has_fsgsbase, abi::VmRun* io, uint64_t* hw_xcr0 = nullptr) {
         auto* vmcb = at<SvmVmcb>(v.vmcb_pa);
+        v.mmio_cached_len = 0;
+        io->exit_flags = 0;
         const bool irqchip = v.vm->irqchip.enabled;
         auto irq_ready = [&] { return (vmcb->rflags & hw::kEflagsIf) != 0 && (vmcb->interrupt_shadow & kShadow) == 0 && v.pending == 0; };
 
@@ -672,16 +679,10 @@ struct AmdSvm {
             vmcb->rip = io->rip;
         }
         if (irqchip) {
-            __atomic_store_n(&v.lapic.waiting, 0u, __ATOMIC_SEQ_CST);
-            __atomic_store_n(&v.lapic.wake, 0u, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&v.lapic.waiting, 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&v.lapic.wake, 0u, __ATOMIC_RELAXED);
             __atomic_store_n(&v.lapic.in_guest, cpu + 1u, __ATOMIC_SEQ_CST);
             (void)v.lapic.take_pv_unhalt();
-            if (!apply_init_sipi(v, vmcb)) {
-                __atomic_store_n(&v.lapic.in_guest, 0u, __ATOMIC_SEQ_CST);
-                io->exit = abi::VmExit{};
-                io->exit.reason = abi::kVmExitHlt;
-                return true;
-            }
         } else {
             const uint64_t in_tpr = (vmcb->v_tpr_irq & ~0xFFULL) | (io->cr8 & 0xFu);
             if (in_tpr != vmcb->v_tpr_irq) {
@@ -762,7 +763,9 @@ struct AmdSvm {
             vmcb->eventinj = v.pending;
             v.pending = 0;
             const bool window = caller_window || lapic_window;
-            const uint32_t new_misc1 = window ? (vmcb->intercept_misc1 | kIntVintr) : (vmcb->intercept_misc1 & ~kIntVintr);
+            const bool want_pause = pause_filter && __atomic_load_n(&v.vm->irqchip.count, __ATOMIC_RELAXED) > 1u;
+            uint32_t new_misc1 = window ? (vmcb->intercept_misc1 | kIntVintr) : (vmcb->intercept_misc1 & ~kIntVintr);
+            new_misc1 = want_pause ? (new_misc1 | kIntPause) : (new_misc1 & ~kIntPause);
             if (new_misc1 != vmcb->intercept_misc1) {
                 vmcb->intercept_misc1 = new_misc1;
                 v.dirty |= kCleanI;
@@ -845,12 +848,19 @@ struct AmdSvm {
         io->rax = vmcb->rax; io->rbx = v.regs.rbx; io->rcx = v.regs.rcx; io->rdx = v.regs.rdx;
         io->rip = vmcb->rip; io->rflags = vmcb->rflags;
         io->cr8 = static_cast<uint8_t>(irqchip ? ((v.lapic.tpr >> 4) & 0xFu) : (vmcb->v_tpr_irq & 0xFu));
+        if ((vmcb->cr4 & hw::kCr4Osxsave) != 0ULL) io->exit_flags |= abi::x86::kVmExitFlagOsxsave;
         out->irq_ready = irq_ready() ? 1u : 0u;
         return true;
     }
 
     bool mmio_write_info(Vcpu& v, uint64_t* out_val, uint8_t* out_size, bool advance) {
         auto* vmcb = at<SvmVmcb>(v.vmcb_pa);
+        if (advance && !out_val && !out_size && v.mmio_cached_len != 0u && v.mmio_cached_rip == vmcb->rip) {
+            const uint8_t len = v.mmio_cached_len;
+            v.mmio_cached_len = 0u;
+            (void)skip_to(v, vmcb, vmcb->rip + len);
+            return true;
+        }
         uint8_t buf[15]{};
         bool mode64 = false, def32 = false;
         const size_t avail = fetch_guest_insn(*v.vm, vmcb, buf, mode64, def32);
@@ -860,7 +870,13 @@ struct AmdSvm {
         const uint64_t gpr_val = (insn.kind == DecodedMmioInsn::Kind::kStoreReg) ? read_gpr(v, vmcb, insn.reg) : 0ULL;
         if (out_val) *out_val = mmio_extract_val(gpr_val, insn);
         if (out_size) *out_size = insn.size;
-        if (advance) (void)skip_to(v, vmcb, vmcb->rip + insn.len);
+        if (advance) {
+            v.mmio_cached_len = 0u;
+            (void)skip_to(v, vmcb, vmcb->rip + insn.len);
+        } else {
+            v.mmio_cached_rip = vmcb->rip;
+            v.mmio_cached_len = insn.len;
+        }
         return true;
     }
 
@@ -889,6 +905,11 @@ private:
     size_t fetch_guest_insn(const Vm& vm, const SvmVmcb* vmcb, uint8_t buf[15], bool& mode64, bool& def32) const {
         mode64 = (vmcb->efer & hw::kEferLma) != 0 && (vmcb->cs.attrib & hw::kSegLong) != 0;
         def32 = !mode64 && (vmcb->cs.attrib & hw::kSegDefault32) != 0;
+        if (decode_assists && vmcb->guest_insn_len > 0u && vmcb->guest_insn_len <= 15u) {
+            const size_t n = vmcb->guest_insn_len;
+            memcpy(buf, vmcb->guest_insn_bytes, n);
+            return n;
+        }
         size_t avail = 0;
         const uint64_t off_mask = def32 ? 0xFFFFFFFFULL : 0xFFFFULL;
         while (avail < 15u) {
@@ -909,36 +930,39 @@ private:
 
     // Handles pending INIT/SIPI from VirtLapic. Returns false if the vCPU is parked in wait-for-SIPI.
     bool apply_init_sipi(Vcpu& v, SvmVmcb* vmcb) {
-        if (__atomic_exchange_n(&v.lapic.pending_init, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        if (__builtin_expect(__atomic_load_n(&v.lapic.pending_init, __ATOMIC_RELAXED) != 0u, 0) &&
+            __atomic_exchange_n(&v.lapic.pending_init, 0u, __ATOMIC_ACQ_REL) != 0u) {
             v.lapic.reset();
             v.lapic.wait_for_sipi = true;
             v.pending = 0;
             v.pending_nmi = false;
         }
-        if (const uint32_t sipi = __atomic_exchange_n(&v.lapic.pending_sipi, 0u, __ATOMIC_ACQ_REL); sipi != 0u) {
-            const uint32_t vec = sipi & 0xFFu;
-            v.lapic.wait_for_sipi = false;
-            vmcb->cs = SvmSegReg{static_cast<uint16_t>(vec << 8), hw::kSegCode16, 0xFFFFu, static_cast<uint64_t>(vec) << 12};
-            vmcb->ds = vmcb->es = vmcb->ss = vmcb->fs = vmcb->gs = SvmSegReg{0, hw::kSegData16, 0xFFFFu, 0};
-            vmcb->gdtr = vmcb->idtr = SvmSegReg{0, 0, 0xFFFFu, 0};
-            vmcb->ldtr = SvmSegReg{0, hw::kSegLdt, 0xFFFFu, 0};
-            vmcb->tr = SvmSegReg{0, hw::kSegTss32, 0xFFFFu, 0};
-            vmcb->cpl = 0;
-            vmcb->cr0 = hw::kCr0Et;
-            vmcb->cr3 = 0;
-            vmcb->cr4 = 0;
-            vmcb->efer = hw::kEferSvme;
-            vmcb->rip = 0;
-            vmcb->rsp = 0;
-            vmcb->rax = 0;
-            vmcb->rflags = hw::kEflagsFixed;
-            vmcb->interrupt_shadow = 0;
-            v.regs = SvmGuestRegs{};
-            v.pending = 0;
-            v.pending_nmi = false;
-            v.flush_tlb = true;
-            v.flush_tlb_global = true;
-            v.dirty |= kCleanCrx | kCleanDt | kCleanSeg;
+        if (__builtin_expect(__atomic_load_n(&v.lapic.pending_sipi, __ATOMIC_RELAXED) != 0u, 0)) {
+            if (const uint32_t sipi = __atomic_exchange_n(&v.lapic.pending_sipi, 0u, __ATOMIC_ACQ_REL); sipi != 0u) {
+                const uint32_t vec = sipi & 0xFFu;
+                v.lapic.wait_for_sipi = false;
+                vmcb->cs = SvmSegReg{static_cast<uint16_t>(vec << 8), hw::kSegCode16, 0xFFFFu, static_cast<uint64_t>(vec) << 12};
+                vmcb->ds = vmcb->es = vmcb->ss = vmcb->fs = vmcb->gs = SvmSegReg{0, hw::kSegData16, 0xFFFFu, 0};
+                vmcb->gdtr = vmcb->idtr = SvmSegReg{0, 0, 0xFFFFu, 0};
+                vmcb->ldtr = SvmSegReg{0, hw::kSegLdt, 0xFFFFu, 0};
+                vmcb->tr = SvmSegReg{0, hw::kSegTss32, 0xFFFFu, 0};
+                vmcb->cpl = 0;
+                vmcb->cr0 = hw::kCr0Et;
+                vmcb->cr3 = 0;
+                vmcb->cr4 = 0;
+                vmcb->efer = hw::kEferSvme;
+                vmcb->rip = 0;
+                vmcb->rsp = 0;
+                vmcb->rax = 0;
+                vmcb->rflags = hw::kEflagsFixed;
+                vmcb->interrupt_shadow = 0;
+                v.regs = SvmGuestRegs{};
+                v.pending = 0;
+                v.pending_nmi = false;
+                v.flush_tlb = true;
+                v.flush_tlb_global = true;
+                v.dirty |= kCleanCrx | kCleanDt | kCleanSeg;
+            }
         }
         return !v.lapic.wait_for_sipi;
     }

@@ -120,7 +120,7 @@ public:
     bool device(uint64_t gpa) const { return in_window(gpa) || _pflash.contains(gpa, 1) || (gpa >= 0xB0000000ull && gpa < 0xB1000000ull) || (gpa >= _vm.ram_low_size() && !_vm.at(gpa, 1)); }
     uint64_t device_load(uint64_t gpa, uint32_t bytes);
     void device_store(uint64_t gpa, uint32_t bytes, uint64_t v);
-    bool port_io(uint16_t port, bool in, uint32_t size, uint32_t& v);
+    bool port_io(uint16_t port, bool in, uint32_t size, uint32_t& v, uint64_t now = 0);
     bool update_window(); // after a change of the VGA's registers
 
     // Interrupts. shorthand and from as an APIC's command has them
@@ -131,7 +131,7 @@ public:
     void fpu_error();
     void mouse_irq(bool on); // of the firmware's mouse driver
     bool tick(uint64_t now, uint64_t& due) { // the timer; true if the 8259A have an interrupt
-        const uint64_t next = __atomic_load_n(&_next_tick_ns, __ATOMIC_ACQUIRE);
+        const uint64_t next = _next_tick_ns.load();
         if (now < next && !__atomic_load_n(&_tick_pending, __ATOMIC_ACQUIRE)) {
             due = next;
             return __atomic_load_n(&_pic_pending, __ATOMIC_ACQUIRE);
@@ -139,9 +139,15 @@ public:
         return tick_slow(now, due);
     }
     void request_tick() { __atomic_store_n(&_tick_pending, true, __ATOMIC_RELEASE); }
-    uint64_t next_tick_ns() const { return __atomic_load_n(&_next_tick_ns, __ATOMIC_ACQUIRE); }
+    uint64_t next_tick_ns() const { return _next_tick_ns.load(); }
     bool pic_pending() const { return __atomic_load_n(&_pic_pending, __ATOMIC_ACQUIRE); }
     bool irq_pending() const { return __atomic_load_n(&_pic_pending, __ATOMIC_ACQUIRE) || __atomic_load_n(&_tick_pending, __ATOMIC_ACQUIRE); }
+    void set_dpmi_int31_hooked(bool hooked) { _dpmi_int31_hooked = hooked; }
+    bool take_port_slept() {
+        const bool s = _port_slept;
+        _port_slept = false;
+        return s;
+    }
     bool take_poll_break() {
         const bool b = _vga_poll_break;
         _vga_poll_break = false;
@@ -168,12 +174,43 @@ private:
     void take_input(int ms); // waiting for it up to ms (-1: until there is some)
     void show_frame(uint64_t now, bool force_poll = false);
     bool in_window(uint64_t gpa) const { return _view == Vga::View::kPlanes && gpa - Vga::kWindow < Vga::kPlane; }
-    bool port_byte(uint16_t port, bool in, uint8_t& v);
-    bool power_io(uint16_t port, bool in, uint32_t size, uint32_t& v);
+    bool port_byte(uint16_t port, bool in, uint8_t& v, uint64_t& now);
+    bool power_io(uint16_t port, bool in, uint32_t size, uint32_t& v, uint64_t& now);
     void set_irq(uint32_t irq, bool on);
     void update_lines();
     uint64_t update_deadlines();
     bool tick_slow(uint64_t now, uint64_t& due);
+
+    // 64-bit atomic timestamp without emitting x87 fildll/fistpll on 32-bit x86 (single-writer seqlock on 32-bit).
+    struct AtomicU64 {
+        uint64_t load() const {
+            if constexpr (sizeof(uintptr_t) == 4) {
+                for (;;) {
+                    const uint32_t s0 = __atomic_load_n(&seq, __ATOMIC_ACQUIRE);
+                    if (s0 & 1u) continue;
+                    const uint32_t l = lo, h = hi;
+                    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                    if (__atomic_load_n(&seq, __ATOMIC_RELAXED) == s0) return (static_cast<uint64_t>(h) << 32) | l;
+                }
+            } else {
+                return __atomic_load_n(&val, __ATOMIC_ACQUIRE);
+            }
+        }
+        void store(uint64_t v) {
+            if constexpr (sizeof(uintptr_t) == 4) {
+                const uint32_t s = __atomic_load_n(&seq, __ATOMIC_RELAXED);
+                __atomic_store_n(&seq, s + 1u, __ATOMIC_RELAXED);
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+                lo = static_cast<uint32_t>(v);
+                hi = static_cast<uint32_t>(v >> 32);
+                __atomic_store_n(&seq, s + 2u, __ATOMIC_RELEASE);
+            } else {
+                __atomic_store_n(&val, v, __ATOMIC_RELEASE);
+            }
+        }
+        alignas(8) uint64_t val = 0;
+        uint32_t seq = 0, lo = 0, hi = 0;
+    };
 
     Vm& _vm;
     Console& _console;
@@ -206,8 +243,10 @@ private:
     uint32_t _vga_poll_count = 0;
     uint8_t _vga_poll_seen = 0;
     bool _vga_poll_retrace = false, _vga_poll_break = false;
+    bool _ioapic_timer_masked = true, _dpmi_int31_hooked = false, _port_slept = false;
+    uint32_t _ioapic_sel = 0;
     uint64_t _next_frame = kNever, _next_text_poll = 0;
-    alignas(8) uint64_t _next_tick_ns = 0;
+    AtomicU64 _next_tick_ns{};
     uint32_t _tsc_khz = 0, _cycles_per_ms = 0;
     uint64_t _joy_start = 0;
     uint8_t _lpt_data = 0x80, _lpt_ctrl = 0x0C;

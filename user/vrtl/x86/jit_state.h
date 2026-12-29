@@ -46,8 +46,8 @@ struct JitState {
         void (*code)(JitState*) = nullptr;
     };
     static_assert(sizeof(Dispatch) == 2 * sizeof(uintptr_t));
-    // Return address predictor stack (16 entries = 256 B in L1): stores expected return tag + link-slot pointer.
-    static constexpr uint32_t kRasSize = 16;
+    // Return address predictor stack (32 entries = 512 B in L1): stores expected return tag + link-slot pointer.
+    static constexpr uint32_t kRasSize = 32;
     struct RasEntry {
         uintptr_t tag = ~uintptr_t{0};
         void (**slot)(JitState*) = nullptr;

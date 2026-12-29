@@ -1686,7 +1686,10 @@ int32_t handle_shm_clone(Task* t, const abi::Sqe& sqe) {
                     ++pg;
                 }
             }
-            if (changed) tlb_shootdown_broadcast(p.aspace);
+            if (changed) {
+                invalidate_pinned_rings(p, sr->va, sr->va + static_cast<hal::VirtAddr>(sr->pages) * page_sz);
+                tlb_shootdown_broadcast(p.aspace);
+            }
         }
     }
     vm_cow_protect_shm(src_id);
@@ -1694,14 +1697,20 @@ int32_t handle_shm_clone(Task* t, const abi::Sqe& sqe) {
 }
 
 void invalidate_pinned_rings(Task& leader, hal::VirtAddr start, hal::VirtAddr end) {
-    __atomic_fetch_add(&leader.page_changes, 1u, __ATOMIC_RELEASE);
     auto drop = [&](Task& t) {
-        if (t.pinned_ring_ptr == nullptr || t.pinned_ring_va + sizeof(abi::IoRing) <= start || t.pinned_ring_va >= end) return;
-        t.pinned_ring_ptr = nullptr;
-        t.pinned_ring_va = 0;
+        if (t.pinned_ring_ptr != nullptr &&
+            t.pinned_ring_va + sizeof(abi::IoRing) > start && t.pinned_ring_va < end) {
+            __atomic_store_n(&t.pinned_ring_ptr, static_cast<abi::IoRing*>(nullptr), __ATOMIC_RELEASE);
+            t.pinned_ring_va = 0;
+        }
+        if (t.call_pin_cache_kptr != nullptr &&
+            t.call_pin_cache_va + t.call_pin_cache_len > start && t.call_pin_cache_va < end) {
+            t.call_pin_cache_kptr = nullptr;
+        }
     };
     drop(leader);
     for_threads(leader, drop);
+    __atomic_fetch_add(&leader.page_changes, 1u, __ATOMIC_SEQ_CST);
 }
 
 int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
@@ -3581,14 +3590,6 @@ bool fault_was_raced(Task* t, hal::VirtAddr page_va) {
 }
 
 namespace {
-struct CallPinCache {
-    const Task* t;
-    void* kptr;
-    uint32_t page_changes;
-};
-constexpr size_t kCallPinCacheCap = 256u;
-CallPinCache g_call_pin_cache[kCallPinCacheCap]{};
-
 bool fault_user_range_pin(Task* t, hal::VirtAddr va, size_t len, bool for_write,
                           hal::PhysAddr* out_pa, uint32_t* out_flags) {
     if (!t || len == 0) return false;
@@ -3637,13 +3638,10 @@ bool fault_user_range_pin(Task* t, hal::VirtAddr va, size_t len, bool for_write,
 } // namespace
 
 void* call_pin_kptr(Task* t) {
-    if (!t || t->call_pin_va == 0) return nullptr;
-    const hal::CpuId cpu = current_cpu();
-    if (cpu >= kCallPinCacheCap) return nullptr;
-    const CallPinCache& c = g_call_pin_cache[cpu];
-    if (c.t != t || c.kptr == nullptr) return nullptr;
-    if (__atomic_load_n(&process_of(t).page_changes, __ATOMIC_ACQUIRE) != c.page_changes) return nullptr;
-    return c.kptr;
+    if (!t || t->call_pin_va == 0 || t->call_pin_cache_kptr == nullptr) return nullptr;
+    if (t->call_pin_cache_va != t->call_pin_va || t->call_pin_cache_len != t->call_pin_len) return nullptr;
+    if (__atomic_load_n(&process_of(t).page_changes, __ATOMIC_ACQUIRE) != t->call_pin_cache_gen) return nullptr;
+    return t->call_pin_cache_kptr;
 }
 
 CallPin::CallPin(Task* t, hal::VirtAddr va, size_t len) : t_(t) {
@@ -3654,6 +3652,17 @@ CallPin::CallPin(Task* t, hal::VirtAddr va, size_t len) : t_(t) {
         err_ = abi::kErrBusy;
         return;
     }
+    Task& leader = process_of(t);
+    const uint32_t cur_gen = __atomic_load_n(&leader.page_changes, __ATOMIC_ACQUIRE);
+    if (t->call_pin_cache_kptr != nullptr &&
+        t->call_pin_cache_va == va &&
+        t->call_pin_cache_len == static_cast<uint32_t>(len) &&
+        t->call_pin_cache_gen == cur_gen) {
+        t->call_pin_va = va;
+        t->call_pin_len = static_cast<uint32_t>(len);
+        held_ = true;
+        return;
+    }
     hal::PhysAddr pa = 0;
     uint32_t hw_flags = 0;
     if (!fault_user_range_pin(t, va, len, true, &pa, &hw_flags)) {
@@ -3662,28 +3671,28 @@ CallPin::CallPin(Task* t, hal::VirtAddr va, size_t len) : t_(t) {
     }
     t->call_pin_va = va;
     t->call_pin_len = static_cast<uint32_t>(len);
-    const hal::CpuId cpu = current_cpu();
-    if (cpu < kCallPinCacheCap) {
-        const uint32_t page_sz = g_boot->page_size;
-        const hal::VirtAddr page_off = va & static_cast<hal::VirtAddr>(page_sz - 1u);
-        void* kptr = nullptr;
-        if (page_off + len <= page_sz && pa != 0 &&
-            (hw_flags & (hal::kMapWrite | hal::kMapProtNone | hal::kMapDevice)) == hal::kMapWrite &&
-            (!kern::PageHeap::high_mem || pa < kern::PageHeap::high_mem) &&
-            g_pmm.ref_count(pa) != 0u) {
-            kptr = static_cast<uint8_t*>(kern::PageHeap::ptr(pa)) + page_off;
-        }
-        g_call_pin_cache[cpu] = CallPinCache{t, kptr, __atomic_load_n(&process_of(t).page_changes, __ATOMIC_ACQUIRE)};
+    const uint32_t page_sz = g_boot->page_size;
+    const hal::VirtAddr page_off = va & static_cast<hal::VirtAddr>(page_sz - 1u);
+    void* kptr = nullptr;
+    if (page_off + len <= page_sz && pa != 0 &&
+        (hw_flags & (hal::kMapWrite | hal::kMapProtNone | hal::kMapDevice)) == hal::kMapWrite &&
+        (!kern::PageHeap::high_mem || pa < kern::PageHeap::high_mem) &&
+        g_pmm.ref_count(pa) != 0u) {
+        kptr = static_cast<uint8_t*>(kern::PageHeap::ptr(pa)) + page_off;
+    }
+    if (kptr != nullptr) {
+        t->call_pin_cache_va = va;
+        t->call_pin_cache_len = static_cast<uint32_t>(len);
+        t->call_pin_cache_gen = __atomic_load_n(&leader.page_changes, __ATOMIC_ACQUIRE);
+        t->call_pin_cache_kptr = kptr;
+    } else {
+        t->call_pin_cache_kptr = nullptr;
     }
     held_ = true;
 }
 
 CallPin::~CallPin() {
     if (held_) {
-        const hal::CpuId cpu = current_cpu();
-        if (cpu < kCallPinCacheCap && g_call_pin_cache[cpu].t == t_) {
-            g_call_pin_cache[cpu] = CallPinCache{};
-        }
         t_->call_pin_va = 0, t_->call_pin_len = 0;
     }
 }

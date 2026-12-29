@@ -77,7 +77,7 @@ struct Region {
 #if defined(__ia64__)
     void* desc[2]{}; // official function descriptor { entry_ip, gp }
 #endif
-    uint32_t changed = 0, wait = 0, entries = 0, retries = 0, rejit_gen = 0; // how often its code has, requests until retranslate, tier-1 entries, direct-RAM bailouts, and async re-JIT generation
+    uint32_t changed = 0, wait = 0, entries = 0, retries = 0, rejit_gen = 0, patch_checked_gen = 0; // how often its code has, requests until retranslate, tier-1 entries, direct-RAM bailouts, async re-JIT generation, and last pending PatchLink scan generation
     uint64_t executed = 0;
     uint8_t tier = 0;
     bool no_bail = false, has_loop = false, in_non_global = false, rejit_pending = false;
@@ -226,10 +226,17 @@ public:
     static uint64_t tier3_threshold(const Region& r) { return r.has_loop ? kTier3LoopInsns : kTier3Insns; }
     void account(Region& entry, const Region* last, uint32_t insns) {
         if (__builtin_expect(__atomic_load_n(&_rejit_ready, __ATOMIC_ACQUIRE) != 0, 0)) install_completed();
-        Region& r = last ? *const_cast<Region*>(last) : entry;
-        r.executed += insns;
-        if (r.tier == 1 && !r.rejit_pending && r.executed >= tier2_threshold(r)) evict_dispatch(r);
-        else if (r.tier == 2 && !r.rejit_pending && r.executed >= tier3_threshold(r)) evict_dispatch(r);
+        auto credit = [&](Region& r, uint32_t add) {
+            r.executed += add;
+            if (r.tier == 1 && !r.rejit_pending && r.executed >= tier2_threshold(r)) evict_dispatch(r);
+            else if (r.tier == 2 && !r.rejit_pending && r.executed >= tier3_threshold(r)) evict_dispatch(r);
+        };
+        if (last && last != &entry) {
+            credit(*const_cast<Region*>(last), insns);
+            credit(entry, insns >> 1);
+        } else {
+            credit(entry, insns);
+        }
     }
     uintptr_t dispatch_tag_for(uint64_t base, uint32_t limit, const JitShape& shape);
     void register_dispatch(const Region& r, uint32_t cs_limit);
@@ -249,6 +256,10 @@ public:
         if (r->tier == 2 && !r->rejit_pending && r->executed >= tier3_threshold(*r)) return nullptr; // promote to Tier 3 via enter()
         if (!r->no_bail && !r->rejit_pending && (r->shape.direct & 3u) == 3u && r->retries >= 16u) return nullptr; // recompile with inline slow calls via enter()
         set_dispatch(r->rip, r->base + r->rip, shape.mode == 8 ? static_cast<uintptr_t>(r->rip) : (state.dispatch_tag | static_cast<uintptr_t>(r->rip)), r->code);
+        if (__builtin_expect(_pending_patch_links != 0 && r->patch_checked_gen != _patch_pending_gen, 0)) {
+            patch_links_for(*r);
+            r->patch_checked_gen = _patch_pending_gen;
+        }
         state.region = r;
         state.budget = r->tier >= 2 ? hot_budget_val : budget_val;
         state.failed = 0;
@@ -283,6 +294,7 @@ public:
     void switch_cr3();
     uint32_t translate_gen() const { return _translate_gen; }
     void invalidate_page(uint64_t gpa);
+    void invalidate_page_range(uint64_t gpa, uint32_t bytes);
     void invalidate_range(uint64_t gpa, uint64_t bytes) {
         if (_regions.empty() || !bytes) return;
         for (uint64_t done = 0; done < bytes;) {
@@ -290,7 +302,10 @@ public:
             const uint32_t off = static_cast<uint32_t>(cur & (kPage - 1u));
             const uint64_t rem = bytes - done;
             const uint32_t chunk = rem < kPage - off ? static_cast<uint32_t>(rem) : kPage - off;
-            if (has_code_bytes(cur, chunk)) invalidate_page(cur);
+            if (has_code_bytes(cur, chunk)) {
+                if (chunk == kPage) invalidate_page(cur);
+                else invalidate_page_range(cur, chunk);
+            }
             done += chunk;
         }
     }
@@ -441,6 +456,8 @@ private:
     std::vector<void (**)(JitState*)> _installed_rejit_links{};
     std::vector<IcSlot*> _installed_rejit_ics{};
     uint32_t _clear_gen = 1;
+    uint32_t _pending_patch_links = 0;
+    uint32_t _patch_pending_gen = 1;
     uint32_t _rejit_ready = 0;
     uint32_t _hot_arena_full = 0;
     bool _rejit_worker_started = false, _rejit_worker_failed = false, _rejit_stop = false, _rejit_busy = false;

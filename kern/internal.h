@@ -625,6 +625,10 @@ struct Task {
     hal::VirtAddr entered_ring_va; // of an unpinned ring while its calls run: not swapped out
     hal::VirtAddr call_pin_va;     // a result the current call writes after its effect (CallPin): not swapped out
     uint32_t call_pin_len;
+    hal::VirtAddr call_pin_cache_va;
+    uint32_t call_pin_cache_len;
+    uint32_t call_pin_cache_gen;   // matches process_of(this).page_changes
+    void* call_pin_cache_kptr;
     abi::IoRing* pinned_ring_ptr;
     char name[16];
     // Runtime-sized per-task strings (released by release_task_strings()):
@@ -844,6 +848,24 @@ struct ReadyQueue {
     uint32_t tail = 0;
 };
 
+constexpr size_t kPerfOpMax = 80;
+constexpr size_t kPerfVmOps = 12;
+constexpr size_t kPerfVmExits = 16;
+constexpr size_t kPerfVmIoSlots = 32;
+constexpr size_t kPerfVmMmioSlots = 16;
+
+struct PerfVmIoSlot {
+    uint16_t port;
+    uint8_t is_in;
+    uint8_t used;
+    uint32_t count;
+};
+struct PerfVmMmioSlot {
+    uint64_t page;
+    uint32_t count;
+    uint32_t used;
+};
+
 struct alignas(64) PerCpu {
     volatile uint32_t need_resched = 0; // in a cache line of its own, a sleeping CPU may watch it
     volatile uint32_t watching = 0;     // it does: a write wakes it, no IPI needed
@@ -899,6 +921,14 @@ struct alignas(64) PerCpu {
     uint64_t reg_val = 0;
     kern::Vec<abi::TraceRecord> trace_records;
     uint64_t trace_written = 0;
+    // Non-atomic per-CPU VM perf counters (summed on /proc/perf read).
+    uint64_t vm_entries = 0;
+    uint32_t vm_ops[kPerfVmOps]{};
+    uint32_t vm_exits[kPerfVmExits]{};
+    PerfVmIoSlot vm_io[kPerfVmIoSlots]{};
+    uint32_t vm_io_overflow = 0;
+    PerfVmMmioSlot vm_mmio[kPerfVmMmioSlots]{};
+    uint32_t vm_mmio_overflow = 0;
 };
 
 // /proc/perf PC sampling: "on [samples]" arms it, each tick records PC, caller/cs, and mode (1=user, 2=kernel, 3=guest).
@@ -908,24 +938,6 @@ struct PcSample {
     uint8_t mode;
 };
 constexpr size_t kPcDefaultSamples = 1u << 16;
-
-constexpr size_t kPerfOpMax = 80;
-constexpr size_t kPerfVmOps = 12;
-constexpr size_t kPerfVmExits = 16;
-constexpr size_t kPerfVmIoSlots = 32;
-constexpr size_t kPerfVmMmioSlots = 16;
-
-struct PerfVmIoSlot {
-    uint16_t port;
-    uint8_t is_in;
-    uint8_t used;
-    uint32_t count;
-};
-struct PerfVmMmioSlot {
-    uint64_t page;
-    uint32_t count;
-    uint32_t used;
-};
 
 class KernLockGuard {
 public:
@@ -1226,6 +1238,7 @@ struct VcpuObject {
     uint32_t entries; // of such a CPU
     uint32_t resumer; // slot + 1 of the task whose kVmRun the kernel holds or repeats (VMs with an interrupt controller)
     uint64_t limit_at; // of that kVmRun: the time of its limit_us, 0 for none
+    uint64_t limit_tick; // tick-based deadline for limit_us >= 10000us, 0 for none
 };
 struct VmLazyRange { // memory of a kShmLazy object in a guest
     uint64_t gpa;

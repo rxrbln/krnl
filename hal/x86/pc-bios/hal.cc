@@ -679,9 +679,9 @@ void init_paging_pse() {
     if (max_leaf >= 1u) {
         uint32_t a1 = 1u, b1 = 0, c1 = 0, d1 = 0;
         asm volatile("cpuid" : "+a"(a1), "=b"(b1), "=c"(c1), "=d"(d1));
-        if (d1 & (1u << 1)) { // CPUID.1:EDX[1] = VME (Virtual-8086 Mode Extensions)
+        if (d1 & (1u << 1)) { // CPUID.1:EDX[1] = VME (Virtual-8086 Mode Extensions + PVI)
             g_has_vme = true;
-            cr4_bits |= static_cast<uint32_t>(hw::kCr4Vme);
+            cr4_bits |= static_cast<uint32_t>(hw::kCr4Vme) | (1u << 1); // CR4.VME | CR4.PVI
         }
         if ((d1 & (1u << 24)) && (d1 & (1u << 25))) { // FXSR + SSE
             g_has_fxsr = true;
@@ -2590,7 +2590,6 @@ bool vm86_set_regs_op(Vm86Vm& vm, const abi::VmRegs& in) {
     vm.regs.gs  = in.gs.selector;
     vm.vif = (in.rflags & 0x200ULL) != 0ULL;
     vm.sti_shadow = false;
-    vm.cached_ldt_gen = 0u;
     // Hardware VM86 always runs with VM=1, IF=1 (so host IRQs work), IOPL=0 (so I/O & flags trap).
     vm.regs.eflags = (static_cast<uint32_t>(in.rflags) & kEflagsRing3) | kEflagsFixed | kEflagsIf | (vm.protected_mode ? 0u : kEflagsVm);
     return true;
@@ -2733,16 +2732,23 @@ uint32_t vm86_emulate_pm_gp(Vm86Vm& vm, abi::VmExit* out) {
         cs_attrib = cs.attrib;
     }
     if (!(cs_attrib & 0x80u) || !(cs_attrib & 8u) || vm.regs.eip > cs_limit) return 0u;
+    uint32_t cached_lin_page = ~0u;
+    const uint8_t* cached_page = nullptr;
     auto read_code = [&](uint32_t off, uint8_t& b) -> bool {
         if (off > cs_limit - vm.regs.eip) return false;
         const uint64_t lin64 = static_cast<uint64_t>(cs_base) + vm.regs.eip + off;
         if (lin64 >= kVmLdt) return false;
         const uint32_t lin = static_cast<uint32_t>(lin64);
-        const uint32_t* pte = vm_pte(vm, lin);
-        if (!pte || (*pte & (kPteP | kPteU)) != (kPteP | kPteU)) return false;
-        const uintptr_t page = phys_ptr(*pte & ~0xFFFu);
-        if (!page) return false;
-        b = reinterpret_cast<const uint8_t*>(page)[lin & 0xFFFu];
+        const uint32_t lin_page = lin & ~0xFFFu;
+        if (lin_page != cached_lin_page) {
+            const uint32_t* pte = vm_pte(vm, lin);
+            if (!pte || (*pte & (kPteP | kPteU)) != (kPteP | kPteU)) return false;
+            const uintptr_t page = phys_ptr(*pte & ~0xFFFu);
+            if (!page) return false;
+            cached_lin_page = lin_page;
+            cached_page = reinterpret_cast<const uint8_t*>(page);
+        }
+        b = cached_page[lin & 0xFFFu];
         return true;
     };
     const bool d32 = (cs_attrib & hw::kSegDefault32) != 0;
@@ -2780,6 +2786,52 @@ uint32_t vm86_emulate_pm_gp(Vm86Vm& vm, abi::VmExit* out) {
     vm.sti_shadow = false;
     vm.regs.eip = (vm.regs.eip + len) & (d32 ? ~0u : 0xFFFFu);
     return 2u;
+}
+
+// Fast-path DPMI INT 31h AX=0900h..0902h (Get/Disable/Enable Virtual Interrupt State) in ring-3 protected mode.
+bool vm86_emulate_dpmi_int31_vif(Vm86Vm& vm, uint32_t ax) {
+    if (vm.regs.eflags & hw::kEflagsTf) return false;
+    uint32_t cs_base = 0, cs_limit = 0;
+    uint16_t cs_attrib = 0;
+    if (vm.cached_ldt_gen == vm.ldt_gen && vm.cached_sel[0] == vm.regs.cs) {
+        cs_base = vm.cached_cs_base;
+        cs_limit = vm.cached_cs_limit;
+        cs_attrib = vm.cached_cs_attrib;
+    } else {
+        const abi::VmSeg cs = vm_segment(vm, vm.regs.cs);
+        cs_base = static_cast<uint32_t>(cs.base);
+        cs_limit = cs.limit;
+        cs_attrib = cs.attrib;
+    }
+    if (!(cs_attrib & 0x80u) || !(cs_attrib & 8u) || vm.regs.eip > cs_limit || (cs_limit - vm.regs.eip) < 1u) return false;
+    const uint64_t lin0_64 = static_cast<uint64_t>(cs_base) + vm.regs.eip;
+    if (lin0_64 + 1u >= kVmLdt) return false;
+    const uint32_t lin0 = static_cast<uint32_t>(lin0_64);
+    const uint32_t* pte0 = vm_pte(vm, lin0);
+    if (!pte0 || (*pte0 & (kPteP | kPteU)) != (kPteP | kPteU)) return false;
+    const uintptr_t page0 = phys_ptr(*pte0 & ~0xFFFu);
+    if (!page0) return false;
+    if (reinterpret_cast<const uint8_t*>(page0)[lin0 & 0xFFFu] != 0xCDu) return false;
+    uint8_t b1 = 0;
+    if ((lin0 & 0xFFFu) != 0xFFFu) {
+        b1 = reinterpret_cast<const uint8_t*>(page0)[(lin0 & 0xFFFu) + 1u];
+    } else {
+        const uint32_t* pte1 = vm_pte(vm, lin0 + 1u);
+        if (!pte1 || (*pte1 & (kPteP | kPteU)) != (kPteP | kPteU)) return false;
+        const uintptr_t page1 = phys_ptr(*pte1 & ~0xFFFu);
+        if (!page1) return false;
+        b1 = reinterpret_cast<const uint8_t*>(page1)[0];
+    }
+    if (b1 != 0x31u) return false;
+    const uint32_t prev = vm.vif ? 1u : 0u;
+    vm.regs.eax = (vm.regs.eax & ~0xFFu) | prev;
+    if (ax == 0x0900u) vm.vif = false;
+    else if (ax == 0x0901u) vm.vif = true;
+    vm.sti_shadow = false;
+    vm.regs.eflags &= ~static_cast<uint32_t>(hw::kEflagsCf);
+    const bool d32 = (cs_attrib & hw::kSegDefault32) != 0;
+    vm.regs.eip = (vm.regs.eip + 2u) & (d32 ? ~0u : 0xFFFFu);
+    return true;
 }
 
 // Emulates privileged 0F-prefixed system instructions that trap with #GP in real-mode VM86 (e.g. MOV r32, CR0 in CPU detection, INVD/WBINVD, RDMSR/WRMSR).
@@ -2856,7 +2908,7 @@ uint32_t vm86_emulate_rm_system(Vm86Vm& vm, abi::VmExit* out) {
 }
 
 // Runs the guest up to an exit for the caller, with interrupts of the host open.
-bool vm86_run(Vm86Vm& vm, bool window, bool trap_dpmi_ints, abi::VmExit* out) {
+bool vm86_run(Vm86Vm& vm, bool window, bool trap_dpmi_ints, bool fast_dpmi_int31, abi::VmExit* out) {
     Cpu& me = this_cpu();
     uint32_t host_cr3 = 0;
     asm volatile("mov %%cr3, %0" : "=r"(host_cr3));
@@ -2916,7 +2968,7 @@ bool vm86_run(Vm86Vm& vm, bool window, bool trap_dpmi_ints, abi::VmExit* out) {
         const bool shadow_step = window && vm.vif && vm.sti_shadow && !(vm.regs.eflags & hw::kEflagsTf);
         uint32_t enter_eflags = (vm.regs.eflags & kEflagsRing3) | kEflagsFixed | kEflagsIf | (real ? kEflagsVm : 0u);
         if (shadow_step) enter_eflags |= static_cast<uint32_t>(hw::kEflagsTf);
-        if (real && g_has_vme) {
+        if (g_has_vme) {
             if (vm.vif) enter_eflags |= static_cast<uint32_t>(hw::kEflagsVif);
             if (window && !vm.vif) enter_eflags |= static_cast<uint32_t>(hw::kEflagsVip);
         }
@@ -2965,7 +3017,7 @@ bool vm86_run(Vm86Vm& vm, bool window, bool trap_dpmi_ints, abi::VmExit* out) {
         vm.regs.ds  = (real ? f->vm86_ds : f->ds) & 0xFFFFu;
         vm.regs.fs  = (real ? f->vm86_fs : f->fs) & 0xFFFFu;
         vm.regs.gs  = (real ? f->vm86_gs : f->gs) & 0xFFFFu;
-        if (real && g_has_vme) vm.vif = (f->eflags & hw::kEflagsVif) != 0;
+        if (g_has_vme) vm.vif = (f->eflags & hw::kEflagsVif) != 0;
         vm.regs.eflags = (f->eflags & kEflagsRing3) | kEflagsFixed | kEflagsIf | (real ? kEflagsVm : 0u);
 
         if (shadow_step && f->vector == hw::kVecDb) {
@@ -3008,6 +3060,16 @@ bool vm86_run(Vm86Vm& vm, bool window, bool trap_dpmi_ints, abi::VmExit* out) {
                 const uint32_t emu = vm86_emulate_pm_gp(vm, out);
                 if (emu == 1u) continue;
                 if (emu == 2u) return true;
+            }
+            if (fast_dpmi_int31 && f->vector == kVecGp && f->error_code == ((0x31u << 3) | 2u)) {
+                const uint32_t ax = vm.regs.eax & 0xFFFFu;
+                if (ax >= 0x0900u && ax <= 0x0902u && vm86_emulate_dpmi_int31_vif(vm, ax)) {
+                    if (vm.vif && window) {
+                        out->reason = abi::kVmExitIntr;
+                        return true;
+                    }
+                    continue;
+                }
             }
             out->reason = abi::kVmExitFault;
             out->mmio_gpa = f->vector;
@@ -3059,7 +3121,14 @@ bool vm86_run_op(Vm86Vm& vm, abi::VmRun* run) {
     if (me.tr_truncated) restore_tss_limit(me);
     static_assert(kGdtTls * 8u == 0x40u);
     const GdtEntry saved_gdt8 = me.gdt[kGdtTls];
-    if (vm.protected_mode) set_gdt_entry(me.gdt[kGdtTls], 0x400u, 0xFFFFu, 0xF2u, 0x00u); // DPMI BDA selector 0040h
+    if (vm.protected_mode) {
+        // Ensure host %fs/%gs are 0 before entering the VM86 loop so trap.S can skip loading 0.
+        uint16_t cur_fs = 0, cur_gs = 0;
+        asm volatile("mov %%fs, %0; mov %%gs, %1" : "=r"(cur_fs), "=r"(cur_gs));
+        if (cur_fs != 0u) asm volatile("mov %w0, %%fs" : : "r"(0u));
+        if (cur_gs != 0u) asm volatile("mov %w0, %%gs" : : "r"(0u));
+        set_gdt_entry(me.gdt[kGdtTls], 0x400u, 0xFFFFu, 0xF2u, 0x00u); // DPMI BDA selector 0040h
+    }
     const bool load_ldt = vm.protected_mode && vm.descriptors != 0u;
     if (load_ldt) {
         const uint32_t limit = vm.descriptors * 8u - 1u;
@@ -3069,10 +3138,13 @@ bool vm86_run_op(Vm86Vm& vm, abi::VmRun* run) {
         }
         asm volatile("lldt %w0" : : "r"(kGdtLdt * 8u));
     }
-    const bool ok = vm86_run(vm, (run->flags & abi::kVmRunIrqWindow) != 0, (run->flags & abi::kVmRunTrapDpmiInts) != 0, &run->exit);
+    const bool ok = vm86_run(vm, (run->flags & abi::kVmRunIrqWindow) != 0,
+                             (run->flags & abi::kVmRunTrapDpmiInts) != 0,
+                             (run->flags & abi::kVmRunFastDpmiInt31) != 0, &run->exit);
     if (vm.protected_mode) {
         // Clear guest LDT/BDA selectors from %fs/%gs before clearing LDTR or restoring kGdtTls.
-        asm volatile("xor %%eax, %%eax; mov %%ax, %%fs; mov %%ax, %%gs" ::: "eax");
+        if (vm.regs.fs != 0u) asm volatile("mov %w0, %%fs" : : "r"(0u));
+        if (vm.regs.gs != 0u) asm volatile("mov %w0, %%gs" : : "r"(0u));
         if (load_ldt) asm volatile("lldt %w0" : : "r"(0u));
         me.gdt[kGdtTls] = saved_gdt8;
     }

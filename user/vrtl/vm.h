@@ -62,9 +62,9 @@ public:
             uint8_t* hit = nullptr;
             bool straddle = false;
             for (uint32_t i = 0; i < count; ++i) {
-                const uint64_t sgpa = __atomic_load_n(&_shown[i].gpa, __ATOMIC_RELAXED);
-                const uint64_t sbytes = __atomic_load_n(&_shown[i].bytes, __ATOMIC_RELAXED);
-                uint8_t* const shost = __atomic_load_n(&_shown[i].host, __ATOMIC_RELAXED);
+                const uint64_t sgpa = _shown[i].gpa;
+                const uint64_t sbytes = _shown[i].bytes;
+                uint8_t* const shost = _shown[i].host;
                 if (gpa >= sgpa && gpa - sgpa < sbytes) {
                     if (bytes <= sbytes - (gpa - sgpa)) hit = shost + (gpa - sgpa);
                     else straddle = true;
@@ -143,6 +143,8 @@ public:
 
     // From any thread, each with its own ring
     int32_t call(abi::IoRing& ring, abi::VmOp op, void* arg, uint64_t aux0, uint64_t aux1 = 0, uint64_t aux2 = 0);
+    int32_t run_with_regs(abi::IoRing& ring, uint32_t vcpu, const abi::x86::VmRegs& regs, abi::x86::VmRun& r);
+    int32_t run_with_regs(uint32_t vcpu, const abi::x86::VmRegs& regs, abi::x86::VmRun& r);
     bool add_vcpu();
     void kick(uint32_t vcpu);
     // The interrupt controller of the kernel, as the architecture has it, and the level of one of its interrupts

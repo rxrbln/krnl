@@ -133,6 +133,7 @@ void set_task_id(Task& t, uint32_t id) {
     t.ring_result_due = false;
     t.entered_ring_va = 0;
     t.call_pin_va = 0, t.call_pin_len = 0;
+    t.call_pin_cache_va = 0, t.call_pin_cache_len = 0, t.call_pin_cache_gen = 0, t.call_pin_cache_kptr = nullptr;
     t.id_next = g_id_heads[id & g_id_mask];
     g_id_heads[id & g_id_mask] = t.slot + 1u;
     t.id_linked = true;
@@ -513,7 +514,7 @@ void limit_timer(uint64_t at) {
         const uint64_t freq = g_boot->timer_freq_hz;
         if (freq != cached_freq) {
             cached_freq = freq;
-            cached_slop = freq / 1'000'000ULL;
+            cached_slop = freq / 31250ULL; // ~32 us slop to avoid timer-reprogramming jitter
         }
         if (pc.timer_at - at > cached_slop) set_timer(pc, at);
     }
@@ -1278,6 +1279,10 @@ void reap_task(Task& child) {
     child.batch_ready = false;
     child.pinned_ring_ptr = nullptr;
     child.pinned_ring_va = 0;
+    child.call_pin_cache_kptr = nullptr;
+    child.call_pin_cache_va = 0;
+    child.call_pin_cache_len = 0;
+    child.call_pin_cache_gen = 0;
     child.opening_fifo = 0;
     child.fifo_ino = 0;
     child.pending_open_inode = 0;
@@ -1293,6 +1298,7 @@ void reap_task(Task& child) {
             if (vm.vcpus[vi].resumer == tag) {
                 vm.vcpus[vi].resumer = 0;
                 vm.vcpus[vi].limit_at = 0;
+                vm.vcpus[vi].limit_tick = 0;
             }
         }
     }
@@ -2427,6 +2433,10 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     invalidate_pinned_rings(*parent, 0, ~hal::VirtAddr{0}); // their pages become copy-on-write
     child.pinned_ring_ptr = nullptr;
     child.pinned_ring_va = 0;
+    child.call_pin_cache_kptr = nullptr;
+    child.call_pin_cache_va = 0;
+    child.call_pin_cache_len = 0;
+    child.call_pin_cache_gen = 0;
     child.aspace = aspace;
     set_task_id(child, new_task_id());
     child.parent_tid = parent->pid;
@@ -2742,8 +2752,11 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
 
 int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     Task& p = process_of(t);
-    t->pinned_ring_ptr = nullptr;
+    __atomic_store_n(&t->pinned_ring_ptr, static_cast<abi::IoRing*>(nullptr), __ATOMIC_RELEASE);
     t->pinned_ring_va = 0;
+    t->call_pin_cache_kptr = nullptr;
+    p.call_pin_cache_kptr = nullptr;
+    __atomic_fetch_add(&p.page_changes, 1u, __ATOMIC_SEQ_CST);
     const bool from_elf_buf = (sqe.op_flags & abi::kSpawnElfBuf) != 0;
     DynamicElfStage elf_stage;
     const uint8_t* elf_data = nullptr;
@@ -2862,8 +2875,10 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     }
     // The caller was another thread: the leader runs the program, the caller ends.
     t->aspace = new_aspace;
-    p.pinned_ring_ptr = nullptr;
+    __atomic_store_n(&p.pinned_ring_ptr, static_cast<abi::IoRing*>(nullptr), __ATOMIC_RELEASE);
     p.pinned_ring_va = 0;
+    p.call_pin_cache_kptr = nullptr;
+    __atomic_fetch_add(&p.page_changes, 1u, __ATOMIC_SEQ_CST);
     p.ending = false;
     stop_thread(*t);
     p.set_state(TaskState::kRunnable);
@@ -3091,10 +3106,14 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
         ring_va + sizeof(abi::IoRing) > g_boot->user_vbase + g_boot->user_vsize) {
         return false;
     }
-    abi::IoRing* k_ring = nullptr;
-    if (caller->pinned_ring_ptr != nullptr && caller->pinned_ring_va == ring_va &&
-        caller->vm_slot == caller->slot && __atomic_load_n(&caller->threads, __ATOMIC_ACQUIRE) == 0u) {
-        k_ring = caller->pinned_ring_ptr;
+    Task& leader = process_of(caller);
+    const uint32_t ring_gen = __atomic_load_n(&leader.page_changes, __ATOMIC_ACQUIRE);
+    abi::IoRing* k_ring = __atomic_load_n(&caller->pinned_ring_ptr, __ATOMIC_ACQUIRE);
+    if (k_ring != nullptr) {
+        if (__atomic_load_n(&caller->pinned_ring_va, __ATOMIC_ACQUIRE) != ring_va ||
+            __atomic_load_n(&leader.page_changes, __ATOMIC_ACQUIRE) != ring_gen) {
+            k_ring = nullptr;
+        }
     }
     struct RingHdr {
         uint32_t sq_head, sq_tail, cq_head, cq_tail;

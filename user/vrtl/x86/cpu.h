@@ -21,10 +21,31 @@ public:
     ~Cpu();
 
     // For its own thread only
-    bool get_regs(abi::x86::VmRegs& r) { return _vm.software() ? _vm.get_regs(r) : _vm.call(_ring, abi::kVmGetRegs, &r, _index) == 0; }
-    bool set_regs(const abi::x86::VmRegs& r) { return _vm.software() ? _vm.set_regs(r) : _vm.call(_ring, abi::kVmSetRegs, const_cast<abi::x86::VmRegs*>(&r), _index) == 0; }
+    bool get_regs(abi::x86::VmRegs& r) {
+        if (_vm.software()) return _vm.get_regs(r);
+        if (_regs_dirty) {
+            r = _pending_regs;
+            return true;
+        }
+        return _vm.call(_ring, abi::kVmGetRegs, &r, _index) == 0;
+    }
+    bool set_regs(const abi::x86::VmRegs& r) {
+        if (_vm.software()) return _vm.set_regs(r);
+        _pending_regs = r;
+        _regs_dirty = true;
+        return true;
+    }
+    bool flush_regs() {
+        if (!_regs_dirty || _vm.software()) return true;
+        _regs_dirty = false;
+        return _vm.call(_ring, abi::kVmSetRegs, &_pending_regs, _index) == 0;
+    }
     bool run(abi::x86::VmRun& r); // or prints why it cannot
-    bool handle(abi::x86::VmRun& r, uint64_t until); // the exit; false if it cannot
+    bool handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now); // the exit; false if it cannot
+    bool handle(abi::x86::VmRun& r, uint64_t until) {
+        uint64_t now = 0;
+        return handle(r, until, now);
+    }
     bool flush_gprs(abi::x86::VmRun& r); // commits pending kVmRunGprs before get_regs/set_regs
     bool interrupt(abi::x86::VmRun& r, uint32_t vector); // to the firmware, if that delivers this vector
     void report(const abi::x86::VmRun& r);
@@ -70,7 +91,7 @@ private:
     void take_signals(abi::x86::VmRun& r);
     bool run_software(abi::x86::VmRun& r);
     bool fault(abi::x86::VmRun& r, uint32_t vector, uint32_t error);
-    void cpuid(abi::x86::VmRun& r) const;
+    void cpuid(abi::x86::VmRun& r, bool osxsave) const;
     bool msr(uint32_t index, bool read, uint64_t& v);
 
     Machine& _machine;
@@ -83,6 +104,8 @@ private:
     uint32_t _state = kBusy, _signals = 0, _asked = 0, _vga_status_polls = 0;
     bool _stopped = false; // waits for a startup message
     bool _halted = false, _cli_hlt = false, _dead = false;
+    bool _regs_dirty = false;
+    abi::x86::VmRegs _pending_regs{};
     uint64_t _misc_enable = 0, _pat = 0x0007040600070406ull;
     uint64_t _star = 0, _lstar = 0, _cstar = 0, _sfmask = 0;
     uint64_t _tsc_aux = 0;

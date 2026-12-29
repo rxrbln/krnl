@@ -53,7 +53,19 @@ public:
 
     // Advances guest-visible timers and DMA TC IRQs up to now (software mixing + snd-srv IPC run on audio worker thread).
     void run(uint64_t now);
-    uint64_t due() const { return __atomic_load_n(&_cached_due, __ATOMIC_ACQUIRE); }
+    uint64_t due() const {
+#if defined(__i386__)
+        // Avoid x87 fildll/fistpll (which triggers lazy-FPU #NM in VM86) on 32-bit x86.
+        uint32_t lo = 0, hi = 0;
+        asm volatile("lock cmpxchg8b %2"
+                     : "+a"(lo), "+d"(hi)
+                     : "m"(*const_cast<uint64_t*>(&_cached_due)), "b"(0u), "c"(0u)
+                     : "memory", "cc");
+        return (static_cast<uint64_t>(hi) << 32) | lo;
+#else
+        return __atomic_load_n(&_cached_due, __ATOMIC_ACQUIRE);
+#endif
+    }
     uint32_t irq_line() const { return __atomic_load_n(&_irq_line, __ATOMIC_ACQUIRE); }
     bool irq() const { return __atomic_load_n(&_irq_flag, __ATOMIC_ACQUIRE); }
     bool gus_irq();

@@ -28,12 +28,23 @@ Cpu::Cpu(Machine& machine, Vm& vm, uint32_t index) : _machine(machine), _vm(vm),
 Cpu::~Cpu() {
     if (!_stats) return;
     const uint64_t total_ns = now_ns() - _stats->start_ns;
-    const double sec = total_ns ? static_cast<double>(total_ns) / 1e9 : 1.0;
-    fprintf(stderr, "\r\n=== vrtl stats (%.2fs, cpu%u) ===\r\n", sec, _index);
-    fprintf(stderr, "runs=%llu (%.0f/s) kVmRun=%.1f%% (%.1fus/exit) interp_coalesce=%llu\r\n",
-            static_cast<unsigned long long>(_stats->runs), static_cast<double>(_stats->runs) / sec,
-            total_ns ? 100.0 * static_cast<double>(_stats->run_ns) / static_cast<double>(total_ns) : 0.0,
-            _stats->runs ? static_cast<double>(_stats->run_ns) / (1000.0 * static_cast<double>(_stats->runs)) : 0.0,
+    const uint64_t cs = total_ns ? total_ns / 10'000'000ull : 100ull;
+    const uint64_t runs = _stats->runs;
+    const uint64_t runs_per_s = total_ns
+        ? (runs <= (~0ull / 1'000'000'000ull) ? (runs * 1'000'000'000ull) / total_ns
+                                              : runs / (total_ns >= 1'000'000'000ull ? total_ns / 1'000'000'000ull : 1ull))
+        : runs;
+    const uint64_t pct10 = total_ns
+        ? (_stats->run_ns <= (~0ull / 1000ull) ? (_stats->run_ns * 1000ull) / total_ns
+                                               : ((_stats->run_ns / 1000ull) * 1000ull) / (total_ns >= 1000ull ? total_ns / 1000ull : 1ull))
+        : 0ull;
+    const uint64_t us10 = runs ? (_stats->run_ns / 100ull) / runs : 0ull;
+    fprintf(stderr, "\r\n=== vrtl stats (%llu.%02llus, cpu%u) ===\r\n",
+            static_cast<unsigned long long>(cs / 100ull), static_cast<unsigned long long>(cs % 100ull), _index);
+    fprintf(stderr, "runs=%llu (%llu/s) kVmRun=%llu.%llu%% (%llu.%lluus/exit) interp_coalesce=%llu\r\n",
+            static_cast<unsigned long long>(runs), static_cast<unsigned long long>(runs_per_s),
+            static_cast<unsigned long long>(pct10 / 10ull), static_cast<unsigned long long>(pct10 % 10ull),
+            static_cast<unsigned long long>(us10 / 10ull), static_cast<unsigned long long>(us10 % 10ull),
             static_cast<unsigned long long>(_stats->interp_runs));
     fprintf(stderr, "exits: io=%llu mmio=%llu hlt=%llu int=%llu cpuid=%llu msr=%llu intr=%llu fault=%llu fpu=%llu vendor=%llu\r\n",
             static_cast<unsigned long long>(_stats->reasons[abi::kVmExitIo]),
@@ -255,7 +266,13 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
 bool Cpu::run(abi::x86::VmRun& r) {
     if (_vm.software()) return run_software(r);
     const uint64_t t0 = _stats ? now_ns() : 0;
-    const int32_t e = _vm.call(_ring, abi::kVmRun, &r, _index);
+    int32_t e = 0;
+    if (_regs_dirty) {
+        _regs_dirty = false;
+        e = _vm.run_with_regs(_ring, _index, _pending_regs, r);
+    } else {
+        e = _vm.call(_ring, abi::kVmRun, &r, _index);
+    }
     if (_stats) {
         _stats->run_ns += now_ns() - t0;
         ++_stats->runs;
@@ -295,7 +312,7 @@ bool Cpu::run(abi::x86::VmRun& r) {
     return e == 0;
 }
 
-bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
+bool Cpu::handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now) {
     const abi::x86::VmExit& ex = r.exit;
     Firmware* const firmware = _machine.firmware();
     constexpr uint32_t kVgaPortStreakBit = 1u << 16;
@@ -316,12 +333,14 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
         return true;
     case abi::kVmExitIo: {
         if (!ex.io_size) {
+            now = 0;
             const bool ran = _interpreter.run(until);
             r.exit.irq_ready = ran && _interpreter.if_flag() ? 1u : 0u;
             return ran;
         }
         if (ex.io_size > 4) return false;
         if (firmware && (ex.io_port == kFirmwarePort || ex.io_port == kVideoPort) && !ex.io_is_in) {
+            now = 0;
             abi::x86::VmRegs regs{};
             if (!get_regs(regs)) return false;
             if (_stats) {
@@ -361,7 +380,8 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
             return set_regs(regs);
         }
         uint32_t v = ex.io_data;
-        _machine.port_io(static_cast<uint16_t>(ex.io_port), ex.io_is_in, ex.io_size, v);
+        _machine.port_io(static_cast<uint16_t>(ex.io_port), ex.io_is_in, ex.io_size, v, now);
+        if (_machine.take_port_slept()) now = 0;
         if (!ex.io_is_in) {
             if (!_vm.software() && firmware) {
                 // Coalesce VGA DAC/Seq/CRTC/GC bursts, DMA programming, and SB16/OPL bursts on HW VMs to avoid
@@ -378,6 +398,7 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
                 if (coalesce_vga || coalesce_snd) {
                     if (coalesce_vga) _vga_status_polls &= ~kVgaPortStreakBit;
                     if (_stats) ++_stats->interp_runs;
+                    now = 0;
                     if (_interpreter.run(until)) r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
                 }
             }
@@ -399,6 +420,7 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
                 if (ex.io_port == hw::kVgaStatus) _vga_status_polls &= ~0xFFFFu;
                 _vga_status_polls &= ~kVgaPortStreakBit;
                 if (_stats) ++_stats->interp_runs;
+                now = 0;
                 if (_interpreter.run(until, false, &regs)) {
                     r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
                     return true;
@@ -410,6 +432,7 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
         return true;
     }
     case abi::kVmExitHlt:
+        now = 0;
         if (!(r.rflags & kEflagsIf)) {
             // DOS programs under DPMI/V86 (e.g. SPEEDSYS) execute HLT with IF=0 as a V86 monitor timeslice yield.
             if (firmware && !firmware->linux_user()) return true;
@@ -428,7 +451,7 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
         _machine.stop(Machine::Stop::kHalted); // the CPU would wait for ever
         return true;
     case abi::kVmExitCpuid:
-        cpuid(r);
+        cpuid(r, (r.exit_flags & abi::x86::kVmExitFlagOsxsave) != 0u);
         r.flags |= abi::x86::kVmRunGprs;
         return true;
     case abi::kVmExitMsr: {
@@ -445,6 +468,7 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
         return true;
     }
     case abi::kVmExitMmio:
+        now = 0;
         if (device(ex.mmio_gpa) && _interpreter.run(until)) {
             r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
             return true;
@@ -452,6 +476,7 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
         r.exit.irq_ready = 0;
         return fault(r, kVecPf, static_cast<uint32_t>(ex.vendor_info1));
     case abi::kVmExitFault:
+        now = 0;
         // Native Ring-3 (kVmCapUser32) INT 0x80 for Win32 / Linux user-mode API thunks
         if (firmware && firmware->linux_user() && ex.mmio_gpa == kVecGp && ex.vendor_info1 == ((0x80u << 3) | 2u)) {
             abi::x86::VmRegs regs{};
@@ -469,12 +494,14 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until) {
         r.exit.irq_ready = 0;
         return fault(r, static_cast<uint32_t>(ex.mmio_gpa), static_cast<uint32_t>(ex.vendor_info1));
     case abi::kVmExitVendor:
+        now = 0;
         if (_vm.caps().backend == abi::kVmBackendVm86 && ex.vendor_code == kVecGp && _interpreter.run(until)) {
             r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
             return true;
         }
         return false;
     case abi::kVmExitVmmcall:
+        now = 0;
         if (firmware && firmware->linux_user()) {
             const int fast = firmware->user_syscall_fast(_machine, r);
             if (fast > 0) return true;
@@ -523,7 +550,16 @@ bool Cpu::fault(abi::x86::VmRun& r, uint32_t vector, uint32_t error) {
     Firmware* const firmware = _machine.firmware();
     abi::x86::VmRegs regs{};
     if (!firmware || !firmware->protected_mode() || !get_regs(regs)) return false;
+    constexpr uint16_t kDpmiHostSel = (1u << 3) | 7u;
+    constexpr uint32_t kDpmiInt31Halt = 0x1000u + 0x31u;
+    const bool set_vec31 = vector == kVecGp && (regs.rax & 0xFFFFu) == 0x0205u && (regs.rbx & 0xFFu) == 0x31u &&
+                           (((error & 7u) == 2u && ((error >> 3) & 0xFFu) == 0x31u) ||
+                            (regs.cs.selector == kDpmiHostSel && regs.rip == kDpmiInt31Halt));
+    const uint16_t vec31_sel = static_cast<uint16_t>(regs.rcx);
     firmware->fault(regs, vector, error);
+    if (set_vec31 && !(regs.rflags & kEflagsCf)) {
+        _machine.set_dpmi_int31_hooked(vec31_sel != kDpmiHostSel);
+    }
     r.exit.irq_ready = (regs.rflags & kEflagsIf) ? 1u : 0u;
     return set_regs(regs);
 }
@@ -569,7 +605,9 @@ void Cpu::signal() {
     switch (__atomic_exchange_n(&_state, uint32_t{kBusy}, __ATOMIC_SEQ_CST)) {
     case kGuest: _vm.kick(_index); break;
     case kHalted: futex_wake(_state); break;
-    default: break;
+    default:
+        if (_vm.irqchip() && _index > 0) _vm.kick(_index);
+        break;
     }
 }
 
@@ -596,7 +634,7 @@ void Cpu::take_signals(abi::x86::VmRun& r) {
     const uint32_t asked = __atomic_load_n(&_asked, __ATOMIC_SEQ_CST) ? __atomic_exchange_n(&_asked, 0u, __ATOMIC_SEQ_CST) : 0;
     if (asked & kInit) {
         _lapic.reset();
-        _stopped = true, _halted = false, _cli_hlt = false;
+        _stopped = true, _halted = false, _cli_hlt = false, _regs_dirty = false;
         set_dead(true);
         r = abi::x86::VmRun{};
     }
@@ -634,6 +672,86 @@ void Cpu::wait(uint32_t seen, uint64_t until) {
 
 void Cpu::work() {
     abi::x86::VmRun r{};
+    if (_vm.irqchip()) {
+        if (_index > 0) {
+            // AP fast path with in-kernel LAPIC: wait once for startup(0), then run without userspace _lapic/cr8/SEQ_CST flips.
+            while (!_machine.stopped() && _stopped) {
+                const uint32_t seen = __atomic_load_n(&_signals, __ATOMIC_SEQ_CST);
+                take_signals(r);
+                if (_stopped) wait(seen, kNever);
+            }
+            while (!_machine.stopped()) {
+                if (_halted) {
+                    const uint32_t seen = __atomic_load_n(&_signals, __ATOMIC_SEQ_CST);
+                    if (_machine.stopped()) break;
+                    wait(seen, kNever);
+                    continue;
+                }
+                r.limit_us = 0;
+                if (!run(r)) {
+                    flush_regs();
+                    return _machine.stop(Machine::Stop::kError);
+                }
+                r.flags = 0;
+                r.event = 0;
+                if (!handle(r, kNever) && !_machine.stopped()) {
+                    report(r);
+                    flush_regs();
+                    _machine.stop(Machine::Stop::kError);
+                }
+            }
+            flush_regs();
+            return;
+        }
+        // BSP (CPU 0) with in-kernel LAPIC: skip dead userspace _lapic & r.cr8; skip tick() when PIT/RTC/sound are idle/masked.
+        while (!_machine.stopped()) {
+            const uint32_t seen = __atomic_load_n(&_signals, __ATOMIC_SEQ_CST);
+            if (__builtin_expect(__atomic_load_n(&_asked, __ATOMIC_RELAXED) != 0u, 0)) take_signals(r);
+            if (_stopped) {
+                wait(seen, kNever);
+                continue;
+            }
+            const bool need_tick = _machine.next_tick_ns() != kNever || _machine.irq_pending();
+            uint64_t now = 0;
+            uint64_t until = kNever;
+            bool pic = false;
+            if (need_tick) {
+                now = now_ns();
+                pic = _machine.tick(now, until);
+            }
+            if (pic && !_cli_hlt) {
+                _halted = false;
+                if (!r.exit.irq_ready || (r.event & abi::x86::kVmEventValid)) r.flags |= abi::x86::kVmRunIrqWindow;
+                else if (const int32_t from_pic = _machine.pic_ack(); from_pic >= 0) r.event = abi::x86::kVmEventIrq | static_cast<uint32_t>(from_pic);
+            }
+            if (_halted && !(r.event & abi::x86::kVmEventValid)) {
+                wait(seen, until);
+                continue;
+            }
+            r.limit_us = until == kNever ? 0u : (until > now ? static_cast<uint32_t>(min((until - now) / 1000u, 1'000'000u) + 1u) : 1u);
+            __atomic_store_n(&_state, uint32_t{kGuest}, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&_signals, __ATOMIC_SEQ_CST) != seen) {
+                __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_SEQ_CST);
+                r.flags &= ~abi::x86::kVmRunIrqWindow;
+                continue;
+            }
+            const bool ok = run(r);
+            __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_SEQ_CST);
+            if (!ok) {
+                flush_regs();
+                return _machine.stop(Machine::Stop::kError);
+            }
+            r.flags = 0;
+            r.event = 0;
+            if (!handle(r, until) && !_machine.stopped()) {
+                report(r);
+                flush_regs();
+                _machine.stop(Machine::Stop::kError);
+            }
+        }
+        flush_regs();
+        return;
+    }
     while (!_machine.stopped()) {
         const uint32_t seen = __atomic_load_n(&_signals, __ATOMIC_SEQ_CST);
         take_signals(r);
@@ -673,15 +791,20 @@ void Cpu::work() {
         r.cr8 = tpr_in;
         const bool ok = run(r);
         __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_SEQ_CST);
-        if (!ok) return _machine.stop(Machine::Stop::kError);
+        if (!ok) {
+            flush_regs();
+            return _machine.stop(Machine::Stop::kError);
+        }
         if ((r.cr8 & 0xFu) != tpr_in) _lapic.write(kApicTpr, uint32_t{r.cr8 & 0xFu} << 4);
         r.flags = 0;
         r.event = 0;
         if (!handle(r, until) && !_machine.stopped()) {
             report(r);
+            flush_regs();
             _machine.stop(Machine::Stop::kError);
         }
     }
+    flush_regs();
 }
 
 } // namespace vrtl

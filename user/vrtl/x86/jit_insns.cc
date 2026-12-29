@@ -519,9 +519,80 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         const Value orig_si = from ? gpr(kSi) : nullptr;
         const Value orig_ax = !from ? gpr(kAx) : nullptr;
         const Env saved_env = _env;
+        const bool flat_direct32 = !_mode64 && _shape.mode == 4 && in.address == 4 && (_shape.direct & 3u) == 3u &&
+                                   (_shape.flat >> kEs & 1u) && (!from || (_shape.flat >> in.seg & 1u));
+        const bool flat_arena = (_shape.direct & 16u) != 0 && in.address == _shape.mode &&
+                                (_mode64 ? (!from || (in.seg != kFs && in.seg != kGs))
+                                         : ((_shape.flat >> kEs & 1u) && (!from || (_shape.flat >> in.seg & 1u))));
+        const bool can_inline = flat_direct32 || flat_arena;
         Block *const do_rep = _b.block(), *const done = _b.block();
         _b.br(is(::Op::Ne, cnt, in.address == 8 ? _b.c64(0) : _b.c(0)), do_rep, done, RirBuilder::kLikely);
         _b.bb = do_rep;
+        Value fast_di = nullptr, fast_si = nullptr, fast_cx = nullptr;
+        if (can_inline) {
+            Block *const chk_bounds = _b.block(), *const chk_clean = _b.block(), *const fast_bb = _b.block(), *const slow_rep = _b.block();
+            const Value rf = kept(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags));
+            Value pre_ok = is(::Op::Eq, _b.op(::Op::And, rf, _b.c(static_cast<uint32_t>(hw::kEflagsDf | hw::kEflagsTf))), _b.c(0));
+            const uint32_t max_cnt = 4096u / bytes;
+            pre_ok = _b.op(::Op::And, pre_ok, is(::Op::LeU, cnt, _mode64 ? _b.c64(max_cnt) : _b.c(max_cnt)));
+            Value val_byte = nullptr;
+            if (!from) {
+                val_byte = _b.zext(orig_ax, 1);
+                if (bytes > 1) {
+                    const Value val_full = _b.zext(orig_ax, bytes);
+                    const Value spread = bytes == 2 ? _b.op(::Op::Mul, val_byte, _b.c(0x0101u))
+                                       : bytes == 4 ? _b.op(::Op::Mul, val_byte, _b.c(0x01010101u))
+                                                    : _b.op(::Op::Mul, val_byte, _b.c64(0x0101010101010101ull));
+                    pre_ok = _b.op(::Op::And, pre_ok, is(::Op::Eq, val_full, spread));
+                }
+            }
+            _b.br(pre_ok, chk_bounds, slow_rep, RirBuilder::kLikely);
+            _b.bb = chk_bounds;
+            const uint32_t sh = bytes == 1 ? 0u : bytes == 2 ? 1u : bytes == 4 ? 2u : 3u;
+            const Value byte_count = sh ? _b.op(::Op::Shl, cnt, _b.c(sh)) : cnt;
+            const Value dst_w = _mode64 ? orig_di : _b.zext(orig_di, 4);
+            const Value src_w = from ? (_mode64 ? orig_si : _b.zext(orig_si, 4)) : nullptr;
+            const Value dend = flat_direct32 ? kept(4, offsetof(JitState, direct_end)) : nullptr;
+            auto in_ram = [&](Value va_w) -> Value {
+                if (flat_arena) {
+                    return _b.op(::Op::And, is(::Op::LeU, byte_count, _arena_size),
+                                 is(::Op::LeU, va_w, _b.op(::Op::Sub, _arena_size, byte_count)));
+                }
+                const Value rel = _b.zext(_b.op(::Op::Sub, va_w, _b.c(0x100000u)), 4);
+                const Value hi_ok = _b.op(::Op::And, is(::Op::LeU, byte_count, _high_span),
+                                          is(::Op::LeU, rel, _b.op(::Op::Sub, _high_span, byte_count)));
+                const Value lo_ok = _b.op(::Op::And, is(::Op::LeU, byte_count, dend),
+                                          is(::Op::LeU, va_w, _b.op(::Op::Sub, dend, byte_count)));
+                return _b.op(::Op::Or, hi_ok, lo_ok);
+            };
+            Value bounds_ok = in_ram(dst_w);
+            if (from) {
+                const Value dst_end = _b.op(::Op::Add, dst_w, byte_count);
+                const Value src_end = _b.op(::Op::Add, src_w, byte_count);
+                const Value no_overlap = _b.op(::Op::Or, is(::Op::LeU, dst_end, src_w), is(::Op::LeU, src_end, dst_w));
+                bounds_ok = _b.op(::Op::And, _b.op(::Op::And, bounds_ok, in_ram(src_w)), no_overlap);
+            }
+            _b.br(bounds_ok, chk_clean, slow_rep, RirBuilder::kLikely);
+            _b.bb = chk_clean;
+            const Value dst_last = _b.op(::Op::Add, dst_w, _b.op(::Op::Sub, byte_count, _mode64 ? _b.c64(1) : _b.c(1)));
+            const Value pm0 = _b.load(1, _b.op(::Op::Add, _page_map, _b.op(::Op::ShrL, dst_w, _b.c(JitState::kPageShift))));
+            const Value pm1 = _b.load(1, _b.op(::Op::Add, _page_map, _b.op(::Op::ShrL, dst_last, _b.c(JitState::kPageShift))));
+            _b.br(is(::Op::Eq, _b.op(::Op::Or, pm0, pm1), _b.c(0)), fast_bb, slow_rep, RirBuilder::kAlways);
+            _b.bb = fast_bb;
+            const bool add_base = !flat_arena || !_mode64 || (_shape.direct & 32u) != 0;
+            const Value dst_host = add_base ? _b.op(::Op::Add, _direct_ram, dst_w) : dst_w;
+            if (from) {
+                const Value src_host = add_base ? _b.op(::Op::Add, _direct_ram, src_w) : src_w;
+                _b.add(_b.f->newInst(::Op::MemCopy, IT_VOID, _b.bb, IRFunc::zeroLoc, dst_host, src_host, byte_count));
+                fast_si = _mode64 ? _b.op(::Op::Add, orig_si, byte_count) : _b.zext(_b.op(::Op::Add, orig_si, byte_count), 4);
+            } else {
+                _b.add(_b.f->newInst(::Op::MemSet, IT_VOID, _b.bb, IRFunc::zeroLoc, dst_host, val_byte, byte_count));
+            }
+            fast_di = _mode64 ? _b.op(::Op::Add, orig_di, byte_count) : _b.zext(_b.op(::Op::Add, orig_di, byte_count), 4);
+            fast_cx = _mode64 ? _b.c64(0) : _b.c(0);
+            _b.br(done);
+            _b.bb = slow_rep;
+        }
         if (from) keep(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rsi), orig_si);
         else keep(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rax), orig_ax);
         keep(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rdi), orig_di);
@@ -543,15 +614,21 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         _b.bb = done;
         _env = saved_env;
         const Value phi_di = _b.f->newInst(::Op::Phi, IT_W, done);
-        addArg(phi_di, orig_di), addArg(phi_di, new_di);
+        addArg(phi_di, orig_di);
+        if (can_inline) addArg(phi_di, fast_di);
+        addArg(phi_di, new_di);
         const Value res_di = _b.add(phi_di);
         const Value phi_cx = _b.f->newInst(::Op::Phi, IT_W, done);
-        addArg(phi_cx, orig_cx), addArg(phi_cx, new_cx);
+        addArg(phi_cx, orig_cx);
+        if (can_inline) addArg(phi_cx, fast_cx);
+        addArg(phi_cx, new_cx);
         const Value res_cx = _b.add(phi_cx);
         Value res_si = nullptr;
         if (from) {
             const Value phi_si = _b.f->newInst(::Op::Phi, IT_W, done);
-            addArg(phi_si, orig_si), addArg(phi_si, new_si);
+            addArg(phi_si, orig_si);
+            if (can_inline) addArg(phi_si, fast_si);
+            addArg(phi_si, new_si);
             res_si = _b.add(phi_si);
         }
         set_reg(kDi, gb, res_di, true);
@@ -898,11 +975,11 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             const Value num = sign ? _b.sext(reg(kAx, 2, true), 2) : reg(kAx, 2, true);
             const Value den = sign ? _b.sext(div_raw, 1) : div_raw;
             const Value q = _b.op(sign ? ::Op::DivS : ::Op::DivU, num, den);
+            const Value r = _b.op(sign ? ::Op::RemS : ::Op::RemU, num, den);
             const Value fits = sign ? is(::Op::Eq, _b.sext(q, 1), q) : is(::Op::Eq, _b.zext(q, 1), q);
             Block* const ok = _b.block();
             _b.br(fits, ok, retry(), RirBuilder::kAlways);
             _b.bb = ok;
-            const Value r = _b.op(::Op::Sub, num, _b.op(::Op::Mul, q, den));
             set_reg(kAx, 2, _b.op(::Op::Or, _b.zext(q, 1), _b.op(::Op::Shl, _b.zext(r, 1), _b.c(8))), true);
             return true;
         }
@@ -917,11 +994,11 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
                 _b.bb = safe;
             }
             const Value q = _b.op(sign ? ::Op::DivS : ::Op::DivU, num, den);
+            const Value r = _b.op(sign ? ::Op::RemS : ::Op::RemU, num, den);
             const Value fits = sign ? is(::Op::Eq, _b.sext(q, 2), q) : is(::Op::Eq, _b.zext(q, 2), q);
             Block* const ok = _b.block();
             _b.br(fits, ok, retry(), RirBuilder::kAlways);
             _b.bb = ok;
-            const Value r = _b.op(::Op::Sub, num, _b.op(::Op::Mul, q, den));
             set_reg(kAx, 2, _b.zext(q, 2), true);
             set_reg(kDx, 2, _b.zext(r, 2), true);
             return true;
@@ -938,7 +1015,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             _b.br(fast, ok, retry(), RirBuilder::kAlways);
             _b.bb = ok;
             const Value q = _b.op(sign ? ::Op::DivS : ::Op::DivU, lo, div_raw);
-            const Value r = _b.op(::Op::Sub, lo, _b.op(::Op::Mul, q, div_raw));
+            const Value r = _b.op(sign ? ::Op::RemS : ::Op::RemU, lo, div_raw);
             set_reg(kAx, 8, q, true);
             set_reg(kDx, 8, r, true);
             return true;
@@ -954,11 +1031,11 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             _b.bb = safe;
         }
         const Value q = _b.op(sign ? ::Op::DivS : ::Op::DivU, num, den);
+        const Value r = _b.op(sign ? ::Op::RemS : ::Op::RemU, num, den);
         const Value fits = sign ? is(::Op::Eq, _b.sext(q, 4), q) : is(::Op::Eq, _b.zext(q, 4), q);
         Block* const ok = _b.block();
         _b.br(fits, ok, retry(), RirBuilder::kAlways);
         _b.bb = ok;
-        const Value r = _b.op(::Op::Sub, num, _b.op(::Op::Mul, q, den));
         set_reg(kAx, 4, _b.zext(q, 4), true);
         set_reg(kDx, 4, _b.zext(r, 4), true);
         return true;
@@ -1645,6 +1722,18 @@ bool Lowering::plain_sse(const JitInsn& n) {
     if (op == 0x72) { // PSRLD / PSRAD / PSLLD imm8
         const uint32_t sub = in.reg & 7u, cnt = static_cast<uint32_t>(in.imm) & 0xFFu;
         const Value dst = xmm_ptr(rm);
+        if (_has_v128) {
+            if (cnt == 0) return true;
+            if ((sub == 2 || sub == 6) && cnt >= 32) {
+                keep(8, xmm_off(rm), _b.c64(0));
+                keep(8, xmm_off(rm) + 8u, _b.c64(0));
+                return true;
+            }
+            const uint32_t sh = (sub == 4 && cnt >= 32) ? 31u : cnt;
+            const ::Op vo = sub == 2 ? ::Op::ShrL : sub == 4 ? ::Op::ShrA : ::Op::Shl;
+            _b.vstore(IT_V32, dst, _b.vop(vo, IT_V32, _b.vload(IT_V32, dst), _b.c(sh)));
+            return true;
+        }
         for (uint32_t i = 0; i < 4; ++i) {
             const Value v = _b.load(4, _b.at(dst, i * 4u));
             Value res = nullptr;

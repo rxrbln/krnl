@@ -98,7 +98,7 @@ void JitCalls::store(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t byt
                     return;
                 }
                 memcpy(p->host + at, &v, n);
-                if (hits) i._jit.invalidate_page(p->gpa + at);
+                if (hits) i._jit.invalidate_range(p->gpa + at, n);
             }
             return;
         }

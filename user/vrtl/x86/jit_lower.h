@@ -201,7 +201,7 @@ private:
     // Control flow
     void block(uint32_t i);
     void end(const JitBlock& b, const JitInsn& n);
-    bool joins(int32_t block) const { return block >= 0 && _region.blocks[static_cast<uint32_t>(block)].edges > 1; }
+    bool joins(int32_t block) const { return block >= 0 && (_region.blocks[static_cast<uint32_t>(block)].edges > 1 || (block == 0 && _self_reentry)); }
     Block* edge_bb(int32_t to, uint64_t rip, uint32_t cost, uint64_t from_rip);
     void emit_branch(Value k, bool flip, const JitBlock& b, uint64_t from_rip, uint32_t cost);
     void leave(Value rip, uint32_t chain_cost, bool is_ret = false);
@@ -234,7 +234,7 @@ private:
     Value _seg_base[6]{}, _seg_load_end[6]{}, _seg_store_end[6]{};
     uint16_t _used_gprs = 0xFFFF, _written_gprs = 0xFFFF, _xmm_slots_mask = 0, _xmm_slots_written = 0;
     uint8_t _seg_written = 0, _used_segs = 0x3Fu;
-    bool _uses_mem = true, _writes_mem = true, _uses_flags = true, _writes_flags = true, _uses_x87 = false, _has_loop = false, _pure_leaf = false, _fast_tier = false;
+    bool _uses_mem = true, _writes_mem = true, _uses_flags = true, _writes_flags = true, _uses_x87 = false, _has_loop = false, _pure_leaf = false, _fast_tier = false, _hoisted_invariant = false, _self_reentry = false;
     HoistedBase _hoisted[kMaxHoisted]{};
     uint32_t _num_hoisted = 0;
     Block *_retry_bb = nullptr, *_chain_bb = nullptr, *_reentry_bb = nullptr;

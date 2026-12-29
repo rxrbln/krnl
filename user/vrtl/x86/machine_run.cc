@@ -102,28 +102,35 @@ void Machine::run_alone() {
         abi::x86::VmRun r{};
         while (!stopped()) {
             r.limit_us = 0;
-            if (!cpu.run(r)) return stop(Stop::kError);
+            if (!cpu.run(r)) {
+                cpu.flush_regs();
+                return stop(Stop::kError);
+            }
             r.flags = 0, r.event = 0;
             if (!cpu.handle(r, kNever) && !stopped()) {
                 cpu.report(r);
+                cpu.flush_regs();
                 return stop(Stop::kError);
             }
         }
+        cpu.flush_regs();
         return;
     }
     _next_frame = kNever;
     const bool vm86 = !_vm.software() && _vm.caps().backend == abi::kVmBackendVm86;
     uint64_t next_input = _console.is_terminal() && !_console.at_end() ? 0 : kNever;
-    uint64_t cycle_origin = now_ns(), cycle_total = 0;
+    uint64_t now = now_ns();
+    uint64_t cycle_origin = now, cycle_total = 0;
     abi::x86::VmRun r{};
     while (!stopped()) {
-        const uint64_t now = now_ns();
+        if (!now) now = now_ns();
         if (_cycles_per_ms) {
             cycle_total += cpu.interpreter().take_executed();
             const uint64_t target_ns = cycle_origin + (cycle_total * 1'000'000ull) / _cycles_per_ms;
             if (target_ns > now + 500'000u) {
                 const uint64_t sleep_ms = (target_ns - now) / 1'000'000u;
                 poll(nullptr, 0, static_cast<int>(sleep_ms > 10u ? 10u : sleep_ms));
+                now = 0;
                 continue;
             }
             if (now > target_ns + 50'000'000u) cycle_origin = now, cycle_total = 0;
@@ -143,20 +150,31 @@ void Machine::run_alone() {
             }
         }
         until = min(until, min(next_input, _next_frame));
+        const bool dpmi_pm = _firmware && _firmware->protected_mode();
+        if (_firmware && !dpmi_pm) _dpmi_int31_hooked = _firmware->takes(0x31u);
         // On VM86 ring-3 (user32) with interrupts off and a pending IRQ, the CPU would not tell about a POPF that opens them.
-        if (vm86 && _firmware->protected_mode() && !r.exit.irq_ready && (r.flags & abi::x86::kVmRunIrqWindow)) {
+        if (vm86 && dpmi_pm && !r.exit.irq_ready && (r.flags & abi::x86::kVmRunIrqWindow)) {
             abi::x86::VmRegs regs{};
-            if (!cpu.get_regs(regs)) return stop(Stop::kError);
+            if (!cpu.get_regs(regs)) {
+                cpu.flush_regs();
+                return stop(Stop::kError);
+            }
             if (r.flags & abi::x86::kVmRunGprs) regs.rax = r.rax, regs.rbx = r.rbx, regs.rcx = r.rcx, regs.rdx = r.rdx, regs.rip = r.rip;
             if (cpu.interpreter().run(until, true, &regs)) {
                 r.exit.irq_ready = cpu.interpreter().if_flag() ? 1u : 0u;
                 r.flags &= ~(abi::x86::kVmRunIrqWindow | abi::x86::kVmRunGprs);
+                now = 0;
                 continue;
             }
         }
-        if (vm86 && _firmware && !_firmware->protected_mode() &&
-            (_firmware->takes(0x1Cu) || _firmware->takes(0x23u) || _firmware->takes(0x24u))) {
-            r.flags |= abi::x86::kVmRunTrapDpmiInts;
+        if (vm86 && _firmware) {
+            if (!dpmi_pm) {
+                if (_firmware->takes(0x1Cu) || _firmware->takes(0x23u) || _firmware->takes(0x24u)) {
+                    r.flags |= abi::x86::kVmRunTrapDpmiInts;
+                }
+            } else if (!_dpmi_int31_hooked && !(r.flags & abi::x86::kVmRunIrqWindow)) {
+                r.flags |= abi::x86::kVmRunFastDpmiInt31;
+            }
         }
         if (until > now) {
             const uint64_t dt = until - now;
@@ -169,15 +187,24 @@ void Machine::run_alone() {
         } else {
             r.limit_us = 1u;
         }
-        if (!cpu.run(r)) return stop(Stop::kError);
-        r.flags = 0;
-        r.event = 0;
-        if (!cpu.handle(r, until)) {
-            cpu.report(r);
+        if (!cpu.run(r)) {
+            cpu.flush_regs();
             return stop(Stop::kError);
         }
-        if (cpu.take_halt() && !stopped()) wait();
+        r.flags = 0;
+        r.event = 0;
+        now = now_ns();
+        if (!cpu.handle(r, until, now)) {
+            cpu.report(r);
+            cpu.flush_regs();
+            return stop(Stop::kError);
+        }
+        if (cpu.take_halt() && !stopped()) {
+            wait();
+            now = 0;
+        }
     }
+    cpu.flush_regs();
 }
 
 // --- Threads for the CPUs, this one for the console ---

@@ -69,6 +69,7 @@ struct VirtLapic {
     uint32_t timer_init = 0;
     uint32_t timer_div = 0;
     uint64_t timer_deadline_tsc = 0;
+    uint64_t timer_period_tsc = 0;
     uint64_t tsc_deadline = 0;
 
     // Cross-vCPU synchronization & wakeup flags
@@ -110,6 +111,7 @@ struct VirtLapic {
         for (uint32_t& v : lvt) v = hw::kApicLvtMasked;
         if (id == 0) lvt[kLvtLint0] = hw::kApicExtInt << hw::kApicModeShift;
         timer_deadline_tsc = 0;
+        timer_period_tsc = 0;
         tsc_deadline = 0;
         set_mode(apic_base);
     }
@@ -202,10 +204,12 @@ struct VirtLapic {
     }
 
     bool take_pending_nmi() {
+        if (__builtin_expect(__atomic_load_n(&pending_nmi, __ATOMIC_RELAXED) == 0u, 1)) return false;
         return __atomic_exchange_n(&pending_nmi, 0u, __ATOMIC_ACQ_REL) != 0u;
     }
 
     bool take_pv_unhalt() {
+        if (__builtin_expect(__atomic_load_n(&pv_unhalt, __ATOMIC_RELAXED) == 0u, 1)) return false;
         return __atomic_exchange_n(&pv_unhalt, 0u, __ATOMIC_ACQ_REL) != 0u;
     }
 
@@ -435,12 +439,14 @@ inline void VirtLapic::start_timer() {
     if (tsc_deadline_mode()) return;
     if (timer_init == 0u || !chip) {
         timer_deadline_tsc = 0;
+        timer_period_tsc = 0;
         return;
     }
     uint64_t period_bus = static_cast<uint64_t>(timer_init) * divisor();
     const uint64_t min_bus = lapic_muldiv(kMinPeriodicNs, chip->bus_hz, 1'000'000'000ULL);
     if (((lvt[kLvtTimer] >> 17) & 3u) == 1u && period_bus < min_bus) period_bus = min_bus;
     const uint64_t period_tsc = lapic_muldiv(period_bus, chip->tsc_hz, chip->bus_hz);
+    timer_period_tsc = period_tsc;
     const uint64_t now = lapic_rdtsc();
     const uint64_t delta = period_tsc ? period_tsc : 1u;
     timer_deadline_tsc = (~uint64_t{0} - now > delta) ? (now + delta) : ~uint64_t{0};
@@ -448,22 +454,29 @@ inline void VirtLapic::start_timer() {
 
 inline void VirtLapic::tick_timer() {
     if (!chip) return;
-    const uint64_t now = lapic_rdtsc();
     if (tsc_deadline_mode()) {
-        if (tsc_deadline != 0ULL && now >= tsc_deadline) {
+        if (tsc_deadline == 0ULL) return;
+        const uint64_t now = lapic_rdtsc();
+        if (now >= tsc_deadline) {
             tsc_deadline = 0ULL;
             timer_deadline_tsc = 0ULL;
             if ((lvt[kLvtTimer] & hw::kApicLvtMasked) == 0u) raise(lvt[kLvtTimer] & 0xFFu, false);
         }
         return;
     }
-    if (timer_deadline_tsc == 0ULL || now < timer_deadline_tsc) return;
+    if (timer_deadline_tsc == 0ULL) return;
+    const uint64_t now = lapic_rdtsc();
+    if (now < timer_deadline_tsc) return;
     if ((lvt[kLvtTimer] & hw::kApicLvtMasked) == 0u) raise(lvt[kLvtTimer] & 0xFFu, false);
     if (((lvt[kLvtTimer] >> 17) & 3u) == 1u && timer_init != 0u) {
-        uint64_t period_bus = static_cast<uint64_t>(timer_init) * divisor();
-        const uint64_t min_bus = lapic_muldiv(kMinPeriodicNs, chip->bus_hz, 1'000'000'000ULL);
-        if (period_bus < min_bus) period_bus = min_bus;
-        const uint64_t period_tsc = lapic_muldiv(period_bus, chip->tsc_hz, chip->bus_hz);
+        uint64_t period_tsc = timer_period_tsc;
+        if (period_tsc == 0ULL) {
+            uint64_t period_bus = static_cast<uint64_t>(timer_init) * divisor();
+            const uint64_t min_bus = lapic_muldiv(kMinPeriodicNs, chip->bus_hz, 1'000'000'000ULL);
+            if (period_bus < min_bus) period_bus = min_bus;
+            period_tsc = lapic_muldiv(period_bus, chip->tsc_hz, chip->bus_hz);
+            timer_period_tsc = period_tsc;
+        }
         if (period_tsc != 0ULL) {
             const uint64_t steps = (now - timer_deadline_tsc) / period_tsc + 1u;
             const uint64_t adv = steps > (~uint64_t{0} - timer_deadline_tsc) / period_tsc
@@ -568,15 +581,21 @@ inline void VirtLapic::write_reg(uint32_t off, uint32_t val) {
         break;
     case hw::kApicTimerDiv:
         timer_div = val & 0xBu;
+        timer_period_tsc = 0;
         break;
     case hw::kApicSelfIpi:
         if (x2()) (void)raise(val & 0xFFu, false);
         break;
     default:
         if (uint32_t* entry = lvt_ptr(off)) {
-            if (entry == &lvt[kLvtTimer] && (tsc_deadline_mode() != (((val >> 17) & 3u) == 2u))) {
-                timer_deadline_tsc = 0;
-                tsc_deadline = 0;
+            if (entry == &lvt[kLvtTimer]) {
+                if (tsc_deadline_mode() != (((val >> 17) & 3u) == 2u)) {
+                    timer_deadline_tsc = 0;
+                    timer_period_tsc = 0;
+                    tsc_deadline = 0;
+                } else if (((lvt[kLvtTimer] >> 17) & 3u) != ((val >> 17) & 3u)) {
+                    timer_period_tsc = 0;
+                }
             }
             *entry = val & 0x7FFFFu & ~hw::kApicPending;
         }

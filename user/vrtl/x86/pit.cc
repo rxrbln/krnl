@@ -29,10 +29,31 @@ static inline uint64_t half_period_fp(uint8_t mode, uint32_t reload, bool high) 
 }
 
 uint64_t to_ticks(uint64_t ns) {
-    if (ns <= (1ull << 40)) return ns_to_pit_fp(ns) >> 16;
-    return ns / kSecond * kPitBaseHz + ns % kSecond * kPitBaseHz / kSecond;
+    constexpr uint32_t kTicksPerNsQ32 = static_cast<uint32_t>(kPitFpPerNs);
+    return (ns >> 32) * kTicksPerNsQ32 + (((ns & 0xFFFFFFFFull) * kTicksPerNsQ32) >> 32);
 }
-uint64_t to_ns(uint64_t ticks) { return ticks / kPitBaseHz * kSecond + (ticks % kPitBaseHz * kSecond + kPitBaseHz - 1u) / kPitBaseHz; }
+
+uint64_t to_ns(uint64_t ticks) {
+    // Q32 ceiling reciprocal of (1e9 / 1193182): matches ceil(ticks * 1e9 / 1193182) with zero 64-bit divisions.
+    constexpr uint64_t kNsPerTickQ32 = ((kSecond << 32) + kPitBaseHz - 1u) / kPitBaseHz;
+    constexpr uint32_t kHi = static_cast<uint32_t>(kNsPerTickQ32 >> 32);
+    constexpr uint32_t kLo = static_cast<uint32_t>(kNsPerTickQ32);
+    const uint64_t t_lo = ticks & 0xFFFFFFFFull;
+    const uint64_t t_hi = ticks >> 32;
+    return ticks * kHi + t_hi * kLo + ((t_lo * kLo + 0xFFFFFFFFull) >> 32);
+}
+
+static inline uint32_t mod_reload(uint64_t t, uint32_t r) {
+    if (r == 65536u) return static_cast<uint32_t>(t) & 0xFFFFu;
+    if (__builtin_expect(t <= 0xFFFFFFFFull, 1)) return static_cast<uint32_t>(t) % r;
+    const uint32_t hi_mod = static_cast<uint32_t>(t >> 32) % r;
+    uint32_t base_mod = (0xFFFFFFFFu % r) + 1u;
+    if (base_mod == r) base_mod = 0u;
+    const uint32_t lo_mod = static_cast<uint32_t>(t) % r;
+    uint32_t res = (hi_mod * base_mod) % r + lo_mod;
+    if (res >= r) res -= r;
+    return res;
+}
 
 uint64_t Pit::Channel::ticks(uint64_t now) const { return gate ? (now > start ? to_ticks(now - start) : 0u) : start; }
 
@@ -40,8 +61,13 @@ uint16_t Pit::Channel::count(uint64_t now) const {
     if (!counting) return held;
     const uint32_t r = reload ? reload : 65536u;
     const uint64_t t = ticks(now);
-    if (mode == 2) return static_cast<uint16_t>(r - t % r);
-    if (mode == 3) return static_cast<uint16_t>(r - 2u * t % r);
+    if (mode == 2) return static_cast<uint16_t>(r - mod_reload(t, r));
+    if (mode == 3) {
+        uint32_t m = mod_reload(t, r);
+        m += m;
+        if (m >= r) m -= r;
+        return static_cast<uint16_t>(r - m);
+    }
     return static_cast<uint16_t>(r - t);
 }
 
@@ -49,8 +75,8 @@ bool Pit::Channel::out(uint64_t now) const {
     if (!counting) return mode != 0;
     const uint32_t r = reload ? reload : 65536u;
     const uint64_t t = ticks(now);
-    if (mode == 2) return t % r != r - 1u;
-    if (mode == 3) return t % r < (r + 1u) / 2u;
+    if (mode == 2) return mod_reload(t, r) != r - 1u;
+    if (mode == 3) return mod_reload(t, r) < (r + 1u) / 2u;
     return t >= r;
 }
 
@@ -162,8 +188,10 @@ void Pit::apply_speaker_event(const SpeakerEvent& e) {
 bool Pit::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
     if (port == kPort61) {
         if (in) {
-            // Fixed-point reciprocal: ((now >> 3) * 8948) >> 24 ≈ now / 15000 (0.0017% error, avoids 64-bit div).
-            const uint64_t q = now < (1ull << 53) ? (((now >> 3) * 8948ull) >> 24) : (now / 15'000u);
+            // Q32 reciprocal of 1875 for (now >> 3) / 1875 = now / 15000: works for all 64-bit now with zero 64-bit division.
+            const uint64_t x = now >> 3;
+            constexpr uint32_t kRcp1875Q32 = 2'290'649u;
+            const uint64_t q = (x >> 32) * kRcp1875Q32 + (((x & 0xFFFFFFFFull) * kRcp1875Q32) >> 32);
             const bool refresh = (q & 1u) != 0;
             v = static_cast<uint8_t>((_port61 & (kPort61Gate2 | kPort61Speaker)) | (refresh ? kPort61Refresh : 0u) | (_channels[2].out(now) ? kPort61Out2 : 0u));
         } else {
@@ -230,8 +258,25 @@ bool Pit::irq_due(uint64_t now) {
         return false;
     }
     const uint64_t elapsed = now > c.start ? to_ticks(now - c.start) : 0u;
-    const uint64_t periods = (elapsed + 1u) / c.reload; // missed ones are lost, as with interrupts off
-    const uint64_t next_delta = to_ns((periods + 1u) * c.reload);
+    const uint32_t r = c.reload;
+    uint64_t periods = 0;
+    if (r == 65536u) {
+        periods = (elapsed + 1u) >> 16;
+    } else if (__builtin_expect(elapsed < 0xFFFFFFFFull, 1)) {
+        periods = (static_cast<uint32_t>(elapsed) + 1u) / r;
+    } else {
+        periods = (elapsed + 1u) / r;
+    }
+    uint64_t next_ticks = (periods + 1u) * r;
+    if (elapsed >= 0x40000000ull && periods > 0u) {
+        // Rebase c.start well before 32-bit tick wrap (~15 min) so count()/out()/irq_due() stay on the 32-bit fast path.
+        const uint64_t adv_ns = to_ns(periods * r);
+        if (adv_ns < kNever - c.start) {
+            c.start += adv_ns;
+            next_ticks = r;
+        }
+    }
+    const uint64_t next_delta = to_ns(next_ticks);
     uint64_t next_due = next_delta >= kNever - c.start ? kNever : c.start + next_delta;
     const uint64_t floor_due = kMinIrqPeriodNs >= kNever - now ? kNever : now + kMinIrqPeriodNs;
     if (next_due < floor_due) next_due = floor_due;

@@ -164,12 +164,16 @@ void Jit::unlink_rip(uint64_t rip) {
     if (const auto it = _links_by_rip.find(rip); it != _links_by_rip.end())
         for (auto* const slot : it->second) *slot = nullptr;
     if (const auto pit = _patch_links_by_rip.find(rip); pit != _patch_links_by_rip.end()) {
+        bool unpatched = false;
         for (PatchLink* const pl : pit->second) {
             if (pl->patched) {
                 (void)jitPatchBranch(pl->rw_site, pl->rx_site, pl->rx_fallback);
                 pl->patched = false;
+                ++_pending_patch_links;
+                unpatched = true;
             }
         }
+        if (unpatched && ++_patch_pending_gen == 0) _patch_pending_gen = 1;
     }
 }
 
@@ -181,30 +185,55 @@ void Jit::patch_links_for(const Region& r) {
     const void* const rx_target = reinterpret_cast<const void*>(r.code);
     for (PatchLink* const pl : it->second) {
         if (!pl->patched && pl->base == r.base && pl->shape == r.shape) {
-            if (jitPatchBranch(pl->rw_site, pl->rx_site, rx_target)) pl->patched = true;
-        }
-    }
-}
-
-void Jit::install_patch_links(const std::vector<PatchLink>& links) {
-    for (const PatchLink& src : links) {
-        PatchLink* const pl = _patch_link_pool.alloc(src);
-        _patch_links_by_rip[pl->target_va].push_back(pl);
-        const uint64_t target_rip = pl->target_va - pl->base;
-        const JitState::Dispatch& d = _dispatch[dispatch_index(target_rip)];
-        if (d.code) {
-            if (const auto it = _code_region.find(d.code); it != _code_region.end()) {
-                const Region* const tr = it->second;
-                if (tr->base == pl->base && tr->shape == pl->shape && tr->base + tr->rip == pl->target_va && tr->verified_gen == _verified_gen) {
-                    if (jitPatchBranch(pl->rw_site, pl->rx_site, reinterpret_cast<const void*>(tr->code))) pl->patched = true;
-                }
+            if (jitPatchBranch(pl->rw_site, pl->rx_site, rx_target)) {
+                pl->patched = true;
+                if (_pending_patch_links) --_pending_patch_links;
             }
         }
     }
 }
 
+void Jit::install_patch_links(const std::vector<PatchLink>& links) {
+    bool any_pending = false;
+    const bool linux_user = _i._machine.firmware() && _i._machine.firmware()->linux_user();
+    for (const PatchLink& src : links) {
+        PatchLink* const pl = _patch_link_pool.alloc(src);
+        _patch_links_by_rip[pl->target_va].push_back(pl);
+        const uint64_t target_rip = pl->target_va - pl->base;
+        const Region* tr = nullptr;
+        const JitState::Dispatch& d = _dispatch[dispatch_index(target_rip)];
+        if (d.code) {
+            if (const auto it = _code_region.find(d.code); it != _code_region.end()) {
+                const Region* const cand = it->second;
+                if (cand->base == pl->base && cand->shape == pl->shape && cand->base + cand->rip == pl->target_va && cand->verified_gen == _verified_gen)
+                    tr = cand;
+            }
+        }
+        if (!tr) {
+            uint64_t gpa_page = 0;
+            if (!(pl->shape.direct & 19u) && (_i._g.cr0 & hw::kCr0Pg) && !linux_user) {
+                const bool prev_pf = _i._pf_fault;
+                if (const Interpreter::Page* const p = _i.page(pl->target_va, false, true); p && p->host)
+                    gpa_page = p->gpa >> JitState::kPageShift;
+                _i._ok = true, _i._pf_fault = prev_pf;
+            }
+            if (Region* const found = ht_find(Key{pl->target_va, gpa_page, pl->base, pl->shape});
+                found && found->code && found->verified_gen == _verified_gen)
+                tr = found;
+        }
+        if (tr && jitPatchBranch(pl->rw_site, pl->rx_site, reinterpret_cast<const void*>(tr->code))) {
+            pl->patched = true;
+        } else {
+            ++_pending_patch_links;
+            any_pending = true;
+        }
+    }
+    if (any_pending && ++_patch_pending_gen == 0) _patch_pending_gen = 1;
+}
+
 void Jit::unpatch_all_links() {
     if (_patch_link_pool.empty()) return;
+    bool unpatched = false;
     for (size_t c = 0; c < _patch_link_pool.chunks.size(); ++c) {
         const size_t n = (c + 1u == _patch_link_pool.chunks.size()) ? _patch_link_pool.used_in_last : 512u;
         auto& arr = *_patch_link_pool.chunks[c];
@@ -213,9 +242,12 @@ void Jit::unpatch_all_links() {
             if (pl.patched) {
                 (void)jitPatchBranch(pl.rw_site, pl.rx_site, pl.rx_fallback);
                 pl.patched = false;
+                ++_pending_patch_links;
+                unpatched = true;
             }
         }
     }
+    if (unpatched && ++_patch_pending_gen == 0) _patch_pending_gen = 1;
 }
 
 void Jit::clear_invalid_ics() {
@@ -333,6 +365,8 @@ void Jit::clear() {
     for (CacheEntry& e : _cache) e = CacheEntry{};
     _patch_links_by_rip.clear();
     _patch_link_pool.clear();
+    _pending_patch_links = 0;
+    _patch_pending_gen = 1;
     clear_dispatch();
     _ic_pool.clear();
     _rejit_ic_pool.clear();
@@ -795,6 +829,76 @@ void Jit::mark_code_range(Region& r, uint64_t gpa, uint32_t bytes) {
     }
 }
 
+void Jit::invalidate_page_range(uint64_t gpa, uint32_t bytes) {
+    if (!bytes) return;
+    const uint32_t pg = static_cast<uint32_t>(gpa >> JitState::kPageShift);
+    const auto it = _page_regions.find(pg);
+    if (it == _page_regions.end()) {
+        invalidate_page(gpa);
+        return;
+    }
+    const uint64_t lo = gpa, hi = gpa + bytes;
+    auto overlaps_gpa = [&](const Region& r) {
+        for (const Region::Chunk& c : r.chunks)
+            if (c.host && c.gpa < hi && lo < c.gpa + c.bytes) return true;
+        for (const Region::Field& f : r.fields)
+            if (f.host && f.gpa < hi && lo < f.gpa + f.bytes) return true;
+        return false;
+    };
+    auto& list = it->second;
+    size_t keep = 0;
+    bool any_invalidated = false;
+    for (size_t i = 0; i < list.size(); ++i) {
+        Region* const r = list[i];
+        if (!overlaps_gpa(*r)) {
+            list[keep++] = r;
+            continue;
+        }
+        any_invalidated = true;
+        r->verified_gen = 0, r->marked_gen = 0;
+        ++r->rejit_gen;
+        r->rejit_pending = false;
+        const Key k{r->base + r->rip, r->gpa_page, r->base, r->shape};
+        CacheEntry& e = _cache[cache_index(k)];
+        if (e.region == r) e.gen = 0, e.region = nullptr;
+        JitState::Dispatch& d = _dispatch[dispatch_index(r->rip)];
+        if (d.code == r->code) d = JitState::Dispatch{};
+        unlink_rip(r->base + r->rip);
+    }
+    list.resize(keep);
+    if (!any_invalidated) {
+        rebuild_page_bits(pg);
+        return;
+    }
+    ++_counts.invalidations;
+    if (has_ics()) clear_invalid_ics();
+    if (list.empty()) {
+        _page_regions.erase(it);
+        _page_bits.erase(pg);
+        if (pg < _code_pages.size()) {
+            _code_pages[pg] = has_code_bytes(static_cast<uint64_t>(pg + 1u) << JitState::kPageShift, 15u) ? 1u : 0u;
+            if (pg > 0 && _page_bits.find(pg - 1u) == _page_bits.end()) _code_pages[pg - 1u] = 0;
+        }
+        if (!_code_map.empty()) {
+            const size_t first = static_cast<size_t>(pg) << (JitState::kPageShift - kCodeGranuleShift);
+            const size_t count = 1u << (JitState::kPageShift - kCodeGranuleShift);
+            if (first < _code_map.size()) {
+                const size_t n = std::min(count, _code_map.size() - first);
+                memset(&_code_map[first], 0, n);
+                if (n == count && has_code_bytes(static_cast<uint64_t>(pg + 1u) << JitState::kPageShift, 3u))
+                    _code_map[first + count - 1u] = 1;
+            }
+        }
+        if (const auto git = _gpa_vas.find(pg); git != _gpa_vas.end()) {
+            for (const uint64_t va_pg : git->second)
+                if (const auto vit = _code_vas.find(va_pg); vit != _code_vas.end() && vit->second == pg) _code_vas.erase(vit);
+            _gpa_vas.erase(git);
+        }
+        return;
+    }
+    rebuild_page_bits(pg);
+}
+
 void Jit::rebuild_page_bits(uint32_t pg) {
     const auto it = _page_regions.find(pg);
     if (it == _page_regions.end()) return;
@@ -812,6 +916,38 @@ void Jit::rebuild_page_bits(uint32_t pg) {
             if (c.host) set_bits(c.gpa, c.bytes);
         for (const Region::Field& f : r->fields)
             if (f.host) set_bits(f.gpa, f.bytes);
+    }
+    bool any_bits = false;
+    for (const uint64_t w : bits)
+        if (w) { any_bits = true; break; }
+    if (!_code_map.empty()) {
+        const size_t first = static_cast<size_t>(pg) << (JitState::kPageShift - kCodeGranuleShift);
+        const size_t count = 1u << (JitState::kPageShift - kCodeGranuleShift);
+        if (first < _code_map.size()) {
+            const size_t n = std::min(count, _code_map.size() - first);
+            memset(&_code_map[first], 0, n);
+            if (any_bits) {
+                for (uint32_t w = 0; w < kPage / 64u; ++w) {
+                    const uint64_t m = bits[w];
+                    if (!m) continue;
+                    for (uint32_t q = 0; q < 4u; ++q) {
+                        const uint32_t sub = static_cast<uint32_t>(m >> (q * 16u)) & 0xFFFFu;
+                        if (!sub) continue;
+                        const size_t g = first + static_cast<size_t>(w) * 4u + q;
+                        if (g < _code_map.size()) _code_map[g] = 1;
+                        if ((sub & 0x7u) && g > 0 && g - 1u < _code_map.size()) _code_map[g - 1u] = 1;
+                    }
+                }
+            }
+            if (n == count && has_code_bytes(static_cast<uint64_t>(pg + 1u) << JitState::kPageShift, 3u))
+                _code_map[first + count - 1u] = 1;
+        }
+    }
+    if (!any_bits) _page_bits.erase(pg);
+    if (pg < _code_pages.size()) {
+        _code_pages[pg] = (any_bits || has_code_bytes(static_cast<uint64_t>(pg + 1u) << JitState::kPageShift, 15u)) ? 1u : 0u;
+        if (pg > 0 && _page_bits.find(pg - 1u) == _page_bits.end())
+            _code_pages[pg - 1u] = has_code_bytes(static_cast<uint64_t>(pg) << JitState::kPageShift, 15u) ? 1u : 0u;
     }
 }
 
@@ -1161,6 +1297,7 @@ bool Jit::enter(Region& r) {
     const Key k{r.base + r.rip, r.gpa_page, r.base, r.shape};
     _cache[cache_index(k)] = {k, active_cr3(), &r, _verified_gen};
     register_dispatch(r, _i._g.cs.limit);
+    r.patch_checked_gen = _patch_pending_gen;
     ++_counts.entered;
     return true;
 }

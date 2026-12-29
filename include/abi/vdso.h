@@ -234,6 +234,45 @@ inline bool vdso_monotonic_timespec(uint64_t* out_sec, uint32_t* out_nsec) {
 #endif
 }
 
+inline bool vdso_monotonic_ns(uint64_t* out_ns) {
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
+    (void)out_ns;
+    return false;
+#else
+    const auto* v = reinterpret_cast<const VdsoClockData*>(kVdsoClockAddr);
+    if (__atomic_load_n(&v->magic, __ATOMIC_ACQUIRE) != kVdsoClockMagic) return false;
+    for (;;) {
+        const uint32_t s0 = __atomic_load_n(&v->seq, __ATOMIC_ACQUIRE);
+        if (s0 & 1u) {
+            vdso_detail::cpu_relax();
+            continue;
+        }
+        const uint32_t mode = v->tsc_mode;
+        const uint32_t ns_mult = v->ns_mult;
+        const uint32_t ns_shift = v->ns_shift;
+        const uint32_t base_nsec = v->base_nsec;
+        const uint64_t base_cycles = v->base_cycles;
+        const uint64_t base_sec = v->base_sec;
+        if (mode == 0u || ns_mult == 0u || ns_shift > 63u) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&v->seq, __ATOMIC_RELAXED) == s0) return false;
+            continue;
+        }
+#if defined(__aarch64__)
+        const uint64_t c = read_stable_counter(v->counter_retry_mask, [mode] { return vdso_detail::read_counter(mode); });
+#else
+        const uint64_t c = vdso_detail::read_counter(mode);
+#endif
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&v->seq, __ATOMIC_RELAXED) != s0) continue;
+        const uint64_t delta_c = static_cast<int64_t>(c - base_cycles) > 0 ? (c - base_cycles) : 0ULL;
+        *out_ns = base_sec * 1000000000ULL + static_cast<uint64_t>(base_nsec) +
+                  vdso_detail::scale_cycles(delta_c, ns_mult, ns_shift);
+        return true;
+    }
+#endif
+}
+
 inline bool vdso_monotonic_us(uint64_t* out_us) {
     uint64_t sec = 0;
     uint32_t nsec = 0;
@@ -243,6 +282,7 @@ inline bool vdso_monotonic_us(uint64_t* out_us) {
 }
 #else
 inline bool vdso_monotonic_timespec(uint64_t*, uint32_t*) { return false; }
+inline bool vdso_monotonic_ns(uint64_t*) { return false; }
 inline bool vdso_monotonic_us(uint64_t*) { return false; }
 #endif
 

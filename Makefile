@@ -2826,6 +2826,12 @@ $(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h user/vrtl/guest/*.
 	@mkdir -p $(dir $@)
 	$(CXX) $(LIBCXX_CXXFLAGS) $(GPU_JIT_FLAGS) -Iuser/vrtl -c $< -o $@
 
+ifeq ($(ARCH),x86_64)
+# Pure-integer vCPU exit-loop TUs: forbid SSE/MMX so host userspace never trips SVM lazy-FPU #NM on exits.
+VRTL_NO_SSE_OBJS := $(addprefix $(USER_DIR)/vrtl/,vm.o clock.o uart.o x86/cpu.o x86/machine.o x86/machine_run.o x86/cpuid.o x86/pit.o x86/pic.o x86/ioapic.o x86/lapic.o x86/vga.o)
+$(VRTL_NO_SSE_OBJS): private LIBCXX_CXXFLAGS += -mno-sse -mno-sse2 -mno-mmx
+endif
+
 $(USER_DIR)/ext2_vrtl.elf: $(VRTL_OBJS) $(SNDSYNTH_LIB) $(RIVR_JIT_LIB) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(VRTL_OBJS) $(SNDSYNTH_LIB) $(USER_GL_LIB) $(RIVR_JIT_LIB) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB)
 

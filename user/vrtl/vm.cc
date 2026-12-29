@@ -31,6 +31,33 @@ int32_t Vm::call(abi::IoRing& ring, abi::VmOp op, void* arg, uint64_t aux0, uint
     return usr::ring_call(ring, s);
 }
 
+int32_t Vm::run_with_regs(abi::IoRing& ring, uint32_t vcpu, const abi::x86::VmRegs& regs, abi::x86::VmRun& r) {
+    const uint32_t fd = _fd >= 0 ? static_cast<uint32_t>(_fd) : 0u;
+    abi::Sqe s0 = usr::make_sqe(abi::OpCode::kVm, fd, reinterpret_cast<uintptr_t>(&regs), 0, abi::kVmSetRegs, 1);
+    s0.flags = abi::kSqeFlagLink;
+    s0.aux[0] = vcpu;
+    abi::Sqe s1 = usr::make_sqe(abi::OpCode::kVm, fd, reinterpret_cast<uintptr_t>(&r), 0, abi::kVmRun, 2);
+    s1.aux[0] = vcpu;
+    usr::ring_push(ring, s0);
+    usr::ring_push(ring, s1);
+    int32_t err0 = 0, err1 = 0;
+    uint32_t got = 0;
+    while (got < 2u) {
+        if (const intptr_t rc = usr::ring_enter(ring); rc < 0) return static_cast<int32_t>(rc);
+        abi::Cqe cqe;
+        while (usr::ring_pop_cqe(ring, cqe)) {
+            if (cqe.user_data == 1u) err0 = cqe.result, ++got;
+            else if (cqe.user_data == 2u) err1 = cqe.result, ++got;
+        }
+        if (got < 2u && ring.sq_head == ring.sq_tail) return abi::kErrInval;
+    }
+    return err0 != 0 ? err0 : err1;
+}
+
+int32_t Vm::run_with_regs(uint32_t vcpu, const abi::x86::VmRegs& regs, abi::x86::VmRun& r) {
+    return run_with_regs(thread_ring(), vcpu, regs, r);
+}
+
 bool Vm::add_vcpu() { return op(abi::kVmCreateVcpu, nullptr) > 0; }
 
 void Vm::kick(uint32_t vcpu) { call(thread_ring(), abi::kVmKick, nullptr, vcpu); }
@@ -84,9 +111,9 @@ void Vm::hide(uint64_t gpa, uint64_t bytes) {
                 removed = true;
             }
             for (uint32_t j = i + 1u; j < _shown_count; ++j) {
-                __atomic_store_n(&_shown[j - 1u].gpa, _shown[j].gpa, __ATOMIC_RELAXED);
-                __atomic_store_n(&_shown[j - 1u].bytes, _shown[j].bytes, __ATOMIC_RELAXED);
-                __atomic_store_n(&_shown[j - 1u].host, _shown[j].host, __ATOMIC_RELAXED);
+                _shown[j - 1u].gpa = _shown[j].gpa;
+                _shown[j - 1u].bytes = _shown[j].bytes;
+                _shown[j - 1u].host = _shown[j].host;
             }
             __atomic_store_n(&_shown_count, _shown_count - 1u, __ATOMIC_RELAXED);
             continue;
@@ -110,9 +137,9 @@ bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset, bo
     }
     __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    __atomic_store_n(&_shown[_shown_count].gpa, gpa, __ATOMIC_RELAXED);
-    __atomic_store_n(&_shown[_shown_count].bytes, bytes, __ATOMIC_RELAXED);
-    __atomic_store_n(&_shown[_shown_count].host, m.host + offset, __ATOMIC_RELAXED);
+    _shown[_shown_count].gpa = gpa;
+    _shown[_shown_count].bytes = bytes;
+    _shown[_shown_count].host = m.host + offset;
     __atomic_store_n(&_shown_count, _shown_count + 1u, __ATOMIC_RELAXED);
     __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&_map_gen, 1u, __ATOMIC_RELEASE);

@@ -4,6 +4,7 @@
 
 #include "clock.h"
 
+#include "abi/vdso.h"
 #include "libc/time.h"
 
 namespace vrtl {
@@ -31,7 +32,6 @@ struct alignas(64) FastClock {
     alignas(8) uint64_t base_ns;
     alignas(8) uint64_t base_tsc;
     alignas(8) uint64_t scale_q32; // (dt_ns << 32) / dt_tsc
-    alignas(8) uint64_t last_ns;   // monotonic high-water mark across all threads
 };
 
 FastClock g_clock{};
@@ -65,13 +65,10 @@ inline uint64_t div_q32(uint64_t dt_ns, uint64_t dt_tsc) {
 }
 
 inline uint64_t clamp_monotonic(uint64_t ns) {
-    uint64_t prev = __atomic_load_n(&g_clock.last_ns, __ATOMIC_RELAXED);
-    while (ns > prev) {
-        if (__atomic_compare_exchange_n(&g_clock.last_ns, &prev, ns, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-            return ns;
-        }
-    }
-    return prev;
+    thread_local uint64_t tl_last_ns = 0;
+    if (__builtin_expect(ns < tl_last_ns, 0)) return tl_last_ns;
+    tl_last_ns = ns;
+    return ns;
 }
 
 bool probe_invariant_tsc() {
@@ -99,6 +96,12 @@ bool probe_invariant_tsc() {
 
 uint64_t now_ns() {
 #if defined(__x86_64__) || defined(__i386__)
+    // Fast vDSO path: plain non-atomic reads inside the vDSO seqlock (zero x87, zero cmpxchg8b, works without SSE2).
+    uint64_t vdso_ns = 0;
+    if (__builtin_expect(abi::vdso_monotonic_ns(&vdso_ns), 1)) {
+        return clamp_monotonic(vdso_ns);
+    }
+
     uint32_t avail = __atomic_load_n(&g_clock.avail, __ATOMIC_ACQUIRE);
     if (__builtin_expect(avail == 0u, 0)) {
         avail = probe_invariant_tsc() ? 2u : 1u;
@@ -108,12 +111,12 @@ uint64_t now_ns() {
         return clamp_monotonic(read_monotonic_ns());
     }
 
-    // Lock-free seqlock fast path: zero syscalls once calibrated.
+    // Lock-free seqlock fast path: plain non-atomic field reads protected by seq + acquire fences.
     const uint32_t s1 = __atomic_load_n(&g_clock.seq, __ATOMIC_ACQUIRE);
     if (__builtin_expect((s1 & 1u) == 0u, 1)) {
-        const uint64_t base_ns = __atomic_load_n(&g_clock.base_ns, __ATOMIC_RELAXED);
-        const uint64_t base_tsc = __atomic_load_n(&g_clock.base_tsc, __ATOMIC_RELAXED);
-        const uint64_t scale = __atomic_load_n(&g_clock.scale_q32, __ATOMIC_RELAXED);
+        const uint64_t base_ns = g_clock.base_ns;
+        const uint64_t base_tsc = g_clock.base_tsc;
+        const uint64_t scale = g_clock.scale_q32;
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__builtin_expect(__atomic_load_n(&g_clock.seq, __ATOMIC_RELAXED) == s1 && scale != 0u, 1)) {
             const uint64_t tsc = read_tsc_ordered();
@@ -134,7 +137,8 @@ uint64_t now_ns() {
 
     uint32_t s = __atomic_load_n(&g_clock.seq, __ATOMIC_ACQUIRE);
     if ((s & 1u) == 0u &&
-        __atomic_compare_exchange_n(&g_clock.seq, &s, s + 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        __atomic_compare_exchange_n(&g_clock.seq, &s, s + 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        __atomic_thread_fence(__ATOMIC_RELEASE);
         const uint64_t cur_base_ns = g_clock.base_ns;
         const uint64_t cur_base_tsc = g_clock.base_tsc;
         if (cur_base_ns == 0u) {
@@ -164,6 +168,8 @@ uint64_t now_ns() {
     }
     return clamp_monotonic(t_now);
 #else
+    uint64_t vdso_ns = 0;
+    if (__builtin_expect(abi::vdso_monotonic_ns(&vdso_ns), 1)) return vdso_ns;
     return read_monotonic_ns();
 #endif
 }

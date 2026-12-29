@@ -117,7 +117,7 @@ public:
     void sync_text_shadow(Vm& vm);
     void sync_text_byte(uint32_t addr, uint8_t v);
     bool poll_text(Vm& vm);
-    void render(Vm& vm, uint64_t now, Picture& p) const;
+    void render(Vm& vm, uint64_t now, Picture& p, uint64_t dirty_bands = ~0ull) const;
     bool render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force = false) const;
     uint64_t last_dirty_bands() const { return _last_dirty_bands; }
     // The screen of a text mode: the character of each cell with its attribute above, and the cursor if it is shown
@@ -167,10 +167,11 @@ private:
     uint8_t status(uint64_t now) const;
     void set_vertical(uint32_t lines);
     void set_scans(uint32_t height, bool doubled);
-    void render_text(Vm& vm, uint64_t now, Picture& p) const;
+    void render_text(Vm& vm, uint64_t now, Picture& p, uint64_t dirty_bands = ~0ull) const;
     void render_cga(Vm& vm, Picture& p) const;
-    void render_16(Picture& p) const;
-    void render_256(Vm& vm, Picture& p) const;
+    void render_16(Picture& p, uint64_t dirty_bands = ~0ull) const;
+    void render_256(Vm& vm, Picture& p, uint64_t dirty_bands = ~0ull) const;
+    uint32_t blink_step(uint64_t now) const;
     uint64_t reg_fingerprint() const;
     uint64_t fingerprint(Vm& vm, uint64_t now, uint64_t reg_h) const;
     uint64_t scan_dirty_bands(Vm& vm, uint64_t now, uint64_t reg_h) const;
@@ -192,11 +193,14 @@ private:
     mutable uint8_t _latched_preset = 0, _latched_pan = 0;
     mutable bool _pel_pan_used = false;
     mutable uint64_t _frame_base = 0, _last_pan_ns = 0;
+    mutable uint64_t _blink_base = 0;
+    mutable uint32_t _blink_tick = 0;
     mutable uint64_t _last_hash = 0, _last_reg_hash = 0;
     mutable uint64_t _last_dirty_bands = ~0ull;
     mutable uint64_t _band_hashes[64]{};
     mutable bool _band_hashes_valid = false;
     mutable abi::Fmt2d _last_fmt = abi::Fmt2d::kXrgb8888;
+    mutable const void* _last_pixels_ptr = nullptr;
     mutable uint32_t _last_gen = 0, _last_reg_gen = 0, _last_width = 0, _last_height = 0;
     mutable uint8_t _anim_streak = 0;
     mutable std::vector<uint32_t> _line_buf;

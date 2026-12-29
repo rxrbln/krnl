@@ -354,15 +354,20 @@ static uint32_t max_u8(Value v, bool wide) {
 }
 
 Value Lowering::cached_addr(const Insn& in, uint32_t bytes, bool write) {
-    const bool direct32_bail = _shape.mode == 4 && (_shape.direct & 3u) == 3u && !_region.no_bail;
+    const bool direct32 = _shape.mode == 4 && (_shape.direct & 3u) == 3u;
+    const bool direct32_nobail = direct32 && _region.no_bail;
+    const bool real16 = (_shape.direct & 64u) != 0 && (_shape.direct & 1u) != 0;
     const bool const_ram = in.base == kNoReg && in.index == kNoReg && !in.rip && !(_insn && _insn->patched && in.disp_bytes) &&
                            (_shape.flat >> in.seg & 1u) && is_const_direct32_ram(static_cast<uint32_t>(in.disp), bytes);
-    const bool can_cache = !(_shape.direct & 3u) || (direct32_bail && (!write || !(_shape.direct & 4u) || in.seg == kSs || const_ram));
+    const bool direct32_ok = direct32 && (in.seg == kSs || const_ram || (!_region.no_bail && (!write || !(_shape.direct & 4u))));
+    const bool real16_ok = real16 && (in.seg == kSs || (!_region.no_bail && (!write || !(_shape.direct & 4u))));
+    const bool can_cache = !(_shape.direct & 3u) || direct32_ok || real16_ok;
     if (!can_cache || in.mod == 3 || in.rip || in.address != _shape.mode || (_insn && _insn->patched && in.disp_bytes)) return nullptr;
     const Value bv = in.base != kNoReg ? gpr(in.base) : nullptr;
     const Value iv = in.index != kNoReg ? gpr(in.index) : nullptr;
     const int64_t disp = in.disp;
-    if (_num_hoisted && !_env.no_hoist && in.base != kNoReg && (in.seg == kDs || in.seg == kSs)) {
+    const bool hoist_seg_ok = in.seg == kSs || (!real16 && !direct32_nobail && in.seg == kDs);
+    if (_num_hoisted && !_env.no_hoist && in.base != kNoReg && hoist_seg_ok && (!real16 || in.index == kNoReg)) {
         const uint32_t idx_max = in.index == kNoReg ? 0u : max_u8(iv, _b.wide);
         if (idx_max <= 255u && in.scale <= 2) {
             const uint32_t need = (idx_max << in.scale) + bytes - 1u;
@@ -381,7 +386,7 @@ Value Lowering::cached_addr(const Insn& in, uint32_t bytes, bool write) {
                         return faddr;
                     };
                     if (_env.hoist_ok >> h & 1u) return compute_faddr();
-                    if ((_shape.direct & 16u) || direct32_bail || hb.span == 0) {
+                    if ((_shape.direct & 16u) || direct32_ok || real16_ok || hb.span == 0) {
                         Block* const fast = _b.block();
                         _b.br(is(::Op::Ne, hb.host, _b.word(0)), fast, retry(), RirBuilder::kAlways);
                         _b.bb = fast;

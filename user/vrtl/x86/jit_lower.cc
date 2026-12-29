@@ -119,11 +119,35 @@ void Lowering::sync_flags() {
         return;
     }
     if (!_writes_flags) return;
-    if (_env.flags_settled) {
+    if (_env.flags_settled || _env.reach_flags.kind == FlagSummary::kSettled) {
         keep(4, offsetof(JitState, flags), _b.c(0));
         return;
     }
     const uint32_t fb = flag_bytes();
+    const bool has_env = _env.flags.op != FlagOp::kNone;
+    const bool has_reach = !has_env && _env.reach_flags.kind == FlagSummary::kKnown;
+    const FlagOp known_op = has_env ? _env.flags.op : (has_reach ? _env.reach_flags.op : FlagOp::kNone);
+    if (known_op == FlagOp::kLogic || known_op == FlagOp::kProduct) {
+        const uint8_t sz = has_env ? _env.flags.size : _env.reach_flags.size;
+        keep(4, offsetof(JitState, flags), _b.c(static_cast<uint32_t>(known_op) | static_cast<uint32_t>(sz) << 8));
+        keep(fb, offsetof(JitState, a), _env.flags.a ? _env.flags.a : _b.load(fb, _flag_slot[1]));
+        return;
+    }
+    if (known_op == FlagOp::kInc || known_op == FlagOp::kDec || known_op == FlagOp::kShl || known_op == FlagOp::kShr || known_op == FlagOp::kSar) {
+        const uint8_t sz = has_env ? _env.flags.size : _env.reach_flags.size;
+        keep(4, offsetof(JitState, flags), _b.c(static_cast<uint32_t>(known_op) | static_cast<uint32_t>(sz) << 8));
+        keep(fb, offsetof(JitState, a), _env.flags.a ? _env.flags.a : _b.load(fb, _flag_slot[1]));
+        keep(fb, offsetof(JitState, b), _env.flags.b ? _env.flags.b : _b.load(fb, _flag_slot[2]));
+        return;
+    }
+    if ((known_op == FlagOp::kAdd || known_op == FlagOp::kSub) && ((has_env && !_env.flags.c) || (has_reach && _env.reach_flags.no_carry))) {
+        const uint8_t sz = has_env ? _env.flags.size : _env.reach_flags.size;
+        keep(4, offsetof(JitState, flags), _b.c(static_cast<uint32_t>(known_op) | static_cast<uint32_t>(sz) << 8));
+        keep(fb, offsetof(JitState, a), _env.flags.a ? _env.flags.a : _b.load(fb, _flag_slot[1]));
+        keep(fb, offsetof(JitState, b), _env.flags.b ? _env.flags.b : _b.load(fb, _flag_slot[2]));
+        keep(fb, offsetof(JitState, c), _b.c(0));
+        return;
+    }
     keep(4, offsetof(JitState, flags), _b.load(4, _flag_slot[0]));
     keep(fb, offsetof(JitState, a), _b.load(fb, _flag_slot[1]));
     keep(fb, offsetof(JitState, b), _b.load(fb, _flag_slot[2]));
@@ -267,7 +291,7 @@ void Lowering::leave(Value rip, uint32_t chain_cost, bool is_ret) {
         return;
     }
     const uint64_t const_rip = rip->op == ::Op::Const ? (_mode64 ? static_cast<uint64_t>(rip->imm) : static_cast<uint32_t>(rip->imm)) : 0ull;
-    if (rip->op == ::Op::Const && const_rip == _region.rip && joins(0) && !_num_hoisted) {
+    if (rip->op == ::Op::Const && const_rip == _region.rip && joins(0) && (!_num_hoisted || _hoisted_invariant)) {
         Block *const check = _b.block(), *const miss = _b.block();
         _b.br(is(::Op::LtS, _b.c(0), rem), check, miss, RirBuilder::kLikely);
         const Env saved = _env;
@@ -555,7 +579,7 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
     case Flow::kLeave: {
         const bool link_cs = (_shape.flat >> kCs & 1u) != 0 || (_shape.direct & 64u) != 0;
         auto push_ras = [&](uint64_t ret_rip) {
-            if (_fast_tier || !can_link() || !link_cs) return;
+            if (!can_link() || !link_cs) return;
             const Value top = kept(4, offsetof(JitState, ras_top));
             const Value next_top = _b.op(::Op::And, _b.op(::Op::Add, top, _b.c(1)), _b.c(JitState::kRasSize - 1u));
             keep(4, offsetof(JitState, ras_top), next_top);
@@ -1010,7 +1034,7 @@ void Lowering::analyze() {
                 used |= static_cast<uint16_t>((1u << 7) | (is_cmps ? (1u << 6) : (1u << 0)) | (in.rep ? (1u << 1) : 0u));
                 written |= static_cast<uint16_t>((1u << 7) | (is_cmps ? (1u << 6) : 0u) | (in.rep ? (1u << 1) : 0u));
                 uses_mem = true, used_segs |= static_cast<uint8_t>((1u << kEs) | (is_cmps ? (1u << in.seg) : 0u)), inf.retry = true, writes_flags = true;
-                if (in.rep) inf.reads = kAllFlags, uses_flags = true, inf.calls_step = true;
+                if (in.rep) inf.reads = kAllFlags, uses_flags = true;
                 else inf.writes = kAllFlags;
             } else {
                 fallback();
@@ -1154,7 +1178,9 @@ void Lowering::analyze() {
             const Flow fl = region_flow(_region.insns[b.first + b.count - 1u].in);
             uint8_t live = 0;
             if (fl == Flow::kLeave) {
-                live = b.taken >= 0 ? in_live[static_cast<size_t>(b.taken)] : kAllFlags;
+                live = b.taken >= 0 ? in_live[static_cast<size_t>(b.taken)]
+                     : b.next >= 0  ? in_live[static_cast<size_t>(b.next)]
+                                    : kAllFlags;
             } else {
                 if (fl == Flow::kBranch || fl == Flow::kJump) live |= b.taken < 0 ? kAllFlags : in_live[static_cast<size_t>(b.taken)];
                 if (fl == Flow::kBranch || fl == Flow::kPlain) live |= b.next < 0 ? kAllFlags : in_live[static_cast<size_t>(b.next)];
@@ -1300,21 +1326,34 @@ void Lowering::analyze() {
     _writes_flags = writes_flags;
     _uses_x87 = uses_x87;
     _has_loop = false;
-    for (const JitBlock& b : _region.blocks)
+    _self_reentry = false;
+    for (const JitBlock& b : _region.blocks) {
         if (b.loop) _has_loop = true;
-    const bool direct32_hoist = _shape.mode == 4 && (_shape.direct & 3u) == 3u && !_region.no_bail;
+        const JitInsn& last_n = _region.insns[b.first + b.count - 1u];
+        if (region_flow(last_n.in) == Flow::kLeave && last_n.in.op == 0xE8 && b.taken < 0 && branch_target(last_n.in, last_n.rip) == _region.rip)
+            _self_reentry = true;
+    }
+    const bool direct32_hoist = _shape.mode == 4 && (_shape.direct & 3u) == 3u;
+    const bool direct32_nobail = direct32_hoist && _region.no_bail;
+    const bool real16_hoist = (_shape.direct & 64u) != 0 && (_shape.direct & 1u) != 0;
     const bool linux_hoist = (_shape.direct & 16u) != 0;
     const bool paged_hoist = !(_shape.direct & 19u);
-    bool leaf_ok = !_fast_tier && (paged_hoist || direct32_hoist || linux_hoist) && (_shape.flat >> kDs & 1u) && (_shape.flat >> kSs & 1u);
+    const bool flat_ds_ss = (_shape.flat >> kDs & 1u) && (_shape.flat >> kSs & 1u);
+    bool leaf_ok = !_fast_tier && (((paged_hoist || direct32_hoist || linux_hoist) && flat_ds_ss) || real16_hoist);
+    bool any_term_barrier = false;
     if (leaf_ok) {
         for (const JitBlock& b : _region.blocks) {
-            if (_has_loop && b.taken < 0 && b.next < 0) continue; // terminal block cannot reach any loop/join block
+            const bool is_term = _has_loop && b.taken < 0 && b.next < 0;
             for (uint32_t k = b.first; k < b.first + b.count; ++k) {
                 const Insn& in = _region.insns[k].in;
                 const uint32_t op = in.op;
                 if (info[k].calls_step || (in.rep != 0 && (op == 0xA4 || op == 0xA5 || op == 0xAA || op == 0xAB)) || op == (kOp0F | 0x01)) {
-                    leaf_ok = false;
-                    break;
+                    if (is_term) {
+                        any_term_barrier = true;
+                    } else {
+                        leaf_ok = false;
+                        break;
+                    }
                 }
             }
             if (!leaf_ok) break;
@@ -1322,6 +1361,7 @@ void Lowering::analyze() {
     }
     _pure_leaf = leaf_ok && _has_loop;
     _num_hoisted = 0;
+    _hoisted_invariant = false;
     if (leaf_ok) {
         constexpr uint8_t kSp = 4, kBp = 5;
         uint16_t hoist_written = 0;
@@ -1361,7 +1401,12 @@ void Lowering::analyze() {
                 blk_written |= info[k].written;
                 if (in.mod == 3 || in.base == kNoReg || in.rip || in.address != _shape.mode || (jn.patched && in.disp_bytes)) continue;
                 if ((hoist_written >> in.base & 1u) || (cur_written >> in.base & 1u)) continue;
-                if (in.seg != kDs && in.seg != kSs) continue;
+                if (real16_hoist || direct32_nobail) {
+                    if (in.seg != kSs) continue;
+                    if (real16_hoist && in.index != kNoReg) continue;
+                } else if (in.seg != kDs && in.seg != kSs) {
+                    continue;
+                }
                 const uint32_t op = in.op, which = in.reg & 7u;
                 bool is_read = false, is_write = false;
                 uint32_t mbytes = in.size;
@@ -1453,6 +1498,15 @@ void Lowering::analyze() {
             for (uint32_t i = 0; i < _num_hoisted; ++i)
                 if (hoist_const_cnt[i] >= 3u) _hoisted[keep_n++] = _hoisted[i];
             _num_hoisted = keep_n;
+        }
+        if (_num_hoisted && !any_term_barrier) {
+            _hoisted_invariant = true;
+            for (uint32_t i = 0; i < _num_hoisted; ++i) {
+                if (_written_gprs >> _hoisted[i].base_reg & 1u) {
+                    _hoisted_invariant = false;
+                    break;
+                }
+            }
         }
     }
 }
@@ -1703,7 +1757,7 @@ void Lowering::run() {
                     const Value ok = is(::Op::LtU, lo_va, lim);
                     hb.host = check_clean_pages(ok, lo_va, _b.op(::Op::Add, _direct_ram, lo_va));
                 }
-            } else if (!_mode64 && (_shape.direct & 3u) == 3u) {
+            } else if (!_mode64 && _shape.mode == 4 && (_shape.direct & 3u) == 3u) {
                 const Value lo_va = hb.disp ? _b.sum(base_v, _b.c(static_cast<uint32_t>(hb.disp))) : base_v;
                 const Value rel = _b.zext(_b.op(::Op::Sub, lo_va, _b.c(0x100000u)), 4);
                 const Value hi_lim = hb.span <= 3u ? _high_span
@@ -1711,6 +1765,14 @@ void Lowering::run() {
                 const Value low_lim = hb.span <= 3u ? direct_end_v
                                                     : _b.select(is(::Op::LtU, direct_end_v, _b.c(hb.span - 3u)), _b.c(0), _b.op(::Op::Sub, direct_end_v, _b.c(hb.span - 3u)));
                 const Value ok = _b.op(::Op::Or, is(::Op::LtU, rel, hi_lim), is(::Op::LtU, lo_va, low_lim));
+                hb.host = check_clean_pages(ok, lo_va, _b.op(::Op::Add, _direct_ram, lo_va));
+            } else if ((_shape.direct & 64u) != 0 && (_shape.direct & 1u) != 0) {
+                const Value lo_off = _b.zext(hb.disp ? _b.op(::Op::Add, base_v, _b.c(static_cast<uint32_t>(hb.disp))) : base_v, 2);
+                const Value lo_va = _b.sum(lo_off, _seg_base[kSs]);
+                const Value off_ok = is(::Op::LtU, lo_off, _b.c(0xFFFDu - hb.span));
+                const Value low_lim = hb.span <= 3u ? direct_end_v
+                                                    : _b.select(is(::Op::LtU, direct_end_v, _b.c(hb.span - 3u)), _b.c(0), _b.op(::Op::Sub, direct_end_v, _b.c(hb.span - 3u)));
+                const Value ok = _b.op(::Op::And, off_ok, is(::Op::LtU, lo_va, low_lim));
                 hb.host = check_clean_pages(ok, lo_va, _b.op(::Op::Add, _direct_ram, lo_va));
             } else if (_mode64) {
                 const Value lo_va = hb.disp ? _b.op(::Op::Add, base_v, _b.c64(static_cast<uint64_t>(static_cast<int64_t>(hb.disp)))) : base_v;

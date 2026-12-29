@@ -262,14 +262,7 @@ static void fill_cpuid(const Vm& vm, const Machine& machine, uint32_t cpu_index,
     r.rax = a, r.rbx = b, r.rcx = c, r.rdx = d;
 }
 
-void Cpu::cpuid(abi::x86::VmRun& r) const {
-    const uint32_t leaf = static_cast<uint32_t>(r.rax);
-    bool osxsave = false;
-    if (!_vm.software() && _vm.caps().backend != abi::kVmBackendVm86 &&
-        (_vm.caps().caps & abi::kVmCapXsave) != 0u && (leaf == 1u || leaf == 0xDu)) {
-        abi::x86::VmRegs regs{};
-        if (const_cast<Cpu*>(this)->get_regs(regs)) osxsave = (regs.cr4 & kCr4Osxsave) != 0u;
-    }
+void Cpu::cpuid(abi::x86::VmRun& r, bool osxsave) const {
     fill_cpuid(_vm, _machine, _index, osxsave, r);
 }
 

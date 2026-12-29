@@ -2825,7 +2825,6 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
         if ((cr0 & (1ULL << 3)) == 0) asm volatile("mov %0, %%cr0" : : "r"(cr0 | (1ULL << 3)) : "memory");
         me.cr0_ts = true;
     }
-    if (g_xsave_mask) ensure_hw_xcr0(me, g_xsave_mask);
     return ok;
 }
 
@@ -3240,6 +3239,7 @@ void ctx_store_fpu(hal::TaskContext* ctx) {
         return;
     }
     cr0_clear_ts(me);
+    ensure_hw_xcr0(me, g_xsave_mask);
     if (g_xsave_mask && !ctx->fpu_valid) {
         for (size_t i = 512; i < 576; ++i) ctx->fpu[i] = 0;
     }
@@ -3262,7 +3262,10 @@ void ctx_load_fpu(const hal::TaskContext* ctx) {
     Cpu& me = this_cpu();
     if (!ctx || me.ctx != ctx) return;
     if (me.fpu_vcpu) vcpu_fpu_flush_local(me, false);
-    else cr0_clear_ts(me);
+    else {
+        cr0_clear_ts(me);
+        ensure_hw_xcr0(me, g_xsave_mask);
+    }
     fpu_restore(ctx->fpu_valid ? ctx->fpu : g_zero_fxsave);
 }
 
@@ -3330,6 +3333,7 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
 
 [[noreturn]] void task_run_current() {
     Cpu& me = this_cpu();
+    ensure_hw_xcr0(me, g_xsave_mask);
     aspace_switch(me.aspace);
     hal_resume_user_frame_asm(me.task, me.kstack_top);
 }
@@ -4950,7 +4954,10 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         const bool drained = drain_user32_pending(me);
         const bool same_task = (!drained && from_user && caller != nullptr && me.task == caller &&
                                 caller->vector == 0x80);
-        if (from_user && me.task) *frame = *me.task;
+        if (from_user) {
+            ensure_hw_xcr0(me, g_xsave_mask);
+            if (me.task) *frame = *me.task;
+        }
         return same_task ? 1ULL : 0ULL;
     }
 
@@ -4961,6 +4968,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         }
         if (me.cr0_ts) {
             cr0_clear_ts(me);
+            ensure_hw_xcr0(me, g_xsave_mask);
             return 0;
         }
     }

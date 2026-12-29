@@ -2162,6 +2162,15 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         g_perf_vm_io_overflow = 0;
         memset(g_perf_vm_mmio, 0, sizeof(g_perf_vm_mmio));
         g_perf_vm_mmio_overflow = 0;
+        for (uint32_t c = 0; c < g_cpu_limit; ++c) {
+            g_per_cpu[c].vm_entries = 0;
+            memset(g_per_cpu[c].vm_ops, 0, sizeof(g_per_cpu[c].vm_ops));
+            memset(g_per_cpu[c].vm_exits, 0, sizeof(g_per_cpu[c].vm_exits));
+            memset(g_per_cpu[c].vm_io, 0, sizeof(g_per_cpu[c].vm_io));
+            g_per_cpu[c].vm_io_overflow = 0;
+            memset(g_per_cpu[c].vm_mmio, 0, sizeof(g_per_cpu[c].vm_mmio));
+            g_per_cpu[c].vm_mmio_overflow = 0;
+        }
         g_perf_irq_waits = 0;
         g_perf_irq_timeouts = 0;
         g_perf_irq_hits = 0;
@@ -2813,28 +2822,61 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 out += '\n';
             }
         }
-        // VM exit / I/O port / MMIO breakdown (kvm_stat style).
-        const uint64_t vm_entries = __atomic_load_n(&g_perf_vm_entries, __ATOMIC_RELAXED);
+        // VM exit / I/O port / MMIO breakdown (kvm_stat style), summed across PerCpu counters.
+        uint64_t vm_entries = __atomic_load_n(&g_perf_vm_entries, __ATOMIC_RELAXED);
+        uint32_t vm_exits[kPerfVmExits]{};
+        uint32_t vm_ops[kPerfVmOps]{};
+        for (size_t i = 0; i < kPerfVmExits; ++i) vm_exits[i] = g_perf_vm_exits[i];
+        for (size_t i = 0; i < kPerfVmOps; ++i) vm_ops[i] = __atomic_load_n(&g_perf_vm_ops[i], __ATOMIC_RELAXED);
+        for (uint32_t c = 0; c < g_cpu_limit; ++c) {
+            const PerCpu& pc = g_per_cpu[c];
+            vm_entries += pc.vm_entries;
+            for (size_t i = 0; i < kPerfVmExits; ++i) vm_exits[i] += pc.vm_exits[i];
+            for (size_t i = 0; i < kPerfVmOps; ++i) vm_ops[i] += pc.vm_ops[i];
+        }
         if (vm_entries > 0) {
             out.fmt("vm entries=%llu fills=%u io=%u mmio=%u hlt=%u int=%u cpuid=%u msr=%u intr=%u fault=%u fpu=%u vendor=%u\n",
                     static_cast<unsigned long long>(vm_entries), g_perf_vm_fills,
-                    g_perf_vm_exits[abi::kVmExitIo], g_perf_vm_exits[abi::kVmExitMmio],
-                    g_perf_vm_exits[abi::kVmExitHlt], g_perf_vm_exits[abi::kVmExitInt],
-                    g_perf_vm_exits[abi::kVmExitCpuid], g_perf_vm_exits[abi::kVmExitMsr],
-                    g_perf_vm_exits[abi::kVmExitIntr], g_perf_vm_exits[abi::kVmExitFault],
-                    g_perf_vm_exits[abi::kVmExitFpu], g_perf_vm_exits[abi::kVmExitVendor]);
+                    vm_exits[abi::kVmExitIo], vm_exits[abi::kVmExitMmio],
+                    vm_exits[abi::kVmExitHlt], vm_exits[abi::kVmExitInt],
+                    vm_exits[abi::kVmExitCpuid], vm_exits[abi::kVmExitMsr],
+                    vm_exits[abi::kVmExitIntr], vm_exits[abi::kVmExitFault],
+                    vm_exits[abi::kVmExitFpu], vm_exits[abi::kVmExitVendor]);
             static constexpr const char* kVmOpNames[kPerfVmOps] = {
                 "query", "create", "map", "get_regs", "set_regs", "run",
                 "attach_pci", "set_ldt", "create_vcpu", "kick", "irqchip", "set_irq",
             };
             out += "vm_ops";
             for (size_t i = 0; i < kPerfVmOps; ++i) {
-                const uint32_t cnt = __atomic_load_n(&g_perf_vm_ops[i], __ATOMIC_RELAXED);
-                if (cnt) out.fmt(" %s=%u", kVmOpNames[i], cnt);
+                if (vm_ops[i]) out.fmt(" %s=%u", kVmOpNames[i], vm_ops[i]);
             }
             out += '\n';
-            PerfVmIoSlot io[kPerfVmIoSlots];
-            memcpy(io, g_perf_vm_io, sizeof(io));
+            PerfVmIoSlot io[kPerfVmIoSlots]{};
+            uint32_t io_overflow = g_perf_vm_io_overflow;
+            for (uint32_t c = 0; c < g_cpu_limit; ++c) {
+                const PerCpu& pc = g_per_cpu[c];
+                io_overflow += pc.vm_io_overflow;
+                for (size_t s = 0; s < kPerfVmIoSlots; ++s) {
+                    if (__atomic_load_n(&pc.vm_io[s].used, __ATOMIC_ACQUIRE) == 0u || pc.vm_io[s].count == 0u) continue;
+                    const uint16_t port = pc.vm_io[s].port;
+                    const uint8_t dir = pc.vm_io[s].is_in;
+                    const uint32_t cnt = pc.vm_io[s].count;
+                    bool merged = false;
+                    for (size_t i = 0; i < kPerfVmIoSlots; ++i) {
+                        if (!io[i].used) {
+                            io[i] = PerfVmIoSlot{port, dir, 1u, cnt};
+                            merged = true;
+                            break;
+                        }
+                        if (io[i].port == port && io[i].is_in == dir) {
+                            io[i].count += cnt;
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if (!merged) io_overflow += cnt;
+                }
+            }
             bool any_io = false;
             for (size_t i = 0; i < kPerfVmIoSlots; ++i) if (io[i].used && io[i].count) any_io = true;
             if (any_io) {
@@ -2847,11 +2889,34 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                     out.fmt(" %s:%x=%u", io[best].is_in ? "in" : "out", io[best].port, io[best].count);
                     io[best].count = 0;
                 }
-                if (g_perf_vm_io_overflow) out.fmt(" other=%u", g_perf_vm_io_overflow);
+                if (io_overflow) out.fmt(" other=%u", io_overflow);
                 out += '\n';
             }
-            PerfVmMmioSlot mmio[kPerfVmMmioSlots];
-            memcpy(mmio, g_perf_vm_mmio, sizeof(mmio));
+            PerfVmMmioSlot mmio[kPerfVmMmioSlots]{};
+            uint32_t mmio_overflow = g_perf_vm_mmio_overflow;
+            for (uint32_t c = 0; c < g_cpu_limit; ++c) {
+                const PerCpu& pc = g_per_cpu[c];
+                mmio_overflow += pc.vm_mmio_overflow;
+                for (size_t s = 0; s < kPerfVmMmioSlots; ++s) {
+                    if (__atomic_load_n(&pc.vm_mmio[s].used, __ATOMIC_ACQUIRE) == 0u || pc.vm_mmio[s].count == 0u) continue;
+                    const uint64_t page = pc.vm_mmio[s].page;
+                    const uint32_t cnt = pc.vm_mmio[s].count;
+                    bool merged = false;
+                    for (size_t i = 0; i < kPerfVmMmioSlots; ++i) {
+                        if (!mmio[i].used) {
+                            mmio[i] = PerfVmMmioSlot{page, cnt, 1u};
+                            merged = true;
+                            break;
+                        }
+                        if (mmio[i].page == page) {
+                            mmio[i].count += cnt;
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if (!merged) mmio_overflow += cnt;
+                }
+            }
             bool any_mmio = false;
             for (size_t i = 0; i < kPerfVmMmioSlots; ++i) if (mmio[i].used && mmio[i].count) any_mmio = true;
             if (any_mmio) {
@@ -2864,7 +2929,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                     out.fmt(" %llx=%u", static_cast<unsigned long long>(mmio[best].page), mmio[best].count);
                     mmio[best].count = 0;
                 }
-                if (g_perf_vm_mmio_overflow) out.fmt(" other=%u", g_perf_vm_mmio_overflow);
+                if (mmio_overflow) out.fmt(" other=%u", mmio_overflow);
                 out += '\n';
             }
         }

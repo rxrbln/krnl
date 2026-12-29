@@ -49,9 +49,13 @@ constexpr uint32_t kVmEventFault    = kVmEventValid | (3u << 8);
 constexpr uint32_t kVmEventSoftInt  = kVmEventValid | (4u << 8); // INT n reported by kVmExitInt
 
 // VmRun::flags
-constexpr uint32_t kVmRunGprs         = 1u << 0; // rax, rbx, rcx, rdx and rip go to the guest
-constexpr uint32_t kVmRunIrqWindow    = 1u << 1; // exit with kVmExitIntr once irq_ready
-constexpr uint32_t kVmRunTrapDpmiInts = 1u << 2; // VM86: trap INT 1Ch/23h/24h to userspace (DPMI hooks active)
+constexpr uint32_t kVmRunGprs          = 1u << 0; // rax, rbx, rcx, rdx and rip go to the guest
+constexpr uint32_t kVmRunIrqWindow     = 1u << 1; // exit with kVmExitIntr once irq_ready
+constexpr uint32_t kVmRunTrapDpmiInts  = 1u << 2; // VM86: trap INT 1Ch/23h/24h to userspace (DPMI hooks active)
+constexpr uint32_t kVmRunFastDpmiInt31 = 1u << 3; // VM86: emulate DPMI INT 31h AX=0900..0902 in-kernel
+
+// VmRun::exit_flags (out)
+constexpr uint8_t kVmExitFlagOsxsave = 1u << 0; // guest CR4.OSXSAVE is set
 
 struct VmRun {
     uint32_t flags;        // kVmRun*
@@ -62,7 +66,8 @@ struct VmRun {
     uint64_t rflags;       // out
     VmExit   exit;         // out
     uint8_t  cr8;          // in/out: task priority (CR8[3:0] <-> LAPIC TPR[7:4])
-    uint8_t  pad[7];
+    uint8_t  exit_flags;   // out: kVmExitFlag*
+    uint8_t  pad[6];
 };
 
 inline bool vm_exit_writes(const VmExit& e) { return e.io_is_in == 0; } // kVmExitMmio
@@ -86,6 +91,8 @@ using x86::kVmEventSoftInt;
 using x86::kVmRunGprs;
 using x86::kVmRunIrqWindow;
 using x86::kVmRunTrapDpmiInts;
+using x86::kVmRunFastDpmiInt31;
+using x86::kVmExitFlagOsxsave;
 using x86::vm_exit_writes;
 using x86::vm_run_again;
 
