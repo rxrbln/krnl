@@ -311,7 +311,8 @@ struct SmbClient {
         return true;
     }
 
-    bool tcp_read_exact(abi::IoRing& ring, uint8_t* dst, size_t len) {
+    // Without the rest of a record nothing later on the connection can be read.
+    bool tcp_read_exact(abi::IoRing& ring, uint8_t* dst, size_t len, bool record_start = false) {
         if (data_fd < 0 || !ensure_tcp_shm(ring)) return false;
         size_t off = 0;
         int empty_tries = 0;
@@ -325,12 +326,16 @@ struct SmbClient {
             sqe.aux[0] = g_tcp_shm_id;
             const int32_t r = usr::ring_call(ring, sqe);
             if (r == abi::kErrAgain) {
-                if (++empty_tries > 600) { last_err = "rx_timeout"; return false; }
+                if (++empty_tries > 600) {
+                    if (!record_start || off) close_tcp(ring);
+                    last_err = "rx_timeout";
+                    return false;
+                }
                 if (empty_tries > 64) usr::sleep_ms(ring, 2u);
                 else usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 216));
                 continue;
             }
-            if (r <= 0) { last_err = "rx_eof"; return false; }
+            if (r <= 0) { close_tcp(ring); last_err = "rx_eof"; return false; }
             empty_tries = 0;
             const size_t got = (static_cast<size_t>(r) < chunk) ? static_cast<size_t>(r) : chunk;
             __builtin_memcpy(dst + off, g_tcp_shm_buf, got);
@@ -490,7 +495,7 @@ struct SmbClient {
 
         for (uint32_t tries = 0; tries < 16u; ++tries) {
             uint8_t nb[4]{};
-            if (!tcp_read_exact(ring, nb, 4u)) {
+            if (!tcp_read_exact(ring, nb, 4u, true)) {
                 last_err = "rx_nb";
                 return false;
             }
@@ -499,11 +504,13 @@ struct SmbClient {
             const uint32_t rlen = nb_word & 0x00FFFFFFu;
             if (rlen < kSmb2HdrLen || rlen > 512u * 1024u) {
                 last_err = "rx_len";
+                close_tcp(ring);
                 return false;
             }
             resp.clear();
             if (!resp.resize(rlen)) {
                 last_err = "oom";
+                close_tcp(ring);
                 return false;
             }
             if (!tcp_read_exact(ring, resp.data(), rlen)) {
@@ -569,8 +576,8 @@ struct SmbClient {
                 return false;
             }
 
+            if (abi::rd_le64(resp.data() + 24u) != expected_mid) continue; // of a request that was given up
             if (abi::rd_le16(resp.data() + 12u) != expected_cmd ||
-                abi::rd_le64(resp.data() + 24u) != expected_mid ||
                 (session_id != 0u && abi::rd_le64(resp.data() + 40u) != session_id)) {
                 last_err = "bad_reply_hdr";
                 return false;
