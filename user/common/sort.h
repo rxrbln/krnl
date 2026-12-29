@@ -8,9 +8,12 @@
 
 namespace usr {
 
-// Shell sort: no recursion and no extra memory. `less(a, b)` tells whether a comes first.
+// Shell sort with the gaps 1, 4, 13, 40, ... (Knuth, TAOCP 3, 5.2.1): O(n^1.5) without recursion or extra memory.
+// `less(a, b)` tells whether a comes first.
 template <class T, class Less> void sort(T* v, size_t n, Less&& less) {
-    for (size_t gap = n / 2u; gap > 0; gap /= 2u) {
+    size_t gap = 1;
+    while (gap < n / 3u) gap = 3u * gap + 1u;
+    for (; gap > 0; gap /= 3u) {
         for (size_t i = gap; i < n; ++i) {
             const T tmp = v[i];
             size_t j = i;

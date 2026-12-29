@@ -31,6 +31,7 @@ KRNL_MATCH_DT("dw-mmc");
 #include "common/lru_cache.h"
 #include "common/mem.h"
 #include "common/ring_client.h"
+#include "common/sort.h"
 #include "crypto/wipe.h"
 #include "drivers/blk_drv.h"
 #include "blk-srv/tape_stream.h"
@@ -427,18 +428,8 @@ bool flush_disk(const Disk& d) {
     }
     if (dirty.empty()) return true;
 
-    // Shell-sort dirty pages by page index ascending so adjacent pages coalesce.
-    for (size_t gap = dirty.size() / 2u; gap > 0; gap /= 2u) {
-        for (size_t i = gap; i < dirty.size(); ++i) {
-            const DirtyPage tmp = dirty[i];
-            size_t j = i;
-            while (j >= gap && dirty[j - gap].page > tmp.page) {
-                dirty[j] = dirty[j - gap];
-                j -= gap;
-            }
-            dirty[j] = tmp;
-        }
-    }
+    // In the order of the disk, so that adjacent pages coalesce
+    usr::sort(dirty, [](const DirtyPage& a, const DirtyPage& b) { return a.page < b.page; });
 
     const uint32_t drv_bytes = d.dev
         ? ((d.dev->io_direct_batch && g_dma.bytes) ? g_dma.bytes : d.dev->max_copy_bytes)

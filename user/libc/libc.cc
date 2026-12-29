@@ -2476,7 +2476,9 @@ void qsort(void* base, size_t nmemb, size_t size, int (*compar)(const void*, con
             pb[k] = tmp;
         }
     };
-    for (size_t gap = nmemb / 2; gap > 0; gap /= 2) {
+    size_t gap = 1; // as usr::sort
+    while (gap < nmemb / 3) gap = 3 * gap + 1;
+    for (; gap > 0; gap /= 3) {
         for (size_t i = gap; i < nmemb; ++i) {
             for (size_t j = i; j >= gap && compar(bytes + (j - gap) * size, bytes + j * size) > 0; j -= gap) {
                 swap_elem(j - gap, j);
