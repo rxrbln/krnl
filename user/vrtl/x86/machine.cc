@@ -483,6 +483,7 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v, uint64_t& now) {
         }
         if (Fdc::has(port) && _fdc.io(port, in, v, _dma)) return true;
         if (port == kGameport) {
+            if (!_gameport) { if (in) v = 0xffu; return true; }
             const uint64_t t = get_now();
             if (!in) _joy_start = t;
             else {

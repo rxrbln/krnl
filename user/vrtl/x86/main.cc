@@ -78,6 +78,7 @@ int usage(FILE* to) {
           "      --filter SPEC               post-processing upscaling filter: none|nearest|linear|sharp|epx|scanlines|\n"
           "                                  crt|trinitron|slotmask|lcd|cas|bicubic|mono|amber|green|FILE.glsl|FILE.comp|\n"
           "                                  FILE.spv (optional +compute/+fragment and :p0,p1,p2,p3)\n"
+          "      --no-gameport               leave DOS joystick port disconnected\n"
           "      --ems MIB                   expanded memory (8), 0: none\n"
           "      --dpmi auto|on|off          DPMI 1.0 host (auto)\n"
           "  -D, --drive LETTER=DIR[,ro]     map an extra DOS drive letter\n"
@@ -89,6 +90,7 @@ int usage(FILE* to) {
 }
 
 constexpr option kOptions[] = {
+    {"no-gameport", no_argument, nullptr, 0},
     {"memory", required_argument, nullptr, 'm'}, {"jit", no_argument, nullptr, 0},           {"no-jit", no_argument, nullptr, 0},       {"software", no_argument, nullptr, 0},       {"help", no_argument, nullptr, 'h'},
     {"kernel", required_argument, nullptr, 'k'}, {"append", required_argument, nullptr, 'a'}, {"initrd", required_argument, nullptr, 'i'}, {"smp", required_argument, nullptr, 0},
     {"disk", required_argument, nullptr, 'd'},   {"share", required_argument, nullptr, 0},   {"9p", required_argument, nullptr, 0},     {"net", required_argument, nullptr, 0},
@@ -278,6 +280,7 @@ extern "C" int main(int argc, char** argv) {
     const char *kernel = nullptr, *append = "", *initrd = nullptr, *sysroot = nullptr;
     const char *bios_path = nullptr, *vars_path = nullptr, *load_state = nullptr, *save_state = nullptr, *filter_arg = nullptr;
     GuestSpec spec;
+    bool gameport = true;
     bool window = true, window_text = false, term = false, jit = true, software = false, custom_mib = false, boot_mbr = false;
     unsigned long mib = 128, cpus = 1, ems = 8, cycles = 0, mhz = 0;
     int dpmi_mode = 0;
@@ -306,6 +309,7 @@ extern "C" int main(int argc, char** argv) {
         else if (is("cdrom")) cdroms.push_back(value);
         else if (is("dpmi") && (!strcmp(value, "auto") || !strcmp(value, "on") || !strcmp(value, "off"))) dpmi_mode = value[0] == 'a' ? 0 : value[1] == 'n' ? 1 : -1;
         else if (parse_switch(name, "jit", jit) || spec.parse(name, value)) continue;
+        else if (is("no-gameport")) gameport = false;
         else if (is("screen") && (!strcmp(value, "auto") || !strcmp(value, "window") || !strcmp(value, "term") || !strcmp(value, "none"))) window = value[0] != 'n', window_text = value[0] == 'w', term = value[0] == 't';
         else if (is("filter")) filter_arg = value;
         else if (is("memory") && parse_number(name, value, kMinMib, kMaxMib, mib)) custom_mib = true;
@@ -483,6 +487,7 @@ extern "C" int main(int argc, char** argv) {
         TermScreen text(console, auto_mode && !auto_gpu);
         Screens screen((term || (auto_mode && !auto_gpu)) ? &text : nullptr, &graphics);
         Machine machine(vm, console, none, &dos, window ? &screen : nullptr);
+        if (!gameport) machine.disable_gameport();
         for (size_t i = 0; i < dos.disk_count() && i < 2; ++i) {
             uint64_t bytes = 0;
             bool ro = false;
