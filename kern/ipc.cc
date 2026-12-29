@@ -1624,7 +1624,7 @@ bool irq_open(uint32_t irq) {
 
 bool futex_key(Task* t, uint64_t addr, FutexKey* key) {
     const hal::VirtAddr va = static_cast<hal::VirtAddr>(addr);
-    if ((va & 3u) != 0 || va < g_boot->user_vbase || va + 4 > g_boot->user_vbase + g_boot->user_vsize) return false;
+    if (va % alignof(uint32_t) != 0 || va < g_boot->user_vbase || va + 4 > g_boot->user_vbase + g_boot->user_vsize) return false;
     const kern::ShmRef* r = process_of(t).vm.shm_overlap(va, va + 4, g_boot->page_size);
     *key = r ? FutexKey{(va - r->va) | 1u, r->id} : FutexKey{va, 0u};
     return true;
@@ -1644,6 +1644,23 @@ bool task_has_more_ipc(uint32_t owner_slot) {
     }
     return false;
 }
+
+// Counts a waiter before it reads the word: who changes the word later and looks without the lock sees the count. The fence is for
+// machines where an atomic addition does not order the next load.
+struct FutexProbe {
+    WaitList* bucket = nullptr;
+    void enter(WaitList& b) {
+        bucket = &b;
+        __atomic_fetch_add(&g_futex_waiter_count, 1u, __ATOMIC_SEQ_CST);
+        __atomic_fetch_add(&b.probes, 1u, __ATOMIC_SEQ_CST);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
+    ~FutexProbe() {
+        if (!bucket) return;
+        __atomic_fetch_sub(&bucket->probes, 1u, __ATOMIC_RELEASE);
+        __atomic_fetch_sub(&g_futex_waiter_count, 1u, __ATOMIC_RELEASE);
+    }
+};
 
 int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
     if (sqe.len < sizeof(abi::IpcMsg)) {
@@ -1685,28 +1702,13 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
             t->blocked_svc_idx = -1;
             return ended(abi::kErrAgain);
         }
-        struct FutexProbeGuard {
-            WaitList* bucket = nullptr;
-            void enter(WaitList* b) {
-                bucket = b;
-                __atomic_fetch_add(&g_futex_waiter_count, 1u, __ATOMIC_SEQ_CST);
-                __atomic_fetch_add(&bucket->probes, 1u, __ATOMIC_SEQ_CST);
-            }
-            ~FutexProbeGuard() {
-                if (bucket) {
-                    __atomic_fetch_sub(&bucket->probes, 1u, __ATOMIC_RELEASE);
-                    __atomic_fetch_sub(&g_futex_waiter_count, 1u, __ATOMIC_RELEASE);
-                }
-            }
-        } futex_probe;
+        FutexProbe probe;
         FutexKey futex{};
         if ((sqe.op_flags & abi::kIpcRecvWakeFutex) != 0) {
-            if (!futex_key(t, sqe.aux[2], &futex)) return abi::kErrInval;
-            futex_probe.enter(&wait_list(WaitOn::kFutex, futex_id(*t, futex)));
             uint32_t cur = 0;
-            if (!copy_from_user(&cur, static_cast<hal::VirtAddr>(sqe.aux[2]), sizeof(cur))) {
-                return abi::kErrInval;
-            }
+            if (!futex_key(t, sqe.aux[2], &futex)) return abi::kErrInval;
+            probe.enter(wait_list(WaitOn::kFutex, futex_id(*t, futex)));
+            if (!copy_from_user(&cur, static_cast<hal::VirtAddr>(sqe.aux[2]), sizeof(cur))) return abi::kErrInval;
             if (cur != static_cast<uint32_t>(sqe.offset)) return ended(0);
         }
         int32_t wake_irq = -1;
@@ -3433,18 +3435,8 @@ int32_t handle_futex_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (!futex_key(t, sqe.addr, &key)) {
         return abi::kErrInval;
     }
-    WaitList& bucket = wait_list(WaitOn::kFutex, futex_id(*t, key));
-    struct ProbeGuard {
-        WaitList& b;
-        explicit ProbeGuard(WaitList& wl) : b(wl) {
-            __atomic_fetch_add(&g_futex_waiter_count, 1u, __ATOMIC_SEQ_CST);
-            __atomic_fetch_add(&b.probes, 1u, __ATOMIC_SEQ_CST);
-        }
-        ~ProbeGuard() {
-            __atomic_fetch_sub(&b.probes, 1u, __ATOMIC_RELEASE);
-            __atomic_fetch_sub(&g_futex_waiter_count, 1u, __ATOMIC_RELEASE);
-        }
-    } probe(bucket);
+    FutexProbe probe;
+    probe.enter(wait_list(WaitOn::kFutex, futex_id(*t, key)));
     uint32_t cur = 0;
     if (!copy_from_user(&cur, static_cast<hal::VirtAddr>(sqe.addr), sizeof(cur))) {
         return abi::kErrPerm;
