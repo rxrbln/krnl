@@ -2626,6 +2626,7 @@ I2C_SRV_OBJS := \
 	$(USER_DIR)/acpi_client_client.o \
 	$(USER_DIR)/i2c_chips.o \
 	$(USER_DIR)/i2c_spd.o \
+	$(USER_DIR)/i2c_clocks.o \
 	$(USER_DIR)/i2c_dw_i2c.o
 I2C_BUS_HDRS := i2c/busses/busses.h i2c/busses/smbus_host.h i2c/busses/ec_smbus.h i2c/busses/match.h i2c/busses/i801_ids.h \
 	i2c/busses/piix4_ids.h gpu/core/vec.h user/common/vec.h
@@ -2642,7 +2643,11 @@ $(USER_DIR)/i2c_%.o: i2c/sensors/%.cc i2c/sensors/sensors.h gpu/core/vec.h user/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ii2c -c $< -o $@
 
-$(USER_DIR)/i2c-srv.elf: i2c/i2c-srv/main.cc user/common/vec.h $(I2C_CORE_OBJS) $(I2C_SRV_OBJS) $(HWMON_OBJS) $(I2C_BUS_HDRS) i2c/sensors/sensors.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD) $(I2C_PLATFORM_STAMP)
+$(USER_DIR)/i2c_%.o: i2c/clocks/%.cc i2c/clocks/clocks.h $(I2C_CORE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ii2c -c $< -o $@
+
+$(USER_DIR)/i2c-srv.elf: i2c/i2c-srv/main.cc i2c/clocks/clocks.h user/common/vec.h $(I2C_CORE_OBJS) $(I2C_SRV_OBJS) $(HWMON_OBJS) $(I2C_BUS_HDRS) i2c/sensors/sensors.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD) $(I2C_PLATFORM_STAMP)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) $(I2C_PLATFORM_FLAGS) -Ii2c -c i2c/i2c-srv/main.cc -o $(USER_DIR)/i2c-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/i2c-srv.o $(I2C_SRV_OBJS) $(I2C_CORE_OBJS) $(HWMON_OBJS) $(USER_LIB)

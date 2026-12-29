@@ -5,8 +5,10 @@
 #include "abi/i2c.h"
 #include "abi/modinfo.h"
 #include "busses/busses.h"
+#include "common/cmdline.h"
 #include "common/vec.h"
 #include "common/ring_client.h"
+#include "clocks/clocks.h"
 #include "sensors/sensors.h"
 #include "../../gpu/core/mem.h"
 
@@ -85,6 +87,14 @@ struct Bus {
     uint64_t lease_until_ms = 0;
 };
 
+// The chip behind the kernel's clock, named on the command line as i2c.clock=MODEL@BUS:ADDRESS (address in hex).
+struct Clock {
+    i2c::ClockChip chip;
+    uint32_t bus = 0;
+    bool     compare = false;   // the kernel's clock was set
+    uint64_t confirm_at_ms = 0; // clock_confirm() is due then, 0 = no need
+};
+
 // Server state lives on the heap: no static constructors or destructors in the runtime.
 struct State {
     Vec<i2c::SmbusHost*> hosts;
@@ -94,6 +104,7 @@ struct State {
     Vec<i2c::Sensor*> sensors;
     Vec<i2c::Dimm> dimms;
     hwmon::Registry hwmon;
+    Clock clock;
     Text list_snapshot;
     Text spd_snapshot;
     Text hwmon_snapshot;
@@ -212,6 +223,55 @@ void detect_all() {
     for (i2c::Sensor* sp : g->sensors) g->hwmon.add(sp->dev);
 }
 
+void set_kernel_clock(abi::IoRing& ring, uint64_t secs) {
+    const int32_t fd = usr::p9_open(ring, "/dev/rtc", abi::kOpenWrite);
+    if (fd < 0) return;
+    char t[24];
+    const size_t n = usr::append_uint(t, 0, secs);
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(t), static_cast<uint32_t>(n), 0, 31));
+    usr::close(ring, fd);
+}
+
+i2c::Line clock_line() {
+    const Clock& c = g->clock;
+    return i2c::Line().s("[i2c] clock ").s(i2c::clock_name(c.chip.model)).s("@").u(c.bus).s(":").hex(c.chip.addr, 2);
+}
+
+// Finds the chip of i2c.clock= once its bus is there, and takes the time from it.
+void open_clock(abi::IoRing& ring) {
+    Vec<char> text;
+    const char* p = nullptr;
+    size_t len = 0;
+    if (g->clock.chip.ad || !usr::read_cmdline(ring, text) || !usr::cmdline_value(text.data(), "i2c.clock=", p, len)) return;
+    const char *const name = p, *const end = p + len;
+    const auto number = [&p](uint32_t base) { // of at most four digits
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i, ++p) {
+            const uint32_t d = *p >= '0' && *p <= '9' ? static_cast<uint32_t>(*p - '0') : static_cast<uint32_t>((*p | 0x20) - 'a') + 10u;
+            if (d >= base) break;
+            v = v * base + d;
+        }
+        return v;
+    };
+    while (p != end && *p != '@') ++p;
+    i2c::ClockChip chip{nullptr, 0, i2c::clock_model(name, static_cast<size_t>(p - name)), &ring};
+    uint32_t bus = 0, addr = 0;
+    if (*p == '@') ++p, bus = number(10);
+    if (*p == ':') ++p, addr = number(16);
+    if (chip.model == i2c::ClockModel::kNone || addr < 0x08u || addr > 0x77u || p != end) {
+        i2c::host_log("[i2c] i2c.clock= needs MODEL@BUS:ADDRESS");
+        return;
+    }
+    if (bus >= g->buses.size()) return;
+    chip.ad = &g->buses[bus].host->ad;
+    chip.addr = static_cast<uint16_t>(addr);
+    g->clock.chip = chip;
+    g->clock.bus = bus;
+    const uint64_t secs = i2c::clock_read(chip);
+    if (secs) set_kernel_clock(ring, secs);
+    else clock_line().s(" has no valid time").log();
+}
+
 // Adds controllers that came since the last scan.
 void scan(abi::IoRing& ring) {
     i2c::probe_pci_hosts(ring, g->hosts);
@@ -227,6 +287,7 @@ void scan(abi::IoRing& ring) {
     i2c::Line l;
     l.s("[i2c] ").u(g->buses.size()).s(" adapter(s), ").u(g->sensors.size()).s(" sensor(s), ").u(g->dimms.size()).s(" SPD module(s)");
     l.log();
+    open_clock(ring);
 }
 
 Fid* fid_get(uint32_t id) {
@@ -499,6 +560,29 @@ int32_t copy_text(const Text& t, const abi::IpcMsg& msg, char* dst) {
     return static_cast<int32_t>(hwmon::read_slice(t.v.data(), t.v.size(), msg.file_offset, dst, msg.len));
 }
 
+// The chip follows the kernel's clock, unless a client has its bus for itself; returns after how many ms to look again, 0 = never.
+uint32_t serve_clock(abi::IoRing& ring) {
+    Clock& c = g->clock;
+    if (!c.compare && !c.confirm_at_ms) return 0;
+    if (lease_active(g->buses[c.bus])) return 10;
+    if (c.compare) {
+        c.compare = false;
+        abi::ClockTime now{};
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClock, 0, reinterpret_cast<uintptr_t>(&now), sizeof(now), abi::kClockRealtime, 32));
+        const uint64_t secs = now.sec + (now.nsec >= 500000000u), chip = i2c::clock_read(c.chip);
+        if (chip && chip + 1 >= secs && secs + 1 >= chip) return 0; // it is where the time came from
+        const int32_t r = i2c::clock_set(c.chip, secs);
+        if (r < 0) clock_line().s(" cannot be set").log();
+        c.confirm_at_ms = r > 0 ? now_ms() + static_cast<uint32_t>(r) : 0;
+    }
+    if (!c.confirm_at_ms) return 0;
+    const uint64_t at = now_ms();
+    if (at < c.confirm_at_ms) return static_cast<uint32_t>(c.confirm_at_ms - at);
+    c.confirm_at_ms = 0;
+    if (!i2c::clock_confirm(c.chip)) clock_line().s(": its oscillator does not run").log();
+    return 0;
+}
+
 } // namespace
 
 void i2c::host_log(const char* line) {
@@ -533,10 +617,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     abi::IpcMsg msg{};
     for (;;) {
         // While requests wait behind a lease, poll so the lease can expire.
-        const uint32_t poll = g->waiting.empty() ? 0u : 1u;
-        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
-                                                             reinterpret_cast<uintptr_t>(&msg), sizeof(msg), poll, 22));
+        abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg),
+                                      g->waiting.empty() ? 0u : abi::kIpcRecvNoWait, 22);
+        if (g->clock.chip.ad) {
+            recv.op_flags |= abi::kIpcRecvWakeClock;
+            if (const uint32_t ms = serve_clock(ring)) recv.op_flags |= abi::kIpcRecvTimeout, recv.aux[1] = ms;
+        }
+        const int32_t r = usr::ipc_recv(ring, recv);
         if (r <= 0) {
+            if (r == 0) g->clock.compare = true;
             if (!g->waiting.empty()) {
                 drain_waiting();
                 if (!g->waiting.empty()) i2c::msleep(&ring, 10);
