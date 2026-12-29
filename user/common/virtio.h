@@ -5,6 +5,7 @@
 
 #include <stdint.h>
 
+#include "abi/endian.h"
 #include "abi/pci.h"
 #include "common/hwio.h"
 #include "common/pci_client.h"
@@ -283,6 +284,14 @@ struct VirtioTransport {
         case VirtioBus::kPciModern:     return mmio_r8(dev_va + off);
         }
         return 0;
+    }
+
+    // A field of the configuration: a legacy device has it in the CPU's byte order, the others in little endian.
+    template <typename T> T cfg(uint32_t off) const {
+        const bool big = abi::is_big_endian() && !is_modern_or_mmio();
+        uint64_t v = 0;
+        for (uint32_t i = 0; i < sizeof(T); ++i) v |= static_cast<uint64_t>(cfg_r8(off + i)) << 8u * (big ? sizeof(T) - 1u - i : i);
+        return static_cast<T>(v);
     }
 };
 

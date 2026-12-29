@@ -201,17 +201,20 @@ bool vnet_wait_tx(VirtioNetDev* d, NicDev* self, abi::IoRing& ring, bool drain_a
     return is_done();
 }
 
+// Big-endian machines have legacy devices, with the fields in the CPU's byte order as in the rings. The others are little endian.
+void put16(uint8_t* p, uint16_t v) { abi::wr_le16(p, abi::cpu_to_le16(v)); }
+
 void vnet_write_hdr(uint8_t* hdr, size_t hdr_len, const TxOffload* off) {
     for (size_t i = 0; i < hdr_len; ++i) hdr[i] = 0;
     if (!off || (off->flags & TxOffload::kCsumL4) == 0u) return;
     hdr[0] = hw::kVirtioNetHdrNeedsCsum;
     if ((off->flags & TxOffload::kTso) != 0u) {
         hdr[1] = (off->flags & TxOffload::kIpv6) ? 4u : 1u; // VIRTIO_NET_HDR_GSO_TCPV6 / TCPV4
-        abi::wr_le16(hdr + 2, static_cast<uint16_t>(off->l2_len + off->l3_len + off->l4_len));
-        abi::wr_le16(hdr + 4, off->gso_size);
+        put16(hdr + 2, static_cast<uint16_t>(off->l2_len + off->l3_len + off->l4_len));
+        put16(hdr + 4, off->gso_size);
     }
-    abi::wr_le16(hdr + 6, off->csum_start);
-    abi::wr_le16(hdr + 8, off->csum_offset);
+    put16(hdr + 6, off->csum_start);
+    put16(hdr + 8, off->csum_offset);
 }
 
 bool vnet_tx_frame_iov(NicDev* self, abi::IoRing& ring,
@@ -449,9 +452,7 @@ int32_t vnet_set_promisc(NicDev* self, abi::IoRing& ring, bool on) {
 
 bool vnet_link_up(NicDev* self) {
     auto* d = reinterpret_cast<VirtioNetDev*>(self);
-    if (!d->has_status) return true;
-    const uint16_t st = static_cast<uint16_t>(d->io.cfg_r8(6u)) | (static_cast<uint16_t>(d->io.cfg_r8(7u)) << 8);
-    return (st & 1u) != 0u;
+    return !d->has_status || (d->io.cfg<uint16_t>(6u) & 1u) != 0u;
 }
 
 void vnet_suspend(NicDev* self, abi::IoRing& ring) {

@@ -503,21 +503,15 @@ void vblk_release(BlkDev* self, abi::IoRing& ring) {
 }
 
 void bind_ops(VirtioBlkDev& d, abi::IoRing& ring, uint32_t irq) {
-    auto cfg_r32 = [&](uint32_t off) -> uint32_t {
-        uint32_t v = 0;
-        for (uint32_t i = 0; i < 4u; ++i) v |= static_cast<uint32_t>(d.io.cfg_r8(off + i)) << (i * 8u);
-        return v;
-    };
     d.base.name = "virtio-blk";
-    d.base.sectors = 0; // the capacity begins the configuration
-    for (uint32_t i = 0; i < sizeof(d.base.sectors); ++i) d.base.sectors |= static_cast<uint64_t>(d.io.cfg_r8(i)) << i * 8u;
+    d.base.sectors = d.io.cfg<uint64_t>(0); // VirtioBlkConfig::capacity
     uint32_t max_dma = (d.qsz >= 66u) ? 262144u : (d.qsz >= 18u ? 65536u : 4096u);
     if (d.has_seg_max) {
-        const uint32_t seg_max = cfg_r32(12u); // VirtioBlkConfig::seg_max
+        const uint32_t seg_max = d.io.cfg<uint32_t>(12u); // VirtioBlkConfig::seg_max
         if (seg_max > 0u && seg_max < max_dma / 4096u) max_dma = seg_max * 4096u;
     }
     if (d.has_discard) {
-        const uint32_t mds = cfg_r32(36u); // VirtioBlkConfig::max_discard_sectors
+        const uint32_t mds = d.io.cfg<uint32_t>(36u); // VirtioBlkConfig::max_discard_sectors
         if (mds > 0u) d.max_discard_sectors = mds;
     }
     d.base.max_dma_bytes = max_dma;
