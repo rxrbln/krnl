@@ -1,6 +1,9 @@
 # Testing a USB camera
 
-Start the service if it is not already running and check its modes.
+Interactive and graphical boots start the camera service when the USB
+device list contains a VideoControl interface. The camera stays idle
+until a client requests a capture or starts streaming. For a camera
+connected later, start the service if needed and check its modes.
 
 ```sh
 echo start uvc-srv > /proc/svc

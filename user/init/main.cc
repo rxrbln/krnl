@@ -262,7 +262,7 @@ bool file_contains(abi::IoRing& ring, const char* path, const char* tag) {
 }
 
 #if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
-bool has_usb_bluetooth(abi::IoRing& ring) {
+bool has_usb_interface(abi::IoRing& ring, const char (&code)[6]) {
     usr::Vec<char> devices;
     if (!usr::read_all(ring, "/dev/usb/devices", devices)) return false;
     const char* entry = devices.data();
@@ -270,7 +270,7 @@ bool has_usb_bluetooth(abi::IoRing& ring) {
         if (starts_with(entry, " classes=")) {
             entry += sizeof(" classes=") - 1;
             for (; *entry && *entry != '\n'; ++entry) {
-                if (starts_with(entry, ":e001") &&
+                if (starts_with(entry, code) &&
                     (!entry[5] || entry[5] == ',' || entry[5] == '\n')) return true;
             }
         } else {
@@ -1497,9 +1497,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     (void)file_contains(ring, "/dev/drivers", "\n");
     if (usb.pid >= 0) {
         wait_for_service(ring, "/dev/usb/devices", usb.pid);
-        if (has_usb_bluetooth(ring)) {
+        if (has_usb_interface(ring, ":e001")) {
             ManagedSvc& bt = daemons[13];
             bt.pid = spawn_with_caps(ring, bt.name, bt.caps, abi::kSpawnServer);
+        }
+        if (has_usb_interface(ring, ":0e01")) {
+            ManagedSvc& uvc = daemons[14];
+            uvc.pid = spawn_with_caps(ring, uvc.name, uvc.caps, abi::kSpawnServer);
         }
     }
 #endif
