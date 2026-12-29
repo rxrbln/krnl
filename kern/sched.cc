@@ -1976,7 +1976,7 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     elf_stage.release();
     // Restore caller's address space after spawn_elf_task switched aspaces!
     g_hal->aspace_switch(caller->aspace);
-    if (!ok) return abi::kErrNoMem;
+    if (!ok) return from_elf_buf || find_module(*g_boot, name) ? abi::kErrNoMem : abi::kErrNoEnt;
 
     Task* child = find_task_by_id(new_id);
     if (child) {

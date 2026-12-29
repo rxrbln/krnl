@@ -1029,6 +1029,10 @@ void retry(abi::IoRing& ring, ManagedSvc& s, int32_t error) {
     s.last_error = error;
     s.retry_us = 0;
     if (!s.restart) return;
+    if (error == abi::kErrNoEnt && !s.last_pid) { // one that ran may be on a disk that comes back
+        usr::KlogLine(ring).s("[init] ").s(s.name).s(" is not in this kernel image");
+        return;
+    }
     if (++s.crash_count > kMaxCrashRestarts) {
         usr::KlogLine(ring).s("[init] ").s(s.name).s(" ended ").u(s.crash_count).s(" times, not started again");
         return;
