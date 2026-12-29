@@ -6,4 +6,4 @@ cd "$(dirname "$0")/../../.." || exit 1
 O=objs/host/media-test; mkdir -p "$O"; rm -f "${O:?}"/*
 clang++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
     -fsanitize=undefined -fsanitize-trap=all -Iinclude -Iuser -Ilib \
-    tests/host/media-test/media_test.cc -o "$O"/media_test -lm
+    tests/host/media-test/media_test.cc -o "$O"/media_test -lm -lpthread

@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <sys/socket.h>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -550,8 +552,8 @@ void test_aac_and_opus_decoders() {
         void flush() { if (n) { out.push_back(static_cast<uint8_t>(cur << (8 - n))); cur = 0; n = 0; } }
     };
     BitW bw;
-    // SCE (id=0), tag=0, global_gain=120
-    bw.put(0, 3); bw.put(0, 4); bw.put(120, 8);
+    // SCE (id=0), tag=0, global_gain=190 (ISO/IEC 14496-3 normalized [-1,1] PCM range)
+    bw.put(0, 3); bw.put(0, 4); bw.put(190, 8);
     // ics_info: reserved=0, win_seq=0 (ONLY_LONG), win_shape=0 (SINE), max_sfb=2, predictor=0
     bw.put(0, 1); bw.put(0, 2); bw.put(0, 1); bw.put(2, 6); bw.put(0, 1);
     // section_data: cb=1 (4-tuple signed, lav=1), sect_len=2 (covers sfb 0..1 = 8 bins)
@@ -821,6 +823,158 @@ void test_vp9_and_av1_video_decoders() {
     CHECK(av1dec->decode(av1pk, av1f) && av1f.valid() && av1f.width == 16 && av1f.height == 16);
 }
 
+void test_capture_encode_mux_rtmp_webrtc() {
+    // 1. Generic Capture Subsystem (device enumeration, synthetic camera & mic, RGBA->YUV420p)
+    auto devs = media::enumerate_capture_devices();
+    CHECK(!devs.empty());
+
+    media::SyntheticVideoCapture vcap;
+    media::VideoCaptureConfig vcfg;
+    vcfg.width = 64; vcfg.height = 48; vcfg.fps = 30;
+    CHECK(vcap.open(vcfg) && vcap.is_open());
+    media::VideoFrame cap_vf;
+    CHECK(vcap.capture_frame(cap_vf) && cap_vf.valid() && cap_vf.width == 64 && cap_vf.height == 48);
+
+    media::SyntheticAudioCapture acap;
+    media::AudioCaptureConfig acfg;
+    acfg.sample_rate = 48000; acfg.channels = 2; acfg.frame_samples = 1024;
+    CHECK(acap.open(acfg) && acap.is_open());
+    media::AudioFrame cap_af;
+    CHECK(acap.capture_frame(cap_af) && cap_af.valid() && cap_af.frames == 1024 && cap_af.channels == 2);
+
+    // 2. Real-Time H.264, AAC-LC & Opus Encoders -> Decoders Round-Trip!
+    media::H264VideoEncoder h264_enc;
+    media::VideoEncoderConfig ecfg;
+    ecfg.width = 64; ecfg.height = 48; ecfg.fps = 30; ecfg.qp = 24; ecfg.keyframe_interval = 30;
+    CHECK(h264_enc.open(ecfg) && !h264_enc.extradata().empty());
+    media::Packet h264_pkt;
+    CHECK(h264_enc.encode_rgba(cap_vf.rgba.data(), cap_vf.width * 4u, 0, h264_pkt, true, media::H264Format::Avcc));
+    CHECK(h264_pkt.keyframe && !h264_pkt.data.empty());
+
+    media::StreamInfo h264_st;
+    h264_st.type = media::MediaType::Video;
+    h264_st.codec = media::CodecId::H264;
+    h264_st.width = 64; h264_st.height = 48;
+    h264_st.extradata = h264_enc.extradata();
+    auto h264_dec = media::create_video_decoder(h264_st);
+    media::VideoFrame dec_vf;
+    CHECK(h264_dec && h264_dec->decode(h264_pkt, dec_vf) && dec_vf.valid() && dec_vf.width == 64 && dec_vf.height == 48);
+
+    media::AacAudioEncoder aac_enc;
+    media::AudioEncoderConfig aecfg;
+    aecfg.sample_rate = 48000; aecfg.channels = 2; aecfg.bitrate_kbps = 128;
+    CHECK(aac_enc.open(aecfg) && aac_enc.extradata().size() >= 2);
+    media::Packet aac_pkt;
+    CHECK(aac_enc.encode(cap_af.samples.data(), cap_af.frames, 0, aac_pkt, false));
+    CHECK(!aac_pkt.data.empty());
+
+    media::StreamInfo aac_st;
+    aac_st.type = media::MediaType::Audio;
+    aac_st.codec = media::CodecId::Aac;
+    aac_st.sample_rate = 48000; aac_st.channels = 2;
+    aac_st.extradata = aac_enc.extradata();
+    auto aac_dec = media::create_audio_decoder(aac_st);
+    media::AudioFrame dec_af;
+    CHECK(aac_dec && aac_dec->decode(aac_pkt, dec_af) && dec_af.valid() && dec_af.frames == 1024 && dec_af.channels == 2);
+
+    media::OpusAudioEncoder opus_enc;
+    CHECK(opus_enc.open(aecfg) && opus_enc.extradata().size() >= 19);
+    media::Packet opus_pkt;
+    CHECK(opus_enc.encode(cap_af.samples.data(), 960, 0, opus_pkt) && !opus_pkt.data.empty());
+    media::StreamInfo opus_st;
+    opus_st.type = media::MediaType::Audio; opus_st.codec = media::CodecId::Opus;
+    opus_st.sample_rate = 48000; opus_st.channels = 2;
+    opus_st.extradata = opus_enc.extradata();
+    auto opus_dec = media::create_audio_decoder(opus_st);
+    media::AudioFrame dec_oaf;
+    CHECK(opus_dec && opus_dec->decode(opus_pkt, dec_oaf) && dec_oaf.valid() && dec_oaf.frames > 0 && dec_oaf.frames <= 960);
+    media::Packet opus_pkt2;
+    CHECK(opus_enc.encode(cap_af.samples.data(), 960, 20000, opus_pkt2) && !opus_pkt2.data.empty());
+    CHECK(opus_dec->decode(opus_pkt2, dec_oaf) && dec_oaf.valid() && dec_oaf.frames == 960);
+
+    // 3. Fragmented MP4 Muxer -> Mp4Demuxer Round-Trip (verifying avcC + esds AudioSpecificConfig unwrap!)
+    media::Mp4Muxer mp4_mux;
+    uint32_t vtid = mp4_mux.add_video_track(media::CodecId::H264, 64, 48, 30, h264_enc.extradata());
+    uint32_t atid = mp4_mux.add_audio_track(media::CodecId::Aac, 48000, 2, aac_enc.extradata());
+    auto fmp4 = mp4_mux.build_init_segment();
+    CHECK(mp4_mux.add_sample(vtid, h264_pkt.data.data(), h264_pkt.data.size(), 0, 0, 33333, true));
+    CHECK(mp4_mux.add_sample(atid, aac_pkt.data.data(), aac_pkt.data.size(), 0, 0, 21333, true));
+    auto frag = mp4_mux.flush_fragment();
+    fmp4.insert(fmp4.end(), frag.begin(), frag.end());
+
+    media::MediaPipeline fmp4_pipe;
+    CHECK(fmp4_pipe.open(fmp4.data(), fmp4.size()));
+    CHECK(fmp4_pipe.video_stream() && fmp4_pipe.video_stream()->codec == media::CodecId::H264);
+    CHECK(fmp4_pipe.audio_stream() && fmp4_pipe.audio_stream()->codec == media::CodecId::Aac);
+    CHECK(fmp4_pipe.audio_stream()->extradata.size() >= 2 && fmp4_pipe.audio_stream()->extradata == aac_enc.extradata());
+
+    // 4. End-to-End RTMP 1.0 Live Streaming Publisher <-> Loopback Ingest Server (YouTube/Twitch path!)
+    int fds[2] = {-1, -1};
+    CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    if (fds[0] >= 0 && fds[1] >= 0) {
+        media::PosixTcpRtmpTransport cli_tr(fds[0]), srv_tr(fds[1]);
+        media::RtmpLoopbackServer srv;
+        std::thread srv_thr([&]() { (void)srv.serve(srv_tr); });
+
+        media::RtmpPublisher pub;
+        bool pub_ok = pub.connect(cli_tr, "rtmp://live.twitch.tv/app/live_test_key_12345");
+        CHECK(pub_ok);
+        CHECK(pub.send_metadata(64, 48, 30.0, 1500.0, 128.0, 48000, 2));
+        CHECK(pub.send_avc_config(h264_enc.extradata().data(), h264_enc.extradata().size()));
+        CHECK(pub.send_aac_config(aac_enc.extradata().data(), aac_enc.extradata().size()));
+        CHECK(pub.send_video_frame(h264_pkt.data.data(), h264_pkt.data.size(), 0, 0, true));
+        CHECK(pub.send_audio_frame(aac_pkt.data.data(), aac_pkt.data.size(), 0));
+        pub.close();
+        cli_tr.close();
+        srv_thr.join();
+
+        CHECK(srv.handshake_ok());
+        CHECK(srv.app() == "app" && srv.stream_key() == "live_test_key_12345");
+        CHECK(srv.has_metadata() && srv.avc_config() == h264_enc.extradata() && srv.aac_config() == aac_enc.extradata());
+        CHECK(srv.frames().size() == 2);
+    }
+
+    // 5. WebRTC Transport Stack (STUN + SDP JSEP + H.264 FU-A RTP + RFC 3711 SRTP)
+    std::array<uint8_t, 12> tid = {1,2,3,4,5,6,7,8,9,10,11,12};
+    auto stun_req = media::rtc::build_binding_request(tid, "ufragA:ufragB", "secretpass", 123456, true);
+    media::rtc::StunMessage parsed_stun;
+    CHECK(media::rtc::parse_stun(stun_req, parsed_stun));
+    CHECK(media::rtc::verify_stun_fingerprint(stun_req.data(), stun_req.size()));
+    CHECK(media::rtc::verify_stun_integrity(stun_req.data(), stun_req.size(), "secretpass"));
+
+    auto offer = media::rtc::create_offer(true, true, true);
+    std::string offer_sdp = media::rtc::format_sdp(offer);
+    auto offer2 = media::rtc::parse_sdp(offer_sdp);
+    auto answer = media::rtc::create_answer(offer2);
+    CHECK(offer2.media.size() == 3 && answer.media.size() == 3);
+
+    uint8_t mkey[16] = {0xE1,0xF9,0x7A,0x0D,0x3E,0x01,0x8B,0xE0,0xD6,0x4F,0xA3,0x2C,0x06,0xDE,0x41,0x39};
+    uint8_t msalt[14] = {0x0E,0xC6,0x75,0xAD,0x49,0x8A,0xFE,0xEB,0xB6,0x96,0x0B,0x3A,0xAB,0xE6};
+    media::rtc::SrtpSession srtp_tx, srtp_rx;
+    CHECK(srtp_tx.init(mkey, msalt) && srtp_rx.init(mkey, msalt));
+
+    media::Packet h264_annexb;
+    CHECK(h264_enc.encode_rgba(cap_vf.rgba.data(), cap_vf.width * 4u, 33333, h264_annexb, true, media::H264Format::AnnexB));
+    media::rtc::H264RtpPacketizer h264_pktz(0xCAFEBABEu, 102, 200); // Force FU-A fragmentation!
+    media::rtc::H264RtpDepacketizer h264_depktz;
+    std::vector<media::rtc::RtpPacket> rtp_pkts;
+    h264_pktz.packetize_annexb(h264_annexb.data.data(), h264_annexb.data.size(), 3000, rtp_pkts);
+    CHECK(!rtp_pkts.empty());
+    std::vector<uint8_t> reassembled_au;
+    bool got_au = false;
+    for (const auto& rp : rtp_pkts) {
+        std::vector<uint8_t> raw_rtp, srtp_buf, dec_rtp;
+        CHECK(rp.serialize(raw_rtp));
+        CHECK(srtp_tx.protect_rtp(raw_rtp.data(), raw_rtp.size(), srtp_buf));
+        CHECK(srtp_rx.unprotect_rtp(srtp_buf.data(), srtp_buf.size(), dec_rtp));
+        CHECK(dec_rtp == raw_rtp);
+        media::rtc::RtpPacket drp;
+        CHECK(media::rtc::RtpPacket::parse(dec_rtp.data(), dec_rtp.size(), drp));
+        if (h264_depktz.push(drp, reassembled_au)) got_au = true;
+    }
+    CHECK(got_au && !reassembled_au.empty());
+}
+
 } // namespace
 
 int main() {
@@ -832,6 +986,7 @@ int main() {
     test_aac_and_opus_decoders();
     test_h264_video_decoder();
     test_vp9_and_av1_video_decoders();
+    test_capture_encode_mux_rtmp_webrtc();
     std::printf("krnl/lib/media tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

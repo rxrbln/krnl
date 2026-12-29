@@ -5,12 +5,17 @@
 #pragma once
 
 #include "media/audio.h"
+#include "media/capture.h"
 #include "media/demux.h"
+#include "media/encode.h"
 #include "media/filter.h"
 #include "media/image.h"
 #include "media/jit.h"
+#include "media/mux.h"
+#include "media/rtmp.h"
 #include "media/types.h"
 #include "media/video.h"
+#include "media/webrtc.h"
 
 #include <memory>
 #include <vector>

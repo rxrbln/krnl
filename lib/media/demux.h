@@ -352,14 +352,76 @@ public:
                     cp = ce;
                 }
             } else if (td.info.type == MediaType::Audio && eb + 28 <= ee) {
+                uint16_t audio_ver = abi::rd_be16(data + eb + 8);
                 td.info.channels = abi::rd_be16(data + eb + 16);
                 if (td.info.bits_per_sample == 0) td.info.bits_per_sample = abi::rd_be16(data + eb + 18);
                 td.info.sample_rate = abi::rd_be32(data + eb + 24) >> 16;
                 size_t cp = eb + 28;
+                if (audio_ver == 1 && eb + 44 <= ee) cp = eb + 44;
+                else if (audio_ver == 2 && eb + 64 <= ee) cp = eb + 64;
                 while (cp + 8 <= ee) {
                     uint32_t ct = 0; size_t cb = 0, ce = 0;
                     if (!read_box(cp, ee, ct, cb, ce)) break;
-                    if (ct == fourcc("esds") || ct == fourcc("dOps") || ct == fourcc("dfLa")) {
+                    if (ct == fourcc("esds")) {
+                        // Unwrap FullBox (version + flags) -> MPEG-4 descriptors:
+                        // 0x03 ES_Descriptor -> 0x04 DecoderConfigDescriptor -> 0x05 DecoderSpecificInfo
+                        auto read_mp4_desc = [&](size_t& pos, size_t limit, uint8_t& tag,
+                                                 size_t& dbody, size_t& dend) -> bool {
+                            if (pos >= limit) return false;
+                            tag = data[pos++];
+                            uint32_t dlen = 0;
+                            int nb = 0;
+                            while (pos < limit && nb < 4) {
+                                uint8_t b = data[pos++];
+                                dlen = (dlen << 7) | (b & 0x7Fu);
+                                ++nb;
+                                if ((b & 0x80u) == 0) break;
+                            }
+                            if (nb == 0) return false;
+                            dbody = pos;
+                            dend = (dlen <= limit - pos) ? (pos + dlen) : limit;
+                            pos = dend;
+                            return true;
+                        };
+                        auto parse_dcd = [&](size_t b4, size_t e4) -> bool {
+                            if (b4 + 13 > e4) return false;
+                            size_t q = b4 + 13;
+                            while (q < e4) {
+                                uint8_t t5 = 0; size_t b5 = 0, e5 = 0;
+                                if (!read_mp4_desc(q, e4, t5, b5, e5)) break;
+                                if (t5 == 0x05u && e5 > b5) {
+                                    td.info.extradata.assign(data + b5, data + e5);
+                                    return true;
+                                }
+                            }
+                            return false;
+                        };
+                        bool extracted = false;
+                        if (cb + 4 < ce) {
+                            size_t dp = cb + 4; // skip 4-byte FullBox version + flags
+                            while (dp < ce && !extracted) {
+                                uint8_t tag = 0; size_t db = 0, de = 0;
+                                if (!read_mp4_desc(dp, ce, tag, db, de)) break;
+                                if (tag == 0x03u && db + 3 <= de) {
+                                    size_t q = db + 2; // skip 2-byte ES_ID
+                                    uint8_t flags = data[q++];
+                                    if (flags & 0x80u) { if (q + 2 > de) continue; q += 2; } // streamDependenceFlag
+                                    if (flags & 0x40u) { if (q >= de) continue; uint8_t ul = data[q++]; if (ul > de - q) continue; q += ul; } // URL_Flag
+                                    if (flags & 0x20u) { if (q + 2 > de) continue; q += 2; } // OCRstreamFlag
+                                    while (q < de && !extracted) {
+                                        uint8_t t4 = 0; size_t b4 = 0, e4 = 0;
+                                        if (!read_mp4_desc(q, de, t4, b4, e4)) break;
+                                        if (t4 == 0x04u) extracted = parse_dcd(b4, e4);
+                                    }
+                                } else if (tag == 0x04u) {
+                                    extracted = parse_dcd(db, de);
+                                }
+                            }
+                        }
+                        if (!extracted) {
+                            td.info.extradata.assign(data + cb, data + ce);
+                        }
+                    } else if (ct == fourcc("dOps") || ct == fourcc("dfLa")) {
                         td.info.extradata.assign(data + cb, data + ce);
                     }
                     cp = ce;
