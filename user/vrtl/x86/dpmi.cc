@@ -85,7 +85,7 @@ void Dpmi::describe(abi::x86::VmRegs& g) {
     if (_protected || (_active && _clients.size() >= kMaxClients)) return;
     low(g.rax, 0), low(g.rbx, 1), g.rcx = (g.rcx & ~0xFFull) | 4u, low(g.rdx, kDpmiVersion); // 32-bit programs, a 486, version 1.0
     low(g.rsi, (kSlices + 1u) * kRealSlice / 16u);                                          // paragraphs that the client gives us
-    g.es = segment(kRom), g.es.base = kRom << 4;
+    g.es = {kRom, hw::kSegData16, 0xFFFF, uint64_t{kRom} << 4};
     low(g.rdi, kDpmiStubs + kEnter * kDpmiStub);
 }
 
