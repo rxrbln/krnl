@@ -155,6 +155,9 @@ private:
     };
     uint64_t _tlb_cr0 = 0, _tlb_cr3 = 0, _tlb_cr4 = 0, _tlb_efer = 0;
     uint32_t _tlb_map_gen = 0, _tlb_gen = 1, _global_gen = 1;
+    abi::x86::VmRegs _hw_last_g{};
+    uint32_t _hw_last_map_gen = 0;
+    bool _hw_last_valid = false, _hw_jit_stale = false;
     LargeRange _large[kMaxLarge]{};
     uint32_t _large_count = 0;
     bool _large_overflow = false;

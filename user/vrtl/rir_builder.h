@@ -125,17 +125,95 @@ struct RirBuilder {
         i->size = static_cast<u8>(bytes);
         add(i);
     }
+    Value load_trap(uint32_t bytes, Value address, Block* handler_bb) {
+        const Value i = f->newInst(::Op::LoadTrap, IT_W, bb, IRFunc::zeroLoc, address);
+        i->size = static_cast<u8>(bytes);
+        i->tgt[0] = handler_bb;
+        f->hasTraps = true;
+        return add(i);
+    }
+    void store_trap(uint32_t bytes, Value address, Value v, Block* handler_bb) {
+        const Value i = f->newInst(::Op::StoreTrap, IT_VOID, bb, IRFunc::zeroLoc, address, v);
+        i->size = static_cast<u8>(bytes);
+        i->tgt[0] = handler_bb;
+        f->hasTraps = true;
+        add(i);
+    }
+    Value op3(::Op o, Value a, Value b, Value c_val) {
+        return add(f->newInst(o, IT_W, bb, IRFunc::zeroLoc, a, b, c_val));
+    }
+
+    // Fixed-128-bit vector operations (SSE2 / NEON)
+    Value vload(u8 ty, Value address) {
+        const u32 lb = laneBytes(ty);
+        const Value vl = c(16u / lb);
+        const Value i = f->newInst(::Op::VLoad, ty, bb, IRFunc::zeroLoc, address, vl);
+        i->size = static_cast<u8>(lb);
+        return add(i);
+    }
+    void vstore(u8 ty, Value address, Value v) {
+        const u32 lb = laneBytes(ty);
+        const Value vl = c(16u / lb);
+        const Value i = f->newInst(::Op::VStore, IT_VOID, bb, IRFunc::zeroLoc, address, v, vl);
+        i->size = static_cast<u8>(lb);
+        add(i);
+    }
+    Value vop(::Op o, u8 ty, Value a, Value b) {
+        return add(f->newInst(o, ty, bb, IRFunc::zeroLoc, a, b));
+    }
+    Value vunary(::Op o, u8 ty, Value a) {
+        return add(f->newInst(o, ty, bb, IRFunc::zeroLoc, a));
+    }
+    Value vshuffle(Value v, uint8_t imm8) {
+        const Value i = f->newInst(::Op::VShuffle, IT_V32, bb, IRFunc::zeroLoc, v);
+        i->imm = imm8;
+        return add(i);
+    }
+    Value vbyte_shl(Value v, uint8_t count) {
+        const Value i = f->newInst(::Op::VByteShiftL, IT_V32, bb, IRFunc::zeroLoc, v);
+        i->imm = count;
+        return add(i);
+    }
+    Value vbyte_shr(Value v, uint8_t count) {
+        const Value i = f->newInst(::Op::VByteShiftR, IT_V32, bb, IRFunc::zeroLoc, v);
+        i->imm = count;
+        return add(i);
+    }
+    Value vinsert_lane(u8 ty, Value v, Value scalar, uint32_t lane, uint32_t elem_bytes = 0) {
+        const Value i = f->newInst(::Op::VInsertLane, ty, bb, IRFunc::zeroLoc, v, scalar);
+        i->size = static_cast<u8>(elem_bytes ? elem_bytes : laneBytes(ty));
+        i->imm = lane;
+        return add(i);
+    }
+
     Value call(uint32_t function, std::initializer_list<Value> args, bool result) {
         const Value i = f->newInst(::Op::Call, result ? IT_W : IT_VOID, bb);
         i->imm = function;
         for (const Value a : args) addArg(i, a);
         return add(i);
     }
+    void tail_call(uint32_t function, std::initializer_list<Value> args) {
+        const Value i = f->newInst(::Op::Call, IT_VOID, bb);
+        i->imm = function;
+        i->aux |= CALL_TAIL;
+        for (const Value a : args) addArg(i, a);
+        add(i);
+        ret();
+    }
     void tail_call_ind(uint32_t sig, Value fn, Value arg) {
         const Value i = f->newInst(::Op::CallInd, IT_VOID, bb);
         i->imm = sig;
         i->aux |= CALL_TAIL;
         addArg(i, fn), addArg(i, arg);
+        add(i);
+        ret();
+    }
+    void tail_call_ind(uint32_t sig, Value fn, std::initializer_list<Value> args) {
+        const Value i = f->newInst(::Op::CallInd, IT_VOID, bb);
+        i->imm = sig;
+        i->aux |= CALL_TAIL;
+        addArg(i, fn);
+        for (const Value a : args) addArg(i, a);
         add(i);
         ret();
     }
@@ -150,6 +228,9 @@ struct RirBuilder {
         i->tgt[0] = to;
         add(i);
         link(to);
+    }
+    void patch_jmp(Block* fallback, uint32_t tag) {
+        irEmitPatchJmp(f, bb, fallback, tag);
     }
     static constexpr uint32_t kUnknown = 0, kNever = 1, kUnlikely = 2, kLikely = 1000, kAlways = 1001; // aux of CondBr: 1 + the probability in 1/1000
     void br(Value k, Block* yes, Block* no, uint32_t probability = kUnknown) {

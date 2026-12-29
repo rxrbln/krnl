@@ -1746,6 +1746,20 @@ bool vm_unmap_shm(uint32_t shm_id, size_t first, size_t pages) {
     return all_ok;
 }
 
+// Forces all live VMs mapping shm_id to drop writable translations so writes re-fault through CoW vm_fill().
+void vm_cow_protect_shm(uint32_t shm_id) {
+    for (size_t i = 0; i < g_vms.size(); ++i) {
+        if (g_vms[i].refs == 0 || !g_vms[i].hal) continue;
+        bool any = false;
+        for (const VmLazyRange& m : g_vms[i].lazy) {
+            if (m.shm_id != shm_id || !m.writable) continue;
+            (void)g_hal->vm_map(*g_vms[i].hal, m.gpa, 0, m.pages, true);
+            any = true;
+        }
+        if (any) vm_sync(g_vms[i]);
+    }
+}
+
 // Something else is at these addresses now.
 static bool vm_cut_lazy(VmObject& vm, uint64_t gpa, uint64_t pages) {
     if (pages == 0) return true;
@@ -1773,7 +1787,7 @@ static bool vm_cut_lazy(VmObject& vm, uint64_t gpa, uint64_t pages) {
 
 void* call_pin_kptr(Task* t);
 
-// After an access of the guest to memory that is not mapped: 1 if it is now, 0 if none belongs there
+// After an access of the guest to memory that is not mapped (or a write to a CoW read-only page): 1 if mapped, 0 if none belongs there
 static int32_t vm_fill(VmObject& vm, uint64_t gpa, bool write) {
     for (const VmLazyRange& m : vm.lazy) {
         if (gpa < m.gpa || gpa - m.gpa >= static_cast<uint64_t>(m.pages) * 4096u) continue;
@@ -1781,6 +1795,25 @@ static int32_t vm_fill(VmObject& vm, uint64_t gpa, bool write) {
         const size_t page = m.first + static_cast<size_t>((gpa - m.gpa) / 4096u), block = page & ~(kShmBlock - 1u);
         hal::PhysAddr pa = shm_page_pa(m.shm_id, page);
         if (pa == 0) return abi::kErrNoMem;
+        bool is_cow = false;
+        {
+            kern::SpinLockGuard sg(g_shm_lock);
+            const ShmObject* o = shm_obj_locked(m.shm_id);
+            if (!o) return abi::kErrNoMem;
+            is_cow = o->cow;
+        }
+        if (is_cow) {
+            if (write && g_pmm.ref_count(pa) > 1u) {
+                const int32_t rc = shm_cow_break(m.shm_id, page, &pa);
+                if (rc < 0) return rc;
+                if (rc == 0 || pa == 0) return abi::kErrNoMem;
+            }
+            const bool map_writable = m.writable && g_pmm.ref_count(pa) <= 1u;
+            const uint64_t page_gpa = m.gpa + static_cast<uint64_t>(page - m.first) * 4096u;
+            if (!g_hal->vm_map(*vm.hal, page_gpa, pa, 1u, map_writable)) return abi::kErrNoMem;
+            if (write) vm_sync(vm);
+            return 1;
+        }
         size_t first = page;
         size_t count = 1u;
         {
@@ -1848,7 +1881,7 @@ int32_t vm_map_shm(Task* t, VmObject& vm, const abi::VmMapReq& req) {
         if (o->owner != process_of(t).pid && !shm_can_access_locked(process_of(t).slot, req.shm_id) &&
             (t->caps & kCapSuper) == 0) return abi::kErrPerm;
         if ((req.flags & abi::kVmMapWritable) && o->sealed) return abi::kErrPerm;
-        if (o->lazy && vm.has_pci) return abi::kErrInval;
+        if ((o->lazy || o->cow) && vm.has_pci) return abi::kErrInval;
         const uint64_t first = req.offset / 4096u;
         if (first >= o->npages) return abi::kErrInval;
         const uint64_t npages = req.size > 0 ? req.size / 4096u + ((req.size & 0xFFFu) != 0) : o->npages - first;
@@ -1861,11 +1894,27 @@ int32_t vm_map_shm(Task* t, VmObject& vm, const abi::VmMapReq& req) {
             if (!vm.shms.push_back(req.shm_id)) return abi::kErrNoMem;
             ++o->refs;
         }
+        const bool req_writable = (req.flags & abi::kVmMapWritable) != 0;
         if (o->lazy) {
             ok = g_hal->vm_map(*vm.hal, req.gpa, 0, static_cast<size_t>(npages), false);
             if (ok) {
                 (void)vm_cut_lazy(vm, req.gpa, npages);
-                ok = vm.lazy.push_back({req.gpa, static_cast<size_t>(first), static_cast<size_t>(npages), req.shm_id, (req.flags & abi::kVmMapWritable) != 0});
+                ok = vm.lazy.push_back({req.gpa, static_cast<size_t>(first), static_cast<size_t>(npages), req.shm_id, req_writable});
+            }
+        } else if (o->cow) {
+            ok = true;
+            uint64_t mapped = 0;
+            for (uint64_t p = 0; ok && p < npages; ++p) {
+                const hal::PhysAddr pa = o->page(static_cast<size_t>(first + p));
+                const bool page_writable = req_writable && g_pmm.ref_count(pa) <= 1u;
+                ok = g_hal->vm_map(*vm.hal, req.gpa + p * 4096u, pa, 1u, page_writable);
+                if (ok) mapped = p + 1u;
+            }
+            if (ok) {
+                (void)vm_cut_lazy(vm, req.gpa, npages);
+                ok = vm.lazy.push_back({req.gpa, static_cast<size_t>(first), static_cast<size_t>(npages), req.shm_id, req_writable});
+            } else if (mapped > 0) {
+                (void)g_hal->vm_map(*vm.hal, req.gpa, 0, static_cast<size_t>(mapped), false);
             }
         } else {
             ok = true;
@@ -1873,7 +1922,7 @@ int32_t vm_map_shm(Task* t, VmObject& vm, const abi::VmMapReq& req) {
             for (uint64_t p = 0, run = 1; ok && p < npages; p += run, run = 1) {
                 const hal::PhysAddr pa = o->page(static_cast<size_t>(first + p));
                 while (p + run < npages && o->page(static_cast<size_t>(first + p + run)) == pa + run * 4096u) ++run;
-                ok = g_hal->vm_map(*vm.hal, req.gpa + p * 4096u, pa, static_cast<size_t>(run), (req.flags & abi::kVmMapWritable) != 0);
+                ok = g_hal->vm_map(*vm.hal, req.gpa + p * 4096u, pa, static_cast<size_t>(run), req_writable);
                 if (ok) mapped = p + run;
             }
             if (ok) {
@@ -2133,6 +2182,7 @@ int32_t vm_run(Task* t, const abi::Sqe& sqe, uint32_t vm_id, VcpuObject& v, bool
     bool ok = true, again = false, wait_hlt = false, kern_held = false;
     int32_t filled = 1;
     uint64_t prev_gpa = ~0ULL, wake_at = 0;
+    bool prev_write = false;
     constexpr uint32_t kMaxVmRunIters = 64u;
     kern_lock_release(); // fast exit/re-entry loop runs without global g_kern_lock
     for (uint32_t iters = resumed; ok && filled > 0; ++iters) {
@@ -2369,11 +2419,13 @@ int32_t vm_run(Task* t, const abi::Sqe& sqe, uint32_t vm_id, VcpuObject& v, bool
         if (ok && run.exit.reason == abi::kVmExitMmio) {
             kern_lock_acquire();
             kern_held = true;
-            filled = vm_fill(g_vms[vm_id], run.exit.mmio_gpa, abi::vm_exit_writes(run.exit));
+            const bool is_write = abi::vm_exit_writes(run.exit);
+            filled = vm_fill(g_vms[vm_id], run.exit.mmio_gpa, is_write);
             if (filled > 0) {
                 ++g_perf_vm_fills;
-                if (run.exit.mmio_gpa == prev_gpa) break;
+                if (run.exit.mmio_gpa == prev_gpa && is_write == prev_write) break;
                 prev_gpa = run.exit.mmio_gpa;
+                prev_write = is_write;
                 abi::vm_run_again(run); // the vCPU has the event, also if the access interrupted its delivery
 #if defined(__x86_64__) || defined(__i386__)
                 run.flags &= ~abi::kVmRunGprs;

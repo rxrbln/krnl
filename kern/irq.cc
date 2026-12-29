@@ -233,6 +233,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_shm_unmap(t, sqe);
         case abi::OpCode::kShmCache:
             return handle_shm_cache(t, sqe);
+        case abi::OpCode::kShmClone:
+            return handle_shm_clone(t, sqe);
         case abi::OpCode::kBind:
             return handle_bind(t, sqe);
         case abi::OpCode::kDmaAlloc:

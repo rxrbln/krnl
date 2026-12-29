@@ -60,6 +60,7 @@ void hal_spurious_entry();
 void hal_int80_entry();
 void hal_syscall_entry();
 extern const uint8_t hal_exception_entries[];
+extern const uint8_t hal_user32_stubs[];
 extern uint8_t hal_ap_trampoline_start[];
 extern uint8_t hal_ap_trampoline_end[];
 extern uint8_t hal_reboot_start[];
@@ -375,6 +376,14 @@ struct [[gnu::packed]] Tss64 {
 
 struct TrapFrame64;
 
+constexpr uint32_t kGdtUserData   = 3u;  // 0x18 (0x1B)
+constexpr uint32_t kGdtUserCode64 = 4u;  // 0x20 (0x23)
+constexpr uint32_t kGdtTss        = 5u;  // 0x28 (16-byte system descriptor: 5..6)
+constexpr uint32_t kGdtUserCode32 = 7u;  // 0x38 (0x3B): 32-bit compatibility Ring-3 code (L=0, D=1, DPL=3)
+constexpr uint32_t kGdtDpmiBda    = 8u;  // 0x40 (0x43): DPMI BDA 0040h (base 0x400, limit 0xFFFF, DPL=3)
+constexpr uint32_t kGdtLdt        = 9u;  // 0x48 (16-byte 64-bit LDT descriptor: 9..10)
+constexpr uint32_t kGdtTssHigh    = 11u; // 0x58 (16-byte high-half TSS descriptor: 11..12)
+
 struct alignas(4096) Cpu {
     // Offsets used by trap.S through %gs.
     uint32_t id;               // %gs:0
@@ -382,6 +391,8 @@ struct alignas(4096) Cpu {
     uint64_t kstack_top;       // %gs:8
     uint64_t user_rsp_scratch; // %gs:16 user RSP during syscall entry
     Cpu* self;                 // %gs:24
+    uint64_t user32_host_rsp;  // %gs:32 saved host RSP during User32Vm run (0 = inactive)
+    uint64_t user32_host_cr3;  // %gs:40 saved host CR3 during User32Vm run
 
     TrapFrame64* task;
     hal::TaskContext* ctx;
@@ -400,7 +411,7 @@ struct alignas(4096) Cpu {
     volatile uint32_t ap_entered;
     hal::Word irq_pc;
     hal::Word irq_fp;
-    uint8_t irq_mode; // 0 = none, 1 = user, 2 = kernel
+    uint8_t irq_mode; // 0 = none, 1 = user, 2 = kernel, 3 = guest
     hal::x86::MsiVectors msi;
     hal::x86::AmdSvm::CpuAsids svm_asids;
     bool svm_host_saved;
@@ -411,15 +422,21 @@ struct alignas(4096) Cpu {
     bool cr0_ts;
     uint64_t hw_xcr0;
     uint64_t user_gs_base;
-    uint64_t gdt[7]; // null, kernel code/data, user data/code, TSS (two slots)
+    uint32_t user32_pending[8]; // bitmask of host IRQ vectors EOI'd during User32Vm runs
+    bool user32_pending_any;
+    uint32_t user32_guest_pc;
+    uint32_t user32_guest_cs;
+    uint64_t gdt[13]; // null, kcode/kdata, udata/ucode64, TSS(2), ucode32, dpmi_bda, LDT(2), TSS_hi(2)
     Tss64 tss;
     alignas(16) uint8_t stack[16384]; // secondary boot stack, then trap stack
     alignas(16) uint8_t fault_stack[4096]; // NMI, double fault, machine check
+    alignas(16) uint8_t user32_stack[4096]; // Ring-0 trap stack during User32Vm execution
     alignas(4096) uint8_t svm_hsave[4096];
     alignas(4096) uint8_t svm_host_vmcb[4096];
 };
 static_assert(__builtin_offsetof(Cpu, id) == 0 && __builtin_offsetof(Cpu, kstack_top) == 8 &&
-              __builtin_offsetof(Cpu, user_rsp_scratch) == 16 && __builtin_offsetof(Cpu, self) == 24);
+              __builtin_offsetof(Cpu, user_rsp_scratch) == 16 && __builtin_offsetof(Cpu, self) == 24 &&
+              __builtin_offsetof(Cpu, user32_host_rsp) == 32 && __builtin_offsetof(Cpu, user32_host_cr3) == 40);
 
 hal::PerCpu<Cpu> g_cpu;
 bool g_gs_base_ready = false;
@@ -474,12 +491,20 @@ void init_cpu_record(Cpu& c, uint32_t id, uint32_t hw_id) {
 
     c.gdt[1] = 0x00AF9A000000FFFFULL;
     c.gdt[2] = 0x00CF92000000FFFFULL;
-    c.gdt[3] = 0x00CFF2000000FFFFULL;
-    c.gdt[4] = 0x00AFFA000000FFFFULL;
+    c.gdt[kGdtUserData]   = 0x00CFF2000000FFFFULL;
+    c.gdt[kGdtUserCode64] = 0x00AFFA000000FFFFULL;
     const uint64_t base = reinterpret_cast<uint64_t>(&c.tss), limit = sizeof(Tss64) - 1;
     c.gdt[5] = (limit & 0xFFFFULL) | ((base & 0xFFFFFFULL) << 16) |
                (0x89ULL << 40) | (((limit >> 16) & 0xFULL) << 48) | (((base >> 24) & 0xFFULL) << 56);
     c.gdt[6] = (base >> 32) & 0xFFFFFFFFULL;
+    c.gdt[kGdtUserCode32] = 0x00CFFA000000FFFFULL; // L=0, D=1, G=1, DPL=3: 32-bit compatibility Ring-3 code
+    c.gdt[kGdtDpmiBda]    = 0x0000F2000400FFFFULL; // base 0x400, limit 0xFFFF, DPL=3: DPMI BDA 0040h
+    c.gdt[kGdtLdt]        = 0;
+    c.gdt[kGdtLdt + 1]    = 0;
+    const uint64_t base_hi = kDirectBase + base;
+    c.gdt[kGdtTssHigh]     = (limit & 0xFFFFULL) | ((base_hi & 0xFFFFFFULL) << 16) |
+                             (0x89ULL << 40) | (((limit >> 16) & 0xFULL) << 48) | (((base_hi >> 24) & 0xFFULL) << 56);
+    c.gdt[kGdtTssHigh + 1] = (base_hi >> 32) & 0xFFFFFFFFULL;
 }
 
 // Loads the calling CPU's own GDT and TSS.
@@ -1289,17 +1314,21 @@ struct [[gnu::packed]] IdtEntry64 {
 };
 
 IdtEntry64 g_idt[256];
+IdtEntry64 g_user32_idt[256];
 DescriptorPtr64 g_idt_ptr{};
 
+void set_idt_gate_in(IdtEntry64* tbl, uint8_t vec, uint64_t addr, uint8_t type_attr, uint8_t ist = 0) {
+    tbl[vec].offset_low  = static_cast<uint16_t>(addr & 0xFFFF);
+    tbl[vec].selector    = 0x08;
+    tbl[vec].ist         = ist;
+    tbl[vec].type_attr   = type_attr;
+    tbl[vec].offset_mid  = static_cast<uint16_t>((addr >> 16) & 0xFFFF);
+    tbl[vec].offset_high = static_cast<uint32_t>((addr >> 32) & 0xFFFFFFFF);
+    tbl[vec].zero        = 0;
+}
+
 void set_idt_gate(uint8_t vec, void (*handler)(), uint8_t type_attr) {
-    const uint64_t addr = reinterpret_cast<uint64_t>(handler);
-    g_idt[vec].offset_low  = static_cast<uint16_t>(addr & 0xFFFF);
-    g_idt[vec].selector    = 0x08;
-    g_idt[vec].ist         = 0;
-    g_idt[vec].type_attr   = type_attr;
-    g_idt[vec].offset_mid  = static_cast<uint16_t>((addr >> 16) & 0xFFFF);
-    g_idt[vec].offset_high = static_cast<uint32_t>((addr >> 32) & 0xFFFFFFFF);
-    g_idt[vec].zero        = 0;
+    set_idt_gate_in(g_idt, vec, reinterpret_cast<uint64_t>(handler), type_attr);
 }
 
 void init_machine_check(uint32_t cpu) {
@@ -1322,6 +1351,14 @@ void init_idt_and_pic() {
     set_idt_gate(0xF0, hal_ipi_entry, 0x8E);
     set_idt_gate(0xF1, hal_lapic_timer_entry, 0x8E);
     set_idt_gate(0xFF, hal_spurious_entry, 0x8E);
+
+    // Higher-half IDT for 32-bit compatibility Ring-3 VM backend (all handlers live in kDirectBase).
+    for (uint32_t v = 0; v < 256u; ++v) {
+        const uint64_t stub_hi = kDirectBase + reinterpret_cast<uint64_t>(hal_user32_stubs + v * 16u);
+        const uint8_t ist = (v == hal::x86::kVecNmi || v == hal::x86::kVecDoubleFault || v == hal::x86::kVecMachineCheck) ? 1u : 0u;
+        // Keep DPL=0 on vector 0x80 so guest INT 0x80 raises #GP((0x80<<3)|2) like every other INT n.
+        set_idt_gate_in(g_user32_idt, static_cast<uint8_t>(v), stub_hi, v == 3u ? 0xEEu : 0x8Eu, ist);
+    }
 
     g_idt_ptr.limit = sizeof(g_idt) - 1;
     g_idt_ptr.base = reinterpret_cast<uint64_t>(&g_idt[0]);
@@ -1789,6 +1826,12 @@ bool vm_query_op(abi::VmCaps* out) {
         out->revision = g_intel_vmx.vmcs_rev;
         out->max_vcpus = ~0u;
         out->max_gpa = 1ULL << 48;
+    } else {
+        out->backend = abi::kVmBackendVm86;
+        out->caps = abi::kVmCapUser32 | abi::kVmCapIoEvent;
+        out->revision = 0x86u;
+        out->max_vcpus = 1u;
+        out->max_gpa = 0x100000000ULL;
     }
     if (g_amd_iommu.ready || g_intel_vtd.ready) out->caps |= abi::kVmCapIommu;
     out->iommu_units = static_cast<uint32_t>(g_amd_iommu.ready ? g_amd_iommu.unit_count : g_intel_vtd.unit_count);
@@ -1809,26 +1852,78 @@ extern uint8_t g_zero_fxsave[];
 using hal::x86::AmdSvm;
 using hal::x86::IntelVmx;
 
+inline bool has_hw_vm() { return g_amd_svm.available || g_intel_vmx.available; }
+
+// 32-bit compatibility-mode Ring-3 VM backend used when neither AMD SVM nor Intel VT-x is available.
+struct User32EntryRegs {
+    uint64_t rax, rbx, rcx, rdx, rsi, rdi, rbp;
+    uint64_t rip, cs, rflags, rsp, ss;
+    uint64_t es, ds, fs, gs;
+};
+static_assert(sizeof(User32EntryRegs) == 128);
+
+struct User32TrapFrame {
+    uint64_t gs, fs, es, ds;
+    uint64_t rax, rbx, rcx, rdx, rsi, rdi, rbp;
+    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+    uint64_t vector, error_code;
+    uint64_t rip, cs, rflags, rsp, ss;
+};
+static_assert(sizeof(User32TrapFrame) == 208);
+
+extern "C" User32TrapFrame* hal_user32_enter(const User32EntryRegs* regs_hi, uint64_t vm_cr3, uint64_t host_cr3);
+
+constexpr size_t   kMaxUser32Vms    = 16u;
+constexpr uint64_t kUser32LdtVa     = 0xFFFFFF0000000000ULL; // PML4[510]: supervisor-only per-VM LDT (64 KiB max)
+constexpr uint32_t kUser32LdtPml4   = 510u;
+constexpr uint32_t kUser32DescPerPg = 4096u / 8u;
+constexpr uint64_t kUser32FlagsMask = 0x00000DD5ULL;
+static_assert(((kUser32LdtVa >> 39) & 511u) == kUser32LdtPml4);
+
+struct User32Vm : hal::Vm, hal::Vcpu {
+    bool used = false;
+    bool has_vcpu = false;
+    uint64_t* pml4 = nullptr;
+    uint64_t fpu_pa = 0;
+    bool vif = false;
+    bool sti_shadow = false;
+    uint32_t descriptors = 0;
+    uint32_t ldt_gen = 1;
+    uint32_t cached_ldt_gen = 0;
+    uint32_t cached_sel[6]{};
+    uint32_t cached_cs_base = 0;
+    uint32_t cached_cs_limit = 0;
+    uint16_t cached_cs_attrib = 0;
+    bool cached_ss_wide = true;
+    bool cached_can_enter = false;
+    User32EntryRegs regs{};
+};
+User32Vm g_user32_vms[kMaxUser32Vms]{};
+
 // One backend serves all VMs of this machine.
 AmdSvm::Vm& svm_vm(hal::Vm& vm) { return static_cast<AmdSvm::Vm&>(vm); }
 AmdSvm::Vcpu& svm_vcpu(hal::Vcpu& v) { return static_cast<AmdSvm::Vcpu&>(v); }
 IntelVmx::Vm& vmx_vm(hal::Vm& vm) { return static_cast<IntelVmx::Vm&>(vm); }
 IntelVmx::Vcpu& vmx_vcpu(hal::Vcpu& v) { return static_cast<IntelVmx::Vcpu&>(v); }
+User32Vm& user32_vm(hal::Vm& vm) { return static_cast<User32Vm&>(vm); }
+User32Vm& user32_vcpu(hal::Vcpu& v) { return static_cast<User32Vm&>(v); }
 
 constexpr uint64_t kGuestFpuMask = 0x3ULL; // x87 + SSE default when guest has not enabled AVX/XSAVE
 
 inline uint64_t vcpu_fpu_pa(const hal::Vcpu& v) {
-    return g_amd_svm.available ? static_cast<const AmdSvm::Vcpu&>(v).fpu_pa
-                               : static_cast<const IntelVmx::Vcpu&>(v).fpu_pa;
+    if (g_amd_svm.available) return static_cast<const AmdSvm::Vcpu&>(v).fpu_pa;
+    if (g_intel_vmx.available) return static_cast<const IntelVmx::Vcpu&>(v).fpu_pa;
+    return static_cast<const User32Vm&>(v).fpu_pa;
 }
 
 inline uint64_t vcpu_guest_xcr0(const hal::Vcpu& v) {
-    return g_amd_svm.available ? static_cast<const AmdSvm::Vcpu&>(v).guest_xcr0
-                               : static_cast<const IntelVmx::Vcpu&>(v).guest_xcr0;
+    if (g_amd_svm.available) return static_cast<const AmdSvm::Vcpu&>(v).guest_xcr0;
+    if (g_intel_vmx.available) return static_cast<const IntelVmx::Vcpu&>(v).guest_xcr0;
+    return kGuestFpuMask;
 }
 
 inline uint64_t vcpu_fpu_mask(const hal::Vcpu& v) {
-    if (!g_xsave_mask) return kGuestFpuMask;
+    if (!g_xsave_mask || !has_hw_vm()) return kGuestFpuMask;
     const uint64_t fm = g_amd_svm.available ? static_cast<const AmdSvm::Vcpu&>(v).fpu_mask
                                             : static_cast<const IntelVmx::Vcpu&>(v).fpu_mask;
     return (fm > kGuestFpuMask || vcpu_guest_xcr0(v) > kGuestFpuMask) ? g_xsave_mask : kGuestFpuMask;
@@ -1920,13 +2015,676 @@ void vcpu_fpu_flush_cpu(int32_t target_cpu) {
     }
 }
 
+uint64_t* user32_walk_pte(User32Vm& vm, uint64_t gpa, bool create) {
+    if (!vm.pml4 || gpa >= 0x100000000ULL) return nullptr;
+    uint64_t& pml4e = vm.pml4[0];
+    if ((pml4e & 1ULL) == 0) {
+        if (!create) return nullptr;
+        uint64_t* pdpt = zeroed_table();
+        if (!pdpt) return nullptr;
+        pml4e = ptr_phys(pdpt) | 0x7ULL;
+    }
+    auto* pdpt = reinterpret_cast<uint64_t*>(phys_ptr(pml4e & 0x000FFFFFFFFFF000ULL));
+    uint64_t& pdpte = pdpt[(gpa >> 30) & 3u];
+    if ((pdpte & 1ULL) == 0) {
+        if (!create) return nullptr;
+        uint64_t* pd = zeroed_table();
+        if (!pd) return nullptr;
+        pdpte = ptr_phys(pd) | 0x7ULL;
+    }
+    auto* pd = reinterpret_cast<uint64_t*>(phys_ptr(pdpte & 0x000FFFFFFFFFF000ULL));
+    uint64_t& pde = pd[(gpa >> 21) & 511u];
+    if ((pde & 1ULL) == 0) {
+        if (!create) return nullptr;
+        uint64_t* pt = zeroed_table();
+        if (!pt) return nullptr;
+        pde = ptr_phys(pt) | 0x7ULL;
+    }
+    auto* pt = reinterpret_cast<uint64_t*>(phys_ptr(pde & 0x000FFFFFFFFFF000ULL));
+    return &pt[(gpa >> 12) & 511u];
+}
+
+uint64_t* user32_ldt_pte(User32Vm& vm, uint32_t page_idx, bool create) {
+    if (!vm.pml4 || page_idx >= 16u) return nullptr;
+    uint64_t& pml4e = vm.pml4[kUser32LdtPml4];
+    if ((pml4e & 1ULL) == 0) {
+        if (!create) return nullptr;
+        uint64_t* pdpt = zeroed_table();
+        if (!pdpt) return nullptr;
+        pml4e = ptr_phys(pdpt) | 0x3ULL; // supervisor-only (U=0)
+    }
+    auto* pdpt = reinterpret_cast<uint64_t*>(phys_ptr(pml4e & 0x000FFFFFFFFFF000ULL));
+    uint64_t& pdpte = pdpt[0];
+    if ((pdpte & 1ULL) == 0) {
+        if (!create) return nullptr;
+        uint64_t* pd = zeroed_table();
+        if (!pd) return nullptr;
+        pdpte = ptr_phys(pd) | 0x3ULL;
+    }
+    auto* pd = reinterpret_cast<uint64_t*>(phys_ptr(pdpte & 0x000FFFFFFFFFF000ULL));
+    uint64_t& pde = pd[0];
+    if ((pde & 1ULL) == 0) {
+        if (!create) return nullptr;
+        uint64_t* pt = zeroed_table();
+        if (!pt) return nullptr;
+        pde = ptr_phys(pt) | 0x3ULL;
+    }
+    auto* pt = reinterpret_cast<uint64_t*>(phys_ptr(pde & 0x000FFFFFFFFFF000ULL));
+    return &pt[page_idx];
+}
+
+uint64_t* user32_descriptor(const User32Vm& vm, uint32_t index) {
+    if (index >= vm.descriptors) return nullptr;
+    const uint64_t* pte = user32_ldt_pte(const_cast<User32Vm&>(vm), index / kUser32DescPerPg, false);
+    if (!pte || (*pte & 1ULL) == 0) return nullptr;
+    return reinterpret_cast<uint64_t*>(phys_ptr(*pte & 0x000FFFFFFFFFF000ULL)) + (index % kUser32DescPerPg);
+}
+
+bool user32_set_descriptor_op(User32Vm& vm, uint32_t index, uint64_t d) {
+    if (!vm.used || index >= 8192u) return false;
+    constexpr uint32_t kUserSegment = 0x7000u; // S=1, DPL=3
+    if (d != 0) {
+        if ((static_cast<uint32_t>(d >> 32) & kUserSegment) != kUserSegment) return false;
+        // Forbid 64-bit long-mode code segments (L=1) so guest stays strictly in 32-bit compatibility mode.
+        if (((d >> 43) & 1ULL) != 0 && ((d >> 53) & 1ULL) != 0) return false;
+    }
+    while (index >= vm.descriptors) {
+        uint64_t* pte = user32_ldt_pte(vm, vm.descriptors / kUser32DescPerPg, true);
+        const hal::PhysAddr pa = (pte && g_callbacks && g_callbacks->alloc_pt_page) ? g_callbacks->alloc_pt_page() : 0;
+        if (!pa) return false;
+        fast_zero(reinterpret_cast<void*>(phys_ptr(pa)), 4096u);
+        *pte = pa | 0x3ULL | (g_nxe_enabled ? kNx : 0ULL);
+        vm.descriptors += kUser32DescPerPg;
+    }
+    *user32_descriptor(vm, index) = d;
+    if (++vm.ldt_gen == 0u) vm.ldt_gen = 1u;
+    vm.cached_ldt_gen = 0u;
+    return true;
+}
+
+abi::VmSeg user32_segment(const User32Vm& vm, uint32_t selector) {
+    const uint16_t sel = static_cast<uint16_t>(selector);
+    if ((sel & 0xFFFCu) == (kGdtUserCode32 * 8u)) return {sel, 0x0CFBu, 0xFFFFFFFFu, 0u};
+    if ((sel & 0xFFFCu) == (kGdtUserData * 8u))   return {sel, 0x0CF3u, 0xFFFFFFFFu, 0u};
+    if ((sel & 0xFFFCu) == (kGdtDpmiBda * 8u))    return {sel, 0x00F3u, 0xFFFFu, 0x400u};
+    abi::VmSeg s{sel, 0, 0, 0};
+    const uint64_t* p = (sel & 4u) != 0u ? user32_descriptor(vm, sel >> 3) : nullptr;
+    if (!p) return s;
+    const uint64_t d = *p;
+    const uint32_t limit = static_cast<uint32_t>((d & 0xFFFFu) | ((d >> 32) & 0xF0000u));
+    s.attrib = static_cast<uint16_t>(((d >> 40) & 0xFFu) | ((d >> 44) & 0xF00u));
+    s.limit = ((d >> 55) & 1u) ? ((limit << 12) | 0xFFFu) : limit;
+    s.base = ((d >> 16) & 0xFFFFFFu) | ((d >> 32) & 0xFF000000u);
+    return s;
+}
+
+bool user32_verify_segs(User32Vm& vm) {
+    if (vm.cached_ldt_gen != vm.ldt_gen ||
+        vm.cached_sel[0] != static_cast<uint32_t>(vm.regs.cs) ||
+        vm.cached_sel[1] != static_cast<uint32_t>(vm.regs.ss) ||
+        vm.cached_sel[2] != static_cast<uint32_t>(vm.regs.ds) ||
+        vm.cached_sel[3] != static_cast<uint32_t>(vm.regs.es) ||
+        vm.cached_sel[4] != static_cast<uint32_t>(vm.regs.fs) ||
+        vm.cached_sel[5] != static_cast<uint32_t>(vm.regs.gs)) {
+        constexpr uint16_t kPresent = 0x80u, kCode = 0x08u, kReadWrite = 0x02u;
+        bool ok = (vm.regs.cs & 3u) == 3u && (vm.regs.ss & 3u) == 3u;
+        const abi::VmSeg cs = user32_segment(vm, static_cast<uint32_t>(vm.regs.cs));
+        const abi::VmSeg ss = user32_segment(vm, static_cast<uint32_t>(vm.regs.ss));
+        if (!(cs.attrib & kPresent) || !(cs.attrib & kCode) || (cs.attrib & hw::kSegLong)) ok = false;
+        if (!(ss.attrib & kPresent) || (ss.attrib & kCode) || !(ss.attrib & kReadWrite)) ok = false;
+        if (ok) {
+            const uint32_t data[] = {
+                static_cast<uint32_t>(vm.regs.ds), static_cast<uint32_t>(vm.regs.es),
+                static_cast<uint32_t>(vm.regs.fs), static_cast<uint32_t>(vm.regs.gs),
+            };
+            for (const uint32_t selector : data) {
+                if ((selector & 0xFFFCu) == 0u) continue;
+                const abi::VmSeg s = user32_segment(vm, selector);
+                if (!(s.attrib & kPresent) || ((s.attrib & kCode) && !(s.attrib & kReadWrite))) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        vm.cached_sel[0] = static_cast<uint32_t>(vm.regs.cs);
+        vm.cached_sel[1] = static_cast<uint32_t>(vm.regs.ss);
+        vm.cached_sel[2] = static_cast<uint32_t>(vm.regs.ds);
+        vm.cached_sel[3] = static_cast<uint32_t>(vm.regs.es);
+        vm.cached_sel[4] = static_cast<uint32_t>(vm.regs.fs);
+        vm.cached_sel[5] = static_cast<uint32_t>(vm.regs.gs);
+        vm.cached_cs_base = static_cast<uint32_t>(cs.base);
+        vm.cached_cs_limit = cs.limit;
+        vm.cached_cs_attrib = cs.attrib;
+        vm.cached_ss_wide = (ss.attrib & hw::kSegDefault32) != 0;
+        vm.cached_can_enter = ok;
+        vm.cached_ldt_gen = vm.ldt_gen;
+    }
+    return vm.cached_can_enter && vm.regs.rip <= vm.cached_cs_limit;
+}
+
+User32Vm* user32_create_vm() {
+    if (!g_callbacks || !g_callbacks->alloc_pt_page || !g_callbacks->free_pt_page) return nullptr;
+    for (size_t i = 0; i < kMaxUser32Vms; ++i) {
+        if (g_user32_vms[i].used) continue;
+        uint64_t* pml4 = zeroed_table();
+        if (!pml4) return nullptr;
+        const hal::PhysAddr fpu_pa = g_callbacks->alloc_pt_page();
+        if (!fpu_pa) {
+            free_table(pml4);
+            return nullptr;
+        }
+        for (size_t e = 256; e < 512; ++e) pml4[e] = g_kern_pml4[e];
+        pml4[kUser32LdtPml4] = 0;
+        User32Vm& vm = g_user32_vms[i];
+        vm = User32Vm{};
+        vm.used = true;
+        vm.pml4 = pml4;
+        vm.fpu_pa = fpu_pa;
+        vm.regs.cs = (kGdtUserCode32 * 8u) | 3u;
+        vm.regs.ss = (kGdtUserData * 8u) | 3u;
+        vm.regs.ds = (kGdtUserData * 8u) | 3u;
+        vm.regs.es = (kGdtUserData * 8u) | 3u;
+        vm.regs.rflags = hw::kEflagsFixed | hw::kEflagsIf;
+        fast_zero(reinterpret_cast<void*>(phys_ptr(fpu_pa)), 4096u);
+        fast_copy(reinterpret_cast<void*>(phys_ptr(fpu_pa)), g_zero_fxsave, 512u);
+        __atomic_store_n(&vcpu_fpu_cpu(vm), -1, __ATOMIC_RELEASE);
+        return &vm;
+    }
+    return nullptr;
+}
+
+void user32_destroy_vm(User32Vm& vm) {
+    if (!vm.used) return;
+    if (vm.fpu_pa != 0) {
+        const int32_t owner = __atomic_load_n(&vcpu_fpu_cpu(vm), __ATOMIC_ACQUIRE);
+        if (owner >= 0) vcpu_fpu_flush_cpu(owner);
+        if (g_callbacks && g_callbacks->free_pt_page) g_callbacks->free_pt_page(vm.fpu_pa);
+    }
+    if (vm.pml4) {
+        if ((vm.pml4[0] & 1ULL) != 0) {
+            auto* pdpt = reinterpret_cast<uint64_t*>(phys_ptr(vm.pml4[0] & 0x000FFFFFFFFFF000ULL));
+            for (size_t g = 0; g < 4; ++g) {
+                if ((pdpt[g] & 1ULL) == 0) continue;
+                auto* pd = reinterpret_cast<uint64_t*>(phys_ptr(pdpt[g] & 0x000FFFFFFFFFF000ULL));
+                for (size_t d = 0; d < 512; ++d) {
+                    if ((pd[d] & 1ULL) != 0) free_table(reinterpret_cast<void*>(phys_ptr(pd[d] & 0x000FFFFFFFFFF000ULL)));
+                }
+                free_table(pd);
+            }
+            free_table(pdpt);
+        }
+        if ((vm.pml4[kUser32LdtPml4] & 1ULL) != 0) {
+            auto* pdpt = reinterpret_cast<uint64_t*>(phys_ptr(vm.pml4[kUser32LdtPml4] & 0x000FFFFFFFFFF000ULL));
+            if ((pdpt[0] & 1ULL) != 0) {
+                auto* pd = reinterpret_cast<uint64_t*>(phys_ptr(pdpt[0] & 0x000FFFFFFFFFF000ULL));
+                if ((pd[0] & 1ULL) != 0) {
+                    auto* pt = reinterpret_cast<uint64_t*>(phys_ptr(pd[0] & 0x000FFFFFFFFFF000ULL));
+                    for (uint32_t p = 0; p < 16u; ++p) {
+                        if ((pt[p] & 1ULL) != 0 && g_callbacks && g_callbacks->free_pt_page) {
+                            g_callbacks->free_pt_page(pt[p] & 0x000FFFFFFFFFF000ULL);
+                        }
+                    }
+                    free_table(pt);
+                }
+                free_table(pd);
+            }
+            free_table(pdpt);
+        }
+        free_table(vm.pml4);
+    }
+    vm = User32Vm{};
+}
+
+bool user32_map_op(User32Vm& vm, uint64_t gpa, hal::PhysAddr hpa, size_t pages, bool writable) {
+    if (!vm.used || (gpa & 0xFFFu) != 0 || (hpa & 0xFFFu) != 0) return false;
+    if (gpa >= 0x100000000ULL || pages > (0x100000000ULL - gpa) / 4096ULL) return false;
+    for (size_t i = 0; i < pages; ++i) {
+        const uint64_t cur_gpa = gpa + static_cast<uint64_t>(i) * 4096ULL;
+        uint64_t* pte = user32_walk_pte(vm, cur_gpa, hpa != 0);
+        if (!pte) {
+            if (hpa == 0) continue;
+            return false;
+        }
+        *pte = hpa ? ((hpa + static_cast<uint64_t>(i) * 4096ULL) | 0x5ULL | (writable ? 0x2ULL : 0ULL)) : 0ULL;
+    }
+    return true;
+}
+
+bool user32_get_regs_op(const User32Vm& vm, abi::VmRegs* out) {
+    if (!vm.used || !out) return false;
+    *out = abi::VmRegs{};
+    out->rax = vm.regs.rax & 0xFFFFFFFFULL;
+    out->rbx = vm.regs.rbx & 0xFFFFFFFFULL;
+    out->rcx = vm.regs.rcx & 0xFFFFFFFFULL;
+    out->rdx = vm.regs.rdx & 0xFFFFFFFFULL;
+    out->rsi = vm.regs.rsi & 0xFFFFFFFFULL;
+    out->rdi = vm.regs.rdi & 0xFFFFFFFFULL;
+    out->rbp = vm.regs.rbp & 0xFFFFFFFFULL;
+    out->rsp = vm.regs.rsp & 0xFFFFFFFFULL;
+    out->rip = vm.regs.rip & 0xFFFFFFFFULL;
+    out->rflags = (vm.regs.rflags & ~hw::kEflagsIf) | (vm.vif ? hw::kEflagsIf : 0ULL) | hw::kEflagsIopl;
+    out->cr0 = hw::kCr0Pe | hw::kCr0Et;
+    out->cs = user32_segment(vm, static_cast<uint32_t>(vm.regs.cs));
+    out->ds = user32_segment(vm, static_cast<uint32_t>(vm.regs.ds));
+    out->es = user32_segment(vm, static_cast<uint32_t>(vm.regs.es));
+    out->ss = user32_segment(vm, static_cast<uint32_t>(vm.regs.ss));
+    out->fs = user32_segment(vm, static_cast<uint32_t>(vm.regs.fs));
+    out->gs = user32_segment(vm, static_cast<uint32_t>(vm.regs.gs));
+    return true;
+}
+
+bool user32_set_regs_op(User32Vm& vm, const abi::VmRegs& in) {
+    if (!vm.used) return false;
+    vm.regs.rax = in.rax & 0xFFFFFFFFULL;
+    vm.regs.rbx = in.rbx & 0xFFFFFFFFULL;
+    vm.regs.rcx = in.rcx & 0xFFFFFFFFULL;
+    vm.regs.rdx = in.rdx & 0xFFFFFFFFULL;
+    vm.regs.rsi = in.rsi & 0xFFFFFFFFULL;
+    vm.regs.rdi = in.rdi & 0xFFFFFFFFULL;
+    vm.regs.rbp = in.rbp & 0xFFFFFFFFULL;
+    vm.regs.rsp = in.rsp & 0xFFFFFFFFULL;
+    vm.regs.rip = in.rip & 0xFFFFFFFFULL;
+    vm.regs.cs  = in.cs.selector ? in.cs.selector : ((kGdtUserCode32 * 8u) | 3u);
+    vm.regs.ss  = in.ss.selector ? in.ss.selector : ((kGdtUserData * 8u) | 3u);
+    vm.regs.ds  = in.ds.selector;
+    vm.regs.es  = in.es.selector;
+    vm.regs.fs  = in.fs.selector;
+    vm.regs.gs  = in.gs.selector;
+    vm.vif = (in.rflags & hw::kEflagsIf) != 0ULL;
+    vm.sti_shadow = false;
+    vm.cached_ldt_gen = 0u;
+    vm.regs.rflags = (in.rflags & kUser32FlagsMask) | hw::kEflagsFixed | hw::kEflagsIf;
+    return true;
+}
+
+void user32_ack_host_irq(Cpu& me, uint32_t vector) {
+    if (vector == 0xF0u || vector == 0xF1u) {
+        g_lapic.eoi();
+        return;
+    }
+    if (vector == 0x20u) {
+        g_pit_ticks += g_pit_armed_delta;
+        if (g_ioapic.active()) g_lapic.eoi();
+        else outb(kPic1Cmd, kPicEoi);
+        return;
+    }
+    const bool isa = vector >= hal::x86::kIsaFirstVector && vector < hal::x86::kMsiFirstVector;
+    if (const uint32_t irq = isa ? vector - hal::x86::kIsaFirstVector : me.id == 0 ? g_ioapic.irq_at(vector) : 0u) {
+        if (g_ioapic.active()) {
+            g_ioapic.mask(irq);
+            g_lapic.eoi();
+        } else if (irq < 16u) {
+            if (irq < 8u) {
+                outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) | (1u << irq)));
+            } else {
+                outb(kPic2Data, static_cast<uint8_t>(inb(kPic2Data) | (1u << (irq - 8u))));
+                outb(kPic2Cmd, kPicEoi);
+            }
+            outb(kPic1Cmd, kPicEoi);
+        }
+        return;
+    }
+    if (hal::x86::is_msi_vector(vector)) {
+        g_lapic.eoi();
+    }
+}
+
+void user32_dispatch_deferred_irq(Cpu& me, uint32_t vector) {
+    if (vector == 0xF0u) {
+        vmx_poll_cpu();
+        if (g_callbacks && g_callbacks->on_ipi) g_callbacks->on_ipi(me.id);
+        return;
+    }
+    if (vector == 0xF1u) {
+        g_clock.check(me.clock_checked);
+        me.irq_pc = me.user32_guest_pc;
+        me.irq_fp = me.user32_guest_cs;
+        me.irq_mode = 3u;
+        if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+        me.irq_mode = 0u;
+        return;
+    }
+    if (vector == 0x20u) {
+        if (g_atom_probe) atom_alarm_irq();
+        me.irq_pc = me.user32_guest_pc;
+        me.irq_fp = me.user32_guest_cs;
+        me.irq_mode = 3u;
+        if ((g_clock_from_pit || !g_lapic_timer.active()) && g_callbacks && g_callbacks->on_timer_tick) {
+            g_callbacks->on_timer_tick();
+        }
+        me.irq_mode = 0u;
+        return;
+    }
+    const bool isa = vector >= hal::x86::kIsaFirstVector && vector < hal::x86::kMsiFirstVector;
+    if (const uint32_t irq = isa ? vector - hal::x86::kIsaFirstVector : me.id == 0 ? g_ioapic.irq_at(vector) : 0u) {
+        if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
+        return;
+    }
+    if (hal::x86::is_msi_vector(vector)) {
+        const hal::IrqId irq = hal::x86::msi_irq(me.id, vector);
+        if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
+    }
+}
+
+bool drain_user32_pending(Cpu& me) {
+    if (!me.user32_pending_any) return false;
+    me.user32_pending_any = false;
+    bool any = false;
+    for (uint32_t w = 0; w < 8u; ++w) {
+        uint32_t bits = me.user32_pending[w];
+        if (bits == 0) continue;
+        me.user32_pending[w] = 0;
+        any = true;
+        while (bits != 0) {
+            const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(bits));
+            bits &= bits - 1u;
+            user32_dispatch_deferred_irq(me, w * 32u + bit);
+        }
+    }
+    return any;
+}
+
+// Fast-path Ring-3 compatibility-mode #GP(0) emulation for CLI/STI/HLT/IN/OUT.
+// Returns: 0 = fallback to kVmExitFault, 1 = handled in-kernel (continue), 2 = kVmExitIo (return to caller).
+uint32_t user32_emulate_pm_gp(User32Vm& vm, abi::VmExit* out) {
+    out->vendor_info2 = 0u;
+    if (vm.regs.rflags & hw::kEflagsTf) return 0u;
+    uint32_t cs_base = 0, cs_limit = 0;
+    uint16_t cs_attrib = 0;
+    if (vm.cached_ldt_gen == vm.ldt_gen && vm.cached_sel[0] == static_cast<uint32_t>(vm.regs.cs)) {
+        cs_base = vm.cached_cs_base;
+        cs_limit = vm.cached_cs_limit;
+        cs_attrib = vm.cached_cs_attrib;
+    } else {
+        const abi::VmSeg cs = user32_segment(vm, static_cast<uint32_t>(vm.regs.cs));
+        cs_base = static_cast<uint32_t>(cs.base);
+        cs_limit = cs.limit;
+        cs_attrib = cs.attrib;
+    }
+    const uint32_t eip = static_cast<uint32_t>(vm.regs.rip);
+    if (!(cs_attrib & 0x80u) || !(cs_attrib & 8u) || eip > cs_limit) return 0u;
+    auto read_code = [&](uint32_t off, uint8_t& b) -> bool {
+        if (off > cs_limit - eip) return false;
+        const uint64_t lin = static_cast<uint64_t>(cs_base) + eip + off;
+        if (lin >= 0x100000000ULL) return false;
+        const uint64_t* pte = user32_walk_pte(vm, lin, false);
+        if (!pte || (*pte & 0x5ULL) != 0x5ULL) return false;
+        b = reinterpret_cast<const uint8_t*>(phys_ptr(*pte & 0x000FFFFFFFFFF000ULL))[lin & 0xFFFu];
+        return true;
+    };
+    const bool d32 = (cs_attrib & hw::kSegDefault32) != 0;
+    uint8_t op = 0;
+    uint32_t len = 0;
+    if (!read_code(len++, op)) return 0u;
+    if (op == 0xF4u) {
+        out->vendor_info2 = 0xF4u;
+        return 0u;
+    }
+    if (op == 0xFAu || op == 0xFBu) {
+        vm.vif = (op == 0xFBu);
+        vm.sti_shadow = (op == 0xFBu);
+        vm.regs.rip = (eip + 1u) & (d32 ? 0xFFFFFFFFu : 0xFFFFu);
+        return 1u;
+    }
+    const bool has66 = (op == 0x66u);
+    if (has66 && !read_code(len++, op)) return 0u;
+    const bool io = (op >= 0xE4u && op <= 0xE7u) || (op >= 0xECu && op <= 0xEFu);
+    if (!io) return 0u;
+    uint32_t port = static_cast<uint32_t>(vm.regs.rdx & 0xFFFFu);
+    if (op < 0xE8u) {
+        uint8_t imm = 0;
+        if (!read_code(len++, imm)) return 0u;
+        port = imm;
+    }
+    const uint32_t slot = (d32 != has66) ? 4u : 2u;
+    *out = abi::VmExit{};
+    out->reason = abi::kVmExitIo;
+    out->io_is_in = (op & 2u) ? 0u : 1u;
+    out->io_size = static_cast<uint8_t>((op & 1u) ? slot : 1u);
+    out->io_port = port;
+    const uint32_t eax = static_cast<uint32_t>(vm.regs.rax);
+    out->io_data = out->io_size == 4u ? eax : (eax & ((1u << (out->io_size * 8u)) - 1u));
+    out->insn_len = static_cast<uint8_t>(len);
+    vm.sti_shadow = false;
+    vm.regs.rip = (eip + len) & (d32 ? 0xFFFFFFFFu : 0xFFFFu);
+    return 2u;
+}
+
+bool user32_run(User32Vm& vm, bool window, abi::VmExit* out) {
+    Cpu& me = this_cpu();
+    uint64_t host_cr3 = 0;
+    asm volatile("mov %%cr3, %0" : "=r"(host_cr3));
+    *out = abi::VmExit{};
+
+    const uint64_t vm_cr3 = ptr_phys(vm.pml4);
+    const uint64_t saved_rsp0 = me.tss.rsp0;
+    const uint64_t saved_ist0 = me.tss.ist[0];
+    const uint16_t saved_iomap = me.tss.iomap_base;
+    const uint64_t saved_fs_base = g_has_fsgsbase ? read_fs_base() : (me.ctx ? me.ctx->tls : read_fs_base());
+    const uint64_t saved_efer = rdmsr(hw::kMsrEfer);
+    const bool load_ldt = vm.descriptors != 0u;
+
+    me.tss.rsp0 = kDirectBase + reinterpret_cast<uint64_t>(&me.user32_stack[sizeof(me.user32_stack)]);
+    me.tss.ist[0] = kDirectBase + reinterpret_cast<uint64_t>(&me.fault_stack[sizeof(me.fault_stack)]);
+    me.tss.iomap_base = static_cast<uint16_t>(sizeof(Tss64));
+
+    if (load_ldt) {
+        const uint64_t ldt_limit = static_cast<uint64_t>(vm.descriptors) * 8ULL - 1ULL;
+        me.gdt[kGdtLdt]     = (ldt_limit & 0xFFFFULL) | ((kUser32LdtVa & 0xFFFFFFULL) << 16) |
+                              (0x82ULL << 40) | (((ldt_limit >> 16) & 0xFULL) << 48) |
+                              (((kUser32LdtVa >> 24) & 0xFFULL) << 56);
+        me.gdt[kGdtLdt + 1] = (kUser32LdtVa >> 32) & 0xFFFFFFFFULL;
+    }
+
+    const DescriptorPtr64 gdtr_hi{sizeof(me.gdt) - 1, kDirectBase + reinterpret_cast<uint64_t>(&me.gdt[0])};
+    const DescriptorPtr64 idtr_hi{sizeof(g_user32_idt) - 1, kDirectBase + reinterpret_cast<uint64_t>(&g_user32_idt[0])};
+    me.gdt[kGdtTssHigh] &= ~(1ULL << 41);
+    asm volatile("lgdt %0" : : "m"(gdtr_hi) : "memory");
+    asm volatile("ltr %%ax" : : "a"(static_cast<uint16_t>(kGdtTssHigh * 8u)) : "memory");
+    asm volatile("lidt %0" : : "m"(idtr_hi) : "memory");
+    if (load_ldt) asm volatile("lldt %%ax" : : "a"(static_cast<uint16_t>(kGdtLdt * 8u)) : "memory");
+
+    // Clear EFER.SCE so guest SYSCALL raises #UD on AMD as well as Intel.
+    if ((saved_efer & hw::kEferSce) != 0ULL) wrmsr(hw::kMsrEfer, saved_efer & ~hw::kEferSce);
+    wrmsr(hw::kMsrGsBase, kDirectBase + reinterpret_cast<uint64_t>(&me));
+    wrmsr(hw::kMsrKernelGsBase, 0ULL);
+
+    struct User32Guard {
+        Cpu& c;
+        uint64_t rsp0, ist0, fs_base, efer;
+        uint16_t iomap;
+        bool had_ldt;
+        ~User32Guard() {
+            asm volatile("xor %%eax, %%eax; mov %%ax, %%fs; mov %%ax, %%gs" ::: "eax", "memory");
+            if (had_ldt) asm volatile("lldt %%ax" : : "a"(static_cast<uint16_t>(0u)) : "memory");
+            const DescriptorPtr64 gdtr_lo{sizeof(c.gdt) - 1, reinterpret_cast<uint64_t>(&c.gdt[0])};
+            c.gdt[kGdtTss] &= ~(1ULL << 41);
+            asm volatile("lgdt %0" : : "m"(gdtr_lo) : "memory");
+            asm volatile("ltr %%ax" : : "a"(static_cast<uint16_t>(kGdtTss * 8u)) : "memory");
+            asm volatile("lidt %0" : : "m"(g_idt_ptr) : "memory");
+            c.tr_truncated = false;
+            c.tss.rsp0 = rsp0;
+            c.tss.ist[0] = ist0;
+            c.tss.iomap_base = iomap;
+            if ((efer & hw::kEferSce) != 0ULL) wrmsr(hw::kMsrEfer, efer);
+            wrmsr(hw::kMsrGsBase, reinterpret_cast<uint64_t>(&c));
+            wrmsr(hw::kMsrKernelGsBase, c.user_gs_base);
+            write_fs_base(fs_base);
+            if (c.fpu_vcpu != nullptr) cr0_set_ts(c);
+        }
+    } guard{me, saved_rsp0, saved_ist0, saved_fs_base, saved_efer, saved_iomap, load_ldt};
+
+    const auto* regs_hi = reinterpret_cast<const User32EntryRegs*>(kDirectBase + reinterpret_cast<uint64_t>(&vm.regs));
+    constexpr uint32_t kMaxInternalExits = 64u;
+    for (uint32_t internal_exits = 0;;) {
+        if (window && vm.vif && !vm.sti_shadow) {
+            out->reason = abi::kVmExitIntr;
+            return true;
+        }
+        if (internal_exits >= kMaxInternalExits) {
+            out->reason = abi::kVmExitIntr;
+            return true;
+        }
+        ++internal_exits;
+        if (!user32_verify_segs(vm)) {
+            out->reason = abi::kVmExitFault;
+            out->mmio_gpa = hw::kVecGp;
+            return true;
+        }
+
+        const bool shadow_step = window && vm.vif && vm.sti_shadow && !(vm.regs.rflags & hw::kEflagsTf);
+        uint64_t enter_rflags = (vm.regs.rflags & kUser32FlagsMask) | hw::kEflagsFixed | hw::kEflagsIf;
+        if (shadow_step) enter_rflags |= hw::kEflagsTf;
+        vm.regs.rflags = enter_rflags;
+        if (!vm.cached_ss_wide) vm.regs.rsp &= 0xFFFFULL;
+
+        if (me.fpu_vcpu != &vm) cr0_set_ts(me);
+        else cr0_clear_ts(me);
+
+        const uint64_t entry_rip = vm.regs.rip, entry_cs = vm.regs.cs;
+        User32TrapFrame* f = hal_user32_enter(regs_hi, vm_cr3, host_cr3);
+        if (!f) {
+            out->reason = abi::kVmExitFault;
+            out->mmio_gpa = hw::kVecGp;
+            out->vendor_code = hw::kVecGp;
+            out->vendor_info1 = 0;
+            return true;
+        }
+        if (shadow_step) f->rflags &= ~hw::kEflagsTf;
+
+        vm.regs.rax = f->rax & 0xFFFFFFFFULL;
+        vm.regs.rbx = f->rbx & 0xFFFFFFFFULL;
+        vm.regs.rcx = f->rcx & 0xFFFFFFFFULL;
+        vm.regs.rdx = f->rdx & 0xFFFFFFFFULL;
+        vm.regs.rsi = f->rsi & 0xFFFFFFFFULL;
+        vm.regs.rdi = f->rdi & 0xFFFFFFFFULL;
+        vm.regs.rbp = f->rbp & 0xFFFFFFFFULL;
+        const uint32_t out_ss = static_cast<uint32_t>(f->ss & 0xFFFFu);
+        const bool wide = (out_ss == vm.cached_sel[1]) ? vm.cached_ss_wide
+                        : ((user32_segment(vm, out_ss).attrib & hw::kSegDefault32) != 0);
+        vm.regs.rsp = f->rsp & (wide ? 0xFFFFFFFFULL : 0xFFFFULL);
+        vm.regs.rip = f->rip & 0xFFFFFFFFULL;
+        vm.regs.cs  = f->cs & 0xFFFFULL;
+        if (vm.sti_shadow && (vm.regs.rip != entry_rip || vm.regs.cs != entry_cs)) vm.sti_shadow = false;
+        vm.regs.ss  = out_ss;
+        vm.regs.es  = f->es & 0xFFFFULL;
+        vm.regs.ds  = f->ds & 0xFFFFULL;
+        vm.regs.fs  = f->fs & 0xFFFFULL;
+        vm.regs.gs  = f->gs & 0xFFFFULL;
+        vm.regs.rflags = (f->rflags & kUser32FlagsMask) | hw::kEflagsFixed | hw::kEflagsIf;
+
+        if (shadow_step && f->vector == hw::kVecDb) {
+            vm.sti_shadow = false;
+            continue;
+        }
+        if (f->vector == hw::kVecNm && me.fpu_vcpu != &vm) {
+            const int32_t owner = __atomic_load_n(&vcpu_fpu_cpu(vm), __ATOMIC_ACQUIRE);
+            if (owner >= 0 && owner != static_cast<int32_t>(me.id)) vcpu_fpu_flush_cpu(owner);
+            if (me.fpu_vcpu) {
+                vcpu_fpu_flush_local(me, false);
+            } else {
+                cr0_clear_ts(me);
+                ensure_hw_xcr0(me, g_xsave_mask);
+                if (me.ctx) {
+                    if (g_xsave_mask && !me.ctx->fpu_valid) {
+                        for (size_t i = 512; i < 576; ++i) me.ctx->fpu[i] = 0;
+                    }
+                    fpu_save(me.ctx->fpu);
+                    me.ctx->fpu_valid = 1;
+                }
+            }
+            cr0_clear_ts(me);
+            ensure_hw_xcr0(me, g_xsave_mask);
+            fpu_restore_mask(vcpu_fpu_area(vm), kGuestFpuMask);
+            me.fpu_vcpu = &vm;
+            __atomic_store_n(&vcpu_fpu_cpu(vm), static_cast<int32_t>(me.id), __ATOMIC_RELEASE);
+            continue;
+        }
+        if (f->vector == 0x80u) {
+            vm.regs.rip = (vm.regs.rip - 2u) & 0xFFFFFFFFULL;
+            out->reason = abi::kVmExitFault;
+            out->mmio_gpa = hw::kVecGp;
+            out->vendor_code = hw::kVecGp;
+            out->vendor_info1 = (0x80u << 3) | 2u;
+            return true;
+        }
+        if (f->vector >= 0x20u && f->vector < 0x100u) {
+            const uint32_t vec = static_cast<uint32_t>(f->vector);
+            if (vec == 0xF1u || vec == 0x20u) {
+                me.user32_guest_pc = static_cast<uint32_t>(vm.regs.rip);
+                me.user32_guest_cs = static_cast<uint32_t>(vm.regs.cs);
+            }
+            user32_ack_host_irq(me, vec);
+            me.user32_pending[vec >> 5] |= 1u << (vec & 31u);
+            me.user32_pending_any = true;
+            out->reason = abi::kVmExitIntr;
+            return true;
+        }
+        if (f->vector == hw::kVecPf) {
+            uint64_t cr2 = 0;
+            asm volatile("mov %%cr2, %0" : "=r"(cr2));
+            out->reason = abi::kVmExitMmio;
+            out->mmio_gpa = cr2;
+            out->io_is_in = (f->error_code & 2u) ? 0u : 1u;
+            out->vendor_code = hw::kVecPf;
+            out->vendor_info1 = f->error_code;
+            out->vendor_info2 = cr2;
+            return true;
+        }
+        if (f->vector == hw::kVecMf) {
+            out->reason = abi::kVmExitFpu;
+            out->vendor_code = hw::kVecMf;
+            return true;
+        }
+        if (f->vector == hw::kVecGp && f->error_code == 0u) {
+            const uint32_t emu = user32_emulate_pm_gp(vm, out);
+            if (emu == 1u) continue;
+            if (emu == 2u) return true;
+        }
+        out->reason = abi::kVmExitFault;
+        out->mmio_gpa = f->vector;
+        out->vendor_code = f->vector;
+        out->vendor_info1 = f->error_code;
+        return true;
+    }
+}
+
+bool user32_run_op(User32Vm& vm, abi::VmRun* run) {
+    if (!vm.used || !run) return false;
+    if (run->flags & abi::kVmRunGprs) {
+        vm.regs.rax = run->rax & 0xFFFFFFFFULL;
+        vm.regs.rbx = run->rbx & 0xFFFFFFFFULL;
+        vm.regs.rcx = run->rcx & 0xFFFFFFFFULL;
+        vm.regs.rdx = run->rdx & 0xFFFFFFFFULL;
+        vm.regs.rip = run->rip & 0xFFFFFFFFULL;
+    }
+    if (run->event & abi::kVmEventValid) return false;
+    const bool ok = user32_run(vm, (run->flags & abi::kVmRunIrqWindow) != 0, &run->exit);
+    run->rax = vm.regs.rax;
+    run->rbx = vm.regs.rbx;
+    run->rcx = vm.regs.rcx;
+    run->rdx = vm.regs.rdx;
+    run->rip = vm.regs.rip;
+    run->rflags = (vm.regs.rflags & ~hw::kEflagsIf) | (vm.vif ? hw::kEflagsIf : 0ULL);
+    run->exit.irq_ready = (vm.vif && !vm.sti_shadow) ? 1u : 0u;
+    return ok;
+}
+
 hal::Vm* vm_create_op(uint32_t flags) {
-    if (flags != 0) return nullptr;
-    if (g_amd_svm.available) return g_amd_svm.create_vm();
-    return g_intel_vmx.create_vm();
+    if (has_hw_vm()) {
+        if (flags != 0) return nullptr;
+        if (g_amd_svm.available) return g_amd_svm.create_vm();
+        return g_intel_vmx.create_vm();
+    }
+    if ((flags & ~abi::kVmCreateUser32) != 0u) return nullptr;
+    return user32_create_vm();
 }
 
 void vm_destroy_op(hal::Vm& vm) {
+    if (!has_hw_vm()) {
+        user32_destroy_vm(user32_vm(vm));
+        return;
+    }
     if (g_amd_svm.available) {
         for (AmdSvm::Vcpu* v = svm_vm(vm).vcpus; v; v = v->next) {
             const int32_t owner = __atomic_load_n(&vcpu_fpu_cpu(*v), __ATOMIC_ACQUIRE);
@@ -1951,6 +2709,7 @@ void vm_destroy_op(hal::Vm& vm) {
 }
 
 bool vm_map_op(hal::Vm& vm, uint64_t gpa, hal::PhysAddr hpa, size_t pages, bool writable) {
+    if (!has_hw_vm()) return user32_map_op(user32_vm(vm), gpa, hpa, pages, writable);
     const int32_t domain = g_amd_svm.available ? svm_vm(vm).iommu_dom : vmx_vm(vm).iommu_dom;
     // Only lazy unmaps without an attached IOMMU (hpa == 0, writable == true) may zap a 2 MiB PDE on split OOM.
     const bool zap_on_oom = domain < 0 && hpa == 0 && writable;
@@ -1971,7 +2730,18 @@ bool vm_map_op(hal::Vm& vm, uint64_t gpa, hal::PhysAddr hpa, size_t pages, bool 
     return iommu_ok;
 }
 
+bool vm_set_descriptor_op(hal::Vm& vm, uint32_t index, uint64_t d) {
+    if (has_hw_vm()) return false;
+    return user32_set_descriptor_op(user32_vm(vm), index, d);
+}
+
 hal::Vcpu* vcpu_create_op(hal::Vm& vm) {
+    if (!has_hw_vm()) {
+        User32Vm& u = user32_vm(vm);
+        if (!u.used || u.has_vcpu) return nullptr;
+        u.has_vcpu = true;
+        return &u;
+    }
     static_assert(sizeof(hal::TaskContext::fpu) <= 4096);
     uint64_t fpu = 0;
     hal::Vcpu* created = nullptr;
@@ -1992,6 +2762,7 @@ hal::Vcpu* vcpu_create_op(hal::Vm& vm) {
 }
 
 bool vcpu_get_regs_op(hal::Vcpu& v, abi::VmRegs* out) {
+    if (!has_hw_vm()) return user32_get_regs_op(user32_vcpu(v), out);
     if (g_amd_svm.available) return g_amd_svm.get_regs(svm_vcpu(v), out);
     Cpu& me = this_cpu();
     if (!me.vmx_active) return false;
@@ -1999,6 +2770,7 @@ bool vcpu_get_regs_op(hal::Vcpu& v, abi::VmRegs* out) {
 }
 
 bool vcpu_set_regs_op(hal::Vcpu& v, const abi::VmRegs& in) {
+    if (!has_hw_vm()) return user32_set_regs_op(user32_vcpu(v), in);
     if (g_amd_svm.available) return g_amd_svm.set_regs(svm_vcpu(v), in);
     Cpu& me = this_cpu();
     if (!me.vmx_active) return false;
@@ -2006,6 +2778,7 @@ bool vcpu_set_regs_op(hal::Vcpu& v, const abi::VmRegs& in) {
 }
 
 bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
+    if (!has_hw_vm()) return user32_run_op(user32_vcpu(v), run);
     Cpu& me = this_cpu();
     if (!g_amd_svm.available && !me.vmx_active) return false;
     if (g_vm_ibpb && __atomic_load_n(&me.last_vcpu, __ATOMIC_ACQUIRE) != &v) {
@@ -2034,7 +2807,8 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
         __atomic_store_n(&vcpu_fpu_cpu(v), static_cast<int32_t>(me.id), __ATOMIC_RELEASE);
         cr0_set_ts(me);
     }
-    if (g_xsave_mask) ensure_hw_xcr0(me, vcpu_guest_xcr0(v));
+    // AmdSvm::run / IntelVmx::run lazily switch XCR0 only when guest CR4.OSXSAVE == 1
+    // (guests with CR4.OSXSAVE == 0 trap #UD on XGETBV/XSETBV/AVX regardless of host XCR0).
     bool ok = false;
     const uint64_t fs_base = g_has_fsgsbase ? read_fs_base() : (me.ctx ? me.ctx->tls : read_fs_base());
     if (g_amd_svm.available) {
@@ -2749,6 +3523,8 @@ void boot_report(void (*put)(const char* s, size_t len)) {
          .s(" ple=").u(g_intel_vmx.ple_available ? 1u : 0u)
          .s(" ept_ad=").u(g_intel_vmx.ept_ad ? 1u : 0u)
          .s(" apicv=").u(g_intel_vmx.apicv_available ? 1u : 0u).s("\n");
+    } else {
+        r.s("[vm] user32 compat ring-3 backend\n");
     }
     if (g_fb_source) {
         r.s("[hal] ").s(g_fb_source).s(" framebuffer at ").x(g_gop_fb_phys).s(" ").u(g_gop_fb_w).s("x").u(g_gop_fb_h);
@@ -2788,6 +3564,7 @@ void boot_report(void (*put)(const char* s, size_t len)) {
 }
 
 void wait_for_interrupt() {
+    if (drain_user32_pending(this_cpu())) return;
     asm volatile("sti; hlt; cli" ::: "memory");
 }
 
@@ -2797,6 +3574,7 @@ hal::x86::IdleStates::Use idle_use() {
 }
 bool idle_state(uint32_t idx, hal::IdleState* out) { return g_idle.get(idx, out); }
 void idle_enter(uint32_t idx, const volatile uint32_t* wake) {
+    if (drain_user32_pending(this_cpu())) return;
     if (idx != 1 || !__atomic_load_n(&g_atom_verified, __ATOMIC_ACQUIRE)) return g_idle.enter(idx, wake);
     Cpu& me = this_cpu();
     bool expired;
@@ -4169,7 +4947,8 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         }
         // A reused slot may now contain an initial or interrupt frame.
         // Only syscall frames may discard RCX and R11 on SYSRET.
-        const bool same_task = (from_user && caller != nullptr && me.task == caller &&
+        const bool drained = drain_user32_pending(me);
+        const bool same_task = (!drained && from_user && caller != nullptr && me.task == caller &&
                                 caller->vector == 0x80);
         if (from_user && me.task) *frame = *me.task;
         return same_task ? 1ULL : 0ULL;
@@ -4409,6 +5188,7 @@ void hold_low_ram() {
         .vm_create = vm_create_op,
         .vm_destroy = vm_destroy_op,
         .vm_map = vm_map_op,
+        .vm_set_descriptor = vm_set_descriptor_op,
         .vm_attach_pci = vm_attach_pci_op,
         .vcpu_create = vcpu_create_op,
         .vcpu_get_regs = vcpu_get_regs_op,

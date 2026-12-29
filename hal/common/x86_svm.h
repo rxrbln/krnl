@@ -809,6 +809,10 @@ struct AmdSvm {
                 load_dr(v.dr);
                 dr_loaded = true;
             }
+            if (host_xsave_mask != 0ULL && (vmcb->cr4 & hw::kCr4Osxsave) != 0ULL && hw_xcr0 && *hw_xcr0 != v.guest_xcr0) {
+                write_xcr0(v.guest_xcr0);
+                *hw_xcr0 = v.guest_xcr0;
+            }
             hal_svm_vmenter(v.vmcb_pa, &v.regs);
             if (irqchip) {
                 const uint32_t hw_tpr_nib = static_cast<uint32_t>(vmcb->v_tpr_irq & 0xFu);

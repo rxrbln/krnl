@@ -29,6 +29,8 @@
 .global hal_svm_vmenter
 .global hal_vmx_vmenter
 .global hal_vmx_vmexit_entry
+.global hal_user32_enter
+.global hal_user32_stubs
 
 /*
  * MS x64 ABI (used by UEFI): args in rcx, rdx, r8, r9.
@@ -939,3 +941,184 @@ hal_s4_restore_trampoline_start:
     mov 0x20(%rbx), %rax       /* resume_entry (hal_s4_resume_entry) */
     jmp *%rax
 hal_s4_restore_trampoline_end:
+
+/*
+ * x86_64 32-bit compatibility-mode Ring-3 VM backend (kVmCapUser32) entry & trap trampoline.
+ * Runs in the higher-half direct-map alias (kDirectBase = 0xFFFF800000000000) while vm_cr3 is active
+ * because vm_cr3 replaces PML4[0] (0..4 GiB) with the 32-bit guest's isolated page tables.
+ *
+ * User32TrapFrame* hal_user32_enter(const User32EntryRegs* regs_hi, uint64_t vm_cr3, uint64_t host_cr3)
+ * MS x64 ABI: rcx = regs_hi (kDirectBase-aliased), rdx = vm_cr3, r8 = host_cr3.
+ * Caller has set IA32_GS_BASE = kDirectBase + &Cpu, IA32_KERNEL_GS_BASE = 0, high-half GDTR/IDTR/TR/LDTR.
+ *
+ * User32EntryRegs offsets:
+ *   0x00:rax, 0x08:rbx, 0x10:rcx, 0x18:rdx, 0x20:rsi, 0x28:rdi, 0x30:rbp,
+ *   0x38:rip, 0x40:cs,  0x48:rflags, 0x50:rsp, 0x58:ss,
+ *   0x60:es,  0x68:ds,  0x70:fs,  0x78:gs
+ */
+.code64
+.balign 16
+hal_user32_enter:
+    pushq %rbx
+    pushq %rbp
+    pushq %rdi
+    pushq %rsi
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    pushfq
+    cli
+
+    movq %rsp, %gs:32          /* Cpu::user32_host_rsp */
+    movq %r8,  %gs:40          /* Cpu::user32_host_cr3 */
+
+    /* Jump into higher-half direct-map alias before switching CR3 away from the low identity map. */
+    movabs $0xFFFF800000000000, %r10
+    lea .Luser32_enter_hi(%rip), %r11
+    addq %r10, %r11
+    addq %r10, %rsp
+    jmp *%r11
+
+.Luser32_enter_hi:
+    movq %rdx, %cr3            /* load isolated guest 4-level page table */
+
+    pushq 0x58(%rcx)           /* ss */
+    pushq 0x50(%rcx)           /* rsp (zero-extended 32-bit esp) */
+    pushq 0x48(%rcx)           /* rflags */
+    pushq 0x40(%rcx)           /* cs (32-bit compatibility Ring-3 code selector) */
+    pushq 0x38(%rcx)           /* rip (zero-extended 32-bit eip) */
+
+    /* Load guest es, fs, ds before swapgs (none of these touch IA32_GS_BASE). */
+    mov 0x60(%rcx), %ax
+    mov %ax, %es
+    mov 0x70(%rcx), %ax
+    mov %ax, %fs
+    mov 0x68(%rcx), %ax
+    mov %ax, %ds
+
+    mov 0x78(%rcx), %r11       /* guest gs selector */
+    mov 0x00(%rcx), %rax
+    mov 0x08(%rcx), %rbx
+    mov 0x18(%rcx), %rdx
+    mov 0x20(%rcx), %rsi
+    mov 0x28(%rcx), %rdi
+    mov 0x30(%rcx), %rbp
+    mov 0x10(%rcx), %rcx
+    xor %r8d, %r8d
+    xor %r9d, %r9d
+    xor %r10d, %r10d
+    xor %r12d, %r12d
+    xor %r13d, %r13d
+    xor %r14d, %r14d
+    xor %r15d, %r15d
+
+    swapgs                     /* park kDirectBase+&Cpu in IA32_KERNEL_GS_BASE */
+.Luser32_after_swapgs:
+    mov %r11w, %gs
+    xor %r11d, %r11d
+    iretq
+.Luser32_after_iret:
+
+/* 256 vector entry stubs for g_user32_idt (16 bytes each), entered via kDirectBase alias. */
+.balign 16
+hal_user32_stubs:
+.set u32_vec, 0
+.rept 256
+    .balign 16
+    .if !(u32_vec == 8 || (u32_vec >= 10 && u32_vec <= 14) || u32_vec == 17 || u32_vec == 21 || u32_vec == 29 || u32_vec == 30)
+    pushq $0
+    .endif
+    pushq $u32_vec
+    jmp hal_user32_trap_common
+    .set u32_vec, u32_vec + 1
+.endr
+
+.balign 16
+hal_user32_trap_common:
+    testb $3, 24(%rsp)         /* came from Ring 3? */
+    jnz .Luser32_from_r3
+    /* Ring-0 fault during segment load/iretq or NMI/#MC: ensure kernel GS base before restoring host CR3. */
+    pushq %rax
+    lea .Luser32_after_swapgs(%rip), %rax
+    cmpq %rax, 24(%rsp)        /* 16 + 8 = rip */
+    jb .Luser32_r0_noswap
+    lea .Luser32_after_iret(%rip), %rax
+    cmpq %rax, 24(%rsp)
+    jae .Luser32_r0_noswap
+    swapgs
+.Luser32_r0_noswap:
+    popq %rax
+    mov $0x10, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    xor %eax, %eax
+    mov %ax, %fs
+    movq %gs:40, %rcx          /* host_cr3 */
+    movq %gs:32, %rdx          /* host_rsp */
+    movq $0, %gs:32
+    movq %rcx, %cr3
+    movq %rdx, %rsp
+    xor %eax, %eax             /* return nullptr -> #GP exit */
+    popfq
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rsi
+    popq %rdi
+    popq %rbp
+    popq %rbx
+    ret
+
+.Luser32_from_r3:
+    swapgs                     /* restore IA32_GS_BASE = kDirectBase + &Cpu */
+    cld
+    pushq %r15
+    pushq %r14
+    pushq %r13
+    pushq %r12
+    pushq %r11
+    pushq %r10
+    pushq %r9
+    pushq %r8
+    pushq %rbp
+    pushq %rdi
+    pushq %rsi
+    pushq %rdx
+    pushq %rcx
+    pushq %rbx
+    pushq %rax
+
+    xor %eax, %eax
+    mov %ds, %ax
+    pushq %rax
+    mov %es, %ax
+    pushq %rax
+    mov %fs, %ax
+    pushq %rax
+    mov %gs, %ax               /* reading %gs selector preserves IA32_GS_BASE */
+    pushq %rax
+
+    mov $0x10, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    xor %eax, %eax
+    mov %ax, %fs
+
+    movq %rsp, %rax            /* return User32TrapFrame* (kDirectBase-aliased) */
+    movq %gs:40, %rcx          /* host_cr3 */
+    movq %gs:32, %rdx          /* host_rsp */
+    movq $0, %gs:32
+    movq %rcx, %cr3            /* restore host page tables */
+    movq %rdx, %rsp            /* restore original host stack */
+    popfq
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rsi
+    popq %rdi
+    popq %rbp
+    popq %rbx
+    ret

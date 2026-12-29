@@ -6,6 +6,61 @@
 
 namespace vrtl {
 
+void Lowering::materialize_reach_flags() {
+    if (_env.flags.op != FlagOp::kNone || _env.flags_settled || _env.reach_flags.kind != FlagSummary::kKnown) return;
+    const FlagSummary rf = _env.reach_flags;
+    _env.reach_flags = {};
+    const uint8_t sz = rf.size;
+    switch (rf.op) {
+    case FlagOp::kLogic: {
+        const Value a = load_flag_slot(1);
+        _env.flags = {FlagOp::kLogic, sz, a, nullptr, nullptr, a};
+        break;
+    }
+    case FlagOp::kSub:
+        if (rf.no_carry) {
+            const Value a = load_flag_slot(1), b = load_flag_slot(2);
+            _env.flags = {FlagOp::kSub, sz, a, b, nullptr, _b.zext(_b.op(::Op::Sub, a, b), sz)};
+        }
+        break;
+    case FlagOp::kAdd:
+        if (rf.no_carry) {
+            const Value a = load_flag_slot(1), b = load_flag_slot(2);
+            _env.flags = {FlagOp::kAdd, sz, a, b, nullptr, _b.sum(a, b, sz)};
+        }
+        break;
+    case FlagOp::kInc: {
+        const Value a = load_flag_slot(1), cf = load_flag_slot(2);
+        _env.flags = {FlagOp::kInc, sz, a, cf, nullptr, _b.zext(_b.op(::Op::Add, a, _b.c(1)), sz)};
+        break;
+    }
+    case FlagOp::kDec: {
+        const Value a = load_flag_slot(1), cf = load_flag_slot(2);
+        _env.flags = {FlagOp::kDec, sz, a, cf, nullptr, _b.zext(_b.op(::Op::Sub, a, _b.c(1)), sz)};
+        break;
+    }
+    case FlagOp::kProduct:
+        _env.flags = {FlagOp::kProduct, sz, load_flag_slot(1), nullptr, nullptr, nullptr};
+        break;
+    case FlagOp::kShl: {
+        const Value a = load_flag_slot(1), b = load_flag_slot(2);
+        _env.flags = {FlagOp::kShl, sz, a, b, nullptr, _b.zext(_b.op(::Op::Shl, a, b), sz)};
+        break;
+    }
+    case FlagOp::kShr: {
+        const Value a = load_flag_slot(1), b = load_flag_slot(2);
+        _env.flags = {FlagOp::kShr, sz, a, b, nullptr, _b.op(::Op::ShrL, a, b)};
+        break;
+    }
+    case FlagOp::kSar: {
+        const Value a = load_flag_slot(1), b = load_flag_slot(2);
+        _env.flags = {FlagOp::kSar, sz, a, b, nullptr, _b.zext(_b.op(::Op::ShrA, _b.sext(a, sz), b), sz)};
+        break;
+    }
+    default: break;
+    }
+}
+
 void Lowering::settle_rflags() {
     if (_env.flags_settled) {
         sync_flags();
@@ -22,6 +77,7 @@ void Lowering::settle_rflags() {
         _b.bb = go;
     }
     _env.flags = {};
+    _env.reach_flags = {};
     _env.flags_dirty = false;
     _env.flags_settled = true;
 }
@@ -29,6 +85,7 @@ void Lowering::settle_rflags() {
 // The carry as 0 or 1
 Value Lowering::carry() {
     if (_env.flags_settled) return _b.op(::Op::And, kept(4, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags)), _b.c(1));
+    materialize_reach_flags();
     const Flags& f = _env.flags;
     switch (f.op) {
     case FlagOp::kAdd: return f.c ? _b.op(::Op::Or, is(::Op::LtU, f.r, f.a), _b.op(::Op::And, f.c, is(::Op::Eq, f.r, f.a))) : is(::Op::LtU, f.r, f.a);
@@ -117,6 +174,7 @@ Value Lowering::carry() {
 
 // As 0 or 1, or nullptr if that takes a call
 Value Lowering::overflow() {
+    materialize_reach_flags();
     const Flags& f = _env.flags;
     const uint64_t sign = f.size ? uint64_t{1} << (f.size * 8u - 1u) : 0;
     auto sign_val = [&](uint64_t v) { return _mode64 ? _b.c64(v) : _b.c(static_cast<uint32_t>(v)); };
@@ -139,8 +197,9 @@ Value Lowering::overflow() {
 
 // The condition cc of Jcc, SETcc and CMOVcc as 0 or 1
 Value Lowering::condition(uint32_t cc) {
-    const Flags& f = _env.flags;
     if (cc & 1u) return _b.flip(condition(cc & 14u));
+    materialize_reach_flags();
+    const Flags& f = _env.flags;
     const bool compare = f.op == FlagOp::kSub && !f.c;
     auto zero = [&] { return f.op == FlagOp::kProduct ? _b.c(0) : compare ? is(::Op::Eq, f.a, f.b) : is(::Op::Eq, f.r, _b.c(0)); };
     auto sign = [&] { return f.op == FlagOp::kProduct ? _b.c(0) : top(f.r, f.size); };

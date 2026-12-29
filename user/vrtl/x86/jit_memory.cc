@@ -184,9 +184,15 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
 }
 
 Value Lowering::load(Seg seg, Value offset, uint32_t bytes) {
-    if (!(_shape.direct & 3u) || ((_shape.direct & 3u) == 3u && !_region.no_bail)) return _b.load(bytes, access(seg, offset, bytes, false, retry()));
+    auto emit_ld = [&](Value addr, Block* trap_bb) {
+        return _use_traps ? _b.load_trap(bytes, addr, trap_bb) : _b.load(bytes, addr);
+    };
+    if (!(_shape.direct & 3u) || ((_shape.direct & 3u) == 3u && !_region.no_bail)) {
+        Block* const rbb = retry();
+        return emit_ld(access(seg, offset, bytes, false, rbb), rbb);
+    }
     Block *const slow = _b.block(), *const join = _b.block();
-    const Value fast = _b.load(bytes, access(seg, offset, bytes, false, slow));
+    const Value fast = emit_ld(access(seg, offset, bytes, false, slow), slow);
     _b.br(join);
     _b.bb = slow;
     const Value called = _b.call(helper(Helper::kLoad), {_state, _b.c(seg), offset, _b.c(bytes)}, true);
@@ -198,13 +204,20 @@ Value Lowering::load(Seg seg, Value offset, uint32_t bytes) {
 }
 
 void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
+    auto emit_st = [&](Value addr, Block* trap_bb) {
+        _use_traps ? _b.store_trap(bytes, addr, v, trap_bb) : _b.store(bytes, addr, v);
+    };
     const bool bail = !(_shape.direct & 3u) || ((_shape.direct & 3u) == 3u && !_region.no_bail);
     const bool flat = (_shape.flat >> seg & 1u) != 0;
     const bool const_ram = flat && offset->op == ::Op::Const && is_const_direct32_ram(static_cast<uint32_t>(offset->imm), bytes);
     const bool vga = !const_ram && (_shape.direct & 4u) && seg != kSs && (bytes == 1 || bytes == 2 || bytes == 4);
-    if (bail && !vga) return _b.store(bytes, access(seg, offset, bytes, true, retry()), v);
+    if (bail && !vga) {
+        Block* const rbb = retry();
+        emit_st(access(seg, offset, bytes, true, rbb), rbb);
+        return;
+    }
     Block *const slow = _b.block(), *const join = _b.block();
-    _b.store(bytes, access(seg, offset, bytes, true, slow), v);
+    emit_st(access(seg, offset, bytes, true, slow), slow);
     _b.br(join);
     _b.bb = slow;
     if (vga) {

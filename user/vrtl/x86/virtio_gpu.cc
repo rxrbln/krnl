@@ -1,9 +1,12 @@
-// vrtl: the VirtIO GPU without 3D: the guest's pictures in a window, with its keyboard and mouse
+// vrtl: VirtIO GPU (2D, RESOURCE_BLOB, and opt-in 3D context / SUBMIT_3D plumbing)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "virtio_gpu.h"
 
+#include "libc/stdio.h"
+#include "libc/stdlib.h"
+#include "libc/string.h"
 #include "machine.h"
 
 namespace vrtl {
@@ -12,12 +15,81 @@ using namespace hw;
 
 namespace {
 
-// VirtIO-GPU 1.2 blob scanout & map commands (supplementing include/hw/virtio_gpu.h)
-constexpr uint32_t kVgpuCmdSetScanoutBlob   = 0x010Du;
-constexpr uint32_t kVgpuCmdResourceMapBlob  = 0x010Eu;
+// VirtIO-GPU 1.2 blob & 3D commands (supplementing include/hw/virtio_gpu.h)
+constexpr uint32_t kVgpuCmdSetScanoutBlob    = 0x010Du;
+constexpr uint32_t kVgpuCmdResourceMapBlob   = 0x010Eu;
 constexpr uint32_t kVgpuCmdResourceUnmapBlob = 0x010Fu;
-constexpr uint32_t kVgpuRespOkMapInfo       = 0x1106u;
-constexpr uint32_t kVgpuMapCacheCached      = 0x01u;
+constexpr uint32_t kVgpuCmdCtxDestroy        = 0x0201u;
+constexpr uint32_t kVgpuCmdTransferToHost3d  = 0x0205u;
+constexpr uint32_t kVgpuRespOkMapInfo        = 0x1106u;
+constexpr uint32_t kVgpuMapCacheCached       = 0x01u;
+constexpr uint32_t kVgpuCtxInitCapsetMask    = 0x000000FFu;
+constexpr uint32_t kPipeTargetBuffer         = 0u;
+
+// Bytes per element for VirGL/Gallium 3D formats (subset of pipe_format; default 4 for RGBA8/Z24S8).
+uint32_t format_bpp_3d(uint32_t format) {
+    switch (format) {
+    case 64u:  // PIPE_FORMAT_R8_UNORM
+    case 65u:  // PIPE_FORMAT_R8_SNORM
+    case 66u:  // PIPE_FORMAT_R8_UINT
+    case 87u:  // PIPE_FORMAT_A8_UNORM
+    case 88u:  // PIPE_FORMAT_L8_UNORM
+    case 90u:  // PIPE_FORMAT_I8_UNORM
+        return 1u;
+    case 16u:  // PIPE_FORMAT_Z16_UNORM
+    case 76u:  // PIPE_FORMAT_R16_UNORM
+    case 89u:  // PIPE_FORMAT_L8A8_UNORM
+    case 115u: // PIPE_FORMAT_B5G6R5_UNORM
+    case 116u: // PIPE_FORMAT_B5G5R5A1_UNORM
+    case 117u: // PIPE_FORMAT_B4G4R4A4_UNORM
+        return 2u;
+    case 31u:  // PIPE_FORMAT_R16G16B16A16_FLOAT
+    case 79u:  // PIPE_FORMAT_R16G16B16A16_UNORM
+    case 92u:  // PIPE_FORMAT_R32G32_FLOAT
+        return 8u;
+    case 32u:  // PIPE_FORMAT_R32G32B32A32_FLOAT
+    case 97u:  // PIPE_FORMAT_R32G32B32A32_UINT
+        return 16u;
+    default:
+        return 4u;
+    }
+}
+
+bool validate_virgl_stream(const uint8_t* data, uint32_t bytes, uint32_t& out_packets) {
+    out_packets = 0u;
+    if ((bytes & 3u) != 0u) return false;
+    const uint32_t nwords = bytes / 4u;
+    uint32_t pos = 0u;
+    while (pos < nwords) {
+        uint32_t hdr = 0u;
+        memcpy(&hdr, data + pos * 4u, 4u);
+        const uint32_t len = hdr >> 16;
+        if (len > nwords - pos - 1u) return false;
+        pos += 1u + len;
+        ++out_packets;
+    }
+    return true;
+}
+
+std::vector<uint8_t> build_virgl_capset(uint32_t version, uint32_t gpu_caps) {
+    // Compact VirGL capset blob (first dword = max_version, followed by baseline GL/pipe capability words).
+    std::vector<uint8_t> blob(256u, 0u);
+    auto put32 = [&](size_t off, uint32_t v) {
+        if (off + 4u <= blob.size()) memcpy(blob.data() + off, &v, 4u);
+    };
+    const bool hw_pipe = (gpu_caps & (abi::kDrmCap3dAccel | abi::kDrmCapPipe)) != 0u;
+    put32(0u, version);                       // max_version
+    put32(4u, 0x000003FFu);                   // prim_mask (points..polygon)
+    put32(8u, hw_pipe ? 300u : 210u);         // glsl_level
+    put32(12u, 4096u);                        // max_texture_2d_size
+    put32(16u, 256u);                         // max_texture_3d_size
+    put32(20u, 2048u);                        // max_texture_cube_size
+    put32(24u, 16u);                          // max_vertex_attribs
+    put32(28u, 8u);                           // max_render_targets
+    put32(32u, 16u);                          // max_samplers
+    put32(36u, gpu_caps);                     // host gpu-srv capability mask
+    return blob;
+}
 
 struct VgpuSetScanoutBlob {
     hw::VgpuCtrlHdr hdr;
@@ -62,14 +134,137 @@ bool valid_format(uint32_t format) {
 
 } // namespace
 
-VirtioGpu::VirtioGpu(Vm& vm, const char* title) : VirtioDevice(vm, {kVirtioPciVendor, kVirtioPciModern + kVirtioIdGpu, kVirtioIdGpu, 0x03, 0x80, 1}, kVgpuFeatEdid | kVgpuFeatResourceBlob, kVgpuQueues), _window(_ring, title) {
+static void convert_row(uint32_t* row, size_t count, uint32_t format);
+
+VirtioGpu::VirtioGpu(Vm& vm, const char* title)
+    : VirtioDevice(vm, {kVirtioPciVendor, kVirtioPciModern + kVirtioIdGpu, kVirtioIdGpu, 0x03, 0x80, 1},
+                   kVgpuFeatEdid | kVgpuFeatResourceBlob, kVgpuQueues),
+      _window(_ring, title), _gpu3d_drm(_ring) {
     usr::ring_init(_ring);
+    init_3d_caps();
 }
 
 VirtioGpu::~VirtioGpu() {
     __atomic_store_n(&_stopping, true, __ATOMIC_SEQ_CST);
     _work.signal();
     _thread.join();
+    release_gpu3d_shm();
+    _gpu3d_drm.close();
+}
+
+bool VirtioGpu::ensure_gpu3d_shm(uint32_t min_bytes) {
+    if (min_bytes > abi::kDrmShmBulkBytes) return false;
+    if (_gpu3d_shm && _gpu3d_shm_ptr && _gpu3d_shm_bytes >= min_bytes) return true;
+    release_gpu3d_shm();
+    uint32_t alloc_bytes = (min_bytes + 4095u) & ~4095u;
+    if (alloc_bytes < abi::kDrmShmMaxBytes) alloc_bytes = abi::kDrmShmMaxBytes;
+    if (alloc_bytes > abi::kDrmShmBulkBytes) alloc_bytes = abi::kDrmShmBulkBytes;
+    const int32_t sid = usr::shm_create(_ring, alloc_bytes, 0u);
+    if (sid <= 0) return false;
+    auto* const ptr = reinterpret_cast<uint8_t*>(usr::shm_map(_ring, static_cast<uint32_t>(sid), alloc_bytes));
+    if (!ptr) {
+        (void)usr::shm_unmap(_ring, static_cast<uint32_t>(sid));
+        return false;
+    }
+    _gpu3d_shm = static_cast<uint32_t>(sid);
+    _gpu3d_shm_ptr = ptr;
+    _gpu3d_shm_bytes = alloc_bytes;
+    return true;
+}
+
+void VirtioGpu::release_gpu3d_shm() {
+    if (_gpu3d_shm) {
+        (void)usr::shm_unmap(_ring, _gpu3d_shm);
+        _gpu3d_shm = 0u;
+    }
+    _gpu3d_shm_ptr = nullptr;
+    _gpu3d_shm_bytes = 0u;
+}
+
+void VirtioGpu::init_3d_caps() {
+    if (const char* t = getenv("VRTL_GPU_3D_TRACE"); t && t[0] && t[0] != '0') _gpu3d_trace = true;
+    const char* const opt = getenv("VRTL_GPU_3D");
+    if (!opt || !opt[0] || !strcmp(opt, "0") || !strcmp(opt, "off") || !strcmp(opt, "none")) return;
+    const bool mode_auto = !strcmp(opt, "auto");
+    const bool mode_venus_only = !strcmp(opt, "venus");
+    const bool mode_virgl = !strcmp(opt, "1") || !strcmp(opt, "virgl") || !strcmp(opt, "on");
+
+    if (_gpu3d_drm.open()) _gpu3d_caps = _gpu3d_drm.caps;
+
+    // Probe host gpu-srv Venus capability if available.
+    if ((_gpu3d_caps & abi::kDrmCapVenus) != 0u && ensure_gpu3d_shm(static_cast<uint32_t>(sizeof(abi::DrmReq) + sizeof(abi::VenusInfo)))) {
+        abi::DrmReq q{};
+        q.op = static_cast<uint32_t>(abi::DrmOp::kVenusInfo);
+        q.cs_shm_id = _gpu3d_shm;
+        q.cs_shm_off = static_cast<uint32_t>(sizeof(abi::DrmReq));
+        q.cs_bytes = static_cast<uint32_t>(sizeof(abi::VenusInfo));
+        abi::DrmResp r{};
+        if (_gpu3d_drm.call_shm(q, r, _gpu3d_shm_ptr, _gpu3d_shm) == 0 && r.size >= sizeof(abi::VenusInfo)) {
+            abi::VenusInfo vi{};
+            memcpy(&vi, _gpu3d_shm_ptr + sizeof(abi::DrmReq), sizeof(vi));
+            if (vi.wire_format_version != 0u) {
+                VgpuVenusCaps vc{};
+                vc.wire_format_version = vi.wire_format_version;
+                vc.vk_xml_version = vi.vk_xml_version;
+                vc.vk_ext_command_serialization_spec_version = vi.cmd_ser_version;
+                vc.vk_mesa_venus_protocol_spec_version = vi.venus_proto_version;
+                vc.supports_blob_id_0 = vi.supports_blob_id_0;
+                CapsetDesc cs{};
+                cs.id = kVgpuCapsetVenus;
+                cs.max_version = 0u;
+                cs.max_size = static_cast<uint32_t>(sizeof(vc));
+                cs.data.resize(sizeof(vc));
+                memcpy(cs.data.data(), &vc, sizeof(vc));
+                _capsets.push_back(std::move(cs));
+                _gpu3d_venus = true;
+            }
+        }
+    }
+
+    const bool has_gpu_3d = (_gpu3d_caps & (abi::kDrmCap3dAccel | abi::kDrmCapPipe)) != 0u;
+    if (!mode_venus_only && (mode_virgl || (mode_auto && has_gpu_3d))) {
+        CapsetDesc v1{};
+        v1.id = kVgpuCapsetVirgl;
+        v1.max_version = 1u;
+        v1.data = build_virgl_capset(1u, _gpu3d_caps);
+        v1.max_size = static_cast<uint32_t>(v1.data.size());
+        _capsets.push_back(std::move(v1));
+
+        CapsetDesc v2{};
+        v2.id = kVgpuCapsetVirgl2;
+        v2.max_version = 2u;
+        v2.data = build_virgl_capset(2u, _gpu3d_caps);
+        v2.max_size = static_cast<uint32_t>(v2.data.size());
+        _capsets.push_back(std::move(v2));
+    }
+
+    if (_capsets.empty()) {
+        release_gpu3d_shm();
+        _gpu3d_drm.close();
+        return;
+    }
+
+    _gpu3d_enabled = true;
+    _config.capsets = static_cast<uint32_t>(_capsets.size());
+    offer(kVgpuFeatVirgl);
+    if (_gpu3d_venus || _capsets.size() > 1u) offer(kVgpuFeatContextInit);
+    fprintf(stderr, "vrtl[vgpu:3d]: enabled %u capset(s) (host_caps=0x%x venus=%u)\n",
+            _config.capsets, _gpu3d_caps, static_cast<unsigned>(_gpu3d_venus));
+}
+
+bool VirtioGpu::forward_venus_3d(const uint8_t* payload, uint32_t size) {
+    if (!_gpu3d_venus || !payload || !size) return false;
+    if (size > abi::kDrmShmBulkBytes - sizeof(abi::DrmReq)) return false;
+    if (!ensure_gpu3d_shm(static_cast<uint32_t>(sizeof(abi::DrmReq)) + size)) return false;
+    memcpy(_gpu3d_shm_ptr + sizeof(abi::DrmReq), payload, size);
+    abi::DrmReq q{};
+    q.op = static_cast<uint32_t>(abi::DrmOp::kVenusExec);
+    q.flags = 0u;
+    q.cs_shm_id = _gpu3d_shm;
+    q.cs_shm_off = static_cast<uint32_t>(sizeof(abi::DrmReq));
+    q.cs_bytes = size;
+    abi::DrmResp r{};
+    return _gpu3d_drm.call_shm(q, r, _gpu3d_shm_ptr, _gpu3d_shm) == 0;
 }
 
 void VirtioGpu::config_write(uint32_t at, uint32_t size, uint32_t v) {
@@ -82,6 +277,7 @@ void VirtioGpu::config_write(uint32_t at, uint32_t size, uint32_t v) {
 void VirtioGpu::reset() {
     Guard guard(_mutex);
     _resources.clear();
+    _contexts.clear();
     _pixel_bytes = 0;
     _backing_entries = 0;
     _scanout = 0, _view = {}, _cursor = {};
@@ -214,6 +410,11 @@ VirtioGpu::Resource* VirtioGpu::resource(uint32_t id) {
     return found == _resources.end() ? nullptr : &found->second;
 }
 
+VirtioGpu::Ctx3d* VirtioGpu::context(uint32_t id) {
+    const auto found = _contexts.find(id);
+    return found == _contexts.end() ? nullptr : &found->second;
+}
+
 uint32_t VirtioGpu::control(const Chain& chain, Chain& answer, size_t& written) {
     VgpuCtrlHdr h{};
     (void)chain.get(0, h);
@@ -251,9 +452,19 @@ uint32_t VirtioGpu::control(const Chain& chain, Chain& answer, size_t& written) 
         written = sizeof(resp);
         return answer.put(0, resp) ? uint32_t{kVgpuRespOkEdid} : uint32_t{kVgpuRespErrUnspec};
     }
+    case kVgpuCmdGetCapsetInfo: return get_capset_info(chain, answer, written);
+    case kVgpuCmdGetCapset: return get_capset(chain, answer, written);
+    case kVgpuCmdCtxCreate: return ctx_create(chain);
+    case kVgpuCmdCtxDestroy: return ctx_destroy(chain);
+    case kVgpuCmdCtxAttachResource: return ctx_attach_resource(chain);
+    case kVgpuCmdCtxDetachResource: return ctx_detach_resource(chain);
     case kVgpuCmdResourceCreate2d: {
         VgpuResourceCreate2d c{};
         return chain.get(0, c) ? create(c) : uint32_t{kVgpuRespErrUnspec};
+    }
+    case kVgpuCmdResourceCreate3d: {
+        VgpuResourceCreate3d c{};
+        return chain.get(0, c) ? create_3d(c) : uint32_t{kVgpuRespErrUnspec};
     }
     case kVgpuCmdResourceCreateBlob: return create_blob(chain);
     case kVgpuCmdResourceUnref: {
@@ -261,10 +472,11 @@ uint32_t VirtioGpu::control(const Chain& chain, Chain& answer, size_t& written) 
         if (!chain.get(0, u)) return kVgpuRespErrResource;
         const auto it = _resources.find(u.resource_id);
         if (it == _resources.end()) return kVgpuRespErrResource;
-        const size_t bytes = it->second.pixels.size() * sizeof(uint32_t);
+        const size_t bytes = it->second.pixels.size() * sizeof(uint32_t) + it->second.data3d.size();
         const size_t backing_n = it->second.backing.size();
         _pixel_bytes = _pixel_bytes >= bytes ? _pixel_bytes - bytes : 0;
         _backing_entries = _backing_entries >= backing_n ? _backing_entries - backing_n : 0;
+        for (auto& kv : _contexts) kv.second.resources.erase(u.resource_id);
         _resources.erase(it);
         if (_scanout == u.resource_id) _scanout = 0, mark_dirty_all();
         return kVgpuRespOkNoData;
@@ -311,6 +523,15 @@ uint32_t VirtioGpu::control(const Chain& chain, Chain& answer, size_t& written) 
         VgpuTransferToHost2d t{};
         return chain.get(0, t) ? transfer(t) : uint32_t{kVgpuRespErrUnspec};
     }
+    case kVgpuCmdTransferToHost3d: {
+        VgpuTransferHost3d t{};
+        return chain.get(0, t) ? transfer_3d(t, true) : uint32_t{kVgpuRespErrUnspec};
+    }
+    case kVgpuCmdTransferFromHost3d: {
+        VgpuTransferHost3d t{};
+        return chain.get(0, t) ? transfer_3d(t, false) : uint32_t{kVgpuRespErrUnspec};
+    }
+    case kVgpuCmdSubmit3d: return submit_3d(chain);
     case kVgpuCmdResourceAttachBack: return attach(chain);
     case kVgpuCmdResourceDetachBack: {
         VgpuResourceUnref d{};
@@ -335,6 +556,263 @@ uint32_t VirtioGpu::create(const VgpuResourceCreate2d& c) {
     r.format = c.format, r.width = c.width, r.height = c.height;
     r.pixels.assign(pixels, 0);
     _pixel_bytes += bytes;
+    return kVgpuRespOkNoData;
+}
+
+uint32_t VirtioGpu::get_capset_info(const Chain& chain, Chain& answer, size_t& written) {
+    VgpuGetCapsetInfo req{};
+    if (!chain.get(0, req)) return kVgpuRespErrUnspec;
+    if (req.capset_index >= _capsets.size()) return kVgpuRespErrParameter;
+    const CapsetDesc& cs = _capsets[req.capset_index];
+    VgpuRespCapsetInfo resp{};
+    resp.capset_id = cs.id;
+    resp.capset_max_version = cs.max_version;
+    resp.capset_max_size = cs.max_size;
+    written = sizeof(resp);
+    return answer.put(0, resp) ? uint32_t{kVgpuRespOkCapsetInfo} : uint32_t{kVgpuRespErrUnspec};
+}
+
+uint32_t VirtioGpu::get_capset(const Chain& chain, Chain& answer, size_t& written) {
+    VgpuGetCapset req{};
+    if (!chain.get(0, req)) return kVgpuRespErrUnspec;
+    const CapsetDesc* found = nullptr;
+    for (const CapsetDesc& cs : _capsets) {
+        if (cs.id == req.capset_id && req.capset_version <= cs.max_version) {
+            found = &cs;
+            break;
+        }
+    }
+    if (!found) return kVgpuRespErrParameter;
+    if (answer.writable() < sizeof(VgpuCtrlHdr)) return kVgpuRespErrUnspec;
+    const size_t avail = answer.writable() - sizeof(VgpuCtrlHdr);
+    const size_t copy_n = found->data.size() < avail ? found->data.size() : avail;
+    if (copy_n && answer.write(sizeof(VgpuCtrlHdr), found->data.data(), copy_n) != copy_n) return kVgpuRespErrUnspec;
+    written = sizeof(VgpuCtrlHdr) + copy_n;
+    return kVgpuRespOkCapset;
+}
+
+uint32_t VirtioGpu::ctx_create(const Chain& chain) {
+    VgpuCtxCreate req{};
+    if (!chain.get(0, req)) return kVgpuRespErrUnspec;
+    const uint32_t id = req.hdr.ctx_id;
+    if (!id || context(id)) return kVgpuRespErrContext;
+    if (_contexts.size() >= kMaxContexts) return kVgpuRespErrOutOfMemory;
+    const uint32_t capset_id = req.context_init & kVgpuCtxInitCapsetMask;
+    if (capset_id && !_capsets.empty()) {
+        bool ok = false;
+        for (const CapsetDesc& cs : _capsets)
+            if (cs.id == capset_id) ok = true;
+        if (!ok) return kVgpuRespErrParameter;
+    }
+    size_t nlen = req.nlen < sizeof(req.debug_name) ? req.nlen : sizeof(req.debug_name);
+    for (size_t i = 0; i < nlen; ++i)
+        if (req.debug_name[i] == '\0') { nlen = i; break; }
+    Ctx3d& ctx = _contexts[id];
+    ctx.id = id;
+    ctx.context_init = req.context_init;
+    ctx.name.assign(req.debug_name, nlen);
+    if (_gpu3d_trace) {
+        fprintf(stderr, "vrtl[vgpu:3d]: ctx_create id=%u init=0x%x name=\"%s\"\n", id, req.context_init, ctx.name.c_str());
+    }
+    return kVgpuRespOkNoData;
+}
+
+uint32_t VirtioGpu::ctx_destroy(const Chain& chain) {
+    VgpuCtrlHdr req{};
+    if (!chain.get(0, req)) return kVgpuRespErrUnspec;
+    const auto it = _contexts.find(req.ctx_id);
+    if (it == _contexts.end()) return kVgpuRespErrContext;
+    if (_gpu3d_trace) {
+        fprintf(stderr, "vrtl[vgpu:3d]: ctx_destroy id=%u cmds=%llu bytes=%llu\n",
+                req.ctx_id, static_cast<unsigned long long>(it->second.submitted_cmds),
+                static_cast<unsigned long long>(it->second.submitted_bytes));
+    }
+    _contexts.erase(it);
+    return kVgpuRespOkNoData;
+}
+
+uint32_t VirtioGpu::ctx_attach_resource(const Chain& chain) {
+    VgpuCtxResource req{};
+    if (!chain.get(0, req)) return kVgpuRespErrUnspec;
+    Ctx3d* const ctx = context(req.hdr.ctx_id);
+    if (!ctx) return kVgpuRespErrContext;
+    if (!resource(req.resource_id)) return kVgpuRespErrResource;
+    ctx->resources.insert(req.resource_id);
+    return kVgpuRespOkNoData;
+}
+
+uint32_t VirtioGpu::ctx_detach_resource(const Chain& chain) {
+    VgpuCtxResource req{};
+    if (!chain.get(0, req)) return kVgpuRespErrUnspec;
+    Ctx3d* const ctx = context(req.hdr.ctx_id);
+    if (!ctx) return kVgpuRespErrContext;
+    if (!resource(req.resource_id)) return kVgpuRespErrResource;
+    ctx->resources.erase(req.resource_id);
+    return kVgpuRespOkNoData;
+}
+
+uint32_t VirtioGpu::create_3d(const VgpuResourceCreate3d& c) {
+    if (!c.resource_id || resource(c.resource_id)) return kVgpuRespErrResource;
+    if (!c.width || !c.height || !c.depth || !c.array_size) return kVgpuRespErrParameter;
+    if (c.last_level > 15u || c.nr_samples > 16u) return kVgpuRespErrParameter;
+    const bool is_buf = (c.target == kPipeTargetBuffer);
+    uint32_t bpp = is_buf ? 1u : format_bpp_3d(c.format);
+    uint64_t total_bytes = 0u;
+    if (is_buf) {
+        if (c.height != 1u || c.depth != 1u || c.array_size != 1u || c.width > kMaxPixelBytes) return kVgpuRespErrParameter;
+        total_bytes = c.width;
+    } else {
+        if (c.width > kMaxSide || c.height > kMaxSide || c.depth > 2048u || c.array_size > 2048u) return kVgpuRespErrParameter;
+        const uint64_t wh = uint64_t{c.width} * c.height;
+        const uint64_t layers = uint64_t{c.depth} * c.array_size;
+        if (layers > kMaxPixelBytes / bpp || wh > (kMaxPixelBytes / bpp) / layers) return kVgpuRespErrOutOfMemory;
+        total_bytes = wh * layers * bpp;
+    }
+    if (_resources.size() >= kMaxResources || total_bytes > kMaxPixelBytes - _pixel_bytes) return kVgpuRespErrOutOfMemory;
+
+    Resource& r = _resources[c.resource_id];
+    r.is_3d = true;
+    r.target = c.target;
+    r.format = c.format;
+    r.bind = c.bind;
+    r.width = c.width;
+    r.height = c.height;
+    r.depth = c.depth;
+    r.array_size = c.array_size;
+    r.last_level = c.last_level;
+    r.nr_samples = c.nr_samples;
+    r.flags3d = c.flags;
+    r.bpp = bpp;
+    if (!is_buf && c.depth == 1u && c.array_size == 1u && valid_format(c.format)) {
+        r.pixels.assign(size_t{c.width} * c.height, 0u);
+        _pixel_bytes += r.pixels.size() * sizeof(uint32_t);
+    } else {
+        r.data3d.assign(static_cast<size_t>(total_bytes), 0u);
+        _pixel_bytes += r.data3d.size();
+    }
+    return kVgpuRespOkNoData;
+}
+
+bool VirtioGpu::rw_backing_bytes(const Resource& r, uint64_t offset, uint8_t* buf, size_t bytes, bool from_guest) const {
+    if (!bytes) return true;
+    size_t bi = 0u;
+    uint64_t boff = offset;
+    while (bi < r.backing.size() && boff >= r.backing[bi].length) {
+        boff -= r.backing[bi].length;
+        ++bi;
+    }
+    size_t left = bytes;
+    while (left) {
+        if (bi >= r.backing.size()) return false;
+        const VgpuMemEntry& e = r.backing[bi];
+        if (e.length == 0u) {
+            ++bi;
+            continue;
+        }
+        const uint64_t avail = e.length - boff;
+        const size_t part = avail < left ? static_cast<size_t>(avail) : left;
+        if (boff > ~uint64_t{0} - e.addr) return false;
+        uint8_t* const guest = _vm.at(e.addr + boff, part);
+        if (!guest) return false;
+        if (from_guest) memcpy(buf, guest, part);
+        else memcpy(guest, buf, part);
+        buf += part;
+        left -= part;
+        boff += part;
+        if (boff == e.length) boff = 0u, ++bi;
+    }
+    return true;
+}
+
+uint32_t VirtioGpu::transfer_3d(const VgpuTransferHost3d& t, bool to_host) {
+    Resource* const r = resource(t.resource_id);
+    if (!r) return kVgpuRespErrResource;
+    if (r->blob) return kVgpuRespOkNoData;
+    if (t.level > r->last_level) return kVgpuRespErrParameter;
+    const uint32_t lw = (r->width >> t.level) ? (r->width >> t.level) : 1u;
+    const uint32_t lh = (r->height >> t.level) ? (r->height >> t.level) : 1u;
+    const uint32_t base_d = r->depth * r->array_size;
+    const uint32_t ld = (r->depth > 1u) ? ((r->depth >> t.level) ? (r->depth >> t.level) : 1u) : (base_d ? base_d : 1u);
+    if (t.x > lw || t.width > lw - t.x || t.y > lh || t.height > lh - t.y || t.z > ld || t.depth > ld - t.z) {
+        return kVgpuRespErrParameter;
+    }
+    if (!t.width || !t.height || !t.depth) return kVgpuRespOkNoData;
+    const uint32_t bpp = r->is_3d ? r->bpp : 4u;
+    const uint64_t host_row_stride = uint64_t{lw} * bpp;
+    const uint64_t host_layer_stride = host_row_stride * lh;
+    const uint64_t row_bytes = uint64_t{t.width} * bpp;
+    const uint64_t guest_stride = t.stride ? uint64_t{t.stride} : host_row_stride;
+    const uint64_t guest_layer_stride = t.layer_stride ? uint64_t{t.layer_stride} : (guest_stride * lh);
+    if (guest_stride < row_bytes || (t.depth > 1u && guest_layer_stride < guest_stride * t.height)) {
+        return kVgpuRespErrParameter;
+    }
+
+    if (!r->pixels.empty()) {
+        if (t.level != 0u || t.z != 0u || t.depth != 1u) return kVgpuRespOkNoData;
+        for (uint32_t y = 0u; y < t.height; ++y) {
+            uint32_t* const row = &r->pixels[size_t{t.y + y} * r->width + t.x];
+            const uint64_t goff = t.offset + uint64_t{y} * guest_stride;
+            if (!rw_backing_bytes(*r, goff, reinterpret_cast<uint8_t*>(row), static_cast<size_t>(row_bytes), to_host)) {
+                return kVgpuRespErrUnspec;
+            }
+            if (to_host && r->format != kVgpuFmtB8G8R8A8Unorm2d) convert_row(row, t.width, r->format);
+        }
+        if (to_host) {
+            r->xfer_has = true;
+            r->xfer_bands |= dirty_band_bits(t.y, t.y + t.height, r->height);
+        }
+        return kVgpuRespOkNoData;
+    }
+
+    if (r->data3d.empty()) return kVgpuRespOkNoData;
+    if (t.level != 0u) return kVgpuRespOkNoData; // mip levels > 0 accepted without overwriting level 0 backing
+    for (uint32_t z = 0u; z < t.depth; ++z) {
+        for (uint32_t y = 0u; y < t.height; ++y) {
+            const uint64_t hoff = uint64_t{t.z + z} * host_layer_stride + uint64_t{t.y + y} * host_row_stride + uint64_t{t.x} * bpp;
+            if (hoff > r->data3d.size() || row_bytes > r->data3d.size() - hoff) return kVgpuRespErrParameter;
+            const uint64_t goff = t.offset + uint64_t{z} * guest_layer_stride + uint64_t{y} * guest_stride;
+            if (!rw_backing_bytes(*r, goff, r->data3d.data() + static_cast<size_t>(hoff), static_cast<size_t>(row_bytes), to_host)) {
+                return kVgpuRespErrUnspec;
+            }
+        }
+    }
+    return kVgpuRespOkNoData;
+}
+
+uint32_t VirtioGpu::submit_3d(const Chain& chain) {
+    VgpuCmdSubmit3d req{};
+    if (!chain.get(0, req)) return kVgpuRespErrUnspec;
+    Ctx3d* const ctx = context(req.hdr.ctx_id);
+    if (!ctx) return kVgpuRespErrContext;
+    if ((req.size & 3u) != 0u || req.size > kMaxSubmit3dBytes) return kVgpuRespErrParameter;
+    if (chain.readable() < sizeof(VgpuCmdSubmit3d) || req.size > chain.readable() - sizeof(VgpuCmdSubmit3d)) {
+        return kVgpuRespErrUnspec;
+    }
+    if (!req.size) return kVgpuRespOkNoData;
+    if (_cmd3d_buf.size() < req.size) _cmd3d_buf.resize(req.size);
+    if (chain.read(sizeof(VgpuCmdSubmit3d), _cmd3d_buf.data(), req.size) != req.size) return kVgpuRespErrUnspec;
+
+    ++ctx->submitted_cmds;
+    ctx->submitted_bytes += req.size;
+
+    const uint32_t capset = ctx->context_init & kVgpuCtxInitCapsetMask;
+    if (capset == kVgpuCapsetVenus && _gpu3d_venus) {
+        const bool ok = forward_venus_3d(_cmd3d_buf.data(), req.size);
+        if (_gpu3d_trace || (!ok && _gpu3d_log_budget)) {
+            if (!ok && _gpu3d_log_budget) --_gpu3d_log_budget;
+            fprintf(stderr, "vrtl[vgpu:3d]: submit_3d venus ctx=%u bytes=%u ok=%u\n",
+                    ctx->id, req.size, static_cast<unsigned>(ok));
+        }
+        return ok ? uint32_t{kVgpuRespOkNoData} : uint32_t{kVgpuRespErrUnspec};
+    }
+
+    uint32_t packets = 0u;
+    if (!validate_virgl_stream(_cmd3d_buf.data(), req.size, packets)) return kVgpuRespErrParameter;
+    if (_gpu3d_trace || _gpu3d_log_budget) {
+        if (!_gpu3d_trace && _gpu3d_log_budget) --_gpu3d_log_budget;
+        fprintf(stderr, "vrtl[vgpu:3d]: submit_3d ctx=%u capset=%u bytes=%u packets=%u attached=%zu (gpu_caps=0x%x)\n",
+                ctx->id, capset, req.size, packets, ctx->resources.size(), _gpu3d_caps);
+    }
     return kVgpuRespOkNoData;
 }
 

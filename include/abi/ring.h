@@ -159,6 +159,7 @@ enum class OpCode : uint8_t {
     kRoot        = 77, // per-process root and cwd = directory at addr/len; optional aux[0]/aux[1] path for the old root
     kBindMount   = 78, // op_flags = BindMountOp. Shell namespace inherited across fork/spawn.
     kUname       = 79, // flags 0: read SystemName, 1: set the node name from addr/len (root)
+    kShmClone    = 80, // CoW-clones an existing SHM object (handle = src_shm_id) sharing present pages -> new shm_id
 };
 
 enum EventSetOp : uint32_t {

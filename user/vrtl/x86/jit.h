@@ -104,19 +104,41 @@ struct CodeArena {
 
     ~CodeArena();
     uint8_t* peek_rx(size_t est, size_t align);
+    bool dual_mapped() {
+        if (chunks.empty() && !unavailable) (void)peek_rx(16, 16);
+        return !chunks.empty() && chunks.back().rx != chunks.back().rw;
+    }
     uint8_t* alloc(size_t bytes, size_t align, Chunk*& out_chunk, uint8_t*& out_rx);
     bool seal(Chunk& chunk);
     bool full() const { return total_bytes >= kMaxBytes; }
     void reset();
 };
 
+// Direct native branch patch site (dual-mapped RW/RX CodeArena on x86_64).
+struct PatchLink {
+    uint8_t* rw_site = nullptr;
+    const uint8_t* rx_site = nullptr;
+    const uint8_t* rx_fallback = nullptr;
+    uint64_t target_va = 0;
+    uint64_t base = 0;
+    JitShape shape{};
+    bool patched = false;
+};
+
+#if defined(__x86_64__)
+// Lock-free async-signal-safe JIT trap-table registry for Op::LoadTrap / Op::StoreTrap.
+void jit_traps_register(uintptr_t rx_start, uintptr_t rx_end, const void* sites, uint32_t count);
+void jit_traps_unregister_range(uintptr_t rx_start, uintptr_t rx_end);
+#endif
+
 class Jit;
 struct CompileCache;
 struct CompileSink;
 // Sets the region's code; false if it cannot be compiled.
-bool compile(Region& r, uint32_t opt_level = 2, CodeArena* arena = nullptr, Jit* jit = nullptr,
-             CompileCache* cache_override = nullptr, const CompileSink* sink = nullptr, Mutex* rivr_lock = nullptr,
-             bool jit_fast = false);
+// opt_level: -1 = Tier-1 baseline, 1 = Tier-2 jitFast, 2 = Tier-3 full -O2.
+bool compile(Region& r, int opt_level = 2, CodeArena* arena = nullptr, Jit* jit = nullptr,
+             CompileCache* cache_override = nullptr, const CompileSink* sink = nullptr,
+             std::vector<PatchLink>* out_patch_links = nullptr);
 
 class Jit {
 public:
@@ -190,6 +212,10 @@ public:
     }
     void clear_invalid_ics();
     void unlink_rip(uint64_t rip);
+    void patch_links_for(const Region& r);
+    void install_patch_links(const std::vector<PatchLink>& links);
+    void unpatch_all_links();
+    void exec(const Region& r, JitState& state);
     void evict_dispatch(const Region& r) {
         JitState::Dispatch& d = _dispatch[dispatch_index(r.rip)];
         if (d.code == r.code) d = JitState::Dispatch{};
@@ -297,8 +323,8 @@ public:
     }
 
 private:
-    static constexpr uint32_t kPage = 1u << JitState::kPageShift, kTier1Insns = 48, kRegionInsns = 128, kTier3MaxInsns = 256, kCacheSize = 8192;
-    static constexpr uint32_t kTier2InlineMax = 24, kTier3InlineMax = 48;
+    static constexpr uint32_t kPage = 1u << JitState::kPageShift, kTier1Insns = 48, kTier2MaxInsns = 256, kTier3MaxInsns = 512, kRegionInsns = kTier2MaxInsns, kCacheSize = 8192;
+    static constexpr uint32_t kTier2InlineMax = 32, kTier3InlineMax = 64, kMaxInlineDepth = 2;
     static constexpr uint64_t kTier2LoopInsns = 65536, kTier2Insns = 262144, kTier3LoopInsns = 524288, kTier3Insns = 1572864;
     static constexpr size_t kMaxRegions = 16384, kMaxPatched = 2048;
 
@@ -350,6 +376,7 @@ private:
         Region built{};
         std::vector<std::pair<uint64_t, void (**)(JitState*)>> links{};
         std::vector<IcSlot*> ics{};
+        std::vector<PatchLink> patch_links{};
     };
     static constexpr size_t kMaxRejitQueue = 64;
     bool ensure_rejit_worker();
@@ -398,12 +425,13 @@ private:
     std::vector<Region*> _non_global_regions{};           // regions touching each physical page
     StablePool<void (*)(JitState*)> _link_pool{};
     StablePool<IcSlot> _ic_pool{};
+    StablePool<PatchLink> _patch_link_pool{};
     std::unordered_map<void (*)(JitState*), const Region*> _code_region{};
     std::unordered_map<uint64_t, std::vector<void (**)(JitState*)>> _links_by_rip{};
+    std::unordered_map<uint64_t, std::vector<PatchLink*>> _patch_links_by_rip{};
     CodeArena _cold_arena{}, _hot_arena{};
     std::unique_ptr<CompileCache> _compile_cache;
     std::unique_ptr<CompileCache> _rejit_cache;
-    Mutex _rivr_mutex{};
     Mutex _rejit_mutex{};
     Event _rejit_wake{}, _rejit_idle{};
     Thread _rejit_thread{};

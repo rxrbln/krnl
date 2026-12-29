@@ -2470,7 +2470,7 @@ bool Interpreter::run_region(Region& r, uint32_t& instructions) {
     if (vga_d && vga_d->dirty) vga_d->dirty = 0, _machine.vga().note_dirty();
     _state.irq_pending = (!_linux_user && (_machine.irq_pending() || _cpu.lapic().pending() >= 0)) ? 1u : 0u;
     _pf_fault = false;
-    r.code(&_state);
+    _jit.exec(r, _state);
     if (vga_d && vga_d->dirty) _device = true;
     const Region* const last_region = _state.region;
     _state.region = nullptr;
@@ -2495,6 +2495,8 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
     _mode = (_g.efer & kEferLma) && (_g.cs.attrib & kSegLong) ? 8 : _g.cs.attrib & kSegDefault32 ? 4 : 2;
     _stack = _mode == 8 ? 8 : _g.ss.attrib & kSegDefault32 ? 4 : 2;
     const uint32_t map_gen = _machine.vm().map_generation();
+    const bool hw_vm = !_machine.vm().software();
+    const bool hw_unchanged = hw_vm && _hw_last_valid && map_gen == _hw_last_map_gen && memcmp(&_g, &_hw_last_g, sizeof(_g)) == 0;
     const bool paging_changed = ((_g.cr0 ^ _tlb_cr0) & (kCr0Pg | kCr0Wp)) != 0 || _g.cr3 != _tlb_cr3 ||
                                 ((_g.cr4 ^ _tlb_cr4) & (kCr4Pse | kCr4Pae | kCr4Pge | kCr4Smep | kCr4Smap)) != 0 ||
                                 ((_g.efer ^ _tlb_efer) & (kEferLma | kEferNxe)) != 0;
@@ -2502,19 +2504,18 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
         (_state.tlb_ready && _state.tlb_is64 != ((_mode == 8) && (sizeof(uintptr_t) == 8)))) {
         _tlb_cr0 = _g.cr0, _tlb_cr3 = _g.cr3, _tlb_cr4 = _g.cr4, _tlb_efer = _g.efer;
         flush();
+        _hw_jit_stale = false;
     } else if (map_gen != _tlb_map_gen) {
         _tlb_cr0 = _g.cr0;
         flush_tlb();
-        if (!_machine.vm().software() || _jit.has_code_bytes(Vga::kWindow, 0x50000u)) _jit.invalidate_code();
-    } else if (!_machine.vm().software() && (_g.cr0 & kCr0Pg)) {
+        if (hw_vm || _jit.has_code_bytes(Vga::kWindow, 0x50000u)) _jit.invalidate_code();
+        _hw_jit_stale = false;
+    } else if (hw_vm && !hw_unchanged) {
+        if (_g.cr0 & kCr0Pg) flush_tlb();
         _tlb_cr0 = _g.cr0;
-        flush_tlb();
-        _jit.invalidate_verified();
+        _hw_jit_stale = true;
     } else if (_g.cr0 != _tlb_cr0) {
         _tlb_cr0 = _g.cr0;
-        if (!_machine.vm().software()) _jit.invalidate_verified();
-    } else if (!_machine.vm().software()) {
-        _jit.invalidate_verified();
     }
     _last = false, _ok = true, _pf_fault = false, _fault = false;
     update_cpl();
@@ -2533,6 +2534,7 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
         const uint64_t cs_base = _mode == 8 ? 0ull : static_cast<uint32_t>(_g.cs.base);
         const uint64_t cur_va = _mode == 8 ? _g.rip : static_cast<uint32_t>(cs_base + _g.rip);
         if (!alone && (_mode != 8 || sizeof(uintptr_t) == 8) && _hot && !(_g.rflags & kEflagsTf) && (_mode == 8 || _g.rip <= _g.cs.limit) && _jit.maybe_has_va(cur_va)) {
+            if (__builtin_expect(_hw_jit_stale, 0)) _jit.invalidate_verified(), _hw_jit_stale = false;
             const uint64_t cr3 = (_g.cr0 & kCr0Pg) ? _g.cr3 : 0ull;
             r = _jit.enter_fast(cur_va, cs_base, _shape, cr3, _g.cs.limit, jit_budget, jit_hot_budget, _state);
         }
@@ -2577,6 +2579,7 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
             }
             const bool do_probe = !alone && (probe_jit || _jit.maybe_has_va(c->va));
             const bool was_alone = alone;
+            if (do_probe && __builtin_expect(_hw_jit_stale, 0) && _jit.maybe_has_va(c->va)) _jit.invalidate_verified(), _hw_jit_stale = false;
             r = do_probe ? region(*c, backedge) : nullptr;
             alone = false, backedge = false;
             if (r) {
@@ -2678,6 +2681,7 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
         }
     }
     if (_state.flags) _state.settle();
+    if (hw_vm) _hw_last_g = _g, _hw_last_map_gen = map_gen, _hw_last_valid = true;
     return any && _cpu.set_regs(_g);
 }
 

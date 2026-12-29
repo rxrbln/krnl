@@ -131,6 +131,7 @@ struct ShmObject {
     bool lazy;                     // kShmLazy
     bool given_up;                 // its creator has dropped it
     bool sealed;                   // immutable shared code/rodata segment (world R/RX, never writable)
+    bool cow;                      // has CoW-shared pages (kShmClone); break on write when ref_count > 1
     uint64_t cache_tag;            // segment offset/size/index tag for kShmCache
     char cache_key[96];            // path key for kShmCache
     SlotList allowed;              // task slots, plus kShmCore1
@@ -1662,6 +1663,9 @@ void shm_give_up(uint32_t shm_id, uint32_t pid);
 bool shm_given_up(uint32_t shm_id);
 void release_pending_path_shm(Task* t);
 int32_t handle_shm_create(Task* t, const abi::Sqe& sqe);
+int32_t handle_shm_clone(Task* t, const abi::Sqe& sqe);
+int32_t shm_cow_break(uint32_t shm_id, size_t page, hal::PhysAddr* out_pa);
+void vm_cow_protect_shm(uint32_t shm_id);
 void invalidate_pinned_rings(Task& leader, hal::VirtAddr start, hal::VirtAddr end);
 int32_t handle_shm_map(Task* t, const abi::Sqe& sqe);
 int32_t handle_shm_unmap(Task* t, const abi::Sqe& sqe);

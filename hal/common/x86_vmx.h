@@ -1486,6 +1486,10 @@ private:
                 load_dr(vcpu.dr, vcpu.dr6);
                 dr_loaded = true;
             }
+            if (host_xsave_mask != 0ULL && (guest_cr4(vcpu) & hw::kCr4Osxsave) != 0ULL && hw_xcr0 && *hw_xcr0 != vcpu.guest_xcr0) {
+                write_xcr0(vcpu.guest_xcr0);
+                *hw_xcr0 = vcpu.guest_xcr0;
+            }
             const bool ok = hal_vmx_vmenter(&vcpu.regs, vcpu.launched ? 1u : 0u);
             entered |= ok;
             loaded_cr2 = read_cr2();

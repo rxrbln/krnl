@@ -14,14 +14,18 @@ namespace vrtl {
 class Lowering {
 public:
     enum class Helper : uint8_t { kLoad, kStore, kCondition, kStep, kRepString, kSysFlow, kInvlpg, kPortOut, kPortIn, kRdtsc, kCount };
-    struct Calls { // lazy external helper resolver + indirect tail-call signature
+    struct Calls { // lazy external helper resolver + indirect tail-call signature + patchable direct exits
         uint32_t (*resolve)(void*, Helper) = nullptr;
+        uint32_t (*add_patch_exit)(void*, uint64_t target_va, uint64_t target_rip) = nullptr;
         void* ctx = nullptr;
         uint32_t chain_sig = 0;
     };
-    Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls, bool fast_tier = false, Jit* jit = nullptr, bool has_mulhs = true, const CompileSink* sink = nullptr, uint8_t fround_modes = 0)
+    Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls, bool fast_tier = false, Jit* jit = nullptr,
+             bool has_mulhs = true, const CompileSink* sink = nullptr, uint8_t fround_modes = 0,
+             bool cc_jit = false, bool has_v128 = false, bool has_carry = false, bool can_patch = false, bool use_traps = false)
         : _b{f, nullptr, wide}, _region(region), _region_owner(sink && sink->region_owner ? sink->region_owner : &region), _shape(region.shape),
-          _mode64(region.shape.mode == 8), _has_mulhs(has_mulhs), _fround_modes(fround_modes), _calls(calls), _jit(jit), _sink(sink), _fast_tier(fast_tier) {
+          _mode64(region.shape.mode == 8), _has_mulhs(has_mulhs), _cc_jit(cc_jit), _has_v128(has_v128), _has_carry(has_carry),
+          _can_patch(can_patch), _use_traps(use_traps), _fround_modes(fround_modes), _calls(calls), _jit(jit), _sink(sink), _fast_tier(fast_tier) {
         for (uint32_t& id : _helper_id) id = ~0u;
     }
     void run();
@@ -43,6 +47,17 @@ private:
         Value a = nullptr, b = nullptr, c = nullptr; // as in JitState
         Value r = nullptr;                           // the result
     };
+    struct FlagSummary {
+        static constexpr uint8_t kUninit = 0, kUnknown = 1, kSettled = 2, kKnown = 3;
+        uint8_t kind = kUninit;
+        FlagOp op = FlagOp::kNone;
+        uint8_t size = 0;
+        bool no_carry = false;
+        bool operator==(const FlagSummary& o) const {
+            return kind == o.kind && (kind != kKnown || (op == o.op && size == o.size && no_carry == o.no_carry));
+        }
+        bool operator!=(const FlagSummary& o) const { return !(*this == o); }
+    };
     struct HoistedBase {
         uint8_t base_reg = 0;
         int32_t disp = 0;
@@ -62,6 +77,7 @@ private:
         Value gpr[kGprs]{};
         uint16_t dirty = 0;
         Flags flags{};
+        FlagSummary reach_flags{};
         bool flags_dirty = false;
         bool flags_settled = false;
         Value x87[8]{};
@@ -107,14 +123,15 @@ private:
     void store_gpr_slot(uint32_t i, Value v);
     Value load_flag_slot(uint32_t i);
     void store_flag_slot(uint32_t i, Value v);
-    Value load_budget() { return _fast_tier ? kept(4, offsetof(JitState, budget)) : _b.load(4, _budget_slot); }
-    void store_budget(Value v) { _fast_tier ? keep(4, offsetof(JitState, budget), v) : _b.store(4, _budget_slot, v); }
+    Value load_budget() { return _budget_slot ? _b.load(4, _budget_slot) : kept(4, offsetof(JitState, budget)); }
+    void store_budget(Value v) { _budget_slot ? _b.store(4, _budget_slot, v) : keep(4, offsetof(JitState, budget), v); }
+    void emit_tail_chain(Value fn, Value rem);
     void flush(bool keep_flags = true);
     void flush_flags();
     void flush_x87();
     void sync_flags(); // flush_flags + copy flag slots to JitState (for vrtl_condition / exit / step)
-    void sync_state(); // flush + copy GPR, budget, and flag slots to JitState (for exit / step)
-    void sync_slots_to_state(); // copy GPR, budget, x87, and flag slots to JitState (for shared exit blocks)
+    void sync_state(bool sync_budget = true); // flush + copy GPR, budget, and flag slots to JitState (for exit / step)
+    void sync_slots_to_state(bool sync_budget = true); // copy GPR, budget, x87, and flag slots to JitState (for shared exit blocks)
     Block* leaving(Value rip, bool retry, uint32_t chain_cost = 0); // a block that returns or chains from here
     Block* retry();
     Block* shared_retry();
@@ -143,9 +160,11 @@ private:
     void set_flags(const Flags& flags) {
         if (flags.op == FlagOp::kNone && _env.flags_settled && !_env.flags_dirty) return;
         _env.flags = flags;
+        _env.reach_flags = {};
         _env.flags_dirty = true;
         _env.flags_settled = flags.op == FlagOp::kNone;
     }
+    void materialize_reach_flags();
     void settle_rflags();
     Value top(Value v, uint32_t bytes) { return _b.op(::Op::And, _b.op(::Op::ShrL, v, _b.c(bytes * 8u - 1u)), _b.c(1)); }
     Value is(::Op o, Value a, Value b) { return _b.op(o, a, b); }
@@ -155,7 +174,7 @@ private:
 
     // Instructions
     Value immediate(const JitInsn& n, uint32_t bytes);
-    Value arithmetic(uint32_t which, Value a, Value b, uint32_t bytes, Flags& flags);
+    Value arithmetic(uint32_t which, Value a, Value b, uint32_t bytes, Flags& flags, bool live_flags = true);
     Value count(Value a, uint32_t bytes, bool down, Flags& flags, bool live_cf);
     void shift(uint32_t which, const Place& p, uint32_t bytes, uint32_t n, uint8_t live_flags, bool rex = false);
     void shift_double(const Insn& in, uint8_t live_flags);
@@ -199,14 +218,14 @@ private:
     const Region& _region;
     const Region* _region_owner;
     const JitShape _shape;
-    const bool _mode64, _has_mulhs;
+    const bool _mode64, _has_mulhs, _cc_jit, _has_v128, _has_carry, _can_patch, _use_traps;
     const uint8_t _fround_modes;
     const Calls _calls;
     uint32_t _helper_id[static_cast<size_t>(Helper::kCount)]{};
     Jit* _jit = nullptr;
     const CompileSink* _sink = nullptr;
     const JitInsn* _insn = nullptr;
-    Value _state = nullptr;
+    Value _state = nullptr, _arg_direct_ram = nullptr, _arg_page_map = nullptr, _arg_budget = nullptr;
     Value _gpr_slot[kGprs]{};
     Value _xmm_slot[kGprs]{};
     Value _budget_slot = nullptr, _x87_top_slot = nullptr, _x87_tmp_slot = nullptr;
@@ -220,6 +239,7 @@ private:
     uint32_t _num_hoisted = 0;
     Block *_retry_bb = nullptr, *_chain_bb = nullptr, *_reentry_bb = nullptr;
     std::vector<uint8_t> _live_flags{}, _block_in_live{};
+    std::vector<FlagSummary> _block_in_flag{};
     Env _env{};
     std::vector<Block*> _blocks{};
     std::vector<Todo> _todo{};
