@@ -80,7 +80,7 @@ bool read_de(const uint8_t* data, size_t cap, DataElem& out) {
         }
     }
 
-    if (hdr_len + val_len > cap) return false;
+    if (val_len > cap - hdr_len) return false;
     out.type = type;
     out.val = data + hdr_len;
     out.len = val_len;
