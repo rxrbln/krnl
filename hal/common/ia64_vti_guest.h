@@ -42,7 +42,9 @@ struct alignas(64) VtiHostState {
     uint64_t iva;          // 0x0B8
     uint64_t rr[8];        // 0x0C0..0x0F8
     uint64_t kr[8];        // 0x100..0x138
-    alignas(16) uint8_t host_fpu[20 * 16]; // 0x140..0x27F: callee-saved f2..f5, f16..f31
+    uint64_t pta;          // 0x140: host cr.pta
+    uint64_t pad_fpu;      // 0x148: keep host_fpu 16-byte aligned
+    alignas(16) uint8_t host_fpu[20 * 16]; // 0x150..0x28F: callee-saved f2..f5, f16..f31
 };
 
 static_assert(offsetof(VtiHostState, gp) == 0x000u);
@@ -53,7 +55,8 @@ static_assert(offsetof(VtiHostState, rsc) == 0x098u);
 static_assert(offsetof(VtiHostState, iva) == 0x0B8u);
 static_assert(offsetof(VtiHostState, rr) == 0x0C0u);
 static_assert(offsetof(VtiHostState, kr) == 0x100u);
-static_assert(offsetof(VtiHostState, host_fpu) == 0x140u);
+static_assert(offsetof(VtiHostState, pta) == 0x140u);
+static_assert(offsetof(VtiHostState, host_fpu) == 0x150u);
 
 struct alignas(64) VtiGuestState {
     uint64_t r[32];        // 0x000..0x0F8: r0..r31 (active bank in r[16..31])
@@ -87,6 +90,7 @@ struct alignas(64) VtiGuestState {
     uint64_t kr[8];        // 0x248..0x280: ar.k0..ar.k7
     uint64_t exit_vec;     // 0x288: vector written by vti.S on exit
     uint64_t host_pa;      // 0x290: physical pointer to active VtiHostState
+    uint64_t shadow_pta;   // 0x298: hardware shadow VHPT cr.pta (0 if disabled)
 };
 
 static_assert(offsetof(VtiGuestState, r) == 0x000u);
@@ -102,6 +106,7 @@ static_assert(offsetof(VtiGuestState, shadow_rr) == 0x208u);
 static_assert(offsetof(VtiGuestState, kr) == 0x248u);
 static_assert(offsetof(VtiGuestState, exit_vec) == 0x288u);
 static_assert(offsetof(VtiGuestState, host_pa) == 0x290u);
+static_assert(offsetof(VtiGuestState, shadow_pta) == 0x298u);
 
 // ============================================================================
 // Platform / Hardware Abstraction Hooks (real VT-i HW on ia64, mockable on host)
@@ -122,6 +127,10 @@ struct HwOps {
     int64_t       (*pal_vp_restore)(hal::PhysAddr vpd_pa) = nullptr;
     uint64_t      (*vti_enter)(VtiGuestState* guest, VtiHostState* host) = nullptr;
     void          (*service_host_irq)() = nullptr;
+    void          (*fpu_hi_load)(uint64_t fpu_hi_pa) = nullptr;
+    void          (*fpu_hi_save)(uint64_t fpu_hi_pa) = nullptr;
+    void          (*vhpt_pin)(uint64_t va, hal::PhysAddr pa, uint64_t rr_val) = nullptr;
+    void          (*vhpt_hash)(uint64_t va, uint64_t pta, uint64_t rr_val, uint64_t* out_iha, uint64_t* out_tag) = nullptr;
 };
 
 // ============================================================================
@@ -179,6 +188,58 @@ public:
         return true;
     }
 
+    // Find the largest valid IA-64 TLB page size (up to max_ps) covering gpa whose backing HPAs
+    // are physically contiguous, naturally aligned, and have uniform write permissions.
+    bool contiguous_span(uint64_t gpa, uint8_t max_ps, hal::PhysAddr& out_base_hpa,
+                         bool& out_writable, uint8_t& out_ps) const {
+        hal::PhysAddr hpa4k = 0;
+        bool w4k = false;
+        if (!lookup(gpa, hpa4k, w4k)) return false;
+
+        static constexpr uint8_t kValidPs[] = {24u, 22u, 20u, 18u, 16u, 14u, 13u, 12u};
+        for (uint8_t ps : kValidPs) {
+            if (ps > max_ps) continue;
+            if (ps == 12u) {
+                out_base_hpa = hpa4k & kEntryPaMask;
+                out_writable = w4k;
+                out_ps = 12u;
+                return true;
+            }
+            const uint64_t sz = 1ULL << ps;
+            const uint64_t mask = sz - 1ULL;
+            const uint64_t base_gpa = gpa & ~mask;
+            hal::PhysAddr base_hpa = 0;
+            bool base_w = false;
+            if (!lookup(base_gpa, base_hpa, base_w)) continue;
+            if ((base_hpa & mask) != 0 || base_w != w4k) continue;
+
+            const uint64_t npages = sz >> 12;
+            bool ok = true;
+            for (uint64_t p = 0; p < npages;) {
+                const uint64_t g = base_gpa + (p << 12);
+                const uint64_t* t = leaf_table(g);
+                if (!t) { ok = false; break; }
+                const uint32_t start_i = static_cast<uint32_t>((g >> 12) & 0x1FFu);
+                const uint64_t rem = npages - p;
+                const uint32_t chunk = (512u - start_i) < rem ? (512u - start_i) : static_cast<uint32_t>(rem);
+                const uint64_t expect_flags = kEntryValid | (base_w ? kEntryWrite : 0ULL);
+                for (uint32_t i = 0; i < chunk; ++i) {
+                    const uint64_t expect = (base_hpa + ((p + i) << 12)) | expect_flags;
+                    if (t[start_i + i] != expect) { ok = false; break; }
+                }
+                if (!ok) break;
+                p += chunk;
+            }
+            if (ok) {
+                out_base_hpa = base_hpa;
+                out_writable = base_w;
+                out_ps = ps;
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool read_phys(uint64_t gpa, void* dst, size_t len) const {
         auto* out = static_cast<uint8_t*>(dst);
         while (len > 0) {
@@ -197,6 +258,22 @@ public:
 
 private:
     uint64_t* ptr(hal::PhysAddr pa) const { return static_cast<uint64_t*>(ops_->phys_ptr(pa)); }
+
+    const uint64_t* leaf_table(uint64_t gpa) const {
+        if (!ops_ || !l0_pa_ || gpa >= kMaxGpa) return nullptr;
+        const uint64_t* t = ptr(l0_pa_);
+        const uint32_t idx[3] = {
+            static_cast<uint32_t>((gpa >> 39) & 0x1FFu),
+            static_cast<uint32_t>((gpa >> 30) & 0x1FFu),
+            static_cast<uint32_t>((gpa >> 21) & 0x1FFu),
+        };
+        for (int lv = 0; lv < 3; ++lv) {
+            const uint64_t next = t[idx[lv]];
+            if (!next) return nullptr;
+            t = ptr(next);
+        }
+        return t;
+    }
 
     hal::PhysAddr alloc_zero() const {
         const hal::PhysAddr pa = ops_->alloc_page();
@@ -700,6 +777,9 @@ public:
         bool           in_use = false;
         hal::PhysAddr  vpd_pa = 0; // 64 KiB aligned VPD (16 contiguous pages or static pool)
         Vpd*           vpd = nullptr;
+        hal::PhysAddr  vhpt_pa = 0; // 64 KiB aligned per-vCPU hardware long-format shadow VHPT
+        uint64_t*      vhpt = nullptr;
+        uint64_t       vhpt_pinned_rr7 = 0;
         VtiGuestState  guest{};
         Vtlb           vtlb{};
         Vlsapic        lsapic{};
@@ -751,6 +831,13 @@ public:
         vpd_pool_pa_ = pool_pa;
         vpd_pool_count_ = count;
         vpd_pool_used_ = 0;
+    }
+
+    // Reserve a 64 KiB-aligned per-vCPU shadow VHPT pool (2048 long-format 32-byte entries per vCPU)
+    void register_vhpt_pool(uint8_t* pool, hal::PhysAddr pool_pa, uint32_t count) {
+        vhpt_pool_ = pool;
+        vhpt_pool_pa_ = pool_pa;
+        vhpt_pool_count_ = count;
     }
 
     bool query(abi::VmCaps* out) const {
@@ -845,9 +932,12 @@ public:
             }
         }
 
-        // Configure VT-i VAC/VDC: accelerate safe reads (cpuid/cover), intercept TLB/RR/CR/RFI/SSM/RSM/BSW/SAPIC.
-        // Guest always executes in hardware bank-1 (host_ipsr.bn=1) so hardware bank-0 stays free for VMM IVT exit stubs.
-        v.vpd->vac = kVacFromCpuid | kVacCover;
+        // Configure VT-i VAC/VDC:
+        // Hardware-accelerate mov r=cr.*, mov cr.*=r (non-VDC CRs like cr.ifa/itir/ipsr/iip/ifs/isr/iim/iha/dcr/iva),
+        // mov r=psr, mov r=cpuid[], and cover with zero VMM exits!
+        // Keep VDC intercepts on side-effect SAPIC/timer/RR/TLB/RFI/SSM/RSM/VMSW and keep kVacBsw OFF so hardware
+        // bank-0 stays exclusively free for ia64_vmm_ivt exit stubs.
+        v.vpd->vac = kVacFromIntCr | kVacToIntCr | kVacFromPsr | kVacFromCpuid | kVacCover;
         v.vpd->vdc = kVdcVmsw | kVdcExtInt | kVdcItc | kVdcItm | kVdcTpr | kVdcEoi |
                      kVdcIrr | kVdcPta | kVdcLid | kVdcIvr | kVdcRr | kVdcTlb | kVdcRfi | kVdcSsmRsm;
 
@@ -871,6 +961,13 @@ public:
         v.guest.rsc = 3ULL; // enforced lazy, PL=0
         v.guest.rse_buf_pa = reinterpret_cast<uintptr_t>(v.rse_buf);
         v.guest.fpu_pa = reinterpret_cast<uintptr_t>(v.fpu_buf);
+        v.vhpt_pinned_rr7 = 0;
+        if (v.vhpt) {
+            shadow_vhpt_invalidate_all(v);
+            v.guest.shadow_pta = kShadowVhptVa | (static_cast<uint64_t>(kShadowVhptPs) << 2) | kPtaVf | kPtaVe;
+        } else {
+            v.guest.shadow_pta = 0;
+        }
         sync_shadow_rrs(v);
         sync_host_ipsr(v);
 
@@ -1133,6 +1230,7 @@ public:
             }
         }
         if ((run.flags & abi::kVmRunFlush) || __atomic_exchange_n(&v.pending_flush, 0u, __ATOMIC_ACQ_REL)) {
+            shadow_vhpt_invalidate_all(v);
             if (ops_.tlb_purge_all) ops_.tlb_purge_all();
         }
     }
@@ -1227,10 +1325,15 @@ public:
             return StepResult::kExit;
         }
 
-        // 2. Shadow TLB Miss (Metaphysical or Virtual guest translation)
-        if (vec == kVecAltItlbMiss || vec == kVecAltDtlbMiss || vec == kVecItlbMiss || vec == kVecDtlbMiss ||
-            vec == kVecDataNestedTlb || vec == kVecPageNotPresent || vec == kVecDirtyBit ||
+        // 2. Shadow TLB Miss (Metaphysical or Virtual guest translation, including VHPT Translation fault)
+        if (vec == kVecVhptTrans || vec == kVecAltItlbMiss || vec == kVecAltDtlbMiss ||
+            vec == kVecItlbMiss || vec == kVecDtlbMiss || vec == kVecDataNestedTlb ||
+            vec == kVecPageNotPresent || vec == kVecDirtyBit ||
             vec == kVecInstAccessBit || vec == kVecDataAccessBit) {
+            if (vec == kVecVhptTrans) {
+                v.vhpt_pinned_rr7 = 0;
+                ensure_vhpt_pinned(v);
+            }
             return handle_tlb_fault(v, vec, run);
         }
 
@@ -1303,9 +1406,23 @@ public:
         VtiHostState host{};
         v.guest.host_pa = reinterpret_cast<uintptr_t>(&host);
 
+        // Lazy High-FPU (f32..f127): host kernel uses -mfixed-range=f32-f127, so load guest f32..f127
+        // ONCE per run() invocation and keep them live in hardware across all in-kernel VT-i exits!
+        struct FpuHiGuard {
+            const HwOps& ops;
+            uint64_t hi_pa;
+            FpuHiGuard(const HwOps& o, uint64_t fpu_pa) : ops(o), hi_pa(fpu_pa ? fpu_pa + 30u * 16u : 0ULL) {
+                if (hi_pa && ops.fpu_hi_load) ops.fpu_hi_load(hi_pa);
+            }
+            ~FpuHiGuard() {
+                if (hi_pa && ops.fpu_hi_save) ops.fpu_hi_save(hi_pa);
+            }
+        } fpu_hi_guard(ops_, v.guest.fpu_pa);
+
         for (uint32_t spins = 0; spins < 4096u; ++spins) {
             maybe_inject_pending_irq(v);
             sync_shadow_rrs(v);
+            ensure_vhpt_pinned(v);
             sync_host_ipsr(v);
 
             // Program host timer for earliest of (limit_us, guest vcr.itm)
@@ -1351,6 +1468,13 @@ private:
                 vpd_pool_used_ |= bit;
                 v.vpd = &vpd_pool_[i];
                 v.vpd_pa = vpd_pool_pa_ + static_cast<hal::PhysAddr>(i) * kVpdSize;
+                if (vhpt_pool_ && i < vhpt_pool_count_) {
+                    v.vhpt = reinterpret_cast<uint64_t*>(vhpt_pool_ + static_cast<size_t>(i) * kShadowVhptSize);
+                    v.vhpt_pa = vhpt_pool_pa_ + static_cast<hal::PhysAddr>(i) * kShadowVhptSize;
+                } else {
+                    v.vhpt = nullptr;
+                    v.vhpt_pa = 0;
+                }
                 return true;
             }
         }
@@ -1365,6 +1489,60 @@ private:
         }
         v.vpd = nullptr;
         v.vpd_pa = 0;
+        v.vhpt = nullptr;
+        v.vhpt_pa = 0;
+        v.vhpt_pinned_rr7 = 0;
+    }
+
+    void shadow_vhpt_invalidate_all(Vcpu& v) {
+        if (!v.vhpt) return;
+        constexpr uint32_t kEntries = kShadowVhptSize / 32u;
+        for (uint32_t i = 0; i < kEntries; ++i) {
+            v.vhpt[i * 4u + 2u] = 1ULL << 63; // tag.ti = 1 (invalid)
+        }
+    }
+
+    void shadow_vhpt_compute(const Vcpu& v, uint64_t va, uint64_t shadow_rr, uint64_t& out_off, uint64_t& out_tag) const {
+        uint64_t iha = 0, tag = 0;
+        if (ops_.vhpt_hash) {
+            ops_.vhpt_hash(va, v.guest.shadow_pta, shadow_rr, &iha, &tag);
+        } else {
+            iha = Vtlb::compute_thash(va, v.guest.shadow_pta, shadow_rr);
+            tag = Vtlb::compute_ttag(va, shadow_rr);
+        }
+        out_off = iha & (kShadowVhptSize - 32u);
+        out_tag = tag & ~(1ULL << 63);
+    }
+
+    void shadow_vhpt_insert(Vcpu& v, uint64_t va, uint64_t shadow_rr, uint64_t shadow_pte, uint8_t shadow_ps) {
+        if (!v.vhpt || !v.guest.shadow_pta) return;
+        uint64_t off = 0, tag = 0;
+        shadow_vhpt_compute(v, va, shadow_rr, off, tag);
+        uint64_t* ent = v.vhpt + (off >> 3);
+        // Atomic-safe update: mark invalid -> write PTE/ITIR -> fence -> publish valid tag
+        __atomic_store_n(&ent[2], 1ULL << 63, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        ent[0] = shadow_pte;
+        ent[1] = static_cast<uint64_t>(shadow_ps) << kItirPsShift;
+        ent[3] = 0ULL;
+        __atomic_store_n(&ent[2], tag, __ATOMIC_RELEASE);
+    }
+
+    void shadow_vhpt_invalidate_page(Vcpu& v, uint64_t va, uint64_t shadow_rr) {
+        if (!v.vhpt || !v.guest.shadow_pta) return;
+        uint64_t off = 0, tag = 0;
+        shadow_vhpt_compute(v, va, shadow_rr, off, tag);
+        uint64_t* ent = v.vhpt + (off >> 3);
+        __atomic_store_n(&ent[2], 1ULL << 63, __ATOMIC_RELEASE);
+    }
+
+    void ensure_vhpt_pinned(Vcpu& v) {
+        if (!v.vhpt || !v.vhpt_pa || !ops_.vhpt_pin) return;
+        const uint64_t rr7 = v.guest.shadow_rr[7];
+        if (v.vhpt_pinned_rr7 != rr7) {
+            ops_.vhpt_pin(kShadowVhptVa, v.vhpt_pa, rr7);
+            v.vhpt_pinned_rr7 = rr7;
+        }
     }
 
     // Offset inside v.rse_buf for stacked register r(32 + idx), skipping 64-slot NaT collection words.
@@ -1403,7 +1581,8 @@ private:
         }
     }
 
-    // Compute unique machine RID for a VM's region (metaphysical vs virtual)
+    // Compute unique machine RID for a VM's region (metaphysical vs virtual).
+    // Enables hardware VHPT walker (RR.ve=1) whenever a per-vCPU shadow VHPT is active!
     uint64_t make_shadow_rr(const Vcpu& v, uint32_t reg) const {
         const bool virt = (v.vpd->vpsr & (kPsrDt | kPsrIt)) != 0;
         const uint64_t grr = v.vpd->vrr[reg & 7u];
@@ -1412,7 +1591,8 @@ private:
         const uint32_t host_rid = (v.vm->rid_base + guest_rid) & 0xFFFFFFu;
         const uint8_t ps = static_cast<uint8_t>((grr >> kRrPsShift) & 0x3Fu);
         const uint64_t use_ps = (virt && ps >= 12u && ps <= 28u) ? ps : 12ULL;
-        return (static_cast<uint64_t>(host_rid) << kRrRidShift) | (use_ps << kRrPsShift); // VE=0 (software refill)
+        const uint64_t ve = v.vhpt ? kRrVe : 0ULL;
+        return (static_cast<uint64_t>(host_rid) << kRrRidShift) | (use_ps << kRrPsShift) | ve;
     }
 
     void sync_shadow_rrs(Vcpu& v) {
@@ -1494,25 +1674,41 @@ private:
             }
         }
 
-        // Look up GPA -> HPA in VM physical memory map
-        hal::PhysAddr hpa = 0;
+        // Look up GPA -> HPA with automatic large-page promotion when backing HPAs are contiguous!
+        hal::PhysAddr base_hpa = 0;
         bool writable = false;
-        if (v.vm->phys.lookup(gpa, hpa, writable)) {
+        uint8_t shadow_ps = 12u;
+        const uint8_t max_ps = guest_xlate ? ps : 20u; // up to guest page size in virtual mode, up to 1 MiB in metaphysical mode
+        if (v.vm->phys.contiguous_span(gpa, max_ps, base_hpa, writable, shadow_ps)) {
             if (is_write && !writable) {
                 // Write to ROM / write-protected GPA -> exit as MMIO write or reflect access-rights fault
                 return emit_mmio_exit(v, gpa, run);
             }
-            // Compose shadow machine PTE (4 KiB granularity so partial guest maps remain exact)
+            // Guard against any shadow page overlapping our reserved VMM shadow VHPT window
+            uint64_t aligned_va = ifa & ~((1ULL << shadow_ps) - 1ULL);
+            if (aligned_va <= kShadowVhptVa + kShadowVhptSize - 1ULL &&
+                aligned_va + (1ULL << shadow_ps) - 1ULL >= kShadowVhptVa) {
+                shadow_ps = 12u;
+                hal::PhysAddr hpa4k = 0;
+                v.vm->phys.lookup(gpa, hpa4k, writable);
+                base_hpa = hpa4k & ~0xFFFULL;
+                aligned_va = ifa & ~0xFFFULL;
+            }
             uint64_t ma = guest_pte & kPteMaMask;
             uint64_t ar = guest_pte & kPteArMask;
             if (!writable && (ar == kPteArRw || ar == kPteArRwx)) {
                 ar = (ar == kPteArRwx) ? kPteArRx : kPteArR;
             }
             const uint64_t pl = guest_xlate ? (guest_pte & kPtePlMask) : (3ULL << kPtePlShift);
-            const uint64_t shadow_pte = (hpa & ~0xFFFULL) | kPtePresent | ma | kPteAccessed |
+            const uint64_t shadow_pte = base_hpa | kPtePresent | ma | kPteAccessed |
                                         (writable ? kPteDirty : 0ULL) | pl | ar;
             const uint64_t shadow_rr = v.guest.shadow_rr[(ifa >> 61) & 7u];
-            if (ops_.tlb_insert) ops_.tlb_insert(is_inst, ifa & ~0xFFFULL, shadow_pte, 12u, shadow_rr);
+            if (ops_.tlb_insert) ops_.tlb_insert(is_inst, aligned_va, shadow_pte, shadow_ps, shadow_rr);
+            // Populate hardware shadow VHPT when page size matches region's VHPT hash granularity (rr.ps)
+            const uint8_t rr_ps = static_cast<uint8_t>((shadow_rr >> kRrPsShift) & 0x3Fu);
+            if (v.vhpt && shadow_ps == rr_ps) {
+                shadow_vhpt_insert(v, aligned_va, shadow_rr, shadow_pte, shadow_ps);
+            }
             return StepResult::kResume;
         }
 
@@ -1747,8 +1943,14 @@ private:
             const uint64_t rr = vpd.vrr[(va >> 61) & 7u];
             const uint32_t rid = static_cast<uint32_t>((rr >> kRrRidShift) & 0xFFFFFFu);
             const uint8_t ps = Vtlb::clamp_ps(vpd.vcr[kCrItir]);
+            const uint64_t srr = v.guest.shadow_rr[(va >> 61) & 7u];
             v.vtlb.insert_tc(is_inst, va, vpd.vcr[kCrItir], read_gr(v, dec.r2), rid);
-            if (ps <= 12u && ops_.tlb_purge_page) ops_.tlb_purge_page(va & ~0xFFFULL, 12u, v.guest.shadow_rr[(va >> 61) & 7u]);
+            if (ps <= static_cast<uint8_t>((srr >> kRrPsShift) & 0x3Fu)) {
+                shadow_vhpt_invalidate_page(v, va, srr);
+            } else {
+                shadow_vhpt_invalidate_all(v);
+            }
+            if (ps <= 12u && ops_.tlb_purge_page) ops_.tlb_purge_page(va & ~0xFFFULL, 12u, srr);
             else if (ops_.tlb_purge_all) ops_.tlb_purge_all();
             break;
         }
@@ -1760,11 +1962,13 @@ private:
             const uint64_t rr = vpd.vrr[(va >> 61) & 7u];
             const uint32_t rid = static_cast<uint32_t>((rr >> kRrRidShift) & 0xFFFFFFu);
             v.vtlb.insert_tr(is_inst, slot, va, vpd.vcr[kCrItir], read_gr(v, dec.r2), rid);
+            shadow_vhpt_invalidate_all(v);
             if (ops_.tlb_purge_all) ops_.tlb_purge_all();
             break;
         }
         case PrivOp::kPtcE:
             v.vtlb.purge_all_tc();
+            shadow_vhpt_invalidate_all(v);
             if (ops_.tlb_purge_all) ops_.tlb_purge_all();
             break;
         case PrivOp::kPtcL:
@@ -1776,10 +1980,16 @@ private:
             const uint8_t ps = static_cast<uint8_t>((read_gr(v, dec.r2) >> 2) & 0x3Fu);
             const uint64_t rr = vpd.vrr[(va >> 61) & 7u];
             const uint32_t rid = static_cast<uint32_t>((rr >> kRrRidShift) & 0xFFFFFFu);
+            const uint64_t srr = v.guest.shadow_rr[(va >> 61) & 7u];
             const bool is_tr = (dec.op == PrivOp::kPtrD || dec.op == PrivOp::kPtrI);
             const bool inst = (dec.op != PrivOp::kPtrD);
             const bool data = (dec.op != PrivOp::kPtrI);
             v.vtlb.purge_range(va, ps, rid, is_tr, inst, data);
+            if (ps <= static_cast<uint8_t>((srr >> kRrPsShift) & 0x3Fu)) {
+                shadow_vhpt_invalidate_page(v, va, srr);
+            } else {
+                shadow_vhpt_invalidate_all(v);
+            }
             if (dec.op == PrivOp::kPtcG || dec.op == PrivOp::kPtcGa) {
                 for (uint32_t c = 0; c < v.vm->vcpu_count; ++c) {
                     if (c == v.id) continue;
@@ -1787,7 +1997,7 @@ private:
                     __atomic_store_n(&v.vm->vcpus[c].pending_flush, 1u, __ATOMIC_RELEASE);
                 }
             }
-            if (ops_.tlb_purge_page && ps <= 12u) ops_.tlb_purge_page(va & ~0xFFFULL, 12u, v.guest.shadow_rr[(va >> 61) & 7u]);
+            if (ops_.tlb_purge_page && ps <= 12u) ops_.tlb_purge_page(va & ~0xFFFULL, 12u, srr);
             else if (ops_.tlb_purge_all) ops_.tlb_purge_all();
             break;
         }
@@ -1893,6 +2103,9 @@ private:
     hal::PhysAddr vpd_pool_pa_ = 0;
     uint32_t vpd_pool_count_ = 0;
     uint32_t vpd_pool_used_ = 0;
+    uint8_t* vhpt_pool_ = nullptr;
+    hal::PhysAddr vhpt_pool_pa_ = 0;
+    uint32_t vhpt_pool_count_ = 0;
 };
 
 } // namespace hal::ia64_vti

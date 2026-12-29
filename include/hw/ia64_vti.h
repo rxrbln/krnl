@@ -96,15 +96,16 @@ constexpr uint64_t kPsrSmMask   = 0x00FFFFFFULL;
 constexpr uint64_t kFpsrDefault = 0x0009804c0270033fULL;
 
 // ============================================================================
-// VT-i VAC (Virtualization Architecture Controls) & VDC (Disable Controls)
+// VT-i VAC (Virtualization Assist Controls) & VDC (Disable Controls)
+// Exact Intel IA-64 VT-i SDM Vol. 2 Part II bit positions.
 // ============================================================================
-constexpr uint64_t kVacFromIntCr = 1ULL << 0;  // HW-accelerate mov r = cr.*
-constexpr uint64_t kVacToIntCr   = 1ULL << 1;  // HW-accelerate mov cr.* = r
-constexpr uint64_t kVacFromPsr   = 1ULL << 2;  // HW-accelerate mov r = psr
-constexpr uint64_t kVacFromCpuid = 1ULL << 3;  // HW-accelerate mov r = cpuid[r] from vcpuid[]
-constexpr uint64_t kVacCover     = 1ULL << 4;  // HW-accelerate cover
-constexpr uint64_t kVacBsw       = 1ULL << 5;  // HW-accelerate bsw.0/1 using vgr/vbgr
-constexpr uint64_t kVacInt       = 1ULL << 6;  // HW-accelerate virtual interrupt delivery
+constexpr uint64_t kVacInt       = 1ULL << 0;  // HW-accelerate virtual interrupt delivery
+constexpr uint64_t kVacFromIntCr = 1ULL << 1;  // HW-accelerate mov r = cr.* (except VDC-masked)
+constexpr uint64_t kVacToIntCr   = 1ULL << 2;  // HW-accelerate mov cr.* = r (except VDC-masked)
+constexpr uint64_t kVacFromPsr   = 1ULL << 3;  // HW-accelerate mov r = psr
+constexpr uint64_t kVacFromCpuid = 1ULL << 4;  // HW-accelerate mov r = cpuid[r] from vcpuid[]
+constexpr uint64_t kVacCover     = 1ULL << 5;  // HW-accelerate cover
+constexpr uint64_t kVacBsw       = 1ULL << 6;  // HW-accelerate bsw.0/1 using vgr/vbgr
 
 constexpr uint64_t kVdcVmsw      = 1ULL << 0;  // intercept vmsw
 constexpr uint64_t kVdcExtInt    = 1ULL << 1;  // intercept external interrupts
@@ -268,8 +269,13 @@ constexpr uint8_t kSpuriousVec = 0x0Fu;
 // Architected Intel VT-i Virtual Processor Descriptor (VPD, 64 KiB aligned)
 // Layout matches the Intel Itanium Architecture VT-i Specification.
 // ============================================================================
-constexpr size_t kVpdSize  = 65536u;
-constexpr size_t kVpdAlign = 65536u;
+constexpr size_t   kVpdSize        = 65536u;
+constexpr size_t   kVpdAlign       = 65536u;
+
+// Per-vCPU Hardware Long-Format Shadow VHPT (64 KiB = 2048 x 32-byte entries, ps=16)
+constexpr size_t   kShadowVhptSize = 65536u;
+constexpr uint8_t  kShadowVhptPs   = 16u;
+constexpr uint64_t kShadowVhptVa   = 0xFF00000000000000ULL; // Reserved VMM Region-7 VA pinned in dtr[7]
 
 struct alignas(65536) Vpd {
     uint64_t vhpi;                  // 0x0000: Virtual Highest Priority Interrupt

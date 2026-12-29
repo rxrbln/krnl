@@ -100,6 +100,8 @@ constexpr uint32_t kPoolPages = 256u;
 alignas(4096) uint8_t g_pool[kPoolPages][4096];
 bool g_pool_used[kPoolPages];
 alignas(65536) Vpd g_vpd_pool[4];
+alignas(65536) uint8_t g_vhpt_pool[4][kShadowVhptSize];
+alignas(65536) uint8_t g_contig64k[65536];
 
 struct MockHwState {
     uint64_t now = 1000000ULL;
@@ -108,6 +110,7 @@ struct MockHwState {
     bool     last_tlb_inst = false;
     uint64_t last_tlb_va = 0;
     uint64_t last_tlb_pte = 0;
+    uint64_t last_tlb_ps = 0;
     uint64_t last_tlb_rr = 0;
     uint32_t tlb_purge_page_cnt = 0;
     uint32_t tlb_purge_all_cnt = 0;
@@ -116,6 +119,11 @@ struct MockHwState {
     uint32_t pal_save_cnt = 0;
     uint32_t pal_restore_cnt = 0;
     uint32_t host_irq_cnt = 0;
+    uint32_t fpu_hi_load_cnt = 0;
+    uint32_t fpu_hi_save_cnt = 0;
+    uint64_t last_fpu_hi_pa = 0;
+    uint32_t vhpt_pin_cnt = 0;
+    uint64_t last_vhpt_pin_rr = 0;
     // Scripted vti_enter sequence
     uint64_t script_vecs[8]{};
     uint64_t script_ifa[8]{};
@@ -129,6 +137,8 @@ void reset_pool() {
     memset(g_pool, 0, sizeof(g_pool));
     memset(g_pool_used, 0, sizeof(g_pool_used));
     memset(g_vpd_pool, 0, sizeof(g_vpd_pool));
+    memset(g_vhpt_pool, 0, sizeof(g_vhpt_pool));
+    memset(g_contig64k, 0, sizeof(g_contig64k));
     g_hw = MockHwState{};
 }
 
@@ -155,11 +165,12 @@ uint64_t mock_timer_now() { return g_hw.now; }
 void mock_timer_set_next(uint64_t d) { g_hw.last_deadline = d; }
 uint32_t mock_cpu_id() { return 0u; }
 
-void mock_tlb_insert(bool is_inst, uint64_t va, uint64_t pte, uint64_t /*ps*/, uint64_t rr_val) {
+void mock_tlb_insert(bool is_inst, uint64_t va, uint64_t pte, uint64_t ps, uint64_t rr_val) {
     ++g_hw.tlb_insert_cnt;
     g_hw.last_tlb_inst = is_inst;
     g_hw.last_tlb_va = va;
     g_hw.last_tlb_pte = pte;
+    g_hw.last_tlb_ps = ps;
     g_hw.last_tlb_rr = rr_val;
 }
 void mock_tlb_purge_page(uint64_t, uint64_t, uint64_t) { ++g_hw.tlb_purge_page_cnt; }
@@ -169,6 +180,9 @@ int64_t mock_pal_create(hal::PhysAddr, uint64_t, uint64_t) { ++g_hw.pal_create_c
 int64_t mock_pal_save(hal::PhysAddr) { ++g_hw.pal_save_cnt; return 0; }
 int64_t mock_pal_restore(hal::PhysAddr) { ++g_hw.pal_restore_cnt; return 0; }
 void mock_host_irq() { ++g_hw.host_irq_cnt; }
+void mock_fpu_hi_load(uint64_t pa) { ++g_hw.fpu_hi_load_cnt; g_hw.last_fpu_hi_pa = pa; }
+void mock_fpu_hi_save(uint64_t pa) { ++g_hw.fpu_hi_save_cnt; g_hw.last_fpu_hi_pa = pa; }
+void mock_vhpt_pin(uint64_t, hal::PhysAddr, uint64_t rr_val) { ++g_hw.vhpt_pin_cnt; g_hw.last_vhpt_pin_rr = rr_val; }
 
 uint64_t mock_vti_enter(VtiGuestState* guest, VtiHostState* /*host*/) {
     if (g_hw.script_pos >= g_hw.script_len) return kVecExternalInt;
@@ -197,6 +211,9 @@ HwOps make_ops() {
         .pal_vp_restore = mock_pal_restore,
         .vti_enter = mock_vti_enter,
         .service_host_irq = mock_host_irq,
+        .fpu_hi_load = mock_fpu_hi_load,
+        .fpu_hi_save = mock_fpu_hi_save,
+        .vhpt_pin = mock_vhpt_pin,
     };
 }
 
@@ -497,6 +514,7 @@ void test_hypervisor_full() {
     Hypervisor hv;
     hv.init(make_ops(), 0x110000ULL, true, 0x201u, 0xFULL, kVpdSize);
     hv.register_vpd_pool(g_vpd_pool, reinterpret_cast<uintptr_t>(g_vpd_pool), 4u);
+    hv.register_vhpt_pool(&g_vhpt_pool[0][0], reinterpret_cast<uintptr_t>(g_vhpt_pool), 4u);
 
     abi::VmCaps caps{};
     CHECK(hv.query(&caps));
@@ -511,6 +529,13 @@ void test_hypervisor_full() {
     CHECK(v0 != nullptr && v1 != nullptr);
     CHECK_EQ(g_hw.pal_create_cnt, 2u);
     CHECK(hv.create_irqchip(*vm, 0x80110000ULL, 0xFEE00000ULL, 24u));
+
+    // Verify expanded hardware VAC acceleration and active 64 KiB long-format shadow VHPT
+    CHECK_EQ(v0->vpd->vac, kVacFromIntCr | kVacToIntCr | kVacFromPsr | kVacFromCpuid | kVacCover);
+    CHECK((v0->vpd->vac & kVacBsw) == 0);
+    CHECK_EQ(v0->guest.shadow_pta, kShadowVhptVa | (16ULL << 2) | kPtaVf | kPtaVe);
+    CHECK((v0->guest.shadow_rr[0] & kRrVe) != 0);
+    CHECK((v0->guest.shadow_rr[7] & kRrVe) != 0);
 
     // Map 2 pages of guest RAM at GPA 0x100000 (RW) and 1 page ROM at 0x200000 (RO)
     const hal::PhysAddr ram0 = mock_alloc_page();
@@ -798,6 +823,77 @@ void test_hypervisor_full() {
     CHECK_EQ(g_hw.pal_restore_cnt, 1u);
     CHECK_EQ(g_hw.host_irq_cnt, 1u);
     CHECK((v0->vpd->vpsr & kPsrI) != 0); // ssm executed inside run() loop!
+    // Lazy High-FPU (f32..f127) must load/save ONCE per run() across all 3 exits!
+    CHECK_EQ(g_hw.fpu_hi_load_cnt, 1u);
+    CHECK_EQ(g_hw.fpu_hi_save_cnt, 1u);
+    CHECK_EQ(g_hw.last_fpu_hi_pa, v0->guest.fpu_pa + 30u * 16u);
+    // Hardware shadow VHPT must have pinned DTR7 for shadow_rr[7]!
+    CHECK(g_hw.vhpt_pin_cnt >= 1u);
+    CHECK_EQ(g_hw.last_vhpt_pin_rr, v0->guest.shadow_rr[7]);
+
+    // 5k. Large-page shadow TLB promotion (64 KiB contiguous span) & shadow VHPT population/invalidation!
+    const hal::PhysAddr c64 = reinterpret_cast<uintptr_t>(g_contig64k);
+    CHECK(hv.map(*vm, 0x300000ULL, c64, 16, true));
+    // Metaphysical access at 0x301234 promotes to 64 KiB (ps=16) shadow TLB entry!
+    v0->vpd->vpsr = kPsrBn | kPsrIc;
+    v0->guest.host_ipsr = v0->vpd->vpsr;
+    v0->guest.ifa = 0x301234ULL;
+    v0->guest.isr = 0;
+    CHECK(hv.handle_exit(*v0, kVecAltDtlbMiss, run) == Hypervisor::StepResult::kResume);
+    CHECK_EQ(g_hw.last_tlb_ps, 16u);
+    CHECK_EQ(g_hw.last_tlb_va, 0x300000ULL);
+    CHECK_EQ(g_hw.last_tlb_pte & ~0xFFFFULL, c64);
+
+    // Virtual 64 KiB DTR with rr.ps=16 populates BOTH hardware TLB (ps=16) AND 64 KiB shadow VHPT!
+    v0->vpd->vpsr = kPsrBn | kPsrIc | kPsrDt;
+    v0->vpd->vrr[4] = (0x44ULL << kRrRidShift) | (16ULL << kRrPsShift);
+    v0->vtlb.insert_tr(false, 2, (4ULL << 61) | 0x0000000000400000ULL, 16ULL << kItirPsShift,
+                       0x300000ULL | kPtePresent | kPteAccessed | kPteDirty | kPteArRw, 0x44u);
+    // Sync shadow_rr[4] via mov rr[r9]=r8 path or apply_run_inputs(kVmRunIp)
+    abi::VmRun r_sync{};
+    r_sync.flags = abi::kVmRunIp;
+    r_sync.iip = v0->guest.iip;
+    r_sync.ipsr = v0->vpd->vpsr;
+    hv.apply_run_inputs(*v0, r_sync);
+    v0->guest.ifa = (4ULL << 61) | 0x0000000000405678ULL;
+    v0->guest.isr = 0;
+    CHECK(hv.handle_exit(*v0, kVecDtlbMiss, run) == Hypervisor::StepResult::kResume);
+    CHECK_EQ(g_hw.last_tlb_ps, 16u);
+    CHECK_EQ(g_hw.last_tlb_va, (4ULL << 61) | 0x0000000000400000ULL);
+    // Confirm the exact shadow VHPT entry is populated & valid!
+    const uint64_t srr4 = v0->guest.shadow_rr[4];
+    const uint64_t exp_iha = Vtlb::compute_thash((4ULL << 61) | 0x400000ULL, v0->guest.shadow_pta, srr4);
+    const uint64_t exp_tag = Vtlb::compute_ttag((4ULL << 61) | 0x400000ULL, srr4) & ~(1ULL << 63);
+    const uint64_t* vent = v0->vhpt + ((exp_iha & (kShadowVhptSize - 32u)) >> 3);
+    CHECK_EQ(vent[0] & ~0xFFFFULL, c64);
+    CHECK_EQ(vent[1], 16ULL << kItirPsShift);
+    CHECK_EQ(vent[2], exp_tag);
+
+    // ptc.l invalidates that shadow VHPT slot!
+    v0->vpd->vpsr = kPsrBn | kPsrIc;
+    v0->guest.host_ipsr = v0->vpd->vpsr;
+    v0->guest.r[9] = (4ULL << 61) | 0x400000ULL;
+    v0->guest.r[8] = 16ULL << 2;
+    v0->guest.shadow_rr[4] = srr4;
+    CHECK(exec_priv(kB_ptc_l, 0) == Hypervisor::StepResult::kResume);
+    CHECK_EQ(vent[2], 1ULL << 63);
+
+    // Mixed permissions inside the 64 KiB block: making page 5 read-only prevents 64 KiB promotion!
+    CHECK(hv.map(*vm, 0x305000ULL, c64 + 0x5000ULL, 1, false));
+    v0->vpd->vpsr = kPsrBn | kPsrIc;
+    v0->guest.host_ipsr = v0->vpd->vpsr;
+    v0->guest.ifa = 0x305100ULL;
+    v0->guest.isr = 0;
+    CHECK(hv.handle_exit(*v0, kVecAltDtlbMiss, run) == Hypervisor::StepResult::kResume);
+    CHECK_EQ(g_hw.last_tlb_ps, 12u); // dropped cleanly to 4 KiB RO!
+    CHECK_EQ(g_hw.last_tlb_pte & kPteDirty, 0ULL);
+
+    // kVecVhptTrans re-pins DTR7 automatically!
+    const uint32_t prev_pins = g_hw.vhpt_pin_cnt;
+    v0->guest.ifa = 0x100000ULL;
+    v0->guest.isr = 0;
+    CHECK(hv.handle_exit(*v0, kVecVhptTrans, run) == Hypervisor::StepResult::kResume);
+    CHECK_EQ(g_hw.vhpt_pin_cnt, prev_pins + 1u);
 
     hv.destroy_vm(*vm);
     CHECK_EQ(g_hw.pal_save_cnt, 1u);

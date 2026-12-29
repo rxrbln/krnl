@@ -59,6 +59,8 @@ extern "C" int64_t ia64_pal_call_static(uint64_t idx, uint64_t a1, uint64_t a2, 
                                         uint64_t* out9, uint64_t* out10, uint64_t* out11);
 extern "C" char ia64_vmm_ivt[];
 extern "C" uint64_t ia64_vti_enter(hal::ia64_vti::VtiGuestState* guest, hal::ia64_vti::VtiHostState* host);
+extern "C" void ia64_vti_fpu_hi_load(uint64_t fpu_hi_pa);
+extern "C" void ia64_vti_fpu_hi_save(uint64_t fpu_hi_pa);
 
 // Exposed to trap.S (per-CPU arrays indexed by cr.lid[25:24])
 extern "C" {
@@ -665,10 +667,50 @@ void print_hex64(uint64_t v) {
 // ============================================================================
 constexpr uint32_t kVtiVpdPoolCount = 16u;
 alignas(65536) hw::ia64_vti::Vpd g_vti_vpd_pool[kVtiVpdPoolCount];
+alignas(65536) uint8_t g_vti_vhpt_pool[kVtiVpdPoolCount][hw::ia64_vti::kShadowVhptSize];
 alignas(4096) uint8_t g_vti_env_buf[kMaxCpus][4096];
 hal::ia64_vti::Hypervisor g_vti;
 uint64_t g_vti_ptce_base = 0;
 uint32_t g_vti_ptce_c1 = 1u, g_vti_ptce_c2 = 1u, g_vti_ptce_s1 = 0u, g_vti_ptce_s2 = 0u;
+
+void vti_vhpt_pin(uint64_t va, hal::PhysAddr pa, uint64_t rr_val) {
+    const uint64_t reg_addr = va & (7ULL << 61);
+    const uint64_t itir = static_cast<uint64_t>(hw::ia64_vti::kShadowVhptPs) << hw::ia64_vti::kItirPsShift;
+    const uint64_t pte = (pa & ~0xFFFFULL) | hw::ia64_vti::kPtePresent | hw::ia64_vti::kPteMaWb |
+                         hw::ia64_vti::kPteAccessed | hw::ia64_vti::kPteDirty | hw::ia64_vti::kPteArRw;
+    const uint64_t slot = 7ULL; // dedicated VMM DTR7 for hardware shadow VHPT walker
+    uint64_t old_rr = 0;
+    asm volatile("mov %0 = rr[%1]" : "=r"(old_rr) : "r"(reg_addr));
+    asm volatile("mov rr[%0] = %1;; srlz.d;; srlz.i" : : "r"(reg_addr), "r"(rr_val) : "memory");
+    asm volatile(
+        "rsm psr.ic;; srlz.d;;\n"
+        "mov cr.ifa = %0;;\n"
+        "mov cr.itir = %1;;\n"
+        "srlz.d;;\n"
+        "itr.d dtr[%2] = %3;;\n"
+        "ssm psr.ic;; srlz.d;; srlz.i;;\n"
+        : : "r"(va & ~0xFFFFULL), "r"(itir), "r"(slot), "r"(pte) : "memory");
+    asm volatile("mov rr[%0] = %1;; srlz.d;; srlz.i" : : "r"(reg_addr), "r"(old_rr) : "memory");
+}
+
+void vti_vhpt_hash(uint64_t va, uint64_t pta, uint64_t rr_val, uint64_t* out_iha, uint64_t* out_tag) {
+    const uint64_t reg_addr = va & (7ULL << 61);
+    uint64_t old_rr = 0, old_pta = 0, iha = 0, tag = 0;
+    asm volatile("mov %0 = rr[%1]" : "=r"(old_rr) : "r"(reg_addr));
+    asm volatile("mov %0 = cr.pta" : "=r"(old_pta));
+    asm volatile(
+        "mov rr[%2] = %3;;\n"
+        "mov cr.pta = %4;;\n"
+        "srlz.d;;\n"
+        "thash %0 = %5;;\n"
+        "ttag  %1 = %5;;\n"
+        : "=r"(iha), "=r"(tag)
+        : "r"(reg_addr), "r"(rr_val), "r"(pta), "r"(va)
+        : "memory");
+    asm volatile("mov cr.pta = %0;; mov rr[%1] = %2;; srlz.d;; srlz.i" : : "r"(old_pta), "r"(reg_addr), "r"(old_rr) : "memory");
+    if (out_iha) *out_iha = iha;
+    if (out_tag) *out_tag = tag;
+}
 
 void vti_tlb_insert(bool is_inst, uint64_t va, uint64_t pte, uint64_t ps_log2, uint64_t rr_val) {
     const uint64_t reg_addr = va & (7ULL << 61);
@@ -805,6 +847,10 @@ void init_vti_bsp() {
         .pal_vp_restore = vti_pal_vp_restore,
         .vti_enter = ia64_vti_enter,
         .service_host_irq = vti_service_host_irq,
+        .fpu_hi_load = ia64_vti_fpu_hi_load,
+        .fpu_hi_save = ia64_vti_fpu_hi_save,
+        .vhpt_pin = vti_vhpt_pin,
+        .vhpt_hash = vti_vhpt_hash,
     };
     g_vti.init(hw_ops, vmm_iva_pa, has_vti, static_cast<uint32_t>(r11), r9, r10);
     g_vti.counter_hz = 1000000000ULL;
@@ -819,6 +865,7 @@ void init_vti_bsp() {
         if (base_hz >= 1000000ULL) g_vti.counter_hz = base_hz;
     }
     g_vti.register_vpd_pool(g_vti_vpd_pool, reinterpret_cast<uintptr_t>(g_vti_vpd_pool), kVtiVpdPoolCount);
+    g_vti.register_vhpt_pool(&g_vti_vhpt_pool[0][0], reinterpret_cast<uintptr_t>(g_vti_vhpt_pool), kVtiVpdPoolCount);
     if (has_vti) {
         init_vti_cpu(0u);
         static constexpr char msg[] = "[hal-ia64] Intel VT-i hardware virtualization enabled\n";
