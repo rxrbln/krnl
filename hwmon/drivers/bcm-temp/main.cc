@@ -125,17 +125,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (!found) usr::exit(ring, 0);
 
     uint64_t dma_pa = 0;
-    uint64_t dma_va = 0;
-    abi::Sqe dma = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, 4096u, 0, 140);
-    dma.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
-    dma.aux[1] = reinterpret_cast<uintptr_t>(&dma_va);
-    if (usr::ring_call(ring, dma) != 0 || !dma_pa || !dma_va || dma_pa >= 0x40000000ULL) {
-        usr::exit(ring, 1);
-    }
+    uint8_t* dma_mem = nullptr;
+    if (!usr::dma_alloc_wc(ring, 4096u, uint64_t{1} << 30, dma_mem, dma_pa)) usr::exit(ring, 1);
 
     BcmMbox mbox{};
     mbox.mmio_va = static_cast<uintptr_t>(thermal_dev.mmio_va);
-    mbox.buf     = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(dma_va));
+    mbox.buf     = reinterpret_cast<volatile uint32_t*>(dma_mem);
     mbox.pa      = dma_pa;
     mbox.alias   = vc_ram_alias(thermal_dev.mmio_phys);
 

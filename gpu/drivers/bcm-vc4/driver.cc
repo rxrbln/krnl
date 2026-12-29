@@ -298,21 +298,16 @@ FbDev* probe_bcm_vc4(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
     }
 
     uint64_t dma_pa = 0;
-    uint64_t dma_va = 0;
-    abi::Sqe dma = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, kDmaTotalBytes, 0, 134);
-    dma.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
-    dma.aux[1] = reinterpret_cast<uintptr_t>(&dma_va);
-    if (usr::ring_call(ring, dma) != 0 || !dma_pa || !dma_va || dma_pa + kDmaTotalBytes > 0x40000000ULL) {
-        return nullptr;
-    }
+    uint8_t* dma_mem = nullptr;
+    if (!usr::dma_alloc_wc(ring, kDmaTotalBytes, uint64_t{1} << 30, dma_mem, dma_pa)) return nullptr;
 
     g_vc4 = BcmVc4Dev{};
     g_vc4.ring       = &ring;
     g_vc4.mbox_va    = static_cast<uintptr_t>(dev.mmio_va);
-    g_vc4.mbox_buf   = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(dma_va));
+    g_vc4.mbox_buf   = reinterpret_cast<volatile uint32_t*>(dma_mem);
     g_vc4.mbox_pa    = dma_pa;
     g_vc4.alias      = vc_ram_alias(dev.mmio_phys);
-    g_vc4.cursor_buf = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(dma_va) + kCursorOffBytes);
+    g_vc4.cursor_buf = reinterpret_cast<uint32_t*>(dma_mem + kCursorOffBytes);
     g_vc4.cursor_pa  = dma_pa + kCursorOffBytes;
     g_vc4.fb_phys    = info.fb_dma;
     g_vc4.virt_height = info.pitch ? static_cast<uint32_t>(info.mapped_bytes / info.pitch) : info.height;
