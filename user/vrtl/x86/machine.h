@@ -91,6 +91,7 @@ public:
     Pflash& pflash() { return _pflash; }
     FwCfg& fw_cfg() { return _fw_cfg; }
     bool boot_pflash(const char* path, bool read_only = true);
+    void disable_gameport() { _gameport = false; }
     void set_cycles(uint32_t per_ms) { _cycles_per_ms = per_ms; }
     uint32_t cycles_per_ms() const { return _cycles_per_ms; }
 
@@ -249,6 +250,7 @@ private:
     uint64_t _next_frame = kNever, _next_text_poll = 0;
     AtomicU64 _next_tick_ns{};
     uint32_t _tsc_khz = 0, _cycles_per_ms = 0;
+    bool _gameport = true;
     uint64_t _joy_start = 0;
     uint8_t _lpt_data = 0x80, _lpt_ctrl = 0x0C;
     KvmClock _clock;
