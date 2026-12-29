@@ -84,13 +84,15 @@ void test_crt_jit(bool compute) {
     media::SwVideoFilter sw;
     CHECK(sw.init(sp) && sw.apply(ds, s));
 
-    // Verify bezel corner is masked black
-    CHECK(dst_jit[0] == 0 && dst_jit[1] == 0 && dst_jit[2] == 0);
-    // Verify RGB phosphor triads at center row y=18, x=24,25,26
-    const size_t c0 = (18 * 48 + 24) * 4, c1 = (18 * 48 + 25) * 4, c2 = (18 * 48 + 26) * 4;
+    // Verify flat geometry: corner (0,0) is visible (no barrel distortion crop)
+    CHECK(dst_jit[0] > 100 && dst_jit[1] > 80 && dst_jit[2] > 80);
+    // Verify Trinitron RGB aperture-grille stripes at scanline center y=19, x=24,25,26
+    const size_t c0 = (19 * 48 + 24) * 4, c1 = (19 * 48 + 25) * 4, c2 = (19 * 48 + 26) * 4;
     CHECK(dst_jit[c0 + 0] > dst_jit[c0 + 1]);
     CHECK(dst_jit[c1 + 1] > dst_jit[c1 + 0]);
     CHECK(dst_jit[c2 + 2] > dst_jit[c2 + 1]);
+    // Verify Gaussian scanline modulation (row center y=19 brighter than row gap y=18)
+    CHECK(dst_jit[(19 * 48 + 25) * 4 + 1] > dst_jit[(18 * 48 + 25) * 4 + 1]);
     // Verify close agreement with SW reference across entire 48x36 frame (within +/-2 LSB rounding)
     int max_diff = 0;
     for (size_t i = 0; i < dst_jit.size(); ++i) {

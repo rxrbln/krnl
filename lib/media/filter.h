@@ -22,7 +22,7 @@ enum class FilterKind : uint8_t {
     Nearest,      // Crisp nearest-neighbor upscale
     Linear,       // Bilinear upscale
     Epx,          // EPX / Scale2x edge-preserving pixel-art upscaler
-    Crt,          // CRT emulation (curvature, beam-modulated scanlines, RGB phosphor mask, vignette)
+    Crt,          // Flat linear-light Trinitron CRT (Gaussian bloom scanlines, RGB aperture-grille mask, halation)
     CustomGlsl,   // Custom GLSL fragment or compute shader source
     CustomSpirv,  // Custom Vulkan SPIR-V fragment or compute binary
     Callback,     // Custom CPU / Rivr-JIT pixel-processing callback
@@ -95,8 +95,9 @@ inline void filter_default_params(FilterKind kind, float out[4]) {
         out[0] = 0.015f; out[1] = 0.0f; out[2] = 0.0f; out[3] = 0.0f;
         break;
     case FilterKind::Crt:
-        // p0 = barrel curvature, p1 = scanline depth, p2 = phosphor mask strength, p3 = brightness boost
-        out[0] = 0.10f; out[1] = 0.45f; out[2] = 0.22f; out[3] = 1.12f;
+        // p0 = scanline Gaussian hardness (PVM/Trinitron), p1 = aperture-grille mask strength,
+        // p2 = linear phosphor bloom/halation, p3 = brightness compensation boost
+        out[0] = 8.0f; out[1] = 0.30f; out[2] = 0.12f; out[3] = 1.18f;
         break;
     default:
         out[0] = out[1] = out[2] = out[3] = 0.0f;
@@ -249,36 +250,48 @@ inline const char* filter_fs_glsl(FilterKind kind) {
             "uniform sampler2D u_src;\n"
             "in vec4 v_coord;\n"
             "out vec4 frag_color;\n"
+            "vec3 sample_row_lin(float u_base, float v, float fx, float sdir_x, float umin, float umax) {\n"
+            "    vec3 cL = textureLod(u_src, vec2(clamp(u_base - sdir_x, umin, umax), v), 0.0).rgb;\n"
+            "    vec3 cC = textureLod(u_src, vec2(clamp(u_base,          umin, umax), v), 0.0).rgb;\n"
+            "    vec3 cR = textureLod(u_src, vec2(clamp(u_base + sdir_x, umin, umax), v), 0.0).rgb;\n"
+            "    cL *= cL; cC *= cC; cR *= cR;\n"
+            "    float dL = fx + 1.0, dC = fx, dR = fx - 1.0;\n"
+            "    float wL = exp2(-3.2 * dL * dL);\n"
+            "    float wC = exp2(-3.2 * dC * dC);\n"
+            "    float wR = exp2(-3.2 * dR * dR);\n"
+            "    return (cL * wL + cC * wC + cR * wR) / (wL + wC + wR);\n"
+            "}\n"
             "void main() {\n"
-            "    vec2 p = v_coord.xy * 2.0 - 1.0;\n"
-            "    vec2 p2 = p * p;\n"
-            "    vec2 curv = p * (1.0 + u_params.x * vec2(p2.y, p2.x));\n"
-            "    vec2 cuv = curv * 0.5 + 0.5;\n"
-            "    float edge = clamp(min(min(cuv.x, 1.0 - cuv.x), min(cuv.y, 1.0 - cuv.y)) * 64.0, 0.0, 1.0);\n"
-            "    float vig = clamp(1.0 - 0.18 * dot(curv, curv), 0.35, 1.0);\n"
+            "    vec2 sp = v_coord.xy * u_src_size.xy;\n"
+            "    vec2 cell = floor(sp);\n"
+            "    vec2 f = sp - cell - 0.5;\n"
             "    vec2 step_uv = u_src_size.zw * abs(u_src_rect.zw);\n"
             "    vec2 uv_min = min(u_src_rect.xy, u_src_rect.xy + u_src_rect.zw) + 0.5 * step_uv;\n"
             "    vec2 uv_max = max(u_src_rect.xy, u_src_rect.xy + u_src_rect.zw) - 0.5 * step_uv;\n"
-            "    vec2 tuv = clamp(u_src_rect.xy + clamp(cuv, 0.0, 1.0) * u_src_rect.zw, uv_min, uv_max);\n"
-            "    float dx = 0.5 * u_src_size.z * u_src_rect.z;\n"
-            "    vec3 L = textureLod(u_src, clamp(tuv - vec2(dx, 0.0), uv_min, uv_max), 0.0).rgb;\n"
-            "    vec3 C = textureLod(u_src, tuv, 0.0).rgb;\n"
-            "    vec3 R = textureLod(u_src, clamp(tuv + vec2(dx, 0.0), uv_min, uv_max), 0.0).rgb;\n"
-            "    vec3 col = 0.20 * L + 0.60 * C + 0.20 * R;\n"
-            "    col.r = mix(col.r, L.r, 0.12);\n"
-            "    col.b = mix(col.b, R.b, 0.12);\n"
-            "    float phase = fract(cuv.y * u_src_size.y) * 2.0 - 1.0;\n"
-            "    float beam = 1.0 - phase * phase;\n"
-            "    float luma = dot(col, vec3(0.299, 0.587, 0.114));\n"
-            "    float depth = u_params.y * (1.0 - 0.45 * luma);\n"
-            "    float scan = 1.0 - depth * (1.0 - beam);\n"
+            "    vec2 sdir = u_src_size.zw * u_src_rect.zw;\n"
+            "    vec2 uv_c = u_src_rect.xy + (cell + 0.5) * sdir;\n"
+            "    float v0 = clamp(uv_c.y, uv_min.y, uv_max.y);\n"
+            "    float ny = (f.y < 0.0) ? -1.0 : 1.0;\n"
+            "    float v1 = clamp(uv_c.y + ny * sdir.y, uv_min.y, uv_max.y);\n"
+            "    vec3 row0 = sample_row_lin(uv_c.x, v0, f.x, sdir.x, uv_min.x, uv_max.x);\n"
+            "    vec3 row1 = sample_row_lin(uv_c.x, v1, f.x, sdir.x, uv_min.x, uv_max.x);\n"
+            "    float luma0 = dot(row0, vec3(0.2126, 0.7152, 0.0722));\n"
+            "    float luma1 = dot(row1, vec3(0.2126, 0.7152, 0.0722));\n"
+            "    float hard = u_params.x;\n"
+            "    float h0 = mix(hard, hard * 0.45, luma0);\n"
+            "    float h1 = mix(hard, hard * 0.45, luma1);\n"
+            "    float dy1 = f.y - ny;\n"
+            "    float w0 = exp2(-h0 * f.y * f.y);\n"
+            "    float w1 = exp2(-h1 * dy1 * dy1);\n"
+            "    vec3 lin = row0 * w0 + row1 * w1;\n"
+            "    lin += u_params.z * mix(row0, 0.5 * (row0 + row1), abs(f.y));\n"
             "    float gx = floor(v_coord.z);\n"
             "    float triad = gx - 3.0 * floor(gx / 3.0);\n"
-            "    float m = u_params.z;\n"
+            "    float m = u_params.y;\n"
             "    float hi = 1.0 + m;\n"
             "    float lo = 1.0 - 0.5 * m;\n"
             "    vec3 mask = (triad < 0.5) ? vec3(hi, lo, lo) : (triad < 1.5) ? vec3(lo, hi, lo) : vec3(lo, lo, hi);\n"
-            "    vec3 rgb = clamp(col * scan * mask * vig * u_params.w * edge, 0.0, 1.0);\n"
+            "    vec3 rgb = sqrt(clamp(lin * mask * u_params.w, 0.0, 1.0));\n"
             "    frag_color = vec4(rgb, 1.0);\n"
             "}\n";
     default:
@@ -374,41 +387,53 @@ inline const char* filter_cs_glsl(FilterKind kind) {
             "};\n"
             "layout(binding = 0) uniform sampler2D u_src;\n"
             "layout(rgba8, binding = 0) writeonly uniform image2D u_dst;\n"
+            "vec3 sample_row_lin(float u_base, float v, float fx, float sdir_x, float umin, float umax) {\n"
+            "    vec3 cL = textureLod(u_src, vec2(clamp(u_base - sdir_x, umin, umax), v), 0.0).rgb;\n"
+            "    vec3 cC = textureLod(u_src, vec2(clamp(u_base,          umin, umax), v), 0.0).rgb;\n"
+            "    vec3 cR = textureLod(u_src, vec2(clamp(u_base + sdir_x, umin, umax), v), 0.0).rgb;\n"
+            "    cL *= cL; cC *= cC; cR *= cR;\n"
+            "    float dL = fx + 1.0, dC = fx, dR = fx - 1.0;\n"
+            "    float wL = exp2(-3.2 * dL * dL);\n"
+            "    float wC = exp2(-3.2 * dC * dC);\n"
+            "    float wR = exp2(-3.2 * dR * dR);\n"
+            "    return (cL * wL + cC * wC + cR * wR) / (wL + wC + wR);\n"
+            "}\n"
             "void main() {\n"
             "    uvec2 gid = gl_GlobalInvocationID.xy;\n"
             "    if (float(gid.x) >= u_clip_size.x || float(gid.y) >= u_clip_size.y) return;\n"
             "    vec2 dst_local = vec2(u_dst_clip.x - u_dst_clip.z + float(gid.x) + 0.5,\n"
             "                          u_dst_clip.y - u_dst_clip.w + float(gid.y) + 0.5);\n"
             "    vec2 uv = dst_local * u_dst_size.zw;\n"
-            "    vec2 p = uv * 2.0 - 1.0;\n"
-            "    vec2 p2 = p * p;\n"
-            "    vec2 curv = p * (1.0 + u_params.x * vec2(p2.y, p2.x));\n"
-            "    vec2 cuv = curv * 0.5 + 0.5;\n"
-            "    float edge = clamp(min(min(cuv.x, 1.0 - cuv.x), min(cuv.y, 1.0 - cuv.y)) * 64.0, 0.0, 1.0);\n"
-            "    float vig = clamp(1.0 - 0.18 * dot(curv, curv), 0.35, 1.0);\n"
+            "    vec2 sp = uv * u_src_size.xy;\n"
+            "    vec2 cell = floor(sp);\n"
+            "    vec2 f = sp - cell - 0.5;\n"
             "    vec2 step_uv = u_src_size.zw * abs(u_src_rect.zw);\n"
             "    vec2 uv_min = min(u_src_rect.xy, u_src_rect.xy + u_src_rect.zw) + 0.5 * step_uv;\n"
             "    vec2 uv_max = max(u_src_rect.xy, u_src_rect.xy + u_src_rect.zw) - 0.5 * step_uv;\n"
-            "    vec2 tuv = clamp(u_src_rect.xy + clamp(cuv, 0.0, 1.0) * u_src_rect.zw, uv_min, uv_max);\n"
-            "    float dx = 0.5 * u_src_size.z * u_src_rect.z;\n"
-            "    vec3 L = textureLod(u_src, clamp(tuv - vec2(dx, 0.0), uv_min, uv_max), 0.0).rgb;\n"
-            "    vec3 C = textureLod(u_src, tuv, 0.0).rgb;\n"
-            "    vec3 R = textureLod(u_src, clamp(tuv + vec2(dx, 0.0), uv_min, uv_max), 0.0).rgb;\n"
-            "    vec3 col = 0.20 * L + 0.60 * C + 0.20 * R;\n"
-            "    col.r = mix(col.r, L.r, 0.12);\n"
-            "    col.b = mix(col.b, R.b, 0.12);\n"
-            "    float phase = fract(cuv.y * u_src_size.y) * 2.0 - 1.0;\n"
-            "    float beam = 1.0 - phase * phase;\n"
-            "    float luma = dot(col, vec3(0.299, 0.587, 0.114));\n"
-            "    float depth = u_params.y * (1.0 - 0.45 * luma);\n"
-            "    float scan = 1.0 - depth * (1.0 - beam);\n"
+            "    vec2 sdir = u_src_size.zw * u_src_rect.zw;\n"
+            "    vec2 uv_c = u_src_rect.xy + (cell + 0.5) * sdir;\n"
+            "    float v0 = clamp(uv_c.y, uv_min.y, uv_max.y);\n"
+            "    float ny = (f.y < 0.0) ? -1.0 : 1.0;\n"
+            "    float v1 = clamp(uv_c.y + ny * sdir.y, uv_min.y, uv_max.y);\n"
+            "    vec3 row0 = sample_row_lin(uv_c.x, v0, f.x, sdir.x, uv_min.x, uv_max.x);\n"
+            "    vec3 row1 = sample_row_lin(uv_c.x, v1, f.x, sdir.x, uv_min.x, uv_max.x);\n"
+            "    float luma0 = dot(row0, vec3(0.2126, 0.7152, 0.0722));\n"
+            "    float luma1 = dot(row1, vec3(0.2126, 0.7152, 0.0722));\n"
+            "    float hard = u_params.x;\n"
+            "    float h0 = mix(hard, hard * 0.45, luma0);\n"
+            "    float h1 = mix(hard, hard * 0.45, luma1);\n"
+            "    float dy1 = f.y - ny;\n"
+            "    float w0 = exp2(-h0 * f.y * f.y);\n"
+            "    float w1 = exp2(-h1 * dy1 * dy1);\n"
+            "    vec3 lin = row0 * w0 + row1 * w1;\n"
+            "    lin += u_params.z * mix(row0, 0.5 * (row0 + row1), abs(f.y));\n"
             "    float gx = floor(dst_local.x);\n"
             "    float triad = gx - 3.0 * floor(gx / 3.0);\n"
-            "    float m = u_params.z;\n"
+            "    float m = u_params.y;\n"
             "    float hi = 1.0 + m;\n"
             "    float lo = 1.0 - 0.5 * m;\n"
             "    vec3 mask = (triad < 0.5) ? vec3(hi, lo, lo) : (triad < 1.5) ? vec3(lo, hi, lo) : vec3(lo, lo, hi);\n"
-            "    vec3 rgb = clamp(col * scan * mask * vig * u_params.w * edge, 0.0, 1.0);\n"
+            "    vec3 rgb = sqrt(clamp(lin * mask * u_params.w, 0.0, 1.0));\n"
             "    imageStore(u_dst, ivec2(int(u_dst_clip.x) + int(gid.x), int(u_dst_clip.y) + int(gid.y)), vec4(rgb, 1.0));\n"
             "}\n";
     default:
@@ -546,11 +571,11 @@ inline bool parse_filter_spec(std::string_view text, FilterSpec& out,
     } else if (lower_eq(text, "epx") || lower_eq(text, "scale2x")) {
         out.kind = FilterKind::Epx;
         out.name = "epx";
-    } else if (lower_eq(text, "crt")) {
+    } else if (lower_eq(text, "crt") || lower_eq(text, "trinitron")) {
         out.kind = FilterKind::Crt;
         out.name = "crt";
-        out.linear_src = true;
-        out.full_frame = true;
+        out.linear_src = false;
+        out.full_frame = false;
     } else if (const FilterSpec* reg = FilterRegistry::global().find(text)) {
         out = *reg;
     } else if (file_loader) {
@@ -788,57 +813,63 @@ public:
             return true;
         }
         if (spec_.kind == FilterKind::Crt) {
-            const float curv_k = fp.p0, scan_k = fp.p1, mask_k = fp.p2, boost = fp.p3;
-            const float dx = 0.5f * fp.inv_src_w;
+            const float hard = fp.p0, mask_k = fp.p1, bloom_k = fp.p2, boost = fp.p3;
             const float hi = 1.0f + mask_k;
             const float lo = 1.0f - 0.5f * mask_k;
+            const int32_t max_x = static_cast<int32_t>(src.width) - 1;
+            const int32_t max_y = static_cast<int32_t>(src.height) - 1;
+            auto sample_row = [&](int32_t cx, uint32_t cy, float fx, float out[3]) {
+                const uint32_t lx = static_cast<uint32_t>(cx > 0 ? cx - 1 : 0);
+                const uint32_t mx = static_cast<uint32_t>(std::clamp(cx, 0, max_x));
+                const uint32_t rx = static_cast<uint32_t>(cx < max_x ? cx + 1 : max_x);
+                float cL[3], cC[3], cR[3];
+                detail::unpack_pixel(src, lx, cy, cL);
+                detail::unpack_pixel(src, mx, cy, cC);
+                detail::unpack_pixel(src, rx, cy, cR);
+                const float dL = fx + 1.0f, dC = fx, dR = fx - 1.0f;
+                const float wL = std::exp2(-3.2f * dL * dL);
+                const float wC = std::exp2(-3.2f * dC * dC);
+                const float wR = std::exp2(-3.2f * dR * dR);
+                const float inv = 1.0f / (wL + wC + wR);
+                for (int k = 0; k < 3; ++k) {
+                    out[k] = (cL[k] * cL[k] * wL + cC[k] * cC[k] * wC + cR[k] * cR[k] * wR) * inv;
+                }
+            };
             for (uint32_t y = 0; y < dst.height; ++y) {
-                const float v = (static_cast<float>(y) + 0.5f) * fp.inv_dst_h;
-                const float py = v * 2.0f - 1.0f;
-                const float py2 = py * py;
+                const float sy = (static_cast<float>(y) + 0.5f) * fp.inv_dst_h * fp.src_h;
+                const int32_t cy = std::clamp(static_cast<int32_t>(std::floor(sy)), 0, max_y);
+                const float fy = (sy - static_cast<float>(cy)) - 0.5f;
+                const int32_t ny = fy < 0.0f ? -1 : 1;
+                const uint32_t y0 = static_cast<uint32_t>(cy);
+                const uint32_t y1 = static_cast<uint32_t>(std::clamp(cy + ny, 0, max_y));
+                const float dy1 = fy - static_cast<float>(ny);
+                const float afy = std::fabs(fy);
                 for (uint32_t x = 0; x < dst.width; ++x) {
-                    const float u = (static_cast<float>(x) + 0.5f) * fp.inv_dst_w;
-                    const float px = u * 2.0f - 1.0f;
-                    const float px2 = px * px;
-                    const float cx = px * (1.0f + curv_k * py2);
-                    const float cy = py * (1.0f + curv_k * px2);
-                    const float cu = cx * 0.5f + 0.5f;
-                    const float cv = cy * 0.5f + 0.5f;
-                    const float edge = std::clamp(std::min(std::min(cu, 1.0f - cu), std::min(cv, 1.0f - cv)) * 64.0f, 0.0f, 1.0f);
-                    if (edge <= 0.0f) {
-                        const float blk[3] = {0.0f, 0.0f, 0.0f};
-                        detail::pack_pixel(dst, x, y, blk);
-                        continue;
-                    }
-                    const float vig = std::clamp(1.0f - 0.18f * (cx * cx + cy * cy), 0.35f, 1.0f);
-                    float L[3], C[3], R[3];
-                    detail::sample_linear(src, cu - dx, cv, L);
-                    detail::sample_linear(src, cu, cv, C);
-                    detail::sample_linear(src, cu + dx, cv, R);
-                    float col[3] = {
-                        0.20f * L[0] + 0.60f * C[0] + 0.20f * R[0],
-                        0.20f * L[1] + 0.60f * C[1] + 0.20f * R[1],
-                        0.20f * L[2] + 0.60f * C[2] + 0.20f * R[2],
-                    };
-                    col[0] = col[0] + (L[0] - col[0]) * 0.12f;
-                    col[2] = col[2] + (R[2] - col[2]) * 0.12f;
-                    const float sy = cv * fp.src_h;
-                    const float phase = (sy - std::floor(sy)) * 2.0f - 1.0f;
-                    const float beam = 1.0f - phase * phase;
-                    const float luma = col[0] * 0.299f + col[1] * 0.587f + col[2] * 0.114f;
-                    const float scan = 1.0f - (scan_k * (1.0f - 0.45f * luma)) * (1.0f - beam);
+                    const float sx = (static_cast<float>(x) + 0.5f) * fp.inv_dst_w * fp.src_w;
+                    const int32_t cx = std::clamp(static_cast<int32_t>(std::floor(sx)), 0, max_x);
+                    const float fx = (sx - static_cast<float>(cx)) - 0.5f;
+                    float row0[3], row1[3];
+                    sample_row(cx, y0, fx, row0);
+                    sample_row(cx, y1, fx, row1);
+                    const float luma0 = row0[0] * 0.2126f + row0[1] * 0.7152f + row0[2] * 0.0722f;
+                    const float luma1 = row1[0] * 0.2126f + row1[1] * 0.7152f + row1[2] * 0.0722f;
+                    const float h0 = hard + (hard * 0.45f - hard) * luma0;
+                    const float h1 = hard + (hard * 0.45f - hard) * luma1;
+                    const float w0 = std::exp2(-h0 * fy * fy);
+                    const float w1 = std::exp2(-h1 * dy1 * dy1);
                     const uint32_t triad = x % 3u;
                     const float mask[3] = {
                         triad == 0u ? hi : lo,
                         triad == 1u ? hi : lo,
                         triad == 2u ? hi : lo,
                     };
-                    const float gain = scan * vig * boost * edge;
-                    const float out[3] = {
-                        std::clamp(col[0] * gain * mask[0], 0.0f, 1.0f),
-                        std::clamp(col[1] * gain * mask[1], 0.0f, 1.0f),
-                        std::clamp(col[2] * gain * mask[2], 0.0f, 1.0f),
-                    };
+                    float out[3];
+                    for (int k = 0; k < 3; ++k) {
+                        const float avg = 0.5f * (row0[k] + row1[k]);
+                        const float halo = row0[k] + (avg - row0[k]) * afy;
+                        const float lin = (row0[k] * w0 + row1[k] * w1 + bloom_k * halo) * mask[k] * boost;
+                        out[k] = std::sqrt(std::clamp(lin, 0.0f, 1.0f));
+                    }
                     detail::pack_pixel(dst, x, y, out);
                 }
             }

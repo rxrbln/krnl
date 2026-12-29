@@ -447,7 +447,7 @@ void test_postproc_filters() {
     CHECK(px_r(dst, 2, 3) == 0);   // bottom-left stays black
     CHECK(px_r(dst, 3, 3) == 0);   // bottom-right stays black
 
-    // 3. CRT emulation: solid bright gray 16x12 -> 48x36
+    // 3. Flat linear-light Trinitron CRT emulation: solid bright gray 16x12 -> 48x36
     media::VideoFrame crt_src;
     crt_src.width = 16; crt_src.height = 12; crt_src.format = media::PixelFormat::Rgba8;
     crt_src.rgba.resize(16 * 12 * 4);
@@ -458,19 +458,19 @@ void test_postproc_filters() {
         crt_src.rgba[i * 4 + 3] = 255;
     }
     media::SwVideoFilter crt;
-    CHECK(media::parse_filter_spec("crt", sp) && crt.init(sp));
+    CHECK(media::parse_filter_spec("trinitron", sp) && sp.kind == media::FilterKind::Crt && !sp.full_frame && crt.init(sp));
     media::VideoFrame crt_dst;
     CHECK(crt.apply_frame(crt_src, crt_dst, 48, 36));
-    // Curvature overscan mask darkens extreme corner (0,0) vs bright center
-    CHECK(px_r(crt_dst, 0, 0) == 0);
-    // Center RGB phosphor triads: x=24 (24%3==0 -> R boost), x=25 (G boost), x=26 (B boost)
-    const size_t c0 = (18 * 48 + 24) * 4, c1 = (18 * 48 + 25) * 4, c2 = (18 * 48 + 26) * 4;
-    CHECK(crt_dst.rgba[c0 + 0] > crt_dst.rgba[c0 + 1]); // R triad
-    CHECK(crt_dst.rgba[c1 + 1] > crt_dst.rgba[c1 + 0]); // G triad
-    CHECK(crt_dst.rgba[c2 + 2] > crt_dst.rgba[c2 + 1]); // B triad
-    // Scanline modulation: center of source row (y=19, fract=0.5) brighter than row edge (y=18, fract=0.167)
-    const uint32_t l_edge = crt_dst.rgba[(18 * 48 + 24) * 4 + 1];
-    const uint32_t l_mid  = crt_dst.rgba[(19 * 48 + 24) * 4 + 1];
+    // Flat geometry: corner (0,0) is NOT blacked out by barrel distortion
+    CHECK(px_r(crt_dst, 0, 0) > 100);
+    // Trinitron vertical RGB aperture-grille stripes: x=24 (R), x=25 (G), x=26 (B)
+    const size_t c0 = (19 * 48 + 24) * 4, c1 = (19 * 48 + 25) * 4, c2 = (19 * 48 + 26) * 4;
+    CHECK(crt_dst.rgba[c0 + 0] > crt_dst.rgba[c0 + 1]); // R stripe
+    CHECK(crt_dst.rgba[c1 + 1] > crt_dst.rgba[c1 + 0]); // G stripe
+    CHECK(crt_dst.rgba[c2 + 2] > crt_dst.rgba[c2 + 1]); // B stripe
+    // Gaussian scanline profile: center of source row (y=19, f.y=0) brighter than inter-scanline gap (y=18, f.y=-1/3)
+    const uint32_t l_edge = crt_dst.rgba[(18 * 48 + 25) * 4 + 1];
+    const uint32_t l_mid  = crt_dst.rgba[(19 * 48 + 25) * 4 + 1];
     CHECK(l_mid > l_edge);
 
     // 4. Custom shared callback filter registered in FilterRegistry
