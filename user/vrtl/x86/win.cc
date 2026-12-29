@@ -737,7 +737,7 @@ void Win::invoke_callback(abi::x86::VmRegs& regs, uint32_t fn_va, const uint32_t
     const uint32_t sp_cur = static_cast<uint32_t>(regs.rsp);
     const uint32_t need = (n_args + 1u) * 4u;
     if (sp_cur < need || !gptr(sp_cur - need, need)) return;
-    _cb_frames.push_back({static_cast<uint32_t>(regs.rip), sp_cur, static_cast<uint32_t>(regs.rax), preserve_eax,
+    _cb_frames.push_back({0, static_cast<uint32_t>(regs.rip), sp_cur, static_cast<uint32_t>(regs.rax), preserve_eax,
                           fn_va,
                           n_args > 0 ? args[0] : 0u,
                           n_args > 1 ? args[1] : 0u,
@@ -1314,12 +1314,51 @@ void Win::exit_current_thread(Machine& machine, abi::x86::VmRegs& regs, uint32_t
     }
 }
 
+// First-chance x86 SEH for invalid instructions and access faults. The registration record is
+// linked from FS:[0]. Put EXCEPTION_RECORD and CONTEXT on the guest stack.
+bool Win::user_exception(abi::x86::VmRegs& r, uint32_t code, uint32_t address) {
+    const uint32_t frame = rd32(static_cast<uint32_t>(r.fs.base));
+    if (!_cb_frames.empty() && _cb_frames.back().exception_context && _cb_frames.back().arg1 == frame && _cb_frames.back().saved_rip == r.rip) {
+        return false;
+    }
+    if (!frame || !gptr(frame, 8) || r.rsp < 1024 || _cb_frames.size() >= 256) return false;
+    const uint32_t handler = rd32(frame + 4);
+    const uint32_t record = (static_cast<uint32_t>(r.rsp) - 896) & ~15u;
+    if (!handler || !gptr(handler, 1) || !gptr(record - 20, 916)) return false;
+    memset(gptr(record, 896), 0, 896);
+    wr32(record, code);
+    if (code == 0xc0000005u) {
+        wr32(record + 16, 2);
+        wr32(record + 24, address);
+    }
+    wr32(record + 12, r.rip);
+    const uint32_t c = record + 80;
+    wr32(c, 0x10007);
+    const uint64_t fields[] = {r.gs.selector, r.fs.selector, r.es.selector, r.ds.selector,
+        r.rdi, r.rsi, r.rbx, r.rdx, r.rcx, r.rax, r.rbp, r.rip, r.cs.selector, r.rflags, r.rsp, r.ss.selector};
+    for (unsigned i = 0; i < 16; ++i) wr32(c + 140 + 4 * i, static_cast<uint32_t>(fields[i]));
+    const uint32_t args[] = {record, frame, c, 0};
+    r.rsp = record;
+    invoke_callback(r, handler, args, 4, false);
+    _cb_frames.back().exception_context = c;
+    return true;
+}
+
 bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/) {
     const uint32_t id = static_cast<uint32_t>(regs.rax);
     if (id == kApiCallbackReturn) {
         if (_cb_frames.empty()) {
             machine.stop(Machine::Stop::kPowerOff);
             return false;
+        }
+        if (const uint32_t c = _cb_frames.back().exception_context) {
+            _cb_frames.pop_back();
+            if (static_cast<uint32_t>(regs.rcx) != 0) return false;
+            regs.rdi = rd32(c + 156); regs.rsi = rd32(c + 160); regs.rbx = rd32(c + 164);
+            regs.rdx = rd32(c + 168); regs.rcx = rd32(c + 172); regs.rax = rd32(c + 176);
+            regs.rbp = rd32(c + 180); regs.rip = rd32(c + 184); regs.rsp = rd32(c + 196);
+            regs.rflags = (regs.rflags & ~0xcd5ull) | (rd32(c + 192) & 0xcd5u);
+            return true;
         }
         const CallbackFrame f = _cb_frames.back();
         _cb_frames.pop_back();

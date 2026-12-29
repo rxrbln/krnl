@@ -532,6 +532,16 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now) {
         r.exit.irq_ready = 0;
         return fault(r, static_cast<uint32_t>(ex.mmio_gpa), static_cast<uint32_t>(ex.vendor_info1));
     case abi::kVmExitVendor:
+        if (firmware && _vm.caps().backend == abi::kVmBackendNone) {
+            uint32_t addr = 0;
+            const bool read = _interpreter.take_read_fault(addr);
+            const bool fetch = firmware->linux_user() && ex.vendor_info1 >= firmware->user_arena_size();
+            if (fetch) addr = static_cast<uint32_t>(ex.vendor_info1);
+            const bool ud = ex.vendor_code == 0x0b0f || (ex.vendor_code & 0x38ff) == 0x38ff;
+            abi::x86::VmRegs regs{};
+            if ((read || fetch || ud) && get_regs(regs) &&
+                firmware->user_exception(regs, ud ? 0xc000001du : 0xc0000005u, addr)) return set_regs(regs);
+        }
         now = 0;
         if (_vm.caps().backend == abi::kVmBackendVm86 && ex.vendor_code == kVecGp && _interpreter.run(until)) {
             r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
