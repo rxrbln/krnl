@@ -758,6 +758,7 @@ struct Fat32Fs : Geometry {
             for (uint32_t i = 0; i < n; ++i) p[in % 512u + i] = 0;
             cache.mark_dirty(slot);
             loc.size += n;
+            loc.tail_clus = c;
         }
         if (size == 0u) {
             if (loc.first_clus >= 2u) free_chain(loc.first_clus);
