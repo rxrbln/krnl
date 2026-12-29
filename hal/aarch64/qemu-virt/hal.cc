@@ -596,6 +596,17 @@ void init_boot_screen() {
 
 // MMU, data and instruction cache; programs may read the cache geometry (UCT) and maintain code they wrote (UCI)
 constexpr uint64_t kSctlrOn = (1ULL << 0) | (1ULL << 2) | (1ULL << 12) | (1ULL << 15) | (1ULL << 26);
+constexpr uint64_t kSctlrSpan = 1ULL << 23; // exceptions leave PSTATE.PAN alone
+
+// With PAN (ID_AA64MMFR1_EL1, Armv8.1) the kernel cannot use a user address by accident: it copies through its own map.
+void sctlr_on() {
+    uint64_t sctlr, mmfr1;
+    asm volatile("mrs %0, sctlr_el1; mrs %1, id_aa64mmfr1_el1" : "=r"(sctlr), "=r"(mmfr1));
+    const bool pan = ((mmfr1 >> 20) & 0xFu) != 0;
+    if (pan) sctlr &= ~kSctlrSpan;
+    asm volatile("msr sctlr_el1, %0; isb" : : "r"(sctlr | kSctlrOn) : "memory");
+    if (pan) asm volatile(".inst 0xd500419f"); // msr pan, #1
+}
 
 // 16-bit ASIDs (TCR.AS) when ID_AA64MMFR0_EL1.ASIDBits reports them.
 uint64_t kernel_tcr() {
@@ -652,11 +663,7 @@ void init_aarch64_mmu() {
     asm volatile("msr ttbr0_el1, %0" : : "r"(ptr_phys(&g_kern_l1[0])));
     asm volatile("msr ttbr1_el1, %0" : : "r"(ptr_phys(&g_direct_l0[0])));
     asm volatile("tlbi vmalle1; dsb ish; isb" ::: "memory");
-
-    uint64_t sctlr;
-    asm volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
-    sctlr |= kSctlrOn;
-    asm volatile("msr sctlr_el1, %0" : : "r"(sctlr));
+    sctlr_on();
     const uint64_t cpacr = (3ULL << 20); // FPEN = 0b11: enable EL0/EL1 hardware FP/SIMD
     asm volatile("msr cpacr_el1, %0; isb" : : "r"(cpacr) : "memory");
 }
@@ -2252,10 +2259,7 @@ extern "C" [[noreturn]] void hal_secondary_main(Cpu* cpu, uint64_t el2) {
     asm volatile("msr tcr_el1, %0" : : "r"(tcr));
     asm volatile("msr ttbr0_el1, %0" : : "r"(ptr_phys(&g_kern_l1[0])));
     asm volatile("msr ttbr1_el1, %0; isb" : : "r"(ptr_phys(&g_direct_l0[0])));
-    uint64_t sctlr;
-    asm volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
-    sctlr |= kSctlrOn;
-    asm volatile("msr sctlr_el1, %0; isb" : : "r"(sctlr));
+    sctlr_on();
     const uint64_t cpacr = (3ULL << 20); // FPEN = 0b11: enable EL0/EL1 hardware FP/SIMD
     asm volatile("msr cpacr_el1, %0; isb" : : "r"(cpacr) : "memory");
 
