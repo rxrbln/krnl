@@ -1492,6 +1492,12 @@ bool pci_class_allowed(const PciDevice& d, uint32_t caps) {
     return (caps & (want | abi::kCapSuper)) != 0;
 }
 
+// A device belongs to its driver, one without a driver to all servers with the right for its class.
+bool pci_allowed(const PciDevice& d, const Task& t) {
+    if (d.owner_pid != 0) return d.owner_pid == t.pid || (t.caps & abi::kCapSuper) != 0;
+    return pci_class_allowed(d, t.caps);
+}
+
 bool task_owns_pci_dev(uint32_t tid, uint32_t match_irq) {
     if (tid == 0) return false;
     for (size_t i = 0; i < g_pci_devs.size(); ++i) {

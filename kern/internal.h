@@ -1693,6 +1693,7 @@ int32_t scanout_frame(Task* t, const abi::Sqe& sqe);
 int32_t dt_prop_op(Task* t, const abi::Sqe& sqe);
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe);
 bool pci_class_allowed(const PciDevice& d, uint32_t caps);
+bool pci_allowed(const PciDevice& d, const Task& t);
 bool task_owns_pci_dev(uint32_t tid, uint32_t match_irq = 0);
 bool full_port_io(const Task* t);
 void pci_io_bars(PciDevice& d, uint32_t pid, bool allow);

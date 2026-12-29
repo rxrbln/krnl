@@ -626,15 +626,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
             if (!d.removed && d.bus == bus && d.slot == slot && d.func == func) {
                 const bool hwmon_bridge = (sqe.op_flags == 4 && d.cls == abi::kPciClassBridge && d.sub == 0x00u &&
                                            (t->caps & abi::kCapHwmon) != 0);
-                if (d.owner_pid != 0 && d.owner_pid != t->pid && (t->caps & abi::kCapSuper) == 0 && !hwmon_bridge) {
-                    return abi::kErrPerm;
-                }
-                const bool allowed =
-                    pci_class_allowed(d, t->caps) || (d.owner_pid != 0 && d.owner_pid == t->pid) ||
-                    hwmon_bridge;
-                if (!allowed) {
-                    return abi::kErrPerm;
-                }
+                if (!pci_allowed(d, *t) && !hwmon_bridge) return abi::kErrPerm;
                 if (sqe.op_flags == 3 && is_console_panel_dev(d)) panel.takeover();
                 if (sqe.op_flags == abi::kDevMapPciDmaOn) return pci_start_dma(g_pci_devs[i]);
                 if (sqe.op_flags == 4) {
@@ -871,9 +863,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         for (size_t i = 0; i < g_pci_devs.size(); ++i) {
             PciDevice& d = g_pci_devs[i];
             if (d.removed || d.bus != ((bdf >> 8) & 0xFFu) || d.slot != ((bdf >> 3) & 0x1Fu) || d.func != (bdf & 0x7u)) continue;
-            const bool owner_ok = (d.owner_pid == 0 || d.owner_pid == t->pid || (t->caps & abi::kCapSuper) != 0);
-            const bool allowed = owner_ok && (pci_class_allowed(d, t->caps) || (d.owner_pid != 0 && d.owner_pid == t->pid));
-            if (!allowed) return abi::kErrPerm;
+            if (!pci_allowed(d, *t)) return abi::kErrPerm;
             if (d.intx_irq == 0) return abi::kErrNoEnt;
             if (d.msi_enabled) {
                 if (d.msi_cap >= 0x40u && d.msi_cap <= 0xF0u) {

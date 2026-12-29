@@ -105,8 +105,7 @@ int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
         for (size_t i = 0; i < g_pci_devs.size(); ++i) {
             const PciDevice& d = g_pci_devs[i];
             if (d.removed || d.irq != irq) continue;
-            const bool owner_ok = (d.owner_pid == 0 || d.owner_pid == t->pid || (t->caps & abi::kCapSuper) != 0);
-            if (owner_ok && pci_class_allowed(d, t->caps)) {
+            if (pci_allowed(d, *t)) {
                 irq_allowed = true;
                 break;
             }

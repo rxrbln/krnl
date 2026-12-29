@@ -2352,13 +2352,8 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                     const int32_t rc = pci_set_power_state(d, dstate);
                     return rc == abi::kErrOk ? static_cast<int32_t>(n) : rc;
                 }
-                const bool dev_allowed =
-                    pci_class_allowed(d, t->caps) || (d.owner_pid != 0 && d.owner_pid == t->pid) ||
-                    ((t->caps & (kCapServer | kCapSpawn)) == (kCapServer | kCapSpawn));
-                if (!dev_allowed) return abi::kErrPerm;
-                if (is_bind && d.owner_pid != 0 && d.owner_pid != t->pid && (t->caps & abi::kCapSuper) == 0) {
-                    return abi::kErrPerm;
-                }
+                const bool manager = (t->caps & (kCapServer | kCapSpawn)) == (kCapServer | kCapSpawn);
+                if (!pci_allowed(d, *t) && (!manager || (is_bind && d.owner_pid != 0))) return abi::kErrPerm;
                 if (is_unbind) {
                     if (d.owner_pid != 0 && d.owner_pid != t->pid && (t->caps & abi::kCapSuper) == 0) {
                         return abi::kErrPerm;
