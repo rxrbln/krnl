@@ -667,10 +667,15 @@ struct AmdSvm {
 
     // Runs the guest up to an exit for the caller. Host interrupts stay pending until the host enables them.
     bool run(Vcpu& v, uint32_t cpu, CpuAsids& asids, uint64_t host_vmcb_pa, bool& host_saved,
-             uint64_t host_fs_base, uint64_t host_kgs_base, bool has_fsgsbase, abi::VmRun* io, uint64_t* hw_xcr0 = nullptr) {
+             uint64_t host_fs_base, uint64_t host_kgs_base, bool has_fsgsbase, abi::VmRun* io,
+             uint64_t tsc_offset = 0, uint64_t* hw_xcr0 = nullptr) {
         auto* vmcb = at<SvmVmcb>(v.vmcb_pa);
         v.mmio_cached_len = 0;
         io->exit_flags = 0;
+        if (vmcb->tsc_offset != tsc_offset) {
+            vmcb->tsc_offset = tsc_offset;
+            v.dirty |= kCleanI;
+        }
         const bool irqchip = v.vm->irqchip.enabled;
         auto irq_ready = [&] { return (vmcb->rflags & hw::kEflagsIf) != 0 && (vmcb->interrupt_shadow & kShadow) == 0 && v.pending == 0; };
 

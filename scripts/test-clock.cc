@@ -158,9 +158,19 @@ void test_compare(int64_t skew, bool in_step) {
     c.start(kRealHz);
     const uint64_t before = c.now();
     c.expect_cpu();
-    std::thread ap([&] { t_skew = skew; c.compare(false); });
+    uint64_t offset = 0;
+    std::thread ap([&] { t_skew = skew; offset = c.compare(false); });
     c.compare(true);
     ap.join();
+    CHECK(in_step ? offset == 0 : llabs(static_cast<int64_t>(offset + skew)) < 300'000);
+    if (!in_step) {
+        // The first AP forced HPET fallback. A later AP can have a different skew.
+        c.expect_cpu();
+        std::thread next([&] { t_skew = -skew; offset = c.compare(false); });
+        c.compare(true);
+        next.join();
+        CHECK(llabs(static_cast<int64_t>(offset - skew)) < 300'000);
+    }
     if (!source_is(c, in_step ? "tsc" : "hpet")) ++g_failed, printf("FAIL compare skew=%lld: %s\n", static_cast<long long>(skew), c.source());
     const uint64_t after = c.now();
     CHECK(after >= before && after - before < 3 * kRealHz);

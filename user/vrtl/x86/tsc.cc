@@ -4,13 +4,22 @@
 
 #include "clock.h"
 
+#include "abi/vdso.h"
 #include "libc/poll.h"
 
 namespace vrtl {
 
 #if defined(__x86_64__) || defined(__i386__)
+static const auto* const offsets = reinterpret_cast<const abi::VdsoTscOffsets*>(abi::kVdsoClockAddr + abi::kVdsoTscOffset);
+
 uint64_t rdtsc() {
     uint32_t lo, hi;
+    if (__atomic_load_n(&offsets->enabled, __ATOMIC_ACQUIRE)) {
+        uint32_t cpu;
+        asm volatile("rdtscp" : "=a"(lo), "=d"(hi), "=c"(cpu) : : "memory");
+        const uint64_t offset = cpu < sizeof(offsets->cycles) / sizeof(uint64_t) ? offsets->cycles[cpu] : 0;
+        return ((static_cast<uint64_t>(hi) << 32) | lo) + offset;
+    }
 #if defined(__x86_64__)
     asm volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi));
 #else
@@ -47,6 +56,13 @@ uint32_t measure_tsc_khz() {
     }
 #endif
     auto rdtsc_serial = [&]() -> uint64_t {
+        if (__atomic_load_n(&offsets->enabled, __ATOMIC_ACQUIRE)) {
+            const uint64_t t = rdtsc();
+#if defined(__x86_64__)
+            asm volatile("lfence" ::: "memory");
+#endif
+            return t;
+        }
 #if defined(__x86_64__)
         uint32_t lo, hi;
         asm volatile("lfence\n\trdtsc\n\tlfence" : "=a"(lo), "=d"(hi));

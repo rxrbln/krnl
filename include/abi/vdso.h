@@ -61,6 +61,14 @@ static_assert(sizeof(VdsoClockData) == 64);
 
 // Immutable after SMP startup. Older kernels zero the page beyond the clock data.
 constexpr uintptr_t kVdsoCpuFeaturesOffset = sizeof(VdsoClockData);
+// x86 only. RDTSCP returns the CPU index and counter together, even across
+// migration. A zero flag (also on older kernels) means no adjustment is needed.
+constexpr uintptr_t kVdsoTscOffset = 128;
+struct VdsoTscOffsets {
+    uint64_t enabled;
+    uint64_t cycles[(4096 - kX86VdsoClockOffset - kVdsoTscOffset) / 8 - 1];
+};
+
 constexpr uint32_t kCpuAes = 1u << 0;
 constexpr uint32_t kCpuClmul = 1u << 1;
 constexpr uint32_t kCpuSha256 = 1u << 2;

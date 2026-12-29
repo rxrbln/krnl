@@ -60,10 +60,15 @@ public:
     // A started CPU and the boot CPU compare their counters, in turns: neither may read less than the other before it.
     void expect_cpu() {
         last_ = 0;
+        skewed_ = false;
         __atomic_store_n(&turns_, 0u, __ATOMIC_RELEASE);
     }
-    void compare(bool boot_cpu) {
-        if (!running()) return;
+    // Keep comparing after a fallback. Guests still read the hardware TSC, and each
+    // secondary CPU needs its own correction relative to the boot CPU. On the AP,
+    // two consecutive local samples bracket the intervening boot CPU sample.
+    uint64_t compare(bool boot_cpu) {
+        if (!second_) return 0;
+        uint64_t previous = 0, best = ~uint64_t{0}, offset = 0;
         const uint64_t from = hw_.cycles();
         for (uint32_t mine = boot_cpu ? 0u : 1u;; mine += 2u) {
             uint32_t turn = 0;
@@ -72,16 +77,25 @@ public:
                 hw_.relax();
             }
             if (turn >= kDone) {
-                if (turn == kFailed) fall_back("hpet, cycle counters out of step");
-                return;
+                if (turn != kDone) fall_back("hpet, cycle counters out of step");
+                return turn == kSkewed ? offset : 0;
             }
             const uint64_t t = hw_.cycles();
-            const bool behind = t < last_;
+            if (t < last_) skewed_ = true;
+            // Shortest round trip bounds the error even if an interrupt delayed a sample.
+            if (!boot_cpu && mine > 1 && t >= previous && t - previous < best) {
+                best = t - previous;
+                offset = last_ - (previous + best / 2);
+            }
+            previous = t;
             const bool enough = mine >= kTurns || (mine >= kFewTurns && t - from > second_ >> 9);
             last_ = t;
-            __atomic_store_n(&turns_, behind ? kFailed : enough ? kDone : mine + 1u, __ATOMIC_RELEASE);
-            if (behind) fall_back("hpet, cycle counters out of step");
-            if (behind || enough) return;
+            const bool skewed = skewed_;
+            __atomic_store_n(&turns_, enough ? (skewed ? kSkewed : kDone) : mine + 1u, __ATOMIC_RELEASE);
+            if (enough) {
+                if (skewed) fall_back("hpet, cycle counters out of step");
+                return skewed ? offset : 0;
+            }
         }
     }
 
@@ -124,7 +138,7 @@ private:
     struct Sample {
         uint64_t cycles = 0, reference = 0, width = ~0ULL; // width: cycles the reading took
     };
-    static constexpr uint32_t kFewTurns = 64, kTurns = 4000, kDone = 0xFFFFFFF0u, kFailed = 0xFFFFFFF1u;
+    static constexpr uint32_t kFewTurns = 64, kTurns = 4000, kDone = 0xFFFFFFF0u, kFailed = 0xFFFFFFF1u, kSkewed = 0xFFFFFFF2u;
 
     static Rate rate_of(uint64_t ticks, uint64_t cycles) {
         for (; (cycles >> 32) != 0; cycles >>= 1) ticks >>= 1;
@@ -201,6 +215,7 @@ private:
     alignas(64) uint32_t locked_ = 0;
     uint32_t turns_ = 0;
     uint64_t last_ = 0;
+    bool skewed_ = false;
 };
 
 struct TscAndHpet {

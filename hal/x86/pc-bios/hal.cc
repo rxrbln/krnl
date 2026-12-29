@@ -192,6 +192,7 @@ struct alignas(64) Cpu {
     bool tss_io_open;
     bool tr_truncated; // VMX VM-exit resets TR.limit to 0x67, cutting off IoTss32 iomap & vm86_irb
     hal::x86::IoLoaded io_loaded;
+    uint64_t guest_tsc_offset;
     uint64_t clock_checked; // of CycleClock::check()
     hal::x86::MsiVectors msi;
     GdtEntry gdt[kGdtSlots];
@@ -2252,7 +2253,13 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
     g_mtrr.apply_cpu();
     apply_fast_syscall_cpu(*cpu);
     init_machine_check(cpu->id);
-    g_clock.compare(false);
+    cpu->guest_tsc_offset = g_clock.compare(false);
+    auto* offsets = reinterpret_cast<abi::VdsoTscOffsets*>(&g_vdso_page[abi::kX86VdsoClockOffset + abi::kVdsoTscOffset]);
+    if (cpu->id < sizeof(offsets->cycles) / sizeof(uint64_t)) {
+        __atomic_store_n(&offsets->cycles[cpu->id], cpu->guest_tsc_offset, __ATOMIC_RELAXED);
+        if (cpu->guest_tsc_offset && g_clock_hw.read_mode == hal::x86::TscReadMode::kRdtscp)
+            __atomic_store_n(&offsets->enabled, 1u, __ATOMIC_RELEASE);
+    }
     entry(cpu->id);
     cpu_idle();
 }
@@ -3313,7 +3320,7 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
     set_cpu_ts(me, false);
     fpu_restore(fpu);
     asm volatile("mov %w0, %%fs; mov %w0, %%gs" : : "r"(0x10u));
-    const bool ok = g_vmx.run(vcpu, me.id, me.vmx_vpids, me.loaded_vmcs_pa, 0, run, me.tss_io_open);
+    const bool ok = g_vmx.run(vcpu, me.id, me.vmx_vpids, me.loaded_vmcs_pa, 0, run, me.guest_tsc_offset, me.tss_io_open);
     if (!me.tss_io_open) me.tr_truncated = true;
     set_cpu_ts(me, false);
     fpu_save(fpu);
