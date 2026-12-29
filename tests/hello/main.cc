@@ -73,7 +73,7 @@ uint32_t parse_meminfo_field(abi::IoRing& ring, const char* key) {
     return parse_proc_field(ring, "/proc/meminfo", key);
 }
 
-#ifdef __sparc__
+#if defined(__sparc__) || defined(__alpha__)
 constexpr uintptr_t kVmPage = 8192u;
 #else
 constexpr uintptr_t kVmPage = 4096u;

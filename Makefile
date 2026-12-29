@@ -444,6 +444,8 @@ HAL_DIR     := hal/mips/$(PLATFORM)
 endif
 # ld.lld starts MIPS programs at __start unless told otherwise
 DYN_ENTRY := $(if $(filter mipsel mips mips64,$(ARCH)),-e _start)
+# Parts of a program with different rights cannot share a page
+USER_PAGE := $(if $(filter sparc64 alpha,$(ARCH)),8192,4096)
 ifneq ($(filter alpha:164lx alpha:164sx alpha:eb164,$(ARCH):$(PLATFORM)),)
 # Compaq AlphaPC 164LX / 164SX / EB164 (EV56 + 21174 Pyxis) share the Alpha HAL.
 HAL_DIR := hal/alpha/clipper
@@ -2263,7 +2265,7 @@ $(USER_DIR)/pietest.elf: tests/pietest/main.cc user/common/file_position.h user/
 	@mkdir -p $(dir $@)
 ifneq ($(filter sparc sparc64 alpha hppa m68k,$(ARCH)),)
 	$(CXX) $(USER_CXXFLAGS) -c tests/pietest/main.cc -o $(USER_DIR)/pietest.o
-	$(LD) -T $(USER_LD) -z max-page-size=$(if $(filter sparc64 alpha,$(ARCH)),8192,4096) --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(if $(filter sparc alpha hppa m68k,$(ARCH)),$(USER_LIB))
+	$(LD) -T $(USER_LD) -z max-page-size=$(USER_PAGE) --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(if $(filter sparc alpha hppa m68k,$(ARCH)),$(USER_LIB))
 else ifeq ($(ARCH),ia64)
 	$(CXX) $(USER_PIE_CXXFLAGS) -c tests/pietest/main.cc -o $(USER_DIR)/pietest.o
 	$(LD) -pie -T user/user_pie_ia64.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(USER_LIB)
@@ -2296,7 +2298,7 @@ $(USER_DIR)/ld.so.elf: user/ldso/main.cc user/ldso/elf_ver.h user/libc/dlfcn_ext
 	@mkdir -p $(dir $@)
 ifneq ($(filter sparc sparc64 alpha hppa m68k,$(ARCH)),)
 	$(CXX) $(USER_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
-	$(LD) -T $(USER_LD) -z max-page-size=$(if $(filter sparc64 alpha,$(ARCH)),8192,4096) --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(if $(filter sparc alpha hppa m68k,$(ARCH)),$(USER_LIB))
+	$(LD) -T $(USER_LD) -z max-page-size=$(USER_PAGE) --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(if $(filter sparc alpha hppa m68k,$(ARCH)),$(USER_LIB))
 else ifeq ($(ARCH),ia64)
 	$(CXX) $(USER_PIE_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
 	$(LD) -pie -T user/user_pie_ia64.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(USER_LIB)
@@ -2390,7 +2392,7 @@ $(PIC_DIR)/libusr_sparc64_bits.o: user/libusr/sparc64_bits.cc
 
 build/$(ARCH)/libc.so: $(LIBC_PIC_OBJS)
 	@mkdir -p $(dir $@)
-	$(LD) -shared -z now -z max-page-size=4096 --soname=libc.so -nostdlib -o $@ $^
+	$(LD) -shared -z now -z max-page-size=$(USER_PAGE) --soname=libc.so -nostdlib -o $@ $^
 
 $(USER_DIR)/gl_krnl_vp.o $(PIC_DIR)/gl_krnl_vp.o: include/GL/krnl_vp.h
 GL_PIC_NAMES := ctx state tex draw drm fbo glsl glsl_pipe glsl_draw glsl_api variants pixels eval select compress vao ext sampler multisample integer xfb ubo storage tess subroutine debug robust texbuf core sync blend arb ifmt sso bind dsa viewport resource image fixed glut krnl_vp
@@ -2439,7 +2441,7 @@ $(GLSL_PIC_OBJS): $(PIC_DIR)/gpu_glsl_%.o: gpu/core/shader/glsl/%.cc gpu/core/sh
 
 build/$(ARCH)/libGL.so: $(GL_PIC_OBJS) build/$(ARCH)/libc.so
 	@mkdir -p $(dir $@)
-	$(LD) -shared -z now -z max-page-size=4096 --soname=libGL.so -nostdlib -o $@ $(GL_PIC_OBJS) build/$(ARCH)/libc.so
+	$(LD) -shared -z now -z max-page-size=$(USER_PAGE) --soname=libGL.so -nostdlib -o $@ $(GL_PIC_OBJS) build/$(ARCH)/libc.so
 
 $(PIC_DIR)/sdl.o: user/libsdl/sdl.cc user/common/pcm_stream.h user/common/pcm_position.h include/SDL/SDL.h $(ABI_HDRS) $(LIBC_HDRS)
 	@mkdir -p $(dir $@)
@@ -2451,7 +2453,7 @@ $(PIC_DIR)/sdl_render.o: user/libsdl/sdl_render.cc user/common/drm2d.h include/S
 
 build/$(ARCH)/libSDL.so: $(PIC_DIR)/sdl.o $(PIC_DIR)/sdl_render.o build/$(ARCH)/libGL.so build/$(ARCH)/libc.so
 	@mkdir -p $(dir $@)
-	$(LD) -shared -z now -z max-page-size=4096 --soname=libSDL.so -nostdlib -o $@ $(PIC_DIR)/sdl.o $(PIC_DIR)/sdl_render.o build/$(ARCH)/libGL.so build/$(ARCH)/libc.so
+	$(LD) -shared -z now -z max-page-size=$(USER_PAGE) --soname=libSDL.so -nostdlib -o $@ $(PIC_DIR)/sdl.o $(PIC_DIR)/sdl_render.o build/$(ARCH)/libGL.so build/$(ARCH)/libc.so
 
 SNDSYNTH_SRCS := opl3 midi_synth sf2_synth plugin
 SNDSYNTH_HDRS := include/snd/synth_plugin.h $(wildcard snd/synth/*.h) user/common/vec.h user/common/mem.h $(ABI_HDRS) $(LIBC_HDRS)
@@ -2465,7 +2467,7 @@ $(SNDSYNTH_PIC_OBJS): $(PIC_DIR)/sndsynth_%.o: snd/synth/%.cc $(SNDSYNTH_HDRS)
 
 build/$(ARCH)/libsndsynth.so: $(SNDSYNTH_PIC_OBJS) build/$(ARCH)/libc.so
 	@mkdir -p $(dir $@)
-	$(LD) -shared -z now -z max-page-size=4096 --soname=libsndsynth.so -nostdlib -o $@ $(SNDSYNTH_PIC_OBJS) build/$(ARCH)/libc.so
+	$(LD) -shared -z now -z max-page-size=$(USER_PAGE) --soname=libsndsynth.so -nostdlib -o $@ $(SNDSYNTH_PIC_OBJS) build/$(ARCH)/libc.so
 
 $(SNDSYNTH_OBJS): $(USER_DIR)/sndsynth_%.o: snd/synth/%.cc $(SNDSYNTH_HDRS)
 	@mkdir -p $(dir $@)
@@ -2487,17 +2489,17 @@ endif
 build/$(ARCH)/libfoo.so: tests/dltest/libfoo.cc $(LIBFOO_GD)
 	@mkdir -p $(dir $@) $(PIC_DIR)
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $(PIC_DIR)/libfoo.o
-	$(LD) -shared -z now -z max-page-size=4096 --soname=libfoo.so -nostdlib -o $@ $(PIC_DIR)/libfoo.o $(LIBFOO_GD)
+	$(LD) -shared -z now -z max-page-size=$(USER_PAGE) --soname=libfoo.so -nostdlib -o $@ $(PIC_DIR)/libfoo.o $(LIBFOO_GD)
 
 build/$(ARCH)/libbar.so: tests/dltest/libbar.cc
 	@mkdir -p $(dir $@) $(PIC_DIR)
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $(PIC_DIR)/libbar.o
-	$(LD) -shared -z now -z max-page-size=4096 --soname=libbar.so -nostdlib -o $@ $(PIC_DIR)/libbar.o
+	$(LD) -shared -z now -z max-page-size=$(USER_PAGE) --soname=libbar.so -nostdlib -o $@ $(PIC_DIR)/libbar.o
 
 $(USER_DIR)/dltest.elf: tests/dltest/main.cc $(PIC_DIR)/crt1.o build/$(ARCH)/libfoo.so build/$(ARCH)/libc.so
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIE_CXXFLAGS) -Iinclude/libc -c tests/dltest/main.cc -o $(PIC_DIR)/dltest.o
-	$(LD) -pie $(DYN_ENTRY) -z now -z max-page-size=4096 --dynamic-linker=/boot/ld.so -nostdlib -o $@ $(PIC_DIR)/crt1.o $(PIC_DIR)/dltest.o $(if $(filter hppa,$(ARCH)),$(USER_DIR)/libusr_milli_hppa.o) build/$(ARCH)/libfoo.so build/$(ARCH)/libc.so
+	$(LD) -pie $(DYN_ENTRY) -z now -z max-page-size=$(USER_PAGE) --dynamic-linker=/boot/ld.so -nostdlib -o $@ $(PIC_DIR)/crt1.o $(PIC_DIR)/dltest.o $(if $(filter hppa,$(ARCH)),$(USER_DIR)/libusr_milli_hppa.o) build/$(ARCH)/libfoo.so build/$(ARCH)/libc.so
 
 $(USER_DIR)/libctest.elf: tests/libctest/main.cc tests/libctest/jump.cc tests/libctest/serve.cc tests/libctest/wide.cc user/common/ring_client.h user/common/shm_map.h include/libc/math.h include/libc/setjmp.h include/libc/time.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -4690,7 +4692,7 @@ sdk: $(SDK_LIBS)
 	echo 'KRNL_CFLAGS := --target=$(USER_TRIPLE) $(USER_AFLAGS) -ffreestanding -fno-pic -fno-pie -ftls-model=local-exec -ffunction-sections -fdata-sections -nostdinc $(foreach d,include/libc include include/SDL,-isystem $(CURDIR)/$(d)) -isystem $(shell clang -print-resource-dir)/include'; \
 	echo 'KRNL_CXXFLAGS := $$(KRNL_CFLAGS) -isystem $(CURDIR)/user -std=c++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -fno-c++-static-destructors -nostdinc++'; \
 	echo 'KRNL_LDFLAGS := -T $(CURDIR)/$(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib'; \
-	echo 'KRNL_DYN_LDFLAGS := -pie $(DYN_ENTRY) -z now -z max-page-size=4096 --dynamic-linker=/boot/ld.so -nostdlib $(CURDIR)/$(PIC_DIR)/crt1.o'; \
+	echo 'KRNL_DYN_LDFLAGS := -pie $(DYN_ENTRY) -z now -z max-page-size=$(USER_PAGE) --dynamic-linker=/boot/ld.so -nostdlib $(CURDIR)/$(PIC_DIR)/crt1.o'; \
 	echo 'KRNL_SHARED_LIBS := $(CURDIR)/build/$(ARCH)/libSDL.so $(CURDIR)/build/$(ARCH)/libGL.so $(CURDIR)/build/$(ARCH)/libc.so'; \
 	echo 'KRNL_LIBS := $(addprefix $(CURDIR)/,$(SDK_LIBS))'; \
 	echo 'KRNL_SDL_LIB := $(CURDIR)/$(USER_SDL_LIB)'; \

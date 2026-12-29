@@ -1451,7 +1451,7 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
         case 27u: // R_ALPHA_RELATIVE
             *where = static_cast<uintptr_t>(static_cast<intptr_t>(m.base) + A);
             return true;
-        case 1u:  // R_ALPHA_REFQUAD
+        case 2u:  // R_ALPHA_REFQUAD
         case 25u: // R_ALPHA_GLOB_DAT
         case 26u: { // R_ALPHA_JMP_SLOT
             uintptr_t s = 0;
