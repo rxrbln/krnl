@@ -43,6 +43,8 @@ struct Vmcs {
     static constexpr uint32_t kVmcsHostFsSel         = 0x0C08u;
     static constexpr uint32_t kVmcsHostGsSel         = 0x0C0Au;
     static constexpr uint32_t kVmcsHostTrSel         = 0x0C0Cu;
+    static constexpr uint32_t kVmcsTscOffset         = 0x2010u;
+    static constexpr uint32_t kProcTscOffset         = 1u << 3;
     static constexpr uint32_t kVmcsMsrBitmap         = 0x2004u;
     static constexpr uint32_t kVmcsExitMsrStore      = 0x2006u;
     static constexpr uint32_t kVmcsExitMsrLoad       = 0x2008u;

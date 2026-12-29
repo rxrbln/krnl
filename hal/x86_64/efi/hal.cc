@@ -394,6 +394,7 @@ struct alignas(4096) Cpu {
     uint64_t loaded_vmcs_pa;
     volatile uint64_t vmcs_clear_req;
     uint64_t timer_deadline; // absolute HPET ticks for Atom C2
+    uint64_t guest_tsc_offset;
     uint64_t clock_checked; // of CycleClock::check()
     bool started;
     volatile uint32_t ap_entered;
@@ -2006,9 +2007,9 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
     if (g_amd_svm.available) {
         // VMRUN saves/restores host CR0 (with TS=1) via HSAVE automatically on #VMEXIT.
         ok = g_amd_svm.run(svm_vcpu(v), me.id, me.svm_asids, reinterpret_cast<uint64_t>(&me.svm_host_vmcb[0]),
-                           me.svm_host_saved, fs_base, me.user_gs_base, g_has_fsgsbase, run);
+                           me.svm_host_saved, fs_base, me.user_gs_base, g_has_fsgsbase, run, me.guest_tsc_offset);
     } else {
-        ok = g_intel_vmx.run(vmx_vcpu(v), me.id, me.vmx_vpids, me.loaded_vmcs_pa, fs_base, run, me.tss_io_open, !g_has_fsgsbase, me.user_gs_base);
+        ok = g_intel_vmx.run(vmx_vcpu(v), me.id, me.vmx_vpids, me.loaded_vmcs_pa, fs_base, run, me.guest_tsc_offset, me.tss_io_open, !g_has_fsgsbase, me.user_gs_base);
         if (!me.tss_io_open) me.tr_truncated = true;
         // VMCS_HOST_CR0 may have TS=0 if initialized before CR0.TS was set; guarantee hardware CR0.TS=1.
         uint64_t cr0 = 0;
@@ -3875,7 +3876,12 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
         const bool active = g_intel_vmx.init_cpu(reinterpret_cast<uint64_t>(&cpu->svm_hsave[0]));
         __atomic_store_n(&cpu->vmx_active, active, __ATOMIC_RELEASE);
     }
-    g_clock.compare(false);
+    cpu->guest_tsc_offset = g_clock.compare(false);
+    auto* offsets = reinterpret_cast<abi::VdsoTscOffsets*>(&g_vdso_page[abi::kVdsoTscOffset]);
+    if (cpu->id < sizeof(offsets->cycles) / sizeof(uint64_t)) {
+        offsets->cycles[cpu->id] = cpu->guest_tsc_offset;
+        if (cpu->guest_tsc_offset) offsets->enabled = 1;
+    }
     entry(cpu->id);
     cpu_idle();
 }

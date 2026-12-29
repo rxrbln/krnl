@@ -33,6 +33,20 @@ the time since then added, so that it is not behind what CPUs have read. It does
 
 A counter that jumps is noticed within about a second of work of that CPU. Until then its own readings are wrong.
 
+### Guest counters on x86
+
+A host that reports `hpet, cycle counters out of step` can still run guests that use the TSC directly.
+At CPU startup, two readings on the secondary CPU bracket one reading on the boot CPU. The shortest round trip
+gives the estimate of the offset. The comparison runs for each secondary CPU even after the host falls back to HPET.
+
+On each vCPU entry, SVM and VMX apply the current physical CPU's offset. This keeps the guest on the boot CPU's
+timeline across migration. With RDTSCP, vrtl uses the CPU index returned with the counter to apply the same offset
+from the vDSO page for emulated reads, clock calibration and timers. No correction is needed on synchronized hosts.
+
+This compensates for a fixed difference measured at startup. It cannot correct different counter rates or a later
+jump. If a guest stalls only when allowed to migrate, compare the raw counters across host CPUs, then check that
+guest RDTSC and reads of IA32_TSC progress together across a forced migration.
+
 ### Boot options
 
 - `notsc`: HPET only

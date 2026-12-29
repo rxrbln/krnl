@@ -100,6 +100,7 @@ struct IntelVmx : Vmcs {
         bool         flush_vpid = false;        // deferred VPID flush on the CPU actually entering the guest
         bool         flush_vpid_global = false; // flush global entries too (paging mode / shadow flush)
         uint64_t     guest_msrs[kSwitchedCount]{};
+        uint64_t     tsc_offset = 0;
         uint64_t     tsc_aux = 0;          // guest IA32_TSC_AUX when RDTSCP is passed through
         uint64_t     pending = 0;          // event whose delivery an exit interrupted: info, error code in the upper half
         bool         pending_nmi = false;  // queued NMI deferred until vcpu.pending == 0 and NMI/MOV-SS blocking clears
@@ -712,7 +713,7 @@ struct IntelVmx : Vmcs {
         cpu_loaded_pa = v->vmcs_pa;
 
         const uint32_t pin = adjust_ctl(kPinIntr | kPinNmi | (virt_nmi ? kPinVirtNmi : 0u), true_ctls ? kMsrVmxTruePinCtls : kMsrVmxPinCtls);
-        const uint32_t want_proc = kProcHlt | kProcMwait | kProcRdpmc | kProcMovDr | kProcIo | kProcMsrBitmap | kProcMonitor | kProcSecondary |
+        const uint32_t want_proc = kProcTscOffset | kProcHlt | kProcMwait | kProcRdpmc | kProcMovDr | kProcIo | kProcMsrBitmap | kProcMonitor | kProcSecondary |
                                    (kHost64 ? kProcCr8 : 0u) | (ept_available ? 0u : kProcInvlpg);
         const uint32_t proc = (want_proc | proc_ctls_lo) & proc_ctls_hi;
         const uint32_t want_proc2 = (ept_available ? kProc2Ept : 0u) | (unrestricted_guest ? kProc2Unrestricted : 0u) |
@@ -725,6 +726,8 @@ struct IntelVmx : Vmcs {
         vmwrite(kVmcsPinCtls, pin);
         vmwrite(kVmcsProcCtls, proc);
         v->proc_ctls = proc;
+        if (proc & kProcTscOffset) vmwrite(kVmcsTscOffset, 0);
+        v->tsc_offset = 0;
         vmwrite(kVmcsProcCtls2, proc2);
         if (proc2 & kProc2Ple) {
             vmwrite(kVmcsPleGap, 128u);
@@ -977,8 +980,12 @@ struct IntelVmx : Vmcs {
 
     // Runs the guest up to an exit for the caller. Host interrupts stay pending until the host enables them.
     bool run(Vcpu& vcpu, uint32_t cpu, CpuVpids& vpids, uint64_t& cpu_loaded_pa, uint64_t host_fs_base, abi::VmRun* io,
-             bool restore_tr = true, bool host_kgs_known = false, uint64_t host_kgs_val = 0) {
+             uint64_t tsc_offset, bool restore_tr = true, bool host_kgs_known = false, uint64_t host_kgs_val = 0) {
         if (!load_vmcs(vcpu, cpu, cpu_loaded_pa)) return false;
+        if (vcpu.tsc_offset != tsc_offset) {
+            if (!(vcpu.proc_ctls & kProcTscOffset) || !vmwrite(kVmcsTscOffset, tsc_offset)) return false;
+            vcpu.tsc_offset = tsc_offset;
+        }
         return run_current(vcpu, cpu, vpids, host_fs_base, io, restore_tr, host_kgs_known, host_kgs_val);
     }
 

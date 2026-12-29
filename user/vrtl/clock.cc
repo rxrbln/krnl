@@ -36,12 +36,6 @@ struct alignas(64) FastClock {
 
 FastClock g_clock{};
 
-inline uint64_t read_tsc_ordered() {
-    uint32_t lo = 0, hi = 0;
-    asm volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi));
-    return (static_cast<uint64_t>(hi) << 32) | lo;
-}
-
 inline uint64_t mul_q32(uint64_t delta, uint64_t scale_q32) {
 #if defined(__SIZEOF_INT128__)
     return static_cast<uint64_t>((static_cast<unsigned __int128>(delta) * scale_q32) >> 32);
@@ -116,7 +110,7 @@ uint64_t now_ns() {
         const uint64_t scale = __atomic_load_n(&g_clock.scale_q32, __ATOMIC_RELAXED);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__builtin_expect(__atomic_load_n(&g_clock.seq, __ATOMIC_RELAXED) == s1 && scale != 0u, 1)) {
-            const uint64_t tsc = read_tsc_ordered();
+            const uint64_t tsc = rdtsc();
             if (__builtin_expect(tsc >= base_tsc, 1)) {
                 const uint64_t delta_ns = mul_q32(tsc - base_tsc, scale);
                 if (__builtin_expect(delta_ns < kReanchorNs, 1)) {
@@ -127,9 +121,9 @@ uint64_t now_ns() {
     }
 
     // Slow path: initial anchor, calibration, periodic ~1s re-anchor, or backward TSC (S3/S4 resume).
-    const uint64_t r0 = read_tsc_ordered();
+    const uint64_t r0 = rdtsc();
     const uint64_t t_now = read_monotonic_ns();
-    const uint64_t r1 = read_tsc_ordered();
+    const uint64_t r1 = rdtsc();
     const uint64_t r_now = (r1 >= r0) ? (r0 + ((r1 - r0) >> 1)) : r1;
 
     uint32_t s = __atomic_load_n(&g_clock.seq, __ATOMIC_ACQUIRE);
