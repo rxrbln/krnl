@@ -145,8 +145,6 @@ org 0x100
         xms_error 0x0A, 0xA2
         mov edx, 0x7FFFFFFF
         xms_error 0x89, 0xA0
-        mov dx, 16
-        xms_error 0x10, 0xB1
         xms_error 0x77, 0x80
 
         step 8 ; all is given back
@@ -158,6 +156,16 @@ org 0x100
         call far [entry]
         cmp edx, [free]
         jne fail
+        step 9 ; allocate the entire 64 KiB upper memory block
+        mov dx, 0x1000
+        xms 0x10
+        cmp dx, 0x1000
+        jne fail
+        mov si, bx
+        mov dx, 16
+        xms_error 0x10, 0xB1 ; no space left
+        mov dx, si
+        xms 0x11
         step 0
 fail:   mov ah, 0x4C
         mov al, [current]
