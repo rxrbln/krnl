@@ -1016,6 +1016,10 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv)
     };
     uint32_t fake_base = 0x70000000u;
     for (const char* b : kBuiltins) {
+        if (strcmp(b, "msvcrt.dll") == 0) {
+            const char* native = ::getenv("VRTL_WIN_NATIVE_CRT");
+            if (native && strcmp(native, "1") == 0) continue;
+        }
         Module m;
         m.name = b;
         m.base = fake_base;
