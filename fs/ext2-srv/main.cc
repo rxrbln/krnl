@@ -747,9 +747,7 @@ struct Ext2Fs {
             ++i;
         }
         while (i + 64u <= hi) {
-            uint64_t w;
-            __builtin_memcpy(&w, bm + (i >> 3), 8);
-            const uint64_t inv = ~w;
+            const uint64_t inv = ~abi::rd_le64(bm + (i >> 3)); // the bits' order on the disk
             if (inv != 0) return i + static_cast<uint32_t>(__builtin_ctzll(inv));
             i += 64u;
         }
