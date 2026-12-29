@@ -443,10 +443,13 @@ sparc32_common_trap:
     sub     %l4, 96, %sp
 
 6:
-    /* Re-enable traps (ET=1) with PIL=15 so nested window traps work in C++. */
+    /* Re-enable traps (ET=1) with PIL=15 so nested window traps work in C++. PIL first: with one
+     * WRPSR an interrupt may still come at the old level (SPARC V8 manual, B.29). */
     rd      %psr, %g1
-    or      %g1, 0x0F20, %g1            /* PIL=15 | ET=1 */
+    or      %g1, 0x0F00, %g1            /* PIL=15 */
     wr      %g1, %g0, %psr
+    nop; nop; nop
+    wr      %g1, 0x20, %psr             /* ET=1 (WRPSR exclusive-ors) */
     nop; nop; nop
 
     /* Call C++ dispatcher: hal_trap_dispatch(TrapFrame32* frame). */
