@@ -530,8 +530,8 @@ void test_hypervisor_full() {
     CHECK_EQ(g_hw.pal_create_cnt, 2u);
     CHECK(hv.create_irqchip(*vm, 0x80110000ULL, 0xFEE00000ULL, 24u));
 
-    // Verify expanded hardware VAC acceleration and active 64 KiB long-format shadow VHPT
-    CHECK_EQ(v0->vpd->vac, kVacFromIntCr | kVacToIntCr | kVacFromPsr | kVacFromCpuid | kVacCover);
+    // Verify expanded hardware VAC acceleration (including kVacInt) and active 64 KiB long-format shadow VHPT
+    CHECK_EQ(v0->vpd->vac, kVacInt | kVacFromIntCr | kVacToIntCr | kVacFromPsr | kVacFromCpuid | kVacCover);
     CHECK((v0->vpd->vac & kVacBsw) == 0);
     CHECK_EQ(v0->guest.shadow_pta, kShadowVhptVa | (16ULL << 2) | kPtaVf | kPtaVe);
     CHECK((v0->guest.shadow_rr[0] & kRrVe) != 0);
@@ -894,6 +894,112 @@ void test_hypervisor_full() {
     v0->guest.isr = 0;
     CHECK(hv.handle_exit(*v0, kVecVhptTrans, run) == Hypervisor::StepResult::kResume);
     CHECK_EQ(g_hw.vhpt_pin_cnt, prev_pins + 1u);
+
+    // 5l. Hash-indexed Vtlb (256 4K TC + 16 large-page TC) stress test
+    v0->vtlb.purge_all_tc();
+    const uint64_t rr_hash = (0x77ULL << kRrRidShift) | (12ULL << kRrPsShift);
+    for (uint64_t p = 0; p < 120u; ++p) {
+        v0->vtlb.insert_tc(false, 0x1000000ULL + (p << 12), 12ULL << kItirPsShift,
+                           (0x2000000ULL + (p << 12)) | kPtePresent | kPteAccessed | kPteDirty | kPteArRw, 0x77u);
+    }
+    // Plus a 64 KiB large TC entry
+    v0->vtlb.insert_tc(false, 0x5000000ULL, 16ULL << kItirPsShift,
+                       0x6000000ULL | kPtePresent | kPteAccessed | kPteDirty | kPteArRw, 0x77u);
+    {
+        uint64_t out_g = 0, out_p = 0;
+        uint8_t out_ps = 0;
+        for (uint64_t p = 0; p < 120u; ++p) {
+            CHECK(v0->vtlb.lookup(0x1000000ULL + (p << 12) + 0x42u, rr_hash, 0, false, &vm->phys, out_g, out_p, out_ps));
+            CHECK_EQ(out_g, 0x2000000ULL + (p << 12) + 0x42u);
+        }
+        CHECK(v0->vtlb.lookup(0x5003456ULL, rr_hash, 0, false, &vm->phys, out_g, out_p, out_ps));
+        CHECK_EQ(out_g, 0x6003456ULL);
+        CHECK_EQ(out_ps, 16u);
+        v0->vtlb.purge_range(0x1005000ULL, 12u, 0x77u, false, false, true);
+        CHECK(!v0->vtlb.lookup(0x1005000ULL, rr_hash, 0, false, &vm->phys, out_g, out_p, out_ps));
+        CHECK(v0->vtlb.lookup(0x1006000ULL, rr_hash, 0, false, &vm->phys, out_g, out_p, out_ps));
+    }
+
+    // 5m. RID-generation versioning: 15 ptc.e flushes avoid hardware ptc.e, 16th wraps and calls tlb_purge_all once!
+    v0->vpd->vpsr = kPsrBn | kPsrIc;
+    v0->guest.host_ipsr = v0->vpd->vpsr;
+    v0->rid_gen = 0;
+    const uint32_t purges_before = g_hw.tlb_purge_all_cnt;
+    uint64_t prev_srr0 = v0->guest.shadow_rr[0];
+    for (uint32_t k = 1; k < Hypervisor::kRidGens; ++k) {
+        CHECK(exec_priv(kB_ptc_e, 0) == Hypervisor::StepResult::kResume);
+        CHECK_EQ(v0->rid_gen, k);
+        CHECK(v0->guest.shadow_rr[0] != prev_srr0);
+        prev_srr0 = v0->guest.shadow_rr[0];
+    }
+    CHECK_EQ(g_hw.tlb_purge_all_cnt, purges_before); // ZERO hardware ptc.e across 15 flushes!
+    CHECK(exec_priv(kB_ptc_e, 0) == Hypervisor::StepResult::kResume);
+    CHECK_EQ(v0->rid_gen, 0u);
+    CHECK_EQ(g_hw.tlb_purge_all_cnt, purges_before + 1u); // exactly 1 hardware ptc.e on wrap!
+
+    // 5n. Hardware virtual external interrupt (kVecVirtExtInt 0x6200 via kVacInt)
+    v0->vpd->vcr[kCrIva] = 0x180000ULL;
+    v0->vpd->vcr[kCrTpr] = 0;
+    v0->vpd->vpsr = kPsrBn | kPsrIc | kPsrI;
+    v0->guest.host_ipsr = v0->vpd->vpsr;
+    v0->guest.iip = 0x100200ULL;
+    v0->lsapic.set_vector(*v0->vpd, 0x77u);
+    CHECK(hv.handle_exit(*v0, kVecVirtExtInt, run) == Hypervisor::StepResult::kResume);
+    CHECK_EQ(v0->guest.iip, 0x180000ULL + kVecExternalInt);
+    CHECK_EQ(v0->lsapic.read_ivr(*v0->vpd), 0x77u);
+    v0->lsapic.write_eoi(*v0->vpd);
+
+    // 5o. Protection-Key (pkr[]) enforcement when PSR.pk=1!
+    v0->vpd->vpsr = kPsrBn | kPsrIc | kPsrDt | kPsrPk;
+    v0->guest.host_ipsr = v0->vpd->vpsr;
+    v0->vpd->vrr[0] = (0x88ULL << kRrRidShift) | (12ULL << kRrPsShift);
+    v0->vtlb.insert_tc(false, 0x9000ULL, (12ULL << kItirPsShift) | (0x321ULL << kItirKeyShift),
+                       0x101000ULL | kPtePresent | kPteAccessed | kPteDirty | kPteArRw, 0x88u);
+    for (int k = 0; k < 16; ++k) v0->pkr[k] = 0;
+    // Key 0x321 missing -> reflects kVecDataKeyMiss (0x1C00)
+    v0->guest.ifa = 0x9010ULL;
+    v0->guest.isr = 0;
+    CHECK(hv.handle_exit(*v0, kVecAltDtlbMiss, run) == Hypervisor::StepResult::kResume);
+    CHECK_EQ(v0->guest.iip, 0x180000ULL + kVecDataKeyMiss);
+
+    // Install PKR[2] with key=0x321 and write-disable (kPkrWd) via mov pkr[r9]=r8
+    v0->vpd->vpsr = kPsrBn | kPsrIc | kPsrDt | kPsrPk;
+    v0->guest.host_ipsr = v0->vpd->vpsr;
+    const uint32_t gen_before_pkr = v0->rid_gen;
+    v0->guest.r[9] = 2u;
+    v0->guest.r[8] = kPkrValid | kPkrWd | (0x321ULL << kPkrKeyShift);
+    CHECK(exec_priv(kB_mov_to_pkr, 0) == Hypervisor::StepResult::kResume);
+    CHECK_EQ(v0->rid_gen, (gen_before_pkr + 1u) & (Hypervisor::kRidGens - 1u));
+    // Data read succeeds with shadow PTE forced RO (D=0)
+    v0->guest.ifa = 0x9010ULL;
+    v0->guest.isr = 0;
+    CHECK(hv.handle_exit(*v0, kVecAltDtlbMiss, run) == Hypervisor::StepResult::kResume);
+    CHECK_EQ(g_hw.last_tlb_pte & kPteDirty, 0ULL);
+    // Data write is blocked -> reflects kVecKeyPermission (0x5100)
+    v0->guest.ifa = 0x9010ULL;
+    v0->guest.isr = kIsrW;
+    CHECK(hv.handle_exit(*v0, kVecAltDtlbMiss, run) == Hypervisor::StepResult::kResume);
+    CHECK_EQ(v0->guest.iip, 0x180000ULL + kVecKeyPermission);
+
+    // 5p. In-kernel VirtIO ioeventfd doorbell helper (mmio_write_info)
+    put_bundle(0x100020ULL, kB_st4_rel);
+    v0->vpd->vpsr = kPsrBn | kPsrIc;
+    v0->guest.host_ipsr = v0->vpd->vpsr;
+    v0->guest.iip = 0x100020ULL;
+    v0->guest.r[14] = 0x0002ULL;          // VirtIO queue notify index 2
+    v0->guest.r[15] = 0xE0003000ULL;      // VirtIO doorbell GPA
+    v0->guest.ifa = 0xE0003000ULL;
+    v0->guest.isr = kIsrW;
+    CHECK(hv.handle_exit(*v0, kVecAltDtlbMiss, run) == Hypervisor::StepResult::kExit);
+    CHECK_EQ(run.exit.reason, abi::kVmExitMmio);
+    uint64_t ioev_val = 0;
+    uint8_t ioev_sz = 0;
+    CHECK(hv.mmio_write_info(*v0, &ioev_val, &ioev_sz, false));
+    CHECK_EQ(ioev_val, 0x0002ULL);
+    CHECK_EQ(ioev_sz, 4u);
+    CHECK(hv.mmio_write_info(*v0, nullptr, nullptr, true));
+    CHECK_EQ((v0->vpd->vpsr >> kPsrRiShift) & 3ULL, 1ULL);
+    CHECK(!hv.mmio_write_info(*v0, nullptr, nullptr, false));
 
     hv.destroy_vm(*vm);
     CHECK_EQ(g_hw.pal_save_cnt, 1u);

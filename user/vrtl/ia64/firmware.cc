@@ -37,7 +37,8 @@ void init_sdt(uint8_t* p, const char sig[4], uint32_t len, uint8_t rev) {
 
 bool Firmware::install(Vm& vm, uint32_t cpus, uint64_t uart_base, uint32_t uart_irq,
                        uint64_t iosapic_base, uint64_t lsapic_base, uint64_t ecam_base,
-                       uint64_t /*counter_hz*/) {
+                       uint64_t pci_mmio_base, uint64_t pci_io_base, uint64_t /*counter_hz*/,
+                       const char* cmdline, uint64_t initrd_start, uint64_t initrd_size) {
     // 1. Assembled IA-64 PAL_PROC & SAL_PROC trampoline bundles:
     //    PAL_PROC: break.m 0x110000;; br.many b0;;
     //    SAL_PROC: break.m 0x110001;; br.ret.sptk.many b0;;
@@ -52,16 +53,92 @@ bool Firmware::install(Vm& vm, uint32_t cpus, uint64_t uart_base, uint32_t uart_
     if (!vm.copy_to(kPalStubAddr, kPalStub, sizeof(kPalStub)) ||
         !vm.copy_to(kSalStubAddr, kSalStub, sizeof(kSalStub))) return false;
 
+    // 1b. NUL-terminated kernel command line at kCmdlineAddr (up to 2047 chars)
+    char cmd_buf[2048]{};
+    const bool has_cmd = cmdline && cmdline[0] != '\0';
+    if (has_cmd) {
+        size_t len = strlen(cmdline);
+        if (len >= sizeof(cmd_buf)) len = sizeof(cmd_buf) - 1u;
+        memcpy(cmd_buf, cmdline, len);
+        cmd_buf[len] = '\0';
+    }
+    if (!vm.copy_to(kCmdlineAddr, cmd_buf, sizeof(cmd_buf))) return false;
+
+    // 1c. Minimal EFI 1.10 System Table + Configuration Table (ACPI 2.0 + SAL System Table)
+    //     and EFI Memory Map + Linux/ia64 ia64_boot_param (passed in r28 at kernel entry).
+    uint8_t efi_sys[256]{};
+    constexpr uint64_t kCfgTableAddr = kEfiSystabAddr + 0x80u;
+    wr64(efi_sys + 0x00u, 0x5453595320494249ULL); // EFI_SYSTEM_TABLE_SIGNATURE ("IBI SYST")
+    wr32(efi_sys + 0x08u, 0x0001000Au);           // EFI 1.10
+    wr32(efi_sys + 0x0Cu, 120u);                  // HeaderSize
+    wr32(efi_sys + 0x20u, 1u);                    // FirmwareRevision
+    wr64(efi_sys + 0x60u, 2ULL);                  // NumberOfTableEntries = 2
+    wr64(efi_sys + 0x68u, kCfgTableAddr);         // ConfigurationTable
+    // Entry 0: ACPI 2.0 Table GUID {8868e871-e4f1-11d3-bc22-0080c73c8881}
+    static constexpr uint8_t kAcpi20Guid[16] = {
+        0x71, 0xe8, 0x68, 0x88, 0xf1, 0xe4, 0xd3, 0x11, 0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81,
+    };
+    // Entry 1: SAL System Table GUID {eb9d2d32-2d88-11d3-9a16-0090273fc14d}
+    static constexpr uint8_t kSalGuid[16] = {
+        0x32, 0x2d, 0x9d, 0xeb, 0x88, 0x2d, 0xd3, 0x11, 0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d,
+    };
+    memcpy(efi_sys + 0x80u, kAcpi20Guid, 16);
+    wr64(efi_sys + 0x90u, kAcpiBaseAddr);
+    memcpy(efi_sys + 0x98u, kSalGuid, 16);
+    wr64(efi_sys + 0xA8u, kSalTableAddr);
+    if (!vm.copy_to(kEfiSystabAddr, efi_sys, sizeof(efi_sys))) return false;
+
+    // EFI_MEMORY_DESCRIPTOR array (48 bytes each)
+    constexpr uint32_t kMemDescSize = 48u;
+    constexpr uint64_t kEfiMemWb = 0x0000000000000008ULL;
+    constexpr uint64_t kEfiMemUc = 0x0000000000000001ULL;
+    constexpr uint64_t kEfiMemRt = 0x8000000000000000ULL;
+    uint8_t memmap[5u * kMemDescSize]{};
+    auto add_desc = [&](uint32_t idx, uint32_t type, uint64_t pa, uint64_t pages, uint64_t attr) {
+        uint8_t* d = memmap + idx * kMemDescSize;
+        wr32(d + 0, type);
+        wr64(d + 8, pa);
+        wr64(d + 16, pa);
+        wr64(d + 24, pages);
+        wr64(d + 32, attr);
+    };
+    const uint64_t ram_size = vm.ram_size();
+    add_desc(0u, 7u,  0x00000000ULL,  kAcpiBaseAddr >> 12,                     kEfiMemWb);             // Conventional < 0xFC000
+    add_desc(1u, 6u,  kAcpiBaseAddr,  (0x100000ULL - kAcpiBaseAddr) >> 12,     kEfiMemWb | kEfiMemRt); // RuntimeServicesData (ACPI/EFI/SAL/PAL)
+    add_desc(2u, 7u,  0x100000ULL,    ram_size > 0x100000ULL ? ((ram_size - 0x100000ULL) >> 12) : 0ULL, kEfiMemWb);
+    add_desc(3u, 11u, pci_mmio_base,  0x10000000ULL >> 12,                     kEfiMemUc);             // PCI MMIO
+    add_desc(4u, 12u, pci_io_base,    0x10000ULL >> 12,                        kEfiMemUc);             // PCI I/O Port Space
+    if (!vm.copy_to(kEfiMemmapAddr, memmap, sizeof(memmap))) return false;
+
+    // Linux/ia64 struct ia64_boot_param (96 bytes at kBootParamAddr, passed in r28)
+    uint8_t bp[96]{};
+    wr64(bp + 0x00u, kCmdlineAddr);          // command_line
+    wr64(bp + 0x08u, kEfiSystabAddr);        // efi_systab
+    wr64(bp + 0x10u, kEfiMemmapAddr);        // efi_memmap
+    wr64(bp + 0x18u, sizeof(memmap));        // efi_memmap_size
+    wr64(bp + 0x20u, kMemDescSize);          // efi_memdesc_size
+    wr32(bp + 0x28u, 1u);                    // efi_memdesc_version
+    wr16(bp + 0x2Cu, 80u);                   // console_info.num_cols
+    wr16(bp + 0x2Eu, 25u);                   // console_info.num_rows
+    wr64(bp + 0x38u, 0ULL);                  // fpswa
+    wr64(bp + 0x40u, initrd_start);          // initrd_start
+    wr64(bp + 0x48u, initrd_size);           // initrd_size
+    if (!vm.copy_to(kBootParamAddr, bp, sizeof(bp))) return false;
+
     // 2. ia64-vpc firmware handoff struct at 0xFF000 (recognized by krnl hal/ia64/vpc)
     uint64_t handoff[16]{};
-    handoff[0] = kHandoffMagic;
-    handoff[1] = 1ULL; // version
-    handoff[2] = vm.ram_size();
-    handoff[3] = kAcpiBaseAddr; // RSDP
-    handoff[4] = kPalStubAddr;
-    handoff[5] = kSalStubAddr;
-    handoff[6] = kSalTableAddr;
-    handoff[8] = cpus;
+    handoff[0]  = kHandoffMagic;
+    handoff[1]  = 1ULL; // version
+    handoff[2]  = ram_size;
+    handoff[3]  = kAcpiBaseAddr; // RSDP
+    handoff[4]  = kPalStubAddr;
+    handoff[5]  = kSalStubAddr;
+    handoff[6]  = kSalTableAddr;
+    handoff[7]  = has_cmd ? kCmdlineAddr : 0ULL;
+    handoff[8]  = cpus;
+    handoff[9]  = initrd_start;
+    handoff[10] = initrd_size;
+    handoff[11] = kBootParamAddr;
     if (!vm.copy_to(kHandoffAddr, handoff, sizeof(handoff))) return false;
 
     // 3. Minimal IA-64 SAL System Table ("SST_") advertising PAL_PROC & SAL_PROC

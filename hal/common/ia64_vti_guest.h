@@ -332,8 +332,10 @@ struct VtlbEntry {
 
 class Vtlb {
 public:
-    static constexpr uint32_t kNumTr = 8u;
-    static constexpr uint32_t kNumTc = 128u;
+    static constexpr uint32_t kNumTr      = 8u;
+    static constexpr uint32_t kTcSets     = 64u;  // 64 sets x 4 ways = 256 fast 4 KiB TC entries
+    static constexpr uint32_t kTcWays     = 4u;
+    static constexpr uint32_t kNumLargeTc = 16u;  // dedicated TC slots for large pages (ps > 12)
 
     void reset() {
         for (uint32_t i = 0; i < kNumTr; ++i) {
@@ -346,6 +348,10 @@ public:
     static uint8_t clamp_ps(uint64_t itir) {
         const uint8_t ps = static_cast<uint8_t>((itir >> kItirPsShift) & 0x3Fu);
         return (ps >= 12u && ps <= 28u) ? ps : 12u;
+    }
+
+    static uint32_t tc_set_index(uint64_t va, uint32_t rid) {
+        return static_cast<uint32_t>(((va >> 12) ^ rid ^ (rid >> 6)) & (kTcSets - 1u));
     }
 
     static bool match_entry(const VtlbEntry& e, uint64_t va, uint32_t rid) {
@@ -375,33 +381,63 @@ public:
         const uint64_t vpn = va & mask;
         const uint8_t region = static_cast<uint8_t>(va >> 61);
         const uint32_t r24 = rid & 0xFFFFFFu;
+        const uint8_t inst_b = is_inst ? 1u : 0u;
 
-        // Replace existing matching entry if present
-        uint32_t slot = tc_cursor_;
-        for (uint32_t i = 0; i < kNumTc; ++i) {
-            if (tc_[i].valid && tc_[i].is_inst == (is_inst ? 1u : 0u) &&
-                tc_[i].rid == r24 && tc_[i].region == region && tc_[i].vpn == vpn) {
-                slot = i;
-                break;
+        VtlbEntry* target = nullptr;
+        if (ps == 12u) {
+            const uint32_t set = tc_set_index(va, r24);
+            VtlbEntry* ways = tc_sets_[set];
+            int free_w = -1;
+            for (uint32_t w = 0; w < kTcWays; ++w) {
+                if (ways[w].valid && ways[w].is_inst == inst_b &&
+                    ways[w].rid == r24 && ways[w].region == region && ways[w].vpn == vpn) {
+                    target = &ways[w];
+                    break;
+                }
+                if (!ways[w].valid && free_w < 0) free_w = static_cast<int>(w);
             }
-            if (!tc_[i].valid && slot == tc_cursor_) slot = i;
+            if (!target) {
+                const uint32_t w = (free_w >= 0) ? static_cast<uint32_t>(free_w) : (tc_way_rr_[set]++ & (kTcWays - 1u));
+                target = &ways[w];
+            }
+        } else {
+            int free_i = -1;
+            for (uint32_t i = 0; i < kNumLargeTc; ++i) {
+                if (large_tc_[i].valid && large_tc_[i].is_inst == inst_b &&
+                    large_tc_[i].rid == r24 && large_tc_[i].region == region && large_tc_[i].vpn == vpn) {
+                    target = &large_tc_[i];
+                    break;
+                }
+                if (!large_tc_[i].valid && free_i < 0) free_i = static_cast<int>(i);
+            }
+            if (!target) {
+                const uint32_t i = (free_i >= 0) ? static_cast<uint32_t>(free_i) : (large_cursor_++ % kNumLargeTc);
+                target = &large_tc_[i];
+            }
+            const bool was_valid = target->valid != 0;
+            const bool now_valid = (pte & kPtePresent) != 0;
+            if (!was_valid && now_valid) ++large_valid_count_;
+            else if (was_valid && !now_valid && large_valid_count_ > 0) --large_valid_count_;
         }
-        if (slot == tc_cursor_) tc_cursor_ = (tc_cursor_ + 1u) % kNumTc;
 
-        VtlbEntry& e = tc_[slot];
-        e.vpn = vpn;
-        e.pte = pte;
-        e.rid = r24;
-        e.key = static_cast<uint32_t>((itir >> kItirKeyShift) & 0xFFFFFFu);
-        e.ps = ps;
-        e.region = region;
-        e.valid = (pte & kPtePresent) != 0 ? 1u : 0u;
-        e.is_inst = is_inst ? 1u : 0u;
+        target->vpn = vpn;
+        target->pte = pte;
+        target->rid = r24;
+        target->key = static_cast<uint32_t>((itir >> kItirKeyShift) & 0xFFFFFFu);
+        target->ps = ps;
+        target->region = region;
+        target->valid = (pte & kPtePresent) != 0 ? 1u : 0u;
+        target->is_inst = inst_b;
     }
 
     void purge_all_tc() {
-        for (uint32_t i = 0; i < kNumTc; ++i) tc_[i] = VtlbEntry{};
-        tc_cursor_ = 0;
+        for (uint32_t s = 0; s < kTcSets; ++s) {
+            for (uint32_t w = 0; w < kTcWays; ++w) tc_sets_[s][w] = VtlbEntry{};
+            tc_way_rr_[s] = 0;
+        }
+        for (uint32_t i = 0; i < kNumLargeTc; ++i) large_tc_[i] = VtlbEntry{};
+        large_cursor_ = 0;
+        large_valid_count_ = 0;
     }
 
     void purge_range(uint64_t va, uint8_t ps, uint32_t rid, bool include_tr, bool inst, bool data) {
@@ -416,8 +452,26 @@ public:
             const uint64_t e_hi = e.vpn + (1ULL << e.ps) - 1ULL;
             return !(e_hi < p_lo || e.vpn > p_hi);
         };
-        for (uint32_t i = 0; i < kNumTc; ++i) {
-            if ((tc_[i].is_inst ? inst : data) && overlaps(tc_[i])) tc_[i].valid = 0;
+        if (ps == 12u) {
+            // Fast O(1) 4-way set lookup for single 4 KiB page purge
+            const uint32_t set = tc_set_index(va, r24);
+            for (uint32_t w = 0; w < kTcWays; ++w) {
+                if ((tc_sets_[set][w].is_inst ? inst : data) && overlaps(tc_sets_[set][w])) tc_sets_[set][w].valid = 0;
+            }
+        } else {
+            for (uint32_t s = 0; s < kTcSets; ++s) {
+                for (uint32_t w = 0; w < kTcWays; ++w) {
+                    if ((tc_sets_[s][w].is_inst ? inst : data) && overlaps(tc_sets_[s][w])) tc_sets_[s][w].valid = 0;
+                }
+            }
+        }
+        if (large_valid_count_ > 0) {
+            for (uint32_t i = 0; i < kNumLargeTc; ++i) {
+                if ((large_tc_[i].is_inst ? inst : data) && overlaps(large_tc_[i])) {
+                    large_tc_[i].valid = 0;
+                    if (large_valid_count_ > 0) --large_valid_count_;
+                }
+            }
         }
         if (include_tr) {
             if (inst) for (uint32_t i = 0; i < kNumTr; ++i) if (overlaps(itr_[i])) itr_[i].valid = 0;
@@ -470,14 +524,30 @@ public:
                 return true;
             }
         }
-        for (uint32_t i = 0; i < kNumTc; ++i) {
-            if (tc_[i].is_inst == (is_inst ? 1u : 0u) && match_entry(tc_[i], va, rid)) {
-                const uint64_t off_mask = (1ULL << tc_[i].ps) - 1ULL;
-                out_gpa = ((tc_[i].pte & kPtePpnMask) & ~off_mask) | (va & off_mask);
-                out_pte = tc_[i].pte;
-                out_ps = tc_[i].ps;
-                if (out_key) *out_key = tc_[i].key;
+        // Fast O(1) 4-way set-associative lookup for 4 KiB TC entries
+        const uint8_t inst_b = is_inst ? 1u : 0u;
+        const VtlbEntry* ways = tc_sets_[tc_set_index(va, rid)];
+        for (uint32_t w = 0; w < kTcWays; ++w) {
+            if (ways[w].is_inst == inst_b && match_entry(ways[w], va, rid)) {
+                const uint64_t off_mask = (1ULL << ways[w].ps) - 1ULL;
+                out_gpa = ((ways[w].pte & kPtePpnMask) & ~off_mask) | (va & off_mask);
+                out_pte = ways[w].pte;
+                out_ps = ways[w].ps;
+                if (out_key) *out_key = ways[w].key;
                 return true;
+            }
+        }
+        // Large-page TC entries (ps > 12), skipped in 0 cycles when empty
+        if (large_valid_count_ > 0) {
+            for (uint32_t i = 0; i < kNumLargeTc; ++i) {
+                if (large_tc_[i].is_inst == inst_b && match_entry(large_tc_[i], va, rid)) {
+                    const uint64_t off_mask = (1ULL << large_tc_[i].ps) - 1ULL;
+                    out_gpa = ((large_tc_[i].pte & kPtePpnMask) & ~off_mask) | (va & off_mask);
+                    out_pte = large_tc_[i].pte;
+                    out_ps = large_tc_[i].ps;
+                    if (out_key) *out_key = large_tc_[i].key;
+                    return true;
+                }
             }
         }
         // Optional guest hardware VHPT walk (when both cr.pta.ve and rr.ve are enabled)
@@ -536,8 +606,11 @@ public:
 private:
     VtlbEntry itr_[kNumTr]{};
     VtlbEntry dtr_[kNumTr]{};
-    VtlbEntry tc_[kNumTc]{};
-    uint32_t  tc_cursor_ = 0;
+    VtlbEntry tc_sets_[kTcSets][kTcWays]{};
+    uint8_t   tc_way_rr_[kTcSets]{};
+    VtlbEntry large_tc_[kNumLargeTc]{};
+    uint32_t  large_cursor_ = 0;
+    uint32_t  large_valid_count_ = 0;
 };
 
 // ============================================================================
@@ -764,10 +837,11 @@ private:
 // ============================================================================
 class Hypervisor {
 public:
-    static constexpr uint32_t kMaxVms    = 8u;
-    static constexpr uint32_t kMaxVcpus  = 16u;
-    static constexpr uint32_t kMaxPcpus  = 16u;
-    static constexpr uint32_t kVmRidStep = 0x010000u; // 64K RIDs per VM (unique from host RIDs)
+    static constexpr uint32_t kMaxVms      = 8u;
+    static constexpr uint32_t kMaxVcpus    = 16u;
+    static constexpr uint32_t kMaxPcpus    = 16u;
+    static constexpr uint32_t kRidGens     = 16u;       // 16 RID generations per VM (avoid ptc.e 15/16 flushes!)
+    static constexpr uint32_t kVmRidStep   = 0x100000u; // 1M RIDs per VM (16 gens x 64K RIDs each)
 
     struct Vm;
 
@@ -780,6 +854,7 @@ public:
         hal::PhysAddr  vhpt_pa = 0; // 64 KiB aligned per-vCPU hardware long-format shadow VHPT
         uint64_t*      vhpt = nullptr;
         uint64_t       vhpt_pinned_rr7 = 0;
+        uint32_t       rid_gen = 0; // 0..15 shadow RID generation (avoids ptc.e on bulk flushes)
         VtiGuestState  guest{};
         Vtlb           vtlb{};
         Vlsapic        lsapic{};
@@ -933,11 +1008,12 @@ public:
         }
 
         // Configure VT-i VAC/VDC:
-        // Hardware-accelerate mov r=cr.*, mov cr.*=r (non-VDC CRs like cr.ifa/itir/ipsr/iip/ifs/isr/iim/iha/dcr/iva),
+        // Hardware-accelerate virtual ext-int delivery (kVacInt -> kVecVirtExtInt 0x6200),
+        // mov r=cr.*, mov cr.*=r (non-VDC CRs like cr.ifa/itir/ipsr/iip/ifs/isr/iim/iha/dcr/iva),
         // mov r=psr, mov r=cpuid[], and cover with zero VMM exits!
         // Keep VDC intercepts on side-effect SAPIC/timer/RR/TLB/RFI/SSM/RSM/VMSW and keep kVacBsw OFF so hardware
         // bank-0 stays exclusively free for ia64_vmm_ivt exit stubs.
-        v.vpd->vac = kVacFromIntCr | kVacToIntCr | kVacFromPsr | kVacFromCpuid | kVacCover;
+        v.vpd->vac = kVacInt | kVacFromIntCr | kVacToIntCr | kVacFromPsr | kVacFromCpuid | kVacCover;
         v.vpd->vdc = kVdcVmsw | kVdcExtInt | kVdcItc | kVdcItm | kVdcTpr | kVdcEoi |
                      kVdcIrr | kVdcPta | kVdcLid | kVdcIvr | kVdcRr | kVdcTlb | kVdcRfi | kVdcSsmRsm;
 
@@ -962,6 +1038,7 @@ public:
         v.guest.rse_buf_pa = reinterpret_cast<uintptr_t>(v.rse_buf);
         v.guest.fpu_pa = reinterpret_cast<uintptr_t>(v.fpu_buf);
         v.vhpt_pinned_rr7 = 0;
+        v.rid_gen = 0;
         if (v.vhpt) {
             shadow_vhpt_invalidate_all(v);
             v.guest.shadow_pta = kShadowVhptVa | (static_cast<uint64_t>(kShadowVhptPs) << 2) | kPtaVf | kPtaVe;
@@ -1230,8 +1307,7 @@ public:
             }
         }
         if ((run.flags & abi::kVmRunFlush) || __atomic_exchange_n(&v.pending_flush, 0u, __ATOMIC_ACQ_REL)) {
-            shadow_vhpt_invalidate_all(v);
-            if (ops_.tlb_purge_all) ops_.tlb_purge_all();
+            bump_rid_gen(v);
         }
     }
 
@@ -1323,6 +1399,12 @@ public:
             run.exit.iip = v.guest.iip;
             run.exit.ipsr = v.vpd->vpsr;
             return StepResult::kExit;
+        }
+
+        // 1b. Hardware VT-i Virtual External Interrupt (0x6200 via kVacInt + VPD::vhpi)
+        if (vec == kVecVirtExtInt) {
+            (void)maybe_inject_pending_irq(v);
+            return StepResult::kResume;
         }
 
         // 2. Shadow TLB Miss (Metaphysical or Virtual guest translation, including VHPT Translation fault)
@@ -1581,14 +1663,23 @@ private:
         }
     }
 
-    // Compute unique machine RID for a VM's region (metaphysical vs virtual).
-    // Enables hardware VHPT walker (RR.ve=1) whenever a per-vCPU shadow VHPT is active!
+    // Bump shadow RID generation to invalidate all guest shadow TLB entries in O(1);
+    // only execute a physical ptc.e when all 16 generations wrap around!
+    void bump_rid_gen(Vcpu& v) {
+        shadow_vhpt_invalidate_all(v);
+        v.rid_gen = (v.rid_gen + 1u) & (kRidGens - 1u);
+        sync_shadow_rrs(v);
+        if (v.rid_gen == 0u && ops_.tlb_purge_all) ops_.tlb_purge_all();
+    }
+
+    // Compute unique machine RID for a VM's region (metaphysical vs virtual),
+    // incorporating vCPU rid_gen so bulk flushes avoid ptc.e 15 out of 16 times!
     uint64_t make_shadow_rr(const Vcpu& v, uint32_t reg) const {
         const bool virt = (v.vpd->vpsr & (kPsrDt | kPsrIt)) != 0;
         const uint64_t grr = v.vpd->vrr[reg & 7u];
         const uint32_t guest_rid = virt ? static_cast<uint32_t>((grr >> kRrRidShift) & 0xFFFFu)
                                         : (0xFFF8u + (reg & 7u));
-        const uint32_t host_rid = (v.vm->rid_base + guest_rid) & 0xFFFFFFu;
+        const uint32_t host_rid = (v.vm->rid_base + (v.rid_gen << 16) + guest_rid) & 0xFFFFFFu;
         const uint8_t ps = static_cast<uint8_t>((grr >> kRrPsShift) & 0x3Fu);
         const uint64_t use_ps = (virt && ps >= 12u && ps <= 28u) ? ps : 12ULL;
         const uint64_t ve = v.vhpt ? kRrVe : 0ULL;
@@ -1636,6 +1727,8 @@ private:
         uint64_t gpa = 0;
         uint64_t guest_pte = kPtePresent | kPteAccessed | kPteDirty | kPteArRwx;
         uint8_t ps = 12u;
+        uint32_t key = 0;
+        bool pkr_force_ro = false;
 
         if (!guest_xlate) {
             // Metaphysical mode: guest physical address directly in IFA (bit 63 = uncacheable)
@@ -1643,7 +1736,7 @@ private:
             if (ifa & kPhysUcBit) guest_pte = (guest_pte & ~kPteMaMask) | kPteMaUc;
         } else {
             const uint64_t rr = v.vpd->vrr[(ifa >> 61) & 7u];
-            if (!v.vtlb.lookup(ifa, rr, v.vpd->vcr[kCrPta], is_inst, &v.vm->phys, gpa, guest_pte, ps)) {
+            if (!v.vtlb.lookup(ifa, rr, v.vpd->vcr[kCrPta], is_inst, &v.vm->phys, gpa, guest_pte, ps, &key)) {
                 // Not in guest vTLB/VHPT -> reflect TLB miss to guest IVT!
                 const bool vhpt_on = ((v.vpd->vcr[kCrPta] & kPtaVe) != 0) && ((rr & kRrVe) != 0);
                 const uint64_t gvec = is_inst ? (vhpt_on ? kVecItlbMiss : kVecAltItlbMiss)
@@ -1660,6 +1753,52 @@ private:
                 run.exit.ifa = ifa;
                 run.exit.isr = v.guest.isr;
                 return StepResult::kExit;
+            }
+            // Enforce IA-64 Protection Key Registers (pkr[0..15]) when guest sets PSR.pk=1!
+            if ((v.vpd->vpsr & kPsrPk) != 0) {
+                bool key_found = false;
+                uint64_t matched_pkr = 0;
+                for (uint32_t k = 0; k < 16u; ++k) {
+                    const uint64_t p = v.pkr[k];
+                    if ((p & kPkrValid) != 0 && static_cast<uint32_t>((p >> kPkrKeyShift) & 0xFFFFFFu) == key) {
+                        key_found = true;
+                        matched_pkr = p;
+                        break;
+                    }
+                }
+                if (!key_found) {
+                    const uint64_t kvec = is_inst ? kVecInstKeyMiss : kVecDataKeyMiss;
+                    if (v.vpd->vcr[kCrIva] != 0) {
+                        reflect_interruption(v, kvec, ifa, v.guest.isr, 0);
+                        return StepResult::kResume;
+                    }
+                    run.exit = abi::VmExit{};
+                    run.exit.reason = abi::kVmExitVendor;
+                    run.exit.vector = kvec;
+                    run.exit.iip = v.guest.iip;
+                    run.exit.ipsr = v.vpd->vpsr;
+                    run.exit.ifa = ifa;
+                    run.exit.isr = v.guest.isr;
+                    return StepResult::kExit;
+                }
+                const bool perm_denied = (is_inst && (matched_pkr & kPkrXd)) ||
+                                         (!is_inst && !is_write && (matched_pkr & kPkrRd)) ||
+                                         (!is_inst && is_write && (matched_pkr & kPkrWd));
+                if (perm_denied) {
+                    if (v.vpd->vcr[kCrIva] != 0) {
+                        reflect_interruption(v, kVecKeyPermission, ifa, v.guest.isr, 0);
+                        return StepResult::kResume;
+                    }
+                    run.exit = abi::VmExit{};
+                    run.exit.reason = abi::kVmExitVendor;
+                    run.exit.vector = kVecKeyPermission;
+                    run.exit.iip = v.guest.iip;
+                    run.exit.ipsr = v.vpd->vpsr;
+                    run.exit.ifa = ifa;
+                    run.exit.isr = v.guest.isr;
+                    return StepResult::kExit;
+                }
+                if ((matched_pkr & kPkrWd) != 0) pkr_force_ro = true;
             }
             // Enforce guest Dirty-Bit / Access-Bit fault reflection when guest IVT is active
             if (v.vpd->vcr[kCrIva] != 0) {
@@ -1684,6 +1823,7 @@ private:
                 // Write to ROM / write-protected GPA -> exit as MMIO write or reflect access-rights fault
                 return emit_mmio_exit(v, gpa, run);
             }
+            const bool eff_writable = writable && !pkr_force_ro;
             // Guard against any shadow page overlapping our reserved VMM shadow VHPT window
             uint64_t aligned_va = ifa & ~((1ULL << shadow_ps) - 1ULL);
             if (aligned_va <= kShadowVhptVa + kShadowVhptSize - 1ULL &&
@@ -1696,12 +1836,12 @@ private:
             }
             uint64_t ma = guest_pte & kPteMaMask;
             uint64_t ar = guest_pte & kPteArMask;
-            if (!writable && (ar == kPteArRw || ar == kPteArRwx)) {
+            if (!eff_writable && (ar == kPteArRw || ar == kPteArRwx)) {
                 ar = (ar == kPteArRwx) ? kPteArRx : kPteArR;
             }
             const uint64_t pl = guest_xlate ? (guest_pte & kPtePlMask) : (3ULL << kPtePlShift);
             const uint64_t shadow_pte = base_hpa | kPtePresent | ma | kPteAccessed |
-                                        (writable ? kPteDirty : 0ULL) | pl | ar;
+                                        (eff_writable ? kPteDirty : 0ULL) | pl | ar;
             const uint64_t shadow_rr = v.guest.shadow_rr[(ifa >> 61) & 7u];
             if (ops_.tlb_insert) ops_.tlb_insert(is_inst, aligned_va, shadow_pte, shadow_ps, shadow_rr);
             // Populate hardware shadow VHPT when page size matches region's VHPT hash granularity (rr.ps)
@@ -1906,7 +2046,11 @@ private:
         }
         case PrivOp::kMovToPkr: {
             const uint32_t idx = static_cast<uint32_t>(read_gr(v, dec.r3) & 0xFu);
-            v.pkr[idx] = read_gr(v, dec.r2);
+            const uint64_t val = read_gr(v, dec.r2);
+            if (v.pkr[idx] != val) {
+                v.pkr[idx] = val;
+                if ((vpd.vpsr & kPsrPk) != 0) bump_rid_gen(v);
+            }
             break;
         }
         case PrivOp::kMovFromPkr: {
@@ -1945,13 +2089,12 @@ private:
             const uint8_t ps = Vtlb::clamp_ps(vpd.vcr[kCrItir]);
             const uint64_t srr = v.guest.shadow_rr[(va >> 61) & 7u];
             v.vtlb.insert_tc(is_inst, va, vpd.vcr[kCrItir], read_gr(v, dec.r2), rid);
-            if (ps <= static_cast<uint8_t>((srr >> kRrPsShift) & 0x3Fu)) {
+            if (ps <= 12u) {
                 shadow_vhpt_invalidate_page(v, va, srr);
+                if (ops_.tlb_purge_page) ops_.tlb_purge_page(va & ~0xFFFULL, 12u, srr);
             } else {
-                shadow_vhpt_invalidate_all(v);
+                bump_rid_gen(v);
             }
-            if (ps <= 12u && ops_.tlb_purge_page) ops_.tlb_purge_page(va & ~0xFFFULL, 12u, srr);
-            else if (ops_.tlb_purge_all) ops_.tlb_purge_all();
             break;
         }
         case PrivOp::kItrD:
@@ -1962,14 +2105,12 @@ private:
             const uint64_t rr = vpd.vrr[(va >> 61) & 7u];
             const uint32_t rid = static_cast<uint32_t>((rr >> kRrRidShift) & 0xFFFFFFu);
             v.vtlb.insert_tr(is_inst, slot, va, vpd.vcr[kCrItir], read_gr(v, dec.r2), rid);
-            shadow_vhpt_invalidate_all(v);
-            if (ops_.tlb_purge_all) ops_.tlb_purge_all();
+            bump_rid_gen(v);
             break;
         }
         case PrivOp::kPtcE:
             v.vtlb.purge_all_tc();
-            shadow_vhpt_invalidate_all(v);
-            if (ops_.tlb_purge_all) ops_.tlb_purge_all();
+            bump_rid_gen(v);
             break;
         case PrivOp::kPtcL:
         case PrivOp::kPtcG:
@@ -1985,11 +2126,6 @@ private:
             const bool inst = (dec.op != PrivOp::kPtrD);
             const bool data = (dec.op != PrivOp::kPtrI);
             v.vtlb.purge_range(va, ps, rid, is_tr, inst, data);
-            if (ps <= static_cast<uint8_t>((srr >> kRrPsShift) & 0x3Fu)) {
-                shadow_vhpt_invalidate_page(v, va, srr);
-            } else {
-                shadow_vhpt_invalidate_all(v);
-            }
             if (dec.op == PrivOp::kPtcG || dec.op == PrivOp::kPtcGa) {
                 for (uint32_t c = 0; c < v.vm->vcpu_count; ++c) {
                     if (c == v.id) continue;
@@ -1997,8 +2133,12 @@ private:
                     __atomic_store_n(&v.vm->vcpus[c].pending_flush, 1u, __ATOMIC_RELEASE);
                 }
             }
-            if (ops_.tlb_purge_page && ps <= 12u) ops_.tlb_purge_page(va & ~0xFFFULL, 12u, srr);
-            else if (ops_.tlb_purge_all) ops_.tlb_purge_all();
+            if (ps <= static_cast<uint8_t>((srr >> kRrPsShift) & 0x3Fu)) {
+                shadow_vhpt_invalidate_page(v, va, srr);
+                if (ops_.tlb_purge_page) ops_.tlb_purge_page(va & ~((1ULL << ps) - 1ULL), ps, srr);
+            } else {
+                bump_rid_gen(v);
+            }
             break;
         }
         case PrivOp::kThash: {

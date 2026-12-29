@@ -70,7 +70,7 @@ bool Machine::load_kernel(const Image& kernel, uint64_t& entry, uint64_t& end) {
     return true;
 }
 
-bool Machine::load(const Image& kernel, const Image& initrd, const char* /*cmdline*/) {
+bool Machine::load(const Image& kernel, const Image& initrd, const char* cmdline) {
     // Enable in-kernel IOSAPIC + Local SAPIC when supported by the kernel VT-i backend
     (void)_vm.create_irq_chip(kIosapicBase, kLocalSapicBase, Iosapic::kPins);
 
@@ -78,17 +78,20 @@ bool Machine::load(const Image& kernel, const Image& initrd, const char* /*cmdli
     if (!load_kernel(kernel, entry, end)) return false;
     _entry_iip = entry;
 
+    uint64_t initrd_start = 0;
     if (initrd.size) {
         const uint64_t at = initrd_at(initrd);
         if (at < end || !_vm.copy_to(at, initrd.data, initrd.size)) {
             fputs("vrtl: initrd does not fit in guest RAM\n", stderr);
             return false;
         }
+        initrd_start = at;
     }
 
     const uint64_t hz = _vm.caps().counter_hz ? _vm.caps().counter_hz : 1000000000ULL;
-    if (!Firmware::install(_vm, cpus(), kUartBase, kUartIrq, kIosapicBase, kLocalSapicBase, kPciEcamBase, hz)) {
-        fputs("vrtl: failed to install IA-64 PAL/SAL/ACPI firmware tables\n", stderr);
+    if (!Firmware::install(_vm, cpus(), kUartBase, kUartIrq, kIosapicBase, kLocalSapicBase, kPciEcamBase,
+                           kPciMmioBase, kPciIoBase, hz, cmdline, initrd_start, initrd.size)) {
+        fputs("vrtl: failed to install IA-64 PAL/SAL/ACPI/EFI firmware tables\n", stderr);
         return false;
     }
 
@@ -101,6 +104,7 @@ bool Machine::load(const Image& kernel, const Image& initrd, const char* /*cmdli
     }
 
     // Initialize BSP (vCPU 0) at kernel entry in physical mode (vpsr.bn=1, CPL=0, IC=0, I=0)
+    // Pass Linux/ia64 ia64_boot_param physical address in r28 (ignored by krnl start.S).
     abi::VmRegs regs{};
     if (_vm.call(_vm.ring(), abi::kVmGetRegs, &regs, 0) != 0) {
         fputs("vrtl: cannot read IA-64 BSP registers\n", stderr);
@@ -108,6 +112,7 @@ bool Machine::load(const Image& kernel, const Image& initrd, const char* /*cmdli
     }
     regs.iip = _entry_iip & ~0xFULL;
     regs.vpsr = hw::ia64_vti::kPsrBn;
+    regs.r[28] = Firmware::kBootParamAddr;
     regs.lid = 0ULL;
     regs.pr = 1ULL;
     regs.fpsr = hw::ia64_vti::kFpsrDefault;

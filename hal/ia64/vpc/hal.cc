@@ -1039,13 +1039,21 @@ extern "C" [[noreturn]] void hal_main(uint64_t efi_rsdp, uint64_t efi_mem_top) {
     write_rr0(0);
     init_vti_bsp();
 
-    // Read RAM size & CPU count from QEMU ia64-vpc firmware handoff struct at 0xFF000,
-    // or from UEFI EFI_MEMORY_DESCRIPTOR map + ACPI MADT/SPCR/MCFG on real Itanium hardware.
+    // Read RAM size, ACPI RSDP, dynamic cmdline & CPU count from QEMU/vrtl ia64-vpc firmware handoff
+    // struct at 0xFF000, or from UEFI EFI_MEMORY_DESCRIPTOR map + ACPI MADT/SPCR/MCFG on bare metal.
     uint64_t ram_size = 256ULL * 1024 * 1024;
+    const char* fw_cmdline = nullptr;
     g_cpu_count = 1u;
     if (mmio_r64(kFwHandoffAddr) == kFwHandoffMagic) {
         const uint64_t reported = mmio_r64(kFwHandoffAddr + 16u);
         if (reported >= 64ULL * 1024 * 1024) ram_size = reported;
+        const uint64_t ho_rsdp = mmio_r64(kFwHandoffAddr + 24u);
+        if (efi_rsdp == 0 && ho_rsdp != 0 && ho_rsdp < ram_size) efi_rsdp = ho_rsdp;
+        const uint64_t ho_cmd = mmio_r64(kFwHandoffAddr + 56u);
+        if (ho_cmd != 0 && ho_cmd < ram_size) {
+            const char* p = reinterpret_cast<const char*>(static_cast<uintptr_t>(ho_cmd));
+            if (p[0] != '\0') fw_cmdline = p;
+        }
         const uint64_t cpus = mmio_r64(kFwHandoffAddr + 64u);
         if (cpus >= 1u && cpus <= kMaxCpus) g_cpu_count = static_cast<uint32_t>(cpus);
     } else if (efi_mem_top >= 64ULL * 1024 * 1024) {
@@ -1171,8 +1179,11 @@ extern "C" [[noreturn]] void hal_main(uint64_t efi_rsdp, uint64_t efi_mem_top) {
         .arch_name = "ia64",
         .platform_name = "vpc",
         .call_frame = 16,
+        .cmdline = fw_cmdline ? fw_cmdline :
 #ifdef KRNL_CMDLINE
-        .cmdline = KRNL_CMDLINE[0] ? KRNL_CMDLINE : nullptr,
+                   (KRNL_CMDLINE[0] ? KRNL_CMDLINE : nullptr),
+#else
+                   nullptr,
 #endif
     };
 

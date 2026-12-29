@@ -220,6 +220,14 @@ constexpr uint64_t kItirPsMask   = 0x3FULL << 2;
 constexpr uint64_t kItirKeyShift = 8u;
 constexpr uint64_t kItirKeyMask  = 0xFFFFFFULL << 8;
 
+// Protection Key Register (PKR[0..15]) fields (Intel IA-64 SDM Vol. 2)
+constexpr uint64_t kPkrValid     = 1ULL << 0; // entry valid
+constexpr uint64_t kPkrWd        = 1ULL << 1; // write disable
+constexpr uint64_t kPkrRd        = 1ULL << 2; // read disable
+constexpr uint64_t kPkrXd        = 1ULL << 3; // execute disable
+constexpr uint64_t kPkrKeyShift  = 8u;
+constexpr uint64_t kPkrKeyMask   = 0xFFFFFFULL << 8;
+
 // Control register numbers (cr0..cr127)
 constexpr uint8_t kCrDcr  = 0;
 constexpr uint8_t kCrItm  = 1;
