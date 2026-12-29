@@ -480,6 +480,7 @@ bool Win::close_handle(uint32_t h) {
     if ((o->kind == HandleKind::kFile || o->kind == HandleKind::kMapping || o->kind == HandleKind::kSocket) && o->fd >= 0) {
         ::close(o->fd);
     }
+    if (o->kind == HandleKind::kMmio && o->mmio_owned) vm_free(o->aux0);
     *o = HandleObj{};
     return true;
 }
