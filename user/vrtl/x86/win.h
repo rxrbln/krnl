@@ -141,7 +141,7 @@ public:
         kNone = 0, kFile, kMapping, kEvent, kMutex, kSemaphore, kFind, kRegKey,
         kWindow, kDc, kBitmap, kFont, kBrush, kPen, kResource, kRegion, kPalette, kThread,
         kSocket,
-        kDDraw, kDSurface, kDPalette, kDClipper, kD3D7, kD3DDevice7, kD3DVertexBuf7, kGlContext, kDSound, kDSBuffer, kDInput, kDIDevice,
+        kDDraw, kDSurface, kDPalette, kDClipper, kD3DLegacy, kD3D7, kD3DDevice7, kD3DVertexBuf7, kGlContext, kDSound, kDSBuffer, kDInput, kDIDevice,
     };
     struct FindEntry {
         std::string name;
@@ -1237,6 +1237,32 @@ private:
 
     // DirectDraw, DirectSound & DirectInput COM vtable VAs
     uint32_t _vt_ddraw = 0, _vt_ddraw2 = 0, _vt_ddraw7 = 0, _vt_ddsurface = 0, _vt_ddpalette = 0, _vt_ddclipper = 0;
+    uint32_t _vt_d3d1 = 0;
+    uint32_t _vt_dev1 = 0;
+    uint32_t _vt_view1 = 0;
+    uint32_t _vt_buf1 = 0;
+    uint32_t _vt_tex1 = 0;
+    uint32_t legacy_buffer(Machine&, abi::x86::VmRegs&);
+    uint32_t legacy_caps(Machine&, abi::x86::VmRegs&);
+    uint32_t legacy_clear(Machine&, abi::x86::VmRegs&);
+    uint32_t legacy_enum(Machine&, abi::x86::VmRegs&);
+    void legacy_clear_depth();
+    void legacy_triangle(uint32_t a, uint32_t b, uint32_t c);
+    uint32_t legacy_execute(Machine&, abi::x86::VmRegs&);
+    uint32_t legacy_get_data(Machine&, abi::x86::VmRegs&);
+    uint32_t legacy_lock(Machine&, abi::x86::VmRegs&);
+    uint32_t legacy_release(Machine&, abi::x86::VmRegs&);
+    uint32_t legacy_set_data(Machine&, abi::x86::VmRegs&);
+    uint32_t legacy_set_view(Machine&, abi::x86::VmRegs&);
+    uint32_t legacy_tex_handle(Machine&, abi::x86::VmRegs&);
+    uint32_t legacy_tex_load(Machine&, abi::x86::VmRegs&);
+    uint32_t legacy_viewport(Machine&, abi::x86::VmRegs&);
+    uint32_t legacy_device(uint32_t surface, uint32_t dst);
+    uint32_t legacy_object(uint32_t vt, uint32_t dst, uint32_t size);
+    uint32_t create_d3d_device(uint32_t d3d, uint32_t rt, uint32_t dst, uint32_t vt);
+    uint32_t set_render_state(uint32_t state, uint32_t val);
+    uint32_t set_texture(uint32_t stage, uint32_t th);
+    uint32_t _legacy_desc = 0;
     uint32_t _vt_d3d7 = 0, _vt_d3ddev7 = 0, _vt_d3dvb7 = 0;
     uint32_t _vt_dsound = 0, _vt_dsbuffer = 0;
     uint32_t _vt_dinput = 0, _vt_didevice = 0;

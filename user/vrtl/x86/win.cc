@@ -584,7 +584,7 @@ Win::ThunkMode Win::classify_thunk_mode(ApiFn fn) {
         fn == &Win::u32_send_dlg_item_msg_a || fn == &Win::u32_message_box_a || fn == &Win::u32_message_box_ex_a ||
         fn == &Win::dx_dd_enum_display_modes || fn == &Win::dx_ddraw_enum_a || fn == &Win::dx_ddraw_enum_ex_a ||
         fn == &Win::dx_di_enum_devices || fn == &Win::dx_d3d7_enum_devices || fn == &Win::dx_d3d7_enum_zbuffer ||
-        fn == &Win::d3d_dev_enum_tex_formats) {
+        fn == &Win::legacy_enum || fn == &Win::d3d_dev_enum_tex_formats) {
         return Win::ThunkMode::kFull;
     }
     if (fn == &Win::k32_sleep || fn == &Win::k32_enter_cs || fn == &Win::k32_wait_single ||
