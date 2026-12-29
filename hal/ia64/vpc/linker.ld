@@ -13,6 +13,8 @@ SECTIONS
         KEEP(*(.text.boot))
         . = ALIGN(32768);
         KEEP(*(.text.ivt))
+        . = ALIGN(32768);
+        KEEP(*(.text.vmm_ivt))
         *(.text .text.* .gnu.linkonce.t.*)
     }
 

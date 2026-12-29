@@ -12,7 +12,7 @@
 
 namespace vrtl {
 
-enum class LinuxArch : uint8_t { kNone, kX86_64, kI386, kAArch64, kRiscv64, kPpc64 };
+enum class LinuxArch : uint8_t { kNone, kX86_64, kI386, kAArch64, kRiscv64, kPpc64, kIa64 };
 
 class LinuxAbi {
 public:
@@ -57,6 +57,7 @@ public:
                            uint64_t& fs_base, uint64_t& gs_base);
     int64_t syscall_i386(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5);
     int64_t syscall_ppc64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
+    int64_t syscall_ia64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
 
     bool i386_tls(uint16_t sel, uint64_t& base, uint32_t& limit) const;
 

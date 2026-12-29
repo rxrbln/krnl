@@ -3,11 +3,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/ring.h"
+#include "abi/vm.h"
 #include "hal/hal.h"
 #include "hw/uart16550.h"
 #include "../../common/acpi.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
+#include "../../common/ia64_vti_guest.h"
 #include "../../common/usercopy.h"
 
 #include <stddef.h>
@@ -55,6 +57,8 @@ extern "C" void ia64_fpu_save(uint8_t* dst);
 extern "C" void ia64_fpu_load(const uint8_t* src);
 extern "C" int64_t ia64_pal_call_static(uint64_t idx, uint64_t a1, uint64_t a2, uint64_t a3,
                                         uint64_t* out9, uint64_t* out10, uint64_t* out11);
+extern "C" char ia64_vmm_ivt[];
+extern "C" uint64_t ia64_vti_enter(hal::ia64_vti::VtiGuestState* guest, hal::ia64_vti::VtiHostState* host);
 
 // Exposed to trap.S (per-CPU arrays indexed by cr.lid[25:24])
 extern "C" {
@@ -656,6 +660,209 @@ void print_hex64(uint64_t v) {
     for (int s = 60; s >= 0; s -= 4) console_putc(kHex[(v >> s) & 0xFu]);
 }
 
+// ============================================================================
+// Intel IA-64 VT-i Hardware Virtualization Backend
+// ============================================================================
+constexpr uint32_t kVtiVpdPoolCount = 16u;
+alignas(65536) hw::ia64_vti::Vpd g_vti_vpd_pool[kVtiVpdPoolCount];
+alignas(4096) uint8_t g_vti_env_buf[kMaxCpus][4096];
+hal::ia64_vti::Hypervisor g_vti;
+uint64_t g_vti_ptce_base = 0;
+uint32_t g_vti_ptce_c1 = 1u, g_vti_ptce_c2 = 1u, g_vti_ptce_s1 = 0u, g_vti_ptce_s2 = 0u;
+
+void vti_tlb_insert(bool is_inst, uint64_t va, uint64_t pte, uint64_t ps_log2, uint64_t rr_val) {
+    const uint64_t reg_addr = va & (7ULL << 61);
+    const uint64_t itir = (ps_log2 & 0x3FULL) << 2;
+    uint64_t old_rr = 0;
+    asm volatile("mov %0 = rr[%1]" : "=r"(old_rr) : "r"(reg_addr));
+    asm volatile("mov rr[%0] = %1;; srlz.d;; srlz.i" : : "r"(reg_addr), "r"(rr_val) : "memory");
+    if (is_inst) {
+        asm volatile(
+            "rsm psr.ic;; srlz.d;;\n"
+            "mov cr.ifa = %0;;\n"
+            "mov cr.itir = %1;;\n"
+            "srlz.d;;\n"
+            "itc.i %2;;\n"
+            "ssm psr.ic;; srlz.d;; srlz.i;;\n"
+            : : "r"(va & ~0xFFFULL), "r"(itir), "r"(pte) : "memory");
+    } else {
+        asm volatile(
+            "rsm psr.ic;; srlz.d;;\n"
+            "mov cr.ifa = %0;;\n"
+            "mov cr.itir = %1;;\n"
+            "srlz.d;;\n"
+            "itc.d %2;;\n"
+            "ssm psr.ic;; srlz.d;; srlz.i;;\n"
+            : : "r"(va & ~0xFFFULL), "r"(itir), "r"(pte) : "memory");
+    }
+    asm volatile("mov rr[%0] = %1;; srlz.d;; srlz.i" : : "r"(reg_addr), "r"(old_rr) : "memory");
+}
+
+void vti_tlb_purge_page(uint64_t va, uint64_t ps_log2, uint64_t rr_val) {
+    const uint64_t reg_addr = va & (7ULL << 61);
+    const uint64_t ps = (ps_log2 & 0x3FULL) << 2;
+    uint64_t old_rr = 0;
+    asm volatile("mov %0 = rr[%1]" : "=r"(old_rr) : "r"(reg_addr));
+    asm volatile("mov rr[%0] = %1;; srlz.d;; srlz.i" : : "r"(reg_addr), "r"(rr_val) : "memory");
+    asm volatile("ptc.ga %0, %1;; srlz.d;; srlz.i" : : "r"(va & ~0xFFFULL), "r"(ps) : "memory");
+    asm volatile("mov rr[%0] = %1;; srlz.d;; srlz.i" : : "r"(reg_addr), "r"(old_rr) : "memory");
+}
+
+void vti_tlb_purge_all() {
+    uint64_t addr = g_vti_ptce_base;
+    for (uint32_t i = 0; i < g_vti_ptce_c1; ++i) {
+        for (uint32_t j = 0; j < g_vti_ptce_c2; ++j) {
+            asm volatile("ptc.e %0;; srlz.d;; srlz.i" : : "r"(addr) : "memory");
+            addr += g_vti_ptce_s2;
+        }
+        addr += g_vti_ptce_s1;
+    }
+}
+
+void vti_service_host_irq() {
+    const uint32_t cpu = hw_cpu_id();
+    const uint64_t ivr = read_ivr() & 0xFFu;
+    if (ivr == 0x0Fu) return;
+    if (ivr == kTimerVec) {
+        write_eoi();
+        if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+    } else if (ivr == kIpiVec) {
+        write_eoi();
+        if (g_callbacks && g_callbacks->on_ipi) g_callbacks->on_ipi(cpu);
+    } else if (ivr >= kIrqVecBase && ivr < kIrqVecBase + 24u) {
+        const uint32_t irq = static_cast<uint32_t>(ivr - kIrqVecBase);
+        write_eoi();
+        mmio_w32(g_iosapic_base + 0x40u, static_cast<uint32_t>(ivr));
+        if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
+    } else {
+        write_eoi();
+    }
+}
+
+int64_t vti_pal_vp_create(hal::PhysAddr vpd_pa, uint64_t vmm_iva, uint64_t features) {
+    uint64_t r9 = 0, r10 = 0, r11 = 0;
+    return ia64_pal_call_static(hw::ia64_vti::kPalVpCreate, vpd_pa, vmm_iva, features, &r9, &r10, &r11);
+}
+
+int64_t vti_pal_vp_save(hal::PhysAddr vpd_pa) {
+    uint64_t r9 = 0, r10 = 0, r11 = 0;
+    return ia64_pal_call_static(hw::ia64_vti::kPalVpSave, vpd_pa, 0u, 0u, &r9, &r10, &r11);
+}
+
+int64_t vti_pal_vp_restore(hal::PhysAddr vpd_pa) {
+    uint64_t r9 = 0, r10 = 0, r11 = 0;
+    return ia64_pal_call_static(hw::ia64_vti::kPalVpRestore, vpd_pa, 0u, 0u, &r9, &r10, &r11);
+}
+
+hal::PhysAddr vti_alloc_page() {
+    return (g_callbacks && g_callbacks->alloc_pt_page) ? g_callbacks->alloc_pt_page() : 0;
+}
+
+void vti_free_page(hal::PhysAddr pa) {
+    if (g_callbacks && g_callbacks->free_pt_page) g_callbacks->free_pt_page(pa);
+}
+
+void* vti_phys_ptr(hal::PhysAddr pa) { return reinterpret_cast<void*>(static_cast<uintptr_t>(pa)); }
+
+void init_vti_cpu(uint32_t cpu) {
+    if (!g_vti.available || cpu >= kMaxCpus) return;
+    uint64_t r9 = 0, r10 = 0, r11 = 0;
+    const uint64_t vmm_iva_pa = reinterpret_cast<uintptr_t>(ia64_vmm_ivt);
+    const uint64_t env_pa = reinterpret_cast<uintptr_t>(g_vti_env_buf[cpu]);
+    (void)ia64_pal_call_static(hw::ia64_vti::kPalVpInitEnv,
+                               hw::ia64_vti::kVpInitEnable | hw::ia64_vti::kVpInitPhysVmm,
+                               env_pa, vmm_iva_pa, &r9, &r10, &r11);
+}
+
+void init_vti_bsp() {
+    uint64_t r9 = 0, r10 = 0, r11 = 0;
+    if (ia64_pal_call_static(hw::ia64_vti::kPalPtceInfo, 0u, 0u, 0u, &r9, &r10, &r11) == 0) {
+        g_vti_ptce_base = r9;
+        g_vti_ptce_c1 = static_cast<uint32_t>(r10 >> 32) ? static_cast<uint32_t>(r10 >> 32) : 1u;
+        g_vti_ptce_c2 = static_cast<uint32_t>(r10 & 0xFFFFFFFFu) ? static_cast<uint32_t>(r10 & 0xFFFFFFFFu) : 1u;
+        g_vti_ptce_s1 = static_cast<uint32_t>(r11 >> 32);
+        g_vti_ptce_s2 = static_cast<uint32_t>(r11 & 0xFFFFFFFFu);
+    }
+
+    r9 = r10 = r11 = 0;
+    const int64_t vp_rc = ia64_pal_call_static(hw::ia64_vti::kPalVpInfo, 0u, 0u, 0u, &r9, &r10, &r11);
+    const bool has_vti = (vp_rc == 0);
+    const uint64_t vmm_iva_pa = reinterpret_cast<uintptr_t>(ia64_vmm_ivt);
+
+    hal::ia64_vti::HwOps hw_ops{
+        .alloc_page = vti_alloc_page,
+        .free_page = vti_free_page,
+        .phys_ptr = vti_phys_ptr,
+        .timer_now = timer_now,
+        .timer_set_next = timer_set_next,
+        .cpu_id = current_cpu_id,
+        .tlb_insert = vti_tlb_insert,
+        .tlb_purge_page = vti_tlb_purge_page,
+        .tlb_purge_all = vti_tlb_purge_all,
+        .icache_sync = icache_sync,
+        .pal_vp_create = vti_pal_vp_create,
+        .pal_vp_save = vti_pal_vp_save,
+        .pal_vp_restore = vti_pal_vp_restore,
+        .vti_enter = ia64_vti_enter,
+        .service_host_irq = vti_service_host_irq,
+    };
+    g_vti.init(hw_ops, vmm_iva_pa, has_vti, static_cast<uint32_t>(r11), r9, r10);
+    g_vti.counter_hz = 1000000000ULL;
+    if (ia64_pal_call_static(hw::ia64_vti::kPalFreqBase, 0u, 0u, 0u, &r9, &r10, &r11) == 0 && r9 != 0) {
+        uint64_t base_hz = r9;
+        uint64_t p_rat = 0, b_rat = 0, i_rat = 0;
+        if (ia64_pal_call_static(hw::ia64_vti::kPalFreqRatios, 0u, 0u, 0u, &p_rat, &b_rat, &i_rat) == 0) {
+            const uint64_t num = i_rat >> 32;
+            const uint64_t den = i_rat & 0xFFFFFFFFULL;
+            if (num != 0 && den != 0) base_hz = (base_hz * num) / den;
+        }
+        if (base_hz >= 1000000ULL) g_vti.counter_hz = base_hz;
+    }
+    g_vti.register_vpd_pool(g_vti_vpd_pool, reinterpret_cast<uintptr_t>(g_vti_vpd_pool), kVtiVpdPoolCount);
+    if (has_vti) {
+        init_vti_cpu(0u);
+        static constexpr char msg[] = "[hal-ia64] Intel VT-i hardware virtualization enabled\n";
+        console_write(msg, sizeof(msg) - 1);
+    }
+}
+
+bool vm_query_op(abi::VmCaps* out) { return g_vti.query(out); }
+hal::Vm* vm_create_op(uint32_t flags) { return g_vti.create_vm(flags); }
+void vm_destroy_op(hal::Vm& vm) { g_vti.destroy_vm(static_cast<hal::ia64_vti::Hypervisor::Vm&>(vm)); }
+bool vm_map_op(hal::Vm& vm, uint64_t gpa, hal::PhysAddr hpa, size_t pages, bool writable) {
+    return g_vti.map(static_cast<hal::ia64_vti::Hypervisor::Vm&>(vm), gpa, hpa, pages, writable);
+}
+hal::Vcpu* vcpu_create_op(hal::Vm& vm) {
+    return g_vti.create_vcpu(static_cast<hal::ia64_vti::Hypervisor::Vm&>(vm));
+}
+bool vcpu_get_regs_op(hal::Vcpu& v, abi::VmRegs* out) {
+    return g_vti.get_regs(static_cast<hal::ia64_vti::Hypervisor::Vcpu&>(v), out);
+}
+bool vcpu_set_regs_op(hal::Vcpu& v, const abi::VmRegs& in) {
+    return g_vti.set_regs(static_cast<hal::ia64_vti::Hypervisor::Vcpu&>(v), in);
+}
+bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
+    return g_vti.run(static_cast<hal::ia64_vti::Hypervisor::Vcpu&>(v), run);
+}
+bool vm_irqchip_op(hal::Vm& vm, uint64_t a0, uint64_t a1, uint64_t a2) {
+    return g_vti.create_irqchip(static_cast<hal::ia64_vti::Hypervisor::Vm&>(vm), a0, a1, a2);
+}
+bool vm_set_irq_op(hal::Vm& vm, uint32_t vcpu, uint32_t irq, bool level) {
+    return g_vti.set_irq(static_cast<hal::ia64_vti::Hypervisor::Vm&>(vm), vcpu, irq, level);
+}
+bool vm_msi_op(hal::Vm& vm, uint64_t addr, uint32_t data) {
+    return g_vti.inject_msi(static_cast<hal::ia64_vti::Hypervisor::Vm&>(vm), addr, data);
+}
+bool vcpu_wait_op(hal::Vcpu& v, uint64_t* until) {
+    return g_vti.vcpu_wait(static_cast<hal::ia64_vti::Hypervisor::Vcpu&>(v), until);
+}
+uint32_t vm_wake_op(hal::Vm& vm) {
+    return g_vti.vm_wake(static_cast<hal::ia64_vti::Hypervisor::Vm&>(vm));
+}
+bool vcpu_mmio_write_info_op(hal::Vcpu& v, uint64_t* out_val, uint8_t* out_size, bool advance) {
+    return g_vti.mmio_write_info(static_cast<hal::ia64_vti::Hypervisor::Vcpu&>(v), out_val, out_size, advance);
+}
+
 } // namespace
 
 extern "C" [[noreturn]] void hal_ap_main(uint32_t cpu) {
@@ -665,6 +872,7 @@ extern "C" [[noreturn]] void hal_ap_main(uint32_t cpu) {
     write_tpr(0);
     write_itv(1ULL << 16);
     write_rr0(0);
+    init_vti_cpu(cpu);
     for (;;) {
         auto fn = __atomic_load_n(&g_ap_entry[cpu], __ATOMIC_ACQUIRE);
         if (fn) fn(cpu);
@@ -782,6 +990,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t efi_rsdp, uint64_t efi_mem_top) {
     write_tpr(0);
     write_itv(1ULL << 16);
     write_rr0(0);
+    init_vti_bsp();
 
     // Read RAM size & CPU count from QEMU ia64-vpc firmware handoff struct at 0xFF000,
     // or from UEFI EFI_MEMORY_DESCRIPTOR map + ACPI MADT/SPCR/MCFG on real Itanium hardware.
@@ -870,6 +1079,20 @@ extern "C" [[noreturn]] void hal_main(uint64_t efi_rsdp, uint64_t efi_mem_top) {
         .rtc_unix_secs = rtc_read_epoch,
         .wait_for_interrupt = wait_for_interrupt,
         .cpu_topology = cpu_topology,
+        .vm_query = vm_query_op,
+        .vm_create = vm_create_op,
+        .vm_destroy = vm_destroy_op,
+        .vm_map = vm_map_op,
+        .vcpu_create = vcpu_create_op,
+        .vcpu_get_regs = vcpu_get_regs_op,
+        .vcpu_set_regs = vcpu_set_regs_op,
+        .vcpu_run = vcpu_run_op,
+        .vm_irqchip = vm_irqchip_op,
+        .vm_set_irq = vm_set_irq_op,
+        .vcpu_wait = vcpu_wait_op,
+        .vm_wake = vm_wake_op,
+        .vm_msi = vm_msi_op,
+        .vcpu_mmio_write_info = vcpu_mmio_write_info_op,
     };
 
     const hal::BootInfo boot{

@@ -300,9 +300,9 @@ else ifeq ($(ARCH),ia64)
   OBJCOPY     := $(IA64_PREFIX)objcopy
   TRIPLE      := ia64-unknown-none-elf
   USER_TRIPLE := ia64-unknown-none-elf
-  ARCHFLAGS       := -G 0 -mno-sdata -mfixed-range=f32-f127 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
-  USER_AFLAGS     := -G 0 -mno-sdata -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
-  USER_PIE_AFLAGS := -G 0 -mno-sdata -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  ARCHFLAGS       := -G 0 -mno-sdata -mfixed-range=f32-f127 -U__linux__ -Ulinux -U__gnu_linux__ -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_AFLAGS     := -G 0 -mno-sdata -U__linux__ -Ulinux -U__gnu_linux__ -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_PIE_AFLAGS := -G 0 -mno-sdata -U__linux__ -Ulinux -U__gnu_linux__ -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
   USER_LD     := user/user_ia64.ld
   RIVR_TARGET := ia64-krnl
   QEMU        ?= /tmp/qemu-ia64-build/qemu-system-ia64
@@ -843,7 +843,7 @@ EXT2_CXX_TOOLS += pmcstat intelwm
 EXT2_CXX_TOOLS += pmusnap
 EXT2_CXX_TOOLS += acpi cpupower powerstat vrtl
 endif
-ifneq ($(filter riscv64 aarch64 ppc64 ppc64le,$(ARCH)),)
+ifneq ($(filter riscv64 aarch64 ppc64 ppc64le ia64,$(ARCH)),)
 EXT2_CXX_TOOLS += vrtl
 endif
 ifeq ($(ARCH),i860)
@@ -983,11 +983,15 @@ $(BUILD_DIR)/hal/prom_init.o: $(HAL_DIR)/prom_init.cc hal/common/ofw_claim.h hal
 endif
 
 ifeq ($(ARCH),ia64)
-HAL_OBJS += $(BUILD_DIR)/hal/efi.o
+HAL_OBJS += $(BUILD_DIR)/hal/efi.o $(BUILD_DIR)/hal/vti.o
 
 $(BUILD_DIR)/hal/efi.o: $(HAL_DIR)/efi.cc $(wildcard $(HAL_DIR)/*.h include/hal/*.h include/abi/*.h)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/hal/vti.o: $(HAL_DIR)/vti.S
+	@mkdir -p $(dir $@)
+	$(AS) $(ASFLAGS) -c $< -o $@
 endif
 
 all: $(TARGET) $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
@@ -2823,7 +2827,7 @@ $(USER_DIR)/ext2_luks.elf: user/common/luks.h user/common/json.h user/common/vec
 
 # Each architecture has its machine in a directory of its own; top-level files are shared.
 # On AArch64 we also include the x86 PC/DOS/interpreter/RIR JIT stack so DOS programs run via RIR.
-VRTL_MACHINE := $(if $(filter riscv64,$(ARCH)),riscv)$(if $(filter aarch64,$(ARCH)),arm64)$(if $(filter ppc64 ppc64le,$(ARCH)),ppc64)
+VRTL_MACHINE := $(if $(filter riscv64,$(ARCH)),riscv)$(if $(filter aarch64,$(ARCH)),arm64)$(if $(filter ppc64 ppc64le,$(ARCH)),ppc64)$(if $(filter ia64,$(ARCH)),ia64)
 ifeq ($(VRTL_MACHINE),arm64)
 VRTL_SRCS := $(wildcard user/vrtl/*.cc) $(filter-out user/vrtl/x86/main.cc user/vrtl/x86/load.cc user/vrtl/x86/container.cc user/vrtl/x86/android.cc,$(wildcard user/vrtl/x86/*.cc)) $(wildcard user/vrtl/arm64/*.cc)
 else ifneq ($(VRTL_MACHINE),)
@@ -2832,7 +2836,7 @@ else
 VRTL_SRCS := $(wildcard user/vrtl/*.cc) $(wildcard user/vrtl/x86/*.cc)
 endif
 VRTL_OBJS := $(patsubst user/vrtl/%.cc,$(USER_DIR)/vrtl/%.o,$(VRTL_SRCS))
-$(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h user/vrtl/guest/*.h user/vrtl/x86/*.h user/vrtl/riscv/*.h user/vrtl/arm64/*.h user/vrtl/ppc64/*.h lib/media/*.h) include/snd/synth_plugin.h assets/font8x8.psf assets/font8x16.psf user/common/drm2d.h $(HW_HDRS) $(ABI_HDRS) $(LIBC_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/json.h user/common/fs_space.h user/common/disk_size.h user/common/byte_queue.h user/common/pcm_convert.h user/common/pcm_position.h user/common/pcm_stream.h user/common/parse_num.h user/common/proc_value.h user/common/sort.h user/common/vec.h $(LIBCXX_HEADERS)
+$(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h user/vrtl/guest/*.h user/vrtl/x86/*.h user/vrtl/riscv/*.h user/vrtl/arm64/*.h user/vrtl/ppc64/*.h user/vrtl/ia64/*.h lib/media/*.h) include/snd/synth_plugin.h assets/font8x8.psf assets/font8x16.psf user/common/drm2d.h $(HW_HDRS) $(ABI_HDRS) $(LIBC_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/json.h user/common/fs_space.h user/common/disk_size.h user/common/byte_queue.h user/common/pcm_convert.h user/common/pcm_position.h user/common/pcm_stream.h user/common/parse_num.h user/common/proc_value.h user/common/sort.h user/common/vec.h $(LIBCXX_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(LIBCXX_CXXFLAGS) $(GPU_JIT_FLAGS) -Iuser/vrtl -Igpu -c $< -o $@
 

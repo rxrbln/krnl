@@ -41,7 +41,7 @@ constexpr bool page_up_checked(uint64_t x, uint64_t& out) {
 }
 
 constexpr uint8_t kElfClass32 = 1, kElfClass64 = 2;
-constexpr uint16_t kEtExec = 2, kEtDyn = 3, kEm386 = 3, kEmPpc64 = 21, kEmX86_64 = 62, kEmAArch64 = 183, kEmRiscv = 243;
+constexpr uint16_t kEtExec = 2, kEtDyn = 3, kEm386 = 3, kEmPpc64 = 21, kEmIa64 = 50, kEmX86_64 = 62, kEmAArch64 = 183, kEmRiscv = 243;
 constexpr uint32_t kPtLoad = 1, kPtInterp = 3, kPtPhdr = 6, kPfExec = 1;
 constexpr uint32_t kLinuxMapShared = 0x01u, kLinuxMapFixed = 0x10u, kLinuxMapAnon = 0x20u;
 constexpr uint16_t kLinuxAfUnix = 1, kLinuxAfNetlink = 16, kLinuxAfPacket = 17;
@@ -421,6 +421,7 @@ uint16_t elf_machine_for(LinuxArch a) {
     case LinuxArch::kAArch64: return kEmAArch64;
     case LinuxArch::kRiscv64: return kEmRiscv;
     case LinuxArch::kPpc64: return kEmPpc64;
+    case LinuxArch::kIa64: return kEmIa64;
     default: return 0;
     }
 }
@@ -436,6 +437,7 @@ const char* platform_for(LinuxArch a) {
 #else
     case LinuxArch::kPpc64: return "ppc64le";
 #endif
+    case LinuxArch::kIa64: return "ia64";
     default: return "unknown";
     }
 }
@@ -447,6 +449,7 @@ uint64_t hwcap_for(LinuxArch a) {
     case LinuxArch::kAArch64: return 3u;       // FP | ASIMD
     case LinuxArch::kRiscv64: return 0x112Du;  // IMAFDC
     case LinuxArch::kPpc64: return 0x5C000080u; // PPC_FEATURE_64 | HAS_ALTIVEC | HAS_FPU | HAS_MMU | HAS_VSX
+    case LinuxArch::kIa64: return 1u;           // IA64 long-branch / standard features
     default: return 0;
     }
 }
@@ -512,6 +515,7 @@ LinuxArch LinuxAbi::probe_elf(const char* path) {
         if (mach == kEmAArch64) return LinuxArch::kAArch64;
         if (mach == kEmRiscv) return LinuxArch::kRiscv64;
         if (mach == kEmPpc64) return LinuxArch::kPpc64;
+        if (mach == kEmIa64) return LinuxArch::kIa64;
     } else if (h[4] == kElfClass32 && mach == kEm386) {
         return LinuxArch::kI386;
     }
@@ -4242,6 +4246,142 @@ int64_t LinuxAbi::syscall_ppc64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t 
     case 114: return -ECHILD;
     case 359: return sys_getrandom(a0, a1);
     case 383: return sys_statx(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2), a4);
+    default: return -ENOSYS;
+    }
+}
+
+// Linux IA-64 syscall table (arch/ia64/include/uapi/asm/unistd.h, base = 1024).
+int64_t LinuxAbi::syscall_ia64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+    switch (nr) {
+    case 1025: return syscall_generic(93, a0, 0, 0, 0, 0, 0);                                   // exit
+    case 1027: return syscall_generic(63, a0, a1, a2, 0, 0, 0);                                 // read
+    case 1028: return syscall_generic(64, a0, a1, a2, 0, 0, 0);                                 // write
+    case 1029: return sys_close(static_cast<int>(a0));                                          // close
+    case 1030: return sys_openat(AT_FDCWD, a0, static_cast<uint32_t>(a1) | 0x241u, static_cast<uint32_t>(a2), false); // creat
+    case 1031: return sys_linkat(AT_FDCWD, a0, AT_FDCWD, a1, 0);                                // link
+    case 1032: return sys_unlinkat(AT_FDCWD, a0, 0);                                            // unlink
+    case 1034: return sys_openat(AT_FDCWD, a0, static_cast<uint32_t>(a1), static_cast<uint32_t>(a2), false); // open
+    case 1035: return syscall_generic(49, a0, 0, 0, 0, 0, 0);                                   // chdir
+    case 1036: return sys_fchmodat(AT_FDCWD, a0, static_cast<uint32_t>(a1), 0);                 // chmod
+    case 1039: return syscall_generic(62, a0, a1, a2, 0, 0, 0);                                 // lseek
+    case 1040: return static_cast<int64_t>(getpid());                                           // getpid
+    case 1041: return static_cast<int64_t>(getpid());                                           // getppid
+    case 1044: return static_cast<int64_t>(getuid());                                           // getuid
+    case 1045: return static_cast<int64_t>(geteuid());                                          // geteuid
+    case 1047: return static_cast<int64_t>(getgid());                                           // getgid
+    case 1048: return static_cast<int64_t>(getegid());                                          // getegid
+    case 1054: return sys_faccessat(AT_FDCWD, a0, static_cast<int>(a1), 0);                     // access
+    case 1056: return sys_kill(static_cast<int>(a0), static_cast<int>(a1));                     // kill
+    case 1057: return sys_renameat2(AT_FDCWD, a0, AT_FDCWD, a1, 0);                             // rename
+    case 1058: return sys_mkdirat(AT_FDCWD, a0, static_cast<uint32_t>(a1));                     // mkdir
+    case 1059: return sys_unlinkat(AT_FDCWD, a0, 0x200u);                                       // rmdir
+    case 1060: return sys_brk(a0);                                                              // brk
+    case 1061: return sys_dup(static_cast<int>(a0));                                            // dup
+    case 1062: return sys_ioctl(static_cast<int>(a0), static_cast<uint32_t>(a1), a2);           // ioctl
+    case 1063: return sys_fcntl(static_cast<int>(a0), static_cast<int>(a1), a2);                // fcntl
+    case 1064: return sys_umask(static_cast<uint32_t>(a0));                                     // umask
+    case 1066: return sys_dup2(static_cast<int>(a0), static_cast<int>(a1), false, false);       // dup2
+    case 1079: return syscall_generic(169, a0, a1, 0, 0, 0, 0);                                 // gettimeofday
+    case 1084: return sys_symlinkat(a0, AT_FDCWD, a1);                                          // symlink
+    case 1086: return sys_readlinkat(AT_FDCWD, a0, a1, a2);                                     // readlink
+    case 1091: return syscall_generic(46, a0, a1, 0, 0, 0, 0);                                  // ftruncate
+    case 1092: return syscall_generic(52, a0, a1, 0, 0, 0, 0);                                  // fchmod
+    case 1097: return sys_statfs(a0, a1, 0);                                                    // statfs
+    case 1098: return sys_fstatfs(static_cast<int>(a0), a1, 0);                                 // fstatfs
+    case 1106: return sys_readv_writev(false, static_cast<int>(a0), a1, static_cast<int>(a2));  // readv
+    case 1107: return sys_readv_writev(true, static_cast<int>(a0), a1, static_cast<int>(a2));   // writev
+    case 1112: return sys_poll(a0, a1, static_cast<int>(a2));                                   // poll
+    case 1116: return sys_sysinfo(a0, true);                                                    // sysinfo
+    case 1130: return sys_uname(a0, platform_for(_arch));                                       // uname
+    case 1151: return sys_mmap(a0, a1, static_cast<int>(a2), static_cast<int>(a3), static_cast<int>(static_cast<int32_t>(a4)), a5); // mmap
+    case 1152: return sys_munmap(a0, a1);                                                       // munmap
+    case 1155: return sys_mprotect(a0, a1, static_cast<int>(a2));                               // mprotect
+    case 1156: return sys_mremap(a0, a1, a2, a3, a4);                                           // mremap
+    case 1157: return sys_msync(a0, a1, static_cast<int>(a2));                                  // msync
+    case 1168: return syscall_generic(101, a0, a1, 0, 0, 0, 0);                                 // nanosleep
+    case 1172: return sys_mmap(a0, a1, static_cast<int>(a2), static_cast<int>(a3), static_cast<int>(static_cast<int32_t>(a4)), a5 << 12); // mmap2
+    case 1177: return sys_rt_sigaction(static_cast<int>(a0), a1, a2, a3);                       // rt_sigaction
+    case 1179: return sys_rt_sigprocmask(static_cast<int>(a0), a1, a2, a3);                     // rt_sigprocmask
+    case 1184: return syscall_generic(17, a0, a1, 0, 0, 0, 0);                                  // getcwd
+    case 1190: return sys_socket(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2));
+    case 1191: return sys_bind_connect(false, static_cast<int>(a0), a1, static_cast<uint32_t>(a2));
+    case 1192: return sys_bind_connect(true, static_cast<int>(a0), a1, static_cast<uint32_t>(a2));
+    case 1193: return sys_listen(static_cast<int>(a0), static_cast<int>(a1));
+    case 1194: return sys_accept4(static_cast<int>(a0), a1, a2, 0);
+    case 1195: return sys_sockname(false, static_cast<int>(a0), a1, a2);
+    case 1196: return sys_sockname(true, static_cast<int>(a0), a1, a2);
+    case 1197: return sys_socketpair(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2), a3);
+    case 1200: return sys_sendto(static_cast<int>(a0), a1, a2, static_cast<int>(a3), a4, static_cast<uint32_t>(a5));
+    case 1201: return sys_recvfrom(static_cast<int>(a0), a1, a2, static_cast<int>(a3), a4, a5);
+    case 1202: return sys_shutdown(static_cast<int>(a0), static_cast<int>(a1));
+    case 1203: return sys_setsockopt(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2), a3, static_cast<uint32_t>(a4));
+    case 1204: return sys_getsockopt(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2), a3, a4);
+    case 1205: return sys_sendmsg(static_cast<int>(a0), a1, static_cast<int>(a2));
+    case 1206: return sys_recvmsg(static_cast<int>(a0), a1, static_cast<int>(a2));
+    case 1210: case 1211: case 1212: { // stat / lstat / fstat
+        uint8_t* const dst = guest_slice(a1, sizeof(LinuxStatX64));
+        if (!dst) return -EFAULT;
+        struct stat st{};
+        int64_t rc = -1;
+        if (nr == 1212) {
+            const int hfd = to_host_fd(static_cast<int>(a0));
+            if (hfd < 0) return -EBADF;
+            rc = ret_errno(fstat(hfd, &st));
+        } else {
+            rc = stat_at(AT_FDCWD, a0, nr == 1211 ? 0x100u : 0u, &st);
+        }
+        if (rc < 0) return rc;
+        LinuxStatX64 ls{};
+        fill_stat_x64(ls, st);
+        memcpy(dst, &ls, sizeof(ls));
+        return 0;
+    }
+    case 1214: return syscall_generic(61, a0, a1, a2, 0, 0, 0);                                 // getdents64
+    case 1215: return syscall_generic(67, a0, a1, a2, a3, 0, 0);                                // pread64
+    case 1216: return syscall_generic(68, a0, a1, a2, a3, 0, 0);                                // pwrite64
+    case 1230: return static_cast<int64_t>(getpid());                                           // gettid
+    case 1233: return static_cast<int64_t>(getpid());                                           // set_tid_address
+    case 1236: return syscall_generic(94, a0, 0, 0, 0, 0, 0);                                   // exit_group
+    case 1243: return sys_epoll_create1(0);                                                     // epoll_create
+    case 1244: return sys_epoll_ctl(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2), a3);
+    case 1245: return sys_epoll_wait(static_cast<int>(a0), a1, static_cast<int>(a2), static_cast<int>(a3));
+    case 1254: return sys_clock_get(false, a0, a1, true);                                       // clock_gettime
+    case 1255: return sys_clock_get(true, a0, a1, true);                                        // clock_getres
+    case 1259: return sys_tgkill(static_cast<int>(a0), static_cast<int>(a1), static_cast<int>(a2));
+    case 1282: return syscall_generic(56, a0, a1, a2, a3, 0, 0);                                // openat
+    case 1283: return syscall_generic(34, a0, a1, a2, 0, 0, 0);                                 // mkdirat
+    case 1287: { // newfstatat
+        uint8_t* const dst = guest_slice(a2, sizeof(LinuxStatX64));
+        if (!dst) return -EFAULT;
+        struct stat st{};
+        const int64_t rc = stat_at(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a3), &st);
+        if (rc < 0) return rc;
+        LinuxStatX64 ls{};
+        fill_stat_x64(ls, st);
+        memcpy(dst, &ls, sizeof(ls));
+        return 0;
+    }
+    case 1288: return sys_unlinkat(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2));    // unlinkat
+    case 1289: return sys_renameat2(static_cast<int32_t>(a0), a1, static_cast<int32_t>(a2), a3, 0);
+    case 1290: return sys_linkat(static_cast<int32_t>(a0), a1, static_cast<int32_t>(a2), a3, static_cast<uint32_t>(a4));
+    case 1291: return sys_symlinkat(a0, static_cast<int32_t>(a1), a2);
+    case 1292: return sys_readlinkat(static_cast<int32_t>(a0), a1, a2, a3);
+    case 1293: return sys_fchmodat(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2), 0);
+    case 1294: return sys_faccessat(static_cast<int32_t>(a0), a1, static_cast<int>(a2), 0);
+    case 1295: return sys_select(static_cast<int>(a0), a1, a2, a3, a4, true, true);
+    case 1296: return sys_ppoll(a0, a1, a2, true);
+    case 1309: return sys_eventfd2(static_cast<uint32_t>(a0), 0);
+    case 1310: return sys_timerfd_create(static_cast<int>(a0), static_cast<uint32_t>(a1));
+    case 1312: return sys_timerfd_settime(static_cast<int>(a0), static_cast<int>(a1), a2, a3, true);
+    case 1313: return sys_timerfd_gettime(static_cast<int>(a0), a1, true);
+    case 1316: return sys_eventfd2(static_cast<uint32_t>(a0), static_cast<uint32_t>(a1));
+    case 1317: return sys_epoll_create1(static_cast<uint32_t>(a0));
+    case 1318: return syscall_generic(59, a0, a1, 0, 0, 0, 0);                                  // pipe2
+    case 1319: return syscall_generic(24, a0, a1, a2, 0, 0, 0);                                 // dup3
+    case 1326: return syscall_generic(261, a0, a1, a2, a3, 0, 0);                               // prlimit64
+    case 1338: return sys_getrandom(a0, a1);                                                    // getrandom
+    case 1350: return sys_statx(static_cast<int32_t>(a0), a1, static_cast<uint32_t>(a2), a4);   // statx
+    case 1185: case 1231: case 1298: case 1154: return 0; // sigaltstack, futex, set_robust_list, madvise
     default: return -ENOSYS;
     }
 }

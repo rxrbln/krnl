@@ -1,5 +1,5 @@
 // Unified hardware virtualization userspace ABI: what all architectures share; the registers, exits and kVmRun block
-// of a guest are those of the host's architecture (vm_x86.h, vm_riscv.h, vm_arm64.h, vm_ppc64.h)
+// of a guest are those of the host's architecture (vm_x86.h, vm_riscv.h, vm_arm64.h, vm_ppc64.h, vm_ia64.h)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -35,6 +35,7 @@ enum VmBackend : uint32_t {
     kVmBackendRiscvH   = 4, // RISC-V hypervisor extension (HS mode), two-stage translation
     kVmBackendArmEl2   = 5, // AArch64 EL2 (the kernel stays in EL1), two-stage translation
     kVmBackendPaprNested = 6, // 64-bit PowerPC: guests of a pseries partition (H_GUEST_* hypercalls), radix tables
+    kVmBackendIntelVti = 7, // Intel Itanium VT-i (PSR.vm, PAL_VP_*, shadow TLB / metaphysical translation)
 };
 
 // Capability bitmask in VmCaps::caps
@@ -83,6 +84,7 @@ inline const char* vm_backend_name(uint32_t backend) {
     case kVmBackendRiscvH:   return "riscv-h";
     case kVmBackendArmEl2:   return "arm-el2";
     case kVmBackendPaprNested: return "papr-nested";
+    case kVmBackendIntelVti: return "intel-vti";
     default:                 return "none";
     }
 }
@@ -131,7 +133,9 @@ constexpr uint32_t kIoEventUnregister = 1u << 2; // Remove matching registered d
 
 } // namespace abi
 
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(KRNL_ABI_VM_IA64) || defined(__ia64__)
+#include "abi/vm_ia64.h"
+#elif defined(__x86_64__) || defined(__i386__)
 #include "abi/vm_x86.h"
 #elif defined(__riscv) && __riscv_xlen == 64
 #include "abi/vm_riscv.h"
