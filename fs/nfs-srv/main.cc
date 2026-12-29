@@ -1870,7 +1870,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     if (done < want && g_nfs.ra_eof && pos + take == g_nfs.ra_off + g_nfs.ra_len) break;
                                     continue;
                                 }
-                                if (g_nfs.ra_fid == fid && g_nfs.ra_eof && pos == g_nfs.ra_off + g_nfs.ra_len) break;
+                                if (g_nfs.ra_fid == fid && g_nfs.ra_eof && pos == g_nfs.ra_off + g_nfs.ra_len) {
+                                    if (!done) g_nfs.ra_invalidate(fid); // the file may have grown at the next read
+                                    break;
+                                }
                                 const uint32_t fetch = (g_nfs.ra_cap < g_nfs.max_nfs_read)
                                                            ? g_nfs.ra_cap
                                                            : static_cast<uint32_t>(g_nfs.max_nfs_read);
