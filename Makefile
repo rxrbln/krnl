@@ -551,11 +551,14 @@ USER_CXXFLAGS := \
 	-ffunction-sections \
 	-fdata-sections
 
+# clang loses the return address at a thread-local variable in the large model of 32-bit PowerPC
+USER_PIE_MODEL := $(if $(filter ppc,$(ARCH)),-fpie,-fPIE)
+USER_PIC_MODEL := $(if $(filter ppc,$(ARCH)),-fpic,-fPIC)
 USER_PIE_CXXFLAGS := \
 	--target=$(USER_TRIPLE) \
 	$(USER_PIE_AFLAGS) \
 	-ffreestanding \
-	-fPIE \
+	$(USER_PIE_MODEL) \
 	-Iinclude \
 	-Iuser \
 	-Ilib \
@@ -575,7 +578,7 @@ USER_PIC_CXXFLAGS := \
 	--target=$(USER_TRIPLE) \
 	$(USER_PIE_AFLAGS) \
 	-ffreestanding \
-	-fPIC \
+	$(USER_PIC_MODEL) \
 	-ftls-model=initial-exec \
 	-Iinclude \
 	-Iuser \
