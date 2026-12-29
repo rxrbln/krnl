@@ -18,8 +18,6 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
 - **GPU Medium**: **Fixed** `G-M1`, `G-M2`, `G-M5`, `G-M7`, `G-M9`, `G-M14`. Partially fixed: `G-M10` (`GL_POSITION` eye transform, scissor / colour mask honoured by clears on the pipe path), `G-M11` (GLSL object tables, uniforms, VBO GPU copies and streaming are dynamically sized). Remaining: `G-M3` (GART), `G-M4` (big-endian wire format), `G-M6`, `G-M8`, `G-M12`, `G-M13`.
 
 ### SMB client and boot image (2026-12-23)
-- **SMB at boot only without a login**: init passes `smb-srv` the target of `smb=` on the kernel command line, but no
-  `user=` and `pass=`. Mounts through `/dev/smb` take them.
 - **Small boot images**: m68k, sparc32, PReP and NuBus leave out `smb-srv`, `btrfs-srv`, `squashfs-srv` and `udf-srv`,
   as they do `gpu-srv`.
 

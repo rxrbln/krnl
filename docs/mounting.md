@@ -30,6 +30,14 @@ The order of the disks may change between boots, so prefer an ID to `/dev/blkN`.
 - GRUB, EFI: `chainloader /BOOTX64.EFI root=UUID=...`
 - `make run` passes `CMDLINE`, by default `root=/dev/blk0p2`: the partition of `build/<arch>/disk.img`.
 
+## nfs= and smb=
+
+    nfs=10.0.2.2:/export
+    smb=10.0.2.2:/share user=guest pass=secret
+
+init starts the clients of network volumes that the command line names, on `/nfs` and `/smb`. Without `user=` and `pass=` the SMB client logs in
+as a guest. Only root reads `/proc/cmdline`, since it may hold a password. `/dev/smb` tells the state, without the password.
+
 ## mount and umount
 
     mount LABEL=data /data

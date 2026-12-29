@@ -545,6 +545,13 @@ int32_t start_sshd(abi::IoRing& ring, bool ext2_is_root) {
     return pid;
 }
 
+// Length of a word of the kernel command line
+size_t word_len(const char* s) {
+    size_t n = 0;
+    while (s && s[n] && s[n] != ' ' && s[n] != '\n') ++n;
+    return n;
+}
+
 // "dev=<volume> at=<directory> [rw] [root]" for a file system service
 struct VolumeArgs {
     void set(const char* dev, size_t dev_len, const char* at, const char* options) {
@@ -1292,7 +1299,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     size_t root_len = 0;
     const char* nfs_spec = nullptr;
     size_t nfs_len = 0;
-    const char* smb_spec = nullptr;
+    const char *smb_spec = nullptr, *smb_user = nullptr, *smb_pass = nullptr;
+    usr::Vec<char> smb_login;
     size_t smb_len = 0;
     const char* resume_spec = nullptr;
     size_t resume_len = 0;
@@ -1306,6 +1314,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (starts_with(p, "root=")) root_spec = p + 5;
             if (starts_with(p, "nfs=")) nfs_spec = p + 4;
             if (starts_with(p, "smb=")) smb_spec = p + 4;
+            if (starts_with(p, "user=")) smb_user = p + 5;
+            if (starts_with(p, "pass=")) smb_pass = p + 5;
             if (starts_with(p, "resume=")) resume_spec = p + 7;
             if (starts_with(p, "console=vga") && (!p[11] || p[11] == ' ' || p[11] == '\n'))
                 vga_console = true;
@@ -1316,10 +1326,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (starts_with(p, "login.disable") && (!p[13] || p[13] == ' ' || p[13] == '\n'))
                 login_opt = false;
         }
-        while (root_spec && root_spec[root_len] && root_spec[root_len] != ' ' && root_spec[root_len] != '\n') ++root_len;
-        while (nfs_spec && nfs_spec[nfs_len] && nfs_spec[nfs_len] != ' ' && nfs_spec[nfs_len] != '\n') ++nfs_len;
-        while (smb_spec && smb_spec[smb_len] && smb_spec[smb_len] != ' ' && smb_spec[smb_len] != '\n') ++smb_len;
-        while (resume_spec && resume_spec[resume_len] && resume_spec[resume_len] != ' ' && resume_spec[resume_len] != '\n') ++resume_len;
+        root_len = word_len(root_spec), nfs_len = word_len(nfs_spec), smb_len = word_len(smb_spec), resume_len = word_len(resume_spec);
+        if (smb_user) (void)smb_login.fmt(" user=%.*s", static_cast<int>(word_len(smb_user)), smb_user);
+        if (smb_pass) (void)smb_login.fmt(" pass=%.*s", static_cast<int>(word_len(smb_pass)), smb_pass);
+        (void)smb_login.push('\0');
     }
     // When root= is given, ext2-srv mounts at "/" and tmpfs-srv mounts at "/tmp".
     // Without root=, tmpfs-srv mounts at "/" (with /boot zero-copy bootfs, /dev, /proc, /tmp).
@@ -1381,7 +1391,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
     if (smb_len) {
         ManagedSvc& service = daemons[15];
-        smb_args.set(smb_spec, smb_len, "/smb", "");
+        smb_args.set(smb_spec, smb_len, "/smb", smb_login.data());
         service.args = smb_args.text.data();
         service.pid = spawn_with_caps(ring, service.name, service.caps, abi::kSpawnServer, service.args);
     }
