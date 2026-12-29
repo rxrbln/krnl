@@ -1032,8 +1032,8 @@ void Hci::handle_num_completed_packets(const uint8_t* p, size_t len) {
     const uint8_t num_handles = p[0];
     if (len < static_cast<size_t>(1u + num_handles * 4u)) return;
     for (uint8_t i = 0; i < num_handles; ++i) {
-        const uint16_t handle = get_le16(p + 1 + i * 2) & 0x0FFFu;
-        const uint16_t completed = get_le16(p + 1 + num_handles * 2 + i * 2);
+        const uint16_t handle = get_le16(p + 1 + i * 4) & 0x0FFFu;
+        const uint16_t completed = get_le16(p + 3 + i * 4);
         if (Connection* c = find_conn_mut(handle)) {
             if (c->tx_inflight > completed) {
                 c->tx_inflight = static_cast<uint16_t>(c->tx_inflight - completed);
