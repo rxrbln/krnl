@@ -1277,22 +1277,11 @@ void expire_deadlines(bool busy) {
     uint64_t next_earliest = 0, next_lazy = 0;
     const auto track = [](uint64_t& next, uint64_t at) { if (next == 0 || at < next) next = at; };
     if constexpr (kRtLocalTimer) {
-        for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
-            __atomic_store_n(&g_per_cpu[c].local_deadline, uint64_t{0}, __ATOMIC_RELAXED);
-        }
+        kern::SpinLockGuard guard(g_clock_lock);
+        for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) store_deadline(g_per_cpu[c].local_deadline, 0);
     }
     const auto track_local = [](const Task& t, uint64_t at) {
-        if constexpr (!kRtLocalTimer) {
-            (void)t;
-            (void)at;
-            return;
-        } else {
-            const uint32_t home = pinned_rt_cpu(t);
-            if (home == kern::CpuSet::kNone) return;
-            uint64_t& deadline = g_per_cpu[home].local_deadline;
-            const uint64_t cur = __atomic_load_n(&deadline, __ATOMIC_RELAXED);
-            if (cur == 0 || at < cur) __atomic_store_n(&deadline, at, __ATOMIC_RELEASE);
-        }
+        if (const uint32_t home = kRtLocalTimer ? pinned_rt_cpu(t) : kern::CpuSet::kNone; home != kern::CpuSet::kNone) note_local_deadline(g_per_cpu[home], at);
     };
     if (const uint64_t tick = irq_release_held()) track(next_earliest, time_of_tick(tick));
     for (uint32_t i : g_timed) {

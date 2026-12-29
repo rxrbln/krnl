@@ -52,18 +52,10 @@ struct FaultDetail;
 struct VmObject;
 struct VmExt;
 
-#ifndef KRNL_RT_CLASS
-#define KRNL_RT_CLASS 1
-#endif
-#ifndef KRNL_RT_RESERVE
-#define KRNL_RT_RESERVE 1
-#endif
-#ifndef KRNL_RT_LOCAL_TIMER
-#define KRNL_RT_LOCAL_TIMER 1
-#endif
+// Switches of the Makefile
 constexpr bool kRtClass = KRNL_RT_CLASS != 0;
 constexpr bool kRtReserve = kRtClass && (KRNL_RT_RESERVE != 0);
-constexpr bool kRtLocalTimer = KRNL_RT_LOCAL_TIMER != 0;
+constexpr bool kRtLocalTimer = kRtClass && KRNL_RT_LOCAL_TIMER != 0;
 extern const hal::HalOps* g_hal;
 extern const hal::BootInfo* g_boot;
 extern kern::Pmm g_pmm;
@@ -1448,6 +1440,7 @@ bool smt_should_move(const Task& t, uint32_t cpu);
 void kcons_kick_locked();
 uint64_t load_deadline(const uint64_t& from);
 void store_deadline(uint64_t& to, uint64_t at);
+void note_local_deadline(PerCpu& pc, uint64_t at);
 bool has_passed(uint64_t at);
 bool deadline_due(const uint64_t& next = g_next_deadline);
 uint64_t reply_deadline();

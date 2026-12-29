@@ -447,14 +447,17 @@ void set_timer(PerCpu& pc, uint64_t at) {
     g_hal->timer_set_next(at);
 }
 
-#if KRNL_RT_LOCAL_TIMER
 void note_local_deadline(PerCpu& pc, uint64_t at) {
-    uint64_t cur = __atomic_load_n(&pc.local_deadline, __ATOMIC_RELAXED);
-    while (cur == 0 || at < cur) {
-        if (__atomic_compare_exchange_n(&pc.local_deadline, &cur, at, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) break;
+    if constexpr (sizeof(uintptr_t) == 8) {
+        uint64_t cur = __atomic_load_n(&pc.local_deadline, __ATOMIC_RELAXED);
+        while (cur == 0 || at < cur) {
+            if (__atomic_compare_exchange_n(&pc.local_deadline, &cur, at, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) break;
+        }
+    } else {
+        kern::SpinLockGuard guard(g_clock_lock);
+        if (pc.local_deadline == 0 || at < pc.local_deadline) pc.local_deadline = at;
     }
 }
-#endif
 
 // Takes the alarm for the next deadline unless another CPU wakes early enough for it. g_clock_lock held.
 bool take_alarm(uint32_t cpu) {
@@ -478,7 +481,7 @@ void arm_timer(uint32_t cpu, uint64_t at) {
         }
     }
     if constexpr (kRtLocalTimer) {
-        const uint64_t local = __atomic_load_n(&g_per_cpu[cpu].local_deadline, __ATOMIC_ACQUIRE);
+        const uint64_t local = load_deadline(g_per_cpu[cpu].local_deadline);
         if (local != 0 && local > now && local < at) at = local;
     }
     if (const uint64_t look = g_per_cpu[cpu].hold_at; look != 0 && look < at) at = look;
@@ -496,9 +499,7 @@ void note_timer_deadline(uint64_t at) {
     PerCpu& pc = g_per_cpu[cpu];
     // Each CPU also tracks its own next deadline, so a task pinned there is woken by
     // its local timer instead of waiting for another CPU's alarm and an IPI.
-#if KRNL_RT_LOCAL_TIMER
-    note_local_deadline(pc, at);
-#endif
+    if constexpr (kRtLocalTimer) note_local_deadline(pc, at);
     {
         kern::SpinLockGuard guard(g_clock_lock);
         if constexpr (kRtLocalTimer) {
