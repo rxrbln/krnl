@@ -396,6 +396,16 @@ void input6(Iface* ifc, const uint8_t* p, size_t len, bool group, bool csum_ok) 
         rx.proto = next;
         d += ext, n -= ext;
     }
+    // DHCPv6 server replies to our link-local client port bypass the packet filter (like DHCPv4).
+    if (ifc->dhcp6 && rx.proto == kProtoUdp && rx.src.link_local() && !rx.dst.multicast() &&
+        n >= 8 && rd_be16(d + 2) == 546 && rd_be16(d) == 547) {
+        const size_t ulen = rd_be16(d + 4);
+        const bool summed = d[6] || d[7];
+        if (ulen >= 8 && ulen <= n && summed &&
+            (ifc->loopback() || rx.csum_ok || !csum_end(csum_add(csum_pseudo(rx.src, rx.dst, kProtoUdp, ulen), d, ulen))))
+            dhcp6_input(ifc, rx.src, d + 8, ulen - 8u);
+        return;
+    }
     deliver(rx, d, n);
 }
 

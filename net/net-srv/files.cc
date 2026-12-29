@@ -37,7 +37,7 @@ struct TcpDir {
 
 enum class File : uint8_t {
     kRoot, kTcpDir, kUdpDir, kConvDir, kIfDir, // directories
-    kMac, kArp, kIp, kIp6, kDhcp, kRoute, kCtl, kStats, kInterfaces, kFirewall, kConnections, kNat, kSockets,
+    kMac, kArp, kIp, kIp6, kDhcp, kDhcp6, kRoute, kCtl, kStats, kInterfaces, kFirewall, kConnections, kNat, kSockets,
     kPing, kPing6, kDns, kNtp, kTftp, // in the order of QueryKind
     kIfAddr, kIfCapture, kIfCtl, kIfStatus, kIfScan, kIfPeers, kIfPort, kIfDev,
 };
@@ -47,7 +47,7 @@ struct Entry {
     File file;
 };
 constexpr Entry kRootFiles[] = {
-    {"arp", File::kArp}, {"connections", File::kConnections}, {"ctl", File::kCtl}, {"dhcp", File::kDhcp}, {"dns", File::kDns},
+    {"arp", File::kArp}, {"connections", File::kConnections}, {"ctl", File::kCtl}, {"dhcp", File::kDhcp}, {"dhcp6", File::kDhcp6}, {"dns", File::kDns},
     {"firewall", File::kFirewall}, {"interfaces", File::kInterfaces},
     {"ip", File::kIp}, {"ip6", File::kIp6}, {"mac", File::kMac}, {"nat", File::kNat}, {"ntp", File::kNtp}, {"ping", File::kPing},
     {"ping6", File::kPing6}, {"route", File::kRoute}, {"sockets", File::kSockets}, {"stats", File::kStats}, {"tftp", File::kTftp},
@@ -535,7 +535,7 @@ int32_t udp_file(Request& r, uint32_t id, uint32_t leaf) {
 
 void status_text(Iface* i, Text& t) {
     static constexpr const char* kKinds[] = {"loopback", "wired", "wifi", "wwan", "wireguard", "bridge", "vlan", "tun", "tap", "veth"};
-    static constexpr const char* kOrigins[] = {"kernel", "static", "dhcp", "router", "peer"};
+    static constexpr const char* kOrigins[] = {"kernel", "static", "dhcp", "dhcp6", "router", "peer"};
     t.str(i->name).str(" ").str(kKinds[static_cast<size_t>(i->kind)]);
     if (i->nic) {
         if (i->ether()) t.str(" mac ").mac(i->mac);
@@ -576,6 +576,23 @@ void status_text(Iface* i, Text& t) {
         t.str("  dhcp ");
         dhcp_text(i, t);
         t.str("\n");
+        if (i->use_dhcp6 && i->dhcp6) {
+            t.str("  dhcp6 ");
+            dhcp6_text(i, t);
+            t.str("\n");
+        }
+        if (i->pd) {
+            t.str("  ");
+            dhcp6_pd_text(i, t);
+            t.str("\n");
+        }
+        if (ndp_ra_enabled(i)) {
+            t.str("  ");
+            ndp_ra_text(i, t);
+            t.str("\n");
+        }
+        if (i->accept_ra != AcceptRa::kAuto)
+            t.str("  accept_ra ").str(i->accept_ra == AcceptRa::kOn ? "on\n" : "off\n");
     }
     if (!i->static_dns.empty() || !i->dns.empty()) {
         t.str("  dns");
@@ -812,6 +829,9 @@ int32_t fill(Request& r, Session* s) {
         else dhcp_text(i, t), t.str(" ");
         summary_text(t);
         break;
+    case File::kDhcp6:
+        dhcp6_summary_text(t);
+        break;
     case File::kIp6:
         if (i && i->online() && !i->slaac && i->rs_left && waits(r, kReadMs)) return kPend;
         ip6_text(i, t);
@@ -1024,6 +1044,7 @@ int32_t wifi_command(Iface* i, Words& w) {
     }
     if (w.next_is("disconnect") || w.next_is("leave")) {
         dhcp_stop(i);
+        dhcp6_stop(i, false);
         wake_at(g_now);
         return ops->leave ? ops->leave(i->nic, g_ring) : static_cast<int32_t>(abi::kErrNotImpl);
     }
@@ -1269,18 +1290,159 @@ int32_t iface_command(Iface* i, Words& w) {
     } else if (i->ether() && w.next_is("dhcp")) {
         i->use_dhcp = true;
         if (i->online()) dhcp_start(i);
+    } else if (i->ether() && w.next_is("dhcp6")) {
+        if (w.next_is("off")) {
+            dhcp6_stop(i, true);
+        } else {
+            Dhcp6Opts opts;
+            bool any = false;
+            while (w.next(&p, &n)) {
+                if (word_is(p, n, "na")) {
+                    opts.want_na = true;
+                    any = true;
+                } else if (word_is(p, n, "pd")) {
+                    opts.want_pd = true;
+                    any = true;
+                } else if (word_is(p, n, "auto")) {
+                    opts.auto_mode = true;
+                    any = true;
+                } else if (word_is(p, n, "info")) {
+                    opts.info_only = true;
+                    any = true;
+                } else if (word_is(p, n, "norapid")) {
+                    opts.rapid_commit = false;
+                } else if (word_is(p, n, "rapid")) {
+                    opts.rapid_commit = true;
+                } else if (word_is(p, n, "prefix")) {
+                    if (!w.next(&p, &n) || !parse_prefix(p, n, &ip, &bits) || ip.v4() || !bits || bits > 128) return abi::kErrInval;
+                    opts.want_pd = true;
+                    opts.pd_hint_prefix = mask_ip(ip, bits);
+                    opts.pd_hint_len = bits;
+                    any = true;
+                } else if (opts.want_pd && n >= 2 && p[0] == '/' && parse_num(p + 1, n - 1, 128, &v) && v >= 1) {
+                    opts.pd_hint_len = static_cast<uint8_t>(v);
+                } else if (opts.want_pd && parse_num(p, n, 128, &v) && v >= 1) {
+                    opts.pd_hint_len = static_cast<uint8_t>(v);
+                } else {
+                    return abi::kErrInval;
+                }
+            }
+            if (!any) opts.want_na = true;
+            if (opts.info_only && (opts.want_na || opts.want_pd)) return abi::kErrInval;
+            dhcp6_configure(i, opts);
+            if (i->online() && ndp_accepts_ra(i)) {
+                i->rs_left = 3;
+                i->rs_at = g_now;
+                wake_at(g_now);
+            }
+        }
+    } else if (i->ether() && w.next_is("pd")) {
+        if (w.next_is("off")) {
+            dhcp6_pd_unbind(i);
+        } else if (w.next_is("from")) {
+            const char* up = nullptr;
+            size_t up_len = 0;
+            if (!w.next(&up, &up_len) || !up_len) return abi::kErrInval;
+            bool has_id = false, eui64 = false;
+            uint32_t id = 0;
+            while (w.next(&p, &n)) {
+                if (word_is(p, n, "id")) {
+                    if (!w.next(&p, &n) || !n) return abi::kErrInval;
+                    if (n > 2 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+                        uint32_t hv = 0;
+                        if (n - 2 > 8) return abi::kErrInval;
+                        for (size_t k = 2; k < n; ++k) {
+                            const char c = p[k];
+                            uint32_t d = 0;
+                            if (c >= '0' && c <= '9') d = static_cast<uint32_t>(c - '0');
+                            else if (c >= 'a' && c <= 'f') d = static_cast<uint32_t>(10 + c - 'a');
+                            else if (c >= 'A' && c <= 'F') d = static_cast<uint32_t>(10 + c - 'A');
+                            else return abi::kErrInval;
+                            hv = (hv << 4) | d;
+                        }
+                        id = hv;
+                    } else if (!parse_num(p, n, 0xFFFFFFFFu, &id)) {
+                        return abi::kErrInval;
+                    }
+                    has_id = true;
+                } else if (word_is(p, n, "eui64")) {
+                    eui64 = true;
+                } else {
+                    return abi::kErrInval;
+                }
+            }
+            return dhcp6_pd_bind(i, up, up_len, has_id, id, eui64);
+        } else {
+            return abi::kErrInval;
+        }
+    } else if (i->ether() && w.next_is("accept_ra")) {
+        if (w.next_is("on")) {
+            i->accept_ra = AcceptRa::kOn;
+            if (i->online()) {
+                i->rs_left = 3;
+                i->rs_at = g_now;
+                wake_at(g_now);
+            }
+        } else if (w.next_is("off")) {
+            i->accept_ra = AcceptRa::kOff;
+            i->rs_left = 0;
+        } else if (w.next_is("auto")) {
+            i->accept_ra = AcceptRa::kAuto;
+        } else {
+            return abi::kErrInval;
+        }
+    } else if (i->ether() && w.next_is("ra")) {
+        if (w.next_is("off")) {
+            ndp_ra_stop(i);
+        } else if (w.next_is("on")) {
+            uint16_t lifetime_s = 1800, interval_s = 200;
+            bool managed = false, other = false;
+            Vec<Ip> ra_dns;
+            bool reading_dns = false;
+            while (w.next(&p, &n)) {
+                if (word_is(p, n, "lifetime")) {
+                    reading_dns = false;
+                    if (!w.next(&p, &n) || !parse_num(p, n, 9000, &v)) return abi::kErrInval;
+                    lifetime_s = static_cast<uint16_t>(v);
+                } else if (word_is(p, n, "interval")) {
+                    reading_dns = false;
+                    if (!w.next(&p, &n) || !parse_num(p, n, 1800, &v) || v < 4) return abi::kErrInval;
+                    interval_s = static_cast<uint16_t>(v);
+                } else if (word_is(p, n, "managed")) {
+                    reading_dns = false;
+                    managed = true;
+                } else if (word_is(p, n, "other")) {
+                    reading_dns = false;
+                    other = true;
+                } else if (word_is(p, n, "dns")) {
+                    reading_dns = true;
+                } else if (reading_dns && parse_ip(p, n, &ip) && !ip.v4()) {
+                    if (!ra_dns.push(ip)) return abi::kErrNoMem;
+                } else {
+                    return abi::kErrInval;
+                }
+            }
+            ndp_ra_start(i, lifetime_s, interval_s, managed, other, ra_dns);
+        } else {
+            return abi::kErrInval;
+        }
     } else if (w.next_is("static")) {
         i->use_dhcp = false;
         dhcp_stop(i);
+        dhcp6_stop(i, true);
     } else if (w.next_is("add")) {
         if (!w.next(&p, &n) || !parse_prefix(p, n, &ip, &bits) || ip.any() || ip.multicast() || ip.loopback()) return abi::kErrInval;
-        return iface_add_addr(i, ip, bits, Origin::kStatic, kForever) ? abi::kErrOk : abi::kErrNoMem;
+        if (!iface_add_addr(i, ip, bits, Origin::kStatic, kForever)) return abi::kErrNoMem;
+        if (!ip.v4() && bits == 64 && ndp_ra_enabled(i)) ndp_ra_notify(i);
+        return abi::kErrOk;
     } else if (w.next_is("del")) {
         if (!w.next(&p, &n) || !parse_prefix(p, n, &ip, &bits)) return abi::kErrInval;
         bool has = false;
-        for (const IfAddr& a : i->addrs) if (a.ip == ip) { has = true; break; }
+        uint8_t old_bits = 0;
+        for (const IfAddr& a : i->addrs) if (a.ip == ip) { has = true; old_bits = a.prefix; break; }
         if (!has) return abi::kErrNoEnt;
         iface_del_addr(i, ip);
+        if (!ip.v4() && old_bits == 64 && ndp_ra_enabled(i)) ndp_ra_deprecate(i, ip, 64);
     } else if (w.next_is("dns")) {
         i->static_dns.clear();
         while (w.next(&p, &n)) if (!parse_ip(p, n, &ip) || !i->static_dns.push(ip)) return abi::kErrInval;

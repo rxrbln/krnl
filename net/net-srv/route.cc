@@ -51,12 +51,13 @@ bool route_find(const Ip& dst, const Ip& src, Iface* ifc, Hop* out, bool tunnels
     bool best_own = false;
     for (const Route& r : g_routes) {
         if (r.ifc->loopback() || (r.ifc->tunnel && !tunnels) || !r.ifc->online() || (ifc && r.ifc != ifc) || !in_prefix(dst, r.dst, r.prefix)) continue;
-        const bool own = !src.any() && owns(r.ifc, src);
+        const bool own = !r.unreachable && !src.any() && owns(r.ifc, src);
         const bool better = !best || (r.prefix != best->prefix ? r.prefix > best->prefix
                                       : own != best_own ? own : r.metric < best->metric);
         if (better) best = &r, best_own = own;
     }
     if (best) {
+        if (best->unreachable) return false;
         h.ifc = best->ifc;
         if (!best->via.any()) h.next = best->via;
     } else if (dst.multicast() || dst.broadcast()) { // stays on one link: that of the source or the preferred one
@@ -75,7 +76,7 @@ bool route_find(const Ip& dst, const Ip& src, Iface* ifc, Hop* out, bool tunnels
 bool route_gateway(bool v4, Ip* via, Iface** ifc) {
     const Route* best = nullptr;
     for (const Route& r : g_routes)
-        if (r.prefix == (v4 ? kV4Bits : 0) && r.dst.v4() == v4 && (!r.via.any() || r.ifc->kind == IfKind::kWwan) && r.ifc->online() && (!best || r.metric < best->metric))
+        if (!r.unreachable && r.prefix == (v4 ? kV4Bits : 0) && r.dst.v4() == v4 && (!r.via.any() || r.ifc->kind == IfKind::kWwan) && r.ifc->online() && (!best || r.metric < best->metric))
             best = &r;
     if (!best) return false;
     *via = best->via;
@@ -83,13 +84,13 @@ bool route_gateway(bool v4, Ip* via, Iface** ifc) {
     return true;
 }
 
-bool route_add(const Ip& dst, uint8_t prefix, const Ip& via, Iface* ifc, uint32_t metric, Origin origin, uint32_t valid_s) {
+bool route_add(const Ip& dst, uint8_t prefix, const Ip& via, Iface* ifc, uint32_t metric, Origin origin, uint32_t valid_s, bool unreachable) {
     const bool expires = valid_s != kForever;
     if (valid_s > 0x7FFFFFFFu / 1000u) valid_s = 0x7FFFFFFFu / 1000u;
-    const Route n{mask_ip(dst, prefix), prefix, via, ifc, metric, origin, expires, g_now + valid_s * 1000u};
+    const Route n{mask_ip(dst, prefix), prefix, via, ifc, metric, origin, expires, g_now + valid_s * 1000u, unreachable};
     if (expires) wake_at(n.until);
     for (Route& r : g_routes) {
-        if (r.ifc != ifc || r.prefix != prefix || r.origin != origin || !(r.dst == n.dst) || !(r.via == via)) continue;
+        if (r.ifc != ifc || r.prefix != prefix || r.origin != origin || r.unreachable != unreachable || !(r.dst == n.dst) || !(r.via == via)) continue;
         r = n;
         return true;
     }
@@ -129,12 +130,13 @@ void routes_timers() {
 }
 
 void routes_text(Text& out) {
-    static constexpr const char* kOrigin[] = {"kernel", "static", "dhcp", "router", "peer"};
+    static constexpr const char* kOrigin[] = {"kernel", "static", "dhcp", "dhcp6", "router", "peer"};
     for (const Route& r : g_routes) {
         if (r.prefix == (r.dst.v4() ? kV4Bits : 0)) out.str(r.dst.v4() ? "default" : "default6");
         else out.prefix(r.dst, r.prefix);
         if (!r.via.any()) out.str(" via ").ip(r.via);
         out.str(" dev ").str(r.ifc->name).str(" metric ").num(r.metric).str(" origin ").str(kOrigin[static_cast<size_t>(r.origin)]);
+        if (r.unreachable) out.str(" unreachable");
         if (r.expires) out.str(" expires ").num(due(r.until) ? 0 : (r.until - g_now) / 1000u);
         if (!r.ifc->online()) out.str(" linkdown");
         out.str("\n");

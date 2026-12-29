@@ -321,6 +321,7 @@ void link_changed(Iface* ifc) {
     if (ifc->vlans) vlan_link(ifc);
     flush_neighs(ifc);
     if (!ifc->online()) {
+        dhcp6_stop(ifc, false);
         iface_drop(ifc, Origin::kRouter);
         if (ifc->kind == IfKind::kWwan) {
             iface_drop(ifc, Origin::kPeer);
@@ -328,6 +329,8 @@ void link_changed(Iface* ifc) {
         }
         ifc->mtu6 = ifc->mtu;
         ifc->slaac = false;
+        ifc->ra_managed = false;
+        ifc->ra_other = false;
         ifc->rs_left = 0;
         return;
     }
@@ -340,9 +343,16 @@ void link_changed(Iface* ifc) {
         ll.b[0] = 0xFE, ll.b[1] = 0x80;
         (void)iface_add_addr(ifc, ndp_eui64(ll, ifc->mac), 64, Origin::kKernel, kForever);
         for (const IfAddr& a : ifc->addrs) if (a.ip.v4()) send_arp(ifc, 1, a.ip, nullptr, a.ip);
-        ifc->rs_left = kTries;
+        ifc->rs_left = ndp_accepts_ra(ifc) ? kTries : 0;
         ifc->rs_at = g_now;
         if (ifc->use_dhcp) dhcp_start(ifc);
+        if (ifc->use_dhcp6) dhcp6_start(ifc);
+        if (ndp_ra_enabled(ifc)) {
+            Ip all_routers;
+            all_routers.b[0] = 0xFF, all_routers.b[1] = 0x02, all_routers.b[15] = 2;
+            ndp_report_group(ifc, all_routers);
+            ndp_ra_notify(ifc);
+        }
     }
     wake_at(g_now);
 }
@@ -513,8 +523,13 @@ bool iface_remove(Iface* ifc) {
         (void)bond_port(ifc->bond_master, ifc, false);
     }
     dhcp_stop(ifc);
+    dhcp6_stop(ifc, true);
+    dhcp6_detach(ifc);
+    ndp_ra_stop(ifc);
     vlan_detach(ifc);
     dhcp_free(ifc);
+    dhcp6_free(ifc);
+    ndp_ra_free(ifc);
     tcp_detach(ifc);
     udp_detach(ifc);
     capture_detach(ifc);
@@ -624,6 +639,7 @@ void iface_set_up(Iface* ifc, bool up) {
     if ((!ifc->ether() && ifc->kind != IfKind::kTun && ifc->kind != IfKind::kWwan) || ifc->up == up) return;
     if (!up) {
         dhcp_stop(ifc);
+        dhcp6_stop(ifc, false);
         if (ifc->bond && ifc->bond->lacp)
             for (Iface* port : ifc->bond->ports) lacp_withdraw(port);
     }
@@ -687,6 +703,8 @@ void ifaces_timers() {
             wake_at(i->rs_at);
         }
         dhcp_timers(i);
+        dhcp6_timers(i);
+        ndp_ra_timers(i);
     }
     neigh_timers();
 }

@@ -49,7 +49,7 @@ bool secure_random(void* p, size_t n) {
 bool utc_time(uint64_t* sec, uint32_t* nsec) { *sec = 1700000000ull; *nsec = 0; return true; }
 uint64_t ram_bytes() { return 256ull * 1024ull * 1024ull; }
 
-// Stubs for DHCP, WireGuard, TCP, UDP, query, bond/LACP (not under test here)
+// Stubs for DHCP, DHCPv6, WireGuard, TCP, UDP, query, bond/LACP (not under test here)
 void dhcp_start(Iface*) {}
 void dhcp_stop(Iface*) {}
 void dhcp_free(Iface*) {}
@@ -59,6 +59,24 @@ void dhcp_input(Iface*, const uint8_t*, size_t) {}
 void dhcp_timers(Iface*) {}
 void dhcp_text(Iface*, Text& out) { out.str("off"); }
 
+void dhcp6_configure(Iface*, const Dhcp6Opts&) {}
+void dhcp6_start(Iface*) {}
+void dhcp6_stop(Iface*, bool) {}
+void dhcp6_free(Iface*) {}
+void dhcp6_detach(const Iface*) {}
+void dhcp6_on_ra(Iface*, bool, bool) {}
+bool dhcp6_bound(const Iface*) { return false; }
+bool dhcp6_has_dns(const Iface*, const Ip&) { return false; }
+void dhcp6_input(Iface*, const Ip&, const uint8_t*, size_t) {}
+void dhcp6_timers(Iface*) {}
+void dhcp6_text(const Iface*, Text& out) { out.str("off"); }
+void dhcp6_summary_text(Text& out) { out.str("dhcp6=off\n"); }
+int32_t dhcp6_pd_bind(Iface*, const char*, size_t, bool, uint32_t, bool) { return abi::kErrNotImpl; }
+void dhcp6_pd_unbind(Iface*) {}
+void dhcp6_pd_text(const Iface*, Text&) {}
+void dhcp6_pd_dns(const Iface*, Vec<Ip>&) {}
+bool dhcp6_pd_preferred_s(const Iface*, const Ip&, uint32_t*) { return false; }
+
 bool wg_output(Iface*, const uint8_t*, size_t) { return false; }
 void wg_free(Iface*) {}
 void wg_detach(const Iface*) {}
@@ -66,12 +84,14 @@ void wg_detach(const Iface*) {}
 void tcp_input(const Rx&, const uint8_t*, size_t) {}
 void tcp_refuse(const Rx&, const uint8_t*, size_t, bool) {}
 bool tcp_known(const Ip&, uint16_t, const Ip&, uint16_t) { return false; }
+bool tcp_has_listener(const Ip&, uint16_t) { return false; }
 void tcp_icmp(const Ip&, uint16_t, const Ip&, uint16_t, uint32_t, IcmpErr, uint32_t) {}
 void tcp_detach(const Iface*) {}
 
 void udp_input(const Rx&, const uint8_t*, size_t) {}
 void udp_error(const Ip&, uint16_t, const Ip&, uint16_t) {}
 void udp_detach(const Iface*) {}
+bool udp_port_in_use(const Ip&, uint16_t) { return false; }
 
 void query_echo(const Rx&, uint16_t, uint16_t) {}
 

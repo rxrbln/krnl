@@ -276,10 +276,15 @@ void refuse(const Rx& rx, const Seen& p) {
     else icmp_error(rx, p.proto == kProtoUdp ? IcmpErr::kNoPort : IcmpErr::kProhibited, 0, true);
 }
 
-// Neighbour discovery (NS/NA) and multicast listener queries for ourselves, with hop limits proving link-local origin
+// Neighbour discovery (NS/NA, RS/RA when enabled) and multicast listener queries for ourselves, with hop limits proving link-local origin
 bool from_link(const Rx& rx, const Seen& p) {
     if (p.v4 || !p.icmp() || !rx.ifc->ether() || p.l4[1]) return false;
-    return ((p.l4[0] == 135 || p.l4[0] == 136) && rx.ttl == 255) || (p.l4[0] == 130 && rx.ttl == 1 && rx.src.link_local());
+    if (rx.ttl == 255) {
+        if (p.l4[0] == 135 || p.l4[0] == 136) return true;
+        if (p.l4[0] == 133 && ndp_ra_enabled(rx.ifc)) return true;
+        if (p.l4[0] == 134 && rx.src.link_local() && ndp_accepts_ra(rx.ifc)) return true;
+    }
+    return p.l4[0] == 130 && rx.ttl == 1 && rx.src.link_local();
 }
 
 }

@@ -109,7 +109,8 @@ private:
 // --- Interfaces and neighbours (iface.cc) ---
 
 enum class IfKind : uint8_t { kLoopback, kWired, kWifi, kWwan, kWireguard, kBridge, kVlan, kTun, kTap, kVeth };
-enum class Origin : uint8_t { kKernel, kStatic, kDhcp, kRouter, kPeer };
+enum class Origin : uint8_t { kKernel, kStatic, kDhcp, kDhcp6, kRouter, kPeer };
+enum class AcceptRa : uint8_t { kAuto, kOn, kOff };
 
 struct IfAddr {
     Ip ip;
@@ -121,6 +122,9 @@ struct IfAddr {
 };
 
 struct DhcpLease;
+struct Dhcp6Lease;
+struct PdBind;
+struct RaAdvert;
 struct Capture;
 struct Port;
 struct Iface;
@@ -181,10 +185,17 @@ struct Iface {
     bool up = true;       // wanted
     bool link = false;    // carrier or association
     bool use_dhcp = true;
+    bool use_dhcp6 = false;
+    AcceptRa accept_ra = AcceptRa::kAuto;
+    bool ra_managed = false;
+    bool ra_other = false;
     Vec<IfAddr> addrs;
     Vec<Ip> dns;
     Vec<Ip> static_dns;
     DhcpLease* dhcp = nullptr;
+    Dhcp6Lease* dhcp6 = nullptr;
+    PdBind* pd = nullptr;
+    RaAdvert* ra = nullptr;
     Capture* captures = nullptr;
     Port* ports = nullptr;
     Iface* bond_master = nullptr; // member of this bond
@@ -329,6 +340,7 @@ struct Route {
     Origin origin;
     bool expires;
     uint32_t until;
+    bool unreachable = false;
 };
 struct Hop {
     Iface* ifc = nullptr;
@@ -340,7 +352,7 @@ constexpr uint32_t kForever = 0xFFFFFFFFu;
 // Way to `dst`; `src` (or unspecified) and `ifc` (or null) restrict the choice. The packets of tunnels do not use tunnels.
 bool route_find(const Ip& dst, const Ip& src, Iface* ifc, Hop* out, bool tunnels = true);
 bool route_gateway(bool v4, Ip* via, Iface** ifc);
-bool route_add(const Ip& dst, uint8_t prefix, const Ip& via, Iface* ifc, uint32_t metric, Origin origin, uint32_t valid_s);
+bool route_add(const Ip& dst, uint8_t prefix, const Ip& via, Iface* ifc, uint32_t metric, Origin origin, uint32_t valid_s, bool unreachable = false);
 bool route_del(const Ip& dst, uint8_t prefix, const Iface* ifc, const Ip* via, const Origin* origin = nullptr);
 void route_drop(const Iface* ifc, const Origin* origin); // null = every origin
 void routes_timers();
@@ -385,7 +397,17 @@ void ndp_solicit(Iface* ifc, const Ip& target, const uint8_t* mac); // unicast w
 void ndp_probe(Iface* ifc, const Ip& ip);
 void ndp_solicit_router(Iface* ifc);
 void ndp_report(Iface* ifc, const Ip& ip);
+void ndp_report_group(Iface* ifc, const Ip& group);
 Ip ndp_eui64(const Ip& prefix, const uint8_t mac[6]);
+bool ndp_accepts_ra(const Iface* ifc);
+void ndp_ra_start(Iface* ifc, uint16_t lifetime_s, uint16_t interval_s, bool managed, bool other, const Vec<Ip>& dns);
+void ndp_ra_stop(Iface* ifc);
+void ndp_ra_free(Iface* ifc);
+void ndp_ra_timers(Iface* ifc);
+void ndp_ra_notify(Iface* ifc);
+void ndp_ra_deprecate(Iface* ifc, const Ip& prefix, uint8_t bits);
+void ndp_ra_text(const Iface* ifc, Text& out);
+bool ndp_ra_enabled(const Iface* ifc);
 
 // --- DHCP client (dhcp.cc) ---
 
@@ -397,6 +419,36 @@ bool dhcp_waiting(const Iface* ifc);
 void dhcp_input(Iface* ifc, const uint8_t* m, size_t len);
 void dhcp_timers(Iface* ifc);
 void dhcp_text(Iface* ifc, Text& out);
+
+// --- DHCPv6 client & prefix delegation (dhcp6.cc) ---
+
+struct Dhcp6Opts {
+    bool want_na = false;
+    bool want_pd = false;
+    bool rapid_commit = true;
+    bool auto_mode = false;
+    bool info_only = false;
+    uint8_t pd_hint_len = 0;
+    Ip pd_hint_prefix;
+};
+
+void dhcp6_configure(Iface* ifc, const Dhcp6Opts& opts);
+void dhcp6_start(Iface* ifc);
+void dhcp6_stop(Iface* ifc, bool disable = false);
+void dhcp6_free(Iface* ifc);
+void dhcp6_detach(const Iface* ifc);
+void dhcp6_on_ra(Iface* ifc, bool managed, bool other);
+bool dhcp6_bound(const Iface* ifc);
+bool dhcp6_has_dns(const Iface* ifc, const Ip& ip);
+void dhcp6_input(Iface* ifc, const Ip& src, const uint8_t* m, size_t len);
+void dhcp6_timers(Iface* ifc);
+void dhcp6_text(const Iface* ifc, Text& out);
+void dhcp6_summary_text(Text& out);
+int32_t dhcp6_pd_bind(Iface* ifc, const char* upstream, size_t upstream_len, bool has_id, uint32_t id, bool eui64);
+void dhcp6_pd_unbind(Iface* ifc);
+void dhcp6_pd_text(const Iface* ifc, Text& out);
+void dhcp6_pd_dns(const Iface* ifc, Vec<Ip>& out);
+bool dhcp6_pd_preferred_s(const Iface* ifc, const Ip& prefix, uint32_t* out_pref_s);
 
 // --- UDP (udp.cc) ---
 

@@ -11,7 +11,7 @@ that grow with their use.
 | `lacp.cc` | LACP negotiation, aggregator selection and Marker responses |
 | `route.cc` | routing table and source address selection |
 | `ip.cc` | IPv4 and IPv6 input, output, fragments, forwarding, ICMP |
-| `ndp.cc`, `dhcp.cc` | neighbour discovery and SLAAC, DHCPv4 per interface |
+| `ndp.cc`, `dhcp.cc`, `dhcp6.cc` | neighbour discovery, SLAAC and RA server, DHCPv4 and DHCPv6 (IA_NA / IA_PD) per interface |
 | `tcp.cc`, `udp.cc` | transport protocols |
 | `query.cc` | ping, DNS, NTP and TFTP requests |
 | `wg.cc`, `noise.cc` | WireGuard interfaces, and their protocol without I/O |
@@ -188,7 +188,29 @@ echo 'forward on' > /net/ctl                             # route packets between
 ```
 
 Forwarding is off by default. A router decrements the hop limit, answers with time exceeded and packet too
-big, and fragments IPv4 without the DF bit. Rules for what may pass are described in section 7. There is no NAT.
+big, and fragments IPv4 without the DF bit. Rules for what may pass are described in section 7; stateful NAT
+(SNAT, MASQUERADE, DNAT) is configured via `/net/nat`.
+
+### IPv6 DHCPv6, Prefix Delegation (IA_PD) and Router Advertisements
+
+An Ethernet interface can run the RFC 8415 DHCPv6 client (`IA_NA`, `IA_PD`, Rapid Commit, DNS servers, and
+stateless `INFORMATION-REQUEST`), accept upstream Router Advertisements while forwarding, carve `/64` subnets
+from a delegated prefix for downstream LAN interfaces, and advertise those prefixes via downstream Router
+Advertisements (including RDNSS and RFC 7084 loop-prevention unreachable routes for unassigned sub-prefixes).
+
+```sh
+echo 'forward on' > /net/ctl
+echo 'dhcp6 na pd /56' > /net/eth0/ctl     # WAN: request IA_NA + /56 prefix delegation (accepts upstream RA)
+echo 'accept_ra on' > /net/eth0/ctl        # explicit override (auto accepts RA when !forward or dhcp6 is active)
+echo 'pd from eth0' > /net/eth1/ctl        # LAN0: auto subnet id 0 -> <prefix>:0::1/64
+echo 'pd from eth0 id 1' > /net/eth2/ctl   # LAN1: explicit subnet id 1 -> <prefix>:1::1/64 (add "eui64" for EUI-64)
+echo 'ra on' > /net/eth1/ctl               # advertise delegated /64 + upstream DNS via Router Advertisements
+cat /net/dhcp6
+```
+
+Other interface commands: `dhcp6` (`IA_NA` only), `dhcp6 pd [/<len>] [prefix <ip6/len>]`, `dhcp6 auto`
+(RA M/O-flag driven), `dhcp6 info` (stateless DNS), `dhcp6 off`, `pd off`, `accept_ra on|off|auto`,
+`ra on [lifetime <sec>] [interval <sec>] [managed] [other] [dns <ip6> ...]`, and `ra off`.
 
 ## 3. Files
 
@@ -202,7 +224,7 @@ big, and fragments IPv4 without the DF bit. Rules for what may pass are describe
 | `/net/route`, `/net/arp`, `/net/stats`, `/net/ctl` | routes, neighbours, IP counters, global commands |
 | `/net/firewall` | rules of the packet filter with their counters; root replaces them with one write |
 | `/net/connections` | connections that the packet filter knows (root only) |
-| `/net/ip`, `/net/ip6`, `/net/mac`, `/net/dhcp` | summary of the interface with the default route |
+| `/net/ip`, `/net/ip6`, `/net/mac`, `/net/dhcp`, `/net/dhcp6` | summary of the interface with the default route (and DHCPv6 leases/prefixes) |
 | `/net/ping`, `/net/ping6`, `/net/dns`, `/net/ntp`, `/net/tftp` | write a request, read the answer |
 | `/net/tcp/clone`, `/net/tcp/N/{ctl,data,listen,local,remote}` | TCP connections |
 | `/net/udp/clone`, `/net/udp/N/*`, `/net/udp/datagram`, `/net/udp/datagram6` | UDP conversations and datagram sockets |

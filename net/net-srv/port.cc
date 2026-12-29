@@ -197,6 +197,7 @@ int32_t bridge_join(Iface* wire, Iface* sw) {
     const int32_t rc = iface_promisc(wire, true);
     if (rc != abi::kErrOk) return rc;
     dhcp_stop(wire);
+    dhcp6_stop(wire, true);
     wire->use_dhcp = false;
     wire->master = sw;
     return abi::kErrOk;
