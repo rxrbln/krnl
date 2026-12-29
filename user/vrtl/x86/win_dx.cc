@@ -1531,6 +1531,17 @@ uint32_t Win::dx_dd_restore_display_mode(Machine&, abi::x86::VmRegs&) {
 uint32_t Win::dx_dd_set_coop_level(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t hwnd = arg(regs, 1);
     if (hwnd && !_main_hwnd) _main_hwnd = hwnd;
+    // Fullscreen exclusive mode activates a hidden top-level window even without ShowWindow.
+    if (hwnd && (arg(regs, 2) & 0x11u) == 0x11u) {
+        if (auto* o = get_handle(hwnd, HandleKind::kWindow); o && o->wnd && !o->wnd->visible && !(o->wnd->style & 0x40000000u)) {
+            _active_hwnd = _focus_hwnd = hwnd;
+            o->wnd->visible = true;
+            const uint32_t t = tick_ms();
+            push_msg({hwnd, 0x001Cu /* WM_ACTIVATEAPP */, 1u, 0u, t, _cursor_x, _cursor_y, 0});
+            push_msg({hwnd, 0x0006u /* WM_ACTIVATE */, 1u, 0u, t, _cursor_x, _cursor_y, 0});
+            push_msg({hwnd, 0x0007u /* WM_SETFOCUS */, 0u, 0u, t, _cursor_x, _cursor_y, 0});
+        }
+    }
     return kDdOk;
 }
 
