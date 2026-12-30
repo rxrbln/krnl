@@ -494,6 +494,7 @@ void Win::register_compat() {
     u("IsIconic",                 1, &Win::k32_ret_zero);
     u("IsChild",                  2, &Win::u32_is_child);
     u("EnableWindow",             2, &Win::u32_enable_window);
+    u("GetClassInfoExA",          3, &Win::u32_get_class_info_ex_a);
     u("GetClassInfoA",            3, &Win::u32_get_class_info_a);
     u("GetClassLongA",            2, &Win::k32_ret_zero);
     u("SetClassLongA",            3, &Win::k32_ret_zero);
@@ -509,6 +510,7 @@ void Win::register_compat() {
     u("SetActiveWindow",          1, &Win::u32_set_active_window);
     u("SetWindowPos",             7, &Win::u32_set_window_pos);
     u("AdjustWindowRectEx",       4, &Win::k32_ret_one);
+    u("MapWindowPoints",          4, &Win::u32_map_window_points);
     u("ClientToScreen",           2, &Win::u32_client_to_screen);
     u("ScreenToClient",           2, &Win::u32_screen_to_client);
     u("ClipCursor",               1, &Win::k32_ret_one);
@@ -3632,6 +3634,21 @@ uint32_t Win::u32_set_window_pos(Machine&, abi::x86::VmRegs& regs) {
     return 1u;
 }
 
+uint32_t Win::u32_map_window_points(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t points = arg(regs, 2), count = arg(regs, 3);
+    if (!points || !count || count > 0xffffffffu / 8u || !gptr(points, count * 8u)) return 0u;
+    int32_t fx = 0, fy = 0, tx = 0, ty = 0;
+    if (arg(regs, 0)) wnd_screen_origin(arg(regs, 0), fx, fy);
+    if (arg(regs, 1)) wnd_screen_origin(arg(regs, 1), tx, ty);
+    const uint32_t dx = static_cast<uint32_t>(fx) - tx, dy = static_cast<uint32_t>(fy) - ty;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t p = points + 8u * i;
+        wr32(p, rd32(p) + dx);
+        wr32(p + 4u, rd32(p + 4u) + dy);
+    }
+    return (dx & 0xffffu) | (dy << 16);
+}
+
 uint32_t Win::u32_client_to_screen(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t hwnd = arg(regs, 0), pva = arg(regs, 1);
     if (!pva || !gptr(pva, 8u)) return 0u;
@@ -3657,6 +3674,28 @@ uint32_t Win::u32_set_active_window(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t hwnd = arg(regs, 0);
     if (get_handle(hwnd, HandleKind::kWindow)) _active_hwnd = hwnd;
     return prev;
+}
+
+uint32_t Win::u32_get_class_info_ex_a(Machine&, abi::x86::VmRegs& regs) {
+    const auto name = resolve_class_name(arg(regs, 1), false);
+    const uint32_t out = arg(regs, 2);
+    auto* dst = out ? gptr(out, 48u) : nullptr;
+    if (!dst) return 0;
+    auto it = _classes.find(name);
+    if (it == _classes.end() && name != "button" && name != "edit" && name != "static" && name != "listbox" &&
+        name != "combobox" && name != "scrollbar" && name != "systreeview32" && name != "systabcontrol32" &&
+        name != "syslistview32" && name != "msctls_trackbar32" && name != "msctls_progress32" &&
+        name != "toolbarwindow32" && name != "tooltips_class32" && name != "msctls_statusbar32") return 0;
+    memset(dst, 0, 48u);
+    wr32(out, 48u);
+    wr32(out + 8, it == _classes.end() ? _def_wndproc_va : it->second.wndproc);
+    wr32(out + 40, arg(regs, 1));
+    if (it != _classes.end()) {
+        wr32(out + 4, it->second.style);
+        wr32(out + 20, it->second.hinstance);
+        wr32(out + 32, it->second.hbrush);
+    }
+    return 1;
 }
 
 uint32_t Win::u32_get_class_info_a(Machine&, abi::x86::VmRegs& regs) {

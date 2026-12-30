@@ -445,6 +445,8 @@ void Win::register_user32() {
     u("DispatchMessageW",    1, &Win::u32_dispatch_message_a);
     u("SendMessageA",        4, &Win::u32_send_message_a);
     u("SendMessageW",        4, &Win::u32_send_message_a);
+    u("RegisterHotKey",      4, &Win::k32_ret_zero);
+    u("UnregisterHotKey",    2, &Win::k32_ret_zero);
     u("PostMessageA",        4, &Win::u32_post_message_a);
     u("PostMessageW",        4, &Win::u32_post_message_a);
     u("PostQuitMessage",     1, &Win::u32_post_quit_message);
