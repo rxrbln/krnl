@@ -13,3 +13,5 @@ cxx gpu/drivers/mali-valhall/test/cs_test.cc -o "$out/cs_test"
 "$out/cs_test" ${MESA_V10_XML:+"$MESA_V10_XML"}
 cxx -DMALI_MMIO_HOST gpu/drivers/mali-valhall/test/csf_test.cc -o "$out/csf_test"
 "$out/csf_test" ${MALI_CSFFW:+"$MALI_CSFFW"}
+cxx -DMALI_MMIO_HOST gpu/drivers/mali-valhall/test/pipe_test.cc gpu/core/pipe.cc gpu/core/shader/ir.cc -o "$out/pipe_test"
+"$out/pipe_test" ${MESA_V10_XML:+"$MESA_V10_XML"}

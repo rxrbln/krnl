@@ -3444,7 +3444,7 @@ RDNA_OBJS := $(patsubst %,$(USER_DIR)/fb_rdna_%.o,$(RDNA_SRCS))
 SGI_IMPACT_SRCS := driver impact_board impact_fifo impact_dma impact_display impact_2d impact_mode impact_vfc impact_ddc impact_ge impact_ge_fw impact_3d impact_tex
 SGI_IMPACT_OBJS := $(patsubst %,$(USER_DIR)/fb_sgi_impact_%.o,$(SGI_IMPACT_SRCS))
 
-MALI_VALHALL_OBJS := $(patsubst %,$(USER_DIR)/fb_mali_valhall_%.o,driver device)
+MALI_VALHALL_OBJS := $(patsubst %,$(USER_DIR)/fb_mali_valhall_%.o,driver device valhall_shader pipe)
 SUN_FFB_OBJS := $(patsubst %,$(USER_DIR)/fb_sun_ffb_%.o,driver ffb_2d ffb_display ffb_3d ffb_fog afb)
 QCOM_ADRENO_SRCS := driver chip hfi rpmh mmu gmu gpu layout cs fmt desc border ir3_isa rt gfx prim vfd blit tex mem prog surf queue hooks draw ir3_cg ir3_ra ir3_emit compute render static_regs
 QCOM_ADRENO_OBJS := $(patsubst %,$(USER_DIR)/fb_qcom_adreno_%.o,$(QCOM_ADRENO_SRCS))

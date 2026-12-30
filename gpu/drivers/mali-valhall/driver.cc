@@ -7,6 +7,7 @@
 #include "drivers/fb_drv.h"
 #include "drivers/mali-valhall/cs.h"
 #include "drivers/mali-valhall/device.h"
+#include "drivers/mali-valhall/pipe.h"
 
 namespace fb {
 
@@ -17,6 +18,7 @@ using valhall::Device;
 struct Valhall {
     Device dev;
     valhall::Group* group = nullptr; // one queue: engine 0
+    valhall::ValhallPipe pipe;
     uint64_t fence_token = 0;
     bool ready = false;
 };
@@ -50,6 +52,16 @@ void vh_status(FbDev*, gpu::Vec<char>& out) {
     append_u64(out, d.resets);
     append(out, " faults=");
     append_u64(out, d.faults);
+    if (g_vh.pipe.ready()) {
+        append(out, " draws=");
+        append_u64(out, g_vh.pipe.draws);
+        append(out, " clears=");
+        append_u64(out, g_vh.pipe.clears);
+        append(out, " dispatches=");
+        append_u64(out, g_vh.pipe.dispatches);
+        append(out, " shaders=");
+        append_u64(out, g_vh.pipe.shaders_live);
+    }
     if (d.mmu_fault_status) {
         append(out, " mmu_fault=as");
         append_u64(out, d.mmu_fault_as);
@@ -165,7 +177,14 @@ void attach_mali_valhall(abi::IoRing& ring, FbDev& display) {
         display.hw_fence_passed = vh_fence_passed;
         display.hw_work = vh_hw_work;
         if (!display.hw_status) display.hw_status = vh_status;
-        usr::KlogLine(ring).s("[mali-valhall] CSF queue verified");
+        if (g_vh.pipe.init(d, *g_vh.group, display)) {
+            g_vh.pipe.attach(display);
+            display.hw_info = "mali-valhall-csf-3d";
+            usr::KlogLine(ring).s("[mali-valhall] CSF queue + v10 3D/compute pipe verified");
+        } else {
+            usr::KlogLine(ring).s("[mali-valhall] CSF queue verified (pipe init skipped: ")
+                .s(g_vh.pipe.reason ? g_vh.pipe.reason : "?").s(")");
+        }
         return;
     }
 }

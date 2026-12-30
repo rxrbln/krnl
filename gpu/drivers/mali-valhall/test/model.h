@@ -48,6 +48,10 @@ struct Gpu {
     bool mcu_running = false;
     uint64_t mcu_boot_at = 0; // fake time at which the MCU has booted, 0 = idle
     uint32_t boots = 0, resets = 0, doorbells = 0, cache_flushes = 0, pings = 0;
+    uint32_t idvs_runs = 0, tiling_finishes = 0, frag_runs = 0, frag_finishes = 0;
+    uint32_t compute_runs = 0, compute_indirect_runs = 0;
+    uint64_t last_heap_va = 0, last_fbd_ptr = 0, last_vs_spd = 0, last_fs_spd = 0, last_cs_spd = 0;
+    uint32_t last_index_count = 0, last_wg_size = 0, last_job_size[3]{};
     Stream cs[kGroups][kStreams];
     std::vector<std::string> trace;
     uint64_t last_fault_va = 0; // kept over resets
@@ -353,7 +357,73 @@ struct Gpu {
         case cs::Op::kNop:
         case cs::Op::kWait:
         case cs::Op::kErrorBarrier:
-        case cs::Op::kFlushCache2: return true;
+        case cs::Op::kFlushCache2:
+        case cs::Op::kReqResource:
+        case cs::Op::kSetSbEntry:
+        case cs::Op::kHeapOperation: return true;
+        case cs::Op::kHeapSet: {
+            const uint64_t hva = reg64(s, a);
+            uint32_t tmp = 0;
+            if (!rd(1, hva, tmp)) return mmu_fault(1, hva), fatal(i, j, kExceptionTranslation, hva), false;
+            last_heap_va = hva;
+            return true;
+        }
+        case cs::Op::kRunIdvs: {
+            const uint64_t vs_srt = reg64(s, 0), fs_srt = reg64(s, 2);
+            const uint64_t vs_spd = reg64(s, 16), fs_spd = reg64(s, 18);
+            const uint64_t vs_tsd = reg64(s, 24), fs_tsd = reg64(s, 26);
+            const uint64_t tiler = reg64(s, 40), blend = reg64(s, 50), zsd = reg64(s, 52);
+            uint32_t tmp = 0;
+            const uint64_t ptrs[] = {vs_srt, fs_srt, vs_spd, fs_spd, vs_tsd, fs_tsd, tiler, blend, zsd};
+            for (uint64_t p : ptrs) {
+                if (!rd(1, p, tmp)) return mmu_fault(1, p), fatal(i, j, kExceptionTranslation, p), false;
+            }
+            // Verify VS and FS shader binaries in SPD word 2:3 are mapped executable in AS1.
+            uint64_t vs_bin = 0, fs_bin = 0;
+            if (!rd(1, vs_spd + 8, vs_bin) || !walk(1, vs_bin, false, true))
+                return mmu_fault(1, vs_bin), fatal(i, j, kExceptionTranslation, vs_bin), false;
+            if (!rd(1, fs_spd + 8, fs_bin) || !walk(1, fs_bin, false, true))
+                return mmu_fault(1, fs_bin), fatal(i, j, kExceptionTranslation, fs_bin), false;
+            last_vs_spd = vs_spd, last_fs_spd = fs_spd;
+            last_index_count = reg32(s, 33);
+            ++idvs_runs;
+            return true;
+        }
+        case cs::Op::kFinishTiling:
+            ++tiling_finishes;
+            return true;
+        case cs::Op::kRunFragment: {
+            const uint64_t ptr = reg64(s, 40);
+            const uint64_t fbd_va = ptr & ~63ull;
+            uint32_t tmp = 0;
+            if (!(ptr & 1ull) || !rd(1, fbd_va, tmp))
+                return mmu_fault(1, fbd_va), fatal(i, j, kExceptionTranslation, fbd_va), false;
+            last_fbd_ptr = ptr;
+            ++frag_runs;
+            return true;
+        }
+        case cs::Op::kFinishFragment:
+            ++frag_finishes;
+            return true;
+        case cs::Op::kRunCompute:
+        case cs::Op::kRunComputeIndirect: {
+            const uint64_t srt = reg64(s, 0), spd = reg64(s, 16), tsd = reg64(s, 24);
+            uint32_t tmp = 0;
+            for (uint64_t p : {srt, spd, tsd}) {
+                if (!rd(1, p, tmp)) return mmu_fault(1, p), fatal(i, j, kExceptionTranslation, p), false;
+            }
+            uint64_t cs_bin = 0;
+            if (!rd(1, spd + 8, cs_bin) || !walk(1, cs_bin, false, true))
+                return mmu_fault(1, cs_bin), fatal(i, j, kExceptionTranslation, cs_bin), false;
+            last_cs_spd = spd;
+            last_wg_size = reg32(s, 33);
+            last_job_size[0] = reg32(s, 37);
+            last_job_size[1] = reg32(s, 38);
+            last_job_size[2] = reg32(s, 39);
+            if (cs::opcode(w) == cs::Op::kRunCompute) ++compute_runs;
+            else ++compute_indirect_runs;
+            return true;
+        }
         case cs::Op::kMove48: set64(s, d, cs::get(w, 0, 48)); return true;
         case cs::Op::kMove32: reg32(s, d) = uint32_t(w); return true;
         case cs::Op::kAddImm32: reg32(s, d) = reg32(s, a) + uint32_t(w); return true;

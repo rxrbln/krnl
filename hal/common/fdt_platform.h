@@ -356,10 +356,16 @@ inline constexpr CompatMap kPlatformCompatTable[] = {
     {"allwinner,sun50i-a64-de2",      abi::kPlatformSunxiDe2},
     {"rockchip,rk3326-vop-big",       abi::kPlatformRkVop},
     {"rockchip,px30-vop-big",         abi::kPlatformRkVop},
+    {"rockchip,rk3588-vop",           abi::kPlatformRkVop},
+    {"rockchip,rk3588-vop2",          abi::kPlatformRkVop},
+    {"rockchip,rk3568-vop",           abi::kPlatformRkVop},
+    {"rockchip,rk3566-vop",           abi::kPlatformRkVop},
     {"allwinner,sun50i-a64-mali",     abi::kPlatformMali400},
     {"arm,mali-400",                  abi::kPlatformMali400},
     {"rockchip,px30-mali",            abi::kPlatformMaliBifrost},
     {"arm,mali-bifrost",              abi::kPlatformMaliBifrost},
+    {"rockchip,rk3588-mali",          abi::kPlatformMaliValhall},
+    {"arm,mali-valhall-csf",          abi::kPlatformMaliValhall},
 
     // Audio, Input, I2C, SPI, Thermal
     {"allwinner,sun50i-a64-codec-i2s",    abi::kPlatformA64AudioDai},
