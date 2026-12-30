@@ -3472,10 +3472,12 @@ FB_PLATFORM_aarch64 := apple-dcp apple-agx bcm-vc4 bcm-v3d sunxi-de2 rk-vop mali
 FB_PLATFORM_riscv64 := sunxi-de2 pvr-rogue
 FB_PLATFORM_ppc := nubus-fb
 FB_PLATFORM_ppc64 := sony-rsx
-FB_PLATFORM_sparc64 := sun-ffb
+FB_PLATFORM_sparc := sun-sbus-gfx
+FB_PLATFORM_sparc64 := sun-ffb sun-sbus-gfx
 FB_PLATFORM_m68k := next-fb x68k-fb
+FB_PLATFORM_mips := sgi-newport
 FB_PLATFORM_mipsel := ingenic-lcdc ingenic-sgx
-FB_PLATFORM_mips64 := sgi-vpro sgi-impact sgi-crime
+FB_PLATFORM_mips64 := sgi-vpro sgi-impact sgi-crime sgi-newport
 FB_PLATFORM_i860 := samsung-magic2-fb
 
 # Apple DCP and AGX are probed from gpu-srv main.cc through weak symbols
@@ -3512,6 +3514,8 @@ FB_OBJS_nubus-fb := $(USER_DIR)/fb_nubus_fb.o
 FB_PROBE_nubus-fb := X(kPlatformPdmFb,probe_pdm_fb) X(kPlatformValkyrieFb,probe_valkyrie_fb)
 FB_OBJS_sun-ffb := $(SUN_FFB_OBJS)
 FB_PROBE_sun-ffb := X(kPlatformSunFfb,probe_sun_ffb)
+FB_OBJS_sun-sbus-gfx := $(patsubst %,$(USER_DIR)/fb_sun_sbus_gfx_%.o,cg6 tcx)
+FB_PROBE_sun-sbus-gfx := X(kPlatformSunCg6,probe_sun_cg6) X(kPlatformSunTcx,probe_sun_tcx)
 FB_OBJS_next-fb := $(USER_DIR)/fb_next_fb.o
 FB_PROBE_next-fb := X(kPlatformNextFb,probe_next_fb)
 FB_OBJS_x68k-fb := $(USER_DIR)/fb_x68k_fb.o
@@ -3522,6 +3526,8 @@ FB_OBJS_sgi-impact := $(SGI_IMPACT_OBJS)
 FB_PROBE_sgi-impact := X(kPlatformSgiImpact,probe_sgi_impact)
 FB_OBJS_sgi-crime := $(USER_DIR)/fb_sgi_crime.o $(patsubst %,$(USER_DIR)/fb_sgi_crime_crime_%.o,display 2d 3d)
 FB_PROBE_sgi-crime := X(kPlatformSgiCrime,probe_sgi_crime)
+FB_OBJS_sgi-newport := $(USER_DIR)/fb_sgi_newport.o $(patsubst %,$(USER_DIR)/fb_sgi_newport_newport_%.o,display 2d)
+FB_PROBE_sgi-newport := X(kPlatformSgiNewport,probe_sgi_newport)
 FB_OBJS_samsung-magic2-fb := $(USER_DIR)/fb_samsung_magic2_fb.o
 FB_OBJS_sony-rsx := $(USER_DIR)/fb_sony_rsx.o $(USER_DIR)/fb_sony_rsx_pipe.o
 FB_PROBE_sony-rsx := X(kPlatformSonyRsx,probe_sony_rsx)
@@ -3618,6 +3624,14 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_s3_virge_virge_display.o \
 	$(USER_DIR)/fb_s3_virge_virge_2d.o \
 	$(USER_DIR)/fb_s3_virge_virge_3d.o \
+	$(USER_DIR)/fb_s3_trio64.o \
+	$(USER_DIR)/fb_s3_trio64_trio64_display.o \
+	$(USER_DIR)/fb_s3_trio64_trio64_2d.o \
+	$(USER_DIR)/fb_mach32.o \
+	$(USER_DIR)/fb_mach32_mach32_display.o \
+	$(USER_DIR)/fb_mach32_mach32_2d.o \
+	$(USER_DIR)/fb_xgi_volari.o \
+	$(USER_DIR)/fb_xgi_volari_volari_3d.o \
 	$(USER_DIR)/fb_mach64.o \
 	$(USER_DIR)/fb_mach64_mach64_display.o \
 	$(USER_DIR)/fb_mach64_mach64_2d.o \
@@ -4011,6 +4025,43 @@ $(USER_DIR)/fb_sgi_crime.o: gpu/drivers/sgi-crime/driver.cc $(CRIME_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_sgi_crime_%.o: gpu/drivers/sgi-crime/%.cc $(CRIME_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+NEWPORT_HDRS := $(wildcard gpu/drivers/sgi-newport/*.h) gpu/drivers/common/gpu_util.h $(FB_DRV_H) $(ABI_HDRS) user/common/ring_client.h user/common/klog.h
+$(USER_DIR)/fb_sgi_newport.o: gpu/drivers/sgi-newport/driver.cc $(NEWPORT_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+$(USER_DIR)/fb_sgi_newport_%.o: gpu/drivers/sgi-newport/%.cc $(NEWPORT_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+SUN_SBUS_GFX_HDRS := $(wildcard gpu/drivers/sun-sbus-gfx/*.h) gpu/drivers/common/gpu_util.h $(FB_DRV_H) $(ABI_HDRS) user/common/ring_client.h user/common/klog.h user/common/read_all.h
+$(USER_DIR)/fb_sun_sbus_gfx_%.o: gpu/drivers/sun-sbus-gfx/%.cc $(SUN_SBUS_GFX_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+TRIO64_HDRS := $(wildcard gpu/drivers/s3-trio64/*.h gpu/drivers/s3-common/*.h) gpu/drivers/common/fixed_util.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/mode.h gpu/drivers/common/gpu_util.h $(FB_DRV_H) $(ABI_HDRS) user/common/ring_client.h user/common/klog.h
+$(USER_DIR)/fb_s3_trio64.o: gpu/drivers/s3-trio64/driver.cc $(TRIO64_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_s3_trio64_%.o: gpu/drivers/s3-trio64/%.cc $(TRIO64_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+MACH32_HDRS := $(wildcard gpu/drivers/ati-mach32/*.h) gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h gpu/drivers/common/gpu_util.h $(FB_DRV_H) $(ABI_HDRS) user/common/ring_client.h user/common/klog.h
+$(USER_DIR)/fb_mach32.o: gpu/drivers/ati-mach32/driver.cc $(MACH32_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_mach32_%.o: gpu/drivers/ati-mach32/%.cc $(MACH32_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+VOLARI_HDRS := $(wildcard gpu/drivers/xgi-volari/*.h) gpu/drivers/sis-common/sis.h gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/vga_io.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(I2C_CORE_HDRS) $(ABI_HDRS) user/common/ring_client.h user/common/klog.h
+$(USER_DIR)/fb_xgi_volari.o: gpu/drivers/xgi-volari/driver.cc $(VOLARI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_xgi_volari_%.o: gpu/drivers/xgi-volari/%.cc $(VOLARI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 

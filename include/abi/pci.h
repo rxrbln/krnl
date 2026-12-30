@@ -285,6 +285,10 @@ constexpr uint16_t kPciVendAtheros  = 0x168Cu; // Atheros / Qualcomm Atheros
 constexpr uint16_t kPciVendAttansic = 0x1969u; // Attansic / Atheros wired Ethernet
 constexpr uint16_t kPciVendMarvell  = 0x11ABu; // Marvell Technology Group
 constexpr uint16_t kPciVendSis      = 0x1039u; // Silicon Integrated Systems
+constexpr uint16_t kPciVendXgi      = 0x18CAu; // XGI Technology (Volari)
+constexpr uint16_t kPciDevXgiVolariZ  = 0x0020u; // XGI Volari Z7 / Z9 / Z9s / Z11 (XG20/XG21/XG27)
+constexpr uint16_t kPciDevXgiVolariV  = 0x0040u; // XGI Volari V3XT / V5 / V8 / Duo (XG40/XG41)
+constexpr uint16_t kPciDevXgiVolariV3 = 0x0042u; // XGI Volari V3 (XG42)
 constexpr uint16_t kPciVendWinbond  = 0x1050u;
 constexpr uint16_t kPciVendCompex   = 0x11F6u;
 constexpr uint16_t kPciVendKti      = 0x8E2Eu;
@@ -425,6 +429,11 @@ constexpr uint16_t kPciDev3dfxVoodoo5      = 0x0009u; // 3dfx Voodoo5 (VSA-100)
 constexpr uint16_t kPciDevMatroxParheliaLx  = 0x2537u; // Matrox Parhelia-LX / P650
 constexpr uint16_t kPciDevMatroxParheliaLx2 = 0x2538u; // Matrox Parhelia-LX2 / APVe
 constexpr uint16_t kPciDevMatroxP690        = 0x2539u; // Matrox Millennium P690
+constexpr uint16_t kPciDevS3Trio64         = 0x8811u; // S3 Trio32 / Trio64 / Trio64V+
+constexpr uint16_t kPciDevS3Aurora64Vp     = 0x8812u; // S3 Aurora64V+
+constexpr uint16_t kPciDevS3Trio64Uvp      = 0x8814u; // S3 Trio64UV+
+constexpr uint16_t kPciDevS3Vision864      = 0x88C0u; // S3 Vision864
+constexpr uint16_t kPciDevS3Vision968      = 0x88F0u; // S3 Vision968
 constexpr uint16_t kPciDevS3Virge          = 0x5631u; // S3 ViRGE
 constexpr uint16_t kPciDevS3VirgeVx        = 0x883Du; // S3 ViRGE/VX
 constexpr uint16_t kPciDevS3VirgeDxGx      = 0x8A01u; // S3 ViRGE/DX, ViRGE/GX
@@ -527,6 +536,7 @@ constexpr uint16_t kPciDevViaRhine2        = 0x3065u; // VIA VT6102 Rhine-II
 constexpr uint16_t kPciDevViaRhine3        = 0x3106u; // VIA VT6105/VT6105LOM Rhine-III
 constexpr uint16_t kPciDevViaRhine3M       = 0x3053u; // VIA VT6105M Rhine-III Management
 constexpr uint16_t kPciDevViaChrome9Vx900  = 0x7122u; // VIA VX900 Chrome9 HD Graphics
+constexpr uint16_t kPciDevAtiMach32        = 0x4158u; // ATI 68800AX Mach32
 constexpr uint16_t kPciDevAtiR100Qd        = 0x5144u; // ATI Radeon 7200 (R100 QD)
 constexpr uint16_t kPciDevAtiR100Qe        = 0x5145u; // ATI Radeon 7200 (R100 QE)
 constexpr uint16_t kPciDevAtiR100Qf        = 0x5146u; // ATI Radeon 7200 (R100 QF)
@@ -992,6 +1002,7 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
     }
     if (vendor == kPciVendAti) {
         switch (device) {
+            case kPciDevAtiMach32:       return "ati-mach32";
             case kPciDevAtiRv100Qy:
             case kPciDevAtiRv100Qz:      return "ati-radeon-rv100";
             case kPciDevAtiM6Ly:
@@ -1075,6 +1086,24 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevNvGp107Gtx1050:    return "nv-gp107";
             case kPciDevNvGp108Gt1030:
             case kPciDevNvGp108Mx150:      return "nv-gp108";
+            default: break;
+        }
+    }
+    if (vendor == kPciVendXgi) {
+        switch (device) {
+            case kPciDevXgiVolariZ:      return "xgi-volari-z";
+            case kPciDevXgiVolariV:      return "xgi-volari-v";
+            case kPciDevXgiVolariV3:     return "xgi-volari-v3";
+            default:                     return "xgi-volari";
+        }
+    }
+    if (vendor == kPciVendS3) {
+        switch (device) {
+            case kPciDevS3Trio64:        return "s3-trio64";
+            case kPciDevS3Aurora64Vp:    return "s3-aurora64v+";
+            case kPciDevS3Trio64Uvp:     return "s3-trio64uv+";
+            case kPciDevS3Vision864:     return "s3-vision864";
+            case kPciDevS3Vision968:     return "s3-vision968";
             default: break;
         }
     }

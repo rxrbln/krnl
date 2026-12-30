@@ -112,6 +112,11 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendVia, 0x7205u, probe_via_unichrome_pci}, {abi::kPciVendVia, 0x3108u, probe_via_unichrome_pci},
     {abi::kPciVendVia, 0x3118u, probe_via_unichrome_pci}, {abi::kPciVendVia, 0x3344u, probe_via_unichrome_pci},
     {abi::kPciVendVia, 0x3157u, probe_via_unichrome_pci}, {abi::kPciVendVia, 0x3343u, probe_via_unichrome_pci},
+    {abi::kPciVendS3, abi::kPciDevS3Trio64, probe_s3_trio64_pci},
+    {abi::kPciVendS3, abi::kPciDevS3Aurora64Vp, probe_s3_trio64_pci},
+    {abi::kPciVendS3, abi::kPciDevS3Trio64Uvp, probe_s3_trio64_pci},
+    {abi::kPciVendS3, abi::kPciDevS3Vision864, probe_s3_trio64_pci},
+    {abi::kPciVendS3, abi::kPciDevS3Vision968, probe_s3_trio64_pci},
     {abi::kPciVendS3, abi::kPciDevS3Virge, probe_s3_virge_pci},
     {abi::kPciVendS3, abi::kPciDevS3VirgeVx, probe_s3_virge_pci},
     {abi::kPciVendS3, abi::kPciDevS3VirgeDxGx, probe_s3_virge_pci},
@@ -187,6 +192,10 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendAti,    abi::kPciDevAtiRs3507835, probe_ati_radeon_pci},
     // SiS 315H, 315, 315PRO
     {abi::kPciVendSis, 0x0310u, probe_sis_315_pci}, {abi::kPciVendSis, 0x0315u, probe_sis_315_pci}, {abi::kPciVendSis, 0x0325u, probe_sis_315_pci},
+    // XGI Volari Z7/Z9/Z11, V3XT/V5/V8, V3
+    {abi::kPciVendXgi, abi::kPciDevXgiVolariZ, probe_xgi_volari_pci},
+    {abi::kPciVendXgi, abi::kPciDevXgiVolariV, probe_xgi_volari_pci},
+    {abi::kPciVendXgi, abi::kPciDevXgiVolariV3, probe_xgi_volari_pci},
     // Intel i810, i810-DC100, i810E, i815
     {abi::kPciVendIntel, 0x7121u, probe_intel_i810_pci}, {abi::kPciVendIntel, 0x7123u, probe_intel_i810_pci},
     {abi::kPciVendIntel, 0x7125u, probe_intel_i810_pci}, {abi::kPciVendIntel, 0x1132u, probe_intel_i810_pci},
@@ -218,6 +227,8 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendAti, 0x544Cu, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x5452u, probe_ati_rage128_pci},
     {abi::kPciVendAti, 0x5453u, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x5454u, probe_ati_rage128_pci},
     {abi::kPciVendAti, 0x5455u, probe_ati_rage128_pci},
+    // ATI Mach32 (68800AX PCI)
+    {abi::kPciVendAti, abi::kPciDevAtiMach32, probe_ati_mach32_pci},
     // ATI Mach64: 3D Rage Pro, Rage LT Pro, Rage XL/XC, Rage Mobility
     {abi::kPciVendAti, 0x4742u, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x4744u, probe_ati_mach64_pci},
     {abi::kPciVendAti, 0x4749u, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x4750u, probe_ati_mach64_pci},
@@ -403,6 +414,8 @@ FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoR
     if (probe == probe_intel_i740_pci) q.aux[1] = 1u; // i740 BAR0 local memory, BAR1 registers
     if (probe == probe_cirrus_laguna_pci) q.aux[1] = (pnv_dev == abi::kPciDevCirrus5464) ? (1u << 1) : 1u; // 5464: BAR0 MMIO / BAR1 FB; 5464BD & 5465: BAR0 FB / BAR1 MMIO
     if (probe == probe_rendition_verite_pci) q.aux[1] = 1u; // BAR0 local memory, BAR2 MMIO registers
+    if (probe == probe_xgi_volari_pci) q.aux[1] = 1u; // BAR0 VRAM WC, BAR1 MMIO UC
+    if (probe == probe_s3_trio64_pci || probe == probe_ati_mach32_pci) q.aux[1] = 0u; // BAR0 shares VRAM and MMIO
     const auto pid = static_cast<uint32_t>(usr::ring_call(ring, usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 0, 108)));
     // Fails when another process drives the function. Its owner keeps bus mastering when an earlier driver ends late.
     if (usr::pci_bind(ring, ln, "gpu-srv", pid) < 0) return nullptr;

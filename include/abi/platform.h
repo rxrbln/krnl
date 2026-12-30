@@ -126,6 +126,9 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformBcmHdmiAudio = 106, // Sound of the HDMI transmitter of the BCM2835 to BCM2711; clock_hz: of its FIFO, region 1: the FIFO, region 2: DMA channel
     kPlatformCadenceGem = 107,  // Cadence GEM Gigabit Ethernet, as in the RP1 of the Raspberry Pi 5; clock_hz: of its registers
     kPlatformMaliMidgard = 108, // Arm Mali Midgard JM v4/v5 (T6xx/T7xx/T8xx, e.g. RK3399 Mali-T860, Exynos T628/T760)
+    kPlatformSgiNewport = 109,  // SGI Indy/Indigo2 Newport (NG1) REX3/VC2/XMAP9/CMAP graphics on GIO64
+    kPlatformSunCg6 = 110,      // Sun SBus cg6 / GX / GXplus / TurboGX accelerated 8-bit graphics
+    kPlatformSunTcx = 111,      // Sun SBus TCX / S24 8-bit + 24-bit CPlane framebuffer
 };
 
 // Compat of kPlatformBcmPwmAudio: left side on its first channel, or the right one
