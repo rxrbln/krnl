@@ -3778,6 +3778,15 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_virgl_pipe.o \
 	$(USER_DIR)/fb_virgl_venus.o \
 	$(VMWARE_SVGA_OBJS) \
+	$(USER_DIR)/fb_aspeed_ast.o \
+	$(USER_DIR)/fb_aspeed_ast_display.o \
+	$(USER_DIR)/fb_aspeed_ast_2d.o \
+	$(USER_DIR)/fb_qemu_qxl.o \
+	$(USER_DIR)/fb_qemu_qxl_display.o \
+	$(USER_DIR)/fb_qemu_qxl_2d.o \
+	$(USER_DIR)/fb_cirrus_gd5446.o \
+	$(USER_DIR)/fb_cirrus_gd5446_display.o \
+	$(USER_DIR)/fb_cirrus_gd5446_2d.o \
 	$(USER_DIR)/fb_bochs.o
 
 # Keep the complete software renderer and PCI drivers within the smaller
@@ -4529,6 +4538,39 @@ $(USER_DIR)/fb_virgl_venus.o: gpu/drivers/virtio-gpu/venus.cc $(VIRGL_HDRS)
 
 VMWARE_SVGA_HDRS := $(wildcard gpu/drivers/vmware-svga/*.h) $(FB_DRV_H) gpu/core/util/wait.h $(ABI_HDRS) user/common/ring_client.h
 $(USER_DIR)/fb_vmware_svga_%.o: gpu/drivers/vmware-svga/%.cc $(VMWARE_SVGA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+ASPEED_AST_HDRS := $(wildcard gpu/drivers/aspeed-ast/*.h) gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h gpu/drivers/common/mode.h $(FB_DRV_H) $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_aspeed_ast.o: gpu/drivers/aspeed-ast/driver.cc $(ASPEED_AST_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_aspeed_ast_display.o: gpu/drivers/aspeed-ast/ast_display.cc $(ASPEED_AST_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_aspeed_ast_2d.o: gpu/drivers/aspeed-ast/ast_2d.cc $(ASPEED_AST_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+QEMU_QXL_HDRS := $(wildcard gpu/drivers/qemu-qxl/*.h) $(FB_DRV_H) $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_qemu_qxl.o: gpu/drivers/qemu-qxl/driver.cc $(QEMU_QXL_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+$(USER_DIR)/fb_qemu_qxl_display.o: gpu/drivers/qemu-qxl/qxl_display.cc $(QEMU_QXL_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+$(USER_DIR)/fb_qemu_qxl_2d.o: gpu/drivers/qemu-qxl/qxl_2d.cc $(QEMU_QXL_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+CIRRUS_GD5446_HDRS := $(wildcard gpu/drivers/cirrus-gd5446/*.h) gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/mode.h $(FB_DRV_H) $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_cirrus_gd5446.o: gpu/drivers/cirrus-gd5446/driver.cc $(CIRRUS_GD5446_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+$(USER_DIR)/fb_cirrus_gd5446_display.o: gpu/drivers/cirrus-gd5446/cirrus_display.cc $(CIRRUS_GD5446_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+$(USER_DIR)/fb_cirrus_gd5446_2d.o: gpu/drivers/cirrus-gd5446/cirrus_2d.cc $(CIRRUS_GD5446_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

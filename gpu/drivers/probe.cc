@@ -337,6 +337,11 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendVirtio, abi::kPciDevVirtioGpuModern, probe_virtio_gpu_pci},
     // VMware SVGA II
     {0x15ADu, 0x0405u, probe_vmware_svga_pci},
+    // SPICE QXL
+    {abi::kPciVendQemu, abi::kPciDevQxl, probe_qemu_qxl_pci},
+    // ASPEED AST2000-AST2600 BMC VGA/2D
+    {abi::kPciVendAspeed, abi::kPciDevAspeedAst2000, probe_aspeed_ast_pci},
+    {abi::kPciVendAspeed, abi::kPciDevAspeedAst2100, probe_aspeed_ast_pci},
     // SiS 6326, 300/305, 540, 630/730
     {abi::kPciVendSis, 0x6326u, probe_sis_300_pci}, {abi::kPciVendSis, 0x0300u, probe_sis_300_pci},
     {abi::kPciVendSis, 0x5300u, probe_sis_300_pci}, {abi::kPciVendSis, 0x6300u, probe_sis_300_pci},
@@ -344,6 +349,12 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {0x1023u, 0x9750u, probe_trident_3dimage_pci}, {0x1023u, 0x9850u, probe_trident_3dimage_pci},
     {abi::kPciVendHp,     abi::kPciDevHpVisfx,     probe_hp_visfx_pci},
     {abi::kPciVendDec, abi::kPciDevDecTga, probe_dec_tga_pci}, {abi::kPciVendDec, abi::kPciDevDecTga2, probe_dec_tga_pci},
+    // Cirrus Logic CL-GD543x / CL-GD5446 / CL-GD5480 (Alpine)
+    {abi::kPciVendCirrus, abi::kPciDevCirrus5446,   probe_cirrus_gd5446_pci},
+    {abi::kPciVendCirrus, abi::kPciDevCirrus5430,   probe_cirrus_gd5446_pci},
+    {abi::kPciVendCirrus, abi::kPciDevCirrus5434,   probe_cirrus_gd5446_pci},
+    {abi::kPciVendCirrus, abi::kPciDevCirrus5436,   probe_cirrus_gd5446_pci},
+    {abi::kPciVendCirrus, abi::kPciDevCirrus5480,   probe_cirrus_gd5446_pci},
     // Cirrus Logic CL-GD5464 / 5464BD / 5465 (Laguna3D)
     {abi::kPciVendCirrus, abi::kPciDevCirrus5464,   probe_cirrus_laguna_pci},
     {abi::kPciVendCirrus, abi::kPciDevCirrus5464Bd, probe_cirrus_laguna_pci},
@@ -413,6 +424,9 @@ FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoR
     if (probe == probe_powervr_kyro_pci) q.aux[1] = 1u; // KYRO BAR0 VRAM, BAR1 registers
     if (probe == probe_intel_i740_pci) q.aux[1] = 1u; // i740 BAR0 local memory, BAR1 registers
     if (probe == probe_cirrus_laguna_pci) q.aux[1] = (pnv_dev == abi::kPciDevCirrus5464) ? (1u << 1) : 1u; // 5464: BAR0 MMIO / BAR1 FB; 5464BD & 5465: BAR0 FB / BAR1 MMIO
+    if (probe == probe_aspeed_ast_pci) q.aux[1] = 1u; // BAR0 VRAM WC, BAR1 MMIO UC
+    if (probe == probe_qemu_qxl_pci) q.aux[1] = 1u << 1; // BAR0 RAM/rings UC, BAR1 VRAM WC, BAR2 ROM UC
+    if (probe == probe_cirrus_gd5446_pci) q.aux[1] = 1u; // BAR0 VRAM WC, BAR1 MMIO UC
     if (probe == probe_rendition_verite_pci) q.aux[1] = 1u; // BAR0 local memory, BAR2 MMIO registers
     if (probe == probe_xgi_volari_pci) q.aux[1] = 1u; // BAR0 VRAM WC, BAR1 MMIO UC
     if (probe == probe_s3_trio64_pci || probe == probe_ati_mach32_pci) q.aux[1] = 0u; // BAR0 shares VRAM and MMIO

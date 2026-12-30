@@ -247,6 +247,10 @@ constexpr uint16_t kPciVendIntel    = 0x8086u;
 constexpr uint16_t kPciVendReal3d   = 0x003Du; // Real3D (Lockheed Martin): i740 PCI boards
 constexpr uint16_t kPciDevI740Agp = 0x7800u, kPciDevI740Pci = 0x00D1u; // Intel i740; PCI: 003d (xf86-video-i740) or 8086 (Linux i740fb)
 constexpr uint16_t kPciVendQemu     = 0x1B36u;
+constexpr uint16_t kPciDevQxl       = 0x0100u; // Red Hat / QEMU SPICE QXL
+constexpr uint16_t kPciVendAspeed        = 0x1A03u; // ASPEED Technology
+constexpr uint16_t kPciDevAspeedAst2000  = 0x2000u; // AST2000/2100/2200/2300/2400/2500/2600
+constexpr uint16_t kPciDevAspeedAst2100  = 0x2010u; // AST1100/2100
 constexpr uint16_t kPciVendBochs    = 0x1234u;
 constexpr uint16_t kPciVendRealtek  = 0x10ECu;
 constexpr uint16_t kPciVendMatrox   = 0x102Bu;
@@ -300,6 +304,11 @@ constexpr uint16_t kPciVendRendition     = 0x1163u;
 constexpr uint16_t kPciDevRenditionV1000 = 0x0001u; // Verite V1000
 constexpr uint16_t kPciDevRenditionV2x00 = 0x2000u; // Verite V2000, V2100, V2200
 constexpr uint16_t kPciVendCirrus        = 0x1013u; // Cirrus Logic
+constexpr uint16_t kPciDevCirrus5430     = 0x00A0u; // Cirrus Logic CL-GD5430 (Alpine)
+constexpr uint16_t kPciDevCirrus5434     = 0x00A8u; // Cirrus Logic CL-GD5434-8 (Alpine)
+constexpr uint16_t kPciDevCirrus5436     = 0x00ACu; // Cirrus Logic CL-GD5436 (Alpine)
+constexpr uint16_t kPciDevCirrus5446     = 0x00B8u; // Cirrus Logic CL-GD5446 (Alpine)
+constexpr uint16_t kPciDevCirrus5480     = 0x00BCu; // Cirrus Logic CL-GD5480 / 543x PCI
 constexpr uint16_t kPciDevCirrus5464     = 0x00D4u; // Cirrus Logic CL-GD5464 (Laguna3D)
 constexpr uint16_t kPciDevCirrus5464Bd   = 0x00D5u; // Cirrus Logic CL-GD5464BD (Laguna3D)
 constexpr uint16_t kPciDevCirrus5465     = 0x00D6u; // Cirrus Logic CL-GD5465 (Laguna3D-AGP)
@@ -744,10 +753,18 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
     }
     if (vendor == kPciVendQemu) {
         switch (device) {
+            case kPciDevQxl:          return "qemu-qxl";
             case kPciDevQemuPcieHost: return "qemu-pcie-host";
             case kPciDevQemuXhci:     return "qemu-xhci";
             case kPciDevQemuNvme:     return "qemu-nvme";
             default: break;
+        }
+    }
+    if (vendor == kPciVendAspeed) {
+        switch (device) {
+            case kPciDevAspeedAst2000: return "aspeed-ast2000";
+            case kPciDevAspeedAst2100: return "aspeed-ast2100";
+            default: return "aspeed-ast";
         }
     }
     if (vendor == kPciVendBochs && device == kPciDevBochsVga) return "qemu-vga";
@@ -811,6 +828,11 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
     }
     if (vendor == kPciVendCirrus) {
         switch (device) {
+            case kPciDevCirrus5430:   return "cirrus-gd5430";
+            case kPciDevCirrus5434:   return "cirrus-gd5434";
+            case kPciDevCirrus5436:   return "cirrus-gd5436";
+            case kPciDevCirrus5446:   return "cirrus-gd5446";
+            case kPciDevCirrus5480:   return "cirrus-gd5480";
             case kPciDevCirrus5464:   return "cirrus-gd5464";
             case kPciDevCirrus5464Bd: return "cirrus-gd5464bd";
             case kPciDevCirrus5465:   return "cirrus-gd5465";

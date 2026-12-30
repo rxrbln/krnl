@@ -620,8 +620,11 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 bool intel_xe_claims(uint16_t device); // device IDs probe_intel_xe_pci takes
 FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_vmware_svga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_aspeed_ast_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_qemu_qxl_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_sis_300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_trident_3dimage_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_cirrus_gd5446_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_cirrus_laguna_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_smi_lynx3d_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_bochs_vbe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
