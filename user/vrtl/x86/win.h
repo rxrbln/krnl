@@ -562,6 +562,7 @@ private:
     uint32_t mmio_close(Machine&, abi::x86::VmRegs&);
     uint32_t mmio_seek(Machine&, abi::x86::VmRegs&);
     uint32_t mmio_read(Machine&, abi::x86::VmRegs&);
+    uint32_t mmio_set_info(Machine&, abi::x86::VmRegs&);
     uint32_t mmio_info(Machine&, abi::x86::VmRegs&);
     uint32_t mmio_descend(Machine&, abi::x86::VmRegs&);
     uint32_t mmio_ascend(Machine&, abi::x86::VmRegs&);

@@ -672,6 +672,7 @@ void Win::register_compat() {
     mm("mmioSeek",               3, &Win::mmio_seek);
     mm("mmioRead",               3, &Win::mmio_read);
     mm("mmioGetInfo",            3, &Win::mmio_info);
+    mm("mmioSetInfo",            3, &Win::mmio_set_info);
     mm("mmioDescend",            4, &Win::mmio_descend);
     mm("mmioAscend",             3, &Win::mmio_ascend);
     mm("midiOutGetNumDevs",        0, &Win::k32_ret_zero);
@@ -2024,6 +2025,18 @@ uint32_t Win::mmio_info(Machine&, abi::x86::VmRegs& regs) {
     wr32(info + 32, o->aux0 + o->aux1);
     wr32(info + 36, o->aux0 + o->aux1);
     wr32(info + 68, h);
+    return 0;
+}
+
+uint32_t Win::mmio_set_info(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* o = get_handle(arg(regs, 0), HandleKind::kMmio);
+    const uint32_t info = arg(regs, 1);
+    if (!o || !info || !gptr(info, 72)) return 5;
+    // Read-only streams expose the whole buffer. Commit the caller's pchNext
+    // without allowing it to replace or extend the backing storage.
+    const uint32_t next = rd32(info + 28);
+    if (next < o->aux0 || next - o->aux0 > o->aux1) return 11; // MMSYSERR_INVALPARAM
+    o->aux2 = next - o->aux0;
     return 0;
 }
 
