@@ -1,6 +1,8 @@
-// Native AOMedia AV1 video decoder (OBU framing, full Sequence/Frame headers, Daala EC,
-// persistent CDFs per 8-slot DPB, multi-tile groups, 64x64/128x128 extended partitions,
-// 13 intra modes, single/compound inter MC, 4x4..32x32 inverse transforms, CDEF deringing)
+// Native AOMedia AV1 video decoder (OBU framing, Sequence/Frame headers, Daala EC,
+// AV1 Spec §10 default CDFs, 8-slot DPB, multi-tile groups, 64x64/128x128 extended partitions,
+// 13 intra modes + angle_delta + intra_edge_filter + filter_intra + CfL + palette,
+// 4x4..64x64 square & rectangular inverse DCT/ADST/FLIPADST/IDTX/WHT, QM dequant,
+// CDEF deringing, Wiener + SGRPROJ loop restoration, 8/10/12-bit & 4:2:0/4:2:2/4:4:4/mono)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -47,7 +49,6 @@ inline uint32_t tile_log2(uint32_t blk_size, uint32_t target) {
     return k;
 }
 
-// Endian-safe n-byte (1..4) little-endian tile size reader
 inline uint32_t read_le_n(const uint8_t* p, uint32_t nbytes) {
     uint32_t v = 0;
     for (uint32_t i = 0; i < nbytes && i < 4u; ++i) {
@@ -56,7 +57,12 @@ inline uint32_t read_le_n(const uint8_t* p, uint32_t nbytes) {
     return v;
 }
 
-// AV1 §8.2 Exact 15-bit Multi-Symbol Arithmetic Range Decoder (Daala EC with ascending CDFs)
+inline int apply_sign_bool(int v, int sign) { return sign ? -v : v; }
+inline int iabs(int v) { return v < 0 ? -v : v; }
+
+// AV1 §8.2 Exact 15-bit Multi-Symbol Arithmetic Range Decoder (Daala EC, descending iCDFs)
+// Each N-symbol CDF stores N-1 descending iCDF entries in cdf[0..N-2] (32768 - asc_cdf[i])
+// and the adaptation count (0..32) in cdf[N-1].
 class SymbolDecoder {
 public:
     SymbolDecoder(const uint8_t* data, size_t len) : data_(data), len_(len) {
@@ -68,12 +74,13 @@ public:
         val_ = 32767u ^ buf;
     }
 
-    bool eof() const { return pos_ >= len_ && bits_left_ == 0; }
+    bool eof() const { return overread_ > 32; }
 
-    // Decodes a symbol in [0, nsyms-1] from ascending AV1 CDF (cdf[nsyms-1] == 32768, cdf[nsyms] == count)
+    // Decodes a symbol in [0, nsyms-1] from descending AV1 iCDF (cdf[nsyms-1] == count)
     int read_symbol(uint16_t* cdf, int nsyms, bool update_cdf = true) {
         if (nsyms <= 1) return 0;
         const uint32_t cur = rng_;
+        const uint32_t r = cur >> 8;
         uint32_t prev = cur;
         uint32_t v = cur;
         int sym = -1;
@@ -81,8 +88,8 @@ public:
             ++sym;
             prev = v;
             if (sym + 1 < nsyms) {
-                uint32_t f = (cdf[sym] <= 32768u) ? (32768u - static_cast<uint32_t>(cdf[sym])) : 0u;
-                v = (((cur >> 8) * (f >> 6)) >> 1) + 4u * static_cast<uint32_t>(nsyms - 1 - sym);
+                v = ((r * (static_cast<uint32_t>(cdf[sym]) >> 6)) >> 1) +
+                    4u * static_cast<uint32_t>(nsyms - 1 - sym);
             } else {
                 v = 0;
             }
@@ -93,23 +100,48 @@ public:
         renorm();
 
         if (update_cdf) {
-            uint16_t count = cdf[nsyms];
-            int rate = 3 + (count > 15 ? 1 : 0) + (count > 31 ? 1 : 0) +
-                       std::min(floor_log2_u32(static_cast<uint32_t>(nsyms)), 2);
+            const uint16_t count = cdf[nsyms - 1];
+            const int rate = 4 + static_cast<int>(count >> 4) + (nsyms > 3 ? 1 : 0);
             for (int i = 0; i < nsyms - 1; ++i) {
-                int c = static_cast<int>(cdf[i]);
-                if (i < sym) c -= c >> rate;
-                else c += (32768 - c) >> rate;
-                cdf[i] = static_cast<uint16_t>(std::clamp(c, 0, 32768));
+                if (i < sym) cdf[i] = static_cast<uint16_t>(cdf[i] + ((32768u - cdf[i]) >> rate));
+                else cdf[i] = static_cast<uint16_t>(cdf[i] - (cdf[i] >> rate));
             }
-            if (count < 32) cdf[nsyms] = static_cast<uint16_t>(count + 1);
+            if (count < 32) cdf[nsyms - 1] = static_cast<uint16_t>(count + 1);
         }
         return sym;
     }
 
-    // AV1 §8.2.5 equiprobable bit L(1)
+    int read_bool_adapt(uint16_t* cdf, bool update_cdf = true) {
+        const int bit = read_bool_prob(cdf[0]);
+        if (update_cdf) {
+            const uint16_t count = cdf[1];
+            const int rate = 4 + static_cast<int>(count >> 4);
+            if (bit) cdf[0] = static_cast<uint16_t>(cdf[0] + ((32768u - cdf[0]) >> rate));
+            else     cdf[0] = static_cast<uint16_t>(cdf[0] - (cdf[0] >> rate));
+            if (count < 32) cdf[1] = static_cast<uint16_t>(count + 1);
+        }
+        return bit;
+    }
+
+    // AV1 §8.2.2 non-adaptive binary decode with iCDF probability f
+    int read_bool_prob(uint32_t f) {
+        const uint32_t v = (((rng_ >> 8) * (f >> 6)) >> 1) + 4u;
+        int bit = 0;
+        if (val_ >= v) {
+            bit = 0;
+            rng_ = (rng_ > v) ? (rng_ - v) : 1u;
+            val_ -= v;
+        } else {
+            bit = 1;
+            rng_ = (v > 0) ? v : 1u;
+        }
+        renorm();
+        return bit;
+    }
+
+    // AV1 §8.2.5 equiprobable bit L(1) (includes EC_MIN_PROB = 4)
     int read_bool() {
-        const uint32_t v = ((rng_ >> 8) * (16384u >> 6)) >> 1;
+        const uint32_t v = ((rng_ >> 8) << 7) + 4u;
         int bit = 0;
         if (val_ >= v) {
             bit = 0;
@@ -129,29 +161,48 @@ public:
         return v;
     }
 
-    int32_t read_signed(unsigned n) {
-        int32_t v = static_cast<int32_t>(read_lit(n));
-        return read_bool() ? -v : v;
+    uint32_t read_ns(uint32_t n) {
+        if (n <= 1) return 0;
+        unsigned w = static_cast<unsigned>(floor_log2_u32(n) + 1);
+        uint32_t m = (1u << w) - n;
+        uint32_t v = read_lit(w - 1u);
+        if (v < m) return v;
+        return (v << 1) - m + static_cast<uint32_t>(read_bool());
+    }
+
+    int read_subexp(int ref, int n, unsigned k) {
+        unsigned a = 0;
+        if (read_bool()) {
+            if (read_bool()) k += static_cast<unsigned>(read_bool()) + 1u;
+            a = 1u << k;
+        }
+        const int v = static_cast<int>(read_lit(k) + a);
+        if (ref * 2 <= n) return vp9_detail::inv_recenter_nonneg(v, ref);
+        return n - 1 - vp9_detail::inv_recenter_nonneg(v, n - 1 - ref);
+    }
+
+    int read_hi_tok(uint16_t* cdf, bool update_cdf) {
+        int tok = 3;
+        for (int i = 0; i < 4; ++i) {
+            const int br = read_symbol(cdf, 4, update_cdf);
+            tok += br;
+            if (br < 3) break;
+        }
+        return tok;
     }
 
     uint32_t read_golomb() {
-        int x = 1;
         int len = 0;
-        while (len < 20) {
-            int b = read_bool();
-            if (b != 0) break;
-            ++len;
-        }
-        for (int i = 0; i < len; ++i) {
-            x = (x << 1) | read_bool();
-        }
-        return static_cast<uint32_t>(x - 1);
+        while (len < 32 && read_bool() == 0) ++len;
+        uint32_t x = 1;
+        for (int i = 0; i < len; ++i) x = (x << 1) | static_cast<uint32_t>(read_bool());
+        return x - 1u;
     }
 
 private:
     uint32_t read_raw_bit() {
         if (bits_left_ == 0) {
-            if (pos_ >= len_) return 0;
+            if (pos_ >= len_) { ++overread_; return 0; }
             cur_byte_ = data_[pos_++];
             bits_left_ = 8;
         }
@@ -167,7 +218,7 @@ private:
         uint32_t nv = val_;
         for (int i = 0; i < bits; ++i) {
             uint32_t b = read_raw_bit();
-            nv = ((nv << 1) | (b ^ 1u)) & 0x7FFFu;
+            nv = ((nv << 1) | (b ^ 1u)) & 0xFFFFu;
         }
         val_ = nv;
     }
@@ -177,394 +228,2347 @@ private:
     size_t pos_ = 0;
     uint8_t cur_byte_ = 0;
     int bits_left_ = 0;
+    int overread_ = 0;
     uint32_t rng_ = 32768u;
     uint32_t val_ = 0;
 };
 
-// AV1 Intra Prediction Modes (13 modes)
+// ============================================================================
+// AV1 Enumerations & Specification Lookup Tables
+// ============================================================================
+enum Av1TxSize : int {
+    TX_4X4 = 0, TX_8X8 = 1, TX_16X16 = 2, TX_32X32 = 3, TX_64X64 = 4,
+    RTX_4X8 = 5, RTX_8X4 = 6, RTX_8X16 = 7, RTX_16X8 = 8,
+    RTX_16X32 = 9, RTX_32X16 = 10, RTX_32X64 = 11, RTX_64X32 = 12,
+    RTX_4X16 = 13, RTX_16X4 = 14, RTX_8X32 = 15, RTX_32X8 = 16,
+    RTX_16X64 = 17, RTX_64X16 = 18, N_RECT_TX_SIZES = 19
+};
+
+enum Av1BlockLevel : int {
+    BL_128X128 = 0, BL_64X64 = 1, BL_32X32 = 2, BL_16X16 = 3, BL_8X8 = 4, N_BL_LEVELS = 5
+};
+
+enum Av1TxType : int {
+    TXTP_DCT_DCT = 0, TXTP_ADST_DCT = 1, TXTP_DCT_ADST = 2, TXTP_ADST_ADST = 3,
+    TXTP_FLIPADST_DCT = 4, TXTP_DCT_FLIPADST = 5, TXTP_FLIPADST_FLIPADST = 6,
+    TXTP_ADST_FLIPADST = 7, TXTP_FLIPADST_ADST = 8, TXTP_IDTX = 9,
+    TXTP_V_DCT = 10, TXTP_H_DCT = 11, TXTP_V_ADST = 12, TXTP_H_ADST = 13,
+    TXTP_V_FLIPADST = 14, TXTP_H_FLIPADST = 15, TXTP_WHT_WHT = 16
+};
+
+enum Av1TxClass : int { TX_CLASS_2D = 0, TX_CLASS_H = 1, TX_CLASS_V = 2 };
+
 enum Av1IntraMode : int {
     DC_PRED = 0, V_PRED = 1, H_PRED = 2, D45_PRED = 3, D135_PRED = 4,
     D113_PRED = 5, D157_PRED = 6, D203_PRED = 7, D67_PRED = 8,
-    SMOOTH_PRED = 9, SMOOTH_V_PRED = 10, SMOOTH_H_PRED = 11, PAETH_PRED = 12
+    SMOOTH_PRED = 9, SMOOTH_V_PRED = 10, SMOOTH_H_PRED = 11, PAETH_PRED = 12,
+    CFL_PRED = 13, FILTER_PRED = 13
 };
 
-// AV1 Partition Types
 enum Av1Partition : int {
     PART_NONE = 0, PART_HORZ = 1, PART_VERT = 2, PART_SPLIT = 3,
     PART_HORZ_A = 4, PART_HORZ_B = 5, PART_VERT_A = 6, PART_VERT_B = 7,
     PART_HORZ_4 = 8, PART_VERT_4 = 9
 };
 
-// AV1 §7.11.2.4 Directional Derivative Table (angles 3..87 -> tan/cot scaled by 64)
-inline int dr_derivative(int angle) {
-    static constexpr uint16_t kDr[90] = {
-        0, 0, 0, 1023, 0, 0, 547, 0, 0, 372, 0, 0, 0, 0, 273, 0, 0, 215, 0, 0,
-        178, 0, 0, 151, 0, 0, 132, 0, 0, 116, 0, 0, 102, 0, 0, 0, 90, 0, 0, 80,
-        0, 0, 71, 0, 0, 64, 0, 0, 57, 0, 0, 51, 0, 0, 45, 0, 0, 0, 40, 0,
-        0, 35, 0, 0, 31, 0, 0, 27, 0, 0, 23, 0, 0, 19, 0, 0, 15, 0, 0, 0,
-        0, 11, 0, 0, 7, 0, 0, 3, 0, 0
-    };
-    int a = std::clamp(angle, 3, 87);
-    if (kDr[a] != 0) return kDr[a];
-    // Nearest defined entry for arbitrary angle_delta steps
-    for (int d = 1; d < 6; ++d) {
-        if (a - d >= 3 && kDr[a - d] != 0) return kDr[a - d];
-        if (a + d <= 87 && kDr[a + d] != 0) return kDr[a + d];
+enum Av1BlockSize : int {
+    BS_128x128 = 0, BS_128x64, BS_64x128, BS_64x64, BS_64x32, BS_64x16,
+    BS_32x64, BS_32x32, BS_32x16, BS_32x8, BS_16x64, BS_16x32, BS_16x16,
+    BS_16x8, BS_16x4, BS_8x32, BS_8x16, BS_8x8, BS_8x4, BS_4x16, BS_4x8, BS_4x4,
+    N_BS_SIZES = 22
+};
+
+enum Av1LrType : int { LR_NONE = 0, LR_WIENER = 1, LR_SGRPROJ = 2, LR_SWITCHABLE = 3 };
+
+struct TxfmInfo {
+    uint8_t w, h, lw, lh, min_l, max_l, sub, ctx;
+};
+
+static constexpr uint8_t kAlPartCtx[2][5][10] = {
+    {
+        { 0x00, 0x00, 0x10, 0xFF, 0x00, 0x10, 0x10, 0x10, 0xFF, 0xFF },
+        { 0x10, 0x10, 0x18, 0xFF, 0x10, 0x18, 0x18, 0x18, 0x10, 0x1c },
+        { 0x18, 0x18, 0x1c, 0xFF, 0x18, 0x1c, 0x1c, 0x1c, 0x18, 0x1e },
+        { 0x1c, 0x1c, 0x1e, 0xFF, 0x1c, 0x1e, 0x1e, 0x1e, 0x1c, 0x1f },
+        { 0x1e, 0x1e, 0x1f, 0x1f, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF },
+    }, {
+        { 0x00, 0x10, 0x00, 0xFF, 0x10, 0x10, 0x00, 0x10, 0xFF, 0xFF },
+        { 0x10, 0x18, 0x10, 0xFF, 0x18, 0x18, 0x10, 0x18, 0x1c, 0x10 },
+        { 0x18, 0x1c, 0x18, 0xFF, 0x1c, 0x1c, 0x18, 0x1c, 0x1e, 0x18 },
+        { 0x1c, 0x1e, 0x1c, 0xFF, 0x1e, 0x1e, 0x1c, 0x1e, 0x1f, 0x1c },
+        { 0x1e, 0x1f, 0x1e, 0x1f, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF },
     }
-    return 64;
+};
+
+static constexpr uint8_t kBlockSizes[5][10][2] = {
+    { {BS_128x128,0}, {BS_128x64,0}, {BS_64x128,0}, {0,0}, {BS_64x64,BS_128x64}, {BS_128x64,BS_64x64}, {BS_64x64,BS_64x128}, {BS_64x128,BS_64x64}, {0,0}, {0,0} },
+    { {BS_64x64,0}, {BS_64x32,0}, {BS_32x64,0}, {0,0}, {BS_32x32,BS_64x32}, {BS_64x32,BS_32x32}, {BS_32x32,BS_32x64}, {BS_32x64,BS_32x32}, {BS_64x16,0}, {BS_16x64,0} },
+    { {BS_32x32,0}, {BS_32x16,0}, {BS_16x32,0}, {0,0}, {BS_16x16,BS_32x16}, {BS_32x16,BS_16x16}, {BS_16x16,BS_16x32}, {BS_16x32,BS_16x16}, {BS_32x8,0}, {BS_8x32,0} },
+    { {BS_16x16,0}, {BS_16x8,0}, {BS_8x16,0}, {0,0}, {BS_8x8,BS_16x8}, {BS_16x8,BS_8x8}, {BS_8x8,BS_8x16}, {BS_8x16,BS_8x8}, {BS_16x4,0}, {BS_4x16,0} },
+    { {BS_8x8,0}, {BS_8x4,0}, {BS_4x8,0}, {BS_4x4,0}, {0,0}, {0,0}, {0,0}, {0,0}, {0,0}, {0,0} },
+};
+
+static constexpr uint8_t kBlockDim[N_BS_SIZES][4] = {
+    {32,32,5,5}, {32,16,5,4}, {16,32,4,5}, {16,16,4,4}, {16, 8,4,3}, {16, 4,4,2},
+    { 8,16,3,4}, { 8, 8,3,3}, { 8, 4,3,2}, { 8, 2,3,1}, { 4,16,2,4}, { 4, 8,2,3},
+    { 4, 4,2,2}, { 4, 2,2,1}, { 4, 1,2,0}, { 2, 8,1,3}, { 2, 4,1,2}, { 2, 2,1,1},
+    { 2, 1,1,0}, { 1, 4,0,2}, { 1, 2,0,1}, { 1, 1,0,0},
+};
+
+static constexpr TxfmInfo kTxfmDim[N_RECT_TX_SIZES] = {
+    { 1, 1, 0, 0, 0, 0, TX_4X4,    0}, { 2, 2, 1, 1, 1, 1, TX_4X4,    1},
+    { 4, 4, 2, 2, 2, 2, TX_8X8,    2}, { 8, 8, 3, 3, 3, 3, TX_16X16,  3},
+    {16,16, 4, 4, 4, 4, TX_32X32,  4}, { 1, 2, 0, 1, 0, 1, TX_4X4,    1},
+    { 2, 1, 1, 0, 0, 1, TX_4X4,    1}, { 2, 4, 1, 2, 1, 2, TX_8X8,    2},
+    { 4, 2, 2, 1, 1, 2, TX_8X8,    2}, { 4, 8, 2, 3, 2, 3, TX_16X16,  3},
+    { 8, 4, 3, 2, 2, 3, TX_16X16,  3}, { 8,16, 3, 4, 3, 4, TX_32X32,  4},
+    {16, 8, 4, 3, 3, 4, TX_32X32,  4}, { 1, 4, 0, 2, 0, 2, RTX_4X8,   1},
+    { 4, 1, 2, 0, 0, 2, RTX_8X4,   1}, { 2, 8, 1, 3, 1, 3, RTX_8X16,  2},
+    { 8, 2, 3, 1, 1, 3, RTX_16X8,  2}, { 4,16, 2, 4, 2, 4, RTX_16X32, 3},
+    {16, 4, 4, 2, 2, 4, RTX_32X16, 3},
+};
+
+// layout: 0=Y, 1=420, 2=422, 3=444
+static constexpr uint8_t kMaxTxForBs[N_BS_SIZES][4] = {
+    { TX_64X64,  TX_32X32,  TX_32X32,  TX_32X32}, { TX_64X64,  TX_32X32,  TX_32X32,  TX_32X32},
+    { TX_64X64,  TX_32X32,  TX_32X32,  TX_32X32}, { TX_64X64,  TX_32X32,  TX_32X32,  TX_32X32},
+    {RTX_64X32, RTX_32X16,  TX_32X32,  TX_32X32}, {RTX_64X16, RTX_32X8,  RTX_32X16, RTX_32X16},
+    {RTX_32X64, RTX_16X32,  TX_32X32,  TX_32X32}, { TX_32X32,  TX_16X16, RTX_16X32,  TX_32X32},
+    {RTX_32X16, RTX_16X8,   TX_16X16, RTX_32X16}, {RTX_32X8,  RTX_16X4,  RTX_16X8,  RTX_32X8 },
+    {RTX_16X64, RTX_8X32,  RTX_16X32, RTX_16X32}, {RTX_16X32, RTX_8X16,  RTX_16X32, RTX_16X32},
+    { TX_16X16,  TX_8X8,   RTX_8X16,   TX_16X16}, {RTX_16X8,  RTX_8X4,    TX_8X8,   RTX_16X8 },
+    {RTX_16X4,  RTX_8X4,   RTX_8X4,   RTX_16X4 }, {RTX_8X32,  RTX_4X16,  RTX_8X32,  RTX_8X32 },
+    {RTX_8X16,  RTX_4X8,   RTX_8X16,  RTX_8X16 }, { TX_8X8,    TX_4X4,   RTX_4X8,    TX_8X8  },
+    {RTX_8X4,    TX_4X4,    TX_4X4,   RTX_8X4  }, {RTX_4X16,  RTX_4X8,   RTX_4X16,  RTX_4X16 },
+    {RTX_4X8,    TX_4X4,    TX_4X4,   RTX_4X8  }, { TX_4X4,    TX_4X4,    TX_4X4,    TX_4X4  },
+};
+
+static constexpr uint8_t kTxtpFromUvMode[14] = {
+    TXTP_DCT_DCT, TXTP_ADST_DCT, TXTP_DCT_ADST, TXTP_DCT_DCT, TXTP_ADST_ADST,
+    TXTP_ADST_DCT, TXTP_DCT_ADST, TXTP_DCT_ADST, TXTP_ADST_DCT, TXTP_ADST_ADST,
+    TXTP_ADST_DCT, TXTP_DCT_ADST, TXTP_ADST_ADST, TXTP_DCT_DCT
+};
+
+static constexpr uint8_t kPartNumSyms[5] = { 8, 10, 10, 10, 4 };
+
+static constexpr uint8_t kTxTypesPerSet[40] = {
+    TXTP_IDTX, TXTP_DCT_DCT, TXTP_ADST_ADST, TXTP_ADST_DCT, TXTP_DCT_ADST,
+    TXTP_IDTX, TXTP_DCT_DCT, TXTP_V_DCT, TXTP_H_DCT, TXTP_ADST_ADST, TXTP_ADST_DCT, TXTP_DCT_ADST,
+    TXTP_IDTX, TXTP_V_DCT, TXTP_H_DCT, TXTP_DCT_DCT, TXTP_ADST_DCT, TXTP_DCT_ADST, TXTP_FLIPADST_DCT,
+    TXTP_DCT_FLIPADST, TXTP_ADST_ADST, TXTP_FLIPADST_FLIPADST, TXTP_ADST_FLIPADST, TXTP_FLIPADST_ADST,
+    TXTP_IDTX, TXTP_V_DCT, TXTP_H_DCT, TXTP_V_ADST, TXTP_H_ADST, TXTP_V_FLIPADST, TXTP_H_FLIPADST,
+    TXTP_DCT_DCT, TXTP_ADST_DCT, TXTP_DCT_ADST, TXTP_FLIPADST_DCT, TXTP_DCT_FLIPADST,
+    TXTP_ADST_ADST, TXTP_FLIPADST_FLIPADST, TXTP_ADST_FLIPADST, TXTP_FLIPADST_ADST,
+};
+
+static constexpr uint8_t kYModeSizeCtx[N_BS_SIZES] = {
+    3, 3, 3, 3, 3, 2, 3, 3, 2, 1, 2, 2, 2, 1, 0, 1, 1, 1, 0, 0, 0, 0
+};
+
+static constexpr uint8_t kLoCtxOffsets[3][5][5] = {
+    { {0,1,6,6,21}, {1,6,6,21,21}, {6,6,21,21,21}, {6,21,21,21,21}, {21,21,21,21,21} },
+    { {0,16,6,6,21}, {16,16,6,21,21}, {16,16,21,21,21}, {16,16,21,21,21}, {16,16,21,21,21} },
+    { {0,11,11,11,11}, {11,11,11,11,11}, {6,6,21,21,21}, {6,21,21,21,21}, {21,21,21,21,21} },
+};
+
+static constexpr uint8_t kSkipCtx[5][5] = {
+    {1,2,2,2,3}, {2,4,4,4,5}, {2,4,4,4,5}, {2,4,4,4,5}, {3,5,5,5,6}
+};
+
+static constexpr uint8_t kTxTypeClass[17] = {
+    0,0,0,0,0,0,0,0,0,0, 2,1,2,1,2,1, 0
+};
+
+static constexpr uint8_t kFilterModeToYMode[5] = {
+    DC_PRED, V_PRED, H_PRED, D157_PRED, DC_PRED
+};
+
+static constexpr uint8_t kIntraModeCtx[13] = {
+    0, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0
+};
+
+static constexpr uint32_t kCflAllowedMask =
+    (1u << BS_32x32) | (1u << BS_32x16) | (1u << BS_32x8) |
+    (1u << BS_16x32) | (1u << BS_16x16) | (1u << BS_16x8) | (1u << BS_16x4) |
+    (1u << BS_8x32)  | (1u << BS_8x16)  | (1u << BS_8x8)  | (1u << BS_8x4)  |
+    (1u << BS_4x16)  | (1u << BS_4x8)   | (1u << BS_4x4);
+
+static constexpr uint16_t kSgrParams[16][2] = {
+    {140,3236}, {112,2158}, { 93,1618}, { 80,1438},
+    { 70,1295}, { 58,1177}, { 47,1079}, { 37, 996},
+    { 30, 925}, { 25, 863}, {  0,2589}, {  0,1618},
+    {  0,1177}, {  0, 925}, { 56,   0}, { 22,   0},
+};
+
+static constexpr uint8_t kSgrXByX[256] = {
+    255,128, 85, 64, 51, 43, 37, 32, 28, 26, 23, 21, 20, 18, 17, 16,
+     15, 14, 13, 13, 12, 12, 11, 11, 10, 10,  9,  9,  9,  9,  8,  8,
+      8,  8,  7,  7,  7,  7,  7,  6,  6,  6,  6,  6,  6,  6,  5,  5,
+      5,  5,  5,  5,  5,  5,  5,  5,  4,  4,  4,  4,  4,  4,  4,  4,
+      4,  4,  4,  4,  4,  4,  4,  4,  4,  3,  3,  3,  3,  3,  3,  3,
+      3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  3,
+      3,  3,  3,  3,  3,  3,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,
+      2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,
+      2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,
+      2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,
+      2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  2,  1,  1,  1,  1,  1,
+      1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
+      1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
+      1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
+      1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
+      1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  0
+};
+
+static constexpr uint8_t kSmWeights[128] = {
+      0,  0, 255,128,
+    255,149, 85, 64,
+    255,197,146,105, 73, 50, 37, 32,
+    255,225,196,170,145,123,102, 84, 68, 54, 43, 33, 26, 20, 17, 16,
+    255,240,225,210,196,182,169,157,145,133,122,111,101, 92, 83, 74,
+     66, 59, 52, 45, 39, 34, 29, 25, 21, 17, 14, 12, 10,  9,  8,  8,
+    255,248,240,233,225,218,210,203,196,189,182,176,169,163,156,150,
+    144,138,133,127,121,116,111,106,101, 96, 91, 86, 82, 77, 73, 69,
+     65, 61, 57, 54, 50, 47, 44, 41, 38, 35, 32, 29, 27, 25, 22, 20,
+     18, 16, 15, 13, 12, 10,  9,  8,  7,  6,  6,  5,  5,  4,  4,  4
+};
+
+static constexpr uint16_t kDrDeriv[44] = {
+       0, 1023,   0, 547, 372,   0,   0, 273, 215,   0, 178,
+     151,    0, 132, 116,   0, 102,   0,  90,  80,   0,  71,
+      64,    0,  57,  51,   0,  45,   0,  40,  35,   0,  31,
+      27,    0,  23,  19,   0,  15,   0,  11,   0,   7,   3
+};
+
+static constexpr int8_t kFilterIntraTaps[5][8][7] = {
+    { {-6,10,0,0,0,12,0}, {-5,2,10,0,0,9,0}, {-3,1,1,10,0,7,0}, {-3,1,1,2,10,5,0},
+      {-4,6,0,0,0,2,12},  {-3,2,6,0,0,2,9},  {-3,2,2,6,0,2,7},  {-3,1,2,2,6,3,5} },
+    { {-10,16,0,0,0,10,0}, {-6,0,16,0,0,6,0}, {-4,0,0,16,0,4,0}, {-2,0,0,0,16,2,0},
+      {-10,16,0,0,0,0,10}, {-6,0,16,0,0,0,6}, {-4,0,0,16,0,0,4}, {-2,0,0,0,16,0,2} },
+    { {-8,8,0,0,0,16,0}, {-8,0,8,0,0,16,0}, {-8,0,0,8,0,16,0}, {-8,0,0,0,8,16,0},
+      {-4,4,0,0,0,0,16}, {-4,0,4,0,0,0,16}, {-4,0,0,4,0,0,16}, {-4,0,0,0,4,0,16} },
+    { {-2,8,0,0,0,10,0}, {-1,3,8,0,0,6,0}, {-1,2,3,8,0,4,0}, {0,1,2,3,8,2,0},
+      {-1,4,0,0,0,3,10}, {-1,3,4,0,0,4,6}, {-1,2,3,4,0,4,4}, {-1,2,2,3,4,3,3} },
+    { {-12,14,0,0,0,14,0}, {-10,0,14,0,0,12,0}, {-9,0,0,14,0,11,0}, {-8,0,0,0,14,10,0},
+      {-10,12,0,0,0,0,14}, {-9,1,12,0,0,0,12},  {-8,0,0,12,0,1,11}, {-7,0,0,1,12,1,9} },
+};
+
+static constexpr int16_t kDcQ10[256] = {
+        4,    9,   10,   13,   15,   17,   20,   22,   25,   28,   31,   34,   37,   40,   43,   47,
+       50,   53,   57,   60,   64,   68,   71,   75,   78,   82,   86,   90,   93,   97,  101,  105,
+      109,  113,  116,  120,  124,  128,  132,  136,  140,  143,  147,  151,  155,  159,  163,  166,
+      170,  174,  178,  182,  185,  189,  193,  197,  200,  204,  208,  212,  215,  219,  223,  226,
+      230,  233,  237,  241,  244,  248,  251,  255,  259,  262,  266,  269,  273,  276,  280,  283,
+      287,  290,  293,  297,  300,  304,  307,  310,  314,  317,  321,  324,  327,  331,  334,  337,
+      343,  350,  356,  362,  369,  375,  381,  387,  394,  400,  406,  412,  418,  424,  430,  436,
+      442,  448,  454,  460,  466,  472,  478,  484,  490,  499,  507,  516,  525,  533,  542,  550,
+      559,  567,  576,  584,  592,  601,  609,  617,  625,  634,  644,  655,  666,  676,  687,  698,
+      708,  718,  729,  739,  749,  759,  770,  782,  795,  807,  819,  831,  844,  856,  868,  880,
+      891,  906,  920,  933,  947,  961,  975,  988, 1001, 1015, 1030, 1045, 1061, 1076, 1090, 1105,
+     1120, 1137, 1153, 1170, 1186, 1202, 1218, 1236, 1253, 1271, 1288, 1306, 1323, 1342, 1361, 1379,
+     1398, 1416, 1436, 1456, 1476, 1496, 1516, 1537, 1559, 1580, 1601, 1624, 1647, 1670, 1692, 1717,
+     1741, 1766, 1791, 1817, 1844, 1871, 1900, 1929, 1958, 1990, 2021, 2054, 2088, 2123, 2159, 2197,
+     2236, 2276, 2319, 2363, 2410, 2458, 2508, 2561, 2616, 2675, 2737, 2802, 2871, 2944, 3020, 3102,
+     3188, 3280, 3375, 3478, 3586, 3702, 3823, 3953, 4089, 4236, 4394, 4559, 4737, 4929, 5130, 5347,
+};
+static constexpr int16_t kDcQ12[256] = {
+        4,   12,   18,   25,   33,   41,   50,   60,   70,   80,   91,  103,  115,  127,  140,  153,
+      166,  180,  194,  208,  222,  237,  251,  266,  281,  296,  312,  327,  343,  358,  374,  390,
+      405,  421,  437,  453,  469,  484,  500,  516,  532,  548,  564,  580,  596,  611,  627,  643,
+      659,  674,  690,  706,  721,  737,  752,  768,  783,  798,  814,  829,  844,  859,  874,  889,
+      904,  919,  934,  949,  964,  978,  993, 1008, 1022, 1037, 1051, 1065, 1080, 1094, 1108, 1122,
+     1136, 1151, 1165, 1179, 1192, 1206, 1220, 1234, 1248, 1261, 1275, 1288, 1302, 1315, 1329, 1342,
+     1368, 1393, 1419, 1444, 1469, 1494, 1519, 1544, 1569, 1594, 1618, 1643, 1668, 1692, 1717, 1741,
+     1765, 1789, 1814, 1838, 1862, 1885, 1909, 1933, 1957, 1992, 2027, 2061, 2096, 2130, 2165, 2199,
+     2233, 2267, 2300, 2334, 2367, 2400, 2434, 2467, 2499, 2532, 2575, 2618, 2661, 2704, 2746, 2788,
+     2830, 2872, 2913, 2954, 2995, 3036, 3076, 3127, 3177, 3226, 3275, 3324, 3373, 3421, 3469, 3517,
+     3565, 3621, 3677, 3733, 3788, 3843, 3897, 3951, 4005, 4058, 4119, 4181, 4241, 4301, 4361, 4420,
+     4479, 4546, 4612, 4677, 4742, 4807, 4871, 4942, 5013, 5083, 5153, 5222, 5291, 5367, 5442, 5517,
+     5591, 5665, 5745, 5825, 5905, 5984, 6063, 6149, 6234, 6319, 6404, 6495, 6587, 6678, 6769, 6867,
+     6966, 7064, 7163, 7269, 7376, 7483, 7599, 7715, 7832, 7958, 8085, 8214, 8352, 8492, 8635, 8788,
+     8945, 9104, 9275, 9450, 9639, 9832,10031,10245,10465,10702,10946,11210,11482,11776,12081,12409,
+    12750,13118,13501,13913,14343,14807,15290,15812,16356,16943,17575,18237,18949,19718,20521,21387,
+};
+static constexpr int16_t kAcQ10[256] = {
+        4,    9,   11,   13,   16,   18,   21,   24,   27,   30,   33,   37,   40,   44,   48,   51,
+       55,   59,   63,   67,   71,   75,   79,   83,   88,   92,   96,  100,  105,  109,  114,  118,
+      122,  127,  131,  136,  140,  145,  149,  154,  158,  163,  168,  172,  177,  181,  186,  190,
+      195,  199,  204,  208,  213,  217,  222,  226,  231,  235,  240,  244,  249,  253,  258,  262,
+      267,  271,  275,  280,  284,  289,  293,  297,  302,  306,  311,  315,  319,  324,  328,  332,
+      337,  341,  345,  349,  354,  358,  362,  367,  371,  375,  379,  384,  388,  392,  396,  401,
+      409,  417,  425,  433,  441,  449,  458,  466,  474,  482,  490,  498,  506,  514,  523,  531,
+      539,  547,  555,  563,  571,  579,  588,  596,  604,  616,  628,  640,  652,  664,  676,  688,
+      700,  713,  725,  737,  749,  761,  773,  785,  797,  809,  825,  841,  857,  873,  889,  905,
+      922,  938,  954,  970,  986, 1002, 1018, 1038, 1058, 1078, 1098, 1118, 1138, 1158, 1178, 1198,
+     1218, 1242, 1266, 1290, 1314, 1338, 1362, 1386, 1411, 1435, 1463, 1491, 1519, 1547, 1575, 1603,
+     1631, 1663, 1695, 1727, 1759, 1791, 1823, 1859, 1895, 1931, 1967, 2003, 2039, 2079, 2119, 2159,
+     2199, 2239, 2283, 2327, 2371, 2415, 2459, 2507, 2555, 2603, 2651, 2703, 2755, 2807, 2859, 2915,
+     2971, 3027, 3083, 3143, 3203, 3263, 3327, 3391, 3455, 3523, 3591, 3659, 3731, 3803, 3876, 3952,
+     4028, 4104, 4184, 4264, 4348, 4432, 4516, 4604, 4692, 4784, 4876, 4972, 5068, 5168, 5268, 5372,
+     5476, 5584, 5692, 5804, 5916, 6032, 6148, 6268, 6388, 6512, 6640, 6768, 6900, 7036, 7172, 7312,
+};
+static constexpr int16_t kAcQ12[256] = {
+        4,   13,   19,   27,   35,   44,   54,   64,   75,   87,   99,  112,  126,  139,  154,  168,
+      183,  199,  214,  230,  247,  263,  280,  297,  314,  331,  349,  366,  384,  402,  420,  438,
+      456,  475,  493,  511,  530,  548,  567,  586,  604,  623,  642,  660,  679,  698,  716,  735,
+      753,  772,  791,  809,  828,  846,  865,  884,  902,  920,  939,  957,  976,  994, 1012, 1030,
+     1049, 1067, 1085, 1103, 1121, 1139, 1157, 1175, 1193, 1211, 1229, 1246, 1264, 1282, 1299, 1317,
+     1335, 1352, 1370, 1387, 1405, 1422, 1440, 1457, 1474, 1491, 1509, 1526, 1543, 1560, 1577, 1595,
+     1627, 1660, 1693, 1725, 1758, 1791, 1824, 1856, 1889, 1922, 1954, 1987, 2020, 2052, 2085, 2118,
+     2150, 2183, 2216, 2248, 2281, 2313, 2346, 2378, 2411, 2459, 2508, 2556, 2605, 2653, 2701, 2750,
+     2798, 2847, 2895, 2943, 2992, 3040, 3088, 3137, 3185, 3234, 3298, 3362, 3426, 3491, 3555, 3619,
+     3684, 3748, 3812, 3876, 3941, 4005, 4069, 4149, 4230, 4310, 4390, 4470, 4550, 4631, 4711, 4791,
+     4871, 4967, 5064, 5160, 5256, 5352, 5448, 5544, 5641, 5737, 5849, 5961, 6073, 6185, 6297, 6410,
+     6522, 6650, 6778, 6906, 7034, 7162, 7290, 7435, 7579, 7723, 7867, 8011, 8155, 8315, 8475, 8635,
+     8795, 8956, 9132, 9308, 9484, 9660, 9836,10028,10220,10412,10604,10812,11020,11228,11437,11661,
+    11885,12109,12333,12573,12813,13053,13309,13565,13821,14093,14365,14637,14925,15213,15502,15806,
+    16110,16414,16734,17054,17390,17726,18062,18414,18766,19134,19502,19886,20270,20670,21070,21486,
+    21902,22334,22766,23214,23662,24126,24590,25070,25551,26047,26559,27071,27599,28143,28687,29247,
+};
+
+inline int16_t av1_dc_qlookup(int q, int bd) {
+    const int c = std::clamp(q, 0, 255);
+    if (bd == 10) return kDcQ10[c];
+    if (bd == 12) return kDcQ12[c];
+    return vp9_detail::dc_qlookup(c);
 }
 
-// AV1 §7.11.2.5 Smooth weight arrays for sizes 4, 8, 16, 32, 64
-inline const uint8_t* smooth_weights(uint32_t n) {
-    static constexpr uint8_t kW4[4] = { 255, 149, 85, 64 };
-    static constexpr uint8_t kW8[8] = { 255, 197, 146, 105, 73, 50, 37, 32 };
-    static constexpr uint8_t kW16[16] = {
-        255, 225, 196, 170, 145, 123, 102, 84, 68, 54, 43, 33, 26, 20, 17, 16
-    };
-    static constexpr uint8_t kW32[32] = {
-        255, 240, 225, 210, 196, 182, 169, 157, 145, 133, 122, 111, 101, 92, 83, 74,
-        66, 59, 52, 45, 39, 34, 29, 25, 21, 17, 14, 12, 10, 9, 8, 8
-    };
-    static constexpr uint8_t kW64[64] = {
-        255, 248, 240, 233, 225, 218, 210, 203, 196, 189, 182, 176, 169, 163, 157, 151,
-        145, 139, 133, 127, 122, 116, 111, 106, 101, 96, 92, 87, 83, 78, 74, 70,
-        66, 62, 59, 55, 52, 48, 45, 42, 39, 37, 34, 31, 29, 27, 25, 23,
-        21, 19, 17, 16, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 4
-    };
-    if (n <= 4) return kW4;
-    if (n <= 8) return kW8;
-    if (n <= 16) return kW16;
-    if (n <= 32) return kW32;
-    return kW64;
-}
-
-// AV1 §7.11.2 All 13 Intra Prediction Modes (DC, V, H, D45, D135, D113, D157, D203, D67, SMOOTH*, PAETH)
-inline void predict_intra_block(uint8_t* plane, uint32_t stride, uint32_t x0, uint32_t y0,
-                                uint32_t bw, uint32_t bh, int mode,
-                                uint32_t plane_w = 0, uint32_t plane_h = 0,
-                                bool has_tr = true, bool has_bl = false, int angle_delta = 0) {
-    if (bw == 0 || bh == 0 || bw > 64 || bh > 64) return;
-    const bool has_l = x0 > 0;
-    const bool has_t = y0 > 0;
-    const ptrdiff_t s = static_cast<ptrdiff_t>(stride);
-    uint8_t* dst = plane + static_cast<ptrdiff_t>(y0) * s + static_cast<ptrdiff_t>(x0);
-    const uint32_t max_w = (plane_w > 0) ? plane_w : stride;
-    const uint32_t max_h = (plane_h > 0) ? plane_h : (y0 + bh);
-
-    if (mode == DC_PRED) {
-        int sum = 0, cnt = 0;
-        if (has_t) {
-            const uint8_t* top = dst - s;
-            for (uint32_t x = 0; x < bw; ++x) sum += top[x];
-            cnt += static_cast<int>(bw);
-        }
-        if (has_l) {
-            for (uint32_t y = 0; y < bh; ++y) sum += dst[static_cast<ptrdiff_t>(y) * s - 1];
-            cnt += static_cast<int>(bh);
-        }
-        const uint8_t dc = cnt ? static_cast<uint8_t>((sum + (cnt >> 1)) / cnt) : 128;
-        for (uint32_t y = 0; y < bh; ++y) std::memset(dst + static_cast<ptrdiff_t>(y) * s, dc, bw);
-        return;
-    }
-
-    // Build boundary reference arrays (AV1 §7.11.2.2)
-    uint8_t above[140];
-    uint8_t left[140];
-    for (uint32_t x = 0; x < bw; ++x) {
-        above[x] = has_t ? dst[-s + static_cast<ptrdiff_t>(x)] : (has_l ? dst[-1] : 127);
-    }
-    const uint32_t ext_top = bw + bh + 8;
-    for (uint32_t x = bw; x < ext_top; ++x) {
-        if (has_t && has_tr && (x0 + x) < max_w) {
-            above[x] = dst[-s + static_cast<ptrdiff_t>(x)];
-        } else {
-            above[x] = above[bw - 1];
-        }
-    }
-    for (uint32_t y = 0; y < bh; ++y) {
-        left[y] = has_l ? dst[static_cast<ptrdiff_t>(y) * s - 1] : (has_t ? dst[-s] : 129);
-    }
-    const uint32_t ext_left = bh + bw + 8;
-    for (uint32_t y = bh; y < ext_left; ++y) {
-        if (has_l && has_bl && (y0 + y) < max_h) {
-            left[y] = dst[static_cast<ptrdiff_t>(y) * s - 1];
-        } else {
-            left[y] = left[bh - 1];
-        }
-    }
-    const uint8_t tl = (has_t && has_l) ? dst[-s - 1] : (has_t ? above[0] : (has_l ? left[0] : 128));
-
-    if (mode == SMOOTH_PRED || mode == SMOOTH_V_PRED || mode == SMOOTH_H_PRED) {
-        const uint8_t* wy = smooth_weights(bh);
-        const uint8_t* wx = smooth_weights(bw);
-        const int bot_l = static_cast<int>(left[bh - 1]);
-        const int top_r = static_cast<int>(above[bw - 1]);
-        for (uint32_t y = 0; y < bh; ++y) {
-            uint8_t* row = dst + static_cast<ptrdiff_t>(y) * s;
-            const int w_y = wy[y];
-            const int lv = static_cast<int>(left[y]);
-            for (uint32_t x = 0; x < bw; ++x) {
-                const int w_x = wx[x];
-                const int av = static_cast<int>(above[x]);
-                if (mode == SMOOTH_V_PRED) {
-                    row[x] = static_cast<uint8_t>((w_y * av + (256 - w_y) * bot_l + 128) >> 8);
-                } else if (mode == SMOOTH_H_PRED) {
-                    row[x] = static_cast<uint8_t>((w_x * lv + (256 - w_x) * top_r + 128) >> 8);
-                } else {
-                    int pred = w_y * av + (256 - w_y) * bot_l + w_x * lv + (256 - w_x) * top_r;
-                    row[x] = static_cast<uint8_t>((pred + 256) >> 9);
-                }
-            }
-        }
-        return;
-    }
-
-    if (mode == PAETH_PRED) {
-        const int tlv = static_cast<int>(tl);
-        for (uint32_t y = 0; y < bh; ++y) {
-            uint8_t* row = dst + static_cast<ptrdiff_t>(y) * s;
-            const int lv = static_cast<int>(left[y]);
-            for (uint32_t x = 0; x < bw; ++x) {
-                const int av = static_cast<int>(above[x]);
-                const int base = av + lv - tlv;
-                const int pl = std::abs(base - lv);
-                const int pt = std::abs(base - av);
-                const int ptl = std::abs(base - tlv);
-                if (pl <= pt && pl <= ptl) row[x] = static_cast<uint8_t>(lv);
-                else if (pt <= ptl) row[x] = static_cast<uint8_t>(av);
-                else row[x] = tl;
-            }
-        }
-        return;
-    }
-
-    // Nominal angles for modes 1..8: V=90, H=180, D45=45, D135=135, D113=113, D157=157, D203=203, D67=67
-    static constexpr int kNominalAngle[9] = { 0, 90, 180, 45, 135, 113, 157, 203, 67 };
-    const int base_angle = (mode >= 1 && mode <= 8) ? kNominalAngle[mode] : 90;
-    const int angle = std::clamp(base_angle + angle_delta * 3, 3, 267);
-
-    if (angle == 90) {
-        for (uint32_t y = 0; y < bh; ++y) std::memcpy(dst + static_cast<ptrdiff_t>(y) * s, above, bw);
-        return;
-    }
-    if (angle == 180) {
-        for (uint32_t y = 0; y < bh; ++y) std::memset(dst + static_cast<ptrdiff_t>(y) * s, left[y], bw);
-        return;
-    }
-
-    // Unified AV1 3-Zone Directional Predictor (§7.11.2.4)
-    if (angle < 90) {
-        const int dx = dr_derivative(angle);
-        const int max_base = static_cast<int>(bw + bh - 1);
-        for (uint32_t y = 0; y < bh; ++y) {
-            uint8_t* row = dst + static_cast<ptrdiff_t>(y) * s;
-            const int x_pos = static_cast<int>(y + 1u) * dx;
-            const int base_row = x_pos >> 6;
-            const int shift = (x_pos >> 1) & 31;
-            for (uint32_t x = 0; x < bw; ++x) {
-                const int b = base_row + static_cast<int>(x);
-                if (b < max_base) {
-                    row[x] = static_cast<uint8_t>((above[b] * (32 - shift) + above[b + 1] * shift + 16) >> 5);
-                } else {
-                    row[x] = above[max_base];
-                }
-            }
-        }
-    } else if (angle > 180) {
-        const int dy = dr_derivative(270 - angle);
-        const int max_base = static_cast<int>(bw + bh - 1);
-        for (uint32_t y = 0; y < bh; ++y) {
-            uint8_t* row = dst + static_cast<ptrdiff_t>(y) * s;
-            for (uint32_t x = 0; x < bw; ++x) {
-                const int y_pos = static_cast<int>(x + 1u) * dy;
-                const int b = (y_pos >> 6) + static_cast<int>(y);
-                const int shift = (y_pos >> 1) & 31;
-                if (b < max_base) {
-                    row[x] = static_cast<uint8_t>((left[b] * (32 - shift) + left[b + 1] * shift + 16) >> 5);
-                } else {
-                    row[x] = left[max_base];
-                }
-            }
-        }
-    } else { // 90 < angle < 180 (Zone 2: D113, D135, D157)
-        const int dx = dr_derivative(180 - angle);
-        const int dy = dr_derivative(angle - 90);
-        // Combined top buffer with index 0 = tl, 1..bw = above[0..bw-1]
-        uint8_t abuf[140], lbuf[140];
-        abuf[0] = tl;
-        for (uint32_t i = 0; i < bw + bh; ++i) abuf[i + 1] = above[i];
-        lbuf[0] = tl;
-        for (uint32_t j = 0; j < bh + bw; ++j) lbuf[j + 1] = left[j];
-
-        for (uint32_t y = 0; y < bh; ++y) {
-            uint8_t* row = dst + static_cast<ptrdiff_t>(y) * s;
-            for (uint32_t x = 0; x < bw; ++x) {
-                const int x_pos = (static_cast<int>(x) << 6) - static_cast<int>(y + 1u) * dx;
-                if (x_pos >= -64) {
-                    const int b = (x_pos >> 6) + 1; // shifted by +1 for tl at index 0
-                    const int shift = (x_pos >> 1) & 31;
-                    const int bi = std::clamp(b, 0, static_cast<int>(bw + bh));
-                    row[x] = static_cast<uint8_t>((abuf[bi] * (32 - shift) + abuf[bi + 1] * shift + 16) >> 5);
-                } else {
-                    const int y_pos = (static_cast<int>(y) << 6) - static_cast<int>(x + 1u) * dy;
-                    const int b = (y_pos >> 6) + 1;
-                    const int shift = (y_pos >> 1) & 31;
-                    const int bi = std::clamp(b, 0, static_cast<int>(bh + bw));
-                    row[x] = static_cast<uint8_t>((lbuf[bi] * (32 - shift) + lbuf[bi + 1] * shift + 16) >> 5);
-                }
-            }
-        }
-    }
+inline int16_t av1_ac_qlookup(int q, int bd) {
+    const int c = std::clamp(q, 0, 255);
+    if (bd == 10) return kAcQ10[c];
+    if (bd == 12) return kAcQ12[c];
+    return vp9_detail::ac_qlookup(c);
 }
 
 // ============================================================================
-// AV1 Persistent CDF Context (Partition, Intra/Inter Mode, Tx, Coeffs, MV)
+// AV1 Spec §10 Default CDF Tables (descending iCDF format)
 // ============================================================================
-template <size_t N>
-inline void init_uniform_cdf(uint16_t (&cdf)[N], int nsyms, int first_bias = 0) {
-    // Ascending CDF with cdf[nsyms-1] = 32768 and cdf[nsyms] = 0 (count)
-    for (int i = 0; i < nsyms - 1; ++i) {
-        int val = ((i + 1) * 32768) / nsyms;
-        if (i == 0 && first_bias != 0) val = std::clamp(val + first_bias, 256, 32512);
-        cdf[i] = static_cast<uint16_t>(val);
-    }
-    cdf[nsyms - 1] = 32768;
-    if (static_cast<size_t>(nsyms) < N) cdf[nsyms] = 0;
-}
+static constexpr uint16_t kCdfUvMode[338] = {
+    10137, 8616, 7390, 7107, 6782, 6248, 5713, 4845, 4524, 2709, 1827,  807,    0,23255,
+     5887, 5795, 5722, 5650, 5104, 5029, 4944, 4409, 3263, 2968,  972,    0,22923,22853,
+     4105, 4064, 4011, 3988, 3570, 2946, 2914, 2004,  991,  739,    0,19129,18871,18597,
+     7437, 7162, 7041, 6815, 5620, 4191, 2156, 1413,  275,    0,23004,22933,22838,22814,
+     7382, 5715, 4810, 4620, 4525, 1667, 1024,  405,    0,20943,19179,19091,19048,17720,
+     3555, 3467, 3310, 3057, 1607, 1327,  218,    0,18593,18369,16160,15947,15050,14993,
+     4217, 2568, 2523,  931,  426,  101,    0,19883,19730,17790,17178,17095,17020,16592,
+     3640, 3501, 2125,  807,  307,    0,20742,19107,18894,17463,17278,17042,16773,16495,
+     4325, 2380, 2001,  352,    0,13716,12928,12189,11852,11618,11301,10883,10049, 9594,
+     3907, 2389,  593,    0,14141,13119,11794,11549,11276,10952,10569, 9649, 9241, 5715,
+     1371,  620,    0,15742,13764,12771,12429,12182,11665,11419,10861,10286, 6872, 6227,
+      949,    0,20644,19009,17809,17776,17761,17717,17690,17602,17513,17015,16729,16162,
+        0,22361,21560,19868,19587,18945,18593,17869,17112,16782,12682,11773,10313, 8556,
+    28236,12988,12711,12553,12340,11697,11569,11317,10669, 8540, 8075, 5736, 3296,27495,
+    27389,12591,12498,12383,12329,11819,11073,10994, 9630, 8512, 8065, 6089,26028,25601,
+    25106,18616,18232,17983,17734,16027,14397,11248,10562, 9379, 8586,27781,27400,26840,
+    26700,13654,12453,10911,10515,10357, 7857, 7388, 6741, 6392,27398,25879,25521,25375,
+    23270,11654,11366,11015,10787, 7988, 7382, 6251, 5592,27952,27807,25564,25442,24003,
+    23838,12599,12086,11965, 9580, 9005, 8313, 7828,26160,26028,24239,23719,23511,23412,
+    23033,13941,13709,10432, 9564, 8804, 7975,26770,25349,24987,23835,23513,23219,23015,
+    22351,13870,10274, 9629, 8004, 6779,22108,21470,20218,19811,19446,19144,18728,17764,
+    17234,12054,10979, 9325, 7907,22246,21238,20216,19805,19390,18989,18523,17533,16866,
+    12666,10072, 8994, 6930,22669,22077,20129,19719,19382,19103,18643,17605,17132,13092,
+    12294, 9249, 7560,29624,27681,25386,25264,25175,25078,24967,24704,24536,23520,22893,
+    22247, 3720,
+};
+static constexpr uint16_t kCdfPartition[180] = {
+     4869, 4549, 4239,  284,  229,  149,  129,    0,    0,26161,25778,24500,  708,  549,
+      430,  397,    0,    0,27339,26092,25646,  741,  541,  237,  186,    0,    0,32057,
+    31802,31596,  320,  230,  151,  104,    0,    0,12631,11221, 9690, 3202, 2931, 2507,
+     2244, 1876, 1044,26036,25278,23271, 4824, 4518, 4253, 3799, 3138, 2664,26823,25105,
+    24420, 4085, 3651, 3019, 2704, 2470,  530,31898,31556,31281, 1570, 1374, 1194, 1025,
+      887,  436,14306,11848, 9644, 5121, 4541, 3719, 3249, 2590, 1224,25079,23708,20712,
+     7776, 7108, 6586, 5817, 4727, 3716,26753,23759,22706, 8224, 7359, 6223, 5697, 5242,
+      721,31374,30560,29972, 4154, 3707, 3302, 2928, 2583,  869,17171,11839, 8197, 6062,
+     5104, 3947, 3167, 2197,  866,24843,21725,15983,10298, 8797, 7725, 6117, 4067, 2934,
+    27354,19499,17657,12280,10408, 8268, 7231, 6432,  651,30106,26406,24154,11908, 9715,
+     7990, 6332, 4939, 1597,13636, 7258, 2376,    0,    0,    0,    0,    0,    0,18840,
+    12913, 4228,    0,    0,    0,    0,    0,    0,20246, 9089, 4139,    0,    0,    0,
+        0,    0,    0,22872,13985, 6915,    0,    0,    0,    0,    0,    0,
+};
+static constexpr uint16_t kCdfCflAlpha[90] = {
+    25131,12049, 1367,  287,  111,   80,   76,   72,   68,   64,   60,   56,   52,   48,
+       44,18403, 9165, 4633, 1600,  601,  373,  281,  195,  148,  121,  100,   96,   92,
+       88,   84,21236,10388, 4323, 1408,  419,  245,  184,  119,   95,   91,   87,   83,
+       79,   75,   71, 5778, 1366,  486,  197,   76,   72,   68,   64,   60,   56,   52,
+       48,   44,   40,   36,15520, 6710, 3864, 2160, 1463,  891,  642,  447,  374,  304,
+      252,  208,  192,  175,  146,18030,11090, 6989, 4867, 3744, 2466, 1788,  925,  624,
+      355,  248,  174,  146,  112,  108,
+};
+static constexpr uint16_t kCdfTxtpInter1[30] = {
+    28310,27208,25073,23059,19438,17979,15231,12502,11264, 9920, 8834, 7294, 5041, 3853,
+     2137,31123,30195,27990,27057,24961,24146,22246,17411,15094,12360,10251, 7758, 5652,
+     3912, 2019,
+};
+static constexpr uint16_t kCdfTxtpInter2[11] = {
+    31998,30347,27543,19861,16949,13841,11207, 8679, 6173, 4242, 2239,
+};
+static constexpr uint16_t kCdfTxtpIntra1[156] = {
+    31233,24733,23307,20017, 9301, 4943,32204,29433,23059,21898,14625, 4674,32096,29521,
+    29092,20786,13353, 9641,27489,18883,17281,14724, 9241, 2516,28345,26694,24783,22352,
+     7075, 3470,31282,28527,23308,22106,16312, 5074,32329,29930,29246,26031,14710, 9014,
+    31578,28535,27913,21098,12487, 8391,31723,28456,24121,22609,14124, 3433,32566,29034,
+    28021,25470,15641, 8752,32321,28456,25949,23884,16758, 8910,32491,28399,27513,23863,
+    16303,10497,29359,27332,22169,17169,13081, 8728,30898,19026,18238,16270, 8998, 5070,
+    32442,23972,18136,17689,13496, 5282,32284,25192,25056,18325,13609,10177,31642,17428,
+    16873,15745,11872, 2489,32113,27914,27519,26855,10669, 5630,31469,26310,23883,23478,
+    17917, 7271,32457,27473,27216,25883,16661,10096,31885,24709,24498,21510,15479,11219,
+    32027,25188,23450,22423,16080, 3722,32658,25362,24853,23573,16727, 9439,32405,24794,
+    23411,22095,17139, 8294,32615,25121,24656,22832,17461,12772,29257,26436,21603,17433,
+    13445, 9174,
+};
+static constexpr uint16_t kCdfTxtpIntra2[156] = {
+    26214,19661,13107, 6554,26214,19661,13107, 6554,26214,19661,13107, 6554,26214,19661,
+    13107, 6554,26214,19661,13107, 6554,26214,19661,13107, 6554,26214,19661,13107, 6554,
+    26214,19661,13107, 6554,26214,19661,13107, 6554,26214,19661,13107, 6554,26214,19661,
+    13107, 6554,26214,19661,13107, 6554,26214,19661,13107, 6554,26214,19661,13107, 6554,
+    26214,19661,13107, 6554,26214,19661,13107, 6554,26214,19661,13107, 6554,26214,19661,
+    13107, 6554,26214,19661,13107, 6554,26214,19661,13107, 6554,26214,19661,13107, 6554,
+    26214,19661,13107, 6554,26214,19661,13107, 6554,26214,19661,13107, 6554,26214,19661,
+    13107, 6554,26214,19661,13107, 6554,31641,19954, 9996, 5285,32623,26007,20788, 6101,
+    32406,26881,21090,16043,32383,17555,14181, 2075,32743,29854, 9634, 4865,32708,28298,
+    21019, 8777,32731,29436,18257,11320,32611,26448,19732,15329,32649,26049,19862, 3372,
+    32721,27231,20192,11269,32499,26692,21510, 9653,32685,27153,20767,15540,30800,27212,
+    20745,14221,
+};
+static constexpr uint16_t kCdfCflSign[7] = {
+    31350,30645,19428,14363, 5796, 4425,  474,
+};
+static constexpr uint16_t kCdfAngleDelta[48] = {
+    30588,27736,25201, 9992, 5779, 2551,30467,27160,23967, 9281, 5794, 2438,28988,21750,
+    19069,13414, 9685, 1482,28187,21542,17621,15630,10934, 4371,31031,21841,18259,13180,
+    10023, 3945,30104,22592,20283,15118,11168, 2273,30528,21672,17315,12427,10207, 3851,
+    29163,22340,20309,15092,11524, 2113,
+};
+static constexpr uint16_t kCdfFilterIntra[4] = {
+    23819,19992,15557, 3210,
+};
+static constexpr uint16_t kCdfSegId[21] = {
+    27146,24875,16675,14535, 4959, 4395,  235,18494,14538,10211, 7833, 2788, 1917,  424,
+     5241, 4281, 4045, 3878,  371,  121,   89,
+};
+static constexpr uint16_t kCdfPalSz[84] = {
+    24816,19768,14619,11290, 7241, 3527,25629,21347,16573,13224, 9102, 4695,24980,20027,
+    15443,12268, 8453, 4238,24497,18704,14522,11204, 7697, 4235,20043,13588,10905, 7929,
+     5233, 2648,23057,17880,15845,11716, 7107, 4893,17828,11971,11090, 8582, 5735, 3769,
+    24055,12789, 5640, 3159, 1437,  496,26929,17195, 9187, 5821, 2920, 1068,28342,21508,
+    14769,11285, 6905, 3338,29540,23304,17775,14679,10245, 5348,29000,23882,19677,14916,
+    10273, 5561,30304,24317,19907,11136, 7243, 4213,31499,27333,22335,13805,11068, 6903,
+};
+static constexpr uint16_t kCdfColorMap[490] = {
+     4058,    0,    0,    0,    0,    0,    0,16384,    0,    0,    0,    0,    0,    0,
+    22215,    0,    0,    0,    0,    0,    0, 5732,    0,    0,    0,    0,    0,    0,
+     1165,    0,    0,    0,    0,    0,    0, 4891, 2278,    0,    0,    0,    0,    0,
+    21236, 7071,    0,    0,    0,    0,    0,26224, 2534,    0,    0,    0,    0,    0,
+     9750, 4696,    0,    0,    0,    0,    0,  853,  383,    0,    0,    0,    0,    0,
+     7196, 4722, 2723,    0,    0,    0,    0,23290,11178, 5512,    0,    0,    0,    0,
+    25520, 5931, 2944,    0,    0,    0,    0,13601, 8282, 4419,    0,    0,    0,    0,
+     1368,  943,  518,    0,    0,    0,    0, 7989, 5813, 4192, 2486,    0,    0,    0,
+    24099,12404, 8695, 4675,    0,    0,    0,28513, 5203, 3391, 1701,    0,    0,    0,
+    12904, 9094, 6052, 3238,    0,    0,    0, 1122,  875,  621,  342,    0,    0,    0,
+     9636, 7361, 5798, 4333, 2695,    0,    0,25325,15526,12051, 8006, 4786,    0,    0,
+    26468, 7906, 5824, 3984, 2097,    0,    0,13852, 9873, 7501, 5333, 3116,    0,    0,
+     1498, 1218,  960,  709,  415,    0,    0, 9663, 7569, 6304, 5084, 3837, 2450,    0,
+    25818,17321,13816,10087, 7201, 4205,    0,25208, 9294, 7278, 5565, 3847, 2060,    0,
+    14224,10395, 8311, 6573, 4649, 2723,    0, 1570, 1317, 1098,  886,  645,  377,    0,
+    11079, 8885, 7605, 6416, 5262, 3941, 2573,25876,17383,14928,11162, 8481, 6015, 3564,
+    27117, 9586, 7726, 6250, 4786, 3376, 1868,13419,10190, 8350, 6774, 5244, 3737, 2320,
+     1740, 1498, 1264, 1063,  841,  615,  376, 3679,    0,    0,    0,    0,    0,    0,
+    16384,    0,    0,    0,    0,    0,    0,24055,    0,    0,    0,    0,    0,    0,
+     3511,    0,    0,    0,    0,    0,    0, 1158,    0,    0,    0,    0,    0,    0,
+     7511, 3623,    0,    0,    0,    0,    0,20481, 5475,    0,    0,    0,    0,    0,
+    25735, 4808,    0,    0,    0,    0,    0,12623, 7363,    0,    0,    0,    0,    0,
+     2160, 1129,    0,    0,    0,    0,    0, 8558, 5593, 2865,    0,    0,    0,    0,
+    22880,10382, 5554,    0,    0,    0,    0,26867, 6715, 3475,    0,    0,    0,    0,
+    14450,10616, 4435,    0,    0,    0,    0, 2309, 1632,  842,    0,    0,    0,    0,
+     9788, 7289, 4987, 2782,    0,    0,    0,24355,11360, 7909, 3894,    0,    0,    0,
+    30511, 3319, 2174, 1170,    0,    0,    0,13579,11566, 6853, 4148,    0,    0,    0,
+      924,  724,  487,  250,    0,    0,    0,10551, 8201, 6131, 4085, 2220,    0,    0,
+    25461,16362,13132, 8136, 4344,    0,    0,28327, 7704, 5889, 3826, 1849,    0,    0,
+    15558,12240, 9449, 6018, 3186,    0,    0, 2094, 1815, 1372, 1033,  561,    0,    0,
+    11529, 9600, 7724, 5806, 4063, 2262,    0,26223,17756,14764,10951, 7265, 4067,    0,
+    29320, 6473, 5331, 4064, 2642, 1326,    0,16879,14445,11064, 8070, 5792, 3078,    0,
+     1780, 1564, 1289, 1034,  785,  443,    0,11326, 9480, 8010, 6522, 5119, 3788, 2205,
+    26905,17835,15216,12100, 9085, 6357, 3495,29353, 6958, 5891, 4778, 3545, 2374, 1150,
+    14803,12684,10536, 8794, 6494, 4366, 2378, 1578, 1439, 1252, 1089,  943,  742,  446,
+};
+static constexpr uint16_t kCdfTxSz[24] = {
+    12800,    0,12800,    0, 8448,    0,20496, 2596,20496, 2596,14091, 1920,19782,17588,
+    19782,17588, 8466, 7166,26986,21293,26986,21293,15965,10009,
+};
+static constexpr uint16_t kCdfDeltaQ[3] = {
+     4608,  648,   91,
+};
+static constexpr uint16_t kCdfDeltaLf[15] = {
+     4608,  648,   91, 4608,  648,   91, 4608,  648,   91, 4608,  648,   91, 4608,  648,
+       91,
+};
+static constexpr uint16_t kCdfRestoreSw[2] = {
+    23355,10187,
+};
+static constexpr uint16_t kCdfRestoreWien[1] = {
+    21198,
+};
+static constexpr uint16_t kCdfRestoreSgr[1] = {
+    15913,
+};
+static constexpr uint16_t kCdfTxtpInter3[4] = {
+    16384,28601,30770,32020,
+};
+static constexpr uint16_t kCdfUseFiltIntra[15] = {
+    10425,20012,14667,    0,18467,20360,23374,22400,12539,20217,24902,26875,19998,26025,
+    28147,
+};
+static constexpr uint16_t kCdfTxPart[21] = {
+     4187, 8922,11921, 8453,14572,20635,13977,21881,21763, 5589,12764,21487, 6219,13460,
+    18544, 4753,11222,18368, 4603,10367,16680,
+};
+static constexpr uint16_t kCdfSkip[3] = {
+     1097,16253,28192,
+};
+static constexpr uint16_t kCdfPalY[21] = {
+     1092,29349,31507,  856,29909,31788,  945,29368,31987,  738,29207,31864,  459,25431,
+    31306,  503,28753,31247,  318,24822,32639,
+};
+static constexpr uint16_t kCdfPalUv[2] = {
+      307,11280,
+};
+static constexpr uint16_t kCdfDcSign[6] = {
+    16768,19712,13952,17536,19840,15488,
+};
+static constexpr uint16_t kCdfIntrabc[1] = {
+     2237,
+};
+static constexpr uint16_t kCdfYMode[48] = {
+     9967, 9279, 8475, 8012, 7167, 6645, 6162, 5350, 4823, 3540, 3083, 2419,14095,12923,
+    10137, 9450, 8818, 8119, 7241, 5404, 4616, 3067, 2784, 1916,12998,11789, 9372, 8829,
+     8527, 8114, 7632, 5695, 4938, 3408, 3038, 2109,12613,11467, 9930, 9590, 9507, 9235,
+     9065, 7964, 7416, 6193, 5752, 4719,
+};
+static constexpr uint16_t kCdfKfYMode[300] = {
+    17180,15741,13430,12550,12086,11658,10943, 9524, 8579, 4603, 3675, 2302,20752,14702,
+    13252,12465,12049,11324,10880, 9736, 8334, 4110, 2596, 1359,22716,21997,10472, 9980,
+     9713, 9529, 8635, 7148, 6608, 3432, 2839, 1201,18677,17362,16326,13960,13632,13222,
+    12770,10672, 8022, 3183, 1810,  306,20646,19503,17165,16267,14159,12735,10377, 7185,
+     6331, 2507, 1695,  293,22745,13183,11920,11328,10936,10008, 9679, 8745, 7387, 3754,
+     2286, 1332,26785, 8669, 8208, 7882, 7702, 6973, 6855, 6345, 5158, 2863, 1492,  974,
+    25324,19987,12591,12040,11691,11161,10598, 9363, 8299, 4853, 3678, 2276,24231,18079,
+    17336,15681,15360,14596,14360,12943, 8119, 3615, 1672,  558,25225,18537,17272,16573,
+    14863,12051,10784, 8252, 6767, 3093, 1787,  774,20155,19177,11385,10764,10456,10191,
+     9367, 7713, 7039, 3230, 2463,  691,23081,19298,14262,13538,13164,12621,12073,10706,
+     9549, 5025, 3557, 1861,26585,26263, 6744, 6516, 6402, 6334, 5686, 4414, 4213, 2301,
+     1974,  682,22050,21034,17814,15544,15203,14844,14207,11245, 8890, 3793, 2481,  516,
+    23574,22910,16267,15505,14344,13597,11205, 6807, 6207, 2696, 2031,  305,20166,18369,
+    17280,14387,13990,13453,13044,11349, 7708, 3072, 1851,  359,24565,18947,18244,15663,
+    15329,14637,14364,13300, 7543, 3283, 1610,  426,24317,23037,17764,15125,14756,14343,
+    13698,11230, 8163, 3650, 2690,  750,25054,23720,23252,16101,15951,15774,15615,14001,
+     6025, 2379, 1232,  240,23925,22488,21272,17451,16116,14825,13660,10050, 6999, 2815,
+     1785,  283,20190,19097,16789,15934,13693,11855, 9779, 7319, 6549, 2554, 1618,  291,
+    23205,19142,17688,16876,15012,11905,10561, 8532, 7388, 3115, 1625,  491,24412,23867,
+    15152,14512,13418,12662,10170, 6821, 6302, 2868, 2245,  507,21933,20953,19644,16726,
+    15750,14729,13821,10015, 8153, 3279, 1885,  286,25150,24480,22909,22259,17382,14111,
+     9865, 3992, 3588, 1413,  966,  175,
+};
+static constexpr uint16_t kCdfIntra[4] = {
+    31962,16106,12582, 6230,
+};
+static constexpr uint16_t kCdfComp[5] = {
+     5940, 8733,20737,22128,29867,
+};
+static constexpr uint16_t kCdfRef[18] = {
+    27871,15795, 3024,31213,16017, 2489,28532,13121, 1574,24118, 7995,  873,31864,21754,
+     5893,31324,17681, 2464,
+};
+static constexpr uint16_t kCdfNewMv[6] = {
+     8733,16138,17429,24382,20546,28092,
+};
+static constexpr uint16_t kCdfGlobalMv[2] = {
+    30593,31714,
+};
+static constexpr uint16_t kCdfRefMv[6] = {
+     8794, 8580,14920, 4146, 8456,12845,
+};
+static constexpr uint16_t kCdfSegPred[3] = {
+    16384,16384,16384,
+};
+static constexpr uint16_t kCdfMvJoint[3] = {
+    28672,21504,13440,
+};
+static constexpr uint16_t kCdfMvClass[10] = {
+     4096, 1792,  910,  448,  217,  112,   28,   11,    6,    1,
+};
+static constexpr uint16_t kCdfMvSign[1] = {
+    16384,
+};
+static constexpr uint16_t kCdfMvClass0[1] = {
+     5120,
+};
+static constexpr uint16_t kCdfMvClass0Fp[6] = {
+    16384, 8192, 6144,20480,11520, 8640,
+};
+static constexpr uint16_t kCdfMvClass0Hp[1] = {
+    12288,
+};
+static constexpr uint16_t kCdfMvClassN[10] = {
+    15360,14848,13824,12288,10240, 8192, 4096, 2816, 2816, 2048,
+};
+static constexpr uint16_t kCdfMvClassNFp[3] = {
+    24576,15360,11520,
+};
+static constexpr uint16_t kCdfMvClassNHp[1] = {
+    16384,
+};
+static constexpr uint16_t kCdfEob16[4][2*2*4] = {
+  {31928,31729,30788,27873,32398,32097,30885,28297,29521,27818,23080,18205,30864,29414,25005,18121,},
+  {30643,30217,27603,23822,32255,32003,30909,26429,25131,23270,18509,13660,30271,28672,23902,15775,},
+  {28752,27871,23887,17800,32052,31663,30122,22712,21629,19498,14527,9202,29576,27736,22471,13013,},
+  {26060,23810,18022,10635,31546,30694,27985,17358,13193,11002,6724,3059,25471,22001,13495,4574,},
+};
+static constexpr uint16_t kCdfEob32[4][2*2*5] = {
+  {32368,32248,31791,30666,26226,32558,32363,31453,29442,25231,30132,28495,25180,20974,12367,30982,29589,25866,21411,13714,},
+  {31779,31519,30749,28617,21983,32455,32327,31669,29851,24206,24374,22416,18836,13913,6754,30190,28644,24587,19098,8534,},
+  {30253,29765,28316,24606,16727,32194,31947,30932,27679,19640,19300,16465,12407,7663,3487,29226,27266,22353,16008,7124,},
+  {28151,27059,24322,19184,9633,31612,31066,29093,23494,12229,10682,8486,5758,2998,1025,25069,21871,11877,5842,1140,},
+};
+static constexpr uint16_t kCdfEob64[4][2*2*6] = {
+  {32439,32270,31667,30984,29503,25010,32433,32038,31309,27274,24013,19771,29263,27464,22682,18954,15084,9398,31205,30068,27892,21857,18062,10288,},
+  {31508,31322,30515,29056,26116,19399,32367,32163,31739,30205,26923,20142,24159,22156,18144,14054,10154,3744,30845,29641,26901,23065,18491,5668,},
+  {30394,29996,28185,25492,20480,13062,32271,31958,31453,29768,25764,17127,17718,15642,11358,7882,4612,2042,28734,26478,22533,17786,11554,4277,},
+  {26461,25227,20708,16410,10215,4903,31479,30448,28797,24842,18615,8477,8556,7060,4500,2733,1461,719,24042,20390,13359,6318,2730,306,},
+};
+static constexpr uint16_t kCdfEob128[4][2*2*7] = {
+  {32549,32286,31628,30677,29088,26740,20182,32397,32069,31514,27938,23289,20206,15271,27523,25312,19888,16916,12735,8836,5160,30714,29296,26899,18536,14526,12178,6016,},
+  {32083,31835,31280,30054,28002,24206,13514,32551,32416,32150,30465,27507,22799,15296,24723,21568,17271,13173,8820,5360,1830,30458,28608,25297,17771,14837,12000,2528,},
+  {31402,31030,30241,27752,23413,16971,8125,32414,32210,31824,30008,25481,18731,10989,19141,16522,12595,8339,4820,2353,905,26493,22879,17999,9604,4780,2275,496,},
+  {29296,27883,25279,20287,14251,8232,3133,31882,31037,29497,24299,17199,10642,4385,8455,6706,4383,2661,1551,870,423,23603,19486,11618,2482,874,197,56,},
+};
+static constexpr uint16_t kCdfEob256[4][2*2*8] = {
+  {32458,32184,30881,29179,26600,24157,21416,17116,31770,30918,29770,27164,15427,12880,9869,7185,30248,29528,26816,23898,20191,15210,12814,8600,30565,28638,25333,22029,12116,9087,7159,5507,},
+  {31320,30659,28617,26505,23439,19508,14824,9468,32369,31749,31019,29730,22324,17222,10029,5474,26366,24620,20145,17696,14040,9921,6321,3391,31094,29516,27034,22609,10371,8966,7947,1828,},
+  {29679,28848,26730,23308,18502,12887,7002,3592,31684,30410,29280,27646,21285,14665,6745,2969,21254,18974,15288,12014,8407,5390,3276,1491,26197,23158,17252,10942,3676,1939,926,60,},
+  {27420,25655,20948,16844,10662,5991,2434,1011,30315,28294,26461,23991,16294,9793,3768,1221,9658,8171,5628,3874,2601,1841,1376,674,22770,15107,7590,4671,1460,730,365,73,},
+};
+static constexpr uint16_t kCdfEob512[4][2*9] = {
+  {32127,31785,29061,27338,22534,17810,13980,9356,6707,27673,26322,22772,19414,16751,14782,11849,6639,3628,},
+  {31538,30490,27733,24992,20897,17422,13178,8184,4019,25503,22789,16949,13518,10988,8922,6290,4372,957,},
+  {30144,28832,26288,23082,18789,15042,9501,4358,1690,20753,17999,13180,10716,8546,6956,5468,3549,654,},
+  {26841,24959,21845,18171,13329,8633,4312,1626,708,11675,9725,7026,5110,3671,3052,2695,1948,812,},
+};
+static constexpr uint16_t kCdfEob1024[4][2*10] = {
+  {32375,32347,32017,31145,29608,26416,19423,14721,10197,6938,30903,30780,29838,28526,22235,16230,11414,5513,4222,984,},
+  {32072,31820,29623,27066,23062,19551,14917,10912,7076,4734,30096,29177,23438,15684,10043,8484,6241,4741,4391,1892,},
+  {29984,28937,25727,22247,17921,13924,9613,6086,3539,1723,23191,20302,15029,12018,10707,9553,8167,7285,6925,712,},
+  {26070,24434,20807,17006,12582,8906,5334,3442,1686,718,12199,10342,7199,5909,4715,3855,3282,3044,2961,198,},
+};
+static constexpr uint16_t kCdfEobBaseTok[4][9*4*2] = {
+  {14931,3713,3168,1322,1924,890,7842,3820,11403,2742,2256,345,1110,147,3138,887,27051,6291,2277,1065,1218,610,3120,1277,20160,4948,2088,543,1959,433,1469,345,30982,20156,2105,1143,429,300,1620,935,13911,8903,1340,340,1024,395,993,242,30981,30236,1936,1106,944,86,635,199,19017,10533,679,359,5684,4848,3477,174,31043,29319,1666,833,311,155,356,119,},
+  {15208,2880,3097,1219,1761,712,5482,2762,6174,1556,1560,186,933,131,2173,562,17529,2836,1453,673,638,334,1904,772,6489,1800,1626,273,1055,228,839,174,30124,7570,730,317,129,73,602,250,15581,5100,1054,218,485,90,838,205,31724,30511,2013,845,560,75,524,153,11451,6561,3635,1900,3457,1537,3111,1681,32290,30934,1763,781,451,44,1903,120,},
+  {12676,1994,2073,748,1637,665,4102,1898,5510,1673,964,145,1005,240,1330,262,14719,2279,1062,482,605,295,1218,584,5652,1926,797,170,680,192,701,104,19914,3675,496,210,101,39,462,183,7292,2402,599,81,289,79,1095,134,29959,13467,563,146,430,38,982,152,10031,3663,1958,406,2754,141,2240,194,31833,29386,1979,859,302,12,1908,255,},
+  {10271,1570,1053,273,1162,431,2380,778,4891,1184,598,40,613,80,549,66,11311,1725,817,285,615,206,1295,553,5210,1617,748,128,671,193,526,49,12788,2177,549,171,187,62,965,481,6295,2261,337,45,572,157,1180,240,8121,2305,356,73,300,48,1499,245,4286,1263,616,67,1036,170,1001,56,20410,7791,1437,383,134,12,2357,220,},
+};
+static constexpr uint16_t kCdfBaseTok2d[4][9*26*3] = {
+  {28734,23838,20041,14686,3027,891,20172,6644,2275,23322,11650,5763,26460,17627,11489,30305,26411,22985,12101,2222,839,19725,6645,2634,24617,14011,7990,27513,19929,14136,29948,25562,21607,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,17032,5215,2164,21558,8974,3981,26821,18894,13067,28553,23445,18877,29935,26306,22709,26466,16324,11007,9728,1230,293,17572,4316,1272,22748,9822,4254,26235,15906,9267,29230,22952,17692,8324,893,243,16887,3844,1133,22846,9895,4302,26241,15802,9077,28654,21465,15548,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,12567,1998,559,18014,4697,1510,24390,12582,6251,26852,17469,10790,28500,21185,14867,28232,22696,18767,7309,1352,562,16163,4720,1950,21760,9911,5049,25853,16500,10453,30143,25956,22231,8511,980,269,15888,3314,889,20810,7714,2990,24852,14050,7684,29385,23991,19322,10048,1165,375,17808,4643,1433,23037,10558,4840,26464,16936,10491,29858,24950,20602,12393,2141,637,18864,5484,1881,23400,11210,5624,26831,17802,11649,30101,25543,21449,8798,1298,390,15595,3034,750,19973,7327,2803,23787,13088,6875,28040,21396,15866,26731,15997,10811,7994,1064,342,15938,4179,1712,22166,9940,5008,26035,15939,9697,29518,23854,19212,7186,548,100,14109,2426,545,20222,6619,2253,24348,12317,5967,28132,20348,14424,5187,406,129,13781,2685,790,21441,8520,3684,25504,15049,8648,28773,22000,16599,6875,937,281,16191,4181,1389,22579,10020,4586,25936,15674,9212,29060,22658,17434,6864,486,112,13047,1976,492,19949,6525,2357,24196,12154,5877,27404,18709,12301,27281,22308,19060,11171,4465,2094,21731,10815,6292,24621,14806,9816,27526,19707,14236,30879,27560,24586,5994,635,178,14924,3204,1001,21078,8330,3597,25226,14553,8309,29775,24718,20449,4745,440,177,14117,2642,814,20604,7622,3179,25006,14238,7997,29276,23585,18848,5177,760,277,15619,3915,1258,21283,8765,3908,25071,14682,8558,29693,24769,20550,4500,286,114,13137,1717,364,18908,5508,1748,23163,11155,5174,27892,20606,14860,27095,18466,13057,6517,2067,934,19986,8985,4965,23641,12111,6960,26400,16560,11306,30303,25591,21946,2807,205,49,14450,2877,819,21407,8254,3411,24868,13165,7161,28766,22178,17222,3131,458,173,14472,2855,959,22624,11253,5897,27410,18446,12374,29701,24406,19422,4116,298,92,15230,1997,559,18844,5886,2274,22272,9931,4899,25532,16372,11147,2025,81,22,9762,1092,279,18274,4940,1648,22594,9967,4416,26526,17487,11725,27627,25672,24508,5582,3746,2979,26100,20200,17086,30596,26587,24130,31642,29389,28237,32325,31407,30514,6685,1615,332,19282,8165,4285,26260,17928,12858,29382,23968,19482,31238,28446,25714,3129,688,220,16871,5216,2478,24180,12721,7385,27879,19429,13499,30528,25897,22270,4603,571,251,12033,2341,1200,18443,8097,5076,27649,20214,14963,30958,27327,24507,1556,44,20,9416,1002,223,18099,5198,1709,24276,11874,5496,29124,22574,17564,30307,25755,23397,8019,3168,1782,23302,13731,10351,29184,23488,18368,31263,28839,27335,32091,31268,30032,8781,2066,651,19214,8197,3505,26557,18212,11613,29633,21796,17143,30333,25641,21341,1468,236,218,18011,2403,814,28363,21156,14215,32188,28636,25446,31073,22599,18644,2760,486,177,13524,2660,1020,21588,8610,3213,27118,17796,13559,30654,27659,24312,912,52,20,9756,1104,196,19074,6112,2132,24626,13260,6675,28515,21813,16044,32167,31785,31457,14043,9362,4681,27307,24576,21845,28987,17644,11343,30181,25007,20696,32662,32310,31958,10486,3058,874,24260,11842,6784,29042,20055,14685,31148,25656,21875,32039,30532,29273,2605,294,84,14464,2304,768,21325,6242,3121,26761,17476,11469,30534,26065,23831,1814,591,197,15405,3206,1692,23082,10304,5358,24576,16384,11378,31013,24722,21504,1600,34,20,10282,1327,297,19935,7141,3030,25788,15389,9646,29657,23881,19289,},
+  {26727,20914,16841,12442,1863,517,18604,5937,2043,23008,12121,6183,26352,17815,11549,29802,25617,21877,9201,1394,514,17790,5352,1822,23334,12543,6514,26110,18210,12233,28852,24091,19779,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,14680,3223,1181,19706,6925,2695,23828,15941,10517,25114,19548,14795,27035,22452,18312,24313,13765,8400,9205,747,164,16531,3322,833,22044,8769,3410,26043,15240,8352,28841,21841,15943,6455,480,134,15338,2673,673,21652,8162,3089,25573,14384,7499,28042,19916,13453,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,9946,1120,285,16044,3135,839,22507,9735,4043,25739,14928,8240,27901,18882,11266,25989,19025,15090,7962,971,311,15152,3721,1396,21705,9593,4765,26247,16658,10444,30004,25264,21114,7502,401,131,13714,2215,593,20629,7556,2961,25457,14606,8064,29371,23604,18694,6780,560,246,16515,3856,1242,23617,11381,5396,27080,17853,11272,30051,25141,20764,9624,913,325,16698,4277,1443,24066,12301,6251,27525,18812,12401,30147,25433,21201,6132,428,138,12778,1718,427,19525,6663,2453,24180,13247,6850,28051,21183,15464,24129,13429,8339,8364,931,243,15771,3343,984,21515,8534,3619,26017,15374,8740,29278,22938,17577,6485,297,54,13169,1600,326,19622,5814,1875,24554,12180,5878,28069,19687,13468,4556,310,99,14174,2452,668,21549,8360,3534,25903,15112,8619,29090,22406,16762,6943,632,152,15455,2915,747,21571,8297,3296,25821,14987,8363,29000,22108,16507,5416,268,62,11918,1300,299,18747,5061,1635,23804,11020,4930,27331,18103,11581,25213,17826,14267,8358,1590,481,18374,6030,2515,24355,13214,7573,28002,19844,13983,30739,26962,23561,5992,404,105,14036,2801,837,21763,8982,3916,26302,15859,9258,29724,24130,19349,3560,186,64,12700,1911,560,20765,7683,3173,25821,15018,8579,29523,23665,18761,5409,303,99,13347,2154,594,20853,7758,3189,25818,15092,8694,29761,24295,19672,3766,92,33,10666,919,192,18360,4759,1363,23741,11089,4837,28074,20090,14020,26303,15810,11080,7569,1254,408,17994,5619,2161,23511,11330,5796,27045,17585,10886,29618,23889,19037,5779,506,86,15372,2831,683,21381,7867,2984,25479,13947,7220,29034,22191,16682,3040,267,73,15337,3067,865,22847,9942,4468,26872,17334,10700,29338,23122,18011,4154,257,63,13404,2130,505,19639,6514,2366,24014,12284,6328,28390,21161,15658,2476,97,24,10988,1165,267,18454,4939,1477,23157,10441,4505,27878,19681,13703,29690,25929,22878,18931,12318,8289,26854,18546,13440,28902,22501,18006,30156,25560,21726,31701,29777,27992,6951,1122,239,19060,6430,2383,25440,14183,7898,28077,19688,13492,30943,27515,24416,3382,453,144,15608,3767,1408,23166,10906,5372,26853,16996,10620,29982,24989,20721,3522,318,105,14072,2839,950,22258,9399,4208,26539,16269,9643,30160,25320,21063,2015,58,20,11130,1281,265,19831,5914,1898,24586,12172,5798,29131,22499,17271,27524,20618,15862,12282,5910,3067,25012,14451,9033,29316,23512,19622,30748,27562,24539,30967,27775,24865,5717,910,237,16780,5237,2149,23580,11284,6049,26495,15582,8968,29660,23413,18004,1692,248,88,14649,2731,918,22524,9799,5296,28076,18691,13495,29074,21091,15212,2708,187,48,11757,1993,648,20837,7948,3479,25649,15106,8412,28935,22062,16464,814,37,20,8855,1044,279,17248,4708,1482,21251,9760,4197,26575,18260,12139,31733,29961,28612,19606,14630,11829,30072,26135,24013,31395,28607,25915,31669,30022,28052,32428,31747,31169,9942,2349,633,22373,11006,5826,28042,20361,15407,30321,25688,22175,31541,29051,26757,4612,1344,834,15853,5014,2395,23620,11778,6337,26818,17253,11620,30276,25441,21242,2166,291,98,12742,2813,1200,21548,9140,4663,26116,15749,9795,29704,24232,19725,999,44,20,10538,1881,395,20534,7689,3037,25442,13952,7415,28835,21861,16152,},
+  {23872,16541,12138,9139,986,241,17595,5013,1447,22610,11535,5386,26348,17911,11210,29499,24613,20122,7933,759,272,16259,4347,1189,21811,11254,5350,24887,16838,10672,27380,21808,16850,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,12023,1995,675,17568,5547,1907,19736,11895,7101,20483,14105,9274,21205,15287,11279,21960,10712,5872,7029,455,92,15480,2565,547,21409,7890,2872,25819,15001,7875,28481,20972,14697,4888,247,63,13730,1764,354,20204,6423,2000,24499,12821,5989,27094,18111,11094,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,7026,449,97,13211,1604,314,19387,6387,2013,22667,11302,6046,23559,13118,5943,23064,15474,11636,6006,490,135,14386,3148,949,21877,9293,4045,26410,16185,9459,29520,23650,18627,5564,195,69,12950,1944,439,20996,7648,2727,25773,14735,7729,29016,22326,16670,5546,512,209,17412,4369,1293,23947,12133,5711,27257,18364,11529,29833,24546,19717,7893,648,239,17535,4503,1323,24163,12198,5836,27337,18355,11572,29774,24427,19545,4567,164,68,11727,1322,312,19547,6555,2293,24513,13383,6731,27838,20183,13938,21752,10657,5974,6822,411,91,14878,2316,516,21090,7626,2952,26048,15234,8184,28538,21103,14948,4368,145,21,11604,1100,193,19196,5380,1586,24534,12018,5410,27703,18713,11871,3787,221,63,14087,2225,529,21849,8693,3482,26337,15569,8691,28949,22304,16150,5898,301,75,13727,1937,421,20974,7557,2752,25880,14749,7798,28398,20405,13776,3190,98,24,9609,761,155,17453,4099,1092,23470,10161,3986,26624,16855,9800,22968,15133,11695,6615,883,241,17730,4916,1762,24050,12204,6282,27640,18692,12254,30132,25202,20843,5217,264,67,14458,2714,668,22557,9348,3686,26546,15892,8852,29306,22814,17270,2777,135,47,12885,2017,567,21627,8584,3483,26348,15828,8994,29376,23015,17650,4303,152,56,12918,2066,524,21785,8744,3545,26474,15998,9186,29524,23485,18259,2745,51,20,9828,736,142,18486,4840,1295,24206,11441,4854,27922,19375,12849,23583,13074,8080,6687,783,147,16753,3768,981,22226,9078,3562,26036,14823,8091,28852,21729,16046,4544,202,24,13668,1630,283,20240,6148,1889,25027,12491,5883,28202,19923,13778,2835,175,50,15098,2435,613,22383,9168,3859,26525,16532,10361,28792,22379,16751,4391,207,30,13402,1593,286,19441,5593,1674,24510,11999,5625,28065,19570,13241,1682,62,20,9915,866,185,18009,4582,1349,23484,10386,4420,27183,17576,10900,28312,21494,17235,11549,3689,1152,21595,8994,4201,25486,14475,8505,27878,19482,13653,30878,27260,24109,6117,632,121,18138,4514,1313,24052,11481,5373,27153,17437,10760,30093,25068,20618,2814,242,78,16642,3786,1135,23738,11407,5416,27357,17975,11497,29825,24346,19605,3229,167,38,14643,2383,567,22346,8678,3300,26300,15281,8330,29798,24115,19237,1856,53,20,12102,1395,271,20259,6128,1851,24710,12139,5478,28537,20762,14716,22566,12135,7284,5432,1323,416,20348,8384,4216,25120,14653,8912,27106,18427,12866,29157,22440,17378,1823,152,32,14086,2263,515,21255,7432,2565,25319,13316,6620,28286,19717,13882,746,78,21,14190,2267,622,21519,9400,4137,27123,15810,10610,27759,21324,16131,1411,58,20,11216,1274,264,18877,5091,1428,23717,10670,4596,27578,19391,13282,404,28,20,7929,861,217,15608,3989,1072,20316,8631,3166,26603,17379,10291,30193,25487,21691,18766,11902,7366,26425,17712,13110,28294,20910,15727,29903,24469,20234,31424,28819,26377,8048,1529,309,20183,7412,2800,25587,14522,8324,27743,19101,12883,30247,25464,21163,2860,516,184,15347,3612,1193,22879,10580,4986,26890,17121,10645,29954,24103,19445,2585,200,55,14240,2573,719,21786,8162,3111,25811,14603,7537,29260,22650,17300,1007,32,20,11727,1440,222,20200,6036,1602,24716,12048,5035,28432,20576,14372,},
+  {25706,16296,10449,8230,507,94,19093,4727,989,24178,12094,5137,27083,18093,10755,29113,22870,17037,6275,350,110,16392,3426,678,22174,10119,3798,24592,15598,8465,27163,20074,13629,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,8880,866,226,14156,3081,781,16523,7916,3519,17003,10160,5209,12873,8069,5258,23448,10666,4928,5711,304,44,16437,2500,459,22449,8833,3048,26579,16320,8662,29179,21884,13960,3742,144,20,13542,1261,181,20076,5847,1565,25719,13236,5133,25041,17099,9516,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,24576,16384,8192,4712,143,20,10385,693,99,17351,5670,1019,14641,6275,5578,27307,16384,10923,25014,15820,10626,7098,438,77,17105,3543,774,22890,9480,3610,26349,15680,8432,28909,21765,15729,5206,173,43,15193,2180,369,21949,7930,2459,25644,14082,6852,28289,20080,13428,4383,292,95,17462,3763,830,23831,11153,4446,26786,17165,9982,29148,22501,16632,5488,304,101,17161,3608,764,23677,10633,4028,26536,16136,8748,28721,21391,15096,3548,138,50,13118,1548,306,19718,6456,1941,23540,11898,5300,26622,17619,10797,24142,12497,6552,6061,362,57,15769,2439,482,21323,7645,2482,26357,13940,7167,25967,20310,12520,2850,86,20,12119,1029,150,19889,4995,1187,24872,11017,4524,27508,17898,9070,3516,175,37,15696,2308,474,22115,8625,3403,26232,15278,8785,27839,19598,12683,4631,250,53,14597,1984,361,21331,7332,2309,25516,14234,6592,28642,19415,11790,1606,42,20,9751,546,67,17139,3535,722,23381,10147,3288,25846,15152,7758,24892,15867,11027,8767,870,143,18239,4809,1317,24495,11950,5510,27490,18095,11258,29785,23925,18729,4752,194,36,15297,2462,467,22544,8705,3040,26166,14814,7716,28766,21183,15009,2578,134,29,15271,2486,498,22539,9039,3230,26424,15557,8328,28919,21579,15660,4198,185,42,15247,2607,530,22615,9203,3390,26313,15427,8325,28861,21726,15744,2079,53,20,11222,928,158,19221,5187,1309,23856,11011,4459,27220,17688,10722,24935,14399,8673,6118,495,66,16397,2807,577,21713,8686,3139,25876,14124,7368,27762,19711,13528,2934,102,20,13191,1433,198,20515,6259,1646,24777,11996,5057,27091,16858,9709,2659,236,48,16021,2602,516,22634,9226,3584,26977,16592,9212,28406,22354,15484,3276,142,20,12874,1366,243,19826,5697,1899,24422,11552,5363,26196,15681,8909,733,33,20,9811,930,150,18044,4196,996,22404,8769,3215,25764,14335,7113,26776,18464,13003,10156,1530,312,19312,5606,1681,24767,12706,6264,27600,18663,12004,30136,24997,20383,5734,424,59,16918,3353,771,23274,9992,3927,26617,15938,8799,29307,22729,17046,2634,199,37,17130,3346,823,23618,10903,4550,27121,17049,10092,29366,22996,17291,4238,182,33,15629,2470,476,22568,8729,3083,26349,15094,7982,29224,22543,16944,1435,42,20,12150,1281,224,19867,5551,1536,24144,11034,4597,27664,18577,12020,21562,11678,6207,4009,489,97,18597,4816,1199,23025,9861,3627,25897,14882,7900,27808,19616,13453,1691,107,20,13368,1573,253,20016,5910,1728,24398,10670,4177,27311,17395,10470,1071,62,20,14908,2111,435,20258,7956,3507,26588,13644,8046,27727,19220,14809,1216,52,20,10860,999,145,18298,4567,1203,23275,9786,4160,25910,15528,8631,225,16,12,8482,671,102,16810,3551,744,22561,8534,2810,25839,14463,7116,28631,21921,17086,14944,5767,2710,22564,9972,4477,26692,16833,10643,28916,21831,15952,30516,26444,22637,6928,752,106,17659,4500,1237,23383,10537,4428,26686,16096,9289,29450,23341,18087,2174,194,50,15932,3216,909,23212,10226,4412,26463,16043,9228,29392,22873,17584,3385,151,23,13877,1959,367,21080,6826,2081,25300,13299,6117,28859,21410,15756,1204,32,20,11862,1157,168,19577,5147,1231,24000,10739,4092,27689,18659,11862,},
+};
+static constexpr uint16_t kCdfBaseTok1d[4][6*15*3] = {
+  {13163,2375,1186,19245,6516,2520,24322,14146,8256,28950,22425,16794,31287,28651,25972,10119,1466,578,17939,5641,2319,24455,15066,9464,29746,24467,19982,31232,28356,25584,10414,2994,1396,18045,7296,3554,26095,19023,14106,30700,27002,23446,24576,16384,8192,8407,743,187,14095,2663,825,22572,10524,5192,27273,18419,12351,30092,25353,21270,8090,810,183,14139,2862,937,23404,12044,6453,28127,20450,14674,30010,25381,21189,7335,926,299,13973,3479,1357,25124,15184,9176,29360,23754,17721,24576,16384,8192,8481,971,329,16065,3623,1072,21935,9214,4043,26300,16202,9711,30353,26206,22490,6158,373,109,14178,2270,651,20348,7012,2818,25129,14022,8058,29767,24682,20421,7692,704,188,14822,2640,740,20744,7783,3390,25251,14378,8464,29525,23987,19437,6188,330,91,11916,1543,428,20333,7068,2801,24077,11943,5792,28322,20559,15499,5418,339,72,11396,1791,496,20095,7498,2915,23560,11843,6128,27750,19417,14036,5417,289,55,11370,1559,381,20606,7721,2926,24872,14077,7449,28098,19886,13887,5520,452,192,13813,2311,693,20944,8771,3973,25422,14572,8121,29365,23521,18657,3057,113,33,11599,1374,351,19281,5570,1811,23940,11085,5154,28498,21317,15730,4060,190,37,12648,1527,286,19076,5218,1447,23350,10254,4329,27769,19485,13306,6951,525,48,14150,1401,443,18771,4450,890,20513,6234,1385,23207,11180,4318,4580,133,44,10708,403,40,14666,2078,240,18572,3904,769,20506,6976,1903,8592,659,140,14488,3087,805,22563,9065,3104,24879,12743,5092,26708,16025,8798,},
+  {9889,1380,654,17553,4775,1813,23371,13323,7790,29326,22955,17424,31400,28832,26236,7274,735,362,15996,4805,2050,23349,14603,9508,30091,25267,20971,31252,28424,25598,6212,1314,667,15640,5733,2660,24444,17424,12519,30865,27072,23299,24576,16384,8192,7470,876,277,14959,3438,1256,23100,11439,6189,27994,19812,13792,30446,25738,21228,7296,848,225,14811,3381,1136,23572,12175,6368,28088,20063,13566,29851,24312,19332,6297,709,194,14310,2985,859,24368,13304,6812,28956,21795,15562,24576,16384,8192,6924,476,186,13678,2133,671,20805,8222,3829,26550,16681,10414,30428,26160,22342,4722,192,74,11590,1455,472,19282,6584,2898,25619,14897,9045,29935,24810,20509,5058,240,82,12094,1692,500,20355,7813,3525,26092,15841,9671,29802,24435,19849,6464,276,70,12359,1388,383,19086,5546,2136,23794,11532,6083,28534,21103,15834,6495,411,57,12096,1526,327,18596,5514,1866,22898,10870,5493,27604,19262,13498,6043,309,40,11777,1326,241,19697,6334,1957,24584,12678,6026,27965,19513,12873,4552,240,86,11919,1504,450,20012,6953,3017,25203,13967,7845,29259,23235,18291,2635,81,29,9705,858,253,18180,4717,1636,23683,11119,5311,28507,21114,15504,3250,77,20,10317,809,155,17904,4046,1068,23073,9804,4052,27836,19410,13266,6906,201,35,11974,718,201,15525,2143,514,19485,5140,1294,23099,10236,3850,5333,71,20,7846,378,54,11319,1264,232,16376,3039,936,21076,7884,3692,8575,478,33,13859,1664,205,20532,5927,1365,24597,10928,3686,25544,15488,7493,},
+  {6508,786,448,17371,4685,1668,23026,13551,7944,29507,23139,17406,31288,28446,25269,5169,512,308,15911,5109,1994,23217,14478,9020,29716,23835,18665,30747,26858,22981,3763,753,376,15091,5074,1905,23564,15412,9549,30365,25252,19954,24576,16384,8192,5661,851,336,14712,3875,1565,22568,11334,6004,28108,19855,13266,30400,25838,20264,5808,610,155,14140,2763,737,22535,10326,4536,27297,18138,11252,29533,22001,15659,5072,328,76,12736,1601,330,24068,11427,4326,27106,17937,10973,24576,16384,8192,4000,320,141,13063,2207,747,21196,9179,4548,27236,17734,11322,30308,25618,21312,2894,149,69,11147,1697,567,20257,8021,3776,26487,16373,10020,29522,23490,18271,3053,143,56,11810,1757,485,21535,9097,3962,26756,16640,9900,29341,22917,17354,4658,269,99,11194,1831,753,20009,7950,4041,26223,16007,9726,29119,22171,15935,4605,216,40,10667,1299,304,19608,7296,2625,25465,14084,7300,27527,18793,11813,4368,137,24,10664,975,165,19211,6197,1922,25019,12907,6093,27895,18738,11534,2787,178,73,12303,1805,602,21289,9189,4573,26852,17120,10695,29737,24163,19370,1622,77,29,9662,1044,324,18985,6030,2329,24916,13300,6961,28908,21644,15915,1754,44,20,9139,659,140,18021,4653,1365,24223,11526,5290,28194,19987,13701,4477,116,22,12919,661,197,17934,5950,3554,22462,10174,4096,26153,15384,9384,3821,164,23,7143,479,122,14010,4096,1365,22751,9338,4245,25906,17499,10637,8835,259,29,12841,1273,137,20865,6745,2147,25742,12674,5516,26770,14662,8331,},
+  {4367,556,311,17494,4943,1788,23404,14640,8436,30485,24575,17686,31540,28796,24887,3313,299,148,14787,4523,1380,21847,12670,6528,29025,20939,14111,30394,23175,17053,1700,302,133,12447,3196,797,21997,12513,5649,29973,22358,15407,24576,16384,8192,4786,677,184,13723,2900,796,22371,10502,4836,26778,19071,11268,30976,25856,17664,4570,267,50,11234,1247,199,21659,7551,2751,27097,17644,6617,28087,18725,14043,4080,188,27,10192,689,107,22141,10627,4428,23406,18725,4681,24576,16384,8192,2599,287,145,15556,3457,1214,22857,11457,5886,28281,19454,12396,30198,24996,19879,1844,155,60,13278,2562,661,21536,8770,3492,25999,14813,7733,28370,20145,13554,2159,141,46,13398,2186,481,22311,9149,3359,26325,15131,7934,28123,19532,12662,3930,503,154,13067,2562,848,21554,10358,4835,27448,18591,9734,27719,19887,14941,5284,297,34,11692,1242,207,20061,6465,1557,24599,11046,4549,26723,13362,5726,5015,196,23,11936,890,115,19518,5412,1094,25050,11260,2910,25559,14418,7209,1985,228,83,15228,3240,1100,22608,11300,5985,28044,19375,12714,30066,24594,19666,1120,82,26,11814,1674,431,20348,7070,2589,25464,13448,6520,28402,20507,13904,1187,45,20,11395,1182,243,20024,6143,1883,25337,12446,5818,28076,19445,12657,5240,491,87,15809,1597,672,22282,9175,4806,24576,16384,9557,23831,14895,11916,5053,766,153,17695,3277,1092,21504,8192,4096,30427,14043,9362,25486,14564,7282,4221,555,111,11980,2995,529,25988,11299,2260,26810,17873,8937,16384,10923,5461,},
+};
+static constexpr uint16_t kCdfBrTok[4][4*2*21*3] = {
+  {18470,12050,8594,20232,13167,8979,24056,17717,13265,26598,21441,17334,28026,23842,20230,28965,25451,22222,31072,29451,27897,18376,12817,10012,16790,9550,5950,20581,13294,8879,23592,17128,12509,25700,20113,15740,27112,22326,18296,30188,27776,25524,20632,14719,11342,18984,12047,8287,21932,15147,10868,24396,18324,13921,26245,20989,16768,27431,22870,19008,29734,26908,24306,16801,9863,6482,19234,12114,8189,23264,16676,12233,25793,20200,15865,27404,22677,18748,28411,24398,20911,30262,27834,25550,9736,3953,1832,13228,6064,3049,17610,9799,5671,21360,13903,9118,23883,17320,12518,25660,19915,15352,28537,24727,21288,12945,6278,3612,13878,6839,3836,17108,9277,5335,20621,12992,8280,23040,15994,11119,24849,18491,13702,27328,22598,18583,18362,11906,8354,20944,13861,9659,24511,18375,13965,26908,22021,17990,28293,24282,20784,29162,25814,22725,31032,29358,27720,18338,12722,9886,17175,9869,6059,20666,13400,8957,23709,17184,12506,25769,20165,15720,27084,22271,18215,29946,27330,24906,16983,11183,8409,14421,7539,4502,17794,10281,6379,21345,14087,9497,23905,17418,12760,25615,19916,15490,29061,25732,22786,17308,11072,7299,20598,13519,9577,24045,17741,13436,26340,21064,16894,27846,23476,19716,28629,25073,21758,30477,28260,26170,12912,5848,2940,14845,7479,3976,18490,10800,6471,21858,14632,9818,24345,17953,13141,25997,20485,15994,28694,25018,21687,12916,6694,4096,13397,6658,3779,16503,8895,5105,20010,12390,7816,22673,15670,10807,24518,18140,13317,27563,23023,19146,22205,16535,13005,22974,16746,12964,26018,20823,17009,27805,23582,20016,28923,25333,22141,29717,26683,23934,31457,30172,28938,21522,16364,13079,20453,13857,10037,22211,15673,11479,24632,18762,14519,26420,21294,17203,27572,23113,19368,30419,28242,26181,19431,14038,11199,13462,6697,3886,16816,9228,5514,20359,12834,8338,23008,16062,11379,24764,18548,13950,28630,24974,21807,21898,16084,11819,23104,17538,14088,25882,20659,17360,27943,23868,20463,29138,25606,22454,29732,26339,23381,31097,29472,27828,18949,13609,9742,20784,13660,9648,22078,15558,11105,24784,18614,14435,25900,20474,16644,27494,23774,19900,29780,26997,24344,13032,6121,3627,13835,6698,3784,16989,9720,5568,20130,12707,8236,22076,15223,10548,23551,17517,12714,27690,23484,20174,30437,29106,27524,29877,27997,26623,28170,25145,23039,29248,25923,23569,29351,26649,23444,30167,27356,25383,32168,31595,31024,25096,19482,15299,28536,24976,21975,29853,27451,25371,30450,28412,26616,30641,28768,27214,30918,29290,27493,31791,30835,29925,14488,8381,4779,16916,10097,6583,18923,11817,7979,21713,14802,10639,23630,17346,12967,25314,19623,15312,29398,26375,23755,26926,23539,21930,30455,29277,28492,29770,26664,25272,30348,25321,22900,29734,24273,21845,28692,23831,21793,31682,30398,29469,23054,15514,12324,24225,19070,15645,27850,23761,20858,28639,25236,22215,30404,27235,24710,30934,29222,27205,31295,29860,28635,17363,11575,7149,17077,10816,6207,19806,13574,8603,22496,14913,10639,24180,17498,12050,24086,18099,13268,27898,23132,19563,},
+  {17773,11427,8019,19610,12479,8167,23827,17442,12892,26471,21227,16961,27951,23739,19992,29037,25495,22141,30921,29151,27414,18296,13109,10425,15962,8606,5235,19868,12364,8055,23357,16656,11971,25712,20071,15620,27224,22429,18308,29814,27064,24449,20304,14697,11414,17286,10240,6734,20698,13499,9144,23815,17362,12662,25741,20038,15548,26881,21855,17628,28975,25490,22321,17197,10536,7019,18262,11193,7394,22579,15679,11199,25452,19467,14853,26985,21856,17578,28008,23613,19680,29775,26802,23994,9344,3865,1990,11993,5102,2478,16294,8358,4469,20297,12588,7781,23358,16281,11329,25232,19154,14239,27720,23182,19219,11678,5478,3012,11972,5366,2742,14949,7283,3799,18908,10859,6306,21766,14274,9239,23815,16839,11871,26320,20850,16314,16769,10560,7319,19718,12780,8646,24174,17904,13390,26735,21689,17530,28214,24085,20421,29096,25629,22431,30868,28997,27192,16980,11428,8819,15943,8533,5010,19895,12366,7958,23178,16405,11674,25416,19559,15035,26808,21779,17584,29536,26534,23761,17007,12052,9544,13450,6779,4009,17239,9674,5839,21106,13779,9127,23813,17200,12402,25487,19662,15060,28520,24709,21328,17869,11551,8265,19249,12485,8721,23339,16802,12403,26068,20413,16116,27680,23064,19052,28525,24614,21037,30066,27404,24907,10023,4380,2314,12533,5622,2846,16872,9053,5131,20928,13418,8637,23646,16836,11888,25280,19187,14406,27654,23200,19398,11923,6215,3836,11787,5396,2884,14987,7433,3983,19008,11060,6471,21793,14353,9403,23723,16979,12082,26638,21569,17345,19219,13044,9610,20924,14386,10522,24849,19149,14995,27282,22625,18822,28602,24785,21444,29404,26262,23341,31170,29608,28094,17487,11789,8987,17829,10649,6816,21405,14361,9956,24159,17911,13398,26031,20584,16288,27262,22505,18506,29778,26982,24388,12519,7515,5351,11698,5250,2767,15914,8299,4694,19904,12282,7768,22806,15790,10990,24694,18430,13720,28274,24289,20862,18808,13151,9939,21618,15427,11540,25618,19804,15578,27437,22766,18901,28601,25024,21711,29288,26139,23122,30885,28984,27082,14016,7108,3856,15800,8182,4738,19248,11713,7455,22315,15142,10488,24382,18263,13652,26026,20173,15760,28495,24628,21269,10648,4941,2535,12205,5410,2873,15692,8124,4615,19406,11826,7459,21974,14803,10073,23754,17116,12449,27060,22256,18271,27063,21838,17043,24822,20003,16653,25967,20645,16542,27306,22633,18568,28579,24757,21261,29577,26539,23360,31711,30631,29556,22750,15701,11277,25388,20186,16315,26700,21923,18429,27670,23570,20213,28456,24758,21649,29068,25802,22987,31075,29442,27881,14011,7838,4994,15120,8172,4951,18061,10716,6742,21048,13916,9476,23411,16816,12243,24958,19015,14558,28889,25435,22440,24490,19526,16846,22221,16901,13849,23662,16926,12159,25935,19761,15550,27957,23056,18845,28783,25416,21640,31080,29310,27506,19817,10907,6258,22980,16724,12492,26459,21524,17898,27585,23419,20202,28379,24539,21276,29135,25823,22148,29168,25921,22861,11020,4631,2513,13332,6187,3208,16409,8567,4815,18807,11075,6897,21224,14082,9446,23396,16306,11816,26630,21558,17378,},
+  {16630,10545,7259,17421,10338,6436,23154,16032,11436,26168,20493,15861,27957,23344,19221,29020,24959,21348,30514,28181,25878,17572,12484,9591,14451,7299,4317,18850,11117,6926,22716,15618,10773,25269,19138,14181,26610,21351,16765,28754,24983,21516,17720,11701,8384,14566,7422,4215,18466,10749,6412,21929,14629,9602,24053,17024,11962,25232,19192,14224,27355,22433,18270,15374,8267,4873,16879,9348,5583,21207,13635,8898,24483,17956,12924,26272,20725,16218,27997,23194,19091,29165,25938,22624,11112,5064,2568,11444,4853,2257,15441,7432,3771,19351,11387,6735,22636,15343,10430,24188,17752,13135,27074,21291,16357,8652,2988,1318,8915,3073,1177,12683,5154,2340,17442,8433,4193,20954,13296,7958,22547,14157,8001,25079,18210,12447,16554,10388,6998,18555,11464,7473,23555,16945,12313,26373,21010,16629,27989,23581,19702,28947,25267,21815,30475,28201,25973,16909,11485,8948,14364,7166,4042,18443,10788,6562,22099,14831,10048,24471,18126,13321,26022,20379,15875,28444,24517,20998,16236,11137,8293,12101,5618,3100,16040,8258,4593,19907,12123,7436,22692,15407,10351,24373,17828,12805,27037,22085,17856,18335,11613,7830,18110,11052,7223,22845,15944,11211,25786,19716,15047,27349,22265,17718,27916,23606,19754,29497,26373,23138,10558,4935,2659,12018,5400,2947,15874,7940,4195,19521,11492,7011,22730,15503,10205,24181,17821,12441,27123,21397,17516,10741,5242,3054,9670,3622,1547,12882,5427,2496,17159,9021,4722,20775,12703,7829,23131,14501,9097,25143,18967,13624,18330,11970,8679,20147,13565,9671,24591,18643,14366,27094,22267,18312,28532,24529,21035,29321,26018,22962,30782,28818,26904,16560,10669,7838,16231,8743,5183,19988,12387,7901,23001,16156,11352,25082,19030,14370,26435,21154,16804,28827,25197,21932,9949,5346,3566,10544,4254,2047,15108,7335,3855,19194,11286,6766,22139,14791,9830,24156,17470,12503,27161,22277,18172,19199,12968,9562,19640,12844,8899,24439,17927,13365,26638,21792,17711,28086,23929,20250,29112,25359,22180,30191,27669,25356,10341,4084,2183,11855,5018,2629,16928,8659,4934,20460,12739,8199,22552,15983,11310,24459,18565,13655,26725,21600,17461,9602,3867,1770,10869,4363,2017,14355,6677,3325,17535,9654,5416,20085,12296,7480,22066,14509,9359,24643,18304,13542,23728,17982,14408,22789,17050,13353,24855,18850,14457,26909,21879,17584,28175,24091,20258,28948,25372,21977,31038,29297,27576,20965,14403,10059,21349,14710,10543,23350,16994,12525,25229,19443,15111,26535,21451,17384,27631,23112,19223,29791,26994,24419,11561,5522,3128,13221,6190,3271,16599,8897,5078,19948,12310,7750,22544,15436,10554,24242,17720,12884,27731,23358,19650,20429,15439,12628,19263,12873,9543,22921,15824,11204,25488,19512,14420,28056,22759,18314,28407,24854,20291,29898,27140,24773,12707,7264,4242,17533,9890,6623,19783,12810,8613,22986,16127,11365,23312,16408,12008,25913,19828,14211,27107,22204,17766,7112,2166,874,10198,3661,1676,13851,6345,3227,16828,9119,5014,19965,12187,7549,21686,14073,9392,24829,18395,13763,},
+  {14453,8479,5217,15914,8700,4933,22628,14841,9595,26046,19786,14501,28107,22942,18062,28936,24603,20474,29973,26670,23523,15623,9442,6096,12035,5088,2460,16736,8307,4222,21115,12675,7687,23478,16339,10682,24972,18170,12786,26266,20390,15327,11087,5036,2448,10379,3724,1507,13741,6037,2681,18029,9013,4144,21410,11990,7257,21773,14695,8578,23606,17778,12151,11343,4816,2380,14706,6930,3734,20812,12887,7960,25050,17768,11788,27066,21514,16625,27870,23680,15904,29089,25992,20861,9474,2608,1105,8371,2872,932,13523,5640,2175,19566,12943,6364,21190,13471,8811,24695,19471,11398,27307,21845,13023,5401,2247,834,7864,2097,828,9693,4308,1469,18368,9110,2351,18883,8886,4443,18022,9830,4915,27307,16384,5461,14494,7955,4878,17231,9619,5765,23319,16028,10941,26068,20270,15507,27780,22902,18570,28532,24621,20866,29901,26908,24114,15644,9597,6667,12372,5291,2620,16195,8139,4276,20019,11922,7094,22535,14890,9950,24243,17436,12405,26485,21136,16513,12302,6257,3482,9709,3594,1577,13287,5505,2527,17310,9137,4631,20352,12160,7075,22507,14757,9507,24752,18113,13102,15152,8182,4656,16959,9469,5613,22001,13878,8975,25041,18513,13903,26639,20842,15886,28286,23064,17907,29491,25316,21246,9812,4217,2038,10044,3831,1807,14301,6444,3188,19534,12055,7119,21587,15176,10287,24477,14410,8192,25200,20887,17784,7820,3767,1621,7094,2149,617,11927,5975,3165,18099,8412,4102,21434,9175,4549,23846,18006,9895,24467,19224,12233,15655,9035,5687,18629,11362,7316,24216,17766,12992,26897,21648,17390,28313,24152,20515,29299,25858,22382,30513,28215,25986,14544,8392,5715,13478,6058,3154,17832,9777,5584,21530,13817,9006,23982,17151,12180,25451,19540,14765,27667,23256,19275,10129,4546,2558,9552,3437,1461,13693,6006,2873,17754,9655,5311,20830,12911,8016,22826,15488,10486,25601,19624,15016,16948,10030,6280,19238,11883,7552,24373,17238,12316,26194,20447,16388,27415,22349,18200,28155,24322,20387,29328,25610,22865,8521,3717,1544,10650,4710,2399,16270,8000,4379,19848,11593,6631,22038,14149,7416,22581,16489,9977,23458,18137,10641,7798,2210,711,7967,2826,1070,10336,4315,1913,13714,7088,3188,18376,9732,4659,20273,11821,6118,20326,12442,6554,20606,13983,10120,20019,13071,8962,24188,17471,12422,26599,21019,16225,27932,23377,19320,28947,25057,21155,30540,28167,25698,16449,8043,4488,17070,9491,5600,20042,12400,7721,22856,15753,10792,24880,18548,13589,25991,20484,15750,28276,24178,20516,9519,3864,1821,11718,4860,2256,15328,7428,3819,18709,10750,6227,21480,13865,8870,23357,16426,11340,26490,21180,16824,18787,12701,9542,15846,9188,5985,21763,13729,8281,25379,18550,12970,27170,21263,15562,26678,21555,17109,28948,25397,22649,11686,5843,3093,11506,4141,1640,14376,6314,2331,17898,9858,5672,20148,13284,7860,23478,16215,9966,26100,18480,12764,5064,1713,819,8059,2790,980,11100,3504,1111,14473,5800,2694,16369,8346,3455,18421,9742,4664,20398,12962,8291,},
+};
+static constexpr uint16_t kCdfEobHiBit[4][9*9] = {
+  {15807,15545,25147,16384,16384,16384,16384,16384,16384,13699,10243,19391,16384,16384,16384,16384,16384,16384,12367,15743,19923,19895,18674,16384,16384,16384,16384,12087,12067,17518,17751,17840,16384,16384,16384,16384,8863,15574,16598,15073,18942,16958,20732,16384,16384,8809,11969,13747,16565,14882,18624,20758,16384,16384,5369,16441,14697,13184,12047,14336,13208,22618,23963,7836,11935,20741,16098,12854,17662,15106,18985,4012,9362,10923,14336,16384,15672,20207,15448,10373,11398,},
+  {15297,12545,21411,16384,16384,16384,16384,16384,16384,12433,11101,17950,16384,16384,16384,16384,16384,16384,12338,12106,17401,15798,18111,16384,16384,16384,16384,10651,10740,14118,16726,16883,16384,16384,16384,16384,10359,11756,17118,15373,17299,12563,13257,16384,16384,8548,10288,15031,13852,13500,14356,13924,16384,16384,6777,12454,15037,13090,14119,15461,10970,15219,17138,6183,11299,12336,15033,13488,17533,12471,10297,3771,6163,21464,16042,16208,11902,9244,12890,19299,9684,},
+  {13785,12256,17883,16384,16384,16384,16384,16384,16384,12678,13324,15482,16384,16384,16384,16384,16384,16384,13629,11281,13809,11858,13679,16384,16384,16384,16384,12232,12104,12143,13645,17906,16384,16384,16384,16384,12935,11266,15283,12501,14415,9439,11290,16384,16384,10727,9334,12767,12214,11817,12623,17206,16384,16384,9456,11161,16242,13811,14734,13834,8521,15847,15688,6189,7858,14131,12968,12380,22881,17126,2570,8047,5770,16031,14930,13846,13253,14132,15435,16992,10110,},
+  {12591,11979,12506,16384,16384,16384,16384,16384,16384,11352,11913,9358,16384,16384,16384,16384,16384,16384,12530,11711,13609,10431,12609,16384,16384,16384,16384,12643,12209,11061,10472,15435,16384,16384,16384,16384,12827,12241,11298,10281,13210,10414,12437,16384,16384,10016,7762,10693,11192,15028,11078,13557,16384,16384,11326,10410,14265,12477,12823,11474,11590,13368,22212,8120,7819,12060,8863,12267,23210,23345,2403,13515,6704,10670,13155,12243,15173,16150,12271,13779,17255,},
+};
+static constexpr uint16_t kCdfTxbSkip[4][5*13] = {
+  {919,26876,20656,10833,12479,5295,281,25114,13295,2784,22807,2526,651,1220,31219,22638,16112,14177,6460,231,27365,14672,2765,16384,16384,16384,2811,27377,14729,9202,10337,6946,571,28990,17432,3787,16384,16384,16384,14848,30950,25486,7495,21845,1214,144,31402,17140,2306,32622,27636,1111,26460,32651,31130,30607,16384,21845,2521,16384,16384,16384,16384,16384,16384,},
+  {2397,25198,19613,12017,11799,5701,755,27273,14826,4488,16384,16384,16384,986,30932,22079,15164,11146,5250,369,28349,16474,4423,16384,16384,16384,867,22457,14721,7962,9480,4854,472,28553,17012,4427,16384,16384,16384,6042,31723,21065,12178,14214,6798,830,27185,11455,3378,32127,10503,1316,6184,32580,23921,8249,9830,2185,160,16384,16384,16384,16384,16384,16384,},
+  {3154,23700,19844,13230,15031,8149,2126,28649,16742,7111,16384,16384,16384,811,29538,21615,14645,12625,6232,782,29718,18165,7613,16384,16384,16384,405,22076,13678,8411,8326,4456,599,29120,17078,5953,16384,16384,16384,2099,28936,21105,13879,12986,9455,1438,27644,14049,4300,29686,11786,3325,4195,29585,14966,6791,6091,4936,381,16384,16384,16384,16384,16384,16384,},
+  {5881,26039,22407,15326,17723,10290,3696,30055,20907,11995,16384,16384,16384,865,30724,25240,18150,16586,8600,1731,29982,21574,12613,16384,16384,16384,258,24338,15450,8614,9094,3979,629,29328,19651,10066,16384,16384,16384,1097,30712,21022,15916,14133,8053,1284,28112,16694,8064,30962,18123,7432,1229,24335,12192,4864,4916,2742,327,16384,16384,16384,16384,16384,16384,},
+};
 
 struct Av1CdfContext {
-    // 5 size levels (8x8, 16x16, 32x32, 64x64, 128x128) x 4 contexts = 20
-    uint16_t partition_cdf[20][11]{};
-    uint16_t kf_y_mode_cdf[13][13][14]{};
-    uint16_t y_mode_cdf[4][14]{};
-    uint16_t uv_mode_cdf[2][13][15]{};
-    uint16_t angle_delta_cdf[8][8]{};
-    uint16_t skip_cdf[3][3]{};
-    uint16_t is_inter_cdf[4][3]{};
-    uint16_t comp_mode_cdf[5][3]{};
-    uint16_t single_ref_cdf[3][3][3]{};
-    uint16_t comp_ref_cdf[3][3]{};
-    uint16_t newmv_cdf[6][3]{};
-    uint16_t zeromv_cdf[2][3]{};
-    uint16_t refmv_cdf[6][3]{};
-    uint16_t tx_size_8x8_cdf[2][3]{};
-    uint16_t tx_size_16x16_cdf[2][4]{};
-    uint16_t tx_size_32x32_cdf[2][5]{};
-    uint16_t cdef_idx_cdf[9]{};
+    uint16_t uv_mode[2][13][14]{};
+    uint16_t partition[5][4][10]{};
+    uint16_t cfl_alpha[6][16]{};
+    uint16_t txtp_inter1[2][16]{};
+    uint16_t txtp_inter2[12]{};
+    uint16_t txtp_intra1[2][13][7]{};
+    uint16_t txtp_intra2[3][13][5]{};
+    uint16_t cfl_sign[8]{};
+    uint16_t angle_delta[8][7]{};
+    uint16_t filter_intra[5]{};
+    uint16_t seg_id[3][8]{};
+    uint16_t pal_sz[2][7][7]{};
+    uint16_t color_map[2][7][5][8]{};
+    uint16_t txsz[4][3][3]{};
+    uint16_t delta_q[4]{};
+    uint16_t delta_lf[5][4]{};
+    uint16_t restore_switchable[3]{};
+    uint16_t restore_wiener[2]{};
+    uint16_t restore_sgrproj[2]{};
+    uint16_t txtp_inter3[4][2]{};
+    uint16_t use_filter_intra[15][2]{};
+    uint16_t txpart[7][3][2]{};
+    uint16_t skip[3][2]{};
+    uint16_t pal_y[7][3][2]{};
+    uint16_t pal_uv[2][2]{};
+    uint16_t dc_sign[2][3][2]{};
+    uint16_t intrabc[2]{};
+    uint16_t y_mode[4][13]{};
+    uint16_t kf_y_mode[5][5][13]{};
+    uint16_t intra[4][2]{};
+    uint16_t comp[5][2]{};
+    uint16_t ref[6][3][2]{};
+    uint16_t newmv[6][2]{};
+    uint16_t globalmv[2][2]{};
+    uint16_t refmv[6][2]{};
+    uint16_t seg_pred[3][2]{};
 
-    // Coefficient CDFs
-    uint16_t txb_skip_cdf[5][13][3]{};
-    uint16_t eob_pt_16_cdf[2][2][6]{};
-    uint16_t eob_pt_32_cdf[2][2][7]{};
-    uint16_t eob_pt_64_cdf[2][2][8]{};
-    uint16_t eob_pt_128_cdf[2][2][9]{};
-    uint16_t eob_pt_256_cdf[2][2][10]{};
-    uint16_t eob_pt_512_cdf[2][11]{};
-    uint16_t eob_pt_1024_cdf[2][12]{};
-    uint16_t eob_extra_cdf[5][2][9][3]{};
-    uint16_t coeff_base_eob_cdf[5][2][4][4]{};
-    uint16_t coeff_base_cdf[5][2][42][5]{};
-    uint16_t coeff_br_cdf[5][2][21][5]{};
-    uint16_t dc_sign_cdf[2][3][3]{};
+    uint16_t mv_joint[4]{};
+    uint16_t mv_class[2][11]{};
+    uint16_t mv_sign[2][2]{};
+    uint16_t mv_class0[2][2]{};
+    uint16_t mv_class0_fp[2][2][4]{};
+    uint16_t mv_class0_hp[2][2]{};
+    uint16_t mv_classN[2][10][2]{};
+    uint16_t mv_classN_fp[2][4]{};
+    uint16_t mv_classN_hp[2][2]{};
 
-    // MV CDFs
-    uint16_t mv_joint_cdf[5]{};
-    uint16_t mv_sign_cdf[2][3]{};
-    uint16_t mv_class_cdf[2][12]{};
-    uint16_t mv_class0_bit_cdf[2][3]{};
-    uint16_t mv_bits_cdf[2][10][3]{};
-    uint16_t mv_class0_fr_cdf[2][2][5]{};
-    uint16_t mv_fr_cdf[2][5]{};
-    uint16_t mv_class0_hp_cdf[2][3]{};
-    uint16_t mv_hp_cdf[2][3]{};
+    uint16_t eob_bin_16[2][2][5]{};
+    uint16_t eob_bin_32[2][2][6]{};
+    uint16_t eob_bin_64[2][2][7]{};
+    uint16_t eob_bin_128[2][2][8]{};
+    uint16_t eob_bin_256[2][2][9]{};
+    uint16_t eob_bin_512[2][10]{};
+    uint16_t eob_bin_1024[2][11]{};
+    uint16_t eob_base_tok[9][4][3]{};
+    uint16_t base_tok_2d[9][26][4]{};
+    uint16_t base_tok_1d[6][15][4]{};
+    uint16_t br_tok[4][2][21][4]{};
+    uint16_t eob_hi_bit[9][9][2]{};
+    uint16_t txb_skip[5][13][2]{};
 
-    void init_non_coeff_cdfs() {
-        for (int s = 0; s < 5; ++s) {
-            const int nsyms = (s == 0) ? 4 : ((s == 4) ? 8 : 10);
-            for (int c = 0; c < 4; ++c) {
-                init_uniform_cdf(partition_cdf[s * 4 + c], nsyms, (s == 0) ? 8000 : -1500);
-            }
-        }
-        for (int a = 0; a < 13; ++a)
-            for (int l = 0; l < 13; ++l)
-                init_uniform_cdf(kf_y_mode_cdf[a][l], 13, 6000);
-        for (int g = 0; g < 4; ++g) init_uniform_cdf(y_mode_cdf[g], 13, 5000);
-        for (int cfl = 0; cfl < 2; ++cfl)
-            for (int ym = 0; ym < 13; ++ym)
-                init_uniform_cdf(uv_mode_cdf[cfl][ym], cfl ? 14 : 13, 6000);
-        for (int i = 0; i < 8; ++i) init_uniform_cdf(angle_delta_cdf[i], 7, 0);
-        for (int i = 0; i < 3; ++i) init_uniform_cdf(skip_cdf[i], 2, (i == 0) ? 10000 : ((i == 2) ? -8000 : 0));
-        for (int i = 0; i < 4; ++i) init_uniform_cdf(is_inter_cdf[i], 2, -6000 + i * 3500);
-        for (int i = 0; i < 5; ++i) init_uniform_cdf(comp_mode_cdf[i], 2, 10000 - i * 4000);
-        for (int i = 0; i < 3; ++i)
-            for (int j = 0; j < 3; ++j) init_uniform_cdf(single_ref_cdf[i][j], 2, 4000);
-        for (int i = 0; i < 3; ++i) init_uniform_cdf(comp_ref_cdf[i], 2, 0);
-        for (int i = 0; i < 6; ++i) { init_uniform_cdf(newmv_cdf[i], 2, 4000); init_uniform_cdf(refmv_cdf[i], 2, 4000); }
-        for (int i = 0; i < 2; ++i) init_uniform_cdf(zeromv_cdf[i], 2, 6000);
-        for (int i = 0; i < 2; ++i) {
-            init_uniform_cdf(tx_size_8x8_cdf[i], 2, 0);
-            init_uniform_cdf(tx_size_16x16_cdf[i], 3, 0);
-            init_uniform_cdf(tx_size_32x32_cdf[i], 4, 0);
-        }
-        init_uniform_cdf(cdef_idx_cdf, 8, 0);
-
-        init_uniform_cdf(mv_joint_cdf, 4, 4000);
-        for (int c = 0; c < 2; ++c) {
-            init_uniform_cdf(mv_sign_cdf[c], 2, 0);
-            init_uniform_cdf(mv_class_cdf[c], 11, 14000);
-            init_uniform_cdf(mv_class0_bit_cdf[c], 2, 6000);
-            for (int b = 0; b < 10; ++b) init_uniform_cdf(mv_bits_cdf[c][b], 2, 0);
-            for (int d = 0; d < 2; ++d) init_uniform_cdf(mv_class0_fr_cdf[c][d], 4, 4000);
-            init_uniform_cdf(mv_fr_cdf[c], 4, 0);
-            init_uniform_cdf(mv_class0_hp_cdf[c], 2, 2000);
-            init_uniform_cdf(mv_hp_cdf[c], 2, 0);
+    template <size_t DstStride>
+    static void load_cdfs(uint16_t (*dst)[DstStride], const uint16_t* src, int count, int keep) {
+        for (int i = 0; i < count; ++i) {
+            for (int j = 0; j < keep; ++j) dst[i][j] = src[i * keep + j];
+            for (size_t j = static_cast<size_t>(keep); j < DstStride; ++j) dst[i][j] = 0;
         }
     }
 
-    void init_coeff_cdfs(int qctx) {
-        const int skip_bias = (qctx >= 2) ? 6000 : -2000;
-        for (int ts = 0; ts < 5; ++ts) {
-            for (int c = 0; c < 13; ++c) init_uniform_cdf(txb_skip_cdf[ts][c], 2, skip_bias);
-            for (int pt = 0; pt < 2; ++pt) {
-                for (int b = 0; b < 9; ++b) init_uniform_cdf(eob_extra_cdf[ts][pt][b], 2, 4000);
-                for (int c = 0; c < 4; ++c) init_uniform_cdf(coeff_base_eob_cdf[ts][pt][c], 3, 12000);
-                for (int c = 0; c < 42; ++c) init_uniform_cdf(coeff_base_cdf[ts][pt][c], 4, 16000);
-                for (int c = 0; c < 21; ++c) init_uniform_cdf(coeff_br_cdf[ts][pt][c], 4, 14000);
+    void init_non_coeff_cdfs() {
+        load_cdfs(reinterpret_cast<uint16_t(*)[14]>(uv_mode), kCdfUvMode, 26, 13);
+        load_cdfs(reinterpret_cast<uint16_t(*)[10]>(partition), kCdfPartition, 20, 9);
+        load_cdfs(cfl_alpha, kCdfCflAlpha, 6, 15);
+        load_cdfs(txtp_inter1, kCdfTxtpInter1, 2, 15);
+        load_cdfs(reinterpret_cast<uint16_t(*)[12]>(&txtp_inter2), kCdfTxtpInter2, 1, 11);
+        load_cdfs(reinterpret_cast<uint16_t(*)[7]>(txtp_intra1), kCdfTxtpIntra1, 26, 6);
+        load_cdfs(reinterpret_cast<uint16_t(*)[5]>(txtp_intra2), kCdfTxtpIntra2, 39, 4);
+        load_cdfs(reinterpret_cast<uint16_t(*)[8]>(&cfl_sign), kCdfCflSign, 1, 7);
+        load_cdfs(angle_delta, kCdfAngleDelta, 8, 6);
+        load_cdfs(reinterpret_cast<uint16_t(*)[5]>(&filter_intra), kCdfFilterIntra, 1, 4);
+        load_cdfs(seg_id, kCdfSegId, 3, 7);
+        load_cdfs(reinterpret_cast<uint16_t(*)[7]>(pal_sz), kCdfPalSz, 14, 6);
+        load_cdfs(reinterpret_cast<uint16_t(*)[8]>(color_map), kCdfColorMap, 70, 7);
+        load_cdfs(reinterpret_cast<uint16_t(*)[3]>(txsz), kCdfTxSz, 12, 2);
+        load_cdfs(reinterpret_cast<uint16_t(*)[4]>(&delta_q), kCdfDeltaQ, 1, 3);
+        load_cdfs(delta_lf, kCdfDeltaLf, 5, 3);
+        load_cdfs(reinterpret_cast<uint16_t(*)[3]>(&restore_switchable), kCdfRestoreSw, 1, 2);
+        restore_wiener[0] = kCdfRestoreWien[0]; restore_wiener[1] = 0;
+        restore_sgrproj[0] = kCdfRestoreSgr[0]; restore_sgrproj[1] = 0;
+        load_cdfs(txtp_inter3, kCdfTxtpInter3, 4, 1);
+        load_cdfs(use_filter_intra, kCdfUseFiltIntra, 15, 1);
+        load_cdfs(reinterpret_cast<uint16_t(*)[2]>(txpart), kCdfTxPart, 21, 1);
+        load_cdfs(skip, kCdfSkip, 3, 1);
+        load_cdfs(reinterpret_cast<uint16_t(*)[2]>(pal_y), kCdfPalY, 21, 1);
+        load_cdfs(pal_uv, kCdfPalUv, 2, 1);
+        load_cdfs(reinterpret_cast<uint16_t(*)[2]>(dc_sign), kCdfDcSign, 6, 1);
+        intrabc[0] = kCdfIntrabc[0]; intrabc[1] = 0;
+        load_cdfs(y_mode, kCdfYMode, 4, 12);
+        load_cdfs(reinterpret_cast<uint16_t(*)[13]>(kf_y_mode), kCdfKfYMode, 25, 12);
+        load_cdfs(intra, kCdfIntra, 4, 1);
+        load_cdfs(comp, kCdfComp, 5, 1);
+        load_cdfs(reinterpret_cast<uint16_t(*)[2]>(ref), kCdfRef, 18, 1);
+        load_cdfs(newmv, kCdfNewMv, 6, 1);
+        load_cdfs(globalmv, kCdfGlobalMv, 2, 1);
+        load_cdfs(refmv, kCdfRefMv, 6, 1);
+        load_cdfs(seg_pred, kCdfSegPred, 3, 1);
+
+        load_cdfs(reinterpret_cast<uint16_t(*)[4]>(&mv_joint), kCdfMvJoint, 1, 3);
+        for (int c = 0; c < 2; ++c) {
+            for (int j = 0; j < 10; ++j) mv_class[c][j] = kCdfMvClass[j];
+            mv_class[c][10] = 0;
+            mv_sign[c][0] = kCdfMvSign[0]; mv_sign[c][1] = 0;
+            mv_class0[c][0] = kCdfMvClass0[0]; mv_class0[c][1] = 0;
+            load_cdfs(mv_class0_fp[c], kCdfMvClass0Fp, 2, 3);
+            mv_class0_hp[c][0] = kCdfMvClass0Hp[0]; mv_class0_hp[c][1] = 0;
+            load_cdfs(mv_classN[c], kCdfMvClassN, 10, 1);
+            for (int j = 0; j < 3; ++j) mv_classN_fp[c][j] = kCdfMvClassNFp[j];
+            mv_classN_fp[c][3] = 0;
+            mv_classN_hp[c][0] = kCdfMvClassNHp[0]; mv_classN_hp[c][1] = 0;
+        }
+    }
+
+    void init_coeff_cdfs(int qcat) {
+        const int q = std::clamp(qcat, 0, 3);
+        load_cdfs(reinterpret_cast<uint16_t(*)[5]>(eob_bin_16), kCdfEob16[q], 4, 4);
+        load_cdfs(reinterpret_cast<uint16_t(*)[6]>(eob_bin_32), kCdfEob32[q], 4, 5);
+        load_cdfs(reinterpret_cast<uint16_t(*)[7]>(eob_bin_64), kCdfEob64[q], 4, 6);
+        load_cdfs(reinterpret_cast<uint16_t(*)[8]>(eob_bin_128), kCdfEob128[q], 4, 7);
+        load_cdfs(reinterpret_cast<uint16_t(*)[9]>(eob_bin_256), kCdfEob256[q], 4, 8);
+        load_cdfs(eob_bin_512, kCdfEob512[q], 2, 9);
+        load_cdfs(eob_bin_1024, kCdfEob1024[q], 2, 10);
+        load_cdfs(reinterpret_cast<uint16_t(*)[3]>(eob_base_tok), kCdfEobBaseTok[q], 36, 2);
+        load_cdfs(reinterpret_cast<uint16_t(*)[4]>(base_tok_2d), kCdfBaseTok2d[q], 234, 3);
+        load_cdfs(reinterpret_cast<uint16_t(*)[4]>(base_tok_1d), kCdfBaseTok1d[q], 90, 3);
+        load_cdfs(reinterpret_cast<uint16_t(*)[4]>(br_tok), kCdfBrTok[q], 168, 3);
+        load_cdfs(reinterpret_cast<uint16_t(*)[2]>(eob_hi_bit), kCdfEobHiBit[q], 81, 1);
+        load_cdfs(reinterpret_cast<uint16_t(*)[2]>(txb_skip), kCdfTxbSkip[q], 65, 1);
+    }
+};
+
+// ============================================================================
+// AV1 Spec §7.12.3 Exact Quantization Matrices (Exp-Golomb packed)
+// ============================================================================
+static constexpr uint8_t kAv1QmPacked[17223] = {
+    0x85,0xc1,0xe8,0x31,0x06,0x26,0x08,0x01,0x5c,0xc0,0x65,0x38,0x5c,0x2e,0x13,0x0e,0x90,0x70,0x2b,0x20,0x27,0x84,0xc1,0xc8,
+    0x2f,0x05,0xa6,0x08,0x01,0x3c,0x80,0x59,0x61,0x90,0xb8,0x44,0x36,0x61,0x40,0xa4,0x80,0x96,0x34,0x19,0x82,0xf0,0x4a,0x61,
+    0x00,0x47,0x20,0x13,0xe1,0xb0,0x88,0x54,0x2a,0x85,0x02,0x54,0x08,0xe2,0xc1,0x58,0x2f,0x04,0x66,0x10,0x0f,0x60,0x47,0x86,
+    0xc6,0x85,0x42,0x68,0x40,0x21,0x82,0x19,0x41,0x38,0x2d,0x0f,0x88,0x14,0x0d,0xc4,0x83,0x98,0x74,0xe1,0x31,0xe8,0x81,0xf6,
+    0x1b,0x94,0x3e,0x0b,0xc3,0xa6,0x10,0x0b,0x4e,0x0f,0x61,0xd6,0x15,0x1f,0x10,0x19,0x38,0x76,0xc3,0x20,0x8c,0x6c,0x40,0x29,
+    0x38,0x2b,0x41,0x71,0x63,0x46,0x98,0x81,0x72,0x85,0xec,0x26,0x1b,0x16,0x88,0x08,0xd8,0x23,0x41,0x51,0x62,0xc7,0x8a,0x20,
+    0x55,0x84,0xf1,0xa1,0xb3,0xa1,0x01,0xd6,0x08,0xd0,0xf0,0x99,0x42,0x61,0x42,0x04,0x4e,0x13,0xce,0x11,0x2c,0x81,0x78,0x5d,
+    0x0d,0x0a,0xc7,0x8e,0x20,0xd2,0x8d,0xca,0x25,0xe2,0x4a,0x13,0x47,0x08,0x8b,0x16,0x41,0x07,0x8b,0xe7,0xb4,0x56,0x11,0x4c,
+    0x68,0x44,0xac,0xc3,0x45,0x0b,0x4f,0xdb,0xb5,0x38,0x97,0x62,0x50,0x95,0xb7,0x5b,0x59,0xf6,0xd0,0x95,0xdf,0xd7,0xfe,0x15,
+    0x02,0x18,0x21,0x03,0xa0,0x4c,0x1b,0x82,0x31,0x60,0x84,0x70,0x48,0x10,0x86,0xc5,0x85,0x01,0xc9,0x00,0xa6,0x20,0x60,0xa0,
+    0xd9,0xc1,0xa8,0x50,0x48,0x19,0x41,0xa0,0x48,0x2c,0x04,0x54,0x08,0x43,0x63,0x41,0xa0,0xb0,0x98,0xf0,0xf8,0x4c,0x50,0xc0,
+    0xa8,0x44,0x58,0x48,0x22,0xc1,0x59,0x85,0x0a,0x09,0x94,0x2a,0x38,0xa0,0xa4,0x34,0x28,0x70,0x25,0x85,0x41,0xb8,0x27,0x03,
+    0x70,0x4c,0x16,0x82,0x71,0x21,0xd1,0x81,0x00,0xd8,0x64,0x48,0xe0,0x62,0x80,0x8e,0x85,0x08,0x0c,0x94,0x1a,0x85,0x02,0x20,
+    0x5b,0x05,0x81,0x41,0xc0,0xdd,0x02,0x10,0xa8,0x44,0x19,0x0b,0x1e,0x13,0x0f,0x84,0x44,0x0c,0x09,0x84,0x4e,0x38,0x69,0xc1,
+    0x2c,0x60,0x80,0x9b,0x0b,0x84,0x87,0x82,0x50,0xb0,0xc3,0x07,0x63,0x41,0x88,0x31,0x03,0x60,0x44,0x12,0x82,0xd2,0x86,0xc7,
+    0x0e,0x0d,0x84,0xc6,0x8c,0x05,0x24,0x07,0xa5,0x10,0x28,0x2a,0x50,0x72,0x10,0x0b,0x81,0x44,0x14,0x0c,0x14,0x0a,0x50,0x21,
+    0x1e,0x15,0x06,0x81,0x11,0x21,0x50,0xf8,0xd3,0x0a,0x0a,0x94,0x68,0xa1,0x25,0x04,0x71,0x86,0x08,0xb0,0xb8,0xa1,0x60,0x94,
+    0x28,0x28,0xc1,0x79,0xc1,0x88,0x31,0x03,0x30,0x90,0x56,0x0a,0xca,0x19,0x18,0x38,0x2a,0x11,0x12,0x40,0x46,0x60,0x6e,0x51,
+    0x42,0x02,0xa5,0x06,0x22,0x05,0x81,0x2c,0x10,0x10,0x20,0x1d,0x40,0x84,0x68,0x54,0x1b,0x05,0xce,0x13,0x0f,0x8b,0x30,0x80,
+    0xb9,0x87,0x90,0xf0,0x43,0x1c,0x20,0x26,0x50,0xa8,0x81,0x20,0x8c,0x20,0x41,0x03,0x67,0x04,0x20,0xd4,0x0b,0x42,0x43,0xa0,
+    0xb4,0xa3,0xc4,0x0a,0x08,0x84,0xca,0x40,0xe9,0xc1,0xa9,0x46,0x0a,0x08,0x8f,0x06,0x22,0x04,0x81,0x04,0x2c,0x62,0x8b,0x40,
+    0x84,0xe1,0x70,0x64,0x17,0x85,0x43,0x27,0x31,0x83,0x26,0x16,0x61,0x30,0x43,0x09,0x08,0x09,0x8b,0x0a,0x88,0x38,0x21,0x1c,
+    0x48,0x99,0xc1,0x08,0x31,0x02,0xb0,0x90,0xe8,0x2b,0x28,0xf1,0x02,0x87,0x84,0xd9,0x02,0xe7,0x05,0xac,0x60,0x80,0x98,0x90,
+    0x52,0x61,0x20,0xec,0x20,0x66,0x3d,0x02,0x13,0x85,0x41,0x80,0x5e,0x13,0x0c,0x9c,0xc6,0x0d,0x88,0x12,0x43,0xb0,0xec,0x28,
+    0x40,0x99,0xc2,0x22,0x04,0x87,0x45,0x19,0x8b,0x94,0x26,0x09,0xc1,0xe1,0x42,0x20,0x8d,0x9c,0x82,0x87,0x8d,0x39,0x82,0x27,
+    0x05,0x2c,0x71,0x86,0x8d,0x04,0x22,0x0a,0x0b,0x45,0x19,0x8b,0x41,0x71,0x63,0xc1,0x50,0x5d,0x8d,0x09,0x8b,0x18,0x60,0x4a,
+    0x10,0x39,0x85,0x98,0x36,0xc3,0x48,0x78,0xd1,0xa6,0x61,0x71,0x04,0x89,0xc2,0xa1,0xd0,0x60,0xc2,0x21,0x99,0xcc,0x20,0x69,
+    0x45,0x98,0x6a,0x04,0x31,0x84,0x08,0x9c,0x32,0x43,0x82,0x54,0x22,0x35,0x0f,0x09,0x8b,0x05,0x01,0x11,0x62,0x42,0x21,0x30,
+    0xb1,0x01,0x08,0xa4,0x41,0xe3,0x82,0xe8,0x70,0x80,0x99,0xca,0x41,0x61,0x51,0x04,0x62,0x71,0x61,0xf0,0x50,0xce,0x1b,0x95,
+    0x08,0x16,0x51,0x26,0x3b,0x0b,0xc5,0x21,0xa2,0x42,0xe6,0x28,0x21,0x10,0x68,0xb4,0x3c,0x26,0x70,0x4c,0x13,0x1a,0x51,0x63,
+    0x46,0x18,0x3a,0x20,0xc4,0x0b,0x8e,0x1a,0xcc,0x28,0x58,0xd6,0x61,0x21,0x51,0x84,0x8b,0x4c,0xe1,0x10,0xb3,0x63,0xd9,0x51,
+    0x19,0x4a,0x62,0xb1,0xf2,0x46,0x9c,0x22,0x41,0x21,0xd1,0x46,0x62,0x50,0xf0,0x9b,0x04,0x41,0x31,0xa8,0x48,0xb1,0x44,0x0a,
+    0xa1,0x88,0x22,0x20,0xec,0x48,0x40,0x68,0x93,0x88,0x12,0x11,0x1c,0x42,0x9d,0x32,0x8b,0x1d,0x28,0x96,0xd2,0x6d,0xdc,0x4c,
+    0x8c,0xa5,0x13,0x28,0x54,0x41,0x18,0x94,0x70,0x88,0xd0,0x44,0x24,0x78,0x92,0x9d,0x08,0x1e,0xc8,0x20,0x7c,0x49,0x07,0x88,
+    0x21,0x47,0x88,0x43,0x44,0x12,0x25,0x59,0xcd,0x9d,0xb9,0x1c,0xaa,0xca,0x53,0x59,0x4a,0x98,0x92,0x26,0x35,0x46,0x85,0xc1,
+    0x14,0x78,0x4e,0xca,0x28,0x59,0x62,0x86,0xb1,0xa2,0x84,0xd1,0x85,0xa3,0x1c,0x68,0x81,0x02,0x55,0xd3,0xdb,0x56,0xaf,0x6c,
+    0x92,0xab,0xbe,0xd4,0x49,0x46,0x45,0x96,0xdc,0x8e,0xce,0xce,0xee,0x84,0xd8,0x92,0xa2,0x56,0xd3,0xee,0xbf,0xfb,0x6a,0xeb,
+    0x59,0xcd,0x89,0xed,0x3e,0xdd,0x3c,0xee,0x25,0x75,0xfe,0xf4,0xff,0xff,0xf5,0xff,0xff,0xff,0x6c,0x8d,0xd0,0x6c,0x08,0xe0,
+    0x8c,0x04,0x00,0x4c,0x1f,0x82,0x50,0x3a,0x05,0x41,0xd8,0x7c,0x0d,0x01,0xd0,0x66,0x15,0x38,0x54,0x2c,0x30,0x10,0x86,0xc4,
+    0x06,0x82,0x21,0x98,0x48,0x48,0xf0,0xa8,0x48,0x1a,0xa0,0x28,0x8c,0x30,0x80,0x42,0x60,0xa0,0xa0,0xf8,0xf0,0x48,0x20,0x78,
+    0x23,0x07,0x23,0x98,0x19,0x41,0xc0,0x5a,0x04,0x50,0x4c,0x14,0x0b,0x01,0x14,0x38,0x14,0x18,0x0e,0x50,0x25,0x0e,0x8d,0x02,
+    0x50,0x6c,0x32,0x11,0x07,0x41,0x50,0xa8,0xd0,0x4c,0x34,0x22,0x70,0xf8,0x91,0xc6,0x04,0xf3,0x04,0x82,0x67,0x28,0xe4,0x34,
+    0x22,0x38,0x68,0xb0,0x5a,0x28,0x51,0x83,0x66,0x18,0x20,0x2a,0x50,0x91,0x84,0x84,0xc2,0xe3,0x0a,0x0a,0xc3,0x43,0x90,0x25,
+    0x0a,0x0c,0x18,0x09,0x47,0x0c,0x10,0x1d,0x41,0xb0,0x76,0x0a,0x40,0xf4,0x13,0x06,0xa0,0xa4,0x0d,0xc1,0x50,0x5e,0x09,0x40,
+    0xc8,0x17,0x05,0xa1,0xf3,0x85,0x42,0x41,0x00,0xc8,0x64,0x50,0xe1,0xe1,0x96,0x14,0x61,0x71,0xa3,0x81,0x6b,0x02,0x19,0x0c,
+    0x40,0xe9,0x82,0x42,0x03,0x63,0x43,0x82,0x82,0xa1,0x50,0x72,0x14,0x1e,0x05,0xd0,0x58,0x1a,0x1a,0x0b,0xc1,0x10,0x60,0x60,
+    0x3b,0x0b,0x05,0x05,0x03,0x14,0x09,0x43,0x21,0x10,0x25,0x06,0xc2,0xa1,0x30,0x70,0x15,0x08,0x8f,0x05,0x03,0x47,0x8b,0x0f,
+    0x89,0x18,0x28,0x15,0x98,0x40,0xc0,0x99,0xd8,0xe8,0xf1,0x62,0x85,0x8b,0x04,0xa4,0x08,0x30,0xba,0x08,0x18,0x2a,0x70,0x90,
+    0x81,0xe2,0xc2,0xe3,0x85,0x82,0x90,0xa0,0x48,0x48,0x5c,0x20,0x38,0x40,0x21,0x18,0x30,0xc1,0x94,0x11,0x06,0xa0,0xcc,0x0e,
+    0x83,0x41,0x68,0x31,0x03,0x40,0xf0,0x52,0x0b,0x40,0xc0,0x3c,0x12,0x82,0x93,0x84,0x42,0x03,0x83,0x21,0x73,0x04,0x04,0x85,
+    0x58,0xe8,0x4c,0x68,0x80,0x4e,0x50,0x20,0x98,0x60,0x80,0xd9,0x42,0x82,0x03,0x21,0x10,0xc0,0xa0,0xb8,0xf0,0x6a,0x20,0x68,
+    0x15,0x41,0x20,0xe1,0xa1,0x90,0xb0,0xe1,0x00,0x8c,0x28,0x20,0x50,0x21,0x40,0x8c,0x26,0x17,0x02,0x40,0x74,0x78,0x54,0x1b,
+    0x05,0x45,0x84,0xc1,0x40,0xd1,0x21,0x10,0xd9,0xc6,0x08,0x05,0x63,0x10,0xc0,0x8b,0x38,0xc8,0x91,0xe2,0x85,0x94,0x13,0x98,
+    0x29,0x0a,0x94,0x24,0x60,0x98,0xb0,0x90,0x81,0xe3,0x42,0xe6,0x38,0x25,0x08,0x0c,0x12,0x3c,0x50,0xc2,0x05,0x45,0x18,0xc1,
+    0x14,0x2c,0x1a,0x83,0x50,0x38,0x1c,0x17,0x83,0x10,0x32,0x09,0x05,0x60,0xb4,0x0b,0x82,0xc1,0x28,0x29,0x38,0xd1,0xc3,0x02,
+    0x61,0x71,0x42,0x84,0x84,0x4a,0x29,0x0f,0x08,0x88,0x0f,0x9c,0x1d,0x98,0x60,0xa0,0xe9,0xc2,0xc2,0x02,0xe1,0x10,0xc0,0xa0,
+    0x98,0x4c,0x1a,0x8a,0x1a,0x04,0xd0,0xd1,0x8e,0x34,0x71,0x87,0x06,0x46,0x21,0x81,0x74,0x08,0xc2,0x21,0x70,0x23,0x07,0x46,
+    0x85,0x41,0xb0,0x64,0xe1,0x50,0x50,0x3c,0xa1,0x10,0xc9,0x45,0x08,0x05,0x63,0x8c,0x60,0x98,0x81,0x62,0xac,0x26,0x61,0x68,
+    0x11,0x90,0x2c,0x40,0xeb,0x0a,0x08,0x0b,0x8b,0x09,0x0a,0x09,0x8b,0x0a,0x98,0x48,0x25,0x08,0x10,0xa2,0x44,0x10,0x40,0xf1,
+    0x11,0x43,0x50,0xb0,0x46,0x0e,0x40,0xc4,0x70,0x42,0x0c,0xc0,0xb0,0x70,0xe8,0x31,0x02,0x90,0xb0,0xc8,0x2d,0x28,0xb1,0x43,
+    0x82,0x61,0x71,0x02,0x98,0x55,0x88,0x30,0xf1,0xa4,0x0c,0x9c,0x17,0xb0,0x91,0x82,0xa7,0x08,0x08,0x09,0x8b,0x1c,0x20,0x68,
+    0x44,0x17,0x88,0x16,0x04,0x11,0xc2,0x8e,0x13,0x08,0x19,0x84,0x42,0x06,0x28,0xd4,0x08,0xc4,0x86,0x40,0x84,0x08,0x4a,0x17,
+    0x06,0xc1,0xb2,0x84,0xc1,0x30,0x4e,0x13,0x0b,0xb3,0x0a,0x05,0xa1,0x24,0x20,0x32,0x30,0xa4,0xa0,0x89,0x04,0xb0,0xec,0x30,
+    0x82,0xe5,0x0a,0x10,0x26,0x71,0xc6,0x1a,0x2c,0x2a,0x28,0x48,0x21,0x18,0x62,0x8d,0x14,0x66,0x34,0x41,0xa2,0x50,0xb0,0x46,
+    0x0d,0x40,0xbc,0x70,0x42,0x0c,0x40,0xac,0x50,0xf8,0x2f,0x02,0x80,0x90,0xe8,0x2b,0x29,0x46,0x0c,0x0c,0x8b,0x10,0x28,0x48,
+    0x64,0xc2,0x90,0x4d,0x90,0x22,0x3c,0x16,0xa0,0xa1,0xc2,0x2c,0x20,0x60,0xa9,0xc2,0x02,0x02,0x62,0x41,0x38,0x81,0xa0,0xe4,
+    0x20,0x61,0x21,0x11,0x82,0x0e,0x11,0x09,0x19,0x8f,0x40,0x8c,0x48,0x5c,0x08,0x00,0x84,0xe1,0x50,0x70,0x1d,0x28,0x4c,0x15,
+    0x05,0xe1,0x30,0x9a,0x10,0x20,0x15,0x84,0x8c,0x60,0x46,0x39,0x18,0x78,0x81,0x24,0x16,0xc3,0xa8,0x28,0xc2,0xb0,0xc2,0x0b,
+    0x9c,0x2c,0x40,0x99,0xc7,0x88,0x1a,0x1f,0x1c,0x20,0x48,0xd1,0x46,0x38,0xb1,0x46,0x62,0xd1,0xc2,0xa0,0xac,0x08,0x45,0x09,
+    0x82,0x70,0x78,0xc2,0x20,0x94,0x1b,0x1c,0x22,0x08,0x59,0xc4,0x0c,0x09,0x9e,0x21,0x8f,0x38,0x81,0x02,0xc5,0x90,0x79,0x41,
+    0x1b,0x0a,0x31,0xe5,0x1c,0x41,0x62,0x44,0x08,0x16,0x34,0x3e,0x61,0x20,0xb4,0x41,0x98,0x44,0xc2,0x18,0x44,0xc6,0x43,0xd0,
+    0x5c,0x78,0x44,0x1a,0x05,0xc5,0x8f,0x05,0x81,0x53,0x8f,0x04,0x41,0x56,0x2c,0x26,0x2c,0x20,0x20,0x13,0x8c,0x10,0x60,0xf8,
+    0xc8,0x81,0xe3,0x04,0x90,0x68,0x80,0xbc,0x20,0x40,0x9b,0x0a,0x21,0xe2,0x42,0x44,0x1a,0x3c,0x4a,0x38,0x64,0x61,0x18,0xf1,
+    0x06,0x63,0x48,0x44,0x25,0x30,0xc8,0x74,0x1a,0x42,0xa1,0xb0,0x5c,0xc2,0x21,0x90,0x54,0x50,0x88,0x5d,0x94,0x41,0x85,0x9c,
+    0xc6,0x16,0x53,0x99,0x30,0x89,0x05,0xb0,0xfa,0x1c,0x83,0x30,0xb2,0x09,0x94,0x71,0x05,0x9c,0x36,0x61,0x20,0x9c,0x41,0x8a,
+    0x34,0x41,0x98,0xb3,0x08,0x8d,0x43,0x43,0x22,0xc1,0x70,0xf0,0x98,0x90,0x4c,0x11,0x16,0x24,0x3c,0x11,0x38,0x91,0xa3,0xc2,
+    0xc4,0x0e,0xb0,0xb2,0x0d,0x98,0xc4,0x0b,0x8e,0x29,0x02,0x63,0x02,0xb3,0x04,0x03,0x70,0x80,0xa0,0xa9,0x42,0xc4,0x08,0x89,
+    0x29,0x06,0x85,0x46,0x10,0xe2,0xc5,0x10,0xa2,0x4c,0x46,0x74,0xc6,0x87,0xc1,0x54,0x58,0x74,0x13,0x44,0x86,0xc1,0x13,0x38,
+    0x6d,0x94,0x86,0x39,0xd0,0x83,0x9d,0x9a,0x51,0x26,0x3b,0x0b,0xa1,0x51,0xe5,0x09,0x21,0xe7,0x18,0x41,0xa2,0xc2,0xa6,0x28,
+    0x7c,0x51,0x8a,0x2d,0x19,0x8d,0x10,0x48,0xb4,0x34,0x2e,0x24,0x15,0x0f,0x09,0x9c,0x13,0x04,0x47,0x94,0x10,0x04,0x46,0x94,
+    0x48,0xd0,0x81,0x83,0x6c,0x24,0x60,0xca,0x18,0x40,0xa9,0x8c,0x40,0xc8,0xe1,0xf6,0x10,0x1a,0x73,0x0c,0x1a,0x71,0x42,0x86,
+    0x8d,0x90,0x48,0x4c,0x20,0x8a,0x34,0x51,0x8a,0x3c,0x41,0x10,0xb4,0xc4,0x84,0x43,0x13,0x8f,0x0a,0x4e,0x34,0x24,0xd8,0xf6,
+    0x52,0x10,0xa5,0x4a,0x79,0x25,0x39,0x8a,0xc6,0xcc,0xc7,0xa1,0xd1,0xe5,0x1c,0x86,0x89,0x1a,0x41,0x61,0x91,0x44,0x62,0xd1,
+    0x98,0x91,0x04,0x9d,0x0d,0x0b,0xb0,0x48,0x3c,0x27,0x04,0x01,0x11,0xf0,0xf0,0x4c,0x6a,0x38,0xb1,0x86,0x08,0xb1,0x48,0x27,
+    0x1c,0x40,0xa9,0x05,0x42,0x26,0x3b,0x1e,0x32,0x56,0x38,0x59,0x50,0xe1,0x62,0x45,0x8c,0x12,0x11,0x08,0x10,0xe2,0x44,0x18,
+    0xe2,0xc5,0x10,0xa5,0x4c,0xa2,0xc7,0x4a,0x24,0x64,0xa2,0x46,0x58,0x97,0x48,0xaf,0x4f,0x45,0x2a,0x94,0x4a,0x52,0x94,0x44,
+    0xa5,0x32,0x12,0x2c,0xe8,0x48,0x5c,0x74,0xa7,0x15,0x29,0xc8,0x91,0x51,0x42,0x63,0x41,0x11,0xc2,0x22,0xc1,0x01,0xc2,0x22,
+    0xc1,0x00,0x91,0xe7,0x94,0x86,0x1a,0x52,0x08,0x12,0x52,0x08,0x08,0xb3,0x08,0x1e,0xc5,0x88,0x1e,0x43,0x31,0x24,0x33,0x1a,
+    0x31,0x09,0x0a,0x8c,0x43,0xc8,0x21,0x95,0x88,0x65,0x14,0x98,0x95,0x62,0x45,0x39,0xcd,0x9c,0xd9,0xdb,0x98,0xe9,0x91,0xca,
+    0x94,0xab,0x65,0x33,0x65,0x10,0xed,0x59,0xcb,0x62,0xcc,0x98,0x93,0x10,0xa3,0xc2,0x09,0x8b,0x51,0xa1,0x70,0x45,0x1e,0x13,
+    0x04,0x11,0xe1,0x30,0x40,0xc7,0x8f,0xb2,0x8a,0x2b,0x66,0x12,0xe2,0x0e,0xe6,0x17,0x12,0x61,0xad,0x0c,0x3b,0x8a,0x1e,0x88,
+    0x41,0xb3,0x1c,0xe4,0x10,0x24,0x68,0x81,0x42,0xd9,0x8c,0x75,0x74,0xf4,0xf4,0xfb,0x56,0xae,0xae,0x9d,0xa6,0xc9,0x75,0x75,
+    0x6e,0xed,0x3f,0x7f,0x51,0x25,0x19,0x12,0x71,0xd1,0x65,0x1d,0x16,0x5b,0xb2,0x37,0x23,0xb2,0x17,0x2b,0x12,0xad,0x6d,0x4b,
+    0xc5,0xe2,0xd5,0xa7,0xa2,0xa2,0x25,0xb5,0xb4,0xf4,0xfb,0xab,0xaf,0xff,0xff,0x6a,0xda,0xba,0xba,0xb5,0xd6,0x73,0x67,0x36,
+    0x24,0x46,0x27,0xb5,0xb4,0xf4,0xfb,0x74,0xf5,0xdf,0x2b,0x9e,0xf4,0xf2,0x3d,0x7f,0xfd,0xef,0x4f,0x4f,0x4d,0x7f,0xff,0xff,
+    0xff,0xd7,0xff,0xff,0xff,0xff,0xff,0xfe,0xd5,0xd5,0xc8,0xdf,0x1a,0x1b,0x04,0x60,0x84,0x2e,0x1d,0x3a,0x10,0x63,0x15,0x07,
+    0x4a,0xa3,0x05,0x02,0x32,0xb1,0x50,0x52,0x72,0x88,0x04,0xa7,0x16,0x0c,0x47,0x82,0xb4,0x3c,0x26,0x71,0xe3,0x44,0x89,0x09,
+    0x85,0x08,0x44,0xd8,0x44,0xaa,0x20,0x40,0x4c,0xb3,0x20,0xab,0x90,0x22,0xca,0x13,0x38,0xdc,0x58,0x54,0x3e,0x08,0x43,0x21,
+    0x93,0xa3,0x18,0x98,0x64,0xa9,0x18,0x50,0x6c,0xf3,0x41,0x29,0xca,0x20,0x13,0xc4,0x82,0xb1,0xe0,0x95,0x0f,0x09,0xb1,0xa3,
+    0xc5,0x9c,0x26,0x12,0x21,0x08,0xd8,0xd3,0xa8,0x83,0x0f,0x2d,0x20,0x99,0x64,0x08,0xca,0x13,0x28,0xdc,0xe1,0x70,0xb8,0x27,
+    0x09,0x85,0xcb,0x31,0x0d,0x85,0xe9,0x21,0x41,0xd2,0xb1,0x08,0x36,0x51,0xa2,0x01,0x78,0xc1,0x60,0x94,0x68,0x21,0x42,0xc2,
+    0xec,0x48,0x44,0x49,0xc7,0x8e,0x22,0x25,0x8d,0x29,0x12,0x30,0xf3,0xc8,0x86,0x94,0xa4,0x0b,0x98,0xa1,0x12,0x8b,0xce,0x3c,
+    0x2e,0x1f,0x0a,0x86,0x5d,0x10,0x92,0x05,0x69,0x10,0xc1,0x72,0xaa,0x0d,0x9d,0xa0,0x46,0x58,0x64,0x2a,0x1b,0x47,0x0c,0xb3,
+    0x8f,0x12,0x24,0x58,0x83,0x49,0x8b,0x2a,0x48,0xc3,0x4a,0xa8,0x69,0x5a,0x09,0xd8,0xb1,0x22,0xf2,0x8b,0x0b,0x86,0x43,0xa1,
+    0x17,0x99,0x12,0x24,0xa9,0x24,0x15,0x2e,0x83,0x65,0xa0,0xf9,0x60,0x84,0xe1,0x74,0x70,0x88,0xb2,0x8b,0x1a,0x24,0x59,0x04,
+    0x24,0x91,0xf4,0xa3,0x4b,0x90,0x7b,0xc7,0x96,0x3c,0xa2,0x72,0x89,0x08,0x85,0x43,0x21,0x57,0x91,0x12,0x24,0xb2,0x48,0x13,
+    0x6d,0x42,0xad,0xb0,0xcb,0x61,0xd6,0x19,0x47,0x08,0x8b,0x62,0x45,0x89,0x16,0x41,0x09,0x29,0xed,0x24,0x2d,0xf1,0x65,0xc6,
+    0xb6,0x3e,0x2d,0x39,0xc7,0x84,0xc2,0x21,0x5b,0x49,0x24,0x56,0x89,0x41,0x56,0xa8,0x26,0x74,0xc2,0xa5,0x84,0xca,0x17,0x4c,
+    0x68,0x55,0x1c,0xe2,0x4e,0xc5,0x25,0x8b,0x10,0xa9,0x0b,0x3a,0xa1,0x65,0xc5,0xb6,0x25,0x8b,0x4e,0x51,0x21,0x11,0xa1,0x7e,
+    0x92,0x47,0xc8,0x90,0xb2,0xf1,0xed,0xa0,0x9b,0x63,0xd8,0x6d,0x47,0x8d,0x3b,0x28,0xb6,0xc8,0x4a,0x8f,0x10,0x45,0x21,0xcb,
+    0xa3,0x96,0xc5,0xb9,0xd8,0xd4,0xe5,0x63,0x46,0x8d,0xd6,0x49,0x6c,0x98,0x96,0xe4,0x1b,0xc7,0xb6,0x35,0x84,0x54,0x48,0xf1,
+    0xa8,0xa5,0x74,0x4a,0x8b,0x21,0x16,0x7b,0xa3,0xba,0x12,0xd9,0x4a,0x25,0x5c,0xa7,0x1a,0x25,0xad,0x24,0xda,0x6a,0xda,0x4c,
+    0x49,0x5a,0x1a,0xe3,0xd8,0x95,0x39,0xc6,0x8b,0x45,0x72,0x98,0x94,0x25,0x22,0x62,0x48,0x94,0xac,0xa8,0xe5,0x9c,0xad,0x5d,
+    0xb3,0x89,0x6b,0xa5,0x7e,0xfc,0xaf,0x12,0xe2,0xe2,0x55,0x9c,0x48,0xd3,0xed,0xcc,0xa5,0xaa,0x42,0x52,0x52,0xac,0xad,0x95,
+    0x95,0x6f,0x2b,0x75,0x6b,0xea,0xda,0x77,0xb6,0xed,0x8d,0x54,0x24,0xa7,0x38,0xdb,0x4e,0x93,0xb4,0x90,0x95,0x90,0x4a,0x44,
+    0xb7,0x67,0x5d,0xed,0xeb,0xff,0xf7,0x76,0xae,0x55,0xa1,0x2c,0xa7,0xda,0xbe,0xf4,0xd5,0xc4,0xd2,0x79,0xd3,0x5f,0x77,0xeb,
+    0xff,0xff,0xbd,0x74,0xcb,0xef,0xff,0xdd,0xad,0xe7,0xd7,0xff,0xf7,0xff,0xff,0xd7,0xeb,0xf7,0xff,0xff,0xfc,0x48,0x23,0x0c,
+    0x82,0xd1,0xa3,0x40,0x44,0x15,0x87,0xc2,0xa0,0x9c,0x22,0x3e,0x52,0x18,0xc2,0x13,0x0d,0xb1,0x26,0x46,0x1c,0xc4,0xc3,0x24,
+    0x44,0x31,0x82,0x62,0x05,0x8d,0x52,0x0a,0x0c,0x88,0x82,0x16,0xd8,0x84,0x64,0x34,0xe5,0x34,0x11,0x8a,0x89,0x05,0x25,0x14,
+    0x52,0x8a,0xb3,0x8b,0x21,0x81,0x19,0x93,0x28,0x29,0x1e,0x28,0x28,0x44,0x38,0x2a,0x28,0x14,0x98,0x3e,0x90,0x60,0x68,0xd0,
+    0x4a,0x3c,0x34,0xcc,0x41,0xcc,0x2a,0x1f,0x0d,0xb1,0xc7,0x8c,0x0c,0x82,0xd1,0xc8,0x71,0x99,0x58,0x4e,0x2c,0x2e,0x24,0x58,
+    0x4c,0xa7,0x02,0x90,0x54,0x69,0x44,0x84,0x4e,0x76,0x34,0x70,0x84,0x94,0x14,0x8a,0x31,0x12,0x11,0x04,0x21,0x61,0xad,0x19,
+    0x18,0x22,0x10,0x12,0x11,0x90,0x86,0x66,0x38,0x56,0xd1,0x0c,0x44,0x2c,0xa5,0x48,0x79,0x88,0x24,0x26,0x53,0x39,0x91,0x4a,
+    0x74,0x41,0xe9,0x4a,0x13,0x12,0x61,0x4a,0x28,0x59,0x02,0x68,0x6d,0x0e,0x29,0xc6,0x9c,0x53,0x32,0x10,0xc5,0x8f,0x12,0xc5,
+    0x39,0x86,0x84,0x44,0x31,0x06,0x76,0x2f,0x12,0x17,0x04,0xa1,0xd0,0xb8,0xd0,0x10,0x4c,0xe1,0x30,0x42,0x19,0x0c,0x8d,0x94,
+    0x84,0x10,0x42,0x30,0xa9,0x4a,0x43,0x21,0x4c,0x4a,0x0c,0xa2,0x10,0x41,0x87,0x90,0x59,0xf8,0x80,0xb9,0xa1,0xb3,0xb6,0x22,
+    0x22,0x2c,0x4c,0x88,0x3a,0x62,0x1c,0x10,0x94,0xc5,0x62,0x13,0x16,0x74,0x40,0x4a,0x23,0x12,0x0a,0x46,0x8c,0x14,0x65,0x29,
+    0x42,0x66,0x0d,0xa2,0x08,0x30,0x64,0x3e,0x11,0x0b,0x4c,0x82,0x0c,0x26,0x1d,0x0c,0xc6,0x1d,0x0a,0x0b,0x82,0x90,0x84,0x71,
+    0x27,0x84,0x67,0x0d,0x94,0x78,0xd1,0x65,0x02,0x80,0x44,0x23,0x1a,0x34,0x59,0x58,0xd1,0xc6,0x22,0x4c,0x10,0xa1,0x88,0x84,
+    0x23,0x04,0x21,0x21,0xa5,0x21,0x0c,0x60,0xb8,0x48,0x58,0x9c,0x86,0x66,0x38,0xf2,0xb9,0x04,0x1a,0x34,0x4d,0x21,0x64,0x45,
+    0x08,0xb4,0xd1,0x08,0xce,0x59,0x02,0x24,0x23,0x38,0x54,0xa6,0x32,0x56,0xc4,0xa1,0x74,0x62,0x0d,0x1a,0x71,0x54,0x41,0x0c,
+    0x58,0xf1,0x2c,0x46,0x61,0x63,0xcc,0xc5,0x12,0x58,0x9c,0x48,0x44,0x3a,0x0a,0xc2,0x62,0xc0,0xf8,0xce,0x34,0x36,0x09,0xc2,
+    0x23,0xed,0x10,0xc6,0x23,0x0a,0xb6,0x43,0x11,0x22,0xb0,0x8c,0x84,0x46,0x1e,0x41,0xe2,0x68,0xc2,0x02,0xa2,0x0e,0x1b,0x2d,
+    0x98,0xc6,0x94,0x4c,0xe8,0x36,0x44,0xc1,0x09,0x44,0x16,0x62,0x31,0x22,0xc8,0x40,0xe9,0x94,0xa0,0x8c,0x78,0xc2,0x19,0x58,
+    0x91,0x66,0x04,0x26,0x59,0xc3,0x63,0xc2,0x53,0x1c,0x40,0x48,0x2a,0x1d,0x0b,0xc7,0x1e,0x30,0x2e,0x09,0x47,0x47,0x19,0x95,
+    0x8f,0x94,0x3a,0xc5,0x84,0xc4,0x94,0x09,0x82,0xc2,0xb1,0x21,0x11,0x27,0x63,0x47,0x10,0x84,0x4c,0x36,0x51,0xc4,0x44,0x50,
+    0xb8,0xa1,0x2d,0x22,0x10,0x32,0x12,0x12,0x2d,0x4c,0x61,0x63,0x0e,0x3c,0xa8,0xa6,0x10,0x49,0xcf,0x2a,0x16,0x88,0x50,0x89,
+    0x4c,0xc8,0x42,0x14,0x49,0xd2,0x1a,0x45,0x28,0x44,0x49,0x88,0x92,0x65,0x39,0x06,0xd2,0x94,0x59,0xc4,0x48,0xc8,0x61,0x63,
+    0x44,0xc4,0x39,0x85,0x8f,0x34,0x41,0x2e,0x2e,0x84,0x84,0xc2,0x61,0x90,0x46,0x11,0x03,0xb3,0x28,0xf0,0x98,0x5c,0x3e,0x13,
+    0x45,0x21,0x08,0x43,0x42,0xad,0x90,0x84,0x22,0x3a,0x1b,0x49,0x18,0x49,0x07,0x9d,0x24,0x87,0x90,0xe1,0x97,0x54,0x64,0x2c,
+    0xed,0x98,0x32,0x42,0x1c,0x3e,0xca,0x61,0x08,0x8c,0xe5,0x70,0xc9,0xa8,0xa1,0xb6,0x59,0x92,0x29,0x44,0xa0,0x46,0x65,0x94,
+    0x13,0xa1,0x44,0x59,0x58,0xd0,0xac,0x54,0x49,0xd0,0x7c,0x54,0x71,0x25,0x8f,0xb0,0xc8,0x93,0x8b,0x1e,0x24,0x09,0x47,0x0b,
+    0xb3,0x89,0x1e,0x25,0x89,0x30,0xa4,0x94,0x36,0x71,0xc6,0x48,0x90,0x99,0x0e,0xd2,0x44,0x0d,0x84,0x19,0xd5,0x10,0x68,0x88,
+    0x45,0xaa,0x18,0x46,0x34,0xf6,0x41,0x26,0x65,0x1e,0x74,0x43,0x24,0xca,0x57,0x16,0x88,0xd8,0xb3,0xb2,0x22,0x59,0x5c,0x7a,
+    0x49,0x94,0x23,0x32,0x57,0x29,0x44,0xcc,0x8a,0xe3,0x49,0x10,0x4b,0x89,0xa2,0x8f,0x0b,0x87,0x43,0xa1,0x10,0x38,0x36,0x34,
+    0x2a,0x19,0x0d,0x84,0x53,0x98,0x84,0x24,0x27,0x29,0x08,0x42,0x4b,0x12,0x54,0x42,0x10,0x59,0x04,0x8b,0x54,0x41,0xa4,0x28,
+    0x55,0xda,0x31,0x08,0x24,0xf7,0x09,0x91,0x14,0x2e,0xe5,0x14,0x94,0xe7,0x94,0x2a,0x88,0xca,0x1b,0x6c,0x84,0x48,0xa7,0x2a,
+    0x04,0x26,0x48,0xa5,0x04,0xa4,0x44,0x49,0x94,0xac,0x32,0x89,0x95,0x86,0xcc,0x84,0x23,0x10,0xe3,0x70,0x88,0x4c,0xa3,0x46,
+    0x89,0x02,0x41,0x42,0x23,0x4a,0x2c,0x58,0x94,0x78,0xc4,0x4a,0x0b,0x95,0x0c,0x44,0xa0,0xa9,0x05,0x91,0x24,0x83,0xe3,0x04,
+    0x1f,0x22,0x1e,0x20,0x82,0xcf,0x48,0x61,0x22,0xc4,0xf2,0x92,0x71,0xae,0xc5,0x54,0xa7,0x71,0x32,0x4a,0x35,0xb3,0x25,0x65,
+    0x6c,0x79,0x29,0x94,0x22,0xa9,0x2b,0x2c,0x5a,0x5b,0x63,0x48,0x88,0x95,0x9e,0x98,0x90,0x88,0x4c,0x32,0x1d,0x03,0x03,0x9c,
+    0x78,0x4c,0x2e,0x1b,0x4e,0x64,0x88,0x82,0x28,0xa9,0x22,0x27,0x29,0x4c,0x91,0x05,0xd9,0xe4,0x90,0x49,0x8a,0x15,0x2a,0x48,
+    0x41,0x22,0xca,0xd3,0x08,0xa2,0x42,0x65,0xb3,0x22,0x4e,0x57,0x09,0xa5,0x61,0x72,0xcc,0x92,0x67,0x2b,0x0c,0xa3,0x65,0x0d,
+    0x94,0x84,0x23,0x4c,0xe5,0x0e,0x92,0xad,0x87,0xc4,0x24,0xad,0xba,0x1a,0x17,0x67,0x16,0x34,0x08,0x11,0xe1,0x39,0xc4,0x8d,
+    0x23,0x28,0xa2,0x52,0x08,0x9e,0x29,0x12,0x87,0xb1,0xe3,0x12,0x48,0x32,0x43,0x2d,0x20,0xc8,0xc1,0x43,0x4a,0xaa,0x63,0x1c,
+    0x4f,0xa4,0x51,0x65,0xc5,0x11,0x14,0xa2,0x73,0xc9,0x28,0xb2,0xb1,0x14,0x42,0xb2,0xb1,0x69,0x26,0xc5,0x95,0x11,0x6c,0xac,
+    0x6a,0xa4,0x56,0x3c,0xcd,0x2d,0xba,0x62,0x42,0x21,0x30,0x98,0x5c,0x0a,0x8e,0x71,0xe1,0x30,0x88,0x55,0x39,0x92,0x44,0x08,
+    0xa2,0xa4,0x91,0x1c,0xa5,0x32,0x48,0x4d,0x9e,0x4c,0xe4,0x28,0x4d,0xd4,0x51,0x18,0x96,0xd4,0x6a,0x23,0x08,0xda,0x24,0xc5,
+    0x3b,0x68,0x7a,0x52,0x84,0xed,0x12,0x99,0xd9,0x42,0xa9,0x26,0x70,0xc9,0x48,0x8d,0x94,0xac,0x36,0x42,0x34,0xce,0x1d,0x92,
+    0xad,0x96,0x86,0x85,0xd9,0xc4,0x8b,0x07,0x91,0xe1,0x39,0xce,0x24,0x8c,0xa2,0x89,0x48,0x22,0x78,0xa4,0x4c,0x7b,0x1e,0x31,
+    0x24,0x83,0x24,0x32,0xe8,0x2a,0x20,0x50,0xb3,0x93,0x98,0xc7,0x3d,0x59,0x11,0xc4,0x96,0x84,0x12,0xce,0x7a,0x2a,0x4d,0x8b,
+    0xb3,0x49,0x2b,0x2b,0x13,0x44,0x2b,0x1a,0xc8,0x92,0x6d,0xb1,0xa4,0x5b,0x63,0x6a,0x91,0x65,0xa6,0x71,0x22,0xc2,0x61,0x90,
+    0x22,0x39,0xce,0x24,0x26,0x17,0x4e,0x44,0x91,0x06,0xca,0x4c,0x89,0xa6,0xe9,0x22,0xee,0x4a,0x2d,0x8b,0xb5,0x46,0x28,0xd6,
+    0x54,0x84,0xa9,0xc2,0x2d,0xa1,0x12,0x59,0x5b,0x1a,0x44,0xd8,0xd7,0xa5,0x6c,0xb0,0x9a,0x49,0xb0,0xb9,0x44,0x24,0x9c,0xe5,
+    0x08,0xa5,0x4d,0x84,0x68,0x8d,0x59,0x68,0x68,0x44,0xec,0xe2,0xc1,0xa4,0x78,0xf2,0xce,0x24,0x8c,0xa2,0x08,0xa8,0x79,0x66,
+    0x22,0x51,0x71,0x24,0x49,0x45,0xb8,0x8a,0xa1,0xe8,0xc7,0x74,0x82,0xa3,0x05,0x09,0x65,0x51,0xa6,0x31,0x44,0x95,0xa1,0xd4,
+    0xca,0x76,0x99,0x2d,0x9d,0xb3,0x24,0xdc,0xec,0xf2,0x3b,0x16,0x53,0x25,0xb6,0x53,0xd2,0xb6,0x7d,0x2b,0xba,0x71,0x21,0x13,
+    0x8d,0x05,0x8e,0xca,0x3c,0xe3,0x53,0x4c,0x84,0xa1,0x36,0xaa,0x9a,0x2a,0xfd,0xb9,0x2a,0xe5,0x29,0x29,0xab,0x29,0x54,0x49,
+    0x99,0x42,0x25,0x51,0x44,0x71,0x2e,0xcf,0xa8,0x9b,0x68,0x8e,0x77,0x08,0xa2,0x59,0x42,0x6c,0x56,0x47,0x6c,0x6a,0xab,0x63,
+    0xca,0x95,0x16,0x5a,0x12,0x70,0xab,0x65,0x05,0x51,0xa7,0x1f,0x65,0x23,0x2a,0x10,0x4c,0x49,0x54,0x8b,0x3b,0x3b,0x35,0x21,
+    0xee,0x85,0x2a,0x1a,0xa7,0x27,0x12,0x42,0x4a,0xe8,0x2a,0x28,0xd1,0x6d,0xa9,0x88,0x8e,0x74,0xd3,0x23,0x67,0x4c,0x84,0x4d,
+    0x9d,0xb2,0x93,0x65,0x16,0xc4,0x6a,0xec,0xb4,0xa5,0x9f,0x54,0xcb,0xab,0x3b,0x08,0x9c,0x10,0x3c,0xf1,0xe7,0x4e,0x94,0x8c,
+    0xbb,0x27,0xdb,0x59,0x0a,0x9d,0xd5,0xed,0xc8,0xd3,0xb6,0xc9,0x2a,0xb1,0x32,0xa2,0x11,0xc4,0xb7,0x29,0x1c,0x48,0xdc,0x8a,
+    0x9c,0xe8,0x5d,0x2c,0x6d,0x25,0xca,0xc6,0xa5,0xb6,0x3c,0xd5,0xde,0x8a,0x24,0x22,0x76,0xc1,0x34,0xe2,0x47,0x96,0xd3,0xb2,
+    0x11,0x4a,0x5b,0x35,0x4a,0xcf,0x24,0x91,0x2d,0x52,0xa1,0x2d,0x8b,0x10,0xb1,0xaa,0x88,0xb1,0x64,0x22,0x2b,0x71,0x26,0x21,
+    0x0a,0xcb,0x1e,0x22,0x42,0x9d,0xcc,0xa9,0xb2,0xd6,0x9b,0x12,0x88,0x4d,0xca,0xca,0x95,0xd8,0x93,0x69,0xee,0xae,0x26,0x11,
+    0x0d,0x3e,0x78,0xf4,0xea,0xa8,0xbb,0x93,0xee,0x4c,0xaa,0xee,0x9a,0xbb,0xa4,0xfb,0x92,0xf6,0xe4,0x2a,0xb9,0x65,0x2a,0xb8,
+    0x99,0x44,0x12,0xe2,0xf2,0x92,0xe2,0xc6,0xcd,0xae,0x53,0xeb,0x89,0x6a,0xb9,0x6a,0x36,0x17,0xb0,0x49,0x8f,0x84,0xf5,0xb9,
+    0x29,0x96,0xe6,0xa4,0x56,0xe6,0xa1,0x6e,0xa4,0xce,0xe7,0x93,0x3f,0x88,0xa1,0x3c,0x48,0x8a,0x1a,0x49,0xa7,0xb1,0x64,0x9a,
+    0x7b,0x38,0x89,0x25,0xb1,0xe2,0x24,0x94,0xec,0x53,0xab,0x9d,0x3a,0xb9,0xc8,0x4e,0xe5,0xad,0xce,0xc5,0x3f,0x3d,0x3d,0x69,
+    0xfd,0x3f,0x72,0x5f,0x74,0xbb,0xed,0x2b,0xdd,0xaf,0x75,0x7e,0xf7,0xbf,0x4f,0x2c,0xb5,0x71,0x33,0x69,0xcb,0x2a,0x4f,0x12,
+    0x34,0x42,0x4f,0x2b,0xa9,0x44,0xc2,0x27,0x04,0x59,0xc4,0xc7,0x95,0x6f,0x49,0xda,0x74,0x91,0x5d,0xcd,0x95,0x3c,0x8c,0xe9,
+    0x97,0xa2,0xda,0xd2,0x2b,0x4c,0xb2,0x44,0xed,0x4c,0x8b,0x79,0xc8,0x84,0xa4,0x94,0xb1,0x64,0x91,0x4a,0xea,0x95,0xb1,0xe4,
+    0x24,0x92,0x9c,0xa4,0x55,0x7a,0xef,0x57,0xed,0x3e,0xad,0x35,0xff,0xff,0xba,0xfb,0xaf,0xff,0x7e,0xb7,0xda,0xff,0xef,0xdf,
+    0x6c,0x97,0xab,0xb5,0xbc,0xb5,0xbe,0xb2,0x89,0xb1,0xdc,0xa2,0xed,0x77,0xb2,0x76,0xaf,0x74,0xe9,0x37,0xba,0x4f,0x7f,0xd7,
+    0x3f,0x2f,0xbf,0xef,0xbd,0xf6,0xb1,0x3d,0xa1,0x29,0x7e,0x8a,0xb5,0xc5,0x93,0x22,0xba,0xfb,0x5f,0x75,0x7e,0xaf,0xd6,0xff,
+    0xff,0xff,0xff,0xff,0xff,0xff,0xfd,0xff,0x7a,0xfb,0x6b,0xed,0x7f,0xaf,0x29,0x44,0x7c,0xa7,0x5f,0x75,0xf7,0xfe,0xd7,0xfe,
+    0xf5,0x4e,0xf4,0xd3,0x6b,0x75,0x6b,0x6b,0xfd,0xff,0x3d,0x3c,0xbe,0xf5,0xdf,0xb5,0xfe,0xbf,0xff,0x5f,0xfd,0xfe,0xfd,0x5d,
+    0x7d,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xfe,0xbf,0xff,0x5f,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xfe,
+    0xdd,0x7b,0xd3,0xfd,0x3d,0xaf,0x12,0x08,0xc3,0x20,0xb4,0x68,0xd0,0x11,0x0c,0xe0,0x84,0x2e,0x0a,0x46,0x8d,0x03,0xf1,0x58,
+    0x7c,0x2a,0x09,0xc2,0x23,0xc0,0xf8,0x52,0x87,0x42,0xa0,0x9c,0x68,0xd9,0x48,0x63,0x08,0x4c,0x2e,0x58,0xa2,0x19,0xb0,0x8b,
+    0x12,0x64,0x61,0xcc,0x27,0x1a,0x42,0x10,0x41,0x84,0xc3,0x24,0x44,0x31,0x86,0x90,0x78,0x94,0x85,0x0a,0x1a,0x20,0x58,0xd5,
+    0x20,0xa2,0x88,0x38,0xd6,0x88,0x40,0xc8,0x88,0x21,0x6d,0x88,0x42,0x23,0xca,0xc4,0x12,0x64,0x34,0xe5,0x34,0xc6,0x42,0xce,
+    0x74,0x20,0x11,0x8a,0x89,0x05,0x25,0x14,0x54,0x2a,0x51,0x22,0x66,0x62,0xac,0xe2,0xc8,0x68,0xa4,0x52,0x89,0x45,0x04,0x66,
+    0x4c,0xa0,0xa4,0x78,0xa1,0x46,0x22,0x12,0x51,0xa5,0x0d,0x11,0x0e,0x0a,0x8a,0x05,0x26,0x0b,0x24,0x16,0x0c,0xa0,0xe9,0x43,
+    0xe9,0x06,0x06,0x8d,0x04,0xa3,0xc3,0x58,0x48,0x85,0x04,0x61,0x50,0x48,0xcc,0x41,0xcc,0x2a,0x1f,0x0e,0x44,0x1c,0x71,0x82,
+    0xa1,0xb0,0xdb,0x1c,0x78,0xc0,0xc8,0x2d,0x08,0x30,0x94,0x49,0x85,0x8f,0x10,0x87,0x19,0x95,0x84,0xc9,0x08,0x0a,0x23,0x61,
+    0x78,0xb0,0xb8,0x91,0x61,0x32,0x9c,0x0a,0x03,0xc2,0x67,0x12,0x13,0x29,0x40,0x94,0x15,0x1a,0x51,0x21,0x13,0x9c,0x08,0x81,
+    0x31,0x65,0x38,0x44,0xe5,0x63,0x47,0x08,0x49,0x43,0xa7,0x09,0x19,0x11,0xc1,0x18,0xa3,0x11,0x21,0x10,0x46,0x39,0x29,0x0c,
+    0x40,0x42,0x16,0x1a,0xd1,0x91,0x83,0x21,0x61,0xa2,0x68,0x41,0x85,0x84,0x04,0x84,0x64,0x21,0xa2,0x8e,0x11,0xcc,0x99,0x8e,
+    0x15,0xb4,0x41,0x02,0x18,0x44,0xb3,0x22,0x11,0x0b,0x29,0x52,0x31,0xa2,0x4e,0xe4,0x1e,0x62,0x09,0x09,0x94,0xcd,0x19,0x14,
+    0xa7,0xa4,0x64,0x52,0x9d,0x12,0x64,0xd9,0xf1,0xe9,0x4a,0x13,0x12,0x63,0x24,0x8a,0xcf,0x14,0xa2,0x85,0x90,0x26,0x85,0x50,
+    0xe1,0xb1,0xec,0x6d,0x0e,0x29,0xc6,0x9c,0x53,0x43,0x13,0x0a,0x9c,0x73,0x32,0x10,0xc5,0x8f,0x18,0xc4,0x14,0x42,0x16,0x34,
+    0x4b,0x14,0xe6,0x1a,0x11,0x10,0xc6,0x36,0x98,0xd3,0x31,0x06,0x76,0x2d,0x31,0x06,0x58,0xbc,0x48,0x5c,0x12,0x87,0x42,0xe3,
+    0x40,0x41,0x33,0x85,0x41,0x18,0x6c,0x2e,0x2c,0x0f,0x0c,0xe1,0x30,0x42,0x19,0x0c,0x8d,0x03,0xb1,0x4a,0x13,0x0f,0x86,0x42,
+    0xe2,0xe5,0x21,0x04,0x10,0x8c,0x2a,0x59,0x84,0x12,0xc6,0x94,0xa4,0x32,0x14,0xc2,0x31,0x28,0x84,0x21,0x84,0xa0,0xca,0x21,
+    0x04,0x18,0x69,0x07,0x96,0x84,0x08,0x39,0x05,0x9f,0x88,0x62,0x05,0x8b,0xb1,0x50,0xb9,0xa1,0xb3,0xb6,0x20,0xc6,0x8b,0x2b,
+    0x46,0x28,0x88,0xb1,0x32,0x22,0x10,0x87,0x1a,0xe2,0x83,0xa6,0x21,0xc1,0x09,0x4c,0x54,0x21,0x14,0x69,0x64,0x42,0x13,0x16,
+    0x74,0x44,0x21,0x44,0x9e,0xc1,0x28,0x8c,0x48,0x29,0x1a,0x30,0xc6,0x53,0x94,0xe5,0x08,0x19,0x4a,0x50,0x99,0x82,0x04,0x88,
+    0x28,0xd1,0xe5,0x0d,0xa2,0x08,0x30,0x64,0x3e,0x11,0x0a,0x24,0x60,0x90,0x44,0x2e,0x13,0x0f,0x4c,0x82,0x0c,0x26,0x1d,0x0c,
+    0x45,0x09,0x1c,0x60,0x98,0x6c,0x33,0x18,0x74,0x28,0x2e,0x0a,0x42,0x10,0x83,0x39,0x04,0x8f,0x15,0x1c,0x49,0xe1,0x15,0x1c,
+    0x28,0x96,0x17,0x9c,0x36,0x51,0xe3,0x45,0x94,0x09,0xc3,0x42,0xac,0x68,0xd1,0x25,0x02,0x40,0x44,0x23,0x1a,0x34,0x59,0x40,
+    0x88,0x3c,0x23,0x1a,0x2c,0x49,0x58,0xd1,0xc6,0x22,0x4c,0x36,0x50,0x81,0x08,0x46,0xc3,0x68,0x62,0x21,0x08,0xc3,0xe6,0x11,
+    0x32,0x44,0x04,0x21,0x21,0xa5,0x21,0x0c,0x60,0xd8,0x48,0x49,0xd4,0xc2,0x02,0x21,0x21,0x62,0x72,0x18,0xe1,0x01,0x23,0x4a,
+    0x8c,0x99,0x8e,0x3c,0xae,0x41,0x46,0x62,0xc4,0xa4,0x8c,0x68,0xd1,0x34,0x84,0x22,0x09,0x39,0x66,0x16,0x44,0x50,0x8b,0x4c,
+    0xc6,0x47,0x39,0xe4,0x44,0x23,0x39,0x64,0x9a,0x84,0xbb,0x08,0x90,0x8c,0xe1,0x52,0x98,0x89,0x4a,0xdb,0x10,0x95,0xb1,0x28,
+    0x44,0x8a,0x24,0xec,0x5d,0x18,0x83,0x46,0x9c,0x45,0x18,0x40,0x91,0xa2,0x47,0x51,0x04,0x31,0x63,0xc6,0x33,0x4c,0x41,0xa3,
+    0x44,0xb1,0x19,0x85,0x8f,0x33,0x15,0x64,0x28,0x94,0xc5,0x12,0x58,0x9c,0x41,0x08,0xe2,0xf1,0x21,0x10,0xe8,0x2b,0x09,0x8b,
+    0x03,0xe3,0x38,0xf0,0xd8,0x29,0x08,0x8b,0x03,0x93,0x38,0xd0,0xd8,0x27,0x08,0x8f,0x03,0x93,0x28,0xf0,0xc8,0x27,0x1e,0x2e,
+    0xd1,0x0c,0x62,0x30,0xab,0x90,0x86,0x4c,0x6b,0x64,0x31,0x12,0x09,0xc5,0xa3,0x19,0x18,0xac,0x23,0x21,0x11,0x84,0xa0,0x8b,
+    0x21,0x22,0x84,0x90,0x78,0x9a,0x30,0x82,0x21,0x25,0x2a,0xa0,0xa8,0x83,0x86,0xcb,0x66,0x21,0xa2,0x44,0xb3,0x10,0x86,0x94,
+    0x4c,0xe8,0x86,0x47,0x12,0x58,0x80,0xd9,0x13,0x04,0x25,0x10,0x51,0x06,0x4c,0xe2,0x44,0x99,0x18,0x8c,0x48,0xb2,0x11,0x08,
+    0x4c,0xa2,0xd3,0x0e,0x99,0x4a,0x08,0xc7,0x8c,0x29,0x89,0x38,0x91,0x07,0x14,0x65,0x62,0x45,0x98,0x61,0x12,0x29,0xc6,0x94,
+    0x10,0x99,0x67,0x0d,0x8f,0x09,0x11,0x31,0x44,0x0e,0x84,0x43,0x53,0x1c,0x40,0x48,0x2a,0x1d,0x09,0x21,0x42,0x48,0x10,0x1e,
+    0x1b,0x0b,0xc7,0x1e,0x30,0x2e,0x09,0x42,0x0c,0x20,0xce,0x61,0x23,0xc4,0x47,0x19,0x95,0x8f,0x4c,0x70,0x83,0x4a,0x11,0x94,
+    0x3a,0xc5,0x84,0xc4,0x94,0x09,0x82,0x43,0x31,0x21,0x33,0x94,0x08,0x82,0xc2,0xb1,0x21,0x11,0x27,0x02,0x30,0xd0,0xaa,0x12,
+    0x11,0x39,0x58,0xd1,0xc4,0x21,0x13,0x0b,0x9c,0x71,0x11,0x2c,0x2a,0x51,0xc4,0x44,0x50,0x46,0x61,0x52,0x11,0x10,0x2e,0x28,
+    0x4b,0x48,0x84,0x0f,0x84,0x99,0x51,0x22,0x02,0xa1,0x21,0x22,0xd4,0xc6,0x28,0xa2,0x89,0x74,0x85,0x8c,0x38,0xf2,0xa2,0x98,
+    0x61,0x0a,0x2c,0x4c,0xc8,0xc4,0x9c,0xf2,0xa1,0x06,0x89,0x12,0xe4,0x16,0x88,0x50,0x89,0x4c,0xc4,0x22,0x14,0xa7,0x39,0x0c,
+    0x42,0x14,0x49,0xd2,0x21,0x14,0xa7,0xc6,0x91,0x4a,0x11,0x12,0x69,0x09,0x28,0x92,0x33,0x24,0x99,0x4e,0x43,0x49,0x65,0x3b,
+    0x1b,0x4a,0x51,0x67,0x11,0x52,0x10,0x78,0x91,0x92,0x32,0x18,0x58,0xd1,0x13,0x34,0x20,0x48,0xd1,0x31,0x0e,0x61,0x63,0xcd,
+    0x11,0xd8,0x95,0x10,0x4b,0x8b,0xc4,0x10,0x96,0x26,0x84,0x84,0xc2,0x61,0x90,0x46,0x11,0x03,0xb3,0x38,0xf0,0x98,0x5c,0x10,
+    0x84,0x40,0xdc,0xca,0x3c,0x26,0x17,0x0f,0x84,0xc0,0xd8,0xca,0x3c,0x22,0x15,0x0f,0x84,0x51,0x48,0x42,0x10,0xd0,0xae,0x91,
+    0x08,0x87,0xb6,0x42,0x10,0x88,0x7b,0x39,0x12,0x21,0x8e,0x86,0xd2,0x46,0x3c,0x6b,0x48,0x86,0x64,0x1e,0x74,0x92,0x44,0x12,
+    0x2e,0xa6,0x1e,0x43,0x86,0x5d,0x4c,0x68,0xb7,0x64,0x99,0x0b,0x3b,0x66,0x14,0x69,0xca,0xec,0x32,0x42,0x1c,0x3e,0xca,0x61,
+    0x04,0x4c,0x49,0x5c,0x52,0x23,0x39,0x5e,0x42,0x44,0x9c,0xa4,0x0c,0x9a,0x8a,0x1b,0x65,0x99,0x58,0x92,0xcc,0x64,0x8a,0x51,
+    0x28,0x86,0x56,0x53,0x94,0x11,0x99,0x65,0x04,0xe8,0x72,0x25,0xb2,0x84,0xc2,0x04,0x59,0x58,0xd0,0x94,0x43,0x2b,0x41,0x30,
+    0xac,0x54,0x49,0xd0,0x7c,0xc8,0x52,0x67,0x3b,0x34,0x71,0x25,0x8f,0xc6,0x08,0x33,0x63,0xec,0x32,0x24,0xe2,0xc7,0x89,0x02,
+    0x51,0xc2,0xe5,0x38,0x91,0xe7,0x02,0x11,0xc2,0xec,0xe2,0x47,0x89,0x02,0x20,0xb0,0x9b,0x38,0x91,0xa7,0x62,0x4c,0x29,0x25,
+    0x09,0x94,0xc4,0x25,0x42,0xa7,0x1c,0x64,0x89,0x0e,0xa1,0x04,0x22,0x48,0x26,0x43,0xb4,0x91,0x03,0xe3,0x0c,0x54,0x91,0x82,
+    0xe1,0x06,0x75,0x44,0x16,0x32,0x37,0x44,0x1a,0x22,0x11,0x6a,0x85,0x19,0x8b,0x3d,0x21,0x44,0x63,0x4f,0x64,0x18,0x46,0x51,
+    0x3c,0x49,0x99,0x47,0x9d,0x10,0xc9,0x33,0x95,0xa1,0x09,0x32,0x95,0xc8,0x88,0xca,0x72,0x90,0x5a,0x23,0x62,0xce,0xc8,0x89,
+    0x65,0x2b,0x32,0x25,0x95,0xd1,0x15,0xb2,0xb1,0xe9,0x26,0x50,0x8c,0x45,0x6d,0x89,0x10,0x95,0xca,0x51,0x12,0x5e,0x2c,0x4c,
+    0xc8,0xae,0x35,0x23,0x26,0xd9,0x54,0x41,0x2e,0x26,0xc4,0x10,0x8e,0x26,0x8a,0x3c,0x2e,0x1d,0x0e,0x84,0x40,0xe0,0xd8,0xd0,
+    0xa8,0x6c,0x36,0x11,0x03,0x43,0x63,0x42,0xa1,0x90,0xd8,0x44,0x0c,0xcd,0x8b,0x09,0x86,0x43,0x63,0xd3,0x98,0x84,0x24,0x27,
+    0x64,0x44,0x48,0x6c,0xa4,0x21,0x09,0x1b,0x2c,0x84,0x22,0x2c,0x49,0x51,0x08,0x43,0xa3,0x95,0x22,0x4a,0x41,0x22,0xd5,0x10,
+    0xc4,0x12,0x25,0xac,0x69,0x0a,0x15,0x76,0x85,0x26,0x2d,0xe4,0x21,0x08,0x24,0xf7,0x21,0x08,0x71,0x2e,0x40,0x99,0x11,0x42,
+    0xee,0x52,0x18,0x85,0x12,0x56,0x86,0x25,0x39,0xe5,0x31,0x14,0xa2,0x5c,0x2a,0x88,0xca,0x1b,0x6c,0x84,0x48,0xa2,0x4b,0x10,
+    0x44,0x8a,0x72,0xa2,0x22,0x59,0xca,0x50,0x42,0x64,0x8a,0x50,0x4a,0x42,0x22,0x5b,0x28,0x91,0x04,0x49,0x94,0xac,0x61,0x15,
+    0xb6,0x2c,0x32,0x89,0x95,0x86,0xc4,0x24,0x45,0x38,0x94,0x84,0x23,0x10,0xe3,0x4f,0x14,0x63,0x08,0x28,0xfc,0x22,0x13,0x28,
+    0xd1,0xa2,0x40,0x90,0x50,0x88,0xd2,0x8b,0x1a,0x70,0x20,0x14,0x22,0x34,0xa2,0xc5,0x89,0x02,0x11,0xc2,0x67,0x28,0xb1,0x67,
+    0x47,0x8c,0x44,0xa0,0x99,0x50,0x84,0x94,0x22,0x54,0x31,0x12,0x83,0x2c,0xc2,0x08,0x94,0x2a,0x41,0x64,0x49,0x20,0xa9,0x88,
+    0xa9,0x43,0x63,0x04,0x1f,0x22,0x08,0x8c,0x30,0x96,0xa8,0x78,0x82,0x0b,0x3d,0x29,0x88,0x2c,0xb9,0x06,0x12,0x2c,0x4f,0x1c,
+    0xa2,0xc4,0xe8,0xa4,0x9c,0x6b,0xb1,0x44,0x47,0x39,0x71,0x55,0x29,0xdc,0xc4,0x53,0x9f,0x13,0x24,0xa3,0x5b,0x22,0x22,0x39,
+    0x4b,0x10,0x95,0x95,0xb2,0x24,0x99,0x4a,0xc7,0x92,0x99,0x42,0x29,0x2a,0x95,0x94,0x89,0x2b,0x2c,0xd5,0xb6,0x51,0x69,0x6d,
+    0x8d,0x22,0x54,0x8a,0x5a,0x22,0x56,0x77,0x32,0x32,0x62,0x69,0x89,0x08,0x84,0xc3,0x21,0xd0,0x30,0x39,0xc7,0x84,0xc2,0xe1,
+    0xb0,0x2c,0x39,0xc7,0x84,0xc2,0xe1,0xb0,0x2c,0x36,0xc7,0x84,0x42,0xa1,0xb4,0xe6,0x48,0x88,0x22,0x8a,0x92,0x22,0x16,0x8a,
+    0x92,0x22,0x17,0x65,0x32,0x44,0x72,0x94,0xc9,0x10,0x5d,0x9e,0x49,0x36,0x79,0x24,0x29,0x8a,0x3c,0xa9,0x21,0x26,0x28,0x54,
+    0xa9,0x21,0x04,0x8b,0x2b,0x4c,0x61,0x22,0xca,0xd3,0x32,0x24,0x49,0x6c,0x22,0x89,0x09,0x96,0xcc,0x89,0x39,0x5c,0xc8,0x93,
+    0x95,0xcc,0x95,0x9c,0xb0,0x9a,0x56,0x17,0x2c,0xc9,0x26,0x72,0xb1,0x09,0x26,0x72,0xb2,0x23,0x65,0x39,0x43,0x28,0xd9,0x43,
+    0x65,0x21,0x08,0xd3,0x39,0x48,0x42,0x34,0xce,0x54,0x4a,0xb6,0x50,0xe9,0x2a,0xd8,0x7c,0x42,0x4a,0xdb,0xa4,0xad,0xb3,0x24,
+    0x9a,0x65,0xa1,0xa1,0x76,0x71,0x63,0x40,0x81,0x1e,0x13,0x9c,0x48,0xd0,0x75,0x1e,0x13,0x9c,0x48,0xd0,0x78,0x50,0x88,0xd4,
+    0x71,0x22,0xc8,0xca,0x28,0x94,0x82,0x27,0x8a,0x44,0xa1,0xa7,0x8a,0x44,0xa0,0xbb,0x43,0x12,0x48,0x7b,0x1e,0x31,0x24,0x83,
+    0x24,0x32,0xd2,0x08,0x90,0xcb,0x48,0x2e,0x30,0x50,0xb2,0xaa,0x0c,0x8c,0x14,0x34,0xaa,0xa6,0x31,0xc4,0xf4,0x63,0x1c,0x4f,
+    0x1c,0x91,0x45,0x97,0xa4,0x51,0x65,0xc5,0x11,0x14,0xa2,0x71,0x44,0x45,0x28,0x9c,0x44,0x92,0x94,0xac,0xf2,0x4a,0x2c,0xac,
+    0x45,0x10,0xac,0xac,0xd4,0x42,0xb2,0xb2,0x24,0x9b,0x65,0x16,0x92,0x6c,0x59,0x51,0x16,0xca,0xd1,0x16,0xca,0xd2,0xa4,0x56,
+    0xc6,0xaa,0x45,0x63,0xcc,0xd2,0xdb,0x4d,0x2d,0xb2,0x53,0x5b,0xa6,0x24,0x22,0x13,0x09,0x85,0xc0,0xa8,0xe7,0x1e,0x13,0x09,
+    0x85,0x40,0x9c,0xe7,0x1e,0x13,0x08,0x85,0x40,0x98,0xe7,0x1a,0x13,0x08,0x84,0xd3,0x99,0x24,0x41,0xf6,0x92,0x48,0x5a,0x2a,
+    0x49,0x10,0x5a,0x2d,0x11,0x5c,0xa5,0x32,0x48,0xf6,0x52,0x22,0x21,0x36,0x79,0x32,0x59,0x5a,0xa3,0x90,0xa1,0x37,0x51,0x46,
+    0x28,0xd2,0xac,0x61,0x18,0x96,0xd4,0xc4,0x8b,0x2b,0x51,0xa8,0x8c,0x23,0x6a,0x89,0x12,0x56,0x85,0x4c,0x53,0xb6,0xa8,0x93,
+    0x95,0xc7,0xa5,0x28,0x4e,0xd2,0x24,0xa5,0x65,0x10,0x4a,0x67,0x65,0x10,0x45,0x65,0x2b,0x0a,0xa4,0x99,0xc3,0x25,0x19,0x54,
+    0x56,0xca,0x8d,0x94,0xac,0xc9,0x29,0x65,0x0d,0x90,0x8d,0x33,0x87,0x4c,0x44,0x9b,0x6c,0xe4,0xab,0x65,0x32,0x54,0xca,0xe8,
+    0x68,0x5d,0x9c,0x48,0xb0,0x79,0x1e,0x13,0x9c,0x48,0x90,0x6d,0x1e,0x13,0x9c,0xe2,0x41,0xb1,0x47,0x8f,0x94,0x48,0x92,0x32,
+    0x8a,0x25,0x21,0xe5,0x88,0x54,0x86,0x9e,0x29,0x13,0x1e,0xe2,0x09,0x48,0x7b,0x1e,0x31,0x24,0x82,0x2e,0x21,0x11,0x30,0xa9,
+    0x0c,0xba,0x1a,0x43,0x5a,0xc2,0xa2,0x05,0x0b,0x39,0x31,0xa3,0x05,0x09,0x2e,0xa6,0x31,0xcf,0x56,0x63,0x1c,0x4d,0x59,0x11,
+    0xc4,0x96,0x85,0x24,0x51,0x65,0xc6,0x12,0xce,0x7a,0x31,0x11,0x4a,0x27,0x2a,0x4d,0x8b,0xb3,0x49,0x29,0x5c,0xd2,0x4a,0xca,
+    0xc4,0x52,0x2b,0x6c,0x4d,0x10,0xac,0x6b,0x11,0x5b,0x2b,0x49,0x26,0xdb,0x49,0x2b,0x2c,0x69,0x16,0xd8,0xd4,0xa9,0x16,0xda,
+    0xa4,0x59,0x48,0xaa,0xe5,0xa6,0x71,0x22,0xc2,0x61,0x90,0x22,0x39,0xce,0x24,0x2a,0x17,0x02,0x03,0x9c,0xe2,0x42,0x61,0x70,
+    0x7c,0xe5,0x38,0x90,0x98,0x5d,0x39,0x12,0x44,0x1b,0x64,0xc8,0x84,0xca,0x4c,0x88,0x4a,0x2d,0x51,0x1a,0x6e,0x92,0x2d,0xb9,
+    0x12,0x2e,0xe4,0xa2,0xd9,0x5a,0x52,0xd8,0xbb,0x53,0x26,0x26,0x55,0x31,0x8a,0x35,0x95,0x21,0xc4,0x62,0x5b,0x48,0x4a,0x9c,
+    0x22,0xda,0x10,0x49,0x4a,0xda,0x34,0x96,0x56,0xe8,0x92,0x94,0xb1,0xa4,0x4d,0x8d,0x76,0x89,0x65,0x2b,0x10,0x95,0xb2,0xcc,
+    0x96,0xca,0x50,0x9a,0x49,0xb0,0xb9,0x47,0x2a,0x72,0xb6,0x92,0x73,0x94,0x45,0x27,0x2b,0x08,0xa5,0x4d,0x84,0x44,0xa3,0x35,
+    0x29,0xc5,0x22,0x35,0x65,0x12,0x42,0x35,0x65,0xa1,0xa1,0x13,0xb3,0x8b,0x06,0x91,0xe3,0xcb,0x38,0xb0,0x61,0x1e,0x3c,0xb3,
+    0x89,0x05,0xcc,0x78,0xd7,0x38,0x92,0x32,0x88,0x22,0xa1,0x25,0x66,0x5a,0x16,0x59,0x88,0x94,0x59,0x66,0x52,0x45,0xc4,0x91,
+    0x25,0x08,0xb4,0x21,0x11,0x21,0xae,0x22,0xa8,0x26,0x42,0x2a,0x64,0x1e,0x8c,0x77,0x48,0x59,0x84,0x1d,0x95,0x20,0x88,0xc1,
+    0x42,0x59,0x55,0x88,0x31,0x5b,0x4c,0x69,0x8c,0x51,0x25,0x68,0x84,0x23,0x29,0x6c,0x75,0x32,0x9d,0xa1,0x09,0x33,0x9c,0xb6,
+    0x4b,0x67,0x6c,0xc4,0x45,0x6c,0xf1,0x09,0x37,0x3b,0x11,0x5b,0x2c,0xf2,0x3b,0x16,0x51,0x55,0xb6,0x54,0x96,0xd9,0x4d,0x5d,
+    0x94,0xf4,0xad,0x9c,0xa9,0x2b,0x6c,0x94,0xae,0xca,0x97,0x6e,0x9c,0x48,0x44,0xe3,0x41,0x63,0xb2,0x84,0x4e,0x34,0x15,0x3b,
+    0x28,0xf3,0x8d,0x05,0x0e,0xca,0x3c,0xe3,0x53,0x4c,0x84,0xa1,0x3d,0x2a,0x3d,0xaa,0xa3,0xa7,0xa9,0x1a,0x2a,0xfa,0x2d,0x92,
+    0x9d,0xb9,0x2a,0xde,0x4e,0xe5,0x29,0x29,0xec,0xad,0x4c,0xac,0xa5,0x52,0x11,0xb1,0x2f,0x12,0x66,0x50,0x89,0x54,0x71,0x1b,
+    0x13,0xc8,0x47,0x12,0xec,0x52,0xca,0x74,0xcf,0xa8,0x9b,0x74,0xa7,0x6c,0xc8,0x8e,0x77,0x32,0x56,0xdb,0x08,0xa2,0x59,0x42,
+    0x6c,0x42,0x59,0x6c,0x99,0x1d,0xb3,0xa2,0x51,0xec,0x6a,0xab,0x63,0xe9,0x76,0xca,0x95,0x16,0x51,0x5a,0xdb,0xa1,0x27,0x0a,
+    0xb6,0x50,0x55,0x16,0x70,0x8b,0x6c,0x13,0x46,0x9c,0x7d,0x94,0x13,0x46,0x9c,0x7d,0x94,0x8c,0xa8,0x41,0x33,0x95,0xcc,0x4b,
+    0x29,0x54,0x8b,0x12,0x5a,0x31,0x28,0xec,0xec,0xd4,0x85,0xb5,0x32,0xa1,0xee,0x85,0x2a,0x16,0xd4,0x47,0x1a,0xa7,0x27,0x1e,
+    0x42,0x2b,0xa2,0x90,0x92,0xba,0x16,0x20,0x88,0xe5,0xa0,0xa8,0xa3,0x45,0xb6,0x98,0x84,0x8a,0xf2,0x98,0x88,0xe7,0x4c,0xc8,
+    0xcc,0xa7,0x4d,0x32,0x36,0x74,0xcc,0x94,0xa2,0x65,0x14,0x44,0xd9,0xdb,0x10,0x46,0x99,0x4b,0x29,0x36,0x51,0x6c,0x55,0x3b,
+    0x6c,0x9a,0xbb,0xc9,0x96,0x52,0xd2,0x96,0x7a,0xa4,0x5b,0xd5,0x32,0xc9,0xd5,0xea,0xce,0xc2,0x27,0x04,0x0f,0x3c,0x22,0x70,
+    0xf3,0xcf,0x1e,0x70,0xe3,0xcf,0x1e,0x74,0xe9,0x48,0xcb,0xb2,0x54,0xbb,0x27,0x7b,0x23,0x5d,0xb5,0x90,0xa9,0xdd,0x69,0xdd,
+    0x69,0xb6,0x95,0xed,0xc8,0xd3,0xec,0x9b,0xb6,0xc9,0xf2,0xb6,0x8a,0xac,0x4c,0xa8,0xca,0xcf,0x2a,0x31,0x1c,0x4b,0x71,0x84,
+    0x71,0x2f,0x29,0x1c,0x48,0xdc,0x84,0xb2,0xb7,0x32,0xa7,0x3a,0x26,0xb2,0xc5,0xd2,0xc6,0xea,0x47,0x3b,0x32,0x5c,0xad,0x49,
+    0xb2,0xb1,0xa9,0x6d,0x8f,0x35,0x77,0xd7,0x73,0x91,0xaa,0x6e,0x8a,0x24,0x22,0x76,0xc1,0x34,0xa2,0xc7,0x95,0xb0,0x49,0x38,
+    0x91,0xe5,0xb0,0x45,0x38,0x91,0xe5,0xb4,0xec,0x84,0x52,0x95,0xcd,0x24,0xa5,0xb3,0x54,0xa5,0x4c,0x89,0x4a,0xcf,0x24,0x91,
+    0x2d,0x52,0xa3,0xb5,0x4a,0x84,0xb6,0x8c,0x94,0x4b,0x62,0xc4,0x2c,0x4d,0xa3,0x24,0xc6,0xaa,0x22,0xc6,0x90,0x8a,0xdc,0x59,
+    0x08,0x8a,0xdc,0xa6,0x44,0x3c,0xa8,0x49,0x88,0x42,0xb2,0xd8,0x89,0x0b,0x71,0xe2,0x24,0x29,0xdd,0x90,0x88,0xac,0xb1,0x0a,
+    0x9b,0x2c,0x43,0x5b,0x3a,0x5a,0x6c,0x4a,0x21,0x3b,0x3b,0x31,0x37,0x2b,0x21,0x32,0xa2,0x94,0xa9,0x5d,0x89,0x36,0x9e,0xd6,
+    0x9e,0xfa,0x4d,0xea,0xe2,0x61,0x10,0xd6,0xe7,0x84,0x43,0x0f,0x9e,0x3c,0x2c,0xf9,0xe3,0xd3,0xaa,0xa2,0xba,0xe4,0x2e,0xe4,
+    0xde,0xe4,0xfb,0x93,0x7b,0xad,0xab,0xba,0xab,0xba,0x6a,0xee,0xaa,0xee,0x93,0xee,0x4b,0xee,0x4b,0xdb,0x91,0xee,0xf4,0xae,
+    0x59,0x44,0x2b,0x96,0x52,0xab,0x89,0x94,0x42,0xe2,0x73,0x12,0xe2,0xf1,0x04,0xb8,0xbc,0xa4,0xb8,0xb1,0xb1,0x1e,0x59,0x4d,
+    0xae,0x55,0xae,0x53,0xeb,0x89,0xaf,0xb6,0xab,0x96,0xab,0x96,0xa3,0x61,0x7b,0x04,0x98,0xd8,0x56,0xc1,0x16,0x3e,0x13,0xc1,
+    0x06,0x3e,0x13,0xd6,0xe4,0xa2,0xbb,0x9a,0x99,0x6e,0x6a,0x65,0xb9,0xa9,0x15,0xb9,0xa8,0xef,0x92,0x84,0xba,0x93,0x2b,0xa9,
+    0x33,0xb9,0xe4,0xca,0xf9,0xa8,0x4f,0x88,0xa1,0x7e,0x22,0x84,0xf1,0x22,0x28,0x5a,0xaf,0x39,0x26,0x9e,0xd9,0x26,0x9e,0xc5,
+    0x92,0x69,0xec,0xa6,0x9a,0x59,0x4e,0x22,0x49,0x6c,0xe2,0x24,0x96,0xc7,0x88,0x92,0x53,0xb4,0xa4,0x96,0xc4,0x3a,0xb9,0xc4,
+    0x3a,0xb9,0xd3,0xab,0x9c,0xcb,0xb9,0xc8,0x4e,0xe5,0x44,0xee,0x5a,0xdc,0xec,0x56,0xf3,0xc4,0x3f,0x3c,0x43,0xf3,0xd3,0xd6,
+    0x9b,0xaf,0xfd,0x3f,0xd3,0xf7,0x25,0xf7,0x25,0xf7,0x49,0xef,0xae,0xfb,0x4a,0xf7,0x4a,0xf7,0x4b,0x7d,0xaf,0x75,0x69,0xec,
+    0x97,0xec,0x97,0xef,0x7b,0xd3,0x4f,0x75,0x4f,0x2d,0x55,0xcb,0x2d,0x5c,0x4c,0x8b,0xdd,0x69,0xcb,0x22,0xbc,0xec,0xa9,0x3c,
+    0x48,0xd1,0x09,0x3c,0x4b,0x10,0x93,0xca,0xc9,0xae,0xea,0x51,0x30,0x89,0xc1,0x16,0x51,0x30,0x89,0xc1,0x16,0x71,0x31,0xe5,
+    0x04,0x19,0xc4,0xc7,0x95,0x6f,0x49,0xef,0x49,0xda,0x74,0xad,0xa7,0x25,0x15,0xdc,0xd9,0x77,0x36,0x54,0xf2,0x36,0xd3,0xd2,
+    0x3a,0x65,0xe8,0xb6,0xb4,0x8b,0x6b,0x49,0xda,0xd4,0xad,0x32,0xc9,0x3e,0xd4,0x88,0x4e,0xd4,0xc8,0x4e,0xd4,0xc8,0xb7,0x9c,
+    0x88,0xea,0xbc,0xe9,0x25,0x2c,0xe4,0x91,0x4a,0xc5,0x92,0x45,0x2b,0xaa,0x56,0xda,0xa5,0x6c,0xe9,0x25,0x71,0xe4,0x24,0x92,
+    0x9c,0x49,0x09,0x24,0xb2,0x91,0x55,0xe9,0x32,0x4b,0xae,0xf5,0xde,0xc9,0x7e,0xc8,0xfe,0xd3,0xea,0xd3,0xd7,0xb5,0xff,0xff,
+    0xff,0xff,0xba,0xfb,0xaf,0xba,0xfb,0xaf,0xff,0x6a,0xfd,0xfa,0xdf,0xad,0xfa,0xee,0x9a,0xff,0xfb,0x5e,0xf5,0x74,0xef,0x7d,
+    0xb2,0x5f,0xd5,0xea,0xd7,0x6b,0xb5,0xbd,0xd6,0xf7,0x5b,0xf5,0xbe,0xb2,0x89,0xb1,0xdc,0xa2,0x65,0x08,0x72,0x8b,0xb0,0x87,
+    0x38,0x99,0x57,0x7b,0x27,0x7d,0x76,0xad,0x7f,0xdd,0x3a,0x4d,0xd3,0xa4,0xde,0xe8,0x8d,0xee,0x93,0xdf,0x5d,0xff,0x5c,0xbd,
+    0x73,0xf2,0xf6,0xf5,0xd3,0xfc,0x8f,0xfb,0xef,0xff,0x7d,0xad,0xf7,0xa1,0x3d,0xa1,0x2b,0xda,0xaf,0xeb,0xeb,0x2a,0xd7,0x3a,
+    0xd2,0xc5,0x93,0x22,0xb1,0x24,0xc8,0xae,0xbe,0xd7,0xdd,0x7d,0xd5,0xfd,0x5f,0xab,0xf5,0xbf,0x5b,0x5f,0xbf,0xff,0xff,0xff,
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xb5,0xf7,0x5f,0x7f,0xde,0xbd,0xeb,0xee,0xbe,0xda,0xfb,0x5f,0xff,0xff,
+    0xeb,0xca,0x51,0x1f,0x29,0x44,0x7c,0xa7,0x15,0xf2,0x9d,0x7d,0xd7,0xdb,0x27,0xdd,0x7d,0xff,0xb5,0xff,0xff,0xff,0xbd,0x7b,
+    0xd5,0x3b,0xd3,0x23,0x7f,0x4d,0xad,0xc8,0xda,0xdd,0x5a,0xda,0xff,0xff,0x6a,0xf5,0x7f,0xdf,0xf3,0xd3,0xcb,0xbf,0xd6,0xf5,
+    0x5b,0xd7,0x7e,0xd7,0xff,0xf7,0xad,0xeb,0xff,0xff,0xff,0xf5,0xff,0xff,0xdf,0x5b,0xfe,0xfd,0x5f,0xd5,0xd7,0xda,0xfd,0xff,
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xfe,0xbf,0xff,0xff,0xff,0x5f,
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xfe,0xff,0xb7,0x5e,0xf5,0xef,
+    0x23,0xfd,0x3f,0xd3,0xda,0xd3,0xda,0xfd,0xae,0xa7,0x28,0x44,0x48,0x5c,0x68,0x7c,0xe1,0x11,0xa3,0xc7,0x84,0x5c,0x89,0x24,
+    0x89,0xbe,0xdd,0x55,0x51,0x34,0x24,0xa9,0x92,0x91,0x08,0xac,0x6b,0x55,0x96,0x90,0xa0,0x9b,0x7c,0x41,0x4c,0xe2,0x5b,0xb1,
+    0x62,0x1a,0x86,0x5b,0x8c,0x9c,0xc5,0x1e,0xe2,0x4a,0x42,0x41,0x0c,0xd3,0x36,0x70,0x89,0x0a,0xd8,0x44,0x6d,0xa0,0x88,0xb3,
+    0x90,0x26,0x51,0xa1,0x58,0x5e,0x43,0x84,0x42,0x36,0x24,0xe3,0x4a,0x72,0x94,0xa5,0x2d,0x08,0x55,0x49,0xdb,0x89,0x44,0x5a,
+    0xd5,0x26,0x7b,0xa4,0xa4,0x49,0xce,0xeb,0x95,0x48,0x61,0x6d,0xf1,0x05,0x23,0xb2,0xba,0x12,0x66,0xa3,0x6d,0x88,0xb5,0x3b,
+    0x95,0xa2,0x31,0xf4,0x93,0xb3,0xde,0x24,0xa9,0xa3,0x95,0xce,0xd9,0xe2,0x6a,0xc4,0x9c,0x22,0x3c,0x78,0x54,0x26,0x34,0x68,
+    0xd1,0xa3,0xde,0x6a,0x49,0x2e,0xee,0xe9,0x52,0xaa,0x45,0x2a,0x4b,0x49,0x2b,0x08,0xdd,0x72,0x24,0x20,0x4d,0xf8,0x93,0x38,
+    0x4d,0xbe,0x21,0xa8,0xf7,0x74,0x52,0x30,0x8b,0xb2,0xc4,0x30,0xbb,0xc4,0x1e,0x13,0xa3,0xa6,0x3c,0x5c,0xa8,0x22,0x73,0xa0,
+    0x89,0x45,0x84,0xd0,0x4e,0x43,0x8b,0x0b,0xa2,0x94,0xe2,0xce,0x72,0x94,0xa5,0x6d,0x8c,0x64,0xd5,0x3b,0x89,0x44,0x55,0x5a,
+    0xe7,0x55,0x54,0xc9,0x4c,0x4b,0x2a,0xaa,0xa4,0x66,0xdf,0x94,0x8e,0x2d,0xde,0x66,0xa7,0x76,0xad,0x44,0xb4,0xda,0x51,0x6f,
+    0x25,0x89,0xde,0x72,0xda,0x39,0x73,0xb6,0x79,0xea,0xca,0x2c,0x58,0xb0,0x98,0xf1,0xa1,0x51,0xa3,0x45,0x8d,0x75,0x44,0xa5,
+    0x54,0xed,0xd5,0x2a,0xaa,0xbd,0x56,0x95,0xc5,0x95,0xae,0x99,0x08,0x61,0xed,0xd7,0x31,0x50,0xb7,0xf2,0x92,0x2c,0xaf,0x45,
+    0x23,0x09,0xbb,0xcc,0xc2,0x2d,0xb1,0x05,0x8d,0x6d,0xb6,0x15,0xb6,0x87,0x89,0x68,0x79,0x45,0x8f,0x8f,0x90,0xe7,0x08,0x89,
+    0x65,0x39,0xce,0x24,0xec,0xa5,0x6d,0x98,0x89,0x6a,0x8b,0x89,0x90,0x89,0xa5,0xd6,0x24,0xca,0xba,0xa7,0x39,0x5a,0xae,0x91,
+    0x8e,0xdd,0xaa,0x56,0x77,0x4f,0x64,0x95,0xbe,0xd4,0x5b,0xe9,0x4e,0xed,0x39,0xdf,0x62,0x5f,0x29,0x5a,0x3b,0x67,0x96,0xac,
+    0xa5,0x16,0x34,0x78,0xb1,0xa1,0x30,0x88,0xb1,0x62,0xdd,0x52,0x93,0x4a,0xef,0xc9,0xaa,0xa9,0x75,0x4a,0xaa,0xca,0x57,0xfd,
+    0x0a,0x1b,0xea,0x9b,0x8b,0x6f,0x74,0x46,0x3d,0xda,0x69,0x47,0xbb,0xb3,0x31,0x6f,0x6d,0x8f,0x7b,0x84,0xca,0x9a,0x08,0xb2,
+    0xa1,0xac,0x58,0xf4,0x36,0x8a,0x71,0x61,0x1b,0x29,0x4e,0x24,0xe7,0x65,0xb2,0x90,0xcb,0xad,0x39,0xe8,0x94,0xba,0xe2,0xc8,
+    0x45,0xaa,0xf6,0xdb,0x4d,0x74,0x63,0xbd,0x7d,0x95,0x97,0xd2,0x89,0xdd,0x35,0x3b,0xdd,0x4f,0xb4,0xe7,0x69,0xd8,0x97,0xa1,
+    0x37,0x2b,0x67,0x96,0xad,0x9c,0xe2,0xc4,0x8d,0x16,0x3c,0x22,0x3c,0x58,0xb7,0x55,0x55,0xaa,0xdd,0x55,0x55,0x6d,0xe9,0x56,
+    0xb2,0x9d,0x5a,0xd6,0x61,0xb2,0xad,0x74,0x27,0x7f,0x62,0xdf,0xf1,0x2e,0xdd,0x31,0xaf,0xb8,0xb7,0x76,0x11,0x7c,0x22,0xda,
+    0x1f,0x38,0xb8,0xda,0x89,0x16,0x13,0x4d,0x94,0xa7,0x12,0x72,0x96,0xda,0x33,0x23,0x5a,0xe5,0xcd,0xaf,0x58,0xb2,0x11,0x75,
+    0x4d,0x4a,0xfa,0x6a,0x99,0x0e,0xde,0xba,0xb7,0x7f,0x9d,0xff,0x6d,0xfc,0xf7,0xd9,0xfb,0x9d,0xb5,0x13,0x68,0xf2,0x96,0x5a,
+    0xd9,0x4a,0x71,0x62,0x46,0x8b,0x1a,0x34,0x26,0x77,0xaa,0xaa,0xe9,0x75,0xd6,0xa9,0xb7,0xd6,0xab,0x6e,0x93,0x27,0x52,0x95,
+    0xff,0x43,0x51,0x56,0xb8,0x9d,0xfc,0x5b,0xfc,0x4b,0xbd,0x8d,0x7b,0x42,0xde,0xc7,0xbc,0x6b,0x84,0xe7,0xa4,0x73,0x8b,0x08,
+    0xa6,0xca,0x53,0x9c,0xe5,0xbb,0x46,0x6b,0xad,0x3b,0x22,0x5a,0xb5,0x89,0x52,0x57,0x5c,0x49,0x12,0xeb,0x56,0xdb,0xa6,0xb9,
+    0xdf,0x5e,0xdd,0xda,0xce,0xf4,0xf6,0xdb,0x4d,0x1f,0x79,0xfb,0x3b,0xcf,0x89,0xba,0xd9,0x59,0xce,0x24,0xe3,0x45,0x8d,0x1a,
+    0x13,0x7a,0xd5,0x57,0x5d,0x6b,0xd5,0x37,0xeb,0x55,0x6e,0xb9,0x3a,0x29,0x5f,0xf8,0x9d,0xa6,0xb9,0xdf,0x6b,0x3d,0xfc,0x5f,
+    0x6a,0x77,0xb8,0xd7,0xb1,0x6f,0x1e,0xe3,0x58,0x4e,0x91,0xce,0x2c,0x69,0x76,0x52,0x9c,0xe7,0xbb,0x44,0x5f,0x5b,0xb2,0x2a,
+    0xd5,0xa8,0x95,0x44,0x6b,0xac,0x49,0x08,0xd7,0x5a,0x65,0xdd,0x35,0x96,0xff,0xb6,0xd3,0x5d,0xb7,0xf2,0xef,0xb7,0x69,0x9f,
+    0x73,0xf3,0xb9,0xe2,0x6b,0x72,0x94,0xa7,0x38,0x91,0xa2,0x4e,0x25,0xeb,0x4d,0x2a,0xfe,0xb4,0xd7,0x4f,0x74,0xd5,0x77,0xeb,
+    0xd3,0x7e,0x9a,0x4d,0x14,0xb7,0xf8,0xdd,0xad,0x4b,0x77,0xcf,0xed,0x1d,0xf8,0x97,0xb1,0xaf,0x13,0x62,0x62,0x69,0x1d,0x94,
+    0x58,0x45,0x3b,0x29,0x59,0x6e,0xe8,0xcd,0x74,0xd3,0x4d,0x91,0x2e,0x9a,0x67,0xaa,0xd7,0xa2,0xb4,0x4f,0xac,0xab,0x5f,0xb6,
+    0xee,0xb9,0xef,0xe9,0xdd,0xd3,0x6f,0xed,0xed,0x36,0xec,0xfc,0xb6,0x54,0x5a,0xee,0x52,0x95,0x8b,0x39,0x45,0x8b,0x7d,0x34,
+    0xb5,0xaf,0xd7,0xf5,0xb4,0xe9,0xaa,0xb7,0xed,0x7a,0x6f,0x55,0xad,0xbf,0xed,0xbf,0xc6,0xd1,0x57,0x6f,0x79,0x7e,0x2d,0xf3,
+    0xdc,0xb8,0xb6,0x2e,0x93,0x29,0xca,0x70,0x8d,0x36,0xd9,0x6f,0x74,0x6b,0x54,0xfb,0xd2,0xd5,0xab,0xd3,0x54,0xeb,0x3e,0x92,
+    0x6a,0xd4,0x4a,0x4a,0xb4,0xd5,0xee,0xbd,0xb4,0xdd,0x33,0xdf,0xab,0x6a,0xfb,0xe7,0xbc,0xa9,0xdd,0x96,0x7a,0xf7,0x2b,0x67,
+    0x29,0xce,0xdf,0xa6,0xab,0x5f,0xf4,0xe9,0xd7,0xd3,0x5f,0x7d,0xfa,0x4e,0xd7,0xed,0x37,0xd5,0x5d,0xdf,0xa6,0x54,0xfb,0x12,
+    0xd5,0xd3,0xba,0x62,0x53,0xcb,0xce,0xe7,0xba,0xa3,0xce,0x53,0x8d,0x2a,0x77,0xde,0xe8,0x89,0xaf,0xdd,0x75,0xed,0x5d,0x2f,
+    0xcf,0x5a,0xeb,0x7e,0xbe,0x25,0x22,0x35,0xf7,0xb4,0xd6,0x55,0x77,0x2d,0xfb,0xfb,0x7e,0x54,0xdb,0x95,0x6b,0xee,0x59,0x67,
+    0x8b,0x7f,0x5d,0x75,0xff,0xff,0xeb,0xff,0xff,0x77,0xfd,0x7f,0xee,0xfa,0xaf,0xf2,0xcb,0x7f,0xe3,0x6a,0x5f,0x13,0xe2,0xea,
+    0xa7,0x9e,0x2e,0x11,0xab,0xdf,0x75,0x35,0xd7,0xff,0xef,0xb9,0x2a,0xbf,0xff,0x13,0x5c,0x9d,0x7f,0xe2,0x64,0xaa,0xff,0xdd,
+    0xdd,0xfe,0x7b,0xfd,0xde,0x7a,0xfd,0xed,0xcb,0xdf,0xaf,0xab,0x5f,0xff,0xff,0xff,0xf4,0xd7,0xff,0xbf,0xb4,0xfb,0xd3,0x56,
+    0xb6,0x9d,0xff,0xf9,0x6d,0xed,0x59,0x67,0xeb,0x53,0xd9,0x62,0x59,0xc5,0xfb,0xa6,0xf5,0x4b,0xed,0x7e,0xbe,0xd3,0xaf,0x75,
+    0x7d,0x57,0xff,0x9f,0x5d,0x6d,0x3a,0x75,0x2e,0xab,0x2e,0xbf,0xee,0xff,0x79,0x7a,0xff,0xbe,0x5f,0xdf,0x5b,0x4f,0xd7,0xff,
+    0xff,0xff,0xff,0xff,0x5f,0xff,0xbd,0x37,0xad,0xfb,0xaf,0xef,0xf7,0xf6,0xeb,0xab,0x2e,0x57,0x29,0xfd,0xd5,0xff,0xf7,0x57,
+    0xd7,0xff,0xfe,0xe9,0xd5,0xd7,0x7d,0x7f,0xef,0xae,0xcb,0xb5,0xa7,0x4f,0xfe,0x7d,0x27,0xfd,0xeb,0xff,0xff,0xfe,0xff,0xbf,
+    0xae,0xf5,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x7f,0xff,0xaf,0xae,0xcb,0xff,0x6b,0x69,0xff,0xbd,0x7f,0xfd,0xaf,
+    0xff,0xff,0xff,0xda,0x7f,0xfd,0xeb,0xff,0xfe,0xdf,0x7d,0xfe,0xbf,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xbf,0x7f,0x5f,0xff,
+    0xff,0xff,0xff,0xff,0xff,0xfe,0xbf,0xfa,0xff,0xfd,0xaf,0xff,0xb5,0xff,0xef,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+    0xee,0x99,0x4a,0x11,0x09,0x8d,0x1a,0x1d,0x08,0x9c,0xe7,0x39,0xc0,0x47,0x39,0x58,0xf0,0x98,0xb1,0xa1,0xb1,0xe7,0x39,0xce,
+    0x74,0xe4,0x49,0x24,0x88,0xdb,0xb1,0x76,0xa9,0x52,0xfd,0xa6,0xea,0xaa,0x89,0xc5,0xdb,0x91,0x2a,0x56,0xf2,0xd8,0x92,0xc9,
+    0x92,0x22,0x8b,0x12,0x46,0x53,0xbd,0x64,0x30,0x8c,0xa4,0x67,0x1b,0xd6,0x24,0xd1,0x02,0x06,0xab,0x67,0xf4,0x9d,0x42,0x28,
+    0x98,0x4c,0xbb,0x42,0x8a,0x47,0xa2,0x59,0x5b,0xe5,0x10,0x53,0x31,0x35,0xb1,0x77,0x65,0x28,0x86,0xaa,0xac,0xf7,0x62,0x0a,
+    0xc9,0x0a,0xa4,0xac,0xe1,0x96,0xe8,0x61,0x59,0x32,0x76,0xd9,0x76,0x21,0xc7,0xa2,0x3a,0x6c,0x7b,0xca,0x53,0x59,0x13,0x57,
+    0x2b,0x65,0x32,0x68,0x3a,0x4a,0xdd,0x87,0xca,0x22,0x92,0xa4,0xb6,0xd1,0x64,0x2c,0xb3,0xd7,0xbc,0xe1,0x95,0x33,0x14,0xaa,
+    0xcd,0x13,0x8d,0xb4,0x82,0x6a,0x62,0xb0,0x83,0x08,0x98,0x82,0x42,0x64,0x2a,0x18,0x98,0x81,0x26,0x18,0x34,0xa1,0x40,0x99,
+    0xc5,0x9d,0x46,0xa6,0x42,0x8c,0x61,0x10,0xb4,0x2e,0x61,0x61,0x14,0x50,0x86,0x98,0xc1,0xa6,0x1c,0x19,0x09,0x0b,0x12,0x71,
+    0x66,0x1b,0x64,0x46,0x1a,0x14,0x1a,0xc2,0xc0,0x84,0x83,0xc2,0x28,0x72,0x68,0xcc,0xa1,0x00,0xb8,0x60,0x6b,0x8b,0x84,0x47,
+    0xf1,0x02,0x44,0x44,0x85,0x03,0xa0,0x80,0x3a,0x87,0x85,0x42,0x96,0x84,0x0b,0x08,0x04,0x47,0x1e,0x28,0x26,0x28,0x79,0x02,
+    0x2a,0x88,0x71,0x83,0xc2,0x81,0x90,0xe0,0x5c,0x20,0x15,0x61,0x1a,0xcc,0x71,0x43,0xc2,0x81,0x70,0xd0,0x74,0x11,0x02,0x70,
+    0xa0,0x46,0x86,0x8b,0x1a,0xce,0x53,0x8d,0x3b,0x6c,0xac,0x0a,0x51,0xe2,0x45,0xce,0x52,0x8d,0x3b,0x6d,0xb2,0x32,0x98,0x84,
+    0xd2,0xbb,0x4c,0x59,0x68,0xca,0xb4,0xfc,0xec,0xf2,0x49,0xe9,0x70,0x8b,0x98,0x89,0x64,0x69,0xf0,0x99,0x0c,0x7f,0x4a,0x66,
+    0x9a,0x0a,0x88,0x10,0x52,0x95,0x35,0x48,0x84,0xa1,0xe2,0x08,0xce,0xe9,0xa4,0x72,0x4c,0x84,0xa2,0x36,0x7f,0xad,0x3a,0x4d,
+    0x8b,0x2f,0x9a,0x9a,0x22,0x56,0x72,0xfc,0x8d,0x5d,0x3c,0xfb,0xb6,0x4d,0x25,0xb2,0xcb,0x91,0xd4,0x4d,0x24,0x56,0x36,0xe8,
+    0x96,0x95,0x76,0xee,0xeb,0x3a,0x5b,0xce,0xf9,0x49,0x64,0xd5,0xdb,0x74,0x9a,0x1a,0xb4,0x8b,0x63,0xd9,0x19,0x2b,0x5f,0xbd,
+    0xf6,0xd2,0x74,0xf6,0x35,0x53,0x36,0xab,0x2e,0x75,0xc4,0xaa,0x71,0x11,0x24,0xb1,0x3a,0x22,0x64,0x2a,0x14,0x26,0x20,0x49,
+    0x4e,0xe8,0xa8,0xa6,0x28,0x86,0x24,0x63,0x12,0x98,0x94,0x51,0x16,0x46,0x20,0x49,0x0c,0x2c,0x41,0x4e,0xdc,0xbc,0x88,0xe2,
+    0x8f,0x10,0x3d,0x14,0x4a,0x37,0x31,0x62,0x05,0x8a,0x3e,0x76,0x52,0xda,0x21,0x4d,0x28,0x81,0x63,0x06,0xca,0x73,0x5a,0x21,
+    0x4c,0x73,0x39,0x0e,0x8e,0x8b,0xd3,0x30,0x91,0x42,0x45,0x09,0x30,0x96,0x75,0xd3,0x30,0x91,0x42,0xc6,0x0d,0x1c,0x3c,0x40,
+    0xba,0x71,0x21,0x13,0x8d,0x0c,0x84,0x46,0x84,0x4e,0x73,0x9c,0x04,0x43,0xb2,0x8f,0x38,0xd0,0xb8,0xf1,0xa1,0x13,0x94,0xe7,
+    0x4d,0x32,0x12,0x92,0x57,0xb1,0x76,0xaa,0x95,0x7d,0xa2,0xaf,0x22,0x68,0x96,0x85,0xdb,0x92,0x92,0xa6,0xea,0xe5,0x29,0x2b,
+    0x44,0xec,0xea,0xca,0x55,0xd4,0x82,0x31,0x26,0x65,0x08,0x95,0x55,0x33,0x4c,0x20,0x69,0x1c,0x4b,0xb5,0x92,0xd3,0x3e,0xa2,
+    0x6f,0x72,0x91,0xaa,0x23,0x9d,0xf6,0xc4,0x14,0x90,0x8a,0x25,0x94,0x26,0xde,0x46,0x21,0xa5,0x91,0xdb,0x6d,0x4b,0x33,0x1a,
+    0xaa,0xd8,0xf6,0xd0,0x91,0x45,0xa6,0x95,0x16,0x52,0xd9,0x26,0x70,0x8a,0x54,0xec,0x23,0x29,0x99,0x48,0xc8,0x96,0x9c,0xb6,
+    0x24,0x89,0xa0,0xaa,0x5a,0x73,0x86,0x76,0x91,0x0a,0x4d,0x34,0xdb,0x62,0x0a,0x8b,0x08,0xa5,0xee,0xc2,0x22,0xe8,0xc5,0x15,
+    0x5a,0x76,0xd0,0xd4,0x54,0x41,0xeb,0x5d,0xd8,0x91,0xe8,0xa4,0x32,0x90,0xa6,0x42,0x4c,0x60,0x99,0x85,0x95,0x31,0xb9,0x8a,
+    0x29,0x8d,0x0a,0x14,0x26,0x20,0x48,0x45,0x14,0x72,0x6a,0x28,0x68,0x81,0x81,0x50,0x80,0xb1,0x27,0x16,0x61,0xa9,0xa4,0x20,
+    0x78,0x50,0x6b,0x0b,0x02,0x13,0x0d,0x1e,0x86,0x68,0xcc,0xa3,0x82,0xa1,0x61,0xb8,0xb8,0xf1,0xbc,0x40,0x91,0x13,0x84,0x83,
+    0xa0,0x80,0x3a,0x41,0xe1,0x10,0x97,0x10,0x2c,0x70,0xf1,0xc7,0x8a,0x09,0x8a,0x1e,0x41,0xbc,0xc2,0x46,0x0f,0x0a,0x05,0xc3,
+    0x41,0x70,0x90,0x55,0x0f,0xa6,0x88,0x51,0x43,0x42,0x01,0x50,0xd0,0x74,0x11,0x02,0x70,0xa0,0xfa,0x12,0x70,0xab,0x65,0x16,
+    0x24,0xa2,0x5b,0x6c,0x0a,0x11,0xa7,0x1f,0x65,0x12,0x73,0x9d,0xb6,0xc8,0xca,0x84,0x13,0x49,0xa7,0xb1,0x25,0x52,0x2f,0x5f,
+    0x3b,0x3b,0x35,0x2d,0x55,0xa0,0x9b,0xa1,0x4a,0x92,0xdb,0xa1,0xaa,0x72,0x75,0x4b,0xc7,0x90,0x92,0xba,0xb5,0x21,0xb0,0xa8,
+    0xa3,0x45,0xb6,0xaa,0xcd,0x32,0x1e,0x62,0x23,0x9d,0x35,0xad,0x34,0xc8,0xd9,0xd3,0xda,0x69,0xa2,0x11,0x36,0x76,0xda,0xc8,
+    0xd4,0xa4,0xd9,0x45,0xbe,0x99,0x9a,0x5a,0xbb,0x7d,0xd4,0xb4,0xa5,0x9c,0xbb,0x23,0xa5,0x54,0xcb,0x6d,0xa9,0x33,0xd7,0xb3,
+    0xbe,0xd5,0x25,0xb4,0xdd,0x95,0x68,0x59,0x1a,0x57,0x28,0xb7,0xc8,0xeb,0x91,0xb7,0x91,0xdc,0xf4,0xd6,0xec,0x4b,0x6a,0x88,
+    0xd5,0x3a,0x6e,0x5f,0x3e,0xba,0x79,0x4b,0xb2,0x26,0x46,0x49,0xcc,0x84,0xd9,0x54,0xba,0x62,0x18,0x91,0x8c,0x59,0x0a,0x7c,
+    0xde,0x20,0xe4,0x20,0xb1,0x05,0x3c,0xe4,0x2e,0xa4,0x38,0xa3,0xb1,0x83,0xd1,0x4f,0x35,0x91,0x38,0x81,0x62,0x8b,0x67,0x9c,
+    0xa8,0xa8,0x85,0x34,0xa2,0x87,0x8e,0x1b,0x29,0xcc,0x9c,0x85,0x31,0xcc,0xe4,0x3a,0x2c,0xbc,0x85,0x31,0xc5,0x0d,0x18,0x24,
+    0xc7,0x65,0xf2,0x14,0xc7,0x14,0x2c,0x50,0xd1,0xc3,0xcc,0x7a,0x71,0x27,0x16,0x13,0x16,0x3c,0x3a,0x51,0xe5,0x39,0xc0,0x41,
+    0x3c,0xe7,0x12,0x13,0x12,0x3c,0x36,0x51,0xa7,0x29,0xd3,0x55,0x25,0x25,0x4d,0xc5,0xec,0x9a,0xad,0x76,0x9b,0x5a,0x54,0xb5,
+    0x16,0x8a,0x8b,0x22,0xa4,0x9d,0xab,0xb6,0x92,0xd6,0x9b,0x3d,0x14,0xb6,0x93,0x23,0x21,0x94,0xa9,0xc6,0xb6,0xb4,0xc9,0x30,
+    0x81,0x24,0x2a,0x17,0xeb,0x74,0xc5,0x93,0x38,0xf6,0xe9,0xa4,0xa9,0x56,0xd9,0x7d,0x35,0x16,0x96,0xc5,0xbf,0x38,0x82,0xa6,
+    0x96,0xdb,0x6f,0x23,0x33,0x17,0x5e,0x35,0xed,0x3a,0x4a,0xb6,0x5d,0xca,0x67,0x08,0xaa,0xd9,0x42,0x65,0xc4,0x1c,0x92,0x25,
+    0xee,0xca,0x8e,0xa8,0x22,0x92,0xed,0x84,0x4a,0x8e,0x89,0x69,0x55,0xb9,0x6c,0x44,0xb1,0xab,0xfb,0x1e,0xc4,0xa2,0x3a,0xad,
+    0x37,0x2d,0x39,0x02,0xa9,0x56,0xed,0x85,0x69,0xa1,0x95,0xfb,0xb1,0xa5,0x4c,0x6a,0xfd,0x3b,0x38,0x45,0x33,0x2a,0x98,0x48,
+    0xa8,0xd0,0x90,0x45,0x1c,0x49,0x85,0xda,0x21,0x86,0x85,0x07,0xc2,0x81,0xd2,0x09,0x08,0xa1,0x9c,0x41,0x58,0xe0,0xa8,0x58,
+    0x6e,0x2d,0x8d,0x1a,0xa8,0xc2,0x44,0x32,0x84,0x03,0x21,0xc0,0xda,0x1a,0x11,0x09,0x5a,0x30,0x91,0x83,0x46,0x16,0x20,0x22,
+    0x28,0x6a,0x17,0x68,0x87,0x18,0x34,0x20,0x13,0x0b,0x05,0x42,0x01,0x18,0xda,0x68,0x87,0x14,0x34,0x24,0x15,0x0c,0x06,0x43,
+    0x80,0x84,0x24,0x3e,0x8e,0x70,0xbd,0x9c,0xa7,0x1a,0xce,0xdc,0x09,0x91,0x27,0x09,0xe7,0x67,0x1a,0xca,0xdb,0x4d,0xc4,0x52,
+    0xd7,0x6c,0xa5,0xb3,0x2f,0x5f,0x29,0x44,0xcc,0xaa,0xb5,0xc2,0x2e,0x84,0x52,0xae,0xe8,0x4e,0x24,0x45,0x35,0x5f,0x09,0x90,
+    0x89,0xba,0xd5,0x1b,0x1e,0x62,0x10,0x4b,0x6a,0x9a,0x52,0x10,0x22,0x21,0x22,0xdf,0x57,0x4c,0x49,0x09,0x29,0xcb,0xb5,0x4b,
+    0x11,0xa2,0x95,0xbd,0xa4,0xd5,0x93,0x65,0x29,0x74,0xca,0x66,0x92,0x57,0x29,0x5a,0xb2,0x32,0x32,0xeb,0x67,0xbd,0x3c,0x95,
+    0x4d,0xb9,0x68,0xa4,0x64,0x3a,0xad,0x94,0x5d,0xc8,0x52,0x49,0xd3,0x4e,0xed,0xab,0x3d,0x53,0xd9,0xca,0x8a,0xa9,0xa5,0xa6,
+    0xf2,0xc9,0x68,0xeb,0xd3,0xb3,0xb2,0xa5,0xa6,0x93,0x4e,0xdf,0xa1,0x3a,0xa7,0xd8,0x9e,0xc4,0x35,0xe9,0xf3,0xbc,0xbf,0x4d,
+    0x3b,0x67,0xd2,0x6a,0x42,0x92,0x51,0x02,0x65,0x68,0xbc,0x84,0x12,0x28,0xf1,0x02,0xd9,0x4f,0x37,0x25,0x88,0x16,0x28,0xf9,
+    0x59,0xcb,0xa4,0x53,0x4a,0x20,0x58,0xc1,0x6c,0xa7,0x36,0x91,0x4c,0x71,0x05,0x98,0x4a,0x2c,0xa9,0xc8,0x53,0x1c,0x50,0xb1,
+    0x42,0xc4,0x1d,0x96,0x9c,0x85,0x31,0xc4,0x09,0x18,0x3c,0x70,0xd3,0x1e,0xac,0xec,0x22,0x71,0xa1,0x33,0x87,0x4e,0x34,0xa7,
+    0x03,0xe3,0xcf,0x1e,0x71,0xa1,0x13,0x86,0xce,0x2c,0xe5,0x4e,0x94,0x8d,0x2a,0x57,0x17,0xb2,0x75,0x55,0xf6,0xd6,0x4d,0x2d,
+    0x45,0xa7,0x75,0xaa,0xd5,0xed,0xc8,0xd2,0xaa,0x6d,0xbb,0x6c,0x95,0xa9,0x32,0xab,0x13,0x2a,0xe9,0xcc,0x28,0x69,0x1c,0x4b,
+    0x7a,0xad,0x32,0x91,0xc4,0x8d,0xeb,0x52,0xc8,0xa9,0xce,0x9e,0xf2,0x45,0xd2,0xc6,0xdb,0xe4,0xaa,0x5c,0xae,0xd6,0x52,0x46,
+    0xa5,0xb6,0x3d,0xee,0x46,0x8d,0x5d,0xdd,0xee,0xc6,0xa6,0x95,0xb1,0xef,0x72,0x6a,0xb9,0x5b,0xb9,0x8a,0x41,0x75,0xa7,0x62,
+    0xdb,0x42,0x49,0xaa,0xf6,0xdb,0x91,0xc7,0xa4,0x9d,0x39,0x47,0xb9,0x48,0xd2,0x5f,0x96,0xee,0x82,0x6b,0x5d,0xe1,0x56,0x62,
+    0x92,0xb5,0xde,0xd9,0x54,0x22,0x97,0xd1,0x6c,0x22,0x52,0x14,0x76,0xbf,0x78,0xb3,0x90,0x5a,0x6b,0xa2,0x90,0xb9,0xc2,0x28,
+    0xda,0x21,0x51,0x85,0x8c,0x1a,0x20,0xe8,0xa2,0xc5,0xe8,0xc7,0x34,0xe1,0x00,0xb8,0x68,0x32,0x84,0x84,0x47,0x2c,0x87,0x14,
+    0x2c,0x61,0x58,0xa0,0x98,0xa1,0x68,0x5a,0x73,0x1c,0x50,0xd0,0x90,0x54,0x2c,0x13,0x08,0x04,0xe2,0xf6,0x8c,0x71,0x43,0x42,
+    0x01,0x30,0xb0,0x64,0x3c,0x08,0x42,0x43,0xe8,0xa2,0x42,0x27,0x6c,0xa2,0x58,0xd6,0x77,0x02,0x54,0xe2,0x47,0x96,0xca,0x76,
+    0x35,0x95,0xb4,0xec,0x84,0x5a,0xe9,0xb2,0x96,0xcd,0x5e,0xbc,0xac,0xf2,0x49,0x5a,0xb5,0x1a,0xd5,0x2a,0x5f,0xa1,0x2d,0x8b,
+    0x10,0xba,0xaa,0x6c,0x7a,0xa2,0x2e,0xaa,0xac,0x59,0x08,0x8a,0xdd,0x35,0xc8,0x60,0xa9,0x88,0x42,0xb2,0xd7,0xa5,0x1e,0x22,
+    0x42,0x9d,0xe9,0xaf,0x22,0xa6,0xcb,0x7d,0x35,0x5a,0x6c,0x4a,0x2d,0x39,0x1a,0x21,0x37,0x2b,0x7a,0x6c,0x92,0xa5,0x76,0x27,
+    0x7a,0xa2,0x69,0xed,0xed,0x5c,0xb5,0xa2,0xce,0x5d,0x32,0x35,0x55,0x6e,0x5d,0x93,0x2f,0x5b,0x96,0xdb,0xa4,0x9a,0xa7,0x76,
+    0xe9,0xa3,0xaa,0xda,0x6c,0xee,0xd6,0xab,0xee,0xee,0x84,0xeb,0x4e,0xe2,0x7d,0x53,0x5d,0xee,0xd3,0x3a,0xb5,0xf6,0xc4,0xec,
+    0x43,0xaf,0x4f,0x94,0xa8,0xba,0xb5,0x6a,0xec,0xf4,0xb4,0xd1,0x04,0x88,0x39,0x0b,0x6c,0xbc,0x8c,0x96,0x61,0x63,0x05,0xb2,
+    0x9c,0xda,0x45,0x31,0xc4,0x16,0x43,0x90,0xf2,0xa6,0x91,0x4c,0x71,0x02,0x45,0x09,0x31,0xef,0x72,0x14,0xc7,0x10,0x24,0x50,
+    0xb1,0x83,0xc4,0x09,0xab,0x67,0x12,0x24,0x79,0x43,0x2c,0x36,0x51,0xa7,0x03,0xb3,0xd9,0x44,0x9c,0x79,0x42,0xec,0x32,0x51,
+    0xa5,0x4e,0xaa,0xb2,0x57,0x17,0xb4,0xb5,0x5d,0x7b,0xa5,0x5d,0x68,0x5a,0x77,0x5d,0x52,0x76,0x99,0x7a,0xa5,0x5b,0x6d,0x3b,
+    0x92,0xb5,0x57,0xca,0x5f,0xd4,0x86,0x12,0xad,0xb9,0x57,0x4e,0xce,0x4b,0x28,0xfb,0x23,0x5e,0x8c,0xb2,0x9f,0xd5,0xaa,0x3e,
+    0xb3,0xb7,0xda,0xd2,0x6b,0x2d,0xbd,0x32,0x31,0x69,0x53,0x28,0xb7,0xf6,0x46,0x92,0xb9,0x5a,0x76,0xb1,0x3a,0x6a,0xc5,0xde,
+    0xf4,0xb5,0x76,0xde,0xd2,0x16,0xb4,0xf6,0x35,0xf6,0x92,0xa6,0xb6,0xdd,0xf1,0x7a,0xa7,0x71,0xb7,0xb5,0x4b,0xdc,0xb6,0x9a,
+    0x08,0xa4,0x9d,0x5c,0xa1,0x17,0x52,0x26,0xbf,0x76,0xdc,0x22,0xb5,0xde,0xc2,0x74,0xd2,0xd7,0x7d,0xca,0x41,0xea,0x9a,0xf2,
+    0xa6,0x3c,0xa8,0x55,0x7f,0x7b,0x28,0xb1,0x69,0xa4,0xff,0x71,0x23,0xc5,0x6b,0x21,0xc4,0x09,0x14,0x25,0x3a,0x17,0x52,0x14,
+    0x40,0xb0,0x80,0x44,0x28,0x15,0x08,0x04,0xc8,0x25,0xa6,0x8c,0x71,0x02,0x46,0x0f,0x0a,0x06,0x43,0x41,0xb1,0xc2,0xe9,0x8b,
+    0x38,0x45,0xca,0xc5,0xb1,0x6c,0xf0,0x24,0x4a,0x2c,0xe3,0x72,0xb1,0x2c,0x5b,0x2b,0x57,0x91,0x6a,0xbb,0x29,0x51,0x51,0x17,
+    0xaf,0x94,0xad,0x1a,0xac,0x8e,0xb1,0xae,0x92,0xd2,0xb5,0xc4,0xb4,0x25,0x11,0x6b,0x4d,0x31,0x7d,0x1a,0xad,0x2f,0x1a,0x49,
+    0x0b,0x74,0xd6,0xa6,0x1e,0x44,0x46,0x5b,0xab,0x5c,0x22,0x22,0x66,0x26,0xe9,0xa4,0xd4,0x48,0x86,0x66,0xdb,0x4d,0x26,0xb4,
+    0xd6,0xd9,0x7d,0xac,0x46,0x9b,0x2c,0xa9,0xf5,0x64,0xec,0xa5,0x2f,0x4e,0x89,0x5c,0xad,0xed,0x69,0xe9,0xf2,0xbd,0xa7,0x22,
+    0xd3,0xb9,0x7b,0x52,0xea,0x9b,0x94,0xbe,0xb4,0x9a,0xca,0x8a,0x9f,0x2f,0x5d,0xca,0xf7,0x49,0xa5,0xbd,0xb6,0x9a,0x3a,0xfe,
+    0xd9,0xdb,0x54,0xb6,0xa9,0xda,0x6f,0x13,0x49,0xad,0xa6,0xc4,0xd3,0x5d,0x7b,0xdd,0xa3,0xa6,0xbd,0x3d,0x9d,0xcc,0xd7,0xe9,
+    0xf6,0x72,0xd3,0x5d,0xa7,0xca,0x72,0x2d,0x34,0xc8,0x53,0x1d,0x3a,0x2e,0x91,0x4c,0x71,0x42,0xc5,0x09,0x30,0x94,0xf6,0x91,
+    0x4c,0x51,0x02,0xc5,0x0b,0x18,0x34,0xc7,0xab,0x89,0x84,0x61,0x38,0x66,0x1d,0x84,0x40,0xe0,0xf9,0xe3,0xe1,0x38,0x5e,0x1b,
+    0x8f,0x4e,0xaa,0xba,0xaa,0x17,0xb9,0x3a,0xae,0xbb,0x93,0xaa,0xe8,0x5a,0xbb,0xae,0xab,0x6a,0xee,0xba,0xad,0xbe,0xe4,0xae,
+    0xbb,0xdb,0x92,0xba,0xc4,0xab,0x96,0x5a,0xeb,0x2a,0xb8,0x99,0x6b,0xac,0x84,0xb8,0xbf,0xaf,0x29,0x2e,0x2c,0x6f,0xaf,0x26,
+    0xb9,0x6f,0xba,0x3e,0xb8,0x9b,0xee,0xaa,0xb9,0x6f,0xf1,0x6a,0xb9,0x45,0xbf,0xc9,0xae,0xee,0xfb,0x13,0xae,0xe2,0xef,0xb2,
+    0x2f,0xe5,0xbf,0x16,0xbf,0x94,0x6b,0xf2,0x6a,0xae,0xee,0xf1,0x7a,0xab,0xb8,0xdb,0xea,0x4b,0xab,0x96,0xf1,0xea,0x4b,0xab,
+    0x94,0x7b,0xc8,0xbf,0xee,0xec,0x6a,0xff,0xb8,0xfb,0xae,0xbb,0xee,0xc2,0x2b,0xae,0xfb,0x08,0xb1,0x9a,0xfe,0xfc,0xfa,0xfe,
+    0xf9,0xca,0xba,0xba,0xe5,0xea,0x36,0x17,0xb9,0xe2,0xe3,0x67,0x02,0x36,0x3e,0x13,0xe7,0x89,0x8d,0x9d,0x6e,0x4a,0xeb,0xca,
+    0x5b,0x9a,0xbe,0xb4,0x56,0xe6,0xaf,0xac,0x6b,0xa9,0x39,0x3f,0x3b,0x9e,0x4e,0x4f,0xc5,0xf8,0x8a,0xba,0xac,0x4f,0x12,0x22,
+    0xae,0xab,0x1e,0x49,0xa7,0xba,0xfc,0x59,0x26,0x9e,0xeb,0xf1,0x22,0x24,0x96,0xfe,0xa8,0x78,0x89,0x25,0x3b,0xfa,0xa3,0x3a,
+    0xb9,0xfe,0xf4,0xea,0xe7,0xfb,0xcc,0x4e,0xe5,0x97,0xad,0x93,0xb9,0x4a,0x5e,0xb2,0x6a,0xf9,0x7b,0xde,0xaf,0x9f,0xbc,0x9a,
+    0xa9,0x79,0x7c,0xba,0xa9,0x72,0x97,0xc9,0xeb,0xbe,0xf2,0xfa,0xee,0x5b,0xea,0xbb,0xee,0xf3,0xaa,0xef,0xb3,0xbd,0x2f,0xab,
+    0xbe,0xce,0xbe,0xae,0xe7,0xb5,0xeb,0xbe,0xf3,0xfa,0xef,0xb1,0x33,0x3a,0xfa,0xbf,0x6e,0xbe,0xaf,0xb6,0xbb,0xab,0xab,0xea,
+    0xe5,0x29,0x46,0xc2,0x70,0x99,0xc2,0x23,0x40,0xc0,0xf9,0x59,0x45,0xb0,0x8c,0x26,0x50,0x88,0xb4,0xeb,0x54,0xd5,0x54,0x4f,
+    0xa6,0xbd,0x53,0xf6,0x4e,0xba,0xcf,0xbd,0x35,0x5e,0x9a,0xbb,0xd3,0x55,0x52,0xab,0xda,0xd5,0x35,0xdd,0xba,0x55,0xe8,0xae,
+    0x9b,0xd7,0x4b,0x2d,0x39,0x4a,0xda,0xfa,0x22,0xbd,0xb6,0xb7,0xa6,0xae,0x51,0x6a,0xf5,0xc8,0x93,0x9c,0xa9,0xf5,0xce,0xa9,
+    0xe7,0x7f,0xd7,0x5b,0x77,0xec,0xfc,0x8e,0xc4,0xa7,0x74,0xe4,0x64,0x7b,0x6f,0x6b,0x3e,0xb6,0x8a,0x25,0xfd,0x75,0xda,0x2e,
+    0xf1,0x2b,0xd3,0xc4,0xf7,0xaa,0xf7,0x77,0x71,0x75,0xa7,0xb6,0x35,0xda,0x35,0x7e,0xf7,0xc5,0xa6,0xb4,0xf7,0x16,0xec,0xd6,
+    0xa9,0xd5,0xee,0xc7,0xaa,0x4e,0xb7,0x28,0xfb,0x22,0x5d,0x5d,0xf7,0x1b,0x5f,0xf7,0x1f,0x22,0x6b,0xfd,0xf0,0x8a,0xeb,0xdf,
+    0x61,0x15,0x4d,0x75,0x77,0x7a,0x89,0x28,0xb1,0xb7,0x3c,0x4b,0x12,0x50,0x20,0x62,0xca,0x24,0x5f,0x3c,0x4c,0x49,0x56,0xe9,
+    0x57,0x54,0xca,0x5e,0x97,0x5f,0x45,0x76,0x45,0x5f,0xa1,0x69,0xf2,0x55,0xd5,0x33,0xd9,0xf2,0x27,0x27,0xce,0x55,0x93,0x4c,
+    0x9b,0x48,0x4b,0x4c,0x49,0x08,0xc8,0xf5,0x51,0x7e,0x92,0x6b,0x57,0x16,0x49,0x13,0x2d,0xad,0xa6,0x8a,0x49,0x13,0x6f,0xda,
+    0xa1,0x64,0x92,0xcb,0x2d,0x53,0x4c,0x49,0x91,0x2d,0xdb,0x54,0xd5,0xad,0x36,0xdd,0xe9,0xa3,0x5a,0xbb,0x2a,0x7e,0xf5,0xdb,
+    0x2d,0xf4,0xc8,0x4f,0x6d,0xb7,0xe9,0xaf,0xb9,0x5f,0xc8,0xd5,0x3a,0x72,0xfb,0x7a,0xba,0x72,0xef,0x49,0xaa,0xb6,0x9d,0xf2,
+    0xa6,0xaa,0xda,0x65,0x2f,0x33,0x5f,0xdf,0x72,0xfd,0x6f,0x2d,0xd2,0x75,0xfc,0xbc,0xeb,0x5d,0xa7,0x67,0xb4,0xa9,0xd6,0xfe,
+    0xcf,0x5f,0x4f,0xb3,0xd7,0xa6,0xb7,0xda,0x3f,0xd7,0x7d,0x89,0x54,0xd3,0x23,0xfb,0xba,0xdc,0xec,0xe2,0xe3,0xca,0x2c,0x7c,
+    0x08,0x8f,0xcf,0x38,0x98,0xf3,0x89,0x1f,0x4f,0x5a,0xae,0xb3,0xfd,0x35,0xd7,0xf7,0x27,0xad,0x4f,0xdd,0x27,0xad,0x7b,0xed,
+    0x75,0xda,0xbd,0xd7,0xad,0xaf,0x7a,0xf5,0x77,0xee,0x4d,0x7d,0xef,0xae,0x9d,0xd3,0xcb,0xbf,0xcb,0x57,0x13,0x96,0xbc,0x46,
+    0x9c,0xbb,0xaf,0x2a,0x4f,0x12,0x37,0xa7,0x53,0x24,0xf2,0xbe,0x9d,0x4b,0x6b,0x4c,0xae,0xfd,0x75,0xdb,0xbf,0x3a,0xd5,0xa6,
+    0x7b,0x57,0x64,0x6b,0xdb,0xbf,0x3a,0xfd,0xcf,0x75,0xeb,0xb4,0xef,0x71,0x3a,0xfb,0x8b,0xdc,0xd4,0xd7,0xee,0xf1,0x74,0xd5,
+    0x3e,0xc6,0xbc,0x47,0xd5,0xf7,0xc4,0xeb,0xfb,0x89,0x7e,0xba,0x7b,0xdc,0x4a,0xfa,0xbf,0x3c,0x4a,0xa5,0x75,0xbb,0x71,0x3a,
+    0x57,0xab,0xb6,0x2e,0xbf,0xff,0xa9,0x44,0xc2,0x27,0xb9,0x59,0x4f,0x06,0x99,0xc4,0xc7,0x97,0x9e,0x53,0xd6,0xf4,0xab,0xac,
+    0xf6,0x9d,0x2e,0x9d,0x51,0x5d,0xcd,0x5f,0xd9,0x53,0xc8,0xd7,0xa7,0x3a,0x65,0xea,0xb4,0xd4,0x4d,0xad,0x2e,0x93,0x52,0xb4,
+    0xcb,0x27,0xe9,0xc4,0xed,0x4c,0x99,0x36,0xb2,0xde,0x72,0x26,0xa9,0xd4,0x5a,0x49,0x4b,0xbf,0x51,0x64,0x91,0x4a,0xef,0x5e,
+    0xa9,0x5b,0xbd,0x71,0xe4,0x24,0x92,0x9e,0xff,0x64,0x55,0x7f,0xdd,0x5a,0xed,0xbd,0xd4,0xd6,0xbb,0x65,0xff,0x4d,0x5e,0x5f,
+    0xd2,0x5d,0xdb,0x97,0xda,0xa7,0xdd,0x95,0x5c,0x9d,0x5f,0xdf,0x7d,0x5f,0x95,0xf2,0x7d,0x6e,0xfc,0xa9,0xae,0x9b,0xca,0xdc,
+    0xc9,0xad,0xa7,0xed,0xcb,0x4d,0x7e,0xe5,0xed,0x75,0xef,0xdd,0xad,0x34,0xfd,0xca,0xb5,0xef,0xbc,0xb5,0xe9,0xfb,0x97,0xfe,
+    0xb6,0x9e,0xb7,0x9d,0x94,0x6c,0xe3,0x63,0x41,0xc3,0xf6,0x59,0x46,0xce,0x36,0x2d,0x3d,0x5a,0x55,0xe8,0xff,0xf5,0xff,0xe9,
+    0xae,0xb2,0xfb,0x4b,0xeb,0xf7,0x4d,0x7f,0x6b,0x7b,0xd6,0xb6,0xad,0xfb,0x5e,0xbb,0xa7,0xaf,0xf6,0x9b,0x7a,0x5a,0xdd,0xa7,
+    0xf5,0xea,0xd6,0xed,0xff,0xd6,0xe5,0xb7,0x5c,0xab,0xd9,0xd3,0x75,0xc8,0xb6,0x9b,0x6b,0x7c,0xa9,0x3d,0x9c,0x6a,0x7f,0x15,
+    0x4d,0x39,0x77,0x5c,0xbf,0x59,0x7b,0xfe,0xbb,0x7b,0xdf,0xa7,0xcb,0xf6,0x9a,0xfb,0xdf,0x16,0xa9,0x3e,0xd8,0xb7,0xc4,0x57,
+    0xda,0x7b,0xcf,0xeb,0x69,0xce,0xff,0x5d,0x37,0xf2,0xfd,0x34,0xd5,0x97,0x3a,0xd7,0xde,0xec,0x4d,0x7f,0x7b,0x16,0xc4,0x7f,
+    0xd5,0xf1,0x69,0xd6,0xaf,0xb8,0xb2,0x7d,0x6f,0xbe,0xb1,0x25,0x61,0x37,0x76,0x59,0x41,0x76,0xc4,0x95,0x8f,0x77,0x6e,0x75,
+    0xb6,0x99,0xb5,0xf2,0xf6,0x9a,0xd6,0xe9,0x36,0x9d,0x2d,0x7d,0xb7,0xb4,0x4d,0x7d,0xed,0x3a,0xff,0x3b,0x5d,0x2a,0xeb,0x2b,
+    0xcf,0x92,0x9d,0x2c,0xb6,0xb6,0x93,0x5f,0x13,0xb4,0x25,0x11,0x32,0x5e,0x84,0xed,0x51,0x3f,0xa2,0xae,0xaf,0x75,0xb3,0x92,
+    0x92,0x65,0xde,0xac,0xea,0x95,0x97,0xda,0xdc,0x8d,0x2b,0xdf,0xc7,0x90,0x8c,0x8a,0xcf,0x7e,0x99,0x35,0xdf,0xe9,0x3a,0xef,
+    0x2d,0x3c,0xd6,0x93,0xbb,0x2d,0x3b,0xa7,0x4f,0xb7,0xed,0x25,0x6a,0xf7,0x6e,0x9a,0x5e,0xed,0x95,0xba,0x37,0xfb,0xda,0xb7,
+    0xe9,0xe9,0xcb,0xb2,0x35,0x57,0xa7,0x96,0x9f,0xd7,0x74,0xf6,0x9d,0x56,0xdf,0xb7,0xd7,0xbd,0xcb,0x55,0x7d,0x7b,0xcb,0xfd,
+    0x77,0x9c,0x97,0x5f,0xda,0xba,0xef,0x3b,0x89,0x13,0x38,0xd0,0x59,0x7e,0xcb,0x89,0x13,0x38,0xd4,0xfa,0xb4,0xb5,0xca,0xd7,
+    0xfd,0x7f,0xf4,0xf5,0x69,0xfb,0xa5,0xfa,0xfb,0xaa,0xdd,0x5f,0xfb,0xaf,0xf7,0xee,0xb5,0x6b,0x7d,0xaf,0xda,0xfd,0xaf,0x75,
+    0xef,0xf5,0xad,0xf6,0xd3,0xc9,0xa7,0x7a,0xb4,0xf5,0xed,0x6f,0x2e,0x9f,0xd6,0xf2,0xf2,0xd4,0xab,0xec,0xbb,0x75,0x37,0xf7,
+    0xfd,0xd5,0xf3,0x8b,0xd5,0xcc,0x95,0xec,0xaf,0xf6,0xbe,0xf7,0x75,0x7d,0x3a,0xef,0xb3,0xfa,0xf9,0xde,0xc4,0x76,0x4b,0xf7,
+    0xcb,0xd7,0xec,0xbc,0xeb,0x5f,0x97,0x73,0xaf,0xfb,0x9d,0xc4,0x3d,0x7b,0xa7,0xcf,0xd7,0xba,0x73,0xba,0xfe,0xaf,0xb7,0xfe,
+    0xaf,0xb2,0xd5,0xaf,0xf7,0xac,0xa2,0x6c,0x79,0xef,0x65,0x05,0x5c,0xa2,0xec,0x69,0x6f,0x65,0x5d,0xec,0x8a,0xbc,0xbd,0xab,
+    0x5a,0xfd,0xd3,0xaa,0xfe,0xde,0xe8,0x9a,0xf4,0xf7,0xc8,0xeb,0xcb,0xd7,0x6b,0xf3,0xf2,0xfa,0xd6,0x8e,0xff,0x27,0xd2,0xbe,
+    0xf5,0xdd,0x4b,0xda,0xd2,0xd5,0xc4,0xf6,0x84,0xa2,0x2d,0x5c,0xbf,0xa5,0xfc,0xab,0x5d,0xf7,0x51,0x24,0xc8,0xad,0xbd,0xe8,
+    0xeb,0x4a,0xdb,0xf6,0x95,0x5a,0xda,0xbd,0x31,0x69,0x52,0xa2,0x96,0xdd,0x4e,0x45,0x4b,0x6f,0xda,0x2a,0x56,0xaf,0x75,0x72,
+    0x3d,0x77,0xb7,0x4d,0x3d,0x7b,0xb2,0xd3,0x37,0xf4,0xf7,0xf5,0x6b,0x7b,0x7b,0x44,0xfd,0xe5,0xdb,0x64,0x74,0xfe,0xed,0xc8,
+    0xd7,0xda,0xf7,0x6d,0x6a,0xff,0x2d,0x7a,0xb4,0xfe,0xff,0xff,0xbf,0xeb,0xbf,0xae,0xf9,0x4b,0x9c,0x5c,0x35,0xef,0x95,0xe2,
+    0x44,0xd3,0xeb,0xd7,0x52,0xbe,0xbf,0xaf,0xff,0xff,0xff,0xf5,0xfd,0xe4,0xfd,0xfd,0xe4,0xf7,0xff,0xff,0xfb,0x5b,0xf5,0x6b,
+    0xbe,0xfd,0x6b,0xdf,0xff,0xff,0xff,0xfe,0xfd,0x77,0xee,0xfa,0x5d,0xff,0xeb,0xff,0xff,0x75,0xdf,0x7d,0xcb,0x5d,0xe5,0x2e,
+    0xdc,0x57,0xfd,0xef,0xff,0xff,0x6b,0xb5,0x95,0xeb,0x2a,0x5b,0xe7,0x28,0xdf,0x15,0x5d,0xed,0xef,0xff,0xff,0x6f,0xd7,0xf7,
+    0x3f,0xd7,0xe7,0x72,0x2f,0xfe,0xff,0xff,0xf2,0xfa,0x7a,0x7f,0x16,0xba,0xfe,0xd8,0xb2,0x2f,0x5b,0x5b,0x7a,0xe5,0x13,0x8b,
+    0x1b,0xdc,0x12,0x79,0xcf,0x8b,0x17,0xbd,0x7b,0xe9,0x75,0x2f,0xde,0xba,0xff,0xff,0xf7,0xfa,0x5f,0x4d,0xbd,0xe4,0x5a,0xdb,
+    0xf7,0xae,0xbf,0xff,0xf2,0xfd,0x6c,0x9b,0x53,0xde,0x25,0x72,0x7f,0x7f,0xae,0x9f,0xff,0xfc,0xbf,0xe9,0x75,0x13,0xf8,0x99,
+    0x09,0xd4,0xff,0xe9,0x7f,0xff,0xfc,0xb5,0xd6,0xdf,0xc5,0xa5,0xa2,0x6c,0xbb,0xd2,0xe9,0x77,0xbf,0xff,0xfc,0xf2,0x75,0xbf,
+    0x71,0xe8,0xda,0x5b,0x67,0xde,0x96,0xbd,0xff,0xff,0xfd,0x5f,0x5b,0xef,0x57,0xae,0xfb,0x2c,0xde,0x9f,0xf2,0xff,0xff,0xf5,
+    0xb5,0xde,0xf6,0x97,0xf7,0x96,0x54,0xba,0x7f,0xbe,0xbe,0xfb,0x2b,0xc5,0x7d,0xfb,0x2f,0x57,0xeb,0xeb,0x6f,0xd7,0xfe,0xff,
+    0xff,0xff,0xff,0xff,0xf4,0xff,0xff,0x4f,0xff,0x7a,0xad,0xff,0x7a,0xaf,0xff,0xff,0xf7,0x5b,0xff,0xdf,0xef,0x4b,0xef,0xfd,
+    0xaf,0xb5,0xba,0xff,0xff,0xff,0xfe,0xf5,0xbd,0x5f,0xbf,0xbf,0xbf,0xd7,0xdd,0x7f,0xff,0xff,0xba,0xf7,0xdf,0x7a,0xdf,0x95,
+    0xf4,0xbf,0xef,0xdf,0xd5,0xf7,0xd7,0xff,0xff,0xed,0x6d,0x97,0x55,0xdf,0xb2,0xbc,0xaa,0xb6,0x9e,0xdb,0x13,0x32,0x6b,0xfb,
+    0xff,0xff,0xf7,0xbd,0x7a,0xbe,0xbc,0xa5,0x2e,0x71,0x67,0xc1,0x17,0xca,0x77,0x89,0x12,0x7d,0x7d,0xfd,0x2d,0xfd,0xfa,0xaf,
+    0xfb,0x5f,0xff,0xff,0xfb,0xd5,0xea,0xbb,0xbd,0x3f,0x27,0x4d,0xad,0xfc,0x8f,0xda,0xda,0x7a,0xff,0xff,0xf7,0xff,0xeb,0x3d,
+    0x3c,0xbf,0xad,0xef,0x5e,0xbf,0x7e,0xfa,0xff,0xff,0xf2,0xeb,0x77,0xd7,0x3f,0xda,0xf2,0x2c,0xbb,0xe9,0x9e,0x92,0xdf,0xfe,
+    0xbf,0xff,0xfc,0xab,0xd3,0x5b,0xf1,0x2a,0xb5,0x5b,0x7d,0xd7,0x4b,0xdb,0xdd,0x3d,0x7e,0xf5,0xff,0xfc,0xba,0xf5,0xbb,0xc4,
+    0xaa,0xd2,0xf7,0xc5,0xa4,0xba,0xf7,0x2f,0x4b,0x75,0xbf,0xff,0xff,0xfe,0xbd,0xfa,0xfe,0xfe,0x53,0x7f,0x7f,0x6d,0x6f,0xeb,
+    0xda,0xdf,0xd7,0xfd,0xaf,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xb5,0xff,0xea,0xd7,0xf7,0xd2,0x7f,0xf7,0xd7,0xff,
+    0xff,0xff,0xff,0xfe,0xd7,0xb5,0xfd,0xd7,0x7f,0xf6,0x9f,0xeb,0xed,0x5f,0x4d,0xaf,0xb5,0xff,0xff,0xff,0xff,0xff,0xfe,0xd7,
+    0x6b,0xfe,0xef,0xd7,0x7a,0xdf,0xfd,0xe9,0xaf,0x75,0xfd,0xaf,0xbf,0xff,0xfe,0xd7,0xff,0xbd,0x7b,0xfb,0xeb,0xb4,0xff,0x2a,
+    0xff,0xf6,0xff,0xa7,0xfe,0xbf,0x29,0x4b,0xd8,0x90,0xb7,0xf2,0x94,0xbc,0xa7,0x5f,0xb5,0x7e,0xbf,0xbf,0xeb,0xfd,0xd7,0x6b,
+    0xff,0xff,0xff,0xff,0xff,0xff,0xde,0xb7,0xd5,0x3b,0xea,0xfd,0x53,0xb5,0xbf,0xeb,0xfb,0xa7,0xeb,0xff,0xff,0xff,0xfd,0xa6,
+    0x9f,0xb5,0xed,0xa6,0x9e,0xad,0x7b,0x2e,0xd7,0x2f,0xea,0xff,0xa7,0xea,0xe9,0xfd,0xfd,0x7f,0xff,0xff,0xff,0x7b,0x5e,0xd7,
+    0xa2,0xed,0x6f,0x45,0xe9,0xfe,0xe9,0xf5,0x2f,0xff,0x2d,0x7f,0xf5,0xff,0xff,0xff,0xff,0xf2,0xaf,0xd7,0xec,0xb5,0xea,0xbe,
+    0xcf,0x5e,0xb5,0xdc,0xab,0xf4,0xd7,0x6a,0xbf,0xfb,0xd7,0xff,0x7d,0x7f,0xee,0xbf,0x7f,0xd7,0xef,0xfa,0xfd,0xd7,0xff,0xdf,
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xbf,0xff,0xed,0x7f,0xff,
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xfb,0xab,0x5f,0xf7,0xab,0x5f,0xf6,0xbf,0xfe,0xfb,0xaf,0xfb,0x57,0x6b,0xff,0xda,0xff,
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xaf,0xfb,0x6d,0x94,0x67,0xfe,0xdb,0x65,0x5f,0xff,0x6b,0xff,0xef,0xff,0xf7,
+    0x4d,0x7f,0xee,0x9a,0xff,0xed,0x5a,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xfb,0x7e,0xad,0x35,0xef,0xea,0xd3,
+    0x4f,0xff,0xda,0x4f,0x6b,0xf6,0x9f,0xda,0xfd,0xab,0x5f,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xda,0xb4,0xff,0x4d,0x5e,0xd7,
+    0xe5,0x5f,0x69,0xaf,0xda,0x68,0xa9,0xab,0xfa,0x6d,0x6d,0x34,0xff,0x4d,0x3b,0x4f,0xfe,0xf5,0xff,0xff,0xff,0xff,0xff,0xff,
+    0xff,0xfd,0xa6,0x9a,0xfb,0xa7,0xaf,0xff,0xff,0xff,0xd7,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xf7,0xfd,0x7d,0xff,0xfe,
+    0xf5,0xff,0xdd,0x7f,0xfd,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xfe,0xd7,0xff,0xed,0x7f,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+    0xff,0xfa,0xff,0xff,0xff,0xfd,0x7f,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+    0xff,0xdf,0xff,0xf7,0x7d,0x7f,0xb5,0xff,0xfb,0x5f,0x4f,0xff,0xf4,0xff,0xff,0xa7,0xf6,0xbf,0xa7,0xf6,0xbf,0xff,0xff,0xae,
+    0xca,0xd9,0xc5,0x94,0xa3,0x45,0x9c,0xe3,0x42,0x6c,0xa2,0xce,0x73,0x89,0x39,0xc4,0x89,0x12,0x25,0xf5,0x5a,0xd7,0xaa,0x6b,
+    0x4e,0xb5,0xe9,0xad,0x75,0xab,0x4e,0xf7,0xdd,0xfd,0x3a,0xe9,0xd7,0x54,0x9a,0x5b,0xfd,0x35,0xd5,0xad,0x5e,0xf6,0xd3,0x4a,
+    0xc9,0xeb,0xed,0xe9,0x34,0x52,0xdf,0xfe,0xa4,0x22,0x4a,0xdc,0xa5,0x69,0xd3,0xd7,0x69,0xb6,0x88,0x45,0x48,0xf6,0x9a,0xfd,
+    0x37,0x24,0xa5,0x99,0x10,0x4f,0x7f,0xd9,0x08,0x56,0x88,0x8a,0x52,0x8b,0x7f,0xf2,0x22,0xc8,0x8a,0x54,0x62,0x16,0xff,0xca,
+    0xc4,0x14,0xa8,0xd3,0x94,0xbb,0xf6,0xca,0x28,0x4c,0xd3,0xcc,0x41,0xad,0x3b,0xa6,0x28,0xf1,0x07,0x28,0x84,0x73,0x8b,0x7e,
+    0xcc,0xce,0x30,0x5a,0x10,0x73,0x98,0x51,0xef,0xc4,0x8c,0x1e,0x63,0x09,0x42,0x0e,0x2c,0x4f,0x9c,0xc7,0x22,0x16,0x2a,0x2c,
+    0x40,0xa1,0xaf,0x66,0x38,0xa1,0x62,0x84,0xb1,0x87,0x16,0x13,0xc4,0x1c,0x50,0xf1,0x87,0x46,0x1a,0x41,0x85,0x42,0x4b,0x21,
+    0x66,0x1a,0x31,0x8f,0x2b,0x63,0x46,0x09,0x10,0x3c,0x24,0x2d,0x8e,0x16,0x44,0x13,0x09,0x04,0x42,0x01,0x11,0x04,0x08,0x8b,
+    0x24,0x26,0x10,0x1a,0x28,0xe5,0x09,0x0b,0x33,0x1e,0x28,0xb3,0x04,0xc6,0x88,0x63,0x62,0x05,0x84,0x87,0x8a,0x29,0x45,0x8e,
+    0x09,0x8f,0x14,0x78,0x44,0x2c,0x3c,0x50,0x92,0x06,0x42,0x23,0x04,0x88,0x08,0x8c,0x12,0x13,0x1c,0x15,0xa4,0x56,0x71,0x62,
+    0x44,0xa6,0xe5,0x29,0x59,0xce,0xd9,0x5b,0x6d,0xb6,0xd9,0x6f,0x69,0x11,0xa4,0xf5,0xeb,0xff,0xb4,0xd9,0x15,0x75,0x75,0xdf,
+    0x7b,0xe5,0xaf,0x4d,0x6a,0xe9,0xae,0xb5,0xa2,0xe9,0x7f,0xab,0x5f,0xef,0x12,0x45,0x5e,0xba,0xfb,0xbd,0x6d,0xdb,0x4d,0x35,
+    0xf9,0x12,0x91,0xdd,0xbb,0xf4,0xfa,0x69,0xba,0x91,0x2a,0x2e,0xd7,0x5b,0x4d,0xa5,0x6e,0x92,0x6f,0x7b,0x5e,0x93,0x69,0x5b,
+    0x67,0xbe,0x9d,0x34,0x42,0xc9,0x6d,0x24,0xd3,0x69,0xfa,0x3a,0x23,0x69,0x59,0x5e,0xe9,0xd1,0x64,0x2b,0x25,0xd1,0x0f,0xdf,
+    0x98,0xb2,0x36,0x4b,0x67,0xfb,0x23,0x66,0x2c,0x85,0x64,0x4d,0xfc,0xa6,0x3a,0x21,0xc8,0x43,0xb6,0xf9,0x48,0xe8,0xe2,0x19,
+    0xcc,0x43,0xfa,0x29,0x8a,0x42,0xb1,0x05,0x28,0x9c,0x85,0x21,0x48,0xe4,0x3a,0x23,0xb7,0xe8,0xa4,0x9e,0x54,0x73,0x15,0x14,
+    0xc5,0x98,0xb4,0x24,0x41,0xcc,0x72,0x4a,0x55,0x12,0x20,0xe4,0x72,0x15,0x4e,0x47,0x47,0x2a,0x96,0x8a,0x20,0xaa,0xca,0x61,
+    0x25,0x4d,0x1c,0x41,0xcc,0x59,0xce,0x4c,0xa9,0x9c,0xc7,0xae,0xe5,0x29,0x58,0xb3,0x94,0x58,0xb2,0x89,0x1a,0x2c,0x49,0xce,
+    0x73,0x9c,0xe7,0x38,0x93,0x9d,0xf4,0xd2,0xd6,0xbd,0x53,0xd7,0x57,0xf5,0xfd,0x69,0xa6,0xb7,0x7b,0xed,0x3a,0x6a,0xae,0x9a,
+    0xfa,0xad,0x27,0xed,0x7a,0xd7,0xab,0xfb,0x6f,0x55,0xaf,0x5a,0x2f,0xf5,0x6f,0xff,0xd3,0x22,0x5d,0xdb,0x6f,0xff,0xed,0xa2,
+    0x11,0x2a,0x1b,0x45,0x5d,0x7e,0x8c,0xd9,0x68,0x89,0xbd,0xff,0xc8,0x76,0x88,0x8a,0x56,0x5f,0xff,0x3c,0xd2,0x94,0x84,0x20,
+    0xb7,0xda,0xb5,0xa3,0x14,0xa4,0x33,0x29,0xcf,0x7b,0xa7,0x90,0xac,0x43,0x3a,0x21,0x8b,0xdf,0xcb,0x10,0x25,0x99,0x1c,0xa2,
+    0xdd,0x5f,0x62,0x04,0x90,0xc7,0x38,0x83,0x0b,0xbe,0xe2,0x85,0x90,0x82,0x48,0x20,0xe2,0x4f,0xf9,0xd1,0x06,0x8c,0x8b,0x30,
+    0x81,0x2f,0xce,0x28,0x58,0xc1,0x6c,0x61,0xc4,0x8d,0x7c,0x40,0xd1,0x87,0x44,0x16,0x41,0x42,0xfd,0x1e,0x61,0x63,0x0a,0x34,
+    0x4e,0x34,0x61,0xcc,0x2c,0x20,0x35,0x0c,0x3b,0x30,0x4c,0x20,0x3c,0x70,0x44,0x52,0x1e,0x7a,0x09,0x84,0x06,0x8a,0x39,0x42,
+    0x42,0xcd,0x1e,0x20,0xb3,0x04,0xc6,0x88,0x8d,0x44,0x12,0x10,0x1a,0x21,0x9c,0xe3,0x02,0x23,0x44,0x15,0x8f,0x0b,0x0d,0x10,
+    0x54,0x19,0x1e,0x28,0xe2,0x07,0x8c,0x16,0x11,0x1c,0x11,0xa4,0xca,0x72,0x9c,0x23,0x4d,0xb6,0x56,0x53,0x95,0x95,0xb6,0xdb,
+    0x6d,0xbb,0xdd,0x1a,0xd5,0x3d,0x74,0xfd,0x7e,0xf4,0xb5,0x6b,0xfa,0x7c,0xbe,0xf4,0xd5,0x3a,0xff,0xf4,0xbc,0xfa,0x49,0xab,
+    0x5d,0x7a,0xdd,0xf1,0x29,0x2a,0xd3,0x5d,0x77,0x7a,0xd5,0xee,0xbf,0xec,0x89,0x77,0x76,0xd3,0x74,0xd7,0xd3,0x69,0x2a,0x53,
+    0xdf,0xa6,0xbf,0x25,0xb4,0xaa,0xda,0xbf,0xf4,0xda,0x56,0xde,0xfd,0xa6,0xb6,0xc9,0x6d,0x24,0x7b,0xe9,0xa7,0xa2,0x36,0x95,
+    0xb2,0xa7,0xbf,0xa6,0xc9,0x74,0x47,0x6b,0xf6,0xc8,0xd9,0x2c,0xa5,0xbd,0xd5,0x98,0xb2,0x15,0x90,0x87,0xfb,0x98,0xe4,0x45,
+    0x44,0x29,0x5d,0xae,0x55,0x29,0x25,0x21,0x0b,0xbd,0x90,0xa4,0x72,0x32,0x9d,0xac,0x87,0x33,0xa3,0xa2,0x17,0x74,0xe8,0xa6,
+    0x65,0x2d,0x1c,0x8d,0x14,0xc5,0x91,0xb4,0x73,0x1c,0xc7,0x22,0x3b,0xc4,0x88,0x2a,0x6c,0x41,0x54,0xe4,0xd0,0x92,0x91,0x96,
+    0x8a,0x20,0xe6,0x2c,0xa6,0x39,0xcc,0x54,0x73,0x1c,0xc5,0x42,0x4e,0x62,0x90,0xe6,0x29,0xcc,0x7a,0xee,0x59,0x4e,0x53,0x89,
+    0x62,0xc4,0xb1,0xa2,0x4a,0x13,0x65,0x12,0x73,0x94,0xe7,0x39,0xdf,0x5d,0x57,0x56,0xb5,0x4d,0x7d,0x7d,0x34,0xeb,0xd7,0x4f,
+    0xdf,0x7f,0xd5,0xaf,0xfd,0x6a,0xb7,0x7f,0x5d,0x75,0xfe,0xf6,0x9a,0x75,0xd3,0xaf,0xf6,0xaa,0xfa,0x6b,0xa7,0x4d,0x69,0xab,
+    0xb9,0x4b,0x7f,0xfd,0x59,0x11,0x12,0xd9,0x55,0xd7,0xff,0x65,0x49,0x10,0xfb,0x4f,0x5f,0xdc,0xd2,0xb2,0x89,0xdf,0xff,0x32,
+    0x39,0x48,0x42,0x3e,0xff,0xd1,0xca,0x43,0x32,0x94,0x4d,0xae,0xd7,0x73,0x4f,0x31,0x04,0xa2,0xed,0x3e,0x8c,0x52,0x98,0x82,
+    0x4a,0x54,0xff,0xc4,0xa1,0x07,0x38,0x83,0x0b,0xed,0x3d,0x98,0x82,0xc8,0x20,0xe2,0x44,0xda,0x7d,0x45,0x8c,0x8b,0x30,0xa2,
+    0xfe,0xc4,0x8a,0x12,0xc6,0x1c,0x58,0xd7,0xbc,0x51,0x66,0x1a,0x61,0x42,0x6f,0x45,0x98,0x58,0xa2,0x8b,0x2f,0x29,0x4c,0x34,
+    0x70,0x98,0xa0,0x9f,0x1c,0x3c,0x20,0x3c,0xc4,0x1a,0xda,0x09,0x84,0x06,0x88,0x29,0x42,0x0d,0xa1,0xe6,0x68,0x81,0x31,0x66,
+    0x67,0xa3,0x84,0x05,0x88,0x29,0xca,0x28,0x22,0x34,0x43,0x63,0xc2,0xc2,0xc4,0x1c,0x81,0x71,0xa2,0x84,0x88,0x1e,0x30,0x48,
+    0xd1,0x43,0xe9,0x4e,0x56,0x2c,0xe2,0xd5,0xb6,0xca,0xca,0x56,0x76,0xca,0xed,0xb6,0xef,0xb4,0x88,0xea,0x9a,0xfd,0x6f,0x5e,
+    0xf5,0xaf,0x4f,0x5d,0xa7,0xde,0xd5,0xaa,0xff,0xfa,0x6b,0x5c,0x4d,0x52,0xd5,0xaa,0xb5,0xfd,0xf2,0xd2,0xfa,0x69,0xab,0x5f,
+    0xf4,0x55,0xaf,0xd3,0x5f,0xab,0xdb,0x77,0x7a,0xb5,0xfa,0x49,0x55,0xde,0xae,0xad,0x35,0xdb,0x92,0x8b,0xdd,0x7d,0x3e,0xc8,
+    0x8a,0xdb,0xbd,0xdd,0x7a,0x90,0xad,0x24,0xff,0xdd,0x6c,0xa4,0x56,0xcb,0x7a,0xb5,0x7c,0x8e,0xc8,0x8b,0xdf,0xf2,0x36,0x93,
+    0x77,0xff,0x2c,0xc5,0x69,0x15,0xa7,0xb5,0x64,0x47,0x46,0x2b,0x2d,0xa6,0x9d,0x4a,0x44,0x72,0x26,0x9f,0xca,0x46,0x53,0x32,
+    0x9f,0x69,0xc8,0xe4,0x3a,0x31,0x76,0xae,0x42,0x91,0x95,0xf7,0x47,0x31,0x66,0x12,0x9c,0xc7,0x31,0xc8,0x8e,0xf1,0x22,0x0a,
+    0x46,0x53,0x73,0xa7,0x21,0xca,0xa5,0x48,0xa6,0x2a,0x95,0x98,0x49,0x56,0x71,0x05,0x21,0x50,0x93,0x98,0xa4,0x29,0x0a,0x52,
+    0x16,0xbd,0xca,0xd9,0xca,0x73,0xb1,0xa5,0x38,0xb6,0x34,0xe3,0x4a,0xc4,0x9c,0xa7,0x29,0xdf,0xa6,0xab,0x5a,0xfd,0x53,0x4d,
+    0x7f,0xd3,0xa7,0x5f,0xad,0xa7,0xbf,0xd3,0x5f,0xeb,0x6b,0xad,0x27,0xdf,0xa4,0xd7,0xaf,0xf7,0xb5,0xfb,0x4d,0x7f,0xea,0x9b,
+    0x7d,0x55,0x91,0xae,0xba,0x76,0xf7,0x7e,0x9f,0xfa,0x64,0xa4,0x99,0x53,0xed,0x7f,0xee,0x88,0x84,0xb5,0x74,0xd7,0xe9,0xa4,
+    0x99,0xdb,0xba,0x6a,0xd7,0xed,0x95,0x19,0x09,0x4f,0x7f,0xda,0xa3,0x4e,0xcb,0xed,0x35,0x6a,0xd4,0xac,0xc8,0xef,0xfa,0x74,
+    0xd9,0x08,0x72,0x9e,0xfb,0xfa,0x31,0xce,0x20,0xcf,0xf6,0xae,0x2c,0xc2,0x04,0x9c,0x6d,0xfb,0xa6,0x31,0x89,0x30,0x82,0xf6,
+    0xb6,0x8e,0xc4,0x14,0x49,0xdd,0x3e,0xe6,0x16,0x41,0x42,0xef,0xd1,0x05,0x8c,0x28,0xb2,0xfd,0x8b,0x1c,0x2d,0x08,0x1b,0x7b,
+    0x1c,0x3c,0x42,0x16,0x7b,0x48,0x58,0x82,0x94,0x70,0xd4,0xd9,0x9c,0x83,0xce,0xa2,0x64,0x38,0xc7,0x2b,0x12,0x30,0x78,0xb1,
+    0x05,0x8f,0x09,0x0b,0x10,0x54,0x13,0x1a,0x28,0xe6,0x1a,0x30,0x48,0xd1,0x43,0x6a,0x8f,0x39,0x4e,0x34,0xa9,0xdc,0xad,0x95,
+    0x9d,0x95,0xb2,0xdb,0x6f,0x7b,0xa2,0x26,0xbd,0x3a,0xf5,0x75,0xf7,0x5d,0x7d,0xaf,0xfd,0xed,0x5d,0x2f,0xd7,0x6b,0xfa,0xcf,
+    0x5a,0xeb,0xf5,0x6b,0xef,0x7e,0xbf,0xfa,0x7e,0xb4,0x25,0x22,0x35,0xf5,0x4f,0x5e,0xf7,0x7b,0x4d,0x6d,0x35,0xfa,0x5a,0x95,
+    0x5d,0xd5,0xaf,0xee,0x89,0x2d,0xff,0x4e,0x9a,0x68,0x96,0x56,0xff,0xa6,0xad,0x34,0xdb,0x49,0x37,0xdf,0x6b,0xe9,0x5b,0x95,
+    0x3a,0x74,0xfd,0x3b,0x22,0x6f,0x6b,0xfd,0xa2,0x15,0x95,0x3d,0xfa,0x73,0x14,0xa4,0x27,0x69,0xab,0xa6,0x72,0x10,0xa5,0x3e,
+    0xd3,0xf9,0x99,0x48,0x47,0xfb,0xa2,0xcc,0x52,0x97,0xfe,0x8e,0x42,0x15,0xfe,0x43,0x99,0x96,0xf4,0xe7,0x10,0x79,0x8f,0xb4,
+    0xcc,0x72,0x23,0xbd,0xa2,0x91,0xb3,0x1e,0x9a,0x69,0x09,0x7b,0xca,0x23,0x6d,0x98,0x49,0x56,0x71,0x05,0x4d,0x09,0x29,0x0a,
+    0x42,0x91,0x94,0x87,0xaf,0x76,0xcb,0x39,0x4e,0x52,0x89,0x28,0x96,0x35,0x8b,0x38,0xd6,0x53,0x9c,0xa5,0x7e,0xba,0xd7,0xa6,
+    0xbd,0x53,0x5f,0xff,0xf4,0xd3,0x4d,0x6e,0x9f,0xfa,0xfa,0xb5,0xd3,0xae,0xbb,0xff,0x4e,0xbf,0x4d,0x6f,0xdf,0xfa,0xb5,0xd3,
+    0x4f,0x5b,0xf6,0x97,0xa6,0xbe,0xb7,0x7b,0xab,0x56,0xbf,0x57,0x59,0x0b,0x2f,0xff,0xf5,0x64,0x5d,0xff,0xff,0xd9,0x58,0xd5,
+    0x95,0x74,0xd7,0xf4,0x64,0xf5,0xed,0x7f,0xb2,0x94,0xf7,0xba,0x7f,0xf2,0x19,0xdd,0x3a,0x7f,0xd1,0x4a,0x27,0x69,0xd7,0xf6,
+    0x42,0x17,0x69,0xff,0x90,0xa7,0x2e,0xd3,0xda,0x74,0x72,0x08,0x13,0xbe,0x9f,0x33,0x12,0x5f,0xba,0xb3,0xa1,0x42,0xd3,0xb4,
+    0xf8,0x86,0x2d,0xe9,0xa7,0x89,0x88,0x1f,0x7f,0x10,0x84,0xbf,0xc4,0xb1,0x82,0xef,0x91,0x0d,0x3f,0x68,0xe2,0x86,0xe8,0xa2,
+    0x86,0xb7,0x62,0xc2,0x0d,0xb4,0x13,0x39,0x0a,0x61,0x26,0x38,0xb1,0x42,0xea,0x99,0x4a,0xc4,0xb0,0x8d,0x5b,0x96,0x59,0xe7,
+    0x65,0x6d,0xb6,0xf7,0xba,0x9a,0xe9,0x34,0xf4,0xd7,0x4e,0xbd,0xa6,0xbd,0x5e,0xb6,0xbd,0xab,0xba,0x7a,0x54,0xeb,0xff,0xa7,
+    0x56,0xd7,0x56,0xad,0x7a,0x7d,0x35,0x72,0xe9,0xaa,0x6b,0xfa,0xed,0x79,0xe9,0x2f,0xf5,0xb5,0xfd,0xbe,0xbe,0x9f,0x4e,0xbe,
+    0x47,0x77,0xf4,0xe9,0xab,0x4e,0x97,0x6a,0xd3,0xfa,0x74,0xd5,0xb6,0x7b,0xda,0xd6,0xd7,0xd2,0x5d,0xaf,0x74,0xd3,0x4f,0x6d,
+    0xee,0xf4,0xe9,0xa6,0xac,0x89,0xfe,0xd5,0xa6,0xb4,0x56,0x5b,0xea,0xd3,0x4f,0x64,0x23,0x4f,0x74,0xf4,0xd2,0x2b,0x7b,0x4e,
+    0xae,0x9b,0x22,0x2f,0xbd,0x3c,0x8c,0xaf,0xf6,0xb2,0xcc,0x5b,0x4f,0xe4,0x9d,0xa6,0xbb,0x96,0x63,0xdf,0xc8,0x8f,0xed,0x4a,
+    0xcc,0x7f,0xa4,0x77,0xbd,0x98,0xeb,0x64,0x3b,0xe7,0x11,0x74,0x2d,0xa2,0x90,0xa4,0x65,0x21,0x6b,0xee,0x59,0x67,0x8b,0x89,
+    0x8d,0x8b,0x8d,0x8d,0x84,0xe7,0x89,0x7f,0x5d,0x75,0xd7,0xf5,0x57,0xff,0xff,0xff,0xff,0xeb,0xfa,0xfa,0xea,0xeb,0xff,0xff,
+    0xff,0xdd,0xff,0x5f,0x5d,0x7d,0x7f,0xff,0xff,0xee,0xfa,0xab,0x93,0xfa,0xff,0xff,0xff,0xf2,0xcb,0x7f,0xff,0xd5,0xff,0xff,
+    0xfe,0x36,0xa5,0xaf,0xaf,0xeb,0xff,0xff,0xc4,0xfd,0xff,0xf7,0xff,0xff,0x8b,0xbf,0xff,0xff,0xff,0xc4,0xdf,0x7f,0x75,0xff,
+    0xf8,0xdb,0xfb,0xaf,0xff,0xc5,0xdf,0xdf,0xff,0x8f,0xbf,0xff,0xc6,0xdf,0x7f,0x84,0xff,0xcf,0xe2,0xea,0xa7,0x9e,0x2e,0x11,
+    0xab,0xb9,0x65,0x9e,0x79,0xe5,0x97,0x7d,0xd4,0xd7,0x5f,0xd7,0xd7,0xff,0xff,0xff,0xfb,0xee,0x4a,0xaf,0xae,0xeb,0xff,0xff,
+    0xff,0xff,0x13,0x5c,0x9d,0x7f,0x5f,0xff,0xff,0xff,0xf8,0x99,0x2a,0xbf,0xaf,0xaf,0xff,0xff,0xff,0x77,0x77,0xd5,0xd7,0xff,
+    0xff,0xff,0xe7,0xbf,0xeb,0xfe,0xbf,0xff,0xfd,0xdf,0x7d,0xd7,0xdf,0xff,0xfe,0x7b,0xfa,0xbf,0xaf,0xff,0xf7,0x77,0x75,0x75,
+    0xff,0xfe,0x7f,0xbf,0xff,0xfc,0xff,0xdf,0xff,0x9e,0xff,0xff,0x3f,0xdf,0xe2,0x7f,0xdf,0x96,0xbe,0xf2,0xdb,0x2b,0x29,0xd9,
+    0xe2,0xd9,0xca,0x73,0x94,0x4b,0x08,0xef,0xd7,0xd7,0x5f,0xaf,0xaf,0xff,0xff,0xa7,0xff,0xfd,0x7b,0x5e,0x9a,0xfa,0xfe,0xd7,
+    0xab,0x5b,0x56,0xbf,0xbd,0x3f,0xd3,0xd7,0xe9,0xfb,0xff,0xae,0xd7,0x4e,0xad,0x7b,0x5d,0xad,0x3f,0xad,0xde,0xba,0xba,0xd7,
+    0xff,0xba,0x6b,0xb4,0xe9,0xa7,0x96,0x5e,0xd3,0xe9,0xab,0x4d,0x7f,0xff,0xff,0x12,0xd6,0xeb,0x6b,0xfd,0xb4,0xe9,0xd6,0xeb,
+    0xed,0xed,0x5f,0xfe,0x54,0xd3,0xff,0xf2,0xfb,0x4d,0x6d,0x35,0x3b,0xff,0xfb,0xfe,0xd7,0x9f,0x7b,0x4f,0xff,0xfc,0x6a,0x7e,
+    0xd3,0xb4,0xd3,0xa7,0x89,0x4f,0x6b,0x2e,0xaf,0x3d,0xf8,0x94,0xd3,0x97,0xc4,0xbd,0xe1,0x1e,0xaa,0x56,0xca,0xc4,0xc6,0x96,
+    0x9e,0xe5,0x96,0x56,0xcb,0x3f,0x74,0xed,0x64,0xa6,0xbf,0x4d,0x7f,0xda,0xda,0xd3,0xfd,0x3f,0xff,0x7d,0x75,0xa7,0xd3,0x5f,
+    0xda,0xda,0xd5,0xab,0x5f,0xba,0xf2,0xe9,0xae,0x9a,0xff,0x57,0xe5,0xd3,0xa5,0xb5,0xff,0xa6,0xaf,0x5d,0xaf,0xe9,0xe9,0xac,
+    0xf5,0x23,0x5f,0xa7,0x5f,0xfb,0x56,0xad,0x5a,0xf6,0xae,0xee,0xd3,0x69,0xd6,0xd7,0xaf,0xff,0xff,0xcb,0xbf,0xfe,0x9f,0x7f,
+    0xfa,0x69,0xaf,0x77,0x57,0xff,0xda,0x7f,0xda,0xb5,0x95,0x3f,0xd3,0xa7,0x6f,0xff,0xff,0xb4,0xfe,0xee,0xd3,0xab,0xff,0xfc,
+    0xf4,0xf7,0x5d,0xaf,0x7b,0x7f,0xdf,0xf6,0xd3,0x4e,0xdf,0xbf,0x2f,0xe2,0x7a,0xfd,0xed,0xcb,0x2b,0x29,0xe7,0x65,0x13,0x12,
+    0xca,0x26,0x2f,0x7e,0xbe,0xad,0x55,0xeb,0xf4,0xd7,0xff,0xfd,0x7f,0xdf,0xff,0xd3,0x4f,0x5f,0xeb,0xfd,0x35,0x6b,0xff,0xab,
+    0xff,0xff,0xff,0xef,0xed,0x3a,0x75,0x4e,0xbf,0x5b,0xd3,0x5f,0xb5,0x75,0xf6,0xb6,0x9e,0xbf,0x57,0x4f,0x7f,0xf5,0xb5,0xab,
+    0x5f,0xff,0xff,0xe5,0xb7,0x4f,0xff,0xfb,0x57,0xff,0xfd,0x96,0xb7,0x5f,0xf9,0xed,0x3f,0xfa,0xff,0xff,0xf2,0xb4,0xfd,0xff,
+    0x7f,0xff,0x97,0xda,0xed,0x67,0xba,0x7f,0xff,0xfc,0xf7,0xf7,0xbf,0xf9,0x77,0xf1,0x3f,0xff,0x89,0xde,0xfc,0xfc,0x4f,0x8b,
+    0xad,0x4f,0x65,0x89,0x67,0x17,0x57,0xbb,0x72,0xd9,0x65,0xee,0x9b,0xd5,0x2e,0xbb,0x5f,0xfe,0xd7,0xea,0xfe,0x9e,0x9d,0x7e,
+    0xd3,0xaf,0x5f,0xff,0xdd,0x5f,0x55,0xff,0x56,0xaf,0xff,0xff,0xff,0xe7,0xd7,0x5f,0x5f,0xf5,0xb4,0xe9,0xd7,0xff,0xfc,0xba,
+    0xaf,0xff,0x4d,0x72,0xeb,0xd7,0xd3,0xd3,0xd7,0xff,0xff,0xee,0xfb,0xfd,0x5d,0x6f,0xda,0xbf,0xd3,0xf7,0xdf,0x5b,0xd3,0x59,
+    0x7f,0x7a,0xff,0xff,0xff,0x7b,0xf7,0xd3,0xab,0x5d,0xae,0xfc,0xb4,0xd3,0xeb,0x6e,0xff,0x6b,0xff,0xf2,0xa7,0xf7,0x5e,0xfe,
+    0xdd,0x7b,0x77,0xff,0xe5,0xdd,0x3a,0xb7,0xcb,0xe5,0xaf,0xef,0x96,0xdc,0xae,0x72,0xce,0xd8,0x96,0xc4,0xfb,0xf5,0xb5,0x5d,
+    0xd7,0xd7,0xba,0xff,0xfd,0x5a,0x6b,0x69,0xaf,0xff,0xff,0xa7,0xe9,0xff,0xea,0xd7,0xfe,0x9d,0x7f,0xff,0xfd,0x5a,0xbf,0x7a,
+    0x74,0xe9,0xd7,0x6b,0xee,0x9f,0xf6,0xbd,0x5a,0x75,0xfe,0xd7,0xf6,0xbf,0x6a,0xd6,0xeb,0xfe,0x9e,0xf7,0x5f,0xa6,0x9a,0xd7,
+    0xff,0xff,0xfb,0xbf,0xfa,0x7f,0x77,0xbf,0xda,0xff,0xff,0xfe,0x57,0xad,0xe9,0xfc,0xfe,0xea,0xd2,0x7f,0xff,0xfb,0x7f,0xbf,
+    0x96,0x9f,0xff,0xff,0xc4,0xa7,0xda,0xe5,0xff,0xfd,0xf3,0xff,0x7f,0xb6,0xb8,0x9b,0xda,0x72,0xa8,0x9e,0xb5,0x65,0xb2,0xca,
+    0x78,0x91,0x3a,0xbd,0xdb,0xb7,0xee,0x9e,0xeb,0x4a,0x9d,0x6e,0xbb,0xfb,0x5e,0xd6,0xaf,0xeb,0xb5,0xfe,0xd7,0xff,0x4f,0xd3,
+    0xfb,0xa7,0xaa,0xfa,0x6a,0xfa,0xda,0xee,0xbf,0x57,0xd7,0x6a,0xd3,0xad,0xd7,0xff,0xf9,0xd3,0xd2,0xb5,0x4e,0xbd,0xaf,0x6b,
+    0x7a,0xff,0xff,0x7d,0x7b,0x5f,0xa7,0xe7,0xad,0x6b,0xfd,0x35,0xff,0xff,0xfe,0xfe,0xfd,0x6d,0x7d,0xed,0x5e,0xf5,0x7f,0xff,
+    0xfe,0xfb,0xff,0xac,0xbf,0xff,0xff,0xff,0xde,0xeb,0x7f,0xb4,0xfe,0xd7,0xff,0xcb,0xdf,0x4e,0xd3,0xfe,0xd7,0xbc,0xaa,0xeb,
+    0xb5,0x7d,0xd3,0x96,0xd7,0xde,0x5e,0xbf,0xef,0x97,0x6e,0x57,0x29,0xec,0xae,0x7f,0xdf,0x5b,0x5d,0x6e,0xbf,0xbf,0x5f,0xff,
+    0xab,0x5f,0xff,0xff,0xff,0xff,0xff,0xf4,0xe9,0xd3,0xa6,0xbf,0xfd,0x5d,0x5a,0xff,0xff,0xff,0xff,0xfe,0xf4,0xea,0xe9,0xea,
+    0xd3,0xa7,0xad,0xf6,0xbf,0xae,0xfb,0xaf,0xda,0xfb,0x5f,0xff,0xff,0xef,0xff,0xea,0xd7,0xdf,0xeb,0xfb,0xaf,0xff,0xff,0x7d,
+    0xff,0xd5,0xbb,0x6a,0xff,0xba,0xff,0xff,0x77,0x5d,0xd7,0x9f,0xfd,0xd6,0xed,0x5e,0xae,0xbf,0xfd,0xbf,0x6b,0x65,0xa7,0x4f,
+    0xff,0xcb,0xfb,0x3d,0xf5,0xfb,0xf2,0xed,0xf9,0xeb,0xab,0x2e,0x57,0x29,0xe5,0x12,0x5d,0x5f,0x7b,0xf7,0x57,0xfd,0x57,0xad,
+    0xff,0xdd,0x5f,0x5a,0xef,0xd7,0xff,0xff,0xff,0xff,0xee,0x9d,0x7e,0xbf,0xf7,0x5d,0xf5,0xad,0xaf,0xff,0xff,0xff,0xfe,0xfa,
+    0xee,0x9a,0xff,0xf2,0xed,0x6a,0xc8,0xe9,0xeb,0xf7,0x4f,0xd3,0x5f,0xff,0xff,0xff,0xf9,0xf4,0xb5,0xb5,0xff,0x7f,0x4e,0xbf,
+    0xeb,0xff,0xff,0xdf,0xee,0x9e,0xb7,0xb6,0xad,0x5f,0x7a,0xff,0xff,0xdd,0x3f,0xad,0x95,0x5f,0xef,0x4f,0xff,0xff,0xfe,0xf7,
+    0xad,0xed,0x5f,0xff,0xe5,0xab,0xa7,0x7f,0xfd,0xab,0x7f,0x7b,0xaf,0xfe,0xfb,0x7b,0x7b,0x2e,0x53,0xff,0xdf,0x5f,0xd7,0x7e,
+    0xaf,0xf5,0xff,0xfe,0xbf,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xf4,0xf5,0xff,0xfa,0xda,0xda,0xdf,0xff,0xff,0xff,
+    0xff,0xff,0xff,0xbf,0xff,0xfe,0xbe,0xf4,0xff,0xf4,0xff,0xff,0xff,0xff,0xff,0xf6,0xb7,0xd3,0xd3,0xea,0xff,0xfa,0xff,0xff,
+    0xff,0xff,0xfd,0xf7,0xfd,0xef,0x7d,0xf5,0xff,0xff,0xff,0xca,0xf5,0xde,0x7f,0xef,0xff,0xff,0x2f,0xe5,0xff,0xfc,0xb9,0xfa,
+    0xf5,0x95,0xe5,0x79,0xcb,0x89,0x13,0xd6,0xff,0xbd,0x3d,0x3d,0x3d,0x2e,0xf5,0xff,0x6b,0x7e,0xba,0xff,0xff,0xff,0xff,0xff,
+    0xff,0xff,0xff,0xfe,0xff,0xad,0x3d,0x7e,0xf5,0xef,0x5e,0xb6,0xbf,0xff,0xff,0xff,0xff,0xff,0xff,0x2f,0xaf,0xfd,0x3d,0x65,
+    0xff,0xd2,0xda,0xda,0xff,0xff,0xff,0xff,0xff,0xcb,0xd7,0xaf,0xf9,0x7a,0xd3,0xd7,0xff,0xff,0xff,0xff,0xfb,0xfe,0xf4,0xfd,
+    0xf6,0xb7,0xff,0xff,0xff,0xdf,0xbf,0x97,0xff,0xff,0xff,0xf7,0xbf,0xff,0xdb,0xbe,0xbf,0xff,0x7f,0x6f,0xb7,0xbf,0xfe,0xfa,
+    0xff,0xeb,0x7e,0xfe,0xbf,0xda,0xff,0x4f,0x5f,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x4f,0xff,0xff,
+    0xad,0xd7,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xfd,0xff,0xa7,0xd3,0xff,0xfb,0x4f,0xff,0xdf,0x4d,0x6d,0x7f,0xff,0xff,
+    0xff,0xff,0x6b,0xb4,0xf4,0xfd,0xf4,0xd6,0xd3,0xfd,0xa7,0xa6,0xbf,0xff,0xff,0xfe,0xfe,0xfb,0xef,0xd7,0x75,0xbf,0xff,0xed,
+    0xbd,0x17,0xb7,0xfe,0xeb,0xeb,0xb2,0xf6,0x5e,0x52,0xbc,0xe7,0x2f,0xfd,0xad,0xa7,0xd3,0xfe,0xab,0xfe,0xf5,0xef,0xd7,0xd3,
+    0xd7,0xfd,0xaf,0xed,0x7d,0x6f,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xda,0x7a,0x7d,0x7f,0xff,0xf6,0xbb,0xaf,0x5d,0xeb,0xef,
+    0xaf,0xa7,0xff,0xff,0xff,0xff,0xff,0xfe,0xdf,0x5f,0xf4,0xd7,0x7d,0xaf,0xfa,0x7a,0x7a,0x7e,0x9f,0xad,0xff,0xff,0xff,0xff,
+    0xf2,0xfa,0xf5,0xf2,0xad,0xd7,0x5e,0xf5,0xfb,0xd7,0xff,0xff,0xfe,0xff,0xfe,0xff,0xed,0x6f,0xff,0xfb,0xfb,0xf7,0xff,0xaf,
+    0xff,0xfe,0xff,0xb7,0xff,0xfe,0xfd,0x7f,0xff,0xfe,0xeb,0xff,0xb5,0xdf,0xfd,0x7f,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xaf,0xff,0xfd,0xaf,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+    0xdf,0xd6,0xf7,0xeb,0xf7,0x5f,0xfe,0xd5,0xff,0x7d,0x5a,0xff,0xff,0xff,0xff,0xff,0x75,0xed,0x7b,0xea,0xed,0x7b,0x5f,0x69,
+    0xff,0xff,0xfb,0xda,0xbe,0xbf,0xaf,0x6d,0xfb,0x6f,0xb6,0x57,0xff,0x6b,0xf7,0xff,0x4d,0x3f,0xfb,0xeb,0xff,0xda,0xff,0xfd,
+    0xa6,0xbe,0xfa,0x75,0xff,0xed,0x7d,0xae,0xd7,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xed,0x7f,0xff,0xef,0xad,0xeb,0xff,
+    0xff,0x6b,0x6b,0xbe,0xbf,0xb4,0xf4,0xeb,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xef,0xfa,0x6b,0x6a,0xef,0xff,0xf5,0x7f,0x6b,
+    0xfd,0xfa,0x7d,0x34,0xff,0xff,0xff,0xff,0xff,0xdf,0xfa,0x95,0x3e,0xbb,0xff,0xff,0xff,0xff,0xef,0xfe,0xbf,0xff,0xff,0xfe,
+    0xff,0xff,0xff,0xbf,0xd7,0xff,0xff,0xda,0xff,0xff,0xff,0xba,0xff,0xfe,0xff,0xeb,0xff,0x7f,0x5f,0xff,0xff,0xff,0xff,0xff,
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xfd,0xef,0xf4,0xd7,0xff,0xff,0xff,0xff,0xff,0xaf,0xfe,0xbf,0xbb,0x7f,0xbf,
+    0xff,0x6b,0xff,0xff,0xff,0xed,0x7e,0xd5,0xfd,0x7f,0xfb,0xfa,0xb5,0xfb,0xff,0xff,0xff,0xff,0xff,0xf6,0xad,0x7f,0xff,0xff,
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xfb,0xfa,0xff,0xda,0xff,0xff,0xff,0xdf,0xfd,0xaf,
+    0xef,0xeb,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xfd,0xd3,0xff,0x7f,0xd3,0xaf,0xbb,0xfd,0xff,0xff,0xff,0xfa,0xff,
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+    0xff,0xff,0xef,0xff,0xff,0xbe,0xbf,0xbf,0xfd,0x7f,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xaf,0xff,0xff,0xf5,0xff,0xff,
+    0xff,0xff,0xff,0xff,0xff,0xed,0x7f,0xff,0xff,0xfb,0x5f,0xff,0xff,0xfd,0xaf,0xff,0xff,0xfd,0xff,0xff,0xff,0xff,0xff,0xff,
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+    0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xfe,0xf0,
+};
+
+struct Av1QmTables {
+    bool initialized = false;
+    std::vector<uint8_t> storage;
+    const uint8_t* tbl[16][2][N_RECT_TX_SIZES]{};
+
+    void ensure_init() {
+        if (initialized) return;
+        initialized = true;
+        static constexpr struct { int h, w, tx, tx_t; } kShapes[9] = {
+            { 4,  4, TX_4X4,    -1},
+            { 4,  8, RTX_8X4,   RTX_4X8},
+            { 4, 16, RTX_16X4,  RTX_4X16},
+            { 8,  8, TX_8X8,    -1},
+            { 8, 16, RTX_16X8,  RTX_8X16},
+            { 8, 32, RTX_32X8,  RTX_8X32},
+            {16, 16, TX_16X16,  -1},
+            {16, 32, RTX_32X16, RTX_16X32},
+            {32, 32, TX_32X32,  -1},
+        };
+        size_t total = 0;
+        for (const auto& s : kShapes) total += static_cast<size_t>(s.h * s.w) * 30u * (s.tx_t >= 0 ? 2u : 1u);
+        storage.resize(total);
+        size_t bit_pos = 0;
+        auto get_bit = [&]() -> uint32_t {
+            uint32_t b = (kAv1QmPacked[bit_pos >> 3] >> (7u - (bit_pos & 7u))) & 1u;
+            ++bit_pos;
+            return b;
+        };
+        auto get_ue = [&]() -> int {
+            int z = 0;
+            while (get_bit() == 0) ++z;
+            int v = 1;
+            for (int i = 0; i < z; ++i) v = (v << 1) | static_cast<int>(get_bit());
+            return v - 1;
+        };
+
+        size_t off = 0;
+        for (const auto& s : kShapes) {
+            const int h = s.h, w = s.w, sz = h * w;
+            for (int q = 0; q < 15; ++q) {
+                for (int p = 0; p < 2; ++p) {
+                    uint8_t* dst = storage.data() + off;
+                    off += static_cast<size_t>(sz);
+                    for (int r = 0; r < h; ++r) {
+                        const int c0 = (h == w) ? r : 0;
+                        for (int c = c0; c < w; ++c) {
+                            const int u = get_ue();
+                            const int e = (u & 1) ? -((u + 1) >> 1) : (u >> 1);
+                            int pred = 32;
+                            if (r == 0 && c == 0) pred = 32;
+                            else if (r == 0) pred = dst[c - 1];
+                            else if (c == 0) pred = dst[(r - 1) * w];
+                            else if (r == c) pred = dst[(r - 1) * w + c];
+                            else pred = static_cast<int>(dst[r * w + c - 1]) +
+                                        static_cast<int>(dst[(r - 1) * w + c]) -
+                                        static_cast<int>(dst[(r - 1) * w + c - 1]);
+                            const uint8_t v = static_cast<uint8_t>(pred + e);
+                            dst[r * w + c] = v;
+                            if (h == w && c != r) dst[c * w + r] = v;
+                        }
+                    }
+                    tbl[q][p][s.tx] = dst;
+                    if (s.tx_t >= 0) {
+                        uint8_t* dst_t = storage.data() + off;
+                        off += static_cast<size_t>(sz);
+                        // Packed table is stored as w rows x h cols (e.g. qm_tbl_4x8 is 8x4);
+                        // transpose into h rows x w cols (e.g. qm_tbl_8x4 is 4x8).
+                        for (int r = 0; r < w; ++r)
+                            for (int c = 0; c < h; ++c)
+                                dst_t[c * w + r] = dst[r * h + c];
+                        tbl[q][p][s.tx_t] = dst_t;
+                    }
+                }
             }
         }
-        for (int pt = 0; pt < 2; ++pt) {
-            for (int ct = 0; ct < 2; ++ct) {
-                init_uniform_cdf(eob_pt_16_cdf[pt][ct], 5, 4000);
-                init_uniform_cdf(eob_pt_32_cdf[pt][ct], 6, 4000);
-                init_uniform_cdf(eob_pt_64_cdf[pt][ct], 7, 4000);
-                init_uniform_cdf(eob_pt_128_cdf[pt][ct], 8, 4000);
-                init_uniform_cdf(eob_pt_256_cdf[pt][ct], 9, 4000);
+        for (int q = 0; q < 15; ++q) {
+            for (int p = 0; p < 2; ++p) {
+                tbl[q][p][TX_64X64]  = tbl[q][p][TX_32X32];
+                tbl[q][p][RTX_64X32] = tbl[q][p][TX_32X32];
+                tbl[q][p][RTX_32X64] = tbl[q][p][TX_32X32];
+                tbl[q][p][RTX_64X16] = tbl[q][p][RTX_32X16];
+                tbl[q][p][RTX_16X64] = tbl[q][p][RTX_16X32];
             }
-            init_uniform_cdf(eob_pt_512_cdf[pt], 10, 4000);
-            init_uniform_cdf(eob_pt_1024_cdf[pt], 11, 4000);
-            for (int c = 0; c < 3; ++c) init_uniform_cdf(dc_sign_cdf[pt][c], 2, 0);
+        }
+    }
+};
+
+// Procedural AV1 diagonal/zigzag scan tables (column-major rc = x * sh + y)
+struct Av1ScanTables {
+    bool initialized = false;
+    std::vector<uint16_t> storage;
+    const uint16_t* scan[N_RECT_TX_SIZES]{};
+
+    void ensure_init() {
+        if (initialized) return;
+        initialized = true;
+        storage.reserve(4096);
+        size_t offs[N_RECT_TX_SIZES]{};
+        for (int tx = 0; tx < N_RECT_TX_SIZES; ++tx) {
+            const auto& td = kTxfmDim[tx];
+            const int sw = std::min(static_cast<int>(td.w) * 4, 32);
+            const int sh = std::min(static_cast<int>(td.h) * 4, 32);
+            offs[tx] = storage.size();
+            for (int d = 0; d < sw + sh - 1; ++d) {
+                const bool x_desc = (sw < sh) || (sw == sh && (d & 1) == 1);
+                if (x_desc) {
+                    const int x0 = std::min(d, sw - 1);
+                    const int x1 = std::max(0, d - (sh - 1));
+                    for (int x = x0; x >= x1; --x) {
+                        const int y = d - x;
+                        storage.push_back(static_cast<uint16_t>(x * sh + y));
+                    }
+                } else {
+                    const int x0 = std::max(0, d - (sh - 1));
+                    const int x1 = std::min(d, sw - 1);
+                    for (int x = x0; x <= x1; ++x) {
+                        const int y = d - x;
+                        storage.push_back(static_cast<uint16_t>(x * sh + y));
+                    }
+                }
+            }
+        }
+        for (int tx = 0; tx < N_RECT_TX_SIZES; ++tx) {
+            scan[tx] = storage.data() + offs[tx];
         }
     }
 };
 
 // ============================================================================
-// AV1 §7.15 CDEF Directional Deringing Filter
+// AV1 §7.13 Exact 1D & 2D Inverse Transforms (4x4..64x64, all 16 types + WHT)
+// ============================================================================
+static constexpr int16_t kCos128[65] = {
+    4096, 4095, 4091, 4085, 4076, 4065, 4052, 4036,
+    4017, 3996, 3973, 3948, 3920, 3889, 3857, 3822,
+    3784, 3745, 3703, 3659, 3612, 3564, 3513, 3461,
+    3406, 3349, 3290, 3229, 3166, 3102, 3035, 2967,
+    2896, 2824, 2751, 2675, 2598, 2520, 2440, 2359,
+    2276, 2191, 2106, 2019, 1931, 1842, 1751, 1660,
+    1567, 1474, 1380, 1285, 1189, 1092,  995,  897,
+     799,  700,  601,  501,  401,  301,  201,  101,
+       0
+};
+
+inline int32_t cos128(int a) {
+    a &= 255;
+    if (a <= 64) return kCos128[a];
+    if (a <= 128) return -kCos128[128 - a];
+    if (a <= 192) return -kCos128[a - 128];
+    return kCos128[256 - a];
+}
+inline int32_t sin128(int a) { return cos128(a - 64); }
+inline int bitrev(int v, int bits) {
+    int r = 0;
+    for (int i = 0; i < bits; ++i) r = (r << 1) | ((v >> i) & 1);
+    return r;
+}
+
+inline void inv_dct_1d(int32_t* T, ptrdiff_t stride, int log2n, int32_t mn, int32_t mx) {
+    const int n = 1 << log2n;
+    const int n0 = (n == 64) ? 32 : n;
+    int32_t b[64]{};
+    for (int i = 0; i < n; ++i) {
+        const int r = bitrev(i, log2n);
+        b[i] = (r < n0) ? T[r * stride] : 0;
+    }
+    auto clip = [&](int32_t v) { return v < mn ? mn : (v > mx ? mx : v); };
+    auto B = [&](int i, int j, int angle, bool flip) {
+        const int64_t ca = cos128(angle), sa = sin128(angle);
+        const int32_t x = clip(static_cast<int32_t>((b[i] * ca - b[j] * sa + 2048) >> 12));
+        const int32_t y = clip(static_cast<int32_t>((b[i] * sa + b[j] * ca + 2048) >> 12));
+        if (flip) { b[i] = y; b[j] = x; }
+        else      { b[i] = x; b[j] = y; }
+    };
+    auto H = [&](int i, int j, bool flip) {
+        if (!flip) {
+            const int32_t x = clip(b[i] + b[j]);
+            const int32_t y = clip(b[i] - b[j]);
+            b[i] = x; b[j] = y;
+        } else {
+            const int32_t x = clip(b[j] - b[i]);
+            const int32_t y = clip(b[j] + b[i]);
+            b[i] = x; b[j] = y;
+        }
+    };
+
+    B(0, 1, 32, true);
+    for (int lg = 2; lg <= log2n; ++lg) {
+        const int m = 1 << lg;
+        const int half = m >> 1;
+        for (int i = 0; i < (half >> 1); ++i) {
+            const int ang = 64 - (2 * bitrev(i, lg - 1) + 1) * (64 >> lg);
+            B(half + i, m - 1 - i, ang, false);
+        }
+        for (int s = 0; s <= lg - 3; ++s) {
+            const int step = 1 << s;
+            for (int base = half; base < m; base += (step << 1)) {
+                const bool flip = (((base - half) >> (s + 1)) & 1) != 0;
+                for (int i = 0; i < step; ++i) H(base + i, base + 2 * step - 1 - i, flip);
+            }
+            if (s == lg - 3) {
+                for (int i = 0; i < step; ++i) B(m - 1 - step - i, half + step + i, 32, true);
+            } else {
+                const int kbits = lg - 3 - s;
+                const int nblocks = 1 << (kbits - 1);
+                for (int k = 0; k < nblocks; ++k) {
+                    const int ang = 64 - (2 * bitrev(k, kbits) + 1) * (32 >> kbits);
+                    const int base_lo = half + (k << (s + 2));
+                    const int64_t ca = cos128(ang), sa = sin128(ang);
+                    for (int i = 0; i < step; ++i) {
+                        const int a = base_lo + step + i;
+                        const int c = m - 1 - (a - half);
+                        B(c, a, ang, true);
+                        const int a2 = base_lo + 2 * step + i;
+                        const int c2 = m - 1 - (a2 - half);
+                        const int32_t va = b[a2], vc = b[c2];
+                        b[a2] = clip(static_cast<int32_t>((-vc * sa - va * ca + 2048) >> 12));
+                        b[c2] = clip(static_cast<int32_t>(( vc * ca - va * sa + 2048) >> 12));
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < half; ++i) {
+            const int32_t e = b[i], o = b[m - 1 - i];
+            b[i] = clip(e + o);
+            b[m - 1 - i] = clip(e - o);
+        }
+    }
+    for (int i = 0; i < n; ++i) T[i * stride] = b[i];
+}
+
+inline void inv_adst4_1d(int32_t* T, ptrdiff_t stride, int32_t, int32_t, bool flip) {
+    const int64_t in0 = T[0 * stride], in1 = T[1 * stride];
+    const int64_t in2 = T[2 * stride], in3 = T[3 * stride];
+    int32_t o[4];
+    o[0] = static_cast<int32_t>((1321 * in0 + 3803 * in2 + 2482 * in3 + 3344 * in1 + 2048) >> 12);
+    o[1] = static_cast<int32_t>((2482 * in0 - 1321 * in2 - 3803 * in3 + 3344 * in1 + 2048) >> 12);
+    o[2] = static_cast<int32_t>((3344 * (in0 - in2 + in3) + 2048) >> 12);
+    o[3] = static_cast<int32_t>((3803 * in0 + 2482 * in2 - 1321 * in3 - 3344 * in1 + 2048) >> 12);
+    for (int i = 0; i < 4; ++i) T[(flip ? 3 - i : i) * stride] = o[i];
+}
+
+inline void inv_adst8_1d(int32_t* T, ptrdiff_t stride, int32_t mn, int32_t mx, bool flip) {
+    auto clip = [&](int32_t v) { return v < mn ? mn : (v > mx ? mx : v); };
+    auto r12 = [&](int64_t v) { return static_cast<int32_t>((v + 2048) >> 12); };
+    const int64_t in0 = T[0*stride], in1 = T[1*stride], in2 = T[2*stride], in3 = T[3*stride];
+    const int64_t in4 = T[4*stride], in5 = T[5*stride], in6 = T[6*stride], in7 = T[7*stride];
+    const int32_t t0a = r12(4076 * in7 +  401 * in0), t1a = r12( 401 * in7 - 4076 * in0);
+    const int32_t t2a = r12(3612 * in5 + 1931 * in2), t3a = r12(1931 * in5 - 3612 * in2);
+    int32_t t4a = r12(2598 * in3 + 3166 * in4), t5a = r12(3166 * in3 - 2598 * in4);
+    int32_t t6a = r12(1189 * in1 + 3920 * in6), t7a = r12(3920 * in1 - 1189 * in6);
+    const int32_t t0 = clip(t0a + t4a), t1 = clip(t1a + t5a);
+    int32_t t2 = clip(t2a + t6a), t3 = clip(t3a + t7a);
+    const int32_t t4 = clip(t0a - t4a), t5 = clip(t1a - t5a);
+    int32_t t6 = clip(t2a - t6a), t7 = clip(t3a - t7a);
+    t4a = r12(3784LL * t4 + 1567LL * t5); t5a = r12(1567LL * t4 - 3784LL * t5);
+    t6a = r12(3784LL * t7 - 1567LL * t6); t7a = r12(1567LL * t7 + 3784LL * t6);
+    int32_t o[8];
+    o[0] =  clip(t0 + t2);   o[7] = -clip(t1 + t3);
+    t2   =  clip(t0 - t2);   t3   =  clip(t1 - t3);
+    o[1] = -clip(t4a + t6a); o[6] =  clip(t5a + t7a);
+    t6   =  clip(t4a - t6a); t7   =  clip(t5a - t7a);
+    o[3] = -r12(2896LL * (t2 + t3)); o[4] =  r12(2896LL * (t2 - t3));
+    o[2] =  r12(2896LL * (t6 + t7)); o[5] = -r12(2896LL * (t6 - t7));
+    for (int i = 0; i < 8; ++i) T[(flip ? 7 - i : i) * stride] = o[i];
+}
+
+inline void inv_adst16_1d(int32_t* T, ptrdiff_t stride, int32_t mn, int32_t mx, bool flip) {
+    auto clip = [&](int32_t v) { return v < mn ? mn : (v > mx ? mx : v); };
+    auto r12 = [&](int64_t v) { return static_cast<int32_t>((v + 2048) >> 12); };
+    int64_t in[16];
+    for (int i = 0; i < 16; ++i) in[i] = T[i * stride];
+    int32_t t0  = r12(4091*in[15] +  201*in[0]),  t1  = r12( 201*in[15] - 4091*in[0]);
+    int32_t t2  = r12(3973*in[13] +  995*in[2]),  t3  = r12( 995*in[13] - 3973*in[2]);
+    int32_t t4  = r12(3703*in[11] + 1751*in[4]),  t5  = r12(1751*in[11] - 3703*in[4]);
+    int32_t t6  = r12(3290*in[ 9] + 2440*in[6]),  t7  = r12(2440*in[ 9] - 3290*in[6]);
+    int32_t t8  = r12(2751*in[ 7] + 3035*in[8]),  t9  = r12(3035*in[ 7] - 2751*in[8]);
+    int32_t t10 = r12(2106*in[ 5] + 3513*in[10]), t11 = r12(3513*in[ 5] - 2106*in[10]);
+    int32_t t12 = r12(1380*in[ 3] + 3857*in[12]), t13 = r12(3857*in[ 3] - 1380*in[12]);
+    int32_t t14 = r12( 601*in[ 1] + 4052*in[14]), t15 = r12(4052*in[ 1] -  601*in[14]);
+    int32_t t0a = clip(t0+t8),  t1a = clip(t1+t9),  t2a = clip(t2+t10),  t3a = clip(t3+t11);
+    int32_t t4a = clip(t4+t12), t5a = clip(t5+t13), t6a = clip(t6+t14),  t7a = clip(t7+t15);
+    int32_t t8a = clip(t0-t8),  t9a = clip(t1-t9),  t10a= clip(t2-t10),  t11a= clip(t3-t11);
+    int32_t t12a= clip(t4-t12), t13a= clip(t5-t13), t14a= clip(t6-t14),  t15a= clip(t7-t15);
+    t8  = r12(4017LL*t8a  +  799LL*t9a);  t9  = r12( 799LL*t8a  - 4017LL*t9a);
+    t10 = r12(2276LL*t10a + 3406LL*t11a); t11 = r12(3406LL*t10a - 2276LL*t11a);
+    t12 = r12(4017LL*t13a -  799LL*t12a); t13 = r12( 799LL*t13a + 4017LL*t12a);
+    t14 = r12(2276LL*t15a - 3406LL*t14a); t15 = r12(3406LL*t15a + 2276LL*t14a);
+    t0  = clip(t0a+t4a); t1  = clip(t1a+t5a); t2  = clip(t2a+t6a); t3  = clip(t3a+t7a);
+    t4  = clip(t0a-t4a); t5  = clip(t1a-t5a); t6  = clip(t2a-t6a); t7  = clip(t3a-t7a);
+    t8a = clip(t8+t12);  t9a = clip(t9+t13);  t10a= clip(t10+t14); t11a= clip(t11+t15);
+    t12a= clip(t8-t12);  t13a= clip(t9-t13);  t14a= clip(t10-t14); t15a= clip(t11-t15);
+    t4a = r12(3784LL*t4   + 1567LL*t5);   t5a = r12(1567LL*t4   - 3784LL*t5);
+    t6a = r12(3784LL*t7   - 1567LL*t6);   t7a = r12(1567LL*t7   + 3784LL*t6);
+    t12 = r12(3784LL*t12a + 1567LL*t13a); t13 = r12(1567LL*t12a - 3784LL*t13a);
+    t14 = r12(3784LL*t15a - 1567LL*t14a); t15 = r12(1567LL*t15a + 3784LL*t14a);
+    int32_t o[16];
+    o[ 0] =  clip(t0+t2);   o[15] = -clip(t1+t3);   t2a = clip(t0-t2);   t3a = clip(t1-t3);
+    o[ 3] = -clip(t4a+t6a); o[12] =  clip(t5a+t7a); t6  = clip(t4a-t6a); t7  = clip(t5a-t7a);
+    o[ 1] = -clip(t8a+t10a);o[14] =  clip(t9a+t11a);t10 = clip(t8a-t10a);t11 = clip(t9a-t11a);
+    o[ 2] =  clip(t12+t14); o[13] = -clip(t13+t15); t14a= clip(t12-t14); t15a= clip(t13-t15);
+    o[ 7] = -r12(2896LL*(t2a+t3a));   o[ 8] =  r12(2896LL*(t2a-t3a));
+    o[ 4] =  r12(2896LL*(t6+t7));     o[11] = -r12(2896LL*(t6-t7));
+    o[ 6] =  r12(2896LL*(t10+t11));   o[ 9] = -r12(2896LL*(t10-t11));
+    o[ 5] = -r12(2896LL*(t14a+t15a)); o[10] =  r12(2896LL*(t14a-t15a));
+    for (int i = 0; i < 16; ++i) T[(flip ? 15 - i : i) * stride] = o[i];
+}
+
+inline void inv_tx_1d(int32_t* T, ptrdiff_t stride, int log2n, int kind, int32_t mn, int32_t mx) {
+    if (kind == 0) {
+        inv_dct_1d(T, stride, log2n, mn, mx);
+    } else if (kind == 1 || kind == 2) {
+        const bool fl = (kind == 2);
+        if (log2n == 2) inv_adst4_1d(T, stride, mn, mx, fl);
+        else if (log2n == 3) inv_adst8_1d(T, stride, mn, mx, fl);
+        else if (log2n == 4) inv_adst16_1d(T, stride, mn, mx, fl);
+        else inv_dct_1d(T, stride, log2n, mn, mx);
+    } else {
+        const int n = 1 << log2n;
+        if (n == 4) {
+            for (int i = 0; i < 4; ++i) { const int32_t v = T[i*stride]; T[i*stride] = v + static_cast<int32_t>((v * 1697LL + 2048) >> 12); }
+        } else if (n == 8) {
+            for (int i = 0; i < 8; ++i) T[i*stride] *= 2;
+        } else if (n == 16) {
+            for (int i = 0; i < 16; ++i) { const int32_t v = T[i*stride]; T[i*stride] = 2 * v + static_cast<int32_t>((v * 1697LL + 1024) >> 11); }
+        } else {
+            for (int i = 0; i < 32; ++i) T[i*stride] *= 4;
+        }
+    }
+}
+
+inline void inv_wht4_1d(int32_t* c, ptrdiff_t stride) {
+    const int32_t in0 = c[0*stride], in1 = c[1*stride], in2 = c[2*stride], in3 = c[3*stride];
+    const int32_t t0 = in0 + in1, t2 = in2 - in3;
+    const int32_t t4 = (t0 - t2) >> 1;
+    const int32_t t3 = t4 - in3, t1 = t4 - in1;
+    c[0*stride] = t0 - t3; c[1*stride] = t3; c[2*stride] = t1; c[3*stride] = t2 + t1;
+}
+
+// AV1 §7.13.3 2D Inverse Transform Add (coeff stored column-major coeff[x * sh + y])
+inline void av1_itxfm_add(uint16_t* dst, ptrdiff_t stride, const int32_t* coeff,
+                          int eob, int tx, int txtp, int bitdepth) {
+    const int bd_max = (1 << bitdepth) - 1;
+    if (txtp == TXTP_WHT_WHT) {
+        int32_t tmp[16];
+        for (int y = 0; y < 4; ++y) {
+            for (int x = 0; x < 4; ++x) tmp[y * 4 + x] = coeff[y + x * 4] >> 2;
+            inv_wht4_1d(&tmp[y * 4], 1);
+        }
+        for (int x = 0; x < 4; ++x) inv_wht4_1d(&tmp[x], 4);
+        for (int y = 0; y < 4; ++y)
+            for (int x = 0; x < 4; ++x)
+                dst[y * stride + x] = static_cast<uint16_t>(std::clamp(static_cast<int>(dst[y * stride + x]) + tmp[y * 4 + x], 0, bd_max));
+        return;
+    }
+
+    static constexpr uint8_t kRowShift[N_RECT_TX_SIZES] = {
+        0, 1, 2, 2, 2,  0, 0, 1, 1, 1, 1, 1, 1,  1, 1, 2, 2, 2, 2
+    };
+    // (row_kind, col_kind): 0=DCT, 1=ADST, 2=FLIPADST, 3=IDTX
+    // NOTE: ADST_DCT means ADST in vertical (col), DCT in horizontal (row) -> {row=0, col=1}!
+    static constexpr uint8_t kTx1dPair[16][2] = {
+        {0,0}, {0,1}, {1,0}, {1,1}, {0,2}, {2,0}, {2,2}, {2,1},
+        {1,2}, {3,3}, {3,0}, {0,3}, {3,1}, {1,3}, {3,2}, {2,3}
+    };
+
+    const auto& td = kTxfmDim[tx];
+    const int w = td.w * 4, h = td.h * 4;
+    const int sw = std::min(w, 32), sh = std::min(h, 32);
+    const int shift = kRowShift[tx];
+    const int rnd = (1 << shift) >> 1;
+    const bool is_rect2 = (w * 2 == h || h * 2 == w);
+
+    if (eob == 0 && txtp == TXTP_DCT_DCT) {
+        int32_t dc = coeff[0];
+        if (is_rect2) dc = (dc * 181 + 128) >> 8;
+        dc = (dc * 181 + 128) >> 8;
+        dc = (dc + rnd) >> shift;
+        dc = (dc * 181 + 128 + 2048) >> 12;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                dst[y * stride + x] = static_cast<uint16_t>(std::clamp(static_cast<int>(dst[y * stride + x]) + dc, 0, bd_max));
+        return;
+    }
+
+    const int32_t row_min = (bitdepth == 8) ? -32768 : -(1 << (bitdepth + 7));
+    const int32_t col_min = (bitdepth == 8) ? -32768 : -(1 << (bitdepth + 5));
+    const int32_t row_max = ~row_min;
+    const int32_t col_max = ~col_min;
+
+    int32_t tmp[64 * 64]{};
+    const int row_kind = kTx1dPair[txtp & 15][0];
+    const int col_kind = kTx1dPair[txtp & 15][1];
+    for (int y = 0; y < sh; ++y) {
+        int32_t* row = tmp + y * w;
+        bool any = false;
+        if (is_rect2) {
+            for (int x = 0; x < sw; ++x) {
+                const int32_t v = coeff[y + x * sh];
+                if (v) { row[x] = (v * 181 + 128) >> 8; any = true; }
+            }
+        } else {
+            for (int x = 0; x < sw; ++x) {
+                const int32_t v = coeff[y + x * sh];
+                if (v) { row[x] = v; any = true; }
+            }
+        }
+        if (any) inv_tx_1d(row, 1, td.lw + 2, row_kind, row_min, row_max);
+    }
+    for (int i = 0; i < w * sh; ++i) {
+        tmp[i] = std::clamp((tmp[i] + rnd) >> shift, col_min, col_max);
+    }
+    for (int x = 0; x < w; ++x) {
+        inv_tx_1d(&tmp[x], w, td.lh + 2, col_kind, col_min, col_max);
+    }
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const int32_t res = (tmp[y * w + x] + 8) >> 4;
+            dst[y * stride + x] = static_cast<uint16_t>(std::clamp(static_cast<int>(dst[y * stride + x]) + res, 0, bd_max));
+        }
+    }
+}
+
+// ============================================================================
+// AV1 §7.11.2 Exact Intra Prediction (DC/V/H/PAETH/SMOOTH/Z1/Z2/Z3/FILTER/CfL)
+// ============================================================================
+inline int intra_edge_filter_strength(int wh, int angle, bool is_sm) {
+    if (is_sm) {
+        if (wh <= 8) return (angle >= 64) ? 2 : ((angle >= 40) ? 1 : 0);
+        if (wh <= 16) return (angle >= 48) ? 2 : ((angle >= 20) ? 1 : 0);
+        if (wh <= 24) return (angle >= 4) ? 3 : 0;
+        return 3;
+    } else {
+        if (wh <= 8) return (angle >= 56) ? 1 : 0;
+        if (wh <= 16) return (angle >= 40) ? 1 : 0;
+        if (wh <= 24) return (angle >= 32) ? 3 : ((angle >= 16) ? 2 : ((angle >= 8) ? 1 : 0));
+        if (wh <= 32) return (angle >= 32) ? 3 : ((angle >= 4) ? 2 : 1);
+        return 3;
+    }
+}
+
+inline void filter_edge_1d(uint16_t* out, int sz, int lim_from, int lim_to,
+                           const uint16_t* in, int from, int to, int strength) {
+    static constexpr uint8_t kKer[3][5] = { {0,4,8,4,0}, {0,5,6,5,0}, {2,4,4,4,2} };
+    int i = 0;
+    for (; i < std::min(sz, lim_from); ++i) out[i] = in[std::clamp(i, from, to - 1)];
+    for (; i < std::min(lim_to, sz); ++i) {
+        int s = 0;
+        for (int j = 0; j < 5; ++j) s += in[std::clamp(i - 2 + j, from, to - 1)] * kKer[strength - 1][j];
+        out[i] = static_cast<uint16_t>((s + 8) >> 4);
+    }
+    for (; i < sz; ++i) out[i] = in[std::clamp(i, from, to - 1)];
+}
+
+inline void upsample_edge_1d(uint16_t* out, int hsz, const uint16_t* in, int from, int to, int bd_max) {
+    static constexpr int8_t kKer[4] = { -1, 9, 9, -1 };
+    int i = 0;
+    for (; i < hsz - 1; ++i) {
+        out[i * 2] = in[std::clamp(i, from, to - 1)];
+        int s = 0;
+        for (int j = 0; j < 4; ++j) s += in[std::clamp(i + j - 1, from, to - 1)] * kKer[j];
+        out[i * 2 + 1] = static_cast<uint16_t>(std::clamp((s + 8) >> 4, 0, bd_max));
+    }
+    out[i * 2] = in[std::clamp(i, from, to - 1)];
+}
+
+inline void predict_intra_block(uint16_t* plane, ptrdiff_t stride,
+                                int x4, int y4, int tile_x0, int tile_y0, int tile_x1, int tile_y1,
+                                int tw4, int th4, int mode, int angle_or_filt,
+                                bool has_tr, bool has_bl, bool is_sm, bool enable_edge_filt,
+                                int max_w, int max_h, int bitdepth) {
+    const int w = tw4 * 4, h = th4 * 4;
+    const int bd_max = (1 << bitdepth) - 1;
+    const int mid = 1 << (bitdepth - 1);
+    const bool have_l = (x4 > tile_x0);
+    const bool have_t = (y4 > tile_y0);
+    uint16_t* dst = plane + static_cast<ptrdiff_t>(y4 * 4) * stride + x4 * 4;
+
+    uint16_t edge_buf[260]{};
+    uint16_t* tl = &edge_buf[128];
+
+    int eff_mode = mode;
+    int angle = 0;
+    if (mode >= V_PRED && mode <= D67_PRED) {
+        static constexpr int kNom[8] = { 90, 180, 45, 135, 113, 157, 203, 67 };
+        angle = kNom[mode - V_PRED] + 3 * angle_or_filt;
+        if (angle <= 90) eff_mode = (angle < 90 && have_t) ? 101 : V_PRED;
+        else if (angle < 180) eff_mode = 102;
+        else eff_mode = (angle > 180 && have_l) ? 103 : H_PRED;
+    } else if (mode == PAETH_PRED) {
+        if (!have_l && !have_t) eff_mode = 100;
+        else if (!have_l) eff_mode = V_PRED;
+        else if (!have_t) eff_mode = H_PRED;
+    }
+
+    if (eff_mode == 100 || (eff_mode == DC_PRED && !have_l && !have_t)) {
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) dst[y * stride + x] = static_cast<uint16_t>(mid);
+        return;
+    }
+
+    const uint16_t* dst_top = have_t ? (dst - stride) : nullptr;
+    {
+        if (have_l) {
+            const int px_have = std::min(h, (tile_y1 - y4) * 4);
+            for (int i = 0; i < px_have; ++i) tl[-(1 + i)] = dst[static_cast<ptrdiff_t>(i) * stride - 1];
+            for (int i = px_have; i < h; ++i) tl[-(1 + i)] = tl[-px_have];
+        } else {
+            const uint16_t fill = have_t ? dst_top[0] : static_cast<uint16_t>(mid + 1);
+            for (int i = 0; i < h; ++i) tl[-(1 + i)] = fill;
+        }
+        const bool avail_bl = have_l && has_bl && (y4 + th4 < tile_y1);
+        if (avail_bl) {
+            const int px_have = std::min(h, (tile_y1 - y4 - th4) * 4);
+            for (int i = 0; i < px_have; ++i) tl[-(h + 1 + i)] = dst[static_cast<ptrdiff_t>(h + i) * stride - 1];
+            for (int i = px_have; i < h; ++i) tl[-(h + 1 + i)] = tl[-(h + px_have)];
+        } else {
+            for (int i = 0; i < h; ++i) tl[-(h + 1 + i)] = tl[-h];
+        }
+    }
+    {
+        if (have_t) {
+            const int px_have = std::min(w, (tile_x1 - x4) * 4);
+            for (int i = 0; i < px_have; ++i) tl[1 + i] = dst_top[i];
+            for (int i = px_have; i < w; ++i) tl[1 + i] = tl[px_have];
+        } else {
+            const uint16_t fill = have_l ? dst[-1] : static_cast<uint16_t>(mid - 1);
+            for (int i = 0; i < w; ++i) tl[1 + i] = fill;
+        }
+        const bool avail_tr = have_t && has_tr && (x4 + tw4 < tile_x1);
+        if (avail_tr) {
+            const int px_have = std::min(w, (tile_x1 - x4 - tw4) * 4);
+            for (int i = 0; i < px_have; ++i) tl[w + 1 + i] = dst_top[w + i];
+            for (int i = px_have; i < w; ++i) tl[w + 1 + i] = tl[w + px_have];
+        } else {
+            for (int i = 0; i < w; ++i) tl[w + 1 + i] = tl[w];
+        }
+    }
+    if (have_l) tl[0] = have_t ? dst_top[-1] : dst[-1];
+    else        tl[0] = have_t ? dst_top[0] : static_cast<uint16_t>(mid);
+
+    if (eff_mode == 102 && tw4 + th4 >= 6 && enable_edge_filt) {
+        tl[0] = static_cast<uint16_t>(((tl[-1] + tl[1]) * 5 + tl[0] * 6 + 8) >> 4);
+    }
+
+    if (eff_mode == DC_PRED) {
+        int sum = 0, cnt = 0;
+        if (have_t) { for (int x = 0; x < w; ++x) sum += tl[1 + x]; cnt += w; }
+        if (have_l) { for (int y = 0; y < h; ++y) sum += tl[-(1 + y)]; cnt += h; }
+        const uint16_t dc = static_cast<uint16_t>((sum + (cnt >> 1)) / cnt);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) dst[y * stride + x] = dc;
+        return;
+    }
+    if (eff_mode == V_PRED) {
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) dst[y * stride + x] = tl[1 + x];
+        return;
+    }
+    if (eff_mode == H_PRED) {
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) dst[y * stride + x] = tl[-(1 + y)];
+        return;
+    }
+    if (eff_mode == PAETH_PRED) {
+        const int tlv = tl[0];
+        for (int y = 0; y < h; ++y) {
+            const int lv = tl[-(1 + y)];
+            for (int x = 0; x < w; ++x) {
+                const int av = tl[1 + x];
+                const int base = lv + av - tlv;
+                const int ld = iabs(lv - base), td = iabs(av - base), tld = iabs(tlv - base);
+                dst[y * stride + x] = static_cast<uint16_t>((ld <= td && ld <= tld) ? lv : (td <= tld ? av : tlv));
+            }
+        }
+        return;
+    }
+    if (eff_mode == SMOOTH_PRED || eff_mode == SMOOTH_V_PRED || eff_mode == SMOOTH_H_PRED) {
+        const uint8_t* wx = &kSmWeights[w];
+        const uint8_t* wy = &kSmWeights[h];
+        const int rgt = tl[w], bot = tl[-h];
+        for (int y = 0; y < h; ++y) {
+            const int lv = tl[-(1 + y)], w_y = wy[y];
+            for (int x = 0; x < w; ++x) {
+                const int av = tl[1 + x], w_x = wx[x];
+                if (eff_mode == SMOOTH_V_PRED) {
+                    dst[y * stride + x] = static_cast<uint16_t>((w_y * av + (256 - w_y) * bot + 128) >> 8);
+                } else if (eff_mode == SMOOTH_H_PRED) {
+                    dst[y * stride + x] = static_cast<uint16_t>((w_x * lv + (256 - w_x) * rgt + 128) >> 8);
+                } else {
+                    dst[y * stride + x] = static_cast<uint16_t>((w_y * av + (256 - w_y) * bot + w_x * lv + (256 - w_x) * rgt + 256) >> 9);
+                }
+            }
+        }
+        return;
+    }
+    if (eff_mode == FILTER_PRED) {
+        const int fidx = std::clamp(angle_or_filt, 0, 4);
+        const auto& taps = kFilterIntraTaps[fidx];
+        uint16_t* row_dst = dst;
+        const uint16_t* top_ptr = &tl[1];
+        for (int y = 0; y < h; y += 2) {
+            const uint16_t* tlp = &tl[-y];
+            const uint16_t* lp = &tlp[-1];
+            ptrdiff_t ls = -1;
+            for (int x = 0; x < w; x += 4) {
+                const int p[7] = { tlp[0], top_ptr[0], top_ptr[1], top_ptr[2], top_ptr[3], lp[0], lp[ls] };
+                for (int yy = 0; yy < 2; ++yy) {
+                    for (int xx = 0; xx < 4; ++xx) {
+                        const auto& flt = taps[yy * 4 + xx];
+                        int acc = 0;
+                        for (int k = 0; k < 7; ++k) acc += flt[k] * p[k];
+                        row_dst[yy * stride + x + xx] = static_cast<uint16_t>(std::clamp((acc + 8) >> 4, 0, bd_max));
+                    }
+                }
+                lp = &row_dst[x + 3];
+                ls = stride;
+                top_ptr += 4;
+                tlp = &top_ptr[-1];
+            }
+            top_ptr = &row_dst[stride];
+            row_dst += stride * 2;
+        }
+        return;
+    }
+    if (eff_mode == 101) { // Z1: angle < 90
+        int dx = kDrDeriv[angle >> 1];
+        uint16_t top_out[130];
+        const uint16_t* top;
+        int max_base_x;
+        const bool up = enable_edge_filt && (90 - angle < 40) && (w + h <= (16 >> (is_sm ? 1 : 0)));
+        if (up) {
+            upsample_edge_1d(top_out, w + h, &tl[1], -1, w + std::min(w, h), bd_max);
+            top = top_out; max_base_x = 2 * (w + h) - 2; dx <<= 1;
+        } else {
+            const int fs = enable_edge_filt ? intra_edge_filter_strength(w + h, 90 - angle, is_sm) : 0;
+            if (fs) {
+                filter_edge_1d(top_out, w + h, 0, w + h, &tl[1], -1, w + std::min(w, h), fs);
+                top = top_out; max_base_x = w + h - 1;
+            } else {
+                top = &tl[1]; max_base_x = w + std::min(w, h) - 1;
+            }
+        }
+        const int inc = up ? 2 : 1;
+        for (int y = 0, xpos = dx; y < h; ++y, xpos += dx) {
+            const int frac = xpos & 0x3E;
+            for (int x = 0, base = xpos >> 6; x < w; ++x, base += inc) {
+                if (base < max_base_x) {
+                    dst[y * stride + x] = static_cast<uint16_t>((top[base] * (64 - frac) + top[base + 1] * frac + 32) >> 6);
+                } else {
+                    for (; x < w; ++x) dst[y * stride + x] = top[max_base_x];
+                    break;
+                }
+            }
+        }
+        return;
+    }
+    if (eff_mode == 102) { // Z2: 90 < angle < 180
+        int dy = kDrDeriv[(angle - 90) >> 1];
+        int dx = kDrDeriv[(180 - angle) >> 1];
+        const bool up_l = enable_edge_filt && (180 - angle < 40) && (w + h <= (16 >> (is_sm ? 1 : 0)));
+        const bool up_a = enable_edge_filt && (angle - 90 < 40) && (w + h <= (16 >> (is_sm ? 1 : 0)));
+        uint16_t edge2[132]{};
+        uint16_t* tl2 = &edge2[64];
+        if (up_a) {
+            upsample_edge_1d(tl2, w + 1, tl, 0, w + 1, bd_max); dx <<= 1;
+        } else {
+            const int fs = enable_edge_filt ? intra_edge_filter_strength(w + h, angle - 90, is_sm) : 0;
+            if (fs) filter_edge_1d(&tl2[1], w, 0, max_w, &tl[1], -1, w, fs);
+            else for (int i = 0; i < w; ++i) tl2[1 + i] = tl[1 + i];
+        }
+        if (up_l) {
+            upsample_edge_1d(&tl2[-h * 2], h + 1, &tl[-h], 0, h + 1, bd_max); dy <<= 1;
+        } else {
+            const int fs = enable_edge_filt ? intra_edge_filter_strength(w + h, 180 - angle, is_sm) : 0;
+            if (fs) filter_edge_1d(&tl2[-h], h, h - max_h, h, &tl[-h], 0, h + 1, fs);
+            else for (int i = 0; i < h; ++i) tl2[-h + i] = tl[-h + i];
+        }
+        tl2[0] = tl[0];
+        const int inc_x = up_a ? 2 : 1;
+        const uint16_t* left2 = &tl2[-(up_l ? 2 : 1)];
+        for (int y = 0, xpos = (inc_x << 6) - dx; y < h; ++y, xpos -= dx) {
+            int base_x = xpos >> 6;
+            const int frac_x = xpos & 0x3E;
+            for (int x = 0, ypos = (y << (6 + (up_l ? 1 : 0))) - dy; x < w; ++x, base_x += inc_x, ypos -= dy) {
+                int v;
+                if (base_x >= 0) {
+                    v = tl2[base_x] * (64 - frac_x) + tl2[base_x + 1] * frac_x;
+                } else {
+                    const int base_y = ypos >> 6;
+                    const int frac_y = ypos & 0x3E;
+                    v = left2[-base_y] * (64 - frac_y) + left2[-(base_y + 1)] * frac_y;
+                }
+                dst[y * stride + x] = static_cast<uint16_t>((v + 32) >> 6);
+            }
+        }
+        return;
+    }
+    if (eff_mode == 103) { // Z3: angle > 180
+        int dy = kDrDeriv[(270 - angle) >> 1];
+        uint16_t left_out[130];
+        const uint16_t* left;
+        int max_base_y;
+        const bool up = enable_edge_filt && (angle - 180 < 40) && (w + h <= (16 >> (is_sm ? 1 : 0)));
+        if (up) {
+            upsample_edge_1d(left_out, w + h, &tl[-(w + h)], std::max(w - h, 0), w + h + 1, bd_max);
+            left = &left_out[2 * (w + h) - 2]; max_base_y = 2 * (w + h) - 2; dy <<= 1;
+        } else {
+            const int fs = enable_edge_filt ? intra_edge_filter_strength(w + h, angle - 180, is_sm) : 0;
+            if (fs) {
+                filter_edge_1d(left_out, w + h, 0, w + h, &tl[-(w + h)], std::max(w - h, 0), w + h + 1, fs);
+                left = &left_out[w + h - 1]; max_base_y = w + h - 1;
+            } else {
+                left = &tl[-1]; max_base_y = h + std::min(w, h) - 1;
+            }
+        }
+        const int inc = up ? 2 : 1;
+        for (int x = 0, ypos = dy; x < w; ++x, ypos += dy) {
+            const int frac = ypos & 0x3E;
+            for (int y = 0, base = ypos >> 6; y < h; ++y, base += inc) {
+                if (base < max_base_y) {
+                    dst[y * stride + x] = static_cast<uint16_t>((left[-base] * (64 - frac) + left[-(base + 1)] * frac + 32) >> 6);
+                } else {
+                    for (; y < h; ++y) dst[y * stride + x] = left[-max_base_y];
+                    break;
+                }
+            }
+        }
+    }
+}
+
+inline void cfl_compute_ac(int16_t* ac, const uint16_t* ypx, ptrdiff_t y_stride,
+                           int w_pad, int h_pad, int cw, int ch, int ss_hor, int ss_ver) {
+    const int valid_w = cw - 4 * w_pad;
+    const int valid_h = ch - 4 * h_pad;
+    for (int y = 0; y < valid_h; ++y) {
+        for (int x = 0; x < valid_w; ++x) {
+            int s = ypx[x << ss_hor];
+            if (ss_hor) s += ypx[x * 2 + 1];
+            if (ss_ver) {
+                s += ypx[(x << ss_hor) + y_stride];
+                if (ss_hor) s += ypx[x * 2 + 1 + y_stride];
+            }
+            ac[y * cw + x] = static_cast<int16_t>(s << (1 + !ss_ver + !ss_hor));
+        }
+        for (int x = valid_w; x < cw; ++x) ac[y * cw + x] = ac[y * cw + valid_w - 1];
+        ypx += y_stride << ss_ver;
+    }
+    for (int y = valid_h; y < ch; ++y) {
+        std::memcpy(ac + y * cw, ac + (valid_h - 1) * cw, static_cast<size_t>(cw) * sizeof(int16_t));
+    }
+    const int log2sz = floor_log2_u32(static_cast<uint32_t>(cw)) + floor_log2_u32(static_cast<uint32_t>(ch));
+    int sum = (1 << log2sz) >> 1;
+    for (int i = 0; i < cw * ch; ++i) sum += ac[i];
+    sum >>= log2sz;
+    for (int i = 0; i < cw * ch; ++i) ac[i] = static_cast<int16_t>(ac[i] - sum);
+}
+
+inline void cfl_predict_plane(uint16_t* dst, ptrdiff_t stride,
+                              int cx4, int cy4, int tile_cx0, int tile_cy0, int tile_cx1, int tile_cy1,
+                              int cw4, int ch4, const int16_t* ac, int alpha, int bitdepth) {
+    const int cw = cw4 * 4, ch = ch4 * 4;
+    const int bd_max = (1 << bitdepth) - 1;
+    const int mid = 1 << (bitdepth - 1);
+    const bool have_l = (cx4 > tile_cx0), have_t = (cy4 > tile_cy0);
+    int dc = mid;
+    if (have_l || have_t) {
+        int sum = 0, cnt = 0;
+        if (have_t) {
+            const int px_have = std::min(cw, (tile_cx1 - cx4) * 4);
+            const uint16_t* top = dst - stride;
+            for (int x = 0; x < cw; ++x) sum += top[std::min(x, px_have - 1)];
+            cnt += cw;
+        }
+        if (have_l) {
+            const int px_have = std::min(ch, (tile_cy1 - cy4) * 4);
+            for (int y = 0; y < ch; ++y) sum += dst[static_cast<ptrdiff_t>(std::min(y, px_have - 1)) * stride - 1];
+            cnt += ch;
+        }
+        dc = (sum + (cnt >> 1)) / cnt;
+    }
+    for (int y = 0; y < ch; ++y) {
+        for (int x = 0; x < cw; ++x) {
+            const int diff = alpha * ac[y * cw + x];
+            const int scaled = (iabs(diff) + 32) >> 6;
+            const int val = dc + ((diff < 0) ? -scaled : scaled);
+            dst[y * stride + x] = static_cast<uint16_t>(std::clamp(val, 0, bd_max));
+        }
+    }
+}
+
+// ============================================================================
+// AV1 §7.15 CDEF Directional Deringing Filter (8/10/12-bit)
 // ============================================================================
 inline int cdef_constrain(int diff, int threshold, int damping) {
     if (threshold == 0) return 0;
     const int shift = std::max(0, damping - floor_log2_u32(static_cast<uint32_t>(threshold)));
     const int sign = (diff < 0) ? -1 : 1;
-    const int adiff = std::abs(diff);
+    const int adiff = iabs(diff);
     const int val = std::max(0, threshold - (adiff >> shift));
     return sign * std::min(adiff, val);
 }
 
-inline int cdef_find_dir(const uint8_t* img, ptrdiff_t stride, int& var_out) {
+inline int cdef_find_dir(const uint16_t* img, ptrdiff_t stride, int bitdepth, int& var_out) {
     int partial[8][15]{};
     int cost[8]{};
+    const int shift = bitdepth - 8;
     for (int i = 0; i < 8; ++i) {
         for (int j = 0; j < 8; ++j) {
-            const int x = static_cast<int>(img[static_cast<ptrdiff_t>(i) * stride + j]) - 128;
+            const int x = (static_cast<int>(img[static_cast<ptrdiff_t>(i) * stride + j]) >> shift) - 128;
             partial[0][i + j] += x;
             partial[1][i + (j >> 1)] += x;
             partial[2][i] += x;
@@ -579,8 +2583,7 @@ inline int cdef_find_dir(const uint8_t* img, ptrdiff_t stride, int& var_out) {
         cost[2] += partial[2][i] * partial[2][i];
         cost[6] += partial[6][i] * partial[6][i];
     }
-    cost[2] *= 105;
-    cost[6] *= 105;
+    cost[2] *= 105; cost[6] *= 105;
     static constexpr int kDiv[8] = { 840, 420, 280, 210, 168, 140, 120, 105 };
     for (int i = 0; i < 7; ++i) {
         cost[0] += (partial[0][i] * partial[0][i] + partial[0][14 - i] * partial[0][14 - i]) * kDiv[i];
@@ -589,42 +2592,36 @@ inline int cdef_find_dir(const uint8_t* img, ptrdiff_t stride, int& var_out) {
     cost[0] += partial[0][7] * partial[0][7] * 105;
     cost[4] += partial[4][7] * partial[4][7] * 105;
     for (int i = 0; i < 12; ++i) {
-        int div = (i < 4) ? kDiv[i * 2 + 1] : ((i < 8) ? 105 : kDiv[(11 - i) * 2 + 1]);
+        const int div = (i < 4) ? kDiv[i * 2 + 1] : ((i < 8) ? 105 : kDiv[(11 - i) * 2 + 1]);
         cost[1] += partial[1][i] * partial[1][i] * div;
         cost[3] += partial[3][i] * partial[3][i] * div;
         cost[5] += partial[5][i] * partial[5][i] * div;
         cost[7] += partial[7][i] * partial[7][i] * div;
     }
-    int best_dir = 0;
-    int best_cost = cost[0];
+    int best_dir = 0, best_cost = cost[0];
     for (int d = 1; d < 8; ++d) {
         if (cost[d] > best_cost) { best_cost = cost[d]; best_dir = d; }
     }
-    const int orth = cost[(best_dir + 4) & 7];
-    var_out = (best_cost - orth) >> 10;
+    var_out = (best_cost - cost[(best_dir + 4) & 7]) >> 10;
     return best_dir;
 }
 
-inline void cdef_filter_block(const uint8_t* src, ptrdiff_t src_stride,
-                              uint8_t* dst, ptrdiff_t dst_stride,
+inline void cdef_filter_block(const uint16_t* src, ptrdiff_t src_stride,
+                              uint16_t* dst, ptrdiff_t dst_stride,
                               uint32_t x0, uint32_t y0, uint32_t w, uint32_t h,
                               uint32_t bw, uint32_t bh,
-                              int pri_strength, int sec_strength, int dir, int damping) {
+                              int pri_strength, int sec_strength, int dir, int damping, int bitdepth) {
     static constexpr int8_t kDir[8][2][2] = {
-        { {-1,  1}, {-2,  2} },
-        { { 0,  1}, {-1,  2} },
-        { { 0,  1}, { 0,  2} },
-        { { 0,  1}, { 1,  2} },
-        { { 1,  1}, { 2,  2} },
-        { { 1,  0}, { 2,  1} },
-        { { 1,  0}, { 2,  0} },
-        { { 1,  0}, { 2, -1} }
+        { {-1, 1}, {-2, 2} }, { { 0, 1}, {-1, 2} }, { { 0, 1}, { 0, 2} }, { { 0, 1}, { 1, 2} },
+        { { 1, 1}, { 2, 2} }, { { 1, 0}, { 2, 1} }, { { 1, 0}, { 2, 0} }, { { 1, 0}, { 2,-1} }
     };
     const int pri_w[2] = { (bw == 4) ? 3 : 4, (bw == 4) ? 3 : 2 };
     const int sec_w[2] = { 2, 1 };
-    const int dir_p = dir & 7;
-    const int dir_s1 = (dir + 2) & 7;
-    const int dir_s2 = (dir + 6) & 7;
+    const int dir_p = dir & 7, dir_s1 = (dir + 2) & 7, dir_s2 = (dir + 6) & 7;
+    const int bd_max = (1 << bitdepth) - 1;
+    const int pri_s = pri_strength << (bitdepth - 8);
+    const int sec_s = sec_strength << (bitdepth - 8);
+    const int damp = damping + (bitdepth - 8);
 
     auto sample_or_oob = [&](int x, int y, bool& ok) -> int {
         if (x < 0 || y < 0 || x >= static_cast<int>(w) || y >= static_cast<int>(h)) { ok = false; return 0; }
@@ -637,31 +2634,170 @@ inline void cdef_filter_block(const uint8_t* src, ptrdiff_t src_stride,
         for (uint32_t dx = 0; dx < bw && (x0 + dx) < w; ++dx) {
             const int px = static_cast<int>(x0 + dx);
             const int x = static_cast<int>(src[static_cast<ptrdiff_t>(py) * src_stride + px]);
-            int sum = 0;
-            int max_v = x, min_v = x;
+            int sum = 0, max_v = x, min_v = x;
             for (int k = 0; k < 2; ++k) {
-                if (pri_strength > 0) {
+                if (pri_s > 0) {
                     const int oy = kDir[dir_p][k][0], ox = kDir[dir_p][k][1];
                     bool ok0 = false, ok1 = false;
-                    int p0 = sample_or_oob(px + ox, py + oy, ok0);
-                    int p1 = sample_or_oob(px - ox, py - oy, ok1);
-                    if (ok0) { sum += pri_w[k] * cdef_constrain(p0 - x, pri_strength, damping); max_v = std::max(max_v, p0); min_v = std::min(min_v, p0); }
-                    if (ok1) { sum += pri_w[k] * cdef_constrain(p1 - x, pri_strength, damping); max_v = std::max(max_v, p1); min_v = std::min(min_v, p1); }
+                    const int p0 = sample_or_oob(px + ox, py + oy, ok0);
+                    const int p1 = sample_or_oob(px - ox, py - oy, ok1);
+                    if (ok0) { sum += pri_w[k] * cdef_constrain(p0 - x, pri_s, damp); max_v = std::max(max_v, p0); min_v = std::min(min_v, p0); }
+                    if (ok1) { sum += pri_w[k] * cdef_constrain(p1 - x, pri_s, damp); max_v = std::max(max_v, p1); min_v = std::min(min_v, p1); }
                 }
-                if (sec_strength > 0) {
+                if (sec_s > 0) {
                     for (int sd : { dir_s1, dir_s2 }) {
                         const int oy = kDir[sd][k][0], ox = kDir[sd][k][1];
                         bool ok0 = false, ok1 = false;
-                        int p0 = sample_or_oob(px + ox, py + oy, ok0);
-                        int p1 = sample_or_oob(px - ox, py - oy, ok1);
-                        if (ok0) { sum += sec_w[k] * cdef_constrain(p0 - x, sec_strength, damping); max_v = std::max(max_v, p0); min_v = std::min(min_v, p0); }
-                        if (ok1) { sum += sec_w[k] * cdef_constrain(p1 - x, sec_strength, damping); max_v = std::max(max_v, p1); min_v = std::min(min_v, p1); }
+                        const int p0 = sample_or_oob(px + ox, py + oy, ok0);
+                        const int p1 = sample_or_oob(px - ox, py - oy, ok1);
+                        if (ok0) { sum += sec_w[k] * cdef_constrain(p0 - x, sec_s, damp); max_v = std::max(max_v, p0); min_v = std::min(min_v, p0); }
+                        if (ok1) { sum += sec_w[k] * cdef_constrain(p1 - x, sec_s, damp); max_v = std::max(max_v, p1); min_v = std::min(min_v, p1); }
                     }
                 }
             }
             const int round_adj = (sum < 0) ? 7 : 8;
             const int out_px = std::clamp(x + ((sum + round_adj) >> 4), min_v, max_v);
-            dst[static_cast<ptrdiff_t>(py) * dst_stride + px] = static_cast<uint8_t>(std::clamp(out_px, 0, 255));
+            dst[static_cast<ptrdiff_t>(py) * dst_stride + px] = static_cast<uint16_t>(std::clamp(out_px, 0, bd_max));
+        }
+    }
+}
+
+// ============================================================================
+// AV1 §7.17 Loop Restoration (Wiener 7-tap Separable + Self-Guided SGRPROJ)
+// ============================================================================
+struct LrUnit {
+    uint8_t type = LR_NONE;
+    uint8_t sgr_idx = 0;
+    int8_t  fv[3] = { 3, -7, 15 };
+    int8_t  fh[3] = { 3, -7, 15 };
+    int8_t  sgr_w[2] = { -32, 31 };
+};
+
+inline void apply_wiener_unit(const uint16_t* src, uint16_t* dst, ptrdiff_t stride,
+                              int w, int h, int x0, int y0, int x1, int y1,
+                              const LrUnit& lr, int bitdepth) {
+    const int fh[7] = { lr.fh[0], lr.fh[1], lr.fh[2], 128 - 2 * (lr.fh[0] + lr.fh[1] + lr.fh[2]), lr.fh[2], lr.fh[1], lr.fh[0] };
+    const int fv[7] = { lr.fv[0], lr.fv[1], lr.fv[2], 128 - 2 * (lr.fv[0] + lr.fv[1] + lr.fv[2]), lr.fv[2], lr.fv[1], lr.fv[0] };
+    const int rbh = 3 + (bitdepth == 12 ? 2 : 0);
+    const int rbv = 11 - (bitdepth == 12 ? 2 : 0);
+    const int roff_h = 1 << (rbh - 1), roff_v = 1 << (rbv - 1);
+    const int clim = (1 << (bitdepth + 8 - rbh)) - 1;
+    const int bd_max = (1 << bitdepth) - 1;
+    const int uw = x1 - x0;
+    const int y_lo = std::max(0, y0 - 3), y_hi = std::min(h - 1, y1 + 2);
+    const int nrows = y_hi - y_lo + 1;
+    std::vector<uint16_t> hbuf(static_cast<size_t>(nrows) * static_cast<size_t>(uw));
+
+    for (int y = y_lo; y <= y_hi; ++y) {
+        const uint16_t* srow = src + static_cast<ptrdiff_t>(y) * stride;
+        uint16_t* hrow = hbuf.data() + static_cast<size_t>(y - y_lo) * static_cast<size_t>(uw);
+        for (int x = x0; x < x1; ++x) {
+            int sum = 1 << (bitdepth + 6);
+            for (int k = 0; k < 7; ++k) {
+                const int sx = std::clamp(x + k - 3, 0, w - 1);
+                sum += static_cast<int>(srow[sx]) * fh[k];
+            }
+            hrow[x - x0] = static_cast<uint16_t>(std::clamp((sum + roff_h) >> rbh, 0, clim));
+        }
+    }
+    const int v_bias = 1 << (bitdepth + rbv - 1);
+    for (int y = y0; y < y1; ++y) {
+        uint16_t* drow = dst + static_cast<ptrdiff_t>(y) * stride;
+        for (int x = x0; x < x1; ++x) {
+            int sum = -v_bias;
+            for (int k = 0; k < 7; ++k) {
+                const int sy = std::clamp(y + k - 3, 0, h - 1);
+                sum += static_cast<int>(hbuf[static_cast<size_t>(sy - y_lo) * static_cast<size_t>(uw) + static_cast<size_t>(x - x0)]) * fv[k];
+            }
+            drow[x] = static_cast<uint16_t>(std::clamp((sum + roff_v) >> rbv, 0, bd_max));
+        }
+    }
+}
+
+inline void apply_sgr_unit(const uint16_t* src, uint16_t* dst, ptrdiff_t stride,
+                           int w, int h, int x0, int y0, int x1, int y1,
+                           const LrUnit& lr, int bitdepth) {
+    const int s0 = kSgrParams[lr.sgr_idx & 15][0];
+    const int s1 = kSgrParams[lr.sgr_idx & 15][1];
+    const int w0 = lr.sgr_w[0];
+    const int w1 = 128 - (lr.sgr_w[0] + lr.sgr_w[1]);
+    const int bd_max = (1 << bitdepth) - 1;
+    const int bd8 = bitdepth - 8;
+    const int uw = x1 - x0, uh = y1 - y0;
+
+    auto box_ab = [&](int rad, int s_param, int n_cnt, int one_by_x, int step_y,
+                      std::vector<int32_t>& A, std::vector<int32_t>& B) {
+        const int pw = uw + 2, ph = uh + 2;
+        A.assign(static_cast<size_t>(ph) * static_cast<size_t>(pw), 0);
+        B.assign(static_cast<size_t>(ph) * static_cast<size_t>(pw), 0);
+        for (int yy = -1; yy <= uh; ++yy) {
+            if (step_y == 2 && ((y0 + yy) & 1) != 0) continue;
+            for (int xx = -1; xx <= uw; ++xx) {
+                int32_t sum = 0;
+                int64_t sumsq = 0;
+                for (int dy = -rad; dy <= rad; ++dy) {
+                    const int sy = std::clamp(y0 + yy + dy, 0, h - 1);
+                    const uint16_t* sr = src + static_cast<ptrdiff_t>(sy) * stride;
+                    for (int dx = -rad; dx <= rad; ++dx) {
+                        const int sx = std::clamp(x0 + xx + dx, 0, w - 1);
+                        const int32_t v = sr[sx];
+                        sum += v;
+                        sumsq += static_cast<int64_t>(v) * v;
+                    }
+                }
+                const int64_t a = (bd8 > 0) ? ((sumsq + (1LL << (2 * bd8 - 1))) >> (2 * bd8)) : sumsq;
+                const int64_t b = (bd8 > 0) ? ((sum + (1 << (bd8 - 1))) >> bd8) : sum;
+                const int64_t p = std::max<int64_t>(0, a * n_cnt - b * b);
+                const uint32_t z = static_cast<uint32_t>((p * s_param + (1 << 19)) >> 20);
+                const int32_t xv = kSgrXByX[std::min<uint32_t>(z, 255u)];
+                const size_t idx = static_cast<size_t>(yy + 1) * static_cast<size_t>(pw) + static_cast<size_t>(xx + 1);
+                B[idx] = xv;
+                A[idx] = static_cast<int32_t>((static_cast<int64_t>(xv) * sum * one_by_x + (1 << 11)) >> 12);
+            }
+        }
+    };
+
+    std::vector<int32_t> A0, B0, A1, B1;
+    const int pw = uw + 2;
+    if (s0 > 0) box_ab(2, s0, 25, 164, 2, A0, B0);
+    if (s1 > 0) box_ab(1, s1, 9,  455, 1, A1, B1);
+
+    for (int yy = 0; yy < uh; ++yy) {
+        const int gy = y0 + yy;
+        const uint16_t* sr = src + static_cast<ptrdiff_t>(gy) * stride;
+        uint16_t* dr = dst + static_cast<ptrdiff_t>(gy) * stride;
+        for (int xx = 0; xx < uw; ++xx) {
+            const int gx = x0 + xx;
+            const int32_t v = sr[gx];
+            int32_t f0 = 0, f1 = 0;
+            if (s0 > 0) {
+                const int x = xx + 1;
+                if ((gy & 1) == 0) {
+                    const size_t r = static_cast<size_t>(yy + 1) * static_cast<size_t>(pw);
+                    const int32_t a = B0[r + x] * 6 + (B0[r + x - 1] + B0[r + x + 1]) * 5;
+                    const int32_t b = A0[r + x] * 6 + (A0[r + x - 1] + A0[r + x + 1]) * 5;
+                    f0 = (b - a * v + (1 << 7)) >> 8;
+                } else {
+                    const size_t r0 = static_cast<size_t>(yy) * static_cast<size_t>(pw);
+                    const size_t r2 = static_cast<size_t>(yy + 2) * static_cast<size_t>(pw);
+                    const int32_t a = (B0[r0 + x] + B0[r2 + x]) * 6 + (B0[r0 + x - 1] + B0[r0 + x + 1] + B0[r2 + x - 1] + B0[r2 + x + 1]) * 5;
+                    const int32_t b = (A0[r0 + x] + A0[r2 + x]) * 6 + (A0[r0 + x - 1] + A0[r0 + x + 1] + A0[r2 + x - 1] + A0[r2 + x + 1]) * 5;
+                    f0 = (b - a * v + (1 << 8)) >> 9;
+                }
+            }
+            if (s1 > 0) {
+                const int x = xx + 1;
+                const size_t r0 = static_cast<size_t>(yy) * static_cast<size_t>(pw);
+                const size_t r1 = static_cast<size_t>(yy + 1) * static_cast<size_t>(pw);
+                const size_t r2 = static_cast<size_t>(yy + 2) * static_cast<size_t>(pw);
+                const int32_t a = (B1[r1 + x] + B1[r1 + x - 1] + B1[r1 + x + 1] + B1[r0 + x] + B1[r2 + x]) * 4 +
+                                  (B1[r0 + x - 1] + B1[r0 + x + 1] + B1[r2 + x - 1] + B1[r2 + x + 1]) * 3;
+                const int32_t b = (A1[r1 + x] + A1[r1 + x - 1] + A1[r1 + x + 1] + A1[r0 + x] + A1[r2 + x]) * 4 +
+                                  (A1[r0 + x - 1] + A1[r0 + x + 1] + A1[r2 + x - 1] + A1[r2 + x + 1]) * 3;
+                f1 = (b - a * v + (1 << 8)) >> 9;
+            }
+            const int32_t res = v + ((w0 * f0 + w1 * f1 + (1 << 10)) >> 11);
+            dr[gx] = static_cast<uint16_t>(std::clamp(res, 0, bd_max));
         }
     }
 }
@@ -674,11 +2810,19 @@ public:
         stream_ = stream;
         if (stream_.codec != CodecId::Av1) return false;
         reset();
-        // Optional av1C extradata (4-byte config header followed by Sequence Header OBU)
         if (stream_.extradata.size() > 4 && (stream_.extradata[0] & 0x7Fu) == 1) {
             parse_obus(stream_.extradata.data() + 4, stream_.extradata.size() - 4, nullptr, nullptr);
         }
         return true;
+    }
+
+    // Optional container color_config fallback (e.g. AVIF colr 'nclx' box)
+    void set_container_color_config(uint8_t cp, uint8_t tc, uint8_t mc, bool full_range) {
+        has_container_colr_ = true;
+        cont_cp_ = cp;
+        cont_tc_ = tc;
+        cont_mc_ = mc;
+        cont_full_range_ = full_range;
     }
 
     void reset() override {
@@ -701,6 +2845,7 @@ private:
     struct SeqHeader {
         bool valid = false;
         uint8_t profile = 0;
+        uint8_t bit_depth = 8;
         bool still_picture = false;
         bool reduced_still = false;
         bool timing_info_present = false;
@@ -731,14 +2876,16 @@ private:
         bool subsampling_x = true, subsampling_y = true;
         bool separate_uv_delta_q = false;
         bool film_grain_present = false;
-        ColorSpace cs = ColorSpace::Bt709;
+        bool color_desc_present = false;
+        uint8_t cp = 2, tc = 2, mc = 2;
+        bool full_range = false;
     };
 
     struct FrameHdr {
         bool valid = false;
         bool show_existing = false;
         uint8_t show_idx = 0;
-        uint8_t frame_type = 0; // 0=KEY, 1=INTER, 2=INTRA_ONLY, 3=SWITCH
+        uint8_t frame_type = 0;
         bool show_frame = true;
         bool showable_frame = false;
         bool error_resilient = false;
@@ -751,7 +2898,8 @@ private:
         bool reference_select = false;
         bool reduced_tx_set = false;
         bool coded_lossless = false;
-        uint8_t primary_ref_frame = 7; // 7 = PRIMARY_REF_NONE
+        bool all_lossless = false;
+        uint8_t primary_ref_frame = 7;
         uint8_t refresh_flags = 0xFF;
         uint8_t ref_idx[7]{};
         uint32_t order_hint = 0;
@@ -759,7 +2907,6 @@ private:
         uint32_t upscaled_w = 0;
         uint32_t mi_cols = 0, mi_rows = 0;
 
-        // Tile info
         uint32_t tile_cols = 1, tile_rows = 1;
         uint32_t tile_cols_log2 = 0, tile_rows_log2 = 0;
         uint32_t tile_col_starts[65]{};
@@ -767,24 +2914,30 @@ private:
         uint32_t context_update_tile_id = 0;
         uint32_t tile_size_bytes = 0;
 
-        // Quantization
         int base_q = 0;
         int dq_ydc = 0, dq_udc = 0, dq_uac = 0, dq_vdc = 0, dq_vac = 0;
+        bool using_qmatrix = false;
+        uint8_t qm_y = 15, qm_u = 15, qm_v = 15;
         bool delta_q_present = false;
         int delta_q_res = 0;
         bool delta_lf_present = false;
+        int delta_lf_res = 0;
+        bool delta_lf_multi = false;
 
-        // Segmentation
         bool seg_enabled = false;
+        bool seg_update_map = false;
+        bool seg_temporal = false;
+        bool seg_pre_skip = false;
+        int  seg_last_active = 0;
         bool seg_feat_enabled[8][8]{};
-        int seg_feat_data[8][8]{};
+        int  seg_feat_data[8][8]{};
+        bool seg_lossless[8]{};
+        int  seg_qidx[8]{};
 
-        // Loop filter
         int lf_level[4]{};
         int lf_sharpness = 0;
         bool lf_delta_enabled = false;
 
-        // CDEF
         int cdef_damping = 3;
         int cdef_bits = 0;
         int cdef_y_pri[8]{};
@@ -792,26 +2945,30 @@ private:
         int cdef_uv_pri[8]{};
         int cdef_uv_sec[8]{};
 
-        // Loop restoration & TX mode
         int lr_type[3]{};
-        int tx_mode = 1; // 0=ONLY_4X4, 1=LARGEST, 2=SELECT
+        int lr_unit_size_log2[2] = { 7, 7 };
+        int tx_mode = 1;
         int interp_filter = 0;
     };
 
     struct YuvFrame {
         uint32_t w = 0, h = 0;
         uint32_t y_stride = 0, c_stride = 0;
-        ColorSpace cs = ColorSpace::Bt709;
-        std::vector<uint8_t> y, u, v;
+        uint8_t bit_depth = 8;
+        bool mono = false;
+        bool subsampling_x = true, subsampling_y = true;
+        uint8_t cp = 2, tc = 2, mc = 2;
+        bool full_range = false;
+        std::vector<uint16_t> y, u, v;
     };
 
     struct MiInfo {
         uint8_t mode = 0;
         uint8_t uv_mode = 0;
-        uint8_t ref[2] = { 0, 0 }; // 0=INTRA, 1..7=LAST..ALTREF
+        uint8_t ref[2] = { 0, 0 };
         uint8_t skip = 0;
         uint8_t tx_size = 0;
-        int16_t mv_x[2] = { 0, 0 }; // 1/8-pel
+        int16_t mv_x[2] = { 0, 0 };
         int16_t mv_y[2] = { 0, 0 };
     };
 
@@ -820,20 +2977,53 @@ private:
         av1_detail::Av1CdfContext* cdf = nullptr;
         uint32_t mi_cols = 0, mi_rows = 0;
         uint32_t tr0 = 0, tr1 = 0, tc0 = 0, tc1 = 0;
+        int last_qidx = 0;
+        int8_t last_delta_lf[4]{};
+        uint16_t dq[8][3][2]{};
+        av1_detail::LrUnit lr_ref[3]{};
+
         std::vector<MiInfo>* mi_grid = nullptr;
         std::vector<int8_t>* cdef_grid = nullptr;
         uint32_t cdef_cols = 0, cdef_rows = 0;
+
         std::vector<uint8_t> above_part, left_part;
-        std::vector<uint8_t> above_nz_y, left_nz_y;
-        std::vector<uint8_t> above_nz_u, left_nz_u;
-        std::vector<uint8_t> above_nz_v, left_nz_v;
+        std::vector<uint8_t> above_mode, left_mode;
+        std::vector<uint8_t> above_skip, left_skip;
+        std::vector<int8_t>  above_tx,   left_tx;
+        std::vector<uint8_t> above_lcoef, left_lcoef;
+        std::vector<uint8_t> above_ccoef[2], left_ccoef[2];
+        std::vector<uint8_t> above_pal_y, left_pal_y;
+        std::vector<uint8_t> decoded_mi;
     };
+
+    int pixel_layout() const {
+        if (seq_.mono_chrome) return 0;
+        if (seq_.subsampling_x && seq_.subsampling_y) return 1;
+        if (seq_.subsampling_x && !seq_.subsampling_y) return 2;
+        return 3;
+    }
+
+    void update_dq_tables(TileState& ts, int qidx) const {
+        const int bd = seq_.bit_depth;
+        for (int s = 0; s < 8; ++s) {
+            int q = qidx;
+            if (cur_hdr_.seg_enabled && cur_hdr_.seg_feat_enabled[s][0]) {
+                q = std::clamp(q + cur_hdr_.seg_feat_data[s][0], 0, 255);
+            }
+            ts.dq[s][0][0] = static_cast<uint16_t>(av1_detail::av1_dc_qlookup(q + cur_hdr_.dq_ydc, bd));
+            ts.dq[s][0][1] = static_cast<uint16_t>(av1_detail::av1_ac_qlookup(q, bd));
+            ts.dq[s][1][0] = static_cast<uint16_t>(av1_detail::av1_dc_qlookup(q + cur_hdr_.dq_udc, bd));
+            ts.dq[s][1][1] = static_cast<uint16_t>(av1_detail::av1_ac_qlookup(q + cur_hdr_.dq_uac, bd));
+            ts.dq[s][2][0] = static_cast<uint16_t>(av1_detail::av1_dc_qlookup(q + cur_hdr_.dq_vdc, bd));
+            ts.dq[s][2][1] = static_cast<uint16_t>(av1_detail::av1_ac_qlookup(q + cur_hdr_.dq_vac, bd));
+        }
+    }
 
     void parse_obus(const uint8_t* data, size_t len, const Packet* pkt, VideoFrame* out, bool* got_frame = nullptr) {
         size_t pos = 0;
         while (pos < len) {
             const uint8_t hdr = data[pos++];
-            if (hdr & 0x80u) break; // forbidden bit must be 0
+            if (hdr & 0x80u) break;
             const uint8_t obu_type = (hdr >> 3) & 0x0Fu;
             const bool has_ext = (hdr & 0x04u) != 0;
             const bool has_size = (hdr & 0x02u) != 0;
@@ -848,9 +3038,9 @@ private:
             const size_t n = static_cast<size_t>(payload_sz);
             pos += n;
 
-            if (obu_type == 1) { // OBU_SEQUENCE_HEADER
+            if (obu_type == 1) {
                 parse_seq_header(p, n);
-            } else if (obu_type == 3) { // OBU_FRAME_HEADER
+            } else if (obu_type == 3) {
                 size_t used = 0;
                 if (parse_frame_header(p, n, used) && cur_hdr_.show_existing && pkt && out) {
                     if (cur_hdr_.show_idx < 8 && emit_frame(ref_pool_[cur_hdr_.show_idx], *pkt, *out)) {
@@ -859,11 +3049,11 @@ private:
                     cur_hdr_.valid = false;
                     frame_open_ = false;
                 }
-            } else if (obu_type == 4) { // OBU_TILE_GROUP
+            } else if (obu_type == 4) {
                 if (cur_hdr_.valid && pkt && out && decode_tile_group(p, n, *pkt, *out)) {
                     if (got_frame) *got_frame = true;
                 }
-            } else if (obu_type == 6) { // OBU_FRAME (frame_header + tile_group)
+            } else if (obu_type == 6) {
                 size_t used = 0;
                 if (parse_frame_header(p, n, used)) {
                     if (cur_hdr_.show_existing && pkt && out) {
@@ -880,7 +3070,6 @@ private:
         }
     }
 
-    // AV1 §5.5 Sequence Header OBU
     void parse_seq_header(const uint8_t* data, size_t len) {
         vp9_detail::BitReader br(data, len);
         SeqHeader s;
@@ -888,26 +3077,26 @@ private:
         s.still_picture = br.read(1) != 0;
         s.reduced_still = br.read(1) != 0;
         if (s.reduced_still) {
-            (void)br.read(5); // seq_level_idx[0]
+            (void)br.read(5);
         } else {
             s.timing_info_present = br.read(1) != 0;
             if (s.timing_info_present) {
-                (void)br.read(32); (void)br.read(32); // num_units_in_display_tick, time_scale
-                if (br.read(1)) (void)br.read_uvlc(); // equal_picture_interval -> num_ticks_per_picture_minus_1
+                (void)br.read(32); (void)br.read(32);
+                if (br.read(1)) (void)br.read_uvlc();
                 s.decoder_model_info_present = br.read(1) != 0;
                 if (s.decoder_model_info_present) {
                     s.buffer_delay_length = br.read(5) + 1u;
-                    (void)br.read(32); // num_units_in_decoding_tick
-                    (void)br.read(5);  // buffer_removal_time_length_minus_1
-                    (void)br.read(5);  // frame_presentation_time_length_minus_1
+                    (void)br.read(32);
+                    (void)br.read(5);
+                    (void)br.read(5);
                 }
             }
             const bool init_disp = br.read(1) != 0;
             const uint32_t op_cnt = br.read(5);
             for (uint32_t i = 0; i <= op_cnt; ++i) {
-                (void)br.read(12); // operating_point_idc
+                (void)br.read(12);
                 const uint32_t lvl = br.read(5);
-                if (lvl > 7) (void)br.read(1); // seq_tier
+                if (lvl > 7) (void)br.read(1);
                 if (s.decoder_model_info_present && br.read(1)) {
                     (void)br.read(s.buffer_delay_length);
                     (void)br.read(s.buffer_delay_length);
@@ -920,7 +3109,7 @@ private:
         s.h_bits = br.read(4) + 1u;
         s.max_w = br.read(s.w_bits) + 1u;
         s.max_h = br.read(s.h_bits) + 1u;
-        if (s.max_w == 0 || s.max_h == 0 || s.max_w > 8192 || s.max_h > 8192) return;
+        if (s.max_w == 0 || s.max_h == 0 || s.max_w > 16384 || s.max_h > 16384) return;
         if (!s.reduced_still) {
             s.frame_id_numbers_present = br.read(1) != 0;
             if (s.frame_id_numbers_present) {
@@ -956,51 +3145,47 @@ private:
         s.enable_cdef = br.read(1) != 0;
         s.enable_restoration = br.read(1) != 0;
 
-        // color_config() (§5.5.2)
         const bool high_bd = br.read(1) != 0;
-        if (s.profile == 2 && high_bd) (void)br.read(1); // twelve_bit
+        bool twelve_bit = false;
+        if (s.profile == 2 && high_bd) twelve_bit = br.read(1) != 0;
+        s.bit_depth = high_bd ? (twelve_bit ? 12u : 10u) : 8u;
         s.mono_chrome = (s.profile == 1) ? false : (br.read(1) != 0);
-        uint32_t cp = 2, tc = 2, mc = 2;
-        if (br.read(1)) { // color_description_present_flag
-            cp = br.read(8);
-            tc = br.read(8);
-            mc = br.read(8);
+        s.color_desc_present = br.read(1) != 0;
+        if (s.color_desc_present) {
+            s.cp = static_cast<uint8_t>(br.read(8));
+            s.tc = static_cast<uint8_t>(br.read(8));
+            s.mc = static_cast<uint8_t>(br.read(8));
         }
-        if (mc == 1) s.cs = ColorSpace::Bt709;
-        else if (mc == 5 || mc == 6) s.cs = ColorSpace::Bt601;
-
         if (s.mono_chrome) {
-            (void)br.read(1); // color_range
+            s.full_range = br.read(1) != 0;
             s.subsampling_x = true; s.subsampling_y = true;
             s.separate_uv_delta_q = false;
-        } else if (cp == 1 && tc == 13 && mc == 0) {
+        } else if (s.cp == 1 && s.tc == 13 && s.mc == 0) {
+            s.full_range = true;
             s.subsampling_x = false; s.subsampling_y = false;
             s.separate_uv_delta_q = br.read(1) != 0;
         } else {
-            const uint32_t crange = br.read(1);
-            if (crange == 1 && s.cs == ColorSpace::Bt601) s.cs = ColorSpace::FullRangeBt601;
+            s.full_range = br.read(1) != 0;
             if (s.profile == 0) { s.subsampling_x = true; s.subsampling_y = true; }
             else if (s.profile == 1) { s.subsampling_x = false; s.subsampling_y = false; }
             else {
-                if (high_bd) {
+                if (s.bit_depth == 12) {
                     s.subsampling_x = br.read(1) != 0;
                     s.subsampling_y = s.subsampling_x ? (br.read(1) != 0) : false;
                 } else {
                     s.subsampling_x = true; s.subsampling_y = false;
                 }
             }
-            if (s.subsampling_x && s.subsampling_y) (void)br.read(2); // chroma_sample_position
+            if (s.subsampling_x && s.subsampling_y) (void)br.read(2);
             s.separate_uv_delta_q = br.read(1) != 0;
         }
         s.film_grain_present = br.read(1) != 0;
-
         s.valid = true;
         seq_ = s;
         frame_open_ = false;
         cur_hdr_.valid = false;
     }
 
-    // AV1 §5.9.2 Uncompressed Frame Header
     bool parse_frame_header(const uint8_t* data, size_t len, size_t& out_bytes_used) {
         if (!seq_.valid) return false;
         vp9_detail::BitReader br(data, len);
@@ -1034,16 +3219,27 @@ private:
         if (seq_.reduced_still) {
             h.frame_type = 0;
             h.show_frame = true;
+            h.showable_frame = false;
             h.error_resilient = true;
             h.primary_ref_frame = 7;
             h.refresh_flags = 0xFF;
+            h.disable_cdf_update = br.read(1) != 0;
+            if (seq_.seq_force_screen_content_tools == 2) h.allow_screen_content = br.read(1) != 0;
+            else h.allow_screen_content = seq_.seq_force_screen_content_tools != 0;
+            if (h.allow_screen_content) {
+                if (seq_.seq_force_integer_mv == 2) (void)br.read(1);
+            }
+            h.force_integer_mv = true;
+            read_frame_size(false);
+            read_render_size();
+            if (h.allow_screen_content && h.upscaled_w == h.w) {
+                h.allow_intrabc = br.read(1) != 0;
+            }
             h.disable_frame_end_update_cdf = true;
-            read_superres();
         } else {
             h.show_existing = br.read(1) != 0;
             if (h.show_existing) {
                 h.show_idx = static_cast<uint8_t>(br.read(3));
-                if (seq_.decoder_model_info_present && !seq_.timing_info_present) { /* no-op */ }
                 if (seq_.frame_id_numbers_present) (void)br.read(seq_.id_len);
                 h.valid = true;
                 cur_hdr_ = h;
@@ -1064,11 +3260,8 @@ private:
                 h.error_resilient = br.read(1) != 0;
             }
             h.disable_cdf_update = br.read(1) != 0;
-            if (seq_.seq_force_screen_content_tools == 2) {
-                h.allow_screen_content = br.read(1) != 0;
-            } else {
-                h.allow_screen_content = seq_.seq_force_screen_content_tools != 0;
-            }
+            if (seq_.seq_force_screen_content_tools == 2) h.allow_screen_content = br.read(1) != 0;
+            else h.allow_screen_content = seq_.seq_force_screen_content_tools != 0;
             if (h.allow_screen_content) {
                 if (seq_.seq_force_integer_mv == 2) h.force_integer_mv = br.read(1) != 0;
                 else h.force_integer_mv = seq_.seq_force_integer_mv != 0;
@@ -1082,11 +3275,9 @@ private:
             if (is_intra || h.error_resilient) h.primary_ref_frame = 7;
             else h.primary_ref_frame = static_cast<uint8_t>(br.read(3));
 
-            if (h.frame_type == 3 || (h.frame_type == 0 && h.show_frame)) {
-                h.refresh_flags = 0xFF;
-            } else {
-                h.refresh_flags = static_cast<uint8_t>(br.read(8));
-            }
+            if (h.frame_type == 3 || (h.frame_type == 0 && h.show_frame)) h.refresh_flags = 0xFF;
+            else h.refresh_flags = static_cast<uint8_t>(br.read(8));
+
             if ((!is_intra || h.refresh_flags != 0xFF) && h.error_resilient && seq_.enable_order_hint) {
                 for (int i = 0; i < 8; ++i) (void)br.read(seq_.order_hint_bits);
             }
@@ -1101,8 +3292,8 @@ private:
                 if (seq_.enable_order_hint) {
                     short_sig = br.read(1) != 0;
                     if (short_sig) {
-                        uint8_t last_idx = static_cast<uint8_t>(br.read(3));
-                        uint8_t gold_idx = static_cast<uint8_t>(br.read(3));
+                        const uint8_t last_idx = static_cast<uint8_t>(br.read(3));
+                        const uint8_t gold_idx = static_cast<uint8_t>(br.read(3));
                         for (int i = 0; i < 7; ++i) h.ref_idx[i] = (i == 3) ? gold_idx : last_idx;
                     }
                 }
@@ -1128,18 +3319,17 @@ private:
                 }
                 h.allow_hp_mv = h.force_integer_mv ? false : (br.read(1) != 0);
                 h.interp_filter = br.read(1) ? 4 : static_cast<int>(br.read(2));
-                (void)br.read(1); // is_motion_mode_switchable
-                if (!h.error_resilient && seq_.enable_ref_frame_mvs) (void)br.read(1); // use_ref_frame_mvs
+                (void)br.read(1);
+                if (!h.error_resilient && seq_.enable_ref_frame_mvs) (void)br.read(1);
             }
             h.disable_frame_end_update_cdf = h.disable_cdf_update ? true : (br.read(1) != 0);
         }
 
-        if (h.w == 0 || h.h == 0 || h.w > 8192 || h.h > 8192) return false;
+        if (h.w == 0 || h.h == 0 || h.w > 16384 || h.h > 16384) return false;
         h.mi_cols = 2u * ((h.w + 7u) >> 3);
         h.mi_rows = 2u * ((h.h + 7u) >> 3);
 
-        // tile_info() (§5.9.15)
-        const uint32_t sb_shift = seq_.use_128x128 ? 5u : 4u; // MI units (4px) per SB: 32 or 16
+        const uint32_t sb_shift = seq_.use_128x128 ? 5u : 4u;
         const uint32_t sb_cols = seq_.use_128x128 ? ((h.mi_cols + 31u) >> 5) : ((h.mi_cols + 15u) >> 4);
         const uint32_t sb_rows = seq_.use_128x128 ? ((h.mi_rows + 31u) >> 5) : ((h.mi_rows + 15u) >> 4);
         const uint32_t max_tile_w_sb = 4096u >> (seq_.use_128x128 ? 7u : 6u);
@@ -1149,8 +3339,7 @@ private:
         const uint32_t max_log2_rows = av1_detail::tile_log2(1u, std::min(sb_rows, 64u));
         const uint32_t min_log2_tiles = std::max(min_log2_cols, av1_detail::tile_log2(max_tile_area_sb, sb_rows * sb_cols));
 
-        const bool uniform_tiles = br.read(1) != 0;
-        if (uniform_tiles) {
+        if (br.read(1)) {
             h.tile_cols_log2 = min_log2_cols;
             while (h.tile_cols_log2 < max_log2_cols && br.read(1)) ++h.tile_cols_log2;
             const uint32_t tile_w_sb = (sb_cols + (1u << h.tile_cols_log2) - 1u) >> h.tile_cols_log2;
@@ -1198,30 +3387,32 @@ private:
             h.tile_size_bytes = br.read(2) + 1u;
         }
 
-        // quantization_params() (§5.9.12)
         auto read_delta_q = [&]() -> int { return br.read(1) ? br.read_su(7) : 0; };
         h.base_q = static_cast<int>(br.read(8));
         h.dq_ydc = read_delta_q();
         if (!seq_.mono_chrome) {
-            bool diff_uv = seq_.separate_uv_delta_q ? (br.read(1) != 0) : false;
+            const bool diff_uv = seq_.separate_uv_delta_q ? (br.read(1) != 0) : false;
             h.dq_udc = read_delta_q();
             h.dq_uac = read_delta_q();
             if (diff_uv) { h.dq_vdc = read_delta_q(); h.dq_vac = read_delta_q(); }
             else { h.dq_vdc = h.dq_udc; h.dq_vac = h.dq_uac; }
         }
-        if (br.read(1)) { // using_qmatrix
-            (void)br.read(4); (void)br.read(4);
-            if (seq_.separate_uv_delta_q) (void)br.read(4);
+        h.using_qmatrix = br.read(1) != 0;
+        if (h.using_qmatrix) {
+            h.qm_y = static_cast<uint8_t>(br.read(4));
+            h.qm_u = static_cast<uint8_t>(br.read(4));
+            h.qm_v = seq_.separate_uv_delta_q ? static_cast<uint8_t>(br.read(4)) : h.qm_u;
         }
 
-        // segmentation_params() (§5.9.14)
         h.seg_enabled = br.read(1) != 0;
         if (h.seg_enabled) {
             bool update_data = true;
             if (h.primary_ref_frame != 7) {
-                bool update_map = br.read(1) != 0;
-                if (update_map) (void)br.read(1); // temporal_update
+                h.seg_update_map = br.read(1) != 0;
+                if (h.seg_update_map) h.seg_temporal = br.read(1) != 0;
                 update_data = br.read(1) != 0;
+            } else {
+                h.seg_update_map = true;
             }
             if (update_data) {
                 static constexpr uint8_t kSegBits[8] = { 8, 6, 6, 6, 6, 3, 0, 0 };
@@ -1229,29 +3420,39 @@ private:
                 for (int i = 0; i < 8; ++i) {
                     for (int j = 0; j < 8; ++j) {
                         h.seg_feat_enabled[i][j] = br.read(1) != 0;
-                        if (h.seg_feat_enabled[i][j] && kSegBits[j] > 0) {
-                            h.seg_feat_data[i][j] = kSegSign[j] ? br.read_su(kSegBits[j] + 1u)
-                                                                : static_cast<int>(br.read(kSegBits[j]));
+                        if (h.seg_feat_enabled[i][j]) {
+                            h.seg_last_active = i;
+                            if (j >= 5) h.seg_pre_skip = true;
+                            if (kSegBits[j] > 0) {
+                                h.seg_feat_data[i][j] = kSegSign[j] ? br.read_su(kSegBits[j] + 1u)
+                                                                    : static_cast<int>(br.read(kSegBits[j]));
+                            }
                         }
                     }
                 }
             }
         }
+        h.coded_lossless = true;
+        for (int i = 0; i < 8; ++i) {
+            const int q = std::clamp(h.base_q + ((h.seg_enabled && h.seg_feat_enabled[i][0]) ? h.seg_feat_data[i][0] : 0), 0, 255);
+            h.seg_qidx[i] = q;
+            h.seg_lossless[i] = (q == 0 && h.dq_ydc == 0 && h.dq_udc == 0 && h.dq_uac == 0 && h.dq_vdc == 0 && h.dq_vac == 0);
+            if (!h.seg_lossless[i]) h.coded_lossless = false;
+        }
+        h.all_lossless = h.coded_lossless && (h.w == h.upscaled_w);
 
-        // delta_q_params() & delta_lf_params() (§5.9.17-18)
         if (h.base_q > 0) {
             h.delta_q_present = br.read(1) != 0;
             if (h.delta_q_present) h.delta_q_res = static_cast<int>(br.read(2));
         }
         if (h.delta_q_present && !h.allow_intrabc) {
             h.delta_lf_present = br.read(1) != 0;
-            if (h.delta_lf_present) { (void)br.read(2); (void)br.read(1); }
+            if (h.delta_lf_present) {
+                h.delta_lf_res = static_cast<int>(br.read(2));
+                h.delta_lf_multi = br.read(1) != 0;
+            }
         }
 
-        h.coded_lossless = (h.base_q == 0 && h.dq_ydc == 0 && h.dq_udc == 0 && h.dq_uac == 0 &&
-                            h.dq_vdc == 0 && h.dq_vac == 0 && !h.seg_enabled);
-
-        // loop_filter_params() (§5.9.11)
         if (!h.coded_lossless && !h.allow_intrabc) {
             h.lf_level[0] = static_cast<int>(br.read(6));
             h.lf_level[1] = static_cast<int>(br.read(6));
@@ -1261,52 +3462,58 @@ private:
             }
             h.lf_sharpness = static_cast<int>(br.read(3));
             h.lf_delta_enabled = br.read(1) != 0;
-            if (h.lf_delta_enabled && br.read(1)) { // update
+            if (h.lf_delta_enabled && br.read(1)) {
                 for (int i = 0; i < 8; ++i) if (br.read(1)) (void)br.read_su(7);
                 for (int i = 0; i < 2; ++i) if (br.read(1)) (void)br.read_su(7);
             }
         }
 
-        // cdef_params() (§5.9.19)
         if (seq_.enable_cdef && !h.coded_lossless && !h.allow_intrabc) {
             h.cdef_damping = static_cast<int>(br.read(2)) + 3;
             h.cdef_bits = static_cast<int>(br.read(2));
             const int n_cdef = 1 << h.cdef_bits;
             for (int i = 0; i < n_cdef; ++i) {
                 h.cdef_y_pri[i] = static_cast<int>(br.read(4));
-                int ys = static_cast<int>(br.read(2));
+                const int ys = static_cast<int>(br.read(2));
                 h.cdef_y_sec[i] = (ys == 3) ? 4 : ys;
                 if (!seq_.mono_chrome) {
                     h.cdef_uv_pri[i] = static_cast<int>(br.read(4));
-                    int uvs = static_cast<int>(br.read(2));
+                    const int uvs = static_cast<int>(br.read(2));
                     h.cdef_uv_sec[i] = (uvs == 3) ? 4 : uvs;
                 }
             }
         }
 
-        // lr_params() (§5.9.20)
-        if (seq_.enable_restoration && !h.coded_lossless && !h.allow_intrabc) {
+        if (seq_.enable_restoration && !h.all_lossless && !h.allow_intrabc) {
+            static constexpr int kRemapLr[4] = { av1_detail::LR_NONE, av1_detail::LR_SWITCHABLE,
+                                                 av1_detail::LR_WIENER, av1_detail::LR_SGRPROJ };
             bool uses_lr = false, uses_chroma_lr = false;
             const int np = seq_.mono_chrome ? 1 : 3;
             for (int p = 0; p < np; ++p) {
-                h.lr_type[p] = static_cast<int>(br.read(2));
-                if (h.lr_type[p] != 0) { uses_lr = true; if (p > 0) uses_chroma_lr = true; }
+                h.lr_type[p] = kRemapLr[br.read(2) & 3u];
+                if (h.lr_type[p] != av1_detail::LR_NONE) {
+                    uses_lr = true;
+                    if (p > 0) uses_chroma_lr = true;
+                }
             }
             if (uses_lr) {
-                if (seq_.use_128x128) (void)br.read(1);
-                else if (br.read(1)) (void)br.read(1);
-                if (seq_.subsampling_x && seq_.subsampling_y && uses_chroma_lr) (void)br.read(1);
+                int lr_shift = static_cast<int>(br.read(1));
+                if (seq_.use_128x128) lr_shift += 1;
+                else if (lr_shift) lr_shift += static_cast<int>(br.read(1));
+                h.lr_unit_size_log2[0] = 6 + lr_shift;
+                int uv_shift = 0;
+                if (seq_.subsampling_x && seq_.subsampling_y && uses_chroma_lr) {
+                    uv_shift = static_cast<int>(br.read(1));
+                }
+                h.lr_unit_size_log2[1] = h.lr_unit_size_log2[0] - uv_shift;
             }
         }
 
-        // read_tx_mode() (§5.9.21)
         h.tx_mode = h.coded_lossless ? 0 : (br.read(1) ? 2 : 1);
 
-        // frame_reference_mode() & skip_mode_params() & global_motion_params()
         const bool is_intra = (h.frame_type == 0 || h.frame_type == 2);
         if (!is_intra) h.reference_select = br.read(1) != 0;
         if (!is_intra && h.reference_select && seq_.enable_order_hint) {
-            // Check whether distinct forward & backward reference frames exist (§5.9.22)
             bool has_fwd = false, has_bwd = false;
             const uint32_t mask = (seq_.order_hint_bits > 0) ? ((1u << seq_.order_hint_bits) - 1u) : 0u;
             const uint32_t half_oh = (seq_.order_hint_bits > 0) ? (1u << (seq_.order_hint_bits - 1u)) : 0u;
@@ -1318,7 +3525,7 @@ private:
                 if (sdiff > 0) has_fwd = true;
                 else if (sdiff < 0) has_bwd = true;
             }
-            if (has_fwd && has_bwd) (void)br.read(1); // skip_mode_present
+            if (has_fwd && has_bwd) (void)br.read(1);
         }
         if (!is_intra && !h.error_resilient && seq_.enable_warped_motion) (void)br.read(1);
         h.reduced_tx_set = br.read(1) != 0;
@@ -1352,27 +3559,45 @@ private:
             for (int ref = 1; ref <= 7; ++ref) {
                 int type = 0;
                 if (br.read(1)) {
-                    if (br.read(1)) type = 2; // ROTZOOM
-                    else type = br.read(1) ? 1 : 3; // TRANSLATION : AFFINE
+                    if (br.read(1)) type = 2;
+                    else type = br.read(1) ? 1 : 3;
                 }
                 int32_t prev_p[6] = { 0, 0, 65536, 0, 0, 65536 };
-                if (type >= 2) {
-                    (void)read_gm_param(type, 2, prev_p[2]);
-                    (void)read_gm_param(type, 3, prev_p[3]);
-                }
-                if (type == 3) {
-                    (void)read_gm_param(type, 4, prev_p[4]);
-                    (void)read_gm_param(type, 5, prev_p[5]);
-                }
-                if (type >= 1) {
-                    (void)read_gm_param(type, 0, prev_p[0]);
-                    (void)read_gm_param(type, 1, prev_p[1]);
-                }
+                if (type >= 2) { (void)read_gm_param(type, 2, prev_p[2]); (void)read_gm_param(type, 3, prev_p[3]); }
+                if (type == 3) { (void)read_gm_param(type, 4, prev_p[4]); (void)read_gm_param(type, 5, prev_p[5]); }
+                if (type >= 1) { (void)read_gm_param(type, 0, prev_p[0]); (void)read_gm_param(type, 1, prev_p[1]); }
             }
         }
 
         if (seq_.film_grain_present && (h.show_frame || h.showable_frame)) {
-            (void)br.read(1); // apply_grain
+            if (br.read(1)) {
+                (void)br.read(16);
+                const bool upd = (h.frame_type == 1 || h.frame_type == 3) ? (br.read(1) != 0) : true;
+                if (!upd) {
+                    (void)br.read(3);
+                } else {
+                    const uint32_t ny = br.read(4);
+                    for (uint32_t i = 0; i < ny; ++i) { (void)br.read(8); (void)br.read(8); }
+                    const bool cfl = seq_.mono_chrome ? false : (br.read(1) != 0);
+                    uint32_t ncb = 0, ncr = 0;
+                    if (!seq_.mono_chrome && !cfl) {
+                        ncb = br.read(4); for (uint32_t i = 0; i < ncb; ++i) { (void)br.read(8); (void)br.read(8); }
+                        ncr = br.read(4); for (uint32_t i = 0; i < ncr; ++i) { (void)br.read(8); (void)br.read(8); }
+                    }
+                    (void)br.read(2);
+                    const uint32_t ar_lag = br.read(2);
+                    const uint32_t pos_luma = 2 * ar_lag * (ar_lag + 1);
+                    if (ny > 0) for (uint32_t i = 0; i < pos_luma; ++i) (void)br.read(8);
+                    const uint32_t pos_chroma = pos_luma + (ny > 0 ? 1u : 0u);
+                    if (cfl || ncb > 0) for (uint32_t i = 0; i < pos_chroma; ++i) (void)br.read(8);
+                    if (cfl || ncr > 0) for (uint32_t i = 0; i < pos_chroma; ++i) (void)br.read(8);
+                    (void)br.read(2); (void)br.read(2); (void)br.read(1); (void)br.read(1);
+                    if (!cfl && !seq_.mono_chrome) {
+                        if (ncb > 0) { (void)br.read(8); (void)br.read(8); (void)br.read(9); }
+                        if (ncr > 0) { (void)br.read(8); (void)br.read(8); (void)br.read(9); }
+                    }
+                }
+            }
         }
 
         br.byte_align();
@@ -1391,25 +3616,69 @@ private:
     }
 
     void init_frame_buffers() {
+        scan_tbls_.ensure_init();
+        if (cur_hdr_.using_qmatrix) qm_tbls_.ensure_init();
+
         const uint32_t sb_px = seq_.use_128x128 ? 128u : 64u;
         const uint32_t pad_w = (cur_hdr_.w + sb_px - 1u) & ~(sb_px - 1u);
         const uint32_t pad_h = (cur_hdr_.h + sb_px - 1u) & ~(sb_px - 1u);
+        const int ss_x = seq_.subsampling_x ? 1 : 0;
+        const int ss_y = seq_.subsampling_y ? 1 : 0;
+        const uint16_t mid = static_cast<uint16_t>(1u << (seq_.bit_depth - 1u));
+
         cur_frame_ = YuvFrame{};
         cur_frame_.w = cur_hdr_.w;
         cur_frame_.h = cur_hdr_.h;
-        cur_frame_.cs = seq_.cs;
+        cur_frame_.bit_depth = seq_.bit_depth;
+        cur_frame_.mono = seq_.mono_chrome;
+        cur_frame_.subsampling_x = seq_.subsampling_x;
+        cur_frame_.subsampling_y = seq_.subsampling_y;
+        if (seq_.color_desc_present && seq_.mc != 2) {
+            cur_frame_.cp = seq_.cp;
+            cur_frame_.tc = seq_.tc;
+            cur_frame_.mc = seq_.mc;
+            cur_frame_.full_range = seq_.full_range;
+        } else if (has_container_colr_) {
+            cur_frame_.cp = cont_cp_;
+            cur_frame_.tc = cont_tc_;
+            cur_frame_.mc = cont_mc_;
+            cur_frame_.full_range = cont_full_range_;
+        } else {
+            cur_frame_.cp = seq_.color_desc_present ? seq_.cp : 1;
+            cur_frame_.tc = seq_.color_desc_present ? seq_.tc : 13;
+            cur_frame_.mc = 6;
+            cur_frame_.full_range = seq_.full_range;
+        }
         cur_frame_.y_stride = pad_w;
-        cur_frame_.c_stride = pad_w >> 1;
-        cur_frame_.y.assign(static_cast<size_t>(cur_frame_.y_stride) * pad_h, 128);
-        cur_frame_.u.assign(static_cast<size_t>(cur_frame_.c_stride) * (pad_h >> 1), 128);
-        cur_frame_.v.assign(static_cast<size_t>(cur_frame_.c_stride) * (pad_h >> 1), 128);
+        cur_frame_.c_stride = std::max(1u, pad_w >> ss_x);
+        const uint32_t pad_ch = std::max(1u, pad_h >> ss_y);
+        cur_frame_.y.assign(static_cast<size_t>(cur_frame_.y_stride) * pad_h, mid);
+        if (!seq_.mono_chrome) {
+            cur_frame_.u.assign(static_cast<size_t>(cur_frame_.c_stride) * pad_ch, mid);
+            cur_frame_.v.assign(static_cast<size_t>(cur_frame_.c_stride) * pad_ch, mid);
+        }
 
         mi_grid_.assign(static_cast<size_t>(cur_hdr_.mi_rows) * cur_hdr_.mi_cols, MiInfo{});
         const uint32_t cdef_cols = (cur_hdr_.w + 63u) >> 6;
         const uint32_t cdef_rows = (cur_hdr_.h + 63u) >> 6;
         cdef_grid_.assign(static_cast<size_t>(cdef_rows) * cdef_cols, int8_t(-1));
 
-        // Initialize frame CDFs from primary_ref_frame or defaults
+        for (int p = 0; p < 3; ++p) {
+            lr_units_[p].clear();
+            lr_cols_[p] = lr_rows_[p] = 0;
+            if (cur_hdr_.lr_type[p] != av1_detail::LR_NONE) {
+                const int p_ss_x = (p > 0 && seq_.subsampling_x) ? 1 : 0;
+                const int p_ss_y = (p > 0 && seq_.subsampling_y) ? 1 : 0;
+                const uint32_t pw = (cur_hdr_.w + p_ss_x) >> p_ss_x;
+                const uint32_t ph = (cur_hdr_.h + p_ss_y) >> p_ss_y;
+                const uint32_t usz = 1u << cur_hdr_.lr_unit_size_log2[p > 0 ? 1 : 0];
+                const uint32_t half = usz >> 1;
+                lr_cols_[p] = std::max(1u, (pw + half) >> cur_hdr_.lr_unit_size_log2[p > 0 ? 1 : 0]);
+                lr_rows_[p] = std::max(1u, (ph + half) >> cur_hdr_.lr_unit_size_log2[p > 0 ? 1 : 0]);
+                lr_units_[p].assign(static_cast<size_t>(lr_rows_[p]) * lr_cols_[p], av1_detail::LrUnit{});
+            }
+        }
+
         if (!frame_cdf_) frame_cdf_ = std::make_unique<av1_detail::Av1CdfContext>();
         if (!saved_cdf_) saved_cdf_ = std::make_unique<av1_detail::Av1CdfContext>();
         if (cur_hdr_.primary_ref_frame < 7) {
@@ -1428,7 +3697,44 @@ private:
         frame_open_ = true;
     }
 
-    // AV1 §5.11.1 Multi-Tile Group Decoding
+    void read_lr_unit(TileState& ts, av1_detail::SymbolDecoder& sd, int p, av1_detail::LrUnit& lr) {
+        const bool upd = !cur_hdr_.disable_cdf_update;
+        const int ftype = cur_hdr_.lr_type[p];
+        if (ftype == av1_detail::LR_SWITCHABLE) {
+            const int f = sd.read_symbol(ts.cdf->restore_switchable, 3, upd);
+            lr.type = static_cast<uint8_t>(f == 0 ? av1_detail::LR_NONE : (f == 1 ? av1_detail::LR_WIENER : av1_detail::LR_SGRPROJ));
+        } else if (ftype == av1_detail::LR_WIENER) {
+            lr.type = sd.read_bool_adapt(ts.cdf->restore_wiener, upd) ? av1_detail::LR_WIENER : av1_detail::LR_NONE;
+        } else if (ftype == av1_detail::LR_SGRPROJ) {
+            lr.type = sd.read_bool_adapt(ts.cdf->restore_sgrproj, upd) ? av1_detail::LR_SGRPROJ : av1_detail::LR_NONE;
+        } else {
+            lr.type = av1_detail::LR_NONE;
+        }
+
+        if (lr.type == av1_detail::LR_WIENER) {
+            const auto& ref = ts.lr_ref[p];
+            lr.fv[0] = p ? 0 : static_cast<int8_t>(sd.read_subexp(ref.fv[0] + 5, 16, 1) - 5);
+            lr.fv[1] = static_cast<int8_t>(sd.read_subexp(ref.fv[1] + 23, 32, 2) - 23);
+            lr.fv[2] = static_cast<int8_t>(sd.read_subexp(ref.fv[2] + 17, 64, 3) - 17);
+            lr.fh[0] = p ? 0 : static_cast<int8_t>(sd.read_subexp(ref.fh[0] + 5, 16, 1) - 5);
+            lr.fh[1] = static_cast<int8_t>(sd.read_subexp(ref.fh[1] + 23, 32, 2) - 23);
+            lr.fh[2] = static_cast<int8_t>(sd.read_subexp(ref.fh[2] + 17, 64, 3) - 17);
+            lr.sgr_w[0] = ref.sgr_w[0];
+            lr.sgr_w[1] = ref.sgr_w[1];
+            ts.lr_ref[p] = lr;
+        } else if (lr.type == av1_detail::LR_SGRPROJ) {
+            const auto& ref = ts.lr_ref[p];
+            const uint32_t idx = sd.read_lit(4);
+            lr.sgr_idx = static_cast<uint8_t>(idx);
+            const auto& sp = av1_detail::kSgrParams[idx];
+            lr.sgr_w[0] = sp[0] ? static_cast<int8_t>(sd.read_subexp(ref.sgr_w[0] + 96, 128, 4) - 96) : 0;
+            lr.sgr_w[1] = sp[1] ? static_cast<int8_t>(sd.read_subexp(ref.sgr_w[1] + 32, 128, 4) - 32) : 95;
+            std::memcpy(lr.fv, ref.fv, sizeof(lr.fv));
+            std::memcpy(lr.fh, ref.fh, sizeof(lr.fh));
+            ts.lr_ref[p] = lr;
+        }
+    }
+
     bool decode_tile_group(const uint8_t* data, size_t len, const Packet& pkt, VideoFrame& out) {
         if (!frame_open_) init_frame_buffers();
 
@@ -1455,7 +3761,7 @@ private:
 
         if (!tile_cdf_) tile_cdf_ = std::make_unique<av1_detail::Av1CdfContext>();
         const uint32_t sb_mi = seq_.use_128x128 ? 32u : 16u;
-        const int sb_bsl = seq_.use_128x128 ? 4 : 3;
+        const int root_bl = seq_.use_128x128 ? av1_detail::BL_128X128 : av1_detail::BL_64X64;
 
         for (uint32_t tn = tg_start; tn <= tg_end; ++tn) {
             const bool last_tile = (tn == tg_end);
@@ -1486,24 +3792,71 @@ private:
                 ts.tr1 = std::min(cur_hdr_.tile_row_starts[tr + 1], cur_hdr_.mi_rows);
                 ts.tc0 = cur_hdr_.tile_col_starts[tc];
                 ts.tc1 = std::min(cur_hdr_.tile_col_starts[tc + 1], cur_hdr_.mi_cols);
+                ts.last_qidx = cur_hdr_.base_q;
+                update_dq_tables(ts, ts.last_qidx);
+                for (int p = 0; p < 3; ++p) ts.lr_ref[p] = av1_detail::LrUnit{};
+
                 ts.mi_grid = &mi_grid_;
                 ts.cdef_grid = &cdef_grid_;
                 ts.cdef_cols = (cur_hdr_.w + 63u) >> 6;
                 ts.cdef_rows = (cur_hdr_.h + 63u) >> 6;
-                ts.above_part.assign(cur_hdr_.mi_cols, 0);
-                ts.left_part.assign(cur_hdr_.mi_rows, 0);
-                ts.above_nz_y.assign(cur_hdr_.mi_cols, 0);
-                ts.left_nz_y.assign(cur_hdr_.mi_rows, 0);
-                ts.above_nz_u.assign((cur_hdr_.mi_cols + 1u) >> 1, 0);
-                ts.left_nz_u.assign((cur_hdr_.mi_rows + 1u) >> 1, 0);
-                ts.above_nz_v.assign((cur_hdr_.mi_cols + 1u) >> 1, 0);
-                ts.left_nz_v.assign((cur_hdr_.mi_rows + 1u) >> 1, 0);
+
+                const size_t n_cols = cur_hdr_.mi_cols + 32u;
+                const size_t n_rows = cur_hdr_.mi_rows + 32u;
+                ts.above_part.assign((n_cols + 1u) >> 1, 0);
+                ts.left_part.assign((n_rows + 1u) >> 1, 0);
+                ts.above_mode.assign(n_cols, av1_detail::DC_PRED);
+                ts.left_mode.assign(n_rows, av1_detail::DC_PRED);
+                ts.above_skip.assign(n_cols, 0);
+                ts.left_skip.assign(n_rows, 0);
+                ts.above_tx.assign(n_cols, -1);
+                ts.left_tx.assign(n_rows, -1);
+                ts.above_lcoef.assign(n_cols, 0x40);
+                ts.left_lcoef.assign(n_rows, 0x40);
+                for (int pl = 0; pl < 2; ++pl) {
+                    ts.above_ccoef[pl].assign(n_cols, 0x40);
+                    ts.left_ccoef[pl].assign(n_rows, 0x40);
+                }
+                ts.above_pal_y.assign(n_cols, 0);
+                ts.left_pal_y.assign(n_rows, 0);
+                ts.decoded_mi.assign(static_cast<size_t>(cur_hdr_.mi_rows) * cur_hdr_.mi_cols, 0);
 
                 for (uint32_t r = ts.tr0; r < ts.tr1; r += sb_mi) {
-                    std::fill(ts.left_part.begin() + r, ts.left_part.begin() + std::min(r + sb_mi, ts.tr1), uint8_t(0));
-                    std::fill(ts.left_nz_y.begin() + r, ts.left_nz_y.begin() + std::min(r + sb_mi, ts.tr1), uint8_t(0));
+                    const uint32_t r_end = std::min(r + sb_mi, ts.tr1 + sb_mi);
+                    std::fill(ts.left_part.begin() + (r >> 1), ts.left_part.begin() + std::min<size_t>((r_end + 1u) >> 1, ts.left_part.size()), uint8_t(0));
+                    std::fill(ts.left_mode.begin() + r, ts.left_mode.begin() + std::min<size_t>(r_end, ts.left_mode.size()), uint8_t(av1_detail::DC_PRED));
+                    std::fill(ts.left_skip.begin() + r, ts.left_skip.begin() + std::min<size_t>(r_end, ts.left_skip.size()), uint8_t(0));
+                    std::fill(ts.left_tx.begin() + r, ts.left_tx.begin() + std::min<size_t>(r_end, ts.left_tx.size()), int8_t(-1));
+                    std::fill(ts.left_lcoef.begin() + r, ts.left_lcoef.begin() + std::min<size_t>(r_end, ts.left_lcoef.size()), uint8_t(0x40));
+                    for (int pl = 0; pl < 2; ++pl) {
+                        std::fill(ts.left_ccoef[pl].begin() + (r >> (seq_.subsampling_y ? 1 : 0)),
+                                  ts.left_ccoef[pl].begin() + std::min<size_t>((r_end + 1u) >> (seq_.subsampling_y ? 1 : 0), ts.left_ccoef[pl].size()), uint8_t(0x40));
+                    }
+                    std::fill(ts.left_pal_y.begin() + r, ts.left_pal_y.begin() + std::min<size_t>(r_end, ts.left_pal_y.size()), uint8_t(0));
+
                     for (uint32_t c = ts.tc0; c < ts.tc1; c += sb_mi) {
-                        decode_partition(ts, sd, r, c, sb_bsl);
+                        for (int p = 0; p < (seq_.mono_chrome ? 1 : 3); ++p) {
+                            if (cur_hdr_.lr_type[p] == av1_detail::LR_NONE) continue;
+                            const int p_ss_x = (p > 0 && seq_.subsampling_x) ? 1 : 0;
+                            const int p_ss_y = (p > 0 && seq_.subsampling_y) ? 1 : 0;
+                            const int ulog2 = cur_hdr_.lr_unit_size_log2[p > 0 ? 1 : 0];
+                            const uint32_t usz = 1u << ulog2;
+                            const uint32_t half = usz >> 1;
+                            const uint32_t y_px = (r * 4u) >> p_ss_y;
+                            const uint32_t x_px = (c * 4u) >> p_ss_x;
+                            const uint32_t ph = (cur_hdr_.h + p_ss_y) >> p_ss_y;
+                            const uint32_t pw = (cur_hdr_.w + p_ss_x) >> p_ss_x;
+                            if ((y_px & (usz - 1u)) != 0 || (x_px & (usz - 1u)) != 0) continue;
+                            if (y_px > 0 && y_px + half > ph) continue;
+                            if (x_px > 0 && x_px + half > pw) continue;
+                            const uint32_t ur = y_px >> ulog2;
+                            const uint32_t uc = x_px >> ulog2;
+                            if (ur < lr_rows_[p] && uc < lr_cols_[p]) {
+                                read_lr_unit(ts, sd, p, lr_units_[p][static_cast<size_t>(ur) * lr_cols_[p] + uc]);
+                            }
+                        }
+
+                        decode_sb(ts, sd, r, c, root_bl, true, false);
                     }
                 }
 
@@ -1517,12 +3870,12 @@ private:
         }
 
         if (tg_end + 1u >= num_tiles) {
-            // Apply CDEF directional deringing filter (§7.15)
             if (seq_.enable_cdef && !cur_hdr_.coded_lossless && !cur_hdr_.allow_intrabc) {
                 apply_cdef();
             }
-
-            // Update 8-slot DPB & persistent CDFs
+            if (seq_.enable_restoration && !cur_hdr_.all_lossless && !cur_hdr_.allow_intrabc) {
+                apply_lr();
+            }
             for (int i = 0; i < 8; ++i) {
                 if (cur_hdr_.refresh_flags & (1u << i)) {
                     ref_pool_[static_cast<size_t>(i)] = cur_frame_;
@@ -1539,298 +3892,445 @@ private:
         return false;
     }
 
-    // AV1 §5.11.4 Recursive 64x64 / 128x128 Partition Tree (including extended partitions)
-    void decode_partition(TileState& ts, av1_detail::SymbolDecoder& sd,
-                          uint32_t r, uint32_t c, int bsl) {
-        if (r >= ts.tr1 || c >= ts.tc1) return;
-        const uint32_t num_mi = 2u << bsl; // MI=4px: bsl 0->2 (8px), 1->4 (16px), 2->8 (32px), 3->16 (64px), 4->32 (128px)
-        const uint32_t half = num_mi >> 1;
-        const uint32_t quarter = num_mi >> 2;
-        const bool has_rows = (r + half) < ts.tr1;
-        const bool has_cols = (c + half) < ts.tc1;
+    static uint32_t gather_top_partition_prob(const uint16_t* in, int bl) {
+        uint32_t out = static_cast<uint32_t>(in[av1_detail::PART_VERT - 1] - in[av1_detail::PART_HORZ_A]);
+        out += static_cast<uint32_t>(in[av1_detail::PART_VERT_A - 1]);
+        if (bl != av1_detail::BL_128X128) {
+            out += static_cast<uint32_t>(in[av1_detail::PART_VERT_4 - 1] - in[av1_detail::PART_VERT_B]);
+        }
+        return out;
+    }
+
+    static uint32_t gather_left_partition_prob(const uint16_t* in, int bl) {
+        uint32_t out = static_cast<uint32_t>(in[av1_detail::PART_HORZ - 1] - in[av1_detail::PART_HORZ]);
+        out += static_cast<uint32_t>(in[av1_detail::PART_SPLIT - 1] - in[av1_detail::PART_VERT_A]);
+        if (bl != av1_detail::BL_128X128) {
+            out += static_cast<uint32_t>(in[av1_detail::PART_HORZ_4 - 1] - in[av1_detail::PART_HORZ_4]);
+        }
+        return out;
+    }
+
+    void decode_sb(TileState& ts, av1_detail::SymbolDecoder& sd,
+                   uint32_t r, uint32_t c, int bl, bool has_tr, bool has_bl) {
+        if (r >= ts.mi_rows || c >= ts.mi_cols) return;
+        const uint32_t hsz = 16u >> bl;
+        const bool have_h = (c + hsz) < ts.mi_cols;
+        const bool have_v = (r + hsz) < ts.mi_rows;
+
+        if (!have_h && !have_v) {
+            if (bl < av1_detail::BL_8X8) decode_sb(ts, sd, r, c, bl + 1, has_tr, has_bl);
+            return;
+        }
 
         const bool upd = !cur_hdr_.disable_cdf_update;
-        int part = av1_detail::PART_NONE;
-        if (sd.eof()) {
-            part = (has_rows && has_cols) ? av1_detail::PART_NONE : (bsl > 0 ? av1_detail::PART_SPLIT : av1_detail::PART_NONE);
-        } else {
-            uint8_t above = 0, left = 0;
-            for (uint32_t i = 0; i < num_mi && (c + i) < ts.tc1; ++i) above |= (ts.above_part[c + i] >> bsl) & 1u;
-            for (uint32_t i = 0; i < num_mi && (r + i) < ts.tr1; ++i) left |= (ts.left_part[r + i] >> bsl) & 1u;
-            const int pctx = bsl * 4 + static_cast<int>(left) * 2 + static_cast<int>(above);
-            uint16_t* cdf = ts.cdf->partition_cdf[pctx];
-            const int nsyms = (bsl == 0) ? 4 : ((bsl == 4) ? 8 : 10);
+        const uint32_t bx8 = c >> 1, by8 = r >> 1;
+        const int pctx = ((ts.above_part[bx8] >> (4 - bl)) & 1) +
+                        (((ts.left_part[by8] >> (4 - bl)) & 1) << 1);
+        uint16_t* pc = ts.cdf->partition[bl][pctx];
+        int bp = av1_detail::PART_NONE;
 
-            if (has_rows && has_cols) {
-                part = sd.read_symbol(cdf, nsyms, upd);
-            } else if (!has_rows && has_cols) {
-                uint16_t split_cdf[3] = { static_cast<uint16_t>(std::clamp<int>(cdf[1], 1, 32767)), 32768, 0 };
-                part = sd.read_symbol(split_cdf, 2, false) ? av1_detail::PART_SPLIT : av1_detail::PART_HORZ;
-            } else if (has_rows && !has_cols) {
-                uint16_t split_cdf[3] = { static_cast<uint16_t>(std::clamp<int>(cdf[2], 1, 32767)), 32768, 0 };
-                part = sd.read_symbol(split_cdf, 2, false) ? av1_detail::PART_SPLIT : av1_detail::PART_VERT;
+        if (have_h && have_v) {
+            bp = sd.eof() ? av1_detail::PART_NONE : sd.read_symbol(pc, av1_detail::kPartNumSyms[bl], upd);
+            const auto& bs_pair = av1_detail::kBlockSizes[bl][bp];
+            switch (bp) {
+            case av1_detail::PART_NONE:
+                decode_b(ts, sd, r, c, bs_pair[0], has_tr, has_bl);
+                break;
+            case av1_detail::PART_HORZ:
+                decode_b(ts, sd, r, c, bs_pair[0], has_tr, has_bl);
+                decode_b(ts, sd, r + hsz, c, bs_pair[0], false, has_bl);
+                break;
+            case av1_detail::PART_VERT:
+                decode_b(ts, sd, r, c, bs_pair[0], true, has_bl);
+                decode_b(ts, sd, r, c + hsz, bs_pair[0], has_tr, false);
+                break;
+            case av1_detail::PART_SPLIT:
+                if (bl == av1_detail::BL_8X8) {
+                    decode_b(ts, sd, r,     c,     av1_detail::BS_4x4, true,   has_bl);
+                    decode_b(ts, sd, r,     c + 1, av1_detail::BS_4x4, has_tr, false);
+                    decode_b(ts, sd, r + 1, c,     av1_detail::BS_4x4, true,   has_bl);
+                    decode_b(ts, sd, r + 1, c + 1, av1_detail::BS_4x4, false,  false);
+                } else {
+                    decode_sb(ts, sd, r,       c,       bl + 1, true,   has_bl);
+                    decode_sb(ts, sd, r,       c + hsz, bl + 1, has_tr, false);
+                    decode_sb(ts, sd, r + hsz, c,       bl + 1, true,   has_bl);
+                    decode_sb(ts, sd, r + hsz, c + hsz, bl + 1, false,  false);
+                }
+                break;
+            case av1_detail::PART_HORZ_A:
+                decode_b(ts, sd, r,       c,       bs_pair[0], true,   has_bl);
+                decode_b(ts, sd, r,       c + hsz, bs_pair[0], has_tr, false);
+                decode_b(ts, sd, r + hsz, c,       bs_pair[1], false,  has_bl);
+                break;
+            case av1_detail::PART_HORZ_B:
+                decode_b(ts, sd, r,       c,       bs_pair[0], has_tr, has_bl);
+                decode_b(ts, sd, r + hsz, c,       bs_pair[1], true,   has_bl);
+                decode_b(ts, sd, r + hsz, c + hsz, bs_pair[1], false,  false);
+                break;
+            case av1_detail::PART_VERT_A:
+                decode_b(ts, sd, r,       c,       bs_pair[0], true,   has_bl);
+                decode_b(ts, sd, r + hsz, c,       bs_pair[0], false,  has_bl);
+                decode_b(ts, sd, r,       c + hsz, bs_pair[1], has_tr, false);
+                break;
+            case av1_detail::PART_VERT_B:
+                decode_b(ts, sd, r,       c,       bs_pair[0], true,   has_bl);
+                decode_b(ts, sd, r,       c + hsz, bs_pair[1], has_tr, false);
+                decode_b(ts, sd, r + hsz, c + hsz, bs_pair[1], false,  false);
+                break;
+            case av1_detail::PART_HORZ_4: {
+                const uint32_t q = hsz >> 1;
+                for (uint32_t i = 0; i < 4; ++i) {
+                    if (r + i * q < ts.mi_rows) {
+                        decode_b(ts, sd, r + i * q, c, bs_pair[0], (i == 0) ? has_tr : false, has_bl);
+                    }
+                }
+                break;
+            }
+            case av1_detail::PART_VERT_4: {
+                const uint32_t q = hsz >> 1;
+                for (uint32_t i = 0; i < 4; ++i) {
+                    if (c + i * q < ts.mi_cols) {
+                        decode_b(ts, sd, r, c + i * q, bs_pair[0], (i == 3) ? has_tr : true, (i == 0) ? has_bl : false);
+                    }
+                }
+                break;
+            }
+            default: break;
+            }
+        } else if (have_h) {
+            const int is_split = sd.eof() ? 1 : sd.read_bool_prob(gather_top_partition_prob(pc, bl));
+            if (is_split) {
+                bp = av1_detail::PART_SPLIT;
+                decode_sb(ts, sd, r, c,       bl + 1, true,   has_bl);
+                decode_sb(ts, sd, r, c + hsz, bl + 1, has_tr, false);
             } else {
-                part = av1_detail::PART_SPLIT;
+                bp = av1_detail::PART_HORZ;
+                decode_b(ts, sd, r, c, av1_detail::kBlockSizes[bl][av1_detail::PART_HORZ][0], has_tr, has_bl);
+            }
+        } else {
+            const int is_split = sd.eof() ? 1 : sd.read_bool_prob(gather_left_partition_prob(pc, bl));
+            if (is_split) {
+                bp = av1_detail::PART_SPLIT;
+                decode_sb(ts, sd, r,       c, bl + 1, true,  has_bl);
+                decode_sb(ts, sd, r + hsz, c, bl + 1, false, has_bl);
+            } else {
+                bp = av1_detail::PART_VERT;
+                decode_b(ts, sd, r, c, av1_detail::kBlockSizes[bl][av1_detail::PART_VERT][0], true, has_bl);
             }
         }
 
-        switch (part) {
-        case av1_detail::PART_NONE:
-            decode_block(ts, sd, r, c, num_mi, num_mi);
-            break;
-        case av1_detail::PART_HORZ:
-            decode_block(ts, sd, r, c, num_mi, half);
-            if (has_rows) decode_block(ts, sd, r + half, c, num_mi, half);
-            break;
-        case av1_detail::PART_VERT:
-            decode_block(ts, sd, r, c, half, num_mi);
-            if (has_cols) decode_block(ts, sd, r, c + half, half, num_mi);
-            break;
-        case av1_detail::PART_SPLIT:
-            if (bsl == 0) {
-                decode_block(ts, sd, r, c, 1, 1);
-                if (c + 1 < ts.tc1) decode_block(ts, sd, r, c + 1, 1, 1);
-                if (r + 1 < ts.tr1) decode_block(ts, sd, r + 1, c, 1, 1);
-                if (r + 1 < ts.tr1 && c + 1 < ts.tc1) decode_block(ts, sd, r + 1, c + 1, 1, 1);
-            } else {
-                decode_partition(ts, sd, r, c, bsl - 1);
-                decode_partition(ts, sd, r, c + half, bsl - 1);
-                decode_partition(ts, sd, r + half, c, bsl - 1);
-                decode_partition(ts, sd, r + half, c + half, bsl - 1);
-            }
-            break;
-        case av1_detail::PART_HORZ_A:
-            decode_block(ts, sd, r, c, half, half);
-            if (has_cols) decode_block(ts, sd, r, c + half, half, half);
-            if (has_rows) decode_block(ts, sd, r + half, c, num_mi, half);
-            break;
-        case av1_detail::PART_HORZ_B:
-            decode_block(ts, sd, r, c, num_mi, half);
-            if (has_rows) {
-                decode_block(ts, sd, r + half, c, half, half);
-                if (has_cols) decode_block(ts, sd, r + half, c + half, half, half);
-            }
-            break;
-        case av1_detail::PART_VERT_A:
-            decode_block(ts, sd, r, c, half, half);
-            if (has_rows) decode_block(ts, sd, r + half, c, half, half);
-            if (has_cols) decode_block(ts, sd, r, c + half, half, num_mi);
-            break;
-        case av1_detail::PART_VERT_B:
-            decode_block(ts, sd, r, c, half, num_mi);
-            if (has_cols) {
-                decode_block(ts, sd, r, c + half, half, half);
-                if (has_rows) decode_block(ts, sd, r + half, c + half, half, half);
-            }
-            break;
-        case av1_detail::PART_HORZ_4:
-            for (uint32_t i = 0; i < 4; ++i)
-                if (r + i * quarter < ts.tr1) decode_block(ts, sd, r + i * quarter, c, num_mi, quarter);
-            break;
-        case av1_detail::PART_VERT_4:
-            for (uint32_t i = 0; i < 4; ++i)
-                if (c + i * quarter < ts.tc1) decode_block(ts, sd, r, c + i * quarter, quarter, num_mi);
-            break;
-        default:
-            decode_block(ts, sd, r, c, num_mi, num_mi);
-            break;
+        if (bp != av1_detail::PART_SPLIT || bl == av1_detail::BL_8X8) {
+            const uint8_t actx = av1_detail::kAlPartCtx[0][bl][bp];
+            const uint8_t lctx = av1_detail::kAlPartCtx[1][bl][bp];
+            for (uint32_t i = 0; i < hsz && (bx8 + i) < ts.above_part.size(); ++i) ts.above_part[bx8 + i] = actx;
+            for (uint32_t i = 0; i < hsz && (by8 + i) < ts.left_part.size(); ++i) ts.left_part[by8 + i] = lctx;
         }
     }
 
-    static uint8_t part_mask_for_dim(uint32_t dim_px) {
-        if (dim_px >= 128) return 0x00u;
-        if (dim_px >= 64)  return 0x10u;
-        if (dim_px >= 32)  return 0x18u;
-        if (dim_px >= 16)  return 0x1Cu;
-        if (dim_px >= 8)   return 0x1Eu;
-        return 0x1Fu;
+    static int get_txb_skip_ctx(const av1_detail::TxfmInfo& td, int bs,
+                                const uint8_t* a, const uint8_t* l,
+                                bool chroma, int ss_hor, int ss_ver) {
+        const auto& bd = av1_detail::kBlockDim[bs];
+        if (chroma) {
+            const bool not_one = (bd[2] - (bd[2] && ss_hor) > td.lw) || (bd[3] - (bd[3] && ss_ver) > td.lh);
+            int ca = 0, cl = 0;
+            for (int i = 0; i < td.w; ++i) if (a[i] != 0x40) { ca = 1; break; }
+            for (int i = 0; i < td.h; ++i) if (l[i] != 0x40) { cl = 1; break; }
+            return 7 + (not_one ? 3 : 0) + ca + cl;
+        }
+        if (bd[2] == td.lw && bd[3] == td.lh) return 0;
+        uint8_t la = 0, ll = 0;
+        for (int i = 0; i < td.w; ++i) la |= a[i];
+        for (int i = 0; i < td.h; ++i) ll |= l[i];
+        return av1_detail::kSkipCtx[std::min<int>(la & 0x3F, 4)][std::min<int>(ll & 0x3F, 4)];
+    }
+
+    static int get_dc_sign_ctx(const av1_detail::TxfmInfo& td, const uint8_t* a, const uint8_t* l) {
+        int s = 0;
+        for (int i = 0; i < td.w; ++i) s += static_cast<int>(a[i] >> 6) - 1;
+        for (int i = 0; i < td.h; ++i) s += static_cast<int>(l[i] >> 6) - 1;
+        return (s != 0 ? 1 : 0) + (s > 0 ? 1 : 0);
+    }
+
+    int decode_coefs(TileState& ts, av1_detail::SymbolDecoder& sd,
+                     uint8_t* a_ctx, uint8_t* l_ctx,
+                     int tx, int bs, int seg_id, bool intra, int plane,
+                     int y_mode, int y_filt, int uv_mode,
+                     int32_t* cf, int& out_txtp, uint8_t& out_res_ctx) {
+        const bool upd = !cur_hdr_.disable_cdf_update;
+        const bool chroma = (plane > 0);
+        const bool lossless = cur_hdr_.seg_lossless[seg_id];
+        const auto& td = av1_detail::kTxfmDim[tx];
+        const int tx_ctx = td.ctx * 2 + (chroma ? 1 : 0);
+        const int ss_hor = seq_.subsampling_x ? 1 : 0;
+        const int ss_ver = seq_.subsampling_y ? 1 : 0;
+
+        const int sctx = get_txb_skip_ctx(td, bs, a_ctx, l_ctx, chroma, ss_hor, ss_ver);
+        if (sd.eof() || sd.read_bool_adapt(ts.cdf->txb_skip[td.ctx][sctx], upd) != 0) {
+            out_res_ctx = 0x40;
+            out_txtp = lossless ? av1_detail::TXTP_WHT_WHT : av1_detail::TXTP_DCT_DCT;
+            return -1;
+        }
+
+        int txtp = av1_detail::TXTP_DCT_DCT;
+        if (lossless) {
+            txtp = av1_detail::TXTP_WHT_WHT;
+        } else if (td.max_l + (intra ? 1 : 0) >= 4) {
+            txtp = av1_detail::TXTP_DCT_DCT;
+        } else if (chroma) {
+            txtp = intra ? static_cast<int>(av1_detail::kTxtpFromUvMode[uv_mode]) : static_cast<int>(av1_detail::TXTP_DCT_DCT);
+        } else if (cur_hdr_.seg_qidx[seg_id] == 0) {
+            txtp = av1_detail::TXTP_DCT_DCT;
+        } else if (intra) {
+            const int ym = (y_mode == av1_detail::FILTER_PRED) ? av1_detail::kFilterModeToYMode[y_filt] : y_mode;
+            if (cur_hdr_.reduced_tx_set || td.min_l == 2) {
+                const int idx = sd.read_symbol(ts.cdf->txtp_intra2[td.min_l][ym], 5, upd);
+                txtp = av1_detail::kTxTypesPerSet[idx];
+            } else {
+                const int idx = sd.read_symbol(ts.cdf->txtp_intra1[td.min_l][ym], 7, upd);
+                txtp = av1_detail::kTxTypesPerSet[idx + 5];
+            }
+        } else {
+            if (cur_hdr_.reduced_tx_set || td.max_l == 3) {
+                const int idx = sd.read_bool_adapt(ts.cdf->txtp_inter3[td.min_l], upd);
+                txtp = idx ? av1_detail::TXTP_DCT_DCT : av1_detail::TXTP_IDTX;
+            } else if (td.min_l == 2) {
+                const int idx = sd.read_symbol(ts.cdf->txtp_inter2, 12, upd);
+                txtp = av1_detail::kTxTypesPerSet[idx + 12];
+            } else {
+                const int idx = sd.read_symbol(ts.cdf->txtp_inter1[td.min_l], 16, upd);
+                txtp = av1_detail::kTxTypesPerSet[idx + 24];
+            }
+        }
+        out_txtp = txtp;
+
+        const int slw = std::min<int>(td.lw, 3), slh = std::min<int>(td.lh, 3);
+        const int tx2dszctx = slw + slh;
+        const int tx_class = av1_detail::kTxTypeClass[txtp];
+        const int is_1d = (tx_class != av1_detail::TX_CLASS_2D) ? 1 : 0;
+        const int ch_i = chroma ? 1 : 0;
+        int eob = 0;
+        switch (tx2dszctx) {
+        case 0: eob = sd.read_symbol(ts.cdf->eob_bin_16[ch_i][is_1d], 5, upd); break;
+        case 1: eob = sd.read_symbol(ts.cdf->eob_bin_32[ch_i][is_1d], 6, upd); break;
+        case 2: eob = sd.read_symbol(ts.cdf->eob_bin_64[ch_i][is_1d], 7, upd); break;
+        case 3: eob = sd.read_symbol(ts.cdf->eob_bin_128[ch_i][is_1d], 8, upd); break;
+        case 4: eob = sd.read_symbol(ts.cdf->eob_bin_256[ch_i][is_1d], 9, upd); break;
+        case 5: eob = sd.read_symbol(ts.cdf->eob_bin_512[ch_i], 10, upd); break;
+        default: eob = sd.read_symbol(ts.cdf->eob_bin_1024[ch_i], 11, upd); break;
+        }
+        if (eob > 1) {
+            const int eob_bin = eob - 2;
+            const int hi = sd.read_bool_adapt(ts.cdf->eob_hi_bit[tx_ctx][eob_bin], upd);
+            eob = ((hi | 2) << eob_bin) | static_cast<int>(sd.read_lit(static_cast<unsigned>(eob_bin)));
+        }
+
+        const int sw = 4 << slw, sh = 4 << slh;
+        std::memset(cf, 0, static_cast<size_t>(sw * sh) * sizeof(int32_t));
+        uint8_t tok_map[1024]{};
+        uint16_t nz_list[1024];
+        int nz_cnt = 0;
+
+        auto (*eob_cdf)[3] = ts.cdf->eob_base_tok[tx_ctx];
+        auto (*hi_cdf)[4]  = ts.cdf->br_tok[std::min<int>(td.ctx, 3)][ch_i];
+
+        int dc_tok = 0;
+        if (eob > 0) {
+            uint8_t lev[36][36]{};
+            const uint16_t* scan = scan_tbls_.scan[tx];
+            const int shift_h = slh + 2, mask_h = sh - 1;
+            const int shift_w = slw + 2, mask_w = sw - 1;
+            const int nonsq = (tx >= av1_detail::RTX_4X8) ? 1 : 0;
+            const auto& lo_off = av1_detail::kLoCtxOffsets[nonsq + (tx & nonsq)];
+
+            auto get_rc_xy = [&](int idx, int& x, int& y, int& rc) {
+                if (tx_class == av1_detail::TX_CLASS_2D) {
+                    rc = scan[idx]; x = rc >> shift_h; y = rc & mask_h;
+                } else if (tx_class == av1_detail::TX_CLASS_H) {
+                    x = idx & mask_h; y = idx >> shift_h; rc = idx;
+                } else {
+                    x = idx & mask_w; y = idx >> shift_w; rc = (x << shift_h) | y;
+                }
+            };
+
+            {
+                const int ectx = 1 + (eob > (2 << tx2dszctx) ? 1 : 0) + (eob > (4 << tx2dszctx) ? 1 : 0);
+                const int etok = sd.read_symbol(eob_cdf[ectx], 3, upd);
+                int tok = etok + 1;
+                int x = 0, y = 0, rc = 0;
+                get_rc_xy(eob, x, y, rc);
+                if (etok == 2) {
+                    const int hctx = ((tx_class == av1_detail::TX_CLASS_2D) ? ((x | y) > 1) : (y != 0)) ? 14 : 7;
+                    tok = sd.read_hi_tok(hi_cdf[hctx], upd);
+                }
+                lev[x][y] = static_cast<uint8_t>((std::min(tok, 3) << 6) | std::min(tok, 63));
+                tok_map[rc] = static_cast<uint8_t>(tok);
+                nz_list[nz_cnt++] = static_cast<uint16_t>(rc);
+            }
+
+            auto (*lo_cdf_2d)[4] = ts.cdf->base_tok_2d[tx_ctx];
+            auto (*lo_cdf_1d)[4] = ts.cdf->base_tok_1d[std::min(tx_ctx, 5)];
+            for (int i = eob - 1; i > 0; --i) {
+                int x = 0, y = 0, rc = 0;
+                get_rc_xy(i, x, y, rc);
+                unsigned mag = lev[x][y + 1] + lev[x + 1][y];
+                unsigned hi_mag = 0;
+                unsigned ctx = 0;
+                if (tx_class == av1_detail::TX_CLASS_2D) {
+                    mag += lev[x + 1][y + 1];
+                    hi_mag = mag & 63u;
+                    mag += lev[x][y + 2] + lev[x + 2][y];
+                    ctx = lo_off[std::min(y, 4)][std::min(x, 4)] + (mag > 512u ? 4u : ((mag + 64u) >> 7));
+                } else {
+                    mag += lev[x][y + 2];
+                    hi_mag = mag & 63u;
+                    mag += lev[x][y + 3] + lev[x][y + 4];
+                    ctx = (y > 1 ? 10u : static_cast<unsigned>(y * 5)) + (mag > 512u ? 4u : ((mag + 64u) >> 7));
+                }
+                int tok = sd.read_symbol((tx_class == av1_detail::TX_CLASS_2D) ? lo_cdf_2d[ctx] : lo_cdf_1d[ctx], 4, upd);
+                if (tok == 3) {
+                    const bool far = (tx_class == av1_detail::TX_CLASS_2D) ? ((x | y) > 1) : (y > 0);
+                    const int hctx = (far ? 14 : 7) + (hi_mag > 12u ? 6 : static_cast<int>((hi_mag + 1u) >> 1));
+                    tok = sd.read_hi_tok(hi_cdf[hctx], upd);
+                }
+                lev[x][y] = static_cast<uint8_t>((std::min(tok, 3) << 6) | std::min(tok, 63));
+                if (tok > 0) {
+                    tok_map[rc] = static_cast<uint8_t>(tok);
+                    nz_list[nz_cnt++] = static_cast<uint16_t>(rc);
+                }
+            }
+
+            {
+                unsigned hi_mag = 0;
+                unsigned ctx = 0;
+                if (tx_class != av1_detail::TX_CLASS_2D) {
+                    unsigned mag = lev[0][1] + lev[1][0] + lev[0][2];
+                    hi_mag = mag & 63u;
+                    mag += lev[0][3] + lev[0][4];
+                    ctx = (mag > 512u ? 4u : ((mag + 64u) >> 7));
+                }
+                dc_tok = sd.read_symbol((tx_class == av1_detail::TX_CLASS_2D) ? lo_cdf_2d[0] : lo_cdf_1d[ctx], 4, upd);
+                if (dc_tok == 3) {
+                    if (tx_class == av1_detail::TX_CLASS_2D) {
+                        hi_mag = (lev[0][1] + lev[1][0] + lev[1][1]) & 63u;
+                    }
+                    const int hctx = (hi_mag > 12u ? 6 : static_cast<int>((hi_mag + 1u) >> 1));
+                    dc_tok = sd.read_hi_tok(hi_cdf[hctx], upd);
+                }
+            }
+        } else {
+            const int tok_br = sd.read_symbol(eob_cdf[0], 3, upd);
+            dc_tok = 1 + tok_br;
+            if (tok_br == 2) dc_tok = sd.read_hi_tok(hi_cdf[0], upd);
+        }
+
+        const uint16_t* dq_tbl = ts.dq[seg_id][plane];
+        const uint8_t qm_lvl = (plane == 0) ? cur_hdr_.qm_y : ((plane == 1) ? cur_hdr_.qm_u : cur_hdr_.qm_v);
+        const uint8_t* qm = (cur_hdr_.using_qmatrix && !lossless && txtp < av1_detail::TXTP_IDTX && qm_lvl < 15)
+                          ? qm_tbls_.tbl[qm_lvl][chroma ? 1 : 0][tx] : nullptr;
+        const int dq_shift = std::max(0, static_cast<int>(td.ctx) - 2);
+        const int32_t cf_max = (1 << (seq_.bit_depth + 7)) - 1;
+        uint32_t cul_level = 0;
+        uint8_t dc_sign_lvl = 1u << 6;
+
+        if (dc_tok > 0) {
+            const int dc_sctx = get_dc_sign_ctx(td, a_ctx, l_ctx);
+            const int dc_sign = sd.read_bool_adapt(ts.cdf->dc_sign[ch_i][dc_sctx], upd);
+            dc_sign_lvl = dc_sign ? 0u : (2u << 6);
+            uint32_t tok = static_cast<uint32_t>(dc_tok);
+            if (tok == 15u) tok = (sd.read_golomb() + 15u) & 0xFFFFFu;
+            cul_level += tok;
+            uint32_t dq = dq_tbl[0];
+            if (qm) dq = (dq * qm[0] + 16u) >> 5;
+            uint32_t deq = ((dq * tok) & 0xFFFFFFu) >> dq_shift;
+            deq = std::min<uint32_t>(deq, static_cast<uint32_t>(cf_max + dc_sign));
+            cf[0] = dc_sign ? -static_cast<int32_t>(deq) : static_cast<int32_t>(deq);
+        }
+
+        for (int k = nz_cnt - 1; k >= 0; --k) {
+            const int rc = nz_list[k];
+            const int sign = sd.read_bool();
+            uint32_t tok = tok_map[rc];
+            if (tok == 15u) tok = (sd.read_golomb() + 15u) & 0xFFFFFu;
+            cul_level += tok;
+            uint32_t dq = dq_tbl[1];
+            if (qm) dq = (dq * qm[rc] + 16u) >> 5;
+            uint32_t deq = ((dq * tok) & 0xFFFFFFu) >> dq_shift;
+            deq = std::min<uint32_t>(deq, static_cast<uint32_t>(cf_max + sign));
+            cf[rc] = sign ? -static_cast<int32_t>(deq) : static_cast<int32_t>(deq);
+        }
+
+        out_res_ctx = static_cast<uint8_t>(std::min<uint32_t>(cul_level, 63u) | dc_sign_lvl);
+        return eob;
     }
 
     int decode_mv_comp(av1_detail::Av1CdfContext& cdf, av1_detail::SymbolDecoder& sd,
                        int comp, bool hp, bool upd) const {
-        const int sign = sd.read_symbol(cdf.mv_sign_cdf[comp], 2, upd);
-        const int cls = sd.read_symbol(cdf.mv_class_cdf[comp], 11, upd);
+        const int sign = sd.read_bool_adapt(cdf.mv_sign[comp], upd);
+        const int cls = sd.read_symbol(cdf.mv_class[comp], 11, upd);
         int mag = 0;
         if (cls == 0) {
-            const int d = sd.read_symbol(cdf.mv_class0_bit_cdf[comp], 2, upd);
-            const int fr = cur_hdr_.force_integer_mv ? 3 : sd.read_symbol(cdf.mv_class0_fr_cdf[comp][d], 4, upd);
-            const int hpb = (hp && !cur_hdr_.force_integer_mv) ? sd.read_symbol(cdf.mv_class0_hp_cdf[comp], 2, upd) : 1;
+            const int d = sd.read_bool_adapt(cdf.mv_class0[comp], upd);
+            const int fr = cur_hdr_.force_integer_mv ? 3 : sd.read_symbol(cdf.mv_class0_fp[comp][d], 4, upd);
+            const int hpb = (hp && !cur_hdr_.force_integer_mv) ? sd.read_bool_adapt(cdf.mv_class0_hp[comp], upd) : 1;
             mag = ((d << 3) | (fr << 1) | hpb) + 1;
         } else {
             int d = 0;
-            for (int i = 0; i < cls && i < 10; ++i) d |= sd.read_symbol(cdf.mv_bits_cdf[comp][i], 2, upd) << i;
-            const int fr = cur_hdr_.force_integer_mv ? 3 : sd.read_symbol(cdf.mv_fr_cdf[comp], 4, upd);
-            const int hpb = (hp && !cur_hdr_.force_integer_mv) ? sd.read_symbol(cdf.mv_hp_cdf[comp], 2, upd) : 1;
+            for (int i = 0; i < cls && i < 10; ++i) d |= sd.read_bool_adapt(cdf.mv_classN[comp][i], upd) << i;
+            const int fr = cur_hdr_.force_integer_mv ? 3 : sd.read_symbol(cdf.mv_classN_fp[comp], 4, upd);
+            const int hpb = (hp && !cur_hdr_.force_integer_mv) ? sd.read_bool_adapt(cdf.mv_classN_hp[comp], upd) : 1;
             mag = ((d << 3) | (fr << 1) | hpb) + (1 << (cls + 3)) + 1;
         }
         return sign ? -mag : mag;
     }
 
-    // AV1 Coefficient Block Decoding (txb_skip, eob_pt, coeff_base_eob, coeff_base, coeff_br, sign, golomb)
-    void decode_tx_block(TileState& ts, av1_detail::SymbolDecoder& sd,
-                         int plane, int tx_size, int tx_type,
-                         uint32_t x4, uint32_t y4, int16_t dq_dc, int16_t dq_ac,
-                         uint8_t* dst, ptrdiff_t stride) {
-        const bool upd = !cur_hdr_.disable_cdf_update;
-        const int n = 4 << tx_size; // 4, 8, 16, 32
-        const int n_coefs = n * n;
-        const int pt = (plane == 0) ? 0 : 1;
-        auto& above_nz = (plane == 0) ? ts.above_nz_y : (plane == 1 ? ts.above_nz_u : ts.above_nz_v);
-        auto& left_nz  = (plane == 0) ? ts.left_nz_y  : (plane == 1 ? ts.left_nz_u  : ts.left_nz_v);
-        const uint32_t step4 = 1u << tx_size;
-
-        int skip_ctx = 0;
-        for (uint32_t i = 0; i < step4 && (x4 + i) < above_nz.size(); ++i) skip_ctx += above_nz[x4 + i];
-        for (uint32_t i = 0; i < step4 && (y4 + i) < left_nz.size(); ++i) skip_ctx += left_nz[y4 + i];
-        skip_ctx = std::clamp(skip_ctx, 0, 12);
-
-        if (sd.eof() || sd.read_symbol(ts.cdf->txb_skip_cdf[tx_size][skip_ctx], 2, upd) != 0) {
-            for (uint32_t i = 0; i < step4 && (x4 + i) < above_nz.size(); ++i) above_nz[x4 + i] = 0;
-            for (uint32_t i = 0; i < step4 && (y4 + i) < left_nz.size(); ++i) left_nz[y4 + i] = 0;
-            return;
-        }
-
-        // Decode EOB via eob_pt + eob_extra + extra bits (§5.11.39)
-        int eob_pt = 1;
-        if (tx_size == 0) eob_pt = 1 + sd.read_symbol(ts.cdf->eob_pt_16_cdf[pt][0], 5, upd);
-        else if (tx_size == 1) eob_pt = 1 + sd.read_symbol(ts.cdf->eob_pt_64_cdf[pt][0], 7, upd);
-        else if (tx_size == 2) eob_pt = 1 + sd.read_symbol(ts.cdf->eob_pt_256_cdf[pt][0], 9, upd);
-        else eob_pt = 1 + sd.read_symbol(ts.cdf->eob_pt_1024_cdf[pt], 11, upd);
-
-        int eob = 1;
-        if (eob_pt <= 2) {
-            eob = eob_pt;
-        } else {
-            const int bits = eob_pt - 2;
-            const int eextra = sd.read_symbol(ts.cdf->eob_extra_cdf[tx_size][pt][std::min(bits - 1, 8)], 2, upd);
-            eob = (1 << bits) + (eextra << (bits - 1));
-            for (int b = bits - 2; b >= 0; --b) eob |= sd.read_bool() << b;
-            eob += 1;
-        }
-        eob = std::clamp(eob, 1, n_coefs);
-
-        const auto& scan = vp9_detail::scan_tables().scan[tx_size];
-        int32_t levels[1024]{};
-
-        // Reverse scan for base levels & br levels
-        for (int c = eob - 1; c >= 0; --c) {
-            if (sd.eof()) break;
-            const int pos = scan[static_cast<size_t>(c)];
-            const int r = pos / n, col = pos % n;
-            int lev = 0;
-            if (c == eob - 1) {
-                const int ectx = (c == 0) ? 0 : ((c <= n_coefs / 8) ? 1 : ((c <= n_coefs / 4) ? 2 : 3));
-                lev = 1 + sd.read_symbol(ts.cdf->coeff_base_eob_cdf[tx_size][pt][ectx], 3, upd);
-            } else {
-                int nb_sum = 0;
-                if (col + 1 < n) nb_sum += std::min<int>(3, levels[r * n + col + 1]);
-                if (r + 1 < n) nb_sum += std::min<int>(3, levels[(r + 1) * n + col]);
-                if (col + 1 < n && r + 1 < n) nb_sum += std::min<int>(3, levels[(r + 1) * n + col + 1]);
-                const int bctx = std::clamp((nb_sum + 1) >> 1, 0, 41);
-                lev = sd.read_symbol(ts.cdf->coeff_base_cdf[tx_size][pt][bctx], 4, upd);
-            }
-            if (lev == 3) {
-                const int br_ctx = std::clamp((c == 0) ? 0 : (1 + (c % 20)), 0, 20);
-                for (int idx = 0; idx < 4; ++idx) {
-                    const int k = sd.read_symbol(ts.cdf->coeff_br_cdf[tx_size][pt][br_ctx], 4, upd);
-                    lev += k;
-                    if (k < 3) break;
-                }
-            }
-            levels[pos] = lev;
-        }
-
-        // Forward scan for signs, Golomb remainder, and dequantization
-        int32_t qcoef[1024]{};
-        bool any_nz = false;
-        for (int c = 0; c < eob; ++c) {
-            const int pos = scan[static_cast<size_t>(c)];
-            int32_t lev = levels[pos];
-            if (lev == 0) continue;
-            any_nz = true;
-            const int sign = (c == 0) ? sd.read_symbol(ts.cdf->dc_sign_cdf[pt][0], 2, upd) : sd.read_bool();
-            if (lev >= 15) {
-                lev += static_cast<int32_t>(sd.read_golomb());
-            }
-            const int dq = (c == 0) ? dq_dc : dq_ac;
-            const int32_t deq = static_cast<int32_t>((static_cast<int64_t>(lev) * dq) / ((tx_size == 3) ? 2 : 1));
-            qcoef[pos] = sign ? -deq : deq;
-        }
-
-        const uint8_t nz = any_nz ? 1u : 0u;
-        for (uint32_t i = 0; i < step4 && (x4 + i) < above_nz.size(); ++i) above_nz[x4 + i] = nz;
-        for (uint32_t i = 0; i < step4 && (y4 + i) < left_nz.size(); ++i) left_nz[y4 + i] = nz;
-
-        if (any_nz) {
-            vp9_detail::itxfm_add(dst, stride, qcoef, tx_size, tx_type, cur_hdr_.coded_lossless);
-        }
-    }
-
-    // Motion compensation (single + compound) via shared dsp_ops().mc_bilinear_row
-    static void mc_block(const YuvFrame& ref, uint8_t* dst_y, ptrdiff_t y_stride,
-                         uint8_t* dst_u, uint8_t* dst_v, ptrdiff_t c_stride,
+    static void mc_block(const YuvFrame& ref, uint16_t* dst_y, ptrdiff_t y_stride,
+                         uint16_t* dst_u, uint16_t* dst_v, ptrdiff_t c_stride,
                          uint32_t x0, uint32_t y0, uint32_t bw, uint32_t bh,
-                         int mvx_8th, int mvy_8th, bool compound_avg) {
-        const int mvx16 = mvx_8th * 2;
-        const int mvy16 = mvy_8th * 2;
-        const int ix = static_cast<int>(x0) + (mvx16 >> 4);
-        const int iy = static_cast<int>(y0) + (mvy16 >> 4);
+                         int mvx_8th, int mvy_8th, bool compound_avg, int ss_x, int ss_y) {
+        const int mvx16 = mvx_8th * 2, mvy16 = mvy_8th * 2;
+        const int ix = static_cast<int>(x0) + (mvx16 >> 4), iy = static_cast<int>(y0) + (mvy16 >> 4);
         const int fx = mvx16 & 15, fy = mvy16 & 15;
         const int max_x = std::max(0, static_cast<int>(ref.w) - 1);
         const int max_y = std::max(0, static_cast<int>(ref.h) - 1);
         const ptrdiff_t ry_s = static_cast<ptrdiff_t>(ref.y_stride);
-        uint8_t r0[130], r1[130], tmp[128];
-
         for (uint32_t r = 0; r < bh; ++r) {
             const int sy0 = std::clamp(iy + static_cast<int>(r), 0, max_y);
             const int sy1 = std::clamp(sy0 + 1, 0, max_y);
-            const uint8_t* src0 = ref.y.data() + static_cast<ptrdiff_t>(sy0) * ry_s;
-            const uint8_t* src1 = ref.y.data() + static_cast<ptrdiff_t>(sy1) * ry_s;
-            for (uint32_t c = 0; c <= bw; ++c) {
-                const int sx = std::clamp(ix + static_cast<int>(c), 0, max_x);
-                r0[c] = src0[sx];
-                r1[c] = src1[sx];
-            }
-            uint8_t* out_row = dst_y + static_cast<ptrdiff_t>(r) * y_stride;
-            if (!compound_avg) {
-                dsp_ops().mc_bilinear_row(out_row, r0, r1, bw, fx, fy);
-            } else {
-                dsp_ops().mc_bilinear_row(tmp, r0, r1, bw, fx, fy);
-                for (uint32_t c = 0; c < bw; ++c) {
-                    out_row[c] = static_cast<uint8_t>((static_cast<int>(out_row[c]) + static_cast<int>(tmp[c]) + 1) >> 1);
-                }
+            const uint16_t* s0 = ref.y.data() + static_cast<ptrdiff_t>(sy0) * ry_s;
+            const uint16_t* s1 = ref.y.data() + static_cast<ptrdiff_t>(sy1) * ry_s;
+            uint16_t* out_row = dst_y + static_cast<ptrdiff_t>(r) * y_stride;
+            for (uint32_t c = 0; c < bw; ++c) {
+                const int sx0 = std::clamp(ix + static_cast<int>(c), 0, max_x);
+                const int sx1 = std::clamp(sx0 + 1, 0, max_x);
+                const int t0 = s0[sx0] * (16 - fx) + s0[sx1] * fx;
+                const int t1 = s1[sx0] * (16 - fx) + s1[sx1] * fx;
+                const uint16_t px = static_cast<uint16_t>((t0 * (16 - fy) + t1 * fy + 128) >> 8);
+                out_row[c] = compound_avg ? static_cast<uint16_t>((out_row[c] + px + 1) >> 1) : px;
             }
         }
-
-        const uint32_t cw = std::max(1u, bw >> 1);
-        const uint32_t ch = std::max(1u, bh >> 1);
-        const int cix = static_cast<int>(x0 >> 1) + (mvx16 >> 5);
-        const int ciy = static_cast<int>(y0 >> 1) + (mvy16 >> 5);
-        const int cfx = (mvx16 >> 1) & 15, cfy = (mvy16 >> 1) & 15;
-        const int cmax_x = std::max(0, static_cast<int>((ref.w + 1u) >> 1) - 1);
-        const int cmax_y = std::max(0, static_cast<int>((ref.h + 1u) >> 1) - 1);
+        if (ref.mono || !dst_u || !dst_v) return;
+        const uint32_t cw = std::max(1u, bw >> ss_x), ch = std::max(1u, bh >> ss_y);
+        const int cix = static_cast<int>(x0 >> ss_x) + (mvx16 >> (4 + ss_x));
+        const int ciy = static_cast<int>(y0 >> ss_y) + (mvy16 >> (4 + ss_y));
+        const int cfx = (mvx16 >> ss_x) & 15, cfy = (mvy16 >> ss_y) & 15;
+        const int cmax_x = std::max(0, static_cast<int>((ref.w + ss_x) >> ss_x) - 1);
+        const int cmax_y = std::max(0, static_cast<int>((ref.h + ss_y) >> ss_y) - 1);
         const ptrdiff_t rc_s = static_cast<ptrdiff_t>(ref.c_stride);
-
-        auto mc_c = [&](const std::vector<uint8_t>& rp, uint8_t* cp) {
-            uint8_t cr0[66], cr1[66], ctmp[64];
+        auto mc_c = [&](const std::vector<uint16_t>& rp, uint16_t* cp) {
             for (uint32_t r = 0; r < ch; ++r) {
                 const int sy0 = std::clamp(ciy + static_cast<int>(r), 0, cmax_y);
                 const int sy1 = std::clamp(sy0 + 1, 0, cmax_y);
-                const uint8_t* src0 = rp.data() + static_cast<ptrdiff_t>(sy0) * rc_s;
-                const uint8_t* src1 = rp.data() + static_cast<ptrdiff_t>(sy1) * rc_s;
-                for (uint32_t c = 0; c <= cw; ++c) {
-                    const int sx = std::clamp(cix + static_cast<int>(c), 0, cmax_x);
-                    cr0[c] = src0[sx];
-                    cr1[c] = src1[sx];
-                }
-                uint8_t* out_row = cp + static_cast<ptrdiff_t>(r) * c_stride;
-                if (!compound_avg) {
-                    dsp_ops().mc_bilinear_row(out_row, cr0, cr1, cw, cfx, cfy);
-                } else {
-                    dsp_ops().mc_bilinear_row(ctmp, cr0, cr1, cw, cfx, cfy);
-                    for (uint32_t c = 0; c < cw; ++c) {
-                        out_row[c] = static_cast<uint8_t>((static_cast<int>(out_row[c]) + static_cast<int>(ctmp[c]) + 1) >> 1);
-                    }
+                const uint16_t* s0 = rp.data() + static_cast<ptrdiff_t>(sy0) * rc_s;
+                const uint16_t* s1 = rp.data() + static_cast<ptrdiff_t>(sy1) * rc_s;
+                uint16_t* out_row = cp + static_cast<ptrdiff_t>(r) * c_stride;
+                for (uint32_t c = 0; c < cw; ++c) {
+                    const int sx0 = std::clamp(cix + static_cast<int>(c), 0, cmax_x);
+                    const int sx1 = std::clamp(sx0 + 1, 0, cmax_x);
+                    const int t0 = s0[sx0] * (16 - cfx) + s0[sx1] * cfx;
+                    const int t1 = s1[sx0] * (16 - cfx) + s1[sx1] * cfx;
+                    const uint16_t px = static_cast<uint16_t>((t0 * (16 - cfy) + t1 * cfy + 128) >> 8);
+                    out_row[c] = compound_avg ? static_cast<uint16_t>((out_row[c] + px + 1) >> 1) : px;
                 }
             }
         };
@@ -1838,116 +4338,426 @@ private:
         mc_c(ref.v, dst_v);
     }
 
-    // Decode a leaf coding block (4x4 up to 128x128 in 4px MI coordinates)
-    void decode_block(TileState& ts, av1_detail::SymbolDecoder& sd,
-                      uint32_t r, uint32_t c, uint32_t bw_mi, uint32_t bh_mi) {
-        if (r >= ts.tr1 || c >= ts.tc1) return;
-        const uint32_t bw = bw_mi * 4u;
-        const uint32_t bh = bh_mi * 4u;
-        const uint32_t x0 = c * 4u;
-        const uint32_t y0 = r * 4u;
-        const uint32_t cx0 = x0 >> 1;
-        const uint32_t cy0 = y0 >> 1;
+    void decode_b(TileState& ts, av1_detail::SymbolDecoder& sd,
+                  uint32_t r, uint32_t c, int bs, bool has_tr, bool has_bl) {
+        if (r >= ts.mi_rows || c >= ts.mi_cols) return;
+        const auto& bdim = av1_detail::kBlockDim[bs];
+        const uint32_t bw4 = bdim[0], bh4 = bdim[1];
+        const uint32_t w4 = std::min(bw4, ts.mi_cols - c);
+        const uint32_t h4 = std::min(bh4, ts.mi_rows - r);
+        const int ss_hor = seq_.subsampling_x ? 1 : 0;
+        const int ss_ver = seq_.subsampling_y ? 1 : 0;
+        const uint32_t cbw4 = (bw4 + ss_hor) >> ss_hor;
+        const uint32_t cbh4 = (bh4 + ss_ver) >> ss_ver;
+        const uint32_t cw4 = (w4 + ss_hor) >> ss_hor;
+        const uint32_t ch4 = (h4 + ss_ver) >> ss_ver;
+        const bool has_chroma = !seq_.mono_chrome &&
+                                (bw4 > static_cast<uint32_t>(ss_hor) || (c & 1u) != 0) &&
+                                (bh4 > static_cast<uint32_t>(ss_ver) || (r & 1u) != 0);
+        const uint32_t cr = r >> ss_ver, cc = c >> ss_hor;
         const bool upd = !cur_hdr_.disable_cdf_update;
         const bool is_intra_frame = (cur_hdr_.frame_type == 0 || cur_hdr_.frame_type == 2);
 
-        const bool has_above = (r > ts.tr0);
-        const bool has_left = (c > ts.tc0);
-        const MiInfo* above_mi = has_above ? &(*ts.mi_grid)[static_cast<size_t>(r - 1) * ts.mi_cols + c] : nullptr;
-        const MiInfo* left_mi  = has_left  ? &(*ts.mi_grid)[static_cast<size_t>(r) * ts.mi_cols + (c - 1)] : nullptr;
-
-        MiInfo info{};
-
-        // Skip flag
-        if (!sd.eof()) {
-            const int sctx = (above_mi ? above_mi->skip : 0) + (left_mi ? left_mi->skip : 0);
-            info.skip = static_cast<uint8_t>(sd.read_symbol(ts.cdf->skip_cdf[sctx], 2, upd));
+        int seg_id = 0;
+        int skip = 0;
+        if (cur_hdr_.seg_enabled && cur_hdr_.seg_feat_enabled[seg_id][6]) {
+            skip = 1;
+        } else if (!sd.eof()) {
+            const int sctx = ts.above_skip[c] + ts.left_skip[r];
+            skip = sd.read_bool_adapt(ts.cdf->skip[sctx], upd);
         }
 
-        // CDEF index (coded once per 64x64 unit on first non-skip block)
-        if (seq_.enable_cdef && !cur_hdr_.coded_lossless && !cur_hdr_.allow_intrabc && !info.skip) {
-            const uint32_t cdef_r = y0 >> 6;
-            const uint32_t cdef_c = x0 >> 6;
+        if (!skip && seq_.enable_cdef && !cur_hdr_.coded_lossless && !cur_hdr_.allow_intrabc) {
+            const uint32_t cdef_r = (r * 4u) >> 6;
+            const uint32_t cdef_c = (c * 4u) >> 6;
             if (cdef_r < ts.cdef_rows && cdef_c < ts.cdef_cols) {
                 int8_t& cidx = (*ts.cdef_grid)[static_cast<size_t>(cdef_r) * ts.cdef_cols + cdef_c];
                 if (cidx < 0) {
-                    cidx = (!sd.eof() && cur_hdr_.cdef_bits > 0)
-                         ? static_cast<int8_t>(sd.read_lit(static_cast<unsigned>(cur_hdr_.cdef_bits)))
-                         : 0;
+                    const int8_t v = (!sd.eof() && cur_hdr_.cdef_bits > 0)
+                                   ? static_cast<int8_t>(sd.read_lit(static_cast<unsigned>(cur_hdr_.cdef_bits))) : 0;
+                    cidx = v;
+                    if (bw4 > 16 && cdef_c + 1 < ts.cdef_cols) (*ts.cdef_grid)[static_cast<size_t>(cdef_r) * ts.cdef_cols + cdef_c + 1] = v;
+                    if (bh4 > 16 && cdef_r + 1 < ts.cdef_rows) (*ts.cdef_grid)[static_cast<size_t>(cdef_r + 1) * ts.cdef_cols + cdef_c] = v;
+                    if (bw4 == 32 && bh4 == 32 && cdef_r + 1 < ts.cdef_rows && cdef_c + 1 < ts.cdef_cols)
+                        (*ts.cdef_grid)[static_cast<size_t>(cdef_r + 1) * ts.cdef_cols + cdef_c + 1] = v;
                 }
             }
         }
 
-        // Intra vs Inter
-        bool is_inter = false;
-        if (!is_intra_frame && !sd.eof()) {
-            const int ictx = ((above_mi && above_mi->ref[0] == 0) ? 1 : 0) + ((left_mi && left_mi->ref[0] == 0) ? 2 : 0);
-            is_inter = sd.read_symbol(ts.cdf->is_inter_cdf[ictx], 2, upd) != 0;
-        }
-
-        int angle_delta_y = 0;
-        int angle_delta_uv = 0;
-
-        if (!is_inter) {
-            info.ref[0] = 0; info.ref[1] = 0;
-            if (!sd.eof()) {
-                if (is_intra_frame) {
-                    const int am = above_mi ? (above_mi->mode % 13) : 0;
-                    const int lm = left_mi ? (left_mi->mode % 13) : 0;
-                    info.mode = static_cast<uint8_t>(sd.read_symbol(ts.cdf->kf_y_mode_cdf[am][lm], 13, upd));
-                } else {
-                    const int sg = (bw >= 64 || bh >= 64) ? 3 : ((bw >= 32 || bh >= 32) ? 2 : ((bw >= 16 || bh >= 16) ? 1 : 0));
-                    info.mode = static_cast<uint8_t>(sd.read_symbol(ts.cdf->y_mode_cdf[sg], 13, upd));
+        const uint32_t sb_mask = seq_.use_128x128 ? 31u : 15u;
+        if (((r | c) & sb_mask) == 0) {
+            const int sb_bs = seq_.use_128x128 ? av1_detail::BS_128x128 : av1_detail::BS_64x64;
+            if (cur_hdr_.delta_q_present && (bs != sb_bs || !skip) && !sd.eof()) {
+                int dq = sd.read_symbol(ts.cdf->delta_q, 4, upd);
+                if (dq == 3) {
+                    const unsigned nb = 1u + sd.read_lit(3);
+                    dq = static_cast<int>(sd.read_lit(nb)) + 1 + (1 << nb);
                 }
-                if (info.mode >= 1 && info.mode <= 8 && std::min(bw, bh) >= 8 && !sd.eof()) {
-                    angle_delta_y = sd.read_symbol(ts.cdf->angle_delta_cdf[info.mode - 1], 7, upd) - 3;
+                if (dq != 0) {
+                    const int sgn = sd.read_bool();
+                    dq = av1_detail::apply_sign_bool(dq, sgn) * (1 << cur_hdr_.delta_q_res);
                 }
-                if (!seq_.mono_chrome && !sd.eof()) {
-                    const int uv_sym = sd.read_symbol(ts.cdf->uv_mode_cdf[0][info.mode % 13], 13, upd);
-                    info.uv_mode = static_cast<uint8_t>(uv_sym % 13);
-                    if (info.uv_mode >= 1 && info.uv_mode <= 8 && std::min(bw, bh) >= 16 && !sd.eof()) {
-                        angle_delta_uv = sd.read_symbol(ts.cdf->angle_delta_cdf[info.uv_mode - 1], 7, upd) - 3;
+                ts.last_qidx = std::clamp(ts.last_qidx + dq, 1, 255);
+                update_dq_tables(ts, ts.last_qidx);
+
+                if (cur_hdr_.delta_lf_present) {
+                    const int nlfs = cur_hdr_.delta_lf_multi ? (seq_.mono_chrome ? 2 : 4) : 1;
+                    for (int i = 0; i < nlfs; ++i) {
+                        int dlf = sd.read_symbol(ts.cdf->delta_lf[i + (cur_hdr_.delta_lf_multi ? 1 : 0)], 4, upd);
+                        if (dlf == 3) {
+                            const unsigned nb = 1u + sd.read_lit(3);
+                            dlf = static_cast<int>(sd.read_lit(nb)) + 1 + (1 << nb);
+                        }
+                        if (dlf != 0) {
+                            const int sgn = sd.read_bool();
+                            dlf = av1_detail::apply_sign_bool(dlf, sgn) * (1 << cur_hdr_.delta_lf_res);
+                        }
+                        ts.last_delta_lf[i] = static_cast<int8_t>(std::clamp<int>(ts.last_delta_lf[i] + dlf, -63, 63));
                     }
                 }
             }
-        } else {
-            // Inter reference selection (single / compound) & MV decoding
-            bool is_comp = false;
-            if (cur_hdr_.reference_select && std::min(bw, bh) >= 8 && !sd.eof()) {
-                is_comp = sd.read_symbol(ts.cdf->comp_mode_cdf[2], 2, upd) != 0;
-            }
-            if (!is_comp) {
-                int b0 = sd.eof() ? 0 : sd.read_symbol(ts.cdf->single_ref_cdf[0][0], 2, upd);
-                if (!b0) {
-                    int b1 = sd.eof() ? 0 : sd.read_symbol(ts.cdf->single_ref_cdf[0][1], 2, upd);
-                    info.ref[0] = b1 ? 2 : 1; // LAST2 : LAST
+        }
+
+        bool is_intra = true;
+        if (!is_intra_frame && !sd.eof()) {
+            const bool have_t = (r > ts.tr0), have_l = (c > ts.tc0);
+            const MiInfo* above_mi = have_t ? &(*ts.mi_grid)[static_cast<size_t>(r - 1) * ts.mi_cols + c] : nullptr;
+            const MiInfo* left_mi  = have_l ? &(*ts.mi_grid)[static_cast<size_t>(r) * ts.mi_cols + (c - 1)] : nullptr;
+            int ictx = 0;
+            const int ai = (above_mi && above_mi->ref[0] == 0) ? 1 : 0;
+            const int li = (left_mi && left_mi->ref[0] == 0) ? 1 : 0;
+            if (have_l && have_t) { ictx = ai + li; if (ictx == 2) ictx = 3; }
+            else if (have_l) ictx = li * 2;
+            else if (have_t) ictx = ai * 2;
+            is_intra = (sd.read_bool_adapt(ts.cdf->intra[ictx], upd) == 0);
+        } else if (cur_hdr_.allow_intrabc && !sd.eof()) {
+            is_intra = (sd.read_bool_adapt(ts.cdf->intrabc, upd) == 0);
+        }
+
+        MiInfo info{};
+        info.skip = static_cast<uint8_t>(skip);
+
+        if (is_intra) {
+            int y_mode = av1_detail::DC_PRED;
+            int y_angle = 0;
+            int uv_mode = av1_detail::DC_PRED;
+            int uv_angle = 0;
+            int cfl_alpha[2] = { 0, 0 };
+            int pal_sz[2] = { 0, 0 };
+            uint16_t pal_y[8]{}, pal_u[8]{}, pal_v[8]{};
+            std::vector<uint8_t> pal_idx_y, pal_idx_uv;
+
+            if (!sd.eof()) {
+                if (is_intra_frame) {
+                    const int actx = av1_detail::kIntraModeCtx[ts.above_mode[c] % 13];
+                    const int lctx = av1_detail::kIntraModeCtx[ts.left_mode[r] % 13];
+                    y_mode = sd.read_symbol(ts.cdf->kf_y_mode[actx][lctx], 13, upd);
                 } else {
-                    int b2 = sd.eof() ? 0 : sd.read_symbol(ts.cdf->single_ref_cdf[0][2], 2, upd);
-                    info.ref[0] = b2 ? 7 : 4; // ALTREF : GOLDEN
+                    y_mode = sd.read_symbol(ts.cdf->y_mode[av1_detail::kYModeSizeCtx[bs]], 13, upd);
                 }
-                info.ref[1] = 0;
-            } else {
-                info.ref[0] = 1; // LAST
-                int cb = sd.eof() ? 0 : sd.read_symbol(ts.cdf->comp_ref_cdf[0], 2, upd);
-                info.ref[1] = cb ? 7 : 4; // ALTREF : GOLDEN
+                if (bdim[2] + bdim[3] >= 2 && y_mode >= av1_detail::V_PRED && y_mode <= av1_detail::D67_PRED) {
+                    y_angle = sd.read_symbol(ts.cdf->angle_delta[y_mode - av1_detail::V_PRED], 7, upd) - 3;
+                }
+                if (has_chroma) {
+                    const bool cfl_allowed = cur_hdr_.seg_lossless[seg_id]
+                        ? (cbw4 == 1 && cbh4 == 1)
+                        : ((av1_detail::kCflAllowedMask & (1u << bs)) != 0);
+                    uv_mode = sd.read_symbol(ts.cdf->uv_mode[cfl_allowed ? 1 : 0][y_mode], cfl_allowed ? 14 : 13, upd);
+                    if (uv_mode == av1_detail::CFL_PRED) {
+                        const int sgn = sd.read_symbol(ts.cdf->cfl_sign, 8, upd) + 1;
+                        const int su = sgn / 3, sv = sgn % 3;
+                        if (su) {
+                            const int ctx = (su == 2 ? 3 : 0) + sv;
+                            const int a = sd.read_symbol(ts.cdf->cfl_alpha[ctx], 16, upd) + 1;
+                            cfl_alpha[0] = (su & 1) ? -a : a;
+                        }
+                        if (sv) {
+                            const int ctx = (sv == 2 ? 3 : 0) + su;
+                            const int a = sd.read_symbol(ts.cdf->cfl_alpha[ctx], 16, upd) + 1;
+                            cfl_alpha[1] = (sv & 1) ? -a : a;
+                        }
+                    } else if (bdim[2] + bdim[3] >= 2 && uv_mode >= av1_detail::V_PRED && uv_mode <= av1_detail::D67_PRED) {
+                        uv_angle = sd.read_symbol(ts.cdf->angle_delta[uv_mode - av1_detail::V_PRED], 7, upd) - 3;
+                    }
+                }
+
+                if (cur_hdr_.allow_screen_content && std::max(bw4, bh4) <= 16 && bw4 + bh4 >= 4) {
+                    const int sz_ctx = bdim[2] + bdim[3] - 2;
+                    if (y_mode == av1_detail::DC_PRED) {
+                        const int pctx = (ts.above_pal_y[c] > 0 ? 1 : 0) + (ts.left_pal_y[r] > 0 ? 1 : 0);
+                        if (sd.read_bool_adapt(ts.cdf->pal_y[sz_ctx][pctx], upd)) {
+                            pal_sz[0] = 2 + sd.read_symbol(ts.cdf->pal_sz[0][sz_ctx], 7, upd);
+                            for (int i = 0; i < pal_sz[0]; ++i) pal_y[i] = static_cast<uint16_t>(sd.read_lit(seq_.bit_depth));
+                        }
+                    }
+                    if (has_chroma && uv_mode == av1_detail::DC_PRED) {
+                        const int pctx = (pal_sz[0] > 0) ? 1 : 0;
+                        if (sd.read_bool_adapt(ts.cdf->pal_uv[pctx], upd)) {
+                            pal_sz[1] = 2 + sd.read_symbol(ts.cdf->pal_sz[1][sz_ctx], 7, upd);
+                            for (int i = 0; i < pal_sz[1]; ++i) pal_u[i] = static_cast<uint16_t>(sd.read_lit(seq_.bit_depth));
+                            const int delta_enc = sd.read_bool();
+                            if (delta_enc) {
+                                const int bits = 1 + static_cast<int>(sd.read_lit(2));
+                                pal_v[0] = static_cast<uint16_t>(sd.read_lit(seq_.bit_depth));
+                                const int mask = (1 << seq_.bit_depth) - 1;
+                                for (int i = 1; i < pal_sz[1]; ++i) {
+                                    int d = static_cast<int>(sd.read_lit(static_cast<unsigned>(bits)));
+                                    if (d && sd.read_bool()) d = -d;
+                                    pal_v[i] = static_cast<uint16_t>((pal_v[i - 1] + d) & mask);
+                                }
+                            } else {
+                                for (int i = 0; i < pal_sz[1]; ++i) pal_v[i] = static_cast<uint16_t>(sd.read_lit(seq_.bit_depth));
+                            }
+                        }
+                    }
+                }
+
+                if (y_mode == av1_detail::DC_PRED && pal_sz[0] == 0 &&
+                    std::max(bdim[2], bdim[3]) <= 3 && seq_.enable_filter_intra) {
+                    if (sd.read_bool_adapt(ts.cdf->use_filter_intra[bs - av1_detail::BS_32x32], upd)) {
+                        y_mode = av1_detail::FILTER_PRED;
+                        y_angle = sd.read_symbol(ts.cdf->filter_intra, 5, upd);
+                    }
+                }
+
+                auto read_pal_map = [&](int pl_idx, int ncolors, int pw, int ph, std::vector<uint8_t>& out_idx) {
+                    out_idx.assign(static_cast<size_t>(pw) * ph, 0);
+                    out_idx[0] = static_cast<uint8_t>(sd.read_ns(static_cast<uint32_t>(ncolors)));
+                    for (int d = 1; d < pw + ph - 1; ++d) {
+                        const int y0 = std::max(0, d - pw + 1);
+                        const int y1 = std::min(d, ph - 1);
+                        for (int y = y0; y <= y1; ++y) {
+                            const int x = d - y;
+                            int scores[8]{};
+                            if (x > 0) scores[out_idx[static_cast<size_t>(y) * pw + x - 1]] += 2;
+                            if (y > 0) scores[out_idx[static_cast<size_t>(y - 1) * pw + x]] += 2;
+                            if (x > 0 && y > 0) scores[out_idx[static_cast<size_t>(y - 1) * pw + x - 1]] += 1;
+                            int order[8];
+                            for (int i = 0; i < ncolors; ++i) order[i] = i;
+                            std::stable_sort(order, order + ncolors, [&](int a, int b) { return scores[a] > scores[b]; });
+                            const int top_s = scores[order[0]];
+                            const int sec_s = (ncolors > 1) ? scores[order[1]] : 0;
+                            int ctx = 0;
+                            if (top_s == 5) ctx = 4;
+                            else if (top_s == 4) ctx = 3;
+                            else if (top_s == 3) ctx = 2;
+                            else if (top_s == 2) ctx = (sec_s == 2) ? 1 : 0;
+                            const int sym = sd.read_symbol(ts.cdf->color_map[pl_idx][ncolors - 2][ctx], ncolors, upd);
+                            out_idx[static_cast<size_t>(y) * pw + x] = static_cast<uint8_t>(order[sym]);
+                        }
+                    }
+                };
+                if (pal_sz[0] > 0) read_pal_map(0, pal_sz[0], static_cast<int>(w4 * 4), static_cast<int>(h4 * 4), pal_idx_y);
+                if (has_chroma && pal_sz[1] > 0) read_pal_map(1, pal_sz[1], static_cast<int>(cw4 * 4), static_cast<int>(ch4 * 4), pal_idx_uv);
             }
 
-            // Spatial MV predictor from above/left
+            int tx = av1_detail::TX_4X4;
+            int uv_tx = av1_detail::TX_4X4;
+            if (!cur_hdr_.seg_lossless[seg_id]) {
+                tx = av1_detail::kMaxTxForBs[bs][0];
+                uv_tx = seq_.mono_chrome ? static_cast<int>(av1_detail::TX_4X4) : static_cast<int>(av1_detail::kMaxTxForBs[bs][pixel_layout()]);
+                const auto* td = &av1_detail::kTxfmDim[tx];
+                if (cur_hdr_.tx_mode == 2 && td->max_l > 0 && !sd.eof()) {
+                    const int tctx = (ts.left_tx[r] >= td->lh ? 1 : 0) + (ts.above_tx[c] >= td->lw ? 1 : 0);
+                    const int max_depth = std::min<int>(td->max_l, 2);
+                    int depth = sd.read_symbol(ts.cdf->txsz[td->max_l - 1][tctx], max_depth + 1, upd);
+                    while (depth-- > 0) {
+                        tx = td->sub;
+                        td = &av1_detail::kTxfmDim[tx];
+                    }
+                }
+            }
+
+            const auto& td = av1_detail::kTxfmDim[tx];
+            const auto& uv_td = av1_detail::kTxfmDim[uv_tx];
+            const ptrdiff_t ys = static_cast<ptrdiff_t>(ts.cur->y_stride);
+            const ptrdiff_t cs_s = static_cast<ptrdiff_t>(ts.cur->c_stride);
+            int32_t cf[1024];
+
+            auto is_sm_mode = [](int m) {
+                return m == av1_detail::SMOOTH_PRED || m == av1_detail::SMOOTH_V_PRED || m == av1_detail::SMOOTH_H_PRED;
+            };
+            const bool y_is_sm = is_sm_mode(ts.above_mode[c]) || is_sm_mode(ts.left_mode[r]);
+            const bool blk_has_tr = (r > ts.tr0) && (c + bw4 < ts.tc1) &&
+                                    (ts.decoded_mi[static_cast<size_t>(r - 1) * ts.mi_cols + (c + bw4)] != 0);
+            const bool blk_has_bl = (c > ts.tc0) && (r + bh4 < ts.tr1) &&
+                                    (ts.decoded_mi[static_cast<size_t>(r + bh4) * ts.mi_cols + (c - 1)] != 0);
+            (void)has_tr; (void)has_bl;
+
+            for (uint32_t init_y = 0; init_y < h4; init_y += 16u) {
+                const uint32_t sub_h4 = std::min(h4, init_y + 16u);
+                const uint32_t sub_ch4 = std::min(ch4, (init_y + 16u) >> ss_ver);
+                for (uint32_t init_x = 0; init_x < w4; init_x += 16u) {
+                    const uint32_t sub_w4 = std::min(w4, init_x + 16u);
+                    const uint32_t sub_cw4 = std::min(cw4, (init_x + 16u) >> ss_hor);
+                    const bool sb_has_tr = (init_x + 16u < w4) ? true : (init_y > 0 ? false : blk_has_tr);
+                    const bool sb_has_bl = (init_x > 0) ? false : ((init_y + 16u < h4) ? true : blk_has_bl);
+
+                    if (pal_sz[0] > 0 && init_x == 0 && init_y == 0) {
+                        for (uint32_t py = 0; py < h4 * 4; ++py)
+                            for (uint32_t px = 0; px < w4 * 4; ++px)
+                                ts.cur->y[(r * 4 + py) * ts.cur->y_stride + c * 4 + px] = pal_y[pal_idx_y[py * (w4 * 4) + px]];
+                    }
+
+                    for (uint32_t ty = init_y; ty < sub_h4; ty += td.h) {
+                        for (uint32_t tx_x = init_x; tx_x < sub_w4; tx_x += td.w) {
+                            const uint32_t br = r + ty, bc = c + tx_x;
+                            if (pal_sz[0] == 0) {
+                                const bool tb_tr = !((ty > init_y || !sb_has_tr) && (tx_x + td.w >= sub_w4));
+                                const bool tb_bl = !((tx_x > init_x) || (!sb_has_bl && ty + td.h >= sub_h4));
+                                av1_detail::predict_intra_block(
+                                    ts.cur->y.data(), ys,
+                                    static_cast<int>(bc), static_cast<int>(br),
+                                    static_cast<int>(ts.tc0), static_cast<int>(ts.tr0),
+                                    static_cast<int>(ts.tc1), static_cast<int>(ts.tr1),
+                                    td.w, td.h, y_mode, y_angle, tb_tr, tb_bl,
+                                    y_is_sm, seq_.enable_intra_edge_filter,
+                                    static_cast<int>((ts.mi_cols - bc) * 4u),
+                                    static_cast<int>((ts.mi_rows - br) * 4u),
+                                    seq_.bit_depth);
+                            }
+                            if (!skip) {
+                                int txtp = 0;
+                                uint8_t cf_ctx = 0x40;
+                                const int eob = decode_coefs(ts, sd, &ts.above_lcoef[bc], &ts.left_lcoef[br],
+                                                             tx, bs, seg_id, true, 0, y_mode, y_angle, uv_mode,
+                                                             cf, txtp, cf_ctx);
+                                const uint32_t uw = std::min<uint32_t>(td.w, ts.mi_cols - bc);
+                                const uint32_t uh = std::min<uint32_t>(td.h, ts.mi_rows - br);
+                                for (uint32_t i = 0; i < uw; ++i) ts.above_lcoef[bc + i] = cf_ctx;
+                                for (uint32_t i = 0; i < uh; ++i) ts.left_lcoef[br + i] = cf_ctx;
+                                if (eob >= 0) {
+                                    uint16_t* dst = ts.cur->y.data() + static_cast<ptrdiff_t>(br * 4) * ys + bc * 4;
+                                    av1_detail::av1_itxfm_add(dst, ys, cf, eob, tx, txtp, seq_.bit_depth);
+                                }
+                            } else {
+                                for (uint32_t i = 0; i < td.w; ++i) ts.above_lcoef[bc + i] = 0x40;
+                                for (uint32_t i = 0; i < td.h; ++i) ts.left_lcoef[br + i] = 0x40;
+                            }
+                        }
+                    }
+
+                    if (!has_chroma) continue;
+
+                    const uint32_t base_cr = (r & ~static_cast<uint32_t>(ss_ver)) >> ss_ver;
+                    const uint32_t base_cc = (c & ~static_cast<uint32_t>(ss_hor)) >> ss_hor;
+                    const uint32_t tile_cr0 = ts.tr0 >> ss_ver, tile_cc0 = ts.tc0 >> ss_hor;
+                    const uint32_t tile_cr1 = (ts.tr1 + ss_ver) >> ss_ver, tile_cc1 = (ts.tc1 + ss_hor) >> ss_hor;
+                    const uint32_t mi_crows = (ts.mi_rows + ss_ver) >> ss_ver;
+                    const uint32_t mi_ccols = (ts.mi_cols + ss_hor) >> ss_hor;
+
+                    if (uv_mode == av1_detail::CFL_PRED && init_x == 0 && init_y == 0) {
+                        int16_t ac[32 * 32]{};
+                        const uint32_t y_bx = c & ~static_cast<uint32_t>(ss_hor);
+                        const uint32_t y_by = r & ~static_cast<uint32_t>(ss_ver);
+                        const uint16_t* y_src = ts.cur->y.data() + static_cast<ptrdiff_t>(y_by * 4) * ys + y_bx * 4;
+                        const int fur_r = static_cast<int>(((cw4 << ss_hor) + td.w - 1u) & ~(td.w - 1u));
+                        const int fur_b = static_cast<int>(((ch4 << ss_ver) + td.h - 1u) & ~(td.h - 1u));
+                        av1_detail::cfl_compute_ac(ac, y_src, ys,
+                                                   static_cast<int>(cbw4) - (fur_r >> ss_hor),
+                                                   static_cast<int>(cbh4) - (fur_b >> ss_ver),
+                                                   static_cast<int>(cbw4 * 4), static_cast<int>(cbh4 * 4),
+                                                   ss_hor, ss_ver);
+                        for (int pl = 0; pl < 2; ++pl) {
+                            uint16_t* plane_ptr = (pl == 0) ? ts.cur->u.data() : ts.cur->v.data();
+                            uint16_t* dst = plane_ptr + static_cast<ptrdiff_t>(base_cr * 4) * cs_s + base_cc * 4;
+                            av1_detail::cfl_predict_plane(dst, cs_s,
+                                                          static_cast<int>(base_cc), static_cast<int>(base_cr),
+                                                          static_cast<int>(tile_cc0), static_cast<int>(tile_cr0),
+                                                          static_cast<int>(tile_cc1), static_cast<int>(tile_cr1),
+                                                          static_cast<int>(cbw4), static_cast<int>(cbh4),
+                                                          ac, cfl_alpha[pl], seq_.bit_depth);
+                        }
+                    } else if (pal_sz[1] > 0 && init_x == 0 && init_y == 0) {
+                        for (uint32_t py = 0; py < ch4 * 4; ++py) {
+                            for (uint32_t px = 0; px < cw4 * 4; ++px) {
+                                const uint8_t idx = pal_idx_uv[py * (cw4 * 4) + px];
+                                ts.cur->u[(base_cr * 4 + py) * ts.cur->c_stride + base_cc * 4 + px] = pal_u[idx];
+                                ts.cur->v[(base_cr * 4 + py) * ts.cur->c_stride + base_cc * 4 + px] = pal_v[idx];
+                            }
+                        }
+                    }
+
+                    for (int pl = 0; pl < 2; ++pl) {
+                        uint16_t* plane_ptr = (pl == 0) ? ts.cur->u.data() : ts.cur->v.data();
+                        for (uint32_t ty = init_y >> ss_ver; ty < sub_ch4; ty += uv_td.h) {
+                            for (uint32_t tx_x = init_x >> ss_hor; tx_x < sub_cw4; tx_x += uv_td.w) {
+                                const uint32_t cbr = base_cr + ty, cbc = base_cc + tx_x;
+                                if (uv_mode != av1_detail::CFL_PRED && pal_sz[1] == 0) {
+                                    const bool tb_tr = !((ty > (init_y >> ss_ver) || !sb_has_tr) && (tx_x + uv_td.w >= sub_cw4));
+                                    const bool tb_bl = !((tx_x > (init_x >> ss_hor)) || (!sb_has_bl && ty + uv_td.h >= sub_ch4));
+                                    av1_detail::predict_intra_block(
+                                        plane_ptr, cs_s,
+                                        static_cast<int>(cbc), static_cast<int>(cbr),
+                                        static_cast<int>(tile_cc0), static_cast<int>(tile_cr0),
+                                        static_cast<int>(tile_cc1), static_cast<int>(tile_cr1),
+                                        uv_td.w, uv_td.h, uv_mode, uv_angle, tb_tr, tb_bl,
+                                        false, seq_.enable_intra_edge_filter,
+                                        static_cast<int>((mi_ccols - cbc) * 4u),
+                                        static_cast<int>((mi_crows - cbr) * 4u),
+                                        seq_.bit_depth);
+                                }
+                                if (!skip) {
+                                    int txtp = 0;
+                                    uint8_t cf_ctx = 0x40;
+                                    const int eob = decode_coefs(ts, sd, &ts.above_ccoef[pl][cbc], &ts.left_ccoef[pl][cbr],
+                                                                 uv_tx, bs, seg_id, true, 1 + pl, y_mode, y_angle, uv_mode,
+                                                                 cf, txtp, cf_ctx);
+                                    const uint32_t uw = std::min<uint32_t>(uv_td.w, mi_ccols - cbc);
+                                    const uint32_t uh = std::min<uint32_t>(uv_td.h, mi_crows - cbr);
+                                    for (uint32_t i = 0; i < uw; ++i) ts.above_ccoef[pl][cbc + i] = cf_ctx;
+                                    for (uint32_t i = 0; i < uh; ++i) ts.left_ccoef[pl][cbr + i] = cf_ctx;
+                                    if (eob >= 0) {
+                                        uint16_t* dst = plane_ptr + static_cast<ptrdiff_t>(cbr * 4) * cs_s + cbc * 4;
+                                        av1_detail::av1_itxfm_add(dst, cs_s, cf, eob, uv_tx, txtp, seq_.bit_depth);
+                                    }
+                                } else {
+                                    for (uint32_t i = 0; i < uv_td.w; ++i) ts.above_ccoef[pl][cbc + i] = 0x40;
+                                    for (uint32_t i = 0; i < uv_td.h; ++i) ts.left_ccoef[pl][cbr + i] = 0x40;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            const uint8_t ym_nofilt = static_cast<uint8_t>((y_mode == av1_detail::FILTER_PRED) ? av1_detail::DC_PRED : y_mode);
+            for (uint32_t i = 0; i < bw4 && (c + i) < ts.above_mode.size(); ++i) {
+                ts.above_mode[c + i] = ym_nofilt;
+                ts.above_skip[c + i] = static_cast<uint8_t>(skip);
+                ts.above_tx[c + i] = static_cast<int8_t>(td.lw);
+                ts.above_pal_y[c + i] = static_cast<uint8_t>(pal_sz[0]);
+            }
+            for (uint32_t i = 0; i < bh4 && (r + i) < ts.left_mode.size(); ++i) {
+                ts.left_mode[r + i] = ym_nofilt;
+                ts.left_skip[r + i] = static_cast<uint8_t>(skip);
+                ts.left_tx[r + i] = static_cast<int8_t>(td.lh);
+                ts.left_pal_y[r + i] = static_cast<uint8_t>(pal_sz[0]);
+            }
+            info.mode = ym_nofilt;
+            info.uv_mode = static_cast<uint8_t>(uv_mode);
+            info.tx_size = static_cast<uint8_t>(tx);
+        } else {
+            const bool have_t = (r > ts.tr0), have_l = (c > ts.tc0);
+            const MiInfo* above_mi = have_t ? &(*ts.mi_grid)[static_cast<size_t>(r - 1) * ts.mi_cols + c] : nullptr;
+            const MiInfo* left_mi  = have_l ? &(*ts.mi_grid)[static_cast<size_t>(r) * ts.mi_cols + (c - 1)] : nullptr;
+            bool is_comp = false;
+            if (cur_hdr_.reference_select && std::min(bw4, bh4) >= 2 && !sd.eof()) {
+                is_comp = sd.read_bool_adapt(ts.cdf->comp[2], upd) != 0;
+            }
+            info.ref[0] = 1; info.ref[1] = is_comp ? 4 : 0;
             int16_t pred_x = 0, pred_y = 0;
             if (left_mi && left_mi->ref[0] > 0) { pred_x = left_mi->mv_x[0]; pred_y = left_mi->mv_y[0]; }
             else if (above_mi && above_mi->ref[0] > 0) { pred_x = above_mi->mv_x[0]; pred_y = above_mi->mv_y[0]; }
-
-            const bool is_new = !sd.eof() && (sd.read_symbol(ts.cdf->newmv_cdf[0], 2, upd) == 0);
-            const bool is_zero = !is_new && !sd.eof() && (sd.read_symbol(ts.cdf->zeromv_cdf[0], 2, upd) == 0);
+            const bool is_new = !sd.eof() && (sd.read_bool_adapt(ts.cdf->newmv[0], upd) == 0);
+            const bool is_zero = !is_new && !sd.eof() && (sd.read_bool_adapt(ts.cdf->globalmv[0], upd) == 0);
             for (int ri = 0; ri < (is_comp ? 2 : 1); ++ri) {
-                if (is_zero) {
-                    info.mv_x[ri] = 0; info.mv_y[ri] = 0;
-                } else if (!is_new) {
-                    info.mv_x[ri] = pred_x; info.mv_y[ri] = pred_y;
-                } else {
+                if (is_zero) { info.mv_x[ri] = 0; info.mv_y[ri] = 0; }
+                else if (!is_new) { info.mv_x[ri] = pred_x; info.mv_y[ri] = pred_y; }
+                else {
                     int dvx = 0, dvy = 0;
                     if (!sd.eof()) {
-                        const int joint = sd.read_symbol(ts.cdf->mv_joint_cdf, 4, upd);
+                        const int joint = sd.read_symbol(ts.cdf->mv_joint, 4, upd);
                         if (joint >= 2) dvy = decode_mv_comp(*ts.cdf, sd, 0, cur_hdr_.allow_hp_mv, upd);
                         if (joint == 1 || joint == 3) dvx = decode_mv_comp(*ts.cdf, sd, 1, cur_hdr_.allow_hp_mv, upd);
                     }
@@ -1955,119 +4765,32 @@ private:
                     info.mv_y[ri] = static_cast<int16_t>(std::clamp<int>(pred_y + dvy, -16384, 16383));
                 }
             }
-
-            // Motion Compensation via dsp_ops().mc_bilinear_row
             const ptrdiff_t ys = static_cast<ptrdiff_t>(ts.cur->y_stride);
             const ptrdiff_t cs_s = static_cast<ptrdiff_t>(ts.cur->c_stride);
-            uint8_t* dy = ts.cur->y.data() + static_cast<ptrdiff_t>(y0) * ys + static_cast<ptrdiff_t>(x0);
-            uint8_t* du = ts.cur->u.data() + static_cast<ptrdiff_t>(cy0) * cs_s + static_cast<ptrdiff_t>(cx0);
-            uint8_t* dv = ts.cur->v.data() + static_cast<ptrdiff_t>(cy0) * cs_s + static_cast<ptrdiff_t>(cx0);
+            uint16_t* dy = ts.cur->y.data() + static_cast<ptrdiff_t>(r * 4) * ys + c * 4;
+            uint16_t* du = seq_.mono_chrome ? nullptr : (ts.cur->u.data() + static_cast<ptrdiff_t>(cr * 4) * cs_s + cc * 4);
+            uint16_t* dv = seq_.mono_chrome ? nullptr : (ts.cur->v.data() + static_cast<ptrdiff_t>(cr * 4) * cs_s + cc * 4);
             bool wrote = false;
             for (int ri = 0; ri < (is_comp ? 2 : 1); ++ri) {
                 const uint8_t slot = cur_hdr_.ref_idx[(info.ref[ri] - 1) & 7] & 7u;
                 const YuvFrame& rf = ref_pool_[slot];
                 if (rf.w > 0 && rf.h > 0 && !rf.y.empty()) {
-                    mc_block(rf, dy, ys, du, dv, cs_s, x0, y0, bw, bh, info.mv_x[ri], info.mv_y[ri], wrote);
+                    mc_block(rf, dy, ys, du, dv, cs_s, c * 4u, r * 4u, bw4 * 4u, bh4 * 4u,
+                             info.mv_x[ri], info.mv_y[ri], wrote, ss_hor, ss_ver);
                     wrote = true;
                 }
             }
-            if (!wrote) {
-                av1_detail::predict_intra_block(ts.cur->y.data(), ts.cur->y_stride, x0, y0,
-                                                std::min(bw, 64u), std::min(bh, 64u), 0, ts.cur->w, ts.cur->h);
+            for (uint32_t i = 0; i < bw4 && (c + i) < ts.above_skip.size(); ++i) ts.above_skip[c + i] = static_cast<uint8_t>(skip);
+            for (uint32_t i = 0; i < bh4 && (r + i) < ts.left_skip.size(); ++i) ts.left_skip[r + i] = static_cast<uint8_t>(skip);
+        }
+
+        for (uint32_t rr = r; rr < std::min(r + bh4, ts.mi_rows); ++rr)
+            for (uint32_t cc_i = c; cc_i < std::min(c + bw4, ts.mi_cols); ++cc_i) {
+                (*ts.mi_grid)[static_cast<size_t>(rr) * ts.mi_cols + cc_i] = info;
+                ts.decoded_mi[static_cast<size_t>(rr) * ts.mi_cols + cc_i] = 1;
             }
-        }
-
-        // Transform size (4x4, 8x8, 16x16, 32x32)
-        int max_tx = 0;
-        const uint32_t min_dim = std::min(bw, bh);
-        if (min_dim >= 32) max_tx = 3;
-        else if (min_dim >= 16) max_tx = 2;
-        else if (min_dim >= 8) max_tx = 1;
-        else max_tx = 0;
-
-        int tx_size = max_tx;
-        if (cur_hdr_.tx_mode == 0) {
-            tx_size = 0;
-        } else if (cur_hdr_.tx_mode == 2 && !info.skip && max_tx > 0 && !sd.eof()) {
-            const int tctx = ((above_mi ? above_mi->tx_size : max_tx) + (left_mi ? left_mi->tx_size : max_tx) > max_tx) ? 1 : 0;
-            if (max_tx == 1) tx_size = sd.read_symbol(ts.cdf->tx_size_8x8_cdf[tctx], 2, upd);
-            else if (max_tx == 2) tx_size = sd.read_symbol(ts.cdf->tx_size_16x16_cdf[tctx], 3, upd);
-            else tx_size = sd.read_symbol(ts.cdf->tx_size_32x32_cdf[tctx], 4, upd);
-        }
-        info.tx_size = static_cast<uint8_t>(tx_size);
-
-        // Quantization
-        const int16_t q_ydc = vp9_detail::dc_qlookup(cur_hdr_.base_q + cur_hdr_.dq_ydc);
-        const int16_t q_yac = vp9_detail::ac_qlookup(cur_hdr_.base_q);
-        const int16_t q_udc = vp9_detail::dc_qlookup(cur_hdr_.base_q + cur_hdr_.dq_udc);
-        const int16_t q_uac = vp9_detail::ac_qlookup(cur_hdr_.base_q + cur_hdr_.dq_uac);
-        const int16_t q_vdc = vp9_detail::dc_qlookup(cur_hdr_.base_q + cur_hdr_.dq_vdc);
-        const int16_t q_vac = vp9_detail::ac_qlookup(cur_hdr_.base_q + cur_hdr_.dq_vac);
-
-        // Reconstruct luma transform blocks (predict + residual inverse transform)
-        const uint32_t tx_px = 4u << tx_size;
-        const ptrdiff_t ys = static_cast<ptrdiff_t>(ts.cur->y_stride);
-        const ptrdiff_t cs_s = static_cast<ptrdiff_t>(ts.cur->c_stride);
-        for (uint32_t ty = 0; ty < bh; ty += tx_px) {
-            for (uint32_t tx = 0; tx < bw; tx += tx_px) {
-                const uint32_t px = x0 + tx;
-                const uint32_t py = y0 + ty;
-                if (!is_inter) {
-                    const bool has_tr = (tx + tx_px < bw) || (ty == 0);
-                    av1_detail::predict_intra_block(ts.cur->y.data(), ts.cur->y_stride,
-                                                    px, py, tx_px, tx_px, info.mode,
-                                                    ts.cur->w, ts.cur->h, has_tr, false, angle_delta_y);
-                }
-                if (!info.skip) {
-                    uint8_t* dst = ts.cur->y.data() + static_cast<ptrdiff_t>(py) * ys + static_cast<ptrdiff_t>(px);
-                    decode_tx_block(ts, sd, 0, tx_size, vp9_detail::DCT_DCT, px >> 2, py >> 2, q_ydc, q_yac, dst, ys);
-                }
-            }
-        }
-
-        // Reconstruct chroma (U, V) blocks (4:2:0)
-        if (!seq_.mono_chrome && ((bw >= 8 && bh >= 8) || ((x0 & 4u) == 0 && (y0 & 4u) == 0))) {
-            const uint32_t cw = std::max(4u, bw >> 1);
-            const uint32_t ch = std::max(4u, bh >> 1);
-            int uv_tx = std::min(tx_size, 2);
-            while ((4u << uv_tx) > std::min(cw, ch) && uv_tx > 0) --uv_tx;
-            const uint32_t uv_px = 4u << uv_tx;
-            for (int p = 1; p <= 2; ++p) {
-                uint8_t* plane_ptr = (p == 1) ? ts.cur->u.data() : ts.cur->v.data();
-                const int16_t qdc = (p == 1) ? q_udc : q_vdc;
-                const int16_t qac = (p == 1) ? q_uac : q_vac;
-                for (uint32_t ty = 0; ty < ch; ty += uv_px) {
-                    for (uint32_t tx = 0; tx < cw; tx += uv_px) {
-                        const uint32_t px = (cx0 & ~3u) + tx;
-                        const uint32_t py = (cy0 & ~3u) + ty;
-                        if (px + uv_px > ts.cur->c_stride || py + uv_px > (ts.cur->u.size() / ts.cur->c_stride)) continue;
-                        if (!is_inter) {
-                            av1_detail::predict_intra_block(plane_ptr, ts.cur->c_stride,
-                                                            px, py, uv_px, uv_px, info.uv_mode,
-                                                            ts.cur->w >> 1, ts.cur->h >> 1, true, false, angle_delta_uv);
-                        }
-                        if (!info.skip) {
-                            uint8_t* dst = plane_ptr + static_cast<ptrdiff_t>(py) * cs_s + static_cast<ptrdiff_t>(px);
-                            decode_tx_block(ts, sd, p, uv_tx, vp9_detail::DCT_DCT, px >> 2, py >> 2, qdc, qac, dst, cs_s);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Update partition contexts & MI grid
-        const uint8_t amask = part_mask_for_dim(bw);
-        const uint8_t lmask = part_mask_for_dim(bh);
-        for (uint32_t i = 0; i < bw_mi && (c + i) < ts.mi_cols; ++i) ts.above_part[c + i] = amask;
-        for (uint32_t i = 0; i < bh_mi && (r + i) < ts.mi_rows; ++i) ts.left_part[r + i] = lmask;
-        for (uint32_t rr = r; rr < std::min(r + bh_mi, ts.mi_rows); ++rr) {
-            for (uint32_t cc = c; cc < std::min(c + bw_mi, ts.mi_cols); ++cc) {
-                (*ts.mi_grid)[static_cast<size_t>(rr) * ts.mi_cols + cc] = info;
-            }
-        }
     }
 
-    // AV1 §7.15 CDEF Directional Deringing Filter over 64x64 units (8x8 luma, 4x4 chroma)
     void apply_cdef() {
         bool any_active = false;
         const int n_cdef = 1 << cur_hdr_.cdef_bits;
@@ -2080,13 +4803,15 @@ private:
         }
         if (!any_active) return;
 
-        const std::vector<uint8_t> src_y = cur_frame_.y;
-        const std::vector<uint8_t> src_u = cur_frame_.u;
-        const std::vector<uint8_t> src_v = cur_frame_.v;
+        const std::vector<uint16_t> src_y = cur_frame_.y;
+        const std::vector<uint16_t> src_u = cur_frame_.u;
+        const std::vector<uint16_t> src_v = cur_frame_.v;
         const ptrdiff_t ys = static_cast<ptrdiff_t>(cur_frame_.y_stride);
         const ptrdiff_t cs_s = static_cast<ptrdiff_t>(cur_frame_.c_stride);
-        const uint32_t cw = (cur_frame_.w + 1u) >> 1;
-        const uint32_t ch = (cur_frame_.h + 1u) >> 1;
+        const int ss_x = seq_.subsampling_x ? 1 : 0;
+        const int ss_y = seq_.subsampling_y ? 1 : 0;
+        const uint32_t cw = (cur_frame_.w + ss_x) >> ss_x;
+        const uint32_t ch = (cur_frame_.h + ss_y) >> ss_y;
         const uint32_t cdef_cols = (cur_frame_.w + 63u) >> 6;
         const uint32_t cdef_rows = (cur_frame_.h + 63u) >> 6;
 
@@ -2101,31 +4826,60 @@ private:
                 const int uv_sec = cur_hdr_.cdef_uv_sec[ci];
                 if (y_pri == 0 && y_sec == 0 && uv_pri == 0 && uv_sec == 0) continue;
 
-                const uint32_t y_base = br * 64u;
-                const uint32_t x_base = bc * 64u;
+                const uint32_t y_base = br * 64u, x_base = bc * 64u;
                 for (uint32_t y = y_base; y < std::min(y_base + 64u, cur_frame_.h); y += 8u) {
                     for (uint32_t x = x_base; x < std::min(x_base + 64u, cur_frame_.w); x += 8u) {
-                        int var = 0;
-                        int dir = 2;
+                        int var = 0, dir = 2;
                         if (x + 8u <= cur_frame_.w && y + 8u <= cur_frame_.h) {
-                            dir = av1_detail::cdef_find_dir(src_y.data() + static_cast<ptrdiff_t>(y) * ys + static_cast<ptrdiff_t>(x),
-                                                            ys, var);
+                            dir = av1_detail::cdef_find_dir(src_y.data() + static_cast<ptrdiff_t>(y) * ys + x, ys, seq_.bit_depth, var);
                         }
-                        const int adj_y_pri = (y_pri > 0)
-                            ? ((y_pri * (4 + std::min(var >> 6, 12)) + 8) >> 4) : 0;
+                        const int adj_y_pri = (y_pri > 0) ? ((y_pri * (4 + std::min(var >> 6, 12)) + 8) >> 4) : 0;
                         if (adj_y_pri > 0 || y_sec > 0) {
                             av1_detail::cdef_filter_block(src_y.data(), ys, cur_frame_.y.data(), ys,
                                                           x, y, cur_frame_.w, cur_frame_.h, 8, 8,
-                                                          adj_y_pri, y_sec, dir, cur_hdr_.cdef_damping);
+                                                          adj_y_pri, y_sec, dir, cur_hdr_.cdef_damping, seq_.bit_depth);
                         }
                         if (!seq_.mono_chrome && (uv_pri > 0 || uv_sec > 0)) {
+                            const uint32_t ubw = 8u >> ss_x, ubh = 8u >> ss_y;
+                            const int uv_damp = std::max(2, cur_hdr_.cdef_damping - 1);
                             av1_detail::cdef_filter_block(src_u.data(), cs_s, cur_frame_.u.data(), cs_s,
-                                                          x >> 1, y >> 1, cw, ch, 4, 4,
-                                                          uv_pri, uv_sec, dir, std::max(2, cur_hdr_.cdef_damping - 1));
+                                                          x >> ss_x, y >> ss_y, cw, ch, ubw, ubh,
+                                                          uv_pri, uv_sec, dir, uv_damp, seq_.bit_depth);
                             av1_detail::cdef_filter_block(src_v.data(), cs_s, cur_frame_.v.data(), cs_s,
-                                                          x >> 1, y >> 1, cw, ch, 4, 4,
-                                                          uv_pri, uv_sec, dir, std::max(2, cur_hdr_.cdef_damping - 1));
+                                                          x >> ss_x, y >> ss_y, cw, ch, ubw, ubh,
+                                                          uv_pri, uv_sec, dir, uv_damp, seq_.bit_depth);
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    void apply_lr() {
+        for (int p = 0; p < (seq_.mono_chrome ? 1 : 3); ++p) {
+            if (cur_hdr_.lr_type[p] == av1_detail::LR_NONE || lr_units_[p].empty()) continue;
+            const int p_ss_x = (p > 0 && seq_.subsampling_x) ? 1 : 0;
+            const int p_ss_y = (p > 0 && seq_.subsampling_y) ? 1 : 0;
+            const int pw = static_cast<int>((cur_frame_.w + p_ss_x) >> p_ss_x);
+            const int ph = static_cast<int>((cur_frame_.h + p_ss_y) >> p_ss_y);
+            const ptrdiff_t stride = static_cast<ptrdiff_t>((p == 0) ? cur_frame_.y_stride : cur_frame_.c_stride);
+            std::vector<uint16_t>& dst_vec = (p == 0) ? cur_frame_.y : ((p == 1) ? cur_frame_.u : cur_frame_.v);
+            const std::vector<uint16_t> src_vec = dst_vec;
+            const int usz = 1 << cur_hdr_.lr_unit_size_log2[p > 0 ? 1 : 0];
+            const int nr = static_cast<int>(lr_rows_[p]), nc = static_cast<int>(lr_cols_[p]);
+
+            for (int ur = 0; ur < nr; ++ur) {
+                const int y0 = ur * usz;
+                const int y1 = (ur + 1 == nr) ? ph : std::min(ph, (ur + 1) * usz);
+                for (int uc = 0; uc < nc; ++uc) {
+                    const auto& lr = lr_units_[p][static_cast<size_t>(ur) * nc + uc];
+                    if (lr.type == av1_detail::LR_NONE) continue;
+                    const int x0 = uc * usz;
+                    const int x1 = (uc + 1 == nc) ? pw : std::min(pw, (uc + 1) * usz);
+                    if (lr.type == av1_detail::LR_WIENER) {
+                        av1_detail::apply_wiener_unit(src_vec.data(), dst_vec.data(), stride, pw, ph, x0, y0, x1, y1, lr, seq_.bit_depth);
+                    } else if (lr.type == av1_detail::LR_SGRPROJ) {
+                        av1_detail::apply_sgr_unit(src_vec.data(), dst_vec.data(), stride, pw, ph, x0, y0, x1, y1, lr, seq_.bit_depth);
                     }
                 }
             }
@@ -2140,18 +4894,104 @@ private:
         out.pts_us = pkt.pts_us;
         out.duration_us = pkt.duration_us;
         out.rgba.resize(static_cast<size_t>(f.w) * f.h * 4u);
-        yuv420p_to_rgba(f.y.data(), f.y_stride, f.u.data(), f.c_stride, f.v.data(), f.c_stride,
-                        f.w, f.h, f.cs, out.rgba.data());
+
+        const int shift = f.bit_depth - 8;
+        const int rnd = (shift > 0) ? (1 << (shift - 1)) : 0;
+        auto to8 = [&](uint16_t v) -> int32_t {
+            return std::clamp<int32_t>((static_cast<int32_t>(v) + rnd) >> shift, 0, 255);
+        };
+
+        if (f.mono) {
+            for (uint32_t y = 0; y < f.h; ++y) {
+                const uint16_t* yr = f.y.data() + static_cast<size_t>(y) * f.y_stride;
+                uint8_t* dst = out.rgba.data() + static_cast<size_t>(y) * f.w * 4u;
+                for (uint32_t x = 0; x < f.w; ++x) {
+                    int32_t g = to8(yr[x]);
+                    if (!f.full_range) g = std::clamp<int32_t>(((g - 16) * 298 + 128) >> 8, 0, 255);
+                    dst[x * 4 + 0] = static_cast<uint8_t>(g);
+                    dst[x * 4 + 1] = static_cast<uint8_t>(g);
+                    dst[x * 4 + 2] = static_cast<uint8_t>(g);
+                    dst[x * 4 + 3] = 255;
+                }
+            }
+            return true;
+        }
+
+        const int ss_x = f.subsampling_x ? 1 : 0;
+        const int ss_y = f.subsampling_y ? 1 : 0;
+        const bool is_identity = (f.mc == 0);
+        const bool is_bt709 = (f.mc == 1);
+        const bool is_bt2020 = (f.mc == 9 || f.mc == 10);
+
+        for (uint32_t y = 0; y < f.h; ++y) {
+            const uint16_t* yr = f.y.data() + static_cast<size_t>(y) * f.y_stride;
+            const uint16_t* ur = f.u.data() + static_cast<size_t>(y >> ss_y) * f.c_stride;
+            const uint16_t* vr = f.v.data() + static_cast<size_t>(y >> ss_y) * f.c_stride;
+            uint8_t* dst = out.rgba.data() + static_cast<size_t>(y) * f.w * 4u;
+            for (uint32_t x = 0; x < f.w; ++x) {
+                const int32_t yv = to8(yr[x]);
+                const int32_t uv = to8(ur[x >> ss_x]);
+                const int32_t vv = to8(vr[x >> ss_x]);
+                int32_t r = 0, g = 0, b = 0;
+                if (is_identity) {
+                    g = yv; b = uv; r = vv;
+                } else if (f.full_range) {
+                    const int32_t d = uv - 128, e = vv - 128;
+                    if (is_bt709) {
+                        r = yv + ((403 * e + 128) >> 8);
+                        g = yv - (( 48 * d + 120 * e + 128) >> 8);
+                        b = yv + ((475 * d + 128) >> 8);
+                    } else if (is_bt2020) {
+                        r = yv + ((377 * e + 128) >> 8);
+                        g = yv - (( 42 * d + 146 * e + 128) >> 8);
+                        b = yv + ((482 * d + 128) >> 8);
+                    } else {
+                        r = yv + ((359 * e + 128) >> 8);
+                        g = yv - (( 88 * d + 183 * e + 128) >> 8);
+                        b = yv + ((454 * d + 128) >> 8);
+                    }
+                } else {
+                    const int32_t c = (yv - 16) * 298;
+                    const int32_t d = uv - 128, e = vv - 128;
+                    if (is_bt709) {
+                        r = (c + 459 * e + 128) >> 8;
+                        g = (c -  55 * d - 136 * e + 128) >> 8;
+                        b = (c + 541 * d + 128) >> 8;
+                    } else if (is_bt2020) {
+                        r = (c + 430 * e + 128) >> 8;
+                        g = (c -  48 * d - 167 * e + 128) >> 8;
+                        b = (c + 549 * d + 128) >> 8;
+                    } else {
+                        r = (c + 409 * e + 128) >> 8;
+                        g = (c - 100 * d - 208 * e + 128) >> 8;
+                        b = (c + 516 * d + 128) >> 8;
+                    }
+                }
+                dst[x * 4 + 0] = clamp_u8(r);
+                dst[x * 4 + 1] = clamp_u8(g);
+                dst[x * 4 + 2] = clamp_u8(b);
+                dst[x * 4 + 3] = 255;
+            }
+        }
         return true;
     }
 
     StreamInfo stream_;
+    bool has_container_colr_ = false;
+    uint8_t cont_cp_ = 2, cont_tc_ = 2, cont_mc_ = 2;
+    bool cont_full_range_ = false;
+
     SeqHeader seq_;
     FrameHdr cur_hdr_;
     YuvFrame cur_frame_;
     bool frame_open_ = false;
     std::vector<MiInfo> mi_grid_;
     std::vector<int8_t> cdef_grid_;
+    std::vector<av1_detail::LrUnit> lr_units_[3];
+    uint32_t lr_cols_[3]{}, lr_rows_[3]{};
+
+    av1_detail::Av1QmTables qm_tbls_;
+    av1_detail::Av1ScanTables scan_tbls_;
     std::unique_ptr<av1_detail::Av1CdfContext> frame_cdf_;
     std::unique_ptr<av1_detail::Av1CdfContext> saved_cdf_;
     std::unique_ptr<av1_detail::Av1CdfContext> tile_cdf_;
