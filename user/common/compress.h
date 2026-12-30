@@ -1,4 +1,4 @@
-// Freestanding Zstandard (RFC 8878), DEFLATE/zlib (RFC 1950/1951), and LZO1X compressors
+// Freestanding Zstandard (RFC 8878), DEFLATE/zlib (RFC 1950/1951), LZO1X, and LZ4 block compressors
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -1019,6 +1019,110 @@ private:
     Vec<Token>    tokens_{};
     Vec<uint32_t> head_{}, prev_{};
     uint32_t      base_ = 1u;
+};
+
+// Fast freestanding LZ4 raw block compressor (zero heap allocations; ideal for 4-64 KiB pages/blocks).
+class Lz4Compressor {
+public:
+    size_t compress(const uint8_t* src, size_t size, uint8_t* dst, size_t dst_cap) {
+        if (!src || !dst || size == 0u || dst_cap == 0u) return 0u;
+        if (size > 65535u) return 0u; // 16-bit hash positions cover up to 64 KiB blocks
+        __builtin_memset(hash_, 0, sizeof(hash_));
+
+        size_t sp = 0u, anchor = 0u, dp = 0u;
+        const size_t mf_limit = size >= 12u ? size - 12u : 0u;
+        const size_t match_limit = size >= 5u ? size - 5u : 0u;
+
+        auto emit_len = [&](size_t len) -> bool {
+            while (len >= 255u) {
+                if (dp >= dst_cap) return false;
+                dst[dp++] = 255u;
+                len -= 255u;
+            }
+            if (dp >= dst_cap) return false;
+            dst[dp++] = static_cast<uint8_t>(len);
+            return true;
+        };
+
+        if (size >= 13u) {
+            hash_[hash4(src)] = 1u; // store 1-based offset so 0 means empty
+            sp = 1u;
+            size_t step = 1u;
+            size_t miss_cnt = 1u << 6;
+            while (sp < mf_limit) {
+                const uint32_t h = hash4(src + sp);
+                const uint16_t entry = hash_[h];
+                hash_[h] = static_cast<uint16_t>(sp + 1u);
+                if (entry == 0u) {
+                    sp += step;
+                    if (++miss_cnt >= (1u << 6)) step = miss_cnt >> 6;
+                    continue;
+                }
+                const size_t ref = static_cast<size_t>(entry - 1u);
+                const size_t dist = sp - ref;
+                if (dist == 0u || dist > 65535u || abi::rd_le32(src + ref) != abi::rd_le32(src + sp)) {
+                    sp += step;
+                    if (++miss_cnt >= (1u << 6)) step = miss_cnt >> 6;
+                    continue;
+                }
+                // Extend match backward into anchor if possible.
+                size_t mref = ref;
+                while (sp > anchor && mref > 0u && src[sp - 1u] == src[mref - 1u]) {
+                    --sp;
+                    --mref;
+                }
+                // Extend match forward up to match_limit (keep last 5 bytes as literals per LZ4 spec).
+                size_t mlen = 4u;
+                while (sp + mlen < match_limit && src[mref + mlen] == src[sp + mlen]) ++mlen;
+
+                const size_t lit_len = sp - anchor;
+                const size_t ml_code = mlen - 4u;
+                if (dp >= dst_cap) return 0u;
+                const uint8_t tok = static_cast<uint8_t>(
+                    ((lit_len < 15u ? lit_len : 15u) << 4) | (ml_code < 15u ? ml_code : 15u));
+                dst[dp++] = tok;
+                if (lit_len >= 15u && !emit_len(lit_len - 15u)) return 0u;
+                if (lit_len > dst_cap - dp) return 0u;
+                if (lit_len) {
+                    __builtin_memcpy(dst + dp, src + anchor, lit_len);
+                    dp += lit_len;
+                }
+                if (dst_cap - dp < 2u) return 0u;
+                abi::wr_le16(dst + dp, static_cast<uint16_t>(sp - mref));
+                dp += 2u;
+                if (ml_code >= 15u && !emit_len(ml_code - 15u)) return 0u;
+
+                sp += mlen;
+                anchor = sp;
+                step = 1u;
+                miss_cnt = 1u << 6;
+                if (sp >= mf_limit) break;
+                hash_[hash4(src + sp - 2u)] = static_cast<uint16_t>(sp - 1u);
+            }
+        }
+
+        // Emit final literals sequence (no offset/match).
+        const size_t last_lit = size - anchor;
+        if (dp >= dst_cap) return 0u;
+        dst[dp++] = static_cast<uint8_t>((last_lit < 15u ? last_lit : 15u) << 4);
+        if (last_lit >= 15u && !emit_len(last_lit - 15u)) return 0u;
+        if (last_lit > dst_cap - dp) return 0u;
+        if (last_lit) {
+            __builtin_memcpy(dst + dp, src + anchor, last_lit);
+            dp += last_lit;
+        }
+        return dp;
+    }
+
+private:
+    static constexpr uint32_t kHashBits = 12u;
+    static constexpr uint32_t kHashSize = 1u << kHashBits;
+
+    static uint32_t hash4(const uint8_t* p) {
+        return (abi::rd_le32(p) * 2654435761u) >> (32u - kHashBits);
+    }
+
+    uint16_t hash_[kHashSize]{};
 };
 
 } // namespace usr

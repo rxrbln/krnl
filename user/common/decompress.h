@@ -1408,4 +1408,57 @@ inline bool decompress_zstd(const uint8_t* src, size_t src_len,
     return true;
 }
 
+// Standard LZ4 raw block decompressor (bounds-checked, supports overlapping RLE matches).
+inline bool decompress_lz4(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_cap, size_t* out_len) {
+    if ((!src && src_len) || (!dst && dst_cap)) return false;
+    size_t sp = 0u, dp = 0u;
+    while (sp < src_len) {
+        const uint8_t tok = src[sp++];
+        size_t lit_len = static_cast<size_t>(tok >> 4);
+        if (lit_len == 15u) {
+            uint8_t s = 0u;
+            do {
+                if (sp >= src_len) return false;
+                s = src[sp++];
+                if (lit_len > dst_cap - dp) return false;
+                lit_len += s;
+            } while (s == 255u);
+        }
+        if (lit_len > src_len - sp || lit_len > dst_cap - dp) return false;
+        if (lit_len) {
+            __builtin_memcpy(dst + dp, src + sp, lit_len);
+            sp += lit_len;
+            dp += lit_len;
+        }
+        if (sp == src_len) break; // final sequence ends after literals
+        if (src_len - sp < 2u) return false;
+        const size_t offset = abi::rd_le16(src + sp);
+        sp += 2u;
+        if (offset == 0u || offset > dp) return false;
+
+        size_t match_len = static_cast<size_t>(tok & 0x0Fu) + 4u;
+        if ((tok & 0x0Fu) == 15u) {
+            uint8_t s = 0u;
+            do {
+                if (sp >= src_len) return false;
+                s = src[sp++];
+                if (match_len > dst_cap - dp) return false;
+                match_len += s;
+            } while (s == 255u);
+        }
+        if (match_len > dst_cap - dp) return false;
+        const size_t ref = dp - offset;
+        if (offset >= 8u) {
+            size_t i = 0u;
+            for (; i + 8u <= match_len; i += 8u) __builtin_memcpy(dst + dp + i, dst + ref + i, 8u);
+            for (; i < match_len; ++i) dst[dp + i] = dst[ref + i];
+        } else {
+            for (size_t i = 0u; i < match_len; ++i) dst[dp + i] = dst[ref + i];
+        }
+        dp += match_len;
+    }
+    if (out_len) *out_len = dp;
+    return true;
+}
+
 } // namespace usr

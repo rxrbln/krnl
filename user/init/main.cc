@@ -1282,6 +1282,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         {"usb-serial-srv", abi::kCapConsole | abi::kCapServer, -1, "/dev/ttyUSBctl"},
         {"smb-srv",  abi::kCapServer, -1, "/dev/smb"},
         {"loop-srv", abi::kCapServer, -1, "/dev/loop.ctl"},
+        {"zram-srv", abi::kCapServer, -1, "/dev/zram.ctl"},
     };
 
     // Parse kernel command line early so tmpfs-srv knows whether to mount at "/" or "/tmp".

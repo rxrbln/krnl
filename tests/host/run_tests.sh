@@ -187,6 +187,8 @@ fi
 built usb_lan tests/host/usb-lan/build.sh && check usb_lan objs/host/usb-lan/usb_lan_test
 # USB serial bridges (CDC-ACM, FTDI, CP210x, CH340/CH341, PL2303) against simulated devices
 built usb_serial tests/host/usb-serial/build.sh && check usb_serial objs/host/usb-serial/usb_serial_test
+# Shared LZ4 codec and userspace compressed RAM swap store (zram-srv)
+built zram tests/host/zram-test/build.sh && check zram objs/host/zram-test/zram_test
 # 3D of the Raspberry Pi 0 to 3: compiler, packets, jobs and pictures on models of the V3D and its QPUs
 for t in qpu cg cl job; do
     sel vc4_$t && check vc4_$t sh gpu/drivers/bcm-vc4/test/run_$t.sh

@@ -563,6 +563,24 @@ void swap_slot_release(uint32_t slot) {
     if (--g_swap.slot_refs[slot] == 0) {
         if (g_swap.used_slots > 0) --g_swap.used_slots;
         if (slot < g_swap.alloc_hint) g_swap.alloc_hint = slot;
+        // Fire-and-forget inline TRIM/discard so zram-srv (and SSD swap) immediately reclaim freed slots.
+        if (g_swap.backed_block && !g_swap.detached && !g_swap.probing) {
+            ServiceEndpoint* svc = swap_service();
+            if (svc && svc->cap > svc->used() + 2u) {
+                abi::IpcMsg& msg = svc->at(svc->tail);
+                msg = abi::IpcMsg{};
+                msg.req_id = 0; // no waiter; server reply is ignored by wake_req_waiters
+                msg.op = static_cast<uint32_t>(abi::OpCode::kWrite);
+                msg.fid = g_swap.server_fid;
+                msg.file_offset = abi::kBlkDiscard;
+                msg.len = sizeof(abi::BlkDiscardRange);
+                static_assert(sizeof(abi::BlkDiscardRange) <= sizeof(msg.data));
+                const abi::BlkDiscardRange range{static_cast<uint64_t>(slot) * g_boot->page_size, g_boot->page_size};
+                __builtin_memcpy(msg.data, &range, sizeof(range));
+                ++svc->tail;
+                wake_service_waiters(g_swap.svc_idx);
+            }
+        }
     }
 }
 

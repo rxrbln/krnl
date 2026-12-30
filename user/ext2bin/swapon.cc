@@ -55,7 +55,8 @@ extern "C" int main(int argc, char** argv) {
         fprintf(stderr, "swapon: invalid size '%s'\n", argv[2]);
         return 1;
     }
-    const bool is_blk = strncmp(path, "/dev/blk", 8) == 0;
+    const bool is_blk = strncmp(path, "/dev/blk", 8) == 0 || strncmp(path, "/dev/zram", 9) == 0 ||
+                        strncmp(path, "/dev/loop", 9) == 0;
     const int fd = open(path, O_RDWR | (is_blk ? O_EXCL : 0));
     if (fd < 0) {
         fprintf(stderr, "swapon: open %s failed (errno=%d)\n", path, errno);

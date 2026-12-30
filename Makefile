@@ -667,6 +667,7 @@ USER_ELFS := \
 	$(USER_DIR)/cons-srv.elf \
 	$(USER_DIR)/blk-srv.elf \
 	$(USER_DIR)/loop-srv.elf \
+	$(USER_DIR)/zram-srv.elf \
 	$(USER_DIR)/net-srv.elf \
 	$(USER_DIR)/tmpfs-srv.elf \
 	$(USER_DIR)/usb-srv.elf \
@@ -1940,6 +1941,11 @@ $(USER_DIR)/loop-srv.elf: blk/loop-srv/main.cc user/common/stop.h blk/blk-srv/pa
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c blk/loop-srv/main.cc -o $(USER_DIR)/loop-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/loop-srv.o $(USER_DIR)/blk_partitions.o $(USER_LIB)
+
+$(USER_DIR)/zram-srv.elf: blk/zram-srv/main.cc blk/zram-srv/zram_store.h user/common/compress.h user/common/decompress.h user/common/stop.h user/common/mem.h user/common/klog.h user/common/ring_client.h user/common/shm_map.h user/common/vec.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk/zram-srv -c blk/zram-srv/main.cc -o $(USER_DIR)/zram-srv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/zram-srv.o $(USER_LIB)
 
 # Network drivers: net/drivers/<name>/driver.cc
 NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem sunhme tulip amic-mace next-mb8795 x68k-neptune intel-82596 davicom-dm9000 ioc3-eth tg3 bnx2 sky2 atl1c ath9k rtl8822ce orinoco sun8i-emac bcmgenet cadence-gem brcmfmac dwmac-starfive $(USB_NET_DRVS) $(USB_WWAN_DRVS)
