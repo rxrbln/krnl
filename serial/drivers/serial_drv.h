@@ -27,6 +27,7 @@ struct SerialDev {
     uint32_t irq = 0;     // receive interrupt, 0 without one
     uint32_t io_port = 0; // PC I/O port, 0 for a memory mapped port
     bool absent = false;  // found by its address only, nothing answered there
+    uint32_t overruns = 0; // times the port reported that received bytes were lost
 
     Tx (*tx)(SerialDev* self, uint8_t c) = nullptr;
     bool (*rx)(SerialDev* self, uint8_t* out) = nullptr;

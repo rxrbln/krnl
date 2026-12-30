@@ -41,6 +41,12 @@ struct Ns16550 : SerialDev {
         asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(v)), "Nd"(static_cast<uint16_t>(io_port + reg)));
 #endif
     }
+    // The line status; reading it clears the overrun.
+    uint32_t status() {
+        const uint32_t lsr = rd(hw::kUartLsr);
+        if (!gone(lsr) && (lsr & hw::kUartLsrOe)) ++overruns;
+        return lsr;
+    }
     // All bits set: no device drives the bus.
     bool gone(uint32_t v) const { return v == (base && layout.wide ? 0xFFFFFFFFu : 0xFFu); }
     void set_ier() const { wr(hw::kUartIer, hw::kUartIerRx | (tx_wanted ? hw::kUartIerThre : 0u) | layout.ier_keep); }
@@ -49,7 +55,7 @@ struct Ns16550 : SerialDev {
 Tx ns_tx(SerialDev* self, uint8_t c) {
     auto* d = static_cast<Ns16550*>(self);
     if (d->room == 0) {
-        const uint32_t lsr = d->rd(hw::kUartLsr);
+        const uint32_t lsr = d->status();
         if (d->gone(lsr)) return Tx::kGone;
         if (!(lsr & hw::kUartLsrThre)) return Tx::kBusy;
         d->room = d->burst;
@@ -61,7 +67,7 @@ Tx ns_tx(SerialDev* self, uint8_t c) {
 
 bool ns_rx(SerialDev* self, uint8_t* out) {
     auto* d = static_cast<Ns16550*>(self);
-    const uint32_t lsr = d->rd(hw::kUartLsr);
+    const uint32_t lsr = d->status();
     if (d->gone(lsr) || !(lsr & hw::kUartLsrDr)) return false;
     *out = static_cast<uint8_t>(d->rd(hw::kUartRbr));
     return true;

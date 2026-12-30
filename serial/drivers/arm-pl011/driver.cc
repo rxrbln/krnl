@@ -9,6 +9,7 @@ namespace {
 
 constexpr uint32_t kDr = 0x00u, kFr = 0x18u, kImsc = 0x38u;
 constexpr uint32_t kFrTxFull = 1u << 5, kFrRxEmpty = 1u << 4, kImscRx = (1u << 4) | (1u << 6), kImscTx = 1u << 5;
+constexpr uint32_t kDrOverrun = 1u << 11;
 
 struct Pl011 : SerialDev {
     uintptr_t base = 0;
@@ -28,7 +29,9 @@ bool pl_rx(SerialDev* self, uint8_t* out) {
     auto* d = static_cast<Pl011*>(self);
     const uint32_t fr = d->reg(kFr);
     if (fr == 0xFFFFFFFFu || (fr & kFrRxEmpty)) return false;
-    *out = static_cast<uint8_t>(d->reg(kDr));
+    const uint32_t dr = d->reg(kDr);
+    if (dr & kDrOverrun) ++d->overruns;
+    *out = static_cast<uint8_t>(dr);
     return true;
 }
 

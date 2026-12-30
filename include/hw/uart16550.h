@@ -25,7 +25,7 @@ inline constexpr uint8_t kUartFcrStart = kUartFcrEnable | kUartFcrClearRx | kUar
 inline constexpr uint8_t kUartLcr5 = 0x00, kUartLcr8 = 0x03, kUartLcrStop2 = 0x04, kUartLcrParity = 0x08, kUartLcrEven = 0x10, kUartLcrDlab = 0x80;
 inline constexpr uint8_t kUartMcrDtr = 0x01, kUartMcrRts = 0x02, kUartMcrOut2 = 0x08, kUartMcrLoop = 0x10; // OUT2 gates the PC's IRQ
 inline constexpr uint8_t kUartMcrStart = kUartMcrDtr | kUartMcrRts | kUartMcrOut2;
-inline constexpr uint8_t kUartLsrDr = 0x01, kUartLsrThre = 0x20, kUartLsrTemt = 0x40;
+inline constexpr uint8_t kUartLsrDr = 0x01, kUartLsrOe = 0x02, kUartLsrThre = 0x20, kUartLsrTemt = 0x40;
 inline constexpr uint8_t kUartMsrCts = 0x10, kUartMsrDsr = 0x20, kUartMsrRi = 0x40, kUartMsrDcd = 0x80;
 
 } // namespace hw

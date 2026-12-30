@@ -1256,6 +1256,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             if (u.dev && u.dev->io_port) {
                                 pos = usr::fmt_append(st, pos, " port=0x%03x", static_cast<unsigned>(static_cast<uint16_t>(u.dev->io_port)));
                             }
+                            if (u.dev && u.dev->overruns) pos = usr::fmt_append(st, pos, " overruns=%u", u.dev->overruns);
                             const size_t off = msg.file_offset < pos ? static_cast<size_t>(msg.file_offset) : pos;
                             const size_t n = pos - off < msg.len ? pos - off : msg.len;
                             for (size_t i = 0; i < n; ++i) base[msg.shm_offset + i] = st[off + i];
