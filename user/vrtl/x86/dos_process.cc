@@ -107,6 +107,17 @@ uint16_t Dos::read_program(const std::string& path, Image& image, std::string& n
     return ok ? kOk : kNoFile;
 }
 
+// A path of the host in the names DOS has for its parts
+static std::string dos_path(const std::string& host) {
+    std::string out;
+    for (size_t at = 0, end; at < host.size(); at = end + 1u) {
+        end = host.find('/', at) < host.size() ? host.find('/', at) : host.size();
+        const std::string part = host.substr(at, end - at);
+        if (!part.empty()) out += '\\', out += part == "." || part == ".." ? part : dos_alias(part.c_str());
+    }
+    return out;
+}
+
 // Runs a program, or only loads it (AL=1) and tells its entry in the caller's block.
 uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::string& tail, bool run, uint32_t block) {
     Image image;
@@ -147,8 +158,7 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
         if (best_len > 0) {
             exec_drv = best_drv;
             _cur_drive = exec_drv;
-            std::string rel_dos = "\\";
-            for (const char c : best_rel) rel_dos.push_back(c == '/' ? '\\' : c);
+            const std::string rel_dos = dos_path(best_rel);
             const size_t last_bs = rel_dos.rfind('\\');
             std::string dir_part = last_bs > 0 ? rel_dos.substr(0, last_bs) : "\\";
             std::string dir_canon;
@@ -156,7 +166,7 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
             canonical(rel_dos, name, &exec_drv);
         } else {
             const size_t slash = path.rfind('/');
-            canonical(slash == std::string::npos ? path : path.substr(slash + 1), name, &exec_drv);
+            canonical(dos_path(slash == std::string::npos ? path : path.substr(slash + 1)), name, &exec_drv);
         }
         struct stat st{};
         if (stat(host.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return kNoFile;
