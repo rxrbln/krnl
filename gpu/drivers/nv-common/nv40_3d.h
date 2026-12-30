@@ -26,7 +26,10 @@
 //   A8L8 alias raises STATE_INVALID (RSX, rsx-3d-features.md:22)
 //   bool stipple_rsx(const D*): POLYGON_STIPPLE_PATTERN in the RSX order (ps3 Mesa 35bad155e5a), else the G70's
 //   bool query_area(const D*, uint32_t& dma, uint32_t& off, uint32_t& bytes): the DMA object of occlusion query
-//   reports and the video memory it covers; without it no occlusion queries
+//   reports and the memory it covers; without it no occlusion queries. Optional volatile uint8_t* query_cpu(D*,
+//   uint32_t off): CPU view of the query area when it is not in video memory (RSX reports area)
+//   bool in_gart(const D*, uint64_t off) / bool gart_addr(const D*, uint64_t off, uint64_t bytes, uint32_t& io):
+//   system-memory BOs addressed through dma_gart (DMA1) at GPU offset io (RSX XDR pool)
 
 #pragma once
 
@@ -188,6 +191,14 @@ template <typename D> bool trait_vp_psize_params(const D* d) {
 // Optional: the DMA object of occlusion query reports and the video memory it covers (Mesa nv30_screen.c DMA_QUERY)
 template <typename D> bool trait_query(const D* d, uint32_t& dma, uint32_t& off, uint32_t& bytes) {
     if constexpr (requires { query_area(d, dma, off, bytes); }) return query_area(d, dma, off, bytes);
+    else return false;
+}
+template <typename D> bool trait_in_gart(const D* d, uint64_t off) {
+    if constexpr (requires { in_gart(d, off); }) return in_gart(d, off);
+    else return false;
+}
+template <typename D> bool trait_gart_addr(const D* d, uint64_t off, uint64_t bytes, uint32_t& io) {
+    if constexpr (requires { gart_addr(d, off, bytes, io); }) return gart_addr(d, off, bytes, io);
     else return false;
 }
 

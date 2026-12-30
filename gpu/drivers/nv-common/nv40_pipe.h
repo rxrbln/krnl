@@ -550,7 +550,7 @@ template <typename D> bool colour_target(const D* d, const P::Surface& s, Surf& 
             tall = true, swizzled = false, pitch = kTallPitch;
         }
     }
-    if ((pitch & 63) || (!tall && (off & 63)) || off > 0xffffffffu) return refuse(why, "colour target alignment");
+    if ((pitch & 63) || (!tall && (off & 63)) || trait_in_gart(d, off) || off > 0xffffffffu) return refuse(why, "colour target alignment");
     o = {static_cast<uint32_t>(off), pitch, code};
     return true;
 }
@@ -666,16 +666,24 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, bool
         return refuse(why, "draw: border of an R32F / RG16F texture");
     if (t.target == abi::PipeTexTarget::k1D) wrap[1] = 1; // nv30_texture.c: t ignored for 1D (piglit tex1d-2dborder)
     const uint32_t dims = t.target == abi::PipeTexTarget::k1D ? kTex1D : t.target == abi::PipeTexTarget::k3D ? kTex3D : kTex2D;
-    if (t.mem.vram + l.level_off[base] > 0xffffffffu) return refuse(why, "draw: texture offset");
+    uint32_t tex_dma = kTexDma0, tex_off = 0;
+    const uint64_t tex_base = t.mem.vram + l.level_off[base];
+    const uint64_t tex_span = l.bytes > l.level_off[base] ? l.bytes - l.level_off[base] : 0;
+    if (trait_gart_addr(d, tex_base, tex_span, tex_off)) {
+        tex_dma = kTexDma1;
+    } else {
+        if (trait_in_gart(d, t.mem.vram) || tex_base > 0xffffffffu) return refuse(why, "draw: texture offset");
+        tex_off = static_cast<uint32_t>(tex_base);
+    }
     const uint32_t w = mip(t.width, base), h = mip(t.height, base), dd = mip(tex_depth(t), base);
-    u.offset = static_cast<uint32_t>(t.mem.vram + l.level_off[base]);
+    u.offset = tex_off;
     const bool c40 = curie(d);
     // cube faces lie apart by all stored levels, which the unit derives from the count (NV3x the mipmap bit: a full
     // chain, chain_levels); the min filter and LOD clamp keep sampling within the levels in use (nv30_texture.c
     // last_level + 1)
     const uint32_t fmt_levels = cube ? t.levels : levels;
     if (c40) {
-        u.format = kTexDma0 | (cube ? kTexCubic : 0u) | kTexNoBorder | dims | f.code << 8 | fmt_levels << 16 | (l.swizzled ? 0u : kTexLinear) |
+        u.format = tex_dma | (cube ? kTexCubic : 0u) | kTexNoBorder | dims | f.code << 8 | fmt_levels << 16 | (l.swizzled ? 0u : kTexLinear) |
                    (rect ? kTexRect : 0u) | kTexNv40Bit15;
     } else {
         // NV3x: the rectangle codes take unnormalized coordinates; log2 sizes and the mipmap bit in place of a count
@@ -685,7 +693,7 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, bool
         if (scaled) rect = true;
         if (rect != !l.swizzled) return refuse(why, "draw: unnormalized coordinates (NV30)");
         if (nv30_tex_code(code_fmt, rect) == ~0u) return refuse(why, "draw: texture format of the rectangle codes (NV30)");
-        u.format = kTexDma0 | (cube ? kTexCubic : 0u) | kTexNoBorder | dims | nv30_tex_code(code_fmt, rect) << 8 | 0x10000u |
+        u.format = tex_dma | (cube ? kTexCubic : 0u) | kTexNoBorder | dims | nv30_tex_code(code_fmt, rect) << 8 | 0x10000u |
                    (fmt_levels > 1 ? 0x80000u : 0u) | ilog2(w) << 20 | ilog2(h) << 24 | ilog2(dd) << 28;
     }
     u.wrap = wrap[0] | wrap[1] << 8 | wrap[2] << 16 | (f.srgb ? kTexWrapSrgb : 0u);
@@ -1009,14 +1017,14 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     t.colors = st.ncolor;
     if (st.zs.valid() && (st.zs.samples > 1 || ns > 1)) {
         const P::Surface& z = st.zs;
-        if (!ms_zeta(z, ns, t.zeta, why)) return false;
+        if (trait_in_gart(d, z.mem.vram) || !ms_zeta(z, ns, t.zeta, why)) return refuse(why, why ? why : "multisampled depth target");
         t.has_zeta = true;
         p.rt_w = z.width < p.rt_w ? z.width : p.rt_w, p.rt_h = z.height < p.rt_h ? z.height : p.rt_h;
         p.stencil = st.ds.stencil && t.zeta.fmt == kRtZ24S8;
     } else if (st.zs.valid()) {
         const P::Surface& z = st.zs;
         const uint32_t code = rt_zeta(z.fmt);
-        if (!code || !z.driver_zs || (z.mem.vram & 63) || z.mem.vram > 0xffffffffu) return refuse(why, "draw: depth target");
+        if (!code || !z.driver_zs || (z.mem.vram & 63) || trait_in_gart(d, z.mem.vram) || z.mem.vram > 0xffffffffu) return refuse(why, "draw: depth target");
         if (trait_gpu_big_endian(d) && code == kRtZ16 && st.ncolor && t.color[0].fmt != kRtR5G6B5)
             return refuse(why, "draw: Z16 with a colour target of another size"); // RSX: equal bytes per pixel
         if (!zs_layout(d, z, st.ncolor != 0, t.swizzled, p.rt_w, p.rt_h, p.zs_convert, why)) return false;
@@ -1227,9 +1235,17 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
         if (!vtx_format(a.fmt, type, size, elem, fix)) return refuse(why, "draw: attribute format");
         if (vb.divisor) return refuse(why, "draw: instanced attribute");
         if (vb.stride > 255) return refuse(why, "draw: attribute stride");
-        const int64_t off = static_cast<int64_t>(vb.mem.vram) + a.offset + bias * vb.stride;
-        if (off < 0 || off > 0x0fffffff) return refuse(why, "draw: attribute offset");
-        p.arrays[a.location] = {static_cast<uint32_t>(off), type | size << 4 | vb.stride << 8};
+        uint32_t gart_io = 0;
+        if (trait_gart_addr(d, vb.mem.vram, 0, gart_io)) {
+            const int64_t off = static_cast<int64_t>(gart_io) + a.offset + bias * vb.stride;
+            if (off < 0 || off > 0x0fffffff) return refuse(why, "draw: attribute offset");
+            p.arrays[a.location] = {static_cast<uint32_t>(off) | kVtxBufDma1, type | size << 4 | vb.stride << 8};
+        } else {
+            if (trait_in_gart(d, vb.mem.vram)) return refuse(why, "draw: attribute offset");
+            const int64_t off = static_cast<int64_t>(vb.mem.vram) + a.offset + bias * vb.stride;
+            if (off < 0 || off > 0x0fffffff) return refuse(why, "draw: attribute offset");
+            p.arrays[a.location] = {static_cast<uint32_t>(off), type | size << 4 | vb.stride << 8};
+        }
         p.array_mask |= 1u << a.location;
     }
     p.const_attrs = vs->vp.attribs & ~p.array_mask & 0xffffu;
@@ -1239,10 +1255,15 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
         // NV4x restarts in hardware (nv30_vbo.c); no 8-bit index format: those go inline as VB_ELEMENT_U16. A restart
         // index wider than the indices never matches (GL 4.6 section 10.3.6): no restart
         p.idx_bytes = ib, p.idx_cpu = ib == 1 || (st.ib.restart_fits() && !c40);
-        const uint64_t end = st.ib.mem.vram + (uint64_t{dr.first} + dr.count) * ib;
-        if (end > 0xffffffffu || (st.ib.mem.size && (uint64_t{dr.first} + dr.count) * ib > st.ib.mem.size) || (st.ib.mem.vram & (ib - 1)))
-            return refuse(why, "draw: index buffer");
-        p.idx_off = static_cast<uint32_t>(st.ib.mem.vram), p.idx_fmt = ib == 4 ? kIdxU32 : kIdxU16;
+        const uint64_t need = (uint64_t{dr.first} + dr.count) * ib;
+        if ((st.ib.mem.size && need > st.ib.mem.size) || (st.ib.mem.vram & (ib - 1))) return refuse(why, "draw: index buffer");
+        uint32_t gart_io = 0;
+        if (trait_gart_addr(d, st.ib.mem.vram, need, gart_io)) {
+            p.idx_off = gart_io, p.idx_fmt = (ib == 4 ? kIdxU32 : kIdxU16) | kIdxDma1;
+        } else {
+            if (trait_in_gart(d, st.ib.mem.vram) || st.ib.mem.vram + need > 0xffffffffu) return refuse(why, "draw: index buffer");
+            p.idx_off = static_cast<uint32_t>(st.ib.mem.vram), p.idx_fmt = ib == 4 ? kIdxU32 : kIdxU16;
+        }
     }
     if (dr.first + uint64_t{dr.count} > 0xffffff) return refuse(why, "draw: vertex range");
     return true;
@@ -1890,7 +1911,7 @@ template <typename D> bool resolve(D* d, const P::Surface& ds, const P::Surface&
     st.fmt = ss.fmt, st.width = ss.tex_width, st.height = ss.tex_height, st.levels = ss.levels, st.samples = ss.samples;
     TexLayout sl;
     if (!ss.tex_width || ss.width != ss.tex_width || ss.height != ss.tex_height || !tex_layout(st, curie(d), sl) || (ss.mem.vram & 63) ||
-        ss.mem.vram > 0xffffffffu)
+        trait_in_gart(d, ss.mem.vram) || ss.mem.vram > 0xffffffffu)
         return refuse(why, "blit: resolve source");
     Targets t;
     bool swz, tall;
@@ -2117,8 +2138,9 @@ template <typename D> bool clear(D* d, const P::State& st, const P::Clear& cl, c
         const P::Surface& z = st.zs;
         const uint32_t code = z.valid() ? rt_zeta(z.fmt) : 0u;
         const bool ms = z.valid() && (z.samples > 1 || ns > 1);
-        if (ms && !ms_zeta(z, ns, t.zeta, why)) return false;
-        if (!code || (!ms && !z.driver_zs) || (z.mem.vram & 63) || z.mem.vram > 0xffffffffu) return refuse(why, "clear: depth target");
+        if (ms && (trait_in_gart(d, z.mem.vram) || !ms_zeta(z, ns, t.zeta, why))) return refuse(why, why ? why : "multisampled depth target");
+        if (!code || (!ms && !z.driver_zs) || (z.mem.vram & 63) || trait_in_gart(d, z.mem.vram) || z.mem.vram > 0xffffffffu)
+            return refuse(why, "clear: depth target");
         if (!ms && !zs_layout(d, z, t.colors != 0, t.swizzled, w, h, zs_convert, why)) return false;
         // a partial stencil write mask is drawn (UNVERIFIED whether CLEAR_SURFACE follows STENCIL_MASK)
         const bool cd = (cl.mask & abi::kPipeClearDepth) && (nomask || st.ds.depth_write);
@@ -2161,7 +2183,10 @@ constexpr uint32_t kQueryPending = 0x01000000; // report status word until the G
 template <typename D> volatile uint32_t* query_report(D* d, uint32_t slot) {
     uint32_t dma, off, bytes;
     trait_query(d, dma, off, bytes);
-    return reinterpret_cast<volatile uint32_t*>(vram_cpu(d, off + 16 * slot));
+    if constexpr (requires { query_cpu(d, off + 16 * slot); })
+        return reinterpret_cast<volatile uint32_t*>(query_cpu(d, off + 16 * slot));
+    else
+        return reinterpret_cast<volatile uint32_t*>(vram_cpu(d, off + 16 * slot));
 }
 template <typename D> uint32_t query_word(D* d, uint32_t slot, uint32_t k) {
     const uint32_t v = query_report(d, slot)[k];
@@ -2698,7 +2723,7 @@ template <typename D> struct PipeHooks {
     static bool query_begin(FbDev* b, P::Query* pq) {
         D* d = dev3d<D>(b);
         PipeCtx& c = d->p3d;
-        if (c.query_open || d->dead) return false;
+        if (c.query_open || !start(d)) return false;
         m1(d, kQueryReset, 1);
         c.query_open = reinterpret_cast<QueryObj*>(pq);
         return !d->dead;

@@ -3512,7 +3512,7 @@ FB_PROBE_sgi-impact := X(kPlatformSgiImpact,probe_sgi_impact)
 FB_OBJS_sgi-crime := $(USER_DIR)/fb_sgi_crime.o $(patsubst %,$(USER_DIR)/fb_sgi_crime_crime_%.o,display 2d 3d)
 FB_PROBE_sgi-crime := X(kPlatformSgiCrime,probe_sgi_crime)
 FB_OBJS_samsung-magic2-fb := $(USER_DIR)/fb_samsung_magic2_fb.o
-FB_OBJS_sony-rsx := $(USER_DIR)/fb_sony_rsx.o
+FB_OBJS_sony-rsx := $(USER_DIR)/fb_sony_rsx.o $(USER_DIR)/fb_sony_rsx_pipe.o
 FB_PROBE_sony-rsx := X(kPlatformSonyRsx,probe_sony_rsx)
 FB_PROBE_samsung-magic2-fb := X(kPlatformMagicst2Fb,probe_samsung_magic2_fb)
 FB_OBJS_vivante-gc := $(VIVANTE_GC_OBJS)
@@ -3861,7 +3861,12 @@ $(USER_DIR)/fb_samsung_magic2_fb.o: gpu/drivers/samsung-magic2-fb/driver.cc $(FB
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_sony_rsx.o: gpu/drivers/sony-rsx/driver.cc gpu/drivers/sony-rsx/modes.h gpu/drivers/sony-rsx/rsx_dev.h gpu/drivers/sony-rsx/chan.h gpu/drivers/nv-common/nv04_chan.h include/hw/ps3av.h $(FB_DRV_H) user/common/klog.h user/common/pci_client.h $(ABI_HDRS)
+RSX_HDRS := $(wildcard gpu/drivers/sony-rsx/*.h) gpu/drivers/nv-common/nv04_chan.h gpu/drivers/nv-common/nv40_3d.h gpu/drivers/nv-common/nv40_pipe.h \
+	gpu/drivers/nv-common/fp/fp.h gpu/drivers/nv-common/vp/vp.h gpu/core/pipe.h gpu/core/shader/ir.h include/hw/ps3av.h $(FB_DRV_H) user/common/klog.h user/common/pci_client.h $(ABI_HDRS)
+$(USER_DIR)/fb_sony_rsx.o: gpu/drivers/sony-rsx/driver.cc $(RSX_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+$(USER_DIR)/fb_sony_rsx_pipe.o: gpu/drivers/sony-rsx/pipe.cc $(RSX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

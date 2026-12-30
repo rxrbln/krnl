@@ -42,7 +42,9 @@ void irq_mask_set(RsxDev& d, uint32_t mask) {
 
 // Reads and clears the context's interrupt status; a flip is done on its interrupt or a later vblank (ps3rsx_kms_irq)
 // LV1's error record in driver_info [ps3rsx_drv.h:79-91] and its codes (ps3rsx_error.c)
-constexpr uint32_t kDiHwChannel = 0x0c, kDiErrChannel = 0x12f0, kDiErrCode = 0x12f4, kDiErrArg2 = 0x130c, kDiErrNsource = 0x1314;
+constexpr uint32_t kDiHwChannel = 0x0c, kDiErrChannel = 0x12f0, kDiErrCode = 0x12f4, kDiErrArg2 = 0x130c;
+constexpr uint32_t kDiErrPgraphIntr = 0x1310, kDiErrNsource = 0x1314;
+constexpr uint32_t kDiErrDmaPut = 0x1318, kDiErrDmaGet = 0x131c, kDiErrRef = 0x1334;
 constexpr uint32_t kErrStormMax = 16; // errors per second before recovery gives up
 
 const char* error_name(uint32_t code) {
@@ -67,27 +69,35 @@ const char* error_name(uint32_t code) {
     }
 }
 
-// LV1 reports every error to all contexts and leaves the FIFO paused: our channel drops its work, then resume
-// (ps3rsx_error_work)
+// LV1 reports every error to all contexts and leaves the FIFO paused: kill our faulting channel (or disable a foreign
+// one), resume PGRAPH/PFIFO (flushing CACHE1), then revive our channel (ps3rsx_error_work)
 void graph_error(RsxDev& d) {
     ++d.graph_errors;
     if (!d.di) return;
     const uint32_t channel = di_read32(d, kDiErrChannel) & 0x1ff, code = di_read32(d, kDiErrCode);
+    const uint32_t nsource = di_read32(d, kDiErrNsource), arg2 = di_read32(d, kDiErrArg2);
     const bool ours = d.ring_cpu && channel == d.hw_channel;
     usr::KlogLine(*d.ring).s("sony-rsx: GPU error ").x(code).s(" ").s(error_name(code)).s(" on channel ").u(channel)
-        .s(ours ? ", dropping the queued work" : ", not ours");
+        .s(ours ? ", dropping the queued work" : ", not ours")
+        .s(" PGRAPH intr ").x(di_read32(d, kDiErrPgraphIntr)).s(" nsource ").x(nsource)
+        .s(" PUT ").x(di_read32(d, kDiErrDmaPut)).s(" GET ").x(di_read32(d, kDiErrDmaGet)).s(" REF ").x(di_read32(d, kDiErrRef));
+    if (ours) chan_kill(d);
+    else if (channel != d.hw_channel) regs_chan_disable(d, channel);
     const uint64_t now = now_us(&d);
     if (now - d.err_window_us > 1000000) d.err_window_us = now, d.err_count = 0;
     if (++d.err_count > kErrStormMax) {
         if (d.err_count == kErrStormMax + 1) {
             usr::KlogLine(*d.ring).s("sony-rsx: GPU error storm, no more recovery");
             d.dead = d.base.hw_lost = true;
+            if (d.base.gpu_reset) d.base.gpu_reset(&d.base, GpuReset{.ok = false});
         }
         return;
     }
-    if (ours && !chan_reset(d)) d.dead = d.base.hw_lost = true;
-    gpu_resume(d, static_cast<uint32_t>(__builtin_popcount(di_read32(d, kDiErrNsource)) +
-                                        __builtin_popcount(di_read32(d, kDiErrArg2)) + 1));
+    gpu_resume(d, static_cast<uint32_t>(__builtin_popcount(nsource) + __builtin_popcount(arg2) + 1));
+    if (ours) {
+        if (!chan_reset(d)) d.dead = d.base.hw_lost = true;
+        if (d.base.gpu_reset) d.base.gpu_reset(&d.base, GpuReset{.ok = !d.dead});
+    }
 }
 
 void service(RsxDev& d) {
@@ -215,8 +225,10 @@ void rsx_status(FbDev* self, gpu::Vec<char>& out) {
     s(" flips_irq="), u(d.flips_irq), s(" flips_vblank="), u(d.flips_vblank), s(" flips_timeout="), u(d.flips_timeout);
     s(" vblanks="), u(d.vblanks), s(" graph_errors="), u(d.graph_errors);
     s(" regs="), s(d.regs[kRegsPgraph] ? "mapped" : "none");
-    s(" chan="), s(!d.ring_cpu ? "none" : d.dead ? "dead" : "up"), s(" kicks="), u(d.kicks), s(" words="), u(d.words);
-    s(" sys_kib="), u(d.base.sys_used >> 10), s(" copies="), u(d.copies), s(" fence="), u(d.fence_seq), s(" lockups="), u(d.lockups), s(" resets="), u(d.resets);
+    s(" chan="), s(!d.ring_cpu ? "none" : d.dead ? "dead" : "up"), s(" 3d="), s(d.base.pipe_draw ? "nv40" : "none");
+    s(" kicks="), u(d.kicks), s(" words="), u(d.words);
+    s(" sys_kib="), u(d.base.sys_used >> 10), s(" copies="), u(d.copies), s(" fills="), u(d.fills);
+    s(" fence="), u(d.fence_seq), s(" lockups="), u(d.lockups), s(" resets="), u(d.resets);
 }
 
 // Broadcast modes are always driven at their native resolution (ps3rsx_kms.c atomic_enable)
@@ -302,10 +314,22 @@ bool rsx_fence_passed(FbDev* self, uint64_t token) {
 void rsx_flush(FbDev* self) { nv04::push_kick(dev_of(self)); }
 void rsx_wait_idle(FbDev* self) {
     RsxDev& d = *dev_of(self);
-    if (d.ring_cpu) (void)fence_wait(d, fence_emit(d));
+    if (!d.ring_cpu || d.dead) return;
+    if (fence_wait(d, fence_emit(d))) d.p3d.busy = false, d.p3d.wr_lo = ~0ull, d.p3d.wr_hi = 0;
 }
 bool rsx_copy_area(FbDev* self, const Area& dst, const Area& src, uint32_t w, uint32_t h, uint32_t bytes) {
     return m2mf_copy(*dev_of(self), dst, src, w, h, bytes);
+}
+bool rsx_fill_area(FbDev* self, const Area& dst, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel) {
+    return fill_area(*dev_of(self), dst, w, h, bytes, pixel);
+}
+bool rsx_fill_rect(FbDev* self, uint32_t off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
+    const uint32_t cpp = self->bpp / 8;
+    return fill_area(*dev_of(self), {off, pitch_px * cpp, x, y}, w, h, cpp, rgb);
+}
+bool rsx_vram_clear(FbDev* self, uint64_t off, uint64_t bytes) {
+    if ((off & 63) || (bytes & 4095) || !bytes || bytes / 4096 > UINT32_MAX) return false;
+    return fill_area(*dev_of(self), {off, 4096, 0, 0}, 1024, static_cast<uint32_t>(bytes / 4096), 4, 0);
 }
 bool rsx_sys_take(FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) { return sys_take(*dev_of(self), bytes, off, cpu); }
 void rsx_sys_give(FbDev* self, uint64_t off) { sys_give(*dev_of(self), off); }
@@ -316,7 +340,7 @@ uint8_t* rsx_sys_cpu(const FbDev* self, uint64_t off, uint64_t bytes) {
 } // namespace
 
 FbDev* probe(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
-    if (dev.kind != abi::kPlatformSonyRsx || !dev.mmio_va || dev.mmio_size <= kCursorReserve) return nullptr;
+    if (dev.kind != abi::kPlatformSonyRsx || !dev.mmio_va || dev.mmio_size <= kCursorReserve + kFpArenaBytes) return nullptr;
     RsxDev& d = g_rsx;
     if (d.ring) return nullptr; // one RSX
     d.ring = &ring;
@@ -344,7 +368,8 @@ FbDev* probe(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
     b.depths = kDepth32;
     b.pixels = reinterpret_cast<volatile uint32_t*>(d.vram);
     d.cursor_off = (d.vram_size - kCursorReserve) & ~uint64_t{0xFFFF};
-    b.vram_bytes = static_cast<size_t>(d.cursor_off);
+    d.fp_off = static_cast<uint32_t>((d.cursor_off - kFpArenaBytes) & ~uint64_t{0xFFF});
+    b.vram_bytes = static_cast<size_t>(d.fp_off);
     b.hw_set_mode = rsx_set_mode;
     b.hw_get_modes = rsx_get_modes;
     b.hw_set_scanout = rsx_set_scanout;
@@ -381,12 +406,20 @@ FbDev* probe(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
 
     d.hw_channel = d.di ? di_read32(d, kDiHwChannel) : ~0u;
     regs_init(d);
-    if (d.regs[kRegsPgraph]) gpu_resume(d, 1); // the GPU may still be stopped by an error under an earlier instance
+    if (d.regs[kRegsPgraph]) {
+        gpu_resume(d, 1); // the GPU may still be stopped by an error under an earlier instance
+        abi::PlatformCall intr{};
+        intr.op = abi::kRsxIntr;
+        (void)rsx_call(d, intr); // re-enables EIC/PMC interrupts cleared by an earlier error
+    }
     if (chan_init(d)) {
+        b.hw_2d_accel = true;
         b.hw_fence = rsx_fence, b.hw_fence_passed = rsx_fence_passed;
         b.hw_flush = rsx_flush, b.hw_wait_idle = rsx_wait_idle;
         b.hw_copy_area = rsx_copy_area;
+        b.hw_fill_area = rsx_fill_area, b.hw_fill_rect = rsx_fill_rect, b.hw_vram_clear = rsx_vram_clear;
         if (sys_init(d)) b.hw_sys_take = rsx_sys_take, b.hw_sys_give = rsx_sys_give, b.hw_sys_cpu = rsx_sys_cpu;
+        attach_3d(d);
     } else {
         usr::KlogLine(ring).s("sony-rsx: no channel, display only");
     }

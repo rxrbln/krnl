@@ -10,10 +10,12 @@
 #include "core/util/range_heap.h"
 #include "core/vec.h"
 #include "drivers/fb_drv.h"
+#include "drivers/nv-common/nv40_pipe.h"
 
 namespace fb::rsx {
 
 constexpr uint32_t kCursorDim = 64;
+constexpr uint32_t kFpArenaBytes = 256u << 10; // fragment programs of draws, below the cursor
 
 // Regions of the HAL's platform device, kDevMapPlatform aux[2]
 enum Region : uint32_t {
@@ -30,6 +32,7 @@ struct RsxDev {
     uint64_t vram_size = 0;
     uint32_t mode_id = 0;
     uint64_t cursor_off = 0;
+    uint32_t fp_off = 0;
     uint32_t cursor_image[kCursorDim * kCursorDim]{};
     uint32_t hot_x = 0, hot_y = 0;
     int32_t shift_x = -1, shift_y = -1; // of the image now in local memory
@@ -46,6 +49,7 @@ struct RsxDev {
     // Channel: the push ring at the start of the XDR pool, addressed by the RSX through the context's IO space
     volatile uint8_t* dma_control = nullptr; // PUT, GET, REF
     volatile uint8_t* reports = nullptr;     // semaphores, notifiers, reports
+    uint32_t reports_size = 0;
     uint32_t* ring_cpu = nullptr;
     uint32_t ring_gpu = 0;   // IO address of the ring
     uint32_t ring_dw = 0;    // words
@@ -54,7 +58,7 @@ struct RsxDev {
     bool dead = false;
     uint32_t fence_seq = 0, fence_done = 0;
     uint32_t notify_seq[8]{}; // fence each reports notifier was armed for
-    uint64_t kicks = 0, words = 0, copies = 0, lockups = 0;
+    uint64_t kicks = 0, words = 0, copies = 0, fills = 0, lockups = 0;
     // GPU errors: this context's PFIFO channel, the recovery rate limit
     uint32_t hw_channel = 0;
     uint64_t err_window_us = 0;
@@ -71,7 +75,12 @@ struct RsxDev {
     uint64_t xdr_size = 0, sys_base = 0;
     gpu::RangeHeap sys_heap;
     gpu::Vec<SysBo> sys_bos;
+
+    // NV40 (Curie 0x4097) 3D pipe (nv-common/nv40_pipe.h, pipe.cc)
+    nv40::PipeCtx p3d;
 };
+
+void attach_3d(RsxDev& d);
 
 inline RsxDev* dev_of(FbDev* self) { return reinterpret_cast<RsxDev*>(self); }
 
