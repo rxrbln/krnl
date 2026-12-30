@@ -10,11 +10,15 @@
 
 namespace fb::mali_common {
 
-// Descriptor bits (Arm ARM D8.3; Linux io-pgtable-arm ARM_64_LPAE_S1 is what panfrost and panthor use)
-constexpr uint64_t kPteValid      = 3u; // a table at levels 0 to 2, a page at level 3
+// Descriptor bits (Arm ARM D8.3; Linux io-pgtable-arm ARM_64_LPAE_S1 and ARM_MALI_LPAE)
+constexpr uint64_t kPteBlock      = 1u; // leaf entry type for ARM_MALI_LPAE (Midgard level 3)
+constexpr uint64_t kPteValid      = 3u; // a table at levels 0 to 2, and a page at level 3 for AArch64 S1
 constexpr uint64_t pte_attr_index(uint32_t n) { return uint64_t(n & 7u) << 2; }
 constexpr uint64_t kPteUnpriv     = 1ull << 6;
 constexpr uint64_t kPteReadOnly   = 1ull << 7;
+constexpr uint64_t kPteHapRead    = 1ull << 6; // ARM_MALI_LPAE stage-2-style read permission
+constexpr uint64_t kPteHapWrite   = 2ull << 6; // ARM_MALI_LPAE stage-2-style write permission
+constexpr uint64_t kPteHapRw      = kPteHapRead | kPteHapWrite;
 constexpr uint64_t kPteShOuter    = 2ull << 8;
 constexpr uint64_t kPteShInner    = 3ull << 8;
 constexpr uint64_t kPteAccess     = 1ull << 10;
@@ -39,10 +43,10 @@ public:
     PageTable& operator=(const PageTable&) = delete;
     ~PageTable() { destroy(); }
 
-    // 48-bit GPU VA, four levels
-    bool init(Alloc alloc, Release release, void* ctx) {
+    // 48-bit GPU VA, four levels. Pass leaf_type = kPteBlock for Midgard ARM_MALI_LPAE.
+    bool init(Alloc alloc, Release release, void* ctx, uint64_t leaf_type = kPteValid) {
         destroy();
-        alloc_ = alloc, release_ = release, ctx_ = ctx;
+        alloc_ = alloc, release_ = release, ctx_ = ctx, leaf_type_ = leaf_type;
         root_ = node(0);
         return root_ != nullptr;
     }
@@ -54,7 +58,7 @@ public:
     bool map(uint64_t va, uint64_t pa, uint64_t bytes, uint64_t attrs) {
         if (((va | pa | bytes) & (kPageBytes - 1)) || !in_range(va, bytes)) return false;
         for (uint64_t off = 0; off < bytes; off += kPageBytes)
-            if (!set(va + off, ((pa + off) & kPteAddrMask) | attrs | kPteValid)) return false;
+            if (!set(va + off, ((pa + off) & kPteAddrMask) | attrs | leaf_type_)) return false;
         return true;
     }
 
@@ -62,7 +66,7 @@ public:
     bool map_pages(uint64_t va, const uint64_t* pa, size_t count, uint64_t attrs) {
         if ((va & (kPageBytes - 1)) || !in_range(va, uint64_t(count) * kPageBytes)) return false;
         for (size_t i = 0; i < count; ++i)
-            if ((pa[i] & (kPageBytes - 1)) || !set(va + i * kPageBytes, (pa[i] & kPteAddrMask) | attrs | kPteValid))
+            if ((pa[i] & (kPageBytes - 1)) || !set(va + i * kPageBytes, (pa[i] & kPteAddrMask) | attrs | leaf_type_))
                 return false;
         return true;
     }
@@ -154,6 +158,7 @@ private:
     Alloc alloc_ = nullptr;
     Release release_ = nullptr;
     void* ctx_ = nullptr;
+    uint64_t leaf_type_ = kPteValid;
     size_t pages_ = 0;
 };
 

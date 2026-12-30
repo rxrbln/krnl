@@ -3452,6 +3452,7 @@ RDNA_OBJS := $(patsubst %,$(USER_DIR)/fb_rdna_%.o,$(RDNA_SRCS))
 SGI_IMPACT_SRCS := driver impact_board impact_fifo impact_dma impact_display impact_2d impact_mode impact_vfc impact_ddc impact_ge impact_ge_fw impact_3d impact_tex
 SGI_IMPACT_OBJS := $(patsubst %,$(USER_DIR)/fb_sgi_impact_%.o,$(SGI_IMPACT_SRCS))
 
+MALI_MIDGARD_OBJS := $(patsubst %,$(USER_DIR)/fb_mali_midgard_%.o,driver midgard_shader pipe)
 MALI_VALHALL_OBJS := $(patsubst %,$(USER_DIR)/fb_mali_valhall_%.o,driver device valhall_shader pipe)
 SUN_FFB_OBJS := $(patsubst %,$(USER_DIR)/fb_sun_ffb_%.o,driver ffb_2d ffb_display ffb_3d ffb_fog afb)
 QCOM_ADRENO_SRCS := driver chip hfi rpmh mmu gmu gpu layout cs fmt desc border ir3_isa rt gfx prim vfd blit tex mem prog surf queue hooks draw ir3_cg ir3_ra ir3_emit compute render static_regs
@@ -3466,8 +3467,8 @@ NVIDIA_TEGRA_SRCS := driver core_krnl mem_krnl accel2d soc mmu host1x device gr2
 NVIDIA_TEGRA_OBJS := $(patsubst %,$(USER_DIR)/fb_nvidia_tegra_%.o,$(NVIDIA_TEGRA_SRCS))
 # Platform (SoC and machine) display drivers and render engines, built and probed only on the arches of their
 # platforms. Each has its objects, and a probe.cc entry: FB_PROBE_ X(kind, probe) or FB_RENDER_ X(attach, displays).
-FB_PLATFORM_arm := bcm-vc4 nvidia-tegra vivante-gc
-FB_PLATFORM_aarch64 := apple-dcp apple-agx bcm-vc4 bcm-v3d sunxi-de2 rk-vop mali-400 mali-bifrost mali-valhall qcom-adreno vivante-gc
+FB_PLATFORM_arm := bcm-vc4 nvidia-tegra vivante-gc mali-midgard
+FB_PLATFORM_aarch64 := apple-dcp apple-agx bcm-vc4 bcm-v3d sunxi-de2 rk-vop mali-400 mali-midgard mali-bifrost mali-valhall qcom-adreno vivante-gc
 FB_PLATFORM_riscv64 := sunxi-de2 pvr-rogue
 FB_PLATFORM_ppc := nubus-fb
 FB_PLATFORM_ppc64 := sony-rsx
@@ -3497,6 +3498,8 @@ FB_OBJS_rk-vop := $(USER_DIR)/fb_rk_vop.o
 FB_PROBE_rk-vop := X(kPlatformRkVop,probe_rk_vop)
 FB_OBJS_mali-400 := $(USER_DIR)/fb_mali400.o $(USER_DIR)/fb_mali400_mali_render.o $(USER_DIR)/fb_mali400_pp_shader.o
 FB_RENDER_mali-400 := X(attach_mali400,kOnBootFb)
+FB_OBJS_mali-midgard := $(MALI_MIDGARD_OBJS)
+FB_RENDER_mali-midgard := X(attach_mali_midgard,kOnPlatformFb|kOnBootFb)
 FB_OBJS_mali-bifrost := $(USER_DIR)/fb_mali_bifrost.o $(USER_DIR)/fb_mali_bifrost_bifrost_shader.o $(USER_DIR)/fb_mali_bifrost_bifrost_render.o
 FB_RENDER_mali-bifrost := X(attach_mali_bifrost,kOnPlatformFb|kOnBootFb)
 FB_OBJS_mali-valhall := $(MALI_VALHALL_OBJS)
@@ -3915,6 +3918,11 @@ $(USER_DIR)/fb_mali400.o: gpu/drivers/mali-400/driver.cc $(MALI400_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 $(USER_DIR)/fb_mali400_%.o: gpu/drivers/mali-400/%.cc $(MALI400_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+MALI_MIDGARD_HDRS := $(wildcard gpu/drivers/mali-midgard/*.h) $(wildcard gpu/drivers/mali-common/*.h) gpu/core/util/range_heap.h $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h
+$(USER_DIR)/fb_mali_midgard_%.o: gpu/drivers/mali-midgard/%.cc $(MALI_MIDGARD_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

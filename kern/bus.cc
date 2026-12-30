@@ -1004,6 +1004,7 @@ void enumerate_device_tree() {
                            : p.kind == abi::kPlatformRkGamepad   ? "rk-gamepad"
                            : p.kind == abi::kPlatformRk817Audio  ? "rk817-audio"
                            : p.kind == abi::kPlatformRkVop       ? "rk-vop"
+                           : p.kind == abi::kPlatformMaliMidgard ? "mali-midgard"
                            : p.kind == abi::kPlatformMaliBifrost ? "mali-bifrost"
                            : p.kind == abi::kPlatformMaliValhall ? "mali-valhall"
                            : p.kind == abi::kPlatformJh7110I2c ? "jh7110-i2c"

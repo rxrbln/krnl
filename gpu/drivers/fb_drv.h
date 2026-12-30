@@ -556,6 +556,7 @@ FbDev* probe_boot_fb(abi::IoRing& ring);
 FbDev* probe_bcm_vc4(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sunxi_de2(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_rk_vop(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+void attach_mali_midgard(abi::IoRing& ring, FbDev& display);
 FbDev* probe_sun_ffb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_pdm_fb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_valkyrie_fb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);

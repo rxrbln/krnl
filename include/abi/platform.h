@@ -125,6 +125,7 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformBcmAudioDma = 105, // DMA channel of the BCM2835 to BCM2711 for the headphone jack
     kPlatformBcmHdmiAudio = 106, // Sound of the HDMI transmitter of the BCM2835 to BCM2711; clock_hz: of its FIFO, region 1: the FIFO, region 2: DMA channel
     kPlatformCadenceGem = 107,  // Cadence GEM Gigabit Ethernet, as in the RP1 of the Raspberry Pi 5; clock_hz: of its registers
+    kPlatformMaliMidgard = 108, // Arm Mali Midgard JM v4/v5 (T6xx/T7xx/T8xx, e.g. RK3399 Mali-T860, Exynos T628/T760)
 };
 
 // Compat of kPlatformBcmPwmAudio: left side on its first channel, or the right one
