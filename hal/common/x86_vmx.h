@@ -168,6 +168,13 @@ struct IntelVmx : Vmcs {
     void (*clear_remote_vmcs)(uint32_t cpu, uint64_t vmcs_pa) = nullptr;
 
     template <class T> T* at(uint64_t pa) const { return reinterpret_cast<T*>(phys_base + static_cast<uintptr_t>(pa)); }
+    // Memory of a guest. A 32-bit host sees what is outside of its direct map through two window pages, one at a time each.
+    uint64_t high_mem = 0;
+    void* (*high_page)(uint64_t pa, uint32_t window) = nullptr;
+    template <class T> T* guest_at(uint64_t pa, uint32_t window = 0) const {
+        if constexpr (sizeof(uintptr_t) != 8) if (high_page && pa >= high_mem) return static_cast<T*>(high_page(pa, window));
+        return at<T>(pa);
+    }
 
     static uintptr_t word(uint64_t v) { return static_cast<uintptr_t>(v); } // a 32-bit guest has no upper halves
 
@@ -506,6 +513,7 @@ struct IntelVmx : Vmcs {
         uint64_t translate(uint64_t gpa) const { return vmx.ept_translate(vm, gpa).hpa; }
         bool writable(uint64_t gpa) const { return vmx.ept_translate(vm, gpa).writable; }
         template <class T> T* at(uint64_t hpa) const { return vmx.at<T>(hpa); }
+        template <class T> T* guest_at(uint64_t hpa, uint32_t level) const { return vmx.guest_at<T>(hpa, level); }
         uint64_t alloc() const { return vmx.alloc_page(); }
         void free(uint64_t hpa) const { vmx.free_page(hpa); }
     };
@@ -520,11 +528,11 @@ struct IntelVmx : Vmcs {
         const Vm&       vm;
         const uint8_t* map_read(uint32_t gpa) const {
             const Mapping page = vmx.ept_translate(vm, gpa);
-            return page.hpa ? vmx.at<const uint8_t>(page.hpa) : nullptr;
+            return page.hpa ? vmx.guest_at<const uint8_t>(page.hpa) : nullptr;
         }
         uint8_t* map_write(uint32_t gpa) const {
             const Mapping page = vmx.ept_translate(vm, gpa);
-            return page.writable ? vmx.at<uint8_t>(page.hpa) : nullptr;
+            return page.writable ? vmx.guest_at<uint8_t>(page.hpa) : nullptr;
         }
         bool read(uint32_t gpa, uint8_t& v) const {
             const uint8_t* p = map_read(gpa);
@@ -721,7 +729,7 @@ struct IntelVmx : Vmcs {
     void load_pdptes(const Vcpu& vcpu, uint64_t cr3) const {
         for (uint32_t i = 0; i < 4u; ++i) {
             const uint64_t pa = ept_translate(*vcpu.vm, (cr3 & 0xFFFFFFE0u) + i * 8u).hpa;
-            vmwrite(kVmcsGuestPdpte0 + i * 2u, pa ? *at<const uint64_t>(pa) : 0u);
+            vmwrite(kVmcsGuestPdpte0 + i * 2u, pa ? *guest_at<const uint64_t>(pa) : 0u);
         }
     }
 
@@ -1146,7 +1154,7 @@ private:
             if (m.hpa == 0) return false;
             const size_t avail = static_cast<size_t>(4096u - (gpa & 0xFFFu));
             const size_t chunk = avail < n ? avail : n;
-            memcpy(out, at<const uint8_t>(m.hpa), chunk);
+            memcpy(out, guest_at<const uint8_t>(m.hpa), chunk);
             out += chunk;
             gpa += chunk;
             n -= chunk;

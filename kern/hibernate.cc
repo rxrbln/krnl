@@ -561,7 +561,7 @@ bool s4_prealloc_hibernate_buffers() {
         (void)g_s4.desc_pages.push_back(pa);
         (void)g_s4.skip_pas.push_back(static_cast<uint64_t>(pa));
     }
-    for (size_t i = 0; i < want_data_pgs; ++i) {
+    for (size_t i = 0; i < want_data_pgs && g_pmm.kernel_can_spare(1); ++i) {
         const hal::PhysAddr pa = g_pmm.alloc_page(kern::PageUse::kKernel);
         if (pa == 0) break; // use as many as available
         (void)g_s4.data_pages.push_back(pa);
@@ -660,7 +660,7 @@ int32_t s4_execute_restore() {
             ok = false;
             break;
         }
-        const hal::PhysAddr st_pa = g_pmm.alloc_page(kern::PageUse::kKernel);
+        const hal::PhysAddr st_pa = g_pmm.alloc_page(kern::PageUse::kUser);
         if (st_pa == 0) { ok = false; break; }
         g_hal->phys_write(st_pa, g_s4_page_tmp, psz);
         if (!nz_src.push_back(static_cast<uint64_t>(st_pa))) {
@@ -1255,9 +1255,11 @@ int32_t pm_s4_resume_step(Task* t, const char* dev_path, size_t dev_len, size_t 
         g_pmm.drain_per_cpu_caches();
         const uint32_t nz_pages = g_s4.hdr.page_count >= g_s4.hdr.zero_page_count
                                       ? (g_s4.hdr.page_count - g_s4.hdr.zero_page_count) : g_s4.hdr.page_count;
-        if (g_pmm.free_pages() + g_s4.data_page_count + g_s4.desc_page_count < nz_pages + 64u) {
+        // The image stays until all of it is decompressed, with some 53 bytes of lists for each page.
+        const uint32_t need = nz_pages + g_s4.hdr.page_count / 64u + 64u;
+        if (g_pmm.free_for_programs() < need) {
             klog_fmt_unlocked_kern("[kern] acpi s4: insufficient RAM to restore (%u pages needed, %zu free)\n",
-                                   nz_pages + 64u, g_pmm.free_pages());
+                                   need, g_pmm.free_for_programs());
             g_s4.reset();
             return abi::kErrNoMem;
         }

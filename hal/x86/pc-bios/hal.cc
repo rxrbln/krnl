@@ -239,6 +239,29 @@ hal::CpuId current_cpu_id() {
 }
 inline Cpu& this_cpu() { return g_cpu[current_cpu_id()]; }
 
+// RAM beyond the direct map, below 4 GiB: each CPU has kernel pages that show one page of it at a time, the first for
+// the HAL's own copies, the second for the kernel (HalOps::high_page).
+constexpr uint32_t kWindowPages = 2;
+uint64_t g_high_ram_end = 0; // 0 = none
+uintptr_t g_window = 0;
+uint32_t* g_window_ptes = nullptr;
+
+void* window(uint64_t pa, uint32_t page) {
+    const uint32_t i = current_cpu_id() * kWindowPages + page;
+    const uintptr_t va = g_window + i * 4096u;
+    const uint32_t pte = (static_cast<uint32_t>(pa) & ~0xFFFu) | 0x63u; // P | RW | A | D
+    if (g_window_ptes[i] != pte) {
+        g_window_ptes[i] = pte;
+        asm volatile("invlpg (%0)" : : "r"(va) : "memory");
+    }
+    return reinterpret_cast<void*>(va + (static_cast<uint32_t>(pa) & 0xFFFu));
+}
+
+// Any RAM, up to the end of the page and until the next call; 0 for other addresses beyond the direct map
+inline uintptr_t ram_ptr(hal::PhysAddr pa) {
+    return pa < kPhysMapSize || pa >= g_high_ram_end ? phys_ptr(pa) : reinterpret_cast<uintptr_t>(window(pa, 0));
+}
+
 hal::AcpiInfo g_acpi{};
 hal::HpetState g_hpet{};
 hal::x86::Lapic g_lapic{};
@@ -498,7 +521,7 @@ uint32_t g_vbe_fb_bpp = 0;
 char g_cmdline[256]{};
 
 
-uint64_t g_mem_beyond_window = 0;
+uint64_t g_mem_beyond_4g = 0;
 
 // Conventional memory above the AP trampoline: the RAM the 8237 reaches when the image covers the first 16 MiB.
 constexpr uint64_t kIsaRamBase = 0x10000u, kIsaRamEnd = 0xA0000u;
@@ -541,12 +564,15 @@ void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
                 if (e->type == hw::kE820Ram && e->len > 0 && e->len <= ~uint64_t{0} - e->addr) {
                     uint64_t end = e->addr + e->len;
                     note_isa_ram(e->addr, end);
-                    if (end > kPhysMapSize) {
-                        g_mem_beyond_window += end - (e->addr > kPhysMapSize ? e->addr : kPhysMapSize);
-                        end = kPhysMapSize;
+                    if (end > 1ULL << 32) {
+                        g_mem_beyond_4g += end - (e->addr > 1ULL << 32 ? e->addr : 1ULL << 32);
+                        end = 1ULL << 32;
                     }
                     const uint64_t base = e->addr < resv_end ? resv_end : e->addr;
-                    if (end > base) g_mem.add(base, end - base);
+                    if (end > base) {
+                        g_mem.add(base, end - base);
+                        if (end > kPhysMapSize && end > g_high_ram_end) g_high_ram_end = end;
+                    }
                 }
                 if (e->size < 20u || e->size > mb->mmap_length - off - sizeof(e->size)) break;
                 off += e->size + sizeof(e->size);
@@ -934,15 +960,19 @@ inline void fast_zero(void* dst, size_t len) {
 }
 
 void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
-    fast_copy(reinterpret_cast<void*>(phys_ptr(pa)), src, len);
+    fast_copy(reinterpret_cast<void*>(ram_ptr(pa)), src, len);
 }
 
 void phys_zero(hal::PhysAddr pa, size_t len) {
-    fast_zero(reinterpret_cast<void*>(phys_ptr(pa)), len);
+    if (pa < kPhysMapSize) return fast_zero(reinterpret_cast<void*>(phys_ptr(pa)), len);
+    hal::each_phys_page(pa, len, ram_ptr, [](uintptr_t at, size_t n) { fast_zero(reinterpret_cast<void*>(at), n); });
 }
 
-// Beyond the direct map phys_ptr is 0: WBINVD then
-void cache_clean(hal::PhysAddr pa, size_t len) { hal::x86::cache_clean_va(phys_ptr(pa), len); }
+// WBINVD, once, for what is no RAM and on CPUs without CLFLUSH
+void cache_clean(hal::PhysAddr pa, size_t len) {
+    if (pa < kPhysMapSize || pa >= g_high_ram_end || !hal::x86::clflush_line()) return hal::x86::cache_clean_va(phys_ptr(pa), len);
+    hal::each_phys_page(pa, len, ram_ptr, hal::x86::cache_clean_va);
+}
 
 struct [[gnu::packed]] IdtEntry {
     uint16_t offset_low;
@@ -1187,19 +1217,19 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     if ((pte & ((1u << 4) | (1u << 3))) != 0) return false; // Reject PCD/PWT (device MMIO) pages
     if (write && (pte & (1u << 1)) == 0) return false;
     const hal::PhysAddr page_pa = pte & ~0xFFFu;
-    if (page_pa >= kPhysMapSize) return false;
+    if (page_pa >= kPhysMapSize && page_pa >= g_high_ram_end) return false;
     *out_pa = page_pa;
     return true;
 }
 
 bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
     return hal::user_range_valid(src_user, len, kUserVirtBase, kUserVirtSize) &&
-           hal::copy_from_user_pages<4096u>(dst, src_user, len, translate_user_page, phys_ptr, fast_copy);
+           hal::copy_from_user_pages<4096u>(dst, src_user, len, translate_user_page, ram_ptr, fast_copy);
 }
 
 bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
     return hal::user_range_valid(dst_user, len, kUserVirtBase, kUserVirtSize) &&
-           hal::copy_to_user_pages<4096u>(dst_user, src, len, translate_user_page, phys_ptr, fast_copy);
+           hal::copy_to_user_pages<4096u>(dst_user, src, len, translate_user_page, ram_ptr, fast_copy);
 }
 
 struct TrapFrame {
@@ -1599,6 +1629,20 @@ void tlb_flush_cpu() {
     asm volatile("mov %%cr3, %0\n\tmov %0, %%cr3" : "+r"(cr3) : : "memory");
 }
 
+// Takes the window pages of all CPUs, and leaves their entries not present.
+void init_window() {
+    if (!g_high_ram_end) return;
+    const size_t pages = g_cpu.count() * kWindowPages;
+    g_window = reinterpret_cast<uintptr_t>(map_mmio(0, pages * 4096u));
+    if (!g_window) {
+        g_high_ram_end = 0;
+        return g_mem.clip(kPhysMapSize);
+    }
+    g_window_ptes = mmio_pte(g_window); // the tables of the boot PDEs follow each other
+    for (size_t i = 0; i < pages; ++i) g_window_ptes[i] = 0x2u;
+    tlb_flush_cpu();
+}
+
 bool msi_alloc(hal::CpuId cpu, hal::MsiRoute* out) {
     return g_lapic.active() && g_cpu.has(cpu) && g_cpu[cpu].msi.alloc(cpu, g_cpu[cpu].hw_id, out);
 }
@@ -1675,11 +1719,11 @@ void boot_report(void (*put)(const char* s, size_t len)) {
         r.s(g_lapic.x2apic() ? " x2apic=on" : " x2apic=off");
         r.s(g_acpi.s3_valid && g_acpi.facs_pa ? " s3=yes\n" : " s3=no\n");
     }
-    if (g_mem_beyond_window != 0) {
+    if (g_mem_beyond_4g != 0) {
         const auto src = hal::x86::native_source();
         const auto id = hal::x86::identify(src);
         const bool lm = id.max_ext >= 0x80000001u && (src.cpuid(src.ctx, 0x80000001u, 0).d & (1u << 29));
-        r.s("[hal] RAM beyond the direct map, unused MiB: ").u(static_cast<uint32_t>(g_mem_beyond_window >> 20))
+        r.s("[hal] RAM beyond 4 GiB, unused MiB: ").u(static_cast<uint32_t>(g_mem_beyond_4g >> 20))
             .s(lm ? " (long mode available)\n" : " (no long mode)\n");
     }
     r.s("[hal] timer=").s(g_lapic_timer.active() ? "lapic hz=" : "pit hz=").u(g_lapic_timer.active() ? g_lapic_timer.hz() : kPitBaseHz).s("\n");
@@ -2524,7 +2568,7 @@ struct Vm86Memory { // for Vm86Monitor
     const Vm86Vm& vm;
     uint8_t* at(uint32_t gpa, uint32_t rights) const {
         const uint32_t* pte = gpa < 0x110000u ? vm_pte(vm, gpa) : nullptr;
-        const uintptr_t page = pte && (*pte & rights) == rights ? phys_ptr(*pte & ~0xFFFu) : 0u;
+        const uintptr_t page = pte && (*pte & rights) == rights ? ram_ptr(*pte & ~0xFFFu) : 0u;
         return page ? reinterpret_cast<uint8_t*>(page) + (gpa & 0xFFFu) : nullptr;
     }
     const uint8_t* map_read(uint32_t gpa) const { return at(gpa, kPteP); }
@@ -2806,7 +2850,7 @@ uint32_t vm86_emulate_pm_gp(Vm86Vm& vm, abi::VmExit* out) {
         if (lin_page != cached_lin_page) {
             const uint32_t* pte = vm_pte(vm, lin);
             if (!pte || (*pte & (kPteP | kPteU)) != (kPteP | kPteU)) return false;
-            const uintptr_t page = phys_ptr(*pte & ~0xFFFu);
+            const uintptr_t page = ram_ptr(*pte & ~0xFFFu);
             if (!page) return false;
             cached_lin_page = lin_page;
             cached_page = reinterpret_cast<const uint8_t*>(page);
@@ -2886,7 +2930,7 @@ bool vm86_emulate_dpmi_int31(Vm86Vm& vm, uint32_t ax) {
     const uint32_t lin0 = static_cast<uint32_t>(lin0_64);
     const uint32_t* pte0 = vm_pte(vm, lin0);
     if (!pte0 || (*pte0 & (kPteP | kPteU)) != (kPteP | kPteU)) return false;
-    const uintptr_t page0 = phys_ptr(*pte0 & ~0xFFFu);
+    const uintptr_t page0 = ram_ptr(*pte0 & ~0xFFFu);
     if (!page0) return false;
     if (reinterpret_cast<const uint8_t*>(page0)[lin0 & 0xFFFu] != 0xCDu) return false;
     uint8_t b1 = 0;
@@ -2895,7 +2939,7 @@ bool vm86_emulate_dpmi_int31(Vm86Vm& vm, uint32_t ax) {
     } else {
         const uint32_t* pte1 = vm_pte(vm, lin0 + 1u);
         if (!pte1 || (*pte1 & (kPteP | kPteU)) != (kPteP | kPteU)) return false;
-        const uintptr_t page1 = phys_ptr(*pte1 & ~0xFFFu);
+        const uintptr_t page1 = ram_ptr(*pte1 & ~0xFFFu);
         if (!page1) return false;
         b1 = reinterpret_cast<const uint8_t*>(page1)[0];
     }
@@ -3340,6 +3384,7 @@ bool vmx_available() {
     Cpu& me = this_cpu();
     if (me.vmxon_pa == 0) me.vmxon_pa = static_cast<uint32_t>(g_callbacks->alloc_pt_page());
     g_vmx.clear_remote_vmcs = vmx_remote_clear;
+    if (g_high_ram_end) g_vmx.high_mem = kPhysMapSize, g_vmx.high_page = window;
     g_vmx.init(me.vmxon_pa, g_callbacks->alloc_pt_page, g_callbacks->free_pt_page, kPhysMapBase);
     __atomic_store_n(&me.vmx_active, g_vmx.available, __ATOMIC_RELEASE);
     return g_vmx.available;
@@ -3396,7 +3441,8 @@ bool vm_map_op(hal::Vm& vm, uint64_t gpa, hal::PhysAddr hpa, size_t pages, bool 
     Vm86Vm* vm86 = vm86_of(vm);
     if (!vm86) {
         const bool zap_on_oom = hpa == 0 && writable;
-        return (hpa == 0 || (hpa <= kPhysMapSize && pages <= (kPhysMapSize - hpa) / 4096ull)) &&
+        const uint64_t end = g_high_ram_end ? g_high_ram_end : kPhysMapSize;
+        return (hpa == 0 || (hpa <= end && pages <= (end - hpa) / 4096ull)) &&
                g_vmx.map(static_cast<IntelVmx::Vm&>(vm), gpa, hpa, pages, writable, zap_on_oom);
     }
     if (pages == 0) return true;
@@ -3832,6 +3878,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         }
     }
     acpi_window_unmap(acpi_limit);
+    init_window();
     g_idle.init(hal::x86::native_source(), idle_use());
 
     boot_step("clocks and interrupts set up");
@@ -3861,6 +3908,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .aspace_switch = aspace_switch,
         .phys_write = phys_write,
         .phys_zero = phys_zero,
+        .high_page = [](hal::PhysAddr pa) { return window(pa, 1); },
         .cache_clean = cache_clean,
         .cache_wb_cpu = hal::x86::cache_wb_cpu_for(hal::x86::clflush_line()),
         .copy_from_user = copy_from_user,
@@ -3984,6 +4032,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .dev_vbase = kDevVirtBase,
         .dev_vsize = kDevVirtSize,
         .phys_map_base = kPhysMapBase,
+        .high_mem = g_high_ram_end ? kPhysMapSize : 0u,
         .acpi_lapic_base = static_cast<hal::PhysAddr>(g_acpi.lapic_base),
         .acpi_ioapic_base = static_cast<hal::PhysAddr>(g_acpi.ioapic_base),
         .acpi_ecam_base = static_cast<hal::PhysAddr>(g_acpi.ecam_base),

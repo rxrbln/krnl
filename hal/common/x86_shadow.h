@@ -19,7 +19,8 @@ struct GuestPaging {
 };
 
 // Memory: Mapping lookup(uint64_t gpa) ({hpa, writable}, hpa 0 = not mapped),
-// T* at<T>(uint64_t hpa), uint64_t alloc() (0 = none), void free(uint64_t hpa)
+// T* at<T>(uint64_t hpa), T* guest_at<T>(uint64_t hpa, uint32_t level) for one address per level at a time,
+// uint64_t alloc() (0 = none), void free(uint64_t hpa)
 struct ShadowTables {
     enum class Fill { kDone, kGuestFault, kMmio, kNoMemory };
     static constexpr uint32_t kPresent = 1u << 0, kWrite = 1u << 1, kUser = 1u << 2, kAccessed = 1u << 5, kDirty = 1u << 6, kLarge = 1u << 7, kGlobal = 1u << 8;
@@ -148,7 +149,7 @@ private:
                 mmio_write = false;
                 return Fill::kMmio;
             }
-            entry = *m.template at<uint64_t>(at);
+            entry = *m.template guest_at<uint64_t>(at, 0);
             if (!(entry & kPresent)) return Fill::kGuestFault;
             table = entry & kPaeFrame;
         }
@@ -162,10 +163,10 @@ private:
                 mmio_write = false;
                 return Fill::kMmio;
             }
-            used[level] = m.template at<uint32_t>(mapped.hpa);
+            used[level] = m.template guest_at<uint32_t>(mapped.hpa, level);
             used_gpa[level] = page.gpa;
             used_writable[level] = mapped.writable;
-            entry = pae ? *m.template at<uint64_t>(mapped.hpa) : *used[level];
+            entry = pae ? *m.template guest_at<uint64_t>(mapped.hpa, level) : *used[level];
             if (!(entry & kPresent)) return Fill::kGuestFault;
             rights &= static_cast<uint32_t>(entry);
             page.large = level == 0 && (entry & kLarge) && (pae || (g.cr4 & hw::kCr4Pse));

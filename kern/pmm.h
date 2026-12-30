@@ -59,6 +59,7 @@ public:
     bool can_touch() const { return free_for_programs() > touch_reserve_ / 2u; }
     // Whether the kernel keeps its share of the memory it can reach itself (all when there is no high memory).
     bool low_to_spare(size_t num_pages) const { return zones_[0].free >= low_reserve_ + num_pages; }
+    bool kernel_can_spare(size_t num_pages) const { return !high_mem_ || low_to_spare(num_pages); }
     size_t free_pages() const { return __atomic_load_n(&free_pages_, __ATOMIC_RELAXED); }
     // Without what is kept for the kernel where it cannot reach all memory
     size_t free_for_programs() const {
@@ -143,7 +144,7 @@ private:
         if (high_mem_ && may_be_high(use) && max_pa > high_mem_) return zones_[1].begin;
         return max_pa > dma_end_ ? dma_zone_.end : 0;
     }
-    bool may_take_spared(size_t num_pages, PageUse use) const { return !high_mem_ || !may_be_high(use) || low_to_spare(num_pages); }
+    bool may_take_spared(size_t num_pages, PageUse use) const { return !may_be_high(use) || kernel_can_spare(num_pages); }
     hal::PhysAddr reach_of(hal::PhysAddr max_pa, PageUse use) const {
         return high_mem_ && !may_be_high(use) && max_pa > high_mem_ ? high_mem_ : max_pa;
     }
