@@ -58,6 +58,28 @@ using ::modf;
 using ::copysign;
 using ::cbrt;
 using ::nearbyint;
+using ::rint;
+using ::expm1;
+using ::log1p;
+using ::logb;
+using ::sinh;
+using ::cosh;
+using ::tanh;
+using ::asinh;
+using ::acosh;
+using ::atanh;
+using ::remainder;
+using ::nextafter;
+using ::fdim;
+using ::erf;
+using ::erfc;
+using ::tgamma;
+using ::lgamma;
+using ::lrint;
+using ::llrint;
+using ::scalbn;
+using ::ilogb;
+using ::nan;
 
 using ::sinf;
 using ::cosf;
@@ -81,6 +103,17 @@ using ::log10f;
 using ::modff;
 using ::cbrtf;
 using ::nearbyintf;
+using ::rintf;
+using ::fmaf;
+using ::expm1f;
+using ::log1pf;
+using ::sinhf;
+using ::coshf;
+using ::tanhf;
+using ::asinhf;
+using ::acoshf;
+using ::atanhf;
+using ::nanf;
 
 // C++ float overloads
 inline float sin(float __x) noexcept { return ::sinf(__x); }
@@ -108,6 +141,15 @@ inline float frexp(float __x, int* __e) noexcept { return static_cast<float>(::f
 inline float copysign(float __x, float __y) noexcept { return __builtin_copysignf(__x, __y); }
 inline float cbrt(float __x) noexcept { return ::cbrtf(__x); }
 inline float nearbyint(float __x) noexcept { return ::nearbyintf(__x); }
+inline float rint(float __x) noexcept { return ::rintf(__x); }
+inline float expm1(float __x) noexcept { return ::expm1f(__x); }
+inline float log1p(float __x) noexcept { return ::log1pf(__x); }
+inline float sinh(float __x) noexcept { return ::sinhf(__x); }
+inline float cosh(float __x) noexcept { return ::coshf(__x); }
+inline float tanh(float __x) noexcept { return ::tanhf(__x); }
+inline float asinh(float __x) noexcept { return ::asinhf(__x); }
+inline float acosh(float __x) noexcept { return ::acoshf(__x); }
+inline float atanh(float __x) noexcept { return ::atanhf(__x); }
 
 // std::abs floating-point overloads
 inline float abs(float __x) noexcept { return __builtin_fabsf(__x); }

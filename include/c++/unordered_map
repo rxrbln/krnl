@@ -100,6 +100,9 @@ class unordered_map {
     pair<iterator, bool> insert(value_type&& __v) { return __tbl_.__emplace_unique(move(__v)); }
     template <class _P, class = typename enable_if<is_constructible<value_type, _P&&>::value>::type>
     pair<iterator, bool> insert(_P&& __v) { return __tbl_.__emplace_unique(forward<_P>(__v)); }
+    template <class _InputIt> void insert(_InputIt __first, _InputIt __last) {
+        for (; __first != __last; ++__first) __tbl_.__emplace_unique(*__first);
+    }
     template <class... _Args> pair<iterator, bool> emplace(_Args&&... __args) {
         return __tbl_.__emplace_unique(forward<_Args>(__args)...);
     }

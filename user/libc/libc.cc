@@ -1826,6 +1826,9 @@ int snprintf(char* buf, size_t cap, const char* fmt, ...) {
     return n;
 }
 
+static char* g_empty_environ[1] = {nullptr};
+char** environ = g_empty_environ;
+
 char* getenv(const char* name) {
     if (!name || name[0] == '\0') return nullptr;
     Guard g(g_env_lock);

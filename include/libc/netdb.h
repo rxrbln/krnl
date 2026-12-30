@@ -50,10 +50,19 @@ struct addrinfo {
 #define EAI_SOCKTYPE   -7
 #define EAI_SYSTEM     -11
 
+#define NI_MAXHOST     1025
+#define NI_MAXSERV     32
+#define NI_NUMERICHOST 0x01
+#define NI_NUMERICSERV 0x02
+#define NI_NAMEREQD    0x08
+
 int         getaddrinfo(const char* node, const char* service,
                         const struct addrinfo* hints, struct addrinfo** res);
 void        freeaddrinfo(struct addrinfo* res);
 const char* gai_strerror(int errcode);
+int         getnameinfo(const struct sockaddr* sa, socklen_t salen,
+                        char* host, socklen_t hostlen,
+                        char* serv, socklen_t servlen, int flags);
 
 #ifdef __cplusplus
 }

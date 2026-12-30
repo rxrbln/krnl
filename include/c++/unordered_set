@@ -52,6 +52,12 @@ class unordered_set {
         : __tbl_(__nb, __h, __eq) {
         for (const auto& __v : __il) insert(__v);
     }
+    template <class _InputIt>
+    unordered_set(_InputIt __first, _InputIt __last, size_type __nb = 0, const _Hash& __h = _Hash(),
+                  const _KeyEq& __eq = _KeyEq())
+        : __tbl_(__nb, __h, __eq) {
+        for (; __first != __last; ++__first) insert(*__first);
+    }
     unordered_set(const unordered_set&) = default;
     unordered_set(unordered_set&&) noexcept = default;
     unordered_set& operator=(const unordered_set&) = default;
@@ -76,6 +82,9 @@ class unordered_set {
     pair<iterator, bool> insert(value_type&& __v) {
         auto __r = __tbl_.__emplace_unique(move(__v));
         return {const_iterator(__r.first), __r.second};
+    }
+    template <class _InputIt> void insert(_InputIt __first, _InputIt __last) {
+        for (; __first != __last; ++__first) __tbl_.__emplace_unique(*__first);
     }
     template <class... _Args> pair<iterator, bool> emplace(_Args&&... __args) {
         auto __r = __tbl_.__emplace_unique(forward<_Args>(__args)...);

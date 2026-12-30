@@ -18,6 +18,7 @@
 #include "libc/netdb.h"
 #include "libc/netinet/in.h"
 #include "libc/poll.h"
+#include "libc/pwd.h"
 #include "libc/signal.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
@@ -26,7 +27,9 @@
 #include "libc/sys/ioctl.h"
 #include "libc/sys/socket.h"
 #include "libc/sys/stat.h"
+#include "libc/sys/sysinfo.h"
 #include "libc/sys/time.h"
+#include "libc/sys/utsname.h"
 #include "libc/termios.h"
 #include "libc/time.h"
 #include "libc/unistd.h"
@@ -861,6 +864,45 @@ const char* gai_strerror(int errcode) {
     }
 }
 
+int getnameinfo(const struct sockaddr* sa, socklen_t salen,
+                char* host, socklen_t hostlen,
+                char* serv, socklen_t servlen, int flags) {
+    if (!sa || salen < sizeof(sa->sa_family)) return EAI_FAIL;
+    if ((flags & NI_NAMEREQD) != 0) return EAI_NONAME;
+    if (sa->sa_family == AF_INET && salen >= sizeof(struct sockaddr_in)) {
+        const auto* s4 = reinterpret_cast<const struct sockaddr_in*>(sa);
+        if (host && hostlen > 0) {
+            if (!inet_ntop(AF_INET, &s4->sin_addr, host, hostlen)) return EAI_MEMORY;
+        }
+        if (serv && servlen > 0) {
+            snprintf(serv, servlen, "%u", static_cast<unsigned>(ntohs(s4->sin_port)));
+        }
+        return 0;
+    }
+    if (sa->sa_family == AF_INET6 && salen >= sizeof(struct sockaddr_in6)) {
+        const auto* s6 = reinterpret_cast<const struct sockaddr_in6*>(sa);
+        if (host && hostlen > 0) {
+            if (!inet_ntop(AF_INET6, &s6->sin6_addr, host, hostlen)) return EAI_MEMORY;
+        }
+        if (serv && servlen > 0) {
+            snprintf(serv, servlen, "%u", static_cast<unsigned>(ntohs(s6->sin6_port)));
+        }
+        return 0;
+    }
+    return EAI_FAMILY;
+}
+
+int truncate(const char* path, off_t length) {
+    if (!path) { errno = EFAULT; return -1; }
+    const int fd = open(path, O_WRONLY);
+    if (fd < 0) return -1;
+    const int rc = ftruncate(fd, length);
+    const int saved = errno;
+    close(fd);
+    errno = saved;
+    return rc;
+}
+
 // Signals & termios
 static_assert(sizeof(siginfo_t) == sizeof(abi::SigInfo), "siginfo_t ABI mismatch");
 static_assert(sizeof(ucontext_t) == sizeof(abi::SigUContext), "ucontext_t ABI mismatch");
@@ -1082,6 +1124,87 @@ int epoll_wait(int epfd, struct epoll_event* events, int maxevents, int timeout_
         events[i].data.u64 = buf[i].user_data;
     }
     return n;
+}
+
+struct passwd* getpwuid(uid_t uid) {
+    static struct passwd pw{};
+    static char name_buf[32];
+    static char passwd_buf[] = "x";
+    static char dir_buf[32];
+    static char shell_buf[] = "/bin/sh";
+    static char gecos_buf[] = "";
+    if (uid == 0) {
+        strcpy(name_buf, "root");
+        strcpy(dir_buf, "/");
+    } else {
+        snprintf(name_buf, sizeof(name_buf), "uid%u", static_cast<unsigned>(uid));
+        strcpy(dir_buf, "/tmp");
+    }
+    pw.pw_name = name_buf;
+    pw.pw_passwd = passwd_buf;
+    pw.pw_uid = uid;
+    pw.pw_gid = uid;
+    pw.pw_gecos = gecos_buf;
+    pw.pw_dir = dir_buf;
+    pw.pw_shell = shell_buf;
+    return &pw;
+}
+
+struct passwd* getpwnam(const char* name) {
+    if (!name) return nullptr;
+    if (strcmp(name, "root") == 0) return getpwuid(0);
+    return nullptr;
+}
+
+int sysinfo(struct sysinfo* info) {
+    if (!info) { errno = EFAULT; return -1; }
+    memset(info, 0, sizeof(*info));
+    struct timespec ts{};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) info->uptime = static_cast<long>(ts.tv_sec);
+    info->mem_unit = 1024u;
+    info->totalram = 256u * 1024u;
+    info->freeram = 128u * 1024u;
+    FILE* f = fopen("/proc/meminfo", "rb");
+    if (f) {
+        char line[128];
+        while (fgets(line, sizeof(line), f)) {
+            unsigned long v = 0;
+            if (strncmp(line, "MemTotal:", 9) == 0) {
+                v = strtoul(line + 9, nullptr, 10);
+                if (v) info->totalram = v;
+            } else if (strncmp(line, "MemFree:", 8) == 0 || strncmp(line, "MemAvailable:", 13) == 0) {
+                const char* p = strchr(line, ':');
+                if (p) {
+                    v = strtoul(p + 1, nullptr, 10);
+                    if (v) info->freeram = v;
+                }
+            }
+        }
+        fclose(f);
+    }
+    info->procs = 16;
+    return 0;
+}
+
+int uname(struct utsname* buf) {
+    if (!buf) { errno = EFAULT; return -1; }
+    memset(buf, 0, sizeof(*buf));
+    strcpy(buf->sysname, "krnl");
+    strcpy(buf->nodename, "krnl");
+    strcpy(buf->release, "0.16");
+    strcpy(buf->version, "krnl 0.16");
+#if defined(__x86_64__)
+    strcpy(buf->machine, "x86_64");
+#elif defined(__i386__)
+    strcpy(buf->machine, "i686");
+#elif defined(__aarch64__)
+    strcpy(buf->machine, "aarch64");
+#elif defined(__riscv)
+    strcpy(buf->machine, sizeof(void*) == 8 ? "riscv64" : "riscv32");
+#else
+    strcpy(buf->machine, "unknown");
+#endif
+    return 0;
 }
 
 } // extern "C"

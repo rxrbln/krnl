@@ -16,6 +16,8 @@ using ::clock_t;
 using ::tm;
 using ::timespec;
 using ::time;
+using ::clock;
+using ::mktime;
 using ::gmtime;
 using ::localtime;
 using ::strftime;

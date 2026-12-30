@@ -176,6 +176,18 @@ template <class _CharT, class _Traits = char_traits<_CharT>> class basic_string_
         if (__r != 0) return __r;
         return __size_ < __v.__size_ ? -1 : (__size_ > __v.__size_ ? 1 : 0);
     }
+    constexpr int compare(size_type __pos, size_type __count, basic_string_view __v) const {
+        return substr(__pos, __count).compare(__v);
+    }
+    constexpr int compare(const _CharT* __s) const noexcept {
+        return compare(basic_string_view(__s));
+    }
+    constexpr int compare(size_type __pos, size_type __count, const _CharT* __s) const {
+        return substr(__pos, __count).compare(basic_string_view(__s));
+    }
+    constexpr int compare(size_type __pos, size_type __count, const _CharT* __s, size_type __n) const {
+        return substr(__pos, __count).compare(basic_string_view(__s, __n));
+    }
 
     constexpr size_type find(basic_string_view __v, size_type __pos = 0) const noexcept {
         if (__v.__size_ == 0) return __pos <= __size_ ? __pos : npos;

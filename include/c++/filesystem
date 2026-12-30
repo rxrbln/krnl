@@ -1,0 +1,455 @@
+// Minimal POSIX-backed standard C++ <filesystem>
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <dirent.h>
+#include <string>
+#include <string_view>
+#include <sys/stat.h>
+#include <system_error>
+#include <unistd.h>
+#include <vector>
+
+namespace std {
+namespace filesystem {
+
+class path {
+    std::string __p_;
+  public:
+    path() = default;
+    path(const char* __s) : __p_(__s ? __s : "") {}
+    path(const std::string& __s) : __p_(__s) {}
+    path(std::string&& __s) noexcept : __p_(static_cast<std::string&&>(__s)) {}
+    path(std::string_view __sv) : __p_(__sv.data(), __sv.size()) {}
+
+    const std::string& native() const noexcept { return __p_; }
+    const char* c_str() const noexcept { return __p_.c_str(); }
+    std::string string() const { return __p_; }
+    std::string generic_string() const { return __p_; }
+    bool empty() const noexcept { return __p_.empty(); }
+    bool is_absolute() const noexcept { return !__p_.empty() && __p_[0] == '/'; }
+    bool is_relative() const noexcept { return !is_absolute(); }
+    bool has_parent_path() const noexcept { return !parent_path().empty(); }
+
+    path filename() const {
+        size_t __pos = __p_.find_last_of('/');
+        if (__pos == std::string::npos) return *this;
+        return path(__p_.substr(__pos + 1));
+    }
+
+    path parent_path() const {
+        if (__p_.empty()) return path();
+        size_t __end = __p_.size();
+        while (__end > 1 && __p_[__end - 1] == '/') --__end;
+        size_t __pos = __p_.find_last_of('/', __end - 1);
+        if (__pos == std::string::npos) return path();
+        if (__pos == 0) return path("/");
+        return path(__p_.substr(0, __pos));
+    }
+
+    path lexically_normal() const {
+        if (__p_.empty()) return path();
+        const bool __abs = is_absolute();
+        std::vector<std::string> __parts;
+        size_t __i = 0;
+        while (__i < __p_.size()) {
+            while (__i < __p_.size() && __p_[__i] == '/') ++__i;
+            if (__i >= __p_.size()) break;
+            size_t __j = __i;
+            while (__j < __p_.size() && __p_[__j] != '/') ++__j;
+            std::string __seg = __p_.substr(__i, __j - __i);
+            __i = __j;
+            if (__seg == ".") continue;
+            if (__seg == "..") {
+                if (!__parts.empty() && __parts.back() != "..") __parts.pop_back();
+                else if (!__abs) __parts.push_back("..");
+            } else {
+                __parts.push_back(static_cast<std::string&&>(__seg));
+            }
+        }
+        std::string __out = __abs ? "/" : "";
+        for (size_t __k = 0; __k < __parts.size(); ++__k) {
+            if (__k > 0) __out.push_back('/');
+            __out += __parts[__k];
+        }
+        if (__out.empty()) __out = ".";
+        return path(static_cast<std::string&&>(__out));
+    }
+
+    path& operator+=(const path& __rhs) { __p_ += __rhs.__p_; return *this; }
+    path& operator+=(const std::string& __rhs) { __p_ += __rhs; return *this; }
+    path& operator+=(std::string_view __rhs) { __p_.append(__rhs.data(), __rhs.size()); return *this; }
+    path& operator+=(const char* __rhs) { if (__rhs) __p_ += __rhs; return *this; }
+    path& operator+=(char __c) { __p_.push_back(__c); return *this; }
+
+    path operator/(const path& __rhs) const {
+        if (__rhs.__p_.empty()) return *this;
+        if (__p_.empty() || __rhs.__p_[0] == '/') return __rhs;
+        std::string __r = __p_;
+        if (__r.back() != '/') __r.push_back('/');
+        __r += __rhs.__p_;
+        return path(static_cast<std::string&&>(__r));
+    }
+    path operator/(const char* __rhs) const { return *this / path(__rhs); }
+    path operator/(const std::string& __rhs) const { return *this / path(__rhs); }
+
+    bool operator==(const path& __o) const noexcept { return __p_ == __o.__p_; }
+    bool operator!=(const path& __o) const noexcept { return __p_ != __o.__p_; }
+    bool operator<(const path& __o) const noexcept { return __p_ < __o.__p_; }
+};
+
+enum class file_type : int {
+    none = 0,
+    not_found = -1,
+    regular = 1,
+    directory = 2,
+    symlink = 3,
+    block = 4,
+    character = 5,
+    fifo = 6,
+    socket = 7,
+    unknown = 8,
+};
+
+class file_status {
+    file_type __type_ = file_type::none;
+  public:
+    constexpr explicit file_status(file_type __ft = file_type::none) noexcept : __type_(__ft) {}
+    constexpr file_type type() const noexcept { return __type_; }
+    void type(file_type __ft) noexcept { __type_ = __ft; }
+};
+
+enum class directory_options : unsigned {
+    none = 0,
+    follow_directory_symlink = 1,
+    skip_permission_denied = 2,
+};
+
+enum class copy_options : unsigned {
+    none = 0,
+    skip_existing = 1,
+    overwrite_existing = 2,
+    update_existing = 4,
+};
+
+inline file_type __mode_to_ftype(uint32_t __m) noexcept {
+    if (S_ISREG(__m)) return file_type::regular;
+    if (S_ISDIR(__m)) return file_type::directory;
+    if (S_ISLNK(__m)) return file_type::symlink;
+    if (S_ISBLK(__m)) return file_type::block;
+    if (S_ISCHR(__m)) return file_type::character;
+    if (S_ISFIFO(__m)) return file_type::fifo;
+    if (S_ISSOCK(__m)) return file_type::socket;
+    return file_type::unknown;
+}
+
+inline file_status status(const path& __p, error_code& __ec) noexcept {
+    __ec.clear();
+    struct stat __st{};
+    if (::stat(__p.c_str(), &__st) != 0) {
+        if (errno == ENOENT || errno == ENOTDIR) return file_status(file_type::not_found);
+        __ec.assign(errno);
+        return file_status(file_type::none);
+    }
+    return file_status(__mode_to_ftype(__st.st_mode));
+}
+
+inline file_status symlink_status(const path& __p, error_code& __ec) noexcept {
+    __ec.clear();
+    struct stat __st{};
+    if (::lstat(__p.c_str(), &__st) != 0) {
+        if (errno == ENOENT || errno == ENOTDIR) return file_status(file_type::not_found);
+        __ec.assign(errno);
+        return file_status(file_type::none);
+    }
+    return file_status(__mode_to_ftype(__st.st_mode));
+}
+
+inline bool exists(file_status __s) noexcept {
+    return __s.type() != file_type::none && __s.type() != file_type::not_found;
+}
+inline bool is_directory(file_status __s) noexcept { return __s.type() == file_type::directory; }
+inline bool is_regular_file(file_status __s) noexcept { return __s.type() == file_type::regular; }
+inline bool is_symlink(file_status __s) noexcept { return __s.type() == file_type::symlink; }
+
+inline bool exists(const path& __p, error_code& __ec) noexcept { return exists(status(__p, __ec)); }
+inline bool exists(const path& __p) noexcept { error_code __ec; return exists(__p, __ec); }
+inline bool is_directory(const path& __p, error_code& __ec) noexcept { return is_directory(status(__p, __ec)); }
+inline bool is_regular_file(const path& __p, error_code& __ec) noexcept { return is_regular_file(status(__p, __ec)); }
+inline bool is_symlink(const path& __p, error_code& __ec) noexcept { return is_symlink(symlink_status(__p, __ec)); }
+
+inline path read_symlink(const path& __p, error_code& __ec) {
+    __ec.clear();
+    char __buf[1024];
+    const ssize_t __n = ::readlink(__p.c_str(), __buf, sizeof(__buf) - 1);
+    if (__n < 0) {
+        __ec.assign(errno ? errno : EIO);
+        return path();
+    }
+    __buf[__n] = '\0';
+    return path(__buf);
+}
+
+inline void create_symlink(const path& __target, const path& __link, error_code& __ec) noexcept {
+    __ec.clear();
+    if (::symlink(__target.c_str(), __link.c_str()) != 0) __ec.assign(errno ? errno : EIO);
+}
+
+inline path current_path(error_code& __ec) {
+    __ec.clear();
+    char __buf[1024];
+    if (!::getcwd(__buf, sizeof(__buf))) {
+        __ec.assign(errno ? errno : EIO);
+        return path();
+    }
+    return path(__buf);
+}
+
+inline void current_path(const path& __p, error_code& __ec) noexcept {
+    __ec.clear();
+    if (::chdir(__p.c_str()) != 0) __ec.assign(errno ? errno : EIO);
+}
+
+inline path weakly_canonical(const path& __p, error_code& __ec) {
+    __ec.clear();
+    if (__p.empty()) return path();
+    path __abs = __p.is_absolute() ? __p : (current_path(__ec) / __p);
+    if (__ec) return __p.lexically_normal();
+    return __abs.lexically_normal();
+}
+
+inline path relative(const path& __p, const path& __base, error_code& __ec) {
+    __ec.clear();
+    std::string __ps = weakly_canonical(__p, __ec).string();
+    std::string __bs = weakly_canonical(__base, __ec).string();
+    if (__ec) return path();
+    if (__bs.size() > 1 && __bs.back() == '/') __bs.pop_back();
+    if (__ps == __bs) return path(".");
+    if (__bs == "/" && !__ps.empty() && __ps[0] == '/') return path(__ps.substr(1));
+    if (__ps.size() > __bs.size() && __ps.compare(0, __bs.size(), __bs) == 0 && __ps[__bs.size()] == '/') {
+        return path(__ps.substr(__bs.size() + 1));
+    }
+    return path(__ps);
+}
+
+inline bool create_directory(const path& __p, error_code& __ec) noexcept {
+    __ec.clear();
+    if (::mkdir(__p.c_str(), 0755) == 0) return true;
+    if (errno == EEXIST && is_directory(__p, __ec)) return false;
+    __ec.assign(errno ? errno : EIO);
+    return false;
+}
+
+inline bool create_directories(const path& __p, error_code& __ec) {
+    __ec.clear();
+    if (__p.empty()) return false;
+    if (is_directory(__p, __ec)) return false;
+    std::string __s = __p.string();
+    bool __created = false;
+    for (size_t __i = 1; __i <= __s.size(); ++__i) {
+        if (__i == __s.size() || __s[__i] == '/') {
+            std::string __sub = __s.substr(0, __i);
+            if (__sub.empty()) continue;
+            struct stat __st{};
+            if (::stat(__sub.c_str(), &__st) == 0) {
+                if (!S_ISDIR(__st.st_mode)) {
+                    __ec.assign(ENOTDIR);
+                    return false;
+                }
+                continue;
+            }
+            if (::mkdir(__sub.c_str(), 0755) == 0) {
+                __created = true;
+            } else if (errno != EEXIST) {
+                __ec.assign(errno);
+                return false;
+            }
+        }
+    }
+    return __created;
+}
+
+inline bool remove(const path& __p, error_code& __ec) noexcept {
+    __ec.clear();
+    struct stat __st{};
+    if (::lstat(__p.c_str(), &__st) != 0) {
+        if (errno == ENOENT) return false;
+        __ec.assign(errno);
+        return false;
+    }
+    const int __rc = S_ISDIR(__st.st_mode) ? ::rmdir(__p.c_str()) : ::unlink(__p.c_str());
+    if (__rc != 0) {
+        __ec.assign(errno ? errno : EIO);
+        return false;
+    }
+    return true;
+}
+
+class directory_entry {
+    filesystem::path __p_;
+    bool __is_dir_ = false;
+  public:
+    directory_entry() = default;
+    directory_entry(const filesystem::path& __p, bool __d) : __p_(__p), __is_dir_(__d) {}
+    const filesystem::path& path() const noexcept { return __p_; }
+    bool is_directory() const noexcept { return __is_dir_; }
+    bool is_directory(error_code& __ec) const noexcept { __ec.clear(); return __is_dir_; }
+    bool is_regular_file() const noexcept { return !__is_dir_; }
+    bool is_regular_file(error_code& __ec) const noexcept { __ec.clear(); return !__is_dir_; }
+};
+
+class directory_iterator {
+    std::vector<directory_entry> __ents_;
+    size_t __idx_ = 0;
+  public:
+    directory_iterator() = default;
+    directory_iterator(const path& __p, error_code& __ec) {
+        __ec.clear();
+        DIR* __d = ::opendir(__p.c_str());
+        if (!__d) {
+            __ec.assign(errno ? errno : ENOENT);
+            return;
+        }
+        while (struct dirent* __e = ::readdir(__d)) {
+            if (std::strcmp(__e->d_name, ".") == 0 || std::strcmp(__e->d_name, "..") == 0) continue;
+            path __child = __p / __e->d_name;
+            bool __dir = (__e->d_type == DT_DIR);
+            if (__e->d_type == DT_UNKNOWN) {
+                struct stat __st{};
+                if (::stat(__child.c_str(), &__st) == 0) __dir = S_ISDIR(__st.st_mode);
+            }
+            __ents_.emplace_back(__child, __dir);
+        }
+        ::closedir(__d);
+    }
+
+    const directory_entry& operator*() const noexcept { return __ents_[__idx_]; }
+    const directory_entry* operator->() const noexcept { return &__ents_[__idx_]; }
+    directory_iterator& operator++() noexcept { ++__idx_; return *this; }
+    bool operator==(const directory_iterator& __o) const noexcept {
+        const bool __a = (__idx_ >= __ents_.size());
+        const bool __b = (__o.__idx_ >= __o.__ents_.size());
+        return (__a && __b) || (!__a && !__b && __idx_ == __o.__idx_);
+    }
+    bool operator!=(const directory_iterator& __o) const noexcept { return !(*this == __o); }
+    directory_iterator begin() const { return *this; }
+    directory_iterator end() const { return directory_iterator(); }
+};
+
+class recursive_directory_iterator {
+    std::vector<directory_entry> __stack_;
+    bool __recurse_pending_ = true;
+
+    void __push_dir(const path& __dir, error_code& __ec) {
+        DIR* __d = ::opendir(__dir.c_str());
+        if (!__d) {
+            if (errno != EACCES && errno != EPERM) __ec.assign(errno ? errno : ENOENT);
+            return;
+        }
+        std::vector<directory_entry> __tmp;
+        while (struct dirent* __e = ::readdir(__d)) {
+            if (std::strcmp(__e->d_name, ".") == 0 || std::strcmp(__e->d_name, "..") == 0) continue;
+            path __child = __dir / __e->d_name;
+            bool __is_d = (__e->d_type == DT_DIR);
+            if (__e->d_type == DT_UNKNOWN) {
+                struct stat __st{};
+                if (::lstat(__child.c_str(), &__st) == 0) __is_d = S_ISDIR(__st.st_mode);
+            }
+            __tmp.emplace_back(__child, __is_d);
+        }
+        ::closedir(__d);
+        for (size_t __i = __tmp.size(); __i > 0; --__i) __stack_.push_back(__tmp[__i - 1]);
+    }
+
+  public:
+    recursive_directory_iterator() = default;
+    recursive_directory_iterator(const path& __p, directory_options /*__opts*/, error_code& __ec) {
+        __ec.clear();
+        __push_dir(__p, __ec);
+    }
+    recursive_directory_iterator(const path& __p, error_code& __ec)
+        : recursive_directory_iterator(__p, directory_options::none, __ec) {}
+
+    const directory_entry& operator*() const noexcept { return __stack_.back(); }
+    const directory_entry* operator->() const noexcept { return &__stack_.back(); }
+
+    void disable_recursion_pending() noexcept { __recurse_pending_ = false; }
+
+    recursive_directory_iterator& increment(error_code& __ec) {
+        __ec.clear();
+        if (__stack_.empty()) return *this;
+        directory_entry __cur = __stack_.back();
+        __stack_.pop_back();
+        const bool __do_rec = __recurse_pending_;
+        __recurse_pending_ = true;
+        if (__do_rec && __cur.is_directory()) __push_dir(__cur.path(), __ec);
+        return *this;
+    }
+
+    recursive_directory_iterator& operator++() {
+        error_code __ec;
+        return increment(__ec);
+    }
+
+    bool operator==(const recursive_directory_iterator& __o) const noexcept {
+        return __stack_.empty() && __o.__stack_.empty();
+    }
+    bool operator!=(const recursive_directory_iterator& __o) const noexcept { return !(*this == __o); }
+};
+
+inline uintmax_t remove_all(const path& __p, error_code& __ec) {
+    __ec.clear();
+    struct stat __st{};
+    if (::lstat(__p.c_str(), &__st) != 0) {
+        if (errno == ENOENT) return 0;
+        __ec.assign(errno);
+        return static_cast<uintmax_t>(-1);
+    }
+    uintmax_t __n = 0;
+    if (S_ISDIR(__st.st_mode)) {
+        for (const auto& __ent : directory_iterator(__p, __ec)) {
+            if (__ec) return static_cast<uintmax_t>(-1);
+            uintmax_t __sub = remove_all(__ent.path(), __ec);
+            if (__ec) return static_cast<uintmax_t>(-1);
+            __n += __sub;
+        }
+    }
+    if (remove(__p, __ec)) ++__n;
+    return __n;
+}
+
+inline void rename(const path& __from, const path& __to, error_code& __ec) noexcept {
+    __ec.clear();
+    if (::rename(__from.c_str(), __to.c_str()) != 0) __ec.assign(errno ? errno : EIO);
+}
+
+inline bool copy_file(const path& __from, const path& __to, copy_options __opts, error_code& __ec) {
+    __ec.clear();
+    if (__opts == copy_options::none && exists(__to, __ec)) {
+        __ec.assign(EEXIST);
+        return false;
+    }
+    FILE* __in = ::fopen(__from.c_str(), "rb");
+    if (!__in) { __ec.assign(errno ? errno : ENOENT); return false; }
+    FILE* __out = ::fopen(__to.c_str(), "wb");
+    if (!__out) { ::fclose(__in); __ec.assign(errno ? errno : EIO); return false; }
+    char __buf[4096];
+    bool __ok = true;
+    while (size_t __r = ::fread(__buf, 1, sizeof(__buf), __in)) {
+        if (::fwrite(__buf, 1, __r, __out) != __r) { __ok = false; break; }
+    }
+    ::fclose(__in);
+    if (::fclose(__out) != 0) __ok = false;
+    if (!__ok) __ec.assign(EIO);
+    return __ok;
+}
+
+} // namespace filesystem
+} // namespace std

@@ -522,12 +522,21 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
     int compare(const basic_string& __o) const noexcept { return compare(__o.__data_, __o.__size_); }
     int compare(const _CharT* __s) const noexcept { return compare(__s, _Traits::length(__s)); }
     int compare(size_type __pos, size_type __count, const basic_string& __o) const {
+        return compare(__pos, __count, basic_string_view<_CharT, _Traits>(__o.__data_, __o.__size_));
+    }
+    int compare(size_type __pos, size_type __count, basic_string_view<_CharT, _Traits> __sv) const {
         if (__pos > __size_) __throw_out_of_range("basic_string::compare");
         size_type __rlen = (__count < __size_ - __pos) ? __count : (__size_ - __pos);
-        size_type __mlen = __rlen < __o.__size_ ? __rlen : __o.__size_;
-        int __r = _Traits::compare(__data_ + __pos, __o.__data_, __mlen);
+        size_type __mlen = __rlen < __sv.size() ? __rlen : __sv.size();
+        int __r = _Traits::compare(__data_ + __pos, __sv.data(), __mlen);
         if (__r != 0) return __r;
-        return __rlen < __o.__size_ ? -1 : (__rlen > __o.__size_ ? 1 : 0);
+        return __rlen < __sv.size() ? -1 : (__rlen > __sv.size() ? 1 : 0);
+    }
+    int compare(size_type __pos, size_type __count, const _CharT* __s) const {
+        return compare(__pos, __count, basic_string_view<_CharT, _Traits>(__s));
+    }
+    int compare(size_type __pos, size_type __count, const _CharT* __s, size_type __n) const {
+        return compare(__pos, __count, basic_string_view<_CharT, _Traits>(__s, __n));
     }
 
     bool starts_with(basic_string_view<_CharT, _Traits> __sv) const noexcept {

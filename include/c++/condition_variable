@@ -1,0 +1,69 @@
+// Standard C++ <condition_variable> over POSIX pthread_cond_t
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <chrono>
+#include <errno.h>
+#include <mutex>
+#include <pthread.h>
+
+namespace std {
+
+enum class cv_status {
+    no_timeout,
+    timeout,
+};
+
+class condition_variable {
+    pthread_cond_t __cv_ = PTHREAD_COND_INITIALIZER;
+  public:
+    typedef pthread_cond_t* native_handle_type;
+    condition_variable() noexcept = default;
+    condition_variable(const condition_variable&) = delete;
+    condition_variable& operator=(const condition_variable&) = delete;
+    ~condition_variable() { ::pthread_cond_destroy(&__cv_); }
+
+    void notify_one() noexcept { ::pthread_cond_signal(&__cv_); }
+    void notify_all() noexcept { ::pthread_cond_broadcast(&__cv_); }
+
+    void wait(unique_lock<mutex>& __lk) {
+        ::pthread_cond_wait(&__cv_, __lk.mutex()->native_handle());
+    }
+
+    template <class _Pred> void wait(unique_lock<mutex>& __lk, _Pred __pred) {
+        while (!__pred()) wait(__lk);
+    }
+
+    template <class _Rep, class _Period>
+    cv_status wait_for(unique_lock<mutex>& __lk, const chrono::duration<_Rep, _Period>& __rel) {
+        const auto __ns = chrono::duration_cast<chrono::nanoseconds>(__rel).count();
+        struct timespec __ts{};
+        ::clock_gettime(CLOCK_REALTIME, &__ts);
+        if (__ns > 0) {
+            int64_t __total = static_cast<int64_t>(__ts.tv_nsec) + __ns;
+            __ts.tv_sec += __total / 1000000000LL;
+            __ts.tv_nsec = static_cast<long>(__total % 1000000000LL);
+        }
+        const int __rc = ::pthread_cond_timedwait(&__cv_, __lk.mutex()->native_handle(), &__ts);
+        return __rc == ETIMEDOUT ? cv_status::timeout : cv_status::no_timeout;
+    }
+
+    template <class _Rep, class _Period, class _Pred>
+    bool wait_for(unique_lock<mutex>& __lk, const chrono::duration<_Rep, _Period>& __rel, _Pred __pred) {
+        const auto __deadline = chrono::steady_clock::now() + chrono::duration_cast<chrono::nanoseconds>(__rel);
+        while (!__pred()) {
+            const auto __now = chrono::steady_clock::now();
+            if (__now >= __deadline) return __pred();
+            if (wait_for(__lk, __deadline - __now) == cv_status::timeout) return __pred();
+        }
+        return true;
+    }
+
+    native_handle_type native_handle() noexcept { return &__cv_; }
+};
+
+} // namespace std

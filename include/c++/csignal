@@ -1,0 +1,17 @@
+// C++ wrapper for <signal.h>
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <signal.h>
+
+namespace std {
+
+typedef int sig_atomic_t;
+using ::signal;
+using ::raise;
+
+} // namespace std
