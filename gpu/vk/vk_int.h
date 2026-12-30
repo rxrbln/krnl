@@ -19,11 +19,11 @@ using gpu::Vec;
 
 // Non-dispatchable handles are pointers on 64-bit targets and uint64_t on 32-bit ones.
 template <class T, class H> inline T* obj(H h) {
-    if constexpr (__is_pointer(H)) return reinterpret_cast<T*>(h);
+    if constexpr (!__is_same(H, uint64_t)) return reinterpret_cast<T*>(h);
     else return reinterpret_cast<T*>(static_cast<uintptr_t>(h));
 }
 template <class H, class T> inline H handle(T* p) {
-    if constexpr (__is_pointer(H)) return reinterpret_cast<H>(p);
+    if constexpr (!__is_same(H, uint64_t)) return reinterpret_cast<H>(p);
     else return static_cast<H>(reinterpret_cast<uintptr_t>(p));
 }
 

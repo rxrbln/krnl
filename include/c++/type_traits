@@ -238,8 +238,20 @@ template <class _Tp, bool _Vp> struct __is_destructible<_Tp, true, _Vp> : true_t
 template <class _Tp> struct __is_destructible<_Tp, false, true> : false_type {};
 } // namespace __detail
 template <class _Tp> struct is_destructible : __detail::__is_destructible<_Tp> {};
+#if __has_builtin(__is_trivially_destructible) && __has_builtin(__is_nothrow_destructible)
 template <class _Tp> struct is_trivially_destructible : bool_constant<__is_trivially_destructible(_Tp)> {};
 template <class _Tp> struct is_nothrow_destructible : bool_constant<__is_nothrow_destructible(_Tp)> {};
+#else // GCC 14
+namespace __detail {
+template <class _Tp, bool = is_destructible<_Tp>::value && !is_reference<_Tp>::value> struct __nothrow_destroys : is_destructible<_Tp> {};
+template <class _Tp> struct __nothrow_destroys<_Tp, true> {
+    using _Up = typename remove_all_extents<_Tp>::type;
+    static constexpr bool value = noexcept(declval<_Up&>().~_Up());
+};
+} // namespace __detail
+template <class _Tp> struct is_trivially_destructible : bool_constant<is_destructible<_Tp>::value && __has_trivial_destructor(_Tp)> {};
+template <class _Tp> struct is_nothrow_destructible : bool_constant<__detail::__nothrow_destroys<_Tp>::value> {};
+#endif
 template <class _Tp> struct has_virtual_destructor : bool_constant<__has_virtual_destructor(_Tp)> {};
 
 // Swappability lives in <__move> (needs std::swap); declared here for completeness.
