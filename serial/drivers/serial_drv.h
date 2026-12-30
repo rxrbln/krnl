@@ -35,6 +35,8 @@ struct SerialDev {
     void (*rx_irq_enable)(SerialDev* self) = nullptr;
     // Optional: interrupt while the transmitter takes bytes.
     void (*tx_irq)(SerialDev* self, bool on) = nullptr;
+    // Optional, with rx_irq_enable: whether the port asks for an interrupt now.
+    bool (*pending)(SerialDev* self) = nullptr;
     // Optional: line speed, frame format and modem lines; without it the port keeps the setup of the firmware.
     // False: the port cannot do that, nothing was changed.
     bool (*configure)(SerialDev* self, const LineConfig& line) = nullptr;

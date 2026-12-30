@@ -1473,7 +1473,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
 
     abi::Sqe zc = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cons_fd),
                                 0, static_cast<uint32_t>(pos), 0, 12);
-    zc.flags = abi::kSqeFlagShm;
+    zc.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
     zc.aux[0] = static_cast<uint64_t>(shm_id);
     zc.offset = 0;
     usr::ring_call(ring, zc);
@@ -1516,10 +1516,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
 
     abi::Sqe zc2 = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cons_fd),
                                  0, static_cast<uint32_t>(pos2), 0, 20);
-    zc2.flags = abi::kSqeFlagShm;
+    zc2.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
     zc2.aux[0] = static_cast<uint64_t>(shm_id);
     zc2.offset = 256;
-    usr::ring_push(ring, zc2);
+    usr::ring_call(ring, zc2);
     usr::queue_close(ring, ticks_fd, 21);
     usr::queue_close(ring, cons_fd, 22);
     usr::queue_exit(ring, 0);

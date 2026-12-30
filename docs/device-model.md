@@ -310,7 +310,8 @@ without that interrupt (`zilog-z8530`, `apple-s5l`) make the server wait, which 
 meanwhile. `/dev/ttyS<n>ctl` sets a port (`baud 9600`, `fmt 8n1`, `dtr 0`, `rts 1`) and answers with an error
 what it cannot do: only 16550s with a known clock take a speed and format so far, the PC ports and those that a
 HAL lists beside the console (`kPlatform16550`, as Malta's second port); the others keep what the firmware or
-the HAL set. `com <n>` in `/dev/consctl` moves the
+the HAL set. Input that no task has read waits, up to 64 KB for each port. Reading the file shows the settings
+and what was lost: `overruns` in the port, `dropped` for lack of a reader. `com <n>` in `/dev/consctl` moves the
 console to the n-th port. `scripts/test-serial.py` runs the four ports of a PC at once.
 
 ## 3. Planned Next Step: Scoped Per-Device Hardware Capabilities

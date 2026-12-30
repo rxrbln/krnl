@@ -93,14 +93,16 @@ public:
     bool empty() const { return bytes_.empty() && ends_.empty(); }
     bool ready() const {
         if (raw_) return !bytes_.empty();
-        if (bytes_.full() || !ends_.empty()) return true;
-        for (uint32_t i = 0; i < bytes_.size(); ++i) if (bytes_.at(i) == '\n') return true;
-        return false;
+        return bytes_.full() || !ends_.empty() || lines_ != 0;
     }
-    size_t push(const char* s, size_t n) { return bytes_.push(s, n); }
-    bool push(char c) { return bytes_.push(c); }
+    size_t push(const char* s, size_t n) {
+        n = bytes_.push(s, n);
+        lines_ += lines(bytes_.size() - static_cast<uint32_t>(n), bytes_.size());
+        return n;
+    }
+    bool push(char c) { return push(&c, 1) == 1; }
     void push_key_sequence(const char* s, size_t n) {
-        if (raw_ && n <= bytes_.available()) (void)bytes_.push(s, n);
+        if (raw_ && n <= bytes_.available()) (void)push(s, n);
     }
     // Ctrl-D: what was typed of the line can be read. If that is nothing, a read gets end-of-file.
     void end_input() {
@@ -138,13 +140,22 @@ public:
     void clear() {
         bytes_.clear();
         ends_.clear();
+        lines_ = 0;
     }
 
 private:
     static constexpr size_t kMostEnds = 4096;
 
+    // Counted here, not in the page of the client, which can change it
+    uint32_t lines(uint32_t at, uint32_t end) const {
+        uint32_t n = 0;
+        for (; at < end; ++at) n += bytes_.at(at) == '\n';
+        return n;
+    }
     uint32_t pop(char* dst, uint32_t n) {
-        n = static_cast<uint32_t>(bytes_.pop(dst, n));
+        if (n > bytes_.size()) n = bytes_.size();
+        lines_ -= lines(0, n);
+        (void)bytes_.pop(dst, n);
         taken_ += n;
         return n;
     }
@@ -152,6 +163,7 @@ private:
     ByteQueue bytes_;
     gpu::Vec<uint32_t> ends_; // of the input, as counted by taken_
     uint32_t taken_ = 0;      // bytes read so far, modulo 2^32
+    uint32_t lines_ = 0;      // whole lines in bytes_
     bool raw_ = false;
 };
 
@@ -195,8 +207,10 @@ struct Terminal {
 
 // A serial port with its terminal. The ports come from the drivers in serial/drivers; no hardware is known here.
 struct UartPort {
-    static constexpr uint32_t kRxLimit = 4096; // one client SHM page: the longest line a read can return
-    static constexpr uint32_t kTxLimit = 8192; // the page of a client, with '\r' before each '\n'
+    static constexpr uint32_t kRxLimit = 64u * 1024u; // without flow control: until a busy program reads
+    static constexpr uint32_t kRxTurn = 4096;         // at once from one port, then the others
+    static constexpr uint32_t kTxLimit = 64u * 1024u; // of short texts that many clients posted
+    static constexpr uint32_t kTxTurn = 8192;         // of pages: one, with '\r' before each '\n'
     static constexpr uint32_t kPollMs = 10, kCheckMs = 1000, kProof = 3;
     struct Answer {
         uint32_t req_id, status;
@@ -208,7 +222,8 @@ struct UartPort {
     serial::LineConfig line{};
     Terminal tty{};
     LineQueue rx{kRxLimit};
-    ByteQueue stage{kRxLimit}; // received while the server waited for a transmitter, before the line discipline ran
+    uint32_t dropped = 0;      // received bytes for which rx had no room
+    ByteQueue stage{kRxTurn};  // received while the server waited for a transmitter, before the line discipline ran
     ByteQueue tx{kTxLimit};    // waits for the transmit interrupt
     ParkedReads parked;
     gpu::Vec<Answer> writers;  // answered when tx is empty
@@ -218,6 +233,7 @@ struct UartPort {
     bool irq = false, queues = false, tx_irq = false;
     uint32_t check_ms = 0;     // how long a read waits before the port is looked at without an interrupt, 0: for ever
     uint32_t rx_irqs = 0, tx_late = 0;
+    bool in = false, out = false; // whether bytes came and went in this round
 
     bool absent() const { return !dev || dev->absent; }
 
@@ -239,6 +255,7 @@ struct UartPort {
         return abi::kErrOk;
     }
 
+    bool asks() const { return irq && dev->pending && dev->pending(dev); }
     bool sent(char c) { return dev->tx(dev, static_cast<uint8_t>(c)) != serial::Tx::kBusy; }
 
     // Moves what the transmitter takes; its interrupt stays on for the rest.
@@ -259,6 +276,9 @@ struct UartPort {
     // Waits until done() while all ports go on. A transmitter that stands still ends it.
     template <typename Done> static void wait(Done done);
     void flush() { wait([&] { return tx.empty(); }); }
+
+    // How much of a client's page is taken at once, each byte perhaps with a '\r'
+    size_t room() const { return tx.size() < kTxTurn ? (kTxTurn - tx.size()) / 2u : 0; }
 
     // queue: the byte may wait in tx. Without a transmit interrupt or with tx full the server waits.
     void put(char c, bool queue = true) {
@@ -1003,7 +1023,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 return;
             }
         }
-        (void)u.rx.push(c);
+        if (!u.rx.push(c)) ++u.dropped;
     };
 
     auto tty_write = [&](UartPort& u, const char* text, size_t n) {
@@ -1067,7 +1087,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     auto drain_uart_rx = [&](UartPort& u) {
         uint32_t n = 0;
         char ch = 0;
-        for (; n < UartPort::kRxLimit; ++n) {
+        for (; n < UartPort::kRxTurn; ++n) {
             if (!u.stage.empty()) (void)u.stage.pop(&ch, 1);
             else if (!u.receive(&ch)) break;
             rx_input(u, ch);
@@ -1111,6 +1131,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     abi::IpcMsg msg;
     int32_t r = 1;
+    constexpr uint32_t kTurns = 4; // then the clients
     bool logged = drain_klog(); // later the wait below reports new lines, too
     for (;;) {
         // Leave HID events for the graphical terminal when nobody is reading the console.
@@ -1118,10 +1139,28 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (kbd_wanted) drain_keyboard();
         // All ports, also those no task reads: Ctrl-C ends the running foreground process, and no receive FIFO overruns.
         uint32_t wait_ms = kbd_wanted ? UartPort::kPollMs : 0, moved = 0, irqs = 0;
+        // Ports that share a line which reports edges raise it again only after all of them were idle at once: serve them
+        // until none asks for an interrupt.
+        bool asks = true, again = false;
+        for (uint32_t turn = 0; asks && turn < kTurns; ++turn) {
+            asks = false;
+            for (UartPort* u : g_uarts) {
+                if (!u) continue;
+                const bool ask = u->asks();
+                if (turn != 0 && !ask) continue;
+                const bool in = drain_uart_rx(*u) != 0, out = u->pump();
+                asks |= ask;
+                again |= u->irq && !u->dev->pending && (in || out);
+                u->in |= in;
+                u->out |= out;
+            }
+        }
+        again |= asks;
         UartPort* received = nullptr;
         for (UartPort* u : g_uarts) {
             if (!u) continue;
-            const bool in = drain_uart_rx(*u) != 0, out = u->pump();
+            const bool in = u->in, out = u->out;
+            u->in = u->out = false;
             moved += in || out;
             irqs += u->irq;
             if (in) received = u;
@@ -1132,17 +1171,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 const UartPort::Answer& a = u->writers.back();
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, a.req_id, 0, 0, a.status, 104));
             }
-            uint32_t ms = !u->parked.empty() || input_polled(*u) ? u->check_ms : 0;
+            again |= !u->stage.empty(); // received while another port waited for its transmitter
+            uint32_t ms = u->fg_pid != 0 || !u->parked.empty() || input_polled(*u) ? u->check_ms : 0;
             if (!u->tx.empty()) ms = UartPort::kPollMs;
             if (ms && (!wait_ms || ms < wait_ms)) wait_ms = ms;
         }
         if (r == 0 && !logged && moved == 1 && received) received->interrupted();
         polled.update(ring, events_of);
-        // An interrupt ends the wait, so that the receive FIFOs are drained in time. Ports that share a line which reports
-        // edges raise it again only after all of them were idle at once: go round until none has anything.
+        // An interrupt ends the wait, so that the receive FIFOs are drained in time.
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
                                       reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 102);
-        const bool again = moved != 0 && irqs != 0;
         if (again) recv.op_flags = abi::kIpcRecvNoWait;
         else if (irqs) recv.op_flags = abi::kIpcRecvWakeIrq;
         recv.aux[0] = abi::kIrqAny;
@@ -1153,8 +1191,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
         const int32_t got = usr::ipc_recv(ring, recv);
         r = again && got == abi::kErrAgain ? 1 : got; // without a wait there was no timeout
-        // Kernel lines logged before this request was sent print before its text.
-        logged = drain_klog();
+        // Kernel lines logged before this request was sent print before its text. They end a wait, too.
+        logged = got != abi::kErrAgain && drain_klog();
         if (got > 0) {
             if (msg.op == static_cast<uint32_t>(abi::OpCode::kPoll)) {
                 polled.add(ring, msg, events_of(usr::msg_endpoint(msg), msg.fid));
@@ -1260,7 +1298,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         } else if (msg.shm_id == 0 || !base) {
                             reply_status = static_cast<uint32_t>(abi::kErrInval);
                         } else {
-                            char st[96];
+                            char st[128];
                             size_t pos = usr::fmt_buf(st, "mode=%s fg=%u baud=%u fmt=%u%c%u",
                                                       u.rx.raw() ? "raw" : "cooked", u.fg_pid, u.line.baud,
                                                       static_cast<unsigned>(u.line.data_bits), u.line.parity,
@@ -1269,6 +1307,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 pos = usr::fmt_append(st, pos, " port=0x%03x", static_cast<unsigned>(static_cast<uint16_t>(u.dev->io_port)));
                             }
                             if (u.dev && u.dev->overruns) pos = usr::fmt_append(st, pos, " overruns=%u", u.dev->overruns);
+                            if (u.dropped) pos = usr::fmt_append(st, pos, " dropped=%u", u.dropped);
                             const size_t off = msg.file_offset < pos ? static_cast<size_t>(msg.file_offset) : pos;
                             const size_t n = pos - off < msg.len ? pos - off : msg.len;
                             for (size_t i = 0; i < n; ++i) base[msg.shm_offset + i] = st[off + i];
@@ -1330,12 +1369,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (nonblock && !u.tx.empty()) {
                     reply_status = static_cast<uint32_t>(abi::kErrWouldBlock);
                 } else {
+                    // Who sends a page waits for the answer and sends the rest then. Text in the message may be posted: all of it.
+                    if (client_page && n > u.room()) n = u.room();
                     if (u.rx.raw() && &u != &console) {
                         for (size_t i = 0; i < n; ++i) u.put(src[i]);
                     } else {
                         tty_write(u, src, n);
                     }
-                    reply_status = static_cast<uint32_t>(n);
+                    reply_status = static_cast<uint32_t>(n || !msg.len ? static_cast<int32_t>(n) : abi::kErrAgain);
                     if (!nonblock && !u.tx.empty() && u.writers.push({msg.req_id, reply_status})) continue;
                 }
             }

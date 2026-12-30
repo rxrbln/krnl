@@ -14,8 +14,9 @@ import time
 from pathlib import Path
 
 users = importlib.import_module("test-users")
-PROGRAMS = ["dd", "sleep", "kill"]
+PROGRAMS = ["dd", "kill"]
 FURTHER = (1, 2, 3)  # /dev/ttyS<n>
+WAITS = 65536  # bytes of input that wait for a reader
 
 
 def echo(ports, total, timeout=60):
@@ -25,8 +26,8 @@ def echo(ports, total, timeout=60):
     by_socket = {ports[n]: n for n in ports}
     end = time.monotonic() + timeout
     while any(len(got[n]) < total for n in ports) and time.monotonic() < end:
-        # at most 4 KiB on the way: neither end drops input for want of a reader
-        ready = [ports[n] for n in ports if todo[n] and len(sent[n]) - len(todo[n]) - len(got[n]) < 4096]
+        # some of it on the way: neither end drops input for want of a reader
+        ready = [ports[n] for n in ports if todo[n] and len(sent[n]) - len(todo[n]) - len(got[n]) < WAITS // 2]
         readable, writable, _ = select.select(list(by_socket), ready, [], 1)
         for s in readable:
             got[by_socket[s]] += s.recv(65536)
@@ -56,9 +57,20 @@ def main():
         try:
             ports = {n: listeners[n].accept()[0] for n in FURTHER}
             g.ready()
+            early = random.Random(0).randbytes(WAITS + 1000)
+            ports[1].sendall(early)
+            end = time.monotonic() + 20
+            while "dropped=1000" not in g.run("cat /dev/ttyS1ctl")[0] and time.monotonic() < end:
+                time.sleep(1)
+            g.check("cat /dev/ttyS1ctl", True, "dropped=1000")
             for n in FURTHER:
                 g.check(f"ls /dev/ttyS{n}", True, f"ttyS{n}")
                 g.run(f"cat -u < /dev/ttyS{n} > /dev/ttyS{n} &")
+            back, end = b"", time.monotonic() + 20
+            while len(back) < WAITS and time.monotonic() < end:
+                if select.select([ports[1]], [], [], 1)[0]:
+                    back += ports[1].recv(65536)
+            expect("what came before its reader", back == early[:WAITS], f"{len(back)} bytes")
             wrong = echo(ports, 65536)
             expect("all ports at once", not wrong, wrong)
 

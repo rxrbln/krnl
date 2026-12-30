@@ -89,6 +89,10 @@ void ns_tx_irq(SerialDev* self, bool on) {
     d->set_ier();
 }
 
+bool ns_pending(SerialDev* self) {
+    return !(static_cast<Ns16550*>(self)->rd(hw::kUartIir) & hw::kUartIirNone); // also none where no device drives the bus
+}
+
 // A speed off by more than 3 % is no speed of this port.
 bool ns_configure(SerialDev* self, const LineConfig& line) {
     auto* d = static_cast<Ns16550*>(self);
@@ -126,6 +130,7 @@ Ns16550* create(uintptr_t base, uint32_t port, uint32_t irq, const Ns16550Layout
     if (layout.rx_irq) {
         d->rx_irq_enable = ns_rx_irq_enable;
         d->tx_irq = ns_tx_irq;
+        d->pending = ns_pending;
     }
     if (layout.clock_hz) d->configure = ns_configure;
     return d;
