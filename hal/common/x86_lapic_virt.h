@@ -196,6 +196,17 @@ struct VirtLapic {
         return (vec >= 0 && (static_cast<uint32_t>(vec) >> 4) > (priority() >> 4)) ? vec : -1;
     }
 
+    // Class of highest IRR vector currently masked solely by TPR (above highest ISR), for VMX TPR_THRESHOLD.
+    uint32_t tpr_threshold() const {
+        if (!enabled()) return 0u;
+        const int32_t vec = highest_atomic(irr);
+        if (vec < 0) return 0u;
+        const uint32_t vclass = static_cast<uint32_t>(vec) >> 4;
+        const int32_t serving = highest_local(isr);
+        const uint32_t isr_class = serving >= 0 ? (static_cast<uint32_t>(serving) >> 4) : 0u;
+        return (vclass > isr_class && vclass <= (tpr >> 4)) ? vclass : 0u;
+    }
+
     void ack_vector(uint32_t vec) {
         if (vec < 16u || vec >= 256u) return;
         const uint32_t bit = 1u << (vec % 32u);

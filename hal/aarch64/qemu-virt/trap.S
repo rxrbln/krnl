@@ -235,13 +235,16 @@ hal_el2_vectors: /* while the host runs: only its calls come */
     el2_unexpected 7
 
 .balign 2048
-el2_guest_vectors: /* while a guest runs (EL1 is AArch64, so the first four of a lower EL) */
+el2_guest_vectors: /* while a guest runs (both AArch64 and AArch32 lower ELs) */
     el2_unexpected 8
     el2_exit KRNL_EL2_EXIT_SYNC
     el2_exit KRNL_EL2_EXIT_IRQ
     el2_exit KRNL_EL2_EXIT_FIQ
     el2_exit KRNL_EL2_EXIT_SERROR
-    el2_unexpected 4
+    el2_exit KRNL_EL2_EXIT_SYNC
+    el2_exit KRNL_EL2_EXIT_IRQ
+    el2_exit KRNL_EL2_EXIT_FIQ
+    el2_exit KRNL_EL2_EXIT_SERROR
 
 .balign 128
 el2_host_call:

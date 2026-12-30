@@ -385,6 +385,7 @@ struct AmdIommu {
 
     bool map_page(int32_t dom_id, uint64_t iova, uint64_t pa, bool read, bool write) {
         if (!ready || !alloc_page || dom_id < 1 || static_cast<size_t>(dom_id) > kMaxDomains) return false;
+        if ((iova & 0xFFFULL) != 0 || (pa & 0xFFFULL) != 0 || (iova >> 48) != 0) return false;
         Domain& d = domains[static_cast<size_t>(dom_id - 1)];
         if (!d.used || !d.root_pa) return false;
 
@@ -418,7 +419,8 @@ struct AmdIommu {
         if (!d.used || !d.root_pa) return false;
         if (pages == 0) return true;
         if ((iova & 0xFFFULL) != 0 || (pa & 0xFFFULL) != 0) return false;
-        if (pages > (~uint64_t{0} - iova) / 4096u || pages > (~uint64_t{0} - pa) / 4096u) return false;
+        constexpr uint64_t kMaxIova48 = 1ULL << 48;
+        if (iova >= kMaxIova48 || pages > (kMaxIova48 - iova) / 4096u || pages > (~uint64_t{0} - pa) / 4096u) return false;
 
         const uint64_t leaf_bits = kPtePresent | (read ? kPteIr : 0ULL) | (write ? kPteIw : 0ULL);
         bool overwritten = false;
@@ -458,6 +460,7 @@ struct AmdIommu {
 
     bool unmap_page(int32_t dom_id, uint64_t iova) {
         if (!ready || dom_id < 1 || static_cast<size_t>(dom_id) > kMaxDomains) return false;
+        if ((iova & 0xFFFULL) != 0 || (iova >> 48) != 0) return false;
         Domain& d = domains[static_cast<size_t>(dom_id - 1)];
         if (!d.used || !d.root_pa) return false;
 
@@ -483,7 +486,9 @@ struct AmdIommu {
         Domain& d = domains[static_cast<size_t>(dom_id - 1)];
         if (!d.used || !d.root_pa) return false;
         if (pages == 0) return true;
-        if (pages > (~uint64_t{0} - iova) / 4096u) return false;
+        if ((iova & 0xFFFULL) != 0) return false;
+        constexpr uint64_t kMaxIova48 = 1ULL << 48;
+        if (iova >= kMaxIova48 || pages > (kMaxIova48 - iova) / 4096u) return false;
 
         bool any = false;
         for (size_t p = 0; p < pages; ++p) {

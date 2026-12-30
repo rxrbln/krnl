@@ -90,6 +90,7 @@ struct IntelVmx : Vmcs {
         uint64_t     guest_xcr0 = 1ULL;    // guest XCR0 (bit 0 = x87 always set)
         uint64_t     fpu_mask = 0x3ULL;    // union of XCR0 features touched by this vCPU
         uint64_t     cr2 = 0, cr8 = 0;
+        uint32_t     tpr_thresh = 0;       // cached kVmcsTprThreshold
         uint32_t     cpu = ~0u;            // that ran it last
         uint32_t     map_changes = 0;      // that CPU and the shadow tables know
         uint16_t     vpid = 0;
@@ -1367,9 +1368,9 @@ private:
     }
     static void write_dr7(uintptr_t v) { asm volatile("mov %0, %%dr7" : : "r"(v)); }
 
-    // A VM exit sets fixed limits; that of TR cuts off the I/O permission bitmap (SDM 3C, 28.5.2).
-    static void restore_tables(const TablePtr& gdt, const TablePtr& idt, bool restore_tr) {
-        asm volatile("lgdt %0; lidt %1" : : "m"(gdt), "m"(idt));
+    // A VM exit sets fixed limits; GDT/TR limits must be restored, while IDT (256*16=4096B) already fits under 0xFFFF.
+    static void restore_tables(const TablePtr& gdt, const TablePtr& /*idt*/, bool restore_tr) {
+        asm volatile("lgdt %0" : : "m"(gdt));
         if (!restore_tr) return;
         uint16_t tr = 0;
         asm volatile("str %0" : "=r"(tr));
@@ -1663,6 +1664,11 @@ private:
                 auto* vtpr_ptr = reinterpret_cast<uint32_t*>(at<uint8_t>(vcpu.virt_apic_pa) + 0x80u);
                 const uint32_t want_vtpr = irqchip ? (vcpu.lapic.tpr & 0xF0u) : static_cast<uint32_t>((vcpu.cr8 & 0xFu) << 4);
                 if (*vtpr_ptr != want_vtpr) *vtpr_ptr = want_vtpr;
+                const uint32_t want_thresh = irqchip ? vcpu.lapic.tpr_threshold() : 0u;
+                if (want_thresh != vcpu.tpr_thresh) {
+                    vmwrite(kVmcsTprThreshold, want_thresh);
+                    vcpu.tpr_thresh = want_thresh;
+                }
             }
             if (!cr2_loaded || vcpu.cr2_dirty) {
                 loaded_cr2 = word(vcpu.cr2);

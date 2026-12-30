@@ -290,11 +290,14 @@ struct ArmSmmuv3 {
         }
         const size_t idx = static_cast<size_t>((iova >> 12) & 0x1FFu);
         auto* pte = static_cast<uint64_t*>(ptr(cur));
+        const bool was_valid = (pte[idx] & kS2Valid) != 0;
         pte[idx] = (pa & kS2AddrMask) | kS2Valid | kS2Table | kS2AttrNorm | kS2ShInner | kS2Af |
                    kS2ApRead | (writable ? kS2ApWrite : 0ULL);
         dsb();
-        (void)push_cmd(kCmdTlbiNsnhAll, 0);
-        cmd_sync();
+        if (was_valid) {
+            (void)push_cmd(kCmdTlbiNsnhAll, 0);
+            cmd_sync();
+        }
         return true;
     }
 
@@ -317,10 +320,19 @@ struct ArmSmmuv3 {
         cmd_sync();
     }
 
+    bool is_device_attached(uint16_t sid) const {
+        for (size_t i = 0; i < kMaxDomains; ++i) {
+            if (!domains[i].used) continue;
+            for (size_t j = 0; j < domains[i].sid_count; ++j)
+                if (domains[i].sids[j] == sid) return true;
+        }
+        return false;
+    }
+
     bool attach_device(int32_t dom_id, uint16_t sid) {
         if (!ready || dom_id < 0 || static_cast<size_t>(dom_id) >= kMaxDomains || sid >= kMaxStreamIds) return false;
         Domain& d = domains[dom_id];
-        if (!d.used || d.sid_count >= kMaxDomainSids) return false;
+        if (!d.used || d.sid_count >= kMaxDomainSids || is_device_attached(sid)) return false;
         write_ste_stage2(sid, d.vmid, d.root_pa);
         (void)push_cmd(kCmdCfgiSte | (static_cast<uint64_t>(sid) << 32), 1ULL); // Leaf=1
         (void)push_cmd(kCmdTlbiNsnhAll, 0);

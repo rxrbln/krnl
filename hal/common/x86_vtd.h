@@ -464,6 +464,8 @@ struct IntelVtd {
         if (!ready || dom_id < 0 || static_cast<size_t>(dom_id) >= kMaxDomains) return false;
         Domain& d = domains[dom_id];
         if (!d.used || d.root_pa == 0) return false;
+        if ((iova & 0xFFFULL) != 0 || (pa & 0xFFFULL) != 0) return false;
+        if ((iova >> (d.agaw48 ? 48 : 39)) != 0) return false;
         const int top_level = d.agaw48 ? 3 : 2;
         if (!d.agaw48 && iova >= (1ULL << 39)) return false;
         if (d.agaw48 && iova >= (1ULL << 48)) return false;
@@ -504,20 +506,34 @@ struct IntelVtd {
 
     bool map_range(int32_t dom_id, uint64_t iova, hal::PhysAddr pa, size_t pages, bool readable, bool writable) {
         if (!ready || dom_id < 0 || static_cast<size_t>(dom_id) >= kMaxDomains) return false;
-        for (size_t i = 0; i < pages; ++i) {
-            if (!map_page_no_flush(dom_id, iova + i * 4096ULL, pa + i * 4096ULL, readable, writable)) return false;
+        Domain& d = domains[dom_id];
+        if (!d.used || d.root_pa == 0) return false;
+        if (pages == 0) return true;
+        if ((iova & 0xFFFULL) != 0 || (pa & 0xFFFULL) != 0) return false;
+        const uint64_t max_iova = 1ULL << (d.agaw48 ? 48 : 39);
+        if (iova >= max_iova || pages > (max_iova - iova) / 4096ULL || pages > (~uint64_t{0} - pa) / 4096ULL) return false;
+        bool ok = true;
+        size_t mapped = 0;
+        for (; mapped < pages; ++mapped) {
+            if (!map_page_no_flush(dom_id, iova + mapped * 4096ULL, pa + mapped * 4096ULL, readable, writable)) {
+                ok = false;
+                break;
+            }
         }
-        const uint16_t did = domains[dom_id].did;
-        for (size_t u = 0; u < unit_count; ++u) {
-            if (units[u].te_enabled) invalidate_iotlb_domain(units[u], did);
+        if (mapped > 0) {
+            const uint16_t did = d.did;
+            for (size_t u = 0; u < unit_count; ++u) {
+                if (units[u].te_enabled) invalidate_iotlb_domain(units[u], did);
+            }
         }
-        return true;
+        return ok;
     }
 
     void unmap_page_no_flush(int32_t dom_id, uint64_t iova) {
         if (!ready || dom_id < 0 || static_cast<size_t>(dom_id) >= kMaxDomains) return;
         Domain& d = domains[dom_id];
         if (!d.used || d.root_pa == 0) return;
+        if ((iova & 0xFFFULL) != 0 || (iova >> (d.agaw48 ? 48 : 39)) != 0) return;
         const int top_level = d.agaw48 ? 3 : 2;
         uint64_t cur_pa = d.root_pa;
         for (int lvl = top_level; lvl > 0; --lvl) {
@@ -543,8 +559,14 @@ struct IntelVtd {
 
     bool unmap_range(int32_t dom_id, uint64_t iova, size_t pages) {
         if (!ready || dom_id < 0 || static_cast<size_t>(dom_id) >= kMaxDomains) return false;
+        Domain& d = domains[dom_id];
+        if (!d.used || d.root_pa == 0) return false;
+        if (pages == 0) return true;
+        if ((iova & 0xFFFULL) != 0) return false;
+        const uint64_t max_iova = 1ULL << (d.agaw48 ? 48 : 39);
+        if (iova >= max_iova || pages > (max_iova - iova) / 4096ULL) return false;
         for (size_t i = 0; i < pages; ++i) unmap_page_no_flush(dom_id, iova + i * 4096ULL);
-        const uint16_t did = domains[dom_id].did;
+        const uint16_t did = d.did;
         for (size_t u = 0; u < unit_count; ++u) {
             if (units[u].te_enabled) invalidate_iotlb_domain(units[u], did);
         }
@@ -583,7 +605,21 @@ struct IntelVtd {
             __atomic_store_n(&ctx[df * 2u + 1u], hi, __ATOMIC_RELEASE);
             __atomic_store_n(&ctx[df * 2u], lo, __ATOMIC_RELEASE);
             flush_if_incoherent(u, &ctx[df * 2u], 16u);
-            if (!u.te_enabled) (void)enable_translation(u);
+            if (!u.te_enabled && !enable_translation(u)) {
+                // Roll back already-written context entries on translation enable failure.
+                for (size_t r = 0; r <= i; ++r) {
+                    Unit& ru = units[r];
+                    auto* rctx = static_cast<uint64_t*>(ptr(ru.ctx_pa[bus]));
+                    __atomic_store_n(&rctx[df * 2u], 0ULL, __ATOMIC_RELEASE);
+                    __atomic_store_n(&rctx[df * 2u + 1u], 0ULL, __ATOMIC_RELEASE);
+                    flush_if_incoherent(ru, &rctx[df * 2u], 16u);
+                    if (ru.te_enabled) {
+                        invalidate_context_global(ru);
+                        invalidate_iotlb_domain(ru, d.did);
+                    }
+                }
+                return false;
+            }
             invalidate_context_global(u);
             invalidate_iotlb_domain(u, d.did);
         }

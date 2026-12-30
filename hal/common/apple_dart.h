@@ -269,10 +269,17 @@ struct AppleDart {
         return static_cast<uint64_t>(ttbr & 0x7FFFFFFFu) << shift;
     }
 
+    uint64_t max_phys_mask() const {
+        if (type == DartType::kT6000) return kPteT6000PaMask << kPteT6000PaShift;
+        if (uses_dart2_pte()) return kPteDart2PaMask << kPteT6000PaShift;
+        return kPteT8020PaMask;
+    }
+
     uint64_t format_pte(uint64_t phys, uint32_t flags, bool is_leaf = true) const {
         uint64_t pte = kPteValid;
         if (uses_dart2_pte()) {
-            pte |= (phys >> kPteT6000PaShift) & kPteDart2PaMask;
+            const uint64_t mask = (type == DartType::kT6000) ? kPteT6000PaMask : kPteDart2PaMask;
+            pte |= (phys >> kPteT6000PaShift) & mask;
             if (is_leaf) pte |= kPteSubpageEndFull;
         } else {
             pte |= phys & kPteT8020PaMask;
@@ -288,7 +295,8 @@ struct AppleDart {
     uint64_t pte_to_phys(uint64_t pte) const {
         if ((pte & 1ULL) == 0u) return 0u;
         if (uses_dart2_pte()) {
-            return (pte & kPteDart2PaMask) << kPteT6000PaShift;
+            const uint64_t mask = (type == DartType::kT6000) ? kPteT6000PaMask : kPteDart2PaMask;
+            return (pte & mask) << kPteT6000PaShift;
         }
         return pte & kPteT8020PaMask;
     }
@@ -357,6 +365,7 @@ struct AppleDart {
         if (!active() || sid >= max_streams || !alloc.alloc_page || !alloc.phys_to_virt) return false;
         const uint64_t align_mask = static_cast<uint64_t>(page_size) - 1u;
         if ((iova & align_mask) != 0u || (phys & align_mask) != 0u) return false;
+        if ((phys & ~max_phys_mask()) != 0u) return false;
 
         const uint32_t lbits = level_bits();
         const uint64_t idx_mask = (1ULL << lbits) - 1u;
@@ -367,9 +376,10 @@ struct AppleDart {
 
         const uintptr_t ttbr_reg = base + ttbr_offset(sid, static_cast<uint32_t>(ttbr_idx));
         uint64_t l1_phys = ttbr_to_phys(rd32(ttbr_reg));
+        bool need_flush = false;
         if (l1_phys == 0u) {
             l1_phys = alloc.alloc_page(alloc.ctx, page_size);
-            if (l1_phys == 0u) return false;
+            if (l1_phys == 0u || (l1_phys & ~max_phys_mask()) != 0u) return false;
             wr32(ttbr_reg, format_ttbr(l1_phys));
             if (is_t8110_family()) {
                 enable_stream_bit(sid, true);
@@ -377,6 +387,7 @@ struct AppleDart {
             } else {
                 wr32(base + tcr_offset(sid), kT8020TcrTranslate);
             }
+            need_flush = true;
         }
 
         auto* l1 = static_cast<uint64_t*>(alloc.phys_to_virt(alloc.ctx, l1_phys));
@@ -384,7 +395,7 @@ struct AppleDart {
         uint64_t l2_phys = pte_to_phys(rd_pte(&l1[l1_idx]));
         if (l2_phys == 0u) {
             l2_phys = alloc.alloc_page(alloc.ctx, page_size);
-            if (l2_phys == 0u) return false;
+            if (l2_phys == 0u || (l2_phys & ~max_phys_mask()) != 0u) return false;
             wr_pte(&l1[l1_idx], format_pte(l2_phys, kDartProtRead | kDartProtWrite, false));
         }
 
@@ -395,7 +406,7 @@ struct AppleDart {
 #if defined(__aarch64__)
         asm volatile("dsb ishst" ::: "memory");
 #endif
-        if (had_old) flush_tlb(sid);
+        if (had_old || need_flush) flush_tlb(sid);
         return true;
     }
 

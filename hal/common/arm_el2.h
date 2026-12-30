@@ -98,8 +98,8 @@ struct Hyp : hal::Stage2<GuestDesc> {
     static constexpr size_t kSctlr = (__builtin_offsetof(abi::VmRegs, sctlr_el1) - __builtin_offsetof(abi::VmRegs, sp_el0)) / 8;
 
     struct Vcpu : hal::Vcpu {
-        alignas(64) Switch sw{};
-        alignas(16) uint8_t fpu[544]{}; // v0 .. v31, FPCR, FPSR
+        alignas(128) Switch sw{};
+        alignas(128) uint8_t fpu[544]{}; // v0 .. v31, FPCR, FPSR (isolated from EL2 dc ivac lines)
         Vm* vm = nullptr;
         Vcpu* next = nullptr;
         uint64_t irq = 0; // kVmIrq*

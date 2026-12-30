@@ -269,7 +269,8 @@ hal_exception_entries:
 .endr
 
 hal_trap_common:
-    cld
+    pushl $0x2            /* clear DF, NT, TF, IF, and SMAP AC on IDT entry */
+    popfl
     pusha
     push %ds
     push %es

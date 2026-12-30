@@ -867,8 +867,9 @@ public:
         DecodedMmio    mmio_op{};
         uint64_t       mmio_gpa = 0;
 
-        // Cross-CPU shadow TLB purge request
+        // Cross-CPU shadow TLB / vTLB purge request
         volatile uint32_t pending_flush = 0;
+        volatile uint32_t pending_vtlb_purge = 0;
         volatile uint32_t wake_flag = 0;
         int32_t        loaded_pcpu = -1;
     };
@@ -989,6 +990,7 @@ public:
         v.in_use = true;
         v.mmio_pending = false;
         v.pending_flush = 0;
+        v.pending_vtlb_purge = 0;
         v.wake_flag = 0;
         v.loaded_pcpu = -1;
         memset(&v.guest, 0, sizeof(v.guest));
@@ -1123,7 +1125,14 @@ public:
         v.guest.pr = in.pr | 1ULL;
         v.guest.iip = in.iip & ~0xFULL;
         v.vpd->vpsr = in.vpsr & ~kPsrVm;
-        v.guest.ifs = (in.ifs & 0x3FFFFFFFFFULL) | (1ULL << 63); // ensure rfi always loads guest CFM
+        // Validate CFM/IFS fields before hardware rfi under PSR.ic=0.
+        const uint64_t raw_cfm = in.ifs & 0x3FFFFFFFFFULL;
+        const uint32_t sof = static_cast<uint32_t>(raw_cfm & 0x7Fu);
+        const uint32_t sol = static_cast<uint32_t>((raw_cfm >> 7) & 0x7Fu);
+        const uint32_t sor = static_cast<uint32_t>((raw_cfm >> 14) & 0xFu);
+        if (sof > 96u || sol > sof || sor * 8u > sof) return false;
+        if ((in.bspstore & 7ULL) != 0ULL) return false;
+        v.guest.ifs = raw_cfm | (1ULL << 63); // ensure rfi always loads guest CFM
         v.vpd->vcr[kCrIfa] = in.ifa;
         v.vpd->vcr[kCrIsr] = in.isr;
         v.vpd->vcr[kCrIim] = in.iim;
@@ -1152,16 +1161,16 @@ public:
         for (int i = 0; i < 16; ++i) v.pkr[i] = in.pkr[i];
         for (int i = 0; i < 5; ++i) if (in.cpuid[i]) v.vpd->vcpuid[i] = in.cpuid[i];
 
-        v.guest.rsc = in.rsc;
-        v.guest.bsp = in.bsp;
+        v.guest.rsc = in.rsc & 0x1FULL; // mask loadrs & reserved bits before PSR.ic=0 load
+        v.guest.bsp = in.bsp & ~7ULL;
         v.guest.bspstore = in.bspstore;
         v.guest.rnat = in.rnat;
         v.guest.unat = in.unat;
         v.guest.ccv = in.ccv;
-        v.guest.pfs = in.pfs;
+        v.guest.pfs = in.pfs & 0xC000003FFFFFFFFFULL;
         v.guest.lc = in.lc;
-        v.guest.ec = in.ec;
-        v.guest.fpsr = in.fpsr ? in.fpsr : kFpsrDefault;
+        v.guest.ec = in.ec & 0x3FULL;
+        v.guest.fpsr = in.fpsr ? (in.fpsr & 0x00003FFFFFFFFFFFULL) : kFpsrDefault;
         v.lsapic.itc_offset_ = in.itc_offset;
         for (int i = 0; i < 8; ++i) v.guest.kr[i] = in.kr[i];
 
@@ -1306,7 +1315,10 @@ public:
                 v.lsapic.set_vector(*v.vpd, 2u);
             }
         }
-        if ((run.flags & abi::kVmRunFlush) || __atomic_exchange_n(&v.pending_flush, 0u, __ATOMIC_ACQ_REL)) {
+        if (__atomic_exchange_n(&v.pending_vtlb_purge, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            v.vtlb.purge_all_tc();
+        }
+        if ((run.flags & abi::kVmRunFlush) || __atomic_exchange_n(&v.pending_flush, 0u, __ATOMIC_ACQ_REL) != 0u) {
             bump_rid_gen(v);
         }
     }
@@ -1677,7 +1689,8 @@ private:
     uint64_t make_shadow_rr(const Vcpu& v, uint32_t reg) const {
         const bool virt = (v.vpd->vpsr & (kPsrDt | kPsrIt)) != 0;
         const uint64_t grr = v.vpd->vrr[reg & 7u];
-        const uint32_t guest_rid = virt ? static_cast<uint32_t>((grr >> kRrRidShift) & 0xFFFFu)
+        // Separate virtual RIDs (0..0x7FFF) from metaphysical RIDs (0xFFF8..0xFFFF).
+        const uint32_t guest_rid = virt ? static_cast<uint32_t>((grr >> kRrRidShift) & 0x7FFFu)
                                         : (0xFFF8u + (reg & 7u));
         const uint32_t host_rid = (v.vm->rid_base + (v.rid_gen << 16) + guest_rid) & 0xFFFFFFu;
         const uint8_t ps = static_cast<uint8_t>((grr >> kRrPsShift) & 0x3Fu);
@@ -1692,11 +1705,14 @@ private:
 
     // Compute real hardware cr.ipsr for entering VT-i guest mode:
     // Always PSR.vm=1, PSR.bn=1 (bank-0 reserved for VMM IVT), PSR.it/dt/rt=1, PSR.ic=1, PSR.i=1.
+    // Demote guest CPL 0..1 to hardware CPL=2 so PL=0 VMM TRs (dtr[7] shadow VHPT) are never guest-writable.
     void sync_host_ipsr(Vcpu& v) {
         const uint64_t vpsr = v.vpd->vpsr;
         const uint64_t pass = kPsrBe | kPsrUp | kPsrAc | kPsrMfl | kPsrMfh | kPsrDfl | kPsrDfh |
-                              kPsrCplMask | kPsrRiMask | kPsrSs | kPsrEd | kPsrDa | kPsrIa;
-        v.guest.host_ipsr = (vpsr & pass) | kPsrVm | kPsrBn | kPsrIc | kPsrI | kPsrDt | kPsrRt | kPsrIt;
+                              kPsrRiMask | kPsrSs | kPsrEd | kPsrDa | kPsrIa;
+        const uint64_t guest_cpl = (vpsr & kPsrCplMask) >> 32;
+        const uint64_t host_cpl = guest_cpl < 2ULL ? 2ULL : guest_cpl;
+        v.guest.host_ipsr = (vpsr & pass) | (host_cpl << 32) | kPsrVm | kPsrBn | kPsrIc | kPsrI | kPsrDt | kPsrRt | kPsrIt;
     }
 
     void complete_mmio(Vcpu& v, uint64_t load_val) {
@@ -1825,6 +1841,9 @@ private:
             }
             const bool eff_writable = writable && !pkr_force_ro;
             // Guard against any shadow page overlapping our reserved VMM shadow VHPT window
+            if (ifa >= kShadowVhptVa && ifa < kShadowVhptVa + kShadowVhptSize) {
+                return emit_mmio_exit(v, gpa, run);
+            }
             uint64_t aligned_va = ifa & ~((1ULL << shadow_ps) - 1ULL);
             if (aligned_va <= kShadowVhptVa + kShadowVhptSize - 1ULL &&
                 aligned_va + (1ULL << shadow_ps) - 1ULL >= kShadowVhptVa) {
@@ -1839,7 +1858,8 @@ private:
             if (!eff_writable && (ar == kPteArRw || ar == kPteArRwx)) {
                 ar = (ar == kPteArRwx) ? kPteArRx : kPteArR;
             }
-            const uint64_t pl = guest_xlate ? (guest_pte & kPtePlMask) : (3ULL << kPtePlShift);
+            uint64_t pl = guest_xlate ? (guest_pte & kPtePlMask) : (3ULL << kPtePlShift);
+            if ((pl >> kPtePlShift) < 2ULL) pl = 2ULL << kPtePlShift; // matches hardware CPL >= 2 demotion
             const uint64_t shadow_pte = base_hpa | kPtePresent | ma | kPteAccessed |
                                         (eff_writable ? kPteDirty : 0ULL) | pl | ar;
             const uint64_t shadow_rr = v.guest.shadow_rr[(ifa >> 61) & 7u];
@@ -2129,7 +2149,8 @@ private:
             if (dec.op == PrivOp::kPtcG || dec.op == PrivOp::kPtcGa) {
                 for (uint32_t c = 0; c < v.vm->vcpu_count; ++c) {
                     if (c == v.id) continue;
-                    v.vm->vcpus[c].vtlb.purge_range(va, ps, rid, false, true, true);
+                    // Signal remote vCPU to purge its own vtlb + bump RID generation safely (no unsynchronized remote write).
+                    __atomic_store_n(&v.vm->vcpus[c].pending_vtlb_purge, 1u, __ATOMIC_RELEASE);
                     __atomic_store_n(&v.vm->vcpus[c].pending_flush, 1u, __ATOMIC_RELEASE);
                 }
             }

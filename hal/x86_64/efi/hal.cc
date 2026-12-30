@@ -1441,6 +1441,13 @@ void init_syscall_msrs() {
     wrmsr(hw::kMsrLstar, reinterpret_cast<uint64_t>(&hal_syscall_entry));
     // IA32_FMASK: no interrupt or single-step trap before the stack is switched, and no other flags of the program.
     wrmsr(hw::kMsrSfmask, 0x00047700ULL); // TF IF DF IOPL NT AC
+    // Clear any stale UEFI/kexec SYSENTER MSRs so Ring-3/User32Vm SYSENTER cannot enter stale Ring-0 code.
+    const hal::x86::CpuidRegs cp1 = hal::x86::cpuid_native(nullptr, 1, 0);
+    if ((cp1.d & (1u << 11)) != 0u) {
+        wrmsr(hw::kMsrSysenterCs, 0ULL);
+        wrmsr(hw::kMsrSysenterEsp, 0ULL);
+        wrmsr(hw::kMsrSysenterEip, 0ULL);
+    }
 }
 
 // CPUs a machine without MADT reports through CPUID.

@@ -275,7 +275,8 @@ hal_trap_common:
 .Ltrap_need_swapgs:
     swapgs                /* switch to kernel IA32_GS_BASE */
 .Ltrap_from_kern:
-    cld
+    pushq $0x2            /* clear DF, NT, TF, IF, and SMAP AC on IDT entry */
+    popfq
     pushq %r15
     pushq %r14
     pushq %r13
@@ -1128,7 +1129,8 @@ hal_user32_trap_common:
 
 .Luser32_from_r3:
     swapgs                     /* restore IA32_GS_BASE = kDirectBase + &Cpu */
-    cld
+    pushq $0x2                 /* clear DF, NT, TF, IF, and SMAP AC */
+    popfq
     pushq %r15
     pushq %r14
     pushq %r13
