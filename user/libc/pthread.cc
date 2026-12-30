@@ -289,7 +289,8 @@ int pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*entry)
     __atomic_store_n(&krnl_libc::g_threaded, true, __ATOMIC_RELEASE);
     __atomic_store_n(&krnl_libc::g_thread_fork, &at_fork, __ATOMIC_RELEASE);
     __atomic_fetch_add(&krnl_libc::g_others, 1u, __ATOMIC_RELAXED);
-    if (usr::thread_spawn(ring(), reinterpret_cast<uintptr_t>(&thread_entry), block & ~uintptr_t{63}, reinterpret_cast<uintptr_t>(t), tp, &t->tid) >= 0) return 0;
+    const uintptr_t sp = usr::stack_start(base + guard, block - reinterpret_cast<uintptr_t>(base + guard));
+    if (usr::thread_spawn(ring(), reinterpret_cast<uintptr_t>(&thread_entry), sp, reinterpret_cast<uintptr_t>(t), tp, &t->tid) >= 0) return 0;
     __atomic_fetch_sub(&krnl_libc::g_others, 1u, __ATOMIC_RELAXED);
     release(t);
     return EAGAIN;

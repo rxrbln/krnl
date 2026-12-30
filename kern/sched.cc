@@ -2069,7 +2069,11 @@ hal::VirtAddr own_signal_stack(const Task& t) {
         hal::VirtAddr sp = static_cast<hal::VirtAddr>(r.value);
         if (sp & 1u) sp += 2047u; // SPARC V9 stack bias
         const hal::VirtAddr hi = g_boot->user_vbase + g_boot->user_vsize;
+#ifdef __hppa__ // stacks grow upward, a frame begins with the 64 bytes below its sp
+        return (sp >= g_boot->user_vbase && sp < hi - 4096u) ? (sp + 512u) & ~hal::VirtAddr{63} : 0;
+#else
         return (sp > g_boot->user_vbase + 4096u && sp <= hi) ? (sp - 512u) & ~hal::VirtAddr{15} : 0;
+#endif
     }
     return 0;
 }

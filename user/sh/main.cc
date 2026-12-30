@@ -825,8 +825,8 @@ int32_t open_when_served(abi::IoRing& ring, const char* path) {
         if (rm1 == abi::kErrOk && rm2 == abi::kErrOk && stk1 != 0 && stk2 != 0) {
             const uintptr_t entry = reinterpret_cast<uintptr_t>(&thread_test_worker);
             const uintptr_t arg = reinterpret_cast<uintptr_t>(&st);
-            t1 = usr::thread_spawn(ring, entry, static_cast<uintptr_t>(stk1 + 4096 - 16), arg);
-            t2 = usr::thread_spawn(ring, entry, static_cast<uintptr_t>(stk2 + 4096 - 16), arg);
+            t1 = usr::thread_spawn(ring, entry, usr::stack_start(reinterpret_cast<void*>(static_cast<uintptr_t>(stk1)), 4096), arg);
+            t2 = usr::thread_spawn(ring, entry, usr::stack_start(reinterpret_cast<void*>(static_cast<uintptr_t>(stk2)), 4096), arg);
             // A worker can be preempted between announcing readiness and
             // entering the kernel. Keep the gate closed until a single wake
             // actually finds both waiters. Early wakeups simply wait again.

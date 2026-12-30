@@ -1917,13 +1917,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 }
                 if (!worker) {
-#if defined(__hppa__)
-                    const uintptr_t sp = reinterpret_cast<uintptr_t>(control_stack);
-#else
-                    const uintptr_t sp = reinterpret_cast<uintptr_t>(control_stack + sizeof(control_stack));
-#endif
                     const int32_t tid = usr::thread_spawn(ring, reinterpret_cast<uintptr_t>(&Control::run),
-                        sp, reinterpret_cast<uintptr_t>(&job));
+                        usr::stack_start(control_stack, sizeof(control_stack)), reinterpret_cast<uintptr_t>(&job));
                     if (tid < 0) return tid;
                     worker = true;
                 }

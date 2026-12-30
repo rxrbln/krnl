@@ -483,6 +483,16 @@ inline size_t append_uint(char* out, size_t pos, uint64_t value) {
     return pos;
 }
 
+// The stack pointer a thread starts with on this memory
+inline uintptr_t stack_start(void* stack, size_t size) {
+#if defined(__hppa__) // grows upward, a frame begins with the 64 bytes below its sp
+    (void)size;
+    return (reinterpret_cast<uintptr_t>(stack) + 127u) & ~uintptr_t{63};
+#else
+    return (reinterpret_cast<uintptr_t>(stack) + size) & ~uintptr_t{63};
+#endif
+}
+
 // tid, if given, receives the thread's id before it runs; thread_exit() clears and wakes it.
 inline int32_t thread_spawn(abi::IoRing& ring, uintptr_t entry, uintptr_t stack_top, uintptr_t arg0,
                             uintptr_t tls = 0, volatile uint32_t* tid = nullptr) {

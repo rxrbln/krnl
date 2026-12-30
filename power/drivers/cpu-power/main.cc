@@ -335,7 +335,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t) {
     static Events events;
     events.processors = &processors;
     if (has_procs) {
-        (void)usr::thread_spawn(ring, reinterpret_cast<uintptr_t>(&Events::run), reinterpret_cast<uintptr_t>(events.stack + sizeof(events.stack)), reinterpret_cast<uintptr_t>(&events));
+        (void)usr::thread_spawn(ring, reinterpret_cast<uintptr_t>(&Events::run), usr::stack_start(events.stack, sizeof(events.stack)), reinterpret_cast<uintptr_t>(&events));
     }
     service.run(events);
 }

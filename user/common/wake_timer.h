@@ -16,7 +16,7 @@ public:
         WakeTimer* const t = usr::make<WakeTimer>();
         if (!t) return nullptr;
         t->ms_ = ms;
-        if (thread_spawn(ring, reinterpret_cast<uintptr_t>(&WakeTimer::run), reinterpret_cast<uintptr_t>(t->stack_ + sizeof(t->stack_)),
+        if (thread_spawn(ring, reinterpret_cast<uintptr_t>(&WakeTimer::run), stack_start(t->stack_, sizeof(t->stack_)),
                          reinterpret_cast<uintptr_t>(t)) >= 0) return t;
         usr::free(t);
         return nullptr;

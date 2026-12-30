@@ -271,7 +271,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t) {
     void* const mem = usr::malloc(sizeof(Service));
     if (!events || !mem) usr::exit(ring, 1);
     Service* const service = new (mem) Service(ring);
-    if (usr::thread_spawn(ring, reinterpret_cast<uintptr_t>(&Events::run), reinterpret_cast<uintptr_t>(events->stack + sizeof(events->stack)),
+    if (usr::thread_spawn(ring, reinterpret_cast<uintptr_t>(&Events::run), usr::stack_start(events->stack, sizeof(events->stack)),
                           reinterpret_cast<uintptr_t>(events)) < 0) usr::KlogLine(ring).s("[battery] no events");
     service->run(*events);
 }
