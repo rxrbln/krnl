@@ -251,8 +251,22 @@ struct Compositor {
                 if (hw_cursor) update_hw_cursor();
             }
         }
-        if (mouse_fd < 0) mouse_fd = usr::p9_open(*ring, "/dev/mouse", abi::kOpenRead);
-        if (kbd_fd < 0) kbd_fd = usr::p9_open(*ring, "/dev/kbd", abi::kOpenRead);
+        // HID reads consume events. Reserve both queues while a window has
+        // focus so the console terminal cannot take a key or button release.
+        if (!focused_id) return;
+        constexpr uint32_t flags = abi::kOpenRead | abi::kOpenExclusive;
+        if (mouse_fd < 0) mouse_fd = usr::p9_open(*ring, "/dev/mouse", flags);
+        if (kbd_fd < 0) kbd_fd = usr::p9_open(*ring, "/dev/kbd", flags);
+    }
+
+    void release_input() {
+        auto close_device = [&](int32_t& fd) {
+            if (fd < 0) return;
+            usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 1));
+            fd = -1;
+        };
+        close_device(kbd_fd);
+        close_device(mouse_fd);
     }
 
     void init_gpu() {
@@ -294,7 +308,10 @@ struct Compositor {
             damage(wins[old_idx].frame_rect());
             wins[old_idx].push_event(abi::WmEvent{static_cast<uint16_t>(abi::WmEvType::kFocus), 0, wins[old_idx].id, 0, 0, 0, 0});
         }
+        const bool had_focus = focused_id != 0;
         focused_id = new_focus_id;
+        if (!focused_id) release_input();
+        else if (!had_focus) init_input();
         const int new_idx = focused_id > 0 ? find_win_idx(static_cast<uint32_t>(focused_id)) : -1;
         if (new_idx >= 0) {
             damage(wins[new_idx].frame_rect());
@@ -775,7 +792,7 @@ struct Compositor {
     }
 
     void poll_input() {
-        if (!ring) return;
+        if (!ring || !focused_id) return;
         if ((mouse_fd < 0 || kbd_fd < 0) && (++input_retry_ticks % 60u) == 1u) init_input();
 
         bool need_composite = false;
