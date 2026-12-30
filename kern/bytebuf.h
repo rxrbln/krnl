@@ -28,9 +28,14 @@ public:
     bool reserve(size_t n) {
         if (n < capacity()) return true;
         Pmm* pmm = PageHeap::pmm;
-        if (!pmm || n >= (~static_cast<size_t>(0)) / 2u) return false;
+        constexpr size_t kMaxPages = ((~static_cast<size_t>(0)) / 2u) / Pmm::kPageSize;
+        if (!pmm || n >= kMaxPages * Pmm::kPageSize) return false;
+        const size_t need_pages = (n / Pmm::kPageSize) + 1u;
         size_t pages = pages_ ? pages_ : 1u;
-        while (pages * Pmm::kPageSize <= n) pages *= 2u;
+        while (pages < need_pages) {
+            if (pages > kMaxPages / 2u) { pages = need_pages; break; }
+            pages *= 2u;
+        }
         const hal::PhysAddr pa = pmm->alloc_contiguous(pages);
         if (pa == 0) return false;
 #if __SIZEOF_POINTER__ == 4

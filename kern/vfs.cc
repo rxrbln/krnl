@@ -930,8 +930,9 @@ void format_dev_cpu_info(uint32_t cpu, kern::String& out) {
         out.fmt("midr            : 0x%08x  mpidr: 0x%08x\n", midr, mpidr);
 #endif
     }
-    if (g_boot->acpi_lapic_base != 0 || g_boot->acpi_ioapic_base != 0 ||
-        g_boot->acpi_ecam_base != 0 || g_boot->acpi_hpet_hz != 0) {
+    if ((g_boot->acpi_lapic_base != 0 || g_boot->acpi_ioapic_base != 0 ||
+         g_boot->acpi_ecam_base != 0 || g_boot->acpi_hpet_hz != 0) &&
+        (!current_task() || current_task()->uid == 0 || (current_task()->caps & kCapSuper) != 0)) {
         out += "hardware        :";
         if (g_boot->acpi_lapic_base != 0)  out.fmt(" lapic=0x%llx", static_cast<unsigned long long>(g_boot->acpi_lapic_base));
         if (g_boot->acpi_ioapic_base != 0) out.fmt(" ioapic=0x%llx", static_cast<unsigned long long>(g_boot->acpi_ioapic_base));
@@ -1085,7 +1086,6 @@ static int32_t set_groups(kern::ByteBuf& groups, const abi::Sqe& sqe) {
         next.set_size(bytes);
         if (!copy_from_user(next.data(), static_cast<hal::VirtAddr>(sqe.addr), bytes)) return abi::kErrInval;
     }
-    groups.release();
     return groups.assign(next) ? abi::kErrOk : abi::kErrNoMem;
 }
 
@@ -2369,13 +2369,14 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 }
                 const char* drv = p + 7;
                 while (*drv == ' ') ++drv;
+                char new_drv[sizeof(d.driver)]{};
                 size_t dn = 0;
                 while (drv[dn] != '\0' && drv[dn] != '\n' && drv[dn] != ' ' &&
-                       dn + 1 < sizeof(d.driver)) {
-                    d.driver[dn] = drv[dn];
+                       dn + 1 < sizeof(new_drv)) {
+                    new_drv[dn] = drv[dn];
                     ++dn;
                 }
-                d.driver[dn] = '\0';
+                new_drv[dn] = '\0';
                 // Optional trailing owner PID: "bind BB:SS.F <drv> <pid>"
                 const char* pidp = drv + dn;
                 while (*pidp != '\0' && *pidp != '\n' && *pidp != ' ') ++pidp;
@@ -2394,6 +2395,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                         return abi::kErrPerm;
                     }
                 }
+                for (size_t k = 0; k <= dn; ++k) d.driver[k] = new_drv[k];
                 if (d.owner_pid != opid) pci_io_bars(d, d.owner_pid, false), agp_gart_unbound(d);
                 d.owner_pid = opid;
                 if (g_hal && g_hal->pci_read32 && g_hal->pci_write32) {
@@ -2413,11 +2415,15 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (fd.kind == FdKind::kProcEnv) {
         const size_t n = sqe.len;
         if (n > arg_max_bytes()) return abi::kErrTooBig;
-        if (!process_of(t).env.reserve(n)) return abi::kErrNoMem;
-        const bool copied = n == 0 || copy_from_user(process_of(t).env.data(), static_cast<hal::VirtAddr>(sqe.addr), n);
-        const bool whole = copied && (n == 0 || process_of(t).env.data()[n - 1] == '\0');
-        process_of(t).env.set_size(whole ? n : 0);
-        if (!whole) return copied ? abi::kErrInval : abi::kErrPerm;
+        kern::ByteBuf next{};
+        ByteBufGuard guard{next};
+        if (n != 0) {
+            if (!next.reserve(n)) return abi::kErrNoMem;
+            if (!copy_from_user(next.data(), static_cast<hal::VirtAddr>(sqe.addr), n)) return abi::kErrPerm;
+            if (next.data()[n - 1] != '\0') return abi::kErrInval;
+            next.set_size(n);
+        }
+        if (!process_of(t).env.assign(next)) return abi::kErrNoMem;
         return static_cast<int32_t>(n);
     }
     const uint32_t fifo = named_pipe(fd);
@@ -3039,8 +3045,10 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (fd.kind == FdKind::kProcTop) {
         kern::String out;
+        const bool priv = (t->uid == 0 || (t->caps & kCapSuper) != 0);
         for (size_t i = 0; i < g_task_count; ++i) {
             if (g_tasks[i].state == TaskState::kUnused || g_tasks[i].state == TaskState::kExited) continue;
+            if (!priv && g_tasks[i].uid != t->uid) continue;
             if (!out.empty()) out += ' ';
             uint32_t nfd = 0;
             for (size_t f = 0; f < g_tasks[i].fds.size(); ++f) {
@@ -3160,6 +3168,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 }
                 affinity(*t).reset();
                 affinity(*t).set(idx);
+                update_rt_reservation(*t);
                 kick_idle_cpu_for(t->slot);
                 *should_resched = true;
                 return abi::kErrAgain;
@@ -3167,6 +3176,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (t->cpu_probe_restore) {
                 affinity(*t).assign(t->cpu_probe_saved_cpus);
                 t->cpu_probe_restore = false;
+                update_rt_reservation(*t);
             }
         }
         kern::String out;
@@ -3422,7 +3432,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         const uint32_t off = fd.service_idx;
         if (!sbase || off + 12u > ssize || abi::rd_be32(sbase + off) != hal::fdt::kTokProp) return 0;
         const uint32_t plen = abi::rd_be32(sbase + off + 4u);
-        if (off + 12u + plen > ssize) return 0;
+        if (plen > ssize - (off + 12u)) return 0;
         return emit_read_result(sqe, sbase + off + 12u, plen);
     }
     if (fd.kind == FdKind::kDevIsa) {

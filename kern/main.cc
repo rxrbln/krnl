@@ -525,8 +525,12 @@ abi::IoRing* resolve_pinned_ring(Task* t, hal::VirtAddr ring_user_addr) {
     const Vma* v = p.vm.find(page_va);
     hal::PhysAddr pa = 0;
     uint32_t flags = 0;
-    if (v && v->kind == VmaKind::kAnon && (v->flags & kPageFlagShared) == 0 && g_hal->aspace_query_page &&
-        g_hal->aspace_query_page(p.aspace, page_va, &pa, &flags) && pa != 0 && (flags & hal::kMapWrite) != 0) return pin(pa);
+    if (v && v->kind == VmaKind::kAnon && (v->flags & kPageFlagShared) == 0 && g_hal->aspace_query_page) {
+        kern::SpinLockGuard mm_guard(p.mm_lock);
+        if (g_hal->aspace_query_page(p.aspace, page_va, &pa, &flags) && pa != 0 && (flags & hal::kMapWrite) != 0) {
+            return pin(pa);
+        }
+    }
     return nullptr;
 }
 
@@ -1538,6 +1542,7 @@ void init_limits(uint32_t cpus) {
 
 // Links the online threads of each core into a ring.
 void link_smt_siblings() {
+    for (uint32_t c = 0; c < g_boot->cpu_count; ++c) g_per_cpu[c].smt_next = c;
     uint32_t cores = 0;
     g_online_cpus.for_each([&](uint32_t c) {
         const hal::CpuTopology& t = g_per_cpu[c].topo;

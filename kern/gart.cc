@@ -145,7 +145,7 @@ uint8_t agp_cap(const PciDevice& d) {
 int32_t find_dev(uint64_t bdf) {
     for (size_t i = 0; i < g_pci_devs.size(); ++i) {
         const PciDevice& d = g_pci_devs[i];
-        if (abi::pci_encode_bdf(d.bus, d.slot, d.func) == bdf) return static_cast<int32_t>(i);
+        if (!d.removed && abi::pci_encode_bdf(d.bus, d.slot, d.func) == bdf) return static_cast<int32_t>(i);
     }
     return -1;
 }

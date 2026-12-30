@@ -114,10 +114,14 @@ int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
     if (!irq_allowed) {
         return abi::kErrPerm;
     }
+    constexpr hal::IrqId kMaxClaimableIrq = 65535u;
+    if (irq > kMaxClaimableIrq) {
+        return abi::kErrInval;
+    }
     if (IrqClaim* c = irq_claim(irq, t->slot)) {
         c->pending = false;
     } else {
-        if (!g_irq_lines.reserve(irq + 1u) || !t->irqs.reserve(t->irqs.size() + 1u) ||
+        if (!g_irq_lines.reserve(static_cast<size_t>(irq) + 1u) || !t->irqs.reserve(t->irqs.size() + 1u) ||
             !g_irq_lines[irq].claims.push_back(IrqClaim{t->slot, false, false})) return abi::kErrNoMem;
         t->irqs.push_back(irq);
         g_irq_lines[irq].limited = false;

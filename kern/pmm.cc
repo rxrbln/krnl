@@ -235,6 +235,14 @@ size_t Pmm::alloc_batch_locked(hal::PhysAddr* out, size_t max_count, PageUse use
             out[got++] = addr_of(idx);
         }
     }
+    if (got == 0 && zones_[0].free == 0 && zones_[1].free == 0 && dma_zone_.free != 0) {
+        while (dma_zone_.free != 0 && got < max_count) {
+            const size_t idx = find_run(dma_zone_, 1);
+            set_used(idx);
+            __atomic_store_n(&refcnt_[idx], 0u, __ATOMIC_RELAXED);
+            out[got++] = addr_of(idx);
+        }
+    }
     return got;
 }
 

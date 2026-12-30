@@ -1282,8 +1282,14 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     }
     iommu_map_task_dma(t, pa, num_pages);
     if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pa, sizeof(pa))) {
+        Task& leader = process_of(t);
+        if (leader.iommu_dom >= 0 && g_hal->iommu_unmap_page) {
+            for (size_t i = 0; i < num_pages; ++i) {
+                g_hal->iommu_unmap_page(leader.iommu_dom, static_cast<uint64_t>(pa) + static_cast<uint64_t>(i) * page_sz);
+            }
+        }
         {
-            kern::SpinLockGuard mm_guard(process_of(t).mm_lock);
+            kern::SpinLockGuard mm_guard(leader.mm_lock);
             for (size_t i = 0; i < num_pages; ++i) {
                 g_hal->aspace_map_page(t->aspace, base_va + static_cast<hal::VirtAddr>(i) * page_sz, 0, 0);
             }
@@ -1521,9 +1527,11 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
         return abi::kErrNoMem;
     }
     r->owned = 1, r->dma = dma ? 1 : 0;
+    if (dma) shm_dma_pin_delta(sid, +1);
     const uint64_t pa = dma ? static_cast<uint64_t>(shm_page_pa(sid, 0)) : 0u;
     if (dma && !copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pa, sizeof(pa))) {
-        r->owned = 0;
+        shm_dma_pin_delta(sid, -1);
+        r->owned = 0, r->dma = 0;
         process_of(t).vm.shm_drop_if_unused(sid);
         shm_unref(sid, 1);
         return abi::kErrPerm;
@@ -2191,10 +2199,18 @@ void release_pci_bindings(uint32_t pid) {
         PciDevice& d = g_pci_devs[i];
         const bool bound = d.owner_pid == pid;
         if (!bound && d.dma_pid != pid) continue;
+        const uint16_t bdf = static_cast<uint16_t>((static_cast<uint16_t>(d.bus) << 8) |
+                                                   (static_cast<uint16_t>(d.slot) << 3) | d.func);
+        bool owned_by_live_vm = false;
+        for (size_t vi = 1; vi < g_vms.size() && !owned_by_live_vm; ++vi) {
+            if (g_vms[vi].refs == 0) continue;
+            for (uint8_t k = 0; k < g_vms[vi].pci_bdf_count; ++k) {
+                if (g_vms[vi].pci_bdfs[k] == bdf) { owned_by_live_vm = true; break; }
+            }
+        }
+        if (owned_by_live_vm) continue;
         if (bound || d.owner_pid == 0) pci_stop_dma(d);
         if (g_hal && g_hal->iommu_detach_device) {
-            const uint16_t bdf = static_cast<uint16_t>((static_cast<uint16_t>(d.bus) << 8) |
-                                                       (static_cast<uint16_t>(d.slot) << 3) | d.func);
             (void)g_hal->iommu_detach_device(bdf);
         }
         if (d.dma_pid == pid) d.dma_pid = 0;
@@ -2300,8 +2316,8 @@ int32_t install_file_pages(Task& client, const abi::Sqe& reply) {
                 {
                     kern::SpinLockGuard guard(g_shm_lock);
                     const ShmObject* o = shm_obj_locked(id);
-                    if (!o || o->owner != g_tasks[process_idx()].pid || o->npages != 1 || o->lazy || o->sealed || o->given_up ||
-                        !g_pmm.retain_page(o->pa0)) break;
+                    if (!o || o->owner != g_tasks[process_idx()].pid || o->npages != 1 || o->lazy || o->sealed ||
+                        o->given_up || o->cow || !g_pmm.retain_page(o->pa0)) break;
                     pa = o->pa0;
                 }
                 if (!map_filled_page(client.aspace, v.start + i * page, pa, v.flags & (hal::kMapRead | hal::kMapWrite))) {
@@ -2389,7 +2405,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrBadFd;
         }
         if (process_of(t).fds[sqe.handle].kind == FdKind::kBootElf) {
-            const uint32_t mi = process_of(t).fds[sqe.handle].service_idx;
+            const uint32_t mi = process_of(t).fds[sqe.handle].server_fid;
             if (mi >= g_boot->module_count) return abi::kErrBadFd;
             file_mod = &g_boot->modules[mi];
             file_mod_idx = mi;
@@ -3070,7 +3086,10 @@ int32_t handle_remap(Task* t, const abi::Sqe& sqe) {
                         off += kHugePageSize;
                         continue;
                     }
-                    g_hal->aspace_map_page(t->aspace, old_va + off, 0, 0);
+                    if (!g_hal->aspace_map_page(t->aspace, old_va + off, 0, 0)) {
+                        rollback_reloc(scan_end);
+                        return abi::kErrNoMem;
+                    }
                     off += page_sz;
                 }
                 // Re-insert at the new position to keep the list sorted; erasing first frees the slot.
@@ -3118,19 +3137,28 @@ int32_t handle_advise(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         const hal::VirtAddr start_va = static_cast<hal::VirtAddr>(s64);
         const hal::VirtAddr end_va = static_cast<hal::VirtAddr>(e64);
         hal::VirtAddr page = start_va & ~static_cast<hal::VirtAddr>(page_sz - 1u);
+        Task& leader = process_of(t);
         while (page < end_va) {
             hal::PhysAddr pa = 0;
-            if (!g_hal->aspace_query_page(t->aspace, page, &pa, nullptr) || pa == 0) return abi::kErrNoEnt;
-            const hal::VirtAddr run_va = page;
-            const hal::PhysAddr run_pa = pa;
+            uint32_t qflags = 0;
+            hal::VirtAddr run_va = page;
+            hal::PhysAddr run_pa = 0;
             hal::VirtAddr next = page + page_sz;
-            hal::PhysAddr next_pa = pa + page_sz;
-            while (next < end_va) {
-                hal::PhysAddr npa = 0;
-                if (!g_hal->aspace_query_page(t->aspace, next, &npa, nullptr) || npa == 0) return abi::kErrNoEnt;
-                if (npa != next_pa) break;
-                next += page_sz;
-                next_pa += page_sz;
+            {
+                kern::SpinLockGuard mm_guard(leader.mm_lock);
+                if (!g_hal->aspace_query_page(t->aspace, page, &pa, &qflags) || pa == 0) return abi::kErrNoEnt;
+                if ((qflags & (hal::kMapDevice | hal::kMapProtNone)) != 0) return abi::kErrPerm;
+                run_pa = pa;
+                hal::PhysAddr next_pa = pa + page_sz;
+                while (next < end_va) {
+                    hal::PhysAddr npa = 0;
+                    uint32_t nflags = 0;
+                    if (!g_hal->aspace_query_page(t->aspace, next, &npa, &nflags) || npa == 0) return abi::kErrNoEnt;
+                    if ((nflags & (hal::kMapDevice | hal::kMapProtNone)) != 0) return abi::kErrPerm;
+                    if (npa != next_pa) break;
+                    next += page_sz;
+                    next_pa += page_sz;
+                }
             }
             const hal::VirtAddr lo = run_va < start_va ? start_va : run_va;
             const hal::VirtAddr hi = next > end_va ? end_va : next;
@@ -3374,15 +3402,20 @@ static PageFault fault_shm_page(Task* t, const kern::ShmRef& r, hal::VirtAddr pa
 
     hal::PhysAddr cur_pa = 0;
     uint32_t cur_flags = 0;
-    if (g_hal->aspace_query_page(t->aspace, page_va, &cur_pa, &cur_flags) && cur_pa != 0) {
-        if (!is_cow || is_sealed || (cur_flags & hal::kMapWrite) != 0) return PageFault::kRefused;
+    {
+        kern::SpinLockGuard mm_guard(process_of(t).mm_lock);
+        if (!g_hal->aspace_query_page(t->aspace, page_va, &cur_pa, &cur_flags)) cur_pa = 0;
+    }
+    if (cur_pa != 0) {
+        if (!for_write || !is_cow || is_sealed || (cur_flags & hal::kMapWrite) != 0) return PageFault::kRefused;
         hal::PhysAddr priv_pa = 0;
         const int32_t rc = shm_cow_break(r.id, page, &priv_pa);
         if (rc < 0) return PageFault::kNoPage;
         if (rc == 0 || priv_pa == 0) return PageFault::kRefused;
+        const uint32_t extra = cur_flags & (hal::kMapDevice | hal::kMapWriteCombine);
         {
             kern::SpinLockGuard mm_guard(process_of(t).mm_lock);
-            if (!g_hal->aspace_map_page(t->aspace, page_va, priv_pa, hal::kMapRead | hal::kMapWrite)) {
+            if (!g_hal->aspace_map_page(t->aspace, page_va, priv_pa, hal::kMapRead | hal::kMapWrite | extra)) {
                 return PageFault::kNoPage;
             }
         }

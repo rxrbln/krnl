@@ -1075,8 +1075,8 @@ void close_entry(Task& t, size_t fd_idx) {
         if (ServiceEndpoint* svc = service_of(fd)) wake_pollers(svc->ready.pollers, kPollAny);
         notify_service_close(t, fd_idx);
     } else {
-        (void)release_open(fd);
-        if (fd.kind == FdKind::kDevKcons) kcons_release(static_cast<int32_t>(t.pid));
+        const bool last = release_open(fd);
+        if (last && fd.kind == FdKind::kDevKcons) kcons_release(static_cast<int32_t>(t.pid));
         if (fd.kind == FdKind::kVm) {
             Task& leader = process_of(&t);
             if (__atomic_load_n(&leader.fast_vm_fd, __ATOMIC_RELAXED) == fd_idx) {
@@ -1736,7 +1736,7 @@ int32_t handle_cap(Task* t, const abi::Sqe& sqe) {
         if (sqe.addr != 0 && !copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &cap.tag, sizeof(cap.tag))) {
             return abi::kErrPerm;
         }
-        return static_cast<int32_t>(cap.rights);
+        return static_cast<int32_t>(cap.rights & 0x7FFFFFFFu);
     }
     if (sqe.op_flags == abi::kCapDerive) {
         if (!proc.fds.open(sqe.handle)) return abi::kErrBadFd;
@@ -2288,9 +2288,11 @@ static int32_t vm_register_ioevent(Task* t, uint32_t vm_id, const abi::VmIoEvent
     {
         const CallPin pin(t, va, sizeof(uint32_t));
         if (!pin.ok()) return pin.err();
+        kern::SpinLockGuard mm_guard(process_of(t).mm_lock);
         if (!g_hal->aspace_query_page(t->aspace, page_va, &pa, &hw_flags)) return abi::kErrPerm;
     }
     if (pa == 0 || (hw_flags & (hal::kMapWrite | hal::kMapProtNone | hal::kMapDevice)) != hal::kMapWrite) return abi::kErrPerm;
+    if (g_pmm.ref_count(pa) > 1u) return abi::kErrPerm;
     if (kern::PageHeap::high_mem && pa >= kern::PageHeap::high_mem) return abi::kErrInval;
     if (!g_pmm.retain_page(pa)) return abi::kErrPerm;
     auto* kptr = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(kern::PageHeap::ptr(pa)) + page_off);
@@ -3404,7 +3406,11 @@ int32_t handle_futex_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (ms != 0) arm_sleep(*t, sqe, ms);
     if (const uint64_t us = sqe.aux[1]; us != 0) {
         if (ms == 0) arm_sleep(*t, sqe, 0);
-        t->sleep_until += us * (g_boot->timer_freq_hz / 1000u) / 1000u;
+        const uint64_t khz = g_boot->timer_freq_hz / 1000u;
+        if (khz != 0) {
+            const uint64_t delta = (us > (~uint64_t{0} / khz)) ? ~uint64_t{0} : (us * khz / 1000u);
+            t->sleep_until = (delta > ~uint64_t{0} - t->sleep_until) ? ~uint64_t{0} : (t->sleep_until + delta);
+        }
     }
     note_sleep(*t);
     t->wait_on(WaitOn::kFutex, futex_id(*t, key));

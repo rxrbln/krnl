@@ -211,7 +211,7 @@ void enumerate_pci_bus_num(uint8_t bus, int32_t parent, int only = -1, const ker
         const uint8_t max_func = ((hdr0 & 0x80u) != 0) ? 8u : 1u;
         if (only < 0 && max_func > 1 && v0 == abi::kPciVendRicoh && (id0 >> 16) == abi::kPciDevRicohR5c832)
             ricoh_route_sd(bus, slot);
-        for (uint8_t func = 0; func < (only >= 0 ? 1u : max_func); ++func) {
+        for (uint8_t func = 0; func < max_func; ++func) {
             const uint32_t id = (func == 0) ? id0 : g_hal->pci_read32(bus, slot, func, abi::kPciRegVendorId);
             const uint16_t vend = static_cast<uint16_t>(id & 0xFFFFu);
             if (vend == 0xFFFFu || vend == 0x0000u) continue;
@@ -660,6 +660,13 @@ static void pci_teardown_device(PciDevice& d) {
         agp_gart_unbound(d);
     }
     if (d.msi_enabled && g_hal && g_hal->msi_free) {
+        if (d.irq < g_irq_lines.size()) {
+            IrqLine& line = g_irq_lines[d.irq];
+            line.msi = kMsiNone;
+            line.msi_masked = false;
+            line.msi_reg = 0;
+            line.msix_ctrl = nullptr;
+        }
         g_hal->msi_free(d.irq);
         d.msi_enabled = 0;
     }

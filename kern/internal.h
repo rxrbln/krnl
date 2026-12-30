@@ -1615,7 +1615,15 @@ void shm_dma_pin_delta(uint32_t shm_id, int32_t delta);
 void shm_revoke(uint32_t task_slot, uint32_t shm_id);
 void shm_revoke_slot(uint32_t task_slot);
 void shm_grant_core1(uint32_t shm_id);
+bool validate_shm_range(uint32_t shm_id, uint64_t offset, uint32_t len, uint64_t* out_cap, bool for_write);
 bool validate_shm_range(uint32_t shm_id, uint64_t offset, uint32_t len, uint64_t* out_cap = nullptr);
+
+inline PciDevice* find_pci_device(uint32_t bdf) {
+    for (PciDevice& d : g_pci_devs) {
+        if (!d.removed && abi::pci_encode_bdf(d.bus, d.slot, d.func) == bdf) return &d;
+    }
+    return nullptr;
+}
 void shm_write_bytes(uint32_t shm_id, uint64_t offset, const void* src, size_t len);
 int32_t emit_read_span(const abi::Sqe& sqe, const void* data, size_t rem, bool nul_terminate_shm = true);
 size_t resident_pages(const Task& p);

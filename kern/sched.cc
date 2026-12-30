@@ -389,7 +389,12 @@ void advance_clock() {
 }
 
 uint64_t time_after_ms(uint64_t ms) {
-    return g_hal->timer_now() + (ms * g_tick_interval + 9u) / 10u + 1u;
+    const uint64_t now = g_hal->timer_now();
+    if (g_tick_interval == 0) return now + 1u;
+    const uint64_t max_ms = (~uint64_t{0} - 9u) / g_tick_interval;
+    if (ms >= max_ms) return ~uint64_t{0};
+    const uint64_t delta = (ms * g_tick_interval + 9u) / 10u + 1u;
+    return (delta > ~uint64_t{0} - now) ? ~uint64_t{0} : (now + delta);
 }
 
 uint64_t time_of_tick(uint64_t tick) {
@@ -1274,6 +1279,7 @@ void reap_task(Task& child) {
     release_task_resources(child);
     child.debug = 0;
     child.debug_event.kind = 0;
+    child.cpu_probe_restore = false;
     child.blocked_futex_va = 0;
     child.chain_fd_plus1 = 0;
     child.chain_err = 0;
@@ -2138,7 +2144,7 @@ bool deliver_fault_signal(Task& t, hal::Word cause, hal::VirtAddr fault_addr, bo
         t.in_signal = true;
         g_hal->ctx_set_tls(&t.ctx, g_hal->ctx_get_tls(&t.saved_sig_ctx));
     }
-    if (t.aspace != prev_as) g_hal->aspace_switch(prev_as);
+    if (prev_as != hal::kInvalidAspace && t.aspace != prev_as) g_hal->aspace_switch(prev_as);
     return ok;
 }
 
@@ -2201,7 +2207,7 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
             }
         }
         g_hal->ctx_set_tls(&t.ctx, g_hal->ctx_get_tls(&t.saved_sig_ctx));
-        if (t.aspace != prev_as) g_hal->aspace_switch(prev_as);
+        if (prev_as != hal::kInvalidAspace && t.aspace != prev_as) g_hal->aspace_switch(prev_as);
         if (t.state == TaskState::kBlocked) {
             t.blocked_pipe_idx = -1;
             t.blocked_space_svc1 = 0;
@@ -2521,6 +2527,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
         return fork_failed("page list", *parent);
     }
     for (size_t i = 0; i < parent->owned.size(); ++i) {
+        if (parent->owned[i].dma != 0) continue; // Never CoW-share or write-protect active DMA frames
         if (parent->owned[i].pa == 0) {
             if ((parent->owned[i].flags & kPageFlagLazy) != 0) {
                 child.owned.push(g_pmm, 0, parent->owned[i].va, parent->owned[i].flags);
@@ -2860,6 +2867,8 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
 
     close_marked(p);
     // Tear down the old address space while preserving PID, FDs, CWD, env, binds, and credentials!
+    // Stop bus-master DMA and release PCI bindings before freeing DMA buffers on exec().
+    release_pci_bindings(p.pid);
     const hal::AspaceId old_aspace = p.aspace;
     release_task_shm(p);
     free_task_vmas(p, old_aspace);

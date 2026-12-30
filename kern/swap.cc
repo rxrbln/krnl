@@ -640,7 +640,7 @@ bool swap_try_reclaim_one(Task* locked_mm) {
     for (size_t tstep = 0; tstep < g_task_count; ++tstep) {
         const uint32_t tidx = static_cast<uint32_t>((g_swap.scan_task + tstep) % g_task_count);
         Task& p = g_tasks[tidx];
-        if (!task_is_swappable(p)) continue;
+        if (!task_is_swappable(p) || p.debug != 0) continue;
 
         const bool own_lock = (&p != locked_mm);
         if (own_lock && !p.mm_lock.try_lock()) continue;

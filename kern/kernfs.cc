@@ -238,11 +238,15 @@ bool dt_resolve_path(const hal::fdt::FdtView& fdt, const char* rel, size_t rel_l
             if (off + 12u > ssize) return false;
             const uint32_t plen = abi::rd_be32(sbase + off + 4u);
             const uint32_t noff = abi::rd_be32(sbase + off + 8u);
+            if (plen > ssize - (off + 12u)) return false;
             const uint32_t aligned = (plen + 3u) & ~3u;
-            if (aligned > ssize - (off + 12u)) return false;
+            if (aligned < plen || aligned > ssize - (off + 12u)) return false;
             if (depth == matched && any && last_seg() && noff < strsz) {
                 const char* pname = strs + noff;
-                if (str_eq(rel + seg, seg_end - seg, pname)) {
+                size_t pnlen = 0;
+                while (noff + pnlen < strsz && pname[pnlen] != '\0') ++pnlen;
+                if (pnlen == static_cast<size_t>(seg_end - seg) &&
+                    __builtin_memcmp(rel + seg, pname, pnlen) == 0) {
                     is_dir = false;
                     struct_off = prop_off;
                     prop_len = plen;
@@ -300,8 +304,9 @@ void dt_list_dir(const hal::fdt::FdtView& fdt, uint32_t node_off, Listing& to) {
             if (off + 12u > ssize) break;
             const uint32_t plen = abi::rd_be32(sbase + off + 4u);
             const uint32_t noff = abi::rd_be32(sbase + off + 8u);
+            if (plen > ssize - (off + 12u)) break;
             const uint32_t aligned = (plen + 3u) & ~3u;
-            if (aligned > ssize - (off + 12u)) break;
+            if (aligned < plen || aligned > ssize - (off + 12u)) break;
             if (depth == 0 && noff < strsz) {
                 const char* pname = strs + noff;
                 size_t pnlen = 0;
@@ -369,7 +374,12 @@ int32_t find_in_bus(const Bus& bus, Path rest, BuiltinEntry& out) {
     if (attr.empty()) return found_dir(out);
     for (uint32_t i = 1; i <= bus.attr_count; ++i) {
         if (!attr.is(bus.attrs[i - 1]) || !has_attr(bus, at, i)) continue;
-        out = {.kind = FdKind::kDevBusAttr, .fid = i, .service = bus.id << 24 | static_cast<uint32_t>(at), .mode = kReg | 0444};
+        // Restrict raw physical BAR / I/O / MMIO address attributes to root (consistent with /dev/pci & /dev/isa).
+        const bool priv_attr = (bus.id == 1 && i == 10) ||
+                               (bus.id == 2 && (i >= 4 && i <= 7)) ||
+                               (bus.id == 3 && i == 2);
+        out = {.kind = FdKind::kDevBusAttr, .fid = i, .service = bus.id << 24 | static_cast<uint32_t>(at),
+               .mode = kReg | (priv_attr ? 0400u : 0444u)};
         return abi::kErrOk;
     }
     return abi::kErrNoEnt;
@@ -642,7 +652,8 @@ int32_t control_entry(Task* t, const abi::Sqe& sqe, const BuiltinEntry& e, uint3
     const uint32_t shm = static_cast<uint32_t>(sqe.aux[0]);
     const hal::VirtAddr at = shm_user_va(t, shm);
     abi::FileAttributes a{};
-    if (at == 0 || !validate_shm_range(shm, 0, sizeof(a))) return abi::kErrInval;
+    const bool writes_shm = (op == Op::kStat || op == Op::kLstat);
+    if (at == 0 || !validate_shm_range(shm, 0, sizeof(a), nullptr, writes_shm)) return abi::kErrInval;
     switch (op) {
     case Op::kStat:
     case Op::kLstat: {
@@ -693,7 +704,9 @@ bool entry_of(const FdEntry& fd, BuiltinEntry& out, uint32_t& inode) {
     }
     const bool task_entry = (fd.kind == FdKind::kVfsDir && fd.service_idx != 0) || fd.kind == FdKind::kProcStatus ||
                             fd.kind == FdKind::kProcFds || fd.kind == FdKind::kProcFdInfo;
-    if (const Task* const task = task_entry ? find_task_by_id(fd.server_fid) : nullptr) out.uid = task->uid, out.gid = task->gid;
+    if (const Task* const task = task_entry ? find_task_by_id(fd.server_fid) : nullptr) {
+        if (task->id_round == fd.service_idx) out.uid = task->uid, out.gid = task->gid;
+    }
     inode = inode_of(out, path, len);
     return true;
 }
@@ -737,9 +750,11 @@ int32_t open_kernel_path(Task* t, const abi::Sqe& sqe, const char* path, size_t 
     if (e.is_dir() && e.service == 0 && (e.fid = dir_number(path, len)) == 0) return abi::kErrNoMem;
     if (const int32_t claimed = e.kind == FdKind::kDevKcons ? claim_kcons(*t) : abi::kErrOk; claimed < 0) return claimed;
     const int32_t fd = alloc_fd(t, e.kind, e.service, sqe.op_flags, e.fid);
-    if (fd >= 0) {
-        if (OpenFile* f = open_file(process_of(t).fds[fd])) (void)f->path.assign(path, len);
+    if (fd < 0) {
+        if (e.kind == FdKind::kDevKcons) kcons_release(static_cast<int32_t>(t->pid));
+        return fd;
     }
+    if (OpenFile* f = open_file(process_of(t).fds[fd])) (void)f->path.assign(path, len);
     return fd;
 }
 
