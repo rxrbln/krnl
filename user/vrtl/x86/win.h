@@ -871,6 +871,9 @@ private:
     uint32_t wgl_get_current_dc(Machine&, abi::x86::VmRegs&);
     uint32_t wgl_get_proc_address(Machine&, abi::x86::VmRegs&);
     uint32_t wgl_get_extensions_string(Machine&, abi::x86::VmRegs&);
+    template<auto Fn, unsigned Components = 0>
+    uint32_t gl_forward(Machine&, abi::x86::VmRegs&);
+    uint32_t wgl_create_layer_context(Machine&, abi::x86::VmRegs&);
     uint32_t gl_unsupported(Machine&, abi::x86::VmRegs&);
     uint32_t gl_get_error(Machine&, abi::x86::VmRegs&);
     uint32_t gl_get_string(Machine&, abi::x86::VmRegs&);
@@ -1003,6 +1006,8 @@ private:
     uint32_t gl_tex_envi(Machine&, abi::x86::VmRegs&);
     uint32_t gl_tex_envf(Machine&, abi::x86::VmRegs&);
     uint32_t gl_tex_envfv(Machine&, abi::x86::VmRegs&);
+    uint32_t gl_pixel_store(uint32_t pname, int32_t param);
+    uint32_t gl_pixel_storef(Machine&, abi::x86::VmRegs&);
     uint32_t gl_pixel_storei(Machine&, abi::x86::VmRegs&);
     uint32_t gl_active_texture(Machine&, abi::x86::VmRegs&);
     uint32_t gl_client_active_texture(Machine&, abi::x86::VmRegs&);
