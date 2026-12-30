@@ -402,6 +402,9 @@ void take_stashed_windows() {
     for (uint32_t i = 0; i < n && b.count < 7u; ++i) memcpy(b.win[b.count++], &g_sparc32_win_stash[1u + i * 17u], 68u);
 }
 
+// A window's place on the stack may lie on two pages: an address on the first of them that does not take it
+hal::VirtAddr window_fault_va(uint32_t sp, bool first_ok) { return first_ok ? sp + 60u : sp; }
+
 // Writes the current task's stashed windows to its stack, faulting the pages in; false
 // when the task was killed or blocked and another one is current now.
 bool flush_windows() {
@@ -414,7 +417,7 @@ bool flush_windows() {
         }
         if (!g_callbacks || !g_callbacks->on_user_fault) halt();
         const hal::TaskContext* ctx = g_current_ctx;
-        g_callbacks->on_user_fault(0x09u, g_current_task->pc, w[0]);
+        g_callbacks->on_user_fault(0x09u, g_current_task->pc, window_fault_va(w[0], copy_to_user(w[0], w + 1, 4u)));
         if (g_current_ctx != ctx) return false;
     }
     return true;
@@ -674,7 +677,8 @@ void trap_dispatch(TrapFrame32* frame) {
     if (from_user && (frame->tt == 0x05u || frame->tt == 0x06u)) {
         uint32_t w[16];
         if (frame->tt == 0x05u || ((frame->sfar & 7u) == 0 && copy_from_user(w, frame->sfar, sizeof(w)))) return;
-        if (g_callbacks && g_callbacks->on_user_fault) g_callbacks->on_user_fault(0x09u, frame->pc, frame->sfar);
+        const hal::VirtAddr va = window_fault_va(frame->sfar, copy_from_user(w, frame->sfar, 4u));
+        if (g_callbacks && g_callbacks->on_user_fault) g_callbacks->on_user_fault(0x09u, frame->pc, va);
         if (g_current_task) *frame = *g_current_task;
         return;
     }
