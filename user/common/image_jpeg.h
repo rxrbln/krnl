@@ -52,7 +52,9 @@ struct HuffTable {
         size_t k = 0;
         for (int len = 1; len <= 16; ++len) {
             valptr[len] = static_cast<int32_t>(k) - static_cast<int32_t>(code);
+            const uint32_t limit = 1u << len;
             for (int j = 0; j < counts[len]; ++j) {
+                if (code >= limit) return false;
                 if (len <= 8) {
                     uint32_t pad = 1u << (8 - len);
                     uint32_t base = code << (8 - len);
@@ -324,6 +326,7 @@ inline bool decode_jpeg(const uint8_t* data, size_t len, ImageRgba& out) {
                 scan_c[i] = idx;
                 comp[idx].dc_ht = p[2 + i * 2] >> 4;
                 comp[idx].ac_ht = p[2 + i * 2] & 0x0F;
+                if (comp[idx].dc_ht >= 4u || comp[idx].ac_ht >= 4u) return false;
                 comp[idx].dc_pred = 0;
             }
             int ss = p[1 + ns * 2];

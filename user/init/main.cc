@@ -299,17 +299,11 @@ bool has_password(abi::IoRing& ring) {
 
 // Remote login is enabled by default (default password "test") unless rshd.disable is set.
 bool remote_login_configured(abi::IoRing& ring) {
-    const int32_t fd = usr::p9_open(ring, "/proc/cmdline", abi::kOpenRead);
-    if (fd < 0) return true;
-    char buf[256]{};
-    const int32_t n = usr::p9_read(ring, fd, buf, sizeof(buf) - 1);
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 35));
-    bool disabled = false;
-    for (int32_t i = 0; i < n && !disabled; ++i) {
-        disabled = (i == 0 || buf[i - 1] == ' ') && starts_with(buf + i, "rshd.disable") &&
-                   (buf[i + 12] == '\0' || buf[i + 12] == ' ' || buf[i + 12] == '\n');
-    }
-    for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = '\0';
+    usr::Vec<char> cmdline;
+    if (!usr::read_cmdline(ring, cmdline)) return true;
+    const bool disabled = usr::cmdline_has_token(cmdline.data(), "rshd.disable");
+    volatile char* vp = cmdline.data();
+    for (size_t k = 0; k < cmdline.size(); ++k) vp[k] = '\0';
     return !disabled;
 }
 
@@ -489,45 +483,33 @@ int32_t spawn_daemon(abi::IoRing& ring, const ManagedSvc& d, uint32_t op_flags, 
 }
 
 int32_t start_sshd(abi::IoRing& ring, bool ext2_is_root) {
-    char cmdline[256]{};
-    const int32_t cfd = usr::p9_open(ring, "/proc/cmdline", abi::kOpenRead);
-    int32_t cn = 0;
-    if (cfd >= 0) {
-        cn = usr::p9_read(ring, cfd, cmdline, sizeof(cmdline) - 1);
-        usr::close(ring, cfd);
-    }
+    usr::Vec<char> cmdline;
+    (void)usr::read_cmdline(ring, cmdline);
 
     char port[16] = "22";
     char pass[64] = "test";
     bool force_login = false;
-    for (int32_t i = 0; i < cn; ++i) {
-        if (i != 0 && cmdline[i - 1] != ' ') continue;
-        if (starts_with(cmdline + i, "sshd.disable") &&
-            (cmdline[i + 12] == '\0' || cmdline[i + 12] == ' ' || cmdline[i + 12] == '\n')) {
-            for (size_t k = 0; k < sizeof(cmdline); ++k) cmdline[k] = '\0';
-            return -1;
-        }
-        if (starts_with(cmdline + i, "sshd.login") &&
-            (cmdline[i + 10] == '\0' || cmdline[i + 10] == ' ' || cmdline[i + 10] == '\n')) {
-            force_login = true;
-        }
+    bool disabled = false;
+    if (!cmdline.empty()) {
+        if (usr::cmdline_has_token(cmdline.data(), "sshd.disable")) disabled = true;
+        if (usr::cmdline_has_token(cmdline.data(), "sshd.login")) force_login = true;
         auto copy_opt = [&](const char* key, char* dst, size_t cap) {
-            const size_t klen = usr::cstr_len(key);
-            if (!starts_with(cmdline + i, key)) return false;
-            size_t p = 0;
-            for (int32_t j = i + static_cast<int32_t>(klen);
-                 j < cn && cmdline[j] != ' ' && cmdline[j] != '\n' && p + 1 < cap; ++j) {
-                dst[p++] = cmdline[j];
-            }
-            if (p > 0) dst[p] = '\0';
-            return p > 0;
+            const char* v = nullptr;
+            size_t vlen = 0;
+            if (!usr::cmdline_value(cmdline.data(), key, v, vlen) || vlen == 0) return false;
+            const size_t take = vlen + 1u < cap ? vlen : cap - 1u;
+            for (size_t k = 0; k < take; ++k) dst[k] = v[k];
+            dst[take] = '\0';
+            return true;
         };
         (void)copy_opt("sshd.port=", port, sizeof(port));
         if (!copy_opt("sshd.password=", pass, sizeof(pass))) {
             (void)copy_opt("rshd.password=", pass, sizeof(pass));
         }
+        volatile char* vp = cmdline.data();
+        for (size_t k = 0; k < cmdline.size(); ++k) vp[k] = '\0';
     }
-    for (size_t k = 0; k < sizeof(cmdline); ++k) cmdline[k] = '\0';
+    if (disabled) return -1;
 
     const char* bin = file_exists(ring, "/bin/sshd") ? "/bin/sshd"
                     : file_exists(ring, "/ext2/bin/sshd") ? "/ext2/bin/sshd" : nullptr;

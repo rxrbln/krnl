@@ -350,11 +350,14 @@ inline bool decode_vp8l_stream(BitReader& br, int width, int height, bool is_top
 
 inline bool decode_vp8l_image(BitReader& br, int width, int height, bool is_top_level, std::vector<uint32_t>& argb) {
     std::vector<Transform> transforms;
+    uint8_t seen_transforms = 0;
     int cur_w = width;
 
     while (is_top_level && br.read(1)) {
         Transform tr;
         tr.type = static_cast<int>(br.read(2));
+        if (seen_transforms & (1u << tr.type)) return false;
+        seen_transforms |= static_cast<uint8_t>(1u << tr.type);
         if (tr.type == 0 || tr.type == 1) {
             tr.bits = static_cast<int>(br.read(3)) + 2;
             tr.w = (cur_w + (1 << tr.bits) - 1) >> tr.bits;
@@ -1887,7 +1890,8 @@ inline bool decode_vp8_chunk(const uint8_t* data, size_t len, ImageRgba& out) {
     return true;
 }
 
-inline bool decode_webp_chunks(const uint8_t* data, size_t len, ImageRgba& out) {
+inline bool decode_webp_chunks(const uint8_t* data, size_t len, ImageRgba& out, int depth = 0) {
+    if (depth > 4) return false;
     const uint8_t* alph_ptr = nullptr;
     size_t alph_len = 0;
     const uint8_t* anmf_ptr = nullptr;
@@ -1928,7 +1932,7 @@ inline bool decode_webp_chunks(const uint8_t* data, size_t len, ImageRgba& out) 
     }
 
     if (anmf_ptr && anmf_len >= 8)
-        return decode_webp_chunks(anmf_ptr, anmf_len, out);
+        return decode_webp_chunks(anmf_ptr, anmf_len, out, depth + 1);
     return false;
 }
 

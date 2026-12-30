@@ -2361,6 +2361,17 @@ bool expand_globs(abi::IoRing& ring, const char* src, ShBuf& out) {
 
 void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                    uint32_t shm_id, char* shm_buf, const char* cmdline) {
+    static int g_cmd_depth = 0;
+    constexpr int kMaxCmdDepth = 64;
+    if (g_cmd_depth >= kMaxCmdDepth) {
+        g_last_status = 1;
+        return;
+    }
+    struct DepthGuard {
+        DepthGuard() { ++g_cmd_depth; }
+        ~DepthGuard() { --g_cmd_depth; }
+    } depth_guard;
+
     auto find_kw = [](const char* s, const char* kw) -> const char* {
         const size_t kl = usr::cstr_len(kw);
         for (size_t i = 0; s[i] != '\0'; ++i) {

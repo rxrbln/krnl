@@ -84,6 +84,37 @@ public:
         return p;
     }
 
+    // Allocates `n` bytes aligned to power-of-two `alignment`. Returned pointer is a
+    // regular TLSF block compatible with release(), resize(), and usable().
+    void* alloc_aligned(size_t alignment, size_t n, List* list = nullptr) {
+        if (alignment == 0 || (alignment & (alignment - 1u)) != 0) return nullptr;
+        if (alignment <= kAlign) return alloc(n, list);
+        const size_t req = request(n, list ? sizeof(Link) : 0);
+        if (!req) return nullptr;
+        const size_t extra = alignment + sizeof(Hdr) + kMinBlock;
+        if (extra < alignment || req > (size_t{1} << kMaxLog2) - extra) return nullptr;
+        const size_t search = request(req + extra, 0);
+        if (!search) return nullptr;
+        Hdr* blk = find(search);
+        if (!blk) return nullptr;
+        remove(blk);
+        const uintptr_t p0 = reinterpret_cast<uintptr_t>(blk + 1);
+        if ((p0 & (alignment - 1u)) != 0) {
+            const uintptr_t pa = (p0 + sizeof(Hdr) + kMinBlock + alignment - 1u) & ~(alignment - 1u);
+            Hdr* aligned_blk = reinterpret_cast<Hdr*>(pa) - 1;
+            const size_t prefix = reinterpret_cast<uintptr_t>(aligned_blk) - p0;
+            const size_t total = size_of(blk);
+            blk->size = prefix | kFree | (blk->size & kPrevFree);
+            insert(blk);
+            aligned_blk->prev_size = prefix;
+            aligned_blk->size = (total - prefix - sizeof(Hdr)) | kPrevFree;
+            blk = aligned_blk;
+        }
+        void* p = use(blk, req);
+        if (list) enlist(blk, link(&list->head_)->prev);
+        return p;
+    }
+
     // The blocks of the list become those of `to`, or ordinary ones.
     void keep(List& list, List* to = nullptr) {
         Hdr* const head = &list.head_;
@@ -129,6 +160,7 @@ public:
     void* resize(void* p, size_t n) {
         if (!owns(p)) return nullptr;
         Hdr* blk = hdr(p);
+        if (blk->size & kFree) return nullptr;
         const bool listed = blk->size & kListed;
         const size_t req = request(n, listed ? sizeof(Link) : 0);
         if (!req) return nullptr;
@@ -145,7 +177,10 @@ public:
     }
 
     size_t usable(const void* p) const {
-        return owns(p) ? size_of(hdr(p)) - (hdr(p)->size & kListed ? sizeof(Link) : 0) : 0;
+        if (!owns(p)) return 0;
+        const Hdr* h = hdr(p);
+        if (h->size & kFree) return 0;
+        return size_of(h) - (h->size & kListed ? sizeof(Link) : 0);
     }
 
     bool owns(const void* p) const { return pool_of(p) != nullptr; }
@@ -238,6 +273,7 @@ private:
     void insert(Hdr* h) {
         unsigned fl, sl;
         mapping(size_of(h), fl, sl);
+        if (fl >= kFlCount) { fl = kFlCount - 1u; sl = kSlCount - 1u; }
         FreeLinks* l = links(h);
         l->prev = nullptr;
         l->next = heads_[fl][sl];
@@ -250,6 +286,7 @@ private:
     void remove(Hdr* h) {
         unsigned fl, sl;
         mapping(size_of(h), fl, sl);
+        if (fl >= kFlCount) { fl = kFlCount - 1u; sl = kSlCount - 1u; }
         FreeLinks* l = links(h);
         if (l->next) links(l->next)->prev = l->prev;
         if (l->prev) links(l->prev)->next = l->next;

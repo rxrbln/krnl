@@ -82,15 +82,26 @@ inline uint32_t ver_sysv_hash(const char* name) {
 
 // Look up the required version (name + SysV hash) for a DT_VERSYM index in a referencing module's DT_VERNEED.
 inline VerQuery find_verneed_for_index(const ElfVerneed* verneed, size_t verneednum,
-                                       const char* strtab, uint16_t ndx) {
+                                       const char* strtab, uint16_t ndx,
+                                       uintptr_t map_lo = 0, uintptr_t map_hi = 0) {
     VerQuery q{};
     if (!verneed || !strtab || ndx < 2u) return q;
+    auto in_bounds = [&](const void* p, size_t sz) -> bool {
+        if (map_hi <= map_lo) return true;
+        const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+        return a >= map_lo && sz <= map_hi - a;
+    };
     const auto* vn = verneed;
-    for (size_t i = 0; i < verneednum; ++i) {
+    const size_t max_vn = verneednum < 4096u ? verneednum : 4096u;
+    for (size_t i = 0; i < max_vn; ++i) {
+        if (!in_bounds(vn, sizeof(ElfVerneed))) break;
         const auto* vna = reinterpret_cast<const ElfVernaux*>(
             reinterpret_cast<const uint8_t*>(vn) + vn->vn_aux);
-        for (uint16_t j = 0; j < vn->vn_cnt; ++j) {
+        const uint16_t cnt = vn->vn_cnt < 4096u ? vn->vn_cnt : 4096u;
+        for (uint16_t j = 0; j < cnt; ++j) {
+            if (!in_bounds(vna, sizeof(ElfVernaux))) break;
             if ((vna->vna_other & kVerSymIndexMask) == ndx) {
+                if (!in_bounds(strtab + vna->vna_name, 1u)) return VerQuery{};
                 q.name = strtab + vna->vna_name;
                 q.hash = vna->vna_hash ? vna->vna_hash : ver_sysv_hash(q.name);
                 q.weak = (vna->vna_flags & kVerFlgWeak) != 0;
@@ -109,14 +120,23 @@ inline VerQuery find_verneed_for_index(const ElfVerneed* verneed, size_t verneed
 
 // Look up the defined version (name + SysV hash) for a DT_VERSYM index in a defining module's DT_VERDEF.
 inline VerQuery find_verdef_for_index(const ElfVerdef* verdef, size_t verdefnum,
-                                      const char* strtab, uint16_t ndx) {
+                                      const char* strtab, uint16_t ndx,
+                                      uintptr_t map_lo = 0, uintptr_t map_hi = 0) {
     VerQuery q{};
     if (!verdef || !strtab || ndx < 2u) return q;
+    auto in_bounds = [&](const void* p, size_t sz) -> bool {
+        if (map_hi <= map_lo) return true;
+        const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+        return a >= map_lo && sz <= map_hi - a;
+    };
     const auto* vd = verdef;
-    for (size_t i = 0; i < verdefnum; ++i) {
+    const size_t max_vd = verdefnum < 4096u ? verdefnum : 4096u;
+    for (size_t i = 0; i < max_vd; ++i) {
+        if (!in_bounds(vd, sizeof(ElfVerdef))) break;
         if ((vd->vd_ndx & kVerSymIndexMask) == ndx && vd->vd_cnt > 0) {
             const auto* vda = reinterpret_cast<const ElfVerdaux*>(
                 reinterpret_cast<const uint8_t*>(vd) + vd->vd_aux);
+            if (!in_bounds(vda, sizeof(ElfVerdaux)) || !in_bounds(strtab + vda->vda_name, 1u)) return VerQuery{};
             q.name = strtab + vda->vda_name;
             q.hash = vd->vd_hash ? vd->vd_hash : ver_sysv_hash(q.name);
             return q;
@@ -133,7 +153,8 @@ inline VerQuery find_verdef_for_index(const ElfVerdef* verdef, size_t verdefnum,
 inline VerMatch match_symbol_version(const uint16_t* def_versym,
                                      const ElfVerdef* def_verdef, size_t def_verdefnum,
                                      const char* def_strtab, size_t sym_idx,
-                                     const VerQuery& req_ver) {
+                                     const VerQuery& req_ver,
+                                     uintptr_t map_lo = 0, uintptr_t map_hi = 0) {
     if (!def_versym) {
         // Defining module has no DT_VERSYM at all: unversioned global symbol.
         return req_ver.name ? VerMatch::kFallback : VerMatch::kExact;
@@ -151,7 +172,7 @@ inline VerMatch match_symbol_version(const uint16_t* def_versym,
             return (vndx == kVerNdxGlobal) ? VerMatch::kFallback : VerMatch::kNone;
         }
         if (vndx >= 2u) {
-            const VerQuery def_vq = find_verdef_for_index(def_verdef, def_verdefnum, def_strtab, vndx);
+            const VerQuery def_vq = find_verdef_for_index(def_verdef, def_verdefnum, def_strtab, vndx, map_lo, map_hi);
             if (def_vq.name && def_vq.hash == req_ver.hash && ver_scmp(def_vq.name, req_ver.name) == 0) {
                 // Explicitly requested version matches even if marked hidden (sym@VER).
                 return VerMatch::kExact;

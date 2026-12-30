@@ -63,6 +63,7 @@ struct ByteBuf {
 
     bool reserve(size_t n) {
         if (n <= cap) return true;
+        if (n > (SIZE_MAX / 2u)) return false;
         size_t nc = cap ? cap : 256;
         while (nc < n) nc *= 2;
         auto* p = static_cast<uint8_t*>(realloc(data, nc));
@@ -72,6 +73,7 @@ struct ByteBuf {
         return true;
     }
     bool append(const void* src, size_t n) {
+        if (n > SIZE_MAX - len - 1u) return false;
         if (!reserve(len + n + 1)) return false;
         if (n > 0) memcpy(data + len, src, n);
         len += n;
@@ -97,6 +99,7 @@ struct List {
 
     bool reserve(size_t n) {
         if (n <= cap) return true;
+        if (n > (SIZE_MAX / sizeof(T)) / 2u) return false;
         size_t nc = cap ? cap : 8;
         while (nc < n) nc *= 2;
         auto* p = static_cast<T*>(realloc(items, nc * sizeof(T)));
@@ -302,9 +305,15 @@ inline bool write_all_fd(int fd, const void* data, size_t len) {
 inline bool write_file_atomic(const char* path, const void* data, size_t len, uint32_t mode) {
     if (!ensure_parent_dir(path)) return false;
     char tmp[kPathMax];
-    const int tn = snprintf(tmp, sizeof(tmp), "%s.kpkg.tmp", path);
+    const int tn = snprintf(tmp, sizeof(tmp), "%s.kpkg.%ld.tmp", path, static_cast<long>(getpid()));
     if (tn <= 0 || static_cast<size_t>(tn) >= sizeof(tmp)) return false;
-    const int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    (void)unlink(tmp);
+    const uint32_t safe_mode = mode & 0777u;
+    int flags = O_WRONLY | O_CREAT | O_EXCL;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    const int fd = open(tmp, flags, safe_mode);
     if (fd < 0) return false;
     const bool ok = write_all_fd(fd, data, len);
     close(fd);
@@ -312,7 +321,7 @@ inline bool write_file_atomic(const char* path, const void* data, size_t len, ui
         unlink(tmp);
         return false;
     }
-    (void)chmod(tmp, mode & 07777u);
+    (void)chmod(tmp, safe_mode);
     if (rename(tmp, path) != 0) {
         unlink(tmp);
         return false;
@@ -550,7 +559,8 @@ inline bool load_and_verify_archive(const char* pkg_path, LoadedArchive& arch, F
     const uint64_t payload_sz  = abi::rd_le64(h + 16);
     const uint8_t* expected_sha = h + 24;
 
-    if (static_cast<uint64_t>(kHeaderSize) + manifest_sz + payload_sz != arch.raw.len) {
+    if (manifest_sz > arch.raw.len - kHeaderSize ||
+        payload_sz != static_cast<uint64_t>(arch.raw.len - kHeaderSize - manifest_sz)) {
         fprintf(err_out, "kpkg: '%s': archive size mismatch\n", pkg_path);
         return false;
     }
@@ -581,7 +591,7 @@ inline bool load_and_verify_archive(const char* pkg_path, LoadedArchive& arch, F
     size_t off = kHeaderSize + manifest_sz;
     const size_t end = arch.raw.len;
     for (uint32_t i = 0; i < file_count; ++i) {
-        if (off + 46 > end) {
+        if (end - off < 46u) {
             fprintf(err_out, "kpkg: '%s': truncated payload entry header\n", pkg_path);
             return false;
         }
@@ -590,7 +600,7 @@ inline bool load_and_verify_archive(const char* pkg_path, LoadedArchive& arch, F
         const uint64_t fsz  = abi::rd_le64(arch.raw.data + off + 6);
         const uint8_t* fsha = arch.raw.data + off + 14;
         off += 46;
-        if (plen == 0 || plen >= kPathMax || off + plen + fsz > end) {
+        if (plen == 0 || plen >= kPathMax || plen > end - off || fsz > end - off - plen) {
             fprintf(err_out, "kpkg: '%s': corrupt payload entry bounds\n", pkg_path);
             return false;
         }

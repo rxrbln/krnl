@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "../common/cmdline.h"
 #include "../common/ring_client.h"
 #include "abi/utf8.h"
 #include "usr/usr.h"
@@ -113,7 +114,8 @@ struct Session {
     Bytes to_net, to_pty;
 
     bool reads_net() const {
-        return data_fd >= 0 && (state == State::kLogin || state == State::kHold || state == State::kShell) && to_pty.size() < kBacklog;
+        return data_fd >= 0 && (state == State::kLogin || state == State::kHold || state == State::kShell) &&
+               to_pty.size() < kBacklog && to_net.size() < kBacklog * 4u;
     }
     bool has_shell() const { return state == State::kShell || state == State::kDrain; }
     bool has_deadline() const { return state != State::kShell && state != State::kDone; }
@@ -173,17 +175,25 @@ private:
     // Default password is "test"; /proc/cmdline and command-line flags override it.
     bool configure() {
         set_password("test", 4);
-        char buf[256];
-        if (read_kernel_file("/proc/cmdline", buf, sizeof(buf)) > 0) {
-            for (const char* p = buf; *p;) {
-                while (*p == ' ') ++p;
-                const char* e = p;
-                while (*e && *e != ' ') ++e;
-                if (prefix(p, "rshd.password=")) set_password(p + 14, static_cast<size_t>(e - p - 14));
-                else if (prefix(p, "rshd.port=")) port_ = parse_port(p + 10, port_);
-                else if (prefix(p, "rshd.login")) login_ = true;
-                p = e;
-            }
+        usr::Vec<char> cmdline;
+        if (usr::read_cmdline(ring_, cmdline) && !cmdline.empty()) {
+            bool disabled = false;
+            usr::for_each_cmdline_token(cmdline.data(), [&](const char* tok, size_t len) {
+                if (len == 12 && __builtin_memcmp(tok, "rshd.disable", 12) == 0) {
+                    disabled = true;
+                } else if (len == 10 && __builtin_memcmp(tok, "rshd.login", 10) == 0) {
+                    login_ = true;
+                } else if (len >= 14 && __builtin_memcmp(tok, "rshd.password=", 14) == 0) {
+                    set_password(tok + 14, len - 14);
+                } else if (len > 10 && __builtin_memcmp(tok, "rshd.port=", 10) == 0) {
+                    char pbuf[16]{};
+                    cstr_ncopy(pbuf, sizeof(pbuf), tok + 10, len - 10);
+                    port_ = parse_port(pbuf, port_);
+                }
+            });
+            volatile char* vp = cmdline.data();
+            for (size_t i = 0; i < cmdline.size(); ++i) vp[i] = '\0';
+            if (disabled) return false;
         }
         char args[128], word[96];
         if (read_kernel_file("/proc/args", args, sizeof(args)) > 0) {
@@ -201,9 +211,11 @@ private:
                 else if (usr::str_eq(word, "--port") && next()) port_ = parse_port(word, port_);
                 else if (usr::str_eq(word, "--password") && next()) set_password(word, usr::cstr_len(word));
             }
-            for (size_t i = 0; i < sizeof(args); ++i) args[i] = '\0';
+            volatile char* va = args;
+            for (size_t i = 0; i < sizeof(args); ++i) va[i] = '\0';
+            volatile char* vw = word;
+            for (size_t i = 0; i < sizeof(word); ++i) vw[i] = '\0';
         }
-        for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = '\0';
         return password_.size() > 0 && password_.size() < sizeof(Session::line);
     }
 
@@ -305,6 +317,12 @@ private:
             return true;
         }
         const uint32_t cid = parse_u32(id);
+        constexpr size_t kMaxSessions = 16u;
+        if (sessions_.size() >= kMaxSessions) {
+            log("[rshd] session limit reached, connection refused\n");
+            (void)ctl(cid, "close", 5);
+            return true;
+        }
         make_path(path, "/dev/net/tcp/", cid, "data");
         const int32_t fd = open(path, abi::kOpenRead | abi::kOpenWrite);
         Session* s = (fd >= 0) ? gpu::make<Session>() : nullptr;

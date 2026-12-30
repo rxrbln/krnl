@@ -175,26 +175,63 @@ void* memchr(const void* s, int c, size_t n) {
 
 char* strerror(int errnum) {
     switch (errnum) {
-    case 0:            return const_cast<char*>("Success");
-    case EPERM:        return const_cast<char*>("Operation not permitted");
-    case ENOENT:       return const_cast<char*>("No such file or directory");
-    case EINTR:        return const_cast<char*>("Interrupted system call");
-    case EIO:          return const_cast<char*>("I/O error");
-    case EBADF:        return const_cast<char*>("Bad file descriptor");
-    case EAGAIN:       return const_cast<char*>("Resource temporarily unavailable");
-    case ENOMEM:       return const_cast<char*>("Out of memory");
-    case EACCES:       return const_cast<char*>("Permission denied");
-    case EEXIST:       return const_cast<char*>("File exists");
-    case ENOTDIR:      return const_cast<char*>("Not a directory");
-    case EISDIR:       return const_cast<char*>("Is a directory");
-    case EINVAL:       return const_cast<char*>("Invalid argument");
-    case ENOTTY:       return const_cast<char*>("Inappropriate ioctl for device");
-    case ENOSPC:       return const_cast<char*>("No space left on device");
-    case EPIPE:        return const_cast<char*>("Broken pipe");
-    case ECONNREFUSED: return const_cast<char*>("Connection refused");
-    case ETIMEDOUT:    return const_cast<char*>("Connection timed out");
-    case ENOMEDIUM:    return const_cast<char*>("No medium found");
-    default:           return const_cast<char*>("Unknown error");
+    case 0:             return const_cast<char*>("Success");
+    case EPERM:         return const_cast<char*>("Operation not permitted");
+    case ENOENT:        return const_cast<char*>("No such file or directory");
+    case ESRCH:         return const_cast<char*>("No such process");
+    case EINTR:         return const_cast<char*>("Interrupted system call");
+    case EIO:           return const_cast<char*>("I/O error");
+    case ENXIO:         return const_cast<char*>("No such device or address");
+    case E2BIG:         return const_cast<char*>("Argument list too long");
+    case ENOEXEC:       return const_cast<char*>("Exec format error");
+    case EBADF:         return const_cast<char*>("Bad file descriptor");
+    case ECHILD:        return const_cast<char*>("No child processes");
+    case EAGAIN:        return const_cast<char*>("Resource temporarily unavailable");
+    case ENOMEM:        return const_cast<char*>("Out of memory");
+    case EACCES:        return const_cast<char*>("Permission denied");
+    case EFAULT:        return const_cast<char*>("Bad address");
+    case EBUSY:         return const_cast<char*>("Device or resource busy");
+    case EEXIST:        return const_cast<char*>("File exists");
+    case EXDEV:         return const_cast<char*>("Invalid cross-device link");
+    case ENODEV:        return const_cast<char*>("No such device");
+    case ENOTDIR:       return const_cast<char*>("Not a directory");
+    case EISDIR:        return const_cast<char*>("Is a directory");
+    case EINVAL:        return const_cast<char*>("Invalid argument");
+    case ENFILE:        return const_cast<char*>("Too many open files in system");
+    case EMFILE:        return const_cast<char*>("Too many open files");
+    case ENOTTY:        return const_cast<char*>("Inappropriate ioctl for device");
+    case EFBIG:         return const_cast<char*>("File too large");
+    case ENOSPC:        return const_cast<char*>("No space left on device");
+    case ESPIPE:        return const_cast<char*>("Illegal seek");
+    case EROFS:         return const_cast<char*>("Read-only file system");
+    case EPIPE:         return const_cast<char*>("Broken pipe");
+    case EDOM:          return const_cast<char*>("Numerical argument out of domain");
+    case ERANGE:        return const_cast<char*>("Numerical result out of range");
+    case EDEADLK:       return const_cast<char*>("Resource deadlock avoided");
+    case ENAMETOOLONG:  return const_cast<char*>("File name too long");
+    case ENOLCK:        return const_cast<char*>("No locks available");
+    case ENOSYS:        return const_cast<char*>("Function not implemented");
+    case ENOTEMPTY:     return const_cast<char*>("Directory not empty");
+    case ELOOP:         return const_cast<char*>("Too many levels of symbolic links");
+    case EOVERFLOW:     return const_cast<char*>("Value too large for defined data type");
+    case EILSEQ:        return const_cast<char*>("Invalid or incomplete multibyte or wide character");
+    case EMSGSIZE:      return const_cast<char*>("Message too long");
+    case EOPNOTSUPP:    return const_cast<char*>("Operation not supported");
+    case EAFNOSUPPORT:  return const_cast<char*>("Address family not supported by protocol");
+    case EADDRINUSE:    return const_cast<char*>("Address already in use");
+    case EADDRNOTAVAIL: return const_cast<char*>("Cannot assign requested address");
+    case ENETDOWN:      return const_cast<char*>("Network is down");
+    case ENETUNREACH:   return const_cast<char*>("Network is unreachable");
+    case ECONNRESET:    return const_cast<char*>("Connection reset by peer");
+    case ENOBUFS:       return const_cast<char*>("No buffer space available");
+    case EISCONN:       return const_cast<char*>("Transport endpoint is already connected");
+    case ENOTCONN:      return const_cast<char*>("Transport endpoint is not connected");
+    case ETIMEDOUT:     return const_cast<char*>("Connection timed out");
+    case ECONNREFUSED:  return const_cast<char*>("Connection refused");
+    case EHOSTUNREACH:  return const_cast<char*>("No route to host");
+    case EINPROGRESS:   return const_cast<char*>("Operation now in progress");
+    case ENOMEDIUM:     return const_cast<char*>("No medium found");
+    default:            return const_cast<char*>("Unknown error");
     }
 }
 
@@ -360,18 +397,9 @@ int select(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds, struc
 
 static int terminal_error(int32_t status) {
     if (status >= 0) return status;
-    switch (status) {
-        case abi::kErrBadFd: errno = EBADF; break;
-        case abi::kErrNotTty: errno = ENOTTY; break;
-        case abi::kErrPerm: errno = EPERM; break;
-        case abi::kErrInval: errno = EINVAL; break;
-        case abi::kErrNotImpl: errno = ENOTSUP; break;
-        case abi::kErrNoMem: errno = ENOMEM; break;
-        case abi::kErrIntr:
-        case abi::kErrReset: errno = EINTR; break;
-        case abi::kErrTimedOut: errno = ETIMEDOUT; break;
-        default: errno = EIO; break;
-    }
+    if (status == abi::kErrNotImpl) errno = ENOTSUP;
+    else if (status == abi::kErrReset) errno = EINTR;
+    else errno = krnl_libc::err_to_errno(status, EIO);
     return -1;
 }
 
@@ -864,15 +892,7 @@ static uint32_t krnl_to_epoll_events(uint16_t ev) {
 }
 
 static int epoll_fail(int32_t rc) {
-    switch (rc) {
-        case abi::kErrBadFd:  errno = EBADF;  break;
-        case abi::kErrExists: errno = EEXIST; break;
-        case abi::kErrNoEnt:  errno = ENOENT; break;
-        case abi::kErrNoMem:  errno = ENOMEM; break;
-        case abi::kErrPerm:   errno = EPERM;  break;
-        case abi::kErrIntr:   errno = EINTR;  break;
-        default:              errno = EINVAL; break;
-    }
+    errno = krnl_libc::err_to_errno(rc, EINVAL);
     return -1;
 }
 

@@ -261,24 +261,7 @@ int32_t ring_call_retry(abi::IoRing& ring, const abi::Sqe& sq, int max_tries = k
 
 ssize_t io_result(int32_t r) {
     if (r >= 0) return r;
-    switch (r) {
-    case abi::kErrNoEnt: errno = ENOENT; break;
-    case abi::kErrTooBig: errno = E2BIG; break;
-    case abi::kErrExists: errno = EEXIST; break;
-    case abi::kErrBusy: errno = EBUSY; break;
-    case abi::kErrXDev: errno = EXDEV; break;
-    case abi::kErrNotEmpty: errno = ENOTEMPTY; break;
-    case abi::kErrNotDir: errno = ENOTDIR; break;
-    case abi::kErrWouldBlock: errno = EAGAIN; break;
-    case abi::kErrBadFd: errno = EBADF; break;
-    case abi::kErrPerm: errno = EPERM; break;
-    case abi::kErrNoMem: errno = ENOMEM; break;
-    case abi::kErrReset: errno = EPIPE; break;
-    case abi::kErrInval: errno = EINVAL; break;
-    case abi::kErrNotImpl: errno = ENOSYS; break;
-    case abi::kErrTimedOut: errno = ETIMEDOUT; break;
-    default: errno = EIO;
-    }
+    errno = krnl_libc::err_to_errno(r, EIO);
     return -1;
 }
 
@@ -628,6 +611,66 @@ uintptr_t make_tls(uintptr_t at) {
     if (image > 0) memcpy(reinterpret_cast<void*>(data), __tdata_start, image);
     if (all > image) memset(reinterpret_cast<void*>(data + image), 0, all - image);
     return tp;
+}
+
+int err_to_errno(int32_t r, int default_err) {
+    switch (r) {
+    case abi::kErrNoEnt:      return ENOENT;
+    case abi::kErrTooBig:     return E2BIG;
+    case abi::kErrExists:     return EEXIST;
+    case abi::kErrBusy:       return EBUSY;
+    case abi::kErrXDev:       return EXDEV;
+    case abi::kErrNotEmpty:   return ENOTEMPTY;
+    case abi::kErrNotDir:     return ENOTDIR;
+    case abi::kErrNotTty:     return ENOTTY;
+    case abi::kErrWouldBlock: return EAGAIN;
+    case abi::kErrAgain:      return EAGAIN;
+    case abi::kErrIntr:       return EINTR;
+    case abi::kErrBadFd:      return EBADF;
+    case abi::kErrPerm:       return EPERM;
+    case abi::kErrNoMem:      return ENOMEM;
+    case abi::kErrReset:      return EPIPE;
+    case abi::kErrInval:      return EINVAL;
+    case abi::kErrNotImpl:    return ENOSYS;
+    case abi::kErrTimedOut:   return ETIMEDOUT;
+    case abi::kErrNoXio:      return ENXIO;
+    case abi::kErrNoMedium:   return ENOMEDIUM;
+    case abi::kErrIo:         return EIO;
+    default:                  return default_err;
+    }
+}
+
+void* heap_alloc_aligned(size_t alignment, size_t size) {
+    if (alignment == 0 || (alignment & (alignment - 1u)) != 0) {
+        errno = EINVAL;
+        return nullptr;
+    }
+    const size_t alloc_sz = size ? size : 1u;
+    if (alignment <= heap::Tlsf::kAlign) return malloc(alloc_sz);
+    void* p = nullptr;
+    void* idle = nullptr;
+    size_t idle_bytes = 0;
+    {
+        Guard g(g_heap_lock);
+        p = g_heap.alloc_aligned(alignment, alloc_sz);
+        if (!p) {
+            const size_t extra = alignment + 64u;
+            if (extra >= alignment && alloc_sz <= SIZE_MAX - extra && grow_heap(alloc_sz + extra)) {
+                p = g_heap.alloc_aligned(alignment, alloc_sz);
+            }
+        }
+        if (g_heap.take_idle(idle, idle_bytes)) {
+            g_heap_mapped -= idle_bytes;
+        } else {
+            idle = nullptr;
+            idle_bytes = 0;
+        }
+    }
+    if (idle) {
+        usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(idle), static_cast<uint32_t>(idle_bytes), 0, 1));
+    }
+    if (!p) errno = ENOMEM;
+    return p;
 }
 
 } // namespace krnl_libc
@@ -1108,14 +1151,16 @@ int lstat(const char* path, struct stat* st) {
                                  static_cast<uint32_t>(strlen(path)), abi::kStatNoFollow, 11), st);
 }
 
-ssize_t pread(int fd, void* buf, size_t count, size_t offset) {
+ssize_t pread(int fd, void* buf, size_t count, off_t offset) {
+    if (offset < 0) { errno = EINVAL; return -1; }
     if (is_stream(fd)) { errno = ESPIPE; return -1; }
-    return read_at(fd, buf, count, offset);
+    return read_at(fd, buf, count, static_cast<uint64_t>(offset));
 }
 
-ssize_t pwrite(int fd, const void* buf, size_t count, size_t offset) {
+ssize_t pwrite(int fd, const void* buf, size_t count, off_t offset) {
+    if (offset < 0) { errno = EINVAL; return -1; }
     if (is_stream(fd)) { errno = ESPIPE; return -1; }
-    return write_at(fd, buf, count, offset);
+    return write_at(fd, buf, count, static_cast<uint64_t>(offset));
 }
 
 // Where output for descriptor 1 or 2 goes when that is not open
@@ -1519,8 +1564,10 @@ void* malloc(size_t size) {
 
 void* calloc(size_t nmemb, size_t size) {
     if (nmemb == 0u || size == 0u) return malloc(0u);
-    if (nmemb > 0x7FFF0000u || size > 0x7FFF0000u) return nullptr;
-    if (nmemb > 0x7FFF0000u / size) return nullptr;
+    if (nmemb > 0x7FFF0000u || size > 0x7FFF0000u || nmemb > 0x7FFF0000u / size) {
+        errno = ENOMEM;
+        return nullptr;
+    }
     const size_t total = nmemb * size;
     auto* const p = static_cast<uint8_t*>(malloc(total));
     if (!p) return nullptr;
@@ -1625,7 +1672,7 @@ int vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap) {
         int lmod = 0;
         bool long_double = false;
         if (fmt[i] == 'l') { lmod = 1; ++i; if (fmt[i] == 'l') { lmod = 2; ++i; } }
-        else if (fmt[i] == 'h') { ++i; if (fmt[i] == 'h') ++i; }
+        else if (fmt[i] == 'h') { lmod = -1; ++i; if (fmt[i] == 'h') { lmod = -2; ++i; } }
         else if (fmt[i] == 'z' || fmt[i] == 't') { lmod = (sizeof(size_t) == 8) ? 2 : 0; ++i; }
         else if (fmt[i] == 'j') { lmod = 2; ++i; }
         else if (fmt[i] == 'L') { long_double = true; ++i; }
@@ -1637,6 +1684,8 @@ int vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap) {
         } else if (spec == 'n') {
             if (lmod == 2) *va_arg(ap, long long*) = static_cast<long long>(pos);
             else if (lmod == 1) *va_arg(ap, long*) = static_cast<long>(pos);
+            else if (lmod == -1) *va_arg(ap, short*) = static_cast<short>(pos);
+            else if (lmod == -2) *va_arg(ap, signed char*) = static_cast<signed char>(pos);
             else *va_arg(ap, int*) = static_cast<int>(pos);
         } else if (spec == 'c') {
             const char ch = static_cast<char>(va_arg(ap, int));
@@ -1646,8 +1695,13 @@ int vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap) {
         } else if (spec == 's') {
             const char* s = va_arg(ap, const char*);
             if (!s) s = "(null)";
-            size_t len = strlen(s);
-            if (prec >= 0 && static_cast<size_t>(prec) < len) len = static_cast<size_t>(prec);
+            size_t len = 0;
+            if (prec >= 0) {
+                const size_t max_len = static_cast<size_t>(prec);
+                while (len < max_len && s[len] != '\0') ++len;
+            } else {
+                len = strlen(s);
+            }
             const int pad = (width > static_cast<int>(len)) ? (width - static_cast<int>(len)) : 0;
             if (!left) emit_pad(pad, ' ');
             for (size_t k = 0; k < len; ++k) emit(s[k]);
@@ -1660,11 +1714,19 @@ int vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap) {
                 if (spec == 'p') {
                     return reinterpret_cast<uintptr_t>(va_arg(ap, void*));
                 } else if (is_signed) {
-                    int64_t sv = (lmod == 2) ? va_arg(ap, long long) : (lmod == 1) ? va_arg(ap, long) : va_arg(ap, int);
-                    if (sv < 0) { neg = true; return static_cast<uint64_t>(-sv); }
+                    int64_t sv = (lmod == 2) ? va_arg(ap, long long)
+                               : (lmod == 1) ? va_arg(ap, long)
+                               : (lmod == -1) ? static_cast<short>(va_arg(ap, int))
+                               : (lmod == -2) ? static_cast<signed char>(va_arg(ap, int))
+                               : va_arg(ap, int);
+                    if (sv < 0) { neg = true; return static_cast<uint64_t>(0) - static_cast<uint64_t>(sv); }
                     return static_cast<uint64_t>(sv);
                 } else {
-                    return (lmod == 2) ? va_arg(ap, unsigned long long) : (lmod == 1) ? va_arg(ap, unsigned long) : va_arg(ap, unsigned int);
+                    return (lmod == 2) ? va_arg(ap, unsigned long long)
+                         : (lmod == 1) ? va_arg(ap, unsigned long)
+                         : (lmod == -1) ? static_cast<unsigned short>(va_arg(ap, unsigned int))
+                         : (lmod == -2) ? static_cast<unsigned char>(va_arg(ap, unsigned int))
+                         : va_arg(ap, unsigned int);
                 }
             }();
             uv = orig_uv;
@@ -1940,6 +2002,10 @@ void rewind(FILE* stream) {
 
 size_t fread(void* ptr, size_t size, size_t nmemb, FILE* stream) {
     if (!ptr || !stream || size == 0 || nmemb == 0) return 0;
+    if (nmemb > SIZE_MAX / size) {
+        errno = EOVERFLOW;
+        return 0;
+    }
     StreamGuard g(stream);
     const size_t want = size * nmemb;
     auto* dst = static_cast<uint8_t*>(ptr);
@@ -1995,6 +2061,10 @@ int fputs(const char* s, FILE* stream) {
 
 size_t fwrite(const void* ptr, size_t size, size_t nmemb, FILE* stream) {
     if (!ptr || !stream || size == 0 || nmemb == 0) return 0;
+    if (nmemb > SIZE_MAX / size) {
+        errno = EOVERFLOW;
+        return 0;
+    }
     StreamGuard g(stream);
     const size_t total = size * nmemb;
     if (stream->rbuf_len && !is_stream(stream->fd)) (void)stop_reading(stream);
@@ -2121,9 +2191,13 @@ int dns_resolve(const char* host, uint32_t* ipv4_be_out) {
     if (parse_dotted_ipv4(host, ipv4_be_out)) return 0;
     const int fd = open("/dev/net/dns", O_RDWR);
     if (fd < 0) return -1;
-    char q[80]{};
+    char q[256]{};
     const int qn = snprintf(q, sizeof(q), "resolve %s", host);
-    if (qn > 0) write(fd, q, static_cast<size_t>(qn));
+    if (qn <= 0 || static_cast<size_t>(qn) >= sizeof(q)) {
+        close(fd);
+        return -1;
+    }
+    write(fd, q, static_cast<size_t>(qn));
     char resp[32]{};
     const ssize_t rn = pread(fd, resp, sizeof(resp) - 1, 0); // the answer starts at 0, not after the query
     close(fd);
@@ -2198,7 +2272,7 @@ static bool sync_volumes() {
         const char* const type = at;
         const size_t type_len = word(at);
         const auto is = [&](const char* name) { return type_len == strlen(name) && !memcmp(type, name, type_len); };
-        if (dir_len == 0 || !(is("ext2") || is("btrfs") || is("vfat") || is("exfat"))) continue;
+        if (dir_len == 0 || !(is("ext2") || is("btrfs") || is("reiserfs") || is("vfat") || is("exfat"))) continue;
         char* const ctl = static_cast<char*>(malloc(dir_len + sizeof("/.ctl")));
         if (!ctl) { ok = false; break; }
         memcpy(ctl, dir, dir_len);
@@ -2207,6 +2281,7 @@ static bool sync_volumes() {
         free(ctl);
     }
     free(text);
+    if (write_ctl_cmd("/dev/blk0.ctl", "sync") != 0 && errno == EIO) ok = false;
     return ok;
 }
 
@@ -2314,13 +2389,18 @@ int usleep(uint32_t usec) {
         usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 242));
         return 0;
     }
-    uint32_t ms = (usec + 999u) / 1000u;
-    (void)ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 242));
+    const uint64_t ms = (static_cast<uint64_t>(usec) + 999ULL) / 1000ULL;
+    (void)ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, static_cast<uint32_t>(ms), 242));
     return 0;
 }
 
 unsigned int sleep(unsigned int seconds) {
-    if (seconds > 0) usleep(seconds * 1000000u);
+    uint64_t rem_ms = static_cast<uint64_t>(seconds) * 1000ULL;
+    while (rem_ms > 0) {
+        const uint32_t chunk = rem_ms > 0x7FFFFFFFu ? 0x7FFFFFFFu : static_cast<uint32_t>(rem_ms);
+        (void)ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, chunk, 242));
+        rem_ms -= chunk;
+    }
     return 0;
 }
 
@@ -2407,11 +2487,28 @@ int msync(void* addr, size_t length, int flags) {
 }
 
 int munmap(void* addr, size_t length) {
-    if (!addr || length == 0) return -1;
-    const size_t aligned = (length + 4095u) & ~static_cast<size_t>(4095u);
+    if (!addr || length == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    const size_t pg = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const size_t mask = (pg > 0 ? pg : 4096u) - 1u;
+    if (length > SIZE_MAX - mask) {
+        errno = EINVAL;
+        return -1;
+    }
+    const size_t aligned = (length + mask) & ~mask;
+    if (aligned > UINT32_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
     abi::Sqe um = usr::make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(addr),
                                 static_cast<uint32_t>(aligned), 0, 251);
-    return (usr::ring_call(libc_ring(), um) == 0) ? 0 : -1;
+    if (usr::ring_call(libc_ring(), um) != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return 0;
 }
 
 int mprotect(void* addr, size_t len, int prot) {

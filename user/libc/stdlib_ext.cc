@@ -95,6 +95,7 @@ struct ExitHandler {
     void (*fn)(void);
     void (*fn_arg)(void*);
     void* arg;
+    void* dso;
 };
 ExitHandler* g_exit_handlers = nullptr;
 size_t g_exit_count = 0, g_exit_cap = 0;
@@ -116,6 +117,19 @@ int push_exit_handler(const ExitHandler& h) {
 
 krnl_libc::Lock krnl_libc::g_exit_list_lock, krnl_libc::g_exiting;
 krnl_libc::Thread* krnl_libc::g_exiting_thread = nullptr;
+
+void krnl_libc::run_thread_dtors() {
+    Thread* t = t_self;
+    if (!t) return;
+    while (t->thread_dtors) {
+        Thread::ThreadDtor* node = t->thread_dtors;
+        t->thread_dtors = node->next;
+        void (*fn)(void*) = node->fn;
+        void* arg = node->arg;
+        free(node);
+        if (fn) fn(arg);
+    }
+}
 
 extern "C" {
 
@@ -179,23 +193,57 @@ imaxdiv_t imaxdiv(intmax_t num, intmax_t den) { return imaxdiv_t{num / den, num 
 
 int atexit(void (*func)(void)) {
     if (!func) return -1;
-    return push_exit_handler(ExitHandler{func, nullptr, nullptr});
+    return push_exit_handler(ExitHandler{func, nullptr, nullptr, nullptr});
 }
 
 // Itanium C++ ABI hook registering static object destructors (run by exit() like atexit handlers).
-int __cxa_atexit(void (*func)(void*), void* arg, void* /*dso*/) {
+int __cxa_atexit(void (*func)(void*), void* arg, void* dso) {
     if (!func) return -1;
-    return push_exit_handler(ExitHandler{nullptr, func, arg});
+    return push_exit_handler(ExitHandler{nullptr, func, arg, dso});
 }
 
 // Thread-local destructor hook emitted by GCC for thread_local objects with non-trivial destructors.
-int __cxa_thread_atexit(void (*func)(void*), void* arg, void* /*dso*/) {
+int __cxa_thread_atexit(void (*func)(void*), void* arg, void* dso) {
     if (!func) return -1;
-    return push_exit_handler(ExitHandler{nullptr, func, arg});
+    krnl_libc::Thread* t = krnl_libc::t_self;
+    if (!t) return push_exit_handler(ExitHandler{nullptr, func, arg, dso});
+    auto* node = static_cast<krnl_libc::Thread::ThreadDtor*>(malloc(sizeof(krnl_libc::Thread::ThreadDtor)));
+    if (!node) return -1;
+    node->fn = func;
+    node->arg = arg;
+    node->dso = dso;
+    node->next = t->thread_dtors;
+    t->thread_dtors = node;
+    return 0;
 }
 
-// Static executables have a single module; handlers already run from exit().
-void __cxa_finalize(void* /*dso*/) {}
+void __cxa_finalize(void* dso) {
+    for (;;) {
+        ExitHandler h{};
+        bool found = false;
+        {
+            const krnl_libc::Guard g(krnl_libc::g_exit_list_lock);
+            for (size_t i = g_exit_count; i > 0; --i) {
+                ExitHandler& e = g_exit_handlers[i - 1];
+                if (!e.fn && !e.fn_arg) continue;
+                if (dso != nullptr && e.dso != dso) continue;
+                h = e;
+                e.fn = nullptr;
+                e.fn_arg = nullptr;
+                e.arg = nullptr;
+                e.dso = nullptr;
+                found = true;
+                break;
+            }
+            while (g_exit_count > 0 && !g_exit_handlers[g_exit_count - 1].fn && !g_exit_handlers[g_exit_count - 1].fn_arg) {
+                --g_exit_count;
+            }
+        }
+        if (!found) break;
+        if (h.fn) h.fn();
+        else if (h.fn_arg) h.fn_arg(h.arg);
+    }
+}
 
 void* __dso_handle = &__dso_handle;
 
@@ -206,15 +254,8 @@ void exit(int status) {
     if (__atomic_load_n(&krnl_libc::g_exiting_thread, __ATOMIC_RELAXED) != krnl_libc::t_self) {
         krnl_libc::g_exiting.lock();
         __atomic_store_n(&krnl_libc::g_exiting_thread, krnl_libc::t_self, __ATOMIC_RELAXED);
-        for (;;) {
-            krnl_libc::g_exit_list_lock.lock();
-            const bool more = g_exit_count > 0;
-            const ExitHandler h = more ? g_exit_handlers[--g_exit_count] : ExitHandler{};
-            krnl_libc::g_exit_list_lock.unlock();
-            if (!more) break;
-            if (h.fn) h.fn();
-            else h.fn_arg(h.arg);
-        }
+        krnl_libc::run_thread_dtors();
+        __cxa_finalize(nullptr);
         if (__fini_array_start && __fini_array_end) {
             for (size_t i = static_cast<size_t>(__fini_array_end - __fini_array_start); i > 0; --i)
                 __fini_array_start[i - 1]();

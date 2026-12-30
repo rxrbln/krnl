@@ -48,6 +48,7 @@ int* __errno_location(void) __attribute__((const)); // of the calling thread
 #define ENOLCK       37
 #define ENOSYS       38
 #define ENOTEMPTY    39
+#define ELOOP        40
 #define EOVERFLOW    75
 #define EILSEQ       84
 #define EMSGSIZE     90

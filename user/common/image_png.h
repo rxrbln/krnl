@@ -197,9 +197,12 @@ inline bool decode_png(const uint8_t* data, size_t len, ImageRgba& out) {
         pos += clen + 4;
     }
 
-    if (w == 0 || h == 0 || w > 16384 || h > 16384 || idat.empty()) return false;
+    if (w == 0 || h == 0 || w > 16384 || h > 16384 || static_cast<uint64_t>(w) * h > 67108864ULL || idat.empty()) return false;
     if (interlace > 1) return false;
     if (depth != 1 && depth != 2 && depth != 4 && depth != 8 && depth != 16) return false;
+    // Validate PNG color_type + bit_depth combinations per ISO 15948.
+    if (ctype == 3 && depth == 16) return false;
+    if ((ctype == 2 || ctype == 4 || ctype == 6) && depth < 8) return false;
 
     int channels = (ctype == 0 || ctype == 3) ? 1 : (ctype == 2 ? 3 : (ctype == 4 ? 2 : (ctype == 6 ? 4 : 0)));
     if (channels == 0) return false;

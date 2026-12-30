@@ -27,6 +27,13 @@ struct alignas(2048) __krnl_thread {
     Value* values;           // thread-specific data by the index of the key
     size_t value_count;
     struct __pthread_cleanup* cleanup;
+    struct ThreadDtor {
+        void (*fn)(void*);
+        void* arg;
+        void* dso;
+        ThreadDtor* next;
+    };
+    ThreadDtor* thread_dtors;
     __krnl_thread* next;     // in the list of exited detached threads
 };
 
@@ -46,6 +53,9 @@ inline abi::IoRing& ring() { return t_self->ring; }
 void release_buffers(); // of the calling thread
 void sync_streams();    // before exit: others go on reading where the program stopped
 void sock_release_buffer(bool unmap);
+void run_thread_dtors();
+void* heap_alloc_aligned(size_t alignment, size_t size);
+int err_to_errno(int32_t r, int default_err = 5 /* EIO */);
 
 size_t tls_room();               // bytes a thread's static thread-local block takes
 uintptr_t make_tls(uintptr_t at); // builds it there and returns the thread pointer

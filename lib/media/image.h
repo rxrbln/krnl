@@ -169,13 +169,13 @@ inline bool decode_bmp(const uint8_t* data, size_t len, ImageFrame& out) {
     int32_t h_raw = static_cast<int32_t>(abi::rd_le32(data + 22));
     uint16_t bpp = abi::rd_le16(data + 28);
     uint32_t comp = abi::rd_le32(data + 30);
-    if (w <= 0 || h_raw == 0 || (bpp != 24 && bpp != 32) || comp != 0) return false;
+    if (w <= 0 || h_raw == 0 || h_raw == INT32_MIN || (bpp != 24 && bpp != 32) || comp != 0) return false;
     bool top_down = h_raw < 0;
     uint32_t h = static_cast<uint32_t>(top_down ? -h_raw : h_raw);
     uint32_t uw = static_cast<uint32_t>(w);
     if (uw > 16384 || h > 16384) return false;
     size_t row_bytes = ((static_cast<size_t>(uw) * (bpp / 8u) + 3u) & ~size_t{3});
-    if (static_cast<size_t>(off) + row_bytes * h > len) return false;
+    if (off > len || row_bytes * h > len - off) return false;
 
     out.width = uw;
     out.height = h;
@@ -216,7 +216,7 @@ inline bool decode_pnm(const uint8_t* data, size_t len, ImageFrame& out) {
     ++p; // single whitespace delimiter
     const size_t n_px = static_cast<size_t>(w) * static_cast<size_t>(h);
     const size_t need = n_px * (gray ? 1u : 3u);
-    if (p + need > len) return false;
+    if (need > len - p) return false;
 
     out.width = static_cast<uint32_t>(w);
     out.height = static_cast<uint32_t>(h);

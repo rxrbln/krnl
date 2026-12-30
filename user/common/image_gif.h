@@ -61,6 +61,8 @@ inline bool decode_gif(const uint8_t* data, size_t len, ImageRgba& out) {
         uint16_t ih = abi::rd_le16(data + pos + 6);
         uint8_t  ip = data[pos + 8];
         pos += 9;
+        if (iw == 0 || ih == 0 || static_cast<uint64_t>(iw) * ih > 16384ULL * 16384ULL ||
+            static_cast<uint64_t>(w) * h > 16384ULL * 16384ULL) return false;
 
         const uint8_t* ct = gct;
         size_t ct_entries = gct_entries;
@@ -124,7 +126,8 @@ inline bool decode_gif(const uint8_t* data, size_t len, ImageRgba& out) {
 
             int in_code = code;
             int sp = 0;
-            if (code >= next_code) {
+            if (code > next_code) break;
+            if (code == next_code) {
                 if (prev_code < 0) break;
                 stack[sp++] = first_char;
                 code = prev_code;

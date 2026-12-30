@@ -131,6 +131,31 @@ unsigned int __cxa_uncaught_exceptions() noexcept { return 0; }
     std::terminate();
 }
 
+#if defined(__arm__) && !defined(__aarch64__)
+// ARM EABI guard is a single 32-bit word (bit 0 = initialized, bit 1 = in-progress); never access +4.
+int __cxa_guard_acquire(long long* guard) {
+    auto* w = reinterpret_cast<uint32_t*>(guard);
+    for (;;) {
+        uint32_t cur = __atomic_load_n(w, __ATOMIC_ACQUIRE);
+        if (cur & 1u) return 0;
+        if ((cur & 2u) == 0u) {
+            if (__atomic_compare_exchange_n(w, &cur, cur | 2u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 1;
+        } else {
+            asm volatile("yield" ::: "memory");
+        }
+    }
+}
+
+void __cxa_guard_release(long long* guard) {
+    auto* w = reinterpret_cast<uint32_t*>(guard);
+    __atomic_store_n(w, 1u, __ATOMIC_RELEASE);
+}
+
+void __cxa_guard_abort(long long* guard) {
+    auto* w = reinterpret_cast<uint32_t*>(guard);
+    __atomic_store_n(w, 0u, __ATOMIC_RELEASE);
+}
+#else
 // The compiler reads the first byte: 1 once the object is there. The second word is the lock of its initialization.
 static krnl_libc::Lock& guard_lock(long long* guard) {
     return *reinterpret_cast<krnl_libc::Lock*>(reinterpret_cast<unsigned char*>(guard) + 4);
@@ -151,6 +176,7 @@ void __cxa_guard_release(long long* guard) {
 }
 
 void __cxa_guard_abort(long long* guard) { guard_lock(guard).unlock(); }
+#endif
 
 void* __dynamic_cast(const void*, const __class_type_info*, const __class_type_info*, std::ptrdiff_t) {
     return nullptr;

@@ -254,13 +254,19 @@ int pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*entry)
     pthread_attr_t a;
     if (attr) a = *attr;
     else pthread_attr_init(&a);
-    const size_t tls = krnl_libc::tls_room(), guard = a.stack ? 0 : round_up(a.guard_size, kPage);
+    const size_t tls = krnl_libc::tls_room();
+    const size_t guard = a.stack ? 0 : round_up(a.guard_size, kPage);
+    if (!a.stack && guard < a.guard_size) return EAGAIN;
     size_t size = a.stack_size;
     if (a.stack && size < tls + 2 * sizeof(Thread) + PTHREAD_STACK_MIN / 2) return EINVAL;
     auto* base = static_cast<uint8_t*>(a.stack);
     if (!base) { // the control block and the thread-local block come on top of the size asked for
-        size = round_up(guard + size + tls + sizeof(Thread), kPage);
-        if (size < a.stack_size) return EAGAIN;
+        const size_t overhead = tls + sizeof(Thread);
+        if (guard > SIZE_MAX - size || guard + size > SIZE_MAX - overhead ||
+            guard + size + overhead > SIZE_MAX - (kPage - 1u)) {
+            return EAGAIN;
+        }
+        size = round_up(guard + size + overhead, kPage);
         void* const map = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (map == MAP_FAILED) return EAGAIN;
         base = static_cast<uint8_t*>(map);
@@ -292,6 +298,7 @@ int pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*entry)
 void pthread_exit(void* result) {
     Thread* const t = t_self;
     while (t->cleanup) __pthread_cleanup_pop(t->cleanup, 1);
+    krnl_libc::run_thread_dtors();
     run_destructors();
     t->arg = result;
     if (t == krnl_libc::g_first) { // the process ends with its last thread
@@ -518,7 +525,7 @@ int pthread_key_delete(pthread_key_t key) {
     const Guard g(g_lock);
     const size_t i = key & ((1u << kKeyIndexBits) - 1);
     if (i >= g_key_count || g_keys[i].generation != key >> kKeyIndexBits) return EINVAL;
-    ++g_keys[i].generation;
+    g_keys[i].generation = (g_keys[i].generation + 1u) & (~0u >> kKeyIndexBits);
     return 0;
 }
 

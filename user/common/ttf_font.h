@@ -375,7 +375,7 @@ private:
             g0 = abi::rd_be32(_data.data() + p);
             g1 = abi::rd_be32(_data.data() + p + 4u);
         }
-        if (g1 < g0 || _glyf + g1 > _data.size()) return false;
+        if (g1 < g0 || static_cast<uint64_t>(_glyf) + g1 > _data.size()) return false;
         off = _glyf + g0;
         len = g1 - g0;
         return true;
@@ -398,9 +398,11 @@ private:
             std::vector<uint16_t> end_pts(static_cast<size_t>(num_contours));
             for (int i = 0; i < num_contours; ++i) {
                 end_pts[static_cast<size_t>(i)] = abi::rd_be16(p);
+                if (i > 0 && end_pts[static_cast<size_t>(i)] < end_pts[static_cast<size_t>(i - 1)]) return;
                 p += 2;
             }
-            uint16_t npts = end_pts.back() + 1;
+            if (end_pts.back() == 0xFFFFu) return;
+            uint16_t npts = static_cast<uint16_t>(end_pts.back() + 1u);
             uint16_t ins_len = abi::rd_be16(p);
             p += 2 + ins_len;
             if (p > end) return;

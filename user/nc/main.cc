@@ -39,7 +39,10 @@ extern "C" int main(int argc, char** argv) {
     const int alen = snprintf(acmd, sizeof(acmd), "announce %s", port_s);
 
     const int lctl = open(ctl_path, O_RDWR);
-    if (lctl >= 0 && alen > 0) write(lctl, acmd, static_cast<size_t>(alen));
+    if (lctl >= 0 && alen > 0) {
+        const size_t wlen = static_cast<size_t>(alen) < sizeof(acmd) ? static_cast<size_t>(alen) : sizeof(acmd) - 1u;
+        write(lctl, acmd, wlen);
+    }
 
     const int llis = open(lis_path, O_RDONLY);
     char acc_id[16]{};
@@ -60,10 +63,9 @@ extern "C" int main(int argc, char** argv) {
         size_t slen = 0;
         for (uint32_t tries = 0; tries < 500 && !has_suffix(stream, slen, "END"); ++tries) {
             char chunk[128]{};
-            read(adata, chunk, sizeof(chunk) - 1);
-            const size_t cn = strlen(chunk);
-            if (cn > 0) {
-                for (size_t i = 0; i < cn && slen + 1 < sizeof(stream); ++i) stream[slen++] = chunk[i];
+            const ssize_t rn = read(adata, chunk, sizeof(chunk) - 1);
+            if (rn > 0) {
+                for (ssize_t i = 0; i < rn && slen + 1 < sizeof(stream); ++i) stream[slen++] = chunk[i];
                 stream[slen] = '\0';
             } else {
                 usleep(5000);
@@ -72,7 +74,10 @@ extern "C" int main(int argc, char** argv) {
         if (has_suffix(stream, slen, "END")) {
             char reply[300];
             const int rlen = snprintf(reply, sizeof(reply), "NC-OK:%s", stream);
-            if (rlen > 0) write(adata, reply, static_cast<size_t>(rlen));
+            if (rlen > 0) {
+                const size_t wlen = static_cast<size_t>(rlen) < sizeof(reply) ? static_cast<size_t>(rlen) : sizeof(reply) - 1u;
+                write(adata, reply, wlen);
+            }
             for (int y = 0; y < 10; ++y) usleep(0);
             exit_code = 0;
         }

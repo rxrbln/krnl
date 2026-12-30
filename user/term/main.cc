@@ -475,25 +475,32 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id
                     }
                 }
             } else if (ch == 'H' || ch == 'f') {
-                const uint32_t row = (ts.nparams >= 1 && ts.params[0] > 0) ? ts.params[0] - 1u : 0u;
-                const uint32_t col = (ts.nparams >= 2 && ts.params[1] > 0) ? ts.params[1] - 1u : 0u;
+                uint32_t row = (ts.nparams >= 1 && ts.params[0] > 0) ? ts.params[0] - 1u : 0u;
+                uint32_t col = (ts.nparams >= 2 && ts.params[1] > 0) ? ts.params[1] - 1u : 0u;
+                if (row > 65535u) row = 65535u;
+                if (col > 65535u) col = 65535u;
                 ts.cx = col * kFontW;
                 ts.cy = row * g_font_h;
                 if (ts.cx + kFontW > width) ts.cx = (width >= kFontW) ? (width - kFontW) : 0u;
                 if (ts.cy + g_font_h > height) ts.cy = last_y;
             } else if (ch == 'A') {
-                const uint32_t n = (ts.nparams >= 1 && ts.params[0] > 0) ? ts.params[0] : 1u;
+                uint32_t n = (ts.nparams >= 1 && ts.params[0] > 0) ? ts.params[0] : 1u;
+                if (n > 65535u) n = 65535u;
                 ts.cy = (ts.cy >= n * g_font_h) ? (ts.cy - n * g_font_h) : 0u;
             } else if (ch == 'B') {
-                const uint32_t n = (ts.nparams >= 1 && ts.params[0] > 0) ? ts.params[0] : 1u;
-                ts.cy += n * g_font_h;
-                if (ts.cy + g_font_h > height) ts.cy = last_y;
+                uint32_t n = (ts.nparams >= 1 && ts.params[0] > 0) ? ts.params[0] : 1u;
+                if (n > 65535u) n = 65535u;
+                const uint32_t step = n * g_font_h;
+                ts.cy = (ts.cy > last_y || step >= last_y - ts.cy) ? last_y : (ts.cy + step);
             } else if (ch == 'C') {
-                const uint32_t n = (ts.nparams >= 1 && ts.params[0] > 0) ? ts.params[0] : 1u;
-                ts.cx += n * kFontW;
-                if (ts.cx + kFontW > width) ts.cx = (width >= kFontW) ? (width - kFontW) : 0u;
+                uint32_t n = (ts.nparams >= 1 && ts.params[0] > 0) ? ts.params[0] : 1u;
+                if (n > 65535u) n = 65535u;
+                const uint32_t max_x = (width >= kFontW) ? (width - kFontW) : 0u;
+                const uint32_t step = n * kFontW;
+                ts.cx = (ts.cx > max_x || step >= max_x - ts.cx) ? max_x : (ts.cx + step);
             } else if (ch == 'D') {
-                const uint32_t n = (ts.nparams >= 1 && ts.params[0] > 0) ? ts.params[0] : 1u;
+                uint32_t n = (ts.nparams >= 1 && ts.params[0] > 0) ? ts.params[0] : 1u;
+                if (n > 65535u) n = 65535u;
                 ts.cx = (ts.cx >= n * kFontW) ? (ts.cx - n * kFontW) : 0u;
             } else if (ch == 'J') {
                 const uint32_t mode = (ts.nparams >= 1) ? ts.params[0] : 0u;
@@ -898,10 +905,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 repeat_key = {};
             }
             if (kn > 0) {
-                const size_t n = static_cast<size_t>(kn) / sizeof(abi::InputEvent);
-                const auto* evs = reinterpret_cast<const abi::InputEvent*>(shm_buf);
+                size_t n = static_cast<size_t>(kn) / sizeof(abi::InputEvent);
+                if (n > 64u) n = 64u;
+                abi::InputEvent local_evs[64];
+                __builtin_memcpy(local_evs, shm_buf, n * sizeof(abi::InputEvent));
                 for (size_t i = 0; i < n; ++i) {
-                    const abi::InputEvent key = evs[i];
+                    const abi::InputEvent key = local_evs[i];
                     if (key.type == 0) break;
                     if (key.type != static_cast<uint16_t>(abi::InputEvType::kKey)) continue;
                     if (key.value == 0 && (key.code == repeat_key.code || key.mods != repeat_key.mods)) repeat_key = {};
@@ -969,8 +978,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             int32_t mn = abi::kErrAgain;
             while (mn == abi::kErrAgain) mn = usr::ring_call(ring, mrd);
             if (mn < 0) close_fd(ring, mfd), mfd = -1;
-            const auto* evs = reinterpret_cast<const abi::InputEvent*>(shm_buf);
-            if (mn > 0 && evs[0].type != 0) {
+            size_t mn_cnt = (mn > 0) ? (static_cast<size_t>(mn) / sizeof(abi::InputEvent)) : 0u;
+            if (mn_cnt > 16u) mn_cnt = 16u;
+            abi::InputEvent evs[16]{};
+            if (mn_cnt > 0) __builtin_memcpy(evs, shm_buf, mn_cnt * sizeof(abi::InputEvent));
+            if (mn_cnt > 0 && evs[0].type != 0) {
                 auto drm_rect = [&](uint32_t rx, uint32_t ry, uint32_t rw, uint32_t rh, uint32_t rgb) {
                     uint8_t rcs[7u * 4u];
                     abi::wr_le32(rcs + 0,  abi::gpu_cmd_hdr(abi::GpuCmdOp::kFillRect, 7u));
@@ -985,7 +997,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (cursor_drawn) {
                     drm_rect(static_cast<uint32_t>(mx), static_cast<uint32_t>(my), 4u, 4u, kBg);
                 }
-                const size_t n = static_cast<size_t>(mn) / sizeof(abi::InputEvent);
+                const size_t n = mn_cnt;
                 for (size_t i = 0; i < n; ++i) {
                     if (evs[i].type == 0) break;
                     if (evs[i].type == static_cast<uint16_t>(abi::InputEvType::kRel)) {

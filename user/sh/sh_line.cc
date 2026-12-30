@@ -814,7 +814,9 @@ size_t read_console_line(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, ch
             }
             int32_t from = i + 1;
             if (chunk[i] == '\r' && from < rc && chunk[from] == '\n') ++from;
-            for (; from < rc; ++from) g_typeahead[g_typeahead_len++] = chunk[from];
+            g_typeahead_len = 0;
+            for (; from < rc && g_typeahead_len < static_cast<int32_t>(sizeof(g_typeahead)); ++from)
+                g_typeahead[g_typeahead_len++] = chunk[from];
             g_typeahead_fd = cons_fd;
             val[n] = '\0';
             return n;
@@ -1168,7 +1170,9 @@ static void add_completion(usr::Vec<char>& matches, const char* name, size_t siz
         if (done) {
             int32_t from = i + 1;
             if (i < rc && rchunk[i] == '\r' && from < rc && rchunk[from] == '\n') ++from;
-            for (; from < rc; ++from) g_typeahead[g_typeahead_len++] = rchunk[from];
+            g_typeahead_len = 0;
+            for (; from < rc && g_typeahead_len < static_cast<int32_t>(sizeof(g_typeahead)); ++from)
+                g_typeahead[g_typeahead_len++] = rchunk[from];
             g_typeahead_fd = cons_fd;
         }
     }

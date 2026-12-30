@@ -20,6 +20,7 @@
 #include "abi/dyn.h"
 #include "libc/dlfcn.h"
 #include "dlfcn_ext.h"
+#include "internal.h"
 
 extern "C" void* krnl_gl_get_proc_address(const char* name) __attribute__((weak));
 
@@ -403,20 +404,14 @@ void* aligned_alloc(size_t alignment, size_t size) {
         errno = EINVAL;
         return nullptr;
     }
-    // krnl's malloc returns 16-byte aligned blocks; for <=16 just delegate directly.
-    if (alignment <= 16u) return malloc(size ? size : 1u);
-    // Larger alignments: allocate size; if already aligned return it.
-    // Note: without allocator support, over-aligning cannot safely be passed to free().
-    void* p = malloc(size ? size : 1u);
-    if (p && (reinterpret_cast<uintptr_t>(p) & (alignment - 1u)) == 0) return p;
-    return p;
+    return krnl_libc::heap_alloc_aligned(alignment, size);
 }
 
 int posix_memalign(void** memptr, size_t alignment, size_t size) {
     if (!memptr || alignment < sizeof(void*) || (alignment & (alignment - 1u)) != 0) {
         return EINVAL;
     }
-    void* p = aligned_alloc(alignment, size);
+    void* p = krnl_libc::heap_alloc_aligned(alignment, size);
     if (!p) return ENOMEM;
     *memptr = p;
     return 0;
@@ -476,57 +471,130 @@ char* realpath(const char* path, char* resolved_path) {
         errno = EINVAL;
         return nullptr;
     }
-    const size_t cap = 4096u;
+    constexpr size_t cap = 4096u;
+    constexpr int kMaxSymlinks = 40;
     char* out = resolved_path ? resolved_path : static_cast<char*>(malloc(cap));
     if (!out) {
         errno = ENOMEM;
         return nullptr;
     }
-    char tmp[4096];
+    char cur[cap];
     if (path[0] == '/') {
-        snprintf(tmp, sizeof(tmp), "%s", path);
-    } else {
-        char cwd[4096];
-        if (!getcwd(cwd, sizeof(cwd))) {
-            if (!resolved_path) free(out);
-            return nullptr;
-        }
-        snprintf(tmp, sizeof(tmp), "%s/%s", cwd, path);
-    }
-    // Normalize '.' and '..' components
-    size_t olen = 0;
-    out[olen++] = '/';
-    const char* p = tmp;
-    while (*p) {
-        while (*p == '/') ++p;
-        if (!*p) break;
-        const char* start = p;
-        while (*p && *p != '/') ++p;
-        const size_t clen = static_cast<size_t>(p - start);
-        if (clen == 1 && start[0] == '.') continue;
-        if (clen == 2 && start[0] == '.' && start[1] == '.') {
-            if (olen > 1) {
-                --olen;
-                while (olen > 1 && out[olen - 1] != '/') --olen;
-            }
-            continue;
-        }
-        if (olen > 1 && olen + 1 < cap) out[olen++] = '/';
-        if (olen + clen >= cap) {
+        const size_t plen = strlen(path);
+        if (plen >= cap) {
             if (!resolved_path) free(out);
             errno = ENAMETOOLONG;
             return nullptr;
         }
-        memcpy(out + olen, start, clen);
-        olen += clen;
+        memcpy(cur, path, plen + 1u);
+    } else {
+        char cwd[cap];
+        if (!getcwd(cwd, sizeof(cwd))) {
+            if (!resolved_path) free(out);
+            return nullptr;
+        }
+        const int n = snprintf(cur, sizeof(cur), "%s/%s", cwd, path);
+        if (n < 0 || static_cast<size_t>(n) >= sizeof(cur)) {
+            if (!resolved_path) free(out);
+            errno = ENAMETOOLONG;
+            return nullptr;
+        }
     }
-    out[olen] = '\0';
+
+    int symlinks = 0;
+    for (;;) {
+        size_t olen = 0;
+        out[olen++] = '/';
+        const char* p = cur;
+        bool restarted = false;
+        while (*p) {
+            while (*p == '/') ++p;
+            if (!*p) break;
+            const char* start = p;
+            while (*p && *p != '/') ++p;
+            const size_t clen = static_cast<size_t>(p - start);
+            if (clen == 1 && start[0] == '.') continue;
+            if (clen == 2 && start[0] == '.' && start[1] == '.') {
+                if (olen > 1) {
+                    --olen;
+                    while (olen > 1 && out[olen - 1] != '/') --olen;
+                }
+                continue;
+            }
+            const size_t prev_olen = olen;
+            if (olen > 1 && olen + 1 < cap) out[olen++] = '/';
+            if (olen + clen >= cap) {
+                if (!resolved_path) free(out);
+                errno = ENAMETOOLONG;
+                return nullptr;
+            }
+            memcpy(out + olen, start, clen);
+            olen += clen;
+            out[olen] = '\0';
+
+            char linkbuf[cap];
+            const ssize_t lret = readlink(out, linkbuf, sizeof(linkbuf) - 1u);
+            if (lret >= 0) {
+                if (++symlinks > kMaxSymlinks) {
+                    if (!resolved_path) free(out);
+                    errno = ELOOP;
+                    return nullptr;
+                }
+                linkbuf[static_cast<size_t>(lret)] = '\0';
+                char next[cap];
+                int n = 0;
+                if (linkbuf[0] == '/') {
+                    n = snprintf(next, sizeof(next), "%s%s", linkbuf, p);
+                } else {
+                    const size_t dirlen = (prev_olen > 1) ? prev_olen : 1u;
+                    n = snprintf(next, sizeof(next), "%.*s/%s%s",
+                                 static_cast<int>(dirlen), out, linkbuf, p);
+                }
+                if (n < 0 || static_cast<size_t>(n) >= sizeof(next)) {
+                    if (!resolved_path) free(out);
+                    errno = ENAMETOOLONG;
+                    return nullptr;
+                }
+                memcpy(cur, next, static_cast<size_t>(n) + 1u);
+                restarted = true;
+                break;
+            }
+        }
+        if (!restarted) {
+            out[olen] = '\0';
+            break;
+        }
+    }
     struct stat st{};
     if (stat(out, &st) != 0) {
         if (!resolved_path) free(out);
         return nullptr;
     }
     return out;
+}
+
+static uint64_t mktemp_entropy(uint64_t& state) {
+    if (state == 0) {
+        uint64_t seed = 0;
+        const int rfd = open("/dev/random", O_RDONLY);
+        if (rfd >= 0) {
+            (void)read(rfd, &seed, sizeof(seed));
+            close(rfd);
+        }
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        seed ^= static_cast<uint64_t>(ts.tv_sec) * 0x9e3779b97f4a7c15ULL;
+        seed ^= static_cast<uint64_t>(ts.tv_nsec) * 0xbf58476d1ce4e5b9ULL;
+        seed ^= static_cast<uint64_t>(getpid()) << 32;
+        seed ^= reinterpret_cast<uintptr_t>(&state);
+        state = seed ? seed : 0x517cc1b727220a95ULL;
+    }
+    // splitmix64 step
+    state += 0x9e3779b97f4a7c15ULL;
+    uint64_t z = state;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
 }
 
 int mkstemp(char* tmpl) {
@@ -540,9 +608,12 @@ int mkstemp(char* tmpl) {
         return -1;
     }
     static const char kAlpha[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    uint64_t rng = 0;
     for (int attempt = 0; attempt < 64; ++attempt) {
+        uint64_t v = mktemp_entropy(rng);
         for (int i = 0; i < 6; ++i) {
-            tmpl[len - 6 + static_cast<size_t>(i)] = kAlpha[static_cast<size_t>(random()) % 36u];
+            tmpl[len - 6 + static_cast<size_t>(i)] = kAlpha[v % 36u];
+            v /= 36u;
         }
         const int fd = open(tmpl, O_RDWR | O_CREAT | O_EXCL, 0600);
         if (fd >= 0 || errno != EEXIST) return fd;
@@ -562,9 +633,12 @@ char* mkdtemp(char* tmpl) {
         return nullptr;
     }
     static const char kAlpha[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    uint64_t rng = 0;
     for (int attempt = 0; attempt < 64; ++attempt) {
+        uint64_t v = mktemp_entropy(rng);
         for (int i = 0; i < 6; ++i) {
-            tmpl[len - 6 + static_cast<size_t>(i)] = kAlpha[static_cast<size_t>(random()) % 36u];
+            tmpl[len - 6 + static_cast<size_t>(i)] = kAlpha[v % 36u];
+            v /= 36u;
         }
         if (mkdir(tmpl, 0700) == 0) return tmpl;
     }

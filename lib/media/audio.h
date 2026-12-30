@@ -350,15 +350,18 @@ private:
             if (param == esc_param) {
                 uint32_t raw_bits = 0;
                 if (!br.read_bits(5, raw_bits)) return false;
+                if (raw_bits > 32u) return false;
                 for (uint32_t i = 0; i < n_samples; ++i) {
                     int32_t v = 0;
                     if (raw_bits > 0 && !br.read_signed(raw_bits, v)) return false;
                     out[idx++] = v;
                 }
             } else {
+                if (param >= 32u) return false;
                 for (uint32_t i = 0; i < n_samples; ++i) {
                     uint32_t q = 0, r = 0;
                     if (!br.read_unary(q) || !br.read_bits(param, r)) return false;
+                    if (q >= (1u << (32u - param))) return false;
                     uint32_t u = (q << param) | r;
                     out[idx++] = (u & 1u) ? -static_cast<int32_t>((u >> 1) + 1u) : static_cast<int32_t>(u >> 1);
                 }
@@ -377,7 +380,7 @@ private:
             if (!br.read_unary(wasted)) return false;
             ++wasted;
         }
-        if (wasted >= bps) return false;
+        if (bps == 0 || bps > 32u || wasted >= bps) return false;
         const uint32_t eff_bps = bps - wasted;
         buf.assign(block_size, 0);
 
@@ -414,7 +417,7 @@ private:
             int32_t shift = 0;
             if (!br.read_bits(4, prec) || prec == 15) return false;
             ++prec;
-            if (!br.read_signed(5, shift)) return false;
+            if (!br.read_signed(5, shift) || shift < 0 || shift >= 64) return false;
             int32_t coeffs[32]{};
             for (uint32_t i = 0; i < order; ++i) {
                 if (!br.read_signed(prec, coeffs[i])) return false;
@@ -429,8 +432,9 @@ private:
             return false;
         }
 
-        if (wasted > 0) {
-            for (uint32_t i = 0; i < block_size; ++i) buf[i] <<= wasted;
+        if (wasted > 0 && wasted < 32u) {
+            for (uint32_t i = 0; i < block_size; ++i)
+                buf[i] = static_cast<int32_t>(static_cast<uint32_t>(buf[i]) << wasted);
         }
         return true;
     }

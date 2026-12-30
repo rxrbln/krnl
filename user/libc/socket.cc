@@ -302,8 +302,9 @@ int socket(int domain, int type, int /*protocol*/) {
     if (s->udp) {
         s->state = Sock::kOpen;
     } else {
-        const int32_t n = transfer(abi::OpCode::kRead, fd, 16);
+        const int32_t n = transfer(abi::OpCode::kRead, fd, 15);
         if (n <= 0) return drop_sock(s, fd, EMFILE);
+        t_buf[n < 16 ? n : 15] = '\0';
         s->id = static_cast<uint32_t>(atoi(t_buf));
     }
     return krnl_libc::set_sock(fd, s) ? fd : drop_sock(nullptr, fd, ENOMEM);
