@@ -200,7 +200,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrOk;
         case abi::OpCode::kOpen: {
             int32_t res = handle_open(t, sqe, should_resched);
-            if (res == abi::kErrNoEnt && __atomic_load_n(&g_ready_services, __ATOMIC_RELAXED) != 0u) {
+            if (res == abi::kErrNoEnt && g_ready_services != 0) {
                 *should_resched = true;
             }
             return res;
