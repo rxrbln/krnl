@@ -4964,6 +4964,8 @@ bool Win::user_timer(Machine& machine, abi::x86::VmRegs& regs) {
 
 bool Win::pump_mm_timers(abi::x86::VmRegs& regs) {
     if (_mm_timers.empty() || _in_mm_timer) return false;
+    // Some x86 routines temporarily use ESP as a general-purpose register.
+    if (regs.rsp < kStackBaseVa + 24u || regs.rsp > kStackTopVa) return false;
     const uint32_t now = tick_ms();
     for (size_t i = 0; i < _mm_timers.size(); ++i) {
         MmTimer mt = _mm_timers[i];
@@ -4990,6 +4992,28 @@ bool Win::pump_mm_timers(abi::x86::VmRegs& regs) {
                 // stdcall preserves the nonvolatile registers only.
                 CallbackFrame& frame = _cb_frames.back();
                 frame.is_mm_timer = true;
+                // Timer callbacks interrupt live x87 and SIMD calculations.
+                // Reserve separate state in the main thread's FXSAVE page.
+                if (_hw_vmx_svm && !_threads.empty() && _threads[0].fx_va) {
+                    const uint32_t state = _threads[0].fx_va + 1024u;
+                    const uint32_t entry = state + 512u;
+                    const uint32_t leave = entry + 16u;
+                    const uint8_t code[] = {
+                        0x0f, 0xae, 0x05, 0, 0, 0, 0, // fxsave
+                        0xdb, 0xe3,                    // fninit
+                        0xe9, 0, 0, 0, 0,             // jmp callback
+                        0x90, 0x90,
+                        0x0f, 0xae, 0x0d, 0, 0, 0, 0, // fxrstor
+                        0xe9, 0, 0, 0, 0,             // jmp callback return
+                    };
+                    memcpy(gptr(entry, sizeof(code)), code, sizeof(code));
+                    wr32(entry + 3u, state);
+                    wr32(entry + 10u, mt.callback_va - entry - 14u);
+                    wr32(leave + 3u, state);
+                    wr32(leave + 8u, _cb_ret_stub_va - leave - 12u);
+                    wr32(regs.rsp, leave);
+                    regs.rip = entry;
+                }
                 frame.saved_ecx = regs.rcx;
                 frame.saved_edx = regs.rdx;
                 frame.saved_flags = regs.rflags;
