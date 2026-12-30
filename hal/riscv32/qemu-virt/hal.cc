@@ -38,12 +38,14 @@ constexpr uint32_t kRamWindow = 384u << 20; // of the direct map
 // Sv32 kernel virtual address layout:
 //   0x00000000..0xBFFFFFFF: user space (L1[0..767], 3 GiB)
 //   0xC0000000..0xD7FFFFFF: direct-mapped RAM (PA 0x80000000..0x97FFFFFF, 384 MiB)
-//   0xD8000000..0xDFFFFFFF: dynamic MMIO window (e.g. PCIe ECAM, 128 MiB)
+//   0xD8000000..0xDFBFFFFF: dynamic MMIO window (e.g. PCIe ECAM, 124 MiB)
+//   0xDFC00000..0xDFFFFFFF: two pages for each CPU, which show other RAM a page at a time
 //   0xE0000000..0xFFFFFFFF: direct-mapped low MMIO (PA 0x00000000..0x1FFFFFFF, 512 MiB)
 constexpr uint32_t kRamPhysBase = 0x80000000u;
 constexpr uint32_t kRamVirtBase = 0xC0000000u;
 constexpr uint32_t kKernelOff = kRamVirtBase - kRamPhysBase; // 0x40000000
 constexpr uint32_t kDynMmioBase = 0xD8000000u;
+constexpr uint32_t kWindowVirt = 0xDFC00000u;
 constexpr uint32_t kLowMmioVirt = 0xE0000000u;
 constexpr uint32_t kLowMmioLimit = 0x20000000u;
 
@@ -145,6 +147,7 @@ hal::fdt::DiscoveredSimpleFb g_fdt_fb{};
 hal::fdt::FdtView g_pci_tree{}; // with the generic PCI host
 
 alignas(4096) uint32_t g_kern_l1[1024]{};
+alignas(4096) uint32_t g_window_l0[1024]{};
 uint32_t g_kernel_satp = 0;
 
 struct AspaceRec {
@@ -155,7 +158,7 @@ hal::AspaceRegistry<AspaceRec> g_aspaces;
 
 struct HwConfig {
     uint32_t ram_base = kRamPhysBase;
-    uint32_t ram_end = kRamPhysBase + (128u << 20);
+    uint64_t ram_end = kRamPhysBase + (128u << 20);
     uint64_t timer_hz = 10'000'000ULL;
     uint32_t uart_base = 0x10000000u;
     uint32_t uart_irq = 10u;
@@ -171,19 +174,12 @@ struct HwConfig {
     uintptr_t ecam_virt = 0u;
 } g_hw{};
 
-uintptr_t phys_ptr(uint64_t pa) {
-    if (pa < kLowMmioLimit) return static_cast<uintptr_t>(kLowMmioVirt + pa);
-    if (pa >= kRamPhysBase && pa < kRamPhysBase + kRamWindow)
-        return static_cast<uintptr_t>(pa + kKernelOff);
-    return static_cast<uintptr_t>(pa);
-}
-
 uint32_t virt_to_phys(const void* va) {
     return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(va) - kKernelOff);
 }
 
-uint32_t sv32_pte(uint32_t pa, uint32_t flags) {
-    return ((pa >> 12) << 10) | flags;
+uint32_t sv32_pte(uint64_t pa, uint32_t flags) { // physical addresses have 34 bits
+    return (static_cast<uint32_t>(pa >> 12) << 10) | flags;
 }
 
 uint32_t sv32_satp(uint32_t l1_pa) {
@@ -194,6 +190,23 @@ inline Cpu& this_cpu() {
     Cpu* p;
     asm volatile("mv %0, tp" : "=r"(p));
     return *p;
+}
+
+// A page beyond the direct map, until this CPU's next call: page 0 is for the HAL's own copies, 1 for the kernel.
+void* window(uint64_t pa, uint32_t page) {
+    const uint32_t i = this_cpu().id * 2u + page, pte = sv32_pte(pa, kPteV | kPteR | kPteW | kPteA | kPteD);
+    const uintptr_t va = kWindowVirt + i * kPageSize;
+    if (g_window_l0[i] != pte) {
+        g_window_l0[i] = pte;
+        asm volatile("sfence.vma %0, zero" :: "r"(va) : "memory");
+    }
+    return reinterpret_cast<void*>(va + static_cast<uint32_t>(pa) % kPageSize);
+}
+
+uintptr_t phys_ptr(uint64_t pa) {
+    if (pa < kLowMmioLimit) return static_cast<uintptr_t>(kLowMmioVirt + pa);
+    if (pa >= kRamPhysBase + kRamWindow) return reinterpret_cast<uintptr_t>(window(pa, 0));
+    return static_cast<uintptr_t>(pa >= kRamPhysBase ? pa + kKernelOff : pa);
 }
 
 void init_cpu_record(Cpu& c, uint32_t id, uint32_t hart_id) {
@@ -304,8 +317,8 @@ void register_callbacks(const hal::KernelCallbacks* cb) {
 void init_mmu() {
     for (uint32_t i = 0; i < 1024u; ++i) g_kern_l1[i] = 0u;
     // Direct-map up to 384 MiB RAM (PA 0x80000000..0x97FFFFFF -> VA 0xC0000000..0xD7FFFFFF)
-    const uint32_t ram_megas = ((g_hw.ram_end - g_hw.ram_base) + kMegaPage - 1u) / kMegaPage;
-    const uint32_t nram = ram_megas < 96u ? ram_megas : 96u;
+    const uint64_t ram_size = g_hw.ram_end - g_hw.ram_base;
+    const uint32_t nram = (ram_size < kRamWindow ? static_cast<uint32_t>(ram_size) + kMegaPage - 1u : kRamWindow) / kMegaPage;
     for (uint32_t i = 0; i < nram; ++i) {
         g_kern_l1[768u + i] = sv32_pte(kRamPhysBase + i * kMegaPage, kPteV | kPteR | kPteW | kPteX | kPteG | kPteA | kPteD);
     }
@@ -313,11 +326,12 @@ void init_mmu() {
     for (uint32_t i = 0; i < 128u; ++i) {
         g_kern_l1[896u + i] = sv32_pte(i * kMegaPage, kPteV | kPteR | kPteW | kPteG | kPteA | kPteD);
     }
+    g_kern_l1[kWindowVirt / kMegaPage] = sv32_pte(virt_to_phys(g_window_l0), kPteV);
     // Map PCIe ECAM into dynamic MMIO window (0xD8000000..) if discovered.
     if (g_hw.ecam_base != 0u && g_hw.ecam_buses != 0u) {
         const uint32_t ecam_bytes = g_hw.ecam_buses << 20;
         const uint32_t nm = (ecam_bytes + kMegaPage - 1u) / kMegaPage;
-        const uint32_t cap = nm < 32u ? nm : 32u;
+        const uint32_t cap = nm < 31u ? nm : 31u;
         for (uint32_t i = 0; i < cap; ++i) {
             g_kern_l1[864u + i] = sv32_pte((g_hw.ecam_base & ~(kMegaPage - 1u)) + i * kMegaPage,
                                            kPteV | kPteR | kPteW | kPteG | kPteA | kPteD);
@@ -386,7 +400,7 @@ bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint3
         if (!l0_pa) return false;
         l0 = reinterpret_cast<uint32_t*>(phys_ptr(l0_pa));
         for (uint32_t i = 0; i < 1024u; ++i) l0[i] = 0u;
-        __atomic_store_n(&rec->l1[vpn1], sv32_pte(static_cast<uint32_t>(l0_pa), kPteV), __ATOMIC_RELEASE);
+        __atomic_store_n(&rec->l1[vpn1], sv32_pte(l0_pa, kPteV), __ATOMIC_RELEASE);
     } else {
         const uint32_t l0_pa = (rec->l1[vpn1] >> 10) << 12;
         l0 = reinterpret_cast<uint32_t*>(phys_ptr(l0_pa));
@@ -394,13 +408,13 @@ bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint3
     if (flags == 0u) {
         l0[vpn0] = 0u;
     } else if ((flags & hal::kMapProtNone) != 0u) {
-        l0[vpn0] = sv32_pte(static_cast<uint32_t>(pa), kPteV | kPteR | kPteA | kPteD);
+        l0[vpn0] = sv32_pte(pa, kPteV | kPteR | kPteA | kPteD);
     } else {
         uint32_t pte_flags = kPteV | kPteU | kPteA;
         if (flags & hal::kMapRead) pte_flags |= kPteR;
         if (flags & hal::kMapWrite) pte_flags |= kPteW | kPteD;
         if (flags & hal::kMapExec) pte_flags |= kPteX;
-        __atomic_store_n(&l0[vpn0], sv32_pte(static_cast<uint32_t>(pa), pte_flags), __ATOMIC_RELEASE);
+        __atomic_store_n(&l0[vpn0], sv32_pte(pa, pte_flags), __ATOMIC_RELEASE);
     }
     asm volatile("sfence.vma %0, zero" :: "r"(va) : "memory");
     return true;
@@ -415,7 +429,7 @@ bool aspace_query_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr* pa_out
     const uint32_t l0_pa = (rec->l1[vpn1] >> 10) << 12;
     const uint32_t pte = reinterpret_cast<uint32_t*>(phys_ptr(l0_pa))[vpn0];
     if ((pte & kPteV) == 0u) return false;
-    if (pa_out) *pa_out = static_cast<hal::PhysAddr>((pte >> 10) << 12);
+    if (pa_out) *pa_out = static_cast<hal::PhysAddr>(pte >> 10) << 12;
     if (flags_out) {
         uint32_t f = 0;
         if ((pte & kPteU) == 0) {
@@ -445,7 +459,10 @@ void aspace_switch(hal::AspaceId id) {
 }
 
 void phys_write(hal::PhysAddr dst, const void* src, size_t len) { hal::phys_write_bytes(dst, src, len, phys_ptr); }
-void phys_zero(hal::PhysAddr dst, size_t len) { hal::phys_zero_bytes(dst, len, phys_ptr); }
+void phys_zero(hal::PhysAddr dst, size_t len) {
+    if (dst < kRamPhysBase + kRamWindow) return hal::phys_zero_bytes(dst, len, phys_ptr);
+    hal::each_phys_page(dst, len, phys_ptr, [](uintptr_t at, size_t n) { memset(reinterpret_cast<void*>(at), 0, n); });
+}
 
 void icache_sync(hal::PhysAddr, size_t) {
     register uintptr_t a0 asm("a0") = 0;
@@ -468,7 +485,7 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     if ((pte & (kPteV | kPteU)) != (kPteV | kPteU)) return false;
     if (write && (pte & (kPteW | kPteD)) != (kPteW | kPteD)) return false;
     const hal::PhysAddr pa = static_cast<hal::PhysAddr>(pte >> 10) << 12; // Sv32 physical addresses have 34 bits
-    if (pa < kRamPhysBase || pa - kRamPhysBase >= kRamWindow) return false;
+    if (pa < kRamPhysBase || pa >= g_hw.ram_end) return false; // device memory
     *out_pa = pa;
     return true;
 }
@@ -702,10 +719,9 @@ void discover(uint32_t boot_hart, uint32_t dtb_pa, char* cmdline, size_t cmdline
             } else if ((n.device_type && str_eq(n.device_type, "memory")) ||
                        (n.depth == 1 && str_starts_with(n.name, "memory"))) {
                 if (n.get_reg(0, addr, size) && size > 0 && addr == kRamPhysBase) {
-                    const uint32_t cap = size > kRamWindow ? kRamWindow : static_cast<uint32_t>(size);
                     g_hw.ram_base = kRamPhysBase;
-                    g_hw.ram_end = kRamPhysBase + cap;
-                    g_mem.add(kRamPhysBase, cap);
+                    g_hw.ram_end = kRamPhysBase + size;
+                    g_mem.add(kRamPhysBase, size);
                     got_mem = true;
                 }
             } else if (n.has_compatible("ns16550a") || n.has_compatible("ns16550")) {
@@ -881,6 +897,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t hart_id, uint32_t dtb_pa) {
         .aspace_switch = aspace_switch,
         .phys_write = phys_write,
         .phys_zero = phys_zero,
+        .high_page = [](hal::PhysAddr pa) { return window(pa, 1); },
         .icache_sync = icache_sync,
         .cache_clean = nullptr,
         .copy_from_user = copy_from_user,
@@ -939,6 +956,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t hart_id, uint32_t dtb_pa) {
     boot.arch_name = "riscv32";
     boot.platform_name = "qemu-virt";
     boot.phys_map_base = kKernelOff;
+    boot.high_mem = g_hw.ram_end > kRamPhysBase + kRamWindow ? kRamPhysBase + kRamWindow : 0u;
     boot.cmdline = cmdline;
     boot.platform_devices = g_fdt_devs;
     boot.platform_device_count = static_cast<uint32_t>(g_fdt_dev_count);
