@@ -49,6 +49,7 @@ constexpr size_t   kUserVirtSize  = 224u * 1024u * 1024u; // 0x10000000..0x1E000
 
 // HP B160L physical MMIO bases
 constexpr uint32_t kLasiSerial    = 0xFFD05800u; // NS16550A SERIAL_1
+constexpr uint32_t kLasiPower     = 0xFFD0C000u;
 constexpr uint32_t kDinoBase      = 0xFFF80000u; // Dino PCI host bridge
 constexpr uint32_t kDinoPciAddr   = kDinoBase + 0x064u;
 constexpr uint32_t kDinoPciData   = kDinoBase + 0x068u;
@@ -501,7 +502,10 @@ void wait_for_interrupt() {
     for (;;) asm volatile("nop");
 }
 
-[[noreturn]] void shutdown() { halt(); }
+[[noreturn]] void shutdown() {
+    mmio_w32(kLasiPower, 2u); // power off
+    halt();
+}
 [[noreturn]] void reboot() { halt(); }
 
 void print_hex(uint32_t v) {
