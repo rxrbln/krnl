@@ -35,7 +35,8 @@ struct Encoder {
     gpu::Vec<uint32_t>& code;
     bool ok = true;
 
-    bool gfx11() const { return target == Isa::kGfx11; }
+    bool gfx11() const { return is_gfx11_plus(target); }
+    bool gfx12() const { return target == Isa::kGfx12; }
 
     void word(uint32_t w) {
         if (ok) ok = code.size() < gpu::shader::kMaxCode && code.push(w);
@@ -50,6 +51,8 @@ struct Encoder {
     void v2(Vop2 op, uint32_t dst, uint32_t a, uint32_t b) {
         uint32_t n = op;
         if (gfx11() && (op == UShr || op == IShr || op == Shl)) n = op == Shl ? 24 : op == UShr ? 25 : 26;
+        // GFX12 replaces V_MIN_F32(15)/V_MAX_F32(16) with V_MIN_NUM_F32(21)/V_MAX_NUM_F32(22).
+        if (gfx12() && (op == Min || op == Max)) n = op == Min ? 21u : 22u;
         word(n << 25 | dst << 17 | b << 9 | a);
     }
     void cmp(Cmp op, uint32_t a, uint32_t b) {
@@ -156,6 +159,13 @@ struct Encoder {
     void barrier() {
         before_branch();
         // Uniform workgroup control flow can pass through an inactive branch.
+        if (gfx12()) {
+            // GFX12 split barrier: S_CBRANCH_EXECZ +2, S_BARRIER_SIGNAL -1, S_BARRIER_WAIT -1
+            word(0xbfa50002u);
+            word(0xbe804ec1u);
+            word(0xbf94ffffu);
+            return;
+        }
         word(gfx11() ? 0xbfa50001u : 0xbf880001u); // S_CBRANCH_EXECZ +1
         word(gfx11() ? 0xbfbd0000u : 0xbf8a0000u);
     }
@@ -163,7 +173,7 @@ struct Encoder {
 
     // Position, GFX10 parameter and colour exports. DONE only on the last
     // position and colour. GFX10 colour exports also set the valid mask bit,
-    // which GFX11 removed. GFX11 has no parameter exports.
+    // which GFX11/GFX12 removed. GFX11/GFX12 have no parameter exports.
     void export4(uint32_t target, uint32_t first, bool done) {
         if (gfx11() && target >= 32) ok = false;
         const uint32_t flags = done ? (target == 0 && !gfx11() ? 0x1800u : 0x800u) : 0;
@@ -173,7 +183,28 @@ struct Encoder {
     void export4(uint32_t target, uint32_t first) {
         export4(target, first, target == 0 || target == 12);
     }
-    void wait_vm() { word(gfx11() ? 0xbf8903f7u : 0xbf8c3f70u); }
+    void wait_vm() { word(gfx12() ? 0xbfc00000u : gfx11() ? 0xbf8903f7u : 0xbf8c3f70u); } // S_WAIT_LOADCNT 0 on GFX12
+    void wait_sample() { word(gfx12() ? 0xbfc20000u : gfx11() ? 0xbf8903f7u : 0xbf8c3f70u); } // S_WAIT_SAMPLECNT 0 on GFX12
+    void wait_vs() { word(gfx12() ? 0xbfc10000u : gfx11() ? 0xbc7c0000u : 0xbbfd0000u); } // S_WAIT_STORECNT 0 on GFX12
+    void wait_exp() { word(gfx12() ? 0xbfc40000u : 0xbf89fff0u); } // S_WAIT_EXPCNT 0 on GFX12
+    void wait_km() { word(gfx12() ? 0xbfc70000u : gfx11() ? 0xbf89fc07u : 0xbf8cc07fu); } // S_WAIT_KMCNT 0 on GFX12
+    void wait_ds() { word(gfx12() ? 0xbfc60000u : gfx11() ? 0xbf89fc07u : 0xbf8cc07fu); } // S_WAIT_DSCNT 0 on GFX12
+
+    // SMEM load: opc 0=b32, 1=b64, 2=b128, 3=b256. GFX12 moves opcode to bits [20:13].
+    void sload(uint32_t opc, uint32_t sdst, uint32_t sbase, uint32_t off, uint32_t soff = 0xffu) {
+        word(0xf4000000u | (opc << (gfx12() ? 13 : 18)) | (sdst << 6) | (sbase >> 1));
+        const uint32_t s = soff == 0xffu ? (gfx11() ? 0x7cu : 0x7du) : soff;
+        word((s << 25) | (off & 0xffffffu));
+    }
+
+    // GFX12 3-dword VBUFFER encoding (0xc4...): replaces MUBUF on RDNA 4.
+    void vbuffer(uint32_t opc, uint32_t vdata, uint32_t vaddr, uint32_t srsrc_sgpr, uint32_t soff, uint32_t off,
+                 bool idxen, bool offen, uint32_t cpol) {
+        word(0xc4000000u | (opc << 14) | (soff & 0x7fu));
+        word((idxen ? 1u << 31 : 0u) | (offen ? 1u << 30 : 0u) | (1u << 23) | ((cpol & 0x1fu) << 18) |
+             ((srsrc_sgpr & 0x7fu) << 9) | (vdata & 0xffu));
+        word(((off & 0xffffffu) << 8) | (vaddr & 0xffu));
+    }
 
     // GFX11 NGG passthrough primitive shader, radeonsi's merged GS layout:
     // s3 = merged wave info, s5 = attribute ring offset in 512 B units,
@@ -197,7 +228,7 @@ struct Encoder {
         word(0xbfa50002u); // S_CBRANCH_EXECZ over the export
         word(0xf8000941u); word(0); // EXP PRIM v0 DONE
         // The export reads v0 after issue; v0 is overwritten below.
-        word(0xbf89fff0u); // S_WAITCNT expcnt(0)
+        wait_exp();
         word(0x8b07ff03u); word(0xffu); // S_AND_B32 s7, s3, vertex count
         lane_mask(4, 7, 1);
         smov(kExec, 4);
@@ -219,13 +250,18 @@ struct Encoder {
         if (count > 32) ok = false;
         smov(kExec, 4);
         const uint32_t pos_dw = 2u + (pos1 ? 2u : 0u) + (pos2 ? 2u : 0u);
-        word(0xbfa50000u | (3u + pos_dw + 2 * count)); // S_CBRANCH_EXECZ to S_ENDPGM
+        const uint32_t st_dw = gfx12() ? 3u : 2u;
+        word(0xbfa50000u | (3u + pos_dw + st_dw * count)); // S_CBRANCH_EXECZ to S_ENDPGM
         lane_id(tmp, 6); // s6 holds the wave base
         for (uint32_t n = 0; n < count; ++n) {
-            word(0xe0740000u | 16 * n); // BUFFER_STORE_B128 IDXEN, swizzled by the V#
-            word(0x05800000u | (kRingDesc / 4) << 16 | params[n] << 8 | tmp); // SOFFSET = s5
+            if (gfx12()) {
+                vbuffer(0x1d, params[n], tmp, kRingDesc, 5, 16 * n, true, false, 0); // BUFFER_STORE_B128 IDXEN
+            } else {
+                word(0xe0740000u | 16 * n); // BUFFER_STORE_B128 IDXEN, swizzled by the V#
+                word(0x05800000u | (kRingDesc / 4) << 16 | params[n] << 8 | tmp); // SOFFSET = s5
+            }
         }
-        word(0xbc7c0000u); // S_WAITCNT_VSCNT null, 0
+        wait_vs();
         export4(12, pos, !pos1 && !pos2);
         if (pos1) export4(13, pos1, !pos2);
         if (pos2) export4(14, pos2, true);
@@ -261,7 +297,7 @@ struct Encoder {
         if (dst == scratch || attr > 63) ok = false;
         word(0xce000000u | attr << 10 | chan << 8 | scratch); // LDS_PARAM_LOAD, WAIT_VA_VDST 0
         if (flat) {
-            word(0xbf89fff0u); // S_WAITCNT EXPCNT(0)
+            wait_exp();
             word(0x7e0002fau | dst << 17); word(0xff000000u | scratch); // V_MOV_B32 DPP quad_perm [0,0,0,0]
             return;
         }
@@ -281,28 +317,42 @@ struct Encoder {
     }
 
     // Every memory instruction completes before the next use of its address,
-    // descriptor or data. Stores have a separate VSCNT since RDNA 1.
-    void wait_lgkm() { word(gfx11() ? 0xbf89fc07u : 0xbf8cc07fu); }
+    // descriptor or data. Stores have a separate VSCNT since RDNA 1; GFX12 splits waitcnts.
+    void wait_lgkm() {
+        if (gfx12()) {
+            wait_km();
+            wait_ds();
+        } else {
+            word(gfx11() ? 0xbf89fc07u : 0xbf8cc07fu);
+        }
+    }
     void descriptor_from(uint32_t base_sgpr, uint32_t binding) {
-        word(0xf4080300u | (base_sgpr >> 1)); // S_LOAD_DWORDX4 s[12:15], s[base:base+1]
-        word((gfx11() ? 0xf8000000u : 0xfa000000u) | binding * 16u);
-        wait_lgkm();
+        sload(2, 12, base_sgpr, binding * 16u); // S_LOAD_B128 s[12:15], s[base:base+1]
+        wait_km();
     }
     void descriptor(bool uniform, uint32_t binding) {
         descriptor_from(uniform ? 2u : 0u, binding);
     }
     void buffer(gpu::shader::Op op, gpu::shader::AtomOp atom, uint32_t addr, uint32_t data) {
         using gpu::shader::Op;
-        // MUBUF OFFEN, V# s[12:15], SOFFSET = 0. GLC+DLC bypasses the per-CU
-        // and per-array caches on loads. GLC on atomics requests the old value.
+        // MUBUF/VBUFFER OFFEN, V# s[12:15], SOFFSET = 0/null. GLC+DLC (GFX12 TH_LOAD_BYPASS|SCOPE_SYS)
+        // bypasses per-CU/array caches on loads; TH_ATOMIC_RETURN on atomics requests old value.
         constexpr uint32_t offsets[] = {2, 5, 7, 6, 8, 9, 10, 11, 0, 1};
         const bool store = op == Op::kStG;
+        if (gfx12()) {
+            const uint32_t opc = op == Op::kLdG ? 0x14u : store ? 0x1au : (0x33u + offsets[static_cast<unsigned>(atom)]);
+            const uint32_t cpol = op == Op::kLdG ? 0x0fu : store ? 0x00u : 0x04u; // 0x0f: BYPASS|SYS, 0x04: ATOMIC_RETURN
+            vbuffer(opc, data, addr, 12, 0x7c, 0, false, true, cpol);
+            if (store) wait_vs();
+            else wait_vm();
+            return;
+        }
         if (op == Op::kLdG) word(gfx11() ? 0xe0506000u : 0xe030d000u);
         else if (store) word(gfx11() ? 0xe0680000u : 0xe0701000u);
         else word((gfx11() ? 0xe0cc4000u : 0xe0c05000u) + (offsets[static_cast<unsigned>(atom)] << 18));
         word((gfx11() ? 0x80430000u : 0x80030000u) | data << 8 | addr);
-        if (store) word(gfx11() ? 0xbc7c0000u : 0xbbfd0000u);
-        else word(gfx11() ? 0xbf8903f7u : 0xbf8c3f70u);
+        if (store) wait_vs();
+        else wait_vm();
     }
     void ds(gpu::shader::Op op, gpu::shader::AtomOp atom, uint32_t addr, uint32_t dst, uint32_t data, uint32_t cmpval) {
         using gpu::shader::Op;
@@ -312,7 +362,7 @@ struct Encoder {
         // DS_CMPST takes the comparison first, BUFFER_ATOMIC_CMPSWAP takes it second.
         const bool cas = op == Op::kAtomS && atom == gpu::shader::AtomOp::kCmpXchg;
         word(dst << 24 | (cas ? data << 16 | cmpval << 8 : data << 8) | addr);
-        wait_lgkm();
+        wait_ds();
     }
 };
 

@@ -39,7 +39,7 @@ static_assert(kMqd + (128 + kMqdControl - kMqdBase + 1) * 4 <= kClear);
 // Queue state registers per generation: GFX10.3 RB0, GFX11 gfx HQD.
 struct QueueRegs { uint32_t active, base, base_hi, report, rptr; };
 constexpr QueueRegs queue_regs(Isa isa) {
-    return isa == Isa::kGfx11 ? QueueRegs{kHqdActive, kHqdBase, kHqdBase + 1, kHqdReport, kHqdRptr}
+    return is_gfx11_plus(isa) ? QueueRegs{kHqdActive, kHqdBase, kHqdBase + 1, kHqdReport, kHqdRptr}
                               : QueueRegs{kActive, kBase, kBaseHi, kReport, kRptr};
 }
 constexpr uint32_t kAlignDw = 256;
@@ -52,7 +52,7 @@ static_assert(kGfxMaxDwords + kAlignDw + 32 < ring_dw(Isa::kGfx11));
 // clearstate_gfx11.h keeps the offsets and drops the VGT GS/ES, index,
 // multi-prim and reuse defaults, which are holes on GFX11.
 uint32_t initial_context(Isa isa, uint32_t n) {
-    if (isa == Isa::kGfx11) {
+    if (is_gfx11_plus(isa)) {
         switch (n) {
         case 0x100: case 0x295: case 0x296: case 0x297: case 0x2aa: case 0x316: case 0x317: return 0;
         default: break;
@@ -119,7 +119,7 @@ void clear_preamble(Isa isa, Stream& s) {
             for (uint32_t i = 0; i < span.count; ++i) s(initial_context(isa, span.first + i));
         }
     };
-    if (isa == Isa::kGfx11) emit(gfx11);
+    if (is_gfx11_plus(isa)) emit(gfx11);
     else emit(gfx10);
     pm4_set_context_reg(s, 0x2835c, 0); // PA_SC_TILE_STEERING_OVERRIDE
     s(pm4_type3(0x4a, 1)); s(3u << 28); // END_CLEAR_STATE
@@ -179,7 +179,7 @@ uint32_t emit_fence_async(Device& d, GfxRing& r, Stream& s) {
     const uintptr_t base = d.vram + r.offset;
     *reinterpret_cast<volatile uint64_t*>(base + ring_dw(d.isa) * 4 + 128) = abi::cpu_to_le64(r.wptr);
     d.flush();
-    if (d.isa == Isa::kGfx11) *reinterpret_cast<volatile uint64_t*>(d.doorbell + kGfxBell) = abi::cpu_to_le64(r.wptr);
+    if (is_gfx11_plus(d.isa)) *reinterpret_cast<volatile uint64_t*>(d.doorbell + kGfxBell) = abi::cpu_to_le64(r.wptr);
     else set_pair(d, d.regs.cp(kWptr), r.wptr);
     return seq;
 }
@@ -246,8 +246,8 @@ bool gfx_ring_init(Device& d, GfxRing& r) {
     const uint32_t mask = ring_dw(d.isa) - 1, report = ring_dw(d.isa) * 4;
     const uint32_t poll = report + 128, clear = report + 4096, bytes = clear + 4096;
     if (r.offset || !d.mmio || !d.vram || sizeof(uintptr_t) < 8 ||
-        (d.isa != Isa::kGfx103 && d.isa != Isa::kGfx11) ||
-        (d.isa == Isa::kGfx11 && (!d.doorbell || d.doorbell_bytes < kGfxBell + 8)) ||
+        (d.isa != Isa::kGfx103 && !is_gfx11_plus(d.isa)) ||
+        (is_gfx11_plus(d.isa) && (!d.doorbell || d.doorbell_bytes < kGfxBell + 8)) ||
         (d.mc & 4095u) || d.bytes < bytes || d.mc > (1ull << 48) - d.bytes) return false;
     const uint32_t saved = d.read(d.regs.grbm_gfx_cntl), me = d.read(d.regs.me_cntl);
     if (saved == ~0u || me == ~0u || (me & d.regs.me_halt) != d.regs.me_halt || d.read(d.regs.cp_stat)) return false;
@@ -265,9 +265,9 @@ bool gfx_ring_init(Device& d, GfxRing& r) {
     }
     if ((rd(d, q.active) & 1) || d.read(d.regs.csib + 2)) {
         const bool ours = old == (mc >> 8) && pair(d, d.regs.cp(q.report)) == mc + report &&
-                          pair(d, d.regs.cp(kPoll)) == mc + poll && (rd(d, kDoorbell) & ~(1u << 31)) == (d.isa == Isa::kGfx11 ? kGfxBellControl : 0) &&
+                          pair(d, d.regs.cp(kPoll)) == mc + poll && (rd(d, kDoorbell) & ~(1u << 31)) == (is_gfx11_plus(d.isa) ? kGfxBellControl : 0) &&
                           (!d.read(d.regs.csib + 2) || pair(d, d.regs.csib) == mc + clear);
-        const uint32_t wptr = d.isa == Isa::kGfx11 ? rd(d, kHqdWptr) : rd(d, kWptr);
+        const uint32_t wptr = is_gfx11_plus(d.isa) ? rd(d, kHqdWptr) : rd(d, kWptr);
         if (!ours || ((rd(d, q.rptr) ^ wptr) & mask)) {
             d.write(d.regs.grbm_gfx_cntl, saved);
             return false;
@@ -297,9 +297,9 @@ bool gfx_ring_init(Device& d, GfxRing& r) {
     wr(d, kDelay, 0);
     wr(d, kVmid, 0);
     wr(d, kDoorbell, 0);
-    // log2(ring bytes / 8), 1/4-ring report, GFX11 kernel queue
-    const uint32_t control = ring_order(d.isa) | ((ring_order(d.isa) - 2) << 8) | (d.isa == Isa::kGfx11 ? 1u << 29 : 0);
-    if (d.isa == Isa::kGfx11) {
+    // log2(ring bytes / 8), 1/4-ring report, GFX11/GFX12 kernel queue
+    const uint32_t control = ring_order(d.isa) | ((ring_order(d.isa) - 2) << 8) | (is_gfx11_plus(d.isa) ? 1u << 29 : 0);
+    if (is_gfx11_plus(d.isa)) {
         // amdgpu's default GFX11 order: unhalt the RS64 PFP and ME, then map
         // the queue from its MQD. CP_STAT settles once both are idle.
         wr(d, kMaxContext, 7);
@@ -331,7 +331,7 @@ bool gfx_ring_init(Device& d, GfxRing& r) {
     }
     Stream s{cpu, 0, mask};
     clear_preamble(d.isa, s);
-    if (d.isa != Isa::kGfx11) {
+    if (!is_gfx11_plus(d.isa)) {
         s(pm4_type3(kPm4SetBase, 3)); s(3); s(0x8000); s(0x8000); // CE partition, no CE on GFX11
     }
     r.ready = finish(d, r, s);

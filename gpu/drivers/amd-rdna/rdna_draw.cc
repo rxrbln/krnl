@@ -255,7 +255,7 @@ struct Stream {
     }
 
     void shaders(const DrawState& d) {
-        const bool gfx11 = d.isa == Isa::kGfx11;
+        const bool gfx11 = is_gfx11_plus(d.isa);
         if (gfx11) vertex11(d);
         else vertex10(d);
         sh(0xb004, kAllCus); // SPI_SHADER_PGM_RSRC4_PS
@@ -310,7 +310,7 @@ struct Stream {
     }
 
     void targets(const DrawState& d) {
-        const bool gfx11 = d.isa == Isa::kGfx11;
+        const bool gfx11 = is_gfx11_plus(d.isa);
         const uint32_t ln = static_cast<uint32_t>(__builtin_ctz(d.samples));
         if (d.ntargets) {
             uint32_t mask = 0;
@@ -490,7 +490,7 @@ struct Stream {
         ctx(0x28c38, {aa_mask, aa_mask}); // PA_SC_AA_MASK_X0Y0_X1Y0, X0Y1_X1Y1
         // Disable binning and bound the parameter-cache reservation.
         ctx(0x28c44, 2u | (2u << 4) | (2u << 7) | (1u << 18) | (63u << 19) | (3u << 27));
-        if (d.isa == Isa::kGfx11) {
+        if (is_gfx11_plus(d.isa)) {
             ctx(0x28c48, kGfx11BinAlloc | (1023u << 16));
             ctx(0x28c50, 16); // PA_SC_NGG_MODE_CNTL, MAX_DEALLOCS_IN_WAVE
             return;
@@ -520,7 +520,7 @@ struct Stream {
         if (d.restart) ctx(0x2840c, d.restart_index); // VGT_MULTI_PRIM_IB_RESET_INDX
         ucfg(0x30964, ~0u); // GE_MAX_VTX_INDX
         ucfg(0x30968, 0); // VGT_INSTANCE_BASE_ID
-        if (d.isa == Isa::kGfx11) ucfg(0x3096c, kNggPrims | (kNggVerts << 9) | (kNggGroup << 21));
+        if (is_gfx11_plus(d.isa)) ucfg(0x3096c, kNggPrims | (kNggVerts << 9) | (kNggGroup << 21));
         else {
             // Match GE primitive groups to the patches or GS primitives in
             // the subgroup. Break tessellation waves at instance boundaries.
@@ -575,7 +575,7 @@ uint32_t emit_draw(uint32_t* words, uint32_t capacity, const DrawState& d) {
         if ((d.index_bytes != 2 && d.index_bytes != 4) || !d.index_mc || (d.index_mc & (d.index_bytes - 1)) ||
             d.index_mc > kLimit - uint64_t{d.vertices} * d.index_bytes) return 0;
     }
-    const bool gfx11 = d.isa == Isa::kGfx11;
+    const bool gfx11 = is_gfx11_plus(d.isa);
     if (gfx11 && ((d.vs_user_count != 4 && d.vs_user_count != 6 && d.vs_user_count != 8) || d.vs_vgprs < 6 || !d.attr_ring || (d.attr_ring & 65535) ||
                   d.attr_ring > kLimit - kAttrRingPerSe)) return 0;
     if (d.tess && (gfx11 || !d.hs || (d.hs & 255) || d.hs >= kLimit || !d.hs_vgprs || d.hs_vgprs > 256 ||
@@ -640,7 +640,7 @@ bool DepthLayout::init(Isa isa, uint32_t config, uint32_t width, uint32_t height
     if (!width || !height || width > kMaxDimension || height > kMaxDimension || (config & 0x38)) return false;
     tiles = (width + 127) >> 7;
     bytes = depth_bytes(width, height);
-    if (isa == Isa::kGfx11) {
+    if (is_gfx11_plus(isa)) {
         for (const auto& eq : kGfx11Z) {
             if (eq.config != (config & 0x707)) continue;
             for (unsigned i = 0; i < 3; ++i) xmask[i] = 4u << (2 * i), ymask[i] = 8u << (2 * i);

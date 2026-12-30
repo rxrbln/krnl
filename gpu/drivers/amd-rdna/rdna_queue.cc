@@ -45,7 +45,7 @@ void configure(Device& d, uint32_t offset) {
         mqd[23 + i] = 0xffffffffu; // STATIC_THREAD_MGMT_SE0/1
         mqd[26 + i] = 0xffffffffu; // STATIC_THREAD_MGMT_SE2/3
     }
-    mqd[32] = abi::cpu_to_le32(d.isa == Isa::kGfx11 ? 7 : 3); // COMPUTE_MISC_RESERVED reset value
+    mqd[32] = abi::cpu_to_le32(is_gfx11_plus(d.isa) ? 7 : 3); // COMPUTE_MISC_RESERVED reset value
 
     auto set = [&](uint32_t reg, uint32_t value) {
         mqd[128 + reg - kMqdBase] = abi::cpu_to_le32(value);
@@ -78,7 +78,7 @@ void configure(Device& d, uint32_t offset) {
     set(kRptr, 0);
     addr(kWptr, 0);
     set(kVmid, 0);
-    set(kPersistent, d.isa == Isa::kGfx11 ? 0x0be05501u : (0x53u << 8) | 1u); // preload the compute state
+    set(kPersistent, is_gfx11_plus(d.isa) ? 0x0be05501u : (0x53u << 8) | 1u); // preload the compute state
     wr(d, kMecRangeLo, kBellBytes);
     wr(d, kMecRangeHi, kBellBytes + 4);
     set(kDoorbell, (1u << 30) | kBellBytes);

@@ -3414,6 +3414,14 @@ NVM_CG_SRCS := max_cg sm50
 NVM_OBJS += $(patsubst %,$(USER_DIR)/fb_nvm_cg_%.o,$(NVM_CG_SRCS))
 NVM_CG_HDRS := gpu/drivers/nv-maxwell/cg/max_cg.h gpu/drivers/nv-maxwell/cg/sm50.h $(NVF_HDRS)
 
+NVTUR_SRCS := driver vm fifo ce gr grfw grload gsp prog pipe compute
+NVTUR_OBJS := $(patsubst %,$(USER_DIR)/fb_nvtur_%.o,$(NVTUR_SRCS))
+NVTUR_HDRS := gpu/drivers/nv-turing/tur.h gpu/drivers/nv-turing/qmd.h gpu/drivers/nv-turing/grfw.h gpu/drivers/nv-turing/gsp.h gpu/drivers/nv-turing/pipe.h gpu/drivers/nv-turing/cg/tur_cg.h gpu/drivers/nv-common/pipe_query.h gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-common/pushbuf.h gpu/drivers/nv-common/fifo_fence.h $(NVC_HDRS) \
+	user/common/ring_client.h
+NVTUR_CG_SRCS := tur_cg sm75
+NVTUR_OBJS += $(patsubst %,$(USER_DIR)/fb_nvtur_cg_%.o,$(NVTUR_CG_SRCS))
+NVTUR_CG_HDRS := gpu/drivers/nv-turing/cg/tur_cg.h gpu/drivers/nv-turing/cg/sm75.h $(NVF_HDRS)
+
 NVT_SRCS := driver vm fifo gr grctx grctx_gene accel accel3d pipe pipe_state pipe_blit compute
 NVT_CG_SRCS := $(basename $(notdir $(wildcard gpu/drivers/nv-tesla/cg/*.cc)))
 NVT_OBJS := $(patsubst %,$(USER_DIR)/fb_nvt_%.o,$(NVT_SRCS)) $(patsubst %,$(USER_DIR)/fb_nvt_cg_%.o,$(NVT_CG_SRCS))
@@ -3746,6 +3754,7 @@ FB_DRV_OBJS := \
 	$(NVF_OBJS) \
 	$(NVK_OBJS) \
 	$(NVM_OBJS) \
+	$(NVTUR_OBJS) \
 	$(NVT_OBJS) \
 	$(XE_OBJS) \
 	$(GEN6_OBJS) \
@@ -4328,6 +4337,10 @@ $(USER_DIR)/fb_nvm_%.o: gpu/drivers/nv-maxwell/%.cc $(NVM_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
+$(USER_DIR)/fb_nvtur_%.o: gpu/drivers/nv-turing/%.cc $(NVTUR_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
 $(USER_DIR)/fb_nvt_%.o: gpu/drivers/nv-tesla/%.cc $(NVT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
@@ -4341,6 +4354,10 @@ $(USER_DIR)/fb_nvk_cg_%.o: gpu/drivers/nv-kepler/cg/%.cc $(NVK_CG_HDRS)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_nvm_cg_%.o: gpu/drivers/nv-maxwell/cg/%.cc $(NVM_CG_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_nvtur_cg_%.o: gpu/drivers/nv-turing/cg/%.cc $(NVTUR_CG_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

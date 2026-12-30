@@ -94,5 +94,43 @@ for expected in (vs11, ps11("s0", "".join(smooth11)), ps11("s0", "".join(flat11)
                              text=True, capture_output=True)
         sys.exit("gfx1102 mismatch\nexpected:\n" + expected + "\ngenerated:\n" + dis.stdout + dis.stderr)
 print("gfx1102: NGG primitive shader, GFX11 interpolation and LLVM shader checks passed")
+
+ngg12 = ("s_bfe_u32 s6, s3, 0x40018\ns_lshl_b32 s6, s6, 5\ns_bfe_u32 s7, s3, 0x80008\n" + lane_mask("exec_lo") +
+         "s_cbranch_execz 2\nexp prim v0, off, off, off done\ns_wait_expcnt 0x0\ns_and_b32 s7, s3, 0xff\n" + lane_mask("s4") +
+         "s_mov_b32 exec_lo, s4\ns_and_b32 s5, s5, 0x7fff\ns_lshl_b32 s5, s5, 9\n"
+         "s_mov_b64 s[0:1], s[8:9]\ns_mov_b64 s[100:101], s[12:13]\ns_mov_b64 s[2:3], s[10:11]\n"
+         "s_mov_b64 s[102:103], s[14:15]\nv_mov_b32 v0, v5\n")
+vs12 = ngg12 + """v_lshlrev_b32 v0, 5, v0
+buffer_load_b128 v[1:4], v0, s[0:3], null offen th:TH_LOAD_BYPASS scope:SCOPE_SYS
+buffer_load_b128 v[5:8], v0, s[0:3], null offen offset:16 th:TH_LOAD_BYPASS scope:SCOPE_SYS
+s_wait_loadcnt 0x0
+s_mov_b32 exec_lo, s4
+s_cbranch_execz 8
+v_mbcnt_lo_u32_b32 v9, -1, s6
+buffer_store_b128 v[5:8], v9, s[100:103], s5 idxen
+s_wait_storecnt 0x0
+exp pos0 v1, v2, v3, v4 done
+s_endpgm
+"""
+smooth12 = [f"lds_param_load v{6+i}, attr0.{c}\n"
+            f"v_interp_p10_f32 v{2+i}, v{6+i}, v0, v{6+i} wait_exp:0\n"
+            f"v_interp_p2_f32 v{2+i}, v{6+i}, v1, v{2+i} wait_exp:0\n" for i, c in enumerate("xyzw")]
+flat12 = [f"lds_param_load v{6+i}, attr0.{c}\ns_wait_expcnt 0x0\n"
+          f"v_mov_b32_dpp v{2+i}, v{6+i} quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf\n" for i, c in enumerate("xyzw")]
+sample12 = "image_sample_lz v[2:5], [v2, v3], s[0:7], s[8:11] dmask:0xf dim:SQ_RSRC_IMG_2D th:TH_LOAD_BYPASS scope:SCOPE_SYS\ns_wait_samplecnt 0x0\n"
+other12 = "image_sample_lz v[4:7], [v12, v13], s[16:23], s[24:27] dmask:0xf dim:SQ_RSRC_IMG_2D th:TH_LOAD_BYPASS scope:SCOPE_SYS\ns_wait_samplecnt 0x0\n"
+for expected in (vs12, ps11("s0", "".join(smooth12)), ps11("s0", "".join(flat12)),
+                 ps11("s12", "".join(smooth12[:2]) + sample12), other12):
+    spec = subprocess.run([mc, "-triple=amdgcn", "-mcpu=gfx1200", "-show-encoding"],
+                          input=expected, text=True, capture_output=True, check=True)
+    assert not spec.stderr, spec.stderr
+    got = next(data)
+    want = encoding(spec.stdout)
+    if got != want:
+        dis = subprocess.run([mc, "-triple=amdgcn", "-mcpu=gfx1200", "-disassemble", "-show-encoding"],
+                             input=" ".join("0x" + got[i:i+2] for i in range(0, len(got), 2)),
+                             text=True, capture_output=True)
+        sys.exit("gfx1200 mismatch\nexpected:\n" + expected + "\ngenerated:\n" + dis.stdout + dis.stderr)
+print("gfx1200: NGG primitive shader, GFX12 interpolation, VBUFFER/VSAMPLE and LLVM shader checks passed")
 assert next(data, None) is None
 PY

@@ -35,8 +35,8 @@ void descriptors(Isa target) {
     constexpr uint64_t image = 0x17a5'12345600ull;
     assert(sample_pitch(64) == 256 && sample_pitch(70) == 512 && sample_pitch(16385) == 0);
     assert(sample_descriptor(target, image, binding, desc));
-    // IMG_FORMAT_8_8_8_8_UNORM is 56 on GFX10.x and 42 on GFX11, which has no RESOURCE_LEVEL.
-    const bool gfx11 = target == Isa::kGfx11;
+    // IMG_FORMAT_8_8_8_8_UNORM is 56 on GFX10.x and 42 on GFX11/GFX12, which have no RESOURCE_LEVEL.
+    const bool gfx11 = is_gfx11_plus(target);
     assert(desc[0] == 0xa5123456 && desc[1] == (gfx11 ? 0x42a00017u : 0x43800017u));
     assert(desc[2] == (gfx11 ? 0x00010011u : 0x80010011u));
     assert(desc[3] == 0x90000fac && desc[4] == 0 && desc[5] == 0x400000);
@@ -77,7 +77,7 @@ void output(const gpu::Vec<uint32_t>& code) {
 } // namespace
 
 int main() {
-    for (Isa target : {Isa::kGfx101, Isa::kGfx103, Isa::kGfx11}) {
+    for (Isa target : {Isa::kGfx101, Isa::kGfx103, Isa::kGfx11, Isa::kGfx12}) {
         descriptors(target);
         GraphicsShaders shaders;
         assert(compile_graphics(target, false, shaders));

@@ -478,7 +478,7 @@ void attach_raster(Device& d) {
         if (d.render) { d.render_bytes = size; break; }
     }
     if (!d.render) return;
-    if (d.isa == Isa::kGfx11) {
+    if (is_gfx11_plus(d.isa)) {
         const uint32_t se = d.ip.gc.se;
         if (!se || se > 8 || !(d.attr_ring = d.alloc(kAttrRingPerSe * se, 65536))) return;
     }
@@ -505,7 +505,7 @@ void attach_raster(Device& d) {
     d.graphics_info = "triangle";
     if (!triangle_test(d)) return;
     // Attach the general graphics backend on request after the triangle probe.
-    if (d.isa == Isa::kGfx103 || d.isa == Isa::kGfx11) {
+    if (d.isa == Isa::kGfx103 || is_gfx11_plus(d.isa)) {
         d.base.hw_set = [](FbDev* self, const char* key, size_t len, uint32_t value) {
             auto& dev = *reinterpret_cast<Device*>(self);
             if (len == 3 && !__builtin_memcmp(key, "shm", 3))
@@ -523,7 +523,7 @@ void attach_raster(Device& d) {
             return true;
         };
     }
-    if (d.isa == Isa::kGfx11) {
+    if (is_gfx11_plus(d.isa)) {
         d.graphics_info = "triangle_ok";
         return;
     }

@@ -117,9 +117,8 @@ struct Compiler : Encoder {
             const uint32_t dst = vs_input(i);
             if (in.sem == S::Sem::kVertexId) {
                 // The record number plus the draw's base, a dword after the V# table.
-                word(0xf4000300u); // S_LOAD_DWORD s12, s[0:1]
-                word((gfx11() ? 0xf8000000u : 0xfa000000u) | static_cast<uint32_t>(ir.inputs.size()) * 16u);
-                wait_lgkm();
+                sload(0, 12, 0, static_cast<uint32_t>(ir.inputs.size()) * 16u); // S_LOAD_B32 s12, s[0:1]
+                wait_km();
                 v2(IAdd, dst, 12, 0);
                 for (uint32_t c = 1; c < 4; ++c) copy(dst + c, dst);
                 continue;
@@ -140,13 +139,21 @@ struct Compiler : Encoder {
             descriptor(false, i);
             if (attr) {
                 // BUFFER_LOAD_FORMAT_XYZW IDXEN, GLC, DLC
-                word(gfx11() ? 0xe00c6000u : 0xe00ce000u);
-                word((gfx11() ? 0x80830000u : 0x80030000u) | dst << 8 | record); // s[12:15], SOFFSET = 0
+                if (gfx12()) {
+                    vbuffer(0x03, dst, record, 12, 0x7c, 0, true, false, 0x0f);
+                } else {
+                    word(gfx11() ? 0xe00c6000u : 0xe00ce000u);
+                    word((gfx11() ? 0x80830000u : 0x80030000u) | dst << 8 | record); // s[12:15], SOFFSET = 0
+                }
             } else {
                 imm(Addr, 0);
                 // BUFFER_LOAD_DWORDX4 / B128 OFFEN, GLC, DLC
-                word(gfx11() ? 0xe05c6000u : 0xe038d000u);
-                word((gfx11() ? 0x80430000u : 0x80030000u) | dst << 8 | Addr);
+                if (gfx12()) {
+                    vbuffer(0x17, dst, Addr, 12, 0x7c, 0, false, true, 0x0f);
+                } else {
+                    word(gfx11() ? 0xe05c6000u : 0xe038d000u);
+                    word((gfx11() ? 0x80430000u : 0x80030000u) | dst << 8 | Addr);
+                }
             }
             wait_vm();
         }
@@ -1016,7 +1023,7 @@ struct Compiler : Encoder {
 
 bool compile_compute(Isa target, const S::Module& ir, ComputeShader& out, const TypedImage* images) {
     out = {};
-    if (target > Isa::kGfx11 || ir.stage != S::Stage::kCompute || !S::validate(ir)) return false;
+    if (target > Isa::kGfx12 || ir.stage != S::Stage::kCompute || !S::validate(ir)) return false;
     for (uint32_t size : ir.local_size)
         if (size > 1024) return false;
     // In WGP mode the workgroup spans four SIMD32s, 1024 wave32 VGPRs
@@ -1039,7 +1046,7 @@ bool compile_compute(Isa target, const S::Module& ir, ComputeShader& out, const 
 
 bool compile_fragment(Isa target, const S::Module& ir, FragmentIo& io, uint32_t live_sgpr, FragmentShader& out) {
     out = {};
-    if (target > Isa::kGfx11 || ir.stage != S::Stage::kFragment || live_sgpr >= 11 || !S::validate(ir) ||
+    if (target > Isa::kGfx12 || ir.stage != S::Stage::kFragment || live_sgpr >= 11 || !S::validate(ir) ||
         !ir.images.empty()) return false;
     bool tex = false, has_interp = false, has_ms_in = false;
     for (const auto& in : ir.inputs)
@@ -1077,7 +1084,7 @@ bool compile_fragment(Isa target, const S::Module& ir, FragmentIo& io, uint32_t 
 bool compile_vertex(Isa target, const gpu::pipe::State& st, const uint8_t* fs_inputs, uint32_t count,
                     VertexShader& out) {
     out = {};
-    if (target > Isa::kGfx11 || !st.vs_ir || !st.fs_ir || count > 32 || st.nattrib > gpu::pipe::kMaxAttribs)
+    if (target > Isa::kGfx12 || !st.vs_ir || !st.fs_ir || count > 32 || st.nattrib > gpu::pipe::kMaxAttribs)
         return false;
     const auto& ir = *st.vs_ir;
     if (ir.stage != S::Stage::kVertex || st.fs_ir->stage != S::Stage::kFragment || !S::validate(ir) || ir.shared_bytes)
@@ -1951,17 +1958,29 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
         }
     }
     const uint32_t base = direct_2d ? ops : ops + 12;
-    auto emit_img = [&](uint32_t o10, uint32_t o11, bool smp, uint32_t out_r) {
+    auto emit_img = [&](uint32_t o10, uint32_t o11, bool smp, uint32_t out_r, uint32_t naddr = 2) {
         const uint32_t samp = smp ? kSampler / 4 : 0;
-        if (enc.gfx11()) {
+        if (enc.gfx12()) {
+            const uint32_t dmask = gather ? gather : 15u;
+            const uint32_t w0_base = smp ? 0xe4000000u : 0xd0000000u; // VSAMPLE vs VIMAGE
+            enc.word(w0_base | (dmask << 22) | (o11 << 14) | uint32_t{d.dim});
+            const uint32_t w1_hi = smp ? (kSampler << 23) : (naddr > 4 ? ((base + 4) << 24) : 0u);
+            enc.word((out_r & 0xffu) | (kImage << 9) | w1_hi);
+            uint32_t w2 = 0;
+            for (uint32_t k = 0; k < 4 && k < naddr; ++k) w2 |= (base + k) << (k * 8);
+            enc.word(w2);
+            if (smp) enc.wait_sample();
+            else enc.wait_vm();
+        } else if (enc.gfx11()) {
             enc.word(0xf0000f00u | o11 << 18 | uint32_t{d.dim} << 2 | (smp ? 0 : 1u << 7));
             enc.word(base | out_r << 8 | (kImage / 4) << 16 | samp << 26);
+            enc.wait_vm();
         } else {
             const uint32_t dmask = gather ? gather : 15u;
             enc.word(0xf0000000u | dmask << 8 | o10 << 18 | uint32_t{d.dim} << 3 | (smp ? 0 : 1u << 12));
             enc.word(base | out_r << 8 | (kImage / 4) << 16 | samp << 21);
+            enc.wait_vm();
         }
-        enc.wait_vm();
         if (d.cube && d.layer && i.op == Op::kTxs) {
             // GET_RESINFO reports faces. One cube has six array slices.
             enc.mul_hi_imm(out_r + 2, 0xaaaaaaabu, out_r + 2);
@@ -2029,16 +2048,12 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
         return n;
     };
     const uint32_t table = i.unit * kImageStride;
-    enc.word(0xf40c0000u | (kImage << 6) | (sbase >> 1)); // S_LOAD_DWORDX8 s[88:95], s[sbase:sbase+1]
-    enc.word((enc.gfx11() ? 0xf8000000u : 0xfa000000u) | table);
-    if (sampled) {
-        enc.word(0xf4080000u | (kSampler << 6) | (sbase >> 1)); // S_LOAD_DWORDX4 s[96:99], s[sbase:sbase+1]
-        enc.word((enc.gfx11() ? 0xf8000000u : 0xfa000000u) | (table + 32));
-    }
+    enc.sload(3, kImage, sbase, table); // S_LOAD_B256 s[88:95], s[sbase:sbase+1]
+    if (sampled) enc.sload(2, kSampler, sbase, table + 32); // S_LOAD_B128 s[96:99], s[sbase:sbase+1]
     if (direct_2d) {
         // Keep implicit derivatives and min/mag filtering, but skip the mip table.
-        enc.wait_lgkm();
-        emit_img(op10, op11, true, dst);
+        enc.wait_km();
+        emit_img(op10, op11, true, dst, 2);
         return enc.ok;
     }
     auto br_placeholder = [&](uint32_t op10_br, uint32_t op11_br) -> size_t {
@@ -2053,9 +2068,9 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
         else if (at < enc.code.size()) enc.code[at] |= static_cast<uint16_t>(fwd);
     };
     if (d.ms || gather) { // TG4 always reads the base level
-        enc.wait_lgkm();
+        enc.wait_km();
         uint32_t cs = 0;
-        build_addr(false, cs);
+        const uint32_t na = build_addr(false, cs);
         if (enc.target == Isa::kGfx103 && i.target == S::TexTarget::k2DMS) {
             // S_BITCMP1_B32 on the linear-plane marker in descriptor word 7.
             enc.word(0xbf0d0000u | (isa::kZero << 8) | (kImage + 7));
@@ -2104,13 +2119,12 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
             patch_br(done);
             return enc.ok;
         }
-        emit_img(op10, op11, sampled, dst);
+        emit_img(op10, op11, sampled, dst, na);
         return enc.ok;
     }
     // Load mip metadata (ptr[0..1], info, inverse squared anisotropy) from the unit's upper 16 bytes.
-    enc.word(0xf4080000u | (kMipPtr << 6) | (sbase >> 1)); // S_LOAD_DWORDX4 s[72:75], s[sbase:sbase+1]
-    enc.word((enc.gfx11() ? 0xf8000000u : 0xfa000000u) | (table + 48));
-    enc.wait_lgkm();
+    enc.sload(2, kMipPtr, sbase, table + 48); // S_LOAD_B128 s[72:75], s[sbase:sbase+1]
+    enc.wait_km();
     auto s_and_imm = [&](uint32_t sd, uint32_t sa, uint32_t imm) {
         const uint32_t op = enc.gfx11() ? 0x8b000000u : 0x87000000u;
         const uint32_t sel = isa::Encoder::selector(imm);
@@ -2128,38 +2142,36 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
     const size_t br_mip = br_placeholder(0xbf850000u, 0xbfa20000u); // S_CBRANCH_SCC1 mip_path
     // Fast single-level path
     uint32_t cs = 0;
-    build_addr(false, cs);
-    emit_img(op10, op11, sampled, dst);
+    const uint32_t na_single = build_addr(false, cs);
+    emit_img(op10, op11, sampled, dst, na_single);
     const size_t br_done_single = br_placeholder(0xbf820000u, 0xbfa00000u); // S_BRANCH done
     // Mipmapped path: load 32-byte header (min_lod, max_lod, lod_bias, flags, w0, h0, d0, 0).
     patch_br(br_mip);
-    enc.word(0xf40c0000u | (kMipHdr << 6) | (kMipPtr >> 1)); // S_LOAD_DWORDX8 s[76:83], s[72:73], 0
-    enc.word(enc.gfx11() ? 0xf8000000u : 0xfa000000u);
-    enc.wait_lgkm();
+    enc.sload(3, kMipHdr, kMipPtr, 0); // S_LOAD_B256 s[76:83], s[72:73], 0
+    enc.wait_km();
     s_and_imm(kMipHdr + 7, kMipHdr + 3, 15u); // s83 = max_idx
     const bool gradients = enc.target == Isa::kGfx103 && sampled &&
                            (i.op == Op::kTxd || (is_fs && i.op != Op::kTxl));
-    auto waterfall = [&](uint32_t v_lod, uint32_t o10, uint32_t o11, bool smp, uint32_t out_r) {
+    auto waterfall = [&](uint32_t v_lod, uint32_t o10, uint32_t o11, bool smp, uint32_t out_r, uint32_t naddr = 2) {
         enc.smov(kExecSave, isa::kExec);
         const size_t loop = enc.code.size();
         enc.word(0x7e000000u | (kCurLod << 17) | (2u << 9) | isa::v(v_lod)); // V_READFIRSTLANE_B32 s86, v_lod
         enc.cmp(isa::IEq, kCurLod, v_lod);
         enc.mask(kWaveMask);
         s_lshl_imm(kOff, kCurLod, 5u); // * 32
-        enc.word(0xf40c0000u | (kImage << 6) | (kMipPtr >> 1)); // S_LOAD_DWORDX8 s[88:95], s[72:73], s87 offset:32
-        enc.word((kOff << 25) | 32u);
-        enc.wait_lgkm();
+        enc.sload(3, kImage, kMipPtr, 32u, kOff); // S_LOAD_B256 s[88:95], s[72:73], s87 offset:32
+        enc.wait_km();
         if (gradients) {
             // Explicit LOD discards the footprint. Preserve derivatives for
             // anisotropic taps inside each selected single-level descriptor.
             s_and_imm(kOff, kSampler, 7u << 9);
             const size_t isotropic = br_placeholder(0xbf840000u, 0); // S_CBRANCH_SCC0
-            emit_img(op10, op11, true, out_r);
+            emit_img(op10, op11, true, out_r, naddr);
             const size_t done = br_placeholder(0xbf820000u, 0);
             patch_br(isotropic);
-            emit_img(o10, o11, smp, out_r);
+            emit_img(o10, o11, smp, out_r, naddr);
             patch_br(done);
-        } else emit_img(o10, o11, smp, out_r);
+        } else emit_img(o10, o11, smp, out_r, naddr);
         s_xor(isa::kExec, isa::kExec, kWaveMask);
         enc.repeat(loop);
         enc.smov(isa::kExec, kExecSave);
@@ -2176,9 +2188,9 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
         enc.narrow();
         const size_t br_oob = br_placeholder(0xbf880000u, 0xbfa50000u); // S_CBRANCH_EXECZ
         uint32_t mcs = 0;
-        build_addr(true, mcs);
+        const uint32_t na_mip = build_addr(true, mcs);
         const uint32_t lo10 = i.op == Op::kTxs ? 14u : 0u, lo11 = i.op == Op::kTxs ? 23u : 0u;
-        waterfall(v_lod0, lo10, lo11, false, dst);
+        waterfall(v_lod0, lo10, lo11, false, dst, na_mip);
         patch_br(br_oob);
         enc.smov(isa::kExec, kOobExec);
         patch_br(br_done_single);
@@ -2252,7 +2264,8 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
     enc.v1(isa::Floor, v_frac, isa::v(v_frac));
     enc.v1(isa::F2U, v_lod0, isa::v(v_frac));
     enc.v2(isa::UMin, v_lod0, kMipHdr + 7, v_lod0);
-    waterfall(v_lod0, lop10, lop11, true, dst);
+    const uint32_t na_smp = (lod_slot - base) + 1u;
+    waterfall(v_lod0, lop10, lop11, true, dst, na_smp);
     const size_t br_done_near = br_placeholder(0xbf820000u, 0xbfa00000u); // S_BRANCH done
     // Trilinear: sample floor(v_frac) and min(floor+1, max_idx), lerp by v_frac.
     patch_br(br_trilin);
@@ -2262,8 +2275,8 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
     enc.v2(isa::Sub, v_frac, isa::v(v_frac), scratch);
     enc.v2(isa::IAdd, v_lod1, isa::kOne, v_lod0);
     enc.v2(isa::UMin, v_lod1, kMipHdr + 7, v_lod1);
-    waterfall(v_lod0, lop10, lop11, true, dst);
-    waterfall(v_lod1, lop10, lop11, true, v_c1);
+    waterfall(v_lod0, lop10, lop11, true, dst, na_smp);
+    waterfall(v_lod1, lop10, lop11, true, v_c1, na_smp);
     for (uint32_t c = 0; c < 4; ++c) {
         enc.v2(isa::Sub, scratch, isa::v(v_c1 + c), dst + c);
         enc.fma(dst + c, scratch, v_frac, isa::v(dst + c));

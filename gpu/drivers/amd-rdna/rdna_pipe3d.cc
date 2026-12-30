@@ -1198,7 +1198,7 @@ bool qslot_alloc(Device& d, QuerySlot& s) {
 
 bool emit_zpass(Device& d, uint32_t off) {
     const uint64_t mc = d.mc + d.qpool + off;
-    if (d.isa == Isa::kGfx11) {
+    if (is_gfx11_plus(d.isa)) {
         const uint32_t pm4[8] = {
             pm4_type3(0x46, 3), 56u | (1u << 8), (2u << 9) | (0xffffu << 11), 0xffffu,
             pm4_type3(0x46, 3), 57u | (1u << 8), static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32),
@@ -1465,7 +1465,7 @@ void attach_pipe3d(Device& d) {
         // Screen formats: no 3-byte or 3-3-2 IMG_FORMAT (ISA format tables); X8B8G8R8 samples as 8_8_8_8 with DST_SEL
         constexpr uint32_t kSampled = abi::kFmtCapVertex | abi::kFmtCapTexture | abi::kFmtCapFilter;
         if (f != abi::PipeFmt::kS8Uint && gpu::pipe::fmt_texture_by_caps(f)) caps &= format_info(f) ? kSampled : abi::kFmtCapVertex;
-        if (reinterpret_cast<Device*>(self)->isa != Isa::kGfx11) return caps;
+        if (!is_gfx11_plus(reinterpret_cast<Device*>(self)->isa)) return caps;
         MsLayout ml;
         if (ms_layout(f, 4, 64, 64, 1, ml)) caps |= abi::kFmtCapMultisample;
         else caps &= ~abi::kFmtCapMultisample;

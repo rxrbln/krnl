@@ -31,6 +31,8 @@ constexpr Chip kChips[] = {
     {abi::kPciDevAmdNavi23, Isa::kGfx103, "amd-navi23", "dimgrey_cavefish", false},
     {abi::kPciDevAmdRaphael, Isa::kGfx103, "amd-raphael", nullptr, true},
     {abi::kPciDevAmdNavi33, Isa::kGfx11, "amd-navi33", nullptr, false},
+    {abi::kPciDevAmdNavi48, Isa::kGfx12, "amd-navi48", nullptr, false},
+    {abi::kPciDevAmdNavi44, Isa::kGfx12, "amd-navi44", nullptr, false},
 };
 
 // Fixed on all SOC15 parts (amdgpu_discovery.c): NBIO RCC_CONFIG_MEMSIZE in
@@ -525,7 +527,7 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     hex(" psp_status=", d.psp_status);
     hex(" psp_wptr=", psp(67));
     hex(" psp_alive=", psp(81));
-    if (d.isa == Isa::kGfx11 || d.apu) {
+    if (is_gfx11_plus(d.isa) || d.apu) {
         // IP versions and segment 0 bases as hw_id:version@base.
         text(" ip=");
         for (size_t i = 0; i < d.ip.ips.size(); ++i) {
@@ -541,7 +543,7 @@ void status(FbDev* self, gpu::Vec<char>& out) {
         hex(" gc_rb=", d.ip.gc.rb_per_se);
         if (d.apu) dcn_status(d, out);
     }
-    if (d.isa == Isa::kGfx11) {
+    if (is_gfx11_plus(d.isa)) {
         hex(" psp_ifwi=", psp(33));
         hex(" psp_sos_ver=", psp(58));
         hex(" smu_flags=", d.smu.flags);
@@ -695,7 +697,7 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     hex(" mec=", d.read(d.regs.mec_cntl));
     hex(" me=", d.read(d.regs.me_cntl));
     hex(" rlc_boot=", d.read(d.regs.rlc_boot));
-    if ((d.isa == Isa::kGfx11 || d.apu) && !d.gfx.ready) {
+    if ((is_gfx11_plus(d.isa) || d.apu) && !d.gfx.ready) {
         // CP state of a graphics ring that failed to start (gc_10_3_0 / gc_11_0_0_offset.h)
         static constexpr struct { const char* name; uint32_t reg; } cp[] = {
             {" grbm_status=", 0xda4}, {" grbm_status2=", 0xda2}, {" grbm_se0=", 0xda6},
@@ -735,11 +737,18 @@ const char* discover(Device& d) {
     if (!d.ip.parse(bin.data(), kDiscoveryBytes)) return "invalid IP discovery table";
     const uint32_t gc0 = d.ip.base(kHwGc, 0), gc1 = d.ip.base(kHwGc, 1), mp0 = d.ip.base(kHwMp0, 0);
     const uint32_t nbio2 = d.ip.base(kHwNbif, 2);
-    if (d.isa == Isa::kGfx11) {
+    if (is_gfx11_plus(d.isa)) {
         const uint32_t nbio1 = d.ip.base(kHwNbif, 1), nbio3 = d.ip.base(kHwNbif, 3);
-        if (d.ip.version(kHwGc) != ip_version(11, 0, 2)) return "unsupported GC version";
-        if (!gc0 || !gc1 || !mp0 || !nbio1 || !nbio2 || !nbio3) return "missing register bases";
-        d.regs = gc11_regs(gc0, gc1, nbio1, nbio2, nbio3, mp0);
+        const uint32_t gc_ver = d.ip.version(kHwGc);
+        if (d.isa == Isa::kGfx12) {
+            if (gc_ver != ip_version(12, 0, 0) && gc_ver != ip_version(12, 0, 1)) return "unsupported GC version";
+            if (!gc0 || !gc1 || !mp0 || !nbio1 || !nbio2 || !nbio3) return "missing register bases";
+            d.regs = gc12_regs(gc0, gc1, nbio1, nbio2, nbio3, mp0);
+        } else {
+            if (gc_ver != ip_version(11, 0, 2)) return "unsupported GC version";
+            if (!gc0 || !gc1 || !mp0 || !nbio1 || !nbio2 || !nbio3) return "missing register bases";
+            d.regs = gc11_regs(gc0, gc1, nbio1, nbio2, nbio3, mp0);
+        }
     } else {
         const uint32_t gc_ver = d.ip.version(kHwGc);
         if ((gc_ver >> 8) != 0x0a03u) return "unsupported GC version";
@@ -754,7 +763,7 @@ const char* discover(Device& d) {
 
 const char* start(Device& d, const Chip& chip, uint64_t visible, uint64_t front_end) {
     if (sizeof(uintptr_t) < 8 || !d.doorbell || d.doorbell_bytes < 4096) return "no compute doorbell";
-    const bool gfx11 = d.isa == Isa::kGfx11;
+    const bool gfx11 = is_gfx11_plus(d.isa);
     if (gfx11 || d.apu) {
         if (const char* why = discover(d)) return why;
     }
@@ -899,7 +908,7 @@ FbDev* probe(Device& d, abi::IoRing& ring, const abi::PciDevInfo& p, const Chip&
     d.mmio = abi::pci_bar_va(p, 5);
     d.doorbell = abi::pci_bar_va(p, 2);
     d.doorbell_bytes = static_cast<uint32_t>(p.bar[2].map_size);
-    d.gc_on = chip.isa != Isa::kGfx11 && chip.isa != Isa::kGfx9Display;
+    d.gc_on = !is_gfx11_plus(chip.isa) && chip.isa != Isa::kGfx9Display;
     auto& b = d.base;
     b.name = chip.name;
     b.hw_present = true;
@@ -924,7 +933,7 @@ FbDev* probe(Device& d, abi::IoRing& ring, const abi::PciDevInfo& p, const Chip&
 
 void expose_vram(Device& d) {
     const uint32_t fb_off = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram);
-    const uint32_t reserve = (d.isa == Isa::kGfx11 && !d.base.pipe_draw) ? (32u << 20) : 0u;
+    const uint32_t reserve = (is_gfx11_plus(d.isa) && !d.base.pipe_draw) ? (32u << 20) : 0u;
     d.base.vram_bytes = d.bytes > fb_off + reserve ? d.bytes - fb_off - reserve : d.base.fb_bytes;
     d.base.tex_pitch_align = 256;
     if (d.isa == Isa::kGfx103 && !d.apu && d.base.pipe_draw && !d.hubp) {

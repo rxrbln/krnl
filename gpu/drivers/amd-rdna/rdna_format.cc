@@ -214,7 +214,7 @@ bool vertex_descriptor(Isa isa, abi::PipeFmt fmt, uint32_t stride, uint64_t mc, 
     out[0] = static_cast<uint32_t>(mc);
     out[1] = static_cast<uint32_t>(mc >> 32 & 0xffff) | stride << 16;
     out[2] = static_cast<uint32_t>(records);
-    out[3] = f->sel | img_format(isa, *f) << 12 | (isa == Isa::kGfx11 ? 0 : 1u << 24) | 1u << 28; // OOB_SELECT_STRUCTURED
+    out[3] = f->sel | img_format(isa, *f) << 12 | (is_gfx11_plus(isa) ? 0 : 1u << 24) | 1u << 28; // OOB_SELECT_STRUCTURED
     return true;
 }
 
@@ -293,7 +293,7 @@ bool image_descriptor(Isa isa, const P::Texture& t, uint64_t mc, ImageView& out,
         const uint64_t va = base;
         const uint32_t layers = P::view_layers(t);
         const uint32_t log2_s = static_cast<uint32_t>(__builtin_ctz(t.samples));
-        const bool gfx11 = isa == Isa::kGfx11;
+        const bool gfx11 = is_gfx11_plus(isa);
         uint32_t* d = out.words;
         d[0] = static_cast<uint32_t>(va >> 8);
         d[1] = static_cast<uint32_t>(va >> 40) | (gfx11 ? (log2_s << 16) : 0u) |
@@ -334,7 +334,7 @@ bool image_descriptor(Isa isa, const P::Texture& t, uint64_t mc, ImageView& out,
         sel |= s << (3 * i);
     }
     const uint64_t va = mc + out.offset;
-    const bool gfx11 = isa == Isa::kGfx11;
+    const bool gfx11 = is_gfx11_plus(isa);
     uint32_t* d = out.words;
     d[0] = static_cast<uint32_t>(va >> 8);
     d[1] = static_cast<uint32_t>(va >> 40) | (img_format(isa, f) << 20) | ((w - 1) << 30);
@@ -351,7 +351,7 @@ bool image_descriptor(Isa isa, const P::Texture& t, uint64_t mc, ImageView& out,
 
 void tiled_stencil_descriptor(Isa isa, uint64_t mc, uint32_t width, uint32_t height, uint32_t out[8]) {
     const FormatInfo& f = *format_info(F::kR8Uint);
-    const bool gfx11 = isa == Isa::kGfx11;
+    const bool gfx11 = is_gfx11_plus(isa);
     out[0] = static_cast<uint32_t>(mc >> 8);
     out[1] = static_cast<uint32_t>(mc >> 40) | (img_format(isa, f) << 20) | ((width - 1) << 30);
     out[2] = ((width - 1) >> 2) | ((height - 1) << 14) | (gfx11 ? 0 : 1u << 31);
@@ -425,7 +425,7 @@ bool sampler_descriptor(Isa isa, const P::TexBinding& b, uint32_t out[4], const 
 bool blend_control(Isa isa, const P::Blend& b, uint32_t& out, const char*& why) {
     out = 0;
     if (!b.enable) return true;
-    const uint8_t* tab = isa == Isa::kGfx11 ? kBlendFactors11 : kBlendFactors;
+    const uint8_t* tab = is_gfx11_plus(isa) ? kBlendFactors11 : kBlendFactors;
     auto factor = [&](abi::PipeBlendFactor f) {
         const auto i = static_cast<uint32_t>(f);
         return i < sizeof kBlendFactors ? tab[i] : 0xffu;

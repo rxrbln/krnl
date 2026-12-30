@@ -44,7 +44,7 @@ int main() {
     st.attrib[1] = {2, 0, abi::PipeFmt::kR32G32Float, 12};
     st.vb[0].stride = 20;
     VertexShader shader;
-    for (Isa target : {Isa::kGfx101, Isa::kGfx103, Isa::kGfx11}) {
+    for (Isa target : {Isa::kGfx101, Isa::kGfx103, Isa::kGfx11, Isa::kGfx12}) {
         assert(compile_vertex(target, st, 0, shader) && !shader.instance_id);
         assert(shader.num_vgprs == wave32_vgpr_alloc(target, 40));
         for (uint32_t w : shader.code)

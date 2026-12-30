@@ -1314,7 +1314,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
         } else {
             s.vs_user_count = 4;
         }
-        const uint32_t min_vgprs = d.isa == Isa::kGfx11 && vs->vs.instance_id ? 9u : 8u;
+        const uint32_t min_vgprs = is_gfx11_plus(d.isa) && vs->vs.instance_id ? 9u : 8u;
         s.vs_vgprs = vs->vs.num_vgprs < min_vgprs ? min_vgprs : vs->vs.num_vgprs;
     }
     const auto rows = P::coord_rows(st.rs.flags, st.rs.coord_row, s.height);

@@ -274,11 +274,11 @@ void update_cursor(Device& d, bool shape) {
         d.write(cur + 2, static_cast<uint32_t>(addr >> 32));
         d.write(cur + 1, static_cast<uint32_t>(addr));
         d.write(cur + 3, (64u << 16) | 64u);
-        const bool navi33 = d.isa == Isa::kGfx11;
+        const bool dcn32_plus = is_gfx11_plus(d.isa);
         // CURSOR_SETTINGS: no vertical delay, request deadline adjustment 3.
         d.write(c.settings, 3u << 8);
-        // 16 KiB fits in the cursor buffer without the MALL on DCN 3.2.
-        if (navi33) d.write(c.hubp + 0x5f6, d.read(c.hubp + 0x5f6) & ~4u);
+        // 16 KiB fits in the cursor buffer without the MALL on DCN 3.2 / DCN 4.0.1.
+        if (dcn32_plus) d.write(c.hubp + 0x5f6, d.read(c.hubp + 0x5f6) & ~4u);
     }
     if (on) {
         // Both coordinates are unsigned. Clip a negative pointer position
@@ -295,7 +295,7 @@ void update_cursor(Device& d, bool shape) {
     if (shape || on != c.enabled) {
         // DCN 3.1 requests during prefetch. Preserve the firmware request
         // mode on DCN 3.2. DCN 3.0 has no such field.
-        const uint32_t request = d.apu && d.isa == Isa::kGfx103 ? 4u : d.isa == Isa::kGfx11 ? d.read(cur) & 4u : 0u;
+        const uint32_t request = d.apu && d.isa == Isa::kGfx103 ? 4u : is_gfx11_plus(d.isa) ? d.read(cur) & 4u : 0u;
         d.write(cur, kFetch | request | on);
         d.write(c.dpp, kBlend | on);
         c.enabled = on;
@@ -464,7 +464,7 @@ void dcn_restore_cursor(Device& d) {
 uint32_t dcn_boot_plane(const Device& d) {
     const auto& b = d.base;
     const bool navi23 = !d.apu && d.isa == Isa::kGfx103;
-    const bool navi33 = d.isa == Isa::kGfx11;
+    const bool dcn32_plus = is_gfx11_plus(d.isa); // DCN 3.2.1 (Navi 33) and DCN 4.0.1 (Navi 44 / Navi 48)
     const uint32_t base = navi23 ? kFixedDcn : d.dcn.base;
     const uint32_t fb = base + (navi23 || d.isa == Isa::kGfx9Display ? 0x493 : 0x475);
     const uint64_t boot = reinterpret_cast<uintptr_t>(b.pixels) - d.vram;
@@ -480,7 +480,7 @@ uint32_t dcn_boot_plane(const Device& d) {
         if ((d.read(h + 0x5f3) & 0xdu) || address(h + kHubpPriAddr) != d.mc + boot) continue;
         // Firmware exposes both literal and zero-based pitch values.
         const uint32_t pitch = d.read(h + kHubpSurfPitch) & 0x3fffu;
-        const uint32_t in_use = h + (navi33 ? 0x624 : 0x625);
+        const uint32_t in_use = h + (dcn32_plus ? 0x624 : 0x625);
         if (match || address(in_use) != d.mc + boot || (d.read(in_use + 1) >> 28) ||
             (d.read(h + kHubpSurfCfg) & 0xf7fu) != 8 || (d.read(h + kHubpTilingCfg) & 31u) ||
             d.read(h + kHubpVpStart) || d.read(h + kHubpVpDim) != (b.width | (b.height << 16)) ||
@@ -493,15 +493,17 @@ uint32_t dcn_boot_plane(const Device& d) {
 }
 
 void dcn_attach_cursor(Device& d) {
-    const bool navi33 = d.isa == Isa::kGfx11;
-    const bool navi23 = !navi33 && !d.apu;
+    const bool dcn32_plus = is_gfx11_plus(d.isa);
+    const bool dcn401 = d.isa == Isa::kGfx12;
+    const bool navi23 = !dcn32_plus && !d.apu;
     const bool renoir = d.isa == Isa::kGfx9Display;
     if (renoir) d.dcn.base = kFixedDcn;
     const uint32_t mpc = renoir ? d.dcn.base + 0x1271 : navi23 ? kNavi23Mpc : d.ip.base(kHwDmu, 3);
     // Probe guarantees at least 0x20000 dwords in BAR5.
     if (d.base.hw_cursor || !mpc || mpc > 0x1f000 || d.base.width > kMaxModeW || d.base.height > kMaxModeH) return;
+    const uint32_t want_dcn = dcn401 ? ip_version(4, 0, 1) : dcn32_plus ? ip_version(3, 2, 1) : ip_version(3, 1, 5);
     if (!renoir && !navi23 && (!d.dcn.active || !d.dcn.base || d.dcn.base > 0x1e000 ||
-        d.ip.version(kHwDmu) != (navi33 ? ip_version(3, 2, 1) : ip_version(3, 1, 5)))) return;
+        d.ip.version(kHwDmu) != want_dcn)) return;
     uint32_t h = dcn_boot_plane(d);
     if (!h) {
         d.delay(20000);
@@ -511,7 +513,7 @@ void dcn_attach_cursor(Device& d) {
     const uint32_t base = navi23 ? kFixedDcn : d.dcn.base;
     const uint32_t pipe = (h - base) / kHubpStride;
     if (!renoir && !navi23 && pipe != d.dcn.pipe) return;
-    const uint32_t mpcc = mpc + pipe * (renoir ? 0x1b : navi33 ? 0x15 : 0x20);
+    const uint32_t mpcc = mpc + pipe * (renoir ? 0x1b : dcn32_plus ? 0x15 : 0x20);
     const uint32_t opp = d.read(mpcc + 2) & 15u;
     if ((d.read(mpcc) & 15u) != pipe || opp >= (navi23 ? 5u : 4u)) return;
     if (renoir) {
@@ -526,7 +528,7 @@ void dcn_attach_cursor(Device& d) {
         d.dcn.pipe = pipe;
         d.dcn.fb_off = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram);
     }
-    const uint32_t lock = (renoir ? base + 0x1361 : mpc + (navi33 ? 0x3ab : 0x513)) + 5 * opp;
+    const uint32_t lock = (renoir ? base + 0x1361 : mpc + (dcn32_plus ? 0x3ab : 0x513)) + 5 * opp;
     const uint32_t dpp = base + (renoir ? 0xce0 : kDppCursor) + pipe * kDppStride;
     if ((d.read(lock) | d.read(h + kCursor) | d.read(h + kCursor + 6) | d.read(dpp)) & 1u) return;
 
@@ -536,7 +538,7 @@ void dcn_attach_cursor(Device& d) {
     c.hubp = h;
     c.dpp = dpp;
     c.lock = lock;
-    c.settings = h + (renoir ? 0x65e : navi33 ? 0x65b : 0x65c);
+    c.settings = h + (renoir ? 0x65e : dcn32_plus ? 0x65b : 0x65c);
     c.ref_to_pixel = d.read(c.settings + 1) & 0x1fffff;
     c.image = image;
     d.base.hw_cursor_set = cursor_set;
@@ -547,7 +549,7 @@ void dcn_attach_cursor(Device& d) {
 
 void dcn_init(Device& d, uint32_t boot_fb_off) {
     d.dcn = {};
-    if (d.isa != Isa::kGfx11 && !d.apu) return;
+    if (!is_gfx11_plus(d.isa) && !d.apu) return;
     const uint32_t base = d.ip.base(kHwDmu, 2);
     if (!base) return;
     d.dcn.base = base;

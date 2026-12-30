@@ -387,20 +387,20 @@ void general(Isa isa) {
     uint32_t reg[kRegEnd / 4]{};
     decode(s, reg);
     auto r = [&](uint32_t a) { return reg[a / 4]; };
-    const uint32_t fmt = isa == Isa::kGfx11 ? 0 : 2;
+    const uint32_t fmt = is_gfx11_plus(isa) ? 0 : 2;
     assert(r(0x28c60) == 0x12340100 && r(0x28c70) == ((16u << fmt) | (1u << 11) | (1u << 15) | (1u << 17)));
-    assert(r(0x28ec0) == ((255u << 14) | 49u) && r(0x28780) == (0x40050504u | (isa == Isa::kGfx11 ? 1u << 31 : 0u)));
+    assert(r(0x28ec0) == ((255u << 14) | 49u) && r(0x28780) == (0x40050504u | (is_gfx11_plus(isa) ? 1u << 31 : 0u)));
     assert(r(0x28c60 + 0x78) == 0x12340200 && r(0x28e48) == 0x11);
     assert(r(0x28c70 + 0x78) == ((14u << fmt) | (7u << 8) | (1u << 17) | (1u << 18)));
     assert(r(0x28ec8) == ((111u << 14) | 49u) && !r(0x28c70 + 0x3c) && !r(0x28c70 + 0x3c * 7));
     assert(r(0x28238) == 0xf07 && r(0x2823c) == 0xf0f && r(0x28418) == 0x3f000000);
     assert(r(0x28808) == ((0x66u << 16) | (1u << 4) | 1u));
     assert((r(0xb028) & 63) == 5 && r(0x286cc) == 0x302 && r(0x286d0) == 0x302);
-    const uint32_t db15 = isa == Isa::kGfx11 ? 0u : 1u << 15;
+    const uint32_t db15 = is_gfx11_plus(isa) ? 0u : 1u << 15;
     assert(r(0x28714) == 0x904 && r(0x28710) == 1 && r(0x2880c) == (0x41u | (1u << 4) | (1u << 11) | db15));
     assert(r(0x286c4) == 2 && r(0x28644) == 0 && r(0x28648) == 0x120 && r(0x286d8) == 0x8002);
     assert(r(0x2840c) == 0xffff);
-    if (isa == Isa::kGfx11) assert(r(0xb244) == (0x1112u | (32u << 16) | (3u << 30)));
+    if (is_gfx11_plus(isa)) assert(r(0xb244) == (0x1112u | (32u << 16) | (3u << 30)));
     // EARLY_Z_THEN_LATE_Z without kill or Z export too, as radv (LATE_Z only for memory writes).
     s.db_shader = 0;
     decode(s, reg);
@@ -579,6 +579,7 @@ int main() {
     packets11();
     general(Isa::kGfx103);
     general(Isa::kGfx11);
+    general(Isa::kGfx12);
     tess_and_gs();
     std::puts("RDNA draw tests passed");
 }

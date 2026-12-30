@@ -49,7 +49,7 @@ void consume(const Device& d, uint64_t wptr) {
     assert((pair(0x322e) << 8) == ring + 8192);
     assert((d.read(0x321a) & 0xf000003f) == 0xd0000009);
     assert(d.read(0x3218) == 0x40000018 && d.read(0x320b) == 1 && d.read(0x320c) == 0);
-    assert(d.read(0x320d) == (d.isa == Isa::kGfx11 ? 0x0be05501u : 0x5301u));
+    assert(d.read(0x320d) == (is_gfx11_plus(d.isa) ? 0x0be05501u : 0x5301u));
     const auto* slot = vram + (ring - d.mc) / 4 + (consumed % 1024);
     uint32_t written = 0;
     bool acquired = false, dispatched = false;
@@ -121,7 +121,8 @@ void exercise(Isa isa) {
     Device d{};
     d.isa = isa;
     d.regs = isa == Isa::kGfx101 ? gc101_regs() : isa == Isa::kGfx103 ? gc103_regs()
-                                  : gc11_regs(0x1260, 0xa000, 0x14, 0xd20, 0x10400, 0x16000);
+             : isa == Isa::kGfx11 ? gc11_regs(0x1260, 0xa000, 0x14, 0xd20, 0x10400, 0x16000)
+                                  : gc12_regs(0x1260, 0xa000, 0x14, 0xd20, 0x10400, 0x16000);
     const uint32_t grbm = d.regs.grbm_gfx_cntl;
     d.mmio = reinterpret_cast<uintptr_t>(mmio);
     d.vram = reinterpret_cast<uintptr_t>(vram);
@@ -214,5 +215,6 @@ int main() {
     exercise(Isa::kGfx101);
     exercise(Isa::kGfx103);
     exercise(Isa::kGfx11);
+    exercise(Isa::kGfx12);
     std::puts("RDNA queue tests passed");
 }

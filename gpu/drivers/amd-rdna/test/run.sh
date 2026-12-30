@@ -21,6 +21,8 @@ for dir in "$@"; do "$tmp/fw" "$dir"; done
 build_test gart
 build_test queue "$drv"/rdna_queue.cc
 build_test gfx11 "$drv"/rdna_gfx11.cc
+build_test gfx12 -Ii2c "$drv"/rdna_gfx11.cc "$drv"/rdna_dcn.cc "$drv"/rdna_discovery.cc "$drv"/rdna_draw.cc \
+    gpu/drivers/common/mode.cc i2c/core/core.cc i2c/core/algo_bit.cc
 build_test smu "$drv"/rdna_smu.cc "$drv"/rdna_gfx11.cc "$drv"/rdna_discovery.cc
 build_test gfx_ring "$drv"/rdna_gfx_ring.cc
 build_test enc_packets "$drv"/rdna_enc_packets.cc gpu/video/avc_headers.cc gpu/video/annexb.cc gpu/video/h264.cc

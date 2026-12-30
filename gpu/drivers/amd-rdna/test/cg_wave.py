@@ -48,7 +48,7 @@ def wave(program, packed, width, buffers, constants=()):
         active = scalar["exec_lo"]
         if op == "s_endpgm":
             return
-        if op.startswith("s_waitcnt"):
+        if op.startswith("s_waitcnt") or op.startswith("s_wait_"):
             continue
         dst, *src = args
         if op.startswith("s_load_"):
@@ -64,7 +64,7 @@ def wave(program, packed, width, buffers, constants=()):
             x, y = map(read, src)
             scalar[dst] = x & (y if op == "s_and_b32" else ~y)
             scc = scalar[dst] != 0
-        elif op == "s_sub_u32":
+        elif op in ("s_sub_u32", "s_sub_co_u32"):
             scalar[dst] = (read(src[0]) - read(src[1])) & MASK
         elif op == "s_cmp_lg_u32":
             scc = read(dst) != read(src[0])
@@ -87,13 +87,13 @@ def wave(program, packed, width, buffers, constants=()):
                 elif op == "v_cndmask_b32":
                     lane[dst] = read(src[read(src[2]) >> n & 1], lane)
                 elif op.startswith("buffer_"):
-                    assert src[1] == "s[12:15]" and src[2].startswith("0 offen")
+                    assert src[1] == "s[12:15]" and (src[2].startswith("0 offen") or src[2].startswith("null offen"))
                     addr = read(src[0], lane)
                     assert addr % 4 == 0 and addr < len(buf) * 4
                     if op.startswith("buffer_store"):
                         buf[addr // 4] = read(dst, lane)
                     else:
-                        assert op.startswith("buffer_load") and "glc dlc" in src[2]
+                        assert op.startswith("buffer_load") and ("glc dlc" in src[2] or "TH_LOAD_BYPASS" in src[2])
                         lane[dst] = buf[addr // 4]
                 else:
                     lane[dst] = ALU[op](*(read(r, lane) for r in src)) & MASK
@@ -123,7 +123,7 @@ def test(programs, packed):
 
 def main():
     mc = os.getenv("LLVM_MC") or shutil.which("llvm-mc") or "llvm-mc-19"
-    for isa, cpu in enumerate(("gfx1010", "gfx1032", "gfx1100")):
+    for isa, cpu in enumerate(("gfx1010", "gfx1032", "gfx1100", "gfx1200")):
         code = subprocess.check_output([sys.argv[1], str(isa)], text=True)
         programs, prog, pc = [], {}, 0
         for line in disassemble(mc, cpu, code).splitlines():
@@ -146,7 +146,7 @@ def main():
                 assert f"dmask:0x{1 << i:x}" in args
         div = [op for op, _, _ in programs[-1].values() if op.startswith("v_div_")]
         assert div == ["v_div_scale_f32", "v_div_scale_f32", "v_div_fmas_f32", "v_div_fixup_f32"]
-        test(programs, isa == 2)
+        test(programs, isa >= 2)
         print(f"{cpu}: {len(programs)} shaders round-tripped, 3 wave results checked")
 
 

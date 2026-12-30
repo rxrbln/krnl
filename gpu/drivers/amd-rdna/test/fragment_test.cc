@@ -13,7 +13,8 @@ using namespace gpu::shader;
 namespace {
 
 void print(const char* name, Isa target, const PixelShader& ps) {
-    std::printf("# %s %s\n", name, target == Isa::kGfx11 ? "gfx1100" : target == Isa::kGfx101 ? "gfx1010" : "gfx1030");
+    std::printf("# %s %s\n", name,
+                target == Isa::kGfx12 ? "gfx1200" : target == Isa::kGfx11 ? "gfx1100" : target == Isa::kGfx101 ? "gfx1010" : "gfx1030");
     for (uint32_t w : ps.fs.code)
         std::printf("0x%02x 0x%02x 0x%02x 0x%02x\n", w & 255, w >> 8 & 255, w >> 16 & 255, w >> 24);
 }
@@ -153,7 +154,7 @@ int main() {
 
     assert(fast.fs.needs_mip_table);
     const Module g = general(), t = textured(), e = empty();
-    for (Isa target : {Isa::kGfx103, Isa::kGfx11}) {
+    for (Isa target : {Isa::kGfx103, Isa::kGfx11, Isa::kGfx12}) {
         PixelShader ps;
         PixelKey key;
         key.flat_colors = true;

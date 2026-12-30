@@ -24,7 +24,7 @@ void check(Isa isa, const Module& m) {
         std::abort();
     }
     assert(cs.lds_bytes == m.shared_bytes && !cs.code.empty() && cs.num_vgprs <= 256);
-    assert(cs.code.back() == (isa == Isa::kGfx11 ? 0xbfb00000u : 0xbf810000u));
+    assert(cs.code.back() == (is_gfx11_plus(isa) ? 0xbfb00000u : 0xbf810000u));
     for (uint32_t w : cs.code)
         std::printf("0x%02x 0x%02x 0x%02x 0x%02x\n", w & 255, w >> 8 & 255, w >> 16 & 255, w >> 24);
 }

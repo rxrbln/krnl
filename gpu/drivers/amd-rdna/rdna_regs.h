@@ -87,4 +87,12 @@ constexpr Regs gc11_regs(uint32_t gc0, uint32_t gc1, uint32_t nbio1, uint32_t nb
     return r;
 }
 
+// GC 12.0 (RDNA 4: Navi 44 GC 12.0.0 / Navi 48 GC 12.0.1), NBIO 6.x and MP0 14.0
+// from discovered segment bases. Shares RS64 CP/HQD layout with GC 11; HDP 7.0 has
+// no read-cache invalidate register.
+constexpr Regs gc12_regs(uint32_t gc0, uint32_t gc1, uint32_t nbio1, uint32_t nbio2, uint32_t nbio3, uint32_t mp0) {
+    Regs r = gc11_regs(gc0, gc1, nbio1, nbio2, nbio3, mp0);
+    return r;
+}
+
 } // namespace fb::rdna

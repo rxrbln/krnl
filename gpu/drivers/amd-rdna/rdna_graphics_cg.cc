@@ -16,6 +16,10 @@ struct GraphicsEncoder : Encoder {
     // Raw MUBUF loads with byte offsets. Bypass the per-CU and per-array
     // caches since the CPU can have uploaded new data since the previous draw.
     void fetch4(uint32_t dst, uint32_t byte_offset) {
+        if (gfx12()) {
+            vbuffer(0x17, dst, 0, 0, 0x7c, byte_offset, false, true, 0x0f); // BUFFER_LOAD_B128 OFFEN BYPASS|SYS
+            return;
+        }
         word((gfx11() ? 0xe05c6000u : 0xe038d000u) | byte_offset); // BUFFER_LOAD_DWORDX4 OFFEN GLC DLC
         word((gfx11() ? 0x80400000u : 0x80000000u) | dst << 8); // v0, s[0:3], SOFFSET = 0
     }
@@ -421,7 +425,7 @@ uint32_t sample_pitch(uint32_t width) {
 bool sample_supported(Isa target, const gpu::pipe::TexBinding& binding) {
     const auto& t = binding.tex;
     const auto& s = binding.samp;
-    if (target > Isa::kGfx11 || t.target != abi::PipeTexTarget::k2D ||
+    if (target > Isa::kGfx12 || t.target != abi::PipeTexTarget::k2D ||
         (t.fmt != abi::PipeFmt::kR8G8B8A8Unorm && t.fmt != abi::PipeFmt::kB8G8R8A8Unorm) ||
         t.samples != 1 || t.depth != 1 || t.layers > 1 || t.first_layer || t.base_level || !t.levels ||
         (t.levels > 1 && t.max_level && s.mip != abi::PipeMipFilter::kNone) ||
@@ -455,7 +459,7 @@ bool sample_descriptor(Isa target, uint64_t mc, const gpu::pipe::TexBinding& bin
     const uint32_t w = t.width - 1, h = t.height - 1;
     out[0] = static_cast<uint32_t>(mc >> 8);
     out[1] = static_cast<uint32_t>(mc >> 40) | (img_format(target, *format_info(t.fmt)) << 20) | (w << 30);
-    out[2] = (w >> 2) | (h << 14) | (target == Isa::kGfx11 ? 0 : 1u << 31); // RESOURCE_LEVEL until GFX11
+    out[2] = (w >> 2) | (h << 14) | (is_gfx11_plus(target) ? 0 : 1u << 31); // RESOURCE_LEVEL until GFX11
     out[3] = select | (9u << 28); // SW_LINEAR, SQ_RSRC_IMG_2D
     out[4] = 0; // use the natural aligned pitch on both GFX10.1 and GFX10.3
     out[5] = 4u << 20; // PERF_MOD
@@ -476,6 +480,15 @@ void emit_sample_2d_lz(isa::Encoder& enc, uint32_t dst, uint32_t coords, uint32_
     // IMAGE_SAMPLE_LZ, DMASK=RGBA, DIM=2D, device scope (GLC, plus DLC on
     // GFX10). The lookup uses explicit LOD zero, so a PS needs no helper
     // lanes for derivatives.
+    if (enc.gfx12()) {
+        // GFX12 VSAMPLE IMAGE_SAMPLE_LZ (0x1f), DMASK=RGBA (0xf), DIM=2D (1),
+        // TH_LOAD_BYPASS | SCOPE_SYS (cpol=0x0f in w1[22:18]).
+        enc.word(0xe7c7c001u);
+        enc.word((dst & 0xffu) | (image << 9) | (0x0fu << 18) | (sampler << 23));
+        enc.word((coords & 0xffu) | ((coords + 1) << 8));
+        enc.wait_sample();
+        return;
+    }
     if (enc.gfx11()) {
         enc.word(0xf07c4f04u);
         enc.word(coords | dst << 8 | (image >> 2) << 16 | (sampler >> 2) << 26);

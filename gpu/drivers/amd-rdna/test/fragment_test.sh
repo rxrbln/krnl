@@ -25,7 +25,7 @@ for block in open(sys.argv[1]).read().split("# ")[1:]:
     head, code = block.split("\n", 1)
     name, cpu = head.split()
     dis = disassemble(mc, cpu, code)
-    ops = [re.sub(r"^(exp \w+),", r"\1", " ".join(line.split(";")[0].split()))
+    ops = [re.sub(r"^(?:export|exp) (\w+),?", r"exp \1", " ".join(line.split(";")[0].split()))
            for line in dis.splitlines() if "encoding:" in line]
     shaders[name, cpu] = ops
 
@@ -44,17 +44,21 @@ short = shaders["single", "gfx1030"]
 has(short, "image_sample v[3:6], v[7:8]", "s_wqm_b32 exec_lo, exec_lo")
 assert not any(op.startswith("s_cbranch") for op in short)
 
-for cpu in ("gfx1030", "gfx1100"):
+for cpu in ("gfx1030", "gfx1100", "gfx1200"):
     g = shaders["general", cpu]
+    gfx11 = cpu in ("gfx1100", "gfx1200")
+    gfx12 = cpu == "gfx1200"
     wqm = "s_wqm_b32 exec_lo, exec_lo"
     assert g[0] == "s_mov_b32 s10, exec_lo"
-    assert g[1:3] == ([wqm, "s_mov_b32 m0, s9"] if cpu == "gfx1100" else ["s_mov_b32 m0, s9", g[2]])
+    assert g[1:3] == ([wqm, "s_mov_b32 m0, s9"] if gfx11 else ["s_mov_b32 m0, s9", g[2]])
     if cpu == "gfx1030":
         has(g, "v_mul_f32_e32 v3, v24, v8", "v_add_f32_e32 v3, v3, v28", "v_mul_f32_e32 v3, v16, v8")
         has(g, "v_interp_mov_f32_e32 v24, p0, attr0.x", "v_interp_p1_f32_e32 v28, v2, attr1.x",
             "v_interp_p2_f32_e32 v28, v3, attr1.x", "v_interp_mov_f32_e32 v32, p0, attr2.x")
     else:
-        has(g, "lds_param_load v10, attr0.x", "s_waitcnt expcnt(0)", "v_mov_b32_dpp v24, v10 quad_perm:[0,0,0,0]",
+        wait_exp = "s_wait_expcnt 0x0" if gfx12 else "s_waitcnt expcnt(0)"
+        pload = "ds_param_load v10, attr0.x" if gfx12 else "lds_param_load v10, attr0.x"
+        has(g, pload, wait_exp, "v_mov_b32_dpp v24, v10 quad_perm:[0,0,0,0]",
             "v_interp_p10_f32 v28, v10, v2, v10", "v_interp_p2_f32 v28, v10, v3, v28")
     has(g, "v_mul_f32_e32 v37, s4, v5", "v_add_f32_e32 v37, s5, v37", "v_cmp_lt_f32_e32 vcc_lo, 0, v8",
         "s_andn2_b32 s10, s10, s11" if cpu == "gfx1030" else "s_and_not1_b32 s10, s10, s11")
@@ -63,9 +67,10 @@ for cpu in ("gfx1030", "gfx1100"):
     assert g[-4] == "s_mov_b32 exec_lo, s10"
     t = shaders["textured", cpu]
     assert t[1] == wqm
+    img_v = "[" if gfx12 else "v["
     has(t, "s_load_dwordx8 s[88:95], s[0:1], 0x40" if cpu == "gfx1030" else "s_load_b256 s[88:95], s[0:1], 0x40",
-        "image_sample v[3:6], v[", "image_sample_b_o v[3:6], v[", "image_sample_l v[3:6], v[",
-        "image_sample_d v[3:6], v[", "image_load_mip v[3:6], v[", "image_get_resinfo v[3:6], v",
+        "image_sample v[3:6], " + img_v, "image_sample_b_o v[3:6], " + img_v, "image_sample_l v[3:6], " + img_v,
+        "image_sample_d v[3:6], " + img_v, "image_load_mip v[3:6], " + img_v, "image_get_resinfo v[3:6], v",
         "v_mov_b32_dpp v10, v7 quad_perm:[0,0,2,2]", "v_sub_f32_dpp v3, v7, v10 quad_perm:[1,1,3,3]",
         "v_mov_b32_dpp v10, v7 quad_perm:[0,1,0,1]", "v_sub_f32_dpp v4, v7, v10 quad_perm:[2,3,2,3]")
     assert any("dim:SQ_RSRC_IMG_2D_ARRAY" in op for op in t) and any("dim:SQ_RSRC_IMG_3D" in op for op in t)

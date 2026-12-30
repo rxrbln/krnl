@@ -361,7 +361,7 @@ bool file_names(const Device& dev, const char* prefix, FileName (&names)[kParts]
         }
         return true;
     }
-    if (dev.isa != Isa::kGfx11) {
+    if (!is_gfx11_plus(dev.isa)) {
         if (!prefix || usr::cstr_len(prefix) >= sizeof(names[0].chip)) return false;
         if (dev.vcn.requested) {
             copy_name(names[kVcn].chip, prefix);

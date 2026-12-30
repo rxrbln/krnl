@@ -7,7 +7,9 @@
 
 namespace fb::rdna {
 
-enum class Isa : uint8_t { kGfx101, kGfx103, kGfx11, kGfx9Display };
+enum class Isa : uint8_t { kGfx101, kGfx103, kGfx11, kGfx12, kGfx9Display };
+
+constexpr bool is_gfx11_plus(Isa isa) { return isa == Isa::kGfx11 || isa == Isa::kGfx12; }
 
 // Physical wave32 allocation. PGM_RSRC1 encodes VGPRS in units of 8 on GFX10.x.
 constexpr uint32_t wave32_vgpr_alloc(Isa isa, uint32_t count) {
@@ -16,9 +18,9 @@ constexpr uint32_t wave32_vgpr_alloc(Isa isa, uint32_t count) {
 }
 
 // Raw byte addressing, XYZW, BUF_FMT_32_UINT, OOB_SELECT_RAW, and on GFX10.x
-// RESOURCE_LEVEL, a reserved bit on GFX11. A zero descriptor denotes an unbound resource.
+// RESOURCE_LEVEL, a reserved bit on GFX11/GFX12. A zero descriptor denotes an unbound resource.
 constexpr uint32_t raw_buffer_control(Isa isa) {
-    return 0xfacu | (20u << 12) | (isa == Isa::kGfx11 ? 0 : 1u << 24) | (3u << 28);
+    return 0xfacu | (20u << 12) | (is_gfx11_plus(isa) ? 0 : 1u << 24) | (3u << 28);
 }
 
 struct ComputeShader {
