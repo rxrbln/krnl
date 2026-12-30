@@ -1779,6 +1779,52 @@ bool test_mmx_x87_aliasing() {
     return om1 == 0x000000070000000Cull && om2 == om1 && tm1 == 0x0000u && tm2 == 0x0000u && te1 == 0xFFFFu && te2 == 0xFFFFu;
 }
 
+// An expired run deadline stops the CPU at its first clock check. Program
+// IRQ0 in the past or far ahead so this test does not depend on host speed.
+static bool test_dos_timer_budget() {
+    Vm vm{};
+    Console console{};
+    PciBus pci{};
+    if (!vm.create_software(kRam)) return false;
+    Dos dos(vm, console);
+    Machine machine(vm, console, pci, &dos);
+    const uint8_t loop[] = {0x40, 0xEB, 0xFD}; // inc ax; jmp back
+    memcpy(vm.at(kCode, sizeof(loop)), loop, sizeof(loop));
+    auto run = [&](uint64_t start, uint32_t hot) {
+        uint32_t cmd = 0x34, lo = 0xA9, hi = 0x04;
+        machine.port_io(0x43, false, 1, cmd, start);
+        machine.port_io(0x40, false, 1, lo, start);
+        machine.port_io(0x40, false, 1, hi, start);
+        abi::x86::VmRegs g{};
+        g.cs = {0, 0x9B, 0xFFFF, 0};
+        g.ds = g.es = g.ss = {0, 0x93, 0xFFFF, 0};
+        g.cr0 = 0x10;
+        g.rip = kCode;
+        g.rflags = 0x202;
+        vm.set_regs(g);
+        Interpreter interp(machine, machine.cpu(0), hot);
+        return interp.run(0) ? interp.take_executed() : 0;
+    };
+    if (run(1, 0) < 65536) return false; // Timer alone leaves CPU-bound guests alone.
+    uint32_t status = 0;
+    const auto poll = now_ns() + 1'000'000'000u;
+    for (int i = 0; i < 16; ++i) machine.port_io(0x3DA, true, 1, status, poll);
+    uint64_t due = 0;
+    machine.request_tick();
+    machine.tick(now_ns(), due); // Device ticks must not cancel the polling window.
+    if (machine.retrace_pit_ns(poll + 100'000'000u) != kNever) return false;
+    for (uint32_t hot : {0u, 4u}) {
+        const auto near = run(1, hot);
+        const auto far = run(now_ns() + 1'000'000'000u, hot);
+        if (!near || near >= far || far < 65536) return false;
+        machine.set_cycles(1'000'000);
+        const auto throttled = run(1, hot);
+        machine.set_cycles(0);
+        if (throttled < 65536) return false;
+    }
+    return true;
+}
+
 // Retro feature regression: CMOS RTC periodic IRQ 8, PC speaker synthesis, custom INT 33h mouse cursor, XMS UMBs.
 bool test_retro_hw_rtc_pit_mouse_xms() {
     // 1) CMOS RTC periodic IRQ 8 (1024 Hz = rate 6)
@@ -2400,6 +2446,7 @@ int main(int argc, char** argv) {
         if (!test_jit_seg_limit_8byte()) printf("jit 8-byte segment limit security: FAILED\n"), ++failed;
         if (!test_jit_div64_bsf_packed_sse()) printf("jit 64-bit DIV/BSF/packed SSE: FAILED\n"), ++failed;
         if (!test_mmx_x87_aliasing()) printf("mmx x87 aliasing / EMMS: FAILED\n"), ++failed;
+        if (!test_dos_timer_budget()) printf("DOS timer execution budget: FAILED\n"), ++failed;
         if (!test_retro_hw_rtc_pit_mouse_xms()) printf("retro hw (RTC IRQ8/speaker/cursor/UMB): FAILED\n"), ++failed;
         if (!test_pci_bar64_and_linux_abi_io()) printf("pci 64-bit BAR / linux_abi sockets+epoll+select: FAILED\n"), ++failed;
         if (!test_x86_64_v2()) printf("x86-64-v2 (POPCNT/MOVBE/CRC32/SSSE3/SSE4.1/4.2): FAILED\n"), ++failed;
