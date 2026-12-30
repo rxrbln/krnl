@@ -2536,8 +2536,10 @@ bool Interpreter::step(const Insn& in) {
     case 0xF9: _g.rflags |= kEflagsCf; break;
     case 0xFA: case 0xFB:
         if (!ports_allowed()) return raise_fault(kVecGp, true, 0); // needs the same rights
+        if (op == 0xFB && (!_machine.vm().software() ||
+                           ((_g.rflags & kEflagsIf) && (_machine.irq_pending() || _cpu.lapic().pending() >= 0))))
+            _last = true;
         _g.rflags = op == 0xFA ? _g.rflags & ~kEflagsIf : _g.rflags | kEflagsIf;
-        if (op == 0xFB && (!_machine.vm().software() || _machine.irq_pending() || _cpu.lapic().pending() >= 0)) _last = true;
         break;
     case 0xFC: _g.rflags &= ~kEflagsDf; break;
     case 0xFD: _g.rflags |= kEflagsDf; break;
@@ -2896,9 +2898,12 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
     // A single-byte DSP probe needs a few instructions to arm its IRQ flag.
     // Keep its short polling loop out of the JIT until the next device tick.
     constexpr uint32_t kDmaTurnaround = 16;
+    bool sti_shadow = false;
     uint32_t turnaround = _machine.single_irq_pending() ? kDmaTurnaround : 0;
     for (uint32_t left = linger, clock = 0; (continuous || left) && !_last && !_machine.stopped();) {
-        if (turnaround) alone = true;
+        const bool shadowed = sti_shadow;
+        sti_shadow = false;
+        if (turnaround || shadowed) alone = true;
         uint32_t n = 1;
         _device = false;
         Region* r = nullptr;
@@ -2975,6 +2980,7 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
                                      (ci.op == 0x8E && (ci.reg & 7u) == 2) || ci.op == (kOp0F | 0xB2);
                 const bool trap = continuous && !(_g.cr0 & kCr0Pe) && (_g.rflags & kEflagsTf) && !no_trap;
                 _pf_fault = false, _fault = false;
+                const bool enables_if = continuous && ci.op == 0xFB && !(_g.rflags & kEflagsIf);
                 if (!attempt(ci)) {
                     if (kernel_pm && (_g.cr0 & kCr0Pe)) {
                         if (_pf_fault) {
@@ -3014,6 +3020,7 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
                     break;
                 }
                 any = true;
+                sti_shadow = enables_if;
                 const bool jumped = _g.rip != prev_rip + ci.len;
                 probe_jit = was_alone || jumped || flow(ci) != Flow::kPlain;
                 backedge = jumped && _g.rip <= prev_rip && flow(ci) == Flow::kBranch;
@@ -3034,6 +3041,10 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
         if (!continuous) left = _device || (ring3 && !(_g.rflags & kEflagsIf)) ? linger : left - std::min(left, n);
         clock += n;
         _executed += n;
+        // STI sets IF immediately, but a pending IRQ must wait for one more
+        // instruction. Keep that instruction in this run even at a budget boundary.
+        if (sti_shadow && !_last) continue;
+        if (shadowed && (_g.rflags & kEflagsIf) && (_machine.irq_pending() || _cpu.lapic().pending() >= 0)) break;
         if (shared || (_g.rflags & kEflagsTf)) break;
         if (turnaround) {
             if (!--turnaround) break;

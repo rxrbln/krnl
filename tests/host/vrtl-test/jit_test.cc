@@ -901,6 +901,35 @@ bool test_x87_bcd() {
            !memcmp(&a.ram[kData + 70], exp_indef, 10);
 }
 
+// Stop at the first interruptible boundary with a device tick pending.
+bool test_sti_shadow() {
+    auto check = [](uint8_t next, uint32_t flags, uint32_t length, bool enabled, uint32_t hot) {
+        SoftBench sw;
+        const uint8_t code[] = {0xFB, next, 0x40, 0xF4}; // STI; next; INC AX; HLT
+        memcpy(sw.vm.at(kCode, sizeof(code)), code, sizeof(code));
+        abi::x86::VmRegs g{};
+        g.cs = {0, 0x9B, 0xFFFF, 0};
+        g.ds = g.es = g.ss = {0, 0x93, 0xFFFF, 0};
+        g.cr0 = 0x10;
+        g.rip = kCode;
+        g.rflags = flags;
+        g.rsp = 0x7000;
+        sw.vm.set_regs(g);
+        sw.machine.request_tick();
+        Interpreter interp(sw.machine, sw.machine.cpu(0), hot);
+        if (!interp.run(0) || !sw.vm.get_regs(g)) return false;
+        // PUSHF in the shadow must already see IF set.
+        if (next == 0x9C && (g.rsp != 0x6FFE || !(sw.vm.get<uint16_t>(g.rsp) & 0x200u))) return false;
+        return g.rip == kCode + length && ((g.rflags & 0x200u) != 0) == enabled;
+    };
+    for (uint32_t hot : {0u, 1u}) {
+        if (!check(0x90, 2, 2, true, hot) || !check(0x9C, 2, 2, true, hot) ||
+            !check(0xFB, 2, 2, true, hot) || !check(0xFA, 2, 3, false, hot) ||
+            !check(0xF4, 2, 1, true, hot) || !check(0x90, 0x202, 1, true, hot)) return false;
+    }
+    return true;
+}
+
 // Directed regression test for SB16 DSP 0xE2 DMA ID, immediate 1-byte DMA probe, and port-out IRQ exit (X-Wing).
 bool test_sb16_dma_id_and_probe() {
     auto run_once = [](bool use_jit) -> bool {
@@ -2359,6 +2388,7 @@ int main(int argc, char** argv) {
     }
     {
         if (!test_x87_bcd()) printf("x87 FBLD/FBSTP directed: FAILED\n"), ++failed;
+        if (!test_sti_shadow()) printf("STI interrupt shadow: FAILED\n"), ++failed;
         if (!test_sb16_dma_id_and_probe()) printf("sb16 DSP 0xE2 / 1-byte DMA probe directed: FAILED\n"), ++failed;
         if (!test_unreal_mode()) printf("unreal mode directed: FAILED\n"), ++failed;
         if (!test_bios_banner_and_dos_hlt()) printf("bios banner / dos cli+hlt directed: FAILED\n"), ++failed;
