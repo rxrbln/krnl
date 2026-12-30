@@ -261,6 +261,8 @@ void decode_maker(Geometry& g) {
         g.mark_last = true;
     } else if (korean || (g.id[0] == kToshiba && !mlc) || (g.id[0] == kMicron && g.page_bytes == 2048u)) {
         g.mark_second = true;
+    } else if (!mlc && g.id[0] != kToshiba && g.id[0] != kMicron) {
+        g.mark_second = g.mark_last = true; // Winbond marks the first or the second page, Spansion one of these or the last
     }
     if (g.id[0] == kHynix && g.bits_per_cell > 2u) g.scrambling = true;
     if (__builtin_memcmp(g.model, "TC58TEG5DCLTA00", 15) == 0 || __builtin_memcmp(g.model, "H27UCG8T2ETR-BC", 15) == 0) g.scrambling = true;

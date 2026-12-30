@@ -282,16 +282,20 @@ bool Chip::table_used(bool in_oob) const {
     return false;
 }
 
+template <typename Fn>
+bool Chip::marker_pages(uint32_t block, Fn fn) {
+    const uint32_t first = block * _g.pages_per_block;
+    return (!_g.mark_first || fn(first)) && (!_g.mark_second || fn(first + 1u)) && (!_g.mark_last || fn(first + _g.pages_per_block - 1u));
+}
+
 bool Chip::marked_bad(uint32_t block, bool* bad) {
-    const uint32_t first = block * _g.pages_per_block, at[3] = {first, first + 1u, first + _g.pages_per_block - 1u};
-    const bool use[3] = {_g.mark_first, _g.mark_second, _g.mark_last};
     *bad = false;
-    for (uint32_t i = 0; i < 3u; ++i) {
+    return marker_pages(block, [&](uint32_t page) {
         uint8_t mark = 0xFF;
-        if (use[i] && !read_oob(at[i], 0, &mark, 1u)) return false;
+        if (!read_oob(page, 0, &mark, 1u)) return false;
         if (mark != 0xFFu) *bad = true;
-    }
-    return true;
+        return true;
+    });
 }
 
 // Without a table; what the markers say stays in memory.
@@ -490,16 +494,16 @@ int32_t Chip::write_table(const Unlocked& open, Table& t, const usr::Vec<uint8_t
 // In the order of nand_block_markbad_lowlevel(), nand_base.c:530-560. A table keeps what it says of the other blocks.
 int32_t Chip::mark_bad(uint32_t block) {
     if (block < _g.blocks && bad(block)) return abi::kErrOk;
-    int32_t r = target(block);
-    if (r != abi::kErrOk) return r;
+    if (const int32_t r = target(block); r != abi::kErrOk) return r;
     const Unlocked open(*this);
     if (!open.ok()) return abi::kErrPerm;
-    (void)erase_block(open, block); // a block that is worn out may refuse
-    const uint8_t mark[2] = {0, 0};
-    const uint32_t first = block * _g.pages_per_block;
-    if (_g.mark_first) r = program_page(open, first, _g.page_bytes, mark, sizeof(mark));
-    if (_g.mark_second && r == abi::kErrOk) r = program_page(open, first + 1u, _g.page_bytes, mark, sizeof(mark));
-    if (_g.mark_last && r == abi::kErrOk) r = program_page(open, first + _g.pages_per_block - 1u, _g.page_bytes, mark, sizeof(mark));
+    (void)erase_block(open, block); // a block that is worn out may refuse, and any of its pages, too: one marker or a table is enough
+    bool known = false, failed = false;
+    (void)marker_pages(block, [&](uint32_t page) {
+        const uint8_t mark[2] = {0, 0};
+        if (program_page(open, page, _g.page_bytes, mark, sizeof(mark)) == abi::kErrOk) known = true;
+        return true;
+    });
     _state[block] = abi::kNandWorn;
 
     for (const bool in_oob : kNoYes) {
@@ -515,7 +519,7 @@ int32_t Chip::mark_bad(uint32_t block) {
         }
         if (!any) continue;
         if (!from || !read_table(*from, content)) {
-            r = abi::kErrIo;
+            failed = true;
             continue;
         }
         uint8_t& entry = content[(in_oob ? 0u : kTableAt) + block / 4u];
@@ -529,9 +533,9 @@ int32_t Chip::mark_bad(uint32_t block) {
                 w = write_table(open, t, content);
             }
         }
-        if (w != abi::kErrOk) r = w;
+        (w == abi::kErrOk ? known : failed) = true;
     }
-    return r;
+    return known && !failed ? abi::kErrOk : abi::kErrIo;
 }
 
 } // namespace blk::nand

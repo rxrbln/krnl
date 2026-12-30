@@ -141,6 +141,7 @@ private:
     bool    read_oob(uint32_t page, uint32_t at, uint8_t* out, uint32_t bytes);
     bool    set_read_mode(uint32_t mode);
     bool    read_ecc_page(uint32_t page, PageResult& result);
+    template <typename Fn> bool marker_pages(uint32_t block, Fn fn); // until fn is false
     bool    marked_bad(uint32_t block, bool* bad);
     bool    scan_markers();
     bool    find_tables();

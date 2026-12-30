@@ -250,6 +250,19 @@ void test_identify() {
     EXPECT(is(g, 2048, 64, 64, 2048) && g.mark_second && g.bits_per_cell == 1 && g.id_len == 5);
     g = geometry([](model::Chip& c) { c.id = {0xAD, 0xDE, 0x94, 0xDA, 0x74, 0xC4, 0, 0}; });
     EXPECT(is(g, 8192, 640, 256, 4096) && g.scrambling);
+    // the page of the factory's marker: Winbond's first or second, Spansion's one of these or the last
+    for (const uint8_t maker : {0xEF, 0x01}) {
+        for (const uint32_t page : {0u, 1u, 63u}) {
+            Rig r;
+            model::Chip& c = r.board.chip;
+            c.page_bytes = 2048, c.oob_bytes = 64, c.pages_per_block = 64, c.blocks = 1024;
+            c.id = {maker, 0xF1, 0x00, 0x95, 0x00, 0, 0, 0};
+            c.page(300 * 64 + page)[2048] = 0;
+            nand::Chip chip(r.controller);
+            EXPECT(chip.identify() && is(chip.geometry(), 2048, 64, 64, 1024));
+            EXPECT(chip.start(nand::EccCode{512, 1, 3}, 0, true) && chip.bad(300) && chip.bad_blocks() == 1 && chip.erase(300) == abi::kErrPerm && r.clean() && !c.erases);
+        }
+    }
     // nothing there, and one that never gets ready
     EXPECT(!geometry([](model::Chip& c) { c.dead = true; }).page_bytes);
     EXPECT(!geometry([](model::Chip& c) { make_micron(c), c.stuck = true; }).page_bytes);
@@ -493,6 +506,18 @@ void test_mark_bad() {
         make_micron(c);
         EXPECT(r.probe() && r.request(abi::kNandMarkBad, 200) == 0 && c.programs == 1 && c.erases == 1);
         EXPECT(r.probe() && r.chip->bad(200) && c.array.size() == 1 && r.clean());
+    }
+    { // a block that no longer programs: the tables hold it, without one nothing does
+        for (const bool table : {true, false}) {
+            Rig r;
+            model::Chip& c = r.board.chip;
+            make_micron(c);
+            if (table) write_table(c, 4095, false, false, 5, linux_bad), write_table(c, 4094, true, false, 5, linux_bad);
+            EXPECT(r.probe());
+            c.worn[200] = true;
+            EXPECT(r.request(abi::kNandMarkBad, 200) == (table ? 0 : abi::kErrIo) && r.chip->bad(200) && r.clean());
+            EXPECT(r.probe() && r.chip->bad(200) == table);
+        }
     }
     { // the mirror cannot be written: the table that is in use stays as it was
         Rig r;
