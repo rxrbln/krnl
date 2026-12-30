@@ -3384,11 +3384,11 @@ GPU_CORE_OBJS := \
 
 # Code shared by the NVIDIA drivers: VBIOS, init scripts, PLLs, DDC/AUX, the NV50 and GF119 EVO
 # displays, GF100 VM and PGRAPH helpers, the NV40-format vertex program compiler (NV4x, Tegra 2/3).
-NVC_SRCS := bios init pll ddc disp vm_gf100 gr_gf100 dpaux disp_gf119 disp_gf119_dp vp/compile vp/emit vp/ra fp/compile
+NVC_SRCS := bios init pll ddc disp vm_gf100 gr_gf100 dpaux disp_gf119 disp_gf119_dp nvdec vp/compile vp/emit vp/ra fp/compile
 NVC_OBJS := $(patsubst %,$(USER_DIR)/fb_nvc_%.o,$(NVC_SRCS))
 NVC_HDRS := gpu/drivers/nv-common/nv_mmio.h gpu/drivers/nv-common/gpu.h gpu/drivers/nv-common/bios.h gpu/drivers/nv-common/vm_gf100.h gpu/drivers/nv-common/gr_gf100.h \
 	gpu/drivers/nv-common/g80_state.h gpu/drivers/nv-common/img_fmt.h gpu/drivers/nv-common/gf100_layout.h gpu/drivers/nv-common/gf100_3d.h gpu/drivers/nv-common/seg_ring.h \
-	gpu/drivers/nv-common/init.h gpu/drivers/nv-common/pll.h gpu/drivers/nv-common/ddc.h $(wildcard gpu/drivers/nv-common/vp/*.h) $(wildcard gpu/drivers/nv-common/fp/*.h) \
+	gpu/drivers/nv-common/init.h gpu/drivers/nv-common/pll.h gpu/drivers/nv-common/ddc.h gpu/drivers/nv-common/nvdec.h $(wildcard gpu/video/*.h) $(wildcard gpu/drivers/nv-common/vp/*.h) $(wildcard gpu/drivers/nv-common/fp/*.h) \
 	gpu/drivers/nv-common/disp.h gpu/drivers/nv-common/disp_gf119.h gpu/drivers/nv-common/dpaux.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(I2C_CORE_HDRS) \
 	gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h $(FB_DRV_H) $(ABI_HDRS)
 
@@ -3445,10 +3445,11 @@ GEN8_HDRS := $(INTEL_AVC_HDRS) $(wildcard gpu/video/*.h) user/common/cmdline.h $
 	gpu/drivers/intel-xe/mmio.h gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h user/common/lru_cache.h \
 	$(FB_DRV_H) $(ABI_HDRS) include/abi/pci.h user/common/ring_client.h
 
-XE_SRCS := driver uncore mem sriov guc mtl disp_core disp14 cx0 tc14 dpll ddi modeset display display_fw platform engine blt tiles rcs render_gen render_state render_depth render_compute render_state125 render_depth125 render_compute125 render_state200 render_depth200 render_compute200 layout $(INTEL_RENDER)
+XE_SRCS := driver uncore mem sriov guc mtl disp_core disp14 cx0 tc14 dpll ddi modeset display display_fw platform engine blt tiles rcs video_decode render_gen render_state render_depth render_compute render_state125 render_depth125 render_compute125 render_state200 render_depth200 render_compute200 layout $(INTEL_RENDER)
 XE_EU_SRCS := gen encode flow msg swsb isel fp64 stage geom geom60 tess tess75 compute compute60 opt sched ra spill legalize cg
 XE_OBJS := $(patsubst %,$(USER_DIR)/fb_xe_%.o,$(XE_SRCS)) $(patsubst %,$(USER_DIR)/fb_xe_eu_%.o,$(XE_EU_SRCS))
-XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drivers/intel-xe/render_gen.h gpu/drivers/intel-xe/xe_genxml125.h gpu/drivers/intel-xe/xe_genxml200.h gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-xe/gt.h $(INTEL_RENDER_HDRS) \
+XE_HDRS := $(INTEL_AVC_HDRS) $(wildcard gpu/video/*.h) gpu/drivers/intel-xe/video_decode.h gpu/drivers/intel-xe/avc_packets.h \
+	gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drivers/intel-xe/render_gen.h gpu/drivers/intel-xe/xe_genxml125.h gpu/drivers/intel-xe/xe_genxml200.h gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-xe/gt.h $(INTEL_RENDER_HDRS) \
 	gpu/drivers/intel-xe/xe_genxml.h gpu/drivers/intel-xe/eu/cg.h gpu/core/util/sw_fmt.h gpu/drivers/intel-xe/regs.h gpu/drivers/intel-xe/mmio.h \
 	gpu/drivers/intel-xe/display.h gpu/drivers/intel-common/gmbus.h gpu/drivers/intel-common/dp_aux.h gpu/drivers/intel-common/dp_link.h gpu/drivers/intel-xe/xe_tables.h gpu/drivers/intel-common/devid.h gpu/drivers/common/mode.h \
 	gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h gpu/core/pipe.h $(FB_DRV_H) \
@@ -3715,6 +3716,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_gcn_gart.o \
 	$(USER_DIR)/fb_gcn_tiling.o \
 	$(USER_DIR)/fb_gcn_ring.o \
+	$(USER_DIR)/fb_gcn_video.o \
 	$(USER_DIR)/fb_common_mode.o \
 	$(USER_DIR)/fb_sis_common.o \
 	$(USER_DIR)/fb_sis300.o \
@@ -4299,7 +4301,7 @@ $(USER_DIR)/fb_rdna_%.o: gpu/drivers/amd-rdna/%.cc $(RDNA_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-GCN_HDRS := $(wildcard gpu/drivers/amd-gcn/*.h) $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+GCN_HDRS := $(wildcard gpu/drivers/amd-gcn/*.h) $(wildcard gpu/video/*.h) $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 
 $(USER_DIR)/fb_gcn.o: gpu/drivers/amd-gcn/driver.cc $(GCN_HDRS) gpu/drivers/common/amd_fw.h
 	@mkdir -p $(dir $@)

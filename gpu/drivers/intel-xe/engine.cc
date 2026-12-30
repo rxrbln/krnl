@@ -38,12 +38,12 @@ constexpr uint32_t kResetCtl = 0xd0, kResetRequest = 1, kResetReady = 2, kResetC
 constexpr uint32_t kModeIdle = 1u << 9, kPrefetchDisable = 1u << 10;
 constexpr uint32_t kStopRing = 1u << 8, kDisableLegacyMode = 1u << 3, kElCtrlLoad = 1;
 // GT-level registers (L/gt/intel_gt_regs.h:365, 961, 1052; L/i915_perf_oa_regs.h:93).
-constexpr uint32_t kGdrst = 0x941c, kMsgIdleRcs = 0x8000, kMsgIdleBcs = 0x800c, kPwrgtDomainStatus = 0xa2a0;
+constexpr uint32_t kGdrst = 0x941c, kMsgIdleRcs = 0x8000, kMsgIdleVcs = 0x8004, kMsgIdleBcs = 0x800c, kPwrgtDomainStatus = 0xa2a0;
 constexpr uint32_t kPatIndex = 0x4800, kLncfMocs = 0xb020, kOaTlbInv = 0xceec;
 constexpr uint32_t kCsbIdle = 0x7ff, kCsbIdleXehp = 0xffff; // ACM vol 2d "Context Status"
 using intel::kHangLookUs;
 // Engine class in the context descriptor (L/gt/intel_engine_types.h).
-constexpr uint32_t kRenderClass = 0, kCopyClass = 3;
+constexpr uint32_t kRenderClass = 0, kVideoClass = 1, kCopyClass = 3;
 
 // gen12_pte_encode() with PAT index 3 (uncached), gen8_pde_encode() (L/gt/gen8_ppgtt.c:19-86).
 constexpr uint64_t kPteP = 1, kPteRw = 2, kPtePat3 = 1u << 3 | 1u << 4, kPteLm = 1u << 11;
@@ -262,7 +262,7 @@ bool submit(Engine& e) {
     wmb();
     // xe_device_wmb(): on discrete GPUs wmb() alone does not flush WC writes to LMEM, a register write does.
     if (d.bmg) d.wr(reg::kVfCap, 0);
-    const uint32_t cls = e.kind == EngineKind::kRender ? kRenderClass : kCopyClass;
+    const uint32_t cls = e.kind == EngineKind::kRender ? kRenderClass : e.kind == EngineKind::kVideo ? kVideoClass : kCopyClass;
     uint64_t desc;
     if (d.bmg) {
         // Xe2: no class/instance in the descriptor, SW context ID at bit 39 (xe_execlist.c:39).
@@ -457,11 +457,11 @@ void pause_us(Device& d, uint32_t us) {
 
 // Stop, reset request, engine domain reset (i915 gen8_reset_engines, gen6_hw_domain_reset)
 bool domain_reset(Device& d, EngineKind kind, uint32_t base, const char* name) {
-    const bool render = kind == EngineKind::kRender;
+    const bool render = kind == EngineKind::kRender, video = kind == EngineKind::kVideo;
     d.wr(base + kMiMode, reg::masked_en(kStopRing));
     d.wr(base + kRingMode, reg::masked_en(kPrefetchDisable)); // Wa_22011802037, with the wait for pending force wakes
     (void)d.wait(base + kMiMode, kModeIdle, kModeIdle, 100000);
-    const uint32_t idle = d.rd(render ? kMsgIdleRcs : kMsgIdleBcs);
+    const uint32_t idle = d.rd(render ? kMsgIdleRcs : video ? kMsgIdleVcs : kMsgIdleBcs);
     if (const uint32_t fw = (idle & idle >> 16 & 0x3e00) >> 9) {
         pause_us(d, 1);
         (void)d.wait(kPwrgtDomainStatus, fw, fw, 5000);
@@ -477,7 +477,7 @@ bool domain_reset(Device& d, EngineKind kind, uint32_t base, const char* name) {
         ok = d.wait(base + kResetCtl, kResetReady, kResetReady, 700);
     }
     if (!ok) d.log(name, ~0ull, ": not ready for reset, RESET_CTL ", d.rd(base + kResetCtl));
-    const uint32_t domain = render ? 1u << 1 : 1u << 2;
+    const uint32_t domain = render ? 1u << 1 : video ? 1u << 5 : 1u << 2;
     ok = true;
     for (uint32_t i = 0; ok && i < 2; ++i) { // the second one orders the register state behind the first
         d.wr(kGdrst, domain);
@@ -908,6 +908,7 @@ bool engines_stop(Device& d) {
         return true;
     }
     const bool rcs = domain_reset(d, EngineKind::kRender, T::RENDER_RING_BASE, "rcs0");
+    if (d.vcs && d.vcs->ok) (void)domain_reset(d, EngineKind::kVideo, d.vcs->base, "vcs0");
     return domain_reset(d, EngineKind::kCopy, kBcsBase, "bcs0") && rcs;
 }
 

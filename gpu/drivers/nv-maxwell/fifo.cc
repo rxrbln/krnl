@@ -87,7 +87,7 @@ bool top_parse(const Mmio& m, gpu::Vec<Engine>& out) {
         case 3: type = (v >> 2) & 0x1fffffff; break;
         }
         if (v & 0x80000000) continue;
-        e.type = type <= 3 ? static_cast<EngType>(type) : EngType::kOther;
+        e.type = (type <= 3 || type == 8 || type == 16) ? static_cast<EngType>(type) : EngType::kOther;
         if (!out.push(e)) return false;
         e = Engine{};
         type = ~0u;

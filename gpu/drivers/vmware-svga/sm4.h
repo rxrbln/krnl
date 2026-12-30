@@ -10,6 +10,7 @@
 namespace fb::svga {
 
 constexpr uint32_t kSm4Units = 16;    // SVGA3D_DX_MAX_SAMPLERS
+constexpr uint32_t kSm5Uavs = 8;      // SVGA3D_DX_MAX_UAVIEWS (D3D11 CS 5.0)
 constexpr uint32_t kSm4DriverCb = 15; // the driver's own constants, the last of SVGA3D_DX_MAX_CONSTBUFFERS
 // Their vec4s. VS and GS: row 0 position scales (x, y, z) and the vertex id bias (bits), row 1 biases times w, rows 2
 // and 3 clip distance enables (all bits or 0), rows from kSm4RowGs on those of the driver's geometry shaders.
@@ -39,7 +40,7 @@ constexpr Sm4Var kSm4InstVar = {gpu::shader::Sem::kGeneric, 0xfb}, kSm4CountVar 
 struct Sm4Key {
     gpu::Vec<Sm4Var> link; // GS, FS: the outputs of the stage before by register
     uint8_t swz[kSm4Units][4] = {};  // abi::kPipeSwz* of each unit's texture
-    bool two_side = false, flat_color = false, sm41 = false;
+    bool two_side = false, flat_color = false, sm41 = false, sm5 = false;
     bool raw_pos = false;   // VS before a GS, the driver's GS: position and distances pass as they are
     bool all_front = false; // FS: every primitive is front facing (the driver's expanded points and lines)
     bool poly_stipple = false, line_stipple = false; // FS: fragments outside the pattern are discarded

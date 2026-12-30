@@ -6,6 +6,7 @@
 
 #include "drivers/nv-common/gpu.h"
 #include "drivers/nv-common/gr_gf100.h"
+#include "drivers/nv-common/nvdec.h"
 #include "drivers/nv-common/pushbuf.h"
 #include "drivers/nv-common/vm_gf100.h"
 #include "drivers/nv-kepler/grfw.h"
@@ -47,7 +48,7 @@ struct Chip {
 const Chip* chip_find(uint32_t chipset);
 
 // Engine types of the device info table at 0x022700 (nouveau gk104_top_parse).
-enum class EngType : uint8_t { kGr = 0, kCe0 = 1, kCe1 = 2, kCe2 = 3, kOther = 0xff };
+enum class EngType : uint8_t { kGr = 0, kCe0 = 1, kCe1 = 2, kCe2 = 3, kMspdec = 8, kNvdec = 16, kOther = 0xff };
 
 struct Engine {
     EngType type = EngType::kOther;
@@ -89,6 +90,8 @@ struct Device : nv::Gpu {
     gpu::Vec<Engine> engines;
     gpu::Vec<Chan> chans;
     int32_t ce_chan = -1; // channel of the copy engine used for 2D
+    int32_t nvdec_chan = -1; // channel of the MSPDEC/NVDEC engine
+    nv::NvdecState* nvdec = nullptr;
     FwLoader fw_loader;
     Gr gr;
     // Cross-channel order (fifo.cc push_reserve): [t * chans + s] is Chan::work_count of channel s when channel t

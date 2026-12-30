@@ -811,6 +811,15 @@ uint64_t fence(FbDev*) { return flush() ? g_pipe->seq : 0; }
 bool fence_passed(FbDev*, uint64_t token) { return !token || g_pipe->b.passed(g_pipe->b.gpu.ctx, token); }
 void hw_flush(FbDev*) { (void)flush(); }
 
+bool pipe_write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
+    if (!bytes) return true;
+    uint8_t* p = g_pipe->b.cpu(g_pipe->b.gpu.ctx, dst);
+    if (!p) return false;
+    wait_idle(self);
+    __builtin_memcpy(p, data, bytes);
+    return true;
+}
+
 uint64_t tex_size(FbDev*, const pp::Texture& t) {
     if (const uint64_t z = enc::zs_tex_size(t)) return z;
     layout::Layout l;
@@ -1086,6 +1095,7 @@ bool attach_pipe(FbDev& dev, const Backend& b) {
     dev.pipe_blit_region = blit_region;
     if (b.submit_compute) dev.pipe_dispatch = dispatch, dev.pipe_dispatch_supported = dispatch_supported;
     dev.hw_fence = fence, dev.hw_fence_passed = fence_passed, dev.hw_wait_idle = wait_idle, dev.hw_flush = hw_flush;
+    dev.pipe_write = pipe_write, dev.pipe_2d_pitch = 16, dev.pipe_tex_linear = true;
     dev.pipe_tex_size = tex_size, dev.pipe_tex_align = tex_align, dev.pipe_tex_views = true;
     dev.pipe_zs_size = zs_size, dev.pipe_zs_align = zs_align;
     dev.pipe_tex_write = [](FbDev* self, const pp::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,

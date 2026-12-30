@@ -41,6 +41,35 @@ bool bring_up(Device& d) {
            accel_init(d);
 }
 
+constexpr nv::NvdecOps kNvfNvdecOps = {
+    .push = [](void* drv, const uint32_t* words, uint32_t count, uint32_t& out_seq) -> bool {
+        auto& d = *static_cast<Device*>(drv);
+        if (d.chan.lost) return false;
+        {
+            Pb pb(d, count);
+            if (!pb.ok()) return false;
+            for (uint32_t i = 0; i < count; ++i) pb.word(words[i]);
+        }
+        out_seq = fence_emit(d);
+        return !d.chan.lost;
+    },
+    .fence_done = [](void* drv, uint32_t seq) -> bool {
+        return nvf::fence_done(*static_cast<Device*>(drv), seq);
+    },
+    .clock_ns = [](void* drv) -> uint64_t {
+        return static_cast<Device*>(drv)->mmio.ns();
+    },
+};
+
+void nvdec_try_init(Device& d) {
+    // MSPDEC/VP5 Falcon MMIO at 0x085000 (active when PMC_ENABLE bit 15 is set and Falcon responds)
+    const uint32_t cls = nv::nvdec_class(d.chipset);
+    if (!cls) return;
+    const uint32_t falcon_ctl = d.mmio.rd(0x085100);
+    if (falcon_ctl == 0u || falcon_ctl == 0xffffffffu) return;
+    d.nvdec = nv::nvdec_attach(d, cls, 4u, kNvfNvdecOps, &d);
+}
+
 } // namespace
 } // namespace nvf
 
@@ -90,6 +119,7 @@ FbDev* probe_nv_fermi_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     // Without acceleration the adopted framebuffer still works unaccelerated.
     if (bring_up(d)) {
         accel_hook(d);
+        nvdec_try_init(d);
         d.status = b.hw_info = "ok gf100";
         // Display takeover is optional: on failure the VBIOS framebuffer stays as adopted.
         if (nv::disp_init(d, nv::kDispGf100)) {

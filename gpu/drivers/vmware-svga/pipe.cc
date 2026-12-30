@@ -81,8 +81,10 @@ struct Px {
     uint32_t stamp = 1; // advances with every draw command: what the next one uses is not destroyed
     uint32_t evicted = 0, evicted_expands = 0;
     // What the context binds, unbound before it is destroyed: element layout and the states by type, shaders and
-    // samplers by stage
-    uint32_t bound[kCoCount], bound_sh[3], bound_samp[3][kSm4Units];
+    // samplers by stage (kShaderVs..kShaderCs -> 0..5)
+    static constexpr uint32_t kShaderSlots = 6;
+    uint32_t bound[kCoCount], bound_sh[kShaderSlots], bound_samp[kShaderSlots][kSm4Units];
+    uint32_t bound_uav[kSm5Uavs];
     SysBo* ring = nullptr;
     Res *ring_cb = nullptr, *ring_vb = nullptr;
     uint32_t ring_at = 0;
@@ -102,7 +104,7 @@ struct Px {
     uint32_t draws = 0; // draw commands issued
     uint32_t fdrv[kSm4DriverVec4s * 4] = {}; // the FS's driver constants (large: not on the stack)
     // Surfaces bound to the context, unbound before they are destroyed
-    uint32_t cb_sid[3][kSm4Units], vb_sid[P::kMaxVertexBuffers + 1], ib_sid = kInvalidId;
+    uint32_t cb_sid[kShaderSlots][kSm4Units], vb_sid[P::kMaxVertexBuffers + 1], ib_sid = kInvalidId;
     P::Shader *clear_vs = nullptr, *clear_fs = nullptr; // the rectangle of masked and scissored clears
     // Scaled blits: nearest by result type and linear, of 2D and 2D array sources
     P::Shader *blit_vs = nullptr, *blit_fs[4][3] = {}; // by kind, then 2D, 2D array and 3D
@@ -113,6 +115,7 @@ struct Px {
         for (uint32_t& v : bound) v = kInvalidId;
         for (uint32_t& v : bound_sh) v = kInvalidId;
         for (auto& t : bound_samp) for (uint32_t& v : t) v = kInvalidId;
+        for (uint32_t& v : bound_uav) v = kInvalidId;
         for (uint32_t t = 0; t < kCoCount; ++t) obj_max[t] = evictable(t) ? 4096u : ~0u;
     }
     static bool evictable(uint32_t t) {
@@ -134,9 +137,9 @@ uint32_t fb32(float f) { return __builtin_bit_cast(uint32_t, f); }
 uint32_t b4(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { return (a & 255) | (b & 255) << 8 | (c & 255) << 16 | d << 24; }
 Px& px(SvgaDev& d) { return *d.gb.px; }
 
-ResDesc buffer_desc(uint32_t bytes, uint32_t flags) {
+ResDesc buffer_desc(uint32_t bytes, uint32_t flags, uint32_t flags_hi = 0) {
     ResDesc r;
-    r.fmt = kFmtBuffer, r.flags = flags, r.w = bytes;
+    r.fmt = kFmtBuffer, r.flags = flags, r.flags_hi = flags_hi, r.w = bytes;
     return r;
 }
 
@@ -181,11 +184,13 @@ uint32_t pad16(uint32_t v) { return (v + kRingAlign - 1) & ~(kRingAlign - 1); }
 constexpr uint32_t kDestroyOf[kCoCount] = {kCmdDxDestroyRenderTargetView, kCmdDxDestroyDsView, kCmdDxDestroySrView,
                                            kCmdDxDestroyElementLayout, kCmdDxDestroyBlendState,
                                            kCmdDxDestroyDepthStencilState, kCmdDxDestroyRasterizerState,
-                                           kCmdDxDestroySamplerState, kCmdDxDestroyStreamOutput, 0, kCmdDxDestroyShader, 0};
+                                           kCmdDxDestroySamplerState, kCmdDxDestroyStreamOutput, 0, kCmdDxDestroyShader,
+                                           kCmdDxDestroyUaView};
 constexpr uint32_t kDefineOf[kCoCount] = {kCmdDxDefineRenderTargetView, kCmdDxDefineDsView, kCmdDxDefineSrView,
                                           kCmdDxDefineElementLayout, kCmdDxDefineBlendState,
                                           kCmdDxDefineDepthStencilState, kCmdDxDefineRasterizerState,
-                                          kCmdDxDefineSamplerState, kCmdDxDefineStreamOutput, 0, 0, 0};
+                                          kCmdDxDefineSamplerState, kCmdDxDefineStreamOutput, 0, 0,
+                                          kCmdDxDefineUaView};
 
 constexpr uint32_t kSetOf[kCoCount] = {0, 0, 0, kCmdDxSetInputLayout, kCmdDxSetBlendState, kCmdDxSetDepthStencilState,
                                       kCmdDxSetRasterizerState, 0, kCmdDxSetStreamOutput, 0, 0, 0};
@@ -199,10 +204,18 @@ void unbind_obj(SvgaDev& d, const Obj& o) {
         else if (o.type == kCoDepthStencil) (void)put3d(d, true, kCmdDxSetDepthStencilState, kInvalidId, 0u);
         else (void)put3d(d, true, kSetOf[o.type], kInvalidId);
     }
-    for (uint32_t t = 0; t < 3 && o.type == kCoSampler; ++t)
+    for (uint32_t t = 0; t < Px::kShaderSlots && o.type == kCoSampler; ++t)
         for (uint32_t u = 0; u < kSm4Units; ++u)
             if (p.bound_samp[t][u] == o.id)
                 p.bound_samp[t][u] = kInvalidId, (void)put3d(d, true, kCmdDxSetSamplers, u, kShaderVs + t, kInvalidId);
+    if (o.type == kCoUaView) {
+        for (uint32_t u = 0; u < kSm5Uavs; ++u)
+            if (p.bound_uav[u] == o.id) {
+                p.bound_uav[u] = kInvalidId;
+                const uint32_t body[2] = {u, kInvalidId};
+                (void)put3dv(d, true, kCmdDxSetCsUaViews, body, 2);
+            }
+    }
 }
 
 void obj_destroy(SvgaDev& d, Obj* o) {
@@ -325,7 +338,7 @@ bool module_copy(const S::Module& in, S::Module& out) {
 void variant_free(SvgaDev& d, Variant* v) {
     Px& p = px(d);
     if (v->shid != kInvalidId) {
-        for (uint32_t t = 0; t < 3; ++t)
+        for (uint32_t t = 0; t < Px::kShaderSlots; ++t)
             if (p.bound_sh[t] == v->shid) (void)bind_shader(d, kShaderVs + t, kInvalidId);
         (void)put3d(d, true, kCmdDxDestroyShader, v->shid);
         p.ids[kCoDxShader].give(v->shid);
@@ -375,7 +388,10 @@ Variant* variant(SvgaDev& d, Shader& sh, const Sm4Key& key, Expand* ex = nullptr
         __builtin_memcpy(v->mob.data.cpu + i * 4u, &le, 4);
     }
     // D:1385-1405 the shader, then the MOB that holds its tokens
-    const uint32_t type = sh.ir.stage == S::Stage::kVertex ? kShaderVs : sh.ir.stage == S::Stage::kGeometry ? kShaderGs : kShaderPs;
+    const uint32_t type = sh.ir.stage == S::Stage::kVertex   ? kShaderVs
+                        : sh.ir.stage == S::Stage::kGeometry ? kShaderGs
+                        : sh.ir.stage == S::Stage::kCompute  ? kShaderCs
+                                                             : kShaderPs;
     if (!put3d(d, true, kCmdDxDefineShader, v->shid, type, bytes) ||
         !put3d(d, true, kCmdDxBindShader, d.gb.cid, v->shid, v->mob.id, 0u))
         return variant_free(d, v), nullptr;
@@ -387,14 +403,16 @@ Variant* variant(SvgaDev& d, Shader& sh, const Sm4Key& key, Expand* ex = nullptr
 
 P::Shader* shader_create(FbDev* self, const S::Module& ir) {
     SvgaDev& d = dev(self);
-    if (!d.gb.px || (ir.stage != S::Stage::kVertex && ir.stage != S::Stage::kGeometry && ir.stage != S::Stage::kFragment))
+    const bool cs = ir.stage == S::Stage::kCompute;
+    if (!d.gb.px || (ir.stage != S::Stage::kVertex && ir.stage != S::Stage::kGeometry && ir.stage != S::Stage::kFragment &&
+                     (!cs || !px(d).sm5)))
         return nullptr;
     Shader* sh = usr::make<Shader>();
     if (!sh || !module_copy(ir, sh->ir)) return usr::destroy(sh), nullptr;
-    // What SM4 cannot express fails here already; the variants differ only in what the state adds
+    // What SM4/SM5 cannot express fails here already; the variants differ only in what the state adds
     Sm4Key key;
     sm4_key_init(key);
-    key.sm41 = px(d).sm41;
+    key.sm41 = px(d).sm41, key.sm5 = px(d).sm5;
     gpu::Vec<uint32_t> tok;
     if (sm4_emit(sh->ir, key, tok)) return usr::destroy(sh), nullptr;
     return reinterpret_cast<P::Shader*>(sh);
@@ -429,11 +447,11 @@ Shader* inst_vs(Shader& vs) {
 
 // --- surfaces of the state ---
 
-Res* buffer_res(SvgaDev& d, const P::Mem& m, uint32_t flags, uint32_t& off) {
+Res* buffer_res(SvgaDev& d, const P::Mem& m, uint32_t flags, uint32_t& off, uint32_t flags_hi = 0) {
     SysBo* bo = m.size ? bo_at(d, m.vram, m.size) : nullptr;
     if (!bo) return nullptr;
     off = static_cast<uint32_t>(m.vram - bo->off);
-    return res_get(d, *bo, buffer_desc(bo->bytes, flags));
+    return res_get(d, *bo, buffer_desc(bo->bytes, flags, flags_hi));
 }
 
 Res* tex_res(SvgaDev& d, const P::Texture& t) {
@@ -502,6 +520,12 @@ uint32_t srv(SvgaDev& d, const Res& r, const P::Texture& t, uint32_t elem = 0, b
     const uint32_t base = t.base_level < r.desc.levels ? t.base_level : top;
     const uint32_t w[] = {r.sid, view_fmt(r.desc.fmt), dim, base, first, last >= base ? last - base + 1 : 1u, layers};
     return obj_get(d, kCoSrView, w, 7, r.sid);
+}
+
+uint32_t uav_buf(SvgaDev& d, const Res& r, uint32_t first_elem, uint32_t num_elems) {
+    // D:1059-1067 SVGA3dCmdDXDefineUAView: sid, fmt=R32_TYPELESS, dim=BUFFER, desc={first, num, RAW, 0, 0}
+    const uint32_t w[] = {r.sid, kFmtR32Typeless, kResBuffer, first_elem, num_elems, kUaBufferRaw, 0u, 0u};
+    return obj_get(d, kCoUaView, w, 8, r.sid);
 }
 
 uint32_t wrap(abi::PipeWrap w) { // T:1020-1027
@@ -2108,9 +2132,99 @@ uint32_t fmt_caps(FbDev* self, PipeFmt f) {
     return c;
 }
 
+bool dispatch_supported(FbDev* self, const P::State& st, const P::Dispatch& dp) {
+    SvgaDev& d = dev(self);
+    if (!d.gb.px || !px(d).sm5) return pipe_decline(*self, "compute needs SM5");
+    if (!st.cs || !st.cs_ir || st.cs_ir->stage != S::Stage::kCompute) return pipe_decline(*self, "compute shader");
+    if (!st.cs_ir->images.empty()) return pipe_decline(*self, "compute images");
+    if (dp.indirect.size) {
+        if (dp.indirect.size < 12 || (dp.indirect.vram & 3) || !bo_at(d, dp.indirect.vram, 12))
+            return pipe_decline(*self, "dispatch indirect buffer");
+    } else if (dp.groups[0] > 65535 || dp.groups[1] > 65535 || dp.groups[2] > 65535) {
+        return pipe_decline(*self, "compute workgroup count");
+    }
+    for (const S::StorageBuf& sb : st.cs_ir->sbufs) {
+        if (sb.binding >= kSm5Uavs) return pipe_decline(*self, "UAV slot", sb.binding);
+        const P::Mem& m = st.sbuf[sb.binding];
+        if (m.size < 4 || (m.vram & 3) || !bo_at(d, m.vram, m.size))
+            return pipe_decline(*self, "storage buffer", sb.binding);
+    }
+    return true;
+}
+
+bool dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
+    SvgaDev& d = dev(self);
+    if (!dispatch_supported(self, st, dp)) return false;
+    Px& p = px(d);
+    if (!dp.indirect.size && (!dp.groups[0] || !dp.groups[1] || !dp.groups[2])) return true;
+    ++p.stamp;
+    Bound b;
+    Sm4Key key;
+    sm4_key_init(key);
+    key.sm41 = p.sm41, key.sm5 = p.sm5;
+
+    // Bind CS constant buffers (driver CB row 0 = workgroup counts for kNumGroups)
+    uint32_t cdrv[kSm4DriverVec4s * 4] = {};
+    if (!dp.indirect.size) {
+        cdrv[0] = dp.groups[0], cdrv[1] = dp.groups[1], cdrv[2] = dp.groups[2];
+    } else {
+        SysBo* ibo = bo_at(d, dp.indirect.vram, 12);
+        if (ibo && bo_cpu_read(d, *ibo)) {
+            const uint8_t* ptr = ibo->cpu + (dp.indirect.vram - ibo->off);
+            for (uint32_t i = 0; i < 3; ++i) {
+                uint32_t v = 0;
+                __builtin_memcpy(&v, ptr + i * 4, 4);
+                cdrv[i] = abi::le32_to_cpu(v);
+            }
+        }
+    }
+    if (!upload_consts(d, st, P::kStageCs, *st.cs_ir, kShaderCs, cdrv, b)) return false;
+    if (!bind_textures(d, st, P::kStageCs, *st.cs_ir, kShaderCs, key, b)) return false;
+
+    // Prepare raw UAV buffers and bind via DXSetCSUAViews
+    uint32_t uavs[kSm5Uavs];
+    Res* uav_res[kSm5Uavs] = {};
+    bool uav_wr[kSm5Uavs] = {};
+    uint32_t nuav = 0;
+    for (uint32_t i = 0; i < kSm5Uavs; ++i) uavs[i] = kInvalidId;
+    for (const S::StorageBuf& sb : st.cs_ir->sbufs) {
+        const P::Mem& m = st.sbuf[sb.binding];
+        uint32_t off = 0;
+        Res* r = buffer_res(d, m, kSurfBindShaderResource, off, kSurfBindUaviewHi | kSurfBindRawViewsHi);
+        if (!r || !b.add(r)) return false;
+        const uint32_t uid = uav_buf(d, *r, off / 4u, static_cast<uint32_t>(m.size / 4u));
+        if (uid == kInvalidId) return false;
+        uavs[sb.binding] = uid, uav_res[sb.binding] = r, uav_wr[sb.binding] = sb.writes;
+        if (sb.binding + 1u > nuav) nuav = sb.binding + 1u;
+    }
+    Res* ind_res = nullptr;
+    uint32_t ind_off = 0;
+    if (dp.indirect.size) {
+        ind_res = buffer_res(d, dp.indirect, kSurfBindShaderResource, ind_off, kSurfDrawIndirectArgsHi);
+        if (!ind_res || !b.add(ind_res)) return false;
+    }
+
+    Variant* cv = variant(d, *reinterpret_cast<Shader*>(st.cs), key);
+    if (!cv || !bind_shader(d, kShaderCs, cv->shid)) return false;
+    if (nuav) {
+        uint32_t body[1 + kSm5Uavs];
+        body[0] = 0;
+        __builtin_memcpy(body + 1, uavs, nuav * 4u);
+        __builtin_memcpy(p.bound_uav, uavs, nuav * 4u);
+        if (!put3dv(d, true, kCmdDxSetCsUaViews, body, 1 + nuav)) return false;
+    }
+    const bool ok = ind_res ? put3d(d, true, kCmdDxDispatchIndirect, ind_res->sid, ind_off)
+                            : put3d(d, true, kCmdDxDispatch, dp.groups[0], dp.groups[1], dp.groups[2]);
+    if (!ok) return false;
+    for (uint32_t i = 0; i < nuav; ++i)
+        if (uav_res[i] && uav_wr[i]) res_wrote(*uav_res[i]);
+    return true;
+}
+
 void caps(FbDev* self, abi::PipeCaps& c) {
     SvgaDev& d = dev(self);
     const bool sm41 = d.gb.px && px(d).sm41;
+    const bool sm5 = d.gb.px && px(d).sm5;
     c.level = static_cast<uint32_t>(abi::PipeLevel::kSm4);
     c.hw_level = c.level;
     c.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture |
@@ -2119,7 +2233,12 @@ void caps(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatIndepEnable | abi::kPipeFeatDepthClamp |
                  abi::kPipeFeatShadow | abi::kPipeFeatTexOffset | abi::kPipeFeatTexRgtc | abi::kPipeFeatSrgb |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | abi::kPipeFeatStreamOut | abi::kPipeFeatFmtWide |
-                 abi::kPipeFeatGeometry | abi::kPipeFeatCubeFaces | (sm41 ? abi::kPipeFeatTexCubeArray : 0u);
+                 abi::kPipeFeatGeometry | abi::kPipeFeatCubeFaces | (sm41 ? abi::kPipeFeatTexCubeArray : 0u) |
+                 (sm5 ? abi::kPipeFeatCompute : 0u);
+    if (sm5) {
+        c.max_cs_threads = 1024, c.max_cs_size_x = 1024, c.max_cs_size_y = 1024, c.max_cs_size_z = 64;
+        c.max_cs_shared = 32768, c.max_cs_storage_bufs = kSm5Uavs;
+    }
     c.features2 = abi::kPipeFeat2CullDistance | abi::kPipeFeat2SrgbRender;
     c.features2 |= abi::kPipeFeat2Tex3dTarget;
     // Multisampled textures fetched with ld2dms (SM4.1 as multisampling itself); no kPipeFeat2SampleShading, whose
@@ -2186,6 +2305,7 @@ void pipe_hooks(FbDev& b) {
     b.pipe_caps = caps, b.pipe_fmt_caps = fmt_caps;
     b.pipe_shader_create = shader_create, b.pipe_shader_destroy = shader_destroy;
     b.pipe_draw = draw, b.pipe_draw_supported = draw_supported, b.pipe_clear = clear;
+    if (p->sm5) b.pipe_dispatch = dispatch, b.pipe_dispatch_supported = dispatch_supported;
     b.pipe_write = write, b.pipe_copy = copy, b.pipe_blit = blit, b.pipe_blit_region = blit_region;
     b.pipe_tex_size = tex_size, b.pipe_tex_align = tex_align, b.pipe_zs_size = zs_size, b.pipe_zs_align = zs_align;
     b.pipe_tex_write = tex_write, b.pipe_tex_read = tex_read;
@@ -2209,9 +2329,16 @@ void pipe_drop_sid(SvgaDev& d, uint32_t sid) {
         (void)put3dv(d, true, kCmdDxSetRenderTargets, none + 1, 1);
         for (uint32_t type = kShaderVs; type <= kShaderGs; ++type)
             none[1] = type, (void)put3dv(d, true, kCmdDxSetShaderResources, none, 2 + kSm4Units);
+        if (p.sm5) {
+            none[1] = kShaderCs, (void)put3dv(d, true, kCmdDxSetShaderResources, none, 2 + kSm4Units);
+            uint32_t nuav[1 + kSm5Uavs];
+            nuav[0] = 0;
+            for (uint32_t u = 0; u < kSm5Uavs; ++u) nuav[1 + u] = p.bound_uav[u] = kInvalidId;
+            (void)put3dv(d, true, kCmdDxSetCsUaViews, nuav, 1 + kSm5Uavs);
+        }
         none[1] = kInvalidId;
     }
-    for (uint32_t t = 0; t < 3; ++t)
+    for (uint32_t t = 0; t < Px::kShaderSlots; ++t)
         for (uint32_t k = 0; k < kSm4Units; ++k)
             if (p.cb_sid[t][k] == sid) (void)set_cb(d, k, kShaderVs + t, kInvalidId, 0, 0);
     for (uint32_t k = 0; k <= P::kMaxVertexBuffers; ++k)

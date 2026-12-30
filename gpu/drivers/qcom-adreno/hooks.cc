@@ -421,6 +421,8 @@ void Driver::hook(FbDev& d) {
     d.pipe_fmt_caps = [](FbDev*, abi::PipeFmt f) { return fmt::caps(f); };
     d.pipe_caps = [](FbDev*, abi::PipeCaps& c) { g_driver->caps(c); };
     d.pipe_tex_views = true;
+    d.pipe_2d_pitch = 64;
+    d.pipe_tex_linear = true;
     d.pipe_draw_supported = [](FbDev* self, const gpu::pipe::State& st, const gpu::pipe::Draw& dr) {
         return g_driver->draw_supported(st, dr) || (self->pipe_reason = g_driver->reason, false);
     };

@@ -117,6 +117,7 @@ struct Device {
     bool blt_tiled = false;  // ... and block copies from and to Y tiles
     uint64_t shown = 0;      // pool offset of the surface on the screen
     Engine* rcs = nullptr;
+    Engine* vcs = nullptr;
     Render* r3d = nullptr;  // RCS 3D pipeline state (pipe hooks)
     Mem scanout;          // driver-owned framebuffer pool behind FbDev::pixels
     SysMem cpu_rows;      // linear rows of a tiled colour buffer for the CPU, grown on demand
@@ -209,6 +210,9 @@ bool igpu_mem_init(Device& d, const abi::PciDevInfo& p, uint64_t ram);
 bool igpu_region_alloc(Device& d, uint64_t at, uint64_t size); // d.lmem_cpu is left to the caller
 void igpu_fw_release(Device& d);
 Mem mem_alloc(Device& d, uint64_t bytes, bool cpu_visible); // from the driver's share, mapped
+
+// blt.cc, rcs.cc, video_decode.cc
+bool video_start(Device& d);
 
 // What drivers/intel-common asks for, see its device.h
 inline constexpr bool kWideAddr = true;  // 64-bit addresses in commands and state

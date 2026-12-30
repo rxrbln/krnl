@@ -42,8 +42,12 @@ struct Shader {
     // 1 / height of the base level as floats
     // kDrvTexDims the base level's width, height and depth as floats and the last mipmap level from the base;
     // kDrvBorder the border colour as a texel; kDrvTexLod the sampler's LOD bias, minimum and maximum LOD;
-    // kDrvSbufAddr the GPU address of storage buffer `unit` in .x (LdG, HALTI2)
-    enum : uint8_t { kDrvTexSize, kDrvTexScale, kDrvTexDims, kDrvBorder, kDrvDepth, kDrvDepthOffset, kDrvTexLod, kDrvSbufAddr };
+    // kDrvSbufAddr the GPU address of storage buffer `unit` in .x (LdG, HALTI2);
+    // kDrvNumGroups (groups x, y, z, 0) and kDrvLocalSize (local x, y, z, x*y) for compute shaders
+    enum : uint8_t {
+        kDrvTexSize, kDrvTexScale, kDrvTexDims, kDrvBorder, kDrvDepth, kDrvDepthOffset, kDrvTexLod, kDrvSbufAddr,
+        kDrvNumGroups, kDrvLocalSize,
+    };
     struct Drv {
         uint8_t kind, unit;
     };
@@ -63,6 +67,8 @@ struct Shader {
     uint8_t clip_reg[2] = {kNoReg, kNoReg}; // CgOptions::clip: the FS input of clip distances 4n..4n+3
     uint8_t clip_extra = 0;      // groups n of clip_reg that are varyings behind the others (the module does not read them)
     uint8_t stipple_unit = kNoReg; // CgOptions::stipple
+    uint32_t local_size[3] = {1, 1, 1}; // compute workgroup dimensions
+    uint32_t shared_bytes = 0;          // compute local memory size
 
     uint32_t instructions() const { return static_cast<uint32_t>(code.size() / 4); }
 };

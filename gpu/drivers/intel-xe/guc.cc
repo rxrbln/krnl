@@ -214,7 +214,7 @@ bool guc_context_init(Device& d, Engine& e) {
     const uint32_t reg[11] = {
         kGucCtxFlagKmd,                                              // flags: KMD, GUC_CONTEXT_NORMAL
         e.guc_id,                                                    // context index
-        e.kind == EngineKind::kRender ? kGucClassRender : kGucClassBlitter, // engine class
+        e.kind == EngineKind::kRender ? kGucClassRender : e.kind == EngineKind::kVideo ? kGucClassVideo : kGucClassBlitter, // engine class
         1,                                                           // engine submit mask: instance 0
         0, 0, 0, 0, 0,                                               // WQ descriptor/base/size: unused for a single LRC
         static_cast<uint32_t>(desc), static_cast<uint32_t>(desc >> 32), // LRC (context descriptor) address

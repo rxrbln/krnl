@@ -6,6 +6,7 @@
 
 #include "drivers/nv-common/gpu.h"
 #include "drivers/nv-common/gr_gf100.h"
+#include "drivers/nv-common/nvdec.h"
 #include "drivers/nv-common/pushbuf.h"
 #include "drivers/nv-common/vm_gf100.h"
 
@@ -62,6 +63,7 @@ struct Device : nv::Gpu {
     Gr gr;
     Chan chan;
     Accel* accel = nullptr;
+    nv::NvdecState* nvdec = nullptr;
 };
 
 inline Device& dev(FbDev* self) { return static_cast<Device&>(*reinterpret_cast<nv::Gpu*>(self)); }

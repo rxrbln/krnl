@@ -31,8 +31,10 @@ struct Ppgtt {
     PpgttPdp* pdp[512]{}; // DG1: L3 entries (VA bits 47:39) -> PDP directories
 };
 
-enum class EngineKind : uint8_t { kRender, kCopy };
-inline constexpr uint32_t kBcsBase = 0x22000; // BLT_RING_BASE (L/i915_reg.h:262)
+enum class EngineKind : uint8_t { kRender, kCopy, kVideo };
+inline constexpr uint32_t kBcsBase = 0x22000;  // BLT_RING_BASE (L/i915_reg.h:262)
+inline constexpr uint32_t kVcsBase = 0x1c0000; // GEN11_BSD_RING_BASE (L/i915_reg.h:244)
+inline constexpr uint32_t kVdTlbInv = 0xcedc;  // GEN12_VD_TLB_INV_CR (L/gt/intel_gt_regs.h:1048)
 
 // One execlists engine running a single context with a ring of `ring_bytes`.
 // The Gfx12 counters stand still within a primitive. Below the 5 s after which the kernel ends a server call.

@@ -87,6 +87,47 @@ bool bring_up(Device& d) {
     return vm_init(d) && fifo_init(d) && ce_init(d);
 }
 
+constexpr nv::NvdecOps kMaxNvdecOps = {
+    .push = [](void* drv, const uint32_t* words, uint32_t count, uint32_t& out_seq) -> bool {
+        auto& d = *static_cast<Device*>(drv);
+        if (d.nvdec_chan < 0 || static_cast<size_t>(d.nvdec_chan) >= d.chans.size()) return false;
+        Ring r(d, d.chans[d.nvdec_chan]);
+        if (r.chan.lost) return false;
+        {
+            Pb pb(r, count);
+            if (!pb.ok()) return false;
+            for (uint32_t i = 0; i < count; ++i) pb.word(words[i]);
+        }
+        out_seq = fence_emit(r);
+        return !r.chan.lost;
+    },
+    .fence_done = [](void* drv, uint32_t seq) -> bool {
+        auto& d = *static_cast<Device*>(drv);
+        if (d.nvdec_chan < 0 || static_cast<size_t>(d.nvdec_chan) >= d.chans.size()) return false;
+        Ring r(d, d.chans[d.nvdec_chan]);
+        return max::fence_done(r, seq);
+    },
+    .clock_ns = [](void* drv) -> uint64_t {
+        return static_cast<Device*>(drv)->mmio.ns();
+    },
+};
+
+void nvdec_try_init(Device& d) {
+    const uint32_t cls = nv::nvdec_class(d.chipset);
+    if (!cls) return;
+    for (const Engine& e : d.engines) {
+        if ((e.type != EngType::kNvdec && e.type != EngType::kMspdec) || e.runlist < 0 || !e.addr)
+            continue;
+        const uint32_t falcon_ctl = d.mmio.rd(e.addr + 0x100);
+        if (falcon_ctl == 0u || falcon_ctl == 0xffffffffu) continue;
+        const int32_t ch = chan_new(d, e);
+        if (ch < 0) continue;
+        d.nvdec_chan = ch;
+        d.nvdec = nv::nvdec_attach(d, cls, 0u, kMaxNvdecOps, &d);
+        if (d.nvdec) return;
+    }
+}
+
 } // namespace
 
 const Chip* chip_find(uint32_t chipset) {
@@ -119,9 +160,11 @@ FbDev* probe_nv_maxwell_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.gpu_heap.reset();
     d.engines.clear();
     if (d.pipe) gpu::destroy(d.pipe), d.pipe = nullptr;
+    nv::nvdec_detach(d, d.nvdec);
     d.chans.clear();
     d.synced.clear();
     d.ce_chan = -1;
+    d.nvdec_chan = -1;
     d.gr.chan = -1;
     d.mmio = mmio;
     d.pramin = Pramin(d.mmio);
@@ -148,6 +191,7 @@ FbDev* probe_nv_maxwell_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     if (bring_up(d)) {
         ce_hook(d);
+        nvdec_try_init(d);
         d.status = b.hw_info = "ok";
         const bool gr = gr_init_files(d, ring) && pipe_init(d);
         const char* gr_why = d.status;

@@ -34,6 +34,15 @@ struct ShaderObj {
     ShaderObj* pass = nullptr;
     ShaderObj* pass_aa = nullptr; // with the coverage geometry of smooth lines as generic pass_aa_generic
     int16_t pass_aa_generic = -1;
+    // Lowered compute shader state (executed as a fullscreen-quad GPGPU pass on GR3D)
+    struct CsInfo {
+        bool valid = false;
+        uint32_t local[3] = {1, 1, 1};
+        uint32_t nouts = 0;
+        uint8_t out_sbuf[fp::kMaxRts] = {};
+        uint16_t drv_cb = 0;
+        gpu::shader::Module fs_ir;
+    } cs;
 };
 inline ShaderObj* obj(gpu::pipe::Shader* s) { return reinterpret_cast<ShaderObj*>(s); }
 
@@ -77,6 +86,8 @@ struct Gr3d {
     gpu::Vec<uint32_t> consts;   // VP constant words of a draw
     gpu::Vec<uint8_t> staging;   // CPU view of a tiled colour buffer
     gpu::Vec<Shown> shown;
+    ShaderObj* cs_vs = nullptr;
+    gpu::shader::Module cs_vs_ir;
 };
 extern Gr3d g_gr3d;
 

@@ -15,7 +15,7 @@ enum class Opc : uint8_t {
     kMov = 0x09, kMovar = 0x0a, kRcp = 0x0c, kRsq = 0x0d, kSelect = 0x0f, kSet = 0x10, kExp = 0x11, kLog = 0x12,
     kFrc = 0x13, kCall = 0x14, kRet = 0x15, kBranch = 0x16, kTexkill = 0x17, kTexld = 0x18, kTexldb = 0x19,
     kTexldd = 0x1a, kTexldl = 0x1b, kSqrt = 0x21, kSin = 0x22, kCos = 0x23, kFloor = 0x25, kCeil = 0x26,
-    kSign = 0x27, kI2f = 0x2d, kF2i = 0x2e, kCmp = 0x31, kLoad = 0x32, kStore = 0x33, kImullo0 = 0x3c, kTxf = 0x49, kMovai = 0x56, kIabs = 0x57,
+    kSign = 0x27, kBarrier = 0x2a, kI2f = 0x2d, kF2i = 0x2e, kCmp = 0x31, kLoad = 0x32, kStore = 0x33, kImullo0 = 0x3c, kTxf = 0x49, kMovai = 0x56, kIabs = 0x57,
     kLeadzero = 0x58, kLshift = 0x59, kRshift = 0x5a, kOr = 0x5c, kAnd = 0x5d, kXor = 0x5e, kNot = 0x5f,
     kAtomicAdd = 0x65, kAtomicXchg = 0x66, kAtomicCmpXchg = 0x67, kAtomicMin = 0x68, kAtomicMax = 0x69, kAtomicOr = 0x6a,
     kAtomicAnd = 0x6b, kAtomicXor = 0x6c,
@@ -67,7 +67,7 @@ struct Inst {
     uint8_t tex_id = 0, tex_swz = kSwzId; // texture instructions
     uint32_t target = 0;                   // BRANCH and CALL: absolute instruction index, 15 bits
     uint8_t rounding = 0;                  // ALU: 1 = round toward zero
-    bool skphp = false, denorm = false;    // STORE and atomics (bits 39 and 42, set as the blob does)
+    bool skphp = false, local = false, denorm = false; // STORE, LOAD and atomics (bits 39, 40, 42)
 };
 
 constexpr Src temp(uint32_t reg, uint8_t s = kSwzId) { return {true, Group::kTemp, static_cast<uint16_t>(reg), s, false, false, 0}; }
@@ -116,7 +116,7 @@ inline void encode(const Inst& in, uint32_t out[4]) {
     put(out, 11, 1, in.sat);
     if (in.dst.use) put(out, 12, 1, 1), put(out, 13, 3, in.dst.amode), put(out, 16, 7, in.dst.reg), put(out, 23, 4, in.dst.mask);
     else if (is_mova(in.op) || in.op == Opc::kStore) put(out, 23, 4, in.dst.mask);
-    put(out, 39, 1, in.skphp), put(out, 42, 1, in.denorm);
+    put(out, 39, 1, in.skphp), put(out, 40, 1, in.local), put(out, 42, 1, in.denorm);
     detail::src(out, in.src[1], 70, 71, 81, 91, 96);
     detail::src(out, in.src[2], 99, 100, 110, 121, 124);
     if (is_tex(in.op)) {

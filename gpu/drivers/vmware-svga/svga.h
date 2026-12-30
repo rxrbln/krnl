@@ -41,7 +41,7 @@ struct SysBo;
 
 // What a surface of the device is: SVGA3dSurfaceFormat, the low surface flags, sizes; layers counts cube faces
 struct ResDesc {
-    uint32_t fmt = 0, flags = 0, w = 1, h = 1, depth = 1, levels = 1, layers = 1, samples = 1;
+    uint32_t fmt = 0, flags = 0, flags_hi = 0, w = 1, h = 1, depth = 1, levels = 1, layers = 1, samples = 1;
     bool operator==(const ResDesc&) const = default;
 };
 

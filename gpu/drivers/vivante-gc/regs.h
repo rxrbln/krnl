@@ -170,6 +170,25 @@ constexpr uint32_t kDepthAutoDisableCount = 0x1670, kColorAutoDisableCount = 0x1
 constexpr uint32_t kColorClearValueExt = 0x16bc;
 } // namespace ts
 
+// Compute / OpenCL engine (GC2000+ / HALTI2+), M state_3d.xml.h:375-474
+namespace cl {
+constexpr uint32_t kShControl = 0x0860, kShConfig = 0x15600;
+constexpr uint32_t kConfig = 0x0900;
+constexpr uint32_t kConfigDimMask = 0x3u, kConfigValueOrderShift = 24;
+constexpr uint32_t kGlobalX = 0x0904, kGlobalY = 0x0908, kGlobalZ = 0x090c;
+constexpr uint32_t kWorkgroupX = 0x0910, kWorkgroupY = 0x0914, kWorkgroupZ = 0x0918;
+constexpr uint32_t kThreadAllocation = 0x091c;
+constexpr uint32_t kKicker = 0x0920;
+constexpr uint32_t kKick = 0xbadabeeb;
+constexpr uint32_t kGlobalWorkOffsetX = 0x092c, kGlobalWorkOffsetY = 0x0934, kGlobalWorkOffsetZ = 0x093c;
+constexpr uint32_t kWorkgroupCountX = 0x0940, kWorkgroupCountY = 0x0944, kWorkgroupCountZ = 0x0948;
+constexpr uint32_t kWorkgroupSizeX = 0x094c, kWorkgroupSizeY = 0x0950, kWorkgroupSizeZ = 0x0954;
+constexpr uint32_t kGlobalScaleX = 0x0958, kGlobalScaleY = 0x095c, kGlobalScaleZ = 0x0960;
+constexpr uint32_t workgroup(uint32_t size, uint32_t count) {
+    return ((size - 1u) & 0x3ffu) | (((count - 1u) & 0xffffu) << 16);
+}
+} // namespace cl
+
 // BLT engine, L state_blt.xml.h:49-52
 namespace blt {
 constexpr uint32_t kSetCommand = 0x140ac, kEnable = 0x140b8;

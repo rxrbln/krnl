@@ -28,11 +28,18 @@ enum : uint32_t {
     kDclSampler = 90, kDclGsOutputTopology = 92, kDclGsInputPrimitive = 93, kDclMaxOutputVertexCount = 94,
     kDclInput = 95, kDclInputSgv = 96, kDclInputSiv = 97, kDclInputPs = 98, kDclInputPsSgv = 99, kDclInputPsSiv = 100,
     kDclOutput = 101, kDclOutputSgv = 102, kDclOutputSiv = 103, kDclTemps = 104, kDclIndexableTemp = 105, kDclGlobalFlags = 106,
+    kDclThreadGroup = 155, kDclUavTyped = 156, kDclUavRaw = 157, kDclTgsmRaw = 159,
+    kLdRaw = 165, kStoreRaw = 166,
+    kImmAtomicIadd = 180, kImmAtomicAnd = 181, kImmAtomicOr = 182, kImmAtomicXor = 183, kImmAtomicExch = 184,
+    kImmAtomicCmpExch = 185, kImmAtomicImax = 186, kImmAtomicImin = 187, kImmAtomicUmax = 188, kImmAtomicUmin = 189,
+    kSync = 190,
 };
 // K:705-760 operand types
 enum : uint32_t {
     kOpdTemp = 0, kOpdInput = 1, kOpdOutput = 2, kOpdIndexable = 3, kOpdImm32 = 4, kOpdSampler = 6, kOpdResource = 7,
     kOpdCb = 8, kOpdPrimId = 11, kOpdDepth = 12, kOpdNull = 13, kOpdCoverage = 15,
+    kOpdUav = 30, kOpdTgsm = 31, kOpdThreadId = 32, kOpdThreadGroupId = 33, kOpdThreadIdInGroup = 34,
+    kOpdThreadIdInGroupFlat = 36,
 };
 // K:798-822 system value names
 enum : uint32_t { kNamePosition = 1, kNameClip = 2, kNameCull = 3, kNameLayer = 4, kNameViewport = 5, kNameVertexId = 6, kNamePrimId = 7, kNameInstanceId = 8,
@@ -141,7 +148,7 @@ struct Emitter {
     const Sm4Key& key;
     gpu::Vec<uint32_t>& out;
     const char* why = nullptr;
-    bool fs = false, gs = false;
+    bool fs = false, gs = false, cs = false;
 
     gpu::Vec<uint32_t> in_reg, out_reg;   // SM4 register of each IR input and output
     gpu::Vec<uint32_t> in_tmp, out_tmp;   // a temp that stands for it, or ~0
@@ -226,7 +233,16 @@ struct Emitter {
         else if (d.dim == 1) index(rep1, d.reg, &r);
     }
     void resource(uint32_t type, uint32_t n, uint8_t swz = S::kSwzId) {
-        put((type == kOpdResource ? 2u | kSelSwz << 2 | static_cast<uint32_t>(swz) << 4 : 0u) | type << 12 | 1u << 20);
+        put((type == kOpdResource || type == kOpdUav || type == kOpdTgsm ? 2u | kSelSwz << 2 | static_cast<uint32_t>(swz) << 4 : 0u) |
+            type << 12 | 1u << 20);
+        put(n);
+    }
+    void uav_dst(uint32_t type, uint32_t n, uint8_t mask) {
+        put(2u | kSelMask << 2 | static_cast<uint32_t>(mask) << 4 | type << 12 | 1u << 20);
+        put(n);
+    }
+    void uav_decl(uint32_t type, uint32_t n) {
+        put(0u | type << 12 | 1u << 20);
         put(n);
     }
 
@@ -367,6 +383,7 @@ struct Emitter {
 
     bool emit_inst(const S::Inst& in);
     bool emit_tex(const S::Inst& in);
+    bool emit_mem(const S::Inst& in);
     void put_position();
     void stipple();
     void coverage();
@@ -386,8 +403,12 @@ uint32_t varying_interp(const S::Io& io, bool flat_color, bool per_sample, bool 
 bool Emitter::declare() {
     const bool vs = m.stage == S::Stage::kVertex;
     gs = m.stage == S::Stage::kGeometry;
-    if (!vs && !gs && m.stage != S::Stage::kFragment) return fail("only vertex, geometry and fragment shaders");
-    fs = !vs && !gs;
+    cs = m.stage == S::Stage::kCompute;
+    if (!vs && !gs && !cs && m.stage != S::Stage::kFragment) return fail("only vertex, geometry, fragment and compute shaders");
+    if (cs && !key.sm5) return fail("compute shaders need SM5");
+    if (cs && !m.outputs.empty()) return fail("compute shader outputs");
+    if (cs && !m.images.empty()) return fail("compute images");
+    fs = !vs && !gs && !cs;
     if (!in_reg.resize(m.inputs.size()) || !in_tmp.resize(m.inputs.size()) || !out_reg.resize(m.outputs.size()) ||
         !out_tmp.resize(m.outputs.size()) || !arr_of.resize(m.temps))
         return fail("out of memory");
@@ -399,10 +420,33 @@ bool Emitter::declare() {
     for (uint32_t& t : out_tmp) t = ~0u;
     base = next = high = m.temps;
 
-    // K:452-462 version 4.0 or 4.1, then the length (patched at the end)
-    put((key.sm41 ? 1u : 0u) | 4u << 4 | (vs ? 1u : gs ? 2u : 0u) << 16);
+    // K:452-462 version 4.0, 4.1, or 5.0 (CS), then the length (patched at the end)
+    if (cs) put(0u | 5u << 4 | 5u << 16);
+    else put((key.sm41 ? 1u : 0u) | 4u << 4 | (vs ? 1u : gs ? 2u : 0u) << 16);
     put(0);
-    ctl(kDclGlobalFlags);
+    ctl(kDclGlobalFlags, cs ? (1u << 14) : 0u); // bit 14 = enableRawAndStructuredBuffers
+    if (cs) {
+        const uint32_t lx = m.local_size[0] ? m.local_size[0] : 1u;
+        const uint32_t ly = m.local_size[1] ? m.local_size[1] : 1u;
+        const uint32_t lz = m.local_size[2] ? m.local_size[2] : 1u;
+        if (lx > 1024 || ly > 1024 || lz > 64 || uint64_t{lx} * ly * lz > 1024) return fail("compute workgroup size");
+        const size_t at = begin(kDclThreadGroup);
+        put(lx), put(ly), put(lz);
+        end(at);
+        for (const S::StorageBuf& sb : m.sbufs) {
+            if (sb.binding >= kSm5Uavs) return fail("compute UAV unit");
+            const size_t ua = begin(kDclUavRaw);
+            uav_decl(kOpdUav, sb.binding);
+            end(ua);
+        }
+        if (m.shared_bytes) {
+            if (m.shared_bytes > 32768u) return fail("compute shared memory > 32 KiB");
+            const size_t tg = begin(kDclTgsmRaw);
+            uav_decl(kOpdTgsm, 0);
+            put((m.shared_bytes + 3u) & ~3u);
+            end(tg);
+        }
+    }
 
     for (const S::ConstBuf& c : m.cbufs) {
         if (key.raw_pos && c.binding == kSm4DriverCb && c.vec4s <= kSm4DriverVec4s) continue; // the driver's shaders
@@ -503,6 +547,25 @@ bool Emitter::declare() {
         }
         vregs = extra;
         if (vregs > (key.sm41 ? 32u : 16u)) return fail("too many geometry shader inputs");
+    } else if (cs) {
+        for (uint32_t i = 0; i < m.inputs.size(); ++i) {
+            const S::Io& io = m.inputs[i];
+            in_tmp[i] = scratch();
+            if (io.sem == Sem::kGlobalId || io.sem == Sem::kGroupId || io.sem == Sem::kLocalId) {
+                const uint32_t opd = io.sem == Sem::kGlobalId ? kOpdThreadId : io.sem == Sem::kGroupId ? kOpdThreadGroupId : kOpdThreadIdInGroup;
+                const size_t at = begin(kDclInput);
+                put(2u | kSelMask << 2 | 0x7u << 4 | opd << 12); // 0D system value input .xyz
+                end(at);
+            } else if (io.sem == Sem::kLocalIndex) {
+                const size_t at = begin(kDclInput);
+                put(0u | kOpdThreadIdInGroupFlat << 12); // scalar system value input
+                end(at);
+            } else if (io.sem == Sem::kNumGroups) {
+                // Loaded from driver CB kSm4DriverCb[0].xyz in prologue
+            } else {
+                return fail("compute input");
+            }
+        }
     } else {
         for (uint32_t i = 0; i < m.inputs.size(); ++i) {
             const S::Io& io = m.inputs[i];
@@ -580,6 +643,7 @@ bool Emitter::declare() {
     }
 
     // Outputs
+    if (cs) return !why;
     if (!fs) {
         uint32_t clip_n = 0;
         for (uint32_t i = 0; i < m.outputs.size(); ++i) {
@@ -1096,10 +1160,19 @@ bool Emitter::emit_inst(const S::Inst& in) {
             if (!fs) return fail("discard outside a fragment shader");
             ctl1(kDiscard, in.src[0].file == File::kNone ? scal(imm1(~0u), 0) : scal(src_of(in.src[0], false), 0));
             return !why;
+        case Op::kBarrier:
+            if (!cs) return fail("barrier outside a compute shader");
+            ctl(kSync, 0xfu << 11);
+            return true;
+        case Op::kMemBar:
+            if (!cs) return fail("membar outside a compute shader");
+            ctl(kSync, 0xeu << 11);
+            return true;
         default: return fail("control operation");
         }
     }
-    if (info.cls == S::OpClass::kMem || info.cls == S::OpClass::kD) return fail("memory or double operation");
+    if (info.cls == S::OpClass::kMem) return emit_mem(in);
+    if (info.cls == S::OpClass::kD) return fail("double operation");
     Opd a = info.srcs > 0 ? src_of(in.src[0], mods) : Opd{};
     Opd b = info.srcs > 1 ? src_of(in.src[1], mods) : Opd{};
     Opd c = info.srcs > 2 ? src_of(in.src[2], mods) : Opd{};
@@ -1249,6 +1322,66 @@ bool Emitter::emit_inst(const S::Inst& in) {
     return !why;
 }
 
+bool Emitter::emit_mem(const S::Inst& in) {
+    if (!cs) return fail("memory operation outside compute");
+    const bool shared = in.op == Op::kLdS || in.op == Op::kStS || in.op == Op::kAtomS;
+    if (shared && !m.shared_bytes) return fail("shared memory not declared");
+    if (!shared && in.unit >= kSm5Uavs) return fail("UAV unit out of range");
+    const uint32_t mtype = shared ? kOpdTgsm : kOpdUav;
+    const uint32_t mreg = shared ? 0u : in.unit;
+    if (in.op == Op::kLdG || in.op == Op::kLdS) {
+        if (!in.dst.mask) return true;
+        const Opd addr = scal(src_of(in.src[0], false), 0);
+        Target t = dst_of(in.dst);
+        const size_t at = begin(kLdRaw);
+        dst(t.d);
+        src(addr);
+        resource(mtype, mreg, S::kSwzId);
+        end(at);
+        finish(t);
+        return !why;
+    }
+    if (in.op == Op::kStG || in.op == Op::kStS) {
+        if (!in.dst.mask) return true;
+        const Opd addr = scal(src_of(in.src[0], false), 0);
+        const Opd val = src_of(in.src[1], false);
+        const size_t at = begin(kStoreRaw);
+        uav_dst(mtype, mreg, in.dst.mask);
+        src(addr);
+        src(val);
+        end(at);
+        return !why;
+    }
+    if (in.op == Op::kAtomG || in.op == Op::kAtomS) {
+        static constexpr uint32_t kAtomOpc[] = {
+            kImmAtomicIadd, kImmAtomicImin, kImmAtomicImax, kImmAtomicUmin, kImmAtomicUmax,
+            kImmAtomicAnd,  kImmAtomicOr,   kImmAtomicXor,  kImmAtomicExch, kImmAtomicCmpExch,
+        };
+        const uint32_t ai = static_cast<uint32_t>(in.atom);
+        if (ai >= sizeof kAtomOpc / sizeof kAtomOpc[0]) return fail("atomic op");
+        const Opd addr = scal(src_of(in.src[0], false), 0);
+        const Opd val = scal(src_of(in.src[1], false), 0);
+        Dsto d;
+        Target t;
+        const bool has_dst = in.dst.file != File::kNone && in.dst.mask != 0;
+        if (has_dst) t = dst_of(in.dst), d = t.d;
+        else d.type = kOpdNull;
+        const size_t at = begin(kAtomOpc[ai]);
+        dst(d);
+        uav_dst(mtype, mreg, 0x1);
+        src(addr);
+        if (in.atom == S::AtomOp::kCmpXchg) {
+            const Opd cmp = scal(src_of(in.src[2], false), 0);
+            src(cmp);
+        }
+        src(val);
+        end(at);
+        if (has_dst) finish(t);
+        return !why;
+    }
+    return fail("unsupported memory op");
+}
+
 bool Emitter::run(gpu::Vec<Sm4Var>* outputs) {
     if (!declare()) return false;
     const size_t temps_at = out.size();
@@ -1267,6 +1400,23 @@ bool Emitter::run(gpu::Vec<Sm4Var>* outputs) {
     dc.type = kOpdCb, dc.dim = 2, dc.reg = kSm4DriverCb, dc.reg2 = 0;
     for (uint32_t i = 0; i < m.inputs.size(); ++i) {
         const S::Io& io = m.inputs[i];
+        if (cs) {
+            if (io.sem == Sem::kNumGroups) {
+                op(kMov, dtmp(in_tmp[i], 0x7), {dc});
+            } else if (io.sem == Sem::kLocalIndex) {
+                const size_t at = begin(kMov);
+                dst(dtmp(in_tmp[i], 0x1));
+                put(0u | kOpdThreadIdInGroupFlat << 12);
+                end(at);
+            } else {
+                const uint32_t opd = io.sem == Sem::kGlobalId ? kOpdThreadId : io.sem == Sem::kGroupId ? kOpdThreadGroupId : kOpdThreadIdInGroup;
+                const size_t at = begin(kMov);
+                dst(dtmp(in_tmp[i], 0x7));
+                put(2u | kSelSwz << 2 | S::kSwzId << 4 | opd << 12);
+                end(at);
+            }
+            continue;
+        }
         Opd v;
         v.type = kOpdInput, v.reg = in_reg[i];
         if (fs && io.sem == Sem::kFrontFace && key.all_front) {
@@ -1320,7 +1470,7 @@ bool Emitter::run(gpu::Vec<Sm4Var>* outputs) {
     if (why || out.failed()) return fail("out of memory");
     out[temps_at + 1] = high;
     out[1] = static_cast<uint32_t>(out.size());
-    if (outputs && !fs) {
+    if (outputs && !fs && !cs) {
         outputs->clear();
         for (const S::Io& io : m.outputs)
             if (!outputs->push(Sm4Var{io.sem, io.index})) return fail("out of memory");
@@ -1334,9 +1484,9 @@ bool Emitter::run(gpu::Vec<Sm4Var>* outputs) {
 
 bool Sm4Key::same(const Sm4Key& o) const {
     if (link.size() != o.link.size() || two_side != o.two_side || flat_color != o.flat_color || sm41 != o.sm41 ||
-        raw_pos != o.raw_pos || all_front != o.all_front || poly_stipple != o.poly_stipple || line_stipple != o.line_stipple ||
-        prim_words != o.prim_words || aa != o.aa || per_sample != o.per_sample || center != o.center || so_raw != o.so_raw ||
-        no_layer != o.no_layer || cube_faces != o.cube_faces)
+        sm5 != o.sm5 || raw_pos != o.raw_pos || all_front != o.all_front || poly_stipple != o.poly_stipple ||
+        line_stipple != o.line_stipple || prim_words != o.prim_words || aa != o.aa || per_sample != o.per_sample ||
+        center != o.center || so_raw != o.so_raw || no_layer != o.no_layer || cube_faces != o.cube_faces)
         return false;
     for (size_t i = 0; i < link.size(); ++i)
         if (link[i].sem != o.link[i].sem || link[i].index != o.link[i].index) return false;
@@ -1347,7 +1497,7 @@ bool Sm4Key::copy(const Sm4Key& o) {
     link.clear();
     if (!link.append(o.link.data(), o.link.size())) return false;
     __builtin_memcpy(swz, o.swz, sizeof swz);
-    two_side = o.two_side, flat_color = o.flat_color, sm41 = o.sm41;
+    two_side = o.two_side, flat_color = o.flat_color, sm41 = o.sm41, sm5 = o.sm5;
     raw_pos = o.raw_pos, all_front = o.all_front, poly_stipple = o.poly_stipple, line_stipple = o.line_stipple;
     prim_words = o.prim_words, aa = o.aa, per_sample = o.per_sample, center = o.center, so_raw = o.so_raw;
     no_layer = o.no_layer, cube_faces = o.cube_faces;

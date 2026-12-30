@@ -66,7 +66,7 @@ inline constexpr uint32_t kGucTlbInvalFull = 0, kGucTlbInvalGuc = 3, kGucTlbInva
 inline constexpr uint32_t kGucContextEnable = 1, kGucContextDisable = 0, kGucClientPriorityKmdNormal = 2;
 inline constexpr uint32_t kGucKlvExecutionQuantum = 0x2001, kGucKlvPreemptionTimeout = 0x2002,
                           kGucKlvSchedulingPriority = 0x2003, kGucKlvSlpmGtFrequency = 0x2005;
-inline constexpr uint32_t kGucClassRender = 0, kGucClassBlitter = 3, kGucCtxFlagKmd = 1;
+inline constexpr uint32_t kGucClassRender = 0, kGucClassVideo = 1, kGucClassBlitter = 3, kGucCtxFlagKmd = 1;
 // LRC descriptor flags passed to GuC as hwlrca (xe_lrc.c): valid, 64-bit legacy context, PPGTT (privileged) mode
 inline constexpr uint64_t kLrcDescValid = 1, kLrcDescAddr64 = 3ull << 3, kLrcDescPrivilege = 1ull << 8;
 inline constexpr uint32_t kForcewakeVdbox0 = 0xa540, kForcewakeAckVdbox0 = 0x0d50;

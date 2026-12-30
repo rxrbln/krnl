@@ -1240,6 +1240,7 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         d.base.hw_3d_accel = true;
         d.base.hw_stencil  = true;
         gcn_pipe_attach(&d);
+        gcn_video_init(&d);
         // GPU-reachable system memory for BOs once VRAM is full, sized like gpu-srv's sys_limit
         if (const char* why = gcn_gart_init(&d, usr::query_system_ram_bytes(ring) / 2u)) {
             char msg[96]{};

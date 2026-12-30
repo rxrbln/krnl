@@ -806,7 +806,8 @@ uint32_t stencil_ops(const P::Stencil& s) {
 }
 
 // Uniforms of one stage: its constant buffers, then the compiler's immediates
-bool uniforms(const P::State& st, const S::Module& ir, const Shader& sh, uint32_t stage, gpu::Vec<uint32_t>& u) {
+bool uniforms(const P::State& st, const S::Module& ir, const Shader& sh, uint32_t stage, gpu::Vec<uint32_t>& u,
+              const uint32_t* cs_groups = nullptr) {
     if (!u.resize(uint64_t{sh.uniforms} * 4)) return false;
     for (uint32_t& w : u) w = 0;
     for (uint32_t i = 0; i < ir.cbufs.size() && i < sh.cbuf_base.size(); ++i) {
@@ -835,7 +836,17 @@ bool uniforms(const P::State& st, const S::Module& ir, const Shader& sh, uint32_
     for (uint32_t i = 0; i < sh.drv.size(); ++i) {
         uint32_t* w = &u[(uint64_t{sh.drv_base} + i) * 4];
         if (sh.drv[i].kind == Shader::kDrvSbufAddr) {
-            w[0] = gpu_addr(st.gfx_sbuf[stage][sh.drv[i].unit].vram);
+            const P::Mem& m = stage == P::kStageCs ? st.sbuf[sh.drv[i].unit] : st.gfx_sbuf[stage][sh.drv[i].unit];
+            w[0] = gpu_addr(m.vram);
+            continue;
+        }
+        if (sh.drv[i].kind == Shader::kDrvNumGroups) {
+            if (cs_groups) w[0] = cs_groups[0], w[1] = cs_groups[1], w[2] = cs_groups[2];
+            continue;
+        }
+        if (sh.drv[i].kind == Shader::kDrvLocalSize) {
+            w[0] = sh.local_size[0], w[1] = sh.local_size[1], w[2] = sh.local_size[2];
+            w[3] = sh.local_size[0] * sh.local_size[1];
             continue;
         }
         const P::TexBinding& b = st.tex[stage][sh.drv[i].unit];
@@ -1467,8 +1478,185 @@ bool draw_one(FbDev* self, P::State& st, const P::Draw& dr, bool line) {
     return true;
 }
 
+struct CsPlan {
+    Variant* cs = nullptr;
+    TexUse tex[te::kNUnits];
+    uint32_t ntex = 0;
+    uint32_t groups[3] = {};
+};
+
+bool plan_dispatch(FbDev* self, const Device& d, const P::State& st, const P::Dispatch& dr, CsPlan& p, bool resolve_indirect) {
+    if (!g_lim.ints()) return decline(self, "compute before HALTI2");
+    if (!st.cs || !st.cs_ir || obj(st.cs)->stage != S::Stage::kCompute) return decline(self, "compute shader");
+    if (!st.cs_ir->images.empty()) return decline(self, "compute images");
+    CgOptions co;
+    tex_fixes(d, st, *st.cs_ir, P::kStageCs, co);
+    p.cs = variant(*obj(st.cs), *st.cs_ir, co);
+    if (!p.cs) return decline(self, "out of memory");
+    if (p.cs->why) return decline(self, p.cs->why);
+    const Shader& sh = p.cs->sh;
+    if (sh.instructions() > d.id.instruction_count) return decline(self, "shader instructions", sh.instructions());
+    const uint32_t lx = sh.local_size[0], ly = sh.local_size[1], lz = sh.local_size[2];
+    const uint32_t max_threads = d.id.thread_count && d.id.thread_count < 1024 ? d.id.thread_count : 1024;
+    if (!lx || !ly || !lz || lx > 1024 || ly > 1024 || lz > 64 || uint64_t{lx} * ly * lz > max_threads)
+        return decline(self, "compute workgroup size");
+    if (dr.indirect.size) {
+        if (dr.indirect.size < 12) return decline(self, "dispatch indirect buffer");
+        if (!cpu_of(dr.indirect.vram, 12)) return decline(self, "dispatch indirect memory");
+        if (resolve_indirect) {
+            if (self->hw_wait_idle) self->hw_wait_idle(self);
+            const uint8_t* ptr = cpu_of(dr.indirect.vram, 12);
+            if (!ptr) return decline(self, "dispatch indirect memory");
+            for (uint32_t i = 0; i < 3; ++i) {
+                uint32_t v = 0;
+                __builtin_memcpy(&v, ptr + i * 4, 4);
+                p.groups[i] = abi::le32_to_cpu(v);
+            }
+        }
+    } else {
+        for (uint32_t i = 0; i < 3; ++i) p.groups[i] = dr.groups[i];
+    }
+    if (!dr.indirect.size || resolve_indirect) {
+        if (p.groups[0] > 65535 || p.groups[1] > 65535 || p.groups[2] > 65535)
+            return decline(self, "compute workgroup count");
+    }
+    for (uint32_t i = 0; i < sh.drv.size(); ++i) {
+        if (sh.drv[i].kind != Shader::kDrvSbufAddr) continue;
+        const uint32_t u = sh.drv[i].unit;
+        if (u >= P::kMaxStorageBufs) return decline(self, "storage buffer unit", u);
+        const P::Mem& m = st.sbuf[u];
+        if (!m.size) return decline(self, "storage buffer unbound", u);
+        if (m.vram & 3) return decline(self, "storage buffer alignment", u);
+        if (!reachable(m.vram, m.size)) return decline(self, "display memory not mapped");
+    }
+    auto add_tex = [&](uint32_t hw, const P::TexBinding& b, uint32_t fix) -> bool {
+        if (p.ntex >= te::kNUnits) return decline(self, "too many textures");
+        if (b.tex.samples > 1 || b.tex.stencil) return decline(self, "compute texture");
+        TexUse& u = p.tex[p.ntex];
+        u = TexUse{};
+        TexLayout l;
+        if (!b.tex.driver_layout || !tex_layout(d.id, b.tex, l) || b.tex.mem.size < l.size)
+            return decline(self, "texture layout");
+        if (const char* why = tex_state(d.id, b, l, gpu_addr(b.tex.mem.vram), fix, u.s)) return decline(self, why);
+        u.hw = hw, u.off = b.tex.mem.vram, u.bytes = l.size;
+        if (!reachable(u.off, u.bytes)) return decline(self, "display memory not mapped");
+        ++p.ntex;
+        return true;
+    };
+    for (const S::Sampler& s : st.cs_ir->samplers) {
+        if (s.unit >= g_lim.vs_units || s.unit >= P::kMaxUnits) return decline(self, "texture unit", s.unit);
+        const P::TexBinding& b = st.tex[P::kStageCs][s.unit];
+        if (!b.bound()) return decline(self, "texture unit without a texture", s.unit);
+        if (!add_tex(g_lim.vs_sampler_base + s.unit, b, p.cs->opt.tex[s.unit])) return false;
+    }
+    for (const Shader::Fetch& f : sh.fetch) {
+        P::TexBinding b = st.tex[P::kStageCs][f.unit];
+        b.samp = P::Sampler{};
+        b.samp.min = b.samp.mag = abi::PipeFilter::kNearest, b.samp.mip = abi::PipeMipFilter::kNone;
+        b.samp.max_lod = 1000.0f;
+        if (!add_tex(f.tex_id, b, 0)) return false;
+    }
+    for (uint32_t i = 0; i < st.cs_ir->cbufs.size(); ++i) {
+        const uint32_t b = st.cs_ir->cbufs[i].binding;
+        if (b >= P::kMaxCbufs) return decline(self, "cbuf binding", b);
+        const P::CBuf& cb = st.cb[P::kStageCs][b];
+        if (!cb.cpu && cb.mem.size && !cpu_of(cb.mem.vram, cb.mem.size)) return decline(self, "cbuf memory");
+    }
+    return true;
+}
+
+bool dispatch_supported(FbDev* self, const P::State& st, const P::Dispatch& dr) {
+    CsPlan p;
+    return plan_dispatch(self, *g_pipe.dev, st, dr, p, false);
+}
+
+bool dispatch(FbDev* self, P::State& st, const P::Dispatch& dr) {
+    Device& d = *g_pipe.dev;
+    CsPlan p;
+    if (!plan_dispatch(self, d, st, dr, p, true)) return false;
+    if (!p.groups[0] || !p.groups[1] || !p.groups[2]) return true;
+    const Shader& sh = p.cs->sh;
+    gpu::Vec<uint32_t> cu;
+    if (!uniforms(st, *st.cs_ir, sh, P::kStageCs, cu, p.groups)) return decline(self, "compute uniforms");
+    const uint32_t cn = sh.instructions();
+    const uint32_t words = 128 + cn * 4 + static_cast<uint32_t>(cu.size()) + p.ntex * 64;
+    Cmds* c = cmds(words);
+    if (!c) return decline(self, "dispatch does not fit a command batch", words);
+    for (uint32_t i = 0; i < sh.drv.size(); ++i)
+        if (sh.drv[i].kind == Shader::kDrvSbufAddr)
+            batch_uses(st.sbuf[sh.drv[i].unit].vram, st.sbuf[sh.drv[i].unit].size);
+    for (uint32_t i = 0; i < p.ntex; ++i) batch_uses(p.tex[i].off, p.tex[i].bytes);
+
+    // Pre-dispatch flush & sync
+    c->state(gl::kPipeSelect, 0);
+    c->state(gl::kFlushCache, gl::kFlushColor | gl::kFlushDepth | gl::kFlushTexture | gl::kFlushTextureVs |
+                              gl::kFlushShaderL1 | gl::kFlushShaderL2);
+    c->stall(sync::kFe, sync::kPe);
+
+    // Load CS program onto unified VS/SH shader pipe
+    if (d.id.instruction_count > 256) {
+        c->states(r3::kUnifiedCode, sh.code.data(), cn * 4);
+        c->state(r3::kVsRange, (cn - 1) << 16);
+    } else {
+        c->states(r3::kVsCode, sh.code.data(), cn * 4);
+    }
+    if (d.id.has(Feat::kHalti1)) {
+        c->state(r3::kVsUniformBase, 0);
+        if (!cu.empty()) c->states(r3::kUnifiedUniforms, cu.data(), static_cast<uint32_t>(cu.size()));
+    } else if (!cu.empty()) {
+        c->states(r3::kVsUniforms, cu.data(), static_cast<uint32_t>(cu.size()));
+    }
+    c->state(r3::kVsStart, 0);
+    c->state(r3::kVsEnd, cn);
+    c->state(r3::kVsTemps, sh.temps);
+    c->state(r3::kVsInputCount, 2u | (1u << 8));
+    c->state(r3::kVsOutputCount, 0);
+    const uint32_t vin[4] = {0x00000100u, 0, 0, 0}; // t0 = local ID, t1 = workgroup ID
+    c->states(r3::kVsInput, vin, 4);
+
+    if (p.ntex) {
+        Plan tp;
+        tp.ntex = p.ntex;
+        for (uint32_t i = 0; i < p.ntex; ++i) tp.tex[i] = p.tex[i];
+        emit_textures(*c, d, tp);
+    }
+
+    // Program Vivante CL compute engine registers and kick dispatch
+    const uint32_t gx = p.groups[0], gy = p.groups[1], gz = p.groups[2];
+    const uint32_t lx = sh.local_size[0], ly = sh.local_size[1], lz = sh.local_size[2];
+    const uint32_t dims = gz > 1 || lz > 1 ? 2u : (gy > 1 || ly > 1 ? 1u : 0u);
+    const uint32_t glob_x = gx * lx, glob_y = gy * ly, glob_z = gz * lz;
+    c->state(cl::kConfig, (dims & cl::kConfigDimMask) | (3u << cl::kConfigValueOrderShift));
+    c->state(cl::kGlobalX, glob_x & 0xffffu);
+    c->state(cl::kGlobalY, glob_y & 0xffffu);
+    c->state(cl::kGlobalZ, glob_z & 0xffffu);
+    c->state(cl::kWorkgroupX, cl::workgroup(lx, gx));
+    c->state(cl::kWorkgroupY, cl::workgroup(ly, gy));
+    c->state(cl::kWorkgroupZ, cl::workgroup(lz, gz));
+    c->state(cl::kThreadAllocation, 1u);
+    c->state(cl::kGlobalWorkOffsetX, 0);
+    c->state(cl::kGlobalWorkOffsetY, 0);
+    c->state(cl::kGlobalWorkOffsetZ, 0);
+    c->state(cl::kWorkgroupCountX, gx - 1u);
+    c->state(cl::kWorkgroupCountY, gy - 1u);
+    c->state(cl::kWorkgroupCountZ, gz - 1u);
+    c->state(cl::kWorkgroupSizeX, lx - 1u);
+    c->state(cl::kWorkgroupSizeY, ly - 1u);
+    c->state(cl::kWorkgroupSizeZ, lz - 1u);
+    c->state(cl::kGlobalScaleX, 1u);
+    c->state(cl::kGlobalScaleY, 1u);
+    c->state(cl::kGlobalScaleZ, 1u);
+    c->state(cl::kKicker, cl::kKick);
+
+    // Post-dispatch cache flush & STALL sync
+    c->state(gl::kFlushCache, gl::kFlushShaderL1 | gl::kFlushShaderL2 | gl::kFlushTexture | gl::kFlushTextureVs);
+    c->stall(sync::kFe, sync::kPe);
+    return !c->full();
+}
+
 P::Shader* shader_create(FbDev* self, const S::Module& ir) {
-    if (ir.stage != S::Stage::kVertex && ir.stage != S::Stage::kFragment) return decline(self, "shader stage"), nullptr;
+    if (ir.stage != S::Stage::kVertex && ir.stage != S::Stage::kFragment && ir.stage != S::Stage::kCompute)
+        return decline(self, "shader stage"), nullptr;
     ShaderObj* o = gpu::make<ShaderObj>();
     if (!o) return nullptr;
     o->stage = ir.stage;
@@ -1496,9 +1684,16 @@ void caps(FbDev*, abi::PipeCaps& c) {
     const Device& d = *g_pipe.dev;
     c.level = c.hw_level = static_cast<uint32_t>(abi::PipeLevel::kSm3);
     c.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl |
-                 (g_lim.ints() ? abi::kPipeFeatInteger : 0u) | (d.id.has(Feat::kNonPowerOfTwo) ? abi::kPipeFeatNpot : 0u) |
+                 (g_lim.ints() ? abi::kPipeFeatInteger | abi::kPipeFeatCompute : 0u) |
+                 (d.id.has(Feat::kNonPowerOfTwo) ? abi::kPipeFeatNpot : 0u) |
                  abi::kPipeFeatTexCube | abi::kPipeFeatCubeFaces | abi::kPipeFeatShadow |
                  (d.id.halti() >= 0 ? abi::kPipeFeatTex3d | abi::kPipeFeatTexArray : 0u);
+    if (g_lim.ints()) {
+        c.max_cs_threads = d.id.thread_count && d.id.thread_count < 1024 ? d.id.thread_count : 1024;
+        c.max_cs_size_x = 1024, c.max_cs_size_y = 1024, c.max_cs_size_z = 64;
+        c.max_cs_shared = 16384;
+        c.max_cs_storage_bufs = P::kMaxStorageBufs;
+    }
     if (c.features & abi::kPipeFeatTex3d) c.features2 |= abi::kPipeFeat2Tex3dTarget;
     // 3D and array textures from HALTI0 (Mesa etnaviv_screen.c:319-324, 423-428), no cube map arrays
     c.max_tex_size = c.max_cube_size = d.id.has(Feat::kTexture8k) ? 8192 : 2048;
@@ -1629,6 +1824,7 @@ bool attach_draw(FbDev& fb, Device& d) {
     fb.pipe_caps = caps, fb.pipe_fmt_caps = fmt_caps;
     fb.pipe_shader_create = shader_create, fb.pipe_shader_destroy = shader_destroy;
     fb.pipe_draw = draw, fb.pipe_draw_supported = draw_supported;
+    if (g_lim.ints()) fb.pipe_dispatch = dispatch, fb.pipe_dispatch_supported = dispatch_supported;
     return attach_clear(fb);
 }
 

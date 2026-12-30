@@ -843,6 +843,7 @@ struct GcnBusy {
     bool write = false;
 };
 
+struct UvdState;
 struct GcnDev {
     FbDev        base{};
     uintptr_t    mmio = 0;
@@ -1006,7 +1007,10 @@ struct GcnDev {
     gpu::RangeHeap*     gart_heap = nullptr;
     gpu::Vec<GcnSysMap> sys_maps;
     GcnChainCache chains;
+    UvdState*     uvd = nullptr;
 };
+
+bool gcn_video_init(GcnDev* d);
 
 // --- Shared Driver Helpers (implemented in driver.cc) ---
 void     gcn_hdp_flush(const GcnDev* d);

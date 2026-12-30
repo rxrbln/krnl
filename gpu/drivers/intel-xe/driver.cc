@@ -283,6 +283,7 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
             set_info(d, " rcs failed: ");
             set_info(d, d.status);
         }
+        if (video_start(d)) set_info(d, " vcs");
     }
     work_hook(d), fence_hook(d);
     d.status = "ok";

@@ -5,22 +5,34 @@
 #pragma once
 
 #include "core/mem.h"
+#include "video/decode.h"
 #include "video/encode.h"
+#ifdef INTEL_XE
+#include "drivers/intel-xe/avc_packets.h"
+#else
 #include "video_output.h"
 #ifdef INTEL_GEN6
 #include "drivers/intel-gen6/avc_packets.h"
 #else
 #include "drivers/intel-gen8/avc_packets.h"
 #endif
+#endif
 
 namespace fb::INTEL_NS {
+#ifndef INTEL_XE
 int32_t encode_avc(void*, const gpu::video::EncodeJob&, uint32_t&);
+#endif
 
 namespace decode {
 using namespace gpu::video;
 constexpr unsigned depth = Session::capacity;
+#ifdef INTEL_XE
+using BufMem = VideoMem;
+#else
+using BufMem = Mem;
+#endif
 struct Stream {
-    Mem mem;
+    BufMem mem;
     uint32_t fence = 0;
     bool reading = false; // RCS may still be sampling a decode surface
     unsigned pending = depth;
@@ -34,15 +46,17 @@ struct Stream {
     // The decoder may reuse a reference surface before display order catches up.
     struct Frame {
         const uint8_t* tiled = nullptr;
-        Mem saved;
+        BufMem saved;
     } frames[depth];
     gpu::Vec<uint8_t> staging;
 };
 struct Video {
     Device* device;
+#ifndef INTEL_XE
     HwShader* present = nullptr;
-    Decoder decoder;
     Encoder encoder;
+#endif
+    Decoder decoder;
     Stream streams[Decoder::sessions];
 };
 
@@ -67,7 +81,11 @@ inline int32_t submit(void* opaque, unsigned i, const AccessUnit& pic, const Acc
     auto& d = *v.device;
     auto& s = v.streams[i / depth];
     if (pic.codec != Codec::H264) return abi::kErrNotImpl;
+#ifdef INTEL_XE
+    if (!d.vcs || !d.vcs->ok || d.base.hw_lost) return abi::kErrIo;
+#else
     if (!d.vcs || !d.vcs->ok || d.hw_lost) return abi::kErrIo;
+#endif
     if (auto rc = s.retire(d)) return rc;
     const auto& h = pic.avc.state;
     const unsigned batch = avc::bytes(h);
@@ -111,15 +129,31 @@ inline int32_t complete(void* opaque, unsigned i, uint32_t, gpu::video::Output o
     auto& frame = s.frames[i % depth];
     auto& d = *v.device;
     const auto* tiled = frame.tiled ? frame.tiled : frame.saved.cpu;
+#ifndef INTEL_XE
     const uint64_t src = frame.tiled ? s.mem.gtt + (frame.tiled - s.mem.cpu) : frame.saved.gtt;
+#endif
     frame.tiled = nullptr;
     if (!out.width && !out.cpu && out.gpu == UINT64_MAX) return 0;
     if (out.width)
+#ifdef INTEL_XE
+        return abi::kErrNotImpl;
+#else
         return video_present(d, v.present, s.reading, src, out, s.state, h) ? 0 : abi::kErrIo;
+#endif
     if (out.gpu == UINT64_MAX) {
         unpack(out.cpu, tiled, s.state);
         return 0;
     }
+#ifdef INTEL_XE
+    const auto bytes = h.packed_size();
+    if (!d.scanout || out.gpu + bytes > d.scanout.size || !engine_idle(*d.vcs)) return abi::kErrIo;
+    if (!s.staging.reserve(bytes)) return abi::kErrNoMem;
+    unpack(s.staging.data(), tiled, s.state);
+    auto* dst_mem = const_cast<uint8_t*>(reinterpret_cast<const volatile uint8_t*>(cpu_ptr(d, d.scanout.lmem + out.gpu)));
+    __builtin_memcpy(dst_mem, s.staging.data(), bytes);
+    wmb();
+    return 0;
+#else
     const auto bytes = h.packed_size();
     if (!pool_has(d, out.gpu, bytes) || !gpu_idle(d)) return abi::kErrIo;
     if (!s.staging.reserve(bytes)) return abi::kErrNoMem;
@@ -127,6 +161,7 @@ inline int32_t complete(void* opaque, unsigned i, uint32_t, gpu::video::Output o
     cpu_write(pool_cpu(d, out.gpu), s.staging.data(), bytes);
     wmb();
     return 0;
+#endif
 }
 
 inline void close_stream(void* opaque, unsigned i) {
@@ -134,7 +169,11 @@ inline void close_stream(void* opaque, unsigned i) {
     auto& d = *v.device;
     auto& s = v.streams[i];
     // Quarantine DMA storage if we cannot prove completion.
+#ifdef INTEL_XE
+    if (!s.reading || !d.rcs || engine_idle(*d.rcs)) {
+#else
     if (!s.reading || render_idle(d)) {
+#endif
         if (s.mem && s.done(d)) sysmem_free(d, s.mem);
         for (auto& frame : s.frames) if (frame.saved) sysmem_free(d, frame.saved);
     }
@@ -154,9 +193,13 @@ bool video_start(Device& d) {
     v->decoder.submit = submit;
     v->decoder.complete = complete;
     v->decoder.close = close_stream;
+#ifdef INTEL_XE
+    d.base.video = &v->decoder;
+#else
     d.video = &v->decoder;
     v->encoder = {&d, encode_avc, 2};
     d.encoder = &v->encoder;
+#endif
     return true;
 }
 } // namespace fb::INTEL_NS

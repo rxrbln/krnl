@@ -60,9 +60,11 @@ enum Cmd3d : uint32_t {
     kCmdDxDestroyShader = 1202, kCmdDxBindShader = 1203, kCmdDxBufferCopy = 1209, kCmdDxSetSoTargets = 1173,
     kCmdDxDefineStreamOutput = 1204, kCmdDxDestroyStreamOutput = 1205, kCmdDxSetStreamOutput = 1206,
     kCmdDefineGbSurfaceV3 = 1239, kCmdDxResolveCopy = 1240,
+    kCmdDxDefineUaView = 1245, kCmdDxDestroyUaView = 1246, kCmdDxSetUaViews = 1250,
+    kCmdDxDispatch = 1253, kCmdDxDispatchIndirect = 1254, kCmdDxSetCsUaViews = 1268,
 };
-// T:1240-1247 shader types; T:1145-1157 primitives
-constexpr uint32_t kShaderVs = 1, kShaderPs = 2, kShaderGs = 3;
+// T:1240-1263 shader types; T:1145-1157 primitives
+constexpr uint32_t kShaderVs = 1, kShaderPs = 2, kShaderGs = 3, kShaderHs = 4, kShaderDs = 5, kShaderCs = 6;
 constexpr uint32_t kPrimTriList = 1, kPrimPointList = 2, kPrimLineList = 3, kPrimLineStrip = 4, kPrimTriStrip = 5;
 constexpr uint32_t kPrimLineListAdj = 7, kPrimLineStripAdj = 8, kPrimTriListAdj = 9, kPrimTriStripAdj = 10;
 constexpr uint32_t kStFlagPrimary = 1u << 0; // C:983
@@ -85,7 +87,8 @@ constexpr uint32_t kDxContextMobBytes = 8192; // SVGADXContextMobFormat, D:1644-
 
 // T:146-311 surface formats
 constexpr uint32_t kFmtX8R8G8B8 = 1, kFmtA8R8G8B8 = 2, kFmtR5G6B5 = 3, kFmtBuffer = 37, kFmtR8G8B8A8Unorm = 68,
-                   kFmtD24UnormS8Uint = 80, kFmtR32Float = 131, kFmtB8G8R8A8Unorm = 141, kFmtB8G8R8X8Unorm = 142;
+                   kFmtR32Typeless = 75, kFmtD24UnormS8Uint = 80, kFmtR32Float = 131, kFmtB8G8R8A8Unorm = 141,
+                   kFmtB8G8R8X8Unorm = 142;
 // T:330-389 surface flags (the low 32 bits)
 constexpr uint32_t kSurfCubemap = 1u << 0, kSurfHintTexture = 1u << 5, kSurfHintRenderTarget = 1u << 6,
                    kSurfVolume = 1u << 15, kSurfScreenTarget = 1u << 16, kSurfArray = 1u << 19,
@@ -93,6 +96,10 @@ constexpr uint32_t kSurfCubemap = 1u << 0, kSurfHintTexture = 1u << 5, kSurfHint
                    kSurfBindShaderResource = 1u << 23, kSurfBindRenderTarget = 1u << 24, kSurfBindDepthStencil = 1u << 25,
                    kSurfBindStreamOutput = 1u << 26;
 constexpr uint32_t kSurfMultisampleHi = 1u << 0; // T:374 MULTISAMPLE, bit 32
+constexpr uint32_t kSurfBindUaviewHi = 1u << 1;  // T:376 BIND_UAVIEW, bit 33
+constexpr uint32_t kSurfBindRawViewsHi = 1u << 4; // T:382 BIND_RAW_VIEWS, bit 36
+constexpr uint32_t kSurfDrawIndirectArgsHi = 1u << 6; // T:385 DRAWINDIRECT_ARGS, bit 38
+constexpr uint32_t kUaBufferRaw = 1u << 0; // D:1014 SVGA3D_UABUFFER_RAW
 constexpr uint32_t kMsPatternStandard = 1, kMsQualityFull = 1; // T:1532-1544
 // T:42-50 resource dimensions
 constexpr uint32_t kResBuffer = 1, kResTexture1d = 2, kResTexture2d = 3, kResTexture3d = 4, kResTextureCube = 5;

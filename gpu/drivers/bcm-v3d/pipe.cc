@@ -307,6 +307,7 @@ void attach_memory(FbDev& fb, Device& d) {
     fb.hw_fence = fence, fb.hw_fence_passed = fence_passed;
     fb.hw_wait_idle = wait_idle, fb.hw_flush = hw_flush, fb.hw_work = work;
     fb.pipe_write = pipe_write, fb.pipe_copy = pipe_copy, fb.pipe_tex_copy = tex_copy_hook;
+    fb.pipe_2d_pitch = 16;
     g_batch_submitted = batch_submitted;
     fb.pipe_clear = clear;
     fb.pipe_zs_size = zs_size, fb.pipe_zs_align = zs_align;

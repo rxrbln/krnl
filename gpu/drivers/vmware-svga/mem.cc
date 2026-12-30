@@ -191,10 +191,12 @@ Res* res_get(SvgaDev& d, SysBo& bo, const ResDesc& desc) {
     r->sid = d.gb.surfaces.take(), r->bo = &bo, r->desc = desc, r->bytes = bytes;
     // C:1175-1185 SVGA3dCmdDefineGBSurface_v2; multisampled: C:1189-1200 v3 with the standard pattern at full quality,
     // as Mesa's vmw_screen_svga.c:529-535
-    const bool ms = desc.samples > 1;
+    const bool ms = desc.samples > 1, v3 = ms || desc.flags_hi != 0;
+    const uint32_t hi = desc.flags_hi | (ms ? kSurfMultisampleHi : 0u);
     if (r->sid == kInvalidId ||
-        !(ms ? put3d(d, false, kCmdDefineGbSurfaceV3, r->sid, desc.flags, kSurfMultisampleHi, desc.fmt, desc.levels,
-                     desc.samples, kMsPatternStandard, kMsQualityFull, 0u, desc.w, desc.h, desc.depth, desc.layers)
+        !(v3 ? put3d(d, false, kCmdDefineGbSurfaceV3, r->sid, desc.flags, hi, desc.fmt, desc.levels,
+                     ms ? desc.samples : 0u, ms ? kMsPatternStandard : 0u, ms ? kMsQualityFull : 0u, 0u,
+                     desc.w, desc.h, desc.depth, desc.layers)
              : put3d(d, false, kCmdDefineGbSurfaceV2, r->sid, desc.flags, desc.fmt, desc.levels, 0u, 0u, desc.w, desc.h,
                      desc.depth, desc.layers, 0u)) ||
         !put3d(d, false, kCmdBindGbSurface, r->sid, bo.mob.id)) {

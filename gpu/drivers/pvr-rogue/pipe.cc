@@ -1974,6 +1974,8 @@ void pipe_attach(fb::FbDev& display) {
     display.hw_depth24         = true;
     display.pipe_tex_sys       = true;
     display.pipe_tex_views     = true;
+    display.pipe_2d_pitch      = 16u;
+    display.pipe_tex_linear    = true;
     display.hw_info            = "pvr-rogue-raster";
     display.pipe_native_only   = true;
 }

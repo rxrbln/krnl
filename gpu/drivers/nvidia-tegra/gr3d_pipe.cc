@@ -4,6 +4,7 @@
 
 #include "common/mem.h"
 #include "drivers/nvidia-tegra/accel2d.h"
+#include "drivers/nvidia-tegra/gr3d_compute.h"
 #include "drivers/nvidia-tegra/gr3d_draw.h"
 #include "drivers/nvidia-tegra/gr3d_fallback.h"
 #include "drivers/nvidia-tegra/layout.h"
@@ -30,7 +31,7 @@ void caps(FbDev*, abi::PipeCaps& c) {
     c.level = c.hw_level = static_cast<uint32_t>(abi::PipeLevel::kSm2);
     c.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatNpot | abi::kPipeFeatTexCube |
                  abi::kPipeFeatTexCompressed | abi::kPipeFeatIndepBlend | abi::kPipeFeatIndepEnable |
-                 abi::kPipeFeatShadow | abi::kPipeFeatInstancing;
+                 abi::kPipeFeatShadow | abi::kPipeFeatInstancing | abi::kPipeFeatCompute;
     // grate_screen.c
     c.max_tex_size = c.max_cube_size = kMaxTexSize;
     c.max_tex3d_size = 0, c.max_layers = 1;
@@ -44,6 +45,8 @@ void caps(FbDev*, abi::PipeCaps& c) {
     c.max_point_size = f2u(8192.0f), c.max_line_width = f2u(8192.0f);
     c.point_size_gran = c.line_width_gran = f2u(0.1f);
     c.sample_counts = 1;
+    c.max_cs_threads = 256, c.max_cs_size_x = 256, c.max_cs_size_y = 256, c.max_cs_size_z = 1;
+    c.max_cs_shared = 0, c.max_cs_storage_bufs = fp::kMaxRts;
 }
 
 uint32_t fmt_caps(FbDev*, PipeFmt f) {
@@ -61,7 +64,7 @@ uint32_t fmt_caps(FbDev*, PipeFmt f) {
 
 P::Shader* shader_create(FbDev* fb, const S::Module& ir) {
     Gr3d& g = gs();
-    if (ir.stage != S::Stage::kVertex && ir.stage != S::Stage::kFragment) {
+    if (ir.stage != S::Stage::kVertex && ir.stage != S::Stage::kFragment && ir.stage != S::Stage::kCompute) {
         pipe_decline(*fb, "shader stage");
         return nullptr;
     }
@@ -74,6 +77,19 @@ P::Shader* shader_create(FbDev* fb, const S::Module& ir) {
         for (size_t e = 0; o->ok && e < o->vp.exports.size(); ++e) {
             const vp::Export& x = o->vp.exports[e];
             if ((x.sem == S::Sem::kColor || x.sem == S::Sem::kBackColor) && !x.clamped) o->colors_clamped = false;
+        }
+    } else if (ir.stage == S::Stage::kCompute) {
+        o->ok = detail_cs::lower_compute_to_fs(ir, o->cs.fs_ir, o->cs, &o->why);
+        if (o->ok) {
+            Variant* v = usr::make<Variant>();
+            if (v) {
+                v->id = new_id(g);
+                v->ok = fp::compile(o->cs.fs_ir, v->key, v->prog, &v->why);
+                o->ok = v->ok, o->why = v->why;
+                if (!o->variants.push(v)) usr::destroy(v), o->ok = false;
+            } else {
+                o->ok = false;
+            }
         }
     } else {
         for (size_t i = 0; i < ir.code.size(); ++i) o->kills |= ir.code[i].op == S::Op::kKill;
@@ -117,6 +133,20 @@ bool draw_supported_hook(FbDev* fb, const P::State& st, const P::Draw& d) {
     uint32_t val = FbDev::kPipeNoReasonVal;
     if (!gs().drv->gr3d_on) return pipe_decline(*fb, "gr3d off");
     if (!draw_supported(gs(), st, d, &why, val)) return pipe_decline(*fb, why ? why : "draw", val);
+    return true;
+}
+
+bool dispatch_supported_hook(FbDev* fb, const P::State& st, const P::Dispatch& d) {
+    const char* why = nullptr;
+    uint32_t groups[3] = {};
+    if (!detail_cs::dispatch_validate(gs(), st, d, false, groups, &why))
+        return pipe_decline(*fb, why ? why : "dispatch");
+    return true;
+}
+
+bool dispatch_hook(FbDev* fb, P::State& st, const P::Dispatch& d) {
+    const char* why = nullptr;
+    if (!detail_cs::dispatch_run(gs(), st, d, &why)) return pipe_decline(*fb, why ? why : "dispatch");
     return true;
 }
 
@@ -448,6 +478,7 @@ void attach_gr3d(FbDev& fb, Driver& drv) {
     fb.pipe_caps = caps, fb.pipe_fmt_caps = fmt_caps;
     fb.pipe_shader_create = shader_create, fb.pipe_shader_destroy = shader_destroy;
     fb.pipe_draw = draw_hook, fb.pipe_draw_supported = draw_supported_hook, fb.pipe_clear = clear_hook;
+    fb.pipe_dispatch = dispatch_hook, fb.pipe_dispatch_supported = dispatch_supported_hook;
     fb.pipe_tex_size = tex_size, fb.pipe_tex_align = tex_align;
     fb.pipe_tex_write = tex_write, fb.pipe_tex_read = tex_read;
     fb.pipe_zs_size = zs_size, fb.pipe_zs_align = zs_align;

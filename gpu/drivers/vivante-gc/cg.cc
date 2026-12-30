@@ -190,12 +190,30 @@ private:
 };
 
 bool Cg::layout() {
-    const bool fs = _m.stage == sh::Stage::kFragment;
-    if (!fs && _m.stage != sh::Stage::kVertex) return fail("only vertex and fragment shaders");
+    const bool fs = _m.stage == sh::Stage::kFragment, cs = _m.stage == sh::Stage::kCompute;
+    if (!fs && !cs && _m.stage != sh::Stage::kVertex) return fail("only vertex, fragment and compute shaders");
+    if (cs && !_l.ints()) return fail("compute shaders before HALTI2");
+    if (cs && _m.shared_bytes > 16384) return fail("shared memory too large");
+    if (cs && !_m.outputs.empty()) return fail("compute shader outputs");
     if (!_s.in_reg.resize(_m.inputs.size()) || !_s.out_reg.resize(_m.outputs.size())) return fail("out of memory");
-    uint32_t regs = fs ? 1 : 0;
+    uint32_t regs = fs ? 1 : cs ? 2 : 0; // CS: t0 = local ID, t1 = workgroup ID
     for (uint32_t i = 0; i < _m.inputs.size(); ++i) {
         const sh::Io& io = _m.inputs[i];
+        if (cs) {
+            if (io.sem == sh::Sem::kLocalId) {
+                _s.in_reg[i] = 0;
+                continue;
+            }
+            if (io.sem == sh::Sem::kGroupId) {
+                _s.in_reg[i] = 1;
+                continue;
+            }
+            if (io.sem == sh::Sem::kNumGroups || io.sem == sh::Sem::kGlobalId || io.sem == sh::Sem::kLocalIndex) {
+                _s.in_reg[i] = static_cast<uint8_t>(regs++);
+                continue;
+            }
+            return fail("compute input");
+        }
         if (fs && io.sem == sh::Sem::kFragCoord) {
             _s.in_reg[i] = 0;
             continue;
@@ -273,12 +291,20 @@ bool Cg::layout() {
     };
     if (fs && ((_o.depth_clamp && !need(Shader::kDrvDepth, 0)) || (_o.depth_offset && !need(Shader::kDrvDepthOffset, 0))))
         return fail("out of memory");
+    if (cs) {
+        for (const sh::Io& io : _m.inputs) {
+            if (io.sem == sh::Sem::kNumGroups && !need(Shader::kDrvNumGroups, 0)) return fail("out of memory");
+            if ((io.sem == sh::Sem::kGlobalId || io.sem == sh::Sem::kLocalIndex) && !need(Shader::kDrvLocalSize, 0))
+                return fail("out of memory");
+        }
+    }
     for (const sh::Inst& in : _m.code) {
         if (sh::op_info(in.op).cls != sh::OpClass::kMem) continue;
-        if (in.op != sh::Op::kLdG && in.op != sh::Op::kStG && in.op != sh::Op::kAtomG)
+        const bool shared = cs && (in.op == sh::Op::kLdS || in.op == sh::Op::kStS || in.op == sh::Op::kAtomS);
+        if (!shared && in.op != sh::Op::kLdG && in.op != sh::Op::kStG && in.op != sh::Op::kAtomG)
             return fail("memory operation other than on a storage buffer");
         if (!_l.ints()) return fail("storage buffers before HALTI2");
-        if (!need(Shader::kDrvSbufAddr, in.unit)) return fail("out of memory");
+        if (!shared && !need(Shader::kDrvSbufAddr, in.unit)) return fail("out of memory");
     }
     const uint32_t base = fs ? 0 : _l.vs_sampler_base, units = fs ? _l.fs_units : _l.vs_units;
     for (const sh::Inst& in : _m.code) {
@@ -970,6 +996,11 @@ bool Cg::flow(const sh::Inst& in) {
     case sh::Op::kRet:
         branch(Cond::kTrue, Type::kF32, {}, kNoTarget);
         return _ret.push(pc) || fail("out of memory");
+    case sh::Op::kBarrier:
+    case sh::Op::kMemBar:
+        if (_m.stage != sh::Stage::kCompute) return fail("barrier outside compute");
+        emit(alu(Opc::kBarrier, Type::kF32, {}, {}, {}, {}));
+        return true;
     case sh::Op::kKill: {
         if (_m.stage != sh::Stage::kFragment) return fail("kill outside of a fragment shader");
         _s.kills = true;
@@ -1327,8 +1358,8 @@ bool Cg::txs(const sh::Inst& in, sh::TexTarget bt) {
     return true;
 }
 
-// LdG: LOAD of dwords x up to the highest one the mask takes, from the buffer's address plus s0.x (Mesa's load_ubo,
-// etnaviv_compiler_nir.c), into the destination where its mask has no holes from x, else through a scratch register
+// LdG / LdS: LOAD of dwords x up to the highest one the mask takes, from the buffer's address (or local memory 0)
+// plus s0.x, into the destination where its mask has no holes from x, else through a scratch register
 bool Cg::load(const sh::Inst& in) {
     if (!in.dst.mask) return true;
     Dst d;
@@ -1336,29 +1367,31 @@ bool Cg::load(const sh::Inst& in) {
     uint8_t m = 0;
     for (uint32_t c = 0; c < 4; ++c)
         if (in.dst.mask >> c & 1) m = static_cast<uint8_t>((2u << c) - 1);
-    const bool direct = m == in.dst.mask;
+    const bool direct = m == in.dst.mask, local = in.op == sh::Op::kLdS;
     const uint32_t t = direct ? d.reg : scratch();
-    const Src base = with_swz(drv_src(Shader::kDrvSbufAddr, in.unit), isa::swiz_rep(0));
+    const Src base = local ? konst(0) : with_swz(drv_src(Shader::kDrvSbufAddr, in.unit), isa::swiz_rep(0));
     Src a = opnd(in.src[0], false);
     a = with_swz(a, rep_of(a.swz, 0));
-    emit(alu(Opc::kLoad, Type::kU32, isa::temp_dst(t, m), a, base, {}));
+    Inst ld = alu(Opc::kLoad, Type::kU32, isa::temp_dst(t, m), a, base, {});
+    ld.local = local;
+    emit(ld);
     if (!direct) emit(alu(Opc::kMov, Type::kU32, d, {}, {}, isa::temp(t)));
     return !_err;
 }
 
-// StG: STORE of the components in the mask, dword c at the buffer's address plus s0.x plus 4c (Mesa's xfb stores:
-// src0 the base, src1 the offset, src2 the data, DENORM); fragment shaders skip helper pixels (SKPHP, the blob's)
+// StG / StS: STORE of the components in the mask, dword c at the buffer's address (or local memory 0) plus s0.x plus 4c
 bool Cg::store(const sh::Inst& in) {
     if (!in.dst.mask) return true;
+    const bool local = in.op == sh::Op::kStS;
     Src a = opnd(in.src[0], false);
-    Inst st = alu(Opc::kStore, Type::kU32, {}, with_swz(drv_src(Shader::kDrvSbufAddr, in.unit), isa::swiz_rep(0)),
-                  with_swz(a, rep_of(a.swz, 0)), opnd(in.src[1], false));
-    st.dst.mask = in.dst.mask, st.denorm = true, st.skphp = _m.stage == sh::Stage::kFragment;
+    const Src base = local ? konst(0) : with_swz(drv_src(Shader::kDrvSbufAddr, in.unit), isa::swiz_rep(0));
+    Inst st = alu(Opc::kStore, Type::kU32, {}, base, with_swz(a, rep_of(a.swz, 0)), opnd(in.src[1], false));
+    st.dst.mask = in.dst.mask, st.denorm = true, st.local = local, st.skphp = _m.stage == sh::Stage::kFragment;
     emit(st);
     return !_err;
 }
 
-// AtomG: the old dword to one component, any as in the blob's code (src0 the base, src1 the offset, src2.x the
+// AtomG / AtomS: the old dword to one component, any as in the blob's code (src0 the base, src1 the offset, src2.x the
 // operand); compare-exchange takes the comparand in src2.x and the new value in src2.y (UNVERIFIED)
 bool Cg::atomic(const sh::Inst& in) {
     static constexpr Opc kOpc[] = {Opc::kAtomicAdd, Opc::kAtomicMin, Opc::kAtomicMax, Opc::kAtomicMin, Opc::kAtomicMax,
@@ -1366,6 +1399,7 @@ bool Cg::atomic(const sh::Inst& in) {
     const uint32_t k = static_cast<uint32_t>(in.atom);
     if (k >= sizeof kOpc / sizeof kOpc[0]) return fail("atomic operation");
     const bool sgn = in.atom == sh::AtomOp::kIMin || in.atom == sh::AtomOp::kIMax;
+    const bool local = in.op == sh::Op::kAtomS;
     Dst d;
     if (in.dst.file != sh::File::kNone && in.dst.mask && !dst(in.dst, d)) return false;
     const uint8_t m = in.dst.file != sh::File::kNone ? in.dst.mask : 0;
@@ -1380,9 +1414,10 @@ bool Cg::atomic(const sh::Inst& in) {
         emit(alu(Opc::kMov, Type::kU32, isa::temp_dst(p, 0x2), {}, {}, v));
         v = isa::temp(p, isa::swiz(0, 1, 1, 1));
     }
+    const Src base = local ? konst(0) : with_swz(drv_src(Shader::kDrvSbufAddr, in.unit), isa::swiz_rep(0));
     Inst at = alu(kOpc[k], sgn ? Type::kS32 : Type::kU32, isa::temp_dst(t, direct ? m : 0x1),
-                  with_swz(drv_src(Shader::kDrvSbufAddr, in.unit), isa::swiz_rep(0)), with_swz(a, rep_of(a.swz, 0)), v);
-    at.skphp = _m.stage == sh::Stage::kFragment;
+                  base, with_swz(a, rep_of(a.swz, 0)), v);
+    at.local = local, at.skphp = _m.stage == sh::Stage::kFragment;
     emit(at);
     if (!direct && m) emit(alu(Opc::kMov, Type::kU32, d, {}, {}, isa::temp(t, isa::swiz_rep(0))));
     return !_err;
@@ -1416,9 +1451,9 @@ bool Cg::inst(const sh::Inst& in) {
 
 bool Cg::inst_body(const sh::Inst& in, sh::OpClass cls) {
     if (cls == sh::OpClass::kTex) return tex(in);
-    if (in.op == sh::Op::kLdG) return load(in);
-    if (in.op == sh::Op::kStG) return store(in);
-    if (in.op == sh::Op::kAtomG) return atomic(in);
+    if (in.op == sh::Op::kLdG || in.op == sh::Op::kLdS) return load(in);
+    if (in.op == sh::Op::kStG || in.op == sh::Op::kStS) return store(in);
+    if (in.op == sh::Op::kAtomG || in.op == sh::Op::kAtomS) return atomic(in);
     if (cls != sh::OpClass::kF && cls != sh::OpClass::kI && cls != sh::OpClass::kAny) return fail("operation class");
     if (sh::is_interp(in.op) || in.op == sh::Op::kVoteAny) return fail("operation");
     if (!in.dst.mask) return true;
@@ -1444,6 +1479,10 @@ const char* Cg::run() {
     if (to_end && !_code.push(Inst{})) return "out of memory";
     if (_err) return _err;
     _s.stage = _m.stage;
+    if (_m.stage == sh::Stage::kCompute) {
+        for (uint32_t i = 0; i < 3; ++i) _s.local_size[i] = _m.local_size[i] ? _m.local_size[i] : 1u;
+        _s.shared_bytes = _m.shared_bytes;
+    }
     _s.temps = _scr_base + _scr_max;
     _s.uniforms = _s.imm_base + static_cast<uint32_t>((_s.imm.size() + 3) / 4);
     if (_s.temps > _l.temps || _s.temps > 128) return "too many temps";
@@ -1457,6 +1496,29 @@ const char* Cg::run() {
 // Input fixups: zero registers, vertex and instance id to integers, the front face to a boolean, two-sided colour
 void Cg::prologue() {
     for (uint32_t z : _zeros) emit(alu(Opc::kMov, ftype(), isa::temp_dst(z), {}, {}, konst(0)));
+    if (_m.stage == sh::Stage::kCompute) {
+        for (uint32_t i = 0; i < _m.inputs.size(); ++i) {
+            const uint8_t r = _s.in_reg[i];
+            if (_m.inputs[i].sem == sh::Sem::kNumGroups) {
+                emit(alu(Opc::kMov, Type::kU32, isa::temp_dst(r, 0x7), {}, {}, drv_src(Shader::kDrvNumGroups, 0)));
+            } else if (_m.inputs[i].sem == sh::Sem::kGlobalId) {
+                const Src lsz = drv_src(Shader::kDrvLocalSize, 0);
+                imul(isa::temp_dst(r, 0x7), isa::temp(1), lsz);
+                emit(alu(Opc::kAdd, Type::kU32, isa::temp_dst(r, 0x7), isa::temp(r), {}, isa::temp(0)));
+            } else if (_m.inputs[i].sem == sh::Sem::kLocalIndex) {
+                const Src lsz = drv_src(Shader::kDrvLocalSize, 0);
+                const uint32_t t = scratch();
+                // t.x = local.z * (lx * ly), r.x = local.y * lx + local.x + t.x
+                imul(isa::temp_dst(t, 0x1), isa::temp(0, isa::swiz_rep(2)), with_swz(lsz, isa::swiz_rep(3)));
+                imul(isa::temp_dst(r, 0x1), isa::temp(0, isa::swiz_rep(1)), with_swz(lsz, isa::swiz_rep(0)));
+                emit(alu(Opc::kAdd, Type::kU32, isa::temp_dst(r, 0x1), isa::temp(r, isa::swiz_rep(0)), {},
+                         isa::temp(0, isa::swiz_rep(0))));
+                emit(alu(Opc::kAdd, Type::kU32, isa::temp_dst(r, 0x1), isa::temp(r, isa::swiz_rep(0)), {},
+                         isa::temp(t, isa::swiz_rep(0))));
+            }
+        }
+        return;
+    }
     for (uint32_t i = 0; i < _m.inputs.size(); ++i)
         if (_m.stage == sh::Stage::kVertex && (_m.inputs[i].sem == sh::Sem::kVertexId || _m.inputs[i].sem == sh::Sem::kInstanceId))
             emit(alu(Opc::kF2i, Type::kS32, isa::temp_dst(_s.in_reg[i], 0x1), isa::temp(_s.in_reg[i]), {}, {}));
