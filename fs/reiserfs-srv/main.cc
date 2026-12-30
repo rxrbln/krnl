@@ -128,7 +128,7 @@ int32_t run_ctl_command(Tree& tree, const usr::Client& who, OpenFid& ctl, uint32
     size_t slen = words[1].len;
     skip_mount(tree.at, sub, slen);
     Walked at;
-    const int32_t st = usr::walk(tree, who, sub, slen, true, at);
+    const int32_t st = usr::walk_inside(tree, who, sub, slen, true, at);
     if (st < 0) return st;
 
     ctl.has_ctl_reply = false;

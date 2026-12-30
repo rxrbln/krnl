@@ -353,7 +353,9 @@ inline bool BtrfsFs::drop_last(TreeRoot& tree, uint32_t& left) {
 
     uint8_t* node = path.data();
     for (uint8_t level = tree.level;; --level, node += nodesize) {
-        uint8_t* const entry = node + kHeaderSize + size_t{rd_le32(node + kNodeCount) - 1u} * kKeyPtrSize;
+        const uint32_t ncnt = rd_le32(node + kNodeCount);
+        if (ncnt == 0 || kHeaderSize + uint64_t{ncnt} * kKeyPtrSize > nodesize) return abort_changes("unreadable tree");
+        uint8_t* const entry = node + kHeaderSize + size_t{ncnt - 1u} * kKeyPtrSize;
         const auto below = static_cast<uint8_t>(level - 1u);
         uint64_t at = rd_le64(entry + 17), refs = 1;
         bool full = false;

@@ -315,6 +315,7 @@ struct NfsClient {
     uint32_t recoveries = 0;
     uint32_t stale_replies = 0;
     uint32_t recov_status = 0; // SEQUENCE status of the last recovery
+    uint32_t recov_tries = 0;
     uint32_t delay_tries = 0, delays = 0;
     uint32_t rpc_count = 0;
     uint32_t tx_sleeps = 0, rx_sleeps = 0;
@@ -821,11 +822,15 @@ struct NfsClient {
             return call_compound(ring, enc, out_dec, out_status, out_res_ops);
         }
         delay_tries = 0;
-        if (had_seq && !recovering && session_lost(seq_st) && recover_session(ring, enc)) {
+        if (had_seq && !recovering && recov_tries < 2u && session_lost(seq_st) && recover_session(ring, enc)) {
             recov_status = seq_st;
+            ++recov_tries;
             seq_pending = true, seq_off = call_seq;
-            return call_compound(ring, enc, out_dec, out_status, out_res_ops);
+            const bool ok = call_compound(ring, enc, out_dec, out_status, out_res_ops);
+            recov_tries = 0;
+            return ok;
         }
+        recov_tries = 0;
         if (out_status) *out_status = cstatus;
         if (out_res_ops) *out_res_ops = nres;
         out_dec = dec;
@@ -1461,7 +1466,7 @@ struct NfsClient {
         if (!mounted) return false;
         uint64_t cookie = 0u;
         uint8_t cookieverf[8]{};
-        for (bool eof = false; !eof;) {
+        for (uint32_t pages = 0; pages < 4096u; ++pages) {
             XdrEnc enc = begin_compound(3u);
             put_sequence(enc);
             enc.put_u32(kOpPutFh);
@@ -1469,8 +1474,8 @@ struct NfsClient {
             enc.put_u32(kOpReadDir);
             enc.put_u64(cookie);
             enc.put_fixed(cookieverf, 8);
-            enc.put_u32(1024u);         // dircount
-            enc.put_u32(2048u);         // maxcount
+            enc.put_u32(16384u);        // dircount
+            enc.put_u32(32768u);        // maxcount
             enc.put_u32(1u);            // attr_request: one word
             enc.put_u32(kFattrTypeBit | kFattrRdattrErrorBit);
 
@@ -1498,10 +1503,11 @@ struct NfsClient {
                 got_entry = true;
                 if (nlen <= sizeof(name)) out.add(name, nlen, is_dir); // no path can name a longer one
             }
-            eof = dec.get_u32() != 0u;
+            const bool eof = dec.get_u32() != 0u;
             if (!dec.ok || (!eof && !got_entry)) return false;
+            if (eof) return true;
         }
-        return true;
+        return false;
     }
 
     // Why an operation on a path failed. last_status has to be 0 before it.

@@ -611,6 +611,14 @@ struct SmbClient {
         const uint8_t* rb = resp.data() + kSmb2HdrLen;
         server_sec_mode = abi::rd_le16(rb + 2u);
         dialect = abi::rd_le16(rb + 4u);
+        bool dialect_ok = false;
+        for (size_t i = 0; i < 4u; ++i) {
+            if (dialect == kDialects[i]) { dialect_ok = true; break; }
+        }
+        if (!dialect_ok) {
+            last_err = "bad_dialect";
+            return false;
+        }
         max_transact = abi::rd_le32(rb + 28u);
         max_read = abi::rd_le32(rb + 32u);
         max_write = abi::rd_le32(rb + 36u);
@@ -766,7 +774,8 @@ struct SmbClient {
         uint32_t st = 1u;
         if (!transact(ring, req, resp, &st)) { last_err = "sess1_tx"; return false; }
         session_id = abi::rd_le64(resp.data() + 40u);
-        if (st == kStatusSuccess) return true;
+        const bool require_auth = (username[0] != '\0') || want_sign || want_encrypt;
+        if (st == kStatusSuccess && !require_auth) return true;
         if (st != kStatusMoreProcessing || resp.size() < kSmb2HdrLen + 8u) {
             last_err = "sess1_st";
             return false;
@@ -788,7 +797,7 @@ struct SmbClient {
                     __builtin_memcpy(challenge, sec + i + 24u, 8u);
                     const uint16_t til = abi::rd_le16(sec + i + 40u);
                     const uint32_t tio = abi::rd_le32(sec + i + 44u);
-                    if (til > 0u && i + tio + til <= sec_len) {
+                    if (til > 0u && tio <= sec_len - i && til <= sec_len - i - tio) {
                         tinfo = sec + i + tio;
                         tinfo_len = til;
                     }
@@ -824,7 +833,7 @@ struct SmbClient {
             sess_flags = abi::rd_le16(resp2.data() + kSmb2HdrLen + 2u);
         }
         const bool is_guest = (username[0] == '\0') || ((sess_flags & (kSessFlagIsGuest | kSessFlagIsNull)) != 0u);
-        if (username[0] != '\0' && (sess_flags & (kSessFlagIsGuest | kSessFlagIsNull)) != 0u) {
+        if ((username[0] != '\0' || want_sign || want_encrypt) && is_guest) {
             last_err = "guest_downgrade";
             return false;
         }
@@ -1065,7 +1074,8 @@ struct SmbClient {
         if (!mounted) return false;
         const uint32_t out_len = (max_transact < 16384u) ? max_transact : 16384u;
 
-        for (bool first = true;; first = false) {
+        for (uint32_t page = 0; page < 4096u; ++page) {
+            const bool first = (page == 0u);
             usr::Vec<uint8_t> req, resp;
             if (!begin_smb2(req, kCmdQueryDirectory, 34u)) return false;
             uint8_t* b = req.data() + 4u + kSmb2HdrLen;
@@ -1110,6 +1120,7 @@ struct SmbClient {
                 off += next_off;
             }
         }
+        return false;
     }
 
     bool smb_stat_path(abi::IoRing& ring, const char* path, size_t plen,

@@ -227,11 +227,15 @@ struct LogReplay {
         fs.collect_extents(tree, ino, exts);
         if (exts.failed()) return fs.abort_changes("no memory");
         if (type == kExtentInline) {
-            return fs.punch_extents(tree, ino, exts, start, (start + rd_le64(raw.data() + 0x08) + mask) & ~mask) &&
+            const uint64_t ram_bytes = rd_le64(raw.data() + 0x08);
+            if (ram_bytes > ~uint64_t{0} - start || start + ram_bytes > ~uint64_t{0} - mask) return fs.abort_changes("invalid log");
+            return fs.punch_extents(tree, ino, exts, start, (start + ram_bytes + mask) & ~mask) &&
                    fs.change_item(tree, k, raw.data(), static_cast<uint32_t>(raw.size())) && touch(ino);
         }
         const Extent e{rd_le64(raw.data() + kExtentDiskBytenr), rd_le64(raw.data() + kExtentDiskBytes), false, 0};
         const uint64_t skip = rd_le64(raw.data() + kExtentOffset), len = rd_le64(raw.data() + kExtentBytes);
+        if (len > ~uint64_t{0} - start || e.len > ~uint64_t{0} - e.start) return fs.abort_changes("invalid log");
+        if (e.start != 0 && (skip > start || skip > e.len || len > e.len - skip)) return fs.abort_changes("invalid log");
         for (const BtrfsFs::OldExtent& o : exts) {
             if (o.file_off == start && o.type == type && __builtin_memcmp(o.raw, raw.data(), kExtentRegSize) == 0) return true;
         }
@@ -304,7 +308,7 @@ struct LogReplay {
 };
 
 // The nodes of the log are not in the extent tree, nor is the data that only the log refers to.
-inline bool BtrfsFs::reserve_log_nodes(uint64_t at, uint8_t level) {
+inline bool BtrfsFs::reserve_log_nodes(uint64_t at, uint8_t level, bool allow_sublog) {
     usr::Vec<uint8_t> node;
     if (level >= kMaxTreeLevel || !node.resize(nodesize) || !read_node(at, node.data()) || !verify_csum(csum_type, node.data(), nodesize) ||
         node[kNodeLevel] != level || rd_le64(node.data() + kNodeGeneration) != generation + 1u || !add_used_range(at, nodesize)) return false;
@@ -313,7 +317,7 @@ inline bool BtrfsFs::reserve_log_nodes(uint64_t at, uint8_t level) {
     for (uint32_t i = 0; i < n; ++i) {
         const uint8_t* const p = node.data() + kHeaderSize + size_t{i} * (level ? kKeyPtrSize : kItemSize);
         if (level != 0) {
-            if (!reserve_log_nodes(rd_le64(p + 17), static_cast<uint8_t>(level - 1u))) return false;
+            if (!reserve_log_nodes(rd_le64(p + 17), static_cast<uint8_t>(level - 1u), allow_sublog)) return false;
             continue;
         }
         const BtrfsKey k = read_key(p);
@@ -322,7 +326,7 @@ inline bool BtrfsFs::reserve_log_nodes(uint64_t at, uint8_t level) {
         const uint8_t* const data = node.data() + kHeaderSize + off;
         TreeRoot log{};
         if (k.objectid == kTreeLogObjectId && k.type == kKeyRootItem) {
-            if (!decode_root(k.objectid, data, size, &log) || !reserve_log_nodes(log.bytenr, log.level)) return false;
+            if (!allow_sublog || !decode_root(k.objectid, data, size, &log) || !reserve_log_nodes(log.bytenr, log.level, false)) return false;
         } else if (k.type == kKeyExtentData && size >= kExtentRegSize && data[kExtentType] != kExtentInline && rd_le64(data + kExtentDiskBytenr) != 0) {
             if (!add_used_range(rd_le64(data + kExtentDiskBytenr), rd_le64(data + kExtentDiskBytes))) return false;
         }
@@ -332,7 +336,7 @@ inline bool BtrfsFs::reserve_log_nodes(uint64_t at, uint8_t level) {
 
 inline bool BtrfsFs::reserve_log() {
     const uint64_t at = rd_le64(sb_raw + kSuperLogRoot);
-    return at == 0 || reserve_log_nodes(at, sb_raw[kSuperLogLevel]);
+    return at == 0 || reserve_log_nodes(at, sb_raw[kSuperLogLevel], true);
 }
 
 // All in one transaction, which ends with the log gone from the superblock. Before that the volume is as it was.

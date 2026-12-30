@@ -113,7 +113,9 @@ struct Iso9660Fs {
                 blocks = rd_le32(vd + 80);
                 sec_per_blk = lbs / 512u;
                 const uint8_t* rrec = vd + 156;
-                top.extent_lba = rd_le32(rrec + 2) + rrec[1];
+                const uint64_t root_lba = static_cast<uint64_t>(rd_le32(rrec + 2)) + rrec[1];
+                if (root_lba > UINT32_MAX) return false;
+                top.extent_lba = static_cast<uint32_t>(root_lba);
                 top.data_len   = rd_le32(rrec + 10);
                 top.is_dir     = true;
                 // The first record of the root describes itself, and where the Rock Ridge entries start.
@@ -134,9 +136,13 @@ struct Iso9660Fs {
     // Calls visit(record, block, offset) for each directory record until it returns other than 0, and returns that.
     // 0 at the end, -1 if the directory cannot be read.
     template <class Visit> int each_record(const IsoEntry& dir, Visit&& visit) {
-        for (uint64_t at = 0; at < dir.data_len; at += 2048u) {
-            const uint32_t lba = dir.extent_lba + static_cast<uint32_t>(at / 2048u);
-            const uint32_t lim = dir.data_len - at < 2048u ? static_cast<uint32_t>(dir.data_len - at) : 2048u;
+        constexpr uint64_t kMaxIsoDirBytes = 16ULL * 1024u * 1024u;
+        const uint64_t dir_lim = dir.data_len < kMaxIsoDirBytes ? dir.data_len : kMaxIsoDirBytes;
+        for (uint64_t at = 0; at < dir_lim; at += 2048u) {
+            const uint64_t lba64 = static_cast<uint64_t>(dir.extent_lba) + (at / 2048u);
+            if (lba64 > UINT32_MAX) return -1;
+            const uint32_t lba = static_cast<uint32_t>(lba64);
+            const uint32_t lim = dir_lim - at < 2048u ? static_cast<uint32_t>(dir_lim - at) : 2048u;
             for (uint32_t off = 0; off < lim;) {
                 const uint8_t* const blk = read_lba(lba); // may have left the cache since the last record
                 if (!blk) return -1;

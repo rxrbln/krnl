@@ -89,6 +89,8 @@ inline int32_t raw_handle_one(BlkDev* dev, abi::IoRing& ring, usr::ShmVaMap& shm
     if (msg.shm_offset > shm_size || msg.len > shm_size - msg.shm_offset) return abi::kErrInval;
 
     const uint64_t lba = msg.file_offset / ss;
+    const uint64_t nsec = msg.len / ss;
+    if (lba >= dev->sectors || nsec > dev->sectors - lba) return abi::kErrInval;
     bool done = false;
 
     if ((dev->io_direct_sg || dev->io_direct_batch) &&
@@ -107,7 +109,9 @@ inline int32_t raw_handle_one(BlkDev* dev, abi::IoRing& ring, usr::ShmVaMap& shm
                     DirectReq req{is_write, lba, segs[0].phys_addr, segs[0].byte_len, msg.req_id};
                     done = dev->io_direct_batch(dev, ring, &req, 1u);
                 }
-                if (!done) shm_cache.entry(msg.shm_id)->owner = msg.client_id;
+                if (!done) {
+                    if (auto* ent = shm_cache.entry(msg.shm_id)) ent->owner = msg.client_id;
+                }
                 blk_mb();
             }
         }
@@ -226,6 +230,8 @@ inline int32_t raw_handle_one(BlkDev* dev, abi::IoRing& ring, usr::ShmVaMap& shm
         size_t idx = 0;
         while (idx < nmsgs) {
             DirectReq breqs[detail::kRawMaxBatch]{};
+            uint32_t saved_shm_ids[detail::kRawMaxBatch]{};
+            uint32_t saved_owners[detail::kRawMaxBatch]{};
             size_t bcount = 0;
             if (dev->io_direct_batch && nmsgs - idx >= 2u) {
                 for (size_t j = idx; j < nmsgs; ++j) {
@@ -238,10 +244,15 @@ inline int32_t raw_handle_one(BlkDev* dev, abi::IoRing& ring, usr::ShmVaMap& shm
                         (m.shm_offset & ss_mask) != 0 || (is_write && !dev->write_sector)) {
                         break;
                     }
+                    const uint64_t lba = m.file_offset / ss;
+                    const uint64_t nsec = m.len / ss;
+                    if (lba >= dev->sectors || nsec > dev->sectors - lba) break;
                     if (m.shm_offset > detail::kRawMaxBytes || m.len > detail::kRawMaxBytes - m.shm_offset) break;
                     if (!shm_cache.find(m.shm_id)) shm_pins.erase(m.shm_id);
                     if (!shm_cache.map(ring, m.shm_id, 0)) break;
-                    const uint64_t shm_size = shm_cache.entry(m.shm_id)->size;
+                    auto* ent = shm_cache.entry(m.shm_id);
+                    if (!ent) break;
+                    const uint64_t shm_size = ent->size;
                     if (m.shm_offset > shm_size || m.len > shm_size - m.shm_offset) break;
                     const uint32_t need_pages = (m.shm_offset + m.len + detail::kRawPageBytes - 1u) / detail::kRawPageBytes;
                     const detail::RawShmPins* pins = detail::raw_resolve_pins(ring, shm_cache, shm_pins, m.shm_id, need_pages);
@@ -249,19 +260,22 @@ inline int32_t raw_handle_one(BlkDev* dev, abi::IoRing& ring, usr::ShmVaMap& shm
                     SgSeg segs[detail::kRawMaxPages]{};
                     if (detail::raw_build_sg(dev, pins, m.shm_offset, m.len, segs, detail::kRawMaxPages) != 1u) break;
 
-                    const uint64_t lba = m.file_offset / ss;
-                    const uint64_t nsec = m.len / ss;
                     bool conflict = false;
                     for (size_t k = 0; k < bcount; ++k) {
                         if (!is_write && !breqs[k].is_write) continue;
                         const uint64_t klba = breqs[k].sector;
                         const uint64_t knsec = breqs[k].byte_len / ss;
-                        if (lba < klba + knsec && klba < lba + nsec) {
+                        // Overflow-safe interval overlap check (both lba+nsec and klba+knsec <= dev->sectors).
+                        if (lba - klba < knsec || klba - lba < nsec) {
                             conflict = true;
                             break;
                         }
                     }
                     if (conflict) break;
+                    // Pin entry owner so subsequent shm_cache.map() calls in this batch cannot evict active DMA pages.
+                    saved_shm_ids[bcount] = m.shm_id;
+                    saved_owners[bcount] = ent->owner;
+                    if (ent->owner == 0u) ent->owner = 0xFFFFFFFFu;
                     breqs[bcount++] = DirectReq{is_write, lba, segs[0].phys_addr, segs[0].byte_len, m.req_id};
                 }
             }
@@ -270,16 +284,24 @@ inline int32_t raw_handle_one(BlkDev* dev, abi::IoRing& ring, usr::ShmVaMap& shm
                 blk_mb();
                 const bool ok = dev->io_direct_batch(dev, ring, breqs, bcount);
                 blk_mb();
+                for (size_t k = bcount; k-- > 0;) {
+                    if (auto* ent = shm_cache.entry(saved_shm_ids[k])) ent->owner = saved_owners[k];
+                }
                 for (size_t k = 0; k < bcount; ++k) {
                     const abi::IpcMsg& m = msgs[idx + k];
                     const int32_t rc = ok ? static_cast<int32_t>(m.len) : static_cast<int32_t>(abi::kErrIo);
-                    if (!ok) shm_cache.entry(m.shm_id)->owner = m.client_id;
+                    if (!ok) {
+                        if (auto* ent = shm_cache.entry(m.shm_id)) ent->owner = m.client_id;
+                    }
                     reply_ids[nreplies] = m.req_id;
                     reply_stats[nreplies] = static_cast<uint32_t>(rc);
                     ++nreplies;
                 }
                 idx += bcount;
                 continue;
+            }
+            for (size_t k = bcount; k-- > 0;) {
+                if (auto* ent = shm_cache.entry(saved_shm_ids[k])) ent->owner = saved_owners[k];
             }
 
             const abi::IpcMsg& m = msgs[idx];

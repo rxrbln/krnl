@@ -527,6 +527,7 @@ struct UdfFs {
 
             const uint32_t nblks = (ext_len + block_size - 1u) / block_size;
             if (nblks > 0) {
+                if (nblks > UINT32_MAX - cur_meta_lbn) return false;
                 if (!meta_extents.push(MetaExtent{cur_meta_lbn, ext_lbn, nblks, ext_part, ext_type != 0u})) {
                     return false;
                 }

@@ -2858,7 +2858,7 @@ struct BtrfsFs {
 
     // --- Log Tree, in log_replay.h ---
 
-    bool reserve_log_nodes(uint64_t at, uint8_t level);
+    bool reserve_log_nodes(uint64_t at, uint8_t level, bool allow_sublog = true);
     bool reserve_log();
     bool replay_log();
 

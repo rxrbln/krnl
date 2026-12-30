@@ -1075,7 +1075,9 @@ struct Ext2Fs {
                     run_len = ee_len - (lbn - ee_block);
                     if (unwritten) { phys = 0; return true; }
                     phys = start + (lbn - ee_block);
-                    return start != 0 && phys >= start;
+                    if (start == 0 || phys < start || phys >= blocks_count) return false;
+                    if (run_len > blocks_count - phys) run_len = static_cast<uint32_t>(blocks_count - phys);
+                    return true;
                 }
             }
             // Hole between entries[lo - 1] and entries[lo].
@@ -1280,7 +1282,8 @@ struct Ext2Fs {
     bool ext4_trim_node(uint32_t ino, const uint8_t ino_raw[128], uint8_t* node, uint32_t depth, uint32_t keep, uint64_t& released) {
         if (depth > 5u || !ext4_valid_node(node, depth, node == ino_raw + ext2::kInoBlock)) return false;
         uint32_t entries = rd_le16(node + ext2::kExtHdrEntries);
-        uint8_t child_buf[4096];
+        static uint8_t child_bufs[5][4096];
+        uint8_t* child_buf = depth ? child_bufs[depth - 1u] : nullptr;
         for (; entries > 0; --entries) {
             uint8_t* e = ext4_entry(node, entries - 1u);
             const uint32_t first = rd_le32(e + ext2::kExtBlock);
@@ -3156,6 +3159,15 @@ struct Ext2Fs {
         if ((rd_le16(raw + ext2::kInoMode) & ext2::kSIfmt) != ext2::kSIfreg ||
             !page_size || !msg.len || msg.len % page_size || start % page_size ||
             start + static_cast<uint64_t>(msg.len) - page_size >= size_of(raw)) return abi::kErrInval;
+        // Strip SUID/SGID on writable mmap by non-root callers, matching write()/ftruncate().
+        if (write && msg.client_uid != 0u) {
+            const uint16_t mode = rd_le16(raw + ext2::kInoMode);
+            const uint16_t stripped = usr::strip_suid_sgid(mode, msg.client_uid);
+            if (stripped != mode) {
+                wr_le16(raw + ext2::kInoMode, stripped);
+                if (!write_inode_ex(ino, raw)) return abi::kErrIo;
+            }
+        }
         if (!ids.reserve(msg.len / page_size)) return abi::kErrNoMem;
         uint64_t next = start;
         for (uint32_t j = 0; j < msg.len; j += page_size) {

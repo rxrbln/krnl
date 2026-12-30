@@ -442,7 +442,7 @@ struct ReiserFs {
             if (tlen == 0u || tlen > max_len || tlen + 2u > j_size) break;
             if (tid <= cur_id || mid < highest_mount) break;
 
-            const uint32_t c_off = (off + 1u + tlen) % j_size;
+            const uint32_t c_off = static_cast<uint32_t>((static_cast<uint64_t>(off) + 1u + tlen) % j_size);
             const uint64_t cblk = static_cast<uint64_t>(j_start) + c_off;
             if (!read_phys(cblk * blocksize, cmt.data(), blocksize)) break;
             if (rd_le32(cmt.data() + kJcTransId) != tid || rd_le32(cmt.data() + kJcLen) != tlen) break;

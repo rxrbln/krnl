@@ -819,6 +819,8 @@ struct OpenFid {
     bool writable;
     bool is_root;
     DirEntryLoc loc;
+    uint32_t last_clus_idx;
+    uint32_t last_clus;
 };
 
 constexpr uint32_t kCtlFid = 0x7FFFFFFFu; // above all open files
@@ -833,7 +835,11 @@ bool find_open(const DirEntryLoc& file, const DirEntryLoc* now = nullptr) {
     for (size_t i = 0; i < g_fids.size(); ++i) {
         OpenFid& f = g_fids[i];
         if (!f.used || f.is_root || f.loc.entry_sec != sec || f.loc.entry_off != off) continue;
-        if (now) f.loc = to;
+        if (now) {
+            f.loc = to;
+            f.last_clus_idx = 0;
+            f.last_clus = 0;
+        }
         found = true;
     }
     return found;
@@ -1132,6 +1138,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                         g_fids[slot].writable = (msg.file_offset & abi::kOpenWrite) != 0;
                         g_fids[slot].is_root = is_root;
                         g_fids[slot].loc = loc;
+                        g_fids[slot].last_clus_idx = 0;
+                        g_fids[slot].last_clus = 0;
                         reply_status = slot + 1;
                     }
                 }
@@ -1173,12 +1181,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                         size_t to_read = (foff < f.loc.size) ? (f.loc.size - foff) : 0u;
                         if (to_read > msg.len) to_read = msg.len;
                         size_t copied = 0;
+                        const uint32_t want_clus = foff / fs.clus_size;
                         uint32_t cur_clus = f.loc.first_clus;
-                        uint32_t skip_clus = foff / fs.clus_size;
+                        uint32_t clus_idx = 0;
+                        if (f.last_clus >= 2u && f.last_clus < fs.max_clus && want_clus >= f.last_clus_idx) {
+                            cur_clus = f.last_clus;
+                            clus_idx = f.last_clus_idx;
+                        }
                         uint32_t in_clus = foff % fs.clus_size;
-                        while (skip_clus > 0 && cur_clus >= 2u && cur_clus < fs.max_clus) {
+                        while (clus_idx < want_clus && cur_clus >= 2u && cur_clus < fs.max_clus) {
                             cur_clus = fs.fat_get(cur_clus);
-                            --skip_clus;
+                            ++clus_idx;
                         }
                         bool io_err = false;
                         while (copied < to_read && cur_clus >= 2u && cur_clus < fs.max_clus) {
@@ -1189,16 +1202,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                             const uint8_t* sp = fs.sec_get(fs.clus_to_sec(cur_clus) + sec_idx);
                             if (!sp) { io_err = true; break; }
                             if (dst) {
-                                for (size_t i = 0; i < chunk; ++i) {
-                                    dst[msg.shm_offset + copied + i] = static_cast<char>(sp[sec_off + i]);
-                                }
+                                __builtin_memcpy(dst + msg.shm_offset + copied, sp + sec_off, chunk);
                             }
                             copied += chunk;
                             in_clus += static_cast<uint32_t>(chunk);
                             if (in_clus >= fs.clus_size) {
                                 in_clus = 0;
                                 cur_clus = fs.fat_get(cur_clus);
+                                ++clus_idx;
                             }
+                        }
+                        if (!io_err && cur_clus >= 2u && cur_clus < fs.max_clus) {
+                            f.last_clus_idx = clus_idx;
+                            f.last_clus = cur_clus;
                         }
                         if (io_err) {
                             reply_status = abi::kErrIo;

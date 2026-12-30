@@ -244,7 +244,7 @@ struct SquashFs {
         slot.valid = false;
         size_t decoded = 0u;
         if (!decompress_payload(scratch_buf.data(), dsize, uncompressed,
-                                slot.data, kSqfsMetaBlockSize, &decoded)) {
+                                slot.data, kSqfsMetaBlockSize, &decoded) || decoded == 0u) {
             return nullptr;
         }
         slot.valid = true;
