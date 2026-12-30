@@ -88,6 +88,20 @@ struct VirtioTransport {
 
     bool is_modern_or_mmio() const { return bus == VirtioBus::kMmioV2 || bus == VirtioBus::kPciModern; }
 
+    // Byte order of the queues and the drivers' headers: little endian, with legacy devices the CPU's own.
+    template <typename T> T ord(T v) const {
+        if (!is_modern_or_mmio()) return v;
+        if constexpr (sizeof(T) == 8) return abi::cpu_to_le64(v);
+        else if constexpr (sizeof(T) == 4) return abi::cpu_to_le32(v);
+        else return abi::cpu_to_le16(v);
+    }
+    void describe(volatile VirtqDesc& d, uint64_t addr, uint32_t len, uint16_t flags = 0, uint16_t next = 0) const {
+        d.addr  = ord(addr);
+        d.len   = ord(len);
+        d.flags = ord(flags);
+        d.next  = ord(next);
+    }
+
     uint8_t status() const {
         switch (bus) {
         case VirtioBus::kMmioV2:        return static_cast<uint8_t>(mmio_r32(base + kVirtioMmioStatus));

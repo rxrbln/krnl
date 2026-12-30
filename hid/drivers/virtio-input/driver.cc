@@ -99,9 +99,9 @@ void vinp_poll_hw(HidDev* self, abi::IoRing& ring, const EventSink& sink) {
 
     bool reposted = false;
     usr::io_mb();
-    while (*used_idx_ptr != d->last_used_idx) {
+    while (d->io.ord(*used_idx_ptr) != d->last_used_idx) {
         const uint32_t slot = d->last_used_idx % d->qsz;
-        const uint32_t id = used_ring[slot].id;
+        const uint32_t id = d->io.ord(used_ring[slot].id);
         ++d->last_used_idx;
         if (id < d->qsz) {
             const auto* ev = reinterpret_cast<const volatile VirtioInputEvent*>(
@@ -110,14 +110,14 @@ void vinp_poll_hw(HidDev* self, abi::IoRing& ring, const EventSink& sink) {
             const uint16_t code = abi::le16_to_cpu(ev->code);
             const int32_t val = static_cast<int32_t>(abi::le32_to_cpu(ev->value));
             translate_evdev(d, type, code, val, sink);
-            avail_ring[d->avail_idx % d->qsz] = static_cast<uint16_t>(id);
+            avail_ring[d->avail_idx % d->qsz] = d->io.ord(static_cast<uint16_t>(id));
             ++d->avail_idx;
             reposted = true;
         }
     }
     if (reposted) {
         usr::io_mb();
-        *avail_idx_ptr = d->avail_idx;
+        *avail_idx_ptr = d->io.ord(d->avail_idx);
         usr::io_mb();
         d->io.notify(0, d->notify);
     }
@@ -172,15 +172,13 @@ void vinp_resume(HidDev* self, abi::IoRing&) {
     auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(d->dma_va + d->avail_off + 2);
     auto* avail_ring = reinterpret_cast<volatile uint16_t*>(d->dma_va + d->avail_off + 4);
     for (uint16_t i = 0; i < d->qsz; ++i) {
-        desc[i].addr  = d->dma_pa + d->ev_off + static_cast<uint64_t>(i) * sizeof(VirtioInputEvent);
-        desc[i].len   = sizeof(VirtioInputEvent);
-        desc[i].flags = kVringDescFWrite;
-        desc[i].next  = 0;
-        avail_ring[d->avail_idx % d->qsz] = i;
+        d->io.describe(desc[i], d->dma_pa + d->ev_off + static_cast<uint64_t>(i) * sizeof(VirtioInputEvent),
+                       sizeof(VirtioInputEvent), kVringDescFWrite);
+        avail_ring[d->avail_idx % d->qsz] = d->io.ord(i);
         ++d->avail_idx;
     }
     usr::io_mb();
-    *avail_idx_ptr = d->avail_idx;
+    *avail_idx_ptr = d->io.ord(d->avail_idx);
     usr::io_mb();
     d->io.notify(0, d->notify);
 }
@@ -211,15 +209,13 @@ HidDev* probe_virtio_input_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
     auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(d.dma_va + d.avail_off + 2);
     auto* avail_ring = reinterpret_cast<volatile uint16_t*>(d.dma_va + d.avail_off + 4);
     for (uint16_t i = 0; i < d.qsz; ++i) {
-        desc[i].addr  = d.dma_pa + d.ev_off + static_cast<uint64_t>(i) * sizeof(VirtioInputEvent);
-        desc[i].len   = sizeof(VirtioInputEvent);
-        desc[i].flags = kVringDescFWrite;
-        desc[i].next  = 0;
-        avail_ring[d.avail_idx % d.qsz] = i;
+        d.io.describe(desc[i], d.dma_pa + d.ev_off + static_cast<uint64_t>(i) * sizeof(VirtioInputEvent),
+                      sizeof(VirtioInputEvent), kVringDescFWrite);
+        avail_ring[d.avail_idx % d.qsz] = d.io.ord(i);
         ++d.avail_idx;
     }
     usr::io_mb();
-    *avail_idx_ptr = d.avail_idx;
+    *avail_idx_ptr = d.io.ord(d.avail_idx);
     usr::io_mb();
     d.io.notify(0, d.notify);
 
