@@ -146,7 +146,7 @@ constexpr uint8_t kUsseTestAluFadd = 0x00u;
 constexpr uint8_t kUsseTestAluAnd  = 0x30u;
 
 // Compiled SGX535 fragment shader output.
-constexpr uint32_t kMaxFragInsns = 384u;
+constexpr uint32_t kMaxFragInsns = 1024u;
 constexpr uint32_t kMaxFragSaDwords = 128u;
 constexpr uint32_t kMaxFragTexUnits = 4u;
 constexpr uint32_t kMaxDepTexUnits = 4u;
@@ -168,6 +168,7 @@ struct CompiledFrag {
     uint32_t ndep_tex = 0u;
     uint32_t dep_tex_unit[kMaxDepTexUnits]{};
     uint32_t dep_tex_sa[kMaxDepTexUnits]{};
+    uint32_t txl_unit_mask = 0u; // Sampler units sampled via Op::kTxl (LOD 0.0; requires nlevels == 1)
 
     // Optional constant buffer usage (mapped into sa0..sa[cb_vec4_count*4-1]),
     // followed by dependent texture descriptors in sa[dep_tex_sa[dt]..+2].

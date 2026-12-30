@@ -137,18 +137,18 @@ int32_t Server::ctl(const char* p, size_t n, bool root, uint32_t client_pid) {
         uint32_t idx = 0;
         while (at < n && p[at] >= '0' && p[at] <= '9') idx = idx * 10u + static_cast<uint32_t>(p[at++] - '0');
         if (at == 5 || idx >= _card_count) return abi::kErrInval;
-        _ctl_card = idx;
         if (at < n && p[at] == ' ') {
             ++at;
             if (at < n) {
-                _cards[_ctl_card].wake(_ring);
-                const int32_t r = _cards[_ctl_card].control(_ring, p + at, n - at, root, client_pid);
+                if (root) _ctl_card = idx;
+                const int32_t r = _cards[idx].control(_ring, p + at, n - at, root, client_pid);
                 return r < 0 ? r : static_cast<int32_t>(n);
             }
         }
+        if (!root) return abi::kErrPerm;
+        _ctl_card = idx;
         return static_cast<int32_t>(n);
     }
-    _cards[_ctl_card].wake(_ring);
     return _cards[_ctl_card].control(_ring, p, n, root, client_pid);
 }
 
@@ -215,7 +215,7 @@ int32_t Server::answer(const Endpoint& e, const abi::IpcMsg& msg) {
     }
     if (op != abi::OpCode::kWrite) return abi::kErrInval;
     switch (e.node) {
-    case Node::kControl: card.wake(_ring); return card.control(_ring, buf, msg.len, abi::client_root(msg), msg.client_id);
+    case Node::kControl: return card.control(_ring, buf, msg.len, abi::client_root(msg), msg.client_id);
     case Node::kCtl: return ctl(buf, msg.len, abi::client_root(msg), msg.client_id);
     case Node::kSeq:
         if (_seq_card < _card_count) _cards[_seq_card].wake(_ring);

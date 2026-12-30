@@ -128,7 +128,8 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
         return fail(2u, static_cast<uint32_t>(ir.outputs.size()));
     }
     if (!ir.images.empty() || !ir.sbufs.empty()) return fail(3u);
-    if (ir.temps > 22u) return fail(4u, ir.temps);
+    constexpr uint32_t kMaxIrTemps = 64u;
+    if (ir.temps > kMaxIrTemps) return fail(4u, ir.temps);
 
     // 1. Inspect inputs, copy-propagated texcoords, texture ops, kill/discard, and constant buffers.
     int color_in = -1;
@@ -137,13 +138,22 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
     uint32_t tex_in[kMaxFragTexUnits]{};
     uint32_t ndep_tex = 0u;
     uint32_t dep_tex_unit[kMaxDepTexUnits]{};
+    uint32_t txl_unit_mask = 0u;
     bool     tex_is_dep[kMaxFragInsns]{};
     int cb_buf = -1;
     uint32_t max_cb_idx = 0u;
     bool has_kill = false;
     bool has_deriv = false;
-    int temp_from_in[24];
-    for (uint32_t i = 0; i < 24u; ++i) temp_from_in[i] = -1;
+    int temp_from_in[kMaxIrTemps];
+    for (uint32_t i = 0; i < kMaxIrTemps; ++i) temp_from_in[i] = -1;
+
+    auto is_zero_imm_x = [&](const S::Src& s) -> bool {
+        if (s.file != S::File::kImm || s.rel != S::kNoRel) return false;
+        const uint8_t sw = S::swz_comp(s.swizzle, 0);
+        if (static_cast<size_t>(s.index) * 4u + sw >= ir.imm.size()) return false;
+        const uint32_t b = ir.imm[static_cast<size_t>(s.index) * 4u + sw];
+        return (b == 0x00000000u || b == 0x80000000u);
+    };
 
     auto note_src = [&](const S::Src& s) -> bool {
         if (s.rel != S::kNoRel) return false;
@@ -185,7 +195,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
         }
 
         // Track simple `mov rT, in[I]` for copy-propagated texcoords.
-        if (ins.dst.file == S::File::kTemp && ins.dst.index < 24u) {
+        if (ins.dst.file == S::File::kTemp && ins.dst.index < kMaxIrTemps) {
             if (ins.op == S::Op::kMov && !ins.dst.sat && ins.src[0].file == S::File::kInput &&
                 !ins.src[0].abs && !ins.src[0].neg && ins.src[0].rel == S::kNoRel &&
                 S::swz_comp(ins.src[0].swizzle, 0) == 0 && S::swz_comp(ins.src[0].swizzle, 1) == 1 &&
@@ -260,10 +270,19 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                 }
                 break;
             case S::Op::kTex:
-            case S::Op::kTxp: {
+            case S::Op::kTxp:
+            case S::Op::kTxl: {
                 const bool is_cube = (ins.target == S::TexTarget::kCube);
                 if ((ins.target != S::TexTarget::k2D && !is_cube) || S::has_tex_offset(ins)) {
                     return fail(7u, static_cast<uint32_t>(ins.target));
+                }
+                if (ins.op == S::Op::kTxl) {
+                    // Support explicit-LOD 0.0 lookups (e.g. textureLod(u_src, uv, 0.0)); pipe_ops.cc verifies
+                    // the bound texture is non-mipmapped (nlevels == 1) so SMP2D/TAG samples level 0 directly.
+                    if (!is_zero_imm_x(ins.src[1]) || ins.unit >= 32u) {
+                        return fail(13u, static_cast<uint32_t>(ins.op));
+                    }
+                    txl_unit_mask |= 1u << ins.unit;
                 }
                 if (ins.src[0].rel != S::kNoRel) {
                     return fail(8u, static_cast<uint32_t>(ins.src[0].file));
@@ -273,7 +292,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                     S::swz_comp(ins.src[0].swizzle, 0) == 0 && S::swz_comp(ins.src[0].swizzle, 1) == 1) {
                     if (ins.src[0].file == S::File::kInput) {
                         src_in = static_cast<int>(ins.src[0].index);
-                    } else if (ins.src[0].file == S::File::kTemp && ins.src[0].index < 24u) {
+                    } else if (ins.src[0].file == S::File::kTemp && ins.src[0].index < kMaxIrTemps) {
                         src_in = temp_from_in[ins.src[0].index];
                     }
                 }
@@ -336,7 +355,8 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
     };
     for (size_t i = 0; i < ir.code.size(); ++i) {
         const auto& ins = ir.code[i];
-        if ((ins.op == S::Op::kTex || ins.op == S::Op::kTxp) && !(i < kMaxFragInsns && tex_is_dep[i])) continue;
+        if ((ins.op == S::Op::kTex || ins.op == S::Op::kTxp || ins.op == S::Op::kTxl) &&
+            !(i < kMaxFragInsns && tex_is_dep[i])) continue;
         // Skip pure copy-prop moves of a texcoord input into a temp.
         if (ins.op == S::Op::kMov && ins.src[0].file == S::File::kInput && is_tex_input(ins.src[0].index)) {
             continue;
@@ -385,6 +405,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
         sa_cur            = max_cb_idx * 4u;
     }
     out.ndep_tex = ndep_tex;
+    out.txl_unit_mask = txl_unit_mask;
     for (uint32_t dt = 0; dt < ndep_tex; ++dt) {
         out.dep_tex_unit[dt] = dep_tex_unit[dt];
         out.dep_tex_sa[dt]   = sa_cur;
@@ -401,7 +422,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
     else if (has_kill) out.fast_bail = 0x02000000u;
     else if (ndep_tex > 0u || has_deriv) out.fast_bail = 0x05000000u | ndep_tex;
     else if (cb_buf >= 0) out.fast_bail = 0x03000000u | (max_cb_idx & 0xFFFFu);
-    else if (ntex == 0u || ntex > 3u) out.fast_bail = 0x04000000u | ntex;
+    else if (ntex == 0u || ntex > 3u || ir.temps > 24u) out.fast_bail = 0x04000000u | ntex;
     else {
         // Symbolic packed value: base expression + optional GL_DECAL layer (mix(base, tex[decal_slot], tex[decal_slot].a))
         // plus intermediate tags for mix() lowering: (tex - base), (tex - base)*tex.a, (1 - tex.a), base*(1 - tex.a), tex*tex.a.
@@ -537,7 +558,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
             if (ins.op == S::Op::kMov && ins.src[0].file == S::File::kInput && is_tex_input(ins.src[0].index)) {
                 continue;
             }
-            if (ins.op == S::Op::kTex || ins.op == S::Op::kTxp) {
+            if (ins.op == S::Op::kTex || ins.op == S::Op::kTxp || ins.op == S::Op::kTxl) {
                 uint32_t slot = 0u;
                 for (; slot < ntex; ++slot) {
                     if (tex_unit[slot] == ins.unit) break;
@@ -649,9 +670,10 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
              out_a.k == kPxTex2 || out_a.k == kPxTex0Color || out_a.k == kPxTex1Color ||
              out_a.k == kPxTex2Color || out_a.k == kPxTex0Tex1 || out_a.k == kPxTex0Tex1Color)) {
             CompiledFrag fast{};
-            fast.uses_color  = out.uses_color;
-            fast.color_input = out.color_input;
-            fast.ntex        = ntex;
+            fast.uses_color    = out.uses_color;
+            fast.color_input   = out.color_input;
+            fast.ntex          = ntex;
+            fast.txl_unit_mask = txl_unit_mask;
             for (uint32_t t = 0; t < ntex; ++t) {
                 fast.tex_unit[t]  = out.tex_unit[t];
                 fast.tex_input[t] = out.tex_input[t];
@@ -722,39 +744,170 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
         }
     }
 
-    // 2. Compact register layout in temporary bank r[]:
+    // 2. Per-scalar-channel liveness-based register allocation in temporary bank r[]:
     //   On the general float path, iterate kTexCoord / kGeneric inputs as 4 raw unclamped F32 floats
     //   in pa[0..3] (full IEEE-754 precision for GLSL varyings, negative KIL coords, dFdx/dFdy,
     //   and dependent UVs), while keeping kColor / kPointCoord on the proven packed U8888 pa[0] path!
     out.color_unpacked_f32 = (color_in >= 0) &&
                              (ir.inputs[color_in].sem == S::Sem::kTexCoord ||
                               ir.inputs[color_in].sem == S::Sem::kGeneric);
-    uint8_t temp_slot[24]{};
-    bool    temp_used[24]{};
-    for (size_t i = 0; i < ir.code.size(); ++i) {
-        const auto& ins = ir.code[i];
-        if (ins.op == S::Op::kNop || ins.op == S::Op::kRet) continue;
-        if (ins.op == S::Op::kMov && ins.src[0].file == S::File::kInput && is_tex_input(ins.src[0].index)) {
-            continue;
-        }
-        if (ins.dst.file == S::File::kTemp && ins.dst.index < 24u) temp_used[ins.dst.index] = true;
-        for (uint32_t k = 0; k < 3u; ++k) {
-            if (ins.src[k].file == S::File::kTemp && ins.src[k].index < 24u) {
-                temp_used[ins.src[k].index] = true;
-            }
-        }
-    }
-    uint32_t used_temps = 0u;
-    for (uint32_t t = 0; t < ir.temps && t < 24u; ++t) {
-        if (temp_used[t]) temp_slot[t] = static_cast<uint8_t>(used_temps++);
-    }
 
     const uint8_t r_out   = 0u;
     const uint8_t r_cin   = 4u;
     const uint8_t r_tex   = static_cast<uint8_t>((out.uses_color && !out.color_unpacked_f32) ? 8u : 4u);
     const uint8_t r_temps = static_cast<uint8_t>(r_tex + ntex * 4u);
-    const uint8_t r_kill  = static_cast<uint8_t>(r_temps + used_temps * 4u);
-    const uint8_t r_scr   = static_cast<uint8_t>(r_kill + (has_kill ? 1u : 0u));
+
+    constexpr uint32_t kMaxVirtScalars = kMaxIrTemps * 4u;
+    int32_t scalar_first[kMaxVirtScalars];
+    int32_t scalar_last[kMaxVirtScalars];
+    for (uint32_t v = 0u; v < kMaxVirtScalars; ++v) {
+        scalar_first[v] = -1;
+        scalar_last[v]  = -1;
+    }
+    auto touch_temp = [&](uint32_t t_idx, uint32_t comp, int32_t pc) {
+        if (t_idx >= kMaxIrTemps || comp >= 4u) return;
+        const uint32_t v = t_idx * 4u + comp;
+        if (scalar_first[v] < 0 || pc < scalar_first[v]) scalar_first[v] = pc;
+        if (pc > scalar_last[v]) scalar_last[v] = pc;
+    };
+
+    struct LoopSpan { int32_t start, end; };
+    LoopSpan loop_spans[32]{};
+    uint32_t nloop_spans = 0u;
+    int32_t  loop_open_stack[16]{};
+    uint32_t loop_open_sp = 0u;
+
+    for (size_t i = 0; i < ir.code.size(); ++i) {
+        const auto& ins = ir.code[i];
+        const int32_t pc = static_cast<int32_t>(i);
+        if (ins.op == S::Op::kNop || ins.op == S::Op::kRet) continue;
+        if (ins.op == S::Op::kLoop) {
+            if (loop_open_sp < 16u) loop_open_stack[loop_open_sp++] = pc;
+            continue;
+        }
+        if (ins.op == S::Op::kEndLoop) {
+            if (loop_open_sp > 0u) {
+                const int32_t ls = loop_open_stack[--loop_open_sp];
+                if (nloop_spans < 32u) loop_spans[nloop_spans++] = { ls, pc };
+            }
+            continue;
+        }
+        if (ins.op == S::Op::kMov && ins.src[0].file == S::File::kInput && is_tex_input(ins.src[0].index)) {
+            continue;
+        }
+        size_t endif_idx = 0u;
+        if (is_if_kill(i, endif_idx)) {
+            if (ins.src[0].file == S::File::kTemp) {
+                touch_temp(ins.src[0].index, S::swz_comp(ins.src[0].swizzle, 0), pc);
+            }
+            i = endif_idx;
+            continue;
+        }
+        if (ins.op == S::Op::kIf || ins.op == S::Op::kKill) {
+            if (ins.src[0].file == S::File::kTemp) {
+                touch_temp(ins.src[0].index, S::swz_comp(ins.src[0].swizzle, 0), pc);
+            }
+            continue;
+        }
+        if (ins.dst.file == S::File::kTemp) {
+            for (uint32_t c = 0; c < 4u; ++c) {
+                if ((ins.dst.mask >> c) & 1u) touch_temp(ins.dst.index, c, pc);
+            }
+        }
+        if (ins.op == S::Op::kTex || ins.op == S::Op::kTxp || ins.op == S::Op::kTxl) {
+            if (i < kMaxFragInsns && tex_is_dep[i] && ins.src[0].file == S::File::kTemp) {
+                const uint32_t coord_dim = (ins.target == S::TexTarget::kCube) ? 3u : 2u;
+                for (uint32_t cc = 0; cc < coord_dim; ++cc) {
+                    touch_temp(ins.src[0].index, S::swz_comp(ins.src[0].swizzle, cc), pc);
+                }
+                if (ins.op == S::Op::kTxp) {
+                    touch_temp(ins.src[0].index, S::swz_comp(ins.src[0].swizzle, 3), pc);
+                }
+            }
+            continue;
+        }
+        if (ins.op == S::Op::kDp2 || ins.op == S::Op::kDp3 || ins.op == S::Op::kDp4) {
+            const uint32_t ncomp = (ins.op == S::Op::kDp2) ? 2u : (ins.op == S::Op::kDp3 ? 3u : 4u);
+            for (uint32_t k = 0; k < 2u; ++k) {
+                if (ins.src[k].file != S::File::kTemp) continue;
+                for (uint32_t c = 0; c < ncomp; ++c) {
+                    touch_temp(ins.src[k].index, S::swz_comp(ins.src[k].swizzle, c), pc);
+                }
+            }
+            continue;
+        }
+        const uint32_t nsrcs = S::op_info(ins.op).srcs;
+        for (uint32_t k = 0; k < nsrcs && k < 3u; ++k) {
+            if (ins.src[k].file != S::File::kTemp) continue;
+            for (uint32_t c = 0; c < 4u; ++c) {
+                if ((ins.dst.mask >> c) & 1u) {
+                    touch_temp(ins.src[k].index, S::swz_comp(ins.src[k].swizzle, c), pc);
+                }
+            }
+        }
+    }
+
+    // Extend any scalar live range that overlaps a loop to cover the full enclosing loop(s).
+    for (uint32_t pass = 0u; pass < nloop_spans; ++pass) {
+        bool changed = false;
+        for (uint32_t li = 0u; li < nloop_spans; ++li) {
+            const int32_t ls = loop_spans[li].start;
+            const int32_t le = loop_spans[li].end;
+            for (uint32_t v = 0u; v < ir.temps * 4u; ++v) {
+                if (scalar_first[v] < 0) continue;
+                if (scalar_first[v] <= le && scalar_last[v] >= ls) {
+                    if (scalar_first[v] > ls) { scalar_first[v] = ls; changed = true; }
+                    if (scalar_last[v] < le)  { scalar_last[v]  = le; changed = true; }
+                }
+            }
+        }
+        if (!changed) break;
+    }
+
+    // Collect active virtual scalars and sort by start PC (insertion sort, freestanding).
+    uint16_t active_v[kMaxVirtScalars]{};
+    uint32_t nactive = 0u;
+    for (uint32_t v = 0u; v < ir.temps * 4u; ++v) {
+        if (scalar_first[v] >= 0) active_v[nactive++] = static_cast<uint16_t>(v);
+    }
+    for (uint32_t a = 1u; a < nactive; ++a) {
+        const uint16_t key = active_v[a];
+        const int32_t kf = scalar_first[key];
+        uint32_t b = a;
+        while (b > 0u && scalar_first[active_v[b - 1u]] > kf) {
+            active_v[b] = active_v[b - 1u];
+            --b;
+        }
+        active_v[b] = key;
+    }
+
+    // Linear-scan assign physical temp registers (strict end < start avoids same-insn reuse hazards).
+    uint8_t temp_reg[kMaxIrTemps][4]{};
+    int32_t slot_free_after[120];
+    for (uint32_t s = 0u; s < 120u; ++s) slot_free_after[s] = -1;
+    const uint32_t max_temp_slots = (r_temps + (has_kill ? 1u : 0u) + 12u <= 120u)
+                                        ? (120u - r_temps - (has_kill ? 1u : 0u) - 12u)
+                                        : 0u;
+    uint32_t used_temp_regs = 0u;
+    for (uint32_t a = 0u; a < nactive; ++a) {
+        const uint16_t v = active_v[a];
+        const int32_t f = scalar_first[v];
+        const int32_t l = scalar_last[v];
+        uint32_t chosen = max_temp_slots;
+        for (uint32_t s = 0u; s < max_temp_slots; ++s) {
+            if (slot_free_after[s] < f) {
+                chosen = s;
+                break;
+            }
+        }
+        if (chosen >= max_temp_slots) return fail(16u, r_temps + max_temp_slots);
+        slot_free_after[chosen] = l;
+        temp_reg[v / 4u][v & 3u] = static_cast<uint8_t>(r_temps + chosen);
+        if (chosen + 1u > used_temp_regs) used_temp_regs = chosen + 1u;
+    }
+
+    const uint8_t r_kill = static_cast<uint8_t>(r_temps + used_temp_regs);
+    const uint8_t r_scr  = static_cast<uint8_t>(r_kill + (has_kill ? 1u : 0u));
     if (static_cast<uint32_t>(r_scr) + 12u > 120u) return fail(16u, r_scr);
     out.ntemps = 4u; // Grown dynamically by append_insn() and emit_packed_epilogue()!
 
@@ -792,7 +945,8 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
     auto load_src_comp = [&](const S::Src& s, uint32_t c, uint8_t scr_reg, UsseOperand& opnd) -> bool {
         const uint8_t sw = S::swz_comp(s.swizzle, c);
         if (s.file == S::File::kTemp) {
-            opnd = reg(kUsseTemp, static_cast<uint8_t>(r_temps + temp_slot[s.index] * 4u + sw), s.neg ? 1u : 0u, s.abs ? 1u : 0u);
+            if (s.index >= kMaxIrTemps) return false;
+            opnd = reg(kUsseTemp, temp_reg[s.index][sw], s.neg ? 1u : 0u, s.abs ? 1u : 0u);
             return true;
         }
         if (s.file == S::File::kInput) {
@@ -839,13 +993,14 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
         return false;
     };
 
-    auto dst_reg_base = [&](const S::Dst& d, uint8_t& base) -> bool {
+    auto dst_reg_comp = [&](const S::Dst& d, uint32_t c, uint8_t& out_r) -> bool {
         if (d.file == S::File::kTemp) {
-            base = static_cast<uint8_t>(r_temps + temp_slot[d.index] * 4u);
+            if (d.index >= kMaxIrTemps) return false;
+            out_r = temp_reg[d.index][c];
             return true;
         }
         if (d.file == S::File::kOutput && d.index == 0u) {
-            base = r_out;
+            out_r = static_cast<uint8_t>(r_out + c);
             return true;
         }
         return false;
@@ -1043,10 +1198,12 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
 
         prev_was_br = false;
 
-        uint8_t dbase = 0u;
-        if (!dst_reg_base(ins.dst, dbase)) return fail(19u, static_cast<uint32_t>(ins.dst.file));
+        uint8_t dst_ch[4]{};
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            if (!dst_reg_comp(ins.dst, c, dst_ch[c])) return fail(19u, static_cast<uint32_t>(ins.dst.file));
+        }
 
-        if (ins.op == S::Op::kTex || ins.op == S::Op::kTxp) {
+        if (ins.op == S::Op::kTex || ins.op == S::Op::kTxp || ins.op == S::Op::kTxl) {
             if (i < kMaxFragInsns && tex_is_dep[i]) {
                 uint32_t dslot = 0u;
                 for (; dslot < ndep_tex; ++dslot) {
@@ -1142,17 +1299,22 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                 wdf.smp_drc = 0u;
                 if (!append_insn(out, wdf)) return fail(20u, 0x261u);
 
-                if (!emit_unpack_u8_to_f32(out, r_scr, r_raw, false, kUsseTemp)) {
-                    return fail(20u, 0x262u);
-                }
+                // Unpack only masked channels directly from r_raw into dst_ch[c] (saves 4-5 insns per fetch).
+                static constexpr uint8_t kBgraByteForCh[4] = { 2u, 1u, 0u, 3u };
                 for (uint32_t c = 0; c < 4u; ++c) {
                     if (!((ins.dst.mask >> c) & 1u)) continue;
-                    if (ins.dst.sat && !emit_sat_clamp(static_cast<uint8_t>(r_scr + c))) return fail(20u, 0x263u);
-                    UsseInsn mv{};
-                    mv.op = kUsseMov;
-                    mv.dst = reg(kUsseTemp, static_cast<uint8_t>(dbase + c));
-                    mv.src[1] = reg(kUsseTemp, static_cast<uint8_t>(r_scr + c));
-                    if (!emit_ir(mv)) return fail(21u, c);
+                    UsseInsn up{};
+                    up.op = kUsseUnpckF32U8;
+                    up.dst = reg(kUsseTemp, dst_ch[c]);
+                    up.src[1] = reg(kUsseTemp, r_raw);
+                    up.src[1].comp = kBgraByteForCh[c];
+                    up.src[2] = up.src[1];
+                    up.bytemask = 0xFu;
+                    up.scale = 1u;
+                    up.mask = 1u;
+                    up.skipinv = has_deriv ? 0u : 1u;
+                    if (!append_insn(out, up)) return fail(20u, 0x262u);
+                    if (ins.dst.sat && !emit_sat_clamp(dst_ch[c])) return fail(20u, 0x263u);
                 }
                 continue;
             }
@@ -1167,7 +1329,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                 if (!((ins.dst.mask >> c) & 1u)) continue;
                 UsseInsn mv{};
                 mv.op = kUsseMov;
-                mv.dst = reg(kUsseTemp, static_cast<uint8_t>(dbase + c));
+                mv.dst = reg(kUsseTemp, dst_ch[c]);
                 mv.src[1] = reg(kUsseTemp, static_cast<uint8_t>(tbase + c));
                 if (!emit_ir(mv)) return fail(21u, c);
             }
@@ -1204,17 +1366,43 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                 if (!((ins.dst.mask >> c) & 1u)) continue;
                 UsseInsn mv{};
                 mv.op = kUsseMov;
-                mv.dst = reg(kUsseTemp, static_cast<uint8_t>(dbase + c));
+                mv.dst = reg(kUsseTemp, dst_ch[c]);
                 mv.src[1] = reg(kUsseTemp, r_scr);
                 if (!emit_ir(mv)) return false;
             }
             continue;
         }
 
-        // Component-wise ops: compute into r_scr+0..3 first to avoid write-after-read hazards when dst == src.
+        // Check if component-wise writes can target dst_ch[c] directly without a cross-channel WAR hazard.
+        bool direct_dst = true;
+        {
+            const uint32_t nsrcs = S::op_info(ins.op).srcs;
+            uint8_t written_regs[4]{};
+            uint32_t nwritten = 0u;
+            for (uint32_t c = 0u; c < 4u && direct_dst; ++c) {
+                if (!((ins.dst.mask >> c) & 1u)) continue;
+                for (uint32_t k = 0u; k < nsrcs && k < 3u && direct_dst; ++k) {
+                    const auto& s = ins.src[k];
+                    const uint8_t sw = S::swz_comp(s.swizzle, c);
+                    uint8_t sr = 0xFFu;
+                    if (s.file == S::File::kTemp && s.index < kMaxIrTemps) sr = temp_reg[s.index][sw];
+                    else if (s.file == S::File::kOutput) sr = static_cast<uint8_t>(r_out + sw);
+                    else continue;
+                    for (uint32_t w = 0u; w < nwritten; ++w) {
+                        if (written_regs[w] == sr) {
+                            direct_dst = false;
+                            break;
+                        }
+                    }
+                }
+                written_regs[nwritten++] = dst_ch[c];
+            }
+        }
+
+        // Component-wise ops: write directly to dst_ch[c] when hazard-free, else compute via r_scr+0..3.
         for (uint32_t c = 0; c < 4u; ++c) {
             if (!((ins.dst.mask >> c) & 1u)) continue;
-            const uint8_t cdst = static_cast<uint8_t>(r_scr + c);
+            const uint8_t cdst = direct_dst ? dst_ch[c] : static_cast<uint8_t>(r_scr + c);
             UsseOperand s0{}, s1{}, s2{};
 
             auto ensure_s0_temp = [&](UsseOperand& opnd, uint8_t tmp_r) -> bool {
@@ -1241,7 +1429,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                         m.src[1] = reg(kUsseConst, kUsseCOne);
                         m.src[2] = reg(kUsseConst, kUsseCZero);
                         if (!emit_ir(m)) return false;
-                    } else {
+                    } else if (!(s0.bank == kUsseTemp && s0.num == cdst)) {
                         UsseInsn mv{};
                         mv.op = kUsseMov;
                         mv.dst = reg(kUsseTemp, cdst);
@@ -1602,14 +1790,16 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
             if (ins.dst.sat && !emit_sat_clamp(cdst)) return fail(29u, c);
         }
 
-        // Write back scratch results to destination channels.
-        for (uint32_t c = 0; c < 4u; ++c) {
-            if (!((ins.dst.mask >> c) & 1u)) continue;
-            UsseInsn mv{};
-            mv.op = kUsseMov;
-            mv.dst = reg(kUsseTemp, static_cast<uint8_t>(dbase + c));
-            mv.src[1] = reg(kUsseTemp, static_cast<uint8_t>(r_scr + c));
-            if (!emit_ir(mv)) return fail(30u, c);
+        // Write back scratch results to destination channels when scratch was required.
+        if (!direct_dst) {
+            for (uint32_t c = 0; c < 4u; ++c) {
+                if (!((ins.dst.mask >> c) & 1u)) continue;
+                UsseInsn mv{};
+                mv.op = kUsseMov;
+                mv.dst = reg(kUsseTemp, dst_ch[c]);
+                mv.src[1] = reg(kUsseTemp, static_cast<uint8_t>(r_scr + c));
+                if (!emit_ir(mv)) return fail(30u, c);
+            }
         }
     }
 

@@ -496,9 +496,16 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
     DrawTexUnit dep_tex_units[kMaxDepTexUnits]{};
     if (cf.ntex > 0u || cf.ndep_tex > 0u) {
         const uint64_t t_tex0 = dev_->time_us();
+        auto txl_has_mips = [&](uint32_t unit) -> bool {
+            if (unit >= 32u || (cf.txl_unit_mask & (1u << unit)) == 0u) return false;
+            const auto& tb = st.tex[1][unit];
+            return tb.samp.mip != abi::PipeMipFilter::kNone &&
+                   tb.tex.levels > tb.tex.base_level + 1u &&
+                   tb.tex.max_level > tb.tex.base_level;
+        };
         for (uint32_t t = 0; t < cf.ntex; ++t) {
             const uint32_t unit = cf.tex_unit[t];
-            if (unit >= P::kMaxUnits) {
+            if (unit >= P::kMaxUnits || txl_has_mips(unit)) {
                 prof_tex_us_ += dev_->time_us() - t_tex0;
                 return decline_clean();
             }
@@ -509,7 +516,7 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
         }
         for (uint32_t dt = 0; dt < cf.ndep_tex; ++dt) {
             const uint32_t unit = cf.dep_tex_unit[dt];
-            if (unit >= P::kMaxUnits) {
+            if (unit >= P::kMaxUnits || txl_has_mips(unit)) {
                 prof_tex_us_ += dev_->time_us() - t_tex0;
                 return decline_clean();
             }

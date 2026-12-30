@@ -164,7 +164,12 @@ public:
         if (!src_tex_) glGenTextures(1, &src_tex_);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, src_tex_);
-        if (unpack_row_len != 0) glPixelStorei(GL_UNPACK_ROW_LENGTH, unpack_row_len);
+        GLint prev_unpack_align = 4;
+        GLint prev_unpack_row_len = 0;
+        glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_unpack_align);
+        glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prev_unpack_row_len);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, unpack_row_len);
         if (src_w_ != src.width || src_h_ != src.height) {
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(src.width), static_cast<GLsizei>(src.height),
                          0, upload_fmt, gl_type, upload_ptr);
@@ -174,7 +179,8 @@ public:
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(src.width), static_cast<GLsizei>(src.height),
                             upload_fmt, gl_type, upload_ptr);
         }
-        if (unpack_row_len != 0) glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, prev_unpack_align);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, prev_unpack_row_len);
         return apply_gl(src_tex_, dst_tex_or_fbo, src.width, src.height, dst_w, dst_h, dst_x, dst_y, frame_index, flip_y);
     }
 

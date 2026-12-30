@@ -361,7 +361,7 @@ private:
                 for (uint32_t i = 0; i < n_samples; ++i) {
                     uint32_t q = 0, r = 0;
                     if (!br.read_unary(q) || !br.read_bits(param, r)) return false;
-                    if (q >= (1u << (32u - param))) return false;
+                    if (param > 0u && q >= (1u << (32u - param))) return false;
                     uint32_t u = (q << param) | r;
                     out[idx++] = (u & 1u) ? -static_cast<int32_t>((u >> 1) + 1u) : static_cast<int32_t>(u >> 1);
                 }

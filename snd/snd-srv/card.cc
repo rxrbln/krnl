@@ -174,8 +174,11 @@ uint32_t Card::tick(abi::IoRing& ring, usr::ShmVaMap& shm, uint64_t now) {
 void Card::suspend(abi::IoRing& ring, bool runtime) {
     if (_suspended) return;
     for (Output* o : _outputs) {
-        if (Stream* const d = o->direct()) d->run(false);
-        if (!o->free()) (void)o->stop(ring);
+        if (o->free()) continue;
+        Stream* const direct = o->direct();
+        for (Stream* s : _streams)
+            if (s == direct || (!direct && o->mixes(*s))) s->run(false);
+        (void)o->stop(ring);
     }
     if (_capture_open && drv->stop_capture) drv->stop_capture(drv, ring);
     if (drv->suspend) drv->suspend(drv, ring);
@@ -331,6 +334,7 @@ int32_t Card::control(abi::IoRing& ring, const char* p, size_t n, bool root, uin
     const auto is = [&](const char* word) { return begins(p, n, word) && (n == usr::cstr_len(word) || (n == usr::cstr_len(word) + 1u && p[n - 1] == '\n')); };
     // Non-root clients may only control their own audio stream; global card/DSP/driver controls require root.
     if (!root && !begins(p, n, "stream ")) return abi::kErrPerm;
+    if (!begins(p, n, "stream ")) wake(ring);
     if (begins(p, n, "input ") || begins(p, n, "boost ")) {
         if (!root) return abi::kErrPerm;
         if (_capture_open) return abi::kErrBusy;
@@ -439,6 +443,7 @@ int32_t Card::control(abi::IoRing& ring, const char* p, size_t n, bool root, uin
         Stream* const s = find(static_cast<uint32_t>(sid));
         if (!s) return abi::kErrNoEnt;
         if (!root && s->client() != client_pid) return abi::kErrPerm;
+        wake(ring);
         if (tok_eq(tcmd, lcmd, "gain")) {
             int32_t pct = 0;
             if (!parse_i32(tval, lval, pct) || pct < 0 || pct > 200) return abi::kErrInval;
