@@ -640,6 +640,8 @@ constexpr uint16_t kPciDevIntelG45         = 0x2E22u; // Intel G45/G43 (Gen4.5 G
 constexpr uint16_t kPciDevIntelG41         = 0x2E32u; // Intel G41 (Gen4.5 GMA X4500)
 constexpr uint16_t kPciDevIntelB43         = 0x2E42u; // Intel B43 (Gen4.5 GMA 4500)
 constexpr uint16_t kPciDevIntelB43Rev      = 0x2E92u; // Intel B43 rev (Gen4.5 GMA 4500)
+constexpr uint16_t kPciDevIntelIlkD        = 0x0042u; // Intel Ironlake Desktop (Gen5 HD Graphics)
+constexpr uint16_t kPciDevIntelIlkM        = 0x0046u; // Intel Ironlake Mobile (Gen5 HD Graphics)
 constexpr uint16_t kPciDevIntelPoulsbo     = 0x8108u; // Intel SCH US15W GMA 500 (Poulsbo / SGX535)
 constexpr uint16_t kPciDevIntelPoulsbo2    = 0x8109u; // Intel SCH US15W GMA 500 (Poulsbo / SGX535)
 constexpr uint16_t kPciDevAppleUniNorth    = 0x001Fu;
@@ -711,6 +713,8 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevIntelG41:
             case kPciDevIntelB43:
             case kPciDevIntelB43Rev:    return "intel-g45";
+            case kPciDevIntelIlkD:
+            case kPciDevIntelIlkM:      return "intel-ilk";
             case kPciDevIntelPoulsbo:
             case kPciDevIntelPoulsbo2:  return "intel-poulsbo";
             default: break;

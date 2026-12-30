@@ -20,6 +20,8 @@ namespace gpu::sw2d::jit {
 SpanFn lookup_or_compile(abi::CompOp, abi::Fmt2d, abi::Fmt2d, abi::Fmt2d, uint16_t) { return nullptr; }
 FillRowFn lookup_fill(uint8_t) { return nullptr; }
 CopyRowFn lookup_copy() { return nullptr; }
+HLerpFn lookup_hlerp(bool, bool) { return nullptr; }
+VBlendFn lookup_vblend(abi::CompOp, bool) { return nullptr; }
 
 } // namespace gpu::sw2d::jit
 

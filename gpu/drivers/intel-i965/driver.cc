@@ -1,4 +1,4 @@
-// intel-i965: probe and core glue
+// intel-i965: probe and core glue (Gen4 / Gen4.5 / Gen5 Ironlake)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -8,14 +8,18 @@ namespace fb::i965 {
 
 I965Dev g_i965{};
 
-
 uint32_t i965_gtt_count_valid_pages(const I965Dev* d, uint32_t max_pages) {
     if (!d || !d->gtt_enabled || d->gtt_va == 0 || d->gtt_max_entries == 0u) return 0u;
     const uint32_t limit = (max_pages < d->gtt_max_entries) ? max_pages : d->gtt_max_entries;
     uint32_t valid = 0u;
+    uint32_t prev_phys = 0u;
     for (uint32_t p = 0; p < limit; ++p) {
         const uint32_t pte = mmio_r32(d->gtt_va, static_cast<uintptr_t>(p) * 4u);
         if ((pte & kGttPteValid) == 0u) break;
+        const uint32_t phys = pte & 0xFFFFF000u;
+        // BIOS fills unused GTT slots above stolen RAM with a repeated scratch page.
+        if (p > 0u && phys == prev_phys && valid > 1u) return valid - 1u;
+        prev_phys = phys;
         ++valid;
     }
     return valid;
@@ -46,6 +50,12 @@ const char* i965_chip_name(uint16_t dev_id, I965Gen* out_gen) {
         case abi::kPciDevIntelB43Rev:
             *out_gen = I965Gen::kGen45;
             return "intel-x4500";
+        case abi::kPciDevIntelIlkD:
+            *out_gen = I965Gen::kGen5;
+            return "intel-ilk";
+        case abi::kPciDevIntelIlkM:
+            *out_gen = I965Gen::kGen5;
+            return "intel-ilk-m";
         default:
             *out_gen = I965Gen::kGen4;
             return "intel-i965";
@@ -67,10 +77,22 @@ bool i965_ring_init(I965Dev* d) {
     for (uint32_t i = 0; i < 1024u; ++i) hws[i] = 0u;
 
     w32(d, kRegHwsPga, d->dma_pa + kHwsOffset);
-    w32(d, kRegHwstam, ~kIrqUserInterrupt);
-    w32(d, kRegIir, 0xFFFFFFFFu);
-    w32(d, kRegImr, ~kIrqUserInterrupt);
-    w32(d, kRegIer, kIrqUserInterrupt);
+
+    if (i965_is_gen5(d->gen)) {
+        // Ironlake (Gen5) uses split North DE/GT interrupt registers; RCS user IRQ is GT bit 0.
+        w32(d, kRegHwstam, ~kGtIrqRcsUser);
+        w32(d, kRegImr, ~kGtIrqRcsUser);
+        w32(d, kRegGtIir, 0xFFFFFFFFu);
+        w32(d, kRegGtImr, ~kGtIrqRcsUser);
+        w32(d, kRegGtIer, kGtIrqRcsUser);
+        w32(d, kRegDeIir, 0xFFFFFFFFu);
+        w32(d, kRegDeIer, r32(d, kRegDeIer) | kDeIrqMaster);
+    } else {
+        w32(d, kRegHwstam, ~kIrqUserInterrupt);
+        w32(d, kRegIir, 0xFFFFFFFFu);
+        w32(d, kRegImr, ~kIrqUserInterrupt);
+        w32(d, kRegIer, kIrqUserInterrupt);
+    }
 
     w32(d, kRegPrb0Head, 0u);
     w32(d, kRegPrb0Tail, 0u);
@@ -109,8 +131,12 @@ void i965_wait_idle(FbDev* self) {
 
     const uint32_t seq = ++d->fence_seq;
     if (!i965_ring_wait_space(d, 10u)) return;
-    i965_ring_emit(d, kCmdPipeControl);
-    i965_ring_emit(d, (1u << 12) | (1u << 11) | (1u << 10) | (1u << 0)); // WC|IS|TC|DC flush
+
+    // Gen4/4.5/5 PIPE_CONTROL puts flush flags in DW0; DW1 is address, DW2-3 immediate data.
+    uint32_t pc_dw0 = kCmdPipeControl | kPipeCtrlWriteCacheFlush | kPipeCtrlInstCacheInval;
+    if (d->gen >= I965Gen::kGen45) pc_dw0 |= kPipeCtrlTexCacheFlush;
+    i965_ring_emit(d, pc_dw0);
+    i965_ring_emit(d, 0u);
     i965_ring_emit(d, 0u);
     i965_ring_emit(d, 0u);
     i965_ring_emit(d, kMiFlush);
@@ -123,7 +149,11 @@ void i965_wait_idle(FbDev* self) {
     auto* hws = reinterpret_cast<volatile uint32_t*>(d->dma_va + kHwsOffset);
     for (uint32_t spin = 0; spin < 2000000u; ++spin) {
         if (hws[kHwsFenceIdx] >= seq) {
-            w32(d, kRegIir, kIrqUserInterrupt);
+            if (i965_is_gen5(d->gen)) {
+                w32(d, kRegGtIir, kGtIrqRcsUser);
+            } else {
+                w32(d, kRegIir, kIrqUserInterrupt);
+            }
             return;
         }
         if (d->irq_claimed && spin == 4096u && d->ring) {
@@ -134,9 +164,57 @@ void i965_wait_idle(FbDev* self) {
     i965_ring_reset(d);
 }
 
-// --- KMS Modesetting (Pipe A / DPLL A / ADPA CRT / LVDS / SDVO / Plane A) ---
+// --- KMS Modesetting DPLL Divider Search (Gen4 / Gen4.5 / Gen5 Ironlake PCH) ---
 bool i965_calc_dpll(I965Gen gen, uint32_t target_khz, bool lvds, uint32_t* out_fp, uint32_t* out_dpll) {
-    // Refclk = 96 MHz. Gen4 VCO = 1400..2800 MHz, Gen4.5 (G4X) VCO = 1750..3500 MHz.
+    if (!out_fp || !out_dpll || target_khz == 0u) return false;
+
+    if (gen == I965Gen::kGen5) {
+        // Ironlake PCH DPLL: RefClk = 120 MHz, VCO = 1760..3510 MHz, N=1..5, M1=12..22, M2=5..9, M=79..127.
+        constexpr uint32_t kRefKhz = 120000u;
+        constexpr uint32_t kVcoMin = 1760000u;
+        constexpr uint32_t kVcoMax = 3510000u;
+        const uint32_t p2 = lvds ? 14u : ((target_khz > 225000u) ? 5u : 10u);
+        const uint32_t p1_min = lvds ? 2u : 1u;
+
+        uint32_t best_err = 0xFFFFFFFFu;
+        uint32_t best_n = 2u, best_m1 = 16u, best_m2 = 7u, best_p1 = 2u, best_m = 99u;
+
+        for (uint32_t n = 1u; n <= 5u; ++n) {
+            for (uint32_t m1 = 12u; m1 <= 22u; ++m1) {
+                for (uint32_t m2 = 5u; m2 <= 9u && m2 < m1; ++m2) {
+                    const uint32_t m = 5u * (m1 + 2u) + (m2 + 2u);
+                    if (m < 79u || m > 127u) continue;
+                    const uint32_t vco = static_cast<uint32_t>((uint64_t{kRefKhz} * m) / (n + 2u));
+                    if (vco < kVcoMin || vco > kVcoMax) continue;
+                    for (uint32_t p1 = p1_min; p1 <= 8u; ++p1) {
+                        const uint32_t clk = vco / (p1 * p2);
+                        const uint32_t err = (clk > target_khz) ? (clk - target_khz) : (target_khz - clk);
+                        if (err < best_err) {
+                            best_err = err;
+                            best_n = n;
+                            best_m1 = m1;
+                            best_m2 = m2;
+                            best_p1 = p1;
+                            best_m = m;
+                        }
+                    }
+                }
+            }
+        }
+        if (best_err == 0xFFFFFFFFu) return false;
+
+        uint32_t fp = ((best_n & 0x3Fu) << 16) | ((best_m1 & 0x3Fu) << 8) | (best_m2 & 0x3Fu);
+        if (best_m < 21u * (best_n + 2u)) fp |= kFpCbTune;
+        *out_fp = fp;
+
+        const uint32_t p1_mask = 1u << (best_p1 - 1u);
+        const uint32_t p2_bits = (p2 == 5u) ? (1u << 24) : 0u;
+        const uint32_t dpll_mode = lvds ? kDpllModeLvds : kDpllModeDacSerial;
+        *out_dpll = kDpllVcoEnable | dpll_mode | p2_bits | (p1_mask << 16) | p1_mask;
+        return true;
+    }
+
+    // Gen4 / Gen4.5 GMCH DPLL: Refclk = 96 MHz. Gen4 VCO = 1400..2800 MHz, Gen4.5 (G4X) VCO = 1750..3500 MHz.
     const uint32_t vco_min = (gen == I965Gen::kGen45) ? 1750000u : 1400000u;
     const uint32_t vco_max = (gen == I965Gen::kGen45) ? 3500000u : 2800000u;
     const uint32_t p2 = (target_khz < 200000u) ? 10u : 5u;
@@ -196,8 +274,9 @@ FbDev* probe_intel_i965_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     constexpr size_t kDefaultVramBytes = 32u * 1024u * 1024u;
 
     // Verify GTT enable status via PGETBL_CTL and clamp usable VRAM if readable GTT has <32 MiB valid.
-    d.gtt_enabled = (r32(&d, kRegPgetblCtl) & kPgetblEnabled) != 0u;
-    const uintptr_t gtt_off = (d.gen == I965Gen::kGen45) ? kGttMmioOffGen45 : kGttMmioOffGen4;
+    // On Ironlake (Gen5), GTT lives at +2 MiB inside BAR0 (same offset as Gen4.5) and is always active.
+    const uintptr_t gtt_off = i965_gtt_mmio_offset(d.gen);
+    d.gtt_enabled = ((r32(&d, kRegPgetblCtl) & kPgetblEnabled) != 0u) || i965_is_gen5(d.gen);
     {
         const uintptr_t mapped_bar0 = static_cast<uintptr_t>(pinfo.bar[0].map_size);
         if (mapped_bar0 > gtt_off) {
@@ -219,10 +298,17 @@ FbDev* probe_intel_i965_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         }
     }
 
-    // Record BIOS-active LVDS / SDVO / HDMI outputs.
-    d.lvds_active  = (r32(&d, kRegLvds) & kLvdsPortEn) != 0u;
-    d.sdvob_active = (r32(&d, kRegSdvob) & (kSdvoEnable | kSdvoDetected)) != 0u;
-    d.sdvoc_active = (r32(&d, kRegSdvoc) & (kSdvoEnable | kSdvoDetected)) != 0u;
+    // Record BIOS-active outputs (PCH south display on Gen5 Ironlake, integrated GMCH on Gen4/4.5).
+    if (i965_is_gen5(d.gen)) {
+        d.lvds_active   = (r32(&d, kRegPchLvds) & (kLvdsPortEn | kLvdsDetected)) != 0u;
+        d.hdmi_b_active = (r32(&d, kRegPchHdmiB) & (kSdvoEnable | kSdvoDetected)) != 0u;
+        d.hdmi_c_active = (r32(&d, kRegPchHdmiC) & (kSdvoEnable | kSdvoDetected)) != 0u;
+        d.hdmi_d_active = (r32(&d, kRegPchHdmiD) & (kSdvoEnable | kSdvoDetected)) != 0u;
+    } else {
+        d.lvds_active  = (r32(&d, kRegLvds) & kLvdsPortEn) != 0u;
+        d.sdvob_active = (r32(&d, kRegSdvob) & (kSdvoEnable | kSdvoDetected)) != 0u;
+        d.sdvoc_active = (r32(&d, kRegSdvoc) & (kSdvoEnable | kSdvoDetected)) != 0u;
+    }
 
     const uint32_t tail_base = static_cast<uint32_t>(total_vram_bytes - kTailReserveBytes);
     const uintptr_t gmadr_va = abi::pci_bar_va(pinfo, 2);
@@ -234,18 +320,24 @@ FbDev* probe_intel_i965_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.pixels      = reinterpret_cast<volatile uint32_t*>(gmadr_va);
     d.base.vram_bytes  = tail_base;
 
-    d.ring_gtt_off   = tail_base + kRingOffRel;
-    d.ring_va        = gmadr_va + d.ring_gtt_off;
-    d.cursor_gtt_off = tail_base + kCursorOffRel;
+    d.inst_pool_gtt_off  = tail_base + kInstPoolOffRel;
+    d.inst_pool_va       = gmadr_va + d.inst_pool_gtt_off;
+    d.state_pool_gtt_off = tail_base + kStatePoolOffRel;
+    d.state_pool_va      = gmadr_va + d.state_pool_gtt_off;
+    d.scratch_gtt_off    = tail_base + kScratchOffRel;
+    d.scratch_va         = gmadr_va + d.scratch_gtt_off;
+    d.ring_gtt_off       = tail_base + kRingOffRel;
+    d.ring_va            = gmadr_va + d.ring_gtt_off;
+    d.cursor_gtt_off     = tail_base + kCursorOffRel;
 
-    d.base.hw_fill_rect            = i965_hw_fill_rect;
-    d.base.hw_blit_2d              = i965_hw_blit_2d;
-    d.base.hw_blit_mono1bpp        = i965_hw_blit_mono1bpp;
-    d.base.hw_set_mode             = i965_hw_set_mode;
-    d.base.hw_set_scanout          = i965_hw_set_scanout;
-    d.base.hw_wait_idle            = i965_wait_idle;
-    d.base.hw_cursor_set           = i965_hw_cursor_set;
-    d.base.hw_cursor_move          = i965_hw_cursor_move;
+    d.base.hw_fill_rect     = i965_hw_fill_rect;
+    d.base.hw_blit_2d       = i965_hw_blit_2d;
+    d.base.hw_blit_mono1bpp = i965_hw_blit_mono1bpp;
+    d.base.hw_set_mode      = i965_hw_set_mode;
+    d.base.hw_set_scanout   = i965_hw_set_scanout;
+    d.base.hw_wait_idle     = i965_wait_idle;
+    d.base.hw_cursor_set    = i965_hw_cursor_set;
+    d.base.hw_cursor_move   = i965_hw_cursor_move;
 
     if (pinfo.irq != 0u) {
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 143)) == 0) {
@@ -260,7 +352,9 @@ FbDev* probe_intel_i965_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0 && dma_va != 0 && dma_pa + kDmaTotalBytes <= 0x100000000ULL) {
         d.dma_va = static_cast<uintptr_t>(dma_va);
         d.dma_pa = static_cast<uint32_t>(dma_pa);
-        (void)i965_ring_init(&d);
+        if (i965_ring_init(&d)) {
+            i965_attach_3d(&d);
+        }
     }
 
     abi::FbBootInfo binfo{};
@@ -276,12 +370,14 @@ FbDev* probe_intel_i965_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         return &d.base;
     }
 
-    // Probe monitor EDID over I2C DDC (GPIOA CRT / GPIOB LVDS/DVI) and pick initial mode.
+    // Probe monitor EDID over I2C DDC (PCH GPIO on Gen5, GMCH GPIO on Gen4/4.5) and pick initial mode.
+    const uintptr_t gpio_crt  = i965_is_gen5(d.gen) ? kRegPchGpioA : kRegGpioA;
+    const uintptr_t gpio_lvds = i965_is_gen5(d.gen) ? kRegPchGpioB : kRegGpioB;
     static EdidModeInfo s_i965_edid{};
     s_i965_edid = EdidModeInfo{};
     const bool got_edid = d.lvds_active
-        ? (i965_probe_edid_gpio(&d, kRegGpioB, &s_i965_edid) || i965_probe_edid_gpio(&d, kRegGpioA, &s_i965_edid))
-        : (i965_probe_edid_gpio(&d, kRegGpioA, &s_i965_edid) || i965_probe_edid_gpio(&d, kRegGpioB, &s_i965_edid));
+        ? (i965_probe_edid_gpio(&d, gpio_lvds, &s_i965_edid) || i965_probe_edid_gpio(&d, gpio_crt, &s_i965_edid))
+        : (i965_probe_edid_gpio(&d, gpio_crt, &s_i965_edid) || i965_probe_edid_gpio(&d, gpio_lvds, &s_i965_edid));
     uint32_t init_w = 1024u, init_h = 768u;
     if (got_edid) {
         d.base.edid_data = s_i965_edid.raw;

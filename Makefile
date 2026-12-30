@@ -3743,6 +3743,8 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_i965.o \
 	$(USER_DIR)/fb_i965_i965_display.o \
 	$(USER_DIR)/fb_i965_i965_2d.o \
+	$(USER_DIR)/fb_i965_i965_eu.o \
+	$(USER_DIR)/fb_i965_i965_3d.o \
 	$(USER_DIR)/fb_virgl.o \
 	$(USER_DIR)/fb_virgl_hooks.o \
 	$(USER_DIR)/fb_virgl_2d.o \
