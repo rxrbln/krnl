@@ -1248,6 +1248,8 @@ private:
     uint32_t gdi_get_text_metrics_a(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_get_object_a(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_create_font(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_create_bitmap(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_pattern_brush(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_create_compat_bitmap(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_create_di_bitmap(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_get_pixel(Machine&, abi::x86::VmRegs&);

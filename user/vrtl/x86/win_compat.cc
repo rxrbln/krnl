@@ -612,6 +612,8 @@ void Win::register_compat() {
     g("OffsetClipRgn",            3, &Win::k32_ret_two);
     g("SelectClipRgn",            2, &Win::k32_ret_two);
     g("CreateRectRgnIndirect",    1, &Win::gdi_create_rect_rgn_indirect);
+    g("CreateBitmap",             5, &Win::gdi_create_bitmap);
+    g("CreatePatternBrush",       1, &Win::gdi_pattern_brush);
     g("CreateCompatibleBitmap",   3, &Win::gdi_create_compat_bitmap);
     g("CreateDIBitmap",           6, &Win::gdi_create_di_bitmap);
     g("GetDIBits",                7, &Win::k32_ret_zero);
@@ -4361,6 +4363,42 @@ uint32_t Win::gdi_create_font(Machine&, abi::x86::VmRegs& regs) {
     obj.kind = HandleKind::kFont;
     obj.aux0 = tm_h;
     obj.aux1 = ave_w;
+    return alloc_handle(std::move(obj));
+}
+
+uint32_t Win::gdi_create_bitmap(Machine&, abi::x86::VmRegs& r) {
+    const uint32_t w = arg(r, 0), h = arg(r, 1), src = arg(r, 4);
+    if (!w || !h || w > 4096 || h > 4096 || arg(r, 2) != 1 || arg(r, 3) != 1) return 0;
+    const uint32_t stride = ((w + 15) / 16) * 2;
+    if (src && !gptr(src, stride*h)) return 0;
+    const uint32_t bits = vm_alloc(0, w*h);
+    if (!bits) return 0;
+    HandleObj obj;
+    obj.kind = HandleKind::kBitmap;
+    obj.aux0 = bits; obj.aux1 = w; obj.aux2 = h;
+    obj.dib = std::make_unique<GdiBitmap>();
+    auto& b = *obj.dib;
+    b.width = b.pitch = w; b.height = h; b.bits_va = bits;
+    b.top_down = b.mono = true;
+    b.palette[1] = 0xffffff;
+    for (uint32_t y = 0; src && y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x)
+            wr8(bits+y*w+x, (rd8(src+y*stride+x/8) >> (7-x%8)) & 1);
+    const auto handle = alloc_handle(std::move(obj));
+    if (!handle) vm_free(bits);
+    return handle;
+}
+
+uint32_t Win::gdi_pattern_brush(Machine&, abi::x86::VmRegs& r) {
+    auto* src = get_handle(arg(r, 0), HandleKind::kBitmap);
+    if (!src || !src->dib || !src->dib->mono) return 0;
+    const auto& b = *src->dib;
+    HandleObj obj;
+    obj.kind = HandleKind::kBrush;
+    // Approximate monochrome stipple density on solid-color drawing paths.
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i < b.width*b.height; ++i) sum += rd8(b.bits_va+i) != 0;
+    obj.aux0 = (sum * 255u / (b.width*b.height)) * 0x010101u;
     return alloc_handle(std::move(obj));
 }
 
