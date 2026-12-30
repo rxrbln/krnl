@@ -9,12 +9,6 @@ using namespace glint;
 
 namespace {
 
-// Map index of a GL_MAP1_* / GL_MAP2_* target and its component count, -1 if invalid
-int map_index(GLenum target, bool two) {
-    const GLenum base = two ? GL_MAP2_COLOR_4 : GL_MAP1_COLOR_4;
-    return target >= base && target < base + kEvalMaps ? static_cast<int>(target - base) : -1;
-}
-constexpr uint32_t kMapSize[kEvalMaps] = {4, 1, 3, 1, 2, 3, 4, 3, 4};
 // Single control point of the initial maps: colour, index, normal, texture coordinates, vertex
 constexpr float kMapInit[kEvalMaps][4] = {
     {1, 1, 1, 1}, {1, 0, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1}, {0, 0, 0, 1},

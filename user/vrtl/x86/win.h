@@ -873,7 +873,23 @@ private:
     template<auto Fn, unsigned Components = 0>
     uint32_t gl_forward(Machine&, abi::x86::VmRegs&);
     uint32_t wgl_create_layer_context(Machine&, abi::x86::VmRegs&);
-    uint32_t gl_unsupported(Machine&, abi::x86::VmRegs&);
+    template<auto Fn> uint32_t gl_parameter(Machine&, abi::x86::VmRegs&);
+    template<auto Fn> uint32_t gl_render_buffer(Machine&, abi::x86::VmRegs&);
+    template<auto Fn> uint32_t gl_texture_list(Machine&, abi::x86::VmRegs&);
+    template<auto Fn> uint32_t gl_read_map(Machine&, abi::x86::VmRegs&);
+    template<auto Fn> uint32_t gl_read_pixel_map(Machine&, abi::x86::VmRegs&);
+    template<auto Fn> uint32_t gl_write_pixel_map(Machine&, abi::x86::VmRegs&);
+    template<auto Fn> uint32_t gl_read_image(Machine&, abi::x86::VmRegs&);
+    template<auto Fn> uint32_t gl_write_image(Machine&, abi::x86::VmRegs&);
+    template<class T, bool Two> uint32_t gl_map_points(Machine&, abi::x86::VmRegs&);
+    uint8_t* gl_span(uint32_t va, uint64_t bytes);
+    uint32_t gl_guest_pointer(const void* ptr) const;
+    uint32_t gl_get_pointer(Machine&, abi::x86::VmRegs&);
+    void sync_gl_arrays(bool all);
+    uint32_t gl_pop_client_attrib(Machine&, abi::x86::VmRegs&);
+    uint32_t gl_interleaved_arrays(Machine&, abi::x86::VmRegs&);
+    uint32_t gl_index_pointer(Machine&, abi::x86::VmRegs&);
+    uint32_t gl_edge_flag_pointer(Machine&, abi::x86::VmRegs&);
     uint32_t gl_get_error(Machine&, abi::x86::VmRegs&);
     uint32_t gl_get_string(Machine&, abi::x86::VmRegs&);
     uint32_t gl_enable(Machine&, abi::x86::VmRegs&);
@@ -1611,7 +1627,7 @@ private:
     uint32_t _dd_enum_str_va = 0;
     uint32_t _d3d_enum_va = 0;
     // Hardware OpenGL (libGL) & Direct3D7->libGL bridge state
-    bool _gl_unsupported_call = false;
+    bool _gl_bad_address = false;
     bool _gl_active = false;
     bool _gl_has_hw3d = false;
     uint32_t _gl_width = 0, _gl_height = 0;
@@ -1624,7 +1640,7 @@ private:
     uint32_t _gl_client_tex_unit = 0;
     uint32_t _gl_tex_array_enabled = 0;
     struct GlArrayState { uint32_t va = 0, size = 0, type = 0, stride = 0; bool vbo = false; };
-    GlArrayState _gl_arrays[4]{};
+    GlArrayState _gl_arrays[5]{};
     GlArrayState _gl_tex_arrays[8]{};
     std::vector<uint32_t> _gl_2d_rgba;
     std::vector<uint8_t> _d3d_tex_scratch;

@@ -4,10 +4,12 @@
 
 #include "win.h"
 
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
 #include "GL/gl.h"
+#include "gl/gl_client.h"
 #include "common/math.h"
 #include "libc/stdio.h"
 #include "libc/string.h"
@@ -309,7 +311,7 @@ bool Win::ensure_gl_context(uint32_t w, uint32_t h) {
 }
 
 void Win::destroy_gl_context() {
-    _gl_unsupported_call = false;
+    _gl_bad_address = false;
     if (!_gl_active) {
         gl_ring_release();
         return;
@@ -660,62 +662,55 @@ void Win::register_gl() {
 #undef GL_VECTOR
 #undef GL_SCALAR
 
-    // Legacy importers may probe all of OpenGL 1.1. Do not forward retained
-    // pointers or variable-length buffers without validating guest storage.
-    static constexpr struct { const char* name; uint8_t slots; } optional[] = {
-        {"glAreTexturesResident", 3},
-        {"glBitmap", 7},
-        {"glEdgeFlagPointer", 2},
-        {"glFeedbackBuffer", 3},
-        {"glGetClipPlane", 2},
-        {"glGetLightfv", 3},
-        {"glGetLightiv", 3},
-        {"glGetMapdv", 3},
-        {"glGetMapfv", 3},
-        {"glGetMapiv", 3},
-        {"glGetMaterialfv", 3},
-        {"glGetMaterialiv", 3},
-        {"glGetPixelMapfv", 2},
-        {"glGetPixelMapuiv", 2},
-        {"glGetPixelMapusv", 2},
-        {"glGetPointerv", 2},
-        {"glGetPolygonStipple", 1},
-        {"glGetTexEnvfv", 3},
-        {"glGetTexEnviv", 3},
-        {"glGetTexGendv", 3},
-        {"glGetTexGenfv", 3},
-        {"glGetTexGeniv", 3},
-        {"glGetTexImage", 5},
-        {"glGetTexLevelParameterfv", 4},
-        {"glGetTexLevelParameteriv", 4},
-        {"glGetTexParameterfv", 3},
-        {"glGetTexParameteriv", 3},
-        {"glIndexPointer", 3},
-        {"glInterleavedArrays", 3},
-        {"glLightModeliv", 2},
-        {"glLightiv", 3},
-        {"glMap1d", 8},
-        {"glMap1f", 6},
-        {"glMap2d", 14},
-        {"glMap2f", 10},
-        {"glMaterialiv", 3},
-        {"glPixelMapfv", 3},
-        {"glPixelMapuiv", 3},
-        {"glPixelMapusv", 3},
-        {"glPolygonStipple", 1},
-        {"glPrioritizeTextures", 3},
-        {"glSelectBuffer", 2},
-        {"glTexEnviv", 3},
-        {"glTexGendv", 3},
-        {"glTexGenfv", 3},
-        {"glTexGeniv", 3},
-        {"glTexImage1D", 8},
-        {"glTexParameteriv", 3},
-        {"glTexSubImage1D", 7},
-    };
-    if (legacy_gl_exports()) {
-        for (const auto& api : optional) o(api.name, api.slots, &Win::gl_unsupported);
-    }
+    o("glAreTexturesResident", gl_slots(glAreTexturesResident), &Win::gl_texture_list<glAreTexturesResident>);
+    o("glBitmap", gl_slots(glBitmap), &Win::gl_write_image<glBitmap>);
+    o("glEdgeFlagPointer", gl_slots(glEdgeFlagPointer), &Win::gl_edge_flag_pointer);
+    o("glFeedbackBuffer", gl_slots(glFeedbackBuffer), &Win::gl_render_buffer<glFeedbackBuffer>);
+    o("glGetClipPlane", gl_slots(glGetClipPlane), &Win::gl_parameter<glGetClipPlane>);
+    o("glGetLightfv", gl_slots(glGetLightfv), &Win::gl_parameter<glGetLightfv>);
+    o("glGetLightiv", gl_slots(glGetLightiv), &Win::gl_parameter<glGetLightiv>);
+    o("glGetMapdv", gl_slots(glGetMapdv), &Win::gl_read_map<glGetMapdv>);
+    o("glGetMapfv", gl_slots(glGetMapfv), &Win::gl_read_map<glGetMapfv>);
+    o("glGetMapiv", gl_slots(glGetMapiv), &Win::gl_read_map<glGetMapiv>);
+    o("glGetMaterialfv", gl_slots(glGetMaterialfv), &Win::gl_parameter<glGetMaterialfv>);
+    o("glGetMaterialiv", gl_slots(glGetMaterialiv), &Win::gl_parameter<glGetMaterialiv>);
+    o("glGetPixelMapfv", gl_slots(glGetPixelMapfv), &Win::gl_read_pixel_map<glGetPixelMapfv>);
+    o("glGetPixelMapuiv", gl_slots(glGetPixelMapuiv), &Win::gl_read_pixel_map<glGetPixelMapuiv>);
+    o("glGetPixelMapusv", gl_slots(glGetPixelMapusv), &Win::gl_read_pixel_map<glGetPixelMapusv>);
+    o("glGetPointerv", gl_slots(glGetPointerv), &Win::gl_get_pointer);
+    o("glGetPolygonStipple", gl_slots(glGetPolygonStipple), &Win::gl_read_image<glGetPolygonStipple>);
+    o("glGetTexEnvfv", gl_slots(glGetTexEnvfv), &Win::gl_parameter<glGetTexEnvfv>);
+    o("glGetTexEnviv", gl_slots(glGetTexEnviv), &Win::gl_parameter<glGetTexEnviv>);
+    o("glGetTexGendv", gl_slots(glGetTexGendv), &Win::gl_parameter<glGetTexGendv>);
+    o("glGetTexGenfv", gl_slots(glGetTexGenfv), &Win::gl_parameter<glGetTexGenfv>);
+    o("glGetTexGeniv", gl_slots(glGetTexGeniv), &Win::gl_parameter<glGetTexGeniv>);
+    o("glGetTexImage", gl_slots(glGetTexImage), &Win::gl_read_image<glGetTexImage>);
+    o("glGetTexLevelParameterfv", gl_slots(glGetTexLevelParameterfv), &Win::gl_parameter<glGetTexLevelParameterfv>);
+    o("glGetTexLevelParameteriv", gl_slots(glGetTexLevelParameteriv), &Win::gl_parameter<glGetTexLevelParameteriv>);
+    o("glGetTexParameterfv", gl_slots(glGetTexParameterfv), &Win::gl_parameter<glGetTexParameterfv>);
+    o("glGetTexParameteriv", gl_slots(glGetTexParameteriv), &Win::gl_parameter<glGetTexParameteriv>);
+    o("glIndexPointer", gl_slots(glIndexPointer), &Win::gl_index_pointer);
+    o("glInterleavedArrays", gl_slots(glInterleavedArrays), &Win::gl_interleaved_arrays);
+    o("glLightModeliv", gl_slots(glLightModeliv), &Win::gl_parameter<glLightModeliv>);
+    o("glLightiv", gl_slots(glLightiv), &Win::gl_parameter<glLightiv>);
+    o("glMap1d", gl_slots(glMap1d), &Win::gl_map_points<GLdouble, false>);
+    o("glMap1f", gl_slots(glMap1f), &Win::gl_map_points<GLfloat, false>);
+    o("glMap2d", gl_slots(glMap2d), &Win::gl_map_points<GLdouble, true>);
+    o("glMap2f", gl_slots(glMap2f), &Win::gl_map_points<GLfloat, true>);
+    o("glMaterialiv", gl_slots(glMaterialiv), &Win::gl_parameter<glMaterialiv>);
+    o("glPixelMapfv", gl_slots(glPixelMapfv), &Win::gl_write_pixel_map<glPixelMapfv>);
+    o("glPixelMapuiv", gl_slots(glPixelMapuiv), &Win::gl_write_pixel_map<glPixelMapuiv>);
+    o("glPixelMapusv", gl_slots(glPixelMapusv), &Win::gl_write_pixel_map<glPixelMapusv>);
+    o("glPolygonStipple", gl_slots(glPolygonStipple), &Win::gl_write_image<glPolygonStipple>);
+    o("glPrioritizeTextures", gl_slots(glPrioritizeTextures), &Win::gl_texture_list<glPrioritizeTextures>);
+    o("glSelectBuffer", gl_slots(glSelectBuffer), &Win::gl_render_buffer<glSelectBuffer>);
+    o("glTexEnviv", gl_slots(glTexEnviv), &Win::gl_parameter<glTexEnviv>);
+    o("glTexGendv", gl_slots(glTexGendv), &Win::gl_parameter<glTexGendv>);
+    o("glTexGenfv", gl_slots(glTexGenfv), &Win::gl_parameter<glTexGenfv>);
+    o("glTexGeniv", gl_slots(glTexGeniv), &Win::gl_parameter<glTexGeniv>);
+    o("glTexImage1D", gl_slots(glTexImage1D), &Win::gl_write_image<glTexImage1D>);
+    o("glTexParameteriv", gl_slots(glTexParameteriv), &Win::gl_parameter<glTexParameteriv>);
+    o("glTexSubImage1D", gl_slots(glTexSubImage1D), &Win::gl_write_image<glTexSubImage1D>);
     o("wglCreateLayerContext",   2, &Win::wgl_create_layer_context);
     o("wglCreateContext",        1, &Win::wgl_create_context);
     o("wglDeleteContext",        1, &Win::wgl_delete_context);
@@ -746,8 +741,8 @@ void Win::register_gl() {
     o("glGetDoublev",       2, &Win::gl_get_doublev);
     o("glPushAttrib",       1, &Win::gl_push_attrib);
     o("glPopAttrib",        0, &Win::gl_pop_attrib);
-    o("glPushClientAttrib", 1, &Win::k32_ret_zero);
-    o("glPopClientAttrib",  0, &Win::k32_ret_zero);
+    o("glPushClientAttrib", 1, &Win::gl_forward<glPushClientAttrib>);
+    o("glPopClientAttrib",  0, &Win::gl_pop_client_attrib);
     o("glFinish",           0, &Win::gl_finish);
     o("glFlush",            0, &Win::gl_flush);
     o("glHint",             2, &Win::gl_hint);
@@ -1024,18 +1019,12 @@ uint32_t Win::wgl_get_extensions_string(Machine&, abi::x86::VmRegs&) {
 // OpenGL 1.x/2.x forwarding to krnl libGL (with 256 KiB immediate-mode ring)
 // ============================================================================
 
-uint32_t Win::gl_unsupported(Machine&, abi::x86::VmRegs&) {
-    // A lookup can succeed for legacy importers, but never silently accept a draw.
-    if (_gl_active) _gl_unsupported_call = true;
-    return 0u;
-}
-
 uint32_t Win::gl_get_error(Machine&, abi::x86::VmRegs&) {
     if (!_gl_active) return GL_NO_ERROR;
     gl_ring_flush();
     const GLenum error = glGetError();
-    if (error != GL_NO_ERROR || !_gl_unsupported_call) return error;
-    _gl_unsupported_call = false;
+    if (error != GL_NO_ERROR || !_gl_bad_address) return error;
+    _gl_bad_address = false;
     return GL_INVALID_OPERATION;
 }
 
@@ -1572,6 +1561,8 @@ static bool gl_array_slot(GLenum cap, uint32_t& idx) {
     if (cap == GL_VERTEX_ARRAY) { idx = 0u; return true; }
     if (cap == GL_COLOR_ARRAY) { idx = 1u; return true; }
     if (cap == GL_NORMAL_ARRAY) { idx = 2u; return true; }
+    if (cap == GL_INDEX_ARRAY) { idx = 3u; return true; }
+    if (cap == GL_EDGE_FLAG_ARRAY) { idx = 4u; return true; }
     return false;
 }
 
@@ -1584,6 +1575,381 @@ static bool gl_valid_nrm_type(GLenum ty) {
 }
 
 } // namespace
+
+// The guest arena stays mapped for the lifetime of the context. Validate retained
+// buffers over their full extent before libGL can keep a pointer into it.
+uint8_t* Win::gl_span(uint32_t va, uint64_t bytes) {
+    if (bytes <= UINT32_MAX)
+        if (auto* p = gptr(va, static_cast<uint32_t>(bytes))) return p;
+    _gl_bad_address = true;
+    return nullptr;
+}
+
+namespace {
+
+template<auto A, auto B>
+constexpr bool same_call() {
+    if constexpr (std::is_same_v<decltype(A), decltype(B)>) return A == B;
+    else return false;
+}
+
+unsigned parameter_count(GLenum pname) {
+    switch (pname) {
+    case GL_AMBIENT: case GL_DIFFUSE: case GL_SPECULAR: case GL_POSITION:
+    case GL_EMISSION: case GL_AMBIENT_AND_DIFFUSE: case GL_LIGHT_MODEL_AMBIENT:
+    case GL_TEXTURE_ENV_COLOR: case GL_TEXTURE_BORDER_COLOR: case GL_TEXTURE_SWIZZLE_RGBA:
+    case GL_OBJECT_PLANE: case GL_EYE_PLANE: return 4;
+    case GL_SPOT_DIRECTION: case GL_COLOR_INDEXES: return 3;
+    default: return 1;
+    }
+}
+
+void* gl_buffer_offset(uint32_t va) {
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(va));
+}
+
+GLint gl_integer(GLenum pname) {
+    GLint v = 0;
+    glGetIntegerv(pname, &v);
+    return v;
+}
+
+} // namespace
+
+template<auto Fn>
+uint32_t Win::gl_parameter(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0;
+    gl_ring_flush();
+    // The last argument is a vector. Copy via aligned storage, preserving the
+    // original value when libGL rejects the query without writing a result.
+    auto call = [&]<class T, class... Args>(T*, Args... args) {
+        std::remove_const_t<T> data[4]{};
+        constexpr unsigned slot = sizeof...(args);
+        const unsigned n = same_call<Fn, glGetClipPlane>() ? 4 :
+                           slot == 3 ? 1 : parameter_count(arg(regs, slot - 1));
+        const unsigned bytes = n * sizeof(T);
+        if (auto* p = gl_span(arg(regs, slot), bytes)) {
+            memcpy(data, p, bytes);
+            Fn(args..., data);
+            if constexpr (!std::is_const<T>::value) memcpy(p, data, bytes);
+        }
+    };
+    auto invoke = [&]<class... Args>(void (*)(Args...)) {
+        // Infer the element type from the native declaration.
+        typename std::tuple_element<sizeof...(Args) - 1, std::tuple<Args...>>::type ptr = nullptr;
+        if constexpr (sizeof...(Args) == 2) call(ptr, arg(regs, 0));
+        if constexpr (sizeof...(Args) == 3) call(ptr, arg(regs, 0), arg(regs, 1));
+        if constexpr (sizeof...(Args) == 4) call(ptr, arg(regs, 0), static_cast<GLint>(arg(regs, 1)), arg(regs, 2));
+    };
+    invoke(Fn);
+    return 0;
+}
+
+template<class T, bool Two>
+uint32_t Win::gl_map_points(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0;
+    gl_ring_flush();
+    constexpr unsigned slots = sizeof(T) / 4;
+    constexpr unsigned axis = 2 * slots + 2;
+    const GLenum target = arg(regs, 0);
+    const GLint us = arg(regs, axis - 1), uo = arg(regs, axis);
+    const GLint vs = Two ? arg(regs, 2 * axis - 1) : 0, vo = Two ? arg(regs, 2 * axis) : 1;
+    const int index = glint::map_index(target, Two);
+    const int k = index < 0 ? 0 : glint::kMapSize[index];
+    auto coord = [&](unsigned i) { return gl_scalar<T>(*this, regs, i); };
+    auto submit = [&](const T* data, GLint u, GLint v) {
+        if constexpr (Two) {
+            auto fn = [] {
+                if constexpr (sizeof(T) == 8) return glMap2d;
+                else return glMap2f;
+            }();
+            fn(target, coord(1), coord(1 + slots), u, uo, coord(axis + 1), coord(axis + 1 + slots), v, vo, data);
+        } else if constexpr (sizeof(T) == 8) glMap1d(target, coord(1), coord(3), u, uo, data);
+        else glMap1f(target, coord(1), coord(2), u, uo, data);
+    };
+    if (!k || us < k || (Two && vs < k) || uo < 1 || vo < 1 ||
+        uo > GLint(glint::kMaxEvalOrder) || vo > GLint(glint::kMaxEvalOrder)) {
+        submit(nullptr, us, vs); // Let libGL report the enum or value error.
+        return 0;
+    }
+    const uint64_t end = uint64_t(uo - 1) * us + uint64_t(vo - 1) * vs + k;
+    const auto* src = gl_span(arg(regs, (Two ? 2 : 1) * axis + 1), end * sizeof(T));
+    if (!src) return 0;
+    // Pack only the control points, even when the guest strides are very large.
+    std::vector<T> points(uo * vo * k);
+    for (int i = 0; i < uo; ++i)
+        for (int j = 0; j < vo; ++j)
+            memcpy(points.data() + (i * vo + j) * k, src + (size_t(i) * us + size_t(j) * vs) * sizeof(T), k * sizeof(T));
+    submit(points.data(), vo * k, k);
+    return 0;
+}
+
+template<auto Fn>
+uint32_t Win::gl_render_buffer(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0;
+    gl_ring_flush();
+    auto a = [&](unsigned i) { return arg(regs, i); };
+    const GLsizei n = a(0);
+    const uint32_t va = a(gl_slots(Fn) - 1);
+    auto* p = va || n > 0 ? gl_span(va, n > 0 ? uint64_t(n) * 4 : 0) : nullptr;
+    if (n > 0 && !p) return 0;
+    if constexpr (same_call<Fn, glSelectBuffer>()) Fn(n, reinterpret_cast<GLuint*>(p));
+    else Fn(n, a(1), reinterpret_cast<GLfloat*>(p));
+    return 0;
+}
+
+template<auto Fn>
+uint32_t Win::gl_texture_list(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0;
+    gl_ring_flush();
+    auto a = [&](unsigned i) { return arg(regs, i); };
+    const GLsizei n = a(0);
+    constexpr bool query = same_call<Fn, glAreTexturesResident>();
+    const size_t count = n > 0 ? static_cast<size_t>(n) : 0;
+    auto* src = count ? gl_span(a(1), count * sizeof(GLuint)) : nullptr;
+    auto* other = count ? gl_span(a(2), count * (query ? 1 : sizeof(GLfloat))) : nullptr;
+    if (count && (!src || !other)) return 0;
+    std::vector<GLuint> ids(count);
+    if (count) memcpy(ids.data(), src, count * sizeof(GLuint));
+    if constexpr (query) return Fn(n, ids.data(), other);
+    else {
+        std::vector<GLfloat> values(count);
+        if (count) memcpy(values.data(), other, count * sizeof(GLfloat));
+        Fn(n, ids.data(), values.data());
+    }
+    return 0;
+}
+
+template<auto Fn>
+uint32_t Win::gl_read_map(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0;
+    gl_ring_flush();
+    auto a = [&](unsigned i) { return arg(regs, i); };
+    auto read = [&]<class T>(void (*get)(GLenum, GLenum, GLsizei, T*)) {
+        const bool two = glint::map_index(a(0), true) >= 0;
+        const int idx = glint::map_index(a(0), two);
+        GLint order[2]{1, 1};
+        if (idx >= 0 && a(1) == GL_COEFF) glGetMapiv(a(0), GL_ORDER, order);
+        const size_t n = a(1) == GL_COEFF && idx >= 0 ? glint::kMapSize[idx] * order[0] * order[1] :
+                         (two ? 2u : 1u) * (a(1) == GL_DOMAIN ? 2u : 1u);
+        if (auto* p = gl_span(a(2), n * sizeof(T))) {
+            std::vector<T> data(n);
+            memcpy(data.data(), p, n * sizeof(T));
+            get(a(0), a(1), n * sizeof(T), data.data());
+            memcpy(p, data.data(), n * sizeof(T));
+        }
+    };
+    if constexpr (same_call<Fn, glGetMapfv>()) read(glGetnMapfv);
+    if constexpr (same_call<Fn, glGetMapiv>()) read(glGetnMapiv);
+    if constexpr (same_call<Fn, glGetMapdv>()) read(glGetnMapdv);
+    return 0;
+}
+
+template<auto Fn>
+uint32_t Win::gl_read_pixel_map(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0;
+    gl_ring_flush();
+    auto a = [&](unsigned i) { return arg(regs, i); };
+    auto read = [&]<class T>(void (*get)(GLenum, GLsizei, T*)) {
+        if (gl_integer(GL_PIXEL_PACK_BUFFER_BINDING)) return get(a(0), 0, static_cast<T*>(gl_buffer_offset(a(1))));
+        const unsigned n = a(0) >= GL_PIXEL_MAP_I_TO_I && a(0) <= GL_PIXEL_MAP_A_TO_A ?
+            gl_integer(GL_PIXEL_MAP_I_TO_I_SIZE + (a(0) - GL_PIXEL_MAP_I_TO_I)) : 1;
+        T data[glint::kMaxPixelMapTable]{};
+        if (n > glint::kMaxPixelMapTable) return;
+        if (auto* p = gl_span(a(1), n * sizeof(T))) {
+            memcpy(data, p, n * sizeof(T));
+            get(a(0), n * sizeof(T), data);
+            memcpy(p, data, n * sizeof(T));
+        }
+    };
+    if constexpr (same_call<Fn, glGetPixelMapfv>()) read(glGetnPixelMapfv);
+    if constexpr (same_call<Fn, glGetPixelMapuiv>()) read(glGetnPixelMapuiv);
+    if constexpr (same_call<Fn, glGetPixelMapusv>()) read(glGetnPixelMapusv);
+    return 0;
+}
+
+template<auto Fn>
+uint32_t Win::gl_write_pixel_map(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0;
+    gl_ring_flush();
+    auto a = [&](unsigned i) { return arg(regs, i); };
+    auto upload = [&]<class T>(void (*fn)(GLenum, GLsizei, const T*)) {
+        const GLsizei n = a(1);
+        if (gl_integer(GL_PIXEL_UNPACK_BUFFER_BINDING)) return fn(a(0), n, static_cast<T*>(gl_buffer_offset(a(2))));
+        if (n < 1 || n > GLsizei(glint::kMaxPixelMapTable)) return fn(a(0), n, nullptr);
+        if (auto* p = gl_span(a(2), n * sizeof(T))) {
+            T data[glint::kMaxPixelMapTable];
+            memcpy(data, p, n * sizeof(T));
+            fn(a(0), n, data);
+        }
+    };
+    upload(Fn);
+    return 0;
+}
+
+template<auto Fn>
+uint32_t Win::gl_read_image(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0;
+    gl_ring_flush();
+    auto a = [&](unsigned i) { return arg(regs, i); };
+    auto capacity = [&](uint32_t va) -> GLsizei {
+        const uint64_t n = va < _arena_size ? _arena_size - va : 0;
+        return n > 0x7fffffffu ? 0x7fffffff : n;
+    };
+    const uint32_t va = a(gl_slots(Fn) - 1);
+    const bool pbo = gl_integer(GL_PIXEL_PACK_BUFFER_BINDING) != 0;
+    auto* p = pbo ? static_cast<uint8_t*>(gl_buffer_offset(va)) : gl_span(va, 1);
+    if (!pbo && !p) return 0;
+    if constexpr (same_call<Fn, glGetTexImage>()) glGetnTexImage(a(0), a(1), a(2), a(3), capacity(va), p);
+    else glGetnPolygonStipple(capacity(va), p);
+    return 0;
+}
+
+template<auto Fn>
+uint32_t Win::gl_write_image(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0;
+    gl_ring_flush();
+    auto a = [&](unsigned i) { return arg(regs, i); };
+    constexpr bool bitmap = same_call<Fn, glBitmap>(), stipple = same_call<Fn, glPolygonStipple>();
+    constexpr bool image = same_call<Fn, glTexImage1D>();
+    static_assert(bitmap || stipple || image || same_call<Fn, glTexSubImage1D>());
+    const GLsizei w = bitmap ? a(0) : stipple ? 32 : a(3), h = bitmap ? a(1) : stipple ? 32 : 1;
+    const GLenum fmt = bitmap || stipple ? GL_COLOR_INDEX : a(image ? 5 : 4);
+    const GLenum type = bitmap || stipple ? GL_BITMAP : a(image ? 6 : 5);
+    const uint32_t va = a(gl_slots(Fn) - 1);
+    const bool pbo = gl_integer(GL_PIXEL_UNPACK_BUFFER_BINDING) != 0;
+    const bool proxy = image && a(0) == GL_PROXY_TEXTURE_1D;
+    // Keep the row-stride product representable before computing the span.
+    if (!pbo && !proxy && (w > 16384 || h > 16384 || _gl_unpack_skip_rows > 65536 || _gl_unpack_row_len > 65536)) {
+        _gl_bad_address = true;
+        return 0;
+    }
+    const uint64_t bytes = pbo || proxy ? 0 : glint::image_bytes(false, w, h, 0, fmt, type);
+    const uint8_t* p = nullptr;
+    if (pbo) p = static_cast<uint8_t*>(gl_buffer_offset(va));
+    else if (!proxy && bytes && (va || !image)) {
+        p = gl_span(va, bytes);
+        if (!p) return 0;
+    }
+    if constexpr (bitmap) Fn(w, h, farg(*this, regs, 2), farg(*this, regs, 3), farg(*this, regs, 4), farg(*this, regs, 5), p);
+    else if constexpr (stipple) Fn(p);
+    else if constexpr (image) Fn(a(0), a(1), a(2), w, a(4), fmt, type, p);
+    else Fn(a(0), a(1), a(2), w, fmt, type, p);
+    return 0;
+}
+
+// glGetPointerv returns either an arena address or an offset into a bound VBO.
+// Never return the address of host storage to the guest.
+uint32_t Win::gl_guest_pointer(const void* ptr) const {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t delta = addr - reinterpret_cast<uintptr_t>(_base);
+    if (delta < _arena_size) return static_cast<uint32_t>(delta);
+    return addr <= UINT32_MAX ? static_cast<uint32_t>(addr) : 0;
+}
+
+uint32_t Win::gl_get_pointer(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0;
+    gl_ring_flush();
+    if (auto* out = gl_span(arg(regs, 1), 4)) {
+        void* p = this;
+        glGetPointerv(arg(regs, 0), &p);
+        if (p != this) {
+            const uint32_t va = gl_guest_pointer(p);
+            memcpy(out, &va, sizeof(va));
+        }
+    }
+    return 0;
+}
+
+uint32_t Win::gl_index_pointer(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0;
+    gl_ring_flush();
+    const uint32_t type = arg(regs, 0), stride = arg(regs, 1), va = arg(regs, 2);
+    const void* p = _gl_bound_vbo ? gl_buffer_offset(va) : va ? gl_span(va, 1) : nullptr;
+    if (va && !p) return 0;
+    glIndexPointer(type, stride, p);
+    if (static_cast<GLint>(stride) >= 0 && (gl_valid_vtx_type(type) || type == GL_UNSIGNED_BYTE))
+        _gl_arrays[3] = {va, 1, type, stride, _gl_bound_vbo != 0};
+    return 0;
+}
+
+uint32_t Win::gl_edge_flag_pointer(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0;
+    gl_ring_flush();
+    const uint32_t stride = arg(regs, 0), va = arg(regs, 1);
+    const void* p = _gl_bound_vbo ? gl_buffer_offset(va) : va ? gl_span(va, 1) : nullptr;
+    if (va && !p) return 0;
+    glEdgeFlagPointer(stride, p);
+    if (static_cast<GLint>(stride) >= 0) _gl_arrays[4] = {va, 1, GL_UNSIGNED_BYTE, stride, _gl_bound_vbo != 0};
+    return 0;
+}
+
+uint32_t Win::gl_interleaved_arrays(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0;
+    gl_ring_flush();
+    const uint32_t format = arg(regs, 0), stride = arg(regs, 1), va = arg(regs, 2);
+    const void* p = _gl_bound_vbo ? gl_buffer_offset(va) : gl_span(va, 1);
+    if (!_gl_bound_vbo && !p) return 0;
+    glInterleavedArrays(format, stride, p);
+    if (format < GL_V2F || format > GL_T4F_C4F_N3F_V4F || static_cast<int32_t>(stride) < 0) return 0;
+    sync_gl_arrays(false);
+    return 0;
+}
+
+// Keep draw-time range checks in step with the actual layouts chosen by libGL.
+// Interleaving affects the current texture unit, a client stack pop can restore all.
+void Win::sync_gl_arrays(bool all) {
+    const unsigned active = gl_integer(GL_CLIENT_ACTIVE_TEXTURE) - GL_TEXTURE0;
+    if (active >= 8) return;
+    _gl_client_tex_unit = active;
+    _gl_bound_vbo = gl_integer(GL_ARRAY_BUFFER_BINDING);
+    _gl_bound_ibo = gl_integer(GL_ELEMENT_ARRAY_BUFFER_BINDING);
+    auto read = [&](GlArrayState& arr, GLenum ptr, GLenum size, GLenum type, GLenum step, GLenum binding) {
+        void* data = nullptr;
+        glGetPointerv(ptr, &data);
+        arr = {gl_guest_pointer(data), size <= 3 ? size : uint32_t(gl_integer(size)),
+               type ? uint32_t(gl_integer(type)) : GL_UNSIGNED_BYTE, uint32_t(gl_integer(step)), gl_integer(binding) != 0};
+    };
+    read(_gl_arrays[0], GL_VERTEX_ARRAY_POINTER, GL_VERTEX_ARRAY_SIZE, GL_VERTEX_ARRAY_TYPE, GL_VERTEX_ARRAY_STRIDE,
+         GL_VERTEX_ARRAY_BUFFER_BINDING);
+    read(_gl_arrays[1], GL_COLOR_ARRAY_POINTER, GL_COLOR_ARRAY_SIZE, GL_COLOR_ARRAY_TYPE, GL_COLOR_ARRAY_STRIDE,
+         GL_COLOR_ARRAY_BUFFER_BINDING);
+    read(_gl_arrays[2], GL_NORMAL_ARRAY_POINTER, 3, GL_NORMAL_ARRAY_TYPE, GL_NORMAL_ARRAY_STRIDE, GL_NORMAL_ARRAY_BUFFER_BINDING);
+    read(_gl_arrays[3], GL_INDEX_ARRAY_POINTER, 1, GL_INDEX_ARRAY_TYPE, GL_INDEX_ARRAY_STRIDE, GL_INDEX_ARRAY_BUFFER_BINDING);
+    read(_gl_arrays[4], GL_EDGE_FLAG_ARRAY_POINTER, 1, 0, GL_EDGE_FLAG_ARRAY_STRIDE, GL_EDGE_FLAG_ARRAY_BUFFER_BINDING);
+    _gl_array_enabled = 0;
+    for (GLenum cap : {GL_VERTEX_ARRAY, GL_COLOR_ARRAY, GL_NORMAL_ARRAY, GL_INDEX_ARRAY, GL_EDGE_FLAG_ARRAY}) {
+        uint32_t slot;
+        if (gl_array_slot(cap, slot) && glIsEnabled(cap)) _gl_array_enabled |= 1u << slot;
+    }
+    for (unsigned u = 0; u < 8; ++u) {
+        if (!all && u != active) continue;
+        if (all) glClientActiveTexture(GL_TEXTURE0 + u);
+        read(_gl_tex_arrays[u], GL_TEXTURE_COORD_ARRAY_POINTER, GL_TEXTURE_COORD_ARRAY_SIZE, GL_TEXTURE_COORD_ARRAY_TYPE,
+             GL_TEXTURE_COORD_ARRAY_STRIDE, GL_TEXTURE_COORD_ARRAY_BUFFER_BINDING);
+        if (glIsEnabled(GL_TEXTURE_COORD_ARRAY)) _gl_tex_array_enabled |= 1u << u;
+        else _gl_tex_array_enabled &= ~(1u << u);
+    }
+    if (all) glClientActiveTexture(GL_TEXTURE0 + active);
+}
+
+uint32_t Win::gl_pop_client_attrib(Machine&, abi::x86::VmRegs&) {
+    if (!_gl_active) return 0;
+    gl_ring_flush();
+    const GLint depth = gl_integer(GL_CLIENT_ATTRIB_STACK_DEPTH);
+    glPopClientAttrib();
+    if (depth <= 0 || gl_integer(GL_CLIENT_ATTRIB_STACK_DEPTH) != depth - 1) return 0;
+    sync_gl_arrays(true);
+    _gl_pack_align = gl_integer(GL_PACK_ALIGNMENT);
+    _gl_pack_row_len = gl_integer(GL_PACK_ROW_LENGTH);
+    _gl_pack_skip_rows = gl_integer(GL_PACK_SKIP_ROWS);
+    _gl_pack_skip_pixels = gl_integer(GL_PACK_SKIP_PIXELS);
+    _gl_unpack_align = gl_integer(GL_UNPACK_ALIGNMENT);
+    _gl_unpack_row_len = gl_integer(GL_UNPACK_ROW_LENGTH);
+    _gl_unpack_skip_rows = gl_integer(GL_UNPACK_SKIP_ROWS);
+    _gl_unpack_skip_pixels = gl_integer(GL_UNPACK_SKIP_PIXELS);
+    return 0;
+}
 
 uint32_t Win::gl_enable_client_state(Machine&, abi::x86::VmRegs& regs) {
     const GLenum cap = arg(regs, 0);
@@ -1652,7 +2018,7 @@ uint32_t Win::gl_draw_arrays(Machine&, abi::x86::VmRegs& regs) {
         const uint64_t need = (end_v - 1ull) * step + elem;
         return need <= _arena_size && gptr(a.va, static_cast<uint32_t>(need)) != nullptr;
     };
-    for (uint32_t i = 0; i < 3u; ++i) {
+    for (uint32_t i = 0; i < sizeof(_gl_arrays) / sizeof(_gl_arrays[0]); ++i) {
         if ((_gl_array_enabled & (1u << i)) && !check_arr(_gl_arrays[i])) return 0u;
     }
     for (uint32_t u = 0; u < 8u; ++u) {
@@ -1693,7 +2059,7 @@ uint32_t Win::gl_draw_elements(Machine&, abi::x86::VmRegs& regs) {
     }
     if (_gl_bound_ibo) {
         // Reject unvalidated client-side vertex arrays when indices live in a GPU IBO.
-        for (uint32_t i = 0; i < 3u; ++i) {
+        for (uint32_t i = 0; i < sizeof(_gl_arrays) / sizeof(_gl_arrays[0]); ++i) {
             if ((_gl_array_enabled & (1u << i)) && !_gl_arrays[i].vbo) return 0u;
         }
         for (uint32_t u = 0; u < 8u; ++u) {
@@ -1709,7 +2075,7 @@ uint32_t Win::gl_draw_elements(Machine&, abi::x86::VmRegs& regs) {
             const uint64_t need = static_cast<uint64_t>(max_idx) * step + elem;
             return need <= _arena_size && gptr(a.va, static_cast<uint32_t>(need)) != nullptr;
         };
-        for (uint32_t i = 0; i < 3u; ++i) {
+        for (uint32_t i = 0; i < sizeof(_gl_arrays) / sizeof(_gl_arrays[0]); ++i) {
             if ((_gl_array_enabled & (1u << i)) && !check_arr(_gl_arrays[i])) return 0u;
         }
         for (uint32_t u = 0; u < 8u; ++u) {
@@ -1733,7 +2099,7 @@ uint32_t Win::gl_array_element(Machine&, abi::x86::VmRegs& regs) {
         const uint64_t need = static_cast<uint64_t>(idx) * step + elem;
         return need <= _arena_size && gptr(a.va, static_cast<uint32_t>(need)) != nullptr;
     };
-    for (uint32_t i = 0; i < 3u; ++i) {
+    for (uint32_t i = 0; i < sizeof(_gl_arrays) / sizeof(_gl_arrays[0]); ++i) {
         if ((_gl_array_enabled & (1u << i)) && !check_arr(_gl_arrays[i])) return 0u;
     }
     for (uint32_t u = 0; u < 8u; ++u) {

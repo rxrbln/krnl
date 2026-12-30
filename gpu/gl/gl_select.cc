@@ -13,13 +13,13 @@ bool selecting() { return ctx().render_mode == GL_SELECT; }
 
 void select_write(GLuint v) {
     GlContext& g = ctx();
-    if (g.sel_count < g.sel_size) g.sel_buf[g.sel_count] = v;
+    if (g.sel_count < g.sel_size) __builtin_memcpy(g.sel_buf + g.sel_count, &v, sizeof(v));
     ++g.sel_count;
 }
 
 void feedback_write(float v) {
     GlContext& g = ctx();
-    if (g.fb_count < g.fb_size) g.fb_buf[g.fb_count] = v;
+    if (g.fb_count < g.fb_size) __builtin_memcpy(g.fb_buf + g.fb_count, &v, sizeof(v));
     ++g.fb_count;
 }
 

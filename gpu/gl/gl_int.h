@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "gl.h"
+#include "gl_client.h"
 #include "abi/drm.h"
 #include "abi/wm.h"
 #include "abi/endian.h"
@@ -91,7 +91,6 @@ constexpr size_t kMaxTexCoords     = 8; // GL_MAX_TEXTURE_COORDS: units with coo
 constexpr size_t kHints            = 8;   // hint targets of glHint
 constexpr size_t kMaxAttribStack   = 16;  // GL_MAX_ATTRIB_STACK_DEPTH
 constexpr size_t kPixelMaps        = 10;  // GL_PIXEL_MAP_I_TO_I .. GL_PIXEL_MAP_A_TO_A
-constexpr size_t kMaxPixelMapTable = 256; // GL_MAX_PIXEL_MAP_TABLE
 constexpr size_t kMaxGlLights      = 8;
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
 constexpr size_t kGlShmBytes       = 65536u;
@@ -705,8 +704,6 @@ struct GlVao {
     GlArrayState state;        // valid while another object is bound
 };
 
-constexpr uint32_t kMaxEvalOrder = 30u;       // GL_MAX_EVAL_ORDER
-constexpr uint32_t kEvalMaps = 9u;            // GL_MAPn_COLOR_4 .. GL_MAPn_VERTEX_4
 // Vertex of a primitive in selection or feedback mode (GL 2.1 sections 5.2, 5.3)
 struct FbVert {
     float clip[4], eye[4], col[4], tc[4];
@@ -1499,7 +1496,6 @@ struct BlockStore {
 };
 BlockStore block_store(bool pack, bool sliced, abi::PipeFmt f, uint32_t w, uint32_t h, uint32_t d);
 bool block_store_ok(bool pack, bool sliced); // false after an error
-uint64_t image_bytes(bool pack, GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type);
 uint32_t px_elem_bytes(GLenum type);
 // Components of a pixel of a packed integer type in format order; store clamps to their widths. False: not packed
 bool px_packed_load(GLenum type, const uint8_t* p, bool swap, int64_t c[4]);
