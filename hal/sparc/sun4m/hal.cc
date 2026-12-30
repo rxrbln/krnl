@@ -423,6 +423,25 @@ bool flush_windows() {
     return true;
 }
 
+// The return to the current task loads the window on its stack, which may have been swapped out: faults it in, false as above
+bool fetch_window() {
+    while (g_current_task) {
+        const uint32_t sp = g_current_task->o[6];
+        hal::PhysAddr pa = 0;
+        const bool first = translate_user(sp, false, &pa);
+        if ((sp & 7u) == 0 && first && translate_user(sp + 60u, false, &pa)) break;
+        if (!g_callbacks || !g_callbacks->on_user_fault) halt();
+        const hal::TaskContext* ctx = g_current_ctx;
+        g_callbacks->on_user_fault(0x09u, g_current_task->pc, window_fault_va(sp, first));
+        if (g_current_ctx != ctx) return false;
+    }
+    return true;
+}
+
+void settle_windows() {
+    while (!flush_windows() || !fetch_window()) {}
+}
+
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
     auto* f = reinterpret_cast<TrapFrame32*>(ctx->storage);
     memset(f, 0, sizeof(*f));
@@ -572,7 +591,7 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
 }
 
 [[noreturn]] void task_run_current() {
-    while (g_current_ctx && g_current_ctx->wbuf.count > 0) flush_windows();
+    settle_windows();
     hal_enter_user_mode_asm(g_current_task);
 }
 
@@ -730,15 +749,10 @@ extern "C" void hal_trap_dispatch(TrapFrame32* frame) {
     // Stashed windows first: the trap is retried from its saved state if their task cannot go on
     take_stashed_windows();
     if (g_current_task) *g_current_task = *frame;
-    bool switched = !flush_windows();
-    if (!switched) trap_dispatch(frame);
-    while (g_current_ctx && g_current_ctx->wbuf.count > 0) {
-        if (!flush_windows()) switched = true;
-    }
-    if (switched) {
-        if (!g_current_task) halt();
-        *frame = *g_current_task;
-    }
+    if (flush_windows()) trap_dispatch(frame);
+    settle_windows();
+    if (!g_current_task) halt();
+    *frame = *g_current_task;
 }
 
 extern "C" [[noreturn]] void hal_main(uint32_t prom_vec) {
