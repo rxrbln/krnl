@@ -86,16 +86,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 const size_t avail_bytes = evq.count * sizeof(abi::InputEvent);
                 const size_t n = (msg.len < avail_bytes) ? (msg.len - (msg.len % sizeof(abi::InputEvent))) : avail_bytes;
                 if (n > 0 && msg.shm_id != 0) {
-                    char* dst = shm_cache.map(ring, msg.shm_id);
+                    char* dst = shm_cache.slice(ring, msg.shm_id, msg.shm_offset, static_cast<uint32_t>(n));
                     if (dst) {
                         const auto* src = reinterpret_cast<const char*>(evq.buf);
-                        for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = src[i];
+                        for (size_t i = 0; i < n; ++i) dst[i] = src[i];
                         const size_t popped = n / sizeof(abi::InputEvent);
                         for (size_t i = popped; i < evq.count; ++i) evq.buf[i - popped] = evq.buf[i];
                         evq.count -= popped;
                         status = static_cast<int32_t>(n);
                     } else {
-                        status = abi::kErrNoMem;
+                        status = abi::kErrInval;
                     }
                 } else {
                     status = 0;
@@ -104,13 +104,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 const size_t ilen = sizeof(kInfo) - 1;
                 const size_t n = (msg.len < ilen) ? msg.len : ilen;
                 if (msg.shm_id != 0) {
-                    char* dst = shm_cache.map(ring, msg.shm_id);
+                    char* dst = shm_cache.slice(ring, msg.shm_id, msg.shm_offset, msg.len);
                     if (dst) {
-                        for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = kInfo[i];
-                        if (n < msg.len) dst[msg.shm_offset + n] = '\0';
+                        for (size_t i = 0; i < n; ++i) dst[i] = kInfo[i];
+                        if (n < msg.len) dst[n] = '\0';
                         status = static_cast<int32_t>(n);
                     } else {
-                        status = abi::kErrNoMem;
+                        status = abi::kErrInval;
                     }
                 } else {
                     reply_addr = reinterpret_cast<uintptr_t>(kInfo);

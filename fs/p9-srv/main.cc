@@ -237,7 +237,7 @@ struct VirtioP9Dev {
         return cloned;
     }
 
-    bool p9_set_size(uint32_t fid, uint32_t size) {
+    bool p9_set_size(uint32_t fid, uint64_t size) {
         constexpr uint32_t kLen = 67u; // fid[4] valid[4] mode[4] uid[4] gid[4] size[8] and four times
         for (uint32_t i = 7; i < kLen; ++i) dma->req[i] = 0;
         wr_le32(dma->req + 7, fid);

@@ -276,10 +276,11 @@ inline char* map_client_shm(abi::IoRing& ring, uint32_t id, uint32_t offset = 0,
     }
     if (hit < kSlots) {
         Slot& s = slots[hit];
-        if (WindowBytes == 0 || (offset <= s.bytes && len <= s.bytes - offset)) {
+        if (offset <= s.bytes && len <= s.bytes - offset) {
             s.age = tick;
             return reinterpret_cast<char*>(s.va);
         }
+        if (WindowBytes == 0) return nullptr;
         // Remap whole object if requested range exceeds cached window.
         if (shm_unmap(ring, s.id) != 0) return nullptr;
         s = Slot{};

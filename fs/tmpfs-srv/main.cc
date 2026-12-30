@@ -285,6 +285,10 @@ int32_t open_file(abi::IoRing& ring, const abi::IpcMsg& msg) {
         at.node->atime = at.node->mtime = at.node->ctime = at.dir->mtime = now(ring);
     } else if ((msg.file_offset & abi::kOpenTrunc) != 0u && at.node->type == kIfReg) {
         (void)g_fs.resize(*at.node, 0u);
+        if (msg.client_uid != 0u) {
+            at.node->owner.mode &= static_cast<uint16_t>(~04000u);
+            if (at.node->owner.mode & 0010u) at.node->owner.mode &= static_cast<uint16_t>(~02000u);
+        }
         at.node->mtime = now(ring);
     }
     ++at.node->opens;

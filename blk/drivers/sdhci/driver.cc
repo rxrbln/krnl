@@ -206,7 +206,7 @@ struct SdhciDev : BlkDev, usr::SdhciRegs {
     }
 
     bool rw_blocks_dma(abi::IoRing& ring, uint64_t lba, uint8_t* buf, uint32_t blocks, bool write) {
-        if (changed() || !blocks || lba + blocks > sectors || blocks * 512u > dma.bytes) return false;
+        if (changed() || !blocks || lba > sectors || blocks > sectors - lba || blocks > dma.bytes / 512u) return false;
         const uint32_t bytes = blocks * 512u;
         if (write) {
             __builtin_memcpy(reinterpret_cast<void*>(dma.va), buf, bytes);

@@ -92,7 +92,8 @@ inline int32_t raw_handle_one(BlkDev* dev, abi::IoRing& ring, usr::ShmVaMap& shm
     bool done = false;
 
     if ((dev->io_direct_sg || dev->io_direct_batch) &&
-        msg.shm_offset + msg.len <= kRawMaxBytes && (msg.shm_offset & ss_mask) == 0) {
+        msg.shm_offset <= kRawMaxBytes && msg.len <= kRawMaxBytes - msg.shm_offset &&
+        (msg.shm_offset & ss_mask) == 0) {
         const uint32_t need_pages = (msg.shm_offset + msg.len + kRawPageBytes - 1u) / kRawPageBytes;
         const RawShmPins* pins = raw_resolve_pins(ring, shm_cache, shm_pins, msg.shm_id, need_pages);
         if (pins) {
@@ -237,7 +238,11 @@ inline int32_t raw_handle_one(BlkDev* dev, abi::IoRing& ring, usr::ShmVaMap& shm
                         (m.shm_offset & ss_mask) != 0 || (is_write && !dev->write_sector)) {
                         break;
                     }
-                    if (m.shm_offset + m.len > detail::kRawMaxBytes) break;
+                    if (m.shm_offset > detail::kRawMaxBytes || m.len > detail::kRawMaxBytes - m.shm_offset) break;
+                    if (!shm_cache.find(m.shm_id)) shm_pins.erase(m.shm_id);
+                    if (!shm_cache.map(ring, m.shm_id, 0)) break;
+                    const uint64_t shm_size = shm_cache.entry(m.shm_id)->size;
+                    if (m.shm_offset > shm_size || m.len > shm_size - m.shm_offset) break;
                     const uint32_t need_pages = (m.shm_offset + m.len + detail::kRawPageBytes - 1u) / detail::kRawPageBytes;
                     const detail::RawShmPins* pins = detail::raw_resolve_pins(ring, shm_cache, shm_pins, m.shm_id, need_pages);
                     if (!pins) break;

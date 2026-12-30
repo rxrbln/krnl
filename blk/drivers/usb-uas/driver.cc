@@ -336,6 +336,11 @@ BlkDev* open_uas_disk(const abi::UsbDevInfo& info, const usb::UsbUasFunction& fn
     b.max_targets   = 1u;
     b.host_id       = 0xFFu;
     b.max_cmd_bytes = info.max_buf < kDataBuf ? info.max_buf : kDataBuf;
+    if (b.max_cmd_bytes == 0u) {
+        if (d->hcd) usb::client_close(d->hcd);
+        usr::destroy(d);
+        return nullptr;
+    }
     b.cdb16         = true;
     b.exec_queue    = uas_exec;
     b.release       = uas_release;

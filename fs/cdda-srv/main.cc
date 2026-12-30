@@ -394,8 +394,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         });
                     } else {
                         const TrackEntry& t = fs.tracks[f.track_idx];
-                        const uint32_t foff = msg.file_offset;
-                        size_t to_read = (foff < t.file_size) ? (t.file_size - foff) : 0u;
+                        const uint32_t foff = (msg.file_offset < t.file_size) ? static_cast<uint32_t>(msg.file_offset) : t.file_size;
+                        size_t to_read = (msg.file_offset < t.file_size) ? (t.file_size - foff) : 0u;
                         if (to_read > msg.len) to_read = msg.len;
 
                         uint8_t hdr[kAiffHeaderBytes];

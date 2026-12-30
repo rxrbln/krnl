@@ -2169,10 +2169,13 @@ struct BtrfsFs {
                             if (ext_type == kExtentInline) {
                                 const uint64_t ext_len = compression ? ram_bytes
                                     : (ram_bytes < (sz - kExtentInlineOffset) ? ram_bytes : (sz - kExtentInlineOffset));
+                                if (ext_len > ~uint64_t{0} - ext_start) { io_err = true; return false; }
                                 ext_end = ext_start + ext_len;
                             } else if (ext_type == kExtentReg || ext_type == kExtentPrealloc) {
                                 if (sz < kExtentRegSize) return true;
-                                ext_end = ext_start + rd_le64(data + kExtentBytes);
+                                const uint64_t ext_len = rd_le64(data + kExtentBytes);
+                                if (ext_len > ~uint64_t{0} - ext_start) { io_err = true; return false; }
+                                ext_end = ext_start + ext_len;
                             } else {
                                 return true;
                             }
@@ -2215,8 +2218,15 @@ struct BtrfsFs {
                                 const uint8_t* csrc = nullptr;
                                 size_t csrc_len = 0;
                                 const uint64_t at = ext_type == kExtentInline ? 0 : rd_le64(data + kExtentDiskBytenr);
-                                const uint64_t src_off = (ext_type == kExtentInline ? 0 : rd_le64(data + kExtentOffset)) + (ov_start - ext_start);
-                                if (at != 0 && at == unpacked_at && unpacked.size() == ram_bytes && src_off + ov_len <= ram_bytes) {
+                                const uint64_t ext_off = ext_type == kExtentInline ? 0 : rd_le64(data + kExtentOffset);
+                                const uint64_t rel_off = ov_start - ext_start;
+                                if (ext_off > ram_bytes || rel_off > ram_bytes - ext_off ||
+                                    ov_len > ram_bytes - ext_off - rel_off) {
+                                    io_err = true;
+                                    return false;
+                                }
+                                const uint64_t src_off = ext_off + rel_off;
+                                if (at != 0 && at == unpacked_at && unpacked.size() == ram_bytes) {
                                     __builtin_memcpy(dst + dst_off, unpacked.data() + src_off, ov_len);
                                     return true;
                                 }
@@ -2239,7 +2249,7 @@ struct BtrfsFs {
                                     csrc_len = static_cast<size_t>(disk_num_bytes);
                                 }
                                 size_t dec_len = 0;
-                                bool dec_ok = unpacked.resize(static_cast<size_t>(ram_bytes)) && src_off + ov_len <= ram_bytes;
+                                bool dec_ok = unpacked.resize(static_cast<size_t>(ram_bytes));
                                 if (dec_ok) {
                                     if (compression == kCompressionZlib)
                                         dec_ok = usr::inflate_zlib(csrc, csrc_len, unpacked.data(), unpacked.size(), &dec_len);

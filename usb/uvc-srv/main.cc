@@ -142,7 +142,7 @@ usr::ShmVaMap g_shm;
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t offset, uint32_t len) {
     if (offset > 65536u || len > 65536u - offset) return nullptr;
-    return g_shm.map(ring, shm_id);
+    return g_shm.slice(ring, shm_id, offset, len);
 }
 
 bool eq_str(const char* a, size_t n, const char* b) {
@@ -708,8 +708,11 @@ struct UvcDevice {
         char hdr[48];
         TextOut ho{hdr, sizeof(hdr)};
         ho.s("P6\n"); ho.u(ready_w); ho.c(' '); ho.u(ready_h); ho.s("\n255\n");
-        const uint32_t pixels = static_cast<uint32_t>(ready_w) * ready_h;
-        const uint32_t need = static_cast<uint32_t>(ho.pos) + pixels * 3u;
+        const uint64_t pixels64 = static_cast<uint64_t>(ready_w) * ready_h;
+        const uint64_t need64 = static_cast<uint64_t>(ho.pos) + pixels64 * 3ULL;
+        if (pixels64 == 0u || need64 > 64ULL * 1024u * 1024u) return false;
+        const uint32_t pixels = static_cast<uint32_t>(pixels64);
+        const uint32_t need = static_cast<uint32_t>(need64);
         if (ppm_cap < need) {
             if (ppm_buf) usr::free(ppm_buf);
             ppm_buf = static_cast<uint8_t*>(usr::malloc(need));
@@ -949,17 +952,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             continue;
         }
 
-        char* shm = nullptr;
         char* buf = nullptr;
         if (msg.shm_id != 0) {
-            shm = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
-            if (!shm) {
+            buf = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
+            if (!buf) {
                 usr::ring_call(ring, usr::make_sqe(
                     abi::OpCode::kIpcReply, msg.req_id, 0, 0,
                     static_cast<uint32_t>(abi::kErrInval), 211));
                 continue;
             }
-            buf = shm + msg.shm_offset;
         } else {
             if (msg.len > sizeof(msg.data)) msg.len = sizeof(msg.data);
             buf = msg.data;
@@ -967,7 +968,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
         const auto node = static_cast<UvcVfsNode>(msg.fid);
         if (op == abi::OpCode::kRead) {
-            if (msg.shm_id == 0 || !shm || !buf) {
+            if (msg.shm_id == 0 || !buf) {
                 reply_code = abi::kErrInval;
             } else if (node == kNodeRootDir) {
                 const char* lst = g_uvc.present ? "0/" : "";

@@ -38,22 +38,26 @@ bool starts_with(const uint8_t* p, const char* s) { return __builtin_memcmp(p, s
 
 // "ER" Driver Descriptor Map at block 0 or "PM" at block 1
 bool read_apm(const Reader& r, const uint8_t* sec0, usr::Vec<Partition>* out) {
+    if (r.ss == 0u || r.ss > 4096u) return false;
     uint32_t per_block = 1;
     if (starts_with(sec0, "ER")) {
         const uint32_t dd_blk = abi::rd_be16(sec0 + part::kApmDdmBlkSzOff);
         if (dd_blk > r.ss && (dd_blk % r.ss) == 0u) per_block = dd_blk / r.ss;
     }
+    if (per_block == 0u || per_block > 8u) return false;
     uint8_t s[4096]{};
     if (!r.read(per_block, s) || !starts_with(s, "PM")) return false;
     const uint32_t entries = abi::rd_be32(s + part::kApmMapCountOff);
     if (!entries || entries > kMaxEntries) return false;
+    const uint64_t max_lba = r.dev && r.dev->sectors ? r.dev->sectors : ~uint64_t{0} / r.ss;
     uint32_t number = 0;
-    for (uint32_t i = 0; i < entries && r.read((1u + i) * per_block, s) && starts_with(s, "PM"); ++i) {
+    for (uint32_t i = 0; i < entries && r.read(static_cast<uint64_t>(1u + i) * per_block, s) && starts_with(s, "PM"); ++i) {
         s[part::kApmPTypeOff + 32u] = 0;
         if (starts_with(s + part::kApmPTypeOff, "Apple_Free")) continue;
-        add(out, ++number, static_cast<uint64_t>(abi::rd_be32(s + part::kApmPStartOff)) * per_block,
-            static_cast<uint64_t>(abi::rd_be32(s + part::kApmPCountOff)) * per_block,
-            reinterpret_cast<const char*>(s + part::kApmPTypeOff));
+        const uint64_t start = static_cast<uint64_t>(abi::rd_be32(s + part::kApmPStartOff)) * per_block;
+        const uint64_t count = static_cast<uint64_t>(abi::rd_be32(s + part::kApmPCountOff)) * per_block;
+        if (count == 0u || start >= max_lba || count > max_lba - start) continue;
+        add(out, ++number, start, count, reinterpret_cast<const char*>(s + part::kApmPTypeOff));
     }
     return true;
 }

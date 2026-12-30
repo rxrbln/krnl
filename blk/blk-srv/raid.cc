@@ -418,10 +418,11 @@ const char* RaidSet::load_dm_raid(abi::IoRing& ring, uint64_t present, uint64_t 
     uint64_t bytes = 0;
     if (usable) {
         shape_.region = chunk;
-        regions_ = (shape_.leg_bytes + chunk - 1u) / chunk;
+        regions_ = shape_.leg_bytes / chunk + ((shape_.leg_bytes % chunk) != 0u ? 1u : 0u);
         bytes = (sizeof(head) + (regions_ + 7u) / 8u + kPage - 1u) / kPage * kPage;
     }
-    if (!usable || kBitmapAt + bytes > shape_.meta_bytes) {
+    constexpr uint64_t kMaxRaidRegions = 16ULL << 20;
+    if (!usable || regions_ > kMaxRaidRegions || bytes > shape_.meta_bytes || kBitmapAt > shape_.meta_bytes - bytes) {
         if (failed || shape_.level == 5) return "its bitmap is not usable";
         shape_.record = RaidRecord::None;
         regions_ = 0;

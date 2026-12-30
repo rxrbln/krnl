@@ -541,19 +541,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         const int32_t ep = static_cast<int32_t>(msg.reserved & 0xFFFFu);
         const auto op = static_cast<abi::OpCode>(msg.op);
         int32_t status = abi::kErrNotImpl;
-        char* shm_base = (msg.shm_id && msg.shm_offset <= 4096u && msg.len <= 4096u - msg.shm_offset)
-                             ? shm.map(ring, msg.shm_id) : nullptr;
-        char* shm_buf = shm_base ? shm_base + msg.shm_offset : nullptr;
+        char* shm_buf = (msg.shm_id && msg.shm_offset <= 4096u && msg.len <= 4096u - msg.shm_offset)
+                             ? shm.slice(ring, msg.shm_id, msg.shm_offset, msg.len) : nullptr;
 
         if (ep == ep_hwmon) {
             if (op == abi::OpCode::kRead) {
                 if (msg.file_offset == 0) build_hwmon();
                 status = shm_buf ? copy_text(g->hwmon_snapshot, msg, shm_buf) : abi::kErrInval;
             } else if (op == abi::OpCode::kWrite) {
-                const char* cmd = shm_buf ? shm_buf : msg.data;
-                const bool rescan = msg.len >= 6 && cmd[0] == 'r' && cmd[1] == 'e' && cmd[2] == 's' && cmd[3] == 'c';
-                if (rescan) detect_all();
-                status = rescan ? static_cast<int32_t>(msg.len) : abi::kErrInval;
+                const char* cmd = shm_buf ? shm_buf : (msg.shm_id || msg.len > sizeof(msg.data)) ? nullptr : msg.data;
+                const bool rescan = cmd && msg.len >= 6 && cmd[0] == 'r' && cmd[1] == 'e' && cmd[2] == 's' && cmd[3] == 'c';
+                if (!rescan) status = abi::kErrInval;
+                else if ((msg.client_caps & abi::kCapHwCtl) == 0) status = abi::kErrPerm;
+                else {
+                    detect_all();
+                    status = static_cast<int32_t>(msg.len);
+                }
             } else if (op == abi::OpCode::kClose || op == abi::OpCode::kOpen) {
                 status = 0;
             }

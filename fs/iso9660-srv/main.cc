@@ -218,7 +218,8 @@ struct Iso9660Fs {
         const uint8_t* area = rec;
         uint32_t at = system_use(rec) + su_skip, end = rec[0];
         bool in_part = false;
-        for (uint64_t left = uint64_t{blocks} + 1u;; --left) { // a damaged disc may have loops
+        constexpr uint32_t kMaxCeHops = 64u;
+        for (uint32_t left = (blocks < kMaxCeHops ? blocks : kMaxCeHops) + 1u;; --left) { // a damaged disc may have loops
             uint32_t next_lba = 0, next_off = 0, next_len = 0;
             while (at + 4u <= end) {
                 const uint8_t* const p = area + at;

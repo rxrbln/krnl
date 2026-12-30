@@ -173,7 +173,7 @@ int32_t open_pipe(Session* s, Device* d, abi::UsbPipeInfo* info) {
     for (const Claim& c : d->claims) claimed |= c.session == s->id && c.iface == iface;
     if (iface < 0 || !claimed) return abi::kErrPerm;
     UsbHcd* hcd = d->host->hcd;
-    if (!info->slots || info->slots > 256u || (info->slots & (info->slots - 1u)) || !info->bufs || info->bufs > info->slots ||
+    if (!info->max_pkt || !info->slots || info->slots > 256u || (info->slots & (info->slots - 1u)) || !info->bufs || info->bufs > info->slots ||
         !info->buf_size || info->buf_size > hcd->max_buf || (info->buf_size & (info->buf_size - 1u)) || info->type > abi::kUsbIsoc ||
         info->streams > hcd->max_streams) {
         return abi::kErrInval;

@@ -977,14 +977,14 @@ int32_t rename_file(Fat32Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg) {
     }
     usr::Vec<uint16_t> units;
     if (!long_name(leaf, len, units)) return abi::kErrInval;
-    if (replaces) {
-        fs.dir_mark_deleted(old);
-        forget_file(fs, old);
-    }
     uint8_t was[32];
     const uint8_t* const entry = fs.sec_get(src.entry_sec);
     if (!entry) return abi::kErrIo;
     __builtin_memcpy(was, entry + src.entry_off, 32);
+    if (replaces) {
+        fs.dir_mark_deleted(old);
+        forget_file(fs, old);
+    }
     if (!fs.dir_add_entry(dir_clus, leaf, len, src.attr, src.first_clus, src.size, &to)) {
         if (dir_clus != src.dir_clus || !fs.dir_rename_in_place(src, leaf, len, &to)) return abi::kErrNoMem;
     } else fs.dir_mark_deleted(src);
@@ -1180,13 +1180,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                             cur_clus = fs.fat_get(cur_clus);
                             --skip_clus;
                         }
+                        bool io_err = false;
                         while (copied < to_read && cur_clus >= 2u && cur_clus < fs.max_clus) {
                             const uint32_t sec_idx = in_clus / 512u;
                             const uint32_t sec_off = in_clus % 512u;
                             size_t chunk = 512u - sec_off;
                             if (chunk > to_read - copied) chunk = to_read - copied;
                             const uint8_t* sp = fs.sec_get(fs.clus_to_sec(cur_clus) + sec_idx);
-                            if (sp && dst) {
+                            if (!sp) { io_err = true; break; }
+                            if (dst) {
                                 for (size_t i = 0; i < chunk; ++i) {
                                     dst[msg.shm_offset + copied + i] = static_cast<char>(sp[sec_off + i]);
                                 }
@@ -1198,8 +1200,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                                 cur_clus = fs.fat_get(cur_clus);
                             }
                         }
-                        if (dst && copied < msg.len) dst[msg.shm_offset + copied] = '\0';
-                        reply_status = static_cast<int32_t>(copied);
+                        if (io_err) {
+                            reply_status = abi::kErrIo;
+                        } else {
+                            if (dst && copied < msg.len) dst[msg.shm_offset + copied] = '\0';
+                            reply_status = static_cast<int32_t>(copied);
+                        }
                     }
                 }
             }
@@ -1328,9 +1334,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             } else if (fs.ex.fat) {
                 if (fs.ex.resize(fs, f.loc, msg.file_offset, exfat_stamp(ring))) find_open(f.loc, &f.loc);
                 else reply_status = abi::kErrIo;
+            } else if (msg.file_offset > UINT32_MAX) {
+                reply_status = abi::kErrTooBig;
             } else {
                 const uint32_t before = f.loc.size;
-                if (!fs.resize(f.loc, msg.file_offset)) {
+                if (!fs.resize(f.loc, static_cast<uint32_t>(msg.file_offset))) {
                     fs.resize(f.loc, before);
                     reply_status = abi::kErrNoMem;
                 }

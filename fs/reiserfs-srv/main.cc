@@ -65,6 +65,7 @@ usr::OpenFiles<OpenFid> g_fids;
 usr::ClientChains g_chains;
 usr::RecordLocks g_locks;
 usr::Vec<char> g_ctl_reply;
+uint32_t g_ctl_reply_fid = 0;
 
 bool is_inode_open(const reiserfs::Inode& ino) {
     for (size_t i = 0; i < g_fids.size(); ++i) {
@@ -94,6 +95,7 @@ void close_fid(reiserfs::ReiserFs& fs, uint32_t fid, uint32_t client_id) {
     if (!g_fids.open(fid)) return;
     const OpenFid f = g_fids[fid - 1u];
     if (!f.is_ctl) usr::drop_locks(g_locks, Tree::number(f.inode), client_id);
+    if (g_ctl_reply_fid == fid) { g_ctl_reply_fid = 0; g_ctl_reply.clear(); }
     g_fids.close(fid);
     if (f.is_ctl || f.lost || fs.read_only) return;
     if (!is_inode_open(f.inode)) {
@@ -110,7 +112,7 @@ struct CtlWord {
     size_t      len;
 };
 
-int32_t run_ctl_command(Tree& tree, const usr::Client& who, OpenFid& ctl, const char* text, size_t size) {
+int32_t run_ctl_command(Tree& tree, const usr::Client& who, OpenFid& ctl, uint32_t ctl_fid, const char* text, size_t size) {
     reiserfs::ReiserFs& fs = tree.fs;
     usr::Vec<char> line;
     usr::Vec<CtlWord> words;
@@ -131,33 +133,40 @@ int32_t run_ctl_command(Tree& tree, const usr::Client& who, OpenFid& ctl, const 
 
     ctl.has_ctl_reply = false;
     g_ctl_reply.clear();
+    g_ctl_reply_fid = 0;
 
     if (is("xattr-set")) {
         if (fs.read_only || !who.may(Tree::owner(at.node), usr::kMayWrite)) return abi::kErrPerm;
         if (words.size() != 4u || words[2].len == 0u) return abi::kErrInval;
+        if (who.uid() != 0u && !usr::starts_with(words[2].text, words[2].len, "user.")) return abi::kErrPerm;
         return fs.set_xattr(at.node, words[2].text, words[2].len,
                             reinterpret_cast<const uint8_t*>(words[3].text), words[3].len) ? abi::kErrOk : abi::kErrIo;
     }
     if (is("xattr-get")) {
+        if (!who.may(Tree::owner(at.node), usr::kMayRead)) return abi::kErrPerm;
         if (words.size() != 3u || words[2].len == 0u) return abi::kErrInval;
         usr::Vec<uint8_t> val;
         if (!fs.get_xattr(at.node, words[2].text, words[2].len, val)) return abi::kErrNoEnt;
         if (!val.empty() && !g_ctl_reply.append(reinterpret_cast<const char*>(val.data()), val.size())) return abi::kErrNoMem;
         ctl.has_ctl_reply = true;
+        g_ctl_reply_fid = ctl_fid;
         return abi::kErrOk;
     }
     if (is("xattr-del")) {
         if (fs.read_only || !who.may(Tree::owner(at.node), usr::kMayWrite)) return abi::kErrPerm;
         if (words.size() != 3u || words[2].len == 0u) return abi::kErrInval;
+        if (who.uid() != 0u && !usr::starts_with(words[2].text, words[2].len, "user.")) return abi::kErrPerm;
         return fs.remove_xattr(at.node, words[2].text, words[2].len) ? abi::kErrOk : abi::kErrNoEnt;
     }
     if (is("xattr-list")) {
+        if (!who.may(Tree::owner(at.node), usr::kMayRead)) return abi::kErrPerm;
         if (words.size() != 2u) return abi::kErrInval;
         if (!fs.list_xattrs(at.node, [&](const char* nm, size_t nlen) {
                 (void)g_ctl_reply.append(nm, nlen);
                 (void)g_ctl_reply.push('\n');
             })) return abi::kErrIo;
         ctl.has_ctl_reply = true;
+        g_ctl_reply_fid = ctl_fid;
         return abi::kErrOk;
     }
     return abi::kErrInval;
@@ -429,7 +438,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                             reply_status = abi::kErrPerm;
                         } else if (reply_status == abi::kErrOk && !ent.is_dir && !ent.is_fifo && want_trunc) {
                             if (!fs.truncate_file(ent, 0)) reply_status = abi::kErrIo;
-                            else refresh_open_inodes(ent);
+                            else {
+                                if (msg.client_uid != 0u) {
+                                    const uint16_t orig = ent.mode;
+                                    uint16_t mode = orig;
+                                    usr::strip_suid_sgid(mode);
+                                    if (mode != orig) {
+                                        ent.mode = mode;
+                                        (void)fs.write_inode(ent);
+                                    }
+                                }
+                                refresh_open_inodes(ent);
+                            }
                         }
                         const int32_t slot = reply_status == abi::kErrOk ? g_fids.free_slot() : 0;
                         if (slot < 0) reply_status = abi::kErrNoMem;
@@ -464,7 +484,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                 if (!dst) {
                     reply_status = abi::kErrInval;
                 } else if (g_fids[fid - 1u].is_ctl) {
-                    if (g_fids[fid - 1u].has_ctl_reply) {
+                    if (g_fids[fid - 1u].has_ctl_reply && g_ctl_reply_fid == fid) {
                         reply_status = static_cast<int32_t>(usr::read_slice(g_ctl_reply.data(), g_ctl_reply.size(),
                                                                             msg.file_offset, dst + msg.shm_offset, msg.len));
                     } else {
@@ -531,7 +551,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                             reply_status = static_cast<int32_t>(wlen);
                         }
                     } else {
-                        reply_status = run_ctl_command(tree, usr::Client(ring, msg), g_fids[fid - 1u], src, wlen);
+                        reply_status = run_ctl_command(tree, usr::Client(ring, msg), g_fids[fid - 1u], fid, src, wlen);
                         if (reply_status == abi::kErrOk) reply_status = static_cast<int32_t>(wlen);
                     }
                 } else if (g_fids[fid - 1u].lost) {

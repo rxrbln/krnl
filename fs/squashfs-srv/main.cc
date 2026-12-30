@@ -328,9 +328,12 @@ struct SquashFs {
             out->size                 = rd_le32(b + 12);
             out->block_sizes_blk_off  = blk_off;
             out->block_sizes_byte_off = byte_off;
-            out->num_blocks = (out->frag_index == kSqfsNoFragment)
-                ? static_cast<uint32_t>((out->size + sb.block_size - 1u) >> sb.block_log)
-                : static_cast<uint32_t>(out->size >> sb.block_log);
+            if (out->frag_index != kSqfsNoFragment && out->frag_offset > sb.block_size) return false;
+            const uint64_t nblks = (out->frag_index == kSqfsNoFragment)
+                ? ((out->size + sb.block_size - 1ULL) >> sb.block_log)
+                : (out->size >> sb.block_log);
+            if (nblks > 0x1000000ULL) return false;
+            out->num_blocks = static_cast<uint32_t>(nblks);
             return true;
         }
         if (out->type == kInodeExtFile) {
@@ -343,9 +346,13 @@ struct SquashFs {
             out->frag_offset          = rd_le32(b + 32);
             out->block_sizes_blk_off  = blk_off;
             out->block_sizes_byte_off = byte_off;
-            out->num_blocks = (out->frag_index == kSqfsNoFragment)
-                ? static_cast<uint32_t>((out->size + sb.block_size - 1u) >> sb.block_log)
-                : static_cast<uint32_t>(out->size >> sb.block_log);
+            if (out->size > ~uint64_t{0} - sb.block_size) return false;
+            if (out->frag_index != kSqfsNoFragment && out->frag_offset > sb.block_size) return false;
+            const uint64_t nblks = (out->frag_index == kSqfsNoFragment)
+                ? ((out->size + sb.block_size - 1ULL) >> sb.block_log)
+                : (out->size >> sb.block_log);
+            if (nblks > 0x1000000ULL) return false;
+            out->num_blocks = static_cast<uint32_t>(nblks);
             return true;
         }
         if (out->type == kInodeBasicSymlink || out->type == kInodeExtSymlink) {
@@ -564,9 +571,13 @@ struct SquashFs {
         if (!ino.is_file()) return false;
 
         // Read the file's block_sizes table up to the last full block needed.
-        const uint32_t first_blk = static_cast<uint32_t>(offset >> sb.block_log);
-        const uint32_t last_blk  = static_cast<uint32_t>((offset + to_read - 1u) >> sb.block_log);
+        const uint64_t first_blk64 = offset >> sb.block_log;
+        const uint64_t last_blk64  = (offset + to_read - 1u) >> sb.block_log;
+        if (first_blk64 > ino.num_blocks || last_blk64 > 0x1000000ULL) return false;
+        const uint32_t first_blk = static_cast<uint32_t>(first_blk64);
+        const uint32_t last_blk  = static_cast<uint32_t>(last_blk64);
         const uint32_t need_blks = (last_blk < ino.num_blocks) ? (last_blk + 1u) : ino.num_blocks;
+        if (need_blks > 1048576u) return false;
 
         usr::Vec<uint32_t> blk_sizes;
         if (need_blks > 0u) {
@@ -614,8 +625,9 @@ struct SquashFs {
                 if (!lookup_fragment(ino.frag_index, &fstart, &fraw_sz)) return false;
                 size_t decoded = 0u;
                 const uint8_t* fp = read_data_block(fstart, fraw_sz, &decoded);
+                if (!fp || ino.frag_offset > decoded || boff > decoded - ino.frag_offset ||
+                    chunk > decoded - ino.frag_offset - boff) return false;
                 const size_t foff = static_cast<size_t>(ino.frag_offset) + boff;
-                if (!fp || foff + chunk > decoded) return false;
                 for (size_t i = 0; i < chunk; ++i) dst[copied + i] = fp[foff + i];
             }
             copied += chunk;

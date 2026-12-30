@@ -475,7 +475,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                             reply_status = abi::kErrPerm;
                         } else if (reply_status == abi::kErrOk && !ent.is_dir && want_trunc) {
                             if (!fs.truncate_file(ent, 0)) reply_status = abi::kErrIo;
-                            else refresh_open_inodes(ent);
+                            else {
+                                if (msg.client_uid != 0u) {
+                                    const uint16_t orig = static_cast<uint16_t>(ent.mode);
+                                    uint16_t mode = orig;
+                                    usr::strip_suid_sgid(mode);
+                                    if (mode != orig) {
+                                        ent.mode = (ent.mode & ~07777u) | (mode & 07777u);
+                                        (void)fs.write_inode_item(ent);
+                                    }
+                                }
+                                refresh_open_inodes(ent);
+                            }
                         }
                         const int32_t slot = reply_status == abi::kErrOk ? g_fids.free_slot() : 0;
                         if (slot < 0) {

@@ -242,7 +242,7 @@ int32_t tty_control(Terminal& tty, LineQueue& input, const abi::IpcMsg& msg, cha
         if (msg.len != 0) return abi::kErrInval;
         uint32_t new_fg = 0;
         __builtin_memcpy(&new_fg, msg.data, sizeof(new_fg));
-        if (!abi::client_root(msg) && new_fg != 0 && new_fg != msg.client_id) return abi::kErrPerm;
+        if (!abi::client_root(msg) && new_fg != msg.client_id && !(new_fg == 0 && fg_pid == msg.client_id)) return abi::kErrPerm;
         fg_pid = new_fg;
         return abi::kErrOk;
     }
@@ -1133,7 +1133,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if (!client_page && n > sizeof(msg.data)) {
                             n = sizeof(msg.data);
                         }
-                        if (usr::starts_with(src, n, "inject ")) {
+                        if (usr::starts_with(src, n, "fg ")) {
+                            uint32_t pid = 0;
+                            for (size_t i = 3; i < n && src[i] >= '0' && src[i] <= '9'; ++i) {
+                                pid = pid * 10u + static_cast<uint32_t>(src[i] - '0');
+                            }
+                            if (!abi::client_root(msg) && pid != msg.client_id && !(pid == 0 && u.fg_pid == msg.client_id)) {
+                                reply_status = static_cast<uint32_t>(abi::kErrPerm);
+                            } else {
+                                u.fg_pid = pid;
+                                reply_status = static_cast<uint32_t>(n);
+                            }
+                        } else if (!abi::client_root(msg)) {
+                            reply_status = static_cast<uint32_t>(abi::kErrPerm);
+                        } else if (usr::starts_with(src, n, "inject ")) {
                             for (size_t i = 7; i < n; ++i) push_rx_char(u, src[i]);
                             reply_status = static_cast<uint32_t>(n);
                         } else if (usr::starts_with(src, n, "rawon")) {
@@ -1149,19 +1162,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         } else if (usr::starts_with(src, n, "ctrlc")) {
                             send_sigint(u);
                             reply_status = static_cast<uint32_t>(n);
-                        } else if (usr::starts_with(src, n, "fg ")) {
-                            uint32_t pid = 0;
-                            for (size_t i = 3; i < n && src[i] >= '0' && src[i] <= '9'; ++i) {
-                                pid = pid * 10u + static_cast<uint32_t>(src[i] - '0');
-                            }
-                            if (!abi::client_root(msg) && pid != 0 && pid != msg.client_id) {
-                                reply_status = static_cast<uint32_t>(abi::kErrPerm);
-                            } else {
-                                u.fg_pid = pid;
-                                reply_status = static_cast<uint32_t>(n);
-                            }
-                        } else if (!abi::client_root(msg)) {
-                            reply_status = static_cast<uint32_t>(abi::kErrPerm);
                         } else if (usr::starts_with(src, n, "baud ")) {
                             uint32_t b = 0;
                             for (size_t i = 5; i < n && src[i] >= '0' && src[i] <= '9'; ++i) {

@@ -1024,7 +1024,7 @@ struct SmbClient {
         const uint8_t* rb = resp.data() + kSmb2HdrLen;
         const uint8_t data_off = rb[2];
         const uint32_t data_len = abi::rd_le32(rb + 4u);
-        if (static_cast<size_t>(data_off) + data_len > resp.size()) return abi::kErrIo;
+        if (data_off > resp.size() || data_len > resp.size() - data_off) return abi::kErrIo;
         const uint32_t copy_len = (data_len < count) ? data_len : count;
         if (copy_len > 0u) __builtin_memcpy(dst, resp.data() + data_off, copy_len);
         return static_cast<int32_t>(copy_len);
@@ -1088,15 +1088,17 @@ struct SmbClient {
             const uint8_t* rb = resp.data() + kSmb2HdrLen;
             const uint16_t buf_off = abi::rd_le16(rb + 2u);
             const uint32_t buf_len = abi::rd_le32(rb + 4u);
-            if (buf_len == 0u || static_cast<size_t>(buf_off) + buf_len > resp.size()) return false;
+            if (buf_len == 0u || buf_off > resp.size() || buf_len > resp.size() - buf_off) return false;
 
             const uint8_t* base = resp.data() + buf_off;
             size_t off = 0;
-            while (off + 64u <= buf_len) {
+            uint32_t iters = 0;
+            while (off <= buf_len && buf_len - off >= 64u) {
+                if (++iters > 65536u) return false;
                 const uint32_t next_off = abi::rd_le32(base + off);
                 const uint32_t attrs = abi::rd_le32(base + off + 56u);
                 const uint32_t name_bytes = abi::rd_le32(base + off + 60u);
-                if (off + 64u + name_bytes > buf_len) return false;
+                if (name_bytes > buf_len - off - 64u) return false;
 
                 usr::Vec<char> name;
                 decode_utf16le_to_utf8(base + off + 64u, name_bytes, name);
@@ -1104,6 +1106,7 @@ struct SmbClient {
                                     (name.size() == 2u && name[0] == '.' && name[1] == '.');
                 if (!name.empty() && !is_dot) out.add(name.data(), name.size(), (attrs & kAttrDirectory) != 0u);
                 if (next_off == 0u) break;
+                if (next_off > buf_len - off) return false;
                 off += next_off;
             }
         }

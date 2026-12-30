@@ -83,18 +83,21 @@ bool read_fork_bytes(abi::IoRing& ring, const HfsExtent extents[8], uint64_t for
         const uint32_t log_blk = static_cast<uint32_t>(cur >> blk_shift);
         const uint32_t blk_off = static_cast<uint32_t>(cur & (bsz - 1u));
         // Map logical block through the 8 inline HFS+ extents.
-        uint32_t acc = 0, phys_blk = 0;
+        uint64_t acc = 0, phys_blk = 0;
         uint64_t run = 0; // bytes from cur to the end of its extent
         for (int e = 0; e < 8 && extents[e].block_count != 0; ++e) {
-            if (log_blk < acc + extents[e].block_count) {
-                phys_blk = extents[e].start_block + (log_blk - acc);
-                run = (static_cast<uint64_t>(acc + extents[e].block_count) << blk_shift) - cur;
+            const uint64_t next_acc = acc + extents[e].block_count;
+            if (static_cast<uint64_t>(log_blk) < next_acc) {
+                phys_blk = static_cast<uint64_t>(extents[e].start_block) + (static_cast<uint64_t>(log_blk) - acc);
+                run = (next_acc << blk_shift) - cur;
                 break;
             }
-            acc += extents[e].block_count;
+            acc = next_acc;
         }
-        if (run == 0) break;
-        const uint32_t lba = phys_blk * spb + blk_off / 512u;
+        if (run == 0 || phys_blk > (~uint64_t{0} - blk_off / 512u) / spb) break;
+        const uint64_t lba64 = phys_blk * spb + blk_off / 512u;
+        if (lba64 > UINT32_MAX) break;
+        const uint32_t lba = static_cast<uint32_t>(lba64);
         const uint32_t sec_off = blk_off % 512u;
         size_t take = want - pos < run ? want - pos : static_cast<size_t>(run);
         if (sec_off == 0 && take >= 512u) {
@@ -231,7 +234,8 @@ void read_attributes(const uint8_t* p, HfsNode& out) {
 // true. The catalog is sorted by the ID of the parent. Returns false if it cannot be read.
 template <class Visit> bool each_child(abi::IoRing& ring, uint32_t parent, Visit&& visit) {
     const uint32_t size = g_hfs.cat_node_size;
-    uint32_t left = static_cast<uint32_t>(g_hfs.cat_size / size) + 1u; // a damaged catalog may have loops
+    const uint64_t max_nodes = g_hfs.cat_size / size + 1u;
+    uint32_t left = max_nodes > 65536u ? 65536u : static_cast<uint32_t>(max_nodes); // a damaged catalog may have loops
     for (uint32_t node = g_hfs.cat_root; node != 0u; --left) {
         if (left == 0u) return false;
         const uint8_t* const at = cat_node(ring, node);

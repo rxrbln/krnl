@@ -2060,9 +2060,10 @@ struct Ext2Fs {
             if (!get_inode_block(dir_raw, child_lbn, cphys) || cphys == 0) return -1;
             const uint8_t* cblk = cache_get(cphys);
             if (!cblk) return -1;
+            const uint16_t max_entries = static_cast<uint16_t>((block_size - ext2::kDxNodeEntriesOff) / ext2::kDxEntrySize);
             const uint16_t limit = rd_le16(cblk + ext2::kDxNodeEntriesOff);
             const uint16_t count = rd_le16(cblk + ext2::kDxNodeEntriesOff + 2u);
-            if (count == 0 || count > limit) return -1;
+            if (count == 0 || count > limit || limit > max_entries) return -1;
             frames[d] = DxFrame{child_lbn, cphys, ext2::kDxNodeEntriesOff, 0u, count, limit};
             child_lbn = rd_le32(cblk + ext2::kDxNodeEntriesOff + 4u) & 0x00FFFFFFu;
         }
@@ -3702,6 +3703,11 @@ int32_t open_file(Ext2Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg, uint32_
                 fs.mapped_io(at.node.ino, 0, static_cast<size_t>(zlen), nullptr, nullptr);
             }
             fs.free_inode_blocks(at.node.raw);
+            if (msg.client_uid != 0u) {
+                uint16_t mode = rd_le16(at.node.raw + ext2::kInoMode);
+                usr::strip_suid_sgid(mode);
+                wr_le16(at.node.raw + ext2::kInoMode, mode);
+            }
             const RtcTime ts = read_rtc_time(ring);
             wr_le32(at.node.raw + ext2::kInoCtime, static_cast<uint32_t>(ts.sec));
             wr_le32(at.node.raw + ext2::kInoMtime, static_cast<uint32_t>(ts.sec));

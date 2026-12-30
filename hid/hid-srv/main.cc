@@ -48,7 +48,7 @@ void start_pad(abi::IoRing& ring, const hid::EventSink& sink) {
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off, uint32_t len) {
     if (off > 4096u || len > 4096u - off) return nullptr;
-    return g_shm.map(ring, shm_id);
+    return g_shm.slice(ring, shm_id, off, len);
 }
 
 template <size_t N>
@@ -379,23 +379,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                static_cast<uint32_t>(reply_code), 105));
             continue;
         }
-        char* shm = nullptr;
         char* buf = nullptr;
         if (msg.shm_id != 0) {
-            shm = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
-            if (!shm) {
+            buf = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
+            if (!buf) {
                 usr::ring_call(ring, usr::make_sqe(
                     abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(abi::kErrInval), 105));
                 continue;
             }
-            buf = shm + msg.shm_offset;
         } else {
             if (msg.len > sizeof(msg.data)) msg.len = sizeof(msg.data);
             buf = msg.data;
         }
 
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
-            if (msg.shm_id == 0 || !shm) {
+            if (msg.shm_id == 0 || !buf) {
                 reply_code = abi::kErrInval;
             } else if (ep == ep_kbd && msg.file_offset == abi::kKbdHeldKeyOffset) {
                 if (state.kbd.readable(msg.fid) && state.held_key.type && msg.len >= sizeof(state.held_key)) {
@@ -508,23 +506,31 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         reply_code = rc < 0 ? rc : static_cast<int32_t>(msg.len);
                     }
                 } else if (starts_with(buf, msg.len, "sc ") && drv && drv->feed_scancode) {
-                    size_t pos = 3;
-                    while (pos < msg.len) {
-                        while (pos < msg.len && buf[pos] == ' ') ++pos;
-                        if (pos >= msg.len || buf[pos] == '\n') break;
-                        uint8_t sc = 0;
-                        if (!parse_hex_byte(buf, msg.len, &pos, &sc)) break;
-                        drv->feed_scancode(drv, sc, sink);
+                    if (!abi::client_root(msg)) {
+                        reply_code = abi::kErrPerm;
+                    } else {
+                        size_t pos = 3;
+                        while (pos < msg.len) {
+                            while (pos < msg.len && buf[pos] == ' ') ++pos;
+                            if (pos >= msg.len || buf[pos] == '\n') break;
+                            uint8_t sc = 0;
+                            if (!parse_hex_byte(buf, msg.len, &pos, &sc)) break;
+                            drv->feed_scancode(drv, sc, sink);
+                        }
+                        reply_code = static_cast<int32_t>(msg.len);
                     }
-                    reply_code = static_cast<int32_t>(msg.len);
                 } else if (starts_with(buf, msg.len, "ms ") && drv && drv->feed_mouse_byte) {
-                    size_t pos = 3;
-                    for (int k = 0; k < 3 && pos < msg.len; ++k) {
-                        uint8_t b = 0;
-                        if (!parse_hex_byte(buf, msg.len, &pos, &b)) break;
-                        drv->feed_mouse_byte(drv, b, sink);
+                    if (!abi::client_root(msg)) {
+                        reply_code = abi::kErrPerm;
+                    } else {
+                        size_t pos = 3;
+                        for (int k = 0; k < 3 && pos < msg.len; ++k) {
+                            uint8_t b = 0;
+                            if (!parse_hex_byte(buf, msg.len, &pos, &b)) break;
+                            drv->feed_mouse_byte(drv, b, sink);
+                        }
+                        reply_code = static_cast<int32_t>(msg.len);
                     }
-                    reply_code = static_cast<int32_t>(msg.len);
                 } else {
                     reply_code = abi::kErrInval;
                 }

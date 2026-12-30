@@ -63,13 +63,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (r <= 0) continue;
 
         const bool is_ctl = (static_cast<int32_t>(usr::msg_endpoint(msg)) == ep_lpctl);
-        char* client_page = (msg.shm_id != 0) ? shm_cache.map(ring, msg.shm_id) : nullptr;
+        char* shm_buf = (msg.shm_id != 0) ? shm_cache.slice(ring, msg.shm_id, msg.shm_offset, msg.len) : nullptr;
         uint32_t status = 0;
 
-        if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
+        if (msg.shm_id != 0 && !shm_buf) {
+            status = static_cast<uint32_t>(abi::kErrInval);
+        } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
             if (msg.file_offset > 0) {
                 status = 0u;
-            } else if (msg.shm_id == 0 || !client_page || msg.shm_offset > 4096u || msg.len > 4096u - msg.shm_offset) {
+            } else if (msg.shm_id == 0 || !shm_buf) {
                 status = static_cast<uint32_t>(abi::kErrInval);
             } else {
                 char st[128];
@@ -82,36 +84,40 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     (sr & parport::kStatSelect) ? 1u : 0u,
                     static_cast<unsigned long long>(lp0.tx_bytes));
                 const size_t n = pos < msg.len ? pos : msg.len;
-                for (size_t i = 0; i < n; ++i) client_page[msg.shm_offset + i] = st[i];
-                if (n < msg.len) client_page[msg.shm_offset + n] = '\0';
+                for (size_t i = 0; i < n; ++i) shm_buf[i] = st[i];
+                if (n < msg.len) shm_buf[n] = '\0';
                 status = static_cast<uint32_t>(n);
             }
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-            const char* src = client_page ? client_page + msg.shm_offset : msg.data;
+            const char* src = shm_buf ? shm_buf : msg.data;
             size_t n = msg.len;
-            if (!client_page && n > sizeof(msg.data)) n = sizeof(msg.data);
+            if (!shm_buf && n > sizeof(msg.data)) n = sizeof(msg.data);
             if (is_ctl) {
-                if (usr::starts_with(src, n, "reset") || usr::starts_with(src, n, "init")) {
-                    parport::reset(lp0);
-                } else if (usr::starts_with(src, n, "raw ")) {
-                    uint8_t v = 0;
-                    for (size_t i = 4; i < n; ++i) {
-                        const char c = src[i];
-                        if (c >= '0' && c <= '9') v = static_cast<uint8_t>((v << 4) | (c - '0'));
-                        else if (c >= 'a' && c <= 'f') v = static_cast<uint8_t>((v << 4) | (10 + c - 'a'));
-                        else if (c >= 'A' && c <= 'F') v = static_cast<uint8_t>((v << 4) | (10 + c - 'A'));
-                        else break;
+                if (!abi::client_root(msg)) {
+                    status = static_cast<uint32_t>(abi::kErrPerm);
+                } else {
+                    if (usr::starts_with(src, n, "reset") || usr::starts_with(src, n, "init")) {
+                        parport::reset(lp0);
+                    } else if (usr::starts_with(src, n, "raw ")) {
+                        uint8_t v = 0;
+                        for (size_t i = 4; i < n; ++i) {
+                            const char c = src[i];
+                            if (c >= '0' && c <= '9') v = static_cast<uint8_t>((v << 4) | (c - '0'));
+                            else if (c >= 'a' && c <= 'f') v = static_cast<uint8_t>((v << 4) | (10 + c - 'a'));
+                            else if (c >= 'A' && c <= 'F') v = static_cast<uint8_t>((v << 4) | (10 + c - 'A'));
+                            else break;
+                        }
+                        parport::write_raw(lp0, v);
                     }
-                    parport::write_raw(lp0, v);
+                    status = static_cast<uint32_t>(n);
                 }
-                status = static_cast<uint32_t>(n);
             } else if (n > 0) {
                 status = static_cast<uint32_t>(parport::write_spp(lp0, reinterpret_cast<const uint8_t*>(src), n));
             }
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kStat)) {
-            if (client_page && msg.len >= sizeof(abi::StatInfo)) {
-                const abi::StatInfo st{2, 0666, 0, 0};
-                __builtin_memcpy(client_page + msg.shm_offset, &st, sizeof(st));
+            if (shm_buf && msg.len >= sizeof(abi::StatInfo)) {
+                const abi::StatInfo st{2, is_ctl ? 0600u : 0666u, 0, 0};
+                __builtin_memcpy(shm_buf, &st, sizeof(st));
                 status = static_cast<uint32_t>(abi::kErrOk);
             } else {
                 status = static_cast<uint32_t>(abi::kErrInval);

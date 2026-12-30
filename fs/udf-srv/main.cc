@@ -925,9 +925,10 @@ struct UdfFs {
                                    ? read_block(ext_part, ext_lbn)
                                    : read_phys_block(fallback_phys_idx, ext_lbn);
                 if (!aed || !valid_tag(aed, kTagAed)) break;
+                if (block_size < 24u) break;
                 for (uint32_t i = 0; i < block_size; ++i) icb_buf[i] = aed[i];
                 uint32_t next_len = rd_le32(icb_buf + 20u);
-                if (24u + next_len > block_size) next_len = block_size - 24u;
+                if (next_len > block_size - 24u) next_len = block_size - 24u;
                 ad_ptr = icb_buf + 24u;
                 ad_rem = next_len;
                 cur_part_ref = ext_part;
