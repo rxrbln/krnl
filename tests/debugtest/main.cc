@@ -311,6 +311,8 @@ void registers() {
     constexpr uint64_t kOpen = 0xF0000000;
 #elif defined(__sparc__) && defined(__arch64__)
     constexpr uint64_t kOpen = 0xFF00000000;
+#elif defined(__sparc__)
+    constexpr uint64_t kOpen = 0x00F00000; // psr: icc
 #elif defined(__i860__)
     constexpr uint64_t kOpen = 0xFFFEE00D; // psr: CC, LCC, DS, DIM, KNF, SC, PS, PM; fsr: FZ, RM
 #else

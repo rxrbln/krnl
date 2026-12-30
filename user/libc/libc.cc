@@ -1844,7 +1844,12 @@ int vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap) {
             while (n > 0) emit(tmp[--n]);
             if (left) emit_pad(pad, ' ');
         } else if (spec == 'f' || spec == 'F' || spec == 'e' || spec == 'E' || spec == 'g' || spec == 'G' || spec == 'a' || spec == 'A') {
+#if defined(__sparc__) && !defined(__arch64__) && __SIZEOF_LONG_DOUBLE__ == 16
+            // The V8 ABI passes its address; clang 23's va_arg takes the words there for the value
+            const double v = long_double ? static_cast<double>(*va_arg(ap, const long double*)) : va_arg(ap, double);
+#else
             const double v = long_double ? static_cast<double>(va_arg(ap, long double)) : va_arg(ap, double);
+#endif
             libc_flt::FmtBuf fb;
             size_t pfx_len = 0;
             libc_flt::format_double(fb, v, spec, prec, alt, plus, space, &pfx_len);

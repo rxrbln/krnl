@@ -462,7 +462,7 @@ extern "C" int main(int argc, char** argv) {
         uint64_t s0 = 0, s1 = 0;
         uint32_t ns0 = 0, ns1 = 0;
         const bool active = abi::vdso_monotonic_timespec(&s0, &ns0);
-#if defined(__aarch64__) || defined(__riscv) || defined(__powerpc__) || defined(__sparc__)
+#if defined(__aarch64__) || defined(__riscv) || defined(__powerpc__) || (defined(__sparc__) && defined(__arch64__))
         if (!active) vdso_ok = false;
 #endif
         if (active) {
