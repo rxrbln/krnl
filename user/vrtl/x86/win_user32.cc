@@ -739,6 +739,23 @@ uint32_t Win::u32_create_window_common(abi::x86::VmRegs& regs, bool wide) {
             wr32(cs_va + 44u, ex_style);
         }
         regs.rax = hwnd;
+        // A visible top-level window may never receive a separate ShowWindow call.
+        // Stack callbacks in reverse order so activation follows WM_CREATE and
+        // completes before CreateWindowEx returns to the application.
+        constexpr uint32_t visible = 0x10000000u, child = 0x40000000u, minimized = 0x20000000u;
+        constexpr uint32_t no_activate = 0x08000000u; // WS_EX_NOACTIVATE
+        if ((style & (visible | child | minimized)) == visible && !(ex_style & no_activate)) {
+            const uint32_t focus[4] = {hwnd, 0x0007u /* WM_SETFOCUS */, _focus_hwnd, 0u};
+            const uint32_t active[4] = {hwnd, 0x0006u /* WM_ACTIVATE */, 1u, _active_hwnd == hwnd ? 0u : _active_hwnd};
+            const uint32_t app[4] = {hwnd, 0x001Cu /* WM_ACTIVATEAPP */, 1u, 0u};
+            const uint32_t size[4] = {hwnd, 0x0005u /* WM_SIZE */, 0u,
+                                      (static_cast<uint32_t>(wh) << 16) | static_cast<uint32_t>(ww)};
+            _active_hwnd = _focus_hwnd = hwnd;
+            invoke_callback(regs, wndproc, focus, 4u, true);
+            invoke_callback(regs, wndproc, active, 4u, true);
+            if (!active[3]) invoke_callback(regs, wndproc, app, 4u, true);
+            invoke_callback(regs, wndproc, size, 4u, true);
+        }
         const uint32_t cb_create[4]   = {hwnd, kWmCreate, 0u, cs_va};
         const uint32_t cb_nccreate[4] = {hwnd, 0x0081u /* WM_NCCREATE */, 0u, cs_va};
         invoke_callback(regs, wndproc, cb_create, 4u, true);
