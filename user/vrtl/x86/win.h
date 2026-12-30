@@ -1175,6 +1175,7 @@ private:
     uint32_t gdi_move_to_ex(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_line_to(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_set_map_mode(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_atom_name_a(Machine&, abi::x86::VmRegs&);
     uint32_t mm_open_source(Machine&, abi::x86::VmRegs&);
     uint32_t mm_time_get_dev_caps(Machine&, abi::x86::VmRegs&);
     uint32_t mm_time_set_event(Machine&, abi::x86::VmRegs&);

@@ -459,6 +459,7 @@ void Win::register_compat() {
     k("GetLogicalDrives",          0, &Win::k32_get_logical_drives);
     k("GetFileTime",               4, &Win::k32_get_file_time);
     k("FileTimeToDosDateTime",     3, &Win::k32_ft_to_dos_datetime);
+    k("GetAtomNameA",              3, &Win::k32_get_atom_name_a);
 
     // --- Missing advapi32.dll APIs ---
     auto a = [&](const char* name, uint8_t n, ApiFn fn) { register_api("advapi32.dll", name, 0, n, fn); };
@@ -514,6 +515,11 @@ void Win::register_compat() {
     u("GetClipCursor",            1, &Win::u32_get_clip_cursor);
     u("CreateCursor",             7, &Win::k32_ret_one);
     u("DestroyCursor",            1, &Win::k32_ret_one);
+    u("LoadMenuA",                2, &Win::k32_ret_zero);
+    u("GetSubMenu",               2, &Win::k32_ret_zero);
+    u("CheckMenuItem",            3, &Win::k32_ret_zero);
+    u("SetScrollRange",           5, &Win::k32_ret_zero);
+    u("BringWindowToTop",         1, &Win::k32_ret_zero);
     u("GetMenu",                   1, &Win::k32_ret_zero);
     u("GetMessageTime",            0, &Win::k32_get_tick_count);
     u("GetUpdateRect",             3, &Win::k32_ret_zero);
@@ -679,6 +685,7 @@ void Win::register_compat() {
     mm("mmioDescend",            4, &Win::mmio_descend);
     mm("mmioAscend",             3, &Win::mmio_ascend);
     mm("midiOutGetNumDevs",        0, &Win::k32_ret_zero);
+    mm("midiOutGetDevCapsA",       3, &Win::k32_ret_two); // MMSYSERR_BADDEVICEID
     mm("joyGetNumDevs",          0, &Win::k32_ret_zero);
     mm("joyGetDevCapsA",         3, &Win::mm_joy_get_dev_caps_a);
     mm("waveOutOpen", 6, &Win::mm_wave_open);
@@ -1950,6 +1957,13 @@ uint32_t Win::gdi_set_map_mode(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t mode = arg(regs, 1);
     if (mode >= 1u && mode <= 8u) dc->map_mode = mode;
     return prev;
+}
+
+uint32_t Win::k32_get_atom_name_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint16_t atom = static_cast<uint16_t>(arg(regs, 0));
+    const uint32_t cap = arg(regs, 2);
+    if (!atom || atom >= 0xc000u || !cap || cap > 0x7fffffffu) return 0;
+    return write_cstr(arg(regs, 1), cap, "#" + std::to_string(atom));
 }
 
 uint32_t Win::mm_open_source(Machine& m, abi::x86::VmRegs& regs) {
