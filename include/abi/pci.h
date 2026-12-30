@@ -260,6 +260,18 @@ constexpr uint16_t kPciVendAti      = 0x1002u;
 constexpr uint16_t kPciVendNvidia   = 0x10DEu;
 constexpr uint16_t kPciVendSgs      = 0x104Au; // SGS-Thomson, STG2000 (NV1), STG4000 (KYRO)
 constexpr uint16_t kPciDevNv1_0008 = 0x0008u, kPciDevNv1_0009 = 0x0009u; // NV1 / STG2000, driven on function 1
+// NVIDIA Maxwell (GM10x/GM20x) and Pascal (GP10x) representative PCI device IDs
+constexpr uint16_t kPciDevNvGm107Gtx750Ti = 0x1380u, kPciDevNvGm107Gtx750 = 0x1381u;
+constexpr uint16_t kPciDevNvGm108Gt840m   = 0x1341u, kPciDevNvGm108Gt940mx = 0x134Du;
+constexpr uint16_t kPciDevNvGm200TitanX   = 0x17C2u, kPciDevNvGm200Gtx980Ti = 0x17C8u;
+constexpr uint16_t kPciDevNvGm204Gtx980   = 0x13C0u, kPciDevNvGm204Gtx970 = 0x13C2u;
+constexpr uint16_t kPciDevNvGm206Gtx960   = 0x1401u, kPciDevNvGm206Gtx950 = 0x1402u;
+constexpr uint16_t kPciDevNvGp100P100_16g = 0x15F8u, kPciDevNvGp100P100_12g = 0x15F7u;
+constexpr uint16_t kPciDevNvGp102TitanX   = 0x1B00u, kPciDevNvGp102Gtx1080Ti = 0x1B06u;
+constexpr uint16_t kPciDevNvGp104Gtx1080  = 0x1B80u, kPciDevNvGp104Gtx1070 = 0x1B81u;
+constexpr uint16_t kPciDevNvGp106Gtx1060_6g = 0x1C03u, kPciDevNvGp106Gtx1060_3g = 0x1C02u;
+constexpr uint16_t kPciDevNvGp107Gtx1050Ti = 0x1C82u, kPciDevNvGp107Gtx1050 = 0x1C81u;
+constexpr uint16_t kPciDevNvGp108Gt1030   = 0x1D01u, kPciDevNvGp108Mx150 = 0x1D10u;
 constexpr uint16_t kPciDevStg4000 = 0x0010u; // STG4000 / STG4500: PowerVR KYRO and KYRO II
 constexpr uint16_t kPciVendNvidiaSgs = 0x12D2u; // NVIDIA and SGS-Thomson: RIVA 128 (0x0018) and 128ZX (0x0019)
 constexpr uint16_t kPciVendAmd      = 0x1022u;
@@ -1037,6 +1049,33 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
                 if (pci_is_amd_gcn_cik(device))             return "amd-gcn-cik";
                 if (pci_is_amd_gcn_vi(device))              return "amd-gcn-vi";
                 return "ati-radeon";
+        }
+    }
+    if (vendor == kPciVendNvidia) {
+        switch (device) {
+            case kPciDevNvGm107Gtx750Ti:
+            case kPciDevNvGm107Gtx750:     return "nv-gm107";
+            case kPciDevNvGm108Gt840m:
+            case kPciDevNvGm108Gt940mx:    return "nv-gm108";
+            case kPciDevNvGm200TitanX:
+            case kPciDevNvGm200Gtx980Ti:   return "nv-gm200";
+            case kPciDevNvGm204Gtx980:
+            case kPciDevNvGm204Gtx970:     return "nv-gm204";
+            case kPciDevNvGm206Gtx960:
+            case kPciDevNvGm206Gtx950:     return "nv-gm206";
+            case kPciDevNvGp100P100_16g:
+            case kPciDevNvGp100P100_12g:   return "nv-gp100";
+            case kPciDevNvGp102TitanX:
+            case kPciDevNvGp102Gtx1080Ti:  return "nv-gp102";
+            case kPciDevNvGp104Gtx1080:
+            case kPciDevNvGp104Gtx1070:    return "nv-gp104";
+            case kPciDevNvGp106Gtx1060_6g:
+            case kPciDevNvGp106Gtx1060_3g: return "nv-gp106";
+            case kPciDevNvGp107Gtx1050Ti:
+            case kPciDevNvGp107Gtx1050:    return "nv-gp107";
+            case kPciDevNvGp108Gt1030:
+            case kPciDevNvGp108Mx150:      return "nv-gp108";
+            default: break;
         }
     }
     if (vendor == kPciVendAli) {

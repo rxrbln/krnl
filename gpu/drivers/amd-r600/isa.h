@@ -316,6 +316,17 @@ public:
         cf_.push(c);
         use(rw_gpr);
     }
+    // MEM_STREAM0-3 EXPORT_WRITE_IND, ELEM_SIZE 0: components `mask` of rw_gpr to dword array_base + index_gpr.x + c
+    // of stream buffer `buffer`; ARRAY_SIZE 0xfff defers bounds clamping to VGT_STRMOUT_BUFFER_SIZE
+    void mem_stream_ind(uint32_t buffer, uint32_t index_gpr, uint32_t rw_gpr, uint32_t mask, uint32_t array_base = 0) {
+        close();
+        Cf c;
+        c.w0 = (array_base & 0x1fffu) | 1u << 13 | (rw_gpr & 0x7fu) << 15 | (index_gpr & 0x7fu) << 23;
+        c.w1 = 0xfffu | (mask & 0xfu) << 12 | (kCfMemStream0 + buffer) << 23 | 1u << 31;
+        cf_.push(c);
+        use(rw_gpr);
+        use(index_gpr);
+    }
     // MEM_RING EXPORT_WRITE(_IND), ELEM_SIZE 3: the four components of rw_gpr to dword array_base, plus 4 *
     // index_gpr.x when indexed. UNVERIFIED: the index counts four dwords, array_base one (Mesa sfn_fill_bytecode.cpp:220,
     // sfn_shader_gs.cpp:191); the ISA's first_mem = (ARRAY_BASE + index) * (ELEM_SIZE + 1) would scale both

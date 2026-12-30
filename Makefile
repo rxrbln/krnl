@@ -3406,6 +3406,14 @@ NVK_CG_SRCS := kep_cg sm35
 NVK_OBJS += $(patsubst %,$(USER_DIR)/fb_nvk_cg_%.o,$(NVK_CG_SRCS))
 NVK_CG_HDRS := gpu/drivers/nv-kepler/cg/kep_cg.h gpu/drivers/nv-kepler/cg/sm35.h $(NVF_HDRS)
 
+NVM_SRCS := driver vm fifo ce gr grfw grload prog pipe compute
+NVM_OBJS := $(patsubst %,$(USER_DIR)/fb_nvm_%.o,$(NVM_SRCS))
+NVM_HDRS := gpu/drivers/nv-maxwell/max.h gpu/drivers/nv-maxwell/qmd.h gpu/drivers/nv-maxwell/grfw.h gpu/drivers/nv-maxwell/pipe.h gpu/drivers/nv-maxwell/cg/max_cg.h gpu/drivers/nv-common/pipe_query.h gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-common/pushbuf.h gpu/drivers/nv-common/fifo_fence.h $(NVC_HDRS) \
+	user/common/ring_client.h
+NVM_CG_SRCS := max_cg sm50
+NVM_OBJS += $(patsubst %,$(USER_DIR)/fb_nvm_cg_%.o,$(NVM_CG_SRCS))
+NVM_CG_HDRS := gpu/drivers/nv-maxwell/cg/max_cg.h gpu/drivers/nv-maxwell/cg/sm50.h $(NVF_HDRS)
+
 NVT_SRCS := driver vm fifo gr grctx grctx_gene accel accel3d pipe pipe_state pipe_blit compute
 NVT_CG_SRCS := $(basename $(notdir $(wildcard gpu/drivers/nv-tesla/cg/*.cc)))
 NVT_OBJS := $(patsubst %,$(USER_DIR)/fb_nvt_%.o,$(NVT_SRCS)) $(patsubst %,$(USER_DIR)/fb_nvt_cg_%.o,$(NVT_CG_SRCS))
@@ -3720,6 +3728,7 @@ FB_DRV_OBJS := \
 	$(NVC_OBJS) \
 	$(NVF_OBJS) \
 	$(NVK_OBJS) \
+	$(NVM_OBJS) \
 	$(NVT_OBJS) \
 	$(XE_OBJS) \
 	$(GEN6_OBJS) \
@@ -4243,6 +4252,10 @@ $(USER_DIR)/fb_nvk_%.o: gpu/drivers/nv-kepler/%.cc $(NVK_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
+$(USER_DIR)/fb_nvm_%.o: gpu/drivers/nv-maxwell/%.cc $(NVM_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
 $(USER_DIR)/fb_nvt_%.o: gpu/drivers/nv-tesla/%.cc $(NVT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
@@ -4252,6 +4265,10 @@ $(USER_DIR)/fb_nvf_cg_%.o: gpu/drivers/nv-fermi/cg/%.cc $(NVF_HDRS)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_nvk_cg_%.o: gpu/drivers/nv-kepler/cg/%.cc $(NVK_CG_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_nvm_cg_%.o: gpu/drivers/nv-maxwell/cg/%.cc $(NVM_CG_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

@@ -366,7 +366,8 @@ FbDev* probe_nv_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (FbDev* d = probe_nv_curie_pci(ring, pinfo)) return d;
     if (FbDev* d = probe_nv_tesla_pci(ring, pinfo)) return d;
     if (FbDev* d = probe_nv_fermi_pci(ring, pinfo)) return d;
-    return probe_nv_kepler_pci(ring, pinfo);
+    if (FbDev* d = probe_nv_kepler_pci(ring, pinfo)) return d;
+    return probe_nv_maxwell_pci(ring, pinfo);
 }
 
 // Bus address of a CPU address inside a mapped memory BAR, 0 outside of them

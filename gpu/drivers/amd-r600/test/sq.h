@@ -1156,18 +1156,19 @@ private:
     }
 
     // MEM_STREAM0-3 (R600 ISA 3.4.2, CF_ALLOC_EXPORT_DWORD0/1_BUF): stream buffers only from vertex shaders, ELEM_SIZE
-    // 0 ("intended for stream-out"), nothing written past ARRAY_BASE + ARRAY_SIZE dwords. UNVERIFIED: component c of
-    // the GPR goes to dword ARRAY_BASE + c (Mesa r600_shader.c emit_streamout); burst and indexed writes not modeled
+    // 0 ("intended for stream-out"), nothing written past ARRAY_BASE + ARRAY_SIZE dwords for EXPORT_WRITE (TYPE 0)
+    // and ARRAY_BASE + INDEX_GPR.x + c for EXPORT_WRITE_IND (TYPE 1, ARRAY_SIZE 0xfff defers to buffer bounds)
     void mem_stream(uint32_t w0, uint32_t w1, uint32_t buffer)
     {
-        const uint32_t array_base = bf(w0, 0, 13), type = bf(w0, 13, 2), gpr = bf(w0, 15, 7), elem = bf(w0, 30, 2);
+        const uint32_t array_base = bf(w0, 0, 13), type = bf(w0, 13, 2), gpr = bf(w0, 15, 7), index_gpr = bf(w0, 23, 7);
+        const uint32_t elem = bf(w0, 30, 2);
         const bool rel = bf(w0, 22, 1);
         const uint32_t array_size = bf(w1, 0, 12), mask = bf(w1, 12, 4), burst = bf(w1, 17, 4) + 1;
         const bool vpm = bf(w1, 22, 1), wqm = bf(w1, 30, 1);
         if (s.pixel)
             return err("MEM_STREAM in a pixel shader: stream buffers are available only to VS programs");
-        if (type != 0)
-            return err("MEM_STREAM TYPE " + std::to_string(type) + ": only EXPORT_WRITE is modeled");
+        if (type > 1)
+            return err("MEM_STREAM TYPE " + std::to_string(type) + ": only EXPORT_WRITE and EXPORT_WRITE_IND are modeled");
         if (elem != 0)
             return err("MEM_STREAM ELEM_SIZE " + std::to_string(elem) + ": stream out takes doublewords (ELEM_SIZE 0)");
         if (burst != 1 || rel)
@@ -1176,10 +1177,18 @@ private:
         for (uint32_t i = 0; i < l.n; ++i) {
             if (!t[i] || !valid[i])
                 continue;
+            uint32_t base = array_base;
+            if (type == 1) {
+                const uint32_t* x = gpr_read(i, index_gpr, "MEM_STREAM index");
+                const uint32_t idx = x ? x[0] : 0;
+                if (array_size != 0xfffu && idx > array_size)
+                    continue;
+                base += idx;
+            }
             const uint32_t* v = gpr_read(i, gpr, "MEM_STREAM");
             for (uint32_t c = 0; c < 4; ++c)
-                if (mask >> c & 1 && c < array_size && s.stream)
-                    s.stream(buffer, array_base + c, i, v ? v[c] : 0);
+                if ((mask >> c & 1) && (type == 1 || c < array_size) && s.stream)
+                    s.stream(buffer, base + c, i, v ? v[c] : 0);
         }
     }
 

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "blit.h"
+#include "compute.h"
 #include "program_vertices.h"
 #include "programmable.h"
 
@@ -108,6 +109,55 @@ inline bool program_draw(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Dra
     return true;
 }
 
+inline bool program_dispatch(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Dispatch& dp) {
+    auto& d = *static_cast<Device*>(self);
+    auto reject = [&](const char* why) { ++d.rejects; return pipe_decline(d, why); };
+    if (!d.tested || !d.hw_2d_accel) return reject("Juniper offline");
+    if (!st.cs_ir || st.cs_ir->stage != gpu::shader::Stage::kCompute) return reject("compute shader");
+    if (!flush_programs(self, false)) return false;
+
+    uint32_t g[3] = {dp.groups[0], dp.groups[1], dp.groups[2]};
+    if (dp.indirect.size >= 12) {
+        if (dp.indirect.vram < d.vram_heap_start || dp.indirect.vram > d.vram_bytes ||
+            dp.indirect.size > d.vram_bytes - dp.indirect.vram || (dp.indirect.vram & 3u))
+            return reject("indirect dispatch buffer");
+        for (uint32_t i = 0; i < 3; ++i)
+            g[i] = abi::le32_to_cpu(d.pixels[(dp.indirect.vram + i * 4) / 4]);
+    }
+    if (!g[0] || !g[1] || !g[2]) return true;
+    for (uint32_t& n : g) n = n > gpu::pipe::kMaxGroups ? gpu::pipe::kMaxGroups : n;
+
+    volatile uint32_t* code_cpu = d.queue + kPrograms3 / 4;
+    const uint64_t code_mc = address(d, kPrograms3);
+    compute::ComputeCompiler cc{code_cpu, kProgramBytes / 8, *st.cs_ir, st.cb[2], g, d.pixels, d.vram_bytes,
+                                d.vram_heap_start};
+    const compute::CompileResult cr = cc.run();
+    if (cr.error) return reject(cr.error);
+
+    uint64_t sbuf_mc[compute::kMaxComputeSbufs]{};
+    uint32_t sbuf_bytes[compute::kMaxComputeSbufs]{};
+    const uint32_t used_mask = cr.sbuf_read_mask | cr.sbuf_write_mask;
+    const uint64_t base = d.mc + d.boot_offset;
+    for (uint32_t i = 0; i < compute::kMaxComputeSbufs; ++i) {
+        if (!((used_mask >> i) & 1u)) continue;
+        const auto& m = st.sbuf[i];
+        if (!m.size || m.vram > d.vram_bytes || m.size > d.vram_bytes - m.vram || (m.vram & 255u))
+            return reject("compute storage buffer");
+        sbuf_mc[i] = base + m.vram;
+        sbuf_bytes[i] = static_cast<uint32_t>(m.size);
+    }
+
+    Commands c{d};
+    if (!compute::emit_dispatch(c, code_mc, cr, st.cs_ir->local_size, g, sbuf_mc, sbuf_bytes,
+                                compute::kMaxComputeSbufs))
+        return reject("compute dispatch");
+    if (c.invalid || !c.finish()) {
+        d.tested = false;
+        return reject("compute fence");
+    }
+    return true;
+}
+
 inline void enable_programs(Device& d) {
     // One Juniper device. Keep the template store out of the probe stack.
     static ShaderCache cache{};
@@ -120,10 +170,11 @@ inline void enable_programs(Device& d) {
     d.pipe_buf_sys = true;
     d.pipe_native_only = true;
     d.pipe_draw = program_draw;
+    d.pipe_dispatch = program_dispatch;
     d.pipe_raster_flush = flush_programs;
     d.pipe_caps = [](FbDev*, abi::PipeCaps& c) {
         c.level = uint32_t(abi::PipeLevel::kSm2);
-        c.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatNpot;
+        c.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatNpot | abi::kPipeFeatCompute;
         c.features2 = abi::kPipeFeat2Glsl150 | abi::kPipeFeat2ProgramBatch;
         c.max_tex_size = 2048;
         c.max_fs_units = 8;
@@ -135,6 +186,12 @@ inline void enable_programs(Device& d) {
         c.max_line_width = 0x3f800000;
         c.max_aniso = 1;
         c.target_align = 64;
+        c.max_cs_threads = compute::kMaxWorkgroupThreads;
+        c.max_cs_size_x = 1024;
+        c.max_cs_size_y = 1024;
+        c.max_cs_size_z = 64;
+        c.max_cs_shared = compute::kMaxSharedBytes;
+        c.max_cs_storage_bufs = compute::kMaxComputeSbufs;
     };
     // The server owns this IR until shader_free. No async work retains it.
     // The final code depends on the linked pair and bound vertex layout.
@@ -143,6 +200,14 @@ inline void enable_programs(Device& d) {
     };
     d.pipe_shader_create = [](FbDev* fb, const gpu::shader::Module& m) -> gpu::pipe::Shader* {
         using Stage = gpu::shader::Stage;
+        if (m.stage == Stage::kCompute) {
+            if (!m.images.empty() || !m.samplers.empty() || m.shared_bytes > compute::kMaxSharedBytes) {
+                pipe_decline(*fb, "compute resources");
+                return nullptr;
+            }
+            ++static_cast<Device*>(fb)->shaders;
+            return reinterpret_cast<gpu::pipe::Shader*>(const_cast<gpu::shader::Module*>(&m));
+        }
         if ((m.stage != Stage::kVertex && m.stage != Stage::kFragment) ||
             (m.stage == Stage::kVertex && !m.samplers.empty()) || !m.images.empty() || !m.sbufs.empty()) {
             pipe_decline(*fb, "program resources");

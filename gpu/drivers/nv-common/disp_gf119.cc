@@ -21,6 +21,10 @@ namespace fb::nv {
 //                                     name     core    BL kind  HDMI kHz
 constinit const DispGf119Class kDispGk104 = {"gk104", 0x917d, 0xfe, 297000};
 constinit const DispGf119Class kDispGk110 = {"gk110", 0x927d, 0xfe, 297000};
+constinit const DispGf119Class kDispGm107 = {"gm107", 0x947d, 0xfe, 297000};
+constinit const DispGf119Class kDispGm200 = {"gm200", 0x957d, 0xfe, 594000};
+constinit const DispGf119Class kDispGp100 = {"gp100", 0x977d, 0xfe, 594000};
+constinit const DispGf119Class kDispGp102 = {"gp102", 0x987d, 0xfe, 594000};
 
 bool gf119_dp_detect(Gpu& g, const DcbOutput& o);
 bool gf119_dp_train(Gpu& g, uint32_t sor, uint32_t khz);

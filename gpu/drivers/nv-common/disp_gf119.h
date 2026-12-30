@@ -16,7 +16,7 @@ struct DispGf119Class {
     uint8_t bl_kind;   // storage kind of block-linear colour surfaces in the scanout context DMA
     uint32_t hdmi_khz; // nouveau get_tmds_link_bandwidth() for HDMI sinks on Kepler
 };
-extern const DispGf119Class kDispGk104, kDispGk110;
+extern const DispGf119Class kDispGk104, kDispGk110, kDispGm107, kDispGm200, kDispGp100, kDispGp102;
 
 // Armed or assembly state of one DAC/SOR (nouveau gf119_dac_state / gf119_sor_state).
 struct Gf119Ior {

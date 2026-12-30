@@ -67,6 +67,7 @@ struct Shader {
     uint8_t line_key = 0;    // bit 0 half z, bit 1 z clip, bit 2 quads, bit 3 the first end provokes, bit 4 adjacency
     uint64_t line_flat = 0;
     uint16_t line_binding = 0; // its constants of line_vs_params()
+    uint32_t cs_local[3] = {1, 1, 1}; // CS workgroup dimensions
     S::Module ir;
 };
 
@@ -148,7 +149,7 @@ void prog_caps(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatFmtWide | abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexRgtc |
                  abi::kPipeFeatSrgb | abi::kPipeFeatShadow | abi::kPipeFeatDepthFloat | abi::kPipeFeatStreamOut |
                  abi::kPipeFeatDepthClamp | abi::kPipeFeatTexMs | abi::kPipeFeatGeometry |
-                 abi::kPipeFeatDualSrc;
+                 abi::kPipeFeatDualSrc | abi::kPipeFeatCompute;
     c.features2 |= abi::kPipeFeat2Tex3dTarget;
     c.features2 |= abi::kPipeFeat2SrgbRender;
     // CB_BLEND0-7_CONTROL with PER_MRT_BLEND; UNVERIFIED that the R600 itself lacks them (Mesa r600_state.c:331)
@@ -168,6 +169,8 @@ void prog_caps(FbDev* self, abi::PipeCaps& c) {
     // GSVS items of 16384 dwords, within SQ_GSVS_RING_ITEMSIZE (15 bits); 32 parameters of the copy shader
     // (SPI_VS_OUT_CONFIG VS_EXPORT_COUNT); 16 input vec4s, GL 3.2's least, fetched from the ring where read
     c.max_gs_vertices = S::kMaxGsVertices, c.max_gs_vec4s = 4096, c.max_gs_inputs = 16, c.max_gs_outputs = 32;
+    c.max_cs_threads = 1024, c.max_cs_size_x = 1024, c.max_cs_size_y = 1024, c.max_cs_size_z = 64;
+    c.max_cs_shared = 0, c.max_cs_storage_bufs = kMaxComputeSbufs;
 }
 
 uint32_t prog_fmt_caps(FbDev* self, PipeFmt f) {
@@ -307,8 +310,8 @@ const char* gs_supported(const R600Dev* d, const ShaderInfo& gs) {
 // first variant
 P::Shader* prog_shader_create(FbDev* self, const S::Module& m) {
     R600Dev* d = dev_of(self);
-    const bool gs = m.stage == S::Stage::kGeometry;
-    if (m.stage != S::Stage::kVertex && m.stage != S::Stage::kFragment && !gs)
+    const bool gs = m.stage == S::Stage::kGeometry, cs = m.stage == S::Stage::kCompute;
+    if (m.stage != S::Stage::kVertex && m.stage != S::Stage::kFragment && !gs && !cs)
         return pipe_decline(*self, "shader: stage"), nullptr;
     Shader* sh = usr::make<Shader>();
     if (!sh) return nullptr;
@@ -318,6 +321,10 @@ P::Shader* prog_shader_create(FbDev* self, const S::Module& m) {
     if (m.stage == S::Stage::kVertex) {
         probe_layout(layout);
         o.attrs = layout, o.nattrs = P::kMaxAttribs, o.tex_resource_base = kVsTexBase, o.sampler_base = 0;
+        o.cbuf_resource_base = kVsCbufBase;
+    } else if (cs) {
+        for (uint32_t i = 0; i < 3; ++i) sh->cs_local[i] = m.local_size[i] ? m.local_size[i] : 1u;
+        o.sbuf_resource_base = 0, o.tex_resource_base = kVsTexBase, o.sampler_base = 0;
         o.cbuf_resource_base = kVsCbufBase;
     } else if (gs) {
         gs_options(o);
@@ -2068,6 +2075,185 @@ bool prog_clear(FbDev* self, P::State& st, const P::Clear& clr) {
     return true;
 }
 
+// Compute dispatch via VS-stage scatter: total_invocations points with SX_MISC MULTIPASS (rasterization killed),
+// storage buffer reads via VS VTX resources 0..3 (stride 4), writes via MEM_STREAM0..3 EXPORT_WRITE_IND (stride 0)
+bool prog_dispatch(FbDev* self, P::State& st, const P::Dispatch& disp) {
+    R600Dev* d = dev_of(self);
+    if (!d->ready) return false;
+    auto* sh = reinterpret_cast<Shader*>(st.cs);
+    if (!sh || sh->stage != S::Stage::kCompute || sh->variants.empty())
+        return pipe_decline(*self, "dispatch: shader");
+    const Program* cs = sh->variants[0];
+    uint32_t groups[3] = {disp.groups[0], disp.groups[1], disp.groups[2]};
+    if (disp.indirect.size >= 12) {
+        if (disp.indirect.vram + 12 > d->base.vram_bytes) return pipe_decline(*self, "dispatch: indirect bounds");
+        wait_idle(self);
+        auto* p = reinterpret_cast<const volatile uint32_t*>(d->vram + disp.indirect.vram);
+        for (uint32_t i = 0; i < 3; ++i) groups[i] = abi::le32_to_cpu(p[i]);
+    }
+    if (!groups[0] || !groups[1] || !groups[2]) return true;
+    const uint32_t lx = sh->cs_local[0], ly = sh->cs_local[1], lz = sh->cs_local[2];
+    const uint64_t lsize = uint64_t{lx} * ly * lz;
+    const uint64_t ng = uint64_t{groups[0]} * groups[1];
+    if (ng > 0x7fffffffu || ng * groups[2] > 0x7fffffffu) return pipe_decline(*self, "dispatch: workgroup count");
+    const uint64_t total = ng * groups[2] * lsize;
+    if (!total) return true;
+    if (total > 0x7fffffffu) return pipe_decline(*self, "dispatch: invocation count");
+
+    const uint32_t used_sbufs = cs->info.sbuf_reads | cs->info.sbuf_writes;
+    for (uint32_t b = 0; b < kMaxComputeSbufs; ++b) {
+        if (!(used_sbufs >> b & 1)) continue;
+        const P::Mem& m = st.sbuf[b];
+        if (m.size < 4 || m.vram + m.size > d->base.vram_bytes)
+            return pipe_decline(*self, "dispatch: storage buffer", b);
+        if ((cs->info.sbuf_writes >> b & 1) && (m.vram & 3))
+            return pipe_decline(*self, "dispatch: storage buffer alignment", b);
+    }
+
+    retire(d);
+    const uint32_t gprs[4] = {d->ps_fill_gprs ? uint32_t{d->ps_fill_gprs} : 1u, cs->gprs, 0, 0};
+    const uint32_t stack[4] = {1, cs->stack, 0, 0};
+    SqSplit split;
+    if (!sq_split(d, gprs, stack, split)) return pipe_decline(*self, "dispatch: shader resources");
+
+    gpu::Vec<uint32_t> cdrv;
+    if (cs->info.driver_vec4s && !cdrv.resize(cs->info.driver_vec4s * 4))
+        return pipe_decline(*self, "dispatch: memory");
+    for (uint32_t& w : cdrv) w = 0;
+    if (cs->info.cs_has_ids) {
+        const uint32_t base = cs->info.cs_row * 4;
+        cdrv[base + 0] = abi::cpu_to_le32(groups[0]);
+        cdrv[base + 1] = abi::cpu_to_le32(groups[1]);
+        cdrv[base + 2] = abi::cpu_to_le32(groups[2]);
+        cdrv[base + 3] = abi::cpu_to_le32(lx);
+        cdrv[base + 4] = abi::cpu_to_le32(ly);
+        cdrv[base + 5] = abi::cpu_to_le32(lz);
+        cdrv[base + 6] = abi::cpu_to_le32(lx * ly);
+        cdrv[base + 7] = abi::cpu_to_le32(static_cast<uint32_t>(lsize));
+    }
+
+    Unit cu[kProgUnits];
+    uint32_t cube = 0;
+    if (cs->info.samplers && !prepare_units(d, st.tex[P::kStageCs], cs->info, cu, cube, cdrv.data())) return false;
+    Cbufs ccb;
+    if (!place_consts(d, st, P::kStageCs, cs->info, cdrv.data(), ccb)) return false;
+
+    hdp_flush(d);
+    Commands c(*d);
+    if (split.change) emit_sq_split(c, split);
+    c.sync(kCoherTcAction | kCoherVcAction | kCoherShAction | kCoherSmxAction);
+    d->new_code = false;
+
+    for (uint32_t i = 0; i < P::kMaxTargets; ++i) c.set(kCbColor0Info + i * 4, 0u);
+    c.set(kCbTargetMask, 0u);
+    c.set(kCbShaderMask, 0u);
+    c.set(kDbDepthInfo, 0u);
+    c.set(kDbDepthControl, 0u);
+    c.set(kDbRenderControl, kDbZpassIncrementDisable);
+    c.set(kDbShaderControl, 1u << 4);
+    c.set(kSxAlphaTestControl, 0u);
+
+    const uint32_t first = d->family == Family::kR600 ? 1u << 28 : 0u;
+    const uint32_t clamp = 1u << 21;
+    c.set(kSqPgmStartVs, static_cast<uint32_t>(mc(d, cs->off) >> 8));
+    c.set(kSqPgmResourcesVs, cs->gprs | uint32_t{cs->stack} << 8 | clamp | first);
+    c.set(kSqPgmStartPs, static_cast<uint32_t>(mc(d, d->ps_fill) >> 8));
+    c.set(kSqPgmResourcesPs, (d->ps_fill_gprs ? uint32_t{d->ps_fill_gprs} : 1u) | 1u << 8 | clamp | first);
+    c.set(kSqPgmExportsPs, 2u);
+    c.set(kSpiVsOutConfig, 0u);
+    const uint32_t zero_ids[10] = {};
+    c.set(kSpiVsOutId0, zero_ids, 10);
+    c.set(kSpiPsInControl0, 1u | 1u << 28);
+    c.set(kSpiPsInControl1, 0u);
+    c.set(kSpiInterpControl0, 0u);
+    c.set(kSpiInputZ, 0u);
+    c.set(kVgtGsMode, 0u);
+    c.set(kVgtPrimitiveIdEn, 0u);
+    c.set(kVgtReuseOff, 0u);
+    c.set(kVgtVtxCntEn, 0u);
+    c.set(kPaClClipCntl, 1u << 16);
+    c.set(kPaClVsOutCntl, 0u);
+
+    emit_consts(c, 1, cs->info, ccb);
+    if (cs->info.samplers) {
+        wait_3d_idle(c);
+        for (uint32_t i = 0; i < kProgUnits; ++i) {
+            if (!(cs->info.samplers >> i & 1)) continue;
+            const uint32_t slot = kResVs + kVsTexBase + i;
+            if (cu[i].buffer) {
+                emit_buffer_resource(c, slot, cu[i].buf_at, cu[i].buf_bytes,
+                                     P::fmt_info(st.tex[P::kStageCs][i].tex.fmt).bytes, &cu[i].buf);
+                continue;
+            }
+            emit_texture(c, slot, cu[i].img);
+            c.sampler(kSampVs + i, cu[i].samp);
+            c.set(kTdVsSamplerBorderRed + i * 16, cu[i].border, 4);
+        }
+        if (cube) c.set(kTaCntlAux, d->ta_cntl_aux | (cube == 1 ? kTaDisableCubeWrap : 0u));
+    }
+    for (uint32_t b = 0; b < kMaxComputeSbufs; ++b)
+        if (cs->info.sbuf_reads >> b & 1)
+            emit_vtx_resource(c, b, mc(d, st.sbuf[b].vram), st.sbuf[b].size, 4);
+
+    if (cs->info.sbuf_writes) {
+        emit_so_flush(c);
+        c.set(kVgtStrmoutEn, 1u);
+        c.set(kVgtStrmoutBufferEn, cs->info.sbuf_writes & 0xfu);
+        uint32_t bases = 0;
+        for (uint32_t b = 0; b < kMaxComputeSbufs; ++b) {
+            if (!(cs->info.sbuf_writes >> b & 1)) continue;
+            const P::Mem& m = st.sbuf[b];
+            const uint64_t at = mc(d, m.vram);
+            const uint32_t lead = static_cast<uint32_t>(at & 255) / 4;
+            // VTX_STRIDE = 0: every invocation starts at `lead`, indexing directly via MEM_STREAM EXPORT_WRITE_IND
+            const uint32_t r[3] = {lead + static_cast<uint32_t>(m.size / 4), 0u, static_cast<uint32_t>(at >> 8)};
+            c.set(kVgtStrmoutBufferSize0 + b * 16, r, 3);
+            if (d->family >= Family::kRs780) {
+                c.packet(kPm4StrmoutBaseUpdate, 2);
+                c.emit(b);
+                c.emit(r[2]);
+            }
+            bases |= 1u << (9 + b);
+            c.packet(kPm4StrmoutBufferUpdate, 5);
+            c.emit(b << 8); // OFFSET_FROM_PACKET
+            c.emit(0u), c.emit(0u);
+            c.emit(lead), c.emit(0u);
+        }
+        if (bases) c.base_update(bases);
+    }
+
+    c.set(kVgtPrimitiveType, 1u); // POINTLIST
+    c.set(kVgtIndxOffset, 0u);
+    c.set(kVgtMinVtxIndx, 0u);
+    c.set(kVgtMaxVtxIndx, static_cast<uint32_t>(total - 1));
+    c.set(kVgtMultiPrimIbResetEn, 0u);
+    c.set(kSxMisc, 1u); // MULTIPASS: kill all primitives before rasterization
+    c.packet(kPm4IndexType, 1);
+    c.emit(1u); // 32-bit index
+    c.packet(kPm4NumInstances, 1);
+    c.emit(1u);
+    c.packet(kPm4DrawIndexAuto, 2);
+    c.emit(static_cast<uint32_t>(total));
+    c.emit(2u); // DI_SRC_SEL_AUTO_INDEX
+
+    if (cs->info.sbuf_writes) {
+        emit_so_flush(c);
+        for (uint32_t b = 0; b < kMaxComputeSbufs; ++b)
+            if (cs->info.sbuf_writes >> b & 1) c.set(kVgtStrmoutBufferSize0 + b * 16, 0u);
+        c.set(kVgtStrmoutBufferEn, 0u);
+        c.set(kVgtStrmoutEn, 0u);
+        for (uint32_t b = 0; b < kMaxComputeSbufs; ++b)
+            if (cs->info.sbuf_writes >> b & 1)
+                c.sync(kCoherSmxAction | (kCoherSo0DestBase << b) | kCoherVcAction | kCoherTcAction,
+                       st.sbuf[b].vram, st.sbuf[b].size);
+    }
+    c.set(kSxMisc, 0u);
+    restore_engine(c);
+    if (!c.post()) return pipe_decline(*self, "dispatch: ring");
+    if (split.change) sq_split_done(d, split);
+    return true;
+}
+
 } // namespace
 
 // The programmable level replaces the fixed one: gpu-srv then runs fixed-function GL through generated shaders
@@ -2077,6 +2263,7 @@ void init_prog(R600Dev* d) {
     b.pipe_tex_size = prog_tex_size;
     b.pipe_shader_create = prog_shader_create, b.pipe_shader_destroy = prog_shader_destroy;
     b.pipe_draw = prog_draw, b.pipe_draw_supported = prog_draw_supported, b.pipe_clear = prog_clear;
+    b.pipe_dispatch = prog_dispatch;
     b.pipe_blit_region = prog_blit_region;
     b.draw_tris = nullptr;
     init_query(d);

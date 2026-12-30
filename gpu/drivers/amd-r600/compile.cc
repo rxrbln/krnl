@@ -98,7 +98,7 @@ class Compiler {
 public:
     Compiler(const S::Module& m, const CompileOptions& o, isa::Program& p, ShaderInfo& info)
         : m_(m), o_(o), p_(p), info_(info), vs_(m.stage == S::Stage::kVertex), gs_(m.stage == S::Stage::kGeometry),
-          es_(vs_ && o.es) {}
+          cs_(m.stage == S::Stage::kCompute), es_(vs_ && o.es) {}
 
     const char* run() {
         if (const char* e = scan()) return e;
@@ -142,7 +142,7 @@ private:
     const CompileOptions& o_;
     isa::Program& p_;
     ShaderInfo& info_;
-    const bool vs_, gs_, es_;
+    const bool vs_, gs_, cs_, es_;
     const char* err_ = nullptr;
     uint32_t nv_ = 0, ebase_ = 0; // GS: vertices of an input primitive, GPR of the export base (vec4s, .x)
     gpu::Vec<uint8_t> gs_pv_;     // GS: input i holds nv_ GPRs, one per vertex
@@ -164,20 +164,36 @@ private:
     // ------------------------------------------------------------------ module checks and register layout
 
     const char* scan() {
-        if (m_.stage != S::Stage::kVertex && m_.stage != S::Stage::kFragment && !gs_)
-            return "only vertex, geometry and fragment shaders";
+        if (m_.stage != S::Stage::kVertex && m_.stage != S::Stage::kFragment && !gs_ && !cs_)
+            return "only vertex, geometry, fragment and compute shaders";
         if (gs_ && m_.gs_invocations > 1) return "geometry shader invocations are lowered before";
         if (es_ && o_.nso) return "stream output of an ES";
-        if (m_.sbufs.size() || m_.images.size() || m_.shared_bytes) return "memory and images are not supported";
+        if (!cs_ && (m_.sbufs.size() || m_.images.size() || m_.shared_bytes)) return "memory and images are not supported";
+        if (cs_) {
+            if (m_.images.size() || m_.shared_bytes) return "shared memory and images are not supported";
+            for (const S::StorageBuf& sb : m_.sbufs)
+                if (sb.binding >= kMaxComputeSbufs) return "storage buffer binding out of range";
+        }
         uint32_t depth = 0, loops = 0;
         for (uint32_t i = 0; i < m_.code.size(); ++i) {
             const S::Inst& in = m_.code[i];
             const S::OpClass cls = S::op_info(in.op).cls;
             if (cls == S::OpClass::kD) return "doubles are not supported";
-            if (cls == S::OpClass::kMem) return "memory and images are not supported";
+            if (cls == S::OpClass::kMem) {
+                if (cs_ && (in.op == Op::kLdG || in.op == Op::kStG)) {
+                    if (in.unit >= kMaxComputeSbufs) return "storage buffer binding out of range";
+                    if (in.op == Op::kLdG) info_.sbuf_reads |= 1u << in.unit;
+                    else info_.sbuf_writes |= 1u << in.unit;
+                    continue;
+                }
+                return "memory and images are not supported";
+            }
             switch (in.op) {
             case Op::kTg4: case Op::kLodq: return "TG4 and LODQ are lowered before (lower_gather_lodq)";
-            case Op::kBarrier: case Op::kMemBar: return "not a VS, GS or FS op";
+            case Op::kBarrier: return cs_ ? "workgroup barriers are not supported on R600/R700" : "not a VS, GS or FS op";
+            case Op::kMemBar:
+                if (!cs_) return "not a VS, GS or FS op";
+                break;
             case Op::kEmit: case Op::kEndPrim:
                 if (!gs_) return "Emit or EndPrim outside of a geometry shader";
                 if (in.unit) return "vertex streams other than 0";
@@ -206,8 +222,20 @@ private:
 
     const char* layout() {
         if (!in_gpr_.resize(m_.inputs.size())) return "out of memory";
-        uint32_t next = vs_ ? 1u : 0u; // VS R0: vertex and instance id
-        if (gs_) {
+        uint32_t next = (vs_ || cs_) ? 1u : 0u; // VS/CS R0: vertex (invocation) and instance id
+        if (cs_) {
+            for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
+                const S::Io& io = m_.inputs[i];
+                switch (io.sem) {
+                case Sem::kLocalId: case Sem::kGroupId: case Sem::kGlobalId: case Sem::kNumGroups:
+                case Sem::kLocalIndex:
+                    info_.cs_has_ids = true;
+                    break;
+                default: return "unsupported compute shader input";
+                }
+                in_gpr_[i] = static_cast<uint8_t>(next++);
+            }
+        } else if (gs_) {
             // R0.xyw, R1.xyz: ESGS ring dword offsets of the vertices, R0.z the primitive id (UNVERIFIED: Mesa
             // sfn_shader_gs.cpp:133)
             nv_ = S::gs_prim_vertices(m_.gs_in), next = 2;
@@ -299,7 +327,9 @@ private:
             info_.consts.push(cp);
         }
         info_.driver_bank = static_cast<uint32_t>(info_.consts.size());
-        info_.buffer_row = !vs_ && o_.frag_rows && info_.position_gpr >= 0 ? 1 : 0;
+        info_.cs_row = 0;
+        info_.buffer_row = cs_ ? (info_.cs_has_ids ? kComputeRows : 0u)
+                               : (!vs_ && o_.frag_rows && info_.position_gpr >= 0 ? 1u : 0u);
         uint32_t units = 0;
         for (const S::Sampler& s : m_.samplers)
             if (s.target == TexTarget::kBuffer && s.unit < 32) info_.tex_buffers |= 1u << s.unit, units = s.unit + 1u;
@@ -317,7 +347,7 @@ private:
             info_.gs_max_vertices = m_.gs_max_vertices;
         }
         for (const S::Io& io : m_.outputs) {
-            if (es_) continue; // only the ring slots the geometry shader reads matter
+            if (es_ || cs_) continue; // only the ring slots the geometry shader reads matter; CS has no outputs
             if (vs_ || gs_) {
                 switch (io.sem) {
                 case Sem::kPosition: break;
@@ -650,7 +680,79 @@ private:
     // ------------------------------------------------------------------ prologue: inputs, outputs, flags
 
     const char* prologue() {
-        if (gs_) {
+        if (cs_) {
+            if (info_.cs_has_ids) {
+                const uint32_t lx = m_.local_size[0] ? m_.local_size[0] : 1u;
+                const uint32_t ly = m_.local_size[1] ? m_.local_size[1] : 1u;
+                const uint32_t lz = m_.local_size[2] ? m_.local_size[2] : 1u;
+                const uint32_t lsize = lx * ly * lz;
+                const uint32_t b = info_.driver_bank, r0 = info_.cs_row;
+                bool need_lid = false, need_gid = false, need_global = false, need_lidx = false;
+                for (const S::Io& io : m_.inputs) {
+                    need_lid |= io.sem == Sem::kLocalId;
+                    need_gid |= io.sem == Sem::kGroupId;
+                    need_global |= io.sem == Sem::kGlobalId;
+                    need_lidx |= io.sem == Sem::kLocalIndex;
+                }
+                auto udiv_c = [&](Src x, uint32_t d, R q, R r, bool wq, bool wr) {
+                    if (d <= 1) {
+                        if (wq) o1(isa::kMov, q, x);
+                        if (wr) o1(isa::kMov, r, isa::zero());
+                    } else if ((d & (d - 1)) == 0) {
+                        const uint32_t sh = static_cast<uint32_t>(__builtin_ctz(d));
+                        if (wq) o2(isa::kLshrInt, q, x, imm(sh));
+                        if (wr) o2(isa::kAndInt, r, x, imm(d - 1));
+                    } else {
+                        const uint32_t s = scratch(4);
+                        udivmod(x, imm(d), q, r, wr, s, 0, wq);
+                        scratch_top_ -= 4;
+                    }
+                };
+                const uint32_t lidx_g = scratch(), lid_g = scratch(), grp_g = scratch();
+                // R0.x = global linear invocation ID = group_linear * lsize + local_index
+                udiv_c(isa::gpr(0, 0), lsize, R{grp_g, 3}, R{lidx_g, 0}, need_gid || need_global,
+                       need_lid || need_global || need_lidx);
+                if (need_lid || need_global) {
+                    udiv_c(isa::gpr(lidx_g, 0), lx, R{lidx_g, 1}, R{lid_g, 0}, true, true);
+                    udiv_c(isa::gpr(lidx_g, 1), ly, R{lid_g, 2}, R{lid_g, 1}, true, true);
+                }
+                if (need_gid || need_global) {
+                    const uint32_t s = scratch(4);
+                    udivmod(isa::gpr(grp_g, 3), isa::kconst(b, r0, 0), R{lidx_g, 2}, R{grp_g, 0}, true, s, 0, true);
+                    udivmod(isa::gpr(lidx_g, 2), isa::kconst(b, r0, 1), R{grp_g, 2}, R{grp_g, 1}, true, s, 0, true);
+                    scratch_top_ -= 4;
+                }
+                for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
+                    const S::Io& io = m_.inputs[i];
+                    const uint32_t g = in_gpr_[i];
+                    if (io.sem == Sem::kLocalId) {
+                        for (uint32_t c = 0; c < 3; ++c) o1(isa::kMov, R{g, c}, isa::gpr(lid_g, c));
+                        o1(isa::kMov, R{g, 3}, isa::zero());
+                    } else if (io.sem == Sem::kGroupId) {
+                        for (uint32_t c = 0; c < 3; ++c) o1(isa::kMov, R{g, c}, isa::gpr(grp_g, c));
+                        o1(isa::kMov, R{g, 3}, isa::zero());
+                    } else if (io.sem == Sem::kGlobalId) {
+                        const uint32_t ls[3] = {lx, ly, lz};
+                        for (uint32_t c = 0; c < 3; ++c) {
+                            if (ls[c] == 1) {
+                                o1(isa::kMov, R{g, c}, isa::gpr(grp_g, c));
+                            } else {
+                                o2(isa::kMulloUint, R{g, c}, isa::gpr(grp_g, c), imm(ls[c]));
+                                o2(isa::kAddInt, R{g, c}, isa::gpr(g, c), isa::gpr(lid_g, c));
+                            }
+                        }
+                        o1(isa::kMov, R{g, 3}, isa::zero());
+                    } else if (io.sem == Sem::kNumGroups) {
+                        for (uint32_t c = 0; c < 3; ++c) o1(isa::kMov, R{g, c}, isa::kconst(b, r0, c));
+                        o1(isa::kMov, R{g, 3}, isa::zero());
+                    } else if (io.sem == Sem::kLocalIndex) {
+                        o1(isa::kMov, R{g, 0}, isa::gpr(lidx_g, 0));
+                        for (uint32_t c = 1; c < 4; ++c) o1(isa::kMov, R{g, c}, isa::zero());
+                    }
+                }
+                scratch_top_ = scratch_base_;
+            }
+        } else if (gs_) {
             // the inputs of every vertex from the ESGS ring: a VTX fetch of resource stride 4 at the vertex's dword
             // offset (UNVERIFIED: Mesa r600_state.c:1756, sfn_shader_gs.cpp:332)
             uint32_t slot = 0;
@@ -855,7 +957,7 @@ private:
 
     const char* control(const S::Inst& in) {
         switch (in.op) {
-        case Op::kNop: return nullptr;
+        case Op::kNop: case Op::kMemBar: return nullptr;
         case Op::kIf: open_if(raw(0, 0)); return nullptr;
         case Op::kElse: {
             Flow& f = flow_.back();
@@ -1128,7 +1230,7 @@ private:
         const uint32_t g = plain ? dgpr : scratch();
         f.dst = static_cast<uint8_t>(g);
         for (uint32_t c = 0; c < 4; ++c) f.dst_sel[c] = in.dst.mask >> c & 1 ? remap[c] : 7;
-        f.whole_quad = !vs_;
+        f.whole_quad = !vs_ && !cs_;
         p_.fetch(f, false);
         if (plain) return;
         if (in.dst.sat)
@@ -1140,7 +1242,7 @@ private:
     }
 
     const char* deriv(const S::Inst& in) {
-        if (vs_) { // no neighbours: 0
+        if (vs_ || cs_) { // no neighbours: 0
             const Target t = target(in, false);
             for (uint32_t c = 0; c < 4; ++c)
                 if (in.dst.mask >> c & 1) o1(isa::kMov, R{t.gpr, c}, isa::zero());
@@ -1260,7 +1362,7 @@ private:
         f.src = static_cast<uint8_t>(T);
         Op op = in.op == Op::kTxp ? Op::kTex : in.op;
         Src lod = isa::zero();
-        if (vs_ && (op == Op::kTex || op == Op::kTxb)) { // no derivatives: LOD 0 plus a bias
+        if ((vs_ || cs_) && (op == Op::kTex || op == Op::kTxb)) { // no derivatives: LOD 0 plus a bias
             lod = op == Op::kTxb ? fsrc(1, 0) : isa::zero();
             op = Op::kTxl;
         } else if (op == Op::kTxl) {
@@ -1353,6 +1455,39 @@ private:
         p_.fetch(g, false);
     }
 
+    // ------------------------------------------------------------------ compute storage buffers
+
+    const char* mem_op(const S::Inst& in) {
+        if (in.op == Op::kLdG) {
+            const Target t = target(in, true);
+            const uint32_t idx = scratch();
+            o2(isa::kLshrInt, R{idx, 0}, raw(0, 0), imm(2));
+            uint32_t hi = 0;
+            for (uint32_t c = 0; c < 4; ++c)
+                if (in.dst.mask >> c & 1) hi = c;
+            static constexpr uint8_t kFmt[4] = {13, 29, 47, 34}; // FMT_32, 32_32, 32_32_32, 32_32_32_32
+            isa::Fetch f;
+            f.resource = static_cast<uint8_t>(o_.sbuf_resource_base + in.unit);
+            f.src = static_cast<uint8_t>(idx), f.src_sel[0] = 0;
+            f.dst = static_cast<uint8_t>(t.gpr);
+            f.format = kFmt[hi], f.num_format = 1, f.fetch_type = 2; // integer raw words, NO_INDEX_OFFSET
+            f.mega = static_cast<uint8_t>(4 * (hi + 1));
+            for (uint32_t c = 0; c < 4; ++c) f.dst_sel[c] = (in.dst.mask >> c & 1) ? static_cast<uint8_t>(c) : 7;
+            p_.fetch(f, true);
+            commit(in, t);
+            return err_;
+        }
+        if (in.op == Op::kStG) {
+            const uint32_t idx = scratch(), val = scratch();
+            o2(isa::kLshrInt, R{idx, 0}, raw(0, 0), imm(2));
+            for (uint32_t c = 0; c < 4; ++c)
+                if (in.dst.mask >> c & 1) o1(isa::kMov, R{val, c}, raw(1, c));
+            p_.mem_stream_ind(in.unit, idx, val, in.dst.mask);
+            return err_;
+        }
+        return "unsupported memory op";
+    }
+
     // ------------------------------------------------------------------ dispatch
 
     const char* inst(const S::Inst& in) {
@@ -1361,6 +1496,7 @@ private:
         for (uint32_t k = 0; k < oi.srcs; ++k)
             if (fetched(in.src[k]) && !preload(k)) return err_;
         if (oi.cls == S::OpClass::kCtl) return control(in);
+        if (oi.cls == S::OpClass::kMem) return mem_op(in);
         switch (in.op) {
         case Op::kDp2: case Op::kDp3: case Op::kDp4: return dot(in);
         case Op::kDdx: case Op::kDdy: return deriv(in);
@@ -1407,7 +1543,12 @@ private:
                         p_.mem_ring(4 * k, out_base_ + o);
             return p_.cf(isa::kCfNop), nullptr;
         }
-        if (vs_) {
+        if (cs_) { // VS-stage scatter dispatch: dummy position and parameter exports (primitives killed in SX)
+            static constexpr uint8_t kZero[4] = {4, 4, 4, 4};
+            add_export(isa::Export::kPos, 60, 0, kZero);
+            add_export(isa::Export::kParam, 0, 0, kZero1);
+            info_.params.push(0);
+        } else if (vs_) {
             for (uint32_t k = 0; k < o_.nso; ++k) {
                 const StreamOut& so = o_.so[k];
                 int32_t at = -1;

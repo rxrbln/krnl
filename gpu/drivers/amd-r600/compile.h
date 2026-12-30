@@ -66,7 +66,11 @@ struct CompileOptions {
     uint8_t layer_pass = 0; // copy shader: VS resource of {pass, layers}, vertices of other layers culled
     uint8_t instance_base = 0; // VS: resource of {first instance} added to R0.w, draws of a packet per instance
     uint8_t edge_resource = 0; // VS: resource of the vertices' edge flag bytes, for VS_OUT_MISC_VEC y
+    uint8_t sbuf_resource_base = 0; // CS: VS resource of storage buffer 0 (stride 4), for kLdG reads
 };
+
+// Maximum storage buffers supported by R600/R700 compute (MEM_STREAM0-3)
+constexpr uint32_t kMaxComputeSbufs = 4;
 
 // SPI_PS_INPUT_CNTL_n and the GPR n of a fragment shader input slot
 enum class PsSlot : uint8_t { kParam, kPosition, kFace };
@@ -111,6 +115,11 @@ struct ShaderInfo {
     uint32_t gs_vert_vec4s = 0; // GS: ring vec4s of a vertex it emits, its outputs in order
     uint32_t gs_max_vertices = 0; // GS: of all invocations together
     bool gs_prim_id = false;      // GS: reads the primitive id
+    // CS (VS-stage scatter dispatch with MEM_STREAM0-3)
+    uint32_t sbuf_reads = 0;  // bitmask of storage buffer bindings read (kLdG)
+    uint32_t sbuf_writes = 0; // bitmask of storage buffer bindings written (kStG, 0..3)
+    uint32_t cs_row = 0;      // driver constant row of ComputeRow (groups.xyz, local_size)
+    bool cs_has_ids = false;  // uses compute ID inputs (needs ComputeRow driver constants)
     // STACK_SIZE for `sub` subentries per entry (ISA 3.6.5 tables 3.5, 3.6)
     uint32_t stack_entries(uint32_t sub) const {
         uint32_t n = 0, reserve = 0;
@@ -131,6 +140,9 @@ enum BufferRow : uint32_t { kBufMaskX, kBufMaskY, kBufMaskZ, kBufMaskW, kBufOr, 
 // The vec4s of the buffer for points without sprites: PA_CL_VPORT X/Y scale and offset, their reciprocal scales,
 // GL's row direction (-1 against the target rows) and the rounded point size
 enum PointRow : uint32_t { kPointView, kPointInv, kPointRows };
+// Driver constants for compute dispatch: kCsGroups = (groups.x, groups.y, groups.z, local_x),
+// kCsLocal = (local_y, local_z, local_x * local_y, local_x * local_y * local_z)
+enum ComputeRow : uint32_t { kCsGroups, kCsLocal, kComputeRows };
 
 // SEMANTIC of a VS output / FS input; 0 for those not passed as parameters
 uint8_t spi_semantic(gpu::shader::Sem sem, uint8_t index);

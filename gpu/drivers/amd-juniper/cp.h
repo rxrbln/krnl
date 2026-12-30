@@ -32,6 +32,8 @@ struct Commands {
         d.queue[kCpRing / 4 + ((d.cp_tail + count++) & (kCpWords - 1))] = abi::cpu_to_le32(v);
     }
     void packet(uint32_t op, uint32_t words) { emit(pm4_type3(op, words)); }
+    // Evergreen COMPUTE_MODE packet header (bit 1 set, Mesa PKT3C)
+    void packet_compute(uint32_t op, uint32_t words) { emit(pm4_type3(op, words) | 2u); }
     void set(uint32_t reg, uint32_t value) {
         uint32_t base;
         if (reg >= 0x8000 && reg < 0xac00) {
@@ -50,8 +52,30 @@ struct Commands {
         emit((reg - base) / 4);
         emit(value);
     }
+    void set_compute(uint32_t reg, uint32_t value) {
+        if (reg >= 0x8000 && reg < 0xac00) {
+            packet(kPm4SetConfigReg, 2);
+            emit((reg - kPm4ConfigRegBase) / 4);
+            emit(value);
+        } else if (reg >= 0x28000 && reg < 0x29000) {
+            packet_compute(kPm4SetContextReg, 2);
+            emit((reg - kPm4ContextRegBase) / 4);
+            emit(value);
+        } else if (reg >= 0x3a200 && reg < 0x3a500) {
+            packet_compute(kPm4SetLoopConst, 2);
+            emit((reg - 0x3a200u) / 4);
+            emit(value);
+        } else {
+            invalid = true;
+        }
+    }
     void resource(unsigned slot, const uint32_t* words) {
         packet(kPm4SetResource, 9);
+        emit(slot * 8);
+        for (unsigned i = 0; i < 8; ++i) emit(words[i]);
+    }
+    void resource_compute(unsigned slot, const uint32_t* words) {
+        packet_compute(kPm4SetResource, 9);
         emit(slot * 8);
         for (unsigned i = 0; i < 8; ++i) emit(words[i]);
     }
