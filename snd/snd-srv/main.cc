@@ -46,7 +46,7 @@ private:
     void serve(Node node, uint32_t card = 0);
     int32_t answer(const Endpoint& e, const abi::IpcMsg& msg);
     int32_t pcm(snd::Card& card, const abi::IpcMsg& msg, char* buf);
-    int32_t ctl(const char* p, size_t n, bool root);
+    int32_t ctl(const char* p, size_t n, bool root, uint32_t client_pid);
     int32_t seq(const char* p, size_t n);
     int32_t read_text(const Endpoint& e, const abi::IpcMsg& msg, char* buf);
 
@@ -130,7 +130,7 @@ int32_t Server::pcm(snd::Card& card, const abi::IpcMsg& msg, char* buf) {
     return msg.shm_id ? s->write(_ring, *card.drv, _shm, msg) : abi::kErrInval;
 }
 
-int32_t Server::ctl(const char* p, size_t n, bool root) {
+int32_t Server::ctl(const char* p, size_t n, bool root, uint32_t client_pid) {
     if (!_card_count) return abi::kErrNoEnt;
     if (n > 5u && !__builtin_memcmp(p, "card ", 5)) {
         size_t at = 5;
@@ -142,14 +142,14 @@ int32_t Server::ctl(const char* p, size_t n, bool root) {
             ++at;
             if (at < n) {
                 _cards[_ctl_card].wake(_ring);
-                const int32_t r = _cards[_ctl_card].control(_ring, p + at, n - at, root);
+                const int32_t r = _cards[_ctl_card].control(_ring, p + at, n - at, root, client_pid);
                 return r < 0 ? r : static_cast<int32_t>(n);
             }
         }
         return static_cast<int32_t>(n);
     }
     _cards[_ctl_card].wake(_ring);
-    return _cards[_ctl_card].control(_ring, p, n, root);
+    return _cards[_ctl_card].control(_ring, p, n, root, client_pid);
 }
 
 int32_t Server::seq(const char* p, size_t n) {
@@ -215,8 +215,8 @@ int32_t Server::answer(const Endpoint& e, const abi::IpcMsg& msg) {
     }
     if (op != abi::OpCode::kWrite) return abi::kErrInval;
     switch (e.node) {
-    case Node::kControl: card.wake(_ring); return card.control(_ring, buf, msg.len, abi::client_root(msg));
-    case Node::kCtl: return ctl(buf, msg.len, abi::client_root(msg));
+    case Node::kControl: card.wake(_ring); return card.control(_ring, buf, msg.len, abi::client_root(msg), msg.client_id);
+    case Node::kCtl: return ctl(buf, msg.len, abi::client_root(msg), msg.client_id);
     case Node::kSeq:
         if (_seq_card < _card_count) _cards[_seq_card].wake(_ring);
         return seq(buf, msg.len);

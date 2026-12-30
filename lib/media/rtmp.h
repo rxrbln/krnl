@@ -1039,12 +1039,13 @@ public:
 
             if (st.length > kRtmpMaxMsgLength) return false;
             if (st.bytes_read == 0) {
-                st.buf.resize(st.length);
+                st.buf.clear();
             }
 
             const size_t remaining = st.length - st.bytes_read;
             const size_t to_read = std::min<size_t>(remaining, in_chunk_size_);
             if (to_read > 0) {
+                st.buf.resize(st.bytes_read + to_read);
                 if (!read_counted(transport, st.buf.data() + st.bytes_read, to_read))
                     return false;
                 st.bytes_read += static_cast<uint32_t>(to_read);

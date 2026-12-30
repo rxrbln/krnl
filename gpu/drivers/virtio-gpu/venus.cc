@@ -88,8 +88,9 @@ void fmt_append_u32(char* dst, size_t cap, size_t& pos, uint32_t v) {
 bool venus_ring_submit(VirtioGpuDev* d, const uint8_t* cmd, uint32_t cmd_bytes, bool seek_reply) {
     if (!d->has_venus || !d->venus_dma_va || (cmd_bytes & 3u) != 0u) return false;
     const uint32_t prefix_bytes = seek_reply ? 16u : 0u;
+    if (cmd_bytes > kVenusRingBytes - prefix_bytes) return false;
     const uint32_t total = prefix_bytes + cmd_bytes;
-    if (total == 0u || total > kVenusRingBytes) return false;
+    if (total == 0u) return false;
 
     auto* head_p   = reinterpret_cast<volatile uint32_t*>(d->venus_dma_va + kVenusOffHead);
     auto* tail_p   = reinterpret_cast<volatile uint32_t*>(d->venus_dma_va + kVenusOffTail);

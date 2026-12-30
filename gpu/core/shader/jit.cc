@@ -682,6 +682,20 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
     const uint32_t in_base = m.temps;
     const uint32_t out_base = in_base + nin * vertices;
     const uint32_t total_regs = out_base + static_cast<uint32_t>(m.outputs.size());
+    if (m.temps > 0xFFFFu || nin > 255u || total_regs > 0xFFFFu || total_regs < out_base || out_base < in_base) return false;
+    for (const gpu::shader::Inst& in : m.code) {
+        for (const Src& s : in.src) {
+            if (s.rel != kNoRel && s.rel >= total_regs) return false;
+            if (s.file == File::kTemp && s.index > 0xFFFFu) return false;
+            if (s.file == File::kOutput && s.index > 0xFFFFu) return false;
+            if (s.file == File::kConst && s.rel != kNoRel) {
+                uint32_t cb_b = 0, cb_v = 0;
+                if (find_cb(cb_bases, cb_bindings, cb_vec4s, cb_count, s.buf, cb_b, cb_v) &&
+                    (cb_b > 0xFFFFu || s.index > 0xFFFFu - cb_b)) return false;
+            }
+        }
+        if (in.dst.rel != kNoRel && (in.dst.rel >= total_regs || in.dst.index > 0xFFFFu)) return false;
+    }
     const bool is_tcs = m.stage == Stage::kTessCtrl;
     const bool has_vtx_arr = vertex_arrays(m.stage);
 

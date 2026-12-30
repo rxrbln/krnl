@@ -35,6 +35,7 @@ bool Card::init(SndDev* d, uint32_t index) {
 // --- Playback ---
 
 Stream* Card::open(uint32_t client) {
+    if (_streams.size() >= 64u) return nullptr;
     _last_id = _last_id < INT32_MAX ? _last_id + 1u : 1u;
     Stream* const s = usr::make<Stream>();
     if (s && _streams.push(s)) {
@@ -325,7 +326,7 @@ void Card::unshare_volume(abi::IoRing& ring) {
     }
 }
 
-int32_t Card::control(abi::IoRing& ring, const char* p, size_t n, bool root) {
+int32_t Card::control(abi::IoRing& ring, const char* p, size_t n, bool root, uint32_t client_pid) {
     uint32_t v = 0;
     const auto is = [&](const char* word) { return begins(p, n, word) && (n == usr::cstr_len(word) || (n == usr::cstr_len(word) + 1u && p[n - 1] == '\n')); };
     if (begins(p, n, "input ") || begins(p, n, "boost ")) {
@@ -435,6 +436,7 @@ int32_t Card::control(abi::IoRing& ring, const char* p, size_t n, bool root) {
             !next_tok(p, n, pos, tcmd, lcmd) || !next_tok(p, n, pos, tval, lval)) return abi::kErrInval;
         Stream* const s = find(static_cast<uint32_t>(sid));
         if (!s) return abi::kErrNoEnt;
+        if (!root && s->client() != client_pid) return abi::kErrPerm;
         if (tok_eq(tcmd, lcmd, "gain")) {
             int32_t pct = 0;
             if (!parse_i32(tval, lval, pct) || pct < 0 || pct > 200) return abi::kErrInval;

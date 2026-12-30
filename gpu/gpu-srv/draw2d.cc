@@ -92,9 +92,10 @@ void wait_idle(fb::FbDev* dev) {
 
 // Range of the ring for data no queued command references, aligned to a power of two; 0 when there is no VRAM for it.
 uint64_t ring_alloc(fb::FbDev* dev, Ring& r, uint64_t bytes, uint64_t align) {
+    if (bytes > kRingBytes) return 0;
     if (!r.base && !vram_alloc(dev, kRingBytes, r.base)) return r.base = 0;
     r.head = (r.head + align - 1) & ~(align - 1);
-    if (bytes > kRingBytes - r.head || r.head > kRingBytes) {
+    if (r.head > kRingBytes || bytes > kRingBytes - r.head) {
         wait_idle(dev);
         r.head = 0;
     }

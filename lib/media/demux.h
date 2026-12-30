@@ -304,7 +304,7 @@ public:
             } else if (sz == 0) {
                 sz = limit - pos;
             }
-            if (sz < hdr || pos + sz > limit) return false;
+            if (sz < hdr || sz > limit - pos) return false;
             body = pos + hdr;
             end = pos + static_cast<size_t>(sz);
             return true;
@@ -454,10 +454,13 @@ public:
                 } else if (t == fourcc("stsz") && cb + 12 <= ce) {
                     td.fixed_sample_size = abi::rd_be32(data + cb + 4);
                     td.sample_count = abi::rd_be32(data + cb + 8);
+                    constexpr uint32_t kMaxMp4Samples = 2000000u;
+                    if (td.sample_count > kMaxMp4Samples) td.sample_count = kMaxMp4Samples;
                     if (td.fixed_sample_size == 0) {
-                        for (uint32_t i = 0; i < td.sample_count && cb + 12 + static_cast<size_t>(i + 1) * 4 <= ce; ++i) {
-                            td.sample_sizes.push_back(abi::rd_be32(data + cb + 12 + i * 4));
+                        for (uint32_t i = 0; i < td.sample_count && (ce - cb - 12) / 4 >= static_cast<size_t>(i) + 1; ++i) {
+                            td.sample_sizes.push_back(abi::rd_be32(data + cb + 12 + static_cast<size_t>(i) * 4));
                         }
+                        td.sample_count = static_cast<uint32_t>(td.sample_sizes.size());
                     }
                 } else if (t == fourcc("stco") && cb + 8 <= ce) {
                     uint32_t n = abi::rd_be32(data + cb + 4);
@@ -580,7 +583,9 @@ public:
                                 }
                                 uint64_t cur_off = static_cast<uint64_t>(static_cast<int64_t>(base_data_off) + data_off);
                                 uint64_t dts = has_base_dts ? base_dts : trk->frag_dts;
-                                for (uint32_t i = 0; i < count; ++i) {
+                                constexpr uint32_t kMaxTrunSamples = 1000000u;
+                                if (count > kMaxTrunSamples) count = kMaxTrunSamples;
+                                for (uint32_t i = 0; i < count && index_.size() < 2000000u; ++i) {
                                     uint32_t sdur = def_dur;
                                     uint32_t ssz = def_sz;
                                     uint32_t sflg = (i == 0 && (flags & 0x004u)) ? first_flags : def_flags;
@@ -589,7 +594,7 @@ public:
                                     if ((flags & 0x200u) && fp + 4 <= te) { ssz = abi::rd_be32(data + fp); fp += 4; }
                                     if ((flags & 0x400u) && fp + 4 <= te) { sflg = abi::rd_be32(data + fp); fp += 4; }
                                     if ((flags & 0x800u) && fp + 4 <= te) { cto = static_cast<int32_t>(abi::rd_be32(data + fp)); fp += 4; }
-                                    if (cur_off + ssz <= size) {
+                                    if (cur_off <= size && ssz <= size - cur_off) {
                                         Entry en;
                                         en.stream_index = trk->info.index;
                                         en.offset = static_cast<size_t>(cur_off);
@@ -600,6 +605,7 @@ public:
                                         en.keyframe = (trk->info.type == MediaType::Audio) || ((sflg & 0x00010000u) == 0);
                                         index_.push_back(std::move(en));
                                     }
+                                    if (ssz > ~uint64_t{0} - cur_off) break;
                                     cur_off += ssz;
                                     dts += sdur;
                                 }
@@ -709,7 +715,7 @@ public:
                             ++sync_ptr;
                         kf = (sync_ptr < td.sync_samples.size() && td.sync_samples[sync_ptr] == sample_idx + 1);
                     }
-                    if (off + ssz <= size) {
+                    if (off <= size && ssz <= size - off && index_.size() < 2000000u) {
                         Entry en;
                         en.stream_index = static_cast<uint32_t>(ti);
                         en.offset = static_cast<size_t>(off);
@@ -720,6 +726,7 @@ public:
                         en.keyframe = kf;
                         index_.push_back(std::move(en));
                     }
+                    if (ssz > ~uint64_t{0} - off) break;
                     off += ssz;
                 }
             }
@@ -847,40 +854,48 @@ public:
                 en.keyframe = kf;
                 index_.push_back(std::move(en));
             } else if (p < e) {
-                uint8_t num_frames = static_cast<uint8_t>(data[p++] + 1);
+                const uint32_t num_frames = static_cast<uint32_t>(data[p++]) + 1u;
                 std::vector<size_t> fsizes(num_frames, 0);
                 if (lacing == 2) { // Fixed-size lacing
                     size_t each = (e - p) / num_frames;
-                    for (uint8_t i = 0; i < num_frames; ++i) fsizes[i] = each;
+                    for (uint32_t i = 0; i < num_frames; ++i) fsizes[i] = each;
                 } else if (lacing == 1) { // Xiph lacing
                     size_t sum = 0;
-                    for (uint8_t i = 0; i + 1 < num_frames && p < e; ++i) {
+                    for (uint32_t i = 0; i + 1 < num_frames && p < e; ++i) {
                         size_t s = 0;
-                        while (p < e) { uint8_t b1 = data[p++]; s += b1; if (b1 < 255) break; }
+                        while (p < e) {
+                            uint8_t b1 = data[p++];
+                            if (s > (e - p) + 255u) return;
+                            s += b1;
+                            if (b1 < 255) break;
+                        }
+                        if (s > e - p || sum > (e - p) - s) return;
                         fsizes[i] = s;
                         sum += s;
                     }
-                    fsizes[num_frames - 1] = (e > p + sum) ? (e - p - sum) : 0;
+                    fsizes[num_frames - 1] = (sum <= e - p) ? (e - p - sum) : 0;
                 } else if (lacing == 3) { // EBML lacing
                     uint64_t first = 0;
-                    if (!read_vint(p, e, first)) return;
+                    if (!read_vint(p, e, first) || first > e - p) return;
                     fsizes[0] = static_cast<size_t>(first);
                     int64_t prev = static_cast<int64_t>(first);
                     size_t sum = fsizes[0];
-                    for (uint8_t i = 1; i + 1 < num_frames; ++i) {
+                    for (uint32_t i = 1; i + 1 < num_frames; ++i) {
                         size_t before = p;
                         uint64_t raw = 0;
                         if (!read_vint(p, e, raw)) return;
                         int bits = static_cast<int>((p - before) * 7);
                         int64_t bias = (1LL << (bits - 1)) - 1;
                         prev += static_cast<int64_t>(raw) - bias;
-                        if (prev < 0) return;
-                        fsizes[i] = static_cast<size_t>(prev);
-                        sum += fsizes[i];
+                        if (prev < 0 || static_cast<uint64_t>(prev) > e - p) return;
+                        const size_t cur = static_cast<size_t>(prev);
+                        if (sum > (e - p) - cur) return;
+                        fsizes[i] = cur;
+                        sum += cur;
                     }
-                    fsizes[num_frames - 1] = (e > p + sum) ? (e - p - sum) : 0;
+                    fsizes[num_frames - 1] = (sum <= e - p) ? (e - p - sum) : 0;
                 }
-                for (uint8_t i = 0; i < num_frames && p <= e; ++i) {
+                for (uint32_t i = 0; i < num_frames && p <= e && index_.size() < 2000000u; ++i) {
                     size_t sz = std::min(fsizes[i], e - p);
                     Entry en;
                     en.stream_index = sidx;

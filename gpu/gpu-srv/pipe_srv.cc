@@ -3109,6 +3109,7 @@ int32_t pipe_exec_lost(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_
         QueryObj* q = find_query(pc, arg(1));
         if (pc.active(t, stream) || (q && q->active)) return abi::kErrInval;
         if (!q) {
+            if (pc.queries.size() >= 256u) return abi::kErrNoMem;
             if (!(q = make<QueryObj>())) return abi::kErrNoMem;
             if (!pc.queries.push(q)) return destroy(q), abi::kErrNoMem;
             q->id = arg(1);

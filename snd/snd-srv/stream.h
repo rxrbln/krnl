@@ -19,6 +19,7 @@ public:
     void init(uint32_t id, uint32_t client) { _id = id, _client = client; }
 
     uint32_t id() const { return _id; }
+    uint32_t client() const { return _client; }
     const PcmFormat& format() const { return _format; }
     const RingMem& mem() const { return _mem; }
     const RingSize& size() const { return _size; }

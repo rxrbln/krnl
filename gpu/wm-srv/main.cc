@@ -385,10 +385,13 @@ struct Compositor {
 
     int32_t create_window(uint32_t session_fid, uint32_t pid, uint32_t w, uint32_t h,
                           uint32_t flags, const char* title) {
+        size_t owned = 0;
         size_t slot = kMaxWins;
-        for (size_t i = 0; i < kMaxWins; ++i)
-            if (!wins[i].used) { slot = i; break; }
-        if (slot == kMaxWins) return abi::kErrNoMem;
+        for (size_t i = 0; i < kMaxWins; ++i) {
+            if (!wins[i].used && slot == kMaxWins) slot = i;
+            if (wins[i].used && wins[i].owner_pid == pid) ++owned;
+        }
+        if (slot == kMaxWins || owned >= 16u) return abi::kErrNoMem;
 
         Window& win = wins[slot];
         win = Window{};
@@ -989,8 +992,8 @@ struct Compositor {
             const uint32_t h = drm->import_bo(pass_fd, &dr);
             if (h == 0u) return dr.status ? dr.status : -92;
             Window& w = wins[idx];
-            if (w.bo[req.slot] && w.bo[req.slot] != h) {
-                leave_direct_scanout_if_using(w.bo[req.slot]);
+            if (w.bo[req.slot]) {
+                if (w.bo[req.slot] != h) leave_direct_scanout_if_using(w.bo[req.slot]);
                 drm->destroy(w.bo[req.slot]);
             }
             w.bo[req.slot] = h;

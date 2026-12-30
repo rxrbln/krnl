@@ -131,6 +131,7 @@ void feed(VirtioSound* d, uint32_t output, uint32_t ready) {
     for (uint32_t slot = 0; s.pending < most && ready > s.posted; ++slot) {
         const uint32_t at = (s.done + s.posted) % s.ring.bytes;
         uint32_t n = s.period - at % s.period;
+        if (n > s.ring.bytes - at) n = s.ring.bytes - at;
         if (n > ready - s.posted) {
             if (!rest) return;
             n = ready - s.posted;

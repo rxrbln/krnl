@@ -71,7 +71,7 @@ inline bool probe_image(const uint8_t* data, size_t len, ImageInfo& out) {
         if (len < 26) return false;
         int32_t w = static_cast<int32_t>(abi::rd_le32(data + 18));
         int32_t h = static_cast<int32_t>(abi::rd_le32(data + 22));
-        if (w <= 0 || h == 0) return false;
+        if (w <= 0 || h == 0 || h == INT32_MIN) return false;
         out.width = static_cast<uint32_t>(w);
         out.height = static_cast<uint32_t>(h < 0 ? -h : h);
         out.has_alpha = (len >= 30 && abi::rd_le16(data + 28) == 32);

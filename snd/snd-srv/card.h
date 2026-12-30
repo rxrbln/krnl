@@ -43,7 +43,7 @@ public:
 
     size_t status(char* out, size_t room) const;
     size_t dsp_status(char* out, size_t room) const;
-    int32_t control(abi::IoRing& ring, const char* p, size_t n, bool root);
+    int32_t control(abi::IoRing& ring, const char* p, size_t n, bool root, uint32_t client_pid);
     int32_t capture(abi::IoRing& ring, const abi::IpcMsg& msg, char* buf); // a read without samples is answered by tick()
     void suspend(abi::IoRing& ring, bool runtime = false);
     void resume(abi::IoRing& ring);

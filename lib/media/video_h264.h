@@ -1612,6 +1612,7 @@ private:
         p.cabac = br.read(1) != 0;
         p.bottom_field_pic_order = br.read(1) != 0;
         uint32_t num_slice_groups_m1 = br.read_ue();
+        if (num_slice_groups_m1 >= 8u) return;
         if (num_slice_groups_m1 > 0) {
             uint32_t map_type = br.read_ue();
             if (map_type == 0) {

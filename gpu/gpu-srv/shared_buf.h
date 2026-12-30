@@ -37,9 +37,12 @@ public:
     int32_t create(abi::IoRing& ring, fb::FbDev* d, uint32_t pid, uint64_t bytes, SharedBuf& out) {
         if (d->hw_lost) return abi::kErrReset;
         const uint32_t page = page_bytes(ring);
-        if (!page) return abi::kErrNoMem;
+        if (!page || bytes == 0 || bytes > ~uint64_t{0} - page) return abi::kErrNoMem;
         bytes = (bytes + page - 1u) & ~uint64_t{page - 1u};
-        if (bytes > ~uint32_t{0} || d->sys_used + bytes > d->sys_limit || this->bytes(pid) + bytes > client_limit(d)) return abi::kErrNoMem;
+        const uint64_t cli_lim = client_limit(d);
+        const uint64_t cli_used = this->bytes(pid);
+        if (bytes > ~uint32_t{0} || d->sys_used > d->sys_limit || bytes > d->sys_limit - d->sys_used ||
+            cli_used > cli_lim || bytes > cli_lim - cli_used) return abi::kErrNoMem;
         const auto len = static_cast<uint32_t>(bytes);
         abi::Sqe q = usr::make_sqe(abi::OpCode::kShmCreate, pid, 0, len, abi::kShmDmaPages, 201);
         q.aux[2] = gpu_reads(d) ? d->sys_max_addr : 0;

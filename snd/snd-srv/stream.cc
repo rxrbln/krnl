@@ -62,6 +62,7 @@ uint32_t Stream::copy_in(const uint8_t* p, uint32_t n) {
 
 int32_t Stream::write(abi::IoRing& ring, const SndDev& drv, usr::ShmVaMap& shm, const abi::IpcMsg& msg) {
     if (_shared) return abi::kErrBusy; // the ring is the program's
+    if (_writes.size() >= 32u) return abi::kErrAgain;
     if (!create(ring, drv)) return abi::kErrNoMem;
     if (!_writes.push({msg.req_id, msg.shm_id, msg.shm_offset, msg.len, 0})) return abi::kErrNoMem;
     finish_writes(ring, shm);

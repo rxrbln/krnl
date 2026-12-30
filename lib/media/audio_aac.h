@@ -1063,8 +1063,12 @@ private:
         uint32_t aot = br.read(5);
         if (aot == 31) aot = 32 + br.read(6);
         uint32_t sr_idx = br.read(4);
-        if (sr_idx == 15) sample_rate_ = br.read(24);
-        else if (aac_detail::kSampleRates[sr_idx] > 0) sample_rate_ = aac_detail::kSampleRates[sr_idx];
+        if (sr_idx == 15) {
+            const uint32_t sr = br.read(24);
+            if (sr >= 7350u && sr <= 192000u) sample_rate_ = sr;
+        } else if (aac_detail::kSampleRates[sr_idx] > 0) {
+            sample_rate_ = aac_detail::kSampleRates[sr_idx];
+        }
         uint32_t ch_cfg = br.read(4);
         if (ch_cfg >= 1 && ch_cfg <= 6) channels_ = ch_cfg;
         else if (ch_cfg == 7) channels_ = kMaxChannels;

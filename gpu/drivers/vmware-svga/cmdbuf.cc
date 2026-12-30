@@ -72,7 +72,8 @@ bool resend(SvgaDev& d, CmdBuf& b) {
 bool recover(SvgaDev& d, uint32_t at) {
     Gb& g = d.gb;
     CmdBuf& bad = g.ring[at];
-    const uint32_t off = bad.start + abi::le32_to_cpu(header(bad)[kCbErrorOffset]);
+    const uint32_t err_off = abi::le32_to_cpu(header(bad)[kCbErrorOffset]);
+    const uint32_t off = (err_off <= bad.bytes && bad.start <= bad.bytes - err_off) ? (bad.start + err_off) : bad.bytes;
     const auto* w = reinterpret_cast<const uint32_t*>(bad.mem.cpu + kCbHeaderBytes + off);
     const uint32_t left = off < bad.bytes ? (bad.bytes - off) / 4u : 0u, skip = command_words(w, left);
     ++g.errors, g.error_cmd = left ? word(w, 0) : 0;
@@ -148,11 +149,12 @@ void cb_fini(SvgaDev& d) {
 
 uint32_t* cmd_space(SvgaDev& d, bool dx, uint32_t words) {
     Gb& g = d.gb;
+    if (!g.cb || g.lost || words > g.cb_max / 4u) return nullptr;
     const uint32_t bytes = words * 4u;
-    if (!g.cb || g.lost || bytes > g.cb_max) return nullptr;
     CmdBuf* b = &g.ring[g.open];
     const uint32_t flags = dx ? kCbFlagDxContext : 0u, cid = dx ? g.cid : 0u;
-    if (b->bytes && (b->flags != flags || b->cid != cid || b->bytes + bytes > b->mem.bytes - kCbHeaderBytes)) {
+    const uint32_t cap = b->mem.bytes > kCbHeaderBytes ? b->mem.bytes - kCbHeaderBytes : 0u;
+    if (b->bytes && (b->flags != flags || b->cid != cid || b->bytes > cap || bytes > cap - b->bytes)) {
         if (!cb_flush(d)) return nullptr;
         b = &g.ring[g.open];
     }

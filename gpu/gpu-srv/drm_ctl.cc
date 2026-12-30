@@ -1211,6 +1211,10 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     } else if (op == abi::DrmOp::kVenusExec) {
         if (!dev->hw_venus || !dev->venus_exec) {
             resp.status = abi::kErrNotImpl;
+        } else if (file_lost(dev, cctx) || process_refused(cctx.client_pid)) {
+            resp.status = abi::kErrReset;
+        } else if (req.cs_bytes == 0u || req.cs_bytes > 65536u || ((req.flags & 1u) && req.width > 65536u)) {
+            resp.status = abi::kErrInval;
         } else {
             const uint32_t need = (req.flags & 1u) && req.width > req.cs_bytes ? req.width : req.cs_bytes;
             if (uint8_t* shm = client_data(ring, cctx, req, need, resp.status)) {
@@ -1322,9 +1326,10 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                     lp = gpu::pipe::linear_pitch(v.tex, req.levels) / bpp;
                     for (uint32_t y = 0; !resp.status && y < rh; ++y) {
                         const uint64_t at = loff + (uint64_t{req.y + y} * lp + req.x) * bpp;
-                        auto* row = out + y * rw * words;
-                        if (at > v.size || rw * bpp > v.size - at ||
-                            !dev->high_read(dev, v.vram + at, row, rw * bpp)) resp.status = abi::kErrIo;
+                        const uint64_t row_bytes = uint64_t{rw} * bpp;
+                        auto* row = out + uint64_t{y} * rw * words;
+                        if (at > v.size || row_bytes > v.size - at ||
+                            !dev->high_read(dev, v.vram + at, row, static_cast<uint32_t>(row_bytes))) resp.status = abi::kErrIo;
                         else if (bpp == 2)
                             for (uint32_t x = rw; x--; ) row[x] = texel_to_argb(reinterpret_cast<uint16_t*>(row)[x], s.tex_fmt);
                         else

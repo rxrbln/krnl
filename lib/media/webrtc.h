@@ -2789,9 +2789,10 @@ public:
         const uint32_t ssrc = abi::rd_be32(srtp_bytes + 8);
         const uint8_t* tag  = srtp_bytes + rtp_len;
 
-        auto& st = rx_rtp_[ssrc];
+        auto it = rx_rtp_.find(ssrc);
         uint32_t v = 0;
-        if (st.initialized) {
+        if (it != rx_rtp_.end() && it->second.initialized) {
+            const auto& st = it->second;
             // Prevent underflow if ROC == 0 and packet appears wrapped backward.
             if (st.roc == 0 && st.s_l < 32768u && seq > static_cast<uint32_t>(st.s_l) + 32768u)
                 return false;
@@ -2799,7 +2800,8 @@ public:
         }
 
         const uint64_t idx = (static_cast<uint64_t>(v) << 16) | seq;
-        if (st.initialized) {
+        if (it != rx_rtp_.end() && it->second.initialized) {
+            const auto& st = it->second;
             const uint64_t top_idx = (static_cast<uint64_t>(st.roc) << 16) | st.s_l;
             if (idx <= top_idx) {
                 const uint64_t diff = top_idx - idx;
@@ -2820,6 +2822,7 @@ public:
         const bool auth_ok = crypto::equal(digest, tag, kSrtpAuthTagLen);
         crypto::wipe(digest, sizeof(digest));
         if (!auth_ok) return false;
+        if (it == rx_rtp_.end() && rx_rtp_.size() >= 1024u) return false;
 
         // Decrypt payload after authentication succeeds.
         std::vector<uint8_t> tmp(rtp_len);
@@ -2830,6 +2833,7 @@ public:
         }
 
         // Commit replay window & ROC state.
+        auto& st = (it != rx_rtp_.end()) ? it->second : rx_rtp_[ssrc];
         if (!st.initialized) {
             st.initialized = true;
             st.roc = v;
