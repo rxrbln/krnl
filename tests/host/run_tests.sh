@@ -168,8 +168,8 @@ built probe_scope tests/host/probe-scope/build.sh && check probe_scope objs/host
 built init_gpu_plan tests/host/init-gpu-plan/build.sh && check init_gpu_plan objs/host/init-gpu-plan/plan_test
 # SMBus: the SB800/FCH PM registers a driver may use through the kernel
 built fch_pm tests/host/fch-pm/build.sh && check fch_pm objs/host/fch-pm/fch_pm_test
-# Raw flash: partitions of the device tree and permission, NAND with its ECC
-built flash tests/host/flash-test/build.sh && check flash objs/host/flash-test/flash_test
+# Raw flash: partitions of the device tree and permission, the SPI server, SPI NOR, NAND with its ECC
+if built flash tests/host/flash-test/build.sh; then for t in flash spi nor; do check $t objs/host/flash-test/${t}_test; done; fi
 built nand tests/host/nand-test/build.sh && check nand objs/host/nand-test/nand_test
 # SDIO Wi-Fi: BCM4330 on the Ingenic MSC and BCM43455 on SDHCI, card and firmware models
 built brcm_sdio tests/host/brcm-sdio-test/build.sh && check brcm_sdio objs/host/brcm-sdio-test/brcm_sdio_test

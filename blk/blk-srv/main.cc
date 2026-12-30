@@ -613,7 +613,7 @@ void add_disk(blk::BlkDev* dev, uint8_t* ram, uint32_t number) {
     }
     d->ep_parts = serve(Path(number, ".parts").text, 0); // last: tells that the partitions are there
     if (dev && dev->read_cdda) d->ep_cdda = serve(Path(number, ".cdda").text, 0);
-    if (dev && dev->flash) d->ep_flash = serve(Path(number, ".nand").text, 0);
+    if (dev && dev->flash) d->ep_flash = serve(Path(number, ".flash").text, 0);
     usr::KlogLine(g_ring).s("blk").u(number).s(": ").s(d->name()).s(" (").u(d->sector_size()).s("B), ").u(static_cast<uint32_t>(d->parts.size())).s(" partitions (").s(d->scheme).s(")");
 }
 
@@ -1228,9 +1228,9 @@ int32_t handle_flash(const Disk& d, const abi::IpcMsg& msg) {
     if (!abi::client_root(msg)) return abi::kErrPerm;
     char* const data = msg.len && msg.len <= kRequestBytes ? client_data(msg) : nullptr;
     if (!data) return abi::kErrInval;
-    if (op == abi::OpCode::kRead) return d.dev->flash->read(d.dev, g_ring, msg.file_offset, data, msg.len);
-    abi::NandRequest req;
-    if (op != abi::OpCode::kWrite || msg.file_offset != abi::kNandRequest || msg.len < sizeof(req)) return abi::kErrInval;
+    if (op == abi::OpCode::kRead) return blk::read_flash(d.dev, g_ring, msg.file_offset, data, msg.len);
+    abi::FlashRequest req;
+    if (op != abi::OpCode::kWrite || msg.file_offset != abi::kFlashRequest || msg.len < sizeof(req)) return abi::kErrInval;
     __builtin_memcpy(&req, data, sizeof(req));
     uint64_t first = 0, count = 0;
     int32_t r = blk::check_flash_change(d.dev, req, msg.len - static_cast<uint32_t>(sizeof(req)), &first, &count);

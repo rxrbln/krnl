@@ -15,11 +15,11 @@ using namespace blk;
 // A chip of 4 MiB with blocks of 64 KiB
 struct Flash : BlkDev {
     usr::Vec<FixedPart> parts;
-    static int32_t check(BlkDev*, const abi::NandRequest& req, uint32_t, uint64_t* first, uint64_t* count) {
-        *first = req.first, *count = req.count;
-        return req.op ? abi::kErrOk : abi::kErrInval;
+    static void info(BlkDev* dev, abi::FlashInfo& f) {
+        f.page_bytes = 512, f.pages_per_block = 128, f.blocks = static_cast<uint32_t>(dev->sectors / 128);
+        f.program_pages = ~0u, f.flags = abi::kFlashWritable;
     }
-    static constexpr FlashOps kOps{nullptr, check, nullptr};
+    static constexpr FlashOps kOps{info, nullptr, nullptr};
 
     explicit Flash(const char* node = "/dev/dt/soc/flash@0") {
         sectors = 8192;
@@ -28,9 +28,9 @@ struct Flash : BlkDev {
         fixed_parts = parts.data(), fixed_part_count = static_cast<uint32_t>(parts.size());
         EXPECT(g_open.empty());
     }
-    bool may_change(uint32_t first, uint32_t count, uint32_t op = abi::kNandErase) {
+    bool may_change(uint32_t first, uint32_t count, uint32_t op = abi::kFlashProgram) {
         uint64_t lo = 0, n = 0;
-        const int32_t r = check_flash_change(this, {abi::kNandRequestMagic, op, first, count}, 0, &lo, &n);
+        const int32_t r = check_flash_change(this, {abi::kFlashRequestMagic, op, first, count}, count * 512u, &lo, &n);
         if (r != abi::kErrOk && r != (op ? abi::kErrPerm : abi::kErrInval)) EXPECT(!"another error");
         return r == abi::kErrOk && lo == first && n == count;
     }
@@ -199,16 +199,16 @@ void test_bus_nand() {
         if (!d) return;
         // block 2 is in the writable partition, 1 and 4 are not
         const auto change = [&](uint32_t op, uint32_t first, std::vector<char> data = {}) {
-            const abi::NandRequest req{abi::kNandRequestMagic, op, first, 1};
+            const abi::FlashRequest req{abi::kFlashRequestMagic, op, first, 1};
             uint64_t lo = 0, n = 0;
             const int32_t r = check_flash_change(d, req, static_cast<uint32_t>(data.size()), &lo, &n);
             return r != abi::kErrOk ? r : d->flash->change(d, g_ring, req, data.data());
         };
         std::vector<char> page(2048), got(2048);
         for (char& c : page) c = static_cast<char>(below(256));
-        EXPECT(change(abi::kNandErase, 1) == abi::kErrPerm && change(abi::kNandErase, 4) == abi::kErrPerm && change(abi::kNandProgram, 127, page) == abi::kErrPerm);
+        EXPECT(change(abi::kFlashErase, 1) == abi::kErrPerm && change(abi::kFlashErase, 4) == abi::kErrPerm && change(abi::kFlashProgram, 127, page) == abi::kErrPerm);
         EXPECT(!g_nand.chip.programs && !g_nand.chip.erases);
-        EXPECT(change(abi::kNandErase, 2) == 0 && change(abi::kNandProgram, 130, page) == 0 && g_nand.chip.programs == 1 && g_nand.chip.erases == 1);
+        EXPECT(change(abi::kFlashErase, 2) == 0 && change(abi::kFlashProgram, 130, page) == 0 && g_nand.chip.programs == 1 && g_nand.chip.erases == 1);
         EXPECT(d->read_sector(d, g_ring, 520, got.data(), got.size()) && got == page);
         EXPECT(g_nand.fault.empty() && g_nand.chip.fault.empty() && g_open.empty());
         d->release(d, g_ring);

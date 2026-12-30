@@ -226,8 +226,8 @@ NAND flash without a controller of its own (`blk/nand`) is not a disk: bits go b
   `EPERM`. The errors of the data are corrected. A sector lies where it is in the flash: bad blocks are not skipped, their sectors and
   those the ECC cannot correct give `EIO`. The partitions are the `fixed-partitions` below the chip in the devicetree
   (`blk/drivers/flash_parts.h`), of the CI20 a table in its driver.
-- `/dev/blk<n>.nand` (`include/abi/nand.h`) is for uid 0 only and tells the geometry, the state of the blocks and the stored pages with
-  OOB. It is the only way to change the flash: a `NandRequest` erases one block, programs erased pages or marks a block bad. It is refused
+- `/dev/blk<n>.flash` (`include/abi/flash.h`) is for uid 0 only and tells the geometry, the state of the blocks and the stored pages with
+  OOB. It is the only way to change the flash: a `FlashRequest` erases one block, programs erased pages or marks a block bad. It is refused
   for blocks that are bad, hold the bad block tables or belong to the boot ROM, while the range is held exclusively, and for flash
   whose layout is not certain or whose ECC corrects less than the chip's maker asks for. Programmed data is read back.
 - What a request changes has to lie in one partition that is not `read-only`. So without partitions nothing can be changed, nor can
@@ -239,10 +239,18 @@ U-Boot's software BCH has it. A chip that needs less gets the same, and an ECC o
 
 `bus-nand` drives a chip on a memory bus whose address lines are its CLE and ALE (compatible `krnl,bus-nand`). `reg` is the window with
 the data at its start, `command-offset` and `address-offset` are the other two places in it; `reg-io-width = <2>` is for a bus of 16
-bits with the chip on the lower eight. Ready comes from the status of the chip. The loader sets the timing of the bus.
+bits with the chip on the lower eight, the only one on Blackfin. Ready comes from the status of the chip. The loader sets the timing of the bus.
 
-No probe, open or mount programs or erases. The tool `nand` (`info`, `bad`, `dump`, `erase`, `program`, `markbad`) wants `--yes` for the
-latter three.
+SPI NOR flash (`jedec,spi-nor`, up to 16 MiB) is a disk of the driver `spi-nor`, which has `spi-srv` for its bus ([spi.md](spi.md)).
+Size and erase commands come from the chip's own parameters (SFDP), or by its ID from a table for chips without them
+(`blk/nor/nor_id.cc`). A chip in neither is in the log with its ID and not served, as nothing tells its size. NOR has the same two
+ways, without the ECC and the bad blocks; an erase is read back, too. As it takes up to some seconds, the request only starts it and gives
+`EAGAIN` until it is asked again after the end. A read of the same chip waits for that, and the server with it. Numonyx chips, which
+protect all blocks at power-up, are open for the time of a request; protection that others have on stays, and the request is refused.
+Chips that program single bytes only (SST) are read only.
+
+No probe, open or mount programs or erases. The tool `flash` (`info`, `erase`, `program`, and for NAND `bad`, `dump`, `markbad`) wants
+`--yes` for what changes something.
 
 ### Tapes
 

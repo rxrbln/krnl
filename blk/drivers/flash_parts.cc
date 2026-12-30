@@ -66,9 +66,30 @@ void read_flash_parts(abi::IoRing& ring, const char* node, uint64_t bytes, usr::
     if (!good) parts.clear();
 }
 
-int32_t check_flash_change(BlkDev* dev, const abi::NandRequest& req, uint32_t len, uint64_t* first, uint64_t* count) {
-    const int32_t r = dev->flash->check(dev, req, len, first, count);
-    if (r != abi::kErrOk) return r;
+int32_t read_flash(BlkDev* dev, abi::IoRing& ring, uint64_t at, char* buf, uint32_t len) {
+    if (at != abi::kFlashInfoAt) return dev->flash->read ? dev->flash->read(dev, ring, at, buf, len) : static_cast<int32_t>(abi::kErrInval);
+    abi::FlashInfo info{};
+    dev->flash->info(dev, info);
+    const uint32_t n = len < sizeof(info) ? len : static_cast<uint32_t>(sizeof(info));
+    __builtin_memcpy(buf, &info, n);
+    return static_cast<int32_t>(n);
+}
+
+int32_t check_flash_change(BlkDev* dev, const abi::FlashRequest& req, uint32_t len, uint64_t* first, uint64_t* count) {
+    abi::FlashInfo f{};
+    dev->flash->info(dev, f);
+    const bool program = req.op == abi::kFlashProgram || (req.op == abi::kFlashProgramRaw && f.oob_bytes);
+    if (req.magic != abi::kFlashRequestMagic || !req.count || !(program || req.op == abi::kFlashErase || (req.op == abi::kFlashMarkBad && f.oob_bytes)))
+        return abi::kErrInval;
+    if (!(f.flags & abi::kFlashWritable)) return abi::kErrPerm;
+    const uint32_t bytes = !program ? 0u : req.op == abi::kFlashProgram ? f.page_bytes : f.page_bytes + f.oob_bytes;
+    const uint32_t units = program ? f.blocks * f.pages_per_block : f.blocks, unit = program ? f.page_bytes : f.page_bytes * f.pages_per_block;
+    const uint64_t size = uint64_t{unit} * req.count;
+    if (uint64_t{bytes} * req.count != len || req.first >= units || req.count > units - req.first) return abi::kErrInval;
+    if (program ? req.count > f.program_pages : req.op == abi::kFlashMarkBad ? req.count != 1u : (size & (size - 1u)) || !(f.erase_sizes & size) || req.first % req.count)
+        return abi::kErrInval;
+    *first = uint64_t{req.first} * (unit / kSectorBytes);
+    *count = size / kSectorBytes;
     bool inside = false;
     for (uint32_t i = 0; i < dev->fixed_part_count; ++i) {
         const FixedPart& p = dev->fixed_parts[i];

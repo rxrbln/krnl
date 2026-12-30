@@ -792,9 +792,9 @@ USER_ELFS := \
 	$(USER_DIR)/vkdemo.elf
 
 ifeq ($(ARCH),bfin)
-# The programs in the kernel image. BFIN_EXTRA_MODS adds some, as bfin-dma, which makes a stream with a serial port (SPORT)
+# The programs in the kernel image, blk-srv if the board has flash. BFIN_EXTRA_MODS adds some, as bfin-dma, which makes a stream with a serial port (SPORT)
 BFIN_MODS := init cons-srv tmpfs-srv devmgr sh spi-srv $(if $(filter bf537,$(BFIN_CHIP)),i2c-srv) hello threadtest bfin-protect \
-	$(if $(filter bf561,$(BFIN_CHIP)),bfin-smp) $(BFIN_EXTRA_MODS)
+	$(if $(filter bf561,$(BFIN_CHIP)),bfin-smp) $(if $(shell grep -lE 'krnl,bus-nand|jedec,spi-nor' $(BFIN_DTS)),blk-srv) $(BFIN_EXTRA_MODS)
 USER_ELFS := $(BFIN_MODS:%=$(USER_DIR)/%.elf)
 endif
 
@@ -899,7 +899,7 @@ TEST_IMAGE ?= 1
 else
 TEST_IMAGE ?= 0
 endif
-EXT2_CXX_TOOLS := zstd h264enc $(SYSINFO_TOOLS) login su passwd chown chgrp arecord df top dmesg $(if $(RIVR_TARGET),,env losetup mount umount) fetch httpd fw ifconfig wg luks tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2 mkfs.fat mkfs.exfat mkfs.btrfs mkfs.reiserfs fsck.fat fsck.exfat fsck.btrfs fsck.reiserfs wipefs btrfs swapon swapoff mt nand kpkg
+EXT2_CXX_TOOLS := zstd h264enc $(SYSINFO_TOOLS) login su passwd chown chgrp arecord df top dmesg $(if $(RIVR_TARGET),,env losetup mount umount) fetch httpd fw ifconfig wg luks tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2 mkfs.fat mkfs.exfat mkfs.btrfs mkfs.reiserfs fsck.fat fsck.exfat fsck.btrfs fsck.reiserfs wipefs btrfs swapon swapoff mt flash kpkg
 
 ifeq ($(TEST_IMAGE),1)
 TESTS_RIVR_TOOLS := $(ALL_TESTS_RIVR_TOOLS) krnl_io
@@ -1822,7 +1822,13 @@ HID_DRV_H := $(HW_HDRS) hid/drivers/hid_drv.h $(PCI_CLIENT_H)
 SND_DRV_H := snd/drivers/snd_drv.h user/common/pcm_convert.h user/common/pcm_position.h $(PCI_CLIENT_H)
 FW_OHCI_H := firewire/ohci/ohci.h $(PCI_CLIENT_H)
 
-BLK_DRV_OBJS := \
+# The drivers of blk-srv: all, or those for flash chips alone on a small machine
+BLK_DRIVERS ?= $(if $(filter bfin,$(ARCH)),flash,all)
+BLK_FLASH_OBJS := $(patsubst %,$(USER_DIR)/blk_%.o,flash_parts bus_nand nand nand_id nand_disk spi_nor nor nor_id)
+ifeq ($(BLK_DRIVERS),flash)
+BLK_DRV_OBJS := $(USER_DIR)/blk_probe_flash.o $(BLK_FLASH_OBJS)
+else ifeq ($(BLK_DRIVERS),all)
+BLK_DRV_OBJS := $(BLK_FLASH_OBJS) \
 	$(USER_DIR)/blk_probe.o \
 	$(USER_DIR)/blk_ipc.o \
 	$(USER_DIR)/blk_virtio.o \
@@ -1834,12 +1840,7 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/blk_dw_mmc.o \
 	$(USER_DIR)/blk_ingenic_mmc.o \
 	$(USER_DIR)/blk_bcm_sdhost.o \
-	$(USER_DIR)/blk_flash_parts.o \
 	$(USER_DIR)/blk_ingenic_nand.o \
-	$(USER_DIR)/blk_bus_nand.o \
-	$(USER_DIR)/blk_nand.o \
-	$(USER_DIR)/blk_nand_id.o \
-	$(USER_DIR)/blk_nand_disk.o \
 	$(USER_DIR)/blk_ciss.o \
 	$(USER_DIR)/blk_pata.o \
 	$(USER_DIR)/blk_f108_ata.o \
@@ -1864,6 +1865,12 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/firewire_core.o \
 	$(USER_DIR)/firewire_ohci.o \
 	$(USER_DIR)/blk_sbp2.o
+else
+$(error BLK_DRIVERS is all or flash, not '$(BLK_DRIVERS)')
+endif
+$(USER_DIR)/blk_drivers: FORCE
+	@mkdir -p $(@D)
+	@echo '$(BLK_DRIVERS)' | cmp -s - $@ || echo '$(BLK_DRIVERS)' > $@
 
 $(USER_DIR)/blk_partitions.o: blk/blk-srv/partitions.cc blk/blk-srv/partitions.h $(BLK_DRV_H) user/common/vec.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
@@ -1878,6 +1885,10 @@ $(USER_DIR)/blk_raid.o: blk/blk-srv/raid.cc blk/blk-srv/raid.h user/common/crc32
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
 $(USER_DIR)/blk_lvm2.o: blk/blk-srv/lvm2.cc blk/blk-srv/lvm2.h blk/blk-srv/raid.h $(BLK_DRV_H) user/common/vec.h user/common/klog.h user/common/mem.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/blk_probe_flash.o: blk/drivers/probe_flash.cc $(BLK_DRV_H) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
@@ -1929,11 +1940,19 @@ $(USER_DIR)/blk_flash_parts.o: blk/drivers/flash_parts.cc blk/drivers/flash_part
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
-$(USER_DIR)/blk_bus_nand.o: blk/drivers/bus-nand/driver.cc blk/drivers/flash_parts.h blk/nand/nand_disk.h blk/nand/delay.h $(NAND_H) $(BLK_DRV_H) user/common/fdt_prop.h user/common/hwio.h
+$(USER_DIR)/blk_ingenic_nand.o: blk/drivers/ingenic-nand/driver.cc blk/drivers/ingenic-nand/ingenic_nand.h blk/nand/nand_disk.h blk/nand/delay.h $(NAND_H) $(BLK_DRV_H) user/common/fdt_prop.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
-$(USER_DIR)/blk_ingenic_nand.o: blk/drivers/ingenic-nand/driver.cc blk/drivers/ingenic-nand/ingenic_nand.h blk/nand/nand_disk.h blk/nand/delay.h $(NAND_H) $(BLK_DRV_H) user/common/fdt_prop.h
+$(USER_DIR)/blk_nor.o $(USER_DIR)/blk_nor_id.o: $(USER_DIR)/blk_%.o: blk/nor/%.cc blk/nor/nor.h user/common/vec.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/blk_spi_nor.o: blk/drivers/spi-nor/driver.cc blk/drivers/flash_parts.h blk/nor/nor.h $(BLK_DRV_H) user/common/klog.h user/common/read_all.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/blk_bus_nand.o: blk/drivers/bus-nand/driver.cc blk/drivers/flash_parts.h blk/nand/nand_disk.h blk/nand/delay.h $(NAND_H) $(BLK_DRV_H) user/common/fdt_prop.h user/common/hwio.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
@@ -2048,7 +2067,7 @@ $(USER_DIR)/ahci-drv.elf: blk/drivers/ahci/main.cc blk/drivers/rawblk_main.h $(U
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c blk/drivers/ahci/main.cc -o $(USER_DIR)/ahci-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ahci-drv.o $(USER_DIR)/blk_ahci.o $(USER_DIR)/scsi_core.o $(USER_LIB)
 
-$(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc user/common/stop.h user/common/mem.h blk/blk-srv/partitions.h blk/blk-srv/lvm2.h blk/blk-srv/crypt.h blk/blk-srv/tape_stream.h blk/drivers/flash_parts.h $(USER_DIR)/blk_partitions.o $(USER_DIR)/blk_lvm2.o $(USER_DIR)/blk_raid.o $(USER_DIR)/blk_crypt.o user/common/lru_cache.h $(BLK_DRV_H) $(BLK_DRV_OBJS) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc user/common/stop.h user/common/mem.h blk/blk-srv/partitions.h blk/blk-srv/lvm2.h blk/blk-srv/crypt.h blk/blk-srv/tape_stream.h blk/drivers/flash_parts.h $(USER_DIR)/blk_partitions.o $(USER_DIR)/blk_lvm2.o $(USER_DIR)/blk_raid.o $(USER_DIR)/blk_crypt.o user/common/lru_cache.h $(BLK_DRV_H) $(BLK_DRV_OBJS) $(USER_DIR)/blk_drivers user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c blk/blk-srv/main.cc -o $(USER_DIR)/blk-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(USER_DIR)/blk_partitions.o $(USER_DIR)/blk_lvm2.o $(USER_DIR)/blk_raid.o $(USER_DIR)/blk_crypt.o $(BLK_DRV_OBJS) $(USER_LIB)
@@ -2737,13 +2756,13 @@ $(USER_DIR)/ext2_sensors.elf: user/ext2bin/sensors.cc hwmon/core/hwmon.h $(HWMON
 
 # SPI: the server with its buses and the sensors on them
 SPI_SRV_OBJS := $(USER_DIR)/spi_bfin_spi.o $(USER_DIR)/spi_max31723.o
-SPI_SRV_HDRS := spi/spi.h hwmon/core/hwmon.h user/common/ring_client.h user/common/hwio.h $(ABI_HDRS)
+SPI_SRV_HDRS := spi/spi.h hwmon/core/hwmon.h user/common/ring_client.h user/common/vec.h user/common/hwio.h $(ABI_HDRS)
 
 $(USER_DIR)/spi_%.o: spi/%.cc $(SPI_SRV_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ispi -c $< -o $@
 
-$(USER_DIR)/spi-srv.elf: spi/spi-srv/main.cc user/common/vec.h user/common/shm_map.h user/common/klog.h $(SPI_SRV_HDRS) $(SPI_SRV_OBJS) $(HWMON_OBJS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/spi-srv.elf: spi/spi-srv/main.cc user/common/fdt_prop.h user/common/shm_map.h user/common/klog.h $(SPI_SRV_HDRS) $(SPI_SRV_OBJS) $(HWMON_OBJS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ispi -c spi/spi-srv/main.cc -o $(USER_DIR)/spi-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/spi-srv.o $(SPI_SRV_OBJS) $(HWMON_OBJS) $(USER_LIB)
@@ -2988,7 +3007,7 @@ $(USER_DIR)/ext2_chown.elf: private USER_CXXFLAGS += -Iinclude/libc
 $(USER_DIR)/ext2_chgrp.elf: $(USER_DIR)/ext2_chown.elf
 	cp $< $@
 
-$(USER_DIR)/ext2_nand.elf: user/common/parse_num.h user/common/ring_client.h $(ABI_HDRS)
+$(USER_DIR)/ext2_flash.elf: user/common/parse_num.h user/common/ring_client.h $(ABI_HDRS)
 $(USER_DIR)/ext2_wg.elf $(USER_DIR)/ext2_luks.elf: $(wildcard include/crypto/*.h)
 $(USER_DIR)/ext2_wg.elf $(USER_DIR)/ext2_luks.elf: private USER_CXXFLAGS += -Iinclude/libc
 $(USER_DIR)/ext2_luks.elf: user/common/luks.h user/common/json.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)

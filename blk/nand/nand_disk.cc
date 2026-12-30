@@ -1,4 +1,4 @@
-// Raw NAND flash as a read-only disk, with the raw operations of abi/nand.h
+// Raw NAND flash as a read-only disk, with the raw operations of abi/flash.h
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -25,7 +25,7 @@ void Disk::init(Chip& chip, const char* driver) {
 
 void Disk::describe(abi::IoRing& ring) const {
     const Geometry& g = _chip->geometry();
-    abi::NandInfo i;
+    abi::FlashInfo i;
     _chip->info(i);
     {
         usr::KlogLine log(ring);
@@ -73,57 +73,34 @@ bool Disk::read_sectors(BlkDev* dev, abi::IoRing& ring, uint64_t sector, char* b
 
 int32_t Disk::read_flash(BlkDev* dev, abi::IoRing&, uint64_t at, char* buf, uint32_t len) {
     Chip& chip = *static_cast<Disk*>(dev)->_chip;
-    if (at == abi::kNandInfoAt) {
-        abi::NandInfo info;
-        chip.info(info);
-        const uint32_t n = len < sizeof(info) ? len : static_cast<uint32_t>(sizeof(info));
-        __builtin_memcpy(buf, &info, n);
-        return static_cast<int32_t>(n);
-    }
-    if (at >= abi::kNandInfoAt) return abi::kErrInval;
-    if (at >= abi::kNandStateAt) {
+    if (at >= abi::kFlashInfoAt) return abi::kErrInval;
+    if (at >= abi::kFlashStateAt) {
         uint32_t n = 0;
-        for (uint64_t b = at - abi::kNandStateAt; b < chip.geometry().blocks && n < len; ++b) buf[n++] = static_cast<char>(chip.state(static_cast<uint32_t>(b)));
+        for (uint64_t b = at - abi::kFlashStateAt; b < chip.geometry().blocks && n < len; ++b) buf[n++] = static_cast<char>(chip.state(static_cast<uint32_t>(b)));
         return static_cast<int32_t>(n);
     }
     const uint32_t raw = chip.raw_bytes();
-    if (at < abi::kNandRawAt || (at - abi::kNandRawAt) % raw || len % raw) return abi::kErrInval;
+    if (at < abi::kFlashRawAt || (at - abi::kFlashRawAt) % raw || len % raw) return abi::kErrInval;
     uint32_t done = 0;
-    for (uint64_t page = (at - abi::kNandRawAt) / raw; page < chip.pages() && done < len; ++page, done += raw)
+    for (uint64_t page = (at - abi::kFlashRawAt) / raw; page < chip.pages() && done < len; ++page, done += raw)
         if (!chip.read_raw(static_cast<uint32_t>(page), reinterpret_cast<uint8_t*>(buf) + done)) return abi::kErrIo;
     return static_cast<int32_t>(done);
 }
 
-int32_t Disk::check(BlkDev* dev, const abi::NandRequest& req, uint32_t len, uint64_t* first, uint64_t* count) {
-    const Chip& chip = *static_cast<Disk*>(dev)->_chip;
-    const Geometry& g = chip.geometry();
-    if (req.magic != abi::kNandRequestMagic || !req.count) return abi::kErrInval;
-    if (!chip.writable()) return abi::kErrPerm;
-    const bool program = req.op == abi::kNandProgram || req.op == abi::kNandProgramRaw;
-    if (!program && req.op != abi::kNandErase && req.op != abi::kNandMarkBad) return abi::kErrInval;
-    const uint32_t bytes = !program ? 0u : req.op == abi::kNandProgram ? g.page_bytes : chip.raw_bytes();
-    if (uint64_t{bytes} * req.count != len || (!program && req.count != 1u)) return abi::kErrInval;
-    const uint32_t units = program ? chip.pages() : g.blocks, sectors_each = (program ? g.page_bytes : g.block_bytes()) / kSectorBytes;
-    if (req.first >= units || req.count > units - req.first) return abi::kErrInval;
-    *first = uint64_t{req.first} * sectors_each;
-    *count = uint64_t{req.count} * sectors_each;
-    return abi::kErrOk;
-}
-
-int32_t Disk::change(BlkDev* dev, abi::IoRing& ring, const abi::NandRequest& req, const char* data) {
+int32_t Disk::change(BlkDev* dev, abi::IoRing& ring, const abi::FlashRequest& req, const char* data) {
     auto* d = static_cast<Disk*>(dev);
     Chip& chip = *d->_chip;
     int32_t r = abi::kErrInval;
     uint32_t at = req.first;
     const char* what = "program page ";
-    if (req.op == abi::kNandErase) {
+    if (req.op == abi::kFlashErase) {
         what = "erase block ";
         r = chip.erase(at);
-    } else if (req.op == abi::kNandMarkBad) {
+    } else if (req.op == abi::kFlashMarkBad) {
         what = "mark bad block ";
         r = chip.mark_bad(at);
     } else {
-        const bool raw = req.op == abi::kNandProgramRaw;
+        const bool raw = req.op == abi::kFlashProgramRaw;
         const uint32_t bytes = raw ? chip.raw_bytes() : chip.geometry().page_bytes;
         for (uint32_t i = 0; i < req.count; ++i) {
             at = req.first + i;
@@ -132,7 +109,7 @@ int32_t Disk::change(BlkDev* dev, abi::IoRing& ring, const abi::NandRequest& req
         }
     }
     if (r != abi::kErrOk) usr::KlogLine(ring).s(d->name).s(": ").s(what).u(at).s(r == abi::kErrIo ? " failed" : " refused");
-    else if (req.op == abi::kNandMarkBad) usr::KlogLine(ring).s(d->name).s(": block ").u(at).s(" marked bad on request");
+    else if (req.op == abi::kFlashMarkBad) usr::KlogLine(ring).s(d->name).s(": block ").u(at).s(" marked bad on request");
     return r;
 }
 

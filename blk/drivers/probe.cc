@@ -201,6 +201,7 @@ bool probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32
     if (has_pci && !scan) f.probe_rows(pci.data(), kFireWire, false); // its host controller driver starts once only
     if (has_pci) f.probe_rows(pci.data(), kIde, false);
     if (!scan && !f.full()) (void)f.add(probe_floppy_isa(ring), kNoPci);
+    if (!scan) probe_spi_nor(ring, *out);
 
     // Empty sockets of controllers with a disk stay polled; a controller without any disk stays unbound
     // for other drivers, and a scan takes it once a disk appears. They must not displace a boot disk or the ramdisk.

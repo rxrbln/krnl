@@ -159,8 +159,8 @@ struct Rig {
     bool sectors(uint64_t at, Bytes& out) {
         return disk.read_sector(&disk, g_ring, at, reinterpret_cast<char*>(out.data()), out.size());
     }
-    int32_t request(uint32_t op, uint32_t first, uint32_t count = 1, Bytes data = {}, uint32_t magic = abi::kNandRequestMagic) {
-        const abi::NandRequest req{magic, op, first, count};
+    int32_t request(uint32_t op, uint32_t first, uint32_t count = 1, Bytes data = {}, uint32_t magic = abi::kFlashRequestMagic) {
+        const abi::FlashRequest req{magic, op, first, count};
         uint64_t lo = 0, n = 0;
         const int32_t r = check_flash_change(&disk, req, static_cast<uint32_t>(data.size()), &lo, &n);
         if (r != 0) return r;
@@ -446,8 +446,8 @@ void test_read() {
     EXPECT(r.sectors(first * 16u, got) && got == data[0]);
     for (uint32_t s = 0; s < 8; ++s) flip_in_step(c, first + 1, s, s * 3u + 3u); // 3 to 24, the limit
     EXPECT(r.sectors((first + 1) * 16u, got) && got == data[1]);
-    abi::NandInfo info;
-    EXPECT(r.disk.flash->read(&r.disk, g_ring, abi::kNandInfoAt, reinterpret_cast<char*>(&info), sizeof(info)) == sizeof(info));
+    abi::FlashInfo info;
+    EXPECT(blk::read_flash(&r.disk, g_ring, abi::kFlashInfoAt, reinterpret_cast<char*>(&info), sizeof(info)) == sizeof(info));
     EXPECT(info.corrected_bits == 108 && !info.failed_sectors && info.ecc_offset == 112 && info.boot_blocks == 4 && info.flags == 3);
     EXPECT(info.worst_step == 24 && info.worst_page == first + 1);
     // one step past the limit: its two sectors fail and the others do not
@@ -471,11 +471,11 @@ void test_read() {
     EXPECT(!r.sectors(r.disk.sectors, sector));
     // raw pages are as stored
     Bytes raw(2 * 8640);
-    const uint64_t raw_at = abi::kNandRawAt + uint64_t{first} * 8640u;
+    const uint64_t raw_at = abi::kFlashRawAt + uint64_t{first} * 8640u;
     EXPECT(r.disk.flash->read(&r.disk, g_ring, raw_at, reinterpret_cast<char*>(raw.data()), 17280) == 17280);
     EXPECT(std::equal(raw.begin(), raw.begin() + 8640, c.page(first).begin()));
     EXPECT(r.disk.flash->read(&r.disk, g_ring, raw_at + 1, reinterpret_cast<char*>(raw.data()), 8640) == abi::kErrInval);
-    EXPECT(r.disk.flash->read(&r.disk, g_ring, abi::kNandRawAt + uint64_t{4096u * 256u} * 8640u, reinterpret_cast<char*>(raw.data()), 8640) == 0);
+    EXPECT(r.disk.flash->read(&r.disk, g_ring, abi::kFlashRawAt + uint64_t{4096u * 256u} * 8640u, reinterpret_cast<char*>(raw.data()), 8640) == 0);
     // the engine and the chip stop to answer
     r.board.bch_stuck = true;
     EXPECT(!r.sectors((first + 5) * 16u, got));
@@ -515,7 +515,7 @@ void test_tables() {
         std::vector<uint32_t> bad;
         EXPECT(r.probe());
         for (uint32_t b = 0; b < 4096; ++b) if (r.chip->bad(b)) bad.push_back(b);
-        EXPECT(r.chip->state(4095) & abi::kNandReserved && r.chip->state(4092) & abi::kNandReserved && !(r.chip->state(4091) & abi::kNandReserved));
+        EXPECT(r.chip->state(4095) & abi::kFlashReserved && r.chip->state(4092) & abi::kFlashReserved && !(r.chip->state(4091) & abi::kFlashReserved));
         EXPECT(r.clean() && r.untouched());
         return bad;
     };
@@ -549,7 +549,7 @@ void test_tables() {
     Bytes sector(512);
     EXPECT(!r.sectors(100 * 4096u, sector) && r.sectors(101 * 4096u, sector)); // fails and is not skipped
     char states[4096];
-    EXPECT(r.disk.flash->read(&r.disk, g_ring, abi::kNandStateAt + 96, states, 4096) == 4000 && states[4] == abi::kNandFactoryBad && states[1904] == abi::kNandWorn);
+    EXPECT(r.disk.flash->read(&r.disk, g_ring, abi::kFlashStateAt + 96, states, 4096) == 4000 && states[4] == abi::kFlashFactoryBad && states[1904] == abi::kFlashWorn);
 }
 
 void test_spl() {
@@ -565,7 +565,7 @@ void test_spl() {
     for (uint32_t i = 0; i < 8; ++i) {
         for (uint32_t p = 0; p < 4; ++p) EXPECT(!r.sectors((i * 128u + p) * 16u, sector)); // never wrong data
         EXPECT(r.sectors((i * 128u + 4u) * 16u, got) && got == Bytes(8192, 0xFF));
-        EXPECT(r.disk.flash->read(&r.disk, g_ring, abi::kNandRawAt + uint64_t{i * 128u} * 8640u, reinterpret_cast<char*>(raw.data()), 8640) == 8640);
+        EXPECT(r.disk.flash->read(&r.disk, g_ring, abi::kFlashRawAt + uint64_t{i * 128u} * 8640u, reinterpret_cast<char*>(raw.data()), 8640) == 8640);
         EXPECT(raw == c.page(i * 128u));
     }
     EXPECT(r.sectors(1024u * 16u, got) && got == data); // the first one behind
@@ -586,49 +586,49 @@ void test_change() {
     // refused, and nothing is sent to the chip
     const Bytes data = noise(8192);
     for (uint32_t b : {0u, 3u, 100u, 2000u, 4092u, 4095u}) {
-        EXPECT(r.request(abi::kNandErase, b) == abi::kErrPerm);
-        EXPECT(r.request(abi::kNandProgram, b * 256u + 9u, 1, data) == abi::kErrPerm);
-        if (!bad.count(b)) EXPECT(r.request(abi::kNandMarkBad, b) == abi::kErrPerm);
+        EXPECT(r.request(abi::kFlashErase, b) == abi::kErrPerm);
+        EXPECT(r.request(abi::kFlashProgram, b * 256u + 9u, 1, data) == abi::kErrPerm);
+        if (!bad.count(b)) EXPECT(r.request(abi::kFlashMarkBad, b) == abi::kErrPerm);
     }
-    EXPECT(r.request(abi::kNandErase, block, 1, {}, 0) == abi::kErrInval);
-    EXPECT(r.request(abi::kNandErase, block, 2) == abi::kErrInval && r.request(abi::kNandErase, block, 0) == abi::kErrInval);
-    EXPECT(r.request(abi::kNandErase, 4096) == abi::kErrInval && r.request(abi::kNandErase, block, 1, data) == abi::kErrInval);
-    EXPECT(r.request(77, block) == abi::kErrInval && r.request(abi::kNandProgram, page + 9, 2, data) == abi::kErrInval);
-    EXPECT(r.request(abi::kNandProgram, 4096u * 256u - 1u, 0xFFFFFFFFu, data) == abi::kErrInval);
+    EXPECT(r.request(abi::kFlashErase, block, 1, {}, 0) == abi::kErrInval);
+    EXPECT(r.request(abi::kFlashErase, block, 2) == abi::kErrInval && r.request(abi::kFlashErase, block, 0) == abi::kErrInval);
+    EXPECT(r.request(abi::kFlashErase, 4096) == abi::kErrInval && r.request(abi::kFlashErase, block, 1, data) == abi::kErrInval);
+    EXPECT(r.request(77, block) == abi::kErrInval && r.request(abi::kFlashProgram, page + 9, 2, data) == abi::kErrInval);
+    EXPECT(r.request(abi::kFlashProgram, 4096u * 256u - 1u, 0xFFFFFFFFu, data) == abi::kErrInval);
     EXPECT(r.untouched() && c.array == before);
-    EXPECT(r.request(abi::kNandProgram, page, 1, data) == abi::kErrExists);
+    EXPECT(r.request(abi::kFlashProgram, page, 1, data) == abi::kErrExists);
     EXPECT(!c.programs && !c.erases && c.array == before);
 
     // WP# does not follow
     r.board.wp_stuck = true;
-    EXPECT(r.request(abi::kNandErase, block) == abi::kErrPerm && r.request(abi::kNandProgram, page + 9, 1, data) == abi::kErrPerm);
-    EXPECT(r.request(abi::kNandMarkBad, block) == abi::kErrPerm && !c.refused && c.array == before && !r.chip->bad(block));
+    EXPECT(r.request(abi::kFlashErase, block) == abi::kErrPerm && r.request(abi::kFlashProgram, page + 9, 1, data) == abi::kErrPerm);
+    EXPECT(r.request(abi::kFlashMarkBad, block) == abi::kErrPerm && !c.refused && c.array == before && !r.chip->bad(block));
     r.board.wp_stuck = false;
 
-    EXPECT(r.request(abi::kNandErase, block) == 0 && c.erases == 1 && !c.programs);
+    EXPECT(r.request(abi::kFlashErase, block) == 0 && c.erases == 1 && !c.programs);
     Bytes got(8192), two = noise(16384);
     EXPECT(r.sectors(page * 16u, got) && got == Bytes(8192, 0xFF));
-    EXPECT(r.request(abi::kNandProgram, page, 2, two) == 0 && c.programs == 2 && c.erases == 1);
+    EXPECT(r.request(abi::kFlashProgram, page, 2, two) == 0 && c.programs == 2 && c.erases == 1);
     EXPECT(r.sectors(page * 16u, got) && std::equal(got.begin(), got.end(), two.begin()));
     { // the same bytes as other software writes
         model::Chip other;
         write_page(other, page + 1, Bytes(two.begin() + 8192, two.end()));
         EXPECT(c.page(page + 1) == other.page(page + 1));
     }
-    EXPECT(r.request(abi::kNandProgram, page + 5, 1, Bytes(8192, 0xFF)) == 0 && c.programs == 2); // stays erased
+    EXPECT(r.request(abi::kFlashProgram, page + 5, 1, Bytes(8192, 0xFF)) == 0 && c.programs == 2); // stays erased
     // in front of a page that is in use
-    EXPECT(r.request(abi::kNandProgram, page + 9, 1, data) == 0 && r.request(abi::kNandProgram, page + 8, 1, data) == abi::kErrExists);
+    EXPECT(r.request(abi::kFlashProgram, page + 9, 1, data) == 0 && r.request(abi::kFlashProgram, page + 8, 1, data) == abi::kErrExists);
     // raw: as it is, but no marker by accident
     Bytes raw = noise(8640);
-    EXPECT((raw[8192] = 0, r.request(abi::kNandProgramRaw, page + 20, 1, raw)) == abi::kErrInval);
-    EXPECT((raw[8192] = 0xFF, r.request(abi::kNandProgramRaw, page + 20, 1, raw)) == 0 && c.page(page + 20) == raw);
+    EXPECT((raw[8192] = 0, r.request(abi::kFlashProgramRaw, page + 20, 1, raw)) == abi::kErrInval);
+    EXPECT((raw[8192] = 0xFF, r.request(abi::kFlashProgramRaw, page + 20, 1, raw)) == 0 && c.page(page + 20) == raw);
 
     // a block that has failed
     c.worn[300] = true;
-    EXPECT(r.request(abi::kNandErase, 300) == abi::kErrIo && r.request(abi::kNandProgram, 300 * 256, 1, data) == abi::kErrIo);
+    EXPECT(r.request(abi::kFlashErase, 300) == abi::kErrIo && r.request(abi::kFlashProgram, 300 * 256, 1, data) == abi::kErrIo);
     // too many wrong bits in what was just written
     flip_in_step(c, 301 * 256, 0, 30);
-    EXPECT(r.request(abi::kNandProgram, 301 * 256, 1, data) != 0);
+    EXPECT(r.request(abi::kFlashProgram, 301 * 256, 1, data) != 0);
     EXPECT(r.clean() && !c.refused && !c.wp_high);
 
     // not certain where the ECC belongs, or data that needs scrambling
@@ -637,8 +637,8 @@ void test_change() {
         o.board.chip.oob_bytes = 640;
         o.board.chip.id = id;
         EXPECT(o.probe() && !o.chip->writable());
-        EXPECT(o.request(abi::kNandErase, 200) == abi::kErrPerm && o.request(abi::kNandProgram, page, 1, data) == abi::kErrPerm);
-        EXPECT(o.request(abi::kNandMarkBad, 200) == abi::kErrPerm && o.clean() && o.untouched());
+        EXPECT(o.request(abi::kFlashErase, 200) == abi::kErrPerm && o.request(abi::kFlashProgram, page, 1, data) == abi::kErrPerm);
+        EXPECT(o.request(abi::kFlashMarkBad, 200) == abi::kErrPerm && o.clean() && o.untouched());
     }
 }
 
@@ -653,7 +653,7 @@ void test_mark_bad() {
         write_table(c, 4093, false, true, 255, uboot_bad);
         write_page(c, 200 * 256, noise(8192)), write_page(c, 200 * 256 + 1, noise(8192));
         EXPECT(r.probe() && !r.chip->bad(200));
-        EXPECT(r.request(abi::kNandMarkBad, 200) == 0 && r.chip->bad(200));
+        EXPECT(r.request(abi::kFlashMarkBad, 200) == 0 && r.chip->bad(200));
         EXPECT(c.erases == 5 && c.programs == 5); // the block with its marker, three tables, and U-Boot's gets its mirror
         EXPECT(c.page(200 * 256)[8192] == 0 && !c.array.count(200 * 256 + 1));
         uint8_t v = 0;
@@ -662,8 +662,8 @@ void test_mark_bad() {
         EXPECT(parse_table(c, 4093, true, &v) == expected(uboot_bad) && v == 0);
         EXPECT(parse_table(c, 4092, true, &v) == expected(uboot_bad) && v == 0);
         EXPECT(!memcmp(&c.page(4093 * 256)[8192 + 8], "Bbt0", 4) && !memcmp(c.page(4094 * 256).data(), "1tbB", 4) && !memcmp(&c.page(4092 * 256)[8192 + 8], "1tbB", 4));
-        EXPECT(r.request(abi::kNandMarkBad, 200) == 0 && c.erases == 5); // is bad already
-        EXPECT(r.request(abi::kNandErase, 200) == abi::kErrPerm && r.clean());
+        EXPECT(r.request(abi::kFlashMarkBad, 200) == 0 && c.erases == 5); // is bad already
+        EXPECT(r.request(abi::kFlashErase, 200) == abi::kErrPerm && r.clean());
         const uint32_t programs = c.programs;
         EXPECT(r.probe() && r.chip->bad(200) && r.chip->bad(3000) && r.chip->bad_blocks() == 4 && c.programs == programs);
     }
@@ -671,7 +671,7 @@ void test_mark_bad() {
         Rig r;
         model::Chip& c = r.board.chip;
         make_micron(c);
-        EXPECT(r.probe() && r.request(abi::kNandMarkBad, 200) == 0 && c.programs == 1 && c.erases == 1);
+        EXPECT(r.probe() && r.request(abi::kFlashMarkBad, 200) == 0 && c.programs == 1 && c.erases == 1);
         EXPECT(r.probe() && r.chip->bad(200) && c.array.size() == 1 && r.clean());
     }
     { // a block that no longer programs: the tables hold it, without one nothing does
@@ -682,7 +682,7 @@ void test_mark_bad() {
             if (table) write_table(c, 4095, false, false, 5, linux_bad), write_table(c, 4094, true, false, 5, linux_bad);
             EXPECT(r.probe());
             c.worn[200] = true;
-            EXPECT(r.request(abi::kNandMarkBad, 200) == (table ? 0 : abi::kErrIo) && r.chip->bad(200) && r.clean());
+            EXPECT(r.request(abi::kFlashMarkBad, 200) == (table ? 0 : abi::kErrIo) && r.chip->bad(200) && r.clean());
             EXPECT(r.probe() && r.chip->bad(200) == table);
         }
     }
@@ -695,7 +695,7 @@ void test_mark_bad() {
             if (!single) write_table(c, 4094, true, false, 5, linux_bad);
             EXPECT(r.probe());
             c.cut = cut;
-            const int32_t rc = r.request(abi::kNandMarkBad, 200);
+            const int32_t rc = r.request(abi::kFlashMarkBad, 200);
             const bool lost = c.dead;
             EXPECT((rc == 0) == !lost);
             EXPECT(r.probe() && r.chip->bad(100) && r.chip->bad(2000) && r.clean());
@@ -712,7 +712,7 @@ void test_mark_bad() {
         const Bytes main = c.page(4095 * 256);
         EXPECT(r.probe());
         c.worn[4094] = true;
-        EXPECT(r.request(abi::kNandMarkBad, 200) == abi::kErrIo && r.chip->bad(200) && c.page(4095 * 256) == main && r.clean());
+        EXPECT(r.request(abi::kFlashMarkBad, 200) == abi::kErrIo && r.chip->bad(200) && c.page(4095 * 256) == main && r.clean());
     }
 }
 
@@ -730,12 +730,12 @@ void test_partitions() {
     // block 8 has the sectors from 32768 on, page 2048 the first of them; the boot ROM's blocks end there
     constexpr FixedPart kSplit[] = {{"spl", 0, 32768, true}, {"a", 32768, 4096}, {"b", 36864, 0, true}};
     r.disk.fixed_parts = kSplit;
-    EXPECT(r.request(abi::kNandErase, 7) == abi::kErrPerm && r.request(abi::kNandErase, 9) == abi::kErrPerm && r.untouched());
-    EXPECT(r.request(abi::kNandProgram, 2304, 1, Bytes(8192)) == abi::kErrPerm && r.request(abi::kNandMarkBad, 9) == abi::kErrPerm && r.untouched());
+    EXPECT(r.request(abi::kFlashErase, 7) == abi::kErrPerm && r.request(abi::kFlashErase, 9) == abi::kErrPerm && r.untouched());
+    EXPECT(r.request(abi::kFlashProgram, 2304, 1, Bytes(8192)) == abi::kErrPerm && r.request(abi::kFlashMarkBad, 9) == abi::kErrPerm && r.untouched());
     r.disk.fixed_part_count = 0;
-    EXPECT(r.request(abi::kNandErase, 8) == abi::kErrPerm && r.clean() && r.untouched());
+    EXPECT(r.request(abi::kFlashErase, 8) == abi::kErrPerm && r.clean() && r.untouched());
     r.disk.fixed_part_count = 3;
-    EXPECT(r.request(abi::kNandErase, 8) == abi::kErrOk && r.clean());
+    EXPECT(r.request(abi::kFlashErase, 8) == abi::kErrOk && r.clean());
 }
 
 } // namespace

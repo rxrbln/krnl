@@ -9,8 +9,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/fdt_prop.h"
@@ -47,6 +49,14 @@ int32_t g_next_fd = 3;
 uint64_t g_now = 1'000'000'000; // ns; every look at the clock takes a microsecond
 std::string g_log;
 
+// A server under test has the paths below g_served
+std::string g_served = "/dev/none/";
+int32_t (*g_server)(const abi::IpcMsg& msg, char* page) = nullptr;
+int32_t (*g_platform)(const abi::Sqe& q) = nullptr; // kDevMapPlatform and kDevMapPlatformCall
+std::map<int32_t, int32_t> g_fids;
+std::vector<std::unique_ptr<char[]>> g_shm; // id n is entry n - 1
+uint32_t g_caps = 0;
+
 inline std::string cells(std::initializer_list<uint32_t> v) {
     std::string s;
     for (const uint32_t c : v) for (int shift = 24; shift >= 0; shift -= 8) s.push_back(static_cast<char>(c >> shift));
@@ -81,7 +91,30 @@ intptr_t abi::sys_ring_enter(IoRing* ring, uintptr_t) {
             if (n) std::memcpy(reinterpret_cast<void*>(q.addr), from.data() + at, n);
             return static_cast<int32_t>(n);
         };
-        if (op == OpCode::kOpen) {
+        const auto fid = g_fids.find(static_cast<int32_t>(q.handle));
+        const std::string_view name(reinterpret_cast<const char*>(q.addr), op == OpCode::kOpen ? q.len : 0u);
+        IpcMsg m{};
+        m.op = q.opcode, m.len = static_cast<uint32_t>(q.len), m.client_caps = g_caps, m.file_offset = q.aux[1];
+        if (op == OpCode::kShmCreate) {
+            g_shm.push_back(std::make_unique<char[]>(q.len));
+            r = static_cast<int32_t>(g_shm.size());
+        } else if (op == OpCode::kShmMap) {
+            *reinterpret_cast<uint64_t*>(q.aux[0]) = reinterpret_cast<uintptr_t>(g_shm.at(q.handle - 1u).get());
+        } else if (op == OpCode::kShmUnmap) {
+            g_shm.at(q.handle - 1u).reset();
+        } else if (name.starts_with(g_served)) {
+            m.len = static_cast<uint32_t>(name.size() - g_served.size());
+            std::memcpy(m.data, name.data() + g_served.size(), m.len);
+            if ((r = g_server(m, nullptr)) > 0) g_fids[g_next_fd] = r, r = g_next_fd++;
+        } else if (fid != g_fids.end()) {
+            m.fid = static_cast<uint32_t>(fid->second);
+            if (q.flags & kSqeFlagShm) m.shm_id = static_cast<uint32_t>(q.aux[0]);
+            else if (op == OpCode::kWrite) std::memcpy(m.data, reinterpret_cast<const void*>(q.addr), std::min<size_t>(q.len, sizeof(m.data)));
+            r = g_server(m, m.shm_id ? g_shm.at(m.shm_id - 1u).get() + q.offset : nullptr);
+            if (op == OpCode::kClose) g_fids.erase(fid);
+        } else if (op == OpCode::kDevMap && (q.op_flags == kDevMapPlatform || q.op_flags == kDevMapPlatformCall)) {
+            r = g_platform ? g_platform(q) : static_cast<int32_t>(kErrNoEnt);
+        } else if (op == OpCode::kOpen) {
             std::string path;
             for (const char c : std::string(reinterpret_cast<const char*>(q.addr), q.len)) if (c != '/' || path.empty() || path.back() != '/') path.push_back(c);
             if (path.back() == '/') path.pop_back();

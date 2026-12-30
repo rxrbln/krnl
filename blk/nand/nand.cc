@@ -211,16 +211,18 @@ bool Chip::start(Ecc& with, uint32_t boot_blocks, bool certain) {
     bool found = false;
     if (!find_tables() || !load_tables(&found)) return false;
     if (!found && !scan_markers()) return false;
-    for (uint32_t b = _g.blocks - kTableBlocks; b < _g.blocks; ++b) _state[b] |= abi::kNandReserved;
+    for (uint32_t b = _g.blocks - kTableBlocks; b < _g.blocks; ++b) _state[b] |= abi::kFlashReserved;
     return true;
 }
 
-void Chip::info(abi::NandInfo& out) const {
-    out = abi::NandInfo{};
+void Chip::info(abi::FlashInfo& out) const {
+    out = abi::FlashInfo{};
     out.page_bytes = _g.page_bytes;
     out.oob_bytes = _g.oob_bytes;
     out.pages_per_block = _g.pages_per_block;
     out.blocks = _g.blocks;
+    out.erase_sizes = _g.block_bytes();
+    out.program_pages = _g.pages_per_block;
     out.ecc_step = _code.step;
     out.ecc_strength = _code.strength;
     out.ecc_bytes = _code.bytes;
@@ -228,7 +230,7 @@ void Chip::info(abi::NandInfo& out) const {
     out.boot_blocks = _boot_blocks;
     out.bits_per_cell = _g.bits_per_cell;
     out.read_modes = _g.read_modes;
-    out.flags = (_writable ? abi::kNandWritable : 0u) | (table_used(false) || table_used(true) ? abi::kNandTableInFlash : 0u);
+    out.flags = (_writable ? abi::kFlashWritable : 0u) | (table_used(false) || table_used(true) ? abi::kFlashTableInFlash : 0u);
     out.corrected_bits = _corrected;
     out.failed_sectors = _failed;
     out.worst_step = _worst;
@@ -327,7 +329,7 @@ bool Chip::scan_markers() {
     for (uint32_t b = 0; b < _g.blocks; ++b) {
         bool bad = false;
         if (!marked_bad(b, &bad)) return false;
-        _state[b] = bad ? abi::kNandFactoryBad : abi::kNandGood;
+        _state[b] = bad ? abi::kFlashFactoryBad : abi::kFlashGood;
     }
     return true;
 }
@@ -389,7 +391,7 @@ bool Chip::load_tables(bool* found) {
         best->used = true;
         for (uint32_t b = 0; b < _g.blocks; ++b) {
             const uint8_t e = table_entry(best_content.data() + (in_oob ? 0u : kTableAt), b);
-            const uint8_t state = !e ? abi::kNandGood : e == 3u ? abi::kNandFactoryBad : abi::kNandWorn;
+            const uint8_t state = !e ? abi::kFlashGood : e == 3u ? abi::kFlashFactoryBad : abi::kFlashWorn;
             if (*found && !state != !seen[b]) _differ = true;
             seen[b] |= state;
         }
@@ -416,7 +418,7 @@ Chip::Unlocked::~Unlocked() {
 
 int32_t Chip::target(uint32_t block) const {
     if (block >= _g.blocks) return abi::kErrInval;
-    return _writable && block >= _boot_blocks && _state[block] == abi::kNandGood ? abi::kErrOk : abi::kErrPerm;
+    return _writable && block >= _boot_blocks && _state[block] == abi::kFlashGood ? abi::kErrOk : abi::kErrPerm;
 }
 
 int32_t Chip::erase_block(const Unlocked& open, uint32_t block) {
@@ -542,7 +544,7 @@ int32_t Chip::mark_bad(uint32_t block) {
         if (program_page(open, page, _g.page_bytes, mark, sizeof(mark)) == abi::kErrOk) known = true;
         return true;
     });
-    _state[block] = abi::kNandWorn;
+    _state[block] = abi::kFlashWorn;
 
     for (const bool in_oob : kNoYes) {
         usr::Vec<uint8_t> content;

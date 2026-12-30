@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "abi/nand.h"
+#include "abi/flash.h"
 #include "abi/ring.h"
 #include "common/vec.h"
 
@@ -108,13 +108,13 @@ public:
     uint64_t all_sectors() const { return ~uint64_t{0} >> (64u - _g.page_bytes / kSectorBytes); }
     uint32_t raw_bytes() const { return _g.page_bytes + _g.oob_bytes; }
     uint8_t  state(uint32_t block) const { return _state[block]; }
-    bool     bad(uint32_t block) const { return (_state[block] & abi::kNandWorn) != 0; } // factory bad has this bit, too
+    bool     bad(uint32_t block) const { return (_state[block] & abi::kFlashWorn) != 0; } // factory bad has this bit, too
     uint32_t bad_blocks() const;
     size_t   tables() const { return _tables.size(); }
     bool     table_used(bool in_oob) const;
     bool     tables_differ() const { return _differ; } // those of the two kinds; a block that is bad in one is bad
     bool     writable() const { return _writable; }
-    void     info(abi::NandInfo& out) const;
+    void     info(abi::FlashInfo& out) const;
 
     // A page with its errors corrected, or the last one again. The data lasts until the next call. The boot blocks have
     // a layout of their own: what is not erased there fails, and only read_raw() gives it.

@@ -12,7 +12,11 @@ namespace blk {
 // makes no sense there are none.
 void read_flash_parts(abi::IoRing& ring, const char* node, uint64_t bytes, usr::Vec<FixedPart>& parts);
 
-// FlashOps::check, and that what changes lies in one partition that is not read-only. Without partitions nothing can change.
-int32_t check_flash_change(BlkDev* dev, const abi::NandRequest& req, uint32_t len, uint64_t* first, uint64_t* count);
+// A read of /dev/blk<n>.flash
+int32_t read_flash(BlkDev* dev, abi::IoRing& ring, uint64_t at, char* buf, uint32_t len);
+
+// Whether a request with so many bytes behind it fits the chip, and what changes lies in one partition that is not read-only.
+// Without partitions nothing can change. Gives the sectors.
+int32_t check_flash_change(BlkDev* dev, const abi::FlashRequest& req, uint32_t len, uint64_t* first, uint64_t* count);
 
 } // namespace blk

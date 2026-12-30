@@ -5,7 +5,7 @@
 #pragma once
 
 #include "abi/endian.h"
-#include "abi/nand.h"
+#include "abi/flash.h"
 #include "abi/pci.h"
 #include "abi/platform.h"
 #include "common/dma_mem.h"
@@ -74,12 +74,11 @@ struct TapeOps {
     uint32_t max_record; // bytes that one read or write moves
 };
 
-// Raw flash behind a read-only disk: what /dev/blk<n>.nand passes on (abi/nand.h). Results are byte counts or abi::kErr*.
+// Raw flash behind a read-only disk: what /dev/blk<n>.flash passes on (abi/flash.h). Results are byte counts or abi::kErr*.
 struct FlashOps {
-    int32_t (*read)(BlkDev* self, abi::IoRing& ring, uint64_t at, char* buf, uint32_t len);
-    // Whether the chip takes the request, with so many bytes behind it, and the sectors that it changes (flash_parts.h)
-    int32_t (*check)(BlkDev* self, const abi::NandRequest& req, uint32_t len, uint64_t* first, uint64_t* count);
-    int32_t (*change)(BlkDev* self, abi::IoRing& ring, const abi::NandRequest& req, const char* data);
+    void    (*info)(BlkDev* self, abi::FlashInfo& out); // of zeros
+    int32_t (*read)(BlkDev* self, abi::IoRing& ring, uint64_t at, char* buf, uint32_t len); // null: what NAND alone has
+    int32_t (*change)(BlkDev* self, abi::IoRing& ring, const abi::FlashRequest& req, const char* data); // after check_flash_change
 };
 
 // Of a flash whose layout is known by the board and not by a table on it
@@ -228,6 +227,7 @@ BlkDev* probe_bcm_sdhost(abi::IoRing& ring, const abi::PlatformDevInfo& info);
 BlkDev* probe_ingenic_mmc(abi::IoRing& ring, const abi::PlatformDevInfo& info, uint32_t index);
 BlkDev* probe_ingenic_nand(abi::IoRing& ring, const abi::PlatformDevInfo& info, uint32_t index);
 BlkDev* probe_bus_nand(abi::IoRing& ring, const abi::PlatformDevInfo& info, uint32_t index);
+void probe_spi_nor(abi::IoRing& ring, usr::Vec<BlkDev*>& out);
 BlkDev* probe_sdhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_blk_ipc(abi::IoRing& ring);
 BlkDev* probe_virtio_blk_mmio(abi::IoRing& ring, uintptr_t mmio_va, const abi::PciDevInfo& pinfo);
