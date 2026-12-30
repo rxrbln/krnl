@@ -3053,9 +3053,11 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         for (size_t i = 0; i < g_task_count; ++i) {
             if (g_tasks[i].state == TaskState::kRunnable || g_tasks[i].state == TaskState::kBlocked) ++active_tasks;
         }
+        // In units of 4 KiB for every page size, as its readers count.
+        const auto units = [](uint64_t pages) { return static_cast<unsigned long long>(pages * (kern::Pmm::kPageSize / 4096u)); };
         kern::String out;
         out.fmt("free_pages=%llu total_pages=%llu shm_active=%u tasks=%u cow=%u demand=%u thp=%u pt=%u stack=%u",
-                static_cast<unsigned long long>(g_pmm.free_pages()),
+                units(g_pmm.free_pages()),
                 static_cast<unsigned long long>(g_pmm.total_usable_bytes() >> 12),
                 shm_active, active_tasks,
                 g_cow_faults, __atomic_load_n(&g_demand_faults, __ATOMIC_RELAXED), g_thp_faults,
@@ -3068,10 +3070,10 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             zombie_pages += resident_pages(g_tasks[i]);
         }
         out.fmt(" shm_pages=%llu user_pages=%llu kernel_pages=%llu zombies=%u zombie_pages=%llu",
-                static_cast<unsigned long long>(g_pmm.used_pages(kern::PageUse::kShm)),
-                static_cast<unsigned long long>(g_pmm.used_pages(kern::PageUse::kUser)),
-                static_cast<unsigned long long>(g_pmm.used_pages(kern::PageUse::kKernel)),
-                zombies, static_cast<unsigned long long>(zombie_pages));
+                units(g_pmm.used_pages(kern::PageUse::kShm)),
+                units(g_pmm.used_pages(kern::PageUse::kUser)),
+                units(g_pmm.used_pages(kern::PageUse::kKernel)),
+                zombies, units(zombie_pages));
         swap_format_meminfo(out);
         return emit_read_result(sqe, out.c_str(), out.size());
     }

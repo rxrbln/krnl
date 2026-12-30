@@ -1321,8 +1321,9 @@ void swap_format_meminfo(kern::String& out) {
     const uint32_t free_slots = (g_swap.active && g_swap.total_slots >= g_swap.used_slots)
                                     ? (g_swap.total_slots - g_swap.used_slots)
                                     : 0u;
+    const uint32_t units = g_boot->page_size / 4096u; // as the other pages of that file
     out.fmt(" swap_total=%u swap_free=%u swap_in=%llu swap_out=%llu",
-            total, free_slots,
+            total * units, free_slots * units,
             static_cast<unsigned long long>(g_swap.pages_in),
             static_cast<unsigned long long>(g_swap.pages_out));
 }
