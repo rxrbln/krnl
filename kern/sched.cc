@@ -1750,12 +1750,12 @@ void name_from_argv0(char (&name)[32], const StrBlock& args) {
 
 [[gnu::noinline]] static bool set_sig_uctx_va(uint32_t slot, hal::VirtAddr va);
 
-bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* name,
-                     const uint8_t* elf_data, size_t elf_size, uint32_t caps,
-                     bool is_server, hal::Word entry_arg, const Task* parent,
-                     const StrBlock& args) {
+int32_t spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* name,
+                        const uint8_t* elf_data, size_t elf_size, uint32_t caps,
+                        bool is_server, hal::Word entry_arg, const Task* parent,
+                        const StrBlock& args, bool reserve_stdio) {
     if (elf_size < 52 || memcmp(elf_data, "\x7F" "ELF", 4) != 0) {
-        return false;
+        return abi::kErrInval;
     }
     const bool release_lock = (__atomic_load_n(&g_smp_sched_ready, __ATOMIC_ACQUIRE) != 0u);
     const hal::VirtAddr pie_bias = aslr_pie_bias(boot, task_id);
@@ -1765,17 +1765,19 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     if (aspace != hal::kInvalidAspace) dev_maps_forget(aspace);
     if (aspace == hal::kInvalidAspace) {
         if (release_lock) kern_lock_acquire();
-        return false;
+        return abi::kErrNoMem;
     }
     kern::ElfLoadResult elf{};
     abi::DynStartInfo dyn_info{};
     bool has_dyn = false;
-    if (!load_elf_with_interp(boot, aspace, elf_data, elf_size, pie_bias, &elf, &dyn_info, &has_dyn) ||
-        !map_vdso_page(aspace)) {
+    const bool loaded = load_elf_with_interp(boot, aspace, elf_data, elf_size, pie_bias, &elf, &dyn_info, &has_dyn);
+    if (!loaded || !map_vdso_page(aspace)) {
+        const bool damaged = !loaded && !elf.no_mem;
         elf.pages.free_all_and_clear(g_pmm);
         g_hal->aspace_destroy(aspace);
         if (release_lock) kern_lock_acquire();
-        return false;
+        klog_fmt_unlocked_kern("[kern] spawn of %s failed: %s\n", name, damaged ? "ELF image not loadable" : "out of memory");
+        return damaged ? abi::kErrInval : abi::kErrNoMem;
     }
     if (release_lock) kern_lock_acquire();
     // Build the startup stack under the kernel lock: it reads the parent's environment.
@@ -1787,21 +1789,21 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
                          has_dyn ? &dyn_info : nullptr, &dyn_info_va) != abi::kErrOk) {
         g_hal->aspace_destroy(aspace);
         elf.pages.free_all_and_clear(g_pmm);
-        return false;
+        return abi::kErrNoMem;
     }
 
     const size_t slot = free_task_slot();
     if (slot == kNoTask) {
         g_hal->aspace_destroy(aspace);
         elf.pages.free_all_and_clear(g_pmm);
-        return false;
+        return abi::kErrNoMem;
     }
 
     Task& t = g_tasks[slot];
     t.set_state(TaskState::kTransition); // Reserved until fully initialized
     t.aspace = aspace;
     set_task_id(t, task_id);
-    t.reserve_stdio = true;
+    t.reserve_stdio = reserve_stdio;
     t.caps = caps;
     t.uid = parent ? parent->uid : 0u;
     t.gid = parent ? parent->gid : 0u;
@@ -1832,7 +1834,7 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
         g_hal->aspace_destroy(aspace);
         t.aspace = hal::kInvalidAspace;
         t.set_state(TaskState::kUnused);
-        return false;
+        return abi::kErrNoMem;
     }
     t.vm.clear();
     t.blocked_req_owner = 0;
@@ -1879,7 +1881,7 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
         g_hal->aspace_destroy(aspace);
         t.aspace = hal::kInvalidAspace;
         t.set_state(TaskState::kUnused);
-        return false;
+        return abi::kErrNoMem;
     }
     if (!is_server) g_seen_client_task = true;
 
@@ -1901,7 +1903,7 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
                            static_cast<unsigned>(task_id), name, static_cast<unsigned>(aspace),
                            static_cast<unsigned long long>(elf.entry));
     t.set_state(TaskState::kRunnable);
-    return true;
+    return abi::kErrOk;
 }
 
 int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
@@ -1954,13 +1956,13 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
                      : (((sqe.op_flags & abi::kSpawnNoCaps) != 0) ? 0u : (caller->caps & ~kCapSuper)));
     const hal::Word entry_arg = static_cast<hal::Word>(new_id | ((sqe.op_flags & 0xFFu) << 24));
 
-    const bool ok = from_elf_buf
-        ? spawn_elf_bytes(*g_boot, new_id, name, elf_stage.data, sqe.len, child_caps, spawn_srv, entry_arg, caller, args_blk)
+    const int32_t rc = from_elf_buf
+        ? spawn_elf_bytes(*g_boot, new_id, name, elf_stage.data, sqe.len, child_caps, spawn_srv, entry_arg, caller, args_blk, true)
         : spawn_elf_task(*g_boot, new_id, name, child_caps, spawn_srv, entry_arg, caller, &args_blk);
     elf_stage.release();
     // Restore caller's address space after spawn_elf_task switched aspaces!
     g_hal->aspace_switch(caller->aspace);
-    if (!ok) return from_elf_buf || find_module(*g_boot, name) ? abi::kErrNoMem : abi::kErrNoEnt;
+    if (rc != abi::kErrOk) return rc;
 
     Task* child = find_task_by_id(new_id);
     if (child && !child->ending) { // it may have been killed while the kernel lock was released for the log

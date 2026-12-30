@@ -679,11 +679,12 @@ int32_t open_when_served(abi::IoRing& ring, const char* path) {
         }
         int32_t exit_code = -1;
         if (total >= 52) {
-            const int32_t child = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
-                                                                     reinterpret_cast<uintptr_t>(elf_buf),
-                                                                     static_cast<uint32_t>(total),
-                                                                     2u | abi::kSpawnElfBuf, 88));
+            const abi::Sqe start = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(elf_buf),
+                                                 static_cast<uint32_t>(total), 2u | abi::kSpawnElfBuf, 88);
+            const int32_t child = usr::ring_call(ring, start);
             if (child >= 0) exit_code = wait_retry(ring, child);
+            elf_buf[18] ^= 0xFFu; // e_machine: for no machine at all
+            if (usr::ring_call(ring, start) != abi::kErrInval) exit_code = 98;
         }
         if (elf_buf) usr::free(elf_buf);
         pos = 0;

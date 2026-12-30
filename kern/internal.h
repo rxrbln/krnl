@@ -1725,9 +1725,9 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe);
 int32_t handle_shm_unmap(Task* t, const abi::Sqe& sqe);
 int32_t handle_shm_cache(Task* t, const abi::Sqe& sqe);
 void release_task_shm(Task& t, DmaKeep* keep = nullptr);
-bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name,
-                    uint32_t caps, bool is_server, hal::Word entry_arg = 0,
-                    const Task* parent = nullptr, const StrBlock* args = nullptr);
+int32_t spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name,
+                       uint32_t caps, bool is_server, hal::Word entry_arg = 0,
+                       const Task* parent = nullptr, const StrBlock* args = nullptr);
 Task* find_task_by_id(uint32_t tid);
 void close_task_fds(Task& t);
 bool stop_other_threads(Task& p, Task& t);
@@ -1766,10 +1766,10 @@ bool load_elf_with_interp(const hal::BootInfo& boot, hal::AspaceId aspace,
 Vma lazy_anon_vma(hal::VirtAddr start, hal::VirtAddr end);
 bool init_task_vm(Task& t, hal::VirtAddr bss_start, hal::VirtAddr bss_end, hal::VirtAddr max_vaddr,
                   hal::VirtAddr stack_lazy_end);
-bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* name,
-                     const uint8_t* elf_data, size_t elf_size, uint32_t caps,
-                     bool is_server, hal::Word entry_arg, const Task* parent,
-                     const StrBlock& args);
+int32_t spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* name,
+                        const uint8_t* elf_data, size_t elf_size, uint32_t caps,
+                        bool is_server, hal::Word entry_arg, const Task* parent,
+                        const StrBlock& args, bool reserve_stdio);
 int32_t handle_spawn(Task* caller, const abi::Sqe& sqe);
 void end_service(size_t i);
 int32_t handle_unserve(Task* t, const abi::Sqe& sqe);
@@ -1906,9 +1906,6 @@ void random_bytes(uint8_t* out, size_t n);
 hal::PhysAddr pmm_alloc_pt_page();
 void pmm_free_pt_page(hal::PhysAddr pa);
 const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name);
-bool spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_name,
-                    uint32_t caps, bool is_server, hal::Word entry_arg,
-                    const Task* parent, const StrBlock* args);
 
 // Shared inline and template helpers
 
