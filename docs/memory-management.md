@@ -270,6 +270,13 @@ overwrites slots while pages are out (`swaptest <dev> lose`).
 - Two zones, below and above 4 GiB, each with one search hint per allocation
   size. Pages above 4 GiB are used first, and the last quarter of the low
   memory is kept for devices that need 32-bit addresses.
+- RAM beyond the direct map of a 32-bit kernel (`BootInfo::high_mem`) is the upper zone there. Its pages are for
+  programs and shared memory only, which get them first; the lower zone keeps a reserve for the kernel, an eighth of the
+  smaller zone. The kernel reads and writes such a page through `HalOps::high_page` (`PageHeap::ptr` for any page): the
+  address is this CPU's own and good until its next call. x86, riscv32 and ppc have two pages of address space per CPU
+  for it, one of them for the HAL's own copies, and change the entry and this CPU's TLB when another page is asked for;
+  MIPS maps all of the RAM through the TLB. The kernel runs with interrupts off, so nothing comes in between. The page
+  of an `IoRing` needs an address that stays: it moves into the direct map when it is pinned.
 - A reserve below `BootInfo::isa_dma_end` (and below `dma_limit`, where a platform sets one): its pages are handed out
   only to requests that name an address limit, and a request whose limit is above the reserve takes them only when
   nothing else is free. On x86 and x86_64 the reserve is the conventional memory from 64 KiB to the end of the free range
@@ -385,6 +392,7 @@ RAM above 256 MiB no longer collides with the user window at 0x10000000. Facts f
 | task slots: usable RAM / 128 KiB, 64 to 4194303 | `kern/main.cc` `init_limits()` | process and thread count |
 | user window 256 GiB on x86_64 and aarch64, 128 GiB on riscv64, 4 GiB on alpha and ia64, 1 GiB on ppc64 and sparc64 | each `hal.cc` | `user_vsize`: one process cannot map more, whatever the RAM |
 | user window 4 MiB on mips64 | each `hal.cc` | `user_vsize` |
+| RAM of 32-bit kernels | each `hal.cc` | x86: 4 GiB (no PAE); ppc chrp, mac99, prep: 2 GiB, PCI is above; ppc nubus: 128 MiB without a BootX memory map, 24 MiB on the 601; arm virt: 3069 MiB, Tegra: 2044 MiB; mips: the window of 1008 MiB beside KSEG0; sun4m: 256 MiB; hppa: 3840 MiB |
 | page probing in the free-range search | `va_range_conflict()` | O(request pages) per successful lazy placement |
 | `kRemap` new size capped at 64 MiB | `handle_remap()` | |
 | contiguous metadata arrays | `Vec`, `PageArray` | large VMA lists or owned lists need physically contiguous pages |
@@ -435,6 +443,9 @@ RAM above 256 MiB no longer collides with the user window at 0x10000000. Facts f
   fork/exit cycles. A killed child and a faulting child, each holding up to 2 MiB,
   must give their pages back before they are reaped. Free pages are compared after a warm-up round (at most
   64 pages of drift allowed).
+- `oomtest fill [percent]`: processes of 64 MiB that fill so much of the free memory (90) at once and check all of it,
+  a shared object, copies by the kernel and copy on write; above 100 it also needs swap or ends processes. For
+  machines with more RAM than the direct map.
 - libctest: 64 rounds of a 512 KiB demand-zero private `mmap` (same VA every
   round) and `MAP_SHARED` anonymous memory across `fork`.
 - Host: `tmp/vmmap_test.cc` (randomized `VmMap` insert, first fit and
