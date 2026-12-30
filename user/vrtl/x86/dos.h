@@ -211,6 +211,7 @@ private:
     };
     struct LongSearch { // of the functions for long names
         bool used = false;
+        uint16_t psp = 0;
         std::vector<Entry> entries;
         size_t next = 0;
         std::string pattern;

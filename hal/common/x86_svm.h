@@ -730,7 +730,7 @@ struct AmdSvm {
             } else {
                 if (v.pending == kStep && (io->event & 0x700u) == (abi::kVmEventFault & 0x700u)) v.pending = 0; // the instruction faults instead
                 if (v.pending != 0 || ((io->event & 0x700u) == 0 && !irq_ready())) {
-                    if (irqchip) __atomic_store_n(&v.lapic.in_guest, 0u, __ATOMIC_SEQ_CST);
+                    if (irqchip) __atomic_store_n(&v.lapic.in_guest, 0u, __ATOMIC_RELEASE);
                     return false;
                 }
                 v.pending = (io->event & kEventMask) | (static_cast<uint64_t>(io->event_error) << 32);
@@ -794,9 +794,13 @@ struct AmdSvm {
                     }
                 }
             }
-            if (v.pending == 0 && v.pending_nmi && (vmcb->interrupt_shadow & kShadow) == 0) {
-                v.pending = abi::kVmEventNmi | hw::kVecNmi;
-                v.pending_nmi = false;
+            if (v.pending == 0 && v.pending_nmi) {
+                if ((vmcb->interrupt_shadow & kShadow) == 0) {
+                    v.pending = abi::kVmEventNmi | hw::kVecNmi;
+                    v.pending_nmi = false;
+                } else {
+                    lapic_window = true;
+                }
             }
             vmcb->eventinj = v.pending;
             v.pending = 0;
@@ -879,7 +883,7 @@ struct AmdSvm {
                 again = false;
             }
         }
-        if (irqchip) __atomic_store_n(&v.lapic.in_guest, 0u, __ATOMIC_SEQ_CST);
+        if (irqchip) __atomic_store_n(&v.lapic.in_guest, 0u, __ATOMIC_RELEASE);
         if (tsc_aux_switched) wrmsr(hw::kMsrTscAux, host_tsc_aux);
         asm volatile("vmsave %%rax" : : "a"(v.vmcb_pa) : "memory");
         asm volatile("vmload %%rax\n\tstgi" : : "a"(host_vmcb_pa) : "memory");
@@ -981,9 +985,13 @@ private:
             v.lapic.wait_for_sipi = true;
             v.pending = 0;
             v.pending_nmi = false;
+            v.guest_xcr0 = 1ULL;
+            v.mmio_cached_len = 0;
+            v.pending_mmio.valid = false;
         }
         if (__builtin_expect(__atomic_load_n(&v.lapic.pending_sipi, __ATOMIC_RELAXED) != 0u, 0)) {
-            if (const uint32_t sipi = __atomic_exchange_n(&v.lapic.pending_sipi, 0u, __ATOMIC_ACQ_REL); sipi != 0u) {
+            const uint32_t sipi = __atomic_exchange_n(&v.lapic.pending_sipi, 0u, __ATOMIC_ACQ_REL);
+            if (sipi != 0u && v.lapic.wait_for_sipi) {
                 const uint32_t vec = sipi & 0xFFu;
                 v.lapic.wait_for_sipi = false;
                 vmcb->cs = SvmSegReg{static_cast<uint16_t>(vec << 8), hw::kSegCode16, 0xFFFFu, static_cast<uint64_t>(vec) << 12};
@@ -1002,6 +1010,7 @@ private:
                 vmcb->rflags = hw::kEflagsFixed;
                 vmcb->interrupt_shadow = 0;
                 v.regs = SvmGuestRegs{};
+                v.guest_xcr0 = 1ULL;
                 v.pending = 0;
                 v.pending_nmi = false;
                 v.mmio_cached_len = 0;
@@ -1461,6 +1470,10 @@ private:
             return true;
         case kExitInvd: // would drop dirty lines of the host
         case kExitWbinvd: // would stall all CPUs flushing host caches
+            if (vmcb->cpl != 0u) {
+                v.pending = abi::kVmEventFault | abi::kVmEventError | hw::kVecGp;
+                return true;
+            }
             (void)finish_insn(v, vmcb, 2u);
             return true;
         case kExitCpuid:
@@ -1468,6 +1481,10 @@ private:
             out->insn_len = finish_insn(v, vmcb, 2u);
             break;
         case kExitHlt:
+            if (vmcb->cpl != 0u) {
+                v.pending = abi::kVmEventFault | abi::kVmEventError | hw::kVecGp;
+                return true;
+            }
             out->reason = abi::kVmExitHlt;
             out->insn_len = finish_insn(v, vmcb, 1u);
             break;

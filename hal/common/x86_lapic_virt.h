@@ -136,10 +136,15 @@ struct VirtLapic {
     bool tsc_deadline_mode() const { return ((lvt[kLvtTimer] >> 17) & 3u) == 2u; }
 
     void set_mode(uint64_t v) {
+        const uint64_t old = load_apic_base();
         const uint64_t keep_addr = (v & 0x000FFFFFFFFFF000ULL) ? (v & 0x000FFFFFFFFFF000ULL) : static_cast<uint64_t>(hw::kLapicBase);
         const uint64_t nb = keep_addr | (v & (hw::kApicBaseEnable | hw::kApicBaseX2)) | (id == 0 ? hw::kApicBaseBsp : 0ULL);
         store_apic_base(nb);
-        __atomic_store_n(&ldr, (nb & hw::kApicBaseX2) ? ((id >> 4) << 16) | (1u << (id & 15u)) : 0u, __ATOMIC_RELEASE);
+        if (nb & hw::kApicBaseX2) {
+            __atomic_store_n(&ldr, ((id >> 4) << 16) | (1u << (id & 15u)), __ATOMIC_RELEASE);
+        } else if ((old & hw::kApicBaseX2) != 0ULL || ((old & hw::kApicBaseEnable) == 0ULL && (nb & hw::kApicBaseEnable) != 0ULL)) {
+            __atomic_store_n(&ldr, 0u, __ATOMIC_RELEASE);
+        }
     }
 
     static int32_t highest_atomic(const uint32_t (&bits)[kWords]) {
@@ -324,13 +329,13 @@ struct VirtIrqChip {
         return 0u;
     }
 
-    // Returns true if vCPU has no interrupt/NMI/SIPI/unhalt pending and should park until *until.
-    bool vcpu_wait(VirtLapic& lapic, uint64_t* until) {
+    // Returns true if vCPU has no deliverable interrupt/NMI/SIPI/unhalt pending and should park until *until.
+    bool vcpu_wait(VirtLapic& lapic, bool irq_enabled, uint64_t* until) {
         if (until) *until = 0;
         __atomic_store_n(&lapic.waiting, 1u, __ATOMIC_SEQ_CST);
-        if (!lapic.wait_for_sipi) lapic.tick_timer();
+        if (!lapic.wait_for_sipi && irq_enabled) lapic.tick_timer();
         const bool ready = (!lapic.wait_for_sipi &&
-                            (lapic.pending_vector() >= 0 ||
+                            ((irq_enabled && lapic.pending_vector() >= 0) ||
                              __atomic_load_n(&lapic.pending_nmi, __ATOMIC_ACQUIRE) != 0u ||
                              __atomic_load_n(&lapic.pv_unhalt, __ATOMIC_ACQUIRE) != 0u)) ||
                            __atomic_load_n(&lapic.pending_init, __ATOMIC_ACQUIRE) != 0u ||
@@ -339,7 +344,7 @@ struct VirtIrqChip {
             __atomic_store_n(&lapic.waiting, 0u, __ATOMIC_SEQ_CST);
             return false;
         }
-        if (until && !lapic.wait_for_sipi && timer_now && timer_freq_hz != 0) {
+        if (until && !lapic.wait_for_sipi && irq_enabled && timer_now && timer_freq_hz != 0) {
             const uint64_t ns = lapic.next_deadline_ns();
             if (ns != 0) {
                 const uint64_t ticks = lapic_muldiv(ns, timer_freq_hz, 1'000'000'000ULL);
@@ -503,7 +508,7 @@ inline void VirtLapic::tick_timer() {
 }
 
 inline uint64_t VirtLapic::next_deadline_ns() const {
-    if (!chip || chip->tsc_hz == 0ULL) return 0ULL;
+    if (!chip || chip->tsc_hz == 0ULL || !enabled() || (lvt[kLvtTimer] & hw::kApicLvtMasked) != 0u) return 0ULL;
     const uint64_t dl = tsc_deadline_mode() ? tsc_deadline : timer_deadline_tsc;
     if (dl == 0ULL) return 0ULL;
     const uint64_t now = guest_rdtsc();

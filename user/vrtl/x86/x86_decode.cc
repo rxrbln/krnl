@@ -38,7 +38,7 @@ constexpr uint8_t form_compute(uint16_t op, bool code64) {
     if (op >= 0xB8 && op < 0xC0) return kKnown | kImmFull;
     switch (op) {
     case 0x60: case 0x61: return code64 ? 0 : kKnown;
-    case 0x63: return code64 ? kKnown | kModrm : 0;
+    case 0x63: return kKnown | kModrm;
     case 0x68: return kKnown | kImm | kStack;
     case 0x69: return kKnown | kModrm | kImm;
     case 0x6A: return kKnown | kImm8 | kStack;

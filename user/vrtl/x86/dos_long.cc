@@ -144,7 +144,7 @@ uint16_t Dos::long_find(bool first) {
             _long_searches.emplace_back();
         }
         LongSearch& s = _long_searches[slot++];
-        s.used = true, s.next = 0, s.entries = std::move(_listing), s.allowed = static_cast<uint8_t>(_g->rcx), s.required = static_cast<uint8_t>(_g->rcx >> 8);
+        s.used = true, s.psp = _psp, s.next = 0, s.entries = std::move(_listing), s.allowed = static_cast<uint8_t>(_g->rcx), s.required = static_cast<uint8_t>(_g->rcx >> 8);
         s.pattern = cut == std::string::npos ? name : name.substr(cut + 1);
         if (s.pattern == "*.*") s.pattern = "*";
         _listing.clear();
@@ -160,7 +160,10 @@ uint16_t Dos::long_find(bool first) {
         d.created = d.accessed = d.written = (_g->rsi & 0xFFFFu) == 1 ? uint64_t{e.date} << 16 | e.time : windows_time(e.modified);
         memcpy(d.name, e.host.c_str(), e.host.size() < sizeof(d.name) ? e.host.size() : sizeof(d.name) - 1u);
         if (strcasecmp(e.name, e.host.c_str()) != 0) memcpy(d.alias, e.name, sizeof(e.name));
-        if (!_vm.put(linear(_g->es.selector, _g->rdi), d)) return kDenied;
+        if (!_vm.put(linear(_g->es.selector, _g->rdi), d)) {
+            if (first) s = {};
+            return kDenied;
+        }
         if (first) set16(_g->rax, static_cast<uint32_t>(slot));
         set16(_g->rcx, 0);
         return kOk;

@@ -298,6 +298,37 @@ struct AmdIommu {
             if (units[i].active) ready = true;
     }
 
+    // Re-program AMD-Vi hardware registers and re-enable translation after ACPI S3/S4 resume.
+    void resume() {
+        if (!ready || !devtab || unit_count == 0) return;
+        const uint64_t devtab_pa = reinterpret_cast<uintptr_t>(devtab);
+        const uint64_t devtab_reg = (devtab_pa & kPteAddrMask) | ((kDevTabBytes / 4096u) - 1u);
+        for (size_t i = 0; i < unit_count; ++i) {
+            Unit& u = units[i];
+            if (!u.active || !u.cmd_buf || !u.evt_log) continue;
+            memset(u.cmd_buf, 0, kCmdRingBytes);
+            memset(u.evt_log, 0, kEvtRingBytes);
+            const uint64_t cmd_reg = (reinterpret_cast<uintptr_t>(u.cmd_buf) & kPteAddrMask) | (8ULL << 56);
+            const uint64_t evt_reg = (reinterpret_cast<uintptr_t>(u.evt_log) & kPteAddrMask) | (8ULL << 56);
+            wr64(u.mmio, kRegControl, 0);
+            wr64(u.mmio, kRegDevTabBase, devtab_reg);
+            wr64(u.mmio, kRegCmdBufBase, cmd_reg);
+            wr64(u.mmio, kRegEvtLogBase, evt_reg);
+            wr64(u.mmio, kRegCmdHead, 0);
+            wr64(u.mmio, kRegCmdTail, 0);
+            wr64(u.mmio, kRegEvtHead, 0);
+            wr64(u.mmio, kRegEvtTail, 0);
+            wr64(u.mmio, kRegStatus, 0);
+            wr64(u.mmio, kRegControl, kCtlIommuEn | kCtlCmdBufEn | kCtlEvtLogEn);
+            u.cmd_tail = 0;
+            u.evt_head = 0;
+            if (!push_cmd(u, 0, kCmdInvalAll << 28, 0, 0) || !completion_wait(u)) {
+                wr64(u.mmio, kRegControl, 0);
+                u.active = false;
+            }
+        }
+    }
+
     int32_t create_domain() {
         if (!ready || !alloc_page) return -1;
         for (size_t i = 0; i < kMaxDomains; ++i) {

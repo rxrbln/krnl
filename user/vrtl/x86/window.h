@@ -232,7 +232,7 @@ private:
     int32_t _session = -1, _wm_session = -1, _kbd_fd = -1, _mouse_fd = -1, _mouse_x = 0, _mouse_y = 0;
     uint32_t _window = 0, _wm_window = 0, _surface = 0, _width = 0, _height = 0, _surf_w = 0, _surf_h = 0;
     abi::Fmt2d _surf_fmt = abi::Fmt2d::kXrgb8888, _req_fmt = abi::Fmt2d::kXrgb8888, _pic_fmt = abi::Fmt2d::kXrgb8888;
-    uint32_t _pic_w = 0, _pic_h = 0, _last_sx = 0, _last_sy = 0;
+    uint32_t _pic_w = 0, _pic_h = 0, _pic_sx = 0, _pic_sy = 0, _last_sx = 0, _last_sy = 0;
     uint8_t _full_streak = 0;
     std::vector<uint8_t> _shown{};
     media::FilterSpec _filter_spec{};

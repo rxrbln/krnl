@@ -983,11 +983,14 @@ uint16_t Dos::open_index(const std::string& name, uint8_t mode, int flags, size_
             if (is_dir) return kDenied;
             f.kind = File::kIso, f.iso_drive = drv, f.iso_offset = uint64_t{lba} * 2048u, f.iso_size = sz, f.iso_pos = 0;
         } else {
-            if (_drives[drv].read_only && ((flags & (O_CREAT | O_TRUNC)) || mode != 0)) return kDenied;
+            const uint8_t acc_mode = (mode == 4u) ? 0u : mode;
+            if (acc_mode > 2u) return kDenied;
+            if (acc_mode == 0u && (flags & O_TRUNC)) return kDenied;
+            if (_drives[drv].read_only && ((flags & (O_CREAT | O_TRUNC)) || acc_mode != 0)) return kDenied;
             if (const uint16_t error = host_path(name, f.path, flags & O_CREAT, &drv)) return error;
             struct stat st{};
             if (lstat(f.path.c_str(), &st) == 0 && (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode))) return kDenied;
-            const int open_flags = flags | (mode == 0 ? O_RDONLY : mode == 1 ? O_WRONLY : O_RDWR) | O_NONBLOCK;
+            const int open_flags = flags | (acc_mode == 0 ? O_RDONLY : acc_mode == 1 ? O_WRONLY : O_RDWR) | O_NONBLOCK;
             uint16_t error = kOk;
             f.drive = drv;
             f.read_only = _drives[drv].read_only;

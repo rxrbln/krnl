@@ -298,6 +298,9 @@ void Dos::end(uint8_t code, uint8_t how, uint32_t keep) {
                 close_index(static_cast<uint8_t>(idx));
             }
         }
+        for (LongSearch& s : _long_searches) {
+            if (s.used && s.psp == _psp) s = {};
+        }
         uint16_t block = kFirstBlock;
         for (uint32_t steps = 0; steps < 0x10000u; ++steps) {
             Mcb m = _vm.get<Mcb>(linear(block, 0));

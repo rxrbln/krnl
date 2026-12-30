@@ -40,6 +40,7 @@ private:
     }
     size_t request(uint32_t queue, Chain& chain) override;
     void reset() override;
+    void bar_mapped(uint64_t mem_base, uint32_t port_base, uint64_t shm_base) override;
 
     // Writes the answer behind the header and adds up its size; returns 0 or an errno.
     int carry_out(const abi::FuseInHeader& h, Chain& chain, size_t& written);

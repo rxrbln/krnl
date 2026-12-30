@@ -643,19 +643,11 @@ bool Vga::render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force) const 
         _last_width = p.width, _last_height = p.height, _last_fmt = p.format, _last_pixels_ptr = p.data();
         return true;
     }
-    // Planar fast path during sustained animation: probe every 16th frame so partial/HUD updates recover
-    if (planar && _anim_streak >= 2u && (_anim_streak & 15u) != 0u) {
-        ++_anim_streak;
-        _last_gen = gen, _last_reg_hash = reg_h;
-        _last_dirty_bands = ~0ull;
-        render(vm, now, p, ~0ull);
-        _last_width = p.width, _last_height = p.height, _last_fmt = p.format, _last_pixels_ptr = p.data();
-        return true;
-    }
-    // During sustained full-screen animation, skip VRAM hashing on 15 of every 16 frames.
+    // During sustained full-screen animation, skip VRAM hashing on 15 of every 16 frames
+    // (probing every 16th frame so partial/HUD updates recover promptly).
     if (_anim_streak >= 2u && (_anim_streak & 15u) != 0u) {
         ++_anim_streak;
-        _last_gen = gen;
+        _last_gen = gen, _last_reg_hash = reg_h;
         _last_dirty_bands = ~0ull;
         render(vm, now, p, ~0ull);
         _last_width = p.width, _last_height = p.height, _last_fmt = p.format, _last_pixels_ptr = p.data();

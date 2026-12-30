@@ -64,6 +64,7 @@ private:
     };
     struct HoistedBase {
         uint8_t base_reg = 0;
+        uint8_t seg = kDs;
         int32_t disp = 0;
         uint32_t span = 0; // max byte offset from base+disp
         Value host = nullptr; // verified host pointer to base+disp, or 0 if miss/cross-page
@@ -101,6 +102,9 @@ private:
         bool no_hoist = false;
         int8_t x87_rc_const = -1;
         Value cw_mem_addr = nullptr;
+        Value cw_mem_base = nullptr;
+        int64_t cw_mem_disp = 0;
+        uint8_t cw_mem_seg = 0xFFu;
         int8_t cw_mem_rc = -1;
     };
     struct Place { // of an operand
@@ -147,7 +151,7 @@ private:
     void sync_flags(); // flush_flags + copy flag slots to JitState (for vrtl_condition / exit / step)
     void sync_state(bool sync_budget = true, bool sync_pinned = true); // flush + copy GPR, budget, and flag slots to JitState
     void sync_slots_to_state(bool sync_budget = true, bool sync_pinned = true); // copy GPR, budget, x87, and flag slots to JitState
-    void invalidate_cw_mem() { _env.cw_mem_addr = nullptr, _env.cw_mem_rc = -1; }
+    void invalidate_cw_mem() { _env.cw_mem_addr = nullptr, _env.cw_mem_base = nullptr, _env.cw_mem_seg = 0xFFu, _env.cw_mem_rc = -1; }
     // Additional V128 helpers (on top of RirBuilder)
     Value vsplat(u8 ty, Value scalar) { return _b.add(_b.f->newInst(::Op::VSplat, ty, _b.bb, IRFunc::zeroLoc, scalar)); }
     Value vmask(Value vec) { return _b.add(_b.f->newInst(::Op::VMask, IT_W, _b.bb, IRFunc::zeroLoc, vec)); }

@@ -103,7 +103,10 @@ void Dos::fcb() {
         (void)fstat(_files[index].fd, &st);
         _files[index].fcb_owned = true;
         _files[index].fcb_psp = _psp;
-        f.drive = static_cast<uint8_t>(drv + 1u), f.block = 0, f.record_size = 128, f.size = static_cast<uint32_t>(st.st_size), f.file = static_cast<uint8_t>(index + 1u);
+        const uint64_t fsz = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0ull;
+        f.drive = static_cast<uint8_t>(drv + 1u), f.block = 0, f.record_size = 128;
+        f.size = fsz > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fsz);
+        f.file = static_cast<uint8_t>(index + 1u);
         dos_time(st.st_mtime, f.time, f.date);
         _vm.put(at, f);
         return answer(kDone);
@@ -145,7 +148,7 @@ void Dos::fcb() {
         } else {
             std::string path;
             struct stat st{};
-            if (host_path(qualified, path) != kOk || lstat(path.c_str(), &st) != 0 || S_ISLNK(st.st_mode)) return answer(kFailed);
+            if (host_path(qualified, path) != kOk || lstat(path.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) return answer(kFailed);
             fsize = static_cast<uint64_t>(st.st_size);
         }
         set_random(f, static_cast<uint32_t>((fsize + f.record_size - 1u) / f.record_size));

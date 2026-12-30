@@ -129,9 +129,19 @@ uint8_t Bios::disk_transfer(const Disk& d, uint64_t sector, uint32_t count, uint
                     return status;
                 }
                 const off_t where = static_cast<off_t>(sector * kSector);
-                const ssize_t n = (how == 0) ? pread(d.fd, bulk, static_cast<size_t>(total_bytes), where)
-                                             : pwrite(d.fd, bulk, static_cast<size_t>(total_bytes), where);
-                if (n > 0) done = static_cast<uint32_t>(n / kSector);
+                size_t moved = 0;
+                while (moved < static_cast<size_t>(total_bytes)) {
+                    const ssize_t n = (how == 0)
+                        ? pread(d.fd, bulk + moved, static_cast<size_t>(total_bytes) - moved, where + static_cast<off_t>(moved))
+                        : pwrite(d.fd, bulk + moved, static_cast<size_t>(total_bytes) - moved, where + static_cast<off_t>(moved));
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        break;
+                    }
+                    if (n == 0) break;
+                    moved += static_cast<size_t>(n);
+                }
+                done = static_cast<uint32_t>(moved / kSector);
                 if (done < count) status = kNotFound;
                 if (how == 0 && done && _vm.software()) _machine->cpu(0).interpreter().jit().invalidate_range(start, uint64_t{done} * kSector);
                 return status;

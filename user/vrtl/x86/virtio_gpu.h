@@ -133,6 +133,7 @@ private:
     hw::VgpuRect _view{};
     Cursor _cursor;
     Picture _picture;
+    bool _picture_stale = false;
     bool _dirty = false, _dirty_all = true;
     uint32_t _dirty_y0 = ~0u, _dirty_y1 = 0;
     uint64_t _dirty_bands = ~0ull;

@@ -4,6 +4,7 @@
 
 #include "bios_data.h"
 #include "dos.h"
+#include "dos_data.h"
 #include "dpmi.h"
 
 #include "hw/i8259.h"
@@ -103,9 +104,20 @@ void Dpmi::reflect(abi::x86::VmRegs& g, uint32_t vector, Kind kind) {
                 return;
             }
         }
+        if (vector == 0x21u && (ip == 0x21u * kStub || ip == kFastInt21)) {
+            const uint8_t fn = static_cast<uint8_t>(g.rax >> 8);
+            if ((fn == 0x0Bu || (fn == 0x06u && (g.rdx & 0xFFu) == 0xFFu)) &&
+                _vm.get<uint8_t>(linear(kDosData, kFastKeySlow)) == 0u &&
+                _vm.get<uint16_t>(0x400u + kHead) == _vm.get<uint16_t>(0x400u + kTail)) {
+                g.rax &= ~0xFFull;
+                if (fn == 0x06u) g.rflags |= kEflagsZf;
+                return;
+            }
+        }
         if (vector == Mouse::kVector && ip == Mouse::kVector * kStub && _dos.mouse()) {
             const uint16_t ax = static_cast<uint16_t>(g.rax);
             if (ax != 0x0009 && ax != 0x000C && ax != 0x0014 && ax != 0x0016 && ax != 0x0017) {
+                if (ax == 0x0000 || ax == 0x0021) _mouse_handler = {}, _mouse_mask = 0;
                 _dos.mouse()->call(*_machine, g);
                 return;
             }
@@ -193,6 +205,8 @@ void Dpmi::call_real(abi::x86::VmRegs& g, bool interrupt, bool vector) {
     const uint16_t cs = vector ? _vm.get<uint16_t>(which * 4u + 2u) : c.cs, ip = vector ? _vm.get<uint16_t>(which * 4u) : c.ip;
     if (vector && interrupt && words == 0 && cs == kRom) {
         if (which == Mouse::kVector && ip == Mouse::kVector * kStub && _dos.mouse()) {
+            const uint16_t ax = static_cast<uint16_t>(c.eax);
+            if (ax == 0x0000 || ax == 0x0021) _mouse_handler = {}, _mouse_mask = 0;
             abi::x86::VmRegs tmp{};
             load(tmp, c);
             _dos.mouse()->call(*_machine, tmp);
@@ -200,6 +214,18 @@ void Dpmi::call_real(abi::x86::VmRegs& g, bool interrupt, bool vector) {
             _vm.put(block, c);
             g.rflags &= ~kEflagsCf;
             return;
+        }
+        if (which == 0x21u && (ip == 0x21u * kStub || ip == kFastInt21)) {
+            const uint8_t fn = static_cast<uint8_t>(c.eax >> 8);
+            if ((fn == 0x0Bu || (fn == 0x06u && (c.edx & 0xFFu) == 0xFFu)) &&
+                _vm.get<uint8_t>(linear(kDosData, kFastKeySlow)) == 0u &&
+                _vm.get<uint16_t>(0x400u + kHead) == _vm.get<uint16_t>(0x400u + kTail)) {
+                c.eax &= ~0xFFu;
+                if (fn == 0x06u) c.flags |= static_cast<uint16_t>(kEflagsZf);
+                _vm.put(block, c);
+                g.rflags &= ~kEflagsCf;
+                return;
+            }
         }
         if (which == 0x1Au && (ip == 0x1Au * kStub || ip == kFastInt1A) && ((c.eax >> 8) & 0xFFu) == 0) {
             const uint32_t ticks = _vm.get<uint32_t>(0x400u + kTicks);
@@ -319,10 +345,11 @@ void Dpmi::mouse_callback(abi::x86::VmRegs& g) {
 // Real mode called the address of a callback.
 void Dpmi::callback(abi::x86::VmRegs& g, uint32_t index) {
     const Callback& c = _callbacks[index];
-    if (!c.code.selector) return broken(g, "a call of a freed callback");
+    if (!c.code.selector || !descriptor(c.code.selector) || !descriptor(c.block.selector)) return broken(g, "a call of a freed callback");
     uint64_t* const stack_desc = descriptor(c.stack);
     if (!stack_desc) return broken(g, "invalid callback stack selector");
     const uint32_t block = address(c.block.selector, c.block.offset);
+    if (!_vm.at(block, sizeof(RealCall))) return broken(g, "invalid callback register block");
     RealCall r{};
     store(g, r);
     r.cs = kRom, r.ip = static_cast<uint16_t>(kDpmiStubs + (kFirstCallback + index) * kDpmiStub), r.ss = g.ss.selector, r.sp = static_cast<uint16_t>(g.rsp);
@@ -388,14 +415,18 @@ void Dpmi::fault(abi::x86::VmRegs& g, uint32_t vector, uint32_t error) {
     }
     if (vector == kVecGp && (error & 7u) == kInt) {
         const uint32_t at = address(g.cs.selector, g.rip);
-        uint32_t len = 2u;
-        for (uint32_t i = 0; i < kMaxInsn; ++i) {
-            const uint8_t b = _vm.get<uint8_t>(at + i);
+        uint32_t pref = 0;
+        uint32_t len = 0;
+        for (; pref < kMaxInsn; ++pref) {
+            const uint8_t b = _vm.get<uint8_t>(at + pref);
             if (b == 0xCDu) { len = 2u; break; }
-            if (b == 0xCEu) { len = 1u; break; }
-            ++g.rip; // behind prefixes
+            if (b == 0xCEu || b == 0xCCu) { len = 1u; break; }
+            if (b == 0x26u || b == 0x2Eu || b == 0x36u || b == 0x3Eu || b == 0x64u || b == 0x65u ||
+                b == 0x66u || b == 0x67u || b == 0xF0u || b == 0xF2u || b == 0xF3u) continue;
+            break;
         }
-        g.rip += len;
+        if (len == 0u) return exception(g, vector, error);
+        g.rip += pref + len;
         vector = error >> 3 & 0xFFu;
     } else if (vector == kVecGp && error == 0 && (g.rflags & kEflagsIf) && _vm.get<uint8_t>(address(g.cs.selector, g.rip)) == 0xF4) { // HLT
         ++g.rip;
@@ -407,6 +438,7 @@ void Dpmi::fault(abi::x86::VmRegs& g, uint32_t vector, uint32_t error) {
     const Address& to = _vectors[vector];
     if (to.selector == kHostSelector) return default_handler(g, vector);
     push(g, {static_cast<uint32_t>(g.rflags & ~kEflagsIopl), g.cs.selector, static_cast<uint32_t>(g.rip)});
+    g.rflags &= ~(kEflagsTf | kEflagsIf);
     g.cs = segment(to.selector), g.rip = to.offset;
 }
 

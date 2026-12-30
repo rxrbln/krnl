@@ -333,9 +333,11 @@ Block* Lowering::shared_chain() {
         const Value tag = _b.load(sizeof(uintptr_t), entry);
         const Value want = _mode64 ? _b.op(::Op::Xor, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)))
                                    : _b.op(::Op::Or, rip, kept(sizeof(uintptr_t), offsetof(JitState, dispatch_tag)));
-        Block* const non_sentinel = _b.block();
-        _b.br(is(::Op::Eq, want, _b.word(-1)), miss, non_sentinel, RirBuilder::kNever);
-        _b.bb = non_sentinel;
+        if (_mode64 || !_b.wide) {
+            Block* const non_sentinel = _b.block();
+            _b.br(is(::Op::Eq, want, _b.word(-1)), miss, non_sentinel, RirBuilder::kNever);
+            _b.bb = non_sentinel;
+        }
         _b.br(is(::Op::Eq, tag, want), hit, miss, RirBuilder::kLikely);
         _b.bb = hit;
         const Value fn = _b.load(sizeof(uintptr_t), _b.at(entry, static_cast<uint32_t>(offsetof(JitState::Dispatch, code))));
@@ -733,7 +735,7 @@ bool Lowering::try_fold_branch(Value k, bool flip, const JitBlock& b, uint64_t f
     if (_fast_tier || b.taken < 0 || b.next < 0) return false;
     auto arm_target = [&](int32_t bi, int32_t& join_out, uint64_t& join_rip_out, uint32_t& exec_count_out) -> bool {
         const JitBlock& ab = _region.blocks[static_cast<uint32_t>(bi)];
-        if (ab.edges != 1 || ab.loop != 0 || ab.count == 0 || ab.count > 3u) return false;
+        if (ab.edges != 1 || ab.loop != 0 || ab.count == 0 || ab.count > 4u) return false;
         const JitInsn& last = _region.insns[ab.first + ab.count - 1u];
         const Flow lf = region_flow(last.in);
         if (lf == Flow::kJump) {
@@ -888,8 +890,9 @@ bool Lowering::try_fold_branch(Value k, bool flip, const JitBlock& b, uint64_t f
         _env.sel_flags = {cond, env_t.flags, env_n.flags, true};
         _env.flags_dirty = true;
         _env.flags_settled = false;
-    } else {
+    } else if (!flags_live_normal) {
         _env.flags = {};
+        _env.reach_flags = {};
         _env.sel_flags = {};
         _env.flags_dirty = false;
         _env.flags_settled = false;
@@ -1237,6 +1240,15 @@ void Lowering::analyze() {
                 } else if (reg_mov) {
                     xmm_copy_used |= static_cast<uint16_t>(rb | rmb);
                     xmm_copy_written |= (op2 == 0x28) ? rb : rmb;
+                } else if (op2 == 0x5A && (f2 || f3)) {
+                    // CVTSD2SS (F2): f64 rm -> f32 reg; CVTSS2SD (F3): f32 rm -> f64 reg
+                    if (f2) {
+                        xmm_ss_used |= rb, xmm_ss_written |= rb;
+                        if (in.mod == 3) xmm_sd_used |= rmb;
+                    } else {
+                        xmm_sd_used |= rb, xmm_sd_written |= rb;
+                        if (in.mod == 3) xmm_ss_used |= rmb;
+                    }
                 } else if (sd_arith || sd_cmp) {
                     if (!reg_is_gpr) xmm_sd_used |= rb;
                     if (in.mod == 3 && op2 != 0x2A) xmm_sd_used |= rmb;
@@ -1264,8 +1276,12 @@ void Lowering::analyze() {
             } else if (op2 == 0xA0 || op2 == 0xA8) { // PUSH FS / GS
                 used |= 1u << 4, written |= 1u << 4, uses_mem = writes_mem = true, used_segs |= 1u << kSs, inf.retry = true;
             } else if (op2 == 0xA1 || op2 == 0xA9) { // POP FS / GS
-                used |= 1u << 4, written |= 1u << 4, uses_mem = true, used_segs |= 1u << kSs, inf.retry = true;
-                seg_written |= 1u << (op2 == 0xA1 ? kFs : kGs);
+                if (!(_shape.direct & 64u)) {
+                    fallback();
+                } else {
+                    used |= 1u << 4, written |= 1u << 4, uses_mem = true, used_segs |= 1u << kSs, inf.retry = true;
+                    seg_written |= 1u << (op2 == 0xA1 ? kFs : kGs);
+                }
             } else if (op2 == 0x0D || (op2 >= 0x18 && op2 <= 0x1F) || (op2 == 0xAE && in.mod == 3)) { // PREFETCH / multi-byte NOP / LFENCE / MFENCE / SFENCE
             } else if (op2 == 0xB0 || op2 == 0xB1) { // CMPXCHG
                 used |= gpr_bit(0, bytes, in.rex) | gpr_bit(in.reg, bytes, in.rex), written |= gpr_bit(0, bytes, in.rex);
@@ -1334,7 +1350,7 @@ void Lowering::analyze() {
             else uses_mem = writes_mem = true, inf.retry = true;
             break;
         case 0x8E:
-            if (which >= 6 || which == kCs || which == kSs) { fallback(); break; }
+            if (which >= 6 || which == kCs || which == kSs || (!(_shape.direct & 64u) && (which == kFs || which == kGs))) { fallback(); break; }
             if (in.mod == 3) used |= gpr_bit(in.rm, 2, in.rex);
             seg_written |= 1u << which;
             inf.retry = true;
@@ -1836,19 +1852,18 @@ void Lowering::analyze() {
     _num_hoisted = 0;
     _hoisted_invariant = false;
     if (leaf_ok) {
-        constexpr uint8_t kSp = 4, kBp = 5;
         uint16_t hoist_written = 0;
         for (const JitBlock& b : _region.blocks) {
             if (b.taken < 0 && b.next < 0) continue; // terminal exit block cannot affect loop-invariant bases
             for (uint32_t k = b.first; k < b.first + b.count; ++k) hoist_written |= info[k].written;
         }
         uint32_t hoist_const_cnt[kMaxHoisted]{};
-        auto add_hoist = [&](uint8_t base_reg, int32_t disp, uint32_t span, bool coalesce, bool is_write, bool is_const_disp) {
+        auto add_hoist = [&](uint8_t base_reg, uint8_t seg, int32_t disp, uint32_t span, bool coalesce, bool is_write, bool is_const_disp) {
             if (span > 4095u) return;
             const int64_t lo = disp, hi = static_cast<int64_t>(disp) + span;
             for (uint32_t i = 0; i < _num_hoisted; ++i) {
                 HoistedBase& h = _hoisted[i];
-                if (h.base_reg != base_reg) continue;
+                if (h.base_reg != base_reg || (real16_hoist && h.seg != seg)) continue;
                 const int64_t hlo = h.disp, hhi = static_cast<int64_t>(h.disp) + h.span;
                 const int64_t nlo = lo < hlo ? lo : hlo, nhi = hi > hhi ? hi : hhi;
                 if (h.disp == disp || (coalesce && nhi - nlo <= 4095 && nlo >= INT32_MIN && nlo <= INT32_MAX)) {
@@ -1862,7 +1877,7 @@ void Lowering::analyze() {
             }
             if (_num_hoisted < kMaxHoisted) {
                 hoist_const_cnt[_num_hoisted] = is_const_disp ? 1u : 0u;
-                _hoisted[_num_hoisted++] = {base_reg, disp, span, nullptr, is_write};
+                _hoisted[_num_hoisted++] = {base_reg, seg, disp, span, nullptr, is_write};
             }
         };
         for (const JitBlock& b : _region.blocks) {
@@ -1874,9 +1889,11 @@ void Lowering::analyze() {
                 blk_written |= info[k].written;
                 if (in.mod == 3 || in.base == kNoReg || in.rip || in.address != _shape.mode || (jn.patched && in.disp_bytes)) continue;
                 if ((hoist_written >> in.base & 1u) || (cur_written >> in.base & 1u)) continue;
-                if (real16_hoist || direct32_nobail) {
+                if (direct32_nobail) {
                     if (in.seg != kSs) continue;
-                    if (real16_hoist && in.index != kNoReg) continue;
+                } else if (real16_hoist) {
+                    if (in.index != kNoReg) continue;
+                    if (in.seg != kSs && (in.seg != kDs || _region.no_bail || (_seg_written >> kDs & 1u))) continue;
                 } else if (in.seg != kDs && in.seg != kSs) {
                     continue;
                 }
@@ -1967,9 +1984,9 @@ void Lowering::analyze() {
                     }
                 }
                 if (!is_read && !is_write) continue;
-                if (is_write && (_shape.direct & 4u) && in.base != kBp && in.base != kSp) continue;
-                if (in.index == kNoReg) add_hoist(in.base, static_cast<int32_t>(in.disp), mbytes - 1u, true, is_write, true);
-                else if (_has_loop && in.scale <= 3) add_hoist(in.base, static_cast<int32_t>(in.disp), (255u << in.scale) + mbytes - 1u, false, is_write, false);
+                if (is_write && (_shape.direct & 4u) && in.seg != kSs) continue;
+                if (in.index == kNoReg) add_hoist(in.base, static_cast<uint8_t>(in.seg), static_cast<int32_t>(in.disp), mbytes - 1u, true, is_write, true);
+                else if (_has_loop && in.scale <= 3) add_hoist(in.base, static_cast<uint8_t>(in.seg), static_cast<int32_t>(in.disp), (255u << in.scale) + mbytes - 1u, false, is_write, false);
             }
         }
         if (!_has_loop) {
@@ -1997,7 +2014,7 @@ void Lowering::block(uint32_t i) {
     const bool linux_stack = (_shape.direct & 16u) != 0 && (sw == 4 || sw == 8) && (_shape.flat >> kSs & 1u);
     const bool real16_stack = (_shape.direct & 64u) != 0 && (_shape.direct & 1u) != 0 && sw == 2;
     const bool coalesce_stack = (((!(_shape.direct & 19u) && (sw == 4 || sw == 8)) || direct32_stack || linux_stack) && (_shape.flat >> kSs & 1u)) || real16_stack;
-    const uint32_t max_stack_run = (direct32_stack || real16_stack) ? 4u : 16u;
+    const uint32_t max_stack_run = (direct32_stack || real16_stack) ? 8u : 16u;
     auto is_push_op = [&](const JitInsn& ji) {
         const Insn& x = ji.in;
         if (x.size != sw) return false;
@@ -2066,7 +2083,7 @@ void Lowering::block(uint32_t i) {
             const JitInsn& nx = _region.insns[k + 1u];
             const uint32_t cc = nx.in.op & 15u;
             if (region_flow(nx.in) == Flow::kBranch && (nx.in.op < 0xE0 || nx.in.op > 0xE3) &&
-                (cc == 2 || cc == 3 || cc == 6 || cc == 7)) {
+                (cc >= 2 && cc <= 7)) {
                 const bool is_sd = n.in.p66, mem = n.in.mod != 3;
                 const uint32_t r = n.in.reg & 15u, rm = n.in.rm & 15u;
                 auto xmm_p = [&](uint32_t idx) {
@@ -2080,8 +2097,16 @@ void Lowering::block(uint32_t i) {
                 if (!mem) bv = _b.fload(is_sd ? 8u : 4u, xmm_p(rm));
                 else if (const Value ca = cached_addr(n.in, is_sd ? 8u : 4u, false)) bv = _b.fload(is_sd ? 8u : 4u, ca);
                 else bv = is_sd ? load_f64(n.in.seg, offset(n.in)) : _b.fload(4, access(n.in.seg, offset(n.in), 4, false, retry()));
-                const Value cmp = _b.fcmp((cc == 6 || cc == 7) ? ::Op::FLt : ::Op::FLe, bv, a);
-                const bool flip = cc == 2 || cc == 6;
+                Value cmp = nullptr;
+                bool flip = false;
+                if (cc == 4 || cc == 5) {
+                    // JE (ZF=1, eq or unordered) / JNE (ZF=0, strictly < or >): matches FUCOMI.
+                    cmp = _b.op(::Op::Or, _b.fcmp(::Op::FLt, a, bv), _b.fcmp(::Op::FLt, bv, a));
+                    flip = cc == 4;
+                } else {
+                    cmp = _b.fcmp((cc == 6 || cc == 7) ? ::Op::FLt : ::Op::FLe, bv, a);
+                    flip = cc == 2 || cc == 6;
+                }
                 const uint32_t cost = b.count ? b.count : 1u;
                 emit_branch(cmp, flip, b, nx.rip, cost);
                 break;
@@ -2312,7 +2337,7 @@ void Lowering::run() {
                 hb.host = check_clean_pages(ok, lo_va, _b.op(::Op::Add, _direct_ram, lo_va));
             } else if ((_shape.direct & 64u) != 0 && (_shape.direct & 1u) != 0) {
                 const Value lo_off = _b.zext(hb.disp ? _b.op(::Op::Add, base_v, _b.c(static_cast<uint32_t>(hb.disp))) : base_v, 2);
-                const Value lo_va = _b.sum(lo_off, _seg_base[kSs]);
+                const Value lo_va = _b.sum(lo_off, _seg_base[hb.seg]);
                 const Value off_ok = is(::Op::LtU, lo_off, _b.c(0xFFFDu - hb.span));
                 const Value low_lim = hb.span <= 3u ? direct_end_v
                                                     : _b.select(is(::Op::LtU, direct_end_v, _b.c(hb.span - 3u)), _b.c(0), _b.op(::Op::Sub, direct_end_v, _b.c(hb.span - 3u)));
@@ -2510,8 +2535,16 @@ uint8_t* CodeArena::peek_rx(size_t est, size_t align) {
         const size_t at = (base_used + align - 1u) & ~(align - 1u);
         if (at <= c.size && est <= c.size - at) return c.rx + at;
     }
-    const size_t sz = est > kChunk ? ((est + 4095u) & ~size_t{4095u}) : kChunk;
-    if (sz > kMaxBytes || total_bytes > kMaxBytes - sz) {
+    if (total_bytes >= kMaxBytes) {
+        exhausted = true;
+        return nullptr;
+    }
+    const size_t rem = kMaxBytes - total_bytes;
+    const size_t next_chunk = chunks.empty() ? kChunk
+                            : (chunks.back().size < (512u << 10) ? chunks.back().size * 2u : (512u << 10));
+    const size_t want = next_chunk < rem ? next_chunk : rem;
+    const size_t sz = est > want ? ((est + 4095u) & ~size_t{4095u}) : want;
+    if (sz > rem) {
         exhausted = true;
         return nullptr;
     }

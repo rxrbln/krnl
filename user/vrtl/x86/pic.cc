@@ -85,7 +85,7 @@ bool Pics::io(uint16_t port, bool in, uint8_t& v) {
     if (port == kElcr1 || port == kElcr2) {
         Pic& pic = port == kElcr1 ? _master : _slave;
         if (in) v = pic.level;
-        else pic.level = v;
+        else pic.level = static_cast<uint8_t>(v & (port == kElcr1 ? 0xF8u : 0xDEu));
         return true;
     }
     const bool master = port == kPic1Cmd || port == kPic1Data;

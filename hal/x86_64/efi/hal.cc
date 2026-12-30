@@ -2464,11 +2464,14 @@ bool user32_run(User32Vm& vm, bool window, abi::VmExit* out, uint32_t* deferred_
     const uint16_t saved_iomap = me.tss.iomap_base;
     const uint64_t saved_fs_base = g_has_fsgsbase ? read_fs_base() : (me.ctx ? me.ctx->tls : read_fs_base());
     const uint64_t saved_efer = rdmsr(hw::kMsrEfer);
+    const uint64_t saved_ucode64 = me.gdt[kGdtUserCode64];
     const bool load_ldt = vm.descriptors != 0u;
 
     me.tss.rsp0 = kDirectBase + reinterpret_cast<uint64_t>(&me.user32_stack[sizeof(me.user32_stack)]);
     me.tss.ist[0] = kDirectBase + reinterpret_cast<uint64_t>(&me.fault_stack[sizeof(me.fault_stack)]);
     me.tss.iomap_base = static_cast<uint16_t>(sizeof(Tss64));
+    // Hide 64-bit Ring-3 code selector so compatibility-mode guests cannot far-jump to long mode.
+    me.gdt[kGdtUserCode64] = 0ULL;
 
     if (load_ldt) {
         const uint64_t ldt_limit = static_cast<uint64_t>(vm.descriptors) * 8ULL - 1ULL;
@@ -2493,12 +2496,13 @@ bool user32_run(User32Vm& vm, bool window, abi::VmExit* out, uint32_t* deferred_
 
     struct User32Guard {
         Cpu& c;
-        uint64_t rsp0, ist0, fs_base, efer;
+        uint64_t rsp0, ist0, fs_base, efer, ucode64;
         uint16_t iomap;
         bool had_ldt;
         ~User32Guard() {
             asm volatile("xor %%eax, %%eax; mov %%ax, %%fs; mov %%ax, %%gs" ::: "eax", "memory");
             if (had_ldt) asm volatile("lldt %%ax" : : "a"(static_cast<uint16_t>(0u)) : "memory");
+            c.gdt[kGdtUserCode64] = ucode64;
             const DescriptorPtr64 gdtr_lo{sizeof(c.gdt) - 1, reinterpret_cast<uint64_t>(&c.gdt[0])};
             c.gdt[kGdtTss] &= ~(1ULL << 41);
             asm volatile("lgdt %0" : : "m"(gdtr_lo) : "memory");
@@ -2512,9 +2516,10 @@ bool user32_run(User32Vm& vm, bool window, abi::VmExit* out, uint32_t* deferred_
             wrmsr(hw::kMsrGsBase, reinterpret_cast<uint64_t>(&c));
             wrmsr(hw::kMsrKernelGsBase, c.user_gs_base);
             write_fs_base(fs_base);
+            ensure_hw_xcr0(c, g_xsave_mask);
             if (c.fpu_vcpu != nullptr) cr0_set_ts(c);
         }
-    } guard{me, saved_rsp0, saved_ist0, saved_fs_base, saved_efer, saved_iomap, load_ldt};
+    } guard{me, saved_rsp0, saved_ist0, saved_fs_base, saved_efer, saved_ucode64, saved_iomap, load_ldt};
 
     const auto* regs_hi = reinterpret_cast<const User32EntryRegs*>(kDirectBase + reinterpret_cast<uint64_t>(&vm.regs));
     constexpr uint32_t kMaxInternalExits = 64u;
@@ -2542,6 +2547,8 @@ bool user32_run(User32Vm& vm, bool window, abi::VmExit* out, uint32_t* deferred_
 
         if (me.fpu_vcpu != &vm) cr0_set_ts(me);
         else cr0_clear_ts(me);
+        // Restrict XCR0 to x87+SSE while in User32Vm (matches vcpu_fpu_mask() and cpuid.cc).
+        ensure_hw_xcr0(me, kGuestFpuMask);
 
         const uint64_t entry_rip = vm.regs.rip, entry_cs = vm.regs.cs;
         User32TrapFrame* f = hal_user32_enter(regs_hi, vm_cr3, host_cr3);
@@ -2681,6 +2688,7 @@ bool user32_run_op(User32Vm& vm, abi::VmRun* run) {
     // so on_timer_tick() cannot call schedule_next() while inside ring_enter/vm_run.
     if (deferred_host_vec == hw::kVecNmi) asm volatile("int $2");
     else if (deferred_host_vec == hw::kVecMc) asm volatile("int $18");
+    else if (deferred_host_vec == hw::kVecDf) { for (;;) asm volatile("cli; hlt"); }
     run->rax = vm.regs.rax;
     run->rbx = vm.regs.rbx;
     run->rcx = vm.regs.rcx;
@@ -2897,11 +2905,14 @@ bool vm_msi_op(hal::Vm& vm, uint64_t addr, uint32_t data) {
 bool vcpu_wait_op(hal::Vcpu& v, uint64_t* until) {
     if (g_amd_svm.available) {
         auto& sv = svm_vcpu(v);
-        return sv.vm->irqchip.vcpu_wait(sv.lapic, until);
+        const bool irq_en = (g_amd_svm.at<hal::x86::SvmVmcb>(sv.vmcb_pa)->rflags & hw::kEflagsIf) != 0ULL;
+        return sv.vm->irqchip.vcpu_wait(sv.lapic, irq_en, until);
     }
     if (g_intel_vmx.available) {
         auto& vv = vmx_vcpu(v);
-        return vv.vm->irqchip.vcpu_wait(vv.lapic, until);
+        Cpu& me = this_cpu();
+        const bool irq_en = me.vmx_active ? g_intel_vmx.guest_irq_enabled(vv, me.id, me.loaded_vmcs_pa) : true;
+        return vv.vm->irqchip.vcpu_wait(vv.lapic, irq_en, until);
     }
     return false;
 }
@@ -3855,6 +3866,9 @@ int32_t suspend_s3(uint32_t wake_secs) {
     }
     aspace_switch(g_cpu[0].aspace);
 
+    // Re-enable IOMMU translation BEFORE restoring PCI Bus Master DMA state.
+    if (g_amd_iommu.ready) g_amd_iommu.resume();
+    if (g_intel_vtd.ready) g_intel_vtd.resume();
     g_s3_pci_state.restore(pci_read32, pci_write32, pci_write16);
 
     // Re-bringup all previously online secondary CPUs via INIT-SIPI.
@@ -4073,6 +4087,8 @@ int32_t hibernate_snapshot(bool (*cb)(void* ctx, const hal::S4SnapshotSpec& spec
     }
     aspace_switch(g_cpu[0].aspace);
 
+    if (g_amd_iommu.ready) g_amd_iommu.resume();
+    if (g_intel_vtd.ready) g_intel_vtd.resume();
     g_s3_pci_state.restore(pci_read32, pci_write32, pci_write16);
 
     if (g_ap_entry && g_cpu.count() > 1u) {

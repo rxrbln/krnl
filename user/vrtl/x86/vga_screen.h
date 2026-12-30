@@ -28,7 +28,7 @@ public:
 
 private:
     void keys(Machine& machine);
-    bool show(Machine& machine, uint64_t now, bool changed);
+    bool show(Machine& machine, uint64_t now, bool changed, bool patch_restored = false);
     void save_patch(int32_t x0, int32_t y0, uint32_t w, uint32_t h);
     void restore_patch();
 

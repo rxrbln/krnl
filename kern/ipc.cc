@@ -2060,12 +2060,10 @@ int32_t vm_map_shm(Task* t, VmObject& vm, const abi::VmMapReq& req) {
             }
             if (ok) {
                 (void)vm_cut_lazy(vm, req.gpa, npages);
-                // Track eager writable SHM ranges in vm.lazy as well so a later kShmClone
-                // can write-protect EPT/NPT entries and break CoW cleanly via vm_fill().
-                if (req_writable) {
-                    ok = vm.lazy.push_back({req.gpa, static_cast<size_t>(first), static_cast<size_t>(npages), req.shm_id, req_writable});
-                    if (!ok) (void)g_hal->vm_map(*vm.hal, req.gpa, 0, static_cast<size_t>(npages), false);
-                }
+                // Track ALL eager SHM ranges (both writable and read-only) in vm.lazy so a later
+                // kShmClone + CoW break unmaps stale physical pages before freeing them to g_pmm.
+                ok = vm.lazy.push_back({req.gpa, static_cast<size_t>(first), static_cast<size_t>(npages), req.shm_id, req_writable});
+                if (!ok) (void)g_hal->vm_map(*vm.hal, req.gpa, 0, static_cast<size_t>(npages), false);
             } else if (mapped > 0) {
                 (void)g_hal->vm_map(*vm.hal, req.gpa, 0, static_cast<size_t>(mapped), false);
             }
@@ -2442,7 +2440,7 @@ static VmRunOutcome vm_run_loop(Task* t, uint32_t vm_id, VmObject& vm, VcpuObjec
         __atomic_store_n(&pc.in_guest, 1u, __ATOMIC_RELEASE);
         out.ok = g_hal->vcpu_run(*v.hal, &run);
         __atomic_store_n(&pc.in_guest, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&v.cpu, 0u, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&v.cpu, 0u, __ATOMIC_RELEASE);
         if (out.ok) {
             const uint32_t reason = run.exit.reason;
             if (reason < kPerfVmExits) ++pc.vm_exits[reason];
@@ -2545,6 +2543,12 @@ static VmRunOutcome vm_run_loop(Task* t, uint32_t vm_id, VmObject& vm, VcpuObjec
                     run.exit.reason = abi::kVmExitIntr;
                     break;
                 }
+#if defined(__x86_64__) || defined(__i386__)
+                if ((run.flags & abi::kVmRunIrqWindow) != 0u && run.exit.irq_ready != 0u) {
+                    run.exit.reason = abi::kVmExitIntr;
+                    break;
+                }
+#endif
                 clear_reenter_flags();
                 if (__atomic_load_n(&v.kicked, __ATOMIC_ACQUIRE) || limit_passed()) continue; // ends above
                 if (is_pause_exit) {
@@ -2735,7 +2739,7 @@ int try_fast_vm_sqe(hal::CpuId cpu, Task* caller, const abi::Sqe& sqe, int32_t& 
     if (!try_fast_vm_lookup(leader, sqe.handle, vm_id, vm)) return 0;
 
     if (op == abi::kVmMsi) {
-        if (!vm->irqchip || !g_hal->vm_msi || sqe.aux[1] > UINT32_MAX) {
+        if (!__atomic_load_n(&vm->irqchip, __ATOMIC_ACQUIRE) || !g_hal->vm_msi || sqe.aux[1] > UINT32_MAX) {
             vm_release_fast(vm_id, vm);
             return 0;
         }
@@ -2755,7 +2759,7 @@ int try_fast_vm_sqe(hal::CpuId cpu, Task* caller, const abi::Sqe& sqe, int32_t& 
     }
 
     if (op == abi::kVmSetIrq) {
-        if (!vm->irqchip || !g_hal->vm_set_irq || sqe.aux[0] > UINT32_MAX || sqe.aux[2] > UINT32_MAX) {
+        if (!__atomic_load_n(&vm->irqchip, __ATOMIC_ACQUIRE) || !g_hal->vm_set_irq || sqe.aux[0] > UINT32_MAX || sqe.aux[2] > UINT32_MAX) {
             vm_release_fast(vm_id, vm);
             return 0;
         }
@@ -3122,7 +3126,7 @@ int32_t handle_vm(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         uint32_t claimed = 0;
         if (!vm_claim_all_vcpus(vm, claimed)) return abi::kErrBusy;
         const bool ok = g_hal->vm_irqchip(*vm.hal, sqe.aux[0], sqe.aux[1], sqe.aux[2]);
-        if (ok) vm.irqchip = true;
+        if (ok) __atomic_store_n(&vm.irqchip, true, __ATOMIC_RELEASE);
         vm_release_all_vcpus(vm, claimed);
         return ok ? abi::kErrOk : abi::kErrInval;
     }

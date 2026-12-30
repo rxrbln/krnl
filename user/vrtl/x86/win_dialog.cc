@@ -492,7 +492,9 @@ void Win::render_active_dialog() {
     }
     if (!_window) return;
 
-    if (_pic.width < 640u || _pic.height < 480u || _pic.pixels.size() != static_cast<size_t>(_pic.width) * _pic.height) {
+    if (_pic.format != abi::Fmt2d::kXrgb8888 || _pic.width < 640u || _pic.height < 480u ||
+        _pic.pixels.size() != static_cast<size_t>(_pic.width) * _pic.height) {
+        _pic.format = abi::Fmt2d::kXrgb8888;
         _pic.width = 640u;
         _pic.height = 480u;
         _pic.pixels.assign(640u * 480u, 0xFF102038u);
@@ -650,6 +652,7 @@ uint32_t Win::u32_message_box_common(abi::x86::VmRegs& regs, bool wide) {
         ho.kind = HandleKind::kWindow;
         ho.wnd = std::move(wnd);
         dlg.hdlg = alloc_handle(std::move(ho));
+        if (!dlg.hdlg) return headless_ret;
     }
 
     auto add_ctrl = [&](uint16_t id, uint16_t atom, int32_t x, int32_t y, int32_t w, int32_t h, const std::string& t) {
@@ -741,7 +744,7 @@ void Win::handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs) {
     // Consume queued input events for the active dialog
     while (!_msg_queue.empty()) {
         const WinMsg m = _msg_queue.front();
-        _msg_queue.erase(_msg_queue.begin());
+        _msg_queue.pop_front();
         if (m.msg == kWmClose) {
             dlg.ended = true;
             dlg.result = 2u;

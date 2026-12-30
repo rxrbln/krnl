@@ -212,7 +212,8 @@ void Bios::move_block() {
 }
 
 void Bios::system() {
-    const uint64_t above = _extended && _vm.ram_size() > 0x100000u ? (_vm.ram_size() - 0x100000u) >> 10 : 0; // KiB
+    const uint64_t low_ram = _vm.ram_low_size(), high_ram = _vm.ram_high_size();
+    const uint64_t above = _extended && low_ram > 0x100000u ? (low_ram - 0x100000u) >> 10 : 0; // KiB below PCI hole
     switch (ah()) {
     case 0x24: // A20 is always open
         if (al() == 2) set_low(_g->rax, 1);
@@ -248,7 +249,9 @@ void Bios::system() {
     }
     case 0xE8:
         if (al() == 0x01) {
-            const uint32_t low = static_cast<uint32_t>(above < 0x3C00u ? above : 0x3C00u), high = static_cast<uint32_t>((above - low) >> 6); // up to 16 MiB in KiB, the rest in 64 KiB
+            const uint32_t low = static_cast<uint32_t>(above < 0x3C00u ? above : 0x3C00u);
+            const uint64_t hi64 = (above - low) >> 6;
+            const uint32_t high = hi64 > 0xFFFFu ? 0xFFFFu : static_cast<uint32_t>(hi64); // up to 16 MiB in KiB, the rest in 64 KiB
             set16(_g->rax, low), set16(_g->rcx, low), set16(_g->rbx, high), set16(_g->rdx, high);
             return set_flag(kEflagsCf, false);
         }
@@ -264,12 +267,14 @@ void Bios::system() {
                 set_high(_g->rax, 0x86);
                 return set_flag(kEflagsCf, true);
             }
-            E820Entry entries[3] = {
+            E820Entry entries[4] = {
                 {0x00000000ull, 0x000A0000ull, 1u}, // 640 KiB conventional RAM
                 {0x000F0000ull, 0x00010000ull, 2u}, // 64 KiB BIOS ROM
-                {0x00100000ull, _vm.ram_size() > 0x100000ull ? _vm.ram_size() - 0x100000ull : 0ull, 1u},
+                {0x00100000ull, low_ram > 0x100000ull ? low_ram - 0x100000ull : 0ull, 1u},
+                {Vm::kHighRam, high_ram, 1u},
             };
-            const uint32_t count = _vm.ram_size() > 0x100000ull ? 3u : 2u;
+            uint32_t count = low_ram > 0x100000ull ? 3u : 2u;
+            if (count == 3u && high_ram > 0ull) count = 4u;
             const uint32_t idx = static_cast<uint32_t>(_g->rbx);
             const uint32_t dst = linear(_g->es.selector, _g->rdi);
             if (idx >= count || !_vm.put(dst, entries[idx])) {

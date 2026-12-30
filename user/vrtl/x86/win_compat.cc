@@ -78,6 +78,7 @@ std::string format_guest_printf(const Win& w, const std::string& fmt, uint32_t v
             }
         }
         bool is_i64 = false;
+        bool is_long = false;
         while (i < fmt.size() && (fmt[i] == 'l' || fmt[i] == 'h' || fmt[i] == 'I')) {
             if (fmt[i] == 'I' && i + 2 < fmt.size() && fmt[i + 1] == '6' && fmt[i + 2] == '4') {
                 is_i64 = true;
@@ -85,6 +86,7 @@ std::string format_guest_printf(const Win& w, const std::string& fmt, uint32_t v
             } else if (fmt[i] == 'I' && i + 2 < fmt.size() && fmt[i + 1] == '3' && fmt[i + 2] == '2') {
                 i += 3;
             } else {
+                if (fmt[i] == 'l') is_long = true;
                 ++i;
             }
         }
@@ -96,7 +98,8 @@ std::string format_guest_printf(const Win& w, const std::string& fmt, uint32_t v
         if (spec == 's' || spec == 'S') {
             const uint32_t sp = w.rd32(ap); ap += 4u;
             const size_t max_len = (prec >= 0) ? static_cast<size_t>(prec) : kMaxOut;
-            piece = sp ? w.read_cstr(sp, max_len) : "(null)";
+            const bool wide_str = (spec == 'S') || (spec == 's' && is_long);
+            piece = sp ? (wide_str ? w.read_wstr_ascii(sp, max_len) : w.read_cstr(sp, max_len)) : "(null)";
             if (prec >= 0 && piece.size() > static_cast<size_t>(prec)) piece.resize(static_cast<size_t>(prec));
         } else if (spec == 'c') {
             piece.push_back(static_cast<char>(w.rd32(ap) & 0xFFu)); ap += 4u;
@@ -466,7 +469,7 @@ void Win::register_compat() {
     a("RegEnumKeyA",           4, &Win::adv_reg_enum_key_a);
     a("RegEnumValueA",         8, &Win::adv_reg_enum_value_a);
     a("RegQueryInfoKeyA",     12, &Win::adv_reg_query_info_key_a);
-    a("RegFlushKey",           1, &Win::k32_ret_zero);
+    a("RegFlushKey",           1, &Win::adv_reg_flush);
     a("OpenProcessToken",      3, &Win::adv_open_process_token);
     a("LookupPrivilegeValueA", 3, &Win::k32_ret_one);
     a("AdjustTokenPrivileges", 6, &Win::k32_ret_one);
@@ -2163,11 +2166,15 @@ uint32_t Win::adv_reg_open_legacy_a(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::adv_reg_delete_value_a(Machine&, abi::x86::VmRegs& regs) {
     std::string base;
     if (!resolve_reg_key(arg(regs, 0), base)) return 6u;
-    const std::string name = to_lower(read_cstr(arg(regs, 1)));
+    const std::string name = to_lower(read_cstr(arg(regs, 1), 1024u));
     auto it = _registry.find(base);
     if (it != _registry.end()) {
-        it->second.erase(name);
-        save_registry();
+        if (auto vit = it->second.find(name); vit != it->second.end()) {
+            const size_t sub_bytes = vit->first.size() + vit->second.data.size();
+            _registry_bytes = _registry_bytes > sub_bytes ? (_registry_bytes - sub_bytes) : 0u;
+            it->second.erase(vit);
+            _registry_dirty = true;
+        }
     }
     return 0u;
 }
@@ -2175,12 +2182,17 @@ uint32_t Win::adv_reg_delete_value_a(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::adv_reg_delete_key_a(Machine&, abi::x86::VmRegs& regs) {
     std::string base;
     if (!resolve_reg_key(arg(regs, 0), base)) return 6u;
-    std::string sub = read_cstr(arg(regs, 1));
+    std::string sub = read_cstr(arg(regs, 1), 1024u);
     while (!sub.empty() && sub.front() == '\\') sub.erase(sub.begin());
     while (!sub.empty() && sub.back() == '\\') sub.pop_back();
     const std::string full = to_lower(sub.empty() ? base : (base + "\\" + sub));
-    _registry.erase(full);
-    save_registry();
+    if (auto it = _registry.find(full); it != _registry.end()) {
+        size_t sub_bytes = it->first.size();
+        for (const auto& kv : it->second) sub_bytes += kv.first.size() + kv.second.data.size();
+        _registry_bytes = _registry_bytes > sub_bytes ? (_registry_bytes - sub_bytes) : 0u;
+        _registry.erase(it);
+        _registry_dirty = true;
+    }
     return 0u;
 }
 
@@ -2376,6 +2388,25 @@ uint32_t Win::gdi_stretch_blt(Machine&, abi::x86::VmRegs& regs) {
             const int64_t x_end = (static_cast<int64_t>(dx) + dw > static_cast<int64_t>(d.width))
                                       ? (static_cast<int64_t>(d.width) - dx) : static_cast<int64_t>(dw);
             if (x_start < x_end && y_start < y_end) {
+                if (dw == sw && dh == sh && d.bpp == s.bpp && by > 0u) {
+                    const int64_t cx_lo = (sx + x_start < 0) ? -static_cast<int64_t>(sx) : x_start;
+                    const int64_t cx_hi = (sx + x_end > static_cast<int64_t>(s.width)) ? (static_cast<int64_t>(s.width) - sx) : x_end;
+                    if (cx_lo < cx_hi) {
+                        const size_t span = static_cast<size_t>(cx_hi - cx_lo) * by;
+                        const size_t s_xoff = static_cast<size_t>(sx + cx_lo) * by;
+                        const size_t d_xoff = static_cast<size_t>(dx + cx_lo) * by;
+                        for (int64_t y = y_start; y < y_end; ++y) {
+                            const int64_t ry = static_cast<int64_t>(sy) + y;
+                            if (ry < 0 || ry >= static_cast<int64_t>(s.height)) continue;
+                            const uint32_t sr = s.top_down ? static_cast<uint32_t>(ry) : (s.height - 1u - static_cast<uint32_t>(ry));
+                            const uint32_t ty = static_cast<uint32_t>(static_cast<int64_t>(dy) + y);
+                            const uint32_t dr = d.top_down ? ty : (d.height - 1u - ty);
+                            memmove(dp + static_cast<size_t>(dr) * d.pitch + d_xoff,
+                                    sp + static_cast<size_t>(sr) * s.pitch + s_xoff, span);
+                        }
+                    }
+                    return 1u;
+                }
                 uint64_t acc_y = static_cast<uint64_t>(y_start) * step_y;
                 for (int64_t y = y_start; y < y_end; ++y, acc_y += step_y) {
                     const int64_t ry = static_cast<int64_t>(sy) + static_cast<int64_t>(acc_y >> 16);
@@ -2494,6 +2525,25 @@ uint32_t Win::gdi_stretch_dibits(Machine&, abi::x86::VmRegs& regs) {
             const int64_t x_end = (static_cast<int64_t>(dx) + dw > static_cast<int64_t>(d.width))
                                       ? (static_cast<int64_t>(d.width) - dx) : static_cast<int64_t>(dw);
             if (x_start < x_end && y_start < y_end) {
+                if (dw == sw && dh == sh && d.bpp == tmp.bpp && by > 0u) {
+                    const int64_t cx_lo = (sx + x_start < 0) ? -static_cast<int64_t>(sx) : x_start;
+                    const int64_t cx_hi = (sx + x_end > static_cast<int64_t>(tmp.width)) ? (static_cast<int64_t>(tmp.width) - sx) : x_end;
+                    if (cx_lo < cx_hi) {
+                        const size_t span = static_cast<size_t>(cx_hi - cx_lo) * by;
+                        const size_t s_xoff = static_cast<size_t>(sx + cx_lo) * by;
+                        const size_t d_xoff = static_cast<size_t>(dx + cx_lo) * by;
+                        for (int64_t y = y_start; y < y_end; ++y) {
+                            const int64_t ry = static_cast<int64_t>(sy) + y;
+                            if (ry < 0 || ry >= static_cast<int64_t>(tmp.height)) continue;
+                            const uint32_t sr = tmp.top_down ? static_cast<uint32_t>(ry) : (tmp.height - 1u - static_cast<uint32_t>(ry));
+                            const uint32_t ty = static_cast<uint32_t>(static_cast<int64_t>(dy) + y);
+                            const uint32_t dr = d.top_down ? ty : (d.height - 1u - ty);
+                            memmove(dp + static_cast<size_t>(dr) * d.pitch + d_xoff,
+                                    sp + static_cast<size_t>(sr) * tmp.pitch + s_xoff, span);
+                        }
+                    }
+                    return h;
+                }
                 uint64_t acc_y = static_cast<uint64_t>(y_start) * step_y;
                 for (int64_t y = y_start; y < y_end; ++y, acc_y += step_y) {
                     const int64_t ry = static_cast<int64_t>(sy) + static_cast<int64_t>(acc_y >> 16);
@@ -2615,31 +2665,40 @@ uint32_t Win::gdi_set_dibits_to_device(Machine&, abi::x86::VmRegs& regs) {
         uint8_t* dp = (dsz <= 0xFFFFF000ull) ? gptr(d.bits_va, static_cast<uint32_t>(dsz)) : nullptr;
         const uint8_t* sp = gptr(tmp.bits_va, static_cast<uint32_t>(total));
         if (dp && sp) {
-            for (int32_t y = 0; y < band_h; ++y) {
-                const int64_t ty = static_cast<int64_t>(dest_y) + y;
-                const int64_t ry = static_cast<int64_t>(tmp_sy) + y;
-                if (ty < 0 || ty >= static_cast<int64_t>(d.height) || ry < 0 || ry >= static_cast<int64_t>(tmp.height)) continue;
-                const uint32_t sr = tmp.top_down ? static_cast<uint32_t>(ry) : (tmp.height - 1u - static_cast<uint32_t>(ry));
-                const uint32_t dr = d.top_down ? static_cast<uint32_t>(ty) : (d.height - 1u - static_cast<uint32_t>(ty));
-                const uint8_t* srow = sp + static_cast<size_t>(sr) * tmp.pitch;
-                uint8_t* drow = dp + static_cast<size_t>(dr) * d.pitch;
-                for (int32_t x = 0; x < dw; ++x) {
-                    const int64_t tx = static_cast<int64_t>(dx) + x;
-                    const int64_t rx = static_cast<int64_t>(sx) + x;
-                    if (tx < 0 || tx >= static_cast<int64_t>(d.width) || rx < 0 || rx >= static_cast<int64_t>(tmp.width)) continue;
+            int64_t x_lo = 0, x_hi = dw;
+            if (dx < 0) x_lo = -static_cast<int64_t>(dx);
+            if (sx + x_lo < 0) x_lo = -static_cast<int64_t>(sx);
+            if (static_cast<int64_t>(dx) + x_hi > static_cast<int64_t>(d.width)) x_hi = static_cast<int64_t>(d.width) - dx;
+            if (static_cast<int64_t>(sx) + x_hi > static_cast<int64_t>(tmp.width)) x_hi = static_cast<int64_t>(tmp.width) - sx;
+            if (x_lo < x_hi) {
+                const uint32_t by = bpp / 8u;
+                const size_t span = static_cast<size_t>(x_hi - x_lo) * by;
+                for (int32_t y = 0; y < band_h; ++y) {
+                    const int64_t ty = static_cast<int64_t>(dest_y) + y;
+                    const int64_t ry = static_cast<int64_t>(tmp_sy) + y;
+                    if (ty < 0 || ty >= static_cast<int64_t>(d.height) || ry < 0 || ry >= static_cast<int64_t>(tmp.height)) continue;
+                    const uint32_t sr = tmp.top_down ? static_cast<uint32_t>(ry) : (tmp.height - 1u - static_cast<uint32_t>(ry));
+                    const uint32_t dr = d.top_down ? static_cast<uint32_t>(ty) : (d.height - 1u - static_cast<uint32_t>(ty));
+                    const uint8_t* srow = sp + static_cast<size_t>(sr) * tmp.pitch;
+                    uint8_t* drow = dp + static_cast<size_t>(dr) * d.pitch;
                     if (dbpp == bpp) {
-                        const uint32_t by = bpp / 8u;
-                        memcpy(drow + static_cast<size_t>(tx) * by, srow + static_cast<size_t>(rx) * by, by);
+                        memcpy(drow + static_cast<size_t>(dx + x_lo) * by,
+                               srow + static_cast<size_t>(sx + x_lo) * by, span);
                     } else if (dbpp == 32u) {
-                        uint32_t rgb = 0;
-                        if (bpp == 8u) rgb = tmp.palette[srow[rx]];
-                        else if (bpp == 24u) rgb = (static_cast<uint32_t>(srow[rx * 3 + 2]) << 16) | (static_cast<uint32_t>(srow[rx * 3 + 1]) << 8) | srow[rx * 3];
-                        else if (bpp == 16u) {
-                            uint16_t p16 = 0; memcpy(&p16, srow + rx * 2, 2);
-                            rgb = (((p16 >> 10) & 31u) * 255u / 31u << 16) | (((p16 >> 5) & 31u) * 255u / 31u << 8) | ((p16 & 31u) * 255u / 31u);
+                        for (int64_t x = x_lo; x < x_hi; ++x) {
+                            const int64_t tx = static_cast<int64_t>(dx) + x;
+                            const int64_t rx = static_cast<int64_t>(sx) + x;
+                            uint32_t rgb = 0;
+                            if (bpp == 8u) rgb = tmp.palette[srow[rx]];
+                            else if (bpp == 24u) rgb = (static_cast<uint32_t>(srow[rx * 3 + 2]) << 16) | (static_cast<uint32_t>(srow[rx * 3 + 1]) << 8) | srow[rx * 3];
+                            else if (bpp == 16u) {
+                                uint16_t p16 = 0; memcpy(&p16, srow + rx * 2, 2);
+                                const uint32_t r5 = (p16 >> 10) & 31u, g5 = (p16 >> 5) & 31u, b5 = p16 & 31u;
+                                rgb = (((r5 << 3) | (r5 >> 2)) << 16) | (((g5 << 3) | (g5 >> 2)) << 8) | ((b5 << 3) | (b5 >> 2));
+                            }
+                            const uint32_t px = 0xFF000000u | rgb;
+                            memcpy(drow + static_cast<size_t>(tx) * 4u, &px, 4u);
                         }
-                        const uint32_t px = 0xFF000000u | rgb;
-                        memcpy(drow + static_cast<size_t>(tx) * 4u, &px, 4u);
                     }
                 }
             }
@@ -2725,17 +2784,17 @@ void gdi_draw_text_pixels(uint8_t* dp, uint32_t bw, uint32_t bh, uint32_t pitch,
         if (ch == '\r') continue;
         if (ch == '\n') { cx = x; y += cell_h + scale; continue; }
         const uint8_t* g = (ch >= 0x20 && ch <= 0x7E) ? kGdiFont5x7[ch - 0x20] : kGdiFont5x7[0];
-        for (int32_t col = 0; col < 6; ++col) {
-            const uint8_t bits = (col < 5) ? g[col] : 0u;
-            for (int32_t row = 0; row < 7; ++row) {
-                const bool on = (bits & (1u << row)) != 0u;
-                if (!on && !opaque) continue;
-                const uint32_t px_col = on ? fg_argb : bg_argb;
-                for (int32_t sy = 0; sy < scale; ++sy) {
-                    const int32_t py = y + row * scale + sy;
-                    if (py < clip_t || py >= clip_b || py < 0 || py >= static_cast<int32_t>(bh)) continue;
-                    const uint32_t dr = top_down ? static_cast<uint32_t>(py) : (bh - 1u - static_cast<uint32_t>(py));
-                    uint8_t* drow = dp + static_cast<size_t>(dr) * pitch;
+        for (int32_t row = 0; row < 7; ++row) {
+            const uint8_t mask = static_cast<uint8_t>(1u << row);
+            for (int32_t sy = 0; sy < scale; ++sy) {
+                const int32_t py = y + row * scale + sy;
+                if (py < clip_t || py >= clip_b || py < 0 || py >= static_cast<int32_t>(bh)) continue;
+                const uint32_t dr = top_down ? static_cast<uint32_t>(py) : (bh - 1u - static_cast<uint32_t>(py));
+                uint8_t* drow = dp + static_cast<size_t>(dr) * pitch;
+                for (int32_t col = 0; col < 6; ++col) {
+                    const bool on = (col < 5) && ((g[col] & mask) != 0u);
+                    if (!on && !opaque) continue;
+                    const uint32_t px_col = on ? fg_argb : bg_argb;
                     for (int32_t sx = 0; sx < scale; ++sx) {
                         const int32_t px = cx + col * scale + sx;
                         if (px < clip_l || px >= clip_r || px < 0 || px >= static_cast<int32_t>(bw)) continue;
@@ -3757,11 +3816,14 @@ uint32_t Win::u32_fill_rect(Machine&, abi::x86::VmRegs& regs) {
                 if (dist < best_d) { best_d = dist; c8 = static_cast<uint8_t>(i); if (dist == 0) break; }
             }
         }
+        const uint64_t argb64 = static_cast<uint64_t>(argb) | (static_cast<uint64_t>(argb) << 32);
         for (int64_t y = y0; y < y1; ++y) {
             const uint32_t dr = d.top_down ? static_cast<uint32_t>(y) : (d.height - 1u - static_cast<uint32_t>(y));
             uint8_t* row = dp + static_cast<size_t>(dr) * d.pitch;
             if (d.bpp == 32u) {
-                for (int64_t x = x0; x < x1; ++x) memcpy(row + static_cast<size_t>(x) * 4u, &argb, 4u);
+                int64_t x = x0;
+                for (; x + 2 <= x1; x += 2) memcpy(row + static_cast<size_t>(x) * 4u, &argb64, 8u);
+                if (x < x1) memcpy(row + static_cast<size_t>(x) * 4u, &argb, 4u);
             } else if (d.bpp == 24u) {
                 for (int64_t x = x0; x < x1; ++x) {
                     row[static_cast<size_t>(x) * 3u + 0u] = cr_b;
@@ -3789,13 +3851,14 @@ uint32_t Win::u32_fill_rect(Machine&, abi::x86::VmRegs& regs) {
         const int64_t x1 = (static_cast<int64_t>(r) + ox) > static_cast<int64_t>(_pic.width) ? static_cast<int64_t>(_pic.width) : (static_cast<int64_t>(r) + ox);
         const int64_t y1 = (static_cast<int64_t>(b) + oy) > static_cast<int64_t>(_pic.height) ? static_cast<int64_t>(_pic.height) : (static_cast<int64_t>(b) + oy);
         if (x0 < x1 && y0 < y1) {
+            const uint64_t argb64 = static_cast<uint64_t>(argb) | (static_cast<uint64_t>(argb) << 32);
             for (int64_t y = y0; y < y1; ++y) {
                 uint32_t* row = _pic.pixels.data() + static_cast<size_t>(y) * _pic.width;
-                for (int64_t x = x0; x < x1; ++x) row[static_cast<size_t>(x)] = argb;
+                int64_t x = x0;
+                for (; x + 2 <= x1; x += 2) memcpy(row + static_cast<size_t>(x), &argb64, 8u);
+                if (x < x1) row[static_cast<size_t>(x)] = argb;
             }
-            if (_allow_window && _window) {
-                _window->show(_pic, false, static_cast<uint32_t>(y0), static_cast<uint32_t>(y1));
-            }
+            present_pic_band(static_cast<uint32_t>(y0), static_cast<uint32_t>(y1), false);
         }
     }
     return 1u;

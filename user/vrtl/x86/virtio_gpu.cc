@@ -728,6 +728,32 @@ bool VirtioGpu::rw_backing_bytes(const Resource& r, uint64_t offset, uint8_t* bu
     return true;
 }
 
+static void unconvert_row(uint32_t* dst, const uint32_t* src, size_t count, uint32_t format) {
+    switch (format) {
+    case kVgpuFmtB8G8R8A8Unorm2d:
+    case kVgpuFmtB8G8R8X8Unorm2d:
+        memcpy(dst, src, count * sizeof(uint32_t));
+        return;
+    case kVgpuFmtA8R8G8B8Unorm2d:
+    case kVgpuFmtX8R8G8B8Unorm2d:
+        for (size_t x = 0; x < count; ++x) dst[x] = __builtin_bswap32(src[x]);
+        return;
+    case kVgpuFmtR8G8B8A8Unorm2d:
+    case kVgpuFmtR8G8B8X8Unorm2d:
+        for (size_t x = 0; x < count; ++x) {
+            const uint32_t v = src[x];
+            dst[x] = (v & 0xFF00FF00u) | ((v >> 16) & 0xFFu) | ((v & 0xFFu) << 16);
+        }
+        return;
+    default: // A8B8G8R8 / X8B8G8R8
+        for (size_t x = 0; x < count; ++x) {
+            const uint32_t v = src[x];
+            dst[x] = (v << 8) | (v >> 24);
+        }
+        return;
+    }
+}
+
 uint32_t VirtioGpu::transfer_3d(const VgpuTransferHost3d& t, bool to_host) {
     Resource* const r = resource(t.resource_id);
     if (!r) return kVgpuRespErrResource;
@@ -750,16 +776,32 @@ uint32_t VirtioGpu::transfer_3d(const VgpuTransferHost3d& t, bool to_host) {
     if (guest_stride < row_bytes || (t.depth > 1u && guest_layer_stride < guest_stride * t.height)) {
         return kVgpuRespErrParameter;
     }
+    // Check 64-bit guest offset arithmetic before looping so t.offset cannot wrap around.
+    if (t.height > 1u && guest_stride > (~uint64_t{0} - row_bytes) / (t.height - 1u)) return kVgpuRespErrParameter;
+    const uint64_t slice_span = uint64_t{t.height - 1u} * guest_stride + row_bytes;
+    if (t.depth > 1u && guest_layer_stride > (~uint64_t{0} - slice_span) / (t.depth - 1u)) return kVgpuRespErrParameter;
+    const uint64_t total_span = uint64_t{t.depth - 1u} * guest_layer_stride + slice_span;
+    if (t.offset > ~uint64_t{0} - total_span) return kVgpuRespErrParameter;
 
     if (!r->pixels.empty()) {
         if (t.level != 0u || t.z != 0u || t.depth != 1u) return kVgpuRespOkNoData;
+        std::vector<uint32_t> conv_row;
+        const bool need_conv = r->format != kVgpuFmtB8G8R8A8Unorm2d;
+        if (!to_host && need_conv) conv_row.resize(t.width);
         for (uint32_t y = 0u; y < t.height; ++y) {
             uint32_t* const row = &r->pixels[size_t{t.y + y} * r->width + t.x];
             const uint64_t goff = t.offset + uint64_t{y} * guest_stride;
-            if (!rw_backing_bytes(*r, goff, reinterpret_cast<uint8_t*>(row), static_cast<size_t>(row_bytes), to_host)) {
-                return kVgpuRespErrUnspec;
+            if (!to_host && need_conv) {
+                unconvert_row(conv_row.data(), row, t.width, r->format);
+                if (!rw_backing_bytes(*r, goff, reinterpret_cast<uint8_t*>(conv_row.data()), static_cast<size_t>(row_bytes), false)) {
+                    return kVgpuRespErrUnspec;
+                }
+            } else {
+                if (!rw_backing_bytes(*r, goff, reinterpret_cast<uint8_t*>(row), static_cast<size_t>(row_bytes), to_host)) {
+                    return kVgpuRespErrUnspec;
+                }
+                if (to_host && need_conv) convert_row(row, t.width, r->format);
             }
-            if (to_host && r->format != kVgpuFmtB8G8R8A8Unorm2d) convert_row(row, t.width, r->format);
         }
         if (to_host) {
             r->xfer_has = true;
@@ -1206,6 +1248,7 @@ void VirtioGpu::show() {
     if (!r->blob && !_cursor.shown && _view.x == 0 && _view.y == 0 && _view.width == r->width && _view.height == r->height &&
         r->pixels.size() == view_pixels) {
         _picture.width = _view.width, _picture.height = _view.height, _picture.sx = _picture.sy = 1;
+        _picture_stale = true;
         Picture direct{};
         direct.width = _view.width, direct.height = _view.height, direct.sx = direct.sy = 1;
         direct.pixels.swap(r->pixels);
@@ -1215,7 +1258,8 @@ void VirtioGpu::show() {
     }
 
     Picture& p = _picture;
-    const bool resized = p.width != _view.width || p.height != _view.height || p.pixels.size() != view_pixels;
+    const bool resized = p.width != _view.width || p.height != _view.height || p.pixels.size() != view_pixels || _picture_stale;
+    _picture_stale = false;
     p.width = _view.width, p.height = _view.height, p.sx = p.sy = 1;
     if (resized) p.pixels.resize(view_pixels), full = true, y0 = 0, y1 = p.height, bands = ~0ull;
 

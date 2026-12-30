@@ -34,6 +34,7 @@ Win::Win(Vm& vm, Console& console, bool allow_window, bool allow_sound)
 }
 
 Win::~Win() {
+    flush_registry();
     stop_dsound_worker();
     d3d_shutdown();
     destroy_gl_context();
@@ -591,10 +592,12 @@ uint32_t Win::heap_size(uint32_t va) const {
 
 uint32_t Win::alloc_handle(HandleObj&& obj) {
     constexpr size_t kMaxHandles = 4096u;
-    for (size_t i = 1; i < _handles.size(); ++i) {
-        if (_handles[i].kind == HandleKind::kNone) {
-            _handles[i] = std::move(obj);
-            return static_cast<uint32_t>((i << 2) + 0x100u);
+    while (!_free_handles.empty()) {
+        const size_t idx = _free_handles.back();
+        _free_handles.pop_back();
+        if (idx > 0u && idx < _handles.size() && _handles[idx].kind == HandleKind::kNone) {
+            _handles[idx] = std::move(obj);
+            return static_cast<uint32_t>((idx << 2) + 0x100u);
         }
     }
     if (_handles.size() >= kMaxHandles) return 0u;
@@ -614,12 +617,42 @@ Win::HandleObj* Win::get_handle(uint32_t h, HandleKind expect) {
 bool Win::close_handle(uint32_t h) {
     HandleObj* o = get_handle(h);
     if (!o) return false;
+    if (o->dsb) {
+        DSoundBuffer* const target = o->dsb.get();
+        _dsound_mutex.lock();
+        if (target->playing) {
+            target->playing = false;
+            if (_dsb_playing_count > 0u) --_dsb_playing_count;
+        }
+        for (size_t i = 0; i < _dsb_list.size(); ++i) {
+            if (_dsb_list[i] == target) {
+                _dsb_list[i] = _dsb_list.back();
+                _dsb_list.pop_back();
+                break;
+            }
+        }
+        _dsound_mutex.unlock();
+        for (size_t i = 0; i < _dsb_handles.size(); ++i) {
+            if (_dsb_handles[i] == h) {
+                _dsb_handles[i] = _dsb_handles.back();
+                _dsb_handles.pop_back();
+                break;
+            }
+        }
+    }
     if ((o->kind == HandleKind::kFile || o->kind == HandleKind::kMapping || o->kind == HandleKind::kSocket) && o->fd >= 0) {
         ::close(o->fd);
     }
     if (o->kind == HandleKind::kMmio && o->mmio_owned) vm_free(o->aux0);
     *o = HandleObj{};
+    _free_handles.push_back((h - 0x100u) >> 2);
     return true;
+}
+
+bool Win::close_handle_kind(uint32_t h, uint64_t kind_mask) {
+    HandleObj* o = get_handle(h);
+    if (!o || (kind_mask & kind_bit(o->kind)) == 0ull) return false;
+    return close_handle(h);
 }
 
 void Win::push_msg(const WinMsg& m) {
@@ -778,10 +811,86 @@ void Win::register_fast_stubs() {
         0xF0, 0x0F, 0xB1, 0x11,             // lock cmpxchg [ecx], edx
         0xC2, 0x0C, 0x00                    // ret 12
     };
+    static constexpr uint8_t kGetCurProcCode[] = {
+        0xB8, 0xFF, 0xFF, 0xFF, 0xFF,       // mov eax, -1
+        0xC3                                // ret
+    };
+    static constexpr uint8_t kGetCurThreadCode[] = {
+        0xB8, 0xFE, 0xFF, 0xFF, 0xFF,       // mov eax, -2
+        0xC3                                // ret
+    };
+    static constexpr uint8_t kGetProcHeapCode[] = {
+        0xB8, 0x01, 0x00, 0x01, 0x00,       // mov eax, 0x00010001
+        0xC3                                // ret
+    };
+    static constexpr uint8_t kGlobalLockCode[] = {
+        0x8B, 0x44, 0x24, 0x04,             // mov eax, [esp+4]
+        0xC2, 0x04, 0x00                    // ret 4
+    };
+    static constexpr uint8_t kGlobalUnlockCode[] = {
+        0xB8, 0x01, 0x00, 0x00, 0x00,       // mov eax, 1
+        0xC2, 0x04, 0x00                    // ret 4
+    };
+    static constexpr uint8_t kGetAcpCode[] = {
+        0xB8, 0xE4, 0x04, 0x00, 0x00,       // mov eax, 1252
+        0xC3                                // ret
+    };
+    static constexpr uint8_t kLeaveCsCode[] = {
+        0x8B, 0x4C, 0x24, 0x04,             // 00: mov ecx, [esp+4]
+        0x85, 0xC9,                         // 04: test ecx, ecx
+        0x74, 0x0C,                         // 06: jz 0x14
+        0x8B, 0x41, 0x08,                   // 08: mov eax, [ecx+8]
+        0x83, 0xF8, 0x01,                   // 0B: cmp eax, 1
+        0x76, 0x09,                         // 0E: jbe 0x19
+        0x48,                               // 10: dec eax
+        0x89, 0x41, 0x08,                   // 11: mov [ecx+8], eax
+        0x31, 0xC0,                         // 14: xor eax, eax
+        0xC2, 0x04, 0x00,                   // 16: ret 4
+        0x31, 0xC0,                         // 19: xor eax, eax
+        0x89, 0x41, 0x08,                   // 1B: mov [ecx+8], eax
+        0x89, 0x41, 0x0C,                   // 1E: mov [ecx+12], eax
+        0xC2, 0x04, 0x00                    // 21: ret 4
+    };
     (void)register_native_stub("kernel32.dll", "GetCurrentProcessId", kGetCurPidCode, sizeof(kGetCurPidCode));
+    (void)register_native_stub("kernel32.dll", "GetCurrentProcess", kGetCurProcCode, sizeof(kGetCurProcCode));
+    (void)register_native_stub("kernel32.dll", "GetCurrentThread", kGetCurThreadCode, sizeof(kGetCurThreadCode));
+    (void)register_native_stub("kernel32.dll", "GetProcessHeap", kGetProcHeapCode, sizeof(kGetProcHeapCode));
+    (void)register_native_stub("kernel32.dll", "GlobalLock", kGlobalLockCode, sizeof(kGlobalLockCode));
+    (void)register_native_stub("kernel32.dll", "LocalLock", kGlobalLockCode, sizeof(kGlobalLockCode));
+    (void)register_native_stub("kernel32.dll", "GlobalUnlock", kGlobalUnlockCode, sizeof(kGlobalUnlockCode));
+    (void)register_native_stub("kernel32.dll", "LocalUnlock", kGlobalUnlockCode, sizeof(kGlobalUnlockCode));
+    (void)register_native_stub("kernel32.dll", "GetACP", kGetAcpCode, sizeof(kGetAcpCode));
+    (void)register_native_stub("kernel32.dll", "GetOEMCP", kGetAcpCode, sizeof(kGetAcpCode));
     (void)register_native_stub("kernel32.dll", "SetLastError", kSetLastErrorCode, sizeof(kSetLastErrorCode));
     (void)register_native_stub("kernel32.dll", "InterlockedExchangeAdd", kInterlockedXaddCode, sizeof(kInterlockedXaddCode));
     (void)register_native_stub("kernel32.dll", "InterlockedCompareExchange", kInterlockedCmpxchgCode, sizeof(kInterlockedCmpxchgCode));
+    (void)register_native_stub("kernel32.dll", "LeaveCriticalSection", kLeaveCsCode, sizeof(kLeaveCsCode));
+
+    // EnterCriticalSection fast path: acquire uncontended / recursive lock in-guest; jump to fallback on contention
+    if (const auto it = _api_by_name.find("kernel32.dll!EnterCriticalSection"); it != _api_by_name.end()) {
+        const uint32_t fallback_va = it->second;
+        uint8_t code[] = {
+            0x8B, 0x4C, 0x24, 0x04,                   // 00: mov ecx, [esp+4]
+            0x85, 0xC9,                               // 04: test ecx, ecx
+            0x74, 0x1C,                               // 06: jz 0x24
+            0x64, 0x8B, 0x15, 0x24, 0x00, 0x00, 0x00, // 08: mov edx, fs:[0x24]
+            0x8B, 0x41, 0x0C,                         // 0F: mov eax, [ecx+12]
+            0x85, 0xC0,                               // 12: test eax, eax
+            0x74, 0x08,                               // 14: jz 0x1E
+            0x39, 0xD0,                               // 16: cmp eax, edx
+            0x0F, 0x85, 0x00, 0x00, 0x00, 0x00,       // 18: jne fallback_va (rel32 at +26, next ip at +30)
+            0x89, 0x51, 0x0C,                         // 1E: mov [ecx+12], edx
+            0xFF, 0x41, 0x08,                         // 21: inc dword ptr [ecx+8]
+            0x31, 0xC0,                               // 24: xor eax, eax
+            0xC2, 0x04, 0x00                          // 26: ret 4
+        };
+        const uint32_t stub_va = (_next_thunk_va + 15u) & ~15u;
+        if (stub_va + sizeof(code) <= kThunkLimitVa) {
+            const int32_t rel = static_cast<int32_t>(fallback_va - (stub_va + 30u));
+            memcpy(code + 26u, &rel, 4u);
+            (void)register_native_stub("kernel32.dll", "EnterCriticalSection", code, sizeof(code));
+        }
+    }
 
     // TlsGetValue fast path for index < 64: clear fs:[0x34], read fs:[0xE10 + idx*4]; jae fallback thunk on idx >= 64
     if (const auto it = _api_by_name.find("kernel32.dll!TlsGetValue"); it != _api_by_name.end()) {
@@ -1460,6 +1569,7 @@ void Win::exit_current_thread(Machine& machine, abi::x86::VmRegs& regs, uint32_t
 // First-chance x86 SEH for invalid instructions and access faults. The registration record is
 // linked from FS:[0]. Put EXCEPTION_RECORD and CONTEXT on the guest stack.
 bool Win::user_exception(abi::x86::VmRegs& r, uint32_t code, uint32_t address, bool is_write) {
+    if (_win16) return false;
     const uint32_t frame = rd32(static_cast<uint32_t>(r.fs.base));
     if (!_cb_frames.empty() && _cb_frames.back().exception_context && _cb_frames.back().arg1 == frame && _cb_frames.back().saved_rip == r.rip) {
         return false;
@@ -1518,9 +1628,9 @@ bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/
                 regs.rflags = (regs.rflags & ~0xcd5ull) | (rd32(c + 192) & 0xcd5u);
                 return true;
             }
-            if (disp == 1u) { // ExceptionContinueSearch: walk FS:[0] chain
+            if (disp == 1u) { // ExceptionContinueSearch: walk FS:[0] chain strictly upward with bounded hops
                 const uint32_t next_frame = rd32(f.arg1);
-                if (next_frame && next_frame != 0xffffffffu && next_frame != f.arg1 && gptr(next_frame, 8)) {
+                if (f.seh_hops < 64u && next_frame != 0xffffffffu && next_frame > f.arg1 && gptr(next_frame, 8)) {
                     const uint32_t next_handler = rd32(next_frame + 4);
                     if (next_handler && gptr(next_handler, 1) && _cb_frames.size() < 256) {
                         const uint32_t args[] = {f.arg0, next_frame, c, 0};
@@ -1528,6 +1638,7 @@ bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/
                         regs.rsp = f.arg0;
                         invoke_callback(regs, next_handler, args, 4, false);
                         _cb_frames.back().exception_context = c;
+                        _cb_frames.back().seh_hops = f.seh_hops + 1u;
                         return true;
                     }
                 }

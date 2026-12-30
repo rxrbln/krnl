@@ -166,19 +166,67 @@ void Bios::scroll(uint8_t lines, uint8_t attribute, uint32_t top, uint32_t left,
     const uint32_t raw_unit = bda<uint16_t>(kCharHeight);
     const uint32_t unit = text_mode() ? 1u : std::clamp(raw_unit, 1u, 32u);
     const uint8_t page = bda<uint8_t>(kPage);
+    const uint32_t page_off = page * bda<uint16_t>(kPageBytes);
+    const uint32_t tbase = text_base();
+    Vbe& vbe = _machine->vga().vbe();
+    const VbeMode* const vbe_mode = _layout == Layout::kLinear ? vbe.mode() : nullptr;
     for (uint32_t i = 0; i < height * unit; ++i) {
         const uint32_t to = down ? (bottom + 1u) * unit - 1u - i : top * unit + i;
         const bool blank = i >= (height - n) * unit;
         const uint32_t from = down ? to - n * unit : to + n * unit;
         if (text_mode()) {
+            const uint32_t span = (right - left + 1u) * 2u;
+            const uint32_t dst_off = (page_off + (to * cols + left) * 2u) & 0x7FFFu;
+            const uint32_t src_off = (page_off + (from * cols + left) * 2u) & 0x7FFFu;
+            if (dst_off + span <= 0x8000u && (blank || src_off + span <= 0x8000u)) {
+                uint8_t* const dst = _vm.at(tbase + dst_off, span);
+                if (dst) {
+                    if (blank) {
+                        const uint16_t fill = static_cast<uint16_t>(attribute << 8 | ' ');
+                        for (uint32_t k = 0; k < span; k += 2u) memcpy(dst + k, &fill, 2u);
+                    } else if (uint8_t* const src = _vm.at(tbase + src_off, span)) {
+                        memmove(dst, src, span);
+                    }
+                    continue;
+                }
+            }
             for (uint32_t x = left; x <= right; ++x) _vm.put(cell(page, to, x), blank ? static_cast<uint16_t>(attribute << 8 | ' ') : _vm.get<uint16_t>(cell(page, from, x)));
         } else {
             if (to >= _height) continue;
             const bool src_ok = !blank && from < _height;
-            for (uint32_t x = left * 8u; x < (right + 1u) * 8u && x < _width; ++x)
-                plot(page, x, to, !src_ok ? attribute & 0x7Fu : pixel(page, x, from) & (_layout == Layout::kLinear || _layout == Layout::k256 ? 0xFFu : 0x7Fu));
+            const uint32_t x0 = left * 8u;
+            const uint32_t x1 = std::min((right + 1u) * 8u, _width);
+            if (x0 >= x1) continue;
+            if (_layout == Layout::k256) {
+                const uint32_t span = x1 - x0;
+                if (uint8_t* const dst = _vm.at(kGraphics + to * _width + x0, span)) {
+                    if (!src_ok) memset(dst, attribute, span);
+                    else if (uint8_t* const src = _vm.at(kGraphics + from * _width + x0, span)) memmove(dst, src, span);
+                    continue;
+                }
+            } else if (_layout == Layout::kLinear && vbe_mode) {
+                const uint32_t bpp = vbe_mode->bytes();
+                const uint32_t span = (x1 - x0) * bpp;
+                const uint32_t pitch = vbe.pitch();
+                const uint32_t base = vbe.start();
+                if (uint8_t* const dst = vbe.at(base + to * pitch + x0 * bpp, span)) {
+                    if (!src_ok) {
+                        if (bpp == 1u) memset(dst, attribute, span);
+                        else if (attribute == 0u) memset(dst, 0, span);
+                        else {
+                            for (uint32_t x = x0; x < x1; ++x) vbe.set_pixel(x, to, attribute);
+                        }
+                    } else if (uint8_t* const src = vbe.at(base + from * pitch + x0 * bpp, span)) {
+                        memmove(dst, src, span);
+                    }
+                    continue;
+                }
+            }
+            for (uint32_t x = x0; x < x1; ++x)
+                plot(page, x, to, !src_ok ? attribute & 0x7Fu : pixel(page, x, from) & 0x7Fu);
         }
     }
+    if (_layout == Layout::kLinear && vbe_mode) vbe.invalidate_bands();
     if (text_mode()) {
         if (attribute != 0x07u) _machine->vga().mark_text_active();
         else if (!_machine->vga().text_active()) _machine->vga().sync_text_shadow(_vm);
@@ -190,7 +238,7 @@ void Bios::teletype(uint8_t c, uint8_t color) {
     if (!cols || !rws) return;
     const uint8_t page = bda<uint8_t>(kPage);
     const uint16_t at = bda<uint16_t>(kCursor + page * 2u);
-    uint32_t column = at & 0xFFu, row = at >> 8;
+    uint32_t column = std::min<uint32_t>(at & 0xFFu, cols - 1u), row = std::min<uint32_t>(at >> 8, rws - 1u);
     if (c == '\b') column -= column ? 1u : 0u;
     else if (c == '\r') column = 0;
     else if (c == '\n') ++row;
@@ -359,8 +407,9 @@ void Bios::video() {
         const bool attributes = al() & 2u;
         uint32_t from = linear(_g->es.selector, _g->rbp);
         const uint32_t cols = columns(), rws = rows();
-        uint32_t r = dx >> 8, col = dx & 0xFFu;
-        for (uint32_t i = 0; i < cx && cols && rws; ++i) {
+        if (!cols || !rws) return;
+        uint32_t r = std::min<uint32_t>(dx >> 8, rws - 1u), col = std::min<uint32_t>(dx & 0xFFu, cols - 1u);
+        for (uint32_t i = 0; i < cx; ++i) {
             const uint8_t c = _vm.get<uint8_t>(from++), a = attributes ? _vm.get<uint8_t>(from++) : bl;
             if (c == '\b') { if (col) --col; }
             else if (c == '\r') col = 0;

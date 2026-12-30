@@ -188,6 +188,16 @@ bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset, bo
 bool Vm::unmap(uint64_t gpa, uint64_t bytes) {
     if (bytes == 0 || gpa > ~uint64_t{0} - bytes) return false;
     Guard guard(_shown_mutex);
+    const uint64_t end = gpa + bytes;
+    int32_t delta = 0;
+    for (uint32_t i = 0; i < _shown_count; ++i) {
+        const uint64_t sgpa = _shown[i].gpa, send = sgpa + _shown[i].bytes;
+        if (gpa >= send || sgpa >= end) continue;
+        const bool keep_left = gpa > sgpa, keep_right = end < send;
+        if (keep_left && keep_right) ++delta;
+        else if (!keep_left && !keep_right) --delta;
+    }
+    if (static_cast<int32_t>(_shown_count) + delta > static_cast<int32_t>(kMaxShown)) return false;
     if (!_software) {
         abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = 0, .flags = abi::kVmMapNone, .offset = 0};
         if (call(thread_ring(), abi::kVmMapMem, &req, 0) != 0) return false;
@@ -204,6 +214,16 @@ bool Vm::map(uint64_t gpa, uint64_t bytes, bool present) {
     const bool in_high = (high != 0 && gpa >= kHighRam && bytes <= high && gpa - kHighRam <= high - bytes);
     if (!in_low && !in_high) return false;
     Guard guard(_shown_mutex);
+    const uint64_t end = gpa + bytes;
+    int32_t delta = 0;
+    for (uint32_t i = 0; i < _shown_count; ++i) {
+        const uint64_t sgpa = _shown[i].gpa, send = sgpa + _shown[i].bytes;
+        if (gpa >= send || sgpa >= end) continue;
+        const bool keep_left = gpa > sgpa, keep_right = end < send;
+        if (keep_left && keep_right) ++delta;
+        else if (!keep_left && !keep_right) --delta;
+    }
+    if (static_cast<int32_t>(_shown_count) + delta > static_cast<int32_t>(kMaxShown)) return false;
     if (!_software) {
         const uint64_t offset = in_high ? (kPciHole + (gpa - kHighRam)) : (gpa - _ram_base);
         abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = _shm, .flags = present ? abi::kVmMapWritable : abi::kVmMapNone, .offset = offset};

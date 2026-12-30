@@ -530,7 +530,8 @@ bool Window::show(Picture& p, bool consume, uint32_t dirty_y0, uint32_t dirty_y1
         Guard guard(_mutex);
         if (__atomic_load_n(&_failed, __ATOMIC_ACQUIRE)) return false;
         const bool same_dims = _started && __atomic_load_n(&_shown_flag, __ATOMIC_RELAXED) &&
-                               p.width == _pic_w && p.height == _pic_h && fmt == _pic_fmt;
+                               p.width == _pic_w && p.height == _pic_h &&
+                               p.sx == _pic_sx && p.sy == _pic_sy && fmt == _pic_fmt;
         uint32_t cy0 = 0, cy1 = p.height;
         if (req_range && same_dims) {
             cy1 = dirty_y1 < p.height ? dirty_y1 : p.height;
@@ -540,7 +541,7 @@ bool Window::show(Picture& p, bool consume, uint32_t dirty_y0, uint32_t dirty_y1
         const bool partial = same_dims && ((req_bands) || (req_range && (cy0 > 0 || cy1 < p.height)));
         _pending.width = p.width, _pending.height = p.height, _pending.sx = p.sx, _pending.sy = p.sy;
         _pending.format = fmt;
-        _pic_w = p.width, _pic_h = p.height, _pic_fmt = fmt;
+        _pic_w = p.width, _pic_h = p.height, _pic_sx = p.sx, _pic_sy = p.sy, _pic_fmt = fmt;
         if (!same_dims) _pending_dirty.clear();
 
         const size_t pend_count = is16 ? _pending.pixels16.size() : _pending.pixels.size();
@@ -576,7 +577,7 @@ bool Window::show(Picture& p, bool consume, uint32_t dirty_y0, uint32_t dirty_y1
             const size_t row_bytes = size_t{p.width} * (is16 ? 2u : 4u);
             auto* dst_base = static_cast<uint8_t*>(_pending.data());
             const auto* src_base = static_cast<const uint8_t*>(p.data());
-            const bool need_full_copy = !same_dims || ((_pipe_filter.ready() || _sw_filter_active) && !_has_pending);
+            const bool need_full_copy = !same_dims || (_filter_spec.active() && !_has_pending);
             if (!need_full_copy && (merge_partial || (partial && (!_has_pending || _pending_dirty.active)))) {
                 if (req_bands) {
                     const uint32_t band_h = (p.height + 63u) >> 6;

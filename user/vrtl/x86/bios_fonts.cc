@@ -36,13 +36,15 @@ void Bios::palette() {
         return;
     }
     case 0x12:
-    case 0x17:
-        for (uint32_t i = 0; i < n * 3u; ++i) {
+    case 0x17: {
+        const uint32_t cnt = n > 256u ? 256u : n;
+        for (uint32_t i = 0; i < cnt * 3u; ++i) {
             uint8_t& c = vga.dac(first + i / 3u)[i % 3u];
             if (al() == 0x12) c = _vm.get<uint8_t>(es_dx + i) & mask;
             else _vm.put(es_dx + i, c);
         }
         return;
+    }
     case 0x15: {
         const uint8_t(&c)[3] = vga.dac(first);
         set_high(_g->rdx, c[0]), set_high(_g->rcx, c[1]), set_low(_g->rcx, c[2]);
@@ -56,12 +58,14 @@ void Bios::palette() {
         const uint8_t select = vga.attr(kVgaAttrSelect);
         return set16(_g->rbx, static_cast<uint32_t>(small ? select & 15u : select >> 2 & 3u) << 8 | small);
     }
-    case 0x1B:
-        for (uint32_t i = 0; i < n; ++i) {
+    case 0x1B: {
+        const uint32_t cnt = n > 256u ? 256u : n;
+        for (uint32_t i = 0; i < cnt; ++i) {
             uint8_t(&c)[3] = vga.dac(first + i);
             c[0] = c[1] = c[2] = static_cast<uint8_t>((c[0] * 77u + c[1] * 151u + c[2] * 28u) >> 8);
         }
         return;
+    }
     default: return;
     }
 }

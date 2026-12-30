@@ -419,6 +419,7 @@ const std::vector<uint8_t>* FwCfg::find(uint16_t sel) const {
 void FwCfg::do_dma(Vm& vm) {
     const uint64_t dma_addr = _dma_addr;
     _dma_addr = 0;
+    if (vm.has_shown() && vm.is_readonly_shown(dma_addr, sizeof(FwCfgDmaAccess))) return;
     uint8_t* const hdr_p = vm.at(dma_addr, sizeof(FwCfgDmaAccess));
     if (!hdr_p) return;
     FwCfgDmaAccess acc{};
@@ -428,11 +429,13 @@ void FwCfg::do_dma(Vm& vm) {
     const uint64_t gpa = abi::be64_to_cpu(acc.address_be);
     if (ctrl & kDmaSelect) _sel = static_cast<uint16_t>(ctrl >> 16), _offset = 0;
 
+    constexpr uint32_t kMaxDmaLen = 16u << 20; // cap synchronous DMA to 16 MiB
     uint32_t status = 0;
     if (ctrl & kDmaWrite) {
         status = kDmaError; // read-only config items
     } else if (ctrl & kDmaRead) {
-        uint8_t* const dst = len ? vm.at(gpa, len) : nullptr;
+        const bool ro_dst = len != 0u && vm.has_shown() && vm.is_readonly_shown(gpa, len);
+        uint8_t* const dst = (len && len <= kMaxDmaLen && !ro_dst) ? vm.at(gpa, len) : nullptr;
         if (len && !dst) status = kDmaError;
         else if (len) {
             const uint8_t* src = nullptr;

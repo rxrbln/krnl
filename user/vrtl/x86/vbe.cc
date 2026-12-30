@@ -246,10 +246,21 @@ void Vbe::render(const uint32_t (&colors)[256], Picture& p, uint64_t dirty_bands
                 if (x < w) to[x] = static_cast<uint32_t>(from[2]) << 16 | static_cast<uint32_t>(from[1]) << 8 | from[0];
                 break;
             }
-            default:
-                memcpy(to, from, size_t{w} * 4u);
-                for (uint32_t x = 0; x < w; ++x) to[x] &= 0xFFFFFFu;
+            default: {
+                uint32_t x = 0;
+                for (; x + 2u <= w; x += 2u) {
+                    uint64_t pair = 0;
+                    memcpy(&pair, from + size_t{x} * 4u, 8u);
+                    pair &= 0x00FFFFFF00FFFFFFull;
+                    memcpy(to + x, &pair, 8u);
+                }
+                if (x < w) {
+                    uint32_t px = 0;
+                    memcpy(&px, from + size_t{x} * 4u, 4u);
+                    to[x] = px & 0xFFFFFFu;
+                }
                 break;
+            }
             }
         }
     };

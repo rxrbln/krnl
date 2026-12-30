@@ -42,11 +42,9 @@ void VgaScreen::frame(Machine& machine, uint64_t now) {
         _consumed = false;
         if (had_patch) _patch_y = old_py0, _patch_h = old_py1 - old_py0, _has_patch = true;
     } else if (had_patch) {
-        // Screen didn't change: re-save will happen if pointer moved; if pointer didn't move, redraw patch below.
         _patch_y = old_py0, _patch_h = old_py1 - old_py0;
-        _pointer[0] = -2; // force cursor redraw if still visible
     }
-    if (!show(machine, now, changed)) return;
+    if (!show(machine, now, changed, had_patch && !changed)) return;
     keys(machine);
 }
 
@@ -89,13 +87,15 @@ void VgaScreen::restore_patch() {
 }
 
 // The picture, with the pointer of the mouse driver over it where a program shows that
-bool VgaScreen::show(Machine& machine, uint64_t now, bool changed) {
+bool VgaScreen::show(Machine& machine, uint64_t now, bool changed, bool patch_restored) {
     constexpr uint32_t kRows = 12;
     constexpr uint16_t kShape[kRows] = {0x800, 0xC00, 0xE00, 0xF00, 0xF80, 0xFC0, 0xFE0, 0xFF0, 0xF80, 0xD80, 0x8C0, 0x0C0}; // an arrow
     int32_t at[2] = {-1, -1};
     Mouse* const mouse = machine.firmware()->mouse();
     if (!mouse || !mouse->pointer(machine, _picture.width, _picture.height, at[0], at[1])) at[0] = at[1] = -1;
-    if (!changed && at[0] == _pointer[0] && at[1] == _pointer[1]) return true;
+    const bool cursor_moved = at[0] != _pointer[0] || at[1] != _pointer[1];
+    if (!changed && !cursor_moved && !patch_restored) return true;
+    const bool skip_present = !changed && !cursor_moved && patch_restored;
     _pointer[0] = at[0], _pointer[1] = at[1];
 
     uint32_t dirty_y0 = _picture.height, dirty_y1 = 0;
@@ -110,7 +110,10 @@ bool VgaScreen::show(Machine& machine, uint64_t now, bool changed) {
     } else if (!_consumed && _picture.count() == size_t{_picture.width} * _picture.height) {
         // Cursor-only move (or hide) on an unchanged screen: restore old 16x16 patch instead of re-rendering VGA/VBE.
         cursor_only = true;
-        if (_has_patch) {
+        if (patch_restored) {
+            if (_patch_y < dirty_y0) dirty_y0 = _patch_y;
+            if (_patch_y + _patch_h > dirty_y1) dirty_y1 = _patch_y + _patch_h;
+        } else if (_has_patch) {
             if (_patch_y < dirty_y0) dirty_y0 = _patch_y;
             if (_patch_y + _patch_h > dirty_y1) dirty_y1 = _patch_y + _patch_h;
             restore_patch();
@@ -166,6 +169,7 @@ bool VgaScreen::show(Machine& machine, uint64_t now, bool changed) {
             dirty_bands |= dirty_band_bits(_patch_y, _patch_y + _patch_h, _picture.height);
         }
     }
+    if (skip_present) return true;
     if (cursor_only) {
         if (dirty_y0 >= dirty_y1) return true;
         return _window.show(_picture, false, dirty_y0, dirty_y1);

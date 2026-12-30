@@ -324,6 +324,24 @@ struct IntelVtd {
         ir_ready = true;
     }
 
+    // Re-program Intel VT-d root/IRTE pointers and re-enable DMA translation after ACPI S3/S4 resume.
+    void resume() {
+        if (!ready) return;
+        for (size_t i = 0; i < unit_count; ++i) {
+            Unit& u = units[i];
+            if (u.has_ir && u.irte_pa != 0) {
+                reg64(u, kRegIrta) = (u.irte_pa & ~0xFFFULL) | 7ULL;
+                const uint32_t st0 = reg32(u, kRegGsts) & kGcmdPersist;
+                reg32(u, kRegGcmd) = st0 | kGcmdSirtp;
+                (void)wait_gsts(u, kGcmdSirtp, kGcmdSirtp);
+            }
+            if (u.te_enabled) {
+                u.te_enabled = false;
+                (void)enable_translation(u);
+            }
+        }
+    }
+
     bool map_irq_remap(uint16_t slot, uint8_t vector, uint32_t dest_apic_id, uint16_t bdf) {
         if (!ir_ready || slot >= kIrteEntries) return false;
         bool any = false;

@@ -245,18 +245,21 @@ static void fill_cpuid(const Vm& vm, const Machine& machine, uint32_t cpu_index,
         d = cpu_index;
         break;
     }
-    case kLeafStructuredFeatures:
+    case kLeafStructuredFeatures: {
         if (sub != 0u) {
             a = b = c = d = 0;
             break;
         }
         a = 0;
-        b &= (l7_ebx::kFsgsbase | l7_ebx::kBmi1 | l7_ebx::kSmep | l7_ebx::kBmi2 | l7_ebx::kErms | l7_ebx::kRdseed |
-              l7_ebx::kAdx | l7_ebx::kSmap | l7_ebx::kClflushopt | l7_ebx::kClwb | l7_ebx::kSha) |
+        const uint32_t priv_cr4_b = (hw_vm || vm.software()) ? (l7_ebx::kFsgsbase | l7_ebx::kSmep | l7_ebx::kSmap) : 0u;
+        const uint32_t priv_cr4_c = (hw_vm || vm.software()) ? l7_ecx::kUmip : 0u;
+        b &= (priv_cr4_b | l7_ebx::kBmi1 | l7_ebx::kBmi2 | l7_ebx::kErms | l7_ebx::kRdseed |
+              l7_ebx::kAdx | l7_ebx::kClflushopt | l7_ebx::kClwb | l7_ebx::kSha) |
              (hw_pcid ? l7_ebx::kInvpcid : 0u) | (hw_avx ? l7_ebx::kAvx2 : 0u);
-        c &= l7_ecx::kUmip | l7_ecx::kGfni;
+        c &= priv_cr4_c | l7_ecx::kGfni;
         d = 0;
         break;
+    }
     case kLeafExtMax:
         if (a > kLeafExtAddrSizes) a = kLeafExtAddrSizes;
         break;

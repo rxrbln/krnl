@@ -375,7 +375,7 @@ void Win::queue_paint_tree(uint32_t hwnd) {
         if (_msg_queue[i].msg == kWmPaint) {
             for (uint32_t h : order) if (_msg_queue[i].hwnd == h) { rm = true; break; }
         }
-        if (rm) _msg_queue.erase(_msg_queue.begin() + static_cast<ptrdiff_t>(i));
+        if (rm) erase_msg_at(i);
         else ++i;
     }
     const uint32_t t = tick_ms();
@@ -785,6 +785,8 @@ uint32_t Win::u32_destroy_window(Machine&, abi::x86::VmRegs& regs) {
             }
             if (depth == 0) queue_paint_tree(parent_h);
         }
+        if (hwnd == _capture_hwnd) _capture_hwnd = 0;
+        if (hwnd == _desktop_hwnd) _desktop_hwnd = 0;
         if (hwnd == _focus_hwnd) _focus_hwnd = 0;
         if (hwnd == _active_hwnd) _active_hwnd = _main_hwnd;
         if (hwnd == _main_hwnd) { _main_hwnd = 0; if (_active_hwnd == hwnd) _active_hwnd = 0; }
@@ -797,10 +799,10 @@ uint32_t Win::u32_destroy_window(Machine&, abi::x86::VmRegs& regs) {
             else ++i;
         }
         for (size_t i = 0; i < _msg_queue.size();) {
-            if (_msg_queue[i].hwnd == hwnd) _msg_queue.erase(_msg_queue.begin() + static_cast<ptrdiff_t>(i));
+            if (_msg_queue[i].hwnd == hwnd) erase_msg_at(i);
             else ++i;
         }
-        (void)close_handle(hwnd);
+        (void)close_handle_kind(hwnd, kind_bit(HandleKind::kWindow));
     };
     destroy_one(destroy_one, root, 0);
     return 1u;
@@ -910,7 +912,7 @@ uint32_t Win::u32_peek_message_a(Machine& machine, abi::x86::VmRegs& regs) {
     _empty_peeks = 0u;
     const WinMsg m = _msg_queue[match_idx];
     if (remove & 1u /* PM_REMOVE */) {
-        _msg_queue.erase(_msg_queue.begin() + static_cast<ptrdiff_t>(match_idx));
+        erase_msg_at(match_idx);
         if (m.msg == kWmKeyDown) {
             _last_key_vk = m.wparam;
             _last_key_ch = m.ch;
@@ -991,7 +993,7 @@ uint32_t Win::u32_get_message_a(Machine& machine, abi::x86::VmRegs& regs) {
         idx = _msg_queue.size() - 1u;
     }
     const WinMsg m = _msg_queue[idx];
-    _msg_queue.erase(_msg_queue.begin() + static_cast<ptrdiff_t>(idx));
+    erase_msg_at(idx);
     if (m.msg == kWmKeyDown) {
         _last_key_vk = m.wparam;
         _last_key_ch = m.ch;
@@ -1037,7 +1039,7 @@ uint32_t Win::u32_translate_message(Machine&, abi::x86::VmRegs& regs) {
             ch = key_ascii(vk, _key_state);
         }
         if (ch && _msg_queue.size() < 4096u) {
-            _msg_queue.insert(_msg_queue.begin(), {hwnd, kWmChar, ch, rd32(msg_va + 12u), tick_ms(), _cursor_x, _cursor_y, 0});
+            _msg_queue.push_front({hwnd, kWmChar, ch, rd32(msg_va + 12u), tick_ms(), _cursor_x, _cursor_y, 0});
         }
     }
     return 1u;
@@ -1203,7 +1205,28 @@ uint32_t Win::u32_get_dc(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::u32_release_dc(Machine&, abi::x86::VmRegs& regs) {
-    return close_handle(arg(regs, 1)) ? 1u : 0u;
+    return close_handle_kind(arg(regs, 1), kind_bit(HandleKind::kDc)) ? 1u : 0u;
+}
+
+void Win::present_pic_band(uint32_t y0, uint32_t y1, bool full) {
+    if (!_allow_window || !_pic.width || !_pic.height) return;
+    if (_paint_depth > 0u) {
+        if (full) {
+            _paint_dirty_full = true;
+        } else {
+            if (y0 < _paint_dirty_y0) _paint_dirty_y0 = y0;
+            if (y1 > _paint_dirty_y1) _paint_dirty_y1 = y1;
+        }
+        return;
+    }
+    if (!_window && Window::possible(_vm.ring())) {
+        _window = std::make_unique<Window>(_vm.ring(), _gl_title.empty() ? "vrtl Win32" : _gl_title.c_str());
+        full = true;
+    }
+    if (_window) {
+        if (!_window->shown()) full = true;
+        _window->show(_pic, false, full ? 0u : y0, full ? ~0u : y1);
+    }
 }
 
 uint32_t Win::u32_begin_paint(Machine&, abi::x86::VmRegs& regs) {
@@ -1217,8 +1240,11 @@ uint32_t Win::u32_begin_paint(Machine&, abi::x86::VmRegs& regs) {
         if (wo->wnd->parent) wnd_screen_origin(hwnd, ox, oy);
         if (auto cit = _classes.find(wo->wnd->class_name); cit != _classes.end()) cls_brush = cit->second.hbrush;
     }
+    const uint32_t prev_w = _pic.width, prev_h = _pic.height;
     ensure_pic(static_cast<uint32_t>(ox + w > 160 ? ox + w : 160),
                static_cast<uint32_t>(oy + h > 120 ? oy + h : 120));
+    ++_paint_depth;
+    if (prev_w != _pic.width || prev_h != _pic.height) _paint_dirty_full = true;
     if (cls_brush && _pic.width && _pic.height) {
         bool is_null = false;
         const uint32_t cr = resolve_brush_colorref(cls_brush, is_null);
@@ -1232,6 +1258,7 @@ uint32_t Win::u32_begin_paint(Machine&, abi::x86::VmRegs& regs) {
                 uint32_t* row = _pic.pixels.data() + static_cast<size_t>(y) * _pic.width;
                 for (int32_t x = x0; x < x1; ++x) row[x] = argb;
             }
+            if (y0 < y1) present_pic_band(static_cast<uint32_t>(y0), static_cast<uint32_t>(y1), false);
         }
     }
     HandleObj o; o.kind = HandleKind::kDc; o.aux0 = hwnd;
@@ -1249,12 +1276,16 @@ uint32_t Win::u32_begin_paint(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::u32_end_paint(Machine&, abi::x86::VmRegs& regs) {
-    if (const uint32_t ps = arg(regs, 1)) (void)close_handle(rd32(ps));
-    if (_allow_window && _pic.width && _pic.height) {
-        if (!_window && Window::possible(_vm.ring())) {
-            _window = std::make_unique<Window>(_vm.ring(), _gl_title.empty() ? "vrtl Win32" : _gl_title.c_str());
-        }
-        if (_window) _window->show(_pic, false, 0u, ~0u);
+    if (const uint32_t ps = arg(regs, 1)) (void)close_handle_kind(rd32(ps), kind_bit(HandleKind::kDc));
+    if (_paint_depth > 0u) --_paint_depth;
+    if (_paint_depth == 0u && _allow_window && _pic.width && _pic.height) {
+        const bool full = _paint_dirty_full || _paint_dirty_y0 >= _paint_dirty_y1;
+        const uint32_t y0 = full ? 0u : _paint_dirty_y0;
+        const uint32_t y1 = full ? ~0u : _paint_dirty_y1;
+        _paint_dirty_y0 = ~0u;
+        _paint_dirty_y1 = 0u;
+        _paint_dirty_full = false;
+        present_pic_band(y0, y1, full);
     }
     return 1u;
 }
@@ -1330,7 +1361,7 @@ uint32_t Win::gdi_create_compat_dc(Machine&, abi::x86::VmRegs&) {
     HandleObj o; o.kind = HandleKind::kDc;
     return alloc_handle(std::move(o));
 }
-uint32_t Win::gdi_delete_dc(Machine&, abi::x86::VmRegs& regs) { return close_handle(arg(regs, 0)) ? 1u : 0u; }
+uint32_t Win::gdi_delete_dc(Machine&, abi::x86::VmRegs& regs) { return close_handle_kind(arg(regs, 0), kind_bit(HandleKind::kDc)) ? 1u : 0u; }
 
 uint32_t Win::gdi_create_dib_section(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t bmi = arg(regs, 1), ppv = arg(regs, 3);
@@ -1432,7 +1463,10 @@ uint32_t Win::gdi_delete_object(Machine&, abi::x86::VmRegs& regs) {
     if (HandleObj* o = get_handle(h, HandleKind::kBitmap); o && o->dib && o->dib->bits_va && o->dib->owns_bits) {
         vm_free(o->dib->bits_va);
     }
-    (void)close_handle(h);
+    constexpr uint64_t kGdiKinds = kind_bit(HandleKind::kBitmap) | kind_bit(HandleKind::kFont) |
+                                   kind_bit(HandleKind::kBrush) | kind_bit(HandleKind::kPen) |
+                                   kind_bit(HandleKind::kRegion) | kind_bit(HandleKind::kPalette);
+    (void)close_handle_kind(h, kGdiKinds);
     return 1u;
 }
 
@@ -1579,22 +1613,31 @@ void Win::present_gdi_bitmap(const GdiBitmap& src, int32_t dx, int32_t dy, int32
             }
         }
     } else if (src.bpp == 16u) {
+        if (_dd_lut555.empty()) {
+            _dd_lut555.resize(32768u);
+            for (uint32_t i = 0; i < 32768u; ++i) {
+                const uint32_t r5 = (i >> 10) & 0x1Fu, g5 = (i >> 5) & 0x1Fu, b5 = i & 0x1Fu;
+                _dd_lut555[i] = 0xFF000000u | (((r5 << 3) | (r5 >> 2)) << 16) | (((g5 << 3) | (g5 >> 2)) << 8) | ((b5 << 3) | (b5 >> 2));
+            }
+        }
+        const uint32_t* const lut = _dd_lut555.data();
         for (int32_t y = 0; y < ih; ++y) {
             const uint32_t ry = static_cast<uint32_t>(csy + y);
             const uint32_t src_row = src.top_down ? ry : (src.height - 1u - ry);
             const uint8_t* row = sp + static_cast<size_t>(src_row) * src.pitch + static_cast<size_t>(usx) * 2u;
             uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(cy0 + y) * _pic.width + ux0;
-            for (int32_t x = 0; x < iw; ++x) {
-                uint16_t p = 0;
-                memcpy(&p, row + static_cast<size_t>(x) * 2u, 2u);
-                const uint32_t r5 = (p >> 10) & 0x1Fu;
-                const uint32_t g5 = (p >> 5) & 0x1Fu;
-                const uint32_t b5 = p & 0x1Fu;
-                const uint32_t r = (r5 << 3) | (r5 >> 2);
-                const uint32_t g = (g5 << 3) | (g5 >> 2);
-                const uint32_t b = (b5 << 3) | (b5 >> 2);
-                const uint32_t px = 0xFF000000u | (r << 16) | (g << 8) | b;
-                dst[x] = is_srccopy ? px : apply_rop(dst[x], px);
+            if (is_srccopy) {
+                for (int32_t x = 0; x < iw; ++x) {
+                    uint16_t p = 0;
+                    memcpy(&p, row + static_cast<size_t>(x) * 2u, 2u);
+                    dst[x] = lut[p & 0x7FFFu];
+                }
+            } else {
+                for (int32_t x = 0; x < iw; ++x) {
+                    uint16_t p = 0;
+                    memcpy(&p, row + static_cast<size_t>(x) * 2u, 2u);
+                    dst[x] = apply_rop(dst[x], lut[p & 0x7FFFu]);
+                }
             }
         }
     } else if (src.bpp == 24u) {
@@ -1625,18 +1668,7 @@ void Win::present_gdi_bitmap(const GdiBitmap& src, int32_t dx, int32_t dy, int32
             }
         }
     }
-    if (_allow_window) {
-        if (!_window && Window::possible(_vm.ring())) {
-            _window = std::make_unique<Window>(_vm.ring(), "vrtl Win32");
-            full_dirty = true;
-        }
-        if (_window) {
-            if (!_window->shown()) full_dirty = true;
-            _window->show(_pic, false,
-                          full_dirty ? 0u : static_cast<uint32_t>(cy0),
-                          full_dirty ? ~0u : static_cast<uint32_t>(cy0 + ch));
-        }
-    }
+    present_pic_band(static_cast<uint32_t>(cy0), static_cast<uint32_t>(cy0 + ch), full_dirty);
 }
 
 void Win::present_gdi_bitmap_stretch(const GdiBitmap& src, int32_t dx, int32_t dy, int32_t dw, int32_t dh,
@@ -1728,18 +1760,8 @@ void Win::present_gdi_bitmap_stretch(const GdiBitmap& src, int32_t dx, int32_t d
             }
         }
     }
-    if (_allow_window) {
-        if (!_window && Window::possible(_vm.ring())) {
-            _window = std::make_unique<Window>(_vm.ring(), "vrtl Win32");
-            full_dirty = true;
-        }
-        if (_window) {
-            if (!_window->shown()) full_dirty = true;
-            _window->show(_pic, false,
-                          full_dirty ? 0u : static_cast<uint32_t>(static_cast<int64_t>(dy) + y_start),
-                          full_dirty ? ~0u : static_cast<uint32_t>(static_cast<int64_t>(dy) + y_end));
-        }
-    }
+    present_pic_band(static_cast<uint32_t>(static_cast<int64_t>(dy) + y_start),
+                     static_cast<uint32_t>(static_cast<int64_t>(dy) + y_end), full_dirty);
 }
 
 uint32_t Win::gdi_bit_blt(Machine&, abi::x86::VmRegs& regs) {

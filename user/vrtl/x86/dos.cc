@@ -384,6 +384,7 @@ void Dos::int21() {
         const uint32_t names[2] = {_vm.get<uint32_t>(block + 6u), _vm.get<uint32_t>(block + 10u)};
         if (const uint16_t error = execute(path, _vm.get<uint16_t>(block), arguments, al() == 0, block)) return fail(error);
         for (uint32_t i = 0; i < 2; ++i) { // the file names of its first arguments
+            if (names[i] == 0u || names[i] == 0xFFFFFFFFu) continue;
             const uint8_t* from = _vm.at(linear(static_cast<uint16_t>(names[i] >> 16), names[i]), 16);
             if (from) _vm.copy_to(linear(_psp, 0x5Cu + i * 16u), from, 16);
         }
@@ -634,7 +635,10 @@ void Dos::int21() {
         const uint8_t d = dl ? static_cast<uint8_t>(dl - 1u) : _cur_drive;
         if (d >= 26 || !_drives[d].mounted) return fail(kBadDrive);
         const std::string& cwd = _drives[d].cwd;
-        if (!_vm.copy_to(linear(_g->ds.selector, _g->rsi), cwd.c_str() + 1, cwd.size())) return fail(kDenied);
+        // Standard DOS AH=47h buffer is 64 bytes including NUL terminator.
+        const size_t n = cwd.size() > 1u ? cwd.size() - 1u : 0u;
+        if (n >= 64u) return fail(kDenied);
+        if (!_vm.copy_to(linear(_g->ds.selector, _g->rsi), cwd.c_str() + 1, n + 1u)) return fail(kDenied);
         return result(0x0100);
     }
     case 0x4E: return answer(find(true));
@@ -676,8 +680,10 @@ void Dos::int21() {
         if (!segment) return fail(kNoMemory);
         const uint32_t to = linear(segment, 0);
         for (uint32_t i = 0; i < bx; ++i) _vm.put(to + i, i < n ? _vm.get<uint8_t>(at + i) : static_cast<uint8_t>(0xFF));
+        const uint16_t old_seg = _vm.get<uint16_t>(linear(_psp, kPspTable) + 2u);
         const uint16_t table[2] = {0, segment};
         _vm.put(linear(_psp, kPspCount), bx), _vm.put(linear(_psp, kPspTable), table);
+        if (at != linear(_psp, kPspHandles) && old_seg != _psp) (void)release(old_seg);
         return set_flag(kEflagsCf, false);
     }
     case 0x68: return answer(file(bx) ? kOk : kBadHandle);

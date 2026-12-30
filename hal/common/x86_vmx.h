@@ -155,6 +155,7 @@ struct IntelVmx : Vmcs {
     uint32_t exit_ctls = 0, entry_ctls_32 = 0, entry_ctls_64 = 0;
     uint64_t ept_vpid_cap = 0;
     uint64_t cr0_fixed0 = 0, cr0_fixed1 = 0, cr4_fixed0 = 0, cr4_fixed1 = 0;
+    uint64_t allowed_cr4 = 0x7FFULL;
     uint64_t msr_bitmap_pa = 0;    // shared read-only MSR bitmap (intercepts syscall MSRs on 64-bit hosts)
     uint64_t msr_bitmap_lm_pa = 0; // shared read-only MSR bitmap (passes syscall MSR reads & KERNEL_GS_BASE through)
     uint64_t host_msrs[4]{};       // host STAR, LSTAR, CSTAR, SFMASK
@@ -281,6 +282,20 @@ struct IntelVmx : Vmcs {
         cr0_fixed1 = rdmsr(kMsrVmxCr0Fixed1);
         cr4_fixed0 = rdmsr(kMsrVmxCr4Fixed0);
         cr4_fixed1 = rdmsr(kMsrVmxCr4Fixed1);
+        allowed_cr4 = 0x7FFULL; // VME..OSXMMEXCPT (never allow unvirtualized PKE/LA57/CET/SMXE/VMXE)
+        if (host_xsave_mask != 0ULL) allowed_cr4 |= hw::kCr4Osxsave;
+        if (c & (1u << 17)) allowed_cr4 |= hw::kCr4Pcide;
+        uint32_t max_leaf = 0, l0b = 0, l0c = 0, l0d = 0;
+        cpuid(0u, max_leaf, l0b, l0c, l0d);
+        if (max_leaf >= 7u) {
+            uint32_t l7a = 0, l7b = 0, l7c = 0, l7d = 0;
+            cpuid(7u, l7a, l7b, l7c, l7d);
+            if (l7b & (1u << 0)) allowed_cr4 |= hw::kCr4Fsgsbase;
+            if (l7b & (1u << 7)) allowed_cr4 |= hw::kCr4Smep;
+            if (l7b & (1u << 20)) allowed_cr4 |= hw::kCr4Smap;
+            if (l7c & (1u << 2)) allowed_cr4 |= hw::kCr4Umip;
+        }
+        allowed_cr4 &= cr4_fixed1 & ~hw::kCr4Vmxe;
 
         uint32_t ea = 0, eb = 0, ec = 0, ed = 0;
         cpuid(0x80000000u, ea, eb, ec, ed);
@@ -643,10 +658,11 @@ struct IntelVmx : Vmcs {
             vcpu.cr0_shadow = cr0;
         }
         vmwrite(kVmcsGuestCr0, ((cr0 & ~(kCr0Cd | kCr0Nw)) | force1) & cr0_fixed1);
-        // Always intercept CR4.OSXSAVE transitions (both 0->1 and 1->0) so guest cannot
-        // toggle OSXSAVE behind our back to leak host XCR0 or corrupt AVX/AVX-512 state,
-        // and so run_current() can read (vcpu.cr4_shadow & kCr4Osxsave) without vmread.
-        const uint64_t c4_mask = vcpu.unpaged ? ~0ULL : shadowed ? (f4 | kPagingCr4 | hw::kCr4Osxsave) : (f4 | hw::kCr4Osxsave);
+        // Always intercept CR4.OSXSAVE and any unvirtualized CR4 bits (~allowed_cr4) so guests
+        // cannot toggle OSXSAVE or enable PKE/LA57/CET/SMXE behind our back.
+        const uint64_t dis_cr4 = ~allowed_cr4;
+        const uint64_t c4_mask = vcpu.unpaged ? ~0ULL : shadowed ? (f4 | kPagingCr4 | hw::kCr4Osxsave | dis_cr4)
+                                                                 : (f4 | hw::kCr4Osxsave | dis_cr4);
         if (!host_xsave_mask) cr4 &= ~hw::kCr4Osxsave;
         const uint64_t c4_shadow = cr4;
         if (c4_mask != vcpu.cr4_mask) {
@@ -974,7 +990,6 @@ struct IntelVmx : Vmcs {
         }
         const uint64_t new_cr0 = in.cr0 & ~(kCr0Cd | kCr0Nw);
         const uint64_t new_cr4 = host_xsave_mask ? in.cr4 : (in.cr4 & ~hw::kCr4Osxsave);
-        const uint64_t allowed_cr4 = cr4_fixed1 & ~(hw::kCr4Vmxe | (host_xsave_mask ? 0ULL : hw::kCr4Osxsave));
         constexpr uint64_t kAllowedEfer = hw::kEferSce | hw::kEferLme | hw::kEferLma | hw::kEferNxe;
         if ((new_cr0 >> 32) != 0 || (new_cr4 & ~allowed_cr4) != 0 || (in.efer & ~kAllowedEfer) != 0) return false;
         if ((new_cr0 & hw::kCr0Pg) && !(new_cr0 & hw::kCr0Pe)) return false;
@@ -1117,6 +1132,11 @@ struct IntelVmx : Vmcs {
         return true;
     }
 
+    bool guest_irq_enabled(Vcpu& vcpu, uint32_t cpu, uint64_t& cpu_loaded_pa) {
+        if (!load_vmcs(vcpu, cpu, cpu_loaded_pa)) return true;
+        return (guest_rflags(vcpu) & hw::kEflagsIf) != 0ULL;
+    }
+
 private:
     bool guest_read_phys(const Vm& vm, uint64_t gpa, void* dst, size_t n) const {
         auto* out = static_cast<uint8_t*>(dst);
@@ -1252,11 +1272,13 @@ private:
             vcpu.lapic.wait_for_sipi = true;
             vcpu.pending = 0;
             vcpu.pending_nmi = false;
+            vcpu.guest_xcr0 = 1ULL;
             vcpu.mmio_cached_len = 0;
             vcpu.pending_mmio.valid = false;
         }
         if (__builtin_expect(__atomic_load_n(&vcpu.lapic.pending_sipi, __ATOMIC_RELAXED) != 0u, 0)) {
-            if (const uint32_t sipi = __atomic_exchange_n(&vcpu.lapic.pending_sipi, 0u, __ATOMIC_ACQ_REL); sipi != 0u) {
+            const uint32_t sipi = __atomic_exchange_n(&vcpu.lapic.pending_sipi, 0u, __ATOMIC_ACQ_REL);
+            if (sipi != 0u && vcpu.lapic.wait_for_sipi) {
                 const uint32_t vec = sipi & 0xFFu;
                 vcpu.lapic.wait_for_sipi = false;
                 vmwrite(kVmcsGuestCsSel, vec << 8); vmwrite(kVmcsGuestCsBase, static_cast<uint64_t>(vec) << 12);
@@ -1266,12 +1288,20 @@ private:
                     vmwrite(kVmcsGuestEsSel + i * 2u, 0); vmwrite(kVmcsGuestEsBase + i * 2u, 0);
                     vmwrite(kVmcsGuestEsLim + i * 2u, 0xFFFFu); vmwrite(kVmcsGuestEsAr + i * 2u, 0x93u);
                 }
+                vmwrite(kVmcsGuestLdtrSel, 0); vmwrite(kVmcsGuestLdtrBase, 0);
+                vmwrite(kVmcsGuestLdtrLim, 0xFFFFu); vmwrite(kVmcsGuestLdtrAr, 0x82u);
+                vmwrite(kVmcsGuestTrSel, 0); vmwrite(kVmcsGuestTrBase, 0);
+                vmwrite(kVmcsGuestTrLim, 0xFFFFu); vmwrite(kVmcsGuestTrAr, 0x8Bu);
                 vmwrite(kVmcsGuestGdtrBase, 0); vmwrite(kVmcsGuestGdtrLim, 0xFFFFu);
                 vmwrite(kVmcsGuestIdtrBase, 0); vmwrite(kVmcsGuestIdtrLim, 0xFFFFu);
+                vmwrite(kVmcsGuestDr7, 0x400u);
                 vmwrite(kVmcsGuestRip, 0);
                 vmwrite(kVmcsGuestRsp, 0);
                 vmwrite(kVmcsGuestIntState, 0);
                 vcpu.regs = VmxGuestRegs{};
+                vcpu.cr2 = 0;
+                vcpu.cr2_dirty = false;
+                vcpu.guest_xcr0 = 1ULL;
                 vcpu.pending = 0;
                 vcpu.pending_nmi = false;
                 vcpu.sti_shadow = false;
@@ -1477,7 +1507,7 @@ private:
                 vcpu.pending_nmi = true;
             } else {
                 if (vcpu.pending != 0 || ((io->event & 0x700u) == 0 && !irq_ready(vcpu))) {
-                    if (irqchip) __atomic_store_n(&vcpu.lapic.in_guest, 0u, __ATOMIC_SEQ_CST);
+                    if (irqchip) __atomic_store_n(&vcpu.lapic.in_guest, 0u, __ATOMIC_RELEASE);
                     return false;
                 }
                 vcpu.pending = (io->event & kEventMask) | (static_cast<uint64_t>(io->event_error) << 32);
@@ -1698,7 +1728,7 @@ private:
             }
         }
         if (entered && !vcpu.cr2_dirty) vcpu.cr2 = read_cr2();
-        if (irqchip) __atomic_store_n(&vcpu.lapic.in_guest, 0u, __ATOMIC_SEQ_CST);
+        if (irqchip) __atomic_store_n(&vcpu.lapic.in_guest, 0u, __ATOMIC_RELEASE);
         if (dr_loaded) {
             save_dr(vcpu.dr, vcpu.dr6);
             load_dr(host_dr, host_dr6);
@@ -1964,12 +1994,6 @@ private:
                                              static_cast<uint32_t>(vcpu.regs.rdx), static_cast<uint32_t>(vcpu.regs.rsi));
                 vcpu.regs.rax = 0;
                 (void)finish_insn(ec);
-                const int32_t eoi_vec = vcpu.lapic.take_level_eoi();
-                if (eoi_vec >= 0) {
-                    out->reason = abi::kVmExitEoi;
-                    out->mmio_gpa = static_cast<uint64_t>(eoi_vec);
-                    return false;
-                }
                 return true;
             }
             out->reason = abi::kVmExitVmmcall;
@@ -2089,12 +2113,6 @@ private:
                 vpids.tsc_aux = val;
                 vpids.tsc_aux_dirty = (val != host_tsc_aux);
                 (void)finish_insn(ec);
-                const int32_t eoi_vec = vcpu.lapic.take_level_eoi();
-                if (eoi_vec >= 0) {
-                    out->reason = abi::kVmExitEoi;
-                    out->mmio_gpa = static_cast<uint64_t>(eoi_vec);
-                    return false;
-                }
                 return true;
             }
             if constexpr (kHost64) {
@@ -2230,7 +2248,6 @@ private:
             }
             cr3 = v & ~(1ULL << 63);
         } else if (cr == 4u) {
-            const uint64_t allowed_cr4 = cr4_fixed1 & ~(hw::kCr4Vmxe | (host_xsave_mask ? 0ULL : hw::kCr4Osxsave));
             if ((v & ~allowed_cr4) != 0 ||
                 ((v & hw::kCr4Pcide) && !(efer & hw::kEferLma)) ||
                 ((v & hw::kCr4Pcide) && !(old_cr4 & hw::kCr4Pcide) && (cr3 & 0xFFFu) != 0) ||

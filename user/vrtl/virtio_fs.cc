@@ -246,6 +246,16 @@ void VirtioFs::clear_dax() {
     }
 }
 
+void VirtioFs::bar_mapped(uint64_t mem_base, uint32_t port_base, uint64_t shm_base) {
+    VirtioWorkers::bar_mapped(mem_base, port_base, shm_base);
+    bool need_clear = false;
+    {
+        Guard guard(_dax_mutex);
+        need_clear = _dax_has_maps && shm_base != _dax_mapped_gpa;
+    }
+    if (need_clear) clear_dax();
+}
+
 int VirtioFs::setup_mapping(const FuseInHeader& h, const Chain& chain) {
     const uint64_t dax_gpa = shm_bar();
     const uint64_t dax_len = shm_size();
@@ -301,6 +311,7 @@ int VirtioFs::remove_mapping(const Chain& chain) {
     constexpr uint32_t kMaxRemove = 1024u;
     const uint32_t count = in.count < kMaxRemove ? in.count : kMaxRemove;
     Guard guard(_dax_mutex);
+    if (!_dax_has_maps || !_dax_mapped_gpa || _dax_mapped_gpa != dax_gpa) return 0;
     if (_dax_mem.host && !_dax_ring_ready) {
         usr::ring_init(_dax_ring);
         _dax_ring_ready = true;
@@ -310,7 +321,7 @@ int VirtioFs::remove_mapping(const Chain& chain) {
         if (!chain.get(at, one)) return EINVAL;
         if (one.len == 0u || (one.moffset & (kPage - 1u)) != 0u || (one.len & (kPage - 1u)) != 0u) continue;
         if (one.moffset >= dax_len || one.len > dax_len - one.moffset) continue;
-        (void)_vm.unmap(dax_gpa + one.moffset, one.len);
+        (void)_vm.unmap(_dax_mapped_gpa + one.moffset, one.len);
         if (_dax_mem.host) _vm.give_back(_dax_ring, _dax_mem.host + static_cast<size_t>(one.moffset), one.len);
     }
     return 0;

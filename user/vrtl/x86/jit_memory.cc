@@ -391,7 +391,7 @@ Value Lowering::cached_addr(const Insn& in, uint32_t bytes, bool write) {
     const Value bv = in.base != kNoReg ? gpr(in.base) : nullptr;
     const Value iv = in.index != kNoReg ? gpr(in.index) : nullptr;
     const int64_t disp = in.disp;
-    const bool hoist_seg_ok = in.seg == kSs || (!real16 && !direct32_nobail && in.seg == kDs);
+    const bool hoist_seg_ok = in.seg == kSs || (!direct32_nobail && in.seg == kDs);
     if (_num_hoisted && !_env.no_hoist && in.base != kNoReg && hoist_seg_ok && (!real16 || in.index == kNoReg)) {
         const uint32_t idx_max = in.index == kNoReg ? 0u : max_u8(iv, _b.wide);
         if (idx_max <= 255u && in.scale <= 3) {
@@ -399,6 +399,7 @@ Value Lowering::cached_addr(const Insn& in, uint32_t bytes, bool write) {
             for (uint32_t h = 0; h < _num_hoisted; ++h) {
                 const HoistedBase& hb = _hoisted[h];
                 if (write && !hb.write) continue;
+                if (real16 && hb.seg != static_cast<uint8_t>(in.seg)) continue;
                 const int64_t rel_disp = disp - hb.disp;
                 if (hb.host && hb.base_reg == in.base && !(_env.dirty >> hb.base_reg & 1u) && rel_disp >= 0 &&
                     static_cast<uint64_t>(rel_disp) + need <= hb.span) {

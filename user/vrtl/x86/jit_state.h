@@ -20,7 +20,8 @@ struct Region;
 enum class FlagOp : uint8_t { kNone, kAdd, kSub, kLogic, kInc, kDec, kShl, kShr, kSar, kShld, kShrd, kProduct };
 
 struct JitState {
-    static constexpr uint32_t kPageShift = 12, kLines = 2048, kLines64 = 4096, kNoPage = 0xFFFFFFFFu, kDispatchShift = 12, kDispatchSize = 1u << kDispatchShift;
+    static constexpr uint32_t kPageShift = 12, kLines = 2048, kLines64 = 4096, kNoPage = 0xFFFFFFFFu;
+    static constexpr uint32_t kDispatchShift = sizeof(uintptr_t) == 8 ? 13u : 12u, kDispatchSize = 1u << kDispatchShift;
     static constexpr uint64_t kNoPage64 = ~uint64_t{0};
     static constexpr uint32_t line_index(uint32_t tag) { return (tag >> kPageShift) & (kLines - 1u); }
     static constexpr uint32_t line64_index(uint64_t tag) { return static_cast<uint32_t>((tag >> kPageShift) & (kLines64 - 1u)); }

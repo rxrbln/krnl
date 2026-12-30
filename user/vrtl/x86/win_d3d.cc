@@ -206,6 +206,7 @@ Mat4 mul_mat4_d3d(const Mat4& a, const Mat4& b) {
 uint32_t fvf_vertex_stride(uint32_t fvf) {
     uint32_t sz = 0u;
     const uint32_t pos = fvf & kFvfPositionMask;
+    if (pos == 0u) return 0u;
     if (pos == kFvfXyz) sz += 12u;
     else if (pos == kFvfXyzRhw) sz += 16u;
     else if (pos >= 0x0006u) sz += 12u + ((pos - 0x0004u) / 2u) * 4u;
@@ -1471,6 +1472,7 @@ void emit_d3d_vertices(Win& win, Win::D3dState& st, uint32_t gl_w, uint32_t gl_h
                        uint32_t vcount, const uint16_t* indices, uint32_t icount) {
     if (!vbase || !stride) return;
     const uint32_t pos_type = fvf & kFvfPositionMask;
+    if (pos_type == 0u) return;
     const bool is_rhw = (pos_type == kFvfXyzRhw);
     const bool has_norm = !is_rhw && ((fvf & kFvfNormal) != 0u);
     const bool has_diff = (fvf & kFvfDiffuse) != 0u;
@@ -1484,6 +1486,9 @@ void emit_d3d_vertices(Win& win, Win::D3dState& st, uint32_t gl_w, uint32_t gl_h
     if (fvf & kFvfDiffuse)  { off_diff = off; off += 4u; }
     if (fvf & kFvfSpecular) { off += 4u; }
     if (ntex > 0u)          { off_tex0 = off; }
+    const uint32_t tex0_bytes_chk = (((fvf >> 16u) & 3u) == 3u) ? 4u : 8u;
+    if ((is_rhw ? 16u : 12u) > stride || (has_norm && off_norm + 12u > stride) ||
+        (has_diff && off_diff + 4u > stride) || (ntex > 0u && off_tex0 + tex0_bytes_chk > stride)) return;
 
     // Bind active stage-0 texture and filter/wrap parameters
     const bool tex_on = st.tex_handle[0] != 0u && st.tss[0][kTssColorOp] != 1u && ntex > 0u;
@@ -1773,31 +1778,34 @@ uint32_t Win::d3d_dev_draw_prim_strided(Machine&, abi::x86::VmRegs& regs) {
     if (!sva || !vcount || !gptr(sva, 32u)) return kD3dOk;
     const uint32_t pos_va = rd32(sva + 0u), pos_st = rd32(sva + 4u);
     if (!pos_va || !pos_st) return kD3dOk;
+    const uint32_t pos_type = fvf & kFvfPositionMask;
     const uint32_t stride = fvf_vertex_stride(fvf);
-    if (!stride || static_cast<uint64_t>(vcount) * stride > 16u * 1024u * 1024u) return kD3dOk;
+    if (!pos_type || !stride || static_cast<uint64_t>(vcount) * stride > 16u * 1024u * 1024u) return kD3dOk;
     std::vector<uint8_t> packed(static_cast<size_t>(vcount) * stride, 0u);
-    const bool is_rhw = ((fvf & kFvfPositionMask) == kFvfXyzRhw);
-    const uint32_t pos_sz = is_rhw ? 16u : 12u;
+    const bool is_rhw = (pos_type == kFvfXyzRhw);
+    const uint32_t pos_sz = is_rhw ? 16u : (pos_type >= 0x0006u ? 12u + ((pos_type - 0x0004u) / 2u) * 4u : 12u);
+    const uint32_t tex0_bytes = (((fvf >> 16u) & 3u) == 3u) ? 4u : 8u;
     const uint32_t nrm_va = rd32(sva + 8u),  nrm_st = rd32(sva + 12u);
     const uint32_t dif_va = rd32(sva + 16u), dif_st = rd32(sva + 20u);
     const uint32_t t0_va  = gptr(sva, 40u) ? rd32(sva + 32u) : 0u;
     const uint32_t t0_st  = gptr(sva, 40u) ? rd32(sva + 36u) : 0u;
+    auto copy_field = [&](uint8_t* dst, uint32_t o, uint32_t base_va, uint32_t st, uint32_t idx, uint32_t sz) {
+        if (!base_va || o + sz > stride) return;
+        const uint64_t addr = static_cast<uint64_t>(base_va) + static_cast<uint64_t>(idx) * st;
+        if (addr > 0xFFFFFFFFull) return;
+        if (const uint8_t* p = gptr(static_cast<uint32_t>(addr), sz)) memcpy(dst + o, p, sz);
+    };
     for (uint32_t i = 0; i < vcount; ++i) {
         uint8_t* dst = packed.data() + static_cast<size_t>(i) * stride;
         uint32_t o = 0u;
-        if (const uint8_t* p = gptr(pos_va + i * pos_st, pos_sz)) memcpy(dst + o, p, pos_sz);
+        copy_field(dst, o, pos_va, pos_st, i, pos_sz);
         o += pos_sz;
-        if (fvf & kFvfNormal) {
-            if (nrm_va) if (const uint8_t* p = gptr(nrm_va + i * nrm_st, 12u)) memcpy(dst + o, p, 12u);
-            o += 12u;
-        }
-        if (fvf & kFvfDiffuse) {
-            if (dif_va) if (const uint8_t* p = gptr(dif_va + i * dif_st, 4u)) memcpy(dst + o, p, 4u);
-            o += 4u;
-        }
-        if (fvf & kFvfSpecular) o += 4u;
-        if (((fvf & kFvfTexCountMask) >> kFvfTexCountShift) > 0u && t0_va) {
-            if (const uint8_t* p = gptr(t0_va + i * t0_st, 8u)) memcpy(dst + o, p, 8u);
+        if (fvf & kFvfNormal)   { copy_field(dst, o, nrm_va, nrm_st, i, 12u); o += 12u; }
+        if (fvf & 0x0020u)      { o += 4u; }
+        if (fvf & kFvfDiffuse)  { copy_field(dst, o, dif_va, dif_st, i, 4u);  o += 4u; }
+        if (fvf & kFvfSpecular) { o += 4u; }
+        if (((fvf & kFvfTexCountMask) >> kFvfTexCountShift) > 0u) {
+            copy_field(dst, o, t0_va, t0_st, i, tex0_bytes);
         }
     }
     emit_d3d_vertices(*this, *_d3d, _gl_width, _gl_height, pt, fvf, packed.data(), stride, vcount, nullptr, 0u);
@@ -1819,31 +1827,34 @@ uint32_t Win::d3d_dev_draw_indexed_prim_strided(Machine& m, abi::x86::VmRegs& re
     if (!ip) return kD3dErrInvalid;
     const uint32_t pos_va = rd32(sva + 0u), pos_st = rd32(sva + 4u);
     if (!pos_va || !pos_st) return kD3dOk;
+    const uint32_t pos_type = fvf & kFvfPositionMask;
     const uint32_t stride = fvf_vertex_stride(fvf);
-    if (!stride || static_cast<uint64_t>(vcount) * stride > 16u * 1024u * 1024u) return kD3dOk;
+    if (!pos_type || !stride || static_cast<uint64_t>(vcount) * stride > 16u * 1024u * 1024u) return kD3dOk;
     std::vector<uint8_t> packed(static_cast<size_t>(vcount) * stride, 0u);
-    const bool is_rhw = ((fvf & kFvfPositionMask) == kFvfXyzRhw);
-    const uint32_t pos_sz = is_rhw ? 16u : 12u;
+    const bool is_rhw = (pos_type == kFvfXyzRhw);
+    const uint32_t pos_sz = is_rhw ? 16u : (pos_type >= 0x0006u ? 12u + ((pos_type - 0x0004u) / 2u) * 4u : 12u);
+    const uint32_t tex0_bytes = (((fvf >> 16u) & 3u) == 3u) ? 4u : 8u;
     const uint32_t nrm_va = rd32(sva + 8u),  nrm_st = rd32(sva + 12u);
     const uint32_t dif_va = rd32(sva + 16u), dif_st = rd32(sva + 20u);
     const uint32_t t0_va  = gptr(sva, 40u) ? rd32(sva + 32u) : 0u;
     const uint32_t t0_st  = gptr(sva, 40u) ? rd32(sva + 36u) : 0u;
+    auto copy_field = [&](uint8_t* dst, uint32_t o, uint32_t base_va, uint32_t st, uint32_t idx, uint32_t sz) {
+        if (!base_va || o + sz > stride) return;
+        const uint64_t addr = static_cast<uint64_t>(base_va) + static_cast<uint64_t>(idx) * st;
+        if (addr > 0xFFFFFFFFull) return;
+        if (const uint8_t* p = gptr(static_cast<uint32_t>(addr), sz)) memcpy(dst + o, p, sz);
+    };
     for (uint32_t i = 0; i < vcount; ++i) {
         uint8_t* dst = packed.data() + static_cast<size_t>(i) * stride;
         uint32_t o = 0u;
-        if (const uint8_t* p = gptr(pos_va + i * pos_st, pos_sz)) memcpy(dst + o, p, pos_sz);
+        copy_field(dst, o, pos_va, pos_st, i, pos_sz);
         o += pos_sz;
-        if (fvf & kFvfNormal) {
-            if (nrm_va) if (const uint8_t* p = gptr(nrm_va + i * nrm_st, 12u)) memcpy(dst + o, p, 12u);
-            o += 12u;
-        }
-        if (fvf & kFvfDiffuse) {
-            if (dif_va) if (const uint8_t* p = gptr(dif_va + i * dif_st, 4u)) memcpy(dst + o, p, 4u);
-            o += 4u;
-        }
-        if (fvf & kFvfSpecular) o += 4u;
-        if (((fvf & kFvfTexCountMask) >> kFvfTexCountShift) > 0u && t0_va) {
-            if (const uint8_t* p = gptr(t0_va + i * t0_st, 8u)) memcpy(dst + o, p, 8u);
+        if (fvf & kFvfNormal)   { copy_field(dst, o, nrm_va, nrm_st, i, 12u); o += 12u; }
+        if (fvf & 0x0020u)      { o += 4u; }
+        if (fvf & kFvfDiffuse)  { copy_field(dst, o, dif_va, dif_st, i, 4u);  o += 4u; }
+        if (fvf & kFvfSpecular) { o += 4u; }
+        if (((fvf & kFvfTexCountMask) >> kFvfTexCountShift) > 0u) {
+            copy_field(dst, o, t0_va, t0_st, i, tex0_bytes);
         }
     }
     (void)m;

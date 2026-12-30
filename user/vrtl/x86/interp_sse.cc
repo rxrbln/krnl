@@ -266,6 +266,7 @@ bool Interpreter::step_sse(const Insn& in) {
         store(linear(in.seg, offset(in), 8, true), 8, _sse.xmm[r][0]);
         break;
     case 0x14: case 0x15: { // UNPCKLPS/D, UNPCKHPS/D
+        if (f2 || f3) return false;
         const Xmm a = rd_xmm(r), b = ld128();
         if (!_ok) return false;
         Xmm d{};
@@ -335,6 +336,7 @@ bool Interpreter::step_sse(const Insn& in) {
         break;
     }
     case 0x2E: case 0x2F: { // UCOMISS/D, COMISS/D
+        if (f2 || f3) return false;
         double a = 0, b = 0;
         const Xmm xa = rd_xmm(r);
         if (p66) {
@@ -417,6 +419,7 @@ bool Interpreter::step_sse(const Insn& in) {
         break;
     }
     case 0x54: case 0x55: case 0x56: case 0x57: { // AND / ANDN / OR / XOR PS/PD
+        if (f2 || f3) return false;
         Xmm a = rd_xmm(r);
         const Xmm b = ld128();
         if (!_ok) return false;
@@ -485,6 +488,7 @@ bool Interpreter::step_sse(const Insn& in) {
         break;
     }
     case 0x5B: { // CVTDQ2PS / CVTPS2DQ / CVTTPS2DQ
+        if (f2) return false;
         const Xmm s = ld128();
         if (!_ok) return false;
         Xmm d{};
@@ -698,6 +702,7 @@ bool Interpreter::step_sse(const Insn& in) {
         break;
     }
     case 0xC6: { // SHUFPS / SHUFPD
+        if (f2 || f3) return false;
         const Xmm a = rd_xmm(r), b = ld128();
         if (!_ok) return false;
         Xmm d{};

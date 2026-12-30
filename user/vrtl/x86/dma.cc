@@ -88,7 +88,8 @@ uint32_t Dma::move(uint32_t channel, uint8_t* bytes, uint32_t units, uint8_t dir
             else __builtin_memset(bytes, 0xFF, chunk_bytes);
             bytes += chunk_bytes;
         } else {
-            if (memory) __builtin_memcpy(memory, bytes, chunk_bytes);
+            if (memory && !(_vm.has_shown() && _vm.is_readonly_shown(gpa, chunk_bytes)))
+                __builtin_memcpy(memory, bytes, chunk_bytes);
             bytes += chunk_bytes;
         }
         ch.address = static_cast<uint16_t>(down ? ch.address - 1u : ch.address + chunk);

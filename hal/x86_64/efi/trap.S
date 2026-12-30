@@ -974,8 +974,8 @@ hal_user32_enter:
     pushfq
     cli
 
+    movq %r8,  %gs:40          /* Cpu::user32_host_cr3 (store BEFORE host_rsp!) */
     movq %rsp, %gs:32          /* Cpu::user32_host_rsp */
-    movq %r8,  %gs:40          /* Cpu::user32_host_cr3 */
 
     /* Jump into higher-half direct-map alias before switching CR3 away from the low identity map. */
     movabs $0xFFFF800000000000, %r10
@@ -1052,6 +1052,20 @@ hal_user32_trap_common:
     jae .Luser32_r0_noswap
     swapgs
 .Luser32_r0_noswap:
+    cmpq $0, %gs:32            /* inside hal_user32_enter? */
+    jne .Luser32_r0_inside
+    /* Ring-0 trap outside hal_user32_enter: already on host CR3 & kernel stack. */
+    cmpq $2, 8(%rsp)           /* NMI? Resume Ring-0 & unblock NMI latch cleanly */
+    je .Luser32_r0_outside_nmi
+.Luser32_r0_fatal_halt:
+    cli
+    hlt
+    jmp .Luser32_r0_fatal_halt
+.Luser32_r0_outside_nmi:
+    popq %rax
+    addq $16, %rsp             /* pop u32_vec + error_code */
+    iretq
+.Luser32_r0_inside:
     popq %rax
     movq (%rsp), %r8           /* pushed u32_vec */
     mov $0x10, %ax

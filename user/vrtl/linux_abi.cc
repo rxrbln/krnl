@@ -808,6 +808,9 @@ int64_t LinuxAbi::sys_close(int gfd) {
         if (it->second.dir) closedir(static_cast<DIR*>(it->second.dir));
         _dirs.erase(it);
     }
+    for (EpollInst& ep : _epolls) {
+        if (ep.used) ep.entries.erase(gfd);
+    }
     if (const auto it = _eventfd_map.find(gfd); it != _eventfd_map.end()) {
         const size_t idx = it->second;
         _eventfd_map.erase(it);
@@ -1108,6 +1111,7 @@ int64_t LinuxAbi::sys_select(int nfds, uint64_t r_va, uint64_t w_va, uint64_t e_
     if ((r_va && nbytes && !rb) || (w_va && nbytes && !wb) || (e_va && nbytes && !eb)) return -EFAULT;
     std::vector<pollfd> pfds;
     std::vector<int> gfds;
+    bool has_immediate = false;
     for (int fd = 0; fd < nfds; ++fd) {
         const uint8_t mask = static_cast<uint8_t>(1u << (fd & 7));
         const size_t idx = static_cast<size_t>(fd >> 3);
@@ -1120,17 +1124,31 @@ int64_t LinuxAbi::sys_select(int nfds, uint64_t r_va, uint64_t w_va, uint64_t e_
         if (!ev) continue;
         const int hfd = to_host_fd(fd);
         if (hfd < 0) return -EBADF;
+        if (ev & POLLOUT) {
+            if (const auto eit = _eventfd_map.find(fd); eit != _eventfd_map.end() &&
+                eit->second < _eventfds.size() && _eventfds[eit->second].used &&
+                _eventfds[eit->second].counter < UINT64_MAX - 1u) {
+                has_immediate = true;
+            }
+        }
         pfds.push_back({hfd, ev, 0});
         gfds.push_back(fd);
     }
-    const int64_t rc = poll_with_timers(pfds.empty() ? nullptr : pfds.data(), gfds.empty() ? nullptr : gfds.data(), pfds.size(), timeout, false);
+    const int64_t rc = poll_with_timers(pfds.empty() ? nullptr : pfds.data(), gfds.empty() ? nullptr : gfds.data(), pfds.size(), has_immediate ? 0 : timeout, false);
     if (rc < 0) return rc;
     if (rb) memset(rb, 0, nbytes);
     if (wb) memset(wb, 0, nbytes);
     if (eb) memset(eb, 0, nbytes);
     int total = 0;
     for (size_t i = 0; i < pfds.size(); ++i) {
-        const short rev = pfds[i].revents;
+        short rev = pfds[i].revents;
+        if (pfds[i].events & POLLOUT) {
+            if (const auto eit = _eventfd_map.find(gfds[i]); eit != _eventfd_map.end() &&
+                eit->second < _eventfds.size() && _eventfds[eit->second].used &&
+                _eventfds[eit->second].counter < UINT64_MAX - 1u) {
+                rev |= POLLOUT;
+            }
+        }
         const uint8_t mask = static_cast<uint8_t>(1u << (gfds[i] & 7));
         const size_t idx = static_cast<size_t>(gfds[i] >> 3);
         short rmask = POLLIN | POLLHUP;
@@ -2215,7 +2233,8 @@ bool LinuxAbi::load(LinuxArch arch, const char* path, int argc, char* const* arg
     uint64_t entry = main_elf.entry, interp_base = 0;
     uint32_t entry_flags = main_elf.elf_flags;
     if (!main_elf.interp.empty()) {
-        const uint64_t ihint = _arena_size >= (256ull << 20) ? 0x10000000ull : 0x02000000ull;
+        uint64_t ihint = _arena_size >= (256ull << 20) ? 0x10000000ull : 0x02000000ull;
+        if (main_elf.max_va > ihint) ihint = (main_elf.max_va + (16ull << 20) + 0xFFFull) & ~0xFFFull;
         bool loaded_interp = false;
         if (!_sysroot.empty()) {
             ResolvedSysroot res;
@@ -2232,6 +2251,10 @@ bool LinuxAbi::load(LinuxArch arch, const char* path, int argc, char* const* arg
         }
         if (!loaded_interp) {
             fprintf(stderr, "vrtl: failed to load ELF interpreter %s (set VRTL_SYSROOT or --sysroot)\n", main_elf.interp.c_str());
+            return false;
+        }
+        if (interp_elf.min_va < main_elf.max_va && main_elf.min_va < interp_elf.max_va) {
+            fprintf(stderr, "vrtl: ELF interpreter overlaps main binary\n");
             return false;
         }
         entry = interp_elf.entry;
@@ -2255,6 +2278,7 @@ bool LinuxAbi::load(LinuxArch arch, const char* path, int argc, char* const* arg
     if (stack_top <= stk_size + kPage) return false;
     _mmap_top = _mmap_hi = _mmap_touched = page_down(stack_top - stk_size - kPage);
     _brk_limit = _mmap_top > (16ull << 20) ? _mmap_top - (16ull << 20) : _mmap_top;
+    if (interp_elf.min_va > _brk_start && interp_elf.min_va < _brk_limit) _brk_limit = page_down(interp_elf.min_va);
     if (_brk_start > _brk_limit) return false;
 
     uint64_t sp = stack_top & ~15ull;
@@ -2431,28 +2455,45 @@ int64_t LinuxAbi::sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int
     const bool shared = !anon && (flags & kLinuxMapShared) != 0;
     int hfd = -1;
     int sh_fd = -1;
+    bool fd_writable = false;
     if (!anon) {
         if ((off & (kPage - 1u)) != 0 || off > static_cast<uint64_t>(INT64_MAX) - len) return -EINVAL;
         hfd = to_host_fd(fd);
         if (hfd < 0) return -EBADF;
+        struct stat st{};
+        if (fstat(hfd, &st) != 0) return ret_errno(-1);
+        if (!S_ISREG(st.st_mode)) return -ENODEV;
+        const int fl = fcntl(hfd, F_GETFL);
+        if (fl < 0) return ret_errno(-1);
+        const int acc = fl & O_ACCMODE;
+        if (acc == O_WRONLY) return -EACCES;
+        fd_writable = (acc == O_RDWR);
         if (shared) {
+            if ((prot & 2) && !fd_writable) return -EACCES;
+            constexpr size_t kMaxSharedMaps = 256u;
+            if (_shared_maps.size() >= kMaxSharedMaps) return -ENOMEM;
             sh_fd = dup_cloexec(hfd);
             if (sh_fd < 0) return ret_errno(sh_fd);
         }
     }
     uint64_t va = 0;
     bool fresh_zero = false;
-    if (fixed && addr) {
+    if (fixed) {
         if (!_mode64) addr &= 0xFFFFFFFFu;
+        if (!addr) {
+            if (sh_fd >= 0) close(sh_fd);
+            return -EPERM;
+        }
         if (addr & (kPage - 1u)) {
             if (sh_fd >= 0) close(sh_fd);
             return -EINVAL;
         }
         va = addr;
-        if (!va || va > _arena_size || span > _arena_size - va) {
+        if (va > _arena_size || span > _arena_size - va) {
             if (sh_fd >= 0) close(sh_fd);
             return -ENOMEM;
         }
+        if (va < _mmap_touched) _mmap_touched = va;
         unmap_shared_overlap(va, va + span);
         claim_free_map_overlap(va, va + span);
         if (unmap_exec_overlap(va, va + span)) _code_dirty = true, _dirty_exec.push_back({va, va + span});
@@ -2490,11 +2531,17 @@ int64_t LinuxAbi::sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int
         size_t done = 0;
         while (done < len) {
             const ssize_t r = pread(hfd, dst + done, static_cast<size_t>(len - done), static_cast<off_t>(off + done));
-            if (r <= 0) break;
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                const int64_t err = ret_errno(-1);
+                if (sh_fd >= 0) close(sh_fd);
+                return err;
+            }
+            if (r == 0) break;
             done += static_cast<size_t>(r);
         }
     }
-    if (sh_fd >= 0) _shared_maps.push_back(SharedMap{va, va + span, va + len, off, sh_fd, (prot & 2) != 0});
+    if (sh_fd >= 0) _shared_maps.push_back(SharedMap{va, va + span, va + len, off, sh_fd, (prot & 2) != 0, fd_writable});
     if (prot & 4) {
         note_exec_map(va, va + span);
         _code_dirty = true;
@@ -2506,15 +2553,17 @@ int64_t LinuxAbi::sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int
 int64_t LinuxAbi::sys_munmap(uint64_t addr, uint64_t len) {
     if (!len) return -EINVAL;
     if (!_mode64) addr &= 0xFFFFFFFFu;
+    if (addr & (kPage - 1u)) return -EINVAL;
     uint64_t end = 0;
     const uint64_t start = page_down(addr);
     if (addr > ~uint64_t{0} - len || !page_up_checked(addr + len, end) || start >= _arena_size || end > _arena_size) return -EINVAL;
     unmap_shared_overlap(start, end);
     if (unmap_exec_overlap(start, end)) _code_dirty = true, _dirty_exec.push_back({start, end});
-    if (start >= _mmap_top && end <= _mmap_hi && start < end) {
 #if defined(__linux__) && defined(MADV_DONTNEED)
-        if (_arena_mmap) (void)madvise(_host_base + static_cast<uintptr_t>(start), static_cast<size_t>(end - start), MADV_DONTNEED);
+    if (_arena_mmap && start >= kPage && end <= _mmap_hi && start < end)
+        (void)madvise(_host_base + static_cast<uintptr_t>(start), static_cast<size_t>(end - start), MADV_DONTNEED);
 #endif
+    if (start >= _mmap_top && end <= _mmap_hi && start < end) {
         _free_maps.push_back({start, end});
         // Coalesce adjacent freed regions so repeated mmap/munmap doesn't fragment the arena.
         for (size_t i = _free_maps.size(); i > 1; --i) {
@@ -2544,12 +2593,15 @@ int64_t LinuxAbi::sys_msync(uint64_t addr, uint64_t len, int flags) {
 }
 
 int64_t LinuxAbi::sys_mprotect(uint64_t addr, uint64_t len, int prot) {
-    if (!len) return 0;
     if (!_mode64) addr &= 0xFFFFFFFFu;
+    if (addr & (kPage - 1u)) return -EINVAL;
+    if (!len) return 0;
     uint64_t end = 0;
     const uint64_t start = page_down(addr);
     if (addr > ~uint64_t{0} - len || !page_up_checked(addr + len, end) || end > _arena_size) return -ENOMEM;
     if (prot & 2) {
+        for (const SharedMap& m : _shared_maps)
+            if (m.end > start && m.start < end && !m.fd_writable) return -EACCES;
         for (SharedMap& m : _shared_maps)
             if (m.end > start && m.start < end) m.writable = true;
     }
@@ -2563,24 +2615,33 @@ int64_t LinuxAbi::sys_mprotect(uint64_t addr, uint64_t len, int prot) {
 
 int64_t LinuxAbi::sys_mremap(uint64_t old_addr, uint64_t old_len, uint64_t new_len, uint64_t flags, uint64_t new_addr) {
     if (!new_len) return -EINVAL;
+    if (!_mode64) old_addr &= 0xFFFFFFFFu;
+    if (old_addr & (kPage - 1u)) return -EINVAL;
     uint64_t old_span = 0, new_span = 0;
     if (!page_up_checked(old_len, old_span) || !page_up_checked(new_len, new_span)) return -ENOMEM;
-    if (new_span <= old_span) return static_cast<int64_t>(old_addr);
+    if (new_span <= old_span && !(flags & 2u)) {
+        if (new_span < old_span) (void)sys_munmap(old_addr + new_span, old_span - new_span);
+        return static_cast<int64_t>(old_addr);
+    }
     if (!(flags & 1u)) return -ENOMEM;
-    const uint8_t* const src = guest_slice(old_addr, old_len);
+    const uint64_t copy_len = old_len < new_len ? old_len : new_len;
+    const uint8_t* const src = guest_slice(old_addr, copy_len);
     if (!src) return -EFAULT;
     if (flags & 2u) {
         const uint64_t na = _mode64 ? new_addr : static_cast<uint32_t>(new_addr);
-        const uint64_t oa = _mode64 ? old_addr : static_cast<uint32_t>(old_addr);
-        if ((na & (kPage - 1u)) || oa > _arena_size || old_span > _arena_size - oa ||
+        if ((na & (kPage - 1u)) || old_addr > _arena_size || old_span > _arena_size - old_addr ||
             na > _arena_size || new_span > _arena_size - na ||
-            (na < oa + old_span && oa < na + new_span)) return -EINVAL;
+            (na < old_addr + old_span && old_addr < na + new_span)) return -EINVAL;
     }
-    const int64_t dst_va = sys_mmap((flags & 2u) ? new_addr : 0, new_len, 3, kLinuxMapAnon | ((flags & 2u) ? kLinuxMapFixed : 0), -1, 0);
+    int prot = 3;
+    for (const auto& ex : _exec_maps) {
+        if (ex.second > old_addr && ex.first < old_addr + old_span) { prot |= 4; break; }
+    }
+    const int64_t dst_va = sys_mmap((flags & 2u) ? new_addr : 0, new_len, prot, kLinuxMapAnon | ((flags & 2u) ? kLinuxMapFixed : 0), -1, 0);
     if (dst_va < 0) return dst_va;
-    uint8_t* const dst = guest_slice(static_cast<uint64_t>(dst_va), old_len);
+    uint8_t* const dst = guest_slice(static_cast<uint64_t>(dst_va), copy_len);
     if (!dst) return -EFAULT;
-    memcpy(dst, src, static_cast<size_t>(old_len));
+    memcpy(dst, src, static_cast<size_t>(copy_len));
     (void)sys_munmap(old_addr, old_len);
     return dst_va;
 }
@@ -3783,8 +3844,8 @@ int64_t LinuxAbi::syscall_x86_64(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t
     case 138: return sys_fstatfs(static_cast<int>(a0), a1, 0);
     case 157: return 0;
     case 158: { // arch_prctl
-        if (a0 == 0x1002) { fs_base = a1; return 0; }
-        if (a0 == 0x1001) { gs_base = a1; return 0; }
+        if (a0 == 0x1002) { if (a1 >= (1ull << 47)) return -EPERM; fs_base = a1; return 0; }
+        if (a0 == 0x1001) { if (a1 >= (1ull << 47)) return -EPERM; gs_base = a1; return 0; }
         if (a0 == 0x1003) {
             uint8_t* const dst = guest_slice(a1, 8);
             if (!dst) return -EFAULT;
@@ -3953,12 +4014,20 @@ int64_t LinuxAbi::syscall_i386(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a
     case 142: return sys_select(static_cast<int>(a0), a1, a2, a3, a4, false, false);
     case 144: return sys_msync(a0, a1, static_cast<int>(a2));
     case 140: {
-        const int hfd = to_host_fd(static_cast<int>(a0));
+        const int gfd = static_cast<int>(a0);
+        const int hfd = to_host_fd(gfd);
         if (hfd < 0) return -EBADF;
         uint8_t* const dst = guest_slice(a3, 8);
         if (!dst) return -EFAULT;
-        const off_t r_off = lseek(hfd, static_cast<off_t>((static_cast<int64_t>(a1) << 32) | a2), static_cast<int>(a4));
+        const uint64_t uoff = (uint64_t{a1} << 32) | (a2 & 0xFFFFFFFFull);
+        const off_t r_off = lseek(hfd, static_cast<off_t>(static_cast<int64_t>(uoff)), static_cast<int>(a4));
         if (r_off < 0) return ret_errno(-1);
+        if (static_cast<int>(a4) == SEEK_SET && r_off == 0) {
+            if (const auto it = _dirs.find(gfd); it != _dirs.end() && it->second.dir) {
+                rewinddir(static_cast<DIR*>(it->second.dir));
+                it->second.has_pending = false;
+            }
+        }
         const int64_t out = static_cast<int64_t>(r_off);
         memcpy(dst, &out, 8);
         return 0;
@@ -4023,7 +4092,12 @@ int64_t LinuxAbi::syscall_i386(uint32_t nr, uint32_t a0, uint32_t a1, uint32_t a
         if (!p) return -EFAULT;
         memcpy(&ud, p, sizeof(ud));
         int32_t entry = static_cast<int32_t>(ud.entry_number);
-        if (entry == -1) entry = 12;
+        if (entry == -1) {
+            for (int32_t i = 0; i < 3; ++i) {
+                if (!_tls_valid[static_cast<uint32_t>(i)]) { entry = 12 + i; break; }
+            }
+            if (entry == -1) return -ESRCH;
+        }
         if (entry < 12 || entry >= 15) return -EINVAL;
         const uint32_t slot = static_cast<uint32_t>(entry - 12);
         _tls_base[slot] = ud.base_addr;

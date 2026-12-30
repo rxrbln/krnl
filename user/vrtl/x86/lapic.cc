@@ -280,6 +280,8 @@ bool Lapic::msr(uint32_t index, bool read, uint64_t& v) {
         (reg >= kApicIsr && reg < kApicIrr + kWords * 16u))
         return false; // read-only in x2APIC
     if (reg == kApicEoi && v != 0) return false; // non-zero EOI faults in x2APIC
+    if (reg != kApicIcrLow && (v >> 32) != 0) return false;
+    if (reg == kApicSelfIpi && (v >> 8) != 0) return false;
     if (reg == kApicIcrLow) _icr_high = static_cast<uint32_t>(v >> 32);
     write(reg, static_cast<uint32_t>(v));
     return true;

@@ -2384,6 +2384,151 @@ bool test_round7_regressions() {
     return true;
 }
 
+bool test_round8_regressions() {
+    // 1. JIT try_fold_branch live-flags preservation (cmp; je .skip; mov; .skip: jl),
+    //    UCOMISD + JE/JNE fusion, CVTSD2SS/CVTSS2SD in XMM slots, FLDCW hoisted-base cache, and ARPL in 32-bit PM.
+    {
+        Program p = Generator(92).make(0);
+        p.code.clear();
+        const double d_val = 2.25, d_lim = 10.25, d_step = 1.0;
+        const uint16_t cw_trunc = 0x0F7Fu;
+        memcpy(p.data.data() + 0, &d_val, 8);
+        memcpy(p.data.data() + 8, &d_lim, 8);
+        memcpy(p.data.data() + 16, &d_step, 8);
+        memcpy(p.data.data() + 24, &cw_trunc, 2);
+        auto& c = p.code;
+        auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+        auto u32 = [&](uint32_t v) { c.push_back(v & 0xFF); c.push_back((v >> 8) & 0xFF); c.push_back((v >> 16) & 0xFF); c.push_back((v >> 24) & 0xFF); };
+
+        // Part A: try_fold_branch with flags LIVE across folded skip-branch (cmp; je +5; mov edx, 99; jl .neg)
+        emit({0xB8}); u32(0xFFFFFFF0u);             // mov eax, -16
+        emit({0xBB}); u32(0u);                      // mov ebx, 0
+        emit({0x31, 0xD2});                         // xor edx, edx
+        emit({0x31, 0xF6});                         // xor esi, esi
+        emit({0x31, 0xFF});                         // xor edi, edi
+        emit({0xB9}); u32(32u);                     // mov ecx, 32
+        const size_t l1 = c.size();
+        emit({0x39, 0xD8});                         // cmp eax, ebx
+        emit({0x74, 0x05});                         // je .skip (skip mov edx, 99 [5 bytes])
+        emit({0xBA}); u32(99u);                     // mov edx, 99 (does NOT touch flags!)
+        // .skip: flags from cmp eax, ebx MUST still be live for jl!
+        emit({0x7C, 0x05});                         // jl .neg (skip add esi, 1 [3] + jmp +3 [2])
+        emit({0x83, 0xC6, 0x01});                   // add esi, 1
+        emit({0xEB, 0x03});                         // jmp .next
+        // .neg:
+        emit({0x83, 0xC7, 0x01});                   // add edi, 1
+        // .next:
+        emit({0x40});                               // inc eax
+        emit({0x49});                               // dec ecx
+        emit({0x75, static_cast<uint8_t>(static_cast<int8_t>(l1 - (c.size() + 2)))});
+
+        // Part B: CVTSD2SS / CVTSS2SD + UCOMISD + JNE fusion + FLDCW hoisted-base cache
+        emit({0xBD}); u32(kData);                   // mov ebp, kData
+        emit({0xF2, 0x0F, 0x10, 0x45, 0x00});       // movsd xmm0, [ebp+0]
+        emit({0xF2, 0x0F, 0x10, 0x4D, 0x08});       // movsd xmm1, [ebp+8]
+        emit({0xF2, 0x0F, 0x10, 0x55, 0x10});       // movsd xmm2, [ebp+16]
+        emit({0x31, 0xC0});                         // xor eax, eax
+        const size_t l2 = c.size();
+        emit({0xF2, 0x0F, 0x5A, 0xC0});             // cvtsd2ss xmm0, xmm0
+        emit({0xF3, 0x0F, 0x5A, 0xC0});             // cvtss2sd xmm0, xmm0
+        emit({0xF2, 0x0F, 0x58, 0xC2});             // addsd xmm0, xmm2
+        emit({0xF2, 0x0F, 0x11, 0x45, 0x20});       // movsd [ebp+32], xmm0
+        emit({0xD9, 0x6D, 0x18});                   // fldcw [ebp+24]
+        emit({0xDD, 0x45, 0x20});                   // fld qword [ebp+32]
+        emit({0xDB, 0x5D, 0x28});                   // fistp dword [ebp+40]
+        emit({0x03, 0x45, 0x28});                   // add eax, [ebp+40]
+        emit({0x66, 0x0F, 0x2E, 0xC1});             // ucomisd xmm0, xmm1
+        emit({0x75, static_cast<uint8_t>(static_cast<int8_t>(l2 - (c.size() + 2)))});
+
+        // Part C: ARPL in 32-bit protected mode
+        emit({0x66, 0xBB, 0x13, 0x00});             // mov bx, 0x0013
+        emit({0x66, 0xBA, 0x10, 0x00});             // mov dx, 0x0010
+        emit({0x63, 0xDA});                         // arpl dx, bx -> dx=0x0013, ZF=1
+        emit({0x0F, 0x94, 0xC1});                   // setz cl
+        emit({0x63, 0xDA});                         // arpl dx, bx -> dx=0x0013, ZF=0
+        emit({0x0F, 0x95, 0xC5});                   // setnz ch
+        emit({0xF4});                               // hlt
+
+        SoftBench bench;
+        const Result a = bench.run(p, 0), b = bench.run(p, 4);
+        if (!a.ended || !b.ended || !same(p, a, b) || !b.jit.translated || !b.jit.entered) return false;
+        // 16 negative iterations (-16..-1) -> edi == 16; 16 non-negative (0..15) -> esi == 16
+        if (a.regs.rdi != 16u || a.regs.rsi != 16u) return false;
+        // ARPL: dx == 0x0013, cl == 1, ch == 1
+        if ((a.regs.rdx & 0xFFFFu) != 0x0013u || (a.regs.rcx & 0xFFFFu) != 0x0101u) return false;
+    }
+
+    // 2. 16-bit real mode DS base hoisting
+    {
+        Program p = Generator(93).make(2);
+        p.code.clear();
+        for (uint32_t i = 0; i < 16; ++i) {
+            const uint16_t v = static_cast<uint16_t>(i * 3u + 1u);
+            memcpy(p.data.data() + i * 2u, &v, 2);
+        }
+        auto& c = p.code;
+        auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+        emit({0x31, 0xC0});                         // xor ax, ax
+        emit({0xB9, 0x20, 0x00});                   // mov cx, 32
+        const size_t l = c.size();
+        emit({0xBB, 0x00, 0x00});                   // mov bx, 0
+        emit({0x03, 0x07});                         // add ax, [bx]
+        emit({0x03, 0x47, 0x02});                   // add ax, [bx+2]
+        emit({0x03, 0x47, 0x04});                   // add ax, [bx+4]
+        emit({0x03, 0x47, 0x06});                   // add ax, [bx+6]
+        emit({0x89, 0x47, 0x10});                   // mov [bx+16], ax
+        emit({0x49});                               // dec cx
+        emit({0x75, static_cast<uint8_t>(static_cast<int8_t>(l - (c.size() + 2)))});
+        emit({0xF4});                               // hlt
+        Bench bench;
+        const Result a = bench.run(p, 0), b = bench.run(p, 4);
+        if (!a.ended || !b.ended || !same(p, a, b) || !b.jit.translated || !b.jit.entered) return false;
+    }
+
+    // 3. 64-bit REPNE SCASQ fast path
+    if constexpr (sizeof(uintptr_t) == 8) {
+        Program p = Generator(94).make(3);
+        p.code.clear();
+        for (uint64_t i = 0; i < 16; ++i) {
+            const uint64_t v = (i == 11) ? 0xCAFEBABE12345678ull : (i + 1ull);
+            memcpy(p.data.data() + i * 8u, &v, 8);
+        }
+        auto& c = p.code;
+        auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+        auto u64 = [&](uint64_t v) { for (int i = 0; i < 8; ++i) c.push_back(static_cast<uint8_t>(v >> (i * 8))); };
+        emit({0x48, 0xB8}); u64(0xCAFEBABE12345678ull); // mov rax, sentinel
+        emit({0x48, 0xBF}); u64(kData);                 // mov rdi, kData
+        emit({0x48, 0xC7, 0xC1, 0x10, 0x00, 0x00, 0x00}); // mov rcx, 16
+        emit({0xFC});                                   // cld
+        emit({0xF2, 0x48, 0xAF});                       // repne scasq
+        emit({0xF4});                                   // hlt
+        Bench bench;
+        const Result a = bench.run(p, 0), b = bench.run(p, 4);
+        if (!a.ended || !b.ended || !same(p, a, b)) return false;
+        if (a.regs.rcx != 4u || a.regs.rdi != kData + 12u * 8u) return false;
+    }
+
+    // 4. Mouse INT 33h AX=0005h returns current button state in AX and press count in BX
+    {
+        Vm vm;
+        Console console;
+        PciBus pci;
+        if (!vm.create_software(1u << 20, true)) return false;
+        Machine machine(vm, console, pci);
+        Mouse mouse(vm);
+        mouse.install();
+        abi::x86::VmRegs g{};
+        g.rax = 0x0000;
+        mouse.call(machine, g);
+        mouse.moved(machine, 100, 50, 640, 200, 1u); // left button pressed
+        g.rax = 0x0005, g.rbx = 0;
+        mouse.call(machine, g);
+        if ((g.rax & 0xFFFFu) != 1u || (g.rbx & 0xFFFFu) != 1u) return false;
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2452,6 +2597,7 @@ int main(int argc, char** argv) {
         if (!test_x86_64_v2()) printf("x86-64-v2 (POPCNT/MOVBE/CRC32/SSSE3/SSE4.1/4.2): FAILED\n"), ++failed;
         if (!test_retro_new_hw_and_boot()) printf("retro hw (MPU401/GUS/IDE/FDC/Pflash/FwCfg/Snapshot): FAILED\n"), ++failed;
         if (!test_round7_regressions()) printf("round7 regressions (UCOMISS/fold/ROL-CL/Vm::hide/HighMemory): FAILED\n"), ++failed;
+        if (!test_round8_regressions()) printf("round8 regressions (fold-flags/UCOMISD-JE/CVTSD2SS/FLDCW/ARPL/real16-DS/SCASQ/mouse): FAILED\n"), ++failed;
     }
     const uint32_t kinds = sizeof(uintptr_t) == 8 ? 5u : 3u;
     constexpr const char* kKindNames[] = {"flat", "segments", "16 bits", "64 bits", "64 bits paged"};

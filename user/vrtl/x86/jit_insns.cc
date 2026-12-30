@@ -385,8 +385,15 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             _b.store(bytes, a, v);
             if (bytes == 2) {
                 const int8_t rc = known_x87_rc(v);
-                _env.cw_mem_addr = rc >= 0 ? a : nullptr;
-                _env.cw_mem_rc = rc;
+                if (rc >= 0) {
+                    _env.cw_mem_addr = a;
+                    _env.cw_mem_base = (in.index == kNoReg && in.base != kNoReg) ? gpr(in.base) : nullptr;
+                    _env.cw_mem_disp = in.disp;
+                    _env.cw_mem_seg = in.index == kNoReg ? static_cast<uint8_t>(in.seg) : 0xFFu;
+                    _env.cw_mem_rc = rc;
+                } else {
+                    invalidate_cw_mem();
+                }
             } else {
                 invalidate_cw_mem();
             }
@@ -484,7 +491,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             _b.br(tf_zero, fast, retry(), RirBuilder::kAlways);
             _b.bb = fast;
             set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)), true);
-            const uint64_t may = bytes == 2 ? 0x4FD5ull : 0x244FD5ull;
+            const uint64_t may = bytes == 2 ? 0x4DD5ull : 0x244DD5ull;
             keep(rf_sz, rf, _b.op(::Op::Or, _b.op(::Op::And, cur_rf, rf_c(~may)), _b.op(::Op::And, v, rf_c(may))));
             set_flags({});
             return true;
@@ -917,8 +924,15 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             _b.store(bytes, a, iv);
             if (bytes == 2) {
                 const int8_t rc = known_x87_rc(iv);
-                _env.cw_mem_addr = rc >= 0 ? a : nullptr;
-                _env.cw_mem_rc = rc;
+                if (rc >= 0) {
+                    _env.cw_mem_addr = a;
+                    _env.cw_mem_base = (in.index == kNoReg && in.base != kNoReg) ? gpr(in.base) : nullptr;
+                    _env.cw_mem_disp = in.disp;
+                    _env.cw_mem_seg = in.index == kNoReg ? static_cast<uint8_t>(in.seg) : 0xFFu;
+                    _env.cw_mem_rc = rc;
+                } else {
+                    invalidate_cw_mem();
+                }
             } else {
                 invalidate_cw_mem();
             }
@@ -1593,7 +1607,9 @@ bool Lowering::plain_sse(const JitInsn& n) {
         }
         if (op == 0x5A) { // CVTSD2SS (F2) / CVTSS2SD (F3)
             const Value v = load_fp();
-            _b.fstore(f2 ? 4u : 8u, xmm_ptr(r), _b.fconv(f2 ? IT_F32 : IT_F64, v));
+            const uint16_t dst_mask = f2 ? _xmm_ss_mask : _xmm_slots_mask;
+            const Value dp = (dst_mask >> r & 1u) ? _xmm_slot[r] : xmm_ptr(r);
+            _b.fstore(f2 ? 4u : 8u, dp, _b.fconv(f2 ? IT_F32 : IT_F64, v));
             return true;
         }
         const Value b = load_fp();
@@ -2373,7 +2389,12 @@ bool Lowering::plain_x87(const JitInsn& n) {
                 const Value ca = cached_addr(in, 2, false);
                 const Value cw = ca ? _b.load(2, ca) : load(in.seg, offset(in), 2);
                 keep(2, cw_off, cw);
-                if (ca && ca == _env.cw_mem_addr && _env.cw_mem_rc >= 0) _env.x87_rc_const = _env.cw_mem_rc;
+                const bool cw_hit = ca && _env.cw_mem_rc >= 0 &&
+                    (ca == _env.cw_mem_addr ||
+                     (in.index == kNoReg && _env.cw_mem_seg == static_cast<uint8_t>(in.seg) &&
+                      _env.cw_mem_disp == in.disp &&
+                      _env.cw_mem_base == (in.base != kNoReg ? gpr(in.base) : nullptr)));
+                if (cw_hit) _env.x87_rc_const = _env.cw_mem_rc;
                 else _env.x87_rc_const = known_x87_rc(cw);
             } else if (r == 7) {
                 st_int(2, kept(2, cw_off));

@@ -212,18 +212,36 @@ inline uint32_t gl_get_count(GLenum pname) {
     case GL_CURRENT_COLOR:
     case GL_FOG_COLOR:
     case GL_LIGHT_MODEL_AMBIENT:
+    case 0x0B03 /* GL_CURRENT_TEXTURE_COORDS */:
+    case 0x0B04 /* GL_CURRENT_RASTER_COLOR */:
+    case 0x0B06 /* GL_CURRENT_RASTER_TEXTURE_COORDS */:
+    case 0x0B07 /* GL_CURRENT_RASTER_POSITION */:
+    case 0x0B80 /* GL_ACCUM_CLEAR_VALUE */:
+    case 0x0DD2 /* GL_MAP2_GRID_DOMAIN */:
+    case 0x8005 /* GL_BLEND_COLOR */:
         return 4u;
     case GL_CURRENT_NORMAL:
+    case 0x8129 /* GL_POINT_DISTANCE_ATTENUATION */:
         return 3u;
     case GL_DEPTH_RANGE:
     case GL_MAX_VIEWPORT_DIMS:
     case GL_POLYGON_MODE:
     case GL_ALIASED_LINE_WIDTH_RANGE:
     case GL_ALIASED_POINT_SIZE_RANGE:
+    case 0x0B12 /* GL_POINT_SIZE_RANGE / GL_SMOOTH_POINT_SIZE_RANGE */:
+    case 0x0B22 /* GL_LINE_WIDTH_RANGE / GL_SMOOTH_LINE_WIDTH_RANGE */:
+    case 0x0DD0 /* GL_MAP1_GRID_DOMAIN */:
+    case 0x0DD3 /* GL_MAP2_GRID_SEGMENTS */:
         return 2u;
     case GL_MODELVIEW_MATRIX:
     case GL_PROJECTION_MATRIX:
     case GL_TEXTURE_MATRIX:
+    case 0x80B1 /* GL_COLOR_MATRIX */:
+    case 0x84E3 /* GL_TRANSPOSE_MODELVIEW_MATRIX */:
+    case 0x84E4 /* GL_TRANSPOSE_PROJECTION_MATRIX */:
+    case 0x84E5 /* GL_TRANSPOSE_TEXTURE_MATRIX */:
+    case 0x84E6 /* GL_TRANSPOSE_COLOR_MATRIX */:
+    case 0x8641 /* GL_CURRENT_MATRIX_ARB */:
         return 16u;
     default:
         return 1u;
@@ -266,6 +284,13 @@ bool Win::ensure_gl_context(uint32_t w, uint32_t h) {
     _gl_2d_tex_h = 0u;
     _gl_bound_vbo = 0u;
     _gl_bound_ibo = 0u;
+    _gl_pack_align = 4u; _gl_pack_row_len = 0u; _gl_pack_skip_rows = 0u; _gl_pack_skip_pixels = 0u;
+    _gl_unpack_align = 4u; _gl_unpack_row_len = 0u; _gl_unpack_skip_rows = 0u; _gl_unpack_skip_pixels = 0u;
+    _gl_array_enabled = 0u;
+    _gl_client_tex_unit = 0u;
+    _gl_tex_array_enabled = 0u;
+    for (auto& a : _gl_arrays) a = GlArrayState{};
+    for (auto& a : _gl_tex_arrays) a = GlArrayState{};
     if (!g_gl_state.ring) g_gl_state.ring = new GlCmdRing();
     else g_gl_state.ring->pos = 0u;
     glViewport(0, 0, static_cast<GLsizei>(_gl_width), static_cast<GLsizei>(_gl_height));
@@ -305,6 +330,13 @@ void Win::destroy_gl_context() {
     _gl_current_hdc = 0u;
     _gl_bound_vbo = 0u;
     _gl_bound_ibo = 0u;
+    _gl_pack_align = 4u; _gl_pack_row_len = 0u; _gl_pack_skip_rows = 0u; _gl_pack_skip_pixels = 0u;
+    _gl_unpack_align = 4u; _gl_unpack_row_len = 0u; _gl_unpack_skip_rows = 0u; _gl_unpack_skip_pixels = 0u;
+    _gl_array_enabled = 0u;
+    _gl_client_tex_unit = 0u;
+    _gl_tex_array_enabled = 0u;
+    for (auto& a : _gl_arrays) a = GlArrayState{};
+    for (auto& a : _gl_tex_arrays) a = GlArrayState{};
     _d3d_scene_rendered = false;
     _d3d_overlays.clear();
 }
@@ -313,7 +345,8 @@ void Win::present_ddraw_via_gl(const uint32_t* argb_pixels, uint32_t w, uint32_t
     if (!_gl_active || !argb_pixels || !w || !h) return;
     gl_ring_flush();
     const size_t npix = static_cast<size_t>(w) * h;
-    std::vector<uint32_t> rgba(npix);
+    _gl_2d_rgba.resize(npix);
+    uint32_t* const rgba = _gl_2d_rgba.data();
     for (size_t i = 0; i < npix; ++i) {
         const uint32_t p = argb_pixels[i]; // 0xAARRGGBB -> GL_RGBA (R,G,B,A in memory = 0xAABBGGRR)
         rgba[i] = 0xFF000000u | ((p & 0x00FF0000u) >> 16) | (p & 0x0000FF00u) | ((p & 0x000000FFu) << 16);
@@ -344,12 +377,12 @@ void Win::present_ddraw_via_gl(const uint32_t* argb_pixels, uint32_t w, uint32_t
     glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
     if (_gl_2d_tex_w != w || _gl_2d_tex_h != h) {
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(w), static_cast<GLsizei>(h),
-                     0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+                     0, GL_RGBA, GL_UNSIGNED_BYTE, _gl_2d_rgba.data());
         _gl_2d_tex_w = w;
         _gl_2d_tex_h = h;
     } else {
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h),
-                        GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+                        GL_RGBA, GL_UNSIGNED_BYTE, _gl_2d_rgba.data());
     }
 
     glMatrixMode(GL_PROJECTION);
@@ -739,16 +772,23 @@ uint32_t Win::gl_get_booleanv(Machine&, abi::x86::VmRegs& regs) {
     const GLenum pname = arg(regs, 0);
     const uint32_t dst = arg(regs, 1);
     const uint32_t n = gl_get_count(pname);
-    if (_gl_active && dst) if (uint8_t* p = gptr(dst, n)) { gl_ring_flush(); glGetBooleanv(pname, p); }
+    if (_gl_active && dst && n <= 64u) {
+        if (uint8_t* p = gptr(dst, n)) {
+            gl_ring_flush();
+            GLboolean tmp[64]{};
+            glGetBooleanv(pname, tmp);
+            memcpy(p, tmp, n);
+        }
+    }
     return 0u;
 }
 uint32_t Win::gl_get_integerv(Machine&, abi::x86::VmRegs& regs) {
     const GLenum pname = arg(regs, 0);
     const uint32_t dst = arg(regs, 1);
     const uint32_t n = gl_get_count(pname);
-    if (_gl_active && dst && gptr(dst, n * 4u)) {
+    if (_gl_active && dst && n <= 64u && gptr(dst, n * 4u)) {
         gl_ring_flush();
-        GLint tmp[16]{};
+        GLint tmp[64]{};
         glGetIntegerv(pname, tmp);
         memcpy(gptr(dst, n * 4u), tmp, n * 4u);
     }
@@ -758,9 +798,9 @@ uint32_t Win::gl_get_floatv(Machine&, abi::x86::VmRegs& regs) {
     const GLenum pname = arg(regs, 0);
     const uint32_t dst = arg(regs, 1);
     const uint32_t n = gl_get_count(pname);
-    if (_gl_active && dst && gptr(dst, n * 4u)) {
+    if (_gl_active && dst && n <= 64u && gptr(dst, n * 4u)) {
         gl_ring_flush();
-        GLfloat tmp[16]{};
+        GLfloat tmp[64]{};
         glGetFloatv(pname, tmp);
         memcpy(gptr(dst, n * 4u), tmp, n * 4u);
     }
@@ -770,9 +810,9 @@ uint32_t Win::gl_get_doublev(Machine&, abi::x86::VmRegs& regs) {
     const GLenum pname = arg(regs, 0);
     const uint32_t dst = arg(regs, 1);
     const uint32_t n = gl_get_count(pname);
-    if (_gl_active && dst && gptr(dst, n * 8u)) {
+    if (_gl_active && dst && n <= 64u && gptr(dst, n * 8u)) {
         gl_ring_flush();
-        GLdouble tmp[16]{};
+        GLdouble tmp[64]{};
         glGetDoublev(pname, tmp);
         memcpy(gptr(dst, n * 8u), tmp, n * 8u);
     }
@@ -1163,8 +1203,10 @@ static uint32_t gl_type_bytes(GLenum type) {
     }
 }
 
-static uint64_t gl_image_bytes(GLsizei w, GLsizei h, GLenum format, GLenum type, uint32_t align, uint32_t row_len) {
+static uint64_t gl_image_bytes(GLsizei w, GLsizei h, GLenum format, GLenum type, uint32_t align,
+                               uint32_t row_len, uint32_t skip_rows, uint32_t skip_pixels) {
     if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return 0u;
+    if (skip_rows > 65536u || skip_pixels > 65536u) return 0u;
     uint32_t bpp = 0u;
     switch (type) {
     case 0x8032 /* GL_UNSIGNED_BYTE_3_3_2 */:
@@ -1201,15 +1243,28 @@ static uint64_t gl_image_bytes(GLsizei w, GLsizei h, GLenum format, GLenum type,
     if (row_px < static_cast<uint64_t>(w) || row_px > 65536ull) return 0u;
     const uint64_t raw_row = row_px * bpp;
     const uint64_t stride = (raw_row + eff_align - 1ull) & ~static_cast<uint64_t>(eff_align - 1u);
-    return stride * static_cast<uint64_t>(h);
+    const uint64_t total_rows = static_cast<uint64_t>(skip_rows) + static_cast<uint64_t>(h);
+    const uint64_t skip_px_bytes = static_cast<uint64_t>(skip_pixels) * bpp;
+    const uint64_t last_row = static_cast<uint64_t>(w) * bpp;
+    const uint64_t tail = skip_px_bytes + last_row;
+    const uint64_t body = (total_rows - 1ull) * stride;
+    const uint64_t eff_tail = tail > stride ? tail : stride;
+    return body + eff_tail;
 }
 
 static bool gl_array_slot(GLenum cap, uint32_t& idx) {
     if (cap == GL_VERTEX_ARRAY) { idx = 0u; return true; }
     if (cap == GL_COLOR_ARRAY) { idx = 1u; return true; }
     if (cap == GL_NORMAL_ARRAY) { idx = 2u; return true; }
-    if (cap == GL_TEXTURE_COORD_ARRAY) { idx = 3u; return true; }
     return false;
+}
+
+static bool gl_valid_vtx_type(GLenum ty) {
+    return ty == GL_SHORT || ty == GL_INT || ty == GL_FLOAT || ty == GL_DOUBLE;
+}
+
+static bool gl_valid_nrm_type(GLenum ty) {
+    return ty == GL_BYTE || ty == GL_SHORT || ty == GL_INT || ty == GL_FLOAT || ty == GL_DOUBLE;
 }
 
 } // namespace
@@ -1218,6 +1273,7 @@ uint32_t Win::gl_enable_client_state(Machine&, abi::x86::VmRegs& regs) {
     const GLenum cap = arg(regs, 0);
     uint32_t slot = 0u;
     if (gl_array_slot(cap, slot)) _gl_array_enabled |= (1u << slot);
+    else if (cap == GL_TEXTURE_COORD_ARRAY) _gl_tex_array_enabled |= (1u << _gl_client_tex_unit);
     if (_gl_active) { gl_ring_flush(); glEnableClientState(cap); }
     return 0u;
 }
@@ -1225,34 +1281,43 @@ uint32_t Win::gl_disable_client_state(Machine&, abi::x86::VmRegs& regs) {
     const GLenum cap = arg(regs, 0);
     uint32_t slot = 0u;
     if (gl_array_slot(cap, slot)) _gl_array_enabled &= ~(1u << slot);
+    else if (cap == GL_TEXTURE_COORD_ARRAY) _gl_tex_array_enabled &= ~(1u << _gl_client_tex_unit);
     if (_gl_active) { gl_ring_flush(); glDisableClientState(cap); }
     return 0u;
 }
 uint32_t Win::gl_vertex_pointer(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t sz = arg(regs, 0), ty = arg(regs, 1), st = arg(regs, 2), ptr_va = arg(regs, 3);
+    if (sz < 2u || sz > 4u || !gl_valid_vtx_type(ty) || static_cast<int32_t>(st) < 0) return 0u;
+    const void* ptr = _gl_bound_vbo ? reinterpret_cast<const void*>(static_cast<uintptr_t>(ptr_va)) : (ptr_va ? gptr(ptr_va, 1u) : nullptr);
+    if (!_gl_bound_vbo && ptr_va && !ptr) return 0u;
     _gl_arrays[0] = {ptr_va, sz, ty, st, _gl_bound_vbo != 0};
-    const void* ptr = _gl_bound_vbo ? reinterpret_cast<const void*>(static_cast<uintptr_t>(ptr_va)) : gptr(ptr_va, 1u);
     if (_gl_active) { gl_ring_flush(); glVertexPointer(static_cast<GLint>(sz), ty, static_cast<GLsizei>(st), ptr); }
     return 0u;
 }
 uint32_t Win::gl_color_pointer(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t sz = arg(regs, 0), ty = arg(regs, 1), st = arg(regs, 2), ptr_va = arg(regs, 3);
+    if ((sz != 3u && sz != 4u) || !gl_type_bytes(ty) || static_cast<int32_t>(st) < 0) return 0u;
+    const void* ptr = _gl_bound_vbo ? reinterpret_cast<const void*>(static_cast<uintptr_t>(ptr_va)) : (ptr_va ? gptr(ptr_va, 1u) : nullptr);
+    if (!_gl_bound_vbo && ptr_va && !ptr) return 0u;
     _gl_arrays[1] = {ptr_va, sz, ty, st, _gl_bound_vbo != 0};
-    const void* ptr = _gl_bound_vbo ? reinterpret_cast<const void*>(static_cast<uintptr_t>(ptr_va)) : gptr(ptr_va, 1u);
     if (_gl_active) { gl_ring_flush(); glColorPointer(static_cast<GLint>(sz), ty, static_cast<GLsizei>(st), ptr); }
     return 0u;
 }
 uint32_t Win::gl_normal_pointer(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t ty = arg(regs, 0), st = arg(regs, 1), ptr_va = arg(regs, 2);
+    if (!gl_valid_nrm_type(ty) || static_cast<int32_t>(st) < 0) return 0u;
+    const void* ptr = _gl_bound_vbo ? reinterpret_cast<const void*>(static_cast<uintptr_t>(ptr_va)) : (ptr_va ? gptr(ptr_va, 1u) : nullptr);
+    if (!_gl_bound_vbo && ptr_va && !ptr) return 0u;
     _gl_arrays[2] = {ptr_va, 3u, ty, st, _gl_bound_vbo != 0};
-    const void* ptr = _gl_bound_vbo ? reinterpret_cast<const void*>(static_cast<uintptr_t>(ptr_va)) : gptr(ptr_va, 1u);
     if (_gl_active) { gl_ring_flush(); glNormalPointer(ty, static_cast<GLsizei>(st), ptr); }
     return 0u;
 }
 uint32_t Win::gl_texcoord_pointer(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t sz = arg(regs, 0), ty = arg(regs, 1), st = arg(regs, 2), ptr_va = arg(regs, 3);
-    _gl_arrays[3] = {ptr_va, sz, ty, st, _gl_bound_vbo != 0};
-    const void* ptr = _gl_bound_vbo ? reinterpret_cast<const void*>(static_cast<uintptr_t>(ptr_va)) : gptr(ptr_va, 1u);
+    if (sz < 1u || sz > 4u || !gl_valid_vtx_type(ty) || static_cast<int32_t>(st) < 0) return 0u;
+    const void* ptr = _gl_bound_vbo ? reinterpret_cast<const void*>(static_cast<uintptr_t>(ptr_va)) : (ptr_va ? gptr(ptr_va, 1u) : nullptr);
+    if (!_gl_bound_vbo && ptr_va && !ptr) return 0u;
+    _gl_tex_arrays[_gl_client_tex_unit] = {ptr_va, sz, ty, st, _gl_bound_vbo != 0};
     if (_gl_active) { gl_ring_flush(); glTexCoordPointer(static_cast<GLint>(sz), ty, static_cast<GLsizei>(st), ptr); }
     return 0u;
 }
@@ -1262,14 +1327,20 @@ uint32_t Win::gl_draw_arrays(Machine&, abi::x86::VmRegs& regs) {
     const GLsizei count = static_cast<GLsizei>(arg(regs, 2));
     if (first < 0 || count <= 0) return 0u;
     const uint64_t end_v = static_cast<uint64_t>(first) + static_cast<uint64_t>(count);
-    for (uint32_t i = 0; i < 4u; ++i) {
-        if (!(_gl_array_enabled & (1u << i)) || _gl_arrays[i].vbo) continue;
-        const uint32_t tb = gl_type_bytes(_gl_arrays[i].type);
-        if (!tb || _gl_arrays[i].size == 0 || _gl_arrays[i].size > 4u || !_gl_arrays[i].va) return 0u;
-        const uint64_t elem = static_cast<uint64_t>(_gl_arrays[i].size) * tb;
-        const uint64_t step = _gl_arrays[i].stride ? _gl_arrays[i].stride : elem;
+    auto check_arr = [&](const GlArrayState& a) -> bool {
+        if (a.vbo) return true;
+        const uint32_t tb = gl_type_bytes(a.type);
+        if (!tb || a.size == 0 || a.size > 4u || !a.va) return false;
+        const uint64_t elem = static_cast<uint64_t>(a.size) * tb;
+        const uint64_t step = a.stride ? a.stride : elem;
         const uint64_t need = (end_v - 1ull) * step + elem;
-        if (need > _arena_size || !gptr(_gl_arrays[i].va, static_cast<uint32_t>(need))) return 0u;
+        return need <= _arena_size && gptr(a.va, static_cast<uint32_t>(need)) != nullptr;
+    };
+    for (uint32_t i = 0; i < 3u; ++i) {
+        if ((_gl_array_enabled & (1u << i)) && !check_arr(_gl_arrays[i])) return 0u;
+    }
+    for (uint32_t u = 0; u < 8u; ++u) {
+        if ((_gl_tex_array_enabled & (1u << u)) && !check_arr(_gl_tex_arrays[u])) return 0u;
     }
     gl_ring_flush();
     glDrawArrays(arg(regs, 0), first, count);
@@ -1294,7 +1365,7 @@ uint32_t Win::gl_draw_elements(Machine&, abi::x86::VmRegs& regs) {
         const uint8_t* ip = gptr(idx_va, static_cast<uint32_t>(ibytes));
         if (!ip) return 0u;
         idx = ip;
-        if (_gl_array_enabled) {
+        if (_gl_array_enabled || _gl_tex_array_enabled) {
             for (GLsizei i = 0; i < count; ++i) {
                 uint32_t v = 0u;
                 if (itb == 1u) v = ip[i];
@@ -1306,18 +1377,27 @@ uint32_t Win::gl_draw_elements(Machine&, abi::x86::VmRegs& regs) {
     }
     if (_gl_bound_ibo) {
         // Reject unvalidated client-side vertex arrays when indices live in a GPU IBO.
-        for (uint32_t i = 0; i < 4u; ++i) {
+        for (uint32_t i = 0; i < 3u; ++i) {
             if ((_gl_array_enabled & (1u << i)) && !_gl_arrays[i].vbo) return 0u;
         }
+        for (uint32_t u = 0; u < 8u; ++u) {
+            if ((_gl_tex_array_enabled & (1u << u)) && !_gl_tex_arrays[u].vbo) return 0u;
+        }
     } else {
-        for (uint32_t i = 0; i < 4u; ++i) {
-            if (!(_gl_array_enabled & (1u << i)) || _gl_arrays[i].vbo) continue;
-            const uint32_t tb = gl_type_bytes(_gl_arrays[i].type);
-            if (!tb || _gl_arrays[i].size == 0 || _gl_arrays[i].size > 4u || !_gl_arrays[i].va) return 0u;
-            const uint64_t elem = static_cast<uint64_t>(_gl_arrays[i].size) * tb;
-            const uint64_t step = _gl_arrays[i].stride ? _gl_arrays[i].stride : elem;
+        auto check_arr = [&](const GlArrayState& a) -> bool {
+            if (a.vbo) return true;
+            const uint32_t tb = gl_type_bytes(a.type);
+            if (!tb || a.size == 0 || a.size > 4u || !a.va) return false;
+            const uint64_t elem = static_cast<uint64_t>(a.size) * tb;
+            const uint64_t step = a.stride ? a.stride : elem;
             const uint64_t need = static_cast<uint64_t>(max_idx) * step + elem;
-            if (need > _arena_size || !gptr(_gl_arrays[i].va, static_cast<uint32_t>(need))) return 0u;
+            return need <= _arena_size && gptr(a.va, static_cast<uint32_t>(need)) != nullptr;
+        };
+        for (uint32_t i = 0; i < 3u; ++i) {
+            if ((_gl_array_enabled & (1u << i)) && !check_arr(_gl_arrays[i])) return 0u;
+        }
+        for (uint32_t u = 0; u < 8u; ++u) {
+            if ((_gl_tex_array_enabled & (1u << u)) && !check_arr(_gl_tex_arrays[u])) return 0u;
         }
     }
     gl_ring_flush();
@@ -1328,14 +1408,20 @@ uint32_t Win::gl_array_element(Machine&, abi::x86::VmRegs& regs) {
     if (!_gl_active) return 0u;
     const GLint idx = static_cast<GLint>(arg(regs, 0));
     if (idx < 0) return 0u;
-    for (uint32_t i = 0; i < 4u; ++i) {
-        if (!(_gl_array_enabled & (1u << i)) || _gl_arrays[i].vbo) continue;
-        const uint32_t tb = gl_type_bytes(_gl_arrays[i].type);
-        if (!tb || _gl_arrays[i].size == 0 || _gl_arrays[i].size > 4u || !_gl_arrays[i].va) return 0u;
-        const uint64_t elem = static_cast<uint64_t>(_gl_arrays[i].size) * tb;
-        const uint64_t step = _gl_arrays[i].stride ? _gl_arrays[i].stride : elem;
+    auto check_arr = [&](const GlArrayState& a) -> bool {
+        if (a.vbo) return true;
+        const uint32_t tb = gl_type_bytes(a.type);
+        if (!tb || a.size == 0 || a.size > 4u || !a.va) return false;
+        const uint64_t elem = static_cast<uint64_t>(a.size) * tb;
+        const uint64_t step = a.stride ? a.stride : elem;
         const uint64_t need = static_cast<uint64_t>(idx) * step + elem;
-        if (need > _arena_size || !gptr(_gl_arrays[i].va, static_cast<uint32_t>(need))) return 0u;
+        return need <= _arena_size && gptr(a.va, static_cast<uint32_t>(need)) != nullptr;
+    };
+    for (uint32_t i = 0; i < 3u; ++i) {
+        if ((_gl_array_enabled & (1u << i)) && !check_arr(_gl_arrays[i])) return 0u;
+    }
+    for (uint32_t u = 0; u < 8u; ++u) {
+        if ((_gl_tex_array_enabled & (1u << u)) && !check_arr(_gl_tex_arrays[u])) return 0u;
     }
     gl_ring_flush();
     glArrayElement(idx);
@@ -1464,7 +1550,8 @@ uint32_t Win::gl_tex_image_2d(Machine&, abi::x86::VmRegs& regs) {
     const void* p = nullptr;
     if (pva) {
         if (border < 0 || border > 1) return 0u;
-        const uint64_t bytes = gl_image_bytes(w + border * 2, h + border * 2, fmt, type, _gl_unpack_align, _gl_unpack_row_len);
+        const uint64_t bytes = gl_image_bytes(w + border * 2, h + border * 2, fmt, type,
+                                              _gl_unpack_align, _gl_unpack_row_len, _gl_unpack_skip_rows, _gl_unpack_skip_pixels);
         if (!bytes || bytes > _arena_size) return 0u;
         p = gptr(pva, static_cast<uint32_t>(bytes));
         if (!p) return 0u;
@@ -1481,7 +1568,7 @@ uint32_t Win::gl_tex_sub_image_2d(Machine&, abi::x86::VmRegs& regs) {
     const GLenum fmt = arg(regs, 6), type = arg(regs, 7);
     const uint32_t pva = arg(regs, 8);
     if (!pva) return 0u;
-    const uint64_t bytes = gl_image_bytes(w, h, fmt, type, _gl_unpack_align, _gl_unpack_row_len);
+    const uint64_t bytes = gl_image_bytes(w, h, fmt, type, _gl_unpack_align, _gl_unpack_row_len, _gl_unpack_skip_rows, _gl_unpack_skip_pixels);
     if (!bytes || bytes > _arena_size) return 0u;
     const void* p = gptr(pva, static_cast<uint32_t>(bytes));
     if (!p) return 0u;
@@ -1541,22 +1628,53 @@ uint32_t Win::gl_tex_envfv(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::gl_pixel_storei(Machine&, abi::x86::VmRegs& regs) {
     const GLenum pname = arg(regs, 0);
     const GLint param = static_cast<GLint>(arg(regs, 1));
-    if (pname == GL_PACK_ALIGNMENT && (param == 1 || param == 2 || param == 4 || param == 8)) _gl_pack_align = static_cast<uint32_t>(param);
-    else if (pname == GL_UNPACK_ALIGNMENT && (param == 1 || param == 2 || param == 4 || param == 8)) _gl_unpack_align = static_cast<uint32_t>(param);
-    else if (pname == 0x0D02 /* GL_PACK_ROW_LENGTH */ && param >= 0) _gl_pack_row_len = static_cast<uint32_t>(param);
-    else if (pname == 0x0CF2 /* GL_UNPACK_ROW_LENGTH */ && param >= 0) _gl_unpack_row_len = static_cast<uint32_t>(param);
+    if (pname == 0x806Bu /* GL_PACK_SKIP_IMAGES */ || pname == 0x806Cu /* GL_PACK_IMAGE_HEIGHT */ ||
+        pname == 0x806Du /* GL_UNPACK_SKIP_IMAGES */ || pname == 0x806Eu /* GL_UNPACK_IMAGE_HEIGHT */) {
+        return 0u;
+    }
+    if (pname == GL_PACK_ALIGNMENT) {
+        if (param != 1 && param != 2 && param != 4 && param != 8) return 0u;
+        _gl_pack_align = static_cast<uint32_t>(param);
+    } else if (pname == GL_UNPACK_ALIGNMENT) {
+        if (param != 1 && param != 2 && param != 4 && param != 8) return 0u;
+        _gl_unpack_align = static_cast<uint32_t>(param);
+    } else if (pname == 0x0D02 /* GL_PACK_ROW_LENGTH */) {
+        if (param < 0) return 0u;
+        _gl_pack_row_len = static_cast<uint32_t>(param);
+    } else if (pname == 0x0CF2 /* GL_UNPACK_ROW_LENGTH */) {
+        if (param < 0) return 0u;
+        _gl_unpack_row_len = static_cast<uint32_t>(param);
+    } else if (pname == 0x0D03 /* GL_PACK_SKIP_ROWS */) {
+        if (param < 0) return 0u;
+        _gl_pack_skip_rows = static_cast<uint32_t>(param);
+    } else if (pname == 0x0D04 /* GL_PACK_SKIP_PIXELS */) {
+        if (param < 0) return 0u;
+        _gl_pack_skip_pixels = static_cast<uint32_t>(param);
+    } else if (pname == 0x0CF3 /* GL_UNPACK_SKIP_ROWS */) {
+        if (param < 0) return 0u;
+        _gl_unpack_skip_rows = static_cast<uint32_t>(param);
+    } else if (pname == 0x0CF4 /* GL_UNPACK_SKIP_PIXELS */) {
+        if (param < 0) return 0u;
+        _gl_unpack_skip_pixels = static_cast<uint32_t>(param);
+    }
     if (_gl_active) { gl_ring_flush(); glPixelStorei(pname, param); }
     return 0u;
 }
 uint32_t Win::gl_active_texture(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) { gl_ring_flush(); glActiveTexture(arg(regs, 0)); } return 0u; }
-uint32_t Win::gl_client_active_texture(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) { gl_ring_flush(); glClientActiveTexture(arg(regs, 0)); } return 0u; }
+uint32_t Win::gl_client_active_texture(Machine&, abi::x86::VmRegs& regs) {
+    const GLenum tex = arg(regs, 0);
+    if (tex < GL_TEXTURE0 || tex >= GL_TEXTURE0 + 8u) return 0u;
+    _gl_client_tex_unit = tex - GL_TEXTURE0;
+    if (_gl_active) { gl_ring_flush(); glClientActiveTexture(tex); }
+    return 0u;
+}
 uint32_t Win::gl_read_pixels(Machine&, abi::x86::VmRegs& regs) {
     if (!_gl_active) return 0u;
     const GLsizei w = static_cast<GLsizei>(arg(regs, 2)), h = static_cast<GLsizei>(arg(regs, 3));
     const GLenum fmt = arg(regs, 4), type = arg(regs, 5);
     const uint32_t dst = arg(regs, 6);
     if (!dst) return 0u;
-    const uint64_t bytes = gl_image_bytes(w, h, fmt, type, _gl_pack_align, _gl_pack_row_len);
+    const uint64_t bytes = gl_image_bytes(w, h, fmt, type, _gl_pack_align, _gl_pack_row_len, _gl_pack_skip_rows, _gl_pack_skip_pixels);
     if (!bytes || bytes > _arena_size) return 0u;
     if (uint8_t* p = gptr(dst, static_cast<uint32_t>(bytes))) {
         gl_ring_flush();
@@ -1570,7 +1688,7 @@ uint32_t Win::gl_draw_pixels(Machine&, abi::x86::VmRegs& regs) {
     const GLenum fmt = arg(regs, 2), type = arg(regs, 3);
     const uint32_t src = arg(regs, 4);
     if (!src) return 0u;
-    const uint64_t bytes = gl_image_bytes(w, h, fmt, type, _gl_unpack_align, _gl_unpack_row_len);
+    const uint64_t bytes = gl_image_bytes(w, h, fmt, type, _gl_unpack_align, _gl_unpack_row_len, _gl_unpack_skip_rows, _gl_unpack_skip_pixels);
     if (!bytes || bytes > _arena_size) return 0u;
     if (const uint8_t* p = gptr(src, static_cast<uint32_t>(bytes))) {
         gl_ring_flush();
@@ -1668,7 +1786,7 @@ uint32_t Win::glu_build_2d_mipmaps(Machine&, abi::x86::VmRegs& regs) {
     const GLenum fmt = arg(regs, 4), type = arg(regs, 5);
     const uint32_t pva = arg(regs, 6);
     if (!pva) return 0u;
-    const uint64_t bytes = gl_image_bytes(w, h, fmt, type, _gl_unpack_align, _gl_unpack_row_len);
+    const uint64_t bytes = gl_image_bytes(w, h, fmt, type, _gl_unpack_align, _gl_unpack_row_len, _gl_unpack_skip_rows, _gl_unpack_skip_pixels);
     if (!bytes || bytes > _arena_size) return 0u;
     if (const void* p = gptr(pva, static_cast<uint32_t>(bytes))) {
         gl_ring_flush();

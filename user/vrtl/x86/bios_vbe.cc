@@ -50,7 +50,8 @@ void Bios::vbe_info(uint32_t at) {
         info.revision = 0x0100;
         memcpy(info.vendor, info.oem, sizeof(info.oem)), memcpy(info.product, info.oem, sizeof(info.oem)), memcpy(info.product_revision, info.oem, sizeof(info.oem));
     }
-    if (uint8_t* p = _vm.at(at, sizeof(info))) memcpy(p, &info, second ? sizeof(info) : offsetof(VbeInfo, revision));
+    const size_t copy_size = second ? sizeof(info) : offsetof(VbeInfo, revision);
+    if (uint8_t* p = _vm.at(at, copy_size)) memcpy(p, &info, copy_size);
 }
 
 bool Bios::vbe_mode_info(uint32_t number, uint32_t at) {

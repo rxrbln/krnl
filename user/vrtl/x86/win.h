@@ -11,6 +11,7 @@
 
 #include <dirent.h>
 #include <stdint.h>
+#include <deque>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -168,6 +169,12 @@ public:
         uint32_t ch = 0;
     };
     void push_msg(const WinMsg& m);
+    void erase_msg_at(size_t idx) {
+        if (idx >= _msg_queue.size()) return;
+        if (idx == 0u) { _msg_queue.pop_front(); return; }
+        for (size_t j = idx; j + 1u < _msg_queue.size(); ++j) _msg_queue[j] = _msg_queue[j + 1u];
+        _msg_queue.pop_back();
+    }
     struct WinClass {
         std::string name;
         uint32_t style = 0;
@@ -277,9 +284,11 @@ public:
         std::unique_ptr<DDrawPalette> ddp;
         std::unique_ptr<DSoundBuffer> dsb;
     };
+    static constexpr uint64_t kind_bit(HandleKind k) { return 1ull << static_cast<uint32_t>(k); }
     uint32_t alloc_handle(HandleObj&& obj);
     HandleObj* get_handle(uint32_t h, HandleKind expect = HandleKind::kNone);
     bool close_handle(uint32_t h);
+    bool close_handle_kind(uint32_t h, uint64_t kind_mask);
 
     // Subsystem registration hooks (implemented in separate .cc files)
     void register_kernel32();
@@ -319,6 +328,7 @@ public:
     void present_gdi_bitmap_stretch(const GdiBitmap& src, int32_t dx, int32_t dy, int32_t dw, int32_t dh,
                                     int32_t sx, int32_t sy, int32_t sw, int32_t sh);
     void ensure_pic(uint32_t w, uint32_t h);
+    void present_pic_band(uint32_t y0, uint32_t y1, bool full = false);
     uint32_t resolve_brush_colorref(uint32_t hbr, bool& is_null);
     uint32_t create_bitmap_from_dib(const uint8_t* raw, size_t sz, uint32_t hdr_off, uint32_t pix_off);
     uint32_t load_bitmap_resource(uint32_t hinst, uint32_t name_id, const std::string& name_str);
@@ -356,6 +366,7 @@ public:
     static bool wildcard_match(const char* pat, const char* str);
     void load_registry();
     void save_registry() const;
+    void flush_registry();
 
 private:
     enum class ThunkMode : uint8_t { kFast = 0, kFullIfMt, kFull };
@@ -402,6 +413,7 @@ private:
         bool enum_mouse = false;
         bool is_mm_timer = false;
         uint32_t saved_ecx = 0, saved_edx = 0, saved_flags = 0;
+        uint32_t seh_hops = 0;
     };
     struct GuestThread {
         uint32_t tid = 1001u;
@@ -641,6 +653,7 @@ private:
     uint32_t adv_reg_query_a(Machine&, abi::x86::VmRegs&);
     uint32_t adv_reg_set_a(Machine&, abi::x86::VmRegs&);
     uint32_t adv_reg_close(Machine&, abi::x86::VmRegs&);
+    uint32_t adv_reg_flush(Machine&, abi::x86::VmRegs&);
 
     // user32
     uint32_t u32_register_class_a(Machine&, abi::x86::VmRegs&);
@@ -1407,7 +1420,10 @@ private:
     std::vector<bool> _tls_used;
     std::vector<uint32_t> _tls_vals;
     std::vector<HandleObj> _handles; // index 0 unused; handle = (idx << 2) + 0x100
+    std::vector<uint32_t> _free_handles;
     std::unordered_map<std::string, std::unordered_map<std::string, RegValue>> _registry;
+    size_t _registry_bytes = 0;
+    bool _registry_dirty = false;
 
     // Windowing, input & messages
     bool _allow_window = true;
@@ -1446,7 +1462,7 @@ private:
     std::unordered_map<std::string, WinClass> _classes;
     std::unordered_map<uint16_t, std::string> _class_atoms;
     uint16_t _next_class_atom = 0xC001u;
-    std::vector<WinMsg> _msg_queue;
+    std::deque<WinMsg> _msg_queue;
     std::vector<WinTimer> _timers;
     uint32_t _next_timer_id = 1;
     std::vector<MmTimer> _mm_timers;
@@ -1462,6 +1478,8 @@ private:
     uint32_t _capture_hwnd = 0;
     uint32_t _desktop_hwnd = 0;
     uint32_t _paint_depth = 0;
+    uint32_t _paint_dirty_y0 = ~0u, _paint_dirty_y1 = 0u;
+    bool _paint_dirty_full = false;
     uint32_t _createstruct_pool_va = 0;
     uint32_t _createstruct_slot = 0;
     int32_t _cursor_x = 320, _cursor_y = 240;
@@ -1532,11 +1550,15 @@ private:
     uint32_t _gl_current_hglrc = 0, _gl_current_hdc = 0;
     uint32_t _gl_2d_tex = 0, _gl_2d_tex_w = 0, _gl_2d_tex_h = 0;
     uint32_t _gl_bound_vbo = 0, _gl_bound_ibo = 0;
-    uint32_t _gl_pack_align = 4, _gl_pack_row_len = 0;
-    uint32_t _gl_unpack_align = 4, _gl_unpack_row_len = 0;
+    uint32_t _gl_pack_align = 4, _gl_pack_row_len = 0, _gl_pack_skip_rows = 0, _gl_pack_skip_pixels = 0;
+    uint32_t _gl_unpack_align = 4, _gl_unpack_row_len = 0, _gl_unpack_skip_rows = 0, _gl_unpack_skip_pixels = 0;
     uint32_t _gl_array_enabled = 0;
+    uint32_t _gl_client_tex_unit = 0;
+    uint32_t _gl_tex_array_enabled = 0;
     struct GlArrayState { uint32_t va = 0, size = 0, type = 0, stride = 0; bool vbo = false; };
     GlArrayState _gl_arrays[4]{};
+    GlArrayState _gl_tex_arrays[8]{};
+    std::vector<uint32_t> _gl_2d_rgba;
     std::vector<uint8_t> _d3d_tex_scratch;
     std::string _gl_title = "vrtl Win32";
     std::unordered_map<uint32_t, uint32_t> _gl_string_cache;

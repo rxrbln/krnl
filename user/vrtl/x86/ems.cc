@@ -23,6 +23,7 @@ static uint64_t make_gdt_desc(uint32_t base, uint32_t limit, uint16_t attr) {
 }
 
 void Ems::install(uint32_t mib) {
+    if (mib > kMostMib) mib = kMostMib;
     _total = mib * (1024u * 1024u / kPage);
     if (!_total) return;
     _page_owned.assign(_total, 0);
@@ -310,18 +311,32 @@ uint8_t Ems::vcpi(abi::x86::VmRegs& g) {
             uint16_t limit;
             uint32_t base;
         };
-        const VcpiSwitch sw = _vm.get<VcpiSwitch>(static_cast<uint32_t>(g.rsi));
-        const DescTable gdtr = _vm.get<DescTable>(sw.gdtr_ptr);
-        const DescTable idtr = _vm.get<DescTable>(sw.idtr_ptr);
+        const uint32_t sw_addr = static_cast<uint32_t>(g.rsi);
+        if (!_vm.at(sw_addr, sizeof(VcpiSwitch))) return kTooFar;
+        const VcpiSwitch sw = _vm.get<VcpiSwitch>(sw_addr);
+        const uint64_t saved_cr0 = g.cr0, saved_cr3 = g.cr3;
         g.cr3 = sw.cr3;
         g.cr0 |= kCr0Pe | kCr0Pg;
+        DescTable gdtr{}, idtr{};
+        if (!vcpi_copy_from(&gdtr, sw.gdtr_ptr, sizeof(gdtr)) || !vcpi_copy_from(&idtr, sw.idtr_ptr, sizeof(idtr))) {
+            g.cr0 = saved_cr0, g.cr3 = saved_cr3;
+            return kTooFar;
+        }
+        const abi::x86::VmSeg ldtr_seg = vcpi_decode_desc(gdtr.base, gdtr.limit, sw.ldtr);
+        abi::x86::VmSeg tr_seg = vcpi_decode_desc(gdtr.base, gdtr.limit, sw.tr);
+        if ((tr_seg.attrib & 0x0Fu) == 0x09u) tr_seg.attrib = static_cast<uint16_t>((tr_seg.attrib & ~0x0Fu) | 0x0Bu); // mark 32-bit TSS busy
+        const abi::x86::VmSeg cs_seg = (sw.cs & 4u)
+            ? vcpi_decode_desc(static_cast<uint32_t>(ldtr_seg.base), ldtr_seg.limit, sw.cs)
+            : vcpi_decode_desc(gdtr.base, gdtr.limit, sw.cs);
+        if ((cs_seg.attrib & 0x98u) != 0x98u) { // must be present executable code segment
+            g.cr0 = saved_cr0, g.cr3 = saved_cr3;
+            return kBadMap;
+        }
         g.gdtr = {0, 0, gdtr.limit, gdtr.base};
         g.idtr = {0, 0, idtr.limit, idtr.base};
-        g.ldtr = vcpi_decode_desc(gdtr.base, gdtr.limit, sw.ldtr);
-        g.tr = vcpi_decode_desc(gdtr.base, gdtr.limit, sw.tr);
-        if ((g.tr.attrib & 0x0Fu) == 0x09u) g.tr.attrib = static_cast<uint16_t>((g.tr.attrib & ~0x0Fu) | 0x0Bu); // mark 32-bit TSS busy
-        if (sw.cs & 4u) g.cs = vcpi_decode_desc(static_cast<uint32_t>(g.ldtr.base), g.ldtr.limit, sw.cs);
-        else g.cs = vcpi_decode_desc(gdtr.base, gdtr.limit, sw.cs);
+        g.ldtr = ldtr_seg;
+        g.tr = tr_seg;
+        g.cs = cs_seg;
         g.rip = sw.eip;
         g.rflags &= ~(kEflagsVm | kEflagsIf);
         return kOk;
@@ -530,6 +545,22 @@ uint8_t Ems::move(abi::x86::VmRegs& g) {
     if (q.bytes == 0) return kOk;
     const uint32_t frame_lo = linear(kFrame, 0), frame_hi = frame_lo + kWindows * kPage;
     auto overlaps_frame = [&](uint32_t addr, uint32_t len) { return addr < frame_hi && addr + len > frame_lo; };
+    auto note_ems_dirty = [&](const Region& r) {
+        if (!r.expanded) {
+            note_dirty(linear(r.place, r.offset), q.bytes);
+            return;
+        }
+        if (r.handle >= _handles.size() || !_handles[r.handle].used) return;
+        const Handle& h = _handles[r.handle];
+        uint32_t left = q.bytes, at = r.offset, page = r.place;
+        while (left && page < h.pages.size()) {
+            const uint16_t phys = h.pages[page++];
+            for (uint32_t w = 0; w < kWindows; ++w)
+                if (_map.pages[w] == phys) note_dirty(linear(kFrame, w * kPage), kPage);
+            const uint32_t step = std::min(left, kPage - at);
+            left -= step, at = 0;
+        }
+    };
     // Fast zero-allocation direct memcpy path for non-overlapping Move (sub == 0)
     if (sub == 0 && (q.from.expanded != q.to.expanded || (q.from.expanded && q.from.handle != q.to.handle))) {
         if (!q.from.expanded && q.to.expanded) {
@@ -538,7 +569,9 @@ uint8_t Ems::move(abi::x86::VmRegs& g) {
             if (!overlaps_frame(src_addr, q.bytes)) {
                 const uint8_t* src = _vm.at(src_addr, q.bytes);
                 if (!src) return kTooFar;
-                return each(q.to, q.bytes, [&src](uint8_t* dst, uint32_t n) { memcpy(dst, src, n), src += n; });
+                const uint8_t st = each(q.to, q.bytes, [&src](uint8_t* dst, uint32_t n) { memcpy(dst, src, n), src += n; });
+                if (st == kOk) note_ems_dirty(q.to);
+                return st;
             }
         }
         if (q.from.expanded && !q.to.expanded) {
@@ -557,7 +590,7 @@ uint8_t Ems::move(abi::x86::VmRegs& g) {
     const auto store = [&](const Region& r, const std::vector<uint8_t>& from) {
         const uint8_t* p = from.data();
         const uint8_t st = each(r, q.bytes, [&p](uint8_t* to, uint32_t n) { memcpy(to, p, n), p += n; });
-        if (st == kOk && !r.expanded) note_dirty(linear(r.place, r.offset), q.bytes);
+        if (st == kOk) note_ems_dirty(r);
         return st;
     };
     std::vector<uint8_t> first, second;

@@ -217,6 +217,7 @@ private:
         uint64_t file_off = 0;
         int hfd = -1;
         bool writable = false;
+        bool fd_writable = false;
     };
     struct SigAction {
         uint64_t handler = 0;

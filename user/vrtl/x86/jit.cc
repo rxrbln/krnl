@@ -669,8 +669,8 @@ bool Jit::explore_with(Region& r, uint32_t max_insns, uint32_t inline_max, uint3
             if ((!mode64 && in.op == 0xCD && (in.imm & 0xFF) == 0x80) || in.op == 0xCF || (mode64 && (in.op == (kOp0F | 0x05) || in.op == (kOp0F | 0x07)))) return Flow::kLeave;
             // Leave STI to the interpreter so its interrupt shadow spans region boundaries.
             if (in.op == 0xFA || in.op == 0x9D) return Flow::kPlain;
-            if (!mode64 && (in.op == 0x07 || in.op == 0x1F || in.op == (kOp0F | 0xA1) || in.op == (kOp0F | 0xA9))) return Flow::kPlain;
-            if (!mode64 && in.op == 0x8E && (in.reg & 7u) < 6 && (in.reg & 7u) != 1 && (in.reg & 7u) != 2) return Flow::kPlain;
+            if (!mode64 && (in.op == 0x07 || in.op == 0x1F)) return Flow::kPlain;
+            if (!mode64 && in.op == 0x8E && ((in.reg & 7u) == 0u || (in.reg & 7u) == 3u)) return Flow::kPlain;
             if (in.op == (kOp0F | 0x20) && in.mod == 3 && in.reg == 2) return Flow::kPlain;
             if (in.op == (kOp0F | 0x01) && in.mod != 3 && (in.reg & 7u) == 7) return Flow::kPlain;
             if (mode64 && in.op == (kOp0F | 0x01) && in.mod == 3 && (in.reg & 7u) == 7 && (in.rm & 7u) == 0) return Flow::kPlain;
@@ -1395,6 +1395,7 @@ bool Jit::ensure_rejit_worker() {
 }
 
 bool Jit::enqueue_rejit(Region& r, bool set_no_bail, uint8_t target_tier) {
+    if (r.shape != _i._shape || (r.shape.mode != 8 && r.base != static_cast<uint32_t>(_i._g.cs.base))) return false;
     if (!ensure_rejit_worker()) return false;
     {
         Guard g(_rejit_mutex);
@@ -1666,10 +1667,11 @@ bool Jit::enter(Region& r) {
             if (arena.full()) return clear(), false;
             std::vector<PatchLink> plinks{};
             if (compile(r, level, &arena, this, nullptr, nullptr, &plinks)) {
+                r.verified_gen = 0;
+                r.marked_gen = 0;
                 _code_region[r.code] = &r;
                 if (!plinks.empty()) install_patch_links(plinks);
                 ++_counts.translated;
-                r.verified_gen = 0;
             } else {
                 r.drop();
                 return false;
@@ -1695,11 +1697,12 @@ bool Jit::enter(Region& r) {
             if (_hot_arena.full()) return clear(), false;
             std::vector<PatchLink> plinks{};
             if (compile(r, 1, &_hot_arena, this, nullptr, nullptr, &plinks)) {
-                _code_region[r.code] = &r;
-                if (!plinks.empty()) install_patch_links(plinks);
-                ++_counts.translated;
                 r.verified_gen = 0;
+                r.marked_gen = 0;
+                _code_region[r.code] = &r;
+                ++_counts.translated;
                 if (!mode64 && r.last > _i._g.cs.limit) return false;
+                if (!plinks.empty()) install_patch_links(plinks);
             } else {
                 r.drop();
                 return false;

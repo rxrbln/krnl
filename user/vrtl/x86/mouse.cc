@@ -177,10 +177,10 @@ void Mouse::call(Machine& machine, abi::x86::VmRegs& g) {
         return clamp();
     case 0x05:
     case 0x06: {
+        const bool press = (g.rax & 0xFFFFu) == 0x05;
         set16(g.rax, _s.buttons);
         if (button >= kButtons) return set16(g.rbx, 0);
         Button& b = _s.button[button];
-        const bool press = (g.rax & 0xFFFFu) == 0x05;
         set16(g.rbx, press ? b.presses : b.releases), set16(g.rcx, snap(press ? b.press_x : b.release_x)), set16(g.rdx, snap(press ? b.press_y : b.release_y));
         (press ? b.presses : b.releases) = 0;
         return;

@@ -567,7 +567,8 @@ bool Win::start_win16(Machine& machine, const char* path, int argc, char* const*
     _win16_dgroup_sel = seg_sels[dgroup_idx];
     _win16_dgroup_va = seg_vas[dgroup_idx];
     const uint16_t ss_idx = (init_ss >= 1u && init_ss <= seg_cnt) ? init_ss : dgroup_idx;
-    const uint16_t start_sp = init_sp ? init_sp : static_cast<uint16_t>((seg_data_end[ss_idx] + _win16_stack_sz + 1u) & ~1u);
+    const uint32_t sp_calc = (static_cast<uint32_t>(seg_data_end[ss_idx]) + _win16_stack_sz + 1u) & ~1u;
+    const uint16_t start_sp = init_sp ? init_sp : static_cast<uint16_t>(sp_calc > 0xFFFEu ? 0xFFFEu : sp_calc);
     // Win16 DGROUP header (pLocalHeap at +6, pAtomTable at +8, pStackTop at +10, pStackMin at +12, pStackBot at +14)
     wr16(_win16_dgroup_va + 10u, static_cast<uint16_t>(seg_data_end[ss_idx]));
     wr16(_win16_dgroup_va + 12u, start_sp);
@@ -753,7 +754,12 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             const std::string key = to_lower(read_cstr(a.far_va(), 128u));
             const uint32_t str_va = a.far_va();
             const std::string fn  = to_lower(read_cstr(a.far_va(), 128u));
-            if (str_va) _win16_ini[fn + "|" + app + "|" + key] = read_cstr(str_va, 256u);
+            if (str_va) {
+                const std::string k = fn + "|" + app + "|" + key;
+                if (_win16_ini.find(k) != _win16_ini.end() || _win16_ini.size() < 4096u) {
+                    _win16_ini[k] = read_cstr(str_va, 256u);
+                }
+            }
             ret = 1u;
             break;
         }
@@ -775,7 +781,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                 int32_t x0 = dc->cur_x, y0 = dc->cur_y;
                 dc->cur_x = x1; dc->cur_y = y1;
                 uint32_t cr = 0u;
-                const uint32_t ph = w16_stock_to_w32(static_cast<uint16_t>(dc->pen_h));
+                const uint32_t ph = ((dc->pen_h & 0xFFFFFF00u) == 0x80000000u) ? dc->pen_h : w16_stock_to_w32(static_cast<uint16_t>(dc->pen_h));
                 if ((ph & 0xFFFFFF00u) == 0x80000000u) {
                     if ((ph & 0xFFu) == 8u) { ret = 1u; break; }
                     if ((ph & 0xFFu) == 6u) cr = 0x00FFFFFFu;
@@ -1181,9 +1187,27 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
         case 50: ret = 0u; break; // FindWindow -> 0 (not already running!)
         case 53: { // DestroyWindow
             const uint16_t hwnd = a.u16();
-            if (HandleObj* wo = get_handle(hwnd, HandleKind::kWindow); wo && wo->wnd && wo->wnd->wndproc) {
+            uint32_t wndproc = 0;
+            if (HandleObj* wo = get_handle(hwnd, HandleKind::kWindow); wo && wo->wnd) {
+                wndproc = wo->wnd->wndproc;
+            }
+            if (hwnd == _win16_capture_hwnd) _win16_capture_hwnd = 0;
+            if (hwnd == _capture_hwnd) _capture_hwnd = 0;
+            if (hwnd == _focus_hwnd) _focus_hwnd = 0;
+            if (hwnd == _active_hwnd) _active_hwnd = _main_hwnd;
+            if (hwnd == _main_hwnd) { _main_hwnd = 0; if (_active_hwnd == hwnd) _active_hwnd = 0; }
+            for (size_t i = 0; i < _timers.size();) {
+                if (_timers[i].hwnd == hwnd) _timers.erase(_timers.begin() + static_cast<ptrdiff_t>(i));
+                else ++i;
+            }
+            for (size_t i = 0; i < _msg_queue.size();) {
+                if (_msg_queue[i].hwnd == hwnd) erase_msg_at(i);
+                else ++i;
+            }
+            (void)close_handle_kind(hwnd, kind_bit(HandleKind::kWindow));
+            if (wndproc && wndproc != _win16_def_wndproc) {
                 set_ret(1u);
-                win16_invoke_wndproc(regs, wo->wnd->wndproc, hwnd, 0x0002u /* WM_DESTROY */, 0u, 0u, true);
+                win16_invoke_wndproc(regs, wndproc, hwnd, 0x0002u /* WM_DESTROY */, 0u, 0u, true);
             }
             ret = 1u;
             break;
@@ -1232,7 +1256,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
         }
         case 68: { // ReleaseDC(hwnd, hdc)
             (void)a.u16();
-            ret = close_handle(a.u16()) ? 1u : 0u;
+            ret = close_handle_kind(a.u16(), kind_bit(HandleKind::kDc)) ? 1u : 0u;
             break;
         }
         case 72: { // SetRect(lprc, l, t, r, b)
@@ -1292,7 +1316,16 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                 pump_window_events();
                 pump_timers();
                 if (!_msg_queue.empty()) break;
-                timespec ts{0, 5'000'000L};
+                uint32_t wait_ms = 5u;
+                if (!_timers.empty()) {
+                    const uint32_t now = tick_ms();
+                    for (const WinTimer& t : _timers) {
+                        const int32_t rem = static_cast<int32_t>(t.next_fire_ms - now);
+                        if (rem <= 0) { wait_ms = 1u; break; }
+                        if (static_cast<uint32_t>(rem) < wait_ms) wait_ms = static_cast<uint32_t>(rem);
+                    }
+                }
+                timespec ts{0, static_cast<long>(wait_ms) * 1'000'000L};
                 nanosleep(&ts, nullptr);
             }
             if (_msg_queue.empty()) {
@@ -1300,7 +1333,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                 break;
             }
             const WinMsg m = _msg_queue.front();
-            _msg_queue.erase(_msg_queue.begin());
+            _msg_queue.pop_front();
             if (mva && gptr(mva, 18u)) {
                 wr16(mva + 0u, static_cast<uint16_t>(m.hwnd ? m.hwnd : _main_hwnd));
                 wr16(mva + 2u, static_cast<uint16_t>(m.msg));
@@ -1317,11 +1350,20 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             const uint32_t mva = a.far_va();
             (void)a.u16(); (void)a.u16(); (void)a.u16();
             const uint16_t rem = a.u16();
-            pump_window_events();
+            pump_window_events_throttled();
             pump_timers();
-            if (_msg_queue.empty()) { ret = 0u; break; }
+            if (_msg_queue.empty()) {
+                if (++_empty_peeks >= 64u) {
+                    _empty_peeks = 0u;
+                    timespec ts{0, 1'000'000L};
+                    nanosleep(&ts, nullptr);
+                }
+                ret = 0u;
+                break;
+            }
+            _empty_peeks = 0u;
             const WinMsg m = _msg_queue.front();
-            if (rem & 1u) _msg_queue.erase(_msg_queue.begin());
+            if (rem & 1u) _msg_queue.pop_front();
             if (mva && gptr(mva, 18u)) {
                 wr16(mva + 0u, static_cast<uint16_t>(m.hwnd ? m.hwnd : _main_hwnd));
                 wr16(mva + 2u, static_cast<uint16_t>(m.msg));
@@ -1361,7 +1403,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                 else if (vk >= '0' && vk <= '9') ch = vk;
                 else if (vk == 0x20u || vk == 0x0Du || vk == 0x08u || vk == 0x09u || vk == 0x1Bu) ch = vk;
                 if (ch && _msg_queue.size() < 4096u) {
-                    _msg_queue.insert(_msg_queue.begin(), {hwnd, 0x0102u /* WM_CHAR */, ch, lp, tick_ms(), _cursor_x, _cursor_y, 0});
+                    _msg_queue.push_front({hwnd, 0x0102u /* WM_CHAR */, ch, lp, tick_ms(), _cursor_x, _cursor_y, 0});
                     ret = 1u;
                 }
             }

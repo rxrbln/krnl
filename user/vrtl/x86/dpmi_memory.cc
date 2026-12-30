@@ -12,7 +12,7 @@ namespace vrtl {
 
 constexpr uint32_t kDpmiPage = 4096;
 constexpr size_t kMaxPhysMaps = 1024;
-enum : uint16_t { kUnsupported = 0x8001, kNoMemoryLeft = 0x8013, kBadValue = 0x8021, kBadHandle = 0x8023, kBadAddress = 0x8024, kBadLinear = 0x8025 };
+enum : uint16_t { kUnsupported = 0x8001, kNoMemoryLeft = 0x8013, kBadValue = 0x8021, kBadSelector = 0x8022, kBadHandle = 0x8023, kBadAddress = 0x8024, kBadLinear = 0x8025 };
 
 void Dpmi::sync_dpmi1_state() {
     if (_dpmi1_owner == _locked_base) return;
@@ -77,6 +77,7 @@ uint16_t Dpmi::memory(abi::x86::VmRegs& g) {
         if (_vm.software() && _machine && to != at) {
             const uint32_t kept = old_size < aligned ? old_size : aligned;
             _machine->cpu(0).interpreter().jit().invalidate_range(to, kept);
+            _machine->cpu(0).interpreter().jit().invalidate_range(at, old_size);
         }
         existing->base = to, existing->size = aligned;
         existing->attrs.resize(pages, 0x0009u);
@@ -116,8 +117,12 @@ uint16_t Dpmi::memory(abi::x86::VmRegs& g) {
         if (!to) return kNoMemoryLeft;
         if (aligned > old_size) _vm.zero(to + old_size, aligned - old_size);
         if (_vm.software() && _machine) {
-            if (to != old_base) _machine->cpu(0).interpreter().jit().invalidate_range(to, aligned);
-            else if (aligned > old_size) _machine->cpu(0).interpreter().jit().invalidate_range(to + old_size, aligned - old_size);
+            if (to != old_base) {
+                _machine->cpu(0).interpreter().jit().invalidate_range(to, aligned);
+                _machine->cpu(0).interpreter().jit().invalidate_range(old_base, old_size);
+            } else if (aligned > old_size) {
+                _machine->cpu(0).interpreter().jit().invalidate_range(to + old_size, aligned - old_size);
+            }
         }
         existing->base = to, existing->size = aligned;
         existing->attrs.resize(new_pages, (flags & 1u) ? 0x0009u : 0x0008u);
@@ -175,7 +180,7 @@ uint16_t Dpmi::memory(abi::x86::VmRegs& g) {
     case 0x0800: { // Physical Address Mapping (e.g. VBE LFB)
         const uint32_t phys = pair(g.rbx, g.rcx);
         const uint32_t size = pair(g.rsi, g.rdi);
-        if (!size || phys < 0x100000u) return kBadValue;
+        if (!size || phys < 0x100000u || uint64_t{phys} + size > 0x100000000ull) return kBadValue;
         if (_phys_maps.size() >= kMaxPhysMaps) return kNoMemoryLeft;
         _phys_maps.push_back({phys, size});
         set_pair(g.rbx, g.rcx, phys); // linear addresses are identity-mapped to physical ones
@@ -247,6 +252,10 @@ uint16_t Dpmi::dos_memory(abi::x86::VmRegs& g) {
             ++old_n;
         const uint32_t need_n = bytes ? ((bytes + 0xFFFFu) >> 16) : 1u;
         if (need_n > old_n) return low(g.rbx, old_n >= 16u ? 0xFFFFu : old_n * 0x1000u), uint16_t{8}; // needs more selectors behind this one
+        for (uint32_t i = first + need_n; i < first + old_n; ++i) {
+            const uint16_t sel = static_cast<uint16_t>((i << 3) | 7u);
+            if ((g.cs.selector ^ sel) < 4u || (g.ss.selector ^ sel) < 4u) return kBadSelector;
+        }
         if (const uint16_t error = _dos.resize(segment, paragraphs, largest)) return low(g.rbx, largest), error;
         for (uint32_t i = 0; i < need_n; ++i) {
             const uint32_t left = bytes > (i << 16) ? bytes - (i << 16) : 0u;

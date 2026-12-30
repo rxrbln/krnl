@@ -95,6 +95,7 @@ public:
     }
     bool copy_to(uint64_t gpa, const void* src, uint64_t bytes) {
         if (bytes == 0) return true;
+        if (has_shown() && is_readonly_shown(gpa, bytes)) return false;
         uint8_t* p = at(gpa, bytes);
         if (!p) return false;
         __builtin_memcpy(p, src, static_cast<size_t>(bytes));
@@ -109,6 +110,7 @@ public:
     }
     bool zero(uint64_t gpa, uint64_t bytes) {
         if (bytes == 0) return true;
+        if (has_shown() && is_readonly_shown(gpa, bytes)) return false;
         uint8_t* p = at(gpa, bytes);
         if (!p) return false;
         __builtin_memset(p, 0, static_cast<size_t>(bytes));

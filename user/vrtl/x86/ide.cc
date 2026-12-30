@@ -4,6 +4,7 @@
 
 #include "ide.h"
 
+#include "libc/errno.h"
 #include "libc/string.h"
 #include "libc/unistd.h"
 
@@ -141,7 +142,11 @@ void Ide::load_ata_chunk(Drive& d) {
         size_t got = 0;
         while (got < rd_bytes) {
             const ssize_t r = pread(d.fd, d.buf.data() + got, rd_bytes - got, base_off + static_cast<off_t>(got));
-            if (r <= 0) break;
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return abort(d);
+            }
+            if (r == 0) break;
             got += static_cast<size_t>(r);
         }
     }
@@ -229,7 +234,17 @@ void Ide::load_atapi_chunk(Drive& d) {
         size_t got = 0;
         while (got < rd_bytes) {
             const ssize_t r = pread(d.fd, d.buf.data() + got, rd_bytes - got, base_off + static_cast<off_t>(got));
-            if (r <= 0) break;
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                d.sense_key = 0x03, d.sense_asc = 0x11; // medium error: unrecovered read error
+                d.phase = Phase::kIdle;
+                d.sector_count = 0x03;
+                d.error = static_cast<uint8_t>((d.sense_key << 4) | kIdeAbrt);
+                d.status = static_cast<uint8_t>(kIdeDrdy | kIdeDsc | kIdeErr);
+                _irq = true;
+                return;
+            }
+            if (r == 0) break;
             got += static_cast<size_t>(r);
         }
     }
@@ -447,7 +462,11 @@ void Ide::finish_pio(Drive& d) {
             size_t put = 0;
             while (put < wr_bytes) {
                 const ssize_t w = pwrite(d.fd, d.buf.data() + put, wr_bytes - put, base_off + static_cast<off_t>(put));
-                if (w <= 0) break;
+                if (w < 0) {
+                    if (errno == EINTR) continue;
+                    return abort(d);
+                }
+                if (w == 0) return abort(d);
                 put += static_cast<size_t>(w);
             }
         }
@@ -644,7 +663,22 @@ void Fdc::rw_sectors(Dma& dma, bool write) {
             const off_t off = static_cast<off_t>(lba * sec_bytes);
             if (!write) {
                 memset(buf.data(), 0, sec_bytes);
-                (void)pread(d.fd, buf.data(), sec_bytes, off);
+                size_t got = 0;
+                bool io_err = false;
+                while (got < sec_bytes) {
+                    const ssize_t rr = pread(d.fd, buf.data() + got, sec_bytes - got, off + static_cast<off_t>(got));
+                    if (rr < 0) {
+                        if (errno == EINTR) continue;
+                        io_err = true;
+                        break;
+                    }
+                    if (rr == 0) break;
+                    got += static_cast<size_t>(rr);
+                }
+                if (io_err) {
+                    st0 |= 0x40u, st1 |= 0x20u; // data error
+                    break;
+                }
                 const uint32_t moved = dma.write(kDmaChannel, buf.data(), sec_bytes);
                 if (moved == 0) break; // DMA already at TC from previous sector
                 if (moved < sec_bytes) {
@@ -654,7 +688,22 @@ void Fdc::rw_sectors(Dma& dma, bool write) {
             } else {
                 const uint32_t moved = dma.read(kDmaChannel, buf.data(), sec_bytes);
                 if (moved == 0) break;
-                (void)pwrite(d.fd, buf.data(), moved, off);
+                size_t put = 0;
+                bool io_err = false;
+                while (put < moved) {
+                    const ssize_t ww = pwrite(d.fd, buf.data() + put, moved - put, off + static_cast<off_t>(put));
+                    if (ww < 0) {
+                        if (errno == EINTR) continue;
+                        io_err = true;
+                        break;
+                    }
+                    if (ww == 0) { io_err = true; break; }
+                    put += static_cast<size_t>(ww);
+                }
+                if (io_err) {
+                    st0 |= 0x40u, st1 |= 0x20u;
+                    break;
+                }
                 if (moved < sec_bytes) {
                     if (r < eot) ++r;
                     break;
