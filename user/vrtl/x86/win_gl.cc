@@ -826,6 +826,18 @@ void Win::register_gl() {
     o("glTexCoord2d",       4, &Win::gl_texcoord2d);  // 2 doubles = 4 slots
     o("glTexCoord2fv",      1, &Win::gl_texcoord2fv);
     o("glTexCoord2dv",      1, &Win::gl_texcoord2dv);
+    o("glMultiTexCoord1f", 2, &Win::gl_multitexcoord1f);
+    o("glMultiTexCoord1fARB", 2, &Win::gl_multitexcoord1f);
+    o("glMultiTexCoord1fv", 2, &Win::gl_multitexcoord1fv);
+    o("glMultiTexCoord1fvARB", 2, &Win::gl_multitexcoord1fv);
+    o("glMultiTexCoord3f", 4, &Win::gl_multitexcoord3f);
+    o("glMultiTexCoord3fARB", 4, &Win::gl_multitexcoord3f);
+    o("glMultiTexCoord3fv", 2, &Win::gl_multitexcoord3fv);
+    o("glMultiTexCoord3fvARB", 2, &Win::gl_multitexcoord3fv);
+    o("glMultiTexCoord4f", 5, &Win::gl_multitexcoord4f);
+    o("glMultiTexCoord4fARB", 5, &Win::gl_multitexcoord4f);
+    o("glMultiTexCoord4fv", 2, &Win::gl_multitexcoord4fv);
+    o("glMultiTexCoord4fvARB", 2, &Win::gl_multitexcoord4fv);
     o("glMultiTexCoord2f",    3, &Win::gl_multitexcoord2f);
     o("glMultiTexCoord2fARB", 3, &Win::gl_multitexcoord2f);
     o("glMultiTexCoord2fv",   2, &Win::gl_multitexcoord2fv);
@@ -1472,6 +1484,54 @@ uint32_t Win::gl_texcoord2dv(Machine&, abi::x86::VmRegs& regs) {
         gl_ring().push3(GlCmdRing::kTexCoord2f, f2u(static_cast<float>(v[0])), f2u(static_cast<float>(v[1])));
     }
     return 0u;
+}
+uint32_t Win::gl_multitexcoord1f(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0;
+    gl_ring_flush();
+    glMultiTexCoord1f(arg(regs, 0), u2f(arg(regs, 1)));
+    return 0;
+}
+uint32_t Win::gl_multitexcoord1fv(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0;
+    const auto* p = gptr(arg(regs, 1), 4u);
+    if (!p) return 0;
+    GLfloat v[1];
+    memcpy(v, p, sizeof(v));
+    gl_ring_flush();
+    glMultiTexCoord1fv(arg(regs, 0), v);
+    return 0;
+}
+uint32_t Win::gl_multitexcoord3f(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0;
+    gl_ring_flush();
+    glMultiTexCoord3f(arg(regs, 0), u2f(arg(regs, 1)), u2f(arg(regs, 2)), u2f(arg(regs, 3)));
+    return 0;
+}
+uint32_t Win::gl_multitexcoord3fv(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0;
+    const auto* p = gptr(arg(regs, 1), 12u);
+    if (!p) return 0;
+    GLfloat v[3];
+    memcpy(v, p, sizeof(v));
+    gl_ring_flush();
+    glMultiTexCoord3fv(arg(regs, 0), v);
+    return 0;
+}
+uint32_t Win::gl_multitexcoord4f(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0;
+    gl_ring_flush();
+    glMultiTexCoord4f(arg(regs, 0), u2f(arg(regs, 1)), u2f(arg(regs, 2)), u2f(arg(regs, 3)), u2f(arg(regs, 4)));
+    return 0;
+}
+uint32_t Win::gl_multitexcoord4fv(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0;
+    const auto* p = gptr(arg(regs, 1), 16u);
+    if (!p) return 0;
+    GLfloat v[4];
+    memcpy(v, p, sizeof(v));
+    gl_ring_flush();
+    glMultiTexCoord4fv(arg(regs, 0), v);
+    return 0;
 }
 uint32_t Win::gl_multitexcoord2f(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active) gl_ring().push4(GlCmdRing::kMultiTexCoord2f, arg(regs, 0), arg(regs, 1), arg(regs, 2));
