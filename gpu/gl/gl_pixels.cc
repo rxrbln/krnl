@@ -1057,7 +1057,7 @@ template <typename T> void pixel_map_set(GLenum map, GLsizei mapsize, const T* v
     }
 }
 
-template <typename T> void pixel_map_get(GLenum map, T* values, float max) {
+template <typename T> void pixel_map_get(GLenum map, T* values, double max) {
     DynArray<float>* m = pixel_map(map);
     if (!m || !values) return;
     if (!m->count) {
@@ -1108,7 +1108,7 @@ static void pixel_map_unpack(GLenum map, GLsizei mapsize, const T* values, float
     pixel_map_set(map, mapsize, values, scale);
 }
 
-template <typename T> static void pixel_map_pack(GLenum map, T* values, float scale) {
+template <typename T> static void pixel_map_pack(GLenum map, T* values, double scale) {
     if (begin_reject()) return;
     if (map >= GL_PIXEL_MAP_I_TO_I && map <= GL_PIXEL_MAP_A_TO_A) {
         const void* dst = values;
@@ -1132,7 +1132,7 @@ void glPixelMapusv(GLenum map, GLsizei mapsize, const GLushort* values) {
     pixel_map_unpack(map, mapsize, values, 65535.0f, glPixelMapusv);
 }
 void glGetPixelMapfv(GLenum map, GLfloat* values) { if (core_rejects()) return; pixel_map_pack(map, values, 0.0f); }
-void glGetPixelMapuiv(GLenum map, GLuint* values) { if (core_rejects()) return; pixel_map_pack(map, values, 4294967295.0f); }
+void glGetPixelMapuiv(GLenum map, GLuint* values) { if (core_rejects()) return; pixel_map_pack(map, values, 4294967295.0); }
 void glGetPixelMapusv(GLenum map, GLushort* values) { if (core_rejects()) return; pixel_map_pack(map, values, 65535.0f); }
 
 // Element size of a pixel type: the whole pixel for packed types, one bit's byte for GL_BITMAP, 0 if unknown
