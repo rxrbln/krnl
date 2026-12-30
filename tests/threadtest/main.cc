@@ -621,6 +621,50 @@ void test_calls() {
     check(signals != 0, "signals", maps);
 }
 
+// Another process sends signals to this one, which sleeps while its threads want all CPUs, then reads and writes a file
+void test_signals() {
+    static volatile sig_atomic_t signals = 0;
+    signal(SIGUSR1, [](int) { signals = signals + 1; });
+    const int fd = open(kFile, O_CREAT | O_TRUNC | O_RDWR, 0600);
+    check(fd >= 0 && pwrite(fd, "1234567", 8, 0) == 8, "file for signals", errno);
+    const pid_t me = getpid(), from = fork();
+    if (from == 0) {
+        for (const long t0 = ms_now(); ms_now() - t0 < 1000; usleep(200)) if (kill(me, SIGUSR1) != 0) _exit(1);
+        _exit(0);
+    }
+    if (!check(from > 0, "fork", errno)) return;
+    g_stop = false;
+    {
+        const long cpus = sysconf(_SC_NPROCESSORS_ONLN), t0 = ms_now();
+        Group others(cpus < Group::kMax ? static_cast<int>(cpus) : Group::kMax, [](void*) -> void* {
+            while (!g_stop) {}
+            return nullptr;
+        });
+        for (int i = 0; i < 10; ++i) usleep(20000);
+        const long ms = ms_now() - t0;
+        check(ms >= 200 && ms < 5000, "sleep between signals", ms);
+        g_stop = true;
+        others.join();
+    }
+    int broken = 0;
+    for (const long t0 = ms_now(); ms_now() - t0 < 900;) {
+        char buf[8] = "1234567";
+        const ssize_t w = pwrite(fd, buf, 8, 0), e = errno, r = pread(fd, buf, 8, 0);
+        check(w == 8 || (w < 0 && e == EINTR), "write between signals", w < 0 ? -e : w);
+        check(r == 8 || (r < 0 && errno == EINTR), "read between signals", r < 0 ? -errno : r);
+        broken += w < 0 || r < 0;
+    }
+    int status = 1;
+    pid_t r;
+    while ((r = waitpid(from, &status, 0)) < 0 && errno == EINTR) {}
+    check(r == from && status == 0, "sender", status);
+    signal(SIGUSR1, SIG_DFL);
+    close(fd);
+    unlink(kFile);
+    check(signals >= 20, "signals of a process", signals);
+    printf("[threadtest] %d signals, %d calls interrupted\n", static_cast<int>(signals), broken);
+}
+
 } // namespace
 
 extern "C" int main() {
@@ -629,7 +673,7 @@ extern "C" int main() {
         void (*run)();
     } const tests[] = {{"local", test_local_data}, {"locks", test_locks}, {"waits", test_waits}, {"files", test_files}, {"heap", test_heap},
                        {"usr heap", test_usr_heap}, {"sessions", test_sessions},
-                       {"detached", test_detached}, {"exit", test_exit}, {"calls", test_calls}, {"processes", test_processes}};
+                       {"detached", test_detached}, {"exit", test_exit}, {"calls", test_calls}, {"signals", test_signals}, {"processes", test_processes}};
     for (const auto& t : tests) {
         const long t0 = ms_now();
         t.run();

@@ -82,6 +82,7 @@ int fail_status(int32_t status) {
     case abi::kErrReset: return fail(ECONNRESET);
     case abi::kErrExists: return fail(EADDRINUSE);
     case abi::kErrBusy: return fail(EISCONN);
+    case abi::kErrIntr: return fail(EINTR);
     case abi::kErrTimedOut: return fail(ETIMEDOUT);
     default: return fail(EIO);
     }

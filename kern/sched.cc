@@ -2253,11 +2253,11 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
                 t.blocked_req_owner = 0;
                 t.blocked_xcore = false;
                 t.pending_ipc_done = true;
-                t.pending_ipc_status = abi::kErrReset;
+                t.pending_ipc_status = abi::kErrIntr;
             } else if (t.batch_count > 0) {
                 for (uint8_t k = 0; k < t.batch_count; ++k) {
                     if (t.batch_req_ids[k] != 0) {
-                        t.batch_results[k] = abi::kErrReset;
+                        t.batch_results[k] = abi::kErrIntr;
                         trace(TraceEvent::Cancel, t.id, t.batch_req_ids[k]);
                         t.batch_req_ids[k] = 0;
                     }

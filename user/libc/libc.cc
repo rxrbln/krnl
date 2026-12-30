@@ -2547,7 +2547,7 @@ int nanosleep(const struct timespec* req, struct timespec* rem) {
     if (ms == 0) usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 242));
     while (ms > 0) { // a request takes 32 bits
         const uint32_t n = ms < UINT32_MAX ? static_cast<uint32_t>(ms) : UINT32_MAX;
-        (void)ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, n, 242));
+        while (usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, n, 242)) == abi::kErrAgain) {}
         ms -= n;
     }
     if (rem) *rem = {};
