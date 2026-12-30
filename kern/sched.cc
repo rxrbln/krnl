@@ -339,13 +339,14 @@ void kcons_kick_locked() {
 void read_machine_clock() {
     const uint64_t secs = g_hal->rtc_unix_secs ? g_hal->rtc_unix_secs() : 0;
     const int64_t base = static_cast<int64_t>(secs) + g_rtc_offset - static_cast<int64_t>(g_timer_ticks / 100u);
-    if (secs != 0 && base > 0) g_rtc_base_secs = static_cast<uint64_t>(base);
+    if (secs != 0 && base > 0) store_rtc_base(static_cast<uint64_t>(base));
 }
 
 // Sets the time, also that of the machine's clock, and tells the servers that keep another one (kern lock held).
 void set_clock(uint64_t secs) {
     const uint64_t elapsed = g_timer_ticks / 100u;
-    g_rtc_base_secs = secs > elapsed ? secs - elapsed : 0;
+    const int64_t base = static_cast<int64_t>(secs) - static_cast<int64_t>(elapsed);
+    store_rtc_base(static_cast<uint64_t>(base));
     const int64_t machine = static_cast<int64_t>(secs) - g_rtc_offset;
     if (g_hal->rtc_set_unix_secs && machine > 0) g_hal->rtc_set_unix_secs(static_cast<uint64_t>(machine));
     ++g_clock_sets;
@@ -2072,7 +2073,13 @@ struct SigFrame {
 static_assert(sizeof(SigFrame) % 16 == 0, "SigFrame must be 16-byte aligned");
 
 // Stack pointer for a function that starts on the stack below top.
-hal::VirtAddr call_sp(hal::VirtAddr top) { return (top - g_boot->call_frame) & ~static_cast<hal::VirtAddr>(15); }
+hal::VirtAddr call_sp(hal::VirtAddr top) {
+#ifdef __hppa__
+    return (top - g_boot->call_frame) & ~static_cast<hal::VirtAddr>(63);
+#else
+    return (top - g_boot->call_frame) & ~static_cast<hal::VirtAddr>(15);
+#endif
+}
 
 // Some ports write the arguments of that function below it: the page may be missing yet, or shared since a fork.
 bool ready_call_sp(Task& t, hal::VirtAddr sp) { return fault_user_range(&t, sp - 16u, 16u, true); }
@@ -2106,10 +2113,18 @@ static bool init_siginfo_frame(Task& t, hal::VirtAddr handler, hal::VirtAddr sta
                                const hal::TaskContext& saved_ctx, hal::VirtAddr fault_addr) {
     const hal::VirtAddr lo = g_boot->user_vbase;
     const hal::VirtAddr hi = lo + g_boot->user_vsize;
+#ifdef __hppa__
+    if (stack < lo || stack >= hi) return false;
+    const hal::VirtAddr frame_va = (stack + 15u) & ~hal::VirtAddr{15};
+    if (frame_va < stack || frame_va > hi || sizeof(SigFrame) + 128u > hi - frame_va) return false;
+    const hal::VirtAddr handler_sp_top = (frame_va + sizeof(SigFrame) + 127u) & ~hal::VirtAddr{63};
+    if (handler_sp_top > hi) return false;
+#else
     if (stack <= lo + sizeof(SigFrame) + g_boot->call_frame + 64u || stack > hi) return false;
     const hal::VirtAddr frame_va = (stack - sizeof(SigFrame)) & ~static_cast<hal::VirtAddr>(15u);
     const hal::VirtAddr handler_sp_top = call_sp(frame_va);
     if (handler_sp_top < lo + 64u) return false;
+#endif
     const hal::VirtAddr info_va = frame_va + offsetof(SigFrame, info);
     const hal::VirtAddr uctx_va = frame_va + offsetof(SigFrame, uctx);
 
@@ -2175,6 +2190,7 @@ bool deliver_fault_signal(Task& t, hal::Word cause, hal::VirtAddr fault_addr, bo
         t.sleep_until = 0;
         t.in_signal = true;
         g_hal->ctx_set_tls(&t.ctx, g_hal->ctx_get_tls(&t.saved_sig_ctx));
+        if (&t == cur && g_hal->ctx_load) g_hal->ctx_load(&t.ctx);
     }
     if (t.aspace != prev_as) g_hal->aspace_switch(prev_as != hal::kInvalidAspace ? prev_as : 0);
     return ok;
@@ -2240,6 +2256,7 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
             }
         }
         g_hal->ctx_set_tls(&t.ctx, g_hal->ctx_get_tls(&t.saved_sig_ctx));
+        if (&t == cur && g_hal->ctx_load) g_hal->ctx_load(&t.ctx);
         if (t.aspace != prev_as) g_hal->aspace_switch(prev_as != hal::kInvalidAspace ? prev_as : 0);
         if (t.state == TaskState::kBlocked) {
             t.blocked_pipe_idx = -1;
@@ -2314,7 +2331,7 @@ int32_t handle_signal(Task* caller, const abi::Sqe& sqe, bool* should_resched) {
     if (sig == 0 && sqe.aux[0] != 0) { // the console's server asks for its client
         if ((caller->caps & (kCapConsole | kCapSuper)) == 0) return abi::kErrPerm;
         Task* client = find_task_by_id(static_cast<uint32_t>(sqe.aux[0]));
-        if (!client) return abi::kErrNoEnt;
+        if (!client || !found) return abi::kErrNoEnt;
         caller = &process_of(client);
     }
     // Signal 0 only checks for the process and the permission.
@@ -2955,6 +2972,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     // Tear down the old address space while preserving PID, FDs, CWD, env, binds, and credentials!
     // Stop bus-master DMA and release PCI bindings before freeing DMA buffers on exec().
     release_pci_bindings(p.pid);
+    dma_ring_close_process(p.pid);
     const hal::AspaceId old_aspace = p.aspace;
     release_task_shm(p);
     free_task_vmas(p, old_aspace);
@@ -3299,8 +3317,8 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
             abi::ClockTime ct{};
             if (sqe.op_flags == abi::kClockRealtime) {
                 uint64_t rtc = 0; // two words on 32-bit machines, read under the kernel lock
-                if constexpr (sizeof(uintptr_t) == 8) rtc = __atomic_load_n(&g_rtc_base_secs, __ATOMIC_ACQUIRE);
-                if (rtc == 0u) break;
+                if constexpr (sizeof(uintptr_t) == 8) rtc = load_rtc_base();
+                if (static_cast<int64_t>(rtc) <= 0) break;
                 timer_to_timespec(g_hal->timer_now() - g_clock_start, &ct.sec, &ct.nsec);
                 ct.sec += rtc;
             } else {

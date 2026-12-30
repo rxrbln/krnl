@@ -231,7 +231,8 @@ void pump_audio_slice() {
     while (g_audio.queued() < ahead) {
         uint32_t bytes = g_audio_spec.size;
         uint8_t* const to = g_audio.room(bytes);
-        bytes -= bytes % (8u * frame); // TyrQuake's snd_sdl.c wants multiples of channels * bits per sample
+        // TyrQuake's snd_sdl.c wants multiples of channels * bits per sample; fall back to whole frames at ring wrap.
+        bytes -= bytes >= 8u * frame ? bytes % (8u * frame) : bytes % frame;
         if (!bytes) return;
         memset(to, g_audio_spec.silence, bytes);
         g_audio_spec.callback(g_audio_spec.userdata, to, static_cast<int>(bytes));

@@ -234,7 +234,7 @@ bool dispatch() {
     if (!g_callbacks) return false;
     // The controller reports no other interrupt before a handler has taken the last one, so that one runs here
     bfin_take();
-    bfin::write32(bfin::kIlat, 0xFF60u);
+    bfin::write32(bfin::kIlat, 0xFF40u);
     if (bfin::read32(bfin::kTcntl) & bfin::kTcntlInt) {
         bfin::write32(bfin::kTcntl, bfin::kTcntlPower);
         timer_set_next(g_cpu[0].deadline); // the time was longer than the timer counts, or it is that of the other CPU
@@ -326,22 +326,29 @@ void protect_memory() {
     write32(kDmemControl, (read32(kDmemControl) & ~(3u << 12)) | BFIN_DMEM_CACHE);
 }
 
-// IFLUSH needs a descriptor, too: the second one, else that of the fast code, opens the 4 MB around the code for as long as it takes. The loop has the form that
+// IFLUSH needs a descriptor, too: a dynamic slot opens the 4 MB around the code for as long as it takes. The loop has the form that
 // anomaly 05000491 asks for.
 void icache_sync(hal::PhysAddr pa, size_t len) {
+    if (!len) return;
     const uint32_t end = static_cast<uint32_t>(pa) + len;
+    constexpr uint32_t kSlot = BFIN_CPLB_FIXED * 4u;
     drop_descriptors();
     for (uint32_t a = static_cast<uint32_t>(pa) & ~31u, next; a < end; a = next) {
         const uint32_t base = a & ~(kUserBase - 1u);
         next = end - base > kUserBase ? base + kUserBase : end;
-        bfin::write32(bfin::kIcplbAddr0 + 4u, base);
-        if (base) bfin::write32(bfin::kIcplbData0 + 4u, BFIN_CPLB_VALID | BFIN_CPLB_CODE_CACHE | BFIN_CPLB_4M);
+        if (base) {
+            bfin::write32(bfin::kIcplbData0 + kSlot, 0u);
+            bfin::write32(bfin::kIcplbAddr0 + kSlot, base);
+            bfin::write32(bfin::kIcplbData0 + kSlot, BFIN_CPLB_VALID | BFIN_CPLB_CODE_CACHE | BFIN_CPLB_4M);
+            bfin::csync();
+        }
         asm volatile("SSYNC; LSETUP (1f, 2f) LC0 = %1; 1: IFLUSH [%0++]; NOP; NOP; 2: NOP; SSYNC;"
                      : "+a"(a) : "a"((next - a + 31u) / 32u) : "memory", "LC0", "LT0", "LB0");
-        bfin::write32(bfin::kIcplbData0 + 4u, 0u);
+        if (base) {
+            bfin::write32(bfin::kIcplbData0 + kSlot, 0u);
+            bfin::csync();
+        }
     }
-    bfin::write32(bfin::kIcplbAddr0 + 4u, 0xFFA00000u);
-    bfin::write32(bfin::kIcplbData0 + 4u, kFastCode);
     rights_changed(); // the code on the other core, too
 }
 
@@ -473,6 +480,13 @@ bool set_rights(AspaceRec& rec, uint32_t va, uint32_t rights) {
 }
 
 void aspace_destroy(hal::AspaceId id) {
+    for (uint32_t i = 0; i < BFIN_CPUS; ++i) {
+        if (g_cpu[i].aspace == id) {
+            g_cpu[i].aspace = hal::kInvalidAspace;
+            g_cpu[i].stale = true;
+            if (i == 0) scratch(BFIN_RIGHTS, reinterpret_cast<uintptr_t>(kNoRights.rights));
+        }
+    }
     if (AspaceRec* const rec = g_aspaces.get(id)) {
 #if BFIN_CPUS > 1
         aspace_moves(*rec, 0u);
@@ -547,15 +561,21 @@ void aspace_switch(hal::AspaceId id) {
 
 // A driver's access to a register from core B, or one that trap.S has refused
 bool chip_register(Frame& f) {
-    const uint32_t bytes = f.reg(1) & 0xFFu, device = device_at(f.preg(0));
+    const uint32_t op = f.reg(1), bytes = op & 0xFFu, device = device_at(f.preg(0));
     const AspaceRec* const rec = g_aspaces.get(g_cpu[g_this].aspace);
     if (!rec || device >= g_board.device_count || !(rec->devices >> device & 1u)) return false;
+    const uint32_t size = g_board.devices[device].size;
     const uint32_t offset = f.preg(0) - device_page(device), addr = g_board.devices[device].base + offset;
-    if ((bytes != 2u && bytes != 4u) || addr % bytes || offset >= g_board.devices[device].size) return false;
-    const bool write = f.reg(1) & 0x100u;
+    if ((bytes != 2u && bytes != 4u) || (op & ~0x100u) != bytes || addr % bytes || bytes > size || offset > size - bytes) return false;
+    const bool write = (op & 0x100u) != 0u;
     asm volatile("NOP; NOP; NOP; CSYNC;"); // no access before it is certain, nor a read in front of a write
     if (bytes == 2u) write ? bfin::write16(addr, static_cast<uint16_t>(f.reg(0))) : void(f.reg(0) = bfin::read16(addr));
     else write ? bfin::write32(addr, f.reg(0)) : void(f.reg(0) = bfin::read32(addr));
+    bfin::ssync();
+    if (bfin::read32(bfin::kIlat) & (1u << 5)) {
+        bfin::write32(bfin::kIlat, 1u << 5);
+        return false;
+    }
     return true;
 }
 
@@ -634,6 +654,12 @@ void ctx_set_step(hal::TaskContext* ctx, bool on) {
     s = on ? s | 1u : s & ~1u;
 }
 
+void sanitize_user_loops(Frame* f) {
+    const auto in_user = [](uint32_t a) { return a >= kUserBase && a < g_board.ram_bytes; };
+    if (f->lc0 != 0u && (!in_user(f->lb0) || !in_user(f->lt0))) f->lc0 = 0u;
+    if (f->lc1 != 0u && (!in_user(f->lb1) || !in_user(f->lt1))) f->lc1 = 0u;
+}
+
 void task_grant_io(hal::TaskContext*) {}
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     aspace_switch(aspace);
@@ -643,6 +669,7 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
 #if BFIN_CPUS > 1
     if (g_this) run_second();
 #endif
+    sanitize_user_loops(g_cpu[0].task);
     auto* top = reinterpret_cast<Frame*>(bfin_stack_top) - 1;
     *top = *g_cpu[0].task;
     if (g_cpu[0].stale) renew_descriptors();
@@ -724,6 +751,7 @@ extern "C" void hal_trap(Frame* frame, uint32_t why, uint32_t seqstat, uint32_t 
     if (c.task) program_event(why ? why : BFIN_ASKED, seqstat, why ? pc : frame->pc, data);
     while (dispatch(), second_due()) hal_relax();
     if (!c.task) halt();
+    sanitize_user_loops(c.task);
     *frame = *c.task;
     if (c.stale) renew_descriptors();
     clock_leave();
@@ -792,9 +820,19 @@ extern "C" [[noreturn]] void hal_main() {
     irq_init();
     asm volatile("SYSCFG = %0;" :: "d"(BFIN_SYSCFG));
 
+    const uintptr_t kernel_end = reinterpret_cast<uintptr_t>(bfin_kernel_end);
+    const uint32_t far = far_bytes();
+    if (far > kUserBase || kernel_end > kUserBase - far) {
+        put_hex("\n[hal] kernel + far table exceeds user base: end=0x", static_cast<uint32_t>(kernel_end));
+        put_hex(" far=0x", far);
+        put_hex(" limit=0x", kUserBase);
+        console_putc('\n');
+        halt();
+    }
+
     g_mem.add(0u, g_board.ram_bytes);
-    g_mem.reserve(0u, reinterpret_cast<uintptr_t>(bfin_kernel_end) + far_bytes());
-    phys_zero(reinterpret_cast<uintptr_t>(bfin_kernel_end), far_bytes());
+    g_mem.reserve(0u, kernel_end + far);
+    phys_zero(kernel_end, far);
     g_mem.reserve(KRNL_BFIN_USER_PAGE, kPageSize);
     phys_zero(KRNL_BFIN_USER_PAGE, kPageSize);
     phys_write(KRNL_BFIN_USER_PAGE, bfin_user_code, KRNL_BFIN_CODE_END - KRNL_BFIN_USER_PAGE);

@@ -1117,12 +1117,25 @@ extern uint64_t g_alarm_at;
 extern uint32_t g_load_due;
 extern uint32_t g_load_avg[3];
 extern uint64_t g_rtc_base_secs; // UTC at the boot
+inline uint64_t load_rtc_base() {
+    if constexpr (sizeof(uintptr_t) == 8) return __atomic_load_n(&g_rtc_base_secs, __ATOMIC_ACQUIRE);
+    kern::SpinLockGuard guard(g_clock_lock);
+    return g_rtc_base_secs;
+}
+inline void store_rtc_base(uint64_t base) {
+    if constexpr (sizeof(uintptr_t) == 8) __atomic_store_n(&g_rtc_base_secs, base, __ATOMIC_RELEASE);
+    else {
+        kern::SpinLockGuard guard(g_clock_lock);
+        g_rtc_base_secs = base;
+    }
+}
 extern uint32_t g_clock_sets;    // how often it was set since
 extern int32_t g_rtc_offset;     // rtc.offset=, from the machine's clock to UTC
 extern uint64_t g_boot_epoch;
 inline abi::ClockTime realtime() {
     const uint64_t ticks = g_timer_ticks;
-    return {g_rtc_base_secs + ticks / 100u, static_cast<uint32_t>(ticks % 100u) * 10000000u, 0};
+    const int64_t sec = static_cast<int64_t>(load_rtc_base()) + static_cast<int64_t>(ticks / 100u);
+    return {sec > 0 ? static_cast<uint64_t>(sec) : 0u, static_cast<uint32_t>(ticks % 100u) * 10000000u, 0};
 }
 extern kern::Vec<ShmObject> g_shm;
 extern size_t g_shm_free_hint;
@@ -1892,6 +1905,7 @@ int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched);
 int32_t handle_dma_ring(Task* t, const abi::Sqe& sqe);
 bool dma_ring_irq(uint32_t irq);
 void dma_ring_close(uint32_t irq, uint32_t slot);
+void dma_ring_close_process(uint32_t pid);
 bool swap_begin_fault_in(Task* t, hal::VirtAddr page_va);
 bool swap_wait_reclaim(Task* t);
 bool swap_await_operands(Task* t, hal::VirtAddr ring, abi::Sqe& sqe);

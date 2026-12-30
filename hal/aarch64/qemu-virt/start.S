@@ -377,6 +377,12 @@ hal_cpu_resume:
     ldr  x9,  [x0, #176]
     msr  sctlr_el1, x9
     isb
+    mrs  x9,  id_aa64mmfr1_el1
+    ubfx x9,  x9, #20, #4
+    cbz  x9,  9f
+    .inst 0xd500419f                /* msr pan, #1 */
+    isb
+9:
     ldp  x9,  x10, [x0, #96]
     mov  sp,  x9
     msr  daif, x10
@@ -486,6 +492,12 @@ hal_s3_resume_phys:
     ldr  x9,  [x0, #0xB0]           /* saved sctlr_el1 */
     msr  sctlr_el1, x9
     isb
+    mrs  x9,  id_aa64mmfr1_el1
+    ubfx x9,  x9, #20, #4
+    cbz  x9,  9f
+    .inst 0xd500419f                /* msr pan, #1 */
+    isb
+9:
     ldr  x1,  =hal_s3_resume_hi
     br   x1
 
@@ -652,6 +664,12 @@ hal_s4_resume_entry:
     isb
     msr  sctlr_el1, x9
     isb
+    mrs  x9,  id_aa64mmfr1_el1
+    ubfx x9,  x9, #20, #4
+    cbz  x9,  9f
+    .inst 0xd500419f                /* msr pan, #1 */
+    isb
+9:
     tlbi vmalle1
     ic   iallu
     dsb  ish

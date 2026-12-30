@@ -395,11 +395,24 @@ inline void print_hex(uint32_t v) {
 
 // The vector of an interrupt that came inside the entry of a trap, see hal_trap_dispatch()
 inline uint32_t g_held_vec = 0;
+inline uint32_t g_held_vec2 = 0;
 inline bool handle_held() {
-    const uint32_t vec = g_held_vec;
-    g_held_vec = 0;
-    if (vec != 0u && g_board.handle_irq) g_board.handle_irq(vec);
-    return vec != 0u;
+    bool any = false;
+    for (;;) {
+        uint32_t vec = g_held_vec;
+        if (vec != 0u) {
+            g_held_vec = g_held_vec2;
+            g_held_vec2 = 0u;
+        } else if (g_held_vec2 != 0u) {
+            vec = g_held_vec2;
+            g_held_vec2 = 0u;
+        } else {
+            break;
+        }
+        any = true;
+        if (g_board.handle_irq) g_board.handle_irq(vec);
+    }
+    return any;
 }
 
 inline void wait_for_interrupt() {
@@ -500,7 +513,7 @@ inline int32_t handle_trap(TrapFrame32* frame) {
         const uint32_t orig_pc = frame->pc;
         const uint32_t fva = (vec == 2u) ? (frame->fault_addr & ~0xFFFu) : (frame->pc & ~0xFFFu);
         g_callbacks->on_user_fault(vec, frame->pc, fva);
-        if (g_current_task == caller && caller->pc == orig_pc) {
+        if (caller && g_current_task == caller && caller->pc == orig_pc) {
             *frame = *caller;
             return 1;
         }
@@ -528,7 +541,8 @@ int32_t hal_trap_dispatch(TrapFrame32* frame) {
     // must not switch tasks, the registers are not saved yet: it is handled at the end of that trap or when that waits.
     if (!from_user && is_irq(vec) && frame->pc >= reinterpret_cast<uintptr_t>(m68k_vec_tls) &&
         frame->pc <= reinterpret_cast<uintptr_t>(m68k_trap_entry)) {
-        g_held_vec = vec;
+        if (g_held_vec == 0u) g_held_vec = vec;
+        else if (g_held_vec != vec && g_held_vec2 == 0u) g_held_vec2 = vec;
         frame->pc = reinterpret_cast<uintptr_t>(m68k_trap_entry); // m68k_vec_tls has no end to handle it at
         frame->sr |= 0x0700u;
         return 1;
@@ -536,7 +550,7 @@ int32_t hal_trap_dispatch(TrapFrame32* frame) {
     TrapFrame32* const caller = g_current_task;
     const int32_t resume = handle_trap(frame);
     if (!handle_held() || !from_user) return resume;
-    if (resume == 1 && g_current_task == caller && caller->pc == frame->pc) {
+    if (resume == 1 && caller && g_current_task == caller && caller->pc == frame->pc) {
         *frame = *caller;
         return 1;
     }

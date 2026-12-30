@@ -21,8 +21,17 @@ Ring* ring_of(uint32_t irq) {
 }
 
 void tell(const Ring& r, const hal::DmaProgress& p) {
-    const abi::DmaRingState s{p.done, p.errors, g_hal->timer_now()};
-    g_hal->phys_write(r.state, &s, sizeof(s));
+    const uint64_t now = g_hal->timer_now();
+    if (kern::PageHeap::direct(r.state + sizeof(abi::DmaRingState) - 1u)) {
+        auto* const dst = static_cast<abi::DmaRingState*>(kern::PageHeap::ptr(r.state));
+        dst->errors = p.errors;
+        dst->time = now;
+        __atomic_store_n(&dst->done, p.done, __ATOMIC_RELEASE);
+        return;
+    }
+    g_hal->phys_write(r.state + offsetof(abi::DmaRingState, errors), &p.errors, sizeof(p.errors));
+    g_hal->phys_write(r.state + offsetof(abi::DmaRingState, time), &now, sizeof(now));
+    __atomic_store_n(&static_cast<abi::DmaRingState*>(kern::PageHeap::ptr(r.state))->done, p.done, __ATOMIC_RELEASE);
 }
 
 int32_t open_ring(Task* t, uint32_t irq, const abi::DmaRing& a) {
@@ -31,7 +40,7 @@ int32_t open_ring(Task* t, uint32_t irq, const abi::DmaRing& a) {
     if (!ref || ref->va == 0 || ref->flags) return abi::kErrPerm; // flags: may only read it
     if (ring_of(irq)) return abi::kErrBusy;
     const uint64_t bytes = static_cast<uint64_t>(ref->pages) * page_sz, end = a.offset + uint64_t{a.part} * a.parts;
-    if (unit > 4u || a.part == 0 || a.parts < 2u || ((a.offset | a.part) & (unit - 1u)) || end > bytes || (a.state & 3u) ||
+    if (unit > 4u || a.part == 0 || a.parts < 2u || ((a.offset | a.part) & (unit - 1u)) || end > bytes || (a.state & 7u) ||
         a.state + uint64_t{sizeof(abi::DmaRingState)} > bytes)
         return abi::kErrInval;
     const hal::PhysAddr base = shm_page_pa(a.shm, 0);
@@ -64,6 +73,17 @@ void dma_ring_close(uint32_t irq, uint32_t slot) {
     const uint32_t shm = r->shm;
     g_rings.erase(static_cast<size_t>(r - g_rings.begin()));
     shm_unref(shm, 1);
+}
+
+void dma_ring_close_process(uint32_t pid) {
+    for (size_t i = g_rings.size(); i-- != 0;) {
+        const Ring& r = g_rings[i];
+        if (r.slot >= g_task_count || g_tasks[r.slot].pid != pid) continue;
+        const uint32_t irq = r.irq, shm = r.shm;
+        g_hal->dma_stop(irq);
+        g_rings.erase(i);
+        shm_unref(shm, 1);
+    }
 }
 
 int32_t handle_dma_ring(Task* t, const abi::Sqe& sqe) {

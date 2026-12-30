@@ -88,7 +88,8 @@ extern "C" bool __atomic_compare_exchange_4(volatile void* p, void* expected, un
     PART_FETCH(size, type, add, +)                                                                                   \
     PART_FETCH(size, type, sub, -)                                                                                   \
     PART_FETCH(size, type, and, &)                                                                                   \
-    PART_FETCH(size, type, or, |)
+    PART_FETCH(size, type, or, |)                                                                                    \
+    PART_FETCH(size, type, xor, ^)
 #define PART_FETCH(size, type, name, op)                                                                             \
     extern "C" type __atomic_fetch_##name##_##size(volatile void* p, type v, int) {                                 \
         return part<type>(p, [v](type& x) { return x = static_cast<type>(x op v), true; });                          \

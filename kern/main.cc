@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "internal.h"
+#ifndef KRNL_CONFIG
+#define KRNL_CONFIG ""
+#endif
 #ifdef __x86_64__
 #include <cpuid.h>
 #endif
@@ -436,7 +439,13 @@ bool remap_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr new_pa, ui
 
 // The same for the copy of a shared page, which is given back.
 bool replace_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr old_pa, hal::PhysAddr new_pa, uint32_t flags) {
-    if (!remap_page(aspace, va, new_pa, flags)) return false;
+    if (!g_hal->aspace_map_page(aspace, va, 0, 0)) return false;
+    tlb_shootdown_broadcast(aspace);
+    if (!map_filled_page(aspace, va, new_pa, flags)) {
+        const uint32_t restore = g_pmm.ref_count(old_pa) > 1u ? (flags & ~hal::kMapWrite) : flags;
+        (void)map_filled_page(aspace, va, old_pa, restore);
+        return false;
+    }
     g_pmm.free_page(old_pa);
     return true;
 }

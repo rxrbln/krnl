@@ -537,9 +537,13 @@ endif
 
 # The platforms of an architecture share its objects. Those of ppc64 have different CPUs: the objects for another one go.
 CPU_STAMP := build/$(ARCH)/cpu
+ifeq ($(findstring n,$(firstword -$(MAKEFLAGS))),)
+ifeq ($(filter clean distclean,$(MAKECMDGOALS)),)
 CPU_SYNC  := $(shell mkdir -p $(dir $(CPU_STAMP)); was=$$(cat $(CPU_STAMP) 2>/dev/null); [ "$$was" = "$(strip $(ARCHFLAGS))" ] || { \
-	[ -z "$$was" ] || find build/$(ARCH) $(wildcard build/$(ARCH)-*) -name '*.[oad]' -delete -o -name '*.so' -delete -o -name '*.elf' -delete; \
+	[ -z "$$was" ] || find build/$(ARCH) $(wildcard $(BUILD_DIR)) -name '*.[oad]' -delete -o -name '*.so' -delete -o -name '*.elf' -delete; \
 	printf '%s\n' "$(strip $(ARCHFLAGS))" > $(CPU_STAMP); })
+endif
+endif
 
 # VisionFive 2 I2C buses are enabled by default only for that board.
 # Override VF2_I2C=0/1 to disable or enable them explicitly.
@@ -1817,7 +1821,7 @@ USB_HDRS := user/common/klog.h user/common/usb_boards.h usb/core/usb.h usb/core/
 	user/common/vec.h user/common/mem.h user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h
 PCI_CLIENT_H := user/common/pci_client.h user/common/klog.h user/common/ring_client.h
 BLK_DRV_H := blk/drivers/blk_drv.h $(PCI_CLIENT_H)
-NAND_H := blk/nand/nand.h user/common/vec.h $(ABI_HDRS)
+NAND_H := blk/nand/nand.h user/common/bch.h user/common/vec.h $(ABI_HDRS)
 HID_DRV_H := $(HW_HDRS) hid/drivers/hid_drv.h $(PCI_CLIENT_H)
 SND_DRV_H := snd/drivers/snd_drv.h user/common/pcm_convert.h user/common/pcm_position.h $(PCI_CLIENT_H)
 FW_OHCI_H := firewire/ohci/ohci.h $(PCI_CLIENT_H)
@@ -2737,7 +2741,8 @@ $(RIVR_ALIASES:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%-rivr.elf: rivr/test
 	@mkdir -p $(dir $@)
 	rivr/build/rivr --target $(RIVR_TARGET) $(RIVR_CPU_FLAG) -Os $< -o $@
 
-RIVR_STOCK_TOOLS := $(if $(RIVR_TARGET),$(filter-out sh,$(RIVR_TOOLS))) # else from user/ext2bin
+# else from user/ext2bin
+RIVR_STOCK_TOOLS := $(if $(RIVR_TARGET),$(filter-out sh,$(RIVR_TOOLS)))
 $(RIVR_STOCK_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: rivr/tests/tools/%.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
 	rivr/build/rivr --target $(RIVR_TARGET) $(RIVR_CPU_FLAG) -Os $< $(if $(filter awk bc,$*),rivr/lib/math.rv) -o $@
@@ -4855,7 +4860,7 @@ sdk: $(SDK_LIBS)
 	@{ echo 'KRNL_CC := clang'; echo 'KRNL_CXX := $(CXX)'; echo 'KRNL_AR := $(AR)'; echo 'KRNL_LD := $(LD)'; \
 	echo 'KRNL_CFLAGS := --target=$(USER_TRIPLE) $(USER_AFLAGS) -ffreestanding -fno-pic -fno-pie -ftls-model=local-exec -ffunction-sections -fdata-sections -nostdinc $(foreach d,include/libc include include/SDL,-isystem $(CURDIR)/$(d)) -isystem $(shell clang -print-resource-dir)/include'; \
 	echo 'KRNL_CXXFLAGS := $$(KRNL_CFLAGS) -isystem $(CURDIR)/user -std=c++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -fno-c++-static-destructors -nostdinc++'; \
-	echo 'KRNL_LDFLAGS := -T $(CURDIR)/$(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib'; \
+	echo 'KRNL_LDFLAGS := -T $(CURDIR)/$(USER_LD) -z max-page-size=$(USER_PAGE) --gc-sections -nostdlib'; \
 	echo 'KRNL_DYN_LDFLAGS := -pie $(DYN_ENTRY) -z now -z max-page-size=$(USER_PAGE) --dynamic-linker=/boot/ld.so -nostdlib $(CURDIR)/$(PIC_DIR)/crt1.o'; \
 	echo 'KRNL_SHARED_LIBS := $(CURDIR)/build/$(ARCH)/libSDL.so $(CURDIR)/build/$(ARCH)/libGL.so $(CURDIR)/build/$(ARCH)/libc.so'; \
 	echo 'KRNL_LIBS := $(addprefix $(CURDIR)/,$(SDK_LIBS))'; \

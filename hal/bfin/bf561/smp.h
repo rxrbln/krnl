@@ -58,6 +58,7 @@ void run_on_core_b() {
     static uint32_t runs;
     Cpu& c = g_cpu[1];
     CoreB& b = bfin_core_b;
+    sanitize_user_loops(c.task);
     b.frame = *c.task;
     b.rights = reinterpret_cast<uintptr_t>(g_aspaces.get(c.aspace)->rights), b.ram_end = g_board.ram_bytes;
     const CodeDescriptor d = code_descriptor(c);

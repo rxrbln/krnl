@@ -37,6 +37,29 @@ constexpr uint64_t kStableUs = 60000000;    // a service that ran this long star
 constexpr uint32_t kSuperviseMs = 1000; // looks at the servers at least this often while a CPU has work
 constexpr size_t kCoreSvcs = 4;
 
+enum DaemonIdx : size_t {
+    kDaemonSyslogd = 0,
+    kDaemonHttpd,
+    kDaemonRshd,
+    kDaemonExt2,
+    kDaemonDevmgr,
+    kDaemonHid,
+    kDaemonGpu,
+    kDaemonSnd,
+    kDaemonP9,
+    kDaemonNfs,
+    kDaemonWm,
+    kDaemonUsb,
+    kDaemonAcpi,
+    kDaemonBt,
+    kDaemonUvc,
+    kDaemonUsbSerial,
+    kDaemonSmb,
+    kDaemonLoop,
+    kDaemonZram,
+    kDaemonCount,
+};
+
 int32_t ring_call_retry(abi::IoRing& ring, const abi::Sqe& sq, int max_tries = kMaxRingRetries) {
     int32_t r = abi::kErrAgain;
     for (int i = 0; i < max_tries; ++i) {
@@ -917,7 +940,7 @@ int32_t kexec(abi::IoRing& ring, Image*& image, ManagedSvc* svcs, ManagedSvc* da
     if (!rc) rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetAffinity, 0, 0, 0, 1, 44));
     const bool pinned = !rc;
     if (!rc) rc = sync_control(ring, "/fat/.ctl");
-    ManagedSvc& root = daemons[3];
+    ManagedSvc& root = daemons[kDaemonExt2];
     // A disk-backed root must have no clients left. Its server flushes and exits atomically.
     if (!rc) rc = sync_control(ring, root.args ? "/.ctl" : "/ext2/.ctl", root.args != nullptr);
     const bool restore_root = !rc && root.args;
@@ -931,7 +954,7 @@ int32_t kexec(abi::IoRing& ring, Image*& image, ManagedSvc* svcs, ManagedSvc* da
     // Stop USB after its clients and start it first if the kernel refuses the handoff.
     usr::Vec<ManagedSvc*> devices, stopped;
     for (GpuInstance& g : gpus) (void)devices.push(&g.svc);
-    ManagedSvc* const fixed[] = {&daemons[6], &daemons[7], &daemons[5], &daemons[13], &svcs[1], &svcs[2], &daemons[11]};
+    ManagedSvc* const fixed[] = {&daemons[kDaemonGpu], &daemons[kDaemonSnd], &daemons[kDaemonHid], &daemons[kDaemonBt], &svcs[1], &svcs[2], &daemons[kDaemonUsb]};
     (void)devices.append(fixed, sizeof(fixed) / sizeof(*fixed));
     if (devices.failed() || !stopped.reserve(devices.size())) rc = abi::kErrNoMem;
     for (ManagedSvc* s : devices) {
@@ -952,7 +975,7 @@ int32_t kexec(abi::IoRing& ring, Image*& image, ManagedSvc* svcs, ManagedSvc* da
                 (void)stopped.push(s);
                 s->pid = -1;
             }
-            rc = status == 0 || (status == 128 + abi::kSigTerm && s != &svcs[1] && s != &svcs[2] && s != &daemons[11])
+            rc = status == 0 || (status == 128 + abi::kSigTerm && s != &svcs[1] && s != &svcs[2] && s != &daemons[kDaemonUsb])
                      ? abi::kErrOk : abi::kErrIo;
             break;
         }
@@ -1295,6 +1318,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         {"loop-srv", abi::kCapServer, -1, "/dev/loop.ctl"},
         {"zram-srv", abi::kCapServer, -1, "/dev/zram.ctl"},
     };
+    static_assert(sizeof(daemons) / sizeof(daemons[0]) == kDaemonCount);
 
     // Parse kernel command line early so tmpfs-srv knows whether to mount at "/" or "/tmp".
     VolumeArgs root_args, nfs_args, smb_args;
@@ -1367,20 +1391,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 #if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
     // The ACPI start methods come before the drivers: they may switch devices off.
     if (file_contains(ring, "/dev/acpi", "acpi=ok")) {
-        ManagedSvc& acpi = daemons[12];
-        daemons[4].pid = spawn_with_caps(ring, daemons[4].name, daemons[4].caps, abi::kSpawnServer);
+        ManagedSvc& acpi = daemons[kDaemonAcpi];
+        daemons[kDaemonDevmgr].pid = spawn_with_caps(ring, daemons[kDaemonDevmgr].name, daemons[kDaemonDevmgr].caps, abi::kSpawnServer);
         acpi.pid = spawn_with_caps(ring, acpi.name, acpi.caps, abi::kSpawnServer);
         if (acpi.pid >= 0) wait_for_service(ring, "/dev/acpi/devices", acpi.pid);
     }
 #endif
 
     // blk-srv and the other class drivers are waiting for it.
-    ManagedSvc& usb = daemons[11];
+    ManagedSvc& usb = daemons[kDaemonUsb];
     const bool board_usb = usr::board_has_usb(ring);
     if (board_usb || file_contains(ring, "/dev/pci", "cls=0c:03"))
         usb.pid = spawn_with_caps(ring, usb.name, usb.caps, abi::kSpawnServer);
     if (board_usb && usb.pid >= 0) {
-        ManagedSvc& hid = daemons[5];
+        ManagedSvc& hid = daemons[kDaemonHid];
         hid.pid = spawn_with_caps(ring, hid.name, hid.caps, abi::kSpawnServer);
     }
 
@@ -1390,22 +1414,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const bool pine_audio = board_usb && pine_audio_opt;
     if (root_len) {
         root_args.set(root_spec, root_len, "/", " rw root");
-        daemons[3].args = root_args.text.data();
+        daemons[kDaemonExt2].args = root_args.text.data();
     }
-    daemons[3].pid = spawn_with_caps(ring, daemons[3].name, daemons[3].caps, abi::kSpawnServer, daemons[3].args);
+    daemons[kDaemonExt2].pid = spawn_with_caps(ring, daemons[kDaemonExt2].name, daemons[kDaemonExt2].caps, abi::kSpawnServer, daemons[kDaemonExt2].args);
     if (nfs_len) {
-        ManagedSvc& service = daemons[9];
+        ManagedSvc& service = daemons[kDaemonNfs];
         nfs_args.set(nfs_spec, nfs_len, "/nfs", "");
         service.args = nfs_args.text.data();
         service.pid = spawn_with_caps(ring, service.name, service.caps, abi::kSpawnServer, service.args);
     }
     if (smb_len) {
-        ManagedSvc& service = daemons[15];
+        ManagedSvc& service = daemons[kDaemonSmb];
         smb_args.set(smb_spec, smb_len, "/smb", smb_login.data());
         service.args = smb_args.text.data();
         service.pid = spawn_with_caps(ring, service.name, service.caps, abi::kSpawnServer, service.args);
     }
-    if (daemons[3].pid >= 0) wait_for_service(ring, root_len ? "/.ctl" : "/ext2", daemons[3].pid);
+    if (daemons[kDaemonExt2].pid >= 0) wait_for_service(ring, root_len ? "/.ctl" : "/ext2", daemons[kDaemonExt2].pid);
 
     // 3. Serve /proc/svc for live service inspection and supervised restarts. Early requests wait for the loop below.
     static constexpr char kSvcPath[] = "/proc/svc";
@@ -1449,10 +1473,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     bool terminal_started = false;
     char gpu0_args[48]{};
     usr::Vec<GpuInstance> gpus; // cards 1..
-    plan_gpus(ring, daemons[6], gpu0_args, gpus);
+    plan_gpus(ring, daemons[kDaemonGpu], gpu0_args, gpus);
     if (graphical) {
-        ManagedSvc& hid = daemons[5];
-        ManagedSvc& gpu = daemons[6];
+        ManagedSvc& hid = daemons[kDaemonHid];
+        ManagedSvc& gpu = daemons[kDaemonGpu];
         if (hid.pid < 0) hid.pid = spawn_with_caps(ring, hid.name, hid.caps, abi::kSpawnServer);
         gpu.pid = spawn_daemon(ring, gpu, abi::kSpawnServer);
         if (gpu.pid >= 0) wait_for_service(ring, "/dev/dri/card0", gpu.pid);
@@ -1470,15 +1494,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (GpuInstance& g : gpus) g.svc.pid = spawn_daemon(ring, g.svc, abi::kSpawnServer);
     }
 #if defined(KRNL_INTERACTIVE) || defined(KRNL_GUI)
-    if (!terminal_started && daemons[5].pid < 0)
-        daemons[5].pid = spawn_with_caps(ring, daemons[5].name, daemons[5].caps, abi::kSpawnServer);
+    if (!terminal_started && daemons[kDaemonHid].pid < 0)
+        daemons[kDaemonHid].pid = spawn_with_caps(ring, daemons[kDaemonHid].name, daemons[kDaemonHid].caps, abi::kSpawnServer);
 #endif
 #if defined(__x86_64__) && (defined(KRNL_INTERACTIVE) || defined(KRNL_GUI))
     if (!graphical && !vga_console && !terminal_started)
         (void)spawn_with_caps(ring, "intelwm", abi::kCapSuper | abi::kCapServer, abi::kSpawnServer, "intelwm console-pm");
 #endif
     // Spawn hello and the text shell; attach /dev/cons to stdio (0, 1, 2) for sh.
-    if (daemons[16].pid < 0) daemons[16].pid = spawn_with_caps(ring, daemons[16].name, daemons[16].caps, abi::kSpawnServer);
+    if (daemons[kDaemonLoop].pid < 0) daemons[kDaemonLoop].pid = spawn_with_caps(ring, daemons[kDaemonLoop].name, daemons[kDaemonLoop].caps, abi::kSpawnServer);
     if (!terminal_started) {
         static constexpr char kHello[] = "hello";
         (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, abi::kCapSpawn | abi::kCapBind,
@@ -1491,22 +1515,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (cfd >= 0) usr::close(ring, cfd);
     }
     // Started as a server like the other resident daemons, so it does not keep a client session alive.
-    if (remote_login_configured(ring)) daemons[2].pid = spawn_with_caps(ring, daemons[2].name, daemons[2].caps, abi::kSpawnServer);
+    if (remote_login_configured(ring)) daemons[kDaemonRshd].pid = spawn_with_caps(ring, daemons[kDaemonRshd].name, daemons[kDaemonRshd].caps, abi::kSpawnServer);
     ManagedSvc ssh{"sshd", 0, start_sshd(ring, root_len != 0)};
     ssh.ssh = true;
 #if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
     // The first read of /dev/drivers binds the rest of the hardware (SMBus, CPU temperature sensors).
-    if (daemons[4].pid < 0) daemons[4].pid = spawn_with_caps(ring, daemons[4].name, daemons[4].caps, abi::kSpawnServer);
-    if (daemons[4].pid >= 0) wait_for_service(ring, "/dev/drivers", daemons[4].pid);
+    if (daemons[kDaemonDevmgr].pid < 0) daemons[kDaemonDevmgr].pid = spawn_with_caps(ring, daemons[kDaemonDevmgr].name, daemons[kDaemonDevmgr].caps, abi::kSpawnServer);
+    if (daemons[kDaemonDevmgr].pid >= 0) wait_for_service(ring, "/dev/drivers", daemons[kDaemonDevmgr].pid);
     (void)file_contains(ring, "/dev/drivers", "\n");
     if (usb.pid >= 0) {
         wait_for_service(ring, "/dev/usb/devices", usb.pid);
         if (has_usb_interface(ring, ":e001")) {
-            ManagedSvc& bt = daemons[13];
+            ManagedSvc& bt = daemons[kDaemonBt];
             bt.pid = spawn_with_caps(ring, bt.name, bt.caps, abi::kSpawnServer);
         }
         if (has_usb_interface(ring, ":0e01")) {
-            ManagedSvc& uvc = daemons[14];
+            ManagedSvc& uvc = daemons[kDaemonUvc];
             uvc.pid = spawn_with_caps(ring, uvc.name, uvc.caps, abi::kSpawnServer);
         }
     }
@@ -1516,7 +1540,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         || file_contains(ring, "/dev/pci", "cls=04:03") || file_contains(ring, "/dev/pci", "cls=04:01") ||
         file_contains(ring, "/dev/drivers", " role=snd")
 #endif
-    ) daemons[7].pid = spawn_with_caps(ring, daemons[7].name, daemons[7].caps, abi::kSpawnServer);
+    ) daemons[kDaemonSnd].pid = spawn_with_caps(ring, daemons[kDaemonSnd].name, daemons[kDaemonSnd].caps, abi::kSpawnServer);
 
     uint32_t restarts = 0;
     abi::IpcMsg msg{};
@@ -1540,7 +1564,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         fn(ssh);
     };
     svcs[3].endpoint = root_len ? "/tmp" : "/";
-    daemons[3].endpoint = root_len ? "/" : "/ext2";
+    daemons[kDaemonExt2].endpoint = root_len ? "/" : "/ext2";
     // Only replace clients that cannot reuse descriptors from an old server.
     // Keep mounted filesystems alive. Bluetooth can use UART without USB.
     const auto needs = [](ManagedSvc& client, ManagedSvc& server, bool reconnect) {
@@ -1548,13 +1572,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         client.provider = server.pid;
         client.reconnect = reconnect;
     };
-    needs(daemons[1], svcs[2], true);  // httpd
-    needs(daemons[2], svcs[2], true);  // rshd
+    needs(daemons[kDaemonHttpd], svcs[2], true);  // httpd
+    needs(daemons[kDaemonRshd], svcs[2], true);   // rshd
     needs(ssh, svcs[2], true);
-    needs(daemons[9], svcs[2], false); // nfs
-    needs(daemons[15], svcs[2], false); // smb
-    needs(daemons[10], daemons[6], true); // wm
-    needs(daemons[14], usb, true); // uvc
+    needs(daemons[kDaemonNfs], svcs[2], false);   // nfs
+    needs(daemons[kDaemonSmb], svcs[2], false);   // smb
+    needs(daemons[kDaemonWm], daemons[kDaemonGpu], true); // wm
+    needs(daemons[kDaemonUvc], usb, true); // uvc
     const auto available = [&](const ManagedSvc& s) {
         return !s.dependency || (!job.owns(s.dependency) && s.dependency->ready);
     };
@@ -1902,7 +1926,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     job.action = Action::Stop;
                 } else return abi::kErrInval;
                 if (name) {
-                    named_services(name, daemons, sizeof(daemons) / sizeof(daemons[0]), daemons[6], gpus, job.targets);
+                    named_services(name, daemons, kDaemonCount, daemons[kDaemonGpu], gpus, job.targets);
                     if (str_eq(name, "sshd") && job.action != Action::Read) (void)job.targets.push(&ssh);
                     if (core) for (auto& s : svcs) if (str_eq(s.name, name)) {
                         job.core_restart = job.action == Action::Restart;
@@ -1918,7 +1942,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             if (!available(*s)) return abi::kErrBusy;
                             job.provider = s->dependency->pid;
                         }
-                        if (s == &daemons[3] && root_len && job.action != Action::Start) return abi::kErrBusy;
+                        if (s == &daemons[kDaemonExt2] && root_len && job.action != Action::Start) return abi::kErrBusy;
                         if (s == &svcs[3] && !root_len) return abi::kErrBusy;
                     }
                 }

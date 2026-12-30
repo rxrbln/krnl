@@ -62,6 +62,11 @@ For a board of your own, `BFIN_DTS=/path/to/bf537-mine.dts PLATFORM=bf537-mine` 
   of revision 0.5 does it as well (`BFIN_EXTRA_MODS=bfin-loops` tests it). So a program can run the code of others, but not read or change it.
   Code that a program makes itself, and that of a program with a megabyte of it or more, is in pages with own descriptors: it has to do without
   hardware loops (`-fno-branch-count-reg`).
+- Hardware loop comparators (`LB0`/`LB1`, `LT0`/`LT1`, `LC0`/`LC1`) are user-writable and remain active in supervisor mode upon exception or interrupt
+  entry until the handler clears `LC0`/`LC1`. The kernel clears `LC0`/`LC1` on kernel entry and sanitizes user frames before resuming user mode (zeroing
+  `LC0`/`LC1` whenever the corresponding `LB`/`LT` falls outside user RAM), preventing returns with supervisor loop targets; however, because the hardware
+  comparators stay active during the first instructions of an exception handler before `LC0`/`LC1` can be cleared, the Blackfin architecture cannot
+  prevent a hostile user program from setting `LB`/`LT` to a supervisor entry stub address.
 - Device registers are open to the kernel only. A driver maps its device and gets at the registers by an exception that checks address, width and
   owner (`include/abi/bfin.h`).
 - Programs have no atomic instruction they could use. The kernel's page for programs has short sequences instead, which start again when an interrupt comes in between.

@@ -389,7 +389,7 @@ void aspace_destroy(hal::AspaceId id) {
 bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
     AspaceRec* rec = g_aspaces.get(id);
     if (!rec || !rec->l1 || (va & 0xFFFu) != 0u || (pa & 0xFFFu) != 0u ||
-        va < 0x10000u || va >= kRamVirtBase) return false;
+        pa >= (1ULL << 34) || va < 0x10000u || va >= kRamVirtBase) return false;
     const uint32_t vpn1 = static_cast<uint32_t>(va >> 22) & 0x3FFu;
     const uint32_t vpn0 = static_cast<uint32_t>(va >> 12) & 0x3FFu;
     uint32_t* l0 = nullptr;
@@ -458,9 +458,18 @@ void aspace_switch(hal::AspaceId id) {
     asm volatile("sfence.vma\ncsrw satp, %0\nsfence.vma" :: "r"(satp) : "memory");
 }
 
-void phys_write(hal::PhysAddr dst, const void* src, size_t len) { hal::phys_write_bytes(dst, src, len, phys_ptr); }
+void phys_write(hal::PhysAddr dst, const void* src, size_t len) {
+    constexpr uint64_t kLimit = static_cast<uint64_t>(kRamPhysBase) + kRamWindow;
+    if (dst < kLimit && len <= kLimit - dst) return hal::phys_write_bytes(dst, src, len, phys_ptr);
+    const auto* s = static_cast<const uint8_t*>(src);
+    hal::each_phys_page(dst, len, phys_ptr, [&](uintptr_t at, size_t n) {
+        memcpy(reinterpret_cast<void*>(at), s, n);
+        s += n;
+    });
+}
 void phys_zero(hal::PhysAddr dst, size_t len) {
-    if (dst < kRamPhysBase + kRamWindow) return hal::phys_zero_bytes(dst, len, phys_ptr);
+    constexpr uint64_t kLimit = static_cast<uint64_t>(kRamPhysBase) + kRamWindow;
+    if (dst < kLimit && len <= kLimit - dst) return hal::phys_zero_bytes(dst, len, phys_ptr);
     hal::each_phys_page(dst, len, phys_ptr, [](uintptr_t at, size_t n) { memset(reinterpret_cast<void*>(at), 0, n); });
 }
 
@@ -719,10 +728,16 @@ void discover(uint32_t boot_hart, uint32_t dtb_pa, char* cmdline, size_t cmdline
             } else if ((n.device_type && str_eq(n.device_type, "memory")) ||
                        (n.depth == 1 && str_starts_with(n.name, "memory"))) {
                 if (n.get_reg(0, addr, size) && size > 0 && addr == kRamPhysBase) {
+                    constexpr uint64_t kSv32PhysLimit = 1ULL << 34;
+                    uint64_t ram_end = kRamPhysBase + size;
+                    if (ram_end < kRamPhysBase || ram_end > kSv32PhysLimit) ram_end = kSv32PhysLimit;
+                    const uint64_t clamped_size = ram_end > kRamPhysBase ? (ram_end - kRamPhysBase) : 0ULL;
                     g_hw.ram_base = kRamPhysBase;
-                    g_hw.ram_end = kRamPhysBase + size;
-                    g_mem.add(kRamPhysBase, size);
-                    got_mem = true;
+                    g_hw.ram_end = ram_end;
+                    if (clamped_size > 0) {
+                        g_mem.add(kRamPhysBase, clamped_size);
+                        got_mem = true;
+                    }
                 }
             } else if (n.has_compatible("ns16550a") || n.has_compatible("ns16550")) {
                 if (n.get_reg_phys(0, addr, size) && addr) {

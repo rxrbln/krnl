@@ -590,7 +590,9 @@ extern "C" [[noreturn]] void hal_main(uint32_t cmdline_pa) {
     init_dino_pci();
 
     const uint32_t k_end_pa = (reinterpret_cast<uint32_t>(_kernel_end) + 0xFFFFFu) & ~0xFFFFFu;
-    const uint32_t total_ram = mmio_r32(kPageZeroMaxMem);
+    uint32_t total_ram = mmio_r32(kPageZeroMaxMem);
+    if (total_ram == 0u) total_ram = 128u * 1024u * 1024u;
+    if (total_ram > 0xF0000000u) total_ram = 0xF0000000u;
     g_mem_regions[0] = hal::MemRegion{
         .base = k_end_pa,
         .size = (total_ram > k_end_pa) ? (total_ram - k_end_pa) : 0u,

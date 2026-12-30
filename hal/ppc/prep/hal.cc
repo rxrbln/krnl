@@ -845,7 +845,7 @@ void init_ppc_mmu() {
 
     uint32_t size = 64u * 1024u;
     while (size < g_ram_size / 128u) size *= 2u;
-    const uint32_t htab_pa = low_ram() - size;
+    const uint32_t htab_pa = (low_ram() - size) & ~(size - 1u);
     g_htab = reinterpret_cast<uint32_t*>(kPhysMapBase + htab_pa);
     g_pteg_mask = size / (kPtegWords * 4u) - 1u;
     memset(g_htab, 0, size);
@@ -980,7 +980,14 @@ uintptr_t ram_ptr(hal::PhysAddr pa) {
     return pa < kDirectMap ? kPhysMapBase + static_cast<uintptr_t>(pa) : g_window.map(pa, 0);
 }
 void* high_page(hal::PhysAddr pa) { return reinterpret_cast<void*>(g_window.map(pa, 1)); }
-void phys_write(hal::PhysAddr pa, const void* src, size_t len) { hal::phys_write_bytes(pa, src, len, ram_ptr); }
+void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
+    if (pa < kDirectMap && len <= kDirectMap - pa) return hal::phys_write_bytes(pa, src, len, ram_ptr);
+    const auto* s = static_cast<const uint8_t*>(src);
+    hal::each_phys_page(pa, len, ram_ptr, [&](uintptr_t at, size_t n) {
+        memcpy(reinterpret_cast<void*>(at), s, n);
+        s += n;
+    });
+}
 void phys_zero(hal::PhysAddr pa, size_t len) {
     hal::each_phys_page(pa, len, ram_ptr, [](uintptr_t at, size_t n) { memset(reinterpret_cast<void*>(at), 0, n); });
 }

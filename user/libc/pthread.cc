@@ -261,7 +261,11 @@ int pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*entry)
     if (a.stack && size < tls + 2 * sizeof(Thread) + PTHREAD_STACK_MIN / 2) return EINVAL;
     auto* base = static_cast<uint8_t*>(a.stack);
     if (!base) { // the control block and the thread-local block come on top of the size asked for
+#ifdef __hppa__
+        const size_t overhead = tls + sizeof(Thread) + 128u;
+#else
         const size_t overhead = tls + sizeof(Thread);
+#endif
         if (guard > SIZE_MAX - size || guard + size > SIZE_MAX - overhead ||
             guard + size + overhead > SIZE_MAX - (kPage - 1u)) {
             return EAGAIN;
@@ -270,12 +274,23 @@ int pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*entry)
         void* const map = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (map == MAP_FAILED) return EAGAIN;
         base = static_cast<uint8_t*>(map);
+#ifdef __hppa__
+        if (guard && mprotect(base + size - guard, guard, PROT_NONE) != 0) {
+            munmap(map, size);
+            return EAGAIN;
+        }
+#else
         if (guard && mprotect(base, guard, PROT_NONE) != 0) {
             munmap(map, size);
             return EAGAIN;
         }
+#endif
     }
+#ifdef __hppa__
+    auto* const t = reinterpret_cast<Thread*>((reinterpret_cast<uintptr_t>(base) + alignof(Thread) - 1u) & ~(alignof(Thread) - 1u));
+#else
     auto* const t = reinterpret_cast<Thread*>((reinterpret_cast<uintptr_t>(base) + size - sizeof(Thread)) & ~(alignof(Thread) - 1));
+#endif
     memset(static_cast<void*>(t), 0, sizeof(*t));
     usr::ring_init(t->ring);
     t->tid = ~0u; // until the kernel writes it
@@ -284,12 +299,21 @@ int pthread_create(pthread_t* thread, const pthread_attr_t* attr, void* (*entry)
     t->arg = arg;
     t->map = a.stack ? nullptr : base;
     t->map_size = size;
+#ifdef __hppa__
+    const uintptr_t block = reinterpret_cast<uintptr_t>(t + 1), tp = krnl_libc::make_tls(block);
+#else
     const uintptr_t block = reinterpret_cast<uintptr_t>(t) - tls, tp = krnl_libc::make_tls(block);
+#endif
     *thread = t;
     __atomic_store_n(&krnl_libc::g_threaded, true, __ATOMIC_RELEASE);
     __atomic_store_n(&krnl_libc::g_thread_fork, &at_fork, __ATOMIC_RELEASE);
     __atomic_fetch_add(&krnl_libc::g_others, 1u, __ATOMIC_RELAXED);
+#ifdef __hppa__
+    auto* const stack_base = reinterpret_cast<uint8_t*>(block + tls);
+    const uintptr_t sp = usr::stack_start(stack_base, static_cast<size_t>((base + size - guard) - stack_base));
+#else
     const uintptr_t sp = usr::stack_start(base + guard, block - reinterpret_cast<uintptr_t>(base + guard));
+#endif
     if (usr::thread_spawn(ring(), reinterpret_cast<uintptr_t>(&thread_entry), sp, reinterpret_cast<uintptr_t>(t), tp, &t->tid) >= 0) return 0;
     __atomic_fetch_sub(&krnl_libc::g_others, 1u, __ATOMIC_RELAXED);
     release(t);

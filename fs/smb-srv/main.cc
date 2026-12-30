@@ -305,7 +305,10 @@ struct SmbClient {
                     else usr::sleep_ms(ring, 1u);
                 }
             }
-            if (w <= 0) return false;
+            if (w <= 0) {
+                close_tcp(ring);
+                return false;
+            }
             const size_t wrote = (static_cast<size_t>(w) < chunk) ? static_cast<size_t>(w) : chunk;
             off += wrote;
         }
@@ -523,11 +526,13 @@ struct SmbClient {
             if (magic == kSmb3TransformMagic) {
                 if (!keys_derived || resp.size() < kSmb3TransformHdrLen + kSmb2HdrLen) {
                     last_err = "enc_hdr";
+                    close_tcp(ring);
                     return false;
                 }
                 const uint32_t orig_len = abi::rd_le32(resp.data() + 36u);
                 if (orig_len < kSmb2HdrLen || kSmb3TransformHdrLen + orig_len > resp.size()) {
                     last_err = "enc_len";
+                    close_tcp(ring);
                     return false;
                 }
                 usr::Vec<uint8_t> plain;
@@ -538,16 +543,19 @@ struct SmbClient {
                 if (!SmbCcm(decrypt_key).open(plain.data(), resp.data() + 4u, resp.data() + 20u, resp.data() + 20u, 32u,
                                               resp.data() + kSmb3TransformHdrLen, orig_len)) {
                     last_err = "decrypt";
+                    close_tcp(ring);
                     return false;
                 }
                 resp = static_cast<usr::Vec<uint8_t>&&>(plain);
                 if (abi::rd_le32(resp.data()) != kSmb2Magic) {
                     last_err = "bad_magic";
+                    close_tcp(ring);
                     return false;
                 }
             } else if (magic == kSmb2Magic) {
                 if (encrypt_active) {
                     last_err = "unencrypted";
+                    close_tcp(ring);
                     return false;
                 }
                 if (sign_active && keys_derived) {
@@ -557,6 +565,7 @@ struct SmbClient {
                     if ((flags & kFlagSigned) == 0u) {
                         if (!async_pending) {
                             last_err = "unsigned";
+                            close_tcp(ring);
                             return false;
                         }
                     } else {
@@ -568,12 +577,14 @@ struct SmbClient {
                         __builtin_memcpy(resp.data() + 48u, got_sig, 16u);
                         if (!crypto::equal(got_sig, exp_sig, 16u)) {
                             last_err = "bad_sig";
+                            close_tcp(ring);
                             return false;
                         }
                     }
                 }
             } else {
                 last_err = "bad_magic";
+                close_tcp(ring);
                 return false;
             }
 
@@ -581,6 +592,7 @@ struct SmbClient {
             if (abi::rd_le16(resp.data() + 12u) != expected_cmd ||
                 (session_id != 0u && abi::rd_le64(resp.data() + 40u) != session_id)) {
                 last_err = "bad_reply_hdr";
+                close_tcp(ring);
                 return false;
             }
 

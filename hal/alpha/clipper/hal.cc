@@ -717,7 +717,7 @@ void handle_trap(TrapFrame64* frame) {
     }
 
     // 3 = entIF, arg0 == 0 -> bpt (call_pal 0x80); the PC is behind it
-    if (frame->trap_kind == 3ULL && frame->arg0 == 0ULL && caller && g_callbacks) {
+    if (frame->trap_kind == 3ULL && frame->arg0 == 0ULL && caller && g_callbacks && g_callbacks->on_debug_trap) {
         frame->pc = caller->pc -= 4u;
         if (g_callbacks->on_debug_trap(hal::DebugTrap::kBreakpoint)) {
             *frame = *g_current_task;

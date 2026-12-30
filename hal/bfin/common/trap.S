@@ -91,7 +91,12 @@ device_register:
     R7 = R7 - R6;
     R7 <<= 20;
     R7 >>= 20;
-    CC = R7 < R5 (IU);
+    R4 = R1 << 24;
+    R4 >>= 24;
+    CC = R4 <= R5 (IU);
+    IF !CC JUMP stopped;
+    R5 = R5 - R4;
+    CC = R7 <= R5 (IU);
     IF !CC JUMP stopped;
     R6 = R6 + R7;
     P5 = R6;
@@ -118,7 +123,10 @@ device_register:
     W[P5] = R0;
     SSYNC;
     JUMP 6f;
-2:  CSYNC;
+2:  NOP;                        /* anomaly 05000244 */
+    NOP;
+    NOP;
+    CSYNC;
     R0 = W[P5] (Z);
     JUMP 6f;
 4:  CC = R7 == 0;
@@ -172,6 +180,13 @@ nmi:
 in_kernel:
     [--SP] = RETS;
     [--SP] = (R7:0, P5:0);
+    R0 = 0;
+    L0 = R0;
+    L1 = R0;
+    L2 = R0;
+    L3 = R0;
+    LC0 = R0;
+    LC1 = R0;
     R0 = R7;
     R1 = R6;
     R2 = SP;

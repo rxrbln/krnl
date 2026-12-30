@@ -61,8 +61,8 @@ SECTIONS
 
     . = ALIGN(4096);
     _bfin_kernel_end = .;
-    ASSERT(. < 0x400000, "the kernel with its boot programs does not fit below the programs' memory")
     _bfin_far = .;
+    ASSERT(. + (SIZEOF(.core_b) != 0 ? 0x20000 : 0) <= 0x400000, "the kernel with its boot programs does not fit below the programs' memory")
 
     /DISCARD/ : {
         *(.comment)

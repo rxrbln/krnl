@@ -38,6 +38,7 @@ bool Chip::identify() {
 bool Chip::read(uint32_t at, uint8_t* out, uint32_t bytes) {
     if (at > _g.bytes || bytes > _g.bytes - at) return false;
     (void)finish(_erase.end);
+    if (status() & kBusy) return false;
     while (bytes) {
         const uint32_t n = bytes < kMaxRead ? bytes : kMaxRead;
         const uint8_t command[] = {kFastRead, static_cast<uint8_t>(at >> 16), static_cast<uint8_t>(at >> 8), static_cast<uint8_t>(at), 0};
@@ -76,7 +77,7 @@ bool Chip::write_status(uint8_t value) {
 // The chips of Numonyx protect all blocks at power-up. With others somebody wanted what is protected, and it stays.
 bool Chip::unlock() {
     _locks = _id[0] == kNumonyx ? status() & (kStatusLock | kProtected) : 0u;
-    return !_locks || write_status(0);
+    return !_locks || (write_status(0) && (status() & kProtected) == 0u);
 }
 
 // Null: erased

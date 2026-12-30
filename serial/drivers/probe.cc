@@ -46,6 +46,7 @@ bool probe_ports(abi::IoRing& ring, const abi::ConsoleDevInfo& console, usr::Vec
     }
     bool ok = true;
     usr::for_each_platform_dev(ring, [&](uint32_t, const abi::PlatformDevInfo& p) {
+        if (p.mmio_size < hw::kUartRegs) return true;
         const auto shift = static_cast<uint8_t>(__builtin_ctz(p.mmio_size / hw::kUartRegs));
         return ok = ports.push(probe_ns16550_mmio(static_cast<uintptr_t>(p.mmio_va), p.irq, {.shift = shift, .clock_hz = p.clock_hz}, true));
     }, abi::kPlatform16550, UINT32_MAX);

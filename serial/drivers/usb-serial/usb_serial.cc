@@ -138,8 +138,8 @@ bool serialdev_rx(SerialDev* dev, uint8_t* out) {
     return usb_serial_read(d, out, 1u) == 1u;
 }
 
-void serialdev_configure(SerialDev* dev, const LineConfig& line) {
-    (void)usb_serial_configure(as_usb(dev), line);
+bool serialdev_configure(SerialDev* dev, const LineConfig& line) {
+    return usb_serial_configure(as_usb(dev), line);
 }
 
 bool open_pipes(UsbSerial* d) {

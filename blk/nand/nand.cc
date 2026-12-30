@@ -524,7 +524,7 @@ void Chip::pair_tables(bool in_oob) {
     for (const Table& t : _tables) if (t.in_oob == in_oob) one = t, ++n;
     for (uint32_t i = 1; i <= kTableBlocks && n == 1u; ++i) {
         const uint32_t block = _g.blocks - i;
-        bool taken = false;
+        bool taken = bad(block);
         for (const Table& t : _tables) if (t.block == block) taken = true;
         if (taken || !marked_bad(block, &taken) || taken || !read_raw(block * _g.pages_per_block, _raw.data())) continue;
         if (zero_bits(_raw.data(), raw_bytes(), _code.strength) <= _code.strength && _tables.push(Table{block, one.version, !one.mirror, in_oob, false})) ++n;
@@ -550,7 +550,9 @@ int32_t Chip::mark_bad(uint32_t block) {
         usr::Vec<uint8_t> content;
         const Table* from = nullptr;
         uint8_t version = 0;
+        const size_t before = _tables.size();
         pair_tables(in_oob);
+        const bool paired = _tables.size() > before;
         bool any = false;
         for (const Table& t : _tables) {
             if (t.in_oob != in_oob) continue;
@@ -560,20 +562,28 @@ int32_t Chip::mark_bad(uint32_t block) {
         }
         if (!any) continue;
         if (!from || !read_table(*from, content)) {
+            if (paired) _tables.pop();
             failed = true;
             continue;
         }
         uint8_t& entry = content[(in_oob ? 0u : kTableAt) + block / 4u];
         entry &= static_cast<uint8_t>(~(1u << (block % 4u * 2u)));
         // one after the other, so that a valid one is there at any time; the one in use last
+        const uint8_t next_version = static_cast<uint8_t>(version + 1u);
         int32_t w = abi::kErrOk;
+        bool drop_paired = false;
         for (const bool in_use : kNoYes) {
-            for (Table& t : _tables) {
+            for (size_t i = 0; i < _tables.size(); ++i) {
+                Table& t = _tables[i];
                 if (w != abi::kErrOk || t.in_oob != in_oob || t.used != in_use) continue;
-                t.version = static_cast<uint8_t>(version + 1u);
-                w = write_table(open, t, content);
+                Table next = t;
+                next.version = next_version;
+                w = write_table(open, next, content);
+                if (w == abi::kErrOk) t.version = next_version;
+                else if (paired && i == before) drop_paired = true;
             }
         }
+        if (drop_paired) _tables.pop();
         (w == abi::kErrOk ? known : failed) = true;
     }
     return known && !failed ? abi::kErrOk : abi::kErrIo;

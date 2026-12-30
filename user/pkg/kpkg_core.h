@@ -946,7 +946,11 @@ inline bool take_pre_tx_snapshot(const Context& ctx, const char* action, const c
                 copy_str(out.record.path, sizeof(out.record.path), out.backup_root);
                 (void)ctx.append_snapshot_record(out.record);
             }
+        } else {
+            out.backup_root[0] = '\0';
         }
+    } else {
+        out.backup_root[0] = '\0';
     }
     return out.has_btrfs || out.has_backup;
 }
@@ -973,13 +977,19 @@ inline bool enter_journal(const Context& ctx, const TxSnapshot& snap, const char
         }
         je.existed_before = true;
         je.old_mode = st.st_mode & 07777u;
-        if (snap.backup_root[0] && join_path(je.backup_file, sizeof(je.backup_file), snap.backup_root, rel)) {
-            struct stat bst{};
-            if (stat(je.backup_file, &bst) != 0 && !copy_file_atomic(dst, je.backup_file, je.old_mode)) {
-                fprintf(stderr, "kpkg: cannot save '/%s': %s\n", rel, strerror(errno));
-                return false;
-            }
+        if (!snap.has_backup || !snap.backup_root[0] ||
+            !join_path(je.backup_file, sizeof(je.backup_file), snap.backup_root, rel)) {
+            fprintf(stderr, "kpkg: cannot save '/%s': no backup tree\n", rel);
+            return false;
         }
+        struct stat bst{};
+        if (stat(je.backup_file, &bst) != 0 && !copy_file_atomic(dst, je.backup_file, je.old_mode)) {
+            fprintf(stderr, "kpkg: cannot save '/%s': %s\n", rel, strerror(errno));
+            return false;
+        }
+    } else if (errno != ENOENT) {
+        fprintf(stderr, "kpkg: cannot stat '/%s': %s\n", rel, strerror(errno));
+        return false;
     }
     return journal.push(je);
 }

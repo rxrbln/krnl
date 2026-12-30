@@ -569,7 +569,7 @@ void swap_slot_release(uint32_t slot) {
         if (g_swap.backed_block && !g_swap.detached && !g_swap.probing) {
             ServiceEndpoint* svc = swap_service();
             if (svc && svc->cap > svc->used() + 2u) {
-                abi::IpcMsg& msg = svc->at(svc->tail);
+                abi::IpcMsg& msg = svc->at(svc->tail); // stamped: the kernel's own
                 msg = abi::IpcMsg{};
                 msg.req_id = 0; // no waiter; server reply is ignored by wake_req_waiters
                 msg.op = static_cast<uint32_t>(abi::OpCode::kWrite);
@@ -615,6 +615,7 @@ void swap_remap_range(Task& p, hal::VirtAddr old_va, hal::VirtAddr new_va, size_
 
     // The entries are one run in the sorted list; three reversals move it past the entries between.
     const size_t first = p.vm.swap_index(old_va), last = p.vm.swap_index(keep_end), to = p.vm.swap_index(new_va);
+    if (first == last) return;
     for (size_t i = first; i < last; ++i) swaps[i].va = new_va + (swaps[i].va - old_va);
     auto reverse = [&](size_t from, size_t end) {
         for (; from + 1u < end; ++from) {

@@ -245,21 +245,28 @@ void open_clock(abi::IoRing& ring) {
     size_t len = 0;
     if (g->clock.chip.ad || !usr::read_cmdline(ring, text) || !usr::cmdline_value(text.data(), "i2c.clock=", p, len)) return;
     const char *const name = p, *const end = p + len;
-    const auto number = [&p](uint32_t base) { // of at most four digits
+    const auto number = [&p, end](uint32_t base, uint32_t& out) { // of at most four digits
         uint32_t v = 0;
-        for (int i = 0; i < 4; ++i, ++p) {
-            const uint32_t d = *p >= '0' && *p <= '9' ? static_cast<uint32_t>(*p - '0') : static_cast<uint32_t>((*p | 0x20) - 'a') + 10u;
+        int n = 0;
+        for (; n < 4 && p < end; ++n, ++p) {
+            const auto ch = static_cast<unsigned char>(*p);
+            const uint32_t d = (ch >= '0' && ch <= '9') ? static_cast<uint32_t>(ch - '0')
+                             : ((ch | 0x20u) >= 'a' && (ch | 0x20u) <= 'f') ? static_cast<uint32_t>((ch | 0x20u) - 'a') + 10u
+                             : base;
             if (d >= base) break;
             v = v * base + d;
         }
-        return v;
+        out = v;
+        return n > 0;
     };
-    while (p != end && *p != '@') ++p;
+    while (p < end && *p != '@') ++p;
     i2c::ClockChip chip{nullptr, 0, i2c::clock_model(name, static_cast<size_t>(p - name)), &ring};
     uint32_t bus = 0, addr = 0;
-    if (*p == '@') ++p, bus = number(10);
-    if (*p == ':') ++p, addr = number(16);
-    if (chip.model == i2c::ClockModel::kNone || addr < 0x08u || addr > 0x77u || p != end) {
+    bool ok = p < end && *p == '@';
+    if (ok) ++p, ok = number(10, bus);
+    if (ok) ok = p < end && *p == ':';
+    if (ok) ++p, ok = number(16, addr);
+    if (!ok || chip.model == i2c::ClockModel::kNone || addr < 0x08u || addr > 0x77u || p != end) {
         i2c::host_log("[i2c] i2c.clock= needs MODEL@BUS:ADDRESS");
         return;
     }

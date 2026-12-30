@@ -343,6 +343,8 @@ hal::PhysAddr take_code(const hal::HalOps& ops, Pmm& pmm, uint64_t lo, size_t pa
                 pmm.free_contiguous(block, in_block);
                 return 0;
             }
+            ops.phys_zero(block, ops.code_block);
+            if (ops.icache_sync) ops.icache_sync(block, ops.code_block);
             ops.code_block_use(block, true);
         }
         for (size_t at = static_cast<size_t>(lo / Pmm::kPageSize) % unit; at + pages < in_block; at += unit) {
@@ -652,6 +654,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
         if (eh.e_type != kEtExec && eh.e_type != kEtDyn) return res;
         if (eh.e_phnum > 0 && eh.e_phentsize < sizeof(Elf32Phdr)) return res;
         const bool is_pie = (eh.e_type == kEtDyn);
+        if (ops.flat_memory && is_pie) return res;
         uint64_t bias = is_pie
             ? (pie_bias != 0 ? static_cast<uint64_t>(pie_bias) : 0x10040000ULL)
             : 0ULL;
@@ -749,6 +752,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
         if (eh.e_type != kEtExec && eh.e_type != kEtDyn) return res;
         if (eh.e_phnum > 0 && eh.e_phentsize < sizeof(Elf64Phdr)) return res;
         const bool is_pie = (eh.e_type == kEtDyn);
+        if (ops.flat_memory && is_pie) return res;
         const uint64_t bias = is_pie
             ? (pie_bias != 0 ? static_cast<uint64_t>(pie_bias) : 0x0000001000040000ULL)
             : 0ULL;

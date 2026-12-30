@@ -86,7 +86,7 @@ uint32_t uniform_types(const Table& map, uint64_t bytes) {
         uint64_t sum = 0;
         for (uint32_t r = 1; r <= regions; ++r) {
             types &= map.word(i + r);
-            sum += ((map.word(i + r) >> 8) + 1u) * 256u;
+            sum += (uint64_t{map.word(i + r) >> 8} + 1u) * 256u;
         }
         if (sum != bytes) return 0;
         if (w & 1u) return types;
@@ -122,14 +122,17 @@ bool read_sfdp(Bus& bus, Geometry& g) {
     if (!t.read(0, 16) || t.word(0) != kSignature || t.data[5] != 1u) return false;
     const uint32_t headers = t.data[6];
     const Header basic(t.data.data() + 8);
-    if ((basic.id & 0xFFu) != 0u || basic.major != 1u || basic.words < kWords || !t.read(basic.at, kWords * 4u)) return false;
+    const uint32_t basic_words = basic.words >= 11u ? 11u : kWords;
+    if ((basic.id & 0xFFu) != 0u || basic.major != 1u || basic.words < kWords || !t.read(basic.at, basic_words * 4u)) return false;
 
     // The size in bits: less one, or as a power of two
     const uint32_t first = t.word(0), density = t.word(1), log2 = density & 0x7FFFFFFFu;
+    if (!(density >> 31) && (density & 7u) != 7u) return false;
     const uint64_t bytes = (density >> 31 ? log2 < 32u ? uint64_t{1} << log2 : 0u : uint64_t{density} + 1u) / 8u;
     if (bytes < kSmallest || bytes > kMaxBytes || (bytes & (bytes - 1u)) || (first >> 17 & 3u) == 2u) return false; // 2: addresses of four bytes only
+    const bool page_256 = basic_words < 11u || (1u << ((t.word(10) >> 4) & 0xFu)) >= kPageBytes;
     g = {};
-    g.bytes = static_cast<uint32_t>(bytes), g.pages = (first & 4u) != 0, g.sfdp = true;
+    g.bytes = static_cast<uint32_t>(bytes), g.pages = (first & 4u) != 0 && page_256, g.sfdp = true;
 
     uint32_t types = 0xFu;
     for (uint32_t i = 1; i <= headers; ++i) {
@@ -138,7 +141,7 @@ bool read_sfdp(Bus& bus, Geometry& g) {
             break;
         }
         const Header h(other.data.data());
-        if (h.id == kSectorMap) types &= other.read(h.at, h.words * 4u) ? uniform_types(other, bytes) : 0u;
+        if (h.id == kSectorMap) types &= h.major == 1u && other.read(h.at, h.words * 4u) ? uniform_types(other, bytes) : 0u;
     }
 
     // With one that makes no sense none of them counts; the opcode for 4 KB is there twice

@@ -91,6 +91,7 @@ Kind lookup(const State& s, const char* name, size_t n, uint32_t* chip) {
 // The bytes of a transaction can come in several writes; the last one runs it.
 int32_t write_chip(State& s, File& f, const uint8_t* p, size_t n) {
     abi::SpiReq r{};
+    if (n > sizeof(r) + abi::kSpiMax || f.out.size() > sizeof(r) + abi::kSpiMax - n) return f.out.clear(), abi::kErrInval;
     if (!f.out.append(p, n)) return f.out.clear(), abi::kErrNoMem;
     if (f.out.size() < sizeof(r)) return static_cast<int32_t>(n);
     __builtin_memcpy(&r, f.out.data(), sizeof(r));
@@ -98,9 +99,11 @@ int32_t write_chip(State& s, File& f, const uint8_t* p, size_t n) {
     int32_t rc = r.out == 0 || r.out > abi::kSpiMax || r.in > abi::kSpiMax || have > r.out ? abi::kErrInval : 0;
     if (rc == 0 && have < r.out) return static_cast<int32_t>(n);
     f.in.clear(), f.at = r.in ? r.out : 0u;
-    const spi::Chip& chip = *s.chips[f.chip];
-    const size_t all = r.out + r.in; // zeros go out while the chip answers
-    if (rc == 0) rc = !chip.hz ? abi::kErrInval : !f.out.resize(sizeof(r) + all) || !f.in.resize(all) ? abi::kErrNoMem : spi::transfer(chip, f.out.data() + sizeof(r), f.in.data(), all);
+    if (rc == 0) {
+        const spi::Chip& chip = *s.chips[f.chip];
+        const size_t all = r.out + r.in; // zeros go out while the chip answers
+        rc = !chip.hz ? abi::kErrInval : !f.out.resize(sizeof(r) + all) || !f.in.resize(all) ? abi::kErrNoMem : spi::transfer(chip, f.out.data() + sizeof(r), f.in.data(), all);
+    }
     f.out.clear();
     if (rc < 0) f.in.clear(), f.at = 0;
     return rc < 0 ? rc : static_cast<int32_t>(n);

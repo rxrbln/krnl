@@ -606,7 +606,7 @@ void sctlr_on() {
     const bool pan = ((mmfr1 >> 20) & 0xFu) != 0;
     if (pan) sctlr &= ~kSctlrSpan;
     asm volatile("msr sctlr_el1, %0; isb" : : "r"(sctlr | kSctlrOn) : "memory");
-    if (pan) asm volatile(".inst 0xd500419f"); // msr pan, #1
+    if (pan) asm volatile(".inst 0xd500419f" ::: "memory"); // msr pan, #1
 }
 
 // 16-bit ASIDs (TCR.AS) when ID_AA64MMFR0_EL1.ASIDBits reports them.
@@ -2612,6 +2612,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
                              return mmio_read32(kPl031);
                          },
         .rtc_set_unix_secs = (kRaspi || kRk3326 || kAppleSilicon || kPine) ? nullptr : +[](uint64_t secs) {
+            if (secs > 0xFFFFFFFFULL) return;
             mmio_write32(kPl031 + 0x08u, static_cast<uint32_t>(secs)); // RTCLR
         },
 #ifdef KRNL_RASPI

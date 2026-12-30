@@ -248,10 +248,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t blob_pa, uint32_t ram_base, uint
         hal::fdt::FdtView fdt;
         if (hal::fdt::FdtView::parse(hal::arm::phys_to_virt(blob_pa), fdt)) clip_reserved(fdt, usable, ram_end);
     }
-    extend_direct_map(ram_base, ram_end - ram_base); // not what is reserved at the end, as for the secure world
+    ram_end &= ~uint64_t{kSection - 1u};
+    if (ram_end > ram_base) extend_direct_map(ram_base, ram_end - ram_base); // not what is reserved at the end, as for the secure world
     g_mem_regions[0] = hal::MemRegion{
         .base = static_cast<hal::PhysAddr>(usable),
-        .size = ram_end - usable,
+        .size = ram_end > usable ? (ram_end - usable) : 0u,
         .kind = hal::kMemUsable,
         .reserved = 0,
     };

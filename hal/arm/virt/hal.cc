@@ -63,6 +63,7 @@ uint64_t rtc_read_epoch() {
 }
 
 void rtc_set_unix_secs(uint64_t secs) {
+    if (secs > 0xFFFFFFFFULL) return;
     *reinterpret_cast<volatile uint32_t*>(kRtcBase + 0x08u) = static_cast<uint32_t>(secs); // RTCLR
 }
 

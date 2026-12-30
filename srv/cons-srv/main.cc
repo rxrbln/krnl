@@ -226,7 +226,7 @@ struct UartPort {
     ByteQueue stage{kRxTurn};  // received while the server waited for a transmitter, before the line discipline ran
     ByteQueue tx{kTxLimit};    // waits for the transmit interrupt
     ParkedReads parked;
-    gpu::Vec<Answer> writers;  // answered when tx is empty
+    gpu::Vec<Answer> writers;  // answered when tx has room
     uint32_t fg_pid = 0, uid = 0; // uid may control it besides root
     int32_t ep_data = -1, ep_ctl = -1;
     bool flush_parked = false; // Ctrl-C: answer parked reads empty
@@ -342,13 +342,20 @@ uint32_t decimal(const char* s, size_t n) {
     return v;
 }
 
-// The keys' signals go to process `next`, 0: to none. The client may signal it itself, or the one it takes them from.
+// The keys' signals go to process `next`, 0: to none. The client may signal both `next` and any live `now` it replaces.
 bool may_foreground(abi::IoRing& ring, const abi::IpcMsg& msg, uint32_t next, uint32_t now) {
     if ((next | now) == 0 || abi::client_root(msg)) return true;
-    abi::Sqe ask = usr::make_sqe(abi::OpCode::kSignal, next ? next : now, 0, 0, 0, 112);
-    ask.aux[0] = msg.client_id;
-    const int32_t r = usr::ring_call(ring, ask);
-    return r == abi::kErrOk || (next == 0 && r == abi::kErrNoEnt);
+    auto check = [&](uint32_t pid) {
+        abi::Sqe ask = usr::make_sqe(abi::OpCode::kSignal, pid, 0, 0, 0, 112);
+        ask.aux[0] = msg.client_id;
+        return usr::ring_call(ring, ask);
+    };
+    if (next != 0 && check(next) != abi::kErrOk) return false;
+    if (now != 0 && now != next) {
+        const int32_t r = check(now);
+        if (r != abi::kErrOk && r != abi::kErrNoEnt) return false;
+    }
+    return true;
 }
 
 int32_t tty_control(Terminal& tty, LineQueue& input, const abi::IpcMsg& msg, char* page,
@@ -1169,7 +1176,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (r < 0) u->timed_out(in, out);
             else if (out) u->tx_late = 0;
             reply_parked(*u);
-            for (; u->tx.empty() && !u->writers.empty(); u->writers.pop()) {
+            for (; u->room() > 0 && !u->writers.empty(); u->writers.pop()) {
                 const UartPort::Answer& a = u->writers.back();
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, a.req_id, 0, 0, a.status, 104));
             }
@@ -1276,15 +1283,29 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             for (UartPort* p : g_uarts)
                                 if (p && p->dev && port < ports.size() && p->dev == ports[port]) other = p;
                             if (other && other != &u) {
+                                UartPort* const both[] = {&u, other};
                                 u.flush();
                                 other->flush();
-                                serial::SerialDev* const d = u.dev;
-                                u.dev = other->dev;
-                                other->dev = d;
-                                UartPort* const both[] = {&u, other};
                                 for (UartPort* p : both) {
-                                    (void)p->configure(p->line);
-                                    p->claim(ring);
+                                    if (p->dev && p->dev->tx_irq) p->dev->tx_irq(p->dev, false);
+                                    p->tx_irq = false;
+                                }
+                                if (!u.tx.empty() || !other->tx.empty()) {
+                                    for (UartPort* p : both) {
+                                        if (!p->tx.empty() && p->dev && p->dev->tx_irq) {
+                                            p->tx_irq = true;
+                                            p->dev->tx_irq(p->dev, true);
+                                        }
+                                    }
+                                    reply_status = static_cast<uint32_t>(abi::kErrBusy);
+                                } else {
+                                    serial::SerialDev* const d = u.dev;
+                                    u.dev = other->dev;
+                                    other->dev = d;
+                                    for (UartPort* p : both) {
+                                        (void)p->configure(p->line);
+                                        p->claim(ring);
+                                    }
                                 }
                             }
                             if (!other) reply_status = static_cast<uint32_t>(abi::kErrNoEnt);

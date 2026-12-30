@@ -147,7 +147,7 @@ void init_ppc_mmu() {
         : : "r"(bat0l), "r"(bat0u), "r"(bat1l), "r"(bat1u), "r"(bat2l), "r"(bat2u));
 
     const uint32_t size = htab_bytes();
-    const uint32_t htab_pa = low_ram() - size;
+    const uint32_t htab_pa = (low_ram() - size) & ~(size - 1u);
     g_htab = reinterpret_cast<uint32_t*>(kPhysMapBase + htab_pa);
     g_pteg_mask = size / (kPtegWords * 4u) - 1u;
     memset(g_htab, 0, size);
@@ -295,7 +295,12 @@ uintptr_t ram_ptr(hal::PhysAddr pa) {
 void* high_page(hal::PhysAddr pa) { return reinterpret_cast<void*>(g_window.map(pa, 1)); }
 
 void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
-    hal::phys_write_bytes(pa, src, len, ram_ptr);
+    if (pa < kDirectMap && len <= kDirectMap - pa) return hal::phys_write_bytes(pa, src, len, ram_ptr);
+    const auto* s = static_cast<const uint8_t*>(src);
+    hal::each_phys_page(pa, len, ram_ptr, [&](uintptr_t at, size_t n) {
+        memcpy(reinterpret_cast<void*>(at), s, n);
+        s += n;
+    });
 }
 
 void icache_sync(hal::PhysAddr pa, size_t len) {

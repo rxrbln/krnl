@@ -67,7 +67,7 @@ public:
     size_t free_pages() const { return __atomic_load_n(&free_pages_, __ATOMIC_RELAXED); }
     // Without what is kept for the kernel where it cannot reach all memory
     size_t free_for_programs() const {
-        const size_t free = free_pages(), low = zones_[0].free;
+        const size_t free = free_pages(), low = __atomic_load_n(&zones_[0].free, __ATOMIC_RELAXED);
         const size_t kept = flat_ ? low : !high_mem_ ? 0 : low < low_reserve_ ? low : low_reserve_;
         return free > kept ? free - kept : 0;
     }

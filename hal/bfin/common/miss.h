@@ -151,6 +151,7 @@ data_miss:
     IF CC JUMP 3f;
     BITCLR (R6, 12);
     BITCLR (R6, 14);
+    BITCLR (R6, 15);
 3:
 #endif
     describe BFIN_NEXT_DATA BFIN_DATA_FIXED

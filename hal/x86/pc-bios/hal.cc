@@ -960,11 +960,20 @@ inline void fast_zero(void* dst, size_t len) {
 }
 
 void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
-    fast_copy(reinterpret_cast<void*>(ram_ptr(pa)), src, len);
+    if (pa < kPhysMapSize && len <= kPhysMapSize - pa) {
+        return fast_copy(reinterpret_cast<void*>(phys_ptr(pa)), src, len);
+    }
+    const auto* s = static_cast<const uint8_t*>(src);
+    hal::each_phys_page(pa, len, ram_ptr, [&](uintptr_t at, size_t n) {
+        fast_copy(reinterpret_cast<void*>(at), s, n);
+        s += n;
+    });
 }
 
 void phys_zero(hal::PhysAddr pa, size_t len) {
-    if (pa < kPhysMapSize) return fast_zero(reinterpret_cast<void*>(phys_ptr(pa)), len);
+    if (pa < kPhysMapSize && len <= kPhysMapSize - pa) {
+        return fast_zero(reinterpret_cast<void*>(phys_ptr(pa)), len);
+    }
     hal::each_phys_page(pa, len, ram_ptr, [](uintptr_t at, size_t n) { fast_zero(reinterpret_cast<void*>(at), n); });
 }
 

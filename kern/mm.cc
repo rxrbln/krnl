@@ -1324,11 +1324,6 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     }
     if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pa, sizeof(pa))) {
         Task& leader = process_of(t);
-        if (leader.iommu_dom >= 0 && g_hal->iommu_unmap_page) {
-            for (size_t i = 0; i < num_pages; ++i) {
-                g_hal->iommu_unmap_page(leader.iommu_dom, static_cast<uint64_t>(pa) + static_cast<uint64_t>(i) * page_sz);
-            }
-        }
         {
             kern::SpinLockGuard mm_guard(leader.mm_lock);
             for (size_t i = 0; i < num_pages; ++i) {
@@ -1846,7 +1841,7 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
         const uint64_t req_pages = bytes / page_sz + (bytes % page_sz != 0);
         if (req_pages < map_pages) map_pages = static_cast<size_t>(req_pages);
     }
-    const bool guard = (sqe.op_flags & abi::kMapGuard) != 0;
+    const bool guard = (sqe.op_flags & abi::kMapGuard) != 0 && !g_hal->flat_memory;
     hal::VirtAddr va = static_cast<hal::VirtAddr>(sqe.addr);
     kern::VmMap& vm = process_of(t).vm;
     // Reports the VA like kMap: uint64_t at aux[0], so 64-bit VAs are never truncated; mapped bytes at aux[1].
@@ -2424,8 +2419,8 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     // Enforce W^X on requested page protections (default prot bits == 0 -> R|W).
     const bool is_shared = (sqe.op_flags & abi::kMapShared) != 0;
     const bool is_file = (sqe.op_flags & abi::kMapFile) != 0;
-    const bool is_guard = (sqe.op_flags & abi::kMapGuard) != 0;
     const bool flat = g_hal->flat_memory;
+    const bool is_guard = (sqe.op_flags & abi::kMapGuard) != 0 && !flat;
     bool is_lazy = (sqe.op_flags & abi::kMapLazy) != 0 && (!is_file || use_vma) && !is_shared && !flat;
     const uint32_t prot_bits = sqe.op_flags & (abi::kProtRead | abi::kProtWrite | abi::kProtExec);
     uint32_t map_flags = hal::kMapRead | hal::kMapWrite;
@@ -2533,12 +2528,12 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (!m.vm.vmas.reserve(m.vm.vmas.size() + 1u)) return abi::kErrNoMem;
             // With flat memory the frames come first, as one run, and their address is the mapping's
             if (flat && (base_va = static_cast<hal::VirtAddr>(g_pmm.alloc_contiguous(num_pages, kern::PageUse::kUser))) == 0) return abi::kErrNoMem;
+            const auto roll_back = [&](size_t mapped_pages) {
+                UnmappedPages gone{t->aspace};
+                gone.take(base_va, base_va + mapped_pages * page_sz);
+                gone.flush();
+            };
             if (!is_lazy) {
-                const auto roll_back = [&](size_t mapped_pages) {
-                    UnmappedPages gone{t->aspace};
-                    gone.take(base_va, base_va + mapped_pages * page_sz);
-                    gone.flush();
-                };
                 for (size_t i = 0; i < num_pages;) {
                     const hal::VirtAddr pva = base_va + i * page_sz;
                     if (g_hal->aspace_map_huge && !is_file && (map_flags & hal::kMapExec) == 0 &&
@@ -2581,9 +2576,12 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                         file_svc_fd, static_cast<uint32_t>(file_off), file_mod_idx, base_va,
                         static_cast<hal::VirtAddr>(base_va + map_bytes)};
             if (!is_lazy) new_vma.note_mapped(base_va, static_cast<hal::VirtAddr>(base_va + map_bytes));
-            if (Vma* inserted = m.vm.insert(new_vma, page_sz)) {
-                m.vm.merge_around(static_cast<size_t>(inserted - m.vm.vmas.begin()));
+            Vma* const inserted = m.vm.insert(new_vma, page_sz);
+            if (!inserted) {
+                if (!is_lazy) roll_back(num_pages);
+                return abi::kErrNoMem;
             }
+            m.vm.merge_around(static_cast<size_t>(inserted - m.vm.vmas.begin()));
         }
         if (!is_lazy) swap_maybe_reclaim();
     } else {
@@ -2598,6 +2596,12 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 const size_t idx = base_owned + j;
                 if (owned[idx].pa != 0) {
                     g_hal->aspace_map_page(t->aspace, owned[idx].va, 0, 0);
+                }
+            }
+            if (count != 0) tlb_shootdown_broadcast(t->aspace);
+            for (size_t j = 0; j < count; ++j) {
+                const size_t idx = base_owned + j;
+                if (owned[idx].pa != 0) {
                     g_pmm.free_page(owned[idx].pa);
                 }
             }
@@ -3518,7 +3522,8 @@ bool try_fast_anon_fault(hal::CpuId cpu, hal::VirtAddr page_va) {
                                        va2m >= v.start && va2m_end <= v.end && va2m_end > va2m &&
                                        thp_can_spare());
             huge = thp_eligible && v.kind == VmaKind::kAnon && (v.flags & (kPageFlagCow | kPageFlagShared)) == 0 && orig_flags != 0 &&
-                   (orig_flags & hal::kMapExec) == 0 && g_hal->aspace_map_huge(leader.aspace, va2m, 0, orig_flags);
+                   (orig_flags & hal::kMapExec) == 0 && !leader.vm.has_swap_in(va2m, va2m_end) &&
+                   g_hal->aspace_map_huge(leader.aspace, va2m, 0, orig_flags);
             if (!(v.has_guard && page_va == v.end) &&
                 v.kind == VmaKind::kAnon &&
                 (v.flags & kPageFlagLazy) != 0 &&

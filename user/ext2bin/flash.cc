@@ -94,10 +94,14 @@ int show(const Flash& f) {
     const abi::FlashInfo& i = f.info;
     printf("chip: %s, ID", i.model[0] ? i.model : i.oob_bytes ? "without a name" : "NOR");
     for (const uint8_t b : i.id) printf(" %02x", b);
-    printf("\nblocks: %u of %u pages of %u+%u bytes, %u KiB; erases of", i.blocks, i.pages_per_block, i.page_bytes, i.oob_bytes,
+    printf("\nblocks: %u of %u pages of %u+%u bytes, %u KiB", i.blocks, i.pages_per_block, i.page_bytes, i.oob_bytes,
            static_cast<unsigned>(uint64_t{i.blocks} * i.pages_per_block * i.page_bytes >> 10));
-    for (uint32_t size = 1; size; size <<= 1) if (i.erase_sizes & size) printf(" %u", size >> 10);
-    printf(" KiB\nprogramming: %s\n", i.flags & abi::kFlashWritable ? "on request" : "not supported");
+    if (i.erase_sizes) {
+        fputs("; erases of", stdout);
+        for (uint32_t size = 1; size; size <<= 1) if (i.erase_sizes & size) printf(" %u", size >> 10);
+        fputs(" KiB", stdout);
+    }
+    printf("\nprogramming: %s\n", i.flags & abi::kFlashWritable ? "on request" : "not supported");
     if (!i.oob_bytes) return 0;
     printf("ECC: %u bit per %u bytes, %u bytes each, from %u of the OOB; %u bit per cell, %u read modes\n", i.ecc_strength, i.ecc_step, i.ecc_bytes,
            i.ecc_offset, i.bits_per_cell, i.read_modes);

@@ -2226,10 +2226,15 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         uint64_t val = 0;
         bool any = false;
         for (; i < n && cmd[i] >= '0' && cmd[i] <= '9'; ++i) {
-            val = val * 10ULL + static_cast<uint64_t>(cmd[i] - '0');
+            const uint64_t d = static_cast<uint64_t>(cmd[i] - '0');
+            if (val > (abi::kUnixMax - d) / 10u) return abi::kErrInval;
+            val = val * 10ULL + d;
             any = true;
         }
-        if (!any || val > abi::kUnixMax) return abi::kErrInval;
+        for (; i < n; ++i) {
+            if (cmd[i] != ' ' && cmd[i] != '\t' && cmd[i] != '\n' && cmd[i] != '\r') return abi::kErrInval;
+        }
+        if (!any) return abi::kErrInval;
         set_clock(val);
         return static_cast<int32_t>(sqe.len);
     }
@@ -2348,7 +2353,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 const bool manager = (t->caps & (kCapServer | kCapSpawn)) == (kCapServer | kCapSpawn);
                 if (!pci_allowed(d, *t) && (!manager || (is_bind && d.owner_pid != 0))) return abi::kErrPerm;
                 if (is_unbind) {
-                    if (d.owner_pid != 0 && d.owner_pid != t->pid && (t->caps & abi::kCapSuper) == 0) {
+                    if (d.owner_pid != 0 && d.owner_pid != t->pid && (t->caps & abi::kCapSuper) == 0 && !manager) {
                         return abi::kErrPerm;
                     }
                     pci_io_bars(d, d.owner_pid, false);

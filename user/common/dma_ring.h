@@ -17,7 +17,7 @@ struct DmaStream {
     // channel: its interrupt, which the caller has claimed. flags: abi::DmaRingFlags. Cached memory is for data from the device
     // that the program reads itself. Data for the device goes to mem first.
     int32_t open(abi::IoRing& ring, uint32_t irq, uint32_t flags, uint32_t part_bytes, uint32_t count, bool cached = false) {
-        const uint32_t at = (part_bytes * count + 7u) & ~7u;
+        const uint32_t at = (part_bytes * count + 31u) & ~31u;
         uint64_t phys = 0; // only the kernel needs it
         abi::Sqe q = make_sqe(abi::OpCode::kShmCreate, 0, 0, at + sizeof(abi::DmaRingState), abi::kShmDma, 199);
         q.aux[0] = reinterpret_cast<uintptr_t>(&phys);
@@ -47,7 +47,7 @@ struct DmaStream {
     int32_t wait(abi::IoRing& ring, uint32_t ms) { return ring_call(ring, make_sqe(abi::OpCode::kIrqWait, channel, 0, 0, ms, 199)); }
     // The oldest part that the device is through with, once each; nullptr: none. It has parts - 1 times the time of a part to be used.
     uint8_t* next() {
-        const uint32_t ready = state->done - seen;
+        const uint32_t ready = __atomic_load_n(&state->done, __ATOMIC_ACQUIRE) - seen;
         if (ready == 0) return nullptr;
         const uint32_t skip = ready < parts ? 0u : ready - parts + 1u;
         lost += skip, seen += skip + 1u;
