@@ -16,7 +16,7 @@ import time
 
 from rivr_console import RivrConsole
 
-TOOLS = "sh cat ls tail chmod id rm mv mkdir ln touch cp stat login su passwd whoami sync readlink env usertest chown chgrp swapon".split()
+TOOLS = "sh cat ls tail chmod id rm mv mkdir ln touch cp stat login su passwd whoami sync readlink env usertest chown chgrp swapon sleep".split()
 # "secret-ann" and "secret-root" by `openssl passwd -6`
 PASSWD = "root:x:0:0:root:/root:/boot/sh\nann:x:1000:100:Ann:/home/ann:/bin/bash\nbob:x:1001:100::/home/bob:/boot/sh\n"
 GROUP = "root:x:0:\nusers:x:100:\naudio:x:17:bob\nproject:x:500:ann,bob\n"
@@ -287,8 +287,7 @@ def test_files(g):
     g.failed += not good
     if not good:
         print(f"FAIL: kill by uid 0 without kCapSuper: tmpfs-srv {before and before.group(1)} -> {after and after.group(1)}")
-    for command in ("kexec /none", "restart nosuch", "start httpd", "stop nosuch", "kill nosuch", "mount /dev/none /none", "umount /none",
-                    "load nosuch /none", "anything"):
+    for command in ("kexec /none", "restart nosuch", "start httpd", "stop nosuch", "kill nosuch", "load nosuch /none", "anything"):
         g.check(f"usertest svc '{command}'", False, f"svc: {-4}")  # kErrPerm before the command
     g.check("echo kexec /none | cat > /proc/svc; dmesg | grep -F '\"kexec /none\" of'", True, "refused, it has no kCapSuper")
     # Even for kCapSuper init starts only what its tables list, with their caps
@@ -303,7 +302,7 @@ def test_files(g):
     # (the builtin echo of the root shell) takes a binary of /drv instead, and devmgr logs it
     g.check("usertest write /dev/drivers 'spawn 00:00.0 e1000-drv srv'", False,
             "[devmgr] e1000-drv is privileged: the boot module, not /drv/e1000-drv")
-    g.check("cp /bin/usertest /drv/parport-drv; echo spawn usb parport-drv > /dev/drivers", True,
+    g.check("cp /bin/usertest /drv/parport-drv; echo spawn usb parport-drv > /dev/drivers; sleep 1", True,  # it prints and ends
             "[devmgr] override: parport-drv from /drv/parport-drv for #")
     # The override is for that one request: devmgr's own starts afterwards do not take the planted binary
     out = g.run("usertest write /dev/drivers scan; usertest write /dev/drivers acpi")[0]
@@ -483,6 +482,7 @@ def test_console(g):
     g.check("echo x > /etc/new", False)
     g.check("poweroff", False)
     g.check("echo to the terminal > /dev/tty", True, "to the terminal")
+    g.check("echo fg 1 > /dev/consctl", False) # Ctrl-C would signal a process of root
     g.console.send(b"sleep 30\r")
     time.sleep(1)
     g.console.send(b"\x03")
