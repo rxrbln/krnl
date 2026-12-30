@@ -320,6 +320,15 @@ uint32_t decimal(const char* s, size_t n) {
     return v;
 }
 
+// The keys' signals go to process `next`, 0: to none. The client may signal it itself, or the one it takes them from.
+bool may_foreground(abi::IoRing& ring, const abi::IpcMsg& msg, uint32_t next, uint32_t now) {
+    if ((next | now) == 0 || abi::client_root(msg)) return true;
+    abi::Sqe ask = usr::make_sqe(abi::OpCode::kSignal, next ? next : now, 0, 0, 0, 112);
+    ask.aux[0] = msg.client_id;
+    const int32_t r = usr::ring_call(ring, ask);
+    return r == abi::kErrOk || (next == 0 && r == abi::kErrNoEnt);
+}
+
 int32_t tty_control(Terminal& tty, LineQueue& input, const abi::IpcMsg& msg, char* page,
                     bool& resized, uint32_t& fg_pid) {
     if (msg.file_offset == static_cast<uint32_t>(abi::TtyControl::kSetForeground)) {
@@ -858,6 +867,7 @@ private:
             uint32_t pid = 0;
             for (size_t i = 3; i < len && src[i] >= '0' && src[i] <= '9'; ++i)
                 pid = pid * 10u + static_cast<uint32_t>(src[i] - '0');
+            if (!may_foreground(*ring_, msg, pid, p.fg_pid)) return static_cast<uint32_t>(abi::kErrPerm);
             p.fg_pid = pid;
         } else {
             return static_cast<uint32_t>(abi::kErrInval);
@@ -1185,7 +1195,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if (!abi::client_root(msg) && msg.client_uid != u.uid) {
                             reply_status = static_cast<uint32_t>(abi::kErrPerm);
                         } else if (usr::starts_with(src, n, "fg ")) {
-                            u.fg_pid = decimal(src + 3, n - 3);
+                            const uint32_t pid = decimal(src + 3, n - 3);
+                            if (may_foreground(ring, msg, pid, u.fg_pid)) u.fg_pid = pid;
+                            else reply_status = static_cast<uint32_t>(abi::kErrPerm);
                         } else if (usr::starts_with(src, n, "rawon")) {
                             u.rx.set_raw(true);
                             u.tty.echo_raw = false;

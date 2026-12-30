@@ -2287,6 +2287,12 @@ int32_t handle_signal(Task* caller, const abi::Sqe& sqe, bool* should_resched) {
     const uint32_t target_id = sqe.handle, sig = sqe.op_flags;
     if (target_id == 0 || sig > 31) return abi::kErrInval;
     Task* found = find_task_by_id(target_id);
+    if (sig == 0 && sqe.aux[0] != 0) { // the console's server asks for its client
+        if ((caller->caps & (kCapConsole | kCapSuper)) == 0) return abi::kErrPerm;
+        Task* client = find_task_by_id(static_cast<uint32_t>(sqe.aux[0]));
+        if (!client) return abi::kErrNoEnt;
+        caller = &process_of(client);
+    }
     // Signal 0 only checks for the process and the permission.
     if (sig == 0 && found && found->pid == caller->pid) return abi::kErrOk;
     if (found == caller) { // a handler runs when the system call returns
