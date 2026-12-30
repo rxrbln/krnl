@@ -518,8 +518,8 @@ void Win::register_compat() {
     u("LoadMenuA",                2, &Win::k32_ret_zero);
     u("GetSubMenu",               2, &Win::k32_ret_zero);
     u("CheckMenuItem",            3, &Win::k32_ret_zero);
-    u("SetScrollRange",           5, &Win::k32_ret_zero);
-    u("BringWindowToTop",         1, &Win::k32_ret_zero);
+    u("SetScrollRange",           5, &Win::k32_ret_one);
+    u("BringWindowToTop",         1, &Win::k32_ret_one);
     u("GetMenu",                   1, &Win::k32_ret_zero);
     u("GetMessageTime",            0, &Win::k32_get_tick_count);
     u("GetUpdateRect",             3, &Win::k32_ret_zero);
@@ -1962,8 +1962,11 @@ uint32_t Win::gdi_set_map_mode(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::k32_get_atom_name_a(Machine&, abi::x86::VmRegs& regs) {
     const uint16_t atom = static_cast<uint16_t>(arg(regs, 0));
     const uint32_t cap = arg(regs, 2);
-    if (!atom || atom >= 0xc000u || !cap || cap > 0x7fffffffu) return 0;
-    return write_cstr(arg(regs, 1), cap, "#" + std::to_string(atom));
+    if (!atom || !cap || cap > 0x7fffffffu) return 0;
+    if (atom < 0xc000u) return write_cstr(arg(regs, 1), cap, "#" + std::to_string(atom));
+    auto it = _class_atoms.find(atom);
+    if (it == _class_atoms.end()) return 0;
+    return write_cstr(arg(regs, 1), cap, it->second);
 }
 
 uint32_t Win::mm_open_source(Machine& m, abi::x86::VmRegs& regs) {
@@ -3249,15 +3252,7 @@ uint32_t Win::u32_remove_prop_a(Machine&, abi::x86::VmRegs& regs) {
 
 uint32_t Win::u32_find_window_a(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t cls_va = arg(regs, 0), title_va = arg(regs, 1);
-    std::string want_cls;
-    if (cls_va) {
-        if (cls_va < 0x10000u) {
-            auto ait = _class_atoms.find(static_cast<uint16_t>(cls_va));
-            want_cls = (ait != _class_atoms.end()) ? ait->second : ("#" + std::to_string(cls_va));
-        } else {
-            want_cls = to_lower(read_cstr(cls_va));
-        }
-    }
+    const std::string want_cls = resolve_class_name(cls_va, false);
     const std::string want_title = title_va ? to_lower(read_cstr(title_va)) : "";
     for (size_t i = 1; i < _handles.size(); ++i) {
         if (_handles[i].kind != HandleKind::kWindow || !_handles[i].wnd) continue;
@@ -3582,14 +3577,7 @@ uint32_t Win::u32_set_active_window(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::u32_get_class_info_a(Machine&, abi::x86::VmRegs& regs) {
-    const uint32_t cls_arg = arg(regs, 1);
-    std::string name;
-    if (cls_arg < 0x10000u) {
-        auto ait = _class_atoms.find(static_cast<uint16_t>(cls_arg));
-        if (ait != _class_atoms.end()) name = ait->second;
-    } else {
-        name = to_lower(read_cstr(cls_arg));
-    }
+    const std::string name = resolve_class_name(arg(regs, 1), false);
     const uint32_t out = arg(regs, 2);
     auto it = _classes.find(name);
     if (it == _classes.end()) return 0u;

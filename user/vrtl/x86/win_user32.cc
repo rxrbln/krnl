@@ -581,16 +581,25 @@ void Win::register_wsock32() {
 
 // --- user32 ---
 
-uint32_t Win::u32_register_class_a(Machine&, abi::x86::VmRegs& regs) {
+std::string Win::resolve_class_name(uint32_t cls_arg, bool wide) const {
+    if (!cls_arg) return {};
+    if (cls_arg < 0x10000u) {
+        auto ait = _class_atoms.find(static_cast<uint16_t>(cls_arg));
+        return (ait != _class_atoms.end()) ? ait->second : ("#" + std::to_string(cls_arg));
+    }
+    return to_lower(wide ? read_wstr_ascii(cls_arg) : read_cstr(cls_arg));
+}
+
+uint32_t Win::u32_register_class_common(abi::x86::VmRegs& regs, bool ex, bool wide) {
     const uint32_t wc = arg(regs, 0);
     if (!wc) return 0;
+    const uint32_t off = ex ? 4u : 0u;
     WinClass c;
-    c.style = rd32(wc + 0u);
-    c.wndproc = rd32(wc + 4u);
-    c.hinstance = rd32(wc + 16u);
-    c.hbrush = rd32(wc + 28u);
-    const uint32_t name = rd32(wc + 36u);
-    c.name = name && name < 0x10000u ? "#" + std::to_string(name) : to_lower(read_cstr(name));
+    c.style = rd32(wc + off + 0u);
+    c.wndproc = rd32(wc + off + 4u);
+    c.hinstance = rd32(wc + off + 16u);
+    c.hbrush = rd32(wc + off + 28u);
+    c.name = resolve_class_name(rd32(wc + off + 36u), wide);
     if (c.name.empty()) c.name = "class";
     if (auto it = _classes.find(c.name); it != _classes.end() && it->second.atom) {
         c.atom = it->second.atom;
@@ -603,68 +612,10 @@ uint32_t Win::u32_register_class_a(Machine&, abi::x86::VmRegs& regs) {
     return c.atom;
 }
 
-uint32_t Win::u32_register_class_ex_a(Machine&, abi::x86::VmRegs& regs) {
-    const uint32_t wc = arg(regs, 0);
-    if (!wc) return 0;
-    WinClass c;
-    c.style = rd32(wc + 4u);
-    c.wndproc = rd32(wc + 8u);
-    c.hinstance = rd32(wc + 20u);
-    c.hbrush = rd32(wc + 32u);
-    c.name = to_lower(read_cstr(rd32(wc + 40u)));
-    if (c.name.empty()) c.name = "class";
-    if (auto it = _classes.find(c.name); it != _classes.end() && it->second.atom) {
-        c.atom = it->second.atom;
-    } else {
-        c.atom = _next_class_atom++;
-        if (_next_class_atom < 0xC001u) _next_class_atom = 0xC001u;
-    }
-    _classes[c.name] = c;
-    _class_atoms[c.atom] = c.name;
-    return c.atom;
-}
-
-uint32_t Win::u32_register_class_w(Machine&, abi::x86::VmRegs& regs) {
-    const uint32_t wc = arg(regs, 0);
-    if (!wc) return 0;
-    WinClass c;
-    c.style = rd32(wc + 0u);
-    c.wndproc = rd32(wc + 4u);
-    c.hinstance = rd32(wc + 16u);
-    c.hbrush = rd32(wc + 28u);
-    c.name = to_lower(read_wstr_ascii(rd32(wc + 36u)));
-    if (c.name.empty()) c.name = "class";
-    if (auto it = _classes.find(c.name); it != _classes.end() && it->second.atom) {
-        c.atom = it->second.atom;
-    } else {
-        c.atom = _next_class_atom++;
-        if (_next_class_atom < 0xC001u) _next_class_atom = 0xC001u;
-    }
-    _classes[c.name] = c;
-    _class_atoms[c.atom] = c.name;
-    return c.atom;
-}
-
-uint32_t Win::u32_register_class_ex_w(Machine&, abi::x86::VmRegs& regs) {
-    const uint32_t wc = arg(regs, 0);
-    if (!wc) return 0;
-    WinClass c;
-    c.style = rd32(wc + 4u);
-    c.wndproc = rd32(wc + 8u);
-    c.hinstance = rd32(wc + 20u);
-    c.hbrush = rd32(wc + 32u);
-    c.name = to_lower(read_wstr_ascii(rd32(wc + 40u)));
-    if (c.name.empty()) c.name = "class";
-    if (auto it = _classes.find(c.name); it != _classes.end() && it->second.atom) {
-        c.atom = it->second.atom;
-    } else {
-        c.atom = _next_class_atom++;
-        if (_next_class_atom < 0xC001u) _next_class_atom = 0xC001u;
-    }
-    _classes[c.name] = c;
-    _class_atoms[c.atom] = c.name;
-    return c.atom;
-}
+uint32_t Win::u32_register_class_a(Machine&, abi::x86::VmRegs& regs) { return u32_register_class_common(regs, false, false); }
+uint32_t Win::u32_register_class_ex_a(Machine&, abi::x86::VmRegs& regs) { return u32_register_class_common(regs, true, false); }
+uint32_t Win::u32_register_class_w(Machine&, abi::x86::VmRegs& regs) { return u32_register_class_common(regs, false, true); }
+uint32_t Win::u32_register_class_ex_w(Machine&, abi::x86::VmRegs& regs) { return u32_register_class_common(regs, true, true); }
 
 uint32_t Win::u32_create_window_ex_a(Machine&, abi::x86::VmRegs& regs) { return u32_create_window_common(regs, false); }
 uint32_t Win::u32_create_window_ex_w(Machine&, abi::x86::VmRegs& regs) { return u32_create_window_common(regs, true); }
@@ -674,12 +625,7 @@ uint32_t Win::u32_create_window_common(abi::x86::VmRegs& regs, bool wide) {
     w->ex_style = arg(regs, 0);
     const uint32_t cls_arg = arg(regs, 1);
     const uint32_t title_arg = arg(regs, 2);
-    if (cls_arg < 0x10000u) {
-        auto ait = _class_atoms.find(static_cast<uint16_t>(cls_arg));
-        w->class_name = (ait != _class_atoms.end()) ? ait->second : ("#" + std::to_string(cls_arg));
-    } else {
-        w->class_name = to_lower(wide ? read_wstr_ascii(cls_arg) : read_cstr(cls_arg));
-    }
+    w->class_name = resolve_class_name(cls_arg, wide);
     w->title = title_arg ? (wide ? read_wstr_ascii(title_arg) : read_cstr(title_arg)) : "";
     w->style = arg(regs, 3);
     const int32_t raw_x = static_cast<int32_t>(arg(regs, 4));

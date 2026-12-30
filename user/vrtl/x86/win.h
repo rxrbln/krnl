@@ -1257,6 +1257,8 @@ private:
     uint32_t gdi_line_dda(Machine&, abi::x86::VmRegs&);
     uint32_t u32_load_bitmap_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_load_image_w(Machine&, abi::x86::VmRegs&);
+    std::string resolve_class_name(uint32_t cls_arg, bool wide) const;
+    uint32_t u32_register_class_common(abi::x86::VmRegs&, bool ex, bool wide);
     uint32_t u32_register_class_w(Machine&, abi::x86::VmRegs&);
     uint32_t u32_register_class_ex_w(Machine&, abi::x86::VmRegs&);
     uint32_t u32_create_window_ex_w(Machine&, abi::x86::VmRegs&);
