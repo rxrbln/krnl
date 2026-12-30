@@ -1056,19 +1056,20 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                                 static_cast<uint32_t>(usr::cstr_len(path)), 0, 248);
     sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
     const int32_t sr = ring_call_retry(ring, sq);
-    if (sr != 0 || st.kind != 1 || st.size < 52 || st.size > 0xFFFFF000ULL) return -1;
+    if (sr != 0) return sr;
+    if (st.kind != 1 || st.size < 52 || st.size > 0xFFFFF000ULL) return abi::kErrInval;
     const size_t total = static_cast<size_t>(st.size);
     const size_t map_len = (total + 4095u) & ~size_t(4095u);
     uint64_t mapped_va = 0;
     abi::Sqe msq = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(map_len),
                                  abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 247);
     msq.aux[0] = reinterpret_cast<uintptr_t>(&mapped_va);
-    if (usr::ring_call(ring, msq) != 0 || mapped_va == 0) return -1;
+    if (usr::ring_call(ring, msq) != 0 || mapped_va == 0) return abi::kErrNoMem;
     uint8_t* elf_buf = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(mapped_va));
     const int32_t rfd = open_retry(ring, path, abi::kOpenRead);
     if (rfd < 0) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, mapped_va, static_cast<uint32_t>(map_len), 0, 251));
-        return -1;
+        return rfd;
     }
     const LoadWindow win = load_window(ring, shm_id, shm_buf);
     size_t rtot = 0;
@@ -1088,7 +1089,7 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
     usr::close(ring, rfd);
     if (rtot != total) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, mapped_va, static_cast<uint32_t>(map_len), 0, 251));
-        return -1;
+        return abi::kErrIo;
     }
     abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, sh_program_caps(path),
                                 reinterpret_cast<uintptr_t>(elf_buf),

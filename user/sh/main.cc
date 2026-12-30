@@ -225,8 +225,21 @@ int32_t sh_launch(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const ShWor
     if (pipeline && cmd_eq(name, "upper")) return sh_spawn_module(ring, "hello", nullptr, 4, infile, outfile, errfile);
     ShText path;
     if (!sh_exec_path(ring, name, path)) return abi::kErrNoEnt;
-    const int32_t pid = spawn_file_elf_bg(ring, shm_id, shm_buf, path.p, words.text.p, infile, outfile, words.bytes, errfile);
-    return pid < 0 ? abi::kErrNoEnt : pid;
+    return spawn_file_elf_bg(ring, shm_id, shm_buf, path.p, words.text.p, infile, outfile, words.bytes, errfile);
+}
+
+void sh_start_error(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* name, int32_t error) {
+    char line[160];
+    const char* const reason = error == abi::kErrNoMem ? "out of memory" : error == abi::kErrPerm ? "permission denied" :
+                               error == abi::kErrTooBig ? "arguments too long" :
+                               error == abi::kErrInval ? "not a program for this machine" : "cannot be read or started";
+    size_t pos = usr::append_str(line, 0, "[sh] ");
+    for (size_t i = 0; name[i] && i < 96; ++i) line[pos++] = name[i];
+    pos = usr::append_str(line, pos, ": ");
+    pos = usr::append_str(line, pos, reason);
+    line[pos++] = '\n';
+    line[pos] = '\0';
+    sh_print(ring, cons_fd, shm_id, shm_buf, line);
 }
 
 bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const ShWords& words,
@@ -336,7 +349,8 @@ bool sh_pipeline_source(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const
             }
             if (pair[1] >= 0) usr::close(ring, pair[1]);
             if (missing && pids[i] == abi::kErrNoEnt) *missing = true;
-            if (pids[i] < 0) status = pids[i] == abi::kErrNoEnt ? 127 : pids[i] == abi::kErrInval ? 2 : 126;
+            if (pids[i] < 0 && pids[i] != abi::kErrNoEnt) sh_start_error(ring, cons_fd, shm_id, shm_buf, words.words[0], pids[i]);
+            if (pids[i] < 0) status = pids[i] == abi::kErrNoEnt ? 127 : 126;
             else if (front) {
                 fg = true;
                 sh_set_fg_pid(ring, pids[i]);
