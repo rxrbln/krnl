@@ -140,18 +140,41 @@ public:
                              : GL_UNSIGNED_BYTE;
         const GLenum upload_fmt = src.format == FilterPixelFmt::Rgb565 ? GL_RGB : gl_fmt;
 
+        const uint32_t bpp = src.bpp();
+        const uint32_t tight_row = src.width * bpp;
+        const uint32_t pitch = src.pitch ? src.pitch : tight_row;
+        if (pitch < tight_row) return false;
+
+        std::vector<uint8_t> packed;
+        const uint8_t* upload_ptr = src.data;
+        GLint unpack_row_len = 0;
+        if (pitch != tight_row) {
+            if ((pitch % bpp) == 0u) {
+                unpack_row_len = static_cast<GLint>(pitch / bpp);
+            } else {
+                packed.resize(static_cast<size_t>(tight_row) * src.height);
+                for (uint32_t y = 0; y < src.height; ++y) {
+                    std::memcpy(packed.data() + static_cast<size_t>(y) * tight_row,
+                                src.data + static_cast<size_t>(y) * pitch, tight_row);
+                }
+                upload_ptr = packed.data();
+            }
+        }
+
         if (!src_tex_) glGenTextures(1, &src_tex_);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, src_tex_);
+        if (unpack_row_len != 0) glPixelStorei(GL_UNPACK_ROW_LENGTH, unpack_row_len);
         if (src_w_ != src.width || src_h_ != src.height) {
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(src.width), static_cast<GLsizei>(src.height),
-                         0, upload_fmt, gl_type, src.data);
+                         0, upload_fmt, gl_type, upload_ptr);
             src_w_ = src.width;
             src_h_ = src.height;
         } else {
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(src.width), static_cast<GLsizei>(src.height),
-                            upload_fmt, gl_type, src.data);
+                            upload_fmt, gl_type, upload_ptr);
         }
+        if (unpack_row_len != 0) glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         return apply_gl(src_tex_, dst_tex_or_fbo, src.width, src.height, dst_w, dst_h, dst_x, dst_y, frame_index, flip_y);
     }
 

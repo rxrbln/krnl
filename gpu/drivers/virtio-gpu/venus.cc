@@ -104,7 +104,8 @@ bool venus_ring_submit(VirtioGpuDev* d, const uint8_t* cmd, uint32_t cmd_bytes, 
         const uint32_t head = abi::le32_to_cpu(*head_p);
         const uint32_t st = abi::le32_to_cpu(*status_p);
         if (st & kVenusRingStatusFatal) return true;
-        return (tail - head) + total <= kVenusRingBytes;
+        const uint32_t used = tail - head;
+        return used <= kVenusRingBytes && total <= kVenusRingBytes - used;
     };
     if (!gpu::wait_for(d->sys, has_room, kVgpuTimeoutUs)) return false;
     if (abi::le32_to_cpu(*status_p) & kVenusRingStatusFatal) return false;

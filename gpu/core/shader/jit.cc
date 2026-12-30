@@ -2079,6 +2079,20 @@ static uint64_t hash_module(const Module& m, const uint32_t* cb_bases, const uin
         h = fnv1a_bytes(h, cb_bindings, cb_count * sizeof(uint16_t));
         h = fnv1a_bytes(h, cb_vec4s, cb_count * sizeof(uint32_t));
     }
+    if (!m.inputs.empty()) {
+        for (const Io& io : m.inputs) {
+            const uint8_t b[6] = {static_cast<uint8_t>(io.sem), io.index, static_cast<uint8_t>(io.interp),
+                                  static_cast<uint8_t>(io.centroid), io.mask, static_cast<uint8_t>(io.sample)};
+            h = fnv1a_bytes(h, b, sizeof(b));
+        }
+    }
+    if (!m.outputs.empty()) {
+        for (const Io& io : m.outputs) {
+            const uint8_t b[6] = {static_cast<uint8_t>(io.sem), io.index, static_cast<uint8_t>(io.interp),
+                                  static_cast<uint8_t>(io.centroid), io.mask, static_cast<uint8_t>(io.sample)};
+            h = fnv1a_bytes(h, b, sizeof(b));
+        }
+    }
     if (!m.imm.empty()) h = fnv1a_bytes(h, m.imm.data(), m.imm.size() * sizeof(uint32_t));
     if (!m.code.empty()) h = fnv1a_bytes(h, m.code.data(), m.code.size() * sizeof(gpu::shader::Inst));
     if (!m.arrays.empty()) h = fnv1a_bytes(h, m.arrays.data(), m.arrays.size() * sizeof(TempArray));

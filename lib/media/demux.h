@@ -434,49 +434,72 @@ public:
             while (p + 8 <= e) {
                 uint32_t t = 0; size_t cb = 0, ce = 0;
                 if (!read_box(p, e, t, cb, ce)) break;
+                constexpr uint32_t kMaxMp4TableEntries = 2000000u;
                 if (t == fourcc("stsd")) {
                     parse_stsd(cb, ce, td);
                 } else if (t == fourcc("stts") && cb + 8 <= ce) {
                     uint32_t n = abi::rd_be32(data + cb + 4);
-                    for (uint32_t i = 0; i < n && cb + 8 + static_cast<size_t>(i + 1) * 8 <= ce; ++i) {
-                        td.stts.push_back({abi::rd_be32(data + cb + 8 + i * 8), abi::rd_be32(data + cb + 12 + i * 8)});
+                    if (n > kMaxMp4TableEntries) n = kMaxMp4TableEntries;
+                    const size_t avail = (ce - cb - 8) / 8;
+                    if (n > avail) n = static_cast<uint32_t>(avail);
+                    for (uint32_t i = 0; i < n; ++i) {
+                        const size_t off = cb + 8 + static_cast<size_t>(i) * 8;
+                        td.stts.push_back({abi::rd_be32(data + off), abi::rd_be32(data + off + 4)});
                     }
                 } else if (t == fourcc("ctts") && cb + 8 <= ce) {
                     uint32_t n = abi::rd_be32(data + cb + 4);
-                    for (uint32_t i = 0; i < n && cb + 8 + static_cast<size_t>(i + 1) * 8 <= ce; ++i) {
-                        td.ctts.push_back({abi::rd_be32(data + cb + 8 + i * 8), static_cast<int32_t>(abi::rd_be32(data + cb + 12 + i * 8))});
+                    if (n > kMaxMp4TableEntries) n = kMaxMp4TableEntries;
+                    const size_t avail = (ce - cb - 8) / 8;
+                    if (n > avail) n = static_cast<uint32_t>(avail);
+                    for (uint32_t i = 0; i < n; ++i) {
+                        const size_t off = cb + 8 + static_cast<size_t>(i) * 8;
+                        td.ctts.push_back({abi::rd_be32(data + off), static_cast<int32_t>(abi::rd_be32(data + off + 4))});
                     }
                 } else if (t == fourcc("stsc") && cb + 8 <= ce) {
                     uint32_t n = abi::rd_be32(data + cb + 4);
-                    for (uint32_t i = 0; i < n && cb + 8 + static_cast<size_t>(i + 1) * 12 <= ce; ++i) {
-                        td.stsc.push_back({abi::rd_be32(data + cb + 8 + i * 12), abi::rd_be32(data + cb + 12 + i * 12)});
+                    if (n > kMaxMp4TableEntries) n = kMaxMp4TableEntries;
+                    const size_t avail = (ce - cb - 8) / 12;
+                    if (n > avail) n = static_cast<uint32_t>(avail);
+                    for (uint32_t i = 0; i < n; ++i) {
+                        const size_t off = cb + 8 + static_cast<size_t>(i) * 12;
+                        td.stsc.push_back({abi::rd_be32(data + off), abi::rd_be32(data + off + 4)});
                     }
                 } else if (t == fourcc("stsz") && cb + 12 <= ce) {
                     td.fixed_sample_size = abi::rd_be32(data + cb + 4);
                     td.sample_count = abi::rd_be32(data + cb + 8);
-                    constexpr uint32_t kMaxMp4Samples = 2000000u;
-                    if (td.sample_count > kMaxMp4Samples) td.sample_count = kMaxMp4Samples;
+                    if (td.sample_count > kMaxMp4TableEntries) td.sample_count = kMaxMp4TableEntries;
                     if (td.fixed_sample_size == 0) {
-                        for (uint32_t i = 0; i < td.sample_count && (ce - cb - 12) / 4 >= static_cast<size_t>(i) + 1; ++i) {
+                        const size_t avail = (ce - cb - 12) / 4;
+                        if (td.sample_count > avail) td.sample_count = static_cast<uint32_t>(avail);
+                        for (uint32_t i = 0; i < td.sample_count; ++i) {
                             td.sample_sizes.push_back(abi::rd_be32(data + cb + 12 + static_cast<size_t>(i) * 4));
                         }
                         td.sample_count = static_cast<uint32_t>(td.sample_sizes.size());
                     }
                 } else if (t == fourcc("stco") && cb + 8 <= ce) {
                     uint32_t n = abi::rd_be32(data + cb + 4);
-                    for (uint32_t i = 0; i < n && cb + 8 + static_cast<size_t>(i + 1) * 4 <= ce; ++i) {
-                        td.chunk_offsets.push_back(abi::rd_be32(data + cb + 8 + i * 4));
+                    if (n > kMaxMp4TableEntries) n = kMaxMp4TableEntries;
+                    const size_t avail = (ce - cb - 8) / 4;
+                    if (n > avail) n = static_cast<uint32_t>(avail);
+                    for (uint32_t i = 0; i < n; ++i) {
+                        td.chunk_offsets.push_back(abi::rd_be32(data + cb + 8 + static_cast<size_t>(i) * 4));
                     }
                 } else if (t == fourcc("co64") && cb + 8 <= ce) {
                     uint32_t n = abi::rd_be32(data + cb + 4);
-                    for (uint32_t i = 0; i < n && cb + 8 + static_cast<size_t>(i + 1) * 8 <= ce; ++i) {
-                        td.chunk_offsets.push_back(abi::rd_be64(data + cb + 8 + i * 8));
+                    if (n > kMaxMp4TableEntries) n = kMaxMp4TableEntries;
+                    const size_t avail = (ce - cb - 8) / 8;
+                    if (n > avail) n = static_cast<uint32_t>(avail);
+                    for (uint32_t i = 0; i < n; ++i) {
+                        td.chunk_offsets.push_back(abi::rd_be64(data + cb + 8 + static_cast<size_t>(i) * 8));
                     }
                 } else if (t == fourcc("stss") && cb + 8 <= ce) {
                     td.has_stss = true;
                     uint32_t n = abi::rd_be32(data + cb + 4);
-                    for (uint32_t i = 0; i < n && cb + 8 + static_cast<size_t>(i + 1) * 4 <= ce; ++i) {
-                        td.sync_samples.push_back(abi::rd_be32(data + cb + 8 + i * 4));
+                    if (n > kMaxMp4TableEntries) n = kMaxMp4TableEntries;
+                    const size_t avail = (ce - cb - 8) / 4;
+                    if (n > avail) n = static_cast<uint32_t>(avail);
+                    for (uint32_t i = 0; i < n; ++i) {
+                        td.sync_samples.push_back(abi::rd_be32(data + cb + 8 + static_cast<size_t>(i) * 4));
                     }
                 }
                 p = ce;

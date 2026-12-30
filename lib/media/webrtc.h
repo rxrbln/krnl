@@ -2369,7 +2369,12 @@ public:
             const bool end   = (fu_hdr & 0x40u) != 0;
             const uint8_t orig_nal_hdr = static_cast<uint8_t>((fu_ind & 0xE0u) | (fu_hdr & 0x1Fu));
 
+            constexpr size_t kMaxReassemblyBytes = 16u * 1024u * 1024u;
             if (start) {
+                if (n - 2 > kMaxReassemblyBytes - 5u) {
+                    reset();
+                    return false;
+                }
                 fu_buf_.clear();
                 emit_start_code(fu_buf_);
                 fu_buf_.push_back(orig_nal_hdr);
@@ -2381,6 +2386,10 @@ public:
                 if (!in_fu_) return false;
                 const uint16_t expected_seq = static_cast<uint16_t>(fu_last_seq_ + 1u);
                 if (pkt.sequence_number != expected_seq || pkt.timestamp != fu_timestamp_) {
+                    reset();
+                    return false;
+                }
+                if (fu_buf_.size() > kMaxReassemblyBytes || (n - 2) > kMaxReassemblyBytes - fu_buf_.size()) {
                     reset();
                     return false;
                 }
@@ -2576,7 +2585,12 @@ public:
         }
         if (pos > n) return false;
 
+        constexpr size_t kMaxReassemblyBytes = 16u * 1024u * 1024u;
         if (is_b) {
+            if (n - pos > kMaxReassemblyBytes) {
+                reset();
+                return false;
+            }
             buf_.clear();
             detail::append_bytes(buf_, p + pos, n - pos);
             in_frame_ = true;
@@ -2587,6 +2601,10 @@ public:
             if (!in_frame_) return false;
             const uint16_t expected_seq = static_cast<uint16_t>(last_seq_ + 1u);
             if (pkt.sequence_number != expected_seq || pkt.timestamp != timestamp_) {
+                reset();
+                return false;
+            }
+            if (buf_.size() > kMaxReassemblyBytes || (n - pos) > kMaxReassemblyBytes - buf_.size()) {
                 reset();
                 return false;
             }

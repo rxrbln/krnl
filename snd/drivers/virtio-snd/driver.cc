@@ -124,7 +124,9 @@ void collect(VirtioSound* d) {
 
 void feed(VirtioSound* d, uint32_t output, uint32_t ready) {
     StreamState& s = d->outputs[output];
-    const uint32_t slots = d->tx.size / kDescriptors, most = slots / static_cast<uint32_t>(d->outputs.size());
+    const uint32_t slots = d->tx.size / kDescriptors;
+    const uint32_t per = d->outputs.empty() ? 0u : (slots / static_cast<uint32_t>(d->outputs.size()));
+    const uint32_t most = per > 0u ? per : (slots > 0u ? 1u : 0u);
     const uint32_t end = (s.done + ready) % s.ring.bytes;
     const bool rest = end == s.last_end; // no more has come: a part of a period, too
     s.last_end = end;

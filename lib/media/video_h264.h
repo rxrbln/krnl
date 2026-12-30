@@ -1598,6 +1598,12 @@ private:
             s.crop_b = br.read_ue() * crop_unit_y;
         }
         if (s.mb_w == 0 || s.mb_h == 0 || s.mb_w > 512 || s.mb_h > 512) return;
+        const uint64_t raw_w = static_cast<uint64_t>(s.mb_w) * 16u;
+        const uint64_t raw_h = static_cast<uint64_t>(s.mb_h) * 16u;
+        if (static_cast<uint64_t>(s.crop_l) + s.crop_r >= raw_w ||
+            static_cast<uint64_t>(s.crop_t) + s.crop_b >= raw_h) {
+            s.crop_l = s.crop_r = s.crop_t = s.crop_b = 0;
+        }
         s.valid = true;
         if (s.sps_id < 32) sps_table_[s.sps_id] = s;
         sps_ = s;
@@ -3039,7 +3045,7 @@ private:
         if (slice_type != 2 && slice_type != 4) {
             if (br.read(1)) {
                 uint32_t op = 0;
-                while ((op = br.read_ue()) != 3 && br.bits_left() > 0) {
+                while ((op = br.read_ue()) != 3 && br.bits_left() > 0 && rplm_l0.size() < 32u) {
                     rplm_l0.emplace_back(op, br.read_ue());
                 }
             }
@@ -3047,7 +3053,7 @@ private:
         if (slice_type == 1) {
             if (br.read(1)) {
                 uint32_t op = 0;
-                while ((op = br.read_ue()) != 3 && br.bits_left() > 0) {
+                while ((op = br.read_ue()) != 3 && br.bits_left() > 0 && rplm_l1.size() < 32u) {
                     rplm_l1.emplace_back(op, br.read_ue());
                 }
             }
@@ -3078,7 +3084,7 @@ private:
                 (void)br.read(1); // long_term_reference_flag
             } else if (br.read(1)) {
                 uint32_t op = 0;
-                while ((op = br.read_ue()) != 0 && br.bits_left() > 0) {
+                while ((op = br.read_ue()) != 0 && br.bits_left() > 0 && mmco.size() < 64u) {
                     uint32_t arg = 0;
                     if (op == 1 || op == 2 || op == 4 || op == 6) arg = br.read_ue();
                     else if (op == 3) { arg = br.read_ue(); (void)br.read_ue(); }

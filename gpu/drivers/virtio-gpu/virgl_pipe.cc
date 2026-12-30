@@ -275,9 +275,11 @@ void inline_write_buf(FbDev* dev, uint32_t res_id, uint32_t dst_off, const uint8
 
 bool ensure_dyn_buf(FbDev* dev, uint32_t& res_id, uint32_t bind, uint32_t& cap, uint32_t need) {
     if (need == 0u) need = 256u;
+    if (need > (256u << 20)) return false;
     if (cap >= need && res_id != 0u) return true;
     uint32_t ncap = (cap > 0u) ? cap : 65536u;
-    while (ncap < need) ncap *= 2u;
+    while (ncap < need && ncap <= (UINT32_MAX / 2u)) ncap *= 2u;
+    if (ncap < need) ncap = need;
     submit_cb(dev);
     const uint32_t old_res = res_id;
     const uint32_t new_res = alloc_res_id(dev);
@@ -877,9 +879,14 @@ bool vgpu_pipe_draw(FbDev* self, State& st, const Draw& d) {
     uint32_t min_idx = 0u, max_idx = (d.first + d.count > 0u) ? (d.first + d.count - 1u) : 0u;
     if (d.indexed) {
         const uint32_t ib_bytes = st.ib.index_bytes;
-        const uint32_t need_ib = (d.first + d.count) * ib_bytes;
-        if (ib_bytes == 0u || st.ib.mem.vram + need_ib > self->vram_bytes) return false;
-        const uint32_t ib_total = static_cast<uint32_t>(st.ib.mem.size >= need_ib ? st.ib.mem.size : need_ib);
+        if (ib_bytes == 0u || d.first > UINT32_MAX - d.count) return false;
+        const uint64_t need_ib64 = static_cast<uint64_t>(d.first + d.count) * ib_bytes;
+        if (need_ib64 > UINT32_MAX || need_ib64 > st.ib.mem.size ||
+            st.ib.mem.vram > self->vram_bytes || st.ib.mem.size > self->vram_bytes - st.ib.mem.vram) {
+            return false;
+        }
+        const uint32_t need_ib = static_cast<uint32_t>(need_ib64);
+        const uint32_t ib_total = static_cast<uint32_t>(st.ib.mem.size);
         PipeBufEntry* ib_ent = resolve_cached_buf(self, st.ib.mem.vram, ib_total, kBindIndexBuffer, vram_base);
         uint32_t ib_res = 0u;
         if (ib_ent) {

@@ -368,9 +368,17 @@ public:
     void set_enabled(bool on) { _enabled = on; }
     bool enabled() const { return _enabled; }
     float threshold_db() const { return _threshold_db; }
+    float threshold_linear() const { return _threshold; }
     float ceiling_db() const { return _ceiling_db; }
     float ceiling_linear() const { return _ceiling; }
     float last_gain() const { return _last_gain; }
+    bool is_idle() const { return _env <= _threshold; }
+    void notify_subthreshold(float block_peak) {
+        if (block_peak > _env) _env = block_peak < _threshold ? block_peak : _threshold;
+        else _env *= _release_coeff;
+        _env = dsp::flush_denormal(_env);
+        _last_gain = 1.0f;
+    }
     void reset() { _env = 0.0f; _last_gain = 1.0f; }
 
     void process_interleaved(float* buf, size_t frames, uint32_t channels) {
@@ -989,29 +997,47 @@ struct MasterDsp {
         const size_t total = frames * channels;
 
         if (active()) {
-            // Process in stack chunks of 256 samples to avoid heap allocation
-            constexpr size_t kChunkFrames = 64;
-            float fbuf[kChunkFrames * BiquadFilter::kMaxCh]{};
-            const uint32_t nch = channels < BiquadFilter::kMaxCh ? channels : BiquadFilter::kMaxCh;
-            size_t done = 0;
-            while (done < frames) {
-                const size_t batch = (frames - done < kChunkFrames) ? (frames - done) : kChunkFrames;
-                const size_t n = batch * nch;
-                for (size_t f = 0; f < batch; ++f) {
-                    for (uint32_t c = 0; c < nch; ++c) {
-                        fbuf[f * nch + c] = static_cast<float>(sum[(done + f) * channels + c]) * kInvScale;
-                    }
+            // Fast integer peak scan: when master EQ is inactive and the limiter is idle,
+            // skip float conversion and per-sample limiting if the entire block stays below threshold.
+            bool skip_dsp = false;
+            if (!eq.active() && limiter.enabled() && limiter.is_idle()) {
+                const int32_t thresh_i32 = static_cast<int32_t>(limiter.threshold_linear() * kScale);
+                int32_t peak_i32 = 0;
+                for (size_t i = 0; i < total; ++i) {
+                    const int32_t v = sum[i];
+                    const int32_t a = (v == INT32_MIN) ? INT32_MAX : (v < 0 ? -v : v);
+                    if (a > peak_i32) peak_i32 = a;
                 }
-                eq.process_interleaved(fbuf, batch, nch);
-                limiter.process_interleaved(fbuf, batch, nch);
-                for (size_t f = 0; f < batch; ++f) {
-                    for (uint32_t c = 0; c < nch; ++c) {
-                        const float v = dsp::clamp_f(fbuf[f * nch + c], -1.0f, 1.0f);
-                        sum[(done + f) * channels + c] = static_cast<int32_t>(v * kScale);
-                    }
+                if (peak_i32 < thresh_i32) {
+                    limiter.notify_subthreshold(static_cast<float>(peak_i32) * kInvScale);
+                    skip_dsp = true;
                 }
-                (void)n;
-                done += batch;
+            }
+            if (!skip_dsp) {
+                // Process in stack chunks of 256 samples to avoid heap allocation
+                constexpr size_t kChunkFrames = 64;
+                float fbuf[kChunkFrames * BiquadFilter::kMaxCh]{};
+                const uint32_t nch = channels < BiquadFilter::kMaxCh ? channels : BiquadFilter::kMaxCh;
+                size_t done = 0;
+                while (done < frames) {
+                    const size_t batch = (frames - done < kChunkFrames) ? (frames - done) : kChunkFrames;
+                    const size_t n = batch * nch;
+                    for (size_t f = 0; f < batch; ++f) {
+                        for (uint32_t c = 0; c < nch; ++c) {
+                            fbuf[f * nch + c] = static_cast<float>(sum[(done + f) * channels + c]) * kInvScale;
+                        }
+                    }
+                    eq.process_interleaved(fbuf, batch, nch);
+                    limiter.process_interleaved(fbuf, batch, nch);
+                    for (size_t f = 0; f < batch; ++f) {
+                        for (uint32_t c = 0; c < nch; ++c) {
+                            const float v = dsp::clamp_f(fbuf[f * nch + c], -1.0f, 1.0f);
+                            sum[(done + f) * channels + c] = static_cast<int32_t>(v * kScale);
+                        }
+                    }
+                    (void)n;
+                    done += batch;
+                }
             }
         }
         (void)total;

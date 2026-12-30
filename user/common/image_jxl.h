@@ -466,6 +466,7 @@ inline bool decode_jxl(const uint8_t* data, size_t len, ImageRgba& out) {
     int predictor = static_cast<int>(br.read_bits(4));
     const uint32_t w = info.width, h = info.height;
     const uint32_t nch = info.has_alpha ? 4u : 3u;
+    if (w == 0 || h == 0 || static_cast<uint64_t>(w) * h > 16777216ULL) return false;
 
     std::vector<std::vector<int32_t>> ch(nch, std::vector<int32_t>(static_cast<size_t>(w) * h, 0));
     for (uint32_t c = 0; c < nch; ++c) {

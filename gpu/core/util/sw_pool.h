@@ -59,9 +59,11 @@ struct Pool {
     }
 
     int init() {
-        if (ncpus) return ncpus;
+        int cur = __atomic_load_n(&ncpus, __ATOMIC_ACQUIRE);
+        if (cur) return cur;
         pthread_mutex_lock(&dispatch_mu);
-        if (!ncpus) {
+        cur = __atomic_load_n(&ncpus, __ATOMIC_RELAXED);
+        if (!cur) {
             const long n = sysconf(_SC_NPROCESSORS_ONLN);
             const int want = n > kMaxThreads ? kMaxThreads : (n > 1 ? static_cast<int>(n) : 1);
             int ok = 1;
@@ -74,10 +76,11 @@ struct Pool {
                 }
             }
             started = ok;
-            ncpus = ok;
+            cur = ok;
+            __atomic_store_n(&ncpus, ok, __ATOMIC_RELEASE);
         }
         pthread_mutex_unlock(&dispatch_mu);
-        return ncpus;
+        return cur;
     }
 
     void run(int want_nt, void (*f)(int tid, void* ctx), void* c) {

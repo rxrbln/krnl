@@ -90,12 +90,9 @@ void Stream::fail_writes(abi::IoRing& ring, int32_t status) {
 
 void Stream::consume(uint32_t n) {
     const uint32_t off = _size.offset(_played), end = n < _size.bytes - off ? n : _size.bytes - off;
-    __builtin_memset(_mem.data() + off, 0, end);
-    __builtin_memset(_mem.data(), 0, n - end);
-    if (_format.bits == 8u) {
-        __builtin_memset(_mem.data() + off, 0x80, end);
-        __builtin_memset(_mem.data(), 0x80, n - end);
-    }
+    const int fill = _format.bits == 8u ? 0x80 : 0;
+    __builtin_memset(_mem.data() + off, fill, end);
+    __builtin_memset(_mem.data(), fill, n - end);
     _played = _size.add(_played, n);
 }
 

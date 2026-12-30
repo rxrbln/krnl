@@ -856,6 +856,8 @@ private:
                     if (cur_hdr_.show_idx < 8 && emit_frame(ref_pool_[cur_hdr_.show_idx], *pkt, *out)) {
                         if (got_frame) *got_frame = true;
                     }
+                    cur_hdr_.valid = false;
+                    frame_open_ = false;
                 }
             } else if (obu_type == 4) { // OBU_TILE_GROUP
                 if (cur_hdr_.valid && pkt && out && decode_tile_group(p, n, *pkt, *out)) {
@@ -868,6 +870,8 @@ private:
                         if (cur_hdr_.show_idx < 8 && emit_frame(ref_pool_[cur_hdr_.show_idx], *pkt, *out)) {
                             if (got_frame) *got_frame = true;
                         }
+                        cur_hdr_.valid = false;
+                        frame_open_ = false;
                     } else if (used <= n && pkt && out && decode_tile_group(p + used, n - used, *pkt, *out)) {
                         if (got_frame) *got_frame = true;
                     }
@@ -992,6 +996,8 @@ private:
 
         s.valid = true;
         seq_ = s;
+        frame_open_ = false;
+        cur_hdr_.valid = false;
     }
 
     // AV1 §5.9.2 Uncompressed Frame Header

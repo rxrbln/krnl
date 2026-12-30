@@ -120,7 +120,7 @@ inline uint32_t atom_ld(const uint8_t* p) {
 }
 
 // One dword of a buffer, nullptr when it is not completely inside
-inline uint8_t* dword(const Buf& b, uint32_t a) { return (a & 3) || uint64_t{a} + 4 > b.size ? nullptr : b.p + a; }
+inline uint8_t* dword(const Buf& b, uint64_t a) { return (a & 3u) || a > b.size || 4u > b.size - a ? nullptr : b.p + a; }
 
 struct Inputs {
     int32_t local = -1, group = -1, num = -1, global = -1, index = -1;
@@ -328,7 +328,7 @@ void mem_access(void* user, const ip::MemReq& q) {
             const bool st = q.op == Op::kStG || q.op == Op::kStS;
             for (uint32_t c = 0; c < 4; ++c) {
                 if (!(q.mask >> c & 1)) continue;
-                uint8_t* p = dword(b, a.v[0][l] + 4 * c);
+                uint8_t* p = dword(b, static_cast<uint64_t>(a.v[0][l]) + 4u * c);
                 if (st) {
                     if (p && w) st32(p, s.v[c][l]);
                 } else {
@@ -402,6 +402,12 @@ bool sw_pipe_dispatch(uint8_t* vram, uint64_t vram_size, const pipe::State& st, 
     }
     if (!ng[0] || !ng[1] || !ng[2] || ng[0] > pipe::kMaxGroups || ng[1] > pipe::kMaxGroups || ng[2] > pipe::kMaxGroups)
         return true;
+    // Cap total software compute workgroups so an unprivileged (65535^3) dispatch cannot hang gpu-srv.
+    constexpr uint64_t kMaxSwWorkgroups = 1ULL << 20;
+    if (static_cast<uint64_t>(ng[0]) * ng[1] > kMaxSwWorkgroups ||
+        static_cast<uint64_t>(ng[0]) * ng[1] * ng[2] > kMaxSwWorkgroups) {
+        return false;
+    }
     ip::Program* own = nullptr;
     const ip::Program* prog = sw_shader_program(st.cs);
     if (!prog && st.cs_ir) prog = own = ip::create(*st.cs_ir);

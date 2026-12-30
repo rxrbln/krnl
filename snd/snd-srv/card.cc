@@ -329,6 +329,8 @@ void Card::unshare_volume(abi::IoRing& ring) {
 int32_t Card::control(abi::IoRing& ring, const char* p, size_t n, bool root, uint32_t client_pid) {
     uint32_t v = 0;
     const auto is = [&](const char* word) { return begins(p, n, word) && (n == usr::cstr_len(word) || (n == usr::cstr_len(word) + 1u && p[n - 1] == '\n')); };
+    // Non-root clients may only control their own audio stream; global card/DSP/driver controls require root.
+    if (!root && !begins(p, n, "stream ")) return abi::kErrPerm;
     if (begins(p, n, "input ") || begins(p, n, "boost ")) {
         if (!root) return abi::kErrPerm;
         if (_capture_open) return abi::kErrBusy;

@@ -513,11 +513,19 @@ public:
 
         if (is_compute_) {
             if (!ensure_cs_dst(drm, dst_w, dst_h)) return false;
-            const uint32_t loc_cx = clip_x >= dst_x ? (clip_x - dst_x) : 0u;
-            const uint32_t loc_cy = clip_y >= dst_y ? (clip_y - dst_y) : 0u;
-            const uint32_t loc_cw = (loc_cx < dst_w) ? (clip_w < dst_w - loc_cx ? clip_w : dst_w - loc_cx) : 0u;
-            const uint32_t loc_ch = (loc_cy < dst_h) ? (clip_h < dst_h - loc_cy ? clip_h : dst_h - loc_cy) : 0u;
-            if (!loc_cw || !loc_ch) return true;
+            const uint32_t x0 = clip_x > dst_x ? clip_x : dst_x;
+            const uint32_t y0 = clip_y > dst_y ? clip_y : dst_y;
+            const uint64_t cx1 = static_cast<uint64_t>(clip_x) + clip_w;
+            const uint64_t cy1 = static_cast<uint64_t>(clip_y) + clip_h;
+            const uint64_t dx1 = static_cast<uint64_t>(dst_x) + dst_w;
+            const uint64_t dy1 = static_cast<uint64_t>(dst_y) + dst_h;
+            const uint64_t x1 = cx1 < dx1 ? cx1 : dx1;
+            const uint64_t y1 = cy1 < dy1 ? cy1 : dy1;
+            if (x1 <= x0 || y1 <= y0) return true;
+            const uint32_t loc_cx = x0 - dst_x;
+            const uint32_t loc_cy = y0 - dst_y;
+            const uint32_t loc_cw = static_cast<uint32_t>(x1 - x0);
+            const uint32_t loc_ch = static_cast<uint32_t>(y1 - y0);
             FilterParams fp = make_filter_params(spec_, src_w, src_h, dst_w, dst_h,
                                                  loc_cx, loc_cy, loc_cw, loc_ch, 0u, 0u, src_w, src_h);
             if (!spec_.has_params && (spec_.kind == FilterKind::CustomGlsl || spec_.kind == FilterKind::CustomSpirv))

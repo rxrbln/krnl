@@ -291,7 +291,8 @@ inline bool decode_jpeg(const uint8_t* data, size_t len, ImageRgba& out) {
             height = abi::rd_be16(p + 1);
             width = abi::rd_be16(p + 3);
             ncomp = p[5];
-            if (width <= 0 || height <= 0 || width > 16384 || height > 16384) return false;
+            if (width <= 0 || height <= 0 || width > 16384 || height > 16384 ||
+                static_cast<uint64_t>(width) * static_cast<uint64_t>(height) > 67108864ULL) return false;
             if ((ncomp != 1 && ncomp != 3) || n < static_cast<size_t>(6 + 3 * ncomp)) return false;
             max_h = max_v = 1;
             for (int i = 0; i < ncomp; ++i) {

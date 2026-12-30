@@ -289,6 +289,7 @@ inline bool decode_vp8l_stream(BitReader& br, int width, int height, bool is_top
             int g = static_cast<int>((p >> 8) & 0xFFFFu);
             if (g + 1 > num_groups) num_groups = g + 1;
         }
+        if (num_groups > 4096) return false;
     }
 
     struct Group { HuffTree t[5]; }; // 0=G+len+cc, 1=R, 2=B, 3=A, 4=dist

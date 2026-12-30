@@ -947,6 +947,7 @@ public:
                 csid = 64u + b12[0] + (static_cast<uint32_t>(b12[1]) << 8);
             }
             if (csid < 2 || csid > 65599) return false;
+            if (in_states_.find(csid) == in_states_.end() && in_states_.size() >= 64u) return false;
 
             InState& st = in_states_[csid];
             const bool is_continuation = (st.bytes_read > 0);
@@ -1043,12 +1044,15 @@ public:
             }
 
             const size_t remaining = st.length - st.bytes_read;
-            const size_t to_read = std::min<size_t>(remaining, in_chunk_size_);
-            if (to_read > 0) {
-                st.buf.resize(st.bytes_read + to_read);
-                if (!read_counted(transport, st.buf.data() + st.bytes_read, to_read))
+            size_t to_read = std::min<size_t>(remaining, in_chunk_size_);
+            // Read chunk payload in bounded 64 KiB slices so SetChunkSize cannot pre-allocate megabytes before data arrives.
+            while (to_read > 0) {
+                const size_t slice = std::min<size_t>(to_read, 65536u);
+                st.buf.resize(st.bytes_read + slice);
+                if (!read_counted(transport, st.buf.data() + st.bytes_read, slice))
                     return false;
-                st.bytes_read += static_cast<uint32_t>(to_read);
+                st.bytes_read += static_cast<uint32_t>(slice);
+                to_read -= slice;
             }
 
             if (st.bytes_read == st.length) {

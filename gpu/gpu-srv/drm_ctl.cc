@@ -1211,6 +1211,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     } else if (op == abi::DrmOp::kVenusExec) {
         if (!dev->hw_venus || !dev->venus_exec) {
             resp.status = abi::kErrNotImpl;
+        } else if (cctx.client_uid != 0u) {
+            resp.status = abi::kErrPerm;
         } else if (file_lost(dev, cctx) || process_refused(cctx.client_pid)) {
             resp.status = abi::kErrReset;
         } else if (req.cs_bytes == 0u || req.cs_bytes > 65536u || ((req.flags & 1u) && req.width > 65536u)) {

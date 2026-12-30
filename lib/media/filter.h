@@ -1289,13 +1289,15 @@ inline float fast_gauss(float a) {
 }
 
 inline uint8_t lin_to_u8(float lin, const FilterLuts& luts) {
-    if (lin <= 0.0f) return 0u;
+    if (!(lin > 0.0f)) return 0u;
     if (lin >= 1.0f) return 255u;
-    return luts.lin_to_srgb[static_cast<uint32_t>(lin * 4095.0f + 0.5f)];
+    uint32_t idx = static_cast<uint32_t>(lin * 4095.0f + 0.5f);
+    if (idx > 4095u) idx = 4095u;
+    return luts.lin_to_srgb[idx];
 }
 
 inline uint8_t to_u8(float f) {
-    if (f <= 0.0f) return 0u;
+    if (!(f > 0.0f)) return 0u;
     if (f >= 1.0f) return 255u;
     return static_cast<uint8_t>(f * 255.0f + 0.5f);
 }
