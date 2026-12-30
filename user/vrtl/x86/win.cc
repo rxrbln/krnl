@@ -1388,12 +1388,13 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv,
             wr32(idt + 13 * 8, (handler & 0xffffu) | (8u << 16));
             wr32(idt + 13 * 8 + 4, (handler & 0xffff0000u) | 0x8e00u);
             const uint8_t gp[] = {
-                0x83,0x3c,0x24,0, 0x75,0x34, // reject nonzero error code
+                0x83,0x3c,0x24,0, 0x75,0x3e, // reject nonzero error code -> fatal
                 0x8b,0x44,0x24,4, // mov eax,[esp+4] (fault EIP)
-                0x66,0x81,0x38,0x0f,0x31, 0x75,9, // RDTSC?
-                0x0f,0x31, 0x83,0x44,0x24,4,2, 0xeb,0x15, // read and skip 2
-                0x66,0x81,0x38,0x0f,1, 0x75,0x19, // RDTSCP?
-                0x80,0x78,2,0xf9, 0x75,0x13,
+                0x3d,0xfd,0xff,0xff,0xff, 0x73,0x33, // reject EIP >= 0xFFFFFFFD -> fatal
+                0x36,0x66,0x81,0x38,0x0f,0x31, 0x75,9, // SS:[eax] == RDTSC?
+                0x0f,0x31, 0x83,0x44,0x24,4,2, 0xeb,0x17, // read and skip 2 -> shift
+                0x36,0x66,0x81,0x38,0x0f,1, 0x75,0x1a, // SS:[eax] == RDTSCP? -> fatal
+                0x36,0x80,0x78,2,0xf9, 0x75,0x13, // SS:[eax+2] == 0xF9? -> fatal
                 0x0f,1,0xf9, 0x83,0x44,0x24,4,3, // read and skip 3
                 0x0f,0xac,0xd0,_tsc_shift, 0xc1,0xea,_tsc_shift, // shift EDX:EAX
                 0x83,0xc4,4, 0xcf, // pop error code and iret
@@ -1571,10 +1572,7 @@ bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force, siz
 
     // A timer interrupt can arrive before the incoming thread finishes
     // the save/restore trampoline. Let it finish before switching again.
-    if (_hw_vmx_svm && _threads[_cur_thread].fx_va) {
-        const uint32_t stub = _threads[_cur_thread].fx_va + 512u;
-        if (regs.rip >= stub && regs.rip < stub + 19u) return false;
-    }
+    if (in_fx_trampoline(regs)) return false;
     size_t next = pick_next(qpc_now() * 1000ull);
     while (next == n && force && !machine.stopped() && !_quit_posted) {
         uint64_t earliest_ns = ~0ull;
@@ -1650,6 +1648,12 @@ bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force, siz
     _tls_vals = std::move(nxt.tls_vals);
     _last_error = nxt.teb_va ? rd32(nxt.teb_va + 0x34u) : nxt.last_error;
     return true;
+}
+
+bool Win::in_fx_trampoline(const abi::x86::VmRegs& regs) const {
+    if (!_hw_vmx_svm || _cur_thread >= _threads.size() || !_threads[_cur_thread].fx_va) return false;
+    const uint32_t stub = _threads[_cur_thread].fx_va + 512u;
+    return regs.rip >= stub && regs.rip < stub + 19u;
 }
 
 void Win::exit_current_thread(Machine& machine, abi::x86::VmRegs& regs, uint32_t code) {

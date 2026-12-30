@@ -232,8 +232,9 @@ private:
     }
     Pool* pool_of(const void* p) const {
         const auto a = reinterpret_cast<uintptr_t>(p);
+        if ((a & (kAlign - 1u)) != 0u) return nullptr;
         for (Pool* pool = pools_; pool; pool = pool->next)
-            if (a > reinterpret_cast<uintptr_t>(pool) && a < pool->end) return pool;
+            if (a >= reinterpret_cast<uintptr_t>(first_block(pool) + 1) && a < pool->end) return pool;
         return nullptr;
     }
 

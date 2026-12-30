@@ -252,8 +252,9 @@ inline bool mkdir_p(const char* path, uint32_t mode = 0755u) {
         if (tmp[i] == '/') {
             tmp[i] = '\0';
             struct stat st{};
-            if (stat(tmp, &st) != 0) {
+            if (lstat(tmp, &st) != 0) {
                 if (mkdir(tmp, mode) != 0 && errno != EEXIST) return false;
+                if (lstat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
             } else if (!S_ISDIR(st.st_mode)) {
                 return false;
             }
@@ -261,8 +262,9 @@ inline bool mkdir_p(const char* path, uint32_t mode = 0755u) {
         }
     }
     struct stat st{};
-    if (stat(tmp, &st) == 0) return S_ISDIR(st.st_mode);
-    return mkdir(tmp, mode) == 0 || errno == EEXIST;
+    if (lstat(tmp, &st) == 0) return S_ISDIR(st.st_mode);
+    if (mkdir(tmp, mode) != 0 && errno != EEXIST) return false;
+    return lstat(tmp, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 inline bool ensure_parent_dir(const char* path, uint32_t mode = 0755u) {
@@ -304,6 +306,10 @@ inline bool write_all_fd(int fd, const void* data, size_t len) {
 
 inline bool write_file_atomic(const char* path, const void* data, size_t len, uint32_t mode) {
     if (!ensure_parent_dir(path)) return false;
+    struct stat dst_st{};
+    if (lstat(path, &dst_st) == 0 && (S_ISLNK(dst_st.st_mode) || S_ISDIR(dst_st.st_mode))) {
+        return false;
+    }
     char tmp[kPathMax];
     const int tn = snprintf(tmp, sizeof(tmp), "%s.kpkg.%ld.tmp", path, static_cast<long>(getpid()));
     if (tn <= 0 || static_cast<size_t>(tn) >= sizeof(tmp)) return false;
@@ -334,7 +340,7 @@ inline bool copy_file_atomic(const char* src, const char* dst, uint32_t mode_ove
     if (stat(src, &st) != 0 || !S_ISREG(st.st_mode)) return false;
     ByteBuf data;
     if (!read_entire_file(src, data)) return false;
-    const uint32_t mode = mode_override ? mode_override : (st.st_mode & 07777u);
+    const uint32_t mode = mode_override ? (mode_override & 0777u) : (st.st_mode & 0777u);
     return write_file_atomic(dst, data.data, data.len, mode ? mode : 0644u);
 }
 
@@ -377,6 +383,14 @@ inline bool csv_contains(const char* csv, const char* target) {
 
 // ---- Manifest parsing & serialization ----
 
+inline bool is_clean_meta_value(const char* s) {
+    if (!s) return false;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p) {
+        if (*p < 0x20u || *p == 0x7Fu) return false; // rejects '\t', '\r', '\n', and control chars
+    }
+    return true;
+}
+
 inline bool parse_manifest(const char* text, size_t len, PkgMeta& meta, List<FileEntry>& files) {
     memset(&meta, 0, sizeof(meta));
     files.clear();
@@ -399,16 +413,22 @@ inline bool parse_manifest(const char* text, size_t len, PkgMeta& meta, List<Fil
                 const char* key = line;
                 const char* val = eq + 1;
                 if (strcmp(key, "name") == 0) {
+                    if (!is_clean_meta_value(val)) return false;
                     copy_str(meta.name, sizeof(meta.name), val);
                 } else if (strcmp(key, "version") == 0) {
+                    if (!is_clean_meta_value(val)) return false;
                     copy_str(meta.version, sizeof(meta.version), val);
                 } else if (strcmp(key, "arch") == 0) {
+                    if (!is_clean_meta_value(val)) return false;
                     copy_str(meta.arch, sizeof(meta.arch), val);
                 } else if (strcmp(key, "description") == 0) {
+                    if (!is_clean_meta_value(val)) return false;
                     copy_str(meta.description, sizeof(meta.description), val);
                 } else if (strcmp(key, "depends") == 0) {
+                    if (!is_clean_meta_value(val)) return false;
                     copy_str(meta.depends, sizeof(meta.depends), val);
                 } else if (strcmp(key, "conflicts") == 0) {
+                    if (!is_clean_meta_value(val)) return false;
                     copy_str(meta.conflicts, sizeof(meta.conflicts), val);
                 } else if (strcmp(key, "file") == 0) {
                     // Format: <octal_mode> <size> <64-hex-sha256> <relpath>
@@ -420,7 +440,7 @@ inline bool parse_manifest(const char* text, size_t len, PkgMeta& meta, List<Fil
                     if (!s3) return false;
 
                     FileEntry fe{};
-                    fe.mode = static_cast<uint32_t>(strtoul(val, nullptr, 8)) & 07777u;
+                    fe.mode = static_cast<uint32_t>(strtoul(val, nullptr, 8)) & 0777u;
                     fe.size = static_cast<uint64_t>(strtoull(s1 + 1, nullptr, 10));
                     if (static_cast<size_t>(s3 - (s2 + 1)) != kShaHexLen) return false;
                     memcpy(fe.sha256_hex, s2 + 1, kShaHexLen);
@@ -503,7 +523,7 @@ inline bool walk_dir_collect(const char* base_dir, const char* rel_prefix, List<
             if (!is_safe_relpath(rel)) { closedir(d); return false; }
             FileEntry fe{};
             copy_str(fe.relpath, sizeof(fe.relpath), rel);
-            fe.mode = st.st_mode & 07777u;
+            fe.mode = st.st_mode & 0777u;
             if (!hash_file_sha256(full, fe.sha256, &fe.size)) { closedir(d); return false; }
             sha256_to_hex(fe.sha256, fe.sha256_hex);
             if (!out.push(fe)) { closedir(d); return false; }
@@ -596,7 +616,7 @@ inline bool load_and_verify_archive(const char* pkg_path, LoadedArchive& arch, F
             return false;
         }
         const uint16_t plen = abi::rd_le16(arch.raw.data + off);
-        const uint32_t mode = abi::rd_le32(arch.raw.data + off + 2) & 07777u;
+        const uint32_t mode = abi::rd_le32(arch.raw.data + off + 2) & 0777u;
         const uint64_t fsz  = abi::rd_le64(arch.raw.data + off + 6);
         const uint8_t* fsha = arch.raw.data + off + 14;
         off += 46;
@@ -699,6 +719,7 @@ struct Context {
                 if (nf >= 7) {
                     PkgMeta m{};
                     copy_str(m.name, sizeof(m.name), fields[0]);
+                    if (!is_valid_pkg_name(m.name)) continue;
                     copy_str(m.version, sizeof(m.version), fields[1]);
                     copy_str(m.arch, sizeof(m.arch), fields[2]);
                     copy_str(m.depends, sizeof(m.depends), fields[3]);
@@ -935,8 +956,10 @@ inline void rollback_journal(const Context& ctx, const List<JournalEntry>& journ
         const JournalEntry& je = journal[i - 1];
         char dst[kPathMax];
         if (!join_path(dst, sizeof(dst), ctx.root, je.relpath)) continue;
-        if (je.existed_before && je.backup_file[0]) {
-            (void)copy_file_atomic(je.backup_file, dst, je.old_mode);
+        if (je.existed_before) {
+            if (je.backup_file[0]) {
+                (void)copy_file_atomic(je.backup_file, dst, je.old_mode);
+            }
         } else {
             (void)unlink(dst);
         }
@@ -1249,26 +1272,7 @@ inline int install_or_upgrade(const Context& ctx, const char* pkg_path, bool is_
         return 1;
     }
 
-    // On upgrade, remove obsolete files from the previous version that are not in the new version.
-    if (is_upgrade) {
-        for (size_t i = 0; i < old_files.count; ++i) {
-            bool still_present = false;
-            for (size_t j = 0; j < arch.files.count; ++j) {
-                if (strcmp(old_files[i].relpath, arch.files[j].relpath) == 0) {
-                    still_present = true;
-                    break;
-                }
-            }
-            if (!still_present) {
-                char old_dst[kPathMax];
-                if (join_path(old_dst, sizeof(old_dst), ctx.root, old_files[i].relpath)) {
-                    (void)unlink(old_dst);
-                }
-            }
-        }
-    }
-
-    // Write manifest & update DB atomically.
+    // Write manifest & update DB atomically BEFORE removing obsolete upgrade files so rollback preserves old files.
     arch.meta.install_time = static_cast<uint64_t>(time(nullptr));
     char mp[kPathMax];
     if (!ctx.manifest_path(arch.meta.name, mp, sizeof(mp)) ||
@@ -1290,6 +1294,25 @@ inline int install_or_upgrade(const Context& ctx, const char* pkg_path, bool is_
         fprintf(stderr, "kpkg: failed to update package DB — rolling back '%s'...\n", arch.meta.name);
         rollback_journal(ctx, journal);
         return 1;
+    }
+
+    // On upgrade, remove obsolete files from the previous version only after DB & manifest commit succeeded.
+    if (is_upgrade) {
+        for (size_t i = 0; i < old_files.count; ++i) {
+            bool still_present = false;
+            for (size_t j = 0; j < arch.files.count; ++j) {
+                if (strcmp(old_files[i].relpath, arch.files[j].relpath) == 0) {
+                    still_present = true;
+                    break;
+                }
+            }
+            if (!still_present) {
+                char old_dst[kPathMax];
+                if (join_path(old_dst, sizeof(old_dst), ctx.root, old_files[i].relpath)) {
+                    (void)unlink(old_dst);
+                }
+            }
+        }
     }
 
     printf("kpkg: %s %s %s (%zu files)\n",
@@ -1436,9 +1459,9 @@ inline bool verify_one_pkg(const Context& ctx, const char* name, size_t& ok_file
             all_ok = false;
             continue;
         }
-        if ((st.st_mode & 07777u) != fe.mode) {
+        if ((st.st_mode & 0777u) != (fe.mode & 0777u)) {
             printf("MODE     %s: /%s (expected %04o, got %04o)\n",
-                   name, fe.relpath, static_cast<unsigned>(fe.mode), static_cast<unsigned>(st.st_mode & 07777u));
+                   name, fe.relpath, static_cast<unsigned>(fe.mode & 0777u), static_cast<unsigned>(st.st_mode & 0777u));
             ++bad_files;
             all_ok = false;
             continue;

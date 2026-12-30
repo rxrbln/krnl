@@ -46,6 +46,13 @@ static void mzero(void* dst, size_t n) {
     for (size_t i = 0; i < n; ++i) d[i] = 0;
 }
 
+static bool align_up_checked(uintptr_t v, uintptr_t a, uintptr_t* out) {
+    if (a <= 1u) { *out = v; return true; }
+    if (v > ~static_cast<uintptr_t>(0) - (a - 1u)) return false;
+    *out = (v + a - 1u) & ~(a - 1u);
+    return true;
+}
+
 static uintptr_t align_up(uintptr_t v, uintptr_t a) {
     if (a <= 1) return v;
     return (v + a - 1u) & ~(a - 1u);
@@ -237,6 +244,7 @@ constexpr uintptr_t kTlsAlign = 64;
 
 struct Module {
     bool      active;
+    bool      closing;
     bool      relocated;
     bool      inited;
     bool      global;
@@ -253,6 +261,7 @@ struct Module {
     uintptr_t map_lo;
     uintptr_t map_hi;
     const ElfDyn*          dynamic;
+    size_t                 dynamic_sz;
     const ElfSym*          symtab;
     const char*            strtab;
     size_t                 strsz;
@@ -326,7 +335,10 @@ static void log_err(abi::IoRing& ring, const char* a, const char* b = nullptr) {
 
 // ---- Kernel ring wrappers ----
 
+constexpr size_t kMaxMapLen = 0x7FFFF000u;
+
 static void* sys_mmap(abi::IoRing& ring, uintptr_t hint, size_t len, uint32_t flags) {
+    if (len == 0 || len > kMaxMapLen || static_cast<size_t>(static_cast<uint32_t>(len)) != len) return nullptr;
     uint64_t out_va = 0;
     abi::Sqe sq = usr::make_sqe(abi::OpCode::kMap, 0, hint, static_cast<uint32_t>(len), flags, 10);
     sq.aux[0] = reinterpret_cast<uintptr_t>(&out_va);
@@ -335,13 +347,14 @@ static void* sys_mmap(abi::IoRing& ring, uintptr_t hint, size_t len, uint32_t fl
 }
 
 static void sys_munmap(abi::IoRing& ring, uintptr_t va, size_t len) {
-    if (va == 0 || len == 0) return;
+    if (va == 0 || len == 0 || len > kMaxMapLen || static_cast<size_t>(static_cast<uint32_t>(len)) != len) return;
     abi::Sqe sq = usr::make_sqe(abi::OpCode::kUnmap, 0, va, static_cast<uint32_t>(len), 0, 11);
     (void)usr::ring_call(ring, sq);
 }
 
 static bool sys_mprotect(abi::IoRing& ring, uintptr_t va, size_t len, uint32_t prot) {
     if (len == 0) return true;
+    if (len > kMaxMapLen || static_cast<size_t>(static_cast<uint32_t>(len)) != len) return false;
     abi::Sqe sq = usr::make_sqe(abi::OpCode::kProtect, 0, va, static_cast<uint32_t>(len), prot, 12);
     return usr::ring_call(ring, sq) == abi::kErrOk;
 }
@@ -367,6 +380,7 @@ static int32_t shm_cache_publish(abi::IoRing& ring, uint32_t sid, const char* ke
 }
 
 static bool shm_map_fixed(abi::IoRing& ring, uint32_t sid, uintptr_t va, size_t len, uint32_t prot) {
+    if (len == 0 || len > kMaxMapLen || static_cast<size_t>(static_cast<uint32_t>(len)) != len) return false;
     uint64_t out_va = 0;
     abi::Sqe sq = usr::make_sqe(abi::OpCode::kShmMap, sid, va, static_cast<uint32_t>(len), prot, 18);
     sq.aux[0] = reinterpret_cast<uintptr_t>(&out_va);
@@ -459,6 +473,33 @@ static uint32_t gnu_hash_fn(const char* name) {
     return h;
 }
 
+static bool ptr_in_mod(const Module& m, const void* p, size_t sz) {
+    if (!p) return false;
+    if (m.map_hi <= m.map_lo) return true;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    return a >= m.map_lo && a <= m.map_hi && sz <= m.map_hi - a;
+}
+
+static bool cstr_in_mod(const Module& m, const char* s) {
+    if (!s) return false;
+    if (m.map_hi <= m.map_lo) return true;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(s);
+    if (a < m.map_lo || a >= m.map_hi) return false;
+    uintptr_t limit = m.map_hi;
+    if (m.strtab && m.strsz > 0) {
+        const uintptr_t sb = reinterpret_cast<uintptr_t>(m.strtab);
+        if (a >= sb && sb <= m.map_hi && m.strsz <= m.map_hi - sb) {
+            const uintptr_t se = sb + m.strsz;
+            if (a < se && se < limit) limit = se;
+        }
+    }
+    const size_t max_len = static_cast<size_t>(limit - a);
+    for (size_t i = 0; i < max_len; ++i) {
+        if (s[i] == '\0') return true;
+    }
+    return false;
+}
+
 static const ElfSym* find_sym_in_mod(const Module& m, const char* name,
                                      const ldso::VerQuery& req_ver = {},
                                      ldso::VerMatch* out_match = nullptr) {
@@ -469,9 +510,14 @@ static const ElfSym* find_sym_in_mod(const Module& m, const char* name,
     ldso::VerMatch best_match = ldso::VerMatch::kNone;
 
     auto consider = [&](uint32_t idx) -> bool {
+        if (m.symcount && idx >= m.symcount) return false;
         const ElfSym* sym = &m.symtab[idx];
+        if (!ptr_in_mod(m, sym, sizeof(ElfSym))) return false;
         if (sym->st_shndx == kShnUndef) return false;
-        if (scmp(m.strtab + sym->st_name, name) != 0) return false;
+        if (m.strsz && sym->st_name >= m.strsz) return false;
+        const char* sname = m.strtab + sym->st_name;
+        if (!cstr_in_mod(m, sname)) return false;
+        if (scmp(sname, name) != 0) return false;
         const ldso::VerMatch vm = ldso::match_symbol_version(
             m.versym, m.verdef, m.verdefnum, m.strtab, idx, req_ver, m.map_lo, m.map_hi);
         if (vm == ldso::VerMatch::kNone) return false;
@@ -483,15 +529,10 @@ static const ElfSym* find_sym_in_mod(const Module& m, const char* name,
         return false;
     };
 
-    auto ptr_in_mod = [&](const void* p, size_t sz) -> bool {
-        if (m.map_hi <= m.map_lo) return true;
-        const uintptr_t a = reinterpret_cast<uintptr_t>(p);
-        return a >= m.map_lo && sz <= m.map_hi - a;
-    };
     constexpr uint32_t kMaxHashSteps = 65536u;
 
     if (m.gnu_hash) {
-        if (!ptr_in_mod(m.gnu_hash, 4u * sizeof(uint32_t))) return nullptr;
+        if (!ptr_in_mod(m, m.gnu_hash, 4u * sizeof(uint32_t))) return nullptr;
         const uint32_t nbuckets  = m.gnu_hash[0];
         const uint32_t symoffset = m.gnu_hash[1];
         const uint32_t bloom_sz  = m.gnu_hash[2];
@@ -500,8 +541,8 @@ static const ElfSym* find_sym_in_mod(const Module& m, const char* name,
         const auto* bloom = reinterpret_cast<const uintptr_t*>(m.gnu_hash + 4);
         const auto* buckets = reinterpret_cast<const uint32_t*>(bloom + bloom_sz);
         const uint32_t* chains = buckets + nbuckets;
-        if (!ptr_in_mod(bloom, static_cast<size_t>(bloom_sz) * sizeof(uintptr_t)) ||
-            !ptr_in_mod(buckets, static_cast<size_t>(nbuckets) * sizeof(uint32_t))) return nullptr;
+        if (!ptr_in_mod(m, bloom, static_cast<size_t>(bloom_sz) * sizeof(uintptr_t)) ||
+            !ptr_in_mod(m, buckets, static_cast<size_t>(nbuckets) * sizeof(uint32_t))) return nullptr;
 
         const uint32_t h = gnu_hash_fn(name);
         constexpr unsigned kWordBits = sizeof(uintptr_t) * 8u;
@@ -513,7 +554,7 @@ static const ElfSym* find_sym_in_mod(const Module& m, const char* name,
         uint32_t idx = buckets[h % nbuckets];
         if (idx < symoffset) return nullptr;
         for (uint32_t step = 0; step < kMaxHashSteps; ++step) {
-            if (!ptr_in_mod(&chains[idx - symoffset], sizeof(uint32_t))) break;
+            if (!ptr_in_mod(m, &chains[idx - symoffset], sizeof(uint32_t))) break;
             const uint32_t ch = chains[idx - symoffset];
             if ((ch | 1u) == (h | 1u)) {
                 if (consider(idx)) break;
@@ -525,14 +566,14 @@ static const ElfSym* find_sym_in_mod(const Module& m, const char* name,
         return best_sym;
     }
     if (m.hash) {
-        if (!ptr_in_mod(m.hash, 2u * sizeof(uint32_t))) return nullptr;
+        if (!ptr_in_mod(m, m.hash, 2u * sizeof(uint32_t))) return nullptr;
         const uint32_t nbuckets = m.hash[0];
         const uint32_t nchain   = m.hash[1];
         if (nbuckets == 0 || nchain == 0 || nbuckets > 0x100000u || nchain > 0x100000u) return nullptr;
         const uint32_t* buckets = m.hash + 2;
         const uint32_t* chains  = buckets + nbuckets;
-        if (!ptr_in_mod(buckets, static_cast<size_t>(nbuckets) * sizeof(uint32_t)) ||
-            !ptr_in_mod(chains, static_cast<size_t>(nchain) * sizeof(uint32_t))) return nullptr;
+        if (!ptr_in_mod(m, buckets, static_cast<size_t>(nbuckets) * sizeof(uint32_t)) ||
+            !ptr_in_mod(m, chains, static_cast<size_t>(nchain) * sizeof(uint32_t))) return nullptr;
         const uint32_t h = sysv_hash(name);
         uint32_t steps = 0;
         for (uint32_t idx = buckets[h % nbuckets]; idx != 0 && idx < nchain && steps < kMaxHashSteps; idx = chains[idx], ++steps) {
@@ -651,11 +692,17 @@ static uint32_t compute_symcount(const Module& m) {
 }
 
 static void parse_dynamic(Module& m) {
-    if (!m.dynamic) return;
+    if (!m.dynamic || !ptr_in_mod(m, m.dynamic, sizeof(ElfDyn))) return;
     uint32_t soname_off = 0;
     uint32_t rpath_off = 0;
     uint32_t runpath_off = 0;
-    for (const ElfDyn* d = m.dynamic; d->d_tag != kDtNull; ++d) {
+    const size_t max_entries = (m.dynamic_sz >= sizeof(ElfDyn))
+        ? (m.dynamic_sz / sizeof(ElfDyn) < 4096u ? m.dynamic_sz / sizeof(ElfDyn) : 4096u)
+        : 4096u;
+    for (size_t idx = 0; idx < max_entries; ++idx) {
+        const ElfDyn* d = m.dynamic + idx;
+        if (!ptr_in_mod(m, d, sizeof(ElfDyn))) break;
+        if (d->d_tag == kDtNull) break;
         const auto val = static_cast<uintptr_t>(d->d_val);
         switch (d->d_tag) {
             case kDtStrtab:      m.strtab = reinterpret_cast<const char*>(dyn_ptr(m, val)); break;
@@ -711,8 +758,19 @@ static void parse_dynamic(Module& m) {
             default: break;
         }
     }
+    if (m.strtab && !ptr_in_mod(m, m.strtab, 1u)) {
+        m.strtab = nullptr;
+        m.strsz = 0;
+    }
+    if (m.strtab && m.strsz > 0 && !ptr_in_mod(m, m.strtab, m.strsz)) {
+        m.strsz = (m.map_hi > reinterpret_cast<uintptr_t>(m.strtab))
+                      ? static_cast<size_t>(m.map_hi - reinterpret_cast<uintptr_t>(m.strtab))
+                      : 0u;
+    }
     if (m.strtab) {
-        auto valid_str = [&](uint32_t off) { return m.strsz == 0 || off < m.strsz; };
+        auto valid_str = [&](uint32_t off) {
+            return (m.strsz == 0 || off < m.strsz) && cstr_in_mod(m, m.strtab + off);
+        };
         if (soname_off && valid_str(soname_off))  scpy(m.soname, sizeof(m.soname), m.strtab + soname_off);
         if (rpath_off && valid_str(rpath_off))    m.rpath = m.strtab + rpath_off;
         if (runpath_off && valid_str(runpath_off)) m.runpath = m.strtab + runpath_off;
@@ -769,7 +827,7 @@ static const char* path_basename(const char* p) {
 static Module* find_loaded(const char* name) {
     const char* base = path_basename(name);
     for (size_t i = 0; i < g_mod_count; ++i) {
-        if (!g_mods[i].active) continue;
+        if (!g_mods[i].active || g_mods[i].closing) continue;
         if (scmp(g_mods[i].name, name) == 0 || scmp(path_basename(g_mods[i].name), base) == 0) {
             return &g_mods[i];
         }
@@ -937,14 +995,24 @@ static Module* load_so(abi::IoRing& ring, const char* name, bool global,
     uintptr_t max_va = 0;
     for (uint16_t i = 0; i < eh.e_phnum; ++i) {
         if (phdrs[i].p_type != kPtLoad || phdrs[i].p_memsz == 0) continue;
+        if (phdrs[i].p_memsz > kMaxMapLen || phdrs[i].p_filesz > kMaxMapLen) {
+            (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
+            set_err("PT_LOAD segment too large", name);
+            return nullptr;
+        }
         const uintptr_t lo = align_down(static_cast<uintptr_t>(phdrs[i].p_vaddr), g_pagesz);
-        const uintptr_t hi = align_up(static_cast<uintptr_t>(phdrs[i].p_vaddr + phdrs[i].p_memsz), g_pagesz);
+        uintptr_t hi = 0;
+        if (!align_up_checked(static_cast<uintptr_t>(phdrs[i].p_vaddr + phdrs[i].p_memsz), g_pagesz, &hi)) {
+            (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
+            set_err("PT_LOAD address overflow", name);
+            return nullptr;
+        }
         if (lo < min_va) min_va = lo;
         if (hi > max_va) max_va = hi;
     }
-    if (min_va >= max_va) {
+    if (min_va >= max_va || (max_va - min_va) > kMaxMapLen) {
         (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
-        set_err("no PT_LOAD segments", name);
+        set_err("invalid PT_LOAD span", name);
         return nullptr;
     }
 
@@ -1081,6 +1149,7 @@ static Module* load_so(abi::IoRing& ring, const char* name, bool global,
         const ElfPhdr& ph = phdrs[i];
         if (ph.p_type == kPtDynamic) {
             m.dynamic = reinterpret_cast<const ElfDyn*>(base + static_cast<uintptr_t>(ph.p_vaddr));
+            m.dynamic_sz = static_cast<size_t>(ph.p_memsz);
         } else if (ph.p_type == kPtTls) {
             m.tls_image  = base + static_cast<uintptr_t>(ph.p_vaddr);
             m.tls_filesz = static_cast<size_t>(ph.p_filesz);
@@ -1108,7 +1177,12 @@ static bool load_dependencies(abi::IoRing& ring, size_t start_idx, bool global, 
         Module& m = g_mods[i];
         if (!m.active || !m.strtab) continue;
         for (size_t n = 0; n < m.needed_count; ++n) {
-            const char* dep_name = m.strtab + m.needed_offs[n];
+            const uint32_t off = m.needed_offs[n];
+            if ((m.strsz && off >= m.strsz) || !cstr_in_mod(m, m.strtab + off)) {
+                set_err("invalid DT_NEEDED string", m.name);
+                return false;
+            }
+            const char* dep_name = m.strtab + off;
             Module* dep = load_so(ring, dep_name, global, &m, from_dlopen);
             if (!dep) return false;
             bool dup = false;
@@ -1242,6 +1316,10 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             return false;
         }
         const ElfSym* sym = &m.symtab[r_sym];
+        if (!ptr_in_mod(m, sym, sizeof(ElfSym))) {
+            set_err("relocation symbol out of module bounds", m.name);
+            return false;
+        }
         const uint8_t bind = static_cast<uint8_t>(sym->st_info >> 4);
         if (bind == kStbLocal) {
             if (out_s) *out_s = m.base + static_cast<uintptr_t>(sym->st_value);
@@ -1249,13 +1327,13 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             if (out_sym) *out_sym = sym;
             return true;
         }
-        if (m.strsz && sym->st_name >= m.strsz) {
+        if ((m.strsz && sym->st_name >= m.strsz) || !cstr_in_mod(m, m.strtab + sym->st_name)) {
             set_err("symbol name offset out of range", m.name);
             return false;
         }
         const char* name = m.strtab + sym->st_name;
         ldso::VerQuery req_ver{};
-        if (m.versym && m.verneed && m.verneednum > 0) {
+        if (m.versym && m.verneed && m.verneednum > 0 && ptr_in_mod(m, &m.versym[r_sym], sizeof(uint16_t))) {
             const uint16_t ndx = m.versym[r_sym] & ldso::kVerSymIndexMask;
             if (ndx >= 2u) {
                 req_ver = ldso::find_verneed_for_index(m.verneed, m.verneednum, m.strtab, ndx, m.map_lo, m.map_hi);
@@ -1276,6 +1354,23 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
         return false;
     };
 
+    [[maybe_unused]] auto copy_reloc_checked = [&]() -> bool {
+        uintptr_t s = 0;
+        const Module* sm = nullptr;
+        const ElfSym* sym = nullptr;
+        if (!resolve(true, &s, &sm, &sym)) return false;
+        if (s && sym && sym->st_size) {
+            const size_t csz = static_cast<size_t>(sym->st_size);
+            if ((m.map_hi > m.map_lo && csz > m.map_hi - target_va) ||
+                (sm && !ptr_in_mod(*sm, reinterpret_cast<const void*>(s), csz))) {
+                set_err("COPY relocation exceeds module bounds", m.name);
+                return false;
+            }
+            mcpy(where, reinterpret_cast<const void*>(s), csz);
+        }
+        return true;
+    };
+
 #if defined(__x86_64__)
     switch (r_type) {
         case 8u: // R_X86_64_RELATIVE
@@ -1294,19 +1389,8 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             *where = s;
             return true;
         }
-        case 5u: { // R_X86_64_COPY
-            uintptr_t s = 0;
-            const ElfSym* sym = nullptr;
-            if (!resolve(true, &s, nullptr, &sym)) return false;
-            if (s && sym && sym->st_size) {
-                if (m.map_hi > m.map_lo && sym->st_size > m.map_hi - target_va) {
-                    set_err("COPY relocation exceeds module bounds", m.name);
-                    return false;
-                }
-                mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
-            }
-            return true;
-        }
+        case 5u: // R_X86_64_COPY
+            return copy_reloc_checked();
         case 18u: { // R_X86_64_TPOFF64
             uintptr_t s = 0;
             const Module* sm = nullptr;
@@ -1342,13 +1426,8 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             *where = s;
             return true;
         }
-        case 5u: { // R_386_COPY
-            uintptr_t s = 0;
-            const ElfSym* sym = nullptr;
-            if (!resolve(true, &s, nullptr, &sym)) return false;
-            if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
-            return true;
-        }
+        case 5u: // R_386_COPY
+            return copy_reloc_checked();
         case 14u: { // R_386_TLS_TPOFF
             uintptr_t s = 0;
             const Module* sm = nullptr;
@@ -1382,13 +1461,8 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
             return true;
         }
-        case 1024u: { // R_AARCH64_COPY
-            uintptr_t s = 0;
-            const ElfSym* sym = nullptr;
-            if (!resolve(true, &s, nullptr, &sym)) return false;
-            if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
-            return true;
-        }
+        case 1024u: // R_AARCH64_COPY
+            return copy_reloc_checked();
         case 1030u: { // R_AARCH64_TLS_TPREL64
             uintptr_t s = 0;
             const Module* sm = nullptr;
@@ -1489,13 +1563,8 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
             return true;
         }
-        case 2u: { // R_860_COPY
-            uintptr_t s = 0;
-            const ElfSym* sym = nullptr;
-            if (!resolve(true, &s, nullptr, &sym)) return false;
-            if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
-            return true;
-        }
+        case 2u: // R_860_COPY
+            return copy_reloc_checked();
         case 6u:   // R_860_TLS_DTPMOD32
         case 7u:   // R_860_TLS_DTPOFF32
         case 8u: { // R_860_TLS_TPOFF32
@@ -1563,13 +1632,8 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
             return true;
         }
-        case 20u: { // R_ARM_COPY
-            uintptr_t s = 0;
-            const ElfSym* sym = nullptr;
-            if (!resolve(true, &s, nullptr, &sym)) return false;
-            if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
-            return true;
-        }
+        case 20u: // R_ARM_COPY
+            return copy_reloc_checked();
         case 19u: { // R_ARM_TLS_TPOFF32
             uintptr_t s = 0;
             const Module* sm = nullptr;
@@ -1594,13 +1658,8 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
             return true;
         }
-        case 4u: { // R_RISCV_COPY
-            uintptr_t s = 0;
-            const ElfSym* sym = nullptr;
-            if (!resolve(true, &s, nullptr, &sym)) return false;
-            if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
-            return true;
-        }
+        case 4u: // R_RISCV_COPY
+            return copy_reloc_checked();
         case 10u: // R_RISCV_TLS_TPREL32
         case 11u: { // R_RISCV_TLS_TPREL64
             uintptr_t s = 0;
@@ -1626,13 +1685,8 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
             return true;
         }
-        case 19u: { // R_PPC64_COPY
-            uintptr_t s = 0;
-            const ElfSym* sym = nullptr;
-            if (!resolve(true, &s, nullptr, &sym)) return false;
-            if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
-            return true;
-        }
+        case 19u: // R_PPC64_COPY
+            return copy_reloc_checked();
         case 73u: { // R_PPC64_TPREL64
             uintptr_t s = 0;
             const Module* sm = nullptr;
@@ -1657,13 +1711,8 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
             return true;
         }
-        case 19u: { // R_PPC_COPY
-            uintptr_t s = 0;
-            const ElfSym* sym = nullptr;
-            if (!resolve(true, &s, nullptr, &sym)) return false;
-            if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
-            return true;
-        }
+        case 19u: // R_PPC_COPY
+            return copy_reloc_checked();
         case 73u: { // R_PPC_TPREL32
             uintptr_t s = 0;
             const Module* sm = nullptr;
@@ -1699,13 +1748,8 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             asm volatile("flush %0; flush %1; flush %2" : : "r"(insn), "r"(insn + 1), "r"(insn + 2) : "memory");
             return true;
         }
-        case 19u: { // R_SPARC_COPY
-            uintptr_t s = 0;
-            const ElfSym* sym = nullptr;
-            if (!resolve(true, &s, nullptr, &sym)) return false;
-            if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
-            return true;
-        }
+        case 19u: // R_SPARC_COPY
+            return copy_reloc_checked();
         case 78u: { // R_SPARC_TLS_TPOFF32
             uintptr_t s = 0;
             const Module* sm = nullptr;
@@ -1732,13 +1776,8 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
             return true;
         }
-        case 126u: { // R_MIPS_COPY
-            uintptr_t s = 0;
-            const ElfSym* sym = nullptr;
-            if (!resolve(true, &s, nullptr, &sym)) return false;
-            if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
-            return true;
-        }
+        case 126u: // R_MIPS_COPY
+            return copy_reloc_checked();
         case 47u:   // R_MIPS_TLS_TPREL32
         case 48u: { // R_MIPS_TLS_TPREL64
             uintptr_t s = 0;
@@ -1798,6 +1837,10 @@ static bool relocate_module(abi::IoRing& ring, Module& m) {
 #endif
     if (m.rela && m.relasz) {
         const size_t ent = m.relaent ? m.relaent : sizeof(ElfRela);
+        if (ent < sizeof(ElfRela) || !ptr_in_mod(m, reinterpret_cast<const void*>(m.rela), m.relasz)) {
+            set_err("RELA table out of module bounds", m.name);
+            return false;
+        }
         for (size_t off = 0; off + sizeof(ElfRela) <= m.relasz; off += ent) {
             const auto* r = reinterpret_cast<const ElfRela*>(m.rela + off);
             if (!apply_one_reloc(m, static_cast<uintptr_t>(r->r_offset),
@@ -1807,6 +1850,10 @@ static bool relocate_module(abi::IoRing& ring, Module& m) {
     }
     if (m.rel && m.relsz) {
         const size_t ent = m.relent ? m.relent : sizeof(ElfRel);
+        if (ent < sizeof(ElfRel) || !ptr_in_mod(m, reinterpret_cast<const void*>(m.rel), m.relsz)) {
+            set_err("REL table out of module bounds", m.name);
+            return false;
+        }
         for (size_t off = 0; off + sizeof(ElfRel) <= m.relsz; off += ent) {
             const auto* r = reinterpret_cast<const ElfRel*>(m.rel + off);
             if (!apply_one_reloc(m, static_cast<uintptr_t>(r->r_offset),
@@ -1814,6 +1861,10 @@ static bool relocate_module(abi::IoRing& ring, Module& m) {
         }
     }
     if (m.jmprel && m.pltrelsz) {
+        if (!ptr_in_mod(m, reinterpret_cast<const void*>(m.jmprel), m.pltrelsz)) {
+            set_err("JMPREL table out of module bounds", m.name);
+            return false;
+        }
         if (m.pltrel == static_cast<uintptr_t>(kDtRel)) {
             for (size_t off = 0; off + sizeof(ElfRel) <= m.pltrelsz; off += sizeof(ElfRel)) {
                 const auto* r = reinterpret_cast<const ElfRel*>(m.jmprel + off);
@@ -1933,7 +1984,8 @@ struct DlLockGuard {
 };
 
 static void* ld_dlopen(const char* filename, int flags) {
-    size_t init_from = 0;
+    Module* init_targets[kMaxMods]{};
+    size_t init_count = 0;
     Module* ret = nullptr;
     {
         DlLockGuard guard;
@@ -1984,11 +2036,21 @@ static void* ld_dlopen(const char* filename, int flags) {
                 return nullptr;
             }
         }
-        init_from = before;
+        // Snapshot newly loaded targets under g_dl_lock (DF_1_INITFIRST first, then reverse load order).
+        for (size_t i = g_mod_count; i > before; --i) {
+            if (g_mods[i - 1].initfirst && init_count < kMaxMods) init_targets[init_count++] = &g_mods[i - 1];
+        }
+        for (size_t i = g_mod_count; i > before; --i) {
+            if (!g_mods[i - 1].initfirst && init_count < kMaxMods) init_targets[init_count++] = &g_mods[i - 1];
+        }
         ret = m;
     }
     // Run constructors outside g_dl_lock so constructors can safely call dlopen/dlsym.
-    run_inits(init_from);
+    for (size_t i = 0; i < init_count; ++i) {
+        if (init_targets[i] && init_targets[i]->active && !init_targets[i]->closing) {
+            run_one_init(*init_targets[i]);
+        }
+    }
     return ret;
 }
 
@@ -2106,6 +2168,7 @@ static int ld_dlclose_locked(void* handle) {
         return -1;
     }
     auto* m = static_cast<Module*>(handle);
+    if (m->closing) return 0;
     if (m->refcount > 1) {
         --m->refcount;
         return 0;
@@ -2114,6 +2177,7 @@ static int ld_dlclose_locked(void* handle) {
         m->refcount = 1;
         return 0;
     }
+    m->closing = true;
     // Run DT_FINI_ARRAY in reverse order, then DT_FINI, outside g_dl_lock to prevent re-entrant deadlock.
     const uintptr_t fini_arr = m->fini_array;
     const size_t fini_sz = m->fini_arraysz;
@@ -2133,7 +2197,18 @@ static int ld_dlclose_locked(void* handle) {
         }
     }
     if (fini_fn) reinterpret_cast<void (*)()>(fini_fn)();
-    while (__atomic_exchange_n(&g_dl_lock, 1u, __ATOMIC_ACQUIRE) != 0) {}
+    uint32_t spins = 0;
+    while (__atomic_exchange_n(&g_dl_lock, 1u, __ATOMIC_ACQUIRE) != 0) {
+        if ((++spins & 63u) == 0) {
+            abi::IoRing yring;
+            usr::ring_init(yring);
+            (void)usr::ring_call(yring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
+        }
+    }
+    if (!m->active || m->refcount > 1 || m->nodelete) {
+        m->closing = false;
+        return 0;
+    }
 
     Module* saved_deps[kMaxNeeded];
     const size_t saved_dep_count = m->dep_count;
@@ -2146,6 +2221,7 @@ static int ld_dlclose_locked(void* handle) {
         unmap_module_memory(ring, *m);
     }
     m->active = false;
+    m->closing = false;
     m->refcount = 0;
     while (g_mod_count > 1 && !g_mods[g_mod_count - 1].active) {
         --g_mod_count;
@@ -2283,6 +2359,7 @@ extern "C" [[gnu::section(".text.user_entry"), noreturn]] void _start(uintptr_t 
             if (hi > main_hi) main_hi = hi;
         } else if (ph->p_type == kPtDynamic) {
             main_mod.dynamic = reinterpret_cast<const ElfDyn*>(main_mod.base + static_cast<uintptr_t>(ph->p_vaddr));
+            main_mod.dynamic_sz = static_cast<size_t>(ph->p_memsz);
         } else if (ph->p_type == kPtTls) {
             main_mod.tls_image  = main_mod.base + static_cast<uintptr_t>(ph->p_vaddr);
             main_mod.tls_filesz = static_cast<size_t>(ph->p_filesz);

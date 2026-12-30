@@ -246,8 +246,9 @@ uint16_t Win::win16_emit_thunk(const std::string& mod, uint16_t ord, uint16_t ar
     const std::string key = mod + "#" + std::to_string(ord);
     if (auto it = _win16_thunk_off.find(key); it != _win16_thunk_off.end()) return it->second;
     const uint32_t w16_id = static_cast<uint32_t>(_win16_thunks.size());
-    const uint16_t off = static_cast<uint16_t>((w16_id + 1u) * 16u);
-    if (off + 16u > 65536u) return 0;
+    const uint32_t off32 = (w16_id + 1u) * 16u;
+    if (off32 + 16u > 65536u) return 0;
+    const uint16_t off = static_cast<uint16_t>(off32);
     _win16_thunks.push_back({mod, ord, arg_bytes, is_cdecl});
     _win16_thunk_off[key] = off;
 

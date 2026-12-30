@@ -39,7 +39,11 @@ bool grow_heap(abi::IoRing* ring, size_t n) {
     size_t map_len = exact > step ? exact : (step + 4095u) & ~static_cast<size_t>(4095u);
     void* mem = map_pages(*ring, map_len);
     if (!mem && map_len > exact) mem = map_pages(*ring, map_len = exact);
-    if (!mem || !g_heap.add_pool(mem, map_len)) return false;
+    if (!mem) return false;
+    if (!g_heap.add_pool(mem, map_len)) {
+        ring_call(*ring, make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(mem), static_cast<uint32_t>(map_len), 0, 907));
+        return false;
+    }
     g_heap_mapped += map_len;
     return true;
 }

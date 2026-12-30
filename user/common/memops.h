@@ -71,6 +71,15 @@ inline void copy_up(void* dst, const void* src, size_t n) {
         n &= 3u;
     }
     while (n--) *d++ = *s++;
+#elif defined(__x86_64__)
+    if (n >= 64u) {
+        size_t qwords = n >> 3;
+        asm volatile("rep movsq" : "+D"(d), "+S"(s), "+c"(qwords) : : "memory");
+        n &= 7u;
+    } else {
+        for (; n >= kW; n -= kW, d += kW, s += kW) *reinterpret_cast<Word*>(d) = *reinterpret_cast<const Word*>(s);
+    }
+    while (n--) *d++ = *s++;
 #else
     for (; n >= kW; n -= kW, d += kW, s += kW) *reinterpret_cast<Word*>(d) = *reinterpret_cast<const Word*>(s);
     while (n--) *d++ = *s++;
@@ -134,6 +143,15 @@ inline void fill(void* dst, uint8_t v, size_t n) {
     if (dwords) {
         asm volatile("rep stosl" : "+D"(d), "+c"(dwords) : "a"(w) : "memory");
         n &= 3u;
+    }
+    while (n--) *d++ = v;
+#elif defined(__x86_64__)
+    if (n >= 64u) {
+        size_t qwords = n >> 3;
+        asm volatile("rep stosq" : "+D"(d), "+c"(qwords) : "a"(w) : "memory");
+        n &= 7u;
+    } else {
+        for (; n >= kW; n -= kW, d += kW) *reinterpret_cast<Word*>(d) = w;
     }
     while (n--) *d++ = v;
 #else

@@ -2376,7 +2376,7 @@ uint32_t Win::u32_wait_message(Machine& machine, abi::x86::VmRegs& regs) {
     mix_dsound_audio();
     if (_threads.size() > 1u) {
         regs.rax = 1u;
-        (void)yield_thread(machine, regs, false);
+        if (yield_thread(machine, regs, false)) return 1u;
     }
     if (_msg_queue.empty()) {
         timespec ts{0, 2'000'000};
@@ -4795,15 +4795,26 @@ uint32_t Win::mm_time_kill_event(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::user_run_limit_us() const {
-    // A guest can spin waiting for a worker without ever entering an API.
-    bool other_alive = false;
+    // Only arm a preemption slice when another alive thread is runnable now or has a bounded wakeup deadline.
+    uint32_t slice = 0u;
+    const uint64_t now_ns = (_threads.size() > 1u) ? (qpc_now() * 1000ull) : 0ull;
     for (size_t i = 0; i < _threads.size(); ++i) {
-        if (i != _cur_thread && _threads[i].alive && !_threads[i].exited) {
-            other_alive = true;
+        if (i == _cur_thread) continue;
+        const GuestThread& t = _threads[i];
+        if (!t.alive || t.exited || t.suspend_count > 0u) continue;
+        if (t.sleep_until_ns == 0u && t.wait_handle == 0u && t.wait_handles.empty() && t.wait_cs == 0u) {
+            slice = 4000u;
             break;
         }
+        uint64_t wake_ns = 0u;
+        if (t.sleep_until_ns) wake_ns = t.sleep_until_ns;
+        if (t.wait_deadline_ns && (!wake_ns || t.wait_deadline_ns < wake_ns)) wake_ns = t.wait_deadline_ns;
+        if (wake_ns) {
+            const uint64_t rem_us = (wake_ns > now_ns) ? ((wake_ns - now_ns + 999ull) / 1000ull) : 1ull;
+            const uint32_t clamped = rem_us > 1'000'000ull ? 1'000'000u : static_cast<uint32_t>(rem_us);
+            if (slice == 0u || clamped < slice) slice = clamped;
+        }
     }
-    const uint32_t slice = other_alive ? 4000u : 0u;
     if (_mm_timers.empty() || _in_mm_timer || _cur_thread || !_dlg_stack.empty()) return slice;
     const uint32_t now = tick_ms();
     uint32_t delay = 1000u;
@@ -4816,8 +4827,9 @@ uint32_t Win::user_run_limit_us() const {
 }
 
 bool Win::user_timer(Machine& machine, abi::x86::VmRegs& regs) {
-    // Defer callbacks and switches while executing a guest exception gate.
+    // Defer callbacks and switches while executing a guest exception gate or FXSAVE/FXRSTOR trampoline.
     if (_hw_vmx_svm && regs.cs.selector != _cs_sel) return false;
+    if (in_fx_trampoline(regs)) return false;
     if (!_cur_thread && _dlg_stack.empty() && pump_mm_timers(regs)) return true;
     return yield_thread(machine, regs, false);
 }

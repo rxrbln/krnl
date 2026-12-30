@@ -73,7 +73,24 @@ TermCell* g_cells = nullptr;
 uint32_t g_first_row = 0;
 // Redraw state stays at fixed screen positions as the cell rows rotate.
 uint16_t* g_row_drawn = nullptr;
-uint8_t*  g_row_dirty = nullptr;
+constexpr uint16_t kDirtyNone = 0xFFFFu;
+uint16_t* g_row_dirty_min = nullptr;
+uint16_t* g_row_dirty_max = nullptr;
+
+inline void mark_dirty_span(uint32_t r, uint32_t lo, uint32_t hi) {
+    if (r >= g_grid_rows || lo >= hi) return;
+    if (hi > g_grid_cols) hi = g_grid_cols;
+    if (lo < g_row_dirty_min[r]) g_row_dirty_min[r] = static_cast<uint16_t>(lo);
+    if (hi > g_row_dirty_max[r]) g_row_dirty_max[r] = static_cast<uint16_t>(hi);
+}
+
+inline void mark_dirty_col(uint32_t r, uint32_t c) {
+    if (c < g_grid_cols) mark_dirty_span(r, c, c + 1u);
+}
+
+inline void mark_dirty_row(uint32_t r) {
+    mark_dirty_span(r, 0u, g_grid_cols);
+}
 
 uint32_t storage_row(uint32_t row, uint32_t first, uint32_t rows) {
     row += first;
@@ -116,18 +133,21 @@ void grid_clear_all() {
             cell(r, c) = TermCell{kBlankCell, 8u, 8u};
         }
         g_row_drawn[r] = 0;
-        g_row_dirty[r] = 0;
+        g_row_dirty_min[r] = kDirtyNone;
+        g_row_dirty_max[r] = 0;
     }
 }
 
 bool grid_alloc(uint32_t cols, uint32_t rows) {
     usr::free(g_cells);
     usr::free(g_row_drawn);
-    usr::free(g_row_dirty);
+    usr::free(g_row_dirty_min);
+    usr::free(g_row_dirty_max);
     g_cells = static_cast<TermCell*>(usr::malloc(sizeof(TermCell) * cols * rows));
     g_row_drawn = static_cast<uint16_t*>(usr::malloc(sizeof(uint16_t) * rows));
-    g_row_dirty = static_cast<uint8_t*>(usr::malloc(rows));
-    if (!g_cells || !g_row_drawn || !g_row_dirty) {
+    g_row_dirty_min = static_cast<uint16_t*>(usr::malloc(sizeof(uint16_t) * rows));
+    g_row_dirty_max = static_cast<uint16_t*>(usr::malloc(sizeof(uint16_t) * rows));
+    if (!g_cells || !g_row_drawn || !g_row_dirty_min || !g_row_dirty_max) {
         g_grid_cols = g_grid_rows = 0;
         return false;
     }
@@ -313,15 +333,15 @@ public:
     }
 };
 
-// Draws the dirty rows of the RAM cell grid.
+// Draws the dirty cell spans of the RAM cell grid.
 void term_flush(abi::IoRing& ring, uint32_t shm_id, char* shm_buf) {
     if (g_drm_fd < 0) return;
 
     const bool cur_on = g_cur_enabled && g_cur_visible && g_cur_row < g_grid_rows && g_cur_col < g_grid_cols;
     if (cur_on != g_cur_drawn_on ||
         (cur_on && (g_cur_row != g_cur_drawn_row || g_cur_col != g_cur_drawn_col))) {
-        if (g_cur_drawn_on && g_cur_drawn_row < g_grid_rows) g_row_dirty[g_cur_drawn_row] = 1;
-        if (cur_on && g_cur_row < g_grid_rows) g_row_dirty[g_cur_row] = 1;
+        if (g_cur_drawn_on && g_cur_drawn_row < g_grid_rows) mark_dirty_col(g_cur_drawn_row, g_cur_drawn_col);
+        if (cur_on && g_cur_row < g_grid_rows) mark_dirty_col(g_cur_row, g_cur_col);
         g_cur_drawn_on = cur_on;
         g_cur_drawn_row = g_cur_row;
         g_cur_drawn_col = g_cur_col;
@@ -329,29 +349,46 @@ void term_flush(abi::IoRing& ring, uint32_t shm_id, char* shm_buf) {
 
     TextBatch text(ring, shm_id, shm_buf);
     for (uint32_t r = 0; r < g_grid_rows; ++r) {
-        if (!g_row_dirty[r]) continue;
-        g_row_dirty[r] = 0;
+        const uint32_t lo = g_row_dirty_min[r];
+        uint32_t hi = g_row_dirty_max[r];
+        if (lo >= hi) continue;
+        g_row_dirty_min[r] = kDirtyNone;
+        g_row_dirty_max[r] = 0;
+        if (hi > g_grid_cols) hi = g_grid_cols;
 
         const bool row_has_cur = cur_on && (r == g_cur_row);
+        const uint32_t prev_drawn = g_row_drawn[r];
 
-        // Find last non-default cell on this row (including active text cursor cell).
-        uint32_t last = 0;
-        for (uint32_t c = 0; c < g_grid_cols; ++c) {
-            if (cell(r, c).glyph != kBlankCell || cell(r, c).bg_idx != 8u) {
-                last = c + 1u;
+        // Find rightmost non-default cell within [lo, hi) so blank regions beyond prev_drawn are skipped.
+        uint32_t last_in_span = lo;
+        for (uint32_t c = lo; c < hi; ++c) {
+            if (cell(r, c).glyph != kBlankCell || cell(r, c).bg_idx != 8u || (row_has_cur && c == g_cur_col)) {
+                last_in_span = c + 1u;
             }
         }
-        if (row_has_cur && g_cur_col + 1u > last) last = g_cur_col + 1u;
+        const uint32_t clear_hi = hi < prev_drawn ? hi : prev_drawn;
+        const uint32_t emit_hi = last_in_span > clear_hi ? last_in_span : clear_hi;
 
-        for (uint32_t c = 0; c < last; ++c) {
+        for (uint32_t c = lo; c < emit_hi; ++c) {
             const TermCell& e = cell(r, c);
             const uint32_t fg = idx_to_rgb(e.fg_idx, true), bg = idx_to_rgb(e.bg_idx, false);
             const bool inverse = row_has_cur && c == g_cur_col;
             text.add(c, r, e.glyph, inverse ? bg : fg, inverse ? fg : bg);
         }
-        // Clear any trailing cells left over from a previously longer line (zero VRAM reads).
-        for (uint32_t c = last; c < g_row_drawn[r]; ++c) text.add(c, r, kBlankCell, kDefaultFg, kDefaultBg);
-        g_row_drawn[r] = static_cast<uint16_t>(last);
+
+        if (last_in_span > prev_drawn) {
+            g_row_drawn[r] = static_cast<uint16_t>(last_in_span);
+        } else if (hi >= prev_drawn && last_in_span < prev_drawn) {
+            uint32_t new_drawn = last_in_span;
+            for (uint32_t c = lo; c > 0 && new_drawn < c; --c) {
+                const uint32_t k = c - 1u;
+                if (cell(r, k).glyph != kBlankCell || cell(r, k).bg_idx != 8u || (row_has_cur && k == g_cur_col)) {
+                    new_drawn = c;
+                    break;
+                }
+            }
+            g_row_drawn[r] = static_cast<uint16_t>(new_drawn);
+        }
     }
     text.flush();
 }
@@ -361,7 +398,7 @@ void erase_char(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, uint32_t x, u
     const uint32_t row = y / g_font_h;
     if (row < g_grid_rows && col < g_grid_cols) {
         cell(row, col) = TermCell{kBlankCell, rgb_to_idx(fg, true), rgb_to_idx(bg, false)};
-        g_row_dirty[row] = 1;
+        mark_dirty_col(row, col);
         term_flush(ring, shm_id, shm_buf);
     }
 }
@@ -389,7 +426,7 @@ void grid_scroll_line() {
     if (++g_first_row == g_grid_rows) g_first_row = 0;
     const uint32_t bot = g_grid_rows - 1u;
     for (uint32_t c = 0; c < g_grid_cols; ++c) cell(bot, c) = TermCell{kBlankCell, 8u, 8u};
-    for (uint32_t r = 0; r < g_grid_rows; ++r) g_row_dirty[r] = 1;
+    for (uint32_t r = 0; r < g_grid_rows; ++r) mark_dirty_row(r);
 }
 
 void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id, char* shm_buf,
@@ -407,7 +444,7 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id
         const uint32_t cells = utf8::width(c);
         if (cells == 0) {
             const uint32_t glyph = ts.last ? g_font.find(ts.last, c) : usr::PsfFont::kNoGlyph;
-            if (glyph != usr::PsfFont::kNoGlyph) cell(ts.last_row, ts.last_col).glyph = static_cast<uint16_t>(glyph), g_row_dirty[ts.last_row] = 1;
+            if (glyph != usr::PsfFont::kNoGlyph) cell(ts.last_row, ts.last_col).glyph = static_cast<uint16_t>(glyph), mark_dirty_col(ts.last_row, ts.last_col);
             return;
         }
         if (ts.cx + cells * kFontW > width) {
@@ -421,7 +458,7 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id
         if (row >= g_grid_rows || col + cells > g_grid_cols) return;
         cell(row, col) = TermCell{glyph_cell(c), rgb_to_idx(ts.fg, true), rgb_to_idx(ts.bg, false)};
         if (cells == 2) cell(row, col + 1u) = TermCell{kBlankCell, cell(row, col).fg_idx, cell(row, col).bg_idx};
-        g_row_dirty[row] = 1;
+        mark_dirty_span(row, col, col + cells);
         ts.last = c, ts.last_row = row, ts.last_col = col;
     };
     for (size_t i = 0; s[i] != '\0'; ++i) {
@@ -512,10 +549,11 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id
             } else if (ch == 'K') {
                 const uint32_t row = ts.cy / g_font_h;
                 if (row < g_grid_rows) {
-                    for (uint32_t col = ts.cx / kFontW; col < g_grid_cols; ++col) {
+                    const uint32_t start_col = ts.cx / kFontW;
+                    for (uint32_t col = start_col; col < g_grid_cols; ++col) {
                         cell(row, col) = TermCell{kBlankCell, 8u, 8u};
                     }
-                    g_row_dirty[row] = 1;
+                    mark_dirty_span(row, start_col, g_grid_cols);
                 }
             }
             continue;
@@ -692,7 +730,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         const size_t bp = usr::fmt_buf(bar, " krnl term | %ux%ux%u | ANSI/VT100 ", width, height, depth);
         for (size_t i = 0; i < bp && i < g_grid_cols; ++i) cell(0, i) = TermCell{glyph_cell(static_cast<uint8_t>(bar[i])), 0u, 6u};
         for (size_t i = bp; i < old; ++i) cell(0, i) = TermCell{kBlankCell, 8u, 8u};
-        g_row_dirty[0] = 1;
+        mark_dirty_span(0u, 0u, static_cast<uint32_t>(bp > old ? bp : old));
     };
     if (!once_mode) {
         g_cur_enabled = true;
@@ -1182,7 +1220,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         g_cur_col = ts.cx / kFontW;
         (void)font_upload(ring, static_cast<uint32_t>(shm_id), shm_buf);
         fb_fill_screen(ring, static_cast<uint32_t>(shm_id), shm_buf);
-        for (uint32_t r = 0; r < g_grid_rows; ++r) g_row_drawn[r] = 0, g_row_dirty[r] = 1;
+        for (uint32_t r = 0; r < g_grid_rows; ++r) g_row_drawn[r] = 0, mark_dirty_row(r);
         term_flush(ring, static_cast<uint32_t>(shm_id), shm_buf);
     };
     const int32_t ticks_fd = usr::p9_open(ring, "/dev/ticks", abi::kOpenRead);

@@ -52,6 +52,11 @@ struct krnl_file {
     // Input up to the position of the file, used up to rbuf_at; grows on sequential refills.
     uint8_t* rbuf;
     uint32_t rbuf_cap, rbuf_len, rbuf_at;
+    // Output write buffer (4 KiB; line-buffered on stdout, unbuffered on stderr).
+    uint8_t* wbuf;
+    uint32_t wbuf_cap, wbuf_len;
+    bool     line_buf;
+    bool     unbuf;
     uint32_t unread() const { return rbuf_len - rbuf_at; }
 };
 
@@ -389,12 +394,15 @@ bool is_stream(int fd) {
 }
 
 constexpr uint32_t kFileBufMin = 2048, kFileBufMax = 65536;
+constexpr uint32_t kWriteBufSize = 4096;
 
 constexpr krnl_file std_stream(int fd) {
     krnl_file f{};
     f.fd = fd;
     f.is_std = true;
     f.unget_ch = -1;
+    f.line_buf = (fd == 1);
+    f.unbuf = (fd == 2);
     return f;
 }
 krnl_file g_stdin_obj = std_stream(0), g_stdout_obj = std_stream(1), g_stderr_obj = std_stream(2);
@@ -434,7 +442,10 @@ bool grow_heap(size_t n) {
                                     abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 1);
         mp.aux[0] = reinterpret_cast<uintptr_t>(&va);
         if (usr::ring_call(libc_ring(), mp) == 0 && va != 0) {
-            if (!g_heap.add_pool(reinterpret_cast<void*>(static_cast<uintptr_t>(va)), total)) return false;
+            if (!g_heap.add_pool(reinterpret_cast<void*>(static_cast<uintptr_t>(va)), total)) {
+                usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kUnmap, 0, static_cast<uintptr_t>(va), static_cast<uint32_t>(total), 0, 1));
+                return false;
+            }
             g_heap_mapped += total;
             return true;
         }
@@ -1592,17 +1603,28 @@ void* calloc(size_t nmemb, size_t size) {
 void* realloc(void* ptr, size_t size) {
     if (!ptr) return malloc(size);
     if (size == 0) { free(ptr); return nullptr; }
-    size_t old;
+    void* np = nullptr;
+    void* idle = nullptr;
+    size_t idle_bytes = 0;
     {
         Guard g(g_heap_lock);
         if (void* p = g_heap.resize(ptr, size)) return p;
-        old = g_heap.usable(ptr);
+        const size_t old = g_heap.usable(ptr);
+        if (!old) return nullptr;
+        np = g_heap.alloc(size);
+        if (!np && grow_heap(size)) np = g_heap.alloc(size);
+        if (!np) return nullptr;
+        memcpy(np, ptr, old < size ? old : size);
+        g_heap.release(ptr);
+        if (g_heap.take_idle(idle, idle_bytes)) g_heap_mapped -= idle_bytes;
     }
-    if (!old) return nullptr;
-    void* np = malloc(size);
-    if (!np) return nullptr;
-    memcpy(np, ptr, old < size ? old : size);
-    free(ptr);
+    while (idle) {
+        usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(idle), static_cast<uint32_t>(idle_bytes), 0, 1));
+        idle = nullptr;
+        idle_bytes = 0;
+        Guard g(g_heap_lock);
+        if (g_heap.take_idle(idle, idle_bytes)) g_heap_mapped -= idle_bytes;
+    }
     return np;
 }
 
@@ -1625,6 +1647,10 @@ void free(void* ptr) {
 }
 
 static uint64_t u64_divmod(uint64_t n, uint32_t d, uint32_t* rem_out) {
+#if __SIZEOF_POINTER__ == 8
+    if (rem_out) *rem_out = static_cast<uint32_t>(n % d);
+    return n / d;
+#else
     uint64_t q = 0, r = 0;
     for (int i = 63; i >= 0; --i) {
         r = (r << 1) | ((n >> i) & 1ULL);
@@ -1632,6 +1658,7 @@ static uint64_t u64_divmod(uint64_t n, uint32_t d, uint32_t* rem_out) {
     }
     if (rem_out) *rem_out = static_cast<uint32_t>(r);
     return q;
+#endif
 }
 
 int vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap) {
@@ -1897,6 +1924,30 @@ FILE* fdopen(int fd, const char* /*mode*/) {
     return fd < 0 ? nullptr : new_stream(fd);
 }
 
+static size_t write_all_raw(int fd, const uint8_t* p, size_t n) {
+    size_t done = 0;
+    while (done < n) {
+        const ssize_t w = write(fd, p + done, n - done);
+        if (w <= 0) break;
+        done += static_cast<size_t>(w);
+    }
+    return done;
+}
+
+static int flush_write(FILE* f) {
+    if (!f || f->wbuf_len == 0) return 0;
+    const size_t n = f->wbuf_len;
+    const size_t done = write_all_raw(f->fd, f->wbuf, n);
+    if (done < n) {
+        if (done > 0) memmove(f->wbuf, f->wbuf + done, n - done);
+        f->wbuf_len = static_cast<uint32_t>(n - done);
+        f->err = true;
+        return EOF;
+    }
+    f->wbuf_len = 0;
+    return 0;
+}
+
 // Ends the buffered input of a file: its position is where the stream is.
 static int stop_reading(FILE* f) {
     const uint32_t unread = f->copied ? 0 : f->unread();
@@ -1916,11 +1967,16 @@ int fclose(FILE* stream) {
     int rc;
     {
         StreamGuard g(stream);
+        const int flush_rc = flush_write(stream);
         if (!is_stream(stream->fd)) (void)stop_reading(stream);
         free(stream->rbuf);
         stream->rbuf = nullptr;
         stream->rbuf_cap = stream->rbuf_len = stream->rbuf_at = 0;
+        free(stream->wbuf);
+        stream->wbuf = nullptr;
+        stream->wbuf_cap = stream->wbuf_len = 0;
         rc = close(stream->fd);
+        if (flush_rc != 0) rc = EOF;
     }
     if (!stream->is_std) free(stream);
     return rc;
@@ -1954,11 +2010,45 @@ size_t file_fill(FILE* f, const uint8_t** at) {
 } // namespace
 
 int fflush(FILE* stream) {
+    if (!stream) {
+        int rc = 0;
+        Guard g(g_streams_lock);
+        for (FILE* f : kStdStreams) {
+            StreamGuard sg(f);
+            if (flush_write(f) != 0) rc = EOF;
+            if (f->rbuf_len && !is_stream(f->fd) && stop_reading(f) != 0) rc = EOF;
+        }
+        for (FILE* f = g_streams; f; f = f->next) {
+            StreamGuard sg(f);
+            if (flush_write(f) != 0) rc = EOF;
+            if (f->rbuf_len && !is_stream(f->fd) && stop_reading(f) != 0) rc = EOF;
+        }
+        return rc;
+    }
     StreamGuard g(stream);
-    return stream && stream->rbuf_len && !is_stream(stream->fd) ? stop_reading(stream) : 0;
+    int rc = flush_write(stream);
+    if (stream->rbuf_len && !is_stream(stream->fd) && stop_reading(stream) != 0) rc = EOF;
+    return rc;
 }
 int fileno(FILE* stream) { return stream ? stream->fd : -1; }
-int setvbuf(FILE* /*stream*/, char* /*buf*/, int /*mode*/, size_t /*size*/) { return 0; }
+int setvbuf(FILE* stream, char* /*buf*/, int mode, size_t /*size*/) {
+    if (!stream) return -1;
+    StreamGuard g(stream);
+    if (flush_write(stream) != 0) return -1;
+    if (mode == _IONBF) {
+        stream->unbuf = true;
+        stream->line_buf = false;
+    } else if (mode == _IOLBF) {
+        stream->unbuf = false;
+        stream->line_buf = true;
+    } else if (mode == _IOFBF) {
+        stream->unbuf = false;
+        stream->line_buf = false;
+    } else {
+        return -1;
+    }
+    return 0;
+}
 int feof(FILE* stream) { return (stream && stream->eof) ? 1 : 0; }
 int ferror(FILE* stream) { return (stream && stream->err) ? 1 : 0; }
 void clearerr(FILE* stream) { if (stream) { stream->eof = false; stream->err = false; } }
@@ -1967,6 +2057,7 @@ int fseeko(FILE* stream, off_t offset, int whence) {
     if (!stream) { errno = EINVAL; return -1; }
     StreamGuard g(stream);
     if (is_stream(stream->fd)) { errno = ESPIPE; return -1; }
+    if (stream->wbuf_len && flush_write(stream) != 0) return -1;
     const off_t buffered = static_cast<off_t>(stream->unread()) + (stream->unget_ch >= 0);
     if (whence == SEEK_CUR && __builtin_sub_overflow(offset, buffered, &offset)) { errno = EOVERFLOW; return -1; }
     if (lseek(stream->fd, offset, whence) < 0) return -1;
@@ -1979,6 +2070,7 @@ int fseeko(FILE* stream, off_t offset, int whence) {
 off_t ftello(FILE* stream) {
     if (!stream) { errno = EINVAL; return -1; }
     StreamGuard g(stream);
+    if (stream->wbuf_len && flush_write(stream) != 0) return -1;
     const off_t at = lseek(stream->fd, 0, SEEK_CUR);
     return at < 0 ? -1 : at - stream->unread() - (stream->unget_ch >= 0);
 }
@@ -2007,7 +2099,9 @@ size_t fread(void* ptr, size_t size, size_t nmemb, FILE* stream) {
         errno = EOVERFLOW;
         return 0;
     }
+    if (stream == stdin && g_stdout_obj.wbuf_len) (void)fflush(stdout);
     StreamGuard g(stream);
+    if (stream->wbuf_len && flush_write(stream) != 0) return 0;
     const size_t want = size * nmemb;
     auto* dst = static_cast<uint8_t*>(ptr);
     size_t done = 0;
@@ -2068,16 +2162,60 @@ size_t fwrite(const void* ptr, size_t size, size_t nmemb, FILE* stream) {
     }
     StreamGuard g(stream);
     const size_t total = size * nmemb;
+    const auto* src = static_cast<const uint8_t*>(ptr);
     if (stream->rbuf_len && !is_stream(stream->fd)) (void)stop_reading(stream);
-    const ssize_t w = write(stream->fd, ptr, total);
-    if (w < 0 || static_cast<size_t>(w) < total) stream->err = true;
-    if (w <= 0) return 0;
-    return static_cast<size_t>(w) / size;
+
+    if (stream->unbuf || (stream->wbuf_len == 0 && total >= kWriteBufSize)) {
+        const size_t done = write_all_raw(stream->fd, src, total);
+        if (done < total) stream->err = true;
+        return done / size;
+    }
+
+    if (!stream->wbuf) {
+        auto* wb = static_cast<uint8_t*>(malloc(kWriteBufSize));
+        if (!wb) {
+            const size_t done = write_all_raw(stream->fd, src, total);
+            if (done < total) stream->err = true;
+            return done / size;
+        }
+        stream->wbuf = wb;
+        stream->wbuf_cap = kWriteBufSize;
+        stream->wbuf_len = 0;
+    }
+
+    size_t done = 0;
+    while (done < total) {
+        const size_t space = stream->wbuf_cap - stream->wbuf_len;
+        const size_t rem = total - done;
+        if (stream->wbuf_len == 0 && rem >= stream->wbuf_cap) {
+            const size_t w = write_all_raw(stream->fd, src + done, rem);
+            done += w;
+            if (w < rem) { stream->err = true; break; }
+            break;
+        }
+        const size_t take = rem < space ? rem : space;
+        memcpy(stream->wbuf + stream->wbuf_len, src + done, take);
+        stream->wbuf_len += static_cast<uint32_t>(take);
+        done += take;
+        if (stream->wbuf_len == stream->wbuf_cap) {
+            if (flush_write(stream) != 0) {
+                return (done >= stream->wbuf_len ? (done - stream->wbuf_len) : 0u) / size;
+            }
+        }
+    }
+    if (stream->line_buf && stream->wbuf_len > 0 && memchr(src, '\n', done) != nullptr) {
+        if (flush_write(stream) != 0) {
+            return (done >= stream->wbuf_len ? (done - stream->wbuf_len) : 0u) / size;
+        }
+    }
+    return done / size;
 }
 
 char* fgets(char* s, int size, FILE* stream) {
     if (!s || size <= 0 || !stream) return nullptr;
+    if (stream == stdin && g_stdout_obj.wbuf_len) (void)fflush(stdout);
     StreamGuard g(stream);
+    if (stream->wbuf_len && flush_write(stream) != 0) return nullptr;
     const size_t most = static_cast<size_t>(size) - 1u;
     size_t n = 0;
     if (stream->unget_ch >= 0 && n < most) {
@@ -2112,20 +2250,19 @@ int vfprintf(FILE* stream, const char* fmt, va_list ap) {
     }
     if (static_cast<size_t>(n) < sizeof(buf)) {
         va_end(ap2);
-        fwrite(buf, 1, static_cast<size_t>(n), stream);
-        return n;
+        return fwrite(buf, 1, static_cast<size_t>(n), stream) == static_cast<size_t>(n) ? n : -1;
     }
     char* dyn = static_cast<char*>(malloc(static_cast<size_t>(n) + 1u));
     if (!dyn) {
         va_end(ap2);
-        fwrite(buf, 1, sizeof(buf) - 1u, stream);
-        return n;
+        const size_t fallback = sizeof(buf) - 1u;
+        return fwrite(buf, 1, fallback, stream) == fallback ? n : -1;
     }
     vsnprintf(dyn, static_cast<size_t>(n) + 1u, fmt, ap2);
     va_end(ap2);
-    fwrite(dyn, 1, static_cast<size_t>(n), stream);
+    const bool ok = fwrite(dyn, 1, static_cast<size_t>(n), stream) == static_cast<size_t>(n);
     free(dyn);
-    return n;
+    return ok ? n : -1;
 }
 
 int fprintf(FILE* stream, const char* fmt, ...) {
@@ -2586,8 +2723,9 @@ int swapoff(const char* /*path*/) {
 void krnl_libc::sync_streams() {
     const auto sync = [](FILE* f) {
         const krnl_libc::Thread* owner = __atomic_load_n(&f->owner, __ATOMIC_RELAXED);
-        if ((owner && owner != t_self) || !f->unread() || is_stream(f->fd)) return; // another thread may wait for input
-        (void)stop_reading(f);
+        if (owner && owner != t_self) return; // another thread may wait for input
+        if (f->wbuf_len) (void)flush_write(f);
+        if (f->unread() && !is_stream(f->fd)) (void)stop_reading(f);
     };
     Guard g(g_streams_lock);
     for (FILE* f : kStdStreams) sync(f);
