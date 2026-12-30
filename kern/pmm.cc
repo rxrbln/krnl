@@ -216,10 +216,10 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_dir
         if (s < before) set_range_free(index_of(s), static_cast<size_t>((before - s) >> kPageShift));
         if (after < e) set_range_free(index_of(after), static_cast<size_t>((e - after) >> kPageShift));
     });
-    if (zones_[1].free != 0) low_reserve_ = zones_[0].free / (high_mem ? 8u : 4u);
+    if (high_mem) low_reserve_ = (zones_[1].free < zones_[0].free ? zones_[1].free : zones_[0].free) / 8u;
+    else if (zones_[1].free != 0) low_reserve_ = zones_[0].free / 4u;
     constexpr size_t kMostReserve = (16u << 20) / kPageSize;
     touch_reserve_ = free_pages_ / 16u < kMostReserve ? free_pages_ / 16u : kMostReserve;
-    if (high_mem) touch_reserve_ += low_reserve_; // free, but not for programs
 }
 
 size_t Pmm::alloc_batch_locked(hal::PhysAddr* out, size_t max_count, PageUse use) {

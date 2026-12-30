@@ -32,8 +32,9 @@ the even registers). rivr compiles the tools on the disk with the targets `mipse
 builds page tables with global entries for the window at 0xc0000000. An access there can miss in the
 TLB, and a miss while an exception is being entered or left is fatal. So page tables, task contexts and
 all other data of the kernel stay in the direct map; the page allocator hands high pages out for
-programs and shared memory only, and those first. An eighth of the lower memory is kept for the
-kernel when programs have used up the high pages. `PageHeap::ptr` gives the kernel address of any page.
+programs and shared memory only, and those first. An eighth of the lower memory, or of the high memory
+where that is less, is kept for the kernel when programs have used up the high pages. `PageHeap::ptr`
+gives the kernel address of any page.
 
 Device memory above 512 MiB gets no mapping in the kernel; user drivers map it through their page
 tables.

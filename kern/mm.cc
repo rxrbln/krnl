@@ -1230,7 +1230,7 @@ static bool is_small(const Task* t, size_t pages) {
 bool may_take(const Task* t, size_t pages) {
     if (g_pmm.can_spare(pages)) return true;
     const size_t sw_free = swap_free_slots();
-    if (sw_free != 0 && pages <= g_pmm.free_pages() + sw_free) return true;
+    if (sw_free != 0 && pages <= g_pmm.free_for_programs() + sw_free) return true;
     return is_small(t, pages);
 }
 
@@ -1350,7 +1350,7 @@ void shm_free_if_unreferenced(size_t idx) {
 // Creates a zeroed SHM object of npages with one reference; returns its id, or 0 when out of memory.
 // All pages end at or below `limit` (0 = anywhere), with `dma` they are contiguous. A `lazy` one has none yet.
 uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow, bool dma, uint64_t limit, bool lazy, size_t group) {
-    if (npages == 0 || group == 0 || npages % group || (!lazy && npages > g_pmm.free_pages()) || npages > 0xFFFFFFFFu) return 0;
+    if (npages == 0 || group == 0 || npages % group || (!lazy && npages > g_pmm.free_for_programs()) || npages > 0xFFFFFFFFu) return 0;
     if (group > 1 && !g_pmm.can_spare(npages)) return 0;
     ShmObject obj{};
     obj.lazy = lazy;
@@ -2457,7 +2457,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (!is_lazy && !may_take(t, num_pages)) return abi::kErrNoMem;
     // Nothing is swapped out during the call: what does not fit yet comes with the first touch of each page.
-    if (use_vma && !is_shared && num_pages > g_pmm.free_pages() && swap_free_slots() != 0 && swap_may_wait(process_of(t))) is_lazy = true;
+    if (use_vma && !is_shared && num_pages > g_pmm.free_for_programs() && swap_free_slots() != 0 && swap_may_wait(process_of(t))) is_lazy = true;
     const size_t reserve_pages = num_pages + (is_guard ? 1u : 0u);
     const size_t map_bytes = static_cast<size_t>(map_bytes64);
     const size_t reserve_bytes = static_cast<size_t>(reserve_bytes64);

@@ -52,12 +52,19 @@ public:
     // Whether a program may have this many pages at once: the last ones are for first touches of memory it has already
     // (stack, BSS, heap, lazy mappings), which cannot return an error.
     bool can_spare(size_t num_pages) const {
-        const size_t free = free_pages();
+        const size_t free = free_for_programs();
         return free >= touch_reserve_ && num_pages <= free - touch_reserve_;
     }
     // Whether any program may still touch new memory: the last pages are for servers and small processes.
-    bool can_touch() const { return free_pages() > touch_reserve_ / 2u; }
+    bool can_touch() const { return free_for_programs() > touch_reserve_ / 2u; }
+    // Whether the kernel keeps its share of the memory it can reach itself (all when there is no high memory).
+    bool low_to_spare(size_t num_pages) const { return zones_[0].free >= low_reserve_ + num_pages; }
     size_t free_pages() const { return __atomic_load_n(&free_pages_, __ATOMIC_RELAXED); }
+    // Without what is kept for the kernel where it cannot reach all memory
+    size_t free_for_programs() const {
+        const size_t free = free_pages(), kept = !high_mem_ ? 0 : zones_[0].free < low_reserve_ ? zones_[0].free : low_reserve_;
+        return free > kept ? free - kept : 0;
+    }
     size_t used_pages(PageUse use) const { return __atomic_load_n(&used_[static_cast<size_t>(use)], __ATOMIC_RELAXED); }
     size_t managed_pages() const { return managed_pages_; }
     size_t cached_pages() const;
@@ -116,7 +123,6 @@ private:
         size_t n, zone[2];
     };
     ZoneOrder zone_order(size_t num_pages, PageUse use) const;
-    bool low_to_spare(size_t num_pages) const { return zones_[0].free >= low_reserve_ + num_pages; }
     PerCpuMag& mag_of(hal::CpuId cpu, bool high) { return mags_[high_mem_ && high ? mag_count_ + cpu : cpu]; }
     size_t mags() const { return high_mem_ ? 2u * mag_count_ : mag_count_; }
     bool is_free(size_t idx) const;

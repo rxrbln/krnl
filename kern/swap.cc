@@ -744,7 +744,7 @@ bool swap_try_reclaim_one(Task* locked_mm) {
 
 void swap_maybe_reclaim(Task* locked_mm) {
     if (!g_swap.active || g_swap.stopping || g_swap.out_busy || g_swap.detached) return;
-    if (g_pmm.free_pages() >= swap_low_watermark()) return;
+    if (g_pmm.free_for_programs() >= swap_low_watermark()) return;
     (void)swap_try_reclaim_one(locked_mm);
 }
 
@@ -771,7 +771,7 @@ bool swap_should_throttle(const Task* t, bool no_page) {
     if (!t || !g_swap.active || g_swap.stopping || g_swap.detached) return false;
     if (g_swap.used_slots >= g_swap.total_slots && !g_swap.out_busy) return false;
     if (!swap_may_wait(process_of(t))) return false;
-    return no_page || g_pmm.free_pages() < kSwapEmergencyReserve;
+    return no_page || g_pmm.free_for_programs() < kSwapEmergencyReserve;
 }
 
 // Waits hold g_kern_lock only (fault entry, or ring dispatch between two calls), which schedule_next() gives up: the
@@ -808,7 +808,7 @@ bool swap_await_operands(Task* t, hal::VirtAddr ring, abi::Sqe& sqe) {
     const uint32_t page_sz = g_boot->page_size;
     // Nobody makes a kSigReturn again.
     const bool waits = op != abi::OpCode::kSigReturn && t->copy_miss != CopyMiss::kLost;
-    if (waits && g_pmm.free_pages() < swap_low_watermark() && any_operand(sqe, [&](hal::VirtAddr start, hal::VirtAddr end, bool exact) {
+    if (waits && g_pmm.free_for_programs() < swap_low_watermark() && any_operand(sqe, [&](hal::VirtAddr start, hal::VirtAddr end, bool exact) {
             for (hal::VirtAddr va = start; exact && va < end; va += page_sz) {
                 hal::PhysAddr pa = 0;
                 uint32_t flags = 0;
@@ -849,7 +849,7 @@ bool swap_repeat_call(Task* t, int32_t& result) {
         return false;
     }
     swap_leave_call();
-    const bool again = miss == CopyMiss::kSwappedOut ? swap_begin_fault_in(t, t->swap_wait_va) : swap_wait_reclaim(t) || g_pmm.free_pages() != 0;
+    const bool again = miss == CopyMiss::kSwappedOut ? swap_begin_fault_in(t, t->swap_wait_va) : swap_wait_reclaim(t) || g_pmm.free_for_programs() != 0;
     if (!again) end_hold(*t); // a kFilePosition set kept it for the repeat
     return again;
 }
@@ -900,7 +900,7 @@ bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner) {
         g_swap.out_req_id = 0;
         g_swap.out_slot = 0;
         swap_pump();
-        if (!g_swap.stopping && g_pmm.free_pages() < swap_low_watermark()) {
+        if (!g_swap.stopping && g_pmm.free_for_programs() < swap_low_watermark()) {
             (void)swap_try_reclaim_one();
         }
         wake_reclaim_waiters();
