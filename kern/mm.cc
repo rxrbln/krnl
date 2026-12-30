@@ -3438,6 +3438,31 @@ static hal::PhysAddr touch_page(const Task* t, Task* locked_mm = nullptr) {
     return pa == 0 && swap_try_reclaim_one(locked_mm) ? g_pmm.alloc_page(kern::PageUse::kUser) : pa;
 }
 
+// Zeroes a huge page without any lock for the fault that follows on this CPU, still answering the other CPUs.
+static void prepare_huge_page(hal::CpuId cpu) {
+    constexpr size_t kPart = kHugePageSize / 32u;
+    const hal::PhysAddr pa = g_pmm.alloc_aligned(kHugePages, kern::PageUse::kUser);
+    for (size_t at = 0; pa != 0 && at < kHugePageSize; at += kPart) {
+        g_hal->phys_zero(pa + at, kPart);
+        service_pending_tlb_shootdown(cpu);
+    }
+    g_per_cpu[cpu].huge_ready = pa;
+}
+
+static hal::PhysAddr take_huge_page() {
+    hal::PhysAddr& ready = g_per_cpu[current_cpu()].huge_ready;
+    hal::PhysAddr pa = ready;
+    ready = 0;
+    if (pa == 0 && (pa = g_pmm.alloc_aligned(kHugePages, kern::PageUse::kUser)) != 0) g_hal->phys_zero(pa, kHugePageSize);
+    return pa;
+}
+
+HugeReadyGuard::~HugeReadyGuard() { // the fault was resolved in another way
+    hal::PhysAddr& ready = g_per_cpu[current_cpu()].huge_ready;
+    if (ready != 0) g_pmm.free_contiguous(ready, kHugePages);
+    ready = 0;
+}
+
 // A copy by the kernel cannot wait for swapping: it takes from the reserve for that.
 // Lock-free-of-g_kern_lock fast path for demand-zero anonymous page faults.
 // Serializes only on the faulting process's per-address-space mm_lock and uses per-CPU PMM magazines.
@@ -3454,7 +3479,7 @@ bool try_fast_anon_fault(hal::CpuId cpu, hal::VirtAddr page_va) {
         leader.aspace == hal::kInvalidAspace) return false;
     if (!leader.mm_lock.try_lock()) return false;
 
-    bool resolved = false;
+    bool resolved = false, huge = false;
     const uint32_t page_sz = g_boot->page_size;
     if (!__atomic_load_n(&t->ending, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&leader.exiting, __ATOMIC_ACQUIRE) &&
@@ -3468,6 +3493,8 @@ bool try_fast_anon_fault(hal::CpuId cpu, hal::VirtAddr page_va) {
             const bool thp_eligible = (g_hal->aspace_map_huge != nullptr &&
                                        va2m >= v.start && va2m_end <= v.end && va2m_end > va2m &&
                                        thp_can_spare());
+            huge = thp_eligible && v.kind == VmaKind::kAnon && (v.flags & (kPageFlagCow | kPageFlagShared)) == 0 && orig_flags != 0 &&
+                   (orig_flags & hal::kMapExec) == 0 && g_hal->aspace_map_huge(leader.aspace, va2m, 0, orig_flags);
             if (!(v.has_guard && page_va == v.end) &&
                 v.kind == VmaKind::kAnon &&
                 (v.flags & kPageFlagLazy) != 0 &&
@@ -3496,6 +3523,7 @@ bool try_fast_anon_fault(hal::CpuId cpu, hal::VirtAddr page_va) {
         }
     }
     leader.mm_lock.unlock();
+    if (huge) prepare_huge_page(cpu); // the caller goes on with the kernel lock
     return resolved;
 }
 
@@ -3553,9 +3581,8 @@ PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write, bool c
                 if (va2m >= v.start && va2m_end <= v.end && va2m_end > va2m &&
                     !vt.vm.has_swap_in(va2m, va2m_end) &&
                     g_hal->aspace_map_huge(t->aspace, va2m, 0, orig_flags)) {
-                    const hal::PhysAddr hpa = g_pmm.alloc_aligned(kHugePages, kern::PageUse::kUser);
+                    const hal::PhysAddr hpa = take_huge_page();
                     if (hpa != 0) {
-                        g_hal->phys_zero(hpa, kHugePageSize);
                         if (g_hal->aspace_map_huge(t->aspace, va2m, hpa, orig_flags)) {
                             v.note_mapped(va2m, va2m_end);
                             __atomic_fetch_add(&g_demand_faults, 1u, __ATOMIC_RELAXED);

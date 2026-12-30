@@ -903,6 +903,7 @@ struct alignas(64) PerCpu {
     uint64_t timer_at = 0;         // what the timer is set for
     uint64_t local_deadline = 0;   // earliest deadline of pinned RT tasks homed on this CPU, 0 = none
     uint32_t rt_pinned = 0;        // pinned RT tasks that reserve this CPU from nice tasks
+    hal::PhysAddr huge_ready = 0;  // a zeroed huge page for the fault that this CPU handles, 0 without one
     size_t held = kNoTask;         // ready task kept for this CPU, whose task is about to wait
     uint64_t hold_at = 0;          // next look at it, 0 without one
     bool held_seen = false;        // the last look has found it already
@@ -1102,6 +1103,7 @@ extern uintptr_t g_kern_lock_spins;
 extern uintptr_t g_fast_syscalls;
 extern uintptr_t g_fast_anon_faults;
 bool try_fast_anon_fault(hal::CpuId cpu, hal::VirtAddr page_va);
+struct HugeReadyGuard { ~HugeReadyGuard(); };
 extern volatile uint32_t g_smp_sched_ready;
 extern uint64_t g_tick_interval;
 extern uint64_t g_brief_idle;

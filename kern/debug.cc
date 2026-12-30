@@ -656,6 +656,7 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
         const hal::VirtAddr fast_page_va = fault_addr & ~static_cast<hal::VirtAddr>(g_boot->page_size - 1u);
         if (try_fast_anon_fault(current_cpu(), fast_page_va)) return;
     }
+    HugeReadyGuard huge;
     KernLockGuard guard;
     Task* t = current_task();
     if (!t || !t->runnable()) {
