@@ -9,11 +9,19 @@
 namespace kern_int {
 
 
+static size_t g_cap_free_hint = 1;
+
 uint32_t cap_mint_obj(uint32_t issuer_pid, uint32_t issuer_round, uint64_t tag, uint32_t rights) {
-    size_t idx = 1;
+    size_t idx = (g_cap_free_hint >= 1 && g_cap_free_hint < g_cap_objs.size()) ? g_cap_free_hint : 1;
     while (idx < g_cap_objs.size() && g_cap_objs[idx].refs != 0) ++idx;
+    if (idx >= g_cap_objs.size() && g_cap_free_hint > 1) {
+        idx = 1;
+        while (idx < g_cap_free_hint && idx < g_cap_objs.size() && g_cap_objs[idx].refs != 0) ++idx;
+        if (idx == g_cap_free_hint) idx = g_cap_objs.size();
+    }
     if (!g_cap_objs.reserve(idx + 1u)) return 0;
     g_cap_objs[idx] = CapObj{1u, issuer_pid, issuer_round, rights, tag};
+    g_cap_free_hint = idx + 1u;
     return static_cast<uint32_t>(idx);
 }
 
@@ -217,6 +225,10 @@ static void event_set_release(uint32_t set_id) {
     if (set_id == 0 || set_id > g_event_sets.size()) return;
     EventSet& set = g_event_sets[set_id - 1u];
     if (set.refs == 0 || --set.refs != 0) return;
+    if (set.owner_slot < g_task_count && g_tasks[set.owner_slot].pid == set.owner_pid &&
+        g_tasks[set.owner_slot].event_sets_owned > 0) {
+        --g_tasks[set.owner_slot].event_sets_owned;
+    }
     detach_all_poll_waits(set.pollers);
     for_waiters(WaitOn::kEventSet, set_id, [](Task& wt) {
         wt.set_state(TaskState::kRunnable);
@@ -242,6 +254,7 @@ static size_t event_set_find_watch(const EventSet& set, int32_t fd) {
 
 // Auto-detaches a closed descriptor from all EventSets owned by process `p`.
 static void event_sets_detach_fd(const Task& p, int32_t fd) {
+    if (p.event_sets_owned == 0) return;
     for (size_t i = 0; i < g_event_sets.size(); ++i) {
         EventSet& set = g_event_sets[i];
         if (set.refs == 0 || set.owner_slot != p.slot || set.owner_pid != p.pid || set.watches.empty()) continue;
@@ -772,6 +785,7 @@ static inline void vm_ext_rebuild_bloom(VmExt& ext, uint32_t n) {
 }
 
 static kern::Table<VmExt> g_vm_ext;
+uint32_t g_vm_ioevent_total = 0;
 
 static inline void vm_ext_lock(VmExt& ext) {
     const hal::CpuId cpu = current_cpu();
@@ -782,18 +796,42 @@ static inline void vm_ext_lock(VmExt& ext) {
     });
 }
 
+bool vm_pa_has_ioevent(hal::PhysAddr pa) {
+    if (pa == 0 || __atomic_load_n(&g_vm_ioevent_total, __ATOMIC_ACQUIRE) == 0u) return false;
+    for (size_t i = 1; i < g_vm_ext.size(); ++i) {
+        VmExt& ext = g_vm_ext[i];
+        const uint32_t n = __atomic_load_n(&ext.ioevent_count, __ATOMIC_ACQUIRE);
+        if (n == 0u) continue;
+        vm_ext_lock(ext);
+        const uint32_t cur_n = __atomic_load_n(&ext.ioevent_count, __ATOMIC_RELAXED);
+        bool hit = false;
+        for (uint32_t j = 0; j < cur_n && j < kMaxVmIoEvents; ++j) {
+            if (ext.ioevents[j].futex_page_pa == pa) {
+                hit = true;
+                break;
+            }
+        }
+        ext.vm_lock.unlock();
+        if (hit) return true;
+    }
+    return false;
+}
+
 static void vm_ext_release(uint32_t vm_id) {
     if (vm_id == 0 || vm_id >= g_vm_ext.size()) return;
     VmExt& ext = g_vm_ext[vm_id];
     __atomic_store_n(&ext.ioevent_bloom, uintptr_t{0}, __ATOMIC_RELEASE);
     const uint32_t n = __atomic_exchange_n(&ext.ioevent_count, 0u, __ATOMIC_ACQ_REL);
+    uint32_t freed_ev = 0;
     for (uint32_t i = 0; i < n && i < kMaxVmIoEvents; ++i) {
         if (ext.ioevents[i].futex_page_pa != 0) {
             g_pmm.free_page(ext.ioevents[i].futex_page_pa);
             ext.ioevents[i].futex_page_pa = 0;
             ext.ioevents[i].futex_kptr = nullptr;
+            ++freed_ev;
         }
     }
+    if (freed_ev > 0) __atomic_fetch_sub(&g_vm_ioevent_total, freed_ev, __ATOMIC_RELEASE);
     ext.vm_lock.reset();
 }
 
@@ -993,7 +1031,7 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
     if (sqe.aux[0] != 0 && sqe.aux[1] > 0) {
         size_t flen = static_cast<size_t>(sqe.aux[1]);
         if (flen >= sizeof(svc.fs_type)) flen = sizeof(svc.fs_type) - 1;
-        if (g_hal->copy_from_user(svc.fs_type, static_cast<hal::VirtAddr>(sqe.aux[0]), flen)) {
+        if (copy_from_user(svc.fs_type, static_cast<hal::VirtAddr>(sqe.aux[0]), flen)) {
             svc.fs_type[flen] = '\0';
         } else {
             svc.fs_type[0] = '\0';
@@ -1012,8 +1050,15 @@ int32_t handle_bind(Task* t, const abi::Sqe& sqe) {
     int32_t rc = copy_path_arg(alias, sqe.addr, sqe.len);
     if (rc == abi::kErrOk) rc = copy_path_arg(target, sqe.aux[0], sqe.aux[1]);
     if (rc != abi::kErrOk) return rc;
+    if (alias.data()[0] != '/' || target.data()[0] != '/') return abi::kErrInval;
+    kern::String norm_alias, norm_target;
+    if (!resolve_cwd_path(t, alias.data(), alias.size(), norm_alias) ||
+        !resolve_cwd_path(t, target.data(), target.size(), norm_target)) {
+        return abi::kErrInval;
+    }
     Namespace* ns = (t->caps & kCapSuper) == 0 ? own_ns(process_of(t)) : g_namespaces.reserve(1) ? &g_namespaces[0] : nullptr;
-    return ns && add_bind(*ns, alias.data(), alias.size(), target.data(), target.size()) ? abi::kErrOk : abi::kErrNoMem;
+    return ns && add_bind(*ns, norm_alias.c_str(), norm_alias.size(), norm_target.c_str(), norm_target.size())
+               ? abi::kErrOk : abi::kErrNoMem;
 }
 
 void stamp_client(abi::IpcMsg& msg, const Task* t) { stamp_sender(msg, *t); }
@@ -1249,6 +1294,7 @@ int32_t handle_event_set(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         set.refs = 1u;
         set.owner_slot = static_cast<uint32_t>(process_idx());
         set.owner_pid = process_of(t).pid;
+        ++process_of(t).event_sets_owned;
         set.ready_head = set.ready_tail = set.pollers = 0;
         set.watches.clear();
         const uint32_t set_id = static_cast<uint32_t>(idx + 1u);
@@ -1366,6 +1412,7 @@ int32_t handle_event_set(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             ew.in_ready = 1;
         };
         abi::EventItem batch[16];
+        uint32_t batch_wids[16]{};
         size_t batch_n = 0, emitted = 0;
         uint64_t wake_at = 0;
         auto flush_batch = [&]() -> bool {
@@ -1393,16 +1440,37 @@ int32_t handle_event_set(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             const uint16_t wanted = static_cast<uint16_t>((ew.events & (abi::kPollIn | abi::kPollOut)) | abi::kPollHup | abi::kPollNval);
             const uint16_t got = static_cast<uint16_t>(live & wanted);
             if (got == 0) continue;
-            batch[batch_n++] = abi::EventItem{ew.user_data, ew.fd, got, 0};
+            batch[batch_n] = abi::EventItem{ew.user_data, ew.fd, got, 0};
+            batch_wids[batch_n] = wid;
+            ++batch_n;
             ++emitted;
-            if (batch_n == 16u && !flush_batch()) copy_err = true;
-            if ((ew.events & abi::kPollOneShot) != 0) {
-                ew.armed = 0;
-            } else if ((ew.events & abi::kPollEdge) == 0) {
-                push_requeue(wid); // level-triggered: keep ready until drained
+            if (batch_n == 16u) {
+                if (!flush_batch()) {
+                    copy_err = true;
+                    for (uint32_t bi = 0; bi < batch_n; ++bi) push_requeue(batch_wids[bi]);
+                    batch_n = 0;
+                } else {
+                    for (uint32_t bi = 0; bi < 16u; ++bi) {
+                        EventWatch& bew = g_event_watches[batch_wids[bi] - 1u];
+                        if ((bew.events & abi::kPollOneShot) != 0) bew.armed = 0;
+                        else if ((bew.events & abi::kPollEdge) == 0) push_requeue(batch_wids[bi]);
+                    }
+                }
             }
         }
-        if (!copy_err && !flush_batch()) copy_err = true;
+        if (batch_n > 0) {
+            const uint32_t pending_n = batch_n;
+            if (copy_err || !flush_batch()) {
+                copy_err = true;
+                for (uint32_t bi = 0; bi < pending_n; ++bi) push_requeue(batch_wids[bi]);
+            } else {
+                for (uint32_t bi = 0; bi < pending_n; ++bi) {
+                    EventWatch& bew = g_event_watches[batch_wids[bi] - 1u];
+                    if ((bew.events & abi::kPollOneShot) != 0) bew.armed = 0;
+                    else if ((bew.events & abi::kPollEdge) == 0) push_requeue(batch_wids[bi]);
+                }
+            }
+        }
         // Re-append deferred/level-triggered items to the tail of set.ready_head (preserving any new arrivals).
         if (requeue_head != 0) {
             if (set.ready_tail != 0) {
@@ -1618,15 +1686,25 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
             return ended(abi::kErrAgain);
         }
         struct FutexProbeGuard {
-            bool active = false;
-            void enter() { active = true; __atomic_fetch_add(&g_futex_waiter_count, 1u, __ATOMIC_SEQ_CST); }
-            ~FutexProbeGuard() { if (active) __atomic_fetch_sub(&g_futex_waiter_count, 1u, __ATOMIC_RELEASE); }
+            WaitList* bucket = nullptr;
+            void enter(WaitList* b) {
+                bucket = b;
+                __atomic_fetch_add(&g_futex_waiter_count, 1u, __ATOMIC_SEQ_CST);
+                __atomic_fetch_add(&bucket->probes, 1u, __ATOMIC_SEQ_CST);
+            }
+            ~FutexProbeGuard() {
+                if (bucket) {
+                    __atomic_fetch_sub(&bucket->probes, 1u, __ATOMIC_RELEASE);
+                    __atomic_fetch_sub(&g_futex_waiter_count, 1u, __ATOMIC_RELEASE);
+                }
+            }
         } futex_probe;
         FutexKey futex{};
         if ((sqe.op_flags & abi::kIpcRecvWakeFutex) != 0) {
-            futex_probe.enter();
+            if (!futex_key(t, sqe.aux[2], &futex)) return abi::kErrInval;
+            futex_probe.enter(&wait_list(WaitOn::kFutex, futex_id(*t, futex)));
             uint32_t cur = 0;
-            if (!futex_key(t, sqe.aux[2], &futex) || !copy_from_user(&cur, static_cast<hal::VirtAddr>(sqe.aux[2]), sizeof(cur))) {
+            if (!copy_from_user(&cur, static_cast<hal::VirtAddr>(sqe.aux[2]), sizeof(cur))) {
                 return abi::kErrInval;
             }
             if (cur != static_cast<uint32_t>(sqe.offset)) return ended(0);
@@ -2265,6 +2343,7 @@ static int32_t vm_register_ioevent(Task* t, uint32_t vm_id, const abi::VmIoEvent
             ext.ioevents[n - 1u] = VmIoEventEntry{};
             vm_ext_rebuild_bloom(ext, n - 1u);
             __atomic_store_n(&ext.ioevent_count, n - 1u, __ATOMIC_RELEASE);
+            __atomic_fetch_sub(&g_vm_ioevent_total, 1u, __ATOMIC_RELEASE);
             found = true;
             break;
         }
@@ -2281,7 +2360,8 @@ static int32_t vm_register_ioevent(Task* t, uint32_t vm_id, const abi::VmIoEvent
     const uint32_t page_sz = g_boot->page_size;
     const hal::VirtAddr page_va = va & ~static_cast<hal::VirtAddr>(page_sz - 1u);
     const uint32_t page_off = static_cast<uint32_t>(va - page_va);
-    if (page_off + sizeof(uint32_t) > page_sz) return abi::kErrInval;
+    if (page_off + sizeof(uint32_t) > page_sz || page_va >= user_mmap_limit()) return abi::kErrInval;
+    if (process_of(t).vm.shm_overlap(page_va, page_va + page_sz, page_sz) != nullptr) return abi::kErrPerm;
 
     hal::PhysAddr pa = 0;
     uint32_t hw_flags = 0;
@@ -2290,11 +2370,11 @@ static int32_t vm_register_ioevent(Task* t, uint32_t vm_id, const abi::VmIoEvent
         if (!pin.ok()) return pin.err();
         kern::SpinLockGuard mm_guard(process_of(t).mm_lock);
         if (!g_hal->aspace_query_page(t->aspace, page_va, &pa, &hw_flags)) return abi::kErrPerm;
+        if (pa == 0 || pa == g_vdso_pa || (hw_flags & (hal::kMapWrite | hal::kMapProtNone | hal::kMapDevice)) != hal::kMapWrite) return abi::kErrPerm;
+        if (g_pmm.ref_count(pa) > 1u) return abi::kErrPerm;
+        if (kern::PageHeap::high_mem && pa >= kern::PageHeap::high_mem) return abi::kErrInval;
+        if (!g_pmm.retain_page(pa)) return abi::kErrPerm;
     }
-    if (pa == 0 || (hw_flags & (hal::kMapWrite | hal::kMapProtNone | hal::kMapDevice)) != hal::kMapWrite) return abi::kErrPerm;
-    if (g_pmm.ref_count(pa) > 1u) return abi::kErrPerm;
-    if (kern::PageHeap::high_mem && pa >= kern::PageHeap::high_mem) return abi::kErrInval;
-    if (!g_pmm.retain_page(pa)) return abi::kErrPerm;
     auto* kptr = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(kern::PageHeap::ptr(pa)) + page_off);
 
     int32_t err = abi::kErrOk;
@@ -2318,6 +2398,7 @@ static int32_t vm_register_ioevent(Task* t, uint32_t vm_id, const abi::VmIoEvent
             };
             vm_ext_rebuild_bloom(ext, n + 1u);
             __atomic_store_n(&ext.ioevent_count, n + 1u, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&g_vm_ioevent_total, 1u, __ATOMIC_RELEASE);
         }
     }
     ext.vm_lock.unlock();
@@ -2879,11 +2960,16 @@ int try_fast_vm_sqe(hal::CpuId cpu, Task* caller, const abi::Sqe& sqe, int32_t& 
     }
 
     const size_t out_bytes = vm_run_out_bytes(run);
-    if (void* cur_kp = call_pin_kptr(caller); cur_kp == kp) {
-        memcpy(cur_kp, &run, out_bytes);
-        release_call_pin_fast(caller);
-    } else {
-        release_call_pin_fast(caller);
+    bool fast_copied = false;
+    {
+        kern::SpinLockGuard cpg(caller->call_pin_lock);
+        if (void* cur_kp = call_pin_kptr(caller); cur_kp == kp) {
+            memcpy(cur_kp, &run, out_bytes);
+            fast_copied = true;
+        }
+    }
+    release_call_pin_fast(caller);
+    if (!fast_copied) {
         if (!outcome.kern_held) {
             kern_lock_acquire();
             outcome.kern_held = true;

@@ -104,8 +104,9 @@ int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
     if (!irq_allowed) {
         for (size_t i = 0; i < g_pci_devs.size(); ++i) {
             const PciDevice& d = g_pci_devs[i];
-            if (d.irq != irq) continue;
-            if (pci_class_allowed(d, t->caps)) {
+            if (d.removed || d.irq != irq) continue;
+            const bool owner_ok = (d.owner_pid == 0 || d.owner_pid == t->pid || (t->caps & abi::kCapSuper) != 0);
+            if (owner_ok && pci_class_allowed(d, t->caps)) {
                 irq_allowed = true;
                 break;
             }
@@ -188,13 +189,18 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->poll_until = 0;
         if (!t->in_signal) t->poll_interrupted = false;
     }
+    if (t && t->cpu_probe_restore && static_cast<abi::OpCode>(sqe.opcode) != abi::OpCode::kRead) {
+        affinity(*t).assign(t->cpu_probe_saved_cpus);
+        t->cpu_probe_restore = false;
+        update_rt_reservation(*t);
+    }
     if (sqe.len > (abi::long_length(static_cast<abi::OpCode>(sqe.opcode)) ? SIZE_MAX : UINT32_MAX)) return abi::kErrInval;
     switch (static_cast<abi::OpCode>(sqe.opcode)) {
         case abi::OpCode::kNop:
             return abi::kErrOk;
         case abi::OpCode::kOpen: {
             int32_t res = handle_open(t, sqe, should_resched);
-            if (res == abi::kErrNoEnt) {
+            if (res == abi::kErrNoEnt && __atomic_load_n(&g_ready_services, __ATOMIC_RELAXED) != 0u) {
                 *should_resched = true;
             }
             return res;

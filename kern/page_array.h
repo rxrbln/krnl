@@ -77,6 +77,12 @@ public:
             new_pa = pmm.alloc_contiguous(alloc_pages);
         }
         if (new_pa == 0) return false;
+#if __SIZEOF_POINTER__ == 4
+        if (new_pa + static_cast<uint64_t>(alloc_pages) * Pmm::kPageSize > 0xFFFFFFFFULL) {
+            pmm.free_contiguous(new_pa, alloc_pages);
+            return false;
+        }
+#endif
         PageEntry* new_data = phys_to_ptr(new_pa);
         for (size_t i = 0; i < count_; ++i) {
             new_data[i] = data_[i];

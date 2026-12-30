@@ -84,30 +84,55 @@ bool debug_add(uint32_t debugger, Task& p) {
 
 void debug_restore_watch(Task& p, DebugWatchSlot& w) {
     if (!w.active) return;
+    const hal::VirtAddr page_va = w.page_va;
+    const uint8_t saved_prot = w.saved_prot;
+    w = DebugWatchSlot{};
+    // Keep the page trapped if another active watchpoint covers the same page.
+    if (p.debug != 0) {
+        const DebugTarget& d = g_debug_targets[p.debug - 1u];
+        uint32_t strongest = 0;
+        for (const auto& o : d.watches) {
+            if (o.active && o.page_va == page_va) {
+                if (o.kind == abi::kDebugWatchReadWrite) strongest = abi::kDebugWatchReadWrite;
+                else if (strongest == 0) strongest = abi::kDebugWatchWrite;
+            }
+        }
+        if (strongest != 0) {
+            kern::SpinLockGuard mm_guard(p.mm_lock);
+            hal::PhysAddr pa = 0;
+            if (g_hal->aspace_query_page(p.aspace, page_va, &pa, nullptr) && pa != 0) {
+                const uint32_t trap_prot = (strongest == abi::kDebugWatchWrite)
+                    ? (static_cast<uint32_t>(saved_prot) & ~hal::kMapWrite)
+                    : hal::kMapProtNone;
+                (void)g_hal->aspace_map_page(p.aspace, page_va, pa, trap_prot);
+                tlb_shootdown_broadcast(p.aspace);
+            }
+            return;
+        }
+    }
     kern::SpinLockGuard mm_guard(p.mm_lock);
     hal::PhysAddr pa = 0;
-    if (g_hal->aspace_query_page(p.aspace, w.page_va, &pa, nullptr) && pa != 0) {
+    if (g_hal->aspace_query_page(p.aspace, page_va, &pa, nullptr) && pa != 0) {
         uint32_t allowed = 0;
-        if (const Vma* v = p.vm.find(w.page_va)) {
+        if (const Vma* v = p.vm.find(page_va)) {
             allowed = v->flags & (hal::kMapRead | hal::kMapWrite | hal::kMapExec);
         } else {
             for (size_t i = 0; i < p.owned.size(); ++i) {
-                if (p.owned[i].va == w.page_va && p.owned[i].pa == pa) {
+                if (p.owned[i].va == page_va && p.owned[i].pa == pa) {
                     allowed = p.owned[i].flags & (hal::kMapRead | hal::kMapWrite | hal::kMapExec);
                     break;
                 }
             }
         }
-        uint32_t prot = static_cast<uint32_t>(w.saved_prot) & allowed;
+        uint32_t prot = static_cast<uint32_t>(saved_prot) & allowed;
         if ((prot & hal::kMapWrite) != 0 && ((prot & hal::kMapExec) != 0 || g_pmm.ref_count(pa) > 1u)) {
             prot &= ~hal::kMapWrite;
         }
         if (prot != 0) {
-            (void)g_hal->aspace_map_page(p.aspace, w.page_va, pa, prot);
+            (void)g_hal->aspace_map_page(p.aspace, page_va, pa, prot);
             tlb_shootdown_broadcast(p.aspace);
         }
     }
-    w = DebugWatchSlot{};
 }
 
 void debug_drop(DebugTarget& d) {
@@ -412,17 +437,29 @@ int32_t debug_watch(Task& p, DebugTarget& d, const abi::Sqe& sqe) {
     debug_restore_watch(p, w);
     const uint32_t page_sz = g_boot->page_size;
     const hal::VirtAddr page_va = static_cast<hal::VirtAddr>(sqe.offset) & ~static_cast<hal::VirtAddr>(page_sz - 1u);
+    if (p.vm.shm_overlap(page_va, page_va + page_sz, page_sz) != nullptr) return abi::kErrPerm;
     hal::PhysAddr pa = 0;
     if (!debug_page(p, page_va, false, &pa) || pa == 0) return abi::kErrPerm;
-    uint32_t cur_prot = hal::kMapRead | hal::kMapWrite;
-    {
-        kern::SpinLockGuard mm_guard(p.mm_lock);
-        (void)g_hal->aspace_query_page(p.aspace, page_va, &pa, &cur_prot);
+    uint32_t base_prot = 0;
+    bool have_rw_watch = (kind == abi::kDebugWatchReadWrite);
+    for (const auto& o : d.watches) {
+        if (o.active && o.page_va == page_va) {
+            base_prot = o.saved_prot;
+            if (o.kind == abi::kDebugWatchReadWrite) have_rw_watch = true;
+        }
     }
-    const uint32_t base_prot = cur_prot & (hal::kMapRead | hal::kMapWrite | hal::kMapExec);
-    const uint32_t trap_prot = (kind == abi::kDebugWatchWrite)
-        ? (base_prot & ~hal::kMapWrite)
-        : hal::kMapProtNone; // Resident PROT_NONE traps both reads and writes without unmapping PA
+    if (base_prot == 0) {
+        uint32_t cur_prot = hal::kMapRead | hal::kMapWrite;
+        {
+            kern::SpinLockGuard mm_guard(p.mm_lock);
+            (void)g_hal->aspace_query_page(p.aspace, page_va, &pa, &cur_prot);
+        }
+        base_prot = cur_prot & (hal::kMapRead | hal::kMapWrite | hal::kMapExec);
+    }
+    const uint32_t trap_prot = have_rw_watch
+        ? hal::kMapProtNone // Resident PROT_NONE traps both reads and writes without unmapping PA
+        : (base_prot & ~hal::kMapWrite);
+    invalidate_pinned_rings(p, page_va, page_va + page_sz);
     {
         kern::SpinLockGuard mm_guard(p.mm_lock);
         if (!g_hal->aspace_map_page(p.aspace, page_va, pa, trap_prot)) return abi::kErrNotImpl;

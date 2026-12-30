@@ -122,10 +122,6 @@ void release_task_resources(Task& child) {
         if (claims.empty()) msi_set_masked(g_irq_lines[irq], true); // until the next claim
     }
     child.irqs.release();
-    {
-        kern::SpinLockGuard sg(g_shm_lock);
-        for (ShmObject& o : g_shm) o.allowed.remove(slot);
-    }
     if (!child.is_thread) {
         release_pci_bindings(child.id);
         close_task_fds(child);

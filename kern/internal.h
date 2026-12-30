@@ -622,6 +622,7 @@ struct Task {
     hal::AspaceId aspace;
     FdTable fds;
     ControllingTty ctty{}; // process leader only
+    uint32_t event_sets_owned = 0; // process leader only: count of live EventSets owned
     uint32_t ns; // entry of g_namespaces, 0 = only the global binds
     kern::PageArray owned;
     hal::VirtAddr pinned_ring_va;
@@ -1224,6 +1225,8 @@ extern uint32_t g_pc_users;
 extern bool g_pc_on;
 extern ServiceTable g_services;
 extern uint64_t g_ready_services;
+extern uint32_t g_vm_ioevent_total;
+bool vm_pa_has_ioevent(hal::PhysAddr pa);
 extern kern::Table<Pipe> g_pipes;
 extern size_t g_pipe_free_from;
 extern size_t g_pipe_pages;
@@ -1624,7 +1627,7 @@ inline PciDevice* find_pci_device(uint32_t bdf) {
     }
     return nullptr;
 }
-void shm_write_bytes(uint32_t shm_id, uint64_t offset, const void* src, size_t len);
+bool shm_write_bytes(uint32_t shm_id, uint64_t offset, const void* src, size_t len);
 int32_t emit_read_span(const abi::Sqe& sqe, const void* data, size_t rem, bool nul_terminate_shm = true);
 size_t resident_pages(const Task& p);
 int32_t emit_read_result(const abi::Sqe& sqe, const void* data, size_t data_len, bool nul_terminate_shm = true);

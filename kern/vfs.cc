@@ -225,6 +225,9 @@ int32_t copy_path_arg(kern::ByteBuf& out, uint64_t addr, uint64_t len) {
     if (len == 0 || len >= abi::kPathMax) return abi::kErrInval;
     if (!out.reserve(static_cast<size_t>(len))) return abi::kErrNoMem;
     if (!copy_from_user(out.data(), static_cast<hal::VirtAddr>(addr), static_cast<size_t>(len))) return abi::kErrPerm;
+    for (size_t i = 0; i < static_cast<size_t>(len); ++i) {
+        if (out.data()[i] == '\0') return abi::kErrInval;
+    }
     out.set_size(static_cast<size_t>(len));
     return abi::kErrOk;
 }
@@ -1660,12 +1663,13 @@ bool validate_shm_range(uint32_t shm_id, uint64_t offset, uint32_t len, uint64_t
     return validate_shm_range(shm_id, offset, len, out_cap, false);
 }
 
-void shm_write_bytes(uint32_t shm_id, uint64_t offset, const void* src, size_t len) {
+bool shm_write_bytes(uint32_t shm_id, uint64_t offset, const void* src, size_t len) {
+    if (len == 0) return true;
     bool is_cow = false;
     {
         kern::SpinLockGuard sg(g_shm_lock);
         const ShmObject* o = shm_obj_locked(shm_id);
-        if (!o || o->sealed) return;
+        if (!o || o->sealed) return false;
         is_cow = o->cow;
     }
     const size_t psz = g_boot->page_size;
@@ -1674,15 +1678,16 @@ void shm_write_bytes(uint32_t shm_id, uint64_t offset, const void* src, size_t l
     while (done < len) {
         const size_t cur = static_cast<size_t>(offset) + done, pg = cur / psz, pg_off = cur % psz;
         hal::PhysAddr pa = shm_page_pa(shm_id, pg);
-        if (pa == 0) break;
+        if (pa == 0) return false;
         if (is_cow && g_pmm.ref_count(pa) > 1u) {
-            if (shm_cow_break(shm_id, pg, &pa) <= 0 || pa == 0) break;
+            if (shm_cow_break(shm_id, pg, &pa) <= 0 || pa == 0) return false;
         }
         size_t chunk = psz - pg_off;
         if (chunk > len - done) chunk = len - done;
         g_hal->phys_write(pa + pg_off, bytes + done, chunk);
         done += chunk;
     }
+    return true;
 }
 
 // Copies bytes that already start at the read's file offset to the reader.
@@ -1694,12 +1699,12 @@ int32_t emit_read_span(const abi::Sqe& sqe, const void* data, size_t rem, bool n
         if (!validate_shm_range(shm_id, sqe.offset, sqe.len, nullptr, true)) {
             return abi::kErrInval;
         }
-        if (copy_len > 0) {
-            shm_write_bytes(shm_id, sqe.offset, ptr, copy_len);
+        if (copy_len > 0 && !shm_write_bytes(shm_id, sqe.offset, ptr, copy_len)) {
+            return abi::kErrNoMem;
         }
         if (nul_terminate_shm && copy_len < sqe.len) {
             const char nul = '\0';
-            shm_write_bytes(shm_id, sqe.offset + copy_len, &nul, 1);
+            if (!shm_write_bytes(shm_id, sqe.offset + copy_len, &nul, 1)) return abi::kErrNoMem;
         }
         return static_cast<int32_t>(copy_len);
     }
@@ -3198,7 +3203,11 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
             if (n == 0) break;
             if (shm) {
-                shm_write_bytes(shm_id, sqe.offset + done, tmp, n);
+                if (!shm_write_bytes(shm_id, sqe.offset + done, tmp, n)) {
+                    kern::SpinLockGuard klg(g_klog_lock);
+                    kcons_give_back_locked(n);
+                    return done > 0 ? static_cast<int32_t>(done) : abi::kErrNoMem;
+                }
             } else if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr + done), tmp, n)) {
                 kern::SpinLockGuard klg(g_klog_lock);
                 kcons_give_back_locked(n);
@@ -3223,13 +3232,14 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 n = klog_read(tmp, off + done, sqe.len - done < sizeof(tmp) ? sqe.len - done : sizeof(tmp));
             }
             if (n == 0) break;
-            if (shm) shm_write_bytes(shm_id, sqe.offset + done, tmp, n);
-            else if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr + done), tmp, n)) return abi::kErrPerm;
+            if (shm) {
+                if (!shm_write_bytes(shm_id, sqe.offset + done, tmp, n)) return done > 0 ? static_cast<int32_t>(done) : abi::kErrNoMem;
+            } else if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.addr + done), tmp, n)) return abi::kErrPerm;
             done += n;
         }
         if (shm && done < sqe.len) {
             const char nul = '\0';
-            shm_write_bytes(shm_id, sqe.offset + done, &nul, 1);
+            (void)shm_write_bytes(shm_id, sqe.offset + done, &nul, 1);
         }
         return static_cast<int32_t>(done);
     }
@@ -3253,7 +3263,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             size_t done = 0;
             while (done < rem) {
                 const size_t c = (rem - done > sizeof(kZeros)) ? sizeof(kZeros) : (rem - done);
-                shm_write_bytes(shm_id, sqe.offset + done, kZeros, c);
+                if (!shm_write_bytes(shm_id, sqe.offset + done, kZeros, c)) return done > 0 ? static_cast<int32_t>(done) : abi::kErrNoMem;
                 done += c;
             }
             return static_cast<int32_t>(rem);
@@ -3586,8 +3596,8 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         // What a blocked task waits for, to find a lost wakeup. The ids reveal layout and IPC: only for who may debug it.
         if (st == 'B' && may_inspect(t, process_of(target))) {
             static constexpr const char* kWaits[] = {"none", "pipe", "space", "task", "child", "futex", "service", "debug",
-                                                     "position", "swap", "vcpu"};
-            static_assert(sizeof(kWaits) / sizeof(kWaits[0]) == static_cast<size_t>(WaitOn::kVcpu) + 1u, "WaitOn names");
+                                                     "position", "swap", "vcpu", "eventset"};
+            static_assert(sizeof(kWaits) / sizeof(kWaits[0]) == static_cast<size_t>(WaitOn::kEventSet) + 1u, "WaitOn names");
             const auto kind = static_cast<size_t>(target->wait_kind);
             out.fmt(" wait=%s", kind < sizeof(kWaits) / sizeof(kWaits[0]) ? kWaits[kind] : "?"); // read without a lock
             if (kind != static_cast<size_t>(WaitOn::kNothing)) out.fmt(":%llu", static_cast<unsigned long long>(target->wait_id));
