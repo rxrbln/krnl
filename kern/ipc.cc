@@ -1445,12 +1445,12 @@ int32_t handle_event_set(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             ++batch_n;
             ++emitted;
             if (batch_n == 16u) {
+                const size_t pending_n = batch_n;
                 if (!flush_batch()) {
                     copy_err = true;
-                    for (uint32_t bi = 0; bi < batch_n; ++bi) push_requeue(batch_wids[bi]);
-                    batch_n = 0;
+                    for (size_t bi = 0; bi < pending_n; ++bi) push_requeue(batch_wids[bi]);
                 } else {
-                    for (uint32_t bi = 0; bi < 16u; ++bi) {
+                    for (size_t bi = 0; bi < pending_n; ++bi) {
                         EventWatch& bew = g_event_watches[batch_wids[bi] - 1u];
                         if ((bew.events & abi::kPollOneShot) != 0) bew.armed = 0;
                         else if ((bew.events & abi::kPollEdge) == 0) push_requeue(batch_wids[bi]);
@@ -2360,7 +2360,9 @@ static int32_t vm_register_ioevent(Task* t, uint32_t vm_id, const abi::VmIoEvent
     const uint32_t page_sz = g_boot->page_size;
     const hal::VirtAddr page_va = va & ~static_cast<hal::VirtAddr>(page_sz - 1u);
     const uint32_t page_off = static_cast<uint32_t>(va - page_va);
-    if (page_off + sizeof(uint32_t) > page_sz || page_va >= user_mmap_limit()) return abi::kErrInval;
+    if (page_off + sizeof(uint32_t) > page_sz ||
+        (g_vdso_va != 0 && page_va == g_vdso_va) ||
+        page_va >= g_boot->user_vbase + g_boot->user_vsize) return abi::kErrInval;
     if (process_of(t).vm.shm_overlap(page_va, page_va + page_sz, page_sz) != nullptr) return abi::kErrPerm;
 
     hal::PhysAddr pa = 0;

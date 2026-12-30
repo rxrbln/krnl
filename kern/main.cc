@@ -1788,6 +1788,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     t.uid = parent ? parent->uid : 0;
     t.gid = parent ? parent->gid : 0;
     t.exit_code = 0;
+    t.event_sets_owned = 0;
     t.stopped = 0;
     t.blocked_svc_idx = -1;
     t.blocked_req_id = 0;

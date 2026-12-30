@@ -1289,6 +1289,7 @@ void reap_task(Task& child) {
     const uint32_t slot = child.slot;
     end_hold(child);
     release_task_resources(child);
+    child.event_sets_owned = 0;
     child.debug = 0;
     child.debug_event.kind = 0;
     child.cpu_probe_restore = false;
@@ -1812,6 +1813,7 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     t.uid = parent ? parent->uid : 0u;
     t.gid = parent ? parent->gid : 0u;
     t.exit_code = 0;
+    t.event_sets_owned = 0;
     t.stopped = 0;
     t.blocked_svc_idx = -1;
     t.blocked_req_id = 0;
@@ -2158,7 +2160,7 @@ bool deliver_fault_signal(Task& t, hal::Word cause, hal::VirtAddr fault_addr, bo
         t.in_signal = true;
         g_hal->ctx_set_tls(&t.ctx, g_hal->ctx_get_tls(&t.saved_sig_ctx));
     }
-    if (prev_as != hal::kInvalidAspace && t.aspace != prev_as) g_hal->aspace_switch(prev_as);
+    if (t.aspace != prev_as) g_hal->aspace_switch(prev_as != hal::kInvalidAspace ? prev_as : 0);
     return ok;
 }
 
@@ -2221,7 +2223,7 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
             }
         }
         g_hal->ctx_set_tls(&t.ctx, g_hal->ctx_get_tls(&t.saved_sig_ctx));
-        if (prev_as != hal::kInvalidAspace && t.aspace != prev_as) g_hal->aspace_switch(prev_as);
+        if (t.aspace != prev_as) g_hal->aspace_switch(prev_as != hal::kInvalidAspace ? prev_as : 0);
         if (t.state == TaskState::kBlocked) {
             t.blocked_pipe_idx = -1;
             t.blocked_space_svc1 = 0;
@@ -2484,6 +2486,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.uid = parent->uid;
     child.gid = parent->gid;
     child.fds.release();
+    child.event_sets_owned = 0;
     child.exit_code = 0;
     child.stopped = 0;
     child.blocked_svc_idx = -1;
@@ -2555,16 +2558,17 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
         const uint32_t mflags = base_flags != 0
                                     ? static_cast<uint32_t>(base_flags)
                                     : static_cast<uint32_t>(hal::kMapRead | hal::kMapWrite);
+        const bool is_ioevent = !is_shared && (mflags & hal::kMapWrite) != 0 && vm_pa_has_ioevent(pa);
 #ifdef __sparc__
         // SPARCv9 hardware register-window spills write directly to the user stack at TL=1;
         // eagerly copy stack pages on fork() while keeping all data/heap/BSS pages zero-copy CoW.
-        const bool is_ring_page = (va == ring_pg0 || va == ring_pg1 ||
+        const bool is_ring_page = (va == ring_pg0 || va == ring_pg1 || is_ioevent ||
                                    va >= g_boot->user_vbase + g_boot->user_vsize - 4u * page_sz);
 #else
-        const bool is_ring_page = (va == ring_pg0 || va == ring_pg1);
+        const bool is_ring_page = (va == ring_pg0 || va == ring_pg1 || is_ioevent);
 #endif
         if (is_ring_page) {
-            // Eagerly copy only the IoRing page(s) so kernel CQE writes for parent & child stay isolated.
+            // Eagerly copy IoRing and ioevent-pinned page(s) so kernel/guest writes stay isolated.
             const hal::PhysAddr cpa = g_pmm.alloc_page(kern::PageUse::kUser);
             if (cpa == 0) {
                 reap_task(child);
@@ -2582,7 +2586,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
                 return fork_failed("map ring page", *parent);
             }
             // If parent's ring page was CoW from an earlier fork, break CoW for parent now.
-            if ((parent->owned[i].flags & kPageFlagCow) != 0) {
+            if (!is_ioevent && (parent->owned[i].flags & kPageFlagCow) != 0) {
                 if (g_pmm.ref_count(pa) <= 1) {
                     {
                         kern::SpinLockGuard mm_guard(parent->mm_lock);
@@ -2707,23 +2711,34 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
                     uint32_t pflags = 0;
                     if (g_hal->aspace_map_huge && (va & (kHugePageSize - 1u)) == 0 && scan_hi - va >= kHugePageSize &&
                         g_hal->aspace_query_page(parent->aspace, va, &pa, &pflags) && (pflags & hal::kMapHuge) != 0 && pa != 0) {
-                        size_t retained = 0;
-                        for (; retained < kHugePages; ++retained) {
-                            if (!g_pmm.retain_page(pa + static_cast<hal::PhysAddr>(retained) * page_sz)) break;
+                        bool huge_has_ioevent = false;
+                        if (make_cow && __atomic_load_n(&g_vm_ioevent_total, __ATOMIC_ACQUIRE) != 0u) {
+                            for (size_t sp = 0; sp < kHugePages; ++sp) {
+                                if (vm_pa_has_ioevent(pa + static_cast<hal::PhysAddr>(sp) * page_sz)) {
+                                    huge_has_ioevent = true;
+                                    break;
+                                }
+                            }
                         }
-                        if (retained < kHugePages) {
-                            for (size_t u = 0; u < retained; ++u) g_pmm.free_page(pa + static_cast<hal::PhysAddr>(u) * page_sz);
-                            clone_err = "mapped huge page";
-                            break;
+                        if (!huge_has_ioevent) {
+                            size_t retained = 0;
+                            for (; retained < kHugePages; ++retained) {
+                                if (!g_pmm.retain_page(pa + static_cast<hal::PhysAddr>(retained) * page_sz)) break;
+                            }
+                            if (retained < kHugePages) {
+                                for (size_t u = 0; u < retained; ++u) g_pmm.free_page(pa + static_cast<hal::PhysAddr>(u) * page_sz);
+                                clone_err = "mapped huge page";
+                                break;
+                            }
+                            if (!g_hal->aspace_map_huge(aspace, va, pa, hw_flags)) {
+                                for (size_t u = 0; u < kHugePages; ++u) g_pmm.free_page(pa + static_cast<hal::PhysAddr>(u) * page_sz);
+                                clone_err = "map mapped huge page";
+                                break;
+                            }
+                            if (make_cow) g_hal->aspace_map_huge(parent->aspace, va, pa, hw_flags);
+                            va += kHugePageSize;
+                            continue;
                         }
-                        if (!g_hal->aspace_map_huge(aspace, va, pa, hw_flags)) {
-                            for (size_t u = 0; u < kHugePages; ++u) g_pmm.free_page(pa + static_cast<hal::PhysAddr>(u) * page_sz);
-                            clone_err = "map mapped huge page";
-                            break;
-                        }
-                        if (make_cow) g_hal->aspace_map_huge(parent->aspace, va, pa, hw_flags);
-                        va += kHugePageSize;
-                        continue;
                     }
                     if (g_hal->aspace_query_page(parent->aspace, va, &pa, nullptr) && pa != 0) {
                         if (make_cow && vm_pa_has_ioevent(pa)) {
@@ -2750,8 +2765,9 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
                                 clone_err = "map mapped page";
                                 break;
                             }
-                            if (make_cow) {
-                                g_hal->aspace_map_page(parent->aspace, va, pa, hw_flags);
+                            if (make_cow && !g_hal->aspace_map_page(parent->aspace, va, pa, hw_flags)) {
+                                clone_err = "cow mapped page";
+                                break;
                             }
                         }
                     }
@@ -3217,6 +3233,7 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
     uint32_t done = 0;
     bool retry_in_place = false;
     bool need_sched = false;
+    bool ring_committed = false;
 
     while (done < avail && (cq_t - hdr.cq_head) < abi::kRingCapacity) {
         abi::Sqe sqe{};
@@ -3312,14 +3329,14 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
                     // kVm SQE already executed: commit the computed CQE under g_kern_lock instead of re-executing.
                     kern_lock_acquire();
                     (void)copy_to_user(cqe_va, &cqe, sizeof(cqe));
-                    const uint32_t next_sq_h = sq_h + 1u;
-                    const uint32_t next_cq_t = cq_t + 1u;
-                    (void)copy_to_user(ring_va + offsetof(abi::IoRing, sq_head), &next_sq_h, sizeof(next_sq_h));
-                    (void)copy_to_user(ring_va + offsetof(abi::IoRing, cq_tail), &next_cq_t, sizeof(next_cq_t));
+                    ++sq_h;
+                    ++cq_t;
+                    ++done;
+                    (void)copy_to_user(ring_va + offsetof(abi::IoRing, sq_head), &sq_h, sizeof(sq_h));
+                    (void)copy_to_user(ring_va + offsetof(abi::IoRing, cq_tail), &cq_t, sizeof(cq_t));
                     if (sqe.opcode < kPerfOpMax) __atomic_fetch_add(&g_perf_opcodes[sqe.opcode], 1u, __ATOMIC_RELAXED);
                     kern_lock_release();
-                    out_ret = static_cast<intptr_t>(done + 1u);
-                    return true;
+                    ring_committed = true;
                 }
                 break;
             }
@@ -3332,7 +3349,7 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
     }
 
     if (done == 0u && !retry_in_place) return false;
-    if (done > 0u) {
+    if (done > 0u && !ring_committed) {
         if (k_ring != nullptr) {
             k_ring->sq_head = sq_h;
             k_ring->cq_tail = cq_t;
