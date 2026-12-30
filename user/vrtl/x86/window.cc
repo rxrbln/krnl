@@ -111,10 +111,14 @@ bool Window::open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t sur
     _surf_w = _gpu_scale ? surf_w : width;
     _surf_h = _gpu_scale ? surf_h : height;
     _surf_fmt = filter_active ? abi::Fmt2d::kXrgb8888 : _req_fmt;
-    _surface = _drm.create(_surf_fmt, _surf_w, _surf_h);
+    const uint32_t surf_flags = (_pipe_filter.ready() && _session >= 0 && (_drm.caps & abi::kDrmCapPipeHw) != 0)
+                                    ? abi::kGemFlagVram : 0u;
+    _surface = _drm.create(_surf_fmt, _surf_w, _surf_h, 0, surf_flags);
+    if (!_surface && surf_flags != 0u) _surface = _drm.create(_surf_fmt, _surf_w, _surf_h);
     if (!_surface && _surf_fmt != abi::Fmt2d::kXrgb8888) {
         _surf_fmt = abi::Fmt2d::kXrgb8888;
-        _surface = _drm.create(_surf_fmt, _surf_w, _surf_h);
+        _surface = _drm.create(_surf_fmt, _surf_w, _surf_h, 0, surf_flags);
+        if (!_surface && surf_flags != 0u) _surface = _drm.create(_surf_fmt, _surf_w, _surf_h);
     }
     if (!_surface) return false;
     _fresh = true, _shown_stale = false, _full_streak = 0;
@@ -252,8 +256,9 @@ bool Window::draw(const Picture& p, const DirtyMask& dirty) {
         const uint32_t dy = dy0 < h ? dy0 : h, dy1 = dy1_raw < h ? dy1_raw : h, dh = dy1 > dy ? dy1 - dy : 0u;
         if (!dh) return true;
         const uint32_t dst_handle = _window ? _surface : abi::kDrmHandleScanout;
+        const bool clear_dst = (dy == 0u && dh == h);
         if (!_pipe_filter.emit(_drm, dst_handle, src_tex, p.width, p.height,
-                               x, y0, w, h, x, y0 + dy, w, dh, _filter_frame++))
+                               x, y0, w, h, x, y0 + dy, w, dh, _filter_frame++, clear_dst))
             return false;
         if (_window) return _drm.submit() == 0 && request(abi::WmOp::kCommit) == 0;
         _drm.begin(abi::GpuCmdOp::kPresent);

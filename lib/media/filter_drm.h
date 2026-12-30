@@ -81,8 +81,12 @@ inline bool compile_filter_ir(const FilterSpec& spec, CompiledFilterIr& out, boo
             return false;
         }
         glsl::Shader dummy_fs;
-        const char* dummy_src = filter_fs_glsl(FilterKind::Nearest);
-        if (!glsl::compile(Stage::kFragment, dummy_src, std::strlen(dummy_src), vopt, dummy_fs)) {
+        static constexpr char kDummyFs[] =
+            "#version 330 core\n"
+            "in vec4 v_coord;\n"
+            "out vec4 frag_color;\n"
+            "void main() { frag_color = v_coord; }\n";
+        if (!glsl::compile(Stage::kFragment, kDummyFs, sizeof(kDummyFs) - 1u, vopt, dummy_fs)) {
             out.error = "passthrough FS compile failed";
             return false;
         }
@@ -479,11 +483,13 @@ public:
 
     // Emits GPU/JIT filter commands from src_tex_handle (kGemFlagTexture) into dst_handle
     // (kDrmHandleScanout, kGemFlag2d window BO, or kGemFlagTexture). Caller submits via drm.submit().
+    // Set clear_dst=true when the opaque filter draw overwrites the entire clip rect so tile-based
+    // GPUs skip reading back prior frame pixels from memory before shading.
     bool emit(usr::Drm2d& drm, uint32_t dst_handle, uint32_t src_tex_handle,
               uint32_t src_w, uint32_t src_h,
               uint32_t dst_x, uint32_t dst_y, uint32_t dst_w, uint32_t dst_h,
               uint32_t clip_x, uint32_t clip_y, uint32_t clip_w, uint32_t clip_h,
-              uint32_t frame_index = 0) {
+              uint32_t frame_index = 0, bool clear_dst = false) {
         if (!ready_ || !src_tex_handle || !src_w || !src_h || !dst_w || !dst_h || !clip_w || !clip_h) return false;
         auto f32 = [](float v) -> uint32_t { uint32_t u = 0; std::memcpy(&u, &v, 4); return u; };
         auto put_cb = [&](uint32_t stage, uint32_t binding, const FilterParams& fp) {
@@ -554,7 +560,7 @@ public:
                                              clip_x, clip_y, clip_w, clip_h, dst_x, dst_y, src_w, src_h);
         if (!spec_.has_params && (spec_.kind == FilterKind::CustomGlsl || spec_.kind == FilterKind::CustomSpirv))
             fp.p3 = static_cast<float>(frame_index);
-        if (drm.room() < 160u && drm.submit() != 0) return false;
+        if (drm.room() < 256u && drm.submit() != 0) return false;
 
         drm.begin(abi::GpuCmdOp::kPipeBindShaders);
         drm.put(vs_id_, fs_id_);
@@ -577,6 +583,11 @@ public:
                 static_cast<uint32_t>(abi::PipeBlendFactor::kOne), static_cast<uint32_t>(abi::PipeBlendFactor::kZero),
                 static_cast<uint32_t>(abi::PipeBlendEq::kAdd), 0xFu);
         drm.end();
+        if (clear_dst && (drm.caps & abi::kDrmCapPipeHw) != 0) {
+            drm.begin(abi::GpuCmdOp::kPipeClear);
+            drm.put(abi::kPipeClearColor, f32(0.0f), f32(0.0f), f32(0.0f), f32(1.0f), f32(1.0f), 0u);
+            drm.end();
+        }
         drm.begin(abi::GpuCmdOp::kPipeSetDepthStencil);
         drm.put(0u, static_cast<uint32_t>(abi::PipeCompare::kAlways),
                 0u, 0u, 0u, 0u, 0u, 0u, 0u,

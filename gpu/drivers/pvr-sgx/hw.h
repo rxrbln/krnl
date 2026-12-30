@@ -68,7 +68,12 @@ inline bool poll_reg(const HwEnv& e, uint32_t off, uint32_t mask, uint32_t val,
             return false;
         }
         ++spins;
-        if (spins >= spin_max) e.sleep_us(50u);
+        if (spins >= spin_max) {
+            // Escalate from short spin-poll to 1 ms kernel yield once wait exceeds 1 ms
+            // so single-core CPUs don't starve client threads while waiting on long 3D passes.
+            const uint32_t us = (e.now_us && (e.time_us() - start) >= 1000u) ? 1000u : 50u;
+            e.sleep_us(us);
+        }
     }
 }
 
@@ -832,7 +837,10 @@ inline int wait_event_oom(const HwEnv& e, uint32_t ev, uint32_t timeout_us) {
             return -1;
         }
         ++spins;
-        if (spins >= kEventSpinMax) e.sleep_us(50u);
+        if (spins >= kEventSpinMax) {
+            const uint32_t us = (e.now_us && (e.time_us() - start) >= 1000u) ? 1000u : 50u;
+            e.sleep_us(us);
+        }
     }
 }
 

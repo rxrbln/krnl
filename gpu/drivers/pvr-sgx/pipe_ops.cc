@@ -148,11 +148,14 @@ Result Pipe::clear(fb::FbDev* display, const P::State& st, const P::Clear& op) {
             // pass_clear_scissored_ prevents later unscissored draws from widening RENDBOX.
             const uint32_t vpw = static_cast<uint32_t>(st.vp.w < 0.0f ? -st.vp.w : st.vp.w);
             const uint32_t vph = static_cast<uint32_t>(st.vp.h < 0.0f ? -st.vp.h : st.vp.h);
-            // Accept sub-rect scissored clear ONLY for bottom-left window viewport clears
-            // (e.g. tyr-glquake 800x600 on 1600x768 -> x=0, y=168..768) where no draw touches outside.
+            const bool tile_aligned = ((sc.x | sc.y | sc.w | sc.h) & 15u) == 0u &&
+                                      sc.w > 0u && sc.h > 0u &&
+                                      sc.x + sc.w <= c.width && sc.y + sc.h <= c.height;
+            // Accept sub-rect scissored clear when all 4 edges are 16px tile-aligned (RENDBOX is
+            // pixel-exact), or for bottom-left window viewport clears where no draw touches outside.
             const bool win_vp_clear = (sc.x == 0u) && (sc.y + sc.h == c.height) &&
                                       ((sc.w & 15u) == 0u) && vpw == sc.w && vph == sc.h;
-            if (clear_stn || !win_vp_clear) {
+            if (clear_stn || (!tile_aligned && !win_vp_clear)) {
                 return Result::kDeclined;
             }
             clear_sc_en = true;
@@ -720,9 +723,9 @@ bool Pipe::flush(fb::FbDev* display, bool slice_end) {
             }
             return gpu::sw::sw_pipe_clear(nullptr, UINT64_MAX, deferred_clear_st_, deferred_clear_op_);
         }
-        return execute_pass();
+        return execute_pass(false, false, true);
     }
-    if (!execute_pass()) return false;
+    if (!execute_pass(false, false, slice_end)) return false;
     return slice_end ? true : complete_pending_3d(true, 1u << 3);
 }
 
@@ -805,7 +808,7 @@ bool Pipe::resolve(fb::FbDev* display, uintptr_t start, uint64_t bytes) {
         if (!complete_pending_3d(true, 1u << 2)) return false;
     }
     if (resident_valid_ && overlaps_mem(resident_color_.mem, start, bytes)) {
-        const bool copied = dev_->core().transfer_copy && complete_pending_3d(true, 1u << 5) && copy_target_to_display();
+        const bool copied = dev_->copy_ready() && complete_pending_3d(true, 1u << 5) && copy_target_to_display();
         if (!copied && !copy_target_to_host()) return false;
         if (last_presented_valid_ && overlaps_mem(last_presented_color_.mem, start, bytes)) {
             last_presented_valid_ = false;
