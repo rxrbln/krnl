@@ -162,6 +162,32 @@ enum class OpCode : uint8_t {
     kBindMount   = 78, // op_flags = BindMountOp. Shell namespace inherited across fork/spawn.
     kUname       = 79, // flags 0: read SystemName, 1: set the node name from addr/len (root)
     kShmClone    = 80, // CoW-clones an existing SHM object (handle = src_shm_id) sharing present pages -> new shm_id
+    kDmaRing     = 81, // DMA controllers that the devices of a chip share: handle = the channel's IRQ, which the caller has claimed,
+                       // op_flags = DmaRingOp
+};
+
+enum DmaRingOp : uint32_t {
+    kDmaRingOpen  = 0, // addr/len = DmaRing -> 0; kErrBusy if it is open
+    kDmaRingClose = 1, // the end of the process does it, too -> 0
+};
+
+enum DmaRingFlags : uint32_t {
+    kDmaRingWidth      = 3,      // log2 of the bytes that the device takes or gives at a time
+    kDmaRingFromDevice = 1 << 2, // else to the device
+};
+
+// A ring in contiguous memory (kShmDma) that the caller has mapped, cached or not. The channel goes round without end, with an interrupt
+// after each part; who is too slow loses parts. The kernel owns the channel.
+struct DmaRing {
+    uint32_t shm, flags;
+    uint32_t offset, part, parts; // of the ring in the memory, the bytes of a part, how many
+    uint32_t state;               // offset of a DmaRingState, which each interrupt brings up to date
+};
+
+struct DmaRingState {
+    uint32_t done;   // parts since the ring was opened
+    uint32_t errors; // of the controller; they stop the channel
+    uint64_t time;   // of the last interrupt, in ticks of the timer
 };
 
 enum EventSetOp : uint32_t {
@@ -431,6 +457,7 @@ enum ConsoleDevKind : uint32_t {
     kConsoleAppleS5lMmio   = 11, // Apple Silicon Samsung S5L-derived UART (apple,s5l-uart)
     kConsoleIngenicMmio    = 12, // Ingenic JZ47xx UART: 16550 with 32-bit registers, reg-shift=2; FCR bit 4 keeps it running
     kConsoleBcmAuxMmio     = 13, // Mini UART of the BCM2835 to BCM2711: as kConsoleDwApbMmio, IER bit 2 lets its interrupts out
+    kConsoleBfinUart       = 14, // on-chip UART of an ADSP-BF5xx Blackfin
 };
 
 inline constexpr uint32_t kConsoleScreenKeyboard = 1u << 0;

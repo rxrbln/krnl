@@ -687,7 +687,7 @@ void append_platform_report(abi::IoRing& ring, Registry& reg, Report& report) {
         ModInfo* m = reg.match_str(BusKind::kDt, compat, usr::cstr_len(compat));
         int32_t pid = m ? find_driver_pid(ring, m->name) : -1;
         const bool sensors = m && usr::str_eq(m->role, "hwmon") && m->spawned_pid <= 0; // once
-        if (m && pid <= 0 && m->auto_bind && (sensors || usr::str_eq(m->role, "i2c"))) {
+        if (m && pid <= 0 && m->auto_bind && (sensors || usr::str_eq(m->role, "i2c") || usr::str_eq(m->role, "spi"))) {
             pid = spawn_driver_proc(ring, nullptr, m->name, true, 0, m->caps);
             m->spawned_pid = pid;
             if (pid > 0 && resume_driver(ring, pid) != abi::kErrOk) {

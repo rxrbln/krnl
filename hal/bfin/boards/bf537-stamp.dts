@@ -1,0 +1,35 @@
+// ADSP-BF537 STAMP
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/include/ "bf537.dtsi"
+
+/ {
+    model = "ADSP-BF537 STAMP";
+    compatible = "adi,bf537-stamp", "adi,bf537";
+
+    chosen {
+        stdout-path = "serial0";
+    };
+};
+
+&clkin {
+    clock-frequency = <25000000>;
+};
+
+&memory {
+    reg = <0x00000000 0x04000000>;
+};
+
+&uart0 {
+    current-speed = <57600>;
+    status = "okay";
+};
+
+&rtc {
+    status = "okay";
+};
+
+&twi {
+    status = "okay";
+};

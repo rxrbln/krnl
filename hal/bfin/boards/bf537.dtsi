@@ -1,0 +1,98 @@
+// Devices of the ADSP-BF534 and BF537 (the BF536 lacks memory that the kernel uses). A board (bf537-*.dts) switches on those that it connects.
+// adi,pins: port (0 to 2: F, G, H), the pins of it that a device needs, and the bits of the multiplexer to set for them
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+/ {
+    #address-cells = <1>;
+    #size-cells = <1>;
+    interrupt-parent = <&sic>;
+
+    aliases {
+        serial0 = &uart0;
+        serial1 = &uart1;
+    };
+
+    clkin: clkin {
+        compatible = "fixed-clock";
+        #clock-cells = <0>;
+    };
+
+    memory: memory@0 {
+        device_type = "memory";
+        reg = <0x00000000 0>;
+    };
+
+    sic: interrupt-controller@ffc00100 {
+        compatible = "adi,bfin-sic";
+        reg = <0xffc00100 0x100>;
+        interrupt-controller;
+        #interrupt-cells = <1>;
+    };
+
+    rtc: rtc@ffc00300 {
+        compatible = "adi,bfin-rtc";
+        reg = <0xffc00300 0x100>;
+        interrupts = <3>;
+        status = "disabled";
+    };
+
+    // interrupts: that of the receiving DMA channel, the sending one has the next number
+    uart0: serial@ffc00400 {
+        compatible = "adi,bfin-uart";
+        reg = <0xffc00400 0x100>;
+        interrupts = <11>;
+        adi,pins = <0 0x0003 0>;
+        status = "disabled";
+    };
+
+    spi: spi@ffc00500 {
+        compatible = "adi,bfin-spi";
+        reg = <0xffc00500 0x100>;
+        interrupts = <10>;
+        #address-cells = <1>;
+        #size-cells = <0>;
+        adi,pins = <0 0x3800 0>;
+        status = "disabled";
+    };
+
+    gpio: gpio@ffc00700 {
+        compatible = "adi,bfin-gpio";
+        reg = <0xffc00700 0x100>, <0xffc01500 0x100>, <0xffc01700 0x100>;
+        gpio-controller;
+        #gpio-cells = <2>;
+    };
+
+    sport0: sport@ffc00800 { // port J, which has no other use but for its second data lines
+        compatible = "adi,bfin-sport";
+        reg = <0xffc00800 0x100>;
+        interrupts = <5>;
+        status = "disabled";
+    };
+
+    sport1: sport@ffc00900 {
+        compatible = "adi,bfin-sport";
+        reg = <0xffc00900 0x100>;
+        interrupts = <7>;
+        adi,pins = <1 0xff00 0x0e00>;
+        status = "disabled";
+    };
+
+    twi: i2c@ffc01400 {
+        compatible = "adi,bfin-twi";
+        reg = <0xffc01400 0x100>;
+        interrupts = <9>;
+        clock-frequency = <100000>;
+        #address-cells = <1>;
+        #size-cells = <0>;
+        status = "disabled";
+    };
+
+    uart1: serial@ffc02000 {
+        compatible = "adi,bfin-uart";
+        reg = <0xffc02000 0x100>;
+        interrupts = <13>;
+        adi,pins = <0 0x000c 0>;
+        status = "disabled";
+    };
+};

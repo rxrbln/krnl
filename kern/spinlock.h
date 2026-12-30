@@ -9,6 +9,10 @@
 
 namespace kern {
 
+#if defined(__bfin__)
+extern "C" void hal_relax(); // the kernel of both cores runs on one of them, in turns
+#endif
+
 inline void cpu_relax() {
 #if defined(__x86_64__) || defined(__i386__)
     asm volatile("pause" ::: "memory");
@@ -16,6 +20,8 @@ inline void cpu_relax() {
     asm volatile("yield" ::: "memory");
 #elif defined(__riscv)
     asm volatile(".4byte 0x0100000F" ::: "memory"); // pause (Zihintpause), a fence without effect elsewhere
+#elif defined(__bfin__)
+    hal_relax();
 #else
     asm volatile("" ::: "memory");
 #endif

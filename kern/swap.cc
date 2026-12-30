@@ -104,9 +104,11 @@ struct SwapArea {
 
 SwapArea g_swap;
 
+bool swap_on() { return kHasSwap && g_swap.active; }
+
 // The slot of the area that an entry has, kLostSlot if it is of another area or lost with one
 uint32_t live_slot(const kern::SwapEntry& e) {
-    return g_swap.active && e.gen == g_swap.gen && e.slot >= 1u && e.slot <= g_swap.total_slots ? e.slot : kLostSlot;
+    return swap_on() && e.gen == g_swap.gen && e.slot >= 1u && e.slot <= g_swap.total_slots ? e.slot : kLostSlot;
 }
 
 // 0 without an entry at va
@@ -147,14 +149,14 @@ bool page_of_call(const Task& p, hal::VirtAddr va, uint32_t page_sz) {
 }
 
 ServiceEndpoint* swap_service() {
-    if (!g_swap.active || g_swap.svc_idx >= g_services.size()) return nullptr;
+    if (!swap_on() || g_swap.svc_idx >= g_services.size()) return nullptr;
     ServiceEndpoint& svc = g_services[g_swap.svc_idx];
     if (!svc.active || svc.epoch != g_swap.svc_epoch) return nullptr;
     return &svc;
 }
 
 uint32_t swap_alloc_slot() {
-    if (!g_swap.active || g_swap.used_slots >= g_swap.total_slots) return 0;
+    if (!swap_on() || g_swap.used_slots >= g_swap.total_slots) return 0;
     const uint32_t n = g_swap.total_slots;
     uint32_t idx = g_swap.alloc_hint;
     if (idx < 1u || idx > n) idx = 1u;
@@ -278,7 +280,7 @@ size_t mark_swapped_lost() {
 }
 
 void swap_finish_teardown() {
-    if (!g_swap.active) return;
+    if (!swap_on()) return;
     char lbl[64]{};
     const char* src_lbl = swap_label();
     size_t li = 0;
@@ -473,7 +475,7 @@ void probe_reply(int32_t status) {
 }
 
 void swap_pump() {
-    if (!g_swap.active || g_swap.probing || g_swap.detached) return;
+    if (!swap_on() || g_swap.probing || g_swap.detached) return;
 
     // 1. Service any pending demand fault-ins first.
     if (g_swap.in_after_out && !g_swap.out_busy) g_swap.in_after_out = false;
@@ -553,12 +555,12 @@ size_t swap_low_watermark() {
 } // namespace
 
 void swap_slot_retain(uint32_t slot) {
-    if (!g_swap.active || slot == 0 || slot > g_swap.total_slots) return;
+    if (!swap_on() || slot == 0 || slot > g_swap.total_slots) return;
     if (g_swap.slot_refs[slot] < 0xFFFFu) ++g_swap.slot_refs[slot];
 }
 
 void swap_slot_release(uint32_t slot) {
-    if (!g_swap.active || slot == 0 || slot > g_swap.total_slots) return;
+    if (!swap_on() || slot == 0 || slot > g_swap.total_slots) return;
     if (g_swap.slot_refs[slot] == 0 || g_swap.slot_refs[slot] == 0xFFFFu) return;
     if (--g_swap.slot_refs[slot] == 0) {
         if (g_swap.used_slots > 0) --g_swap.used_slots;
@@ -641,7 +643,7 @@ bool swap_clone_vmas(Task& parent, Task& child) {
 }
 
 bool swap_try_reclaim_one(Task* locked_mm) {
-    if (!g_swap.active || g_swap.stopping || g_swap.out_busy || g_swap.detached) return false;
+    if (!swap_on() || g_swap.stopping || g_swap.out_busy || g_swap.detached) return false;
     if (g_swap.used_slots >= g_swap.total_slots) return false;
     if (!g_hal || !g_hal->aspace_query_page) return false;
     ServiceEndpoint* svc = swap_service();
@@ -743,13 +745,13 @@ bool swap_try_reclaim_one(Task* locked_mm) {
 }
 
 void swap_maybe_reclaim(Task* locked_mm) {
-    if (!g_swap.active || g_swap.stopping || g_swap.out_busy || g_swap.detached) return;
+    if (!swap_on() || g_swap.stopping || g_swap.out_busy || g_swap.detached) return;
     if (g_pmm.free_for_programs() >= swap_low_watermark()) return;
     (void)swap_try_reclaim_one(locked_mm);
 }
 
 bool swap_begin_fault_in(Task* t, hal::VirtAddr page_va) {
-    if (!t || !g_swap.active || slot_at(process_of(t).vm, page_va) == kLostSlot) return false;
+    if (!t || !swap_on() || slot_at(process_of(t).vm, page_va) == kLostSlot) return false;
     t->swap_wait_va = page_va;
     t->swap_wait_err = false;
     t->wait_on(WaitOn::kSwap, kSwapWaitFault);
@@ -768,7 +770,7 @@ bool swap_may_wait(const Task& process) {
 
 // no_page: an allocation for it failed already, also above the emergency reserve (the allocator keeps reserves of its own)
 bool swap_should_throttle(const Task* t, bool no_page) {
-    if (!t || !g_swap.active || g_swap.stopping || g_swap.detached) return false;
+    if (!t || !swap_on() || g_swap.stopping || g_swap.detached) return false;
     if (g_swap.used_slots >= g_swap.total_slots && !g_swap.out_busy) return false;
     if (!swap_may_wait(process_of(t))) return false;
     return no_page || g_pmm.free_for_programs() < kSwapEmergencyReserve;
@@ -777,7 +779,7 @@ bool swap_should_throttle(const Task* t, bool no_page) {
 // Waits hold g_kern_lock only (fault entry, or ring dispatch between two calls), which schedule_next() gives up: the
 // reply of the swap-out from the backing server takes that lock. No wait while a copy runs (swap_copy_missed()).
 bool swap_wait_reclaim(Task* t) {
-    if (!t || !g_swap.active || g_swap.stopping || g_swap.detached) return false;
+    if (!t || !swap_on() || g_swap.stopping || g_swap.detached) return false;
     if (!g_swap.out_busy && swap_try_reclaim_one()) return false; // reclaimed synchronously; retry immediately
     if (!g_swap.out_busy) return false; // nothing swappable left
     t->wait_on(WaitOn::kSwap, kSwapWaitReclaim);
@@ -800,7 +802,7 @@ bool swap_await_operands(Task* t, hal::VirtAddr ring, abi::Sqe& sqe) {
         return true;
     }
     t->swap_wait_nomem = false;
-    if (!g_swap.active || !g_hal->aspace_query_page) return false;
+    if (!swap_on() || !g_hal->aspace_query_page) return false;
     swap_leave_call();
     const auto op = static_cast<abi::OpCode>(sqe.opcode);
     if ((op == abi::OpCode::kRead || op == abi::OpCode::kWrite) && (sqe.flags & abi::kSqeFlagShm) == 0 && sqe.len > kMaxCopy) sqe.len = kMaxCopy;
@@ -882,7 +884,7 @@ bool swap_wait_page_memory(Task* t) {
 }
 
 bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner) {
-    if (!g_swap.active || req_id == 0) return false;
+    if (!swap_on() || req_id == 0) return false;
     if (caller_owner != kReqOwnerAny && caller_owner != g_swap.owner_task_idx) return false;
     if (g_swap.probing) {
         if (!g_swap.in_busy || req_id != g_swap.in_req_id) return false;
@@ -997,7 +999,7 @@ bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner) {
 }
 
 void swap_on_service_close(uint32_t svc_idx) {
-    if (!g_swap.active || g_swap.svc_idx != svc_idx) return;
+    if (!swap_on() || g_swap.svc_idx != svc_idx) return;
     if (g_swap.probing) { // a successor that ends during the check leaves the area detached
         probe_finish(g_swap.reattaching ? abi::kErrReset : abi::kErrIo);
         return;
@@ -1064,21 +1066,23 @@ bool swap_deadline_over(Task& t) {
     return true;
 }
 
-bool swap_out_running() { return g_swap.active && g_swap.out_busy; }
+bool swap_out_running() { return swap_on() && g_swap.out_busy; }
 
 bool swap_has_pending_io() {
-    return g_swap.active && (g_swap.in_busy || g_swap.out_busy);
+    return swap_on() && (g_swap.in_busy || g_swap.out_busy);
 }
 
 size_t swap_free_slots() {
-    if (!g_swap.active || g_swap.stopping || g_swap.detached || g_swap.total_slots <= g_swap.used_slots) return 0u;
+    if (!swap_on() || g_swap.stopping || g_swap.detached || g_swap.total_slots <= g_swap.used_slots) return 0u;
     return static_cast<size_t>(g_swap.total_slots - g_swap.used_slots);
 }
 
 int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    if constexpr (!kHasSwap) return abi::kErrNotImpl;
     if (t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
 
     if (sqe.op_flags == abi::kSwapOn) {
+        if (g_hal->flat_memory) return abi::kErrNotImpl; // a page has to come back to its frame
         if (g_swap.probe_done && g_swap.probe_waiter_slot == t->slot) {
             const int32_t rc = g_swap.probe_err;
             g_swap.probe_done = false;
@@ -1086,7 +1090,7 @@ int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             g_swap.probe_err = abi::kErrOk;
             return rc;
         }
-        if (g_swap.active) return abi::kErrBusy;
+        if (swap_on()) return abi::kErrBusy;
         if (!process_of(t).fds.open(sqe.handle)) return abi::kErrBadFd;
         FdEntry& fd = process_of(t).fds[sqe.handle];
         if (fd.kind != FdKind::kService || (fd.flags & abi::kOpenWrite) == 0) return abi::kErrInval;
@@ -1214,7 +1218,7 @@ int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             g_swap.probe_err = abi::kErrOk;
             return rc;
         }
-        if (!g_swap.active || !g_swap.detached) return abi::kErrInval;
+        if (!swap_on() || !g_swap.detached) return abi::kErrInval;
         if (g_swap.reattaching) return abi::kErrBusy;
         if (!process_of(t).fds.open(sqe.handle)) return abi::kErrBadFd;
         FdEntry& fd = process_of(t).fds[sqe.handle];
@@ -1264,7 +1268,7 @@ int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             g_swap.swapoff_err = abi::kErrOk;
             return rc;
         }
-        if (!g_swap.active) return abi::kErrNoEnt;
+        if (!swap_on()) return abi::kErrNoEnt;
         if (g_swap.probing || (g_swap.stopping && g_swap.swapoff_waiter_slot != t->slot)) return abi::kErrBusy;
         if (g_swap.detached) { // no server to bring the pages in: they are lost
             if (g_swap.reattaching) return abi::kErrBusy;
@@ -1286,7 +1290,7 @@ int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         g_swap.swapoff_done = false;
         g_swap.swapoff_err = abi::kErrOk;
         swap_pump();
-        if (!g_swap.active) {
+        if (!swap_on()) {
             const int32_t rc = g_swap.swapoff_err;
             g_swap.swapoff_done = false;
             g_swap.swapoff_waiter_slot = kNoTask;
@@ -1303,7 +1307,7 @@ int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
 void swap_format_swaps(kern::String& out) {
     out += "Device\tSizeKiB\tUsedKiB\tPagesIn\tPagesOut\tErrors\tState\n";
-    if (!g_swap.active || g_swap.probing) return;
+    if (!swap_on() || g_swap.probing) return;
     const uint64_t psz = g_boot->page_size;
     const uint64_t size_kib = (static_cast<uint64_t>(g_swap.total_slots) * psz) >> 10;
     const uint64_t used_kib = (static_cast<uint64_t>(g_swap.used_slots) * psz) >> 10;
@@ -1317,8 +1321,8 @@ void swap_format_swaps(kern::String& out) {
 }
 
 void swap_format_meminfo(kern::String& out) {
-    const uint32_t total = g_swap.active ? g_swap.total_slots : 0u;
-    const uint32_t free_slots = (g_swap.active && g_swap.total_slots >= g_swap.used_slots)
+    const uint32_t total = swap_on() ? g_swap.total_slots : 0u;
+    const uint32_t free_slots = (swap_on() && g_swap.total_slots >= g_swap.used_slots)
                                     ? (g_swap.total_slots - g_swap.used_slots)
                                     : 0u;
     const uint32_t units = g_boot->page_size / 4096u; // as the other pages of that file

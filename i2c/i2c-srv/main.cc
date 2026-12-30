@@ -35,6 +35,7 @@ KRNL_MATCH_DT("snps,designware-i2c");
 KRNL_MATCH_DT("allwinner,sun6i-a31-i2c");
 KRNL_MATCH_DT("bcm-i2c");
 KRNL_MATCH_DT("sunxi-twi");
+KRNL_MATCH_DT("adi,bfin-twi");
 KRNL_MATCH_DT("apple,i2c");
 KRNL_MATCH_DT("apple,t8103-i2c");
 KRNL_MATCH_DT("apple,t8122-i2c");

@@ -391,6 +391,7 @@ int32_t bind(const abi::AgpGart& a) {
 } // namespace
 
 int32_t agp_gart_op(Task* t, const abi::Sqe& sqe) {
+    if constexpr (!kHasPci) return abi::kErrNotImpl;
     abi::AgpGart a{};
     if (sqe.len < sizeof(a) || !copy_from_user(&a, static_cast<hal::VirtAddr>(sqe.addr), sizeof(a))) return abi::kErrInval;
     if (!g_hal->pci_read32 || !g_hal->pci_write32) return abi::kErrNotImpl;
@@ -430,6 +431,7 @@ void agp_gart_unbound(const PciDevice& d) {
 
 // Whether CPU addresses [pa, pa + bytes) meet the aperture of the GART of another process
 bool agp_aperture_closed(uint32_t pid, uint64_t pa, uint64_t bytes) {
+    if constexpr (!kHasPci) return false;
     const agp::Aperture on{g_gart.aper_cpu, g_gart.c.geo.cpu_view ? g_gart.c.geo.aper_size : 0, g_gart.pid};
     return g_sealed.ap.closed_to(pid, pa, bytes) || (g_gart.pid && on.closed_to(pid, pa, bytes));
 }

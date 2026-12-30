@@ -1,0 +1,31 @@
+// ADSP-BF533 EZ-KIT Lite
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/include/ "bf533.dtsi"
+
+/ {
+    model = "ADSP-BF533 EZ-KIT Lite";
+    compatible = "adi,bf533-ezkit", "adi,bf533";
+
+    chosen {
+        stdout-path = "serial0";
+    };
+};
+
+&clkin {
+    clock-frequency = <27000000>;
+};
+
+&memory {
+    reg = <0x00000000 0x02000000>;
+};
+
+&uart0 {
+    current-speed = <57600>;
+    status = "okay";
+};
+
+&rtc {
+    status = "okay";
+};

@@ -18,6 +18,9 @@
 #include "libc/errno.h"
 #include "libc/math.h"
 #include "libc/sys/mman.h"
+#if defined(__bfin__)
+#include "abi/bfin.h"
+#endif
 #include "abi/dyn.h"
 #include "abi/endian.h"
 #include "../common/env_text.h"
@@ -596,6 +599,35 @@ extern "C" const abi::DlRuntimeOps* __krnl_dl_ops = nullptr;
 extern "C" const void* __krnl_dl_ext_ops = nullptr;
 constexpr uintptr_t kTlsAlign = 64; // as in the linker scripts
 
+#if defined(__bfin__)
+// Thread-local variables emulated by the compiler: the linker script collects their descriptions, each has a place in a thread's block.
+struct EmulatedTls {
+    size_t size, align;
+    uintptr_t offset;
+    const void* image; // or null: zero
+};
+extern "C" EmulatedTls __emutls_start[], __emutls_end[];
+
+static size_t place_tls() {
+    static size_t total = 0;
+    if (total) return total;
+    for (EmulatedTls* v = __emutls_start; v < __emutls_end; ++v) {
+        v->offset = (total + v->align - 1) & ~(v->align - 1);
+        total = v->offset + v->size;
+    }
+    return total;
+}
+
+size_t tls_room() { return ((place_tls() + kTlsAlign - 1) & ~(kTlsAlign - 1)) + kTlsAlign; }
+
+uintptr_t make_tls(uintptr_t at) {
+    at = (at + kTlsAlign - 1) & ~(kTlsAlign - 1);
+    memset(reinterpret_cast<void*>(at), 0, place_tls());
+    for (const EmulatedTls* v = __emutls_start; v < __emutls_end; ++v)
+        if (v->image) memcpy(reinterpret_cast<void*>(at + v->offset), v->image, v->size);
+    return at;
+}
+#else
 size_t tls_room() {
     if (__krnl_dl_ops && __krnl_dl_ops->tls_size) return __krnl_dl_ops->tls_size();
     const size_t all = (__tdata_start && __tbss_end) ? static_cast<size_t>(__tbss_end - __tdata_start) : 0u;
@@ -623,6 +655,7 @@ uintptr_t make_tls(uintptr_t at) {
     if (all > image) memset(reinterpret_cast<void*>(data + image), 0, all - image);
     return tp;
 }
+#endif
 
 int err_to_errno(int32_t r, int default_err) {
     switch (r) {
@@ -685,6 +718,14 @@ void* heap_alloc_aligned(size_t alignment, size_t size) {
 }
 
 } // namespace krnl_libc
+
+#if defined(__bfin__)
+extern "C" void* __emutls_get_address(const krnl_libc::EmulatedTls* v) {
+    uintptr_t tp;
+    asm("%0 = B3;" : "=d"(tp));
+    return reinterpret_cast<void*>(tp + v->offset);
+}
+#endif
 
 #if defined(__i860__)
 // General dynamic TLS model: { module, offset } in the GOT; ld.so knows the module's block.

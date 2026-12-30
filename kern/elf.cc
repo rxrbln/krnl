@@ -5,6 +5,7 @@
 #include "elf.h"
 
 #include "abi/elf.h"
+#include "spinlock.h"
 
 namespace kern {
 
@@ -178,7 +179,7 @@ bool load_segment(const hal::HalOps& ops,
     }
 
     // Large zero-initialized .bss (pure or tail of .data+.bss, > 256 KiB): defer to a demand-paged anonymous VMA.
-    if (ops.aspace_query_page != nullptr && (map_flags & hal::kMapExec) == 0 && (map_flags & hal::kMapWrite) != 0 &&
+    if (ops.aspace_query_page != nullptr && !ops.flat_memory && (map_flags & hal::kMapExec) == 0 && (map_flags & hal::kMapWrite) != 0 &&
         res.bss_start == 0) {
         uint64_t data_end = (p_filesz == 0) ? seg_start : ((vaddr + p_filesz + kPgMask) & ~kPgMask);
         // A page has one owner: what the segment before has loaded is not part of the VMA.
@@ -285,6 +286,165 @@ bool vaddr_to_file_off(const uint8_t* elf_data,
         }
     }
     return false;
+}
+
+// Flat memory: where a program goes, each part in one run of frames. It moves by a multiple of 64 KiB, so only the upper halves of its
+// addresses change.
+struct Placement {
+    struct Part {
+        uint64_t lo = ~0ull, hi = 0, bias = 0; // from page lo to page hi as linked
+    };
+    Part code; // by itself in a block of HalOps::code_block
+    Part rest;
+
+    const Part* part_of(uint64_t va) const { return va >= code.lo && va < code.hi ? &code : va >= rest.lo && va < rest.hi ? &rest : nullptr; }
+};
+constexpr hal::PhysAddr kMoveUnit = 0x10000u;
+
+// A block has a reference to each of its pages, a page without another one is free
+struct {
+    SpinLock lock;
+    PageArray blocks;
+    const hal::HalOps* ops;
+    Pmm* pmm;
+
+    size_t free_pages(hal::PhysAddr run, size_t pages) const {
+        size_t n = 0;
+        while (n < pages && pmm->ref_count(run + n * Pmm::kPageSize) == 1u) ++n;
+        return n;
+    }
+} g_code;
+
+void give_back_code_blocks() {
+    if (!g_code.lock.try_lock()) return;
+    const size_t in_block = g_code.ops->code_block / Pmm::kPageSize;
+    for (size_t i = g_code.blocks.size(); i-- != 0;) {
+        const hal::PhysAddr block = g_code.blocks[i].pa;
+        if (g_code.free_pages(block, in_block) < in_block) continue;
+        g_code.ops->code_block_use(block, false);
+        g_code.pmm->free_contiguous(block, in_block);
+        g_code.blocks[i] = g_code.blocks[g_code.blocks.size() - 1u];
+        g_code.blocks.truncate(g_code.blocks.size() - 1u);
+    }
+    g_code.lock.unlock();
+}
+
+// Frames for the code from address lo on. The last page of a block stays empty: a CPU that fetches ahead does not leave it.
+hal::PhysAddr take_code(const hal::HalOps& ops, Pmm& pmm, uint64_t lo, size_t pages) {
+    SpinLockGuard guard(g_code.lock);
+    g_code.ops = &ops, g_code.pmm = &pmm, pmm.shortage = give_back_code_blocks;
+    PageArray& blocks = g_code.blocks;
+    const size_t in_block = ops.code_block / Pmm::kPageSize, unit = kMoveUnit / Pmm::kPageSize;
+    for (size_t i = 0;; ++i) {
+        if (i == blocks.size()) {
+            const hal::PhysAddr block = pmm.alloc_aligned(in_block, PageUse::kUser);
+            if (block == 0) return 0;
+            if (!blocks.push(pmm, block, 0, 0)) {
+                pmm.free_contiguous(block, in_block);
+                return 0;
+            }
+            ops.code_block_use(block, true);
+        }
+        for (size_t at = static_cast<size_t>(lo / Pmm::kPageSize) % unit; at + pages < in_block; at += unit) {
+            const hal::PhysAddr run = blocks[i].pa + at * Pmm::kPageSize;
+            if (g_code.free_pages(run, pages) < pages) continue;
+            for (size_t n = 0; n < pages; ++n) pmm.retain_page(run + n * Pmm::kPageSize);
+            return run;
+        }
+    }
+}
+
+template <typename Phdr>
+bool reserve_image(const hal::HalOps& ops, Pmm& pmm, const uint8_t* elf_data, size_t elf_size, uint64_t phoff, uint16_t phentsize,
+                   uint16_t phnum, hal::VirtAddr user_vbase, Placement& place, ElfLoadResult& res) {
+    Placement::Part &code = place.code, &rest = place.rest;
+    auto extend = [](Placement::Part& part, uint64_t lo, uint64_t hi) {
+        if (lo < part.lo) part.lo = lo & ~static_cast<uint64_t>(Pmm::kPageSize - 1u);
+        if (hi > part.hi) part.hi = (hi + Pmm::kPageSize - 1u) & ~static_cast<uint64_t>(Pmm::kPageSize - 1u);
+    };
+    for (uint16_t i = 0; i < phnum; ++i) {
+        const uint64_t off64 = phoff + static_cast<uint64_t>(i) * phentsize;
+        if (!checked_range(off64, sizeof(Phdr), elf_size)) return false;
+        const Phdr ph = read_unaligned<Phdr>(elf_data + static_cast<size_t>(off64));
+        if (ph.p_type != kPtLoad || ph.p_memsz == 0) continue;
+        const uint64_t end = static_cast<uint64_t>(ph.p_vaddr) + ph.p_memsz;
+        if (end < ph.p_vaddr) return false;
+        extend(ops.code_block && (ph.p_flags & kPfX) ? code : rest, ph.p_vaddr, end);
+    }
+    // Code that is too much for a block, or not apart from the rest
+    if (code.hi && ((code.lo & (kMoveUnit - 1u)) + (code.hi - code.lo) >= ops.code_block || (code.lo < rest.hi && rest.lo < code.hi))) {
+        extend(rest, code.lo, code.hi);
+        code = {};
+    }
+    if ((code.hi && code.lo > user_vbase) || (rest.hi && rest.lo > user_vbase)) return false;
+    const size_t code_pages = code.hi ? static_cast<size_t>((code.hi - code.lo) / Pmm::kPageSize) : 0u;
+    const size_t pages = rest.hi ? static_cast<size_t>((rest.hi - rest.lo) / Pmm::kPageSize) : 0u;
+    if (code_pages + pages == 0 || pages >= pmm.managed_pages()) return false;
+    res.no_mem = true;
+    if (!res.pages.reserve(pmm, code_pages + pages)) return false;
+    auto add = [&](hal::PhysAddr pa) {
+        ops.phys_zero(pa, Pmm::kPageSize);
+        res.pages.push(pmm, pa, static_cast<hal::VirtAddr>(pa), 0);
+    };
+    if (code_pages) {
+        const hal::PhysAddr run = take_code(ops, pmm, code.lo, code_pages);
+        if (run == 0) return false;
+        for (size_t i = 0; i < code_pages; ++i) add(run + i * Pmm::kPageSize);
+        code.bias = run - code.lo;
+    }
+    if (pages) {
+        const size_t taken = pages + kMoveUnit / Pmm::kPageSize - 1u;
+        const hal::PhysAddr run = pmm.alloc_contiguous(taken, PageUse::kUser);
+        if (run == 0) return false;
+        const hal::PhysAddr start = run + ((static_cast<hal::PhysAddr>(rest.lo) - run) & (kMoveUnit - 1u));
+        rest.bias = start - rest.lo;
+        for (hal::PhysAddr pa = run; pa < run + taken * Pmm::kPageSize; pa += Pmm::kPageSize) {
+            if (place.part_of(pa - rest.bias) == &rest) add(pa);
+            else pmm.free_page(pa); // before it, behind it, or where the code was linked
+        }
+    }
+    res.no_mem = false;
+    return true;
+}
+
+// Moves a Blackfin program linked with `ld -q`, which keeps its relocations, by a multiple of 64 KiB.
+bool apply_kept_relocs(const uint8_t* elf_data, size_t elf_size, const Elf32Ehdr& eh, const Placement& place) {
+    constexpr uint32_t kShtRela = 4, kShfAlloc = 2, kLuimm16 = 6, kHuimm16 = 7, kByte4 = 18;
+    constexpr uint16_t kShnUndef = 0, kShnAbs = 0xFFF1;
+    if (eh.e_shentsize != sizeof(Elf32Shdr) || eh.e_shoff % alignof(Elf32Shdr) || eh.e_shnum == 0 ||
+        !checked_range(eh.e_shoff, static_cast<uint64_t>(eh.e_shnum) * sizeof(Elf32Shdr), elf_size)) return false;
+    const auto* sh = reinterpret_cast<const Elf32Shdr*>(elf_data + eh.e_shoff);
+    bool any = false;
+    for (uint32_t i = 0; i < eh.e_shnum; ++i) {
+        const Elf32Shdr& r = sh[i];
+        if (r.sh_type != kShtRela) continue;
+        if (r.sh_info >= eh.e_shnum || r.sh_link >= eh.e_shnum) return false;
+        if (!(sh[r.sh_info].sh_flags & kShfAlloc)) continue;
+        const Elf32Shdr& st = sh[r.sh_link];
+        if (!checked_range(r.sh_offset, r.sh_size, elf_size) || !checked_range(st.sh_offset, st.sh_size, elf_size) ||
+            (r.sh_offset | st.sh_offset) % 4u) return false;
+        any = true;
+        const auto* rel = reinterpret_cast<const Elf32Rela*>(elf_data + r.sh_offset);
+        const auto* syms = reinterpret_cast<const Elf32Sym*>(elf_data + st.sh_offset);
+        for (uint32_t n = r.sh_size / sizeof(Elf32Rela), k = 0; k < n; ++k) {
+            const uint32_t type = rel[k].r_info & 0xFFu, sym = rel[k].r_info >> 8;
+            if (type == kLuimm16) continue;
+            if (sym >= st.sh_size / sizeof(Elf32Sym)) return false;
+            const uint32_t section = syms[sym].st_shndx;
+            if (section == kShnUndef || section == kShnAbs) continue;
+            if (section >= eh.e_shnum) return false;
+            const uint64_t at = static_cast<uint64_t>(rel[k].r_offset) + (type == kByte4 ? 2u : 0u);
+            const Placement::Part *const in = place.part_of(at), *const to = place.part_of(sh[section].sh_addr);
+            if (!in || at % 2u) return false;
+            if (type != kHuimm16 && type != kByte4) { // relative to its place: right as long as both move alike
+                if (to && to != in) return false;
+                continue;
+            }
+            auto* half = reinterpret_cast<uint16_t*>(static_cast<uintptr_t>(in->bias + at));
+            *half = static_cast<uint16_t>(*half + ((to ? to : &place.rest)->bias >> 16));
+        }
+    }
+    return any;
 }
 
 template <typename WordT, typename Phdr, typename Dyn, typename Rel, typename Rela>
@@ -453,6 +613,8 @@ constexpr uint16_t host_elf_machine() {
     return 4u;      // EM_68K
 #elif defined(__i860__)
     return 7u;      // EM_860
+#elif defined(__bfin__)
+    return 106u;    // EM_BLACKFIN
 #else
     return 0u;
 #endif
@@ -490,9 +652,19 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
         if (eh.e_type != kEtExec && eh.e_type != kEtDyn) return res;
         if (eh.e_phnum > 0 && eh.e_phentsize < sizeof(Elf32Phdr)) return res;
         const bool is_pie = (eh.e_type == kEtDyn);
-        const uint64_t bias = is_pie
+        uint64_t bias = is_pie
             ? (pie_bias != 0 ? static_cast<uint64_t>(pie_bias) : 0x10040000ULL)
             : 0ULL;
+        Placement place;
+        if (ops.flat_memory && !reserve_image<Elf32Phdr>(ops, pmm, elf_data, elf_size, eh.e_phoff, eh.e_phentsize, eh.e_phnum,
+                                                         user_vbase, place, res)) {
+            cleanup_loaded_pages(ops, pmm, aspace, res);
+            return res;
+        }
+        auto bias_of = [&](uint64_t va) {
+            const Placement::Part* const part = place.part_of(va);
+            return part ? part->bias : bias;
+        };
         for (uint16_t i = 0; i < eh.e_phnum; ++i) {
             const uint64_t off64 = static_cast<uint64_t>(eh.e_phoff) + static_cast<uint64_t>(i) * eh.e_phentsize;
             if (!checked_range(off64, sizeof(Elf32Phdr), elf_size)) {
@@ -517,21 +689,21 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
                 continue;
             }
             if (ph.p_type == kPtPhdr) {
-                res.phdr_va = static_cast<hal::VirtAddr>(bias + ph.p_vaddr);
+                res.phdr_va = static_cast<hal::VirtAddr>(bias_of(ph.p_vaddr) + ph.p_vaddr);
                 continue;
             }
             if (ph.p_type == kPtDynamic) {
-                res.dynamic_va = static_cast<hal::VirtAddr>(bias + ph.p_vaddr);
+                res.dynamic_va = static_cast<hal::VirtAddr>(bias_of(ph.p_vaddr) + ph.p_vaddr);
                 continue;
             }
             if (ph.p_type != kPtLoad || ph.p_memsz == 0) continue;
             if (res.phdr_va == 0 && eh.e_phoff >= ph.p_offset &&
                 eh.e_phoff < ph.p_offset + ph.p_filesz) {
-                res.phdr_va = static_cast<hal::VirtAddr>(bias + ph.p_vaddr + (eh.e_phoff - ph.p_offset));
+                res.phdr_va = static_cast<hal::VirtAddr>(bias_of(ph.p_vaddr) + ph.p_vaddr + (eh.e_phoff - ph.p_offset));
             }
             if (!load_segment(ops, pmm, aspace, elf_data, elf_size,
                               ph.p_offset, ph.p_vaddr, ph.p_filesz, ph.p_memsz,
-                              ph.p_flags, bias, static_cast<uint64_t>(user_vbase),
+                              ph.p_flags, bias_of(ph.p_vaddr), static_cast<uint64_t>(user_vbase),
                               static_cast<uint64_t>(user_vsize), res)) {
                 cleanup_loaded_pages(ops, pmm, aspace, res);
                 return res;
@@ -543,7 +715,11 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
             cleanup_loaded_pages(ops, pmm, aspace, res);
             return res;
         }
-        const uint64_t entry64 = bias + eh.e_entry;
+        if (ops.flat_memory && !is_pie && !apply_kept_relocs(elf_data, elf_size, eh, place)) {
+            cleanup_loaded_pages(ops, pmm, aspace, res);
+            return res;
+        }
+        const uint64_t entry64 = bias_of(eh.e_entry) + eh.e_entry;
         if (entry64 < bias || entry64 > 0xFFFFFFFFULL) {
             cleanup_loaded_pages(ops, pmm, aspace, res);
             return res;

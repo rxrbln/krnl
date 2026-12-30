@@ -56,6 +56,26 @@ struct VmExt;
 constexpr bool kRtClass = KRNL_RT_CLASS != 0;
 constexpr bool kRtReserve = kRtClass && (KRNL_RT_RESERVE != 0);
 constexpr bool kRtLocalTimer = kRtClass && KRNL_RT_LOCAL_TIMER != 0;
+
+// Parts that the Makefile can leave out: the linker drops what only their entry points use
+constexpr bool kHasPci = KRNL_PCI != 0;
+constexpr bool kHasSuspend = KRNL_SUSPEND != 0;
+constexpr bool kHasSwap = KRNL_SWAP != 0;
+constexpr bool kHasVm = KRNL_VM != 0;
+constexpr bool kHasTrace = KRNL_TRACE != 0;
+
+// The list of a part that is left out: the code for its entries goes with them
+template <typename T>
+struct EmptyList {
+    static constexpr size_t size() { return 0; }
+    static constexpr bool empty() { return true; }
+    static constexpr T* begin() { return nullptr; }
+    static constexpr T* end() { return nullptr; }
+    static constexpr T* push_back(const T&) { return nullptr; }
+    static constexpr bool reserve(size_t) { return false; }
+    static constexpr void clear() {}
+    T& operator[](size_t) const { __builtin_unreachable(); }
+};
 extern const hal::HalOps* g_hal;
 extern const hal::BootInfo* g_boot;
 extern kern::Pmm g_pmm;
@@ -879,6 +899,7 @@ struct alignas(64) PerCpu {
     uint32_t wakeups = 0;          // from idle, also without work
     uint32_t empty_wakeups = 0;    // the CPU looked for a task and found none
     uint32_t smt_next = 0;         // ring of the online threads of this core
+    kern::CpuSet self;             // this CPU alone (hal::HalOps::one_cpu_programs)
     InterCoreRing to_cpu{};
     uint32_t reply_val = 0;
     volatile uint32_t reply_seq = 0;
@@ -1059,7 +1080,7 @@ extern kern::SpinLock g_kern_lock;
 extern volatile uint32_t g_futex_waiter_count;
 enum class TraceMode : uint8_t { Off, Full, Ipc };
 extern TraceMode trace_mode;
-inline bool tracing() { return __builtin_expect(trace_mode != TraceMode::Off, false); }
+inline bool tracing() { return kHasTrace && __builtin_expect(trace_mode != TraceMode::Off, false); }
 extern hal::CpuId g_trace_cpu; // valid while recording under g_kern_lock
 extern kern::SpinLock g_shm_lock;
 extern kern::SpinLock g_klog_lock;
@@ -1120,7 +1141,12 @@ extern int32_t  g_kcons_owner_id;
 extern uint64_t g_kcons_cursor;
 extern uint32_t g_kcons_pending;
 extern bool     g_kcons_waiting;
-extern kern::Vec<PciDevice> g_pci_devs;
+#if KRNL_PCI
+using PciDevices = kern::Vec<PciDevice>;
+#else
+using PciDevices = EmptyList<PciDevice>;
+#endif
+extern PciDevices g_pci_devs;
 extern kern::CpuSet g_online_cpus;
 extern kern::Vec<DtBusDev> g_dt_bus_devs;
 extern uint32_t g_dt_node_count;
@@ -1381,7 +1407,7 @@ size_t user_stack_reserve();
 hal::VirtAddr user_stack_low();
 hal::VirtAddr user_mmap_limit();
 size_t arg_max_bytes();
-const kern::CpuSet& affinity(const Task& t);
+const kern::CpuSet& allowed_cpus(const Task& t); // its affinity, or the CPU of its process (hal::HalOps::one_cpu_programs)
 kern::CpuSet& affinity(Task& t);
 void inherit_affinity(Task& t, const Task* parent);
 hal::Word pc_caller(hal::Word fp);
@@ -1704,6 +1730,7 @@ hal::PhysAddr dma_alloc_pages(size_t num_pages, uint64_t limit, kern::PageUse us
 hal::PhysAddr dma_alloc_page(uint64_t limit, size_t& from, kern::PageUse use);
 int32_t dma_pin_shm(Task* t, const abi::Sqe& sqe);
 bool may_take(const Task* t, size_t pages);
+bool shared_page(hal::PhysAddr pa);
 int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe);
 void shm_free_if_unreferenced(size_t idx);
 uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow, bool dma = false, uint64_t limit = 0, bool lazy = false,
@@ -1818,7 +1845,7 @@ int32_t fork_failed(const char* what, const Task& p);
 int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_child_out, uint32_t flags);
 int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out);
 void log_driver_without_dma(uint32_t pid, hal::IrqId irq);
-int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe);
+int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe, bool* should_resched);
 int32_t handle_irq_poll(Task* t, const abi::Sqe& sqe);
 int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched);
 int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched);
@@ -1860,6 +1887,11 @@ private:
     int32_t err_ = abi::kErrOk;
 };
 int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched);
+
+// dma.cc
+int32_t handle_dma_ring(Task* t, const abi::Sqe& sqe);
+bool dma_ring_irq(uint32_t irq);
+void dma_ring_close(uint32_t irq, uint32_t slot);
 bool swap_begin_fault_in(Task* t, hal::VirtAddr page_va);
 bool swap_wait_reclaim(Task* t);
 bool swap_await_operands(Task* t, hal::VirtAddr ring, abi::Sqe& sqe);
@@ -2089,7 +2121,7 @@ inline bool task_eligible_for_cpu(size_t idx, hal::CpuId cpu) {
     if (!t.runnable()) return false;
     if (t.running_on_cpu != -1 && t.running_on_cpu != static_cast<int32_t>(cpu)) return false;
     if (t.held_by != 0 && t.held_by != cpu + 1u) return false;
-    if (!affinity(t).test(cpu)) return false;
+    if (!allowed_cpus(t).test(cpu)) return false;
     if (kRtReserve && t.rt_prio == 0 && cpu_rt_reserved(cpu) && has_unreserved_cpu(t)) return false;
     return true;
 }

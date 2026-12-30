@@ -100,10 +100,13 @@ bool map_vdso_page(hal::AspaceId aspace) {
     return g_hal->aspace_map_page(aspace, g_vdso_va, g_vdso_pa, hal::kMapRead);
 }
 
-const kern::CpuSet& affinity(const Task& t) { return t.cpus; }
+const kern::CpuSet& allowed_cpus(const Task& t) {
+    const Task& p = process_of(&t);
+    return g_hal->one_cpu_programs && p.threads != 0 ? g_per_cpu[p.last_cpu].self : t.cpus;
+}
 kern::CpuSet& affinity(Task& t) { return t.cpus; }
 
-void inherit_affinity(Task& t, const Task* parent) { affinity(t).assign(parent ? affinity(*parent) : g_online_cpus); }
+void inherit_affinity(Task& t, const Task* parent) { affinity(t).assign(parent ? parent->cpus : g_online_cpus); }
 
 // Return address of the frame at fp: one word above the frame pointer, one below it on RISC-V; 0 where the
 // frame layout is not a fixed fp chain. The HAL copy walks the page tables and never faults.
@@ -169,7 +172,7 @@ uint32_t pinned_rt_cpu(const Task& t) {
         return kern::CpuSet::kNone;
     } else {
         if (t.rt_prio == 0) return kern::CpuSet::kNone;
-        const kern::CpuSet& a = affinity(t);
+        const kern::CpuSet& a = allowed_cpus(t);
         const uint32_t c = a.next(0);
         if (c == kern::CpuSet::kNone || a.next(c + 1u) != kern::CpuSet::kNone ||
             c >= g_cpu_limit || !g_online_cpus.test(c)) {
@@ -211,7 +214,7 @@ bool cpu_rt_reserved(uint32_t cpu) {
 
 // Whether a nice task has an allowed online CPU that no pinned RT task reserves.
 bool has_unreserved_cpu(const Task& t) {
-    const kern::CpuSet& allowed = affinity(t);
+    const kern::CpuSet& allowed = allowed_cpus(t);
     for (uint32_t c = allowed.next(0); c != kern::CpuSet::kNone; c = allowed.next(c + 1u)) {
         if (g_online_cpus.test(c) && !cpu_rt_reserved(c)) return true;
     }
@@ -221,7 +224,7 @@ bool has_unreserved_cpu(const Task& t) {
 // Idle CPU for a task: an idle core before the idle sibling of a busy thread, and the CPU it last ran on, then
 // its package, before others of the same kind. kNone when all allowed CPUs are busy.
 uint32_t pick_idle_cpu(const Task& t, bool whole_core_only) {
-    const kern::CpuSet& allowed = affinity(t);
+    const kern::CpuSet& allowed = allowed_cpus(t);
     const uint32_t last = t.last_cpu;
     const bool avoid_reserved = kRtReserve && t.rt_prio == 0 && has_unreserved_cpu(t);
     const bool last_ok = g_idle_cpus.test(last) && allowed.test(last) &&
@@ -267,7 +270,7 @@ void wake_cpu_for(const Task& t) {
     }
     if (t.rt_prio != 0) {
         // An RT task ready on a busy CPU preempts a lower-priority task there.
-        for (uint32_t at = affinity(t).next(0); at != kern::CpuSet::kNone; at = affinity(t).next(at + 1u)) {
+        for (uint32_t at = allowed_cpus(t).next(0); at != kern::CpuSet::kNone; at = allowed_cpus(t).next(at + 1u)) {
             if (!g_online_cpus.test(at)) continue;
             const size_t cur = __atomic_load_n(&g_per_cpu[at].current_idx, __ATOMIC_ACQUIRE);
             if (cur < g_task_count && outranks(t, g_tasks[cur])) {
@@ -280,11 +283,11 @@ void wake_cpu_for(const Task& t) {
     // If the task cannot or should not run on our CPU (affinity or RT reservation),
     // nudge an allowed online CPU even if it is currently busy.
     const uint32_t here = current_cpu();
-    const bool here_ok = affinity(t).test(here) &&
+    const bool here_ok = allowed_cpus(t).test(here) &&
                          (t.rt_prio != 0 || !cpu_rt_reserved(here) || !has_unreserved_cpu(t));
     if (!here_ok) {
         const bool avoid_reserved = kRtReserve && t.rt_prio == 0 && has_unreserved_cpu(t);
-        for (uint32_t c = affinity(t).next(0); c != kern::CpuSet::kNone; c = affinity(t).next(c + 1u)) {
+        for (uint32_t c = allowed_cpus(t).next(0); c != kern::CpuSet::kNone; c = allowed_cpus(t).next(c + 1u)) {
             if (!g_online_cpus.test(c)) continue;
             if (avoid_reserved && cpu_rt_reserved(c)) continue;
             kick_cpu(c);
@@ -681,6 +684,7 @@ void sleep_once(hal::CpuId cpu) {
 // Sleeps until there may be work. Enters and returns without the kern lock and with interrupts masked.
 void wait_for_work(hal::CpuId cpu) {
     PerCpu& pc = g_per_cpu[cpu];
+    if (g_hal->one_cpu_programs) kern::cpu_relax(); // what this CPU cannot do may be the turn of another one
     if (!pc.ticking) arm_idle_timer(cpu);
     while (!idle_cpu_has_work(cpu)) {
         sleep_once(cpu);
@@ -1237,6 +1241,7 @@ int32_t handle_affinity(Task* t, Task& target, const abi::Sqe& sqe, bool* should
         any |= next.bits32(i) != 0;
     }
     if (!any) return abi::kErrInval;
+    if (&allowed_cpus(target) != &set && !next.test(process_of(&target).last_cpu)) return abi::kErrBusy; // its other threads are there
     set.assign(next);
     update_rt_reservation(target);
     if (target.rq_cpu1 != 0 && !set.test(target.rq_cpu1 - 1u)) target.requeue_ready();
@@ -1468,7 +1473,13 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
     if (frame > reserve / 2u) return abi::kErrTooBig;
     const size_t argc = argv.count();
     const size_t words = argc + envp.count() + 3u;
-    const hal::VirtAddr top = g_boot->user_vbase + g_boot->user_vsize - (g_vdso_va != 0 ? page : 0u);
+    hal::PhysAddr flat = 0; // the whole stack
+    if (g_hal->flat_memory) {
+        if (!pages.reserve(g_pmm, pages.size() + reserve / page) ||
+            (flat = g_pmm.alloc_contiguous(reserve / page, kern::PageUse::kUser)) == 0) return abi::kErrNoMem;
+    }
+    const hal::VirtAddr top = flat ? static_cast<hal::VirtAddr>(flat + reserve)
+                                   : g_boot->user_vbase + g_boot->user_vsize - (g_vdso_va != 0 ? page : 0u);
 #ifdef __hppa__
     // PA-RISC stacks grow upward: place startup frame at the bottom of the stack reservation
     // and set initial sp 64-byte aligned right above it, with [sp-8]=argc, [sp-4]=argv.
@@ -1481,7 +1492,7 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
     const hal::VirtAddr mapped_end = (sp + 4u * page + page - 1u) & ~static_cast<hal::VirtAddr>(page - 1u);
     const size_t npages = static_cast<size_t>(mapped_end - low) / page;
 #else
-    const size_t jitter = aslr_stack_jitter(reserve, frame);
+    const size_t jitter = flat ? 0 : aslr_stack_jitter(reserve, frame);
     const hal::VirtAddr frame_top = top - static_cast<hal::VirtAddr>(jitter);
     const hal::VirtAddr str_va =
         (frame_top - argv.bytes() - envp.bytes()) & ~static_cast<hal::VirtAddr>(sizeof(hal::Word) - 1u);
@@ -1496,19 +1507,19 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
 #else
     const size_t headroom = 512; // HAL entry frame below sp (e.g. the i386 cdecl argument)
 #endif
-    const hal::VirtAddr low = (sp - headroom) & ~static_cast<hal::VirtAddr>(page - 1u);
+    const hal::VirtAddr low = flat ? static_cast<hal::VirtAddr>(flat) : (sp - headroom) & ~static_cast<hal::VirtAddr>(page - 1u);
     const hal::VirtAddr high = (frame_top + page - 1u) & ~static_cast<hal::VirtAddr>(page - 1u);
     const size_t npages = static_cast<size_t>(high - low) / page;
 #endif
     if (!pages.reserve(g_pmm, pages.size() + npages)) return abi::kErrNoMem;
     const size_t first = pages.size();
     for (size_t i = 0; i < npages; ++i) {
-        const hal::PhysAddr pa = g_pmm.alloc_page(kern::PageUse::kUser);
+        const hal::PhysAddr pa = flat ? flat + i * page : g_pmm.alloc_page(kern::PageUse::kUser);
         if (pa == 0) return abi::kErrNoMem;
         g_hal->phys_zero(pa, page);
         const hal::VirtAddr va = low + static_cast<hal::VirtAddr>(i * page);
         if (!g_hal->aspace_map_page(aspace, va, pa, hal::kMapRead | hal::kMapWrite)) {
-            g_pmm.free_page(pa);
+            for (size_t k = i; k < (flat ? npages : i + 1u); ++k) g_pmm.free_page(pa + (k - i) * page);
             return abi::kErrNoMem;
         }
         pages.push(g_pmm, pa, va, static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite));
@@ -1672,6 +1683,7 @@ bool init_task_vm(Task& t, hal::VirtAddr bss_start, hal::VirtAddr bss_end, hal::
     const hal::VirtAddr min_mmap = (max_vaddr + 0x1FFFFFu) & ~static_cast<hal::VirtAddr>(0xFFFFFu);
     if (min_mmap > t.vm.mmap_base) t.vm.mmap_base = min_mmap;
     t.vm.mmap_base = aslr_mmap_base(t.vm.mmap_base);
+    if (g_hal->flat_memory) return true;
     if (!t.vm.vmas.reserve(2)) return false;
     if (bss_end > bss_start && !t.vm.insert(lazy_anon_vma(bss_start, bss_end), page_sz)) return false;
 #ifdef __hppa__
@@ -1706,7 +1718,8 @@ struct DynamicElfStage {
         if (len < 52) return false;
         pages = (len + kern::Pmm::kPageSize - 1u) / kern::Pmm::kPageSize;
         if (pages == 0 || !g_pmm.can_spare(pages)) { pages = 0; return false; }
-        pa = g_pmm.alloc_contiguous(pages);
+        // In flat memory the kernel reaches all pages, and has few of its own
+        pa = g_pmm.alloc_contiguous(pages, g_hal->flat_memory ? kern::PageUse::kUser : kern::PageUse::kKernel);
         if (pa == 0) { pages = 0; return false; }
         data = reinterpret_cast<uint8_t*>(kern::PageHeap::direct_base + static_cast<uintptr_t>(pa));
         if (!copy_from_own(data, user_va, len)) {
@@ -2456,6 +2469,7 @@ int32_t fork_failed(const char* what, const Task& p) {
 int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_child_out, uint32_t flags) {
     *forked_child_out = nullptr;
     if (flags & ~abi::kForkSession) return abi::kErrInval;
+    if (g_hal->flat_memory) return abi::kErrNotImpl;
     Task* const parent = &process_of(caller);
 
     const size_t slot = free_task_slot();
@@ -3669,7 +3683,7 @@ void unpark_aps_after_sleep(bool resumed) {
 }
 
 int32_t suspend_system_s3(Task* caller, uint32_t wake_secs, bool* should_resched) {
-    if (!g_hal || !g_hal->suspend_s3 || !g_boot) return abi::kErrNotImpl;
+    if (!kHasSuspend || !g_hal || !g_hal->suspend_s3 || !g_boot) return abi::kErrNotImpl;
     if (g_boot->boot_cpu_id != 0u) return abi::kErrNotImpl;
 #if defined(__i386__) || defined(__x86_64__)
     if (g_boot->acpi_pm1a_cnt == 0 || g_boot->acpi_rsdp == 0) return abi::kErrNotImpl;

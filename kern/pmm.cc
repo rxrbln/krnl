@@ -54,10 +54,9 @@ hal::PhysAddr Pmm::addr_of(size_t idx) const {
 
 // Without high memory from below 4 GiB until only the reserve is left there. With it, programs leave the reserve to the kernel.
 Pmm::ZoneOrder Pmm::zone_order(size_t num_pages, PageUse use) const {
-    const bool low = low_to_spare(num_pages);
-    if (!high_mem_) return low ? ZoneOrder{2, {0, 1}} : ZoneOrder{2, {1, 0}};
+    if (!high_mem_) return low_to_spare(num_pages) ? ZoneOrder{2, {0, 1}} : ZoneOrder{2, {1, 0}};
     if (!may_be_high(use)) return {1, {0, 0}};
-    return {low ? 2u : 1u, {1, 0}};
+    return {may_take_spared(num_pages, use) ? 2u : 1u, {1, 0}};
 }
 
 void Pmm::set_used(size_t idx) {
@@ -103,7 +102,8 @@ size_t Pmm::cached_pages() const {
 }
 
 void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_direct_base, uint32_t cpus,
-               hal::PhysAddr dma_end, hal::PhysAddr high_mem) {
+               hal::PhysAddr dma_end, hal::PhysAddr high_mem, bool flat) {
+    flat_ = flat;
     constexpr hal::PhysAddr kMask = kPageSize - 1;
     const uint64_t low_end = high_mem ? static_cast<uint64_t>(high_mem) : 1ULL << 32;
     segments_ = nullptr;
@@ -218,8 +218,9 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_dir
     });
     if (high_mem) low_reserve_ = (zones_[1].free < zones_[0].free ? zones_[1].free : zones_[0].free) / 8u;
     else if (zones_[1].free != 0) low_reserve_ = zones_[0].free / 4u;
-    constexpr size_t kMostReserve = (16u << 20) / kPageSize;
-    touch_reserve_ = free_pages_ / 16u < kMostReserve ? free_pages_ / 16u : kMostReserve;
+    // (in flat memory there are no first touches, only small processes)
+    const size_t most = (flat ? 256u << 10 : 16u << 20) / kPageSize;
+    touch_reserve_ = free_pages_ / 16u < most ? free_pages_ / 16u : most;
 }
 
 size_t Pmm::alloc_batch_locked(hal::PhysAddr* out, size_t max_count, PageUse use) {
@@ -254,6 +255,7 @@ void Pmm::free_batch_locked(const hal::PhysAddr* pages, size_t count) {
 }
 
 void Pmm::drain_per_cpu_caches() {
+    if (shortage) shortage();
     hal::PhysAddr tmp[kPerCpuMagCap];
     for (size_t c = 0; c < mags(); ++c) {
         size_t n = 0;

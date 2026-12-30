@@ -245,7 +245,7 @@ bool str_starts_with(const char* s, size_t s_len, const char* prefix) {
 #endif
 
 // Sized from the discovered functions (PMM-backed, grows on demand).
-kern::Vec<PciDevice> g_pci_devs;
+PciDevices g_pci_devs;
 
 kern::CpuSet g_online_cpus; // CPUs the scheduler uses
 
@@ -1450,7 +1450,7 @@ void secondary_kernel_main(hal::CpuId cpu_id) {
 void init_per_cpu(uint32_t cpus) {
     const size_t words = kern::CpuSet::words_for(cpus);
     constexpr size_t kSets = 4u;
-    auto* bits = boot_array<kern::CpuSet::Word>(words * kSets);
+    auto* bits = boot_array<kern::CpuSet::Word>(words * (kSets + (g_hal->one_cpu_programs ? cpus : 0u)));
     auto* per_cpu = boot_array<PerCpu>(cpus);
     if (g_hal->idle_state) {
         constexpr uint32_t kIdleStates = 16;
@@ -1476,6 +1476,9 @@ void init_per_cpu(uint32_t cpus) {
     for (uint32_t c = 0; c < cpus; ++c) {
         per_cpu[c].current_idx = kNoTask;
         per_cpu[c].smt_next = c;
+        if (!g_hal->one_cpu_programs) continue;
+        per_cpu[c].self.attach(bits + (kSets + c) * words, words);
+        per_cpu[c].self.set(c);
     }
     per_cpu[0].online = 1u;
     g_per_cpu = per_cpu;
@@ -1787,10 +1790,10 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     g_boot_epoch = realtime().sec;
 
     g_pmm.init(boot.mem_regions, boot.mem_region_count, boot.phys_map_base, boot.cpu_count,
-               boot.dma_limit > boot.isa_dma_end ? boot.dma_limit : boot.isa_dma_end, boot.high_mem);
+               boot.dma_limit > boot.isa_dma_end ? boot.dma_limit : boot.isa_dma_end, boot.high_mem, ops.flat_memory);
     kern::String::set_allocator(&g_pmm, boot.phys_map_base);
     kern::PageHeap::direct_base = boot.phys_map_base;
-    kern::PageHeap::high_mem = boot.high_mem;
+    kern::PageHeap::high_mem = ops.flat_memory ? 0u : boot.high_mem; // flat memory is all in the direct map
     kern::PageHeap::high_page = ops.high_page;
     g_pmm.set_cpu_id_fn(ops.cpu_id);
     kern::PageHeap::pmm = &g_pmm;

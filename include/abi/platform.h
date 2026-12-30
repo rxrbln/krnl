@@ -131,6 +131,10 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformSunCg6 = 110,      // Sun SBus cg6 / GX / GXplus / TurboGX accelerated 8-bit graphics
     kPlatformSunTcx = 111,      // Sun SBus TCX / S24 8-bit + 24-bit CPlane framebuffer
     kPlatform16550 = 112,       // 16550 port beside the console: 8 registers over the range, clock_hz: its input clock
+    kPlatformBfinSport = 113,   // Synchronous serial port of a Blackfin; irq: its receive DMA channel, the next one its transmit channel
+    kPlatformBfinSpi = 114,     // SPI port of a Blackfin; clock_hz: twice its rate with a divisor of 1, SpiCall: the chips on it
+    kPlatformBfinUart = 115,    // UART of a Blackfin
+    kPlatformBfinTwi = 116,     // Two-wire interface (I2C) of a Blackfin, its rate set
     kPlatformBusNand = 117,     // Raw NAND flash on a memory bus: data at the start of the range, the latches where the tree says
 };
 

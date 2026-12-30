@@ -53,6 +53,17 @@ struct MemRegion {
     uint32_t reserved;
 };
 
+struct DmaRing {
+    PhysAddr base;
+    uint32_t part, parts; // as in abi::DmaRing
+    uint32_t unit;        // bytes of one access
+    bool from_device;
+};
+
+struct DmaProgress {
+    uint32_t done, errors;
+};
+
 struct BootModule {
     const char* name;
     const uint8_t* data;
@@ -504,6 +515,20 @@ struct HalOps {
     // pa != 0 && flags != 0 maps a new 2 MiB leaf (or updates flags in-place if already mapped to the same pa).
     bool (*aspace_map_huge)(AspaceId aspace, VirtAddr va, PhysAddr pa, uint32_t flags) = nullptr;
     bool prot_none_supported = false;
+    // No address translation: a program's addresses are physical ones, and aspace_map_page takes every page with va == pa.
+    // Programs are loaded where there is room and get their memory at once, in one piece; there is no fork.
+    bool flat_memory = false;
+    // Flat memory: programs' code goes into blocks of this many bytes, aligned to it, that hold nothing else, so that one descriptor opens a
+    // whole block. code_block_use tells of a new one, and of one given back. 0 = no such blocks.
+    uint32_t code_block = 0;
+    void (*code_block_use)(PhysAddr block, bool used) = nullptr;
+    // The CPUs do not see each other's writes in their caches: the threads of a program stay together on one of them, a driver on the first.
+    bool one_cpu_programs = false;
+    // Channels of a shared DMA controller, named by their interrupts. dma_progress acknowledges the interrupt and drops the finished parts
+    // from the cache. Null without such a controller.
+    bool (*dma_open)(IrqId irq, const DmaRing& ring) = nullptr;
+    DmaProgress (*dma_progress)(IrqId irq) = nullptr;
+    void (*dma_stop)(IrqId irq) = nullptr;
     // The machine's clock, 0 = it has no valid time; null without a clock, or one that cannot be set.
     uint64_t (*rtc_unix_secs)() = nullptr;
     void (*rtc_set_unix_secs)(uint64_t secs) = nullptr;

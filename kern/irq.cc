@@ -78,12 +78,21 @@ void irq_unmask_owned(uint32_t slot) {
     for (const uint32_t irq : g_tasks[slot].irqs) irq_unmask_if_serviced(irq);
 }
 
-int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
+// The first CPU has the devices: where a program does not run on all CPUs, a driver runs there.
+static void near_devices(Task* t, bool* should_resched) {
+    if (!g_hal->one_cpu_programs || process_of(t).threads != 0) return;
+    affinity(*t).assign(g_per_cpu[g_boot->boot_cpu_id].self);
+    update_rt_reservation(*t);
+    *should_resched |= current_cpu() != g_boot->boot_cpu_id;
+}
+
+int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const hal::IrqId irq = sqe.handle;
     if (irq == 0) return abi::kErrInval;
     bool irq_allowed = ((t->caps & abi::kCapSuper) != 0) || task_owns_pci_dev(t->pid, irq);
     if (!irq_allowed && (t->caps & kCapConsole) != 0 &&
-        (irq == g_boot->console_irq || irq == 1u || irq == 12u)) {
+        (irq == g_boot->console_irq || irq == 1u || irq == 12u ||
+         (g_boot->console_kind == abi::kConsoleBfinUart && irq == g_boot->console_irq + 1u))) { // its transmitter
         irq_allowed = true;
     }
     if (!irq_allowed && (t->caps & kCapBlk) != 0 && irq == g_boot->blk_irq) {
@@ -95,7 +104,8 @@ int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
     for (uint32_t i = 0; !irq_allowed && i < g_boot->platform_device_count; ++i) {
         const hal::PlatformDevice& dev = g_boot->platform_devices[i];
         const uint32_t cap = platform_cap(dev.kind);
-        irq_allowed = dev.irq && dev.irq == irq && (t->caps & cap);
+        const uint32_t lines = dev.kind == abi::kPlatformBfinSport ? 2u : 1u; // receive and transmit
+        irq_allowed = dev.irq && irq - dev.irq < lines && (t->caps & cap);
     }
     for (uint32_t i = 0; !irq_allowed && i < g_isa_dev_count; ++i) { // floppy controller, serial ports
         const abi::IsaDevice& d = g_isa_devs[i];
@@ -119,6 +129,7 @@ int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
     if (irq > kMaxClaimableIrq) {
         return abi::kErrInval;
     }
+    near_devices(t, should_resched);
     if (IrqClaim* c = irq_claim(irq, t->slot)) {
         c->pending = false;
     } else {
@@ -234,7 +245,9 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kIpcReply:
             return handle_ipc_reply(t, sqe);
         case abi::OpCode::kDevMap:
-            return handle_dev_map(t, sqe);
+            if (const int32_t rc = handle_dev_map(t, sqe); rc != abi::kErrOk || sqe.op_flags != abi::kDevMapPlatform) return rc;
+            near_devices(t, should_resched);
+            return abi::kErrOk;
         case abi::OpCode::kShmCreate:
             return handle_shm_create(t, sqe);
         case abi::OpCode::kShmMap:
@@ -252,7 +265,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kSpawn:
             return handle_spawn(t, sqe);
         case abi::OpCode::kIrqClaim:
-            return handle_irq_claim(t, sqe);
+            return handle_irq_claim(t, sqe, should_resched);
         case abi::OpCode::kIrqPoll:
             return handle_irq_poll(t, sqe);
         case abi::OpCode::kIrqWait:
@@ -261,6 +274,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrInval;
         case abi::OpCode::kSwap:
             return handle_swap(t, sqe, should_resched);
+        case abi::OpCode::kDmaRing:
+            return handle_dma_ring(t, sqe);
         case abi::OpCode::kFileControl:
             return handle_prefix_meta_op(t, sqe, abi::OpCode::kFileControl, should_resched);
         case abi::OpCode::kStat:
@@ -617,10 +632,14 @@ void on_irq(hal::IrqId irq) {
     if (irq >= g_irq_lines.size()) return;
     IrqLine& line = g_irq_lines[irq];
     line.fire_tick = g_timer_ticks;
-    irq_look_for_stray(irq, line);
-    msi_check_storm(irq, line);
+    const bool ring = dma_ring_irq(irq);
+    if (!ring) {
+        irq_look_for_stray(irq, line);
+        msi_check_storm(irq, line);
+    }
     const hal::CpuId cpu = current_cpu();
     const bool preempt = irq_wake_claims(irq, cpu);
+    if (ring) (void)irq_open(irq); // the kernel has serviced it
     const bool idle = __atomic_load_n(&g_per_cpu[cpu].idle, __ATOMIC_ACQUIRE) != 0u;
     if (preempt && !idle) schedule_next();
 }

@@ -284,7 +284,7 @@ void Task::set_state(TaskState s, uint64_t submitted) {
     // A wait that ended before the CPU was given up is no wakeup.
     const bool was_blocked = (state == TaskState::kBlocked);
     if (s == TaskState::kRunnable && was_blocked && running_on_cpu == -1 && !stopped) {
-        if (__builtin_expect(trace_mode == TraceMode::Full, false)) trace_wake(*this, submitted);
+        if (tracing() && trace_mode == TraceMode::Full) trace_wake(*this, submitted);
         mark_woken(slot);
     } else clear_woken(slot);
     g_in_state[static_cast<size_t>(state)].clear(slot);
@@ -312,7 +312,7 @@ void Task::set_stop(uint8_t why, bool on) {
 }
 
 static uint32_t choose_home_cpu(const Task& t) {
-    const kern::CpuSet& allowed = affinity(t);
+    const kern::CpuSet& allowed = allowed_cpus(t);
     const bool avoid_reserved = kRtReserve && t.rt_prio == 0 && has_unreserved_cpu(t);
     const uint32_t last = t.last_cpu;
     if (last < g_cpu_limit && g_online_cpus.test(last) && allowed.test(last) &&
@@ -2851,6 +2851,7 @@ static bool try_fast_vm_lookup(Task& leader, uint32_t handle, uint32_t& out_vm_i
 }
 
 int try_fast_vm_sqe(hal::CpuId cpu, Task* caller, const abi::Sqe& sqe, int32_t& out_res, bool& out_need_sched) {
+    if constexpr (!kHasVm) return 0;
     if ((caller->caps & kCapSuper) == 0u && caller->uid != 0u) return 0;
     const uint32_t op = sqe.op_flags;
     if (op != abi::kVmRun && op != abi::kVmMsi && op != abi::kVmSetIrq) return 0;
@@ -3131,6 +3132,7 @@ int32_t vm_run(Task* t, const abi::Sqe& sqe, uint32_t vm_id, VcpuObject& v, bool
 }
 
 int32_t handle_vm(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    if constexpr (!kHasVm) return abi::kErrNotImpl;
     if (sqe.op_flags < kPerfVmOps) ++g_per_cpu[current_cpu()].vm_ops[sqe.op_flags];
     if (sqe.op_flags == abi::kVmQuery) {
         abi::VmCaps caps{};

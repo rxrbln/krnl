@@ -116,6 +116,7 @@ void release_task_resources(Task& child) {
     for (const uint32_t irq : child.irqs) {
         const IrqClaim* c = irq_claim(irq, slot);
         const bool pending = c->pending;
+        dma_ring_close(irq, slot);
         kern::Vec<IrqClaim>& claims = g_irq_lines[irq].claims;
         claims.erase(static_cast<size_t>(c - claims.begin()));
         if (pending && !claims.empty()) irq_unmask_if_serviced(irq);

@@ -207,7 +207,7 @@ bool debug_page(Task& p, hal::VirtAddr va, bool write, hal::PhysAddr* pa) {
         if (!g_hal->aspace_query_page(p.aspace, va, pa, nullptr) || *pa == 0) return false;
         __atomic_fetch_add(&p.page_changes, 1u, __ATOMIC_RELAXED);
     }
-    if (!write || g_pmm.ref_count(*pa) <= 1) return true;
+    if (!write || !shared_page(*pa)) return true;
     const hal::PhysAddr copy = g_pmm.alloc_page(kern::PageUse::kUser);
     if (copy == 0) return false;
     const auto prot = static_cast<uint8_t>(flags & (hal::kMapRead | hal::kMapWrite | hal::kMapExec));
@@ -779,7 +779,7 @@ void on_ipi(hal::CpuId cpu_id) {
         if (cur_idx < g_task_count) {
             Task& cur = g_tasks[cur_idx];
             deliver_pending_signal(cur);
-            if (!cur.runnable() || !affinity(cur).test(cpu_id)) {
+            if (!cur.runnable() || !allowed_cpus(cur).test(cpu_id)) {
                 schedule_next();
                 return;
             }

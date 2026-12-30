@@ -1354,6 +1354,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     svcs[0].pid = spawn_with_caps(ring, svcs[0].name, svcs[0].caps, abi::kSpawnServer);
     // Further spawn messages share the UART with the console startup banner.
     if (svcs[0].pid >= 0) wait_for_service(ring, "/dev/cons");
+    // blk-srv may find flash there; devmgr starts it only later.
+    static constexpr const char* kSpiBuses[] = {"adi,bfin-spi"};
+    if (usr::board_has(ring, kSpiBuses)) {
+        const int32_t pid = spawn_with_caps(ring, "spi-srv", abi::kCapServer, abi::kSpawnServer);
+        if (pid >= 0) wait_for_service(ring, "/dev/spi/ctl", pid);
+    }
     for (size_t i = 1; i < kCoreSvcs; ++i) {
         svcs[i].pid = spawn_with_caps(ring, svcs[i].name, svcs[i].caps, abi::kSpawnServer, svcs[i].args);
     }

@@ -713,6 +713,7 @@ static void pci_enable_hotplug_slots() {
 // Scans all PCIe bridges/hotplug ports for newly inserted or surprise-removed functions,
 // assigns BARs within parent bridge windows, configures MSI/MSI-X, and cleans up removed devices.
 int32_t pci_rescan_hotplug() {
+    if constexpr (!kHasPci) return abi::kErrNotImpl;
     if (!g_hal->pci_read32 || !g_hal->pci_write32) return abi::kErrNotImpl;
     int32_t changes = 0;
 
@@ -814,6 +815,7 @@ int32_t pci_rescan_hotplug() {
 // Called under the kernel lock. Append only, keeping existing device indices,
 // IRQs, mappings and parent chains intact. Never probe BARs on owned devices.
 int32_t pci_scan_usb() {
+    if constexpr (!kHasPci) return abi::kErrNotImpl;
     if (!g_hal->pci_read32 || !g_hal->pci_write32) return abi::kErrNotImpl;
     bool watch = false;
     for (size_t i = 0; i < g_pci_devs.size(); ++i) {
@@ -882,6 +884,7 @@ int32_t pci_scan_usb() {
 }
 
 void enumerate_pci_bus() {
+    if constexpr (!kHasPci) return;
     g_pci_devs.clear();
     enumerate_pci_bus_num(0, -1);
 #if defined(__powerpc__) && !defined(__powerpc64__)
@@ -972,7 +975,7 @@ void enumerate_device_tree() {
         const bool shared = p.kind == abi::kPlatformBcmThermal || p.kind == abi::kPlatformBcmVc4Disp || p.kind == abi::kPlatformBcmHdmiAudio;
         bool merged = false;
         for (size_t j = 0; !shared && j < g_dt_bus_devs.size(); ++j) {
-            if (g_dt_bus_devs[j].reg_addr == p.phys) {
+            if (g_dt_bus_devs[j].reg_addr == p.phys || (p.fdt_node && g_dt_bus_devs[j].dt_node == p.fdt_node)) {
                 if (g_dt_bus_devs[j].irq == 0 && p.irq != 0) g_dt_bus_devs[j].irq = p.irq;
                 merged = true;
                 break;
@@ -1429,6 +1432,7 @@ bool pci_irq_claimed(const PciDevice& d) {
 
 // A running driver keeps the interrupt it has, its function only gets the new one for kDevMapPciIntx.
 int32_t set_pci_routes(const abi::Sqe& sqe) {
+    if constexpr (!kHasPci) return abi::kErrNotImpl;
     const size_t count = sqe.len / sizeof(abi::PciIrqRoute);
     if (!g_hal->irq_of_line || !g_hal->irq_set_mode || !g_hal->pci_read32 || !g_hal->pci_write32) return abi::kErrNotImpl;
     if (count == 0 || sqe.len % sizeof(abi::PciIrqRoute) != 0) return abi::kErrInval;
@@ -1472,7 +1476,8 @@ uint32_t platform_cap(uint32_t kind) {
         kind == abi::kPlatformIngenicNand || kind == abi::kPlatformBusNand)
         return kCapBlk;
     if (kind == abi::kPlatformBcmI2c || kind == abi::kPlatformSunxiTwi ||
-        kind == abi::kPlatformJh7110I2c || kind == abi::kPlatformAppleI2c)
+        kind == abi::kPlatformJh7110I2c || kind == abi::kPlatformAppleI2c || kind == abi::kPlatformBfinSpi ||
+        kind == abi::kPlatformBfinTwi)
         return kCapServer;
     if (kind == abi::kPlatformBcmThermal) return abi::kCapSuper; // the mailbox also sets clocks and voltages
     return kCapConsole;

@@ -104,6 +104,7 @@ static void clear_trace() {
 }
 
 int32_t trace_control(Task* t, const abi::Sqe& sqe) {
+    if constexpr (!kHasTrace) return abi::kErrNotImpl;
     if (t->uid && !(t->caps & kCapSuper)) return abi::kErrPerm;
     char cmd[128];
     size_t n = 0;
@@ -179,6 +180,7 @@ int32_t trace_control(Task* t, const abi::Sqe& sqe) {
 // Header followed by physical ring slots. Only initialized records are
 // exposed. The decoder sorts by sequence; no linearization buffer needed.
 int32_t trace_read(Task* t, FdEntry& fd, const abi::Sqe& sqe) {
+    if constexpr (!kHasTrace) return abi::kErrNotImpl;
     if (t->uid && !(t->caps & kCapSuper)) return abi::kErrPerm;
     uint64_t off = sqe.aux[1];
     if (!off) fd.epoch = generation;

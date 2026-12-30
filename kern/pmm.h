@@ -31,7 +31,7 @@ public:
     static constexpr size_t kPerCpuBatch  = kPerCpuMagCap / 2;
 
     void init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_direct_base = 0, uint32_t cpus = 1,
-              hal::PhysAddr dma_end = 0, hal::PhysAddr high_mem = 0);
+              hal::PhysAddr dma_end = 0, hal::PhysAddr high_mem = 0, bool flat = false);
     void set_cpu_id_fn(hal::CpuId (*fn)()) { cpu_id_fn_ = fn; }
     hal::PhysAddr alloc_page(PageUse use = PageUse::kKernel);
     hal::PhysAddr alloc_contiguous(size_t num_pages, PageUse use = PageUse::kKernel);
@@ -46,14 +46,18 @@ public:
     bool retain_page(hal::PhysAddr pa);
     uint32_t ref_count(hal::PhysAddr pa) const;
     void free_page(hal::PhysAddr pa);
-    void drain_per_cpu_caches();
+    void drain_per_cpu_caches(); // before an allocation fails, also of what `shortage` frees
+    void (*shortage)() = nullptr;
 
     uint64_t total_usable_bytes() const { return total_usable_bytes_; }
     // Whether a program may have this many pages at once: the last ones are for first touches of memory it has already
     // (stack, BSS, heap, lazy mappings), which cannot return an error.
     bool can_spare(size_t num_pages) const {
-        const size_t free = free_for_programs();
-        return free >= touch_reserve_ && num_pages <= free - touch_reserve_;
+        auto enough = [&] {
+            const size_t free = free_for_programs();
+            return free >= touch_reserve_ && num_pages <= free - touch_reserve_;
+        };
+        return enough() || (shortage && (shortage(), enough()));
     }
     // Whether any program may still touch new memory: the last pages are for servers and small processes.
     bool can_touch() const { return free_for_programs() > touch_reserve_ / 2u; }
@@ -63,7 +67,8 @@ public:
     size_t free_pages() const { return __atomic_load_n(&free_pages_, __ATOMIC_RELAXED); }
     // Without what is kept for the kernel where it cannot reach all memory
     size_t free_for_programs() const {
-        const size_t free = free_pages(), kept = !high_mem_ ? 0 : zones_[0].free < low_reserve_ ? zones_[0].free : low_reserve_;
+        const size_t free = free_pages(), low = zones_[0].free;
+        const size_t kept = flat_ ? low : !high_mem_ ? 0 : low < low_reserve_ ? low : low_reserve_;
         return free > kept ? free - kept : 0;
     }
     size_t used_pages(PageUse use) const { return __atomic_load_n(&used_[static_cast<size_t>(use)], __ATOMIC_RELAXED); }
@@ -144,7 +149,9 @@ private:
         if (high_mem_ && may_be_high(use) && max_pa > high_mem_) return zones_[1].begin;
         return max_pa > dma_end_ ? dma_zone_.end : 0;
     }
-    bool may_take_spared(size_t num_pages, PageUse use) const { return !may_be_high(use) || kernel_can_spare(num_pages); }
+    bool may_take_spared(size_t num_pages, PageUse use) const {
+        return !high_mem_ || !may_be_high(use) || (!flat_ && low_to_spare(num_pages));
+    }
     hal::PhysAddr reach_of(hal::PhysAddr max_pa, PageUse use) const {
         return high_mem_ && !may_be_high(use) && max_pa > high_mem_ ? high_mem_ : max_pa;
     }
@@ -158,6 +165,7 @@ private:
     Zone dma_zone_{};
     hal::PhysAddr dma_end_ = 0;
     hal::PhysAddr high_mem_ = 0; // 0 when the kernel reaches all RAM
+    bool flat_ = false;          // flat memory: pages below high_mem are of no use to programs
     size_t low_reserve_ = 0;
     size_t touch_reserve_ = 0;
     uint64_t total_usable_bytes_ = 0;

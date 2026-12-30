@@ -239,9 +239,11 @@ struct UartPort {
 
     // Ports may share an interrupt.
     void claim(abi::IoRing& ring) {
-        irq = dev && dev->irq != 0 &&
-              usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, dev->irq, 0, 0, 0, 106)) == abi::kErrOk;
-        queues = irq && dev->tx_irq;
+        auto line = [&](uint32_t n) {
+            return n != 0 && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, n, 0, 0, 0, 106)) == abi::kErrOk;
+        };
+        irq = dev && line(dev->irq);
+        queues = irq && dev->tx_irq && (dev->irq_tx == 0 || line(dev->irq_tx));
         check_ms = absent() ? 0 : irq ? kCheckMs : kPollMs;
         rx_irqs = tx_late = 0;
         if (irq && dev->rx_irq_enable) dev->rx_irq_enable(dev);

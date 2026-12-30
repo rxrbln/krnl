@@ -27,6 +27,7 @@ SerialDev* probe_console(const abi::ConsoleDevInfo& c) {
     case abi::kConsoleZ8530Stride2:   return probe_zilog_z8530(base, c.irq, 0, 2);
     case abi::kConsoleZ8530Stride4:   return probe_zilog_z8530(base, c.irq, 0, 4);
     case abi::kConsoleAppleS5lMmio:   return probe_apple_s5l(base, c.irq);
+    case abi::kConsoleBfinUart:       return probe_bfin_uart(base, c.irq);
     default:                          return nullptr;
     }
 }

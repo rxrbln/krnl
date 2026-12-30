@@ -25,6 +25,7 @@ enum class Tx : uint8_t { kSent, kBusy, kGone }; // kGone: the port does not ans
 struct SerialDev {
     const char* name = nullptr;
     uint32_t irq = 0;     // receive interrupt, 0 without one
+    uint32_t irq_tx = 0;  // transmit interrupt if that is a line of its own
     uint32_t io_port = 0; // PC I/O port, 0 for a memory mapped port
     bool absent = false;  // found by its address only, nothing answered there
     uint32_t overruns = 0; // times the port reported that received bytes were lost
@@ -67,6 +68,7 @@ SerialDev* probe_arm_pl011(uintptr_t base, uint32_t irq);
 // Channel of a Z8530 or Z85C30 with its control and data register at these offsets.
 SerialDev* probe_zilog_z8530(uintptr_t base, uint32_t irq, uint32_t ctrl, uint32_t data);
 SerialDev* probe_apple_s5l(uintptr_t base, uint32_t irq);
+SerialDev* probe_bfin_uart(uintptr_t base, uint32_t irq);
 
 // The ports of the machine: [0] is the console the kernel reported, null if it has none; further entries may be null too.
 bool probe_ports(abi::IoRing& ring, const abi::ConsoleDevInfo& console, usr::Vec<SerialDev*>& ports);

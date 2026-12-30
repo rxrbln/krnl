@@ -59,6 +59,7 @@ size_t probe_platform_hosts(abi::IoRing& ring, Vec<SmbusHost*>& out);
 size_t probe_bcm_bsc(abi::IoRing& ring, const abi::PlatformDevInfo& dev, Vec<SmbusHost*>& out);
 size_t probe_sunxi_twi(abi::IoRing& ring, const abi::PlatformDevInfo& dev, Vec<SmbusHost*>& out);
 size_t probe_apple_i2c(abi::IoRing& ring, const abi::PlatformDevInfo& dev, Vec<SmbusHost*>& out);
+size_t probe_bfin_twi(abi::IoRing& ring, uint32_t index, const abi::PlatformDevInfo& dev, Vec<SmbusHost*>& out);
 #if KRNL_VF2_I2C
 size_t probe_dw_i2c(abi::IoRing& ring, const abi::PlatformDevInfo& dev, Vec<SmbusHost*>& out);
 #endif

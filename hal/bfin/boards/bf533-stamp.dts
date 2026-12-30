@@ -1,0 +1,31 @@
+// ADSP-BF533 STAMP
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+/include/ "bf533.dtsi"
+
+/ {
+    model = "ADSP-BF533 STAMP";
+    compatible = "adi,bf533-stamp", "adi,bf533";
+
+    chosen {
+        stdout-path = "serial0";
+    };
+};
+
+&clkin {
+    clock-frequency = <11059200>;
+};
+
+&memory {
+    reg = <0x00000000 0x08000000>;
+};
+
+&uart0 {
+    current-speed = <57600>;
+    status = "okay";
+};
+
+&rtc {
+    status = "okay";
+};

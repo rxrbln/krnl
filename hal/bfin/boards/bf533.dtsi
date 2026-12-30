@@ -1,0 +1,75 @@
+// Devices of the ADSP-BF533. A board (bf533-*.dts) switches on those that it connects.
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+/ {
+    #address-cells = <1>;
+    #size-cells = <1>;
+    interrupt-parent = <&sic>;
+
+    aliases {
+        serial0 = &uart0;
+    };
+
+    clkin: clkin {
+        compatible = "fixed-clock";
+        #clock-cells = <0>;
+    };
+
+    memory: memory@0 {
+        device_type = "memory";
+        reg = <0x00000000 0>;
+    };
+
+    sic: interrupt-controller@ffc00100 {
+        compatible = "adi,bfin-sic";
+        reg = <0xffc00100 0x100>;
+        interrupt-controller;
+        #interrupt-cells = <1>;
+    };
+
+    rtc: rtc@ffc00300 {
+        compatible = "adi,bfin-rtc";
+        reg = <0xffc00300 0x100>;
+        interrupts = <7>;
+        status = "disabled";
+    };
+
+    // interrupts: that of the receiving DMA channel, the sending one has the next number
+    uart0: serial@ffc00400 {
+        compatible = "adi,bfin-uart";
+        reg = <0xffc00400 0x100>;
+        interrupts = <14>;
+        status = "disabled";
+    };
+
+    spi: spi@ffc00500 {
+        compatible = "adi,bfin-spi";
+        reg = <0xffc00500 0x100>;
+        interrupts = <13>;
+        #address-cells = <1>;
+        #size-cells = <0>;
+        status = "disabled";
+    };
+
+    gpio: gpio@ffc00700 {
+        compatible = "adi,bfin-gpio";
+        reg = <0xffc00700 0x100>;
+        gpio-controller;
+        #gpio-cells = <2>;
+    };
+
+    sport0: sport@ffc00800 {
+        compatible = "adi,bfin-sport";
+        reg = <0xffc00800 0x100>;
+        interrupts = <9>;
+        status = "disabled";
+    };
+
+    sport1: sport@ffc00900 {
+        compatible = "adi,bfin-sport";
+        reg = <0xffc00900 0x100>;
+        interrupts = <11>;
+        status = "disabled";
+    };
+};

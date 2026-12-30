@@ -4,6 +4,11 @@
 
 // The thread pointer is not kept: a jump stays in its thread. The size of jmp_buf is in libc/setjmp.h.
 
+#if defined(__bfin__)
+#define setjmp _setjmp
+#define longjmp _longjmp
+#endif
+
 .section .text.setjmp, "ax", %progbits
 .globl setjmp
 .globl longjmp
@@ -766,6 +771,44 @@ __m68k_read_tp:
     trap    #2
     rts
 .size __m68k_read_tp, . - __m68k_read_tp
+
+#elif defined(__bfin__)
+
+setjmp:
+    P0 = R0;
+    [P0++] = R4;
+    [P0++] = R5;
+    [P0++] = R6;
+    [P0++] = R7;
+    [P0++] = P3;
+    [P0++] = P4;
+    [P0++] = P5;
+    [P0++] = FP;
+    [P0++] = SP;
+    R0 = RETS;
+    [P0] = R0;
+    R0 = 0;
+    RTS;
+
+longjmp:
+    P0 = R0;
+    R0 = R1;
+    CC = R0 == 0;
+    IF !CC JUMP 1f;
+    R0 = 1;
+1:
+    R4 = [P0++];
+    R5 = [P0++];
+    R6 = [P0++];
+    R7 = [P0++];
+    P3 = [P0++];
+    P4 = [P0++];
+    P5 = [P0++];
+    FP = [P0++];
+    SP = [P0++];
+    R1 = [P0];
+    RETS = R1;
+    RTS;
 
 #else
 #error "setjmp of this architecture"

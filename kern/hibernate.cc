@@ -840,7 +840,7 @@ int32_t s4_execute_restore() {
 } // namespace
 
 bool pm_s4_active() {
-    return g_s4.mode != S4State::Mode::kIdle;
+    return kHasSuspend && g_s4.mode != S4State::Mode::kIdle;
 }
 
 bool pm_s4_is_owner(uint32_t slot) {
@@ -848,11 +848,11 @@ bool pm_s4_is_owner(uint32_t slot) {
 }
 
 void pm_s4_on_task_exit(uint32_t slot) {
-    if (g_s4.owner_slot == slot) g_s4.reset();
+    if (kHasSuspend && g_s4.owner_slot == slot) g_s4.reset();
 }
 
 int32_t pm_s4_hibernate_step(Task* t, const char* dev_path, size_t dev_len, size_t write_len, bool* should_resched) {
-    if (!g_hal || !g_hal->hibernate_snapshot || !g_hal->poweroff_s4) return abi::kErrNotImpl;
+    if (!kHasSuspend || !g_hal || !g_hal->hibernate_snapshot || !g_hal->poweroff_s4) return abi::kErrNotImpl;
     if (pm_s3_active()) return abi::kErrBusy;
     if (g_s4.mode != S4State::Mode::kIdle && (g_s4.mode != S4State::Mode::kHibernate || g_s4.owner_slot != t->slot)) {
         return abi::kErrBusy;
@@ -1100,7 +1100,7 @@ int32_t pm_s4_hibernate_step(Task* t, const char* dev_path, size_t dev_len, size
 }
 
 int32_t pm_s4_resume_step(Task* t, const char* dev_path, size_t dev_len, size_t write_len, bool* should_resched) {
-    if (!g_hal || !g_hal->hibernate_restore || !g_hal->hibernate_id) return abi::kErrNotImpl;
+    if (!kHasSuspend || !g_hal || !g_hal->hibernate_restore || !g_hal->hibernate_id) return abi::kErrNotImpl;
     if (pm_s3_active()) return abi::kErrBusy;
     if (g_s4.mode != S4State::Mode::kIdle && (g_s4.mode != S4State::Mode::kResume || g_s4.owner_slot != t->slot)) {
         return abi::kErrBusy;

@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
 ARCH ?= riscv64
+# SMP=0: one CPU even if there are more (so far on the BF561)
+SMP ?= 1
 VIRT_CPUS ?= 2
 DISK_IMG ?= build/$(ARCH)/disk.img
 # Kernel command line of the run targets
@@ -392,8 +394,35 @@ else ifeq ($(ARCH),i860)
   USER_PIE_AFLAGS := $(ARCHFLAGS)
   USER_LD     := user/user_i860.ld
   KRNL_BASE   ?= 0xff800000
+else ifeq ($(ARCH),bfin)
+  # The board, its processor first
+  PLATFORM    ?= bf533-stamp
+  BFIN_DTS    ?= hal/bfin/boards/$(PLATFORM).dts
+  BFIN_CHIP   := $(firstword $(subst -, ,$(PLATFORM)))
+  # Its revision, as GCC takes it: that of the board's gives a faster kernel than the workarounds for all
+  BFIN_SILICON ?= any
+  BFIN_PREFIX ?= bfin-elf-
+  CXX         := $(BFIN_PREFIX)g++
+  AS          := $(BFIN_PREFIX)gcc
+  LD          := $(BFIN_PREFIX)ld -q # programs keep their relocations, the kernel moves them
+  AR          := $(BFIN_PREFIX)ar
+  OBJCOPY     := $(BFIN_PREFIX)objcopy
+  BOOT_STRIP  := $(BFIN_PREFIX)strip --strip-unneeded
+  TRIPLE      := bfin-unknown-none-elf
+  USER_TRIPLE := bfin-unknown-none-elf
+  # int32_t is int, as on the other architectures: GCC has long
+  ARCHFLAGS       := -mcpu=$(BFIN_CHIP)-$(BFIN_SILICON) -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error -U__INT32_TYPE__ -D__INT32_TYPE__=int -U__UINT32_TYPE__ -D__UINT32_TYPE__=unsigned
+  # B3 is the thread pointer
+  USER_AFLAGS     := $(ARCHFLAGS) -ffixed-B3
+  USER_PIE_AFLAGS := $(USER_AFLAGS)
+  ifeq ($(BFIN_CHIP):$(filter 0,$(SMP)),bf561:)
+  ARCHFLAGS   += -DBFIN_CPUS=2
+  endif
+  USER_LD     := user/user_bfin.ld
+  BFIN_LIBGCC := $(shell $(CXX) $(ARCHFLAGS) -print-libgcc-file-name)
+  ADD_LIBGCC   = && printf 'OPEN $@\nADDLIB $(BFIN_LIBGCC)\nSAVE\nEND\n' | $(AR) -M && $(AR) d $@ emutls.o
 else
-  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, riscv32, aarch64, arm, x86, x86_64, ppc, ppc64, ppc64le, mips64, mipsel, mips, sparc, sparc64, ia64, alpha, hppa, m68k, i860)
+  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, riscv32, aarch64, arm, x86, x86_64, ppc, ppc64, ppc64le, mips64, mipsel, mips, sparc, sparc64, ia64, alpha, hppa, m68k, i860, bfin)
 endif
 
 # Real-time scheduling class and its scheduler tweaks. Real-time is disabled by
@@ -409,8 +438,21 @@ RT_CLASS ?= $(RT)
 RT_RESERVE ?= $(RT)
 RT_LOCAL_TIMER ?= $(RT)
 
+# Parts of the kernel that a small system can leave out with NAME=0; their operations answer kErrNotImpl.
+#   PCI       PCI buses, message signaled interrupts, AGP
+#   SUSPEND   suspend to memory and to disk
+#   SWAP      swap areas
+#   VM        virtual machines (kVm)
+#   TRACE     tracing (/dev/trace)
+KRNL_PARTS := $(if $(filter bfin,$(ARCH)),0,1)
+PCI ?= $(KRNL_PARTS)
+SUSPEND ?= $(KRNL_PARTS)
+SWAP ?= $(KRNL_PARTS)
+VM ?= $(KRNL_PARTS)
+TRACE ?= 1
+
 # Switches of the kernel, 0 or 1. Its objects for others than the defaults have a directory of their own.
-KRNL_DEFAULTS := RT_CLASS=0 RT_RESERVE=0 RT_LOCAL_TIMER=0
+KRNL_DEFAULTS := RT_CLASS=0 RT_RESERVE=0 RT_LOCAL_TIMER=0 $(foreach p,PCI SUSPEND SWAP VM,$(p)=$(KRNL_PARTS)) TRACE=1
 KRNL_SWITCHES := $(foreach d,$(KRNL_DEFAULTS),$(firstword $(subst =, ,$(d))))
 $(foreach s,$(KRNL_SWITCHES),$(if $(filter 0 1,$($(s))),,$(error $(s) is 0 or 1, not '$($(s))')))
 KRNL_SETTING  := $(foreach s,$(KRNL_SWITCHES),$(s)=$($(s)))
@@ -425,6 +467,9 @@ USER_LIB := build/$(ARCH)/libusr.a
 LIBC_LIB := build/$(ARCH)/libc.a
 LIBCXX_LIB := build/$(ARCH)/libcxx.a
 BUILD_DIR := build/$(ARCH)-$(PLATFORM)
+ifeq ($(ARCH)-$(SMP),bfin-0)
+BUILD_DIR := $(BUILD_DIR)-up
+endif
 # SELFTEST=1: kernel and HAL with the test-only code (KRNL_SELFTEST) in their own directories; programs are shared
 SELFTEST ?= 0
 ifeq ($(SELFTEST),1)
@@ -441,6 +486,9 @@ HAL_DIR     := hal/ppc64/$(PLATFORM)
 endif
 ifneq ($(filter mipsel mips,$(ARCH)),)
 HAL_DIR     := hal/mips/$(PLATFORM)
+endif
+ifeq ($(ARCH),bfin)
+HAL_DIR     := hal/bfin/$(BFIN_CHIP)
 endif
 # ld.lld starts MIPS programs at __start unless told otherwise
 DYN_ENTRY := $(if $(filter mipsel mips mips64,$(ARCH)),-e _start)
@@ -490,7 +538,7 @@ endif
 # The platforms of an architecture share its objects. Those of ppc64 have different CPUs: the objects for another one go.
 CPU_STAMP := build/$(ARCH)/cpu
 CPU_SYNC  := $(shell mkdir -p $(dir $(CPU_STAMP)); was=$$(cat $(CPU_STAMP) 2>/dev/null); [ "$$was" = "$(strip $(ARCHFLAGS))" ] || { \
-	[ -z "$$was" ] || find build/$(ARCH) -name '*.[oad]' -delete -o -name '*.so' -delete -o -name '*.elf' -delete; \
+	[ -z "$$was" ] || find build/$(ARCH) $(wildcard build/$(ARCH)-*) -name '*.[oad]' -delete -o -name '*.so' -delete -o -name '*.elf' -delete; \
 	printf '%s\n' "$(strip $(ARCHFLAGS))" > $(CPU_STAMP); })
 
 # VisionFive 2 I2C buses are enabled by default only for that board.
@@ -597,7 +645,7 @@ USER_PIC_CXXFLAGS := \
 	-ffunction-sections \
 	-fdata-sections
 
-ifneq ($(filter ia64 alpha hppa m68k i860,$(ARCH)),)
+ifneq ($(filter ia64 alpha hppa m68k i860 bfin,$(ARCH)),)
 # GCC cross-compiler does not accept Clang's --target or -fno-c++-static-destructors.
 COMMON_FLAGS      := $(filter-out --target=%,$(COMMON_FLAGS))
 CXXFLAGS          := $(filter-out --target=% -fno-c++-static-destructors,$(CXXFLAGS)) -Wno-error
@@ -647,6 +695,7 @@ KERN_OBJS := \
 	$(KERN_DIR)/hibernate.o \
 	$(KERN_DIR)/mm.o \
 	$(KERN_DIR)/swap.o \
+	$(KERN_DIR)/dma.o \
 	$(KERN_DIR)/ipc.o \
 	$(KERN_DIR)/trace.o \
 	$(KERN_DIR)/vfs.o \
@@ -741,6 +790,13 @@ USER_ELFS := \
 	$(USER_DIR)/gldemo.elf \
 	$(USER_DIR)/glgears.elf \
 	$(USER_DIR)/vkdemo.elf
+
+ifeq ($(ARCH),bfin)
+# The programs in the kernel image. BFIN_EXTRA_MODS adds some, as bfin-dma, which makes a stream with a serial port (SPORT)
+BFIN_MODS := init cons-srv tmpfs-srv devmgr sh spi-srv $(if $(filter bf537,$(BFIN_CHIP)),i2c-srv) hello threadtest bfin-protect \
+	$(if $(filter bf561,$(BFIN_CHIP)),bfin-smp) $(BFIN_EXTRA_MODS)
+USER_ELFS := $(BFIN_MODS:%=$(USER_DIR)/%.elf)
+endif
 
 ifneq ($(RIVR_SHELL),)
 USER_ELFS += $(USER_DIR)/ext2_ls.elf $(USER_DIR)/ext2_cat.elf
@@ -978,6 +1034,36 @@ ifeq ($(ARCH),i860)
 HAL_OBJS += $(BUILD_DIR)/hal/fpemu.o
 endif
 
+ifeq ($(ARCH),bfin)
+LDLIBS   := $(BFIN_LIBGCC)
+ifeq ($(BFIN_CHIP),bf561)
+ifneq ($(SMP),0)
+HAL_OBJS += $(BUILD_DIR)/hal/core_b.o
+$(BUILD_DIR)/hal/core_b.o: $(HAL_DIR)/core_b.S $(HAL_DIR)/core_b.h
+	@mkdir -p $(dir $@)
+	$(AS) $(ASFLAGS) -c $< -o $@
+endif
+endif
+$(BUILD_DIR)/hal/start.o $(BUILD_DIR)/hal/trap.o $(BUILD_DIR)/hal/core_b.o: $(wildcard hal/bfin/common/*)
+$(BUILD_DIR)/modules.h: FORCE
+	@mkdir -p $(dir $@)
+	@{ printf '#define BFIN_MODULES(M)'; for m in $(BFIN_MODS); do printf ' M(%s, "%s", "%s.elf")' $$(echo $$m | tr - _) $$m $$m; done; echo; } > $@.new
+	@cmp -s $@.new $@ && rm $@.new || mv $@.new $@
+$(BUILD_DIR)/board.dts: FORCE
+	@mkdir -p $(dir $@)
+	@{ echo '/include/ "$(BFIN_DTS)"'; $(if $(CMDLINE),echo '/ { chosen { bootargs = "$(CMDLINE)"; }; };';) } > $@.new
+	@cmp -s $@.new $@ && rm $@.new || mv $@.new $@
+$(BUILD_DIR)/board.dtb: $(BUILD_DIR)/board.dts $(BFIN_DTS) $(wildcard hal/bfin/boards/*.dtsi)
+	dtc -q -I dts -O dtb -i . -i hal/bfin/boards -o $@ $<
+$(BUILD_DIR)/hal/hal.o: $(BUILD_DIR)/modules.h
+$(BUILD_DIR)/hal/hal.o: private CXXFLAGS += -I$(BUILD_DIR)
+$(BUILD_DIR)/hal/boot_mods.o: $(BUILD_DIR)/modules.h $(BUILD_DIR)/board.dtb
+$(BUILD_DIR)/hal/boot_mods.o: private ASFLAGS += -I$(BUILD_DIR) -Wa,-I$(BUILD_DIR)
+$(TARGET): hal/bfin/common/linker.ld
+$(BUILD_DIR)/krnl.bin: $(TARGET)
+	$(OBJCOPY) -O binary $< $@
+endif
+
 ifeq ($(ARCH),riscv64)
 LDFLAGS  += --defsym=KRNL_BASE=$(KRNL_BASE)
 HAL_OBJS += $(BUILD_DIR)/hal/board.o
@@ -1013,7 +1099,7 @@ endif
 all: $(TARGET) $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 
 $(TARGET): $(HAL_OBJS) $(KERN_LIB) $(HAL_DIR)/linker.ld
-	$(LD) $(LDFLAGS) -o $@ $(HAL_OBJS) $(KERN_LIB)
+	$(LD) $(LDFLAGS) -o $@ $(HAL_OBJS) $(KERN_LIB) $(LDLIBS)
 
 ifeq ($(ARCH)-$(PLATFORM),ppc-prep)
 $(BUILD_DIR)/mkprep: $(HAL_DIR)/mkprep.c
@@ -1429,7 +1515,7 @@ $(LIBC_LIB): $(USER_DIR)/libusr_context.o
 
 $(USER_DIR)/libusr_context.o: user/libusr/context.S
 	@mkdir -p $(dir $@)
-	$(CXX) $(if $(filter ia64 alpha hppa m68k i860,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_AFLAGS) -c $< -o $@
+	$(CXX) $(if $(filter ia64 alpha hppa m68k i860 bfin,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_AFLAGS) -c $< -o $@
 
 ifeq ($(ARCH),alpha)
 LIBUSR_OBJS += $(USER_DIR)/libusr_div_alpha.o
@@ -1518,6 +1604,15 @@ $(USER_DIR)/libusr_div64.o: user/libusr/div64.cc
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 endif
 
+ifeq ($(ARCH),bfin)
+LIBUSR_OBJS += $(USER_DIR)/libusr_bfin_atomic.o
+$(LIBC_LIB): $(USER_DIR)/libusr_bfin_atomic.o
+
+$(USER_DIR)/libusr_bfin_atomic.o: user/libusr/bfin_atomic.cc include/abi/bfin.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+endif
+
 ifeq ($(ARCH),arm)
 LIBUSR_OBJS += $(USER_DIR)/libusr_arm_aeabi.o
 $(LIBC_LIB): $(USER_DIR)/libusr_arm_aeabi.o
@@ -1591,7 +1686,7 @@ $(USER_DIR)/libusr_alloc.o: user/libusr/alloc.cc user/common/tlsf.h user/common/
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 
 $(USER_LIB): $(LIBUSR_OBJS)
-	rm -f $@ && $(AR) rcs $@ $(LIBUSR_OBJS)
+	rm -f $@ && $(AR) rcs $@ $(LIBUSR_OBJS) $(ADD_LIBGCC)
 
 DBG_LIB := build/$(ARCH)/libdbg.a
 
@@ -1667,7 +1762,7 @@ $(USER_DIR)/libc_crt1.o: user/libc/crt1.cc
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
 $(LIBC_LIB): $(USER_DIR)/libc_crt1.o $(USER_DIR)/libc.o $(USER_DIR)/libc_fltconv.o $(USER_DIR)/libc_stdlib_ext.o $(USER_DIR)/libc_wchar.o $(USER_DIR)/libc_math.o $(USER_DIR)/libc_math_c99.o $(USER_DIR)/libc_fenv.o $(USER_DIR)/libc_softquad.o $(USER_DIR)/libc_scanf.o $(USER_DIR)/libc_posix.o $(USER_DIR)/libc_calendar.o $(USER_DIR)/libc_socket.o $(USER_DIR)/libc_posix_std.o $(USER_DIR)/libc_pthread.o
-	rm -f $@ && $(AR) rcs $@ $^
+	rm -f $@ && $(AR) rcs $@ $^ $(ADD_LIBGCC)
 
 LIBCXX_HEADERS := $(wildcard include/c++/*)
 LIBCXX_CXXFLAGS := $(USER_CXXFLAGS) -Iinclude/c++ -Iinclude/libc
@@ -1692,7 +1787,7 @@ $(LIBCXX_LIB): $(USER_DIR)/libcxx_new.o $(USER_DIR)/libcxx_cxa_abi.o $(USER_DIR)
 	rm -f $@ && $(AR) rcs $@ $^
 
 # Core system servers (srv/), block subsystem (blk/), and networking subsystem (net/).
-SERIAL_DRVS := ns-16550 arm-pl011 zilog-z8530 apple-s5l
+SERIAL_DRVS := ns-16550 arm-pl011 zilog-z8530 apple-s5l bfin-uart
 SERIAL_DRV_H := serial/drivers/serial_drv.h user/common/mem.h user/common/vec.h
 SERIAL_DRV_OBJS := $(USER_DIR)/serial_probe.o $(SERIAL_DRVS:%=$(USER_DIR)/serial_%.o)
 
@@ -2230,6 +2325,27 @@ $(USER_DIR)/tasktest.elf: tests/tasktest/main.cc include/abi/pci.h user/common/p
 	$(CXX) $(USER_CXXFLAGS) -c tests/tasktest/main.cc -o $(USER_DIR)/tasktest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tasktest.o $(LIBC_LIB)
 
+$(USER_DIR)/bfin-protect.elf: tests/bfin-protect/main.cc include/abi/bfin.h user/common/ring_client.h $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/bfin-protect.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/bfin-protect.o $(LIBC_LIB)
+
+$(USER_DIR)/bfin-dma.elf: tests/bfin-dma/main.cc include/abi/ring.h include/abi/platform.h user/common/bfin_sport.h user/common/dma_ring.h user/common/hwio.h $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $(USER_DIR)/bfin-dma.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/bfin-dma.o $(LIBC_LIB)
+
+$(USER_DIR)/bfin-loops.elf: tests/bfin-loops/main.cc tests/bfin-loops/loops.S user/common/ring_client.h $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $(USER_DIR)/bfin-loops.o
+	$(AS) $(USER_AFLAGS) -c tests/bfin-loops/loops.S -o $(USER_DIR)/bfin-loops-code.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/bfin-loops.o $(USER_DIR)/bfin-loops-code.o $(LIBC_LIB)
+
+$(USER_DIR)/bfin-smp.elf: tests/bfin-smp/main.cc user/common/ring_client.h $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $(USER_DIR)/bfin-smp.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/bfin-smp.o $(LIBC_LIB)
+
 $(USER_DIR)/filetest.elf: tests/filetest/main.cc user/common/file_position.h user/common/ring_client.h include/libc/termios.h include/libc/sys/ioctl.h include/libc/signal.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c tests/filetest/main.cc -o $(USER_DIR)/filetest.o
@@ -2382,7 +2498,7 @@ $(PIC_DIR)/libusr_alloc.o: user/libusr/alloc.cc user/common/tlsf.h user/common/s
 
 $(PIC_DIR)/libusr_context.o: user/libusr/context.S
 	@mkdir -p $(dir $@)
-	$(CXX) $(if $(filter ia64 alpha hppa m68k i860,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_PIE_AFLAGS) -fPIC -c $< -o $@
+	$(CXX) $(if $(filter ia64 alpha hppa m68k i860 bfin,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_PIE_AFLAGS) -fPIC -c $< -o $@
 
 $(PIC_DIR)/libusr_div64.o: user/libusr/div64.cc
 	@mkdir -p $(dir $@)
@@ -2619,6 +2735,19 @@ $(USER_DIR)/ext2_sensors.elf: user/ext2bin/sensors.cc hwmon/core/hwmon.h $(HWMON
 	$(CXX) $(USER_CXXFLAGS) -Ihwmon -c $< -o $(USER_DIR)/ext2_sensors.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_sensors.o $(HWMON_OBJS) $(LIBC_LIB)
 
+# SPI: the server with its buses and the sensors on them
+SPI_SRV_OBJS := $(USER_DIR)/spi_bfin_spi.o $(USER_DIR)/spi_max31723.o
+SPI_SRV_HDRS := spi/spi.h hwmon/core/hwmon.h user/common/ring_client.h user/common/hwio.h $(ABI_HDRS)
+
+$(USER_DIR)/spi_%.o: spi/%.cc $(SPI_SRV_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ispi -c $< -o $@
+
+$(USER_DIR)/spi-srv.elf: spi/spi-srv/main.cc user/common/vec.h user/common/shm_map.h user/common/klog.h $(SPI_SRV_HDRS) $(SPI_SRV_OBJS) $(HWMON_OBJS) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ispi -c spi/spi-srv/main.cc -o $(USER_DIR)/spi-srv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/spi-srv.o $(SPI_SRV_OBJS) $(HWMON_OBJS) $(USER_LIB)
+
 # Generic I2C/SMBus core (also linked by gpu-srv for DDC) and the i2c-srv host-controller server
 I2C_CORE_OBJS := $(USER_DIR)/i2c_core.o $(USER_DIR)/i2c_algo_bit.o $(USER_DIR)/i2c_clock.o
 I2C_CORE_HDRS := i2c/core/i2c.h i2c/core/algo_bit.h $(ABI_HDRS)
@@ -2631,6 +2760,7 @@ I2C_SRV_OBJS := \
 	$(USER_DIR)/i2c_bcm_bsc.o \
 	$(USER_DIR)/i2c_sunxi_twi.o \
 	$(USER_DIR)/i2c_apple_i2c.o \
+	$(USER_DIR)/i2c_bfin_twi.o \
 	$(USER_DIR)/i2c_ec_smbus.o \
 	$(USER_DIR)/i2c_acpi_ec.o \
 	$(USER_DIR)/acpi_client_client.o \
@@ -4927,7 +5057,8 @@ $(USER_DIR)/boot/%.elf: $(USER_DIR)/%.elf
 	@mkdir -p $(dir $@)
 	@if [ -s $< ]; then $(BOOT_STRIP) -o $@ $<; else cp $< $@; fi
 
-$(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(BOOT_ELFS) assets/console8x16.psf assets/font8x8.psf $(USER_DIR)/.interactive_mode
+BOOT_MODS_S := hal/$(if $(filter bfin,$(ARCH)),bfin/,)common/boot_mods.S
+$(BUILD_DIR)/hal/boot_mods.o: $(BOOT_MODS_S) $(BOOT_ELFS) assets/console8x16.psf assets/font8x8.psf $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) $(RIVR_SHELL_FLAGS) $(HAL_PLATFORM_FLAGS) -I$(USER_DIR)/boot -I$(USER_DIR) -Iassets -Wa,-I$(USER_DIR)/boot -Wa,-I$(USER_DIR) -Wa,-Iassets -c $< -o $@
 

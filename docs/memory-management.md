@@ -452,6 +452,22 @@ RAM above 256 MiB no longer collides with the user window at 0x10000000. Facts f
   split/unmap against a page bitmap) and `tmp/pmm_test.cc` (randomized
   single and contiguous PMM allocations).
 
+## A smaller kernel
+
+A system with little memory leaves out parts of the kernel, each with a switch of the Makefile. All are on, except on chips that
+cannot use them (Blackfin has only `TRACE`). The operations of a part that is out answer `kErrNotImpl`, and the linker drops the code
+that only they use.
+
+| Switch | Without it |
+|---|---|
+| `PCI=0` | no PCI devices, message signaled interrupts, AGP |
+| `SUSPEND=0` | no suspend to memory or to disk |
+| `SWAP=0` | no swap areas, pages of programs stay in memory |
+| `VM=0` | no virtual machines (`kVm`) |
+| `TRACE=0` | no tracing (`/dev/trace`), no checks for it on the hot paths |
+
+The first line of the boot messages names them (`0.16-SWAP-VM`), and such a kernel has its own objects (`build/riscv64/kern-SWAP-VM`).
+
 ## Heaps of a program
 
 - libc has its heap (`malloc`), libusr has another one (`usr::malloc`): that of programs without libc, and of libGL, libvk and the

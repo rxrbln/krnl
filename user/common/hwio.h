@@ -5,6 +5,9 @@
 
 #include <stdint.h>
 
+#ifdef __bfin__
+#include "abi/bfin.h"
+#endif
 #include "abi/endian.h"
 
 namespace usr {
@@ -39,6 +42,23 @@ uint32_t host_mmio_read(uintptr_t addr, uint32_t bytes); // a device model of a 
 void host_mmio_write(uintptr_t addr, uint32_t bytes, uint32_t val);
 template <class T> inline T mmio_read(uintptr_t addr) { return static_cast<T>(host_mmio_read(addr, sizeof(T))); }
 template <class T> inline void mmio_write(uintptr_t addr, T val) { host_mmio_write(addr, sizeof(T), val); }
+#elif defined(__bfin__)
+// Registers of the chip are out of reach for user mode: the HAL does the access if the program has mapped the device.
+inline uint32_t chip_register(uintptr_t addr, uint32_t val, uint32_t how) {
+    register uintptr_t p0 asm("P0") = addr;
+    register uint32_t r0 asm("R0") = val;
+    register uint32_t r1 asm("R1") = how;
+    asm volatile("EXCPT 1;" : "+d"(r0) : "a"(p0), "d"(r1) : "memory");
+    return r0;
+}
+constexpr uint32_t kChipWrite = 0x100u;
+template <class T> inline T mmio_read(uintptr_t addr) {
+    return addr < KRNL_BFIN_DEVICES ? *reinterpret_cast<volatile T*>(addr) : static_cast<T>(chip_register(addr, 0, sizeof(T)));
+}
+template <class T> inline void mmio_write(uintptr_t addr, T val) {
+    if (addr < KRNL_BFIN_DEVICES) *reinterpret_cast<volatile T*>(addr) = val;
+    else (void)chip_register(addr, val, sizeof(T) | kChipWrite);
+}
 #else
 template <class T> inline T mmio_read(uintptr_t addr) { return *reinterpret_cast<volatile T*>(addr); }
 template <class T> inline void mmio_write(uintptr_t addr, T val) { *reinterpret_cast<volatile T*>(addr) = val; }
