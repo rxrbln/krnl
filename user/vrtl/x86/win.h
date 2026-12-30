@@ -871,6 +871,7 @@ private:
     uint32_t wgl_get_current_dc(Machine&, abi::x86::VmRegs&);
     uint32_t wgl_get_proc_address(Machine&, abi::x86::VmRegs&);
     uint32_t wgl_get_extensions_string(Machine&, abi::x86::VmRegs&);
+    uint32_t gl_unsupported(Machine&, abi::x86::VmRegs&);
     uint32_t gl_get_error(Machine&, abi::x86::VmRegs&);
     uint32_t gl_get_string(Machine&, abi::x86::VmRegs&);
     uint32_t gl_enable(Machine&, abi::x86::VmRegs&);
@@ -1610,6 +1611,7 @@ private:
     uint32_t _dd_enum_str_va = 0;
     uint32_t _d3d_enum_va = 0;
     // Hardware OpenGL (libGL) & Direct3D7->libGL bridge state
+    bool _gl_unsupported_call = false;
     bool _gl_active = false;
     bool _gl_has_hw3d = false;
     uint32_t _gl_width = 0, _gl_height = 0;

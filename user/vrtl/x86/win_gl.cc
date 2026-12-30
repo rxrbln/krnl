@@ -13,6 +13,11 @@ namespace vrtl {
 
 namespace {
 
+bool legacy_gl_exports() {
+    const char* value = ::getenv("VRTL_WIN_GL_LEGACY");
+    return value && value[0] == '1';
+}
+
 inline float u2f(uint32_t u) {
     float f = 0.0f;
     memcpy(&f, &u, 4u);
@@ -301,6 +306,7 @@ bool Win::ensure_gl_context(uint32_t w, uint32_t h) {
 }
 
 void Win::destroy_gl_context() {
+    _gl_unsupported_call = false;
     if (!_gl_active) {
         gl_ring_release();
         return;
@@ -425,6 +431,214 @@ void Win::register_gl() {
 
     // opengl32.dll (WGL + OpenGL 1.1..1.5 + ARB extensions; arg_count = number of 32-bit stack slots!)
     auto o = [&](const char* name, uint8_t slots, ApiFn fn) { register_api("opengl32.dll", name, 0, slots, fn); };
+    // Some clients resolve the entire OpenGL 1.1 export table before creating a context.
+    static constexpr struct { const char* name; uint8_t slots; } optional[] = {
+        {"glAccum", 2},
+        {"glAreTexturesResident", 3},
+        {"glBitmap", 7},
+        {"glClearAccum", 4},
+        {"glClearIndex", 1},
+        {"glColor3b", 3},
+        {"glColor3bv", 1},
+        {"glColor3d", 6},
+        {"glColor3dv", 1},
+        {"glColor3i", 3},
+        {"glColor3iv", 1},
+        {"glColor3s", 3},
+        {"glColor3sv", 1},
+        {"glColor3ui", 3},
+        {"glColor3uiv", 1},
+        {"glColor3us", 3},
+        {"glColor3usv", 1},
+        {"glColor4b", 4},
+        {"glColor4bv", 1},
+        {"glColor4d", 8},
+        {"glColor4dv", 1},
+        {"glColor4i", 4},
+        {"glColor4iv", 1},
+        {"glColor4s", 4},
+        {"glColor4sv", 1},
+        {"glColor4ui", 4},
+        {"glColor4uiv", 1},
+        {"glColor4us", 4},
+        {"glColor4usv", 1},
+        {"glCopyPixels", 5},
+        {"glCopyTexImage1D", 7},
+        {"glCopyTexSubImage1D", 6},
+        {"glEdgeFlag", 1},
+        {"glEdgeFlagPointer", 2},
+        {"glEdgeFlagv", 1},
+        {"glEvalCoord1d", 2},
+        {"glEvalCoord1dv", 1},
+        {"glEvalCoord1f", 1},
+        {"glEvalCoord1fv", 1},
+        {"glEvalCoord2d", 4},
+        {"glEvalCoord2dv", 1},
+        {"glEvalCoord2f", 2},
+        {"glEvalCoord2fv", 1},
+        {"glEvalMesh1", 3},
+        {"glEvalMesh2", 5},
+        {"glEvalPoint1", 1},
+        {"glEvalPoint2", 2},
+        {"glFeedbackBuffer", 3},
+        {"glGetClipPlane", 2},
+        {"glGetLightfv", 3},
+        {"glGetLightiv", 3},
+        {"glGetMapdv", 3},
+        {"glGetMapfv", 3},
+        {"glGetMapiv", 3},
+        {"glGetMaterialfv", 3},
+        {"glGetMaterialiv", 3},
+        {"glGetPixelMapfv", 2},
+        {"glGetPixelMapuiv", 2},
+        {"glGetPixelMapusv", 2},
+        {"glGetPointerv", 2},
+        {"glGetPolygonStipple", 1},
+        {"glGetTexEnvfv", 3},
+        {"glGetTexEnviv", 3},
+        {"glGetTexGendv", 3},
+        {"glGetTexGenfv", 3},
+        {"glGetTexGeniv", 3},
+        {"glGetTexImage", 5},
+        {"glGetTexLevelParameterfv", 4},
+        {"glGetTexLevelParameteriv", 4},
+        {"glGetTexParameterfv", 3},
+        {"glGetTexParameteriv", 3},
+        {"glIndexMask", 1},
+        {"glIndexPointer", 3},
+        {"glIndexd", 2},
+        {"glIndexdv", 1},
+        {"glIndexf", 1},
+        {"glIndexfv", 1},
+        {"glIndexi", 1},
+        {"glIndexiv", 1},
+        {"glIndexs", 1},
+        {"glIndexsv", 1},
+        {"glIndexub", 1},
+        {"glIndexubv", 1},
+        {"glInitNames", 0},
+        {"glInterleavedArrays", 3},
+        {"glIsList", 1},
+        {"glLightModeliv", 2},
+        {"glLightiv", 3},
+        {"glLineStipple", 2},
+        {"glLoadName", 1},
+        {"glLogicOp", 1},
+        {"glMap1d", 8},
+        {"glMap1f", 6},
+        {"glMap2d", 14},
+        {"glMap2f", 10},
+        {"glMapGrid1d", 5},
+        {"glMapGrid1f", 3},
+        {"glMapGrid2d", 10},
+        {"glMapGrid2f", 6},
+        {"glMaterialiv", 3},
+        {"glNormal3b", 3},
+        {"glNormal3bv", 1},
+        {"glNormal3dv", 1},
+        {"glNormal3i", 3},
+        {"glNormal3iv", 1},
+        {"glNormal3s", 3},
+        {"glNormal3sv", 1},
+        {"glPassThrough", 1},
+        {"glPixelMapfv", 3},
+        {"glPixelMapuiv", 3},
+        {"glPixelMapusv", 3},
+        {"glPixelStoref", 2},
+        {"glPixelTransferf", 2},
+        {"glPixelTransferi", 2},
+        {"glPixelZoom", 2},
+        {"glPolygonStipple", 1},
+        {"glPopName", 0},
+        {"glPrioritizeTextures", 3},
+        {"glPushName", 1},
+        {"glRasterPos2d", 4},
+        {"glRasterPos2dv", 1},
+        {"glRasterPos2fv", 1},
+        {"glRasterPos2iv", 1},
+        {"glRasterPos2s", 2},
+        {"glRasterPos2sv", 1},
+        {"glRasterPos3d", 6},
+        {"glRasterPos3dv", 1},
+        {"glRasterPos3f", 3},
+        {"glRasterPos3fv", 1},
+        {"glRasterPos3i", 3},
+        {"glRasterPos3iv", 1},
+        {"glRasterPos3s", 3},
+        {"glRasterPos3sv", 1},
+        {"glRasterPos4d", 8},
+        {"glRasterPos4dv", 1},
+        {"glRasterPos4f", 4},
+        {"glRasterPos4fv", 1},
+        {"glRasterPos4i", 4},
+        {"glRasterPos4iv", 1},
+        {"glRasterPos4s", 4},
+        {"glRasterPos4sv", 1},
+        {"glRectd", 8},
+        {"glRectdv", 2},
+        {"glRectfv", 2},
+        {"glRecti", 4},
+        {"glRectiv", 2},
+        {"glRects", 4},
+        {"glRectsv", 2},
+        {"glRenderMode", 1},
+        {"glSelectBuffer", 2},
+        {"glTexCoord1d", 2},
+        {"glTexCoord1dv", 1},
+        {"glTexCoord1fv", 1},
+        {"glTexCoord1i", 1},
+        {"glTexCoord1iv", 1},
+        {"glTexCoord1s", 1},
+        {"glTexCoord1sv", 1},
+        {"glTexCoord2i", 2},
+        {"glTexCoord2iv", 1},
+        {"glTexCoord2s", 2},
+        {"glTexCoord2sv", 1},
+        {"glTexCoord3d", 6},
+        {"glTexCoord3dv", 1},
+        {"glTexCoord3f", 3},
+        {"glTexCoord3fv", 1},
+        {"glTexCoord3i", 3},
+        {"glTexCoord3iv", 1},
+        {"glTexCoord3s", 3},
+        {"glTexCoord3sv", 1},
+        {"glTexCoord4d", 8},
+        {"glTexCoord4dv", 1},
+        {"glTexCoord4f", 4},
+        {"glTexCoord4fv", 1},
+        {"glTexCoord4i", 4},
+        {"glTexCoord4iv", 1},
+        {"glTexCoord4s", 4},
+        {"glTexCoord4sv", 1},
+        {"glTexEnviv", 3},
+        {"glTexGend", 4},
+        {"glTexGendv", 3},
+        {"glTexGenf", 3},
+        {"glTexGenfv", 3},
+        {"glTexGeni", 3},
+        {"glTexGeniv", 3},
+        {"glTexImage1D", 8},
+        {"glTexParameteriv", 3},
+        {"glTexSubImage1D", 7},
+        {"glVertex2dv", 1},
+        {"glVertex2iv", 1},
+        {"glVertex2s", 2},
+        {"glVertex2sv", 1},
+        {"glVertex3iv", 1},
+        {"glVertex3s", 3},
+        {"glVertex3sv", 1},
+        {"glVertex4d", 8},
+        {"glVertex4dv", 1},
+        {"glVertex4i", 4},
+        {"glVertex4iv", 1},
+        {"glVertex4s", 4},
+        {"glVertex4sv", 1},
+    };
+    // Opt in only for loaders that require these names without calling them.
+    if (legacy_gl_exports()) {
+        for (const auto& api : optional) o(api.name, api.slots, &Win::gl_unsupported);
+        o("wglCreateLayerContext", 2, &Win::k32_ret_zero);
+    }
     o("wglCreateContext",        1, &Win::wgl_create_context);
     o("wglDeleteContext",        1, &Win::wgl_delete_context);
     o("wglMakeCurrent",          2, &Win::wgl_make_current);
@@ -732,10 +946,19 @@ uint32_t Win::wgl_get_extensions_string(Machine&, abi::x86::VmRegs&) {
 // OpenGL 1.x/2.x forwarding to krnl libGL (with 256 KiB immediate-mode ring)
 // ============================================================================
 
+uint32_t Win::gl_unsupported(Machine&, abi::x86::VmRegs&) {
+    // A lookup can succeed for legacy importers, but never silently accept a draw.
+    if (_gl_active) _gl_unsupported_call = true;
+    return 0u;
+}
+
 uint32_t Win::gl_get_error(Machine&, abi::x86::VmRegs&) {
     if (!_gl_active) return GL_NO_ERROR;
     gl_ring_flush();
-    return glGetError();
+    const GLenum error = glGetError();
+    if (error != GL_NO_ERROR || !_gl_unsupported_call) return error;
+    _gl_unsupported_call = false;
+    return GL_INVALID_OPERATION;
 }
 
 uint32_t Win::gl_get_string(Machine&, abi::x86::VmRegs& regs) {
@@ -748,6 +971,9 @@ uint32_t Win::gl_get_string(Machine&, abi::x86::VmRegs& regs) {
     if (name == GL_EXTENSIONS) {
         if (str.find("GL_ARB_multitexture") == std::string::npos) str += " GL_ARB_multitexture";
         if (str.find("GL_EXT_compiled_vertex_array") == std::string::npos) str += " GL_EXT_compiled_vertex_array";
+        // Legacy clients copy this string into a fixed-size buffer. Avoid
+        // advertising the host's modern extensions through the 1.1 bridge.
+        if (legacy_gl_exports()) str = "GL_EXT_bgra GL_ARB_multitexture";
     } else if (str.empty()) {
         if (name == GL_VENDOR) str = "krnl";
         else if (name == GL_RENDERER) str = _gl_active ? glGetDriverName() : "krnl libGL";
