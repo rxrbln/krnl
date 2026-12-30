@@ -1777,6 +1777,7 @@ void cleanup_task_services(uint32_t owner_idx);
 void log_process(const char* what, uint32_t number, const Task& p);
 int32_t handle_kill(Task* caller, const abi::Sqe& sqe);
 hal::VirtAddr call_sp(hal::VirtAddr top);
+bool ready_call_sp(Task& t, hal::VirtAddr sp);
 hal::VirtAddr own_signal_stack(const Task& t);
 void deliver_signal(size_t task_idx, uint32_t sig);
 void leave_signal(Task& t);

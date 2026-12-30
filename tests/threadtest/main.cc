@@ -680,6 +680,28 @@ void test_signals() {
     printf("[threadtest] %d signals, %d calls interrupted\n", static_cast<int>(signals), broken);
 }
 
+// The first signal after a fork, at every place of a page of the stack: some CPUs have the handler's argument there
+void test_shared_stack() {
+    static volatile sig_atomic_t got = 0;
+    const auto note = [](int sig) { got = sig; };
+    signal(SIGUSR1, note);
+    signal(SIGUSR2, note);
+    int good = 0;
+    for (int i = 0; i < 32; ++i) {
+        void* const deeper = alloca(256);
+        asm volatile("" : : "r"(deeper));
+        raise(SIGUSR2);
+        const pid_t pid = fork();
+        if (pid == 0) _exit(0);
+        raise(SIGUSR1);
+        good += got == SIGUSR1;
+        if (pid > 0) waitpid(pid, nullptr, 0);
+    }
+    signal(SIGUSR1, SIG_DFL);
+    signal(SIGUSR2, SIG_DFL);
+    check(good == 32, "signals on a shared stack", good);
+}
+
 } // namespace
 
 extern "C" int main() {
@@ -688,7 +710,8 @@ extern "C" int main() {
         void (*run)();
     } const tests[] = {{"local", test_local_data}, {"locks", test_locks}, {"waits", test_waits}, {"files", test_files}, {"heap", test_heap},
                        {"usr heap", test_usr_heap}, {"sessions", test_sessions},
-                       {"detached", test_detached}, {"exit", test_exit}, {"calls", test_calls}, {"signals", test_signals}, {"processes", test_processes}};
+                       {"detached", test_detached}, {"exit", test_exit}, {"calls", test_calls}, {"signals", test_signals},
+                       {"shared stack", test_shared_stack}, {"processes", test_processes}};
     for (const auto& t : tests) {
         const long t0 = ms_now();
         t.run();

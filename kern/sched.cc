@@ -2058,6 +2058,9 @@ static_assert(sizeof(SigFrame) % 16 == 0, "SigFrame must be 16-byte aligned");
 // Stack pointer for a function that starts on the stack below top.
 hal::VirtAddr call_sp(hal::VirtAddr top) { return (top - g_boot->call_frame) & ~static_cast<hal::VirtAddr>(15); }
 
+// Some ports write the arguments of that function below it: the page may be missing yet, or shared since a fork.
+bool ready_call_sp(Task& t, hal::VirtAddr sp) { return fault_user_range(&t, sp - 16u, 16u, true); }
+
 // Below what a thread without a signal stack uses of its own stack (the largest red zone has 288 bytes).
 hal::VirtAddr own_signal_stack(const Task& t) {
     hal::CtxReg r{};
@@ -2209,6 +2212,7 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
         }
         if (!frame_ok) {
             (void)set_sig_uctx_va(t.slot, 0);
+            (void)ready_call_sp(t, call_sp(stack));
             if (g_hal->task_init_signal_context) {
                 g_hal->task_init_signal_context(&t.ctx, handler, call_sp(stack), static_cast<hal::Word>(sig), 0, 0);
             } else {
