@@ -921,12 +921,23 @@ static bool emit_interp_ir(IRModule& M, const Target& T, uint32_t n_varyings, ui
     return true;
 }
 
+static bool supported_tex2d_fmt(PipeFmt fmt, int& rShift, int& bShift, bool& hasAlpha, int& bpp) {
+    switch (fmt) {
+    case PipeFmt::kB8G8R8A8Unorm: rShift = 16; bShift = 0; hasAlpha = true; bpp = 4; return true;
+    case PipeFmt::kR8G8B8A8Unorm: rShift = 0; bShift = 16; hasAlpha = true; bpp = 4; return true;
+    case PipeFmt::kB5G6R5Unorm:   rShift = 11; bShift = 0; hasAlpha = false; bpp = 2; return true;
+    case PipeFmt::kB5G5R5A1Unorm: rShift = 10; bShift = 0; hasAlpha = true; bpp = 2; return true;
+    case PipeFmt::kR8Unorm:       rShift = 0; bShift = 0; hasAlpha = false; bpp = 1; return true;
+    default: return false;
+    }
+}
+
 static bool emit_tex2d_ir(IRModule& M, const Target& T, PipeFmt fmt, bool linear, abi::PipeWrap ws, abi::PipeWrap wt,
                           bool rect) {
     const bool isR8 = fmt == PipeFmt::kR8Unorm;
-    int rShift = 0, bShift = 0;
+    int rShift = 0, bShift = 0, bpp = 4;
     bool hasAlpha = true;
-    if (!isR8 && !supported_rt_fmt(fmt, rShift, bShift, hasAlpha)) return false;
+    if (!supported_tex2d_fmt(fmt, rShift, bShift, hasAlpha, bpp)) return false;
     if ((ws != abi::PipeWrap::kRepeat && ws != abi::PipeWrap::kClampToEdge) ||
         (wt != abi::PipeWrap::kRepeat && wt != abi::PipeWrap::kClampToEdge))
         return false;
@@ -971,6 +982,197 @@ static bool emit_tex2d_ir(IRModule& M, const Target& T, PipeFmt fmt, bool linear
         return B.select(B.op2(::Op::LtS, IT_W, r, B.c64(0)), B.op2(::Op::Add, IT_W, r, n), r);
     };
 
+    const bool useVec = (T.features & FT_VEC) && T.vec.width(IT_VF32) == 16 && !T.bigEndian &&
+                        (T.vec.caps[4] & (VC_FTOI | VC_CVT)) == (VC_FTOI | VC_CVT);
+    const int pxShift = (bpp == 4) ? 2 : (bpp == 2) ? 1 : 0;
+
+    if (useVec) {
+        ::Inst* vl = jit_vlen4(B, T.vec.partial);
+        auto vloadF = [&](::Inst* addr) {
+            ::Inst* i = f->newInst(::Op::VLoad, IT_VF32, B.bb, IRFunc::zeroLoc, addr, vl);
+            i->size = 4;
+            return B.add(i);
+        };
+        auto vloadI = [&](::Inst* addr) {
+            ::Inst* i = f->newInst(::Op::VLoad, IT_V32, B.bb, IRFunc::zeroLoc, addr, vl);
+            i->size = 4;
+            return B.add(i);
+        };
+        auto vstoreF = [&](::Inst* addr, ::Inst* val) {
+            ::Inst* i = f->newInst(::Op::VStore, IT_VOID, B.bb, IRFunc::zeroLoc, addr, val, vl);
+            i->size = 4;
+            B.add(i);
+        };
+        auto vstoreI = [&](::Inst* addr, ::Inst* val) {
+            ::Inst* i = f->newInst(::Op::VStore, IT_VOID, B.bb, IRFunc::zeroLoc, addr, val, vl);
+            i->size = 4;
+            B.add(i);
+        };
+        auto vsplatF = [&](float v) { return B.op1(::Op::VSplat, IT_VF32, B.cf32(v)); };
+        auto vsplatI = [&](::Inst* sc) { return B.op1(::Op::VSplat, IT_V32, sc); };
+        auto vselectI = [&](::Inst* mask, ::Inst* tv, ::Inst* fv) {
+            return B.add(f->newInst(::Op::Select, IT_V32, B.bb, IRFunc::zeroLoc, mask, tv, fv));
+        };
+        auto vselectF = [&](::Inst* mask, ::Inst* tv, ::Inst* fv) {
+            ::Inst* ti = B.op1(::Op::Bitcast, IT_V32, tv);
+            ::Inst* fi = B.op1(::Op::Bitcast, IT_V32, fv);
+            return B.op1(::Op::Bitcast, IT_VF32, vselectI(mask, ti, fi));
+        };
+        ::Inst* vf0 = vsplatF(0.0f);
+        ::Inst* vf1 = vsplatF(1.0f);
+        ::Inst* vfLim = vsplatF(8388608.0f);
+        ::Inst* vi0 = vsplatI(B.c64(0));
+        ::Inst* vi1 = vsplatI(B.c64(1));
+        ::Inst* vwM1 = vsplatI(wM1);
+        ::Inst* vhM1 = vsplatI(hM1);
+        const Builder::VConv vk = B.vconv(8);
+        ::Inst* viFF = vsplatI(B.c64(0xff));
+        ::Inst* vi31 = vsplatI(B.c64(0x1f));
+        ::Inst* vi63 = vsplatI(B.c64(0x3f));
+        ::Inst* viBit1 = vsplatI(B.c64(1));
+        ::Inst* vfInv31 = vsplatF(1.0f / 31.0f);
+        ::Inst* vfInv63 = vsplatF(1.0f / 63.0f);
+
+        auto vfloor = [&](::Inst* x, ::Inst*& outI, ::Inst*& outF) {
+            ::Inst* small = B.op1(::Op::Bitcast, IT_V32, B.op2(::Op::FLt, IT_VF32, B.op1(::Op::FAbs, IT_VF32, x), vfLim));
+            ::Inst* safe = vselectF(small, x, vf0);
+            ::Inst* ti = f->newInst(::Op::FToI, IT_V32, B.bb, IRFunc::zeroLoc, safe);
+            ti->sign = true;
+            B.add(ti);
+            ::Inst* tf = f->newInst(::Op::IToF, IT_VF32, B.bb, IRFunc::zeroLoc, ti);
+            tf->sign = true;
+            B.add(tf);
+            ::Inst* lt = B.op1(::Op::Bitcast, IT_V32, B.op2(::Op::FLt, IT_VF32, safe, tf));
+            outI = vselectI(lt, B.op2(::Op::Sub, IT_V32, ti, vi1), ti);
+            outF = vselectF(lt, B.op2(::Op::FSub, IT_VF32, tf, vf1), tf);
+        };
+        auto vclampCoord = [&](::Inst* v, ::Inst* nM1) {
+            ::Inst* c0 = vselectI(B.op2(::Op::LtS, IT_V32, v, vi0), vi0, v);
+            return vselectI(B.op2(::Op::LtS, IT_V32, nM1, c0), nM1, c0);
+        };
+
+        // Gather 4 texels from (xSlot, ySlot) into pxSlot, VLoad as IT_V32, and unpack all 4 channels in SIMD.
+        ::Inst* pxSlot = B.slot(16, 16);
+        auto vgatherUnpack = [&](::Inst* xSlot, ::Inst* ySlot, ::Inst* rgba[4]) {
+            for (int l = 0; l < 4; ++l) {
+                ::Inst* tx = B.loadRaw(IT_W, 4, B.ptrAdd(xSlot, l * 4), true);
+                ::Inst* ty = B.loadRaw(IT_W, 4, B.ptrAdd(ySlot, l * 4), true);
+                if (ws == abi::PipeWrap::kRepeat) tx = wrapCoord(tx, wI, wM1, ws);
+                if (wt == abi::PipeWrap::kRepeat) ty = wrapCoord(ty, hI, hM1, wt);
+                ::Inst* xOff = pxShift ? B.op2(::Op::Shl, IT_W, tx, B.c64(pxShift)) : tx;
+                ::Inst* addr = B.op2(::Op::Add, IT_W, base,
+                                     B.op2(::Op::Add, IT_W, B.op2(::Op::Mul, IT_W, ty, pitch), xOff));
+                ::Inst* w = B.loadRaw(IT_W, static_cast<u8>(bpp), addr);
+                B.storeRaw(4, B.ptrAdd(pxSlot, l * 4), w);
+            }
+            ::Inst* vPx = vloadI(pxSlot);
+            if (isR8) {
+                rgba[0] = B.vunpackUnorm8(B.op2(::Op::And, IT_V32, vPx, viFF), vk);
+                rgba[1] = vf0;
+                rgba[2] = vf0;
+                rgba[3] = vf1;
+            } else if (bpp == 4) {
+                const int shifts[4] = {rShift, 8, bShift, 24};
+                for (int c = 0; c < 4; ++c) {
+                    ::Inst* ch = shifts[c] ? B.op2(::Op::ShrL, IT_V32, vPx, B.c64(shifts[c])) : vPx;
+                    rgba[c] = B.vunpackUnorm8(B.op2(::Op::And, IT_V32, ch, viFF), vk);
+                }
+            } else if (fmt == PipeFmt::kB5G6R5Unorm) {
+                auto i2fv = [&](::Inst* v) {
+                    ::Inst* cv = f->newInst(::Op::IToF, IT_VF32, B.bb, IRFunc::zeroLoc, v);
+                    cv->sign = true;
+                    return B.add(cv);
+                };
+                rgba[0] = B.op2(::Op::FMul, IT_VF32, i2fv(B.op2(::Op::And, IT_V32, B.op2(::Op::ShrL, IT_V32, vPx, B.c64(11)), vi31)), vfInv31);
+                rgba[1] = B.op2(::Op::FMul, IT_VF32, i2fv(B.op2(::Op::And, IT_V32, B.op2(::Op::ShrL, IT_V32, vPx, B.c64(5)), vi63)), vfInv63);
+                rgba[2] = B.op2(::Op::FMul, IT_VF32, i2fv(B.op2(::Op::And, IT_V32, vPx, vi31)), vfInv31);
+                rgba[3] = vf1;
+            } else {
+                auto i2fv = [&](::Inst* v) {
+                    ::Inst* cv = f->newInst(::Op::IToF, IT_VF32, B.bb, IRFunc::zeroLoc, v);
+                    cv->sign = true;
+                    return B.add(cv);
+                };
+                rgba[0] = B.op2(::Op::FMul, IT_VF32, i2fv(B.op2(::Op::And, IT_V32, B.op2(::Op::ShrL, IT_V32, vPx, B.c64(10)), vi31)), vfInv31);
+                rgba[1] = B.op2(::Op::FMul, IT_VF32, i2fv(B.op2(::Op::And, IT_V32, B.op2(::Op::ShrL, IT_V32, vPx, B.c64(5)), vi31)), vfInv31);
+                rgba[2] = B.op2(::Op::FMul, IT_VF32, i2fv(B.op2(::Op::And, IT_V32, vPx, vi31)), vfInv31);
+                rgba[3] = i2fv(B.op2(::Op::And, IT_V32, B.op2(::Op::ShrL, IT_V32, vPx, B.c64(15)), viBit1));
+            }
+        };
+
+        ::Inst* vu = vloadF(u4Ptr);
+        ::Inst* vv = vloadF(v4Ptr);
+        if (!rect) {
+            vu = B.op2(::Op::FMul, IT_VF32, vu, B.op1(::Op::VSplat, IT_VF32, wF));
+            vv = B.op2(::Op::FMul, IT_VF32, vv, B.op1(::Op::VSplat, IT_VF32, hF));
+        }
+
+        ::Inst* vOut[4];
+        if (!linear) {
+            ::Inst *viX, *vfX, *viY, *vfY;
+            vfloor(vu, viX, vfX);
+            vfloor(vv, viY, vfY);
+            if (ws == abi::PipeWrap::kClampToEdge) viX = vclampCoord(viX, vwM1);
+            if (wt == abi::PipeWrap::kClampToEdge) viY = vclampCoord(viY, vhM1);
+            ::Inst* x0Slot = B.slot(16, 16);
+            ::Inst* y0Slot = B.slot(16, 16);
+            vstoreI(x0Slot, viX);
+            vstoreI(y0Slot, viY);
+            vgatherUnpack(x0Slot, y0Slot, vOut);
+        } else {
+            ::Inst* vHalf = vsplatF(0.5f);
+            ::Inst* vus = B.op2(::Op::FSub, IT_VF32, vu, vHalf);
+            ::Inst* vvs = B.op2(::Op::FSub, IT_VF32, vv, vHalf);
+            ::Inst *vi0v, *vf0v, *vj0v, *vf1v;
+            vfloor(vus, vi0v, vf0v);
+            vfloor(vvs, vj0v, vf1v);
+            ::Inst* va = B.op2(::Op::FSub, IT_VF32, vus, vf0v);
+            ::Inst* vb = B.op2(::Op::FSub, IT_VF32, vvs, vf1v);
+            ::Inst* via = B.op2(::Op::FSub, IT_VF32, vf1, va);
+            ::Inst* vib = B.op2(::Op::FSub, IT_VF32, vf1, vb);
+            ::Inst* vi1v = B.op2(::Op::Add, IT_V32, vi0v, vi1);
+            ::Inst* vj1v = B.op2(::Op::Add, IT_V32, vj0v, vi1);
+            if (ws == abi::PipeWrap::kClampToEdge) {
+                vi0v = vclampCoord(vi0v, vwM1);
+                vi1v = vclampCoord(vi1v, vwM1);
+            }
+            if (wt == abi::PipeWrap::kClampToEdge) {
+                vj0v = vclampCoord(vj0v, vhM1);
+                vj1v = vclampCoord(vj1v, vhM1);
+            }
+            ::Inst* x0Slot = B.slot(16, 16);
+            ::Inst* x1Slot = B.slot(16, 16);
+            ::Inst* y0Slot = B.slot(16, 16);
+            ::Inst* y1Slot = B.slot(16, 16);
+            vstoreI(x0Slot, vi0v);
+            vstoreI(x1Slot, vi1v);
+            vstoreI(y0Slot, vj0v);
+            vstoreI(y1Slot, vj1v);
+            ::Inst *p00[4], *p10[4], *p01[4], *p11[4];
+            vgatherUnpack(x0Slot, y0Slot, p00);
+            vgatherUnpack(x1Slot, y0Slot, p10);
+            vgatherUnpack(x0Slot, y1Slot, p01);
+            vgatherUnpack(x1Slot, y1Slot, p11);
+            ::Inst* w00 = B.op2(::Op::FMul, IT_VF32, via, vib);
+            ::Inst* w10 = B.op2(::Op::FMul, IT_VF32, va, vib);
+            ::Inst* w01 = B.op2(::Op::FMul, IT_VF32, via, vb);
+            ::Inst* w11 = B.op2(::Op::FMul, IT_VF32, va, vb);
+            for (int c = 0; c < (isR8 ? 1 : 4); ++c) {
+                ::Inst* s0 = B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FMul, IT_VF32, p00[c], w00), B.op2(::Op::FMul, IT_VF32, p10[c], w10));
+                ::Inst* s1 = B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FMul, IT_VF32, p01[c], w01), B.op2(::Op::FMul, IT_VF32, p11[c], w11));
+                vOut[c] = B.op2(::Op::FAdd, IT_VF32, s0, s1);
+            }
+            if (isR8) {
+                vOut[1] = vf0;
+                vOut[2] = vf0;
+                vOut[3] = vf1;
+            }
+        }
+        for (int c = 0; c < 4; ++c) vstoreF(B.ptrAdd(outPtr, c * 16), vOut[c]);
+        B.add(f->newInst(::Op::Ret, IT_VOID, B.bb));
+        return true;
+    }
+
     auto floorInt = [&](::Inst* x) -> ::Inst* {
         ::Inst* i = B.f2i(x);
         ::Inst* fi = B.i2f(i);
@@ -983,12 +1185,32 @@ static bool emit_tex2d_ir(IRModule& M, const Target& T, PipeFmt fmt, bool linear
     };
 
     auto loadTexel = [&](::Inst* tx, ::Inst* ty, ::Inst* rgba[4]) {
-        ::Inst* addr = B.op2(::Op::Add, IT_W, base, B.op2(::Op::Add, IT_W, B.op2(::Op::Mul, IT_W, ty, pitch), B.op2(::Op::Shl, IT_W, tx, B.c64(2))));
-        ::Inst* w = B.loadLE32(addr);
-        rgba[0] = B.unpackUnorm8(w, rShift);
-        rgba[1] = B.unpackUnorm8(w, 8);
-        rgba[2] = B.unpackUnorm8(w, bShift);
-        rgba[3] = B.unpackUnorm8(w, 24);
+        ::Inst* addr = B.op2(::Op::Add, IT_W, base, B.op2(::Op::Add, IT_W, B.op2(::Op::Mul, IT_W, ty, pitch), B.op2(::Op::Shl, IT_W, tx, B.c64(pxShift))));
+        if (bpp == 4) {
+            ::Inst* w = B.loadLE32(addr);
+            rgba[0] = B.unpackUnorm8(w, rShift);
+            rgba[1] = B.unpackUnorm8(w, 8);
+            rgba[2] = B.unpackUnorm8(w, bShift);
+            rgba[3] = B.unpackUnorm8(w, 24);
+        } else {
+            ::Inst* w = B.loadRaw(IT_W, 2, addr);
+            if (B.big_endian) {
+                ::Inst* bs = f->newInst(::Op::Bswap, IT_W, B.bb, IRFunc::zeroLoc, w);
+                bs->imm = 16;
+                w = B.add(bs);
+            }
+            if (fmt == PipeFmt::kB5G6R5Unorm) {
+                rgba[0] = B.op2(::Op::FMul, IT_F32, B.i2f(B.op2(::Op::And, IT_W, B.op2(::Op::ShrL, IT_W, w, B.c64(11)), B.c64(31))), B.cf32(1.0f / 31.0f));
+                rgba[1] = B.op2(::Op::FMul, IT_F32, B.i2f(B.op2(::Op::And, IT_W, B.op2(::Op::ShrL, IT_W, w, B.c64(5)), B.c64(63))), B.cf32(1.0f / 63.0f));
+                rgba[2] = B.op2(::Op::FMul, IT_F32, B.i2f(B.op2(::Op::And, IT_W, w, B.c64(31))), B.cf32(1.0f / 31.0f));
+                rgba[3] = B.cf32(1.0f);
+            } else {
+                rgba[0] = B.op2(::Op::FMul, IT_F32, B.i2f(B.op2(::Op::And, IT_W, B.op2(::Op::ShrL, IT_W, w, B.c64(10)), B.c64(31))), B.cf32(1.0f / 31.0f));
+                rgba[1] = B.op2(::Op::FMul, IT_F32, B.i2f(B.op2(::Op::And, IT_W, B.op2(::Op::ShrL, IT_W, w, B.c64(5)), B.c64(31))), B.cf32(1.0f / 31.0f));
+                rgba[2] = B.op2(::Op::FMul, IT_F32, B.i2f(B.op2(::Op::And, IT_W, w, B.c64(31))), B.cf32(1.0f / 31.0f));
+                rgba[3] = B.i2f(B.op2(::Op::And, IT_W, B.op2(::Op::ShrL, IT_W, w, B.c64(15)), B.c64(1)));
+            }
+        }
     };
 
     for (int l = 0; l < 4; ++l) {
@@ -1326,9 +1548,9 @@ InterpFn lookup_interp(uint32_t n_varyings, uint32_t np_mask, bool affine) {
 }
 
 Tex2dFn lookup_tex2d(PipeFmt fmt, bool linear, abi::PipeWrap ws, abi::PipeWrap wt, bool rect) {
-    int rShift = 0, bShift = 0;
+    int rShift = 0, bShift = 0, bpp = 4;
     bool hasAlpha = true;
-    if (fmt != PipeFmt::kR8Unorm && !supported_rt_fmt(fmt, rShift, bShift, hasAlpha)) return nullptr;
+    if (!supported_tex2d_fmt(fmt, rShift, bShift, hasAlpha, bpp)) return nullptr;
     if ((ws != abi::PipeWrap::kRepeat && ws != abi::PipeWrap::kClampToEdge) ||
         (wt != abi::PipeWrap::kRepeat && wt != abi::PipeWrap::kClampToEdge))
         return nullptr;

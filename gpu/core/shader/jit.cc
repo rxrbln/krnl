@@ -581,6 +581,18 @@ struct Builder {
         }
         return r;
     }
+    Lane4 selectF(const Lane4& mask, const Lane4& tv, const Lane4& fv) {
+        return i2fBits(selectI(mask, f2iBits(tv), f2iBits(fv)));
+    }
+    Lane4 f2iSigned(const Lane4& a) {
+        Lane4 r;
+        for (uint32_t l = 0; l < nslots(); ++l) {
+            ::Inst* cv = f->newInst(::Op::FToI, ity(), bb, IRFunc::zeroLoc, a.v[l]);
+            cv->sign = true;
+            r.v[l] = add(cv);
+        }
+        return r;
+    }
     Lane4 i2f(const Lane4& a) {
         Lane4 r;
         for (uint32_t l = 0; l < nslots(); ++l) {
@@ -663,7 +675,7 @@ static CfShape cf_shape(const Module& m) {
     return s;
 }
 
-static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround, bool has_fmm_num, bool has_vshuffle, bool is64, const Module& m,
+static bool emit_shader(IRModule& M, bool use_vec, bool partial, u8 fround_mask, bool has_ftoi_cvt, bool has_fmm_num, bool has_vshuffle, bool is64, const Module& m,
                         const uint32_t* cb_bases, const uint16_t* cb_bindings, const uint32_t* cb_vec4s,
                         uint32_t cb_count, uint32_t vertices, const HelperIds& H) {
     if (m.code.size() > kMaxCode) return false;
@@ -1381,49 +1393,70 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
             case gpu::shader::Op::kCeil:
             case gpu::shader::Op::kTrunc:
             case gpu::shader::Op::kRound:
-                writeF = true;
-                for (uint32_t c = 0; c < 4; ++c)
-                    if (dm >> c & 1) {
-                        const Lane4 x = fetchF(in.src[0], c, mods);
-                        if (has_fround && !use_vec) {
-                            const FRoundMode rm = in.op == gpu::shader::Op::kFloor ? FR_FLOOR
-                                                : in.op == gpu::shader::Op::kCeil  ? FR_CEIL
-                                                : in.op == gpu::shader::Op::kTrunc ? FR_TRUNC
-                                                                                   : FR_EVEN;
-                            Lane4 r;
-                            for (int l = 0; l < 4; ++l) {
-                                ::Inst* ri = f->newInst(::Op::FRound, IT_F32, B.bb, IRFunc::zeroLoc, x.v[l]);
-                                ri->imm = rm;
-                                r.v[l] = B.add(ri);
-                            }
-                            resF[c] = r;
-                        } else {
-                            const u32 fn = in.op == gpu::shader::Op::kFloor ? H.floor4
-                                         : in.op == gpu::shader::Op::kCeil  ? H.ceil4
-                                         : in.op == gpu::shader::Op::kTrunc ? H.trunc4
-                                                                            : H.round4;
-                            resF[c] = callUnaryF(fn, x);
+            case gpu::shader::Op::kFract: {
+                auto emit_round = [&](const Lane4& x, FRoundMode rm) -> Lane4 {
+                    if ((fround_mask >> rm) & 1u) {
+                        Lane4 r;
+                        for (uint32_t l = 0; l < B.nslots(); ++l) {
+                            ::Inst* ri = f->newInst(::Op::FRound, B.fty(), B.bb, IRFunc::zeroLoc, x.v[l]);
+                            ri->imm = rm;
+                            r.v[l] = B.add(ri);
                         }
+                        return r;
                     }
-                break;
-            case gpu::shader::Op::kFract:
+                    if (has_ftoi_cvt && rm != FR_EVEN) {
+                        const Lane4 lim = B.splatF(B.cf32(8388608.0f));
+                        const Lane4 zero = B.splatF(B.cf32(0.0f));
+                        const Lane4 one = B.splatF(B.cf32(1.0f));
+                        const Lane4 small = B.fCmp(::Op::FLt, B.fOp1(::Op::FAbs, x), lim);
+                        const Lane4 safe = B.selectF(small, x, zero);
+                        Lane4 t = B.i2f(B.f2iSigned(safe));
+                        if (rm == FR_FLOOR) {
+                            t = B.fOp2(::Op::FSub, t, B.selectF(B.fCmp(::Op::FLt, safe, t), one, zero));
+                        } else if (rm == FR_CEIL) {
+                            t = B.fOp2(::Op::FAdd, t, B.selectF(B.fCmp(::Op::FLt, t, safe), one, zero));
+                        } else {
+                            // FR_TRUNC: preserve -0.0 sign bit for values in (-1.0, 0.0]
+                            const Lane4 signMask = B.splatI(B.c64(static_cast<i64>(0x80000000u)));
+                            t = B.i2fBits(B.iOp2(::Op::Or, B.f2iBits(t), B.iOp2(::Op::And, B.f2iBits(safe), signMask)));
+                        }
+                        return B.selectF(small, t, x);
+                    }
+                    const u32 fn = rm == FR_FLOOR ? H.floor4
+                                 : rm == FR_CEIL  ? H.ceil4
+                                 : rm == FR_TRUNC ? H.trunc4
+                                                  : H.round4;
+                    return callUnaryF(fn, x);
+                };
                 writeF = true;
-                for (uint32_t c = 0; c < 4; ++c)
-                    if (dm >> c & 1) {
-                        const Lane4 x = fetchF(in.src[0], c, mods);
-                        if (has_fround && !use_vec) {
-                            Lane4 r;
-                            for (int l = 0; l < 4; ++l) {
-                                ::Inst* ri = f->newInst(::Op::FRound, IT_F32, B.bb, IRFunc::zeroLoc, x.v[l]);
-                                ri->imm = FR_FLOOR;
-                                r.v[l] = B.op2(::Op::FSub, IT_F32, x.v[l], B.add(ri));
-                            }
-                            resF[c] = r;
+                for (uint32_t c = 0; c < 4; ++c) {
+                    if (!(dm >> c & 1)) continue;
+                    const Lane4 x = fetchF(in.src[0], c, mods);
+                    if (in.op == gpu::shader::Op::kFract) {
+                        if (((fround_mask >> FR_FLOOR) & 1u) || has_ftoi_cvt) {
+                            const Lane4 fl = emit_round(x, FR_FLOOR);
+                            const Lane4 d = B.fOp2(::Op::FSub, x, fl);
+                            const Lane4 one = B.splatF(B.cf32(1.0f));
+                            float below1_f = 0.0f;
+                            const uint32_t below1_u = 0x3f7fffffu;
+                            memcpy(&below1_f, &below1_u, 4);
+                            const Lane4 below1 = B.splatF(B.cf32(below1_f));
+                            // Match fmath::fract: clamp tiny-negative 1.0f to 0x3f7fffff while preserving NaN.
+                            const Lane4 clamped = B.selectF(B.fCmp(::Op::FEq, d, d), below1, d);
+                            resF[c] = B.selectF(B.fCmp(::Op::FLt, d, one), d, clamped);
                         } else {
                             resF[c] = callUnaryF(H.fract4, x);
                         }
+                    } else {
+                        const FRoundMode rm = in.op == gpu::shader::Op::kFloor ? FR_FLOOR
+                                            : in.op == gpu::shader::Op::kCeil  ? FR_CEIL
+                                            : in.op == gpu::shader::Op::kTrunc ? FR_TRUNC
+                                                                               : FR_EVEN;
+                        resF[c] = emit_round(x, rm);
                     }
+                }
                 break;
+            }
             case gpu::shader::Op::kSign:
                 writeF = true;
                 for (uint32_t c = 0; c < 4; ++c)
@@ -2163,7 +2196,8 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
     if (!T) return nullptr;
 
     const bool use_vec = (T->features & FT_VEC) && T->vec.width(IT_VF32) == 16;
-    const bool has_fround = (T->features & FT_FROUND) != 0;
+    const u8 fround_mask = use_vec ? T->vec.fround[0] : ((T->features & FT_FROUND) ? T->froundModes : 0u);
+    const bool has_ftoi_cvt = !use_vec || ((T->vec.caps[4] & (VC_FTOI | VC_CVT)) == (VC_FTOI | VC_CVT));
     const bool has_fmm_num = (T->features & FT_FMINMAX) != 0 && (T->fminmaxModes & (1u << FMM_NUM)) != 0;
 
     IRModule M;
@@ -2207,7 +2241,7 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
 #else
     const bool has_vshuffle = false;
 #endif
-    if (!emit_shader(M, use_vec, T->vec.partial, has_fround, has_fmm_num, has_vshuffle, is64, m, cb_bases, cb_bindings, cb_vec4s, cb_count, vertices, H)) return nullptr;
+    if (!emit_shader(M, use_vec, T->vec.partial, fround_mask, has_ftoi_cvt, has_fmm_num, has_vshuffle, is64, m, cb_bases, cb_bindings, cb_vec4s, cb_count, vertices, H)) return nullptr;
 
     ::Vec<JitSym> hostSyms;
     auto regSym = [&](const char* name, void* addr) { hostSyms.push(JitSym{name, addr}); };
