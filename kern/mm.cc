@@ -1308,7 +1308,6 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
                       base_va + static_cast<hal::VirtAddr>(i) * page_sz,
                       static_cast<uint8_t>(hal::kMapRead | hal::kMapWrite), 1);
     }
-    iommu_map_task_dma(t, pa, num_pages);
     if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pa, sizeof(pa))) {
         Task& leader = process_of(t);
         if (leader.iommu_dom >= 0 && g_hal->iommu_unmap_page) {
@@ -1329,6 +1328,7 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
         }
         return abi::kErrPerm;
     }
+    iommu_map_task_dma(t, pa, num_pages); // last: a page given back must not stay mapped for the device
     return abi::kErrOk;
 }
 
