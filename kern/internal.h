@@ -1070,6 +1070,7 @@ bool try_fast_anon_fault(hal::CpuId cpu, hal::VirtAddr page_va);
 struct HugeReadyGuard { ~HugeReadyGuard(); };
 extern volatile uint32_t g_smp_sched_ready;
 extern uint64_t g_tick_interval;
+extern uint64_t g_ms_interval; // 0 if a millisecond is not a whole number of timer ticks
 extern uint64_t g_brief_idle;
 extern uint64_t g_hold_time;
 extern volatile uint64_t g_timer_ticks;

@@ -28,6 +28,7 @@ uintptr_t g_fast_syscalls = 0;
 uintptr_t g_fast_anon_faults = 0;
 volatile uint32_t g_smp_sched_ready = 0;
 uint64_t g_tick_interval = 0;
+uint64_t g_ms_interval = 0;
 uint64_t g_brief_idle = 0; // 200 us
 uint64_t g_hold_time = 0;  // 250 us
 volatile uint64_t g_timer_ticks = 0;
@@ -1772,6 +1773,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     g_aslr_enabled = !cmdline_word(boot.cmdline, "noaslr") && !cmdline_word(boot.cmdline, "aslr=0");
     g_iommu_strict = cmdline_word(boot.cmdline, "iommu=strict");
     g_tick_interval = boot.timer_freq_hz / 100u;
+    if (g_tick_interval % 10u == 0) g_ms_interval = g_tick_interval / 10u;
     g_brief_idle = boot.timer_freq_hz / 5000u;
     g_hold_time = boot.timer_freq_hz / 4000u;
     g_clock_start = ops.timer_now();

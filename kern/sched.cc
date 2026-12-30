@@ -419,9 +419,14 @@ void advance_clock() {
 uint64_t time_after_ms(uint64_t ms) {
     const uint64_t now = g_hal->timer_now();
     if (g_tick_interval == 0) return now + 1u;
-    const uint64_t max_ms = (~uint64_t{0} - 9u) / g_tick_interval;
-    if (ms >= max_ms) return ~uint64_t{0};
-    const uint64_t delta = (ms * g_tick_interval + 9u) / 10u + 1u;
+    uint64_t delta = 0;
+    if (g_ms_interval && ((ms | g_ms_interval) >> 32) == 0) {
+        delta = ms * g_ms_interval + 1u; // the usual case, without a division
+    } else {
+        const uint64_t max_ms = (~uint64_t{0} - 9u) / g_tick_interval;
+        if (ms >= max_ms) return ~uint64_t{0};
+        delta = (ms * g_tick_interval + 9u) / 10u + 1u;
+    }
     return (delta > ~uint64_t{0} - now) ? ~uint64_t{0} : (now + delta);
 }
 
