@@ -231,14 +231,15 @@ void start_lookup(Query* q) {
 
 // --- SNTP (RFC 4330) ---
 
-void set_clock(uint64_t seconds) {
+int32_t set_clock(uint64_t seconds) {
     const int32_t fd = usr::p9_open(g_ring, "/dev/rtc", abi::kOpenWrite);
-    if (fd < 0) return;
+    if (fd < 0) return fd;
     char t[24];
     size_t n = usr::append_uint(t, 0, seconds);
     t[n++] = '\n';
-    usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(t), static_cast<uint32_t>(n), 0, 0));
+    const int32_t r = usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(t), static_cast<uint32_t>(n), 0, 0));
     usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
+    return r;
 }
 
 void ntp_reply(void* ctx, const Rx& rx, uint16_t port, const uint8_t* m, size_t len) {
@@ -248,8 +249,7 @@ void ntp_reply(void* ctx, const Rx& rx, uint16_t port, const uint8_t* m, size_t 
     const uint32_t s = rd_be32(m + 40);
     if (m[0] >> 6 == 3 || m[1] > 15 || !s) return; // the server has no time itself (RFC 4330, 5)
     const uint64_t unix_time = static_cast<uint64_t>(s) + (s & 0x80000000u ? 0 : 1ULL << 32) - 2208988800ULL;
-    set_clock(unix_time);
-    q->result.str("ntp=").num(unix_time).str(" synced\n");
+    q->result.str("ntp=").num(unix_time).str(set_clock(unix_time) < 0 ? " clock not set\n" : " synced\n");
     finish(q, 0);
 }
 
