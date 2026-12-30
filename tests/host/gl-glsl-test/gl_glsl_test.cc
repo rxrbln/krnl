@@ -6530,6 +6530,9 @@ void test_ff_state() {
         glGetPixelMapfv(GL_PIXEL_MAP_R_TO_R, rf);
         glGetIntegerv(GL_PIXEL_MAP_R_TO_R_SIZE, &sz);
         CHECK(sz == 2 && rf[0] == 0.0f && rf[1] == 1.0f && take_err() == GL_NO_ERROR);
+        GLuint roundtrip[2] = {};
+        glGetPixelMapuiv(GL_PIXEL_MAP_R_TO_R, roundtrip);
+        CHECK(roundtrip[0] == ui[0] && roundtrip[1] == ui[1] && take_err() == GL_NO_ERROR);
         const GLfloat bad[3] = {};
         glPixelMapfv(GL_PIXEL_MAP_I_TO_R, 3, bad);
         CHECK(take_err() == GL_INVALID_VALUE);
