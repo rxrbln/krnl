@@ -338,6 +338,7 @@ uint32_t mbim_transact(UsbNet* d, uint32_t msg_type, const uint8_t* req, uint32_
 
     bool ok = send_encap(d, req, req_len);
     uint32_t status = ~0u;
+    uint32_t frag_status = ~0u;
     uint32_t expected_frags = 0u, next_frag = 0u;
     uint32_t done_info_len = 0u;
 
@@ -370,7 +371,7 @@ uint32_t mbim_transact(UsbNet* d, uint32_t msg_type, const uint8_t* req, uint32_
             if (!total || cur >= total) { status = ~0u; break; }
             if (cur == 0u) {
                 if (got < 48u) { status = ~0u; break; }
-                status = abi::rd_le32(r + 40);
+                frag_status = abi::rd_le32(r + 40);
                 done_info_len = abi::rd_le32(r + 44);
                 expected_frags = total;
                 next_frag = 1u;
@@ -391,6 +392,7 @@ uint32_t mbim_transact(UsbNet* d, uint32_t msg_type, const uint8_t* req, uint32_
                 if (done_info_len > m->reasm.size()) done_info_len = static_cast<uint32_t>(m->reasm.size());
                 if (out_info) *out_info = m->reasm.data();
                 if (out_info_len) *out_info_len = done_info_len;
+                status = frag_status;
                 break;
             }
         }

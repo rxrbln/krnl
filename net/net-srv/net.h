@@ -527,6 +527,7 @@ bool tcp_writable(const Conn* c); // a write would take data or fail at once
 int32_t tcp_error(const Conn* c); // kErrOk while usable
 bool tcp_readable(const Conn* c); // data, or the end of the stream
 bool tcp_peer_fin(const Conn* c); // peer sent a clean FIN
+bool tcp_clean_eof(const Conn* c); // clean EOF after peer FIN (no reset/timeout error)
 bool tcp_congested(const Conn* c); // more is queued than a writer may leave behind
 void tcp_input(const Rx& rx, const uint8_t* seg, size_t len);
 void tcp_refuse(const Rx& rx, const uint8_t* seg, size_t len, bool control = false); // with a reset

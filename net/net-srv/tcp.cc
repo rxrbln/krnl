@@ -463,15 +463,13 @@ uint32_t choose_rcap(const Hop& hop) {
 
 bool alloc_recv_buf(Conn* c) {
     const uint32_t min_need = before(c->rcv, c->adv) ? (c->adv - c->rcv) : 4096u;
-    const uint32_t floor_cap = min_need > 4096u ? min_need : 4096u;
-    uint32_t want = c->want_rcap ? c->want_rcap : 32768u;
-    if (want < floor_cap) want = floor_cap;
-    for (; want >= floor_cap; want /= 2) {
-        if (!(c->rbuf = map(want))) {
-            if (want == floor_cap) break;
-            if (want / 2 < floor_cap) want = floor_cap * 2;
-            continue;
-        }
+    uint32_t floor_cap = 4096u;
+    while (floor_cap < min_need && floor_cap <= kMaxRecv / 2u) floor_cap *= 2u;
+    const uint32_t target = c->want_rcap ? c->want_rcap : 32768u;
+    uint32_t want = floor_cap;
+    while (want < target && want <= kMaxRecv / 2u) want *= 2u;
+    for (; want >= floor_cap; want /= 2u) {
+        if (!(c->rbuf = map(want))) continue;
         c->rcap = want;
         return true;
     }
@@ -688,7 +686,7 @@ void fin_acked(Conn* c) {
     } else if (c->state == TcpState::kClosing) {
         time_wait(c);
     } else if (c->state == TcpState::kLastAck) {
-        closed(c, abi::kErrReset);
+        closed(c, abi::kErrOk);
     }
 }
 
@@ -1003,6 +1001,7 @@ bool tcp_writable(const Conn* c) { return !tcp_connecting(c) && c->slen < kSendL
 int32_t tcp_error(const Conn* c) { return c->state != TcpState::kClosed ? abi::kErrOk : c->err ? c->err : static_cast<int32_t>(abi::kErrReset); }
 bool tcp_readable(const Conn* c) { return c->rlen || c->peer_fin || c->state == TcpState::kClosed || c->state == TcpState::kTimeWait; }
 bool tcp_peer_fin(const Conn* c) { return c->peer_fin; }
+bool tcp_clean_eof(const Conn* c) { return c->peer_fin && (c->state != TcpState::kClosed || c->err == abi::kErrOk); }
 bool tcp_congested(const Conn* c) { return c->state != TcpState::kClosed && c->slen > kSendLimit; }
 
 void tcp_input(const Rx& rx, const uint8_t* t, size_t len) {
@@ -1110,7 +1109,7 @@ void tcp_timers() {
         }
         c->timer = false;
         if (c->state == TcpState::kTimeWait) {
-            closed(c, abi::kErrReset);
+            closed(c, abi::kErrOk);
             continue;
         }
         if (c->state == TcpState::kFinWait2) {

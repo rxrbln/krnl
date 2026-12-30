@@ -21,7 +21,7 @@ constexpr uint8_t kSpecControl = 0x06u;
 constexpr uint8_t kSpecNetwork = 0x07u;
 constexpr uint8_t kSpecMux = 0x0Cu;
 
-// Mux subport indices (wValue in SEND/GET_ENCAPSULATED_*, bit index in Interrupt IN mask)
+// Mux subport indices (wIndex in SEND/GET_ENCAPSULATED_*, bit index in Interrupt IN mask)
 constexpr uint8_t kMuxControl = 0u;
 constexpr uint8_t kMuxApp = 1u;
 constexpr uint8_t kMuxGps = 3u;
@@ -198,7 +198,7 @@ void drain_mux_subport(UsbNet* d, uint8_t mux_idx, bool is_gps) {
     if (!h || d->gone) return;
     uint8_t buf[kMuxChunk]{};
     for (uint32_t i = 0; i < 8u; ++i) {
-        const int32_t n = usb_net_request(d, 0xA1u, kReqGetEncap, mux_idx, h->mux_iface, buf, sizeof(buf));
+        const int32_t n = usb_net_request(d, 0xA1u, kReqGetEncap, 0u, mux_idx, buf, sizeof(buf));
         if (n <= 0) break;
         if (is_gps) push_gps_bytes(h, buf, static_cast<size_t>(n));
         else push_at_bytes(h, buf, static_cast<size_t>(n));
@@ -403,7 +403,7 @@ bool send_at_raw(UsbNet* d, HsoState* h, bool use_gps_ctrl, const char* cmd, siz
     if (h->mux_mode) {
         for (size_t off = 0; off < len; off += kMuxChunk) {
             const size_t chunk = len - off < kMuxChunk ? len - off : kMuxChunk;
-            if (usb_net_request(d, 0x21u, kReqSendEncap, h->mux_at_idx, h->mux_iface,
+            if (usb_net_request(d, 0x21u, kReqSendEncap, 0u, h->mux_at_idx,
                                 wire + off, static_cast<uint16_t>(chunk)) < 0) return false;
         }
         return true;

@@ -69,6 +69,7 @@ struct E1000Dev {
     uint32_t  rx_last_repost = 0;
     bool      tx_dirty = false;
     bool      rx_dirty = false;
+    bool      rx_dropping = false;
     bool      tx_ctx_valid = false;
     uint8_t   tx_ctx_css = 0;
     uint8_t   tx_ctx_cso = 0;
@@ -664,15 +665,20 @@ bool e1000_rx_pop(NicDev* self, const volatile uint8_t** frame_out, uint32_t* le
     auto* d = reinterpret_cast<E1000Dev*>(self);
     auto* rxd = reinterpret_cast<volatile E1000RxDesc*>(d->rxq_va);
     for (uint32_t tries = 0; tries < d->rx_ring_size; ++tries) {
-        if ((rxd[d->rx_cur].status & 1u) == 0) return false;
+        if ((rxd[d->rx_cur].status & 1u) == 0) {
+            if (d->rx_dirty) e1000_rx_kick(self);
+            return false;
+        }
         nic_dma_rmb();
         const uint32_t idx = d->rx_cur;
         d->rx_cur = (idx + 1u) & (d->rx_ring_size - 1u);
         const uint8_t st = rxd[idx].status;
         const uint8_t err = rxd[idx].errors;
         const uint16_t raw_len = abi::le16_to_cpu(rxd[idx].length);
-        // Drop multi-descriptor fragments (no EOP bit 1), HW RX errors (bits 0..4, 7), or invalid lengths.
-        if ((st & (1u << 1)) == 0u || (err & 0x9Fu) != 0u || raw_len == 0u || raw_len > kBufStride) {
+        const bool eop = (st & (1u << 1)) != 0u;
+        // Drop multi-descriptor fragments (and their EOP tail), HW RX errors (bits 0..4, 7), or invalid lengths.
+        if (!eop || d->rx_dropping || (err & 0x9Fu) != 0u || raw_len == 0u || raw_len > kBufStride) {
+            d->rx_dropping = !eop;
             rxd[idx].status = 0;
             d->rx_last_repost = idx;
             d->rx_dirty = true;
@@ -686,6 +692,7 @@ bool e1000_rx_pop(NicDev* self, const volatile uint8_t** frame_out, uint32_t* le
         *token_out = idx;
         return true;
     }
+    if (d->rx_dirty) e1000_rx_kick(self);
     return false;
 }
 
@@ -1050,7 +1057,7 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
             rxd[i].special = 0;
         }
         dev.rx_cur = dev.tx_tail = dev.tx_queued = dev.rx_last_repost = 0;
-        dev.tx_dirty = dev.rx_dirty = dev.tx_ctx_valid = false;
+        dev.tx_dirty = dev.rx_dirty = dev.rx_dropping = dev.tx_ctx_valid = false;
         e_w32(dev.mmio, 0x2800, static_cast<uint32_t>(dev.rxq_pa & 0xFFFFFFFFu));
         e_w32(dev.mmio, 0x2804, static_cast<uint32_t>(dev.rxq_pa >> 32));
         e_w32(dev.mmio, 0x2808, dev.rx_ring_size * sizeof(E1000RxDesc));

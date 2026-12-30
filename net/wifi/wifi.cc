@@ -604,7 +604,7 @@ void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, bool was_encrypt
 
     // All subsequent messages require MIC verification using KCK.
     if (!has_mic) return;
-    if (s->state == WifiState::kConnected && !was_encrypted) return;
+    if (!is_pairwise && !was_encrypted) return;
     const uint8_t* const verify_ptk = (is_pairwise && s->has_pending_ptk) ? s->pending_ptk : s->ptk;
     if (!is_pairwise && !s->ptk_valid) return;
     if (is_pairwise && !s->has_pending_ptk && !s->ptk_valid) return;

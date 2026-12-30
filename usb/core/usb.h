@@ -147,7 +147,7 @@ struct UsbFunctions {
 };
 
 // Network function models, the preferred one first.
-enum class UsbNetKind : uint8_t { kNcm, kEcm, kMbim, kRndis, kAx88179, kSmsc95xx, kLan78xx, kHso, kCount };
+enum class UsbNetKind : uint8_t { kMbim, kNcm, kEcm, kRndis, kAx88179, kSmsc95xx, kLan78xx, kHso, kCount };
 static_assert(static_cast<uint8_t>(UsbNetKind::kCount) <= 8u);
 constexpr uint8_t net_kind_bit(UsbNetKind k) { return static_cast<uint8_t>(1u << static_cast<uint8_t>(k)); }
 

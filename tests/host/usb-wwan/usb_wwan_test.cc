@@ -78,6 +78,7 @@ struct MbimMock : MockDevice {
     uint8_t ctrl_alt = 0, data_alt = 0;
     bool opened = false, closed = false;
     bool radio_on = true, pin_locked = true, attached = false, connected = false;
+    bool truncate_next_done = false;
     std::string last_apn, last_user, last_pass;
     uint32_t last_auth = 0;
     std::deque<Bytes> encap_q;
@@ -191,6 +192,22 @@ struct MbimMock : MockDevice {
             abi::wr_le32(body.data(), pin_locked ? 6u : 1u);
             push_resp(make_done(tid, cid, 0u, body));
         } else if (cid == 3u) { // RADIO_STATE
+            if (truncate_next_done) {
+                truncate_next_done = false;
+                Bytes f0;
+                put32(f0, 0x80000003u);
+                put32(f0, 52u);
+                put32(f0, tid);
+                put32(f0, 2u); // TotalFragments = 2 (fragment 1 never arrives)
+                put32(f0, 0u); // CurrentFragment = 0
+                f0.insert(f0.end(), kUuidBasicConnect, kUuidBasicConnect + 16);
+                put32(f0, cid);
+                put32(f0, 0u); // kStatusSuccess in fragment 0
+                put32(f0, 8u);
+                put32(f0, 1u);
+                push_resp(f0);
+                return;
+            }
             if (ctype == 1u && ilen >= 4u) radio_on = abi::rd_le32(info) != 0u;
             Bytes body;
             put32(body, 1u);
@@ -386,6 +403,8 @@ struct MbimMock : MockDevice {
 
 struct HsoMock : MockDevice {
     bool mux_mode = false;
+    uint8_t mux_iface = 2;
+    uint8_t mux_at_idx = 0;
     bool radio_on = true, pin_locked = false, connected = false, gps_on = false;
     std::string apn, auth_cmd;
     std::string at_out_q, gps_out_q;
@@ -441,15 +460,16 @@ struct HsoMock : MockDevice {
         } else {
             at_out_q += "\r\nERROR\r\n";
         }
-        if (mux_mode && !at_out_q.empty()) intr_mask |= (1u << 0);
+        if (mux_mode && !at_out_q.empty()) intr_mask |= static_cast<uint8_t>(1u << mux_at_idx);
     }
 
     int32_t control(const usb::SetupPacket& s, void* data, uint16_t len) override {
         const uint16_t val = abi::le16_to_cpu(s.wValue);
+        const uint16_t idx = abi::le16_to_cpu(s.wIndex);
         if (s.bmRequestType == 0xC0 && s.bRequest == 0x86 && len >= 4) { // GET_PORT_SPECS
             uint8_t specs[17]{};
             if (mux_mode) {
-                specs[0] = 0x0Cu; // HSO_INTF_MUX
+                specs[mux_iface] = 0x0Cu; // HSO_INTF_MUX
             } else {
                 specs[0] = 0x04u; // APP (AT)
                 specs[1] = 0x02u; // GPS NMEA
@@ -460,19 +480,21 @@ struct HsoMock : MockDevice {
             std::memcpy(data, specs, n);
             return n;
         }
-        if (mux_mode && s.bmRequestType == 0x21 && s.bRequest == 0x00 && val == 0u) {
+        if (mux_mode && s.bmRequestType == 0x21 && s.bRequest == 0x00) {
+            if (val != 0u || idx != mux_at_idx) return -1;
             std::string cmd(static_cast<const char*>(data), len);
             while (!cmd.empty() && (cmd.back() == '\r' || cmd.back() == '\n')) cmd.pop_back();
             handle_at_line(cmd);
             return len;
         }
         if (mux_mode && s.bmRequestType == 0xA1 && s.bRequest == 0x01) {
-            std::string& src = (val == 3u) ? gps_out_q : at_out_q;
+            if (val != 0u || (idx != mux_at_idx && idx != 3u)) return -1;
+            std::string& src = (idx == 3u) ? gps_out_q : at_out_q;
             if (src.empty()) return 0;
             const size_t n = src.size() < len ? src.size() : len;
             std::memcpy(data, src.data(), n);
             src.erase(0, n);
-            if (src.empty()) intr_mask &= static_cast<uint8_t>(~(1u << val));
+            if (src.empty()) intr_mask &= static_cast<uint8_t>(~(1u << idx));
             return static_cast<int32_t>(n);
         }
         return -1;
@@ -558,13 +580,14 @@ Bytes make_ipv6_pkt(uint16_t payload_len, uint8_t seed) {
     return b;
 }
 
-// Dual-mode NCM (alt 0) / MBIM (alt 1) configuration descriptor
+// Dual-mode NCM (alt 0, complete with CDC Ethernet descriptor) / MBIM (alt 1) configuration descriptor
 Bytes mbim_dual_config() {
     Bytes b = {
         9, 2, 0, 0, 2, 1, 0, 0xA0, 50,
-        // Iface 0 alt 0: NCM comm (stub without Ethernet descriptor)
+        // Iface 0 alt 0: NCM comm with Union + CDC Ethernet Functional Descriptor (0x0F)
         9, 4, 0, 0, 1, 0x02, 0x0D, 0x00, 0,
         5, 0x24, 0x06, 0, 1,
+        13, 0x24, 0x0F, 1, 0, 0, 0, 0, 0xEA, 0x05, 0, 0, 0,
         7, 5, 0x83, 3, 16, 0, 4,
         // Iface 0 alt 1: MBIM comm (subclass 0x0E)
         9, 4, 0, 1, 1, 0x02, 0x0E, 0x00, 0,
@@ -587,11 +610,11 @@ Bytes mbim_dual_config() {
     return b;
 }
 
-Bytes hso_mux_config() {
+Bytes hso_mux_config(uint8_t iface = 2u) {
     Bytes b = {
         9, 2, 0, 0, 1, 1, 0, 0xA0, 50,
-        // Iface 0: Vendor 0xFF:0xFF:0xFF with Bulk IN/OUT + Interrupt IN
-        9, 4, 0, 0, 3, 0xFF, 0xFF, 0xFF, 0,
+        // Vendor 0xFF:0xFF:0xFF with Bulk IN/OUT + Interrupt IN (non-zero iface exercises wIndex == mux_idx)
+        9, 4, iface, 0, 3, 0xFF, 0xFF, 0xFF, 0,
         7, 5, 0x81, 2, 0x00, 0x02, 0,
         7, 5, 0x01, 2, 0x00, 0x02, 0,
         7, 5, 0x83, 3, 16, 0, 4,
@@ -736,6 +759,11 @@ void test_mbim() {
     CHECK(std::string(st.operator_name) == "T-Mobile");
     CHECK(st.tech && std::string(st.tech) == "LTE");
 
+    // Truncated multi-fragment MBIM_COMMAND_DONE must return an error, not fragment 0's kStatusSuccess
+    dev.truncate_next_done = true;
+    CHECK(nic->wwan->set_radio(nic, ring, false) == abi::kErrIo);
+    CHECK(nic->wwan->status(nic, &st) && st.radio_on);
+
     // Radio toggle
     CHECK(nic->wwan->set_radio(nic, ring, false) == abi::kErrOk);
     CHECK(nic->wwan->status(nic, &st) && !st.radio_on);
@@ -775,16 +803,18 @@ void test_mbim() {
     g_dev = nullptr;
 }
 
-void test_hso(bool mux) {
+void test_hso(bool mux, uint8_t mux_at_idx = 0u) {
     abi::IoRing ring{};
     usr::ring_init(ring);
     HsoMock dev;
     dev.mux_mode = mux;
+    dev.mux_iface = 2u;
+    dev.mux_at_idx = mux_at_idx;
     dev.pin_locked = true;
     g_dev = &dev;
     g_unplugged = false;
     g_claimed_ifaces.clear();
-    g_config = mux ? hso_mux_config() : hso_bulk_config();
+    g_config = mux ? hso_mux_config(dev.mux_iface) : hso_bulk_config();
 
     abi::UsbDevInfo info{};
     info.vendor = 0x0AF0; info.product = 0x7601; // Option GTM 382
@@ -870,12 +900,16 @@ void test_descriptor_matching() {
     usb::UsbNetFunction f{};
     CHECK(!usb::parse_net(0xFF, opt, msc_only.data(), static_cast<uint16_t>(msc_only.size()), &f));
 
-    // Dual-mode NCM/MBIM config without Ethernet descriptor parses as MBIM alt 1 / data alt 2
+    // Dual-mode NCM/MBIM config with valid CDC Ethernet descriptor on NCM alt 0 still prefers MBIM alt 1 / data alt 2
     usb::UsbDevice mbim_dev{};
     mbim_dev.vendor = 0x1199; mbim_dev.product = 0x9079;
     const Bytes dcfg = mbim_dual_config();
     CHECK(usb::parse_net(0xFF, mbim_dev, dcfg.data(), static_cast<uint16_t>(dcfg.size()), &f));
     CHECK(f.kind == usb::UsbNetKind::kMbim && f.ctrl_alt == 1 && f.data_alt == 2 && f.ep_in == 5 && f.ep_out == 6);
+    // And NCM alt 0 is genuinely valid when NCM is requested explicitly
+    f = {};
+    CHECK(usb::parse_net(usb::net_kind_bit(usb::UsbNetKind::kNcm), mbim_dev, dcfg.data(), static_cast<uint16_t>(dcfg.size()), &f));
+    CHECK(f.kind == usb::UsbNetKind::kNcm && f.ctrl_alt == 0 && f.data_alt == 1 && f.ep_in == 1 && f.ep_out == 2);
 }
 
 } // namespace
@@ -883,8 +917,9 @@ void test_descriptor_matching() {
 int main() {
     test_descriptor_matching();
     test_mbim();
-    test_hso(true);  // Option GTM 382 muxed interface mode
-    test_hso(false); // Option GTM 382 separate bulk interface mode
+    test_hso(true, 0u); // Option GTM 382 muxed interface mode (CONTROL subport, iface 2)
+    test_hso(true, 1u); // Option GTM 382 muxed interface mode (APP subport fallback, iface 2)
+    test_hso(false);    // Option GTM 382 separate bulk interface mode
     std::printf("%s: %d checks, %d failed\n", g_failed ? "FAIL" : "PASS", g_checks, g_failed);
     return g_failed != 0;
 }

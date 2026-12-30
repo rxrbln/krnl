@@ -309,7 +309,7 @@ int32_t tcp_data_read(Request& r, TcpDir* d) {
         if (static_cast<uint32_t>(n) < m.len) dst[n] = '\0';
         return n;
     }
-    if (tcp_peer_fin(d->c) && tcp_error(d->c) == abi::kErrOk) return 0;
+    if (tcp_clean_eof(d->c)) return 0;
     return tcp_error(d->c) < 0 ? tcp_error(d->c) : static_cast<int32_t>(abi::kErrReset);
 }
 
