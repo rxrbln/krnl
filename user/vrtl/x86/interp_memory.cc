@@ -269,7 +269,10 @@ uint64_t Interpreter::linear(Seg seg, uint64_t offset, uint32_t bytes, bool writ
     const uint64_t last = offset + bytes - 1u;
     if (!real && !code && (s.attrib & kDown)) _ok = _ok && offset > s.limit && last <= (s.attrib & kSegDefault32 ? 0xFFFFFFFFu : 0xFFFFu);
     else _ok = _ok && last <= s.limit;
-    if (was_ok && !_ok && !real) raise_fault(seg == kSs ? 12u : kVecGp, true, 0);
+    if (was_ok && !_ok && !(_g.rflags & kEflagsVm)) {
+        // Real-mode handlers can establish unreal-mode limits and retry. No error word is pushed.
+        raise_fault(seg == kSs ? 12u : kVecGp, !real, 0);
+    }
     return (s.base + offset) & 0xFFFFFFFFu;
 }
 
