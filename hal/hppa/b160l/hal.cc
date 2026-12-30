@@ -57,6 +57,8 @@ constexpr uint32_t kDinoIrqReq    = kDinoBase + 0x000u; // IRR0
 constexpr uint32_t kDinoPciMem    = 0xF2000000u;
 constexpr uint32_t kCpuRtcBase    = 0xFFFB0010u;
 
+constexpr uint32_t kPageZeroMaxMem = 0x39Cu; // IMM_MAX_MEM of the firmware's Page Zero: RAM from address 0 on
+
 // QEMU B160L Interval Timer (cr16) runs at 250 MHz.
 constexpr uint64_t kItFreqHz      = 250'000'000ULL;
 constexpr uint64_t kTimerFreqHz   = 1'000'000ULL; // 1 MHz microsecond ticks
@@ -588,7 +590,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t cmdline_pa) {
     init_dino_pci();
 
     const uint32_t k_end_pa = (reinterpret_cast<uint32_t>(_kernel_end) + 0xFFFFFu) & ~0xFFFFFu;
-    const uint32_t total_ram = 256u * 1024u * 1024u;
+    const uint32_t total_ram = mmio_r32(kPageZeroMaxMem);
     g_mem_regions[0] = hal::MemRegion{
         .base = k_end_pa,
         .size = (total_ram > k_end_pa) ? (total_ram - k_end_pa) : 0u,

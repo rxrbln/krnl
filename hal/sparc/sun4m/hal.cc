@@ -53,6 +53,7 @@ constexpr uint32_t kIntMaskAllBit = 1u << 31;    // Master interrupt disable
 
 constexpr uint64_t kTimerFreqHz   = 1'000'000ULL; // 1 MHz microsecond ticks (Slavio bit 9 = 1 us)
 constexpr uint32_t kUserVirtBase  = 0x10000000u;
+constexpr uint32_t kKernEnd       = 0x01000000u; // OpenBIOS and the kernel are below
 constexpr size_t   kUserVirtSize  = 224u * 1024u * 1024u; // 0x10000000 .. 0x1E000000
 constexpr size_t   kPageSize      = 4096u;
 constexpr uint32_t kMaxContexts   = 255u;
@@ -114,7 +115,8 @@ struct AspaceRec {
 };
 
 hal::AspaceRegistry<AspaceRec> g_aspaces;
-hal::MemRegion  g_mem_regions[1];
+hal::MemRegion  g_mem_regions[8]; // a SPARCstation 5 has 8 slots, with holes behind small modules
+uint32_t        g_mem_region_count = 0;
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 char g_cmdline[256];
 alignas(8) uint8_t g_ofw_fdt[32768];
@@ -195,10 +197,8 @@ bool irq_enable(hal::IrqId irq) {
 
 void init_srmmu() {
     for (uint32_t i = 0; i < 256u; ++i) g_kern_l1[i] = 0;
-    // Identity-map 128 MiB RAM (0x00000000 .. 0x07FFFFFF) as 16 MiB cacheable supervisor superpages.
-    for (uint32_t i = 0; i < 8u; ++i) {
-        g_kern_l1[i] = srmmu_pte(i << 24, 7u, true);
-    }
+    // Identity-map [0, 16 MiB), OpenBIOS and the kernel, as a cacheable supervisor superpage; add_ram maps the rest.
+    g_kern_l1[0] = srmmu_pte(0u, 7u, true);
     // Identity-map Slavio MMIO (0x70000000 .. 0x71FFFFFF) as uncached supervisor superpages.
     g_kern_l1[0x70] = srmmu_pte(0x70000000u, 7u, false);
     g_kern_l1[0x71] = srmmu_pte(0x71000000u, 7u, false);
@@ -217,6 +217,15 @@ void init_srmmu() {
     (void)mmio_r32(0x71D00000u);
     mmio_w32(0x71E00004u, 0xFFFFFFFFu);
     (void)mmio_r32(kSysTimerBase + 0u);
+}
+
+// RAM above the kernel, at its own addresses below the user's: 256 MiB, all that a SPARCstation 5 can have
+void add_ram(uint64_t base, uint64_t size) {
+    const uint64_t end = base + size < kUserVirtBase ? base + size : kUserVirtBase;
+    if (base >= end || g_mem_region_count == sizeof(g_mem_regions) / sizeof(g_mem_regions[0])) return;
+    g_mem_regions[g_mem_region_count++] = {.base = base, .size = end - base, .kind = hal::kMemUsable, .reserved = 0};
+    for (uint32_t i = static_cast<uint32_t>(base >> 24); i <= (end - 1u) >> 24; ++i) g_kern_l1[i] = srmmu_pte(i << 24, 7u, true);
+    srmmu_flush_all();
 }
 
 hal::AspaceId aspace_create() {
@@ -750,6 +759,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t prom_vec) {
     if (g_ofw_fdt_size != 0) {
         hal::fdt::FdtView fdt{};
         if (hal::fdt::FdtView::parse(reinterpret_cast<uintptr_t>(g_ofw_fdt), fdt)) {
+            (void)hal::fdt::discover_memory(fdt, kKernEnd, add_ram);
             (void)hal::fdt::discover_platform_devices(fdt, g_platform_devs, 16u, g_platform_dev_count);
             // OpenBOOT PROM v2 ESP nodes may carry only `name = "esp"` without a `compatible` property.
             fdt.walk([&](const hal::fdt::Node& n) {
@@ -783,13 +793,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t prom_vec) {
         }
     }
 
-    // 128 MiB RAM: reserve [0x00000000, 0x01000000) (16 MiB for OpenBIOS + kernel), usable = 112 MiB.
-    g_mem_regions[0] = hal::MemRegion{
-        .base = 0x01000000ULL,
-        .size = 112ULL * 1024 * 1024,
-        .kind = hal::kMemUsable,
-        .reserved = 0,
-    };
+    if (g_mem_region_count == 0) add_ram(kKernEnd, 112u << 20); // no device tree: 128 MiB
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
@@ -848,7 +852,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t prom_vec) {
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,
         .mem_regions = g_mem_regions,
-        .mem_region_count = 1,
+        .mem_region_count = g_mem_region_count,
         .modules = g_boot_modules,
         .module_count = mod_count,
         .cpu_count = 1,
