@@ -1979,7 +1979,7 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     if (!ok) return from_elf_buf || find_module(*g_boot, name) ? abi::kErrNoMem : abi::kErrNoEnt;
 
     Task* child = find_task_by_id(new_id);
-    if (child) {
+    if (child && !child->ending) { // it may have been killed while the kernel lock was released for the log
         child->ctty = tty;
         if ((sqe.op_flags & abi::kSpawnNoSwap) != 0 && (caller->caps & kCapSuper) != 0) child->no_swap = true;
         // Optional stdio inheritance: bit 32 enables fd 0 (bits 16-31) and fd 1 (bits 0-15),

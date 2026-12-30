@@ -591,6 +591,21 @@ void test_processes() {
         sleep_long();
     });
     check(r == 0, "exec in a thread", r);
+    for (int i = 0; i < 10 && r == 0; ++i) {
+        r = child([] {
+            static pthread_barrier_t both;
+            pthread_barrier_init(&both, nullptr, 2);
+            const auto run = [](void*) -> void* {
+                char* const argv[] = {const_cast<char*>(kProgram), nullptr};
+                pthread_barrier_wait(&both);
+                execv(kProgram, argv);
+                return sleep_long(), nullptr;
+            };
+            start(run);
+            run(nullptr);
+        });
+    }
+    check(r == 0, "exec in two threads", r);
 }
 
 // One thread in system calls all the time while another one sends it signals and changes the memory map

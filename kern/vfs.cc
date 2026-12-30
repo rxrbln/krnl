@@ -3959,6 +3959,7 @@ void close_task_fds(Task& t) {
 // Ends all threads but t, which runs on this CPU, and waits until no CPU runs them. The leader keeps its record.
 // False when t itself was ended meanwhile.
 bool stop_other_threads(Task& p, Task& t) {
+    if (t.ending) return false; // an exec or exit of another thread came first and may wait for this one
     for_threads(p, [&](Task& th) {
         if (&th != &t) stop_thread(th);
     });
