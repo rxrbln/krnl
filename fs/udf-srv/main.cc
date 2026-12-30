@@ -517,7 +517,8 @@ struct UdfFs {
                 if (!aed || !valid_tag(aed, kTagAed)) break;
                 for (uint32_t i = 0; i < block_size; ++i) fe_buf[i] = aed[i];
                 uint32_t next_len = rd_le32(fe_buf + 20u);
-                if (24u + next_len > block_size) next_len = block_size - 24u;
+                if (block_size <= 24u) break;
+                if (next_len > block_size - 24u) next_len = block_size - 24u;
                 ad_ptr = fe_buf + 24u;
                 ad_rem = next_len;
                 cur_part_ref = ext_part;

@@ -30,6 +30,7 @@ public:
 
     bool reserve(size_t n) {
         if (n <= cap_) return true;
+        if (n > (SIZE_MAX / sizeof(T)) / 2u) return !(err_ = true);
         size_t c = cap_ ? cap_ : 8;
         while (c < n) c *= 2;
         auto* q = static_cast<T*>(malloc(c * sizeof(T)));

@@ -57,6 +57,7 @@ int32_t walk(Tree& tree, const Client& who, const char* path, size_t len, bool f
     out.has_dir = false;
     const char* p = path;
     const char* const end = path + len;
+    Vec<Node> parents;
     for (Node cur = tree.root();;) {
         while (p < end && *p == '/') ++p;
         if (p == end) {
@@ -72,8 +73,15 @@ int32_t walk(Tree& tree, const Client& who, const char* path, size_t len, bool f
         if (!tree.is_dir(cur)) return abi::kErrNoEnt;
         if (!who.may(tree.owner(cur), kMayExec)) return abi::kErrPerm;
         if (n == 1 && name[0] == '.') continue;
+        if (n == 2 && name[0] == '.' && name[1] == '.') {
+            if (!parents.empty()) {
+                cur = parents.back();
+                parents.pop();
+            }
+            continue;
+        }
         if (n > abi::kNameMax) return abi::kErrNoEnt;
-        if (rest == end && !(n == 2 && name[0] == '.' && name[1] == '.')) {
+        if (rest == end) {
             out.dir = cur;
             out.has_dir = true;
             out.len = n;
@@ -96,6 +104,7 @@ int32_t walk(Tree& tree, const Client& who, const char* path, size_t len, bool f
                 return tree.read_link(next, g_found_link.target) && !g_found_link.target.empty() ? abi::kErrLink : abi::kErrNoEnt;
             }
         }
+        if (!parents.push(cur)) return abi::kErrNoMem;
         cur = next;
     }
 }

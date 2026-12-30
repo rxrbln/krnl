@@ -64,7 +64,10 @@ BondFlow datagram_flow(const Iface* ifc, uint8_t* pkt, size_t len, bool forwarde
 // Sends an IPv4 packet in pieces; `pkt` keeps its own offset and flags, as when it was a fragment already.
 bool fragment4(Iface* ifc, const Ip& next, const uint8_t* pkt, size_t len, size_t mtu, BondFlow flow) {
     const size_t hl = (pkt[0] & 15u) * 4u;
+    if (len <= hl || mtu < hl + 8u) return false;
     const uint16_t field = rd_be16(pkt + 6);
+    const size_t base_off = field & 0x1FFFu;
+    if (base_off + (len - hl + 7u) / 8u > 0x1FFFu) return false;
     const size_t step = (mtu - hl) & ~size_t{7};
     uint8_t* out = g_frag_tx + kEthHdr;
     bool ok = true;
@@ -130,7 +133,7 @@ void deliver(const Rx& rx, const uint8_t* d, size_t len);
 
 void fragment_input(const Rx& rx, uint32_t ident, uint32_t off, bool more, const uint8_t* d, size_t len) {
     ++g_stats.fragments;
-    if (!len || (more && (len & 7u)) || off + len > 65535u) return;
+    if (!len || (more && (len & 7u)) || len > 65535u || off > 65535u - len) return;
     size_t i = 0;
     for (; i < g_parts.size(); ++i) {
         const Reassembly* r = g_parts[i];

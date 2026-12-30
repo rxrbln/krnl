@@ -230,6 +230,10 @@ struct ReiserFs {
         blocksize = rd_le16(sb_raw.data() + kSbBlockSize);
         oid_maxsize = rd_le16(sb_raw.data() + kSbOidMaxSize);
         oid_cursize = rd_le16(sb_raw.data() + kSbOidCurSize);
+        const size_t max_oids = (sb_raw.size() > sb_header_size())
+            ? ((sb_raw.size() - sb_header_size()) / 4u) : 0u;
+        if (oid_maxsize > max_oids) oid_maxsize = static_cast<uint16_t>(max_oids & ~size_t(1u));
+        if (oid_cursize > oid_maxsize) oid_cursize = static_cast<uint16_t>(oid_maxsize & ~size_t(1u));
         umount_state = rd_le16(sb_raw.data() + kSbUmountState);
         fs_state = rd_le16(sb_raw.data() + kSbFsState);
         hash_code = rd_le32(sb_raw.data() + kSbHashCode);
@@ -273,10 +277,14 @@ struct ReiserFs {
     }
 
     uint32_t oid_get(uint16_t idx) const {
-        return rd_le32(sb_raw.data() + sb_header_size() + static_cast<size_t>(idx) * 4u);
+        const size_t off = sb_header_size() + static_cast<size_t>(idx) * 4u;
+        if (off + 4u > sb_raw.size()) return 0u;
+        return rd_le32(sb_raw.data() + off);
     }
     void oid_set(uint16_t idx, uint32_t val) {
-        wr_le32(sb_raw.data() + sb_header_size() + static_cast<size_t>(idx) * 4u, val);
+        const size_t off = sb_header_size() + static_cast<size_t>(idx) * 4u;
+        if (off + 4u > sb_raw.size()) return;
+        wr_le32(sb_raw.data() + off, val);
     }
 
     uint32_t alloc_objectid() {

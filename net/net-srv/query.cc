@@ -144,9 +144,20 @@ void dns_reply(void* ctx, const Rx& rx, uint16_t port, const uint8_t* m, size_t 
     bool asked = false;
     for (const Ip& s : q->servers) asked |= s == rx.src;
     if (!asked) return;
-    size_t at = 12;
-    for (uint32_t i = rd_be16(m + 4); i && at <= len; --i) at = skip_name(m, len, at) + 4;
+    const uint16_t qdcount = rd_be16(m + 4);
+    if (qdcount != 1u) return;
+    uint8_t expect_q[256]{};
+    const size_t qn = put_name(expect_q, sizeof(expect_q), q->name);
+    if (!qn || 12u + qn + 4u > len) return;
+    for (size_t k = 0; k < qn; ++k) {
+        const uint8_t a = m[12u + k], b = expect_q[k];
+        const uint8_t la = (a >= 'A' && a <= 'Z') ? static_cast<uint8_t>(a + 32) : a;
+        const uint8_t lb = (b >= 'A' && b <= 'Z') ? static_cast<uint8_t>(b + 32) : b;
+        if (la != lb) return;
+    }
     const uint16_t want = q->want6 ? kTypeAaaa : kTypeA;
+    if (rd_be16(m + 12u + qn) != want || rd_be16(m + 12u + qn + 2u) != 1u) return;
+    size_t at = 12u + qn + 4u;
     const int rcode = m[3] & 15;
     for (uint32_t i = rd_be16(m + 6); i; --i) {
         at = skip_name(m, len, at);
@@ -291,6 +302,11 @@ void tftp_reply(void* ctx, const Rx& rx, uint16_t port, const uint8_t* m, size_t
     q->peer = port;
     if (block != static_cast<uint16_t>(q->block + 1u)) return block == q->block ? tftp_ack(q) : void();
     const size_t n = len - 4;
+    constexpr size_t kMaxTftpBytes = 16u * 1024u * 1024u;
+    if (n > kMaxTftpBytes || q->result.v.size() > kMaxTftpBytes - n) {
+        q->result.v.reset();
+        return finish(q, abi::kErrTooBig);
+    }
     if (!q->result.v.append(reinterpret_cast<const char*>(m + 4), n)) return finish(q, abi::kErrNoMem);
     ++q->block;
     q->tries = 0;

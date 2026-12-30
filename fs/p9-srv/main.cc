@@ -510,6 +510,7 @@ bool split_parent(const char* rel, size_t rlen, const char** parent, size_t* ple
 struct OpenFid {
     bool used;
     bool is_dir;
+    bool writable;
     uint32_t p9_fid;
 };
 
@@ -609,7 +610,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     size_t plen = 0, llen = 0;
                     if (split_parent(pdata, rlen, &par, &plen, &leaf, &llen) &&
                         dev.p9_walk(kP9RootFid, pfid, par, plen)) {
-                        if (dev.p9_lcreate(pfid, leaf, llen, p9_flags, 0644u)) {
+                        if (dev.p9_lcreate(pfid, leaf, llen, p9_flags, abi::creation_mode(msg.file_offset, 0644u))) {
                             opened = true;
                         } else {
                             dev.p9_clunk(pfid);
@@ -619,6 +620,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (opened) {
                     g_fids[slot].used = true;
                     g_fids[slot].is_dir = is_dir;
+                    g_fids[slot].writable = !is_dir && ((msg.file_offset & abi::kOpenWrite) != 0u);
                     g_fids[slot].p9_fid = pfid;
                     reply_status = slot + 1;
                 }
@@ -651,6 +653,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const uint32_t fid = msg.fid;
             if (!g_fids.open(fid)) {
                 reply_status = abi::kErrBadFd;
+            } else if (!g_fids[fid - 1].writable) {
+                reply_status = abi::kErrPerm;
             } else {
                 const char* src = msg.data;
                 size_t wlen = msg.len;
@@ -668,6 +672,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kFtruncate)) {
             if (!g_fids.open(msg.fid)) reply_status = abi::kErrBadFd;
+            else if (const OpenFid& f = g_fids[msg.fid - 1u]; !f.writable) reply_status = abi::kErrPerm;
             else if (const OpenFid& f = g_fids[msg.fid - 1u]; f.is_dir || !dev.p9_set_size(f.p9_fid, msg.file_offset)) reply_status = abi::kErrInval;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             const uint32_t fid = msg.fid;

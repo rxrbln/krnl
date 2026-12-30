@@ -1668,7 +1668,8 @@ int32_t open_file(const abi::IpcMsg& m) {
             const uint32_t owner = f.cls == kTcp ? g_tcp[f.id]->owner_uid : g_udp[f.id]->owner_uid;
             if (owner != m.client_uid) return abi::kErrPerm;
         }
-        const bool admin = f.file == File::kCtl || f.file == File::kIfCtl || f.file == File::kFirewall || f.file == File::kNat;
+        const bool admin = f.file == File::kCtl || f.file == File::kIfCtl || f.file == File::kFirewall || f.file == File::kNat ||
+                           f.file == File::kNtp || f.file == File::kTftp;
         if (!abi::client_root(m) && (f.file == File::kIfCapture || f.file == File::kIfPort || f.file == File::kIfDev || f.file == File::kConnections || (admin && (m.file_offset & abi::kOpenWrite)))) return abi::kErrPerm;
         Session* s = make<Session>();
         const int32_t id = s ? take_slot(g_sessions, g_session_free, s) : -1;

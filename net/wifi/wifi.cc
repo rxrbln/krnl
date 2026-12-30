@@ -443,7 +443,8 @@ void compute_eapol_mic(uint16_t key_ver, const uint8_t kck[16], const uint8_t* e
 
 void send_eapol_key(WifiSta* s, uint8_t desc_type, uint16_t key_info, uint16_t key_len,
                     const uint8_t replay[8], const uint8_t nonce[32],
-                    const uint8_t* key_data, size_t key_data_len, bool encrypt_80211) {
+                    const uint8_t* key_data, size_t key_data_len, bool encrypt_80211,
+                    const uint8_t* mic_kck = nullptr) {
     uint8_t llc_buf[8 + 4 + 95 + 64]{};
     __builtin_memcpy(llc_buf, kLlcSnapHdr, 6);
     wr_be16(llc_buf + 6, kEtherTypeEapol);
@@ -466,7 +467,7 @@ void send_eapol_key(WifiSta* s, uint8_t desc_type, uint16_t key_info, uint16_t k
 
     if (key_info & kKeyInfoMic) {
         uint8_t mic[16];
-        compute_eapol_mic(key_info & kKeyInfoVerMask, s->ptk, e, 4u + body_len, mic);
+        compute_eapol_mic(key_info & kKeyInfoVerMask, mic_kck ? mic_kck : s->ptk, e, 4u + body_len, mic);
         __builtin_memcpy(k + 77, mic, 16);
     }
 
@@ -586,7 +587,9 @@ void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, bool was_encrypt
         if (!fill_random(s, s->snonce, 32)) return; // the AP repeats the message
         __builtin_memcpy(s->anonce, nonce, 32);
         const size_t ptk_len = (s->pairwise_cipher == WifiCipher::kTkip) ? 64u : 48u;
-        wpa_derive_ptk(s->pmk, s->bssid, s->radio.mac, s->anonce, s->snonce, s->ptk, ptk_len);
+        // Derive into pending_ptk so a spoofed/unauthenticated M1 never clobbers the active s->ptk.
+        wpa_derive_ptk(s->pmk, s->bssid, s->radio.mac, s->anonce, s->snonce, s->pending_ptk, ptk_len);
+        s->has_pending_ptk = true;
         if (s->state != WifiState::kConnected) s->ptk_valid = false; // install on Msg 3
         s->ptk_fresh = true;
         s->last_eapol_replay = rc;
@@ -595,20 +598,24 @@ void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, bool was_encrypt
         const uint16_t m2_info = static_cast<uint16_t>(key_ver | kKeyInfoPairwise | kKeyInfoMic);
         const uint16_t m2_klen = (desc_type == kKeyDescRsn) ? 0u : key_len;
         send_eapol_key(s, desc_type, m2_info, m2_klen, replay, s->snonce, s->sec_ie, s->sec_ie_len,
-                       was_encrypted && s->ptk_valid);
+                       was_encrypted && s->ptk_valid, s->pending_ptk);
         s->state_deadline_ms = now_ms + kEapolTimeoutMs;
         return;
     }
 
-    // All subsequent messages require MIC verification using KCK (ptk[0..15])
+    // All subsequent messages require MIC verification using KCK.
     if (!has_mic) return;
+    if (s->state == WifiState::kConnected && !was_encrypted) return;
+    const uint8_t* const verify_ptk = (is_pairwise && s->has_pending_ptk) ? s->pending_ptk : s->ptk;
+    if (!is_pairwise && !s->ptk_valid) return;
+    if (is_pairwise && !s->has_pending_ptk && !s->ptk_valid) return;
     uint8_t verify_buf[512];
     const size_t eapol_len = 4u + body_len;
     if (eapol_len > sizeof(verify_buf)) return;
     __builtin_memcpy(verify_buf, eapol, eapol_len);
     __builtin_memset(verify_buf + 4 + 77, 0, 16);
     uint8_t calc_mic[16];
-    compute_eapol_mic(key_ver, s->ptk, verify_buf, eapol_len, calc_mic);
+    compute_eapol_mic(key_ver, verify_ptk, verify_buf, eapol_len, calc_mic);
     if (!crypto::equal(calc_mic, key_mic, 16)) {
         ++s->rx_crypto_err;
         if (s->state == WifiState::kHandshake) fail(s, "bad_psk");
@@ -632,7 +639,7 @@ void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, bool was_encrypt
                     return;
                 }
                 uint8_t unwrapped[256];
-                if (!crypto::aes_key_unwrap(unwrapped, s->ptk + 16, kd, (kd_len / 8u) - 1u)) {
+                if (!crypto::aes_key_unwrap(unwrapped, verify_ptk + 16, kd, (kd_len / 8u) - 1u)) {
                     ++s->rx_crypto_err;
                     s->last_error = "gtk_unwrap";
                     return;
@@ -646,13 +653,18 @@ void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, bool was_encrypt
             }
         }
 
-        // Send Message 4 BEFORE installing PTK so Msg 4 is sent unencrypted per IEEE 802.11i
+        // Send Message 4 BEFORE installing PTK so Msg 4 uses the old 802.11 key (or unencrypted on initial connect).
         const uint16_t m4_info = static_cast<uint16_t>(key_ver | kKeyInfoPairwise | kKeyInfoMic |
                                                        (has_secure ? kKeyInfoSecure : 0u));
         send_eapol_key(s, desc_type, m4_info, 0, replay, nullptr, nullptr, 0,
-                       was_encrypted && s->ptk_valid);
+                       was_encrypted && s->ptk_valid, verify_ptk);
 
         if (s->ptk_fresh) {
+            if (s->has_pending_ptk) {
+                __builtin_memcpy(s->ptk, s->pending_ptk, sizeof(s->ptk));
+                crypto::wipe(s->pending_ptk, sizeof(s->pending_ptk));
+                s->has_pending_ptk = false;
+            }
             s->ptk_fresh = false;
             s->ptk_valid = true;
             s->tx_pn = 1;
@@ -675,6 +687,8 @@ void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, bool was_encrypt
 
     // --- Group Key Handshake Message 1: !Pairwise + Ack + MIC + Secure ---
     if (!is_pairwise && has_secure && kd_len > 0 && kd_len <= 128) {
+        if (!was_encrypted) return;
+        bool unwrapped_ok = false;
         if (key_ver == kKeyInfoVerHmacSha1 && kd_len >= 24 && (kd_len & 7u) == 0) {
             uint8_t unwrapped[128];
             if (crypto::aes_key_unwrap(unwrapped, s->ptk + 16, kd, (kd_len / 8u) - 1u)) {
@@ -683,16 +697,24 @@ void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, bool was_encrypt
                 if (extract_gtk_from_kde(unwrapped, kd_len - 8u, s->gtk, &gtk_len, &kid)) {
                     s->gtk_id = kid;
                     s->gtk_valid = true;
+                    unwrapped_ok = true;
                 } else if (kd_len - 8u == 16u || kd_len - 8u == 32u) {
                     __builtin_memcpy(s->gtk, unwrapped, kd_len - 8u);
                     s->gtk_id = kid;
                     s->gtk_valid = true;
+                    unwrapped_ok = true;
                 }
             }
         } else if (key_ver == kKeyInfoVerHmacMd5 && (kd_len == 16u || kd_len == 32u)) {
             rc4_wpa1_key_decrypt(s->ptk + 16, key_iv, kd, s->gtk, kd_len);
             s->gtk_id = static_cast<uint8_t>((key_info & kKeyInfoIdxMask) >> 4);
             s->gtk_valid = true;
+            unwrapped_ok = true;
+        }
+        if (!unwrapped_ok) {
+            ++s->rx_crypto_err;
+            s->last_error = "gtk_unwrap";
+            return;
         }
         if (s->gtk_valid && !(GroupKey(s) == old_group)) {
             s->rx_pn_group = 0;
@@ -710,6 +732,8 @@ void begin_connect_to_bss(WifiSta* s, const BssEntry& b, uint32_t now_ms) {
     s->rssi_dbm = b.info.signal_dbm;
     s->assoc_id = 0;
     s->ptk_valid = false;
+    s->has_pending_ptk = false;
+    crypto::wipe(s->pending_ptk, sizeof(s->pending_ptk));
     s->gtk_valid = false;
     s->have_eapol_replay = false;
     s->last_eapol_replay = 0;

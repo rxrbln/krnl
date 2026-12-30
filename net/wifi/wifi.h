@@ -313,6 +313,8 @@ struct WifiSta {
     uint8_t    snonce[32]{};
     uint8_t    anonce[32]{};
     uint8_t    ptk[64]{}; // KCK[16], KEK[16], TK[16], RX_MIC[8], TX_MIC[8]
+    uint8_t    pending_ptk[64]{}; // derived on EAPOL M1, committed only after M3 MIC verifies
+    bool       has_pending_ptk = false;
     bool       ptk_valid = false;
     bool       ptk_fresh = false; // derived, but not installed yet
     uint8_t    gtk[32]{}; // TK[16], RX_MIC[8], TX_MIC[8]

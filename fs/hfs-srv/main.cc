@@ -440,7 +440,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                      .available_blocks = g_hfs.free_blocks, .block_size = g_hfs.block_size}, args.dev);
             } else if (!g_fids.open(fid)) {
                 rc = abi::kErrBadFd;
-            } else if (msg.shm_id == 0 || msg.len == 0) {
+            } else if (msg.len == 0) {
+                rc = 0;
+            } else if (msg.shm_id == 0) {
                 rc = abi::kErrInval;
             } else {
                 char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
@@ -486,11 +488,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 node = w.node;
                 found = rc == abi::kErrOk;
             }
-            const uint32_t size = node.is_dir ? 0u : static_cast<uint32_t>(node.size) & 0x0FFFFFFFu;
-            rc = found ? static_cast<int32_t>((is_ctl ? 4u : node.is_dir ? 2u : node.is_link ? 3u : 1u) << 28 | size) : rc < 0 ? rc : static_cast<int32_t>(abi::kErrNoEnt);
+            const uint32_t kind = is_ctl ? 4u : node.is_dir ? 2u : node.is_link ? 3u : 1u;
+            const uint32_t size = (is_ctl || node.is_dir) ? 0u : static_cast<uint32_t>(node.size > UINT32_MAX ? UINT32_MAX : node.size);
+            if (found) {
+                abi::StatInfo st{};
+                st.inode = is_ctl ? 0u : node.cnid;
+                st.kind = kind;
+                st.size = size;
+                st.blocks = (size + 511u) / 512u;
+                if (msg.shm_id != 0 && (msg.reserved & abi::kIpcFlagPathShm) == 0) {
+                    char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, sizeof(st));
+                    if (dst) __builtin_memcpy(dst + msg.shm_offset, &st, sizeof(st));
+                }
+            }
+            rc = found ? static_cast<int32_t>((kind << 28) | (size & 0x0FFFFFFFu)) : rc < 0 ? rc : static_cast<int32_t>(abi::kErrNoEnt);
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             g_fids.close(fid);
-            if (!is_link) { ch.fid = 0; ch.err = 0; }
             rc = abi::kErrOk;
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kFileControl)) {
             rc = file_control(ring, msg);
@@ -502,6 +515,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             rc = abi::kErrPerm; // Read-only HFS+ server
         }
 
+        if (!is_link) { ch.fid = 0; ch.err = 0; }
         has_reply = true;
         reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(rc), 240);
         usr::reply_link(reply);

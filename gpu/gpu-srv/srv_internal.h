@@ -34,8 +34,10 @@ struct GemBo {
     uint64_t  geometry_version = 0;
     gpusrv::FileId owner; // the open that made it
     bool      owner_alive = true;
+    uint16_t  owner_refs = 1;
     uint8_t   importer_count = 0;
     gpusrv::FileId importers[4]{}; // other opens granted access via kGemImport
+    uint16_t  importer_refs[4]{};
     uint32_t  flags    = 0;
     uint32_t  width    = 0;
     uint32_t  height   = 0;
@@ -301,7 +303,7 @@ bool slab_alloc(abi::IoRing& ring, uint64_t bytes, uint64_t& va);
 void slab_free(abi::IoRing& ring, uint64_t va, uint64_t bytes);
 bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, const gpusrv::PipeClient* pc, gpu::pipe::Texture& t, uint64_t& bytes);
 void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi::DrmReq& request, abi::DrmResp& resp);
-int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file, uint32_t handle);
+int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file, uint32_t handle, bool release_all = false);
 void show_previous(fb::FbDev* dev);
 bool process_lives(abi::IoRing& ring, uint32_t pid);
 void reply(abi::IoRing& ring, uint32_t req_id, int32_t code);

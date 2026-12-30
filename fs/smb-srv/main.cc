@@ -434,6 +434,7 @@ struct SmbClient {
         if (pkt.size() < 4u + kSmb2HdrLen) return false;
         const uint32_t smb_len = static_cast<uint32_t>(pkt.size() - 4u);
 
+        const uint16_t expected_cmd = abi::rd_le16(pkt.data() + 4u + 12u);
         const uint64_t expected_mid = message_id++;
         abi::wr_le64(pkt.data() + 4u + 24u, expected_mid);
 
@@ -540,7 +541,11 @@ struct SmbClient {
                     last_err = "unencrypted";
                     return false;
                 }
-                if (sign_active && keys_derived && (abi::rd_le32(resp.data() + 16u) & kFlagSigned) != 0u) {
+                if (sign_active && keys_derived) {
+                    if ((abi::rd_le32(resp.data() + 16u) & kFlagSigned) == 0u) {
+                        last_err = "unsigned";
+                        return false;
+                    }
                     uint8_t got_sig[16];
                     __builtin_memcpy(got_sig, resp.data() + 48u, 16u);
                     __builtin_memset(resp.data() + 48u, 0, 16u);
@@ -554,6 +559,13 @@ struct SmbClient {
                 }
             } else {
                 last_err = "bad_magic";
+                return false;
+            }
+
+            if (abi::rd_le16(resp.data() + 12u) != expected_cmd ||
+                abi::rd_le64(resp.data() + 24u) != expected_mid ||
+                (session_id != 0u && abi::rd_le64(resp.data() + 40u) != session_id)) {
+                last_err = "bad_reply_hdr";
                 return false;
             }
 
@@ -812,6 +824,14 @@ struct SmbClient {
             sess_flags = abi::rd_le16(resp2.data() + kSmb2HdrLen + 2u);
         }
         const bool is_guest = (username[0] == '\0') || ((sess_flags & (kSessFlagIsGuest | kSessFlagIsNull)) != 0u);
+        if (username[0] != '\0' && (sess_flags & (kSessFlagIsGuest | kSessFlagIsNull)) != 0u) {
+            last_err = "guest_downgrade";
+            return false;
+        }
+        if (want_encrypt && dialect < 0x0300u) {
+            last_err = "no_smb3_enc";
+            return false;
+        }
         if (!is_guest) {
             if (dialect >= 0x0300u) {
                 static constexpr uint8_t kLblSign[] = "SMB2AESCMAC";

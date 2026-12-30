@@ -258,31 +258,31 @@ bool vblk_io_direct_batch(BlkDev* self, abi::IoRing& ring, const DirectReq* reqs
             const uint32_t s_off = d->buf_off + 0x300u + static_cast<uint32_t>(i);
             auto* hdr  = reinterpret_cast<volatile VirtioBlkReqHdr*>(d->dma_va + h_off);
             auto* stat = reinterpret_cast<volatile uint8_t*>(d->dma_va + s_off);
-            hdr->type     = q.is_write ? 1u : 0u;
+            hdr->type     = abi::cpu_to_le32(q.is_write ? 1u : 0u);
             hdr->reserved = 0;
-            hdr->sector   = q.sector;
+            hdr->sector   = abi::cpu_to_le64(q.sector);
             *stat         = 0xFF;
 
-            desc[d0 + 0].addr  = d->dma_pa + h_off;
-            desc[d0 + 0].len   = sizeof(VirtioBlkReqHdr);
-            desc[d0 + 0].flags = kVringDescFNext;
-            desc[d0 + 0].next  = static_cast<uint16_t>(d0 + 1u);
+            desc[d0 + 0].addr  = abi::cpu_to_le64(d->dma_pa + h_off);
+            desc[d0 + 0].len   = abi::cpu_to_le32(sizeof(VirtioBlkReqHdr));
+            desc[d0 + 0].flags = abi::cpu_to_le16(kVringDescFNext);
+            desc[d0 + 0].next  = abi::cpu_to_le16(static_cast<uint16_t>(d0 + 1u));
 
-            desc[d0 + 1].addr  = q.phys_buf;
-            desc[d0 + 1].len   = q.byte_len;
-            desc[d0 + 1].flags = q.is_write ? kVringDescFNext : (kVringDescFNext | kVringDescFWrite);
-            desc[d0 + 1].next  = static_cast<uint16_t>(d0 + 2u);
+            desc[d0 + 1].addr  = abi::cpu_to_le64(q.phys_buf);
+            desc[d0 + 1].len   = abi::cpu_to_le32(q.byte_len);
+            desc[d0 + 1].flags = abi::cpu_to_le16(q.is_write ? kVringDescFNext : (kVringDescFNext | kVringDescFWrite));
+            desc[d0 + 1].next  = abi::cpu_to_le16(static_cast<uint16_t>(d0 + 2u));
 
-            desc[d0 + 2].addr  = d->dma_pa + s_off;
-            desc[d0 + 2].len   = 1;
-            desc[d0 + 2].flags = kVringDescFWrite;
+            desc[d0 + 2].addr  = abi::cpu_to_le64(d->dma_pa + s_off);
+            desc[d0 + 2].len   = abi::cpu_to_le32(1);
+            desc[d0 + 2].flags = abi::cpu_to_le16(kVringDescFWrite);
             desc[d0 + 2].next  = 0;
 
-            avail_ring[d->avail_idx % d->qsz] = d0;
+            avail_ring[d->avail_idx % d->qsz] = abi::cpu_to_le16(d0);
             ++d->avail_idx;
         }
         blk_mb();
-        *avail_idx_ptr = d->avail_idx;
+        *avail_idx_ptr = abi::cpu_to_le16(d->avail_idx);
         blk_mb();
         d->notify_queue0();
 

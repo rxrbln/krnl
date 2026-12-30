@@ -156,7 +156,7 @@ bool probe_pv_label(abi::IoRing& ring, const PvSource& src, DiscoveredPv& out) {
         if (lvm_crc32(kInitialCrc, sec + 20, kLvmSectorSize - 20u) != crc) continue;
         const uint32_t pv_off = abi::rd_le32(sec + 20);
         if (__builtin_memcmp(sec + 24, "LVM2 001", 8) != 0) continue;
-        if (pv_off < 32u || pv_off + 40u > kLvmSectorSize) continue;
+        if (pv_off < 32u || pv_off > kLvmSectorSize - 40u) continue;
 
         out = DiscoveredPv{};
         out.src = src;
@@ -222,7 +222,7 @@ bool read_mda_text(abi::IoRing& ring, const PvSource& src, const MdaDesc& mda, u
         if (!out_text.resize(static_cast<size_t>(r_size) + 1u)) return false;
         auto* dst = reinterpret_cast<uint8_t*>(out_text.data());
 
-        if (r_off + r_size <= mda_size) {
+        if (r_size <= mda_size - r_off) {
             if (!pv_io_bytes(ring, src, false, mda.offset + r_off, dst, static_cast<size_t>(r_size))) continue;
         } else {
             // Circular wrap-around back to byte 512 of the MDA.

@@ -145,10 +145,10 @@ uint32_t Card::tick(abi::IoRing& ring, usr::ShmVaMap& shm, uint64_t now) {
     }
     if (_reading.pending) { // a driver without an end of its own gives up after a while
         constexpr uint32_t kLookMs = 2, kGiveUpMs = 50;
-        char* const buf = shm.map(ring, _reading.shm_id, 0);
-        const int32_t got = buf ? drv->read_pcm(drv, ring, buf + _reading.offset, _reading.bytes) : abi::kErrInval;
+        char* const buf = shm.slice(ring, _reading.shm_id, _reading.offset, _reading.bytes);
+        const int32_t got = buf ? drv->read_pcm(drv, ring, buf, _reading.bytes) : abi::kErrInval;
         if (got > 0) {
-            if (drv->bits == 16u) _dsp.process_capture_pcm16(reinterpret_cast<uint8_t*>(buf + _reading.offset), static_cast<size_t>(got), drv->channels);
+            if (drv->bits == 16u) _dsp.process_capture_pcm16(reinterpret_cast<uint8_t*>(buf), static_cast<size_t>(got), drv->channels);
             _recorded += static_cast<uint32_t>(got) / (uint32_t{drv->channels} * (drv->bits / 8u));
         }
         if (got || (!drv->stop_capture && now > _reading.since_us + kGiveUpMs * 1000u)) answer_reading(ring, got);
@@ -173,6 +173,7 @@ uint32_t Card::tick(abi::IoRing& ring, usr::ShmVaMap& shm, uint64_t now) {
 void Card::suspend(abi::IoRing& ring, bool runtime) {
     if (_suspended) return;
     for (Output* o : _outputs) {
+        if (Stream* const d = o->direct()) d->run(false);
         if (!o->free()) (void)o->stop(ring);
     }
     if (_capture_open && drv->stop_capture) drv->stop_capture(drv, ring);
@@ -513,6 +514,7 @@ int32_t Card::capture(abi::IoRing& ring, const abi::IpcMsg& msg, char* buf) {
     const uint32_t frame = uint32_t{drv->channels} * (drv->bits / 8u);
     int32_t got = 0;
     if (!drv->stop_capture) {
+        if (!abi::client_root(msg)) return abi::kErrPerm;
         if (op != abi::OpCode::kRead || !buf || !msg.len) return abi::kErrInval;
     } else {
         if (op == abi::OpCode::kClose) return answer_reading(ring, abi::kErrIo), drv->stop_capture(drv, ring), _capture_open = false, 0;

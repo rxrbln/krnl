@@ -72,8 +72,9 @@ void Stream::finish_writes(abi::IoRing& ring, usr::ShmVaMap& shm) {
     size_t finished = 0;
     for (; finished < _writes.size(); ++finished) {
         Write& w = _writes[finished];
-        const char* const buf = shm.map(ring, w.shm_id, 0);
-        if (buf) w.done += copy_in(reinterpret_cast<const uint8_t*>(buf) + w.offset + w.done, w.bytes - w.done);
+        const bool ok_off = w.done <= w.bytes && w.offset <= UINT32_MAX - w.done;
+        const char* const buf = ok_off ? shm.slice(ring, w.shm_id, w.offset + w.done, w.bytes - w.done) : nullptr;
+        if (buf) w.done += copy_in(reinterpret_cast<const uint8_t*>(buf), w.bytes - w.done);
         if (buf && w.done < w.bytes) break;
         reply(ring, w.request, buf ? static_cast<int32_t>(w.bytes) : abi::kErrInval);
     }

@@ -174,9 +174,14 @@ public:
     IpcPathView(abi::IoRing& ring, const abi::IpcMsg& msg) : ring_(ring) {
         if ((msg.reserved & abi::kIpcFlagPathShm) != 0) {
             if (msg.shm_id == 0 || msg.len >= abi::kPathMax) return;
-            const uintptr_t va = shm_map(ring_, msg.shm_id);
+            uint64_t mapped_size = 0;
+            const uintptr_t va = shm_map(ring_, msg.shm_id, 0, 0, &mapped_size);
             if (va == 0) return;
             mapped_id_ = msg.shm_id;
+            if (static_cast<uint64_t>(msg.shm_offset) > mapped_size ||
+                static_cast<uint64_t>(msg.len) > mapped_size - msg.shm_offset) {
+                return;
+            }
             ptr_ = reinterpret_cast<const char*>(va) + msg.shm_offset;
             len_ = msg.len;
             ok_ = true;
@@ -217,9 +222,14 @@ public:
         if (sl == 0 || sl >= abi::kPathMax || dl == 0 || dl >= abi::kPathMax) return;
         if ((msg.reserved & abi::kIpcFlagPathShm) != 0) {
             if (msg.shm_id == 0) return;
-            const uintptr_t va = shm_map(ring_, msg.shm_id);
+            uint64_t mapped_size = 0;
+            const uintptr_t va = shm_map(ring_, msg.shm_id, 0, 0, &mapped_size);
             if (va == 0) return;
             mapped_id_ = msg.shm_id;
+            if (static_cast<uint64_t>(msg.shm_offset) > mapped_size ||
+                sl + 1u + dl > mapped_size - msg.shm_offset) {
+                return;
+            }
             const char* base = reinterpret_cast<const char*>(va) + msg.shm_offset;
             src_ = base;
             slen_ = sl;

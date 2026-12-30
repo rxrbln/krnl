@@ -143,7 +143,8 @@ void bind_lease(Iface* ifc, const Reply& r) {
     d.bound_before = true;
     d.requested = d.sent;
     constexpr uint32_t kLongest = 0x7FFFFFFFu / 1000u; // the clock covers 49 days
-    d.lease_s = !r.lease_s || r.lease_s == kForever ? kForever : r.lease_s < kLongest ? r.lease_s : kLongest;
+    const uint32_t raw_lease = r.lease_s ? r.lease_s : 3600u;
+    d.lease_s = raw_lease == kForever ? kForever : raw_lease < 60u ? 60u : raw_lease < kLongest ? raw_lease : kLongest;
     d.renew_s = r.renew_s && r.renew_s < d.lease_s ? r.renew_s : d.lease_s / 2u;
     d.rebind_s = r.rebind_s > d.renew_s && r.rebind_s < d.lease_s ? r.rebind_s : d.lease_s - d.lease_s / 8u;
     if (!r.server.any()) d.server = r.server;
@@ -213,12 +214,15 @@ void dhcp_input(Iface* ifc, const uint8_t* m, size_t len) {
     if (overload & 1u) parse_options(m + 108, 128, r, &overload);
     if (overload & 2u) parse_options(m + 44, 64, r, &overload);
     const Ip yours = ip_from(m + 16, true);
-    if (r.type == kOffer && d.state == DhcpState::kSelecting && !yours.any() && !r.server.any()) {
+    const uint32_t yh = yours.host4();
+    const bool valid_yours = !yours.any() && !yours.loopback() && !yours.multicast() && yh != 0xFFFFFFFFu && (yh >> 24) != 0u;
+    if (r.type == kOffer && d.state == DhcpState::kSelecting && valid_yours && !r.server.any()) {
         d.ip = yours;
         d.server = r.server;
         enter(ifc, DhcpState::kRequesting);
         dhcp_timers(ifc);
-    } else if (r.type == kAck && d.state != DhcpState::kSelecting && !yours.any()) {
+    } else if (r.type == kAck && d.state != DhcpState::kSelecting && valid_yours &&
+               (d.state != DhcpState::kRequesting || d.server.any() || r.server.any() || r.server == d.server)) {
         d.ip = yours;
         bind_lease(ifc, r);
     } else if (r.type == kNak && d.state != DhcpState::kSelecting) {

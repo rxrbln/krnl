@@ -1033,6 +1033,7 @@ struct Compositor {
         if (op == abi::WmOp::kRaiseWindow) {
             const int idx = find_win_idx(req.win_id);
             if (idx < 0) return abi::kErrNoEnt;
+            if (wins[idx].session_fid != session_fid) return abi::kErrPerm;
             raise_idx(static_cast<uint32_t>(idx));
             composite();
             return 0;
@@ -1197,6 +1198,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_code = static_cast<int32_t>(usr::read_slice(status_buf, n, msg.file_offset, buf + msg.shm_offset, msg.len));
                 }
             } else if (op == abi::OpCode::kWrite) {
+                if (!abi::client_root(msg)) {
+                    reply_code = abi::kErrPerm;
+                } else {
                 const char* src = msg.shm_id ? shm_win.map(ring, msg.shm_id, msg.shm_offset, msg.len) : msg.data;
                 if (src && msg.shm_id) src += msg.shm_offset;
                 const size_t n = msg.shm_id ? msg.len : (msg.len <= sizeof(msg.data) ? msg.len : sizeof(msg.data));
@@ -1251,6 +1255,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 } else {
                     reply_code = static_cast<int32_t>(n);
+                }
                 }
             }
         }

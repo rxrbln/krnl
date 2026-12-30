@@ -83,8 +83,9 @@ void dac_write(uint16_t port, uint8_t v) {
 
 bool set_mode(FbDev* self, uint32_t w, uint32_t h, uint32_t depth) {
     const uint32_t bytes = depth_bpp(depth) / 8u, pitch = w * bytes;
-    const uint64_t vram = uint64_t{g_bochs.vbe_read(kVbeIdxVideoMem64k)} << 16;
-    if (!(self->depths & depth_bit(depth)) || !w || !h || w > 0xffffu || h > 0xffffu || uint64_t{pitch} * h > vram) return false;
+    const uint64_t hw_vram = uint64_t{g_bochs.vbe_read(kVbeIdxVideoMem64k)} << 16;
+    const uint64_t limit = (self->vram_bytes && self->vram_bytes < hw_vram) ? self->vram_bytes : hw_vram;
+    if (!(self->depths & depth_bit(depth)) || !w || !h || w > 0xffffu || h > 0xffffu || uint64_t{pitch} * h > limit) return false;
     g_bochs.vbe_write(kVbeIdxEnable, kVbeDisabled);
     g_bochs.vbe_write(kVbeIdxXres, static_cast<uint16_t>(w));
     g_bochs.vbe_write(kVbeIdxYres, static_cast<uint16_t>(h));

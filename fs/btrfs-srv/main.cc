@@ -501,7 +501,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                     args.dev);
             } else if (!g_fids.open(fid)) {
                 reply_status = abi::kErrBadFd;
-            } else if (msg.shm_id == 0 || msg.len == 0) {
+            } else if (msg.len == 0) {
+                reply_status = 0;
+            } else if (msg.shm_id == 0) {
                 reply_status = abi::kErrInval;
             } else {
                 char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
@@ -583,6 +585,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                     if (!fs.write_file(f.inode, foff, reinterpret_cast<const uint8_t*>(src), wlen, &written)) {
                         reply_status = abi::kErrIo;
                     } else {
+                        if (written > 0 && msg.client_uid != 0u) {
+                            const uint16_t orig = static_cast<uint16_t>(f.inode.mode);
+                            uint16_t mode = orig;
+                            usr::strip_suid_sgid(mode);
+                            if (mode != orig) {
+                                f.inode.mode = (f.inode.mode & ~07777u) | (mode & 07777u);
+                                (void)fs.write_inode_item(f.inode);
+                            }
+                        }
                         refresh_open_inodes(f.inode);
                         reply_status = static_cast<int32_t>(written);
                     }
@@ -604,6 +615,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                 if (!fs.truncate_file(f.inode, msg.file_offset)) {
                     reply_status = abi::kErrIo;
                 } else {
+                    if (msg.client_uid != 0u) {
+                        const uint16_t orig = static_cast<uint16_t>(f.inode.mode);
+                        uint16_t mode = orig;
+                        usr::strip_suid_sgid(mode);
+                        if (mode != orig) {
+                            f.inode.mode = (f.inode.mode & ~07777u) | (mode & 07777u);
+                            (void)fs.write_inode_item(f.inode);
+                        }
+                    }
                     refresh_open_inodes(f.inode);
                     reply_status = abi::kErrOk;
                 }

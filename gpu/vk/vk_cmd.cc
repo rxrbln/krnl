@@ -11,9 +11,12 @@ namespace {
 // Appends a record; the payload and `extra` trailing bytes are zeroed.
 template <class T> T* rec(VkCommandBuffer cb, Op op, size_t extra = 0, uint8_t** tail = nullptr) {
     const size_t ps = (sizeof(T) + 7u) & ~size_t{7};
-    const size_t total = sizeof(Hdr) + ps + ((extra + 7u) & ~size_t{7});
+    if (extra > (~size_t{0}) - 7u) return nullptr;
+    const size_t ex = (extra + 7u) & ~size_t{7};
+    if (ex > UINT32_MAX - sizeof(Hdr) - ps) return nullptr;
+    const size_t total = sizeof(Hdr) + ps + ex;
     const size_t pos = cb->cmds.size();
-    if (!cb->cmds.resize(pos + total)) return nullptr;
+    if (total > (~size_t{0}) - pos || !cb->cmds.resize(pos + total)) return nullptr;
     uint8_t* b = cb->cmds.data() + pos;
     __builtin_memset(b, 0, total);
     Hdr* h = reinterpret_cast<Hdr*>(b);
@@ -24,10 +27,11 @@ template <class T> T* rec(VkCommandBuffer cb, Op op, size_t extra = 0, uint8_t**
 
 template <class R> void rec_copy(VkCommandBuffer cb, Op op, void* src, void* dst, uint32_t n, const R* regions,
                                  VkFilter filter = VK_FILTER_NEAREST) {
+    if (n > (UINT32_MAX / sizeof(R))) return;
     uint8_t* t;
     if (CCopy* c = rec<CCopy>(cb, op, sizeof(R) * n, &t)) {
         c->src = src, c->dst = dst, c->n = n, c->filter = filter;
-        __builtin_memcpy(t, regions, sizeof(R) * n);
+        if (n) __builtin_memcpy(t, regions, sizeof(R) * n);
     }
 }
 

@@ -422,17 +422,19 @@ SndDev* probe_ac97_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         return true;
     };
 
-    // Optional PCM In (PI) capture ring (32 KiB: BDL + 16 x 1920 B buffers).
+    // Optional PCM In (PI) capture ring (36 KiB: 4 KiB BDL + 16 x 1920 B = 30720 B buffers).
     {
+        constexpr uint32_t kPiDmaBytes = 0x1000u + 16u * kAc97BufBytes;
+        constexpr uint32_t kPiAllocBytes = (kPiDmaBytes + 4095u) & ~4095u;
         uint64_t pi_pa64 = 0, pi_va64 = 0;
-        abi::Sqe psq = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, 32768u, 0u, 246);
+        abi::Sqe psq = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, kPiAllocBytes, 0u, 246);
         psq.aux[0] = reinterpret_cast<uintptr_t>(&pi_pa64);
         psq.aux[1] = reinterpret_cast<uintptr_t>(&pi_va64);
         psq.aux[2] = uint64_t{1} << 32;
-        if (usr::ring_call(ring, psq) == 0 && pi_pa64 != 0 && pi_va64 != 0 && pi_pa64 + 32768u <= 0x100000000ULL) {
+        if (usr::ring_call(ring, psq) == 0 && pi_pa64 != 0 && pi_va64 != 0 && pi_pa64 + kPiAllocBytes <= 0x100000000ULL) {
             const uintptr_t pi_va = static_cast<uintptr_t>(pi_va64);
             auto* praw = reinterpret_cast<uint8_t*>(pi_va);
-            for (size_t i = 0; i < 32768u; ++i) praw[i] = 0u;
+            for (size_t i = 0; i < kPiAllocBytes; ++i) praw[i] = 0u;
             g_ac97.pi_base   = is_ali ? static_cast<uint16_t>(nabm + 0x40u) : nabm;
             g_ac97.pi_bdl    = reinterpret_cast<Ac97Bdl*>(pi_va);
             g_ac97.pi_buf    = praw + 0x1000u;

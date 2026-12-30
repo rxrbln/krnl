@@ -389,7 +389,7 @@ bool ndp_input(const Rx& rx, const uint8_t* m, size_t len) {
     }
     if (len < 24 || (m[0] != kNeighSolicit && m[0] != kNeighAdvert)) return false;
     const Ip target = ip_from(m + 8, false);
-    if (target.multicast()) return false;
+    if (target.multicast() || target.v4() || target.any() || target.loopback()) return false;
     const IfAddr* mine = own(ifc, target);
     if (m[0] == kNeighSolicit) {
         const uint8_t* mac = find_option(m, len, 24, kOptSource);

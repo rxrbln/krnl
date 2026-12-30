@@ -4110,8 +4110,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                     }
                     if (msg.client_uid != 0u) {
                         uint16_t mode = rd_le16(raw + ext2::kInoMode);
-                        mode &= static_cast<uint16_t>(~04000u);
-                        if (mode & 0010u) mode &= static_cast<uint16_t>(~02000u);
+                        usr::strip_suid_sgid(mode);
                         wr_le16(raw + ext2::kInoMode, mode);
                     }
                     const RtcTime ts = read_rtc_time(ring);
@@ -4212,6 +4211,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                     const uint64_t foff = (msg.reserved & abi::kIpcFlagAppend) ? old_size : msg.file_offset;
                     reply_status = fs.write_file(ino, ino_raw, foff, src, wlen,
                                                  client_page ? msg.shm_id : 0u, client_page ? msg.shm_offset : 0u);
+                    if (reply_status > 0 && msg.client_uid != 0u) {
+                        const uint16_t orig = rd_le16(ino_raw + ext2::kInoMode);
+                        uint16_t mode = orig;
+                        usr::strip_suid_sgid(mode);
+                        if (mode != orig) {
+                            wr_le16(ino_raw + ext2::kInoMode, mode);
+                            const RtcTime ts = read_rtc_time(ring);
+                            wr_le32(ino_raw + ext2::kInoCtime, static_cast<uint32_t>(ts.sec));
+                            (void)fs.write_inode_ex(ino, ino_raw, Ext2Fs::kTimeCtime, &ts);
+                        }
+                    }
                     if (reply_status > 0 && !fs.pages.empty()) {
                         if (foff > old_size) fs.mapped_io(ino, old_size, static_cast<size_t>(foff - old_size), nullptr, nullptr);
                         fs.mapped_io(ino, foff, reply_status, nullptr, src);

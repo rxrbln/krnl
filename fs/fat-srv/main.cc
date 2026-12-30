@@ -1216,7 +1216,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                     clen = sizeof(msg.data);
                 }
                 if (usr::starts_with(src, clen, "sync")) {
-                    reply_status = fs.fsync_all() && !fs.ex.failed ? static_cast<int32_t>(clen) : abi::kErrIo;
+                    if (!abi::client_root(msg)) reply_status = abi::kErrPerm;
+                    else reply_status = fs.fsync_all() && !fs.ex.failed ? static_cast<int32_t>(clen) : abi::kErrIo;
                 } else if (usr::str_eq(src, clen, "unmount")) {
                     bool in_use = false;
                     for (size_t i = 0; i < g_fids.size(); ++i) in_use |= g_fids[i].used;

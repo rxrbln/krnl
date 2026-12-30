@@ -402,22 +402,32 @@ bool nvme_io_direct_sg_batch(BlkDev* self, abi::IoRing& ring, const SgBatchReq* 
     if (!d->running || !reqs || count == 0) return false;
     const uint32_t ss_mask = d->base.sector_size - 1u;
     uint64_t pa[kMaxPages];
+    // Pre-validate the entire batch before posting any SQE so an invalid late entry cannot leave
+    // earlier SQEs unsubmitted in the submission ring.
+    for (size_t k = 0; k < count; ++k) {
+        const SgBatchReq& r = reqs[k];
+        if (!r.segs || r.seg_count == 0) return false;
+        size_t pages = 0;
+        uint32_t total = 0;
+        for (size_t i = 0; i < r.seg_count; ++i) {
+            if (r.segs[i].phys_addr == 0 || r.segs[i].byte_len == 0 || r.segs[i].byte_len > kMaxDmaBytes - total) return false;
+            if (i + 1u < r.seg_count && ((r.segs[i].phys_addr + r.segs[i].byte_len) & 0xFFFu) != 0) return false;
+            pages = nvme_add_pages(pa, pages, r.segs[i].phys_addr, r.segs[i].byte_len);
+            if (!pages) return false;
+            total += r.segs[i].byte_len;
+        }
+        if (total == 0 || (total & ss_mask) != 0) return false;
+    }
     for (size_t at = 0; at < count;) {
         if (!d->running) return false;
-        uint32_t posted = 0;
-        for (; posted < kMaxBatch && at < count; ++posted, ++at) {
+        for (uint32_t posted = 0; posted < kMaxBatch && at < count; ++posted, ++at) {
             const SgBatchReq& r = reqs[at];
-            if (!r.segs || r.seg_count == 0) return false;
             size_t pages = 0;
             uint32_t total = 0;
             for (size_t i = 0; i < r.seg_count; ++i) {
-                if (r.segs[i].phys_addr == 0 || r.segs[i].byte_len == 0 || r.segs[i].byte_len > kMaxDmaBytes - total) return false;
-                if (i + 1u < r.seg_count && ((r.segs[i].phys_addr + r.segs[i].byte_len) & 0xFFFu) != 0) return false;
                 pages = nvme_add_pages(pa, pages, r.segs[i].phys_addr, r.segs[i].byte_len);
-                if (!pages) return false;
                 total += r.segs[i].byte_len;
             }
-            if (total == 0 || (total & ss_mask) != 0) return false;
             nvme_post_io(d, r.is_write, r.sector, pa, pages, total);
         }
         if (!nvme_execute_io(d, ring)) return false;

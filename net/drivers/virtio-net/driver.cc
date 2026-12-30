@@ -184,8 +184,7 @@ bool vnet_wait_tx(VirtioNetDev* d, NicDev* self, abi::IoRing& ring, bool drain_a
     if (d->base.irq_id != 0) {
         for (uint32_t tries = 0; tries < 50u && !is_done(); ++tries) {
             if (*used_idx_ptr == d->txq.last_used_idx) {
-                abi::Sqe sqe = usr::make_sqe(abi::OpCode::kIrqWait, d->base.irq_id, 0, 0, 0, 120);
-                sqe.aux[0] = 5u; // 5 ms bounded wait for TX completion IRQ
+                abi::Sqe sqe = usr::make_sqe(abi::OpCode::kIrqWait, d->base.irq_id, 0, 0, 5u, 120); // 5 ms bounded wait
                 (void)usr::ring_call(ring, sqe);
                 d->io.ack_isr();
             }

@@ -1913,6 +1913,7 @@ struct BtrfsFs {
             return true;
         }
         BtrfsInode cur = root_inode;
+        usr::Vec<BtrfsInode> parents;
         size_t p = 0;
         while (p < rlen) {
             while (p < rlen && rel[p] == '/') ++p;
@@ -1921,9 +1922,18 @@ struct BtrfsFs {
             while (p < rlen && rel[p] != '/') ++p;
             const size_t clen = p - start;
             if (clen == 1 && rel[start] == '.') continue;
+            if (clen == 2 && rel[start] == '.' && rel[start + 1] == '.') {
+                if (!cur.is_dir) return false;
+                if (!parents.empty()) {
+                    cur = parents.back();
+                    parents.pop();
+                }
+                continue;
+            }
             if (!cur.is_dir) return false;
             BtrfsInode next{};
             if (!lookup(cur, rel + start, clen, &next)) return false;
+            if (!parents.push(cur)) return false;
             cur = next;
         }
         *out = cur;

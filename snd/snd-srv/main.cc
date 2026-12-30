@@ -193,7 +193,7 @@ int32_t Server::answer(const Endpoint& e, const abi::IpcMsg& msg) {
     const auto op = static_cast<abi::OpCode>(msg.op);
     char* buf = nullptr;
     if (!msg.shm_id) buf = const_cast<char*>(msg.data);
-    else if (char* const shm = _shm.map(_ring, msg.shm_id, 0)) buf = shm + msg.shm_offset;
+    else buf = _shm.slice(_ring, msg.shm_id, msg.shm_offset, msg.len);
     if (!msg.shm_id && msg.len > sizeof(msg.data)) buf = nullptr;
     snd::Card& card = _cards[e.card];
     if (e.node == Node::kPcm) {

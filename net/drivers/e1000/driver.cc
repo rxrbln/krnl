@@ -636,6 +636,7 @@ bool e1000_tx_frame_direct(NicDev* self, abi::IoRing& ring, uint32_t shm_id, uin
         for (uint32_t spin = 0; spin < 200000u && (txd[idx].status & 1u) == 0u; ++spin) {
             nic_mb();
         }
+        if ((txd[idx].status & 1u) == 0u) return false; // descriptor still owned by NIC
     }
     txd[idx].addr = abi::cpu_to_le64(payload_pa);
     txd[idx].length = abi::cpu_to_le16(static_cast<uint16_t>(frame_len));
@@ -662,18 +663,30 @@ bool e1000_rx_has_pending(const NicDev* self) {
 bool e1000_rx_pop(NicDev* self, const volatile uint8_t** frame_out, uint32_t* len_out, uint32_t* token_out) {
     auto* d = reinterpret_cast<E1000Dev*>(self);
     auto* rxd = reinterpret_cast<volatile E1000RxDesc*>(d->rxq_va);
-    if ((rxd[d->rx_cur].status & 1u) == 0) return false;
-    nic_dma_rmb();
-    const uint32_t idx = d->rx_cur;
-    d->rx_cur = (idx + 1u) & (d->rx_ring_size - 1u);
-    const uint8_t st = rxd[idx].status;
-    const uint8_t err = rxd[idx].errors;
-    // TCPCS (bit 5) set with neither TCPE (bit 5) nor IPE (bit 6) error means L4 checksum verified by HW.
-    d->base.rx_csum_ok = ((st & (1u << 5)) != 0u) && ((err & 0x60u) == 0u);
-    *frame_out = reinterpret_cast<const volatile uint8_t*>(d->rx_pkt_va + static_cast<uintptr_t>(idx) * kBufStride);
-    *len_out = abi::le16_to_cpu(rxd[idx].length);
-    *token_out = idx;
-    return true;
+    for (uint32_t tries = 0; tries < d->rx_ring_size; ++tries) {
+        if ((rxd[d->rx_cur].status & 1u) == 0) return false;
+        nic_dma_rmb();
+        const uint32_t idx = d->rx_cur;
+        d->rx_cur = (idx + 1u) & (d->rx_ring_size - 1u);
+        const uint8_t st = rxd[idx].status;
+        const uint8_t err = rxd[idx].errors;
+        const uint16_t raw_len = abi::le16_to_cpu(rxd[idx].length);
+        // Drop multi-descriptor fragments (no EOP bit 1), HW RX errors (bits 0..4, 7), or invalid lengths.
+        if ((st & (1u << 1)) == 0u || (err & 0x9Fu) != 0u || raw_len == 0u || raw_len > kBufStride) {
+            rxd[idx].status = 0;
+            d->rx_last_repost = idx;
+            d->rx_dirty = true;
+            ++d->base.rx_reposted;
+            continue;
+        }
+        // TCPCS (bit 5) set with neither TCPE (bit 5) nor IPE (bit 6) error means L4 checksum verified by HW.
+        d->base.rx_csum_ok = ((st & (1u << 5)) != 0u) && ((err & 0x60u) == 0u);
+        *frame_out = reinterpret_cast<const volatile uint8_t*>(d->rx_pkt_va + static_cast<uintptr_t>(idx) * kBufStride);
+        *len_out = raw_len;
+        *token_out = idx;
+        return true;
+    }
+    return false;
 }
 
 void e1000_rx_repost(NicDev* self, uint32_t token) {

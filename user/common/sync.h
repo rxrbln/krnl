@@ -31,7 +31,7 @@ inline bool sync_volumes(abi::IoRing& ring) {
         at = end + 1;
         if (n < 4) continue;
         const auto is = [&](const auto& type) { return str_eq(&mounts[word[2]], word[3] - word[2] - 1, type); };
-        if (!is("ext2") && !is("btrfs") && !is("vfat") && !is("exfat")) continue;
+        if (!is("ext2") && !is("btrfs") && !is("reiserfs") && !is("vfat") && !is("exfat")) continue;
         const size_t len = word[2] - word[1] - 1;
         path.clear();
         ok = path.append(&mounts[word[1]], len == 1 ? 0 : len) && path.append("/.ctl", 6) && sync_control(ring, path.data()) && ok;

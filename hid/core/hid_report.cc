@@ -82,6 +82,8 @@ struct Parser {
             const int32_t hi = lo < 0 ? g.log_max.sext() : static_cast<int32_t>(g.log_max.v);
             const int32_t plo = g.phys_min.sext();
             const int32_t phi = plo < 0 ? g.phys_max.sext() : static_cast<int32_t>(g.phys_max.v);
+            constexpr uint32_t kMaxReportValues = 4096u;
+            if (!is_feature && (g.count > kMaxReportValues || map.values > kMaxReportValues - g.count)) return false;
             const uint32_t val_idx = is_feature ? 0u : map.values;
             if (!flist.push({g.id, static_cast<uint8_t>(g.size), !(flags & 2u), (flags & 4u) != 0, r->bits, g.count,
                              lo, hi, plo, phi, g.unit, g.unit_exp, at, static_cast<uint32_t>(locals.size()),

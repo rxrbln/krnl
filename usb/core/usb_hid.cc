@@ -99,12 +99,13 @@ bool start_iface(UsbHcd* hcd, HidIface* h) {
         }
     }
 
+    if (h->ep.max_pkt == 0 || h->ep.max_pkt > 4096u) return false;
     UsbPipe& p = h->pipe;
     usb_pipe_endpoint(&p, client_device(hcd), h->ep.ep_num, true, h->ep.max_pkt);
     p.is_intr  = true;
     p.interval = h->ep.interval;
     p.slots = p.bufs = kReportBufs;
-    p.buf_size = 1024;
+    p.buf_size = h->ep.max_pkt > 1024u ? h->ep.max_pkt : 1024u;
     if (!usb_pipe_open(hcd, &p)) return false;
     for (uint32_t i = 0; i < kReportBufs; ++i) (void)usb_pipe_submit(hcd, &p, i, p.max_pkt);
     return true;

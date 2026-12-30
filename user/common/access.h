@@ -82,12 +82,25 @@ private:
     uint32_t pid_, uid_, gid_;
 };
 
+// Strips SUID/SGID bits on non-root file writes/truncates (POSIX semantics).
+inline void strip_suid_sgid(uint16_t& mode) {
+    mode &= static_cast<uint16_t>(~04000u);
+    if (mode & 0010u) mode &= static_cast<uint16_t>(~02000u);
+}
+
+inline uint16_t strip_suid_sgid(uint16_t mode, uint32_t client_uid) {
+    if (client_uid != 0u) strip_suid_sgid(mode);
+    return mode;
+}
+
 // For file systems that store no owners or act as one user on their server: only uid 0 may change files there.
 inline bool may_request(abi::IoRing& ring, const abi::IpcMsg& msg) {
     const auto op = static_cast<abi::OpCode>(msg.op);
     const bool changes = op == abi::OpCode::kOpen
         ? (msg.file_offset & (abi::kOpenWrite | abi::kOpenCreate | abi::kOpenTrunc | abi::kOpenAppend)) != 0
-        : op == abi::OpCode::kMkdir || op == abi::OpCode::kUnlink || op == abi::OpCode::kRename || op == abi::OpCode::kLink;
+        : op == abi::OpCode::kWrite || op == abi::OpCode::kFtruncate || op == abi::OpCode::kMkdir ||
+          op == abi::OpCode::kUnlink || op == abi::OpCode::kRename || op == abi::OpCode::kLink ||
+          op == abi::OpCode::kFileControl;
     return !changes || Client(ring, msg).may(Owner{}, kMayWrite);
 }
 

@@ -240,13 +240,17 @@ int32_t tty_control(Terminal& tty, LineQueue& input, const abi::IpcMsg& msg, cha
                     bool& resized, uint32_t& fg_pid) {
     if (msg.file_offset == static_cast<uint32_t>(abi::TtyControl::kSetForeground)) {
         if (msg.len != 0) return abi::kErrInval;
-        __builtin_memcpy(&fg_pid, msg.data, sizeof(fg_pid));
+        uint32_t new_fg = 0;
+        __builtin_memcpy(&new_fg, msg.data, sizeof(new_fg));
+        if (!abi::client_root(msg) && new_fg != 0 && new_fg != msg.client_id) return abi::kErrPerm;
+        fg_pid = new_fg;
         return abi::kErrOk;
     }
     if (!page) return abi::kErrInval;
     char* payload = page + msg.shm_offset;
     switch (static_cast<abi::TtyControl>(msg.file_offset)) {
         case abi::TtyControl::kGetAttributes: {
+            if (msg.len < sizeof(abi::TtyAttributes)) return abi::kErrInval;
             abi::TtyAttributes attrs{0u, tty.min_byte ? 1u : 0u};
             if (!input.raw()) attrs.local_flags |= abi::kTtyCanonical;
             if (tty.echoes(input)) attrs.local_flags |= abi::kTtyEcho;
@@ -256,6 +260,7 @@ int32_t tty_control(Terminal& tty, LineQueue& input, const abi::IpcMsg& msg, cha
         }
         case abi::TtyControl::kSetAttributes:
         case abi::TtyControl::kSetAttributesFlush: {
+            if (msg.len < sizeof(abi::TtyAttributes)) return abi::kErrInval;
             abi::TtyAttributes attrs{};
             usr::memops::copy_up(&attrs, payload, sizeof(attrs));
             if (attrs.min_bytes > 1 || attrs.local_flags & ~(abi::kTtyCanonical | abi::kTtyEcho | abi::kTtySignals))
@@ -270,9 +275,11 @@ int32_t tty_control(Terminal& tty, LineQueue& input, const abi::IpcMsg& msg, cha
             return abi::kErrOk;
         }
         case abi::TtyControl::kGetWindow:
+            if (msg.len < sizeof(abi::TtyWindow)) return abi::kErrInval;
             usr::memops::copy_up(payload, &tty.window, sizeof(tty.window));
             return abi::kErrOk;
         case abi::TtyControl::kSetWindow: {
+            if (msg.len < sizeof(abi::TtyWindow)) return abi::kErrInval;
             abi::TtyWindow window{};
             usr::memops::copy_up(&window, payload, sizeof(window));
             resized = window.rows != tty.window.rows || window.cols != tty.window.cols ||
@@ -361,7 +368,7 @@ private:
             if (p.name[0] && msg.file_offset != static_cast<uint32_t>(abi::TtyControl::kGetWindow) &&
                 msg.file_offset != static_cast<uint32_t>(abi::TtyControl::kSetWindow)) return abi::kErrNotTty;
             if (msg.file_offset == static_cast<uint32_t>(abi::TtyControl::kSetOwner)) {
-                if (!client_page || !abi::client_root(msg)) return static_cast<uint32_t>(abi::kErrPerm);
+                if (!client_page || msg.len < sizeof(p.uid) || !abi::client_root(msg)) return static_cast<uint32_t>(abi::kErrPerm);
                 usr::memops::copy_up(&p.uid, client_page + msg.shm_offset, sizeof(p.uid));
                 return abi::kErrOk;
             }
@@ -378,7 +385,7 @@ private:
             const char* src = client_page ? client_page + msg.shm_offset : msg.data;
             size_t n = msg.len;
             if (!client_page && n > sizeof(msg.data)) n = sizeof(msg.data);
-            if (role == kCtl) return ctl_write(idx, src, n);
+            if (role == kCtl) return ctl_write(idx, src, n, msg);
             if (n == 0) return 0;
             if (p.hup || (p.name[0] && (p.detaching || !p.opens[kSlave]))) return static_cast<uint32_t>(abi::kErrReset);
             const size_t done = (role == kMaster) ? master_write(p, src, n) : p.s2m.push(src, n);
@@ -447,6 +454,7 @@ private:
     static uint32_t fid(uint32_t idx, uint32_t role) { return idx * 3u + role + 1u; }
 
     Pty* add(bool fixed) {
+        if (!fixed && ptys_.size() >= 256u) return nullptr;
         Pty* p = gpu::make<Pty>();
         if (!p || !ptys_.push(p)) {
             gpu::destroy(p);
@@ -716,8 +724,9 @@ private:
     }
 
     // Commands: reset, rawon, rawoff, echoon, echooff, fg <pid>, hangup, free, inject <bytes>.
-    uint32_t ctl_write(uint32_t idx, const char* src, size_t n) {
+    uint32_t ctl_write(uint32_t idx, const char* src, size_t n, const abi::IpcMsg& msg) {
         Pty& p = *ptys_[idx];
+        if (!abi::client_root(msg) && p.uid != msg.client_uid) return static_cast<uint32_t>(abi::kErrPerm);
         static constexpr char kInject[] = "inject ";
         constexpr size_t kInjectLen = sizeof(kInject) - 1;
         size_t m = 0;
@@ -765,6 +774,7 @@ private:
             uint32_t pid = 0;
             for (size_t i = 3; i < len && src[i] >= '0' && src[i] <= '9'; ++i)
                 pid = pid * 10u + static_cast<uint32_t>(src[i] - '0');
+            if (!abi::client_root(msg) && pid != 0 && pid != msg.client_id) return static_cast<uint32_t>(abi::kErrPerm);
             p.fg_pid = pid;
         } else {
             return static_cast<uint32_t>(abi::kErrInval);
@@ -1144,8 +1154,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             for (size_t i = 3; i < n && src[i] >= '0' && src[i] <= '9'; ++i) {
                                 pid = pid * 10u + static_cast<uint32_t>(src[i] - '0');
                             }
-                            u.fg_pid = pid;
-                            reply_status = static_cast<uint32_t>(n);
+                            if (!abi::client_root(msg) && pid != 0 && pid != msg.client_id) {
+                                reply_status = static_cast<uint32_t>(abi::kErrPerm);
+                            } else {
+                                u.fg_pid = pid;
+                                reply_status = static_cast<uint32_t>(n);
+                            }
+                        } else if (!abi::client_root(msg)) {
+                            reply_status = static_cast<uint32_t>(abi::kErrPerm);
                         } else if (usr::starts_with(src, n, "baud ")) {
                             uint32_t b = 0;
                             for (size_t i = 5; i < n && src[i] >= '0' && src[i] <= '9'; ++i) {

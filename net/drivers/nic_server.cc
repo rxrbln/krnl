@@ -26,15 +26,14 @@ uint32_t copy_reply_bytes(abi::IoRing& ring, usr::ShmVaMap& shm_cache,
                           const abi::IpcMsg& msg, const void* src, size_t len,
                           uintptr_t* reply_addr, uint32_t* reply_len) {
     if (msg.shm_id != 0) {
-        char* base = shm_cache.map(ring, msg.shm_id);
         const size_t n = (len < msg.len) ? len : msg.len;
-        if (base) {
-            uint8_t* dst = reinterpret_cast<uint8_t*>(base) + msg.shm_offset;
-            const auto* s = static_cast<const uint8_t*>(src);
-            for (size_t i = 0; i < n; ++i) dst[i] = s[i];
-        }
+        char* dst_c = shm_cache.slice(ring, msg.shm_id, msg.shm_offset, static_cast<uint32_t>(n));
         *reply_addr = 0;
         *reply_len = 0;
+        if (!dst_c) return static_cast<uint32_t>(abi::kErrInval);
+        auto* dst = reinterpret_cast<uint8_t*>(dst_c);
+        const auto* s = static_cast<const uint8_t*>(src);
+        for (size_t i = 0; i < n; ++i) dst[i] = s[i];
         return static_cast<uint32_t>(n);
     }
     const size_t n = (len < msg.len) ? len : msg.len;
@@ -217,17 +216,17 @@ void serve_nic(abi::IoRing& ring, NicDev* nic) {
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
             int32_t rc = abi::kErrInval;
             if (msg.shm_id != 0 && msg.len > 0 && msg.len <= 1514) {
-                if (nic->tx_frame_direct && shm_cache.map(ring, msg.shm_id) && // what it pins ends with the mapping
-                    nic->tx_frame_direct(nic, ring, msg.shm_id, msg.shm_offset, msg.len)) {
+                char* slice = shm_cache.slice(ring, msg.shm_id, msg.shm_offset, msg.len);
+                if (!slice) {
+                    rc = abi::kErrInval;
+                } else if (nic->tx_frame_direct &&
+                           nic->tx_frame_direct(nic, ring, msg.shm_id, msg.shm_offset, msg.len)) {
                     rc = static_cast<int32_t>(msg.len);
                 } else {
-                    char* base = shm_cache.map(ring, msg.shm_id);
-                    if (base) {
-                        const uint8_t* src = reinterpret_cast<const uint8_t*>(base) + msg.shm_offset;
-                        nic->tx_frame(nic, ring, src, msg.len);
-                        if (nic->tx_kick) nic->tx_kick(nic);
-                        rc = static_cast<int32_t>(msg.len);
-                    }
+                    const auto* src = reinterpret_cast<const uint8_t*>(slice);
+                    nic->tx_frame(nic, ring, src, msg.len);
+                    if (nic->tx_kick) nic->tx_kick(nic);
+                    rc = static_cast<int32_t>(msg.len);
                 }
             } else if (msg.len > 0 && msg.len <= 64) {
                 nic->tx_frame(nic, ring, reinterpret_cast<const uint8_t*>(msg.data), msg.len);

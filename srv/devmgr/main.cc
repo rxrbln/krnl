@@ -190,7 +190,7 @@ bool read_modinfo_from_file(abi::IoRing& ring, const char* path, usr::Vec<char>&
                     for (uint16_t i = 0; i < shnum; ++i) {
                         const uint8_t* sh = sht.data() + size_t(i) * shentsize;
                         const uint32_t noff = rd32(sh);
-                        if (noff + 14 > str_sz) continue;
+                        if (noff >= str_sz || str_sz - noff < 14u) continue;
                         const char* nm = reinterpret_cast<const char*>(shstr.data() + noff);
                         if (!usr::str_eq(nm, ".krnl.modinfo")) continue;
                         const uint64_t moff = (cls == 2) ? rd64(sh + 24) : rd32(sh + 16);
@@ -756,11 +756,14 @@ void scan_and_bind(abi::IoRing& ring, Registry& reg, Report& report, const Repor
         bool bound = taken || (m && usr::str_eq(sdrv, m->name));
         int32_t drv_pid = taken ? find_driver_pid(ring, sdrv) : -1;
         if (m && !taken && (bound || m->auto_bind)) {
-            drv_pid = find_driver_pid(ring, m->name);
+            // Only reuse a PID we spawned ourselves; never bind PCI ownership to an arbitrary
+            // process in /proc/ps whose name happens to match m->name.
+            drv_pid = (m->spawned_pid > 0 && find_driver_pid(ring, m->name) == m->spawned_pid) ? m->spawned_pid : -1;
             bool spawned = false;
             if (drv_pid <= 0 && m->auto_bind && (m->is_drv || usr::str_eq(m->role, "i2c"))) {
                 spawned = true;
                 drv_pid = spawn_driver_proc(ring, bdf, m->name, true, 0, m->caps);
+                if (drv_pid > 0) m->spawned_pid = drv_pid;
             }
             if (!bound && usr::str_eq(sdrv, "none")) {
                 if (usr::str_eq(m->role, "hwmon")) {
@@ -770,6 +773,7 @@ void scan_and_bind(abi::IoRing& ring, Registry& reg, Report& report, const Repor
                     if (bound && !spawned && usr::str_eq(m->role, "i2c")) scan_smbus(ring);
                     if (!bound && spawned) {
                         kill_and_reap(ring, drv_pid);
+                        if (m->spawned_pid == drv_pid) m->spawned_pid = 0;
                         drv_pid = -1;
                     }
                 }
@@ -895,14 +899,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
             if (msg.shm_id != 0) {
-                char* base = shm_cache.map(ring, msg.shm_id);
-                size_t n = 0;
-                if (base) {
-                    n = usr::read_slice(report.data(), report.size(), msg.file_offset, base + msg.shm_offset, msg.len);
+                char* dst = shm_cache.slice(ring, msg.shm_id, msg.shm_offset, msg.len);
+                int32_t rc = abi::kErrInval;
+                if (dst) {
+                    rc = static_cast<int32_t>(usr::read_slice(report.data(), report.size(), msg.file_offset, dst, msg.len));
                 }
                 has_reply = true;
                 reply_req_id = msg.req_id;
-                reply_status = static_cast<uint32_t>(n);
+                reply_status = static_cast<uint32_t>(rc);
             } else {
                 size_t start = 0;
                 const size_t n = usr::read_window(report.size(), msg.file_offset, msg.len, &start);
@@ -915,11 +919,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
             char cmd[96]{};
             size_t clen = 0;
+            bool bad_shm = false;
             if (msg.shm_id != 0 && msg.len > 0) {
-                char* base = shm_cache.map(ring, msg.shm_id);
-                if (base) {
-                    const char* src = base + msg.shm_offset;
-                    clen = (msg.len < sizeof(cmd) - 1) ? msg.len : (sizeof(cmd) - 1);
+                const uint32_t take = msg.len < sizeof(cmd) - 1 ? msg.len : static_cast<uint32_t>(sizeof(cmd) - 1);
+                char* src = shm_cache.slice(ring, msg.shm_id, msg.shm_offset, take);
+                if (!src) {
+                    bad_shm = true;
+                } else {
+                    clen = take;
                     for (size_t i = 0; i < clen; ++i) cmd[i] = src[i];
                 }
             } else if (msg.len > 0) {
@@ -932,7 +939,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             bool spawn_request = true;
             const bool root = abi::client_root(msg);
             const uint32_t super_for = (msg.client_caps & abi::kCapSuper) ? (msg.client_id ? msg.client_id : ~0u) : 0;
-            if (!root) {
+            if (bad_shm) {
+                spawn_request = false;
+                reply_rc = abi::kErrInval;
+            } else if (!root) {
                 spawn_request = false;
                 reply_rc = abi::kErrPerm;
             } else if (usr::str_eq(cmd, clen, "acpi")) {

@@ -626,10 +626,15 @@ bool rtl_submit_tx(Rtl8111Dev* d, uint64_t buf_pa, size_t frame_len, bool wait_d
     d->tx_need_kick = true;
     if (wait_done) {
         rtl8111_tx_kick(&d->base);
+        bool done = false;
         for (uint32_t spin = 0; spin < 200000u; ++spin) {
-            if ((abi::le32_to_cpu(txd[idx].opts1) & kDescOwn) == 0u) break;
+            if ((abi::le32_to_cpu(txd[idx].opts1) & kDescOwn) == 0u) {
+                done = true;
+                break;
+            }
         }
         nic_dma_rmb();
+        return done;
     }
     return true;
 }

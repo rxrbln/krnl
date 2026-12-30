@@ -1395,7 +1395,8 @@ bool validate(const Module& m, const char** err) {
     if (!io_ok(m, m.inputs, false) || !io_ok(m, m.outputs, true)) return fail("bad io declaration");
     if (m.cbufs.size() > kMaxCbufs) return fail("too many constant buffers");
     for (size_t i = 0; i < m.cbufs.size(); ++i) {
-        if (!m.cbufs[i].vec4s || m.cbufs[i].vec4s > kMaxCbufVec4) return fail("bad constant buffer size");
+        if (m.cbufs[i].binding >= kMaxCbufs || !m.cbufs[i].vec4s || m.cbufs[i].vec4s > kMaxCbufVec4)
+            return fail("bad constant buffer");
         for (size_t j = 0; j < i; ++j)
             if (m.cbufs[j].binding == m.cbufs[i].binding) return fail("duplicate constant buffer");
     }

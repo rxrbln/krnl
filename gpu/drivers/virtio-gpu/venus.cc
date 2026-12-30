@@ -429,6 +429,9 @@ bool vgpu_venus_exec(FbDev* self, const uint8_t* cmd, uint32_t cmd_bytes,
     auto* d = reinterpret_cast<VirtioGpuDev*>(self);
     if (!d->has_venus || !cmd || cmd_bytes == 0u) return false;
     const bool want_reply = (reply != nullptr && reply_cap > 0u);
+    if (want_reply) {
+        __builtin_memset(reinterpret_cast<void*>(d->venus_dma_va + kVenusOffReply), 0, kVenusReplyBytes);
+    }
     if (!venus_ring_submit(d, cmd, cmd_bytes, want_reply)) return false;
     if (want_reply) {
         const uint32_t copy_n = reply_cap < kVenusReplyBytes ? reply_cap : kVenusReplyBytes;

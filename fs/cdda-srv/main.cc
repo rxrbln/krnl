@@ -318,7 +318,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     const int32_t ep = usr::ring_call(ring, usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(args.at),
-        static_cast<uint32_t>(usr::cstr_len(args.at)), abi::kServePrefix, 307));
+        static_cast<uint32_t>(usr::cstr_len(args.at)),
+        abi::kServePrefix | abi::kServeBatch | abi::kServeFiles | abi::kServeFsSpace | abi::kServeReadOnly, 307));
     if (ep < 0) {
         usr::queue_exit(ring, 1);
         abi::sys_ring_enter(&ring, 0);

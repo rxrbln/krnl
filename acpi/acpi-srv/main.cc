@@ -139,9 +139,10 @@ bool Service::load() {
     usr::Vec<char> text;
     uint64_t rsdp = 0;
     if (!usr::read_all(ring, "/dev/acpi", text)) return false;
-    for (const char* p = text.data(); *p; ++p) {
-        if (__builtin_memcmp(p, "rsdp=0x", 7 < text.size() - static_cast<size_t>(p - text.data()) ? 7 : 1)) continue;
-        for (p += 7; digit(static_cast<uint8_t>(*p)) >= 0; ++p) rsdp = rsdp << 4 | static_cast<uint64_t>(digit(static_cast<uint8_t>(*p)));
+    const char* const tend = text.data() + text.size();
+    for (const char* p = text.data(); p < tend && *p; ++p) {
+        if (static_cast<size_t>(tend - p) < 7u || __builtin_memcmp(p, "rsdp=0x", 7u) != 0) continue;
+        for (p += 7; p < tend && digit(static_cast<uint8_t>(*p)) >= 0; ++p) rsdp = rsdp << 4 | static_cast<uint64_t>(digit(static_cast<uint8_t>(*p)));
         break;
     }
     const uint8_t* const r = rsdp && hw.init(on_notify) ? hw.map(rsdp, 36) : nullptr;

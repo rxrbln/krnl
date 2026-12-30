@@ -654,17 +654,29 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     resp.size = bo.size, resp.shm_id = bo.shm_id, resp.vram_off = bo.in_vram && !bo.sys && !bo.high && !bo.keyed ? static_cast<uint32_t>(bo.vram_off) : 0u;
 }
 
-int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file, uint32_t handle) {
+int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file, uint32_t handle, bool release_all) {
     if (GemBo* b = gem_find(handle)) {
         GemBo& bo = *b;
         if (!bo_accessible(bo, file)) return abi::kErrPerm;
         if (bo.owner_alive && bo.owner == file) {
-            bo.owner_alive = false;
+            if (release_all || bo.owner_refs <= 1u) {
+                bo.owner_refs = 0u;
+                bo.owner_alive = false;
+            } else {
+                --bo.owner_refs;
+            }
         } else {
             for (uint8_t i = 0; i < bo.importer_count; ++i) {
                 if (bo.importers[i] == file) {
-                    bo.importers[i] = bo.importers[--bo.importer_count];
-                    bo.importers[bo.importer_count] = {};
+                    if (!release_all && bo.importer_refs[i] > 1u) {
+                        --bo.importer_refs[i];
+                    } else {
+                        --bo.importer_count;
+                        bo.importers[i] = bo.importers[bo.importer_count];
+                        bo.importer_refs[i] = bo.importer_refs[bo.importer_count];
+                        bo.importers[bo.importer_count] = {};
+                        bo.importer_refs[bo.importer_count] = 0u;
+                    }
                     break;
                 }
             }
@@ -759,7 +771,7 @@ void close_drm_file(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file) {
     DrmClientCtx* c = g_drm_clients[at];
     if (dev && dev->video) dev->video->release(c);
     for (size_t i = 0; i < g_gem_bos.size(); ++i)
-        if (g_gem_bos[i].used && bo_accessible(g_gem_bos[i], file)) gem_close(ring, dev, file, g_gem_bos[i].handle);
+        if (g_gem_bos[i].used && bo_accessible(g_gem_bos[i], file)) gem_close(ring, dev, file, g_gem_bos[i].handle, true);
     if (c->pipe) gpusrv::pipe_client_destroy(dev, c->pipe);
     const bool shows = c->shown_turn != 0u && c->shown_turn == g_shown_turn;
     g_work.forget(c->losses), g_pace.forget(c->pace);
@@ -949,13 +961,29 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             if (rc < 0) {
                 resp.status = rc;
             } else if (GemBo* bo = gem_find(static_cast<uint32_t>(tag))) {
-                bool have = (bo->owner_alive && bo->owner == cctx.file);
-                for (uint8_t i = 0; i < bo->importer_count; ++i)
-                    if (bo->importers[i] == cctx.file) { have = true; break; }
-                if (!have && bo->importer_count >= 4u) {
+                bool ok_ref = true;
+                if (bo->owner_alive && bo->owner == cctx.file) {
+                    if (bo->owner_refs == UINT16_MAX) ok_ref = false;
+                    else ++bo->owner_refs;
+                } else {
+                    int8_t found_imp = -1;
+                    for (uint8_t i = 0; i < bo->importer_count; ++i) {
+                        if (bo->importers[i] == cctx.file) { found_imp = static_cast<int8_t>(i); break; }
+                    }
+                    if (found_imp >= 0) {
+                        if (bo->importer_refs[found_imp] == UINT16_MAX) ok_ref = false;
+                        else ++bo->importer_refs[found_imp];
+                    } else if (bo->importer_count >= 4u) {
+                        ok_ref = false;
+                    } else {
+                        bo->importers[bo->importer_count] = cctx.file;
+                        bo->importer_refs[bo->importer_count] = 1u;
+                        ++bo->importer_count;
+                    }
+                }
+                if (!ok_ref) {
                     resp.status = abi::kErrNoMem;
                 } else {
-                    if (!have) bo->importers[bo->importer_count++] = cctx.file;
                     resp.status = 0;
                     resp.handle = bo->handle;
                     resp.width = bo->width;

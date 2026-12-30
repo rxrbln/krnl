@@ -128,6 +128,17 @@ public:
         return reinterpret_cast<char*>(va);
     }
 
+    // Bounds-checked slice inside a client-provided SHM object (maps whole object and validates [off, off + len)).
+    char* slice(abi::IoRing& ring, uint32_t id, uint32_t off, uint32_t len, uint32_t flags = 0) {
+        char* base = map(ring, id, 0, flags);
+        if (!base) return nullptr;
+        const Mapping* e = m_.find(id);
+        if (!e || static_cast<uint64_t>(off) > e->size || static_cast<uint64_t>(len) > e->size - off) {
+            return nullptr;
+        }
+        return base + off;
+    }
+
     bool unmap(abi::IoRing& ring, uint32_t id) {
         return m_.erase(id) && shm_unmap(ring, id) == 0;
     }
