@@ -464,12 +464,7 @@ size_t free_task_slot() {
 }
 
 bool any_pending_service_msgs() {
-    for (size_t i = 0; i < g_services.size(); ++i) {
-        if (g_services[i].active && g_services[i].head != g_services[i].tail) {
-            return true;
-        }
-    }
-    return false;
+    return any_ready_service([](const ServiceEndpoint&) { return true; });
 }
 
 void wake_service_waiters(uint32_t svc_idx, uint64_t submitted) {
@@ -1636,13 +1631,7 @@ uint64_t futex_id(const Task& t, const FutexKey& key) {
 }
 
 bool task_has_more_ipc(uint32_t owner_slot) {
-    for (uint64_t mask = g_ready_services; mask; mask &= mask - 1) {
-        for (size_t i = static_cast<size_t>(__builtin_ctzll(mask)); i < g_services.size(); i += 64) {
-            const ServiceEndpoint& svc = g_services[i];
-            if (svc.active && svc.owner_task_idx == owner_slot && svc.head != svc.tail) return true;
-        }
-    }
-    return false;
+    return any_ready_service([&](const ServiceEndpoint& svc) { return svc.owner_task_idx == owner_slot; });
 }
 
 // Counts a waiter before it reads the word: who changes the word later and looks without the lock sees the count. The fence is for

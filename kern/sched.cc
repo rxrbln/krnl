@@ -1075,16 +1075,7 @@ void schedule_next() {
         // 1. Direct IPC handoff (L4-style fast path) if eligible on this CPU.
         if (!rt_pending && !expired && g_handoff_target < g_task_count) {
             const size_t target = g_handoff_target;
-            bool queue_pressure = false;
-            if (__atomic_load_n(&g_ready_services, __ATOMIC_RELAXED) != 0u) {
-                for (size_t i = 0; i < g_services.size(); ++i) {
-                    if (g_services[i].active &&
-                        g_services[i].used() >= kServiceQueueMin / 2) {
-                        queue_pressure = true;
-                        break;
-                    }
-                }
-            }
+            const bool queue_pressure = any_ready_service([](const ServiceEndpoint& svc) { return svc.used() >= kServiceQueueMin / 2; });
             if (!queue_pressure && target != old_idx && task_eligible_for_cpu(target, cpu)) {
                 g_handoff_target = kNoTask;
                 switch_to(target, true);
@@ -1095,16 +1086,13 @@ void schedule_next() {
             }
         }
         // 2. Low-latency microkernel priority: prefer runnable servers with pending IPC messages.
-        if (!rt_pending && !expired && __atomic_load_n(&g_ready_services, __ATOMIC_RELAXED) != 0u) {
-            for (size_t i = 0; i < g_services.size(); ++i) {
-                if (g_services[i].active && g_services[i].head != g_services[i].tail) {
-                    const size_t owner = g_services[i].owner_task_idx;
-                    if (owner < g_task_count && owner != old_idx && task_eligible_for_cpu(owner, cpu)) {
-                        switch_to(owner, true);
-                        return;
-                    }
-                }
-            }
+        size_t server = kNoTask;
+        if (!rt_pending && !expired && any_ready_service([&](const ServiceEndpoint& svc) {
+                server = svc.owner_task_idx;
+                return server < g_task_count && server != old_idx && task_eligible_for_cpu(server, cpu);
+            })) {
+            switch_to(server, true);
+            return;
         }
         // 3. Priority + cache-warm affinity + round-robin load balancing across all online CPUs.
         const bool leave = expired && smt_should_move(g_tasks[old_idx], cpu);
@@ -3172,17 +3160,10 @@ void on_timer_tick() {
             }
         }
     }
-    if (!need_preempt && g_tasks[locked_cur].rt_prio == 0 &&
-        __atomic_load_n(&g_ready_services, __ATOMIC_RELAXED) != 0u) {
-        for (size_t i = 0; i < g_services.size(); ++i) {
-            if (g_services[i].active && g_services[i].head != g_services[i].tail) {
-                const size_t owner = g_services[i].owner_task_idx;
-                if (owner != locked_cur && task_eligible_for_cpu(owner, cpu)) {
-                    need_preempt = true;
-                    break;
-                }
-            }
-        }
+    if (!need_preempt && g_tasks[locked_cur].rt_prio == 0) {
+        need_preempt = any_ready_service([&](const ServiceEndpoint& svc) {
+            return svc.owner_task_idx != locked_cur && task_eligible_for_cpu(svc.owner_task_idx, cpu);
+        });
     }
     if (need_preempt) {
         schedule_next();

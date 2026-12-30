@@ -1229,6 +1229,14 @@ extern ServiceTable g_services;
 extern uint64_t g_ready_services;
 extern uint32_t g_vm_ioevent_total;
 bool vm_pa_has_ioevent(hal::PhysAddr pa);
+// Whether fn holds for a service that has messages, looks at no others
+template <typename Fn>
+bool any_ready_service(Fn fn) {
+    for (uint64_t mask = g_ready_services; mask; mask &= mask - 1)
+        for (size_t i = static_cast<size_t>(__builtin_ctzll(mask)); i < g_services.size(); i += 64)
+            if (g_services[i].active && g_services[i].used() != 0 && fn(g_services[i])) return true;
+    return false;
+}
 extern kern::Table<Pipe> g_pipes;
 extern size_t g_pipe_free_from;
 extern size_t g_pipe_pages;
