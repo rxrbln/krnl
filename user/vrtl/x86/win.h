@@ -196,6 +196,10 @@ public:
         uint32_t ctrl_id = 0;
         uint32_t hinstance = 0;
         uint8_t  extra[64]{};
+        std::vector<uint32_t> win16_underlay;
+        uint32_t underlay_width = 0;
+        uint32_t underlay_x = 0, underlay_y = 0;
+        int32_t restore_x = 0, restore_y = 0, restore_w = 0, restore_h = 0;
         std::vector<uint32_t> children;
     };
     struct DDrawSurface {
@@ -1312,8 +1316,19 @@ private:
         uint32_t base = 0;
         uint32_t limit = 0;
         uint16_t attrib = 0;
+        bool global = false;
+        uint16_t locks = 0;
     };
+    bool win16_load_segments(const std::vector<uint8_t>& img, uint32_t ne, std::vector<uint16_t>& sels,
+                             std::vector<uint32_t>& vas, std::vector<uint32_t>& ends);
+    bool win16_load_exports(const std::vector<uint8_t>& img, uint32_t ne, uint16_t module);
+    std::unordered_map<std::string, uint32_t> _win16_exports;
+    std::vector<uint16_t> _win16_activation_order;
+    void win16_resources(const std::vector<uint8_t>& img, uint32_t ne, uint16_t module);
+    std::unordered_map<std::string, uint16_t> _win16_libraries;
     struct Win16Rsrc {
+        uint16_t module = 0;
+        std::string type_str;
         uint16_t type_id = 0;
         uint16_t name_id = 0;
         std::string name_str;
@@ -1322,6 +1337,8 @@ private:
         uint16_t sel = 0;
     };
     struct Win16CbFrame {
+        bool mm_timer = false;
+        uint16_t destroy_hwnd = 0;
         abi::x86::VmSeg saved_cs{}, saved_ss{}, saved_ds{}, saved_es{};
         uint32_t saved_rip = 0, saved_rsp = 0;
         uint32_t saved_rax = 0, saved_rdx = 0;
@@ -1337,12 +1354,15 @@ private:
     uint16_t win16_alloc_seg(uint32_t base, uint32_t limit, bool code);
     bool win16_lookup_seg(uint16_t sel, abi::x86::VmSeg& out) const;
     uint16_t win16_emit_thunk(const std::string& mod, uint16_t ord, uint16_t arg_bytes, bool is_cdecl);
-    void win16_invoke_wndproc(abi::x86::VmRegs& regs, uint32_t farproc, uint16_t hwnd, uint16_t msg, uint16_t wp, uint32_t lp, bool preserve_ret = false);
+    void win16_invoke_wndproc(abi::x86::VmRegs& regs, uint32_t farproc, uint16_t hwnd, uint16_t msg, uint16_t wp, uint32_t lp, bool preserve_ret = false, const MmTimer* timer = nullptr);
     bool win16_callback_return(Machine& machine, abi::x86::VmRegs& regs);
     bool win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_id);
 
     bool _win16 = false;
+    uint16_t _win16_width = 640, _win16_height = 480;
     uint16_t _win16_next_slot = 8u;
+    uint32_t _win16_gdt_va = 0;
+    uint32_t _win16_dos_files[256]{};
     uint16_t _win16_thunk_sel = 0;
     uint32_t _win16_thunk_va = 0;
     uint16_t _win16_dgroup_sel = 0;

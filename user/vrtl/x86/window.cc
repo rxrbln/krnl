@@ -133,6 +133,8 @@ bool Window::open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t sur
     if (ok) {
         Guard guard(_session_mutex);
         _wm_session = _session;
+        _wm_sx = surf_w && width >= surf_w ? static_cast<int32_t>(width / surf_w) : 1;
+        _wm_sy = surf_h && height >= surf_h ? static_cast<int32_t>(height / surf_h) : 1;
         __atomic_store_n(&_wm_window, _window, __ATOMIC_RELEASE);
     }
     return ok;

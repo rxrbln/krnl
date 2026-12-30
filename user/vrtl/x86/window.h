@@ -43,7 +43,7 @@ public:
     bool failed() const { return __atomic_load_n(&_failed, __ATOMIC_ACQUIRE); }
     static constexpr uint16_t kEvWheel = 0x8000; // bare GPU console wheel event (a = signed vertical delta)
     // What the desktop (or /dev/kbd + /dev/mouse on bare GPU console) tells the window: f(const abi::WmEvent&)
-    template <class F> void events(F&& f) {
+    template <class F> void events(F&& f, bool picture_coords = false) {
         if (__atomic_load_n(&_wm_window, __ATOMIC_ACQUIRE)) {
             Guard guard(_session_mutex);
             const int32_t session = _wm_session;
@@ -53,7 +53,21 @@ public:
                 n = _page.read(session, 0, true, sizeof(events));
                 if (n <= 0) return;
                 memcpy(events, _page.data(), static_cast<size_t>(n));
-                for (size_t i = 0; i < static_cast<size_t>(n) / sizeof(events[0]); ++i) f(events[i]);
+                for (size_t i = 0; i < static_cast<size_t>(n) / sizeof(events[0]); ++i) {
+                    auto& e = events[i];
+                    // Desktop pointer coordinates are in client pixels. Bare console
+                    // events below already use picture coordinates.
+                    if (picture_coords) {
+                        if (e.type == static_cast<uint16_t>(abi::WmEvType::kPointerMove)) {
+                            e.a /= _wm_sx;
+                            e.b /= _wm_sy;
+                        } else if (e.type == static_cast<uint16_t>(abi::WmEvType::kPointerBtn)) {
+                            e.c /= _wm_sx;
+                            e.d /= _wm_sy;
+                        }
+                    }
+                    f(e);
+                }
             }
             return;
         }
@@ -230,6 +244,7 @@ private:
     bool _shown_flag = false, _bare_console = false, _has_pending = false, _quit = false, _started = false;
     bool _kbd_tried = false, _kbd_escape = false, _mouse_tried = false, _mouse_has_pos = false;
     int32_t _session = -1, _wm_session = -1, _kbd_fd = -1, _mouse_fd = -1, _mouse_x = 0, _mouse_y = 0;
+    int32_t _wm_sx = 1, _wm_sy = 1; // protected by _session_mutex
     uint32_t _window = 0, _wm_window = 0, _surface = 0, _width = 0, _height = 0, _surf_w = 0, _surf_h = 0;
     abi::Fmt2d _surf_fmt = abi::Fmt2d::kXrgb8888, _req_fmt = abi::Fmt2d::kXrgb8888, _pic_fmt = abi::Fmt2d::kXrgb8888;
     uint32_t _pic_w = 0, _pic_h = 0, _pic_sx = 0, _pic_sy = 0, _last_sx = 0, _last_sy = 0;
