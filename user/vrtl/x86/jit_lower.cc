@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#ifdef GPU_HAVE_RIVR_JIT
 #include "jit_lower.h"
 #include "vga.h"
 
@@ -3118,3 +3119,25 @@ bool compile(Region& r, int opt_level, CodeArena* arena, Jit* jit, CompileCache*
 }
 
 } // namespace vrtl
+#else
+#include "jit.h"
+
+namespace vrtl {
+
+struct CompileCache {};
+Region::Region() = default;
+Region::~Region() = default;
+void Region::drop() { code = nullptr, verified_gen = 0; }
+CodeArena::~CodeArena() = default;
+void CodeArena::reset() {}
+Jit::RejitWorker::RejitWorker() = default;
+Jit::RejitWorker::~RejitWorker() = default;
+Jit::Jit(Interpreter& interpreter) : _i(interpreter) {}
+Jit::~Jit() { drain_rejit(true); }
+void Jit::set_compile_cache(std::unique_ptr<CompileCache>) {}
+CompileCache* Jit::ensure_rejit_cache() { return nullptr; }
+CompileCache* Jit::ensure_worker_cache(uint32_t) { return nullptr; }
+bool compile(Region&, int, CodeArena*, Jit*, CompileCache*, const CompileSink*, std::vector<PatchLink>*) { return false; }
+
+} // namespace vrtl
+#endif

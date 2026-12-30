@@ -10,7 +10,7 @@ asm(".section .rodata\n"
     "vrtl_font8: .incbin \"assets/font8x8.psf\"\n"
     "vrtl_font16: .incbin \"assets/font8x16.psf\"\n"
     ".text\n");
-extern "C" const uint8_t vrtl_font8[], vrtl_font16[];
+extern const uint8_t vrtl_font8[] asm("vrtl_font8"), vrtl_font16[] asm("vrtl_font16");
 
 namespace vrtl {
 

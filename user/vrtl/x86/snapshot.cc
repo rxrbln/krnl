@@ -342,7 +342,8 @@ bool save_snapshot_v1(Machine& machine, const char* path) {
     h.body.mxcsr = 0x1F80u;
     h.body.x87_cw = 0x037Fu;
     h.body.x87_tw = 0xFFFFu;
-    vm.get_regs(h.body.regs);
+    abi::x86::VmRegs regs{};
+    vm.get_regs(regs), h.body.regs = regs;
     if (vm.software()) {
         const auto& st = machine.cpu(0).interpreter().state();
         h.body.mxcsr = st.sse.mxcsr;
@@ -583,7 +584,8 @@ bool save_snapshot_v2(Machine& machine, const char* path) {
         sc.mxcsr = 0x1F80u;
         sc.x87_cw = 0x037Fu;
         sc.x87_tw = 0xFFFFu;
-        ok = get_vcpu_regs(vm, c, sc.regs);
+        abi::x86::VmRegs regs{};
+        ok = get_vcpu_regs(vm, c, regs), sc.regs = regs;
         auto& cpu = machine.cpu(c);
         const auto& st = cpu.interpreter().state();
         sc.mxcsr = st.sse.mxcsr;
@@ -595,8 +597,9 @@ bool save_snapshot_v2(Machine& machine, const char* path) {
         sc.kernel_gs_base = st.kernel_gs_base;
         if (machine.has_apic()) {
             auto& lapic = cpu.lapic();
-            lapic.msr(kMsrApicBase, true, sc.apic_base);
-            lapic.msr(kMsrTscDeadline, true, sc.tsc_deadline);
+            uint64_t base = 0, deadline = 0;
+            lapic.msr(kMsrApicBase, true, base), sc.apic_base = base;
+            lapic.msr(kMsrTscDeadline, true, deadline), sc.tsc_deadline = deadline;
             sc.lapic_tpr = lapic.read(kApicTpr);
             sc.lapic_svr = lapic.read(kApicSvr);
             sc.lapic_ldr = lapic.read(kApicLdr);

@@ -197,7 +197,9 @@ uint16_t Dos::find(bool first) {
         s.drive = static_cast<uint8_t>(drv + 1u);
         s.attribute = static_cast<uint8_t>(_g->rcx);
         pad(pattern, s.pattern);
-        if (!start_search(full_dir, s.directory)) return kNoPath;
+        uint16_t slot = 0;
+        if (!start_search(full_dir, slot)) return kNoPath;
+        s.directory = slot;
         if (s.attribute == kLabel) return kNoMoreFiles; // the drive has none
     } else if (!resume_search(s.directory)) {
         return kNoMoreFiles;

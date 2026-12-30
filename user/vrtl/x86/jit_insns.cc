@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#ifdef GPU_HAVE_RIVR_JIT
 #include "jit_lower.h"
 #include "hw/x86_regs.h"
 
@@ -2553,3 +2554,4 @@ bool Lowering::plain_x87(const JitInsn& n) {
 }
 
 } // namespace vrtl
+#endif

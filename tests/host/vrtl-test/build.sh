@@ -38,7 +38,7 @@ PIDS=
 for t in jit_test video_test dos_bench; do
     OUT=objs/host/bin/vrtl_${t}$BITS
     rm -f $OUT
-    $CXX $FLAGS -std=c++20 -O2 -g -Wall -Wextra -I$INC -Iinclude -Iuser -Iuser/vrtl -Isnd -isystem rivr -isystem rivr/comp tests/host/vrtl-test/${t}.cc \
+    $CXX $FLAGS -std=c++20 -O2 -g -Wall -Wextra -DGPU_HAVE_RIVR_JIT=1 -I$INC -Iinclude -Iuser -Iuser/vrtl -Isnd -isystem rivr -isystem rivr/comp tests/host/vrtl-test/${t}.cc \
         tests/host/vrtl-test/host_vm.cc tests/host/shader-test/host_usr.cc $SRC -Wl,--gc-sections -ffunction-sections -rdynamic -no-pie $LIB -lpthread -lm -ldl -o $OUT &
     PIDS="$PIDS $!"
 done

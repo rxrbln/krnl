@@ -283,7 +283,7 @@ extern "C" int main(int argc, char** argv) {
     const char *bios_path = nullptr, *vars_path = nullptr, *load_state = nullptr, *save_state = nullptr, *filter_arg = nullptr;
     GuestSpec spec;
     bool gameport = true;
-    bool window = true, window_text = false, term = false, jit = true, software = false, custom_mib = false, boot_mbr = false;
+    bool window = true, window_text = false, term = false, jit = kHaveJit, software = false, custom_mib = false, boot_mbr = false;
     unsigned long mib = 128, cpus = 1, ems = 8, cycles = 0, mhz = 0, tsc_max_mhz = 0;
     int dpmi_mode = 0;
     std::vector<const char*> drives, cdroms, floppies;

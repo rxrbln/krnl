@@ -16,7 +16,14 @@
 #include <unordered_set>
 #include <vector>
 
+#ifdef GPU_HAVE_RIVR_JIT
 struct JitImage; // rivr's
+constexpr bool kHaveJit = true;
+#else
+struct JitImage {}; // rivr has no backend here: all code is interpreted
+constexpr bool kHaveJit = false;
+constexpr bool jitPatchBranch(void*, const void*, const void*) { return false; }
+#endif
 
 namespace vrtl {
 

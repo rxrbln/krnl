@@ -4,7 +4,9 @@
 
 #include "jit.h"
 
+#ifdef GPU_HAVE_RIVR_JIT
 #include "codegen/jit.h"
+#endif
 #include "hw/x86_regs.h"
 #include "interp.h"
 #include "libc/string.h"

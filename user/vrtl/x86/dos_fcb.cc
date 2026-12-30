@@ -107,7 +107,8 @@ void Dos::fcb() {
         f.drive = static_cast<uint8_t>(drv + 1u), f.block = 0, f.record_size = 128;
         f.size = fsz > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(fsz);
         f.file = static_cast<uint8_t>(index + 1u);
-        dos_time(st.st_mtime, f.time, f.date);
+        uint16_t time, date;
+        dos_time(st.st_mtime, time, date), f.time = time, f.date = date;
         _vm.put(at, f);
         return answer(kDone);
     }
@@ -218,7 +219,9 @@ uint8_t Dos::fcb_search(uint32_t at, bool extended, uint8_t attribute, bool firs
     }
     if (first) f.next = 0;
     const std::string cur_dir = std::string(1, static_cast<char>('A' + drv)) + ":" + _drives[drv].cwd;
-    if (first ? !start_search(cur_dir, f.directory) : !resume_search(f.directory)) return kFailed;
+    uint16_t slot = f.directory;
+    if (first ? !start_search(cur_dir, slot) : !resume_search(slot)) return kFailed;
+    f.directory = slot;
     if (!first && f.directory < _searched.size() && _searched[f.directory].size() >= 2u && _searched[f.directory][1] == ':')
         drv = static_cast<uint8_t>(upper(_searched[f.directory][0]) - 'A');
     for (size_t idx = f.next; idx < _listing.size() && idx < 0xFFFFu; ++idx) {
