@@ -608,6 +608,7 @@ uint32_t Win::heap_size(uint32_t va) const {
 }
 
 uint32_t Win::alloc_handle(HandleObj&& obj) {
+    if (obj.wnd && !_win16 && _cur_thread < _threads.size()) obj.wnd->owner_tid = _threads[_cur_thread].tid;
     constexpr size_t kMaxHandles = 4096u;
     while (!_free_handles.empty()) {
         const size_t idx = _free_handles.back();
@@ -672,7 +673,11 @@ bool Win::close_handle_kind(uint32_t h, uint64_t kind_mask) {
     return close_handle(h);
 }
 
-void Win::push_msg(const WinMsg& m) {
+void Win::push_msg(const WinMsg& message) {
+    WinMsg m = message;
+    if (!m.target_tid && m.hwnd) {
+        if (auto* o = get_handle(m.hwnd, HandleKind::kWindow); o && o->wnd) m.target_tid = o->wnd->owner_tid;
+    }
     constexpr size_t kMaxMsgs = 4096u;
     if (_msg_queue.size() >= kMaxMsgs) {
         if (m.msg == 0x0012u /* WM_QUIT */) _msg_queue.back() = m;

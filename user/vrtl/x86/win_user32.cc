@@ -457,6 +457,7 @@ void Win::register_user32() {
     u("UnregisterHotKey",    2, &Win::k32_ret_zero);
     u("PostMessageA",        4, &Win::u32_post_message_a);
     u("PostMessageW",        4, &Win::u32_post_message_a);
+    u("PostThreadMessageA",  4, &Win::u32_post_thread_message_a);
     u("PostQuitMessage",     1, &Win::u32_post_quit_message);
     u("GetClientRect",       2, &Win::u32_get_client_rect);
     u("GetWindowRect",       2, &Win::u32_get_window_rect);
@@ -832,6 +833,9 @@ uint32_t Win::u32_update_window(Machine&, abi::x86::VmRegs& regs) {
 }
 
 bool Win::msg_matches_filter(const WinMsg& m, uint32_t filter_hwnd, uint32_t filter_min, uint32_t filter_max) const {
+    if (m.target_tid && (_cur_thread >= _threads.size() || _threads[_cur_thread].tid != m.target_tid)) return false;
+    if (m.msg == kWmQuit) return true;
+    if (filter_hwnd == 0xFFFFFFFFu && m.hwnd) return false;
     if (filter_hwnd && filter_hwnd != 0xFFFFFFFFu && m.hwnd != filter_hwnd) {
         bool is_desc = false;
         uint32_t cur = m.hwnd;
@@ -1055,6 +1059,21 @@ uint32_t Win::u32_send_message_a(Machine&, abi::x86::VmRegs& regs) {
     if (o->wnd->wndproc == _def_wndproc_va) return def_wndproc_dispatch(regs, hwnd, msg, wp, lp);
     const uint32_t cb_args[4] = {hwnd, msg, wp, lp};
     invoke_callback(regs, o->wnd->wndproc, cb_args, 4u, false);
+    return 0;
+}
+
+uint32_t Win::u32_post_thread_message_a(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t tid = arg(regs, 0);
+    for (const auto& thread : _threads) {
+        if (thread.tid != tid || !thread.alive || thread.exited) continue;
+        if (_msg_queue.size() >= 4096u) {
+            set_last_error(1816u); // ERROR_NOT_ENOUGH_QUOTA
+            return 0;
+        }
+        push_msg({0, arg(regs, 1), arg(regs, 2), arg(regs, 3), tick_ms(), _cursor_x, _cursor_y, 0, tid});
+        return 1;
+    }
+    set_last_error(1444u); // ERROR_INVALID_THREAD_ID
     return 0;
 }
 

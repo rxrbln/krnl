@@ -168,6 +168,7 @@ public:
         uint32_t hwnd = 0, msg = 0, wparam = 0, lparam = 0, time = 0;
         int32_t pt_x = 0, pt_y = 0;
         uint32_t ch = 0;
+        uint32_t target_tid = 0;
     };
     void push_msg(const WinMsg& m);
     void erase_msg_at(size_t idx) {
@@ -185,6 +186,7 @@ public:
         uint16_t atom = 0;
     };
     struct WinWnd {
+        uint32_t owner_tid = 0;
         std::string class_name;
         std::string title;
         uint32_t wndproc = 0;
@@ -679,6 +681,7 @@ private:
     uint32_t u32_dispatch_message_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_send_message_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_post_message_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_post_thread_message_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_post_quit_message(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_client_rect(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_sys_color_brush(Machine&, abi::x86::VmRegs&);
