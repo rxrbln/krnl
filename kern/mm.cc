@@ -1614,21 +1614,11 @@ int32_t shm_cow_break(uint32_t shm_id, size_t page, hal::PhysAddr* out_pa) {
             const kern::ShmRef* sr = p.vm.shm(shm_id);
             if (!sr || sr->va == 0 || page >= sr->pages) continue;
             const hal::VirtAddr pva = sr->va + static_cast<hal::VirtAddr>(page) * page_sz;
-            bool touched = false;
-            {
-                kern::SpinLockGuard mm_guard(p.mm_lock);
-                hal::PhysAddr cur_pa = 0;
-                uint32_t cur_flags = 0;
-                if (g_hal->aspace_query_page && g_hal->aspace_query_page(p.aspace, pva, &cur_pa, &cur_flags) &&
-                    cur_pa == old_pa) {
-                    const uint32_t nflags = (cur_flags & ~hal::kMapHuge) | hal::kMapRead | hal::kMapWrite;
-                    if (!g_hal->aspace_map_page(p.aspace, pva, new_pa, nflags)) {
-                        (void)g_hal->aspace_map_page(p.aspace, pva, 0, 0);
-                    }
-                    touched = true;
-                }
-            }
-            if (touched) tlb_shootdown_broadcast(p.aspace);
+            kern::SpinLockGuard mm_guard(p.mm_lock);
+            hal::PhysAddr cur_pa = 0;
+            uint32_t cur_flags = 0;
+            if (g_hal->aspace_query_page && g_hal->aspace_query_page(p.aspace, pva, &cur_pa, &cur_flags) && cur_pa == old_pa)
+                (void)remap_page(p.aspace, pva, new_pa, (cur_flags & ~hal::kMapHuge) | hal::kMapRead | hal::kMapWrite); // else the next touch maps it
         }
         (void)vm_unmap_shm(shm_id, page, 1u);
         ++g_cow_faults;
@@ -3367,11 +3357,8 @@ static PageFault fault_shm_page(Task* t, const kern::ShmRef& r, hal::VirtAddr pa
         const uint32_t extra = cur_flags & (hal::kMapDevice | hal::kMapWriteCombine);
         {
             kern::SpinLockGuard mm_guard(process_of(t).mm_lock);
-            if (!g_hal->aspace_map_page(t->aspace, page_va, priv_pa, hal::kMapRead | hal::kMapWrite | extra)) {
-                return PageFault::kNoPage;
-            }
+            if (!remap_page(t->aspace, page_va, priv_pa, hal::kMapRead | hal::kMapWrite | extra)) return PageFault::kNoPage;
         }
-        tlb_shootdown_broadcast(t->aspace);
         return PageFault::kResolved;
     }
 

@@ -430,11 +430,16 @@ bool map_filled_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     return g_hal->aspace_map_page(aspace, va, pa, flags);
 }
 
-// Puts a copy in the place of a shared page. No CPU may read the old one any more when another writes to the new.
-bool replace_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr old_pa, hal::PhysAddr new_pa, uint32_t flags) {
+// Maps another page in the place of one. No CPU may read the old one any more when another writes to the new.
+bool remap_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr new_pa, uint32_t flags) {
     if (!g_hal->aspace_map_page(aspace, va, 0, 0)) return false;
     tlb_shootdown_broadcast(aspace);
-    if (!map_filled_page(aspace, va, new_pa, flags)) return false;
+    return map_filled_page(aspace, va, new_pa, flags);
+}
+
+// The same for the copy of a shared page, which is given back.
+bool replace_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr old_pa, hal::PhysAddr new_pa, uint32_t flags) {
+    if (!remap_page(aspace, va, new_pa, flags)) return false;
     g_pmm.free_page(old_pa);
     return true;
 }

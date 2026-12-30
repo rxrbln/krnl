@@ -2607,11 +2607,17 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
                         return fork_failed("copy of ring page", *parent);
                     }
                     g_hal->phys_write(ppa, g_fork_page_buf, page_sz);
+                    bool replaced;
                     {
                         kern::SpinLockGuard mm_guard(parent->mm_lock);
-                        g_hal->aspace_map_page(parent->aspace, va, ppa, mflags);
+                        replaced = replace_page(parent->aspace, va, pa, ppa, mflags);
                     }
-                    g_pmm.free_page(pa);
+                    if (!replaced) {
+                        g_pmm.free_page(ppa);
+                        g_pmm.free_page(cpa);
+                        reap_task(child);
+                        return fork_failed("map ring page", *parent);
+                    }
                     parent->owned[i].pa = ppa;
                     parent->owned[i].flags = static_cast<uint8_t>(mflags);
                 }
