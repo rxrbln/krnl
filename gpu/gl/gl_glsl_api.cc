@@ -224,6 +224,10 @@ void glUseProgram(GLuint prog) {
         if (!p->linked) return set_err(GL_INVALID_OPERATION);
     }
     if (ctx().in_begin || ctx().xfb.recording()) return set_err(GL_INVALID_OPERATION);
+    if (prog == st->cur_name && st->cur == p) {
+        if (p && !p->prg.sub_uniforms.empty()) subroutines_reset(~0u);
+        return;
+    }
     // Finish collected vertices while their program is still alive. A switch
     // between two pipe programs stays ordered in the same command stream.
     const bool batch = (ctx().caps & abi::kDrmCapBufferedFlip) ||

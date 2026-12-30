@@ -96,7 +96,6 @@ void glPrioritizeTextures(GLsizei n, const GLuint* textures, const GLclampf* pri
 
 // A texture object takes the target of its first bind (GL 2.1 section 3.8.12).
 void glBindTexture(GLenum target, GLuint texture) {
-    state_changed(kSgTex | kSgFf);
     const uint32_t k = tex_tgt(target);
     if (!tgt_ok(k)) return set_err(GL_INVALID_ENUM);
     if (dl_record(DlOp{DlOpKind::kBindTex, texture, {static_cast<float>(target)}})) return;
@@ -112,6 +111,7 @@ void glBindTexture(GLenum target, GLuint texture) {
         if (!t->target) tex_set_target(*t, target);
     }
     if (g.tex_units[g.active_tex_unit].bound[k] == texture) return;
+    state_changed(kSgTex | kSgFf);
     g.tex_units[g.active_tex_unit].bound[k] = texture;
 }
 
@@ -969,6 +969,8 @@ void glBufferData(GLenum target, ptrdiff_t size, const void* data, GLenum usage)
     buffer_data(bid, *bp, size, data, usage);
 }
 
+namespace glint { void glsl_buffer_orphaned(uint32_t id); }
+
 namespace {
 void buffer_data(uint32_t bid, GlBuffer& bo, ptrdiff_t size, const void* data, GLenum usage) {
     bo.usage = usage;
@@ -990,15 +992,21 @@ void buffer_data(uint32_t bid, GlBuffer& bo, ptrdiff_t size, const void* data, G
     bo.size = static_cast<size_t>(size);
     if (data) {
         __builtin_memcpy(bo.ptr, data, bo.size);
+        glsl_buffer_changed(bid);
+    } else {
+        glsl_buffer_orphaned(bid);
     }
-    glsl_buffer_changed(bid);
     // Small buffers get their GPU memory with the first draw; large ones may not fit and report that here
     constexpr size_t kReserve = size_t{16} << 20;
-    if (bo.size >= kReserve && !glsl_buffer_reserve(bid)) {
-        buffer_release(bo.ptr);
-        bo.ptr = nullptr, bo.size = bo.cap = 0u;
-        glsl_buffer_changed(bid);
-        set_err(GL_OUT_OF_MEMORY);
+    if (bo.size >= kReserve) {
+        if (!glsl_buffer_reserve(bid)) {
+            buffer_release(bo.ptr);
+            bo.ptr = nullptr, bo.size = bo.cap = 0u;
+            glsl_buffer_changed(bid);
+            set_err(GL_OUT_OF_MEMORY);
+        } else if (!data) {
+            glsl_buffer_orphaned(bid);
+        }
     }
 }
 } // namespace

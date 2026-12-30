@@ -1450,6 +1450,36 @@ void rename_mirror(Mirror& m) {
     }
 }
 
+// Orphaned / uninitialized buffer storage (glBufferData with data == nullptr):
+// do not mark the whole unwritten storage dirty so mirror() only uploads actual glBufferSubData ranges.
+void glsl_buffer_orphaned(uint32_t id) {
+    GlslState* st = S();
+    Mirror* mp = st ? st->mirrors.ensure(id) : nullptr;
+    if (!mp) return;
+    Mirror& m = *mp;
+    GlContext& g = ctx();
+    const GlBuffer* b = find_buf(g, id);
+    const bool texels = b && b->texels;
+    if (g.imm_pending && (texels || ubo_is_bound(id))) glsl_imm_flush();
+    if (texels) state_changed(kSgTex);
+    const uint32_t bytes = b ? static_cast<uint32_t>(b->size) : 0u;
+    if (m.handle && m.bytes >= bytes) {
+        if ((g.caps & abi::kDrmCapBufferedFlip) && m.bytes <= 65536u &&
+            b && !b->immutable && !b->texels &&
+            (b->usage == GL_STREAM_DRAW || b->usage == GL_DYNAMIC_DRAW)) {
+            rename_mirror(m);
+        }
+    } else if (m.handle) {
+        release_mirror(m);
+        m.handle = 0;
+        m.bytes = 0;
+    }
+    m.parts.clear();
+    m.dirty = false;
+    m.gpu = false;
+    m.gen = ++st->buf_seq;
+}
+
 // GPU copy of a GL buffer object, refreshed when the CPU copy changed. The next command reads bytes [at, at + n).
 uint32_t mirror(uint32_t id, size_t at, size_t n) {
     GlContext& g = ctx();
@@ -1463,9 +1493,11 @@ uint32_t mirror(uint32_t id, size_t at, size_t n) {
     if (m.gpu) return m.handle;
     const uint32_t bytes = static_cast<uint32_t>(gb->size);
     if (!m.handle || m.bytes < bytes) {
+        const bool was_dirty = m.dirty || m.gen == 0u || (gb->seen != nullptr);
         release_mirror(m);
-        m.handle = gem_buffer(bytes), m.bytes = bytes, m.dirty = true;
+        m.handle = gem_buffer(bytes), m.bytes = bytes;
         if (!m.handle) return 0;
+        if (was_dirty) m.dirty = true;
     } else if (m.dirty && (g.caps & abi::kDrmCapBufferedFlip) && m.bytes <= 65536u &&
                !gb->immutable && !gb->texels && (gb->usage == GL_STREAM_DRAW || gb->usage == GL_DYNAMIC_DRAW)) {
         rename_mirror(m);

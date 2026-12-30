@@ -749,7 +749,6 @@ GLboolean glIsFramebuffer(GLuint framebuffer) {
 }
 
 void glBindFramebuffer(GLenum target, GLuint framebuffer) {
-    state_changed(kSgAll);
     if (begin_reject()) return;
     GlContext& g = ctx();
     if (!fb_target_ok(target)) return set_err(GL_INVALID_ENUM);
@@ -761,6 +760,7 @@ void glBindFramebuffer(GLenum target, GLuint framebuffer) {
     }
     const bool draw = target != GL_READ_FRAMEBUFFER, read = target != GL_DRAW_FRAMEBUFFER;
     if ((!draw || g.bound_fbo == framebuffer) && (!read || g.read_fbo == framebuffer)) return;
+    state_changed(kSgAll);
     if (draw && g.bound_fbo != framebuffer) g.dfb.color = g.dfb.ncolors = 0u, rt_resolve_all(g);
     if (draw) g.bound_fbo = framebuffer;
     if (read) g.read_fbo = framebuffer;

@@ -29,14 +29,18 @@ static uint32_t cap_groups(GLenum cap) {
 
 void glint::set_gl_cap(GLenum cap, bool en, const char* where) {
     GlContext& g = ctx();
-    state_changed(cap_groups(cap));
     if (g.in_begin) return set_err(GL_INVALID_OPERATION, where);
-    auto apply = [&](bool& field) { field = en; };
+    auto apply = [&](bool& field) {
+        if (field == en) return;
+        field = en;
+        state_changed(cap_groups(cap));
+    };
     if (cap == GL_DEPTH_TEST)                 apply(g.depth_test);
     else if (cap == GL_STENCIL_TEST) {
         if (en) ensure_z24s8();
         if (g.stencil_test == en) return;
         g.stencil_test = en;
+        state_changed(cap_groups(cap));
     }
     else if (tex_tgt(cap) < kTgtFixed && fixed_target_ok(tex_tgt(cap))) apply(g.tex_units[g.active_tex_unit].tex_en[tex_tgt(cap)]);
     else if (cap == GL_CULL_FACE)             apply(g.cull_en);
@@ -45,7 +49,12 @@ void glint::set_gl_cap(GLenum cap, bool en, const char* where) {
     else if (cap == GL_COLOR_SUM)             apply(g.color_sum_en);
     else if (cap == GL_ALPHA_TEST)            apply(g.alpha_test);
     else if (cap == GL_LIGHTING)              apply(g.lighting_en);
-    else if (cap == GL_COLOR_MATERIAL)        apply(g.color_mat_en), color_material_apply();
+    else if (cap == GL_COLOR_MATERIAL) {
+        if (g.color_mat_en == en) return;
+        g.color_mat_en = en;
+        color_material_apply();
+        state_changed(cap_groups(cap));
+    }
     // Client array enables through glEnable, as compatibility profiles accept (Mesa _mesa_set_enable)
     else if (cap == GL_VERTEX_ARRAY || cap == GL_COLOR_ARRAY || cap == GL_NORMAL_ARRAY || cap == GL_TEXTURE_COORD_ARRAY ||
              cap == GL_SECONDARY_COLOR_ARRAY || cap == GL_FOG_COORD_ARRAY || cap == GL_EDGE_FLAG_ARRAY ||
@@ -55,7 +64,7 @@ void glint::set_gl_cap(GLenum cap, bool en, const char* where) {
     else if (cap == GL_RESCALE_NORMAL)        apply(g.rescale_norm_en);
     else if (cap == GL_FOG)                   apply(g.fog_en);
     else if (cap == GL_MULTISAMPLE)           apply(g.multisample_en);
-    else if (cap == GL_VERTEX_PROGRAM_POINT_SIZE) g.prog_point_size = en;
+    else if (cap == GL_VERTEX_PROGRAM_POINT_SIZE) apply(g.prog_point_size);
     else if (cap == GL_DEBUG_OUTPUT || cap == GL_DEBUG_OUTPUT_SYNCHRONOUS) debug_enable(cap, en);
     else if (cap == GL_SAMPLE_ALPHA_TO_COVERAGE) apply(g.sample_cov_en);
     else if (cap == GL_POLYGON_OFFSET_FILL)    apply(g.poly_offset_fill);
@@ -63,8 +72,12 @@ void glint::set_gl_cap(GLenum cap, bool en, const char* where) {
     else if (cap == GL_POLYGON_OFFSET_POINT)   apply(g.poly_offset_point);
     else if (cap >= GL_CLIP_PLANE0 && cap < GL_CLIP_PLANE0 + clip_planes(ctx().pipe_caps)) {
         const uint8_t bit = static_cast<uint8_t>(1u << (cap - GL_CLIP_PLANE0));
-        if (en) g.clip_plane_mask |= bit;
-        else    g.clip_plane_mask &= static_cast<uint8_t>(~bit);
+        const uint8_t next = en ? static_cast<uint8_t>(g.clip_plane_mask | bit)
+                                : static_cast<uint8_t>(g.clip_plane_mask & ~bit);
+        if (next != g.clip_plane_mask) {
+            g.clip_plane_mask = next;
+            state_changed(cap_groups(cap));
+        }
     }
     else if (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + kMaxGlLights) {
         apply(g.lights[cap - GL_LIGHT0].enabled);
@@ -74,8 +87,13 @@ void glint::set_gl_cap(GLenum cap, bool en, const char* where) {
         if (b < 0 || (cap == GL_FRAMEBUFFER_SRGB && !srgb_ok()) || (cap == GL_RASTERIZER_DISCARD && !xfb_ok()) ||
             (cap == GL_PRIMITIVE_RESTART && !restart_ok()) || (cap == GL_PRIMITIVE_RESTART_FIXED_INDEX && !es3_ok()) || (cap == GL_SAMPLE_SHADING && !sample_shading_ok())) return set_err(GL_INVALID_ENUM, where);
         uint8_t& u = g.tex_units[g.active_tex_unit].gen_en;
-        if (unit) u = static_cast<uint8_t>(en ? u | 1u << b : u & ~(1u << b));
-        else g.misc_caps = en ? g.misc_caps | uint64_t{1} << b : g.misc_caps & ~(uint64_t{1} << b);
+        if (unit) {
+            const uint8_t next = static_cast<uint8_t>(en ? u | 1u << b : u & ~(1u << b));
+            if (next != u) { u = next; state_changed(cap_groups(cap)); }
+        } else {
+            const uint64_t next = en ? g.misc_caps | uint64_t{1} << b : g.misc_caps & ~(uint64_t{1} << b);
+            if (next != g.misc_caps) { g.misc_caps = next; state_changed(cap_groups(cap)); }
+        }
     }
 }
 
