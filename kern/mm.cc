@@ -665,7 +665,13 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                                            (t->caps & abi::kCapHwmon) != 0);
                 if (!pci_allowed(d, *t) && !hwmon_bridge) return abi::kErrPerm;
                 if (sqe.op_flags == 3 && is_console_panel_dev(d)) panel.takeover();
-                if (sqe.op_flags == abi::kDevMapPciDmaOn) return pci_start_dma(g_pci_devs[i]);
+                if (sqe.op_flags == abi::kDevMapPciDmaOn) {
+                    if (d.dma_pid != t->pid) { // the first one only looked at it
+                        g_pci_devs[i].dma_pid = t->pid;
+                        iommu_attach_task_pci(t, d);
+                    }
+                    return pci_start_dma(g_pci_devs[i]);
+                }
                 if (sqe.op_flags == 4) {
                     if (sqe.len < sizeof(uint32_t) || !g_hal->pci_read32) return abi::kErrInval;
                     const uint16_t reg = static_cast<uint16_t>(sqe.aux[1] & 0xFFCu);

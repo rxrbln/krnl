@@ -356,7 +356,7 @@ struct PciDevice {
     int32_t  parent;   // g_pci_devs index of the upstream bridge (-1 = root bus)
     kern::pci::Bar bars[abi::kPciNumBars];
     uint32_t owner_pid;
-    uint32_t dma_pid; // process that mapped the function first and may have given it memory, bound or not
+    uint32_t dma_pid; // process that mapped the function first or started its DMA, bound or not
     uint32_t dma_keep; // entry of g_dma_keeps + 1, 0 = none
     bool     dma_on;   // its driver asked for DMA
     bool     removed;  // hot-removed via PCIe hotplug or /dev/pci remove

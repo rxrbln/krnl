@@ -2393,6 +2393,8 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                         return abi::kErrPerm;
                     }
                 }
+                const uint32_t user = d.owner_pid ? d.owner_pid : d.dma_on ? d.dma_pid : 0u;
+                if (opid != 0 && user != 0 && user != opid) return abi::kErrBusy; // runs, needs an unbind first
                 for (size_t k = 0; k <= dn; ++k) d.driver[k] = new_drv[k];
                 if (d.owner_pid != opid) pci_io_bars(d, d.owner_pid, false), agp_gart_unbound(d);
                 d.owner_pid = opid;

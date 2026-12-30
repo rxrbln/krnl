@@ -2548,8 +2548,12 @@ bool release_spare(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char
         }
     }
 
+    struct Spare {
+        char name[8];
+        uint32_t bdf;
+    };
+    usr::Vec<Spare> spares; // the devices that no driver has
     uint32_t first_bdf = 0;
-    char first_bdf_str[8]{};
     bool has_first_bdf = false;
     bool has_spare_e1000 = false;
     bool has_spare_ahci = false;
@@ -2571,8 +2575,6 @@ bool release_spare(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char
                 return static_cast<uint8_t>((d(p[0]) << 4) | d(p[1]));
             };
             if (ulen >= 7 && pci[2] == ':' && pci[5] == '.') {
-                for (size_t k = 0; k < 7; ++k) first_bdf_str[k] = pci[k];
-                first_bdf_str[7] = '\0';
                 first_bdf = abi::pci_encode_bdf(h2(pci), h2(pci + 3),
                                                 static_cast<uint8_t>(pci[6] - '0'));
                 has_first_bdf = true;
@@ -2584,6 +2586,11 @@ bool release_spare(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char
             for (uint32_t i = 0; i + 17 <= ulen; ) {
                 uint32_t eol = i;
                 while (eol < ulen && pci[eol] != '\n') ++eol;
+                if (eol - i >= 7 && pci[i + 2] == ':' && pci[i + 5] == '.' && usr::pci_driver_is(pci + i, eol - i, "none")) {
+                    Spare spare{{}, abi::pci_encode_bdf(h2(pci + i), h2(pci + i + 3), static_cast<uint8_t>(pci[i + 6] - '0'))};
+                    __builtin_memcpy(spare.name, pci + i, 7);
+                    spares.push(spare);
+                }
                 if (eol - i >= 17 && pci[i + 2] == ':' && pci[i + 5] == '.' &&
                     pci[i + 8] == '8' && pci[i + 9] == '0' && pci[i + 10] == '8' &&
                     pci[i + 11] == '6' && pci[i + 12] == ':' && pci[i + 13] == '1' &&
@@ -2612,10 +2619,61 @@ bool release_spare(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char
             }
         }
     }
+    bool spawn_ok = true;
+    // Verify devmgr dynamic driver spawn + zero-priv scoped PCI ownership + crash/exit revocation, on a device
+    // that nothing runs: before the handle below makes the shell the first one's user.
+    for (const Spare& spare : spares) {
+        spawn_ok = false;
+        const int32_t dw = usr::p9_open(ring, "/dev/drivers", abi::kOpenRead | abi::kOpenWrite);
+        if (dw >= 0) {
+            char scmd[48];
+            size_t sp = 0;
+            sp = usr::append_str(scmd, sp, "spawn ");
+            sp = usr::append_str(scmd, sp, spare.name);
+            sp = usr::append_str(scmd, sp, " hello 18");
+            scmd[sp] = '\0';
+            abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dw),
+                                        reinterpret_cast<uintptr_t>(scmd),
+                                        static_cast<uint32_t>(sp), 0, 93);
+            const int32_t wrc = ring_call_retry(ring, wr);
+            if (wrc == abi::kErrBusy) {
+                usr::close(ring, dw);
+                spawn_ok = true;
+                continue;
+            }
+            // Synchronous FIFO read returns "spawn_pid=<pid>\n" after devmgr completes spawn + bind.
+            scratch[0] = '\0';
+            abi::Sqe rd2 = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dw), 0, 64, 0, 94);
+            rd2.flags = abi::kSqeFlagShm;
+            rd2.aux[0] = shm_id;
+            rd2.offset = kScratchOff;
+            int32_t rn = ring_call_retry(ring, rd2);
+            usr::close(ring, dw);
+            int32_t cpid = -1;
+            if (rn > 10 && scratch[0] == 's' && scratch[1] == 'p' && scratch[9] == '=') {
+                int32_t v = 0;
+                for (int32_t i = 10; i < rn && scratch[i] >= '0' && scratch[i] <= '9'; ++i) {
+                    v = v * 10 + (scratch[i] - '0');
+                }
+                if (v > 0) cpid = v;
+            }
+            if (cpid > 0) {
+                const int32_t crc = wait_retry(ring, cpid);
+                abi::PciDevInfo after{};
+                abi::Sqe qa = usr::make_sqe(abi::OpCode::kDevMap, 0,
+                                            reinterpret_cast<uintptr_t>(&after),
+                                            sizeof(after), 3, 95);
+                qa.aux[0] = spare.bdf;
+                if (crc == 0 && usr::ring_call(ring, qa) == 0 && after.owner_pid == 0) {
+                    spawn_ok = true;
+                }
+            }
+        }
+        break;
+    }
     // Verify scoped PCI device handle (kDevMap op_flags=3): non-existent BDF -> ENOENT,
     // and first enumerated device -> valid vendor when PCI devices exist.
     bool handle_ok = true;
-    bool spawn_ok = true;
     {
         abi::PciDevInfo miss{};
         abi::Sqe qmiss = usr::make_sqe(abi::OpCode::kDevMap, 0,
@@ -2642,48 +2700,6 @@ bool release_spare(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char
                 static_cast<uint16_t>(cfg_id & 0xFFFFu) != d0.vendor ||
                 static_cast<uint16_t>((cfg_id >> 16) & 0xFFFFu) != d0.device) {
                 handle_ok = false;
-            }
-            // Verify devmgr dynamic driver spawn + zero-priv scoped PCI ownership + crash/exit revocation.
-            spawn_ok = false;
-            const int32_t dw = usr::p9_open(ring, "/dev/drivers", abi::kOpenRead | abi::kOpenWrite);
-            if (dw >= 0) {
-                char scmd[48];
-                size_t sp = 0;
-                sp = usr::append_str(scmd, sp, "spawn ");
-                sp = usr::append_str(scmd, sp, first_bdf_str);
-                sp = usr::append_str(scmd, sp, " hello 18");
-                scmd[sp] = '\0';
-                abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(dw),
-                                            reinterpret_cast<uintptr_t>(scmd),
-                                            static_cast<uint32_t>(sp), 0, 93);
-                (void)ring_call_retry(ring, wr);
-                // Synchronous FIFO read returns "spawn_pid=<pid>\n" after devmgr completes spawn + bind.
-                scratch[0] = '\0';
-                abi::Sqe rd2 = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dw), 0, 64, 0, 94);
-                rd2.flags = abi::kSqeFlagShm;
-                rd2.aux[0] = shm_id;
-                rd2.offset = kScratchOff;
-                int32_t rn = ring_call_retry(ring, rd2);
-                usr::close(ring, dw);
-                int32_t cpid = -1;
-                if (rn > 10 && scratch[0] == 's' && scratch[1] == 'p' && scratch[9] == '=') {
-                    int32_t v = 0;
-                    for (int32_t i = 10; i < rn && scratch[i] >= '0' && scratch[i] <= '9'; ++i) {
-                        v = v * 10 + (scratch[i] - '0');
-                    }
-                    if (v > 0) cpid = v;
-                }
-                if (cpid > 0) {
-                    const int32_t crc = wait_retry(ring, cpid);
-                    abi::PciDevInfo after{};
-                    abi::Sqe qa = usr::make_sqe(abi::OpCode::kDevMap, 0,
-                                                reinterpret_cast<uintptr_t>(&after),
-                                                sizeof(after), 3, 95);
-                    qa.aux[0] = first_bdf;
-                    if (crc == 0 && usr::ring_call(ring, qa) == 0 && after.owner_pid == 0) {
-                        spawn_ok = true;
-                    }
-                }
             }
         }
     }
