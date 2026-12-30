@@ -81,12 +81,18 @@ struct DeflateBitReader {
 };
 
 struct DeflateHuffTable {
-    static constexpr uint32_t kMaxBits = 15u;
+    static constexpr uint32_t kMaxBits  = 15u;
+    static constexpr uint32_t kFastBits = 9u;
+    static constexpr uint32_t kFastSize = 1u << kFastBits;
+    static constexpr uint32_t kFastMask = kFastSize - 1u;
     uint16_t count[kMaxBits + 1u];
     uint16_t symbol[288];
+    uint16_t fast_lut[kFastSize]; // (symbol << 4) | bit_len for 1..9 bit codes; 0 = 10..15 bit slow path
 
     bool build(const uint8_t* lengths, uint32_t num_syms) {
+        if (num_syms > 288u) return false;
         for (uint32_t i = 0u; i <= kMaxBits; ++i) count[i] = 0u;
+        for (uint32_t i = 0u; i < kFastSize; ++i) fast_lut[i] = 0u;
         for (uint32_t i = 0u; i < num_syms; ++i) {
             if (lengths[i] > kMaxBits) return false;
             if (lengths[i] != 0u) ++count[lengths[i]];
@@ -98,19 +104,47 @@ struct DeflateHuffTable {
             if (left < 0) return false;
         }
         uint16_t offs[kMaxBits + 1u];
+        uint32_t next_code[kMaxBits + 1u];
         offs[1] = 0u;
-        for (uint32_t len = 1u; len < kMaxBits; ++len) {
-            offs[len + 1u] = static_cast<uint16_t>(offs[len] + count[len]);
+        uint32_t code = 0u;
+        for (uint32_t len = 1u; len <= kMaxBits; ++len) {
+            if (len < kMaxBits) {
+                offs[len + 1u] = static_cast<uint16_t>(offs[len] + count[len]);
+            }
+            code = (code + count[len - 1u]) << 1;
+            next_code[len] = code;
         }
         for (uint32_t i = 0u; i < num_syms; ++i) {
-            if (lengths[i] != 0u) {
-                symbol[offs[lengths[i]]++] = static_cast<uint16_t>(i);
+            const uint32_t len = lengths[i];
+            if (len != 0u) {
+                symbol[offs[len]++] = static_cast<uint16_t>(i);
+                if (len <= kFastBits) {
+                    const uint32_t c = next_code[len]++;
+                    uint32_t rev = 0u;
+                    for (uint32_t b = 0u; b < len; ++b) {
+                        rev = (rev << 1) | ((c >> b) & 1u);
+                    }
+                    const uint16_t entry = static_cast<uint16_t>((i << 4) | len);
+                    const uint32_t step = 1u << len;
+                    for (uint32_t idx = rev; idx < kFastSize; idx += step) {
+                        fast_lut[idx] = entry;
+                    }
+                }
             }
         }
         return true;
     }
 
     bool decode(DeflateBitReader& br, uint16_t* out) const {
+        if (br.bitcnt < kFastBits) br.fill();
+        const uint16_t entry = fast_lut[br.bitbuf & kFastMask];
+        const uint32_t fast_len = entry & 0x0Fu;
+        if (fast_len != 0u && fast_len <= br.bitcnt) {
+            br.bitbuf >>= fast_len;
+            br.bitcnt -= fast_len;
+            *out = static_cast<uint16_t>(entry >> 4);
+            return true;
+        }
         int32_t code = 0;
         int32_t first = 0;
         int32_t index = 0;
