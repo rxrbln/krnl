@@ -11,6 +11,7 @@
 #include "libc/netinet/in.h"
 #include "libc/poll.h"
 #include "libc/stdio.h"
+#include "libc/stdlib.h"
 #include "libc/string.h"
 #include "libc/sys/ioctl.h"
 #include "libc/sys/socket.h"
@@ -248,7 +249,7 @@ void Win::pump_window_events() {
         abi::WmEvent e{};
         while (glPollWmEvent(&e, sizeof(e)) > 0) on_event(e);
     } else if (_window) {
-        _window->events(on_event);
+        _window->events(on_event, _win16);
     }
 }
 
@@ -1059,6 +1060,8 @@ void Win::wnd_screen_origin(uint32_t hwnd, int32_t& ox, int32_t& oy) const {
         const WinWnd& w = *_handles[idx].wnd;
         ox += w.x;
         oy += w.y;
+        // Popup owners do not supply a coordinate origin. Only children are relative.
+        if (_win16 && !(w.style & 0x40000000u)) break;
         cur = w.parent;
     }
 }
@@ -1418,6 +1421,15 @@ uint32_t Win::gdi_delete_object(Machine&, abi::x86::VmRegs& regs) {
 }
 
 void Win::ensure_pic(uint32_t w, uint32_t h) {
+    // Win16 windows share the desktop reported by GetSystemMetrics and GetDeviceCaps.
+    if (_win16) {
+        w = _win16_width;
+        h = _win16_height;
+        if (!_pic.width) {
+            const char* scale = ::getenv("VRTL_WIN_SCALE");
+            if (scale && strcmp(scale, "2") == 0) _pic.sx = _pic.sy = 2u;
+        }
+    }
     if (w < 160u) w = 160u;
     if (h < 120u) h = 120u;
     if (w > 4096u) w = 4096u;

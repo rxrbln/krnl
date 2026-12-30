@@ -2871,6 +2871,7 @@ inline uint32_t gdi_colorref_to_argb(uint32_t cr) {
     return 0xFF000000u | ((cr & 0xFFu) << 16) | (cr & 0x0000FF00u) | ((cr >> 16) & 0xFFu);
 }
 
+} // namespace
 void gdi_draw_text_pixels(uint8_t* dp, uint32_t bw, uint32_t bh, uint32_t pitch, uint32_t bpp, bool top_down,
                           int32_t x, int32_t y, int32_t clip_l, int32_t clip_t, int32_t clip_r, int32_t clip_b,
                           const std::string& text, uint32_t fg_argb, uint32_t bg_argb, bool opaque, int32_t scale) {
@@ -2908,7 +2909,6 @@ void gdi_draw_text_pixels(uint8_t* dp, uint32_t bw, uint32_t bh, uint32_t pitch,
     }
 }
 
-} // namespace
 
 uint32_t Win::gdi_pat_blt(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t hdc = arg(regs, 0);
