@@ -51,7 +51,8 @@ constexpr uint32_t kIntTimer10Bit = 1u << 19;    // Level 10 system timer
 constexpr uint32_t kIntSerialBit  = 1u << 15;    // Level 12 Z8530 serial
 constexpr uint32_t kIntMaskAllBit = 1u << 31;    // Master interrupt disable
 
-constexpr uint64_t kTimerFreqHz   = 1'000'000ULL; // 1 MHz microsecond ticks (Slavio bit 9 = 1 us)
+constexpr uint64_t kTimerFreqHz   = 2'000'000ULL; // the system counter counts 500 ns in bits 30:9
+constexpr uint32_t kTimerReached  = 1u << 31;     // it has reached the limit and started again; reading the limit clears this
 constexpr uint32_t kUserVirtBase  = 0x10000000u;
 constexpr uint32_t kKernEnd       = 0x01000000u; // OpenBIOS and the kernel are below
 constexpr size_t   kUserVirtSize  = 224u * 1024u * 1024u; // 0x10000000 .. 0x1E000000
@@ -128,8 +129,8 @@ const hal::KernelCallbacks* g_callbacks = nullptr;
 TrapFrame32* g_current_task = nullptr;
 hal::TaskContext* g_current_ctx = nullptr;
 hal::AspaceId g_current_aspace = 0;
-uint64_t g_timer_base_us = 0;
-uint32_t g_timer_period_us = 10000u;
+uint64_t g_timer_base = 0; // timer_now() at the start of the counter's period
+uint32_t g_timer_period = kTimerFreqHz / 4u;
 
 void console_putc(char c) {
     for (uint32_t i = 0; i < 100000u; ++i) {
@@ -147,19 +148,21 @@ void console_write(const char* s, size_t len) {
 
 uint64_t timer_now() {
     const uint32_t ctr = mmio_r32(kSysTimerBase + 4u);
-    const uint32_t us = (ctr >> 9) & 0x001FFFFFu;
-    return g_timer_base_us + us;
+    return g_timer_base + ((ctr & kTimerReached) != 0u ? g_timer_period : 0u) + ((ctr >> 9) & 0x003FFFFFu);
+}
+
+// The counter starts at 0 with a new limit. The end of the last period may not have been taken by its interrupt yet.
+void timer_start(uint32_t period) {
+    g_timer_base = timer_now();
+    g_timer_period = period;
+    (void)mmio_r32(kSysTimerBase + 0u);
+    mmio_w32(kSysTimerBase + 0u, period << 9);
 }
 
 void timer_set_next(uint64_t deadline_ticks) {
-    // Writing the Slavio Limit register resets the hardware counter to 0;
-    // fold the elapsed microseconds into g_timer_base_us so timer_now() never stalls.
-    const uint32_t elapsed = (mmio_r32(kSysTimerBase + 4u) >> 9) & 0x001FFFFFu;
-    g_timer_base_us += elapsed;
-    const uint64_t wait = deadline_ticks > g_timer_base_us ? deadline_ticks - g_timer_base_us : 0u;
-    const uint32_t us = wait > 500000u ? 500000u : wait < 1000u ? 1000u : static_cast<uint32_t>(wait);
-    g_timer_period_us = us;
-    mmio_w32(kSysTimerBase + 0u, us << 9);
+    constexpr uint64_t kLongest = kTimerFreqHz / 2u, kShortest = kTimerFreqHz / 1000u;
+    const uint64_t now = timer_now(), wait = deadline_ticks > now ? deadline_ticks - now : 0u;
+    timer_start(static_cast<uint32_t>(wait > kLongest ? kLongest : wait < kShortest ? kShortest : wait));
     // Unmask Level 10 system timer and clear master interrupt disable.
     mmio_w32(kSysIntBase + 0x08u, kIntTimer10Bit | kIntMaskAllBit);
 }
@@ -216,7 +219,7 @@ void init_srmmu() {
     mmio_w32(0x71D00000u, 0u);
     (void)mmio_r32(0x71D00000u);
     mmio_w32(0x71E00004u, 0xFFFFFFFFu);
-    (void)mmio_r32(kSysTimerBase + 0u);
+    timer_start(g_timer_period);
 }
 
 // RAM above the kernel, at its own addresses below the user's: 256 MiB, all that a SPARCstation 5 can have
@@ -622,8 +625,8 @@ void trap_dispatch(TrapFrame32* frame) {
 
     // Level 10 System Timer IRQ (tt = 0x1A).
     if (frame->tt == 0x1Au) {
-        (void)mmio_r32(kSysTimerBase + 0u); // Reading Limit clears IRQ
-        g_timer_base_us += g_timer_period_us;
+        if ((mmio_r32(kSysTimerBase + 4u) & kTimerReached) != 0u) g_timer_base += g_timer_period;
+        (void)mmio_r32(kSysTimerBase + 0u); // clears the interrupt
         if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
         if (from_user && g_current_task) *frame = *g_current_task;
         return;
