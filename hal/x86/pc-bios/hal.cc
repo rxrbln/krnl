@@ -787,7 +787,7 @@ void aspace_destroy(hal::AspaceId aspace) {
     }
     spin_lock(g_kpd_lock);
     uint32_t* pd = r->pd;
-    r->pd = nullptr;
+    __atomic_store_n(&r->pd, nullptr, __ATOMIC_RELEASE);
     spin_unlock(g_kpd_lock);
     for (uint32_t c = 0; c < g_cpu.count(); ++c) {
         if (g_cpu[c].loaded_aspace == aspace) {
@@ -896,10 +896,16 @@ bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* ou
 void aspace_switch(hal::AspaceId aspace) {
     Cpu& me = this_cpu();
     if (me.loaded_aspace == aspace) return;
-    me.loaded_aspace = aspace;
     uint32_t cr3 = virt_to_phys(&g_kern_pd[0]);
-    if (const AspaceRec* r = g_aspaces.get(aspace); r && r->pd) cr3 = virt_to_phys(r->pd);
-    crumb(me.id, kCrumbSwitch, aspace, cr3);
+    const AspaceRec* r = g_aspaces.get(aspace);
+    uint32_t* const pd = r ? __atomic_load_n(&r->pd, __ATOMIC_ACQUIRE) : nullptr;
+    if (pd) {
+        me.loaded_aspace = aspace;
+        cr3 = virt_to_phys(pd);
+    } else {
+        me.loaded_aspace = 0;
+    }
+    crumb(me.id, kCrumbSwitch, me.loaded_aspace, cr3);
     write_cr3(me, cr3);
 }
 

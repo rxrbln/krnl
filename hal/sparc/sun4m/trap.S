@@ -513,10 +513,14 @@ sparc32_common_trap:
     and     %g2, 0xFF, %g2
     wr      %g2, %g0, %wim
     nop; nop; nop
+    restore
+    ba      .Lret_win_load
+    nop
 
 8:
     restore
     USER_WIN_PROBE %sp, %g1, %g2, PTE_R_MASK, PTE_R_WANT, .Lret_win_bad
+.Lret_win_load:
     ld      [%sp + 0x00], %l0
     ld      [%sp + 0x04], %l1
     ld      [%sp + 0x08], %l2

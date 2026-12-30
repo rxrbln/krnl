@@ -75,8 +75,9 @@ public:
         if (size == 0) return;
         const uint64_t mask = static_cast<uint64_t>(page - 1u);
         const uint64_t lo = base & ~mask;
-        const uint64_t hi = (size > (~uint64_t{0} - mask) - base)
-            ? (~uint64_t{0} & ~mask)
+        const uint64_t max_hi = ~uint64_t{0} & ~mask;
+        const uint64_t hi = (base >= max_hi || size > max_hi - base)
+            ? max_hi
             : ((base + size + mask) & ~mask);
         for (uint32_t i = 0; i < count_;) {
             const uint64_t start = regions_[i].base, end = start + regions_[i].size;

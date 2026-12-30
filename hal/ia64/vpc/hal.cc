@@ -692,7 +692,7 @@ void vti_vhpt_pin(uint64_t va, hal::PhysAddr pa, uint64_t rr_val) {
     const uint64_t reg_addr = va & (7ULL << 61);
     const uint64_t itir = static_cast<uint64_t>(hw::ia64_vti::kShadowVhptPs) << hw::ia64_vti::kItirPsShift;
     const uint64_t pte = (pa & ~0xFFFFULL) | hw::ia64_vti::kPtePresent | hw::ia64_vti::kPteMaWb |
-                         hw::ia64_vti::kPteAccessed | hw::ia64_vti::kPteDirty | hw::ia64_vti::kPteArRw;
+                         hw::ia64_vti::kPteAccessed | hw::ia64_vti::kPteArR;
     const uint64_t slot = 7ULL; // dedicated VMM DTR7 for hardware shadow VHPT walker
     uint64_t old_rr = 0;
     asm volatile("mov %0 = rr[%1]" : "=r"(old_rr) : "r"(reg_addr));

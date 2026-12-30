@@ -1118,6 +1118,14 @@ public:
 
     bool set_regs(Vcpu& v, const abi::VmRegs& in) {
         if (!v.in_use || !v.vpd) return false;
+        // Validate CFM/IFS fields and bspstore alignment before mutating guest state.
+        const uint64_t raw_cfm = in.ifs & 0x3FFFFFFFFFULL;
+        const uint32_t sof = static_cast<uint32_t>(raw_cfm & 0x7Fu);
+        const uint32_t sol = static_cast<uint32_t>((raw_cfm >> 7) & 0x7Fu);
+        const uint32_t sor = static_cast<uint32_t>((raw_cfm >> 14) & 0xFu);
+        if (sof > 96u || sol > sof || sor * 8u > sof) return false;
+        if ((in.bspstore & 7ULL) != 0ULL) return false;
+
         for (int i = 0; i < 32; ++i) v.guest.r[i] = in.r[i];
         v.guest.r[0] = 0;
         for (int i = 0; i < 16; ++i) v.vpd->vbgr[i] = in.bank0[i];
@@ -1125,13 +1133,6 @@ public:
         v.guest.pr = in.pr | 1ULL;
         v.guest.iip = in.iip & ~0xFULL;
         v.vpd->vpsr = in.vpsr & ~kPsrVm;
-        // Validate CFM/IFS fields before hardware rfi under PSR.ic=0.
-        const uint64_t raw_cfm = in.ifs & 0x3FFFFFFFFFULL;
-        const uint32_t sof = static_cast<uint32_t>(raw_cfm & 0x7Fu);
-        const uint32_t sol = static_cast<uint32_t>((raw_cfm >> 7) & 0x7Fu);
-        const uint32_t sor = static_cast<uint32_t>((raw_cfm >> 14) & 0xFu);
-        if (sof > 96u || sol > sof || sor * 8u > sof) return false;
-        if ((in.bspstore & 7ULL) != 0ULL) return false;
         v.guest.ifs = raw_cfm | (1ULL << 63); // ensure rfi always loads guest CFM
         v.vpd->vcr[kCrIfa] = in.ifa;
         v.vpd->vcr[kCrIsr] = in.isr;
@@ -1167,10 +1168,10 @@ public:
         v.guest.rnat = in.rnat;
         v.guest.unat = in.unat;
         v.guest.ccv = in.ccv;
-        v.guest.pfs = in.pfs & 0xC000003FFFFFFFFFULL;
+        v.guest.pfs = in.pfs & 0xC3F0003FFFFFFFFFULL;
         v.guest.lc = in.lc;
         v.guest.ec = in.ec & 0x3FULL;
-        v.guest.fpsr = in.fpsr ? (in.fpsr & 0x00003FFFFFFFFFFFULL) : kFpsrDefault;
+        v.guest.fpsr = in.fpsr ? (in.fpsr & 0x03FFFFFFFFFFFFFFULL) : kFpsrDefault;
         v.lsapic.itc_offset_ = in.itc_offset;
         for (int i = 0; i < 8; ++i) v.guest.kr[i] = in.kr[i];
 
@@ -1705,14 +1706,11 @@ private:
 
     // Compute real hardware cr.ipsr for entering VT-i guest mode:
     // Always PSR.vm=1, PSR.bn=1 (bank-0 reserved for VMM IVT), PSR.it/dt/rt=1, PSR.ic=1, PSR.i=1.
-    // Demote guest CPL 0..1 to hardware CPL=2 so PL=0 VMM TRs (dtr[7] shadow VHPT) are never guest-writable.
     void sync_host_ipsr(Vcpu& v) {
         const uint64_t vpsr = v.vpd->vpsr;
         const uint64_t pass = kPsrBe | kPsrUp | kPsrAc | kPsrMfl | kPsrMfh | kPsrDfl | kPsrDfh |
-                              kPsrRiMask | kPsrSs | kPsrEd | kPsrDa | kPsrIa;
-        const uint64_t guest_cpl = (vpsr & kPsrCplMask) >> 32;
-        const uint64_t host_cpl = guest_cpl < 2ULL ? 2ULL : guest_cpl;
-        v.guest.host_ipsr = (vpsr & pass) | (host_cpl << 32) | kPsrVm | kPsrBn | kPsrIc | kPsrI | kPsrDt | kPsrRt | kPsrIt;
+                              kPsrCplMask | kPsrRiMask | kPsrSs | kPsrEd | kPsrDa | kPsrIa;
+        v.guest.host_ipsr = (vpsr & pass) | kPsrVm | kPsrBn | kPsrIc | kPsrI | kPsrDt | kPsrRt | kPsrIt;
     }
 
     void complete_mmio(Vcpu& v, uint64_t load_val) {
@@ -1858,8 +1856,7 @@ private:
             if (!eff_writable && (ar == kPteArRw || ar == kPteArRwx)) {
                 ar = (ar == kPteArRwx) ? kPteArRx : kPteArR;
             }
-            uint64_t pl = guest_xlate ? (guest_pte & kPtePlMask) : (3ULL << kPtePlShift);
-            if ((pl >> kPtePlShift) < 2ULL) pl = 2ULL << kPtePlShift; // matches hardware CPL >= 2 demotion
+            const uint64_t pl = guest_xlate ? (guest_pte & kPtePlMask) : (3ULL << kPtePlShift);
             const uint64_t shadow_pte = base_hpa | kPtePresent | ma | kPteAccessed |
                                         (eff_writable ? kPteDirty : 0ULL) | pl | ar;
             const uint64_t shadow_rr = v.guest.shadow_rr[(ifa >> 61) & 7u];

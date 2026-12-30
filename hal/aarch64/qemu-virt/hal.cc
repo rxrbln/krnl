@@ -261,6 +261,7 @@ struct alignas(64) Cpu {
     bool el2;      // started in EL2, which keeps the stub that runs guests
     bool started;  // brought online via cpu_start
     volatile uint32_t ap_entered;
+    volatile uint32_t drop_ttbr0; // set when a remote aspace_destroy asks this CPU to drop TTBR0_EL1
     void* guest;   // the vCPU whose translations the TLB holds
     hal::arm::GicCpu gic;
     hal::CpuTopology topo;
@@ -278,6 +279,7 @@ void init_cpu_record(Cpu& c, uint32_t id, uint64_t hw_id) {
     c.hw_id = hw_id;
     c.aspace = hal::kInvalidAspace;
     c.loaded_aspace = 0xFFFFFFFFu;
+    c.drop_ttbr0 = 0u;
 }
 
 // TPIDR_EL1 holds the calling CPU's record.
@@ -877,19 +879,50 @@ uint64_t* walk_or_alloc_l3_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allo
     return l3 ? &l3[static_cast<size_t>((static_cast<uint64_t>(va - kUserVirtBase) >> 12) & 0x1FFu)] : nullptr;
 }
 
-void aspace_destroy(hal::AspaceId aspace) {
-    AspaceRec* r = g_aspaces.get(aspace);
-    if (!r || !r->l1) return;
-    uint64_t* const l1 = r->l1;
-    r->l1 = nullptr;
-    Cpu& me = this_cpu();
-    if (me.loaded_aspace == aspace) {
-        me.loaded_aspace = 0;
+void ipi_send(hal::CpuId target_cpu);
+
+void drop_stale_ttbr0(Cpu& me) {
+    if (__atomic_load_n(&me.loaded_aspace, __ATOMIC_ACQUIRE) == 0xFFFFFFFFu) {
         const uint64_t ttbr = ptr_phys(&g_kern_l1[0]);
         asm volatile("msr ttbr0_el1, %0; isb" : : "r"(ttbr) : "memory");
+        __atomic_store_n(&me.loaded_aspace, hal::kInvalidAspace, __ATOMIC_RELEASE);
     }
+    __atomic_store_n(&me.drop_ttbr0, 0u, __ATOMIC_RELEASE);
+}
+
+void aspace_destroy(hal::AspaceId aspace) {
+    AspaceRec* r = g_aspaces.get(aspace);
+    if (!r) return;
+    uint64_t* const l1 = __atomic_exchange_n(&r->l1, nullptr, __ATOMIC_ACQ_REL);
+    if (!l1) return;
+    Cpu& me = this_cpu();
+    if (__atomic_load_n(&me.loaded_aspace, __ATOMIC_ACQUIRE) == aspace) {
+        const uint64_t ttbr = ptr_phys(&g_kern_l1[0]);
+        asm volatile("msr ttbr0_el1, %0; isb" : : "r"(ttbr) : "memory");
+        __atomic_store_n(&me.loaded_aspace, hal::kInvalidAspace, __ATOMIC_RELEASE);
+    }
+    bool kicked = false;
     for (uint32_t c = 0; c < g_cpu.count(); ++c) {
-        if (g_cpu[c].loaded_aspace == aspace) g_cpu[c].loaded_aspace = 0xFFFFFFFFu;
+        if (c == me.id) continue;
+        hal::AspaceId expected = aspace;
+        if (__atomic_compare_exchange_n(&g_cpu[c].loaded_aspace, &expected, 0xFFFFFFFFu, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&g_cpu[c].drop_ttbr0, 1u, __ATOMIC_RELEASE);
+            ipi_send(c);
+            kicked = true;
+        }
+    }
+    if (kicked) {
+        // Bounded wait for remote CPUs with IRQs enabled to drop TTBR0_EL1 via IPI;
+        // bounded so a remote CPU spinning on a kernel lock with IRQs masked cannot deadlock us.
+        for (uint32_t c = 0; c < g_cpu.count(); ++c) {
+            if (c == me.id) continue;
+            for (uint32_t spin = 0;
+                 spin < 100000u && __atomic_load_n(&g_cpu[c].drop_ttbr0, __ATOMIC_ACQUIRE) != 0u;
+                 ++spin) {
+                asm volatile("yield" ::: "memory");
+            }
+        }
     }
     if (g_callbacks && g_callbacks->tlb_shootdown_all) g_callbacks->tlb_shootdown_all();
     const uint64_t arg = static_cast<uint64_t>(aspace) << 48;
@@ -1045,11 +1078,15 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
 
 void aspace_switch(hal::AspaceId aspace) {
     Cpu& me = this_cpu();
-    if (me.loaded_aspace == aspace) return;
-    me.loaded_aspace = aspace;
+    if (__atomic_load_n(&me.loaded_aspace, __ATOMIC_ACQUIRE) == aspace) return;
     uint64_t ttbr = ptr_phys(&g_kern_l1[0]);
-    if (const AspaceRec* r = g_aspaces.get(aspace); r && r->l1) ttbr = (static_cast<uint64_t>(aspace) << 48) | ptr_phys(r->l1);
+    const AspaceRec* r = g_aspaces.get(aspace);
+    uint64_t* const l1 = r ? __atomic_load_n(&r->l1, __ATOMIC_ACQUIRE) : nullptr;
+    const hal::AspaceId next = l1 ? aspace : hal::kInvalidAspace;
+    if (l1) ttbr = (static_cast<uint64_t>(aspace) << 48) | ptr_phys(l1);
     asm volatile("msr ttbr0_el1, %0; isb" : : "r"(ttbr) : "memory");
+    __atomic_store_n(&me.loaded_aspace, next, __ATOMIC_RELEASE);
+    __atomic_store_n(&me.drop_ttbr0, 0u, __ATOMIC_RELEASE);
 }
 
 void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
@@ -1285,7 +1322,8 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
         page_pa = leaf & 0x0000FFFFFFFFF000ULL;
     }
     if ((leaf & (1ULL << 6)) == 0) return false; // AP[1]=0 means EL1-only (incl. kMapProtNone)
-    if ((leaf & (7ULL << 2)) != 0) return false; // AttrIndx != 0 means Device/NC (never alias via cached direct map)
+    const uint64_t attr = leaf & (7ULL << 2);
+    if (attr != kAttrNorm && !(attr == kAttrNc && uncached_ram(page_pa))) return false; // Reject Device/WC MMIO
     if (write && (leaf & (1ULL << 7)) != 0) return false; // AP[2]=1 means read-only
     *out_pa = page_pa;
     return true;
@@ -2098,6 +2136,7 @@ static void handle_trap(TrapFrame* frame, uint64_t kind) {
         }
         if (src == hal::apple::AppleAic::FiqSource::kFastIpi || src == hal::apple::AppleAic::FiqSource::kBoth) {
             g_apple_aic.ack_fast_ipi();
+            drop_stale_ttbr0(me);
             if (g_callbacks && g_callbacks->on_ipi) g_callbacks->on_ipi(me.id);
         }
         if (caller && me.task) *frame = *me.task;
@@ -2110,6 +2149,7 @@ static void handle_trap(TrapFrame* frame, uint64_t kind) {
             if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(ev.irq);
         } else if (ev.type == hal::apple::AppleAic::EventType::kIpi) {
             g_apple_aic.ack_ipi(ev.data);
+            drop_stale_ttbr0(me);
             if (g_callbacks && g_callbacks->on_ipi) g_callbacks->on_ipi(me.id);
         }
         if (caller && me.task) *frame = *me.task;
@@ -2129,7 +2169,10 @@ static void handle_trap(TrapFrame* frame, uint64_t kind) {
                 if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
             });
         }
-        if (ipi && g_callbacks && g_callbacks->on_ipi) g_callbacks->on_ipi(me.id);
+        if (ipi) {
+            drop_stale_ttbr0(me);
+            if (g_callbacks && g_callbacks->on_ipi) g_callbacks->on_ipi(me.id);
+        }
         if (timer && g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
         if (caller && me.task) *frame = *me.task;
         return;
@@ -2149,8 +2192,9 @@ static void handle_trap(TrapFrame* frame, uint64_t kind) {
         if (irq < hal::arm::Gic::kSpurious) g_gic.eoi(iar);
         // The virtual timer is a guest's: its interrupt ended the guest's run, and the stub turned the timer off.
         if (irq != kTimerIrq && irq != kIpiSgi && !guest_irq(irq) && irq < 1020 && g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
-        if (irq == kIpiSgi && g_callbacks && g_callbacks->on_ipi) {
-            g_callbacks->on_ipi(me.id);
+        if (irq == kIpiSgi) {
+            drop_stale_ttbr0(me);
+            if (g_callbacks && g_callbacks->on_ipi) g_callbacks->on_ipi(me.id);
         } else if (irq == kTimerIrq && g_callbacks && g_callbacks->on_timer_tick) {
             g_callbacks->on_timer_tick();
         }

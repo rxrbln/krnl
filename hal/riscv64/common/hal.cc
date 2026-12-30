@@ -574,7 +574,7 @@ void aspace_destroy(hal::AspaceId aspace) {
     if (!r || !r->l2) return;
     uint64_t* const root = r->root;
     uint64_t* const l2 = r->l2;
-    r->root = nullptr;
+    __atomic_store_n(&r->root, nullptr, __ATOMIC_RELEASE);
     r->l2 = nullptr;
     Cpu& me = this_cpu();
     if (me.loaded_aspace == aspace) {
@@ -733,11 +733,16 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
 void aspace_switch(hal::AspaceId aspace) {
     Cpu& me = this_cpu();
     if (me.loaded_aspace == aspace) return;
-    me.loaded_aspace = aspace;
     uint64_t satp = g_kernel_satp;
     const AspaceRec* r = g_aspaces.get(aspace);
-    if (r && r->root) satp = g_satp_mode | (asid_of(aspace) << 44) | (ptr_phys(r->root) >> 12);
-    else r = nullptr;
+    uint64_t* const root = r ? __atomic_load_n(&r->root, __ATOMIC_ACQUIRE) : nullptr;
+    if (root) {
+        me.loaded_aspace = aspace;
+        satp = g_satp_mode | (asid_of(aspace) << 44) | (ptr_phys(root) >> 12);
+    } else {
+        me.loaded_aspace = 0;
+        r = nullptr;
+    }
     asm volatile("csrw satp, %0" : : "r"(satp) : "memory");
     if (r && !g_asid_bits) {
         asm volatile("sfence.vma" ::: "memory");

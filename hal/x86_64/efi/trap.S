@@ -324,9 +324,10 @@ hal_trap_common:
     jz .Ltrap_iret_kern
     swapgs                /* restore user GS before returning to Ring 3 */
 .Ltrap_after_swapgs:
-.Ltrap_iret_kern:
     iretq
 .Ltrap_after_iret:
+.Ltrap_iret_kern:
+    iretq
 
 /*
  * int hal_rdmsr_safe(uint32_t msr, uint64_t* out), MS x64 ABI: ecx = msr, rdx = out.

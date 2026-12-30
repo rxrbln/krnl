@@ -948,7 +948,7 @@ void aspace_destroy(hal::AspaceId aspace) {
     if (!r || !r->pml4) return;
     uint64_t* const pml4 = r->pml4;
     uint64_t* const pdpt = r->pdpt;
-    r->pml4 = nullptr;
+    __atomic_store_n(&r->pml4, nullptr, __ATOMIC_RELEASE);
     r->pdpt = nullptr;
     r->pd = nullptr;
     Cpu& me = this_cpu();
@@ -1268,15 +1268,19 @@ bool probe_read(const void* va, uint64_t* out) { return hal_probe_read(va, out) 
 void aspace_switch(hal::AspaceId aspace) {
     Cpu& me = this_cpu();
     if (me.loaded_aspace == aspace) return;
-    me.loaded_aspace = aspace;
     uint64_t cr3 = reinterpret_cast<uint64_t>(&g_kern_pml4[0]);
-    if (AspaceRec* r = g_aspaces.get(aspace)) {
-        cr3 = ptr_phys(r->pml4);
+    AspaceRec* r = g_aspaces.get(aspace);
+    uint64_t* const pml4 = r ? __atomic_load_n(&r->pml4, __ATOMIC_ACQUIRE) : nullptr;
+    if (pml4) {
+        me.loaded_aspace = aspace;
+        cr3 = ptr_phys(pml4);
         if (g_pcid_enabled) {
             cr3 |= static_cast<uint64_t>(aspace);
             // NOFLUSH keeps the cached entries of this PCID.
             if (!me.tlb.take(aspace, __atomic_load_n(&r->tlb_gen, __ATOMIC_ACQUIRE))) cr3 |= (1ULL << 63);
         }
+    } else {
+        me.loaded_aspace = 0;
     }
     asm volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
 }
