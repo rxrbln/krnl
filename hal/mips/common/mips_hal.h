@@ -508,6 +508,7 @@ inline bool tlb_reload(hal::VirtAddr va, bool write) {
 
 inline void phys_write(hal::PhysAddr pa, const void* src, size_t len) { hal::phys_write_bytes(pa, src, len, direct_ptr); }
 inline void phys_zero(hal::PhysAddr pa, size_t len) { hal::phys_zero_bytes(pa, len, direct_ptr); }
+inline void* high_page(hal::PhysAddr pa) { return reinterpret_cast<void*>(direct_ptr(pa)); }
 
 inline bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* pa_out) {
     uint32_t flags = 0;

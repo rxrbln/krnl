@@ -2370,7 +2370,7 @@ static int32_t vm_register_ioevent(Task* t, uint32_t vm_id, const abi::VmIoEvent
         if (!g_hal->aspace_query_page(t->aspace, page_va, &pa, &hw_flags)) return abi::kErrPerm;
         if (pa == 0 || pa == g_vdso_pa || (hw_flags & (hal::kMapWrite | hal::kMapProtNone | hal::kMapDevice)) != hal::kMapWrite) return abi::kErrPerm;
         if (g_pmm.ref_count(pa) > 1u) return abi::kErrPerm;
-        if (kern::PageHeap::high_mem && pa >= kern::PageHeap::high_mem) return abi::kErrInval;
+        if (!kern::PageHeap::direct(pa)) return abi::kErrInval;
         if (!g_pmm.retain_page(pa)) return abi::kErrPerm;
     }
     auto* kptr = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(kern::PageHeap::ptr(pa)) + page_off);

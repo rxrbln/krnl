@@ -3824,8 +3824,7 @@ CallPin::CallPin(Task* t, hal::VirtAddr va, size_t len) : t_(t) {
     hal::PhysAddr retained_pa = 0;
     if (page_off + len <= page_sz && pa != 0 &&
         (hw_flags & (hal::kMapWrite | hal::kMapProtNone | hal::kMapDevice)) == hal::kMapWrite &&
-        (!kern::PageHeap::high_mem || pa < kern::PageHeap::high_mem) &&
-        g_pmm.retain_page(pa)) {
+        kern::PageHeap::direct(pa) && g_pmm.retain_page(pa)) {
         kptr = static_cast<uint8_t*>(kern::PageHeap::ptr(pa)) + page_off;
         retained_pa = pa;
     }

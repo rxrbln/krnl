@@ -391,6 +391,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t argc, uint32_t argv, uint32_t env
         .aspace_switch = aspace_switch,
         .phys_write = phys_write,
         .phys_zero = phys_zero,
+        .high_page = high_page,
         .icache_sync = icache_sync,
         .cache_clean = cache_clean,
         .copy_from_user = copy_from_user,
@@ -453,7 +454,6 @@ extern "C" [[noreturn]] void hal_main(uint32_t argc, uint32_t argv, uint32_t env
     boot.call_frame = 16;
     boot.phys_map_base = kKseg0Base;
     boot.high_mem = g_state.window_pa;
-    boot.high_mem_base = kWindowBase;
     boot.cmdline = g_cmdline[0] ? g_cmdline : nullptr;
 
     kern_main(ops, boot);

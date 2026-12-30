@@ -14,13 +14,15 @@ namespace kern {
 struct PageHeap {
     static inline Pmm* pmm = nullptr;
     static inline uintptr_t direct_base = 0;
-    static inline uintptr_t high_base = 0; // of high_mem, in a window that is not linear with the direct map
     static inline hal::PhysAddr high_mem = 0;
+    static inline void* (*high_page)(hal::PhysAddr pa) = nullptr;
 
-    // For pages of any use; memory the kernel took for itself is always in the direct map.
+    // Memory the kernel took for itself is always in the direct map.
+    static bool direct(hal::PhysAddr pa) { return !high_mem || pa < high_mem; }
+
+    // For pages of any use. The address of one outside of the direct map is good until this CPU asks for the next.
     static void* ptr(hal::PhysAddr pa) {
-        return reinterpret_cast<void*>(high_mem && pa >= high_mem ? high_base + static_cast<uintptr_t>(pa - high_mem)
-                                                                  : direct_base + static_cast<uintptr_t>(pa));
+        return direct(pa) ? reinterpret_cast<void*>(direct_base + static_cast<uintptr_t>(pa)) : high_page(pa);
     }
 };
 

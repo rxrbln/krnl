@@ -505,6 +505,21 @@ kern::Vec<abi::PciIrqRoute> g_pci_routes; // of all buses, from a service that k
 alignas(16) uint8_t g_debug_buf[kern::Pmm::kPageSize];
 alignas(16) uint8_t g_fork_page_buf[kern::Pmm::kPageSize];
 
+// A page of a program for a pointer that stays: one outside of the direct map moves into it, unless something else refers
+// to it or the kernel has no memory to spare there. The kernel lock and mm_lock are held.
+static hal::PhysAddr direct_page(Task& p, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
+    if (kern::PageHeap::direct(pa) || g_pmm.ref_count(pa) != 1u || !g_pmm.low_to_spare(1)) return pa;
+    const hal::PhysAddr low = g_pmm.alloc_page();
+    if (low == 0) return pa;
+    g_hal->aspace_map_page(p.aspace, va, 0, 0);
+    tlb_shootdown_broadcast(p.aspace); // no other thread writes to it now
+    g_hal->phys_write(low, kern::PageHeap::ptr(pa), g_boot->page_size);
+    map_filled_page(p.aspace, va, low, flags & (hal::kMapRead | hal::kMapWrite | hal::kMapExec)); // the page table is there
+    __atomic_fetch_add(&p.page_changes, 1u, __ATOMIC_SEQ_CST);
+    g_pmm.free_page(pa);
+    return low;
+}
+
 abi::IoRing* resolve_pinned_ring(Task* t, hal::VirtAddr ring_user_addr) {
     if (t->pinned_ring_ptr != nullptr && t->pinned_ring_va == ring_user_addr) {
         return t->pinned_ring_ptr;
@@ -519,7 +534,7 @@ abi::IoRing* resolve_pinned_ring(Task* t, hal::VirtAddr ring_user_addr) {
     }
     const hal::VirtAddr page_va = ring_user_addr & ~static_cast<hal::VirtAddr>(page_sz - 1);
     auto pin = [&](hal::PhysAddr pa) -> abi::IoRing* {
-        if (!g_pmm.retain_page(pa)) return nullptr;
+        if (!kern::PageHeap::direct(pa) || !g_pmm.retain_page(pa)) return nullptr;
         t->pinned_ring_pa = pa;
         t->pinned_ring_va = ring_user_addr;
         auto* ptr = reinterpret_cast<abi::IoRing*>(static_cast<uint8_t*>(kern::PageHeap::ptr(pa)) + page_off);
@@ -528,10 +543,13 @@ abi::IoRing* resolve_pinned_ring(Task* t, hal::VirtAddr ring_user_addr) {
     };
     Task& p = process_of(t);
     for (size_t i = 0; i < p.owned.size(); ++i) {
-        if (p.owned[i].pa != 0 &&
-            p.owned[i].va == page_va &&
-            (p.owned[i].flags & hal::kMapWrite) != 0 &&
-            (p.owned[i].flags & (kPageFlagCow | kPageFlagLazy)) == 0) return pin(p.owned[i].pa);
+        kern::PageEntry& e = p.owned[i];
+        if (e.pa == 0 || e.va != page_va || (e.flags & hal::kMapWrite) == 0 || (e.flags & (kPageFlagCow | kPageFlagLazy)) != 0) continue;
+        if (!e.dma) {
+            kern::SpinLockGuard mm_guard(p.mm_lock);
+            e.pa = direct_page(p, page_va, e.pa, e.flags);
+        }
+        return pin(e.pa);
     }
     // Threads have their rings in anonymous memory. A page that others share is not mapped writable.
     const Vma* v = p.vm.find(page_va);
@@ -540,7 +558,7 @@ abi::IoRing* resolve_pinned_ring(Task* t, hal::VirtAddr ring_user_addr) {
     if (v && v->kind == VmaKind::kAnon && (v->flags & kPageFlagShared) == 0 && g_hal->aspace_query_page) {
         kern::SpinLockGuard mm_guard(p.mm_lock);
         if (g_hal->aspace_query_page(p.aspace, page_va, &pa, &flags) && pa != 0 && (flags & hal::kMapWrite) != 0) {
-            return pin(pa);
+            return pin(direct_page(p, page_va, pa, flags));
         }
     }
     return nullptr;
@@ -1770,8 +1788,8 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
                boot.dma_limit > boot.isa_dma_end ? boot.dma_limit : boot.isa_dma_end, boot.high_mem);
     kern::String::set_allocator(&g_pmm, boot.phys_map_base);
     kern::PageHeap::direct_base = boot.phys_map_base;
-    kern::PageHeap::high_base = boot.high_mem_base;
     kern::PageHeap::high_mem = boot.high_mem;
+    kern::PageHeap::high_page = ops.high_page;
     g_pmm.set_cpu_id_fn(ops.cpu_id);
     kern::PageHeap::pmm = &g_pmm;
     kern::Vec<uint8_t> held; // which held_ram regions are claimed until the CPUs run

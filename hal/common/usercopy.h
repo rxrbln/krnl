@@ -18,6 +18,18 @@ inline void phys_zero_bytes(PhysAddr pa, size_t len, PhysPtrFn phys_ptr) {
     memset(reinterpret_cast<void*>(phys_ptr(pa)), 0, len);
 }
 
+// Calls fn(address, bytes) for each page of a physical range, where phys_ptr is good for one page at a time.
+template <size_t PageSize = 4096u, typename PhysPtrFn, typename Fn>
+inline void each_phys_page(PhysAddr pa, size_t len, PhysPtrFn phys_ptr, Fn fn) {
+    while (len != 0) {
+        size_t chunk = PageSize - static_cast<size_t>(pa & (PageSize - 1u));
+        if (chunk > len) chunk = len;
+        fn(phys_ptr(pa), chunk);
+        pa += chunk;
+        len -= chunk;
+    }
+}
+
 inline bool user_range_valid(VirtAddr addr, size_t len, VirtAddr base, size_t size) {
     const VirtAddr end = base + size;
     return addr >= base && addr <= end && len <= end - addr;
