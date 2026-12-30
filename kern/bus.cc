@@ -1479,7 +1479,7 @@ uint32_t platform_cap(uint32_t kind) {
 }
 
 // Whether a task with these capabilities may drive the device before it owns it
-bool pci_class_allowed(const PciDevice& d, uint32_t caps) {
+static bool pci_class_allowed(const PciDevice& d, uint32_t caps) {
     uint32_t want = 0;
     if (d.cls == abi::kPciClassStorage) want = kCapBlk;
     else if (d.cls == abi::kPciClassNetwork) want = kCapNet;
