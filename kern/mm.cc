@@ -3624,7 +3624,8 @@ PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write, bool c
             hal::PhysAddr old_pa = 0;
             uint32_t hw_flags = 0;
             if (g_hal->aspace_query_page(t->aspace, page_va, &old_pa, &hw_flags) && old_pa != 0) {
-                if (old_pa == g_vdso_pa || page_va >= user_mmap_limit()) return PageFault::kRefused;
+                if ((g_vdso_pa != 0 && old_pa == g_vdso_pa) || (g_vdso_va != 0 && page_va == g_vdso_va) ||
+                    page_va >= g_boot->user_vbase + g_boot->user_vsize) return PageFault::kRefused;
                 // Resident page: resolve CoW write fault if VMA is writable + CoW
                 if ((v.flags & kPageFlagCow) != 0 && (orig_flags & hal::kMapWrite) != 0 &&
                     (hw_flags & hal::kMapWrite) == 0) {
