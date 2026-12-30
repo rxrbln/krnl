@@ -1,4 +1,4 @@
-// 3Dlabs Permedia 2 (TI TVP4020), Permedia 2v and Permedia 3 (GLINT R3): probe, memory, command DMA, fences, reset
+// 3Dlabs Permedia 2 (TI TVP4020), Permedia 2v, Permedia 3 (GLINT R3) and GLINT R4: probe, memory, command DMA, fences, reset
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -192,6 +192,17 @@ bool pm_hw_set(FbDev* self, const char* key, size_t len, uint32_t value) {
 
 } // namespace
 
+Chip chip_of_device(uint16_t device) {
+    switch (device) {
+    case abi::kPciDev3dlabsPermedia4:
+    case abi::kPciDev3dlabsGlintR4:
+    case abi::kPciDev3dlabsGlintR4Alt: return Chip::kR4;
+    case abi::kPciDev3dlabsPermedia3:  return Chip::kPm3;
+    case abi::kPciDev3dlabsPermedia2v: return Chip::kPm2v;
+    default:                           return Chip::kPm2;
+    }
+}
+
 // Engine state of the start and after each reset (Linux glint_pm2/pm3_submit.c reset lists)
 void emit_reset(PmDev* d) {
     struct Pair {
@@ -258,8 +269,11 @@ FbDev* probe_3dlabs_permedia_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo
     d = PmDev{};
     d.io = &ring, d.mmio = regs, d.vram = reinterpret_cast<volatile uint8_t*>(mem), d.irq = pinfo.irq;
     d.bdf = uint32_t{pinfo.bus} << 8 | uint32_t{pinfo.slot} << 3 | pinfo.func;
-    d.chip = pinfo.device == abi::kPciDev3dlabsPermedia3 ? Chip::kPm3 : pinfo.device == abi::kPciDev3dlabsPermedia2v ? Chip::kPm2v : Chip::kPm2;
-    d.base.name = is_pm3(&d) ? "3dlabs-permedia3" : d.chip == Chip::kPm2v ? "3dlabs-permedia2v" : "3dlabs-permedia2";
+    d.chip = chip_of_device(pinfo.device);
+    d.base.name = d.chip == Chip::kR4 ? (pinfo.device == abi::kPciDev3dlabsPermedia4 ? "3dlabs-permedia4" : "3dlabs-glint-r4")
+                : d.chip == Chip::kPm3 ? "3dlabs-permedia3"
+                : d.chip == Chip::kPm2v ? "3dlabs-permedia2v"
+                : "3dlabs-permedia2";
     d.reset_enabled = !is_pm3(&d);
     d.ring.ctx = &d, d.ring.mmio = regs, d.ring.io = &ring;
 

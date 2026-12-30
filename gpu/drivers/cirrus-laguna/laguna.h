@@ -1,4 +1,4 @@
-// Cirrus Logic CL-GD5465 (Laguna3D) driver internals
+// Cirrus Logic CL-GD5464 / 5464BD / 5465 (Laguna3D) driver internals
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -66,6 +66,8 @@ struct LgDev {
     uintptr_t mmio = 0;
     uint16_t device = 0;
     uint8_t rev = 0;
+    bool is_5465() const { return device == kDev5465; }
+    bool is_5464() const { return device == kDev5464 || device == kDev5464Bd; }
     uint32_t vram = 0, il = 0; // bytes; memory interleave code of TILE, DTTC and TILECTRL
     uint32_t pitch = 0;        // global pitch of the tiled frame buffer, 0 before the first mode
     // Engines
@@ -97,6 +99,10 @@ void sleep_ms(LgDev* d, uint32_t ms);
 uint64_t now_us(LgDev* d);
 
 // Engines (driver.cc)
+bool supported_device(uint16_t device);
+void bar_indices(uint16_t device, uint32_t& fb_bar, uint32_t& mmio_bar);
+uint32_t min_mmio_size(uint16_t device);
+const char* chip_name(uint16_t device);
 bool wait_status(LgDev* d, uint32_t mask);
 bool use_2d(LgDev* d);
 bool use_3d(LgDev* d);
@@ -111,6 +117,7 @@ void lg_wait_idle(FbDev* self);
 bool pll_values(uint32_t khz, uint32_t& n, uint32_t& den, uint32_t& post, uint32_t& out_khz);
 uint32_t fifo_threshold(uint32_t khz, uint32_t bytes_pp);
 uint32_t global_pitch(uint32_t width, uint32_t cpp);
+uint32_t tile_phys_addr(const LgDev* d, uint32_t x, uint32_t y);
 bool lg_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth);
 bool lg_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync);
 bool lg_display_init(LgDev* d);

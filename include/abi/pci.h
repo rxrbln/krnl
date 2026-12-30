@@ -280,8 +280,13 @@ constexpr uint16_t kPciVendNetvin   = 0x4A14u;
 constexpr uint16_t kPciVendSurecom  = 0x10BDu;
 constexpr uint16_t kPciVendHoltek   = 0x12C3u;
 constexpr uint16_t kPciVendProlan   = 0x8C4Au;
-constexpr uint16_t kPciVendRendition = 0x1163u;
+constexpr uint16_t kPciVendRendition     = 0x1163u;
+constexpr uint16_t kPciDevRenditionV1000 = 0x0001u; // Verite V1000
 constexpr uint16_t kPciDevRenditionV2x00 = 0x2000u; // Verite V2000, V2100, V2200
+constexpr uint16_t kPciVendCirrus        = 0x1013u; // Cirrus Logic
+constexpr uint16_t kPciDevCirrus5464     = 0x00D4u; // Cirrus Logic CL-GD5464 (Laguna3D)
+constexpr uint16_t kPciDevCirrus5464Bd   = 0x00D5u; // Cirrus Logic CL-GD5464BD (Laguna3D)
+constexpr uint16_t kPciDevCirrus5465     = 0x00D6u; // Cirrus Logic CL-GD5465 (Laguna3D-AGP)
 constexpr uint16_t kPciVend3dlabs   = 0x3D3Du;
 constexpr uint16_t kPciVendHp       = 0x103Cu;
 constexpr uint16_t kPciDevHpSmartArrayG6 = 0x323Au;
@@ -448,6 +453,9 @@ constexpr uint16_t kPciDev3dlabsPermedia2  = 0x0007u; // 3Dlabs Permedia 2
 constexpr uint16_t kPciDev3dlabsGamma      = 0x0008u; // 3Dlabs GLINT Gamma
 constexpr uint16_t kPciDev3dlabsPermedia2v = 0x0009u; // 3Dlabs Permedia 2v
 constexpr uint16_t kPciDev3dlabsPermedia3  = 0x000Au; // 3Dlabs Permedia 3 (GLINT R3)
+constexpr uint16_t kPciDev3dlabsPermedia4  = 0x000Cu; // 3Dlabs Permedia 4 / GLINT R3-4X (Oxygen VX1-4X)
+constexpr uint16_t kPciDev3dlabsGlintR4    = 0x000Du; // 3Dlabs GLINT R4 rev A
+constexpr uint16_t kPciDev3dlabsGlintR4Alt = 0x0011u; // 3Dlabs GLINT R4 rev B
 constexpr uint16_t kPciDevTiPermedia2      = 0x3D07u; // TI TVP4020 Permedia 2
 constexpr uint16_t kPciDevDecTga           = 0x0004u; // DEC 21030 TGA (ZLXp-E1/E2/E3)
 constexpr uint16_t kPciDevDecTga2          = 0x000Du; // DEC 21130 TGA2 (PowerStorm 3D30/4D20)
@@ -773,6 +781,37 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDev3dfxVoodoo4: return "3dfx-voodoo4";
             case kPciDev3dfxVoodoo5: return "3dfx-voodoo5";
             default: return "3dfx";
+        }
+    }
+    if (vendor == kPciVendCirrus) {
+        switch (device) {
+            case kPciDevCirrus5464:   return "cirrus-gd5464";
+            case kPciDevCirrus5464Bd: return "cirrus-gd5464bd";
+            case kPciDevCirrus5465:   return "cirrus-gd5465";
+            default: break;
+        }
+    }
+    if (vendor == kPciVendRendition) {
+        switch (device) {
+            case kPciDevRenditionV1000: return "rendition-v1000";
+            case kPciDevRenditionV2x00: return "rendition-v2x00";
+            default: break;
+        }
+    }
+    if (vendor == kPciVend3dlabs) {
+        switch (device) {
+            case kPciDev3dlabsGlint300sx: return "3dlabs-glint-300sx";
+            case kPciDev3dlabsGlint500tx: return "3dlabs-glint-500tx";
+            case kPciDev3dlabsGlintDelta: return "3dlabs-glint-delta";
+            case kPciDev3dlabsGlintMx:    return "3dlabs-glint-mx";
+            case kPciDev3dlabsPermedia2:  return "3dlabs-permedia2";
+            case kPciDev3dlabsGamma:      return "3dlabs-glint-gamma";
+            case kPciDev3dlabsPermedia2v: return "3dlabs-permedia2v";
+            case kPciDev3dlabsPermedia3:  return "3dlabs-permedia3";
+            case kPciDev3dlabsPermedia4:  return "3dlabs-permedia4";
+            case kPciDev3dlabsGlintR4:
+            case kPciDev3dlabsGlintR4Alt: return "3dlabs-glint-r4";
+            default: break;
         }
     }
     if (vendor == kPciVendRealtek) {

@@ -36,8 +36,8 @@ uint8_t r8(uintptr_t b, uintptr_t off) { return static_cast<uint8_t>(mm(b, off) 
 uint16_t r16(uintptr_t b, uintptr_t off) { return static_cast<uint16_t>(g_emu.read(mm(b, off), 2)); }
 uint32_t r32(uintptr_t b, uintptr_t off) { return g_emu.read(mm(b, off), 4); }
 void w8(uintptr_t b, uintptr_t off, uint8_t v) {
-    if (mm(b, off) == kDdcOut) { // revision 0 drives the lines inverted
-        const bool inv = g_lg.rev == 0;
+    if (mm(b, off) == kDdcOut) { // 5465 revision 0 drives the lines inverted
+        const bool inv = g_lg.is_5465() && g_lg.rev == 0;
         g_ddc.update(((v & kDdcScl) != 0) != inv, ((v & kDdcSda) != 0) != inv);
     }
     g_emu.write(mm(b, off), v, 1);
@@ -113,8 +113,9 @@ void scene(P::State& st, P::Fixed& f) {
     if (tb.tex.target != PipeTexTarget::kRect && (bw < 16 || (tb.tex.target != PipeTexTarget::k1D && bh < 16))) s.min = s.mag = abi::PipeFilter::kNearest;
 }
 
-void open_card() {
+void open_card(uint16_t device = fb::kDev5465) {
     g_emu = emu::Card{};
+    g_emu.device = device;
     g_emu.vram.assign(kVram, 0), std::fill(g_vram.begin(), g_vram.end(), 0);
     g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
     dbg_from_env();
@@ -122,7 +123,7 @@ void open_card() {
     forget_textures();
     fb::LgDev& d = g_lg;
     d = fb::LgDev{};
-    d.mmio = 0x1000, d.rev = 3, d.vram = kVram, d.il = 2, d.device = fb::kDev5465;
+    d.mmio = 0x1000, d.rev = device == fb::kDev5465 ? 3 : 1, d.vram = kVram, d.il = 2, d.device = device;
     d.base.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data()), d.base.vram_bytes = kVram;
     d.base.mode_missing = getenv("LAGUNA_NOTES") ? [](const fb::FbDev* b, const char* m) { printf("  note %s (%s)\n", m, g_where.c_str()), on_missing(b, m); } : on_missing;
     d.base.vram_take = vram_take, d.base.vram_give = vram_give;
@@ -357,13 +358,115 @@ void test_many() {
     check(g_lg.lockups == 0 && g_emu.triangles >= 1000, "%u lockups, %u primitives", static_cast<uint32_t>(g_lg.lockups), static_cast<uint32_t>(g_emu.triangles));
 }
 
+// CL-GD5464 (00d4, swapped BAR0=MMIO / BAR1=FB) and CL-GD5464BD (00d5, BAR0=FB / BAR1=MMIO):
+// BAR mapping, MMIO window size, tile addressing, DTTC tiles-per-line without TILECTRL or 5465 post steps,
+// non-inverted DDC on rev 0, 24 bpp 3-line scanout alignment, 2D fills/copies, and 3D triangles.
+void test_5464() {
+    g_where = "5464/5464BD";
+    // Device IDs, BAR mapping and MMIO sizes
+    check(!fb::supported_device(fb::kDev5462) && fb::supported_device(fb::kDev5464) &&
+              fb::supported_device(fb::kDev5464Bd) && fb::supported_device(fb::kDev5465),
+          "supported Laguna device IDs");
+    uint32_t fb_bar = 99, mmio_bar = 99;
+    fb::bar_indices(fb::kDev5464, fb_bar, mmio_bar);
+    check(fb_bar == 1 && mmio_bar == 0 && fb::min_mmio_size(fb::kDev5464) == fb::kMmioSize5464,
+          "5464 swapped BAR0=MMIO (32K) / BAR1=FB");
+    fb::bar_indices(fb::kDev5464Bd, fb_bar, mmio_bar);
+    check(fb_bar == 0 && mmio_bar == 1 && fb::min_mmio_size(fb::kDev5464Bd) == fb::kMmioSize5464,
+          "5464BD BAR0=FB / BAR1=MMIO (32K)");
+    fb::bar_indices(fb::kDev5465, fb_bar, mmio_bar);
+    check(fb_bar == 0 && mmio_bar == 1 && fb::min_mmio_size(fb::kDev5465) == fb::kMmioSize,
+          "5465 BAR0=FB / BAR1=MMIO (40K)");
+
+    // Tile physical address divergence past page 512 (4-way interleave, pitch 2048 -> 256B x 8 tiles, tpl=8)
+    open_card(fb::kDev5465);
+    check(fb::lg_hw_set_mode(&g_lg.base, 1024, 768, 16) && g_lg.pitch == 2048, "5465 pitch 2048");
+    const uint32_t a65_lo = fb::tile_phys_addr(&g_lg, 512, 16);   // xt=2, yt=2, page=2, bank=0
+    const uint32_t a65_hi = fb::tile_phys_addr(&g_lg, 256, 2048); // xt=1, yt=256, page=513 -> bank=5
+    open_card(fb::kDev5464);
+    check(fb::lg_hw_set_mode(&g_lg.base, 1024, 768, 16) && g_lg.pitch == 2048, "5464 pitch 2048");
+    const uint32_t a64_lo = fb::tile_phys_addr(&g_lg, 512, 16);
+    const uint32_t a64_hi = fb::tile_phys_addr(&g_lg, 256, 2048);
+    // 5464: tile = ((256>>2)*8)<<2 + (1<<2) + ((1+256)&3) = 2048 + 4 + 1 = 2053 -> 2053*2048 = 0x402800
+    // 5465: page = (256/4)*8 + 1 = 513, bank = (513>>9)*4 + (257%4) = 5 -> (5<<20) + (1<<11) = 0x500800
+    check(a64_lo == 8u * 2048u && a65_lo == 2u * 2048u, "tile addr low: 5464=%x 5465=%x", a64_lo, a65_lo);
+    check(a64_hi == 2053u * 2048u && a65_hi == ((5u << 20) + (1u << 11)), "tile addr high: 5464=%x 5465=%x", a64_hi, a65_hi);
+
+    for (const uint16_t dev_id : {fb::kDev5464, fb::kDev5464Bd}) {
+        open_card(dev_id);
+        g_where = dev_id == fb::kDev5464 ? "CL-GD5464" : "CL-GD5464BD";
+        // DDC on rev 0 is NOT inverted on 5464 / 5464BD (only 5465 rev 0 inverts)
+        g_lg.rev = 0, g_lg.pitch = 0;
+        g_ddc = emu::DdcSlave{}, g_ddc.edid = edid_1024x768();
+        check(fb::lg_display_init(&g_lg), "%s: display init rev 0", g_where.c_str());
+        check(g_lg.base.edid_len == 128 && !memcmp(g_lg.base.edid_data, g_ddc.edid.data(), 128),
+              "%s: EDID non-inverted on rev 0", g_where.c_str());
+        // Mode set at every depth with rev=2 to confirm kCtlRev2 & 5465 post steps stay off
+        g_lg.rev = 2;
+        fb::FbDev& b = g_lg.base;
+        for (const uint32_t depth : {8u, 15u, 16u, 24u, 32u}) {
+            check(fb::lg_hw_set_mode(&b, 1024, 768, depth), "%s: mode depth %u", g_where.c_str(), depth);
+            const uint32_t cpp = fb::depth_bpp(depth) / 8, pitch = cpp == 1 ? 1024 : cpp == 2 ? 2048 : 4096;
+            const bool wide = pitch > 1024;
+            const uint32_t tiles = pitch / (wide ? 256u : 128u);
+            const uint32_t dttc = g_emu.m16(fb::kDttc), thr = fb::fifo_threshold(65000, cpp);
+            check((dttc >> 8 & 63u) == tiles && (dttc & 63u) == thr && (dttc >> 14) == 2u && ((dttc >> 6) & 1u) == (wide ? 1u : 0u),
+                  "%s depth %u: DTTC %x (want tiles=%u thr=%u wide=%u)", g_where.c_str(), depth, dttc, tiles, thr, wide ? 1u : 0u);
+            check(g_emu.m16(fb::kControl) == ((cpp - 1u) << 13 | (wide ? fb::kCtlTile256 : 0u)),
+                  "%s depth %u: CONTROL %x (no kCtlRev2)", g_where.c_str(), depth, g_emu.m16(fb::kControl));
+            check((g_emu.m32(fb::kVsc) & (fb::kVscNative | fb::kVscPost)) == fb::kVscNative,
+                  "%s depth %u: VSC %x (no kVscPost)", g_where.c_str(), depth, g_emu.m32(fb::kVsc));
+            if (depth == 24) {
+                check(!fb::lg_hw_set_scanout(&b, pitch, false), "%s 24bpp: 1-line scanout rejected", g_where.c_str());
+                check(fb::lg_hw_set_scanout(&b, pitch * 3u, false), "%s 24bpp: 3-line scanout accepted", g_where.c_str());
+                check(fb::lg_hw_set_scanout(&b, 0, false), "%s 24bpp: reset scanout 0", g_where.c_str());
+            }
+            // 2D fill + copy check
+            const uint32_t px = depth == 8 ? 0x3c : depth == 24 ? 0x555555 : cpp == 4 ? 0x2468ac : 0x5a5a;
+            check(cpp == 3 ? b.hw_fill_area(&b, {pitch * 2u, pitch, 4, 2}, 6, 4, 3, px) : b.hw_fill_rect(&b, pitch * 2u, pitch / cpp, 4, 2, 6, 4, px),
+                  "%s depth %u: 2D fill", g_where.c_str(), depth);
+            check(cpp == 3 ? b.hw_copy_area(&b, {pitch * 2u, pitch, 14, 2}, {pitch * 2u, pitch, 4, 2}, 6, 4, 3)
+                           : b.hw_blit_2d(&b, pitch * 2u, pitch * 2u, pitch / cpp, 14, 2, 4, 2, 6, 4),
+                  "%s depth %u: 2D copy", g_where.c_str(), depth);
+            fb::lg_wait_idle(&b);
+            uint32_t bad = 0;
+            for (uint32_t y = 2; y < 6; ++y)
+                for (uint32_t x = 14; x < 20; ++x) {
+                    uint32_t v = 0;
+                    memcpy(&v, &g_emu.vram[pitch * (2 + y) + x * cpp], cpp);
+                    bad += v != px;
+                }
+            check(!bad, "%s depth %u: 2D copy verified (%u bad)", g_where.c_str(), depth, bad);
+            std::fill(g_emu.vram.begin(), g_emu.vram.begin() + (1 << 20), 0);
+        }
+        // 3D draw on 5464 / 5464BD with depth + texture
+        check(fb::lg_hw_set_mode(&b, 1024, 768, 32) && g_lg.pitch == 4096, "%s: 3D mode", g_where.c_str());
+        const P::Texture tex = make_texture(PipeTexTarget::k2D, 32, 32, PipeFmt::kB5G6R5Unorm, 1, kTexAt);
+        auto f = std::make_unique<P::Fixed>();
+        std::unique_ptr<P::State> st(new_state(*f));
+        st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt);
+        st->zs = window(PipeFmt::kZ16Unorm, kDepthAt);
+        st->ds.depth_test = st->ds.depth_write = true;
+        f->unit[0].flags = abi::kPipeEnvEnable, classic_env(f->unit[0].env, kModulateEnv, 1);
+        st->tex[1][0].tex = tex, st->tex[1][0].samp.mip = abi::PipeMipFilter::kNone;
+        Triangles tri;
+        random_triangles(tri, 20, 1, *st, false, false, false);
+        const uint64_t before = g_emu.triangles;
+        check(dev()->draw_tris(dev(), *st, tri.b), "%s: 3D textured+Z draw", g_where.c_str());
+        g_rig.finish();
+        check(g_emu.triangles > before && g_emu.pixels > 0 && g_lg.lockups == 0,
+              "%s: 3D rendered %lu prims, %lu pixels", g_where.c_str(),
+              static_cast<unsigned long>(g_emu.triangles - before), static_cast<unsigned long>(g_emu.pixels));
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 300;
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
-    test_pll(), test_display(), test_heap(), test_notes(), test_many();
+    test_pll(), test_display(), test_5464(), test_heap(), test_notes(), test_many();
     open_card();
     test_upload(), test_levels(), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
     printf("LAGUNA TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);

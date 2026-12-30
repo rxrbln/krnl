@@ -22,6 +22,7 @@ namespace emu {
 namespace R = fb::laguna;
 
 struct Card {
+    uint16_t device = R::kDev5465;
     std::vector<uint8_t> vram;
     std::vector<uint8_t> mmio = std::vector<uint8_t>(R::kMmioSize);
     uint32_t reg3d[0x200] = {}; // 0x4000-0x47fc
@@ -34,6 +35,8 @@ struct Card {
     std::vector<uint32_t> pkt;
     uint32_t pkt_left = 0;
     uint64_t triangles = 0, pixels = 0, fills = 0, copies = 0, packets = 0, perspective = 0;
+
+    uint32_t mmio_size() const { return device == R::kDev5465 ? R::kMmioSize : R::kMmioSize5464; }
 
     void fail(const char* f, uint32_t a = 0, uint32_t b = 0) {
         char s[200];
@@ -49,7 +52,8 @@ struct Card {
 
     // --- host side ---
     uint32_t read(uint32_t off, uint32_t n) {
-        if (off + n > R::kMmioSize || off % n) return fail("read of %x", off), 0;
+        if (off + n > mmio_size() || off % n) return fail("read of %x", off), 0;
+        if (device != R::kDev5465 && off == R::kTileCtrl) return fail("TILECTRL read on 5464/5464BD"), 0;
         if (off == R::kEngStatus) return (retrace = !retrace) ? R::kEsRetrace : 0u; // idle, the retrace toggles
         if (off == R::kStatus) return 0;
         if (off == R::kQfree) return R::kQueueSlots + 7;
@@ -59,7 +63,8 @@ struct Card {
         return v;
     }
     void write(uint32_t off, uint32_t v, uint32_t n) {
-        if (off + n > R::kMmioSize || off % n) return fail("write of %x", off);
+        if (off + n > mmio_size() || off % n) return fail("write of %x", off);
+        if (device != R::kDev5465 && off == R::kTileCtrl) return fail("TILECTRL written on 5464/5464BD");
         if (off == R::kPort) return port(v);
         if (off == R::kEngClock && n == 4) return;
         if (off >= R::k3dParam && off < R::kPort) {

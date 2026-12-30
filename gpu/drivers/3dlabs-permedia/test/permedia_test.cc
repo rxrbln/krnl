@@ -46,11 +46,12 @@ using fb::pm::Chip;
 
 constexpr uint32_t kVram = 16u << 20;
 
-const char* chip_name(Chip c) { return c == Chip::kPm3 ? "Permedia 3" : c == Chip::kPm2v ? "Permedia 2v" : "Permedia 2"; }
+const char* chip_name(Chip c) { return c == Chip::kR4 ? "GLINT R4" : c == Chip::kPm3 ? "Permedia 3" : c == Chip::kPm2v ? "Permedia 2v" : "Permedia 2"; }
 
 void open_card(Chip chip) {
+    const bool pm3 = fb::pm::is_pm3_chip(chip);
     g_emu = emu::Card{};
-    g_emu.pm3 = chip == Chip::kPm3;
+    g_emu.pm3 = pm3;
     g_emu.vram.assign(kVram, 0), std::fill(g_vram.begin(), g_vram.end(), 0);
     g_emu.dma = g_dma.data(), g_emu.dma_pa = kDmaPa, g_emu.dma_bytes = g_dma.size();
     g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
@@ -73,13 +74,12 @@ void open_card(Chip chip) {
     b.name = chip_name(chip), b.hw_present = b.hw_2d_accel = true;
     b.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data()), b.vram_bytes = kVram;
     b.width = kW, b.height = kH, b.pitch = kW * 4, b.mode_missing = on_missing;
-    b.depths = fb::kDepth8 | fb::kDepth15 | fb::kDepth16 | fb::kDepth32 | (chip == Chip::kPm3 ? 0u : fb::kDepth24);
+    b.depths = fb::kDepth8 | fb::kDepth15 | fb::kDepth16 | fb::kDepth32 | (pm3 ? 0u : fb::kDepth24);
     (void)b.set_depth(32);
     b.hw_set_mode = fb::pm::pm_hw_set_mode, b.hw_set_scanout = fb::pm::pm_hw_set_scanout;
     b.hw_queue_scanout = fb::pm::pm_hw_queue_scanout, b.hw_scanout_pending = fb::pm::pm_hw_scanout_pending;
     b.hw_flush = fb::pm::pm_hw_flush, b.hw_wait_idle = fb::pm::pm_wait_idle;
     fb::pm::emit_reset(&d), fb::pm::pm_init_2d(b), fb::pm::pm_init_pipe(b);
-    const bool pm3 = chip == Chip::kPm3;
     g_rig.name = chip_name(chip), g_rig.dev = &b, g_rig.vram = &g_emu.vram, g_rig.units = pm3 ? 2 : 1;
     g_rig.stipple4 = false, g_rig.any_level = !pm3, g_rig.level_note = "";
     g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | (pm3 ? 1u << kBlendEnv | 1u << kAddEnv | 1u << kCombine : 0u);
@@ -165,6 +165,28 @@ void test_pll() {
         bad += vco < 200000 || vco > 622000 || fb::pm::kTvpRefKhz / a < 1000 || fb::pm::kTvpRefKhz / a > 2000;
     }
     check(!bad && worst <= 50, "PLL: %u settings outside the ranges, largest error %u/10000", bad, worst);
+    // GLINT R4 / Permedia 4 P4RD PLL: fVCO = ref * N / (M + 1) in 200..400 MHz, 1 <= M <= 12, 24 <= N <= 80, 0 <= P <= 3
+    uint32_t r4_bad = 0, r4_worst = 0;
+    for (uint32_t khz = 25000; khz <= 300000; khz += 250) {
+        uint8_t pre = 0, fb_div = 0, post = 0;
+        const uint32_t got = fb::pm::pm4_pll(khz, fb::pm::kTvpRefKhz, pre, fb_div, post);
+        const uint64_t vco = got ? uint64_t{fb::pm::kTvpRefKhz} * fb_div / (pre + 1) : 0;
+        if (!got) ++r4_bad;
+        else {
+            r4_worst = std::max(r4_worst, static_cast<uint32_t>(std::abs(static_cast<int>(got) - static_cast<int>(khz)) * 10000ull / khz));
+            r4_bad += vco < 200000 || vco > 400000 || pre < 1 || pre > 12 || fb_div < 24 || fb_div > 80 || post > 3 || got != (vco >> post);
+        }
+    }
+    check(!r4_bad && r4_worst <= 100, "R4 PLL: %u settings outside the ranges, largest error %u/10000", r4_bad, r4_worst);
+    // PCI device ID dispatch
+    check(fb::pm::chip_of_device(abi::kPciDev3dlabsPermedia2) == Chip::kPm2 &&
+              fb::pm::chip_of_device(abi::kPciDevTiPermedia2) == Chip::kPm2 &&
+              fb::pm::chip_of_device(abi::kPciDev3dlabsPermedia2v) == Chip::kPm2v &&
+              fb::pm::chip_of_device(abi::kPciDev3dlabsPermedia3) == Chip::kPm3 &&
+              fb::pm::chip_of_device(abi::kPciDev3dlabsPermedia4) == Chip::kR4 &&
+              fb::pm::chip_of_device(abi::kPciDev3dlabsGlintR4) == Chip::kR4 &&
+              fb::pm::chip_of_device(abi::kPciDev3dlabsGlintR4Alt) == Chip::kR4,
+          "Permedia / GLINT R4 PCI device dispatch");
 }
 
 std::vector<uint8_t> edid_1024x768() {
@@ -188,7 +210,7 @@ void test_display(Chip chip) {
     fb::pm::pm_read_edid(&g_pm);
     fb::FbDev& b = g_pm.base;
     check(b.edid_len == 128 && !memcmp(b.edid_data, g_ddc.edid.data(), 128), "%s: EDID through DDC, %u bytes", g_where.c_str(), static_cast<uint32_t>(b.edid_len));
-    const bool pm3 = chip == Chip::kPm3;
+    const bool pm3 = fb::pm::is_pm3_chip(chip);
     for (const uint32_t depth : {8u, 15u, 16u, 24u, 32u}) {
         const bool ok = fb::pm::pm_hw_set_mode(&b, 1024, 768, depth);
         if (pm3 && depth == 24) {
@@ -209,7 +231,8 @@ void test_display(Chip chip) {
                       vbits == (cpp == 1 ? 0u : cpp == 2 ? 1u : 2u),
                   "%s, depth %u: RD pixel size %x format %x, video pixel size %u", g_where.c_str(), depth, size, fmt, vbits);
             uint8_t pre, fbk, post;
-            fb::pm::pm3_pll(65000, fb::pm::kTvpRefKhz, pre, fbk, post);
+            if (chip == Chip::kR4) fb::pm::pm4_pll(65000, fb::pm::kTvpRefKhz, pre, fbk, post);
+            else fb::pm::pm3_pll(65000, fb::pm::kTvpRefKhz, pre, fbk, post);
             check(g_emu.rd[fb::pm::kRdDClk0Pre] == pre && g_emu.rd[fb::pm::kRdDClk0Feedback] == fbk && g_emu.rd[fb::pm::kRdDClk0Post] == post &&
                       (g_emu.rd[fb::pm::kRdClockControl] & 3) == 3,
                   "%s, depth %u: pixel PLL", g_where.c_str(), depth);
@@ -270,7 +293,7 @@ void test_display(Chip chip) {
 // What the hardware has not is named
 void test_notes(Chip chip) {
     open_card(chip);
-    const bool pm3 = chip == Chip::kPm3;
+    const bool pm3 = fb::pm::is_pm3_chip(chip);
     const P::Texture tex = make_texture(PipeTexTarget::k2D, 32, 32, PipeFmt::kB8G8R8A8Unorm, 1, kTexAt);
     auto drawn = [] { // primitives with at least one triangle sent
         static uint64_t last = 0, n = 0;
@@ -476,12 +499,13 @@ int main(int argc, char** argv) {
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
     test_pll();
-    for (const Chip chip : {Chip::kPm2, Chip::kPm3}) {
+    for (const Chip chip : {Chip::kPm2, Chip::kPm3, Chip::kR4}) {
         test_display(chip), test_notes(chip), test_lod(chip), test_far_coordinates(chip);
         if (chip == Chip::kPm2) test_pm2_alpha(rounds / 3);
         if (chip == Chip::kPm3) test_clamp_lod();
         open_card(chip);
-        test_upload(), test_levels(), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
+        const uint32_t r = chip == Chip::kR4 ? std::min(rounds, 20u) : rounds;
+        test_upload(), test_levels(), test_2d(r), test_render_to_texture(r), test_pictures(r), test_max_lod();
     }
     printf("PERMEDIA TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);

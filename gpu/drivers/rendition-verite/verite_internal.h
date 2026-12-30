@@ -27,6 +27,8 @@ struct VeriteDev {
     uint16_t device = 0;
     uint8_t revision = 0;
     bool has_3d = false; // V2x00 with the triangle engine and the GL microcode
+    uint32_t uc_reserve = kUcReserve; // 0 on V1000 (no GL microcode reserve), kUcReserve on V2x00
+    bool is_v1000() const { return device == kDevV1000; }
     volatile uint32_t* mem = nullptr; // all of local memory; base.pixels begins behind the microcode reserve
     uint32_t vram = 0;
     uint32_t aperture = 0; // MemEndian mode of CPU accesses, chosen per screen depth
@@ -51,8 +53,21 @@ struct VeriteDev {
 extern VeriteDev g_verite;
 
 inline VeriteDev* dev_of(FbDev* self) { return reinterpret_cast<VeriteDev*>(self); }
-inline uint8_t reg8(const VeriteDev* d, uint32_t r) { return r8(d->regs, r); }
-inline uint32_t reg32(const VeriteDev* d, uint32_t r) { return r32(d->regs, r); }
+inline uint8_t reg8(const VeriteDev* d, uint32_t r) { return d->regs ? r8(d->regs, r) : io_r8(d->io_port, r); }
+inline uint16_t reg16(const VeriteDev* d, uint32_t r) { return d->regs ? r16(d->regs, r) : io_r16(d->io_port, r); }
+inline uint32_t reg32(const VeriteDev* d, uint32_t r) { return d->regs ? r32(d->regs, r) : io_r32(d->io_port, r); }
+inline void wreg8(const VeriteDev* d, uint32_t r, uint8_t v) {
+    if (d->regs) w8(d->regs, r, v);
+    else io_w8(d->io_port, r, v);
+}
+inline void wreg16(const VeriteDev* d, uint32_t r, uint16_t v) {
+    if (d->regs) w16(d->regs, r, v);
+    else io_w16(d->io_port, r, v);
+}
+inline void wreg32(const VeriteDev* d, uint32_t r, uint32_t v) {
+    if (d->regs) w32(d->regs, r, v);
+    else io_w32(d->io_port, r, v);
+}
 void sleep_ms(VeriteDev* d, uint32_t ms);
 uint64_t now_us(VeriteDev* d);
 
@@ -77,12 +92,16 @@ void verite_wait_idle(FbDev* self);
 void verite_flush(FbDev* self);
 
 // Display (verite_display.cc)
+bool pll_value(uint32_t khz, uint32_t& value, uint32_t& out_khz);
+bool v1000_pll_value(uint32_t khz, uint32_t& value, uint32_t& out_khz, bool& double_clock);
+uint32_t screen_pitch(uint32_t row, bool v1000 = false);
 bool verite_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth);
 bool verite_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync);
 bool verite_display_init(VeriteDev* d);
 
 // Local memory address of an offset gpu-srv uses
 inline uint32_t local(uint64_t off) { return static_cast<uint32_t>(off) + kUcReserve; }
+inline uint32_t local_addr(const VeriteDev* d, uint64_t off) { return static_cast<uint32_t>(off) + d->uc_reserve; }
 // The CPU's word of local memory at addr: the microcode reserve, then gpu-srv's part
 inline volatile uint32_t* word_at(VeriteDev* d, uint32_t addr) {
     return addr < kUcReserve ? d->mem + addr / 4 : d->base.pixels + (addr - kUcReserve) / 4;

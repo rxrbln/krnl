@@ -72,6 +72,10 @@ struct Verite {
     uint32_t palette[256] = {}, pal_at = 0, pal_comp = 0, pal_val = 0;
     uint32_t crtc_status_reads = 0;
 
+    // V1000 serial PLL shift register on DEVICE0 (0xc0)
+    bool is_v1000 = false;
+    uint32_t v1k_pll_shift = 0, v1k_pll_bits = 0, v1k_pll_latched = 0, v1k_pll_latches = 0;
+
     uint64_t triangles = 0, blits = 0, lists = 0, words = 0, states = 0, syncs = 0;
     std::function<bool(int, int)> dbg;
 
@@ -126,6 +130,11 @@ struct Verite {
     }
     uint32_t read(uint32_t off, uint32_t n) {
         if (off + n > 256 || off % n) return fail("register read %x", off), 0;
+        if (is_v1000 && off == 0xc0 && n == 1) {
+            if (v1k_pll_bits != 20) fail("V1000 PLL latched after %u bits, expected 20", v1k_pll_bits);
+            v1k_pll_latched = v1k_pll_shift & 0xfffffu, v1k_pll_bits = 0, ++v1k_pll_latches;
+            return 0;
+        }
         if (list) run_list();
         switch (off & ~3u) {
         case 0x48: // Debug, Status (byte 0x4a)
@@ -172,6 +181,11 @@ struct Verite {
             return;
         }
         if (off >= 0xb0 && off < 0xc0 && n == 1) return dac_write(off - 0xb0, v & 0xffu);
+        if (is_v1000 && off == 0xc0 && n == 1) {
+            v1k_pll_shift = (v1k_pll_shift << 1) | (v & 1u);
+            ++v1k_pll_bits;
+            return;
+        }
         store(off, v, n);
         if (off == V::kCrtcCtl && ddc_out) ddc_out(v);
         if (off == V::kCrtcCtl) scanout = v & 0x1000u;

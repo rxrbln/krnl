@@ -26,6 +26,8 @@ constexpr uint8_t kStatusHalted = 0x01, kStatusHeld = 0x02, kStatusPixelIdle = 0
 constexpr uint8_t kStateIr = 0x80; // StateIndex of the decode stage instruction register
 constexpr uint8_t kModeVesa = 0x01, kModeVga = 0x02, kModeDmaEn = 0x08;
 constexpr uint32_t kCrtcVideoEn = 0x1000;
+constexpr uint32_t kMemCtlDefaultRefresh = 0x330000u; // V1000 default DRAM refresh period (vmodes.c)
+constexpr uint8_t kDacClkDoubler = 0x08u;             // Bt485A DACCOMMAND3 clock doubler (V1000 > 110 MHz)
 constexpr uint32_t kFifoEntries = 31; // FIFOInFree of an empty input FIFO
 
 // Bus master command list: (address, length) pairs in a 16 KiB block, length bit 31 links, bits 23:2 words, 1:0 byte swap
@@ -96,11 +98,13 @@ constexpr int stride_code(uint32_t pitch) {
     return -1;
 }
 // Smallest pitch the engine addresses of at least row bytes, 0 if there is none
-constexpr uint32_t stride_fit(uint32_t row) {
+// On V1000, stride0 codes 5..7 do not exist (xf86-video-rendition vmodes.c width_to_stride_table)
+constexpr uint32_t stride_fit(uint32_t row, bool v1000 = false) {
     uint32_t best = 0;
     for (uint32_t c = 0; c < 0x80; ++c) {
+        if ((c & 8u) || (v1000 && (c & 7u) > 4u)) continue;
         const uint32_t p = stride_pitch(c);
-        if (!(c & 8u) && p >= row && p && (!best || p < best)) best = p;
+        if (p >= row && p && (!best || p < best)) best = p;
     }
     return best;
 }

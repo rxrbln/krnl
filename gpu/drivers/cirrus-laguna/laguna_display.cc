@@ -1,4 +1,4 @@
-// Cirrus Logic CL-GD5465 (Laguna3D): DDC, the vendor's native mode set (MODE65 path), VCLK3, tiles and FIFO, scanout flips
+// Cirrus Logic CL-GD5464 / 5464BD / 5465 (Laguna3D): DDC, native mode set, VCLK3, tiles and FIFO, scanout flips
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -24,10 +24,10 @@ uint32_t max_clock(uint32_t cpp) { return cpp == 1 ? 229100 : cpp == 2 ? 189000 
 uint8_t crr(LgDev* d, uint32_t n) { return r8(d->mmio, cr(n)); }
 void crw(LgDev* d, uint32_t n, uint32_t v) { w8(d->mmio, cr(n), static_cast<uint8_t>(v)); }
 
-// DDC: bit 7 SCL and bit 0 SDA, read-modify-write; revision 0 drives the outputs inverted
+// DDC: bit 7 SCL and bit 0 SDA, read-modify-write; 5465 revision 0 drives the outputs inverted
 void ddc_set(void* ctx, bool sda, bool scl) {
     auto* d = static_cast<LgDev*>(ctx);
-    const bool inv = d->rev == 0;
+    const bool inv = d->is_5465() && d->rev == 0;
     const uint8_t v = static_cast<uint8_t>((r8(d->mmio, kDdcOut) & ~(kDdcScl | kDdcSda)) | (scl != inv ? kDdcScl : 0u) | (sda != inv ? kDdcSda : 0u));
     w8(d->mmio, kDdcOut, v);
 }
@@ -108,6 +108,21 @@ uint32_t global_pitch(uint32_t width, uint32_t cpp) {
     return 0;
 }
 
+// Physical RDRAM byte address of aperture coordinate (x_bytes, y) in tiled mode (KMS-NOTES.md sec. 7 & 15)
+uint32_t tile_phys_addr(const LgDev* d, uint32_t x, uint32_t y) {
+    if (!d->pitch) return 0;
+    const uint32_t tw = d->pitch > 1024 ? 256u : 128u, th = 2048u / tw, tpl = d->pitch / tw;
+    const uint32_t il = 1u << d->il, xt = x / tw, yt = y / th, yr = y % th;
+    if (d->is_5465()) {
+        const uint32_t page = (yt / il) * tpl + xt;
+        const uint32_t bank = (page >> 9) * il + (xt + yt) % il;
+        return (bank << 20) + ((page & 0x1ffu) << 11) + yr * tw + (x % tw);
+    }
+    // 5464 / 5464BD tile layout (546X.DR seg3:58a-5e2)
+    const uint32_t tile = (((yt >> d->il) * tpl) << d->il) + (xt << d->il) + ((xt + yt) & (il - 1u));
+    return tile * 2048u + yr * tw + (x % tw);
+}
+
 bool lg_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth) {
     LgDev* d = dev_of(self);
     if (!(self->depths & depth_bit(depth))) return false;
@@ -129,9 +144,10 @@ bool lg_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth
     if (old_pitch && old_pitch != pitch) tex_save(d, saved);
 
     // the 256 byte tiles of the vendor's wide pitches, 128 byte tiles at 1024
-    const bool wide = pitch > 1024;
+    const bool is65 = d->is_5465(), wide = pitch > 1024;
     const uint32_t tw = wide ? 256u : 128u, tiles = pitch / tw, il = d->il;
-    const uint32_t fetch = (width * cpp + 127u) / 128u;
+    // 5465 DTTC[13:8] counts 128 byte fetches (decremented in post-step); 5464/5464BD count tiles per line
+    const uint32_t dttc_cnt = is65 ? (width * cpp + 127u) / 128u : tiles;
     const uint32_t bpp_code = cpp == 1 ? 0u : cpp == 2 ? 1u : cpp == 3 ? 2u : 3u;
     const uint32_t format = cpp == 1 ? 0x0000u : depth == 15 ? 0x1600u : cpp == 2 ? 0x1400u : cpp == 3 ? 0x2400u : 0x3400u;
     const uintptr_t mm = d->mmio;
@@ -141,7 +157,7 @@ bool lg_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth
     w32(mm, kDrawDef, r32(mm, kDrawDef) | kDrawDef5ec), w32(mm, kBitMask, ~0u), w32(mm, kDrawDef, r32(mm, kDrawDef) & ~kDrawDef5ec);
     w8(mm, kR405, 0), w16(mm, kFormat, 0);
     wait_vretrace(d);
-    w16(mm, kTileCtrl, static_cast<uint16_t>((r16(mm, kTileCtrl) & 0x00ffu) | il << 14 | 5u << 8));
+    if (is65) w16(mm, kTileCtrl, static_cast<uint16_t>((r16(mm, kTileCtrl) & 0x00ffu) | il << 14 | 5u << 8));
     w8(mm, kTile, static_cast<uint8_t>(il << 6 | 5u));
     w8(mm, kPelMask, 0xff);
     if (d->legacy.ok()) d->legacy.gr(0x06, 0x05), d->legacy.gr(0x09, 0), d->legacy.gr(0x0a, 0), d->legacy.gr(0x0b, 0);
@@ -165,29 +181,31 @@ bool lg_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth
                      (c.vtotal >> 10 & 1u) << 3 | (c.vdisplay >> 10 & 1u) << 2 | (c.vblank_start >> 10 & 1u) << 1 | (c.vsync_start >> 10 & 1u));
     crw(d, 0x0c, start >> 8), crw(d, 0x0d, start);
     // tiles, fetches and the FIFO threshold, each after a retrace
-    // DTTC bit 6 follows the tile width; at pitch 4096 the vendor sets it only for its high bandwidth modes
-    const bool b6 = wide && (pitch < 4096 || m.clock * cpp / 1000 > 330);
+    // DTTC bit 6 follows the tile width; on 5465 at pitch 4096 the vendor sets it only for high bandwidth modes
+    const bool b6 = wide && (!is65 || pitch < 4096 || m.clock * cpp / 1000 > 330);
     wait_vretrace(d);
-    w16(mm, kDttc, static_cast<uint16_t>(il << 14 | fetch << 8 | (b6 ? 0x40u : 0u) | thr));
+    w16(mm, kDttc, static_cast<uint16_t>(il << 14 | dttc_cnt << 8 | (b6 ? 0x40u : 0u) | thr));
     w8(mm, kTile, static_cast<uint8_t>(il << 6 | tiles));
     wait_vretrace(d);
-    w16(mm, kTileCtrl, static_cast<uint16_t>(il << 14 | tiles << 8 | 0x80u | (wide ? 0x40u : 0u)));
+    if (is65) w16(mm, kTileCtrl, static_cast<uint16_t>(il << 14 | tiles << 8 | 0x80u | (wide ? 0x40u : 0u)));
     w16(mm, kControl, static_cast<uint16_t>(bpp_code << 13 | (wide ? kCtlTile256 : 0u)));
     w16(mm, kFormat, static_cast<uint16_t>(r16(mm, kFormat) | format));
     wait_vretrace(d);
-    w16(mm, kDttc, static_cast<uint16_t>(il << 14 | fetch << 8 | (b6 ? 0x40u : 0u) | thr));
+    w16(mm, kDttc, static_cast<uint16_t>(il << 14 | dttc_cnt << 8 | (b6 ? 0x40u : 0u) | thr));
     if (cpp == 1) w16(mm, kFormat, static_cast<uint16_t>(r16(mm, kFormat) | 0x0100u));
     w8(mm, kR405, 0), w8(mm, kR406, 0x0f);
     const uint32_t vsc = r32(mm, kVsc) | kVscNative;
     w32(mm, kVsc2, vsc), w32(mm, kVsc, vsc);
     w32(mm, kDrawDef, r32(mm, kDrawDef) | kDrawDef5ec), w32(mm, kBitMask, ~0u), w16(mm, kR5ec, 1), w32(mm, kDrawDef, r32(mm, kDrawDef) & ~kDrawDef5ec);
-    w16(mm, kControl, static_cast<uint16_t>((r16(mm, kControl) & ~kCtlClear) | (d->rev >= 2 ? kCtlRev2 : 0u)));
-    // the 5465 post steps: one fetch less, TILECTRL bit 0, VSC bit 10
-    w16(mm, kDttc, static_cast<uint16_t>(r16(mm, kDttc) - 0x100u));
-    w16(mm, kTileCtrl, static_cast<uint16_t>(r16(mm, kTileCtrl) | 1u));
-    w32(mm, kVsc, r32(mm, kVsc) | kVscPost);
+    w16(mm, kControl, static_cast<uint16_t>((r16(mm, kControl) & ~kCtlClear) | (is65 && d->rev >= 2 ? kCtlRev2 : 0u)));
+    if (is65) {
+        // the 5465 post steps: one fetch less, TILECTRL bit 0, VSC bit 10
+        w16(mm, kDttc, static_cast<uint16_t>(r16(mm, kDttc) - 0x100u));
+        w16(mm, kTileCtrl, static_cast<uint16_t>(r16(mm, kTileCtrl) | 1u));
+        w32(mm, kVsc, r32(mm, kVsc) | kVscPost);
+    }
     load_palette(d, depth);
-    w32(mm, kEngClock, 0xc0u | (d->rev >= 2 ? 0x03000000u : 0u));
+    w32(mm, kEngClock, 0xc0u | (is65 && d->rev >= 2 ? 0x03000000u : 0u));
 
     d->pitch = pitch, d->last = 0, d->qfree = 0, d->bitmask = ~0u;
     shadow_reset(d);
@@ -204,6 +222,8 @@ bool lg_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth
 bool lg_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     LgDev* d = dev_of(self);
     if ((vram_off & 3u) || uint64_t{vram_off} + self->fb_bytes > d->vram || (d->pitch && vram_off % d->pitch)) return false;
+    // 5464 / 5464BD require 3-line Y steps at 24 bpp (KMS-NOTES.md sec. 8 & 15)
+    if (!d->is_5465() && self->bpp == 24 && d->pitch && (vram_off / d->pitch) % 3u != 0) return false;
     const uint64_t start = now_us(d);
     while (r32(d->mmio, kEngStatus) & kEsFlip) {
         if (!d->ring || now_us(d) - start > 100000) break;

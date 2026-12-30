@@ -1,8 +1,9 @@
-// Cirrus Logic CL-GD5465 (Laguna3D): registers of the display, the BitBLT engine and the 3D engine
+// Cirrus Logic CL-GD5464 / 5464BD / 5465 (Laguna3D): registers of the display, the BitBLT engine and the 3D engine
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// From the mesa-remeber notes docs/cl-gd5465/{KMS,2D,3D}-NOTES.md: offsets in the MMIO BAR (BAR1 of the 5465 and 5464BD).
+// From the mesa-remeber notes docs/cl-gd5465/{KMS,2D,3D}-NOTES.md: offsets in the MMIO BAR
+// (BAR0 on 5464, BAR1 on 5464BD and 5465).
 
 #pragma once
 
@@ -10,12 +11,12 @@
 
 namespace fb::laguna {
 
-constexpr uint16_t kPciVendCirrus = 0x1013, kDev5464 = 0x00d4, kDev5464Bd = 0x00d5, kDev5465 = 0x00d6;
-constexpr uint32_t kMmioSize = 0xa000;
+constexpr uint16_t kPciVendCirrus = 0x1013, kDev5462 = 0x00d0, kDev5464 = 0x00d4, kDev5464Bd = 0x00d5, kDev5465 = 0x00d6;
+constexpr uint32_t kMmioSize5464 = 0x8000, kMmioSize = 0xa000;
 
 // Display: CRTC index n at n * 4, value in byte 0
 constexpr uint32_t cr(uint32_t n) { return n * 4; }
-constexpr uint32_t kMisc = 0x80, kSr0e = 0x84, kSr1e = 0x88;
+constexpr uint32_t kMisc = 0x80, kSr0e = 0x84, kSr1e = 0x88, kBclk5464 = 0x8c;
 constexpr uint32_t kPelMask = 0xa0, kPalRa = 0xa4, kPalWa = 0xa8, kPalData = 0xac, kPalState = 0xb0;
 constexpr uint32_t kPalDacOff = 0x80, kPalCursor = 0x08;
 constexpr uint32_t kFormat = 0xc0;
@@ -23,7 +24,7 @@ constexpr uint32_t kCurXy = 0xe0, kCurPreset = 0xe4, kCurCtl = 0xe6, kCurAddr = 
 constexpr uint32_t kDttc = 0xea;
 constexpr uint32_t kRif = 0x200; // bits 2:0 memory MB - 1
 constexpr uint32_t kDdcOut = 0x280, kDdcIn = 0x281, kDdcScl = 0x80, kDdcSda = 0x01;
-constexpr uint32_t kTileCtrl = 0x2c4;
+constexpr uint32_t kBclk5465 = 0x2c0, kTileCtrl = 0x2c4; // 5465 only
 constexpr uint32_t kVsc2 = 0x3f4, kVsc = 0x3fc, kVscNative = 1u << 28, kVscPost = 0x400;
 constexpr uint32_t kCfgRev = 0x308; // mirror of the PCI revision
 

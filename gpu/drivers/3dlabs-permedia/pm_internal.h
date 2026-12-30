@@ -1,4 +1,4 @@
-// 3Dlabs Permedia 2 / 2v / 3 driver: device state shared by its parts
+// 3Dlabs Permedia 2 / 2v / 3 / GLINT R4 driver: device state shared by its parts
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -16,7 +16,7 @@ namespace fb::pm {
 namespace pipe = gpu::pipe;
 using abi::PipeFmt;
 
-enum class Chip : uint8_t { kPm2, kPm2v, kPm3 };
+enum class Chip : uint8_t { kPm2, kPm2v, kPm3, kR4 };
 
 // Video timing and RAMDAC values of a mode, computed without the hardware (pm_display.cc)
 struct VideoRegs {
@@ -114,13 +114,15 @@ struct PmDev {
 extern PmDev g_pm;
 inline PmDev* dev_of(FbDev* f) { return reinterpret_cast<PmDev*>(f); }
 inline const PmDev* dev_of(const FbDev* f) { return reinterpret_cast<const PmDev*>(f); }
-inline bool is_pm3(const PmDev* d) { return d->chip == Chip::kPm3; }
+inline bool is_pm3_chip(Chip c) { return c == Chip::kPm3 || c == Chip::kR4; }
+inline bool is_pm3(const PmDev* d) { return is_pm3_chip(d->chip); }
 
 // Commands of the next batch: room for n words, then the writes
 inline bool room(PmDev* d, uint32_t n) { return glint::ring_room(d->ring, n); }
 inline void reg(PmDev* d, uint32_t tag, uint32_t v) { glint::ring_reg(d->ring, tag, v); }
 
 // driver.cc
+Chip chip_of_device(uint16_t device);
 void emit_reset(PmDev* d);
 void pm_wait_idle(FbDev* self);
 bool pm_flush_wait(PmDev* d);
@@ -131,6 +133,7 @@ uint32_t max_clock(Chip chip);
 uint32_t tvp_pll(uint32_t khz, uint32_t ref, uint8_t& m, uint8_t& n, uint8_t& p);
 uint32_t pm2v_pll(uint32_t khz, uint32_t ref, uint8_t& pre, uint8_t& fb, uint8_t& post);
 uint32_t pm3_pll(uint32_t khz, uint32_t ref, uint8_t& pre, uint8_t& fb, uint8_t& post);
+uint32_t pm4_pll(uint32_t khz, uint32_t ref, uint8_t& pre, uint8_t& fb, uint8_t& post);
 bool pm_hw_set_mode(FbDev* self, uint32_t w, uint32_t h, uint32_t depth);
 bool pm_hw_set_scanout(FbDev* self, uint32_t off, bool vsync);
 bool pm_hw_scanout_pending(FbDev* self);

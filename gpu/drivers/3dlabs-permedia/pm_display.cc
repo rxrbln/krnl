@@ -1,4 +1,4 @@
-// 3Dlabs Permedia 2 / 2v / 3: video timing, TI TVP4020 and RD RAMDACs, PLLs, DDC, cursor and flips
+// 3Dlabs Permedia 2 / 2v / 3 / GLINT R4: video timing, TI TVP4020 and RD RAMDACs, PLLs, DDC, cursor and flips
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -30,7 +30,7 @@ uint8_t rd_index_read(const PmDev* d, uint32_t idx) {
 
 // Shiftbpp of the X driver: pixels to units of the video unit, which moves 32 (Permedia 2) or 128 bits a clock
 uint32_t shift_bpp(Chip chip, uint32_t bpp, uint32_t v) {
-    const uint32_t lba = chip == Chip::kPm3 ? 4 : 2;
+    const uint32_t lba = is_pm3_chip(chip) ? 4 : 2;
     switch (bpp) {
         case 8: return v >> lba;
         case 16: return v >> (lba - 1);
@@ -70,7 +70,7 @@ void sleep_1ms(const PmDev* d) {
 
 } // namespace
 
-uint32_t max_clock(Chip chip) { return chip == Chip::kPm3 ? 300000u : 230000u; }
+uint32_t max_clock(Chip chip) { return is_pm3_chip(chip) ? 300000u : 230000u; }
 
 // The TVP4020 PLL (X driver pm2_dac.c): f = ref * m / n within the VCO range, clock = f >> p
 uint32_t tvp_pll(uint32_t khz, uint32_t ref, uint8_t& m, uint8_t& n, uint8_t& p) {
@@ -120,15 +120,38 @@ uint32_t pm3_pll(uint32_t khz, uint32_t ref, uint8_t& pre, uint8_t& fb, uint8_t&
     return static_cast<uint32_t>(best / 10);
 }
 
-// Bytes of a screen row: Permedia 2 rows need partial products for the 3D engine, Permedia 3 rows any 32 pixels
+// The P4RD PLL of Permedia 4 / GLINT R4 (xf86-video-glint pm3_dac.c PM4DAC_CalculateClock, R4 PG sec. 5.2.6.5):
+// fVCO = (ref * feedback) / (prescale + 1) in 200..400 MHz, clock = fVCO >> post (1 <= pre <= 12, 24 <= fb <= 80, 0 <= post <= 3)
+uint32_t pm4_pll(uint32_t khz, uint32_t ref, uint8_t& pre, uint8_t& fb, uint8_t& post) {
+    constexpr uint64_t kMinVco = 200000, kMaxVco = 400000;
+    uint64_t lowest = 10000, best = 0;
+    uint8_t best_m = 0xff;
+    for (uint32_t p = 0; p <= 3; ++p) {
+        const uint64_t shift = uint64_t{1} << p;
+        for (uint32_t m = 1; m <= 12; ++m) {
+            uint64_t n = (m + 1) * shift * khz / ref;
+            if (n < 24 || n > 80) continue;
+            for (uint32_t loop = n == 80 ? 1 : 2; loop-- > 0; ++n) {
+                const uint64_t vco = uint64_t{ref} * n / (m + 1);
+                if (vco < kMinVco || vco > kMaxVco) continue;
+                const uint64_t c = vco >> p, e = c > khz ? c - khz : khz - c;
+                if (e < lowest || (e == lowest && m < best_m))
+                    lowest = e, best = c, best_m = static_cast<uint8_t>(m), pre = static_cast<uint8_t>(m), fb = static_cast<uint8_t>(n), post = static_cast<uint8_t>(p);
+            }
+        }
+    }
+    return static_cast<uint32_t>(best);
+}
+
+// Bytes of a screen row: Permedia 2 rows need partial products for the 3D engine, Permedia 3 / R4 rows any 32 pixels
 uint32_t screen_pitch(Chip chip, uint32_t w, uint32_t bpp) {
-    const uint32_t px = chip == Chip::kPm3 ? (w + 31) & ~31u : glint::pp_width(w);
+    const uint32_t px = is_pm3_chip(chip) ? (w + 31) & ~31u : glint::pp_width(w);
     return px ? px * (bpp / 8) : 0;
 }
 
 bool video_regs(Chip chip, uint32_t ref, const modes::ModeTiming& m, uint32_t depth, uint32_t pitch, VideoRegs& v) {
     const uint32_t bpp = depth_bpp(depth);
-    if (chip == Chip::kPm3 && bpp == 24) return false; // its video unit has 8, 16 and 32 bits per pixel
+    if (is_pm3_chip(chip) && bpp == 24) return false; // its video unit has 8, 16 and 32 bits per pixel
     const uint32_t px = pitch / (bpp / 8);
     const uint32_t hs = m.hsync_start - m.hdisplay, hw = m.hsync_end - m.hsync_start, vs = m.vsync_start - m.vdisplay,
                    vw = m.vsync_end - m.vsync_start;
@@ -138,11 +161,12 @@ bool video_regs(Chip chip, uint32_t ref, const modes::ModeTiming& m, uint32_t de
     v.htotal = sh(m.htotal), v.hs_end = sh(hs + hw), v.hs_start = sh(hs), v.hb_end = sh(m.htotal - m.hdisplay);
     v.vb_end = m.vtotal - m.vdisplay;
     v.video_control = kVideoEnable | 1u << 3 | 1u << 5; // syncs active high here, the RAMDAC inverts them
-    if (chip == Chip::kPm3) {
+    if (is_pm3_chip(chip)) {
         v.htotal -= 1, v.hg_end = v.hb_end, v.stride = sh(px);
         v.vtotal = m.vtotal - 1, v.vs_end = vs + vw - 1, v.vs_start = vs - 1;
         v.video_control |= (bpp == 8 ? 0u : bpp == 16 ? 1u : 2u) << 19;
-        v.clock = pm3_pll(m.clock, ref, v.pll[0], v.pll[1], v.pll[2]);
+        v.clock = chip == Chip::kR4 ? pm4_pll(m.clock, ref, v.pll[0], v.pll[1], v.pll[2])
+                                    : pm3_pll(m.clock, ref, v.pll[0], v.pll[1], v.pll[2]);
     } else {
         v.stride = sh(px >> 1);
         // the RAMDAC takes 64 bits a clock, the horizontal timings halve

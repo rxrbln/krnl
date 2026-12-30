@@ -90,6 +90,7 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVend3dfx,   abi::kPciDev3dfxVoodoo3,     probe_3dfx_voodoo_pci},
     {abi::kPciVend3dfx,   abi::kPciDev3dfxVoodoo4,     probe_3dfx_voodoo_pci},
     {abi::kPciVend3dfx,   abi::kPciDev3dfxVoodoo5,     probe_3dfx_voodoo_pci},
+    {abi::kPciVendRendition, abi::kPciDevRenditionV1000, probe_rendition_verite_pci},
     {abi::kPciVendRendition, abi::kPciDevRenditionV2x00, probe_rendition_verite_pci},
     {abi::kPciVendNvidia, abi::kPciDevNv1_0008, probe_nv_nv1_pci},
     {abi::kPciVendNvidia, abi::kPciDevNv1_0009, probe_nv_nv1_pci},
@@ -146,6 +147,9 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVend3dlabs, abi::kPciDev3dlabsPermedia2,  probe_3dlabs_permedia_pci},
     {abi::kPciVend3dlabs, abi::kPciDev3dlabsPermedia2v, probe_3dlabs_permedia_pci},
     {abi::kPciVend3dlabs, abi::kPciDev3dlabsPermedia3,  probe_3dlabs_permedia_pci},
+    {abi::kPciVend3dlabs, abi::kPciDev3dlabsPermedia4,  probe_3dlabs_permedia_pci},
+    {abi::kPciVend3dlabs, abi::kPciDev3dlabsGlintR4,    probe_3dlabs_permedia_pci},
+    {abi::kPciVend3dlabs, abi::kPciDev3dlabsGlintR4Alt, probe_3dlabs_permedia_pci},
     {abi::kPciVendTi,     abi::kPciDevTiPermedia2,      probe_3dlabs_permedia_pci},
     {abi::kPciVend3dlabs, abi::kPciDev3dlabsGamma,      probe_3dlabs_glint_pci},
     {abi::kPciVend3dlabs, abi::kPciDev3dlabsGlintDelta, probe_3dlabs_glint_pci},
@@ -327,8 +331,10 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {0x1023u, 0x9750u, probe_trident_3dimage_pci}, {0x1023u, 0x9850u, probe_trident_3dimage_pci},
     {abi::kPciVendHp,     abi::kPciDevHpVisfx,     probe_hp_visfx_pci},
     {abi::kPciVendDec, abi::kPciDevDecTga, probe_dec_tga_pci}, {abi::kPciVendDec, abi::kPciDevDecTga2, probe_dec_tga_pci},
-    // Cirrus Logic CL-GD5465 (Laguna3D)
-    {0x1013u, 0x00d6u, probe_cirrus_laguna_pci},
+    // Cirrus Logic CL-GD5464 / 5464BD / 5465 (Laguna3D)
+    {abi::kPciVendCirrus, abi::kPciDevCirrus5464,   probe_cirrus_laguna_pci},
+    {abi::kPciVendCirrus, abi::kPciDevCirrus5464Bd, probe_cirrus_laguna_pci},
+    {abi::kPciVendCirrus, abi::kPciDevCirrus5465,   probe_cirrus_laguna_pci},
     // Silicon Motion Lynx3DM / Lynx3DM+ (SM720), Lynx3D (SM820)
     {0x126fu, 0x0720u, probe_smi_lynx3d_pci}, {0x126fu, 0x0820u, probe_smi_lynx3d_pci},
 };
@@ -391,6 +397,8 @@ FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoR
     if (probe == probe_nv_nv1_pci) q.aux[1] = 0u; // NV1 BAR0: registers, channel FIFO and VRAM in one, uncached
     if (probe == probe_powervr_kyro_pci) q.aux[1] = 1u; // KYRO BAR0 VRAM, BAR1 registers
     if (probe == probe_intel_i740_pci) q.aux[1] = 1u; // i740 BAR0 local memory, BAR1 registers
+    if (probe == probe_cirrus_laguna_pci) q.aux[1] = (pnv_dev == abi::kPciDevCirrus5464) ? (1u << 1) : 1u; // 5464: BAR0 MMIO / BAR1 FB; 5464BD & 5465: BAR0 FB / BAR1 MMIO
+    if (probe == probe_rendition_verite_pci) q.aux[1] = 1u; // BAR0 local memory, BAR2 MMIO registers
     const auto pid = static_cast<uint32_t>(usr::ring_call(ring, usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 0, 108)));
     // Fails when another process drives the function. Its owner keeps bus mastering when an earlier driver ends late.
     if (usr::pci_bind(ring, ln, "gpu-srv", pid) < 0) return nullptr;

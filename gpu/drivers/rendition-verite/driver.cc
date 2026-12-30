@@ -26,20 +26,20 @@ bool poll8(VeriteDev* d, uint32_t r, uint8_t mask, uint8_t want) {
     return false;
 }
 
-void dbg_set(VeriteDev* d, uint8_t set, uint8_t clear) { w8(d->regs, kDebug, static_cast<uint8_t>((reg8(d, kDebug) & ~clear) | set)); }
+void dbg_set(VeriteDev* d, uint8_t set, uint8_t clear) { wreg8(d, kDebug, static_cast<uint8_t>((reg8(d, kDebug) & ~clear) | set)); }
 
 // One instruction through the decode stage of the held RISC
 bool force(VeriteDev* d, uint32_t ins) {
     const uint8_t si = reg8(d, kStateIndex);
-    w8(d->regs, kStateIndex, kStateIr);
-    w32(d->regs, kStateData, ins);
+    wreg8(d, kStateIndex, kStateIr);
+    wreg32(d, kStateData, ins);
     bool ok = false;
     for (uint32_t i = 0; i < kPollMax && !ok; ++i) ok = reg32(d, kStateData) == ins;
     if (ok) {
         dbg_set(d, kDebugHoldRisc | kDebugStepRisc, 0);
         ok = poll8(d, kDebug, kDebugHoldRisc | kDebugStepRisc, kDebugHoldRisc);
     }
-    w8(d->regs, kStateIndex, si);
+    wreg8(d, kStateIndex, si);
     return ok;
 }
 
@@ -103,11 +103,11 @@ void lockup(VeriteDev* d, const char* why) {
     ++d->lockups;
     if (d->ring)
         usr::KlogLine(*d->ring).s("[verite] engine lockup (").s(why).s("): status ").x(reg8(d, kStatus), 2).s(" fifo free ")
-            .u(reg8(d, kFifoInFree) & 0x1fu).s(" intr ").x(r16(d->regs, kIntr), 4).s(" cmdptr ").x(reg32(d, kDmaCmdPtr));
+            .u(reg8(d, kFifoInFree) & 0x1fu).s(" intr ").x(reg16(d, kIntr), 4).s(" cmdptr ").x(reg32(d, kDmaCmdPtr));
     // A stuck engine with display fetch running keeps the memory controller busy: video off for the reset and the reload
-    w32(d->regs, kCrtcCtl, reg32(d, kCrtcCtl) & ~kCrtcVideoEn);
+    wreg32(d, kCrtcCtl, reg32(d, kCrtcCtl) & ~kCrtcVideoEn);
     risc_hold(d);
-    w8(d->regs, kMode, static_cast<uint8_t>(reg8(d, kMode) & ~kModeDmaEn));
+    wreg8(d, kMode, static_cast<uint8_t>(reg8(d, kMode) & ~kModeDmaEn));
     dbg_set(d, kDebugSoftReset, 0);
     sleep_ms(d, 1);
     dbg_set(d, kDebugHoldRisc, kDebugSoftReset);
@@ -117,7 +117,7 @@ void lockup(VeriteDev* d, const char* why) {
         d->dead = d->base.hw_lost = true;
         if (d->ring) usr::KlogLine(*d->ring).s("[verite] microcode did not start again, drawing disabled");
     }
-    w32(d->regs, kCrtcCtl, reg32(d, kCrtcCtl) | kCrtcVideoEn);
+    wreg32(d, kCrtcCtl, reg32(d, kCrtcCtl) | kCrtcVideoEn);
 }
 
 // The list that runs was fetched completely: DMACmdPtr bit 0 clears (as the vendor driver waits)
@@ -125,7 +125,7 @@ bool dma_wait(VeriteDev* d) {
     if (!d->dma_running) return true;
     const uint64_t start = now_us(d);
     for (uint32_t polls = 0; reg32(d, kDmaCmdPtr) & 1u; ++polls) {
-        if (r16(d->regs, kIntr) & kIntrDmaErr) return lockup(d, "DMA error"), false;
+        if (reg16(d, kIntr) & kIntrDmaErr) return lockup(d, "DMA error"), false;
         if (polls < kSpinPolls) continue;
         if (!d->ring || now_us(d) - start > kLockupUs) return lockup(d, "DMA"), false;
         sleep_ms(d, 1);
@@ -193,14 +193,14 @@ uint32_t aperture_for(uint32_t cpp) {
 void set_aperture(VeriteDev* d, uint32_t m) {
     (void)d->mem[0];
     d->aperture = m;
-    w8(d->regs, kMemEndian, static_cast<uint8_t>(m));
+    wreg8(d, kMemEndian, static_cast<uint8_t>(m));
 }
 
 // Held once the pixel, triangle and fill engines idle; a RISC that does not stop is reset (the memory setup stays)
 bool risc_hold(VeriteDev* d) {
     dbg_set(d, kDebugHoldRisc, 0);
     if (poll8(d, kStatus, kStatusHeld, kStatusHeld)) return true;
-    w8(d->regs, kMode, static_cast<uint8_t>(reg8(d, kMode) & ~kModeDmaEn));
+    wreg8(d, kMode, static_cast<uint8_t>(reg8(d, kMode) & ~kModeDmaEn));
     dbg_set(d, kDebugSoftReset | kDebugHoldRisc, 0);
     sleep_ms(d, 1);
     dbg_set(d, kDebugHoldRisc, kDebugSoftReset);
@@ -213,7 +213,7 @@ bool risc_hold(VeriteDev* d) {
 bool ucode_install(VeriteDev* d, const uint8_t* img, size_t len) {
     d->uc_running = false;
     if (!img || !d->has_3d || !risc_hold(d)) return false;
-    w8(d->regs, kMode, static_cast<uint8_t>(reg8(d, kMode) & ~kModeDmaEn));
+    wreg8(d, kMode, static_cast<uint8_t>(reg8(d, kMode) & ~kModeDmaEn));
     const uint32_t entry = elf_load(d, img, len);
     if (!entry) return false;
     vram_w(d, kUcHalt, kOpHalt << 24 | 0x42);
@@ -223,8 +223,8 @@ bool ucode_install(VeriteDev* d, const uint8_t* img, size_t len) {
               write_rf(d, kRiscRa, kUcHalt) && force(d, 0) && force(d, 0) && force(d, 0) && force(d, kOpJmp << 24 | entry >> 2) &&
               force(d, 0);
     if (!ok) return false;
-    w16(d->regs, kIntr, kIntrHalt | kIntrFifoErr | kIntrDmaErr);
-    w8(d->regs, kLowWaterMark, 15); // the bus master asks for the next burst at 16 free entries
+    wreg16(d, kIntr, kIntrHalt | kIntrFifoErr | kIntrDmaErr);
+    wreg8(d, kLowWaterMark, 15); // the bus master asks for the next burst at 16 free entries
     dbg_set(d, 0, kDebugHoldRisc);
     if (!poll8(d, kStatus, kStatusInStall | kStatusHalted, kStatusInStall)) {
         if (d->ring) usr::KlogLine(*d->ring).s("[verite] microcode did not start, status ").x(reg8(d, kStatus), 2);
@@ -287,8 +287,8 @@ void list_kick(VeriteDev* d) {
     pairs[2] = 0;
     pairs[3] = abi::cpu_to_le32(kDmaLink); // a link to nothing ends the chain
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    w8(d->regs, kMode, static_cast<uint8_t>(reg8(d, kMode) | kModeDmaEn));
-    w32(d->regs, kDmaCmdPtr, d->dma_pa);
+    wreg8(d, kMode, static_cast<uint8_t>(reg8(d, kMode) | kModeDmaEn));
+    wreg32(d, kDmaCmdPtr, d->dma_pa);
     d->dma_running = true;
     d->half ^= 1u;
     ++d->lists, d->list_words += n;
@@ -324,41 +324,61 @@ using namespace verite;
 
 FbDev* probe_rendition_verite_pci(abi::IoRing& ring, const abi::PciDevInfo& p) {
     // V2x00: BAR0 local memory, BAR1 I/O, BAR2 FIFO windows and registers
+    // V1000: BAR0 local memory, BAR1 256-byte I/O registers (BAR2 MMIO if present)
+    if (p.device != kDevV1000 && p.device != kDevV2x00) return nullptr;
+    const bool v1000 = p.device == kDevV1000;
     const uintptr_t fb_va = abi::pci_bar_va(p, 0), mmio = abi::pci_bar_va(p, 2);
-    if (p.device != kDevV2x00 || !fb_va || !mmio || p.bar[2].map_size < kMmioSize) return nullptr;
+    const bool has_mmio = mmio != 0 && p.bar[2].map_size >= kMmioSize;
+    uint16_t io_port = 0;
+    for (uint32_t i = 0; i < abi::kPciNumBars; ++i)
+        if (abi::pci_bar_is_io(p, i)) io_port = abi::pci_bar_port(p, i);
+    if (!fb_va) return nullptr;
+    if (!v1000 && !has_mmio) return nullptr;
+    if (v1000 && !has_mmio && (!kHasPortIo || !io_port)) return nullptr;
+
     VeriteDev& d = g_verite;
     d = VeriteDev{};
-    d.ring = &ring, d.regs = mmio + kRegBase, d.fifo_out = mmio + kFifoSwapB3B0, d.device = p.device, d.revision = p.rev;
-    d.has_3d = true;
-    d.base.name = "rendition-verite";
+    d.ring = &ring, d.device = p.device, d.revision = p.rev, d.io_port = io_port;
+    if (has_mmio) d.regs = mmio + kRegBase, d.fifo_out = mmio + kFifoSwapB3B0;
+    d.has_3d = !v1000;
+    d.uc_reserve = d.has_3d ? kUcReserve : 0u;
+    d.base.name = v1000 ? "rendition-v1000" : "rendition-verite";
     d.mem = reinterpret_cast<volatile uint32_t*>(fb_va);
-    for (uint32_t i = 0; i < abi::kPciNumBars; ++i)
-        if (abi::pci_bar_is_io(p, i)) d.io_port = abi::pci_bar_port(p, i);
     d.vram = probe_vram(&d, p.bar[0].map_size);
     if (d.vram < 2u << 20) return nullptr;
-    // gpu-srv sees local memory from behind the microcode reserve: v2000gl.uc is linked at 0x8000
-    d.base.pixels = d.mem + kUcReserve / 4;
-    usr::KlogLine(ring).s("[verite] V2x00 rev ").u(d.revision).s(", ").u(d.vram >> 20).s(" MB");
+    // V2x00: gpu-srv sees local memory from behind the microcode reserve (v2000gl.uc is linked at 0x8000)
+    // V1000: no GL microcode loaded, all local memory is available to gpu-srv
+    d.base.pixels = d.mem + d.uc_reserve / 4;
+    usr::KlogLine(ring).s("[verite] ").s(v1000 ? "V1000" : "V2x00").s(" rev ").u(d.revision).s(", ").u(d.vram >> 20).s(" MB")
+        .s(v1000 && !has_mmio ? " (I/O BAR1)" : "");
 
-    // Command lists from system memory below 4 GiB; without them the engine stays unused
-    uint64_t pa = 0, va = 0;
-    const uint32_t total = 2 * kDmaPairBlock + 2 * kDmaBufBytes;
-    abi::Sqe sq = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, total, 0, 131);
-    sq.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    sq.aux[1] = reinterpret_cast<uintptr_t>(&va);
-    if (usr::ring_call(ring, sq) == 0 && pa && va && pa + total <= 0xffffffffull) {
-        const uint32_t skip = static_cast<uint32_t>(-pa & (kDmaPairBlock - 1)); // the pair block on its 16 KiB boundary
-        d.dma_va = static_cast<uintptr_t>(va) + skip, d.dma_pa = static_cast<uint32_t>(pa) + skip;
+    // Command lists from system memory below 4 GiB (V2x00 only; V1000 has no triangle engine / v1000gl.uc path)
+    if (d.has_3d) {
+        uint64_t pa = 0, va = 0;
+        const uint32_t total = 2 * kDmaPairBlock + 2 * kDmaBufBytes;
+        abi::Sqe sq = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, total, 0, 131);
+        sq.aux[0] = reinterpret_cast<uintptr_t>(&pa);
+        sq.aux[1] = reinterpret_cast<uintptr_t>(&va);
+        if (usr::ring_call(ring, sq) == 0 && pa && va && pa + total <= 0xffffffffull) {
+            const uint32_t skip = static_cast<uint32_t>(-pa & (kDmaPairBlock - 1)); // the pair block on its 16 KiB boundary
+            d.dma_va = static_cast<uintptr_t>(va) + skip, d.dma_pa = static_cast<uint32_t>(pa) + skip;
+        }
     }
 
-    d.base.vram_bytes = d.vram - kUcReserve;
+    d.base.vram_bytes = d.vram - d.uc_reserve;
     d.base.hw_present = true;
     d.base.hw_status = hw_status;
     d.base.hw_flush = verite_flush, d.base.hw_wait_idle = verite_wait_idle;
     d.base.hw_set_mode = verite_hw_set_mode, d.base.hw_set_scanout = verite_hw_set_scanout;
     d.base.scanout_align = 4096;
-    d.base.depths = kDepth8 | kDepth15 | kDepth16 | kDepth32; // ScrnFmt has no packed 24 bit pixels
+    // V1000 supports 8/16/32 bpp (xf86-video-rendition rejects 15 bpp on V1000); V2x00 adds 15 bpp; neither has packed 24 bpp
+    d.base.depths = v1000 ? (kDepth8 | kDepth16 | kDepth32) : (kDepth8 | kDepth15 | kDepth16 | kDepth32);
     if (!verite_display_init(&d)) return nullptr;
+
+    if (!d.has_3d) {
+        usr::KlogLine(ring).s("[verite] V1000 display-only mode (no V1000 3D microcode)");
+        return &d.base;
+    }
 
     fw::Reader rd(ring);
     uint8_t* img = nullptr;

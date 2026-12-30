@@ -1,4 +1,4 @@
-// Cirrus Logic CL-GD5465 (Laguna3D): probe, the 3D data port, the BitBLT queue, idle and lockups
+// Cirrus Logic CL-GD5464 / 5464BD / 5465 (Laguna3D): probe, the 3D data port, the BitBLT queue, idle and lockups
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -47,6 +47,22 @@ void lockup(LgDev* d, const char* what) {
 }
 
 } // namespace
+
+bool supported_device(uint16_t device) {
+    return device == kDev5464 || device == kDev5464Bd || device == kDev5465;
+}
+
+// 5464 (00d4): BAR0 = MMIO (32 KiB), BAR1 = FB; 5464BD (00d5) & 5465 (00d6): BAR0 = FB, BAR1 = MMIO
+void bar_indices(uint16_t device, uint32_t& fb_bar, uint32_t& mmio_bar) {
+    if (device == kDev5464) fb_bar = 1u, mmio_bar = 0u;
+    else fb_bar = 0u, mmio_bar = 1u;
+}
+
+uint32_t min_mmio_size(uint16_t device) { return device == kDev5465 ? kMmioSize : kMmioSize5464; }
+
+const char* chip_name(uint16_t device) {
+    return device == kDev5464 ? "CL-GD5464" : device == kDev5464Bd ? "CL-GD5464BD" : "CL-GD5465";
+}
 
 void sleep_ms(LgDev* d, uint32_t ms) {
     if (d->ring) usr::sleep_ms(*d->ring, ms);
@@ -148,24 +164,26 @@ namespace fb {
 using namespace laguna;
 
 FbDev* probe_cirrus_laguna_pci(abi::IoRing& ring, const abi::PciDevInfo& p) {
-    // 5465: BAR0 the tiled frame buffer, BAR1 the registers; the 5462 has no 3D engine, the 5464 other tiles (not ported)
-    if (p.device != kDev5465) {
-        usr::KlogLine(ring).s("[laguna] device ").x(p.device, 4).s(" not supported, only the CL-GD5465");
+    // 5464: BAR0 MMIO / BAR1 FB; 5464BD & 5465: BAR0 FB / BAR1 MMIO; 5462 has no 3D engine
+    if (!supported_device(p.device)) {
+        usr::KlogLine(ring).s("[laguna] device ").x(p.device, 4).s(" not supported");
         return nullptr;
     }
-    const uintptr_t fb_va = abi::pci_bar_va(p, 0), mmio = abi::pci_bar_va(p, 1);
-    if (!fb_va || !mmio || p.bar[1].map_size < kMmioSize) return nullptr;
+    uint32_t fb_bar = 0, mmio_bar = 1;
+    bar_indices(p.device, fb_bar, mmio_bar);
+    const uintptr_t fb_va = abi::pci_bar_va(p, fb_bar), mmio = abi::pci_bar_va(p, mmio_bar);
+    if (!fb_va || !mmio || p.bar[mmio_bar].map_size < min_mmio_size(p.device)) return nullptr;
     LgDev& d = g_lg;
     d = LgDev{};
     d.ring = &ring, d.mmio = mmio, d.device = p.device, d.rev = p.rev, d.base.name = "cirrus-laguna";
     d.vram = ((r16(mmio, kRif) & 7u) + 1u) << 20;
-    if (p.bar[0].map_size < d.vram) d.vram = static_cast<uint32_t>(p.bar[0].map_size);
+    if (p.bar[fb_bar].map_size < d.vram) d.vram = static_cast<uint32_t>(p.bar[fb_bar].map_size);
     if (d.vram < 2u << 20) return nullptr;
     const uint32_t mb = d.vram >> 20;
     d.il = mb == 2 || mb == 6 ? 1u : mb == 4 || mb == 8 ? 2u : 0u; // 1, 2 or 4 way (546X.DR table DS:0xA110)
-    usr::KlogLine(ring).s("[laguna] CL-GD5465 revision ").u(d.rev).s(", ").u(mb).s(" MB RDRAM, ").u(1u << d.il).s("-way interleave");
+    usr::KlogLine(ring).s("[laguna] ").s(chip_name(d.device)).s(" revision ").u(d.rev).s(", ").u(mb).s(" MB RDRAM, ").u(1u << d.il).s("-way interleave");
 
-    w32(mmio, kEngClock, 0xc0u | (d.rev >= 2 ? 0x03000000u : 0u)); // D3D HAL HardwareInit
+    w32(mmio, kEngClock, 0xc0u | (d.is_5465() && d.rev >= 2 ? 0x03000000u : 0u)); // D3D HAL HardwareInit
     d.base.pixels = reinterpret_cast<volatile uint32_t*>(fb_va);
     d.base.vram_bytes = d.vram;
     d.base.hw_present = d.base.hw_2d_accel = d.base.hw_3d_accel = true;

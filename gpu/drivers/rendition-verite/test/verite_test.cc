@@ -26,10 +26,12 @@ static emu::DdcSlave g_ddc; // the monitor on the DDC lines
 
 namespace {
 constexpr uintptr_t kRegs = 0x40000 + fb::kRegBase, kFifoOut = 0x40000 + fb::kFifoSwapB3B0;
+constexpr uint16_t kIoPort = 0xec00;
 constexpr uint32_t kDmaPa = 0x00400000; // bus address of the test's DMA memory
 std::vector<uint8_t> g_dma;
 uint8_t* g_dma_va = nullptr;
 std::vector<uint32_t>* g_dump = nullptr; // the words of every list
+uint64_t g_io_ops = 0;
 } // namespace
 
 namespace fb::verite {
@@ -42,12 +44,28 @@ void mmio_write(uintptr_t base, uint32_t off, uint32_t v, uint32_t n) {
     if (base != kRegs) return (void)check(false, "store of %x to %lx (CPU FIFO stores lock the card up)", v, static_cast<unsigned long>(base + off));
     g_emu.write(off, v, n);
 }
+uint32_t port_read(uint16_t base, uint32_t off, uint32_t n) {
+    if (base != kIoPort) return check(false, "port read %x+%x", base, off), 0u;
+    ++g_io_ops;
+    return g_emu.read(off, n);
+}
+void port_write(uint16_t base, uint32_t off, uint32_t v, uint32_t n) {
+    if (base != kIoPort) return (void)check(false, "port write %x+%x", base, off);
+    ++g_io_ops;
+    g_emu.write(off, v, n);
+}
 uint8_t r8(uintptr_t base, uint32_t off) { return static_cast<uint8_t>(mmio_read(base, off, 1)); }
 uint16_t r16(uintptr_t base, uint32_t off) { return static_cast<uint16_t>(mmio_read(base, off, 2)); }
 uint32_t r32(uintptr_t base, uint32_t off) { return mmio_read(base, off, 4); }
 void w8(uintptr_t base, uint32_t off, uint8_t v) { mmio_write(base, off, v, 1); }
 void w16(uintptr_t base, uint32_t off, uint16_t v) { mmio_write(base, off, v, 2); }
 void w32(uintptr_t base, uint32_t off, uint32_t v) { mmio_write(base, off, v, 4); }
+uint8_t io_r8(uint16_t base, uint32_t off) { return static_cast<uint8_t>(port_read(base, off, 1)); }
+uint16_t io_r16(uint16_t base, uint32_t off) { return static_cast<uint16_t>(port_read(base, off, 2)); }
+uint32_t io_r32(uint16_t base, uint32_t off) { return port_read(base, off, 4); }
+void io_w8(uint16_t base, uint32_t off, uint8_t v) { port_write(base, off, v, 1); }
+void io_w16(uint16_t base, uint32_t off, uint16_t v) { port_write(base, off, v, 2); }
+void io_w32(uint16_t base, uint32_t off, uint32_t v) { port_write(base, off, v, 4); }
 } // namespace fb::verite
 
 namespace {
@@ -400,6 +418,101 @@ int dump(const char* path) {
     return g_fail ? 1 : 0;
 }
 
+// Rendition Verite V1000 (1163:0001): serial PLL + Bt485A clock doubler, V1000 stride table,
+// BAR1 I/O-port and BAR2 MMIO modesetting, 8/16/32 bpp (15 & 24 bpp refused), zero microcode reserve,
+// scanout flips, and refusal of V2x00 microcode.
+void test_v1000() {
+    g_where = "V1000";
+    // V1000 serial PLL across 25..135 MHz
+    uint32_t bad = 0, worst = 0;
+    bool saw_double = false, saw_normal = false;
+    for (uint32_t khz = 25000; khz <= fb::kMaxClockV1000; khz += 250) {
+        uint32_t val = 0, got = 0;
+        bool dbl = false;
+        if (!fb::v1000_pll_value(khz, val, got, dbl)) {
+            if (++bad < 5) printf("  no V1000 PLL settings for %u kHz\n", khz);
+            continue;
+        }
+        const uint32_t m = ((val >> 10) & 0xffu) + 2u, p = (val >> 8) & 3u, n = (val & 0xffu) + 2u;
+        const uint32_t p_eff = dbl ? p - 1u : p;
+        const double pcf = 14318.18 / n, vco = pcf * 2.0 * m, out = vco / (1u << p_eff);
+        worst = std::max(worst, static_cast<uint32_t>(std::fabs(out - khz) * 10000 / khz));
+        bad += pcf < 200 || pcf > 5000 || vco < 25000 || vco > 135000 || (dbl != (got > 110000));
+        saw_double |= dbl, saw_normal |= !dbl;
+    }
+    check(!bad && worst <= 100 && saw_double && saw_normal, "V1000 PLL: %u bad, worst %u/10000, dbl=%d norm=%d",
+          bad, worst, saw_double, saw_normal);
+    uint32_t dummy_v, dummy_k;
+    bool dummy_d;
+    check(!fb::v1000_pll_value(136000, dummy_v, dummy_k, dummy_d), "V1000 PLL rejects > 135 MHz");
+
+    // V1000 stride table excludes V2000-only stride0 codes 5..7 (e.g. 800->1024, 1600->2048, 3200->4096)
+    check(fb::screen_pitch(640, true) == 640 && fb::screen_pitch(800, true) == 1024 &&
+              fb::screen_pitch(1600, true) == 2048 && fb::screen_pitch(3200, true) == 4096 &&
+              fb::screen_pitch(800, false) == 800 && fb::screen_pitch(1600, false) == 1600,
+          "V1000 vs V2000 stride codes");
+
+    // Test both BAR1 I/O-port mode (typical V1000) and BAR2 MMIO mode
+    for (const bool use_io : {true, false}) {
+        g_emu = emu::Verite{};
+        g_emu.is_v1000 = true;
+        g_emu.vram.assign(4u << 20, 0);
+        g_emu.error = [](const std::string& s) { check(false, "V1000 card: %s (%s)", s.c_str(), g_where.c_str()); };
+        g_io_ops = 0;
+
+        fb::VeriteDev& d = g_verite;
+        d = fb::VeriteDev{};
+        d.device = fb::kDevV1000, d.has_3d = false, d.uc_reserve = 0;
+        d.regs = use_io ? 0 : kRegs;
+        d.io_port = use_io ? kIoPort : 0;
+        d.mem = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data()), d.vram = 4u << 20;
+        d.base.name = "rendition-v1000";
+        d.base.pixels = d.mem, d.base.vram_bytes = d.vram;
+        d.base.hw_present = true, d.base.hw_2d_accel = d.base.hw_3d_accel = false;
+        d.base.hw_flush = fb::verite_flush, d.base.hw_wait_idle = fb::verite_wait_idle;
+        d.base.hw_set_mode = fb::verite_hw_set_mode, d.base.hw_set_scanout = fb::verite_hw_set_scanout;
+        d.base.depths = fb::kDepth8 | fb::kDepth16 | fb::kDepth32;
+
+        // V1000 refuses V2x00 microcode
+        check(!fb::ucode_install(&d, g_module.data(), g_module.size()) && !d.uc_running, "V1000 refuses v2000gl.uc");
+        check(fb::verite_display_init(&d), "V1000 display init (%s)", use_io ? "I/O" : "MMIO");
+        check(!use_io || g_io_ops > 0, "V1000 I/O path used port operations");
+        check(d.base.edid_len == 0, "V1000 skips V2x00 DDC2");
+        check(d.base.width == 1024 && d.base.height == 768 && d.base.bpp == 16 && d.base.pitch == 2048,
+              "V1000 4MB initial mode %ux%u %ubpp pitch %u", d.base.width, d.base.height, d.base.bpp, d.base.pitch);
+
+        fb::FbDev& b = d.base;
+        // 15 bpp and 24 bpp refused on V1000
+        check(!fb::verite_hw_set_mode(&b, 640, 480, 15) && !fb::verite_hw_set_mode(&b, 640, 480, 24), "V1000 refuses 15 and 24 bpp");
+        // 8, 16, 32 bpp at 800x600 (exercises V1000 stride rounding: 1024/2048/4096) and 1024x768
+        for (const uint32_t depth : {8u, 16u, 32u}) {
+            const uint32_t latches_before = g_emu.v1k_pll_latches;
+            check(fb::verite_hw_set_mode(&b, 800, 600, depth), "V1000 800x600 depth %u", depth);
+            const uint32_t cpp = fb::depth_bpp(depth) / 8;
+            check(b.pitch == 1024u * cpp && g_emu.endian == fb::aperture_for(cpp), "V1000 800x600 depth %u: pitch %u endian %u",
+                  depth, b.pitch, g_emu.endian);
+            check(g_emu.v1k_pll_latches == latches_before + 1, "V1000 serial PLL latched");
+            check(g_emu.reg32(fb::kFrameBaseA) == 0, "V1000 FrameBaseA starts at 0 (no ucode reserve)");
+            check((g_emu.reg32(fb::kMemCtl) & 0x00ff2000u) == fb::kMemCtlDefaultRefresh, "V1000 MemCtl refresh %x", g_emu.reg32(fb::kMemCtl));
+            check((g_emu.reg32(fb::kCrtcCtl) & 0x40u) == 0, "V1000 CRTCCtl omits V2x00 DDC bit");
+            check(g_emu.dac[fb::kDacCr3 - 0xb0] == 0, "V1000 clock doubler off at 40 MHz");
+            if (depth == 8) {
+                uint32_t pal_bad = 0;
+                for (uint32_t i = 0; i < 256; ++i) pal_bad += g_emu.palette[i] != fb::rgb332_palette(i);
+                check(!pal_bad, "V1000 8bpp palette (%u bad)", pal_bad);
+            }
+        }
+        // 1280x1024@60 (108 MHz -> Bt485A doubler off) at 8 bpp and 16 bpp
+        check(fb::verite_hw_set_mode(&b, 1280, 1024, 8), "V1000 1280x1024x8");
+        check(b.pitch == 1280 && g_emu.dac[fb::kDacCr3 - 0xb0] == 0, "V1000 1280x1024x8 pitch %u dac3 %x", b.pitch, g_emu.dac[fb::kDacCr3 - 0xb0]);
+        check(fb::verite_hw_set_mode(&b, 1280, 1024, 16), "V1000 1280x1024x16");
+        check(b.pitch == 2560 && g_emu.dac[fb::kDacCr3 - 0xb0] == 0, "V1000 1280x1024x16 pitch %u dac3 %x", b.pitch, g_emu.dac[fb::kDacCr3 - 0xb0]);
+        // Scanout flip on V1000
+        check(fb::verite_hw_set_scanout(&b, 0x100000, false) && g_emu.reg32(fb::kFrameBaseA) == 0x100000, "V1000 scanout flip");
+        check(!fb::verite_hw_set_scanout(&b, 0x100004, false), "V1000 scanout 8-byte alignment");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -410,7 +523,7 @@ int main(int argc, char** argv) {
     if (argc > 2 && !strcmp(argv[1], "--dump")) return dump(argv[2]);
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 300;
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
-    test_firmware(), test_pll(), test_display(), test_aperture(rounds), test_notes(), test_triangle_levels(), test_lockup();
+    test_firmware(), test_pll(), test_display(), test_v1000(), test_aperture(rounds), test_notes(), test_triangle_levels(), test_lockup();
     open_card();
     test_upload(), test_levels(), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
     printf("VERITE TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
