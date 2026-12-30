@@ -105,7 +105,9 @@ bool start_iface(UsbHcd* hcd, HidIface* h) {
     p.is_intr  = true;
     p.interval = h->ep.interval;
     p.slots = p.bufs = kReportBufs;
-    p.buf_size = h->ep.max_pkt > 1024u ? h->ep.max_pkt : 1024u;
+    uint32_t buf_size = 1024u;
+    while (buf_size < h->ep.max_pkt && buf_size < 4096u) buf_size <<= 1;
+    p.buf_size = buf_size;
     if (!usb_pipe_open(hcd, &p)) return false;
     for (uint32_t i = 0; i < kReportBufs; ++i) (void)usb_pipe_submit(hcd, &p, i, p.max_pkt);
     return true;

@@ -145,6 +145,7 @@ constexpr uint16_t kCmdWrite          = 9u;
 constexpr uint16_t kCmdQueryDirectory = 14u;
 constexpr uint16_t kCmdSetInfo        = 17u;
 
+constexpr uint32_t kFlagAsync              = 0x00000002u;
 constexpr uint32_t kFlagSigned             = 0x00000008u;
 constexpr uint16_t kSecModeSigningRequired = 0x0002u;
 constexpr uint32_t kCapEncryption          = 0x00000040u;
@@ -542,19 +543,25 @@ struct SmbClient {
                     return false;
                 }
                 if (sign_active && keys_derived) {
-                    if ((abi::rd_le32(resp.data() + 16u) & kFlagSigned) == 0u) {
-                        last_err = "unsigned";
-                        return false;
-                    }
-                    uint8_t got_sig[16];
-                    __builtin_memcpy(got_sig, resp.data() + 48u, 16u);
-                    __builtin_memset(resp.data() + 48u, 0, 16u);
-                    uint8_t exp_sig[16];
-                    compute_smb_signature(resp.data(), resp.size(), exp_sig);
-                    __builtin_memcpy(resp.data() + 48u, got_sig, 16u);
-                    if (!crypto::equal(got_sig, exp_sig, 16u)) {
-                        last_err = "bad_sig";
-                        return false;
+                    const uint32_t st_hdr = abi::rd_le32(resp.data() + 8u);
+                    const uint32_t flags = abi::rd_le32(resp.data() + 16u);
+                    const bool async_pending = (st_hdr == kStatusPending) && ((flags & kFlagAsync) != 0u);
+                    if ((flags & kFlagSigned) == 0u) {
+                        if (!async_pending) {
+                            last_err = "unsigned";
+                            return false;
+                        }
+                    } else {
+                        uint8_t got_sig[16];
+                        __builtin_memcpy(got_sig, resp.data() + 48u, 16u);
+                        __builtin_memset(resp.data() + 48u, 0, 16u);
+                        uint8_t exp_sig[16];
+                        compute_smb_signature(resp.data(), resp.size(), exp_sig);
+                        __builtin_memcpy(resp.data() + 48u, got_sig, 16u);
+                        if (!crypto::equal(got_sig, exp_sig, 16u)) {
+                            last_err = "bad_sig";
+                            return false;
+                        }
                     }
                 }
             } else {

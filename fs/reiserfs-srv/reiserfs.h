@@ -228,6 +228,10 @@ struct ReiserFs {
         j_magic = rd_le32(sb_raw.data() + kSbJournalMagic);
         j_max_batch = rd_le32(sb_raw.data() + kSbJournalMaxBatch);
         blocksize = rd_le16(sb_raw.data() + kSbBlockSize);
+        version = rd_le16(sb_raw.data() + kSbVersion);
+        if (magic_is_v1(sb_raw.data())) version = kVersion1;
+        else if (version != kVersion2) version = kVersion2;
+        key_fmt = version == kVersion1 ? kKeyFmt35 : kKeyFmt36;
         oid_maxsize = rd_le16(sb_raw.data() + kSbOidMaxSize);
         oid_cursize = rd_le16(sb_raw.data() + kSbOidCurSize);
         const size_t max_oids = (sb_raw.size() > sb_header_size())
@@ -240,10 +244,6 @@ struct ReiserFs {
         if (hash_code == kHashUnset) hash_code = kHashR5;
         tree_height = rd_le16(sb_raw.data() + kSbTreeHeight);
         bmap_nr = rd_le16(sb_raw.data() + kSbBmapNr);
-        version = rd_le16(sb_raw.data() + kSbVersion);
-        if (magic_is_v1(sb_raw.data())) version = kVersion1;
-        else if (version != kVersion2) version = kVersion2;
-        key_fmt = version == kVersion1 ? kKeyFmt35 : kKeyFmt36;
         if (blocksize >= 512u && bmap_nr == 0u && block_count > 0u) {
             bmap_nr = (block_count + blocksize * 8u - 1u) / (blocksize * 8u);
         }

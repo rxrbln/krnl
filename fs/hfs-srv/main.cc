@@ -499,7 +499,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 st.inode = is_ctl ? 0u : node.cnid;
                 st.kind = kind;
                 st.size = size;
-                st.blocks = (size + 511u) / 512u;
+                st.blocks = static_cast<uint32_t>((static_cast<uint64_t>(size) + 511u) / 512u);
                 if (msg.shm_id != 0 && (msg.reserved & abi::kIpcFlagPathShm) == 0) {
                     char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, sizeof(st));
                     if (dst) __builtin_memcpy(dst + msg.shm_offset, &st, sizeof(st));

@@ -235,7 +235,9 @@ struct LogReplay {
         const Extent e{rd_le64(raw.data() + kExtentDiskBytenr), rd_le64(raw.data() + kExtentDiskBytes), false, 0};
         const uint64_t skip = rd_le64(raw.data() + kExtentOffset), len = rd_le64(raw.data() + kExtentBytes);
         if (len > ~uint64_t{0} - start || e.len > ~uint64_t{0} - e.start) return fs.abort_changes("invalid log");
-        if (e.start != 0 && (skip > start || skip > e.len || len > e.len - skip)) return fs.abort_changes("invalid log");
+        const bool packed = raw[kExtentCompression] != 0;
+        const uint64_t bound = packed ? rd_le64(raw.data() + kExtentRamBytes) : e.len;
+        if (e.start != 0 && (skip > bound || len > bound - skip)) return fs.abort_changes("invalid log");
         for (const BtrfsFs::OldExtent& o : exts) {
             if (o.file_off == start && o.type == type && __builtin_memcmp(o.raw, raw.data(), kExtentRegSize) == 0) return true;
         }
@@ -248,7 +250,6 @@ struct LogReplay {
         }
         if (!fs.punch_extents(tree, ino, exts, start, start + len)) return false;
         if ((e.start != 0 || (fs.incompat_flags & kIncompatNoHoles) == 0) && !fs.change_item(tree, k, raw.data(), static_cast<uint32_t>(raw.size()))) return false;
-        const bool packed = raw[0x10] != 0;
         return (e.start == 0 || replay_sums(packed ? e.start : e.start + skip, packed ? e.start + e.len : e.start + skip + len)) && touch(ino);
     }
 

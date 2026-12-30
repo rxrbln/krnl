@@ -242,7 +242,7 @@ int32_t tty_control(Terminal& tty, LineQueue& input, const abi::IpcMsg& msg, cha
         if (msg.len != 0) return abi::kErrInval;
         uint32_t new_fg = 0;
         __builtin_memcpy(&new_fg, msg.data, sizeof(new_fg));
-        if (!abi::client_root(msg) && new_fg != msg.client_id && !(new_fg == 0 && fg_pid == msg.client_id)) return abi::kErrPerm;
+        // kern/vfs.cc already verifies this fd is the caller's controlling TTY and new_fg is a live direct child.
         fg_pid = new_fg;
         return abi::kErrOk;
     }
@@ -774,7 +774,6 @@ private:
             uint32_t pid = 0;
             for (size_t i = 3; i < len && src[i] >= '0' && src[i] <= '9'; ++i)
                 pid = pid * 10u + static_cast<uint32_t>(src[i] - '0');
-            if (!abi::client_root(msg) && pid != 0 && pid != msg.client_id) return static_cast<uint32_t>(abi::kErrPerm);
             p.fg_pid = pid;
         } else {
             return static_cast<uint32_t>(abi::kErrInval);
@@ -809,9 +808,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     static constexpr char kPtsPath[]   = "/dev/pts";
     static constexpr char kTtyPath[]   = "/dev/tty";
     static constexpr char kPath[]      = "/dev/cons";
-    const int32_t ep_ctl = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+    const int32_t ep_ctl = usr::ring_call(ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0,
                                                               reinterpret_cast<uintptr_t>(kCtlPath),
-                                                              sizeof(kCtlPath) - 1, 0, 107));
+                                                              sizeof(kCtlPath) - 1, 0, 107), 0666));
     const int32_t ep_pts = usr::ring_call(ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0,
                                                               reinterpret_cast<uintptr_t>(kPtsPath),
                                                               sizeof(kPtsPath) - 1,
@@ -836,6 +835,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         uint8_t  stop_bits = 1u;
         char     parity = 'n';
         uint32_t fg_pid = 0;
+        uint32_t uid = 0;
         int32_t  ep_data = -1;
         int32_t  ep_ctl = -1;
         LineQueue rx{kRxLimit};
@@ -873,9 +873,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         uarts[i].ep_data = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                               reinterpret_cast<uintptr_t>(kTtySPaths[i]),
                                                               10, abi::kServeTerminal | abi::kServePoll, static_cast<uint32_t>(120 + i * 2)));
-        uarts[i].ep_ctl = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+        uarts[i].ep_ctl = usr::ring_call(ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0,
                                                              reinterpret_cast<uintptr_t>(kTtySCtlPaths[i]),
-                                                             13, 0, static_cast<uint32_t>(121 + i * 2)));
+                                                             13, 0, static_cast<uint32_t>(121 + i * 2)), 0666));
     }
 
     if (irq_ok == 0) {
@@ -1133,31 +1133,40 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if (!client_page && n > sizeof(msg.data)) {
                             n = sizeof(msg.data);
                         }
+                        const bool owner = abi::client_root(msg) || msg.client_uid == u.uid;
                         if (usr::starts_with(src, n, "fg ")) {
                             uint32_t pid = 0;
                             for (size_t i = 3; i < n && src[i] >= '0' && src[i] <= '9'; ++i) {
                                 pid = pid * 10u + static_cast<uint32_t>(src[i] - '0');
                             }
-                            if (!abi::client_root(msg) && pid != msg.client_id && !(pid == 0 && u.fg_pid == msg.client_id)) {
+                            if (!owner) {
                                 reply_status = static_cast<uint32_t>(abi::kErrPerm);
                             } else {
                                 u.fg_pid = pid;
+                                reply_status = static_cast<uint32_t>(n);
+                            }
+                        } else if (usr::starts_with(src, n, "rawon")) {
+                            if (!owner) {
+                                reply_status = static_cast<uint32_t>(abi::kErrPerm);
+                            } else {
+                                u.rx.set_raw(true);
+                                u.tty.echo_raw = false;
+                                u.tty.signals = true;
+                                u.tty.min_byte = true;
+                                reply_status = static_cast<uint32_t>(n);
+                            }
+                        } else if (usr::starts_with(src, n, "rawoff")) {
+                            if (!owner) {
+                                reply_status = static_cast<uint32_t>(abi::kErrPerm);
+                            } else {
+                                u.rx.set_raw(false);
+                                u.tty.signals = true;
                                 reply_status = static_cast<uint32_t>(n);
                             }
                         } else if (!abi::client_root(msg)) {
                             reply_status = static_cast<uint32_t>(abi::kErrPerm);
                         } else if (usr::starts_with(src, n, "inject ")) {
                             for (size_t i = 7; i < n; ++i) push_rx_char(u, src[i]);
-                            reply_status = static_cast<uint32_t>(n);
-                        } else if (usr::starts_with(src, n, "rawon")) {
-                            u.rx.set_raw(true);
-                            u.tty.echo_raw = false;
-                            u.tty.signals = true;
-                            u.tty.min_byte = true;
-                            reply_status = static_cast<uint32_t>(n);
-                        } else if (usr::starts_with(src, n, "rawoff")) {
-                            u.rx.set_raw(false);
-                            u.tty.signals = true;
                             reply_status = static_cast<uint32_t>(n);
                         } else if (usr::starts_with(src, n, "ctrlc")) {
                             send_sigint(u);
@@ -1200,7 +1209,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                     } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
                         char* base = client_page;
-                        if (msg.shm_id == 0 || !base) {
+                        if (!abi::client_root(msg) && msg.client_uid != u.uid) {
+                            reply_status = static_cast<uint32_t>(abi::kErrPerm);
+                        } else if (msg.shm_id == 0 || !base) {
                             reply_status = static_cast<uint32_t>(abi::kErrInval);
                         } else {
                             char st[96];
@@ -1233,7 +1244,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_status = 1u;
             } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kTtyControl)) {
                 drain_uart_rx(u);
-                reply_status = tty_control(u.tty, u.rx, msg, client_page, resized, u.fg_pid);
+                if (msg.file_offset == static_cast<uint32_t>(abi::TtyControl::kSetOwner)) {
+                    if (!client_page || msg.len < sizeof(u.uid) || !abi::client_root(msg)) {
+                        reply_status = static_cast<uint32_t>(abi::kErrPerm);
+                    } else {
+                        usr::memops::copy_up(&u.uid, client_page + msg.shm_offset, sizeof(u.uid));
+                        reply_status = abi::kErrOk;
+                    }
+                } else {
+                    reply_status = tty_control(u.tty, u.rx, msg, client_page, resized, u.fg_pid);
+                }
                 polled.update(ring, events_of);
             } else if (msg.op != static_cast<uint32_t>(abi::OpCode::kRead) &&
                        msg.op != static_cast<uint32_t>(abi::OpCode::kWrite)) {

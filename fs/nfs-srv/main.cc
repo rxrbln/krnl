@@ -822,15 +822,18 @@ struct NfsClient {
             return call_compound(ring, enc, out_dec, out_status, out_res_ops);
         }
         delay_tries = 0;
-        if (had_seq && !recovering && recov_tries < 2u && session_lost(seq_st) && recover_session(ring, enc)) {
-            recov_status = seq_st;
+        if (had_seq && !recovering && recov_tries < 2u && session_lost(seq_st)) {
             ++recov_tries;
-            seq_pending = true, seq_off = call_seq;
-            const bool ok = call_compound(ring, enc, out_dec, out_status, out_res_ops);
+            if (recover_session(ring, enc)) {
+                recov_status = seq_st;
+                seq_pending = true, seq_off = call_seq;
+                const bool ok = call_compound(ring, enc, out_dec, out_status, out_res_ops);
+                recov_tries = 0;
+                return ok;
+            }
             recov_tries = 0;
-            return ok;
         }
-        recov_tries = 0;
+        if (!recovering) recov_tries = 0;
         if (out_status) *out_status = cstatus;
         if (out_res_ops) *out_res_ops = nres;
         out_dec = dec;
@@ -1474,8 +1477,12 @@ struct NfsClient {
             enc.put_u32(kOpReadDir);
             enc.put_u64(cookie);
             enc.put_fixed(cookieverf, 8);
-            enc.put_u32(16384u);        // dircount
-            enc.put_u32(32768u);        // maxcount
+            uint32_t maxcount = max_nfs_read < 32768u ? static_cast<uint32_t>(max_nfs_read) : 32768u;
+            if (maxcount < 1024u) maxcount = 1024u;
+            if (rpc_buf_cap > 0u && maxcount > rpc_buf_cap) maxcount = static_cast<uint32_t>(rpc_buf_cap);
+            const uint32_t dircount = maxcount / 2u;
+            enc.put_u32(dircount);      // dircount
+            enc.put_u32(maxcount);      // maxcount
             enc.put_u32(1u);            // attr_request: one word
             enc.put_u32(kFattrTypeBit | kFattrRdattrErrorBit);
 

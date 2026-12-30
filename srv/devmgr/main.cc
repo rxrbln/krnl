@@ -433,6 +433,32 @@ int32_t find_driver_pid(abi::IoRing& ring, const char* name) {
     return found;
 }
 
+bool driver_pid_alive(abi::IoRing& ring, int32_t pid, const char* name) {
+    if (pid <= 0 || !name || !name[0]) return false;
+    usr::Vec<char> buf;
+    if (!usr::read_all(ring, "/proc/ps", buf)) return false;
+    const auto n = static_cast<int32_t>(buf.size()) - 1;
+    for (int32_t i = 0; i < n; ++i) {
+        if (buf[i] != '#') continue;
+        ++i;
+        int32_t id = 0;
+        while (i < n && buf[i] >= '0' && buf[i] <= '9') id = id * 10 + (buf[i++] - '0');
+        if (id != pid) continue;
+        while (i < n && buf[i] == ' ') ++i;
+        size_t j = 0;
+        while (name[j] != '\0' && i + static_cast<int32_t>(j) < n &&
+               buf[i + static_cast<int32_t>(j)] == name[j]) {
+            ++j;
+        }
+        if (name[j] == '\0' && i + static_cast<int32_t>(j) < n &&
+            buf[i + static_cast<int32_t>(j)] == ' ') {
+            const char st = (i + static_cast<int32_t>(j) + 1 < n) ? buf[i + static_cast<int32_t>(j) + 1] : 'Z';
+            if (st != 'Z') return true;
+        }
+    }
+    return false;
+}
+
 void kill_and_reap(abi::IoRing& ring, int32_t pid) {
     if (pid <= 0) return;
     (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, static_cast<uint32_t>(pid), 0, 0, 0, 112));
@@ -758,9 +784,9 @@ void scan_and_bind(abi::IoRing& ring, Registry& reg, Report& report, const Repor
         if (m && !taken && (bound || m->auto_bind)) {
             // Only reuse a PID we spawned ourselves; never bind PCI ownership to an arbitrary
             // process in /proc/ps whose name happens to match m->name.
-            drv_pid = (m->spawned_pid > 0 && find_driver_pid(ring, m->name) == m->spawned_pid) ? m->spawned_pid : -1;
+            drv_pid = driver_pid_alive(ring, m->spawned_pid, m->name) ? m->spawned_pid : -1;
             bool spawned = false;
-            if (drv_pid <= 0 && m->auto_bind && (m->is_drv || usr::str_eq(m->role, "i2c"))) {
+            if (!bound && drv_pid <= 0 && m->auto_bind && (m->is_drv || usr::str_eq(m->role, "i2c"))) {
                 spawned = true;
                 drv_pid = spawn_driver_proc(ring, bdf, m->name, true, 0, m->caps);
                 if (drv_pid > 0) m->spawned_pid = drv_pid;
@@ -851,7 +877,10 @@ int32_t autospawn_by_role(abi::IoRing& ring, Registry& reg, const char* want_rol
             return;
         }
         const int32_t pid = spawn_driver_proc(ring, bdf, m->name, true, 0, m->caps, override_for);
-        if (pid > 0) result = bind_or_reap(ring, bdf, m->name, pid);
+        if (pid > 0) {
+            result = bind_or_reap(ring, bdf, m->name, pid);
+            if (result > 0) m->spawned_pid = result;
+        }
     });
     return result;
 }
@@ -952,12 +981,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 char mod[24]{};
                 for (size_t k = 0; k + 1 < sizeof(mod) && cmd[10 + k] > ' '; ++k) mod[k] = cmd[10 + k];
                 reg.ensure_loaded(ring);
-                const ModInfo* m = reg.find_by_name(mod);
+                ModInfo* m = reg.find_by_name(mod);
                 reply_rc = !plain_name(mod) || !may_start(m, msg.client_caps, root) ? abi::kErrPerm
                            : spawn_driver_proc(ring, nullptr, mod, true, 0, m ? m->caps : abi::kCapServer, super_for);
-                if (reply_rc > 0 && resume_driver(ring, reply_rc) != abi::kErrOk) {
-                    kill_and_reap(ring, reply_rc);
-                    reply_rc = abi::kErrPerm;
+                if (reply_rc > 0) {
+                    if (resume_driver(ring, reply_rc) != abi::kErrOk) {
+                        kill_and_reap(ring, reply_rc);
+                        reply_rc = abi::kErrPerm;
+                    } else if (m) {
+                        m->spawned_pid = reply_rc;
+                    }
                 }
             } else if (usr::starts_with(cmd, clen, "spawn ") && clen >= 15 &&
                        cmd[8] == ':' && cmd[11] == '.' && cmd[13] == ' ') {
@@ -983,12 +1016,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 }
                 reg.ensure_loaded(ring);
-                const ModInfo* m = reg.find_by_name(mod);
+                ModInfo* m = reg.find_by_name(mod);
                 if (!plain_name(mod) || !may_start(m, msg.client_caps, root)) {
                     reply_rc = abi::kErrPerm;
                 } else {
                     reply_rc = spawn_driver_proc(ring, bdf_str, mod, as_srv, smode, m ? m->caps : abi::kCapServer, super_for);
-                    if (reply_rc > 0) reply_rc = bind_or_reap(ring, bdf_str, mod, reply_rc);
+                    if (reply_rc > 0) {
+                        reply_rc = bind_or_reap(ring, bdf_str, mod, reply_rc);
+                        if (reply_rc > 0 && m) m->spawned_pid = reply_rc;
+                    }
                 }
             } else if (usr::starts_with(cmd, clen, "autospawn ")) {
                 reply_rc = autospawn_by_role(ring, reg, cmd + 10, msg.client_caps, super_for);
