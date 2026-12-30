@@ -1,4 +1,4 @@
-// Dependency-free, big-endian-safe PNG decoder (full spec + Adam7) and encoder
+// Dependency-free, big-endian-safe PNG & APNG decoder (full spec + Adam7 + W3C APNG) and encoder
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -23,6 +23,11 @@ struct ImageRgba {
     bool valid() const {
         return width > 0 && height > 0 && rgba.size() == static_cast<size_t>(width) * height * 4;
     }
+};
+
+struct PngFrame {
+    ImageRgba image;
+    uint32_t  delay_ms = 100;
 };
 
 namespace png_detail {
@@ -161,6 +166,86 @@ inline bool unfilter_pass(const uint8_t* raw, size_t raw_len, size_t& raw_pos,
     return true;
 }
 
+inline bool decode_png_raw_frame(const uint8_t* zdata, size_t zlen,
+                                 uint32_t w, uint32_t h,
+                                 uint8_t depth, uint8_t ctype, uint8_t interlace,
+                                 const std::vector<uint8_t>& plte,
+                                 const std::vector<uint8_t>& trns,
+                                 ImageRgba& out) {
+    if (!zdata || zlen == 0 || w == 0 || h == 0 || w > 16384 || h > 16384 ||
+        static_cast<uint64_t>(w) * h > 67108864ULL) return false;
+    if (interlace > 1) return false;
+    if (depth != 1 && depth != 2 && depth != 4 && depth != 8 && depth != 16) return false;
+    if (ctype == 3 && depth == 16) return false;
+    if ((ctype == 2 || ctype == 4 || ctype == 6) && depth < 8) return false;
+
+    int channels = (ctype == 0 || ctype == 3) ? 1 : (ctype == 2 ? 3 : (ctype == 4 ? 2 : (ctype == 6 ? 4 : 0)));
+    if (channels == 0) return false;
+
+    static constexpr uint32_t kX0[7] = {0, 4, 0, 2, 0, 1, 0};
+    static constexpr uint32_t kY0[7] = {0, 0, 4, 0, 2, 0, 1};
+    static constexpr uint32_t kXS[7] = {8, 8, 4, 4, 2, 2, 1};
+    static constexpr uint32_t kYS[7] = {8, 8, 8, 4, 4, 2, 2};
+
+    size_t expected_raw = 0;
+    if (interlace == 0) {
+        size_t stride = (static_cast<size_t>(w) * channels * depth + 7u) / 8u;
+        expected_raw = (stride + 1u) * h;
+    } else {
+        for (int p = 0; p < 7; ++p) {
+            uint32_t pw = (w > kX0[p]) ? (w - kX0[p] + kXS[p] - 1u) / kXS[p] : 0u;
+            uint32_t ph = (h > kY0[p]) ? (h - kY0[p] + kYS[p] - 1u) / kYS[p] : 0u;
+            if (pw && ph) expected_raw += (((static_cast<size_t>(pw) * channels * depth + 7u) / 8u) + 1u) * ph;
+        }
+    }
+
+    std::vector<uint8_t> raw(expected_raw);
+    size_t actual = 0;
+    if (!inflate_zlib(zdata, zlen, raw.data(), raw.size(), &actual) || actual < expected_raw)
+        return false;
+
+    out.width = static_cast<int>(w);
+    out.height = static_cast<int>(h);
+    out.rgba.assign(static_cast<size_t>(w) * h * 4u, 0);
+
+    size_t raw_pos = 0;
+    if (interlace == 0) {
+        return unfilter_pass(raw.data(), actual, raw_pos, w, h, depth, ctype, plte, trns, 0, 0, 1, 1, out);
+    }
+
+    for (int p = 0; p < 7; ++p) {
+        uint32_t pw = (w > kX0[p]) ? (w - kX0[p] + kXS[p] - 1u) / kXS[p] : 0u;
+        uint32_t ph = (h > kY0[p]) ? (h - kY0[p] + kYS[p] - 1u) / kYS[p] : 0u;
+        if (!unfilter_pass(raw.data(), actual, raw_pos, pw, ph, depth, ctype, plte, trns,
+                           kX0[p], kY0[p], kXS[p], kYS[p], out))
+            return false;
+    }
+    return true;
+}
+
+inline void blend_over_rgba(uint8_t* dst, const uint8_t* src) {
+    const uint32_t sa = src[3];
+    if (sa == 255u) {
+        dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = 255u;
+    } else if (sa > 0u) {
+        const uint32_t da = dst[3];
+        if (da == 0u) {
+            dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = static_cast<uint8_t>(sa);
+        } else {
+            const uint32_t inv_sa = 255u - sa;
+            const uint32_t out_a = sa * 255u + da * inv_sa;
+            if (out_a == 0u) {
+                dst[0] = dst[1] = dst[2] = dst[3] = 0u;
+            } else {
+                dst[0] = static_cast<uint8_t>((src[0] * sa * 255u + dst[0] * da * inv_sa + out_a / 2u) / out_a);
+                dst[1] = static_cast<uint8_t>((src[1] * sa * 255u + dst[1] * da * inv_sa + out_a / 2u) / out_a);
+                dst[2] = static_cast<uint8_t>((src[2] * sa * 255u + dst[2] * da * inv_sa + out_a / 2u) / out_a);
+                dst[3] = static_cast<uint8_t>((out_a + 127u) / 255u);
+            }
+        }
+    }
+}
+
 } // namespace png_detail
 
 inline bool decode_png(const uint8_t* data, size_t len, ImageRgba& out) {
@@ -197,58 +282,205 @@ inline bool decode_png(const uint8_t* data, size_t len, ImageRgba& out) {
         pos += clen + 4;
     }
 
-    if (w == 0 || h == 0 || w > 16384 || h > 16384 || static_cast<uint64_t>(w) * h > 67108864ULL || idat.empty()) return false;
-    if (interlace > 1) return false;
-    if (depth != 1 && depth != 2 && depth != 4 && depth != 8 && depth != 16) return false;
-    // Validate PNG color_type + bit_depth combinations per ISO 15948.
-    if (ctype == 3 && depth == 16) return false;
-    if ((ctype == 2 || ctype == 4 || ctype == 6) && depth < 8) return false;
+    return png_detail::decode_png_raw_frame(idat.data(), idat.size(), w, h, depth, ctype, interlace, plte, trns, out);
+}
 
-    int channels = (ctype == 0 || ctype == 3) ? 1 : (ctype == 2 ? 3 : (ctype == 4 ? 2 : (ctype == 6 ? 4 : 0)));
-    if (channels == 0) return false;
+// W3C APNG multi-frame decoder (acTL, fcTL, IDAT, fdAT with full canvas compositing & disposal).
+// Falls back to single-frame static PNG decoding if no acTL chunk is present.
+inline bool decode_apng_frames(const uint8_t* data, size_t len,
+                               std::vector<PngFrame>& out_frames,
+                               uint32_t& out_loop_count,
+                               size_t max_frames = 0u) {
+    out_frames.clear();
+    out_loop_count = 0u;
 
-    // Compute exact expected decompressed byte size
-    size_t expected_raw = 0;
-    if (interlace == 0) {
-        size_t stride = (static_cast<size_t>(w) * channels * depth + 7u) / 8u;
-        expected_raw = (stride + 1u) * h;
-    } else {
-        static constexpr uint32_t kX0[7] = {0, 4, 0, 2, 0, 1, 0};
-        static constexpr uint32_t kY0[7] = {0, 0, 4, 0, 2, 0, 1};
-        static constexpr uint32_t kXS[7] = {8, 8, 4, 4, 2, 2, 1};
-        static constexpr uint32_t kYS[7] = {8, 8, 8, 4, 4, 2, 2};
-        for (int p = 0; p < 7; ++p) {
-            uint32_t pw = (w > kX0[p]) ? (w - kX0[p] + kXS[p] - 1u) / kXS[p] : 0u;
-            uint32_t ph = (h > kY0[p]) ? (h - kY0[p] + kYS[p] - 1u) / kYS[p] : 0u;
-            if (pw && ph) expected_raw += (((static_cast<size_t>(pw) * channels * depth + 7u) / 8u) + 1u) * ph;
+    static constexpr uint8_t kSig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    if (!data || len < 33 || std::memcmp(data, kSig, 8) != 0) return false;
+
+    struct RawApngFrame {
+        uint32_t fw = 0, fh = 0, fx = 0, fy = 0;
+        uint16_t delay_num = 0, delay_den = 100;
+        uint8_t  dispose_op = 0; // 0=NONE, 1=BACKGROUND, 2=PREVIOUS
+        uint8_t  blend_op = 0;   // 0=SOURCE, 1=OVER
+        bool     uses_idat = false;
+        std::vector<uint8_t> zdata;
+    };
+
+    uint32_t w = 0, h = 0;
+    uint8_t depth = 0, ctype = 0, interlace = 0;
+    std::vector<uint8_t> plte, trns, default_idat;
+
+    bool has_actl = false;
+    uint32_t num_frames = 0;
+    uint32_t num_plays = 0;
+    bool seen_idat = false;
+    bool idat_is_frame0 = false;
+    uint32_t expected_seq = 0;
+    bool seq_ok = true;
+    std::vector<RawApngFrame> raw_frames;
+
+    size_t pos = 8;
+    while (pos + 12 <= len) {
+        uint32_t clen = abi::rd_be32(data + pos);
+        const uint8_t* type = data + pos + 4;
+        pos += 8;
+        if (clen > len - pos || pos + clen + 4 > len) break;
+        const uint8_t* payload = data + pos;
+
+        if (std::memcmp(type, "IHDR", 4) == 0 && clen >= 13) {
+            w = abi::rd_be32(payload);
+            h = abi::rd_be32(payload + 4);
+            depth = payload[8];
+            ctype = payload[9];
+            interlace = payload[12];
+        } else if (std::memcmp(type, "PLTE", 4) == 0) {
+            plte.assign(payload, payload + clen);
+        } else if (std::memcmp(type, "tRNS", 4) == 0) {
+            trns.assign(payload, payload + clen);
+        } else if (std::memcmp(type, "acTL", 4) == 0 && clen >= 8) {
+            has_actl = true;
+            num_frames = abi::rd_be32(payload);
+            num_plays = abi::rd_be32(payload + 4);
+        } else if (std::memcmp(type, "fcTL", 4) == 0 && clen >= 26) {
+            uint32_t seq = abi::rd_be32(payload);
+            if (seq != expected_seq) {
+                seq_ok = false;
+            }
+            ++expected_seq;
+            RawApngFrame rf;
+            rf.fw = abi::rd_be32(payload + 4);
+            rf.fh = abi::rd_be32(payload + 8);
+            rf.fx = abi::rd_be32(payload + 12);
+            rf.fy = abi::rd_be32(payload + 16);
+            rf.delay_num = abi::rd_be16(payload + 20);
+            rf.delay_den = abi::rd_be16(payload + 22);
+            rf.dispose_op = payload[24];
+            rf.blend_op = payload[25];
+            if (!seen_idat && raw_frames.empty()) {
+                idat_is_frame0 = true;
+                rf.uses_idat = true;
+            }
+            raw_frames.push_back(std::move(rf));
+        } else if (std::memcmp(type, "IDAT", 4) == 0) {
+            seen_idat = true;
+            default_idat.insert(default_idat.end(), payload, payload + clen);
+            if (idat_is_frame0 && raw_frames.size() == 1u) {
+                raw_frames[0].zdata.insert(raw_frames[0].zdata.end(), payload, payload + clen);
+            }
+        } else if (std::memcmp(type, "fdAT", 4) == 0 && clen > 4) {
+            uint32_t seq = abi::rd_be32(payload);
+            if (seq != expected_seq) {
+                seq_ok = false;
+            }
+            ++expected_seq;
+            if (!raw_frames.empty() && !raw_frames.back().uses_idat) {
+                raw_frames.back().zdata.insert(raw_frames.back().zdata.end(), payload + 4, payload + clen);
+            }
+        } else if (std::memcmp(type, "IEND", 4) == 0) {
+            break;
+        }
+        pos += clen + 4;
+    }
+
+    if (w == 0 || h == 0 || w > 16384 || h > 16384 ||
+        static_cast<uint64_t>(w) * h > 67108864ULL) return false;
+
+    // Static PNG or invalid APNG sequence -> decode default IDAT as single frame
+    if (!has_actl || num_frames <= 1u || raw_frames.size() <= 1u || !seq_ok) {
+        ImageRgba img;
+        if (!png_detail::decode_png_raw_frame(default_idat.data(), default_idat.size(),
+                                              w, h, depth, ctype, interlace, plte, trns, img))
+            return false;
+        out_frames.push_back({std::move(img), 0u});
+        out_loop_count = 0u;
+        return true;
+    }
+
+    const size_t canvas_bytes = static_cast<size_t>(w) * h * 4u;
+    constexpr size_t kMaxFrameCap = 4096u;
+    constexpr size_t kMaxTotalBytes = 256u * 1024u * 1024u;
+    const size_t frame_limit = (max_frames > 0u) ? max_frames : kMaxFrameCap;
+
+    std::vector<uint8_t> canvas(canvas_bytes, 0);
+    std::vector<uint8_t> prev_canvas;
+
+    for (size_t fi = 0; fi < raw_frames.size(); ++fi) {
+        const RawApngFrame& rf = raw_frames[fi];
+        if (rf.fw == 0 || rf.fh == 0 || rf.fx > w || rf.fy > h ||
+            rf.fw > w - rf.fx || rf.fh > h - rf.fy || rf.zdata.empty()) {
+            break;
+        }
+
+        ImageRgba sub;
+        if (!png_detail::decode_png_raw_frame(rf.zdata.data(), rf.zdata.size(),
+                                              rf.fw, rf.fh, depth, ctype, interlace, plte, trns, sub)) {
+            break;
+        }
+
+        uint8_t dispose = rf.dispose_op;
+        // W3C APNG spec: APNG_DISPOSE_OP_PREVIOUS on first frame acts as APNG_DISPOSE_OP_BACKGROUND
+        if (fi == 0u && dispose == 2u) dispose = 1u;
+
+        if (dispose == 2u) {
+            prev_canvas = canvas;
+        }
+
+        for (uint32_t y = 0; y < rf.fh; ++y) {
+            uint8_t* drow = canvas.data() + (static_cast<size_t>(rf.fy + y) * w + rf.fx) * 4u;
+            const uint8_t* srow = sub.rgba.data() + static_cast<size_t>(y) * rf.fw * 4u;
+            if (rf.blend_op == 0u) {
+                // APNG_BLEND_OP_SOURCE: direct overwrite
+                std::memcpy(drow, srow, static_cast<size_t>(rf.fw) * 4u);
+            } else {
+                // APNG_BLEND_OP_OVER: Porter-Duff SRC_OVER straight alpha blending
+                for (uint32_t x = 0; x < rf.fw; ++x) {
+                    png_detail::blend_over_rgba(drow + static_cast<size_t>(x) * 4u,
+                                                srow + static_cast<size_t>(x) * 4u);
+                }
+            }
+        }
+
+        uint32_t den = (rf.delay_den == 0u) ? 100u : static_cast<uint32_t>(rf.delay_den);
+        uint32_t delay_ms = static_cast<uint32_t>(
+            (static_cast<uint64_t>(rf.delay_num) * 1000ULL + den / 2u) / den);
+        if (delay_ms < 10u) delay_ms = 10u;
+
+        PngFrame pf;
+        pf.image.width = static_cast<int>(w);
+        pf.image.height = static_cast<int>(h);
+        pf.image.rgba = canvas;
+        pf.delay_ms = delay_ms;
+        out_frames.push_back(std::move(pf));
+
+        if (out_frames.size() >= frame_limit) break;
+        if (canvas_bytes > 0 && (out_frames.size() + 1u) > kMaxTotalBytes / canvas_bytes) break;
+
+        if (dispose == 1u) {
+            // APNG_DISPOSE_OP_BACKGROUND: clear frame rectangle to transparent black
+            for (uint32_t y = 0; y < rf.fh; ++y) {
+                std::memset(canvas.data() + (static_cast<size_t>(rf.fy + y) * w + rf.fx) * 4u,
+                            0, static_cast<size_t>(rf.fw) * 4u);
+            }
+        } else if (dispose == 2u) {
+            // APNG_DISPOSE_OP_PREVIOUS: restore canvas prior to this frame
+            if (prev_canvas.size() == canvas.size()) {
+                canvas.swap(prev_canvas);
+            }
         }
     }
 
-    std::vector<uint8_t> raw(expected_raw);
-    size_t actual = 0;
-    if (!inflate_zlib(idat.data(), idat.size(), raw.data(), raw.size(), &actual) || actual < expected_raw)
-        return false;
-
-    out.width = static_cast<int>(w);
-    out.height = static_cast<int>(h);
-    out.rgba.assign(static_cast<size_t>(w) * h * 4u, 0);
-
-    size_t raw_pos = 0;
-    if (interlace == 0) {
-        return png_detail::unfilter_pass(raw.data(), actual, raw_pos, w, h, depth, ctype, plte, trns, 0, 0, 1, 1, out);
-    }
-
-    static constexpr uint32_t kX0[7] = {0, 4, 0, 2, 0, 1, 0};
-    static constexpr uint32_t kY0[7] = {0, 0, 4, 0, 2, 0, 1};
-    static constexpr uint32_t kXS[7] = {8, 8, 4, 4, 2, 2, 1};
-    static constexpr uint32_t kYS[7] = {8, 8, 8, 4, 4, 2, 2};
-    for (int p = 0; p < 7; ++p) {
-        uint32_t pw = (w > kX0[p]) ? (w - kX0[p] + kXS[p] - 1u) / kXS[p] : 0u;
-        uint32_t ph = (h > kY0[p]) ? (h - kY0[p] + kYS[p] - 1u) / kYS[p] : 0u;
-        if (!png_detail::unfilter_pass(raw.data(), actual, raw_pos, pw, ph, depth, ctype, plte, trns,
-                                       kX0[p], kY0[p], kXS[p], kYS[p], out))
+    if (out_frames.empty()) {
+        // Fallback to static default IDAT if animation chunks were malformed
+        ImageRgba img;
+        if (!png_detail::decode_png_raw_frame(default_idat.data(), default_idat.size(),
+                                              w, h, depth, ctype, interlace, plte, trns, img))
             return false;
+        out_frames.push_back({std::move(img), 0u});
+        out_loop_count = 0u;
+        return true;
     }
+
+    out_loop_count = num_plays;
     return true;
 }
 
