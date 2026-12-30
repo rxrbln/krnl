@@ -958,6 +958,12 @@ private:
     uint32_t gl_texcoord2d(Machine&, abi::x86::VmRegs&);
     uint32_t gl_texcoord2fv(Machine&, abi::x86::VmRegs&);
     uint32_t gl_texcoord2dv(Machine&, abi::x86::VmRegs&);
+    uint32_t gl_multitexcoord1f(Machine&, abi::x86::VmRegs&);
+    uint32_t gl_multitexcoord1fv(Machine&, abi::x86::VmRegs&);
+    uint32_t gl_multitexcoord3f(Machine&, abi::x86::VmRegs&);
+    uint32_t gl_multitexcoord3fv(Machine&, abi::x86::VmRegs&);
+    uint32_t gl_multitexcoord4f(Machine&, abi::x86::VmRegs&);
+    uint32_t gl_multitexcoord4fv(Machine&, abi::x86::VmRegs&);
     uint32_t gl_multitexcoord2f(Machine&, abi::x86::VmRegs&);
     uint32_t gl_multitexcoord2fv(Machine&, abi::x86::VmRegs&);
     uint32_t gl_rectf(Machine&, abi::x86::VmRegs&);
