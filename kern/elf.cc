@@ -524,7 +524,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
                 res.dynamic_va = static_cast<hal::VirtAddr>(bias + ph.p_vaddr);
                 continue;
             }
-            if (ph.p_type != kPtLoad) continue;
+            if (ph.p_type != kPtLoad || ph.p_memsz == 0) continue;
             if (res.phdr_va == 0 && eh.e_phoff >= ph.p_offset &&
                 eh.e_phoff < ph.p_offset + ph.p_filesz) {
                 res.phdr_va = static_cast<hal::VirtAddr>(bias + ph.p_vaddr + (eh.e_phoff - ph.p_offset));
@@ -607,7 +607,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
                 res.dynamic_va = static_cast<hal::VirtAddr>(bias + ph.p_vaddr);
                 continue;
             }
-            if (ph.p_type != kPtLoad) continue;
+            if (ph.p_type != kPtLoad || ph.p_memsz == 0) continue;
             if (res.phdr_va == 0 && eh.e_phoff >= ph.p_offset &&
                 eh.e_phoff < ph.p_offset + ph.p_filesz) {
                 res.phdr_va = static_cast<hal::VirtAddr>(bias + ph.p_vaddr + (eh.e_phoff - ph.p_offset));
