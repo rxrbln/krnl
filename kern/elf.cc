@@ -148,7 +148,11 @@ bool load_segment(const hal::HalOps& ops,
 
     // Enforce W^X: reject ELF segments that are simultaneously writable and executable.
     if ((p_flags & kPfW) && (p_flags & kPfX)) {
+#if defined(__hppa__)
+        p_flags &= ~kPfX; // the .plt, whose code only lazy binding would run
+#else
         return false;
+#endif
     }
 
     uint32_t map_flags = 0;

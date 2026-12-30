@@ -2084,6 +2084,13 @@ hal::VirtAddr call_sp(hal::VirtAddr top) {
 // Some ports write the arguments of that function below it: the page may be missing yet, or shared since a fork.
 bool ready_call_sp(Task& t, hal::VirtAddr sp) { return fault_user_range(&t, sp - 16u, 16u, true); }
 
+// The port reads the descriptor of a function that a task starts with: its page may be swapped out.
+void ready_function([[maybe_unused]] Task& t, [[maybe_unused]] hal::VirtAddr function) {
+#if defined(__hppa__) || defined(__ia64__)
+    (void)fault_user_range(&t, function & ~hal::VirtAddr{15}, 16u, false);
+#endif
+}
+
 // Below what a thread without a signal stack uses of its own stack (the largest red zone has 288 bytes).
 hal::VirtAddr own_signal_stack(const Task& t) {
     hal::CtxReg r{};
@@ -2148,6 +2155,7 @@ static bool init_siginfo_frame(Task& t, hal::VirtAddr handler, hal::VirtAddr sta
     } else {
         (void)set_sig_uctx_va(t.slot, 0);
     }
+    ready_function(t, handler);
     if (g_hal->task_init_signal_context) {
         g_hal->task_init_signal_context(&t.ctx, handler, handler_sp_top,
                                         static_cast<hal::Word>(sig),
@@ -2249,6 +2257,7 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
         if (!frame_ok) {
             (void)set_sig_uctx_va(t.slot, 0);
             (void)ready_call_sp(t, call_sp(stack));
+            ready_function(t, handler);
             if (g_hal->task_init_signal_context) {
                 g_hal->task_init_signal_context(&t.ctx, handler, call_sp(stack), static_cast<hal::Word>(sig), 0, 0);
             } else {

@@ -312,10 +312,14 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     auto* f = reinterpret_cast<TrapFrame32*>(ctx->storage);
     for (size_t i = 0; i < sizeof(*f); ++i) reinterpret_cast<uint8_t*>(f)[i] = 0;
     for (size_t i = 0; i < sizeof(ctx->fpu); ++i) ctx->fpu[i] = 0;
-    const uint32_t pc = static_cast<uint32_t>(entry) | 3u; // PL = 3 (user mode)
+    // Bit 1 marks the pointer to a function descriptor of a shared library: code, global pointer
+    uint32_t desc[2] = {static_cast<uint32_t>(entry), 0};
+    if ((entry & 2u) != 0 && !copy_from_user(desc, entry & ~hal::VirtAddr{3}, sizeof(desc))) desc[0] = 0;
+    const uint32_t pc = desc[0] | 3u; // PL = 3 (user mode)
     f->ipsw   = kUserPsw;
     f->iiaoq0 = pc;
     f->iiaoq1 = pc + 4u;
+    f->r[19]  = desc[1];
     f->r[26]  = static_cast<uint32_t>(arg0);
     f->r[27]  = kUserVirtBase; // $global$ = 0x10000000 (PA-RISC DP)
     f->r[30]  = static_cast<uint32_t>(user_sp);

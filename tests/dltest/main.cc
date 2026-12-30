@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -72,6 +73,14 @@ extern "C" int main() {
         return 7;
     }
 
+    // A function pointer leads back to its name, also where it is a descriptor.
+    Dl_info info{};
+    if (!dladdr(reinterpret_cast<void*>(fn), &info) || !info.dli_sname || strcmp(info.dli_sname, "bar_mul") != 0 ||
+        info.dli_saddr != reinterpret_cast<void*>(fn)) {
+        printf("[dltest] FAIL dladdr: %s %p\n", info.dli_sname ? info.dli_sname : "null", info.dli_saddr);
+        return 12;
+    }
+
     // Verify fork() preserves sealed shared .so text/rodata segments in child.
     const pid_t pid = fork();
     if (pid < 0) {
@@ -89,8 +98,16 @@ extern "C" int main() {
         return 10;
     }
 
-    if (dlclose(h) != 0) {
-        printf("[dltest] FAIL dlclose\n");
+    const auto* init_ran = static_cast<const int*>(dlsym(h, "g_bar_init_ran"));
+    auto** fini_ran = static_cast<int**>(dlsym(h, "g_bar_fini_ran"));
+    int closed = 0;
+    if (!init_ran || *init_ran != 1 || !fini_ran) {
+        printf("[dltest] FAIL init\n");
+        return 13;
+    }
+    *fini_ran = &closed;
+    if (dlclose(h) != 0 || closed != 1) {
+        printf("[dltest] FAIL dlclose fini=%d\n", closed);
         return 8;
     }
 

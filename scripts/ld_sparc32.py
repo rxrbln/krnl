@@ -47,7 +47,6 @@ R_SPARC_PC22 = 17
 R_SPARC_WPLT30 = 18
 R_SPARC_COPY = 19
 R_SPARC_GLOB_DAT = 20
-R_SPARC_JMP_SLOT = 21
 R_SPARC_RELATIVE = 22
 R_SPARC_UA32 = 23
 R_SPARC_TLS_IE_HI22 = 67
@@ -61,7 +60,6 @@ R_SPARC_TLS_TPOFF32 = 78
 # Dynamic tags
 DT_NULL = 0
 DT_NEEDED = 1
-DT_PLTRELSZ = 2
 DT_HASH = 4
 DT_STRTAB = 5
 DT_SYMTAB = 6
@@ -70,13 +68,16 @@ DT_RELASZ = 8
 DT_RELAENT = 9
 DT_STRSZ = 10
 DT_SYMENT = 11
+DT_INIT = 12
+DT_FINI = 13
 DT_SONAME = 14
-DT_PLTREL = 20
-DT_JMPREL = 23
 DT_INIT_ARRAY = 25
 DT_FINI_ARRAY = 26
 DT_INIT_ARRAYSZ = 27
 DT_FINI_ARRAYSZ = 28
+
+# A call of another object's function goes through a stub of this size, which takes the address from the function's GOT slot
+PLT_STUB = 28
 
 def align_up(v, a):
     if a <= 1:
@@ -388,12 +389,12 @@ def main():
     buckets["init_array"].sort(key=lambda s: s.name)
     buckets["fini_array"].sort(key=lambda s: s.name)
 
-    # Pre-scan dynamic relocations to size .dynsym, .dynstr, .hash, .got, .plt, .rela.dyn, .rela.plt.
+    # Pre-scan dynamic relocations to size .dynsym, .dynstr, .hash, .got, .plt, .rela.dyn.
     dynsyms = []        # list of (name, bind, stype, defined_tuple_or_None)
     dynsym_map = {}     # name -> index (>= 1)
     got_slots = {}      # key -> slot_index (4 bytes each)
     got_order = []      # list of (kind, key, info)
-    plt_slots = {}      # name -> stub_index (16 bytes each)
+    plt_slots = {}      # name -> stub_index (PLT_STUB bytes each)
     plt_order = []      # list of name
     data_relas_n = 0
 
@@ -458,6 +459,9 @@ def main():
                             if sname not in plt_slots:
                                 plt_slots[sname] = len(plt_order)
                                 plt_order.append(sname)
+                            if ("glob", sname) not in got_slots:
+                                got_slots[("glob", sname)] = len(got_order)
+                                got_order.append(("glob", sname, None))
                     elif r_type in (R_SPARC_32, R_SPARC_UA32):
                         if s.flags & SHF_ALLOC:
                             data_relas_n += 1
@@ -495,9 +499,8 @@ def main():
         dynsym_size = (len(dynsyms) + 1) * 16
         rela_dyn_count = len(got_order) + data_relas_n
         rela_dyn_size = rela_dyn_count * 12
-        rela_plt_size = len(plt_order) * 12
         got_size = max(4, len(got_order) * 4)
-        plt_size = len(plt_order) * 16
+        plt_size = len(plt_order) * PLT_STUB
         dyn_entries_max = len(needed_offs) + 20
         dynamic_size = dyn_entries_max * 8
 
@@ -519,7 +522,7 @@ def main():
         return start, cur
 
     if is_dyn:
-        # Place ELF header + phdrs at vaddr 0 in the first R segment, then metadata, then text, then RW(+X if plt).
+        # Place ELF header + phdrs at vaddr 0 in the first R segment, then metadata, then text, then RW.
         # Reserve 4096 bytes for ELF header + program headers at vaddr 0.
         ro_start = 0
         cur = 4096
@@ -536,8 +539,6 @@ def main():
         cur = align_up(cur, 4)
         rela_dyn_va = cur
         cur += rela_dyn_size
-        rela_plt_va = cur
-        cur += rela_plt_size
         place(buckets["rodata"], 4)
         ro_end = cur
 
@@ -545,14 +546,12 @@ def main():
         text_start = cur
         place(buckets["boot"], 4)
         place(buckets["text"], 4)
+        plt_va = align_up(cur, 4)
+        cur = plt_va + plt_size
         text_end = cur
 
         cur = align_up(cur, 4096)
         rw_start = cur
-        # Put .plt first in RWX (or RW) segment so ld.so can patch JMP_SLOT stubs.
-        plt_va = cur
-        cur += plt_size
-        cur = align_up(cur, 4)
         dynamic_va = cur
         cur += dynamic_size
         cur = align_up(cur, 4)
@@ -622,7 +621,6 @@ def main():
 
     # Build dynamic relocations and GOT/PLT contents when is_dyn.
     rela_dyn = bytearray()
-    rela_plt = bytearray()
     got_data = bytearray(got_size) if is_dyn else None
     plt_data = bytearray(plt_size) if is_dyn else None
 
@@ -651,11 +649,16 @@ def main():
                 rela_dyn.extend(struct.pack(">IIi", slot_va, R_SPARC_TLS_TPOFF32, target))
 
         for stub_i, sname in enumerate(plt_order):
-            stub_va = plt_va + stub_i * 16
-            # Fill stub with nops; ld.so patches sethi/jmpl/nop via R_SPARC_JMP_SLOT.
-            struct.pack_into(">IIII", plt_data, stub_i * 16, 0x01000000, 0x01000000, 0x01000000, 0x01000000)
-            dsym = dynsym_map[sname]
-            rela_plt.extend(struct.pack(">IIi", stub_va, (dsym << 8) | R_SPARC_JMP_SLOT, 0))
+            off = stub_i * PLT_STUB
+            to_got = got_va + got_slots[("glob", sname)] * 4 - (plt_va + off + 4)
+            struct.pack_into(">7I", plt_data, off,
+                             0x8210000F,                      # mov %o7, %g1
+                             0x40000002,                      # call .+8
+                             0x05000000 | to_got >> 10,       # sethi %hi(to_got), %g2
+                             0x8410A000 | (to_got & 0x3FF),   # or %g2, %lo(to_got), %g2
+                             0xC403C002,                      # ld [%o7 + %g2], %g2
+                             0x81C0A000,                      # jmp %g2
+                             0x9E100001)                      # mov %g1, %o7
 
     # Apply relocations.
     for o in objs:
@@ -696,7 +699,7 @@ def main():
                     disp = ((S + A - P) >> 2) & 0x3FFFFFFF
                     struct.pack_into(">I", s.data, r_off, (w & 0xC0000000) | disp)
                 elif r_type == R_SPARC_WPLT30:
-                    target = (plt_va + plt_slots[sname] * 16) if (is_dyn and is_ext) else (S + A)
+                    target = (plt_va + plt_slots[sname] * PLT_STUB) if (is_dyn and is_ext) else (S + A)
                     w, = struct.unpack_from(">I", s.data, r_off)
                     disp = ((target - P) >> 2) & 0x3FFFFFFF
                     struct.pack_into(">I", s.data, r_off, (w & 0xC0000000) | disp)
@@ -805,10 +808,6 @@ def main():
             dyn_entries.append((DT_RELA, rela_dyn_va))
             dyn_entries.append((DT_RELASZ, len(rela_dyn)))
             dyn_entries.append((DT_RELAENT, 12))
-        if len(rela_plt) > 0:
-            dyn_entries.append((DT_JMPREL, rela_plt_va))
-            dyn_entries.append((DT_PLTRELSZ, len(rela_plt)))
-            dyn_entries.append((DT_PLTREL, DT_RELA))
         init_sz = sym_vals["__init_array_end"] - sym_vals["__init_array_start"]
         if init_sz > 0:
             dyn_entries.append((DT_INIT_ARRAY, sym_vals["__init_array_start"]))
@@ -817,6 +816,9 @@ def main():
         if fini_sz > 0:
             dyn_entries.append((DT_FINI_ARRAY, sym_vals["__fini_array_start"]))
             dyn_entries.append((DT_FINI_ARRAYSZ, fini_sz))
+        for tag, sname in ((DT_INIT, "_init"), (DT_FINI, "_fini")):
+            if sname in defined:
+                dyn_entries.append((tag, global_addr[sname]))
         dyn_entries.append((DT_NULL, 0))
         dynamic_data = bytearray()
         for tag, val in dyn_entries:
@@ -824,14 +826,13 @@ def main():
 
         # Segment 0 (R): vaddr 0..ro_end (file offset 0..ro_end)
         # Segment 1 (RX): text_start..text_end
-        # Segment 2 (RWX if plt else RW): rw_start..rw_mem_end
+        # Segment 2 (RW): rw_start..rw_mem_end
         ro_buf = bytearray(ro_end)
         ro_buf[interp_va:interp_va + len(interp_data)] = interp_data
         ro_buf[hash_va:hash_va + len(hash_data)] = hash_data
         ro_buf[dynsym_va:dynsym_va + len(dynsym_data)] = dynsym_data
         ro_buf[dynstr_va:dynstr_va + len(dynstr)] = dynstr
         ro_buf[rela_dyn_va:rela_dyn_va + len(rela_dyn)] = rela_dyn
-        ro_buf[rela_plt_va:rela_plt_va + len(rela_plt)] = rela_plt
         for s in buckets["rodata"]:
             if s.data:
                 ro_buf[s.vaddr:s.vaddr + len(s.data)] = s.data
@@ -843,11 +844,11 @@ def main():
                 if s.data:
                     rel = s.vaddr - text_start
                     text_buf[rel:rel + len(s.data)] = s.data
+        text_buf[plt_va - text_start:] = plt_data
 
         rw_fsz = rw_file_end - rw_start
         rw_msz = rw_mem_end - rw_start
         rw_buf = bytearray(rw_fsz)
-        rw_buf[plt_va - rw_start:plt_va - rw_start + len(plt_data)] = plt_data
         rw_buf[dynamic_va - rw_start:dynamic_va - rw_start + len(dynamic_data)] = dynamic_data
         rw_buf[got_va - rw_start:got_va - rw_start + len(got_data)] = got_data
         for bn in ("init_array", "fini_array", "data", "tdata"):
@@ -867,8 +868,7 @@ def main():
         phdrs.append(struct.pack(">IIIIIIII", PT_LOAD, 0, 0, 0, len(ro_buf), len(ro_buf), 4, 4096))
         if text_fsz > 0:
             phdrs.append(struct.pack(">IIIIIIII", PT_LOAD, text_foff, text_start, text_start, text_fsz, text_fsz, 5, 4096))
-        rw_flags = 7 if plt_size > 0 else 6
-        phdrs.append(struct.pack(">IIIIIIII", PT_LOAD, rw_foff, rw_start, rw_start, rw_fsz, rw_msz, rw_flags, 4096))
+        phdrs.append(struct.pack(">IIIIIIII", PT_LOAD, rw_foff, rw_start, rw_start, rw_fsz, rw_msz, 6, 4096))
         if interp_data:
             phdrs.append(struct.pack(">IIIIIIII", PT_INTERP, interp_va, interp_va, interp_va, len(interp_data), len(interp_data), 4, 1))
         dyn_foff = rw_foff + (dynamic_va - rw_start)

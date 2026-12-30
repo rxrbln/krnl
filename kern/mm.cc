@@ -3275,6 +3275,7 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     if constexpr (sizeof(hal::Word) == 8) {
         if ((sqe.aux[2] >> 47) != 0u) return abi::kErrInval;
     }
+    ready_function(*parent, entry);
     if (parent->ending) return abi::kErrAgain;
     if (!ready_call_sp(*parent, call_sp(stack_top))) return abi::kErrPerm;
     const size_t slot = free_task_slot();

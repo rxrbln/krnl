@@ -123,8 +123,8 @@ constexpr int kRtldNow      = 0x0002;
 constexpr int kRtldNoload   = 0x0004;
 constexpr int kRtldGlobal   = 0x0100;
 constexpr int kRtldNodelete = 0x1000;
+constexpr int64_t kDtPltgot     = 3;
 #if defined(__mips__)
-constexpr int64_t kDtPltgot           = 3;
 constexpr int64_t kDtMipsLocalGotno   = 0x7000000aLL;
 constexpr int64_t kDtMipsSymtabno     = 0x70000011LL;
 constexpr int64_t kDtMipsGotsym       = 0x70000013LL;
@@ -294,6 +294,7 @@ struct Module {
     size_t    needed_count;
     Module*   deps[kMaxNeeded];
     size_t    dep_count;
+    uintptr_t (*descs)[2]; // by symbol and one more, on the CPUs whose function pointers are descriptors
 };
 
 static Module g_mods[kMaxMods];
@@ -718,8 +719,8 @@ static void parse_dynamic(Module& m) {
             case kDtRelsz:       m.relsz = val; break;
             case kDtRelent:      m.relent = val; break;
             case kDtJmprel:      m.jmprel = dyn_ptr(m, val); break;
+            case kDtPltgot:      m.pltgot = dyn_ptr(m, val); break;
 #if defined(__mips__)
-            case kDtPltgot:           m.pltgot = dyn_ptr(m, val); break;
             case kDtMipsLocalGotno:   m.mips_local_gotno = val; break;
             case kDtMipsSymtabno:     m.mips_symtabno = val; break;
             case kDtMipsGotsym:       m.mips_gotsym = val; break;
@@ -923,7 +924,80 @@ static int32_t open_library(abi::IoRing& ring, const char* name, const Module* r
     return -1;
 }
 
+#if defined(__hppa__) || defined(__ia64__)
+#define KRNL_DESCRIPTORS 1
+// A function pointer is the address of a descriptor: the code, and the global pointer of its module. HPPA marks it by bit 1.
+static uintptr_t function_pointer(uintptr_t (&desc)[2], uintptr_t code, const Module& m) {
+    desc[0] = code;
+    desc[1] = m.pltgot;
+#if defined(__hppa__)
+    return reinterpret_cast<uintptr_t>(desc) | 2u;
+#else
+    return reinterpret_cast<uintptr_t>(desc);
+#endif
+}
+#endif
+
+// The code behind a function pointer; addresses of code stay
+static const void* function_code(const void* pointer) {
+#if defined(KRNL_DESCRIPTORS)
+    auto at = reinterpret_cast<uintptr_t>(pointer);
+#if defined(__hppa__)
+    if ((at & 3u) != 2u) return pointer;
+    at -= 2u;
+#endif
+    for (size_t i = 0; i < g_mod_count; ++i) {
+        const Module& m = g_mods[i];
+        if (!m.active) continue;
+        bool own = at - reinterpret_cast<uintptr_t>(m.descs) < m.symcount * sizeof(*m.descs);
+#if defined(__hppa__)
+        own = own || (at >= m.map_lo && at < m.map_hi); // the linker makes some, too
+#endif
+        if (own) return reinterpret_cast<const void*>(*reinterpret_cast<const uintptr_t*>(at));
+    }
+#endif
+    return pointer;
+}
+
+// What a program uses as the address of a symbol
+static uintptr_t symbol_pointer(const Module& m, const ElfSym& sym) {
+    const uintptr_t at = m.base + static_cast<uintptr_t>(sym.st_value);
+#if defined(KRNL_DESCRIPTORS)
+    constexpr uint8_t kSttFunc = 2;
+    const auto i = static_cast<size_t>(&sym - m.symtab);
+    if ((sym.st_info & 0xFu) == kSttFunc && m.descs && i < m.symcount) return function_pointer(m.descs[i], at, m);
+#endif
+    return at;
+}
+
+// The pointer to a function that only its address names: the entry point, DT_INIT and DT_FINI
+static uintptr_t named_function(const Module& m, uintptr_t code) {
+#if defined(KRNL_DESCRIPTORS)
+    return function_pointer(m.descs[m.symcount], code, m);
+#else
+    (void)m;
+    return code;
+#endif
+}
+
+// The tables of a module that has just been mapped
+static bool open_module(abi::IoRing& ring, Module& m) {
+    parse_dynamic(m);
+#if defined(KRNL_DESCRIPTORS)
+    m.descs = static_cast<uintptr_t (*)[2]>(sys_mmap(ring, 0, (m.symcount + 1u) * sizeof(*m.descs), abi::kProtRead | abi::kProtWrite));
+    if (!m.descs) {
+        set_err("no memory for the function descriptors", m.name);
+        return false;
+    }
+#else
+    (void)ring;
+#endif
+    return true;
+}
+
 static void unmap_module_memory(abi::IoRing& ring, Module& m) {
+    if (m.descs) sys_munmap(ring, reinterpret_cast<uintptr_t>(m.descs), (m.symcount + 1u) * sizeof(*m.descs));
+    m.descs = nullptr;
     for (size_t k = 0; k < m.seg_shm_count; ++k) {
         (void)usr::shm_unmap(ring, m.seg_shms[k]);
     }
@@ -1156,13 +1230,13 @@ static Module* load_so(abi::IoRing& ring, const char* name, bool global,
             m.relro_sz = static_cast<size_t>(ph.p_memsz);
         }
     }
-    parse_dynamic(m);
-    if (from_dlopen && (m.noopen || m.tls_memsz > 0)) {
+    const bool opened = open_module(ring, m), refused = from_dlopen && (m.noopen || m.tls_memsz > 0);
+    if (!opened || refused) {
         unmap_module_memory(ring, m);
         m.active = false;
         --g_mod_count;
-        set_err(m.noopen ? "shared object cannot be dlopen'd (DF_1_NOOPEN)"
-                         : "dynamic PT_TLS in dlopen'd module not supported", name);
+        if (opened) set_err(m.noopen ? "shared object cannot be dlopen'd (DF_1_NOOPEN)"
+                                     : "dynamic PT_TLS in dlopen'd module not supported", name);
         return nullptr;
     }
     return &m;
@@ -1326,6 +1400,16 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
         return false;
     };
 
+    [[maybe_unused]] auto address_reloc = [&](bool function) -> bool {
+        uintptr_t s = 0;
+        const Module* sm = nullptr;
+        const ElfSym* sym = nullptr;
+        if (!resolve(false, &s, &sm, &sym)) return false;
+        if (function && sm && sym) s = symbol_pointer(*sm, *sym);
+        *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+        return true;
+    };
+
     [[maybe_unused]] auto copy_reloc_checked = [&]() -> bool {
         uintptr_t s = 0;
         const Module* sm = nullptr;
@@ -1473,16 +1557,8 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
 #elif defined(__hppa__)
     switch (r_type) {
         case 1u:  // R_PARISC_DIR32 (sym=0 -> relative)
-        case 65u: { // R_PARISC_PLABEL32
-            if (r_sym == 0u) {
-                *where = static_cast<uintptr_t>(static_cast<intptr_t>(m.base) + A);
-                return true;
-            }
-            uintptr_t s = 0;
-            if (!resolve(false, &s, nullptr, nullptr)) return false;
-            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
-            return true;
-        }
+        case 65u: // R_PARISC_PLABEL32 (sym=0 -> a descriptor of this module)
+            return address_reloc(r_type == 65u);
         case 129u: { // R_PARISC_IPLT (2-word function descriptor: { code_addr, gp })
             uintptr_t s = 0;
             const Module* sm = nullptr;
@@ -1493,7 +1569,7 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
                 sm = &m;
             }
             where[0] = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
-            where[1] = sm ? sm->base : m.base;
+            where[1] = sm ? sm->pltgot : 0u;
             return true;
         }
         case 153u: { // R_PARISC_TPREL32
@@ -1575,18 +1651,14 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             *where = static_cast<uintptr_t>(static_cast<intptr_t>(m.base) + A);
             return true;
         case 0x27u: // R_IA64_DIR64LSB
-        case 0x47u: { // R_IA64_FPTR64LSB
-            uintptr_t s = 0;
-            if (!resolve(false, &s, nullptr, nullptr)) return false;
-            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
-            return true;
-        }
+        case 0x47u: // R_IA64_FPTR64LSB
+            return address_reloc(r_type == 0x47u);
         case 0x87u: { // R_IA64_IPLTLSB (16-byte function descriptor: { code_addr, gp })
             uintptr_t s = 0;
             const Module* sm = nullptr;
             if (!resolve(false, &s, &sm, nullptr)) return false;
             where[0] = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
-            where[1] = sm ? sm->base : m.base;
+            where[1] = sm ? sm->pltgot : 0u;
             return true;
         }
         case 0x97u: { // R_IA64_TPREL64LSB
@@ -1716,17 +1788,6 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             uintptr_t s = 0;
             if (!resolve(false, &s, nullptr, nullptr)) return false;
             *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
-            return true;
-        }
-        case 21u: { // R_SPARC_JMP_SLOT (patch 12-byte SPARC32 PLT stub: sethi %hi(t),%g1; jmpl %g1+%lo(t),%g0; nop)
-            uintptr_t s = 0;
-            if (!resolve(false, &s, nullptr, nullptr)) return false;
-            const uint32_t target = static_cast<uint32_t>(static_cast<intptr_t>(s) + A);
-            auto* insn = reinterpret_cast<uint32_t*>(where);
-            insn[0] = 0x03000000u | ((target >> 10) & 0x3FFFFFu);
-            insn[1] = 0x81C06000u | (target & 0x3FFu);
-            insn[2] = 0x01000000u;
-            asm volatile("flush %0; flush %1; flush %2" : : "r"(insn), "r"(insn + 1), "r"(insn + 2) : "memory");
             return true;
         }
         case 19u: // R_SPARC_COPY
@@ -1885,7 +1946,7 @@ static void run_one_init(Module& m) {
     if (!m.active || m.inited) return;
     m.inited = true;
     if (m.init_fn) {
-        reinterpret_cast<void (*)()>(m.init_fn)();
+        reinterpret_cast<void (*)()>(named_function(m, m.init_fn))();
     }
     if (m.init_array && m.init_arraysz) {
         const auto* fns = reinterpret_cast<void (*const*)()>(m.init_array);
@@ -2035,7 +2096,7 @@ static void* ld_dlopen(const char* filename, int flags) {
     return ret;
 }
 
-static bool lookup_in_local_dag(const Module* root, const char* symbol, uintptr_t* out_addr) {
+static bool lookup_in_local_dag(const Module* root, const char* symbol, uintptr_t* out) {
     const Module* queue[kMaxMods];
     size_t qh = 0, qt = 0;
     queue[qt++] = root;
@@ -2074,10 +2135,19 @@ static bool lookup_in_local_dag(const Module* root, const char* symbol, uintptr_
         }
     }
     if (best_sym && best_mod) {
-        if (out_addr) *out_addr = best_mod->base + static_cast<uintptr_t>(best_sym->st_value);
+        *out = symbol_pointer(*best_mod, *best_sym);
         return true;
     }
     return false;
+}
+
+// The global scope from a module on
+static bool find_pointer(const char* symbol, size_t start, uintptr_t* out) {
+    const Module* m = nullptr;
+    const ElfSym* sym = nullptr;
+    if (!lookup_symbol(symbol, ldso::VerQuery{}, nullptr, nullptr, start, nullptr, nullptr, &m, &sym)) return false;
+    *out = symbol_pointer(*m, *sym);
+    return true;
 }
 
 static void* ld_dlsym_at(void* handle, const char* symbol, const void* caller_pc) {
@@ -2090,7 +2160,7 @@ static void* ld_dlsym_at(void* handle, const char* symbol, const void* caller_pc
         size_t caller_idx = 0;
         const size_t start = find_mod_index_by_addr(caller_pc, &caller_idx) ? (caller_idx + 1u) : 1u;
         uintptr_t addr = 0;
-        if (lookup_symbol(symbol, ldso::VerQuery{}, nullptr, nullptr, start, nullptr, &addr, nullptr, nullptr)) {
+        if (find_pointer(symbol, start, &addr)) {
             return reinterpret_cast<void*>(addr);
         }
         // Fallback: also search non-global active modules after caller_idx.
@@ -2100,7 +2170,7 @@ static void* ld_dlsym_at(void* handle, const char* symbol, const void* caller_pc
             ldso::VerMatch vm = ldso::VerMatch::kNone;
             const ElfSym* sym = find_sym_in_mod(m, symbol, ldso::VerQuery{}, &vm);
             if (sym && vm != ldso::VerMatch::kNone && static_cast<uint8_t>(sym->st_info >> 4) != kStbLocal) {
-                return reinterpret_cast<void*>(m.base + static_cast<uintptr_t>(sym->st_value));
+                return reinterpret_cast<void*>(symbol_pointer(m, *sym));
             }
         }
         set_err("symbol not found", symbol);
@@ -2110,7 +2180,7 @@ static void* ld_dlsym_at(void* handle, const char* symbol, const void* caller_pc
     // RTLD_DEFAULT (nullptr) or main executable handle: search global scope from index 0.
     if (!handle || handle == &g_mods[0]) {
         uintptr_t addr = 0;
-        if (lookup_symbol(symbol, ldso::VerQuery{}, nullptr, nullptr, 0, nullptr, &addr, nullptr, nullptr)) {
+        if (find_pointer(symbol, 0, &addr)) {
             return reinterpret_cast<void*>(addr);
         }
         set_err("symbol not found", symbol);
@@ -2126,7 +2196,7 @@ static void* ld_dlsym_at(void* handle, const char* symbol, const void* caller_pc
     if (lookup_in_local_dag(m, symbol, &addr)) {
         return reinterpret_cast<void*>(addr);
     }
-    if (lookup_symbol(symbol, ldso::VerQuery{}, nullptr, nullptr, 0, nullptr, &addr, nullptr, nullptr)) {
+    if (find_pointer(symbol, 0, &addr)) {
         return reinterpret_cast<void*>(addr);
     }
     set_err("symbol not found", symbol);
@@ -2177,7 +2247,7 @@ static int ld_dlclose_locked(void* handle) {
             }
         }
     }
-    if (fini_fn) reinterpret_cast<void (*)()>(fini_fn)();
+    if (fini_fn) reinterpret_cast<void (*)()>(named_function(*m, fini_fn))();
     uint32_t spins = 0;
     while (__atomic_exchange_n(&g_dl_lock, 1u, __ATOMIC_ACQUIRE) != 0) {
         if ((++spins & 63u) == 0) {
@@ -2237,6 +2307,7 @@ static int ld_dladdr(const void* addr, Dl_info* info) {
     info->dli_saddr = nullptr;
 
     size_t idx = 0;
+    addr = function_code(addr);
     if (!find_mod_index_by_addr(addr, &idx)) return 0;
     const Module& m = g_mods[idx];
     info->dli_fname = m.name[0] ? m.name : m.soname;
@@ -2265,7 +2336,7 @@ static int ld_dladdr(const void* addr, Dl_info* info) {
     }
     if (best) {
         info->dli_sname = m.strtab + best->st_name;
-        info->dli_saddr = reinterpret_cast<void*>(best_va);
+        info->dli_saddr = reinterpret_cast<void*>(symbol_pointer(m, *best));
     }
     return 1;
 }
@@ -2355,10 +2426,9 @@ extern "C" [[gnu::section(".text.user_entry"), noreturn]] void _start(uintptr_t 
         main_mod.map_lo = main_lo;
         main_mod.map_hi = main_hi;
     }
-    parse_dynamic(main_mod);
 
     // Load all DT_NEEDED dependencies recursively (BFS).
-    if (!load_dependencies(ring, 0, true)) {
+    if (!open_module(ring, main_mod) || !load_dependencies(ring, 0, true)) {
         log_err(ring, g_last_err);
         (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kExit, 0, 0, 0, 127, 0));
         for (;;) {}
@@ -2403,7 +2473,7 @@ extern "C" [[gnu::section(".text.user_entry"), noreturn]] void _start(uintptr_t 
     run_inits(1);
 
     // Transfer control to main's _start(task_id).
-    reinterpret_cast<void (*)(uintptr_t)>(main_entry)(task_id);
+    reinterpret_cast<void (*)(uintptr_t)>(named_function(main_mod, main_entry))(task_id);
     (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kExit, 0, 0, 0, 0, 0));
     for (;;) {}
 }
