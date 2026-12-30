@@ -180,6 +180,20 @@ public:
         return 0;
     }
 
+    // Fast horizontal advance lookup reading only cmap + hmtx (no outline/rasterization).
+    float advance_for_gid(uint32_t gid, float size_px) const {
+        if (!_loaded) return 0.0f;
+        uint32_t hm_idx = (gid < _num_hmetrics) ? gid : (_num_hmetrics - 1u);
+        if (_hmtx + hm_idx * 4u + 4u > _data.size()) return 0.0f;
+        uint16_t adv_w = abi::rd_be16(_data.data() + _hmtx + hm_idx * 4u);
+        return static_cast<float>(adv_w) * scale_for_pixel_height(size_px);
+    }
+
+    float advance(uint32_t cp, float size_px) const {
+        if (!_loaded) return 0.0f;
+        return advance_for_gid(glyph_index(cp), size_px);
+    }
+
     bool rasterize(uint32_t codepoint, float size_px, TtfGlyph& out) const {
         if (!_loaded) return false;
         uint32_t gid = glyph_index(codepoint);

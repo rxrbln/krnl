@@ -253,6 +253,52 @@ template <class _Tp, class _Alloc = allocator<_Tp>> class list {
         __other.__init();
     }
 
+    void splice(const_iterator __pos, list&& __other) noexcept { splice(__pos, __other); }
+
+    void splice(const_iterator __pos, list& __other, const_iterator __it) noexcept {
+        __node_base* __p = const_cast<__node_base*>(__pos.__ptr);
+        __node_base* __n = const_cast<__node_base*>(__it.__ptr);
+        if (__p == __n || __p == __n->__next) return;
+        __n->__prev->__next = __n->__next;
+        __n->__next->__prev = __n->__prev;
+        __n->__prev = __p->__prev;
+        __n->__next = __p;
+        __p->__prev->__next = __n;
+        __p->__prev = __n;
+        if (&__other != this) {
+            --__other.__size_;
+            ++__size_;
+        }
+    }
+
+    void splice(const_iterator __pos, list&& __other, const_iterator __it) noexcept { splice(__pos, __other, __it); }
+
+    void splice(const_iterator __pos, list& __other, const_iterator __first, const_iterator __last) noexcept {
+        if (__first == __last) return;
+        __node_base* __p = const_cast<__node_base*>(__pos.__ptr);
+        __node_base* __f = const_cast<__node_base*>(__first.__ptr);
+        __node_base* __l = const_cast<__node_base*>(__last.__ptr);
+        size_type __count = 0;
+        if (&__other != this) {
+            for (__node_base* __cur = __f; __cur != __l; __cur = __cur->__next) ++__count;
+        }
+        __node_base* __tail = __l->__prev;
+        __f->__prev->__next = __l;
+        __l->__prev = __f->__prev;
+        __f->__prev = __p->__prev;
+        __p->__prev->__next = __f;
+        __tail->__next = __p;
+        __p->__prev = __tail;
+        if (&__other != this) {
+            __other.__size_ -= __count;
+            __size_ += __count;
+        }
+    }
+
+    void splice(const_iterator __pos, list&& __other, const_iterator __first, const_iterator __last) noexcept {
+        splice(__pos, __other, __first, __last);
+    }
+
     void swap(list& __o) noexcept {
         if (this == &__o) return;
         if (empty() && __o.empty()) return;

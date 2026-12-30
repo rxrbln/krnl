@@ -1,4 +1,4 @@
-// Double-ended queue std::deque
+// Double-ended queue std::deque (chunked block-map for C++ pointer/reference stability)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -26,27 +26,71 @@ template <class _Tp, class _Alloc = allocator<_Tp>> class deque {
     typedef const _Tp* const_pointer;
 
   private:
-    _Tp* __buf_;
-    size_type __cap_;
-    size_type __head_;
+    static constexpr size_type __block_elems = (sizeof(_Tp) <= 64) ? 16 : 8;
+
+    _Tp** __map_;
+    size_type __map_cap_;
+    size_type __start_;
     size_type __size_;
     _Alloc __alloc_;
 
-    size_type __idx(size_type __i) const noexcept { return (__head_ + __i) % __cap_; }
+    _Tp* __elem_ptr(size_type __i) const noexcept {
+        size_type __pos = __start_ + __i;
+        return __map_[__pos / __block_elems] + (__pos % __block_elems);
+    }
 
-    void __grow(size_type __min_cap) {
-        size_type __nc = __cap_ ? __cap_ * 2 : 8;
-        if (__nc < __min_cap) __nc = __min_cap;
-        _Tp* __nb = __alloc_.allocate(__nc);
-        for (size_type __i = 0; __i < __size_; ++__i) {
-            size_type __src = __idx(__i);
-            ::new (static_cast<void*>(__nb + __i)) _Tp(move_if_noexcept(__buf_[__src]));
-            __buf_[__src].~_Tp();
+    // Grows the block-pointer map without moving any _Tp elements, preserving all
+    // pointers and references to existing elements as required by [deque.modifiers].
+    void __grow_map(bool __at_front) {
+        size_type __first_blk = 0;
+        size_type __active_blks = 0;
+        if (__size_ > 0) {
+            __first_blk = __start_ / __block_elems;
+            size_type __last_blk = (__start_ + __size_ - 1) / __block_elems;
+            __active_blks = __last_blk - __first_blk + 1;
         }
-        if (__buf_) __alloc_.deallocate(__buf_, __cap_);
-        __buf_ = __nb;
-        __cap_ = __nc;
-        __head_ = 0;
+        size_type __new_cap = __map_cap_ ? __map_cap_ * 2 : 8;
+        if (__new_cap < __active_blks + 4) __new_cap = __active_blks + 4;
+
+        allocator<_Tp*> __map_alloc;
+        _Tp** __new_map = __map_alloc.allocate(__new_cap);
+        for (size_type __i = 0; __i < __new_cap; ++__i) __new_map[__i] = nullptr;
+
+        size_type __new_first = (__new_cap - __active_blks) / 2;
+        if (__at_front && __new_first == 0) __new_first = 1;
+        if (!__at_front && __new_first + __active_blks >= __new_cap) {
+            __new_first = (__new_cap - __active_blks) - 1;
+        }
+
+        if (__map_) {
+            for (size_type __i = 0; __i < __map_cap_; ++__i) {
+                if (__size_ > 0 && __i >= __first_blk && __i < __first_blk + __active_blks) {
+                    __new_map[__new_first + (__i - __first_blk)] = __map_[__i];
+                } else if (__map_[__i]) {
+                    __alloc_.deallocate(__map_[__i], __block_elems);
+                }
+            }
+            __map_alloc.deallocate(__map_, __map_cap_);
+        }
+
+        __map_ = __new_map;
+        __map_cap_ = __new_cap;
+        if (__size_ > 0) {
+            __start_ = __new_first * __block_elems + (__start_ % __block_elems);
+        } else {
+            __start_ = (__map_cap_ / 2) * __block_elems;
+        }
+    }
+
+    void __free_all_blocks() noexcept {
+        if (__map_) {
+            for (size_type __i = 0; __i < __map_cap_; ++__i) {
+                if (__map_[__i]) {
+                    __alloc_.deallocate(__map_[__i], __block_elems);
+                    __map_[__i] = nullptr;
+                }
+            }
+        }
     }
 
   public:
@@ -118,7 +162,8 @@ template <class _Tp, class _Alloc = allocator<_Tp>> class deque {
     typedef std::reverse_iterator<iterator> reverse_iterator;
     typedef std::reverse_iterator<const_iterator> const_reverse_iterator;
 
-    deque() noexcept : __buf_(nullptr), __cap_(0), __head_(0), __size_(0), __alloc_() {}
+    deque() noexcept : __map_(nullptr), __map_cap_(0), __start_(0), __size_(0), __alloc_() {}
+    explicit deque(const _Alloc& __a) noexcept : __map_(nullptr), __map_cap_(0), __start_(0), __size_(0), __alloc_(__a) {}
     deque(initializer_list<_Tp> __il) : deque() {
         for (const auto& __v : __il) push_back(__v);
     }
@@ -126,16 +171,19 @@ template <class _Tp, class _Alloc = allocator<_Tp>> class deque {
         for (size_type __i = 0; __i < __o.__size_; ++__i) push_back(__o[__i]);
     }
     deque(deque&& __o) noexcept
-        : __buf_(__o.__buf_), __cap_(__o.__cap_), __head_(__o.__head_), __size_(__o.__size_),
+        : __map_(__o.__map_), __map_cap_(__o.__map_cap_), __start_(__o.__start_), __size_(__o.__size_),
           __alloc_(move(__o.__alloc_)) {
-        __o.__buf_ = nullptr;
-        __o.__cap_ = 0;
-        __o.__head_ = 0;
+        __o.__map_ = nullptr;
+        __o.__map_cap_ = 0;
+        __o.__start_ = 0;
         __o.__size_ = 0;
     }
     ~deque() {
         clear();
-        if (__buf_) __alloc_.deallocate(__buf_, __cap_);
+        if (__map_) {
+            allocator<_Tp*> __map_alloc;
+            __map_alloc.deallocate(__map_, __map_cap_);
+        }
     }
 
     deque& operator=(const deque& __o) {
@@ -148,22 +196,25 @@ template <class _Tp, class _Alloc = allocator<_Tp>> class deque {
     deque& operator=(deque&& __o) noexcept {
         if (this != &__o) {
             clear();
-            if (__buf_) __alloc_.deallocate(__buf_, __cap_);
-            __buf_ = __o.__buf_;
-            __cap_ = __o.__cap_;
-            __head_ = __o.__head_;
+            if (__map_) {
+                allocator<_Tp*> __map_alloc;
+                __map_alloc.deallocate(__map_, __map_cap_);
+            }
+            __map_ = __o.__map_;
+            __map_cap_ = __o.__map_cap_;
+            __start_ = __o.__start_;
             __size_ = __o.__size_;
             __alloc_ = move(__o.__alloc_);
-            __o.__buf_ = nullptr;
-            __o.__cap_ = 0;
-            __o.__head_ = 0;
+            __o.__map_ = nullptr;
+            __o.__map_cap_ = 0;
+            __o.__start_ = 0;
             __o.__size_ = 0;
         }
         return *this;
     }
 
-    reference operator[](size_type __i) noexcept { return __buf_[__idx(__i)]; }
-    const_reference operator[](size_type __i) const noexcept { return __buf_[__idx(__i)]; }
+    reference operator[](size_type __i) noexcept { return *__elem_ptr(__i); }
+    const_reference operator[](size_type __i) const noexcept { return *__elem_ptr(__i); }
     reference at(size_type __i) {
         if (__i >= __size_) __throw_out_of_range("deque::at");
         return (*this)[__i];
@@ -192,25 +243,37 @@ template <class _Tp, class _Alloc = allocator<_Tp>> class deque {
     size_type size() const noexcept { return __size_; }
 
     void clear() noexcept {
-        for (size_type __i = 0; __i < __size_; ++__i) __buf_[__idx(__i)].~_Tp();
-        __head_ = 0;
+        for (size_type __i = 0; __i < __size_; ++__i) __elem_ptr(__i)->~_Tp();
+        __free_all_blocks();
         __size_ = 0;
+        __start_ = (__map_cap_ / 2) * __block_elems;
     }
 
     template <class... _Args> reference emplace_back(_Args&&... __args) {
-        if (__size_ == __cap_) __grow(__size_ + 1);
-        size_type __slot = __idx(__size_);
-        ::new (static_cast<void*>(__buf_ + __slot)) _Tp(forward<_Args>(__args)...);
+        size_type __end_pos = __start_ + __size_;
+        size_type __blk = __end_pos / __block_elems;
+        if (__blk >= __map_cap_) {
+            __grow_map(false);
+            __end_pos = __start_ + __size_;
+            __blk = __end_pos / __block_elems;
+        }
+        if (!__map_[__blk]) __map_[__blk] = __alloc_.allocate(__block_elems);
+        _Tp* __slot = __map_[__blk] + (__end_pos % __block_elems);
+        ::new (static_cast<void*>(__slot)) _Tp(forward<_Args>(__args)...);
         ++__size_;
-        return __buf_[__slot];
+        return *__slot;
     }
 
     template <class... _Args> reference emplace_front(_Args&&... __args) {
-        if (__size_ == __cap_) __grow(__size_ + 1);
-        __head_ = (__head_ == 0) ? (__cap_ - 1) : (__head_ - 1);
-        ::new (static_cast<void*>(__buf_ + __head_)) _Tp(forward<_Args>(__args)...);
+        if (__start_ == 0) __grow_map(true);
+        size_type __new_start = __start_ - 1;
+        size_type __blk = __new_start / __block_elems;
+        if (!__map_[__blk]) __map_[__blk] = __alloc_.allocate(__block_elems);
+        _Tp* __slot = __map_[__blk] + (__new_start % __block_elems);
+        ::new (static_cast<void*>(__slot)) _Tp(forward<_Args>(__args)...);
+        __start_ = __new_start;
         ++__size_;
-        return __buf_[__head_];
+        return *__slot;
     }
 
     void push_back(const _Tp& __v) { emplace_back(__v); }
@@ -221,23 +284,48 @@ template <class _Tp, class _Alloc = allocator<_Tp>> class deque {
     void pop_back() noexcept {
         if (__size_ > 0) {
             --__size_;
-            __buf_[__idx(__size_)].~_Tp();
+            size_type __pos = __start_ + __size_;
+            size_type __blk = __pos / __block_elems;
+            size_type __off = __pos % __block_elems;
+            __map_[__blk][__off].~_Tp();
+            if (__off == 0 || __size_ == 0) {
+                __alloc_.deallocate(__map_[__blk], __block_elems);
+                __map_[__blk] = nullptr;
+            }
+            if (__size_ == 0) __start_ = (__map_cap_ / 2) * __block_elems;
         }
     }
 
     void pop_front() noexcept {
         if (__size_ > 0) {
-            __buf_[__head_].~_Tp();
-            __head_ = (__head_ + 1) % __cap_;
+            size_type __blk = __start_ / __block_elems;
+            size_type __off = __start_ % __block_elems;
+            __map_[__blk][__off].~_Tp();
+            ++__start_;
             --__size_;
+            if (__off == __block_elems - 1 || __size_ == 0) {
+                __alloc_.deallocate(__map_[__blk], __block_elems);
+                __map_[__blk] = nullptr;
+            }
+            if (__size_ == 0) __start_ = (__map_cap_ / 2) * __block_elems;
         }
+    }
+
+    void resize(size_type __n) {
+        while (__size_ > __n) pop_back();
+        while (__size_ < __n) emplace_back();
+    }
+
+    void resize(size_type __n, const _Tp& __val) {
+        while (__size_ > __n) pop_back();
+        while (__size_ < __n) push_back(__val);
     }
 
     void swap(deque& __o) noexcept {
         using std::swap;
-        swap(__buf_, __o.__buf_);
-        swap(__cap_, __o.__cap_);
-        swap(__head_, __o.__head_);
+        swap(__map_, __o.__map_);
+        swap(__map_cap_, __o.__map_cap_);
+        swap(__start_, __o.__start_);
         swap(__size_, __o.__size_);
         swap(__alloc_, __o.__alloc_);
     }
