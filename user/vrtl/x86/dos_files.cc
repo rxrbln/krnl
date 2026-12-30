@@ -1158,7 +1158,9 @@ void Dos::device_control() {
     if (!f) return fail(kBadHandle);
     switch (function) {
     case 0x00: {
-        const bool terminal = f->fd == 2 ? isatty(2) : _console.is_terminal();
+        // Input and output are one device in DOS, but two here
+        const int fd = f->fd == 2 ? 2 : static_cast<uint16_t>(_g->rbx) == 1u ? 1 : 0;
+        const bool terminal = fd == 0 ? _console.is_terminal() : (fd == 1 && _machine->screen_shown()) || isatty(fd);
         uint16_t info = 0x80D3;
         if (f->kind == File::kIso) info = static_cast<uint16_t>(f->iso_drive & 0x3Fu);
         else if (f->kind == File::kHost) info = static_cast<uint16_t>(f->drive & 0x3Fu);
