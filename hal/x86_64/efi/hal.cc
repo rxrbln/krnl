@@ -945,16 +945,25 @@ hal::AspaceId aspace_create() {
 
 void aspace_destroy(hal::AspaceId aspace) {
     AspaceRec* r = g_aspaces.get(aspace);
-    if (!r) return;
+    if (!r || !r->pml4) return;
+    uint64_t* const pml4 = r->pml4;
+    uint64_t* const pdpt = r->pdpt;
+    r->pml4 = nullptr;
+    r->pdpt = nullptr;
+    r->pd = nullptr;
     Cpu& me = this_cpu();
     if (me.loaded_aspace == aspace) {
         me.loaded_aspace = 0;
         asm volatile("mov %0, %%cr3" : : "r"(reinterpret_cast<uint64_t>(&g_kern_pml4[0])) : "memory");
     }
+    for (uint32_t c = 0; c < g_cpu.count(); ++c) {
+        if (g_cpu[c].loaded_aspace == aspace) g_cpu[c].loaded_aspace = 0xFFFFFFFFu;
+    }
+    if (g_callbacks && g_callbacks->tlb_shootdown_all) g_callbacks->tlb_shootdown_all();
     // PDs of the user and the device window, each with its PTs (skipping 2 MiB huge-page leaves).
     for (size_t e = kUserPdptFirst; e < kDevPdptFirst + kDevPdptCount; ++e) {
-        if ((r->pdpt[e] & 1ULL) == 0) continue;
-        auto* pd = reinterpret_cast<uint64_t*>(phys_ptr(r->pdpt[e] & 0x000FFFFFFFFFF000ULL));
+        if ((pdpt[e] & 1ULL) == 0) continue;
+        auto* pd = reinterpret_cast<uint64_t*>(phys_ptr(pdpt[e] & 0x000FFFFFFFFFF000ULL));
         for (size_t d = 0; d < 512; ++d) {
             if ((pd[d] & 1ULL) != 0 && (pd[d] & (1ULL << 7)) == 0) {
                 free_table(reinterpret_cast<void*>(phys_ptr(pd[d] & 0x000FFFFFFFFFF000ULL)));
@@ -962,14 +971,11 @@ void aspace_destroy(hal::AspaceId aspace) {
         }
         free_table(pd);
     }
-    free_table(r->pdpt);
-    free_table(r->pml4);
+    free_table(pdpt);
+    free_table(pml4);
     {
         hal::x86::IoMapGuard g;
         r->io_ranges.release(io_map_pages());
-    }
-    for (uint32_t c = 0; c < g_cpu.count(); ++c) {
-        if (g_cpu[c].loaded_aspace == aspace) g_cpu[c].loaded_aspace = 0xFFFFFFFFu;
     }
     g_aspaces.release(aspace);
 }
@@ -3122,6 +3128,9 @@ bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
     return hal::ctx_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, out);
 }
 bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
+    if (!ctx) return false;
+    // Reject non-canonical or kernel-half RIP/RSP so iretq can never #GP in Ring 0.
+    if ((idx == 0 || idx == 1) && (value >> 47) != 0) return false;
     reinterpret_cast<TrapFrame64*>(ctx)->vector = 0; // SYSRET would lose RCX and R11
     return hal::ctx_set_reg_from_table(kCtxRegs, sizeof(kCtxRegs) / sizeof(kCtxRegs[0]), ctx, idx, value);
 }
@@ -4969,7 +4978,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
             frame->rip = reinterpret_cast<uintptr_t>(hal_rdpmc_fault);
             return 0;
         }
-        if (ip == reinterpret_cast<uintptr_t>(hal_probe_insn) && frame->vector == 14) {
+        if (ip == reinterpret_cast<uintptr_t>(hal_probe_insn) && (frame->vector == 14 || frame->vector == 13)) {
             frame->rip = reinterpret_cast<uintptr_t>(hal_rdmsr_fault); // returns 1
             return 0;
         }

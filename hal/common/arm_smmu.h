@@ -130,6 +130,15 @@ struct ArmSmmuv3 {
         (void)push_cmd(kCmdSync, 0);
     }
 
+    void write_ste_abort(uint32_t sid) {
+        auto* ste = static_cast<uint64_t*>(ptr(strtab_pa)) + static_cast<size_t>(sid) * 8u;
+        // V=1 (bit 0), Config=0b000 (abort all transactions without fault storm)
+        ste[0] = (1ULL << 0);
+        dsb();
+        for (size_t k = 1; k < 8u; ++k) ste[k] = 0;
+        dsb();
+    }
+
     void write_ste_bypass(uint32_t sid) {
         auto* ste = static_cast<uint64_t*>(ptr(strtab_pa)) + static_cast<size_t>(sid) * 8u;
         for (size_t k = 0; k < 8u; ++k) ste[k] = 0;
@@ -140,7 +149,10 @@ struct ArmSmmuv3 {
 
     void write_ste_stage2(uint32_t sid, uint16_t vmid, uint64_t s2ttb_pa) {
         auto* ste = static_cast<uint64_t*>(ptr(strtab_pa)) + static_cast<size_t>(sid) * 8u;
-        for (size_t k = 0; k < 8u; ++k) ste[k] = 0;
+        // Invalidate DW0 before rewriting upper fields so live SMMU never observes partial STE.
+        ste[0] = 0;
+        dsb();
+        for (size_t k = 1; k < 8u; ++k) ste[k] = 0;
         // DW2: S2VMID (bits 15:0), S2T0SZ=16 (48-bit IPA, bits 37:32), S2SL0=2 (start L0, bits 39:38),
         //      S2IR0=1 (WB, bits 41:40), S2OR0=1 (WB, bits 43:42), S2SH0=3 (IS, bits 45:44),
         //      S2TG=0 (4KiB, bits 47:46), S2PS=5 (48-bit PA, bits 50:48), S2AA64=1 (bit 51), S2R=1 (bit 58)
@@ -328,7 +340,7 @@ struct ArmSmmuv3 {
                 break;
             }
         }
-        write_ste_bypass(sid);
+        write_ste_abort(sid);
         (void)push_cmd(kCmdCfgiSte | (static_cast<uint64_t>(sid) << 32), 1ULL);
         (void)push_cmd(kCmdTlbiNsnhAll, 0);
         cmd_sync();

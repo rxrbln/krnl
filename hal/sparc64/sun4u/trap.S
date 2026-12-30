@@ -559,7 +559,7 @@ hal_trap_common:
     wrpr    %g0, 6, %cansave
     wrpr    %g0, 0, %canrestore
     wrpr    %g0, 0, %otherwin
-    wrpr    %g0, 6, %cleanwin
+    wrpr    %g0, 0, %cleanwin       /* force clean_window trap so kernel register windows never leak */
     /* WSTATE.NORMAL=1 (ASI_AIUP spill/fill) for user mode, 0 when a kernel fault resumes */
     srlx    %g6, 10, %g3
     and     %g3, 1, %g3
@@ -606,7 +606,7 @@ hal_enter_user_mode_asm:
     wrpr    %g0, 6, %cansave
     wrpr    %g0, 0, %canrestore
     wrpr    %g0, 0, %otherwin
-    wrpr    %g0, 6, %cleanwin
+    wrpr    %g0, 0, %cleanwin       /* force clean_window trap so kernel register windows never leak */
     wrpr    %g0, 1, %wstate         /* user mode uses WSTATE.NORMAL=1 (ASI_AIUP spill/fill) */
     wrpr    %g0, 1, %tl
     wrpr    %g4, 0, %tpc

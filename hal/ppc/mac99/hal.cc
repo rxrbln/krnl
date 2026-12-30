@@ -311,9 +311,12 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     const uint32_t* pte = find_pte(vsid_of(g_loaded_aspace), va);
     if (!pte) return false;
     const uint32_t pte1 = pte[1];
+    if ((pte1 & 0x28u) != 0u) return false; // reject cache-inhibited / guarded device MMIO
     const uint32_t pp = pte1 & 3u;
     if (write && pp != 2u) return false;
-    *out_pa = pte1 & ~0xFFFu;
+    const hal::PhysAddr pa = pte1 & ~0xFFFu;
+    if (pa >= kBat0Size) return false;
+    *out_pa = pa;
     return true;
 }
 

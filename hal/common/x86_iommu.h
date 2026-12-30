@@ -327,6 +327,11 @@ struct AmdIommu {
                 u.active = false;
             }
         }
+        bool any_active = false;
+        for (size_t i = 0; i < unit_count; ++i) {
+            if (units[i].active) any_active = true;
+        }
+        ready = any_active;
     }
 
     int32_t create_domain() {

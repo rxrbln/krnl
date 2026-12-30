@@ -132,7 +132,8 @@ hal_sysenter_entry:
     pushl %edx            /* user_eip */
     pushl $0              /* error_code */
     pushl $0x80           /* vector 0x80 = syscall */
-    cld
+    pushl $0x2            /* clear live NT, AC, DF, TF, IF before Ring-0 execution */
+    popfl
     pusha
     push %ds
     push %es
@@ -181,7 +182,8 @@ hal_amd_syscall_entry:
     add $28, %ecx
     mov %ecx, %ss:hal_amd_kstack
     mov %edx, %ecx        /* restore arg1 into ecx for TrapFrame */
-    cld
+    pushl $0x2            /* clear live NT, AC, DF, TF, IF before Ring-0 execution */
+    popfl
     pusha
     push %ds
     push %es

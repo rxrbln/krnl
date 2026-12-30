@@ -786,6 +786,13 @@ void aspace_destroy(hal::AspaceId aspace) {
     uint32_t* pd = r->pd;
     r->pd = nullptr;
     spin_unlock(g_kpd_lock);
+    for (uint32_t c = 0; c < g_cpu.count(); ++c) {
+        if (g_cpu[c].loaded_aspace == aspace) {
+            g_cpu[c].loaded_aspace = 0xFFFFFFFFu;
+            g_cpu[c].loaded_cr3 = 0u;
+        }
+    }
+    if (g_callbacks && g_callbacks->tlb_shootdown_all) g_callbacks->tlb_shootdown_all();
     if (pd && g_callbacks && g_callbacks->free_pt_page) {
         for (size_t i = 0; i < 768; ++i) {
             if ((pd[i] & 1u) != 0u) {
@@ -798,12 +805,6 @@ void aspace_destroy(hal::AspaceId aspace) {
     {
         hal::x86::IoMapGuard g;
         r->io_ranges.release(io_map_pages());
-    }
-    for (uint32_t c = 0; c < g_cpu.count(); ++c) {
-        if (g_cpu[c].loaded_aspace == aspace) {
-            g_cpu[c].loaded_aspace = 0xFFFFFFFFu;
-            g_cpu[c].loaded_cr3 = 0u;
-        }
     }
     g_aspaces.release(aspace);
 }

@@ -390,7 +390,12 @@ struct AppleDart {
 
         auto* l2 = static_cast<uint64_t*>(alloc.phys_to_virt(alloc.ctx, l2_phys));
         if (!l2) return false;
+        const bool had_old = (rd_pte(&l2[l2_idx]) & 1ULL) != 0u;
         wr_pte(&l2[l2_idx], format_pte(phys, flags, true));
+#if defined(__aarch64__)
+        asm volatile("dsb ishst" ::: "memory");
+#endif
+        if (had_old) flush_tlb(sid);
         return true;
     }
 
@@ -416,6 +421,10 @@ struct AppleDart {
         if (!l2) return false;
         const bool was_valid = (rd_pte(&l2[l2_idx]) & 1ULL) != 0u;
         wr_pte(&l2[l2_idx], 0u);
+#if defined(__aarch64__)
+        asm volatile("dsb ishst" ::: "memory");
+#endif
+        if (was_valid) flush_tlb(sid);
         return was_valid;
     }
 

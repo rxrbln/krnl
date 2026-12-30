@@ -169,7 +169,7 @@ inline bool translate_user(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) 
     if (!g_state.hooks.aspace_query_page) return false;
     uint32_t flags = 0;
     return g_state.hooks.aspace_query_page(g_state.current_aspace, va & ~0xFFFULL, out_pa, &flags) &&
-           *out_pa != 0 && (!write || (flags & hal::kMapWrite));
+           *out_pa != 0 && (flags & hal::kMapDevice) == 0 && (!write || (flags & hal::kMapWrite));
 }
 
 inline bool copy_from_user(void* dst, hal::VirtAddr src_va, size_t len) {

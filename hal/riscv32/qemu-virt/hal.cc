@@ -345,22 +345,34 @@ hal::AspaceId aspace_create() {
 
 void aspace_destroy(hal::AspaceId id) {
     AspaceRec* rec = g_aspaces.get(id);
-    if (!rec) return;
-    if (rec->l1 && g_callbacks && g_callbacks->free_pt_page) {
+    if (!rec || !rec->l1) return;
+    uint32_t* const l1 = rec->l1;
+    const hal::PhysAddr l1_pa = rec->l1_pa;
+    rec->l1 = nullptr;
+    rec->l1_pa = 0;
+    Cpu& me = this_cpu();
+    if (me.cur_aspace == id) {
+        me.cur_aspace = 0;
+        asm volatile("sfence.vma\ncsrw satp, %0\nsfence.vma" :: "r"(g_kernel_satp) : "memory");
+    }
+    if (g_callbacks && g_callbacks->tlb_shootdown_all) g_callbacks->tlb_shootdown_all();
+    asm volatile("sfence.vma" ::: "memory");
+    if (g_callbacks && g_callbacks->free_pt_page) {
         for (uint32_t i = 0; i < 768u; ++i) {
-            if (rec->l1[i] & kPteV) {
-                const hal::PhysAddr l0_pa = (rec->l1[i] >> 10) << 12;
+            if (l1[i] & kPteV) {
+                const hal::PhysAddr l0_pa = (l1[i] >> 10) << 12;
                 g_callbacks->free_pt_page(l0_pa);
             }
         }
-        g_callbacks->free_pt_page(rec->l1_pa);
+        g_callbacks->free_pt_page(l1_pa);
     }
     g_aspaces.release(id);
 }
 
 bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
     AspaceRec* rec = g_aspaces.get(id);
-    if (!rec || !rec->l1 || va >= kRamVirtBase) return false;
+    if (!rec || !rec->l1 || (va & 0xFFFu) != 0u || (pa & 0xFFFu) != 0u ||
+        va < 0x10000u || va >= kRamVirtBase) return false;
     const uint32_t vpn1 = static_cast<uint32_t>(va >> 22) & 0x3FFu;
     const uint32_t vpn0 = static_cast<uint32_t>(va >> 12) & 0x3FFu;
     uint32_t* l0 = nullptr;
@@ -378,6 +390,8 @@ bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint3
     }
     if (flags == 0u) {
         l0[vpn0] = 0u;
+    } else if ((flags & hal::kMapProtNone) != 0u) {
+        l0[vpn0] = sv32_pte(static_cast<uint32_t>(pa), kPteV | kPteR | kPteA | kPteD);
     } else {
         uint32_t pte_flags = kPteV | kPteU | kPteA;
         if (flags & hal::kMapRead) pte_flags |= kPteR;
@@ -435,7 +449,11 @@ void phys_zero(hal::PhysAddr dst, size_t n) {
 }
 
 void icache_sync(hal::PhysAddr, size_t) {
-    asm volatile("fence.i" ::: "memory");
+    register uintptr_t a0 asm("a0") = 0;
+    register uintptr_t a1 asm("a1") = ~uintptr_t{0}; // all harts
+    register uintptr_t a6 asm("a6") = 0;
+    register uintptr_t a7 asm("a7") = 0x52464E43; // SBI RFNC remote_fence_i
+    asm volatile("fence rw, rw; fence.i; ecall" : "+r"(a0), "+r"(a1) : "r"(a6), "r"(a7) : "memory");
 }
 
 // The page tables of the loaded address space decide: a page that is not there yet is reported, and the kernel

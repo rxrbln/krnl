@@ -428,7 +428,11 @@ struct IntelVtd {
             domains[i].used = true;
             domains[i].did = static_cast<uint16_t>(i + 2u); // DID=1 reserved for pass-through
             domains[i].root_pa = root;
-            domains[i].agaw48 = units[0].agaw48;
+            bool all_agaw48 = true;
+            for (size_t u = 0; u < unit_count; ++u) {
+                if (!units[u].agaw48) all_agaw48 = false;
+            }
+            domains[i].agaw48 = all_agaw48;
             return static_cast<int32_t>(i);
         }
         return -1;
@@ -570,11 +574,14 @@ struct IntelVtd {
         for (size_t i = 0; i < unit_count; ++i) {
             Unit& u = units[i];
             auto* ctx = static_cast<uint64_t*>(ptr(u.ctx_pa[bus]));
-            // Context entry: Present=1, T=00b (untranslated via SLPT), SLPTPTR=d.root_pa
+            // Write hi (AGAW + DID) before setting Present=1 in lo so hardware never sees a half-written entry.
             const uint64_t lo = (d.root_pa & ~0xFFFULL) | 1ULL;
-            const uint64_t hi = (u.agaw48 ? 2ULL : 1ULL) | (static_cast<uint64_t>(d.did) << 8);
-            ctx[df * 2u] = lo;
-            ctx[df * 2u + 1u] = hi;
+            const uint64_t hi = (d.agaw48 ? 2ULL : 1ULL) | (static_cast<uint64_t>(d.did) << 8);
+            __atomic_store_n(&ctx[df * 2u], 0ULL, __ATOMIC_RELEASE);
+            flush_if_incoherent(u, &ctx[df * 2u], 16u);
+            if (u.te_enabled) invalidate_context_global(u);
+            __atomic_store_n(&ctx[df * 2u + 1u], hi, __ATOMIC_RELEASE);
+            __atomic_store_n(&ctx[df * 2u], lo, __ATOMIC_RELEASE);
             flush_if_incoherent(u, &ctx[df * 2u], 16u);
             if (!u.te_enabled) (void)enable_translation(u);
             invalidate_context_global(u);
@@ -604,13 +611,9 @@ struct IntelVtd {
             Unit& u = units[i];
             if (u.ctx_pa[bus] == 0) continue;
             auto* ctx = static_cast<uint64_t*>(ptr(u.ctx_pa[bus]));
-            if (u.has_pt) {
-                ctx[df * 2u] = (1ULL << 0) | (2ULL << 2);
-                ctx[df * 2u + 1u] = (u.agaw48 ? 2ULL : 1ULL) | (1ULL << 8);
-            } else {
-                ctx[df * 2u] = 0;
-                ctx[df * 2u + 1u] = 0;
-            }
+            // Block DMA on detach (Present=0) rather than reverting to unrestricted pass-through.
+            __atomic_store_n(&ctx[df * 2u], 0ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&ctx[df * 2u + 1u], 0ULL, __ATOMIC_RELEASE);
             flush_if_incoherent(u, &ctx[df * 2u], 16u);
             invalidate_context_global(u);
             invalidate_iotlb_domain(u, old_did);

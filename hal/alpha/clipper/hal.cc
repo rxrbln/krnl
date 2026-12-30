@@ -468,11 +468,13 @@ bool translate_user(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
 }
 
 bool copy_from_user(void* dst, hal::VirtAddr src, size_t len) {
-    return hal::copy_from_user_pages<kPageSize>(dst, src, len, translate_user, phys_to_virt);
+    return hal::user_range_valid(src, len, kUserVirtBase, kUserVirtSize) &&
+           hal::copy_from_user_pages<kPageSize>(dst, src, len, translate_user, phys_to_virt);
 }
 
 bool copy_to_user(hal::VirtAddr dst, const void* src, size_t len) {
-    return hal::copy_to_user_pages<kPageSize>(dst, src, len, translate_user, phys_to_virt);
+    return hal::user_range_valid(dst, len, kUserVirtBase, kUserVirtSize) &&
+           hal::copy_to_user_pages<kPageSize>(dst, src, len, translate_user, phys_to_virt);
 }
 
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
@@ -513,10 +515,11 @@ void ctx_store(hal::TaskContext* ctx) {
     }
 }
 
+alignas(16) uint8_t g_zero_fpu[sizeof(hal::TaskContext::fpu)]{};
+
 void ctx_load(const hal::TaskContext* ctx) {
-    if (ctx && ctx->fpu_valid) {
-        alpha_fpu_load(ctx->fpu);
-    }
+    if (!ctx) return;
+    alpha_fpu_load(ctx->fpu_valid ? ctx->fpu : g_zero_fpu);
 }
 
 constexpr hal::RegDesc kRegs[] = {

@@ -128,8 +128,13 @@ inline bool ctx_reg_from_table(const RegDesc* t, size_t n, const TaskContext* ct
     if (!ctx || idx >= n) return false;
     const uint8_t* p = ctx->storage + t[idx].off;
     uint64_t v = 0;
-    if (t[idx].bytes == 8) memcpy(&v, p, 8);
-    else {
+    if (t[idx].bytes == 8) {
+        memcpy(&v, p, 8);
+    } else if (t[idx].bytes == 2) {
+        uint16_t h;
+        memcpy(&h, p, 2);
+        v = h;
+    } else {
         uint32_t w;
         memcpy(&w, p, 4);
         v = w;
@@ -147,6 +152,7 @@ inline bool ctx_set_reg_from_table(const RegDesc* t, size_t n, TaskContext* ctx,
         memcpy(p, &w, sizeof(w));
     };
     if (t[idx].bytes == 8) merge(uint64_t{});
+    else if (t[idx].bytes == 2) merge(uint16_t{});
     else merge(uint32_t{});
     return true;
 }

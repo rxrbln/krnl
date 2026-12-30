@@ -85,15 +85,27 @@ inline void tlbiall() {
     isb();
 }
 
-inline void tlbiasid(uint32_t asid) {
+inline void tlbiasid(uint32_t asid, bool smp = false) {
+#if __ARM_ARCH >= 7
+    if (smp) asm volatile("mcr p15, 0, %0, c8, c3, 2" : : "r"(asid & 0xFFu) : "memory"); // TLBIASIDIS
+    else asm volatile("mcr p15, 0, %0, c8, c7, 2" : : "r"(asid & 0xFFu) : "memory");
+#else
+    (void)smp;
     asm volatile("mcr p15, 0, %0, c8, c7, 2" : : "r"(asid & 0xFFu) : "memory");
+#endif
     dsb();
     isb();
 }
 
-inline void tlbimva(uint32_t va, uint32_t asid) {
+inline void tlbimva(uint32_t va, uint32_t asid, bool smp = false) {
     const uint32_t val = (va & ~0xFFFu) | (asid & 0xFFu);
+#if __ARM_ARCH >= 7
+    if (smp) asm volatile("mcr p15, 0, %0, c8, c3, 1" : : "r"(val) : "memory"); // TLBIMVAIS
+    else asm volatile("mcr p15, 0, %0, c8, c7, 1" : : "r"(val) : "memory");
+#else
+    (void)smp;
     asm volatile("mcr p15, 0, %0, c8, c7, 1" : : "r"(val) : "memory");
+#endif
     dsb();
     isb();
 }
@@ -203,7 +215,7 @@ inline void fpu_restore(const uint8_t* buf) {
 
 inline void register_callbacks(const hal::KernelCallbacks* cb) {
     g_state.callbacks = cb;
-    g_state.aspaces.init(cb, phys_to_virt, 256u);
+    g_state.aspaces.init(cb, phys_to_virt, kMaxAsid);
 }
 
 inline uint32_t next_change() { return __atomic_add_fetch(&g_state.last_change, 1u, __ATOMIC_ACQ_REL); }
@@ -245,16 +257,19 @@ inline hal::AspaceId aspace_create() {
 inline void aspace_destroy(hal::AspaceId id) {
     AspaceRec* r = g_state.aspaces.get(id);
     if (!r || !r->l1_pa) return;
+    const hal::PhysAddr l1_pa = r->l1_pa;
+    r->l1_pa = 0;
     if (this_cpu().aspace == id) aspace_unload();
-    auto* l1 = reinterpret_cast<uint32_t*>(phys_to_virt(r->l1_pa));
+    if (g_state.callbacks && g_state.callbacks->tlb_shootdown_all) g_state.callbacks->tlb_shootdown_all();
+    tlbiasid(asid_of(id), g_state.page_share != 0);
+    auto* l1 = reinterpret_cast<uint32_t*>(phys_to_virt(l1_pa));
     for (size_t i = 0; i < 1024; ++i) {
         if ((l1[i] & 0x3u) == 0x1u) {
             const hal::PhysAddr l2_pa = l1[i] & ~0xFFFu;
             if (g_state.callbacks && g_state.callbacks->free_pt_page) g_state.callbacks->free_pt_page(l2_pa);
         }
     }
-    if (g_state.callbacks && g_state.callbacks->free_pt_page) g_state.callbacks->free_pt_page(r->l1_pa);
-    r->l1_pa = 0;
+    if (g_state.callbacks && g_state.callbacks->free_pt_page) g_state.callbacks->free_pt_page(l1_pa);
     g_state.aspaces.release(id);
 }
 
@@ -306,7 +321,7 @@ inline bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa
     AsidUse& use = this_cpu().asids[asid];
     const uint32_t gen = next_change(), prev = __atomic_exchange_n(&r->gen, gen, __ATOMIC_ACQ_REL);
     if (use.birth != r->birth) return true;
-    tlbimva(v, asid);
+    tlbimva(v, asid, g_state.page_share != 0);
     if (use.gen == prev) use.gen = gen;
     return true;
 }
@@ -376,15 +391,19 @@ inline void cache_clean(hal::PhysAddr pa, size_t len) {
 
 inline bool translate_user(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     uint32_t flags = 0;
-    return aspace_query_page(this_cpu().aspace, va, out_pa, &flags) && (!write || (flags & hal::kMapWrite));
+    if (!aspace_query_page(this_cpu().aspace, va, out_pa, &flags)) return false;
+    if ((flags & hal::kMapDevice) != 0) return false;
+    return !write || (flags & hal::kMapWrite) != 0;
 }
 
 inline bool copy_from_user(void* dst, hal::VirtAddr src_va, size_t len) {
-    return hal::copy_from_user_pages<4096u>(dst, src_va, len, translate_user, phys_to_virt);
+    return hal::user_range_valid(src_va, len, kUserVirtBase, kUserVirtSize) &&
+           hal::copy_from_user_pages<4096u>(dst, src_va, len, translate_user, phys_to_virt);
 }
 
 inline bool copy_to_user(hal::VirtAddr dst_va, const void* src, size_t len) {
-    return hal::copy_to_user_pages<4096u>(dst_va, src, len, translate_user, phys_to_virt);
+    return hal::user_range_valid(dst_va, len, kUserVirtBase, kUserVirtSize) &&
+           hal::copy_to_user_pages<4096u>(dst_va, src, len, translate_user, phys_to_virt);
 }
 
 inline void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {

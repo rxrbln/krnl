@@ -983,8 +983,12 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
     const uint32_t* pte = find_pte(vsid_of(g_loaded_aspace), va);
     if (!pte) return false;
-    if (write && (pte[1] & 3u) != 2u) return false;
-    *out_pa = pte[1] & ~0xFFFu;
+    const uint32_t pte1 = pte[1];
+    if ((pte1 & 0x28u) != 0u) return false; // reject cache-inhibited / guarded device MMIO
+    if (write && (pte1 & 3u) != 2u) return false;
+    const hal::PhysAddr pa = pte1 & ~0xFFFu;
+    if (pa >= g_ram_size) return false;
+    *out_pa = pa;
     return true;
 }
 

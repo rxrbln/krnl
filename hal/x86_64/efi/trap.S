@@ -258,7 +258,21 @@ hal_fatal_common:
 
 hal_trap_common:
     testb $3, 24(%rsp)    /* came from Ring 3? (CS.RPL != 0) */
-    jz .Ltrap_from_kern
+    jnz .Ltrap_need_swapgs
+    /* Ring-0 fault in .Ltrap_iret after swapgs (e.g. #GP on iretq): restore kernel GS */
+    pushq %rax
+    lea .Ltrap_after_swapgs(%rip), %rax
+    cmpq %rax, 24(%rsp)
+    jb .Ltrap_r0_noswap
+    lea .Ltrap_after_iret(%rip), %rax
+    cmpq %rax, 24(%rsp)
+    jae .Ltrap_r0_noswap
+    popq %rax
+    jmp .Ltrap_need_swapgs
+.Ltrap_r0_noswap:
+    popq %rax
+    jmp .Ltrap_from_kern
+.Ltrap_need_swapgs:
     swapgs                /* switch to kernel IA32_GS_BASE */
 .Ltrap_from_kern:
     cld
@@ -308,8 +322,10 @@ hal_trap_common:
     testb $3, 8(%rsp)     /* returning to Ring 3? (CS.RPL != 0) */
     jz .Ltrap_iret_kern
     swapgs                /* restore user GS before returning to Ring 3 */
+.Ltrap_after_swapgs:
 .Ltrap_iret_kern:
     iretq
+.Ltrap_after_iret:
 
 /*
  * int hal_rdmsr_safe(uint32_t msr, uint64_t* out), MS x64 ABI: ecx = msr, rdx = out.

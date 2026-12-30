@@ -879,11 +879,25 @@ uint64_t* walk_or_alloc_l3_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allo
 
 void aspace_destroy(hal::AspaceId aspace) {
     AspaceRec* r = g_aspaces.get(aspace);
-    if (!r) return;
+    if (!r || !r->l1) return;
+    uint64_t* const l1 = r->l1;
+    r->l1 = nullptr;
+    Cpu& me = this_cpu();
+    if (me.loaded_aspace == aspace) {
+        me.loaded_aspace = 0;
+        const uint64_t ttbr = ptr_phys(&g_kern_l1[0]);
+        asm volatile("msr ttbr0_el1, %0; isb" : : "r"(ttbr) : "memory");
+    }
+    for (uint32_t c = 0; c < g_cpu.count(); ++c) {
+        if (g_cpu[c].loaded_aspace == aspace) g_cpu[c].loaded_aspace = 0xFFFFFFFFu;
+    }
+    if (g_callbacks && g_callbacks->tlb_shootdown_all) g_callbacks->tlb_shootdown_all();
+    const uint64_t arg = static_cast<uint64_t>(aspace) << 48;
+    asm volatile("dsb ishst; tlbi aside1is, %0; dsb ish; isb" : : "r"(arg) : "memory");
     // User and device window: free every L3 table and L2 table below the root (skipping 2 MiB L2 blocks).
     for (size_t e = kUserL1First; e < kDevL1First + kDevL1Count; ++e) {
-        if ((r->l1[e] & (kDescValid | kDescTable)) != (kDescValid | kDescTable)) continue;
-        uint64_t* l2 = reinterpret_cast<uint64_t*>(phys_ptr(r->l1[e] & 0x0000FFFFFFFFF000ULL));
+        if ((l1[e] & (kDescValid | kDescTable)) != (kDescValid | kDescTable)) continue;
+        uint64_t* l2 = reinterpret_cast<uint64_t*>(phys_ptr(l1[e] & 0x0000FFFFFFFFF000ULL));
         for (size_t d = 0; d < 512; ++d) {
             if ((l2[d] & (kDescValid | kDescTable)) == (kDescValid | kDescTable)) {
                 free_table(static_cast<hal::PhysAddr>(l2[d] & 0x0000FFFFFFFFF000ULL));
@@ -891,13 +905,8 @@ void aspace_destroy(hal::AspaceId aspace) {
         }
         free_table(ptr_phys(l2));
     }
-    free_table(ptr_phys(r->l1));
+    free_table(ptr_phys(l1));
     g_aspaces.release(aspace);
-    for (uint32_t c = 0; c < g_cpu.count(); ++c) {
-        if (g_cpu[c].loaded_aspace == aspace) g_cpu[c].loaded_aspace = 0xFFFFFFFFu;
-    }
-    const uint64_t arg = static_cast<uint64_t>(aspace) << 48;
-    asm volatile("dsb ishst; tlbi aside1is, %0; dsb ish; isb" : : "r"(arg) : "memory");
 }
 
 #ifdef KRNL_APPLE_SILICON
@@ -1039,7 +1048,7 @@ void aspace_switch(hal::AspaceId aspace) {
     if (me.loaded_aspace == aspace) return;
     me.loaded_aspace = aspace;
     uint64_t ttbr = ptr_phys(&g_kern_l1[0]);
-    if (const AspaceRec* r = g_aspaces.get(aspace)) ttbr = (static_cast<uint64_t>(aspace) << 48) | ptr_phys(r->l1);
+    if (const AspaceRec* r = g_aspaces.get(aspace); r && r->l1) ttbr = (static_cast<uint64_t>(aspace) << 48) | ptr_phys(r->l1);
     asm volatile("msr ttbr0_el1, %0; isb" : : "r"(ttbr) : "memory");
 }
 
@@ -1276,6 +1285,7 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
         page_pa = leaf & 0x0000FFFFFFFFF000ULL;
     }
     if ((leaf & (1ULL << 6)) == 0) return false; // AP[1]=0 means EL1-only (incl. kMapProtNone)
+    if ((leaf & (7ULL << 2)) != 0) return false; // AttrIndx != 0 means Device/NC (never alias via cached direct map)
     if (write && (leaf & (1ULL << 7)) != 0) return false; // AP[2]=1 means read-only
     *out_pa = page_pa;
     return true;

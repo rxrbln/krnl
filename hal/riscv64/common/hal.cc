@@ -503,8 +503,10 @@ hal::AspaceId aspace_create() {
         for (size_t i = 256; i < 512; ++i) root[i] = g_kern_l3[i];
         root[0] = make_pte(ptr_phys(l2), kPteV);
     }
-    g_aspaces.get(id)->root = root;
-    g_aspaces.get(id)->l2 = l2;
+    AspaceRec* rec = g_aspaces.get(id);
+    rec->root = root;
+    rec->l2 = l2;
+    __atomic_store_n(&rec->tlb_gen, hal::TlbGenerations::next(), __ATOMIC_RELEASE);
     return id;
 }
 
@@ -569,11 +571,27 @@ uint64_t* walk_or_alloc_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allocat
 
 void aspace_destroy(hal::AspaceId aspace) {
     AspaceRec* r = g_aspaces.get(aspace);
-    if (!r) return;
+    if (!r || !r->l2) return;
+    uint64_t* const root = r->root;
+    uint64_t* const l2 = r->l2;
+    r->root = nullptr;
+    r->l2 = nullptr;
+    Cpu& me = this_cpu();
+    if (me.loaded_aspace == aspace) {
+        me.loaded_aspace = 0;
+        asm volatile("csrw satp, %0" : : "r"(g_kernel_satp) : "memory");
+    }
+    for (uint32_t c = 0; c < g_cpu.count(); ++c) {
+        if (g_cpu[c].loaded_aspace == aspace) g_cpu[c].loaded_aspace = 0xFFFFFFFFu;
+    }
+    if (g_callbacks && g_callbacks->tlb_shootdown_all) g_callbacks->tlb_shootdown_all();
+    const uint64_t asid = asid_of(aspace);
+    if (asid) asm volatile("sfence.vma zero, %0" : : "r"(asid) : "memory");
+    else asm volatile("sfence.vma" ::: "memory");
     // User and device window: free every L0 and L1 below the root (skipping 2 MiB L1 leaf megapages).
     for (size_t e = kUserL2First; e < kDevL2First + kDevL2Count; ++e) {
-        if ((r->l2[e] & kPteV) == 0 || (r->l2[e] & (kPteR | kPteW | kPteX)) != 0) continue;
-        uint64_t* l1 = table_of(r->l2[e]);
+        if ((l2[e] & kPteV) == 0 || (l2[e] & (kPteR | kPteW | kPteX)) != 0) continue;
+        uint64_t* l1 = table_of(l2[e]);
         for (size_t d = 0; d < 512; ++d) {
             if ((l1[d] & kPteV) != 0 && (l1[d] & (kPteR | kPteW | kPteX)) == 0) {
                 free_table(static_cast<hal::PhysAddr>(pte_phys(l1[d])));
@@ -581,15 +599,9 @@ void aspace_destroy(hal::AspaceId aspace) {
         }
         free_table(ptr_phys(l1));
     }
-    if (r->root != r->l2) free_table(ptr_phys(r->root));
-    free_table(ptr_phys(r->l2));
+    if (root != l2) free_table(ptr_phys(root));
+    free_table(ptr_phys(l2));
     g_aspaces.release(aspace);
-    for (uint32_t c = 0; c < g_cpu.count(); ++c) {
-        if (g_cpu[c].loaded_aspace == aspace) g_cpu[c].loaded_aspace = 0xFFFFFFFFu;
-    }
-    const uint64_t asid = asid_of(aspace);
-    if (asid) asm volatile("sfence.vma zero, %0" : : "r"(asid) : "memory");
-    else asm volatile("sfence.vma" ::: "memory");
 }
 
 uint64_t encode_user_pte(hal::PhysAddr pa, uint32_t flags) {
@@ -724,7 +736,8 @@ void aspace_switch(hal::AspaceId aspace) {
     me.loaded_aspace = aspace;
     uint64_t satp = g_kernel_satp;
     const AspaceRec* r = g_aspaces.get(aspace);
-    if (r) satp = g_satp_mode | (asid_of(aspace) << 44) | (ptr_phys(r->root) >> 12);
+    if (r && r->root) satp = g_satp_mode | (asid_of(aspace) << 44) | (ptr_phys(r->root) >> 12);
+    else r = nullptr;
     asm volatile("csrw satp, %0" : : "r"(satp) : "memory");
     if (r && !g_asid_bits) {
         asm volatile("sfence.vma" ::: "memory");
@@ -765,9 +778,16 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
         leaf = l0[static_cast<size_t>((static_cast<uint64_t>((va & ~0xFFFULL) - kUserVirtBase) >> 12) & 0x1FFu)];
         page_pa = pte_phys(leaf);
     }
-    constexpr uint64_t kReq = (1ULL << 0) | (1ULL << 4); // V | U
+    constexpr uint64_t kReq = kPteV | kPteU | kPteR; // V | U | R
     if ((leaf & kReq) != kReq) return false;
-    if (write && (leaf & (1ULL << 2)) == 0) return false; // W
+    if (write && (leaf & kPteW) == 0) return false; // W
+    if (g_hw.thead_mae && (leaf & kTheadMask) != kTheadCache) return false;
+    if (riscv::kBoard.uncached_dram_offset &&
+        page_pa >= g_hw.ram_base + riscv::kBoard.uncached_dram_offset &&
+        page_pa < g_hw.ram_end + riscv::kBoard.uncached_dram_offset) {
+        return false; // never alias MMIO/uncached device DMA mappings through cached direct map
+    }
+    if (page_pa < g_hw.ram_base || page_pa >= g_hw.ram_end) return false;
     *out_pa = page_pa;
     return true;
 }

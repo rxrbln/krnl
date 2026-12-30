@@ -281,17 +281,20 @@ bool translate_user(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     hal::PhysAddr pa = 0;
     uint32_t fl = 0;
     if (!aspace_query_page(g_current_aspace, va, &pa, &fl)) return false;
+    if ((fl & hal::kMapDevice) != 0) return false;
     if (write && (fl & hal::kMapWrite) == 0) return false;
     *out_pa = pa;
     return true;
 }
 
 bool copy_from_user(void* dst, hal::VirtAddr src, size_t len) {
-    return hal::copy_from_user_pages<kPageSize>(dst, src, len, translate_user, id_to_virt);
+    return hal::user_range_valid(src, len, kUserVirtBase, kUserVirtSize) &&
+           hal::copy_from_user_pages<kPageSize>(dst, src, len, translate_user, id_to_virt);
 }
 
 bool copy_to_user(hal::VirtAddr dst, const void* src, size_t len) {
-    return hal::copy_to_user_pages<kPageSize>(dst, src, len, translate_user, id_to_virt);
+    return hal::user_range_valid(dst, len, kUserVirtBase, kUserVirtSize) &&
+           hal::copy_to_user_pages<kPageSize>(dst, src, len, translate_user, id_to_virt);
 }
 
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
@@ -335,14 +338,15 @@ void ctx_store(hal::TaskContext* ctx) {
     }
 }
 
+alignas(16) uint8_t g_zero_fpu[sizeof(hal::TaskContext::fpu)]{};
+
 void ctx_load(const hal::TaskContext* ctx) {
-    if (ctx && ctx->fpu_valid) {
-        hppa_fpu_load(ctx->fpu);
-    }
+    if (!ctx) return;
+    hppa_fpu_load(ctx->fpu_valid ? ctx->fpu : g_zero_fpu);
 }
 
 constexpr hal::RegDesc kRegs[] = {
-    {"pc",   offsetof(TrapFrame32, iiaoq0), 4, hal::RegRole::kPc},
+    {"pc",   offsetof(TrapFrame32, iiaoq0), 4, hal::RegRole::kPc, ~3ULL},
     {"sp",   offsetof(TrapFrame32, r[30]),  4, hal::RegRole::kSp},
     {"rp",   offsetof(TrapFrame32, r[2]),   4, hal::RegRole::kRa},
     {"dp",   offsetof(TrapFrame32, r[27]),  4, hal::RegRole::kGp},
@@ -358,6 +362,14 @@ bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
 }
 
 bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
+    if (!ctx) return false;
+    if (idx == 0) {
+        auto* tf = reinterpret_cast<TrapFrame32*>(ctx->storage);
+        const uint32_t pc = (static_cast<uint32_t>(value) & ~3u) | 3u; // keep PL=3 (user mode)
+        tf->iiaoq0 = pc;
+        tf->iiaoq1 = ((pc & ~3u) + 4u) | 3u;
+        return true;
+    }
     return hal::ctx_set_reg_from_table(kRegs, sizeof(kRegs) / sizeof(kRegs[0]), ctx, idx, value);
 }
 

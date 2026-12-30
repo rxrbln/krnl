@@ -361,18 +361,21 @@ bool translate_user(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     hal::PhysAddr pa = 0;
     uint32_t fl = 0;
     if (!aspace_query_page(g_current_aspace, va, &pa, &fl)) return false;
+    if ((fl & hal::kMapDevice) != 0) return false;
     if (write && (fl & hal::kMapWrite) == 0) return false;
     *out_pa = pa;
     return true;
 }
 
 bool copy_from_user(void* dst, hal::VirtAddr src, size_t len) {
-    return hal::copy_from_user_pages<kPageSize>(dst, src, len, translate_user,
+    return hal::user_range_valid(src, len, kUserVirtBase, kUserVirtSize) &&
+           hal::copy_from_user_pages<kPageSize>(dst, src, len, translate_user,
                                                 [](hal::PhysAddr pa) { return static_cast<uintptr_t>(pa); });
 }
 
 bool copy_to_user(hal::VirtAddr dst, const void* src, size_t len) {
-    return hal::copy_to_user_pages<kPageSize>(dst, src, len, translate_user,
+    return hal::user_range_valid(dst, len, kUserVirtBase, kUserVirtSize) &&
+           hal::copy_to_user_pages<kPageSize>(dst, src, len, translate_user,
                                               [](hal::PhysAddr pa) { return static_cast<uintptr_t>(pa); });
 }
 

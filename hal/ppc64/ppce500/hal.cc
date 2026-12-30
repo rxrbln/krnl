@@ -11,6 +11,7 @@
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/fdt_platform.h"
+#include "../../common/usercopy.h"
 
 extern "C" {
 extern char _kernel_end[];
@@ -387,12 +388,14 @@ bool translate_user(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     AspaceRec* r = g_aspaces.get(g_loaded_aspace);
     const uint64_t* pte = walk_pte(r, va & ~0xFFFULL, false);
     if (!pte || !(*pte & kSwPteValid)) return false;
+    if ((*pte & hal::kMapDevice) != 0) return false;
     if (write && !(*pte & hal::kMapWrite)) return false;
     *out_pa = (*pte & ~0xFFFULL) | (va & 0xFFFULL);
     return true;
 }
 
 bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
+    if (!hal::user_range_valid(src_user, len, kUserVirtBase, kUserVirtSize)) return false;
     auto* d = static_cast<uint8_t*>(dst);
     size_t done = 0;
     while (done < len) {
@@ -408,6 +411,7 @@ bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
 }
 
 bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
+    if (!hal::user_range_valid(dst_user, len, kUserVirtBase, kUserVirtSize)) return false;
     const auto* s = static_cast<const uint8_t*>(src);
     size_t done = 0;
     while (done < len) {
