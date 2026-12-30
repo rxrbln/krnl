@@ -56,6 +56,8 @@ void Dos::make_psp(uint16_t segment, uint16_t parent, uint16_t top) {
     _vm.put(psp + kPspTop, top);
     for (uint32_t i = 0; i < 3; ++i) _vm.put(psp + kPspVectors + i * 4u, _vm.get<uint32_t>((0x22u + i) * 4u));
     _vm.put(psp + kPspParent, parent);
+    // INT 21h/55h creates a child PSP sharing its parent's environment.
+    if (parent && parent != segment) _vm.put(psp + kPspEnv, _vm.get<uint16_t>(linear(parent, kPspEnv)));
     for (uint32_t i = 0; i < kHandles; ++i) {
         uint8_t index = i < 3 ? 0 : i < 5 ? 1 : 0xFF; // input, output, errors; serial port and printer
         if (i == 2) index = 2;
