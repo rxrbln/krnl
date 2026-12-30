@@ -15,6 +15,7 @@
 #include "../../common/ppc_fpu.h"
 #include "../../common/rtc.h"
 #include "../../common/usercopy.h"
+#include "../common/hashed_mmu.h"
 #include "prep-residual.h"
 
 extern "C" {
@@ -43,15 +44,13 @@ extern char hal_603_dsb_miss[], hal_603_dsb_miss_end[];
 namespace {
 
 constexpr uintptr_t kPhysMapBase    = 0x40000000u; // IBAT0/DBAT0 RAM map (avoids PReP 0x80000000 I/O & 0xC0000000 MEM)
+constexpr uint32_t kDirectMap       = 256u * 1024u * 1024u;
 constexpr uintptr_t kUserVirtBase   = 0x10000000u; // Segment 1 (SR1)
 constexpr size_t    kDevAperture    = 32u * 1024u * 1024u;
 constexpr size_t    kUserVirtSize   = 256u * 1024u * 1024u - kDevAperture;
 constexpr uintptr_t kApertureEnd    = kUserVirtBase + kUserVirtSize + kDevAperture;
 
-constexpr uint32_t kVsidMul         = 31u;
-constexpr uint32_t kKernVsidBase    = 0x1000u;
-constexpr uint32_t kVsidMask        = 0xFFFFFFu;
-constexpr uint32_t kMaxAspaces      = kVsidMask / kVsidMul;
+using hal::ppc::kKernVsidBase, hal::ppc::kMaxAspaces, hal::ppc::vsid_of;
 constexpr uint32_t kPteValid        = 1u << 31;
 constexpr uint32_t kPteSecond       = 1u << 6;
 constexpr uint32_t kPtegWords       = 16u;
@@ -96,7 +95,10 @@ struct AspaceRec {
     uint32_t ptes = 0;
 };
 hal::AspaceRegistry<AspaceRec> g_aspaces;
-hal::MemRegion g_mem_regions[1];
+hal::MemRegion g_mem_regions[2];
+hal::ppc::PageWindow g_window; // RAM from kDirectMap on
+
+uint32_t low_ram() { return g_ram_size < kDirectMap ? g_ram_size : kDirectMap; }
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
 inline uint8_t isa_inb(uint32_t port) {
@@ -843,7 +845,7 @@ void init_ppc_mmu() {
 
     uint32_t size = 64u * 1024u;
     while (size < g_ram_size / 128u) size *= 2u;
-    const uint32_t htab_pa = g_ram_size - size;
+    const uint32_t htab_pa = low_ram() - size;
     g_htab = reinterpret_cast<uint32_t*>(kPhysMapBase + htab_pa);
     g_pteg_mask = size / (kPtegWords * 4u) - 1u;
     memset(g_htab, 0, size);
@@ -863,8 +865,7 @@ void init_ppc_mmu() {
     asm volatile("eieio; tlbsync; sync; isync" ::: "memory");
 }
 
-uintptr_t phys_ptr(hal::PhysAddr pa) { return pa < g_ram_size ? (kPhysMapBase + static_cast<uintptr_t>(pa)) : 0u; }
-uint32_t vsid_of(hal::AspaceId aspace) { return aspace * kVsidMul; }
+uintptr_t phys_ptr(hal::PhysAddr pa) { return pa < low_ram() ? (kPhysMapBase + static_cast<uintptr_t>(pa)) : 0u; }
 hal::AspaceId aspace_create() { return g_aspaces.alloc(); }
 
 uint32_t pte_tag(uint32_t vsid, hal::VirtAddr va, bool second) {
@@ -975,17 +976,23 @@ void aspace_switch(hal::AspaceId aspace) {
     asm volatile("mtsr 1, %0; isync" : : "r"(sr1) : "memory");
 }
 
-inline uintptr_t ppc_phys_ptr(hal::PhysAddr pa) { return kPhysMapBase + static_cast<uintptr_t>(pa); }
-void phys_write(hal::PhysAddr pa, const void* src, size_t len) { hal::phys_write_bytes(pa, src, len, ppc_phys_ptr); }
-void phys_zero(hal::PhysAddr pa, size_t len) { hal::phys_zero_bytes(pa, len, ppc_phys_ptr); }
+uintptr_t ram_ptr(hal::PhysAddr pa) {
+    return pa < kDirectMap ? kPhysMapBase + static_cast<uintptr_t>(pa) : g_window.map(pa, 0);
+}
+void* high_page(hal::PhysAddr pa) { return reinterpret_cast<void*>(g_window.map(pa, 1)); }
+void phys_write(hal::PhysAddr pa, const void* src, size_t len) { hal::phys_write_bytes(pa, src, len, ram_ptr); }
+void phys_zero(hal::PhysAddr pa, size_t len) {
+    hal::each_phys_page(pa, len, ram_ptr, [](uintptr_t at, size_t n) { memset(reinterpret_cast<void*>(at), 0, n); });
+}
 
 void icache_sync(hal::PhysAddr pa, size_t len) {
-    const uintptr_t base = kPhysMapBase + static_cast<uintptr_t>(pa);
-    const uintptr_t start = base & ~31u, end = base + len;
-    for (uintptr_t a = start; a < end; a += 32u) asm volatile("dcbst 0, %0" : : "r"(a) : "memory");
-    asm volatile("sync" ::: "memory");
-    for (uintptr_t a = start; a < end; a += 32u) asm volatile("icbi 0, %0" : : "r"(a) : "memory");
-    asm volatile("sync; isync" ::: "memory");
+    hal::each_phys_page(pa, len, ram_ptr, [](uintptr_t base, size_t n) {
+        const uintptr_t start = base & ~31u, end = base + n;
+        for (uintptr_t a = start; a < end; a += 32u) asm volatile("dcbst 0, %0" : : "r"(a) : "memory");
+        asm volatile("sync" ::: "memory");
+        for (uintptr_t a = start; a < end; a += 32u) asm volatile("icbi 0, %0" : : "r"(a) : "memory");
+        asm volatile("sync; isync" ::: "memory");
+    });
 }
 
 bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
@@ -1005,12 +1012,12 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
 
 bool copy_from_user(void* dst, hal::VirtAddr src, size_t len) {
     return hal::user_range_valid(src, len, kUserVirtBase, kUserVirtSize) &&
-           hal::copy_from_user_pages<4096u>(dst, src, len, translate_user_page, ppc_phys_ptr);
+           hal::copy_from_user_pages<4096u>(dst, src, len, translate_user_page, ram_ptr);
 }
 
 bool copy_to_user(hal::VirtAddr dst, const void* src, size_t len) {
     return hal::user_range_valid(dst, len, kUserVirtBase, kUserVirtSize) &&
-           hal::copy_to_user_pages<4096u>(dst, src, len, translate_user_page, ppc_phys_ptr);
+           hal::copy_to_user_pages<4096u>(dst, src, len, translate_user_page, ram_ptr);
 }
 
 struct TrapFrame {
@@ -1282,7 +1289,7 @@ void parse_prep_platform() {
     if (!mem && g_res && g_res->total_memory >= 16u * 1024u * 1024u) mem = g_res->total_memory;
     if (!mem && prep_of_mem_reg[1] >= 16u * 1024u * 1024u) mem = prep_of_mem_reg[1];
     if (mem >= 16u * 1024u * 1024u) {
-        g_ram_size = (mem > 256u * 1024u * 1024u) ? (256u * 1024u * 1024u) : mem;
+        g_ram_size = mem > 0x80000000u ? 0x80000000u : mem; // I/O above
     }
 
     // Timebase frequency: OF /cpus/<cpu>/timebase-frequency -> residual VPD bus_hz / divisor.
@@ -1455,6 +1462,10 @@ extern "C" [[noreturn]] void hal_main(uint32_t /*of_entry*/) {
         .kind = hal::kMemUsable,
         .reserved = 0,
     };
+    if (g_ram_size > kDirectMap) {
+        g_mem_regions[1] = {.base = kDirectMap, .size = g_ram_size - kDirectMap, .kind = hal::kMemUsable, .reserved = 0};
+        g_window.init(pte_group, pte_tag);
+    }
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
@@ -1473,6 +1484,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t /*of_entry*/) {
         .aspace_switch = aspace_switch,
         .phys_write = phys_write,
         .phys_zero = phys_zero,
+        .high_page = high_page,
         .icache_sync = icache_sync,
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
@@ -1517,7 +1529,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t /*of_entry*/) {
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,
         .mem_regions = g_mem_regions,
-        .mem_region_count = 1,
+        .mem_region_count = g_ram_size > kDirectMap ? 2u : 1u,
         .modules = g_boot_modules,
         .module_count = mod_count,
         .cpu_count = 1,
@@ -1541,6 +1553,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t /*of_entry*/) {
         .pci_mem_phys = PREP_ISA_MEM_BASE,
         .call_frame = 8,
         .phys_map_base = kPhysMapBase,
+        .high_mem = g_ram_size > kDirectMap ? kDirectMap : 0u,
         .cmdline = hal_bootargs[0] ? hal_bootargs : nullptr,
     };
 

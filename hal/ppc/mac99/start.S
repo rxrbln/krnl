@@ -289,7 +289,7 @@ _start:
 .Ltramp_end:
 
 .Lrelocated:
-    /* Running in real mode at physical 0x0100xxxx: map [0xC0000000, 0xC8000000) -> [0, 128 MiB) via IBAT0/DBAT0 */
+    /* Running in real mode at physical 0x0100xxxx: map [0xC0000000, 0xD0000000) -> [0, 256 MiB) via IBAT0/DBAT0 */
     li      %r0, 0
     mtibatu 0, %r0; mtibatl 0, %r0
     mtibatu 1, %r0; mtibatl 1, %r0
@@ -300,7 +300,7 @@ _start:
     mtdbatu 2, %r0; mtdbatl 2, %r0
     mtdbatu 3, %r0; mtdbatl 3, %r0
     lis     %r6, 0xC000
-    ori     %r6, %r6, 0x0FFE        /* BEPI=0xC0000000, BL=128M, Vs=1, Vp=0 */
+    ori     %r6, %r6, 0x1FFE        /* BEPI=0xC0000000, BL=256M, Vs=1, Vp=0 */
     li      %r7, 0x0002             /* BRPN=0, WIMG=0, PP=2 (RW) */
     mtibatl 0, %r7; mtibatu 0, %r6
     mtdbatl 0, %r7; mtdbatu 0, %r6

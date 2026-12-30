@@ -11,6 +11,8 @@
 #include "../../common/ieee1275.h"
 #include "../../common/rtc.h"
 #include "../../common/usercopy.h"
+#include "../../common/fdt_platform.h"
+#include "../common/hashed_mmu.h"
 
 extern "C" {
 extern uint8_t _kernel_end[];
@@ -47,13 +49,11 @@ constexpr size_t    kFbApertureSize = 32 * 1024 * 1024; // 32 MiB for SunGEM (2 
 constexpr size_t    kUserVirtSize = 256 * 1024 * 1024 - kFbApertureSize; // together the whole segment
 constexpr uintptr_t kApertureEnd = kUserVirtBase + kUserVirtSize + kFbApertureSize;
 
-// User VSID = aspace * 31 within the 24-bit VSID; kernel segments use 0x1000 + sr.
-constexpr uint32_t kVsidMul = 31u, kKernVsidBase = 0x1000u, kVsidMask = 0xFFFFFFu;
-constexpr uint32_t kMaxAspaces = kVsidMask / kVsidMul;
-static_assert((kKernVsidBase + kVsidMul - 1u) / kVsidMul * kVsidMul > kKernVsidBase + 15u,
-              "user VSIDs must not alias kernel segment VSIDs");
+using hal::ppc::kKernVsidBase, hal::ppc::kMaxAspaces, hal::ppc::vsid_of;
 
-constexpr uint32_t kRamSize = 128u * 1024 * 1024;
+constexpr uint32_t kDirectMap = 256u * 1024 * 1024; // IBAT0/DBAT0
+uint32_t g_ram_size = 128u * 1024 * 1024;           // without a device tree
+uint32_t low_ram() { return g_ram_size < kDirectMap ? g_ram_size : kDirectMap; }
 
 // Hashed page table at the top of RAM: groups of 8 PTEs of two words. It holds the mappings of all address spaces.
 uint32_t* g_htab = nullptr;
@@ -69,7 +69,8 @@ struct AspaceRec {
 };
 hal::AspaceRegistry<AspaceRec> g_aspaces;
 
-hal::MemRegion g_mem_regions[1];
+hal::MemRegion g_mem_regions[2];
+hal::ppc::PageWindow g_window; // RAM from kDirectMap on
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
 uint64_t timer_now() {
@@ -109,14 +110,14 @@ void install_vector(uintptr_t vec_addr, void (*handler)()) {
 }
 
 // One group for two pages of RAM, as the architecture recommends: a power of two of at least 64 KiB.
-constexpr uint32_t htab_bytes() {
+uint32_t htab_bytes() {
     uint32_t size = 64u * 1024;
-    while (size < kRamSize / 128u) size *= 2u;
+    while (size < g_ram_size / 128u) size *= 2u;
     return size;
 }
 
 void init_ppc_mmu() {
-    // Keep IBAT0/DBAT0 (set by start.S for 0xC0000000..0xC8000000) active; configure DBAT1/DBAT2.
+    // Keep IBAT0/DBAT0 (set by start.S for 0xC0000000..0xD0000000) active; configure DBAT1/DBAT2.
     const uint32_t zero = 0;
     asm volatile(
         "mtibatu 1, %0; mtibatl 1, %0\n"
@@ -128,8 +129,8 @@ void init_ppc_mmu() {
         "isync\n"
         : : "r"(zero));
 
-    // IBAT0/DBAT0: [0xC0000000, 0xC8000000) -> [0, 128 MiB) RAM, Supervisor-only (Vs=1, Vp=0), RW.
-    const uint32_t bat0u = 0xC0000FFEu; // BEPI=0xC0000000, BL=128M (0x3FF << 2), Vs=1, Vp=0
+    // IBAT0/DBAT0: [0xC0000000, 0xD0000000) -> [0, 256 MiB) RAM, Supervisor-only (Vs=1, Vp=0), RW.
+    const uint32_t bat0u = 0xC0001FFEu; // BEPI=0xC0000000, BL=256M (0x7FF << 2), Vs=1, Vp=0
     const uint32_t bat0l = 0x00000002u; // BRPN=0, WIMG=0000, PP=2 (RW)
     // DBAT1: [0x80000000, 0x90000000) 256 MiB KeyLargo MMIO, Supervisor-only, CI+G, RW.
     const uint32_t bat1u = 0x80001FFEu;
@@ -146,16 +147,16 @@ void init_ppc_mmu() {
         : : "r"(bat0l), "r"(bat0u), "r"(bat1l), "r"(bat1u), "r"(bat2l), "r"(bat2u));
 
     const uint32_t size = htab_bytes();
-    const uint32_t htab_pa = kRamSize - size;
+    const uint32_t htab_pa = low_ram() - size;
     g_htab = reinterpret_cast<uint32_t*>(kPhysMapBase + htab_pa);
     g_pteg_mask = size / (kPtegWords * 4u) - 1u;
     memset(g_htab, 0, size);
     const uint32_t sdr1 = htab_pa | ((size >> 16) - 1u);
     asm volatile("sync; mtsdr1 %0; isync" : : "r"(sdr1) : "memory");
 
-    // Initialize Segment Registers SR0..SR15 (Ks=0, Kp=1, N=0, VSID = 0x1000 + sr).
+    // Initialize Segment Registers SR0..SR15 (Ks=0, Kp=1, N=0, VSID = kKernVsidBase + sr).
     for (uint32_t sr = 0; sr < 16; ++sr) {
-        const uint32_t val = (1u << 29) | (0x1000u + sr);
+        const uint32_t val = (1u << 29) | (kKernVsidBase + sr);
         asm volatile("mtsrin %0, %1" : : "r"(val), "r"(sr << 28));
     }
     asm volatile("isync; tlbia; sync; isync" ::: "memory");
@@ -167,13 +168,7 @@ void init_ppc_mmu() {
     asm volatile("mtmsr %0; isync" : : "r"(msr) : "memory");
 }
 
-// IBAT0/DBAT0 map the first 128 MiB of RAM 1:1 for the kernel.
-constexpr hal::PhysAddr kBat0Size = 128u * 1024 * 1024;
-static_assert(kRamSize <= kBat0Size);
-
-uintptr_t phys_ptr(hal::PhysAddr pa) { return pa < kBat0Size ? (kPhysMapBase + static_cast<uintptr_t>(pa)) : 0u; }
-
-uint32_t vsid_of(hal::AspaceId aspace) { return aspace * kVsidMul; }
+uintptr_t phys_ptr(hal::PhysAddr pa) { return pa < low_ram() ? (kPhysMapBase + static_cast<uintptr_t>(pa)) : 0u; }
 
 hal::AspaceId aspace_create() { return g_aspaces.alloc(); }
 
@@ -294,25 +289,27 @@ void aspace_switch(hal::AspaceId aspace) {
     asm volatile("mtsr 1, %0; isync" : : "r"(sr1) : "memory");
 }
 
-inline uintptr_t ppc_phys_ptr(hal::PhysAddr pa) {
-    return kPhysMapBase + static_cast<uintptr_t>(pa);
+uintptr_t ram_ptr(hal::PhysAddr pa) {
+    return pa < kDirectMap ? kPhysMapBase + static_cast<uintptr_t>(pa) : g_window.map(pa, 0);
 }
+void* high_page(hal::PhysAddr pa) { return reinterpret_cast<void*>(g_window.map(pa, 1)); }
 
 void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
-    hal::phys_write_bytes(pa, src, len, ppc_phys_ptr);
+    hal::phys_write_bytes(pa, src, len, ram_ptr);
 }
 
 void icache_sync(hal::PhysAddr pa, size_t len) {
-    const uintptr_t base = kPhysMapBase + static_cast<uintptr_t>(pa);
-    const uintptr_t start = base & ~31u, end = base + len;
-    for (uintptr_t a = start; a < end; a += 32) asm volatile("dcbst 0, %0" : : "r"(a) : "memory");
-    asm volatile("sync" ::: "memory");
-    for (uintptr_t a = start; a < end; a += 32) asm volatile("icbi 0, %0" : : "r"(a) : "memory");
-    asm volatile("sync; isync" ::: "memory");
+    hal::each_phys_page(pa, len, ram_ptr, [](uintptr_t base, size_t n) {
+        const uintptr_t start = base & ~31u, end = base + n;
+        for (uintptr_t a = start; a < end; a += 32) asm volatile("dcbst 0, %0" : : "r"(a) : "memory");
+        asm volatile("sync" ::: "memory");
+        for (uintptr_t a = start; a < end; a += 32) asm volatile("icbi 0, %0" : : "r"(a) : "memory");
+        asm volatile("sync; isync" ::: "memory");
+    });
 }
 
 void phys_zero(hal::PhysAddr pa, size_t len) {
-    hal::phys_zero_bytes(pa, len, ppc_phys_ptr);
+    hal::each_phys_page(pa, len, ram_ptr, [](uintptr_t at, size_t n) { memset(reinterpret_cast<void*>(at), 0, n); });
 }
 
 bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
@@ -326,19 +323,19 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     if (pp == 0u) return false; // kMapProtNone
     if (write && pp != 2u) return false;
     const hal::PhysAddr pa = pte1 & ~0xFFFu;
-    if (pa >= kBat0Size) return false;
+    if (pa >= g_ram_size) return false;
     *out_pa = pa;
     return true;
 }
 
 bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
     return hal::user_range_valid(src_user, len, kUserVirtBase, kUserVirtSize) &&
-           hal::copy_from_user_pages<4096u>(dst, src_user, len, translate_user_page, ppc_phys_ptr);
+           hal::copy_from_user_pages<4096u>(dst, src_user, len, translate_user_page, ram_ptr);
 }
 
 bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
     return hal::user_range_valid(dst_user, len, kUserVirtBase, kUserVirtSize) &&
-           hal::copy_to_user_pages<4096u>(dst_user, src, len, translate_user_page, ppc_phys_ptr);
+           hal::copy_to_user_pages<4096u>(dst_user, src, len, translate_user_page, ram_ptr);
 }
 
 struct TrapFrame {
@@ -570,11 +567,22 @@ extern "C" uint32_t hal_prom_fdt_phys, hal_prom_fdt_size, hal_prom_fdt_tried; //
 
 namespace {
 
+// The RAM from address 0 on in the device tree of hal_prom_init, below the PCI memory
+void size_ram() {
+    hal::fdt::FdtView fdt;
+    if (!hal_prom_fdt_size || !hal::fdt::FdtView::parse(kPhysMapBase + hal_prom_fdt_phys, fdt)) return;
+    uint64_t end = 0;
+    (void)hal::fdt::discover_memory(fdt, 0, [&](uint64_t base, uint64_t size) {
+        if (base == end) end += size;
+    });
+    if (end) g_ram_size = end > 0x80000000u ? 0x80000000u : static_cast<uint32_t>(end);
+}
+
 // Bytes after the kernel the device tree of hal_prom_init takes once moved there, 0 without one or when it does not
 // fit below the page table; before init_ppc_mmu clears the page table
 uint32_t place_prom_fdt(uintptr_t kern_end_pa) {
     const uint32_t bytes = (hal_prom_fdt_size + 4095u) & ~4095u;
-    if (!bytes || kern_end_pa + bytes > kRamSize - htab_bytes()) return 0;
+    if (!bytes || kern_end_pa + bytes > low_ram() - htab_bytes()) return 0;
     if (hal_prom_fdt_phys != kern_end_pa)
         memmove(reinterpret_cast<void*>(kPhysMapBase + kern_end_pa), reinterpret_cast<const void*>(kPhysMapBase + hal_prom_fdt_phys),
                 hal_prom_fdt_size);
@@ -606,6 +614,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t /*of_entry*/) {
 
     // Below are the vectors, the kernel and the device tree, above is the page table.
     const uintptr_t kern_end_pa = reinterpret_cast<uintptr_t>(_kernel_end) - kPhysMapBase;
+    size_ram();
     const uint32_t fdt_bytes = place_prom_fdt(kern_end_pa);
 
     init_ppc_mmu();
@@ -625,6 +634,10 @@ extern "C" [[noreturn]] void hal_main(uint32_t /*of_entry*/) {
         .kind = hal::kMemUsable,
         .reserved = 0,
     };
+    if (g_ram_size > kDirectMap) {
+        g_mem_regions[1] = {.base = kDirectMap, .size = g_ram_size - kDirectMap, .kind = hal::kMemUsable, .reserved = 0};
+        g_window.init(pte_group, pte_tag);
+    }
 
     g_has_altivec = detect_altivec();
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
@@ -643,6 +656,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t /*of_entry*/) {
         .aspace_switch = aspace_switch,
         .phys_write = phys_write,
         .phys_zero = phys_zero,
+        .high_page = high_page,
         .icache_sync = icache_sync,
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
@@ -686,7 +700,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t /*of_entry*/) {
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,
         .mem_regions = g_mem_regions,
-        .mem_region_count = 1,
+        .mem_region_count = g_ram_size > kDirectMap ? 2u : 1u,
         .modules = g_boot_modules,
         .module_count = mod_count,
         .cpu_count = 1,
@@ -709,6 +723,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t /*of_entry*/) {
         .pci_io_phys = hal::ieee1275::kUniNorthPciIo,
         .call_frame = 8, // back chain and link register
         .phys_map_base = kPhysMapBase,
+        .high_mem = g_ram_size > kDirectMap ? kDirectMap : 0u,
         .cmdline = hal_bootargs,
     };
 

@@ -22,7 +22,7 @@ __attribute__((section(".data"))) uint32_t hal_prom_fdt_tried = 0; // largest bu
 extern "C" void hal_prom_init(uint32_t of, uint32_t kern_lo, uint32_t kern_hi) {
     using OfEntry = void (*)(uint32_t* args);
     const OfEntry entry = reinterpret_cast<OfEntry>(static_cast<uintptr_t>(of));
-    // Below 128 MiB (the kernel's first BAT), above the vectors and start.S's relocation trampoline at 0x4000
+    // Below 128 MiB (in the first BAT of the kernel), above the vectors and start.S's relocation trampoline at 0x4000
     const hal::ofw::ClaimRange range{0x5000u, 128u << 20, kern_lo, kern_hi};
     const hal::ofw::ClaimedTree t =
         hal::ofw::flatten_claimed<uint32_t>([entry](uint32_t* a) { entry(a); }, kern_hi, range);
