@@ -112,6 +112,7 @@ struct HuffTree {
             int l = code_lens[sym];
             if (l == 0) continue;
             int c = next_code[l]++;
+            if (c >= (1 << l)) return false;
             // Reverse l bits for LSB-first lookup
             uint32_t rev = 0;
             for (int i = 0; i < l; ++i) rev = (rev << 1) | ((c >> i) & 1);
@@ -128,7 +129,7 @@ struct HuffTree {
         if (single) return single_sym;
         uint32_t bits = br.peek(max_bits);
         uint8_t l = table_len[bits];
-        if (l == 0) { br.err = true; return 0; }
+        if (l == 0 || br.cnt < l) { br.err = true; return 0; }
         br.drop(l);
         return table_sym[bits];
     }
@@ -139,18 +140,21 @@ inline bool read_huff_tree(BitReader& br, int alphabet_size, HuffTree& out) {
         int num_syms = static_cast<int>(br.read(1)) + 1;
         int is_first_8bits = static_cast<int>(br.read(1));
         int sym0 = static_cast<int>(br.read(is_first_8bits ? 8 : 1));
-        if (sym0 >= alphabet_size) return false;
+        if (br.err || sym0 >= alphabet_size) return false;
         if (num_syms == 1) {
             out.single = true;
             out.single_sym = static_cast<uint16_t>(sym0);
-            return !br.err;
+            return true;
         }
         int sym1 = static_cast<int>(br.read(8));
-        if (sym1 >= alphabet_size) return false;
-        std::vector<int> lens(static_cast<size_t>(alphabet_size), 0);
-        lens[static_cast<size_t>(sym0)] = 1;
-        lens[static_cast<size_t>(sym1)] = 1;
-        return out.build(lens);
+        if (br.err || sym1 >= alphabet_size) return false;
+        // RFC 9649 Section 4.2.1: symbol 0 always maps to code 0 and symbol 1 to code 1,
+        // regardless of whether sym0 < sym1 or sym0 > sym1.
+        out.single = false;
+        out.max_bits = 1;
+        out.table_sym = {static_cast<uint16_t>(sym0), static_cast<uint16_t>(sym1)};
+        out.table_len = {1, 1};
+        return true;
     }
 
     static constexpr int kOrder[19] = {17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
@@ -264,7 +268,8 @@ inline uint32_t select_pred(uint32_t l, uint32_t t, uint32_t tl) {
         pa += std::abs(p - vl);
         pb += std::abs(p - vt);
     }
-    return (pa <= pb) ? l : t;
+    // RFC 9649 Section 3.2.1: select L strictly when pL < pT, otherwise T.
+    return (pa < pb) ? l : t;
 }
 
 inline bool decode_vp8l_image(BitReader& br, int width, int height, bool is_top_level, std::vector<uint32_t>& argb);
