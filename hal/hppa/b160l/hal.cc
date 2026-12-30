@@ -354,16 +354,44 @@ constexpr hal::RegDesc kRegs[] = {
     {"pc",   offsetof(TrapFrame32, iiaoq0), 4, hal::RegRole::kPc, ~3ULL},
     {"sp",   offsetof(TrapFrame32, r[30]),  4, hal::RegRole::kSp},
     {"rp",   offsetof(TrapFrame32, r[2]),   4, hal::RegRole::kRa},
+    {"npc",  offsetof(TrapFrame32, iiaoq1), 4, hal::RegRole::kGp, ~3ULL},
     {"dp",   offsetof(TrapFrame32, r[27]),  4, hal::RegRole::kGp},
-    {"r28",  offsetof(TrapFrame32, r[28]),  4, hal::RegRole::kGp},
-    {"r26",  offsetof(TrapFrame32, r[26]),  4, hal::RegRole::kGp},
-    {"r25",  offsetof(TrapFrame32, r[25]),  4, hal::RegRole::kGp},
+    {"r1",   offsetof(TrapFrame32, r[1]),   4, hal::RegRole::kGp},
+    {"r3",   offsetof(TrapFrame32, r[3]),   4, hal::RegRole::kGp},
+    {"r4",   offsetof(TrapFrame32, r[4]),   4, hal::RegRole::kGp},
+    {"r5",   offsetof(TrapFrame32, r[5]),   4, hal::RegRole::kGp},
+    {"r6",   offsetof(TrapFrame32, r[6]),   4, hal::RegRole::kGp},
+    {"r7",   offsetof(TrapFrame32, r[7]),   4, hal::RegRole::kGp},
+    {"r8",   offsetof(TrapFrame32, r[8]),   4, hal::RegRole::kGp},
+    {"r9",   offsetof(TrapFrame32, r[9]),   4, hal::RegRole::kGp},
+    {"r10",  offsetof(TrapFrame32, r[10]),  4, hal::RegRole::kGp},
+    {"r11",  offsetof(TrapFrame32, r[11]),  4, hal::RegRole::kGp},
+    {"r12",  offsetof(TrapFrame32, r[12]),  4, hal::RegRole::kGp},
+    {"r13",  offsetof(TrapFrame32, r[13]),  4, hal::RegRole::kGp},
+    {"r14",  offsetof(TrapFrame32, r[14]),  4, hal::RegRole::kGp},
+    {"r15",  offsetof(TrapFrame32, r[15]),  4, hal::RegRole::kGp},
+    {"r16",  offsetof(TrapFrame32, r[16]),  4, hal::RegRole::kGp},
+    {"r17",  offsetof(TrapFrame32, r[17]),  4, hal::RegRole::kGp},
+    {"r18",  offsetof(TrapFrame32, r[18]),  4, hal::RegRole::kGp},
+    {"r19",  offsetof(TrapFrame32, r[19]),  4, hal::RegRole::kGp},
+    {"r20",  offsetof(TrapFrame32, r[20]),  4, hal::RegRole::kGp},
+    {"r21",  offsetof(TrapFrame32, r[21]),  4, hal::RegRole::kGp},
+    {"r22",  offsetof(TrapFrame32, r[22]),  4, hal::RegRole::kGp},
+    {"r23",  offsetof(TrapFrame32, r[23]),  4, hal::RegRole::kGp},
     {"r24",  offsetof(TrapFrame32, r[24]),  4, hal::RegRole::kGp},
+    {"r25",  offsetof(TrapFrame32, r[25]),  4, hal::RegRole::kGp},
+    {"r26",  offsetof(TrapFrame32, r[26]),  4, hal::RegRole::kGp},
+    {"r28",  offsetof(TrapFrame32, r[28]),  4, hal::RegRole::kGp},
+    {"r29",  offsetof(TrapFrame32, r[29]),  4, hal::RegRole::kGp},
+    {"r31",  offsetof(TrapFrame32, r[31]),  4, hal::RegRole::kGp},
     {"ipsw", offsetof(TrapFrame32, ipsw),   4, hal::RegRole::kStatus, 0ULL},
 };
 
 bool ctx_reg(const hal::TaskContext* ctx, uint32_t idx, hal::CtxReg& out) {
-    return hal::ctx_reg_from_table(kRegs, sizeof(kRegs) / sizeof(kRegs[0]), ctx, idx, out);
+    if (!hal::ctx_reg_from_table(kRegs, sizeof(kRegs) / sizeof(kRegs[0]), ctx, idx, out)) return false;
+    if (kRegs[idx].off == offsetof(TrapFrame32, iiaoq0) || kRegs[idx].off == offsetof(TrapFrame32, iiaoq1))
+        out.value &= ~hal::Word{3}; // without the privilege level
+    return true;
 }
 
 bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
@@ -504,7 +532,7 @@ extern "C" void hal_trap_dispatch(TrapFrame32* frame) {
         }
         // Not mapped -> demand fault / user fault.
         if (g_callbacks && g_callbacks->on_user_fault) {
-            g_callbacks->on_user_fault(frame->vector, frame->iiaoq0 & ~3u, va & ~0xFFFu);
+            g_callbacks->on_user_fault(frame->vector, frame->iiaoq0 & ~3u, va);
             if (g_current_task) {
                 resume_task(frame);
                 return;
@@ -574,8 +602,8 @@ extern "C" void hal_trap_dispatch(TrapFrame32* frame) {
     if (g_callbacks && g_callbacks->on_user_fault) {
         const uint32_t fault_va = (frame->vector == 15u || frame->vector == 17u || frame->vector == 18u ||
                                    frame->vector == 20u || frame->vector == 26u || frame->vector == 28u)
-                                      ? (frame->ior & ~0xFFFu)
-                                      : (frame->iiaoq0 & ~0xFFFu);
+                                      ? frame->ior
+                                      : (frame->iiaoq0 & ~3u);
         g_callbacks->on_user_fault(frame->vector, frame->iiaoq0 & ~3u, fault_va);
         if (g_current_task) {
             resume_task(frame);

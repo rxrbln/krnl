@@ -221,8 +221,9 @@ bool Session::program_break(uint64_t pc) {
 // Where the thread can be after its next instruction, if the CPU cannot tell. The steps between a load-reserved and
 // its store-conditional would cancel the reservation again and again, so these count as one.
 bool Session::plan(uint32_t tid, uint64_t pc, usr::Vec<uint64_t>& stops) {
-    uint64_t numbers[32]{};
-#if defined(__riscv) || defined(__mips__) || defined(__sparc__) || defined(__arm__) || defined(__i860__) || defined(__alpha__)
+    uint64_t numbers[33]{};
+#if defined(__riscv) || defined(__mips__) || defined(__sparc__) || defined(__arm__) || defined(__i860__) || defined(__alpha__) || \
+    defined(__hppa__)
     usr::Vec<abi::DebugReg> r;
     if (regs(tid, r) < 0) return false;
 #if defined(__riscv)
@@ -240,6 +241,9 @@ bool Session::plan(uint32_t tid, uint64_t pc, usr::Vec<uint64_t>& stops) {
 #elif defined(__i860__)
     static constexpr const char* kNames[] = {"", "r1", "sp", "fp", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
                                              "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24", "r25", "r26", "r27", "r28", "r29", "r30", "r31"};
+#elif defined(__hppa__)
+    static constexpr const char* kNames[] = {"npc", "r1", "rp", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+                                             "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24", "r25", "r26", "dp", "r28", "r29", "sp", "r31", "ipsw"};
 #elif defined(__arm__)
     static constexpr const char* kNames[] = {"r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "fp", "r12", "sp", "lr", "pc", "cpsr"};
 #else

@@ -5,6 +5,9 @@
 #pragma once
 
 #include "libdbg/dbg.h"
+#if defined(__hppa__)
+#include "abi/hppa.h"
+#endif
 
 namespace dbg {
 
@@ -48,7 +51,8 @@ inline constexpr uint32_t kInsnAlign = 4;
 #endif
 
 // Without a trap flag in the CPU, stepping needs breakpoints at all places the instruction can lead to.
-#if defined(__riscv) || defined(__mips__) || defined(__sparc__) || defined(__arm__) || defined(__i860__) || defined(__alpha__)
+#if defined(__riscv) || defined(__mips__) || defined(__sparc__) || defined(__arm__) || defined(__i860__) || defined(__alpha__) || \
+    defined(__hppa__)
 inline constexpr bool kStepsInHardware = false;
 #else
 inline constexpr bool kStepsInHardware = true;
@@ -222,6 +226,36 @@ inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t* regs) {
     f.next = 0, f.target = regs[0] + 4u; // never
     if (w >> 28 & 1u) f.target = pc + static_cast<uint64_t>((kind & 3u) == 2u ? sign_extend(w & 0x3FFFFFu, 22) : sign_extend(w & 0x7FFFFu, 19)) * 4u;
     return f;
+}
+
+#elif defined(__hppa__)
+
+// npc = regs[0], r1..r31, ipsw. The CPU knows the next address; a branch or any other instruction may annul the one there.
+inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t* regs) {
+    const uint64_t npc = regs[0], start = regs[31] & ~uint64_t{3}, bytes = regs[29] - KRNL_HPPA_RESTART;
+    if (bytes < 64u && pc - start < bytes) return {start + bytes}; // stops in there would start it again and again
+    if (regs[32] >> 21 & 1u) return {npc}; // annulled itself
+    uint32_t w = 0;
+    __builtin_memcpy(&w, code, sizeof(w));
+    const auto reg = [&](uint32_t n) { return static_cast<uint32_t>(n ? regs[n] : 0u); };
+    const auto here = static_cast<uint32_t>(pc) + 8u;
+    const uint32_t op = w >> 26, x = w >> 16 & 31u, low = (w >> 2 & 1u) << 10 | (w >> 3 & 0x3FFu);
+    const auto far = static_cast<uint32_t>(sign_extend((w & 1u) << 16 | x << 11 | low, 17)) * 4u;
+    const bool annuls = w & 2u;
+    uint32_t to = 0;
+    if (op == 0x38u || op == 0x39u) { // be, ble
+        to = reg(w >> 21 & 31u) + far;
+    } else if (op == 0x3Au) {
+        const uint32_t kind = w >> 13 & 7u;
+        to = kind == 6u ? reg(w >> 21 & 31u) + (reg(x) << 3) : kind == 2u ? here + (reg(x) << 3) : here + far; // bv, blr, bl
+    } else if ((op & 0x34u) == 0x20u || (op & 0x3Cu) == 0x30u) { // compare, add, move or test, and branch
+        const auto near = static_cast<uint32_t>(sign_extend((w & 1u) << 11 | low, 12)) * 4u;
+        if (!annuls) return {npc};
+        return {npc, w & 1u ? npc + 4u : here + near}; // annuls when it goes forward, or does not go back
+    } else {
+        return {npc, npc + 4u};
+    }
+    return annuls ? Flow{0, to & ~3u} : Flow{npc};
 }
 
 #elif defined(__aarch64__)
