@@ -181,7 +181,6 @@ void forget_waits(Task& t) {
     t.blocked_deadline = 0;
     t.blocked_req_id = 0;
     t.blocked_req_owner = 0;
-    t.blocked_xcore = false;
     t.batch_count = 0;
     t.batch_done = 0;
     t.batch_ready = false;
@@ -690,7 +689,7 @@ int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len,
     t->set_state(TaskState::kBlocked);
     t->blocked_svc_idx = -1;
     t->blocked_req_id = msg.req_id;
-    t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
+    t->blocked_req_owner = svc.owner_task_idx;
     t->blocked_needs_reply = true;
     await_reply(*t);
     t->pending_ipc_done = false;
@@ -1303,7 +1302,7 @@ int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flag
                      bool* should_resched, uint32_t payload) {
     ServiceEndpoint& svc = g_services[svc_idx];
     if (op == abi::OpCode::kFileControl) {
-        if (!svc.file_control || svc.remote_cpu) return abi::kErrNotImpl;
+        if (!svc.file_control) return abi::kErrNotImpl;
         if (!validate_shm_range(payload, 0, 4096, nullptr, true)) return abi::kErrInval;
     }
     if (!svc.room()) return wait_service_space(t, svc_idx, op, should_resched);
@@ -1332,7 +1331,7 @@ int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flag
     t->set_state(TaskState::kBlocked);
     t->blocked_svc_idx = -1;
     t->blocked_req_id = msg.req_id;
-    t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
+    t->blocked_req_owner = svc.owner_task_idx;
     t->blocked_needs_reply = true;
     await_reply(*t);
     t->pending_ipc_done = false;
@@ -1352,7 +1351,7 @@ int32_t stat_open_file(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 }
 
 // A server of devices that knows no attributes but kStat
-static bool serves_devices(const ServiceEndpoint& svc) { return svc.is_prefix && !svc.files && !svc.file_control && svc.remote_cpu == 0; }
+static bool serves_devices(const ServiceEndpoint& svc) { return svc.is_prefix && !svc.files && !svc.file_control; }
 
 int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool* should_resched) {
     if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(op)) {
@@ -1506,7 +1505,7 @@ int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     t->set_state(TaskState::kBlocked);
     t->blocked_svc_idx = -1;
     t->blocked_req_id = msg.req_id;
-    t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
+    t->blocked_req_owner = svc.owner_task_idx;
     t->blocked_needs_reply = true;
     await_reply(*t);
     t->pending_ipc_done = false;
@@ -1641,11 +1640,6 @@ void shm_revoke_slot(uint32_t task_slot) {
     for (ShmObject& o : g_shm) {
         if (o.npages != 0) o.allowed.remove(task_slot);
     }
-}
-
-void shm_grant_core1(uint32_t shm_id) {
-    kern::SpinLockGuard sg(g_shm_lock);
-    if (ShmObject* o = shm_obj_locked(shm_id)) (void)o->allowed.add(kShmCore1);
 }
 
 bool validate_shm_range(uint32_t shm_id, uint64_t offset, uint32_t len, uint64_t* out_cap, bool for_write) {
@@ -1838,7 +1832,7 @@ uint32_t collect_pm_hooks(uint32_t* out_idx, uint32_t* out_epoch, bool hibernate
     uint32_t n = 0u;
     for (size_t i = 0; i < g_services.size() && n < kPmMaxHooks; ++i) {
         const ServiceEndpoint& svc = g_services[i];
-        if (!svc.active || svc.remote_cpu != 0 || !is_pm_hook_path(svc.path)) continue;
+        if (!svc.active || !is_pm_hook_path(svc.path)) continue;
         out_idx[n] = static_cast<uint32_t>(i);
         if (out_epoch) out_epoch[n] = svc.epoch;
         ++n;
@@ -1896,7 +1890,6 @@ int32_t send_pm_hook(Task* t, uint32_t svc_idx, uint64_t action, bool* should_re
     t->blocked_req_id = msg.req_id;
     t->blocked_req_owner = svc.owner_task_idx;
     t->blocked_needs_reply = true;
-    t->blocked_xcore = false;
     t->blocked_deadline = time_after_ms(kPmHookTimeoutMs);
     t->give_up_at = t->blocked_deadline;
     note_task_deadline(*t, t->blocked_deadline);
@@ -2491,7 +2484,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     abi::IpcMsg msg{};
     msg.req_id = new_req_id();
     stamp_client(msg, t);
-    if (resize && (!svc.is_prefix || svc.remote_cpu != 0)) return abi::kErrNotImpl;
+    if (resize && !svc.is_prefix) return abi::kErrNotImpl;
     msg.op = sqe.opcode;
     msg.file_offset = resize ? sqe.offset : sqe.aux[1];
     msg.fid = fd.server_fid;
@@ -2499,7 +2492,6 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     uint32_t pass_cap = 0;
     if (svc.write_mode && !resize && (sqe.flags & abi::kSqeFlagWaitReply)) msg.reserved |= abi::kIpcFlagWaitReply;
     if (!resize && (sqe.flags & abi::kSqeFlagPassFd) != 0) {
-        if (svc.remote_cpu != 0) return abi::kErrNotImpl;
         const uint32_t cfd = static_cast<uint32_t>(sqe.aux[2]);
         if (!process_of(t).fds.open(cfd)) return abi::kErrBadFd;
         const FdEntry& cfe = process_of(t).fds[cfd];
@@ -2516,37 +2508,26 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrInval;
         }
         svc.last_client_slot = process_idx();
-        if (svc.remote_cpu != 0) {
-            shm_grant_core1(shm_id);
-        } else {
-            shm_grant(svc.owner_task_idx, shm_id);
-        }
+        shm_grant(svc.owner_task_idx, shm_id);
         msg.len = sqe.len;
         msg.shm_id = shm_id;
         msg.shm_offset = static_cast<uint32_t>(sqe.offset);
-        if (svc.remote_cpu != 0) {
-            if (!g_xcore_to_core1.push(msg)) return abi::kErrAgain;
-            ++g_zero_copy_writes;
-            g_hal->ipi_send(g_sec_cpu_id);
-        } else {
-            if (!svc.room()) {
-                return wait_service_space(t, fd.service_idx, static_cast<abi::OpCode>(sqe.opcode), should_resched);
-            }
-            if (pass_cap != 0) cap_retain(pass_cap);
-            svc.at(svc.tail) = msg;
-            ++g_zero_copy_writes;
-            ++svc.tail;
-            const auto submitted = trace((sqe.flags & abi::kSqeFlagWaitReply) ? TraceEvent::Submit : TraceEvent::Async, t->id, msg.req_id, fd.service_idx, msg.op);
-            wake_service_waiters(fd.service_idx, submitted);
+        if (!svc.room()) {
+            return wait_service_space(t, fd.service_idx, static_cast<abi::OpCode>(sqe.opcode), should_resched);
         }
+        if (pass_cap != 0) cap_retain(pass_cap);
+        svc.at(svc.tail) = msg;
+        ++g_zero_copy_writes;
+        ++svc.tail;
+        const auto submitted = trace((sqe.flags & abi::kSqeFlagWaitReply) ? TraceEvent::Submit : TraceEvent::Async, t->id, msg.req_id, fd.service_idx, msg.op);
+        wake_service_waiters(fd.service_idx, submitted);
         if ((sqe.flags & abi::kSqeFlagWaitReply) != 0) {
             t->set_state(TaskState::kBlocked);
             t->blocked_svc_idx = -1;
             t->blocked_req_id = msg.req_id;
-            t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
+            t->blocked_req_owner = svc.owner_task_idx;
             t->blocked_needs_reply = true;
             await_reply(*t, !service_is_streaming(svc));
-            t->blocked_xcore = (svc.remote_cpu != 0);
             t->pending_ipc_done = false;
             t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kWrite);
             *should_resched = true;
@@ -2571,27 +2552,21 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     // A resize has no payload to complete early; its status is the server's reply.
     const bool wait_reply = resize || (sqe.flags & abi::kSqeFlagWaitReply) != 0;
     const bool drain_console = t->reserve_stdio && svc.owner_task_idx != process_idx() && svc.terminal;
-    if (svc.remote_cpu != 0) {
-        if (!g_xcore_to_core1.push(msg)) return abi::kErrAgain;
-        g_hal->ipi_send(g_sec_cpu_id);
-    } else {
-        if (!svc.room()) {
-            return wait_service_space(t, fd.service_idx, static_cast<abi::OpCode>(sqe.opcode), should_resched);
-        }
-        if (pass_cap != 0) cap_retain(pass_cap);
-        svc.at(svc.tail) = msg;
-        ++svc.tail;
-        const auto submitted = trace(wait_reply || drain_console ? TraceEvent::Submit : TraceEvent::Async, t->id, msg.req_id, fd.service_idx, msg.op);
-        wake_service_waiters(fd.service_idx, submitted);
+    if (!svc.room()) {
+        return wait_service_space(t, fd.service_idx, static_cast<abi::OpCode>(sqe.opcode), should_resched);
     }
+    if (pass_cap != 0) cap_retain(pass_cap);
+    svc.at(svc.tail) = msg;
+    ++svc.tail;
+    const auto submitted = trace(wait_reply || drain_console ? TraceEvent::Submit : TraceEvent::Async, t->id, msg.req_id, fd.service_idx, msg.op);
+    wake_service_waiters(fd.service_idx, submitted);
     if (wait_reply || drain_console) {
         t->set_state(TaskState::kBlocked);
         t->blocked_svc_idx = -1;
         t->blocked_req_id = msg.req_id;
-        t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
+        t->blocked_req_owner = svc.owner_task_idx;
         t->blocked_needs_reply = wait_reply;
         await_reply(*t, !service_is_streaming(svc));
-        t->blocked_xcore = (svc.remote_cpu != 0);
         t->pending_ipc_done = false;
         t->pending_ipc_op = sqe.opcode;
         *should_resched = true;
@@ -3079,10 +3054,10 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (g_tasks[i].state == TaskState::kRunnable || g_tasks[i].state == TaskState::kBlocked) ++active_tasks;
         }
         kern::String out;
-        out.fmt("free_pages=%llu total_pages=%llu shm_active=%u c1_cache=%u tasks=%u cow=%u demand=%u thp=%u pt=%u stack=%u",
+        out.fmt("free_pages=%llu total_pages=%llu shm_active=%u tasks=%u cow=%u demand=%u thp=%u pt=%u stack=%u",
                 static_cast<unsigned long long>(g_pmm.free_pages()),
                 static_cast<unsigned long long>(g_pmm.total_usable_bytes() >> 12),
-                shm_active, static_cast<uint32_t>(g_c1_pmm.count), active_tasks,
+                shm_active, active_tasks,
                 g_cow_faults, __atomic_load_n(&g_demand_faults, __ATOMIC_RELAXED), g_thp_faults,
                 g_pt_pages_alloc, __atomic_load_n(&g_stack_grows, __ATOMIC_RELAXED));
         uint32_t zombies = 0;
@@ -3588,7 +3563,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 src = g_tasks[svc.owner_task_idx].name;
             const char* fstype = svc.fs_type[0] ? svc.fs_type : "p9fs";
             out.fmt("%s %s %s %s 0 0\n", src, svc.path.data(), fstype,
-                    svc.remote_cpu != 0 ? "rw,c1" : svc.read_only ? "ro" : "rw");
+                    svc.read_only ? "ro" : "rw");
         }
         if (process_of(t).ns) {
             const Namespace& ns = g_namespaces[process_of(t).ns];
@@ -3672,18 +3647,13 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrInval;
         }
         svc.last_client_slot = process_idx();
-        if (svc.remote_cpu != 0) {
-            shm_grant_core1(shm_id);
-        } else {
-            shm_grant(svc.owner_task_idx, shm_id);
-        }
-        // Build local SHM requests directly in the free slot. Clear the inline
+        shm_grant(svc.owner_task_idx, shm_id);
+        // Build SHM requests directly in the free slot. Clear the inline
         // payload as well, since a previous request may have used it.
-        if (svc.remote_cpu == 0 && !svc.room()) {
+        if (!svc.room()) {
             return wait_service_space(t, fd.service_idx, abi::OpCode::kRead, should_resched);
         }
-        abi::IpcMsg remote_msg;
-        abi::IpcMsg& msg = svc.remote_cpu != 0 ? remote_msg : svc.at(svc.tail);
+        abi::IpcMsg& msg = svc.at(svc.tail);
         msg = {};
         msg.req_id = new_req_id();
         stamp_client(msg, t);
@@ -3694,21 +3664,15 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         msg.file_offset = sqe.aux[1];
         msg.fid = fd.server_fid;
         msg.reserved = nonblock_flag(svc, fd, sqe);
-        if (svc.remote_cpu != 0) {
-            if (!g_xcore_to_core1.push(msg)) return abi::kErrAgain;
-            g_hal->ipi_send(g_sec_cpu_id);
-        } else {
-            ++svc.tail;
-            const auto submitted = trace(TraceEvent::Submit, t->id, msg.req_id, fd.service_idx, msg.op);
-            wake_service_waiters(fd.service_idx, submitted);
-        }
+        ++svc.tail;
+        const auto submitted = trace(TraceEvent::Submit, t->id, msg.req_id, fd.service_idx, msg.op);
+        wake_service_waiters(fd.service_idx, submitted);
         t->set_state(TaskState::kBlocked);
         t->blocked_svc_idx = -1;
         t->blocked_req_id = msg.req_id;
-        t->blocked_req_owner = (svc.remote_cpu != 0) ? kReqOwnerCore1 : svc.owner_task_idx;
+        t->blocked_req_owner = svc.owner_task_idx;
         t->blocked_needs_reply = true;
         await_reply(*t, !service_is_streaming(svc));
-        t->blocked_xcore = (svc.remote_cpu != 0);
         t->pending_ipc_done = false;
         t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kRead);
         *should_resched = true;
@@ -3745,7 +3709,7 @@ int32_t handle_terminal(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     const FdEntry& fd = m.fds[sqe.handle];
     ServiceEndpoint* const server = service_of(fd);
-    if (!server || !server->terminal || server->remote_cpu != 0) return probe ? 0 : abi::kErrNotTty;
+    if (!server || !server->terminal) return probe ? 0 : abi::kErrNotTty;
 
     uint32_t bytes = 0;
     if (!probe) {
@@ -3809,7 +3773,6 @@ int32_t handle_terminal(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     t->blocked_req_owner = svc.owner_task_idx;
     t->blocked_needs_reply = true;
     await_reply(*t);
-    t->blocked_xcore = false;
     t->pending_ipc_done = false;
     t->pending_ipc_op = sqe.opcode;
     *should_resched = true;

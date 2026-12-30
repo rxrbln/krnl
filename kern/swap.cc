@@ -1091,7 +1091,7 @@ int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         FdEntry& fd = process_of(t).fds[sqe.handle];
         if (fd.kind != FdKind::kService || (fd.flags & abi::kOpenWrite) == 0) return abi::kErrInval;
         ServiceEndpoint* svc = service_of(fd);
-        if (!svc || !svc->active || svc->remote_cpu != 0) return abi::kErrInval;
+        if (!svc || !svc->active) return abi::kErrInval;
         if (svc->block && (fd.flags & abi::kOpenExclusive) == 0) return abi::kErrBusy; // no mount or mkfs beside it
 
         const uint32_t page_sz = g_boot->page_size;
@@ -1220,7 +1220,7 @@ int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         FdEntry& fd = process_of(t).fds[sqe.handle];
         if (fd.kind != FdKind::kService || (fd.flags & abi::kOpenWrite) == 0 || (fd.flags & abi::kOpenExclusive) == 0) return abi::kErrInval;
         ServiceEndpoint* svc = service_of(fd);
-        if (!svc || !svc->active || svc->remote_cpu != 0 || !svc->block) return abi::kErrInval;
+        if (!svc || !svc->active || !svc->block) return abi::kErrInval;
         if (sqe.offset != 0 && sqe.offset < g_swap.probe_bytes) {
             klog_fmt_unlocked_kern("[kern] swap: refused to reattach %s: the device is smaller than the area\n", swap_label());
             return abi::kErrExists;

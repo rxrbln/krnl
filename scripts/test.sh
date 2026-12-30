@@ -233,7 +233,7 @@ test_arch() {
         '\[sh\] \$ cd /$' \
         '\[sh\] /$' \
         '\[sh\] \$ cat persist' \
-        '\[sh\] free_pages=[0-9]+ total_pages=[0-9]+ shm_active=[0-9]+ c1_cache=[0-9]+ tasks=[0-9]+' \
+        '\[sh\] free_pages=[0-9]+ total_pages=[0-9]+ shm_active=[0-9]+ tasks=[0-9]+' \
         '\[sh\] shm_refcount OK \(id=[0-9]+ unmap=OK\)' \
         "\[sh\] ticks=" \
         "\[sh\] exit 0" \

@@ -701,9 +701,6 @@ void shutdown_if_finished() {
                 static_cast<unsigned long long>(g_ipc_replies),
                 static_cast<unsigned long long>(g_zero_copy_writes),
                 static_cast<unsigned long long>(g_timer_ticks));
-        if (g_xcore_ipc_replies > 0) {
-            log.fmt(", xcore_ipc=%llu", static_cast<unsigned long long>(g_xcore_ipc_replies));
-        }
         log.puts("). Shutting down.\n");
         kern_lock_release();
         kcons_reclaim();
@@ -752,7 +749,7 @@ void finish_exit(Task& p) {
     pm_s3_on_task_exit(p.slot);
     pm_s4_on_task_exit(p.slot);
     if (g_s3_saved_aff_slot == p.slot) g_s3_saved_aff_slot = kNoTask;
-    cleanup_task_services(p.slot, false);
+    cleanup_task_services(p.slot);
     end_hold(p);
     close_task_fds(p);
     // Only detached sessions opt in. Keep ordinary child wait semantics until
@@ -1817,7 +1814,6 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     t.blocked_irq = -1;
     t.blocked_needs_reply = false;
     t.blocked_deadline = 0;
-    t.blocked_xcore = false;
     t.pending_ipc_done = false;
     t.pending_ipc_status = 0;
     t.pending_ipc_svc = 0;
@@ -2016,7 +2012,6 @@ void end_service(size_t i) {
     svc.late_notes.release();
     if (svc.polls) forget_readiness(static_cast<uint32_t>(i));
     wake_space_waiters(static_cast<uint32_t>(i));
-    svc.remote_cpu = 0;
 }
 
 int32_t handle_kill(Task* caller, const abi::Sqe& sqe) {
@@ -2239,7 +2234,6 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
                 if (t.blocked_req_id) trace(TraceEvent::Cancel, t.id, t.blocked_req_id);
                 t.blocked_req_id = 0;
                 t.blocked_req_owner = 0;
-                t.blocked_xcore = false;
                 t.pending_ipc_done = true;
                 t.pending_ipc_status = abi::kErrIntr;
             } else if (t.batch_count > 0) {
@@ -2258,7 +2252,6 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
                 t.blocked_deadline = 0;
                 t.blocked_req_id = 0;
                 t.blocked_req_owner = 0;
-                t.blocked_xcore = false;
             }
             t.set_state(TaskState::kRunnable);
             kick_idle_cpu_for(task_idx);
@@ -2403,7 +2396,7 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         for (size_t i = 0; i < g_services.size(); ++i) {
             const auto& ep = g_services[i];
-            if (ep.active && ep.remote_cpu == 0 && ep.owner_task_idx == child->slot &&
+            if (ep.active && ep.owner_task_idx == child->slot &&
                 (!sqe.len || str_eq(path.data(), path.size(), ep.path.data()))) {
                 t->cqe_flags |= abi::kCqeFlagServing;
                 break;
@@ -2494,7 +2487,6 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.blocked_pipe_dir = 0;
     child.blocked_needs_reply = false;
     child.blocked_deadline = 0;
-    child.blocked_xcore = false;
     child.pending_ipc_done = false;
     child.pending_ipc_status = 0;
     child.pending_ipc_svc = 0;

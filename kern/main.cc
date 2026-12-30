@@ -93,13 +93,9 @@ uint32_t g_zero_copy_writes = 0;
 kern::Table<IrqLine, 0> g_irq_lines; // by interrupt number, up to the highest one claimed
 kern::Vec<uint32_t> g_held_irqs;     // lines the timer opens after the grace period
 
-CrossCoreIpcRing g_xcore_to_core1;
-uint32_t g_xcore_ipc_replies = 0;
 uint32_t g_core1_online = 0;
 hal::CpuId g_sec_cpu_id = 1; // first secondary CPU that came online
 uint32_t g_core1_remote_reads = 0;
-
-CorePmmCache g_c1_pmm{};
 
 char g_klog_boot[8192];              // keeps the start of the log after that
 char* g_klog = g_klog_boot;          // moves to its own place once the memory size is known (grow_klog)
@@ -684,7 +680,7 @@ bool try_open_fd_io_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
         if (op == abi::OpCode::kRead && (fd->flags & abi::kOpenRead) == 0) break;
         if (op == abi::OpCode::kWrite && (fd->flags & abi::kOpenWrite) == 0) break;
         ServiceEndpoint* sp = service_of(*fd);
-        if (!sp || sp->remote_cpu != 0) break;
+        if (!sp) break;
         if (!owner_set) {
             owner = sp->owner_task_idx;
             owner_set = true;
@@ -762,7 +758,6 @@ bool try_open_fd_io_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
     t->blocked_req_owner = owner;
     t->blocked_needs_reply = false;
     await_reply(*t, !any_streaming);
-    t->blocked_xcore = false;
     t->batch_count = static_cast<uint8_t>(n);
     t->batch_done = 0;
     t->batch_ready = false;
@@ -834,7 +829,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
     if (best_svc < 0) return false;
     ServiceEndpoint& svc = g_services[best_svc];
     if (svc.path.size() == 1u && is_kernel_mount_path(norm_path, resolved_len)) return false;
-    if (!svc.supports_batch || svc.remote_cpu != 0) return false;
+    if (!svc.supports_batch) return false;
     if (!may_open_service(*t, svc, s0.op_flags)) return false; // the calls fail one by one then
     if (!svc.room(n)) {
         (void)wait_service_space(t, static_cast<uint32_t>(best_svc), abi::OpCode::kOpen, should_resched);
@@ -919,7 +914,6 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
     t->blocked_req_owner = svc.owner_task_idx;
     t->blocked_needs_reply = false;
     await_reply(*t, !service_is_streaming(svc));
-    t->blocked_xcore = false;
     t->batch_count = static_cast<uint8_t>(n);
     t->batch_done = 0;
     t->batch_ready = false;
@@ -1323,7 +1317,6 @@ void expire_deadlines(bool busy) {
                 if (g_tasks[i].blocked_req_id) trace(TraceEvent::Timeout, g_tasks[i].id, g_tasks[i].blocked_req_id);
                 g_tasks[i].blocked_req_id = 0;
                 g_tasks[i].blocked_req_owner = 0;
-                g_tasks[i].blocked_xcore = false;
                 g_tasks[i].blocked_space_svc1 = 0;
                 g_tasks[i].pending_ipc_done = true;
                 g_tasks[i].pending_ipc_status = abi::kErrTimedOut;

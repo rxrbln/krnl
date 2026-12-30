@@ -532,7 +532,6 @@ bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t ca
     t.blocked_req_id = 0;
     t.blocked_req_owner = 0;
     t.blocked_deadline = 0;
-    t.blocked_xcore = false;
     g_handoff_target = i;
     if (t.blocked_needs_reply) {
         t.blocked_needs_reply = false;
@@ -611,8 +610,7 @@ void close_lost_open(uint32_t req_id, int32_t reply_status, uint32_t caller_owne
     for (size_t i = 0; i < g_lost_opens.size(); ++i) {
         LostOpen lost = g_lost_opens[i];
         const ServiceEndpoint& svc = g_services[lost.svc_idx];
-        const uint32_t owner = svc.remote_cpu != 0 ? kReqOwnerCore1 : svc.owner_task_idx;
-        if (lost.req_id != req_id || (caller_owner != kReqOwnerAny && caller_owner != owner)) continue;
+        if (lost.req_id != req_id || (caller_owner != kReqOwnerAny && caller_owner != svc.owner_task_idx)) continue;
         g_lost_opens.erase(i);
         if (lost.close.op == abi::OpCode::kUnmap) {
             if (reply_status >= 0) (void)send_note(lost.svc_idx, lost.close);
@@ -978,7 +976,7 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
     // H8: prevent service squatting on an already-active path owned by another task.
     for (size_t i = 0; i < g_services.size(); ++i) {
         if (g_services[i].active && str_eq(path.data(), path.size(), g_services[i].path.data()) &&
-            (g_services[i].remote_cpu != 0 || g_services[i].owner_task_idx != process_idx())) {
+            g_services[i].owner_task_idx != process_idx()) {
             return abi::kErrPerm;
         }
     }
@@ -1160,7 +1158,7 @@ Readiness* file_readiness(const Task* t, FdEntry& fd, bool* no_memory) {
     ServiceEndpoint* const server = service_of(fd);
     if (!server) return nullptr;
     ServiceEndpoint& svc = *server;
-    if (!svc.polls || svc.remote_cpu != 0 || svc.owner_task_idx == process_of(t).slot) return nullptr;
+    if (!svc.polls || svc.owner_task_idx == process_of(t).slot) return nullptr;
     const bool own = svc.is_prefix || svc.open_notify;
     OpenFile* f = own ? open_file(fd) : nullptr;
     *no_memory = own && !f;
@@ -3360,27 +3358,24 @@ int32_t handle_vm(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 int32_t handle_unserve(Task* t, const abi::Sqe& sqe) {
     if (sqe.handle >= g_services.size() || !g_services[sqe.handle].active) return abi::kErrBadFd;
     const ServiceEndpoint& svc = g_services[sqe.handle];
-    if (svc.remote_cpu != 0 || svc.owner_task_idx != process_of(t).slot) return abi::kErrPerm;
+    if (svc.owner_task_idx != process_of(t).slot) return abi::kErrPerm;
     end_service(sqe.handle);
     return abi::kErrOk;
 }
 
-void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
-    bool served = remote_only;
+void cleanup_task_services(uint32_t owner_idx) {
+    bool served = false;
     for (size_t i = 0; i < g_services.size(); ++i) {
         const ServiceEndpoint& svc = g_services[i];
-        if (!svc.active) continue;
-        const bool match = remote_only ? (svc.remote_cpu != 0) : (svc.remote_cpu == 0 && svc.owner_task_idx == owner_idx);
-        if (!match) continue;
+        if (!svc.active || svc.owner_task_idx != owner_idx) continue;
         served = true;
         end_service(i);
     }
     // Wake any client blocked on an already-popped in-flight single or batch request to this server.
-    const uint32_t match_owner = remote_only ? kReqOwnerCore1 : owner_idx;
     for (uint32_t ti = served ? tasks_in(TaskState::kBlocked).next(0) : kern::TaskSet::kNone; ti != kern::TaskSet::kNone;
          ti = tasks_in(TaskState::kBlocked).next(ti + 1u)) {
         Task& ct = g_tasks[ti];
-        if (ct.blocked_req_owner != match_owner) continue;
+        if (ct.blocked_req_owner != owner_idx) continue;
         if (ct.batch_count > 0) {
             for (uint8_t k = 0; k < ct.batch_count; ++k) {
                 if (ct.batch_req_ids[k] != 0) {
@@ -3401,7 +3396,6 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
             ct.blocked_req_id = 0;
             ct.blocked_req_owner = 0;
             ct.blocked_deadline = 0;
-            ct.blocked_xcore = false;
             if (ct.blocked_needs_reply) {
                 ct.blocked_needs_reply = false;
                 ct.pending_ipc_done = true;
@@ -3410,7 +3404,7 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
             kick_idle_cpu_for(ti);
         }
     }
-    if (!remote_only && owner_idx < g_task_count) {
+    if (owner_idx < g_task_count) {
         release_pci_bindings(g_tasks[owner_idx].id);
     }
 }

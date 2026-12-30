@@ -217,7 +217,7 @@ int32_t bsearch_pa_idx(const PaIdx* a, size_t n, uint64_t pa) {
 int32_t find_exact_service(const char* path, size_t len) {
     for (size_t i = 0; i < g_services.size(); ++i) {
         const ServiceEndpoint& svc = g_services[i];
-        if (svc.active && !svc.is_prefix && svc.remote_cpu == 0 &&
+        if (svc.active && !svc.is_prefix &&
             svc.path.size() == len && memcmp(svc.path.data(), path, len) == 0) {
             return static_cast<int32_t>(i);
         }
@@ -332,7 +332,6 @@ int32_t s4_send_ipc(Task* t, uint32_t svc_idx, abi::IpcMsg& msg, uint64_t timeou
     t->blocked_req_id = msg.req_id;
     t->blocked_req_owner = svc.owner_task_idx;
     t->blocked_needs_reply = true;
-    t->blocked_xcore = false;
     t->blocked_deadline = time_after_ms(timeout_ms);
     t->give_up_at = t->blocked_deadline;
     note_task_deadline(*t, t->blocked_deadline);

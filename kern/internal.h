@@ -64,10 +64,8 @@ inline void kern_lock_acquire();
 inline void kern_lock_release();
 
 
-constexpr uint32_t kReqOwnerCore1 = 0xFFFFFFFEu;
 constexpr uint32_t kReqOwnerAny   = 0xFFFFFFFFu;
 constexpr size_t kNoTask = 0xFFFFFFFFu;        // no task slot
-constexpr uint32_t kShmCore1 = 0xFFFFFFFEu;    // grants to the server on the second CPU, in place of a task slot
 
 // Task slots that may use an object; most objects have two or three, the rest is sorted.
 class SlotList {
@@ -129,7 +127,7 @@ struct ShmObject {
     bool cow;                      // has CoW-shared pages (kShmClone); break on write when ref_count > 1
     uint64_t cache_tag;            // segment offset/size/index tag for kShmCache
     char cache_key[96];            // path key for kShmCache
-    SlotList allowed;              // task slots, plus kShmCore1
+    SlotList allowed;              // task slots
     hal::PhysAddr page(size_t i) const { return i == 0 ? pa0 : more[i - 1u]; }
     void set_page(size_t i, hal::PhysAddr pa) { (i == 0 ? pa0 : more[i - 1u]) = pa; }
     uint32_t resident() const { return lazy ? present : npages; }
@@ -208,38 +206,6 @@ struct alignas(64) InterCoreRing {
         abi::atomic_store_rel(&head, h + 1);
         return true;
     }
-};
-
-struct alignas(64) CrossCoreIpcRing {
-    uint32_t head;
-    uint32_t tail;
-    abi::IpcMsg slots[8];
-
-    bool push(const abi::IpcMsg& msg) {
-        const uint32_t t = tail, h = abi::atomic_load_acq(&head);
-        if (t - h >= 8) {
-            return false;
-        }
-        slots[t & 7] = msg;
-        abi::atomic_store_rel(&tail, t + 1);
-        return true;
-    }
-
-    bool pop(abi::IpcMsg& out) {
-        const uint32_t h = head, t = abi::atomic_load_acq(&tail);
-        if (h == t) {
-            return false;
-        }
-        out = slots[h & 7];
-        abi::atomic_store_rel(&head, h + 1);
-        return true;
-    }
-};
-
-struct CorePmmCache {
-    static constexpr size_t kCap = 16;
-    hal::PhysAddr pages[kCap];
-    size_t count;
 };
 
 struct KlogBuf {
@@ -551,7 +517,6 @@ struct ServiceEndpoint {
     uint64_t since;   // when it was registered, unless that was changed: the time of its file
     char fs_type[16]; // optional registered filesystem type name (from kServe aux[0]/aux[1])
     Readiness ready;  // of all files of an exact path, which share fid 0
-    uint32_t remote_cpu;
     uint32_t epoch;     // another one for each server whose descriptors are not those of the server before
     kern::ByteBuf path; // stays when the server ends
     uint32_t owner_task_idx;
@@ -669,7 +634,6 @@ struct Task {
     uint64_t blocked_deadline;
     uint64_t give_up_at; // end of the wait for a reply, also when the server still works
     uint64_t working_at; // when this server last said so (kReplyWorking), 0 = never
-    bool blocked_xcore;
     bool pending_ipc_done;
     int32_t pending_ipc_status;
     Vma pending_map;
@@ -1143,12 +1107,9 @@ extern size_t g_shm_free_hint;
 extern uint32_t g_zero_copy_writes;
 extern kern::Table<IrqLine, 0> g_irq_lines;
 extern kern::Vec<uint32_t> g_held_irqs;
-extern CrossCoreIpcRing g_xcore_to_core1;
-extern uint32_t g_xcore_ipc_replies;
 extern uint32_t g_core1_online;
 extern hal::CpuId g_sec_cpu_id;
 extern uint32_t g_core1_remote_reads;
-extern CorePmmCache g_c1_pmm;
 extern char g_klog_boot[8192];
 extern char* g_klog;
 extern uint64_t g_klog_seq;
@@ -1655,7 +1616,6 @@ bool shm_retain_if_accessible(uint32_t task_slot, uint32_t shm_id);
 void shm_dma_pin_delta(uint32_t shm_id, int32_t delta);
 void shm_revoke(uint32_t task_slot, uint32_t shm_id);
 void shm_revoke_slot(uint32_t task_slot);
-void shm_grant_core1(uint32_t shm_id);
 bool validate_shm_range(uint32_t shm_id, uint64_t offset, uint32_t len, uint64_t* out_cap, bool for_write);
 bool validate_shm_range(uint32_t shm_id, uint64_t offset, uint32_t len, uint64_t* out_cap = nullptr);
 
@@ -1813,7 +1773,7 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
 int32_t handle_spawn(Task* caller, const abi::Sqe& sqe);
 void end_service(size_t i);
 int32_t handle_unserve(Task* t, const abi::Sqe& sqe);
-void cleanup_task_services(uint32_t owner_idx, bool remote_only);
+void cleanup_task_services(uint32_t owner_idx);
 void log_process(const char* what, uint32_t number, const Task& p);
 int32_t handle_kill(Task* caller, const abi::Sqe& sqe);
 hal::VirtAddr call_sp(hal::VirtAddr top);

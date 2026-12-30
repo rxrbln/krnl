@@ -1471,7 +1471,7 @@ uint32_t alloc_path_shm(const ServiceEndpoint& svc, const char* p1, size_t len1,
     const size_t total = len1 + 1u + (p2 ? (len2 + 1u) : 0u);
     const size_t npages = (total + page_sz - 1u) / page_sz;
     SlotList allow;
-    (void)allow.add(svc.remote_cpu != 0 ? kShmCore1 : svc.owner_task_idx);
+    (void)allow.add(svc.owner_task_idx);
     const uint32_t sid = shm_alloc(npages, 0, allow);
     if (sid == 0) return 0;
     shm_write_bytes(sid, 0, p1, len1);
@@ -1536,7 +1536,7 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
         if (client) (void)allow.add(process_of(client).slot);
     } else if (t->is_server && !(sqe.op_flags & abi::kShmPrivate)) {
         for (size_t i = 0; i < g_services.size(); ++i) {
-            if (g_services[i].active && g_services[i].remote_cpu == 0 &&
+            if (g_services[i].active &&
                 g_services[i].owner_task_idx == process_idx() &&
                 g_services[i].last_client_slot < kNoTask) {
                 (void)allow.add(g_services[i].last_client_slot);
@@ -2488,7 +2488,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (is_shared && file_svc_fd != Vma::kNoFd) {
         const auto& fd = m.fds[file_svc_fd];
         const auto* svc = service_of(fd);
-        if (!svc || !svc->maps || svc->remote_cpu || !fd.server_fid || is_guard || (map_flags & hal::kMapExec))
+        if (!svc || !svc->maps || !fd.server_fid || is_guard || (map_flags & hal::kMapExec))
             return abi::kErrNotImpl;
         const bool write = map_flags & hal::kMapWrite;
         if (!(fd.flags & abi::kOpenRead) || (write && !(fd.flags & abi::kOpenWrite))) return abi::kErrPerm;
@@ -3270,7 +3270,6 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     t.blocked_pipe_dir = 0;
     t.blocked_needs_reply = false;
     t.blocked_deadline = 0;
-    t.blocked_xcore = false;
     t.pending_ipc_done = false;
     t.pending_ipc_status = 0;
     t.pending_ipc_svc = 0;
