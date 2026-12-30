@@ -31,6 +31,23 @@ a shell open after the command finishes. Without that shell the session ends
 when the command exits. With redirected input or output, creation without
 `-d` retains the noninteractive screen snapshot mode.
 
+## Direct serial TTYs
+
+Like GNU `screen`, `tmux` can attach directly to a `/dev/` serial port without
+an external bridge program:
+
+```sh
+tmux /dev/ttyUSB0                      # 115200 8N1 raw (default)
+tmux /dev/ttyUSB0 9600                 # explicit baud rate
+tmux /dev/ttyS0 38400,7e1              # baud + compact data/parity/stop
+tmux /dev/ttyUSB0 115200,cs8,-parenb,-cstopb  # GNU screen style tokens
+tmux new -s com -n dev0 /dev/ttyUSB0 115200   # detachable session with scrollback
+```
+
+Press **Ctrl-b**, then **B** to transmit a 250 ms serial break on the active
+serial pane. Creating new windows (`Ctrl-b c`) or splits (`Ctrl-b %` / `"`)
+alongside a serial pane opens a normal local shell.
+
 ## Scrollback
 
 Press **Ctrl-b**, then **[** to browse the active pane. The status bar shows
