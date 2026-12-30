@@ -177,6 +177,18 @@ public:
         for (size_t j = idx; j + 1u < _msg_queue.size(); ++j) _msg_queue[j] = _msg_queue[j + 1u];
         _msg_queue.pop_back();
     }
+    bool has_msg_for_cur_thread() const {
+        for (const WinMsg& m : _msg_queue) {
+            if (msg_matches_filter(m, 0u, 0u, 0u)) return true;
+        }
+        return false;
+    }
+    void purge_thread_msgs(uint32_t tid) {
+        if (!tid) return;
+        for (size_t i = _msg_queue.size(); i-- > 0;) {
+            if (_msg_queue[i].target_tid == tid) erase_msg_at(i);
+        }
+    }
     struct WinClass {
         std::string name;
         uint32_t style = 0;
@@ -419,6 +431,7 @@ private:
         uint32_t enum_next = 0, enum_flags = 0;
         bool enum_mouse = false;
         bool is_mm_timer = false;
+        bool saved_sw_fpu = false;
         uint32_t saved_ecx = 0, saved_edx = 0, saved_flags = 0;
         uint32_t seh_hops = 0;
     };
@@ -445,6 +458,8 @@ private:
         uint32_t wait_cs = 0u;
         uint64_t sleep_until_ns = 0u;
         uint64_t wait_deadline_ns = 0u;
+        bool quit_posted = false;
+        uint32_t quit_code = 0u;
     };
     struct DlgCtrl {
         uint16_t id = 0;
@@ -501,7 +516,7 @@ private:
         uint32_t user_data = 0;
         uint32_t flags = 0;
     };
-    bool pump_mm_timers(abi::x86::VmRegs& regs);
+    bool pump_mm_timers(Machine& machine, abi::x86::VmRegs& regs);
 
     uint32_t handle_ctrl_msg(DialogState& d, DlgCtrl& c, uint32_t msg, uint32_t wp, uint32_t lp);
     uint64_t _last_dlg_render_ns = 0;
@@ -1252,6 +1267,8 @@ private:
     uint32_t u32_kill_timer(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_focus(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_create_palette(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_select_palette(Machine&, abi::x86::VmRegs&);
+    uint32_t gdi_realize_palette(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_create_rect_rgn(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_combine_rgn(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_rect_in_region(Machine&, abi::x86::VmRegs&);
@@ -1443,6 +1460,7 @@ private:
     uint32_t _api_slice_ticks = 0;
     std::vector<DialogState> _dlg_stack;
     uint32_t _gdi_palette[256]{};
+    bool _gdi_palette_realized = false;
 
     // Virtual & heap allocators
     uint32_t _next_dll_va = kDllRegionVa;
@@ -1508,6 +1526,8 @@ private:
     std::vector<MmTimer> _mm_timers;
     uint32_t _next_mm_timer_id = 1;
     bool _in_mm_timer = false;
+    X87 _mm_timer_saved_x87{};
+    JitState::Sse _mm_timer_saved_sse{};
     uint32_t _last_key_vk = 0;
     uint32_t _last_key_ch = 0;
     uint32_t _kbd_hook_va = 0;
@@ -1525,6 +1545,7 @@ private:
     int32_t _cursor_x = 320, _cursor_y = 240;
     int32_t _host_x = -1, _host_y = -1;
     bool _cursor_warped = false;
+    bool _absolute_mouse = false;
     struct MouseRecord { uint32_t offset, value, time; };
     static constexpr uint32_t kMouseQueue = 128;
     MouseRecord _mouse_records[kMouseQueue]{};

@@ -18,6 +18,20 @@ constexpr uint32_t kCode = kHandlers + kMouseHandler * kHandler, kTarget = kCode
 void set16(uint64_t& r, uint32_t v) { r = (r & ~0xFFFFull) | (v & 0xFFFFu); }
 int16_t low(uint64_t r) { return static_cast<int16_t>(r); }
 
+struct PixelOriginY {
+    bool enabled = false;
+    int32_t y = 0;
+};
+
+PixelOriginY parse_pixel_origin_y() {
+    const char* const env = ::getenv("VRTL_DOS_PIXEL_ORIGIN_Y");
+    if (!env || !env[0]) return {};
+    char* end = nullptr;
+    const long v = ::strtol(env, &end, 10);
+    if (end == env || *end != '\0' || v < INT16_MIN || v > INT16_MAX) return {};
+    return {true, static_cast<int32_t>(v)};
+}
+
 } // namespace
 
 void Mouse::install() {
@@ -74,27 +88,29 @@ void Mouse::moved(Machine& machine, int32_t x, int32_t y, uint32_t picture_width
     const int16_t old_x = _s.x, old_y = _s.y;
     const int32_t nx = x * static_cast<int32_t>(range_x) / static_cast<int32_t>(picture_width);
     const int32_t ny = y * static_cast<int32_t>(range_y) / static_cast<int32_t>(picture_height);
-    int32_t raw_dx = nx - old_x, raw_dy = ny - old_y;
+    int32_t raw_dx = 0, raw_dy = 0;
     if (_warped && _last_host_x >= 0) {
         // Relative mouse capture for FPS games that warp cursor back to center (INT 33h AX=04h).
         raw_dx = (x - _last_host_x) * static_cast<int32_t>(range_x) / static_cast<int32_t>(picture_width);
         raw_dy = (y - _last_host_y) * static_cast<int32_t>(range_y) / static_cast<int32_t>(picture_height);
         _s.x = static_cast<int16_t>(_s.x + raw_dx);
         _s.y = static_cast<int16_t>(_s.y + raw_dy);
+        clamp();
     } else {
         _s.x = static_cast<int16_t>(nx);
         _s.y = static_cast<int16_t>(ny);
+        clamp();
+        raw_dx = _s.x - old_x;
+        raw_dy = _s.y - old_y;
     }
     _last_host_x = x, _last_host_y = y;
-    clamp();
     if (_s.exclude_on && _s.x >= _s.ex_x1 && _s.x <= _s.ex_x2 && _s.y >= _s.ex_y1 && _s.y <= _s.ex_y2) {
         _s.exclude_on = false;
         if (!_s.hidden) _s.hidden = -1;
     }
-    const char* pixel_motion = ::getenv("VRTL_DOS_PIXEL_ORIGIN_Y");
-    const bool pixel = pixel_motion && pixel_motion[0];
-    const int32_t dx = pixel ? raw_dx : raw_dx * _s.ratio_x / 8;
-    const int32_t dy = pixel ? (first ? ny - atoi(pixel_motion) : raw_dy) : raw_dy * _s.ratio_y / 8;
+    static const PixelOriginY pixel_origin = parse_pixel_origin_y();
+    const int32_t dx = pixel_origin.enabled ? raw_dx : raw_dx * _s.ratio_x / 8;
+    const int32_t dy = pixel_origin.enabled ? (first && !_warped ? _s.y - pixel_origin.y : raw_dy) : raw_dy * _s.ratio_y / 8;
     _s.motion_x = static_cast<int16_t>(_s.motion_x + dx), _s.motion_y = static_cast<int16_t>(_s.motion_y + dy);
     _mickeys_x = static_cast<int16_t>(_mickeys_x + dx), _mickeys_y = static_cast<int16_t>(_mickeys_y + dy);
     uint16_t events = dx || dy ? uint16_t{kMoved} : uint16_t{0};

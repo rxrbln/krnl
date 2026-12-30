@@ -601,7 +601,7 @@ uint32_t Interpreter::plane_run(const Insn& in, bool from, uint32_t most) {
         if (from) (void)linear(in.seg, si + (n - 1u) * in.size, in.size, false);
         run = _ok;
     }
-    _ok = true; // what fails does so again in a single round
+    _ok = true, _fault = false; // what fails does so again in a single round
     if (!run) return 0;
     const uint32_t to_at = static_cast<uint32_t>(t->gpa + target % kPage - Vga::kWindow), from_at = static_cast<uint32_t>(source % kPage);
     if (!from) {
@@ -620,7 +620,7 @@ uint32_t Interpreter::plane_run(const Insn& in, bool from, uint32_t most) {
 
 uint32_t Interpreter::ram_run(const Insn& in, bool from, uint32_t most) {
     const uint64_t si = _g.rsi & low(in.address), di = _g.rdi & low(in.address), target = linear(kEs, di, in.size, true);
-    if (!_ok) return _ok = true, 0u;
+    if (!_ok) return _ok = true, _fault = false, 0u;
     uint8_t* dst = nullptr;
     const uint8_t* src = nullptr;
     uint64_t dst_gpa = 0, n = 0;
@@ -628,21 +628,21 @@ uint32_t Interpreter::ram_run(const Insn& in, bool from, uint32_t most) {
     if (linux_user) {
         const uint64_t arena = _machine.firmware()->user_arena_size();
         const uint64_t eff_dst = _mode == 8 ? target : static_cast<uint32_t>(target);
-        if (eff_dst >= arena) return _ok = true, 0u;
+        if (eff_dst >= arena) return _ok = true, _fault = false, 0u;
         n = std::min<uint64_t>({_g.rcx & low(in.address), (arena - eff_dst) / in.size, most});
         if (in.address < 8) n = std::min<uint64_t>(n, (low(in.address) - di) / in.size + 1u);
         if (from) {
             const uint64_t source = linear(in.seg, si, in.size, false);
             const uint64_t eff_src = _mode == 8 ? source : static_cast<uint32_t>(source);
-            if (!_ok || eff_src >= arena) return _ok = true, 0u;
+            if (!_ok || eff_src >= arena) return _ok = true, _fault = false, 0u;
             n = std::min<uint64_t>(n, (arena - eff_src) / in.size);
             if (in.address < 8) n = std::min<uint64_t>(n, (low(in.address) - si) / in.size + 1u);
             src = user_ptr(eff_src, static_cast<uint32_t>(n * in.size));
-            if (!src) return _ok = true, 0u;
+            if (!src) return _ok = true, _fault = false, 0u;
         }
-        if (!n) return _ok = true, 0u;
+        if (!n) return _ok = true, _fault = false, 0u;
         dst = user_ptr(eff_dst, static_cast<uint32_t>(n * in.size));
-        if (!dst) return _ok = true, 0u;
+        if (!dst) return _ok = true, _fault = false, 0u;
         dst_gpa = eff_dst;
     } else if (!(_g.cr0 & kCr0Pg) && _state.direct_ram) {
         auto direct_end_of = [&](uint64_t va) -> uint64_t {
@@ -675,17 +675,17 @@ uint32_t Interpreter::ram_run(const Insn& in, bool from, uint32_t most) {
                     dst_gpa = target;
                     if (from) src = _state.direct_ram + source;
                 } else {
-                    _ok = true;
+                    _ok = true, _fault = false;
                     n = 0;
                 }
             } else {
-                _ok = true;
+                _ok = true, _fault = false;
             }
         }
     }
     if (!dst) {
         const Page* const t = page(target, true);
-        if (!t || !t->host || !t->write) return _ok = true, 0u;
+        if (!t || !t->host || !t->write) return _ok = true, _fault = false, 0u;
         const uint32_t to_at = static_cast<uint32_t>(target % kPage);
         dst = t->host + to_at;
         dst_gpa = t->gpa + to_at;
@@ -694,16 +694,16 @@ uint32_t Interpreter::ram_run(const Insn& in, bool from, uint32_t most) {
         if (from) {
             const uint64_t source = linear(in.seg, si, in.size, false);
             const Page* const s = _ok ? page(source, false) : nullptr;
-            if (!s || !s->host) return _ok = true, 0u;
+            if (!s || !s->host) return _ok = true, _fault = false, 0u;
             const uint32_t from_at = static_cast<uint32_t>(source % kPage);
             src = s->host + from_at;
             n = std::min<uint64_t>(n, (kPage - from_at) / in.size);
             if (in.address < 8) n = std::min<uint64_t>(n, (low(in.address) - si) / in.size + 1u);
         }
-        if (!n) return _ok = true, 0u;
+        if (!n) return _ok = true, _fault = false, 0u;
         (void)linear(kEs, di + (n - 1u) * in.size, in.size, true);
         if (from) (void)linear(in.seg, si + (n - 1u) * in.size, in.size, false);
-        if (!_ok) return _ok = true, 0u;
+        if (!_ok) return _ok = true, _fault = false, 0u;
     }
     const uint32_t bytes = static_cast<uint32_t>(n * in.size);
     if (_jit.has_code_bytes(dst_gpa, bytes)) return 0u;
@@ -740,7 +740,7 @@ uint32_t Interpreter::ram_run(const Insn& in, bool from, uint32_t most) {
 
 uint32_t Interpreter::ram_run_rev(const Insn& in, bool from, uint32_t most) {
     const uint64_t si = _g.rsi & low(in.address), di = _g.rdi & low(in.address), target = linear(kEs, di, in.size, true);
-    if (!_ok) return _ok = true, 0u;
+    if (!_ok) return _ok = true, _fault = false, 0u;
     uint8_t* dst_hi = nullptr;
     const uint8_t* src_hi = nullptr;
     uint64_t dst_gpa_hi = 0, n = 0;
@@ -768,7 +768,7 @@ uint32_t Interpreter::ram_run_rev(const Insn& in, bool from, uint32_t most) {
                     n = 0;
                 }
             } else {
-                _ok = true;
+                _ok = true, _fault = false;
                 n = 0;
             }
         }
@@ -802,37 +802,37 @@ uint32_t Interpreter::ram_run_rev(const Insn& in, bool from, uint32_t most) {
                     dst_gpa_hi = target;
                     if (from) src_hi = _state.direct_ram + source;
                 } else {
-                    _ok = true;
+                    _ok = true, _fault = false;
                     n = 0;
                 }
             } else {
-                _ok = true;
+                _ok = true, _fault = false;
                 n = 0;
             }
         }
     }
     if (!dst_hi) {
         const Page* const t = page(target, true);
-        if (!t || !t->host || !t->write) return _ok = true, 0u;
+        if (!t || !t->host || !t->write) return _ok = true, _fault = false, 0u;
         const uint32_t to_at = static_cast<uint32_t>(target % kPage);
-        if (to_at + in.size > kPage) return _ok = true, 0u;
+        if (to_at + in.size > kPage) return _ok = true, _fault = false, 0u;
         dst_hi = t->host + to_at;
         dst_gpa_hi = t->gpa + to_at;
         n = std::min<uint64_t>({_g.rcx & low(in.address), to_at / in.size + 1u, di / in.size + 1u, most});
         if (from) {
             const uint64_t source = linear(in.seg, si, in.size, false);
             const Page* const s = _ok ? page(source, false) : nullptr;
-            if (!s || !s->host) return _ok = true, 0u;
+            if (!s || !s->host) return _ok = true, _fault = false, 0u;
             const uint32_t from_at = static_cast<uint32_t>(source % kPage);
-            if (from_at + in.size > kPage) return _ok = true, 0u;
+            if (from_at + in.size > kPage) return _ok = true, _fault = false, 0u;
             src_hi = s->host + from_at;
             n = std::min<uint64_t>({n, from_at / in.size + 1u, si / in.size + 1u});
         }
-        if (n <= 1) return _ok = true, 0u;
+        if (n <= 1) return _ok = true, _fault = false, 0u;
         const uint32_t step_bytes = static_cast<uint32_t>((n - 1u) * in.size);
         (void)linear(kEs, di - step_bytes, in.size, true);
         if (from) (void)linear(in.seg, si - step_bytes, in.size, false);
-        if (!_ok) return _ok = true, 0u;
+        if (!_ok) return _ok = true, _fault = false, 0u;
     }
     const uint32_t step_bytes = static_cast<uint32_t>((n - 1u) * in.size);
     const uint32_t bytes = static_cast<uint32_t>(n * in.size);
@@ -870,7 +870,7 @@ uint32_t Interpreter::ram_scan_cmp(const Insn& in, uint32_t most, bool& finished
     if (in.size != 1 && in.size != 2 && in.size != 4 && in.size != 8) return 0u;
     const bool is_cmps = (in.op & 0xFEu) == 0xA6;
     const uint64_t si = _g.rsi & low(in.address), di = _g.rdi & low(in.address), target = linear(kEs, di, in.size, false);
-    if (!_ok) return _ok = true, 0u;
+    if (!_ok) return _ok = true, _fault = false, 0u;
     const uint8_t* dst = nullptr;
     const uint8_t* src = nullptr;
     uint64_t n = 0;
@@ -878,22 +878,22 @@ uint32_t Interpreter::ram_scan_cmp(const Insn& in, uint32_t most, bool& finished
     if (linux_user) {
         const uint64_t arena = _machine.firmware()->user_arena_size();
         const uint64_t eff_dst = _mode == 8 ? target : static_cast<uint32_t>(target);
-        if (eff_dst >= arena) return _ok = true, 0u;
+        if (eff_dst >= arena) return _ok = true, _fault = false, 0u;
         n = std::min<uint64_t>({_g.rcx & low(in.address), (arena - eff_dst) / in.size, most});
         if (in.address < 8) n = std::min<uint64_t>(n, (low(in.address) - di) / in.size + 1u);
         if (is_cmps) {
             const uint64_t source = linear(in.seg, si, in.size, false);
             const uint64_t eff_src = _mode == 8 ? source : static_cast<uint32_t>(source);
-            if (!_ok || eff_src >= arena) return _ok = true, 0u;
+            if (!_ok || eff_src >= arena) return _ok = true, _fault = false, 0u;
             n = std::min<uint64_t>(n, (arena - eff_src) / in.size);
             if (in.address < 8) n = std::min<uint64_t>(n, (low(in.address) - si) / in.size + 1u);
-            if (!n) return _ok = true, 0u;
+            if (!n) return _ok = true, _fault = false, 0u;
             src = user_ptr(eff_src, static_cast<uint32_t>(n * in.size));
-            if (!src) return _ok = true, 0u;
+            if (!src) return _ok = true, _fault = false, 0u;
         }
-        if (!n) return _ok = true, 0u;
+        if (!n) return _ok = true, _fault = false, 0u;
         dst = user_ptr(eff_dst, static_cast<uint32_t>(n * in.size));
-        if (!dst) return _ok = true, 0u;
+        if (!dst) return _ok = true, _fault = false, 0u;
     } else if (!(_g.cr0 & kCr0Pg) && _state.direct_ram) {
         auto direct_end_of = [&](uint64_t va) -> uint64_t {
             if (_state.high_end && va >= 0x100000u && va < static_cast<uint64_t>(_state.high_end) + 3u)
@@ -924,17 +924,17 @@ uint32_t Interpreter::ram_scan_cmp(const Insn& in, uint32_t most, bool& finished
                     dst = _state.direct_ram + target;
                     if (is_cmps) src = _state.direct_ram + source;
                 } else {
-                    _ok = true;
+                    _ok = true, _fault = false;
                     n = 0;
                 }
             } else {
-                _ok = true;
+                _ok = true, _fault = false;
             }
         }
     }
     if (!dst) {
         const Page* const t = page(target, false);
-        if (!t || !t->host) return _ok = true, 0u;
+        if (!t || !t->host) return _ok = true, _fault = false, 0u;
         const uint32_t to_at = static_cast<uint32_t>(target % kPage);
         dst = t->host + to_at;
         n = std::min<uint64_t>({_g.rcx & low(in.address), (kPage - to_at) / in.size, most});
@@ -942,16 +942,16 @@ uint32_t Interpreter::ram_scan_cmp(const Insn& in, uint32_t most, bool& finished
         if (is_cmps) {
             const uint64_t source = linear(in.seg, si, in.size, false);
             const Page* const s = _ok ? page(source, false) : nullptr;
-            if (!s || !s->host) return _ok = true, 0u;
+            if (!s || !s->host) return _ok = true, _fault = false, 0u;
             const uint32_t from_at = static_cast<uint32_t>(source % kPage);
             src = s->host + from_at;
             n = std::min<uint64_t>(n, (kPage - from_at) / in.size);
             if (in.address < 8) n = std::min<uint64_t>(n, (low(in.address) - si) / in.size + 1u);
         }
-        if (!n) return _ok = true, 0u;
+        if (!n) return _ok = true, _fault = false, 0u;
         (void)linear(kEs, di + (n - 1u) * in.size, in.size, false);
         if (is_cmps) (void)linear(in.seg, si + (n - 1u) * in.size, in.size, false);
-        if (!_ok) return _ok = true, 0u;
+        if (!_ok) return _ok = true, _fault = false, 0u;
     }
 
     const uint32_t len = static_cast<uint32_t>(n);
@@ -1167,7 +1167,7 @@ bool Interpreter::string_io(const Insn& in) {
             while (rem > 0u && done_total < kRounds) {
                 const uint64_t addr = linear(in.seg, si, 1u, false);
                 if (!_ok) {
-                    _ok = done_total != 0u;
+                    if (done_total != 0u) _ok = true, _fault = false;
                     return _ok;
                 }
                 const Page* const p = page(addr, false);
@@ -1177,7 +1177,7 @@ bool Interpreter::string_io(const Insn& in) {
                 if (in.address < 8) chunk = std::min<uint64_t>(chunk, low(in.address) - si + 1u);
                 (void)linear(in.seg, si + chunk - 1u, 1u, false);
                 if (!_ok) {
-                    _ok = true;
+                    _ok = true, _fault = false;
                     break;
                 }
                 const uint32_t bytes = static_cast<uint32_t>(chunk);
@@ -3073,6 +3073,7 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
                         const uint16_t to_ip = static_cast<uint16_t>(load(vec * 4u, 2));
                         const uint16_t to_cs = static_cast<uint16_t>(load(vec * 4u + 2u, 2));
                         if (to_ip | to_cs) {
+                            const uint64_t saved_sp = _g.rsp;
                             push(2, _g.rflags & 0xFFFFu);
                             push(2, _g.cs.selector);
                             push(2, _g.rip & 0xFFFFu);
@@ -3082,6 +3083,7 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
                                 any = true, probe_jit = true, _last = true;
                                 continue;
                             }
+                            if (!_ok) _g.rsp = saved_sp, _fault = false;
                         }
                     }
                     break;

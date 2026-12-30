@@ -78,6 +78,11 @@ void Dpmi::reflect(abi::x86::VmRegs& g, uint32_t vector, Kind kind) {
             _vm.get<uint8_t>(linear(kRom, 0x1Cu * kStub)) == 0xCFu) {
             const uint32_t ticks = _vm.get<uint32_t>(0x400u + kTicks) + 1u;
             _vm.put(0x400u + kTicks, ticks < kTicksPerDay ? ticks : 0u);
+            if (const uint8_t remaining = _vm.get<uint8_t>(0x400u + kMotorTimeout)) {
+                _vm.put(0x400u + kMotorTimeout, static_cast<uint8_t>(remaining - 1u));
+                if (remaining == 1u)
+                    _vm.put(0x400u + kMotorStatus, static_cast<uint8_t>(_vm.get<uint8_t>(0x400u + kMotorStatus) & 0xF0u));
+            }
             uint32_t eoi = kPicEoi;
             _machine->port_io(kPic1Cmd, false, 1u, eoi);
             return;

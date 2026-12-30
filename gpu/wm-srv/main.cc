@@ -259,14 +259,16 @@ struct Compositor {
         if (kbd_fd < 0) kbd_fd = usr::p9_open(*ring, "/dev/kbd", flags);
     }
 
+    void close_input_fd(int32_t& fd) {
+        if (fd < 0) return;
+        usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 1));
+        fd = -1;
+    }
+
     void release_input() {
-        auto close_device = [&](int32_t& fd) {
-            if (fd < 0) return;
-            usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 1));
-            fd = -1;
-        };
-        close_device(kbd_fd);
-        close_device(mouse_fd);
+        close_input_fd(kbd_fd);
+        close_input_fd(mouse_fd);
+        input_retry_ticks = 0u;
     }
 
     void init_gpu() {
@@ -310,8 +312,12 @@ struct Compositor {
         }
         const bool had_focus = focused_id != 0;
         focused_id = new_focus_id;
-        if (!focused_id) release_input();
-        else if (!had_focus) init_input();
+        if (!focused_id) {
+            release_input();
+        } else if (!had_focus) {
+            input_retry_ticks = 0u;
+            init_input();
+        }
         const int new_idx = focused_id > 0 ? find_win_idx(static_cast<uint32_t>(focused_id)) : -1;
         if (new_idx >= 0) {
             damage(wins[new_idx].frame_rect());
@@ -802,6 +808,10 @@ struct Compositor {
         if (mouse_fd >= 0 && io_page) {
             abi::InputEvent evs[16]{};
             const int32_t n = io_page->read(mouse_fd, 0, true, sizeof(evs));
+            if (n < 0 && n != abi::kErrAgain) {
+                close_input_fd(mouse_fd);
+                input_retry_ticks = 0u;
+            }
             const size_t count = (n > 0 && io_page->data()) ? static_cast<size_t>(n) / sizeof(abi::InputEvent) : 0u;
             if (count > 0u) __builtin_memcpy(evs, io_page->data(), count * sizeof(abi::InputEvent));
             for (size_t i = 0; i < count; ++i) {
@@ -939,6 +949,10 @@ struct Compositor {
         if (kbd_fd >= 0 && io_page) {
             abi::InputEvent evs[16]{};
             const int32_t n = io_page->read(kbd_fd, 0, true, sizeof(evs));
+            if (n < 0 && n != abi::kErrAgain) {
+                close_input_fd(kbd_fd);
+                input_retry_ticks = 0u;
+            }
             const size_t count = (n > 0 && io_page->data()) ? static_cast<size_t>(n) / sizeof(abi::InputEvent) : 0u;
             if (count > 0u) __builtin_memcpy(evs, io_page->data(), count * sizeof(abi::InputEvent));
             for (size_t i = 0; i < count; ++i) {

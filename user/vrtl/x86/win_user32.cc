@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "win.h"
-#include "libc/stdlib.h"
 
 #include "GL/gl.h"
 #include "libc/arpa/inet.h"
@@ -133,7 +132,7 @@ void Win::pump_window_events() {
                     for (size_t i = po->wnd->children.size(); i-- > 0;) {
                         const uint32_t ch = po->wnd->children[i];
                         HandleObj* co = get_handle(ch, HandleKind::kWindow);
-                        if (!co || !co->wnd || !co->wnd->visible || !co->wnd->enabled) continue;
+                        if (!co || !co->wnd || co->wnd->parent != h || !co->wnd->visible || !co->wnd->enabled) continue;
                         int32_t ox = 0, oy = 0;
                         wnd_screen_origin(ch, ox, oy);
                         if (sx >= ox && sx < ox + co->wnd->w && sy >= oy && sy < oy + co->wnd->h) {
@@ -338,7 +337,8 @@ uint32_t Win::def_wndproc_dispatch(abi::x86::VmRegs& regs, uint32_t hwnd, uint32
             const uint32_t pos = static_cast<uint32_t>(w.title.size());
             if (wp) wr32(wp, pos);
             if (lp) wr32(lp, pos);
-            return pos | (pos << 16);
+            const uint32_t wpos = pos & 0xFFFFu;
+            return wpos | (wpos << 16);
         }
         if (msg == kWmLButtonDown) { _focus_hwnd = hwnd; return 0u; }
         if (msg == kWmChar) {
@@ -458,6 +458,7 @@ void Win::register_user32() {
     u("PostMessageA",        4, &Win::u32_post_message_a);
     u("PostMessageW",        4, &Win::u32_post_message_a);
     u("PostThreadMessageA",  4, &Win::u32_post_thread_message_a);
+    u("PostThreadMessageW",  4, &Win::u32_post_thread_message_a);
     u("PostQuitMessage",     1, &Win::u32_post_quit_message);
     u("GetClientRect",       2, &Win::u32_get_client_rect);
     u("GetWindowRect",       2, &Win::u32_get_window_rect);
@@ -557,7 +558,7 @@ void Win::register_wsock32() {
         register_api(dll, name, ord, n, fn);
     };
     const char* offline = ::getenv("VRTL_WIN_OFFLINE_WSA2");
-    if (offline && offline[0] == '1') {
+    if (offline && strcmp(offline, "1") == 0) {
         reg("iphlpapi.dll", "GetRTTAndHopCount", 0, 4, &Win::k32_ret_zero);
         // Games resolve the Winsock 2 exports even in single-player mode.
         reg("ws2_32.dll", "WSAConnect", 0, 7, &Win::ws_unsupported);
@@ -611,7 +612,7 @@ std::string Win::resolve_class_name(uint32_t cls_arg, bool wide) const {
     if (!cls_arg) return {};
     if (cls_arg < 0x10000u) {
         auto ait = _class_atoms.find(static_cast<uint16_t>(cls_arg));
-        return (ait != _class_atoms.end()) ? ait->second : ("#" + std::to_string(cls_arg));
+        return (ait != _class_atoms.end()) ? to_lower(ait->second) : ("#" + std::to_string(cls_arg));
     }
     return to_lower(wide ? read_wstr_ascii(cls_arg) : read_cstr(cls_arg));
 }
@@ -869,10 +870,23 @@ uint32_t Win::u32_peek_message_a(Machine& machine, abi::x86::VmRegs& regs) {
     for (size_t i = 0; i < _msg_queue.size(); ++i) {
         if (msg_matches_filter(_msg_queue[i], filter_hwnd, filter_min, filter_max)) { match_idx = i; break; }
     }
+    auto has_quit = [&]() -> bool {
+        if (_cur_thread < _threads.size() && _threads[_cur_thread].quit_posted) return true;
+        return _quit_posted && (_threads.size() <= 1u || _cur_thread == 0u);
+    };
     if (match_idx == _msg_queue.size()) {
-        if (_quit_posted && (!filter_min && !filter_max) && !filter_hwnd) {
-            _quit_posted = false;
-            push_msg({_main_hwnd, kWmQuit, _quit_code, 0, tick_ms(), _cursor_x, _cursor_y, 0});
+        if (has_quit() && (!filter_min && !filter_max) && !filter_hwnd) {
+            uint32_t qcode = 0u;
+            if (_cur_thread < _threads.size() && _threads[_cur_thread].quit_posted) {
+                _threads[_cur_thread].quit_posted = false;
+                qcode = _threads[_cur_thread].quit_code;
+            } else {
+                _quit_posted = false;
+                qcode = _quit_code;
+            }
+            const uint32_t qtid = _cur_thread < _threads.size() ? _threads[_cur_thread].tid : 0u;
+            const uint32_t qhwnd = (_cur_thread == 0u || _threads.empty()) ? _main_hwnd : 0u;
+            push_msg({qhwnd, kWmQuit, qcode, 0, tick_ms(), _cursor_x, _cursor_y, 0, qtid});
             match_idx = _msg_queue.size() - 1u;
         } else {
             if (_threads.size() > 1u) {
@@ -912,8 +926,10 @@ uint32_t Win::u32_peek_message_a(Machine& machine, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::u32_get_message_a(Machine& machine, abi::x86::VmRegs& regs) {
-    // A control can invalidate itself on every paint. Keep host input flowing in that case.
-    if (!_msg_queue.empty() && _msg_queue.front().msg == kWmPaint) pump_window_events();
+    pump_window_events_throttled();
+    pump_timers();
+    mix_dsound_audio();
+    if (_dd_present_dirty) present_ddraw_primary();
     const uint32_t msg_va = arg(regs, 0);
     const uint32_t filter_hwnd = arg(regs, 1);
     const uint32_t filter_min = arg(regs, 2);
@@ -924,14 +940,18 @@ uint32_t Win::u32_get_message_a(Machine& machine, abi::x86::VmRegs& regs) {
         }
         return _msg_queue.size();
     };
+    auto has_quit = [&]() -> bool {
+        if (_cur_thread < _threads.size() && _threads[_cur_thread].quit_posted) return true;
+        return _quit_posted && (_threads.size() <= 1u || _cur_thread == 0u);
+    };
     size_t idx = find_match();
-    while (idx == _msg_queue.size() && !_quit_posted) {
+    while (idx == _msg_queue.size() && !has_quit()) {
         pump_window_events();
         pump_timers();
         mix_dsound_audio();
         if (_dd_present_dirty) present_ddraw_primary();
         idx = find_match();
-        if (idx == _msg_queue.size() && !_quit_posted && !_mm_timers.empty() && !_in_mm_timer && _cur_thread == 0u) {
+        if (idx == _msg_queue.size() && !has_quit() && !_mm_timers.empty() && !_in_mm_timer && _cur_thread == 0u) {
             const uint32_t now = tick_ms();
             for (const MmTimer& mt : _mm_timers) {
                 if (static_cast<int32_t>(now - mt.next_fire_ms) >= 0) {
@@ -948,7 +968,7 @@ uint32_t Win::u32_get_message_a(Machine& machine, abi::x86::VmRegs& regs) {
                 }
             }
         }
-        if (idx == _msg_queue.size() && !_quit_posted && _threads.size() > 1u) {
+        if (idx == _msg_queue.size() && !has_quit() && _threads.size() > 1u) {
             regs.rax = 1u;
             if (yield_thread(machine, regs, false)) {
                 if (msg_va) {
@@ -963,11 +983,20 @@ uint32_t Win::u32_get_message_a(Machine& machine, abi::x86::VmRegs& regs) {
                 return 1u;
             }
         }
-        if (idx == _msg_queue.size() && !_quit_posted) poll(nullptr, 0, 5);
+        if (idx == _msg_queue.size() && !has_quit()) poll(nullptr, 0, 5);
     }
-    if (idx == _msg_queue.size() && _quit_posted) {
-        _quit_posted = false;
-        push_msg({_main_hwnd, kWmQuit, _quit_code, 0, tick_ms(), _cursor_x, _cursor_y, 0});
+    if (idx == _msg_queue.size() && has_quit()) {
+        uint32_t qcode = 0u;
+        if (_cur_thread < _threads.size() && _threads[_cur_thread].quit_posted) {
+            _threads[_cur_thread].quit_posted = false;
+            qcode = _threads[_cur_thread].quit_code;
+        } else {
+            _quit_posted = false;
+            qcode = _quit_code;
+        }
+        const uint32_t qtid = _cur_thread < _threads.size() ? _threads[_cur_thread].tid : 0u;
+        const uint32_t qhwnd = (_cur_thread == 0u || _threads.empty()) ? _main_hwnd : 0u;
+        push_msg({qhwnd, kWmQuit, qcode, 0, tick_ms(), _cursor_x, _cursor_y, 0, qtid});
         idx = _msg_queue.size() - 1u;
     }
     const WinMsg m = _msg_queue[idx];
@@ -1017,7 +1046,12 @@ uint32_t Win::u32_translate_message(Machine&, abi::x86::VmRegs& regs) {
             ch = key_ascii(vk, _key_state);
         }
         if (ch && _msg_queue.size() < 4096u) {
-            _msg_queue.push_front({hwnd, kWmChar, ch, rd32(msg_va + 12u), tick_ms(), _cursor_x, _cursor_y, 0});
+            uint32_t target_tid = 0u;
+            if (hwnd) {
+                if (HandleObj* o = get_handle(hwnd, HandleKind::kWindow); o && o->wnd) target_tid = o->wnd->owner_tid;
+            }
+            if (!target_tid && _cur_thread < _threads.size()) target_tid = _threads[_cur_thread].tid;
+            _msg_queue.push_front({hwnd, kWmChar, ch, rd32(msg_va + 12u), tick_ms(), _cursor_x, _cursor_y, 0, target_tid});
         }
     }
     return 1u;
@@ -1078,13 +1112,20 @@ uint32_t Win::u32_post_thread_message_a(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::u32_post_message_a(Machine&, abi::x86::VmRegs& regs) {
-    push_msg({arg(regs, 0), arg(regs, 1), arg(regs, 2), arg(regs, 3), tick_ms(), _cursor_x, _cursor_y, 0});
+    const uint32_t hwnd = arg(regs, 0);
+    const uint32_t target_tid = (!hwnd && _cur_thread < _threads.size()) ? _threads[_cur_thread].tid : 0u;
+    push_msg({hwnd, arg(regs, 1), arg(regs, 2), arg(regs, 3), tick_ms(), _cursor_x, _cursor_y, 0, target_tid});
     return 1u;
 }
 
 uint32_t Win::u32_post_quit_message(Machine&, abi::x86::VmRegs& regs) {
-    _quit_posted = true;
-    _quit_code = arg(regs, 0);
+    if (_cur_thread < _threads.size()) {
+        _threads[_cur_thread].quit_posted = true;
+        _threads[_cur_thread].quit_code = arg(regs, 0);
+    } else {
+        _quit_posted = true;
+        _quit_code = arg(regs, 0);
+    }
     return 0;
 }
 
@@ -1186,8 +1227,7 @@ uint32_t Win::u32_get_cursor_pos(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::u32_set_cursor_pos(Machine&, abi::x86::VmRegs& regs) {
-    const char* absolute = ::getenv("VRTL_WIN_ABSOLUTE_MOUSE");
-    _cursor_warped = _host_x >= 0 && !(absolute && absolute[0] == '1');
+    _cursor_warped = _host_x >= 0 && !_absolute_mouse;
     _cursor_x = static_cast<int32_t>(arg(regs, 0));
     _cursor_y = static_cast<int32_t>(arg(regs, 1));
     return 1u;
@@ -1692,22 +1732,16 @@ void Win::present_gdi_bitmap_stretch(const GdiBitmap& src, int32_t dx, int32_t d
 
     int64_t end_x = static_cast<int64_t>(dx) + dw;
     int64_t end_y = static_cast<int64_t>(dy) + dh;
-    if (end_x < 640) end_x = 640;
+    if (!_pic.width && end_x < 640) end_x = 640;
+    if (end_x < 0) end_x = 0;
     if (end_x > 4096) end_x = 4096;
-    if (end_y < 480) end_y = 480;
+    if (!_pic.height && end_y < 480) end_y = 480;
+    if (end_y < 0) end_y = 0;
     if (end_y > 4096) end_y = 4096;
-    const uint32_t want_w = static_cast<uint32_t>(end_x) > _pic.width ? static_cast<uint32_t>(end_x) : _pic.width;
-    const uint32_t want_h = static_cast<uint32_t>(end_y) > _pic.height ? static_cast<uint32_t>(end_y) : _pic.height;
-    bool full_dirty = false;
+    const uint32_t prev_w = _pic.width, prev_h = _pic.height;
     _dd_pic_valid = false;
-    if (_pic.format != abi::Fmt2d::kXrgb8888 || _pic.width < want_w || _pic.height < want_h ||
-        _pic.pixels.size() != static_cast<size_t>(_pic.width) * _pic.height) {
-        _pic.format = abi::Fmt2d::kXrgb8888;
-        _pic.width = want_w;
-        _pic.height = want_h;
-        _pic.pixels.assign(static_cast<size_t>(_pic.width) * _pic.height, 0xFF000000u);
-        full_dirty = true;
-    }
+    ensure_pic(static_cast<uint32_t>(end_x), static_cast<uint32_t>(end_y));
+    const bool full_dirty = (prev_w != _pic.width || prev_h != _pic.height);
 
     const uint64_t step_x = (static_cast<uint64_t>(static_cast<uint32_t>(sw)) << 16) / static_cast<uint32_t>(dw);
     const uint64_t step_y = (static_cast<uint64_t>(static_cast<uint32_t>(sh)) << 16) / static_cast<uint32_t>(dh);
@@ -2022,18 +2056,20 @@ uint32_t Win::mm_joy_get_pos(Machine&, abi::x86::VmRegs&) {
 
 uint32_t Win::ws_startup(Machine&, abi::x86::VmRegs& regs) {
     const char* offline = ::getenv("VRTL_WIN_OFFLINE_WSA2");
-    const bool wsa2 = offline && offline[0] == '1' && arg(regs, 0) == 0x0202u;
+    const uint16_t req = static_cast<uint16_t>(arg(regs, 0));
+    const bool wsa2 = offline && strcmp(offline, "1") == 0 && (req & 0xFFu) >= 2u;
+    const uint16_t ver = wsa2 ? (req <= 0x0202u ? req : 0x0202u) : 0x0101u;
     const uint32_t data = arg(regs, 1);
     if (data && gptr(data, 400u)) {
         memset(gptr(data, 400u), 0, 400u);
-        wr16(data + 0u, wsa2 ? 0x0202u : 0x0101u);
+        wr16(data + 0u, ver);
         wr16(data + 2u, wsa2 ? 0x0202u : 0x0101u);
         write_cstr(data + 4u, 257u, wsa2 ? "krnl vrtl WinSock 2.2 (offline)" : "krnl vrtl WinSock 1.1");
         write_cstr(data + 261u, 129u, "Running");
     } else if (data && gptr(data, 16u)) {
-        wr16(data + 0u, wsa2 ? 0x0202u : 0x0101u);
+        wr16(data + 0u, ver);
         wr16(data + 2u, wsa2 ? 0x0202u : 0x0101u);
-        write_cstr(data + 4u, 12u, "WinSock 1.1");
+        write_cstr(data + 4u, 12u, wsa2 ? "WinSock 2.2" : "WinSock 1.1");
     }
     return 0u;
 }

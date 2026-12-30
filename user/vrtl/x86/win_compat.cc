@@ -610,8 +610,8 @@ void Win::register_compat() {
     g("CreatePalette",            1, &Win::gdi_create_palette);
     g("AddFontResourceA",         1, &Win::k32_ret_one);
     g("RemoveFontResourceA",      1, &Win::k32_ret_one);
-    g("SelectPalette",            3, &Win::k32_ret_one);
-    g("RealizePalette",           1, &Win::k32_ret_zero);
+    g("SelectPalette",            3, &Win::gdi_select_palette);
+    g("RealizePalette",           1, &Win::gdi_realize_palette);
     g("GetPaletteEntries",        4, &Win::gdi_get_palette_entries);
     g("SetPaletteEntries",        4, &Win::gdi_set_palette_entries);
     g("SetDIBColorTable",         4, &Win::gdi_set_dib_color_table);
@@ -1707,6 +1707,7 @@ uint32_t Win::u32_set_rect_empty(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::k32_get_private_profile_int_a(Machine&, abi::x86::VmRegs& regs) {
+    if (!arg(regs, 0) || !arg(regs, 1)) return arg(regs, 2);
     const auto value = profile_value(arg(regs, 0), arg(regs, 1), arg(regs, 3));
     return value.empty() ? arg(regs, 2) : static_cast<uint32_t>(strtoul(value.c_str(), nullptr, 0));
 }
@@ -1738,7 +1739,7 @@ std::string Win::profile_value(uint32_t section, uint32_t name, uint32_t file, s
     const auto app = to_lower(read_cstr(section));
     const auto key = to_lower(read_cstr(name));
     const auto fname = read_cstr(file);
-    if (!fname.empty() && (!section || !app.empty()) && (!name || !key.empty())) {
+    if (!fname.empty() && (!section || (!app.empty() && (!name || !key.empty())))) {
         int fd = win_open(fname, O_RDONLY, 0, false);
         if (fd >= 0) {
             std::string content;
@@ -1837,6 +1838,7 @@ uint32_t Win::k32_terminate_thread(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t h = arg(regs, 0);
     for (GuestThread& t : _threads) {
         if (t.handle == h) {
+            purge_thread_msgs(t.tid);
             t.exited = true;
             t.exit_code = arg(regs, 1);
             if (HandleObj* ho = get_handle(h, HandleKind::kThread)) ho->flag0 = true;
@@ -1853,7 +1855,7 @@ uint32_t Win::u32_msg_wait_for_multiple(Machine& machine, abi::x86::VmRegs& regs
     pump_window_events();
     pump_timers();
     mix_dsound_audio();
-    if (!_msg_queue.empty()) return count;
+    if (has_msg_for_cur_thread()) return count;
     if (count > 0 && handles) {
         for (uint32_t i = 0; i < count && i < 64u; ++i) {
             HandleObj* h = get_handle(rd32(handles + i * 4u));
@@ -1875,7 +1877,7 @@ uint32_t Win::u32_msg_wait_for_multiple(Machine& machine, abi::x86::VmRegs& regs
         timespec ts{0, static_cast<long>((ms > 20u ? 20u : ms) * 1'000'000u)};
         nanosleep(&ts, nullptr);
         pump_window_events();
-        if (!_msg_queue.empty()) return count;
+        if (has_msg_for_cur_thread()) return count;
     }
     return 0x00000102u; // WAIT_TIMEOUT
 }
@@ -2422,7 +2424,7 @@ uint32_t Win::u32_wait_message(Machine& machine, abi::x86::VmRegs& regs) {
         regs.rax = 1u;
         if (yield_thread(machine, regs, false)) return 1u;
     }
-    if (_msg_queue.empty()) {
+    if (!has_msg_for_cur_thread()) {
         timespec ts{0, 2'000'000};
         nanosleep(&ts, nullptr);
         pump_window_events();
@@ -2471,7 +2473,7 @@ uint32_t Win::gdi_get_palette_entries(Machine&, abi::x86::VmRegs& r) {
     HandleObj* obj = get_handle(arg(r, 0), HandleKind::kPalette);
     uint32_t* entries = obj && obj->ddp ? obj->ddp->entries : _gdi_palette;
     const uint32_t start = arg(r, 1), count = arg(r, 2), dst = arg(r, 3);
-    if (!dst) return 256;
+    if (!dst) return (obj && obj->aux2) ? obj->aux2 : 256u;
     if (start >= 256) return 0;
     const uint32_t n = count < 256 - start ? count : 256 - start;
     if (!gptr(dst, n * 4)) return 0;
@@ -2487,15 +2489,15 @@ uint32_t Win::gdi_set_palette_entries(Machine&, abi::x86::VmRegs& regs) {
     uint32_t* entries = obj && obj->ddp ? obj->ddp->entries : _gdi_palette;
     const uint32_t start = arg(regs, 1), count = arg(regs, 2), tbl = arg(regs, 3);
     if (!tbl || start >= 256u) return 0u;
-    uint32_t set_n = 0;
-    for (uint32_t i = 0; i < count && start + i < 256u; ++i) {
+    const uint32_t n = count < 256u - start ? count : 256u - start;
+    if (!gptr(tbl, n * 4u)) return 0u;
+    for (uint32_t i = 0; i < n; ++i) {
         const uint32_t r = rd8(tbl + i * 4u + 0u);
         const uint32_t g = rd8(tbl + i * 4u + 1u);
         const uint32_t b = rd8(tbl + i * 4u + 2u);
         entries[start + i] = (r << 16) | (g << 8) | b;
-        ++set_n;
     }
-    return set_n;
+    return n;
 }
 
 uint32_t Win::gdi_stretch_blt(Machine&, abi::x86::VmRegs& regs) {
@@ -3743,7 +3745,7 @@ uint32_t Win::u32_get_class_info_ex_a(Machine&, abi::x86::VmRegs& regs) {
         wr32(out + 20, it->second.hinstance);
         wr32(out + 32, it->second.hbrush);
     }
-    return 1;
+    return (it != _classes.end() && it->second.atom) ? it->second.atom : 1u;
 }
 
 uint32_t Win::u32_get_class_info_a(Machine&, abi::x86::VmRegs& regs) {
@@ -3898,21 +3900,44 @@ uint32_t Win::u32_get_focus(Machine&, abi::x86::VmRegs&) {
 
 uint32_t Win::gdi_create_palette(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t lp = arg(regs, 0);
-    if (lp) {
+    HandleObj obj;
+    obj.kind = HandleKind::kPalette;
+    obj.ddp = std::make_unique<DDrawPalette>();
+    uint32_t n = 0u;
+    if (lp && gptr(lp, 4u)) {
         const uint16_t count = rd16(lp + 2u);
-        const uint32_t n = count > 256u ? 256u : count;
+        n = count > 256u ? 256u : count;
+        if (n && !gptr(lp + 4u, n * 4u)) n = 0u;
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t r = rd8(lp + 4u + i * 4u + 0u);
             const uint32_t g = rd8(lp + 4u + i * 4u + 1u);
             const uint32_t b = rd8(lp + 4u + i * 4u + 2u);
-            _gdi_palette[i] = (r << 16) | (g << 8) | b;
+            const uint32_t rgb = (r << 16) | (g << 8) | b;
+            obj.ddp->entries[i] = rgb;
+            if (!_gdi_palette_realized) _gdi_palette[i] = rgb;
         }
     }
-    HandleObj obj;
-    obj.kind = HandleKind::kPalette;
-    obj.ddp = std::make_unique<DDrawPalette>();
-    memcpy(obj.ddp->entries, _gdi_palette, sizeof(_gdi_palette));
+    obj.aux2 = n;
     return alloc_handle(std::move(obj));
+}
+
+uint32_t Win::gdi_select_palette(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hdc = arg(regs, 0), hpal = arg(regs, 1);
+    if (HandleObj* dc = get_handle(hdc, HandleKind::kDc)) {
+        const uint32_t prev = dc->aux2;
+        dc->aux2 = hpal;
+        return prev ? prev : 1u;
+    }
+    return 0u;
+}
+
+uint32_t Win::gdi_realize_palette(Machine&, abi::x86::VmRegs& regs) {
+    HandleObj* dc = get_handle(arg(regs, 0), HandleKind::kDc);
+    HandleObj* pal = (dc && dc->aux2) ? get_handle(dc->aux2, HandleKind::kPalette) : nullptr;
+    if (!pal || !pal->ddp) return 0u;
+    memcpy(_gdi_palette, pal->ddp->entries, sizeof(_gdi_palette));
+    _gdi_palette_realized = true;
+    return pal->aux2 ? pal->aux2 : 256u;
 }
 
 uint32_t Win::gdi_create_rect_rgn(Machine&, abi::x86::VmRegs& regs) {
@@ -4483,12 +4508,18 @@ uint32_t Win::gdi_pattern_brush(Machine&, abi::x86::VmRegs& r) {
     auto* src = get_handle(arg(r, 0), HandleKind::kBitmap);
     if (!src || !src->dib || !src->dib->mono) return 0;
     const auto& b = *src->dib;
+    if (!b.bits_va || !b.width || !b.height) return 0;
     HandleObj obj;
     obj.kind = HandleKind::kBrush;
     // Approximate monochrome stipple density on solid-color drawing paths.
-    uint32_t sum = 0;
-    for (uint32_t i = 0; i < b.width*b.height; ++i) sum += rd8(b.bits_va+i) != 0;
-    obj.aux0 = (sum * 255u / (b.width*b.height)) * 0x010101u;
+    uint64_t sum = 0;
+    for (uint32_t y = 0; y < b.height; ++y) {
+        for (uint32_t x = 0; x < b.width; ++x) {
+            sum += rd8(b.bits_va + y * b.pitch + x) != 0;
+        }
+    }
+    const uint32_t gray = static_cast<uint32_t>((sum * 255ull) / (static_cast<uint64_t>(b.width) * b.height));
+    obj.aux0 = gray * 0x010101u;
     return alloc_handle(std::move(obj));
 }
 
@@ -4923,6 +4954,7 @@ uint32_t Win::mm_time_kill_event(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::user_run_limit_us() const {
+    if (_win16) return 0u;
     // Only arm a preemption slice when another alive thread is runnable now or has a bounded wakeup deadline.
     uint32_t slice = 0u;
     const uint64_t now_ns = (_threads.size() > 1u) ? (qpc_now() * 1000ull) : 0ull;
@@ -4955,21 +4987,30 @@ uint32_t Win::user_run_limit_us() const {
 }
 
 bool Win::user_timer(Machine& machine, abi::x86::VmRegs& regs) {
+    if (_win16) return false;
     // Defer callbacks and switches while executing a guest exception gate or FXSAVE/FXRSTOR trampoline.
     if (_hw_vmx_svm && regs.cs.selector != _cs_sel) return false;
     if (in_fx_trampoline(regs)) return false;
-    if (!_cur_thread && _dlg_stack.empty() && pump_mm_timers(regs)) return true;
+    if (!_cur_thread && _dlg_stack.empty() && pump_mm_timers(machine, regs)) return true;
     return yield_thread(machine, regs, false);
 }
 
-bool Win::pump_mm_timers(abi::x86::VmRegs& regs) {
+bool Win::pump_mm_timers(Machine& machine, abi::x86::VmRegs& regs) {
     if (_mm_timers.empty() || _in_mm_timer) return false;
-    // Some x86 routines temporarily use ESP as a general-purpose register.
-    if (regs.rsp < kStackBaseVa + 24u || regs.rsp > kStackTopVa) return false;
     const uint32_t now = tick_ms();
     for (size_t i = 0; i < _mm_timers.size(); ++i) {
         MmTimer mt = _mm_timers[i];
         if (static_cast<int32_t>(now - mt.next_fire_ms) < 0) continue;
+        const uint32_t cb_type = mt.flags & 0x0030u;
+        if (cb_type == 0u /* TIME_CALLBACK_FUNCTION */ && mt.callback_va) {
+            // Some x86 routines temporarily use ESP as a general-purpose register.
+            uint32_t base = kStackBaseVa, top = kStackTopVa;
+            if (_cur_thread < _threads.size() && _threads[_cur_thread].stack_base && _threads[_cur_thread].stack_size) {
+                base = _threads[_cur_thread].stack_base;
+                top = base + _threads[_cur_thread].stack_size;
+            }
+            if (regs.rsp < base + 4096u || regs.rsp > top) continue;
+        }
         const bool periodic = (mt.flags & 0x0001u) != 0u;
         if (periodic) {
             uint32_t next = mt.next_fire_ms + mt.interval_ms;
@@ -4978,7 +5019,6 @@ bool Win::pump_mm_timers(abi::x86::VmRegs& regs) {
         } else {
             _mm_timers.erase(_mm_timers.begin() + static_cast<ptrdiff_t>(i));
         }
-        const uint32_t cb_type = mt.flags & 0x0030u;
         if (cb_type == 0x0010u /* TIME_CALLBACK_EVENT_SET */ || cb_type == 0x0020u /* PULSE */) {
             if (HandleObj* o = get_handle(mt.callback_va, HandleKind::kEvent)) o->flag1 = true;
             return true;
@@ -5006,17 +5046,25 @@ bool Win::pump_mm_timers(abi::x86::VmRegs& regs) {
                         0x0f, 0xae, 0x0d, 0, 0, 0, 0, // fxrstor
                         0xe9, 0, 0, 0, 0,             // jmp callback return
                     };
-                    memcpy(gptr(entry, sizeof(code)), code, sizeof(code));
-                    wr32(entry + 3u, state);
-                    wr32(entry + 10u, mt.callback_va - entry - 14u);
-                    wr32(leave + 3u, state);
-                    wr32(leave + 8u, _cb_ret_stub_va - leave - 12u);
-                    wr32(regs.rsp, leave);
-                    regs.rip = entry;
+                    if (uint8_t* p = gptr(entry, sizeof(code))) {
+                        memcpy(p, code, sizeof(code));
+                        wr32(entry + 3u, state);
+                        wr32(entry + 10u, mt.callback_va - entry - 14u);
+                        wr32(leave + 3u, state);
+                        wr32(leave + 8u, _cb_ret_stub_va - leave - 12u);
+                        wr32(regs.rsp, leave);
+                        regs.rip = entry;
+                    }
+                } else if (_vm.software() && machine.cpus() > 0u) {
+                    JitState& js = machine.cpu(0).interpreter().state();
+                    _mm_timer_saved_x87 = js.x87;
+                    _mm_timer_saved_sse = js.sse;
+                    js.x87.reset();
+                    frame.saved_sw_fpu = true;
                 }
-                frame.saved_ecx = regs.rcx;
-                frame.saved_edx = regs.rdx;
-                frame.saved_flags = regs.rflags;
+                frame.saved_ecx = static_cast<uint32_t>(regs.rcx);
+                frame.saved_edx = static_cast<uint32_t>(regs.rdx);
+                frame.saved_flags = static_cast<uint32_t>(regs.rflags);
                 regs.rflags &= ~0x400u; // enter the callback with DF clear
                 _in_mm_timer = true;
                 return true;

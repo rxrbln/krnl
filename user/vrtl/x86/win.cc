@@ -1205,6 +1205,9 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv,
                 abi::vm_backend_name(_vm.caps().backend));
     }
 
+    const char* abs = ::getenv("VRTL_WIN_ABSOLUTE_MOUSE");
+    _absolute_mouse = abs && strcmp(abs, "1") == 0;
+
     if (is_ne16(_exe_path.c_str())) {
         return start_win16(machine, path, argc, argv);
     }
@@ -1312,7 +1315,7 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv,
     for (const char* b : kBuiltins) {
         if (strcmp(b, "iphlpapi.dll") == 0) {
             const char* offline = ::getenv("VRTL_WIN_OFFLINE_WSA2");
-            if (!offline || offline[0] != '1') continue;
+            if (!offline || strcmp(offline, "1") != 0) continue;
         }
         if (strcmp(b, "msvcrt.dll") == 0) {
             const char* native = ::getenv("VRTL_WIN_NATIVE_CRT");
@@ -1363,10 +1366,11 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv,
     r.rip = main_mod->entry_va;
     // Supply a terminal caller for programs that walk EBP until they
     // see a system return address. Page zero is mapped in the guest.
-    r.rsp = kStackTopVa - 16u;
-    r.rbp = r.rsp;
-    wr32(kStackTopVa - 16u, 0u);
-    wr32(kStackTopVa - 12u, 0xFFFFFFFFu);
+    r.rbp = kStackTopVa - 16u;
+    wr32(r.rbp + 0u, 0u);
+    wr32(r.rbp + 4u, 0xFFFFFFFFu);
+    r.rsp = kStackTopVa - 20u;
+    wr32(r.rsp, 0xFFFFFFFFu);
     if (_hw_vmx_svm) {
         // Populate 32-bit GDT at kGdtVa and 4 MiB PSE identity Page Directory at kPdVa
         auto* gdt = reinterpret_cast<uint64_t*>(_base + kGdtVa);
@@ -1666,12 +1670,15 @@ bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force, siz
 
 bool Win::in_fx_trampoline(const abi::x86::VmRegs& regs) const {
     if (!_hw_vmx_svm || _cur_thread >= _threads.size() || !_threads[_cur_thread].fx_va) return false;
-    const uint32_t stub = _threads[_cur_thread].fx_va + 512u;
-    return regs.rip >= stub && regs.rip < stub + 19u;
+    const uint32_t fx = _threads[_cur_thread].fx_va;
+    const uint32_t stub = fx + 512u;
+    if (regs.rip >= stub && regs.rip < stub + 19u) return true;
+    return _cur_thread == 0u && regs.rip >= fx + 1536u && regs.rip < fx + 1564u;
 }
 
 void Win::exit_current_thread(Machine& machine, abi::x86::VmRegs& regs, uint32_t code) {
     if (_cur_thread < _threads.size()) {
+        purge_thread_msgs(_threads[_cur_thread].tid);
         _threads[_cur_thread].alive = false;
         _threads[_cur_thread].exited = true;
         _threads[_cur_thread].exit_code = code;
@@ -1765,6 +1772,11 @@ bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/
         _cb_frames.pop_back();
         if (f.is_mm_timer) {
             _in_mm_timer = false;
+            if (f.saved_sw_fpu && _vm.software() && machine.cpus() > 0u) {
+                JitState& js = machine.cpu(0).interpreter().state();
+                js.x87 = _mm_timer_saved_x87;
+                js.sse = _mm_timer_saved_sse;
+            }
             regs.rcx = f.saved_ecx;
             regs.rdx = f.saved_edx;
             regs.rflags = f.saved_flags;
@@ -1824,7 +1836,7 @@ bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/
         regs.rax = ret;
         // Fire due multimedia timers (timeSetEvent) on the main thread
         if (!_mm_timers.empty() && !_in_mm_timer && _cur_thread == 0u && _dlg_stack.empty()) {
-            (void)pump_mm_timers(regs);
+            (void)pump_mm_timers(machine, regs);
         }
         // Periodically time-slice between runnable guest threads
         if (_cb_frames.size() == depth_before && _threads.size() > 1u && (++_api_slice_ticks & 31u) == 0u) {

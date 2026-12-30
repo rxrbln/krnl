@@ -735,16 +735,22 @@ void Win::handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs) {
     pump_window_events();
     pump_timers();
     mix_dsound_audio();
-    if (_quit_posted) {
+    const bool thread_quit = _cur_thread < _threads.size() && _threads[_cur_thread].quit_posted;
+    if (thread_quit || (_quit_posted && (_threads.size() <= 1u || _cur_thread == 0u))) {
         dlg.ended = true;
         dlg.result = 2u; // IDCANCEL
         return;
     }
 
     // Consume queued input events for the active dialog
-    while (!_msg_queue.empty()) {
-        const WinMsg m = _msg_queue.front();
-        _msg_queue.pop_front();
+    for (;;) {
+        size_t match_idx = _msg_queue.size();
+        for (size_t i = 0; i < _msg_queue.size(); ++i) {
+            if (msg_matches_filter(_msg_queue[i], 0u, 0u, 0u)) { match_idx = i; break; }
+        }
+        if (match_idx == _msg_queue.size()) break;
+        const WinMsg m = _msg_queue[match_idx];
+        erase_msg_at(match_idx);
         if (m.msg == kWmClose) {
             dlg.ended = true;
             dlg.result = 2u;
