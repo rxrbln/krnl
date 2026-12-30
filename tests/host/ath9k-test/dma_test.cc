@@ -442,10 +442,10 @@ int main() {
     // 802.11n: the limits of this chip
     using net::wifi::Channel;
     using net::wifi::Phy;
-    Channel ch{80, 2, 1, 42, true, 0x17};
+    Channel ch{.width = 80, .streams = 2, .secondary = 1, .center80 = 42, .short_gi40 = true, .ampdu = 0x17};
     r.limit_channel(r.ctx, 5180, ch);
     CHECK(ch.width == 40 && ch.streams == 2 && ch.secondary == 1);
-    ch = {40, 2, -1, 0, true, 0x17};
+    ch = {.width = 40, .streams = 2, .secondary = -1, .short_gi40 = true, .ampdu = 0x17};
     r.limit_channel(r.ctx, 2412, ch);
     CHECK(ch.width == 20);
 
@@ -458,7 +458,7 @@ int main() {
         CHECK(r.set_freq(r.ctx, k.freq) && !(c.at(0x9804) & 4));
         r.set_ofdm_rates(r.ctx, 0xFF);
         CHECK(!(c.at(0x803C) & 0x400));
-        CHECK(r.set_phy(r.ctx, Phy::Ht, {static_cast<uint8_t>(k.second ? 40 : 20), k.streams, k.second, 0, true, k.ampdu}));
+        CHECK(r.set_phy(r.ctx, Phy::Ht, {.width = static_cast<uint8_t>(k.second ? 40 : 20), .streams = k.streams, .secondary = k.second, .short_gi40 = true, .ampdu = k.ampdu}));
         CHECK(((c.at(0x9804) >> 2 & 1) != 0) == (k.second != 0) && c.at(0x803C) & 0x400 && c.at(0x1040) >> 20 == 3);
         c.fast_kbps = k.limit;
         c.slow_loss = k.loss;
