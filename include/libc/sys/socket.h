@@ -33,10 +33,13 @@ typedef uint16_t sa_family_t;
 #define SO_BROADCAST 6
 #define SO_RCVBUF    8
 #define SO_SNDBUF    7
+#define SO_RCVTIMEO  20
+#define SO_SNDTIMEO  21
 
 #define MSG_PEEK     0x02
 #define MSG_TRUNC    0x20
 #define MSG_DONTWAIT 0x40
+#define MSG_NOSIGNAL 0x4000
 
 #define SHUT_RD   0
 #define SHUT_WR   1

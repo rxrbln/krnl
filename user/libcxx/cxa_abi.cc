@@ -187,6 +187,52 @@ char* __cxa_demangle(const char*, char*, std::size_t*, int* status) {
     return nullptr;
 }
 
+// Generic libatomic fallback for oversized or unaligned atomics (e.g. 64-bit atomics on 32-bit targets).
+static krnl_libc::Lock g_atomic_locks[64];
+
+static krnl_libc::Lock& atomic_lock_for(const volatile void* ptr) noexcept {
+    const uintptr_t h = reinterpret_cast<uintptr_t>(ptr);
+    return g_atomic_locks[(h >> 3) & 63u];
+}
+
+void krnl_atomic_load(std::size_t size, const void* ptr, void* ret, int /*memorder*/) asm("__atomic_load");
+void krnl_atomic_load(std::size_t size, const void* ptr, void* ret, int /*memorder*/) {
+    krnl_libc::Lock& lk = atomic_lock_for(ptr);
+    lk.lock();
+    __builtin_memcpy(ret, ptr, size);
+    lk.unlock();
+}
+
+void krnl_atomic_store(std::size_t size, void* ptr, const void* val, int /*memorder*/) asm("__atomic_store");
+void krnl_atomic_store(std::size_t size, void* ptr, const void* val, int /*memorder*/) {
+    krnl_libc::Lock& lk = atomic_lock_for(ptr);
+    lk.lock();
+    __builtin_memcpy(ptr, val, size);
+    lk.unlock();
+}
+
+void krnl_atomic_exchange(std::size_t size, void* ptr, const void* val, void* ret, int /*memorder*/) asm("__atomic_exchange");
+void krnl_atomic_exchange(std::size_t size, void* ptr, const void* val, void* ret, int /*memorder*/) {
+    krnl_libc::Lock& lk = atomic_lock_for(ptr);
+    lk.lock();
+    __builtin_memcpy(ret, ptr, size);
+    __builtin_memcpy(ptr, val, size);
+    lk.unlock();
+}
+
+bool krnl_atomic_compare_exchange(std::size_t size, void* ptr, void* expected, const void* desired,
+                                  int /*success*/, int /*failure*/) asm("__atomic_compare_exchange");
+bool krnl_atomic_compare_exchange(std::size_t size, void* ptr, void* expected, const void* desired,
+                                  int /*success*/, int /*failure*/) {
+    krnl_libc::Lock& lk = atomic_lock_for(ptr);
+    lk.lock();
+    const bool eq = (__builtin_memcmp(ptr, expected, size) == 0);
+    if (eq) __builtin_memcpy(ptr, desired, size);
+    else __builtin_memcpy(expected, ptr, size);
+    lk.unlock();
+    return eq;
+}
+
 } // extern "C"
 
 } // namespace __cxxabiv1

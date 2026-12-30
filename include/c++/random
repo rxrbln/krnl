@@ -1,0 +1,70 @@
+// Minimal standard C++ <random> header (random_device and basic PRNGs)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <time.h>
+
+namespace std {
+
+class random_device {
+    uint64_t __fallback_;
+  public:
+    typedef unsigned int result_type;
+
+    explicit random_device(const string& = string()) noexcept {
+        struct timespec ts{};
+        ::clock_gettime(CLOCK_MONOTONIC, &ts);
+        __fallback_ = static_cast<uint64_t>(ts.tv_sec) * 6364136223846793005ULL ^
+                      static_cast<uint64_t>(ts.tv_nsec) ^ reinterpret_cast<uintptr_t>(this);
+        if (__fallback_ == 0) __fallback_ = 0x9E3779B97F4A7C15ULL;
+    }
+
+    random_device(const random_device&) = delete;
+    random_device& operator=(const random_device&) = delete;
+
+    static constexpr result_type min() noexcept { return 0u; }
+    static constexpr result_type max() noexcept { return ~result_type(0); }
+
+    result_type operator()() noexcept {
+        result_type v = 0;
+        FILE* fp = ::fopen("/dev/urandom", "rb");
+        if (fp) {
+            const size_t n = ::fread(&v, 1, sizeof(v), fp);
+            ::fclose(fp);
+            if (n == sizeof(v)) return v;
+        }
+        uint64_t x = __fallback_;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        __fallback_ = x;
+        return static_cast<result_type>(x ^ (x >> 32));
+    }
+
+    double entropy() const noexcept { return 32.0; }
+};
+
+class mt19937 {
+    uint64_t __s_;
+  public:
+    typedef uint32_t result_type;
+    explicit mt19937(result_type seed = 5489u) noexcept : __s_(seed ? seed : 5489u) {}
+    void seed(result_type s = 5489u) noexcept { __s_ = s ? s : 5489u; }
+    static constexpr result_type min() noexcept { return 0u; }
+    static constexpr result_type max() noexcept { return 0xFFFFFFFFu; }
+    result_type operator()() noexcept {
+        uint64_t z = (__s_ += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return static_cast<result_type>((z ^ (z >> 31)) & 0xFFFFFFFFu);
+    }
+};
+
+} // namespace std

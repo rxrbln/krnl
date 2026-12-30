@@ -15,6 +15,7 @@ typedef unsigned int nfds_t;
 #define POLLOUT  0x0002
 #define POLLHUP  0x0004
 #define POLLNVAL 0x0008
+#define POLLERR  0x0010
 
 struct pollfd {
     int   fd;

@@ -179,6 +179,7 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
         return *this;
     }
     basic_string& assign(const basic_string& __o) { return assign(__o.__data_, __o.__size_); }
+    basic_string& assign(basic_string_view<_CharT, _Traits> __sv) { return assign(__sv.data(), __sv.size()); }
 
     // Element access
     reference at(size_type __i) {

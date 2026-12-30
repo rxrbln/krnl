@@ -104,6 +104,23 @@ class unordered_map {
         return __tbl_.__emplace_unique(forward<_Args>(__args)...);
     }
 
+    template <class _M> pair<iterator, bool> insert_or_assign(const _Key& __k, _M&& __obj) {
+        auto __it = __tbl_.find(__k);
+        if (__it != __tbl_.end()) {
+            __it->second = forward<_M>(__obj);
+            return {__it, false};
+        }
+        return __tbl_.__emplace_unique(piecewise_construct, forward_as_tuple(__k), forward_as_tuple(forward<_M>(__obj)));
+    }
+    template <class _M> pair<iterator, bool> insert_or_assign(_Key&& __k, _M&& __obj) {
+        auto __it = __tbl_.find(__k);
+        if (__it != __tbl_.end()) {
+            __it->second = forward<_M>(__obj);
+            return {__it, false};
+        }
+        return __tbl_.__emplace_unique(piecewise_construct, forward_as_tuple(move(__k)), forward_as_tuple(forward<_M>(__obj)));
+    }
+
     iterator erase(const_iterator __pos) noexcept { return __tbl_.erase(__pos); }
     size_type erase(const _Key& __k) noexcept { return __tbl_.erase(__k); }
 
@@ -111,6 +128,20 @@ class unordered_map {
     const_iterator find(const _Key& __k) const { return __tbl_.find(__k); }
     bool contains(const _Key& __k) const { return __tbl_.find(__k) != __tbl_.end(); }
     size_type count(const _Key& __k) const { return __tbl_.find(__k) != __tbl_.end() ? 1 : 0; }
+
+    template <class _Kt, class _H = _Hash, class _E = _KeyEq,
+              class = typename _H::is_transparent, class = typename _E::is_transparent>
+    iterator find(const _Kt& __k) { return __tbl_.__find_key(__k); }
+    template <class _Kt, class _H = _Hash, class _E = _KeyEq,
+              class = typename _H::is_transparent, class = typename _E::is_transparent>
+    const_iterator find(const _Kt& __k) const { return __tbl_.__find_key(__k); }
+    template <class _Kt, class _H = _Hash, class _E = _KeyEq,
+              class = typename _H::is_transparent, class = typename _E::is_transparent>
+    bool contains(const _Kt& __k) const { return __tbl_.__find_key(__k) != __tbl_.end(); }
+    template <class _Kt, class _H = _Hash, class _E = _KeyEq,
+              class = typename _H::is_transparent, class = typename _E::is_transparent>
+    size_type count(const _Kt& __k) const { return __tbl_.__find_key(__k) != __tbl_.end() ? 1 : 0; }
+
     void swap(unordered_map& __o) noexcept { __tbl_.swap(__o.__tbl_); }
 };
 

@@ -200,7 +200,7 @@ template <class _Key, class _Val, class _KeyOfVal, class _Hash, class _KeyEq> cl
         __size_ = 0;
     }
 
-    iterator find(const _Key& __k) {
+    template <class _Kt> iterator __find_key(const _Kt& __k) {
         if (__bucket_count_ == 0) return end();
         size_t __h = __hash_(__k);
         size_t __b = __h % __bucket_count_;
@@ -212,11 +212,15 @@ template <class _Key, class _Val, class _KeyOfVal, class _Hash, class _KeyEq> cl
         return end();
     }
 
-    const_iterator find(const _Key& __k) const {
-        return const_iterator(const_cast<__hash_table*>(this)->find(__k));
+    template <class _Kt> const_iterator __find_key(const _Kt& __k) const {
+        return const_iterator(const_cast<__hash_table*>(this)->__find_key(__k));
     }
 
-    size_type count(const _Key& __k) const {
+    iterator find(const _Key& __k) { return __find_key(__k); }
+
+    const_iterator find(const _Key& __k) const { return __find_key(__k); }
+
+    template <class _Kt> size_type __count_key(const _Kt& __k) const {
         if (__bucket_count_ == 0) return 0;
         size_t __h = __hash_(__k);
         size_t __b = __h % __bucket_count_;
@@ -226,6 +230,8 @@ template <class _Key, class _Val, class _KeyOfVal, class _Hash, class _KeyEq> cl
         }
         return __n;
     }
+
+    size_type count(const _Key& __k) const { return __count_key(__k); }
 
     template <class... _Args> pair<iterator, bool> __emplace_unique(_Args&&... __args) {
         __node* __n = new __node(0, forward<_Args>(__args)...);

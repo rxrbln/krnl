@@ -88,6 +88,17 @@ class unordered_set {
     iterator find(const _Key& __k) const { return __tbl_.find(__k); }
     bool contains(const _Key& __k) const { return __tbl_.find(__k) != __tbl_.end(); }
     size_type count(const _Key& __k) const { return __tbl_.find(__k) != __tbl_.end() ? 1 : 0; }
+
+    template <class _Kt, class _H = _Hash, class _E = _KeyEq,
+              class = typename _H::is_transparent, class = typename _E::is_transparent>
+    iterator find(const _Kt& __k) const { return __tbl_.__find_key(__k); }
+    template <class _Kt, class _H = _Hash, class _E = _KeyEq,
+              class = typename _H::is_transparent, class = typename _E::is_transparent>
+    bool contains(const _Kt& __k) const { return __tbl_.__find_key(__k) != __tbl_.end(); }
+    template <class _Kt, class _H = _Hash, class _E = _KeyEq,
+              class = typename _H::is_transparent, class = typename _E::is_transparent>
+    size_type count(const _Kt& __k) const { return __tbl_.__find_key(__k) != __tbl_.end() ? 1 : 0; }
+
     void swap(unordered_set& __o) noexcept { __tbl_.swap(__o.__tbl_); }
 };
 

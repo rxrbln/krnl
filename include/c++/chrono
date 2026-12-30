@@ -1,0 +1,201 @@
+// Standard C++ <chrono> durations, time points, and clocks
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <cstdint>
+#include <ratio>
+#include <time.h>
+#include <type_traits>
+
+namespace std {
+namespace chrono {
+
+template <class _Rep, class _Period = ratio<1>> class duration;
+
+template <class _ToDuration, class _Rep, class _Period>
+constexpr _ToDuration duration_cast(const duration<_Rep, _Period>& __d) noexcept {
+    typedef typename _ToDuration::rep __to_rep;
+    typedef typename _ToDuration::period __to_period;
+    constexpr intmax_t __g1 = __detail::__ratio_gcd(_Period::num, __to_period::num);
+    constexpr intmax_t __g2 = __detail::__ratio_gcd(_Period::den, __to_period::den);
+    constexpr intmax_t __cf_num = (_Period::num / __g1) * (__to_period::den / __g2);
+    constexpr intmax_t __cf_den = (__to_period::num / __g1) * (_Period::den / __g2);
+    if constexpr (is_floating_point<__to_rep>::value || is_floating_point<_Rep>::value) {
+        return _ToDuration(static_cast<__to_rep>(
+            static_cast<double>(__d.count()) * static_cast<double>(__cf_num) / static_cast<double>(__cf_den)));
+    } else if constexpr (__cf_num == 1 && __cf_den == 1) {
+        return _ToDuration(static_cast<__to_rep>(__d.count()));
+    } else if constexpr (__cf_den == 1) {
+        return _ToDuration(static_cast<__to_rep>(static_cast<intmax_t>(__d.count()) * __cf_num));
+    } else if constexpr (__cf_num == 1) {
+        return _ToDuration(static_cast<__to_rep>(static_cast<intmax_t>(__d.count()) / __cf_den));
+    } else {
+        return _ToDuration(static_cast<__to_rep>(static_cast<intmax_t>(__d.count()) * __cf_num / __cf_den));
+    }
+}
+
+template <class _Rep, class _Period> class duration {
+    _Rep __r_;
+  public:
+    typedef _Rep rep;
+    typedef _Period period;
+
+    constexpr duration() = default;
+    template <class _Rep2, class = typename enable_if<is_convertible<_Rep2, _Rep>::value>::type>
+    constexpr explicit duration(const _Rep2& __r) noexcept : __r_(static_cast<_Rep>(__r)) {}
+
+    template <class _Rep2, class _Period2,
+              class = typename enable_if<
+                  is_floating_point<_Rep>::value ||
+                  (!is_floating_point<_Rep2>::value &&
+                   ((_Period2::num * _Period::den) % (_Period::num * _Period2::den) == 0))>::type>
+    constexpr duration(const duration<_Rep2, _Period2>& __d) noexcept
+        : __r_(duration_cast<duration>(__d).count()) {}
+
+    constexpr _Rep count() const noexcept { return __r_; }
+    constexpr duration operator+() const noexcept { return *this; }
+    constexpr duration operator-() const noexcept { return duration(-__r_); }
+    constexpr duration& operator+=(const duration& __d) noexcept { __r_ += __d.__r_; return *this; }
+    constexpr duration& operator-=(const duration& __d) noexcept { __r_ -= __d.__r_; return *this; }
+    constexpr duration& operator*=(const _Rep& __s) noexcept { __r_ *= __s; return *this; }
+    constexpr duration& operator/=(const _Rep& __s) noexcept { __r_ /= __s; return *this; }
+
+    static constexpr duration zero() noexcept { return duration(_Rep(0)); }
+};
+
+template <class _Rep1, class _P1, class _Rep2, class _P2>
+constexpr auto operator-(const duration<_Rep1, _P1>& __a, const duration<_Rep2, _P2>& __b) noexcept {
+    typedef typename common_type<_Rep1, _Rep2>::type __cr;
+    constexpr intmax_t __num = __detail::__ratio_gcd(_P1::num, _P2::num);
+    constexpr intmax_t __den = (_P1::den / __detail::__ratio_gcd(_P1::den, _P2::den)) * _P2::den;
+    typedef duration<__cr, ratio<__num, __den>> __cd;
+    return __cd(__cd(__a).count() - __cd(__b).count());
+}
+
+template <class _Rep1, class _P1, class _Rep2, class _P2>
+constexpr auto operator+(const duration<_Rep1, _P1>& __a, const duration<_Rep2, _P2>& __b) noexcept {
+    typedef typename common_type<_Rep1, _Rep2>::type __cr;
+    constexpr intmax_t __num = __detail::__ratio_gcd(_P1::num, _P2::num);
+    constexpr intmax_t __den = (_P1::den / __detail::__ratio_gcd(_P1::den, _P2::den)) * _P2::den;
+    typedef duration<__cr, ratio<__num, __den>> __cd;
+    return __cd(__cd(__a).count() + __cd(__b).count());
+}
+
+template <class _Rep1, class _P1, class _Rep2, class _P2>
+constexpr bool operator==(const duration<_Rep1, _P1>& __a, const duration<_Rep2, _P2>& __b) noexcept {
+    return (__a - __b).count() == 0;
+}
+template <class _Rep1, class _P1, class _Rep2, class _P2>
+constexpr bool operator!=(const duration<_Rep1, _P1>& __a, const duration<_Rep2, _P2>& __b) noexcept {
+    return !(__a == __b);
+}
+template <class _Rep1, class _P1, class _Rep2, class _P2>
+constexpr bool operator<(const duration<_Rep1, _P1>& __a, const duration<_Rep2, _P2>& __b) noexcept {
+    return (__a - __b).count() < 0;
+}
+template <class _Rep1, class _P1, class _Rep2, class _P2>
+constexpr bool operator<=(const duration<_Rep1, _P1>& __a, const duration<_Rep2, _P2>& __b) noexcept {
+    return !(__b < __a);
+}
+template <class _Rep1, class _P1, class _Rep2, class _P2>
+constexpr bool operator>(const duration<_Rep1, _P1>& __a, const duration<_Rep2, _P2>& __b) noexcept {
+    return __b < __a;
+}
+template <class _Rep1, class _P1, class _Rep2, class _P2>
+constexpr bool operator>=(const duration<_Rep1, _P1>& __a, const duration<_Rep2, _P2>& __b) noexcept {
+    return !(__a < __b);
+}
+
+typedef duration<int64_t, nano>  nanoseconds;
+typedef duration<int64_t, micro> microseconds;
+typedef duration<int64_t, milli> milliseconds;
+typedef duration<int64_t>        seconds;
+typedef duration<int64_t, ratio<60>>   minutes;
+typedef duration<int64_t, ratio<3600>> hours;
+
+template <class _Clock, class _Duration = typename _Clock::duration> class time_point {
+    _Duration __d_;
+  public:
+    typedef _Clock clock;
+    typedef _Duration duration;
+    typedef typename _Duration::rep rep;
+    typedef typename _Duration::period period;
+
+    constexpr time_point() noexcept : __d_(_Duration::zero()) {}
+    constexpr explicit time_point(const _Duration& __d) noexcept : __d_(__d) {}
+    constexpr _Duration time_since_epoch() const noexcept { return __d_; }
+    constexpr time_point& operator+=(const _Duration& __d) noexcept { __d_ += __d; return *this; }
+    constexpr time_point& operator-=(const _Duration& __d) noexcept { __d_ -= __d; return *this; }
+};
+
+template <class _Clock, class _D1, class _D2>
+constexpr auto operator-(const time_point<_Clock, _D1>& __a, const time_point<_Clock, _D2>& __b) noexcept {
+    return __a.time_since_epoch() - __b.time_since_epoch();
+}
+template <class _Clock, class _D1, class _D2>
+constexpr bool operator==(const time_point<_Clock, _D1>& __a, const time_point<_Clock, _D2>& __b) noexcept {
+    return __a.time_since_epoch() == __b.time_since_epoch();
+}
+template <class _Clock, class _D1, class _D2>
+constexpr bool operator!=(const time_point<_Clock, _D1>& __a, const time_point<_Clock, _D2>& __b) noexcept {
+    return !(__a == __b);
+}
+template <class _Clock, class _D1, class _D2>
+constexpr bool operator<(const time_point<_Clock, _D1>& __a, const time_point<_Clock, _D2>& __b) noexcept {
+    return __a.time_since_epoch() < __b.time_since_epoch();
+}
+template <class _Clock, class _D1, class _D2>
+constexpr bool operator<=(const time_point<_Clock, _D1>& __a, const time_point<_Clock, _D2>& __b) noexcept {
+    return !(__b < __a);
+}
+template <class _Clock, class _D1, class _D2>
+constexpr bool operator>(const time_point<_Clock, _D1>& __a, const time_point<_Clock, _D2>& __b) noexcept {
+    return __b < __a;
+}
+template <class _Clock, class _D1, class _D2>
+constexpr bool operator>=(const time_point<_Clock, _D1>& __a, const time_point<_Clock, _D2>& __b) noexcept {
+    return !(__a < __b);
+}
+
+struct steady_clock {
+    typedef nanoseconds duration;
+    typedef duration::rep rep;
+    typedef duration::period period;
+    typedef chrono::time_point<steady_clock> time_point;
+    static constexpr bool is_steady = true;
+
+    static time_point now() noexcept {
+        struct timespec ts{};
+        ::clock_gettime(CLOCK_MONOTONIC, &ts);
+        return time_point(nanoseconds(static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec)));
+    }
+};
+
+struct system_clock {
+    typedef nanoseconds duration;
+    typedef duration::rep rep;
+    typedef duration::period period;
+    typedef chrono::time_point<system_clock> time_point;
+    static constexpr bool is_steady = false;
+
+    static time_point now() noexcept {
+        struct timespec ts{};
+        ::clock_gettime(CLOCK_REALTIME, &ts);
+        return time_point(nanoseconds(static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec)));
+    }
+    static time_t to_time_t(const time_point& __t) noexcept {
+        return static_cast<time_t>(duration_cast<seconds>(__t.time_since_epoch()).count());
+    }
+    static time_point from_time_t(time_t __t) noexcept {
+        return time_point(seconds(static_cast<int64_t>(__t)));
+    }
+};
+
+typedef steady_clock high_resolution_clock;
+
+} // namespace chrono
+} // namespace std

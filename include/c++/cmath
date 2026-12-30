@@ -56,6 +56,8 @@ using ::ldexp;
 using ::frexp;
 using ::modf;
 using ::copysign;
+using ::cbrt;
+using ::nearbyint;
 
 using ::sinf;
 using ::cosf;
@@ -77,6 +79,8 @@ using ::logf;
 using ::log2f;
 using ::log10f;
 using ::modff;
+using ::cbrtf;
+using ::nearbyintf;
 
 // C++ float overloads
 inline float sin(float __x) noexcept { return ::sinf(__x); }
@@ -102,6 +106,8 @@ inline float modf(float __x, float* __ip) noexcept { return ::modff(__x, __ip); 
 inline float ldexp(float __x, int __e) noexcept { return static_cast<float>(::ldexp(static_cast<double>(__x), __e)); }
 inline float frexp(float __x, int* __e) noexcept { return static_cast<float>(::frexp(static_cast<double>(__x), __e)); }
 inline float copysign(float __x, float __y) noexcept { return __builtin_copysignf(__x, __y); }
+inline float cbrt(float __x) noexcept { return ::cbrtf(__x); }
+inline float nearbyint(float __x) noexcept { return ::nearbyintf(__x); }
 
 // std::abs floating-point overloads
 inline float abs(float __x) noexcept { return __builtin_fabsf(__x); }

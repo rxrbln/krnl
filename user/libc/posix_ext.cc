@@ -731,6 +731,136 @@ struct hostent* gethostbyname(const char* name) {
 
 struct hostent* gethostbyaddr(const void* /*addr*/, socklen_t /*len*/, int /*type*/) { return nullptr; }
 
+int getaddrinfo(const char* node, const char* service,
+                const struct addrinfo* hints, struct addrinfo** res) {
+    if (!res) return EAI_FAIL;
+    *res = nullptr;
+    const int family = hints ? hints->ai_family : AF_UNSPEC;
+    const int socktype = hints ? hints->ai_socktype : 0;
+    const int protocol = hints ? hints->ai_protocol : 0;
+    const int flags = hints ? hints->ai_flags : 0;
+    if (family != AF_UNSPEC && family != AF_INET && family != AF_INET6) return EAI_FAMILY;
+
+    uint16_t port = 0;
+    if (service && service[0]) {
+        char* end = nullptr;
+        unsigned long p = strtoul(service, &end, 10);
+        if (end && *end == '\0' && p <= 65535ul) {
+            port = static_cast<uint16_t>(p);
+        } else if (strcmp(service, "http") == 0) {
+            port = 80;
+        } else if (strcmp(service, "https") == 0) {
+            port = 443;
+        } else if (strcmp(service, "ssh") == 0) {
+            port = 22;
+        } else if (strcmp(service, "dns") == 0 || strcmp(service, "domain") == 0) {
+            port = 53;
+        } else {
+            return EAI_SERVICE;
+        }
+    }
+
+    struct sockaddr_storage ss{};
+    socklen_t alen = 0;
+    int out_family = AF_INET;
+    if (!node || !node[0]) {
+        if (family == AF_INET6) {
+            auto* sa6 = reinterpret_cast<struct sockaddr_in6*>(&ss);
+            sa6->sin6_family = AF_INET6;
+            sa6->sin6_port = htons(port);
+            if (!(flags & AI_PASSIVE)) sa6->sin6_addr.s6_addr[15] = 1;
+            alen = sizeof(*sa6);
+            out_family = AF_INET6;
+        } else {
+            auto* sa4 = reinterpret_cast<struct sockaddr_in*>(&ss);
+            sa4->sin_family = AF_INET;
+            sa4->sin_port = htons(port);
+            sa4->sin_addr.s_addr = (flags & AI_PASSIVE) ? htonl(INADDR_ANY) : htonl(0x7F000001u);
+            alen = sizeof(*sa4);
+            out_family = AF_INET;
+        }
+    } else {
+        struct in6_addr ia6{};
+        struct in_addr ia4{};
+        if (family != AF_INET && inet_pton(AF_INET6, node, &ia6) == 1) {
+            auto* sa6 = reinterpret_cast<struct sockaddr_in6*>(&ss);
+            sa6->sin6_family = AF_INET6;
+            sa6->sin6_port = htons(port);
+            sa6->sin6_addr = ia6;
+            alen = sizeof(*sa6);
+            out_family = AF_INET6;
+        } else if (family != AF_INET6 && inet_aton(node, &ia4)) {
+            auto* sa4 = reinterpret_cast<struct sockaddr_in*>(&ss);
+            sa4->sin_family = AF_INET;
+            sa4->sin_port = htons(port);
+            sa4->sin_addr = ia4;
+            alen = sizeof(*sa4);
+            out_family = AF_INET;
+        } else if ((flags & AI_NUMERICHOST) != 0) {
+            return EAI_NONAME;
+        } else if (family != AF_INET6) {
+            uint32_t addr_be = 0;
+            if (strcmp(node, "localhost") == 0 || strcmp(node, "krnl") == 0) {
+                addr_be = htonl(0x7F000001u);
+            } else if (dns_resolve(node, &addr_be) != 0) {
+                return EAI_NONAME;
+            }
+            auto* sa4 = reinterpret_cast<struct sockaddr_in*>(&ss);
+            sa4->sin_family = AF_INET;
+            sa4->sin_port = htons(port);
+            sa4->sin_addr.s_addr = addr_be;
+            alen = sizeof(*sa4);
+            out_family = AF_INET;
+        } else {
+            return EAI_NONAME;
+        }
+    }
+
+    auto* ai = static_cast<struct addrinfo*>(calloc(1, sizeof(struct addrinfo)));
+    auto* sa = static_cast<struct sockaddr*>(malloc(alen));
+    if (!ai || !sa) {
+        free(ai);
+        free(sa);
+        return EAI_MEMORY;
+    }
+    memcpy(sa, &ss, alen);
+    ai->ai_flags = 0;
+    ai->ai_family = out_family;
+    ai->ai_socktype = socktype ? socktype : SOCK_STREAM;
+    ai->ai_protocol = protocol;
+    ai->ai_addrlen = alen;
+    ai->ai_addr = sa;
+    ai->ai_canonname = nullptr;
+    ai->ai_next = nullptr;
+    *res = ai;
+    return 0;
+}
+
+void freeaddrinfo(struct addrinfo* res) {
+    while (res) {
+        struct addrinfo* next = res->ai_next;
+        free(res->ai_addr);
+        free(res->ai_canonname);
+        free(res);
+        res = next;
+    }
+}
+
+const char* gai_strerror(int errcode) {
+    switch (errcode) {
+        case 0: return "Success";
+        case EAI_NONAME: return "Name or service not known";
+        case EAI_AGAIN: return "Temporary failure in name resolution";
+        case EAI_FAIL: return "Non-recoverable failure in name resolution";
+        case EAI_FAMILY: return "Address family not supported";
+        case EAI_SOCKTYPE: return "Socket type not supported";
+        case EAI_SERVICE: return "Service not supported";
+        case EAI_MEMORY: return "Memory allocation failure";
+        case EAI_BADFLAGS: return "Invalid flags";
+        default: return "Unknown getaddrinfo error";
+    }
+}
+
 // Signals & termios
 static_assert(sizeof(siginfo_t) == sizeof(abi::SigInfo), "siginfo_t ABI mismatch");
 static_assert(sizeof(ucontext_t) == sizeof(abi::SigUContext), "ucontext_t ABI mismatch");

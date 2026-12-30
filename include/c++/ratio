@@ -1,0 +1,40 @@
+// Compile-time rational arithmetic std::ratio
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <cstdint>
+
+namespace std {
+
+namespace __detail {
+constexpr intmax_t __ratio_abs(intmax_t __x) noexcept { return __x < 0 ? -__x : __x; }
+constexpr intmax_t __ratio_gcd(intmax_t __a, intmax_t __b) noexcept {
+    return __b == 0 ? __ratio_abs(__a) : __ratio_gcd(__b, __a % __b);
+}
+} // namespace __detail
+
+template <intmax_t _Num, intmax_t _Den = 1> struct ratio {
+    static_assert(_Den != 0, "ratio denominator cannot be zero");
+    static constexpr intmax_t __g = __detail::__ratio_gcd(_Num, _Den);
+    static constexpr intmax_t __s = _Den < 0 ? -1 : 1;
+    static constexpr intmax_t num = __s * _Num / __g;
+    static constexpr intmax_t den = __s * _Den / __g;
+    typedef ratio<num, den> type;
+};
+
+typedef ratio<1, 1000000000> nano;
+typedef ratio<1, 1000000>    micro;
+typedef ratio<1, 1000>       milli;
+typedef ratio<1, 100>        centi;
+typedef ratio<1, 10>         deci;
+typedef ratio<10, 1>         deca;
+typedef ratio<100, 1>        hecto;
+typedef ratio<1000, 1>       kilo;
+typedef ratio<1000000, 1>    mega;
+typedef ratio<1000000000, 1> giga;
+
+} // namespace std

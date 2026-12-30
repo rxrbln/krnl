@@ -405,7 +405,7 @@ ssize_t sendmsg(int sockfd, const msghdr* msg, int flags) {
     const SockRef s(sockfd);
     if (!s) return -1;
     if (!msg) return fail(EFAULT);
-    if (msg->msg_controllen || (flags & ~MSG_DONTWAIT)) return fail(EOPNOTSUPP);
+    if (msg->msg_controllen || (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL))) return fail(EOPNOTSUPP);
     Vectors v{msg->msg_iov, msg->msg_iovlen};
     if (!v.validate()) return -1;
     if (!shm()) return fail(ENOMEM);
