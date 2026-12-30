@@ -563,7 +563,8 @@ uint32_t Win::u32_register_class_a(Machine&, abi::x86::VmRegs& regs) {
     c.wndproc = rd32(wc + 4u);
     c.hinstance = rd32(wc + 16u);
     c.hbrush = rd32(wc + 28u);
-    c.name = to_lower(read_cstr(rd32(wc + 36u)));
+    const uint32_t name = rd32(wc + 36u);
+    c.name = name && name < 0x10000u ? "#" + std::to_string(name) : to_lower(read_cstr(name));
     if (c.name.empty()) c.name = "class";
     if (auto it = _classes.find(c.name); it != _classes.end() && it->second.atom) {
         c.atom = it->second.atom;
