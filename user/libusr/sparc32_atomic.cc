@@ -1,4 +1,4 @@
-// SPARCv8 (32-bit) libatomic helpers (SPARCv8 lacks CAS; uses ldstub lock for RMW)
+// The atomic operations that the compiler calls for SPARC V8, which has no compare and exchange, and its bit and shift helpers
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -6,20 +6,64 @@
 #include <stdint.h>
 
 namespace {
-volatile uint8_t g_atomic_lock = 0;
 
-inline void lock() {
-    uint8_t v = 0;
-    do {
-        asm volatile("ldstub [%1], %0" : "=r"(v) : "r"(&g_atomic_lock) : "memory");
-    } while (v != 0);
+// sun4m runs on one CPU. A trap of the kernel compares and exchanges with traps off, so for signal handlers and every process that
+// shares the memory, too; the kernel itself is not interrupted.
+inline uint32_t word_cas(volatile uint32_t* p, uint32_t is, uint32_t now) {
+#ifdef KRNL_KERNEL
+    const uint32_t seen = *p;
+    if (seen == is) *p = now;
+    asm volatile("" ::: "memory");
+    return seen;
+#else
+    register uintptr_t at asm("o0") = reinterpret_cast<uintptr_t>(p);
+    register uint32_t want asm("o1") = is, to asm("o2") = now;
+    asm volatile("ta 0x6e" : "+r"(at) : "r"(want), "r"(to) : "memory");
+    return at;
+#endif
 }
 
-inline void unlock() {
-    asm volatile("stbar" ::: "memory");
-    g_atomic_lock = 0;
+inline uint64_t double_cas(volatile uint64_t* p, uint64_t is, uint64_t now) {
+#ifdef KRNL_KERNEL
+    const uint64_t seen = *p;
+    if (seen == is) *p = now;
+    asm volatile("" ::: "memory");
+    return seen;
+#else
+    register uint32_t hi asm("o0") = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p)), lo asm("o1");
+    register uint32_t is_hi asm("o2") = static_cast<uint32_t>(is >> 32), is_lo asm("o3") = static_cast<uint32_t>(is);
+    register uint32_t to_hi asm("o4") = static_cast<uint32_t>(now >> 32), to_lo asm("o5") = static_cast<uint32_t>(now);
+    asm volatile("ta 0x6f" : "+r"(hi), "=r"(lo) : "r"(is_hi), "r"(is_lo), "r"(to_hi), "r"(to_lo) : "memory");
+    return static_cast<uint64_t>(hi) << 32 | lo;
+#endif
 }
+
+// One instruction, so whole on one CPU
+inline uint64_t load_double(const volatile void* p) {
+    register uint32_t hi asm("g2");
+    register uint32_t lo asm("g3");
+    asm volatile("ldd [%2], %%g2" : "=r"(hi), "=r"(lo) : "r"(p) : "memory");
+    return static_cast<uint64_t>(hi) << 32 | lo;
+}
+
+template <typename T, typename Op>
+inline T two_words(volatile void* p, Op op) {
+    for (;;) {
+        const T old = load_double(p);
+        T now = old;
+        if (!op(now) || double_cas(static_cast<volatile uint64_t*>(p), old, now) == old) return old;
+    }
+}
+
 } // namespace
+
+#include "word_atomic.h"
+
+ATOMIC_PART(1, uint8_t)
+ATOMIC_PART(2, uint16_t)
+ATOMIC_COMPARE_EXCHANGE(4, uint32_t)
+ATOMIC_FETCHES(4, uint32_t)
+ATOMIC_PART(8, uint64_t)
 
 extern "C" {
 
@@ -39,10 +83,7 @@ uint32_t __atomic_load_4(const volatile void* p, int) {
     return v;
 }
 uint64_t __atomic_load_8(const volatile void* p, int) {
-    lock();
-    const uint64_t v = *static_cast<const volatile uint64_t*>(p);
-    unlock();
-    return v;
+    return load_double(p);
 }
 
 void __atomic_store_1(volatile void* p, uint8_t v, int) {
@@ -61,88 +102,14 @@ void __atomic_store_4(volatile void* p, uint32_t v, int) {
     asm volatile("stbar" ::: "memory");
 }
 void __atomic_store_8(volatile void* p, uint64_t v, int) {
-    lock();
-    *static_cast<volatile uint64_t*>(p) = v;
-    unlock();
+    register uint32_t hi asm("g2") = static_cast<uint32_t>(v >> 32);
+    register uint32_t lo asm("g3") = static_cast<uint32_t>(v);
+    asm volatile("stbar; std %%g2, [%2]; stbar" : : "r"(hi), "r"(lo), "r"(p) : "memory");
 }
 
 uint32_t __atomic_exchange_4(volatile void* p, uint32_t v, int) {
     asm volatile("swap [%1], %0" : "+r"(v) : "r"(p) : "memory");
     return v;
-}
-uint8_t __atomic_exchange_1(volatile void* p, uint8_t v, int) {
-    lock();
-    const uint8_t old = *static_cast<volatile uint8_t*>(p);
-    *static_cast<volatile uint8_t*>(p) = v;
-    unlock();
-    return old;
-}
-
-bool __atomic_compare_exchange_1(volatile void* p, void* exp, uint8_t des, bool, int, int) {
-    lock();
-    const uint8_t cur = *static_cast<volatile uint8_t*>(p);
-    auto* ep = static_cast<uint8_t*>(exp);
-    const bool ok = (cur == *ep);
-    if (ok) *static_cast<volatile uint8_t*>(p) = des;
-    else *ep = cur;
-    unlock();
-    return ok;
-}
-bool __atomic_compare_exchange_4(volatile void* p, void* exp, uint32_t des, bool, int, int) {
-    lock();
-    const uint32_t cur = *static_cast<volatile uint32_t*>(p);
-    auto* ep = static_cast<uint32_t*>(exp);
-    const bool ok = (cur == *ep);
-    if (ok) *static_cast<volatile uint32_t*>(p) = des;
-    else *ep = cur;
-    unlock();
-    return ok;
-}
-bool __atomic_compare_exchange_8(volatile void* p, void* exp, uint64_t des, bool, int, int) {
-    lock();
-    const uint64_t cur = *static_cast<volatile uint64_t*>(p);
-    auto* ep = static_cast<uint64_t*>(exp);
-    const bool ok = (cur == *ep);
-    if (ok) *static_cast<volatile uint64_t*>(p) = des;
-    else *ep = cur;
-    unlock();
-    return ok;
-}
-
-uint32_t __atomic_fetch_add_4(volatile void* p, uint32_t v, int) {
-    lock();
-    const uint32_t old = *static_cast<volatile uint32_t*>(p);
-    *static_cast<volatile uint32_t*>(p) = old + v;
-    unlock();
-    return old;
-}
-uint32_t __atomic_fetch_sub_4(volatile void* p, uint32_t v, int) {
-    lock();
-    const uint32_t old = *static_cast<volatile uint32_t*>(p);
-    *static_cast<volatile uint32_t*>(p) = old - v;
-    unlock();
-    return old;
-}
-uint32_t __atomic_fetch_or_4(volatile void* p, uint32_t v, int) {
-    lock();
-    const uint32_t old = *static_cast<volatile uint32_t*>(p);
-    *static_cast<volatile uint32_t*>(p) = old | v;
-    unlock();
-    return old;
-}
-uint32_t __atomic_fetch_and_4(volatile void* p, uint32_t v, int) {
-    lock();
-    const uint32_t old = *static_cast<volatile uint32_t*>(p);
-    *static_cast<volatile uint32_t*>(p) = old & v;
-    unlock();
-    return old;
-}
-uint64_t __atomic_fetch_add_8(volatile void* p, uint64_t v, int) {
-    lock();
-    const uint64_t old = *static_cast<volatile uint64_t*>(p);
-    *static_cast<volatile uint64_t*>(p) = old + v;
-    unlock();
-    return old;
 }
 
 int __clzsi2(uint32_t x) {

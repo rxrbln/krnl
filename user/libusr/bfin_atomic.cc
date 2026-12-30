@@ -40,24 +40,11 @@ inline T two_words(volatile void* p, Op op) {
     return old;
 }
 
-// An operation on a part of a word: compare and exchange of the whole
-template <typename T, typename Op>
-inline T part(volatile void* p, Op op) {
-    if constexpr (sizeof(T) > sizeof(unsigned)) return two_words<T>(p, op);
-    const auto at = reinterpret_cast<uintptr_t>(p);
-    auto* const word = reinterpret_cast<volatile unsigned*>(at & ~uintptr_t{3});
-    const unsigned shift = (at & 3u) * 8u, mask = static_cast<unsigned>(static_cast<T>(~T{0})) << shift;
-    for (unsigned is = *word;;) {
-        const T old = static_cast<T>(is >> shift);
-        T now = old;
-        if (!op(now)) return old;
-        const unsigned seen = at_page<KRNL_BFIN_COMPARE_EXCHANGE>(word, is, (is & ~mask) | static_cast<unsigned>(now) << shift);
-        if (seen == is) return old;
-        is = seen;
-    }
-}
+inline uint32_t word_cas(volatile uint32_t* p, uint32_t is, uint32_t now) { return at_page<KRNL_BFIN_COMPARE_EXCHANGE>(p, is, now); }
 
 } // namespace
+
+#include "word_atomic.h"
 
 #define FETCH_WORD(name, code) \
     extern "C" unsigned __atomic_fetch_##name##_4(volatile void* p, unsigned v, int) { return at_page<code>(p, v); }
@@ -75,28 +62,9 @@ extern "C" bool __atomic_compare_exchange_4(volatile void* p, void* expected, un
     return false;
 }
 
-#define PART(size, type)                                                                                             \
-    extern "C" type __atomic_exchange_##size(volatile void* p, type v, int) {                                       \
-        return part<type>(p, [v](type& x) { return x = v, true; });                                                  \
-    }                                                                                                                \
-    extern "C" bool __atomic_compare_exchange_##size(volatile void* p, void* expected, type v, bool, int, int) {     \
-        auto* const e = static_cast<type*>(expected);                                                                \
-        const type want = *e;                                                                                        \
-        *e = part<type>(p, [v, want](type& x) { return x == want ? (x = v, true) : false; });                        \
-        return *e == want;                                                                                           \
-    }                                                                                                                \
-    PART_FETCH(size, type, add, +)                                                                                   \
-    PART_FETCH(size, type, sub, -)                                                                                   \
-    PART_FETCH(size, type, and, &)                                                                                   \
-    PART_FETCH(size, type, or, |)                                                                                    \
-    PART_FETCH(size, type, xor, ^)
-#define PART_FETCH(size, type, name, op)                                                                             \
-    extern "C" type __atomic_fetch_##name##_##size(volatile void* p, type v, int) {                                 \
-        return part<type>(p, [v](type& x) { return x = static_cast<type>(x op v), true; });                          \
-    }
-PART(1, unsigned char)
-PART(2, unsigned short)
-PART(8, unsigned long long)
+ATOMIC_PART(1, unsigned char)
+ATOMIC_PART(2, unsigned short)
+ATOMIC_PART(8, unsigned long long)
 extern "C" unsigned long long __atomic_load_8(const volatile void* p, int) {
     return two_words<unsigned long long>(const_cast<volatile void*>(p), [](unsigned long long&) { return false; });
 }

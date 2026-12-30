@@ -1622,7 +1622,7 @@ ifeq ($(ARCH),bfin)
 LIBUSR_OBJS += $(USER_DIR)/libusr_bfin_atomic.o
 $(LIBC_LIB): $(USER_DIR)/libusr_bfin_atomic.o
 
-$(USER_DIR)/libusr_bfin_atomic.o: user/libusr/bfin_atomic.cc include/abi/bfin.h
+$(USER_DIR)/libusr_bfin_atomic.o: user/libusr/bfin_atomic.cc user/libusr/word_atomic.h include/abi/bfin.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 endif
@@ -1682,7 +1682,7 @@ ifeq ($(ARCH),sparc)
 LIBUSR_OBJS += $(USER_DIR)/libusr_sparc32_atomic.o
 $(LIBC_LIB): $(USER_DIR)/libusr_sparc32_atomic.o
 
-$(USER_DIR)/libusr_sparc32_atomic.o: user/libusr/sparc32_atomic.cc
+$(USER_DIR)/libusr_sparc32_atomic.o: user/libusr/sparc32_atomic.cc user/libusr/word_atomic.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 endif
@@ -2513,6 +2513,12 @@ $(PIC_DIR)/libusr_i860_atomic.o: user/libusr/i860_atomic.cc
 endif
 ifeq ($(ARCH),sparc64)
 LIBC_PIC_OBJS += $(PIC_DIR)/libusr_sparc64_bits.o
+endif
+ifeq ($(ARCH),sparc)
+LIBC_PIC_OBJS += $(PIC_DIR)/libusr_sparc32_atomic.o
+$(PIC_DIR)/libusr_sparc32_atomic.o: user/libusr/sparc32_atomic.cc user/libusr/word_atomic.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
 endif
 
 $(PIC_DIR)/crt1.o: user/libc/crt1.cc
@@ -5183,9 +5189,9 @@ $(KERN_DIR)/sparc64_bits.o: user/libusr/sparc64_bits.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(KERN_DIR)/sparc32_atomic.o: user/libusr/sparc32_atomic.cc
+$(KERN_DIR)/sparc32_atomic.o: user/libusr/sparc32_atomic.cc user/libusr/word_atomic.h
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) -DKRNL_KERNEL -c $< -o $@
 
 $(KERN_LIB): $(KERN_OBJS)
 	rm -f $@ && $(AR) rcs $@ $(KERN_OBJS)

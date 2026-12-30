@@ -126,7 +126,14 @@ sparc32_trap_table:
     TRAP_VEC 0x82                       /* ta 2 */
     TRAP_VEC 0x83                       /* ta 3: ST_FLUSH_WINDOWS */
     .set _v, 0x84
-    .rept 0x7C
+    .rept 0x6A
+        TRAP_VEC _v                     /* 0xED, ta 0x6d: system call */
+        .set _v, _v + 1
+    .endr
+    TRAP_JUMP sparc32_cas               /* ta 0x6e */
+    TRAP_JUMP sparc32_cas_double        /* ta 0x6f */
+    .set _v, 0xF0
+    .rept 0x10
         TRAP_VEC _v
         .set _v, _v + 1
     .endr
@@ -245,6 +252,53 @@ sparc32_win_underflow:
     mov     0x06, %l3
 
 /*
+ * Compare and exchange for user programs (ta 0x6e), whole as traps stay off: %i0 address, %i1 expected, %i2 new, the old value
+ * goes to %i0. Doubleword (ta 0x6f): %i2:%i3 expected, %i4:%i5 new, the old value to %i0:%i1. A page that cannot be written goes
+ * to the common trap as tt 0xEE, then the trap instruction runs again.
+ */
+.macro CAS_PROBE align
+    andcc   %i0, \align, %g0
+    bnz     .Lcas_bad
+    andn    %i0, 0xfff, %l4
+    or      %l4, 0x400, %l4
+    lda     [%l4] 0x03, %l4
+    and     %l4, PTE_W_MASK, %l4
+    cmp     %l4, PTE_W_WANT
+    bne     .Lcas_bad
+    nop
+.endm
+sparc32_cas:
+    CAS_PROBE 3
+    ld      [%i0], %l4
+    cmp     %l4, %i1
+    be,a    1f
+    st      %i2, [%i0]
+1:
+    ba      .Lcas_done
+    mov     %l4, %i0
+sparc32_cas_double:
+    CAS_PROBE 7
+    ldd     [%i0], %l4
+    cmp     %l4, %i2
+    bne     1f
+    cmp     %l5, %i3
+    be,a    1f
+    std     %i4, [%i0]
+1:
+    mov     %l4, %i0
+    mov     %l5, %i1
+.Lcas_done:
+    wr      %l0, %g0, %psr
+    nop; nop; nop
+    jmpl    %l2, %g0
+    rett    %l2 + 4
+.Lcas_bad:
+    sethi   %hi(g_sparc32_win_fault_va), %l4
+    st      %i0, [%l4 + %lo(g_sparc32_win_fault_va)]
+    ba      sparc32_common_trap
+    mov     0xEE, %l3
+
+/*
  * Common trap handler:
  * On entry: ET=0, %l0 = %psr, %l1 = PC, %l2 = nPC, %l3 = tt.
  */
@@ -338,11 +392,13 @@ sparc32_common_trap:
     ba      5f
     st      %g3, [%l4 + TF_SFAR]
 4:
-    /* tt 0x05/0x06 from the window handlers: the user stack address they could not reach */
+    /* tt 0x05/0x06 from the window handlers, 0xEE from the compare and exchange: the user address they could not reach */
     st      %g0, [%l4 + TF_SFSR]
     cmp     %l3, 0x05
     be      41f
     cmp     %l3, 0x06
+    be      41f
+    cmp     %l3, 0xEE
     bne     5f
     st      %g0, [%l4 + TF_SFAR]
 41:

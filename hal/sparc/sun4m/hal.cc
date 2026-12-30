@@ -683,6 +683,13 @@ void trap_dispatch(TrapFrame32* frame) {
         return;
     }
 
+    // A compare and exchange that could not write at sfar: it runs again, or its program ends
+    if (from_user && frame->tt == 0xEEu) {
+        if (g_callbacks && g_callbacks->on_user_fault) g_callbacks->on_user_fault(0x09u, frame->pc, frame->sfar);
+        if (g_current_task) *frame = *g_current_task;
+        return;
+    }
+
     if (!from_user) {
         console_write("[sparc32] KERNEL TRAP tt=0x", 27);
         const char* hex = "0123456789abcdef";

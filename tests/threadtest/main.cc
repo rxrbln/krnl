@@ -680,6 +680,19 @@ void test_signals() {
     printf("[threadtest] %d signals, %d calls interrupted\n", static_cast<int>(signals), broken);
 }
 
+// Forks with the stack pointer near the given distance from the start of a page
+[[gnu::noinline]] bool fork_at(unsigned below) {
+    char* const here = static_cast<char*>(alloca(16));
+    void* const p = alloca(((reinterpret_cast<uintptr_t>(here) - below) & 4095u) + 16u);
+    asm volatile("" : : "r"(p) : "memory");
+    const pid_t pid = fork();
+    if (pid == 0) _exit(getpid() > 0 ? 7 : 1);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    asm volatile("" : : "r"(p) : "memory");
+    return WIFEXITED(status) && WEXITSTATUS(status) == 7;
+}
+
 // The first signal after a fork, at every place of a page of the stack: some CPUs have the handler's argument there
 void test_shared_stack() {
     static volatile sig_atomic_t got = 0;
@@ -700,6 +713,71 @@ void test_shared_stack() {
     signal(SIGUSR1, SIG_DFL);
     signal(SIGUSR2, SIG_DFL);
     check(good == 32, "signals on a shared stack", good);
+
+    // Frames across the end of a page, both pages shared: a SPARC CPU saves registers there
+    good = 0;
+    for (unsigned below = 0; below < 256; below += 8) good += fork_at(below);
+    check(good == 32, "frames across shared pages", good);
+}
+
+// Processes that share memory and their signal handlers change the same words
+#if __GCC_ATOMIC_LLONG_LOCK_FREE == 2 || defined(__sparc__) // others have no such operation
+#pragma clang diagnostic ignored "-Watomic-alignment"
+constexpr bool kDoubles = true;
+#else
+constexpr bool kDoubles = false;
+#endif
+struct SharedWords {
+    uint8_t byte;
+    uint16_t half;
+    uint32_t word;
+    alignas(8) uint64_t pair;
+    uint32_t signals, stop, rounds[3];
+    void add() {
+        __atomic_fetch_add(&byte, 1, __ATOMIC_SEQ_CST);
+        __atomic_fetch_add(&half, 1, __ATOMIC_SEQ_CST);
+        uint32_t w = __atomic_load_n(&word, __ATOMIC_SEQ_CST);
+        while (!__atomic_compare_exchange_n(&word, &w, w + 1, true, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
+        if constexpr (kDoubles) __atomic_fetch_add(&pair, 0x1'0000'0001ull, __ATOMIC_SEQ_CST);
+    }
+};
+SharedWords* g_words;
+
+void test_shared_words() {
+    void* const m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (!check(m != MAP_FAILED, "shared page")) return;
+    g_words = static_cast<SharedWords*>(m);
+    signal(SIGUSR1, [](int) {
+        g_words->add();
+        __atomic_fetch_add(&g_words->signals, 1, __ATOMIC_SEQ_CST);
+    });
+    pid_t pids[3];
+    for (int i = 0; i < 3; ++i) {
+        pids[i] = fork();
+        if (pids[i] != 0) continue;
+        uint32_t n = 0;
+        for (; !__atomic_load_n(&g_words->stop, __ATOMIC_SEQ_CST); ++n) g_words->add();
+        g_words->rounds[i] = n;
+        _exit(0);
+    }
+    for (int i = 0; i < 50; ++i) {
+        for (const pid_t to : pids) kill(to, SIGUSR1);
+        usleep(1000);
+    }
+    __atomic_store_n(&g_words->stop, 1u, __ATOMIC_SEQ_CST);
+    for (const pid_t pid : pids) {
+        int status = 1;
+        waitpid(pid, &status, 0);
+        check(status == 0, "process with shared words", status);
+    }
+    signal(SIGUSR1, SIG_DFL);
+    const uint32_t n = g_words->rounds[0] + g_words->rounds[1] + g_words->rounds[2] + g_words->signals;
+    const uint64_t pair = g_words->pair;
+    check(g_words->signals != 0, "signals beside shared words");
+    check(g_words->word == n, "shared word", static_cast<int>(g_words->word - n));
+    check(g_words->byte == (n & 0xffu) && g_words->half == (n & 0xffffu), "shared parts of a word");
+    check(!kDoubles || (static_cast<uint32_t>(pair) == n && pair >> 32 == n), "shared pair of words", static_cast<int>(static_cast<uint32_t>(pair) - n));
+    munmap(m, 4096);
 }
 
 } // namespace
@@ -711,7 +789,7 @@ extern "C" int main() {
     } const tests[] = {{"local", test_local_data}, {"locks", test_locks}, {"waits", test_waits}, {"files", test_files}, {"heap", test_heap},
                        {"usr heap", test_usr_heap}, {"sessions", test_sessions},
                        {"detached", test_detached}, {"exit", test_exit}, {"calls", test_calls}, {"signals", test_signals},
-                       {"shared stack", test_shared_stack}, {"processes", test_processes}};
+                       {"shared stack", test_shared_stack}, {"shared words", test_shared_words}, {"processes", test_processes}};
     for (const auto& t : tests) {
         const long t0 = ms_now();
         t.run();
