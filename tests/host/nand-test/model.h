@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,7 @@ public:
     std::map<uint32_t, bool> worn; // blocks that fail to program and erase
     std::string fault;
     uint32_t programs = 0, erases = 0, refused = 0, reads = 0, mode = 0;
+    int32_t cut = -1; // programs and erases until the power goes in the middle of one; -1: it stays
     bool wp_high = false, dead = false, stuck = false;
     uint64_t now = 0, wp_at = 0; // ns
 
@@ -140,8 +142,9 @@ private:
         if (!wp_high) { ++refused; return; }
         ++programs;
         if (worn.count(block)) return;
+        dead = cut >= 0 && cut-- == 0;
         auto& p = page(_row);
-        for (size_t i = 0; i < _in.size(); ++i) p[_column + i] &= _in[i];
+        for (size_t i = 0; i < _in.size(); ++i) p[_column + i] &= static_cast<uint8_t>(_in[i] | (dead ? _noise() : 0u));
         _in.clear();
     }
     void erase() {
@@ -151,7 +154,11 @@ private:
         if (!wp_high) { ++refused; return; }
         ++erases;
         if (worn.count(block)) return;
-        for (uint32_t i = 0; i < pages_per_block; ++i) array.erase(block * pages_per_block + i), flips.erase(block * pages_per_block + i);
+        dead = cut >= 0 && cut-- == 0;
+        for (uint32_t at = block * pages_per_block; at < (block + 1u) * pages_per_block; ++at) {
+            if (dead && array.count(at)) for (auto& v : array[at]) v |= static_cast<uint8_t>(_noise());
+            else array.erase(at), flips.erase(at);
+        }
     }
 
     std::vector<uint8_t> _addresses, _in, _out;
@@ -159,6 +166,7 @@ private:
     uint64_t _busy_until = 0, _last = 0;
     uint32_t _row = 0, _column = 0;
     uint8_t _command = 0;
+    std::mt19937 _noise{20261230};
     bool _row_done = false, _status_mode = false, _failed = false, _cyclic = false;
 };
 

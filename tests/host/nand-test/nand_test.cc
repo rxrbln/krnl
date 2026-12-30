@@ -81,7 +81,7 @@ Bytes onfi_page(const model::Chip& c, uint8_t ecc, uint8_t modes) {
     put16(&p[254], crc16(p.data(), 254));
     return p;
 }
-void make_micron(model::Chip& c, uint8_t ecc = 24, uint8_t modes = 8) {
+void make_micron(model::Chip& c, uint8_t ecc = 12, uint8_t modes = 8) { // 12 bits per 512 bytes: what the engine corrects
     c.id = {0x2C, 0x64, 0x44, 0x4B, 0xA9, 0x00, 0x00, 0x00};
     c.onfi_id = {'O', 'N', 'F', 'I'};
     c.parameters = thrice(onfi_page(c, ecc, modes));
@@ -138,6 +138,7 @@ struct Rig {
     nand::Disk disk;
 
     bool probe() {
+        board.chip.dead = false, board.chip.cut = -1;
         board.chip.command(0xFF); // a boot loader was there before
         board.chip.now += 10000000;
         chip = std::make_unique<nand::Chip>(controller);
@@ -211,7 +212,7 @@ void test_identify() {
     const auto is = [](const nand::Geometry& g, uint32_t page, uint32_t oob, uint32_t pages, uint32_t blocks) {
         return g.page_bytes == page && g.oob_bytes == oob && g.pages_per_block == pages && g.blocks == blocks;
     };
-    nand::Geometry g = geometry([](model::Chip& c) { make_micron(c); });
+    nand::Geometry g = geometry([](model::Chip& c) { make_micron(c, 24); });
     EXPECT(is(g, 8192, 448, 256, 4096) && g.need_strength == 24 && g.need_step == 512 && g.read_modes == 8 && g.bits_per_cell == 2);
     EXPECT(!strcmp(g.model, "MT29F64G08CBABAWP") && g.mark_first && !g.mark_second && !g.mark_last && g.id_len == 5);
     // first copy damaged; then each copy in another place, which only the majority repairs; then all alike
@@ -260,9 +261,21 @@ void test_identify() {
             c.page(300 * 64 + page)[2048] = 0;
             nand::Chip chip(r.controller);
             EXPECT(chip.identify() && is(chip.geometry(), 2048, 64, 64, 1024));
-            EXPECT(chip.start(nand::EccCode{512, 1, 3}, 0, true) && chip.bad(300) && chip.bad_blocks() == 1 && chip.erase(300) == abi::kErrPerm && r.clean() && !c.erases);
+            EXPECT(chip.start(nand::EccCode{512, 4, 7}, 0, true) && chip.writable() && chip.bad(300) && chip.bad_blocks() == 1);
+            EXPECT(chip.erase(300) == abi::kErrPerm && r.clean() && !c.erases);
         }
     }
+    // a code is good for what the maker asks for, or the chip can only be read: errors per byte, and those in one place
+    const auto writable = [](uint8_t need, nand::EccCode code) {
+        Rig r;
+        make_micron(r.board.chip, need);
+        nand::Chip chip(r.controller);
+        EXPECT(chip.identify() && chip.start(code, 0, true) && (chip.writable() || chip.erase(200) == abi::kErrPerm) && r.clean() && r.untouched());
+        return chip.writable();
+    };
+    EXPECT(writable(12, ingenic::kCode) && !writable(13, ingenic::kCode) && !writable(40, ingenic::kCode));
+    EXPECT(writable(4, {512, 4, 7}) && writable(1, {512, 4, 7}) && !writable(8, {512, 4, 7}) && !writable(5, {512, 4, 7}));
+    EXPECT(!writable(0, {512, 4, 7})); // MLC that does not say
     // nothing there, and one that never gets ready
     EXPECT(!geometry([](model::Chip& c) { c.dead = true; }).page_bytes);
     EXPECT(!geometry([](model::Chip& c) { make_micron(c), c.stuck = true; }).page_bytes);
@@ -271,7 +284,7 @@ void test_identify() {
 void test_read() {
     Rig r;
     model::Chip& c = r.board.chip;
-    make_micron(c, 24, 1);
+    make_micron(c, 12, 1);
     write_table(c, 4095, false, false, 1, {});
     const uint32_t first = 38u * 256u; // start of "system"
     std::vector<Bytes> data;
@@ -323,7 +336,7 @@ void test_read() {
 void test_read_retry() {
     Rig r;
     model::Chip& c = r.board.chip;
-    make_micron(c, 24, 8);
+    make_micron(c, 12, 8);
     write_table(c, 4095, false, false, 1, {});
     const Bytes data = noise(8192);
     write_page(c, 20000, data);
@@ -488,14 +501,15 @@ void test_mark_bad() {
         write_page(c, 200 * 256, noise(8192)), write_page(c, 200 * 256 + 1, noise(8192));
         EXPECT(r.probe() && !r.chip->bad(200));
         EXPECT(r.request(abi::kNandMarkBad, 200) == 0 && r.chip->bad(200));
-        EXPECT(c.erases == 4 && c.programs == 4); // the block with its marker and three tables
+        EXPECT(c.erases == 5 && c.programs == 5); // the block with its marker, three tables, and U-Boot's gets its mirror
         EXPECT(c.page(200 * 256)[8192] == 0 && !c.array.count(200 * 256 + 1));
         uint8_t v = 0;
         EXPECT(parse_table(c, 4095, false, &v) == expected(linux_bad) && v == 6);
         EXPECT(parse_table(c, 4094, false, &v) == expected(linux_bad) && v == 6);
         EXPECT(parse_table(c, 4093, true, &v) == expected(uboot_bad) && v == 0);
-        EXPECT(!memcmp(&c.page(4093 * 256)[8192 + 8], "Bbt0", 4) && !memcmp(c.page(4094 * 256).data(), "1tbB", 4) && !c.array.count(4092 * 256));
-        EXPECT(r.request(abi::kNandMarkBad, 200) == 0 && c.erases == 4); // is bad already
+        EXPECT(parse_table(c, 4092, true, &v) == expected(uboot_bad) && v == 0);
+        EXPECT(!memcmp(&c.page(4093 * 256)[8192 + 8], "Bbt0", 4) && !memcmp(c.page(4094 * 256).data(), "1tbB", 4) && !memcmp(&c.page(4092 * 256)[8192 + 8], "1tbB", 4));
+        EXPECT(r.request(abi::kNandMarkBad, 200) == 0 && c.erases == 5); // is bad already
         EXPECT(r.request(abi::kNandErase, 200) == abi::kErrPerm && r.clean());
         const uint32_t programs = c.programs;
         EXPECT(r.probe() && r.chip->bad(200) && r.chip->bad(3000) && r.chip->bad_blocks() == 4 && c.programs == programs);
@@ -517,6 +531,24 @@ void test_mark_bad() {
             c.worn[200] = true;
             EXPECT(r.request(abi::kNandMarkBad, 200) == (table ? 0 : abi::kErrIo) && r.chip->bad(200) && r.clean());
             EXPECT(r.probe() && r.chip->bad(200) == table);
+        }
+    }
+    for (const bool single : {true, false}) { // the power goes at each program and erase: what only the tables know stays known
+        for (int32_t cut = 0;; ++cut) {
+            Rig r;
+            model::Chip& c = r.board.chip;
+            make_micron(c);
+            write_table(c, 4095, false, false, 5, linux_bad);
+            if (!single) write_table(c, 4094, true, false, 5, linux_bad);
+            EXPECT(r.probe());
+            c.cut = cut;
+            const int32_t rc = r.request(abi::kNandMarkBad, 200);
+            const bool lost = c.dead;
+            EXPECT((rc == 0) == !lost);
+            EXPECT(r.probe() && r.chip->bad(100) && r.chip->bad(2000) && r.clean());
+            if (lost) continue;
+            EXPECT(cut == 6 && r.chip->bad(200));
+            break;
         }
     }
     { // the mirror cannot be written: the table that is in use stays as it was

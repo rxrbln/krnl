@@ -10,7 +10,7 @@ namespace {
 
 // Linux drivers/mtd/nand/raw/internals.h:18-33
 constexpr uint8_t kToshiba = 0x98, kSamsung = 0xEC, kHynix = 0xAD, kMicron = 0x2C, kSandisk = 0x45, kMacronix = 0xC2;
-constexpr uint8_t kIntel = 0x89, kWinbond = 0xEF, kSpansion = 0x01, kEsmt = 0xC8;
+constexpr uint8_t kIntel = 0x89, kWinbond = 0xEF, kSpansion = 0x01, kEsmt = 0xC8, kSt = 0x20;
 
 uint16_t crc16(const uint8_t* p, uint32_t bytes) {
     uint32_t crc = 0x4F4Eu;
@@ -153,6 +153,14 @@ bool Geometry::plausible() const {
            uint64_t{blocks} * pages_per_block < 1u << 24;
 }
 
+// SLC chips that say nothing get the most that others of them want.
+bool Geometry::served_by(const EccCode& c) const {
+    const bool known = need_strength && need_step;
+    if (!known && bits_per_cell > 1u) return false;
+    const uint32_t bits = known ? need_strength : 4u, step = known ? need_step : 512u;
+    return c.strength >= bits && c.strength * step >= bits * c.step;
+}
+
 const char* maker_name(uint8_t id) {
     switch (id) {
     case kToshiba: return "Toshiba";
@@ -165,6 +173,7 @@ const char* maker_name(uint8_t id) {
     case kWinbond: return "Winbond";
     case kSpansion: return "Spansion";
     case kEsmt: return "ESMT";
+    case kSt: return "ST";
     default: return "unknown maker";
     }
 }

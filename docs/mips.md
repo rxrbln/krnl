@@ -190,7 +190,8 @@ sequences come from the Linux sources named at the constants in `hal/mips/ci20/h
     (`Bbt0`, mirror `1tbB`) and the version in front of the data, U-Boot in the OOB from byte 8, so
     neither finds those of the other. The driver reads both kinds, the newer one of each pair, and
     takes a block that is bad in one as bad. Without a table it reads the markers and keeps the
-    result in memory. `nand markbad` updates each table that exists in its own format.
+    result in memory. `nand markbad` updates each table that exists in its own format; a single one
+    first gets its counterpart in a free one of the four blocks, so that the power can go at any time.
   - The first 8 MiB belong to the boot ROM: eight copies of the SPL, one per 128 pages, each page
     followed by one with its ECC (64 bit per 256 bytes), both scrambled by the NEMC
     (`board/imgtec/ci20/cmd_writespl.c` of U-Boot). These blocks are never written, and what is not

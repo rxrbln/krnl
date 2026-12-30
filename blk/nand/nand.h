@@ -15,6 +15,10 @@ namespace blk::nand {
 
 constexpr uint32_t kSectorBytes = 512u; // of the block view, and of what one bit of PageResult::failed stands for
 
+struct EccCode {
+    uint32_t step, strength, bytes; // data bytes, bits corrected in them, ECC bytes
+};
+
 struct Geometry {
     uint8_t  id[8]{};
     uint32_t id_len = 0;
@@ -29,6 +33,7 @@ struct Geometry {
     uint32_t block_bytes() const { return page_bytes * pages_per_block; }
     uint64_t bytes() const { return uint64_t{block_bytes()} * blocks; }
     bool     plausible() const;
+    bool     served_by(const EccCode& c) const; // corrects as much as the maker asks for
 };
 
 // Parameter pages and ID bytes; false if they do not describe a chip
@@ -40,9 +45,6 @@ bool decode_id(Geometry& g, bool jedec_id);
 void decode_maker(Geometry& g); // what depends on the maker and not on how the chip was identified
 const char* maker_name(uint8_t id);
 
-struct EccCode {
-    uint32_t step, strength, bytes; // data bytes, bits corrected in them, ECC bytes
-};
 constexpr uint8_t kStatusFail = 1u << 0, kStatusReady = 1u << 6, kStatusUnprotected = 1u << 7;
 constexpr int32_t kUncorrectable = -1, kEccTimeout = -2;
 
@@ -153,6 +155,7 @@ private:
     int32_t program_page(const Unlocked&, uint32_t page, uint32_t column, const uint8_t* bytes, uint32_t len);
     bool    add_ecc(uint8_t* page_and_oob);
     int32_t write_table(const Unlocked&, Table& t, const usr::Vec<uint8_t>& content);
+    void    pair_tables(bool in_oob);
 
     static constexpr uint32_t kTableAt = 5u; // of a table with its signature and version in the data
 

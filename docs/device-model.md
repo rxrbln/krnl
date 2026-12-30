@@ -228,7 +228,7 @@ NAND flash without a controller of its own (`blk/nand`) is not a disk: bits go b
 - `/dev/blk<n>.nand` (`include/abi/nand.h`) is for uid 0 only and tells the geometry, the state of the blocks and the stored pages with
   OOB. It is the only way to change the flash: a `NandRequest` erases one block, programs erased pages or marks a block bad. It is refused
   for blocks that are bad, hold the bad block tables or belong to the boot ROM, while the range is held exclusively, and for flash
-  whose layout is not certain. Programmed data is read back.
+  whose layout is not certain or whose ECC corrects less than the chip's maker asks for. Programmed data is read back.
 
 No probe, open or mount programs or erases. The tool `nand` (`info`, `bad`, `dump`, `erase`, `program`, `markbad`) wants `--yes` for the
 latter three.

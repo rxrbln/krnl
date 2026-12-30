@@ -186,7 +186,7 @@ bool Chip::start(const EccCode& code, uint32_t boot_blocks, bool certain) {
     _c.select(true);
     const uint8_t st = status();
     _c.select(false);
-    _writable = certain && !_g.scrambling && !(st & kStatusUnprotected);
+    _writable = certain && !_g.scrambling && !(st & kStatusUnprotected) && _g.served_by(code);
 
     bool found = false;
     if (!find_tables() || !load_tables(&found)) return false;
@@ -491,6 +491,20 @@ int32_t Chip::write_table(const Unlocked& open, Table& t, const usr::Vec<uint8_t
     return read_table(t, back) && __builtin_memcmp(back.data() + head, content.data() + head, bytes - head) == 0 ? abi::kErrOk : abi::kErrIo;
 }
 
+// A single table would be lost if the power went while it is written: its counterpart gets a free block.
+void Chip::pair_tables(bool in_oob) {
+    Table one{};
+    uint32_t n = 0;
+    for (const Table& t : _tables) if (t.in_oob == in_oob) one = t, ++n;
+    for (uint32_t i = 1; i <= kTableBlocks && n == 1u; ++i) {
+        const uint32_t block = _g.blocks - i;
+        bool taken = false;
+        for (const Table& t : _tables) if (t.block == block) taken = true;
+        if (taken || !marked_bad(block, &taken) || taken || !read_raw(block * _g.pages_per_block, _raw.data())) continue;
+        if (zero_bits(_raw.data(), raw_bytes(), _code.strength) <= _code.strength && _tables.push(Table{block, one.version, !one.mirror, in_oob, false})) ++n;
+    }
+}
+
 // In the order of nand_block_markbad_lowlevel(), nand_base.c:530-560. A table keeps what it says of the other blocks.
 int32_t Chip::mark_bad(uint32_t block) {
     if (block < _g.blocks && bad(block)) return abi::kErrOk;
@@ -510,6 +524,7 @@ int32_t Chip::mark_bad(uint32_t block) {
         usr::Vec<uint8_t> content;
         const Table* from = nullptr;
         uint8_t version = 0;
+        pair_tables(in_oob);
         bool any = false;
         for (const Table& t : _tables) {
             if (t.in_oob != in_oob) continue;
