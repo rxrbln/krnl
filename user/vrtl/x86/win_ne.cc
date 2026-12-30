@@ -192,14 +192,16 @@ bool Win::is_ne16(const char* path) {
         ::close(fd);
         return false;
     }
-    uint8_t sig[2]{};
+    uint8_t sig[0x37]{};
     if (::lseek(fd, static_cast<off_t>(ne_off), SEEK_SET) != static_cast<off_t>(ne_off) ||
-        ::read(fd, sig, 2) != 2) {
+        ::read(fd, sig, sizeof(sig)) != static_cast<ssize_t>(sizeof(sig))) {
         ::close(fd);
         return false;
     }
     ::close(fd);
-    return sig[0] == 'N' && sig[1] == 'E';
+    // Phar Lap DOS extenders use an NE header with target OS 0x81.
+    // Run their MZ stub under DOS instead of loading them as Win16.
+    return sig[0] == 'N' && sig[1] == 'E' && sig[0x36] != 0x81u;
 }
 
 uint16_t Win::win16_alloc_seg(uint32_t base, uint32_t limit, bool code) {
