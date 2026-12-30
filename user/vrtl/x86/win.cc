@@ -1571,7 +1571,7 @@ bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force, siz
 
     // A timer interrupt can arrive before the incoming thread finishes
     // the save/restore trampoline. Let it finish before switching again.
-    if (_hw_vmx_svm) {
+    if (_hw_vmx_svm && _threads[_cur_thread].fx_va) {
         const uint32_t stub = _threads[_cur_thread].fx_va + 512u;
         if (regs.rip >= stub && regs.rip < stub + 19u) return false;
     }
@@ -1627,7 +1627,7 @@ bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force, siz
     _api_slice_ticks = 0;
     GuestThread& nxt = _threads[_cur_thread];
     regs = nxt.regs;
-    if (_hw_vmx_svm) {
+    if (_hw_vmx_svm && cur.fx_va && nxt.fx_va) {
         // VmRegs only carries integer state. Switch the guest x87 and SSE
         // state in the vCPU before continuing the incoming thread.
         const uint32_t save = cur.fx_va, restore = nxt.fx_va;
@@ -1637,11 +1637,13 @@ bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force, siz
             0x0f, 0xae, 0x0d, 0, 0, 0, 0, // fxrstor [restore]
             0xe9, 0, 0, 0, 0,             // jmp original EIP
         };
-        memcpy(gptr(code, sizeof(stub)), stub, sizeof(stub));
-        wr32(code + 3u, save);
-        wr32(code + 10u, restore);
-        wr32(code + 15u, static_cast<uint32_t>(regs.rip) - code - sizeof(stub));
-        regs.rip = code;
+        if (uint8_t* p = gptr(code, sizeof(stub))) {
+            memcpy(p, stub, sizeof(stub));
+            wr32(code + 3u, save);
+            wr32(code + 10u, restore);
+            wr32(code + 15u, static_cast<uint32_t>(regs.rip) - code - sizeof(stub));
+            regs.rip = code;
+        }
     }
     regs.fs = {nxt.fs_sel, _fs_attrib, 0x00000FFFu, nxt.teb_va};
     _cb_frames = std::move(nxt.cb_frames);

@@ -1315,32 +1315,37 @@ uint32_t Win::k32_format_message_a(Machine&, abi::x86::VmRegs& regs) {
         uint32_t size = 0;
         const uint32_t va = find_pe_resource(arg(regs, 1), 11u /* RT_MESSAGETABLE */, {}, 1u, {}, size);
         std::string pattern;
+        bool found = false;
         if (va && size >= 4u && gptr(va, size) && rd32(va) <= (size - 4u) / 12u) {
-            for (uint32_t i = 0; i < rd32(va); ++i) {
+            const uint32_t nblocks = rd32(va);
+            for (uint32_t i = 0; i < nblocks; ++i) {
                 const uint32_t block = va + 4u + i * 12u;
                 const uint32_t low = rd32(block);
-                if (id < low || id > rd32(block + 4u)) continue;
+                const uint32_t high = rd32(block + 4u);
+                if (id < low || id > high) continue;
                 uint32_t off = rd32(block + 8u);
                 for (uint32_t n = low; off <= size - 4u; ++n) {
                     const uint32_t len = rd16(va + off);
                     if (len < 4u || len > size - off) break;
                     if (n == id) {
+                        found = true;
                         const uint32_t step = (rd16(va + off + 2u) & 1u) ? 2u : 1u;
                         for (uint32_t j = 4; j + step <= len; j += step) {
                             const uint32_t pos = va + off + j;
-                            const uint16_t ch = step == 2u ? rd16(pos) : *gptr(pos, 1);
+                            const uint16_t ch = step == 2u ? rd16(pos) : rd8(pos);
                             const char c = ch <= 255u ? static_cast<char>(ch) : '?';
                             if (!c) break;
                             pattern += c;
                         }
                         break;
                     }
+                    if (n == high) break;
                     off += len;
                 }
                 break;
             }
         }
-        if (pattern.empty()) {
+        if (!found) {
             set_last_error(317u /* ERROR_MR_MID_NOT_FOUND */);
             return 0;
         }
@@ -4791,7 +4796,14 @@ uint32_t Win::mm_time_kill_event(Machine&, abi::x86::VmRegs& regs) {
 
 uint32_t Win::user_run_limit_us() const {
     // A guest can spin waiting for a worker without ever entering an API.
-    const uint32_t slice = _threads.size() > 1u ? 4000u : 0u;
+    bool other_alive = false;
+    for (size_t i = 0; i < _threads.size(); ++i) {
+        if (i != _cur_thread && _threads[i].alive && !_threads[i].exited) {
+            other_alive = true;
+            break;
+        }
+    }
+    const uint32_t slice = other_alive ? 4000u : 0u;
     if (_mm_timers.empty() || _in_mm_timer || _cur_thread || !_dlg_stack.empty()) return slice;
     const uint32_t now = tick_ms();
     uint32_t delay = 1000u;

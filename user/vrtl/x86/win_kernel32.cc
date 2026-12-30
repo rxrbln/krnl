@@ -321,7 +321,7 @@ uint32_t Win::k32_virtual_protect(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::k32_virtual_query(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t addr = arg(regs, 0), buf = arg(regs, 1), len = arg(regs, 2);
     // A successful query must advance callers walking the address space.
-    if (!buf || len < 28u || addr >= _arena_size) {
+    if (!buf || len < 28u || !gptr(buf, 28u) || addr >= _arena_size) {
         set_last_error(kErrInvalidParam);
         return 0;
     }
@@ -595,9 +595,10 @@ uint32_t Win::k32_device_io_control(Machine& machine, abi::x86::VmRegs& regs) {
         // The legacy packet returns the counter frequency in Hz.
         // VJOY receives the empty packet for absent joystick hardware.
         if (dev->str0 == "vcpu.vxd" && op == 1) {
-            wr32(out + 28, machine.tsc_khz() * 1000u);
+            const uint64_t hz = static_cast<uint64_t>(machine.tsc_khz()) * 1000ull;
+            wr32(out + 28, hz > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(hz));
         }
-        if (count) wr32(count, 108);
+        if (count && gptr(count, 4u)) wr32(count, 108);
         return 1;
     }
     set_last_error(arg(regs, 0) == 0xffffffffu ? 6u /* ERROR_INVALID_HANDLE */ : 1u /* ERROR_INVALID_FUNCTION */);
