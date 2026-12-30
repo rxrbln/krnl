@@ -1537,13 +1537,6 @@ uint32_t Win::dx_dd_enum_display_modes(Machine&, abi::x86::VmRegs& regs) {
         if (fl & kDdsdPixelFormat) fbpp = rd32(filter_va + 72u + 12u);
     }
 
-    struct ModeSpec { uint32_t w, h, bpp; };
-    static constexpr ModeSpec kModes[] = {
-        {320u, 200u, 8u}, {320u, 240u, 8u}, {640u, 400u, 8u},
-        {640u, 480u, 8u}, {640u, 480u, 16u}, {640u, 480u, 32u},
-        {800u, 600u, 8u}, {800u, 600u, 16u}, {800u, 600u, 32u},
-        {1024u, 768u, 16u}, {1024u, 768u, 32u},
-    };
     std::vector<ModeSpec> matched;
     for (const ModeSpec& ms : kModes) {
         if ((fw && ms.w != fw) || (fh && ms.h != fh) || (fbpp && ms.bpp != fbpp)) continue;

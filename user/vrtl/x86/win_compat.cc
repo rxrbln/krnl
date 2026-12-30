@@ -596,6 +596,9 @@ void Win::register_compat() {
     u("LockWindowUpdate",         1, &Win::k32_ret_one);
     u("IsZoomed",                 1, &Win::k32_ret_zero);
     u("MoveWindow",               6, &Win::u32_move_window);
+    u("EnumDisplaySettingsA",     3, &Win::u32_enum_display_settings_a);
+    u("EnumDisplaySettingsW",     3, &Win::u32_enum_display_settings_w);
+    u("ChangeDisplaySettingsW",   2, &Win::u32_change_display_settings_w);
     u("ChangeDisplaySettingsA",   2, &Win::u32_change_display_settings_a);
     u("ReplyMessage",             1, &Win::k32_ret_one);
     u("GetKeyNameTextA",          3, &Win::u32_get_key_name_text_a);
@@ -1890,14 +1893,36 @@ uint32_t Win::gdi_get_current_pos_ex(Machine&, abi::x86::VmRegs& regs) {
     return 1u;
 }
 
-uint32_t Win::u32_change_display_settings_a(Machine&, abi::x86::VmRegs& regs) {
-    const uint32_t dm = arg(regs, 0);
+uint32_t Win::u32_change_display_settings_a(Machine&, abi::x86::VmRegs& r) { return display_settings(r, false, false); }
+uint32_t Win::u32_change_display_settings_w(Machine&, abi::x86::VmRegs& r) { return display_settings(r, true, false); }
+uint32_t Win::u32_enum_display_settings_a(Machine&, abi::x86::VmRegs& r) { return display_settings(r, false, true); }
+uint32_t Win::u32_enum_display_settings_w(Machine&, abi::x86::VmRegs& r) { return display_settings(r, true, true); }
+
+uint32_t Win::display_settings(abi::x86::VmRegs& regs, bool wide, bool enumerate) {
+    const uint32_t dm = arg(regs, enumerate ? 2 : 0);
     const uint32_t flags = arg(regs, 1);
-    if (dm && gptr(dm, 124u) && !(flags & 2u /* CDS_TEST */)) {
-        const uint32_t fields = rd32(dm + 40u); // DEVMODEA.dmFields
-        const uint32_t bpp = rd32(dm + 104u);   // dmBitsPerPel
-        const uint32_t w   = rd32(dm + 108u);   // dmPelsWidth
-        const uint32_t h   = rd32(dm + 112u);   // dmPelsHeight
+    // DEVMODEW widens both the device name and the form name.
+    const uint32_t head = wide ? 64u : 32u, bits = wide ? 168u : 104u;
+    if (enumerate) {
+        if (!dm || !gptr(dm, bits + 20u) || rd16(dm + head + 4u) < bits + 20u) return 0;
+        uint32_t w = _dd_width, h = _dd_height, bpp = _dd_bpp;
+        if (flags < sizeof(kModes) / sizeof(kModes[0])) {
+            w = kModes[flags].w; h = kModes[flags].h; bpp = kModes[flags].bpp;
+        } else if (flags != 0xffffffffu && flags != 0xfffffffeu) return 0;
+        // DM_BITSPERPEL through DM_DISPLAYFREQUENCY.
+        wr32(dm + head + 8u, 0x007c0000u);
+        wr32(dm + bits, bpp);
+        wr32(dm + bits + 4u, w);
+        wr32(dm + bits + 8u, h);
+        wr32(dm + bits + 12u, 0);
+        wr32(dm + bits + 16u, 60);
+        return 1;
+    }
+    if (dm && gptr(dm, bits + 12u) && !(flags & 2u /* CDS_TEST */)) {
+        const uint32_t fields = rd32(dm + head + 8u);
+        const uint32_t bpp = rd32(dm + bits);
+        const uint32_t w = rd32(dm + bits + 4u);
+        const uint32_t h = rd32(dm + bits + 8u);
         if ((fields & 0x00080000u /* DM_PELSWIDTH */) && w >= 320u && w <= 4096u) _dd_width = w;
         if ((fields & 0x00100000u /* DM_PELSHEIGHT */) && h >= 200u && h <= 4096u) _dd_height = h;
         if ((fields & 0x00040000u /* DM_BITSPERPEL */) && (bpp == 8u || bpp == 16u || bpp == 24u || bpp == 32u)) _dd_bpp = bpp;
