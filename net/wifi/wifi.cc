@@ -639,6 +639,7 @@ void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, bool was_encrypt
                 }
                 uint8_t unwrapped[256];
                 if (!crypto::aes_key_unwrap(unwrapped, verify_ptk + 16, kd, (kd_len / 8u) - 1u)) {
+                    crypto::wipe(unwrapped, sizeof(unwrapped));
                     ++s->rx_crypto_err;
                     s->last_error = "gtk_unwrap";
                     return;
@@ -649,6 +650,7 @@ void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, bool was_encrypt
                     s->gtk_id = kid;
                     s->gtk_valid = true;
                 }
+                crypto::wipe(unwrapped, sizeof(unwrapped));
             }
         }
 
@@ -704,6 +706,7 @@ void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, bool was_encrypt
                     unwrapped_ok = true;
                 }
             }
+            crypto::wipe(unwrapped, sizeof(unwrapped));
         } else if (key_ver == kKeyInfoVerHmacMd5 && (kd_len == 16u || kd_len == 32u)) {
             rc4_wpa1_key_decrypt(s->ptk + 16, key_iv, kd, s->gtk, kd_len);
             s->gtk_id = static_cast<uint8_t>((key_info & kKeyInfoIdxMask) >> 4);

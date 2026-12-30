@@ -272,7 +272,8 @@ void send_reset(const Rx& rx, uint16_t lport, uint16_t rport, uint32_t seq, uint
 
 uint32_t free_space(const Conn* c) {
     if (!c->rbuf) return c->want_rcap;
-    return c->released ? c->rcap : c->rcap - c->rlen;
+    if (c->released) return c->rcap;
+    return c->rcap > c->rlen ? c->rcap - c->rlen : 0u;
 }
 
 // The window never shrinks, and grows only by steps worth announcing.
@@ -461,9 +462,16 @@ uint32_t choose_rcap(const Hop& hop) {
 }
 
 bool alloc_recv_buf(Conn* c) {
+    const uint32_t min_need = before(c->rcv, c->adv) ? (c->adv - c->rcv) : 4096u;
+    const uint32_t floor_cap = min_need > 4096u ? min_need : 4096u;
     uint32_t want = c->want_rcap ? c->want_rcap : 32768u;
-    for (; want >= 4096; want /= 2) {
-        if (!(c->rbuf = map(want))) continue;
+    if (want < floor_cap) want = floor_cap;
+    for (; want >= floor_cap; want /= 2) {
+        if (!(c->rbuf = map(want))) {
+            if (want == floor_cap) break;
+            if (want / 2 < floor_cap) want = floor_cap * 2;
+            continue;
+        }
         c->rcap = want;
         return true;
     }
@@ -601,7 +609,11 @@ void data_input(Conn* c, uint32_t seq, const uint8_t* d, uint32_t n, const NicDe
         if (old >= n) return send_ack(c);
         seq += old, d += old, n -= old;
     }
-    const uint32_t room = before(c->rcv, c->adv) ? c->adv - c->rcv : 0;
+    uint32_t room = before(c->rcv, c->adv) ? c->adv - c->rcv : 0;
+    if (!c->released && c->rbuf) {
+        const uint32_t cap_room = c->rcap > c->rlen ? c->rcap - c->rlen : 0u;
+        if (room > cap_room) room = cap_room;
+    }
     const uint32_t off = seq - c->rcv;
     if (off >= room) return send_ack(c);
     if (n > room - off) n = room - off;

@@ -476,7 +476,7 @@ ssize_t recvmsg(int sockfd, msghdr* msg, int flags) {
         if (s->state != Sock::kOpen) return fail(ENOTCONN);
         const size_t want = v.length < kShmSize ? v.length : kShmSize;
         const int32_t r = want ? transfer(abi::OpCode::kRead, s.fd, want, nonblock) : 0;
-        if (r < 0 && r != abi::kErrReset) return fail_status(r);
+        if (r < 0) return fail_status(r);
         if (r > 0) available = static_cast<size_t>(r);
     }
     const size_t n = available < v.length ? available : v.length;

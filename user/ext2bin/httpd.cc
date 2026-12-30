@@ -647,7 +647,7 @@ extern "C" int main(int argc, char** argv) {
                 }
                 Conn& c = g_conns[idx];
                 if (c.state == Conn::kFree) continue;
-                if (re & POLLNVAL) {
+                if ((re & POLLNVAL) || (re & ~(POLLIN | POLLOUT | POLLHUP))) {
                     close_conn(c);
                     continue;
                 }

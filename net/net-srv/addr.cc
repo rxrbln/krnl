@@ -287,6 +287,61 @@ uint32_t csum_add(uint32_t sum, const void* data, size_t n) {
     }
     uint32_t r = (acc & 0xFFFFu) + (acc >> 16);
     r = (r & 0xFFFFu) + (r >> 16);
+#elif defined(__x86_64__)
+    uint64_t acc = 0;
+    if (odd && n) acc += lone(p, false), ++p, --n;
+    if ((reinterpret_cast<uintptr_t>(p) & 2u) && n >= 2) acc += *reinterpret_cast<const Word16*>(p), p += 2, n -= 2;
+    if (n >= 64) {
+        size_t chunks = n >> 6;
+        asm volatile(
+            "clc\n\t"
+            "1:\n\t"
+            "adcq 0(%1), %0\n\t"
+            "adcq 8(%1), %0\n\t"
+            "adcq 16(%1), %0\n\t"
+            "adcq 24(%1), %0\n\t"
+            "adcq 32(%1), %0\n\t"
+            "adcq 40(%1), %0\n\t"
+            "adcq 48(%1), %0\n\t"
+            "adcq 56(%1), %0\n\t"
+            "leaq 64(%1), %1\n\t"
+            "decq %2\n\t"
+            "jnz 1b\n\t"
+            "adcq $0, %0\n\t"
+            : "+r"(acc), "+r"(p), "+r"(chunks)
+            :
+            : "cc", "memory");
+        n &= 63u;
+    }
+    if (n >= 8) {
+        size_t words = n >> 3;
+        asm volatile(
+            "clc\n\t"
+            "1:\n\t"
+            "adcq (%1), %0\n\t"
+            "leaq 8(%1), %1\n\t"
+            "decq %2\n\t"
+            "jnz 1b\n\t"
+            "adcq $0, %0\n\t"
+            : "+r"(acc), "+r"(p), "+r"(words)
+            :
+            : "cc", "memory");
+        n &= 7u;
+    }
+    for (; n >= 2; p += 2, n -= 2) {
+        const uint64_t w = *reinterpret_cast<const Word16*>(p);
+        acc += w;
+        if (acc < w) ++acc;
+    }
+    if (n) {
+        const uint64_t w = lone(p, true);
+        acc += w;
+        if (acc < w) ++acc;
+    }
+    uint32_t r = static_cast<uint32_t>(acc) + static_cast<uint32_t>(acc >> 32);
+    if (r < static_cast<uint32_t>(acc)) ++r;
+    r = (r & 0xFFFFu) + (r >> 16);
+    r = (r & 0xFFFFu) + (r >> 16);
 #else
     uint64_t acc = 0;
     if (odd && n) acc += lone(p, false), ++p, --n;

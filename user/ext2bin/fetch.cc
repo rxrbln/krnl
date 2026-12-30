@@ -11,20 +11,26 @@
 
 namespace {
 
-uint32_t parse_ipv4(const char* s) {
+bool parse_ipv4(const char* s, uint32_t* out) {
+    if (!s || !*s) return false;
     uint32_t parts[4] = {0, 0, 0, 0};
-    int idx = 0;
-    for (const char* p = s; *p != '\0' && idx < 4; ++p) {
+    int idx = 0, digits = 0;
+    for (const char* p = s; *p != '\0'; ++p) {
         if (*p == '.') {
+            if (digits == 0 || idx >= 3) return false;
             ++idx;
+            digits = 0;
         } else if (*p >= '0' && *p <= '9') {
             parts[idx] = parts[idx] * 10u + static_cast<uint32_t>(*p - '0');
+            if (parts[idx] > 255u) return false;
+            ++digits;
         } else {
-            break;
+            return false;
         }
     }
-    return ((parts[0] & 0xFFu) << 24) | ((parts[1] & 0xFFu) << 16) |
-           ((parts[2] & 0xFFu) << 8) | (parts[3] & 0xFFu);
+    if (idx != 3 || digits == 0) return false;
+    *out = (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3];
+    return true;
 }
 
 bool safe_http_token(const char* s) {
@@ -122,7 +128,13 @@ extern "C" int main(int argc, char** argv) {
     sin.sin_family = AF_INET;
     sin.sin_port = abi::cpu_to_be16(static_cast<uint16_t>(port));
     if (dns_resolve(host, &sin.sin_addr.s_addr) != 0) {
-        sin.sin_addr.s_addr = abi::cpu_to_be32(parse_ipv4(host));
+        uint32_t ip = 0;
+        if (!parse_ipv4(host, &ip)) {
+            close(s);
+            fprintf(stderr, "fetch: could not resolve host '%s'\n", host);
+            return 6;
+        }
+        sin.sin_addr.s_addr = abi::cpu_to_be32(ip);
     }
     if (connect(s, reinterpret_cast<const struct sockaddr*>(&sin), sizeof(sin)) != 0) {
         close(s);

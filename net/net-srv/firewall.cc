@@ -416,7 +416,8 @@ int32_t fw_load(const char* text, size_t n, Text& why) {
     }
     g_set.stateful = set.stateful;
     g_firewall = any;
-    track_limit(ram_bytes() / 64);
+    const uint64_t ram = ram_bytes();
+    track_limit(ram ? ram / 64u : (4ULL << 20));
     track_clear((!any || !set.stateful) && !g_nat);
     return abi::kErrOk;
 }

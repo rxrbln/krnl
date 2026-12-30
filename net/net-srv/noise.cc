@@ -80,6 +80,13 @@ bool Chain::open(uint8_t* out, const uint8_t key[kKey], const uint8_t* p, size_t
     return true;
 }
 
+bool Replay::check(uint64_t counter) const {
+    if (counter >= next_) return true;
+    if (next_ - 1 - counter > kReplayBits - kWord) return false;
+    const uint64_t word = counter / kWord;
+    return (seen_[word % kWords] & (1u << (counter % kWord))) == 0u;
+}
+
 bool Replay::take(uint64_t counter) {
     const uint64_t word = counter / kWord;
     if (counter >= next_) {
@@ -116,7 +123,7 @@ bool Session::open(uint8_t* out, const uint8_t* msg, size_t n) {
     if (n < kDataHeader + kTag) return false;
     uint8_t nonce[12];
     const uint64_t counter = rd_le64(msg + 8);
-    if (counter >= kRejectAfterMessages) return false;
+    if (counter >= kRejectAfterMessages || !replay.check(counter)) return false;
     data_nonce(nonce, counter);
     return crypto::aead_open(out, recv, nonce, nullptr, 0, msg + kDataHeader, n - kDataHeader) && replay.take(counter);
 }

@@ -94,6 +94,11 @@ bool route_add(const Ip& dst, uint8_t prefix, const Ip& via, Iface* ifc, uint32_
         r = n;
         return true;
     }
+    if (origin == Origin::kRouter) {
+        size_t ra_routes = 0;
+        for (const Route& r : g_routes) if (r.ifc == ifc && r.origin == Origin::kRouter) ++ra_routes;
+        if (ra_routes >= 16u) return false;
+    }
     return g_routes.push(n);
 }
 

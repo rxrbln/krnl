@@ -679,8 +679,8 @@ bool e1000_rx_pop(NicDev* self, const volatile uint8_t** frame_out, uint32_t* le
             ++d->base.rx_reposted;
             continue;
         }
-        // TCPCS (bit 5) set with neither TCPE (bit 5) nor IPE (bit 6) error means L4 checksum verified by HW.
-        d->base.rx_csum_ok = ((st & (1u << 5)) != 0u) && ((err & 0x60u) == 0u);
+        // TCPCS (bit 5) set with IXSM (bit 2) clear and neither TCPE (bit 5) nor IPE (bit 6) error.
+        d->base.rx_csum_ok = ((st & (1u << 5)) != 0u) && ((st & (1u << 2)) == 0u) && ((err & 0x60u) == 0u);
         *frame_out = reinterpret_cast<const volatile uint8_t*>(d->rx_pkt_va + static_cast<uintptr_t>(idx) * kBufStride);
         *len_out = raw_len;
         *token_out = idx;

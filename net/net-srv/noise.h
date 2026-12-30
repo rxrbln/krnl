@@ -40,6 +40,7 @@ struct Chain { // chaining key and hash of a handshake
 
 class Replay { // window of received counters (RFC 6479)
 public:
+    bool check(uint64_t counter) const; // non-mutating replay pre-check before AEAD
     bool take(uint64_t counter); // false if it was seen or is too old
 private:
     static constexpr uint64_t kWord = 32, kWords = kReplayBits / kWord;
@@ -99,6 +100,7 @@ struct Macs { // of messages to a peer
     uint8_t mac1_key[kKey]{}, cookie_key[kKey]{}, last[kMac]{}, cookie[kMac]{};
     bool sent = false, have_cookie = false;
     uint32_t cookie_at = 0;
+    ~Macs() { crypto::wipe(this, sizeof(*this)); }
     void meet(const uint8_t peer[kKey]);
     void seal(uint8_t* msg, size_t n, uint32_t now);
     [[nodiscard]] bool take_cookie(const uint8_t* msg, uint32_t now);
@@ -108,6 +110,7 @@ struct CookieJar { // for the proof that a sender receives at its address
     uint8_t secret[kKey]{};
     uint32_t made = 0;
     bool valid = false;
+    ~CookieJar() { crypto::wipe(this, sizeof(*this)); }
     bool stale(uint32_t now) const { return !valid || now - made >= kCookieMs; }
     void renew(const uint8_t random[kKey], uint32_t now);
     static bool mac1_ok(const Identity& me, const uint8_t* msg, size_t n);

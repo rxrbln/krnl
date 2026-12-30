@@ -24,6 +24,11 @@ public:
         wipe(pad, sizeof(pad));
     }
 
+    ~Hmac() {
+        wipe(&inner_, sizeof(inner_));
+        wipe(&outer_, sizeof(outer_));
+    }
+
     Hmac& update(const void* data, size_t len) {
         inner_.update(data, len);
         return *this;

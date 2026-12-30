@@ -101,14 +101,23 @@ void router_advert(const Rx& rx, const uint8_t* m, size_t len) {
             }
             if (!(o[3] & 0x40u) || bits != 64) continue;
             const Ip addr = ndp_eui64(prefix, ifc->mac);
-            if (!valid) iface_del_addr(ifc, addr);
-            else if (iface_add_addr(ifc, addr, 128, Origin::kRouter, valid)) ifc->slaac = true;
+            if (!valid) {
+                iface_del_addr(ifc, addr);
+            } else {
+                size_t ra_addrs = 0;
+                bool exists = false;
+                for (const auto& a : ifc->addrs) {
+                    if (a.ip == addr) exists = true;
+                    if (a.origin == Origin::kRouter) ++ra_addrs;
+                }
+                if ((exists || ra_addrs < 16u) && iface_add_addr(ifc, addr, 128, Origin::kRouter, valid)) ifc->slaac = true;
+            }
         } else if (o[0] == kOptDns && ol >= 24 && rd_be32(o + 4)) {
             if (!dns_seen) // replaces RA-learned IPv6 servers without clobbering DHCPv6 DNS
                 for (size_t i = ifc->dns.size(); i-- > 0;)
                     if (!ifc->dns[i].v4() && !dhcp6_has_dns(ifc, ifc->dns[i])) ifc->dns[i] = ifc->dns.back(), ifc->dns.pop();
             dns_seen = true;
-            for (size_t k = 8; k + 16 <= ol; k += 16) {
+            for (size_t k = 8; k + 16 <= ol && ifc->dns.size() < 8u; k += 16) {
                 const Ip s = ip_from(o + k, false);
                 bool dup = false;
                 for (const Ip& x : ifc->dns) if (x == s) { dup = true; break; }

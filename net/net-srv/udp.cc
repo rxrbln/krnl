@@ -179,12 +179,13 @@ void udp_input(const Rx& rx, const uint8_t* d, size_t len) {
     Udp* best = nullptr;
     int score = -1;
     bool found = false;
-    for (size_t i = 0; i < g_socks.size(); ++i) {
+    for (size_t i = g_socks.size(); i-- > 0;) {
+        if (i >= g_socks.size()) i = g_socks.size() - 1;
         Udp* u = g_socks[i];
         if (u->lport != dport || (u->ifc && !rx.ifc->loopback() && u->ifc != rx.ifc)) continue;
         if (u->records && u->local.v4() != rx.src.v4()) continue;
         if (u->connected && (u->rport != sport || !(u->remote == rx.src))) continue;
-        if (rx.group) { // every listener gets a copy
+        if (rx.group) { // every listener gets a copy (reverse iter safe if sink closes socket)
             if (u->local.any() || iface_of(u->local) == rx.ifc) found = true, deliver(u, rx, sport, d + kHdr, ulen - kHdr);
             continue;
         }
