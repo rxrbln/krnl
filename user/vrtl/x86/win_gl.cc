@@ -4,6 +4,9 @@
 
 #include "win.h"
 
+#include <type_traits>
+#include <utility>
+
 #include "GL/gl.h"
 #include "common/math.h"
 #include "libc/stdio.h"
@@ -15,7 +18,7 @@ namespace {
 
 bool legacy_gl_exports() {
     const char* value = ::getenv("VRTL_WIN_GL_LEGACY");
-    return value && value[0] == '1';
+    return value && value[0] == '1' && !value[1];
 }
 
 inline float u2f(uint32_t u) {
@@ -420,6 +423,75 @@ void Win::present_ddraw_via_gl(const uint32_t* argb_pixels, uint32_t w, uint32_t
 // Registration: gdi32 pixel format + opengl32.dll + glu32.dll
 // ============================================================================
 
+namespace {
+
+// Win32 stdcall passes narrow scalars in a full slot and doubles in two.
+template<class R, class... Args>
+constexpr unsigned gl_slots(R (*)(Args...)) {
+    return (0u + ... + (std::is_pointer_v<Args> || sizeof(Args) <= 4 ? 1u : 2u));
+}
+
+template<class T>
+T gl_scalar(const Win& win, const abi::x86::VmRegs& regs, unsigned slot) {
+    static_assert(!std::is_pointer_v<T>);
+    if constexpr (std::is_same_v<T, GLdouble>) return darg(win, regs, slot);
+    else if constexpr (std::is_same_v<T, GLfloat>) return farg(win, regs, slot);
+    else return static_cast<T>(win.arg(regs, slot));
+}
+
+template<class R, class... Args, size_t... I>
+uint32_t gl_scalars(const Win& win, const abi::x86::VmRegs& regs, R (*fn)(Args...), std::index_sequence<I...>) {
+    constexpr unsigned widths[] = { (std::is_pointer_v<Args> || sizeof(Args) <= 4 ? 1u : 2u)..., 0u };
+    auto slot = [&](size_t i) {
+        unsigned offset = 0;
+        for (size_t j = 0; j < i; ++j) offset += widths[j];
+        return offset;
+    };
+    if constexpr (std::is_void_v<R>) {
+        fn(gl_scalar<Args>(win, regs, slot(I))...);
+        return 0;
+    } else {
+        return static_cast<uint32_t>(fn(gl_scalar<Args>(win, regs, slot(I))...));
+    }
+}
+
+template<unsigned N, class R, class... Args>
+uint32_t gl_invoke(const Win& win, const abi::x86::VmRegs& regs, R (*fn)(Args...)) {
+    if constexpr (N == 0) {
+        return gl_scalars(win, regs, fn, std::index_sequence_for<Args...>{});
+    } else {
+        // These APIs consume one vector immediately, or two for glRect*v.
+        // Copy first so even unaligned guest doubles are safe.
+        auto vectors = [&]<class T, class... Rest>(void (*call)(const T*, Rest...)) {
+            static_assert(sizeof...(Rest) <= 1);
+            T data[1 + sizeof...(Rest)][N];
+            for (unsigned i = 0; i <= sizeof...(Rest); ++i) {
+                const uint32_t addr = win.arg(regs, i);
+                const auto* src = addr ? win.gptr(addr, sizeof(data[i])) : nullptr;
+                if (!src) return;
+                memcpy(data[i], src, sizeof(data[i]));
+            }
+            if constexpr (sizeof...(Rest)) call(data[0], data[1]);
+            else call(data[0]);
+        };
+        vectors(fn);
+        return 0;
+    }
+}
+
+} // namespace
+
+template<auto Fn, unsigned Components>
+uint32_t Win::gl_forward(Machine&, abi::x86::VmRegs& regs) {
+    if (!_gl_active) return 0;
+    gl_ring_flush();
+    return gl_invoke<Components>(*this, regs, Fn);
+}
+
+uint32_t Win::wgl_create_layer_context(Machine& machine, abi::x86::VmRegs& regs) {
+    return arg(regs, 1) == 0 ? wgl_create_context(machine, regs) : 0u;
+}
+
 void Win::register_gl() {
     // GDI32 OpenGL pixel format & buffer swap APIs
     auto g = [&](const char* name, uint8_t n, ApiFn fn) { register_api("gdi32.dll", name, 0, n, fn); };
@@ -431,55 +503,169 @@ void Win::register_gl() {
 
     // opengl32.dll (WGL + OpenGL 1.1..1.5 + ARB extensions; arg_count = number of 32-bit stack slots!)
     auto o = [&](const char* name, uint8_t slots, ApiFn fn) { register_api("opengl32.dll", name, 0, slots, fn); };
-    // Some clients resolve the entire OpenGL 1.1 export table before creating a context.
+    // The vector forms take guest pointers, each exactly one 32-bit slot.
+#define GL_SCALAR(fn) o(#fn, gl_slots(fn), &Win::gl_forward<fn>)
+#define GL_VECTOR(fn, n) o(#fn, gl_slots(fn), &Win::gl_forward<fn, n>)
+    GL_SCALAR(glAccum);
+    GL_SCALAR(glClearAccum);
+    GL_SCALAR(glClearIndex);
+    GL_SCALAR(glColor3b);
+    GL_VECTOR(glColor3bv, 3);
+    GL_SCALAR(glColor3d);
+    GL_VECTOR(glColor3dv, 3);
+    GL_SCALAR(glColor3i);
+    GL_VECTOR(glColor3iv, 3);
+    GL_SCALAR(glColor3s);
+    GL_VECTOR(glColor3sv, 3);
+    GL_SCALAR(glColor3ui);
+    GL_VECTOR(glColor3uiv, 3);
+    GL_SCALAR(glColor3us);
+    GL_VECTOR(glColor3usv, 3);
+    GL_SCALAR(glColor4b);
+    GL_VECTOR(glColor4bv, 4);
+    GL_SCALAR(glColor4d);
+    GL_VECTOR(glColor4dv, 4);
+    GL_SCALAR(glColor4i);
+    GL_VECTOR(glColor4iv, 4);
+    GL_SCALAR(glColor4s);
+    GL_VECTOR(glColor4sv, 4);
+    GL_SCALAR(glColor4ui);
+    GL_VECTOR(glColor4uiv, 4);
+    GL_SCALAR(glColor4us);
+    GL_VECTOR(glColor4usv, 4);
+    GL_SCALAR(glCopyPixels);
+    GL_SCALAR(glCopyTexImage1D);
+    GL_SCALAR(glCopyTexSubImage1D);
+    GL_SCALAR(glEdgeFlag);
+    GL_VECTOR(glEdgeFlagv, 1);
+    GL_SCALAR(glEvalCoord1d);
+    GL_VECTOR(glEvalCoord1dv, 1);
+    GL_SCALAR(glEvalCoord1f);
+    GL_VECTOR(glEvalCoord1fv, 1);
+    GL_SCALAR(glEvalCoord2d);
+    GL_VECTOR(glEvalCoord2dv, 2);
+    GL_SCALAR(glEvalCoord2f);
+    GL_VECTOR(glEvalCoord2fv, 2);
+    GL_SCALAR(glEvalMesh1);
+    GL_SCALAR(glEvalMesh2);
+    GL_SCALAR(glEvalPoint1);
+    GL_SCALAR(glEvalPoint2);
+    GL_SCALAR(glIndexMask);
+    GL_SCALAR(glIndexd);
+    GL_VECTOR(glIndexdv, 1);
+    GL_SCALAR(glIndexf);
+    GL_VECTOR(glIndexfv, 1);
+    GL_SCALAR(glIndexi);
+    GL_VECTOR(glIndexiv, 1);
+    GL_SCALAR(glIndexs);
+    GL_VECTOR(glIndexsv, 1);
+    GL_SCALAR(glIndexub);
+    GL_VECTOR(glIndexubv, 1);
+    GL_SCALAR(glInitNames);
+    GL_SCALAR(glIsList);
+    GL_SCALAR(glLineStipple);
+    GL_SCALAR(glLoadName);
+    GL_SCALAR(glLogicOp);
+    GL_SCALAR(glMapGrid1d);
+    GL_SCALAR(glMapGrid1f);
+    GL_SCALAR(glMapGrid2d);
+    GL_SCALAR(glMapGrid2f);
+    GL_SCALAR(glNormal3b);
+    GL_VECTOR(glNormal3bv, 3);
+    GL_VECTOR(glNormal3dv, 3);
+    GL_SCALAR(glNormal3i);
+    GL_VECTOR(glNormal3iv, 3);
+    GL_SCALAR(glNormal3s);
+    GL_VECTOR(glNormal3sv, 3);
+    GL_SCALAR(glPassThrough);
+    o("glPixelStoref", 2, &Win::gl_pixel_storef);
+    GL_SCALAR(glPixelTransferf);
+    GL_SCALAR(glPixelTransferi);
+    GL_SCALAR(glPixelZoom);
+    GL_SCALAR(glPopName);
+    GL_SCALAR(glPushName);
+    GL_SCALAR(glRasterPos2d);
+    GL_VECTOR(glRasterPos2dv, 2);
+    GL_VECTOR(glRasterPos2fv, 2);
+    GL_VECTOR(glRasterPos2iv, 2);
+    GL_SCALAR(glRasterPos2s);
+    GL_VECTOR(glRasterPos2sv, 2);
+    GL_SCALAR(glRasterPos3d);
+    GL_VECTOR(glRasterPos3dv, 3);
+    GL_SCALAR(glRasterPos3f);
+    GL_VECTOR(glRasterPos3fv, 3);
+    GL_SCALAR(glRasterPos3i);
+    GL_VECTOR(glRasterPos3iv, 3);
+    GL_SCALAR(glRasterPos3s);
+    GL_VECTOR(glRasterPos3sv, 3);
+    GL_SCALAR(glRasterPos4d);
+    GL_VECTOR(glRasterPos4dv, 4);
+    GL_SCALAR(glRasterPos4f);
+    GL_VECTOR(glRasterPos4fv, 4);
+    GL_SCALAR(glRasterPos4i);
+    GL_VECTOR(glRasterPos4iv, 4);
+    GL_SCALAR(glRasterPos4s);
+    GL_VECTOR(glRasterPos4sv, 4);
+    GL_SCALAR(glRectd);
+    GL_VECTOR(glRectdv, 2);
+    GL_VECTOR(glRectfv, 2);
+    GL_SCALAR(glRecti);
+    GL_VECTOR(glRectiv, 2);
+    GL_SCALAR(glRects);
+    GL_VECTOR(glRectsv, 2);
+    GL_SCALAR(glRenderMode);
+    GL_SCALAR(glTexCoord1d);
+    GL_VECTOR(glTexCoord1dv, 1);
+    GL_VECTOR(glTexCoord1fv, 1);
+    GL_SCALAR(glTexCoord1i);
+    GL_VECTOR(glTexCoord1iv, 1);
+    GL_SCALAR(glTexCoord1s);
+    GL_VECTOR(glTexCoord1sv, 1);
+    GL_SCALAR(glTexCoord2i);
+    GL_VECTOR(glTexCoord2iv, 2);
+    GL_SCALAR(glTexCoord2s);
+    GL_VECTOR(glTexCoord2sv, 2);
+    GL_SCALAR(glTexCoord3d);
+    GL_VECTOR(glTexCoord3dv, 3);
+    GL_SCALAR(glTexCoord3f);
+    GL_VECTOR(glTexCoord3fv, 3);
+    GL_SCALAR(glTexCoord3i);
+    GL_VECTOR(glTexCoord3iv, 3);
+    GL_SCALAR(glTexCoord3s);
+    GL_VECTOR(glTexCoord3sv, 3);
+    GL_SCALAR(glTexCoord4d);
+    GL_VECTOR(glTexCoord4dv, 4);
+    GL_SCALAR(glTexCoord4f);
+    GL_VECTOR(glTexCoord4fv, 4);
+    GL_SCALAR(glTexCoord4i);
+    GL_VECTOR(glTexCoord4iv, 4);
+    GL_SCALAR(glTexCoord4s);
+    GL_VECTOR(glTexCoord4sv, 4);
+    GL_SCALAR(glTexGend);
+    GL_SCALAR(glTexGenf);
+    GL_SCALAR(glTexGeni);
+    GL_VECTOR(glVertex2dv, 2);
+    GL_VECTOR(glVertex2iv, 2);
+    GL_SCALAR(glVertex2s);
+    GL_VECTOR(glVertex2sv, 2);
+    GL_VECTOR(glVertex3iv, 3);
+    GL_SCALAR(glVertex3s);
+    GL_VECTOR(glVertex3sv, 3);
+    GL_SCALAR(glVertex4d);
+    GL_VECTOR(glVertex4dv, 4);
+    GL_SCALAR(glVertex4i);
+    GL_VECTOR(glVertex4iv, 4);
+    GL_SCALAR(glVertex4s);
+    GL_VECTOR(glVertex4sv, 4);
+#undef GL_VECTOR
+#undef GL_SCALAR
+
+    // Legacy importers may probe all of OpenGL 1.1. Do not forward retained
+    // pointers or variable-length buffers without validating guest storage.
     static constexpr struct { const char* name; uint8_t slots; } optional[] = {
-        {"glAccum", 2},
         {"glAreTexturesResident", 3},
         {"glBitmap", 7},
-        {"glClearAccum", 4},
-        {"glClearIndex", 1},
-        {"glColor3b", 3},
-        {"glColor3bv", 1},
-        {"glColor3d", 6},
-        {"glColor3dv", 1},
-        {"glColor3i", 3},
-        {"glColor3iv", 1},
-        {"glColor3s", 3},
-        {"glColor3sv", 1},
-        {"glColor3ui", 3},
-        {"glColor3uiv", 1},
-        {"glColor3us", 3},
-        {"glColor3usv", 1},
-        {"glColor4b", 4},
-        {"glColor4bv", 1},
-        {"glColor4d", 8},
-        {"glColor4dv", 1},
-        {"glColor4i", 4},
-        {"glColor4iv", 1},
-        {"glColor4s", 4},
-        {"glColor4sv", 1},
-        {"glColor4ui", 4},
-        {"glColor4uiv", 1},
-        {"glColor4us", 4},
-        {"glColor4usv", 1},
-        {"glCopyPixels", 5},
-        {"glCopyTexImage1D", 7},
-        {"glCopyTexSubImage1D", 6},
-        {"glEdgeFlag", 1},
         {"glEdgeFlagPointer", 2},
-        {"glEdgeFlagv", 1},
-        {"glEvalCoord1d", 2},
-        {"glEvalCoord1dv", 1},
-        {"glEvalCoord1f", 1},
-        {"glEvalCoord1fv", 1},
-        {"glEvalCoord2d", 4},
-        {"glEvalCoord2dv", 1},
-        {"glEvalCoord2f", 2},
-        {"glEvalCoord2fv", 1},
-        {"glEvalMesh1", 3},
-        {"glEvalMesh2", 5},
-        {"glEvalPoint1", 1},
-        {"glEvalPoint2", 2},
         {"glFeedbackBuffer", 3},
         {"glGetClipPlane", 2},
         {"glGetLightfv", 3},
@@ -504,141 +690,33 @@ void Win::register_gl() {
         {"glGetTexLevelParameteriv", 4},
         {"glGetTexParameterfv", 3},
         {"glGetTexParameteriv", 3},
-        {"glIndexMask", 1},
         {"glIndexPointer", 3},
-        {"glIndexd", 2},
-        {"glIndexdv", 1},
-        {"glIndexf", 1},
-        {"glIndexfv", 1},
-        {"glIndexi", 1},
-        {"glIndexiv", 1},
-        {"glIndexs", 1},
-        {"glIndexsv", 1},
-        {"glIndexub", 1},
-        {"glIndexubv", 1},
-        {"glInitNames", 0},
         {"glInterleavedArrays", 3},
-        {"glIsList", 1},
         {"glLightModeliv", 2},
         {"glLightiv", 3},
-        {"glLineStipple", 2},
-        {"glLoadName", 1},
-        {"glLogicOp", 1},
         {"glMap1d", 8},
         {"glMap1f", 6},
         {"glMap2d", 14},
         {"glMap2f", 10},
-        {"glMapGrid1d", 5},
-        {"glMapGrid1f", 3},
-        {"glMapGrid2d", 10},
-        {"glMapGrid2f", 6},
         {"glMaterialiv", 3},
-        {"glNormal3b", 3},
-        {"glNormal3bv", 1},
-        {"glNormal3dv", 1},
-        {"glNormal3i", 3},
-        {"glNormal3iv", 1},
-        {"glNormal3s", 3},
-        {"glNormal3sv", 1},
-        {"glPassThrough", 1},
         {"glPixelMapfv", 3},
         {"glPixelMapuiv", 3},
         {"glPixelMapusv", 3},
-        {"glPixelStoref", 2},
-        {"glPixelTransferf", 2},
-        {"glPixelTransferi", 2},
-        {"glPixelZoom", 2},
         {"glPolygonStipple", 1},
-        {"glPopName", 0},
         {"glPrioritizeTextures", 3},
-        {"glPushName", 1},
-        {"glRasterPos2d", 4},
-        {"glRasterPos2dv", 1},
-        {"glRasterPos2fv", 1},
-        {"glRasterPos2iv", 1},
-        {"glRasterPos2s", 2},
-        {"glRasterPos2sv", 1},
-        {"glRasterPos3d", 6},
-        {"glRasterPos3dv", 1},
-        {"glRasterPos3f", 3},
-        {"glRasterPos3fv", 1},
-        {"glRasterPos3i", 3},
-        {"glRasterPos3iv", 1},
-        {"glRasterPos3s", 3},
-        {"glRasterPos3sv", 1},
-        {"glRasterPos4d", 8},
-        {"glRasterPos4dv", 1},
-        {"glRasterPos4f", 4},
-        {"glRasterPos4fv", 1},
-        {"glRasterPos4i", 4},
-        {"glRasterPos4iv", 1},
-        {"glRasterPos4s", 4},
-        {"glRasterPos4sv", 1},
-        {"glRectd", 8},
-        {"glRectdv", 2},
-        {"glRectfv", 2},
-        {"glRecti", 4},
-        {"glRectiv", 2},
-        {"glRects", 4},
-        {"glRectsv", 2},
-        {"glRenderMode", 1},
         {"glSelectBuffer", 2},
-        {"glTexCoord1d", 2},
-        {"glTexCoord1dv", 1},
-        {"glTexCoord1fv", 1},
-        {"glTexCoord1i", 1},
-        {"glTexCoord1iv", 1},
-        {"glTexCoord1s", 1},
-        {"glTexCoord1sv", 1},
-        {"glTexCoord2i", 2},
-        {"glTexCoord2iv", 1},
-        {"glTexCoord2s", 2},
-        {"glTexCoord2sv", 1},
-        {"glTexCoord3d", 6},
-        {"glTexCoord3dv", 1},
-        {"glTexCoord3f", 3},
-        {"glTexCoord3fv", 1},
-        {"glTexCoord3i", 3},
-        {"glTexCoord3iv", 1},
-        {"glTexCoord3s", 3},
-        {"glTexCoord3sv", 1},
-        {"glTexCoord4d", 8},
-        {"glTexCoord4dv", 1},
-        {"glTexCoord4f", 4},
-        {"glTexCoord4fv", 1},
-        {"glTexCoord4i", 4},
-        {"glTexCoord4iv", 1},
-        {"glTexCoord4s", 4},
-        {"glTexCoord4sv", 1},
         {"glTexEnviv", 3},
-        {"glTexGend", 4},
         {"glTexGendv", 3},
-        {"glTexGenf", 3},
         {"glTexGenfv", 3},
-        {"glTexGeni", 3},
         {"glTexGeniv", 3},
         {"glTexImage1D", 8},
         {"glTexParameteriv", 3},
         {"glTexSubImage1D", 7},
-        {"glVertex2dv", 1},
-        {"glVertex2iv", 1},
-        {"glVertex2s", 2},
-        {"glVertex2sv", 1},
-        {"glVertex3iv", 1},
-        {"glVertex3s", 3},
-        {"glVertex3sv", 1},
-        {"glVertex4d", 8},
-        {"glVertex4dv", 1},
-        {"glVertex4i", 4},
-        {"glVertex4iv", 1},
-        {"glVertex4s", 4},
-        {"glVertex4sv", 1},
     };
-    // Opt in only for loaders that require these names without calling them.
     if (legacy_gl_exports()) {
         for (const auto& api : optional) o(api.name, api.slots, &Win::gl_unsupported);
-        o("wglCreateLayerContext", 2, &Win::k32_ret_zero);
     }
+    o("wglCreateLayerContext",   2, &Win::wgl_create_layer_context);
     o("wglCreateContext",        1, &Win::wgl_create_context);
     o("wglDeleteContext",        1, &Win::wgl_delete_context);
     o("wglMakeCurrent",          2, &Win::wgl_make_current);
@@ -968,12 +1046,24 @@ uint32_t Win::gl_get_string(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active) gl_ring_flush();
     const char* s = _gl_active ? reinterpret_cast<const char*>(glGetString(name)) : nullptr;
     std::string str = s ? std::string(s) : "";
-    if (name == GL_EXTENSIONS) {
+    if (name == GL_EXTENSIONS && legacy_gl_exports()) {
+        // Legacy clients use small fixed buffers. Only expose extensions
+        // supported by both the host and the Win32 bridge.
+        std::string filtered;
+        for (size_t pos = 0; pos < str.size();) {
+            const size_t end = str.find(' ', pos);
+            const auto token = str.substr(pos, end - pos);
+            if (token == "GL_EXT_bgra" || token == "GL_ARB_multitexture" || token == "GL_EXT_compiled_vertex_array") {
+                if (!filtered.empty()) filtered += " ";
+                filtered += token;
+            }
+            if (end == std::string::npos) break;
+            pos = end + 1;
+        }
+        str = filtered;
+    } else if (name == GL_EXTENSIONS) {
         if (str.find("GL_ARB_multitexture") == std::string::npos) str += " GL_ARB_multitexture";
         if (str.find("GL_EXT_compiled_vertex_array") == std::string::npos) str += " GL_EXT_compiled_vertex_array";
-        // Legacy clients copy this string into a fixed-size buffer. Avoid
-        // advertising the host's modern extensions through the 1.1 bridge.
-        if (legacy_gl_exports()) str = "GL_EXT_bgra GL_ARB_multitexture";
     } else if (str.empty()) {
         if (name == GL_VENDOR) str = "krnl";
         else if (name == GL_RENDERER) str = _gl_active ? glGetDriverName() : "krnl libGL";
@@ -1851,9 +1941,18 @@ uint32_t Win::gl_tex_envfv(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active) if (const uint8_t* ptr = gptr(arg(regs, 2), n * 4u)) { gl_ring_flush(); GLfloat v[4]{}; memcpy(v, ptr, n * 4u); glTexEnvfv(arg(regs, 0), p, v); }
     return 0u;
 }
+uint32_t Win::gl_pixel_storef(Machine&, abi::x86::VmRegs& regs) {
+    const float v = farg(*this, regs, 1);
+    if (!(v >= -2147483648.0f && v < 2147483648.0f)) return 0;
+    return gl_pixel_store(arg(regs, 0), static_cast<GLint>(v < 0.0f ? v - 0.5f : v + 0.5f));
+}
+
 uint32_t Win::gl_pixel_storei(Machine&, abi::x86::VmRegs& regs) {
-    const GLenum pname = arg(regs, 0);
-    const GLint param = static_cast<GLint>(arg(regs, 1));
+    return gl_pixel_store(arg(regs, 0), static_cast<GLint>(arg(regs, 1)));
+}
+
+// Keep both entry points in sync with the bounds checks on guest image transfers.
+uint32_t Win::gl_pixel_store(uint32_t pname, int32_t param) {
     if (pname == 0x806Bu /* GL_PACK_SKIP_IMAGES */ || pname == 0x806Cu /* GL_PACK_IMAGE_HEIGHT */ ||
         pname == 0x806Du /* GL_UNPACK_SKIP_IMAGES */ || pname == 0x806Eu /* GL_UNPACK_IMAGE_HEIGHT */) {
         return 0u;
