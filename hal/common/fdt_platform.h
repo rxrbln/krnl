@@ -493,6 +493,7 @@ inline constexpr CompatMap kPlatformCompatTable[] = {
     {"apple,t8132-pmp",               abi::kPlatformApplePmp},
     {"apple,t8122-pmp",               abi::kPlatformApplePmp},
     {"apple,pmp",                     abi::kPlatformApplePmp},
+    {"krnl,bus-nand",                 abi::kPlatformBusNand},
 };
 
 // Match in Devicetree `compatible` list order (most-specific first), optionally returning the matched string.

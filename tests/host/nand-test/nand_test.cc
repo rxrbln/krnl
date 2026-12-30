@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -9,6 +10,8 @@
 #include <random>
 
 #include "blk-srv/partitions.h"
+#include "common/bch.h"
+#include "drivers/flash_parts.h"
 #include "drivers/ingenic-nand/ingenic_nand.h"
 #include "model.h"
 #include "nand/nand_disk.h"
@@ -18,6 +21,7 @@ void* malloc(size_t n) { return std::malloc(n); }
 void  free(void* p) { std::free(p); }
 void* realloc(void* p, size_t n) { return std::realloc(p, n); }
 void  init_heap(abi::IoRing*) {}
+bool  str_eq(const char* a, const char* b) { return !strcmp(a, b); }
 } // namespace usr
 
 namespace {
@@ -69,7 +73,7 @@ Bytes thrice(const Bytes& p) {
     for (int i = 0; i < 3; ++i) all.insert(all.end(), p.begin(), p.end());
     return all;
 }
-Bytes onfi_page(const model::Chip& c, uint8_t ecc, uint8_t modes) {
+Bytes onfi_page(const model::Chip& c, uint8_t ecc, uint8_t modes, uint8_t cells = 2) {
     Bytes p(256);
     memcpy(p.data(), "ONFI", 4);
     put16(&p[4], 0x7E), put16(&p[6], 0x40 | (ecc == 0xFF ? 0x80 : 0)), put16(&p[8], 0x3F);
@@ -77,7 +81,7 @@ Bytes onfi_page(const model::Chip& c, uint8_t ecc, uint8_t modes) {
     memcpy(&p[32], "MICRON      MT29F64G08CBABAWP   ", 32);
     p[64] = 0x2C;
     put32(&p[80], c.page_bytes), put16(&p[84], c.oob_bytes), put32(&p[92], c.pages_per_block), put32(&p[96], c.blocks);
-    p[100] = 1, p[101] = 0x23, p[102] = 2, p[112] = ecc, p[166 + 14] = modes;
+    p[100] = 1, p[101] = 0x23, p[102] = cells, p[112] = ecc, p[166 + 14] = modes;
     put16(&p[254], crc16(p.data(), 254));
     return p;
 }
@@ -132,6 +136,7 @@ void write_spl(model::Chip& c, uint32_t copy) {
 
 // The driver on a board
 struct Rig {
+    static constexpr FixedPart kAll{"all", 0, 0};
     model::Board board;
     ingenic::Controller<model::Board> controller{board};
     std::unique_ptr<nand::Chip> chip;
@@ -144,8 +149,9 @@ struct Rig {
         chip = std::make_unique<nand::Chip>(controller);
         if (!chip->identify()) return false;
         const nand::Geometry& g = chip->geometry();
-        if (!chip->start(ingenic::kCode, ingenic::kBootBytes / g.block_bytes(), ingenic::layout_certain(g))) return false;
+        if (!chip->start(controller, ingenic::kBootBytes / g.block_bytes(), ingenic::layout_certain(g))) return false;
         disk.init(*chip, "test-nand");
+        disk.fixed_parts = &kAll, disk.fixed_part_count = 1;
         g_log.clear();
         disk.describe(g_ring);
         return true;
@@ -156,7 +162,7 @@ struct Rig {
     int32_t request(uint32_t op, uint32_t first, uint32_t count = 1, Bytes data = {}, uint32_t magic = abi::kNandRequestMagic) {
         const abi::NandRequest req{magic, op, first, count};
         uint64_t lo = 0, n = 0;
-        const int32_t r = disk.flash->check(&disk, req, static_cast<uint32_t>(data.size()), &lo, &n);
+        const int32_t r = check_flash_change(&disk, req, static_cast<uint32_t>(data.size()), &lo, &n);
         if (r != 0) return r;
         const int32_t w = disk.flash->change(&disk, g_ring, req, reinterpret_cast<const char*>(data.data()));
         EXPECT(!board.chip.wp_high);
@@ -168,6 +174,50 @@ struct Rig {
     }
     bool untouched() const { return !board.chip.programs && !board.chip.erases && !board.chip.refused && !board.wp_released; }
 };
+
+// A code by the engine's model
+struct ModelEcc final : nand::Ecc {
+    explicit ModelEcc(const nand::EccCode& c) : Ecc(c) {}
+    int32_t correct(uint8_t*, const uint8_t*) override { return nand::kUncorrectable; }
+    bool calculate(const uint8_t* data, uint8_t* ecc) override { return model::Board::code(code.strength, code.step).encode(data, ecc), true; }
+};
+
+// A chip on a bus without a controller, and SLC chips of 1 Gbit with their ID bytes and the ECC that their parameter pages ask for
+struct PlainBus final : nand::Controller {
+    model::Chip chip;
+    bool wp = false; // the board can pull WP# low
+    void command(uint8_t c) override {
+        if (c == 0xEF) chip.begin_features();
+        chip.now += 100, chip.command(c);
+    }
+    void address(uint8_t a) override { chip.now += 100, chip.address(a); }
+    void read(uint8_t* out, uint32_t n) override { while (n--) chip.now += 100, *out++ = chip.read(); }
+    void write(const uint8_t* in, uint32_t n) override { while (n--) chip.now += 100, chip.write(*in++); }
+    void delay_ns(uint32_t ns) override { chip.now += ns; }
+    bool wait_ready(uint32_t ms) override {
+        for (uint32_t i = 0; i < ms * 1000u; ++i, chip.now += 1000) if (chip.read() & nand::kStatusReady) return true;
+        return false;
+    }
+    bool protect(bool on) override { return wp ? chip.wp_high = !on, chip.wp_at = chip.now, true : true; }
+    bool has_protect() const override { return wp; }
+};
+struct SlcChip {
+    const char* maker;
+    Bytes id;
+    uint8_t ecc; // 0: no parameter page
+};
+const SlcChip kSlc[] = {
+    {"ST", {0x20, 0xF1, 0x80, 0x1D, 0x20, 0xF1, 0x80, 0x1D}, 0},
+    {"Micron", {0x2C, 0xF1, 0x80, 0x95, 0x02, 0x2C, 0xF1, 0x80}, 4},
+    {"Winbond", {0xEF, 0xF1, 0x00, 0x95, 0x00, 0xEF, 0xF1, 0x00}, 1},
+    {"Spansion", {0x01, 0xF1, 0x00, 0x1D, 0x01, 0xF1, 0x00, 0x1D}, 1},
+};
+void make_slc(model::Chip& c, const SlcChip& kind) {
+    c.page_bytes = 2048, c.oob_bytes = 64, c.pages_per_block = 64, c.blocks = 1024;
+    c.id = kind.id;
+    c.wp_high = true;
+    if (kind.ecc) c.onfi_id = {'O', 'N', 'F', 'I'}, c.parameters = thrice(onfi_page(c, kind.ecc, 0, 1));
+}
 
 // --- Tests ---
 
@@ -198,6 +248,44 @@ void test_bch() {
             EXPECT(ok == r.decode(word.data(), &word[n], b) && (!ok || a == b));
         }
     }
+}
+
+// `known`: the ECC that U-Boot 2021.07 (init_bch(13, T, 0) with the mask of its nand_bch.c) has for two steps
+template <uint32_t T> void test_soft_bch(const std::vector<Bytes>& known, double wrongly) {
+    const usr::bch::Code<T>& code = usr::bch::kCode<T>;
+    const uint32_t bits = 4096u + 13u * T;
+    Bytes step(512), ecc(code.kBytes);
+    const auto flipped = [&](Bytes& s, Bytes& e, uint32_t count) {
+        for (const uint32_t b : distinct(count, bits)) (b < 4096u ? s[b / 8u] : e[(b - 4096u) / 8u]) ^= static_cast<uint8_t>(0x80u >> b % 8u);
+    };
+    code.encode(step.data(), ecc.data());
+    EXPECT(ecc == known[0]);
+    for (uint32_t i = 0; i < 512; ++i) step[i] = static_cast<uint8_t>(i * 37u + (i >> 8));
+    code.encode(step.data(), ecc.data());
+    EXPECT(ecc == known[1]);
+    for (uint32_t round = 0; round < 60; ++round) {
+        for (uint32_t errors = 0; errors <= T; ++errors) {
+            step = round % 4u ? noise(512) : Bytes(512, 0xFF); // an erased step is as good as any other
+            code.encode(step.data(), ecc.data());
+            if (round % 4u == 0) EXPECT(ecc == Bytes(code.kBytes, 0xFF));
+            Bytes s = step, e = ecc;
+            flipped(s, e, errors);
+            for (uint32_t b = bits; b < 4096u + code.kBytes * 8u; ++b) e.back() ^= static_cast<uint8_t>(0x80u >> b % 8u); // not of the code
+            EXPECT(code.correct(s.data(), e.data()) == static_cast<int32_t>(errors) && s == step);
+        }
+    }
+    uint32_t taken = 0;
+    bool kept = true;
+    constexpr uint32_t kTrials = 20000;
+    for (uint32_t i = 0; i < kTrials; ++i) {
+        Bytes s = step, e = ecc;
+        flipped(s, e, T + 1u + i % 4u);
+        const Bytes before = s;
+        if (code.correct(s.data(), e.data()) >= 0) ++taken;
+        else kept = kept && s == before;
+    }
+    printf("BCH-%u: %.3f %% of the steps with more errors are taken for corrected\n", T, 100.0 * taken / kTrials);
+    EXPECT(kept && taken <= wrongly * kTrials);
 }
 
 void test_identify() {
@@ -261,7 +349,8 @@ void test_identify() {
             c.page(300 * 64 + page)[2048] = 0;
             nand::Chip chip(r.controller);
             EXPECT(chip.identify() && is(chip.geometry(), 2048, 64, 64, 1024));
-            EXPECT(chip.start(nand::EccCode{512, 4, 7}, 0, true) && chip.writable() && chip.bad(300) && chip.bad_blocks() == 1);
+            ModelEcc ecc({512, 4, 7});
+            EXPECT(chip.start(ecc, 0, true) && chip.writable() && chip.bad(300) && chip.bad_blocks() == 1);
             EXPECT(chip.erase(300) == abi::kErrPerm && r.clean() && !c.erases);
         }
     }
@@ -270,7 +359,8 @@ void test_identify() {
         Rig r;
         make_micron(r.board.chip, need);
         nand::Chip chip(r.controller);
-        EXPECT(chip.identify() && chip.start(code, 0, true) && (chip.writable() || chip.erase(200) == abi::kErrPerm) && r.clean() && r.untouched());
+        ModelEcc ecc(code);
+        EXPECT(chip.identify() && chip.start(ecc, 0, true) && (chip.writable() || chip.erase(200) == abi::kErrPerm) && r.clean() && r.untouched());
         return chip.writable();
     };
     EXPECT(writable(12, ingenic::kCode) && !writable(13, ingenic::kCode) && !writable(40, ingenic::kCode));
@@ -279,6 +369,68 @@ void test_identify() {
     // nothing there, and one that never gets ready
     EXPECT(!geometry([](model::Chip& c) { c.dead = true; }).page_bytes);
     EXPECT(!geometry([](model::Chip& c) { make_micron(c), c.stuck = true; }).page_bytes);
+}
+
+void test_soft_ecc() {
+    for (const SlcChip& kind : kSlc) {
+        PlainBus bus;
+        make_slc(bus.chip, kind);
+        nand::Chip chip(bus);
+        EXPECT(chip.identify() && !strcmp(nand::maker_name(chip.geometry().id[0]), kind.maker));
+        nand::Ecc* const ecc = nand::soft_ecc(chip.geometry());
+        EXPECT(ecc && ecc->code.strength == 4 && ecc->code.bytes == 7 && chip.start(*ecc, 0, true) && chip.writable() && !chip.bad_blocks());
+        Bytes data = noise(2048);
+        EXPECT(chip.program(640, data.data(), false) == 0 && bus.chip.programs == 1);
+        const Bytes& raw = bus.chip.page(640);
+        EXPECT(std::equal(data.begin(), data.end(), raw.begin()) && std::count(raw.begin() + 2048, raw.begin() + 2084, 0xFF) == 36);
+        for (uint32_t i = 0; i < 4; ++i) {
+            uint8_t e[7];
+            usr::bch::kCode<4>.encode(&data[i * 512u], e);
+            EXPECT(!memcmp(e, &raw[2084 + i * 7u], 7));
+        }
+        // 1 to 4 wrong bits in the steps, then a fifth one in the last
+        const auto flip = [&](uint32_t step, uint32_t count) {
+            for (const uint32_t b : distinct(count, 4096u + 52u)) bus.chip.flips[640].push_back({b < 4096u ? step * 4096u + b : (2084u + step * 7u) * 8u + ((b - 4096u) ^ 7u), 0});
+        };
+        for (uint32_t step = 0; step < 4; ++step) flip(step, step + 1u);
+        nand::PageResult r;
+        (void)chip.read(0, r); // no longer the last page
+        const uint8_t* got = chip.read(640, r);
+        EXPECT(got && r.ok && !r.failed && r.corrected == 10 && r.worst == 4 && !memcmp(got, data.data(), 2048));
+        bus.chip.flips[640].clear();
+        flip(3, 5);
+        (void)chip.read(0, r);
+        EXPECT(chip.read(640, r) && r.failed == 8);
+        EXPECT(chip.erase(10) == 0 && chip.mark_bad(11) == 0 && chip.bad(11));
+        EXPECT(bus.chip.fault.empty());
+    }
+    // the ECC of the chip was turned on by a boot loader; and one that cannot be turned off
+    for (const bool stays : {false, true}) {
+        PlainBus bus;
+        make_slc(bus.chip, kSlc[1]);
+        bus.chip.own_ecc = true, bus.chip.own_ecc_stays = stays;
+        nand::Chip chip(bus);
+        EXPECT(chip.identify() && chip.start(*nand::soft_ecc(chip.geometry()), 0, true) && bus.chip.own_ecc == stays);
+        const Bytes data = noise(2048);
+        EXPECT(chip.program(64, data.data(), false) == (stays ? abi::kErrPerm : 0) && chip.erase(3) == (stays ? abi::kErrPerm : 0));
+        EXPECT(bus.chip.programs == !stays && bus.chip.erases == !stays && bus.chip.fault.empty());
+    }
+    { // a board that says it has WP# under control, while it is high
+        PlainBus bus;
+        make_slc(bus.chip, kSlc[2]);
+        nand::Chip chip(bus);
+        bus.wp = true;
+        EXPECT(chip.identify());
+        bus.chip.wp_high = true;
+        EXPECT(chip.start(*nand::soft_ecc(chip.geometry()), 0, true) && !chip.writable());
+    }
+    nand::Geometry g;
+    g.need_strength = 8, g.need_step = 512;
+    EXPECT(nand::soft_ecc(g) && nand::soft_ecc(g)->code.bytes == 13);
+    g.need_step = 1024; // could all be in one half
+    EXPECT(nand::soft_ecc(g) && nand::soft_ecc(g)->code.strength == 8);
+    g.need_strength = 24;
+    EXPECT(!nand::soft_ecc(g));
 }
 
 void test_read() {
@@ -297,6 +449,7 @@ void test_read() {
     abi::NandInfo info;
     EXPECT(r.disk.flash->read(&r.disk, g_ring, abi::kNandInfoAt, reinterpret_cast<char*>(&info), sizeof(info)) == sizeof(info));
     EXPECT(info.corrected_bits == 108 && !info.failed_sectors && info.ecc_offset == 112 && info.boot_blocks == 4 && info.flags == 3);
+    EXPECT(info.worst_step == 24 && info.worst_page == first + 1);
     // one step past the limit: its two sectors fail and the others do not
     flip_in_step(c, first + 2, 5, 25);
     EXPECT(!r.sectors((first + 2) * 16u, got));
@@ -574,7 +727,15 @@ void test_partitions() {
     EXPECT(!strcmp(read_partitions(&r.disk, g_ring, &parts), "fixed") && parts.size() == 2);
     EXPECT(parts[1].number == 2 && parts[1].start == 16384 && parts[1].count == (uint64_t{8} << 30) / 512 - 16384 && !strcmp(parts[1].label, "rest"));
     EXPECT(!r.disk.write_sector && !r.disk.discard && r.disk.sectors == (uint64_t{8} << 30) / 512);
-    EXPECT(r.clean() && r.untouched());
+    // block 8 has the sectors from 32768 on, page 2048 the first of them; the boot ROM's blocks end there
+    constexpr FixedPart kSplit[] = {{"spl", 0, 32768, true}, {"a", 32768, 4096}, {"b", 36864, 0, true}};
+    r.disk.fixed_parts = kSplit;
+    EXPECT(r.request(abi::kNandErase, 7) == abi::kErrPerm && r.request(abi::kNandErase, 9) == abi::kErrPerm && r.untouched());
+    EXPECT(r.request(abi::kNandProgram, 2304, 1, Bytes(8192)) == abi::kErrPerm && r.request(abi::kNandMarkBad, 9) == abi::kErrPerm && r.untouched());
+    r.disk.fixed_part_count = 0;
+    EXPECT(r.request(abi::kNandErase, 8) == abi::kErrPerm && r.clean() && r.untouched());
+    r.disk.fixed_part_count = 3;
+    EXPECT(r.request(abi::kNandErase, 8) == abi::kErrOk && r.clean());
 }
 
 } // namespace
@@ -582,7 +743,12 @@ void test_partitions() {
 int main() {
     usr::g_klog_sink = [](const char* t, size_t n) { g_log.append(t, n).push_back('\n'); };
     test_bch();
+    // of all words 4148^4 / 4! / 2^52 = 0.27 % are within 4 bits of one of the code, with 8 bits 1e-7
+    test_soft_bch<4>({{0x28, 0x13, 0xcc, 0x39, 0x96, 0xac, 0x7f}, {0x9e, 0x2a, 0x62, 0x9b, 0xbc, 0xff, 0xbf}}, 0.005);
+    test_soft_bch<8>({{0xef, 0x51, 0x2e, 0x09, 0xed, 0x93, 0x9a, 0xc2, 0x97, 0x79, 0xe5, 0x24, 0xb5},
+                      {0xf7, 0xf6, 0x6b, 0x0c, 0x6f, 0xe6, 0x50, 0x3a, 0x0f, 0xf3, 0x04, 0x38, 0x81}}, 0.0001);
     test_identify();
+    test_soft_ecc();
     test_read();
     test_read_retry();
     test_tables();

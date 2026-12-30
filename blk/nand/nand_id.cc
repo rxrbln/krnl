@@ -161,6 +161,9 @@ bool Geometry::served_by(const EccCode& c) const {
     return c.strength >= bits && c.strength * step >= bits * c.step;
 }
 
+// READ ID of Micron's SLC chips, the highest bit of the fifth byte
+bool Geometry::own_ecc_on() const { return id[0] == kMicron && bits_per_cell == 1u && id_len >= 5u && id[4] >> 7; }
+
 const char* maker_name(uint8_t id) {
     switch (id) {
     case kToshiba: return "Toshiba";

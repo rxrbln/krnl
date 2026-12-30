@@ -77,15 +77,16 @@ struct TapeOps {
 // Raw flash behind a read-only disk: what /dev/blk<n>.nand passes on (abi/nand.h). Results are byte counts or abi::kErr*.
 struct FlashOps {
     int32_t (*read)(BlkDev* self, abi::IoRing& ring, uint64_t at, char* buf, uint32_t len);
-    // Whether the request, with so many bytes behind it, is allowed, and the sectors that it changes
+    // Whether the chip takes the request, with so many bytes behind it, and the sectors that it changes (flash_parts.h)
     int32_t (*check)(BlkDev* self, const abi::NandRequest& req, uint32_t len, uint64_t* first, uint64_t* count);
     int32_t (*change)(BlkDev* self, abi::IoRing& ring, const abi::NandRequest& req, const char* data);
 };
 
 // Of a flash whose layout is known by the board and not by a table on it
 struct FixedPart {
-    const char* label;
-    uint64_t    start, count; // sectors; a count of 0 goes to the end
+    char     label[24];
+    uint64_t start, count; // sectors; a count of 0 goes to the end
+    bool     read_only = false;
 };
 
 struct BlkDev {
@@ -226,6 +227,7 @@ BlkDev* probe_dw_mmc(abi::IoRing& ring, const abi::PlatformDevInfo& info);
 BlkDev* probe_bcm_sdhost(abi::IoRing& ring, const abi::PlatformDevInfo& info);
 BlkDev* probe_ingenic_mmc(abi::IoRing& ring, const abi::PlatformDevInfo& info, uint32_t index);
 BlkDev* probe_ingenic_nand(abi::IoRing& ring, const abi::PlatformDevInfo& info, uint32_t index);
+BlkDev* probe_bus_nand(abi::IoRing& ring, const abi::PlatformDevInfo& info, uint32_t index);
 BlkDev* probe_sdhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_blk_ipc(abi::IoRing& ring);
 BlkDev* probe_virtio_blk_mmio(abi::IoRing& ring, uintptr_t mmio_va, const abi::PciDevInfo& pinfo);

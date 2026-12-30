@@ -9,6 +9,9 @@
 
 namespace blk::nand {
 
+// Why there is no disk, and the ID bytes
+void log_failed(abi::IoRing& ring, const char* driver, const char* why, const Geometry& g);
+
 // Sector n is where it is in the flash: a bad block is not skipped. Its sectors, and those that the ECC cannot correct,
 // fail to read.
 class Disk : public BlkDev {

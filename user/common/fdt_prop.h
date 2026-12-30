@@ -40,6 +40,13 @@ inline bool dt_prop_u32(abi::IoRing& ring, uint32_t dev, const char* name, uint3
     return true;
 }
 
+// The node itself as a directory, "/dev/dt/...", with a NUL behind it
+inline bool dt_node_path(abi::IoRing& ring, uint32_t dev, Vec<char>& out) {
+    Vec<uint8_t> path;
+    if (dt_prop(ring, dev, "/", path) <= 0) return false;
+    return out.append("/dev/dt", 7) && out.append(reinterpret_cast<const char*>(path.data()), path.size()) && out.push('\0');
+}
+
 // Entry `entry` of phandle list `prop`; cells_name ("#gpio-cells", "#clock-cells") or null for plain phandles.
 inline int32_t dt_phandle(abi::IoRing& ring, uint32_t dev, const char* prop, const char* cells_name, uint32_t entry,
                           abi::DtPhandleTarget& target, Vec<uint32_t>& cells) {

@@ -475,6 +475,10 @@ void test_request(const Tree& t, const hal::fdt::FdtView& fdt) {
     Out o = request(fdt, t.dc, false, "vendor,head", 0, 8);
     EXPECT(o.rc == 4 && abi::rd_be32(o.buf.data()) == 1 && o.buf[4] == 0xEE);
     EXPECT(request(fdt, t.dc, false, "vendor,enabled", 0, 0).rc == 0);
+    EXPECT(request(fdt, t.dc, false, "/", 0, 0).rc == 15 && request(fdt, t.dc, false, "/", 0, 14).rc == abi::kErrTooBig);
+    o = request(fdt, t.dc, false, "/", 0, 15);
+    EXPECT(o.rc == 15 && std::string(o.buf.begin(), o.buf.end()) == "/soc/dc@4200000");
+    EXPECT(request(fdt, t.root, false, "/", 0, 1).buf[0] == '/' && request(fdt, t.dc + 4, false, "/", 0, 0).rc == abi::kErrNotImpl);
     EXPECT(request(fdt, t.dc, false, "vendor,absent", 0, 0).rc == abi::kErrNoEnt);
     EXPECT(request(fdt, t.dc + 4, false, "reg", 0, 0).rc == abi::kErrNotImpl);
     EXPECT(request(fdt, t.dc, false, "vendor,head\0x"s, 0, 0).rc == abi::kErrInval);

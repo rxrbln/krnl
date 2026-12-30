@@ -45,7 +45,7 @@ In `krnl`, the kernel + HAL layer only **enumerates buses** and **enforces least
   - `tests/host/agp-gart` runs every chipset entry against a register model of its family with the accesses Linux makes, and checks that each case fails with the ops of every other entry; also the negotiation, the table and directory rules, the nForce IORR saves with a CPU that refuses a write, the rule of who reaches an aperture (sealed tables: nobody) and the x86 cache choice. `tasktest super` tests the refusals: callers that do not own the device, devices without AGP, shared memory the caller has not pinned, and actions without an enabled GART. Rows marked unverified have not run on hardware yet.
 - **Platform / Non-PCI Buses (`/dev/bus`):** Exports non-PCI hardware (e.g., VirtIO-MMIO on `riscv64`/`aarch64`, console UARTs, SGI MACE/IOC3) using the same uniform discovery model.
 - **Boot device tree (`BootInfo::platform_blob`, `/dev/dt`):** the HAL passes a flattened device tree when the platform has one: the firmware's FDT, or the Open Firmware tree flattened at boot. On ppc32 and ppc64 mac99 `hal/common/ofw_claim.h` flattens it into memory it claims from Open Firmware (right after the kernel when free, else any range outside the kernel and the low pages, below 128 MiB on ppc32), doubling the buffer from 64 KiB until the tree fits or no claim succeeds, rather than cutting the tree. The shared flattener `hal/common/ofw_fdt.h` keeps every node and property complete and needs nothing but the buffer: values at their `getproplen` size, string table and node stack growing in the buffer; a tree that does not fit gives no blob. The HAL then keeps the blob right behind the kernel image and starts usable memory after it, or passes none when it does not fit. ppc64 does this first in `hal_main`. On ppc32 `start.S` leaves Open Firmware before `hal_main`, so it calls `hal_prom_init` (`hal/ppc/mac99/prom_init.cc`) first, still at the load address under Open Firmware: built position independent, its GOT moved to the load address around the call, no calls outside the file and no absolute addresses outside the GOT (the build checks both); `hal_main` moves the blob behind the relocated kernel before it clears the page table. Other ppc32 Open Firmware machines can use the same path. sun4m (Sun PROM v2, no claim among its node operations) still flattens into a fixed 32 KiB buffer, so a larger tree gives no blob there.
-- **Platform devices (`kDevMapPlatform`, `include/abi/platform.h`):** the HAL's boot table, by index. `abi::PlatformDevInfo` maps the first reg entry and gives its physical address in `mmio_phys`, so a driver tells instances of one block apart (Tegra display controller A at 0x54200000 from B at 0x54240000). A device found in the Devicetree keeps its node: `kDevMapDtProp` reads any property of it raw, `kDevMapDtPhandle` resolves an entry of a phandle list such as `clocks` or `nvidia,hpd-gpio` to the first reg address, kind and platform index of the target plus the specifier cells. Both need the capability that maps the device and return no mapping of a target. Devices of static tables and boots without a Devicetree answer `kErrNotImpl`. `user/common/fdt_prop.h` wraps them with dynamically sized buffers.
+- **Platform devices (`kDevMapPlatform`, `include/abi/platform.h`):** the HAL's boot table, by index. `abi::PlatformDevInfo` maps the first reg entry and gives its physical address in `mmio_phys`, so a driver tells instances of one block apart (Tegra display controller A at 0x54200000 from B at 0x54240000). A device found in the Devicetree keeps its node: `kDevMapDtProp` reads any property of it raw, `kDevMapDtPhandle` resolves an entry of a phandle list such as `clocks` or `nvidia,hpd-gpio` to the first reg address, kind and platform index of the target plus the specifier cells. The property name `/` gives the path of the node, so its subnodes can be read below `/dev/dt`. Both need the capability that maps the device and return no mapping of a target. Devices of static tables and boots without a Devicetree answer `kErrNotImpl`. `user/common/fdt_prop.h` wraps them with dynamically sized buffers.
 
 ### The files of `/dev`
 
@@ -224,11 +224,22 @@ NAND flash without a controller of its own (`blk/nand`) is not a disk: bits go b
 
 - `/dev/blk<n>` and its partitions, which the board defines (`FixedPart`, scheme `fixed`), are read only: an open for writing gets
   `EPERM`. The errors of the data are corrected. A sector lies where it is in the flash: bad blocks are not skipped, their sectors and
-  those the ECC cannot correct give `EIO`.
+  those the ECC cannot correct give `EIO`. The partitions are the `fixed-partitions` below the chip in the devicetree
+  (`blk/drivers/flash_parts.h`), of the CI20 a table in its driver.
 - `/dev/blk<n>.nand` (`include/abi/nand.h`) is for uid 0 only and tells the geometry, the state of the blocks and the stored pages with
   OOB. It is the only way to change the flash: a `NandRequest` erases one block, programs erased pages or marks a block bad. It is refused
   for blocks that are bad, hold the bad block tables or belong to the boot ROM, while the range is held exclusively, and for flash
   whose layout is not certain or whose ECC corrects less than the chip's maker asks for. Programmed data is read back.
+- What a request changes has to lie in one partition that is not `read-only`. So without partitions nothing can be changed, nor can
+  what is between them, and a table with an entry that makes no sense counts as none.
+
+The ECC is that of the controller where other software of the board uses it (`ingenic-nand`), otherwise a BCH code in software
+(`nand::soft_ecc`): 4 or 8 bits per 512 bytes, as the chip asks for, its 7 or 13 bytes for each step at the end of the OOB, all as
+U-Boot's software BCH has it. A chip that needs less gets the same, and an ECC of the chip itself (Micron) is turned off.
+
+`bus-nand` drives a chip on a memory bus whose address lines are its CLE and ALE (compatible `krnl,bus-nand`). `reg` is the window with
+the data at its start, `command-offset` and `address-offset` are the other two places in it; `reg-io-width = <2>` is for a bus of 16
+bits with the chip on the lower eight. Ready comes from the status of the chip. The loader sets the timing of the bus.
 
 No probe, open or mount programs or erases. The tool `nand` (`info`, `bad`, `dump`, `erase`, `program`, `markbad`) wants `--yes` for the
 latter three.

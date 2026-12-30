@@ -4,8 +4,8 @@
 
 #include "abi/ingenic_nand.h"
 #include "common/fdt_prop.h"
-#include "common/klog.h"
 #include "drivers/ingenic-nand/ingenic_nand.h"
+#include "nand/delay.h"
 #include "nand/nand_disk.h"
 
 namespace blk {
@@ -31,7 +31,7 @@ public:
         _bch = reinterpret_cast<volatile uint8_t*>(static_cast<uintptr_t>(bch.mmio_va));
         _index = index;
         _irq.claim(_ring, info.irq);
-        return calibrate();
+        return _delay.calibrate(_ring, [this] { (void)nemc_r(ingenic::kNfcsr); });
     }
 
     uint8_t  nand_r8(uint32_t off) { return _nand[off]; }
@@ -43,9 +43,7 @@ public:
     void     bch_w8(uint32_t off, uint8_t v) { _bch[off] = v; }
 
     // Uncached accesses keep their order, and each read takes its time.
-    void delay_ns(uint32_t ns) {
-        for (uint32_t n = ns * _reads_per_ms / 1'000'000u + 2u; n; --n) (void)nemc_r(ingenic::kNfcsr);
-    }
+    void delay_ns(uint32_t ns) { _delay.wait_ns(ns, [this] { (void)nemc_r(ingenic::kNfcsr); }); }
 
     // The level of R/B#, which may be from before the command: it only tells when to look.
     template <class Done> bool wait_ready(uint32_t ms, Done done) { return wait_done(_ring, &_irq, ms, done); }
@@ -65,26 +63,11 @@ private:
     static uint32_t r32(volatile uint8_t* p) { return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(p)); }
     static void w32(volatile uint8_t* p, uint32_t v) { *reinterpret_cast<volatile uint32_t*>(p) = abi::cpu_to_le32(v); }
 
-    // The fastest of some rounds, as others may run in between
-    bool calibrate() {
-        for (uint32_t round = 0; round < 8u; ++round) {
-            const uint64_t start = usr::clock_us(_ring);
-            uint32_t reads = 0;
-            uint64_t us = 0;
-            while (start && us < 100u && reads < 1'000'000u) {
-                for (uint32_t i = 0; i < 200u; ++i, ++reads) (void)nemc_r(ingenic::kNfcsr);
-                us = usr::clock_us(_ring) - start;
-            }
-            const uint32_t rate = us ? static_cast<uint32_t>(uint64_t{reads} * 1250u / us) : 0u; // and a quarter to be safe
-            if (rate > _reads_per_ms) _reads_per_ms = rate;
-        }
-        return _reads_per_ms != 0;
-    }
-
     abi::IoRing& _ring;
     IrqLine _irq;
+    nand::Delay _delay;
     volatile uint8_t *_nand = nullptr, *_nemc = nullptr, *_bch = nullptr;
-    uint32_t _index = 0, _reads_per_ms = 0;
+    uint32_t _index = 0;
 };
 
 struct Nand : nand::Disk {
@@ -102,15 +85,11 @@ BlkDev* probe_ingenic_nand(abi::IoRing& ring, const abi::PlatformDevInfo& info, 
     auto* n = new (mem) Nand(ring);
     const char* failed = nullptr;
     if (!n->io.map(info, index)) failed = "no registers or clock";
-    if (!failed && !n->chip.identify()) failed = "no chip that is known, ID";
+    if (!failed && !n->chip.identify()) failed = "no chip that is known";
     const nand::Geometry& g = n->chip.geometry();
-    if (!failed && !n->chip.start(ingenic::kCode, ingenic::kBootBytes / g.block_bytes(), ingenic::layout_certain(g))) failed = "cannot read the chip, ID";
+    if (!failed && !n->chip.start(n->controller, ingenic::kBootBytes / g.block_bytes(), ingenic::layout_certain(g))) failed = "cannot read the chip";
     if (failed) {
-        {
-            usr::KlogLine log(ring);
-            log.s("ingenic-nand: ").s(failed);
-            for (const uint8_t b : g.id) log.s(" ").x(b, 2);
-        }
+        nand::log_failed(ring, "ingenic-nand", failed, g);
         usr::destroy(n);
         return nullptr;
     }

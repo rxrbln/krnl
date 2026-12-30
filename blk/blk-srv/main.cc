@@ -34,6 +34,7 @@ KRNL_MATCH_DT("dw-mmc");
 #include "common/sort.h"
 #include "crypto/wipe.h"
 #include "drivers/blk_drv.h"
+#include "drivers/flash_parts.h"
 #include "blk-srv/tape_stream.h"
 #include "usr/usr.h"
 
@@ -1232,7 +1233,7 @@ int32_t handle_flash(const Disk& d, const abi::IpcMsg& msg) {
     if (op != abi::OpCode::kWrite || msg.file_offset != abi::kNandRequest || msg.len < sizeof(req)) return abi::kErrInval;
     __builtin_memcpy(&req, data, sizeof(req));
     uint64_t first = 0, count = 0;
-    int32_t r = d.dev->flash->check(d.dev, req, msg.len - static_cast<uint32_t>(sizeof(req)), &first, &count);
+    int32_t r = blk::check_flash_change(d.dev, req, msg.len - static_cast<uint32_t>(sizeof(req)), &first, &count);
     if (r != abi::kErrOk) return r;
     const int32_t hold = g_opens.claim(d.number, first, first + count, true);
     if (hold < 0) return hold;

@@ -166,6 +166,16 @@ int32_t dt_request(const FdtView& fdt, uint32_t node, bool phandle, const char* 
     const auto err = [](Lookup rc) -> int32_t {
         return rc == Lookup::kNoNode ? abi::kErrNotImpl : rc == Lookup::kMalformed ? abi::kErrInval : abi::kErrNoEnt;
     };
+    if (!phandle && names_len == 1u && names[0] == '/') {
+        int32_t rc = abi::kErrNotImpl;
+        fdt.walk([&](const Node& n) {
+            if (n.offset != node) return;
+            const size_t len = n.path(nullptr, 0);
+            rc = out_len && out_len < len ? static_cast<int32_t>(abi::kErrTooBig) : static_cast<int32_t>(len);
+            if (out_len >= len) n.path_chars([&](size_t at, char c) { if (!put(at, &c, 1u)) rc = abi::kErrPerm; }, len);
+        });
+        return rc;
+    }
     if (!phandle) {
         const uint8_t* data = nullptr;
         uint32_t len = 0;

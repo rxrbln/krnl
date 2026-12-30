@@ -30,10 +30,11 @@ struct NandInfo {
     uint32_t boot_blocks;                                   // at the start, in the layout of the boot ROM: never written
     uint32_t bits_per_cell, read_modes, flags;
     uint64_t corrected_bits, failed_sectors;                // since the driver started
+    uint32_t worst_step, worst_page;                        // most bits corrected in one step so far, and the page of it
     char model[24];
     uint8_t id[8];
 };
-static_assert(sizeof(NandInfo) == 96);
+static_assert(sizeof(NandInfo) == 104);
 
 enum NandOp : uint32_t {
     kNandErase = 1,      // block `first`

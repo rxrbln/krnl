@@ -1739,7 +1739,9 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/blk_dw_mmc.o \
 	$(USER_DIR)/blk_ingenic_mmc.o \
 	$(USER_DIR)/blk_bcm_sdhost.o \
+	$(USER_DIR)/blk_flash_parts.o \
 	$(USER_DIR)/blk_ingenic_nand.o \
+	$(USER_DIR)/blk_bus_nand.o \
 	$(USER_DIR)/blk_nand.o \
 	$(USER_DIR)/blk_nand_id.o \
 	$(USER_DIR)/blk_nand_disk.o \
@@ -1828,7 +1830,15 @@ $(USER_DIR)/blk_ingenic_mmc.o: blk/drivers/ingenic-mmc/driver.cc user/common/ing
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
-$(USER_DIR)/blk_ingenic_nand.o: blk/drivers/ingenic-nand/driver.cc blk/drivers/ingenic-nand/ingenic_nand.h blk/nand/nand_disk.h $(NAND_H) $(BLK_DRV_H) user/common/fdt_prop.h user/common/klog.h
+$(USER_DIR)/blk_flash_parts.o: blk/drivers/flash_parts.cc blk/drivers/flash_parts.h $(BLK_DRV_H) user/common/read_all.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/blk_bus_nand.o: blk/drivers/bus-nand/driver.cc blk/drivers/flash_parts.h blk/nand/nand_disk.h blk/nand/delay.h $(NAND_H) $(BLK_DRV_H) user/common/fdt_prop.h user/common/hwio.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/blk_ingenic_nand.o: blk/drivers/ingenic-nand/driver.cc blk/drivers/ingenic-nand/ingenic_nand.h blk/nand/nand_disk.h blk/nand/delay.h $(NAND_H) $(BLK_DRV_H) user/common/fdt_prop.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
@@ -1943,7 +1953,7 @@ $(USER_DIR)/ahci-drv.elf: blk/drivers/ahci/main.cc blk/drivers/rawblk_main.h $(U
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c blk/drivers/ahci/main.cc -o $(USER_DIR)/ahci-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ahci-drv.o $(USER_DIR)/blk_ahci.o $(USER_DIR)/scsi_core.o $(USER_LIB)
 
-$(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc user/common/stop.h user/common/mem.h blk/blk-srv/partitions.h blk/blk-srv/lvm2.h blk/blk-srv/crypt.h blk/blk-srv/tape_stream.h $(USER_DIR)/blk_partitions.o $(USER_DIR)/blk_lvm2.o $(USER_DIR)/blk_raid.o $(USER_DIR)/blk_crypt.o user/common/lru_cache.h $(BLK_DRV_H) $(BLK_DRV_OBJS) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc user/common/stop.h user/common/mem.h blk/blk-srv/partitions.h blk/blk-srv/lvm2.h blk/blk-srv/crypt.h blk/blk-srv/tape_stream.h blk/drivers/flash_parts.h $(USER_DIR)/blk_partitions.o $(USER_DIR)/blk_lvm2.o $(USER_DIR)/blk_raid.o $(USER_DIR)/blk_crypt.o user/common/lru_cache.h $(BLK_DRV_H) $(BLK_DRV_OBJS) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c blk/blk-srv/main.cc -o $(USER_DIR)/blk-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(USER_DIR)/blk_partitions.o $(USER_DIR)/blk_lvm2.o $(USER_DIR)/blk_raid.o $(USER_DIR)/blk_crypt.o $(BLK_DRV_OBJS) $(USER_LIB)

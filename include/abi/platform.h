@@ -21,6 +21,7 @@ enum class ScanoutOp : uint32_t { Query, Acquire, Release };
 // Devicetree property of the node of platform device aux[0], with the capability of kDevMapPlatform.
 // aux[1]/aux[2] = name address and length (no NUL). addr/len = the raw big-endian value. Returns its length;
 // len 0 only asks for it, a shorter buffer gets kErrTooBig. kErrNoEnt: no such property, kErrNotImpl: no node.
+// The name "/" stands for the path of the node, below which /dev/dt has all others.
 inline constexpr uint32_t kDevMapDtProp = 22;
 // Entry Sqe::offset of a phandle list such as "clocks" or "nvidia,hpd-gpio", called as kDevMapDtProp. The name may
 // go on with a NUL and the #cells property of the targets ("#gpio-cells"); without, entries are single phandles.
@@ -130,6 +131,7 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformSunCg6 = 110,      // Sun SBus cg6 / GX / GXplus / TurboGX accelerated 8-bit graphics
     kPlatformSunTcx = 111,      // Sun SBus TCX / S24 8-bit + 24-bit CPlane framebuffer
     kPlatform16550 = 112,       // 16550 port beside the console: 8 registers over the range, clock_hz: its input clock
+    kPlatformBusNand = 117,     // Raw NAND flash on a memory bus: data at the start of the range, the latches where the tree says
 };
 
 // Compat of kPlatformBcmPwmAudio: left side on its first channel, or the right one

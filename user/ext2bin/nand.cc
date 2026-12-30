@@ -99,8 +99,8 @@ int show(const Flash& f) {
     printf("boot ROM: %u blocks, never written\n", i.boot_blocks);
     printf("bad blocks: from %s\n", i.flags & abi::kNandTableInFlash ? "the table in the flash" : "the markers");
     printf("programming: %s\n", i.flags & abi::kNandWritable ? "on request" : "not supported");
-    printf("since the start: %llu bits corrected, %llu sectors not correctable\n", static_cast<unsigned long long>(i.corrected_bits),
-           static_cast<unsigned long long>(i.failed_sectors));
+    printf("since the start: %llu bits corrected, at most %u of %u in one step (page %u), %llu sectors not correctable\n",
+           static_cast<unsigned long long>(i.corrected_bits), i.worst_step, i.ecc_strength, i.worst_page, static_cast<unsigned long long>(i.failed_sectors));
     return 0;
 }
 

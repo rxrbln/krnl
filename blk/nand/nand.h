@@ -34,6 +34,7 @@ struct Geometry {
     uint64_t bytes() const { return uint64_t{block_bytes()} * blocks; }
     bool     plausible() const;
     bool     served_by(const EccCode& c) const; // corrects as much as the maker asks for
+    bool     own_ecc_on() const;                // the chip has an ECC, which takes parts of the OOB, and uses it
 };
 
 // Parameter pages and ID bytes; false if they do not describe a chip
@@ -52,9 +53,10 @@ struct PageResult {
     bool     ok = false;    // the chip and the controller answered
     uint64_t failed = 0;    // sectors of the page whose data is not known
     uint32_t corrected = 0; // bits
+    uint32_t worst = 0;     // most of them in one step
 };
 
-// What a controller driver provides: bus cycles of the one chip, WP#, and its ECC engine.
+// What a controller driver provides: bus cycles of the one chip and WP#
 class Controller {
 public:
     virtual void select(bool) {}
@@ -66,13 +68,28 @@ public:
     // Reads the status, which the chip gives now, until it says ready, for at most so many ms; R/B# may tell when to look.
     virtual bool wait_ready(uint32_t) { return false; }
     virtual bool protect(bool) { return false; }        // WP#
-    // Bits corrected in the data, kUncorrectable or kEccTimeout, which leave it as it is
-    virtual int32_t ecc_correct(uint8_t*, const uint8_t*) { return kEccTimeout; }
-    virtual bool ecc_calculate(const uint8_t*, uint8_t*) { return false; }
+    virtual bool has_protect() const { return true; }   // false: WP# is high for good, protect() does nothing
 
 protected:
     ~Controller() = default;
 };
+
+// Protects the steps of a page: the engine of a controller, or software
+class Ecc {
+public:
+    const EccCode code;
+
+    // Bits corrected in the data, kUncorrectable or kEccTimeout, which leave it as it is
+    virtual int32_t correct(uint8_t* data, const uint8_t* ecc) = 0;
+    virtual bool calculate(const uint8_t* data, uint8_t* ecc) = 0;
+
+protected:
+    explicit constexpr Ecc(const EccCode& c) : code(c) {}
+    ~Ecc() = default;
+};
+
+// The software code for the chip, null if there is none that corrects enough
+Ecc* soft_ecc(const Geometry& g);
 
 // Zero bits, counted up to just over `limit`
 uint32_t zero_bits(const uint8_t* p, uint32_t bytes, uint32_t limit);
@@ -83,7 +100,7 @@ public:
 
     bool identify();
     // `certain`: the other software of the board is known to place this code the same way on a chip like this one
-    bool start(const EccCode& code, uint32_t boot_blocks, bool certain);
+    bool start(Ecc& ecc, uint32_t boot_blocks, bool certain);
 
     const Geometry& geometry() const { return _g; }
     uint32_t pages() const { return _g.blocks * _g.pages_per_block; }
@@ -141,7 +158,7 @@ private:
     bool    begin_read(uint32_t page, uint32_t column); // then data cycles until end_read()
     void    end_read() { _c.select(false); }
     bool    read_oob(uint32_t page, uint32_t at, uint8_t* out, uint32_t bytes);
-    bool    set_read_mode(uint32_t mode);
+    bool    set_feature(uint8_t at, uint32_t value);
     bool    read_ecc_page(uint32_t page, PageResult& result);
     template <typename Fn> bool marker_pages(uint32_t block, Fn fn); // until fn is false
     bool    marked_bad(uint32_t block, bool* bad);
@@ -161,8 +178,10 @@ private:
 
     Controller& _c;
     Geometry    _g;
+    Ecc*        _ecc = nullptr;
     EccCode     _code{};
     uint32_t    _ecc_offset = 0, _boot_blocks = 0;
+    uint32_t    _worst = 0, _worst_page = 0;
     bool        _writable = false, _differ = false;
     usr::Vec<uint8_t> _raw, _data, _state; // the last raw page, the last corrected one, the state of each block
     usr::Vec<Table>   _tables;

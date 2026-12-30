@@ -29,6 +29,7 @@ public:
     uint32_t programs = 0, erases = 0, refused = 0, reads = 0, mode = 0;
     int32_t cut = -1; // programs and erases until the power goes in the middle of one; -1: it stays
     bool wp_high = false, dead = false, stuck = false;
+    bool own_ecc = false, own_ecc_stays = false; // of the chip itself
     uint64_t now = 0, wp_at = 0; // ns
 
     uint32_t raw() const { return page_bytes + oob_bytes; }
@@ -76,7 +77,10 @@ public:
         const size_t n = _addresses.size();
         const uint32_t rows = uint64_t{blocks} * pages_per_block > 0x10000u ? 3u : 2u;
         _row_done = false;
-        if (_command == 0x90) _out = a == 0x20 ? onfi_id : a == 0x40 ? jedec_id : id, _at = 0, _cyclic = true;
+        if (_command == 0x90) {
+            _out = a == 0x20 ? onfi_id : a == 0x40 ? jedec_id : id, _at = 0, _cyclic = true;
+            if (!a && own_ecc) _out[4] |= 0x80;
+        }
         else if (_command == 0xEC) _out = a == 0x40 ? jedec_parameters : parameters, _at = 0, _cyclic = false, busy(25000);
         else if (_command == 0x00 || _command == 0x80) {
             check(n <= 2u + rows, "too many address cycles");
@@ -108,8 +112,9 @@ public:
         check(ready() && now >= _last + (_in.empty() ? 200u : 0u), "data in too soon");
         _in.push_back(v);
         if (_command == 0xEF && _in.size() == 4u) {
-            check(_addresses.size() == 1u && _addresses[0] == 0x89, "unknown feature");
-            mode = _in[0];
+            check(_addresses.size() == 1u && (_addresses[0] == 0x89 || _addresses[0] == 0x90), "unknown feature");
+            if (_addresses[0] == 0x90) own_ecc = own_ecc_stays || _in[0] & 8u;
+            else mode = _in[0];
             _in.clear();
             busy(1000);
         } else check(_command == 0x80 || _command == 0xEF, "data without a command");
@@ -137,6 +142,7 @@ private:
     void program() {
         const uint32_t block = _row / pages_per_block;
         check(_row_done && _column + _in.size() <= raw(), "program out of the page");
+        check(!own_ecc, "program over the ECC of the chip");
         busy(1300000);
         _failed = !wp_high || worn.count(block);
         if (!wp_high) { ++refused; return; }

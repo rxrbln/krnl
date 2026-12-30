@@ -34,9 +34,9 @@ constexpr uint32_t kBootBytes = 8u << 20;
 
 // `Io` has the registers: nand_r8/nand_w8 and nemc_r/nemc_w and bch_r/bch_w (32 bits), bch_w8, delay_ns(), protect(bool),
 // and waits until done(): poll(ms, done), and wait_ready(ms, done) that may sleep until R/B# is high.
-template <class Io> class Controller final : public nand::Controller {
+template <class Io> class Controller final : public nand::Controller, public nand::Ecc {
 public:
-    explicit Controller(Io& io) : _io(io) {}
+    explicit Controller(Io& io) : Ecc(kCode), _io(io) {}
 
     // The register serves the other chip selects as well; only the bit of this one changes.
     void select(bool on) override {
@@ -57,9 +57,8 @@ public:
     }
     bool protect(bool on) override { return _io.protect(on); }
 
-    int32_t ecc_correct(uint8_t* data, const uint8_t* ecc) override { return correct(kCode, data, ecc); }
-    bool ecc_calculate(const uint8_t* data, uint8_t* ecc) override {
-        start(kCode, true);
+    bool calculate(const uint8_t* data, uint8_t* ecc) override {
+        start(true);
         feed(data, kCode.step);
         const bool ok = finish(kBhintEncoded) != 0;
         for (uint32_t i = 0; ok && i < kCode.bytes; i += 4u) {
@@ -72,10 +71,10 @@ public:
     }
 
 private:
-    void start(const nand::EccCode& c, bool encode) {
+    void start(bool encode) {
         _io.bch_w(kBhint, _io.bch_r(kBhint));
-        _io.bch_w(kBhcnt, c.step | c.bytes << kBhcntParityLsb);
-        _io.bch_w(kBhcr, kBhcrEnable | kBhcrInit | c.strength << kBhcrStrengthLsb | (encode ? kBhcrEncode : 0u));
+        _io.bch_w(kBhcnt, kCode.step | kCode.bytes << kBhcntParityLsb);
+        _io.bch_w(kBhcr, kBhcrEnable | kBhcrInit | kCode.strength << kBhcrStrengthLsb | (encode ? kBhcrEncode : 0u));
     }
     void feed(const uint8_t* p, uint32_t bytes) {
         for (; bytes >= 4u; bytes -= 4u, p += 4) _io.bch_w(kBhdr, abi::rd_le32(p));
@@ -93,10 +92,10 @@ private:
     }
 
     // The engine corrects nothing itself: it reports halfwords of data and ECC with the bits to flip.
-    int32_t correct(const nand::EccCode& c, uint8_t* data, const uint8_t* ecc) {
-        start(c, false);
-        feed(data, c.step);
-        feed(ecc, c.bytes);
+    int32_t correct(uint8_t* data, const uint8_t* ecc) override {
+        start(false);
+        feed(data, kCode.step);
+        feed(ecc, kCode.bytes);
         const uint32_t st = finish(kBhintDecoded);
         int32_t r = st ? 0 : nand::kEccTimeout;
         const uint32_t words = st >> kBhintWordsLsb & kBhintCountMask;
@@ -107,7 +106,7 @@ private:
             if (words > kBherrCount) r = nand::kUncorrectable;
             for (uint32_t i = 0; r >= 0 && i < words; ++i) {
                 const uint32_t e = _io.bch_r(kBherr0 + i * 4u), at = (e & kBherrIndexMask) * 2u;
-                if (at + 2u > c.step) continue; // in the ECC
+                if (at + 2u > kCode.step) continue; // in the ECC
                 abi::wr_le16(data + at, static_cast<uint16_t>(abi::rd_le16(data + at) ^ e >> kBherrMaskLsb));
             }
         }

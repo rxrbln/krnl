@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/bch.h"
 #include "nand/nand.h"
 
 namespace blk::nand {
@@ -11,6 +12,7 @@ namespace {
 constexpr uint8_t kCmdRead = 0x00, kCmdReadStart = 0x30, kCmdReadId = 0x90, kCmdParameters = 0xEC, kCmdReset = 0xFF, kCmdStatus = 0x70;
 constexpr uint8_t kCmdProgram = 0x80, kCmdProgramStart = 0x10, kCmdErase = 0x60, kCmdEraseStart = 0xD0, kCmdSetFeatures = 0xEF;
 constexpr uint8_t kFeatureReadRetry = 0x89; // nand_micron.c:53-55, include/linux/mtd/onfi.h:47
+constexpr uint8_t kFeatureArray = 0x90;     // Micron: bit 3 turns on the chip's own ECC
 
 // ONFI timing mode 0, the slowest (nand_timings.c:20-60): busy after a command, status or ID after its command or address,
 // data after an address, WP# before a command
@@ -25,7 +27,19 @@ constexpr uint8_t kMainSignature[] = {'B', 'b', 't', '0'}, kMirrorSignature[] = 
 bool newer(uint8_t a, uint8_t b) { return static_cast<int8_t>(a - b) > 0; }
 uint8_t table_entry(const uint8_t* t, uint32_t block) { return static_cast<uint8_t>(~t[block / 4u] >> (block % 4u * 2u) & 3u); }
 
+// It fills the last bytes of the OOB, as that of U-Boot.
+template <uint32_t T> class SoftEcc final : public Ecc {
+public:
+    constexpr SoftEcc() : Ecc({usr::bch::kStep, T, usr::bch::Code<T>::kBytes}) {}
+    int32_t correct(uint8_t* data, const uint8_t* ecc) override { return usr::bch::kCode<T>.correct(data, ecc); }
+    bool calculate(const uint8_t* data, uint8_t* ecc) override { return usr::bch::kCode<T>.encode(data, ecc), true; }
+};
+constinit SoftEcc<4> g_bch4;
+constinit SoftEcc<8> g_bch8;
+
 } // namespace
+
+Ecc* soft_ecc(const Geometry& g) { return g.served_by(g_bch4.code) ? static_cast<Ecc*>(&g_bch4) : g.served_by(g_bch8.code) ? &g_bch8 : nullptr; }
 
 uint32_t zero_bits(const uint8_t* p, uint32_t bytes, uint32_t limit) {
     uint32_t n = 0;
@@ -114,13 +128,13 @@ bool Chip::read_oob(uint32_t page, uint32_t at, uint8_t* out, uint32_t bytes) {
     return true;
 }
 
-bool Chip::set_read_mode(uint32_t mode) {
-    const uint8_t value[4] = {static_cast<uint8_t>(mode), 0, 0, 0};
+bool Chip::set_feature(uint8_t at, uint32_t value) {
+    const uint8_t bytes[4] = {static_cast<uint8_t>(value), 0, 0, 0};
     _c.select(true);
     _c.command(kCmdSetFeatures);
-    _c.address(kFeatureReadRetry);
+    _c.address(at);
     _c.delay_ns(kAdlNs);
-    _c.write(value, sizeof(value));
+    _c.write(bytes, sizeof(bytes));
     const bool ok = wait(kReadMs);
     _c.select(false);
     return ok;
@@ -171,13 +185,19 @@ bool Chip::identify() {
     if (!known) known = decode_id(_g, jedec);
     if (!known || !_g.plausible()) return false;
     decode_maker(_g);
+    if (_g.own_ecc_on()) { // by a boot loader, for this time with power
+        if (!set_feature(kFeatureArray, 0)) return false;
+        read_id(0, _g.id, sizeof(_g.id));
+    }
     return true;
 }
 
-bool Chip::start(const EccCode& code, uint32_t boot_blocks, bool certain) {
+bool Chip::start(Ecc& with, uint32_t boot_blocks, bool certain) {
+    const EccCode& code = with.code;
     if (!_g.plausible() || !code.step || _g.page_bytes % code.step || code.step % kSectorBytes) return false;
     const uint32_t ecc = _g.page_bytes / code.step * code.bytes;
     if (ecc + 2u > _g.oob_bytes) return false; // the marker is in front
+    _ecc = &with;
     _code = code;
     _ecc_offset = _g.oob_bytes - ecc;
     _boot_blocks = boot_blocks;
@@ -186,7 +206,7 @@ bool Chip::start(const EccCode& code, uint32_t boot_blocks, bool certain) {
     _c.select(true);
     const uint8_t st = status();
     _c.select(false);
-    _writable = certain && !_g.scrambling && !(st & kStatusUnprotected) && _g.served_by(code);
+    _writable = certain && !_g.scrambling && !_g.own_ecc_on() && _g.served_by(code) && (!_c.has_protect() || !(st & kStatusUnprotected));
 
     bool found = false;
     if (!find_tables() || !load_tables(&found)) return false;
@@ -211,6 +231,8 @@ void Chip::info(abi::NandInfo& out) const {
     out.flags = (_writable ? abi::kNandWritable : 0u) | (table_used(false) || table_used(true) ? abi::kNandTableInFlash : 0u);
     out.corrected_bits = _corrected;
     out.failed_sectors = _failed;
+    out.worst_step = _worst;
+    out.worst_page = _worst_page;
     __builtin_memcpy(out.model, _g.model, sizeof(_g.model));
     __builtin_memcpy(out.id, _g.id, sizeof(out.id));
 }
@@ -232,12 +254,13 @@ bool Chip::read_ecc_page(uint32_t page, PageResult& result) {
         int32_t bits = static_cast<int32_t>(zeros);
         if (zeros <= _code.strength) __builtin_memset(data, 0xFF, _code.step);
         else if (block_of(page) < _boot_blocks) continue;
-        else bits = _c.ecc_correct(data, ecc);
+        else bits = _ecc->correct(data, ecc);
         if (bits == kEccTimeout) return false;
         if (bits < 0) continue;
         __builtin_memcpy(_data.data() + i * _code.step, data, _code.step);
         result.failed &= ~sectors;
         result.corrected += static_cast<uint32_t>(bits);
+        if (static_cast<uint32_t>(bits) > result.worst) result.worst = static_cast<uint32_t>(bits);
     }
     return true;
 }
@@ -253,16 +276,17 @@ const uint8_t* Chip::read(uint32_t page, PageResult& result) {
         for (uint32_t mode = 0; mode < (boot ? 1u : _g.read_modes) && ok && result.failed; ++mode) {
             if (mode) {
                 changed = true;
-                if (!set_read_mode(mode)) break;
+                if (!set_feature(kFeatureReadRetry, mode)) break;
             }
             ok = read_ecc_page(page, result);
         }
-        if (changed && !set_read_mode(0)) ok = false;
+        if (changed && !set_feature(kFeatureReadRetry, 0)) ok = false;
         if (!ok) return nullptr;
         result.ok = true;
         _cached = page;
         _cached_result = result;
         _corrected += result.corrected;
+        if (result.worst > _worst) _worst = result.worst, _worst_page = page;
         _failed += static_cast<uint32_t>(__builtin_popcountll(result.failed));
     }
     result = _cached_result;
@@ -322,7 +346,7 @@ bool Chip::find_tables() {
         if (!data) return false;
         for (uint32_t k = 0; k < 4u; ++k) {
             const bool mirror = k & 1u, in_oob = k & 2u;
-            if (!in_oob && (r.failed & 1u)) continue;
+            if (in_oob ? _ecc_offset <= kOobVersionAt : (r.failed & 1u) != 0) continue; // the ECC is where the version would be
             const uint8_t* sign = in_oob ? oob + kOobSignatureAt : data;
             if (__builtin_memcmp(sign, mirror ? kMirrorSignature : kMainSignature, kSignatureBytes) != 0) continue;
             bool have = false;
@@ -424,7 +448,7 @@ int32_t Chip::program_page(const Unlocked& open, uint32_t page, uint32_t column,
 // The OOB that the caller has set in front of the ECC stays.
 bool Chip::add_ecc(uint8_t* page_and_oob) {
     for (uint32_t i = 0; i < _g.page_bytes / _code.step; ++i)
-        if (!_c.ecc_calculate(page_and_oob + i * _code.step, page_and_oob + _g.page_bytes + _ecc_offset + i * _code.bytes)) return false;
+        if (!_ecc->calculate(page_and_oob + i * _code.step, page_and_oob + _g.page_bytes + _ecc_offset + i * _code.bytes)) return false;
     return true;
 }
 

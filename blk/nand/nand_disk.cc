@@ -8,6 +8,12 @@
 
 namespace blk::nand {
 
+void log_failed(abi::IoRing& ring, const char* driver, const char* why, const Geometry& g) {
+    usr::KlogLine log(ring);
+    log.s(driver).s(": ").s(why).s(", ID");
+    for (const uint8_t b : g.id) log.s(" ").x(b, 2);
+}
+
 void Disk::init(Chip& chip, const char* driver) {
     _chip = &chip;
     name = driver;
@@ -32,7 +38,7 @@ void Disk::describe(abi::IoRing& ring) const {
         usr::KlogLine log(ring);
         log.s(name).s(": ECC ").u(i.ecc_strength).s(" bit per ").u(i.ecc_step).s(" bytes, the chip asks for ").u(g.need_strength)
             .s(" per ").u(g.need_step).s(", ").u(g.read_modes).s(" read modes, ");
-        log.s(g.scrambling ? "needs scrambled data" : _chip->writable() ? "WP# on, programs on request only" : "read only");
+        log.s(g.scrambling ? "needs scrambled data" : _chip->writable() ? "programs on request only" : "read only");
     }
     usr::KlogLine log(ring);
     const bool in_data = _chip->table_used(false), in_oob = _chip->table_used(true);
