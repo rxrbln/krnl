@@ -326,8 +326,9 @@ void test_mock_gp_pp_submission() {
     // Allocate a low 32-bit physical pool for Mali-400's 32-bit MMU addresses
     static constexpr uint32_t kMmioSize = 0xC000u;
     static uint32_t mmio[kMmioSize / 4]{};
-    static uint32_t gp_plbu_jobs = 0u, pp_jobs = 0u;
+    static uint32_t gp_vs_jobs = 0u, gp_plbu_jobs = 0u, pp_jobs = 0u;
     static uint32_t last_pp_rsw_va = 0u;
+    static uint32_t last_gp_vs_start = 0u, last_gp_vs_end = 0u;
 
     auto walk_mali400 = [&](uint32_t dir_pa, uint32_t va) -> uint32_t {
         if (!dir_pa) return 0u;
@@ -345,6 +346,12 @@ void test_mock_gp_pp_submission() {
         const uint32_t gp_cmd = abi::le32_to_cpu(mmio[fb::mali::kGpCommand / 4]);
         if (gp_cmd & (1u << 10)) {
             mmio[fb::mali::kGpInterrupt / 4] = abi::cpu_to_le32(1u << 19);
+            mmio[fb::mali::kGpCommand / 4] = 0u;
+        } else if (gp_cmd & 1u) {
+            ++gp_vs_jobs;
+            last_gp_vs_start = abi::le32_to_cpu(mmio[(fb::mali::kGeometry + 0) / 4]);
+            last_gp_vs_end   = abi::le32_to_cpu(mmio[(fb::mali::kGeometry + 4) / 4]);
+            mmio[fb::mali::kGpInterrupt / 4] = abi::cpu_to_le32(1u);
             mmio[fb::mali::kGpCommand / 4] = 0u;
         } else if (gp_cmd & (1u << 1)) {
             ++gp_plbu_jobs;
@@ -516,6 +523,116 @@ void test_mock_gp_pp_submission() {
 
     gpu::sw::sw_shader_destroy(sw_vs);
     gpu::sw::sw_shader_destroy(sw_fs);
+
+    // ---- Full GPU pipe_draw (GP Vertex + PLBU + Programmable PP Fragment) & pipe_clear ----
+    // Initialize VertexJob (GP vertex storage) as attach_mali400/verify does
+    CHECK(fb::mali::vertex.allocate(fb::mali::device));
+    fb::mali::vertex.ready = true;
+    display.pipe_2d_pitch = 64u;
+    display.pipe_tex_linear = true;
+    display.pipe_write = fb::mali::mali_pipe_write;
+    display.pipe_copy = fb::mali::mali_pipe_copy;
+    display.hw_sys_take = fb::mali::mali_sys_take;
+    display.hw_sys_give = fb::mali::mali_sys_give;
+    display.hw_sys_cpu = fb::mali::mali_sys_cpu;
+    display.sys_reach = fb::mali::Mali400::kSysSpan;
+    CHECK(display.pipe_2d_pitch == 64u && display.pipe_tex_linear && display.pipe_write != nullptr);
+
+    abi::PipeCaps caps{};
+    fb::mali::mali_pipe_caps(&display, caps);
+    CHECK(caps.level == uint32_t(abi::PipeLevel::kSm2));
+    CHECK((caps.features & (abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatNpot)) ==
+          (abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatNpot));
+    CHECK(caps.max_fs_units == fb::pp::kMaxTextures && caps.max_varyings == fb::pp::kMaxVaryings);
+    CHECK((fb::mali::mali_pipe_fmt_caps(&display, abi::PipeFmt::kR8G8B8A8Unorm) &
+           (abi::kFmtCapRender | abi::kFmtCapBlend | abi::kFmtCapFilter)) ==
+          (abi::kFmtCapRender | abi::kFmtCapBlend | abi::kFmtCapFilter));
+
+    // Allocate RT, VB, and Texture via hw_sys_take (matching gpu-srv hw_mode addressing!)
+    uint64_t rt_off = 0, vb_off = 0, tex_off = 0;
+    uint8_t *rt_cpu = nullptr, *vb_cpu = nullptr, *tex_cpu = nullptr;
+    CHECK(fb::mali::mali_sys_take(&display, 32u * 32u * 4u, rt_off, rt_cpu));
+    CHECK(fb::mali::mali_sys_take(&display, sizeof(verts), vb_off, vb_cpu));
+    CHECK(fb::mali::mali_sys_take(&display, 16u * 16u * 4u, tex_off, tex_cpu));
+    CHECK(fb::mali::mali_pipe_write(&display, vb_off, verts, sizeof(verts)));
+    CHECK(fb::mali::mali_pipe_write(&display, tex_off, tex_buf.data(), uint32_t(tex_buf.size() * 4u)));
+    CHECK(fb::mali::mali_sys_cpu(&display, rt_off, 32u * 32u * 4u) == rt_cpu);
+
+    // Create both VS and FS through pp_shader_create
+    gpu::pipe::Shader* hw_vs = fb::mali::pp_shader_create(&display, vs);
+    gpu::pipe::Shader* hw_fs = fb::mali::pp_shader_create(&display, fs);
+    CHECK(hw_vs != nullptr && hw_fs != nullptr);
+
+    gpu::pipe::State pst = st;
+    pst.color[0].mem = {rt_off, 32u * 32u * 4u};
+    pst.color[0].pitch = 128u;
+    pst.vb[0] = {{vb_off, sizeof(verts)}, sizeof(Vert)};
+    pst.tex[gpu::pipe::kStageFs][0].tex.mem = {tex_off, 16u * 16u * 4u};
+    pst.vs = hw_vs;
+    pst.fs = hw_fs;
+
+    // 1. Hardware pipe_clear (PP clear job)
+    const uint32_t pp_before_clear = pp_jobs;
+    gpu::pipe::Clear cl{};
+    cl.mask = abi::kPipeClearColor;
+    cl.color[0] = 0.25f; cl.color[1] = 0.5f; cl.color[2] = 0.75f; cl.color[3] = 1.0f;
+    CHECK(fb::mali::mali_pipe_clear(&display, pst, cl));
+    CHECK(pp_jobs == pp_before_clear + 1u);
+
+    // 2. Unsupported state must cleanly decline with pipe_reason
+    gpu::pipe::State bad_st = pst;
+    bad_st.ds.stencil = true;
+    display.pipe_reason = nullptr;
+    CHECK(!fb::mali::mali_pipe_draw_supported(&display, bad_st, draw));
+    CHECK(display.pipe_reason != nullptr);
+
+    // 3. Full GPU GP (Vertex) + PLBU + PP (Programmable Textured/Blended Fragment) pipe_draw
+    CHECK(fb::mali::mali_pipe_draw_supported(&display, pst, draw));
+    const uint32_t gp_vs_before = gp_vs_jobs;
+    const uint32_t gp_plbu_before = gp_plbu_jobs;
+    const uint32_t pp_before = pp_jobs;
+    const uint64_t vdraws_before = fb::mali::vertex_draws;
+    CHECK(fb::mali::mali_pipe_draw(&display, pst, draw));
+    CHECK(gp_vs_jobs == gp_vs_before + 1u);     // GPU GP vertex shader executed!
+    CHECK(gp_plbu_jobs == gp_plbu_before + 1u); // GPU PLBU tile binning executed!
+    CHECK(pp_jobs == pp_before + 1u);           // GPU PP fragment shader executed!
+    CHECK(fb::mali::vertex_draws == vdraws_before + 1u);
+    CHECK(fb::mali::pipe_draws == 1u);
+    CHECK(last_gp_vs_start != 0u && last_gp_vs_end > last_gp_vs_start);
+    CHECK(walk_mali400(dir, last_gp_vs_start) != 0u);
+    // Verify GP output descriptors wrote 2 interleaved varyings (stride = 32B) to PpAux::kVaryingVa
+    CHECK(abi::le32_to_cpu(fb::mali::vertex.mem->outputs[0][0]) == fb::mali::VertexJob::kPosition);
+    CHECK(abi::le32_to_cpu(fb::mali::vertex.mem->outputs[0][2]) == fb::mali::PpAux::kVaryingVa);
+    CHECK(abi::le32_to_cpu(fb::mali::vertex.mem->outputs[0][3]) == ((32u << 11) | 3u));
+    CHECK(abi::le32_to_cpu(fb::mali::vertex.mem->outputs[0][4]) == fb::mali::PpAux::kVaryingVa + 16u);
+    CHECK(abi::le32_to_cpu(fb::mali::vertex.mem->outputs[0][5]) == ((32u << 11) | 3u));
+
+    // 4. Zero-varying solid-color 2D-style GPU GP+PP pipe_draw
+    Module solid_vs, solid_fs;
+    solid_vs.stage = Stage::kVertex;
+    solid_vs.emit(Op::kMov, odst(solid_vs.output(Sem::kPosition)), isrc(solid_vs.input(Sem::kGeneric, 0)));
+    solid_fs.stage = Stage::kFragment;
+    solid_fs.emit(Op::kMov, odst(solid_fs.output(Sem::kColor)), msrc(solid_fs.imm_f(1.0f, 0.0f, 0.0f, 1.0f)));
+    gpu::pipe::Shader* hw_svs = fb::mali::pp_shader_create(&display, solid_vs);
+    gpu::pipe::Shader* hw_sfs = fb::mali::pp_shader_create(&display, solid_fs);
+    CHECK(hw_svs != nullptr && hw_sfs != nullptr);
+    gpu::pipe::State sst = pst;
+    sst.vs_ir = &solid_vs; sst.fs_ir = &solid_fs;
+    sst.vs = hw_svs; sst.fs = hw_sfs;
+    sst.nattrib = 1u;
+    sst.blend[0].enable = false;
+    CHECK(fb::mali::mali_pipe_draw(&display, sst, draw));
+    CHECK(gp_vs_jobs == gp_vs_before + 2u);
+    CHECK(fb::mali::pipe_draws == 2u);
+
+    fb::mali::pp_shader_destroy(&display, hw_svs);
+    fb::mali::pp_shader_destroy(&display, hw_sfs);
+    fb::mali::pp_shader_destroy(&display, hw_vs);
+    fb::mali::pp_shader_destroy(&display, hw_fs);
+    fb::mali::mali_sys_give(&display, tex_off);
+    fb::mali::mali_sys_give(&display, vb_off);
+    fb::mali::mali_sys_give(&display, rt_off);
+    CHECK(display.sys_used == 0u);
 }
 
 } // namespace

@@ -697,12 +697,16 @@ struct RsdConfig {
     bool     depth_write = false;
     uint16_t sample_mask = 0xFFFFu;
     bool     is_fragment = true;
+    bool     is_compute = false;
     bool     preload_coverage = true;
     bool     preload_sample_id = true;
     bool     preload_frag_pos = false;
     bool     preload_vertex_id = false;
     bool     preload_instance_id = false;
     bool     preload_pos_ptr = false;
+    bool     preload_local_id = false;
+    bool     preload_wg_id = false;
+    bool     preload_global_id = false;
 };
 
 inline void pack_rsd(RendererStateDesc& rsd, const RsdConfig& c) {
@@ -740,6 +744,10 @@ inline void pack_rsd(RendererStateDesc& rsd, const RsdConfig& c) {
         if (c.preload_coverage)  w12 |= (1u << 7);
         if (c.preload_frag_pos)  w12 |= (1u << 11);
         if (c.preload_sample_id) w12 |= (1u << 13);
+    } else if (c.is_compute) {
+        if (c.preload_local_id)  w12 |= (1u << 10);
+        if (c.preload_wg_id)     w12 |= (1u << 13) | (1u << 14) | (1u << 15);
+        if (c.preload_global_id) w12 |= (1u << 16) | (1u << 17) | (1u << 18);
     } else {
         if (c.preload_pos_ptr)     w12 |= (1u << 10) | (1u << 11);
         if (c.preload_vertex_id)   w12 |= (1u << 13);
@@ -893,6 +901,54 @@ inline void pack_vertex_job(ComputeJob& vj, uint16_t index, uint32_t vertex_coun
     pack_invocation(vj.invocation, vertex_count);
     wr_w32(vj.params, 0, 5u << 26); // Job Task Split = 5
     pack_draw(vj.draw, draw);
+}
+
+// 3D Compute Invocation packing (Panfrost panfrost_pack_work_groups_compute, v7.xml "Invocation")
+inline void pack_compute_invocation(uint32_t* words,
+                                    uint32_t num_x, uint32_t num_y, uint32_t num_z,
+                                    uint32_t size_x, uint32_t size_y, uint32_t size_z) {
+    auto bits_needed = [](uint32_t n) -> uint32_t {
+        if (n <= 1u) return 0u;
+        uint32_t v = n - 1u, b = 0u;
+        while (v) { v >>= 1; ++b; }
+        return b;
+    };
+    const uint32_t sx = size_x ? size_x : 1u, sy = size_y ? size_y : 1u, sz = size_z ? size_z : 1u;
+    const uint32_t gx = num_x ? num_x : 1u, gy = num_y ? num_y : 1u, gz = num_z ? num_z : 1u;
+    const uint32_t b_sx = bits_needed(sx), b_sy = bits_needed(sy), b_sz = bits_needed(sz);
+    const uint32_t b_gx = bits_needed(gx), b_gy = bits_needed(gy);
+    const uint32_t sh_sy = b_sx;
+    const uint32_t sh_sz = sh_sy + b_sy;
+    const uint32_t sh_gx = sh_sz + b_sz;
+    const uint32_t sh_gy = sh_gx + b_gx;
+    const uint32_t sh_gz = sh_gy + b_gy;
+    const uint32_t split = (sh_gx < 32u) ? sh_gx : 31u;
+    const uint32_t w0 = ((sx - 1u) & 0xFFFFFFFFu)
+                      | (((sy - 1u) << sh_sy) & 0xFFFFFFFFu)
+                      | (((sz - 1u) << sh_sz) & 0xFFFFFFFFu)
+                      | (((gx - 1u) << sh_gx) & 0xFFFFFFFFu)
+                      | (((gy - 1u) << sh_gy) & 0xFFFFFFFFu)
+                      | (((gz - 1u) << sh_gz) & 0xFFFFFFFFu);
+    const uint32_t w1 = (sh_sy & 0x1Fu)
+                      | ((sh_sz & 0x1Fu) << 5)
+                      | ((sh_gx & 0x3Fu) << 10)
+                      | ((sh_gy & 0x3Fu) << 16)
+                      | ((sh_gz & 0x3Fu) << 22)
+                      | ((split & 0xFu) << 28);
+    wr_w32(words, 0, w0);
+    wr_w32(words, 1, w1);
+}
+
+inline void pack_compute_job(ComputeJob& cj, uint16_t index,
+                             uint32_t num_x, uint32_t num_y, uint32_t num_z,
+                             uint32_t size_x, uint32_t size_y, uint32_t size_z,
+                             const DrawConfig& draw, uint16_t dep1 = 0u, uint64_t next = 0u) {
+    cj = {};
+    pack_job_header(cj.header, kJobTypeCompute, index, dep1, 0u, next,
+                    false, false, draw.textures_va != 0u);
+    pack_compute_invocation(cj.invocation, num_x, num_y, num_z, size_x, size_y, size_z);
+    wr_w32(cj.params, 0, 5u << 26); // Job Task Split = 5
+    pack_draw(cj.draw, draw);
 }
 
 } // namespace fb::bifrost

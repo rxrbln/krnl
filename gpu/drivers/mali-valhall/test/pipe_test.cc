@@ -525,6 +525,7 @@ void test_end_to_end_pipe() {
     CHECK(pipe.init(dev, *grp, disp));
     pipe.attach(disp);
     CHECK(disp.hw_3d_accel && disp.hw_stencil && disp.hw_depth24);
+    CHECK(disp.pipe_2d_pitch == 64u && disp.pipe_tex_linear && disp.pipe_write != nullptr);
     CHECK(disp.pipe_caps && disp.pipe_shader_create && disp.pipe_draw && disp.pipe_clear && disp.pipe_dispatch);
     CHECK(disp.hw_sys_take && disp.hw_sys_map);
 

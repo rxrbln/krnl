@@ -38,13 +38,16 @@ constexpr uint64_t kPteRw = kPteAccess | kPteShInner | kPteUnpriv | pte_attr_ind
 constexpr uint32_t kDmaPoolBytes   = 256u * 1024u;
 constexpr uint32_t kOffJobs        = 0x07000u;
 constexpr uint32_t kOffFragJob     = 0x07000u;
+constexpr uint32_t kOffVertJob     = 0x07040u; // 192B VertexJob (0x7040..0x70FF)
 constexpr uint32_t kOffMfbd        = 0x07100u; // 128B MFBD (0x7100..0x717F)
 constexpr uint32_t kOffZsOrRt0     = 0x07180u; // 64B ZS CRC ext (if depth) or RT0
 constexpr uint32_t kOffRt0WithZs   = 0x071C0u; // 64B RT0 (when ZS CRC ext is present)
 constexpr uint32_t kOffTilerJob    = 0x07200u; // 256B TilerJob (0x7200..0x72FF)
 constexpr uint32_t kOffTilerHeap   = 0x07300u; // 64B TilerHeapDesc
+constexpr uint32_t kOffCompJob     = 0x07340u; // 192B ComputeJob (0x7340..0x73FF)
 constexpr uint32_t kOffTilerCtx    = 0x07400u; // 192B TilerContextDesc (0x7400..0x74BF)
-constexpr uint32_t kOffRsd         = 0x07500u; // 64B RSD + 16B BlendDesc immediately after (0x7540)
+constexpr uint32_t kOffVertRsd     = 0x074C0u; // 64B Vertex / Compute RSD (0x74C0..0x74FF)
+constexpr uint32_t kOffRsd         = 0x07500u; // 64B Fragment RSD + 16B BlendDesc immediately after (0x7540)
 constexpr uint32_t kOffBlend       = 0x07540u;
 constexpr uint32_t kOffViewport    = 0x07580u; // 32B ViewportDesc
 constexpr uint32_t kOffVarBufs     = 0x07600u; // up to 8 * 16B AttributeBufferDesc (128B)
@@ -52,10 +55,14 @@ constexpr uint32_t kOffVars        = 0x07680u; // up to 8 * 8B AttributeDesc (64
 constexpr uint32_t kOffTextures    = 0x07700u; // up to 8 * 32B TextureDesc (256B)
 constexpr uint32_t kOffSamplers    = 0x07800u; // up to 8 * 32B SamplerDesc (256B)
 constexpr uint32_t kOffSurfaces    = 0x07900u; // up to 8 * 16B SurfaceWithStrideDesc (128B)
+constexpr uint32_t kOffAttrBufs    = 0x07A00u; // up to 16 * 16B Vertex AttributeBufferDesc (256B)
+constexpr uint32_t kOffAttrs       = 0x07B00u; // up to 16 * 8B Vertex AttributeDesc (128B)
 constexpr uint32_t kOffScratch     = 0x07F00u; // 64B scratch for verify_jm
 constexpr uint32_t kOffSampleLocs  = 0x07F40u; // 64B sample locations
-constexpr uint32_t kOffShaderBin   = 0x08000u; // 28 KiB shader binaries
-constexpr uint32_t kOffPushUniform = 0x0F000u; // 4 KiB push uniforms
+constexpr uint32_t kOffShaderBin     = 0x08000u; // 16 KiB FS / CS shader binary
+constexpr uint32_t kOffVertShaderBin = 0x0C000u; // 12 KiB VS shader binary
+constexpr uint32_t kOffPushUniform     = 0x0F000u; // 2 KiB FS / CS push uniforms
+constexpr uint32_t kOffVertPushUniform = 0x0F800u; // 2 KiB VS push uniforms
 constexpr uint32_t kOffPolyList    = 0x10000u; // 64 KiB polygon list
 constexpr uint32_t kPolyListBytes  = 0x10000u;
 constexpr uint32_t kOffTilerHeapBuf = 0x20000u; // 128 KiB tiler heap
@@ -102,10 +109,91 @@ struct MaliBifrost {
     uint64_t jobs_submitted = 0;
     uint64_t clears_done = 0;
     uint64_t draws_done = 0;
+    uint64_t pipe_draws_done = 0;
+    uint64_t dispatches_done = 0;
     uint32_t fb_mapped_pages = 0;
     uint64_t fb_pa = 0;
+    uint64_t fb_bytes = 0;
+    uint8_t* fb_cpu = nullptr;
     uint32_t table_next = 0;
     bool ready = false;
+
+    struct SysMap {
+        uint64_t off = 0;
+        uint64_t pa = 0;
+        uint64_t size = 0;
+        uint8_t* cpu = nullptr;
+        bool in_use = false;
+    };
+    static constexpr uint32_t kMaxSysMaps = 64u;
+    SysMap sys_maps[kMaxSysMaps]{};
+    uint64_t sys_next_off = 0;
+
+    bool resolve_gpu_va(uint64_t off, uint64_t bytes, uint64_t& va_out) const {
+        if (fb_pa && fb_bytes && off <= fb_bytes && bytes <= fb_bytes - off) {
+            va_out = fb_pa + off;
+            return true;
+        }
+        for (uint32_t i = 0; i < kMaxSysMaps; ++i) {
+            const SysMap& m = sys_maps[i];
+            if (m.in_use && off >= m.off && off - m.off <= m.size && bytes <= m.size - (off - m.off)) {
+                va_out = m.pa + (off - m.off);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    uint8_t* resolve_cpu(uint64_t off, uint64_t bytes) const {
+        if (fb_cpu && fb_bytes && off <= fb_bytes && bytes <= fb_bytes - off) {
+            return fb_cpu + off;
+        }
+        for (uint32_t i = 0; i < kMaxSysMaps; ++i) {
+            const SysMap& m = sys_maps[i];
+            if (m.in_use && off >= m.off && off - m.off <= m.size && bytes <= m.size - (off - m.off)) {
+                return m.cpu + (off - m.off);
+            }
+        }
+        return nullptr;
+    }
+
+    bool sys_take(PageTable& pt, uint64_t bytes, uint64_t& off, uint8_t*& cpu, uint64_t& alloc_sz) {
+        if (!ready || !ring || !bytes) return false;
+        const uint64_t sz = (bytes + 4095u) & ~4095ULL;
+        if (sz > uint64_t(abi::kDmaAllocMaxPages) * 4096u) return false;
+        uint32_t slot = kMaxSysMaps;
+        for (uint32_t i = 0; i < kMaxSysMaps; ++i) {
+            if (!sys_maps[i].in_use) { slot = i; break; }
+        }
+        if (slot == kMaxSysMaps) return false;
+        uint64_t pa = 0;
+        uint8_t* va = nullptr;
+        if (!dma_alloc_pool(*ring, static_cast<uint32_t>(sz), pa, va)) return false;
+        if (!pt.map(pa, pa, sz, kPteRw)) return false;
+        dma_barrier();
+        mmio.wr64(as_reg(0, kAsLockaddrLo), lock_region(pa, sz));
+        as_command(mmio, 0, kAsCmdLock, 10000u);
+        as_command(mmio, 0, kAsCmdFlushMem, 10000u);
+        if (!sys_next_off) sys_next_off = ((fb_bytes + 4095u) & ~4095ULL) + 4096u;
+        const uint64_t o = sys_next_off;
+        sys_next_off += sz + 4096u;
+        sys_maps[slot] = {o, pa, sz, va, true};
+        off = o;
+        cpu = va;
+        alloc_sz = sz;
+        return true;
+    }
+
+    uint64_t sys_give(uint64_t off) {
+        for (uint32_t i = 0; i < kMaxSysMaps; ++i) {
+            if (sys_maps[i].in_use && sys_maps[i].off == off) {
+                const uint64_t sz = sys_maps[i].size;
+                sys_maps[i] = {};
+                return sz;
+            }
+        }
+        return 0;
+    }
 
     uint32_t rd32(uint32_t off) const { return mmio.rd(off); }
     void wr32(uint32_t off, uint32_t val) const { mmio.wr(off, val); }

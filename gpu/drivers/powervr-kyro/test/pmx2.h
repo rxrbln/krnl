@@ -197,4 +197,26 @@ inline std::vector<Image> images() {
     return v;
 }
 
+// Synthetic VSYNC and pbPMX22DCode (pmx22dpc, 15 API entries: api[0]=fill, api[1]=blit) images
+inline std::pair<Image, Image> images_2d() {
+    using namespace emu;
+    Image vs;
+    vs.name = "VSYNC";
+    vs.banks = {{3, 0}};
+    vs.regexp = {{"D0T1PSFLIP_QUEUE", 1, 0}, {"D0T1PSFLIP_ROFF", 1, 1}, {"D0T1PSFLIP_WOFF", 1, 2}};
+    Section cv;
+    cv.words = {fn(kFnOther), fn(kFnOther)};
+    vs.sec = {cv};
+
+    Image d2;
+    d2.name = "pmx22dpc";
+    Section cd;
+    cd.pool = 1, cd.words.assign(15, fn(kFnOther));
+    cd.words[0] = fn(kFn2dFill);
+    cd.words[1] = fn(kFn2dBlit);
+    d2.sec = {cd};
+    for (uint32_t i = 0; i < 15; ++i) d2.apis.push_back({0, i});
+    return {vs, d2};
+}
+
 } // namespace pmx2

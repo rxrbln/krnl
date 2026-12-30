@@ -174,7 +174,7 @@ struct I915Dev {
     // Map and sampler tables persist across draws whose shaders do not sample.
     struct Table {
         uint32_t mask = 0;
-        uint32_t words[kUnits][3]{};
+        uint32_t words[kMaxPipeUnits][3]{};
     } tables[2];
 };
 
@@ -229,6 +229,10 @@ bool i915_pipe_tex_read(FbDev* self, const pipe::Texture& t, uint32_t level, uin
                         void* data);
 bool i915_pipe_blit(FbDev* self, const pipe::Surface& ds, const pipe::Rect& dr, const pipe::Surface& ss, const pipe::Rect& sr,
                     abi::PipeFilter, bool mirror_x, bool mirror_y);
+gpu::pipe::Shader* i915_pipe_shader_create(FbDev* self, const gpu::shader::Module& ir);
+void i915_pipe_shader_destroy(FbDev* self, gpu::pipe::Shader* sh);
+bool i915_pipe_draw_supported(FbDev* self, const pipe::State& st, const pipe::Draw& draw);
+bool i915_pipe_draw(FbDev* self, pipe::State& st, const pipe::Draw& draw);
 void i915_pipe_caps(FbDev*, abi::PipeCaps& c);
 uint32_t i915_pipe_fmt_caps(FbDev*, PipeFmt f);
 void i915_init_pipe(FbDev& b);

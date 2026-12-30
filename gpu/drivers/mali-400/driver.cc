@@ -51,7 +51,7 @@ RenderPass pass{};
 
 DepthCache depth_cache{};
 
-uint64_t vertex_draws, host_draws, pp_draws, direct_frames;
+uint64_t vertex_draws, host_draws, pp_draws, pipe_draws, direct_frames;
 
 } // namespace fb::mali
 
@@ -88,11 +88,27 @@ void attach_mali400(abi::IoRing& ring, FbDev& display) {
         display.hw_info = "mali400-detected";
         if (verify(gpu)) {
             gpu.ready = true;
-            display.hw_info = "mali400-raster";
-            display.pipe_raster = raster;
-            display.pipe_raster_present = present_tiles;
+            display.hw_info = "mali400-pipe";
+            display.pipe_caps = mali_pipe_caps;
+            display.pipe_fmt_caps = mali_pipe_fmt_caps;
             display.pipe_shader_create = pp_shader_create;
             display.pipe_shader_destroy = pp_shader_destroy;
+            display.pipe_draw_supported = mali_pipe_draw_supported;
+            display.pipe_draw = mali_pipe_draw;
+            display.pipe_clear = mali_pipe_clear;
+            display.pipe_write = mali_pipe_write;
+            display.pipe_copy = mali_pipe_copy;
+            display.hw_wait_idle = mali_wait_idle;
+            display.hw_flush = mali_wait_idle;
+            display.hw_sys_take = mali_sys_take;
+            display.hw_sys_give = mali_sys_give;
+            display.hw_sys_cpu = mali_sys_cpu;
+            display.sys_reach = Mali400::kSysSpan;
+            display.sys_max_addr = 0;
+            display.pipe_2d_pitch = 64u;
+            display.pipe_tex_linear = true;
+            display.pipe_raster = raster;
+            display.pipe_raster_present = present_tiles;
             display.hw_status = status;
             if (display.hw_scanout_frame) display.hw_vram_reclaim = reclaim_tiles;
             display.pipe_raster_flush = flush;

@@ -13,14 +13,16 @@ PpAux pp_aux{};
 namespace {
 
 struct Mali400Shader {
-    pp::CompiledFragment compiled;
+    bool is_vertex = false;
+    pp::CompiledFragment compiled{};
+    P::Shader* sw_vs = nullptr;
     bool in_use = false;
 };
 
 constexpr uint32_t kMaxPpShaders = 64u;
 Mali400Shader g_pp_shaders[kMaxPpShaders]{};
 
-const Mali400Shader* find_pp_shader(const P::Shader* ptr) {
+const Mali400Shader* find_mali_shader(const P::Shader* ptr) {
     if (!ptr) return nullptr;
     for (uint32_t i = 0u; i < kMaxPpShaders; ++i) {
         if (g_pp_shaders[i].in_use && reinterpret_cast<const P::Shader*>(&g_pp_shaders[i]) == ptr) {
@@ -28,6 +30,16 @@ const Mali400Shader* find_pp_shader(const P::Shader* ptr) {
         }
     }
     return nullptr;
+}
+
+const Mali400Shader* find_pp_shader(const P::Shader* ptr) {
+    const auto* s = find_mali_shader(ptr);
+    return (s && !s->is_vertex) ? s : nullptr;
+}
+
+inline bool pipe_decline(FbDev* display, const char* why) {
+    if (display) display->pipe_reason = why;
+    return false;
 }
 
 inline bool unpack_texel_rgba8(abi::PipeFmt f, const uint8_t* p, uint8_t out[4]) {
@@ -89,7 +101,7 @@ inline uint8_t swz_byte(const uint8_t rgba[4], uint8_t sel) {
     }
 }
 
-bool prepare_custom_pp(bool write_z) {
+bool prepare_custom_pp(bool write_z, bool from_gp = false) {
     if (!pp_aux.ensure(device)) return false;
     auto& m = *pp_aux.mem;
     const auto& fs = pass.fs;
@@ -141,17 +153,20 @@ bool prepare_custom_pp(bool write_z) {
         tex_off += bytes;
     }
 
-    // 4. Pack per-vertex multi-varyings into PpAux::varyings
-    const uint32_t vcount = static_cast<uint32_t>(pass.batch.vertices.size());
-    const uint32_t nvars = fs.varying_count ? fs.varying_count : 1u;
-    const uint32_t stride = nvars * 16u;
-    for (uint32_t i = 0u; i < vcount; ++i) {
-        const Vertex& v = pass.batch.vertices[i];
-        uint8_t* dst = pp_aux.varyings + uint64_t(i) * stride;
-        for (uint32_t k = 0u; k < 4u; ++k) abi::wr_le32(dst + k * 4u, bits(v.value[k]));
-        for (uint32_t vi = 1u; vi < nvars; ++vi) {
-            const float* ex = pass.batch.extra.data() + (i * (nvars - 1u) + (vi - 1u)) * 4u;
-            for (uint32_t k = 0u; k < 4u; ++k) abi::wr_le32(dst + vi * 16u + k * 4u, bits(ex[k]));
+    // 4. Pack per-vertex multi-varyings into PpAux::varyings (when vertex shading ran on CPU;
+    //    when from_gp == true, the GP writes interleaved varyings directly to PpAux::kVaryingVa)
+    const uint32_t nvars = fs.varying_count;
+    if (!from_gp && nvars > 0u) {
+        const uint32_t vcount = static_cast<uint32_t>(pass.batch.vertices.size());
+        const uint32_t stride = nvars * 16u;
+        for (uint32_t i = 0u; i < vcount; ++i) {
+            const Vertex& v = pass.batch.vertices[i];
+            uint8_t* dst = pp_aux.varyings + uint64_t(i) * stride;
+            for (uint32_t k = 0u; k < 4u; ++k) abi::wr_le32(dst + k * 4u, bits(v.value[k]));
+            for (uint32_t vi = 1u; vi < nvars; ++vi) {
+                const float* ex = pass.batch.extra.data() + (i * (nvars - 1u) + (vi - 1u)) * 4u;
+                for (uint32_t k = 0u; k < 4u; ++k) abi::wr_le32(dst + vi * 16u + k * 4u, bits(ex[k]));
+            }
         }
     }
 
@@ -164,7 +179,7 @@ bool prepare_custom_pp(bool write_z) {
     rsc.shader_va = pp_aux.va(m.shader);
     rsc.first_instr_words = fs.program.first_instr_words;
     rsc.varying_count = nvars;
-    rsc.varyings_va = PpAux::kVaryingVa;
+    rsc.varyings_va = nvars ? PpAux::kVaryingVa : 0u;
     rsc.uniform_ptrs_va = uni_bytes ? pp_aux.va(m.uniform_ptrs) : 0u;
     rsc.uniform_bytes = uni_bytes;
     rsc.tex_ptrs_va = pass.tex_count ? pp_aux.va(m.tex_ptrs) : 0u;
@@ -176,22 +191,42 @@ bool prepare_custom_pp(bool write_z) {
 } // namespace
 
 P::Shader* pp_shader_create(FbDev*, const S::Module& ir) {
-    if (ir.stage != S::Stage::kFragment) return nullptr;
     uint32_t slot = kMaxPpShaders;
     for (uint32_t i = 0u; i < kMaxPpShaders; ++i) {
         if (!g_pp_shaders[i].in_use) { slot = i; break; }
     }
     if (slot == kMaxPpShaders) return nullptr;
-    if (!pp::compile_fragment(ir, g_pp_shaders[slot].compiled)) return nullptr;
-    g_pp_shaders[slot].in_use = true;
-    return reinterpret_cast<P::Shader*>(&g_pp_shaders[slot]);
+    auto& sh = g_pp_shaders[slot];
+    sh = {};
+    if (ir.stage == S::Stage::kFragment) {
+        if (!pp::compile_fragment(ir, sh.compiled)) return nullptr;
+        sh.is_vertex = false;
+        sh.in_use = true;
+        return reinterpret_cast<P::Shader*>(&sh);
+    }
+    if (ir.stage == S::Stage::kVertex) {
+        if (!ir.arrays.empty() || !ir.images.empty() || !ir.sbufs.empty()) return nullptr;
+        bool has_pos = false;
+        for (const auto& o : ir.outputs) {
+            if (o.sem == S::Sem::kPosition) has_pos = true;
+        }
+        if (!has_pos) return nullptr;
+        sh.is_vertex = true;
+        sh.sw_vs = gpu::sw::sw_shader_create(ir);
+        sh.in_use = true;
+        return reinterpret_cast<P::Shader*>(&sh);
+    }
+    return nullptr;
 }
 
 void pp_shader_destroy(FbDev*, P::Shader* ptr) {
     if (!ptr) return;
     for (uint32_t i = 0u; i < kMaxPpShaders; ++i) {
         if (g_pp_shaders[i].in_use && reinterpret_cast<P::Shader*>(&g_pp_shaders[i]) == ptr) {
-            g_pp_shaders[i].in_use = false;
+            if (g_pp_shaders[i].is_vertex && g_pp_shaders[i].sw_vs) {
+                gpu::sw::sw_shader_destroy(g_pp_shaders[i].sw_vs);
+            }
+            g_pp_shaders[i] = {};
             return;
         }
     }
@@ -287,6 +322,7 @@ void status(FbDev* display, gpu::Vec<char>& out) {
     field(" gp_vs=", vertex_draws);
     field(" host_vs=", host_draws);
     field(" pp_fs=", pp_draws);
+    field(" pipe_draws=", pipe_draws);
     field(" geo_hits=", vertex.hits);
     field(" geo_uploads=", vertex.uploads);
     field(" fb_dma=", display->fb_dma != 0);
@@ -308,8 +344,8 @@ bool execute(FbDev* display) {
     auto* target = retain_color(c, cleared && contains(batch.clip, color_clear.region));
     const auto area = target ? target->region : box;
     const bool native = vertex.draws != 0;
-    const bool custom = !native && pass.custom_pp;
-    if (custom && !prepare_custom_pp(write_z)) return false;
+    const bool custom = pass.custom_pp;
+    if (custom && !prepare_custom_pp(write_z, native)) return false;
     DirectFrame frame;
     const bool direct = native && target && frame.bind(device, *display, c, area);
     if (direct) {
@@ -343,14 +379,14 @@ bool execute(FbDev* display) {
             else cmd.begin(w, h, target ? nullptr : &coverage);
             if (!cleared) {
                 transfer(c, device.color, r, w * 4, coverage, false);
-                cmd.reload(w, h, false, rgba);
+                cmd.reload(w, h, false, rgba, kColor, native ? x : 0, native ? y : 0);
             }
             if (z && (native || cache.surface.valid())) {
                 cmd.clear_zs = cache.value;
                 if (write_z && cache.surface.valid() && !cache.reserve(cmd, r, w * 4, coverage)) cache.store();
             } else if (z) {
                 transfer(zs, device.depth, r, w * 4, coverage, false);
-                cmd.reload(w, h, true, false);
+                cmd.reload(w, h, true, false, kColor, native ? x : 0, native ? y : 0);
             }
             if (native) {
                 // Only this window's tiles occur in either PP stream. Bias
@@ -360,8 +396,9 @@ bool execute(FbDev* display) {
                 cmd.color_pitch = direct ? c.pitch : w * 4;
                 cmd.color_va = direct ? DirectFrame::kVa : cmd.color_va - offset;
                 cmd.depth_va -= offset;
-                cmd.reuse_bins = binned;
-                cmd.draw(vertex.indices, pass.compare, write_z, vertex.cull, true);
+                cmd.reuse_bins = binned && cleared && (!z || cache.surface.valid());
+                if (custom) cmd.draw_pp(vertex.indices, vertex.cull, pp_aux.va(pp_aux.mem->custom_state));
+                else cmd.draw(vertex.indices, pass.compare, write_z, vertex.cull, true);
                 binned = true;
             } else if (custom) {
                 cmd.triangles_pp(batch.vertices.data(), batch.vertices.size(), r.x, r.y,
@@ -798,6 +835,479 @@ void discard_host(FbDev* dev, uintptr_t start, uint64_t bytes) {
     if (overlaps(color_clear.surface.mem, start, bytes)) color_clear.surface = {};
     discard_colors(start, bytes);
     if (overlaps(depth_cache.surface.mem, start, bytes)) depth_cache.discard();
+}
+
+// ============================================================================
+// Programmable GPU pipe_draw, pipe_clear, pipe_caps, and sys BO management
+// ============================================================================
+
+namespace {
+
+bool resolve_mem_host(const FbDev* display, P::Mem& m) {
+    if (!m.size) return true;
+    uint8_t* p = device.resolve_cpu(display, m.vram, m.size);
+    if (!p) return false;
+    m.vram = reinterpret_cast<uintptr_t>(p);
+    return true;
+}
+
+bool translate_state_to_host(const FbDev* display, const P::State& st, const P::Draw& draw,
+                             const pp::CompiledFragment& fs, P::State& out) {
+    out = st;
+    if (out.ncolor > 0u && out.color[0].valid() && !resolve_mem_host(display, out.color[0].mem)) return false;
+    if (out.zs.valid() && !resolve_mem_host(display, out.zs.mem)) return false;
+    for (uint32_t i = 0u; i < out.nattrib; ++i) {
+        const uint32_t slot = out.attrib[i].slot;
+        if (slot >= P::kMaxVertexBuffers) return false;
+        if (out.vb[slot].mem.size) {
+            uint8_t* p = device.resolve_cpu(display, st.vb[slot].mem.vram, st.vb[slot].mem.size);
+            if (!p) return false;
+            out.vb[slot].mem.vram = reinterpret_cast<uintptr_t>(p);
+        }
+    }
+    if (draw.indexed && !resolve_mem_host(display, out.ib.mem)) return false;
+    for (uint32_t stage = 0u; stage <= P::kStageFs; ++stage) {
+        for (uint32_t b = 0u; b < P::kMaxCbufs; ++b) {
+            auto& cb = out.cb[stage][b];
+            if (!cb.cpu && cb.mem.size) {
+                uint8_t* p = device.resolve_cpu(display, cb.mem.vram, cb.mem.size);
+                if (!p) return false;
+                cb.mem.vram = reinterpret_cast<uintptr_t>(p);
+                cb.cpu = p;
+            }
+        }
+    }
+    for (uint8_t i = 0u; i < fs.texture_count; ++i) {
+        const uint8_t unit = fs.tex_units[i];
+        if (unit >= P::kMaxUnits || !out.tex[P::kStageFs][unit].bound()) return false;
+        if (!resolve_mem_host(display, out.tex[P::kStageFs][unit].tex.mem)) return false;
+    }
+    return true;
+}
+
+bool resolve_fs_program(const P::State& st, pp::CompiledFragment& out) {
+    if (const auto* cached = find_pp_shader(st.fs)) {
+        out = cached->compiled;
+        return true;
+    }
+    if (st.fs_ir && pp::compile_fragment(*st.fs_ir, out)) return true;
+    return false;
+}
+
+bool collect_fs_uniforms_and_tex(const P::State& host_st, const pp::CompiledFragment& fs,
+                                 uint16_t fp16_u[pp::kMaxUniformVec4s * 4],
+                                 P::Texture bound_tex[pp::kMaxTextures],
+                                 P::Sampler bound_samp[pp::kMaxTextures]) {
+    for (uint8_t i = 0u; i < fs.uniform_vec4s; ++i) {
+        const auto& u = fs.uniforms[i];
+        if (u.buf >= P::kMaxCbufs) return false;
+        const auto& cb = host_st.cb[P::kStageFs][u.buf];
+        const auto* base = cb.cpu ? cb.cpu : gpu::sw::mem_at(static_cast<const uint8_t*>(nullptr), cb.mem.vram);
+        const uint64_t sz = cb.cpu || (cb.bytes && cb.bytes < cb.mem.size) ? cb.bytes : cb.mem.size;
+        if (!base || uint64_t(u.vec4_index) * 16u + 16u > sz) return false;
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            fp16_u[i * 4u + k] = pp::f32_bits_to_f16(abi::rd_le32(base + uint64_t(u.vec4_index) * 16u + k * 4u));
+        }
+    }
+    for (uint8_t i = 0u; i < fs.texture_count; ++i) {
+        const uint8_t unit = fs.tex_units[i];
+        if (unit >= P::kMaxUnits || !host_st.tex[P::kStageFs][unit].bound()) return false;
+        const auto& tb = host_st.tex[P::kStageFs][unit];
+        if (tb.tex.target != abi::PipeTexTarget::k2D || tb.tex.driver_layout || tb.tex.driver_zs ||
+            tb.tex.samples != 1u || !tb.tex.width || !tb.tex.height ||
+            tb.tex.width > 256u || tb.tex.height > 256u) {
+            return false;
+        }
+        const auto& fi = P::fmt_info(tb.tex.fmt);
+        if (fi.compressed || !fi.bytes) return false;
+        uint8_t dummy[4]{};
+        const uint8_t zero[4]{};
+        if (!unpack_texel_rgba8(tb.tex.fmt, zero, dummy)) return false;
+        bound_tex[i] = tb.tex;
+        bound_samp[i] = tb.samp;
+    }
+    return true;
+}
+
+// GPU-side GP vertex + programmable PP fragment draw (supports 0..4 varyings, textures, uniforms, alpha blend).
+bool shade_custom(const P::State& st, const P::Draw& draw, const pp::CompiledFragment& fs,
+                  const uint16_t fp16_u[pp::kMaxUniformVec4s * 4],
+                  const P::Texture bound_tex[pp::kMaxTextures],
+                  const P::Sampler bound_samp[pp::kMaxTextures]) {
+    if (!vertex.ready || !st.vs_ir || !st.fs_ir || fs.varying_count > gp::Compiler::kMaxVaryings) return false;
+    if (st.gs || st.gs_ir || st.tcs || st.tcs_ir || st.tes || st.tes_ir || st.so.nbuf || st.views != 1u ||
+        draw.prim < abi::PipePrim::kTriangles || draw.prim > abi::PipePrim::kPolygon ||
+        st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill ||
+        (st.rs.flags & (abi::kPipeRsDiscard | abi::kPipeRsPolyStipple | abi::kPipeRsDepthClamp |
+                        abi::kPipeRsOffsetFill | abi::kPipeRsTwoSide)) ||
+        P::target_samples(st) != 1u || !(st.ms.mask & 1u) || st.ms.alpha_to_coverage || st.ms.alpha_to_one ||
+        st.rs.cull == abi::PipeCull::kFrontAndBack || st.count_stats) return false;
+
+    const auto& c = st.color[0];
+    const auto& vp = st.vp;
+    if (!(vp.w > 0 && (vp.h > 0 || vp.h < 0) && vp.znear >= 0 && vp.znear <= 1 && vp.zfar >= 0 && vp.zfar <= 1))
+        return false;
+
+    const P::Rect area = st.scissor_en ? st.scissor : P::Rect{0, 0, c.width, c.height};
+    if (!area.w || !area.h || area.x + area.w > c.width || area.y + area.h > c.height ||
+        area.w > 4096 || area.h > 4096) return false;
+
+    namespace fm = gpu::fmath;
+    const float x0 = fm::max(0, fm::ceil(vp.x - 0.5f) - area.x);
+    const float y0 = fm::max(0, fm::ceil(fm::min(vp.y, vp.y + vp.h) - 0.5f) - area.y);
+    const float x1 = fm::min(float(area.w), fm::ceil(vp.x + vp.w - 0.5f) - area.x);
+    const float y1 = fm::min(float(area.h), fm::ceil(fm::max(vp.y, vp.y + vp.h) - 0.5f) - area.y);
+    if (!(x0 < x1 && y0 < y1)) return false;
+    const P::Rect clip{uint32_t(x0), uint32_t(y0), uint32_t(x1 - x0), uint32_t(y1 - y0)};
+
+    S::Io inputs[gp::Compiler::kMaxVaryings]{};
+    bool any_flat = false;
+    for (uint8_t i = 0u; i < fs.varying_count; ++i) {
+        const uint8_t idx = fs.varying_inputs[i];
+        if (idx >= st.fs_ir->inputs.size()) return false;
+        inputs[i] = st.fs_ir->inputs[idx];
+        if (inputs[i].interp == S::Interp::kNoPerspective) return false;
+        if (inputs[i].interp == S::Interp::kFlat ||
+            (inputs[i].sem == S::Sem::kColor && (st.rs.flags & abi::kPipeRsFlatShade))) {
+            any_flat = true;
+        }
+    }
+    // Mixed flat + smooth varyings across multiple slots need per-slot provoking; fall back to SW VS if mixed.
+    if (any_flat && fs.varying_count > 1u) {
+        for (uint8_t i = 0u; i < fs.varying_count; ++i) {
+            const bool f = inputs[i].interp == S::Interp::kFlat ||
+                           (inputs[i].sem == S::Sem::kColor && (st.rs.flags & abi::kPipeRsFlatShade));
+            if (!f) return false;
+        }
+    }
+
+    const bool ccw = (st.rs.flags & abi::kPipeRsFrontCcw) != 0u;
+    uint32_t cull = 0u;
+    if (st.rs.cull == abi::PipeCull::kBack) cull = ccw ? 0x20000u : 0x40000u;
+    if (st.rs.cull == abi::PipeCull::kFront) cull = ccw ? 0x40000u : 0x20000u;
+
+    static mali::Inputs in;
+    static gp::Compiler custom_compiler;
+    gp::AttributeBounds measured;
+    const uint32_t max_verts = fs.varying_count ? (kDmaSize / (fs.varying_count * 16u)) : VertexJob::kCapacity;
+    const uint32_t limit = max_verts < VertexJob::kCapacity ? max_verts : VertexJob::kCapacity;
+    if (!in.prepare(st, draw, any_flat, limit) || !measured.measure(in, any_flat)) return false;
+    const unsigned n = in.data.size() / (measured.attribs * 4u);
+    if (n > limit || !vertex.reserve(device, in.data.size() * sizeof(float))) return false;
+    if (!custom_compiler.compile_multi(st, measured, inputs, fs.varying_count, any_flat, area)) return false;
+    if (!pp_aux.ensure(device)) return false;
+
+    const bool z = st.ds.depth_test && st.zs.valid();
+    pass.color = c;
+    pass.zs = z ? st.zs : P::Surface{};
+    pass.compare = z ? st.ds.depth_func : abi::PipeCompare::kAlways;
+    pass.write_z = z && st.ds.depth_write;
+    pass.custom_pp = true;
+    pass.fs = fs;
+    pass.blend = st.blend[0];
+    for (unsigned k = 0; k < 4u; ++k) pass.blend_color[k] = st.blend_color[k];
+    for (unsigned k = 0; k < uint32_t(fs.uniform_vec4s) * 4u; ++k) pass.fp16_uniforms[k] = fp16_u[k];
+    pass.tex_count = fs.texture_count;
+    for (unsigned k = 0; k < fs.texture_count; ++k) {
+        pass.tex[k] = bound_tex[k];
+        pass.samp[k] = bound_samp[k];
+    }
+    pass.box = pass.batch.clip = area;
+    vertex.cull = cull;
+    vertex.clip = clip;
+    for (unsigned k = 0; k < 2u; ++k) vertex.bounds[0][k] = custom_compiler.bounds[k];
+    for (unsigned i : in.indices) vertex.mem->elements[vertex.indices++] = abi::cpu_to_le16(i);
+    ++vertex.uploads;
+    vertex.append(custom_compiler.program, custom_compiler.words, custom_compiler.nwords,
+                  in.data.data(), measured.attribs, n, fs.varying_count, PpAux::kVaryingVa);
+    return true;
+}
+
+} // namespace
+
+bool mali_sys_take(FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
+    if (!device.ready || !bytes) return false;
+    if (self->sys_limit && (bytes > self->sys_limit || self->sys_used > self->sys_limit - bytes)) return false;
+    uint64_t actual = 0;
+    if (!device.sys_take(bytes, off, cpu, actual)) return false;
+    self->sys_used += actual;
+    return true;
+}
+
+void mali_sys_give(FbDev* self, uint64_t off) {
+    const uint64_t sz = device.sys_give(off);
+    self->sys_used -= (sz <= self->sys_used) ? sz : self->sys_used;
+}
+
+uint8_t* mali_sys_cpu(const FbDev* self, uint64_t off, uint64_t bytes) {
+    return device.resolve_cpu(self, off, bytes);
+}
+
+void mali_wait_idle(FbDev* dev) {
+    (void)flush(dev);
+}
+
+bool mali_pipe_write(FbDev* dev, uint64_t dst, const void* data, uint32_t bytes) {
+    if (!flush(dev)) return false;
+    uint8_t* p = device.resolve_cpu(dev, dst, bytes);
+    if (!p) return false;
+    if (bytes) __builtin_memcpy(p, data, bytes);
+    return true;
+}
+
+bool mali_pipe_copy(FbDev* dev, uint64_t dst, uint64_t src, uint64_t bytes) {
+    if (!flush(dev)) return false;
+    uint8_t* to = device.resolve_cpu(dev, dst, bytes);
+    uint8_t* from = device.resolve_cpu(dev, src, bytes);
+    if (!to || !from) return false;
+    if (bytes) __builtin_memmove(to, from, size_t(bytes));
+    return true;
+}
+
+void mali_pipe_caps(FbDev*, abi::PipeCaps& c) {
+    c = {};
+    c.level = static_cast<uint32_t>(abi::PipeLevel::kSm2);
+    c.hw_level = c.level;
+    c.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatFallback | abi::kPipeFeatNpot;
+    c.max_tex_size = 256u;
+    c.max_tex3d_size = 0u;
+    c.max_cube_size = 0u;
+    c.max_layers = 1u;
+    c.max_fs_units = pp::kMaxTextures;
+    c.max_vs_units = 0u;
+    c.max_targets = 1u;
+    c.max_attribs = P::kMaxAttribs;
+    c.max_varyings = pp::kMaxVaryings;
+    c.max_cbuf_vec4s = pp::kMaxUniformVec4s;
+    c.max_vs_insts = 512u;
+    c.max_fs_insts = 128u;
+    c.max_temps = 10u;
+    c.max_point_size = bits(1.0f);
+    c.max_line_width = bits(1.0f);
+    c.sample_counts = 1u;
+}
+
+uint32_t mali_pipe_fmt_caps(FbDev*, abi::PipeFmt f) {
+    uint32_t c = P::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u;
+    switch (f) {
+    case abi::PipeFmt::kB8G8R8A8Unorm:
+    case abi::PipeFmt::kR8G8B8A8Unorm:
+        return c | abi::kFmtCapRender | abi::kFmtCapBlend | abi::kFmtCapFilter;
+    case abi::PipeFmt::kZ24UnormS8Uint:
+        return c | abi::kFmtCapRender;
+    case abi::PipeFmt::kB5G6R5Unorm:
+    case abi::PipeFmt::kB4G4R4A4Unorm:
+    case abi::PipeFmt::kB5G5R5A1Unorm:
+    case abi::PipeFmt::kR8Unorm:
+    case abi::PipeFmt::kR8G8Unorm:
+    case abi::PipeFmt::kB8G8R8A8Srgb:
+    case abi::PipeFmt::kR8G8B8A8Srgb:
+        return c | abi::kFmtCapFilter;
+    default:
+        return c;
+    }
+}
+
+bool mali_pipe_draw_supported(FbDev* display, const P::State& st, const P::Draw& draw) {
+    if (!device.ready) return pipe_decline(display, "mali400: GPU not ready");
+    if (st.gs || st.gs_ir || st.tcs || st.tcs_ir || st.tes || st.tes_ir || st.so.nbuf)
+        return pipe_decline(display, "mali400: GS/tess/SO unsupported");
+    if (st.ncolor != 1u || !st.color[0].valid() || P::target_samples(st) != 1u || st.views != 1u)
+        return pipe_decline(display, "mali400: unsupported target count/MSAA");
+    if (draw.instances != 1u || draw.count < 3u || draw.count > kMaxVertices)
+        return pipe_decline(display, "mali400: unsupported draw/instance count");
+    if (draw.prim < abi::PipePrim::kTriangles || draw.prim > abi::PipePrim::kPolygon)
+        return pipe_decline(display, "mali400: unsupported primitive");
+    const auto& c = st.color[0];
+    if (c.fmt != abi::PipeFmt::kR8G8B8A8Unorm && c.fmt != abi::PipeFmt::kB8G8R8A8Unorm)
+        return pipe_decline(display, "mali400: unsupported RT format");
+    if (!c.width || !c.height || c.width > 2048u || c.height > 2048u)
+        return pipe_decline(display, "mali400: RT size out of range");
+    if (st.ds.stencil || st.ds.bounds) return pipe_decline(display, "mali400: stencil/bounds unsupported");
+    const bool z = st.ds.depth_test && st.zs.valid();
+    if (z && (st.zs.fmt != abi::PipeFmt::kZ24UnormS8Uint || st.zs.width != c.width || st.zs.height != c.height))
+        return pipe_decline(display, "mali400: unsupported depth surface");
+    uint32_t tmp_blend[3]{};
+    if (!pp::pack_blend_words(st.blend[0], st.blend_color, tmp_blend))
+        return pipe_decline(display, "mali400: unsupported blend state");
+    if (!st.vs_ir) return pipe_decline(display, "mali400: missing vertex IR");
+    pp::CompiledFragment fs{};
+    if (!resolve_fs_program(st, fs)) return pipe_decline(display, "mali400: unsupported fragment shader");
+    if (fs.varying_count > gpu::sw::kMaxRasterInputs)
+        return pipe_decline(display, "mali400: too many varyings");
+
+    P::State host_st{};
+    if (!translate_state_to_host(display, st, draw, fs, host_st))
+        return pipe_decline(display, "mali400: unmapped buffer or surface");
+    if (!raster32::valid_surface(host_st.color[0]) || (z && !raster32::valid_surface(host_st.zs)))
+        return pipe_decline(display, "mali400: invalid surface layout");
+    uint16_t fp16_u[pp::kMaxUniformVec4s * 4]{};
+    P::Texture bound_tex[pp::kMaxTextures]{};
+    P::Sampler bound_samp[pp::kMaxTextures]{};
+    if (!collect_fs_uniforms_and_tex(host_st, fs, fp16_u, bound_tex, bound_samp))
+        return pipe_decline(display, "mali400: unsupported uniforms or texture");
+    return true;
+}
+
+bool mali_pipe_draw(FbDev* display, P::State& st, const P::Draw& draw) {
+    if (!draw.supported && !mali_pipe_draw_supported(display, st, draw)) return false;
+    pp::CompiledFragment fs{};
+    if (!resolve_fs_program(st, fs)) return pipe_decline(display, "mali400: unsupported fragment shader");
+
+    P::State host_st{};
+    if (!translate_state_to_host(display, st, draw, fs, host_st))
+        return pipe_decline(display, "mali400: unmapped buffer or surface");
+    uint16_t fp16_u[pp::kMaxUniformVec4s * 4]{};
+    P::Texture bound_tex[pp::kMaxTextures]{};
+    P::Sampler bound_samp[pp::kMaxTextures]{};
+    if (!collect_fs_uniforms_and_tex(host_st, fs, fp16_u, bound_tex, bound_samp))
+        return pipe_decline(display, "mali400: unsupported uniforms or texture");
+
+    if ((vertex.draws || !pass.batch.vertices.empty()) && !flush(display))
+        return pipe_decline(display, "mali400: pending flush failed");
+
+    // 1. Primary path: full GPU-side GP vertex shader + PLBU binning + PP programmable fragment shader
+    if (shade_custom(host_st, draw, fs, fp16_u, bound_tex, bound_samp)) {
+        if (!flush(display)) return pipe_decline(display, "mali400: GP+PP execution failed");
+        ++pp_draws;
+        ++pipe_draws;
+        return true;
+    }
+
+    // 2. Fallback vertex path: SW vertex T&L -> GPU PLBU + GPU PP programmable fragment shader
+    const auto* mvs = find_mali_shader(st.vs);
+    P::State sw_st = host_st;
+    if (mvs && mvs->is_vertex) sw_st.vs = mvs->sw_vs;
+    if (find_pp_shader(sw_st.fs)) sw_st.fs = nullptr;
+    if (!sw_st.vs) return pipe_decline(display, "mali400: GP declined and no SW VS fallback");
+
+    gpu::sw::RasterBatch batch;
+    batch.limit = kMaxVertices;
+    if (fs.varying_count > 0u) {
+        batch.input = fs.varying_inputs[0];
+        if (fs.varying_count > 1u) {
+            batch.ninputs = fs.varying_count;
+            for (uint32_t i = 0u; i < fs.varying_count; ++i) {
+                const uint8_t idx = fs.varying_inputs[i];
+                batch.inputs[i] = {idx, idx, fs.varying_flat[i], false};
+            }
+        }
+    }
+    P::Rect box{};
+    const auto& c = host_st.color[0];
+    if (!gpu::sw::prepare_triangles(sw_st, draw, batch) || !raster32::bounds(batch, box) ||
+        box.x + box.w > c.width || box.y + box.h > c.height) {
+        return pipe_decline(display, "mali400: triangle preparation failed");
+    }
+    const auto& clip = batch.clip;
+    if (clip.w > 4096u || clip.h > 4096u) return pipe_decline(display, "mali400: clip out of range");
+    for (const auto& v : batch.vertices) {
+        if (!(v.x >= float(clip.x + clip.w) - 4096 && v.x < float(clip.x) + 4096 &&
+              v.y >= float(clip.y + clip.h) - 4096 && v.y < float(clip.y) + 4096 &&
+              v.inv_w > 0 && gpu::fmath::isfinite(v.inv_w))) {
+            return pipe_decline(display, "mali400: vertex out of range");
+        }
+    }
+
+    const bool z = host_st.ds.depth_test && host_st.zs.valid();
+    pass.color = c;
+    pass.zs = z ? host_st.zs : P::Surface{};
+    pass.compare = z ? host_st.ds.depth_func : abi::PipeCompare::kAlways;
+    pass.write_z = z && host_st.ds.depth_write;
+    pass.custom_pp = true;
+    pass.fs = fs;
+    pass.blend = host_st.blend[0];
+    for (unsigned k = 0; k < 4u; ++k) pass.blend_color[k] = host_st.blend_color[k];
+    for (unsigned k = 0; k < uint32_t(fs.uniform_vec4s) * 4u; ++k) pass.fp16_uniforms[k] = fp16_u[k];
+    pass.tex_count = fs.texture_count;
+    for (unsigned k = 0; k < fs.texture_count; ++k) {
+        pass.tex[k] = bound_tex[k];
+        pass.samp[k] = bound_samp[k];
+    }
+    pass.box = box;
+    pass.batch = static_cast<gpu::sw::RasterBatch&&>(batch);
+
+    if (!flush(display)) return pipe_decline(display, "mali400: PP execution failed");
+    ++host_draws;
+    ++pp_draws;
+    ++pipe_draws;
+    return true;
+}
+
+bool mali_pipe_clear(FbDev* display, P::State& st, const P::Clear& op) {
+    if (!device.ready) return pipe_decline(display, "mali400: GPU not ready");
+    if (!op.mask) return true;
+    if (op.mask & abi::kPipeClearStencil) return pipe_decline(display, "mali400: stencil clear unsupported");
+    if (!flush(display)) return pipe_decline(display, "mali400: pending flush failed");
+
+    const bool clr_color = (op.mask & abi::kPipeClearColor) != 0u;
+    const bool clr_depth = (op.mask & abi::kPipeClearDepth) != 0u;
+    if (clr_color && (st.ncolor != 1u || !st.color[0].valid() ||
+                      (!(op.mask & abi::kPipeClearNoMasks) && st.blend[0].color_mask != 0xFu))) {
+        return pipe_decline(display, "mali400: unsupported color clear state");
+    }
+    if (clr_depth && (!st.zs.valid() || st.zs.fmt != abi::PipeFmt::kZ24UnormS8Uint ||
+                      (!(op.mask & abi::kPipeClearNoMasks) && !st.ds.depth_write))) {
+        return pipe_decline(display, "mali400: unsupported depth clear state");
+    }
+
+    P::Surface c = clr_color ? st.color[0] : P::Surface{};
+    P::Surface z = clr_depth ? st.zs : P::Surface{};
+    if (clr_color) {
+        if (c.fmt != abi::PipeFmt::kR8G8B8A8Unorm && c.fmt != abi::PipeFmt::kB8G8R8A8Unorm)
+            return pipe_decline(display, "mali400: unsupported clear color format");
+        if (!resolve_mem_host(display, c.mem) || !raster32::valid_surface(c))
+            return pipe_decline(display, "mali400: unmapped clear color surface");
+    }
+    if (clr_depth) {
+        if (!resolve_mem_host(display, z.mem) || !raster32::valid_surface(z))
+            return pipe_decline(display, "mali400: unmapped clear depth surface");
+        if (clr_color && (z.width != c.width || z.height != c.height))
+            return pipe_decline(display, "mali400: mismatched clear dimensions");
+    }
+
+    const uint32_t fb_w = clr_color ? c.width : z.width;
+    const uint32_t fb_h = clr_color ? c.height : z.height;
+    if (!fb_w || !fb_h || fb_w > 2048u || fb_h > 2048u)
+        return pipe_decline(display, "mali400: clear dimensions out of range");
+
+    P::Rect area{0, 0, fb_w, fb_h};
+    if (st.scissor_en) {
+        const auto& sc = st.scissor;
+        if (!sc.w || !sc.h || sc.x >= fb_w || sc.y >= fb_h || sc.w > fb_w - sc.x || sc.h > fb_h - sc.y)
+            return pipe_decline(display, "mali400: invalid clear scissor");
+        area = sc;
+    }
+
+    auto clamp_u8 = [](float f) -> uint32_t {
+        if (f <= 0.0f) return 0u;
+        if (f >= 1.0f) return 255u;
+        return static_cast<uint32_t>(f * 255.0f + 0.5f);
+    };
+    const uint32_t clear_rgba = clamp_u8(op.color[0]) | (clamp_u8(op.color[1]) << 8) |
+                                (clamp_u8(op.color[2]) << 16) | (clamp_u8(op.color[3]) << 24);
+    const uint32_t clear_z24 = gpu::sw::unorm24(op.depth);
+    const bool rgba = clr_color && (c.fmt == abi::PipeFmt::kR8G8B8A8Unorm);
+
+    Mali400::Batch jobs{device};
+    for (unsigned y = 0; y < area.h; y += kWindow) {
+        for (unsigned x = 0; x < area.w; x += kWindow) {
+            const P::Rect r{area.x + x, area.y + y, area.w - x < kWindow ? area.w - x : kWindow,
+                            area.h - y < kWindow ? area.h - y : kWindow};
+            const unsigned w = (r.w + 15u) & ~15u, h = (r.h + 15u) & ~15u;
+            Coverage cov;
+            for (unsigned row = 0; row < h / kTileSize; ++row) cov.rows[row] = (1u << (w / kTileSize)) - 1u;
+            Commands cmd{device};
+            cmd.begin(w, h);
+            cmd.clear_zs = clear_z24;
+            if (!cmd.run(w, h, clr_depth, rgba, clear_rgba, &jobs))
+                return pipe_decline(display, "mali400: PP clear job failed");
+            if (clr_color) transfer(c, device.color, r, w * 4u, cov, true);
+            if (clr_depth) transfer(z, device.depth, r, w * 4u, cov, true);
+        }
+    }
+    if (!jobs.finish()) return pipe_decline(display, "mali400: clear MMU finish failed");
+    return true;
 }
 
 } // namespace fb::mali

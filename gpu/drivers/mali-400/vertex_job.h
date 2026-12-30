@@ -98,7 +98,8 @@ struct VertexJob {
     }
 
     void append(const gp::Program& program, const uint32_t* uniforms, unsigned nwords,
-                const float* data, unsigned attribs, unsigned count) {
+                const float* data, unsigned attribs, unsigned count,
+                unsigned nvars = 1, uint32_t var_base = kColorOut) {
         auto* attrs = mem->attributes[draws];
         const unsigned stride = 16 * attribs;
         for (unsigned i = 0; i < attribs; ++i) {
@@ -124,8 +125,11 @@ struct VertexJob {
         auto* out = mem->outputs[draws];
         out[0] = cpu_to_le32(kPosition + 16 * vertices);
         out[1] = cpu_to_le32(0x8020);
-        out[2] = cpu_to_le32(kColorOut + 16 * vertices);
-        out[3] = cpu_to_le32(0x8003);
+        const uint32_t vstride = nvars * 16u;
+        for (unsigned vi = 0; vi < nvars; ++vi) {
+            out[2 + 2 * vi] = cpu_to_le32(var_base + vertices * vstride + vi * 16u);
+            out[3 + 2 * vi] = cpu_to_le32((vstride << 11) | 3u);
+        }
         auto* u = mem->uniforms[draws];
         for (unsigned i = 0; i < nwords; ++i) u[i] = cpu_to_le32(uniforms[i]);
         auto* code = mem->programs[draws];
@@ -136,7 +140,7 @@ struct VertexJob {
         emit(0x100u | ((attribs - 1) << 24), 0x10000042u);
         emit(3, 0x10000041u);
         emit(va(attrs), 0x20000000u | (attribs << 17));
-        emit(va(out), 0x20000008u | (2u << 17));
+        emit(va(out), 0x20000008u | ((1u + nvars) << 17));
         emit((count << 24) | 1u, count >> 8);
         emit(0, 0x60000000u);
         ++draws;

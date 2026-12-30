@@ -39,7 +39,7 @@ struct Shader {
                 if (type == 3) declared_s |= 1u << nr, sampler_type[nr] = dw[i] >> 22 & 3;
                 else if (type == 1 && nr < 11) declared_t |= 1u << nr, t_mask[nr] = dw[i] >> 10 & 15;
                 else fail("declaration of register type %u, %u", type, nr);
-            } else if (op >= 0x15 && op <= 0x17) {
+            } else if (op >= 0x15 && op <= 0x18) {
                 ++tex;
             } else {
                 ++alu;
@@ -48,26 +48,41 @@ struct Shader {
         if (alu > 64 || tex > 32 || dcl > 27 || dw.size() % 3 || dw.empty()) fail("program of %u arithmetic and %u texture instructions", alu, tex);
     }
     // t: interpolated registers, sample: unit, register of the coordinates, projected
-    Color run(const Color* t, const Color* constants, uint32_t have, const std::function<Color(uint32_t, uint32_t, bool, const Color*)>& sample) const {
-        Color r[16] = {}, out = {};
-        uint32_t written[16] = {}, out_mask = 0;
+    Color run(const Color* t, const Color* constants, uint32_t have, const std::function<Color(uint32_t, uint32_t, bool, const Color*)>& sample,
+              bool* killed = nullptr, bool* wrote_depth = nullptr, double* out_depth = nullptr) const {
+        Color r[16] = {}, u[4] = {}, out = {};
+        uint32_t written[16] = {}, u_written[4] = {}, out_mask = 0;
+        if (killed) *killed = false;
+        if (wrote_depth) *wrote_depth = false;
         for (size_t i = 0; i + 2 < dw.size(); i += 3) {
             const uint32_t a0 = dw[i], a1 = dw[i + 1], a2 = dw[i + 2], op = a0 >> 24 & 31, dt = a0 >> 19 & 7, dn = a0 >> 14 & 15;
             if (op == 0x19 || op == 0) continue;
-            Color v;
+            Color v{};
             uint32_t mask = a0 >> 10 & 15;
-            if (op == 0x15 || op == 0x16) {
+            if (op == 0x18) { // TEXKILL
+                const uint32_t ct = a1 >> 24 & 7, cn = a1 >> 17 & 15;
+                const Color& kv = (ct == 0) ? r[cn & 15] : (ct == 1 && cn < 11) ? t[cn] : (fail("texkill reg %u %u", ct, cn), r[0]);
+                for (int k = 0; k < 4; ++k) u_written[k] = 0; // texture ops invalidate unpreserved U regs
+                if (kv.c[0] < 0.0 || kv.c[1] < 0.0 || kv.c[2] < 0.0 || kv.c[3] < 0.0) {
+                    if (killed) *killed = true;
+                    return out;
+                }
+                continue;
+            }
+            if (op == 0x15 || op == 0x16 || op == 0x17) {
                 const uint32_t unit = a0 & 15, ct = a1 >> 24 & 7, cn = a1 >> 17 & 15;
                 if ((ct == 0 ? (written[cn] & 3) != 3 : ct != 1 || !(declared_t >> cn & 1)) || !(declared_s >> unit & 1) || dt) return fail("texture instruction %x %x", a0, a1), out;
+                for (int k = 0; k < 4; ++k) u_written[k] = 0; // texture ops invalidate unpreserved U regs
                 v = sample(unit, cn, op == 0x16, ct ? nullptr : &r[cn]), mask = 15;
             } else {
                 int constant = -1;
                 auto src = [&](uint32_t type, uint32_t nr, uint32_t sel) {
-                    Color base{}, c;
+                    Color base{}, c{};
                     uint32_t valid = 15;
                     if (type == 0) base = r[nr & 15], valid = written[nr & 15];
                     else if (type == 1 && nr < 11 && (declared_t >> nr & 1)) base = t[nr], valid = t_mask[nr];
                     else if (type == 2 && (have >> nr & 1)) base = constants[nr];
+                    else if (type == 6 && nr < 3) base = u[nr], valid = u_written[nr];
                     else fail("source register type %u, %u", type, nr);
                     if (type == 2 && constant >= 0 && constant != static_cast<int>(nr)) fail("constants %u and %u in one instruction", nr, static_cast<uint32_t>(constant));
                     if (type == 2) constant = static_cast<int>(nr);
@@ -78,23 +93,49 @@ struct Shader {
                     }
                     return c;
                 };
-                const int n = op == 2 ? 1 : op == 4 ? 3 : 2;
+                const int n = (op == 2 || op == 8 || op == 9 || op == 10 || op == 11 || op == 12 || op == 16 || op == 17 || op == 18) ? 1
+                            : (op == 4 || op == 5 || op == 13) ? 3 : 2;
                 const Color a = src(a0 >> 7 & 7, a0 >> 2 & 31, a1 >> 16);
                 const Color b = n > 1 ? src(a1 >> 13 & 7, a1 >> 8 & 31, (a1 & 255) << 8 | a2 >> 24) : Color{};
                 const Color c = n > 2 ? src(a2 >> 21 & 7, a2 >> 16 & 31, a2 & 0xffff) : Color{};
-                const double dot = a.c[0] * b.c[0] + a.c[1] * b.c[1] + a.c[2] * b.c[2];
+                const double dot2 = a.c[0] * b.c[0] + a.c[1] * b.c[1];
+                const double dot3 = dot2 + a.c[2] * b.c[2];
                 for (int k = 0; k < 4; ++k) {
                     switch (op) {
                     case 1: v.c[k] = a.c[k] + b.c[k]; break;
                     case 2: v.c[k] = a.c[k]; break;
                     case 3: v.c[k] = a.c[k] * b.c[k]; break;
                     case 4: v.c[k] = a.c[k] * b.c[k] + c.c[k]; break;
-                    case 6: v.c[k] = dot; break;
-                    case 7: v.c[k] = dot + a.c[3] * b.c[3]; break;
+                    case 5: v.c[k] = dot2 + c.c[k]; break;
+                    case 6: v.c[k] = dot3; break;
+                    case 7: v.c[k] = dot3 + a.c[3] * b.c[3]; break;
+                    case 8: v.c[k] = a.c[k] - std::floor(a.c[k]); break;
+                    case 9: v.c[k] = a.c[0] != 0.0 ? (1.0 / a.c[0]) : 0.0; break;
+                    case 10: v.c[k] = a.c[0] != 0.0 ? (1.0 / std::sqrt(std::fabs(a.c[0]))) : 0.0; break;
+                    case 11: v.c[k] = std::exp2(a.c[0]); break;
+                    case 12: v.c[k] = a.c[0] != 0.0 ? std::log2(std::fabs(a.c[0])) : -1e30; break;
+                    case 13: v.c[k] = a.c[k] >= 0.0 ? b.c[k] : c.c[k]; break;
+                    case 14: v.c[k] = std::min(a.c[k], b.c[k]); break;
+                    case 15: v.c[k] = std::max(a.c[k], b.c[k]); break;
+                    case 16: v.c[k] = std::floor(a.c[k]); break;
+                    case 17: v.c[k] = std::fmod(a.c[k], 1.0); break;
+                    case 18: v.c[k] = std::trunc(a.c[k]); break;
+                    case 19: v.c[k] = a.c[k] >= b.c[k] ? 1.0 : 0.0; break;
+                    case 20: v.c[k] = a.c[k] < b.c[k] ? 1.0 : 0.0; break;
                     default: return fail("operation %u", op, 0), out;
                     }
                     if (a0 & 1u << 22) v.c[k] = sat(v.c[k]);
                 }
+            }
+            if (dt == 5 && !dn) { // oD depth output (.w)
+                if ((mask & 8u) && wrote_depth && out_depth) *wrote_depth = true, *out_depth = v.c[3];
+                continue;
+            }
+            if (dt == 6 && dn < 3) {
+                for (int k = 0; k < 4; ++k)
+                    if (mask >> k & 1) u[dn].c[k] = v.c[k];
+                u_written[dn] |= mask;
+                continue;
             }
             if (dt != 0 && !(dt == 4 && !dn)) return fail("destination register type %u, %u", dt, dn), out;
             Color& to = dt ? out : r[dn];
@@ -102,11 +143,17 @@ struct Shader {
                 if (mask >> k & 1) to.c[k] = v.c[k];
             (dt ? out_mask : written[dn]) |= mask;
         }
-        if (out_mask != 15) fail("components %x of the colour", out_mask, 0);
+        if (out_mask != 15 && !(wrote_depth && *wrote_depth)) fail("components %x of the colour", out_mask, 0);
         for (double& k : out.c) k = sat(k);
         return out;
     }
-    static bool reads(uint32_t op, uint32_t mask, int k) { return op == 6 ? k < 3 : op == 7 || (mask >> k & 1); }
+    static bool reads(uint32_t op, uint32_t mask, int k) {
+        if (op == 5) return k < 2 || (mask >> k & 1);
+        if (op == 6) return k < 3;
+        if (op == 7) return true;
+        if (op >= 9 && op <= 12) return k == 0;
+        return (mask >> k & 1) != 0;
+    }
 };
 
 struct Card {
@@ -634,8 +681,12 @@ struct Card {
                     }
                     for (unsigned k = 0; k < 4; ++k) t[u].c[k] /= denom;
                 }
-                const Color c = shader.run(t, constants, constants_set, texture);
-                shade(x, y, w[0] * v[0].z + w[1] * v[1].z + w[2] * v[2].z, c, area > 0);
+                bool killed = false, wrote_depth = false;
+                double out_depth = 0.0;
+                const Color c = shader.run(t, constants, constants_set, texture, &killed, &wrote_depth, &out_depth);
+                if (killed) continue;
+                const double z = wrote_depth ? out_depth : (w[0] * v[0].z + w[1] * v[1].z + w[2] * v[2].z);
+                shade(x, y, z, c, area > 0);
             }
     }
     static bool compare(uint32_t mode, double a, double b) {

@@ -50,6 +50,10 @@ void bifrost_status(FbDev*, gpu::Vec<char>& out) {
     append_u64(out, g_gpu.jobs_submitted);
     append_str(out, " draws=");
     append_u64(out, g_gpu.draws_done);
+    append_str(out, " pipe_draws=");
+    append_u64(out, g_gpu.pipe_draws_done);
+    append_str(out, " dispatches=");
+    append_u64(out, g_gpu.dispatches_done);
 }
 
 // Hardware-accelerated Bifrost v7 MFBD tile clear on JS0 for linear 32-bit targets mapped in AS0.
@@ -182,6 +186,8 @@ void attach_mali_bifrost(abi::IoRing& ring, FbDev& display) {
             usr::KlogLine(ring).s("[mali-bifrost] MMU AS0 setup failed");
             return;
         }
+        g_gpu.fb_bytes = display.vram_bytes;
+        g_gpu.fb_cpu = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(display.pixels));
 
         display.hw_info = "mali-g31-detected";
         if (g_gpu.verify_jm()) {

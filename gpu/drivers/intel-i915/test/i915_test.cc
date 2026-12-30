@@ -198,8 +198,8 @@ void test_pineview_accel() {
           !pineview_fill(&fb, fb.vram_bytes - 64, 16, 15, 0, 2, 1, 0), "reject unsafe BLTs");
     abi::PipeCaps caps{};
     if (fb.pipe_caps) fb.pipe_caps(&fb, caps);
-    check(caps.level == static_cast<uint32_t>(abi::PipeLevel::kFixed) && (caps.features & abi::kPipeFeatHw),
-          "advertise fixed-function hardware");
+    check(caps.level == static_cast<uint32_t>(abi::PipeLevel::kSm2) && (caps.features & abi::kPipeFeatHw),
+          "advertise programmable Gen3 SM2 hardware");
     P::Surface surface{};
     surface.fmt = PipeFmt::kB8G8R8A8Unorm;
     surface.width = surface.height = 16, surface.pitch = 64, surface.mem.size = 1024;
@@ -564,6 +564,131 @@ void test_notes() {
     run("polygon stipple of more than 4x4 pixels", nullptr, [](P::State& s, P::Fixed&) { s.rs.flags = abi::kPipeRsPolyStipple, s.rs.poly_stipple[5] = 1; });
 }
 
+// End-to-end programmable pipe_draw test: VS + Gen3 FS + multi-texture + constants + blend + kill + SW fallback decline
+void test_pipe_draw() {
+    namespace sh = gpu::shader;
+    g_rig.open();
+    g_where = g_rig.name + ", programmable pipe_draw";
+    fb::FbDev* b = dev();
+
+    // Verify caps & hooks
+    abi::PipeCaps caps{};
+    b->pipe_caps(b, caps);
+    check(caps.level == static_cast<uint32_t>(abi::PipeLevel::kSm2) && caps.max_fs_units == 8u && caps.max_cbuf_vec4s == 32u,
+          "%s: SM2 caps", g_where.c_str());
+    check(b->pipe_shader_create && b->pipe_shader_destroy && b->pipe_draw_supported && b->pipe_draw && b->pipe_buf_sys,
+          "%s: programmable hooks attached", g_where.c_str());
+
+    // Build pass-through VS (position + uv + color)
+    sh::Module vs_ir;
+    vs_ir.stage = sh::Stage::kVertex;
+    vs_ir.input(sh::Sem::kGeneric, 0);
+    vs_ir.input(sh::Sem::kGeneric, 1);
+    vs_ir.input(sh::Sem::kGeneric, 2);
+    vs_ir.output(sh::Sem::kPosition, 0);
+    vs_ir.output(sh::Sem::kTexCoord, 0);
+    vs_ir.output(sh::Sem::kColor, 0);
+    vs_ir.emit(sh::Op::kMov, sh::odst(0), sh::isrc(0));
+    vs_ir.emit(sh::Op::kMov, sh::odst(1), sh::isrc(1));
+    vs_ir.emit(sh::Op::kMov, sh::odst(2), sh::isrc(2));
+
+    // Build FS: sample texture[0] & texture[1], multiply by tint constant c0 and add color*c1
+    sh::Module fs_ir;
+    fs_ir.stage = sh::Stage::kFragment;
+    fs_ir.input(sh::Sem::kTexCoord, 0);
+    fs_ir.input(sh::Sem::kColor, 0);
+    fs_ir.output(sh::Sem::kColor, 0);
+    fs_ir.sampler(0, sh::TexTarget::k2D);
+    fs_ir.sampler(1, sh::TexTarget::k2D);
+    fs_ir.cbuf(0, 1);
+    fs_ir.temp(2);
+    sh::Inst s0{}, s1{};
+    s0.op = sh::Op::kTex; s0.dst = sh::rdst(0); s0.src[0] = sh::isrc(0); s0.unit = 0; s0.target = sh::TexTarget::k2D;
+    s1.op = sh::Op::kTex; s1.dst = sh::rdst(1); s1.src[0] = sh::isrc(0); s1.unit = 1; s1.target = sh::TexTarget::k2D;
+    fs_ir.code.push(s0);
+    fs_ir.code.push(s1);
+    fs_ir.emit(sh::Op::kMul, sh::rdst(0), sh::rsrc(0), sh::rsrc(1));
+    fs_ir.emit(sh::Op::kMad, sh::odst(0), sh::rsrc(0), sh::csrc(0, 0), sh::isrc(1));
+
+    P::Shader* vs = b->pipe_shader_create(b, vs_ir);
+    P::Shader* fs = b->pipe_shader_create(b, fs_ir);
+    check(vs != nullptr && fs != nullptr, "%s: create VS and FS", g_where.c_str());
+
+    // Unsupported FS (control flow) cleanly rejected by pipe_shader_create
+    sh::Module bad_fs;
+    bad_fs.stage = sh::Stage::kFragment;
+    bad_fs.input(sh::Sem::kColor, 0);
+    bad_fs.output(sh::Sem::kColor, 0);
+    bad_fs.emit(sh::Op::kIf, {}, sh::isrc(0));
+    bad_fs.emit(sh::Op::kMov, sh::odst(0), sh::isrc(0));
+    bad_fs.emit(sh::Op::kEndIf, {});
+    check(b->pipe_shader_create(b, bad_fs) == nullptr, "%s: reject unsupported control-flow FS", g_where.c_str());
+
+    // Prepare 2 textures in VRAM (unit 0 = solid (0.5, 1.0, 0.5, 1.0), unit 1 = solid (1.0, 0.5, 0.5, 1.0))
+    const P::Texture t0 = make_texture(PipeTexTarget::k2D, 16, 16, PipeFmt::kB8G8R8A8Unorm, 1, kTexAt);
+    const P::Texture t1 = make_texture(PipeTexTarget::k2D, 16, 16, PipeFmt::kB8G8R8A8Unorm, 1, kTexAt + kTexRoom);
+    std::vector<uint32_t> px0(16 * 16, 0xff80ff80u), px1(16 * 16, 0xffff8080u);
+    check(b->pipe_tex_write(b, t0, 0, 0, 0, 0, 16, 16, px0.data()), "%s: upload tex0", g_where.c_str());
+    check(b->pipe_tex_write(b, t1, 0, 0, 0, 0, 16, 16, px1.data()), "%s: upload tex1", g_where.c_str());
+
+    // Vertex buffer in system memory (pipe_buf_sys = true): fullscreen quad covering 64x64
+    struct Vtx { float pos[4], uv[4], col[4]; };
+    static const Vtx quad[6] = {
+        {{-1, -1, 0.5f, 1}, {0.5f, 0.5f, 0, 1}, {0.25f, 0.0f, 0.0f, 1.0f}},
+        {{ 1, -1, 0.5f, 1}, {0.5f, 0.5f, 0, 1}, {0.25f, 0.0f, 0.0f, 1.0f}},
+        {{ 1,  1, 0.5f, 1}, {0.5f, 0.5f, 0, 1}, {0.25f, 0.0f, 0.0f, 1.0f}},
+        {{-1, -1, 0.5f, 1}, {0.5f, 0.5f, 0, 1}, {0.25f, 0.0f, 0.0f, 1.0f}},
+        {{ 1,  1, 0.5f, 1}, {0.5f, 0.5f, 0, 1}, {0.25f, 0.0f, 0.0f, 1.0f}},
+        {{-1,  1, 0.5f, 1}, {0.5f, 0.5f, 0, 1}, {0.25f, 0.0f, 0.0f, 1.0f}},
+    };
+    const float fs_c0[4] = {0.5f, 0.5f, 1.0f, 1.0f}; // tex0*tex1*c0 + col = (0.25+0.25, 0.25, 0.25, 1.0)
+
+    P::State st{};
+    st.ncolor = 1;
+    st.color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt);
+    st.vp = {0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH), 0.0f, 1.0f};
+    st.vs = vs;
+    st.fs = fs;
+    st.nattrib = 3;
+    st.vb[0] = {{reinterpret_cast<uintptr_t>(quad), sizeof(quad)}, sizeof(Vtx), 0, 0};
+    st.attrib[0] = {0, 0, PipeFmt::kR32G32B32A32Float, 0};
+    st.attrib[1] = {1, 0, PipeFmt::kR32G32B32A32Float, 16};
+    st.attrib[2] = {2, 0, PipeFmt::kR32G32B32A32Float, 32};
+    st.cb[1][0] = {reinterpret_cast<const uint8_t*>(fs_c0), {}, sizeof(fs_c0)};
+    st.tex[1][0].tex = t0;
+    st.tex[1][0].samp.min = st.tex[1][0].samp.mag = abi::PipeFilter::kNearest;
+    st.tex[1][1].tex = t1;
+    st.tex[1][1].samp.min = st.tex[1][1].samp.mag = abi::PipeFilter::kNearest;
+
+    P::Clear cl{};
+    cl.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
+    cl.color[0] = 0, cl.color[1] = 0, cl.color[2] = 0, cl.color[3] = 1;
+    check(b->pipe_clear(b, st, cl), "%s: clear", g_where.c_str());
+
+    P::Draw dr{};
+    dr.prim = abi::PipePrim::kTriangles, dr.count = 6, dr.instances = 1;
+    check(b->pipe_draw_supported(b, st, dr), "%s: draw_supported", g_where.c_str());
+    const uint64_t tris_before = g_emu.triangles;
+    check(b->pipe_draw(b, st, dr), "%s: pipe_draw", g_where.c_str());
+    g_rig.finish();
+    check(g_emu.triangles == tris_before + 2u, "%s: emitted 2 triangles (%lu)", g_where.c_str(),
+          static_cast<unsigned long>(g_emu.triangles - tris_before));
+
+    // Read center pixel (BGRA8): expected R~0.5 (128), G~0.25 (64), B~0.25 (64)
+    uint32_t px = 0;
+    std::memcpy(&px, &g_emu.vram[kColorAt + (kH / 2) * st.color[0].pitch + (kW / 2) * 4], 4);
+    const int pr = int((px >> 16) & 255u), pg = int((px >> 8) & 255u), pb = int(px & 255u);
+    check(std::abs(pr - 128) <= 3 && std::abs(pg - 64) <= 3 && std::abs(pb - 64) <= 3,
+          "%s: center pixel BGRA=0x%08x (R=%d G=%d B=%d)", g_where.c_str(), px, pr, pg, pb);
+
+    // Unsupported state (e.g. MRT ncolor=2) cleanly declined by pipe_draw_supported
+    st.ncolor = 2;
+    check(!b->pipe_draw_supported(b, st, dr), "%s: MRT declined", g_where.c_str());
+
+    b->pipe_shader_destroy(b, vs);
+    b->pipe_shader_destroy(b, fs);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -578,7 +703,7 @@ int main(int argc, char** argv) {
     open_gpu(kI915), test_env(20);
     for (int chip = 0; chip < kChips; ++chip) {
         open_gpu(static_cast<Chip>(chip));
-        test_status_page(), test_state_cache(), test_notes(), test_upload(), test_levels(), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
+        test_status_page(), test_state_cache(), test_notes(), test_pipe_draw(), test_upload(), test_levels(), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
     }
     printf("I915 TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);

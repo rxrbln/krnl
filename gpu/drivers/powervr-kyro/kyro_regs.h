@@ -102,4 +102,12 @@ constexpr uint32_t kZsLoadStencil = 1u << 1, kZsLoadDepth = 1u << 2, kZsStoreSte
 constexpr uint32_t kPackArgb1555 = 0, kPackRgb565 = 1, kPackArgb4444 = 2, kPackRgb888 = 4, kPackArgb8888 = 6, kPackDither = 8;
 constexpr uint32_t kTileW = 32, kTileH = 16;
 
+// 2D PMX2 firmware CCB packet constants (§17.5, §17.8, §20.13.33, §36.2, §49.1)
+constexpr uint32_t k2dFillPacket   = 0x40u;
+constexpr uint32_t k2dBlitPacket   = 0x80u;
+constexpr uint32_t k2dFmtPal8      = 0x01000e23u;
+constexpr uint32_t k2dFmtRgb565    = 0x02220102u;
+constexpr uint32_t k2dFmtRgb888    = 0x03240304u;
+constexpr uint32_t k2dFmtArgb8888  = 0x04001400u;
+
 } // namespace fb::kyro

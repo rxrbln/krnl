@@ -390,8 +390,10 @@ bool publish(Ucode& uc, Image& u, const Map& map, uint32_t& entry) {
         if (!symbol_add(uc, u.name, name, dev)) return false;
         if (str_eq(name, "T0BootCode.Init") || str_eq(name, "T1BootCode.Init")) entry = dev;
     }
-    uint32_t* api = str_eq(u.name, "pmx2rt3d") ? uc.rt3d_api : str_eq(u.name, "pmx2bg3d") ? uc.bg3d_api : nullptr;
-    const uint32_t napi = api == uc.rt3d_api ? 4u : 20u;
+    uint32_t* api = str_eq(u.name, "pmx2rt3d") ? uc.rt3d_api
+                  : str_eq(u.name, "pmx2bg3d") ? uc.bg3d_api
+                  : str_eq(u.name, "pmx22dpc") ? uc.d2_api : nullptr;
+    const uint32_t napi = api == uc.rt3d_api ? 4u : api == uc.bg3d_api ? 20u : 15u;
     if (!api) return true;
     if (u.napis != napi) return false;
     at = u.apis_at + 4;
@@ -610,9 +612,9 @@ void halt(KyroDev* d) {
 
 } // namespace
 
-// kyro_ucode_init: four images linked in order, the TA state, COMIF and CCB set up, the events spliced, both threads
-// booted, then the initial event mask (only the CCB kicker) set and read back
-bool ucode_start(KyroDev* d, const UcFile* files, const char*& why) {
+// kyro_ucode_init: four images linked in order (plus optional VSYNC + pmx22dpc for 2D CCB blitter),
+// the TA state, COMIF and CCB set up, the events spliced, both threads booted, then the initial event mask set.
+bool ucode_start_with_2d(KyroDev* d, const UcFile* files, const UcFile* vsync, const UcFile* d2, const char*& why) {
     static constexpr struct {
         const char* name;
         uint32_t thread;
@@ -630,8 +632,19 @@ bool ucode_start(KyroDev* d, const UcFile* files, const char*& why) {
     uc.used[0][0] = 1, uc.free[0] = kRegs - 1, uc.free[1] = kRegs;
     uint32_t unused = 0, mask = 0;
     bool ok = true;
+    bool want_2d = vsync && vsync->data && d2 && d2->data;
     why = "firmware image";
     for (uint32_t i = 0; ok && i < kUcFiles; ++i) ok = load_one(d, files[i], kImages[i].name, kImages[i].thread, i == 1 ? uc.t0_entry : unused);
+    if (ok && want_2d) {
+        why = "2D firmware image";
+        ok = load_one(d, *vsync, "VSYNC", 1, unused) && load_one(d, *d2, "pmx22dpc", 0, unused);
+        uint32_t fence_off = 0;
+        if (ok && (!uc.d2_api[0] || !uc.d2_api[1] || !heap_alloc(uc, 0, 16u, 16u, fence_off))) ok = false;
+        if (ok) {
+            uc.d2_fence_dev = uc.fb_phys + fence_off;
+            vram_zero(d, fence_off, 16u);
+        }
+    }
     if (ok) why = "firmware set-up", ok = setup_ta_state(d) && setup_comif_one(d, "T0BOOT", "DataSection.AsyncCOMIF", 0, 0) &&
                                            setup_comif_one(d, "T1BOOT", "DataSection.AsyncCOMIF", 1, 1) &&
                                            setup_comif_one(d, "T0BOOT", "DataSection.IsrCOMIF", 0, 2) && setup_ccb(d) && setup_events(d);
@@ -644,14 +657,20 @@ bool ucode_start(KyroDev* d, const UcFile* files, const char*& why) {
         halt(d);
         vram_zero(d, kUcodeBase, kVramTop - kUcodeBase);
         uc.symbols.clear(), uc.regs.clear(), uc.names.clear();
+        d->base.hw_2d_accel = false;
         return false;
     }
-    uc.event_mask = mask, uc.on = true;
+    uc.event_mask = mask, uc.on = true, uc.d2_on = want_2d;
+    d->base.hw_2d_accel = uc.d2_on;
     ulog(d, "PMX2 firmware running, T1 event mask ", mask);
     return true;
 }
 
-// The four images from the firmware directories
+bool ucode_start(KyroDev* d, const UcFile* files, const char*& why) {
+    return ucode_start_with_2d(d, files, nullptr, nullptr, why);
+}
+
+// The four images from the firmware directories (plus optional VSYNC + 2D firmware if present)
 bool ucode_load(KyroDev* d, const char*& why) {
     static constexpr const char* kNames[kUcFiles] = {"powervr/kyro/pbPMX2_T1Boot.bin", "powervr/kyro/pbPMX2_T0Boot.bin",
                                                        "powervr/kyro/pbPMX2RT3DCode.bin", "powervr/kyro/pbPMX2BG3DCode.bin"};
@@ -664,9 +683,18 @@ bool ucode_load(KyroDev* d, const char*& why) {
     for (uint32_t i = 0; ok && i < kUcFiles; ++i)
         if (!(ok = rd.load(kNames[i], &buf[i], &f[i].size, 0x14, 4u << 20))) ulog(d, "PMX2 image not found: ", ~0u, kNames[i]), why = "firmware image missing";
         else f[i].data = buf[i];
-    if (ok) ok = ucode_start(d, f, why);
+    UcFile vsync_f{}, d2_f{};
+    uint8_t *vsync_buf = nullptr, *d2_buf = nullptr;
+    bool have_2d = false;
+    if (ok && rd.load("powervr/kyro/pbVSyncCode.bin", &vsync_buf, &vsync_f.size, 0x14, 4u << 20) &&
+        rd.load("powervr/kyro/pbPMX22DCode.bin", &d2_buf, &d2_f.size, 0x14, 4u << 20)) {
+        vsync_f.data = vsync_buf, d2_f.data = d2_buf, have_2d = true;
+    }
+    if (ok) ok = ucode_start_with_2d(d, f, have_2d ? &vsync_f : nullptr, have_2d ? &d2_f : nullptr, why);
     for (uint8_t* b : buf)
         if (b) usr::free(b);
+    if (vsync_buf) usr::free(vsync_buf);
+    if (d2_buf) usr::free(d2_buf);
     return ok;
 }
 
@@ -677,6 +705,8 @@ void ucode_stop(KyroDev* d) {
     halt(d);
     vram_zero(d, kUcodeBase, kVramTop - kUcodeBase);
     uc.on = false;
+    uc.d2_on = false;
+    d->base.hw_2d_accel = false;
 }
 
 // kyro_ucode_render_write: with the firmware, the render registers, fog LUT and texture mapping go into the next render
@@ -728,6 +758,137 @@ bool ucode_render_wait(KyroDev* d) {
         return false;
     }
     return true;
+}
+
+namespace {
+
+uint32_t d2_format_word(uint32_t bytes) {
+    switch (bytes) {
+    case 1u: return k2dFmtPal8;
+    case 2u: return k2dFmtRgb565;
+    case 3u: return k2dFmtRgb888;
+    case 4u: return k2dFmtArgb8888;
+    default: return 0u;
+    }
+}
+
+bool d2_area_ok(const KyroDev* d, const Area& a, uint32_t w, uint32_t h, uint32_t bytes, uint32_t& stride_px) {
+    if (!bytes || !a.pitch || (a.pitch % bytes) != 0u) return false;
+    stride_px = a.pitch / bytes;
+    if (!stride_px || stride_px > 0xffffu || a.x > 0xffffu || a.y > 0xffffu || w > 0xffffu || h > 0xffffu) return false;
+    if (a.x > stride_px || w > stride_px - a.x) return false;
+    if (a.off >= d->vram || a.off > ~0u - d->uc.fb_phys) return false;
+    const uint64_t end = a.off + uint64_t{a.y + h - 1u} * a.pitch + uint64_t{a.x + w} * bytes;
+    return end <= d->vram;
+}
+
+bool d2_wait_fence(KyroDev* d, uint32_t fence_off, uint32_t want) {
+    const uint64_t t0 = now_us(d->ring);
+    for (uint32_t spins = 0;; ++spins) {
+        if (vram_rd(d, fence_off) == want) return true;
+        if (now_us(d->ring) - t0 >= 250000u || spins >= 250000u) return false;
+        delay_us(d->ring, 1);
+    }
+}
+
+bool d2_sync_3d(KyroDev* d) {
+    if (!d->scene.empty() || d->scene.clear || d->running) return render_scene(d, true);
+    return true;
+}
+
+bool areas_overlap(const Area& dst, const Area& src, uint32_t w, uint32_t h, uint32_t bytes) {
+    const uint64_t d0 = dst.off + uint64_t{dst.y} * dst.pitch + uint64_t{dst.x} * bytes;
+    const uint64_t d1 = dst.off + uint64_t{dst.y + h - 1u} * dst.pitch + uint64_t{dst.x + w} * bytes;
+    const uint64_t s0 = src.off + uint64_t{src.y} * src.pitch + uint64_t{src.x} * bytes;
+    const uint64_t s1 = src.off + uint64_t{src.y + h - 1u} * src.pitch + uint64_t{src.x + w} * bytes;
+    if (!(d0 < s1 && s0 < d1)) return false;
+    if (dst.off == src.off && dst.pitch == src.pitch)
+        return dst.x < src.x + w && src.x < dst.x + w && dst.y < src.y + h && src.y < dst.y + h;
+    return true;
+}
+
+} // namespace
+
+// Hardware solid fill via PMX2 2D firmware (pbPMX22DCode api[0], 0x40-byte CCB packet on ring 0; §20.13.33).
+bool kyro_hw_fill_area(FbDev* self, const Area& dst, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel) {
+    KyroDev* d = dev_of(self);
+    Ucode& uc = d->uc;
+    if (!uc.on || !uc.d2_on || d->dead || !uc.d2_api[0] || !uc.d2_fence_dev) return false;
+    if (!w || !h) return true;
+    const uint32_t fmt = d2_format_word(bytes);
+    uint32_t stride_px = 0, fence_off = 0;
+    if (!fmt || !d2_area_ok(d, dst, w, h, bytes, stride_px) || !dev_to_offset(uc, uc.d2_fence_dev, 4u, fence_off)) return false;
+    if (!d2_sync_3d(d)) return false;
+    const uint32_t seq = ++uc.d2_fence_seq ? uc.d2_fence_seq : ++uc.d2_fence_seq;
+    vram_wr(d, fence_off, 0u);
+    uint32_t pkt[k2dFillPacket / 4u] = {};
+    pkt[0x00u / 4u] = k2dFillPacket;
+    pkt[0x04u / 4u] = uc.d2_api[0];
+    pkt[0x08u / 4u] = fmt;
+    pkt[0x0cu / 4u] = pixel;
+    pkt[0x10u / 4u] = uc.fb_phys + static_cast<uint32_t>(dst.off);
+    pkt[0x14u / 4u] = stride_px;
+    pkt[0x18u / 4u] = (w << 16) | dst.x;
+    pkt[0x1cu / 4u] = (dst.y << 16) | h;
+    pkt[0x28u / 4u] = seq;
+    pkt[0x2cu / 4u] = uc.d2_fence_dev;
+    if (!ccb_submit(d, 0, pkt, k2dFillPacket, true) || !d2_wait_fence(d, fence_off, seq)) {
+        ulog(d, "PMX2 2D fill timeout");
+        return false;
+    }
+    ++uc.d2_fills;
+    return true;
+}
+
+// Hardware screen-to-screen blit via PMX2 2D firmware (pbPMX22DCode api[1], 0x80-byte CCB packet on ring 0; §17.8, §36.2).
+// Refuses overlapping copies (PMX2SimpleFormatBlit ignores copy direction; §17.2) so gpu-srv uses memmove safely.
+bool kyro_hw_copy_area(FbDev* self, const Area& dst, const Area& src, uint32_t w, uint32_t h, uint32_t bytes) {
+    KyroDev* d = dev_of(self);
+    Ucode& uc = d->uc;
+    if (!uc.on || !uc.d2_on || d->dead || !uc.d2_api[1] || !uc.d2_fence_dev) return false;
+    if (!w || !h) return true;
+    const uint32_t fmt = d2_format_word(bytes);
+    uint32_t dst_stride_px = 0, src_stride_px = 0, fence_off = 0;
+    if (!fmt || !d2_area_ok(d, dst, w, h, bytes, dst_stride_px) || !d2_area_ok(d, src, w, h, bytes, src_stride_px) ||
+        !dev_to_offset(uc, uc.d2_fence_dev, 4u, fence_off))
+        return false;
+    if (areas_overlap(dst, src, w, h, bytes)) return false;
+    if (!d2_sync_3d(d)) return false;
+    const uint32_t seq = ++uc.d2_fence_seq ? uc.d2_fence_seq : ++uc.d2_fence_seq;
+    vram_wr(d, fence_off, 0u);
+    uint32_t pkt[k2dBlitPacket / 4u] = {};
+    pkt[0x00u / 4u] = k2dBlitPacket;
+    pkt[0x04u / 4u] = uc.d2_api[1];
+    pkt[0x08u / 4u] = uc.fb_phys + static_cast<uint32_t>(src.off);
+    pkt[0x0cu / 4u] = uc.fb_phys + static_cast<uint32_t>(dst.off);
+    pkt[0x10u / 4u] = (src.x << 16) | h;
+    pkt[0x14u / 4u] = (dst.y << 16) | src.y;
+    pkt[0x18u / 4u] = (w << 16) | dst.x;
+    pkt[0x1cu / 4u] = (src_stride_px << 16) | dst_stride_px;
+    pkt[0x30u / 4u] = seq;
+    pkt[0x34u / 4u] = uc.d2_fence_dev;
+    pkt[0x38u / 4u] = seq;
+    pkt[0x3cu / 4u] = uc.d2_fence_dev;
+    pkt[0x40u / 4u] = fmt;
+    if (!ccb_submit(d, 0, pkt, k2dBlitPacket, true) || !d2_wait_fence(d, fence_off, seq)) {
+        ulog(d, "PMX2 2D blit timeout");
+        return false;
+    }
+    ++uc.d2_blits;
+    return true;
+}
+
+bool kyro_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
+                       uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
+    const uint32_t bytes = (self->bpp + 7u) / 8u;
+    return kyro_hw_fill_area(self, Area{dst_vram_off, pitch_px * bytes, x, y}, w, h, bytes, rgb);
+}
+
+bool kyro_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t pitch_px,
+                     uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+    const uint32_t bytes = (self->bpp + 7u) / 8u;
+    return kyro_hw_copy_area(self, Area{dst_vram_off, pitch_px * bytes, dx, dy},
+                             Area{src_vram_off, pitch_px * bytes, sx, sy}, w, h, bytes);
 }
 
 } // namespace fb::kyro

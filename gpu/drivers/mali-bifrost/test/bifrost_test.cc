@@ -85,20 +85,39 @@ uint64_t walk_as0(uint64_t va) {
 
 void exec_job(uint32_t slot) {
     const uint32_t js = 0x1800u + slot * 0x80u;
-    const uint64_t va = uint64_t(regs[(js + 0x44) / 4]) << 32 | regs[(js + 0x40) / 4];
-    const uint64_t pa = walk_as0(va);
-    bool ok = (pa != 0);
-    uint8_t jtype = 0;
-    if (ok) {
+    uint64_t va = uint64_t(regs[(js + 0x44) / 4]) << 32 | regs[(js + 0x40) / 4];
+    bool ok = (va != 0);
+    for (uint32_t chain = 0; ok && va && chain < 16u; ++chain) {
+        const uint64_t pa = walk_as0(va);
+        if (!pa) { ok = false; break; }
         const uint32_t w4 = *reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(pa + 16));
         ok = (w4 & 1u) != 0; // Is 64b
-        jtype = static_cast<uint8_t>((w4 >> 1) & 0x7Fu);
+        const uint8_t jtype = static_cast<uint8_t>((w4 >> 1) & 0x7Fu);
+        const uint64_t next_va = rd64(pa + 24);
         submitted.push_back({slot, va, jtype});
         if (jtype == 2u) { // WRITE_VALUE
             const uint64_t dst = walk_as0(rd64(pa + 32));
             const uint32_t vtype = *reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(pa + 40));
             if (dst && vtype == 3u) *reinterpret_cast<volatile uint64_t*>(static_cast<uintptr_t>(dst)) = 0;
             ok = (dst != 0);
+        } else if (jtype == 5u || jtype == 6u) { // VERTEX (5) or COMPUTE (6)
+            // ComputeJob layout: header(32) + invocation(8) + params(24) + DrawDesc(128 at offset 64)
+            const uint64_t draw_off = pa + 64u;
+            const uint64_t state_va = rd64(draw_off + 56u);
+            const uint64_t push_va = rd64(draw_off + 48u);
+            ok = (walk_as0(state_va) != 0);
+            if (ok && push_va) ok = (walk_as0(push_va) != 0);
+            if (ok) {
+                const uint64_t state_pa = walk_as0(state_va);
+                const uint64_t shader_va = rd64(state_pa);
+                ok = (walk_as0(shader_va) != 0);
+            }
+            if (ok && jtype == 5u) { // VERTEX also checks position + attribute tables
+                const uint64_t pos_va = rd64(draw_off + 16u);
+                const uint64_t abufs_va = rd64(draw_off + 64u);
+                const uint64_t attrs_va = rd64(draw_off + 72u);
+                ok = walk_as0(pos_va) && walk_as0(abufs_va) && walk_as0(attrs_va);
+            }
         } else if (jtype == 7u) { // TILER
             const uint64_t tiler_va = rd64(pa + 72);
             const uint64_t pos_va = rd64(pa + 128 + 16);
@@ -122,6 +141,7 @@ void exec_job(uint32_t slot) {
                 ok = (walk_as0(rt_base) != 0);
             }
         }
+        va = next_va;
     }
     regs[0x1000 / 4] |= ok ? (1u << slot) : (1u << (slot + 16u));
 }
@@ -486,8 +506,43 @@ void test_bifrost_isa_and_shaders() {
         vs.emit(Op::kDp4, Dst{File::kOutput, 8, false, 0, pos.index, kNoRel}, a0, csrc(0, 3));
         CompiledShader cs;
         CHECK(compile_shader(vs, cs));
-        CHECK(!cs.is_fragment && cs.attr_count == 1u && cs.preload_pos_ptr && cs.preload_vertex_id);
+        CHECK(!cs.is_fragment && !cs.is_compute && cs.attr_count == 1u && cs.preload_pos_ptr && cs.preload_vertex_id);
         CHECK(cs.code.size() >= 10u);
+    }
+
+    // 5d. Compute shader (GlobalId + WorkgroupId + LD_BUFFER + BARRIER + ST_BUFFER)
+    {
+        Module cs_mod;
+        cs_mod.stage = Stage::kCompute;
+        cs_mod.local_size[0] = 8u; cs_mod.local_size[1] = 4u; cs_mod.local_size[2] = 1u;
+        const auto gid = isrc(cs_mod.input(Sem::kGlobalId));
+        const auto wgid = isrc(cs_mod.input(Sem::kGroupId));
+        cs_mod.sbuf(0, false);
+        cs_mod.sbuf(1, true);
+        cs_mod.cbuf(0, 1);
+        const auto t_off = cs_mod.temp();
+        const auto t_val = cs_mod.temp();
+        const auto t_sum = cs_mod.temp();
+        const auto shift4 = msrc(cs_mod.imm_u(4u, 4u, 4u, 4u));
+        cs_mod.emit(Op::kShl, rdst(t_off, 1), gid, shift4); // byte offset = gid.x << 4
+        Inst ld{};
+        ld.op = Op::kLdG; ld.unit = 0; ld.dst = rdst(t_val); ld.src[0] = rsrc(t_off);
+        cs_mod.code.push(ld);
+        Inst bar{};
+        bar.op = Op::kBarrier;
+        cs_mod.code.push(bar);
+        cs_mod.emit(Op::kIAdd, rdst(t_sum, 1), gid, wgid);
+        cs_mod.emit(Op::kAdd, rdst(t_val), rsrc(t_val), csrc(0, 0));
+        Inst st{};
+        st.op = Op::kStG; st.unit = 1; st.dst.mask = kMaskAll; st.src[0] = rsrc(t_off); st.src[1] = rsrc(t_val);
+        cs_mod.code.push(st);
+        CompiledShader compiled;
+        CHECK(compile_shader(cs_mod, compiled));
+        CHECK(compiled.is_compute && !compiled.is_fragment);
+        CHECK(compiled.preload_global_id && compiled.preload_wg_id && compiled.uses_barrier);
+        CHECK(compiled.sbuf_mask == 0x3u && compiled.sbuf_push_word[0] != 0xFFu && compiled.sbuf_push_word[1] != 0xFFu);
+        CHECK(compiled.local_size[0] == 8u && compiled.local_size[1] == 4u && compiled.local_size[2] == 1u);
+        CHECK(compiled.code.size() >= 10u);
     }
 }
 
@@ -544,12 +599,16 @@ void test_end_to_end_3d_submission() {
     CHECK(regs[0x2430 / 4] == 0x420001C6u);
     CHECK(regs[0x2434 / 4] == 0x00000000u);
 
-    // Verify all 3D hooks are attached
+    // Verify all 3D + compute + 2D-via-3D hooks are attached
     CHECK(display.hw_3d_accel);
+    CHECK(display.pipe_2d_pitch == 64u && display.pipe_tex_linear && display.pipe_write != nullptr);
     CHECK(display.pipe_caps != nullptr);
     CHECK(display.pipe_fmt_caps != nullptr);
     CHECK(display.pipe_shader_create != nullptr);
     CHECK(display.pipe_shader_destroy != nullptr);
+    CHECK(display.pipe_draw_supported != nullptr && display.pipe_draw != nullptr && display.pipe_clear != nullptr);
+    CHECK(display.pipe_dispatch_supported != nullptr && display.pipe_dispatch != nullptr);
+    CHECK(display.hw_sys_take != nullptr && display.hw_sys_give != nullptr && display.hw_sys_cpu != nullptr);
     CHECK(display.pipe_raster != nullptr);
     CHECK(display.pipe_raster_flush != nullptr);
     CHECK(display.pipe_raster_present != nullptr);
@@ -558,7 +617,9 @@ void test_end_to_end_3d_submission() {
 
     abi::PipeCaps caps{};
     display.pipe_caps(&display, caps);
-    CHECK(caps.max_fs_units >= 4u && caps.max_varyings >= 4u && (caps.features & abi::kPipeFeatHw));
+    CHECK(caps.max_fs_units >= 4u && caps.max_varyings >= 4u &&
+          (caps.features & abi::kPipeFeatHw) && (caps.features & abi::kPipeFeatCompute) &&
+          (caps.features & abi::kPipeFeatVertexHw));
 
     // Verify clear job submits Fragment job (type 9) on JS0
     std::vector<uint32_t> color_buf(64u * 64u, 0u);
@@ -652,6 +713,92 @@ void test_end_to_end_3d_submission() {
 
     gpu::sw::sw_shader_destroy(sw_vs);
     gpu::sw::sw_shader_destroy(sw_fs);
+
+    // Verify GPU-side pipe_clear + pipe_draw (VertexJob -> TilerJob on JS1 + FragmentJob on JS0)
+    display.sys_limit = 16ull << 20;
+    uint64_t vb_off = 0, tex_off = 0, sb0_off = 0, sb1_off = 0;
+    uint8_t *vb_cpu = nullptr, *tex_cpu = nullptr, *sb0_cpu = nullptr, *sb1_cpu = nullptr;
+    CHECK(display.hw_sys_take(&display, 4096u, vb_off, vb_cpu));
+    CHECK(display.hw_sys_take(&display, 4096u, tex_off, tex_cpu));
+    CHECK(display.hw_sys_take(&display, 4096u, sb0_off, sb0_cpu));
+    CHECK(display.hw_sys_take(&display, 4096u, sb1_off, sb1_cpu));
+    CHECK(display.hw_sys_cpu(&display, vb_off, 64u) == vb_cpu);
+
+    gpu::pipe::Shader* hw_vs = display.pipe_shader_create(&display, vs);
+    gpu::pipe::Shader* hw_fs2 = display.pipe_shader_create(&display, fs);
+    CHECK(hw_vs != nullptr && hw_fs2 != nullptr);
+
+    gpu::pipe::State pst{};
+    pst.ncolor = 1u;
+    pst.color[0].mem = {0u, 64u * 64u * 4u};
+    pst.color[0].width = 64u; pst.color[0].height = 64u; pst.color[0].pitch = 256u;
+    pst.color[0].fmt = abi::PipeFmt::kB8G8R8A8Unorm;
+    pst.vs = hw_vs; pst.fs = hw_fs2;
+    pst.vp = {0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+    pst.vb[0] = {{vb_off, 4096u}, sizeof(Vert), 0u, 0u};
+    pst.attrib[0] = {0, 0, abi::PipeFmt::kR32G32B32A32Float, 0};
+    pst.attrib[1] = {1, 0, abi::PipeFmt::kR32G32B32A32Float, 16};
+    pst.attrib[2] = {2, 0, abi::PipeFmt::kR32G32B32A32Float, 32};
+    pst.nattrib = 3u;
+    pst.tex[gpu::pipe::kStageFs][0].tex.mem = {tex_off, 4096u};
+    pst.tex[gpu::pipe::kStageFs][0].tex.fmt = abi::PipeFmt::kR8G8B8A8Unorm;
+    pst.tex[gpu::pipe::kStageFs][0].tex.target = abi::PipeTexTarget::k2D;
+    pst.tex[gpu::pipe::kStageFs][0].tex.width = 16u; pst.tex[gpu::pipe::kStageFs][0].tex.height = 16u;
+    pst.tex[gpu::pipe::kStageFs][0].tex.pitch = 64u;
+
+    const size_t clr_idx = submitted.size();
+    CHECK(display.pipe_clear(&display, pst, cl));
+    CHECK(submitted.size() == clr_idx + 1u && submitted[clr_idx].slot == 0u && submitted[clr_idx].type == kJobTypeFragment);
+
+    const size_t draw_idx = submitted.size();
+    CHECK(display.pipe_draw_supported(&display, pst, draw));
+    CHECK(display.pipe_draw(&display, pst, draw));
+    // Must emit VertexJob (JS1, type 5) -> TilerJob (JS1, type 7) -> FragmentJob (JS0, type 9)
+    CHECK(submitted.size() == draw_idx + 3u);
+    if (submitted.size() >= draw_idx + 3u) {
+        CHECK(submitted[draw_idx].slot == 1u && submitted[draw_idx].type == kJobTypeVertex);
+        CHECK(submitted[draw_idx + 1u].slot == 1u && submitted[draw_idx + 1u].type == kJobTypeTiler);
+        CHECK(submitted[draw_idx + 2u].slot == 0u && submitted[draw_idx + 2u].type == kJobTypeFragment);
+    }
+
+    // Verify ComputeJob emission on JS2 via pipe_dispatch
+    Module cs_mod;
+    cs_mod.stage = Stage::kCompute;
+    cs_mod.local_size[0] = 8u; cs_mod.local_size[1] = 1u; cs_mod.local_size[2] = 1u;
+    const auto gid = isrc(cs_mod.input(Sem::kGlobalId));
+    cs_mod.sbuf(0, false); cs_mod.sbuf(1, true);
+    const auto t_off = cs_mod.temp(), t_val = cs_mod.temp();
+    cs_mod.emit(Op::kShl, rdst(t_off, 1), gid, msrc(cs_mod.imm_u(4u, 4u, 4u, 4u)));
+    Inst ld{}; ld.op = Op::kLdG; ld.unit = 0; ld.dst = rdst(t_val); ld.src[0] = rsrc(t_off);
+    cs_mod.code.push(ld);
+    Inst bar{}; bar.op = Op::kBarrier;
+    cs_mod.code.push(bar);
+    Inst st_i{}; st_i.op = Op::kStG; st_i.unit = 1; st_i.dst.mask = kMaskAll; st_i.src[0] = rsrc(t_off); st_i.src[1] = rsrc(t_val);
+    cs_mod.code.push(st_i);
+
+    gpu::pipe::Shader* hw_cs = display.pipe_shader_create(&display, cs_mod);
+    CHECK(hw_cs != nullptr);
+    pst.cs = hw_cs;
+    pst.sbuf[0] = {sb0_off, 4096u};
+    pst.sbuf[1] = {sb1_off, 4096u};
+    gpu::pipe::Dispatch dp{};
+    dp.groups[0] = 4u; dp.groups[1] = 2u; dp.groups[2] = 1u;
+    const size_t cs_idx = submitted.size();
+    CHECK(display.pipe_dispatch_supported(&display, pst, dp));
+    CHECK(display.pipe_dispatch(&display, pst, dp));
+    CHECK(submitted.size() == cs_idx + 1u);
+    if (submitted.size() >= cs_idx + 1u) {
+        CHECK(submitted[cs_idx].slot == 2u && submitted[cs_idx].type == kJobTypeCompute);
+    }
+
+    display.pipe_shader_destroy(&display, hw_vs);
+    display.pipe_shader_destroy(&display, hw_fs2);
+    display.pipe_shader_destroy(&display, hw_cs);
+    display.hw_sys_give(&display, vb_off);
+    display.hw_sys_give(&display, tex_off);
+    display.hw_sys_give(&display, sb0_off);
+    display.hw_sys_give(&display, sb1_off);
+    CHECK(display.sys_used == 0u);
 }
 
 } // namespace

@@ -1285,8 +1285,26 @@ void ValhallPipe::attach(FbDev& fb) {
     fb.hw_3d_accel = true;
     fb.hw_stencil = true;
     fb.hw_depth24 = true;
+    fb.pipe_2d_pitch = 64u;
+    fb.pipe_tex_linear = true;
     fb.sys_reach = kPipeSysReach;
     fb.sys_max_addr = 0;
+
+    fb.pipe_write = [](FbDev*, uint64_t dst, const void* data, uint32_t bytes) -> bool {
+        if (!g_pipe) return false;
+        uint8_t* p = g_pipe->sys_cpu(dst, bytes);
+        if (!p) return false;
+        if (bytes) __builtin_memcpy(p, data, bytes);
+        return true;
+    };
+    fb.pipe_copy = [](FbDev*, uint64_t dst, uint64_t src, uint64_t bytes) -> bool {
+        if (!g_pipe) return false;
+        uint8_t* to = g_pipe->sys_cpu(dst, bytes);
+        uint8_t* from = g_pipe->sys_cpu(src, bytes);
+        if (!to || !from) return false;
+        if (bytes) __builtin_memmove(to, from, bytes);
+        return true;
+    };
 
     fb.hw_sys_take = [](FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
         if (!g_pipe || !bytes || bytes > self->sys_limit || self->sys_used > self->sys_limit - bytes) return false;

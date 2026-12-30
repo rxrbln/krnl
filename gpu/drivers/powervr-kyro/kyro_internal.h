@@ -105,6 +105,7 @@ struct UcFile {
 };
 struct Ucode {
     bool on = false;                // BG3D renders the scenes
+    bool d2_on = false;             // pbPMX22DCode (pmx22dpc) loaded on T0 for 2D CCB fills/blits
     uint32_t fb_phys = 0, reg_phys = 0; // bus addresses of BAR0 and BAR1
     struct Heap {
         uint32_t next, end;
@@ -113,10 +114,12 @@ struct Ucode {
     uint32_t free[2] = {}, tcount[2][2] = {};
     gpu::Vec<UcSymbol> symbols, regs;
     gpu::Vec<char> names;
-    uint32_t t0_entry = 0, rt3d_api[4] = {}, bg3d_api[20] = {};
+    uint32_t t0_entry = 0, rt3d_api[4] = {}, bg3d_api[20] = {}, d2_api[15] = {};
     uint32_t render_regs[30] = {}, fog_table[128] = {}, render_mapping[4] = {};
     uint32_t comif[3] = {}, ring_dev[2] = {}, ctl_dev[2] = {}, ring_write[2] = {};
     uint32_t ta_status_dev = 0, vbuffer_dev = 0, pb_ring_dev = 0, pb_list_dev = 0, event_mask = 0;
+    uint32_t d2_fence_dev = 0, d2_fence_seq = 0;
+    uint64_t d2_fills = 0, d2_blits = 0;
 };
 
 struct KyroDev {
@@ -194,11 +197,18 @@ void zs_fill(KyroDev* d, const ZsTarget& z, uint32_t word);
 // kyro_ucode.cc
 int ucode_operands(uint32_t word, int* shift, int* bank);
 bool ucode_start(KyroDev* d, const UcFile* files, const char*& why);
+bool ucode_start_with_2d(KyroDev* d, const UcFile* files, const UcFile* vsync, const UcFile* d2, const char*& why);
 bool ucode_load(KyroDev* d, const char*& why);
 void ucode_stop(KyroDev* d);
 bool ucode_capture(KyroDev* d, uint32_t reg, uint32_t value);
 bool ucode_render_submit(KyroDev* d);
 bool ucode_render_wait(KyroDev* d);
+bool kyro_hw_fill_area(FbDev* self, const Area& dst, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel);
+bool kyro_hw_copy_area(FbDev* self, const Area& dst, const Area& src, uint32_t w, uint32_t h, uint32_t bytes);
+bool kyro_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
+                       uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb);
+bool kyro_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t pitch_px,
+                     uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h);
 
 // kyro_3d.cc
 uint32_t zs_pitch(uint32_t width);

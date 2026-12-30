@@ -97,6 +97,18 @@ constexpr uint32_t bits(float f) { return __builtin_bit_cast(uint32_t, f); }
 void dma_barrier();
 
 struct Mali400 {
+    static constexpr uint32_t kMaxSysMaps = 128u;
+    static constexpr uint64_t kSysBase    = 0x0000000100000000ULL;
+    static constexpr uint64_t kSysSpan    = 0x40000000ULL;
+
+    struct SysMap {
+        uint64_t off = 0;
+        uint64_t size = 0;
+        uint8_t* raw = nullptr;
+        uint8_t* cpu = nullptr;
+        bool in_use = false;
+    };
+
     volatile uint32_t* mmio;
     abi::IoRing* io;
     Job* job;
@@ -106,6 +118,63 @@ struct Mali400 {
     unsigned cores = 1;
     bool ready;
     bool halted = false;
+    uint64_t sys_next = kSysBase;
+    SysMap sys_maps[kMaxSysMaps]{};
+
+    bool sys_take(uint64_t bytes, uint64_t& off, uint8_t*& cpu, uint64_t& actual) {
+        if (!bytes) return false;
+        const uint64_t sz = (bytes + kPageBytes - 1u) & ~uint64_t(kPageBytes - 1u);
+        if (sz > kSysSpan || sys_next - kSysBase > kSysSpan - sz) return false;
+        uint32_t slot = kMaxSysMaps;
+        for (uint32_t i = 0u; i < kMaxSysMaps; ++i) {
+            if (!sys_maps[i].in_use) { slot = i; break; }
+        }
+        if (slot == kMaxSysMaps) return false;
+        auto* raw = static_cast<uint8_t*>(usr::malloc(size_t(sz + kPageBytes)));
+        if (!raw) return false;
+        const uintptr_t aligned = (reinterpret_cast<uintptr_t>(raw) + kPageBytes - 1u) & ~uintptr_t(kPageBytes - 1u);
+        auto* p = reinterpret_cast<uint8_t*>(aligned);
+        __builtin_memset(p, 0, size_t(sz));
+        const uint64_t o = sys_next;
+        sys_next += sz;
+        sys_maps[slot] = {o, sz, raw, p, true};
+        off = o;
+        cpu = p;
+        actual = sz;
+        return true;
+    }
+
+    uint64_t sys_give(uint64_t off) {
+        for (uint32_t i = 0u; i < kMaxSysMaps; ++i) {
+            if (sys_maps[i].in_use && sys_maps[i].off == off) {
+                const uint64_t sz = sys_maps[i].size;
+                usr::free(sys_maps[i].raw);
+                sys_maps[i] = {};
+                return sz;
+            }
+        }
+        return 0;
+    }
+
+    uint8_t* resolve_cpu(const FbDev* display, uint64_t addr, uint64_t bytes) const {
+        if (addr >= kSysBase && addr < kSysBase + kSysSpan) {
+            for (uint32_t i = 0u; i < kMaxSysMaps; ++i) {
+                const auto& m = sys_maps[i];
+                if (m.in_use && addr >= m.off && addr - m.off <= m.size && bytes <= m.size - (addr - m.off)) {
+                    return m.cpu + (addr - m.off);
+                }
+            }
+            return nullptr;
+        }
+        if (display && display->pixels && display->vram_bytes && addr <= display->vram_bytes &&
+            bytes <= display->vram_bytes - addr) {
+            return reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(display->pixels)) + addr;
+        }
+        if (!display || !display->vram_bytes || addr >= kSysBase + kSysSpan) {
+            return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(addr));
+        }
+        return nullptr;
+    }
 
     static bool allocate_window(abi::IoRing& ring, uint64_t& pa, uint64_t& va) {
         abi::Sqe alloc = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, kDmaSize, 0, 112);
@@ -494,18 +563,20 @@ struct Commands {
 
     // The PP tile buffer starts empty for every job. Reload the old contents
     // with nearest, unnormalized fetches before testing or replacing fragments.
-    void reload(uint32_t w, uint32_t h, bool z, bool rgba, uint32_t color_src = kColor, uint32_t x = 0) {
+    void reload(uint32_t w, uint32_t h, bool z, bool rgba, uint32_t color_src = kColor, uint32_t x = 0, uint32_t y = 0) {
         // Present uses two equal-width color rectangles instead of color
         // and depth. Both sample the same unnormalized texture coordinates.
-        const unsigned slot = z || x;
+        const unsigned slot = z ? 1u : ((color_src != kColor && x) ? 1u : 0u);
         auto& r = j.reload[slot];
         auto& rect = j.rect[slot];
         const uint32_t base = address(offsetof(Job, reload) + slot * sizeof(Reload));
         const uint32_t pos = address(offsetof(Job, rect) + slot * sizeof(rect)), src = z ? kDepth : color_src;
         rect[0][0] = cpu_to_le32(bits(x + w));
         rect[1][0] = rect[2][0] = cpu_to_le32(bits(x));
+        rect[0][1] = rect[1][1] = cpu_to_le32(bits(y));
+        rect[2][1] = cpu_to_le32(bits(y + h));
         j.uv[0][0] = cpu_to_le32(bits(w));
-        rect[2][1] = j.uv[2][1] = cpu_to_le32(bits(h));
+        j.uv[2][1] = cpu_to_le32(bits(h));
         constexpr uint32_t kZ24S8Reload = 0x32, kRgba8888 = 0x16, kSwapRB = 1u << 7;
         const uint32_t fmt = z ? kZ24S8Reload : kRgba8888 | (rgba ? kSwapRB : 0u);
         r.texture[0] = cpu_to_le32(fmt | (w * 4 << 16));
@@ -558,6 +629,17 @@ struct Commands {
         emit(state_va, 0x80000000u | (pos >> 4));
         emit(0, 0x1000010a);
         emit(address(offsetof(Job, indices)), 0x10000101);
+        emit(pos, 0x10000100);
+        emit(count << 24, 0x00240000 | (count >> 8));
+    }
+
+    // Draw GP-transformed vertices with a custom PP Render State in pp_aux.mem->custom_state.
+    void draw_pp(unsigned count, uint32_t cull, uint32_t state_va) {
+        const uint32_t pos = VertexJob::kPosition;
+        emit(0x2200 | (2u << 9) | cull, 0x1000010b); // 16-bit indices
+        emit(state_va, 0x80000000u | (pos >> 4));
+        emit(0, 0x1000010a);
+        emit(vertex.va(vertex.mem->elements), 0x10000101);
         emit(pos, 0x10000100);
         emit(count << 24, 0x00240000 | (count >> 8));
     }
@@ -694,10 +776,22 @@ extern ColorClear color_clear;
 extern Mali400 device;
 extern RenderPass pass;
 extern DepthCache depth_cache;
-extern uint64_t vertex_draws, host_draws, pp_draws, direct_frames;
+extern uint64_t vertex_draws, host_draws, pp_draws, pipe_draws, direct_frames;
 
 P::Shader* pp_shader_create(FbDev* dev, const S::Module& ir);
 void pp_shader_destroy(FbDev* dev, P::Shader* sh);
+
+void mali_pipe_caps(FbDev* dev, abi::PipeCaps& c);
+uint32_t mali_pipe_fmt_caps(FbDev* dev, abi::PipeFmt f);
+bool mali_pipe_draw_supported(FbDev* dev, const P::State& st, const P::Draw& draw);
+bool mali_pipe_draw(FbDev* dev, P::State& st, const P::Draw& draw);
+bool mali_pipe_clear(FbDev* dev, P::State& st, const P::Clear& op);
+bool mali_pipe_write(FbDev* dev, uint64_t dst, const void* data, uint32_t bytes);
+bool mali_pipe_copy(FbDev* dev, uint64_t dst, uint64_t src, uint64_t bytes);
+bool mali_sys_take(FbDev* dev, uint64_t bytes, uint64_t& off, uint8_t*& cpu);
+void mali_sys_give(FbDev* dev, uint64_t off);
+uint8_t* mali_sys_cpu(const FbDev* dev, uint64_t off, uint64_t bytes);
+void mali_wait_idle(FbDev* dev);
 
 void dma_barrier();
 void init_job(Job& j);

@@ -19,8 +19,9 @@ using abi::PipeEnvSrc;
 using abi::PipeFmt;
 using abi::PipeTexTarget;
 
-// More units would need more than the 64 arithmetic instructions of a program
-constexpr uint32_t kUnits = 4, kMaxDim = 2048, kMaxDim3d = 256, kMaxCubeDim = 1024, kMaxPitch = 8192;
+// Fixed-function uses up to 4 units; programmable pixel shaders support up to 8 units and 32 constants
+constexpr uint32_t kUnits = 4, kMaxPipeUnits = 8, kMaxPipeConsts = 32;
+constexpr uint32_t kMaxDim = 2048, kMaxDim3d = 256, kMaxCubeDim = 1024, kMaxPitch = 8192;
 
 using namespace fb::fixed;
 inline uint32_t max_u(uint32_t a, uint32_t b) { return a > b ? a : b; }
@@ -31,8 +32,8 @@ inline uint32_t compare(abi::PipeCompare f) { return (static_cast<uint32_t>(f) +
 enum Group : uint32_t { kTargets, kImmediate, kDynamic, kMaps, kSamplers, kConstants, kProgram, kGroups };
 
 struct Commands {
-    // Programs are at most 27 declarations, 32 texture and 64 arithmetic instructions of three dwords
-    static constexpr uint32_t kMost = 8 + 16 + 16 + 2 * (2 + 3 * kUnits) + 2 + 4 * (kUnits + 2) + 1 + 3 * (27 + 32 + 64);
+    // Targets(14) + Immediate(16) + Dynamic(16) + Maps/Samplers(2*(2+3*8)=52) + Constants(2+4*32=130) + Program(1+3*(27+32+64)=370)
+    static constexpr uint32_t kMost = 16 + 16 + 16 + 2 * (2 + 3 * kMaxPipeUnits) + 2 + 4 * kMaxPipeConsts + 1 + 3 * (27 + 32 + 64);
     uint32_t dw[kMost];
     uint32_t end[kGroups] = {};
     uint32_t n = 0;
@@ -267,9 +268,15 @@ inline void texture_state(const FbDev* dev, const pipe::TexBinding& b, uint32_t 
 
 // --- Pixel shader ---
 
-enum RegType : uint32_t { kRegR, kRegT, kRegC, kRegS, kRegOut };
+enum RegType : uint32_t { kRegR = 0, kRegT = 1, kRegC = 2, kRegS = 3, kRegOut = 4, kRegDepth = 5, kRegU = 6 };
 constexpr uint32_t kTDiffuse = 8, kTSpecular = 9, kTFog = 10; // interpolated, after the 8 texture coordinates
-enum Op : uint32_t { kAdd = 1, kMov = 2, kMul = 3, kMad = 4, kDp3 = 6, kTexld = 0x15, kTexldp = 0x16, kDcl = 0x19 };
+enum Op : uint32_t {
+    kNop = 0x0, kAdd = 0x1, kMov = 0x2, kMul = 0x3, kMad = 0x4, kDp2Add = 0x5,
+    kDp3 = 0x6, kDp4 = 0x7, kFrc = 0x8, kRcp = 0x9, kRsq = 0xa, kExp = 0xb,
+    kLog = 0xc, kCmp = 0xd, kMin = 0xe, kMax = 0xf, kFlr = 0x10, kMod = 0x11,
+    kTrc = 0x12, kSge = 0x13, kSlt = 0x14,
+    kTexld = 0x15, kTexldp = 0x16, kTexldb = 0x17, kTexkill = 0x18, kDcl = 0x19
+};
 constexpr uint32_t kXyz = 7, kW = 8, kXyzw = 15; // write masks
 constexpr uint32_t kOne = 5, kZero = 4;          // selectors besides x to w
 
@@ -298,13 +305,22 @@ struct Program {
     void sample(uint32_t dst, uint32_t unit, bool project) {
         inst((project ? kTexldp : kTexld) << 24 | kRegR << 19 | dst << 14 | unit, kRegT << 24 | unit << 17, 0);
     }
+    void tex(Op o, RegType dt, uint32_t dst, uint32_t unit, RegType ct, uint32_t cnr) {
+        inst(o << 24 | dt << 19 | dst << 14 | (unit & 15u), ct << 24 | cnr << 17, 0);
+    }
+    void texkill(RegType dt, uint32_t dummy_dst, RegType ct, uint32_t cnr) {
+        inst(kTexkill << 24 | dt << 19 | dummy_dst << 14, ct << 24 | cnr << 17, 0);
+    }
+    void op_dst(Op o, RegType dt, uint32_t dst, uint32_t mask, bool sat, Src a, Src b = {kRegR, 0}, Src c = {kRegR, 0}) {
+        inst(o << 24 | (sat ? 1u << 22 : 0u) | dt << 19 | dst << 14 | mask << 10 | a.type << 7 | a.nr << 2,
+             a.sel << 16 | b.type << 13 | b.nr << 8 | b.sel >> 8, (b.sel & 255u) << 24 | c.type << 21 | c.nr << 16 | c.sel);
+    }
     void op(Op o, uint32_t dst, uint32_t mask, bool sat, Src a, Src b = {kRegR, 0}, Src c = {kRegR, 0}) {
         if (a.type == kRegC && b.type == kRegC && a.nr != b.nr) { // an instruction reads one constant
             op(kMov, kTemp + 2u, kXyzw, false, b);
             b = {kRegR, kTemp + 2u};
         }
-        inst(o << 24 | (sat ? 1u << 22 : 0u) | kRegR << 19 | dst << 14 | mask << 10 | a.type << 7 | a.nr << 2,
-             a.sel << 16 | b.type << 13 | b.nr << 8 | b.sel >> 8, (b.sel & 255u) << 24 | c.type << 21 | c.nr << 16 | c.sel);
+        op_dst(o, kRegR, dst, mask, sat, a, b, c);
     }
     // The colour output; the instruction that made all of the colour writes it itself
     void result(const Src& color) {
@@ -530,8 +546,8 @@ inline void fragment_state(const FbDev* dev, const pipe::State& st, bool filled,
     }
     if (st.zs.valid() && st.ds.depth_test) f.s6 |= kS6DepthTest | compare(st.ds.depth_func) << 16 | (st.ds.depth_write ? kS6DepthWrite : 0u);
     if (st.zs.fmt == PipeFmt::kZ24UnormS8Uint && st.zs.valid() && st.ds.stencil) stencil_state(st, filled, f);
-    const pipe::Fixed& ff = *st.ff;
-    if (ff.alpha_func != abi::PipeCompare::kAlways) f.s6 |= kS6AlphaTest | compare(ff.alpha_func) << 28 | unorm8(ff.alpha_ref) << 20;
+    if (st.ff && st.ff->alpha_func != abi::PipeCompare::kAlways)
+        f.s6 |= kS6AlphaTest | compare(st.ff->alpha_func) << 28 | unorm8(st.ff->alpha_ref) << 20;
     if (filled && (st.rs.flags & abi::kPipeRsPolyStipple)) f.stipple = 1u << 16 | stipple_mask(dev, st, h);
 }
 

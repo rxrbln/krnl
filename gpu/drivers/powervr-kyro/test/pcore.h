@@ -14,7 +14,7 @@ namespace emu {
 
 // Words of the synthetic images: class 9, which has no register operands to remap (kyro_ucode.c operands)
 constexpr uint32_t kTagFn = 0x9e000000u, kTagBoot = 0x9f000000u, kTagEnd = 0x9fffffffu, kTagThread = 0x9d000000u, kTagReg = 0x9c000000u;
-enum Fn : uint32_t { kFnSetMask = 1, kFnDumpMask, kFnRender, kFnEvt001, kFnEvt400, kFnKicker, kFnT0Init, kFnT1Init, kFnTaStart, kFnTaFlush, kFnOther };
+enum Fn : uint32_t { kFnSetMask = 1, kFnDumpMask, kFnRender, kFnEvt001, kFnEvt400, kFnKicker, kFnT0Init, kFnT1Init, kFnTaStart, kFnTaFlush, kFn2dFill, kFn2dBlit, kFnOther };
 // What the T0 Init table names, each by a tag and a word that a fixup fills with the low 28 bits of the address
 enum BootId : uint32_t {
     kBootT0Status = 1, kBootT1Status, kBootT0Base, kBootT0Read, kBootT1Base, kBootT1Read, kBootT0Comif, kBootT1Comif, kBootIsrComif, kBootDump,
@@ -34,7 +34,7 @@ struct PCore {
     bool booted = false;
     uint32_t addr[kBootIds] = {}; // VRAM offsets from the T0 Init table
     uint32_t event_mask = 0, cursor[2] = {};
-    uint64_t comif_calls = 0, packets = 0, renders = 0, dumps = 0;
+    uint64_t comif_calls = 0, packets = 0, renders = 0, dumps = 0, d2_fills = 0, d2_blits = 0;
 
     uint32_t rd(uint32_t off) const {
         if (off + 4 > vram->size()) return 0;
@@ -157,6 +157,53 @@ struct PCore {
                 if (!known || (r & 3)) return error("BG3D pair of register " + std::to_string(r));
             }
             pending.assign(p.begin() + 0x60 / 4, p.begin() + 0x60 / 4 + 2 * 162), pending_status = status, due = clock + kRenderLatency;
+            break;
+        }
+        case kFn2dFill: {
+            if (length != 0x40) return error("2D fill packet length");
+            const uint32_t fmt = p[0x08 / 4], bpp = fmt >> 24, colour = p[0x0c / 4];
+            uint32_t dst_off = 0, fence_off = 0;
+            if (bpp < 1 || bpp > 4 || !dev(p[0x10 / 4], dst_off) || !dev(p[0x2c / 4], fence_off))
+                return error("2D fill packet addresses or format");
+            const uint32_t stride_px = p[0x14 / 4];
+            const uint32_t x = p[0x18 / 4] & 0xffffu, w = p[0x18 / 4] >> 16;
+            const uint32_t h = p[0x1c / 4] & 0xffffu, y = p[0x1c / 4] >> 16;
+            if (x + w > stride_px || !w || !h) return error("2D fill rect bounds");
+            const uint32_t pitch = stride_px * bpp;
+            for (uint32_t row = 0; row < h; ++row) {
+                for (uint32_t col = 0; col < w; ++col) {
+                    const uint32_t pos = dst_off + (y + row) * pitch + (x + col) * bpp;
+                    if (pos + bpp > vram->size()) return error("2D fill outside VRAM");
+                    for (uint32_t k = 0; k < bpp; ++k) (*vram)[pos + k] = static_cast<uint8_t>(colour >> (8u * k));
+                }
+            }
+            wr(fence_off, p[0x28 / 4]);
+            ++d2_fills;
+            break;
+        }
+        case kFn2dBlit: {
+            if (length != 0x80) return error("2D blit packet length");
+            if (p[0x30 / 4] != p[0x38 / 4] || p[0x34 / 4] != p[0x3c / 4]) return error("2D blit fence pair mismatch");
+            const uint32_t fmt = p[0x40 / 4], bpp = fmt >> 24;
+            uint32_t src_off = 0, dst_off = 0, fence_off = 0;
+            if (bpp < 1 || bpp > 4 || !dev(p[0x08 / 4], src_off) || !dev(p[0x0c / 4], dst_off) || !dev(p[0x34 / 4], fence_off))
+                return error("2D blit packet addresses or format");
+            const uint32_t h = p[0x10 / 4] & 0xffffu, sx = p[0x10 / 4] >> 16;
+            const uint32_t sy = p[0x14 / 4] & 0xffffu, dy = p[0x14 / 4] >> 16;
+            const uint32_t dx = p[0x18 / 4] & 0xffffu, w = p[0x18 / 4] >> 16;
+            const uint32_t dst_stride = p[0x1c / 4] & 0xffffu, src_stride = p[0x1c / 4] >> 16;
+            if (!w || !h || sx + w > src_stride || dx + w > dst_stride) return error("2D blit rect bounds");
+            const uint32_t spitch = src_stride * bpp, dpitch = dst_stride * bpp;
+            for (uint32_t row = 0; row < h; ++row) {
+                for (uint32_t col = 0; col < w; ++col) {
+                    const uint32_t spos = src_off + (sy + row) * spitch + (sx + col) * bpp;
+                    const uint32_t dpos = dst_off + (dy + row) * dpitch + (dx + col) * bpp;
+                    if (spos + bpp > vram->size() || dpos + bpp > vram->size()) return error("2D blit outside VRAM");
+                    for (uint32_t k = 0; k < bpp; ++k) (*vram)[dpos + k] = (*vram)[spos + k];
+                }
+            }
+            wr(fence_off, p[0x30 / 4]);
+            ++d2_blits;
             break;
         }
         default:

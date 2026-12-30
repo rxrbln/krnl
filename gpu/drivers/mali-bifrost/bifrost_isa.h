@@ -113,6 +113,14 @@ constexpr uint8_t kRegInstanceId     = 62u;
 constexpr uint8_t kRegFragPosXy      = 59u;
 constexpr uint8_t kRegCoverage       = 60u;
 constexpr uint8_t kRegSampleId       = 61u;
+// Compute preload registers (Bifrost v7 RSD Preload Compute)
+constexpr uint8_t kRegLocalId        = 55u; // local invocation ID XYZ packed / X
+constexpr uint8_t kRegWorkgroupIdX   = 56u;
+constexpr uint8_t kRegWorkgroupIdY   = 57u;
+constexpr uint8_t kRegWorkgroupIdZ   = 58u;
+constexpr uint8_t kRegGlobalIdX      = 59u;
+constexpr uint8_t kRegGlobalIdY      = 60u;
+constexpr uint8_t kRegGlobalIdZ      = 61u;
 
 // Clause Header (45 bits)
 struct Header {
@@ -333,6 +341,27 @@ constexpr uint32_t fma_fround_f32(SrcPort s0, RoundMode r, bool neg0 = false, bo
          | ((static_cast<uint32_t>(r) & 3u) << 9);
 }
 
+// Integer FMA-unit ops for compute addressing & buffer offsets (bifrost/ISA.xml)
+constexpr uint32_t fma_iadd_i32(SrcPort s0, SrcPort s1) {
+    return 0x440000u | (static_cast<uint32_t>(s0) & 7u) | ((static_cast<uint32_t>(s1) & 7u) << 3);
+}
+constexpr uint32_t fma_isub_i32(SrcPort s0, SrcPort s1) {
+    return 0x441000u | (static_cast<uint32_t>(s0) & 7u) | ((static_cast<uint32_t>(s1) & 7u) << 3);
+}
+constexpr uint32_t fma_imul_i32(SrcPort s0, SrcPort s1) {
+    return 0x450000u | (static_cast<uint32_t>(s0) & 7u) | ((static_cast<uint32_t>(s1) & 7u) << 3);
+}
+constexpr uint32_t fma_lshift_or_i32(SrcPort s0, SrcPort s1, SrcPort s2) {
+    return 0x500000u | (static_cast<uint32_t>(s0) & 7u) | ((static_cast<uint32_t>(s1) & 7u) << 3)
+         | ((static_cast<uint32_t>(s2) & 7u) << 6);
+}
+constexpr uint32_t fma_u32_to_f32(SrcPort s0) {
+    return 0x70c800u | (static_cast<uint32_t>(s0) & 7u);
+}
+constexpr uint32_t fma_s32_to_f32(SrcPort s0) {
+    return 0x70c400u | (static_cast<uint32_t>(s0) & 7u);
+}
+
 // ============================================================================
 // ADD Unit Instruction Encoders (20 bits, bifrost/ISA.xml)
 // ============================================================================
@@ -470,6 +499,28 @@ constexpr uint32_t add_discard_f32(SrcPort s0, SrcPort s1, Cmpf cmpf) {
          | ((static_cast<uint32_t>(s1) & 7u) << 3)
          | (derived << 6)
          | (4u << 8);
+}
+
+// Compute global/shared buffer loads, stores, and workgroup barrier (bifrost/ISA.xml)
+// seg: 0 = global, 1 = wls (shared)
+constexpr uint32_t add_load_i32(SrcPort addr_lo, SrcPort addr_hi, uint8_t seg = 0u) {
+    return 0xc0000u | (static_cast<uint32_t>(addr_lo) & 7u) | ((static_cast<uint32_t>(addr_hi) & 7u) << 3)
+         | ((uint32_t(seg) & 3u) << 6);
+}
+constexpr uint32_t add_load_i128(SrcPort addr_lo, SrcPort addr_hi, uint8_t seg = 0u) {
+    return 0xc0c00u | (static_cast<uint32_t>(addr_lo) & 7u) | ((static_cast<uint32_t>(addr_hi) & 7u) << 3)
+         | ((uint32_t(seg) & 3u) << 6);
+}
+constexpr uint32_t add_store_i32(SrcPort addr_lo, SrcPort addr_hi, uint8_t seg = 0u) {
+    return 0xc4000u | (static_cast<uint32_t>(addr_lo) & 7u) | ((static_cast<uint32_t>(addr_hi) & 7u) << 3)
+         | ((uint32_t(seg) & 3u) << 6);
+}
+constexpr uint32_t add_store_i128(SrcPort addr_lo, SrcPort addr_hi, uint8_t seg = 0u) {
+    return 0xc4c00u | (static_cast<uint32_t>(addr_lo) & 7u) | ((static_cast<uint32_t>(addr_hi) & 7u) << 3)
+         | ((uint32_t(seg) & 3u) << 6);
+}
+constexpr uint32_t add_barrier() {
+    return 0x3d970u; // BARRIER (MessageType::kBarrier)
 }
 
 // ============================================================================
@@ -683,9 +734,12 @@ struct CompiledShader {
     gpu::Vec<Quadword> code;
     uint32_t crc32 = 0;
     bool     is_fragment = true;
+    bool     is_compute = false;
     uint8_t  varying_count = 0;
     uint8_t  varying_inputs[8]{};  // IR input indices mapped to varying slots 0..7
     bool     varying_flat[8]{};
+    uint8_t  vs_varying_count = 0; // VS non-position outputs written to varying buffer
+    uint8_t  vs_var_base_push_word = 0xFFu; // push uniform pair holding VS varying output buffer VA
     uint8_t  texture_count = 0;
     uint8_t  sampler_count = 0;
     uint8_t  tex_units[8]{};       // IR sampler unit for hardware tex/sampler slot 0..7
@@ -693,17 +747,25 @@ struct CompiledShader {
     uint8_t  push_uniform_words = 0;
     UniformBinding uniforms[64]{};
     uint8_t  uniform_count = 0;
+    uint32_t sbuf_mask = 0;        // bitmask of compute storage buffers 0..7
+    uint8_t  sbuf_push_word[8]{};  // even push_word index holding 64-bit GPU VA for each sbuf
+    uint32_t local_size[3]{1u, 1u, 1u};
+    uint32_t shared_bytes = 0;
     bool     uses_discard = false;
+    bool     uses_barrier = false;
     bool     preload_coverage = true;
     bool     preload_sample_id = false;
     bool     preload_frag_pos = false;
     bool     preload_vertex_id = false;
     bool     preload_instance_id = false;
     bool     preload_pos_ptr = false;
+    bool     preload_local_id = false;
+    bool     preload_wg_id = false;
+    bool     preload_global_id = false;
     uint32_t max_reg_used = 4;
 };
 
-// Lower a validated gpu::shader::Module (vertex or fragment) into Bifrost ISA clauses.
+// Lower a validated gpu::shader::Module (vertex, fragment, or compute) into Bifrost ISA clauses.
 bool compile_shader(const gpu::shader::Module& ir, CompiledShader& out);
 
 // Convenience emitters for standard built-in shaders (solid, vertex-colored, textured)

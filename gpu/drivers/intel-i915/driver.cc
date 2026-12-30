@@ -74,6 +74,10 @@ static void pineview_stop(I915Dev* d) {
     d->base.draw_tris = nullptr;
     d->base.pipe_caps = nullptr;
     d->base.pipe_fmt_caps = nullptr;
+    d->base.pipe_shader_create = nullptr;
+    d->base.pipe_shader_destroy = nullptr;
+    d->base.pipe_draw_supported = nullptr;
+    d->base.pipe_draw = nullptr;
     d->base.pipe_clear = nullptr;
     d->base.pipe_blit = nullptr;
     d->base.pipe_tex_size = nullptr;

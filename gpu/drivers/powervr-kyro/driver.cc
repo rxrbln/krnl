@@ -108,7 +108,8 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     num("dvi", d->disp.out == Output::kDvi), num("dpms", d->disp.dpms), num("modesets", d->modesets), num("flips", d->flips);
     const RenderStats& r = d->rstats;
     num("scenes", r.scenes), num("input_tris", r.input), num("tris", r.tris), num("items", r.items), num("full_scenes", r.full), num("waits", r.waits);
-    num("ccb", d->uc.on), num("timeouts", r.timeouts), num("clipped", r.clipped), num("upload_kib", r.upload_kib), num("dead", d->dead);
+    num("ccb", d->uc.on), num("d2", d->uc.d2_on), num("d2_fills", d->uc.d2_fills), num("d2_blits", d->uc.d2_blits),
+        num("timeouts", r.timeouts), num("clipped", r.clipped), num("upload_kib", r.upload_kib), num("dead", d->dead);
 }
 
 bool key_is(const char* key, size_t len, const char* want) { return len == __builtin_strlen(want) && !__builtin_memcmp(key, want, len); }
@@ -214,6 +215,8 @@ bool attach(KyroDev* d) {
     b.depths = kDepth8 | kDepth15 | kDepth16 | kDepth24 | kDepth32;
     b.hw_set_mode = kyro_hw_set_mode, b.hw_set_scanout = kyro_hw_set_scanout;
     b.hw_cursor_set = kyro_cursor_set, b.hw_cursor_move = kyro_cursor_move;
+    b.hw_fill_rect = kyro_hw_fill_rect, b.hw_blit_2d = kyro_hw_blit_2d;
+    b.hw_fill_area = kyro_hw_fill_area, b.hw_copy_area = kyro_hw_copy_area;
     b.hw_status = status, b.hw_set = set;
     if (!display_init(d)) return false;
     init_pipe(d);

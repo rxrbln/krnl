@@ -59,7 +59,7 @@ struct Compiler {
         bool predicate;
         bool folded = false, position = false;
     };
-    static constexpr unsigned kNodes = 1536, kTemps = 64;
+    static constexpr unsigned kNodes = 1536, kTemps = 64, kMaxVaryings = 4;
     Node nodes[kNodes];
     Id temps[kTemps][4], outputs[ir::kMaxIo][4], attrs[16][4];
     Id saved[kTemps + ir::kMaxIo][4];
@@ -81,7 +81,9 @@ struct Compiler {
     unsigned origin_x, origin_y;
     gpu::Vec<ir::Inst> code;
     gpu::Vec<uint32_t> imm;
-    Id *position, *varying_color, window[4];
+    Id *position = nullptr, *varyings[kMaxVaryings]{};
+    unsigned nvaryings = 0;
+    Id window[4];
 
     bool read(const gpu::pipe::State& st, const Binding& b, uint32_t& word) const {
         if (b.buf >= gpu::pipe::kMaxCbufs) return false;
@@ -333,31 +335,48 @@ struct Compiler {
         return a.size() == b.size() && (a.empty() || !__builtin_memcmp(a.data(), b.data(), a.size() * sizeof(T)));
     }
 
-    bool compile(const gpu::pipe::State& st, const AttributeBounds& in, const ir::Io& input,
-                 bool flat, const gpu::pipe::Rect& area) {
+    bool compile_multi(const gpu::pipe::State& st, const AttributeBounds& in, const ir::Io* inputs,
+                       unsigned ninputs, bool flat, const gpu::pipe::Rect& area) {
         const auto& vs = *st.vs_ir;
-        if (vs.temps > kTemps || vs.code.size() > 256 || in.attribs > 16 || !in.attribs ||
+        if (ninputs > kMaxVaryings || vs.temps > kTemps || vs.code.size() > 256 || in.attribs > 16 || !in.attribs ||
             in.attribs != vs.inputs.size() * (flat ? 2u : 1u) ||
             vs.outputs.size() > ir::kMaxIo || !vs.arrays.empty() ||
             !vs.samplers.empty() || !vs.images.empty() || !vs.sbufs.empty()) return false;
         Id* pos = nullptr;
-        Id* color = nullptr;
+        Id* vars[kMaxVaryings]{};
         for (unsigned i = 0; i < vs.outputs.size(); ++i) {
             const auto& out = vs.outputs[i];
-            if (out.sem == ir::Sem::kPosition && out.mask == 15) pos = outputs[i];
-            else if (out.sem == input.sem && out.index == input.index && out.mask == 15) color = outputs[i];
-            else if (out.sem != ir::Sem::kColor && out.sem != ir::Sem::kGeneric) return false;
+            if (out.sem == ir::Sem::kPosition && out.mask == 15) {
+                pos = outputs[i];
+                continue;
+            }
+            bool matched = false;
+            for (unsigned v = 0; v < ninputs; ++v) {
+                if (out.sem == inputs[v].sem && out.index == inputs[v].index) {
+                    vars[v] = outputs[i];
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched && out.sem != ir::Sem::kColor && out.sem != ir::Sem::kGeneric && out.sem != ir::Sem::kTexCoord)
+                return false;
         }
-        if (!pos || !color) return false;
+        if (!pos) return false;
+        for (unsigned v = 0; v < ninputs; ++v) if (!vars[v]) return false;
+
         const bool half_z = st.rs.flags & abi::kPipeRsClipHalfZ;
         const unsigned n = vs.inputs.size() * 4;
-        if (!(cached && position == pos && varying_color == color && lanes == n && provoking == flat &&
+        bool same_vars = (nvaryings == ninputs);
+        for (unsigned v = 0; same_vars && v < ninputs; ++v) same_vars = (varyings[v] == vars[v]);
+        if (!(cached && position == pos && same_vars && lanes == n && provoking == flat &&
               half == half_z && origin_x == area.x && origin_y == area.y &&
               !__builtin_memcmp(&viewport, &st.vp, sizeof(viewport)) &&
               same(code, vs.code) && same(imm, vs.imm) && update(st))) {
             cached = false;
             position = pos;
-            varying_color = color;
+            nvaryings = ninputs;
+            for (unsigned v = 0; v < ninputs; ++v) varyings[v] = vars[v];
+            for (unsigned v = ninputs; v < kMaxVaryings; ++v) varyings[v] = nullptr;
             half = half_z;
             lanes = n;
             provoking = flat;
@@ -385,9 +404,13 @@ struct Compiler {
         return true;
     }
 
+    bool compile(const gpu::pipe::State& st, const AttributeBounds& in, const ir::Io& input,
+                 bool flat, const gpu::pipe::Rect& area) {
+        return compile_multi(st, in, &input, 1u, flat, area);
+    }
+
     bool build(const gpu::pipe::State& st, const gpu::pipe::Rect& area) {
         const auto* pos = position;
-        const auto* color = varying_color;
         nbindings = 0;
         __builtin_memset(temps, 0, sizeof(temps));
         __builtin_memset(outputs, 0, sizeof(outputs));
@@ -399,8 +422,11 @@ struct Compiler {
             attrs[i / 4][i % 4] = node({Op::kMov, {}, attr(i / 4, i % 4), {}, 0, false});
         if (!translate(st)) return false;
         for (unsigned k = 0; k < 4; ++k)
-            if (pos[k] == UINT16_MAX || color[k] == UINT16_MAX ||
-                nodes[pos[k]].predicate || nodes[color[k]].predicate) return false;
+            if (pos[k] == UINT16_MAX || nodes[pos[k]].predicate) return false;
+        for (unsigned v = 0; v < nvaryings; ++v) {
+            for (unsigned k = 0; k < 4; ++k)
+                if (varyings[v][k] == UINT16_MAX || nodes[varyings[v][k]].predicate) return false;
+        }
         const auto& vp = st.vp;
         const float scale[] = {vp.w / 2, vp.h / 2, (vp.zfar - vp.znear) * (half ? 1.0f : 0.5f)};
         const float center[] = {vp.x + scale[0] - area.x, vp.y + scale[1] - area.y, vp.znear + (half ? 0 : scale[2])};
@@ -410,7 +436,11 @@ struct Compiler {
             window[k] = calc(Op::kAdd, calc(Op::kMul, v, literal(scale[k])), literal(center[k]));
         }
         window[3] = iw;
-        return !failed && export4(window, 0, 0) && export4(color, 1, provoking ? lanes / 4 : 0);
+        if (failed || !export4(window, 0, 0)) return false;
+        for (unsigned v = 0; v < nvaryings; ++v) {
+            if (!export4(varyings[v], 1u + v, provoking ? lanes / 4 : 0)) return false;
+        }
+        return !failed;
     }
 };
 

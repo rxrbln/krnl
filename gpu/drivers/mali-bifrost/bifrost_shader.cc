@@ -214,6 +214,133 @@ struct Builder {
         emit_fma1(dst, fma_csel_f32(p[0], SrcPort::kFauLo, p[1], p[2], Cmpf::kNe), rc);
     }
 
+    void emit_iadd(uint8_t dst, uint8_t a, uint8_t b) {
+        touch_reg(a); touch_reg(b);
+        RegCtrl rc{};
+        SrcPort p[2] = {alloc_read(rc, a), alloc_read(rc, b)};
+        fix_port_order(rc, p, 2u);
+        emit_fma1(dst, fma_iadd_i32(p[0], p[1]), rc);
+    }
+
+    void emit_isub(uint8_t dst, uint8_t a, uint8_t b) {
+        touch_reg(a); touch_reg(b);
+        RegCtrl rc{};
+        SrcPort p[2] = {alloc_read(rc, a), alloc_read(rc, b)};
+        fix_port_order(rc, p, 2u);
+        emit_fma1(dst, fma_isub_i32(p[0], p[1]), rc);
+    }
+
+    void emit_imul(uint8_t dst, uint8_t a, uint8_t b) {
+        touch_reg(a); touch_reg(b);
+        RegCtrl rc{};
+        SrcPort p[2] = {alloc_read(rc, a), alloc_read(rc, b)};
+        fix_port_order(rc, p, 2u);
+        emit_fma1(dst, fma_imul_i32(p[0], p[1]), rc);
+    }
+
+    void emit_shl(uint8_t dst, uint8_t a, uint8_t shift) {
+        touch_reg(a); touch_reg(shift);
+        RegCtrl rc{};
+        rc.fau_idx = kFauZero;
+        SrcPort p[2] = {alloc_read(rc, a), alloc_read(rc, shift)};
+        fix_port_order(rc, p, 2u);
+        emit_fma1(dst, fma_lshift_or_i32(p[0], SrcPort::kFauLo, p[1]), rc);
+    }
+
+    void emit_u2f(uint8_t dst, uint8_t a) {
+        touch_reg(a);
+        RegCtrl rc{};
+        const SrcPort p0 = alloc_read(rc, a);
+        emit_fma1(dst, fma_u32_to_f32(p0), rc);
+    }
+
+    void emit_i2f(uint8_t dst, uint8_t a) {
+        touch_reg(a);
+        RegCtrl rc{};
+        const SrcPort p0 = alloc_read(rc, a);
+        emit_fma1(dst, fma_s32_to_f32(p0), rc);
+    }
+
+    void emit_load_buffer(uint8_t dst_base, uint8_t addr_lo, uint8_t addr_hi,
+                          bool vec4, uint8_t dep_slot, uint8_t seg = 0u) {
+        touch_reg(uint8_t(dst_base + (vec4 ? 3u : 0u)));
+        touch_reg(addr_lo); touch_reg(addr_hi);
+        RegCtrl rc{};
+        rc.first_instruction = true;
+        SrcPort p[2] = {alloc_read(rc, addr_lo), alloc_read(rc, addr_hi)};
+        fix_port_order(rc, p, 2u);
+        Clause c{};
+        c.header.message_type = MessageType::kLoad;
+        c.header.staging_register = dst_base;
+        c.header.dependency_slot = dep_slot;
+        c.tuple_count = 1u;
+        c.tuples[0] = pack_tuple(pack_regs(rc), fma_nop(),
+                                 vec4 ? add_load_i128(p[0], p[1], seg) : add_load_i32(p[0], p[1], seg));
+        push_clause(c);
+        wait_slot(dep_slot);
+    }
+
+    void emit_store_buffer(uint8_t src_base, uint8_t addr_lo, uint8_t addr_hi,
+                           bool vec4, uint8_t dep_slot, uint8_t seg = 0u) {
+        touch_reg(uint8_t(src_base + (vec4 ? 3u : 0u)));
+        touch_reg(addr_lo); touch_reg(addr_hi);
+        RegCtrl rc{};
+        rc.first_instruction = true;
+        SrcPort p[2] = {alloc_read(rc, addr_lo), alloc_read(rc, addr_hi)};
+        fix_port_order(rc, p, 2u);
+        Clause c{};
+        c.header.message_type = MessageType::kStore;
+        c.header.staging_register = src_base;
+        c.header.dependency_slot = dep_slot;
+        c.tuple_count = 1u;
+        c.tuples[0] = pack_tuple(pack_regs(rc), fma_nop(),
+                                 vec4 ? add_store_i128(p[0], p[1], seg) : add_store_i32(p[0], p[1], seg));
+        push_clause(c);
+        wait_slot(dep_slot);
+    }
+
+    void emit_barrier() {
+        RegCtrl rc{};
+        rc.first_instruction = true;
+        Clause c{};
+        c.header.message_type = MessageType::kBarrier;
+        c.header.staging_barrier = true;
+        c.header.dependency_slot = 6u;
+        c.header.dependency_wait = 0x3Fu; // drain all pending load/store slots 0..5
+        c.tuple_count = 1u;
+        c.tuples[0] = pack_tuple(pack_regs(rc), fma_nop(), add_barrier());
+        push_clause(c);
+        wait_slot(6u);
+    }
+
+    void emit_st_varying_vec4(uint8_t src_base, uint8_t base_push_word, uint32_t var_slot,
+                              uint32_t total_varyings, uint8_t dep_slot) {
+        // Compute ptr = var_buf_base + (vertex_id * total_varyings + var_slot) * 16
+        emit_mov_uniform(kScratch0, base_push_word);
+        emit_mov_uniform(kScratch1, uint8_t(base_push_word + 1u));
+        emit_mov_imm32(kScratch2, total_varyings * 16u);
+        emit_imul(kScratch2, kRegVertexId, kScratch2);
+        if (var_slot > 0u) {
+            emit_mov_imm32(kScratch3, var_slot * 16u);
+            emit_iadd(kScratch2, kScratch2, kScratch3);
+        }
+        emit_iadd(kScratch0, kScratch0, kScratch2);
+        const uint32_t fmt = pack_pixel_format(kFmtRgba32f, kCompOrderRgba, false) | (uint32_t(kRegFileFmtF32) << 24);
+        emit_mov_imm32(kScratch2, fmt);
+        RegCtrl rc{};
+        rc.first_instruction = true;
+        SrcPort p[3] = {alloc_read(rc, kScratch0), alloc_read(rc, kScratch1), alloc_read(rc, kScratch2)};
+        fix_port_order(rc, p, 3u);
+        Clause c{};
+        c.header.message_type = MessageType::kStore;
+        c.header.staging_register = src_base;
+        c.header.dependency_slot = dep_slot;
+        c.tuple_count = 1u;
+        c.tuples[0] = pack_tuple(pack_regs(rc), fma_nop(), add_st_cvt(p[0], p[1], p[2], 3u));
+        push_clause(c);
+        wait_slot(dep_slot);
+    }
+
     void emit_ld_var(uint8_t dst_base, uint8_t var_idx, uint8_t vecsize_m1, bool flat, uint8_t dep_slot) {
         touch_reg(uint8_t(dst_base + vecsize_m1));
         RegCtrl rc{};
@@ -423,17 +550,28 @@ bool emit_textured_fs(uint8_t uv_var_idx, uint8_t tex_slot, bool modulate_color,
 
 bool compile_shader(const S::Module& ir, CompiledShader& out) {
     out = CompiledShader{};
-    if (ir.stage != S::Stage::kFragment && ir.stage != S::Stage::kVertex) return false;
-    if (!ir.images.empty() || !ir.sbufs.empty()) return false;
+    if (ir.stage != S::Stage::kFragment && ir.stage != S::Stage::kVertex && ir.stage != S::Stage::kCompute) return false;
+    if (!ir.images.empty()) return false;
+    if (ir.stage != S::Stage::kCompute && !ir.sbufs.empty()) return false;
     out.is_fragment = (ir.stage == S::Stage::kFragment);
+    out.is_compute = (ir.stage == S::Stage::kCompute);
+    if (out.is_compute) {
+        out.preload_coverage = false;
+        for (uint32_t i = 0; i < 3u; ++i) out.local_size[i] = ir.local_size[i] ? ir.local_size[i] : 1u;
+        out.shared_bytes = ir.shared_bytes;
+        for (uint32_t i = 0; i < 8u; ++i) out.sbuf_push_word[i] = 0xFFu;
+    }
 
-    // Reject control flow (except Ret / Kill) or unsupported stages/arrays
+    // Reject control flow (except Ret / Kill, and Barrier/MemBar in compute) or unsupported stages/arrays
     for (const auto& inst : ir.code) {
         switch (inst.op) {
         case S::Op::kIf: case S::Op::kElse: case S::Op::kEndIf:
         case S::Op::kLoop: case S::Op::kEndLoop: case S::Op::kBreak: case S::Op::kCont:
-        case S::Op::kBarrier: case S::Op::kMemBar: case S::Op::kEmit: case S::Op::kEndPrim:
+        case S::Op::kEmit: case S::Op::kEndPrim:
             return false;
+        case S::Op::kBarrier: case S::Op::kMemBar:
+            if (!out.is_compute) return false;
+            break;
         default: break;
         }
         if (inst.dst.rel != S::kNoRel) return false;
@@ -444,10 +582,13 @@ bool compile_shader(const S::Module& ir, CompiledShader& out) {
 
     // Allocate registers:
     //   r0..r3: primary output (Sem::kColor[0] for FS, Sem::kPosition for VS)
-    //   r4..r51: inputs and temporaries (up to 12 vec4 slots)
-    uint8_t next_reg = 4u;
+    //   r4..r51: inputs, VS extra varyings, and temporaries (up to 12 vec4 slots)
+    uint8_t next_reg = out.is_compute ? 0u : 4u;
     uint8_t input_reg[S::kMaxIo]{};
     bool input_has_reg[S::kMaxIo]{};
+    uint8_t vs_out_reg[S::kMaxIo]{};
+    bool vs_out_has_reg[S::kMaxIo]{};
+    uint8_t vs_var_out_indices[8]{};
     uint8_t temp_reg[32]{};
     bool temp_has_reg[32]{};
 
@@ -458,19 +599,33 @@ bool compile_shader(const S::Module& ir, CompiledShader& out) {
         return r;
     };
 
-    // Map primary output
+    // Map primary output (FS color0 or VS position; compute has no outputs)
     int primary_out = -1;
-    for (size_t i = 0; i < ir.outputs.size(); ++i) {
-        if (out.is_fragment && ir.outputs[i].sem == S::Sem::kColor && ir.outputs[i].index == 0u) {
-            primary_out = int(i);
-            break;
+    if (!out.is_compute) {
+        for (size_t i = 0; i < ir.outputs.size(); ++i) {
+            if (out.is_fragment && ir.outputs[i].sem == S::Sem::kColor && ir.outputs[i].index == 0u) {
+                primary_out = int(i);
+                break;
+            }
+            if (!out.is_fragment && ir.outputs[i].sem == S::Sem::kPosition) {
+                primary_out = int(i);
+                break;
+            }
         }
-        if (!out.is_fragment && ir.outputs[i].sem == S::Sem::kPosition) {
-            primary_out = int(i);
-            break;
+        if (primary_out < 0) return false;
+        if (!out.is_fragment) {
+            // Allocate vec4 regs for VS non-position outputs (varyings)
+            for (size_t i = 0; i < ir.outputs.size(); ++i) {
+                if (int(i) == primary_out) continue;
+                if (out.vs_varying_count >= 8u) return false;
+                const uint8_t r = alloc_vec4();
+                if (r == 0xFFu) return false;
+                vs_out_reg[i] = r;
+                vs_out_has_reg[i] = true;
+                vs_var_out_indices[out.vs_varying_count++] = static_cast<uint8_t>(i);
+            }
         }
     }
-    if (primary_out < 0) return false;
 
     Builder bld;
 
@@ -494,6 +649,36 @@ bool compile_shader(const S::Module& ir, CompiledShader& out) {
             uint8_t top_comp = 0u;
             for (uint8_t c = 0; c < 4u; ++c) if ((io.mask >> c) & 1u) top_comp = c;
             bld.emit_ld_var(reg, vslot, top_comp, flat, uint8_t(dep++ % 6u));
+        }
+    } else if (out.is_compute) {
+        // Map compute system value inputs from Bifrost v7 preload registers
+        for (size_t i = 0; i < ir.inputs.size(); ++i) {
+            const auto& io = ir.inputs[i];
+            const uint8_t reg = alloc_vec4();
+            if (reg == 0xFFu) return false;
+            input_reg[i] = reg;
+            input_has_reg[i] = true;
+            if (io.sem == S::Sem::kGlobalId) {
+                out.preload_global_id = true;
+                bld.emit_mov_reg(reg, kRegGlobalIdX);
+                bld.emit_mov_reg(uint8_t(reg + 1u), kRegGlobalIdY);
+                bld.emit_mov_reg(uint8_t(reg + 2u), kRegGlobalIdZ);
+                bld.emit_mov_imm32(uint8_t(reg + 3u), 0u);
+            } else if (io.sem == S::Sem::kGroupId) {
+                out.preload_wg_id = true;
+                bld.emit_mov_reg(reg, kRegWorkgroupIdX);
+                bld.emit_mov_reg(uint8_t(reg + 1u), kRegWorkgroupIdY);
+                bld.emit_mov_reg(uint8_t(reg + 2u), kRegWorkgroupIdZ);
+                bld.emit_mov_imm32(uint8_t(reg + 3u), 0u);
+            } else if (io.sem == S::Sem::kLocalId) {
+                out.preload_local_id = true;
+                bld.emit_mov_reg(reg, kRegLocalId);
+                bld.emit_mov_imm32(uint8_t(reg + 1u), 0u);
+                bld.emit_mov_imm32(uint8_t(reg + 2u), 0u);
+                bld.emit_mov_imm32(uint8_t(reg + 3u), 0u);
+            } else {
+                return false;
+            }
         }
     } else {
         out.preload_pos_ptr = true;
@@ -523,6 +708,24 @@ bool compile_shader(const S::Module& ir, CompiledShader& out) {
         return pw;
     };
 
+    auto alloc_push_pair = [&]() -> uint8_t {
+        if (out.push_uniform_words & 1u) ++out.push_uniform_words;
+        if (out.push_uniform_words + 2u > 128u) return 0xFFu;
+        const uint8_t pw = out.push_uniform_words;
+        out.push_uniform_words = uint8_t(out.push_uniform_words + 2u);
+        return pw;
+    };
+
+    auto find_or_add_sbuf = [&](uint8_t unit) -> uint8_t {
+        if (unit >= 8u) return 0xFFu;
+        if (out.sbuf_push_word[unit] != 0xFFu) return out.sbuf_push_word[unit];
+        const uint8_t pw = alloc_push_pair();
+        if (pw == 0xFFu) return 0xFFu;
+        out.sbuf_push_word[unit] = pw;
+        out.sbuf_mask |= (1u << unit);
+        return pw;
+    };
+
     auto find_or_add_tex = [&](uint8_t unit) -> uint8_t {
         for (uint8_t i = 0; i < out.texture_count; ++i) {
             if (out.tex_units[i] == unit) return i;
@@ -548,7 +751,9 @@ bool compile_shader(const S::Module& ir, CompiledShader& out) {
     auto get_dst_base = [&](const S::Dst& d) -> uint8_t {
         if (d.file == S::File::kOutput) {
             if (int(d.index) == primary_out) return 0u;
-            return 0xFEu; // non-primary output ignored in simple single-RT mode
+            if (!out.is_fragment && !out.is_compute && d.index < S::kMaxIo && vs_out_has_reg[d.index])
+                return vs_out_reg[d.index];
+            return 0xFEu;
         }
         if (d.file == S::File::kTemp) return get_temp_base(d.index);
         return 0xFFu;
@@ -591,6 +796,41 @@ bool compile_shader(const S::Module& ir, CompiledShader& out) {
     for (const auto& inst : ir.code) {
         if (inst.op == S::Op::kNop || inst.op == S::Op::kRet) continue;
 
+        if (inst.op == S::Op::kBarrier || inst.op == S::Op::kMemBar) {
+            out.uses_barrier = true;
+            bld.emit_barrier();
+            continue;
+        }
+
+        if (inst.op == S::Op::kStG) {
+            if (!out.is_compute) return false;
+            const uint8_t base_pw = find_or_add_sbuf(inst.unit);
+            if (base_pw == 0xFFu) return false;
+            const uint8_t off_r = load_src_comp(inst.src[0], 0u, kScratch2);
+            if (off_r == 0xFFu) return false;
+            bld.emit_mov_uniform(kScratch0, base_pw);
+            bld.emit_mov_uniform(kScratch1, uint8_t(base_pw + 1u));
+            bld.emit_iadd(kScratch0, kScratch0, off_r);
+            const bool vec4 = (inst.dst.mask == S::kMaskAll || inst.dst.mask == 0u || __builtin_popcount(inst.dst.mask) > 1);
+            // Stage value into contiguous temp regs if not already a plain temp
+            uint8_t src_base = 0xFFu;
+            if (inst.src[1].file == S::File::kTemp && inst.src[1].swizzle == S::kSwzId && !inst.src[1].neg && !inst.src[1].abs) {
+                src_base = get_temp_base(inst.src[1].index);
+            } else {
+                const uint8_t st_r = alloc_vec4();
+                if (st_r == 0xFFu) return false;
+                for (uint8_t c = 0u; c < (vec4 ? 4u : 1u); ++c) {
+                    const uint8_t v = load_src_comp(inst.src[1], c, kScratch3);
+                    if (v == 0xFFu) return false;
+                    bld.emit_mov_reg(uint8_t(st_r + c), v);
+                }
+                src_base = st_r;
+            }
+            if (src_base == 0xFFu) return false;
+            bld.emit_store_buffer(src_base, kScratch0, kScratch1, vec4, uint8_t(tex_dep++ % 6u), 0u);
+            continue;
+        }
+
         if (inst.op == S::Op::kKill) {
             out.uses_discard = true;
             if (inst.src[0].file == S::File::kNone) {
@@ -608,6 +848,20 @@ bool compile_shader(const S::Module& ir, CompiledShader& out) {
         if (dbase == 0xFFu) return false;
         if (dbase == 0xFEu) continue;
         const Clamp clamp = inst.dst.sat ? Clamp::kClamp0To1 : Clamp::kNone;
+
+        if (inst.op == S::Op::kLdG) {
+            if (!out.is_compute) return false;
+            const uint8_t base_pw = find_or_add_sbuf(inst.unit);
+            if (base_pw == 0xFFu) return false;
+            const uint8_t off_r = load_src_comp(inst.src[0], 0u, kScratch2);
+            if (off_r == 0xFFu) return false;
+            bld.emit_mov_uniform(kScratch0, base_pw);
+            bld.emit_mov_uniform(kScratch1, uint8_t(base_pw + 1u));
+            bld.emit_iadd(kScratch0, kScratch0, off_r);
+            const bool vec4 = (__builtin_popcount(inst.dst.mask) > 1);
+            bld.emit_load_buffer(dbase, kScratch0, kScratch1, vec4, uint8_t(tex_dep++ % 6u), 0u);
+            continue;
+        }
 
         if (inst.op == S::Op::kTex || inst.op == S::Op::kTxb || inst.op == S::Op::kTxl) {
             if (inst.target != S::TexTarget::k2D || S::has_tex_offset(inst)) return false;
@@ -775,6 +1029,46 @@ bool compile_shader(const S::Module& ir, CompiledShader& out) {
                 bld.emit_sel(dr, cond, tval, fval);
                 break;
             }
+            case S::Op::kIAdd: {
+                const uint8_t a = load_src_comp(inst.src[0], c, kScratch0);
+                const uint8_t b = load_src_comp(inst.src[1], c, kScratch1);
+                if (a == 0xFFu || b == 0xFFu) return false;
+                bld.emit_iadd(dr, a, b);
+                break;
+            }
+            case S::Op::kISub: {
+                const uint8_t a = load_src_comp(inst.src[0], c, kScratch0);
+                const uint8_t b = load_src_comp(inst.src[1], c, kScratch1);
+                if (a == 0xFFu || b == 0xFFu) return false;
+                bld.emit_isub(dr, a, b);
+                break;
+            }
+            case S::Op::kIMul: {
+                const uint8_t a = load_src_comp(inst.src[0], c, kScratch0);
+                const uint8_t b = load_src_comp(inst.src[1], c, kScratch1);
+                if (a == 0xFFu || b == 0xFFu) return false;
+                bld.emit_imul(dr, a, b);
+                break;
+            }
+            case S::Op::kShl: {
+                const uint8_t a = load_src_comp(inst.src[0], c, kScratch0);
+                const uint8_t b = load_src_comp(inst.src[1], c, kScratch1);
+                if (a == 0xFFu || b == 0xFFu) return false;
+                bld.emit_shl(dr, a, b);
+                break;
+            }
+            case S::Op::kU2F: {
+                const uint8_t a = load_src_comp(inst.src[0], c, kScratch0);
+                if (a == 0xFFu) return false;
+                bld.emit_u2f(dr, a);
+                break;
+            }
+            case S::Op::kI2F: {
+                const uint8_t a = load_src_comp(inst.src[0], c, kScratch0);
+                if (a == 0xFFu) return false;
+                bld.emit_i2f(dr, a);
+                break;
+            }
             default:
                 return false;
             }
@@ -783,8 +1077,16 @@ bool compile_shader(const S::Module& ir, CompiledShader& out) {
 
     if (out.is_fragment) {
         bld.emit_fragment_epilogue(0u, 0u);
-    } else {
+    } else if (!out.is_compute) {
         bld.emit_st_pos(0u, 0u);
+        if (out.vs_varying_count > 0u) {
+            out.vs_var_base_push_word = alloc_push_pair();
+            if (out.vs_var_base_push_word == 0xFFu) return false;
+            for (uint8_t v = 0u; v < out.vs_varying_count; ++v) {
+                const uint8_t reg = vs_out_reg[vs_var_out_indices[v]];
+                bld.emit_st_varying_vec4(reg, out.vs_var_base_push_word, v, out.vs_varying_count, uint8_t((1u + v) % 6u));
+            }
+        }
     }
     return bld.finalize(out);
 }

@@ -595,24 +595,121 @@ bool execute_pass() {
 }
 
 // ============================================================================
-// FbDev Programmable Pipe & Raster Hooks
+// FbDev Programmable Pipe, Compute & Raster Hooks
 // ============================================================================
+
+inline bool map_draw_mode(abi::PipePrim prim, uint8_t& out) {
+    switch (prim) {
+    case abi::PipePrim::kPoints:        out = kDrawModePoints; return true;
+    case abi::PipePrim::kLines:         out = kDrawModeLines; return true;
+    case abi::PipePrim::kLineStrip:     out = kDrawModeLineStrip; return true;
+    case abi::PipePrim::kLineLoop:      out = kDrawModeLineLoop; return true;
+    case abi::PipePrim::kTriangles:     out = kDrawModeTriangles; return true;
+    case abi::PipePrim::kTriangleStrip: out = kDrawModeTriangleStrip; return true;
+    case abi::PipePrim::kTriangleFan:   out = kDrawModeTriangleFan; return true;
+    default:                            return false;
+    }
+}
+
+inline uint32_t map_attrib_fmt(abi::PipeFmt f) {
+    switch (f) {
+    case abi::PipeFmt::kR32Float:          return pack_pixel_format(kFmtR32f, kCompOrderRgba, false);
+    case abi::PipeFmt::kR32G32Float:       return pack_pixel_format(kFmtRg32f, kCompOrderRgba, false);
+    case abi::PipeFmt::kR32G32B32Float:    return pack_pixel_format(kFmtRgb32f, kCompOrderRgba, false);
+    case abi::PipeFmt::kR32G32B32A32Float: return pack_pixel_format(kFmtRgba32f, kCompOrderRgba, false);
+    case abi::PipeFmt::kR8G8B8A8Unorm:     return pack_pixel_format(kFmtRgba8Unorm, kCompOrderRgba, false);
+    case abi::PipeFmt::kB8G8R8A8Unorm:     return pack_pixel_format(kFmtRgba8Unorm, kCompOrderBgra, false);
+    default:                               return pack_pixel_format(kFmtRgba32f, kCompOrderRgba, false);
+    }
+}
+
+inline bool map_tex_pixel_fmt(abi::PipeFmt f, uint32_t& pix_fmt, uint32_t& swz, uint32_t& bpp) {
+    switch (f) {
+    case abi::PipeFmt::kR8G8B8A8Unorm:
+        pix_fmt = pack_pixel_format(kFmtRgba8Unorm, kCompOrderRgba, false); swz = kSwizzleRgba; bpp = 4u; return true;
+    case abi::PipeFmt::kB8G8R8A8Unorm:
+        pix_fmt = pack_pixel_format(kFmtRgba8Unorm, kCompOrderRgba, false); swz = kSwizzleBgra; bpp = 4u; return true;
+    case abi::PipeFmt::kR8G8B8A8Srgb:
+        pix_fmt = pack_pixel_format(kFmtRgba8Unorm, kCompOrderRgba, true);  swz = kSwizzleRgba; bpp = 4u; return true;
+    case abi::PipeFmt::kB8G8R8A8Srgb:
+        pix_fmt = pack_pixel_format(kFmtRgba8Unorm, kCompOrderRgba, true);  swz = kSwizzleBgra; bpp = 4u; return true;
+    case abi::PipeFmt::kB5G6R5Unorm:
+        pix_fmt = pack_pixel_format(kFmtRgb565, kCompOrderBgr1, false);     swz = kSwizzleRgba; bpp = 2u; return true;
+    case abi::PipeFmt::kB4G4R4A4Unorm:
+        pix_fmt = pack_pixel_format(kFmtRgba4Unorm, kCompOrderBgra, false); swz = kSwizzleRgba; bpp = 2u; return true;
+    case abi::PipeFmt::kB5G5R5A1Unorm:
+        pix_fmt = pack_pixel_format(kFmtRgb5A1, kCompOrderBgra, false);     swz = kSwizzleRgba; bpp = 2u; return true;
+    case abi::PipeFmt::kR8Unorm:
+        pix_fmt = pack_pixel_format(kFmtR8Unorm, kCompOrderRgb1, false);    swz = kSwizzleRgba; bpp = 1u; return true;
+    case abi::PipeFmt::kR8G8Unorm:
+        pix_fmt = pack_pixel_format(kFmtRg8Unorm, kCompOrderRgb1, false);   swz = kSwizzleRgba; bpp = 2u; return true;
+    default:
+        return false;
+    }
+}
+
+bool bifrost_sys_take(FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
+    if (!g_gpu.ready || !bytes || (self->sys_limit && (bytes > self->sys_limit || self->sys_used > self->sys_limit - bytes)))
+        return false;
+    uint64_t sz = 0;
+    if (!g_gpu.sys_take(g_tables, bytes, off, cpu, sz)) return false;
+    self->sys_used += sz;
+    return true;
+}
+
+void bifrost_sys_give(FbDev* self, uint64_t off) {
+    const uint64_t sz = g_gpu.sys_give(off);
+    self->sys_used -= (sz <= self->sys_used) ? sz : self->sys_used;
+}
+
+uint8_t* bifrost_sys_cpu(const FbDev*, uint64_t off, uint64_t bytes) {
+    return g_gpu.resolve_cpu(off, bytes);
+}
+
+bool bifrost_pipe_write(FbDev*, uint64_t dst, const void* data, uint32_t bytes) {
+    uint8_t* p = g_gpu.resolve_cpu(dst, bytes);
+    if (!p) return false;
+    if (bytes) __builtin_memcpy(p, data, bytes);
+    return true;
+}
+
+bool bifrost_pipe_copy(FbDev*, uint64_t dst, uint64_t src, uint64_t bytes) {
+    uint8_t* to = g_gpu.resolve_cpu(dst, bytes);
+    uint8_t* from = g_gpu.resolve_cpu(src, bytes);
+    if (!to || !from) return false;
+    if (bytes) __builtin_memmove(to, from, bytes);
+    return true;
+}
+
+bool collect_push_uniforms(const P::State& st, uint32_t stage, const isa::CompiledShader& sh, uint32_t out_u[128]) {
+    for (uint8_t i = 0u; i < sh.uniform_count; ++i) {
+        const auto& u = sh.uniforms[i];
+        if (u.buf >= P::kMaxCbufs || u.push_word >= 128u) return false;
+        const auto& cb = st.cb[stage][u.buf];
+        const uint8_t* base = cb.cpu ? cb.cpu : g_gpu.resolve_cpu(cb.mem.vram, uint64_t(u.word_off) * 4u + 4u);
+        const uint64_t sz = cb.cpu ? cb.bytes : cb.mem.size;
+        if (!base || uint64_t(u.word_off) * 4u + 4u > sz) return false;
+        out_u[u.push_word] = abi::rd_le32(base + uint64_t(u.word_off) * 4u);
+    }
+    return true;
+}
 
 void bifrost_pipe_caps(FbDev*, abi::PipeCaps& c) {
     c = {};
-    c.level = static_cast<uint32_t>(abi::PipeLevel::kSm2);
+    c.level = static_cast<uint32_t>(abi::PipeLevel::kSm4);
     c.hw_level = c.level;
-    c.features = abi::kPipeFeatHw | abi::kPipeFeatFallback | abi::kPipeFeatSrgb |
-                 abi::kPipeFeatDepthClamp | abi::kPipeFeatNpot;
+    c.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatCompute |
+                 abi::kPipeFeatFallback | abi::kPipeFeatSrgb | abi::kPipeFeatDepthClamp |
+                 abi::kPipeFeatNpot;
     c.max_tex_size = 2048u;
     c.max_tex3d_size = 0u;
     c.max_cube_size = 0u;
     c.max_layers = 1u;
     c.max_fs_units = 8u;
-    c.max_vs_units = 0u;
+    c.max_vs_units = 8u;
     c.max_targets = 1u;
     c.max_attribs = 16u;
-    c.max_varyings = 4u;
+    c.max_varyings = 8u;
     c.max_cbuf_vec4s = 32u;
     c.max_vs_insts = 0u;
     c.max_fs_insts = 0u;
@@ -620,6 +717,13 @@ void bifrost_pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.max_point_size = f32_bits(64.0f);
     c.max_line_width = f32_bits(16.0f);
     c.sample_counts = 1u;
+    c.max_cs_threads = 256u;
+    c.max_cs_size_x = 256u;
+    c.max_cs_size_y = 256u;
+    c.max_cs_size_z = 64u;
+    c.max_cs_shared = 16384u;
+    c.max_cs_storage_bufs = 8u;
+    c.max_cs_images = 0u;
 }
 
 uint32_t bifrost_fmt_caps(FbDev*, abi::PipeFmt f) {
@@ -791,20 +895,527 @@ void bifrost_discard_host(FbDev*, uintptr_t start, uint64_t bytes) {
     }
 }
 
+// ============================================================================
+// Compute Dispatch (ComputeJob on JS2)
+// ============================================================================
+
+bool bifrost_pipe_dispatch_supported(FbDev* self, const P::State& st, const P::Dispatch& dp) {
+    if (!g_gpu.ready) return pipe_decline(*self, "bifrost: GPU not ready");
+    if (dp.indirect.size != 0u) return pipe_decline(*self, "bifrost: indirect compute unsupported");
+    if (!dp.groups[0] || !dp.groups[1] || !dp.groups[2]) return pipe_decline(*self, "bifrost: zero workgroups");
+    const BifrostShader* cs = find_bifrost_shader(st.cs);
+    if (!cs || !cs->compiled.is_compute) return pipe_decline(*self, "bifrost: missing compiled compute shader");
+    const auto& sh = cs->compiled;
+    for (uint32_t u = 0; u < 8u; ++u) {
+        if (!(sh.sbuf_mask & (1u << u))) continue;
+        uint64_t va = 0;
+        if (!st.sbuf[u].size || !g_gpu.resolve_gpu_va(st.sbuf[u].vram, st.sbuf[u].size, va))
+            return pipe_decline(*self, "bifrost: unmapped compute storage buffer");
+    }
+    uint32_t tmp_u[128]{};
+    if (!collect_push_uniforms(st, P::kStageCs, sh, tmp_u))
+        return pipe_decline(*self, "bifrost: compute constant buffer out of range");
+    return true;
+}
+
+bool bifrost_pipe_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
+    if (!bifrost_pipe_dispatch_supported(self, st, dp)) return false;
+    if (g_pass.active && !execute_pass()) return false;
+
+    const BifrostShader* cs = find_bifrost_shader(st.cs);
+    const auto& sh = cs->compiled;
+
+    const size_t code_bytes = sh.code.size() * sizeof(isa::Quadword);
+    if (!code_bytes || code_bytes > (kOffVertShaderBin - kOffShaderBin))
+        return pipe_decline(*self, "bifrost: compute binary too large");
+    __builtin_memcpy(g_gpu.dma_va + kOffShaderBin, sh.code.data(), code_bytes);
+
+    uint32_t push_u[128]{};
+    if (!collect_push_uniforms(st, P::kStageCs, sh, push_u)) return false;
+    for (uint32_t u = 0; u < 8u; ++u) {
+        if (!(sh.sbuf_mask & (1u << u))) continue;
+        uint64_t va = 0;
+        if (!g_gpu.resolve_gpu_va(st.sbuf[u].vram, st.sbuf[u].size, va)) return false;
+        const uint8_t pw = sh.sbuf_push_word[u];
+        push_u[pw]      = static_cast<uint32_t>(va & 0xFFFFFFFFULL);
+        push_u[pw + 1u] = static_cast<uint32_t>(va >> 32);
+    }
+
+    uint64_t push_va = 0;
+    if (sh.push_uniform_words > 0u) {
+        auto* dst_u = reinterpret_cast<uint32_t*>(g_gpu.dma_va + kOffPushUniform);
+        for (uint32_t i = 0; i < sh.push_uniform_words; ++i) dst_u[i] = abi::cpu_to_le32(push_u[i]);
+        push_va = g_gpu.dma_pa + kOffPushUniform;
+    }
+
+    auto* rsd = reinterpret_cast<RendererStateDesc*>(g_gpu.dma_va + kOffVertRsd);
+    RsdConfig rcfg{};
+    rcfg.shader_va = g_gpu.dma_pa + kOffShaderBin;
+    rcfg.reg_alloc = (sh.max_reg_used > 32u) ? kRegAlloc64 : kRegAlloc32;
+    rcfg.is_fragment = false;
+    rcfg.is_compute = true;
+    rcfg.preload_local_id = sh.preload_local_id;
+    rcfg.preload_wg_id = sh.preload_wg_id;
+    rcfg.preload_global_id = sh.preload_global_id;
+    pack_rsd(*rsd, rcfg);
+
+    DrawConfig dcfg{};
+    dcfg.state_va = g_gpu.dma_pa + kOffVertRsd;
+    dcfg.push_uniforms_va = push_va;
+
+    auto* cjob = reinterpret_cast<ComputeJob*>(g_gpu.dma_va + kOffCompJob);
+    pack_compute_job(*cjob, 1u, dp.groups[0], dp.groups[1], dp.groups[2],
+                     sh.local_size[0], sh.local_size[1], sh.local_size[2], dcfg);
+
+    if (!g_gpu.submit_job_sync(2u, g_gpu.dma_pa + kOffCompJob))
+        return pipe_decline(*self, "bifrost: JS2 compute job failed");
+    dma_barrier();
+    ++g_gpu.dispatches_done;
+    return true;
+}
+
+// ============================================================================
+// GPU-Side Vertex + Tiler + Fragment pipe_draw & pipe_clear
+// ============================================================================
+
+bool bifrost_pipe_draw_supported(FbDev* self, const P::State& st, const P::Draw& draw) {
+    if (!g_gpu.ready) return pipe_decline(*self, "bifrost: GPU not ready");
+    if (st.gs || st.gs_ir || st.tcs || st.tcs_ir || st.tes || st.tes_ir || st.so.nbuf)
+        return pipe_decline(*self, "bifrost: GS/tess/SO unsupported");
+    if (st.ncolor != 1u || !st.color[0].valid() || P::target_samples(st) != 1u || st.views != 1u)
+        return pipe_decline(*self, "bifrost: unsupported target count/MSAA");
+    if (!draw.count || draw.instances != 1u || draw.count > kMaxBatchVerts)
+        return pipe_decline(*self, "bifrost: unsupported draw/instance count");
+    uint8_t dm = 0;
+    if (!map_draw_mode(draw.prim, dm)) return pipe_decline(*self, "bifrost: unsupported primitive");
+    if (draw.indexed && st.ib.index_bytes != 1u && st.ib.index_bytes != 2u && st.ib.index_bytes != 4u)
+        return pipe_decline(*self, "bifrost: invalid index size");
+    const auto& rt = st.color[0];
+    if (rt.fmt != abi::PipeFmt::kB8G8R8A8Unorm && rt.fmt != abi::PipeFmt::kR8G8B8A8Unorm)
+        return pipe_decline(*self, "bifrost: unsupported RT format");
+    if (!rt.width || !rt.height || rt.width > 2048u || rt.height > 2048u)
+        return pipe_decline(*self, "bifrost: RT dimensions out of range");
+    uint64_t rt_va = 0;
+    if (!g_gpu.resolve_gpu_va(rt.mem.vram, uint64_t(rt.pitch) * rt.height, rt_va))
+        return pipe_decline(*self, "bifrost: RT not mapped in AS0");
+    if (st.ds.stencil || st.ds.bounds) return pipe_decline(*self, "bifrost: stencil/depth bounds unsupported");
+    if (st.zs.valid()) {
+        uint64_t z_va = 0;
+        if (st.zs.fmt != abi::PipeFmt::kZ24UnormS8Uint ||
+            !g_gpu.resolve_gpu_va(st.zs.mem.vram, uint64_t(st.zs.pitch) * st.zs.height, z_va))
+            return pipe_decline(*self, "bifrost: unsupported or unmapped depth buffer");
+    }
+    BlendConfig bcfg{};
+    if (!translate_blend(st.blend[0], st.blend_color, bcfg))
+        return pipe_decline(*self, "bifrost: unsupported blend state");
+    const BifrostShader* vs = find_bifrost_shader(st.vs);
+    const BifrostShader* fs = find_bifrost_shader(st.fs);
+    if (!vs || vs->compiled.is_fragment || vs->compiled.is_compute || !fs || !fs->compiled.is_fragment)
+        return pipe_decline(*self, "bifrost: missing compiled VS/FS");
+    if (st.nattrib < vs->compiled.attr_count || st.nattrib > 16u)
+        return pipe_decline(*self, "bifrost: missing vertex attributes");
+    for (uint32_t i = 0; i < st.nattrib; ++i) {
+        const auto& a = st.attrib[i];
+        if (a.slot >= P::kMaxVertexBuffers) return pipe_decline(*self, "bifrost: invalid VB slot");
+        const auto& vb = st.vb[a.slot];
+        uint64_t vb_va = 0;
+        if (!vb.mem.size || !g_gpu.resolve_gpu_va(vb.mem.vram, vb.mem.size, vb_va))
+            return pipe_decline(*self, "bifrost: vertex buffer not mapped in AS0");
+    }
+    if (draw.indexed) {
+        uint64_t ib_va = 0;
+        if (!st.ib.mem.size || !g_gpu.resolve_gpu_va(st.ib.mem.vram, st.ib.mem.size, ib_va))
+            return pipe_decline(*self, "bifrost: index buffer not mapped in AS0");
+    }
+    uint32_t tmp_u[128]{};
+    if (!collect_push_uniforms(st, 0u, vs->compiled, tmp_u) ||
+        !collect_push_uniforms(st, P::kStageFs, fs->compiled, tmp_u))
+        return pipe_decline(*self, "bifrost: constant buffer out of range");
+    for (uint8_t i = 0; i < fs->compiled.texture_count; ++i) {
+        const uint8_t u = fs->compiled.tex_units[i];
+        if (u >= P::kMaxUnits || !st.tex[P::kStageFs][u].bound())
+            return pipe_decline(*self, "bifrost: unbound FS texture");
+        const auto& tb = st.tex[P::kStageFs][u];
+        uint32_t pf = 0, swz = 0, bpp = 0;
+        uint64_t tva = 0;
+        if (tb.tex.target != abi::PipeTexTarget::k2D || tb.tex.samples != 1u ||
+            !map_tex_pixel_fmt(tb.tex.fmt, pf, swz, bpp) ||
+            !g_gpu.resolve_gpu_va(tb.tex.mem.vram, tb.tex.mem.size, tva))
+            return pipe_decline(*self, "bifrost: unsupported or unmapped FS texture");
+    }
+    return true;
+}
+
+bool bifrost_pipe_draw(FbDev* self, P::State& st, const P::Draw& draw) {
+    if (!draw.supported && !bifrost_pipe_draw_supported(self, st, draw)) return false;
+    if (g_pass.active && !execute_pass()) return false;
+    if (!g_gpu.ensure_staging_pool(g_tables)) return pipe_decline(*self, "bifrost: staging pool alloc failed");
+
+    const BifrostShader* vs_sh = find_bifrost_shader(st.vs);
+    const BifrostShader* fs_sh = find_bifrost_shader(st.fs);
+    const auto& vs = vs_sh->compiled;
+    const auto& fs = fs_sh->compiled;
+    const auto& rt = st.color[0];
+    const bool has_z = st.zs.valid();
+    const bool bgra = (rt.fmt == abi::PipeFmt::kB8G8R8A8Unorm);
+
+    uint64_t rt_va = 0, zs_va = 0;
+    if (!g_gpu.resolve_gpu_va(rt.mem.vram, uint64_t(rt.pitch) * rt.height, rt_va)) return false;
+    if (has_z && !g_gpu.resolve_gpu_va(st.zs.mem.vram, uint64_t(st.zs.pitch) * st.zs.height, zs_va)) return false;
+
+    // 1. Upload VS & FS binaries
+    const size_t vs_bytes = vs.code.size() * sizeof(isa::Quadword);
+    const size_t fs_bytes = fs.code.size() * sizeof(isa::Quadword);
+    if (!vs_bytes || vs_bytes > (kOffPushUniform - kOffVertShaderBin) ||
+        !fs_bytes || fs_bytes > (kOffVertShaderBin - kOffShaderBin))
+        return pipe_decline(*self, "bifrost: shader binary exceeds pool");
+    __builtin_memcpy(g_gpu.dma_va + kOffVertShaderBin, vs.code.data(), vs_bytes);
+    __builtin_memcpy(g_gpu.dma_va + kOffShaderBin, fs.code.data(), fs_bytes);
+
+    // 2. Partition staging vertex area into position buffer + varying buffer
+    const uint32_t vcount = draw.count;
+    const uint64_t pos_va = g_gpu.stage_pa + kStageVertOff;
+    const uint64_t var_va = pos_va + ((uint64_t(vcount) * 16u + 63u) & ~63ULL);
+
+    // 3. Push uniforms for VS (including VS varying output base VA) and FS
+    uint32_t vs_u[128]{}, fs_u[128]{};
+    if (!collect_push_uniforms(st, 0u, vs, vs_u) || !collect_push_uniforms(st, P::kStageFs, fs, fs_u)) return false;
+    if (vs.vs_varying_count > 0u && vs.vs_var_base_push_word < 127u) {
+        vs_u[vs.vs_var_base_push_word]      = static_cast<uint32_t>(var_va & 0xFFFFFFFFULL);
+        vs_u[vs.vs_var_base_push_word + 1u] = static_cast<uint32_t>(var_va >> 32);
+    }
+    uint64_t vs_push_va = 0, fs_push_va = 0;
+    if (vs.push_uniform_words > 0u) {
+        auto* p = reinterpret_cast<uint32_t*>(g_gpu.dma_va + kOffVertPushUniform);
+        for (uint32_t i = 0; i < vs.push_uniform_words; ++i) p[i] = abi::cpu_to_le32(vs_u[i]);
+        vs_push_va = g_gpu.dma_pa + kOffVertPushUniform;
+    }
+    if (fs.push_uniform_words > 0u) {
+        auto* p = reinterpret_cast<uint32_t*>(g_gpu.dma_va + kOffPushUniform);
+        for (uint32_t i = 0; i < fs.push_uniform_words; ++i) p[i] = abi::cpu_to_le32(fs_u[i]);
+        fs_push_va = g_gpu.dma_pa + kOffPushUniform;
+    }
+
+    // 4. Vertex AttributeBuffer + Attribute descriptors
+    auto* abufs = reinterpret_cast<AttributeBufferDesc*>(g_gpu.dma_va + kOffAttrBufs);
+    auto* attrs = reinterpret_cast<AttributeDesc*>(g_gpu.dma_va + kOffAttrs);
+    for (uint32_t i = 0; i < st.nattrib; ++i) {
+        const auto& a = st.attrib[i];
+        const auto& vb = st.vb[a.slot];
+        uint64_t vb_va = 0;
+        if (!g_gpu.resolve_gpu_va(vb.mem.vram, vb.mem.size, vb_va)) return false;
+        pack_attribute_buffer(abufs[i], vb_va + a.offset, vb.stride,
+                              static_cast<uint32_t>(vb.mem.size > a.offset ? vb.mem.size - a.offset : 0u));
+        pack_attribute(attrs[i], static_cast<uint16_t>(i), map_attrib_fmt(a.fmt), 0, true);
+    }
+
+    // 5. Varying descriptors for Tiler/Fragment
+    uint64_t var_bufs_va = 0, vars_va = 0;
+    const uint32_t nvar = fs.varying_count;
+    if (nvar > 0u) {
+        auto* vbufs = reinterpret_cast<AttributeBufferDesc*>(g_gpu.dma_va + kOffVarBufs);
+        auto* vdesc = reinterpret_cast<AttributeDesc*>(g_gpu.dma_va + kOffVars);
+        const uint32_t var_stride = (vs.vs_varying_count ? vs.vs_varying_count : nvar) * 16u;
+        pack_attribute_buffer(vbufs[0], var_va, var_stride, vcount * var_stride);
+        for (uint32_t i = 0; i < nvar; ++i) {
+            pack_attribute(vdesc[i], 0u, pack_pixel_format(kFmtRgba32f, kCompOrderRgba, false),
+                           int32_t(i * 16u), true);
+        }
+        var_bufs_va = g_gpu.dma_pa + kOffVarBufs;
+        vars_va = g_gpu.dma_pa + kOffVars;
+    }
+
+    // 6. Textures & Samplers
+    uint64_t tex_va = 0, samp_va = 0;
+    if (fs.texture_count > 0u) {
+        auto* tdescs = reinterpret_cast<TextureDesc*>(g_gpu.dma_va + kOffTextures);
+        auto* sdescs = reinterpret_cast<SamplerDesc*>(g_gpu.dma_va + kOffSamplers);
+        auto* surfds = reinterpret_cast<SurfaceWithStrideDesc*>(g_gpu.dma_va + kOffSurfaces);
+        for (uint8_t i = 0; i < fs.texture_count; ++i) {
+            const auto& tb = st.tex[P::kStageFs][fs.tex_units[i]];
+            uint32_t pf = 0, swz = 0, bpp = 0;
+            uint64_t tmem_va = 0;
+            (void)map_tex_pixel_fmt(tb.tex.fmt, pf, swz, bpp);
+            (void)g_gpu.resolve_gpu_va(tb.tex.mem.vram, tb.tex.mem.size, tmem_va);
+            const uint32_t pitch = tb.tex.pitch ? tb.tex.pitch : (tb.tex.width * bpp);
+            pack_surface_with_stride(surfds[i], tmem_va, int32_t(pitch), 0);
+            pack_texture(tdescs[i], tb.tex.width, tb.tex.height, pf, swz,
+                         g_gpu.dma_pa + kOffSurfaces + i * sizeof(SurfaceWithStrideDesc),
+                         kTexLayoutLinear, static_cast<uint8_t>(tb.tex.levels ? tb.tex.levels : 1u), false);
+            pack_sampler(sdescs[i], map_wrap(tb.samp.wrap[0]), map_wrap(tb.samp.wrap[1]),
+                         tb.samp.min == abi::PipeFilter::kNearest,
+                         tb.samp.mag == abi::PipeFilter::kNearest,
+                         kMipmapNone, !tb.samp.unnormalized);
+        }
+        tex_va = g_gpu.dma_pa + kOffTextures;
+        samp_va = g_gpu.dma_pa + kOffSamplers;
+    }
+
+    // 7. VS RSD, FS RSD + Blend, Viewport, TilerHeap, TilerContext
+    auto* vrsd = reinterpret_cast<RendererStateDesc*>(g_gpu.dma_va + kOffVertRsd);
+    RsdConfig vrcfg{};
+    vrcfg.shader_va = g_gpu.dma_pa + kOffVertShaderBin;
+    vrcfg.attribute_count = vs.attr_count;
+    vrcfg.varying_count = vs.vs_varying_count;
+    vrcfg.reg_alloc = (vs.max_reg_used > 32u) ? kRegAlloc64 : kRegAlloc32;
+    vrcfg.is_fragment = false;
+    vrcfg.preload_pos_ptr = true;
+    vrcfg.preload_vertex_id = true;
+    vrcfg.preload_instance_id = true;
+    pack_rsd(*vrsd, vrcfg);
+
+    BlendConfig bcfg{};
+    (void)translate_blend(st.blend[0], st.blend_color, bcfg);
+    auto* frsd = reinterpret_cast<RendererStateDesc*>(g_gpu.dma_va + kOffRsd);
+    auto* bdesc = reinterpret_cast<BlendDesc*>(g_gpu.dma_va + kOffBlend);
+    RsdConfig frcfg{};
+    frcfg.shader_va = g_gpu.dma_pa + kOffShaderBin;
+    frcfg.sampler_count = fs.sampler_count;
+    frcfg.texture_count = fs.texture_count;
+    frcfg.varying_count = fs.varying_count;
+    frcfg.reg_alloc = (fs.max_reg_used > 32u) ? kRegAlloc64 : kRegAlloc32;
+    frcfg.pixel_kill = fs.uses_discard ? kPixelKillForceLate : kPixelKillForceEarly;
+    frcfg.zs_update = frcfg.pixel_kill;
+    frcfg.depth_func = (has_z && st.ds.depth_test) ? static_cast<uint8_t>(st.ds.depth_func) : kFuncAlways;
+    frcfg.depth_write = has_z && st.ds.depth_write;
+    frcfg.is_fragment = true;
+    frcfg.preload_coverage = fs.preload_coverage;
+    frcfg.preload_sample_id = fs.preload_sample_id;
+    pack_rsd(*frsd, frcfg);
+    pack_blend(*bdesc, bcfg);
+
+    auto* vp = reinterpret_cast<ViewportDesc*>(g_gpu.dma_va + kOffViewport);
+    uint16_t sc_min_x = 0u, sc_min_y = 0u;
+    uint16_t sc_max_x = static_cast<uint16_t>(rt.width - 1u);
+    uint16_t sc_max_y = static_cast<uint16_t>(rt.height - 1u);
+    if (st.scissor_en && st.scissor.w && st.scissor.h) {
+        sc_min_x = static_cast<uint16_t>(st.scissor.x);
+        sc_min_y = static_cast<uint16_t>(st.scissor.y);
+        sc_max_x = static_cast<uint16_t>(st.scissor.x + st.scissor.w - 1u);
+        sc_max_y = static_cast<uint16_t>(st.scissor.y + st.scissor.h - 1u);
+    }
+    pack_viewport(*vp, 0.0f, 0.0f, float(rt.width), float(rt.height),
+                  st.vp.znear, st.vp.zfar, sc_min_x, sc_min_y, sc_max_x, sc_max_y);
+
+    auto* theap = reinterpret_cast<TilerHeapDesc*>(g_gpu.dma_va + kOffTilerHeap);
+    auto* tctx = reinterpret_cast<TilerContextDesc*>(g_gpu.dma_va + kOffTilerCtx);
+    pack_tiler_heap(*theap, g_gpu.dma_pa + kOffTilerHeapBuf, kTilerHeapBytes);
+    pack_tiler_context(*tctx, g_gpu.dma_pa + kOffPolyList, g_gpu.dma_pa + kOffTilerHeap, rt.width, rt.height);
+
+    // 8. Chain VertexJob (index 1) -> TilerJob (index 2, dep1=1) on JS1
+    DrawConfig vdraw{};
+    vdraw.four_comps_per_vertex = true;
+    vdraw.offset_start = draw.indexed ? draw.base_vertex : int32_t(draw.first);
+    vdraw.position_va = pos_va;
+    vdraw.push_uniforms_va = vs_push_va;
+    vdraw.state_va = g_gpu.dma_pa + kOffVertRsd;
+    vdraw.attr_bufs_va = g_gpu.dma_pa + kOffAttrBufs;
+    vdraw.attrs_va = g_gpu.dma_pa + kOffAttrs;
+
+    auto* vjob = reinterpret_cast<ComputeJob*>(g_gpu.dma_va + kOffVertJob);
+    pack_vertex_job(*vjob, 1u, vcount, vdraw, 0u, g_gpu.dma_pa + kOffTilerJob);
+
+    uint8_t dm = kDrawModeTriangles;
+    (void)map_draw_mode(draw.prim, dm);
+    uint8_t itype = kIndexTypeNone;
+    uint64_t idx_va = 0;
+    if (draw.indexed) {
+        itype = (st.ib.index_bytes == 1u) ? kIndexTypeUint8 : (st.ib.index_bytes == 2u) ? kIndexTypeUint16 : kIndexTypeUint32;
+        (void)g_gpu.resolve_gpu_va(st.ib.mem.vram, st.ib.mem.size, idx_va);
+        idx_va += uint64_t(draw.first) * st.ib.index_bytes;
+    }
+
+    auto* tjob = reinterpret_cast<TilerJob*>(g_gpu.dma_va + kOffTilerJob);
+    TilerJobConfig tjcfg{};
+    tjcfg.index = 2u;
+    tjcfg.dep1 = 1u; // depends on VertexJob (index 1)
+    tjcfg.draw_mode = dm;
+    tjcfg.index_type = itype;
+    tjcfg.index_count = vcount;
+    tjcfg.base_vertex = draw.indexed ? draw.base_vertex : 0;
+    tjcfg.indices_va = idx_va;
+    tjcfg.point_size = (st.rs.point_size > 0.0f) ? st.rs.point_size : 1.0f;
+    tjcfg.tiler_ctx_va = g_gpu.dma_pa + kOffTilerCtx;
+    tjcfg.first_provoking = (st.rs.flags & abi::kPipeRsFlatFirst) != 0u;
+    tjcfg.draw.four_comps_per_vertex = true;
+    tjcfg.draw.front_face_ccw = (st.rs.flags & abi::kPipeRsFrontCcw) != 0u;
+    tjcfg.draw.cull_front = (st.rs.cull == abi::PipeCull::kFront || st.rs.cull == abi::PipeCull::kFrontAndBack);
+    tjcfg.draw.cull_back = (st.rs.cull == abi::PipeCull::kBack || st.rs.cull == abi::PipeCull::kFrontAndBack);
+    tjcfg.draw.position_va = pos_va;
+    tjcfg.draw.textures_va = tex_va;
+    tjcfg.draw.samplers_va = samp_va;
+    tjcfg.draw.push_uniforms_va = fs_push_va;
+    tjcfg.draw.state_va = g_gpu.dma_pa + kOffRsd;
+    tjcfg.draw.varying_bufs_va = var_bufs_va;
+    tjcfg.draw.varyings_va = vars_va;
+    tjcfg.draw.viewport_va = g_gpu.dma_pa + kOffViewport;
+    pack_tiler_job(*tjob, tjcfg);
+
+    if (!g_gpu.submit_job_sync(1u, g_gpu.dma_pa + kOffVertJob))
+        return pipe_decline(*self, "bifrost: JS1 vertex+tiler chain failed");
+
+    // 9. Pack MFBD + optional ZS + RTD and submit FragmentJob on JS0
+    const uint32_t tile_w = (rt.width + 15u) / 16u;
+    const uint32_t tile_h = (rt.height + 15u) / 16u;
+    auto* mfbd = reinterpret_cast<MfbdDescriptor*>(g_gpu.dma_va + kOffMfbd);
+    MfbdConfig fb_cfg{};
+    fb_cfg.width = rt.width;
+    fb_cfg.height = rt.height;
+    fb_cfg.bound_max_x = rt.width - 1u;
+    fb_cfg.bound_max_y = rt.height - 1u;
+    fb_cfg.rt_count = 1u;
+    fb_cfg.tile_size_px = 256u;
+    fb_cfg.color_buf_alloc = 1024u;
+    fb_cfg.sample_locations_va = g_gpu.dma_pa + kOffSampleLocs;
+    fb_cfg.tiler_va = g_gpu.dma_pa + kOffTilerCtx;
+    fb_cfg.has_zs_crc = has_z;
+    fb_cfg.z_write_en = has_z && st.ds.depth_write;
+    fb_cfg.z_preload_en = has_z;
+    fb_cfg.z_unload_en = has_z && st.ds.depth_write;
+    pack_mfbd(*mfbd, fb_cfg);
+
+    RenderTargetDescriptor* rtd = nullptr;
+    if (has_z) {
+        auto* zs_ext = reinterpret_cast<ZsCrcExtensionDesc*>(g_gpu.dma_va + kOffZsOrRt0);
+        pack_zs_target(*zs_ext, zs_va, st.zs.pitch, kZsFmtD24S8, false);
+        rtd = reinterpret_cast<RenderTargetDescriptor*>(g_gpu.dma_va + kOffRt0WithZs);
+    } else {
+        rtd = reinterpret_cast<RenderTargetDescriptor*>(g_gpu.dma_va + kOffZsOrRt0);
+    }
+
+    RtConfig rt_cfg{};
+    rt_cfg.base_va = rt_va;
+    rt_cfg.row_stride = rt.pitch;
+    rt_cfg.swizzle = bgra ? kSwizzleBgra : kSwizzleRgba;
+    rt_cfg.internal_fmt = kInternalFmtR8G8B8A8;
+    rt_cfg.writeback_fmt = kColorFmtR8G8B8A8;
+    rt_cfg.block_fmt = kBlockFormatLinear;
+    rt_cfg.write_enable = true;
+    rt_cfg.clean_tile_write = false;
+    pack_render_target(*rtd, rt_cfg);
+
+    auto* fjob = reinterpret_cast<FragmentJob*>(g_gpu.dma_va + kOffFragJob);
+    pack_fragment_job(*fjob, 3u, 0u, 0u, tile_w - 1u, tile_h - 1u,
+                      pack_fbd_pointer(g_gpu.dma_pa + kOffMfbd, 1u, has_z));
+
+    if (!g_gpu.submit_job_sync(0u, g_gpu.dma_pa + kOffFragJob))
+        return pipe_decline(*self, "bifrost: JS0 fragment job failed");
+    dma_barrier();
+    ++g_gpu.pipe_draws_done;
+    ++g_gpu.draws_done;
+    return true;
+}
+
+bool bifrost_pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
+    if (!g_gpu.ready || !cl.mask) return cl.mask == 0u;
+    if (st.scissor_en) return pipe_decline(*self, "bifrost: scissored clear unsupported");
+    if (st.ncolor != 1u || !st.color[0].valid()) return pipe_decline(*self, "bifrost: clear requires 1 color RT");
+    const auto& rt = st.color[0];
+    if (rt.fmt != abi::PipeFmt::kB8G8R8A8Unorm && rt.fmt != abi::PipeFmt::kR8G8B8A8Unorm)
+        return pipe_decline(*self, "bifrost: unsupported clear format");
+    uint64_t rt_va = 0, zs_va = 0;
+    if (!g_gpu.resolve_gpu_va(rt.mem.vram, uint64_t(rt.pitch) * rt.height, rt_va))
+        return pipe_decline(*self, "bifrost: clear RT not mapped");
+    const bool clr_color = (cl.mask & abi::kPipeClearColor) != 0u;
+    const bool clr_depth = (cl.mask & abi::kPipeClearDepth) != 0u && st.zs.valid();
+    const bool clr_stencil = (cl.mask & abi::kPipeClearStencil) != 0u && st.zs.valid();
+    const bool has_zs = clr_depth || clr_stencil;
+    if (has_zs && (st.zs.fmt != abi::PipeFmt::kZ24UnormS8Uint ||
+                   !g_gpu.resolve_gpu_va(st.zs.mem.vram, uint64_t(st.zs.pitch) * st.zs.height, zs_va)))
+        return pipe_decline(*self, "bifrost: clear depth target not mapped");
+
+    auto to_u8 = [](float f) -> uint32_t {
+        if (f <= 0.0f) return 0u;
+        if (f >= 1.0f) return 255u;
+        return static_cast<uint32_t>(f * 255.0f + 0.5f);
+    };
+    const uint32_t clear_rgba = (to_u8(cl.color[3]) << 24) | (to_u8(cl.color[2]) << 16) |
+                                (to_u8(cl.color[1]) << 8)  |  to_u8(cl.color[0]);
+    const bool bgra = (rt.fmt == abi::PipeFmt::kB8G8R8A8Unorm);
+
+    auto* theap = reinterpret_cast<TilerHeapDesc*>(g_gpu.dma_va + kOffTilerHeap);
+    auto* tctx = reinterpret_cast<TilerContextDesc*>(g_gpu.dma_va + kOffTilerCtx);
+    pack_tiler_heap(*theap, g_gpu.dma_pa + kOffTilerHeapBuf, kTilerHeapBytes);
+    pack_tiler_context(*tctx, g_gpu.dma_pa + kOffPolyList, g_gpu.dma_pa + kOffTilerHeap, rt.width, rt.height);
+
+    auto* mfbd = reinterpret_cast<MfbdDescriptor*>(g_gpu.dma_va + kOffMfbd);
+    MfbdConfig fb_cfg{};
+    fb_cfg.width = rt.width;
+    fb_cfg.height = rt.height;
+    fb_cfg.bound_max_x = rt.width - 1u;
+    fb_cfg.bound_max_y = rt.height - 1u;
+    fb_cfg.rt_count = 1u;
+    fb_cfg.tile_size_px = 256u;
+    fb_cfg.color_buf_alloc = 1024u;
+    fb_cfg.sample_locations_va = g_gpu.dma_pa + kOffSampleLocs;
+    fb_cfg.tiler_va = g_gpu.dma_pa + kOffTilerCtx;
+    fb_cfg.has_zs_crc = has_zs;
+    fb_cfg.z_write_en = clr_depth;
+    fb_cfg.z_clear = cl.depth;
+    fb_cfg.s_write_en = clr_stencil;
+    fb_cfg.s_clear = cl.stencil;
+    pack_mfbd(*mfbd, fb_cfg);
+
+    RenderTargetDescriptor* rtd = nullptr;
+    if (has_zs) {
+        auto* zs_ext = reinterpret_cast<ZsCrcExtensionDesc*>(g_gpu.dma_va + kOffZsOrRt0);
+        pack_zs_target(*zs_ext, zs_va, st.zs.pitch, kZsFmtD24S8, true);
+        rtd = reinterpret_cast<RenderTargetDescriptor*>(g_gpu.dma_va + kOffRt0WithZs);
+    } else {
+        rtd = reinterpret_cast<RenderTargetDescriptor*>(g_gpu.dma_va + kOffZsOrRt0);
+    }
+
+    RtConfig rt_cfg{};
+    rt_cfg.base_va = rt_va;
+    rt_cfg.row_stride = rt.pitch;
+    rt_cfg.swizzle = bgra ? kSwizzleBgra : kSwizzleRgba;
+    rt_cfg.clear_rgba = clear_rgba;
+    rt_cfg.internal_fmt = kInternalFmtR8G8B8A8;
+    rt_cfg.writeback_fmt = kColorFmtR8G8B8A8;
+    rt_cfg.block_fmt = kBlockFormatLinear;
+    rt_cfg.write_enable = clr_color;
+    rt_cfg.clean_tile_write = clr_color;
+    pack_render_target(*rtd, rt_cfg);
+
+    const uint32_t tile_w = (rt.width + 15u) / 16u;
+    const uint32_t tile_h = (rt.height + 15u) / 16u;
+    auto* fjob = reinterpret_cast<FragmentJob*>(g_gpu.dma_va + kOffFragJob);
+    pack_fragment_job(*fjob, 1u, 0u, 0u, tile_w - 1u, tile_h - 1u,
+                      pack_fbd_pointer(g_gpu.dma_pa + kOffMfbd, 1u, has_zs));
+
+    if (!g_gpu.submit_job_sync(0u, g_gpu.dma_pa + kOffFragJob))
+        return pipe_decline(*self, "bifrost: clear job failed");
+    dma_barrier();
+    ++g_gpu.clears_done;
+    return true;
+}
+
 } // namespace
 
 void attach_render_hooks(FbDev& display) {
-    display.pipe_caps           = bifrost_pipe_caps;
-    display.pipe_fmt_caps       = bifrost_fmt_caps;
-    display.pipe_shader_create  = bifrost_shader_create;
-    display.pipe_shader_destroy = bifrost_shader_destroy;
-    display.pipe_raster         = bifrost_pipe_raster;
-    display.pipe_raster_flush   = bifrost_pipe_flush;
-    display.pipe_raster_present = bifrost_pipe_present;
-    display.pipe_resolve_host   = bifrost_resolve_host;
-    display.pipe_discard_host   = bifrost_discard_host;
-    display.hw_3d_accel         = true;
-    display.hw_depth24          = true;
+    display.hw_sys_take             = bifrost_sys_take;
+    display.hw_sys_give             = bifrost_sys_give;
+    display.hw_sys_cpu              = bifrost_sys_cpu;
+    display.pipe_caps               = bifrost_pipe_caps;
+    display.pipe_fmt_caps           = bifrost_fmt_caps;
+    display.pipe_shader_create      = bifrost_shader_create;
+    display.pipe_shader_destroy     = bifrost_shader_destroy;
+    display.pipe_draw_supported     = bifrost_pipe_draw_supported;
+    display.pipe_draw               = bifrost_pipe_draw;
+    display.pipe_clear              = bifrost_pipe_clear;
+    display.pipe_dispatch_supported = bifrost_pipe_dispatch_supported;
+    display.pipe_dispatch           = bifrost_pipe_dispatch;
+    display.pipe_raster             = bifrost_pipe_raster;
+    display.pipe_raster_flush       = bifrost_pipe_flush;
+    display.pipe_raster_present     = bifrost_pipe_present;
+    display.pipe_resolve_host       = bifrost_resolve_host;
+    display.pipe_discard_host       = bifrost_discard_host;
+    display.pipe_write              = bifrost_pipe_write;
+    display.pipe_copy               = bifrost_pipe_copy;
+    display.pipe_2d_pitch           = 64u;
+    display.pipe_tex_linear         = true;
+    display.hw_3d_accel             = true;
+    display.hw_depth24              = true;
 }
 
 } // namespace fb::bifrost

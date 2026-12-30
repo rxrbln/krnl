@@ -7,6 +7,7 @@
 #include "fragment.h"
 #include "core/mem.h"
 #include "core/shader/arb.h"
+#include "core/util/sw_pipe.h"
 
 namespace fb::i915 {
 
@@ -62,7 +63,7 @@ static bool table_installed(I915Dev::Table& table, const uint32_t* packet) {
     const uint32_t mask = packet[1];
     const uint32_t* words = packet + 2;
     bool same = !(mask & ~table.mask);
-    for (unsigned u = 0; u < kUnits; ++u) {
+    for (unsigned u = 0; u < kMaxPipeUnits; ++u) {
         if (!(mask & (1u << u))) continue;
         if (!same || __builtin_memcmp(table.words[u], words, 12)) {
             __builtin_memcpy(table.words[u], words, 12);
@@ -461,12 +462,219 @@ bool i915_pipe_blit(FbDev* self, const pipe::Surface& ds, const pipe::Rect& dr, 
     return true;
 }
 
+// --- Programmable PipeLevel::kSm2 backend (SW vertex transform + Gen3 96-bit pixel shader ISA) ---
+
+struct I915PipeShader {
+    static constexpr uint32_t kMagic = 0x39313553u; // "915S"
+    uint32_t magic = kMagic;
+    gpu::shader::Stage stage = gpu::shader::Stage::kFragment;
+    pipe::Shader* sw_sh = nullptr; // used by gpu::sw::prepare_triangles (VS execution & input matching)
+    PipeFragment frag{};
+};
+
+static const I915PipeShader* as_pipe_shader(const pipe::Shader* p) {
+    if (!p) return nullptr;
+    const auto* s = reinterpret_cast<const I915PipeShader*>(p);
+    return s->magic == I915PipeShader::kMagic ? s : nullptr;
+}
+
+gpu::pipe::Shader* i915_pipe_shader_create(FbDev* self, const gpu::shader::Module& ir) {
+    namespace sh = gpu::shader;
+    if (ir.stage != sh::Stage::kVertex && ir.stage != sh::Stage::kFragment) {
+        pipe_decline(*self, "i915: unsupported shader stage");
+        return nullptr;
+    }
+    auto* s = gpu::make<I915PipeShader>();
+    if (!s) return nullptr;
+    s->stage = ir.stage;
+    if (ir.stage == sh::Stage::kFragment) {
+        const char* why = nullptr;
+        if (!compile_pipe_fragment(ir, s->frag, &why)) {
+            pipe_decline(*self, why ? why : "i915: fragment compile failed");
+            gpu::destroy(s);
+            return nullptr;
+        }
+    }
+    s->sw_sh = gpu::sw::sw_shader_create(ir);
+    if (!s->sw_sh) {
+        pipe_decline(*self, "i915: sw shader companion failed");
+        gpu::destroy(s);
+        return nullptr;
+    }
+    return reinterpret_cast<gpu::pipe::Shader*>(s);
+}
+
+void i915_pipe_shader_destroy(FbDev*, gpu::pipe::Shader* ptr) {
+    if (!ptr) return;
+    auto* s = reinterpret_cast<I915PipeShader*>(ptr);
+    if (s->magic != I915PipeShader::kMagic) return;
+    if (s->sw_sh) gpu::sw::sw_shader_destroy(s->sw_sh);
+    s->magic = 0;
+    gpu::destroy(s);
+}
+
+bool i915_pipe_draw_supported(FbDev* self, const pipe::State& st, const pipe::Draw& draw) {
+    const auto* d = reinterpret_cast<const I915Dev*>(self);
+    if (!d->ring_ready) return pipe_decline(*self, "i915: ring not ready");
+    if (st.gs || st.gs_ir || st.tcs || st.tcs_ir || st.tes || st.tes_ir || st.so.nbuf)
+        return pipe_decline(*self, "i915: GS/tess/SO unsupported");
+    if (st.ncolor > 1u || st.views != 1u || pipe::target_samples(st) != 1u)
+        return pipe_decline(*self, "i915: MRT/MSAA/multiview unsupported");
+    const I915PipeShader* vs = as_pipe_shader(st.vs);
+    const I915PipeShader* fs = as_pipe_shader(st.fs);
+    if (!vs || vs->stage != gpu::shader::Stage::kVertex || !fs || fs->stage != gpu::shader::Stage::kFragment)
+        return pipe_decline(*self, "i915: missing compiled VS/FS");
+
+    const pipe::Surface none{};
+    const pipe::Surface& color = st.ncolor ? st.color[0] : none;
+    const pipe::Surface& zs = st.zs;
+    if (!color.valid() && !zs.valid()) return pipe_decline(*self, "i915: no render target");
+    uint32_t off = 0, pitch = 0;
+    if (color.valid() && (!color_format(color.fmt) || !i915_surface(d, color, off, pitch)))
+        return pipe_decline(*self, "i915: unsupported color target");
+    if (zs.valid() && ((zs.fmt != PipeFmt::kZ16Unorm && zs.fmt != PipeFmt::kZ24UnormS8Uint) ||
+                       !i915_surface(d, zs, off, pitch)))
+        return pipe_decline(*self, "i915: unsupported depth target");
+    if (fs->frag.writes_depth && !zs.valid()) return pipe_decline(*self, "i915: oD without depth target");
+
+    // Check constant buffer availability for FS cb[1][0]
+    if (fs->frag.const_slots > 0u) {
+        const auto& cb = st.cb[pipe::kStageFs][0];
+        const uint64_t need = uint64_t{fs->frag.const_slots} * 16u;
+        const uint8_t* ptr = cb.cpu ? cb.cpu : (cb.mem.size >= need ? reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(cb.mem.vram)) : nullptr);
+        const uint64_t avail = cb.cpu ? cb.bytes : cb.mem.size;
+        if (!ptr || avail < need) return pipe_decline(*self, "i915: FS constant buffer too small");
+    }
+
+    // Check bound textures referenced by the compiled FS
+    for (uint32_t u = 0; u < kMaxPipeUnits; ++u) {
+        if (!(fs->frag.tex_mask & (1u << u))) continue;
+        const pipe::TexBinding& tb = st.tex[pipe::kStageFs][u];
+        if (!tb.bound() || !texture_ok(tb.tex)) return pipe_decline(*self, "i915: unsupported FS texture");
+        if (tb.tex.target != fs->frag.tex_target[u]) return pipe_decline(*self, "i915: FS texture target mismatch");
+        const uint64_t bytes = i915_pipe_tex_size(self, tb.tex);
+        const uint64_t end = vram_end(*self, tb.tex.mem.vram);
+        if (!bytes || bytes > tb.tex.mem.size || tb.tex.mem.vram >= end || bytes > end - tb.tex.mem.vram)
+            return pipe_decline(*self, "i915: FS texture out of VRAM");
+    }
+
+    // Validate shared SW vertex transform compatibility
+    pipe::State sw_st = st;
+    sw_st.vs = vs->sw_sh;
+    sw_st.fs = fs->sw_sh;
+    if (!gpu::sw::can_prepare_triangles(sw_st, draw, false, false))
+        return pipe_decline(*self, "i915: unsupported vertex/primitive state");
+    return true;
+}
+
+bool i915_pipe_draw(FbDev* self, pipe::State& st, const pipe::Draw& draw) {
+    if (!draw.supported && !i915_pipe_draw_supported(self, st, draw)) return false;
+    auto* d = reinterpret_cast<I915Dev*>(self);
+    const I915PipeShader* vs = as_pipe_shader(st.vs);
+    const I915PipeShader* fs = as_pipe_shader(st.fs);
+    if (!vs || !fs) return false;
+
+    const pipe::Surface none{};
+    Commands c;
+    pipe::Rect size, clip;
+    if (!i915_targets(d, st.ncolor ? st.color[0] : none, st.zs, size, c)) return false;
+    if (!clip_rect(st, size.w, size.h, clip)) return true;
+
+    // Run SW vertex shader, primitive assembly, clipping, and culling
+    gpu::sw::RasterBatch batch;
+    batch.limit = 65535u;
+    const auto& pf = fs->frag;
+    if (pf.varying_count > 0u) {
+        batch.input = pf.varying_input[0];
+        batch.perspective = !pf.varying_np[0];
+        if (pf.varying_count > 1u) {
+            batch.ninputs = pf.varying_count;
+            for (uint32_t i = 0; i < pf.varying_count; ++i) {
+                const uint8_t idx = pf.varying_input[i];
+                batch.inputs[i] = {idx, idx, pf.varying_flat[i], pf.varying_np[i]};
+            }
+        }
+    }
+    pipe::State sw_st = st;
+    sw_st.vs = vs->sw_sh;
+    sw_st.fs = fs->sw_sh;
+    if (!gpu::sw::prepare_triangles(sw_st, draw, batch, false))
+        return pipe_decline(*self, "i915: SW vertex transform failed");
+    const uint32_t verts = static_cast<uint32_t>(batch.vertices.size());
+    if (!verts) return true;
+
+    // Build Gen3 vertex format: X, Y, Z, RHW, Diffuse(dummy), plus T0..T{varying_count-1} as float4
+    VertexFormat v;
+    for (uint32_t i = 0; i < pf.varying_count; ++i) v.texture(i, 4u);
+
+    Fragment f;
+    fragment_state(self, st, true, size.h, f);
+    immediate_state(v, f, c);
+    dynamic_state(f, clip, c);
+
+    // Emit 3DSTATE_MAP_STATE and 3DSTATE_SAMPLER_STATE for active FS samplers
+    uint32_t maps[3u * kMaxPipeUnits]{}, samplers[3u * kMaxPipeUnits]{}, n = 0;
+    for (uint32_t u = 0; u < kMaxPipeUnits; ++u) {
+        if (!(pf.tex_mask & (1u << u))) continue;
+        texture_state(self, st.tex[pipe::kStageFs][u], u, d->gen != I915Gen::kI915, maps + n, samplers + n);
+        n += 3u;
+    }
+    auto emit_table = [&](uint32_t cmd_hdr, const uint32_t* dw, Group g) {
+        if (n) c.put(cmd_hdr | n), c.put(pf.tex_mask);
+        for (uint32_t i = 0; i < n; ++i) c.put(dw[i]);
+        c.close(g);
+    };
+    emit_table(k3dCmdMapState, maps, kMaps);
+    emit_table(k3dCmdSamplerState, samplers, kSamplers);
+
+    // Emit 3DSTATE_PIXEL_SHADER_CONSTANTS (cb[1][0] + shader immediates)
+    const uint32_t total_consts = pf.const_slots + pf.imm_slots;
+    if (total_consts > 0u) {
+        const uint32_t mask = total_consts == 32u ? 0xFFFFFFFFu : ((1u << total_consts) - 1u);
+        c.put(k3dCmdPixelShaderConst | (total_consts * 4u));
+        c.put(mask);
+        if (pf.const_slots > 0u) {
+            const auto& cb = st.cb[pipe::kStageFs][0];
+            const uint8_t* src = cb.cpu ? cb.cpu : reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(cb.mem.vram));
+            for (uint32_t i = 0; i < pf.const_slots * 4u; ++i) c.put(abi::rd_le32(src + i * 4u));
+        }
+        for (uint32_t i = 0; i < pf.imm_slots * 4u; ++i) c.put(pf.imm[i]);
+    }
+    c.close(kConstants);
+
+    // Emit pre-compiled 3DSTATE_PIXEL_SHADER_PROGRAM
+    for (uint32_t i = 0; i < pf.program_words; ++i) c.put(pf.program[i]);
+    c.close(kProgram);
+
+    const uint32_t extra_stride = pf.varying_count > 1u ? (pf.varying_count - 1u) * 4u : 0u;
+    return i915_pipe_tris(d, c, v.dwords, verts, [&](uint32_t i, auto& put) {
+        const gpu::sw::RasterVertex& rv = batch.vertices[i];
+        put(fm::bits(rv.x));
+        put(fm::bits(rv.y));
+        put(fm::bits(rv.z));
+        put(fm::bits(rv.inv_w));
+        put(0xffffffffu); // diffuse slot (unused when varyings are in T0..T3)
+        if (pf.varying_count > 0u) {
+            for (uint32_t k = 0; k < 4u; ++k) put(fm::bits(rv.value[k]));
+            if (extra_stride) {
+                const float* ex = batch.extra.data() + size_t{i} * extra_stride;
+                for (uint32_t k = 0; k < extra_stride; ++k) put(fm::bits(ex[k]));
+            }
+        }
+    });
+}
+
 void i915_pipe_caps(FbDev*, abi::PipeCaps& c) {
-    c.level = static_cast<uint32_t>(abi::PipeLevel::kFixed);
+    c.level = static_cast<uint32_t>(abi::PipeLevel::kSm2);
+    c.hw_level = c.level;
     c.features = abi::kPipeFeatHw | abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexCompressed;
     c.features2 |= abi::kPipeFeat2Tex3dTarget;
     c.max_tex_size = kMaxDim, c.max_tex3d_size = kMaxDim3d, c.max_cube_size = kMaxCubeDim;
-    c.max_fs_units = kUnits, c.max_targets = 1, c.max_attribs = pipe::kMaxAttribs;
+    c.max_fs_units = kMaxPipeUnits, c.max_targets = 1, c.max_attribs = pipe::kMaxAttribs;
+    c.max_varyings = PipeFragment::kMaxVaryings;
+    c.max_cbuf_vec4s = kMaxPipeConsts;
+    c.max_fs_insts = 96u;
+    c.max_temps = 12u;
     c.max_point_size = c.max_line_width = fm::bits(64.0f), c.max_aniso = 4;
     c.env_ops = 0xff, c.blend_src = 0x7fff, c.blend_dst = 0x3fff, c.blend_eqs = 0x1f, c.stencil_ops = 0xff;
     c.tex_wraps = 0x1f; // all but GL_CLAMP
@@ -483,8 +691,11 @@ uint32_t i915_pipe_fmt_caps(FbDev*, PipeFmt f) {
 
 void i915_init_pipe(FbDev& b) {
     b.pipe_caps = i915_pipe_caps, b.pipe_fmt_caps = i915_pipe_fmt_caps;
+    b.pipe_shader_create = i915_pipe_shader_create, b.pipe_shader_destroy = i915_pipe_shader_destroy;
+    b.pipe_draw_supported = i915_pipe_draw_supported, b.pipe_draw = i915_pipe_draw;
     b.pipe_tex_size = i915_pipe_tex_size, b.pipe_tex_write = i915_pipe_tex_write, b.pipe_tex_read = i915_pipe_tex_read;
     b.pipe_clear = i915_pipe_clear, b.pipe_blit = i915_pipe_blit, b.draw_tris = i915_draw_tris;
+    b.pipe_buf_sys = true;
 }
 
 const char* i915_chip_name(uint16_t dev_id, I915Gen* out_gen) {

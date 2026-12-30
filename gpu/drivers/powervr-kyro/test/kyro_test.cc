@@ -1010,6 +1010,108 @@ void test_notes() {
         });
 }
 
+// PMX2 2D CCB blitter (pbPMX22DCode api[0] fill + api[1] blit): multi-bpp, independent pitches, overlap refusal, 3D sync
+void test_2d() {
+    open_3d();
+    g_where = "PMX2 2D blitter";
+    fb::FbDev* b = dev();
+
+    // Without 2D firmware, 2D hooks cleanly decline without modifying VRAM
+    constexpr uint32_t kSurfA = 4u << 20, kSurfB = 5u << 20;
+    std::memset(&g_emu.vram[kSurfA], 0x5A, 65536);
+    check(!b->hw_2d_accel && !b->hw_fill_area(b, {kSurfA, 256, 0, 0}, 16, 16, 4, 0x11223344u),
+          "%s: fill refused without 2D firmware", g_where.c_str());
+    check(!b->hw_copy_area(b, {kSurfB, 256, 0, 0}, {kSurfA, 256, 0, 0}, 16, 16, 4),
+          "%s: copy refused without 2D firmware", g_where.c_str());
+    check(g_emu.vram[kSurfA] == 0x5A, "%s: VRAM untouched on decline", g_where.c_str());
+
+    // Boot PMX2 with VSYNC + pmx22dpc
+    std::vector<std::vector<uint8_t>> base_bytes;
+    for (const pmx2::Image& i : pmx2::images()) base_bytes.push_back(i.bytes());
+    auto [vs_img, d2_img] = pmx2::images_2d();
+    std::vector<uint8_t> vs_bytes = vs_img.bytes(), d2_bytes = d2_img.bytes();
+    K::UcFile f[K::kUcFiles] = {};
+    for (uint32_t i = 0; i < K::kUcFiles; ++i) f[i] = {base_bytes[i].data(), base_bytes[i].size()};
+    K::UcFile vs_f{vs_bytes.data(), vs_bytes.size()}, d2_f{d2_bytes.data(), d2_bytes.size()};
+    const char* why = nullptr;
+    check(K::ucode_start_with_2d(&g_kyro, f, &vs_f, &d2_f, why) && g_kyro.uc.d2_on && b->hw_2d_accel,
+          "%s: 2D firmware started (%s)", g_where.c_str(), why ? why : "");
+
+    // Test 1, 2, 3, and 4 bytes per pixel solid fills + copies with independent pitches
+    for (uint32_t bpp : {1u, 2u, 3u, 4u}) {
+        const uint32_t sw = 64, sh = 48, spitch = sw * bpp;
+        const uint32_t dw = 80, dh = 48, dpitch = dw * bpp;
+        std::vector<uint8_t> ref_a(sh * spitch, 0x33u), ref_b(dh * dpitch, 0x77u);
+        std::memcpy(&g_emu.vram[kSurfA], ref_a.data(), ref_a.size());
+        std::memcpy(&g_emu.vram[kSurfB], ref_b.data(), ref_b.size());
+
+        const uint32_t col = 0xCAFE1234u;
+        check(b->hw_fill_area(b, {kSurfA, spitch, 8, 5}, 24, 17, bpp, col),
+              "%s: fill %uBpp", g_where.c_str(), bpp);
+        for (uint32_t y = 5; y < 22; ++y)
+            for (uint32_t x = 8; x < 32; ++x)
+                for (uint32_t k = 0; k < bpp; ++k) ref_a[y * spitch + x * bpp + k] = static_cast<uint8_t>(col >> (8u * k));
+        check(!std::memcmp(&g_emu.vram[kSurfA], ref_a.data(), ref_a.size()),
+              "%s: fill %uBpp pixels match", g_where.c_str(), bpp);
+
+        check(b->hw_copy_area(b, {kSurfB, dpitch, 12, 7}, {kSurfA, spitch, 4, 3}, 30, 20, bpp),
+              "%s: copy %uBpp", g_where.c_str(), bpp);
+        for (uint32_t y = 0; y < 20; ++y)
+            std::memcpy(&ref_b[(7 + y) * dpitch + 12 * bpp], &ref_a[(3 + y) * spitch + 4 * bpp], 30 * bpp);
+        check(!std::memcmp(&g_emu.vram[kSurfB], ref_b.data(), ref_b.size()),
+              "%s: copy %uBpp pixels match", g_where.c_str(), bpp);
+    }
+
+    // Same-surface non-overlapping copy succeeds; overlapping copy is cleanly refused
+    const uint32_t pitch4 = 64 * 4;
+    std::memset(&g_emu.vram[kSurfA], 0, 32 * pitch4);
+    check(b->hw_fill_area(b, {kSurfA, pitch4, 0, 0}, 16, 16, 4, 0x11223344u), "%s: prep rect", g_where.c_str());
+    check(b->hw_copy_area(b, {kSurfA, pitch4, 24, 0}, {kSurfA, pitch4, 0, 0}, 16, 16, 4),
+          "%s: same-surface disjoint copy accepted", g_where.c_str());
+    uint32_t px = 0;
+    std::memcpy(&px, &g_emu.vram[kSurfA + 24 * 4], 4);
+    check(px == 0x11223344u, "%s: same-surface disjoint copy pixel 0x%08x", g_where.c_str(), px);
+    check(!b->hw_copy_area(b, {kSurfA, pitch4, 8, 8}, {kSurfA, pitch4, 0, 0}, 16, 16, 4),
+          "%s: overlapping copy refused", g_where.c_str());
+
+    // Screen-pitch wrappers hw_fill_rect and hw_blit_2d
+    b->bpp = 32;
+    check(b->hw_fill_rect(b, kSurfA, 64, 2, 2, 10, 10, 0x00AABBCCu), "%s: hw_fill_rect", g_where.c_str());
+    check(b->hw_blit_2d(b, kSurfB, kSurfA, 64, 4, 4, 2, 2, 10, 10), "%s: hw_blit_2d", g_where.c_str());
+    std::memcpy(&px, &g_emu.vram[kSurfB + (4 * 64 + 4) * 4], 4);
+    check(px == 0x00AABBCCu, "%s: hw_blit_2d pixel 0x%08x", g_where.c_str(), px);
+
+    // Invalid parameters cleanly refused
+    check(!b->hw_fill_area(b, {kSurfA, 65, 0, 0}, 4, 4, 4, 0u), "%s: unaligned pitch refused", g_where.c_str());
+    check(!b->hw_fill_area(b, {kSurfA, 64, 0, 0}, 4, 4, 5, 0u), "%s: 5bpp refused", g_where.c_str());
+    check(!b->hw_fill_area(b, {kSurfA, 64, 14, 0}, 4, 4, 4, 0u), "%s: x+w > stride refused", g_where.c_str());
+
+    // 3D -> 2D sync: an open 3D clear is flushed before the 2D fill runs
+    auto ff = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*ff));
+    P::Surface surf;
+    surf.fmt = PipeFmt::kB8G8R8A8Unorm, surf.width = surf.tex_width = 64, surf.height = surf.tex_height = 64;
+    surf.pitch = 64 * 4, surf.mem = {kSurfA, 64 * 64 * 4};
+    st->ncolor = 1, st->color[0] = surf;
+    P::Clear cl;
+    cl.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks, cl.color[0] = 0.0f, cl.color[1] = 1.0f, cl.color[2] = 0.0f, cl.color[3] = 1.0f;
+    const uint64_t renders_before = g_emu.pcore.renders;
+    check(b->pipe_clear(b, *st, cl), "%s: queue 3D clear", g_where.c_str());
+    check(b->hw_fill_area(b, {kSurfA, 64 * 4, 16, 16}, 8, 8, 4, 0xFF0000FFu), "%s: 2D fill after 3D clear", g_where.c_str());
+    check(g_emu.pcore.renders == renders_before + 1, "%s: 3D scene flushed before 2D op", g_where.c_str());
+    uint32_t bg_px = 0, fg_px = 0;
+    std::memcpy(&bg_px, &g_emu.vram[kSurfA + (4 * 64 + 4) * 4], 4);
+    std::memcpy(&fg_px, &g_emu.vram[kSurfA + (18 * 64 + 18) * 4], 4);
+    check((bg_px & 0xffffffu) == 0x00ff00u && fg_px == 0xFF0000FFu,
+          "%s: 3D bg=0x%08x 2D fg=0x%08x", g_where.c_str(), bg_px, fg_px);
+    check(g_emu.pcore.d2_fills == 7 && g_emu.pcore.d2_blits == 6 && g_kyro.uc.d2_fills == 7 && g_kyro.uc.d2_blits == 6,
+          "%s: counters fills=%lu blits=%lu", g_where.c_str(), static_cast<unsigned long>(g_emu.pcore.d2_fills),
+          static_cast<unsigned long>(g_emu.pcore.d2_blits));
+
+    K::ucode_stop(&g_kyro);
+    check(!b->hw_2d_accel && !g_kyro.uc.d2_on, "%s: stopped cleanly", g_where.c_str());
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1039,6 +1141,7 @@ int main(int argc, char** argv) {
     if (want("uv")) test_uv_round();
     if (want("pictures")) test_pictures(rounds);
     if (want("firmware")) test_firmware();
+    if (want("2d")) test_2d();
     if (want("ccb")) { // the picture, order and full-block tests again, each scene through the BG3D firmware
         g_ccb = true;
         test_order(), test_full_scene(16u << 20, 0), test_render_to_texture_kyro(rounds / 20 + 1), test_pictures(rounds / 4 + 1);
