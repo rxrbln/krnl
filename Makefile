@@ -712,6 +712,7 @@ USER_ELFS := \
 	$(USER_DIR)/snd-srv.elf \
 	$(USER_DIR)/bt-srv.elf \
 	$(USER_DIR)/uvc-srv.elf \
+	$(USER_DIR)/usb-serial-srv.elf \
 	$(USER_DIR)/i2c-srv.elf \
 	$(USER_DIR)/gpu-srv.elf \
 	$(USER_DIR)/term.elf \
@@ -3218,6 +3219,22 @@ $(USER_DIR)/uvc-srv.elf: usb/uvc-srv/main.cc $(USB_CLIENT_OBJS) $(USB_HDRS) $(AB
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -I. -Iusb -c usb/uvc-srv/main.cc -o $(USER_DIR)/uvc-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/uvc-srv.o $(USB_CLIENT_OBJS) $(USER_LIB)
+
+USB_SERIAL_HDRS := serial/drivers/usb-serial/usb_serial.h $(SERIAL_DRV_H) $(USB_HDRS) $(ABI_HDRS)
+USB_SERIAL_OBJS := $(USER_DIR)/usb_serial_core.o $(USER_DIR)/usb_serial_chips.o
+
+$(USER_DIR)/usb_serial_core.o: serial/drivers/usb-serial/usb_serial.cc $(USB_SERIAL_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iserial -Iusb -c $< -o $@
+
+$(USER_DIR)/usb_serial_chips.o: serial/drivers/usb-serial/chips.cc $(USB_SERIAL_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iserial -Iusb -c $< -o $@
+
+$(USER_DIR)/usb-serial-srv.elf: serial/usb-serial-srv/main.cc $(USB_SERIAL_OBJS) $(USB_CLIENT_OBJS) $(USB_SERIAL_HDRS) include/abi/tty.h user/common/klog.h user/common/memops.h user/common/ready_files.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iserial -Iusb -c serial/usb-serial-srv/main.cc -o $(USER_DIR)/usb-serial-srv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/usb-serial-srv.o $(USB_SERIAL_OBJS) $(USB_CLIENT_OBJS) $(USER_LIB)
 
 # In-process native JIT library (librivr.a) for 2D/3D software GPU acceleration.
 RIVR_JIT_BACKEND :=

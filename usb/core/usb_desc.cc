@@ -230,6 +230,156 @@ bool parse_net_kind(UsbNetKind kind, const uint8_t* cfg, uint16_t len, UsbNetFun
     return true;
 }
 
+// Vendor USB-to-serial bridges (FTDI, Silicon Labs CP210x, WCH CH340/CH341, Prolific PL2303).
+struct VendorSerial {
+    uint16_t vendor, product;
+    UsbSerialKind kind;
+};
+constexpr VendorSerial kVendorSerials[] = {
+    // FTDI (FT232AM/BM/R/H, FT2232, FT4232, FT-X)
+    {0x0403, 0x6001, UsbSerialKind::kFtdi}, {0x0403, 0x6006, UsbSerialKind::kFtdi},
+    {0x0403, 0x6010, UsbSerialKind::kFtdi}, {0x0403, 0x6011, UsbSerialKind::kFtdi},
+    {0x0403, 0x6014, UsbSerialKind::kFtdi}, {0x0403, 0x6015, UsbSerialKind::kFtdi},
+    {0x0403, 0x601C, UsbSerialKind::kFtdi}, {0x0403, 0x6040, UsbSerialKind::kFtdi},
+    {0x0403, 0x6041, UsbSerialKind::kFtdi}, {0x0403, 0x6042, UsbSerialKind::kFtdi},
+    {0x0403, 0x6043, UsbSerialKind::kFtdi}, {0x0403, 0x6044, UsbSerialKind::kFtdi},
+    {0x0403, 0x6045, UsbSerialKind::kFtdi}, {0x0403, 0x8372, UsbSerialKind::kFtdi},
+    // Silicon Labs CP2101/2102/2102N/2103/2104/2105/2108
+    {0x10C4, 0xEA60, UsbSerialKind::kCp210x}, {0x10C4, 0xEA61, UsbSerialKind::kCp210x},
+    {0x10C4, 0xEA63, UsbSerialKind::kCp210x}, {0x10C4, 0xEA70, UsbSerialKind::kCp210x},
+    {0x10C4, 0xEA71, UsbSerialKind::kCp210x}, {0x10C4, 0xEA80, UsbSerialKind::kCp210x},
+    {0x10C5, 0xEA61, UsbSerialKind::kCp210x}, {0x166A, 0x0303, UsbSerialKind::kCp210x},
+    {0x17F4, 0xAAAA, UsbSerialKind::kCp210x},
+    // WCH CH340 / CH341 (CH343/CH9102 expose standard CDC-ACM)
+    {0x1A86, 0x7523, UsbSerialKind::kCh34x}, {0x1A86, 0x7522, UsbSerialKind::kCh34x},
+    {0x1A86, 0x5523, UsbSerialKind::kCh34x}, {0x1A86, 0x7584, UsbSerialKind::kCh34x},
+    {0x1A86, 0x5512, UsbSerialKind::kCh34x}, {0x4348, 0x5523, UsbSerialKind::kCh34x},
+    {0x9986, 0x7523, UsbSerialKind::kCh34x},
+    // Prolific PL2303 (classic, HX, TA, and HX-N / G-series) + common OEMs
+    {0x067B, 0x2303, UsbSerialKind::kPl2303}, {0x067B, 0x2304, UsbSerialKind::kPl2303},
+    {0x067B, 0x23A3, UsbSerialKind::kPl2303}, {0x067B, 0x23B3, UsbSerialKind::kPl2303},
+    {0x067B, 0x23C3, UsbSerialKind::kPl2303}, {0x067B, 0x23D3, UsbSerialKind::kPl2303},
+    {0x067B, 0x23E3, UsbSerialKind::kPl2303}, {0x067B, 0x23F3, UsbSerialKind::kPl2303},
+    {0x067B, 0xAAA0, UsbSerialKind::kPl2303}, {0x067B, 0xAAA2, UsbSerialKind::kPl2303},
+    {0x0557, 0x2008, UsbSerialKind::kPl2303}, {0x0557, 0x2011, UsbSerialKind::kPl2303},
+    {0x056E, 0x5003, UsbSerialKind::kPl2303}, {0x2478, 0x2008, UsbSerialKind::kPl2303},
+};
+
+bool lookup_vendor_serial(const UsbDevice& dev, UsbSerialKind* out_kind) {
+    for (const VendorSerial& v : kVendorSerials) {
+        if (v.vendor == dev.vendor && v.product == dev.product) {
+            *out_kind = v.kind;
+            return true;
+        }
+    }
+    return false;
+}
+
+void serial_add_ep(UsbSerialFunction& f, const uint8_t* d) {
+    const uint8_t ep = d[2] & 0x0Fu;
+    const bool is_in = (d[2] & 0x80u) != 0u;
+    const uint8_t xtype = d[3] & 3u;
+    const uint16_t mps = abi::rd_le16(d + 4) & 0x7FFu;
+    if (!ep || !mps) return;
+    if (xtype == 2u) {
+        if (is_in && !f.ep_in) { f.ep_in = ep; f.max_pkt_in = mps; }
+        else if (!is_in && !f.ep_out) { f.ep_out = ep; f.max_pkt_out = mps; }
+    } else if (xtype == 3u && is_in && !f.ep_notify) {
+        f.ep_notify = ep;
+        f.max_pkt_notify = mps;
+        f.notify_interval = d[6];
+    }
+}
+
+bool parse_vendor_serial(UsbSerialKind kind, const uint8_t* cfg, uint16_t len, usr::Vec<UsbSerialFunction>* out) {
+    UsbSerialFunction cur{};
+    bool active = false;
+    auto flush = [&] {
+        if (active && cur.ep_in && cur.ep_out && cur.max_pkt_in && cur.max_pkt_out) (void)out->push(cur);
+        active = false;
+    };
+    for (uint32_t off = 0; off + 2u <= len && cfg[off] >= 2u && off + cfg[off] <= len; off += cfg[off]) {
+        const uint8_t* d = cfg + off;
+        if (d[1] == kDescInterface && d[0] >= 9u) {
+            flush();
+            // Accept alt 0 interfaces on vendor bridges (FT2232/4232, CP2105/2108 expose 1 interface per port).
+            if (d[3] == 0u) {
+                cur = UsbSerialFunction{};
+                cur.kind = kind;
+                cur.ctrl_iface = cur.data_iface = d[2];
+                cur.ctrl_alt = cur.data_alt = d[3];
+                active = true;
+            }
+        } else if (active && d[1] == kDescEndpoint && d[0] >= 7u) {
+            serial_add_ep(cur, d);
+        }
+    }
+    flush();
+    return !out->empty();
+}
+
+bool parse_cdc_acm(const uint8_t* cfg, uint16_t len, usr::Vec<UsbSerialFunction>* out) {
+    // Pass 1: collect every CDC-ACM communications interface (excluding RNDIS proto 0xFF).
+    usr::Vec<UsbSerialFunction> comms;
+    bool in_comm = false;
+    for (uint32_t off = 0; off + 2u <= len && cfg[off] >= 2u && off + cfg[off] <= len; off += cfg[off]) {
+        const uint8_t* d = cfg + off;
+        if (d[1] == kDescInterface && d[0] >= 9u) {
+            in_comm = (d[3] == 0u && d[5] == kClassComm && d[6] == kSubClassAcm && d[7] != 0xFFu);
+            if (in_comm) {
+                UsbSerialFunction f{};
+                f.kind = UsbSerialKind::kCdcAcm;
+                f.ctrl_iface = d[2];
+                f.ctrl_alt = d[3];
+                f.data_iface = static_cast<uint8_t>(d[2] + 1u); // default when union descriptor is omitted
+                if (!comms.push(f)) in_comm = false;
+            }
+        } else if (in_comm && d[1] == kDescCsInterface && d[0] >= 5u && d[2] == kCdcUnion) {
+            comms[comms.size() - 1u].data_iface = d[4];
+        } else if (in_comm && d[1] == kDescEndpoint && d[0] >= 7u) {
+            serial_add_ep(comms[comms.size() - 1u], d);
+        }
+    }
+    if (comms.empty()) return false;
+
+    // Pass 2: bind each ACM comm interface to its CDC Data interface's Bulk IN/OUT pair.
+    for (size_t i = 0; i < comms.size(); ++i) {
+        UsbSerialFunction f = comms[i];
+        if (f.ep_in && f.ep_out) {
+            // Quirky single-interface CDC-ACM putting bulk endpoints directly on the comm interface.
+            f.data_iface = f.ctrl_iface;
+            f.data_alt = f.ctrl_alt;
+            (void)out->push(f);
+            continue;
+        }
+        bool in_data = false;
+        UsbSerialFunction cand = f, best{};
+        auto finish_data = [&] {
+            if (in_data && cand.ep_in && cand.ep_out && cand.max_pkt_in && cand.max_pkt_out && !best.ep_in) {
+                best = cand;
+            }
+        };
+        for (uint32_t off = 0; off + 2u <= len && cfg[off] >= 2u && off + cfg[off] <= len; off += cfg[off]) {
+            const uint8_t* d = cfg + off;
+            if (d[1] == kDescInterface && d[0] >= 9u) {
+                finish_data();
+                in_data = (d[2] == f.data_iface && (d[5] == kClassCdcData || d[5] == 0xFFu));
+                if (in_data) {
+                    cand = f;
+                    cand.data_alt = d[3];
+                    cand.ep_in = cand.ep_out = 0;
+                    cand.max_pkt_in = cand.max_pkt_out = 0;
+                }
+            } else if (in_data && d[1] == kDescEndpoint && d[0] >= 7u) {
+                if ((d[3] & 3u) == 2u) serial_add_ep(cand, d);
+            }
+        }
+        finish_data();
+        if (best.ep_in && best.ep_out) (void)out->push(best);
+    }
+    return !out->empty();
+}
+
 } // namespace
 
 void parse_functions(const uint8_t* cfg, uint16_t total_len, UsbFunctions* out) {
@@ -364,6 +514,13 @@ bool parse_uas(const uint8_t* cfg, uint16_t len, usr::Vec<UsbUasFunction>* out) 
     }
     finish();
     return !out->empty();
+}
+
+bool parse_serial(const UsbDevice& dev, const uint8_t* cfg, uint16_t len, usr::Vec<UsbSerialFunction>* out) {
+    if (!cfg || !len || !out) return false;
+    UsbSerialKind vendor_kind = UsbSerialKind::kCdcAcm;
+    if (lookup_vendor_serial(dev, &vendor_kind)) return parse_vendor_serial(vendor_kind, cfg, len, out);
+    return parse_cdc_acm(cfg, len, out);
 }
 
 } // namespace usb

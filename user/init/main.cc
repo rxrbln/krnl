@@ -1277,8 +1277,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         {"wm-srv",   abi::kCapConsole | abi::kCapServer, -1, "/wm"},
         {"usb-srv",  abi::kCapConsole | abi::kCapServer, -1, "/dev/usb"},
         {"acpi-srv", abi::kCapServer | abi::kCapSuper, -1, "/dev/acpi"},
-        {"bt-srv",   abi::kCapConsole | abi::kCapServer, -1, "/dev/bt"},
-        {"uvc-srv",  abi::kCapConsole | abi::kCapServer, -1, "/dev/video"},
+        {"bt-srv",         abi::kCapConsole | abi::kCapServer, -1, "/dev/bt"},
+        {"uvc-srv",        abi::kCapConsole | abi::kCapServer, -1, "/dev/video"},
+        {"usb-serial-srv", abi::kCapConsole | abi::kCapServer, -1, "/dev/ttyUSBctl"},
         {"smb-srv",  abi::kCapServer, -1, "/dev/smb"},
         {"loop-srv", abi::kCapServer, -1, "/dev/loop.ctl"},
     };

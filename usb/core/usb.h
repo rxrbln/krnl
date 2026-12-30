@@ -318,10 +318,23 @@ bool usb_clear_halt(UsbHcd* hcd, const UsbDevice& dev, uint8_t ep, bool is_in, u
 // Synchronous bulk transfer over a pipe that is opened on first use.
 int32_t usb_bulk_xfer(UsbHcd* hcd, const UsbDevice& dev, uint8_t ep, bool is_in, uint16_t max_pkt, void* buf, uint32_t len);
 
+// USB serial adapter families (CDC-ACM standard + the 4 dominant vendor bridges).
+enum class UsbSerialKind : uint8_t { kCdcAcm, kFtdi, kCp210x, kCh34x, kPl2303, kCount };
+
+struct UsbSerialFunction {
+    UsbSerialKind kind = UsbSerialKind::kCdcAcm;
+    uint8_t  ctrl_iface = 0, data_iface = 0;
+    uint8_t  ctrl_alt = 0, data_alt = 0;
+    uint8_t  ep_in = 0, ep_out = 0, ep_notify = 0;
+    uint16_t max_pkt_in = 0, max_pkt_out = 0, max_pkt_notify = 0;
+    uint8_t  notify_interval = 0;
+};
+
 // Functions in a configuration descriptor (usb_desc.cc). `kinds`: net_kind_bit() of the wanted network functions.
 void parse_functions(const uint8_t* cfg, uint16_t len, UsbFunctions* out);
 bool parse_net(uint8_t kinds, const UsbDevice& dev, const uint8_t* cfg, uint16_t len, UsbNetFunction* out);
 bool parse_uas(const uint8_t* cfg, uint16_t len, usr::Vec<UsbUasFunction>* out);
+bool parse_serial(const UsbDevice& dev, const uint8_t* cfg, uint16_t len, usr::Vec<UsbSerialFunction>* out);
 
 // Host Controller Drivers (usb/hcd/)
 UsbHcd* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
