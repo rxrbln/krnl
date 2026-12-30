@@ -695,7 +695,7 @@ Value Lowering::checked(Value rip, uint32_t bytes) {
 
 static Flow region_flow(const Insn& in) {
     if (in.op == 0xCD || in.op == 0xCF || in.op == (kOp0F | 0x05) || in.op == (kOp0F | 0x07)) return Flow::kLeave;
-    if (in.op == 0xFA || in.op == 0xFB || in.op == 0x9D || in.op == 0x07 || in.op == 0x1F || in.op == (kOp0F | 0xA1) || in.op == (kOp0F | 0xA9) || in.op == 0x8E || in.op == 0xC4 || in.op == 0xC5 ||
+    if (in.op == 0xFA || in.op == 0x9D || in.op == 0x07 || in.op == 0x1F || in.op == (kOp0F | 0xA1) || in.op == (kOp0F | 0xA9) || in.op == 0x8E || in.op == 0xC4 || in.op == 0xC5 ||
         (in.op == (kOp0F | 0x20) && in.mod == 3 && in.reg == 2) ||
         in.op == (kOp0F | 0x31) ||
         (in.op == (kOp0F | 0x01) && ((in.mod != 3 && (in.reg & 7u) == 7) || (in.mod == 3 && (in.reg & 7u) == 7 && (in.rm & 7u) == 0))))
@@ -1350,7 +1350,7 @@ void Lowering::analyze() {
         case 0xEE: case 0xEF:
             used |= (1u << 0) | (1u << 2), inf.retry = true, inf.calls_step = true;
             break;
-        case 0xFA: case 0xFB:
+        case 0xFA:
             inf.retry = true;
             break;
         case 0xFC: case 0xFD:

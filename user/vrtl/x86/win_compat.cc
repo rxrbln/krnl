@@ -2031,7 +2031,8 @@ uint32_t Win::mmio_info(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::mmio_set_info(Machine&, abi::x86::VmRegs& regs) {
     HandleObj* o = get_handle(arg(regs, 0), HandleKind::kMmio);
     const uint32_t info = arg(regs, 1);
-    if (!o || !info || !gptr(info, 72)) return 5;
+    if (!o) return 5; // MMSYSERR_INVALHANDLE
+    if (!info || !gptr(info, 72)) return 11; // MMSYSERR_INVALPARAM
     // Read-only streams expose the whole buffer. Commit the caller's pchNext
     // without allowing it to replace or extend the backing storage.
     const uint32_t next = rd32(info + 28);

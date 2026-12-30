@@ -146,6 +146,7 @@ public:
         return tick_slow(now, due);
     }
     void request_tick() { __atomic_store_n(&_tick_pending, true, __ATOMIC_RELEASE); }
+    bool vga_polling() const { return !_apic && _vga_poll_until != 0; }
     // Only the single-threaded PC loop can read channel 0 without the machine lock.
     uint64_t retrace_pit_ns(uint64_t now) const { return !_apic && now < _vga_poll_until ? _pit.next_irq() : kNever; }
     uint64_t next_tick_ns() const { return _next_tick_ns.load(); }

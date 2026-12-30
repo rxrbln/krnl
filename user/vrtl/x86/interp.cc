@@ -2902,7 +2902,7 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
         jit_hot_budget = limit;
         clock_limit = std::min(kSoftClock, static_cast<uint32_t>(limit));
     };
-    if (dos_timer) adjust_budget(now_ns());
+    if (dos_timer && _machine.vga_polling()) adjust_budget(now_ns());
     const uint32_t linger = _machine.vga().is_planes_view() ? 4096u : kLinger;
     auto clear_hw_stale = [&]() {
         _hw_jit_stale = false;
@@ -3078,7 +3078,7 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
                 if (until != kNever || tick_due != kNever || lapic_due != kNever) {
                     const uint64_t now = now_ns();
                     if (now >= until || now >= tick_due || now >= lapic_due) break;
-                    if (dos_timer) adjust_budget(now);
+                    if (dos_timer && _machine.vga_polling()) adjust_budget(now);
                 }
             }
             clock = 0;

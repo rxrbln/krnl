@@ -275,17 +275,13 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         _b.bb = next;
         return true;
     }
-    case 0xFA: case 0xFB: {
+    case 0xFA: {
         const Value cpl = _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, ss) + offsetof(abi::x86::VmSeg, attrib)), _b.c(5)), _b.c(3));
-        const Value ok = op == 0xFB
-            ? _b.op(::Op::And, is(::Op::Eq, cpl, _b.c(0)), is(::Op::Eq, kept(4, offsetof(JitState, irq_pending)), _b.c(0)))
-            : is(::Op::Eq, cpl, _b.c(0));
         Block* const ring0 = _b.block();
-        _b.br(ok, ring0, retry(), RirBuilder::kAlways);
+        _b.br(is(::Op::Eq, cpl, _b.c(0)), ring0, retry(), RirBuilder::kAlways);
         _b.bb = ring0;
         const size_t rf = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
-        const Value f = kept(4, rf);
-        keep(4, rf, op == 0xFA ? _b.op(::Op::And, f, _b.c(~static_cast<uint32_t>(hw::kEflagsIf))) : _b.op(::Op::Or, f, _b.c(static_cast<uint32_t>(hw::kEflagsIf))));
+        keep(4, rf, _b.op(::Op::And, kept(4, rf), _b.c(~static_cast<uint32_t>(hw::kEflagsIf))));
         return true;
     }
     case 0xFC: case 0xFD: {

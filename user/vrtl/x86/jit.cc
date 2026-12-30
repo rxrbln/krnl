@@ -932,7 +932,7 @@ void Jit::connect(Region& r, const std::unordered_map<uint64_t, uint32_t>& at,
         Flow f = flow(n.in);
         if (f == Flow::kStop) {
             const uint32_t op = n.in.op;
-            if (op == 0xFA || op == 0xFB || op == 0x9D || op == 0x07 || op == 0x1F || op == (kOp0F | 0xA1) || op == (kOp0F | 0xA9) || op == 0x8E || op == 0xC4 || op == 0xC5 ||
+            if (op == 0xFA || op == 0x9D || op == 0x07 || op == 0x1F || op == (kOp0F | 0xA1) || op == (kOp0F | 0xA9) || op == 0x8E || op == 0xC4 || op == 0xC5 ||
                 (op == (kOp0F | 0x20) && n.in.mod == 3 && n.in.reg == 2) || op == (kOp0F | 0x31) ||
                 (op == (kOp0F | 0x01) && ((n.in.mod != 3 && (n.in.reg & 7u) == 7) || (n.in.mod == 3 && (n.in.reg & 7u) == 7 && (n.in.rm & 7u) == 0))))
                 f = Flow::kPlain;

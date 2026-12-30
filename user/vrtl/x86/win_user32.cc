@@ -710,7 +710,7 @@ uint32_t Win::u32_create_window_common(abi::x86::VmRegs& regs, bool wide) {
     if (!hwnd) return 0u;
     if (!_main_hwnd && !(style & 0x40000000u /* WS_CHILD */)) {
         _main_hwnd = hwnd;
-        _active_hwnd = hwnd;
+        if (style & 0x10000000u /* WS_VISIBLE */) _active_hwnd = hwnd;
     }
     if (parent_h) {
         if (HandleObj* po = get_handle(parent_h, HandleKind::kWindow); po && po->wnd) {
@@ -749,7 +749,7 @@ uint32_t Win::u32_create_window_common(abi::x86::VmRegs& regs, bool wide) {
             const uint32_t active[4] = {hwnd, 0x0006u /* WM_ACTIVATE */, 1u, _active_hwnd == hwnd ? 0u : _active_hwnd};
             const uint32_t app[4] = {hwnd, 0x001Cu /* WM_ACTIVATEAPP */, 1u, 0u};
             const uint32_t size[4] = {hwnd, 0x0005u /* WM_SIZE */, 0u,
-                                      (static_cast<uint32_t>(wh) << 16) | static_cast<uint32_t>(ww)};
+                                      ((static_cast<uint32_t>(wh) & 0xFFFFu) << 16) | (static_cast<uint32_t>(ww) & 0xFFFFu)};
             _active_hwnd = _focus_hwnd = hwnd;
             invoke_callback(regs, wndproc, focus, 4u, true);
             invoke_callback(regs, wndproc, active, 4u, true);
