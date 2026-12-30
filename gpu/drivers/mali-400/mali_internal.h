@@ -12,6 +12,7 @@
 #include "drivers/mali-400/clear_program.h"
 #include "drivers/mali-400/gp_codegen.h"
 #include "drivers/mali-400/gp_lower.h"
+#include "drivers/mali-400/pp_state.h"
 
 
 #pragma once
@@ -373,6 +374,60 @@ struct Coverage {
 
 #include "drivers/mali-400/vertex_job.h"
 
+// Auxiliary DMA storage for programmable PP shaders, FP16 uniforms, textures, and multi-varying vertices.
+// Mapped in GPU VA directory slot 7 (kBase = 28 MiB..32 MiB), completely disjoint from Job and VertexJob.
+struct PpAux {
+    static constexpr uint32_t kBase       = kGpuVa + (24u << 20);
+    static constexpr uint32_t kVaryingVa  = kBase + kDmaSize;
+    static constexpr uint32_t kTexDataVa  = kVaryingVa + kDmaSize;
+    static constexpr uint32_t kTexMaxBytes = kDmaSize;
+
+    struct Memory {
+        alignas(kPageBytes) uint32_t table[kPageBytes / 4];
+        alignas(64) uint32_t shader[pp::Program::kMaxWords];
+        alignas(64) uint16_t uniforms[pp::kMaxUniformVec4s * 4];
+        alignas(64) uint32_t uniform_ptrs[16];
+        alignas(64) uint32_t tex_descs[pp::kMaxTextures][16];
+        alignas(64) uint32_t tex_ptrs[16];
+        alignas(64) uint32_t custom_state[16];
+    };
+    static_assert(sizeof(Memory) <= kDmaSize);
+    static_assert(kMaxVertices * pp::kMaxVaryings * 16u <= kDmaSize);
+
+    Memory*  mem = nullptr;
+    uint8_t* varyings = nullptr;
+    uint8_t* tex_data = nullptr;
+
+    uint32_t va(const void* field) const {
+        return kBase + uint32_t(reinterpret_cast<uintptr_t>(field) - reinterpret_cast<uintptr_t>(mem));
+    }
+
+    bool ensure(Mali400& gpu) {
+        if (mem && varyings && tex_data) return true;
+        uint64_t pa[3]{}, v[3]{};
+        for (unsigned i = 0; i < 3u; ++i) {
+            if (!Mali400::allocate_window(*gpu.io, pa[i], v[i])) {
+                for (unsigned k = 0; k < i; ++k)
+                    (void)usr::ring_call(*gpu.io, usr::make_sqe(abi::OpCode::kUnmap, 0, v[k], kDmaSize, 0, 113));
+                return false;
+            }
+        }
+        mem = reinterpret_cast<Memory*>(static_cast<uintptr_t>(v[0]));
+        varyings = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(v[1]));
+        tex_data = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(v[2]));
+        for (unsigned i = 0; i < kPageBytes / 4; ++i) mem->table[i] = 0u;
+        gpu.job->directory[kBase >> 22] = cpu_to_le32(uint32_t(pa[0]) | 1u);
+        for (unsigned off = offsetof(Memory, shader); off < kDmaSize; off += kPageBytes)
+            mem->table[off / kPageBytes] = cpu_to_le32((uint32_t(pa[0]) + off) | 7u);
+        for (unsigned off = 0; off < kDmaSize; off += kPageBytes)
+            mem->table[(kVaryingVa - kBase + off) / kPageBytes] = cpu_to_le32((uint32_t(pa[1]) + off) | 7u);
+        for (unsigned off = 0; off < kDmaSize; off += kPageBytes)
+            mem->table[(kTexDataVa - kBase + off) / kPageBytes] = cpu_to_le32((uint32_t(pa[2]) + off) | 7u);
+        return true;
+    }
+};
+extern PpAux pp_aux;
+
 struct Commands {
     Mali400& gpu;
     Job& j = *gpu.job;
@@ -492,6 +547,21 @@ struct Commands {
         draw(count, func, write_z, 0);
     }
 
+    // Draw triangles with a custom PP Render State in pp_aux.mem->custom_state (programmable FS, textures, blending).
+    void triangles_pp(const Vertex* v, unsigned count, uint32_t x, uint32_t y, uint32_t state_va) {
+        for (unsigned i = 0; i < count; ++i) {
+            const float p[] = {v[i].x - x, v[i].y - y, v[i].z, v[i].inv_w};
+            for (unsigned k = 0; k < 4; ++k) j.positions[i][k] = cpu_to_le32(bits(p[k]));
+        }
+        const uint32_t pos = address(offsetof(Job, positions));
+        emit(0x2200 | (2u << 9), 0x1000010b); // 16-bit indices
+        emit(state_va, 0x80000000u | (pos >> 4));
+        emit(0, 0x1000010a);
+        emit(address(offsetof(Job, indices)), 0x10000101);
+        emit(pos, 0x10000100);
+        emit(count << 24, 0x00240000 | (count >> 8));
+    }
+
     void draw(unsigned count, abi::PipeCompare func, bool write_z, uint32_t cull, bool native = false) {
         // PipeCompare has the Utgard ordering, NEVER through ALWAYS.
         j.state[3] = cpu_to_le32(uint32_t(write_z) | (uint32_t(func) << 1) | (3u << 4));
@@ -521,6 +591,14 @@ struct RenderPass {
     P::Rect box;
     abi::PipeCompare compare;
     bool write_z;
+    bool custom_pp = false;
+    pp::CompiledFragment fs{};
+    P::Blend blend{};
+    float blend_color[4]{};
+    uint16_t fp16_uniforms[pp::kMaxUniformVec4s * 4]{};
+    uint32_t tex_count = 0;
+    P::Texture tex[pp::kMaxTextures]{};
+    P::Sampler samp[pp::kMaxTextures]{};
     gpu::sw::RasterBatch batch;
 
     static bool same(const P::Surface& a, const P::Surface& b) {
@@ -530,6 +608,7 @@ struct RenderPass {
 
     bool compatible(const P::Surface& c, const P::Surface& depth, abi::PipeCompare func, bool write,
                     const gpu::sw::RasterBatch& next) const {
+        if (custom_pp) return false;
         const auto& a = batch.clip;
         const auto& b = next.clip;
         return same(color, c) && same(zs, depth) && compare == func && write_z == write &&
@@ -615,7 +694,10 @@ extern ColorClear color_clear;
 extern Mali400 device;
 extern RenderPass pass;
 extern DepthCache depth_cache;
-extern uint64_t vertex_draws, host_draws, direct_frames;
+extern uint64_t vertex_draws, host_draws, pp_draws, direct_frames;
+
+P::Shader* pp_shader_create(FbDev* dev, const S::Module& ir);
+void pp_shader_destroy(FbDev* dev, P::Shader* sh);
 
 void dma_barrier();
 void init_job(Job& j);

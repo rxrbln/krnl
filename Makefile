@@ -3495,9 +3495,9 @@ FB_OBJS_sunxi-de2 := $(USER_DIR)/fb_sunxi_de2.o $(USER_DIR)/fb_common_dw_hdmi.o
 FB_PROBE_sunxi-de2 := X(kPlatformSunxiDe2,probe_sunxi_de2)
 FB_OBJS_rk-vop := $(USER_DIR)/fb_rk_vop.o
 FB_PROBE_rk-vop := X(kPlatformRkVop,probe_rk_vop)
-FB_OBJS_mali-400 := $(USER_DIR)/fb_mali400.o $(USER_DIR)/fb_mali400_mali_render.o
+FB_OBJS_mali-400 := $(USER_DIR)/fb_mali400.o $(USER_DIR)/fb_mali400_mali_render.o $(USER_DIR)/fb_mali400_pp_shader.o
 FB_RENDER_mali-400 := X(attach_mali400,kOnBootFb)
-FB_OBJS_mali-bifrost := $(USER_DIR)/fb_mali_bifrost.o
+FB_OBJS_mali-bifrost := $(USER_DIR)/fb_mali_bifrost.o $(USER_DIR)/fb_mali_bifrost_bifrost_shader.o $(USER_DIR)/fb_mali_bifrost_bifrost_render.o
 FB_RENDER_mali-bifrost := X(attach_mali_bifrost,kOnPlatformFb|kOnBootFb)
 FB_OBJS_mali-valhall := $(MALI_VALHALL_OBJS)
 FB_RENDER_mali-valhall := X(attach_mali_valhall,kOnPlatformFb|kOnBootFb)
@@ -3918,7 +3918,11 @@ $(USER_DIR)/fb_mali400_%.o: gpu/drivers/mali-400/%.cc $(MALI400_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_mali_bifrost.o: gpu/drivers/mali-bifrost/driver.cc gpu/drivers/mali-bifrost/bifrost_regs.h $(wildcard gpu/drivers/mali-common/*.h) gpu/drivers/common/raster.h $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h
+MALI_BIFROST_HDRS := $(wildcard gpu/drivers/mali-bifrost/*.h) $(wildcard gpu/drivers/mali-common/*.h) gpu/drivers/common/raster.h $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h
+$(USER_DIR)/fb_mali_bifrost.o: gpu/drivers/mali-bifrost/driver.cc $(MALI_BIFROST_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+$(USER_DIR)/fb_mali_bifrost_%.o: gpu/drivers/mali-bifrost/%.cc $(MALI_BIFROST_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

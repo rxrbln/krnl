@@ -2,197 +2,16 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "bifrost_regs.h"
-#include "drivers/mali-common/mmu.h"
-#include "drivers/mali-common/power.h"
-#include "abi/drm.h"
-#include "abi/endian.h"
-#include "abi/platform.h"
-#include "common/klog.h"
-#include "drivers/common/raster.h"
-#include "drivers/fb_drv.h"
+#include "drivers/mali-bifrost/bifrost_internal.h"
 
 namespace fb::bifrost {
-namespace {
-
-inline void dma_barrier() {
-#if defined(__aarch64__)
-    asm volatile("dsb osh" ::: "memory");
-#else
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-#endif
-}
-
-// Leaf attributes of the GPU mappings (AS0): normal memory in MEMATTR slot 0, inner shareable, read-write.
-constexpr uint64_t kPteRw = kPteAccess | kPteShInner | kPteUnpriv | pte_attr_index(0);
-
-// DMA workspace layout (single contiguous 256 KiB DMA allocation):
-//   0x00000..0x06FFF: first page table pages, further ones are DMA pages of their own
-//   0x07000..0x07FFF: job descriptors and scratch (WriteValueJob, FragmentJob, MFBD, RTD)
-//   0x08000..0x3FFFF: free for the tiler heap and staging
-constexpr uint32_t kDmaPoolBytes   = 256u * 1024u;
-constexpr uint32_t kOffJobs        = 0x7000u;
-constexpr uint32_t kOffScratch     = 0x7F00u;
-
-bool dma_alloc_pool(abi::IoRing& ring, uint32_t bytes, uint64_t& pa, uint8_t*& va) {
-    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, bytes, 0, 151);
-    uint64_t v = 0;
-    pa = 0;
-    sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    sqe.aux[1] = reinterpret_cast<uintptr_t>(&v);
-    if (usr::ring_call(ring, sqe) != 0 || !pa || !v) return false;
-    va = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(v));
-    return true;
-}
-
-struct MaliBifrost {
-    abi::IoRing* ring = nullptr;
-    Mmio mmio{};
-    uint8_t* dma_va = nullptr;
-    uint64_t dma_pa = 0;
-    uint32_t gpu_id = 0;
-    uint32_t shader_mask = 0;
-    uint32_t shader_cores = 0;
-    uint32_t l2_bytes = 0;
-    uint64_t jobs_submitted = 0;
-    uint64_t clears_done = 0;
-    uint32_t fb_mapped_pages = 0;
-    uint64_t fb_pa = 0;
-    uint32_t table_next = 0;
-    bool ready = false;
-
-    uint32_t rd32(uint32_t off) const { return mmio.rd(off); }
-    void wr32(uint32_t off, uint32_t val) const { mmio.wr(off, val); }
-
-    void yield_brief() const {
-        if (ring) (void)usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 150));
-    }
-
-    bool soft_reset() const {
-        wr32(kGpuIrqClear, 0xFFFFFFFFu);
-        wr32(kGpuIrqMask, 0u);
-        wr32(kJobIrqClear, 0xFFFFFFFFu);
-        wr32(kJobIrqMask, 0u);
-        wr32(kMmuIrqClear, 0xFFFFFFFFu);
-        wr32(kMmuIrqMask, 0u);
-
-        wr32(kGpuCommand, kGpuCmdSoftReset);
-        return wait_gpu_irq(mmio, kGpuIrqResetCompleted, 20000u, [this] { yield_brief(); });
-    }
-
-    bool power_on_cores() {
-        const auto yield = [this] { yield_brief(); };
-        if (!power_on(mmio, kL2Domain, 20000u, yield)) return false;
-        if (!power_on(mmio, kTilerDomain, 20000u, yield)) return false;
-        if (!power_on(mmio, kShaderDomain, 20000u, yield)) return false;
-        wr32(kGpuIrqClear, kGpuIrqPowerChanged);
-        shader_mask = rd32(kShaderPresentLo);
-        shader_cores = 0;
-        for (uint32_t m = shader_mask; m; m >>= 1) shader_cores += (m & 1u);
-        const uint32_t l2_feat = rd32(kL2Features);
-        const uint32_t log2_size = (l2_feat >> 16) & 0xFFu;
-        l2_bytes = (log2_size >= 10u && log2_size <= 24u) ? (1u << log2_size) : 0u;
-        return shader_mask != 0;
-    }
-
-    // Table pages come from the start of the pool, then from DMA pages of their own.
-    static bool table_page(void* ctx, TablePage& out) {
-        auto& g = *static_cast<MaliBifrost*>(ctx);
-        uint8_t* va = nullptr;
-        uint64_t pa = 0;
-        if (g.table_next + 4096u <= kOffJobs) {
-            va = g.dma_va + g.table_next, pa = g.dma_pa + g.table_next;
-            g.table_next += 4096u;
-        } else if (!dma_alloc_pool(*g.ring, 4096u, pa, va)) {
-            return false;
-        }
-        for (uint32_t i = 0; i < 4096u; ++i) va[i] = 0;
-        out = {reinterpret_cast<uint64_t*>(va), pa};
-        return true;
-    }
-
-    // Map the DMA pool and the display at GPU VA = PA in AS0.
-    bool init_mmu_as0(PageTable& pt, uint64_t display_fb_pa, size_t display_fb_bytes) {
-        if (!dma_va || !dma_pa) return false;
-        for (uint32_t i = 0; i < kOffJobs; ++i) dma_va[i] = 0;
-        table_next = 0;
-        if (!pt.init(table_page, nullptr, this)) return false;
-        if (!pt.map(dma_pa, dma_pa, kDmaPoolBytes, kPteRw)) return false;
-        if (display_fb_pa && display_fb_bytes) {
-            const uint32_t fb_pages = static_cast<uint32_t>((display_fb_bytes + 4095u) / 4096u);
-            fb_pa = display_fb_pa;
-            fb_mapped_pages = fb_pages;
-            const uint64_t base = display_fb_pa & ~0xFFFULL;
-            if (!pt.map(base, base, uint64_t(fb_pages) * 4096u, kPteRw)) return false;
-        }
-
-        dma_barrier();
-
-        // Normal Write-Back/Write-Allocate (0xFF) in slot 0, Non-Cacheable (0x44) in slot 1.
-        as_setup(mmio, 0, pt.root_bus(), 0x000044FFu, kTranscfgAarch64_4k | kAsTranscfgPtAccessReadWrite);
-        as_command(mmio, 0, kAsCmdUpdate, 10000u);
-        as_command(mmio, 0, kAsCmdFlushMem, 10000u);
-        return rd32(kAsBase + kAsFaultStatus) == 0u;
-    }
-
-    bool submit_job_sync(uint32_t slot, uint64_t job_va) {
-        if (slot > 2u || !job_va) return false;
-        const uint32_t js = kJsBase + slot * kJsStride;
-        const uint32_t done_bit = 1u << slot;
-        const uint32_t fail_bit = 1u << (slot + 16u);
-
-        wr32(kJobIrqClear, done_bit | fail_bit);
-        dma_barrier();
-
-        wr32(js + kJsHeadNextLo, static_cast<uint32_t>(job_va & 0xFFFFFFFFULL));
-        wr32(js + kJsHeadNextHi, static_cast<uint32_t>(job_va >> 32));
-        wr32(js + kJsAffinityNextLo, shader_mask ? shader_mask : 1u);
-        wr32(js + kJsAffinityNextHi, 0u);
-        wr32(js + kJsConfigNext, kJsCfgStartFlushCleanInv | kJsCfgEndFlushCleanInv | kJsCfgThreadPri(8u));
-        wr32(js + kJsCommandNext, kJsCmdStart);
-
-        for (uint32_t i = 0; i < 40000u; ++i) {
-            const uint32_t irq = rd32(kJobIrqRawstat);
-            if ((irq & fail_bit) != 0) {
-                wr32(kJobIrqClear, fail_bit);
-                return false;
-            }
-            if ((irq & done_bit) != 0) {
-                wr32(kJobIrqClear, done_bit);
-                ++jobs_submitted;
-                return true;
-            }
-            if ((i & 255u) == 255u) yield_brief();
-        }
-        return false;
-    }
-
-    // Verify live Bifrost JM + MMU execution using a WRITE_VALUE(ZERO) job on JS1.
-    bool verify_jm() {
-        auto* scratch = reinterpret_cast<volatile uint64_t*>(dma_va + kOffScratch);
-        *scratch = 0xDEADBEEFCAFEBABEULL;
-
-        auto* job = reinterpret_cast<WriteValueJob*>(dma_va + kOffJobs);
-        *job = WriteValueJob{};
-        job->flags = static_cast<uint16_t>(1u | (static_cast<uint16_t>(kJobTypeWriteValue) << 1));
-        job->index = 1u;
-        job->address = dma_pa + kOffScratch;
-        job->value_type = 3u; // WRITE_VALUE_TYPE_ZERO
-
-        if (!submit_job_sync(1u, dma_pa + kOffJobs)) return false;
-        dma_barrier();
-        return *scratch == 0ULL;
-    }
-
-    void flush_caches() const {
-        wr32(kGpuIrqClear, kGpuIrqCleanCachesDone);
-        wr32(kGpuCommand, kGpuCmdCleanInvCaches);
-        (void)wait_gpu_irq(mmio, kGpuIrqCleanCachesDone, 10000u, [] {});
-    }
-};
 
 MaliBifrost g_gpu{};
 PageTable g_tables;
+
+[[gnu::weak]] void attach_render_hooks(FbDev&);
+
+namespace {
 
 void append_str(gpu::Vec<char>& out, const char* s) {
     while (s && *s) (void)out.push(*s++);
@@ -229,9 +48,11 @@ void bifrost_status(FbDev*, gpu::Vec<char>& out) {
     append_u64(out, g_gpu.l2_bytes / 1024u);
     append_str(out, " jobs=");
     append_u64(out, g_gpu.jobs_submitted);
+    append_str(out, " draws=");
+    append_u64(out, g_gpu.draws_done);
 }
 
-// Hardware-accelerated MFBD tile clear on JS0 for linear 32-bit targets mapped in AS0.
+// Hardware-accelerated Bifrost v7 MFBD tile clear on JS0 for linear 32-bit targets mapped in AS0.
 FbDev::RasterResult bifrost_raster_clear(FbDev*, const gpu::pipe::State& st, const gpu::pipe::Clear& cl) {
     if (!g_gpu.ready || !g_gpu.fb_pa) return FbDev::RasterResult::kDeclined;
     if ((cl.mask & abi::kPipeClearColor) == 0 || (cl.mask & ~abi::kPipeClearColor) != 0) {
@@ -244,20 +65,16 @@ FbDev::RasterResult bifrost_raster_clear(FbDev*, const gpu::pipe::State& st, con
     if (rt.fmt != abi::PipeFmt::kB8G8R8A8Unorm && rt.fmt != abi::PipeFmt::kR8G8B8A8Unorm) {
         return FbDev::RasterResult::kDeclined;
     }
-    // Only accelerate full-framebuffer clears on the mapped scanout target; decline others cleanly.
     if (rt.width > 1024u || rt.height > 1024u) return FbDev::RasterResult::kDeclined;
     const uint32_t tile_w = (rt.width + 15u) / 16u;
     const uint32_t tile_h = (rt.height + 15u) / 16u;
     if (!tile_w || !tile_h) return FbDev::RasterResult::kDeclined;
 
-    auto* mfbd = reinterpret_cast<MfbdDescriptor*>(g_gpu.dma_va + kOffJobs + 0x100u);
-    auto* rtd = reinterpret_cast<RenderTargetDescriptor*>(g_gpu.dma_va + kOffJobs + 0x140u);
-    auto* fjob = reinterpret_cast<FragmentJob*>(g_gpu.dma_va + kOffJobs);
-    *mfbd = MfbdDescriptor{};
-    *rtd = RenderTargetDescriptor{};
-    *fjob = FragmentJob{};
+    auto* fjob = reinterpret_cast<FragmentJob*>(g_gpu.dma_va + kOffFragJob);
+    auto* mfbd = reinterpret_cast<MfbdDescriptor*>(g_gpu.dma_va + kOffMfbd);
+    auto* rtd  = reinterpret_cast<RenderTargetDescriptor*>(g_gpu.dma_va + kOffZsOrRt0);
 
-    // Pack RGBA8 clear color for Bifrost RTD.
+    // Pack RGBA8 clear color (internal tilebuffer is R8G8B8A8; writeback swizzle handles BGRA).
     auto to_u8 = [](float f) -> uint32_t {
         if (f <= 0.0f) return 0u;
         if (f >= 1.0f) return 255u;
@@ -268,27 +85,45 @@ FbDev::RasterResult bifrost_raster_clear(FbDev*, const gpu::pipe::State& st, con
     const uint32_t b = to_u8(cl.color[2]);
     const uint32_t a = to_u8(cl.color[3]);
     const bool bgra = (rt.fmt == abi::PipeFmt::kB8G8R8A8Unorm);
-    const uint32_t clear_rgba = bgra ? ((a << 24) | (r << 16) | (g << 8) | b)
-                                     : ((a << 24) | (b << 16) | (g << 8) | r);
+    const uint32_t clear_rgba = (a << 24) | (b << 16) | (g << 8) | r;
 
-    // Populate MFBD (16x16 tiles, 1 color render target, writeback enabled).
-    mfbd->words[2] = ((rt.width - 1u) & 0xFFFFu) | (((rt.height - 1u) & 0xFFFFu) << 16);
-    mfbd->words[5] = 1u << 8; // 1 render target
+    // Empty tiler context (no geometry, clean tile writeback clears all tiles to RT Clear color).
+    auto* theap = reinterpret_cast<TilerHeapDesc*>(g_gpu.dma_va + kOffTilerHeap);
+    auto* tctx  = reinterpret_cast<TilerContextDesc*>(g_gpu.dma_va + kOffTilerCtx);
+    pack_tiler_heap(*theap, g_gpu.dma_pa + kOffTilerHeapBuf, kTilerHeapBytes);
+    pack_tiler_context(*tctx, g_gpu.dma_pa + kOffPolyList, g_gpu.dma_pa + kOffTilerHeap,
+                       rt.width, rt.height);
 
-    // Populate RTD (linear BGRA8/RGBA8 writeback to display scanout PA, clear enabled).
-    rtd->words[0] = (1u << 24) | (1u << 26); // write_enable | clean_pixel_write_enable
-    rtd->words[2] = static_cast<uint32_t>(g_gpu.fb_pa & 0xFFFFFFFFULL);
-    rtd->words[3] = static_cast<uint32_t>(g_gpu.fb_pa >> 32);
-    rtd->words[4] = rt.pitch;
-    rtd->words[8] = clear_rgba;
+    MfbdConfig fb_cfg{};
+    fb_cfg.width = rt.width;
+    fb_cfg.height = rt.height;
+    fb_cfg.bound_min_x = 0u;
+    fb_cfg.bound_min_y = 0u;
+    fb_cfg.bound_max_x = rt.width - 1u;
+    fb_cfg.bound_max_y = rt.height - 1u;
+    fb_cfg.rt_count = 1u;
+    fb_cfg.tile_size_px = 256u;
+    fb_cfg.color_buf_alloc = 1024u;
+    fb_cfg.sample_locations_va = g_gpu.dma_pa + kOffSampleLocs;
+    fb_cfg.tiler_va = g_gpu.dma_pa + kOffTilerCtx;
+    pack_mfbd(*mfbd, fb_cfg);
 
-    fjob->flags = static_cast<uint16_t>(1u | (static_cast<uint16_t>(kJobTypeFragment) << 1));
-    fjob->index = 1u;
-    fjob->bound_min = 0u;
-    fjob->bound_max = ((tile_w - 1u) & 0xFFFu) | (((tile_h - 1u) & 0xFFFu) << 16);
-    fjob->fbd_pointer = (g_gpu.dma_pa + kOffJobs + 0x100u) | 1ULL; // bit 0 = MFBD tag
+    RtConfig rt_cfg{};
+    rt_cfg.base_va = g_gpu.fb_pa;
+    rt_cfg.row_stride = rt.pitch;
+    rt_cfg.swizzle = bgra ? kSwizzleBgra : kSwizzleRgba;
+    rt_cfg.clear_rgba = clear_rgba;
+    rt_cfg.internal_fmt = kInternalFmtR8G8B8A8;
+    rt_cfg.writeback_fmt = kColorFmtR8G8B8A8;
+    rt_cfg.block_fmt = kBlockFormatLinear;
+    rt_cfg.write_enable = true;
+    rt_cfg.clean_tile_write = true;
+    pack_render_target(*rtd, rt_cfg);
 
-    if (!g_gpu.submit_job_sync(0u, g_gpu.dma_pa + kOffJobs)) {
+    pack_fragment_job(*fjob, 1u, 0u, 0u, tile_w - 1u, tile_h - 1u,
+                      pack_fbd_pointer(g_gpu.dma_pa + kOffMfbd, 1u, false));
+
+    if (!g_gpu.submit_job_sync(0u, g_gpu.dma_pa + kOffFragJob)) {
         return FbDev::RasterResult::kDeclined;
     }
     ++g_gpu.clears_done;
@@ -355,8 +190,9 @@ void attach_mali_bifrost(abi::IoRing& ring, FbDev& display) {
             display.hw_wait_idle = bifrost_wait_idle;
             display.pipe_raster_clear = bifrost_raster_clear;
             if (!display.hw_status) display.hw_status = bifrost_status;
+            if (attach_render_hooks) attach_render_hooks(display);
             usr::KlogLine(ring).s("[mali-bifrost] JM+MMU verified, cores=").u(g_gpu.shader_cores)
-                .s(" L2=").u(g_gpu.l2_bytes / 1024u).s("KiB");
+                .s(" L2=").u(g_gpu.l2_bytes / 1024u).s("KiB va_bits=").u(g_gpu.va_bits);
         } else {
             usr::KlogLine(ring).s("[mali-bifrost] JM verification failed");
         }

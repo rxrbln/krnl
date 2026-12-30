@@ -8,6 +8,194 @@ namespace fb::mali {
 
 VertexJob vertex{};
 ColorClear color_clear{};
+PpAux pp_aux{};
+
+namespace {
+
+struct Mali400Shader {
+    pp::CompiledFragment compiled;
+    bool in_use = false;
+};
+
+constexpr uint32_t kMaxPpShaders = 64u;
+Mali400Shader g_pp_shaders[kMaxPpShaders]{};
+
+const Mali400Shader* find_pp_shader(const P::Shader* ptr) {
+    if (!ptr) return nullptr;
+    for (uint32_t i = 0u; i < kMaxPpShaders; ++i) {
+        if (g_pp_shaders[i].in_use && reinterpret_cast<const P::Shader*>(&g_pp_shaders[i]) == ptr) {
+            return &g_pp_shaders[i];
+        }
+    }
+    return nullptr;
+}
+
+inline bool unpack_texel_rgba8(abi::PipeFmt f, const uint8_t* p, uint8_t out[4]) {
+    switch (f) {
+    case abi::PipeFmt::kR8G8B8A8Unorm:
+    case abi::PipeFmt::kR8G8B8A8Srgb:
+        out[0] = p[0]; out[1] = p[1]; out[2] = p[2]; out[3] = p[3];
+        return true;
+    case abi::PipeFmt::kB8G8R8A8Unorm:
+    case abi::PipeFmt::kB8G8R8A8Srgb:
+        out[0] = p[2]; out[1] = p[1]; out[2] = p[0]; out[3] = p[3];
+        return true;
+    case abi::PipeFmt::kB5G6R5Unorm: {
+        const uint16_t v = uint16_t(p[0] | (uint16_t(p[1]) << 8));
+        const uint32_t r = (v >> 11) & 31u, g = (v >> 5) & 63u, b = v & 31u;
+        out[0] = uint8_t((r << 3) | (r >> 2));
+        out[1] = uint8_t((g << 2) | (g >> 4));
+        out[2] = uint8_t((b << 3) | (b >> 2));
+        out[3] = 255u;
+        return true;
+    }
+    case abi::PipeFmt::kB4G4R4A4Unorm: {
+        const uint16_t v = uint16_t(p[0] | (uint16_t(p[1]) << 8));
+        out[0] = uint8_t(((v >> 8) & 15u) * 17u);
+        out[1] = uint8_t(((v >> 4) & 15u) * 17u);
+        out[2] = uint8_t((v & 15u) * 17u);
+        out[3] = uint8_t(((v >> 12) & 15u) * 17u);
+        return true;
+    }
+    case abi::PipeFmt::kB5G5R5A1Unorm: {
+        const uint16_t v = uint16_t(p[0] | (uint16_t(p[1]) << 8));
+        const uint32_t r = (v >> 10) & 31u, g = (v >> 5) & 31u, b = v & 31u;
+        out[0] = uint8_t((r << 3) | (r >> 2));
+        out[1] = uint8_t((g << 3) | (g >> 2));
+        out[2] = uint8_t((b << 3) | (b >> 2));
+        out[3] = (v & 0x8000u) ? 255u : 0u;
+        return true;
+    }
+    case abi::PipeFmt::kR8Unorm:
+        out[0] = p[0]; out[1] = 0u; out[2] = 0u; out[3] = 255u;
+        return true;
+    case abi::PipeFmt::kR8G8Unorm:
+        out[0] = p[0]; out[1] = p[1]; out[2] = 0u; out[3] = 255u;
+        return true;
+    default:
+        return false;
+    }
+}
+
+inline uint8_t swz_byte(const uint8_t rgba[4], uint8_t sel) {
+    switch (sel) {
+    case abi::kPipeSwzR: return rgba[0];
+    case abi::kPipeSwzG: return rgba[1];
+    case abi::kPipeSwzB: return rgba[2];
+    case abi::kPipeSwzA: return rgba[3];
+    case abi::kPipeSwz0: return 0u;
+    case abi::kPipeSwz1: return 255u;
+    default:             return rgba[0];
+    }
+}
+
+bool prepare_custom_pp(bool write_z) {
+    if (!pp_aux.ensure(device)) return false;
+    auto& m = *pp_aux.mem;
+    const auto& fs = pass.fs;
+
+    // 1. Upload compiled PP VLIW shader words
+    __builtin_memcpy(m.shader, fs.program.words, fs.program.word_count * sizeof(uint32_t));
+
+    // 2. Upload FP16 uniforms and pointer table
+    const uint32_t uni_bytes = uint32_t(fs.uniform_vec4s) * 8u;
+    if (uni_bytes) {
+        for (uint32_t i = 0u; i < uint32_t(fs.uniform_vec4s) * 4u; ++i) {
+            m.uniforms[i] = abi::cpu_to_le16(pass.fp16_uniforms[i]);
+        }
+        m.uniform_ptrs[0] = cpu_to_le32(pp_aux.va(m.uniforms));
+    }
+
+    // 3. Upload bound 2D textures & pack Texture Descriptors
+    uint32_t tex_off = 0u;
+    for (uint32_t i = 0u; i < pass.tex_count; ++i) {
+        const auto& t = pass.tex[i];
+        const auto& s = pass.samp[i];
+        const uint32_t pitch = (t.width * 4u + 15u) & ~15u;
+        const uint32_t bytes = pitch * t.height;
+        tex_off = (tex_off + 255u) & ~255u;
+        if (tex_off + bytes > PpAux::kTexMaxBytes) return false;
+
+        const uint8_t* src_base = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(t.mem.vram));
+        const uint32_t src_pitch = P::linear_pitch(t, t.base_level);
+        const uint64_t src_off = P::linear_offset(t, t.base_level, t.first_layer);
+        const auto& fi = P::fmt_info(t.fmt);
+        if (fi.compressed || !fi.bytes) return false;
+        if (src_off + uint64_t(t.height - 1u) * src_pitch + uint64_t(t.width) * fi.bytes > t.mem.size) {
+            return false;
+        }
+
+        uint8_t* dst = pp_aux.tex_data + tex_off;
+        for (uint32_t y = 0u; y < t.height; ++y) {
+            const uint8_t* srow = src_base + src_off + uint64_t(y) * src_pitch;
+            uint8_t* drow = dst + uint64_t(y) * pitch;
+            for (uint32_t x = 0u; x < t.width; ++x) {
+                uint8_t raw[4]{};
+                if (!unpack_texel_rgba8(t.fmt, srow + uint64_t(x) * fi.bytes, raw)) return false;
+                for (uint32_t c = 0u; c < 4u; ++c) drow[x * 4u + c] = swz_byte(raw, t.swizzle[c]);
+            }
+        }
+
+        pp::pack_texture_desc(m.tex_descs[i], PpAux::kTexDataVa + tex_off, t.width, t.height, pitch, s, true);
+        m.tex_ptrs[i] = cpu_to_le32(pp_aux.va(m.tex_descs[i]));
+        tex_off += bytes;
+    }
+
+    // 4. Pack per-vertex multi-varyings into PpAux::varyings
+    const uint32_t vcount = static_cast<uint32_t>(pass.batch.vertices.size());
+    const uint32_t nvars = fs.varying_count ? fs.varying_count : 1u;
+    const uint32_t stride = nvars * 16u;
+    for (uint32_t i = 0u; i < vcount; ++i) {
+        const Vertex& v = pass.batch.vertices[i];
+        uint8_t* dst = pp_aux.varyings + uint64_t(i) * stride;
+        for (uint32_t k = 0u; k < 4u; ++k) abi::wr_le32(dst + k * 4u, bits(v.value[k]));
+        for (uint32_t vi = 1u; vi < nvars; ++vi) {
+            const float* ex = pass.batch.extra.data() + (i * (nvars - 1u) + (vi - 1u)) * 4u;
+            for (uint32_t k = 0u; k < 4u; ++k) abi::wr_le32(dst + vi * 16u + k * 4u, bits(ex[k]));
+        }
+    }
+
+    // 5. Pack 64-byte PP Render State Descriptor
+    pp::RenderStateConfig rsc{};
+    rsc.blend = pass.blend;
+    for (unsigned k = 0; k < 4u; ++k) rsc.blend_color[k] = pass.blend_color[k];
+    rsc.depth_func = pass.compare;
+    rsc.depth_write = write_z;
+    rsc.shader_va = pp_aux.va(m.shader);
+    rsc.first_instr_words = fs.program.first_instr_words;
+    rsc.varying_count = nvars;
+    rsc.varyings_va = PpAux::kVaryingVa;
+    rsc.uniform_ptrs_va = uni_bytes ? pp_aux.va(m.uniform_ptrs) : 0u;
+    rsc.uniform_bytes = uni_bytes;
+    rsc.tex_ptrs_va = pass.tex_count ? pp_aux.va(m.tex_ptrs) : 0u;
+    rsc.sampler_count = pass.tex_count;
+    rsc.uses_discard = fs.uses_discard;
+    return pp::pack_render_state(rsc, m.custom_state);
+}
+
+} // namespace
+
+P::Shader* pp_shader_create(FbDev*, const S::Module& ir) {
+    if (ir.stage != S::Stage::kFragment) return nullptr;
+    uint32_t slot = kMaxPpShaders;
+    for (uint32_t i = 0u; i < kMaxPpShaders; ++i) {
+        if (!g_pp_shaders[i].in_use) { slot = i; break; }
+    }
+    if (slot == kMaxPpShaders) return nullptr;
+    if (!pp::compile_fragment(ir, g_pp_shaders[slot].compiled)) return nullptr;
+    g_pp_shaders[slot].in_use = true;
+    return reinterpret_cast<P::Shader*>(&g_pp_shaders[slot]);
+}
+
+void pp_shader_destroy(FbDev*, P::Shader* ptr) {
+    if (!ptr) return;
+    for (uint32_t i = 0u; i < kMaxPpShaders; ++i) {
+        if (g_pp_shaders[i].in_use && reinterpret_cast<P::Shader*>(&g_pp_shaders[i]) == ptr) {
+            g_pp_shaders[i].in_use = false;
+            return;
+        }
+    }
+}
 
 
 // Host surfaces can be scanout memory or ordinary server allocations with
@@ -98,6 +286,7 @@ void status(FbDev* display, gpu::Vec<char>& out) {
     field(" pp=", device.cores);
     field(" gp_vs=", vertex_draws);
     field(" host_vs=", host_draws);
+    field(" pp_fs=", pp_draws);
     field(" geo_hits=", vertex.hits);
     field(" geo_uploads=", vertex.uploads);
     field(" fb_dma=", display->fb_dma != 0);
@@ -119,6 +308,8 @@ bool execute(FbDev* display) {
     auto* target = retain_color(c, cleared && contains(batch.clip, color_clear.region));
     const auto area = target ? target->region : box;
     const bool native = vertex.draws != 0;
+    const bool custom = !native && pass.custom_pp;
+    if (custom && !prepare_custom_pp(write_z)) return false;
     DirectFrame frame;
     const bool direct = native && target && frame.bind(device, *display, c, area);
     if (direct) {
@@ -172,6 +363,9 @@ bool execute(FbDev* display) {
                 cmd.reuse_bins = binned;
                 cmd.draw(vertex.indices, pass.compare, write_z, vertex.cull, true);
                 binned = true;
+            } else if (custom) {
+                cmd.triangles_pp(batch.vertices.data(), batch.vertices.size(), r.x, r.y,
+                                 pp_aux.va(pp_aux.mem->custom_state));
             } else cmd.triangles(batch.vertices.data(), batch.vertices.size(), r.x, r.y, pass.compare, write_z);
             if (!cmd.run(native ? area.w : w, native ? area.h : h, write_z, rgba,
                          cleared ? color_clear.rgba : 0, &jobs)) {
@@ -220,7 +414,9 @@ bool flush(FbDev* display, bool slice_end) {
     if (ok) vertex_draws += vertex.draws;
     vertex.clear();
     color_clear.surface = {};
+    pass.custom_pp = false;
     pass.batch.vertices.clear();
+    pass.batch.extra.clear();
     return ok;
 }
 
@@ -366,23 +562,122 @@ Result raster(FbDev* display, const P::State& st, const P::Draw& draw) {
     const auto& c = st.color[0];
     const bool rgba = c.fmt == F::kR8G8B8A8Unorm, z = st.ds.depth_test && st.zs.valid();
     const auto& blend = st.blend[0];
-    S::SimpleFragment fs;
     if (!device.ready || !st.fs_ir || st.ncolor != 1 || !raster32::valid_surface(c) ||
-        (!rgba && c.fmt != F::kB8G8R8A8Unorm) || blend.enable || blend.logic || blend.color_mask != 15 ||
+        (!rgba && c.fmt != F::kB8G8R8A8Unorm) || blend.logic || blend.dual_source() ||
         st.ds.stencil || st.ds.bounds || (z && (!raster32::valid_surface(st.zs) || st.zs.fmt != F::kZ24UnormS8Uint ||
-        st.zs.width != c.width || st.zs.height != c.height)) ||
-        !fs.match(*st.fs_ir) || fs.sampler != S::kNoRel) return Result::kDeclined;
+        st.zs.width != c.width || st.zs.height != c.height))) return Result::kDeclined;
 
-    if (shade(st, draw, st.fs_ir->inputs[fs.input])) return Result::kSubmitted;
-    if (vertex.draws && !flush(display)) return Result::kFailed;
+    S::SimpleFragment fs;
+    const bool fast_simple = !blend.enable && blend.color_mask == 15 &&
+                             fs.match(*st.fs_ir) && fs.sampler == S::kNoRel;
+    if (fast_simple) {
+        if (shade(st, draw, st.fs_ir->inputs[fs.input])) return Result::kSubmitted;
+        if (vertex.draws && !flush(display)) return Result::kFailed;
+        gpu::sw::RasterBatch batch;
+        batch.input = fs.input;
+        batch.limit = kMaxVertices;
+        P::Rect box;
+        if (!gpu::sw::prepare_triangles(st, draw, batch) || !raster32::bounds(batch, box) ||
+            box.x + box.w > c.width || box.y + box.h > c.height) return Result::kDeclined;
+
+        const auto& clip = batch.clip;
+        if (clip.w > 4096 || clip.h > 4096) return Result::kDeclined;
+        for (const auto& v : batch.vertices) {
+            if (!(v.x >= float(clip.x + clip.w) - 4096 && v.x < float(clip.x) + 4096 &&
+                  v.y >= float(clip.y + clip.h) - 4096 && v.y < float(clip.y) + 4096 &&
+                  v.inv_w > 0 && gpu::fmath::isfinite(v.inv_w))) return Result::kDeclined;
+        }
+        const P::Surface depth = z ? st.zs : P::Surface{};
+        const auto func = z ? st.ds.depth_func : abi::PipeCompare::kAlways;
+        const bool write = z && st.ds.depth_write;
+        auto& vertices = pass.batch.vertices;
+        if (!vertices.empty() && !pass.compatible(c, depth, func, write, batch) && !flush(display)) return Result::kFailed;
+        if (vertices.empty()) {
+            pass.color = c;
+            pass.zs = depth;
+            pass.compare = func;
+            pass.write_z = write;
+            pass.custom_pp = false;
+            pass.box = box;
+            pass.batch.clip = clip;
+            vertices = static_cast<gpu::Vec<Vertex>&&>(batch.vertices);
+        } else {
+            if (!vertices.append(batch.vertices.data(), batch.vertices.size())) return Result::kDeclined;
+            auto& r = pass.box;
+            const unsigned x1 = r.x + r.w > box.x + box.w ? r.x + r.w : box.x + box.w;
+            const unsigned y1 = r.y + r.h > box.y + box.h ? r.y + r.h : box.y + box.h;
+            if (box.x < r.x) r.x = box.x;
+            if (box.y < r.y) r.y = box.y;
+            r.w = x1 - r.x;
+            r.h = y1 - r.y;
+        }
+        ++host_draws;
+        return Result::kSubmitted;
+    }
+
+    // Programmable PP fragment shader + textured + alpha-blended 3D path
+    uint32_t tmp_blend[3]{};
+    if (!pp::pack_blend_words(blend, st.blend_color, tmp_blend)) return Result::kDeclined;
+
+    pp::CompiledFragment compiled{};
+    if (const auto* cached = find_pp_shader(st.fs)) {
+        compiled = cached->compiled;
+    } else if (!pp::compile_fragment(*st.fs_ir, compiled)) {
+        return Result::kDeclined;
+    }
+    if (compiled.varying_count > gpu::sw::kMaxRasterInputs) return Result::kDeclined;
+
+    // Collect FP16 uniforms
+    uint16_t fp16_u[pp::kMaxUniformVec4s * 4]{};
+    for (uint8_t i = 0u; i < compiled.uniform_vec4s; ++i) {
+        const auto& u = compiled.uniforms[i];
+        if (u.buf >= P::kMaxCbufs) return Result::kDeclined;
+        const auto& cb = st.cb[P::kStageFs][u.buf];
+        const auto* base = cb.cpu ? cb.cpu : gpu::sw::mem_at(static_cast<const uint8_t*>(nullptr), cb.mem.vram);
+        const uint64_t sz = cb.cpu || (cb.bytes && cb.bytes < cb.mem.size) ? cb.bytes : cb.mem.size;
+        if (!base || uint64_t(u.vec4_index) * 16u + 16u > sz) return Result::kDeclined;
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            fp16_u[i * 4u + k] = pp::f32_bits_to_f16(abi::rd_le32(base + uint64_t(u.vec4_index) * 16u + k * 4u));
+        }
+    }
+
+    // Validate bound 2D textures
+    P::Texture bound_tex[pp::kMaxTextures]{};
+    P::Sampler bound_samp[pp::kMaxTextures]{};
+    for (uint8_t i = 0u; i < compiled.texture_count; ++i) {
+        const uint8_t unit = compiled.tex_units[i];
+        if (unit >= P::kMaxUnits || !st.tex[P::kStageFs][unit].bound()) return Result::kDeclined;
+        const auto& tb = st.tex[P::kStageFs][unit];
+        if (tb.tex.target != abi::PipeTexTarget::k2D || tb.tex.driver_layout || tb.tex.driver_zs ||
+            tb.tex.samples != 1u || !tb.tex.width || !tb.tex.height ||
+            tb.tex.width > 256u || tb.tex.height > 256u) {
+            return Result::kDeclined;
+        }
+        bound_tex[i] = tb.tex;
+        bound_samp[i] = tb.samp;
+    }
+
+    // Flush any pending simple/GP batch before submitting programmable PP draw
+    if ((vertex.draws || !pass.batch.vertices.empty()) && !flush(display)) return Result::kFailed;
+
     gpu::sw::RasterBatch batch;
-    batch.input = fs.input;
     batch.limit = kMaxVertices;
+    if (compiled.varying_count > 0u) {
+        batch.input = compiled.varying_inputs[0];
+        if (compiled.varying_count > 1u) {
+            batch.ninputs = compiled.varying_count;
+            for (uint32_t i = 0u; i < compiled.varying_count; ++i) {
+                const uint8_t idx = compiled.varying_inputs[i];
+                batch.inputs[i] = {idx, idx, compiled.varying_flat[i], false};
+            }
+        }
+    }
     P::Rect box;
-    if (!gpu::sw::prepare_triangles(st, draw, batch) || !raster32::bounds(batch, box) ||
+    P::State sw_st = st;
+    if (find_pp_shader(sw_st.fs)) sw_st.fs = nullptr;
+    if (!gpu::sw::prepare_triangles(sw_st, draw, batch) || !raster32::bounds(batch, box) ||
         box.x + box.w > c.width || box.y + box.h > c.height) return Result::kDeclined;
 
-    // Keep the entire clipped pass in range of every window's local coordinates.
     const auto& clip = batch.clip;
     if (clip.w > 4096 || clip.h > 4096) return Result::kDeclined;
     for (const auto& v : batch.vertices) {
@@ -390,30 +685,26 @@ Result raster(FbDev* display, const P::State& st, const P::Draw& draw) {
               v.y >= float(clip.y + clip.h) - 4096 && v.y < float(clip.y) + 4096 &&
               v.inv_w > 0 && gpu::fmath::isfinite(v.inv_w))) return Result::kDeclined;
     }
-    const P::Surface depth = z ? st.zs : P::Surface{};
-    const auto func = z ? st.ds.depth_func : abi::PipeCompare::kAlways;
-    const bool write = z && st.ds.depth_write;
-    auto& vertices = pass.batch.vertices;
-    if (!vertices.empty() && !pass.compatible(c, depth, func, write, batch) && !flush(display)) return Result::kFailed;
-    if (vertices.empty()) {
-        pass.color = c;
-        pass.zs = depth;
-        pass.compare = func;
-        pass.write_z = write;
-        pass.box = box;
-        pass.batch.clip = clip;
-        vertices = static_cast<gpu::Vec<Vertex>&&>(batch.vertices);
-    } else {
-        if (!vertices.append(batch.vertices.data(), batch.vertices.size())) return Result::kDeclined;
-        auto& r = pass.box;
-        const unsigned x1 = r.x + r.w > box.x + box.w ? r.x + r.w : box.x + box.w;
-        const unsigned y1 = r.y + r.h > box.y + box.h ? r.y + r.h : box.y + box.h;
-        if (box.x < r.x) r.x = box.x;
-        if (box.y < r.y) r.y = box.y;
-        r.w = x1 - r.x;
-        r.h = y1 - r.y;
+
+    pass.color = c;
+    pass.zs = z ? st.zs : P::Surface{};
+    pass.compare = z ? st.ds.depth_func : abi::PipeCompare::kAlways;
+    pass.write_z = z && st.ds.depth_write;
+    pass.custom_pp = true;
+    pass.fs = compiled;
+    pass.blend = blend;
+    for (unsigned k = 0; k < 4u; ++k) pass.blend_color[k] = st.blend_color[k];
+    for (unsigned k = 0; k < uint32_t(compiled.uniform_vec4s) * 4u; ++k) pass.fp16_uniforms[k] = fp16_u[k];
+    pass.tex_count = compiled.texture_count;
+    for (unsigned k = 0; k < compiled.texture_count; ++k) {
+        pass.tex[k] = bound_tex[k];
+        pass.samp[k] = bound_samp[k];
     }
-    ++host_draws;
+    pass.box = box;
+    pass.batch = static_cast<gpu::sw::RasterBatch&&>(batch);
+
+    if (!flush(display)) return Result::kFailed;
+    ++pp_draws;
     return Result::kSubmitted;
 }
 

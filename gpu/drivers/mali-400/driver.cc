@@ -51,7 +51,7 @@ RenderPass pass{};
 
 DepthCache depth_cache{};
 
-uint64_t vertex_draws, host_draws, direct_frames;
+uint64_t vertex_draws, host_draws, pp_draws, direct_frames;
 
 } // namespace fb::mali
 
@@ -91,6 +91,8 @@ void attach_mali400(abi::IoRing& ring, FbDev& display) {
             display.hw_info = "mali400-raster";
             display.pipe_raster = raster;
             display.pipe_raster_present = present_tiles;
+            display.pipe_shader_create = pp_shader_create;
+            display.pipe_shader_destroy = pp_shader_destroy;
             display.hw_status = status;
             if (display.hw_scanout_frame) display.hw_vram_reclaim = reclaim_tiles;
             display.pipe_raster_flush = flush;
