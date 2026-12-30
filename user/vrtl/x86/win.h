@@ -1195,6 +1195,10 @@ private:
     uint32_t u32_redraw_window(Machine&, abi::x86::VmRegs&);
     uint32_t u32_move_window(Machine&, abi::x86::VmRegs&);
     uint32_t u32_change_display_settings_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_change_display_settings_w(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_enum_display_settings_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_enum_display_settings_w(Machine&, abi::x86::VmRegs&);
+    uint32_t display_settings(abi::x86::VmRegs&, bool wide, bool enumerate);
     uint32_t gdi_create_dc_a(Machine&, abi::x86::VmRegs&);
     uint32_t gdi_shape(abi::x86::VmRegs&, bool);
     uint32_t gdi_rectangle(Machine&, abi::x86::VmRegs&);
@@ -1640,6 +1644,13 @@ private:
     D3dState* _d3d = nullptr;
     uint32_t _vt_shfolder = 0, _vt_shmalloc = 0, _vt_shenum = 0, _vt_shlink = 0, _vt_shpersist = 0;
     uint32_t _sh_folder_obj = 0, _sh_malloc_obj = 0, _sh_enum_obj = 0, _sh_link_obj = 0, _sh_persist_obj = 0;
+    struct ModeSpec { uint32_t w, h, bpp; };
+    static constexpr ModeSpec kModes[] = {
+        {320u, 200u, 8u}, {320u, 240u, 8u}, {640u, 400u, 8u},
+        {640u, 480u, 8u}, {640u, 480u, 16u}, {640u, 480u, 32u},
+        {800u, 600u, 8u}, {800u, 600u, 16u}, {800u, 600u, 32u},
+        {1024u, 768u, 16u}, {1024u, 768u, 32u},
+    };
     uint32_t _dd_width = 640, _dd_height = 480, _dd_bpp = 8;
     uint32_t _dd_primary = 0;
     uint32_t _dd_palette = 0;
