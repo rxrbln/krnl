@@ -719,7 +719,7 @@ ifeq ($(ARCH),x86)
 KERN_OBJS += $(KERN_DIR)/agp/ali.o $(KERN_DIR)/agp/amd_k7.o $(KERN_DIR)/agp/ati.o $(KERN_DIR)/agp/efficeon.o $(KERN_DIR)/agp/nvidia.o \
 	$(KERN_DIR)/agp/sworks.o
 endif
-ifneq ($(filter ppc ppc64,$(ARCH)),)
+ifneq ($(filter ppc ppc64 ppc64le,$(ARCH)),)
 KERN_OBJS += $(KERN_DIR)/agp/uninorth.o
 endif
 
