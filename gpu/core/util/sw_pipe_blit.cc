@@ -5,6 +5,7 @@
 #include "core/util/sw_pipe_priv.h"
 #include "core/util/sw_2d.h"
 #include "core/util/sw_2d_jit.h"
+#include "core/util/sw_pool.h"
 
 namespace gpu::sw {
 
@@ -294,29 +295,72 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     uint8_t tmp[16];
     const bool raw = dst.fmt == src.fmt && !linear && ns == 1;
     if (color && !raw && (!unpack || !pack_any(dst.fmt, probe, tmp))) return false;
-    // Fast path for unscaled, non-mirrored same-format raw color blits using SIMD MemCopy JIT,
-    // and scaled / format-converting color blits via sw2d::composite (4-core SMP + rivr JIT).
-    if (color && ns == 1 && !zlin && !pipe::fmt_is_integer(src.fmt) && !pipe::fmt_is_integer(dst.fmt)) {
-        if (raw && !scaled && !scaled_y && b.dst[2] > b.dst[0] && b.src[2] > b.src[0] &&
-            b.dst[3] > b.dst[1] && b.src[3] > b.src[1]) {
-            const int64_t sx0 = floor_i64(ax.at(x0)), sy0 = floor_i64(ay.at(y0));
-            const int32_t rw = x1 - x0, rh = y1 - y0;
-            if (rw > 0 && rh > 0 && sx0 >= 0 && sx0 + rw <= sw && sy0 >= 0 && sy0 + rh <= sh) {
-                const size_t row_bytes = size_t(rw) * dbpp;
-                if (row_bytes >= 64) {
-                    if (const sw2d::jit::CopyRowFn cfn = sw2d::jit::lookup_copy()) {
-                        const uint8_t* sbase = sb + uint64_t(sy0 + (wy0 - y0)) * src.pitch + uint64_t(sx0 + (wx0 - x0)) * sbpp;
-                        uint8_t* dbase = db + uint64_t(wy0) * dst.pitch + uint64_t(wx0) * dbpp;
-                        const bool back = dbase > sbase;
-                        for (int32_t i = 0; i < wy1 - wy0; ++i) {
-                            const int32_t r = back ? wy1 - wy0 - 1 - i : i;
-                            cfn(dbase + uint64_t(r) * dst.pitch, sbase + uint64_t(r) * src.pitch, size_t(wx1 - wx0) * dbpp);
-                        }
-                        return true;
-                    }
-                }
-            }
+    // Fast path for 1:1 unscaled, non-X-mirrored same-format raw color blits (including vertical flips for FBO <-> screen
+    // and glCopyTexSubImage2D), using JIT SIMD copy / memcpy and SMP for large disjoint blits.
+    if (color && raw && !zlin && !scaled && !scaled_y && (b.dst[2] > b.dst[0]) == (b.src[2] > b.src[0])) {
+        const int64_t sx_off = int64_t{b.src[0]} - int64_t{b.dst[0]};
+        int64_t cx0 = wx0, cx1 = wx1;
+        if (cx0 + sx_off < 0) cx0 = -sx_off;
+        if (cx1 + sx_off > sw) cx1 = int64_t{sw} - sx_off;
+        if (cx0 >= cx1) return true;
+        const bool y_flip = (b.dst[3] > b.dst[1]) != (b.src[3] > b.src[1]);
+        int64_t cy0 = wy0, cy1 = wy1, sy_start = 0, sy_min = 0;
+        if (!y_flip) {
+            const int64_t sy_off = int64_t{b.src[1]} - int64_t{b.dst[1]};
+            if (cy0 + sy_off < 0) cy0 = -sy_off;
+            if (cy1 + sy_off > sh) cy1 = int64_t{sh} - sy_off;
+            if (cy0 >= cy1) return true;
+            sy_start = sy_min = cy0 + sy_off;
+        } else {
+            const int64_t sy_sum = int64_t{b.src[1]} + int64_t{b.dst[1]} - 1;
+            if (cy0 < sy_sum - (sh - 1)) cy0 = sy_sum - (sh - 1);
+            if (cy1 > sy_sum + 1) cy1 = sy_sum + 1;
+            if (cy0 >= cy1) return true;
+            sy_start = sy_sum - cy0;
+            sy_min = sy_sum - (cy1 - 1);
         }
+        const uint32_t rw = static_cast<uint32_t>(cx1 - cx0), rh = static_cast<uint32_t>(cy1 - cy0);
+        const size_t row_bytes = size_t{rw} * dbpp;
+        const uint8_t* const smin = sb + uint64_t(sy_min) * src.pitch + uint64_t(cx0 + sx_off) * sbpp;
+        uint8_t* const dbase = db + uint64_t(cy0) * dst.pitch + uint64_t(cx0) * dbpp;
+        const uintptr_t d_lo = reinterpret_cast<uintptr_t>(dbase);
+        const uintptr_t d_hi = d_lo + uintptr_t(rh - 1) * dst.pitch + row_bytes;
+        const uintptr_t s_lo = reinterpret_cast<uintptr_t>(smin);
+        const uintptr_t s_hi = s_lo + uintptr_t(rh - 1) * src.pitch + row_bytes;
+        const bool disjoint = d_hi <= s_lo || s_hi <= d_lo;
+        if (disjoint) {
+            const sw2d::jit::CopyRowFn cfn = row_bytes >= 64 ? sw2d::jit::lookup_copy() : nullptr;
+            const uint8_t* const sbase = sb + uint64_t(sy_start) * src.pitch + uint64_t(cx0 + sx_off) * sbpp;
+            const int64_t s_step = y_flip ? -int64_t{src.pitch} : int64_t{src.pitch};
+            const int nt = (uint64_t{row_bytes} * rh >= 262144 && rh >= 32) ? sw_pool::ncpus() : 1;
+            auto copy_range = [&](uint32_t r0, uint32_t r1) {
+                for (uint32_t r = r0; r < r1; ++r) {
+                    uint8_t* dp = dbase + uint64_t{r} * dst.pitch;
+                    const uint8_t* sp = sbase + int64_t{r} * s_step;
+                    if (cfn) cfn(dp, sp, row_bytes);
+                    else __builtin_memcpy(dp, sp, row_bytes);
+                }
+            };
+            if (nt > 1) {
+                sw_pool::parallel(nt, [&](int tid) {
+                    copy_range((uint32_t(tid) * rh) / uint32_t(nt), (uint32_t(tid + 1) * rh) / uint32_t(nt));
+                });
+            } else {
+                copy_range(0, rh);
+            }
+            return true;
+        }
+        if (!y_flip && dst.pitch == src.pitch) {
+            const bool back = dbase > smin;
+            for (uint32_t i = 0; i < rh; ++i) {
+                const uint32_t r = back ? rh - 1 - i : i;
+                __builtin_memmove(dbase + uint64_t{r} * dst.pitch, smin + uint64_t{r} * src.pitch, row_bytes);
+            }
+            return true;
+        }
+    }
+    // Fast path for scaled / format-converting color blits via sw2d::composite (4-core SMP + rivr JIT).
+    if (color && ns == 1 && !zlin && !pipe::fmt_is_integer(src.fmt) && !pipe::fmt_is_integer(dst.fmt)) {
         auto to_fmt2d = [](PipeFmt f) -> abi::Fmt2d {
             switch (f) {
             case PipeFmt::kB8G8R8A8Unorm: return abi::Fmt2d::kArgb8888;

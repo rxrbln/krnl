@@ -346,6 +346,12 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
             ::Inst* vbc[4];
             for (int c = 0; c < 4; ++c) vbc[c] = vsplatF(bc[c]);
 
+            const bool needOneMinusSrcA = b.src_rgb == PipeBlendFactor::kOneMinusSrcAlpha ||
+                                          b.dst_rgb == PipeBlendFactor::kOneMinusSrcAlpha ||
+                                          b.src_a == PipeBlendFactor::kOneMinusSrcAlpha ||
+                                          b.dst_a == PipeBlendFactor::kOneMinusSrcAlpha;
+            ::Inst* vOneMinusSrcA = needOneMinusSrcA ? B.op2(::Op::FSub, IT_VF32, vf1, vs[3]) : nullptr;
+
             auto vbf = [&](PipeBlendFactor bf, int c) -> ::Inst* {
                 switch (bf) {
                 case PipeBlendFactor::kZero: return vf0;
@@ -355,7 +361,7 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
                 case PipeBlendFactor::kDstColor: return vd[c];
                 case PipeBlendFactor::kOneMinusDstColor: return B.op2(::Op::FSub, IT_VF32, vf1, vd[c]);
                 case PipeBlendFactor::kSrcAlpha: return vs[3];
-                case PipeBlendFactor::kOneMinusSrcAlpha: return B.op2(::Op::FSub, IT_VF32, vf1, vs[3]);
+                case PipeBlendFactor::kOneMinusSrcAlpha: return vOneMinusSrcA;
                 case PipeBlendFactor::kDstAlpha: return vd[3];
                 case PipeBlendFactor::kOneMinusDstAlpha: return B.op2(::Op::FSub, IT_VF32, vf1, vd[3]);
                 case PipeBlendFactor::kConstColor: return vbc[c];
@@ -374,19 +380,28 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
             ::Inst* vout[4];
             for (int c = 0; c < 4; ++c) {
                 const bool isA = c == 3;
-                ::Inst* sf = vbf(isA ? b.src_a : b.src_rgb, c);
-                ::Inst* df = vbf(isA ? b.dst_a : b.dst_rgb, c);
+                const PipeBlendFactor sfK = isA ? b.src_a : b.src_rgb;
+                const PipeBlendFactor dfK = isA ? b.dst_a : b.dst_rgb;
                 const PipeBlendEq eq = isA ? b.eq_a : b.eq_rgb;
-                if (eq == PipeBlendEq::kSubtract)
-                    vout[c] = B.op2(::Op::FSub, IT_VF32, B.op2(::Op::FMul, IT_VF32, vs[c], sf), B.op2(::Op::FMul, IT_VF32, vd[c], df));
-                else if (eq == PipeBlendEq::kReverseSubtract)
-                    vout[c] = B.op2(::Op::FSub, IT_VF32, B.op2(::Op::FMul, IT_VF32, vd[c], df), B.op2(::Op::FMul, IT_VF32, vs[c], sf));
-                else if (eq == PipeBlendEq::kMin)
+                if (eq == PipeBlendEq::kMin) {
                     vout[c] = B.op2(::Op::FMin, IT_VF32, vs[c], vd[c]);
-                else if (eq == PipeBlendEq::kMax)
+                } else if (eq == PipeBlendEq::kMax) {
                     vout[c] = B.op2(::Op::FMax, IT_VF32, vs[c], vd[c]);
-                else
-                    vout[c] = B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FMul, IT_VF32, vs[c], sf), B.op2(::Op::FMul, IT_VF32, vd[c], df));
+                } else {
+                    ::Inst* sTerm = sfK == PipeBlendFactor::kZero ? nullptr
+                                  : sfK == PipeBlendFactor::kOne  ? vs[c]
+                                                                  : B.op2(::Op::FMul, IT_VF32, vs[c], vbf(sfK, c));
+                    ::Inst* dTerm = dfK == PipeBlendFactor::kZero ? nullptr
+                                  : dfK == PipeBlendFactor::kOne  ? vd[c]
+                                                                  : B.op2(::Op::FMul, IT_VF32, vd[c], vbf(dfK, c));
+                    if (eq == PipeBlendEq::kSubtract)
+                        vout[c] = B.op2(::Op::FSub, IT_VF32, sTerm ? sTerm : vf0, dTerm ? dTerm : vf0);
+                    else if (eq == PipeBlendEq::kReverseSubtract)
+                        vout[c] = B.op2(::Op::FSub, IT_VF32, dTerm ? dTerm : vf0, sTerm ? sTerm : vf0);
+                    else if (!sTerm) vout[c] = dTerm ? dTerm : vf0;
+                    else if (!dTerm) vout[c] = sTerm;
+                    else vout[c] = B.op2(::Op::FAdd, IT_VF32, sTerm, dTerm);
+                }
             }
             for (int c = 0; c < 4; ++c) vs[c] = vclamp01(vout[c]);
         }
@@ -763,7 +778,7 @@ static bool emit_vfetch_ir(IRModule& M, const Target& T, PipeFmt fmt) {
     return true;
 }
 
-static bool emit_interp_ir(IRModule& M, const Target& T, uint32_t n_varyings, uint32_t np_mask) {
+static bool emit_interp_ir(IRModule& M, const Target& T, uint32_t n_varyings, uint32_t np_mask, bool affine) {
     const bool use_vec = (T.features & FT_VEC) && T.vec.width(IT_VF32) == 16;
 
     IRFunc* f = M.A.make<IRFunc>();
@@ -791,9 +806,12 @@ static bool emit_interp_ir(IRModule& M, const Target& T, uint32_t n_varyings, ui
     ::Inst* plBase = B.loadRaw(IT_W, sizeof(void*), B.ptrAdd(argsPtr, offsetof(InterpArgs, planes)));
     ::Inst* dstArr = B.loadRaw(IT_W, sizeof(void*), B.ptrAdd(argsPtr, offsetof(InterpArgs, dst_regs)));
     ::Inst* q0S = B.loadRaw(IT_F32, 4, B.ptrAdd(argsPtr, offsetof(InterpArgs, q0)));
-    ::Inst* q1S = B.loadRaw(IT_F32, 4, B.ptrAdd(argsPtr, offsetof(InterpArgs, q1)));
-    ::Inst* q2S = B.loadRaw(IT_F32, 4, B.ptrAdd(argsPtr, offsetof(InterpArgs, q2)));
+    ::Inst* q1S = affine ? nullptr : B.loadRaw(IT_F32, 4, B.ptrAdd(argsPtr, offsetof(InterpArgs, q1)));
+    ::Inst* q2S = affine ? nullptr : B.loadRaw(IT_F32, 4, B.ptrAdd(argsPtr, offsetof(InterpArgs, q2)));
     ::Inst* nWord = B.loadRaw(IT_W, 4, B.ptrAdd(argsPtr, offsetof(InterpArgs, n)));
+
+    const uint32_t all_np = n_varyings == 32 ? 0xffffffffu : (1u << n_varyings) - 1u;
+    const bool need_persp = !affine && ((np_mask & all_np) != all_np);
 
     ::Inst* gSlot = B.slot(4, 4);
     B.storeRaw(4, gSlot, B.c64(0));
@@ -823,18 +841,26 @@ static bool emit_interp_ir(IRModule& M, const Target& T, uint32_t n_varyings, ui
 
         ::Inst* b1 = vload(B.op2(::Op::Add, IT_W, b1Base, gOff16));
         ::Inst* b2 = vload(B.op2(::Op::Add, IT_W, b2Base, gOff16));
-        ::Inst* vOne = vsplat(B.cf32(1.0f));
-        ::Inst* l1 = B.op2(::Op::FMul, IT_VF32, b1, vsplat(q1S));
-        ::Inst* l2 = B.op2(::Op::FMul, IT_VF32, b2, vsplat(q2S));
-        ::Inst* b0 = B.op2(::Op::FSub, IT_VF32, B.op2(::Op::FSub, IT_VF32, vOne, b1), b2);
-        ::Inst* sum = B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FMul, IT_VF32, b0, vsplat(q0S)), l1), l2);
-        vstore(B.op2(::Op::Add, IT_W, wiBase, gOff16), sum);
-        ::Inst* is = B.op2(::Op::FDiv, IT_VF32, vOne, sum);
-        ::Inst* p1 = B.op2(::Op::FMul, IT_VF32, l1, is);
-        ::Inst* p2 = B.op2(::Op::FMul, IT_VF32, l2, is);
+        ::Inst* p1 = b1;
+        ::Inst* p2 = b2;
+        if (affine) {
+            vstore(B.op2(::Op::Add, IT_W, wiBase, gOff16), vsplat(q0S));
+        } else {
+            ::Inst* vOne = vsplat(B.cf32(1.0f));
+            ::Inst* l1 = B.op2(::Op::FMul, IT_VF32, b1, vsplat(q1S));
+            ::Inst* l2 = B.op2(::Op::FMul, IT_VF32, b2, vsplat(q2S));
+            ::Inst* b0 = B.op2(::Op::FSub, IT_VF32, B.op2(::Op::FSub, IT_VF32, vOne, b1), b2);
+            ::Inst* sum = B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FMul, IT_VF32, b0, vsplat(q0S)), l1), l2);
+            vstore(B.op2(::Op::Add, IT_W, wiBase, gOff16), sum);
+            if (need_persp) {
+                ::Inst* is = B.op2(::Op::FDiv, IT_VF32, vOne, sum);
+                p1 = B.op2(::Op::FMul, IT_VF32, l1, is);
+                p2 = B.op2(::Op::FMul, IT_VF32, l2, is);
+            }
+        }
 
         for (uint32_t v = 0; v < n_varyings; ++v) {
-            const bool np = (np_mask >> v & 1u) != 0;
+            const bool np = affine || ((np_mask >> v & 1u) != 0);
             ::Inst* w1 = np ? b1 : p1;
             ::Inst* w2 = np ? b2 : p2;
             ::Inst* regBase = B.op2(::Op::Add, IT_W, B.loadRaw(IT_W, sizeof(void*), B.ptrAdd(dstArr, v * sizeof(void*))), gOff64);
@@ -849,20 +875,28 @@ static bool emit_interp_ir(IRModule& M, const Target& T, uint32_t n_varyings, ui
             }
         }
     } else {
-        ::Inst* fOne = B.cf32(1.0f);
+        ::Inst* fOne = affine ? nullptr : B.cf32(1.0f);
         for (int l = 0; l < 4; ++l) {
             ::Inst* b1 = B.loadRaw(IT_F32, 4, B.ptrAdd(B.op2(::Op::Add, IT_W, b1Base, gOff16), l * 4));
             ::Inst* b2 = B.loadRaw(IT_F32, 4, B.ptrAdd(B.op2(::Op::Add, IT_W, b2Base, gOff16), l * 4));
-            ::Inst* l1 = B.op2(::Op::FMul, IT_F32, b1, q1S);
-            ::Inst* l2 = B.op2(::Op::FMul, IT_F32, b2, q2S);
-            ::Inst* b0 = B.op2(::Op::FSub, IT_F32, B.op2(::Op::FSub, IT_F32, fOne, b1), b2);
-            ::Inst* sum = B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, b0, q0S), l1), l2);
-            B.storeRaw(4, B.ptrAdd(B.op2(::Op::Add, IT_W, wiBase, gOff16), l * 4), sum);
-            ::Inst* is = B.op2(::Op::FDiv, IT_F32, fOne, sum);
-            ::Inst* p1 = B.op2(::Op::FMul, IT_F32, l1, is);
-            ::Inst* p2 = B.op2(::Op::FMul, IT_F32, l2, is);
+            ::Inst* p1 = b1;
+            ::Inst* p2 = b2;
+            if (affine) {
+                B.storeRaw(4, B.ptrAdd(B.op2(::Op::Add, IT_W, wiBase, gOff16), l * 4), q0S);
+            } else {
+                ::Inst* l1 = B.op2(::Op::FMul, IT_F32, b1, q1S);
+                ::Inst* l2 = B.op2(::Op::FMul, IT_F32, b2, q2S);
+                ::Inst* b0 = B.op2(::Op::FSub, IT_F32, B.op2(::Op::FSub, IT_F32, fOne, b1), b2);
+                ::Inst* sum = B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, b0, q0S), l1), l2);
+                B.storeRaw(4, B.ptrAdd(B.op2(::Op::Add, IT_W, wiBase, gOff16), l * 4), sum);
+                if (need_persp) {
+                    ::Inst* is = B.op2(::Op::FDiv, IT_F32, fOne, sum);
+                    p1 = B.op2(::Op::FMul, IT_F32, l1, is);
+                    p2 = B.op2(::Op::FMul, IT_F32, l2, is);
+                }
+            }
             for (uint32_t v = 0; v < n_varyings; ++v) {
-                const bool np = (np_mask >> v & 1u) != 0;
+                const bool np = affine || ((np_mask >> v & 1u) != 0);
                 ::Inst* w1 = np ? b1 : p1;
                 ::Inst* w2 = np ? b2 : p2;
                 ::Inst* regBase = B.op2(::Op::Add, IT_W, B.loadRaw(IT_W, sizeof(void*), B.ptrAdd(dstArr, v * sizeof(void*))), gOff64);
@@ -889,9 +923,10 @@ static bool emit_interp_ir(IRModule& M, const Target& T, uint32_t n_varyings, ui
 
 static bool emit_tex2d_ir(IRModule& M, const Target& T, PipeFmt fmt, bool linear, abi::PipeWrap ws, abi::PipeWrap wt,
                           bool rect) {
+    const bool isR8 = fmt == PipeFmt::kR8Unorm;
     int rShift = 0, bShift = 0;
     bool hasAlpha = true;
-    if (!supported_rt_fmt(fmt, rShift, bShift, hasAlpha)) return false;
+    if (!isR8 && !supported_rt_fmt(fmt, rShift, bShift, hasAlpha)) return false;
     if ((ws != abi::PipeWrap::kRepeat && ws != abi::PipeWrap::kClampToEdge) ||
         (wt != abi::PipeWrap::kRepeat && wt != abi::PipeWrap::kClampToEdge))
         return false;
@@ -923,6 +958,8 @@ static bool emit_tex2d_ir(IRModule& M, const Target& T, PipeFmt fmt, bool linear
     ::Inst* hF = B.i2f(hI);
     ::Inst* wM1 = B.op2(::Op::Sub, IT_W, wI, B.c64(1));
     ::Inst* hM1 = B.op2(::Op::Sub, IT_W, hI, B.c64(1));
+    ::Inst* fZero = isR8 ? B.cf32(0.0f) : nullptr;
+    ::Inst* fOne = isR8 ? B.cf32(1.0f) : nullptr;
 
     auto wrapCoord = [&](::Inst* i, ::Inst* n, ::Inst* nM1, abi::PipeWrap mode) -> ::Inst* {
         if (mode == abi::PipeWrap::kClampToEdge) {
@@ -938,6 +975,11 @@ static bool emit_tex2d_ir(IRModule& M, const Target& T, PipeFmt fmt, bool linear
         ::Inst* i = B.f2i(x);
         ::Inst* fi = B.i2f(i);
         return B.select(B.op2(::Op::FLt, IT_W, x, fi), B.op2(::Op::Sub, IT_W, i, B.c64(1)), i);
+    };
+
+    auto loadTexelR8 = [&](::Inst* tx, ::Inst* ty) -> ::Inst* {
+        ::Inst* addr = B.op2(::Op::Add, IT_W, base, B.op2(::Op::Add, IT_W, B.op2(::Op::Mul, IT_W, ty, pitch), tx));
+        return B.unpackUnorm8(B.loadRaw(IT_W, 1, addr), 0);
     };
 
     auto loadTexel = [&](::Inst* tx, ::Inst* ty, ::Inst* rgba[4]) {
@@ -960,7 +1002,12 @@ static bool emit_tex2d_ir(IRModule& M, const Target& T, PipeFmt fmt, bool linear
         if (!linear) {
             ::Inst* tx = wrapCoord(floorInt(u), wI, wM1, ws);
             ::Inst* ty = wrapCoord(floorInt(v), hI, hM1, wt);
-            loadTexel(tx, ty, out);
+            if (isR8) {
+                out[0] = loadTexelR8(tx, ty);
+                out[1] = fZero, out[2] = fZero, out[3] = fOne;
+            } else {
+                loadTexel(tx, ty, out);
+            }
         } else {
             ::Inst* us = B.op2(::Op::FSub, IT_F32, u, B.cf32(0.5f));
             ::Inst* vs = B.op2(::Op::FSub, IT_F32, v, B.cf32(0.5f));
@@ -974,19 +1021,30 @@ static bool emit_tex2d_ir(IRModule& M, const Target& T, PipeFmt fmt, bool linear
             ::Inst* x1 = wrapCoord(B.op2(::Op::Add, IT_W, i0, B.c64(1)), wI, wM1, ws);
             ::Inst* y0 = wrapCoord(j0, hI, hM1, wt);
             ::Inst* y1 = wrapCoord(B.op2(::Op::Add, IT_W, j0, B.c64(1)), hI, hM1, wt);
-            ::Inst *p00[4], *p10[4], *p01[4], *p11[4];
-            loadTexel(x0, y0, p00);
-            loadTexel(x1, y0, p10);
-            loadTexel(x0, y1, p01);
-            loadTexel(x1, y1, p11);
             ::Inst* w00 = B.op2(::Op::FMul, IT_F32, ia, ib);
             ::Inst* w10 = B.op2(::Op::FMul, IT_F32, a, ib);
             ::Inst* w01 = B.op2(::Op::FMul, IT_F32, ia, b);
             ::Inst* w11 = B.op2(::Op::FMul, IT_F32, a, b);
-            for (int c = 0; c < 4; ++c) {
-                ::Inst* s0 = B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, p00[c], w00), B.op2(::Op::FMul, IT_F32, p10[c], w10));
-                ::Inst* s1 = B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, p01[c], w01), B.op2(::Op::FMul, IT_F32, p11[c], w11));
-                out[c] = B.op2(::Op::FAdd, IT_F32, s0, s1);
+            if (isR8) {
+                ::Inst* r00 = loadTexelR8(x0, y0);
+                ::Inst* r10 = loadTexelR8(x1, y0);
+                ::Inst* r01 = loadTexelR8(x0, y1);
+                ::Inst* r11 = loadTexelR8(x1, y1);
+                ::Inst* s0 = B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, r00, w00), B.op2(::Op::FMul, IT_F32, r10, w10));
+                ::Inst* s1 = B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, r01, w01), B.op2(::Op::FMul, IT_F32, r11, w11));
+                out[0] = B.op2(::Op::FAdd, IT_F32, s0, s1);
+                out[1] = fZero, out[2] = fZero, out[3] = fOne;
+            } else {
+                ::Inst *p00[4], *p10[4], *p01[4], *p11[4];
+                loadTexel(x0, y0, p00);
+                loadTexel(x1, y0, p10);
+                loadTexel(x0, y1, p01);
+                loadTexel(x1, y1, p11);
+                for (int c = 0; c < 4; ++c) {
+                    ::Inst* s0 = B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, p00[c], w00), B.op2(::Op::FMul, IT_F32, p10[c], w10));
+                    ::Inst* s1 = B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, p01[c], w01), B.op2(::Op::FMul, IT_F32, p11[c], w11));
+                    out[c] = B.op2(::Op::FAdd, IT_F32, s0, s1);
+                }
             }
         }
         for (int c = 0; c < 4; ++c) B.storeRaw(4, B.ptrAdd(outPtr, c * 16 + l * 4), out[c]);
@@ -1101,6 +1159,11 @@ static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pi
         ::Inst* vs1[4] = {};
         if (needSrc1)
             for (int c = 0; c < 4; ++c) vs1[c] = vclamp01(vloadF(B.ptrAdd(src1Ptr, c * 16)));
+        const bool needOneMinusSrcA = b.src_rgb == PipeBlendFactor::kOneMinusSrcAlpha ||
+                                      b.dst_rgb == PipeBlendFactor::kOneMinusSrcAlpha ||
+                                      b.src_a == PipeBlendFactor::kOneMinusSrcAlpha ||
+                                      b.dst_a == PipeBlendFactor::kOneMinusSrcAlpha;
+        ::Inst* vOneMinusSrcA = needOneMinusSrcA ? B.op2(::Op::FSub, IT_VF32, vf1, vs[3]) : nullptr;
         auto vbf = [&](PipeBlendFactor bf, int c) -> ::Inst* {
             switch (bf) {
             case PipeBlendFactor::kZero: return vf0;
@@ -1110,7 +1173,7 @@ static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pi
             case PipeBlendFactor::kDstColor: return vd[c];
             case PipeBlendFactor::kOneMinusDstColor: return B.op2(::Op::FSub, IT_VF32, vf1, vd[c]);
             case PipeBlendFactor::kSrcAlpha: return vs[3];
-            case PipeBlendFactor::kOneMinusSrcAlpha: return B.op2(::Op::FSub, IT_VF32, vf1, vs[3]);
+            case PipeBlendFactor::kOneMinusSrcAlpha: return vOneMinusSrcA;
             case PipeBlendFactor::kDstAlpha: return vd[3];
             case PipeBlendFactor::kOneMinusDstAlpha: return B.op2(::Op::FSub, IT_VF32, vf1, vd[3]);
             case PipeBlendFactor::kConstColor: return vbc[c];
@@ -1129,16 +1192,28 @@ static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pi
         ::Inst* vout[4];
         for (int c = 0; c < 4; ++c) {
             const bool isA = c == 3;
-            ::Inst* sf = vbf(isA ? b.src_a : b.src_rgb, c);
-            ::Inst* df = vbf(isA ? b.dst_a : b.dst_rgb, c);
+            const PipeBlendFactor sfK = isA ? b.src_a : b.src_rgb;
+            const PipeBlendFactor dfK = isA ? b.dst_a : b.dst_rgb;
             const PipeBlendEq eq = isA ? b.eq_a : b.eq_rgb;
-            if (eq == PipeBlendEq::kSubtract)
-                vout[c] = B.op2(::Op::FSub, IT_VF32, B.op2(::Op::FMul, IT_VF32, vs[c], sf), B.op2(::Op::FMul, IT_VF32, vd[c], df));
-            else if (eq == PipeBlendEq::kReverseSubtract)
-                vout[c] = B.op2(::Op::FSub, IT_VF32, B.op2(::Op::FMul, IT_VF32, vd[c], df), B.op2(::Op::FMul, IT_VF32, vs[c], sf));
-            else if (eq == PipeBlendEq::kMin) vout[c] = B.op2(::Op::FMin, IT_VF32, vs[c], vd[c]);
-            else if (eq == PipeBlendEq::kMax) vout[c] = B.op2(::Op::FMax, IT_VF32, vs[c], vd[c]);
-            else vout[c] = B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FMul, IT_VF32, vs[c], sf), B.op2(::Op::FMul, IT_VF32, vd[c], df));
+            if (eq == PipeBlendEq::kMin) {
+                vout[c] = B.op2(::Op::FMin, IT_VF32, vs[c], vd[c]);
+            } else if (eq == PipeBlendEq::kMax) {
+                vout[c] = B.op2(::Op::FMax, IT_VF32, vs[c], vd[c]);
+            } else {
+                ::Inst* sTerm = sfK == PipeBlendFactor::kZero ? nullptr
+                              : sfK == PipeBlendFactor::kOne  ? vs[c]
+                                                              : B.op2(::Op::FMul, IT_VF32, vs[c], vbf(sfK, c));
+                ::Inst* dTerm = dfK == PipeBlendFactor::kZero ? nullptr
+                              : dfK == PipeBlendFactor::kOne  ? vd[c]
+                                                              : B.op2(::Op::FMul, IT_VF32, vd[c], vbf(dfK, c));
+                if (eq == PipeBlendEq::kSubtract)
+                    vout[c] = B.op2(::Op::FSub, IT_VF32, sTerm ? sTerm : vf0, dTerm ? dTerm : vf0);
+                else if (eq == PipeBlendEq::kReverseSubtract)
+                    vout[c] = B.op2(::Op::FSub, IT_VF32, dTerm ? dTerm : vf0, sTerm ? sTerm : vf0);
+                else if (!sTerm) vout[c] = dTerm ? dTerm : vf0;
+                else if (!dTerm) vout[c] = sTerm;
+                else vout[c] = B.op2(::Op::FAdd, IT_VF32, sTerm, dTerm);
+            }
         }
         for (int c = 0; c < 4; ++c) vs[c] = vclamp01(vout[c]);
     }
@@ -1243,17 +1318,17 @@ DsFn lookup_ds(PipeFmt fmt, PipeCompare zfunc, bool write) {
                             [&](IRModule& M, const Target& T) { return emit_ds_ir(M, T, fmt, zfunc, write); });
 }
 
-InterpFn lookup_interp(uint32_t n_varyings, uint32_t np_mask) {
+InterpFn lookup_interp(uint32_t n_varyings, uint32_t np_mask, bool affine) {
     if (!n_varyings || n_varyings > 32) return nullptr;
-    const uint64_t key = (uint64_t{n_varyings} << 32) | uint64_t{np_mask} | (1ull << 63);
+    const uint64_t key = (uint64_t{n_varyings} << 32) | uint64_t{np_mask} | (uint64_t{affine ? 1u : 0u} << 62) | (1ull << 63);
     return cached_jit<InterpFn>(gInterpCache, key, "sw_interp_batch",
-                                [&](IRModule& M, const Target& T) { return emit_interp_ir(M, T, n_varyings, np_mask); });
+                                [&](IRModule& M, const Target& T) { return emit_interp_ir(M, T, n_varyings, np_mask, affine); });
 }
 
 Tex2dFn lookup_tex2d(PipeFmt fmt, bool linear, abi::PipeWrap ws, abi::PipeWrap wt, bool rect) {
     int rShift = 0, bShift = 0;
     bool hasAlpha = true;
-    if (!supported_rt_fmt(fmt, rShift, bShift, hasAlpha)) return nullptr;
+    if (fmt != PipeFmt::kR8Unorm && !supported_rt_fmt(fmt, rShift, bShift, hasAlpha)) return nullptr;
     if ((ws != abi::PipeWrap::kRepeat && ws != abi::PipeWrap::kClampToEdge) ||
         (wt != abi::PipeWrap::kRepeat && wt != abi::PipeWrap::kClampToEdge))
         return nullptr;

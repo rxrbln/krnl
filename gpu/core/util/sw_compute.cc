@@ -185,6 +185,86 @@ bool dispatch(Run& r, const ip::Program* prog, const pipe::State& st, const uint
     }
     const uint32_t* ls = inf.local_size;
     const uint32_t threads = ls[0] * ls[1] * ls[2], groups = (threads + ip::kLanes - 1) / ip::kLanes;
+    auto lanes = [&](uint32_t g) {
+        const uint32_t left = threads - g * ip::kLanes;
+        return left >= ip::kLanes ? ip::kAllLanes : (1u << left) - 1;
+    };
+    const uint64_t total_wg = uint64_t{ng[0]} * ng[1] * ng[2];
+    const int nt = total_wg >= 4 ? sw_pool::ncpus() : 1;
+    if (nt > 1) {
+        std::atomic<bool> failed{false};
+        sw_pool::parallel(nt, [&](int tid) {
+            const uint64_t w0 = (uint64_t(tid) * total_wg) / uint64_t(nt);
+            const uint64_t w1 = (uint64_t(tid + 1) * total_wg) / uint64_t(nt);
+            if (w0 >= w1) return;
+            ip::Machine wm;
+            Vec<uint8_t> wshared, wdone;
+            Vec<ip::Machine::Context*> wctx;
+            struct CtxGuard {
+                Vec<ip::Machine::Context*>& v;
+                ~CtxGuard() {
+                    for (ip::Machine::Context* c : v) gpu::destroy(c);
+                }
+            } const guard{wctx};
+            if (!wm.clone_from(m) || !wshared.resize(inf.shared_bytes)) {
+                failed.store(true, std::memory_order_relaxed);
+                return;
+            }
+            StageMem wcs = r.cs;
+            wcs.shared = {wshared.data(), inf.shared_bytes};
+            wcs.m = &wm;
+            wm.set_mem(mem_access, &wcs);
+            if (inf.barrier) {
+                if (!wdone.resize(groups)) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                while (wctx.size() < groups) {
+                    ip::Machine::Context* c = gpu::make<ip::Machine::Context>();
+                    if (!c || !wctx.push(c) || !wm.fork(*c)) {
+                        if (wctx.empty() || wctx.back() != c) gpu::destroy(c);
+                        failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            }
+            const uint64_t nxy = uint64_t{ng[0]} * ng[1];
+            for (uint64_t wi = w0; wi < w1; ++wi) {
+                const uint32_t g3[3] = {
+                    static_cast<uint32_t>(wi % ng[0]),
+                    static_cast<uint32_t>((wi / ng[0]) % ng[1]),
+                    static_cast<uint32_t>(wi / nxy),
+                };
+                if (inf.shared_bytes) __builtin_memset(wshared.data(), 0, inf.shared_bytes);
+                if (!inf.barrier) {
+                    for (uint32_t g = 0; g < groups; ++g) {
+                        set_inputs(wm, in, ls, g3, ng, g * ip::kLanes, threads);
+                        wm.run(lanes(g), false);
+                    }
+                    continue;
+                }
+                bool left = true;
+                for (uint32_t g = 0; g < groups; ++g) {
+                    wm.swap(*wctx[g]);
+                    set_inputs(wm, in, ls, g3, ng, g * ip::kLanes, threads);
+                    wm.start(lanes(g), false, true);
+                    wdone[g] = wm.resume();
+                    wm.swap(*wctx[g]);
+                }
+                while (left) {
+                    left = false;
+                    for (uint32_t g = 0; g < groups; ++g) {
+                        if (wdone[g]) continue;
+                        wm.swap(*wctx[g]);
+                        wdone[g] = wm.resume();
+                        wm.swap(*wctx[g]);
+                        left |= !wdone[g];
+                    }
+                }
+            }
+        });
+        return !failed.load(std::memory_order_relaxed);
+    }
     if (!r.shared.resize(inf.shared_bytes)) return false;
     r.cs.shared = {r.shared.data(), inf.shared_bytes};
     if (inf.barrier) {
@@ -198,45 +278,11 @@ bool dispatch(Run& r, const ip::Program* prog, const pipe::State& st, const uint
             if (!m.fork(*c)) return false;
         }
     }
-    auto lanes = [&](uint32_t g) {
-        const uint32_t left = threads - g * ip::kLanes;
-        return left >= ip::kLanes ? ip::kAllLanes : (1u << left) - 1;
-    };
-    const uint64_t total_wg = uint64_t{ng[0]} * ng[1] * ng[2];
-    const int nt = (!inf.barrier && total_wg >= 4) ? sw_pool::ncpus() : 1;
-    if (nt > 1) {
-        sw_pool::parallel(nt, [&](int tid) {
-            const uint64_t w0 = (uint64_t(tid) * total_wg) / uint64_t(nt);
-            const uint64_t w1 = (uint64_t(tid + 1) * total_wg) / uint64_t(nt);
-            if (w0 >= w1) return;
-            ip::Machine wm;
-            Vec<uint8_t> wshared;
-            if (!wm.clone_from(m) || !wshared.resize(inf.shared_bytes)) return;
-            StageMem wcs = r.cs;
-            wcs.shared = {wshared.data(), inf.shared_bytes};
-            wcs.m = &wm;
-            wm.set_mem(mem_access, &wcs);
-            const uint64_t nxy = uint64_t{ng[0]} * ng[1];
-            for (uint64_t wi = w0; wi < w1; ++wi) {
-                const uint32_t g3[3] = {
-                    static_cast<uint32_t>(wi % ng[0]),
-                    static_cast<uint32_t>((wi / ng[0]) % ng[1]),
-                    static_cast<uint32_t>(wi / nxy),
-                };
-                for (uint8_t& b : wshared) b = 0;
-                for (uint32_t g = 0; g < groups; ++g) {
-                    set_inputs(wm, in, ls, g3, ng, g * ip::kLanes, threads);
-                    wm.run(lanes(g), false);
-                }
-            }
-        });
-        return true;
-    }
     uint32_t g3[3];
     for (g3[2] = 0; g3[2] < ng[2]; ++g3[2])
         for (g3[1] = 0; g3[1] < ng[1]; ++g3[1])
             for (g3[0] = 0; g3[0] < ng[0]; ++g3[0]) {
-                for (uint8_t& b : r.shared) b = 0;
+                if (inf.shared_bytes) __builtin_memset(r.shared.data(), 0, inf.shared_bytes);
                 if (!inf.barrier) {
                     for (uint32_t g = 0; g < groups; ++g) {
                         set_inputs(m, in, ls, g3, ng, g * ip::kLanes, threads);
@@ -291,17 +337,48 @@ void mem_access(void* user, const ip::MemReq& q) {
     ip::Reg& d = *q.dst;
     const ip::Reg& a = *q.src[0];
     const ip::Reg& s = *q.src[1];
-    // Fast path for 2D RGBA8/BGRA8 storage image writes (common post-processing & compute output).
+    // Fast paths for 2D RGBA8/BGRA8/R8 storage image loads and writes (filters, blur, YUV->RGB compute).
+    if (q.op == Op::kLdImg && q.target == TexTarget::k2D) {
+        const ImgUnit& u = cs.img[q.unit];
+        if (u.ok && (u.fmt == PipeFmt::kR8G8B8A8Unorm || u.fmt == PipeFmt::kB8G8R8A8Unorm)) {
+            const bool bgra = u.fmt == PipeFmt::kB8G8R8A8Unorm;
+            for (uint32_t l = 0; l < ip::kLanes; ++l) {
+                if (!(q.lanes >> l & 1)) continue;
+                const uint32_t x = a.v[0][l], y = a.v[1][l];
+                if (x < u.w && y < u.h) {
+                    const uint8_t* p = u.base + uint64_t{y} * u.pitch + uint64_t{x} * 4u;
+                    d.v[0][l] = fmath::bits(un8(bgra ? p[2] : p[0]));
+                    d.v[1][l] = fmath::bits(un8(p[1]));
+                    d.v[2][l] = fmath::bits(un8(bgra ? p[0] : p[2]));
+                    d.v[3][l] = fmath::bits(un8(p[3]));
+                } else {
+                    d.v[0][l] = d.v[1][l] = d.v[2][l] = d.v[3][l] = 0u;
+                }
+            }
+            return;
+        }
+        if (u.ok && u.fmt == PipeFmt::kR8Unorm) {
+            const uint32_t one = fmath::bits(1.0f);
+            for (uint32_t l = 0; l < ip::kLanes; ++l) {
+                if (!(q.lanes >> l & 1)) continue;
+                const uint32_t x = a.v[0][l], y = a.v[1][l];
+                d.v[0][l] = (x < u.w && y < u.h) ? fmath::bits(un8(u.base[uint64_t{y} * u.pitch + x])) : 0u;
+                d.v[1][l] = d.v[2][l] = 0u;
+                d.v[3][l] = one;
+            }
+            return;
+        }
+    }
     if (q.op == Op::kStImg && q.target == TexTarget::k2D) {
         const ImgUnit& u = cs.img[q.unit];
+        auto to_u8 = [](uint32_t bits) -> uint8_t {
+            float v = fmath::from_bits(bits);
+            v = v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f;
+            return static_cast<uint8_t>(v * 255.0f + 0.5f);
+        };
         if (u.ok && (u.fmt == PipeFmt::kR8G8B8A8Unorm || u.fmt == PipeFmt::kB8G8R8A8Unorm)) {
             const uint32_t active = q.lanes & writers;
             const bool bgra = u.fmt == PipeFmt::kB8G8R8A8Unorm;
-            auto to_u8 = [](uint32_t bits) -> uint8_t {
-                float v = fmath::from_bits(bits);
-                v = v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f;
-                return static_cast<uint8_t>(v * 255.0f + 0.5f);
-            };
             for (uint32_t l = 0; l < ip::kLanes; ++l) {
                 if (!(active >> l & 1)) continue;
                 const uint32_t x = a.v[0][l], y = a.v[1][l];
@@ -312,6 +389,16 @@ void mem_access(void* user, const ip::MemReq& q) {
                 p[1] = g;
                 p[2] = bgra ? r : b;
                 p[3] = al;
+            }
+            return;
+        }
+        if (u.ok && u.fmt == PipeFmt::kR8Unorm) {
+            const uint32_t active = q.lanes & writers;
+            for (uint32_t l = 0; l < ip::kLanes; ++l) {
+                if (!(active >> l & 1)) continue;
+                const uint32_t x = a.v[0][l], y = a.v[1][l];
+                if (x >= u.w || y >= u.h) continue;
+                u.base[uint64_t{y} * u.pitch + x] = to_u8(s.v[0][l]);
             }
             return;
         }

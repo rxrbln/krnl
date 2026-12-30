@@ -663,7 +663,7 @@ static CfShape cf_shape(const Module& m) {
     return s;
 }
 
-static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround, bool has_fmm_num, bool is64, const Module& m,
+static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround, bool has_fmm_num, bool has_vshuffle, bool is64, const Module& m,
                         const uint32_t* cb_bases, const uint16_t* cb_bindings, const uint32_t* cb_vec4s,
                         uint32_t cb_count, uint32_t vertices, const HelperIds& H) {
     if (m.code.size() > kMaxCode) return false;
@@ -1441,13 +1441,54 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
             case gpu::shader::Op::kDdx:
             case gpu::shader::Op::kDdy: {
                 writeF = true;
-                const u32 fn = in.op == gpu::shader::Op::kDdx ? H.ddx4 : H.ddy4;
-                for (uint32_t c = 0; c < 4; ++c)
-                    if (dm >> c & 1) {
-                        B.storeF(scratchA, fetchF(in.src[0], c, mods));
-                        B.callN(fn, {scratchR, scratchA, quadWord});
-                        resF[c] = B.loadF(scratchR);
-                    }
+                const bool is_x = in.op == gpu::shader::Op::kDdx;
+                if (has_vshuffle) {
+                    auto vshuf = [&](::Inst* v, i64 imm8) -> ::Inst* {
+                        ::Inst* sh = f->newInst(::Op::VShuffle, IT_V32, B.bb, IRFunc::zeroLoc, v);
+                        sh->imm = imm8;
+                        return B.add(sh);
+                    };
+                    ::Inst* qmS = B.op2(::Op::Sub, IT_W, B.c64(0), B.op2(::Op::Ne, IT_W, quadWord, B.c64(0)));
+                    const Lane4 qMask = B.splatI(qmS);
+                    const i64 hiImm = is_x ? 0xF5 : 0xEE;
+                    const i64 loImm = is_x ? 0xA0 : 0x44;
+                    for (uint32_t c = 0; c < 4; ++c)
+                        if (dm >> c & 1) {
+                            ::Inst* vI = B.f2iBits(fetchF(in.src[0], c, mods)).v[0];
+                            ::Inst* hi = B.op1(::Op::Bitcast, IT_VF32, vshuf(vI, hiImm));
+                            ::Inst* lo = B.op1(::Op::Bitcast, IT_VF32, vshuf(vI, loImm));
+                            Lane4 d;
+                            d.v[0] = B.op2(::Op::FSub, IT_VF32, hi, lo);
+                            resF[c] = B.i2fBits(B.selectI(qMask, B.f2iBits(d), getViZero()));
+                        }
+                } else if (!use_vec) {
+                    ::Inst* qmS = B.op2(::Op::And, IT_W, B.op2(::Op::Sub, IT_W, B.c64(0), B.op2(::Op::Ne, IT_W, quadWord, B.c64(0))),
+                                        B.c64(static_cast<i64>(0xffffffffu)));
+                    const Lane4 qMask = B.splatI(qmS);
+                    for (uint32_t c = 0; c < 4; ++c)
+                        if (dm >> c & 1) {
+                            const Lane4 x = fetchF(in.src[0], c, mods);
+                            Lane4 d;
+                            if (is_x) {
+                                ::Inst* d0 = B.op2(::Op::FSub, IT_F32, x.v[1], x.v[0]);
+                                ::Inst* d1 = B.op2(::Op::FSub, IT_F32, x.v[3], x.v[2]);
+                                d.v[0] = d0, d.v[1] = d0, d.v[2] = d1, d.v[3] = d1;
+                            } else {
+                                ::Inst* d0 = B.op2(::Op::FSub, IT_F32, x.v[2], x.v[0]);
+                                ::Inst* d1 = B.op2(::Op::FSub, IT_F32, x.v[3], x.v[1]);
+                                d.v[0] = d0, d.v[1] = d1, d.v[2] = d0, d.v[3] = d1;
+                            }
+                            resF[c] = B.i2fBits(B.selectI(qMask, B.f2iBits(d), getViZero()));
+                        }
+                } else {
+                    const u32 fn = is_x ? H.ddx4 : H.ddy4;
+                    for (uint32_t c = 0; c < 4; ++c)
+                        if (dm >> c & 1) {
+                            B.storeF(scratchA, fetchF(in.src[0], c, mods));
+                            B.callN(fn, {scratchR, scratchA, quadWord});
+                            resF[c] = B.loadF(scratchR);
+                        }
+                }
                 break;
             }
 
@@ -2161,7 +2202,12 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
     H.store_rel = declExt(M, "gpu_jit_store_rel", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W, IT_W, IT_W, IT_W})->index;
 
     const bool is64 = T->wordBits() == 64;
-    if (!emit_shader(M, use_vec, T->vec.partial, has_fround, has_fmm_num, is64, m, cb_bases, cb_bindings, cb_vec4s, cb_count, vertices, H)) return nullptr;
+#if defined(__x86_64__) || defined(__i386__)
+    const bool has_vshuffle = use_vec;
+#else
+    const bool has_vshuffle = false;
+#endif
+    if (!emit_shader(M, use_vec, T->vec.partial, has_fround, has_fmm_num, has_vshuffle, is64, m, cb_bases, cb_bindings, cb_vec4s, cb_count, vertices, H)) return nullptr;
 
     ::Vec<JitSym> hostSyms;
     auto regSym = [&](const char* name, void* addr) { hostSyms.push(JitSym{name, addr}); };

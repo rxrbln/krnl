@@ -44,23 +44,33 @@ bool one_buf(GLuint buf, Bufs& b) {
 void blend_func(Bufs b, GLenum src, GLenum dst, GLenum src_a, GLenum dst_a) {
     if (!valid_factor(src, false) || !valid_factor(dst, true) || !valid_factor(src_a, false) || !valid_factor(dst_a, true))
         return set_err(GL_INVALID_ENUM);
-    state_changed(kSgFrag);
     GlContext& g = ctx();
+    bool same = true;
+    for (uint32_t i = b.first; i < b.end; ++i)
+        same = same && g.blend[i].src_rgb == src && g.blend[i].dst_rgb == dst && g.blend[i].src_a == src_a && g.blend[i].dst_a == dst_a;
+    if (same) return;
+    state_changed(kSgFrag);
     for (uint32_t i = b.first; i < b.end; ++i)
         g.blend[i].src_rgb = src, g.blend[i].dst_rgb = dst, g.blend[i].src_a = src_a, g.blend[i].dst_a = dst_a;
 }
 
 void blend_equation(Bufs b, GLenum rgb, GLenum alpha) {
     if (!valid_equation(rgb) || !valid_equation(alpha)) return set_err(GL_INVALID_ENUM);
-    state_changed(kSgFrag);
     GlContext& g = ctx();
+    bool same = true;
+    for (uint32_t i = b.first; i < b.end; ++i) same = same && g.blend[i].eq == rgb && g.blend[i].eq_alpha == alpha;
+    if (same) return;
+    state_changed(kSgFrag);
     for (uint32_t i = b.first; i < b.end; ++i) g.blend[i].eq = rgb, g.blend[i].eq_alpha = alpha;
 }
 
 void write_mask(Bufs b, GLboolean r, GLboolean gr, GLboolean bl, GLboolean a) {
-    state_changed(kSgFrag);
     GlContext& g = ctx();
     const uint8_t m = static_cast<uint8_t>((r ? 1u : 0u) | (gr ? 2u : 0u) | (bl ? 4u : 0u) | (a ? 8u : 0u));
+    bool same = true;
+    for (uint32_t i = b.first; i < b.end; ++i) same = same && g.blend[i].mask == m;
+    if (same) return;
+    state_changed(kSgFrag);
     for (uint32_t i = b.first; i < b.end; ++i) g.blend[i].mask = m;
     fb_color_write();
 }
@@ -174,9 +184,11 @@ void glBlendEquationSeparateiARB(GLuint buf, GLenum rgb, GLenum alpha) {
 
 void glBlendColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a) {
     if (gl_compile([=] { glBlendColor(r, g, b, a); })) return;
-    state_changed(kSgFrag);
     const float c[4] = {r, g, b, a};
-    for (int i = 0; i < 4; ++i) ctx().blend_color[i] = c[i]; // clamped when used with fixed-point buffers
+    GlContext& gc = ctx();
+    if (!__builtin_memcmp(gc.blend_color, c, sizeof(c))) return;
+    state_changed(kSgFrag);
+    for (int i = 0; i < 4; ++i) gc.blend_color[i] = c[i]; // clamped when used with fixed-point buffers
 }
 
 void glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {

@@ -17,10 +17,10 @@ RtGroupFn lookup_rt_group(PipeFmt fmt, const pipe::Blend& b, bool full);
 // Specialized native DsFn for Z32Float / Z24UnormS8Uint / Z16Unorm depth-only targets.
 DsFn lookup_ds(PipeFmt fmt, PipeCompare zfunc, bool write);
 
-// Native JIT 4-lane perspective varying interpolation across n quad groups (1..4).
-InterpFn lookup_interp(uint32_t n_varyings, uint32_t np_mask);
+// Native JIT 4-lane perspective (or 2D affine) varying interpolation across n quad groups (1..4).
+InterpFn lookup_interp(uint32_t n_varyings, uint32_t np_mask, bool affine = false);
 
-// Native JIT 4-lane 2D RGBA8/BGRA8 nearest/bilinear texture sampler.
+// Native JIT 4-lane 2D RGBA8/BGRA8/R8 nearest/bilinear texture sampler.
 struct Tex2dArgs {
     const uint8_t* base;
     uint32_t w, h, pitch;

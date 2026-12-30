@@ -257,6 +257,7 @@ struct Ctx {
     bool fs_all = false; // the lanes of a quad run together
     bool fs_pass = false; // the outputs are inputs as they are
     InterpFn interp_fn = nullptr;
+    InterpFn interp_fn_affine = nullptr;
     uint32_t interp_nv = 0;
     uint32_t interp_reg[32] = {};
     bool has_special_fins = false; // kFsFragCoord / kFsHelper / kFsPointCoord present in fins

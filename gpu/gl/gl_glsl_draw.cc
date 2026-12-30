@@ -1499,8 +1499,16 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
     const abi::PipeFmt sf = dst == t.pipe_handle ? t.pipe_fmt : tex_pipe_fmt(t);
     if (dst == t.pipe_handle) dst_level += t.view_level, z += t.view_layer;
     const uint32_t tb = texel_bytes(sf), row_bytes = w * tb;
+    const bool plain_u8 = !depth_base(t.base_fmt) && px_plain() && !hw_fixed(g) && type == GL_UNSIGNED_BYTE;
+    const bool direct_copy = plain_u8 &&
+        ((sf == abi::PipeFmt::kR8Unorm && (format == GL_RED || format == GL_LUMINANCE)) ||
+         (sf == abi::PipeFmt::kR8G8Unorm && format == GL_RG) ||
+         (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ &&
+          (((sf == abi::PipeFmt::kR8G8B8A8Unorm || sf == abi::PipeFmt::kR8G8B8A8Srgb) &&
+            format == GL_RGBA && t.base_fmt == GL_RGBA) ||
+           ((sf == kColorFmt || sf == kSrgbFmt) && format == GL_BGRA && t.base_fmt == GL_RGBA))));
     Vec<uint32_t> texels; // a row before its components are dropped
-    if (sf != zf && !texels.resize(size_t{w} * fmt_words(zf))) return set_err(GL_OUT_OF_MEMORY);
+    if (!direct_copy && sf != zf && !texels.resize(size_t{w} * fmt_words(zf))) return set_err(GL_OUT_OF_MEMORY);
     const uint64_t total = uint64_t{row_bytes} * h * d;
     Bulk bk(total);
     const bool bulk = total > kCsPayload && row_bytes <= kMaxCmdPayload && bk.ready();
@@ -1518,6 +1526,18 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
                 auto* buf = reinterpret_cast<uint32_t*>(bulk ? bk.push(GpuCmdOp::kTexWrite, a, 7, nr * nc * tb)
                                                              : push_payload(GpuCmdOp::kTexWrite, a, 7, nr * nc * tb));
                 if (!buf) return set_err(GL_OUT_OF_MEMORY);
+                if (direct_copy) {
+                    const size_t chunk_row = size_t{nc} * tb;
+                    const uint8_t* sp = img + (skip_y + r0) * row_stride + (skip_x + c0) * src_bpp;
+                    auto* dp = reinterpret_cast<uint8_t*>(buf);
+                    if (row_stride == chunk_row) {
+                        __builtin_memcpy(dp, sp, size_t{nr} * chunk_row);
+                    } else {
+                        for (uint32_t r = 0; r < nr; ++r)
+                            __builtin_memcpy(dp + size_t{r} * chunk_row, sp + size_t{r} * row_stride, chunk_row);
+                    }
+                    continue;
+                }
                 for (uint32_t r = 0; r < nr; ++r)
                     store_texels(t, zf, sf, format, type, img + (skip_y + r0 + r) * row_stride + (skip_x + c0) * src_bpp, nc,
                                  texels.data(), reinterpret_cast<uint8_t*>(buf) + size_t{r} * nc * tb);

@@ -877,6 +877,20 @@ void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov
         return;
     const PipePolyMode mode = front ? st->rs.poly_front : st->rs.poly_back;
     if (!area && mode == PipePolyMode::kFill) return;
+    // Early scissor/viewport bounding-box rejection before polygon offset and triangle fan setup.
+    if (mode == PipePolyMode::kFill && !batch) {
+        const Rect32& rc = views[cur_view].tri;
+        int32_t minx = X[0], maxx = X[0], miny = Y[0], maxy = Y[0];
+        for (uint32_t i = 1; i < n; ++i) {
+            if (X[i] < minx) minx = X[i];
+            if (X[i] > maxx) maxx = X[i];
+            if (Y[i] < miny) miny = Y[i];
+            if (Y[i] > maxy) maxy = Y[i];
+        }
+        const int32_t px0 = (minx - kHalf + kSub - 1) >> kSubBits, px1 = (maxx - kHalf) >> kSubBits;
+        const int32_t py0 = (miny - kHalf + kSub - 1) >> kSubBits, py1 = (maxy - kHalf) >> kSubBits;
+        if (px1 < rc.x0 || px0 >= rc.x1 || py1 < rc.y0 || py0 >= rc.y1 || px0 > px1 || py0 > py1) return;
+    }
     const uint32_t oflag = mode == PipePolyMode::kFill   ? abi::kPipeRsOffsetFill
                            : mode == PipePolyMode::kLine ? abi::kPipeRsOffsetLine
                                                          : abi::kPipeRsOffsetPoint;

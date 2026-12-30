@@ -805,6 +805,28 @@ void px_texels(GLenum format, GLenum type, const uint8_t* src, uint32_t n, GLenu
             out[i] = texel_base(src[ri], src[1], src[2u - ri], rgba ? src[3] : 255u, base, ff);
         return;
     }
+    if (ident && type == GL_UNSIGNED_BYTE) {
+        if (format == GL_RED) {
+            for (uint32_t i = 0; i < n; ++i) out[i] = texel_base(src[i], 0u, 0u, 255u, base, ff);
+            return;
+        }
+        if (format == GL_LUMINANCE) {
+            for (uint32_t i = 0; i < n; ++i) out[i] = texel_base(src[i], src[i], src[i], 255u, base, ff);
+            return;
+        }
+        if (format == GL_ALPHA) {
+            for (uint32_t i = 0; i < n; ++i) out[i] = texel_base(0u, 0u, 0u, src[i], base, ff);
+            return;
+        }
+        if (format == GL_RG) {
+            for (uint32_t i = 0; i < n; ++i, src += 2) out[i] = texel_base(src[0], src[1], 0u, 255u, base, ff);
+            return;
+        }
+        if (format == GL_LUMINANCE_ALPHA) {
+            for (uint32_t i = 0; i < n; ++i, src += 2) out[i] = texel_base(src[0], src[0], src[0], src[1], base, ff);
+            return;
+        }
+    }
     const size_t bpp = px_bytes(format, type);
     for (uint32_t i = 0; i < n; ++i) out[i] = px_texel(format, type, src + i * bpp, base, ff);
 }

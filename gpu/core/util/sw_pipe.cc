@@ -45,6 +45,7 @@ void Ctx::reset_for_draw() {
     cull_mask = ncull = 0; depth_out = kNone;
     need_w = varying = fs_all = fs_pass = false;
     interp_fn = nullptr;
+    interp_fn_affine = nullptr;
     interp_nv = 0;
     has_special_fins = false;
     ds_clamped_01 = false;
@@ -245,6 +246,7 @@ bool Ctx::setup_link() {
         }
     }
     interp_fn = nullptr;
+    interp_fn_affine = nullptr;
     interp_nv = 0;
     has_special_fins = false;
     ds_clamped_01 = false;
@@ -259,7 +261,10 @@ bool Ctx::setup_link() {
             has_special_fins = true;
         }
     }
-    if (interp_nv > 0 && interp_nv <= 32) interp_fn = jit_rop::lookup_interp(interp_nv, np_mask);
+    if (interp_nv > 0 && interp_nv <= 32) {
+        interp_fn = jit_rop::lookup_interp(interp_nv, np_mask, false);
+        interp_fn_affine = jit_rop::lookup_interp(interp_nv, np_mask, true);
+    }
     cull_mask = 0;
     for (uint32_t o = 0; o < vi.outputs; ++o)
         if (ip::output(lastp, o).sem == Sem::kCullDist && ip::output(lastp, o).index < 2)

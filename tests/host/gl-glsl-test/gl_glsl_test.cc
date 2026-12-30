@@ -329,12 +329,13 @@ bool RectReader::next(ReadTile& t) {
     return false;
 }
 
-void flush_cs(bool, uint32_t* dropped) { // the commands run at once: none is dropped
+bool flush_cs(bool, uint32_t* dropped) { // the commands run at once: none is dropped
     GlContext& g = ctx();
     if (g.imm_pending) glsl_imm_flush();
     if (dropped) *dropped = 0;
     exec_cs(cs_buf(), g.cs_pos);
     g.cs_pos = 0; state_changed(kSgAll);
+    return true;
 }
 
 void cs_reserve(size_t bytes) {
@@ -11475,6 +11476,7 @@ namespace {
 #include "gs5_tests.inc"
 #include "subroutine_tests.inc"
 #include "gl46_tests.inc"
+#include "browser_gpu_tests.inc"
 #include "gl45b_tests.inc"
 #include "conf_tests.inc"
 #include "fp64_tests.inc"
@@ -11647,6 +11649,15 @@ int main(int argc, char** argv) {
         return scenes_main(argc > 2 ? std::strtoul(argv[2], nullptr, 0) : 1, argc > 3 ? std::strtoul(argv[3], nullptr, 0) : 200, argc > 4 ? argv[4] : nullptr);
     if (argc > 1 && !std::strcmp(argv[1], "fixed")) return fixed_main(argc > 2 ? argv[2] : nullptr);
     if (argc > 1 && !std::strcmp(argv[1], "spirv")) return spirv_main();
+    if (argc > 1 && !std::strcmp(argv[1], "browser")) {
+        setup();
+        test_browser_gpu(true);
+        glsl_shutdown();
+        flush_cs();
+        CHECK(g_pipe_errors == 0 && g_bos.size() == 2u);
+        std::printf("%s (%d checks, %d failed)\n", g_fail ? "GL BROWSER GPU TEST FAIL" : "GL BROWSER GPU TEST PASS", g_checks, g_fail);
+        return g_fail ? 1 : 0;
+    }
     if (argc > 2 && !std::strcmp(argv[1], "depth")) return g_hw = argc > 3 && !std::strcmp(argv[3], "hw"), depth_main(argv[2]);
     setup();
     test_pixel_pack();
@@ -11749,6 +11760,7 @@ int main(int argc, char** argv) {
     test_atomic_counters();
     test_images();
     test_compute();
+    test_browser_gpu();
     test_clip_control();
     test_debug();
     test_robustness();

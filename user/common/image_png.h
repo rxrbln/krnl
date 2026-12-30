@@ -74,23 +74,81 @@ inline bool unfilter_pass(const uint8_t* raw, size_t raw_len, size_t& raw_pos,
         const uint8_t* src = raw + raw_pos;
         raw_pos += stride;
 
-        for (size_t x = 0; x < stride; ++x) {
-            uint8_t a = (x >= bpp) ? cur[x - bpp] : 0;
-            uint8_t b = (y > 0) ? prev[x] : 0;
-            uint8_t c = (y > 0 && x >= bpp) ? prev[x - bpp] : 0;
-            uint8_t v = src[x];
-            switch (filter) {
-            case 0: cur[x] = v; break;
-            case 1: cur[x] = static_cast<uint8_t>(v + a); break;
-            case 2: cur[x] = static_cast<uint8_t>(v + b); break;
-            case 3: cur[x] = static_cast<uint8_t>(v + ((static_cast<int>(a) + b) >> 1)); break;
-            case 4: cur[x] = static_cast<uint8_t>(v + paeth(a, b, c)); break;
-            default: return false;
+        uint8_t* cur_p = cur.data();
+        const uint8_t* prev_p = prev.data();
+        const size_t n0 = (bpp < stride) ? bpp : stride;
+        switch (filter) {
+        case 0: // None
+            std::memcpy(cur_p, src, stride);
+            break;
+        case 1: // Sub
+            std::memcpy(cur_p, src, n0);
+            for (size_t x = n0; x < stride; ++x) {
+                cur_p[x] = static_cast<uint8_t>(src[x] + cur_p[x - bpp]);
             }
+            break;
+        case 2: // Up
+            if (y == 0) {
+                std::memcpy(cur_p, src, stride);
+            } else {
+                for (size_t x = 0; x < stride; ++x) {
+                    cur_p[x] = static_cast<uint8_t>(src[x] + prev_p[x]);
+                }
+            }
+            break;
+        case 3: // Average
+            if (y == 0) {
+                std::memcpy(cur_p, src, n0);
+                for (size_t x = n0; x < stride; ++x) {
+                    cur_p[x] = static_cast<uint8_t>(src[x] + (cur_p[x - bpp] >> 1));
+                }
+            } else {
+                for (size_t x = 0; x < n0; ++x) {
+                    cur_p[x] = static_cast<uint8_t>(src[x] + (prev_p[x] >> 1));
+                }
+                for (size_t x = n0; x < stride; ++x) {
+                    cur_p[x] = static_cast<uint8_t>(src[x] + ((static_cast<int>(cur_p[x - bpp]) + prev_p[x]) >> 1));
+                }
+            }
+            break;
+        case 4: // Paeth
+            if (y == 0) {
+                std::memcpy(cur_p, src, n0);
+                for (size_t x = n0; x < stride; ++x) {
+                    cur_p[x] = static_cast<uint8_t>(src[x] + cur_p[x - bpp]);
+                }
+            } else {
+                for (size_t x = 0; x < n0; ++x) {
+                    cur_p[x] = static_cast<uint8_t>(src[x] + prev_p[x]);
+                }
+                for (size_t x = n0; x < stride; ++x) {
+                    cur_p[x] = static_cast<uint8_t>(src[x] + paeth(cur_p[x - bpp], prev_p[x], prev_p[x - bpp]));
+                }
+            }
+            break;
+        default:
+            return false;
         }
 
         const uint32_t dy = y0 + y * ystep;
         uint8_t* dst_row = out.rgba.data() + static_cast<size_t>(dy) * out.width * 4u;
+
+        if (depth == 8 && xstep == 1) {
+            if (ctype == 6) {
+                std::memcpy(dst_row + static_cast<size_t>(x0) * 4u, cur_p, static_cast<size_t>(pw) * 4u);
+                cur.swap(prev);
+                continue;
+            }
+            if (ctype == 2 && trns.size() < 6) {
+                uint8_t* d = dst_row + static_cast<size_t>(x0) * 4u;
+                const uint8_t* s = cur_p;
+                for (uint32_t x = 0; x < pw; ++x, d += 4, s += 3) {
+                    d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 255;
+                }
+                cur.swap(prev);
+                continue;
+            }
+        }
 
         auto sample_subbyte = [&](uint32_t px) -> uint8_t {
             size_t bit_idx = static_cast<size_t>(px) * depth;

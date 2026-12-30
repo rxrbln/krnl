@@ -73,9 +73,17 @@ inline int64_t mirror_coord(int64_t x, int64_t sz) {
 inline float jxl_cbrtf(float x) {
     if (x == 0.0f) return 0.0f;
     float ax = std::fabs(x);
-    float y = std::pow(ax, 1.0f / 3.0f);
-    // One Newton-Raphson refinement step for full float precision
-    if (y > 0.0f) y = (2.0f * y + ax / (y * y)) * (1.0f / 3.0f);
+    uint32_t u = 0;
+    std::memcpy(&u, &ax, 4);
+    u = u / 3u + 0x2A517D47u;
+    float y = 0.0f;
+    std::memcpy(&y, &u, 4);
+    // Three Newton-Raphson steps achieve full IEEE-754 float32 precision without std::pow()
+    if (y > 0.0f) {
+        y = (2.0f * y + ax / (y * y)) * (1.0f / 3.0f);
+        y = (2.0f * y + ax / (y * y)) * (1.0f / 3.0f);
+        y = (2.0f * y + ax / (y * y)) * (1.0f / 3.0f);
+    }
     return (x < 0.0f) ? -y : y;
 }
 
@@ -3257,9 +3265,80 @@ struct ColorCorrelation {
 // ---------------------------------------------------------------------------
 
 inline float wc_mult(size_t N, size_t i) {
-    // 1 / (2 * cos((i + 0.5) * pi / N))
-    static constexpr double kPi = 3.14159265358979323846;
-    return static_cast<float>(1.0 / (2.0 * std::cos((static_cast<double>(i) + 0.5) * kPi / static_cast<double>(N))));
+    // Precomputed 1 / (2 * cos((i + 0.5) * pi / N)) for all JXL radix-2 DCT sizes (4..256)
+    static constexpr float kWc4[2] = {
+        0.5411961f, 1.30656296f
+    };
+    static constexpr float kWc8[4] = {
+        0.509795579f, 0.601344887f, 0.899976223f, 2.56291545f
+    };
+    static constexpr float kWc16[8] = {
+        0.502419286f, 0.522498615f, 0.566944035f, 0.646821783f, 0.788154623f, 1.06067769f,
+        1.7224471f, 5.10114862f
+    };
+    static constexpr float kWc32[16] = {
+        0.500602998f, 0.50547096f, 0.51544731f, 0.531042591f, 0.553103896f, 0.582934968f,
+        0.622504123f, 0.674808341f, 0.744536271f, 0.839349645f, 0.972568238f, 1.16943993f,
+        1.48416462f, 2.05778101f, 3.40760842f, 10.1900081f
+    };
+    static constexpr float kWc64[32] = {
+        0.500150636f, 0.501358452f, 0.503788726f, 0.507471172f, 0.512451479f, 0.518792713f,
+        0.526577315f, 0.535909817f, 0.546920438f, 0.559769813f, 0.574655184f, 0.591818536f,
+        0.611557348f, 0.634238937f, 0.660319808f, 0.690372128f, 0.725120522f, 0.765494165f,
+        0.812702091f, 0.868344715f, 0.934583597f, 1.01440826f, 1.11207162f, 1.23383274f,
+        1.38929396f, 1.59397228f, 1.87467598f, 2.28205007f, 2.92462843f, 4.08461108f,
+        6.79675071f, 20.3738782f
+    };
+    static constexpr float kWc128[64] = {
+        0.500037652f, 0.500339037f, 0.500942718f, 0.501850517f, 0.503065191f, 0.504590443f,
+        0.506430955f, 0.508592421f, 0.511081593f, 0.51390633f, 0.517075663f, 0.520599866f,
+        0.52449054f, 0.528760709f, 0.533424933f, 0.538499435f, 0.544002246f, 0.549953374f,
+        0.556374993f, 0.563291665f, 0.570730588f, 0.578721885f, 0.587298937f, 0.596498763f,
+        0.606362462f, 0.616935726f, 0.628269432f, 0.640420338f, 0.653451895f, 0.667435201f,
+        0.682450126f, 0.698586651f, 0.715946455f, 0.734644824f, 0.754812939f, 0.776600658f,
+        0.800179896f, 0.825748774f, 0.853536751f, 0.883811005f, 0.916884446f, 0.953125874f,
+        0.992972961f, 1.03694904f, 1.08568506f, 1.13994868f, 1.20068326f, 1.26906117f,
+        1.34655763f, 1.43505509f, 1.5369941f, 1.65559652f, 1.79520522f, 1.96181785f,
+        2.16395782f, 2.41416f, 2.73164503f, 3.14746219f, 3.71524274f, 4.53629094f,
+        5.82768838f, 8.1538486f, 13.5842903f, 40.7446881f
+    };
+    static constexpr float kWc256[128] = {
+        0.500009413f, 0.500084723f, 0.500235402f, 0.500461562f, 0.500763373f, 0.501141065f,
+        0.501594922f, 0.502125288f, 0.502732567f, 0.503417222f, 0.504179775f, 0.505020811f,
+        0.505940978f, 0.506940987f, 0.508021614f, 0.509183704f, 0.510428167f, 0.511755985f,
+        0.513168213f, 0.514665978f, 0.516250484f, 0.517923015f, 0.519684936f, 0.521537694f,
+        0.523482828f, 0.525521963f, 0.52765682f, 0.529889218f, 0.532221077f, 0.534654423f,
+        0.537191393f, 0.539834238f, 0.542585331f, 0.545447171f, 0.548422389f, 0.551513754f,
+        0.55472418f, 0.558056735f, 0.561514646f, 0.565101311f, 0.568820302f, 0.572675382f,
+        0.576670509f, 0.580809853f, 0.585097801f, 0.589538976f, 0.594138248f, 0.598900748f,
+        0.603831884f, 0.608937363f, 0.614223201f, 0.61969575f, 0.625361718f, 0.631228189f,
+        0.637302652f, 0.643593028f, 0.650107698f, 0.656855535f, 0.663845942f, 0.671088887f,
+        0.678594946f, 0.686375349f, 0.694442026f, 0.702807665f, 0.711485769f, 0.720490724f,
+        0.729837863f, 0.739543553f, 0.749625275f, 0.760101722f, 0.770992902f, 0.782320257f,
+        0.794106789f, 0.806377203f, 0.819158067f, 0.832477991f, 0.846367818f, 0.860860854f,
+        0.875993109f, 0.891803579f, 0.908334559f, 0.925631999f, 0.943745903f, 0.962730785f,
+        0.982646188f, 1.00355728f, 1.02553551f, 1.04865941f, 1.07301549f, 1.09869926f,
+        1.12581641f, 1.15448427f, 1.18483336f, 1.2170094f, 1.25117548f, 1.28751481f,
+        1.32623388f, 1.36756626f, 1.41177723f, 1.4591693f, 1.51008903f, 1.56493528f,
+        1.62416951f, 1.68832855f, 1.75804061f, 1.83404561f, 1.91722116f, 2.00861611f,
+        2.10949453f, 2.22139378f, 2.34620266f, 2.48626791f, 2.64454188f, 2.8247914f,
+        3.03189945f, 3.27231159f, 3.55471533f, 3.89110779f, 4.29853753f, 4.80207601f,
+        5.44016622f, 6.27490841f, 7.41356676f, 9.05875145f, 11.6446273f, 16.3000231f,
+        27.1639777f, 81.4878422f
+    };
+    switch (N) {
+    case 4u:   return kWc4[i];
+    case 8u:   return kWc8[i];
+    case 16u:  return kWc16[i];
+    case 32u:  return kWc32[i];
+    case 64u:  return kWc64[i];
+    case 128u: return kWc128[i];
+    case 256u: return kWc256[i];
+    default: {
+        static constexpr double kPi = 3.14159265358979323846;
+        return static_cast<float>(1.0 / (2.0 * std::cos((static_cast<double>(i) + 0.5) * kPi / static_cast<double>(N))));
+    }
+    }
 }
 
 inline void dct1d_rec(float* x, size_t N, float* tmp) {
@@ -3344,6 +3423,35 @@ inline void compute_scaled_idct_2d(size_t rows, size_t cols, const float* from,
 inline float dct_resample_scale(size_t from_n, size_t to_n, size_t i) {
     // Ratio for upsampling LF DCT(from_n) into DCT(to_n), where to_n = 8 * from_n
     if (i == 0u || to_n == from_n) return 1.0f;
+    static constexpr float kResample2[2] = { 1.0f, 1.10893735f };
+    static constexpr float kResample4[4] = { 1.0f, 1.0257601f, 1.10893735f, 1.27055937f };
+    static constexpr float kResample8[8] = {
+        1.0f, 1.0063535f, 1.0257601f, 1.05930173f, 1.10893735f, 1.17777654f,
+        1.27055937f, 1.39448984f
+    };
+    static constexpr float kResample16[16] = {
+        1.0f, 1.00158305f, 1.0063535f, 1.01437591f, 1.0257601f, 1.04066459f,
+        1.05930173f, 1.08194477f, 1.10893735f, 1.140706f, 1.17777654f, 1.22079568f,
+        1.27055937f, 1.32805056f, 1.39448984f, 1.47140432f
+    };
+    static constexpr float kResample32[32] = {
+        1.0f, 1.00039543f, 1.00158305f, 1.00356684f, 1.0063535f, 1.00995244f,
+        1.01437591f, 1.01963907f, 1.0257601f, 1.03276037f, 1.04066459f, 1.04950102f,
+        1.05930173f, 1.07010282f, 1.08194477f, 1.09487283f, 1.10893735f, 1.12419435f,
+        1.140706f, 1.15854124f, 1.17777654f, 1.19849667f, 1.22079568f, 1.24477792f,
+        1.27055937f, 1.29826901f, 1.32805056f, 1.36006439f, 1.39448984f, 1.43152789f,
+        1.47140432f, 1.51437344f
+    };
+    if (to_n == from_n * 8u && i < from_n) {
+        switch (from_n) {
+        case 2u:  return kResample2[i];
+        case 4u:  return kResample4[i];
+        case 8u:  return kResample8[i];
+        case 16u: return kResample16[i];
+        case 32u: return kResample32[i];
+        default: break;
+        }
+    }
     static constexpr double kPi = 3.14159265358979323846;
     double v = std::cos(static_cast<double>(i) * kPi / (2.0 * static_cast<double>(to_n))) *
                std::cos(static_cast<double>(i) * kPi / static_cast<double>(to_n)) *
@@ -3369,10 +3477,12 @@ inline void lowest_frequencies_from_dc(uint8_t strat, const float* dc, size_t dc
         for (size_t c = 0u; c < cols; ++c) buf[r * cols + c] = dc[r * dc_stride + c];
     }
     // 1D DCT along rows (length rows, down columns) with 1/rows scale
-    std::vector<float> col_v(rows);
+    float col_v_stack[32];
+    std::vector<float> col_v_heap;
+    float* col_v = (rows <= 32u) ? col_v_stack : (col_v_heap.resize(rows), col_v_heap.data());
     for (size_t c = 0u; c < cols; ++c) {
         for (size_t r = 0u; r < rows; ++r) col_v[r] = buf[r * cols + c];
-        dct1d_rec(col_v.data(), rows, tmp);
+        dct1d_rec(col_v, rows, tmp);
         float inv_r = 1.0f / static_cast<float>(rows);
         for (size_t r = 0u; r < rows; ++r) buf[r * cols + c] = col_v[r] * inv_r;
     }
@@ -3764,97 +3874,190 @@ inline void apply_epf(std::vector<float> planes[3], size_t w, size_t h,
     };
     static constexpr int kOff4[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
 
-    auto sample = [&](int c, int64_t x, int64_t y) -> float {
-        size_t mx = static_cast<size_t>(mirror_coord(x, static_cast<int64_t>(w)));
-        size_t my = static_cast<size_t>(mirror_coord(y, static_cast<int64_t>(h)));
-        return planes[c][my * w + mx];
-    };
+    const float sc0 = lf.epf_channel_scale[0];
+    const float sc1 = lf.epf_channel_scale[1];
+    const float sc2 = lf.epf_channel_scale[2];
+    const ptrdiff_t ws = static_cast<ptrdiff_t>(w);
+
+    // Reuse output plane buffers across EPF passes
+    std::vector<float> out[3];
+    for (int c = 0; c < 3; ++c) out[c].resize(w * h);
 
     auto run_pass = [&](int pass_idx) {
-        std::vector<float> out[3];
-        for (int c = 0; c < 3; ++c) out[c].resize(w * h);
-        float sm = (pass_idx == 0) ? (lf.epf_pass0_sigma_scale * 1.65f)
-                 : (pass_idx == 1) ? 1.65f
-                                   : (lf.epf_pass2_sigma_scale * 1.65f);
-        float bsm = sm * lf.epf_border_sad_mul;
+        const float* p0 = planes[0].data();
+        const float* p1 = planes[1].data();
+        const float* p2 = planes[2].data();
+        float* o0 = out[0].data();
+        float* o1 = out[1].data();
+        float* o2 = out[2].data();
+
+        auto sample = [&](const float* p, int64_t x, int64_t y) -> float {
+            size_t mx = static_cast<size_t>(mirror_coord(x, static_cast<int64_t>(w)));
+            size_t my = static_cast<size_t>(mirror_coord(y, static_cast<int64_t>(h)));
+            return p[my * w + mx];
+        };
+
+        const float sm = (pass_idx == 0) ? (lf.epf_pass0_sigma_scale * 1.65f)
+                       : (pass_idx == 1) ? 1.65f
+                                         : (lf.epf_pass2_sigma_scale * 1.65f);
+        const float bsm = sm * lf.epf_border_sad_mul;
+        const size_t margin = (pass_idx == 0) ? 3u : (pass_idx == 1) ? 2u : 1u;
+
+        ptrdiff_t off12_d[12];
+        for (int k = 0; k < 12; ++k) off12_d[k] = static_cast<ptrdiff_t>(kOff12[k][0]) * ws + kOff12[k][1];
+        const ptrdiff_t off4_d[4] = {-ws, ws, -1, 1};
+
         for (size_t y = 0u; y < h; ++y) {
-            size_t by = std::min(y / 8u, bh - 1u);
-            bool y_border = (y % 8u == 0u || y % 8u == 7u);
+            const size_t by = std::min(y >> 3u, bh - 1u);
+            const bool y_border = ((y & 7u) == 0u || (y & 7u) == 7u);
+            const bool y_interior = (y >= margin && y + margin < h);
+            const float* isig_row = inv_sigma.data() + by * bw;
+            const size_t row_off = y * w;
+
             for (size_t x = 0u; x < w; ++x) {
-                size_t bx = std::min(x / 8u, bw - 1u);
-                float isig = inv_sigma[by * bw + bx];
+                const size_t bx = std::min(x >> 3u, bw - 1u);
+                const float isig = isig_row[bx];
+                const size_t idx_u = row_off + x;
                 if (isig < kMinSigma) {
-                    for (int c = 0; c < 3; ++c) out[c][y * w + x] = planes[c][y * w + x];
+                    o0[idx_u] = p0[idx_u];
+                    o1[idx_u] = p1[idx_u];
+                    o2[idx_u] = p2[idx_u];
                     continue;
                 }
-                bool x_border = (x % 8u == 0u || x % 8u == 7u);
-                float mul = (x_border || y_border) ? bsm : sm;
-                float eff = isig * mul;
+                const bool x_border = ((x & 7u) == 0u || (x & 7u) == 7u);
+                const float eff = isig * ((x_border || y_border) ? bsm : sm);
 
-                float acc[3] = { planes[0][y * w + x], planes[1][y * w + x], planes[2][y * w + x] };
+                float acc0 = p0[idx_u], acc1 = p1[idx_u], acc2 = p2[idx_u];
                 float wsum = 1.0f;
 
-                if (pass_idx == 0) {
-                    for (int k = 0; k < 12; ++k) {
-                        int dy = kOff12[k][0], dx = kOff12[k][1];
-                        float sad = 0.0f;
-                        for (int c = 0; c < 3; ++c) {
-                            float s = 0.0f;
-                            for (int p = 0; p < 5; ++p) {
-                                s += std::fabs(sample(c, static_cast<int64_t>(x) + kPlus5[p][1],
-                                                      static_cast<int64_t>(y) + kPlus5[p][0]) -
-                                               sample(c, static_cast<int64_t>(x) + dx + kPlus5[p][1],
-                                                      static_cast<int64_t>(y) + dy + kPlus5[p][0]));
+                if (y_interior && x >= margin && x + margin < w) {
+                    // Direct pointer interior fast path (zero mirror_coord calls, center taps hoisted)
+                    const ptrdiff_t idx = static_cast<ptrdiff_t>(idx_u);
+                    if (pass_idx == 0) {
+                        const float c0c = p0[idx], c0u = p0[idx - ws], c0l = p0[idx - 1], c0d = p0[idx + ws], c0r = p0[idx + 1];
+                        const float c1c = p1[idx], c1u = p1[idx - ws], c1l = p1[idx - 1], c1d = p1[idx + ws], c1r = p1[idx + 1];
+                        const float c2c = p2[idx], c2u = p2[idx - ws], c2l = p2[idx - 1], c2d = p2[idx + ws], c2r = p2[idx + 1];
+                        for (int k = 0; k < 12; ++k) {
+                            const ptrdiff_t ni = idx + off12_d[k];
+                            const float s0 = std::fabs(c0c - p0[ni]) + std::fabs(c0u - p0[ni - ws]) +
+                                             std::fabs(c0l - p0[ni - 1]) + std::fabs(c0d - p0[ni + ws]) +
+                                             std::fabs(c0r - p0[ni + 1]);
+                            const float s1 = std::fabs(c1c - p1[ni]) + std::fabs(c1u - p1[ni - ws]) +
+                                             std::fabs(c1l - p1[ni - 1]) + std::fabs(c1d - p1[ni + ws]) +
+                                             std::fabs(c1r - p1[ni + 1]);
+                            const float s2 = std::fabs(c2c - p2[ni]) + std::fabs(c2u - p2[ni - ws]) +
+                                             std::fabs(c2l - p2[ni - 1]) + std::fabs(c2d - p2[ni + ws]) +
+                                             std::fabs(c2r - p2[ni + 1]);
+                            const float wt = 1.0f + (s0 * sc0 + s1 * sc1 + s2 * sc2) * eff;
+                            if (wt > 0.0f) {
+                                wsum += wt;
+                                acc0 += wt * p0[ni];
+                                acc1 += wt * p1[ni];
+                                acc2 += wt * p2[ni];
                             }
-                            sad += s * lf.epf_channel_scale[c];
                         }
-                        float wt = 1.0f + sad * eff;
-                        if (wt > 0.0f) {
-                            wsum += wt;
-                            for (int c = 0; c < 3; ++c)
-                                acc[c] += wt * sample(c, static_cast<int64_t>(x) + dx, static_cast<int64_t>(y) + dy);
-                        }
-                    }
-                } else if (pass_idx == 1) {
-                    for (int k = 0; k < 4; ++k) {
-                        int dy = kOff4[k][0], dx = kOff4[k][1];
-                        float sad = 0.0f;
-                        for (int c = 0; c < 3; ++c) {
-                            float s = 0.0f;
-                            for (int p = 0; p < 5; ++p) {
-                                s += std::fabs(sample(c, static_cast<int64_t>(x) + kPlus5[p][1],
-                                                      static_cast<int64_t>(y) + kPlus5[p][0]) -
-                                               sample(c, static_cast<int64_t>(x) + dx + kPlus5[p][1],
-                                                      static_cast<int64_t>(y) + dy + kPlus5[p][0]));
+                    } else if (pass_idx == 1) {
+                        const float c0c = p0[idx], c0u = p0[idx - ws], c0l = p0[idx - 1], c0d = p0[idx + ws], c0r = p0[idx + 1];
+                        const float c1c = p1[idx], c1u = p1[idx - ws], c1l = p1[idx - 1], c1d = p1[idx + ws], c1r = p1[idx + 1];
+                        const float c2c = p2[idx], c2u = p2[idx - ws], c2l = p2[idx - 1], c2d = p2[idx + ws], c2r = p2[idx + 1];
+                        for (int k = 0; k < 4; ++k) {
+                            const ptrdiff_t ni = idx + off4_d[k];
+                            const float s0 = std::fabs(c0c - p0[ni]) + std::fabs(c0u - p0[ni - ws]) +
+                                             std::fabs(c0l - p0[ni - 1]) + std::fabs(c0d - p0[ni + ws]) +
+                                             std::fabs(c0r - p0[ni + 1]);
+                            const float s1 = std::fabs(c1c - p1[ni]) + std::fabs(c1u - p1[ni - ws]) +
+                                             std::fabs(c1l - p1[ni - 1]) + std::fabs(c1d - p1[ni + ws]) +
+                                             std::fabs(c1r - p1[ni + 1]);
+                            const float s2 = std::fabs(c2c - p2[ni]) + std::fabs(c2u - p2[ni - ws]) +
+                                             std::fabs(c2l - p2[ni - 1]) + std::fabs(c2d - p2[ni + ws]) +
+                                             std::fabs(c2r - p2[ni + 1]);
+                            const float wt = 1.0f + (s0 * sc0 + s1 * sc1 + s2 * sc2) * eff;
+                            if (wt > 0.0f) {
+                                wsum += wt;
+                                acc0 += wt * p0[ni];
+                                acc1 += wt * p1[ni];
+                                acc2 += wt * p2[ni];
                             }
-                            sad += s * lf.epf_channel_scale[c];
                         }
-                        float wt = 1.0f + sad * eff;
-                        if (wt > 0.0f) {
-                            wsum += wt;
-                            for (int c = 0; c < 3; ++c)
-                                acc[c] += wt * sample(c, static_cast<int64_t>(x) + dx, static_cast<int64_t>(y) + dy);
+                    } else {
+                        const float c0 = p0[idx], c1 = p1[idx], c2 = p2[idx];
+                        for (int k = 0; k < 4; ++k) {
+                            const ptrdiff_t ni = idx + off4_d[k];
+                            const float sad = std::fabs(c0 - p0[ni]) * sc0 +
+                                              std::fabs(c1 - p1[ni]) * sc1 +
+                                              std::fabs(c2 - p2[ni]) * sc2;
+                            const float wt = 1.0f + sad * eff;
+                            if (wt > 0.0f) {
+                                wsum += wt;
+                                acc0 += wt * p0[ni];
+                                acc1 += wt * p1[ni];
+                                acc2 += wt * p2[ni];
+                            }
                         }
                     }
                 } else {
-                    for (int k = 0; k < 4; ++k) {
-                        int dy = kOff4[k][0], dx = kOff4[k][1];
-                        float sad = 0.0f;
-                        for (int c = 0; c < 3; ++c) {
-                            sad += std::fabs(planes[c][y * w + x] -
-                                             sample(c, static_cast<int64_t>(x) + dx, static_cast<int64_t>(y) + dy)) *
-                                   lf.epf_channel_scale[c];
+                    // Mirrored boundary fallback
+                    const int64_t xi = static_cast<int64_t>(x);
+                    const int64_t yi = static_cast<int64_t>(y);
+                    if (pass_idx == 0) {
+                        for (int k = 0; k < 12; ++k) {
+                            int dy = kOff12[k][0], dx = kOff12[k][1];
+                            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+                            for (int p = 0; p < 5; ++p) {
+                                int64_t cx = xi + kPlus5[p][1], cy = yi + kPlus5[p][0];
+                                s0 += std::fabs(sample(p0, cx, cy) - sample(p0, cx + dx, cy + dy));
+                                s1 += std::fabs(sample(p1, cx, cy) - sample(p1, cx + dx, cy + dy));
+                                s2 += std::fabs(sample(p2, cx, cy) - sample(p2, cx + dx, cy + dy));
+                            }
+                            float wt = 1.0f + (s0 * sc0 + s1 * sc1 + s2 * sc2) * eff;
+                            if (wt > 0.0f) {
+                                wsum += wt;
+                                acc0 += wt * sample(p0, xi + dx, yi + dy);
+                                acc1 += wt * sample(p1, xi + dx, yi + dy);
+                                acc2 += wt * sample(p2, xi + dx, yi + dy);
+                            }
                         }
-                        float wt = 1.0f + sad * eff;
-                        if (wt > 0.0f) {
-                            wsum += wt;
-                            for (int c = 0; c < 3; ++c)
-                                acc[c] += wt * sample(c, static_cast<int64_t>(x) + dx, static_cast<int64_t>(y) + dy);
+                    } else if (pass_idx == 1) {
+                        for (int k = 0; k < 4; ++k) {
+                            int dy = kOff4[k][0], dx = kOff4[k][1];
+                            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+                            for (int p = 0; p < 5; ++p) {
+                                int64_t cx = xi + kPlus5[p][1], cy = yi + kPlus5[p][0];
+                                s0 += std::fabs(sample(p0, cx, cy) - sample(p0, cx + dx, cy + dy));
+                                s1 += std::fabs(sample(p1, cx, cy) - sample(p1, cx + dx, cy + dy));
+                                s2 += std::fabs(sample(p2, cx, cy) - sample(p2, cx + dx, cy + dy));
+                            }
+                            float wt = 1.0f + (s0 * sc0 + s1 * sc1 + s2 * sc2) * eff;
+                            if (wt > 0.0f) {
+                                wsum += wt;
+                                acc0 += wt * sample(p0, xi + dx, yi + dy);
+                                acc1 += wt * sample(p1, xi + dx, yi + dy);
+                                acc2 += wt * sample(p2, xi + dx, yi + dy);
+                            }
+                        }
+                    } else {
+                        for (int k = 0; k < 4; ++k) {
+                            int dy = kOff4[k][0], dx = kOff4[k][1];
+                            float n0 = sample(p0, xi + dx, yi + dy);
+                            float n1 = sample(p1, xi + dx, yi + dy);
+                            float n2 = sample(p2, xi + dx, yi + dy);
+                            float sad = std::fabs(p0[idx_u] - n0) * sc0 +
+                                        std::fabs(p1[idx_u] - n1) * sc1 +
+                                        std::fabs(p2[idx_u] - n2) * sc2;
+                            float wt = 1.0f + sad * eff;
+                            if (wt > 0.0f) {
+                                wsum += wt;
+                                acc0 += wt * n0;
+                                acc1 += wt * n1;
+                                acc2 += wt * n2;
+                            }
                         }
                     }
                 }
-                float inv_w = 1.0f / wsum;
-                for (int c = 0; c < 3; ++c) out[c][y * w + x] = acc[c] * inv_w;
+                const float inv_w = 1.0f / wsum;
+                o0[idx_u] = acc0 * inv_w;
+                o1[idx_u] = acc1 * inv_w;
+                o2[idx_u] = acc2 * inv_w;
             }
         }
         for (int c = 0; c < 3; ++c) planes[c].swap(out[c]);
@@ -3941,7 +4144,59 @@ inline void upsample_plane(const std::vector<float>& src, size_t sw, size_t sh,
 inline float linear_to_srgb(float v) {
     if (v <= 0.0f) return 0.0f;
     if (v >= 1.0f) return 1.0f;
-    return (v <= 0.0031308f) ? (12.92f * v) : (1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f);
+    if (v <= 0.0031308f) return 12.92f * v;
+    // 257-entry sqrt-indexed sRGB transfer LUT with linear interpolation:
+    // max error 1.16e-5 (123.8 dB PSNR), eliminating std::pow() per channel per pixel.
+    static constexpr float kLinearToSrgbSqrtLut[257] = {
+        0.0f, 0.000197143555f, 0.000788574219f, 0.00177429199f, 0.00315429687f, 0.00492858887f,
+        0.00709716797f, 0.00966003418f, 0.0126171875f, 0.0159686279f, 0.0197143555f, 0.0238543701f,
+        0.0283886719f, 0.0333172607f, 0.0386401367f, 0.0441886253f, 0.0496692569f, 0.0550930549f,
+        0.0604639054f, 0.0657852278f, 0.0710600529f, 0.076291084f, 0.0814807465f, 0.0866312273f,
+        0.091744508f, 0.0968223918f, 0.101866526f, 0.106878421f, 0.111859465f, 0.116810942f,
+        0.121734038f, 0.126629854f, 0.131499414f, 0.136343672f, 0.141163523f, 0.145959801f,
+        0.150733291f, 0.155484729f, 0.160214809f, 0.164924187f, 0.169613479f, 0.174283271f,
+        0.178934117f, 0.183566542f, 0.188181044f, 0.192778099f, 0.197358158f, 0.201921651f,
+        0.206468988f, 0.211000563f, 0.215516749f, 0.220017904f, 0.224504374f, 0.228976485f,
+        0.233434555f, 0.237878885f, 0.242309768f, 0.246727482f, 0.251132297f, 0.255524472f,
+        0.259904256f, 0.264271891f, 0.268627608f, 0.272971631f, 0.277304177f, 0.281625454f,
+        0.285935665f, 0.290235005f, 0.294523662f, 0.298801821f, 0.303069658f, 0.307327346f,
+        0.31157505f, 0.315812932f, 0.32004115f, 0.324259855f, 0.328469195f, 0.332669314f,
+        0.336860352f, 0.341042443f, 0.345215721f, 0.349380313f, 0.353536345f, 0.357683937f,
+        0.36182321f, 0.365954277f, 0.370077252f, 0.374192245f, 0.378299361f, 0.382398706f,
+        0.386490382f, 0.390574487f, 0.394651118f, 0.398720371f, 0.402782338f, 0.406837109f,
+        0.410884773f, 0.414925415f, 0.418959121f, 0.422985972f, 0.427006049f, 0.431019432f,
+        0.435026197f, 0.439026421f, 0.443020177f, 0.447007537f, 0.450988574f, 0.454963355f,
+        0.458931951f, 0.462894426f, 0.466850847f, 0.470801278f, 0.474745782f, 0.47868442f,
+        0.482617254f, 0.486544341f, 0.490465742f, 0.494381512f, 0.498291708f, 0.502196384f,
+        0.506095596f, 0.509989396f, 0.513877837f, 0.517760968f, 0.521638842f, 0.525511507f,
+        0.529379012f, 0.533241404f, 0.53709873f, 0.540951038f, 0.544798371f, 0.548640775f,
+        0.552478294f, 0.55631097f, 0.560138846f, 0.563961965f, 0.567780366f, 0.57159409f,
+        0.575403178f, 0.579207668f, 0.583007599f, 0.586803009f, 0.590593936f, 0.594380415f,
+        0.598162484f, 0.601940178f, 0.605713532f, 0.609482581f, 0.61324736f, 0.6170079f,
+        0.620764237f, 0.624516403f, 0.628264429f, 0.632008348f, 0.635748191f, 0.639483988f,
+        0.64321577f, 0.646943568f, 0.65066741f, 0.654387327f, 0.658103346f, 0.661815496f,
+        0.665523805f, 0.669228301f, 0.672929012f, 0.676625963f, 0.680319182f, 0.684008694f,
+        0.687694527f, 0.691376704f, 0.695055252f, 0.698730195f, 0.702401558f, 0.706069366f,
+        0.709733641f, 0.713394408f, 0.717051691f, 0.720705511f, 0.724355893f, 0.728002859f,
+        0.73164643f, 0.735286629f, 0.738923478f, 0.742556998f, 0.74618721f, 0.749814135f,
+        0.753437795f, 0.757058208f, 0.760675397f, 0.76428938f, 0.767900177f, 0.771507809f,
+        0.775112294f, 0.778713651f, 0.7823119f, 0.785907059f, 0.789499146f, 0.79308818f,
+        0.796674179f, 0.80025716f, 0.803837142f, 0.807414142f, 0.810988178f, 0.814559265f,
+        0.818127422f, 0.821692665f, 0.82525501f, 0.828814474f, 0.832371074f, 0.835924825f,
+        0.839475743f, 0.843023844f, 0.846569143f, 0.850111657f, 0.853651399f, 0.857188386f,
+        0.860722632f, 0.864254152f, 0.867782961f, 0.871309072f, 0.874832502f, 0.878353263f,
+        0.88187137f, 0.885386836f, 0.888899676f, 0.892409904f, 0.895917532f, 0.899422574f,
+        0.902925044f, 0.906424955f, 0.909922319f, 0.91341715f, 0.91690946f, 0.920399262f,
+        0.923886569f, 0.927371393f, 0.930853746f, 0.934333641f, 0.937811089f, 0.941286103f,
+        0.944758695f, 0.948228876f, 0.951696658f, 0.955162052f, 0.958625071f, 0.962085725f,
+        0.965544025f, 0.968999983f, 0.97245361f, 0.975904917f, 0.979353915f, 0.982800614f,
+        0.986245025f, 0.989687158f, 0.993127025f, 0.996564636f, 1.0f
+    };
+    const float u = std::sqrt(v) * 256.0f;
+    const int idx = static_cast<int>(u);
+    if (idx >= 256) return 1.0f;
+    const float frac = u - static_cast<float>(idx);
+    return kLinearToSrgbSqrtLut[idx] + (kLinearToSrgbSqrtLut[idx + 1] - kLinearToSrgbSqrtLut[idx]) * frac;
 }
 
 inline float apply_transfer_fn(float v, const ColorMeta& cm) {
@@ -3979,20 +4234,40 @@ inline void xyb_to_srgb_planes(std::vector<float> p[3], size_t n, const Codestre
     float* px = p[0].data();
     float* py = p[1].data();
     float* pb = p[2].data();
-    for (size_t i = 0u; i < n; ++i) {
-        float x = px[i], y = py[i], b = pb[i];
-        float gr = (y + x) - cr;
-        float gg = (y - x) - cg;
-        float gb = b - cb;
-        float mr = gr * gr * gr + br;
-        float mg = gg * gg * gg + bg;
-        float mb = gb * gb * gb + bb;
-        float lr = m[0][0] * mr + m[0][1] * mg + m[0][2] * mb;
-        float lg = m[1][0] * mr + m[1][1] * mg + m[1][2] * mb;
-        float lb = m[2][0] * mr + m[2][1] * mg + m[2][2] * mb;
-        px[i] = apply_transfer_fn(lr, meta.color);
-        py[i] = apply_transfer_fn(lg, meta.color);
-        pb[i] = apply_transfer_fn(lb, meta.color);
+    const bool is_srgb = meta.color.want_icc ||
+                         (!meta.color.have_gamma && meta.color.tf != 8u && meta.color.tf != 1u && meta.color.tf != 17u);
+    if (is_srgb) {
+        for (size_t i = 0u; i < n; ++i) {
+            float x = px[i], y = py[i], b = pb[i];
+            float gr = (y + x) - cr;
+            float gg = (y - x) - cg;
+            float gb = b - cb;
+            float mr = gr * gr * gr + br;
+            float mg = gg * gg * gg + bg;
+            float mb = gb * gb * gb + bb;
+            float lr = m[0][0] * mr + m[0][1] * mg + m[0][2] * mb;
+            float lg = m[1][0] * mr + m[1][1] * mg + m[1][2] * mb;
+            float lb = m[2][0] * mr + m[2][1] * mg + m[2][2] * mb;
+            px[i] = linear_to_srgb(lr);
+            py[i] = linear_to_srgb(lg);
+            pb[i] = linear_to_srgb(lb);
+        }
+    } else {
+        for (size_t i = 0u; i < n; ++i) {
+            float x = px[i], y = py[i], b = pb[i];
+            float gr = (y + x) - cr;
+            float gg = (y - x) - cg;
+            float gb = b - cb;
+            float mr = gr * gr * gr + br;
+            float mg = gg * gg * gg + bg;
+            float mb = gb * gb * gb + bb;
+            float lr = m[0][0] * mr + m[0][1] * mg + m[0][2] * mb;
+            float lg = m[1][0] * mr + m[1][1] * mg + m[1][2] * mb;
+            float lb = m[2][0] * mr + m[2][1] * mg + m[2][2] * mb;
+            px[i] = apply_transfer_fn(lr, meta.color);
+            py[i] = apply_transfer_fn(lg, meta.color);
+            pb[i] = apply_transfer_fn(lb, meta.color);
+        }
     }
 }
 
@@ -5116,6 +5391,11 @@ inline bool decode_jxl_frames(const uint8_t* data, size_t len,
             }
             out_frames.push_back(std::move(jf));
             if (max_frames > 0u && out_frames.size() >= max_frames) return true;
+            if (max_frames == 0u) {
+                const size_t fbytes = static_cast<size_t>(meta.width) * static_cast<size_t>(meta.height) * 4u;
+                constexpr size_t kMaxTotalBytes = 256u * 1024u * 1024u;
+                if (fbytes > 0u && (out_frames.size() + 1u) > kMaxTotalBytes / fbytes) return true;
+            }
         }
         if (fh.is_last) break;
     }

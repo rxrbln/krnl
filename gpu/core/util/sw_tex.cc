@@ -322,6 +322,12 @@ template <PipeFmt F> void sample_quad(const TexUnit& u, uint32_t level, VF x, VF
         if constexpr (kWord8<F>) {
             const VU t = {ld32(at(0)), ld32(at(1)), ld32(at(2)), ld32(at(3))};
             v[0] = un8(t, kWordRed<F>), v[1] = un8(t, 8), v[2] = un8(t, 16 - kWordRed<F>), v[3] = un8(t, 24);
+        } else if constexpr (F == PipeFmt::kR8Unorm) {
+            const VU t = {*at(0), *at(1), *at(2), *at(3)};
+            v[0] = un8(t, 0), v[1] = VF{}, v[2] = VF{}, v[3] = splat(1.0f);
+        } else if constexpr (F == PipeFmt::kR8G8Unorm) {
+            const VU t = {ld16(at(0)), ld16(at(1)), ld16(at(2)), ld16(at(3))};
+            v[0] = un8(t, 0), v[1] = un8(t, 8), v[2] = VF{}, v[3] = splat(1.0f);
         } else {
             for (uint32_t l = 0; l < kLanes; ++l) {
                 float t[4];
@@ -335,6 +341,11 @@ template <PipeFmt F> void sample_quad(const TexUnit& u, uint32_t level, VF x, VF
     const VF wx = x - __builtin_convertvector(ix, VF), wy = y - __builtin_convertvector(iy, VF);
     VF a[4], b[4], c[4], d[4];
     tap(x0, y0, a), tap(x1, y0, b), tap(x0, y1, c), tap(x1, y1, d);
+    if constexpr (F == PipeFmt::kR8Unorm) {
+        const VF t0 = a[0] + (b[0] - a[0]) * wx, t1 = c[0] + (d[0] - c[0]) * wx;
+        o[0] = t0 + (t1 - t0) * wy, o[1] = VF{}, o[2] = VF{}, o[3] = splat(1.0f);
+        return;
+    }
     for (uint32_t k = 0; k < 4; ++k) {
         const VF t0 = a[k] + (b[k] - a[k]) * wx, t1 = c[k] + (d[k] - c[k]) * wx;
         o[k] = t0 + (t1 - t0) * wy;
@@ -775,7 +786,21 @@ void tex_sample(void* stage, const TexReq& q) {
         const bool txl_unif = !is_txl ||
                               (q.src[1]->v[0][0] == q.src[1]->v[0][1] && q.src[1]->v[0][0] == q.src[1]->v[0][2] &&
                                q.src[1]->v[0][0] == q.src[1]->v[0][3]);
-        if (!u.compare && id_swz && txl_unif && u.lv[u.base_level].ok) {
+        auto store_jit = [&](const float out4[16]) {
+            if (id_swz) {
+                __builtin_memcpy(o.v, out4, 64);
+                return;
+            }
+            const uint32_t zero[4] = {0u, 0u, 0u, 0u};
+            const uint32_t one_u = fm::bits(1.0f);
+            const uint32_t one[4] = {one_u, one_u, one_u, one_u};
+            for (int k = 0; k < 4; ++k) {
+                const uint8_t sel = u.tex.swizzle[k];
+                if (sel <= abi::kPipeSwzA) __builtin_memcpy(o.v[k], out4 + sel * 4, 16);
+                else __builtin_memcpy(o.v[k], sel == abi::kPipeSwz1 ? one : zero, 16);
+            }
+        };
+        if (!u.compare && txl_unif && u.lv[u.base_level].ok) {
             alignas(16) float u4[4], v4[4];
             if (q.op == Op::kTxp) {
                 for (uint32_t l = 0; l < 4; ++l) {
@@ -790,7 +815,7 @@ void tex_sample(void* stage, const TexReq& q) {
             const TexLevel& b0 = u.lv[u.base_level];
             float lod = 0.0f;
             if (is_txl) {
-                lod = f(q.src[1]->v[0][0]);
+                lod = f(q.src[1]->v[0][0]) + lod_bias(u.samp);
             } else if (u.samp.mip != PipeMipFilter::kNone || u.samp.min != u.samp.mag) {
                 const float sx = rect ? 1.0f : static_cast<float>(b0.w);
                 const float sy = rect ? 1.0f : static_cast<float>(b0.h);
@@ -807,7 +832,7 @@ void tex_sample(void* stage, const TexReq& q) {
                     alignas(16) float out4[16];
                     detail::jit_rop::Tex2dArgs ta{u.base + b0.off, b0.w, b0.h, b0.pitch, u4, v4, out4};
                     tfn(&ta);
-                    __builtin_memcpy(o.v, out4, 64);
+                    store_jit(out4);
                     return;
                 }
                 const float max_d = static_cast<float>(u.last_level - u.base_level);
@@ -820,7 +845,7 @@ void tex_sample(void* stage, const TexReq& q) {
                         alignas(16) float out4[16];
                         detail::jit_rop::Tex2dArgs ta{u.base + lv.off, lv.w, lv.h, lv.pitch, u4, v4, out4};
                         tfn(&ta);
-                        __builtin_memcpy(o.v, out4, 64);
+                        store_jit(out4);
                         return;
                     }
                 } else {
@@ -835,7 +860,7 @@ void tex_sample(void* stage, const TexReq& q) {
                         detail::jit_rop::Tex2dArgs ta0{u.base + lv0.off, lv0.w, lv0.h, lv0.pitch, u4, v4, out0};
                         tfn(&ta0);
                         if (d1 == d0 || frac <= 0.0f) {
-                            __builtin_memcpy(o.v, out0, 64);
+                            store_jit(out0);
                             return;
                         }
                         const TexLevel& lv1 = u.lv[u.base_level + d1];
@@ -844,7 +869,7 @@ void tex_sample(void* stage, const TexReq& q) {
                         tfn(&ta1);
                         const float invf = 1.0f - frac;
                         for (uint32_t k = 0; k < 16; ++k) out0[k] = out0[k] * invf + out1[k] * frac;
-                        __builtin_memcpy(o.v, out0, 64);
+                        store_jit(out0);
                         return;
                     }
                 }

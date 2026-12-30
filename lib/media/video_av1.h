@@ -38,9 +38,14 @@ inline bool read_leb128(const uint8_t* data, size_t len, size_t& pos, uint64_t& 
 }
 
 inline int floor_log2_u32(uint32_t x) {
+    if (x <= 1u) return 0;
+#if defined(__GNUC__) || defined(__clang__)
+    return 31 - __builtin_clz(x);
+#else
     int r = 0;
     while (x > 1u) { x >>= 1; ++r; }
     return r;
+#endif
 }
 
 inline uint32_t tile_log2(uint32_t blk_size, uint32_t target) {
@@ -211,14 +216,33 @@ private:
     }
 
     void renorm() {
+        if (rng_ >= 32768u) return;
         if (rng_ == 0) rng_ = 1;
+#if defined(__GNUC__) || defined(__clang__)
+        int bits = __builtin_clz(rng_) - 16;
+#else
         int bits = 15 - floor_log2_u32(rng_);
+#endif
         if (bits <= 0) return;
         rng_ <<= bits;
         uint32_t nv = val_;
-        for (int i = 0; i < bits; ++i) {
-            uint32_t b = read_raw_bit();
-            nv = ((nv << 1) | (b ^ 1u)) & 0xFFFFu;
+        while (bits > 0) {
+            if (bits_left_ == 0) {
+                if (pos_ >= len_) {
+                    overread_ += bits;
+                    const uint32_t mask = (1u << bits) - 1u;
+                    nv = ((nv << bits) | mask) & 0xFFFFu;
+                    break;
+                }
+                cur_byte_ = data_[pos_++];
+                bits_left_ = 8;
+            }
+            const int take = (bits < bits_left_) ? bits : bits_left_;
+            bits_left_ -= take;
+            const uint32_t mask = (1u << take) - 1u;
+            const uint32_t chunk = (static_cast<uint32_t>(cur_byte_) >> bits_left_) & mask;
+            nv = ((nv << take) | (chunk ^ mask)) & 0xFFFFu;
+            bits -= take;
         }
         val_ = nv;
     }
@@ -2149,7 +2173,7 @@ inline void av1_itxfm_add(uint16_t* dst, ptrdiff_t stride, const int32_t* coeff,
     const int32_t row_max = ~row_min;
     const int32_t col_max = ~col_min;
 
-    int32_t tmp[64 * 64]{};
+    int32_t tmp[64 * 64];
     const int row_kind = kTx1dPair[txtp & 15][0];
     const int col_kind = kTx1dPair[txtp & 15][1];
     for (int y = 0; y < sh; ++y) {
@@ -2159,14 +2183,22 @@ inline void av1_itxfm_add(uint16_t* dst, ptrdiff_t stride, const int32_t* coeff,
             for (int x = 0; x < sw; ++x) {
                 const int32_t v = coeff[y + x * sh];
                 if (v) { row[x] = (v * 181 + 128) >> 8; any = true; }
+                else row[x] = 0;
             }
         } else {
             for (int x = 0; x < sw; ++x) {
                 const int32_t v = coeff[y + x * sh];
-                if (v) { row[x] = v; any = true; }
+                row[x] = v;
+                if (v) any = true;
             }
         }
+        if (sw < w) {
+            std::memset(row + sw, 0, static_cast<size_t>(w - sw) * sizeof(int32_t));
+        }
         if (any) inv_tx_1d(row, 1, td.lw + 2, row_kind, row_min, row_max);
+    }
+    if (sh < h) {
+        std::memset(tmp + sh * w, 0, static_cast<size_t>(h - sh) * static_cast<size_t>(w) * sizeof(int32_t));
     }
     for (int i = 0; i < w * sh; ++i) {
         tmp[i] = std::clamp((tmp[i] + rnd) >> shift, col_min, col_max);
@@ -2725,34 +2757,68 @@ inline void apply_sgr_unit(const uint16_t* src, uint16_t* dst, ptrdiff_t stride,
     const int bd8 = bitdepth - 8;
     const int uw = x1 - x0, uh = y1 - y0;
 
+    // Build a single shared 2D integral image (sum & sum-of-squares) over the padded unit
+    // so both rad=2 and rad=1 box filters evaluate in O(1) per pixel (exact integer arithmetic).
+    const int max_rad = (s0 > 0) ? 2 : 1;
+    const int reg_w = uw + 2 + 2 * max_rad;
+    const int reg_h = uh + 2 + 2 * max_rad;
+    const size_t iw = static_cast<size_t>(reg_w + 1);
+    std::vector<int32_t> isum(static_cast<size_t>(reg_h + 1) * iw, 0);
+    std::vector<int64_t> isq(static_cast<size_t>(reg_h + 1) * iw, 0);
+    if (s0 > 0 || s1 > 0) {
+        const int ox0 = x0 - 1 - max_rad;
+        const int oy0 = y0 - 1 - max_rad;
+        for (int ry = 0; ry < reg_h; ++ry) {
+            const int sy = std::clamp(oy0 + ry, 0, h - 1);
+            const uint16_t* sr = src + static_cast<ptrdiff_t>(sy) * stride;
+            const size_t prev_off = static_cast<size_t>(ry) * iw;
+            const size_t cur_off  = static_cast<size_t>(ry + 1) * iw;
+            int32_t* is_cur = isum.data() + cur_off;
+            const int32_t* is_prev = isum.data() + prev_off;
+            int64_t* iq_cur = isq.data() + cur_off;
+            const int64_t* iq_prev = isq.data() + prev_off;
+            int32_t rsum = 0;
+            int64_t rsq = 0;
+            for (int rx = 0; rx < reg_w; ++rx) {
+                const int sx = std::clamp(ox0 + rx, 0, w - 1);
+                const int32_t v = sr[sx];
+                rsum += v;
+                rsq += static_cast<int64_t>(v) * v;
+                is_cur[rx + 1] = is_prev[rx + 1] + rsum;
+                iq_cur[rx + 1] = iq_prev[rx + 1] + rsq;
+            }
+        }
+    }
+
     auto box_ab = [&](int rad, int s_param, int n_cnt, int one_by_x, int step_y,
                       std::vector<int32_t>& A, std::vector<int32_t>& B) {
         const int pw = uw + 2, ph = uh + 2;
         A.assign(static_cast<size_t>(ph) * static_cast<size_t>(pw), 0);
         B.assign(static_cast<size_t>(ph) * static_cast<size_t>(pw), 0);
+        const int32_t* is_p = isum.data();
+        const int64_t* iq_p = isq.data();
         for (int yy = -1; yy <= uh; ++yy) {
             if (step_y == 2 && ((y0 + yy) & 1) != 0) continue;
+            const int cy = (yy + 1) + max_rad;
+            const size_t ya = static_cast<size_t>(cy - rad) * iw;
+            const size_t yb = static_cast<size_t>(cy + rad + 1) * iw;
+            const size_t row_out = static_cast<size_t>(yy + 1) * static_cast<size_t>(pw);
+            int32_t* a_row = A.data() + row_out;
+            int32_t* b_row = B.data() + row_out;
             for (int xx = -1; xx <= uw; ++xx) {
-                int32_t sum = 0;
-                int64_t sumsq = 0;
-                for (int dy = -rad; dy <= rad; ++dy) {
-                    const int sy = std::clamp(y0 + yy + dy, 0, h - 1);
-                    const uint16_t* sr = src + static_cast<ptrdiff_t>(sy) * stride;
-                    for (int dx = -rad; dx <= rad; ++dx) {
-                        const int sx = std::clamp(x0 + xx + dx, 0, w - 1);
-                        const int32_t v = sr[sx];
-                        sum += v;
-                        sumsq += static_cast<int64_t>(v) * v;
-                    }
-                }
+                const int cx = (xx + 1) + max_rad;
+                const size_t xa = static_cast<size_t>(cx - rad);
+                const size_t xb = static_cast<size_t>(cx + rad + 1);
+                const int32_t sum = is_p[yb + xb] - is_p[ya + xb] - is_p[yb + xa] + is_p[ya + xa];
+                const int64_t sumsq = iq_p[yb + xb] - iq_p[ya + xb] - iq_p[yb + xa] + iq_p[ya + xa];
                 const int64_t a = (bd8 > 0) ? ((sumsq + (1LL << (2 * bd8 - 1))) >> (2 * bd8)) : sumsq;
                 const int64_t b = (bd8 > 0) ? ((sum + (1 << (bd8 - 1))) >> bd8) : sum;
                 const int64_t p = std::max<int64_t>(0, a * n_cnt - b * b);
                 const uint32_t z = static_cast<uint32_t>((p * s_param + (1 << 19)) >> 20);
                 const int32_t xv = kSgrXByX[std::min<uint32_t>(z, 255u)];
-                const size_t idx = static_cast<size_t>(yy + 1) * static_cast<size_t>(pw) + static_cast<size_t>(xx + 1);
-                B[idx] = xv;
-                A[idx] = static_cast<int32_t>((static_cast<int64_t>(xv) * sum * one_by_x + (1 << 11)) >> 12);
+                const size_t col = static_cast<size_t>(xx + 1);
+                b_row[col] = xv;
+                a_row[col] = static_cast<int32_t>((static_cast<int64_t>(xv) * sum * one_by_x + (1 << 11)) >> 12);
             }
         }
     };
@@ -3783,7 +3849,7 @@ private:
                 *tile_cdf_ = *frame_cdf_;
                 av1_detail::SymbolDecoder sd(ptr, tile_sz);
 
-                TileState ts;
+                TileState& ts = tile_state_;
                 ts.cur = &cur_frame_;
                 ts.cdf = tile_cdf_.get();
                 ts.mi_cols = cur_hdr_.mi_cols;
@@ -3793,6 +3859,7 @@ private:
                 ts.tc0 = cur_hdr_.tile_col_starts[tc];
                 ts.tc1 = std::min(cur_hdr_.tile_col_starts[tc + 1], cur_hdr_.mi_cols);
                 ts.last_qidx = cur_hdr_.base_q;
+                std::memset(ts.last_delta_lf, 0, sizeof(ts.last_delta_lf));
                 update_dq_tables(ts, ts.last_qidx);
                 for (int p = 0; p < 3; ++p) ts.lr_ref[p] = av1_detail::LrUnit{};
 
@@ -4995,6 +5062,7 @@ private:
     std::unique_ptr<av1_detail::Av1CdfContext> frame_cdf_;
     std::unique_ptr<av1_detail::Av1CdfContext> saved_cdf_;
     std::unique_ptr<av1_detail::Av1CdfContext> tile_cdf_;
+    TileState tile_state_;
     std::array<YuvFrame, 8> ref_pool_{};
     std::array<std::unique_ptr<av1_detail::Av1CdfContext>, 8> ref_cdfs_{};
     std::array<uint32_t, 8> ref_order_hint_{};

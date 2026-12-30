@@ -40,39 +40,65 @@ void views_init(GlContext& g) {
 }
 
 void viewport_set(uint32_t first, uint32_t end, float x, float y, float w, float h) {
-    state_changed(kSgRaster | kSgBuiltin);
     GlContext& g = ctx();
     const float lim = static_cast<float>(max_tex_size());
     w = w < lim ? w : lim, h = h < lim ? h : lim;
     if (viewports_ok()) x = within(x, kViewportMin, kViewportMax), y = within(y, kViewportMin, kViewportMax);
+    const float vy = static_cast<float>(active_fb_height(g)) - (y + h);
+    bool same = first || (g.vp.x == x && g.vp_gl_y == y && g.vp.y == vy && g.vp.width == w && g.vp.height == h);
+    for (uint32_t i = first ? first : 1u; same && i < end; ++i) {
+        const GlViewRect& v = g.more_vp[i - 1u];
+        same = v.x == x && v.y == y && v.w == w && v.h == h;
+    }
+    if (same) return;
+    state_changed(kSgRaster | kSgBuiltin);
     for (uint32_t i = first ? first : 1u; i < end; ++i) {
         GlViewRect& v = g.more_vp[i - 1u];
         v.x = x, v.y = y, v.w = w, v.h = h;
     }
     if (first) return;
     g.vp.x = x, g.vp_gl_y = y, g.vp.width = w, g.vp.height = h;
-    g.vp.y = static_cast<float>(active_fb_height(g)) - (y + h);
+    g.vp.y = vy;
 }
 
 void depth_range_set(uint32_t first, uint32_t end, double n, double f) {
-    state_changed(kSgRaster | kSgBuiltin);
     GlContext& g = ctx();
     const float n0 = within(static_cast<float>(n), 0.0f, 1.0f), f0 = within(static_cast<float>(f), 0.0f, 1.0f);
+    bool same = first || (g.vp.min_depth == n0 && g.vp.max_depth == f0);
+    for (uint32_t i = first ? first : 1u; same && i < end; ++i)
+        same = g.more_vp[i - 1u].n == n0 && g.more_vp[i - 1u].f == f0;
+    if (same) return;
+    state_changed(kSgRaster | kSgBuiltin);
     for (uint32_t i = first ? first : 1u; i < end; ++i) g.more_vp[i - 1u].n = n0, g.more_vp[i - 1u].f = f0;
     if (!first) g.vp.min_depth = n0, g.vp.max_depth = f0;
 }
 
 void scissor_set(uint32_t first, uint32_t end, const int32_t box[4]) {
-    state_changed(kSgFrag);
     GlContext& g = ctx();
+    uint32_t sc[4];
+    bool same = true;
+    if (!first) {
+        scissor_storage(box, sc);
+        same = g.sc_x == sc[0] && g.sc_y == sc[1] && g.sc_w == sc[2] && g.sc_h == sc[3];
+    }
+    for (uint32_t i = first; same && i < end; ++i) {
+        const int32_t* s = i ? g.more_sc[i - 1u] : g.sc_gl;
+        same = s[0] == box[0] && s[1] == box[1] && s[2] == box[2] && s[3] == box[3];
+    }
+    if (same) return;
+    state_changed(kSgFrag);
     for (uint32_t i = first; i < end; ++i)
         for (int k = 0; k < 4; ++k) (i ? g.more_sc[i - 1u] : g.sc_gl)[k] = box[k];
     if (!first) fb_apply_coords();
 }
 
 void scissor_enable(uint32_t first, uint32_t end, bool on) {
-    state_changed(kSgFrag);
     GlContext& g = ctx();
+    bool same = first || g.scissor_en == on;
+    for (uint32_t i = first ? first : 1u; same && i < end; ++i)
+        same = ((g.more_sc_en >> i) & 1u) == static_cast<uint32_t>(on);
+    if (same) return;
+    state_changed(kSgFrag);
     for (uint32_t i = first ? first : 1u; i < end; ++i) g.more_sc_en = on ? g.more_sc_en | 1u << i : g.more_sc_en & ~(1u << i);
     if (!first && g.scissor_en != on) g.scissor_en = on;
 }

@@ -255,16 +255,34 @@ template <PipeFmt F, bool Blend> void rt_quad(const Rt& rt, uint8_t* px, uint32_
                 }
             }
             const pipe::Blend& b = rt.blend;
-            VF v[4];
-            for (int c = 0; c < 4; ++c) {
-                const bool a = c == 3;
-                VF sf = blend_factor(a ? b.src_a : b.src_rgb, c, o, s1, d, rt.bc);
-                VF df = blend_factor(a ? b.dst_a : b.dst_rgb, c, o, s1, d, rt.bc);
-                // signed normalized: the factors are clamped to [-1, 1] too (GL 4.6 section 17.3.6)
-                if constexpr (is_snorm<F>()) sf = vclamp(sf, splat(-1.0f), splat(1.0f)), df = vclamp(df, splat(-1.0f), splat(1.0f));
-                v[c] = blend_eq(a ? b.eq_a : b.eq_rgb, o[c], sf, d[c], df);
+            if constexpr (kWord8<F>) {
+                if (b.eq_rgb == PipeBlendEq::kAdd && b.eq_a == PipeBlendEq::kAdd &&
+                    b.dst_rgb == PipeBlendFactor::kOneMinusSrcAlpha && b.dst_a == PipeBlendFactor::kOneMinusSrcAlpha &&
+                    (b.src_rgb == PipeBlendFactor::kSrcAlpha || b.src_rgb == PipeBlendFactor::kOne) &&
+                    (b.src_a == PipeBlendFactor::kSrcAlpha || b.src_a == PipeBlendFactor::kOne)) {
+                    const VF sa = o[3], inv_a = splat(1.0f) - sa;
+                    if (b.src_rgb == PipeBlendFactor::kOne) {
+                        for (int c = 0; c < 3; ++c) o[c] = o[c] + d[c] * inv_a;
+                    } else {
+                        for (int c = 0; c < 3; ++c) o[c] = o[c] * sa + d[c] * inv_a;
+                    }
+                    o[3] = (b.src_a == PipeBlendFactor::kOne ? sa : sa * sa) + d[3] * inv_a;
+                    goto blend_done;
+                }
             }
-            for (int c = 0; c < 4; ++c) o[c] = v[c];
+            {
+                VF v[4];
+                for (int c = 0; c < 4; ++c) {
+                    const bool a = c == 3;
+                    VF sf = blend_factor(a ? b.src_a : b.src_rgb, c, o, s1, d, rt.bc);
+                    VF df = blend_factor(a ? b.dst_a : b.dst_rgb, c, o, s1, d, rt.bc);
+                    // signed normalized: the factors are clamped to [-1, 1] too (GL 4.6 section 17.3.6)
+                    if constexpr (is_snorm<F>()) sf = vclamp(sf, splat(-1.0f), splat(1.0f)), df = vclamp(df, splat(-1.0f), splat(1.0f));
+                    v[c] = blend_eq(a ? b.eq_a : b.eq_rgb, o[c], sf, d[c], df);
+                }
+                for (int c = 0; c < 4; ++c) o[c] = v[c];
+            }
+            blend_done:;
         }
         if constexpr (kWord8<F>) {
             VU v = unorm(o[0], 255) << kR | unorm(o[1], 255) << 8 | unorm(o[2], 255) << kB | unorm(o[3], 255) << 24;
@@ -755,21 +773,29 @@ void Ctx::flush_impl(const Tri& t, const Setup& s, ip::Machine& wf, Frags& wfrag
     uint32_t live = wfrags.mask;
     wfrags.n = wfrags.mask = 0;
     alignas(16) float wi[ip::kGroups][4];
+    const bool affine = s.q0 == s.q1 && s.q1 == s.q2 && s.q0 > 0.0f && s.q0 < 1e30f;
+    const InterpFn ifn = affine && interp_fn_affine ? interp_fn_affine : interp_fn;
     bool jit_interped = false;
-    if (varying && interp_fn) {
+    if (varying && ifn) {
         ip::Reg* dst_regs[32];
         for (uint32_t k = 0; k < interp_nv; ++k) dst_regs[k] = wf.in(interp_reg[k]);
         InterpArgs ia{&wfrags.b1[0][0], &wfrags.b2[0][0], &wi[0][0], planes.data(), dst_regs, s.q0, s.q1, s.q2, n};
-        interp_fn(&ia);
+        ifn(&ia);
         jit_interped = true;
     }
     if (!jit_interped || has_special_fins) {
         VF b1[ip::kGroups], b2[ip::kGroups], p1[ip::kGroups], p2[ip::kGroups];
+        const VF vq0 = splat(s.q0);
         for (uint32_t g = 0; g < n && varying && !jit_interped; ++g) {
             __builtin_memcpy(&b1[g], wfrags.b1[g], 16), __builtin_memcpy(&b2[g], wfrags.b2[g], 16);
-            const VF l1 = b1[g] * s.q1, l2 = b2[g] * s.q2, sum = (1.0f - b1[g] - b2[g]) * s.q0 + l1 + l2, is = 1.0f / sum;
-            p1[g] = l1 * is, p2[g] = l2 * is;
-            __builtin_memcpy(wi[g], &sum, 16);
+            if (affine) {
+                p1[g] = b1[g], p2[g] = b2[g];
+                __builtin_memcpy(wi[g], &vq0, 16);
+            } else {
+                const VF l1 = b1[g] * s.q1, l2 = b2[g] * s.q2, sum = (1.0f - b1[g] - b2[g]) * s.q0 + l1 + l2, is = 1.0f / sum;
+                p1[g] = l1 * is, p2[g] = l2 * is;
+                __builtin_memcpy(wi[g], &sum, 16);
+            }
         }
         const float* pl = planes.data();
         for (const FsIn& in : fins) {
