@@ -1083,11 +1083,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         // Self-test ANSI/VT100 cursor positioning + SGR green color at row 3, col 1 (y=2*g_font_h, x=0).
         term_write(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, ts,
                    "\x1b[3;1H\x1b[32mA\x1b[0m");
-        // 0x00RRGGBB of a 32 bpp pixel read from the screen
-        auto screen_rgb = [&](uint32_t px) -> uint32_t {
-            if (screen_fmt == static_cast<uint32_t>(abi::Fmt2d::kXbgr8888)) return (px & 0xff00u) | (px >> 16 & 0xffu) | (px & 0xffu) << 16;
-            if (screen_fmt == static_cast<uint32_t>(abi::Fmt2d::kRgbx8888)) return px >> 8;
-            return px & 0xffffffu;
+        // Whether the pixel i read from the screen is of a color 0x00RRGGBB, or the nearest one that 16 bits have
+        const bool rgb565 = screen_fmt == static_cast<uint32_t>(abi::Fmt2d::kRgb565);
+        auto screen_is = [&](uint32_t i, uint32_t rgb) -> bool {
+            const auto* const at = reinterpret_cast<const uint8_t*>(shm_buf);
+            if (rgb565) {
+                auto ch = [](uint32_t v, uint32_t max) { return ((v & 0xffu) * max + 127u) / 255u; };
+                return abi::rd_le16(at + i * 2u) == (ch(rgb >> 16, 31u) << 11 | ch(rgb >> 8, 63u) << 5 | ch(rgb, 31u));
+            }
+            const uint32_t px = abi::rd_le32(at + i * 4u);
+            if (screen_fmt == static_cast<uint32_t>(abi::Fmt2d::kXbgr8888)) {
+                return ((px & 0xff00u) | (px >> 16 & 0xffu) | (px & 0xffu) << 16) == rgb;
+            }
+            return (screen_fmt == static_cast<uint32_t>(abi::Fmt2d::kRgbx8888) ? px >> 8 : px & 0xffffffu) == rgb;
         };
         auto cell_has_color = [&](uint32_t y_base, uint32_t want_rgb) -> bool {
             for (uint32_t r = 0; r < g_font_h; ++r) {
@@ -1098,11 +1106,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 int32_t n = abi::kErrAgain;
                 while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
                 if (n >= 32) {
-                    for (int i = 0; i < 8; ++i) {
-                        if (screen_rgb(abi::rd_le32(reinterpret_cast<const uint8_t*>(shm_buf + i * 4))) == want_rgb) {
-                            return true;
-                        }
-                    }
+                    for (uint32_t i = 0; i < 8; ++i)
+                        if (screen_is(i, want_rgb)) return true;
                 }
             }
             return false;
@@ -1149,13 +1154,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     abi::Sqe brd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dfd), 0, 16, 0, 36);
                     brd.flags = abi::kSqeFlagShm;
                     brd.aux[0] = static_cast<uint32_t>(shm_id);
-                    brd.aux[1] = 16u * 4u;
+                    brd.aux[1] = 16u * (rgb565 ? 2u : 4u);
                     int32_t bn = abi::kErrAgain;
                     while (bn == abi::kErrAgain) bn = usr::ring_call(ring, brd);
-                    if (flip_ok && bn >= 4 &&
-                        screen_rgb(abi::rd_le32(reinterpret_cast<const uint8_t*>(shm_buf))) == 0x00AABBCCu) {
-                        gem_blit_ok = true;
-                    }
+                    gem_blit_ok = flip_ok && bn >= 4 && screen_is(0, 0x00AABBCCu);
                     usr::shm_unmap(ring, gr.shm_id);
                 }
                 abi::DrmReq cl{};

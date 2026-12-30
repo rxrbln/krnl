@@ -2265,7 +2265,9 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
                 };
                 if (has(" fmt=xbgr8888")) px_val = (px_val & 0xff00u) | (px_val >> 16 & 0xffu) | (px_val & 0xffu) << 16;
                 else if (has(" fmt=rgbx8888")) px_val >>= 8;
-                ok = ((px_val & 0xffffffu) == 0x00112233u && ctl_len > 0 && ctl_info[0] >= '1' && ctl_info[0] <= '9');
+                const bool rgb565 = has(" fmt=rgb565");
+                if (rgb565) px_val &= 0xffffu;
+                ok = ((px_val & 0xffffffu) == (rgb565 ? 0x1106u : 0x00112233u) && ctl_len > 0 && ctl_info[0] >= '1' && ctl_info[0] <= '9');
             }
         }
     }
