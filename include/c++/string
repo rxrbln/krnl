@@ -52,7 +52,9 @@ template <class _CharT, class _Traits = char_traits<_CharT>, class _Alloc = allo
 
     void __ensure_cap(size_type __new_cap) {
         if (__new_cap <= __cap_) return;
-        size_type __grow = __cap_ ? __cap_ * 2 : 16;
+        constexpr size_type __max = static_cast<size_type>(-1) / sizeof(_CharT) - 1;
+        if (__new_cap > __max) __throw_length_error("basic_string");
+        size_type __grow = (__cap_ && __cap_ <= __max / 2) ? __cap_ * 2 : (__cap_ ? __max : 16);
         if (__grow < __new_cap) __grow = __new_cap;
         _CharT* __nb = __alloc_.allocate(__grow + 1);
         if (__size_ > 0) _Traits::copy(__nb, __data_, __size_);
@@ -633,43 +635,49 @@ template <> struct hash<string> {
 inline string to_string(int __v) {
     char __buf[32];
     int __n = ::snprintf(__buf, sizeof(__buf), "%d", __v);
-    return __n > 0 ? string(__buf, static_cast<size_t>(__n)) : string();
+    if (__n <= 0) return string();
+    return string(__buf, static_cast<size_t>(__n) < sizeof(__buf) ? static_cast<size_t>(__n) : sizeof(__buf) - 1);
 }
 inline string to_string(long __v) {
     char __buf[32];
     int __n = ::snprintf(__buf, sizeof(__buf), "%ld", __v);
-    return __n > 0 ? string(__buf, static_cast<size_t>(__n)) : string();
+    if (__n <= 0) return string();
+    return string(__buf, static_cast<size_t>(__n) < sizeof(__buf) ? static_cast<size_t>(__n) : sizeof(__buf) - 1);
 }
 inline string to_string(long long __v) {
     char __buf[32];
     int __n = ::snprintf(__buf, sizeof(__buf), "%lld", __v);
-    return __n > 0 ? string(__buf, static_cast<size_t>(__n)) : string();
+    if (__n <= 0) return string();
+    return string(__buf, static_cast<size_t>(__n) < sizeof(__buf) ? static_cast<size_t>(__n) : sizeof(__buf) - 1);
 }
 inline string to_string(unsigned __v) {
     char __buf[32];
     int __n = ::snprintf(__buf, sizeof(__buf), "%u", __v);
-    return __n > 0 ? string(__buf, static_cast<size_t>(__n)) : string();
+    if (__n <= 0) return string();
+    return string(__buf, static_cast<size_t>(__n) < sizeof(__buf) ? static_cast<size_t>(__n) : sizeof(__buf) - 1);
 }
 inline string to_string(unsigned long __v) {
     char __buf[32];
     int __n = ::snprintf(__buf, sizeof(__buf), "%lu", __v);
-    return __n > 0 ? string(__buf, static_cast<size_t>(__n)) : string();
+    if (__n <= 0) return string();
+    return string(__buf, static_cast<size_t>(__n) < sizeof(__buf) ? static_cast<size_t>(__n) : sizeof(__buf) - 1);
 }
 inline string to_string(unsigned long long __v) {
     char __buf[32];
     int __n = ::snprintf(__buf, sizeof(__buf), "%llu", __v);
-    return __n > 0 ? string(__buf, static_cast<size_t>(__n)) : string();
-}
-inline string to_string(float __v) {
-    char __buf[64];
-    int __n = ::snprintf(__buf, sizeof(__buf), "%f", static_cast<double>(__v));
-    return __n > 0 ? string(__buf, static_cast<size_t>(__n)) : string();
+    if (__n <= 0) return string();
+    return string(__buf, static_cast<size_t>(__n) < sizeof(__buf) ? static_cast<size_t>(__n) : sizeof(__buf) - 1);
 }
 inline string to_string(double __v) {
     char __buf[64];
     int __n = ::snprintf(__buf, sizeof(__buf), "%f", __v);
-    return __n > 0 ? string(__buf, static_cast<size_t>(__n)) : string();
+    if (__n <= 0) return string();
+    if (static_cast<size_t>(__n) < sizeof(__buf)) return string(__buf, static_cast<size_t>(__n));
+    string __out(static_cast<size_t>(__n), '\0');
+    ::snprintf(__out.data(), __out.size() + 1, "%f", __v);
+    return __out;
 }
+inline string to_string(float __v) { return to_string(static_cast<double>(__v)); }
 inline string to_string(long double __v) { return to_string(static_cast<double>(__v)); }
 
 inline long stol(const string& __str, size_t* __pos = nullptr, int __base = 10) {
@@ -698,44 +706,20 @@ inline unsigned long stoul(const string& __str, size_t* __pos = nullptr, int __b
 
 inline unsigned long long stoull(const string& __str, size_t* __pos = nullptr, int __base = 10) {
     const char* __s = __str.c_str();
-    const char* __p = __s;
-    while (::isspace(static_cast<unsigned char>(*__p))) ++__p;
-    bool __neg = false;
-    if (*__p == '+' || *__p == '-') {
-        __neg = (*__p == '-');
-        ++__p;
-    }
-    if (__base == 0) {
-        if (*__p == '0' && (__p[1] == 'x' || __p[1] == 'X')) {
-            __base = 16;
-            __p += 2;
-        } else if (*__p == '0') {
-            __base = 8;
-        } else {
-            __base = 10;
-        }
-    } else if (__base == 16 && *__p == '0' && (__p[1] == 'x' || __p[1] == 'X')) {
-        __p += 2;
-    }
-    unsigned long long __val = 0;
-    const char* __start = __p;
-    while (*__p) {
-        int __d = -1;
-        unsigned char __c = static_cast<unsigned char>(*__p);
-        if (__c >= '0' && __c <= '9') __d = __c - '0';
-        else if (__c >= 'a' && __c <= 'z') __d = __c - 'a' + 10;
-        else if (__c >= 'A' && __c <= 'Z') __d = __c - 'A' + 10;
-        if (__d < 0 || __d >= __base) break;
-        __val = __val * static_cast<unsigned long long>(__base) + static_cast<unsigned long long>(__d);
-        ++__p;
-    }
-    if (__p == __start) __throw_invalid_argument("stoull");
-    if (__pos) *__pos = static_cast<size_t>(__p - __s);
-    return __neg ? (0ULL - __val) : __val;
+    char* __end = nullptr;
+    unsigned long long __v = ::strtoull(__s, &__end, __base);
+    if (__end == __s) __throw_invalid_argument("stoull");
+    if (__pos) *__pos = static_cast<size_t>(__end - __s);
+    return __v;
 }
 
 inline long long stoll(const string& __str, size_t* __pos = nullptr, int __base = 10) {
-    return static_cast<long long>(stoull(__str, __pos, __base));
+    const char* __s = __str.c_str();
+    char* __end = nullptr;
+    long long __v = ::strtoll(__s, &__end, __base);
+    if (__end == __s) __throw_invalid_argument("stoll");
+    if (__pos) *__pos = static_cast<size_t>(__end - __s);
+    return __v;
 }
 
 inline float stof(const string& __str, size_t* __pos = nullptr) {

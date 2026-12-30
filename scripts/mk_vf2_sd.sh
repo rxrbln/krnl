@@ -21,8 +21,12 @@ payload=$fw/visionfive2_fw_payload.img
 mkdir -p "$fw"
 if [ ! -f "$spl" ] || [ ! -f "$payload" ]; then
     base=https://github.com/starfive-tech/VisionFive2/releases/download/JH7110_VF2_6.12_v6.0.0
-    [ -f "$spl" ] || curl -fL -o "$spl" "$base/u-boot-spl.bin.normal.out"
-    [ -f "$payload" ] || curl -fL -o "$payload" "$base/visionfive2_fw_payload.img"
+    if [ ! -f "$spl" ]; then
+        curl -fL -o "$spl.part" "$base/u-boot-spl.bin.normal.out" && mv -f "$spl.part" "$spl"
+    fi
+    if [ ! -f "$payload" ]; then
+        curl -fL -o "$payload.part" "$base/visionfive2_fw_payload.img" && mv -f "$payload.part" "$payload"
+    fi
 fi
 
 echo "Writing GPT boot firmware and FAT kernel partition to $dev ..."

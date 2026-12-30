@@ -28,7 +28,7 @@ constexpr size_t kDefaultStack = 64 * 1024; // a process has 4 MiB of address sp
 #else
 constexpr size_t kDefaultStack = 256 * 1024;
 #endif
-enum State : uint32_t { kJoinable, kDetached, kExited };
+enum State : uint32_t { kJoinable, kDetached, kExited, kJoined };
 
 size_t round_up(size_t n, size_t to) { return (n + to - 1) & ~(to - 1); }
 
@@ -309,14 +309,21 @@ void pthread_exit(void* result) {
     }
     krnl_libc::release_buffers();
     reap();
-    if (__atomic_exchange_n(&t->state, kExited, __ATOMIC_ACQ_REL) == kDetached) bury(t);
+    uint32_t st = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE);
+    while (st == kJoinable && !__atomic_compare_exchange_n(&t->state, &st, kExited, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+    if (st == kDetached) bury(t);
     if (__atomic_sub_fetch(&krnl_libc::g_others, 1u, __ATOMIC_ACQ_REL) == 0) futex_wake(&krnl_libc::g_others, 0);
     usr::thread_exit(t->ring, &t->tid);
 }
 
 int pthread_join(pthread_t t, void** result) {
+    if (!t) return EINVAL;
     if (t == t_self) return EDEADLK;
-    if (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == kDetached) return EINVAL;
+    uint32_t st = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (st == kDetached || st == kJoined) return EINVAL;
+        if (__atomic_compare_exchange_n(&t->state, &st, kJoined, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+    }
     while (const uint32_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE)) futex_wait(&t->tid, tid);
     if (result) *result = t->arg;
     if (t != krnl_libc::g_first) release(t);
@@ -324,12 +331,15 @@ int pthread_join(pthread_t t, void** result) {
 }
 
 int pthread_detach(pthread_t t) {
+    if (!t) return EINVAL;
     uint32_t was = kJoinable;
     if (__atomic_compare_exchange_n(&t->state, &was, kDetached, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
-    if (was == kDetached) return EINVAL;
-    bury(t);
-    reap();
-    return 0;
+    if (was == kExited && __atomic_compare_exchange_n(&t->state, &was, kDetached, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        bury(t);
+        reap();
+        return 0;
+    }
+    return EINVAL;
 }
 
 pthread_t pthread_self(void) { return t_self; }
@@ -538,6 +548,12 @@ void* pthread_getspecific(pthread_key_t key) {
 int pthread_setspecific(pthread_key_t key, const void* value) {
     Thread& t = *t_self;
     const size_t i = key & ((1u << kKeyIndexBits) - 1);
+    {
+        const Guard g(g_lock);
+        if (i >= g_key_count || g_keys[i].generation != (key >> kKeyIndexBits) || (g_keys[i].generation & 1u) == 0u) {
+            return EINVAL;
+        }
+    }
     if (i >= t.value_count) {
         if (!value) return 0;
         const size_t n = i + 8;

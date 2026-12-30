@@ -50,7 +50,7 @@ template <class _Tp, class _Alloc = allocator<_Tp>> class vector {
 
     size_type __grow_cap(size_type __min_cap) const {
         if (__min_cap > max_size()) __throw_length_error("vector::reserve");
-        size_type __g = __cap_ ? __cap_ * 2 : 4;
+        size_type __g = (__cap_ && __cap_ <= max_size() / 2) ? __cap_ * 2 : (__cap_ ? max_size() : 4);
         return __g < __min_cap ? __min_cap : __g;
     }
 

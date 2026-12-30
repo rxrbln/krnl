@@ -159,6 +159,12 @@ inline VerMatch match_symbol_version(const uint16_t* def_versym,
         // Defining module has no DT_VERSYM at all: unversioned global symbol.
         return req_ver.name ? VerMatch::kFallback : VerMatch::kExact;
     }
+    if (map_hi > map_lo) {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(def_versym);
+        if (base < map_lo || base >= map_hi || sym_idx >= (map_hi - base) / sizeof(uint16_t)) {
+            return VerMatch::kNone;
+        }
+    }
     const uint16_t vs = def_versym[sym_idx];
     const uint16_t vndx = vs & kVerSymIndexMask;
     const bool hidden = (vs & kVerSymHidden) != 0;

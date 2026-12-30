@@ -38,6 +38,10 @@ bool is_unspec6(const Nat::Ip6& a) {
     return acc == 0;
 }
 bool is_loopback6(const Nat::Ip6& a) { return a == kLoopback6; }
+bool is_v4mapped6(const Nat::Ip6& a) {
+    for (int i = 0; i < 10; ++i) if (a.b[i] != 0u) return false;
+    return a.b[10] == 0xFFu && a.b[11] == 0xFFu;
+}
 bool is_multicast6(const Nat::Ip6& a) { return a.b[0] == 0xFFu; }
 bool is_link_local6(const Nat::Ip6& a) { return a.b[0] == 0xFEu && (a.b[1] & 0xC0u) == 0x80u; }
 bool is_fd00_prefix(const Nat::Ip6& a) {
@@ -473,7 +477,7 @@ void Nat::icmp6(const Packet6& p) {
         send_ip6(reply_src, kIcmp6, head, sizeof(head), p.data + 8, p.size - 8, p.src);
         return;
     }
-    if (is_multicast6(p.dst) || is_link_local6(p.dst) || is_unspec6(p.dst) || is_fd00_prefix(p.dst) || (is_loopback6(p.dst) && !_allow_loopback)) return;
+    if (is_multicast6(p.dst) || is_link_local6(p.dst) || is_unspec6(p.dst) || is_fd00_prefix(p.dst) || is_v4mapped6(p.dst) || (is_loopback6(p.dst) && !_allow_loopback)) return;
     const uint16_t gid = rd_be16(p.data + 4);
     Icmp6* slot = nullptr;
     for (Icmp6& ic : _icmp6)
@@ -580,11 +584,13 @@ bool Nat::open_tcp6(const Packet6& p) {
             if (!_allow_loopback) return false;
             target = kLoopback6;
         } else if (is_multicast6(p.dst) || is_unspec6(p.dst) || is_link_local6(p.dst) || is_fd00_prefix(p.dst) ||
-                   (is_loopback6(p.dst) && !_allow_loopback)) {
+                   is_v4mapped6(p.dst) || (is_loopback6(p.dst) && !_allow_loopback)) {
             return false;
         }
         fd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (fd < 0) return false;
+        int v6only = 1;
+        (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
         const sockaddr_in6 a = address6(target, dport);
         if (connect(fd, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) != 0 && errno != EINPROGRESS) {
             close(fd);

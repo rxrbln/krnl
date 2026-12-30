@@ -82,8 +82,12 @@ void own_terminal(uint32_t uid) {
 
 // Starts the shell of the user that the process has become, with -c if there is a command.
 int start_shell(const usr::Account& a, bool at_home, const char* command) {
-    unsetenv("LD_LIBRARY_PATH");
-    unsetenv("LD_PRELOAD");
+    static constexpr const char* kScrubEnv[] = {
+        "LD_LIBRARY_PATH", "LD_PRELOAD", "LD_AUDIT", "LD_BIND_NOW",
+        "IFS", "ENV", "BASH_ENV", "CDPATH", "TMPDIR"
+    };
+    for (const char* v : kScrubEnv) unsetenv(v);
+    setenv("PATH", "/bin:/usr/bin:/boot:/ext2/bin", 1);
     if (at_home && (!a.home[0] || chdir(a.home) != 0)) (void)chdir("/");
     setenv("HOME", a.home[0] ? a.home : "/", 1);
     setenv("USER", a.name, 1);
@@ -234,7 +238,8 @@ int passwd(const usr::Accounts& accounts, const char* name) {
         if (!old.empty()) crypto::wipe(old.data(), old.size());
         if (!text.empty()) crypto::wipe(text.data(), text.size());
     };
-    if (!path.fmt("%sshadow", accounts.dir()) || !path.push('\0') || !next.fmt("%sshadow.new", accounts.dir()) || !next.push('\0')) {
+    if (!path.fmt("%sshadow", accounts.dir()) || !path.push('\0') ||
+        !next.fmt("%sshadow.%u.tmp", accounts.dir(), static_cast<unsigned>(getpid())) || !next.push('\0')) {
         wipe_shadow();
         return 1;
     }
@@ -266,6 +271,7 @@ int passwd(const usr::Accounts& accounts, const char* name) {
     if (fd >= 0) close(fd);
     wipe_shadow();
     if (!ok || rename(next.data(), path.data()) != 0) {
+        (void)unlink(next.data());
         perror("passwd: cannot write the shadow file");
         return 1;
     }

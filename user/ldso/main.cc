@@ -712,9 +712,10 @@ static void parse_dynamic(Module& m) {
         }
     }
     if (m.strtab) {
-        if (soname_off)  scpy(m.soname, sizeof(m.soname), m.strtab + soname_off);
-        if (rpath_off)   m.rpath = m.strtab + rpath_off;
-        if (runpath_off) m.runpath = m.strtab + runpath_off;
+        auto valid_str = [&](uint32_t off) { return m.strsz == 0 || off < m.strsz; };
+        if (soname_off && valid_str(soname_off))  scpy(m.soname, sizeof(m.soname), m.strtab + soname_off);
+        if (rpath_off && valid_str(rpath_off))    m.rpath = m.strtab + rpath_off;
+        if (runpath_off && valid_str(runpath_off)) m.runpath = m.strtab + runpath_off;
     }
     if (g_env_bind_now) m.bind_now = true;
     m.symcount = compute_symcount(m);
@@ -792,11 +793,7 @@ static int32_t try_search_list(abi::IoRing& ring, const char* path_list,
 
         char dir[128];
         size_t dir_len = 0;
-        if (seg_len == 0) {
-            dir[0] = '.';
-            dir[1] = '\0';
-            dir_len = 1;
-        } else {
+        if (seg_len > 0) {
             dir_len = ldso::expand_origin_path(p, seg_len, origin_dir, dir, sizeof(dir));
         }
 
@@ -1095,11 +1092,12 @@ static Module* load_so(abi::IoRing& ring, const char* name, bool global,
         }
     }
     parse_dynamic(m);
-    if (from_dlopen && m.noopen) {
+    if (from_dlopen && (m.noopen || m.tls_memsz > 0)) {
         unmap_module_memory(ring, m);
         m.active = false;
         --g_mod_count;
-        set_err("shared object cannot be dlopen'd (DF_1_NOOPEN)", name);
+        set_err(m.noopen ? "shared object cannot be dlopen'd (DF_1_NOOPEN)"
+                         : "dynamic PT_TLS in dlopen'd module not supported", name);
         return nullptr;
     }
     return &m;
@@ -1239,6 +1237,10 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             if (out_sym) *out_sym = nullptr;
             return true;
         }
+        if (!m.symtab || !m.strtab || (m.symcount && r_sym >= m.symcount)) {
+            set_err("relocation symbol index out of range", m.name);
+            return false;
+        }
         const ElfSym* sym = &m.symtab[r_sym];
         const uint8_t bind = static_cast<uint8_t>(sym->st_info >> 4);
         if (bind == kStbLocal) {
@@ -1246,6 +1248,10 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             if (out_m) *out_m = &m;
             if (out_sym) *out_sym = sym;
             return true;
+        }
+        if (m.strsz && sym->st_name >= m.strsz) {
+            set_err("symbol name offset out of range", m.name);
+            return false;
         }
         const char* name = m.strtab + sym->st_name;
         ldso::VerQuery req_ver{};
@@ -1292,7 +1298,13 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             uintptr_t s = 0;
             const ElfSym* sym = nullptr;
             if (!resolve(true, &s, nullptr, &sym)) return false;
-            if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
+            if (s && sym && sym->st_size) {
+                if (m.map_hi > m.map_lo && sym->st_size > m.map_hi - target_va) {
+                    set_err("COPY relocation exceeds module bounds", m.name);
+                    return false;
+                }
+                mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
+            }
             return true;
         }
         case 18u: { // R_X86_64_TPOFF64
@@ -1819,6 +1831,10 @@ static bool relocate_module(abi::IoRing& ring, Module& m) {
     }
     // Apply PT_GNU_RELRO read-only protection after all relocations (including eager JMPREL).
     if (m.relro_va && m.relro_sz && !m.relro_applied) {
+        if (m.map_hi > m.map_lo && (m.relro_va < m.map_lo || m.relro_va >= m.map_hi || m.relro_sz > m.map_hi - m.relro_va)) {
+            set_err("RELRO segment out of module bounds", m.name);
+            return false;
+        }
         const uintptr_t lo = align_down(m.relro_va, g_pagesz);
         const uintptr_t hi = align_down(m.relro_va + m.relro_sz, g_pagesz);
         if (hi > lo) {
@@ -2098,10 +2114,17 @@ static int ld_dlclose_locked(void* handle) {
         m->refcount = 1;
         return 0;
     }
-    // Run DT_FINI_ARRAY in reverse order, then DT_FINI.
-    if (m->fini_array && m->fini_arraysz) {
-        const auto* fns = reinterpret_cast<void (*const*)()>(m->fini_array);
-        const size_t n = m->fini_arraysz / sizeof(uintptr_t);
+    // Run DT_FINI_ARRAY in reverse order, then DT_FINI, outside g_dl_lock to prevent re-entrant deadlock.
+    const uintptr_t fini_arr = m->fini_array;
+    const size_t fini_sz = m->fini_arraysz;
+    const uintptr_t fini_fn = m->fini_fn;
+    m->fini_array = 0;
+    m->fini_arraysz = 0;
+    m->fini_fn = 0;
+    __atomic_store_n(&g_dl_lock, 0u, __ATOMIC_RELEASE);
+    if (fini_arr && fini_sz) {
+        const auto* fns = reinterpret_cast<void (*const*)()>(fini_arr);
+        const size_t n = fini_sz / sizeof(uintptr_t);
         for (size_t k = n; k > 0; --k) {
             const uintptr_t fn_addr = reinterpret_cast<uintptr_t>(fns[k - 1]);
             if (fn_addr != 0 && fn_addr != ~static_cast<uintptr_t>(0)) {
@@ -2109,7 +2132,8 @@ static int ld_dlclose_locked(void* handle) {
             }
         }
     }
-    if (m->fini_fn) reinterpret_cast<void (*)()>(m->fini_fn)();
+    if (fini_fn) reinterpret_cast<void (*)()>(fini_fn)();
+    while (__atomic_exchange_n(&g_dl_lock, 1u, __ATOMIC_ACQUIRE) != 0) {}
 
     Module* saved_deps[kMaxNeeded];
     const size_t saved_dep_count = m->dep_count;

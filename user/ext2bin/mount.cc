@@ -28,6 +28,14 @@ int list_mounts() {
     return 0;
 }
 
+bool safe_ctl_arg(const char* s, size_t n) {
+    if (!s || n == 0) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (static_cast<unsigned char>(s[i]) <= 0x20u) return false;
+    }
+    return true;
+}
+
 bool resolve_abs(const char* in, char* out, size_t cap) {
     if (!in || !*in) return false;
     if (in[0] == '/') {
@@ -156,6 +164,12 @@ extern "C" int main(int argc, char** argv) {
     }
     if (!src || !tgt) {
         usage();
+        return 2;
+    }
+    if (!safe_ctl_arg(src, strlen(src)) || !safe_ctl_arg(tgt, strlen(tgt)) ||
+        (fstype && !safe_ctl_arg(fstype, strlen(fstype))) ||
+        (subvol && !safe_ctl_arg(subvol, subvol_len))) {
+        fprintf(stderr, "mount: whitespace or control characters not allowed in mount arguments\n");
         return 2;
     }
 

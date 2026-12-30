@@ -61,7 +61,7 @@ inline bool unfilter_pass(const uint8_t* raw, size_t raw_len, size_t& raw_pos,
     const size_t bits_per_pixel = static_cast<size_t>(channels) * depth;
     const size_t stride = (static_cast<size_t>(pw) * bits_per_pixel + 7u) / 8u;
     const size_t bpp = (bits_per_pixel + 7u) / 8u;
-    if (raw_pos + (stride + 1u) * ph > raw_len) return false;
+    if (raw_pos > raw_len || ph > (raw_len - raw_pos) / (stride + 1u)) return false;
 
     std::vector<uint8_t> cur(stride), prev(stride, 0);
     for (uint32_t y = 0; y < ph; ++y) {

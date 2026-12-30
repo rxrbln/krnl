@@ -1482,6 +1482,7 @@ pid_t fork(void) {
             f.copied = f.unread() != 0;
             if (f.owner == krnl_libc::t_self) return;
             f.owner = nullptr;
+            f.depth = 0;
             f.lock.reset();
         };
         for (krnl_file* f : kStdStreams) free_stream(*f);
@@ -1660,7 +1661,7 @@ int vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap) {
         }
         (void)alt;
         int width = 0;
-        if (fmt[i] == '*') { width = va_arg(ap, int); if (width < 0) { left = true; width = -width; } ++i; }
+        if (fmt[i] == '*') { width = va_arg(ap, int); if (width < 0) { left = true; width = (width == INT32_MIN) ? INT32_MAX : -width; } ++i; }
         else while (fmt[i] >= '0' && fmt[i] <= '9') { width = width * 10 + (fmt[i++] - '0'); }
         int prec = -1;
         if (fmt[i] == '.') {
@@ -2513,6 +2514,7 @@ int munmap(void* addr, size_t length) {
 
 int mprotect(void* addr, size_t len, int prot) {
     if (len == 0) return 0;
+    if (len > UINT32_MAX) { errno = ENOMEM; return -1; }
     const uint32_t flags = (prot & PROT_READ ? abi::kProtRead : 0u) | (prot & PROT_WRITE ? abi::kProtWrite : 0u) | (prot & PROT_EXEC ? abi::kProtExec : 0u);
     const int32_t r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kProtect, 0, reinterpret_cast<uintptr_t>(addr), static_cast<uint32_t>(len), flags, 252));
     if (r == 0) return 0;

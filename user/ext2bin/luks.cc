@@ -197,7 +197,10 @@ int map(int fd, const luks::Volume& v, const luks::Secret& key, const char* name
     const size_t name_len = strlen(name), len = sizeof(abi::BlkCryptMap) + key.size() + name_len;
     const int32_t id = usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, static_cast<uint32_t>(len), abi::kShmPrivate, 2));
     auto* p = id > 0 ? reinterpret_cast<uint8_t*>(usr::shm_map(g_ring, static_cast<uint32_t>(id), static_cast<uint32_t>(len))) : nullptr;
-    if (!p) return abi::kErrNoMem;
+    if (!p) {
+        if (id > 0) (void)usr::shm_unmap(g_ring, static_cast<uint32_t>(id));
+        return abi::kErrNoMem;
+    }
     const abi::BlkCryptMap m{v.offset, v.size, v.iv, v.sector_size, v.discards ? abi::kCryptDiscards : 0u, static_cast<uint32_t>(key.size()), static_cast<uint32_t>(name_len)};
     memcpy(p, &m, sizeof(m));
     memcpy(p + sizeof(m), key.data(), key.size());
@@ -216,12 +219,12 @@ int open_volume(const char* device, const char* name, const char* key_path) {
     const int fd = open(device, O_RDWR);
     if (fd < 0) return fail(device, reason());
     luks::Volume v;
-    if (!load(fd, device, v)) return 1;
-    if (v.refused()) return fail(device, v.problem.data());
+    if (!load(fd, device, v)) { close(fd); return 1; }
+    if (v.refused()) { close(fd); return fail(device, v.problem.data()); }
     if (!v.other_copy) fail(device, "warning: one of the two headers is damaged");
     luks::Secret pass, key;
-    if (key_path ? !key_file(key_path, pass) : !ask("Passphrase: ", pass)) return fail(key_path ? key_path : "passphrase", "cannot be read");
-    if (!find_key(fd, device, v, pass, key)) return 1;
+    if (key_path ? !key_file(key_path, pass) : !ask("Passphrase: ", pass)) { close(fd); return fail(key_path ? key_path : "passphrase", "cannot be read"); }
+    if (!find_key(fd, device, v, pass, key)) { close(fd); return 1; }
     const int r = map(fd, v, key, name);
     close(fd);
     switch (r) {
@@ -235,10 +238,17 @@ int open_volume(const char* device, const char* name, const char* key_path) {
 }
 
 int close_volume(const char* name) {
+    if (!name || !*name) return fail("close", "empty volume name");
+    for (const char* p = name; *p; ++p) {
+        if (static_cast<unsigned char>(*p) <= 0x20u || *p == '/') return fail(name, "invalid volume name");
+    }
     usr::Vec<char> c;
     if (!c.fmt("crypt close %s", name)) return fail(name, "no memory");
     const int fd = open("/dev/blk0.ctl", O_WRONLY);
     const bool ok = fd >= 0 && write(fd, c.data(), c.size()) == static_cast<ssize_t>(c.size());
+    const int saved = errno;
+    if (fd >= 0) close(fd);
+    errno = saved;
     return ok ? 0 : fail(name, errno == ENOENT ? "no such volume" : reason());
 }
 
@@ -246,7 +256,7 @@ int dump(const char* device) {
     const int fd = open(device, O_RDONLY);
     if (fd < 0) return fail(device, reason());
     luks::Volume v;
-    if (!load(fd, device, v)) return 1;
+    if (!load(fd, device, v)) { close(fd); return 1; }
     const auto show = [](const char* what, const char* text) { // the header may hold anything
         printf("%-12s", what);
         utf8::printable(text, strlen(text), [](const char* c, size_t bytes) { fwrite(c, 1, bytes, stdout); });

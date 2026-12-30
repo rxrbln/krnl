@@ -47,21 +47,14 @@ void* alloc_unaligned(std::size_t sz, bool nothrow_flag) noexcept {
 void* alloc_aligned(std::size_t sz, std::align_val_t al, bool nothrow_flag) noexcept {
     std::size_t align = static_cast<std::size_t>(al);
     if (align < sizeof(void*)) align = sizeof(void*);
-    if (sz == 0) sz = 1;
-    // Allocate extra space for alignment padding + storing the raw malloc pointer directly before the aligned pointer.
-    const std::size_t extra = align - 1 + sizeof(void*);
-    if (sz > static_cast<std::size_t>(-1) - extra) {
+    if ((align & (align - 1)) != 0) {
         if (nothrow_flag) return nullptr;
         std::__throw_bad_alloc();
     }
+    if (sz == 0) sz = 1;
     for (;;) {
-        void* raw = std::malloc(sz + extra);
-        if (raw) {
-            std::uintptr_t base = reinterpret_cast<std::uintptr_t>(raw) + sizeof(void*);
-            std::uintptr_t aligned = (base + align - 1) & ~static_cast<std::uintptr_t>(align - 1);
-            reinterpret_cast<void**>(aligned)[-1] = raw;
-            return reinterpret_cast<void*>(aligned);
-        }
+        void* p = ::aligned_alloc(align, sz);
+        if (p) return p;
         std::new_handler h = std::get_new_handler();
         if (!h) {
             if (nothrow_flag) return nullptr;
@@ -72,9 +65,7 @@ void* alloc_aligned(std::size_t sz, std::align_val_t al, bool nothrow_flag) noex
 }
 
 void free_aligned(void* p) noexcept {
-    if (!p) return;
-    void* raw = reinterpret_cast<void**>(p)[-1];
-    std::free(raw);
+    std::free(p);
 }
 
 } // namespace

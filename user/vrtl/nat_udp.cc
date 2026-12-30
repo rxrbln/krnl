@@ -143,6 +143,9 @@ void Nat::udp6(const Packet6& p) {
         if (!_allow_loopback) return;
         target = kLoopback6;
     } else if (is_multicast6(p.dst) || is_unspec6(p.dst) || is_link_local6(p.dst) || is_fd00_prefix(p.dst) ||
+               (p.dst.b[0] == 0 && p.dst.b[1] == 0 && p.dst.b[2] == 0 && p.dst.b[3] == 0 &&
+                p.dst.b[4] == 0 && p.dst.b[5] == 0 && p.dst.b[6] == 0 && p.dst.b[7] == 0 &&
+                p.dst.b[8] == 0 && p.dst.b[9] == 0 && p.dst.b[10] == 0xFFu && p.dst.b[11] == 0xFFu) ||
                (p.dst == kLoopback6 && !_allow_loopback)) {
         return;
     }
@@ -168,6 +171,10 @@ void Nat::udp6(const Packet6& p) {
         }
         const int fd = socket(is_dns ? AF_INET : AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (fd < 0) return;
+        if (!is_dns) {
+            int v6only = 1;
+            (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+        }
         u = new Udp6{sport, p.src, has_alias ? p.dst : Ip6{}, fd, _now, has_alias, is_dns};
         if (!u || !_udp6.push(u)) {
             close(fd);

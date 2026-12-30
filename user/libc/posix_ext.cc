@@ -337,9 +337,18 @@ time_t time(time_t* tloc) {
 }
 
 int nanosleep(const struct timespec* req, struct timespec* rem) {
-    if (!req) return -1;
-    const uint64_t us = static_cast<uint64_t>(req->tv_sec) * 1000000ULL +
-                        static_cast<uint64_t>(req->tv_nsec) / 1000ULL;
+    if (!req || req->tv_sec < 0 || req->tv_nsec < 0 || req->tv_nsec >= 1000000000L) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint64_t us = 0;
+    if (static_cast<uint64_t>(req->tv_sec) > 0xFFFFFFFFULL / 1000000ULL) {
+        us = 0xFFFFFFFFULL;
+    } else {
+        us = static_cast<uint64_t>(req->tv_sec) * 1000000ULL +
+             static_cast<uint64_t>(req->tv_nsec) / 1000ULL;
+        if (us == 0 && req->tv_nsec > 0) us = 1;
+    }
     if (us > 0) usleep(static_cast<uint32_t>(us > 0xFFFFFFFFULL ? 0xFFFFFFFFu : us));
     if (rem) { rem->tv_sec = 0; rem->tv_nsec = 0; }
     return 0;

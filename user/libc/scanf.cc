@@ -43,7 +43,7 @@ struct Token {
     char*  p = inl;
     size_t len = 0, cap = sizeof(inl);
     char   inl[64];
-    Token() = default;
+    Token() { inl[0] = '\0'; }
     Token(const Token&) = delete;
     Token& operator=(const Token&) = delete;
     ~Token() { if (p != inl) free(p); }
@@ -264,7 +264,7 @@ int do_scan(Input& in, const char* fmt, va_list* ap) {
             }
             if (got == 0) return converted ? assigned : EOF;
             converted = true;
-            if (got < n) return assigned + (dst ? 1 : 0);
+            if (got < n) return assigned;
             if (dst) ++assigned;
         } else if (conv == 's') {
             char* dst = suppress ? nullptr : va_arg(*ap, char*);
@@ -313,13 +313,12 @@ int do_scan(Input& in, const char* fmt, va_list* ap) {
             Token tok;
             read_int_token(in, tok, base, width);
             converted = true;
+            if (tok.len == 0) return assigned;
             char* end = nullptr;
             const bool is_unsigned = (conv != 'd' && conv != 'i');
             unsigned long long v = is_unsigned ? strtoull(tok.p, &end, base)
                                                : static_cast<unsigned long long>(strtoll(tok.p, &end, base));
-            if (tok.len == 0 || end == tok.p || static_cast<size_t>(end - tok.p) != tok.len) {
-                if (tok.len == 0 || end == tok.p) return assigned;
-            }
+            if (end == tok.p) return assigned;
             if (!suppress) {
                 if (conv == 'p') *va_arg(*ap, void**) = reinterpret_cast<void*>(static_cast<uintptr_t>(v));
                 else store_int(ap, len, is_unsigned, v);
@@ -330,6 +329,7 @@ int do_scan(Input& in, const char* fmt, va_list* ap) {
             Token tok;
             read_float_token(in, tok, width);
             converted = true;
+            if (tok.len == 0) return assigned;
             char* end = nullptr;
             if (len == kL || len == kLD) {
                 const double v = strtod(tok.p, &end);

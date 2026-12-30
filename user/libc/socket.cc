@@ -154,8 +154,10 @@ bool switch_to(const SockRef& s, const char* leaf, int flags, decltype(Sock::sta
 
 int32_t command(const Sock& s, const char* cmd, bool nonblock = false) {
     int fd = open_leaf(s, "ctl", O_WRONLY | O_CLOEXEC);
-    if (fd < 0 || !shm()) return abi::kErrNoMem;
+    if (fd < 0) return abi::kErrNoMem;
+    if (!shm()) { close_fd(fd); return abi::kErrNoMem; }
     const size_t n = strlen(cmd);
+    if (n > kShmSize) { close_fd(fd); return abi::kErrInval; }
     memcpy(t_buf, cmd, n);
     const int32_t r = transfer(abi::OpCode::kWrite, fd, n, nonblock);
     close_fd(fd);
@@ -163,13 +165,17 @@ int32_t command(const Sock& s, const char* cmd, bool nonblock = false) {
 }
 
 bool read_leaf(const Sock& s, const char* leaf, char* text, size_t cap, bool nonblock = false) {
+    if (!text || cap == 0) return false;
     int fd = open_leaf(s, leaf, O_RDONLY | O_CLOEXEC);
-    if (fd < 0 || !shm()) return false;
+    if (fd < 0) return false;
+    if (!shm()) { close_fd(fd); return false; }
     const int32_t n = transfer(abi::OpCode::kRead, fd, cap - 1, nonblock);
     close_fd(fd);
     if (n <= 0) return false;
-    memcpy(text, t_buf, static_cast<size_t>(n));
-    text[n] = '\0';
+    size_t got = static_cast<size_t>(n);
+    if (got >= cap) got = cap - 1;
+    memcpy(text, t_buf, got);
+    text[got] = '\0';
     return true;
 }
 
@@ -235,10 +241,11 @@ bool take(const sockaddr* addr, socklen_t len, Endpoint* a) {
 // The outcome of a connect that was not waited for; false while it is open.
 bool settled(Sock& s) {
     if (!s.connecting) return true;
-    char text[32];
-    if (read_leaf(s, "ctl", text, sizeof(text), true) && strncmp(text, "state=SYN_", 10) == 0) return false;
+    char text[32]{};
+    const bool ok = read_leaf(s, "ctl", text, sizeof(text), true);
+    if (ok && strncmp(text, "state=SYN_", 10) == 0) return false;
     s.connecting = false;
-    if (strncmp(text, "state=CLOSED", 12) == 0) s.error = ECONNREFUSED;
+    if (ok && strncmp(text, "state=CLOSED", 12) == 0) s.error = ECONNREFUSED;
     return true;
 }
 
@@ -344,14 +351,16 @@ int accept4(int sockfd, struct sockaddr* addr, socklen_t* addrlen, int flags) {
     const SockRef l(sockfd);
     if (!l) return -1;
     if (l->state != Sock::kListening || !shm()) return fail(EINVAL);
+    int32_t n = 0;
     for (;;) {
-        const int32_t n = transfer(abi::OpCode::kRead, l.fd, 16);
+        n = transfer(abi::OpCode::kRead, l.fd, 15);
         if (n > 0) break;
         if (n < 0) return fail_status(n);
         uint16_t events = 0; // nothing yet, or the socket does not listen any more
         (void)krnl_libc::wait_ready(l.fd, abi::kPollIn, &events);
         if (!(events & abi::kPollIn)) return fail(EINVAL);
     }
+    t_buf[n < 16 ? n : 15] = '\0';
     const uint32_t id = static_cast<uint32_t>(atoi(t_buf));
     Sock* const s = new_sock(l->local.family);
     if (!s) return fail(ENOMEM);

@@ -109,7 +109,10 @@ template <class _CharT, class _Traits> class basic_ostream : virtual public basi
         int __prec = static_cast<int>(this->precision());
         if (__prec < 0) __prec = 6;
         int __n = ::snprintf(__buf, sizeof(__buf), __fmt, __prec, __v);
-        if (__n > 0) __write_padded(__buf, static_cast<streamsize>(__n));
+        if (__n > 0) {
+            const size_t __len = static_cast<size_t>(__n) < sizeof(__buf) ? static_cast<size_t>(__n) : sizeof(__buf) - 1;
+            __write_padded(__buf, static_cast<streamsize>(__len));
+        }
     }
 
   public:

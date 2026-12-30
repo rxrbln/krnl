@@ -129,14 +129,17 @@ inline bool extract_codestream(const uint8_t* data, size_t len, std::vector<uint
         } else if (box_sz == 0) {
             box_sz = len - pos;
         }
-        if (box_sz < hdr_sz || pos + box_sz > len) return false;
+        if (box_sz < hdr_sz || box_sz > len - pos) return false;
         const uint8_t* payload = data + pos + hdr_sz;
         size_t plen = static_cast<size_t>(box_sz - hdr_sz);
+        constexpr size_t kMaxJxlCodestream = 64u * 1024u * 1024u;
 
         if (std::memcmp(type, "jxlc", 4) == 0) {
+            if (plen > kMaxJxlCodestream - cs.size()) return false;
             cs.insert(cs.end(), payload, payload + plen);
         } else if (std::memcmp(type, "jxlp", 4) == 0 && plen > 4) {
             // 4-byte big-endian sequence index (bit 31 = last partial box)
+            if (plen - 4 > kMaxJxlCodestream - cs.size()) return false;
             cs.insert(cs.end(), payload + 4, payload + plen);
         }
         pos += static_cast<size_t>(box_sz);
