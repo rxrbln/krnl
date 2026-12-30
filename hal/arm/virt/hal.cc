@@ -19,10 +19,11 @@ void hal_trap_handler(hal::arm::TrapFrame32* frame) { hal::arm::trap_dispatch(fr
 namespace {
 
 constexpr uint32_t kRamPhysBase   = 0x40000000u;
-constexpr uint32_t kGicdBase      = 0xF0000000u; // PA 0x08000000
-constexpr uint32_t kGiccBase      = 0xF0010000u; // PA 0x08010000
-constexpr uint32_t kUartBase      = 0xF0100000u; // PA 0x09000000 (PL011)
-constexpr uint32_t kRtcBase       = 0xF0110000u; // PA 0x09010000 (PL031)
+constexpr uint32_t kRamPhysEnd    = 0xFFD00000u; // start.S maps the RAM up to here
+constexpr uint32_t kGicdBase      = 0xFFD00000u; // PA 0x08000000
+constexpr uint32_t kGiccBase      = 0xFFD10000u; // PA 0x08010000
+constexpr uint32_t kUartBase      = 0xFFE00000u; // PA 0x09000000 (PL011)
+constexpr uint32_t kRtcBase       = 0xFFE10000u; // PA 0x09010000 (PL031)
 constexpr uint32_t kUartPhys      = 0x09000000u;
 constexpr uint32_t kTimerIrq      = 30u; // Non-secure EL1 physical timer PPI
 constexpr uint32_t kUartIrq       = 33u; // PL011 SPI 1 (32 + 1)
@@ -121,14 +122,15 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
     asm volatile("mrc p15, 0, %0, c14, c0, 0" : "=r"(cntfrq));
     if (cntfrq != 0) g_timer_freq = cntfrq;
 
+    if (!dtb_pa) dtb_pa = kRamPhysBase; // where QEMU leaves it for a kernel that is an ELF file
     uint32_t ram_size = 256u << 20;
-    if (dtb_pa >= kRamPhysBase && dtb_pa < kRamPhysBase + (768u << 20)) {
+    if (dtb_pa >= kRamPhysBase && dtb_pa < kRamPhysEnd) {
         hal::fdt::FdtView fdt;
         if (hal::fdt::FdtView::parse(hal::arm::phys_to_virt(dtb_pa), fdt)) {
             hal::fdt::copy_bootargs(fdt, g_cmdline, sizeof(g_cmdline));
             uint64_t sz = 0;
             if (hal::fdt::find_memory(fdt, kRamPhysBase, 64ULL << 20, sz)) {
-                ram_size = static_cast<uint32_t>(sz > (768ULL << 20) ? (768ULL << 20) : sz);
+                ram_size = sz > kRamPhysEnd - kRamPhysBase ? kRamPhysEnd - kRamPhysBase : static_cast<uint32_t>(sz);
             }
             (void)hal::fdt::discover_simple_fb(fdt, g_fdt_fb);
             (void)hal::fdt::discover_platform_devices(fdt, g_fdt_devs, 16u, g_fdt_dev_count);

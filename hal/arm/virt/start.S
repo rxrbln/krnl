@@ -1,4 +1,4 @@
-/* ARMv7-A QEMU virt entry: build higher-half TTBR1 tables, enable MMU, jump to 0xC0100000 */
+/* ARMv7-A QEMU virt entry: build TTBR1 tables that map the RAM at its own addresses, enable MMU */
 /* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 /* SPDX-License-Identifier: GPL-2.0-only */
 
@@ -7,9 +7,8 @@
 .arm
 .section .text.boot, "ax"
 
-.equ KERN_VIRT_BASE, 0xC0000000
-.equ RAM_PHYS_BASE,  0x40000000
-.equ VA_TO_PA_OFF,   (KERN_VIRT_BASE - RAM_PHYS_BASE) /* 0x80000000 */
+.equ RAM_BASE,  0x40000000
+.equ MMIO_VIRT, 0xFFD00000      /* 2 MiB, below the high vectors */
 
 .global _start
 _start:
@@ -43,9 +42,8 @@ _start:
     dsb
     isb
 
-    /* Zero _boot_l1 (16 KiB) and _vec_l2 (4 KiB) at their physical addresses. */
+    /* Zero _boot_l1 (16 KiB) and _vec_l2 (4 KiB). */
     ldr r4, =_boot_l1
-    sub r4, r4, #VA_TO_PA_OFF
     mov r5, r4
     add r6, r4, #20480         /* 16384 + 4096 */
     mov r0, #0
@@ -54,45 +52,32 @@ _start:
     cmp r5, r6
     blo 1b
 
-    /* Temporary identity map [0x40000000, 0x44000000) (64 MiB) in boot_l1[0x400..0x43F]. */
-    ldr r1, =0x4000040E        /* PA=0x40000000, Priv RW, C=1, B=1, Section */
-    add r2, r4, #(0x400 * 4)
-    mov r3, #64
+    /* RAM [0x40000000, 0xFFD00000) at its own addresses. */
+    ldr r1, =(RAM_BASE + 0x40E) /* Priv RW, C=1, B=1, Section */
+    add r2, r4, #((RAM_BASE >> 20) * 4)
+    ldr r3, =((MMIO_VIRT - RAM_BASE) >> 20)
 2:
     str r1, [r2], #4
     add r1, r1, #0x00100000
     subs r3, r3, #1
     bne 2b
 
-    /* Higher-half direct map [0xC0000000, 0xF0000000) -> [0x40000000, 0x70000000) (768 MiB). */
-    ldr r1, =0x4000040E
-    add r2, r4, #(0xC00 * 4)
-    mov r3, #768
-3:
-    str r1, [r2], #4
-    add r1, r1, #0x00100000
-    subs r3, r3, #1
-    bne 3b
-
     /* MMIO map:
-     *   0xF0000000 -> 0x08000000 (GICv2: GICD +0x00000, GICC +0x10000)
-     *   0xF0100000 -> 0x09000000 (PL011 UART0 +0x00000, PL031 RTC +0x10000)
+     *   0xFFD00000 -> 0x08000000 (GICv2: GICD +0x00000, GICC +0x10000)
+     *   0xFFE00000 -> 0x09000000 (PL011 UART0 +0x00000, PL031 RTC +0x10000)
      */
-    add r2, r4, #(0xF00 * 4)
     ldr r1, =0x08000416        /* Device (B=1, XN=1, Priv RW, Section) */
-    str r1, [r2, #0]
+    str r1, [r2], #4
     ldr r1, =0x09000416
-    str r1, [r2, #4]
+    str r1, [r2]
 
     /* High exception vectors at 0xFFFF0000 via _vec_l2 (L1[4095], L2[0xF0]). */
     ldr r5, =_vec_l2
-    sub r5, r5, #VA_TO_PA_OFF
     orr r1, r5, #0x1           /* Coarse L2 page table */
     ldr r2, =0xFFF
     str r1, [r4, r2, lsl #2]
 
     ldr r1, =hal_vectors
-    sub r1, r1, #VA_TO_PA_OFF
     orr r1, r1, #0x1E          /* Small page, Priv RWX, C=1, B=1, Global */
     str r1, [r5, #(0xF0 * 4)]
 
@@ -116,33 +101,16 @@ _start:
     orr r0, r0, #0x00001000    /* I  = 1 */
     orr r0, r0, #0x00000005    /* C  = 1, M = 1 */
     mcr p15, 0, r0, c1, c0, 0
-    mov r0, #0
-    isb
-
-    ldr pc, =.Lhigh
-
-.Lhigh:
-    /* Remove temporary identity map [0x40000000, 0x44000000) from _boot_l1. */
-    ldr r4, =_boot_l1
-    add r2, r4, #(0x400 * 4)
-    mov r3, #64
-    mov r0, #0
-4:
-    str r0, [r2], #4
-    subs r3, r3, #1
-    bne 4b
-    mcr p15, 0, r0, c8, c7, 0  /* TLBIALL */
-    dsb
     isb
 
     /* Zero .bss */
     ldr r1, =_bss_start
     ldr r2, =_bss_end
     mov r0, #0
-5:
+3:
     cmp r1, r2
     strlo r0, [r1], #4
-    blo 5b
+    blo 3b
 
     /* Set per-mode scratch stacks for IRQ, ABT, UND, then return to SVC. */
     ldr r0, =hal_mode_scratch

@@ -19,11 +19,7 @@ extern char hal_mode_scratch[];
 
 namespace hal::arm {
 
-#ifndef KRNL_KERN_VIRT_BASE
-#define KRNL_KERN_VIRT_BASE 0xC0000000
-#endif
-constexpr uint32_t kKernVirtBase = KRNL_KERN_VIRT_BASE;
-constexpr uint32_t kMmioVirtBase = 0xF0000000u;
+constexpr uint32_t kKernVirtBase = KRNL_KERN_VIRT_BASE; // of the platform, in the Makefile
 constexpr uint32_t kUserVirtBase = 0x10000000u;
 constexpr size_t   kUserVirtSize = 0x30000000u; // 768 MiB ([0x10000000, 0x40000000) in TTBR0)
 

@@ -14,7 +14,7 @@ namespace hal::tegra {
 
 // Device sections mapped by start.S
 constexpr uint32_t kHostPhys = 0x50000000u, kPpsbPhys = 0x60000000u, kApbPhys = 0x70000000u;
-constexpr uint32_t kHostVirt = 0xF0000000u, kPpsbVirt = 0xF0100000u, kApbVirt = 0xF0200000u;
+constexpr uint32_t kHostVirt = 0xFFC00000u, kPpsbVirt = 0xFFD00000u, kApbVirt = 0xFFE00000u;
 constexpr uint32_t kSection = 0x100000u;
 
 constexpr uintptr_t dev_va(uint64_t pa) {

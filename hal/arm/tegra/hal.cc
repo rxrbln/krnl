@@ -13,6 +13,7 @@
 
 extern "C" {
 extern char _kernel_end[];
+extern uint32_t _boot_l1[];
 void hal_trap_handler(hal::arm::TrapFrame32* frame) { hal::arm::trap_dispatch(frame); }
 }
 
@@ -26,7 +27,7 @@ struct Mmio {
 };
 
 constexpr uint32_t kBlobFdt = 1, kBlobAtags = 2;
-constexpr uint32_t kDirectMapMax = 768u << 20;
+constexpr uint32_t kDirectMapMax = kHostVirt - hal::arm::kKernVirtBase, kDirectMapBoot = 768u << 20;
 
 Config g_cfg{};
 Chip g_chip = Chip::kUnknown;
@@ -158,6 +159,17 @@ uint64_t uart_of_cmdline() {
     return 0;
 }
 
+// The RAM beyond the direct map of start.S
+void extend_direct_map(uint32_t ram_base, uint64_t bytes) {
+    for (uint32_t off = kDirectMapBoot; off < bytes; off += kSection) {
+        uint32_t* entry = &_boot_l1[(hal::arm::kKernVirtBase + off) >> 20];
+        *entry = (ram_base + off) | 0x40Eu; // as in start.S
+        hal::arm::dccmvac(reinterpret_cast<uintptr_t>(entry));
+    }
+    hal::arm::dsb();
+    hal::arm::isb();
+}
+
 } // namespace
 
 extern "C" [[noreturn]] void hal_main(uintptr_t blob_pa, uint32_t ram_base, uint32_t blob_kind, uint32_t machine) {
@@ -225,7 +237,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t blob_pa, uint32_t ram_base, uint
     g_timer_gic = g_cfg.timer_irq;
     if (g_timer_gic >= 32u) (void)irq_enable(g_timer_gic);
 
-    // RAM from the device tree or ATAG_MEM, within the direct map of start.S
+    // RAM from the device tree or ATAG_MEM, all but 4 MiB of the 2 GiB a Tegra 3 can have
     uint64_t ram_end = g_cfg.ram_size ? g_cfg.ram_base + g_cfg.ram_size : ram_base + (256u << 20);
     if (ram_end > uint64_t{ram_base} + kDirectMapMax) ram_end = uint64_t{ram_base} + kDirectMapMax;
     uint64_t used_end = hal::arm::virt_to_phys(reinterpret_cast<uintptr_t>(_kernel_end));
@@ -236,6 +248,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t blob_pa, uint32_t ram_base, uint
         hal::fdt::FdtView fdt;
         if (hal::fdt::FdtView::parse(hal::arm::phys_to_virt(blob_pa), fdt)) clip_reserved(fdt, usable, ram_end);
     }
+    extend_direct_map(ram_base, ram_end - ram_base); // not what is reserved at the end, as for the secure world
     g_mem_regions[0] = hal::MemRegion{
         .base = static_cast<hal::PhysAddr>(usable),
         .size = ram_end - usable,

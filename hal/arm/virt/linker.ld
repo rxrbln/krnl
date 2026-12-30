@@ -1,4 +1,4 @@
-/* ARMv7-A QEMU virt higher-half kernel linker script (VMA 0xC0100000, PA 0x40100000) */
+/* ARMv7-A QEMU virt kernel linker script (0x40100000, physical and virtual) */
 /* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 /* SPDX-License-Identifier: GPL-2.0-only */
 
@@ -12,10 +12,10 @@ PHDRS
 
 SECTIONS
 {
-    . = 0xC0100000;
+    . = 0x40100000;
     _kernel_start = .;
 
-    .text : AT(0x40100000) {
+    .text : {
         *(.text.boot)
         *(.text.vectors)
         *(.text .text.*)

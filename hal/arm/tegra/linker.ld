@@ -1,4 +1,4 @@
-/* NVIDIA Tegra 2/3 higher-half kernel linker script (VMA 0xC0100000 = RAM base + 1 MiB, relocated at entry) */
+/* NVIDIA Tegra 2/3 higher-half kernel linker script (VMA 0x80100000 = RAM base + 1 MiB, relocated at entry) */
 /* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 /* SPDX-License-Identifier: GPL-2.0-only */
 
@@ -12,7 +12,7 @@ PHDRS
 
 SECTIONS
 {
-    . = 0xC0100000;
+    . = 0x80100000;
     _kernel_start = .;
 
     /* LMA of Tegra30 (RAM at 0x80000000); the raw image runs from any load address */

@@ -20,8 +20,8 @@ What the kernel expects at the start:
 - r2 points to a device tree or to ATAGs. Without either it uses the RAM that the mailbox reports, the SDHCI and the USB port.
 - HYP or SVC mode. The other cores wait for an address in their mailbox 3, as in the firmware.
 
-RAM is mapped at 0x80000000, not at 0xC0000000 as on the other ARM boards, so that all of the 1 GiB of a Pi 2 fits. The
-mapping ends where the memory of the VideoCore starts.
+RAM is mapped at 0x80000000, so that all of the 1 GiB of a Pi 2 fits. The mapping ends where the memory of the VideoCore
+starts.
 
 | | BCM2835 | BCM2836, BCM2837 |
 |---|---|---|

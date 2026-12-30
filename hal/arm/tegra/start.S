@@ -7,7 +7,7 @@
 .arm
 .section .text.boot, "ax"
 
-.equ KERN_VIRT_BASE, 0xC0000000
+.equ KERN_VIRT_BASE, KRNL_KERN_VIRT_BASE
 .equ KERN_OFF,       0x00100000     /* kernel runs at RAM base + 1 MiB */
 .equ FDT_MAGIC_LE,   0xEDFE0DD0     /* 0xd00dfeed stored big-endian */
 .equ ATAG_CORE,      0x54410001
@@ -211,20 +211,21 @@ _start:
     subs r0, r0, #1
     bne 11b
 
-    /* Direct map [0xC0000000, 0xF0000000) -> [RAM base, RAM base + 768 MiB) */
+    /* Direct map of the first 768 MiB from the RAM base on, hal_main maps the rest */
     ldr r0, =0x40E
     orr r1, r5, r0
-    add r2, r4, #(0xC00 * 4)
+    add r2, r4, #((KERN_VIRT_BASE >> 20) * 4)
     mov r0, #768
 12: str r1, [r2], #4
     add r1, r1, #0x00100000
     subs r0, r0, #1
     bne 12b
 
-    /* Device sections: 0xF0000000 -> 0x50000000 (host1x, Cortex-A9 private, PL310),
-     * 0xF0100000 -> 0x60000000 (ictlr, timers, CAR, flow controller),
-     * 0xF0200000 -> 0x70000000 (UARTs, PMC, MC) */
-    add r2, r4, #(0xF00 * 4)
+    /* Device sections: 0xFFC00000 -> 0x50000000 (host1x, Cortex-A9 private, PL310),
+     * 0xFFD00000 -> 0x60000000 (ictlr, timers, CAR, flow controller),
+     * 0xFFE00000 -> 0x70000000 (UARTs, PMC, MC) */
+    ldr r2, =(0xFFC * 4)
+    add r2, r4, r2
     ldr r1, =0x50000416         /* Device (B=1), XN, Priv RW, section */
     str r1, [r2, #0]
     ldr r1, =0x60000416
@@ -265,7 +266,9 @@ _start:
     ldr pc, =.Lhigh
 
 .Lhigh:
-    /* Drop the identity map */
+    /* Drop the identity map, which on Tegra 3 is the direct map */
+    cmp r8, #0
+    beq 13f
     ldr r4, =_boot_l1
     mov r1, r6, lsr #20
     add r2, r4, r1, lsl #2
@@ -278,12 +281,12 @@ _start:
     dsb
     isb
 
-    ldr r1, =_bss_start
+13: ldr r1, =_bss_start
     ldr r2, =_bss_end
     mov r0, #0
-13: cmp r1, r2
+14: cmp r1, r2
     strlo r0, [r1], #4
-    blo 13b
+    blo 14b
 
     ldr r0, =hal_mode_scratch
     cps #0x12                   /* IRQ */

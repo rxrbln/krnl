@@ -107,13 +107,13 @@ else ifeq ($(ARCH),arm)
   RIVR_TARGET := arm-krnl
   RIVR_CPU    := armv6
   QEMU        := qemu-system-arm
+  HAL_PLATFORM_FLAGS += -DKRNL_KERN_VIRT_BASE=$(if $(filter virt,$(PLATFORM)),0x40000000,0x80000000)
   # Reaches only start.o, hal.o and boot_mods.o: code built for all ARM platforms must stay ARMv6K-safe
   ifeq ($(PLATFORM),tegra)
     HAL_PLATFORM_FLAGS += -march=armv7-a -mtune=cortex-a9
   endif
   # One kernel for Raspberry Pi 0 to 3, the name is only that of the QEMU machine
   ifneq ($(filter raspi0 raspi1 raspi2,$(PLATFORM)),)
-    HAL_PLATFORM_FLAGS += -DKRNL_KERN_VIRT_BASE=0x80000000
     PI_IMG    := kernel7.img kernel.img
     SD_IMG    := build/$(ARCH)-$(PLATFORM)/sd.img
     QEMUFLAGS := -machine $(patsubst raspi1,raspi1ap,$(patsubst raspi2,raspi2b,$(PLATFORM))) -nographic -drive file=$(SD_IMG),format=raw,if=sd
