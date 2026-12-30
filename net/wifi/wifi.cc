@@ -592,8 +592,7 @@ void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, bool was_encrypt
         s->has_pending_ptk = true;
         if (s->state != WifiState::kConnected) s->ptk_valid = false; // install on Msg 3
         s->ptk_fresh = true;
-        s->last_eapol_replay = rc;
-        s->have_eapol_replay = true;
+        // Do not advance last_eapol_replay on unauthenticated M1; M3/G1 updates it after MIC verification.
 
         const uint16_t m2_info = static_cast<uint16_t>(key_ver | kKeyInfoPairwise | kKeyInfoMic);
         const uint16_t m2_klen = (desc_type == kKeyDescRsn) ? 0u : key_len;

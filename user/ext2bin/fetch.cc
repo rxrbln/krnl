@@ -27,27 +27,54 @@ uint32_t parse_ipv4(const char* s) {
            ((parts[2] & 0xFFu) << 8) | (parts[3] & 0xFFu);
 }
 
+bool safe_http_token(const char* s) {
+    if (!s || !*s) return false;
+    for (const char* p = s; *p; ++p) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if (c <= 0x20u || c >= 0x7Fu) return false;
+    }
+    return true;
+}
+
 bool parse_url(const char* url, char* host_out, size_t host_cap, int& port_out, const char*& path_out) {
     if (strncmp(url, "http://", 7) != 0) return false;
     const char* p = url + 7;
     size_t hlen = 0;
     while (*p != '\0' && *p != ':' && *p != '/') {
-        if (hlen + 1 < host_cap) host_out[hlen++] = *p;
-        ++p;
+        if (hlen + 1 >= host_cap) return false;
+        host_out[hlen++] = *p++;
     }
     host_out[hlen] = '\0';
     port_out = 80;
     if (*p == ':') {
         ++p;
         int port = 0;
+        if (*p < '0' || *p > '9') return false;
         while (*p >= '0' && *p <= '9') {
+            if (port > 65535) return false;
             port = port * 10 + (*p - '0');
             ++p;
         }
-        if (port > 0 && port <= 65535) port_out = port;
+        if (port <= 0 || port > 65535 || (*p != '\0' && *p != '/')) return false;
+        port_out = port;
     }
     path_out = (*p == '/') ? p : "/";
-    return hlen > 0;
+    return safe_http_token(host_out) && safe_http_token(path_out);
+}
+
+bool parse_clen_value(const char* s, const char* end, unsigned long long& out) {
+    while (s < end && (*s == ' ' || *s == '\t')) ++s;
+    while (end > s && (end[-1] == ' ' || end[-1] == '\t')) --end;
+    if (s >= end) return false;
+    unsigned long long v = 0;
+    for (; s < end; ++s) {
+        if (*s < '0' || *s > '9') return false;
+        const unsigned d = static_cast<unsigned>(*s - '0');
+        if (v > (~0ULL - d) / 10ULL) return false;
+        v = v * 10ULL + d;
+    }
+    out = v;
+    return true;
 }
 
 } // namespace
@@ -57,7 +84,7 @@ extern "C" int main(int argc, char** argv) {
     int port = 0;
     const char* path = nullptr;
     const char* out_path = nullptr;
-    char host_buf[64]{};
+    char host_buf[256]{};
 
     int arg_idx = 1;
     if (argc >= 2 && strncmp(argv[1], "http://", 7) == 0) {
@@ -83,7 +110,10 @@ extern "C" int main(int argc, char** argv) {
         }
     }
 
-    if (!host || port <= 0 || port > 65535 || !path) return 1;
+    if (!safe_http_token(host) || port <= 0 || port > 65535 || !safe_http_token(path) || path[0] != '/') {
+        fprintf(stderr, "fetch: invalid host, port, or path\n");
+        return 1;
+    }
 
     const int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) return 1;
@@ -100,14 +130,24 @@ extern "C" int main(int argc, char** argv) {
         return 7; // like curl: no connection, so a caller can tell it from other failures
     }
 
-    char req[256]{};
+    char req[1024]{};
     const int rn = snprintf(req, sizeof(req), "GET %s HTTP/1.0\r\nHost: %s\r\n\r\n", path, host);
-    if (rn <= 0 || send(s, req, static_cast<size_t>(rn), 0) <= 0) {
+    if (rn <= 0 || static_cast<size_t>(rn) >= sizeof(req)) {
         close(s);
+        fprintf(stderr, "fetch: request too long\n");
         return 1;
+    }
+    for (size_t sent = 0; sent < static_cast<size_t>(rn);) {
+        const ssize_t w = send(s, req + sent, static_cast<size_t>(rn) - sent, 0);
+        if (w <= 0) {
+            close(s);
+            return 1;
+        }
+        sent += static_cast<size_t>(w);
     }
 
     // The header ends at the first empty line, the body behind it goes out as it arrives
+    constexpr size_t kMaxHdrBytes = 65536u;
     size_t cap = 4096, total = 0, head = 0;
     char* rx = static_cast<char*>(malloc(cap));
     ssize_t n = 0;
@@ -117,25 +157,45 @@ extern "C" int main(int argc, char** argv) {
         rx[total] = '\0';
         if (const char* end = strstr(rx + from, "\r\n\r\n")) head = static_cast<size_t>(end - rx) + 4;
         if (!head && total + 1 == cap) {
+            if (cap >= kMaxHdrBytes) {
+                free(rx);
+                rx = nullptr;
+                break;
+            }
             char* more = static_cast<char*>(realloc(rx, cap *= 2));
             if (!more) free(rx);
             rx = more;
         }
     }
-    const char* status = head && strncmp(rx, "HTTP/", 5) == 0 ? strchr(rx, ' ') : nullptr;
+    const char* status = rx && head && strncmp(rx, "HTTP/", 5) == 0 ? strchr(rx, ' ') : nullptr;
     if (!status || strncmp(status, " 200", 4) != 0) {
         fprintf(stderr, status ? "fetch: HTTP status%.4s\n" : "fetch: no HTTP response\n", status);
+        free(rx);
+        close(s);
         return 1;
     }
     bool has_clen = false;
     unsigned long long content_len = 0;
     for (const char* line = strstr(rx, "\r\n"); line && line + 4 < rx + head; line = strstr(line + 2, "\r\n")) {
-        if (strncasecmp(line + 2, "Content-Length:", 15) == 0) content_len = strtoull(line + 17, nullptr, 10), has_clen = true;
+        if (strncasecmp(line + 2, "Content-Length:", 15) == 0) {
+            const char* eol = strstr(line + 17, "\r\n");
+            unsigned long long parsed = 0;
+            if (!eol || !parse_clen_value(line + 17, eol, parsed) || (has_clen && parsed != content_len)) {
+                fprintf(stderr, "fetch: invalid Content-Length\n");
+                free(rx);
+                close(s);
+                return 1;
+            }
+            content_len = parsed;
+            has_clen = true;
+        }
     }
 
     FILE* out = out_path ? fopen(out_path, "w") : stdout;
     if (!out) {
         fprintf(stderr, "fetch: cannot write %s\n", out_path);
+        free(rx);
+        close(s);
         return 1;
     }
     unsigned long long done = 0;
@@ -144,6 +204,9 @@ extern "C" int main(int argc, char** argv) {
         if (has_clen && have > content_len - done) have = static_cast<size_t>(content_len - done);
         if (have && fwrite(at, 1, have, out) != have) {
             fprintf(stderr, "fetch: write failed\n");
+            if (out_path) fclose(out);
+            free(rx);
+            close(s);
             return 1;
         }
         done += have;

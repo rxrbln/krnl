@@ -284,6 +284,20 @@ void parse_and_prepare(Conn& c, size_t hdr_end, const char* root, bool once, boo
         return;
     }
 
+    // Reject intermediate symlinks beneath root so a symlinked directory cannot escape docroot.
+    const size_t base_off = strlen(root_pfx);
+    for (size_t i = base_off + 1; full[i] != '\0'; ++i) {
+        if (full[i] != '/') continue;
+        full[i] = '\0';
+        struct stat dst{};
+        const bool ok = (lstat(full, &dst) == 0 && S_ISDIR(dst.st_mode));
+        full[i] = '/';
+        if (!ok) {
+            prepare_error(c, 404, "Not Found", "not found\n");
+            return;
+        }
+    }
+
     const int fd = open(full, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     struct stat st{};
     if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -316,6 +330,26 @@ void parse_and_prepare(Conn& c, size_t hdr_end, const char* root, bool once, boo
     c.deadline_ms = now_ms() + kWriteTimeoutMs;
 }
 
+void process_buffered_req(Conn& c, const char* root, bool once, bool chrooted) {
+    c.req[c.req_len] = '\0';
+    const size_t hdr_end = find_header_end(c.req, c.req_len);
+    if (!hdr_end) {
+        if (c.req_len >= kMaxReqHdr) {
+            c.keep_alive = false;
+            prepare_error(c, 431, "Request Header Fields Too Large", "headers too large\n");
+        }
+        return;
+    }
+    parse_and_prepare(c, hdr_end, root, once, chrooted);
+    // Preserve any pipelined bytes for keep-alive reuse.
+    if (c.req_len > hdr_end) {
+        memmove(c.req, c.req + hdr_end, c.req_len - hdr_end);
+        c.req_len -= hdr_end;
+    } else {
+        c.req_len = 0;
+    }
+}
+
 void handle_read(Conn& c, const char* root, bool once, bool chrooted) {
     const size_t room = kMaxReqHdr - c.req_len;
     if (!room) {
@@ -334,23 +368,7 @@ void handle_read(Conn& c, const char* root, bool once, bool chrooted) {
         return;
     }
     c.req_len += static_cast<size_t>(n);
-    c.req[c.req_len] = '\0';
-    const size_t hdr_end = find_header_end(c.req, c.req_len);
-    if (!hdr_end) {
-        if (c.req_len >= kMaxReqHdr) {
-            c.keep_alive = false;
-            prepare_error(c, 431, "Request Header Fields Too Large", "headers too large\n");
-        }
-        return;
-    }
-    parse_and_prepare(c, hdr_end, root, once, chrooted);
-    // Preserve any pipelined bytes for keep-alive reuse.
-    if (c.req_len > hdr_end) {
-        memmove(c.req, c.req + hdr_end, c.req_len - hdr_end);
-        c.req_len -= hdr_end;
-    } else {
-        c.req_len = 0;
-    }
+    process_buffered_req(c, root, once, chrooted);
 }
 
 // Returns true if a full response completed (used by --once).
@@ -409,7 +427,19 @@ bool handle_write(Conn& c, bool once) {
     return true;
 }
 
-bool drop_privileges(const char* root, bool do_chroot, bool has_uid, uint32_t uid, uint32_t gid) {
+bool parse_u32_strict(const char* s, uint32_t& out) {
+    if (!s || !*s) return false;
+    uint64_t v = 0;
+    for (const char* p = s; *p; ++p) {
+        if (*p < '0' || *p > '9') return false;
+        v = v * 10u + static_cast<uint64_t>(*p - '0');
+        if (v > 0xFFFFFFFFULL) return false;
+    }
+    out = static_cast<uint32_t>(v);
+    return true;
+}
+
+bool drop_privileges(const char* root, bool do_chroot, bool has_uid, bool has_gid, uint32_t uid, uint32_t gid) {
     abi::IoRing& ring = krnl_libc::ring();
     if (do_chroot) {
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnshare, 0, 0, 0, 0, 0)) != abi::kErrOk) {
@@ -438,9 +468,11 @@ bool drop_privileges(const char* root, bool do_chroot, bool has_uid, uint32_t ui
             return false;
         }
     }
-    if (has_uid) {
+    if (has_uid || has_gid) {
+        const uint32_t target_uid = has_uid ? uid : static_cast<uint32_t>(getuid());
+        const uint32_t target_gid = has_gid ? gid : target_uid;
         if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kGroups, 0, 0, 0, abi::kGroupsSet, 0)) != abi::kErrOk ||
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, uid, 0, 0, gid, 0)) != abi::kErrOk) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, target_uid, 0, 0, target_gid, 0)) != abi::kErrOk) {
             fputs("httpd: setuid failed\n", stderr);
             return false;
         }
@@ -459,6 +491,7 @@ extern "C" int main(int argc, char** argv) {
     bool once = false;
     bool do_chroot = false;
     bool has_uid = false;
+    bool has_gid = false;
     uint32_t uid = 0, gid = 0;
     const char* root = nullptr;
 
@@ -468,11 +501,17 @@ extern "C" int main(int argc, char** argv) {
         } else if (strcmp(argv[i], "--chroot") == 0) {
             do_chroot = true;
         } else if (strcmp(argv[i], "--uid") == 0 && i + 1 < argc) {
+            if (!parse_u32_strict(argv[++i], uid)) {
+                fputs("httpd: invalid --uid\n", stderr);
+                return 2;
+            }
             has_uid = true;
-            uid = static_cast<uint32_t>(atoi(argv[++i]));
-            if (!gid) gid = uid;
         } else if (strcmp(argv[i], "--gid") == 0 && i + 1 < argc) {
-            gid = static_cast<uint32_t>(atoi(argv[++i]));
+            if (!parse_u32_strict(argv[++i], gid)) {
+                fputs("httpd: invalid --gid\n", stderr);
+                return 2;
+            }
+            has_gid = true;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             usage();
             return 0;
@@ -482,8 +521,8 @@ extern "C" int main(int argc, char** argv) {
             usage();
             return 2;
         } else {
-            const int p = atoi(argv[i]);
-            if (p <= 0 || p > 65535) {
+            uint32_t p = 0;
+            if (!parse_u32_strict(argv[i], p) || p == 0 || p > 65535) {
                 usage();
                 return 2;
             }
@@ -538,7 +577,7 @@ extern "C" int main(int argc, char** argv) {
         return 1;
     }
 
-    if (!drop_privileges(root_buf, do_chroot, has_uid, uid, gid)) {
+    if (!drop_privileges(root_buf, do_chroot, has_uid, has_gid, uid, gid)) {
         close(ls);
         return 1;
     }
@@ -614,11 +653,23 @@ extern "C" int main(int argc, char** argv) {
                 }
                 if (c.state == Conn::kReadReq && (re & (POLLIN | POLLHUP))) {
                     handle_read(c, active_root, once, do_chroot);
-                    if (c.state == Conn::kWriteResp) {
-                        if (handle_write(c, once) && once) done = true;
+                    while (c.state == Conn::kWriteResp) {
+                        if (handle_write(c, once) && once) { done = true; break; }
+                        if (c.state == Conn::kReadReq && c.req_len > 0) {
+                            process_buffered_req(c, active_root, once, do_chroot);
+                        } else {
+                            break;
+                        }
                     }
                 } else if (c.state == Conn::kWriteResp && (re & (POLLOUT | POLLHUP))) {
-                    if (handle_write(c, once) && once) done = true;
+                    while (c.state == Conn::kWriteResp) {
+                        if (handle_write(c, once) && once) { done = true; break; }
+                        if (c.state == Conn::kReadReq && c.req_len > 0) {
+                            process_buffered_req(c, active_root, once, do_chroot);
+                        } else {
+                            break;
+                        }
+                    }
                 }
             }
         }

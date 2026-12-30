@@ -334,7 +334,7 @@ struct Input {
         fd = open(path, O_RDWR | O_NONBLOCK);
         if (fd < 0) return false;
         live = true;
-        if (!strcmp(name, "lo") || !strncmp(name, "wg", 2)) link = CaptureLink::kRawIp;
+        if (!strcmp(name, "lo") || !strncmp(name, "wg", 2) || !strncmp(name, "tun", 3) || !strncmp(name, "wwan", 4)) link = CaptureLink::kRawIp;
         char cmd[32];
         const int len = snprintf(cmd, sizeof(cmd), "snaplen %u", snap);
         if (write(fd, cmd, len) != len) return false;

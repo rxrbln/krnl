@@ -53,6 +53,7 @@ public:
         for (unsigned i = 0, x = 0, y = 21, z = 42; i < 21; ++i, x = (x + 22) % 63, y = (y + 22) % 63, z = (z + 22) % 63)
             put(static_cast<uint32_t>(a[x]) << 16 | static_cast<uint32_t>(a[y]) << 8 | a[z], 4);
         put(a[63], 2);
+        wipe(&h, sizeof(h));
         wipe(a, sizeof(a)), wipe(b, sizeof(b)), wipe(p, sizeof(p)), wipe(s, sizeof(s));
     }
 
@@ -79,7 +80,9 @@ public:
         char got[kHashLen];
         if (len != sizeof(got)) return false;
         hash(got, key, key_len, salt, salt_len < kSaltMax ? salt_len : kSaltMax, rounds);
-        return equal(got, want, sizeof(got));
+        const bool ok = equal(got, want, sizeof(got));
+        wipe(got, sizeof(got));
+        return ok;
     }
 
 private:

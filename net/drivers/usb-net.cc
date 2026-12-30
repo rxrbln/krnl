@@ -209,10 +209,13 @@ bool open_data(UsbNet* d) {
         return n;
     };
     set_endpoint(d, &d->rx, f.ep_in, true, f.max_pkt_in, f.burst_in);
+    if (d->rx_size == 0u || d->rx_size > kRxBytes || d->tx_size == 0u || d->tx_size > kTxBytes) return false;
     d->rx.buf_size = buf_size(d->rx_size);
+    if (d->rx.buf_size > kRxBytes) return false;
     d->rx.slots = d->rx.bufs = kRxBytes / d->rx.buf_size;
     set_endpoint(d, &d->tx, f.ep_out, false, f.max_pkt_out, f.burst_out);
     d->tx.buf_size = buf_size(d->tx_size);
+    if (d->tx.buf_size > kTxBytes) return false;
     d->tx.bufs = kTxBytes / d->tx.buf_size;
     d->tx.slots = 2u * d->tx.bufs;
     return d->held.resize(d->rx.bufs) && usb::usb_pipe_open(d->hcd, &d->rx) && usb::usb_pipe_open(d->hcd, &d->tx);

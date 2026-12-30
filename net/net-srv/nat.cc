@@ -116,8 +116,7 @@ void update_flag() { g_nat = !g_rules.empty() || g_nat_count > 0; }
 
 void ensure_key() {
     if (g_nat_keyed) return;
-    if (!secure_random(g_nat_key, sizeof(g_nat_key)))
-        for (uint64_t& k : g_nat_key) k = static_cast<uint64_t>(random32()) << 32 | random32();
+    init_siphash_key(g_nat_key);
     g_nat_keyed = true;
 }
 
@@ -651,7 +650,7 @@ NatRule* find_rule_by_id(uint32_t id) {
 }
 
 void attach_dnat_state(Flow* f, const PendingDnat& pd, uint32_t out_zone) {
-    if (!f || track_flow_nat(f) || !track_reserve_nat(sizeof(NatState)) || !grow_tables()) return;
+    if (!f || track_flow_nat(f) || !track_reserve_nat(sizeof(NatState), f) || !grow_tables()) return;
     NatState* ns = make<NatState>();
     if (!ns) return;
     ns->flow = f;
@@ -983,7 +982,7 @@ bool nat_postrouting(Iface* in, Iface* out, uint8_t* pkt, size_t have, size_t to
             ns->reply_in = make_tuple(ns->nat_dst, ns->nat_src, is_echo ? ns->nat_sport : ns->nat_dport, ns->nat_sport, ns->proto, rsub, out_zone);
             link_reply(ns);
         } else {
-            if (!track_reserve_nat(sizeof(NatState))) return false;
+            if (!track_reserve_nat(sizeof(NatState), f)) return false;
             ns = make<NatState>();
             if (!ns) return false;
             ns->flow = f;

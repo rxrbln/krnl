@@ -143,6 +143,29 @@ fn isize run_selftest() {
     1
 }
 
+fn bool valid_host(*u8 s, isize max_len) {
+    isize n = cstr_len(s);
+    if n <= 0 || n > max_len { return false; }
+    for (isize i = 0; i < n; i += 1) {
+        u8 c = s[i];
+        if c <= 0x20 || c >= 0x7f || c == '!' { return false; }
+    }
+    true
+}
+
+fn bool read_random(*u8 dst, isize need) {
+    i64 rfd = open("/dev/random");
+    if rfd < 0 { return false; }
+    isize got = 0;
+    while got < need {
+        i64 r = read(rfd, &dst[got], (need - got) as i64);
+        if r <= 0 { close(rfd); return false; }
+        got += r as isize;
+    }
+    close(rfd);
+    true
+}
+
 fn isize main(isize argc, **u8 argv) {
     if argc < 2 || (argv[1][0] == '-' && argv[1][1] == '-') {
         return run_selftest();
@@ -150,6 +173,11 @@ fn isize main(isize argc, **u8 argv) {
     *u8 host = argv[1];
     *u8 port = "443";
     if (argc >= 3) port = argv[2];
+    if !valid_host(host, 253) || !valid_host(port, 5) {
+        print("httpsget: invalid host or port");
+        return 1;
+    }
+    isize hlen = cstr_len(host);
 
     i64 cfd = open("/dev/net/tcp/clone");
     if cfd < 0 {
@@ -175,11 +203,11 @@ fn isize main(isize argc, **u8 argv) {
 
     i64 ctl = open(&ctl_path[0], O_RDWR, 0);
     if ctl < 0 { close(cfd); return 1; }
-    [128]u8 cmd;
-    p = str_copy(&cmd[0], 128, "connect ");
-    p = str_append(&cmd[0], p, 128, host);
-    p = str_append(&cmd[0], p, 128, "!");
-    p = str_append(&cmd[0], p, 128, port);
+    [320]u8 cmd;
+    p = str_copy(&cmd[0], 320, "connect ");
+    p = str_append(&cmd[0], p, 320, host);
+    p = str_append(&cmd[0], p, 320, "!");
+    p = str_append(&cmd[0], p, 320, port);
     if write(ctl, &cmd[0], p as i64) < 0 {
         close(ctl); close(cfd);
         print("httpsget: TCP connect failed");
@@ -191,14 +219,20 @@ fn isize main(isize argc, **u8 argv) {
     [32]u8 c_priv;
     [32]u8 c_pub;
     [32]u8 rand32;
-    for (isize i = 0; i < 32; i += 1) {
-        c_priv[i] = (0x31 + i * 7) as u8;
-        rand32[i] = (0x73 + i * 11) as u8;
+    if !read_random(&c_priv[0], 32) || !read_random(&rand32[0], 32) {
+        close(dfd); close(ctl); close(cfd);
+        print("httpsget: failed to read /dev/random");
+        return 1;
     }
     x25519_public(&c_pub[0], &c_priv[0]);
 
-    [300]u8 rec;
-    isize ch_len = tls13_build_client_hello(host, cstr_len(host), &rand32[0], &c_pub[0], &rec[5]);
+    [512]u8 rec;
+    isize ch_len = tls13_build_client_hello(host, hlen, &rand32[0], &c_pub[0], &rec[5]);
+    if ch_len <= 0 || ch_len > 507 {
+        close(dfd); close(ctl); close(cfd);
+        print("httpsget: ClientHello too large");
+        return 1;
+    }
     rec[0] = TLS_REC_HANDSHAKE;
     rec[1] = 0x03; rec[2] = 0x01;
     rec[3] = ((ch_len >> 8) & 0xff) as u8;

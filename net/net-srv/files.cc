@@ -86,6 +86,7 @@ Vec<uint32_t> g_tcp_free, g_udp_free, g_session_free;
 Vec<Request> g_waiting;
 usr::ReadyFiles g_polled;
 Query* g_last[static_cast<size_t>(QueryKind::kCount)];
+uint32_t g_last_uid[static_cast<size_t>(QueryKind::kCount)];
 
 constexpr size_t kWindows = sizeof(void*) == 4 ? 2 : 64; // cache active client SHM windows
 usr::ClientShmWindow g_windows[kWindows];
@@ -1494,6 +1495,9 @@ int32_t nat_file_write(const abi::IpcMsg& m, Session* s) {
 int32_t session_write(Request& r, Session* s) {
     const abi::IpcMsg& m = r.msg;
     size_t n = 0;
+    const bool admin = s->file == File::kCtl || s->file == File::kIfCtl || s->file == File::kFirewall ||
+                       s->file == File::kNat || s->file == File::kNtp || s->file == File::kTftp;
+    if (admin && !abi::client_root(m)) return abi::kErrPerm;
     if (s->file == File::kFirewall) return firewall_write(m, s);
     if (s->file == File::kNat) return nat_file_write(m, s);
     if (is_query(s->file)) {
@@ -1505,9 +1509,11 @@ int32_t session_write(Request& r, Session* s) {
             s->query = q;
             s->own = true;
             s->filled = false;
-            Query*& last = g_last[query_index(s->file)];
+            const size_t qi = query_index(s->file);
+            Query*& last = g_last[qi];
             query_unref(last);
             query_ref(last = q);
+            g_last_uid[qi] = s->owner_uid;
             r.taken = static_cast<int32_t>(n);
         }
         if (!query_done(s->query)) return kPend;
@@ -1529,10 +1535,11 @@ int32_t session_write(Request& r, Session* s) {
 int32_t session_read(Request& r, Session* s) {
     const abi::IpcMsg& m = r.msg;
     if (is_query(s->file)) {
-        Query*& last = g_last[query_index(s->file)];
-        if (!s->query) { // the answer to what another process asked, else a check
-            if (last) query_ref(s->query = last);
-            else if (!(s->query = query_start(static_cast<QueryKind>(query_index(s->file)), nullptr, 0))) return abi::kErrNoMem;
+        const size_t qi = query_index(s->file);
+        Query*& last = g_last[qi];
+        if (!s->query) { // the answer to what another process asked (same uid or root), else a check
+            if (last && (s->owner_uid == 0u || g_last_uid[qi] == s->owner_uid)) query_ref(s->query = last);
+            else if (!(s->query = query_start(static_cast<QueryKind>(qi), nullptr, 0))) return abi::kErrNoMem;
         }
         if (!query_done(s->query)) return kPend;
         if (query_status(s->query) < 0) return query_status(s->query);
@@ -1688,7 +1695,7 @@ int32_t open_file(const abi::IpcMsg& m) {
         }
         s->file = f.file;
         s->owner_uid = abi::client_root(m) ? 0u : m.client_uid;
-        s->tcp = path.len() && path.data()[0] == 't';
+        s->tcp = (f.cls == kTcp);
         if (f.ifc) __builtin_memcpy(s->name, f.ifc->name, sizeof(s->name));
         return static_cast<int32_t>(make_fid(kSession, static_cast<uint32_t>(id), 1));
     }

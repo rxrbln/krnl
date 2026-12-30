@@ -5,6 +5,7 @@
 #include "../common/cmdline.h"
 #include "../common/ring_client.h"
 #include "abi/utf8.h"
+#include "crypto/wipe.h"
 #include "usr/usr.h"
 #include "../../gpu/core/mem.h"
 #include "../../gpu/core/vec.h"
@@ -367,6 +368,8 @@ private:
                 const size_t n = (static_cast<uint32_t>(r) < kChunk) ? static_cast<size_t>(r) : kChunk;
                 for (size_t i = 0; i < n; ++i) in[i] = shm_[kShmRead + i];
                 telnet_input(s, in, n);
+            } else if (r == 0) {
+                client_gone(s, " (eof ", 0);
             } else if (r < 0 && !is_idle(r)) {
                 client_gone(s, " (read error ", r);
             }
@@ -503,7 +506,7 @@ private:
 
     void check_password(Session& s) {
         const bool ok = password_ok(s.line, s.line_len);
-        for (size_t i = 0; i < sizeof(s.line); ++i) s.line[i] = '\0';
+        crypto::wipe(s.line, sizeof(s.line));
         s.line_len = 0;
         (void)s.to_net.append("\r\n");
         if (ok) {
@@ -635,6 +638,8 @@ private:
     // TCP peer vanished: hang up the PTY and let the shell collect its foreground job.
     void client_gone(Session& s, const char* what, int32_t err) {
         if (s.data_fd < 0) return;
+        crypto::wipe(s.line, sizeof(s.line));
+        s.line_len = 0;
         log_fmt("[rshd] connection closed by %s%s%u)\n", s.peer, what, static_cast<unsigned>(-err));
         s.to_net.reset();
         close_conn(s);

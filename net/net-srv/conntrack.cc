@@ -137,21 +137,24 @@ void erase(Flow* f) {
 }
 
 // Unanswered attempts and fragment state always go before established flows.
-bool evict() {
+bool evict(const Flow* protect = nullptr) {
     static constexpr Class kOrder[] = {kFragments, kOpening, kClosing, kAnswered, kHalfClosed, kOpen};
     for (Class c : kOrder) {
         const Age& a = g_age[c];
         if (!a.count) continue;
-        erase(a.oldest);
+        Flow* victim = a.oldest;
+        while (victim == protect) victim = victim->newer;
+        if (!victim) continue;
+        erase(victim);
         ++g_evicted;
         return true;
     }
     return false;
 }
 
-bool make_room(size_t bytes) {
+bool make_room(size_t bytes, const Flow* protect = nullptr) {
     while (g_bytes + g_table.size() * sizeof(Flow*) + bytes > g_limit)
-        if (!evict()) return false;
+        if (!evict(protect)) return false;
     return true;
 }
 
@@ -160,8 +163,7 @@ bool grow() {
     if (g_count < g_table.size()) return true;
     Vec<Flow*> bigger;
     if (!bigger.resize(g_table.size() ? 2 * g_table.size() : 64)) return !g_table.empty();
-    if (!secure_random(g_key, sizeof(g_key)))
-        for (uint64_t& k : g_key) k = static_cast<uint64_t>(random32()) << 32 | random32();
+    init_siphash_key(g_key);
     g_table = static_cast<Vec<Flow*>&&>(bigger);
     for (const Age& a : g_age)
         for (Flow* f = a.oldest; f; f = f->newer) {
@@ -393,7 +395,7 @@ void track_touch_flow(Flow* f, const Seen& p, bool reply) {
 
 NatState* track_flow_nat(const Flow* f) { return f ? f->nat : nullptr; }
 void track_set_flow_nat(Flow* f, NatState* ns) { if (f) f->nat = ns; }
-bool track_reserve_nat(size_t bytes) { return make_room(bytes); }
+bool track_reserve_nat(size_t bytes, const Flow* protect) { return make_room(bytes, protect); }
 void track_account_nat(size_t add, size_t sub) {
     g_bytes += add;
     g_bytes = g_bytes > sub ? g_bytes - sub : 0;

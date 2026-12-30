@@ -85,7 +85,9 @@ bool fragment4(Iface* ifc, const Ip& next, const uint8_t* pkt, size_t len, size_
 }
 
 bool fragment6(Iface* ifc, const Ip& next, const uint8_t* pkt, size_t len, size_t mtu, BondFlow flow) {
+    if (mtu < 1280u || len <= kHdr6) return false;
     const size_t step = (mtu - kHdr6 - kFragHdr) & ~size_t{7};
+    if (!step) return false;
     uint8_t* out = g_frag_tx + kEthHdr;
     const uint32_t ident = ++g_ident6;
     bool ok = true;
@@ -169,8 +171,20 @@ void fragment_input(const Rx& rx, uint32_t ident, uint32_t off, bool more, const
         (!more && r->have.size() && r->have[r->have.size() - 1].to > to)) return drop_part(i);
     const size_t old = r->data.size();
     if (to > old) {
-        if (g_parts_bytes + to - old > kMaxReassembly || !r->data.resize(to)) return drop_part(i);
-        g_parts_bytes += to - old;
+        const size_t add = to - old;
+        while (g_parts_bytes + add > kMaxReassembly && g_parts.size() > 1u) {
+            size_t oldest = g_parts.size();
+            for (size_t k = 0; k < g_parts.size(); ++k) {
+                if (k == i) continue;
+                if (oldest == g_parts.size() ||
+                    static_cast<int32_t>(g_parts[k]->until - g_parts[oldest]->until) < 0) oldest = k;
+            }
+            if (oldest == g_parts.size()) break;
+            drop_part(oldest);
+            if (i == g_parts.size()) i = oldest;
+        }
+        if (g_parts_bytes + add > kMaxReassembly || !r->data.resize(to)) return drop_part(i);
+        g_parts_bytes += add;
     }
     if (!r->have.add(0, from, to)) return drop_part(i);
     copy_bytes(r->data.data() + from, d, len);

@@ -122,6 +122,7 @@ struct Argon2 {
             auto field = [&](const void* p, size_t n) { argon2::put32(first, static_cast<uint32_t>(n)), first.update(p, n); };
             field(pass, pass_len), field(salt, salt_len), field(secret, secret_len), field(data, data_len);
             first.final(h);
+            wipe(&first, sizeof(first));
         }
         for (uint32_t lane = 0; lane < lanes; ++lane) {
             for (uint32_t i = 0; i < 2; ++i) {

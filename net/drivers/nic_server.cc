@@ -215,7 +215,7 @@ void serve_nic(abi::IoRing& ring, NicDev* nic) {
         // data: raw Ethernet frame TX (kWrite) and RX (kRead).
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
             int32_t rc = abi::kErrInval;
-            if (msg.shm_id != 0 && msg.len > 0 && msg.len <= 1514) {
+            if (msg.shm_id != 0 && msg.len > 0 && msg.len <= 1518) {
                 char* slice = shm_cache.slice(ring, msg.shm_id, msg.shm_offset, msg.len);
                 if (!slice) {
                     rc = abi::kErrInval;
@@ -237,10 +237,19 @@ void serve_nic(abi::IoRing& ring, NicDev* nic) {
             reply_req_id = msg.req_id;
             reply_status = static_cast<uint32_t>(rc);
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
-            const volatile uint8_t* frame = nullptr;
-            uint32_t flen = 0;
-            uint32_t tok = 0;
-            if (nic->rx_pop && nic->rx_pop(nic, &frame, &flen, &tok)) {
+            reply_status = 0;
+            while (nic->rx_pop) {
+                const volatile uint8_t* frame = nullptr;
+                uint32_t flen = 0;
+                uint32_t tok = 0;
+                if (!nic->rx_pop(nic, &frame, &flen, &tok)) break;
+                if (!frame || flen == 0u) {
+                    if (nic->rx_repost) {
+                        nic->rx_repost(nic, tok);
+                        if (nic->rx_kick) nic->rx_kick(nic);
+                    }
+                    continue;
+                }
                 const size_t n = (flen < sizeof(rx_copy)) ? flen : sizeof(rx_copy);
                 for (size_t i = 0; i < n; ++i) rx_copy[i] = frame[i];
                 if (nic->rx_repost) {
@@ -249,8 +258,7 @@ void serve_nic(abi::IoRing& ring, NicDev* nic) {
                 }
                 reply_status = copy_reply_bytes(ring, shm_cache, msg, rx_copy, n,
                                                 &reply_addr, &reply_len);
-            } else {
-                reply_status = 0;
+                break;
             }
             has_reply = true;
             reply_req_id = msg.req_id;

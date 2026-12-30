@@ -524,9 +524,9 @@ bool gmac_rx_pop(NicDev* self, const volatile uint8_t** frame_out, uint32_t* len
     GmacDesc* r = desc_at(d, kTxDescs + idx);
     const uint32_t d3 = abi::le32_to_cpu(r->des3);
     if (d3 & kDesc3Own) return false;
-    const bool bad = (d3 & (1u << 15)) != 0u || (d3 & (kDesc3Fd | kDesc3Ld)) != (kDesc3Fd | kDesc3Ld);
-    uint32_t n = d3 & 0x7FFFu;
-    if (n > kRxBufSize) n = kRxBufSize;
+    nic_mb();
+    const uint32_t n = d3 & 0x7FFFu;
+    const bool bad = (d3 & (1u << 15)) != 0u || (d3 & (kDesc3Fd | kDesc3Ld)) != (kDesc3Fd | kDesc3Ld) || n > kRxBufSize;
     const auto* f = reinterpret_cast<const volatile uint8_t*>(d->rx_buf_va + static_cast<uintptr_t>(idx) * kRxBufSize);
     *frame_out = bad ? nullptr : f;
     *len_out = bad ? 0u : n;

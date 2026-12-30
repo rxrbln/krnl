@@ -119,7 +119,9 @@ int generate(bool clamp) {
     const int fd = open("/dev/random", O_RDONLY); // waits for a good seed
     size_t n = 0;
     for (ssize_t r; fd >= 0 && n < sizeof(key) && (r = read(fd, key + n, sizeof(key) - n)) > 0;) n += static_cast<size_t>(r);
+    if (fd >= 0) close(fd);
     if (n < sizeof(key)) {
+        crypto::wipe(key, sizeof(key));
         fprintf(stderr, "wg: no random numbers from /dev/random\n");
         return 1;
     }
@@ -130,11 +132,12 @@ int generate(bool clamp) {
 }
 
 int public_key() {
-    char text[crypto::kKeyText + 1];
-    uint8_t secret[32], pub[32];
-    if (!read_key("-", text) || !crypto::key_from_text(secret, text, crypto::kKeyText) || !crypto::x25519_public(pub, secret)) return 1;
+    char text[crypto::kKeyText + 1]{};
+    uint8_t secret[32]{}, pub[32]{};
+    const bool ok = read_key("-", text) && crypto::key_from_text(secret, text, crypto::kKeyText) && crypto::x25519_public(pub, secret);
     crypto::wipe(text, sizeof(text));
     crypto::wipe(secret, sizeof(secret));
+    if (!ok) return 1;
     return print_key(pub);
 }
 

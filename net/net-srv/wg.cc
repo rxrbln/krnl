@@ -414,7 +414,11 @@ bool may_visit(WgTunnel* t, const Ip& ip) {
         ++k;
     }
     while (t->visitors.size() > k) t->visitors.pop();
-    if (!found) return t->visitors.push(Visitor{net, g_now + kVisitMs});
+    if (!found) {
+        constexpr size_t kMaxVisitors = 4096u;
+        if (t->visitors.size() >= kMaxVisitors) return false;
+        return t->visitors.push(Visitor{net, g_now + kVisitMs});
+    }
     if (found->ready - g_now > (kVisitBurst - 1) * kVisitMs) return false;
     found->ready += kVisitMs;
     return true;

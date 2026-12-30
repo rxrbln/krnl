@@ -92,7 +92,8 @@ void router_advert(const Rx& rx, const uint8_t* m, size_t len) {
             const uint8_t bits = o[2];
             const uint32_t valid = rd_be32(o + 4);
             const Ip prefix = ip_from(o + 16, false);
-            if (bits > 128 || prefix.link_local() || prefix.multicast()) continue;
+            if (bits > 128 || prefix.v4() || prefix.any() || prefix.loopback() ||
+                prefix.link_local() || prefix.multicast()) continue;
             if (o[3] & 0x80u) {
                 const Ip none{};
                 if (valid) (void)route_add(prefix, bits, none, ifc, ifc->metric(), Origin::kRouter, valid);

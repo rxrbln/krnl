@@ -60,7 +60,7 @@ Flow* track_get_or_create(const Seen& p, bool* reply = nullptr);
 void track_touch_flow(Flow* f, const Seen& p, bool reply);
 NatState* track_flow_nat(const Flow* f);
 void track_set_flow_nat(Flow* f, NatState* ns);
-bool track_reserve_nat(size_t bytes);
+bool track_reserve_nat(size_t bytes, const Flow* protect = nullptr);
 void track_account_nat(size_t add, size_t sub);
 void track_clear_nat();
 void track_clear(bool all); // or only what is known about fragments
