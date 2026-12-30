@@ -1876,7 +1876,7 @@ namespace {
 int32_t send_pm_hook(Task* t, uint32_t svc_idx, uint64_t action, bool* should_resched) {
     ServiceEndpoint& svc = g_services[svc_idx];
     if (!svc.room()) return wait_service_space(t, svc_idx, abi::OpCode::kWrite, should_resched);
-    abi::IpcMsg& msg = svc.at(svc.tail);
+    abi::IpcMsg& msg = svc.at(svc.tail); // stamped: the kernel's own
     msg = abi::IpcMsg{};
     msg.req_id = new_req_id();
     msg.client_id = 0u; // Kernel-originated PM transition (unforgeable by userspace)

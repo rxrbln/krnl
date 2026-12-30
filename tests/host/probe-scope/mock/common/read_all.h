@@ -4,9 +4,8 @@
 
 #pragma once
 
+#include "common/ring_client.h"
 #include "common/vec.h"
-
-namespace abi { struct IoRing; }
 
 namespace usr {
 
