@@ -1,4 +1,4 @@
-// Broadcom BCM5705M (PCI), BCM5714/5715 (PCI-X) and BCM57765 family (PCIe) Tigon3 driver
+// Broadcom BCM5704/5704S (PCI-X), BCM5705M (PCI), BCM5714/5715 (PCI-X) and BCM57765 family (PCIe) Tigon3 driver
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -19,9 +19,10 @@ constexpr uint32_t kMiscHostMaskInt = 1u << 1, kMiscHostWordSwap = 1u << 3, kMis
                    kMiscHostIndirect = 1u << 7, kMiscHostTaggedStatus = 1u << 9;
 constexpr uint32_t kMiscHost = kMiscHostWordSwap | kMiscHostPciStateRw | kMiscHostIndirect | kMiscHostTaggedStatus;
 constexpr uint32_t kDmaRwCtrl = 0x6C, kDmaRwNoCacheAlign = 1u << 0;
-constexpr uint32_t kPciState = 0x70, kPciStateRom = 1u << 5, kPciStateRomRetry = 1u << 6;
+constexpr uint32_t kPciState = 0x70, kPciStateConvPci = 1u << 2, kPciStateRom = 1u << 5, kPciStateRomRetry = 1u << 6;
 constexpr uint32_t kPciClock = 0x74, kPciClockClkrunEnable = 1u << 22, kPciClockForceClkrun = 1u << 21,
                    kPciClock625Core = 1u << 20;
+constexpr uint32_t kDmaRw5704Pci = 0x760F0000u, kDmaRw5704Pcix = 0x769F0000u;
 constexpr uint32_t kDmaRw5705 = 0x763F0000; // PCI memory read/write commands and the PCI read watermark
 constexpr uint32_t kRegBase = 0x78, kMemWinBase = 0x7C, kMemWinData = 0x84;
 constexpr uint32_t kProductId = 0xFC;
@@ -52,16 +53,19 @@ constexpr uint32_t kHostCc = 0x3C00, kMemArb = 0x4000, kBufMgr = 0x4400, kRdMac 
 
 constexpr uint32_t kSndStatsCtrl = 0xC08, kSndStatsEnable = 0xC0C;
 constexpr uint32_t kRcvLpcConfig = 0x2010, kRcvStatsCtrl = 0x2014, kRcvStatsEnable = 0x2018, kRcvStatsDackFix = 1u << 18;
-constexpr uint32_t kRcvJumboBd = 0x2440, kRcvStdBd = 0x2450;
+constexpr uint32_t kRcvJumboBd = 0x2440, kRcvStdBd = 0x2450, kRcvMiniBd = 0x2460;
 constexpr uint32_t kRcvDbdInvalidSize = 1u << 4;
-constexpr uint32_t kRcvStdThreshold = 0x2C18, kStdReplenish = 0x2D00;
+constexpr uint32_t kRcvMiniThreshold = 0x2C14, kRcvStdThreshold = 0x2C18, kRcvJumboThreshold = 0x2C1C, kStdReplenish = 0x2D00;
 constexpr uint32_t kCpmu10MbClk = 0x3604, kCpmuPadRing = 0x3668, kCpmuEeeMode = 0x36B0;
 constexpr uint32_t kHostCc32Byte = 1u << 8, kHostCcClearTicks = 3u << 9, kHostCcNow = 1u << 3;
-constexpr uint32_t kRxTicks = 0x3C08, kTxTicks = 0x3C0C, kRxFrames = 0x3C10, kTxFrames = 0x3C14;
-constexpr uint32_t kRxFramesInt = 0x3C20, kTxFramesInt = 0x3C24, kStatusBlockHi = 0x3C38, kStatusBlockLo = 0x3C3C;
+constexpr uint32_t kRxTicks = 0x3C08, kTxTicks = 0x3C0C, kRxFrames = 0x3C10, kTxFrames = 0x3C14, kHostCcStatsTicks = 0x3C18;
+constexpr uint32_t kRxFramesInt = 0x3C20, kTxFramesInt = 0x3C24, kHostCcStatusBlkNicAddr = 0x3C2C;
+constexpr uint32_t kStatusBlockHi = 0x3C38, kStatusBlockLo = 0x3C3C;
 constexpr uint32_t kHostCcFlowAttn = 0x3C48;
 constexpr uint32_t kCoalesceVec1 = 0x3D80, kCoalesceVecStride = 0x18, kExtraVectors = 4;
+constexpr uint32_t kBufMgrMbPoolAddr = 0x4408, kBufMgrMbPoolSize = 0x440C;
 constexpr uint32_t kRdmaLowWater = 0x4410, kMacRxLowWater = 0x4414, kMbufHighWater = 0x4418;
+constexpr uint32_t kBufMgrDmaDescPoolAddr = 0x442C, kBufMgrDmaDescPoolSize = 0x4430;
 constexpr uint32_t kDmaLowWater = 0x4434, kDmaHighWater = 0x4438;
 constexpr uint32_t kDmaErrors = 0x3FC; // aborts, parity, overflow, underrun, overread and long reads
 constexpr uint32_t kRdLongBurst = 3u << 16, kRd2kRequests = 1u << 23, kRdLso = 3u << 27;
@@ -87,7 +91,9 @@ constexpr uint32_t kSramFwMbox = 0xB50, kSramSig = 0xB54, kSramConfig = 0xD38, k
 constexpr uint32_t kSramBoardConfig = 0xB58, kBoardConfigMiniPci = 1u << 12;
 constexpr uint32_t kSramMagic = 0x4B657654;
 constexpr uint32_t kConfigCapacitive = 1u << 17; // no transformer between PHY and cable
+constexpr uint32_t kSramStatusBlk = 0x0B00, kSramDmaDescPoolBase = 0x2000, kSramDmaDescPoolSize = 0x2000;
 constexpr uint32_t kSramTxDescs = 0x4000, kSramRxDescs = 0x6000;
+constexpr uint32_t kSramMbufPoolBase = 0x10000, kSramMbufPoolSize64 = 0x10000;
 
 // PHY registers
 constexpr uint32_t kBmcr = 0, kBmcrReset = 1u << 15, kBmcrAutoneg = (1u << 12) | (1u << 9);
@@ -100,8 +106,8 @@ constexpr uint32_t kPhyAuxMdix = 1u << 9, kPhyAuxWireSpeed = 1u << 4;
 constexpr uint32_t kPhyAuxStatus = 0x19, kPhyIrqStatus = 0x1A, kPhyIrqMask = 0x1B;
 constexpr uint32_t kPhyShadow = 0x1C, kPhyShadowScr5 = 0x9400, kPhyShadowPowerDown = 0xA800;
 
-constexpr uint32_t kAsic5714 = 0x5714, kAsic5715 = 0x5715, kAsic57765 = 0x57785, kAsic57766 = 0x57766;
-constexpr uint32_t kRev5705A0 = 0x3000;
+constexpr uint32_t kAsic5704 = 0x5704, kAsic5714 = 0x5714, kAsic5715 = 0x5715, kAsic57765 = 0x57785, kAsic57766 = 0x57766;
+constexpr uint32_t kRev5704Base = 0x2000, kRev5705A0 = 0x3000;
 constexpr uint32_t kRev57765A0 = 0x57785000; // pre-production, needs other settings
 
 // Ring sizes are fixed by the chip, the number of buffers is not.
@@ -142,9 +148,10 @@ struct Tg3 {
     uint32_t asic = 0, revision = 0;
     uint32_t config = 0;       // NIC_SRAM_DATA_CFG_2 of the boot code
     uint32_t rx_ret_ring = kRxRetRingMax;
+    bool is_5704 = false;      // BCM5704 / BCM5704S dual-port PCI-X Tigon3 (64 KiB MBUF pool, 1024-entry return ring)
     bool is_5705 = false;
     bool is_5715 = false;      // BCM5714 / BCM5715 PCI-X family (no CPMU/EEE, 512-entry return ring)
-    bool is_serdes = false;    // BCM5714S / BCM5715S fiber/SerDes
+    bool is_serdes = false;    // BCM5704S / BCM5714S / BCM5715S fiber/SerDes
     bool use_msi = false;
     bool irq_enabled = true;
     bool gigabit = true;
@@ -209,7 +216,8 @@ struct Tg3 {
     template <class T> volatile T* ring(uint32_t off) const { return reinterpret_cast<volatile T*>(rings.va + off); }
     volatile Status* status() const { return ring<Status>(kStatusOff); }
     uint32_t hw_indices() const { return abi::le32_to_cpu(status()->tx_cons_rx_prod); }
-    bool is_pcie() const { return !is_5705 && !is_5715; }
+    bool is_pcie() const { return !is_5704 && !is_5705 && !is_5715; }
+    uint32_t hostcc_mode() const { return kEnable | (is_5704 ? 0u : kHostCc32Byte) | kHostCcClearTicks; }
     uint32_t rx_count() const {
         const uint32_t allocated = static_cast<uint32_t>(rx_bufs.size()) * kRxChunk;
         return is_5705 && allocated > kRxBufs5705 ? kRxBufs5705 : allocated;
@@ -274,7 +282,7 @@ bool chip_reset(Tg3& d, abi::IoRing& ring) {
         (void)usr::pci_cfg_read32(ring, d.bdf, static_cast<uint16_t>(msi + i * 4u), &msi_regs[i]);
     }
 
-    if (!d.is_5705) d.wr(kGrcFastBootPc, 0);
+    if (!d.is_5704 && !d.is_5705) d.wr(kGrcFastBootPc, 0);
     uint32_t reset = kGrcCoreReset;
     if (d.is_5705) reset |= kGrcKeepGphyPower;
     if (d.is_pcie() && pcie) {
@@ -289,6 +297,10 @@ bool chip_reset(Tg3& d, abi::IoRing& ring) {
 
     // No relaxed ordering and no snoop; acknowledge the errors of the reset.
     if (pcie) usr::pci_cfg_write_masked(ring, d.bdf, static_cast<uint16_t>(pcie + 8u), 0x000F0000u, 0x000F0810u);
+    if (d.is_5704) {
+        const uint16_t pcix = usr::pci_find_cap(ring, d.bdf, abi::kPciCapIdPcix);
+        if (pcix) usr::pci_cfg_write_masked(ring, d.bdf, pcix, 0u, 1u << 17); // clear PCI_X_CMD_ERO
+    }
     usr::pci_cfg_write_masked(ring, d.bdf, kMiscHostCtrl, kMiscHost | kMiscHostMaskInt, ~0u);
     usr::pci_cfg_write_masked(ring, d.bdf, kPciState, kPciStateRom | kPciStateRomRetry, ~0u);
     char row[8];
@@ -321,7 +333,7 @@ bool chip_reset(Tg3& d, abi::IoRing& ring) {
     }
     d.wr(kGrcMode, kGrcSwap);
     d.wr_wait(kMacMode, 0, 40);
-    d.wr_wait(kMiMode, d.is_5705 ? kMiModePci : kMiMode500KHz, 80);
+    d.wr_wait(kMiMode, (d.is_5704 || d.is_5705) ? kMiModePci : kMiMode500KHz, 80);
     return true;
 }
 
@@ -374,7 +386,7 @@ bool phy_start(Tg3& d) {
 
     d.phy_wr(kAdvertise, kAdv10And100 | kAdvPause);
     d.phy_wr(kGigCtrl, d.gigabit ? kGigAdvertise : 0);
-    if (d.is_5705) return d.mdio(kMiWrite, kBmcr, kBmcrAutoneg, nullptr);
+    if (d.is_5704 || d.is_5705) return d.mdio(kMiWrite, kBmcr, kBmcrAutoneg, nullptr);
     d.phy_wr(kBmcr, kBmcrAutoneg);
     return true;
 }
@@ -457,16 +469,28 @@ bool start(Tg3& d) {
         d.wr(kGrcMode, grc);
         d.wr(kCpmu10MbClk, (d.rd(kCpmu10MbClk) & ~(0x1Fu << 16)) | 0x13u << 16);
         d.wr(kDmaRwCtrl, d.rd(kDmaRwCtrl) | kDmaRwNoCacheAlign);
+    } else if (d.is_5704) {
+        const bool conv_pci = (d.rd(kPciState) & kPciStateConvPci) != 0u;
+        d.wr(kDmaRwCtrl, (d.rd(kDmaRwCtrl) & 0x0000FFFFu) | (conv_pci ? kDmaRw5704Pci : kDmaRw5704Pcix));
     } else if (d.is_5705) {
         d.wr(kDmaRwCtrl, kDmaRw5705);
     } else {
         // BCM5714/BCM5715 PCI-X: keep 1-DMA watermark and clean PCI-X read/write bursts.
         d.wr(kDmaRwCtrl, (d.rd(kDmaRwCtrl) & 0x0000FFFFu) | 0x76140000u);
     }
-    d.wr(kGrcMode, kGrcSwap | kGrcHostRings | kGrcNoTxPseudoSum | kGrcIrqOnMac);
+    d.wr(kGrcMode, kGrcSwap | kGrcHostRings | kGrcNoTxPseudoSum | (d.is_5704 ? 0u : kGrcIrqOnMac));
     d.wr(kGrcMiscCfg, (d.rd(kGrcMiscCfg) & ~0xFEu) | 65u << 1); // timer prescaler: 66 MHz to 1 MHz
 
-    if (d.is_5715) {
+    if (d.is_5704) {
+        // Pre-5705 Tigon3 requires explicit internal SRAM MBUF and DMA descriptor pool bounds.
+        d.wr(kBufMgrMbPoolAddr, kSramMbufPoolBase);
+        d.wr(kBufMgrMbPoolSize, kSramMbufPoolSize64);
+        d.wr(kRdmaLowWater, 0x50);
+        d.wr(kMacRxLowWater, 0x20);
+        d.wr(kMbufHighWater, 0x60);
+        d.wr(kBufMgrDmaDescPoolAddr, kSramDmaDescPoolBase);
+        d.wr(kBufMgrDmaDescPoolSize, kSramDmaDescPoolSize);
+    } else if (d.is_5715) {
         d.wr(kRdmaLowWater, 0x10);
         d.wr(kMacRxLowWater, 0x10);
         d.wr(kMbufHighWater, 0x60);
@@ -484,12 +508,18 @@ bool start(Tg3& d) {
     __builtin_memset(reinterpret_cast<void*>(d.rings.va + kStatusOff), 0, sizeof(Status));
     const uint32_t bufs = d.rx_count();
     d.wr(kRcvStdThreshold, bufs / 8u);
+    if (d.is_5704) {
+        d.wr(kRcvMiniThreshold, 0);
+        d.wr(kRcvJumboThreshold, 0);
+    }
     if (d.is_pcie()) d.wr(kStdReplenish, 128);
     d.wr(kRcvStdBd, hi32(d.rings.pa));
     d.wr(kRcvStdBd + 4, lo32(d.rings.pa));
-    d.wr(kRcvStdBd + 8, (kRxStdRing << 16) | (d.is_pcie() ? kRxMaxFrame << 2 : 0u));
+    // Pre-5705 standard RX RCB encodes max frame length in bits [31:16] (ring size is fixed at 512).
+    d.wr(kRcvStdBd + 8, d.is_5704 ? (kRxMaxFrame << 16) : ((kRxStdRing << 16) | (d.is_pcie() ? kRxMaxFrame << 2 : 0u)));
     d.wr(kRcvStdBd + 12, kSramRxDescs);
-    if (d.is_pcie()) d.wr(kRcvJumboBd + 8, kRcbDisabled);
+    if (d.is_pcie() || d.is_5704) d.wr(kRcvJumboBd + 8, kRcbDisabled);
+    if (d.is_5704) d.wr(kRcvMiniBd + 8, kRcbDisabled);
     for (uint32_t i = 0; i < bufs; ++i) if (!d.rx_held[i]) post_rx(d, i);
     d.wr(kMboxRxStdProd, d.rx_prod);
 
@@ -500,8 +530,11 @@ bool start(Tg3& d) {
         d.sram_wr(at + 8, entries << 16);
         if (nic_addr) d.sram_wr(at + 12, nic_addr);
     };
-    // The BCM5705 has only one transmit and one return ring.
-    if (!d.is_5705) {
+    // The BCM5705 has only one transmit and one return ring; BCM5704 has 16 of each.
+    if (d.is_5704) {
+        for (uint32_t i = 1; i < 16; ++i) d.sram_wr(kSramSendRcb + i * kRcbSize + 8, kRcbDisabled);
+        for (uint32_t i = 1; i < 16; ++i) d.sram_wr(kSramReturnRcb + i * kRcbSize + 8, kRcbDisabled);
+    } else if (!d.is_5705) {
         d.sram_wr(kSramSendRcb + kRcbSize + 8, kRcbDisabled);
         for (uint32_t i = 1; i < 4; ++i) d.sram_wr(kSramReturnRcb + i * kRcbSize + 8, kRcbDisabled);
     }
@@ -528,7 +561,7 @@ bool start(Tg3& d) {
     d.wr(kRcvLpcConfig, 0x181);
 
     if (d.is_pcie()) d.wr(kRdmaReserve, d.rd(kRdmaReserve) | kRdmaOverflowFix);
-    d.wr(kRcvStatsEnable, d.is_5705 ? 0xFFFFFFu : d.rd(kRcvStatsEnable) & ~kRcvStatsDackFix);
+    d.wr(kRcvStatsEnable, (d.is_5704 || d.is_5705) ? 0xFFFFFFu : d.rd(kRcvStatsEnable) & ~kRcvStatsDackFix);
     d.wr(kRcvStatsCtrl, 1);
     d.wr(kSndStatsEnable, 0xFFFFFF);
     d.wr(kSndStatsCtrl, 3);
@@ -539,13 +572,17 @@ bool start(Tg3& d) {
     d.wr(kTxTicks, 72);
     d.wr(kRxFrames, 5);
     d.wr(kTxFrames, kTxBufs / 2u);
+    if (d.is_5704) {
+        d.wr(kHostCcStatsTicks, 0); // disable periodic host stats block DMA
+        d.wr(kHostCcStatusBlkNicAddr, kSramStatusBlk);
+    }
     d.wr(kRxFramesInt, 5);
     d.wr(kTxFramesInt, 5);
     if (d.is_pcie()) {
         for (uint32_t i = 0; i < kExtraVectors; ++i)
             for (uint32_t reg = 0; reg < kCoalesceVecStride; reg += 4u) d.wr(kCoalesceVec1 + i * kCoalesceVecStride + reg, 0);
     }
-    d.wr(kHostCc, kEnable | kHostCc32Byte | kHostCcClearTicks);
+    d.wr(kHostCc, d.hostcc_mode());
 
     d.wr(kRcvCc, kEnable | kAttn);
     d.wr(kRcvLpc, kEnable);
@@ -553,7 +590,7 @@ bool start(Tg3& d) {
     d.wr_wait(kMacMode, d.mac_mode, 40);
     d.mac_mode &= ~(1u << 12 | 1u << 15); // the clear bits act once
     const uint32_t local_ctrl = (d.rd(kGrcLocalCtrl) & kGrcGpio) | kGrcIrqOnAttn | kGrcAutoSeeprom;
-    d.wr_wait(kGrcLocalCtrl, local_ctrl | (d.is_5705 ? 0u : kGrcUartSel), 100);
+    d.wr_wait(kGrcLocalCtrl, local_ctrl | ((d.is_5704 || d.is_5705) ? 0u : kGrcUartSel), 100);
     if (d.use_msi) {
         d.wr(kMsiMode, (d.rd(kMsiMode) & ~kMsiOneShotOff) | kEnable);
     } else if (!d.is_pcie()) {
@@ -570,7 +607,7 @@ bool start(Tg3& d) {
     d.wr(kSndBdC, kEnable | kAttn);
     d.wr(kRcvBdI, kEnable | kAttn);
     d.wr(kRcvDbdI, kEnable | kRcvDbdInvalidSize);
-    d.wr(kSndDataI, kEnable | (d.is_5705 ? 0u : 1u << 3));
+    d.wr(kSndDataI, kEnable | ((d.is_5704 || d.is_5705) ? 0u : 1u << 3));
     d.wr(kSndBdI, kEnable | kAttn);
     d.wr(kSndBds, kEnable | kAttn);
 
@@ -579,7 +616,7 @@ bool start(Tg3& d) {
     d.wr(kMacLowWmarkFrames, 1);
     for (uint32_t i = 0; i < 4; ++i) d.wr(kMacHash + i * 4u, ~0u); // all multicast
     for (uint32_t i = 0; i < 8; ++i) if (i < 2 || i > 3) d.wr(kMacRxRule + i * 8u, 0);
-    d.tx_mode = kEnable | (d.is_5705 ? 0u : kTxMbufLockupFix);
+    d.tx_mode = kEnable | ((d.is_5704 || d.is_5705) ? 0u : kTxMbufLockupFix);
     d.wr_wait(kMacTxMode, d.tx_mode, 100);
     d.rx_mode = kEnable | kRxKeepVlan | (d.rx_mode & kRxPromisc);
     d.wr_wait(kMacRxMode, d.rx_mode, 10);
@@ -618,7 +655,7 @@ void open_irq(Tg3& d) {
         d.wr(kMiscHostCtrl, kMiscHost);
         d.wr(kMboxInt, abi::le32_to_cpu(d.status()->tag) << 24);
     }
-    d.wr(kHostCc, kEnable | kHostCc32Byte | kHostCcClearTicks | kHostCcNow);
+    d.wr(kHostCc, d.hostcc_mode() | kHostCcNow);
 }
 
 // The transmitter has stopped: says why and starts the chip over.
@@ -753,16 +790,18 @@ NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.mmio = mmio;
     d.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     d.pid = pinfo.owner_pid;
+    d.is_5704 = (pinfo.device == abi::kPciDevBcm5704 || pinfo.device == abi::kPciDevBcm5704S);
     d.is_5705 = pinfo.device == abi::kPciDevBcm5705M;
     d.is_5715 = (pinfo.device == abi::kPciDevBcm5714 || pinfo.device == abi::kPciDevBcm5714S ||
                  pinfo.device == abi::kPciDevBcm5715 || pinfo.device == abi::kPciDevBcm5715S);
-    d.is_serdes = (pinfo.device == abi::kPciDevBcm5714S || pinfo.device == abi::kPciDevBcm5715S);
-    d.rx_ret_ring = d.is_pcie() ? kRxRetRingMax : kRxRetRingPci;
+    d.is_serdes = (pinfo.device == abi::kPciDevBcm5704S || pinfo.device == abi::kPciDevBcm5714S ||
+                   pinfo.device == abi::kPciDevBcm5715S);
+    d.rx_ret_ring = (d.is_pcie() || d.is_5704) ? kRxRetRingMax : kRxRetRingPci;
     d.gigabit = pinfo.device != abi::kPciDevBcm57791 && pinfo.device != abi::kPciDevBcm57795;
 
     const uint16_t msi_cap = usr::pci_find_cap(ring, d.bdf, abi::kPciCapIdMsi);
     uint32_t msi_hdr = 0;
-    if (!d.is_5705 && msi_cap && usr::pci_cfg_read32(ring, d.bdf, msi_cap, &msi_hdr)) {
+    if (!d.is_5704 && !d.is_5705 && msi_cap && usr::pci_cfg_read32(ring, d.bdf, msi_cap, &msi_hdr)) {
         d.use_msi = !d.is_5715 || ((msi_hdr & (1u << 16)) != 0u);
     }
 
@@ -777,7 +816,11 @@ NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         uint32_t mhc = ~0u;
         (void)usr::pci_cfg_read32(ring, d.bdf, kMiscHostCtrl, &mhc);
         rev = mhc >> 16;
-        if (d.is_5705) {
+        if (d.is_5704) {
+            usr::KlogLine(ring).s("tg3: BCM5704 PCI-X revision ").x(rev).s(" irq ").u(pinfo.irq);
+            if ((rev >> 12) != (kRev5704Base >> 12)) return fail("unexpected BCM5704 ASIC revision", rev);
+            d.asic = kAsic5704;
+        } else if (d.is_5705) {
             usr::KlogLine(ring).s("tg3: BCM5705M PCI revision ").x(rev).s(" irq ").u(pinfo.irq);
             if ((rev >> 12) != (kRev5705A0 >> 12)) return fail("unexpected BCM5705M ASIC revision", rev);
         } else {
@@ -792,12 +835,12 @@ NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.revision = rev;
 
     uint32_t irq_number = pinfo.irq;
-    if (d.is_5705 && msi_cap) {
+    if ((d.is_5704 || d.is_5705) && msi_cap) {
         auto request = usr::make_sqe(abi::OpCode::kDevMap, 0, 0, 0, abi::kDevMapPciIntx, 103);
         request.aux[0] = d.bdf;
         const int32_t intx = usr::ring_call(ring, request);
         irq_number = intx > 0 ? static_cast<uint32_t>(intx) : 0u;
-        usr::KlogLine(ring).s("tg3: BCM5705M INTx route ").u(irq_number).s(" result ").x(static_cast<uint32_t>(intx));
+        usr::KlogLine(ring).s("tg3: INTx route ").u(irq_number).s(" result ").x(static_cast<uint32_t>(intx));
     }
 
     // Word order of the registers first: the firmware may have left another one.
@@ -809,7 +852,7 @@ NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uint32_t sram_hi = d.sram_rd(kSramMacHi);
     if (sram_hi >> 16 == 0x484Bu) mac_from(d.base.mac, sram_hi, d.sram_rd(kSramMacLo));
     if (!valid_mac(d.base.mac)) mac_from(d.base.mac, mac_hi, mac_lo); // as set by the firmware driver
-    if (d.is_5705 && !valid_mac(d.base.mac)) mac_from(d.base.mac, d.rd(kMacAddrHi), d.rd(kMacAddrLo));
+    if ((d.is_5704 || d.is_5705) && !valid_mac(d.base.mac)) mac_from(d.base.mac, d.rd(kMacAddrHi), d.rd(kMacAddrLo));
     if (!valid_mac(d.base.mac)) return fail("no MAC address, memory has", sram_hi);
     if (d.is_5705) {
         uint32_t id1 = 0, id2 = 0;
@@ -843,7 +886,7 @@ NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
             .s(" MAC status ").x(d.rd(kMacStatus));
     }
     const bool irq = irq_number && nic_claim_irq(&d.base, ring, irq_number);
-    if (d.is_5705) d.irq_enabled = irq;
+    if (d.is_5704 || d.is_5705) d.irq_enabled = irq;
     d.base.vlan_mtu = true;
     d.base.name           = "tg3";
     d.base.rx_ring_size   = d.rx_count();

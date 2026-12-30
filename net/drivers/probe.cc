@@ -86,6 +86,8 @@ constexpr PciNicDriverEntry kPciNicDrivers[] = {
     {abi::kPciVendDec,     abi::kPciDevDec21142,        probe_tulip_pci},
     {abi::kPciVendSgi,     abi::kPciDevSgiIoc3,         probe_ioc3_eth_pci},
     {abi::kPciVendBroadcom, abi::kPciDevBcm5709,        probe_bnx2_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm5704,        probe_tg3_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm5704S,       probe_tg3_pci},
     {abi::kPciVendBroadcom, abi::kPciDevBcm5705M,       probe_tg3_pci},
     {abi::kPciVendBroadcom, abi::kPciDevBcm5714,        probe_tg3_pci},
     {abi::kPciVendBroadcom, abi::kPciDevBcm5714S,       probe_tg3_pci},
@@ -276,7 +278,9 @@ struct Scan {
         NicDev* (*probe_fn)(abi::IoRing&, const abi::PciDevInfo&) = nullptr;
         for (const auto& e : kPciNicDrivers) if (e.vendor == row.vendor && e.device == row.device) probe_fn = e.probe;
         bool can_adopt = probe_fn == probe_bnx2_pci ||
-                         (probe_fn == probe_tg3_pci && row.device == abi::kPciDevBcm5705M);
+                         (probe_fn == probe_tg3_pci &&
+                          (row.device == abi::kPciDevBcm5704 || row.device == abi::kPciDevBcm5704S ||
+                           row.device == abi::kPciDevBcm5705M));
         if (!probe_fn && intel_wifi_claims(row.vendor, row.device)) probe_fn = probe_intel_wifi_pci;
         if (probe_fn == probe_intel_wifi_pci && (row.device == 0x08B1u || row.device == 0x08B2u || row.device == 0x4238u || row.device == 0x422Bu)) can_adopt = true;
         if (!probe_fn && brcmfmac_pci_claims(row.vendor, row.device)) probe_fn = probe_brcmfmac_pci;

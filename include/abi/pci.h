@@ -40,6 +40,7 @@ constexpr uint16_t kPciDevSunGem          = 0x2BADu; // Sun GEM Gigabit Ethernet
 constexpr uint8_t kPciCapIdPm            = 0x01u;
 constexpr uint8_t kPciCapIdAgp           = 0x02u;
 constexpr uint8_t kPciCapIdMsi           = 0x05u;
+constexpr uint8_t kPciCapIdPcix          = 0x07u;
 constexpr uint8_t kPciCapIdVendor        = 0x09u;
 constexpr uint8_t kPciCapIdExp           = 0x10u; // PCI Express
 constexpr uint8_t kPciCapIdMsix          = 0x11u;
@@ -461,6 +462,8 @@ constexpr uint16_t kPciDevRtl8125          = 0x8125u; // RTL8125 PCIe 2.5GbE
 constexpr uint16_t kPciDevRtl8126          = 0x8126u; // RTL8126 PCIe 5GbE
 constexpr uint16_t kPciDevRtl8127          = 0x8127u; // RTL8127 PCIe 10GbE
 constexpr uint16_t kPciDevBcm5709         = 0x1639u; // NetXtreme II copper
+constexpr uint16_t kPciDevBcm5704         = 0x1648u; // Broadcom NetXtreme BCM5704 PCI-X Gigabit Ethernet
+constexpr uint16_t kPciDevBcm5704S        = 0x16A8u; // Broadcom NetXtreme BCM5704S PCI-X Gigabit Ethernet (SerDes)
 constexpr uint16_t kPciDevBcm5705M        = 0x165Du; // Broadcom NetXtreme BCM5705M Gigabit Ethernet
 constexpr uint16_t kPciDevBcm5714         = 0x1668u; // Broadcom NetXtreme BCM5714 Gigabit Ethernet
 constexpr uint16_t kPciDevBcm5714S        = 0x1669u; // Broadcom NetXtreme BCM5714S Gigabit Ethernet (SerDes)
@@ -823,6 +826,8 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
     if (vendor == kPciVendBroadcom) {
         switch (device) {
             case kPciDevBcm5709:      return "bcm5709";
+            case kPciDevBcm5704:
+            case kPciDevBcm5704S:
             case kPciDevBcm5705M:
             case kPciDevBcm5714:
             case kPciDevBcm5714S:
