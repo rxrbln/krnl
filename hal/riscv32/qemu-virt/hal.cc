@@ -415,9 +415,13 @@ bool aspace_query_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr* pa_out
     if (pa_out) *pa_out = static_cast<hal::PhysAddr>((pte >> 10) << 12);
     if (flags_out) {
         uint32_t f = 0;
-        if (pte & kPteR) f |= hal::kMapRead;
-        if (pte & kPteW) f |= hal::kMapWrite;
-        if (pte & kPteX) f |= hal::kMapExec;
+        if ((pte & kPteU) == 0) {
+            f = hal::kMapProtNone;
+        } else {
+            if (pte & kPteR) f |= hal::kMapRead;
+            if (pte & kPteW) f |= hal::kMapWrite;
+            if (pte & kPteX) f |= hal::kMapExec;
+        }
         *flags_out = f;
     }
     return true;
@@ -468,7 +472,9 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     const uint32_t pte = l0[static_cast<uint32_t>(va >> 12) & 0x3FFu];
     if ((pte & (kPteV | kPteU)) != (kPteV | kPteU)) return false;
     if (write && (pte & (kPteW | kPteD)) != (kPteW | kPteD)) return false;
-    *out_pa = static_cast<hal::PhysAddr>(pte >> 10) << 12; // Sv32 physical addresses have 34 bits
+    const hal::PhysAddr pa = static_cast<hal::PhysAddr>(pte >> 10) << 12; // Sv32 physical addresses have 34 bits
+    if (pa < kRamPhysBase || pa - kRamPhysBase >= kRamWindow) return false;
+    *out_pa = pa;
     return true;
 }
 
@@ -552,7 +558,8 @@ void ctx_store(hal::TaskContext* ctx) {
 }
 
 void ctx_load(const hal::TaskContext* ctx) {
-    if (ctx->fpu_valid) fpu_load(ctx->fpu);
+    alignas(16) static const uint8_t kZeroFpu[264]{};
+    fpu_load(ctx->fpu_valid ? ctx->fpu : kZeroFpu);
 }
 
 bool ctx_reg(const hal::TaskContext* ctx, uint32_t index, hal::CtxReg& out) {

@@ -143,7 +143,7 @@ inline bool ctx_reg_from_table(const RegDesc* t, size_t n, const TaskContext* ct
     return true;
 }
 inline bool ctx_set_reg_from_table(const RegDesc* t, size_t n, TaskContext* ctx, uint32_t idx, Word value) {
-    if (idx >= n || t[idx].writable == 0) return false;
+    if (!ctx || idx >= n || t[idx].writable == 0) return false;
     uint8_t* p = ctx->storage + t[idx].off;
     auto merge = [&](auto w) {
         const auto mask = static_cast<decltype(w)>(t[idx].writable);

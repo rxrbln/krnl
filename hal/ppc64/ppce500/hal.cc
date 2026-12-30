@@ -301,7 +301,7 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     if (!r) return false;
     uint64_t* pte = walk_pte(r, va, flags != 0);
     if (!pte) return flags == 0;
-    *pte = flags ? ((pa & ~0xFFFULL) | kSwPteValid | (flags & 0x3Fu)) : 0ULL;
+    *pte = flags ? ((pa & ~0xFFFULL) | kSwPteValid | (flags & 0x7Fu)) : 0ULL;
     tlb0_invalidate_va(aspace, va);
     return true;
 }
@@ -312,7 +312,7 @@ bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* ou
     const uint64_t* pte = walk_pte(r, va, false);
     if (!pte || !(*pte & kSwPteValid)) return false;
     if (out_pa) *out_pa = *pte & ~0xFFFULL;
-    if (out_flags) *out_flags = static_cast<uint32_t>(*pte & 0x3Fu);
+    if (out_flags) *out_flags = static_cast<uint32_t>(*pte & 0x7Fu);
     return true;
 }
 
@@ -329,7 +329,8 @@ bool tlb0_refill(uint64_t va, bool is_exec) {
     const uint64_t* pte_ptr = walk_pte(r, static_cast<hal::VirtAddr>(va & ~0xFFFULL), false);
     if (!pte_ptr || !(*pte_ptr & kSwPteValid)) return false;
     const uint64_t pte = *pte_ptr;
-    const uint32_t flags = static_cast<uint32_t>(pte & 0x3Fu);
+    const uint32_t flags = static_cast<uint32_t>(pte & 0x7Fu);
+    if ((flags & hal::kMapProtNone) != 0) return false;
     if (is_exec && !(flags & hal::kMapExec)) return false;
 
     const uint64_t pa = pte & ~0xFFFULL;
@@ -388,7 +389,7 @@ bool translate_user(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     AspaceRec* r = g_aspaces.get(g_loaded_aspace);
     const uint64_t* pte = walk_pte(r, va & ~0xFFFULL, false);
     if (!pte || !(*pte & kSwPteValid)) return false;
-    if ((*pte & hal::kMapDevice) != 0) return false;
+    if ((*pte & (hal::kMapDevice | hal::kMapProtNone)) != 0) return false;
     if (write && !(*pte & hal::kMapWrite)) return false;
     *out_pa = (*pte & ~0xFFFULL) | (va & 0xFFFULL);
     return true;

@@ -423,10 +423,14 @@ inline void aspace_unload() {
 inline void aspace_destroy(hal::AspaceId aspace) {
     AspaceRec* r = g_state.aspaces.get(aspace);
     if (!r) return;
-    if (this_cpu().aspace == aspace) aspace_unload();
-    for (uint32_t i = 0; i < kPgdEntries; ++i) free_table(r->pgd[i]);
-    free_table(r->pgd);
+    uint32_t** pgd = r->pgd;
     r->pgd = nullptr;
+    if (this_cpu().aspace == aspace) aspace_unload();
+    if (g_state.callbacks && g_state.callbacks->tlb_shootdown_all) g_state.callbacks->tlb_shootdown_all();
+    if (pgd) {
+        for (uint32_t i = 0; i < kPgdEntries; ++i) free_table(pgd[i]);
+        free_table(pgd);
+    }
     g_state.aspaces.release(aspace);
 }
 
@@ -508,6 +512,7 @@ inline void phys_zero(hal::PhysAddr pa, size_t len) { hal::phys_zero_bytes(pa, l
 inline bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* pa_out) {
     uint32_t flags = 0;
     if (!aspace_query_page(this_cpu().aspace, va & ~static_cast<hal::VirtAddr>(kPageSize - 1u), pa_out, &flags)) return false;
+    if ((flags & (hal::kMapDevice | hal::kMapProtNone)) != 0) return false;
     return !write || (flags & hal::kMapWrite);
 }
 

@@ -516,6 +516,7 @@ sparc32_common_trap:
 
 8:
     restore
+    USER_WIN_PROBE %sp, %g1, %g2, PTE_R_MASK, PTE_R_WANT, .Lret_win_bad
     ld      [%sp + 0x00], %l0
     ld      [%sp + 0x04], %l1
     ld      [%sp + 0x08], %l2
@@ -532,6 +533,14 @@ sparc32_common_trap:
     ld      [%sp + 0x34], %i5
     ld      [%sp + 0x38], %i6
     ld      [%sp + 0x3C], %i7
+    ba      .Lret_win_done
+    nop
+.Lret_win_bad:
+    clr     %l0; clr %l1; clr %l2; clr %l3
+    clr     %l4; clr %l5; clr %l6; clr %l7
+    clr     %i0; clr %i1; clr %i2; clr %i3
+    clr     %i4; clr %i5; clr %i6; clr %i7
+.Lret_win_done:
     save
 9:
     /* Restore globals %g1..%g7 last (after using %g1..%g3). */
@@ -584,8 +593,9 @@ hal_enter_user_mode_asm:
     ld      [%g4 + TF_Y], %l5
     wr      %l5, %g0, %y
 
-    /* Load user window (window 1) from [user_sp]. */
+    /* Load user window (window 1) from [user_sp] only if probe proves user-readable & aligned. */
     restore
+    USER_WIN_PROBE %sp, %g1, %g2, PTE_R_MASK, PTE_R_WANT, .Lenter_win_bad
     ld      [%sp + 0x00], %l0
     ld      [%sp + 0x04], %l1
     ld      [%sp + 0x08], %l2
@@ -602,6 +612,14 @@ hal_enter_user_mode_asm:
     ld      [%sp + 0x34], %i5
     ld      [%sp + 0x38], %i6
     ld      [%sp + 0x3C], %i7
+    ba      .Lenter_win_done
+    nop
+.Lenter_win_bad:
+    clr     %l0; clr %l1; clr %l2; clr %l3
+    clr     %l4; clr %l5; clr %l6; clr %l7
+    clr     %i0; clr %i1; clr %i2; clr %i3
+    clr     %i4; clr %i5; clr %i6; clr %i7
+.Lenter_win_done:
     save
 
     ld      [%g4 + TF_G + 0x04], %g1

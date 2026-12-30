@@ -534,9 +534,11 @@ void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
             map_pa = mb->mmap_addr;
             map_len = mb->mmap_length;
             uint32_t off = 0;
-            while (off < mb->mmap_length) {
-                const auto* e = reinterpret_cast<const hw::MultibootMmapEntry*>(phys_ptr(mb->mmap_addr + off));
-                if (e->type == hw::kE820Ram && e->len > 0) {
+            while (off + sizeof(hw::MultibootMmapEntry) <= mb->mmap_length) {
+                const uintptr_t ep = phys_ptr(mb->mmap_addr + off);
+                if (ep == 0) break;
+                const auto* e = reinterpret_cast<const hw::MultibootMmapEntry*>(ep);
+                if (e->type == hw::kE820Ram && e->len > 0 && e->len <= ~uint64_t{0} - e->addr) {
                     uint64_t end = e->addr + e->len;
                     note_isa_ram(e->addr, end);
                     if (end > kPhysMapSize) {
@@ -546,6 +548,7 @@ void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
                     const uint64_t base = e->addr < resv_end ? resv_end : e->addr;
                     if (end > base) g_mem.add(base, end - base);
                 }
+                if (e->size < 20u || e->size > mb->mmap_length - off - sizeof(e->size)) break;
                 off += e->size + sizeof(e->size);
             }
         }

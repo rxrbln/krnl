@@ -131,7 +131,8 @@ bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint3
     if (!r || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
     const uint32_t idx = static_cast<uint32_t>((va - kUserVirtBase) >> 12);
     if (r->pt.get(idx, phys_ptr)) hpt_remove_va(*r, va);
-    return r->pt.set(idx, (pa & ~0xFFFULL) | (flags & 0x7u) | 0x800u, hal::ppc64::g_state.callbacks, phys_ptr);
+    const uint64_t val = flags ? ((pa & ~0xFFFULL) | (flags & 0x7Fu) | 0x800u) : 0ULL;
+    return r->pt.set(idx, val, hal::ppc64::g_state.callbacks, phys_ptr);
 }
 
 bool aspace_query_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
@@ -140,7 +141,7 @@ bool aspace_query_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr* out_pa
     const uint64_t e = r->pt.get(static_cast<uint32_t>((va - kUserVirtBase) >> 12), phys_ptr);
     if (!e) return false;
     if (out_pa) *out_pa = e & ~0xFFFULL;
-    if (out_flags) *out_flags = static_cast<uint32_t>(e & 0x7u);
+    if (out_flags) *out_flags = static_cast<uint32_t>(e & 0x7Fu);
     return true;
 }
 
@@ -149,7 +150,8 @@ bool htab_refill(uint64_t va, uint64_t status, bool is_dsi) {
     if (!r || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
     const uint64_t e = r->pt.get(static_cast<uint32_t>((va - kUserVirtBase) >> 12), phys_ptr);
     if (!e) return false;
-    const uint32_t flags = static_cast<uint32_t>(e & 0x7u);
+    const uint32_t flags = static_cast<uint32_t>(e & 0x7Fu);
+    if (flags & hal::kMapProtNone) return false;
     if (is_dsi && (status & (1ULL << 25)) && !(flags & hal::kMapWrite)) return false; // store to RO page
     if (!is_dsi && !(flags & hal::kMapExec)) return false; // instruction fetch from NX page
     const uint64_t pa = e & ~0xFFFULL;
@@ -160,7 +162,8 @@ bool htab_refill(uint64_t va, uint64_t status, bool is_dsi) {
     const uint64_t pte_hi = (vsid << 12) | ((pidx >> 11) << 7) | 1ULL;
     const uint64_t pp = (flags & hal::kMapWrite) ? 2ULL : 3ULL;
     const uint64_t noexec = (flags & hal::kMapExec) ? 0ULL : (1ULL << 2);
-    const uint64_t pte_lo = pa | (1ULL << 8) | (1ULL << 7) | (1ULL << 4) | noexec | pp;
+    const uint64_t wimg = (flags & hal::kMapDevice) ? ((1ULL << 5) | ((flags & hal::kMapWriteCombine) ? 0ULL : (1ULL << 3))) : (1ULL << 4);
+    const uint64_t pte_lo = pa | (1ULL << 8) | (1ULL << 7) | wimg | noexec | pp;
 
     int64_t rc = hcall(kHEnter, 0, pteg_idx, pte_hi, pte_lo);
     if (rc == kHPtegFull) {

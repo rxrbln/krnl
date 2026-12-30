@@ -320,7 +320,10 @@ inline bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysA
     const uint64_t lo = pte(r, static_cast<size_t>((va - kUserVirtBase) >> 12));
     if ((lo & (1ULL << 1)) == 0) return false;
     if (out_pa) *out_pa = static_cast<hal::PhysAddr>((lo >> 6) << 12);
-    if (out_flags) *out_flags = hal::kMapRead | hal::kMapExec | ((lo & (1ULL << 2)) ? hal::kMapWrite : 0u);
+    if (out_flags) {
+        *out_flags = hal::kMapRead | hal::kMapExec | ((lo & (1ULL << 2)) ? hal::kMapWrite : 0u) |
+                     (((lo >> 3) & 7ULL) == 2ULL ? hal::kMapDevice : 0u);
+    }
     return true;
 }
 
@@ -330,11 +333,11 @@ inline bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAdd
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
     const size_t idx = static_cast<size_t>((va - kUserVirtBase) >> 12);
 
-    if (flags == 0) {
+    if (flags == 0 || (flags & hal::kMapProtNone) != 0) {
         pte(r, idx) = 0;
     } else {
         const uint64_t cca = (flags & hal::kMapDevice) ? 2ULL : 3ULL;
-        const uint64_t dirty = ((flags & hal::kMapWrite) || (flags & hal::kMapDevice)) ? (1ULL << 2) : 0ULL;
+        const uint64_t dirty = (flags & hal::kMapWrite) ? (1ULL << 2) : 0ULL;
         pte(r, idx) = ((pa >> 12) << 6) | (cca << 3) | dirty | (1ULL << 1);
     }
     if (!asid_live(r)) return true;
@@ -410,6 +413,7 @@ inline bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* pa_
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
     const uint64_t entry_lo = pte(r, static_cast<size_t>((va - kUserVirtBase) >> 12));
     if ((entry_lo & 2ULL) == 0) return false;
+    if (((entry_lo >> 3) & 7ULL) == 2ULL) return false; // reject uncached device MMIO
     if (write && (entry_lo & 4ULL) == 0) return false;
     *pa_out = (entry_lo >> 6) << 12;
     return true;
@@ -614,7 +618,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         return;
     }
 
-    if (exc_code == 8) { // Syscall
+    if (exc_code == 8 && (frame->cause >> 31 & 1u) == 0) { // Syscall (not in branch delay slot)
         frame->epc += 4;
         if (caller) caller->epc = frame->epc;
         if (g_state.callbacks && g_state.callbacks->on_syscall) {
@@ -648,7 +652,8 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         }
     }
 
-    if (exc_code == 9 && caller && g_state.callbacks && g_state.callbacks->on_debug_trap(hal::DebugTrap::kBreakpoint)) {
+    if (exc_code == 9 && caller && g_state.callbacks && g_state.callbacks->on_debug_trap &&
+        g_state.callbacks->on_debug_trap(hal::DebugTrap::kBreakpoint)) {
         *frame = *g_state.current_task;
         return;
     }

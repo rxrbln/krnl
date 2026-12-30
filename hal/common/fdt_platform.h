@@ -88,6 +88,7 @@ inline bool discover_memory(const FdtView& fdt, uint64_t reserved_end, OnRegion&
         for (size_t i = 0; i < n.reg_count(); ++i) {
             uint64_t base = 0, size = 0;
             if (!n.get_reg_phys(i, base, size) || size == 0) continue;
+            if (size > ~uint64_t{0} - base) size = ~uint64_t{0} - base;
             const uint64_t end = base + size;
             if (end > reserved_end) {
                 const uint64_t usable_base = base < reserved_end ? reserved_end : base;

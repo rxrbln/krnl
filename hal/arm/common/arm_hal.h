@@ -311,8 +311,12 @@ inline bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa
         desc = (static_cast<uint32_t>(pa) & ~0xFFFu) | 0x2u | (1u << 11);
         if (!(flags & hal::kMapDevice)) desc |= 0xCu | g_state.page_share;       // write back
         else desc |= flags & hal::kMapWriteCombine ? 0x40u : 0x4u;              // Normal uncached or Device
-        desc |= (flags & hal::kMapWrite) ? (3u << 4) : (2u << 4);                // AP=011 (URW) vs AP=010 (URO)
-        if (!(flags & hal::kMapExec)) desc |= 1u;                                // XN=1
+        if (flags & hal::kMapProtNone) {
+            desc |= (1u << 4) | 1u; // AP=001 (privileged only, user no-access), XN=1
+        } else {
+            desc |= (flags & hal::kMapWrite) ? (3u << 4) : (2u << 4);            // AP=011 (URW) vs AP=010 (URO)
+            if (!(flags & hal::kMapExec)) desc |= 1u;                            // XN=1
+        }
     }
     const uint32_t old = __atomic_exchange_n(&l2[l2_idx], desc, __ATOMIC_ACQ_REL), asid = asid_of(id);
     dccmvac(reinterpret_cast<uintptr_t>(&l2[l2_idx]));
@@ -320,9 +324,8 @@ inline bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa
     if (!(old & 0x2u)) return true; // the TLB keeps no entries that fault
     AsidUse& use = this_cpu().asids[asid];
     const uint32_t gen = next_change(), prev = __atomic_exchange_n(&r->gen, gen, __ATOMIC_ACQ_REL);
-    if (use.birth != r->birth) return true;
-    tlbimva(v, asid, g_state.page_share != 0);
-    if (use.gen == prev) use.gen = gen;
+    if (g_state.page_share != 0 || use.birth == r->birth) tlbimva(v, asid, g_state.page_share != 0);
+    if (use.birth == r->birth && use.gen == prev) use.gen = gen;
     return true;
 }
 
@@ -337,9 +340,10 @@ inline bool aspace_query_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr*
     if ((l2e & 0x2u) == 0) return false;
     if (out_pa) *out_pa = l2e & ~0xFFFu;
     if (out_flags) {
-        uint32_t f = hal::kMapRead;
-        if (((l2e >> 4) & 3u) == 3u) f |= hal::kMapWrite;
-        if ((l2e & 1u) == 0) f |= hal::kMapExec;
+        const uint32_t ap = (l2e >> 4) & 3u;
+        uint32_t f = (ap == 1u) ? hal::kMapProtNone : hal::kMapRead;
+        if (ap == 3u) f |= hal::kMapWrite;
+        if (ap != 1u && (l2e & 1u) == 0) f |= hal::kMapExec;
         if ((l2e & 0xCu) != 0xCu) f |= hal::kMapDevice;
         *out_flags = f;
     }
@@ -392,7 +396,7 @@ inline void cache_clean(hal::PhysAddr pa, size_t len) {
 inline bool translate_user(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     uint32_t flags = 0;
     if (!aspace_query_page(this_cpu().aspace, va, out_pa, &flags)) return false;
-    if ((flags & hal::kMapDevice) != 0) return false;
+    if ((flags & (hal::kMapDevice | hal::kMapProtNone)) != 0) return false;
     return !write || (flags & hal::kMapWrite) != 0;
 }
 

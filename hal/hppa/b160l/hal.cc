@@ -186,6 +186,7 @@ constexpr uint32_t kSwPresent  = 1u << 0;
 constexpr uint32_t kSwWrite    = 1u << 1;
 constexpr uint32_t kSwExec     = 1u << 2;
 constexpr uint32_t kSwUncached = 1u << 3;
+constexpr uint32_t kSwProtNone = 1u << 4;
 
 void insert_tlb(bool is_inst, uint32_t space, uint32_t va, uint32_t entry) {
     const uint32_t pa = entry & ~0xFFFu;
@@ -236,9 +237,13 @@ bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint3
     uint32_t entry = 0;
     if (flags != 0u) {
         entry = (static_cast<uint32_t>(pa) & ~0xFFFu) | kSwPresent;
-        if (flags & hal::kMapWrite) entry |= kSwWrite;
-        if (flags & hal::kMapExec)  entry |= kSwExec;
-        if (static_cast<uint32_t>(pa) >= 0xF0000000u) entry |= kSwUncached;
+        if (flags & hal::kMapProtNone) {
+            entry |= kSwProtNone;
+        } else {
+            if (flags & hal::kMapWrite) entry |= kSwWrite;
+            if (flags & hal::kMapExec)  entry |= kSwExec;
+        }
+        if ((flags & hal::kMapDevice) || static_cast<uint32_t>(pa) >= 0xF0000000u) entry |= kSwUncached;
     }
     if (!rec->pt.set(page_idx, entry, g_callbacks, id_to_virt)) return false;
     hppa_tlb_purge_page(static_cast<uint32_t>(id), v & ~0xFFFu);
@@ -254,10 +259,15 @@ bool aspace_query_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr* out_pa
     if ((entry & kSwPresent) == 0u) return false;
     if (out_pa) *out_pa = entry & ~0xFFFu;
     if (out_flags) {
-        uint32_t fl = hal::kMapRead;
-        if (entry & kSwWrite) fl |= hal::kMapWrite;
-        if (entry & kSwExec)  fl |= hal::kMapExec;
-        *out_flags = fl;
+        if (entry & kSwProtNone) {
+            *out_flags = hal::kMapProtNone;
+        } else {
+            uint32_t fl = hal::kMapRead;
+            if (entry & kSwWrite)    fl |= hal::kMapWrite;
+            if (entry & kSwExec)     fl |= hal::kMapExec;
+            if (entry & kSwUncached) fl |= hal::kMapDevice;
+            *out_flags = fl;
+        }
     }
     return true;
 }
@@ -281,7 +291,7 @@ bool translate_user(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     hal::PhysAddr pa = 0;
     uint32_t fl = 0;
     if (!aspace_query_page(g_current_aspace, va, &pa, &fl)) return false;
-    if ((fl & hal::kMapDevice) != 0) return false;
+    if ((fl & (hal::kMapDevice | hal::kMapProtNone)) != 0) return false;
     if (write && (fl & hal::kMapWrite) == 0) return false;
     *out_pa = pa;
     return true;
@@ -471,7 +481,7 @@ extern "C" void hal_trap_dispatch(TrapFrame32* frame) {
         AspaceRec* rec = g_aspaces.get(g_current_aspace);
         if (rec && va >= kUserVirtBase && va < kUserVirtBase + kUserVirtSize) {
             const uint32_t entry = static_cast<uint32_t>(rec->pt.get((va - kUserVirtBase) >> kPageShift, id_to_virt));
-            if (entry & kSwPresent) {
+            if ((entry & kSwPresent) && !(entry & kSwProtNone)) {
                 insert_tlb(is_inst, static_cast<uint32_t>(g_current_aspace), va, entry);
                 return;
             }

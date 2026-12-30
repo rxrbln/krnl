@@ -133,7 +133,7 @@ inline uint32_t flatten_tree_to_fdt(uint8_t* buf, size_t cap, TreeOps&& ops) {
         if (!name) name = "";
         size_t nlen = 0;
         while (name[nlen] != '\0') ++nlen;
-        if (!struct_room(nlen + 1u)) return;
+        if (!struct_room((nlen + 1u + 3u) & ~size_t{3})) return;
         uint8_t* dst = buf + kStructOff + st_len;
         for (size_t i = 0; i < nlen; ++i) dst[i] = static_cast<uint8_t>(name[i]);
         dst[nlen] = 0;

@@ -102,7 +102,12 @@ hal_vec_general:
 
 .Lsave_frame:
     move    $k1, $sp                /* Save interrupted $sp */
+    mfc0    $k0, $12
+    andi    $k0, $k0, 0x18          /* KSU: switch to _trap_stack_top only on user traps */
+    beqz    $k0, .Lkeep_ksp
+    nop
     dla     $sp, _trap_stack_top
+.Lkeep_ksp:
     daddiu  $sp, $sp, -320
 
     sd      $zero,   0($sp)
@@ -218,6 +223,8 @@ hal_restore_and_eret:
     ld      $29,   232($k0)
     ld      $30,   240($k0)
     ld      $31,   248($k0)
+    move    $k1, $zero
+    move    $k0, $zero
     nop
     nop
     eret

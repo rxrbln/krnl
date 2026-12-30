@@ -623,6 +623,14 @@ hal_enter_user_mode_asm:
     clr     %o4
     clr     %o5
     clr     %o7
+    clr     %l0; clr %l1; clr %l2; clr %l3
+    clr     %l4; clr %l5; clr %l6; clr %l7
+    clr     %i0; clr %i1; clr %i2; clr %i3
+    clr     %i4; clr %i5; clr %i6; clr %i7
+    wrpr    %g0, 0x14, %pstate      /* AG=0: scrub normal globals %g1..%g7 */
+    clr     %g1; clr %g2; clr %g3; clr %g4
+    clr     %g5; clr %g6; clr %g7
+    wrpr    %g0, 0x15, %pstate      /* AG=1 */
     retry
 
 .section .text

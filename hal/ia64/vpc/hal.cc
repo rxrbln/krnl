@@ -303,13 +303,16 @@ hal::AspaceId aspace_create() {
 void aspace_destroy(hal::AspaceId id) {
     AspaceRec* rec = g_aspaces.get(id);
     if (!rec) return;
+    const hal::PhysAddr l1_pa = rec->l1_pa;
+    rec->l1_pa = 0;
     const uint32_t cpu = hw_cpu_id();
     if (g_current_aspace[cpu] == id) {
         g_current_aspace[cpu] = 0;
         write_rr0(0);
     }
-    if (rec->l1_pa && g_callbacks && g_callbacks->free_pt_page) {
-        auto* l1 = reinterpret_cast<uint64_t*>(rec->l1_pa);
+    if (g_callbacks && g_callbacks->tlb_shootdown_all) g_callbacks->tlb_shootdown_all();
+    if (l1_pa && g_callbacks && g_callbacks->free_pt_page) {
+        auto* l1 = reinterpret_cast<uint64_t*>(l1_pa);
         for (uint32_t i = 0; i < 4u; ++i) {
             if (!l1[i]) continue;
             auto* l2 = reinterpret_cast<uint64_t*>(l1[i]);
@@ -318,13 +321,15 @@ void aspace_destroy(hal::AspaceId id) {
             }
             g_callbacks->free_pt_page(l1[i]);
         }
-        g_callbacks->free_pt_page(rec->l1_pa);
+        g_callbacks->free_pt_page(l1_pa);
     }
-    rec->l1_pa = 0;
     g_aspaces.release(id);
 }
 
 uint64_t make_ia64_pte(hal::PhysAddr pa, uint32_t flags) {
+    if ((flags & hal::kMapProtNone) != 0) {
+        return (pa & ~0xFFFULL) | kPtePresent | kPteMaWb | kPteAccessed | kPteArR; // kernel-only (PL=0), faults in user mode
+    }
     uint64_t ar = kPteArR;
     const bool w = (flags & hal::kMapWrite) != 0;
     const bool x = (flags & hal::kMapExec) != 0;
@@ -404,12 +409,16 @@ bool aspace_query_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr* out_pa
     if (!lookup_pte(id, va, &pte)) return false;
     if (out_pa) *out_pa = pte & ~0xFFFULL;
     if (out_flags) {
-        const uint64_t ar = (pte >> 9) & 7ULL;
-        uint32_t fl = hal::kMapRead;
-        if (ar == 2ULL || ar == 3ULL) fl |= hal::kMapWrite;
-        if (ar == 1ULL || ar == 3ULL) fl |= hal::kMapExec;
-        if (((pte >> 2) & 7ULL) == 4ULL) fl |= hal::kMapDevice;
-        *out_flags = fl;
+        if ((pte & kPtePlUser) == 0ULL) {
+            *out_flags = hal::kMapProtNone;
+        } else {
+            const uint64_t ar = (pte >> 9) & 7ULL;
+            uint32_t fl = hal::kMapRead;
+            if (ar == 2ULL || ar == 3ULL) fl |= hal::kMapWrite;
+            if (ar == 1ULL || ar == 3ULL) fl |= hal::kMapExec;
+            if (((pte >> 2) & 7ULL) == 4ULL) fl |= hal::kMapDevice;
+            *out_flags = fl;
+        }
     }
     return true;
 }
@@ -440,6 +449,8 @@ void icache_sync(hal::PhysAddr pa, size_t len) {
 bool translate_user(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     uint64_t pte = 0;
     if (!lookup_pte(g_current_aspace[hw_cpu_id()], va, &pte)) return false;
+    if ((pte & kPtePlUser) == 0ULL) return false; // kMapProtNone
+    if (((pte >> 2) & 7ULL) == 4ULL) return false; // kPteMaUc (device MMIO)
     const uint64_t ar = (pte >> 9) & 7ULL;
     if (write && ar != 2ULL && ar != 3ULL) return false;
     *out_pa = pte & ~0xFFFULL;

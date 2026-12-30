@@ -464,7 +464,17 @@ bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* ou
     const uint32_t* pte = find_pte(vsid_of(aspace), va);
     if (!pte) return false;
     if (out_pa) *out_pa = static_cast<hal::PhysAddr>(pte[1] & ~0xFFFu);
-    if (out_flags) *out_flags = hal::kMapRead | hal::kMapExec | ((pte[1] & 3u) == 2u ? hal::kMapWrite : 0u);
+    if (out_flags) {
+        const uint32_t pp = pte[1] & 3u;
+        if (pp == 0u) {
+            *out_flags = hal::kMapProtNone;
+        } else {
+            uint32_t fl = hal::kMapRead | hal::kMapExec | (pp == 2u ? hal::kMapWrite : 0u);
+            if ((pte[1] & 0x28u) != 0u) fl |= hal::kMapDevice;
+            if ((pte[1] & 0x28u) == 0x20u) fl |= hal::kMapWriteCombine;
+            *out_flags = fl;
+        }
+    }
     return true;
 }
 
@@ -486,7 +496,7 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     }
 
     const uint32_t wimg = (flags & hal::kMapDevice) ? ((flags & hal::kMapWriteCombine) ? 0x20u : 0x28u) : 0x00u;
-    const uint32_t pp = (flags & hal::kMapWrite) ? 2u : 3u;
+    const uint32_t pp = (flags & hal::kMapProtNone) ? 0u : ((flags & hal::kMapWrite) ? 2u : 3u);
     const uint32_t pte1 = (static_cast<uint32_t>(pa) & ~0xFFFu) | (1u << 8) | (1u << 7) | wimg | pp;
 
     if (pte) {
@@ -538,6 +548,7 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     if (!pte) return false;
     const uint32_t pte1 = pte[1];
     if ((pte1 & 0x28u) != 0u) return false; // reject cache-inhibited / guarded device MMIO
+    if ((pte1 & 3u) == 0u) return false; // kMapProtNone
     if (write && (pte1 & 3u) != 2u) return false;
     const hal::PhysAddr pa = pte1 & ~0xFFFu;
     if (pa >= g_ram_size) return false;

@@ -123,7 +123,12 @@ bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* ou
     const uint64_t e = r->pt.get(page_index(va), phys_ptr);
     if (!e) return false;
     if (out_pa) *out_pa = static_cast<hal::PhysAddr>(e & ~0xFFFULL);
-    if (out_flags) *out_flags = hal::kMapRead | hal::kMapExec | (static_cast<uint32_t>(e) & hal::kMapWrite);
+    if (out_flags) {
+        const uint32_t fl = static_cast<uint32_t>(e) & 0x7Fu;
+        *out_flags = (fl & hal::kMapProtNone)
+                         ? hal::kMapProtNone
+                         : (hal::kMapRead | hal::kMapExec | (fl & (hal::kMapWrite | hal::kMapDevice | hal::kMapWriteCombine)));
+    }
     return true;
 }
 
@@ -168,9 +173,9 @@ void htab_set(hal::AspaceId aspace, uint64_t va, uint64_t e) {
 bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
     AspaceRec* r = g_aspaces.get(aspace);
     if (!r || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const uint64_t e = flags ? (static_cast<uint64_t>(pa) & ~0xFFFULL) | flags : 0;
+    const uint64_t e = flags ? (static_cast<uint64_t>(pa) & ~0xFFFULL) | (flags & 0x7Fu) : 0;
     if (!r->pt.set(page_index(va), e, hal::ppc64::g_state.callbacks, phys_ptr)) return false;
-    htab_set(aspace, va & ~0xFFFULL, e);
+    htab_set(aspace, va & ~0xFFFULL, (flags & hal::kMapProtNone) ? 0ULL : e);
     return true;
 }
 
@@ -180,8 +185,9 @@ bool htab_refill(uint64_t va, uint64_t status, bool /*is_dsi*/) {
     const AspaceRec* r = g_aspaces.get(cur);
     if (!r || (status & 0x40000000ULL) == 0 || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
     const uint64_t e = r->pt.get(page_index(va), phys_ptr);
-    if (e) htab_set(cur, va & ~0xFFFULL, e);
-    return e != 0;
+    if (!e || (e & hal::kMapProtNone) != 0) return false;
+    htab_set(cur, va & ~0xFFFULL, e);
+    return true;
 }
 
 void on_dec_poll() {

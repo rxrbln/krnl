@@ -257,7 +257,11 @@ bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* ou
     const uint64_t tte = (va & 0x1FFF) == 0 ? tte_at(aspace, va) : 0;
     if (!tte) return false;
     if (out_pa) *out_pa = static_cast<hal::PhysAddr>(tte & kTtePa);
-    if (out_flags) *out_flags = hal::kMapRead | hal::kMapExec | ((tte & kTteWrite) ? hal::kMapWrite : 0u);
+    if (out_flags) {
+        *out_flags = hal::kMapRead | hal::kMapExec |
+                     ((tte & kTteWrite) ? hal::kMapWrite : 0u) |
+                     ((tte & (1ULL << 3)) ? hal::kMapDevice : 0u);
+    }
     return true;
 }
 
@@ -303,7 +307,7 @@ void phys_zero(hal::PhysAddr dst, size_t len) {
 
 bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     const uint64_t tte = tte_at(g_current_aspace, va);
-    if (!tte || (write && (tte & kTteWrite) == 0)) return false;
+    if (!tte || (tte & (1ULL << 3)) != 0 || (write && (tte & kTteWrite) == 0)) return false;
     *out_pa = tte & kTtePa;
     return true;
 }

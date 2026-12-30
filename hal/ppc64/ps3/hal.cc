@@ -98,7 +98,7 @@ uint64_t g_sm_port = 2;
 constexpr uint64_t kHpteValid = 1, kHpteSecondary = 2, kHpteBolted = 0x10;
 constexpr uint64_t kRpnRefChange = 0x180, kRpnI = 0x20, kRpnM = 0x10, kRpnG = 0x08, kRpnN = 0x04;
 constexpr uint32_t kMaxAspaces = 4096u;
-constexpr uint32_t kFlagMask = 0x1Fu; // R, W, X, device, write combining
+constexpr uint32_t kFlagMask = 0x7Fu; // R, W, X, device, write combining, prot_none
 
 uint64_t g_htab_mask = 0;
 uint64_t g_next_vsid = 0x1000;
@@ -185,7 +185,7 @@ bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint3
     if (!r || va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
     const uint32_t idx = static_cast<uint32_t>((va - kUserVirtBase) >> 12);
     if (r->pt.get(idx, phys_ptr)) hpte_remove(make_vsid(*r, va), va);
-    return r->pt.set(idx, pa ? (pa & ~0xFFFull) | (flags & kFlagMask) | 0x800u : 0, hal::ppc64::g_state.callbacks,
+    return r->pt.set(idx, flags ? (pa & ~0xFFFull) | (flags & kFlagMask) | 0x800u : 0, hal::ppc64::g_state.callbacks,
                      phys_ptr);
 }
 
@@ -205,6 +205,7 @@ bool htab_refill(uint64_t va, uint64_t status, bool is_dsi) {
     const uint64_t e = r->pt.get(static_cast<uint32_t>((va - kUserVirtBase) >> 12), phys_ptr);
     if (!e) return false;
     const uint32_t flags = static_cast<uint32_t>(e & kFlagMask);
+    if (flags & hal::kMapProtNone) return false;
     if (is_dsi && (status & (1ull << 25)) && !(flags & hal::kMapWrite)) return false;
     if (!is_dsi && !(flags & hal::kMapExec)) return false;
     const uint64_t pp = flags & hal::kMapWrite ? 2u : 3u;

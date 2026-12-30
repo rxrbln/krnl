@@ -72,8 +72,12 @@ public:
 
     // Removes [base, base + size), splitting the region around it.
     void reserve(uint64_t base, uint64_t size, size_t page = 4096) {
-        const uint64_t lo = base & ~static_cast<uint64_t>(page - 1u);
-        const uint64_t hi = (base + size + page - 1u) & ~static_cast<uint64_t>(page - 1u);
+        if (size == 0) return;
+        const uint64_t mask = static_cast<uint64_t>(page - 1u);
+        const uint64_t lo = base & ~mask;
+        const uint64_t hi = (size > (~uint64_t{0} - mask) - base)
+            ? (~uint64_t{0} & ~mask)
+            : ((base + size + mask) & ~mask);
         for (uint32_t i = 0; i < count_;) {
             const uint64_t start = regions_[i].base, end = start + regions_[i].size;
             if (lo >= end || hi <= start) {

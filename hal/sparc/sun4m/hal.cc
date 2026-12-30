@@ -517,8 +517,8 @@ void ctx_load(const hal::TaskContext* ctx) {
 }
 
 constexpr hal::RegDesc kRegs[] = {
-    {"npc",  offsetof(TrapFrame32, npc),  4, hal::RegRole::kGp},
-    {"pc",   offsetof(TrapFrame32, pc),   4, hal::RegRole::kPc},
+    {"npc",  offsetof(TrapFrame32, npc),  4, hal::RegRole::kGp, ~3ULL},
+    {"pc",   offsetof(TrapFrame32, pc),   4, hal::RegRole::kPc, ~3ULL},
     {"sp",   offsetof(TrapFrame32, o[6]), 4, hal::RegRole::kSp},
     {"o7",   offsetof(TrapFrame32, o[7]), 4, hal::RegRole::kRa},
     {"psr",  offsetof(TrapFrame32, psr),  4, hal::RegRole::kStatus, 0x00F00000u}, // ICC only

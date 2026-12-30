@@ -400,11 +400,11 @@ inline void walk_aml(const uint8_t* buf, size_t pos, size_t end, int depth, Acpi
 }
 
 inline void parse_dsdt(uint64_t dsdt_pa, uint64_t max_phys, AcpiInfo& out, uintptr_t direct_base = 0) {
-    if (dsdt_pa == 0 || dsdt_pa + 36ULL > max_phys) return;
+    if (dsdt_pa == 0 || dsdt_pa >= max_phys || max_phys - dsdt_pa < 36ULL) return;
     const auto* hdr = reinterpret_cast<const uint8_t*>(direct_base + static_cast<uintptr_t>(dsdt_pa));
     if (!sig_eq(hdr, "DSDT")) return;
     const uint32_t len = rd32(hdr + 4);
-    if (len < 36u || len > 512u * 1024u || dsdt_pa + len > max_phys) return;
+    if (len < 36u || len > 512u * 1024u || len > max_phys - dsdt_pa) return;
     if (!checksum_ok(hdr, len)) return;
     walk_aml(hdr, 36u, len, 0, out);
 }
@@ -783,7 +783,7 @@ inline uint64_t acpi_find_rsdp_efi(uint64_t systab_pa, uintptr_t direct_base = 0
 // Parses ACPI RSDP -> XSDT/RSDT -> MADT/FADT/MCFG/HPET/SPCR/GTDT/RHCT + DSDT AML into `out`.
 inline bool acpi_parse_tables(uint64_t rsdp_pa, uint64_t max_phys, AcpiInfo& out, uintptr_t direct_base = 0) {
     out = AcpiInfo{};
-    if (rsdp_pa == 0 || rsdp_pa + 20ULL > max_phys) return false;
+    if (rsdp_pa == 0 || rsdp_pa >= max_phys || max_phys - rsdp_pa < 20ULL) return false;
     const auto* rsdp = reinterpret_cast<const uint8_t*>(direct_base + static_cast<uintptr_t>(rsdp_pa));
     if (memcmp(rsdp, "RSD PTR ", 8) != 0) {
         return false;
@@ -794,17 +794,17 @@ inline bool acpi_parse_tables(uint64_t rsdp_pa, uint64_t max_phys, AcpiInfo& out
     out.revision = rev, out.rsdp = rsdp_pa;
     uint64_t sdt_pa = acpi_detail::rd32(rsdp + 16u);
     bool use_xsdt = false;
-    if (rev >= 2u && rsdp_pa + 36ULL <= max_phys && acpi_detail::checksum_ok(rsdp, 36u)) {
+    if (rev >= 2u && max_phys - rsdp_pa >= 36ULL && acpi_detail::checksum_ok(rsdp, 36u)) {
         const uint64_t xsdt = acpi_detail::rd64(rsdp + 24u);
-        if (xsdt != 0 && xsdt + 36ULL <= max_phys) {
+        if (xsdt != 0 && xsdt < max_phys && max_phys - xsdt >= 36ULL) {
             sdt_pa = xsdt;
             use_xsdt = true;
         }
     }
-    if (sdt_pa == 0 || sdt_pa + 36ULL > max_phys) return false;
+    if (sdt_pa == 0 || sdt_pa >= max_phys || max_phys - sdt_pa < 36ULL) return false;
     const auto* sdt = reinterpret_cast<const uint8_t*>(direct_base + static_cast<uintptr_t>(sdt_pa));
     const uint32_t sdt_len = acpi_detail::rd32(sdt + 4u);
-    if (sdt_len < 36u || sdt_len > 65536u || sdt_pa + sdt_len > max_phys) return false;
+    if (sdt_len < 36u || sdt_len > 65536u || sdt_len > max_phys - sdt_pa) return false;
     if (!acpi_detail::checksum_ok(sdt, sdt_len)) return false;
 
     const uint32_t esz = use_xsdt ? 8u : 4u;
@@ -812,10 +812,10 @@ inline bool acpi_parse_tables(uint64_t rsdp_pa, uint64_t max_phys, AcpiInfo& out
     for (uint32_t i = 0; i < cnt; ++i) {
         const uint64_t tpa = use_xsdt ? acpi_detail::rd64(sdt + 36u + i * 8u)
                                       : static_cast<uint64_t>(acpi_detail::rd32(sdt + 36u + i * 4u));
-        if (tpa == 0 || tpa + 36ULL > max_phys) continue;
+        if (tpa == 0 || tpa >= max_phys || max_phys - tpa < 36ULL) continue;
         const auto* tbl = reinterpret_cast<const uint8_t*>(direct_base + static_cast<uintptr_t>(tpa));
         const uint32_t tlen = acpi_detail::rd32(tbl + 4u);
-        if (tlen < 36u || tlen > 65536u || tpa + tlen > max_phys) continue;
+        if (tlen < 36u || tlen > 65536u || tlen > max_phys - tpa) continue;
         if (!acpi_detail::checksum_ok(tbl, tlen)) continue;
         if (acpi_detail::sig_eq(tbl, "APIC")) {
             acpi_detail::parse_madt(tbl, tlen, out);

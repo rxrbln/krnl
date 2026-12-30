@@ -5369,15 +5369,20 @@ uint64_t relocated(EfiHandle image_handle, EfiSystemTable* st, uint64_t fn) {
         if (bs->allocate_pages(1 /* below address */, 1 /* loader code */, pages, &to) != 0) return 0;
     }
     memcpy(reinterpret_cast<void*>(to), reinterpret_cast<const void*>(image), size);
-    for (uint32_t off = 0; off + 8u <= reloc_size;) {
-        const uint64_t block = to + reloc + off;
-        const uint32_t page = u32_at(block), bytes = u32_at(block + 4u);
-        if (bytes < 8u) break;
-        for (uint32_t e = 8; e < bytes; e += 2u) {
-            const uint16_t v = *reinterpret_cast<const uint16_t*>(block + e);
-            if ((v >> 12) == 10u) *reinterpret_cast<uint64_t*>(to + page + (v & 0xFFFu)) += to - image; // DIR64
+    if (reloc <= size && reloc_size <= size - reloc) {
+        for (uint32_t off = 0; off + 8u <= reloc_size;) {
+            const uint64_t block = to + reloc + off;
+            const uint32_t page = u32_at(block), bytes = u32_at(block + 4u);
+            if (bytes < 8u || bytes > reloc_size - off) break;
+            for (uint32_t e = 8; e + 2u <= bytes; e += 2u) {
+                const uint16_t v = *reinterpret_cast<const uint16_t*>(block + e);
+                const uint64_t target_off = static_cast<uint64_t>(page) + (v & 0xFFFu);
+                if ((v >> 12) == 10u && target_off <= size && size - target_off >= 8u) {
+                    *reinterpret_cast<uint64_t*>(to + target_off) += to - image; // DIR64
+                }
+            }
+            off += bytes;
         }
-        off += bytes;
     }
     // Mark relocation complete in the newly relocated image copy.
     const uint64_t flag_off = reinterpret_cast<uint64_t>(&g_kaslr_base) - image;
@@ -5541,8 +5546,10 @@ extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t bo
                 const uint64_t base = static_cast<uint64_t>(rd32(e, 4)) | (static_cast<uint64_t>(rd32(e, 8)) << 32);
                 const uint64_t size = static_cast<uint64_t>(rd32(e, 12)) | (static_cast<uint64_t>(rd32(e, 16)) << 32);
                 const uint32_t type = rd32(e, 20);
-                if (type == hw::kE820Ram) add_usable(base, size);
-                off += (esz >= 20u) ? (esz + 4u) : 24u;
+                if (type == hw::kE820Ram && size > 0 && size <= ~uint64_t{0} - base) add_usable(base, size);
+                const uint32_t step = (esz >= 20u && esz <= UINT32_MAX - 4u) ? (esz + 4u) : 24u;
+                if (step > mmap_len - off) break;
+                off += step;
             }
         }
         if ((flags & hw::kMultibootVbe) != 0u) {

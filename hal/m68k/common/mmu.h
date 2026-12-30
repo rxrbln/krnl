@@ -261,6 +261,7 @@ inline bool aspace_query_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr*
     if (out_flags) {
         uint32_t fl = hal::kMapRead | hal::kMapExec;
         if ((desc & kDescWP) == 0u) fl |= hal::kMapWrite;
+        if ((desc & kDescCI) != 0u) fl |= hal::kMapDevice;
         *out_flags = fl;
     }
     return true;
@@ -351,7 +352,7 @@ constexpr hal::RegDesc kRegs[] = {
     {"pc",  offsetof(TrapFrame32, pc),   4, hal::RegRole::kPc},
     {"sp",  offsetof(TrapFrame32, usp),  4, hal::RegRole::kSp},
     {"fp",  offsetof(TrapFrame32, a[6]), 4, hal::RegRole::kFp},
-    {"sr",  offsetof(TrapFrame32, sr),   2, hal::RegRole::kStatus, 0x00FFULL},
+    {"sr",  offsetof(TrapFrame32, sr),   2, hal::RegRole::kStatus, 0x001FULL},
     {"d0",  offsetof(TrapFrame32, d[0]), 4, hal::RegRole::kGp},
     {"d1",  offsetof(TrapFrame32, d[1]), 4, hal::RegRole::kGp},
     {"d2",  offsetof(TrapFrame32, d[2]), 4, hal::RegRole::kGp},

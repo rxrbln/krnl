@@ -181,6 +181,8 @@ hal_restore_and_eret:
     lw      $29, (FR_GPR + 29 * 4)($k0)
     lw      $30, (FR_GPR + 30 * 4)($k0)
     lw      $31, (FR_GPR + 31 * 4)($k0)
+    move    $k1, $zero
+    move    $k0, $zero
     eret
 
 /* Where a started CPU enters cached kernel code: its stack is in g_secondary_sp */
