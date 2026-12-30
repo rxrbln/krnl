@@ -571,6 +571,8 @@ private:
     uint32_t k32_get_std_handle(Machine&, abi::x86::VmRegs&);
     uint32_t k32_write_console_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_module_handle_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_global_add_atom_w(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_module_handle_w(Machine&, abi::x86::VmRegs&);
     std::string module_path(const std::string& path, const std::string& name) const;
     uint32_t k32_get_module_filename_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_load_library_a(Machine&, abi::x86::VmRegs&);
@@ -1227,9 +1229,11 @@ private:
     uint32_t u32_get_window(Machine&, abi::x86::VmRegs&);
     uint32_t u32_set_window_pos(Machine&, abi::x86::VmRegs&);
     uint32_t u32_client_to_screen(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_map_window_points(Machine&, abi::x86::VmRegs&);
     uint32_t u32_screen_to_client(Machine&, abi::x86::VmRegs&);
     uint32_t u32_set_active_window(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_class_info_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_class_info_ex_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_class_name_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_window_thread_pid(Machine&, abi::x86::VmRegs&);
     uint32_t u32_inflate_rect(Machine&, abi::x86::VmRegs&);

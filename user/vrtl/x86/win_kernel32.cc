@@ -101,6 +101,7 @@ void Win::register_kernel32() {
     k("VirtualProtect",             4, &Win::k32_virtual_protect);
     k("VirtualQuery",               3, &Win::k32_virtual_query);
 
+    k("GetProcessWorkingSetSize",   3, &Win::k32_ret_zero);
     k("GetProcessHeap",             0, &Win::k32_get_process_heap);
     k("HeapCreate",                 3, &Win::k32_heap_create);
     k("HeapDestroy",                1, &Win::k32_heap_destroy);
@@ -153,6 +154,8 @@ void Win::register_kernel32() {
     k("GetStdHandle",               1, &Win::k32_get_std_handle);
     k("WriteConsoleA",              5, &Win::k32_write_console_a);
 
+    k("GlobalAddAtomW",             1, &Win::k32_global_add_atom_w);
+    k("GetModuleHandleW",           1, &Win::k32_get_module_handle_w);
     k("GetModuleHandleA",           1, &Win::k32_get_module_handle_a);
     k("GetModuleFileNameA",         3, &Win::k32_get_module_filename_a);
     k("LoadLibraryA",               1, &Win::k32_load_library_a);
@@ -859,6 +862,27 @@ uint32_t Win::k32_get_module_handle_a(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t name_va = arg(regs, 0);
     if (!name_va) return _main_hmodule;
     Module* m = find_module_by_name(to_lower(read_cstr(name_va)));
+    if (!m) { set_last_error(kErrModNotFound); return 0; }
+    return m->base;
+}
+
+uint32_t Win::k32_global_add_atom_w(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t ptr = arg(regs, 0);
+    if (ptr < 0x10000u) return ptr < 0xc000u ? ptr : 0;
+    const auto name = read_wstr_ascii(ptr, 256);
+    if (name.empty() || name.size() > 255) return 0;
+    const auto key = to_lower(name);
+    for (const auto& entry : _class_atoms) if (to_lower(entry.second) == key) return entry.first;
+    if (_next_class_atom < 0xc000u) return 0;
+    const auto atom = _next_class_atom++;
+    _class_atoms[atom] = name;
+    return atom;
+}
+
+uint32_t Win::k32_get_module_handle_w(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t name_va = arg(regs, 0);
+    if (!name_va) return _main_hmodule;
+    Module* m = find_module_by_name(to_lower(read_wstr_ascii(name_va)));
     if (!m) { set_last_error(kErrModNotFound); return 0; }
     return m->base;
 }
