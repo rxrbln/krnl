@@ -1244,7 +1244,13 @@ inline bool parse_bit_depth(BitReader& br, bool& flt, uint32_t& bps, uint32_t& e
         bps = br.read_u32(8u, 0u, 10u, 0u, 12u, 0u, 1u, 6u);
         exp_bits = 0u;
     }
-    return br.ok() && bps >= 1u && bps <= 32u;
+    if (!br.ok() || bps < 1u || bps > 32u) return false;
+    if (flt) {
+        if (exp_bits < 2u || exp_bits > 8u || bps <= exp_bits + 1u || (bps - exp_bits - 1u) > 23u) {
+            return false;
+        }
+    }
+    return true;
 }
 
 inline bool parse_codestream_header(BitReader& br, CodestreamHeader& hdr) {
@@ -1672,7 +1678,10 @@ struct FrameHeader {
                 }
                 width = read_dim();
                 height = read_dim();
-                if (width == 0u || height == 0u) return false;
+                if (width == 0u || height == 0u || width > 65536u || height > 65536u ||
+                    static_cast<uint64_t>(width) * static_cast<uint64_t>(height) > 67108864ULL) {
+                    return false;
+                }
                 if (frame_type == FrameType::Regular || frame_type == FrameType::SkipProgressive) {
                     int32_t dw = static_cast<int32_t>(is_preview ? meta.preview_w : meta.width);
                     int32_t dh = static_cast<int32_t>(is_preview ? meta.preview_h : meta.height);
@@ -2113,7 +2122,10 @@ struct ModImage {
 
     bool meta_apply(ModTransform& tr) {
         if (tr.id == 0u) { // RCT
-            if (tr.begin_c + 2u >= ch.size()) return false;
+            if (ch.size() < 3u || tr.begin_c > ch.size() - 3u) return false;
+            uint32_t c0 = tr.begin_c;
+            if (ch[c0].w != ch[c0 + 1u].w || ch[c0].h != ch[c0 + 1u].h ||
+                ch[c0].w != ch[c0 + 2u].w || ch[c0].h != ch[c0 + 2u].h) return false;
             return true;
         }
         if (tr.id == 1u) { // Palette
@@ -2204,10 +2216,13 @@ struct ModImage {
             const ModTransform& tr = transforms[static_cast<size_t>(ti)];
             if (tr.id == 0u) { // Inverse RCT
                 uint32_t c0 = tr.begin_c;
-                if (c0 + 2u >= ch.size()) return false;
+                if (ch.size() < 3u || c0 > ch.size() - 3u) return false;
+                if (ch[c0].w != ch[c0 + 1u].w || ch[c0].h != ch[c0 + 1u].h ||
+                    ch[c0].w != ch[c0 + 2u].w || ch[c0].h != ch[c0 + 2u].h) return false;
                 int perm = static_cast<int>(tr.rct_type / 7u);
                 int kind = static_cast<int>(tr.rct_type % 7u);
                 size_t n = ch[c0].w * ch[c0].h;
+                if (ch[c0].data.size() < n || ch[c0 + 1u].data.size() < n || ch[c0 + 2u].data.size() < n) return false;
                 int32_t* p0 = ch[c0].data.data();
                 int32_t* p1 = ch[c0 + 1u].data.data();
                 int32_t* p2 = ch[c0 + 2u].data.data();
@@ -2253,7 +2268,7 @@ struct ModImage {
                         for (size_t y = 0u; y < chh; ++y) {
                             for (size_t x = 0u; x < cw; ++x) {
                                 int idx = indices[y * cw + x];
-                                if (nb == 1u) idx = std::clamp(idx, 0, static_cast<int>(pal.w) - 1);
+                                if (nb == 1u && pal.w > 0u) idx = std::clamp(idx, 0, static_cast<int>(pal.w) - 1);
                                 for (size_t c = 0u; c < nb; ++c) {
                                     ch[c0 + c].row(y)[x] = get_palette_val(pal, idx, c, bd);
                                 }
@@ -3762,19 +3777,21 @@ inline bool decode_patches(BitReader& br, size_t xsize, size_t ysize,
 
     uint32_t num_ref = sr.read_uint(0u, br);
     size_t max_ref = 1024u + (xsize * ysize) / 4u;
-    if (num_ref > max_ref) return false;
+    constexpr size_t kMaxTotalPatches = 65536u;
+    if (!br.ok() || num_ref > max_ref || num_ref > kMaxTotalPatches) return false;
     size_t stride = num_ec + 1u;
     for (uint32_t id = 0u; id < num_ref; ++id) {
         uint32_t ref = sr.read_uint(1u, br);
-        if (ref >= 4u) return false;
+        if (!br.ok() || ref >= 4u) return false;
         size_t rx = sr.read_uint(3u, br);
         size_t ry = sr.read_uint(3u, br);
-        size_t rw = sr.read_uint(2u, br) + 1u;
-        size_t rh = sr.read_uint(2u, br) + 1u;
-        size_t cnt = sr.read_uint(7u, br) + 1u;
-        if (cnt > max_ref * 4u) return false;
+        size_t rw = static_cast<size_t>(sr.read_uint(2u, br)) + 1u;
+        size_t rh = static_cast<size_t>(sr.read_uint(2u, br)) + 1u;
+        size_t cnt = static_cast<size_t>(sr.read_uint(7u, br)) + 1u;
+        if (!br.ok() || cnt == 0u || cnt > max_ref * 4u || cnt > kMaxTotalPatches - out.size()) return false;
         size_t last_x = 0u, last_y = 0u;
         for (size_t i = 0u; i < cnt; ++i) {
+            if (!br.ok() || out.size() >= kMaxTotalPatches) return false;
             PatchEntry pe;
             pe.ref = ref; pe.rx = rx; pe.ry = ry; pe.rw = rw; pe.rh = rh;
             if (i == 0u) {
@@ -3791,7 +3808,7 @@ inline bool decode_patches(BitReader& br, size_t xsize, size_t ysize,
             pe.blends.resize(stride);
             for (size_t j = 0u; j < stride; ++j) {
                 uint32_t bm = sr.read_uint(5u, br);
-                if (bm >= 8u) return false;
+                if (!br.ok() || bm >= 8u) return false;
                 pe.blends[j].mode = bm;
                 if (bm >= 4u && num_ec > 1u) {
                     pe.blends[j].alpha_ch = sr.read_uint(8u, br);
@@ -3801,6 +3818,7 @@ inline bool decode_patches(BitReader& br, size_t xsize, size_t ysize,
                     pe.blends[j].clamp = sr.read_uint(9u, br) != 0u;
                 }
             }
+            if (!br.ok()) return false;
             out.push_back(std::move(pe));
         }
     }
@@ -3813,21 +3831,30 @@ inline bool skip_splines(BitReader& br) {
     SymbolReader sr;
     if (!sr.init(code, br, 0u)) return false;
     uint32_t nspl = sr.read_uint(2u, br) + 1u;
+    if (!br.ok() || nspl == 0u || nspl > 16384u) return false;
     // Starting points
     for (uint32_t i = 0u; i < nspl; ++i) {
         (void)sr.read_uint(1u, br);
         (void)sr.read_uint(1u, br);
+        if (!br.ok()) return false;
     }
     (void)sr.read_uint(0u, br); // quant_adjustment
+    if (!br.ok()) return false;
+    size_t total_cp = 0u;
     for (uint32_t i = 0u; i < nspl; ++i) {
         uint32_t ncp = sr.read_uint(3u, br);
+        if (!br.ok() || ncp > 4096u) return false;
+        total_cp += ncp;
+        if (total_cp > (1u << 20)) return false;
         for (uint32_t k = 0u; k < ncp; ++k) {
             (void)sr.read_uint(4u, br);
             (void)sr.read_uint(4u, br);
+            if (!br.ok()) return false;
         }
         for (int c = 0; c < 3; ++c)
             for (int k = 0; k < 32; ++k) (void)sr.read_uint(5u, br);
         for (int k = 0; k < 32; ++k) (void)sr.read_uint(5u, br);
+        if (!br.ok()) return false;
     }
     return br.ok() && sr.check_final_state();
 }
@@ -4110,13 +4137,19 @@ inline void upsample_2x_jxl(const std::vector<float>& src, size_t sw, size_t sh,
     }
 }
 
-inline void upsample_plane(const std::vector<float>& src, size_t sw, size_t sh,
+inline bool upsample_plane(const std::vector<float>& src, size_t sw, size_t sh,
                            std::vector<float>& dst, size_t dw, size_t dh,
                            const CodestreamHeader* meta = nullptr) {
-    if (sw == dw && sh == dh) { dst = src; return; }
+    if (dw == 0u || dh == 0u) { dst.clear(); return true; }
+    if (sw == 0u || sh == 0u) return false;
+    if (dw > SIZE_MAX / dh || static_cast<uint64_t>(dw) * static_cast<uint64_t>(dh) > 67108864ULL) {
+        return false;
+    }
+    if (sw > SIZE_MAX / sh || src.size() < sw * sh) return false;
+    if (sw == dw && sh == dh) { dst = src; return true; }
     if (meta && div_ceil(dw, 2u) == sw && div_ceil(dh, 2u) == sh) {
         upsample_2x_jxl(src, sw, sh, dst, dw, dh, meta->up2_weight, (meta->cw_mask & 1u) != 0u);
-        return;
+        return true;
     }
     dst.resize(dw * dh);
     float sx_ratio = static_cast<float>(sw) / static_cast<float>(dw);
@@ -4139,6 +4172,7 @@ inline void upsample_plane(const std::vector<float>& src, size_t sw, size_t sh,
                               (v01 * (1.0f - wx) + v11 * wx) * wy;
         }
     }
+    return true;
 }
 
 inline float linear_to_srgb(float v) {
@@ -4285,6 +4319,10 @@ inline void ycbcr_to_rgb_planes(std::vector<float> p[3], size_t n) {
 }
 
 inline float custom_int_to_float(int32_t raw, uint32_t bits, uint32_t exp_bits) {
+    if (bits < 4u || bits > 32u || exp_bits < 2u || exp_bits > 8u ||
+        bits <= exp_bits + 1u || (bits - exp_bits - 1u) > 23u) {
+        return 0.0f;
+    }
     uint32_t f = 0u;
     std::memcpy(&f, &raw, 4u);
     if (bits == 32u && exp_bits == 8u) {
@@ -4545,9 +4583,18 @@ inline bool decode_single_frame(const uint8_t* cs, size_t cs_len, size_t& byte_o
     if (byte_offset >= cs_len) return false;
     BitReader hdr_br(cs + byte_offset, cs_len - byte_offset);
     if (!fh.read(hdr_br, meta, is_preview)) return false;
+    if (fh.width == 0u || fh.height == 0u || fh.width > 65536u || fh.height > 65536u ||
+        static_cast<uint64_t>(fh.width) * static_cast<uint64_t>(fh.height) > 67108864ULL) {
+        return false;
+    }
 
     FrameDims fdim;
     fdim.init(fh);
+    if (fdim.xsize_padded == 0u || fdim.ysize_padded == 0u ||
+        fdim.xsize_padded > SIZE_MAX / fdim.ysize_padded ||
+        static_cast<uint64_t>(fdim.xsize_padded) * static_cast<uint64_t>(fdim.ysize_padded) > 134217728ULL) {
+        return false;
+    }
 
     // Read TOC
     const size_t toc_entries = fdim.num_toc_entries(fh.passes.num_passes);
@@ -4869,6 +4916,20 @@ inline bool decode_single_frame(const uint8_t* cs, size_t cs_len, size_t& byte_o
                     used_acs |= (1u << ust);
                     size_t cx = kAcsCx[ust], cy = kAcsCy[ust];
                     if (x + cx > bw || y + cy > bh) return false;
+                    if ((x % 32u) + cx > 32u || (y % 32u) + cy > 32u) return false;
+                    for (int c = 0; c < 3; ++c) {
+                        if ((x & ((size_t{1} << fh.hshift[c]) - 1u)) == 0u &&
+                            (y & ((size_t{1} << fh.vshift[c]) - 1u)) == 0u) {
+                            size_t sx = x >> fh.hshift[c];
+                            size_t sy = y >> fh.vshift[c];
+                            size_t sbw = bw >> fh.hshift[c];
+                            size_t sbh = bh >> fh.vshift[c];
+                            size_t sgrp_w = 32u >> fh.hshift[c];
+                            size_t sgrp_h = 32u >> fh.vshift[c];
+                            if (sx + cx > sbw || sy + cy > sbh) return false;
+                            if ((sx % sgrp_w) + cx > sgrp_w || (sy % sgrp_h) + cy > sgrp_h) return false;
+                        }
+                    }
                     for (size_t dy = 0u; dy < cy; ++dy) {
                         for (size_t dx = 0u; dx < cx; ++dx) {
                             if (acs_map[(y + dy) * bw + x + dx] != 0xFFu) return false;
@@ -5072,9 +5133,11 @@ inline bool decode_single_frame(const uint8_t* cs, size_t cs_len, size_t& byte_o
                             if (nzeros > sz - covered) return false;
 
                             int32_t store_nz = static_cast<int32_t>((nzeros + covered - 1u) >> log2_cov);
+                            if (sby + cy > 32u || sbx + cx > 32u) return false;
                             for (size_t dy = 0u; dy < cy; ++dy)
                                 for (size_t dx = 0u; dx < cx; ++dx)
-                                    nnz_at(p, c, sby + dy, sbx + dx) = store_nz;
+                                    if (sby + dy < 32u && sbx + dx < 32u)
+                                        nnz_at(p, c, sby + dy, sbx + dx) = store_nz;
 
                             size_t zdo = ctx_offs[p] + bctx_map.zero_density_offset(static_cast<uint32_t>(bctx));
                             const uint32_t* order = &coeff_orders[p][coeff_order_offset(ord, c)];
@@ -5082,6 +5145,7 @@ inline bool decode_single_frame(const uint8_t* cs, size_t cs_len, size_t& byte_o
                             uint32_t pshift = fh.passes.shift[p];
 
                             for (size_t k = covered; k < sz && nzeros != 0u; ++k) {
+                                if (nzeros > sz - k) return false;
                                 size_t ctx = zdo + BlockCtxMap::zero_density_ctx(nzeros, k, covered, log2_cov, prev);
                                 uint32_t uc = srs[p].read_uint(ctx, pbr);
                                 if (uc != 0u) {
@@ -5128,14 +5192,22 @@ inline bool decode_single_frame(const uint8_t* cs, size_t cs_len, size_t& byte_o
                         size_t sby = by >> fh.vshift[c];
                         if ((sbx << fh.hshift[c]) != bx || (sby << fh.vshift[c]) != by) continue;
                         size_t dc_stride = bw >> fh.hshift[c];
+                        size_t dc_h = bh >> fh.vshift[c];
                         size_t dc_x = (gbx0 >> fh.hshift[c]) + sbx;
                         size_t dc_y = (gby0 >> fh.vshift[c]) + sby;
+                        if (dc_x + cx > dc_stride || dc_y + cy > dc_h ||
+                            dc_y * dc_stride + dc_x >= dc_plane[c].size()) {
+                            return false;
+                        }
                         lowest_frequencies_from_dc(
                             strat, &dc_plane[c][dc_y * dc_stride + dc_x], dc_stride,
                             fblock_buf.data() + c * sz, idct_scratch.data());
 
                         size_t out_x = dc_x * 8u;
                         size_t out_y = dc_y * 8u;
+                        if (out_x + cx * 8u > plane_w[c] || out_y + cy * 8u > plane_h[c]) {
+                            return false;
+                        }
                         transform_to_pixels(
                             strat, fblock_buf.data() + c * sz,
                             &color_planes[c][out_y * plane_w[c] + out_x],
@@ -5216,7 +5288,7 @@ inline bool decode_single_frame(const uint8_t* cs, size_t cs_len, size_t& byte_o
                         color_planes[c].data() + y * plane_w[c],
                         cw * sizeof(float));
         }
-        upsample_plane(cropped, cw, chh, frame_color[c], fdim.xsize, fdim.ysize);
+        if (!upsample_plane(cropped, cw, chh, frame_color[c], fdim.xsize, fdim.ysize)) return false;
     }
 
     // 7. Restoration filters: Gaborish + EPF (in frame XYB/encoded space before upsampling)
@@ -5257,8 +5329,10 @@ inline bool decode_single_frame(const uint8_t* cs, size_t cs_len, size_t& byte_o
     frame_buf.h = fdim.ysize_upsampled;
     frame_buf.is_xyb = (fh.color_transform == 0u);
     for (int c = 0; c < 3; ++c) {
-        upsample_plane(frame_color[c], fdim.xsize, fdim.ysize,
-                       frame_buf.color[c], frame_buf.w, frame_buf.h, &meta);
+        if (!upsample_plane(frame_color[c], fdim.xsize, fdim.ysize,
+                            frame_buf.color[c], frame_buf.w, frame_buf.h, &meta)) {
+            return false;
+        }
     }
     frame_buf.extra.resize(nb_ec);
     for (size_t ec = 0u; ec < nb_ec; ++ec) {
@@ -5278,7 +5352,9 @@ inline bool decode_single_frame(const uint8_t* cs, size_t cs_len, size_t& byte_o
                 tmp[i] = static_cast<float>(static_cast<double>(ch.data[i]) * inv);
             }
         }
-        upsample_plane(tmp, ch.w, ch.h, frame_buf.extra[ec], frame_buf.w, frame_buf.h, &meta);
+        if (!upsample_plane(tmp, ch.w, ch.h, frame_buf.extra[ec], frame_buf.w, frame_buf.h, &meta)) {
+            return false;
+        }
     }
 
     // Apply Patches (in pre-color-transform space)

@@ -80,6 +80,22 @@ inline uint32_t ver_sysv_hash(const char* name) {
     return h;
 }
 
+inline bool ver_cstr_in_bounds(const char* strtab, uint32_t name_off,
+                               uintptr_t map_lo, uintptr_t map_hi) {
+    if (!strtab) return false;
+    if (map_hi <= map_lo) return true;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(strtab);
+    if (base < map_lo || base >= map_hi || static_cast<uintptr_t>(name_off) >= map_hi - base) {
+        return false;
+    }
+    const char* s = strtab + name_off;
+    const size_t max_len = static_cast<size_t>(map_hi - (base + static_cast<uintptr_t>(name_off)));
+    for (size_t i = 0; i < max_len; ++i) {
+        if (s[i] == '\0') return true;
+    }
+    return false;
+}
+
 // Look up the required version (name + SysV hash) for a DT_VERSYM index in a referencing module's DT_VERNEED.
 inline VerQuery find_verneed_for_index(const ElfVerneed* verneed, size_t verneednum,
                                        const char* strtab, uint16_t ndx,
@@ -89,29 +105,29 @@ inline VerQuery find_verneed_for_index(const ElfVerneed* verneed, size_t verneed
     auto in_bounds = [&](const void* p, size_t sz) -> bool {
         if (map_hi <= map_lo) return true;
         const uintptr_t a = reinterpret_cast<uintptr_t>(p);
-        return a >= map_lo && sz <= map_hi - a;
+        return a >= map_lo && a <= map_hi && sz <= map_hi - a;
     };
     const auto* vn = verneed;
     const size_t max_vn = verneednum < 4096u ? verneednum : 4096u;
     for (size_t i = 0; i < max_vn; ++i) {
-        if (!in_bounds(vn, sizeof(ElfVerneed))) break;
+        if (!in_bounds(vn, sizeof(ElfVerneed)) || !in_bounds(vn, vn->vn_aux)) break;
         const auto* vna = reinterpret_cast<const ElfVernaux*>(
             reinterpret_cast<const uint8_t*>(vn) + vn->vn_aux);
         const uint16_t cnt = vn->vn_cnt < 4096u ? vn->vn_cnt : 4096u;
         for (uint16_t j = 0; j < cnt; ++j) {
             if (!in_bounds(vna, sizeof(ElfVernaux))) break;
             if ((vna->vna_other & kVerSymIndexMask) == ndx) {
-                if (!in_bounds(strtab + vna->vna_name, 1u)) return VerQuery{};
+                if (!ver_cstr_in_bounds(strtab, vna->vna_name, map_lo, map_hi)) return VerQuery{};
                 q.name = strtab + vna->vna_name;
                 q.hash = vna->vna_hash ? vna->vna_hash : ver_sysv_hash(q.name);
                 q.weak = (vna->vna_flags & kVerFlgWeak) != 0;
                 return q;
             }
-            if (vna->vna_next == 0) break;
+            if (vna->vna_next == 0 || !in_bounds(vna, vna->vna_next)) break;
             vna = reinterpret_cast<const ElfVernaux*>(
                 reinterpret_cast<const uint8_t*>(vna) + vna->vna_next);
         }
-        if (vn->vn_next == 0) break;
+        if (vn->vn_next == 0 || !in_bounds(vn, vn->vn_next)) break;
         vn = reinterpret_cast<const ElfVerneed*>(
             reinterpret_cast<const uint8_t*>(vn) + vn->vn_next);
     }
@@ -127,21 +143,23 @@ inline VerQuery find_verdef_for_index(const ElfVerdef* verdef, size_t verdefnum,
     auto in_bounds = [&](const void* p, size_t sz) -> bool {
         if (map_hi <= map_lo) return true;
         const uintptr_t a = reinterpret_cast<uintptr_t>(p);
-        return a >= map_lo && sz <= map_hi - a;
+        return a >= map_lo && a <= map_hi && sz <= map_hi - a;
     };
     const auto* vd = verdef;
     const size_t max_vd = verdefnum < 4096u ? verdefnum : 4096u;
     for (size_t i = 0; i < max_vd; ++i) {
         if (!in_bounds(vd, sizeof(ElfVerdef))) break;
         if ((vd->vd_ndx & kVerSymIndexMask) == ndx && vd->vd_cnt > 0) {
+            if (!in_bounds(vd, vd->vd_aux)) return VerQuery{};
             const auto* vda = reinterpret_cast<const ElfVerdaux*>(
                 reinterpret_cast<const uint8_t*>(vd) + vd->vd_aux);
-            if (!in_bounds(vda, sizeof(ElfVerdaux)) || !in_bounds(strtab + vda->vda_name, 1u)) return VerQuery{};
+            if (!in_bounds(vda, sizeof(ElfVerdaux)) ||
+                !ver_cstr_in_bounds(strtab, vda->vda_name, map_lo, map_hi)) return VerQuery{};
             q.name = strtab + vda->vda_name;
             q.hash = vd->vd_hash ? vd->vd_hash : ver_sysv_hash(q.name);
             return q;
         }
-        if (vd->vd_next == 0) break;
+        if (vd->vd_next == 0 || !in_bounds(vd, vd->vd_next)) break;
         vd = reinterpret_cast<const ElfVerdef*>(
             reinterpret_cast<const uint8_t*>(vd) + vd->vd_next);
     }

@@ -1613,7 +1613,7 @@ void* realloc(void* ptr, size_t size) {
         if (!old) return nullptr;
         np = g_heap.alloc(size);
         if (!np && grow_heap(size)) np = g_heap.alloc(size);
-        if (!np) return nullptr;
+        if (!np) { errno = ENOMEM; return nullptr; }
         memcpy(np, ptr, old < size ? old : size);
         g_heap.release(ptr);
         if (g_heap.take_idle(idle, idle_bytes)) g_heap_mapped -= idle_bytes;
@@ -2293,12 +2293,12 @@ void perror(const char* s) {
 }
 
 int puts(const char* s) {
+    if (!s) return EOF;
     const size_t n = strlen(s);
     StreamGuard g(stdout);
-    write(1, s, n);
-    const char nl = '\n';
-    write(1, &nl, 1);
-    return static_cast<int>(n + 1);
+    if (n > 0 && fwrite(s, 1, n, stdout) != n) return EOF;
+    if (fputc('\n', stdout) == EOF) return EOF;
+    return n < static_cast<size_t>(__INT_MAX__) ? static_cast<int>(n + 1u) : 1;
 }
 
 static bool parse_dotted_ipv4(const char* s, uint32_t* be_out) {

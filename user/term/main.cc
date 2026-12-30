@@ -379,12 +379,14 @@ void term_flush(abi::IoRing& ring, uint32_t shm_id, char* shm_buf) {
         if (last_in_span > prev_drawn) {
             g_row_drawn[r] = static_cast<uint16_t>(last_in_span);
         } else if (hi >= prev_drawn && last_in_span < prev_drawn) {
-            uint32_t new_drawn = last_in_span;
-            for (uint32_t c = lo; c > 0 && new_drawn < c; --c) {
-                const uint32_t k = c - 1u;
-                if (cell(r, k).glyph != kBlankCell || cell(r, k).bg_idx != 8u || (row_has_cur && k == g_cur_col)) {
-                    new_drawn = c;
-                    break;
+            uint32_t new_drawn = (last_in_span == lo) ? 0u : last_in_span;
+            if (last_in_span == lo) {
+                for (uint32_t c = lo; c > 0; --c) {
+                    const uint32_t k = c - 1u;
+                    if (cell(r, k).glyph != kBlankCell || cell(r, k).bg_idx != 8u || (row_has_cur && k == g_cur_col)) {
+                        new_drawn = c;
+                        break;
+                    }
                 }
             }
             g_row_drawn[r] = static_cast<uint16_t>(new_drawn);

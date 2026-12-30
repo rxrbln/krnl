@@ -654,17 +654,12 @@ static uintptr_t dyn_ptr(const Module& m, uintptr_t val) {
 }
 
 static uint32_t compute_symcount(const Module& m) {
-    auto ptr_in_mod = [&](const void* p, size_t sz) -> bool {
-        if (m.map_hi <= m.map_lo) return true;
-        const uintptr_t a = reinterpret_cast<uintptr_t>(p);
-        return a >= m.map_lo && sz <= m.map_hi - a;
-    };
     if (m.hash) {
-        if (!ptr_in_mod(m.hash, 2u * sizeof(uint32_t))) return 0;
+        if (!ptr_in_mod(m, m.hash, 2u * sizeof(uint32_t))) return 0;
         return m.hash[1];
     }
     if (m.gnu_hash) {
-        if (!ptr_in_mod(m.gnu_hash, 4u * sizeof(uint32_t))) return 0;
+        if (!ptr_in_mod(m, m.gnu_hash, 4u * sizeof(uint32_t))) return 0;
         const uint32_t nbuckets  = m.gnu_hash[0];
         const uint32_t symoffset = m.gnu_hash[1];
         const uint32_t bloom_sz  = m.gnu_hash[2];
@@ -672,14 +667,15 @@ static uint32_t compute_symcount(const Module& m) {
         const auto* bloom = reinterpret_cast<const uintptr_t*>(m.gnu_hash + 4);
         const auto* buckets = reinterpret_cast<const uint32_t*>(bloom + bloom_sz);
         const uint32_t* chains = buckets + nbuckets;
-        if (!ptr_in_mod(buckets, static_cast<size_t>(nbuckets) * sizeof(uint32_t))) return symoffset;
+        if (!ptr_in_mod(m, bloom, static_cast<size_t>(bloom_sz) * sizeof(uintptr_t)) ||
+            !ptr_in_mod(m, buckets, static_cast<size_t>(nbuckets) * sizeof(uint32_t))) return symoffset;
         uint32_t max_sym = 0;
         for (uint32_t i = 0; i < nbuckets; ++i) {
             if (buckets[i] > max_sym) max_sym = buckets[i];
         }
         if (max_sym < symoffset) return symoffset;
         for (uint32_t step = 0; step < 0x100000u; ++step) {
-            if (!ptr_in_mod(&chains[max_sym - symoffset], sizeof(uint32_t))) return max_sym;
+            if (!ptr_in_mod(m, &chains[max_sym - symoffset], sizeof(uint32_t))) return max_sym;
             if ((chains[max_sym - symoffset] & 1u) != 0u) break;
             ++max_sym;
         }
@@ -1296,8 +1292,7 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
                             uint32_t r_type, intptr_t addend, bool is_rela) {
     if (r_type == 0) return true; // R_*_NONE
     const uintptr_t target_va = m.base + r_offset;
-    if (target_va < m.base ||
-        (m.map_hi > m.map_lo && (target_va < m.map_lo || sizeof(uintptr_t) > m.map_hi - target_va))) {
+    if (target_va < m.base || !ptr_in_mod(m, reinterpret_cast<const void*>(target_va), sizeof(uintptr_t))) {
         set_err("relocation offset out of module bounds", m.name);
         return false;
     }
@@ -1361,7 +1356,7 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
         if (!resolve(true, &s, &sm, &sym)) return false;
         if (s && sym && sym->st_size) {
             const size_t csz = static_cast<size_t>(sym->st_size);
-            if ((m.map_hi > m.map_lo && csz > m.map_hi - target_va) ||
+            if (!ptr_in_mod(m, reinterpret_cast<const void*>(target_va), csz) ||
                 (sm && !ptr_in_mod(*sm, reinterpret_cast<const void*>(s), csz))) {
                 set_err("COPY relocation exceeds module bounds", m.name);
                 return false;
