@@ -1848,7 +1848,9 @@ void Lowering::analyze() {
             if (!leaf_ok) break;
         }
     }
-    _pure_leaf = leaf_ok && _has_loop;
+    // Even a terminal block can change the VGA plane with OUT before a later store.
+    // Keep direct VGA state local to each store across such barriers.
+    _pure_leaf = leaf_ok && _has_loop && !any_term_barrier;
     _num_hoisted = 0;
     _hoisted_invariant = false;
     if (leaf_ok) {

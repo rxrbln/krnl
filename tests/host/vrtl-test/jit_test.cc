@@ -1242,6 +1242,51 @@ static bool test_sb16_dma_live_and_single_cycle() {
     return run_once(false) && run_once(true);
 }
 
+// A terminal block can select another VGA plane before writing its first pixel.
+bool test_vga_plane_after_out() {
+    Bench bench;
+    Vga& vga = bench.machine.vga();
+    if (!vga.set_mode(0x13)) return false;
+    uint32_t unchain = 0x0604, plane0 = 0x0102;
+    bench.machine.port_io(hw::kVgaSeqIndex, false, 2, unchain);
+    bench.machine.port_io(hw::kVgaSeqIndex, false, 2, plane0);
+    uint8_t* const pixels = vga.direct()->base;
+    if (!pixels) return false;
+    pixels[0] = pixels[1] = 0;
+
+    // Compile directly so the test doesn't depend on asynchronous tier promotion.
+    const uint8_t code[] = {0xE2, 0xFE, 0x66, 0xEF, 0x88, 0x1F}; // loop $ / out dx,ax / mov [edi],bl
+    Region r;
+    r.shape = {4, 4, 0x3F, 7};
+    r.rip = kCode;
+    for (size_t off = 0; off < sizeof(code);) {
+        JitInsn n{kCode + off};
+        if (!decode(code + off, sizeof(code) - off, 4, n.in)) return false;
+        r.insns.push_back(n);
+        off += n.in.len;
+    }
+    r.blocks = {{0, 1, 0, 1, kCode, kCode + 2, 2, 1}, {1, 2, -1, -1, 0, kCode + sizeof(code), 1, 0}};
+    r.has_loop = true;
+    if (!compile(r, 1)) return false;
+    Interpreter interp(bench.machine, bench.machine.cpu(0), 4);
+    JitState& s = interp.state();
+    s.g.rip = kCode;
+    s.g.rcx = 2;
+    s.g.rdx = hw::kVgaSeqIndex;
+    s.g.rax = 0x0202; // plane 1
+    s.g.rdi = Vga::kWindow;
+    s.g.rbx = 0x5A;
+    s.budget = 32;
+    s.direct_ram = bench.vm.at(0, kRam);
+    s.direct_end = Vga::kWindow - 3;
+    s.high_end = kRam;
+    s.page_map = interp.jit().page_map(kRam);
+    s.vga_direct = vga.direct();
+    s.dispatch = interp.jit().dispatch_table();
+    interp.jit().exec(r, s);
+    return !s.retry && pixels[0] == 0 && pixels[1] == 0x5A;
+}
+
 // Security regression (S3): Mode X direct write bank overflow (_bank = 0xFFFFu must disable _direct, not wrap to 0).
 bool test_vga_bank_overflow() {
     Vga vga;
@@ -2584,6 +2629,7 @@ int main(int argc, char** argv) {
         if (!test_unreal_mode()) printf("unreal mode directed: FAILED\n"), ++failed;
         if (!test_bios_banner_and_dos_hlt()) printf("bios banner / dos cli+hlt directed: FAILED\n"), ++failed;
         if (!test_sb16_dma_live_and_single_cycle()) printf("sb16 live DMA / single-cycle directed: FAILED\n"), ++failed;
+        if (!test_vga_plane_after_out()) printf("VGA plane after OUT: FAILED\n"), ++failed;
         if (!test_vga_bank_overflow()) printf("vga bank overflow security: FAILED\n"), ++failed;
         if (!test_dos_fcb_and_lfn_hardening()) printf("dos fcb rename / lfn glob security: FAILED\n"), ++failed;
         if (!test_linux_abi_hardening()) printf("linux_abi bounds / sysroot / fd security: FAILED\n"), ++failed;
