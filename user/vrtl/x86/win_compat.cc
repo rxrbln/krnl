@@ -3681,9 +3681,11 @@ uint32_t Win::u32_get_class_name_a(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::u32_get_window_thread_pid(Machine&, abi::x86::VmRegs& regs) {
+    const auto* o = get_handle(arg(regs, 0), HandleKind::kWindow);
+    if (!o || !o->wnd) return 0;
     const uint32_t ppid = arg(regs, 1);
     if (ppid) wr32(ppid, 1000u);
-    return 1001u;
+    return o->wnd->owner_tid ? o->wnd->owner_tid : 1001u;
 }
 
 uint32_t Win::u32_inflate_rect(Machine&, abi::x86::VmRegs& regs) {
