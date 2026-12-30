@@ -61,7 +61,7 @@ inline int32_t validate_task_pmu_cpus(const char* s, size_t n) {
             cpu = cpu * 10 + d;
         }
         if (begin == pos) return abi::kErrInval;
-        if (cpu >= g_cpu_limit) return abi::kErrNoEnt;
+        if (cpu >= g_cpu_limit || !g_online_cpus.test(cpu)) return abi::kErrNoEnt;
         for (size_t i = 0; i < count; ++i)
             if (seen[i] == cpu) return abi::kErrBusy;
         if (count < 64) seen[count++] = cpu;
@@ -86,7 +86,7 @@ inline int32_t start_task_pmus(const char* s, size_t n) {
             cpu = cpu * 10 + d;
         }
         if (begin == pos) return abi::kErrInval;
-        if (cpu >= g_cpu_limit) return abi::kErrNoEnt;
+        if (cpu >= g_cpu_limit || !g_online_cpus.test(cpu)) return abi::kErrNoEnt;
         auto& pc = g_per_cpu[cpu];
         auto& state = task_pmus[cpu];
         if (state.owned || __atomic_load_n(&pc.reg_ack_seq, __ATOMIC_ACQUIRE) != pc.reg_req_seq ||

@@ -255,6 +255,13 @@ bool load_segment(const hal::HalOps& ops,
     return true;
 }
 
+template <typename T>
+T read_unaligned(const uint8_t* p) {
+    T v{};
+    memcpy(&v, p, sizeof(T));
+    return v;
+}
+
 template <typename Phdr>
 bool vaddr_to_file_off(const uint8_t* elf_data,
                        size_t elf_size,
@@ -267,11 +274,11 @@ bool vaddr_to_file_off(const uint8_t* elf_data,
     for (uint16_t i = 0; i < phnum; ++i) {
         const uint64_t off64 = phoff + static_cast<uint64_t>(i) * phentsize;
         if (off64 < phoff || !checked_range(off64, sizeof(Phdr), elf_size)) return false;
-        const auto* ph = reinterpret_cast<const Phdr*>(elf_data + static_cast<size_t>(off64));
-        if (ph->p_type != kPtLoad) continue;
-        if (vaddr >= ph->p_vaddr && checked_range(vaddr - ph->p_vaddr, len, ph->p_filesz)) {
-            const uint64_t foff = ph->p_offset + (vaddr - ph->p_vaddr);
-            if (foff >= ph->p_offset && checked_range(foff, len, elf_size)) {
+        const Phdr ph = read_unaligned<Phdr>(elf_data + static_cast<size_t>(off64));
+        if (ph.p_type != kPtLoad) continue;
+        if (vaddr >= ph.p_vaddr && checked_range(vaddr - ph.p_vaddr, len, ph.p_filesz)) {
+            const uint64_t foff = ph.p_offset + (vaddr - ph.p_vaddr);
+            if (foff >= ph.p_offset && checked_range(foff, len, elf_size)) {
                 out_off = static_cast<size_t>(foff);
                 return true;
             }
@@ -291,37 +298,39 @@ bool apply_pie_relocs(const hal::HalOps& ops,
                       uint64_t load_bias,
                       uint64_t user_vsize,
                       const ElfLoadResult& res) {
-    const Phdr* dyn_ph = nullptr;
+    Phdr dyn_ph{};
+    bool has_dyn_ph = false;
     for (uint16_t i = 0; i < phnum; ++i) {
         const uint64_t off64 = phoff + static_cast<uint64_t>(i) * phentsize;
         if (off64 < phoff || !checked_range(off64, sizeof(Phdr), elf_size)) return false;
-        const auto* ph = reinterpret_cast<const Phdr*>(elf_data + static_cast<size_t>(off64));
-        if (ph->p_type == kPtDynamic) {
+        const Phdr ph = read_unaligned<Phdr>(elf_data + static_cast<size_t>(off64));
+        if (ph.p_type == kPtDynamic) {
             dyn_ph = ph;
+            has_dyn_ph = true;
             break;
         }
     }
-    if (!dyn_ph) return true;
-    if (!checked_range(dyn_ph->p_offset, dyn_ph->p_filesz, elf_size)) return false;
+    if (!has_dyn_ph) return true;
+    if (!checked_range(dyn_ph.p_offset, dyn_ph.p_filesz, elf_size)) return false;
 
     uint64_t rela_va = 0, rela_sz = 0, rela_ent = sizeof(Rela);
     uint64_t rel_va = 0, rel_sz = 0, rel_ent = sizeof(Rel);
     uint64_t pltgot_va = 0, mips_local_gotno = 0;
 
-    const size_t dyn_count = static_cast<size_t>(dyn_ph->p_filesz) / sizeof(Dyn);
-    const auto* dyns = reinterpret_cast<const Dyn*>(elf_data + dyn_ph->p_offset);
+    const size_t dyn_count = static_cast<size_t>(dyn_ph.p_filesz) / sizeof(Dyn);
     for (size_t i = 0; i < dyn_count; ++i) {
-        const uint64_t tag = static_cast<uint64_t>(dyns[i].d_tag);
+        const Dyn d = read_unaligned<Dyn>(elf_data + dyn_ph.p_offset + i * sizeof(Dyn));
+        const uint64_t tag = static_cast<uint64_t>(d.d_tag);
         if (tag == kDtNull) break;
         switch (tag) {
-            case kDtRela:           rela_va = dyns[i].d_val; break;
-            case kDtRelasz:         rela_sz = dyns[i].d_val; break;
-            case kDtRelaent:        if (dyns[i].d_val != 0) rela_ent = dyns[i].d_val; break;
-            case kDtRel:            rel_va = dyns[i].d_val; break;
-            case kDtRelsz:          rel_sz = dyns[i].d_val; break;
-            case kDtRelent:         if (dyns[i].d_val != 0) rel_ent = dyns[i].d_val; break;
-            case kDtPltgot:         pltgot_va = dyns[i].d_val; break;
-            case kDtMipsLocalGotno: mips_local_gotno = dyns[i].d_val; break;
+            case kDtRela:           rela_va = d.d_val; break;
+            case kDtRelasz:         rela_sz = d.d_val; break;
+            case kDtRelaent:        if (d.d_val != 0) rela_ent = d.d_val; break;
+            case kDtRel:            rel_va = d.d_val; break;
+            case kDtRelsz:          rel_sz = d.d_val; break;
+            case kDtRelent:         if (d.d_val != 0) rel_ent = d.d_val; break;
+            case kDtPltgot:         pltgot_va = d.d_val; break;
+            case kDtMipsLocalGotno: mips_local_gotno = d.d_val; break;
             default: break;
         }
     }
@@ -337,14 +346,14 @@ bool apply_pie_relocs(const hal::HalOps& ops,
             return false;
         }
         for (uint64_t pos = 0; pos <= rela_sz - sizeof(Rela); ) {
-            const auto* r = reinterpret_cast<const Rela*>(elf_data + table_off + static_cast<size_t>(pos));
-            if (!is_relative_reloc(machine, static_cast<uint64_t>(r->r_info), kIs64)) {
+            const Rela r = read_unaligned<Rela>(elf_data + table_off + static_cast<size_t>(pos));
+            if (!is_relative_reloc(machine, static_cast<uint64_t>(r.r_info), kIs64)) {
                 return false;
             }
-            const uint64_t target64 = load_bias + r->r_offset;
+            const uint64_t target64 = load_bias + r.r_offset;
             if (target64 < load_bias || (!kIs64 && target64 > 0xFFFFFFFFULL)) return false;
             const hal::VirtAddr target_va = static_cast<hal::VirtAddr>(target64);
-            const WordT patched = static_cast<WordT>(load_bias + static_cast<uint64_t>(r->r_addend));
+            const WordT patched = static_cast<WordT>(load_bias + static_cast<uint64_t>(r.r_addend));
             if (!write_loaded_bytes(ops, res, target_va, &patched, sizeof(patched))) return false;
             if (pos > rela_sz - rela_ent) break;
             pos += rela_ent;
@@ -360,17 +369,17 @@ bool apply_pie_relocs(const hal::HalOps& ops,
             return false;
         }
         for (uint64_t pos = 0; pos <= rel_sz - sizeof(Rel); ) {
-            const auto* r = reinterpret_cast<const Rel*>(elf_data + table_off + static_cast<size_t>(pos));
-            if (!is_relative_reloc(machine, static_cast<uint64_t>(r->r_info), kIs64)) {
+            const Rel r = read_unaligned<Rel>(elf_data + table_off + static_cast<size_t>(pos));
+            if (!is_relative_reloc(machine, static_cast<uint64_t>(r.r_info), kIs64)) {
                 return false;
             }
-            const uint64_t target64 = load_bias + r->r_offset;
+            const uint64_t target64 = load_bias + r.r_offset;
             if (target64 < load_bias || (!kIs64 && target64 > 0xFFFFFFFFULL)) return false;
             const hal::VirtAddr target_va = static_cast<hal::VirtAddr>(target64);
             WordT addend = 0;
             size_t addend_off = 0;
             if (vaddr_to_file_off<Phdr>(elf_data, elf_size, phoff, phentsize, phnum,
-                                        r->r_offset, sizeof(WordT), addend_off)) {
+                                        r.r_offset, sizeof(WordT), addend_off)) {
                 const uint8_t* p = elf_data + addend_off;
                 uint8_t* dst = reinterpret_cast<uint8_t*>(&addend);
                 for (size_t b = 0; b < sizeof(WordT); ++b) dst[b] = p[b];
@@ -464,34 +473,42 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
     if (memcmp(elf_data, "\x7F" "ELF", 4) != 0) {
         return res;
     }
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    constexpr uint8_t kHostElfData = 2u; // ELFDATA2MSB
+#else
+    constexpr uint8_t kHostElfData = 1u; // ELFDATA2LSB
+#endif
+    if (elf_data[5] != kHostElfData) {
+        return res;
+    }
 
     const uint8_t elf_class = elf_data[4];
     if (elf_class == 1 && sizeof(hal::Word) == 4) {
         if (elf_size < sizeof(Elf32Ehdr)) return res;
-        const auto* eh = reinterpret_cast<const Elf32Ehdr*>(elf_data);
-        if (eh->e_machine != host_elf_machine()) return res;
-        if (eh->e_type != kEtExec && eh->e_type != kEtDyn) return res;
-        if (eh->e_phnum > 0 && eh->e_phentsize < sizeof(Elf32Phdr)) return res;
-        const bool is_pie = (eh->e_type == kEtDyn);
+        const Elf32Ehdr eh = read_unaligned<Elf32Ehdr>(elf_data);
+        if (eh.e_machine != host_elf_machine()) return res;
+        if (eh.e_type != kEtExec && eh.e_type != kEtDyn) return res;
+        if (eh.e_phnum > 0 && eh.e_phentsize < sizeof(Elf32Phdr)) return res;
+        const bool is_pie = (eh.e_type == kEtDyn);
         const uint64_t bias = is_pie
             ? (pie_bias != 0 ? static_cast<uint64_t>(pie_bias) : 0x10040000ULL)
             : 0ULL;
-        for (uint16_t i = 0; i < eh->e_phnum; ++i) {
-            const uint64_t off64 = static_cast<uint64_t>(eh->e_phoff) + static_cast<uint64_t>(i) * eh->e_phentsize;
+        for (uint16_t i = 0; i < eh.e_phnum; ++i) {
+            const uint64_t off64 = static_cast<uint64_t>(eh.e_phoff) + static_cast<uint64_t>(i) * eh.e_phentsize;
             if (!checked_range(off64, sizeof(Elf32Phdr), elf_size)) {
                 cleanup_loaded_pages(ops, pmm, aspace, res);
                 return res;
             }
-            const auto* ph = reinterpret_cast<const Elf32Phdr*>(elf_data + static_cast<size_t>(off64));
-            if (ph->p_type == kPtInterp) {
-                if (ph->p_filesz == 0 || ph->p_filesz > sizeof(res.interp) ||
-                    !checked_range(ph->p_offset, ph->p_filesz, elf_size)) {
+            const Elf32Phdr ph = read_unaligned<Elf32Phdr>(elf_data + static_cast<size_t>(off64));
+            if (ph.p_type == kPtInterp) {
+                if (ph.p_filesz == 0 || ph.p_filesz > sizeof(res.interp) ||
+                    !checked_range(ph.p_offset, ph.p_filesz, elf_size)) {
                     cleanup_loaded_pages(ops, pmm, aspace, res);
                     return res;
                 }
-                const char* src = reinterpret_cast<const char*>(elf_data + ph->p_offset);
+                const char* src = reinterpret_cast<const char*>(elf_data + ph.p_offset);
                 size_t n = 0;
-                while (n + 1 < sizeof(res.interp) && n < ph->p_filesz && src[n] != '\0') {
+                while (n + 1 < sizeof(res.interp) && n < ph.p_filesz && src[n] != '\0') {
                     res.interp[n] = src[n];
                     ++n;
                 }
@@ -499,34 +516,34 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
                 res.has_interp = (n > 0);
                 continue;
             }
-            if (ph->p_type == kPtPhdr) {
-                res.phdr_va = static_cast<hal::VirtAddr>(bias + ph->p_vaddr);
+            if (ph.p_type == kPtPhdr) {
+                res.phdr_va = static_cast<hal::VirtAddr>(bias + ph.p_vaddr);
                 continue;
             }
-            if (ph->p_type == kPtDynamic) {
-                res.dynamic_va = static_cast<hal::VirtAddr>(bias + ph->p_vaddr);
+            if (ph.p_type == kPtDynamic) {
+                res.dynamic_va = static_cast<hal::VirtAddr>(bias + ph.p_vaddr);
                 continue;
             }
-            if (ph->p_type != kPtLoad) continue;
-            if (res.phdr_va == 0 && eh->e_phoff >= ph->p_offset &&
-                eh->e_phoff < ph->p_offset + ph->p_filesz) {
-                res.phdr_va = static_cast<hal::VirtAddr>(bias + ph->p_vaddr + (eh->e_phoff - ph->p_offset));
+            if (ph.p_type != kPtLoad) continue;
+            if (res.phdr_va == 0 && eh.e_phoff >= ph.p_offset &&
+                eh.e_phoff < ph.p_offset + ph.p_filesz) {
+                res.phdr_va = static_cast<hal::VirtAddr>(bias + ph.p_vaddr + (eh.e_phoff - ph.p_offset));
             }
             if (!load_segment(ops, pmm, aspace, elf_data, elf_size,
-                              ph->p_offset, ph->p_vaddr, ph->p_filesz, ph->p_memsz,
-                              ph->p_flags, bias, static_cast<uint64_t>(user_vbase),
+                              ph.p_offset, ph.p_vaddr, ph.p_filesz, ph.p_memsz,
+                              ph.p_flags, bias, static_cast<uint64_t>(user_vbase),
                               static_cast<uint64_t>(user_vsize), res)) {
                 cleanup_loaded_pages(ops, pmm, aspace, res);
                 return res;
             }
         }
         if (is_pie && !res.has_interp && !apply_pie_relocs<uint32_t, Elf32Phdr, Elf32Dyn, Elf32Rel, Elf32Rela>(
-                ops, elf_data, elf_size, eh->e_machine, eh->e_phoff, eh->e_phentsize, eh->e_phnum,
+                ops, elf_data, elf_size, eh.e_machine, eh.e_phoff, eh.e_phentsize, eh.e_phnum,
                 bias, static_cast<uint64_t>(user_vsize), res)) {
             cleanup_loaded_pages(ops, pmm, aspace, res);
             return res;
         }
-        const uint64_t entry64 = bias + eh->e_entry;
+        const uint64_t entry64 = bias + eh.e_entry;
         if (entry64 < bias || entry64 > 0xFFFFFFFFULL) {
             cleanup_loaded_pages(ops, pmm, aspace, res);
             return res;
@@ -541,8 +558,8 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
         }
         sync_code(ops, res);
         res.is_pie = is_pie;
-        res.phent = eh->e_phentsize;
-        res.phnum = eh->e_phnum;
+        res.phent = eh.e_phentsize;
+        res.phnum = eh.e_phnum;
         res.load_bias = static_cast<hal::VirtAddr>(bias);
         res.entry = static_cast<hal::VirtAddr>(entry64);
         res.ok = true;
@@ -551,30 +568,30 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
 
     if (elf_class == 2 && sizeof(hal::Word) == 8) {
         if (elf_size < sizeof(Elf64Ehdr)) return res;
-        const auto* eh = reinterpret_cast<const Elf64Ehdr*>(elf_data);
-        if (eh->e_machine != host_elf_machine()) return res;
-        if (eh->e_type != kEtExec && eh->e_type != kEtDyn) return res;
-        if (eh->e_phnum > 0 && eh->e_phentsize < sizeof(Elf64Phdr)) return res;
-        const bool is_pie = (eh->e_type == kEtDyn);
+        const Elf64Ehdr eh = read_unaligned<Elf64Ehdr>(elf_data);
+        if (eh.e_machine != host_elf_machine()) return res;
+        if (eh.e_type != kEtExec && eh.e_type != kEtDyn) return res;
+        if (eh.e_phnum > 0 && eh.e_phentsize < sizeof(Elf64Phdr)) return res;
+        const bool is_pie = (eh.e_type == kEtDyn);
         const uint64_t bias = is_pie
             ? (pie_bias != 0 ? static_cast<uint64_t>(pie_bias) : 0x0000001000040000ULL)
             : 0ULL;
-        for (uint16_t i = 0; i < eh->e_phnum; ++i) {
-            const uint64_t off64 = eh->e_phoff + static_cast<uint64_t>(i) * eh->e_phentsize;
-            if (off64 < eh->e_phoff || !checked_range(off64, sizeof(Elf64Phdr), elf_size)) {
+        for (uint16_t i = 0; i < eh.e_phnum; ++i) {
+            const uint64_t off64 = eh.e_phoff + static_cast<uint64_t>(i) * eh.e_phentsize;
+            if (off64 < eh.e_phoff || !checked_range(off64, sizeof(Elf64Phdr), elf_size)) {
                 cleanup_loaded_pages(ops, pmm, aspace, res);
                 return res;
             }
-            const auto* ph = reinterpret_cast<const Elf64Phdr*>(elf_data + static_cast<size_t>(off64));
-            if (ph->p_type == kPtInterp) {
-                if (ph->p_filesz == 0 || ph->p_filesz > sizeof(res.interp) ||
-                    !checked_range(ph->p_offset, ph->p_filesz, elf_size)) {
+            const Elf64Phdr ph = read_unaligned<Elf64Phdr>(elf_data + static_cast<size_t>(off64));
+            if (ph.p_type == kPtInterp) {
+                if (ph.p_filesz == 0 || ph.p_filesz > sizeof(res.interp) ||
+                    !checked_range(ph.p_offset, ph.p_filesz, elf_size)) {
                     cleanup_loaded_pages(ops, pmm, aspace, res);
                     return res;
                 }
-                const char* src = reinterpret_cast<const char*>(elf_data + ph->p_offset);
+                const char* src = reinterpret_cast<const char*>(elf_data + ph.p_offset);
                 size_t n = 0;
-                while (n + 1 < sizeof(res.interp) && n < ph->p_filesz && src[n] != '\0') {
+                while (n + 1 < sizeof(res.interp) && n < ph.p_filesz && src[n] != '\0') {
                     res.interp[n] = src[n];
                     ++n;
                 }
@@ -582,34 +599,34 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
                 res.has_interp = (n > 0);
                 continue;
             }
-            if (ph->p_type == kPtPhdr) {
-                res.phdr_va = static_cast<hal::VirtAddr>(bias + ph->p_vaddr);
+            if (ph.p_type == kPtPhdr) {
+                res.phdr_va = static_cast<hal::VirtAddr>(bias + ph.p_vaddr);
                 continue;
             }
-            if (ph->p_type == kPtDynamic) {
-                res.dynamic_va = static_cast<hal::VirtAddr>(bias + ph->p_vaddr);
+            if (ph.p_type == kPtDynamic) {
+                res.dynamic_va = static_cast<hal::VirtAddr>(bias + ph.p_vaddr);
                 continue;
             }
-            if (ph->p_type != kPtLoad) continue;
-            if (res.phdr_va == 0 && eh->e_phoff >= ph->p_offset &&
-                eh->e_phoff < ph->p_offset + ph->p_filesz) {
-                res.phdr_va = static_cast<hal::VirtAddr>(bias + ph->p_vaddr + (eh->e_phoff - ph->p_offset));
+            if (ph.p_type != kPtLoad) continue;
+            if (res.phdr_va == 0 && eh.e_phoff >= ph.p_offset &&
+                eh.e_phoff < ph.p_offset + ph.p_filesz) {
+                res.phdr_va = static_cast<hal::VirtAddr>(bias + ph.p_vaddr + (eh.e_phoff - ph.p_offset));
             }
             if (!load_segment(ops, pmm, aspace, elf_data, elf_size,
-                              ph->p_offset, ph->p_vaddr, ph->p_filesz, ph->p_memsz,
-                              ph->p_flags, bias, static_cast<uint64_t>(user_vbase),
+                              ph.p_offset, ph.p_vaddr, ph.p_filesz, ph.p_memsz,
+                              ph.p_flags, bias, static_cast<uint64_t>(user_vbase),
                               static_cast<uint64_t>(user_vsize), res)) {
                 cleanup_loaded_pages(ops, pmm, aspace, res);
                 return res;
             }
         }
         if (is_pie && !res.has_interp && !apply_pie_relocs<uint64_t, Elf64Phdr, Elf64Dyn, Elf64Rel, Elf64Rela>(
-                ops, elf_data, elf_size, eh->e_machine, eh->e_phoff, eh->e_phentsize, eh->e_phnum,
+                ops, elf_data, elf_size, eh.e_machine, eh.e_phoff, eh.e_phentsize, eh.e_phnum,
                 bias, static_cast<uint64_t>(user_vsize), res)) {
             cleanup_loaded_pages(ops, pmm, aspace, res);
             return res;
         }
-        const uint64_t entry64 = bias + eh->e_entry;
+        const uint64_t entry64 = bias + eh.e_entry;
         if (entry64 < bias || (entry64 >> 47) != 0) {
             cleanup_loaded_pages(ops, pmm, aspace, res);
             return res;
@@ -624,8 +641,8 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
         }
         sync_code(ops, res);
         res.is_pie = is_pie;
-        res.phent = eh->e_phentsize;
-        res.phnum = eh->e_phnum;
+        res.phent = eh.e_phentsize;
+        res.phnum = eh.e_phnum;
         res.load_bias = static_cast<hal::VirtAddr>(bias);
         res.entry = static_cast<hal::VirtAddr>(entry64);
         res.ok = true;

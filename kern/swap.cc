@@ -260,8 +260,10 @@ uint64_t wait_deadline() { return g_hal->timer_now() + uint64_t{g_swap_wait_ms} 
 
 const char* swap_label() { return g_swap.label.size() ? g_swap.label.data() : "<swap>"; }
 
-// The area goes away with pages in it: they are lost, and their owners fault on them
-void mark_swapped_lost() {
+// The area goes away with pages in it: they are lost, and their owners fault on them.
+// Returns the count of lost pages; callers log only after state teardown so g_kern_lock
+// is never dropped mid-teardown.
+size_t mark_swapped_lost() {
     size_t lost = 0;
     for (size_t i = 0; i < g_task_count; ++i) {
         Task& p = g_tasks[i];
@@ -272,21 +274,28 @@ void mark_swapped_lost() {
             ++lost;
         }
     }
-    if (lost) klog_fmt_unlocked_kern("[kern] swap: %s is gone, %u swapped-out pages are lost\n", swap_label(), static_cast<unsigned>(lost));
+    return lost;
 }
 
 void swap_finish_teardown() {
     if (!g_swap.active) return;
-    mark_swapped_lost();
-    if (g_swap.backed_fd.kind == FdKind::kService) {
-        const bool last = release_open(g_swap.backed_fd);
-        if (last && g_swap.server_fid != 0) {
-            if (ServiceEndpoint* svc = swap_service()) {
-                (void)svc;
-                (void)send_note(g_swap.svc_idx, ServiceNote{abi::OpCode::kClose, 0, g_swap.server_fid, 0, 0, 0});
-            }
-        }
+    char lbl[64]{};
+    const char* src_lbl = swap_label();
+    size_t li = 0;
+    while (src_lbl[li] && li + 1u < sizeof(lbl)) {
+        lbl[li] = src_lbl[li];
+        ++li;
     }
+    lbl[li] = '\0';
+
+    g_swap.active = false;
+    g_swap.stopping = false;
+    const size_t lost = mark_swapped_lost();
+    const FdEntry backed = g_swap.backed_fd;
+    const uint32_t svc_idx = g_swap.svc_idx;
+    const uint32_t server_fid = g_swap.server_fid;
+    const bool had_svc = (swap_service() != nullptr);
+
     if (g_swap.in_shm_id != 0) {
         shm_unref(g_swap.in_shm_id, 1u);
         g_swap.in_shm_id = 0;
@@ -305,8 +314,6 @@ void swap_finish_teardown() {
     g_swap.has_identity = false;
     g_swap.detached = false;
     g_swap.reattaching = false;
-    g_swap.active = false;
-    g_swap.stopping = false;
     g_swap.svc_idx = 0;
     g_swap.svc_epoch = 0;
     g_swap.server_fid = 0;
@@ -325,6 +332,17 @@ void swap_finish_teardown() {
     g_swap.out_busy = false;
     g_swap.out_req_id = 0;
     g_swap.out_slot = 0;
+
+    if (backed.kind == FdKind::kService) {
+        const bool last = release_open(backed);
+        if (last && server_fid != 0 && had_svc) {
+            (void)send_note(svc_idx, ServiceNote{abi::OpCode::kClose, 0, server_fid, 0, 0, 0});
+        }
+    }
+    if (lost) {
+        klog_fmt_unlocked_kern("[kern] swap: %s is gone, %u swapped-out pages are lost\n",
+                               lbl, static_cast<unsigned>(lost));
+    }
 }
 
 // The pages the check before swapon reads: the first one, and the one with the btrfs superblock

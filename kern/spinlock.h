@@ -55,8 +55,11 @@ public:
     }
 
     void unlock() {
-        const uint16_t cur = static_cast<uint16_t>(__atomic_load_n(&raw_, __ATOMIC_RELAXED));
-        __atomic_store_n(&serving_slot(), static_cast<uint16_t>(cur + 1u), __ATOMIC_RELEASE);
+        uint32_t cur = __atomic_load_n(&raw_, __ATOMIC_RELAXED);
+        for (;;) {
+            const uint32_t want = (cur & 0xFFFF0000u) | ((cur + 1u) & 0xFFFFu);
+            if (__atomic_compare_exchange_n(&raw_, &cur, want, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
+        }
     }
 
     void reset() {

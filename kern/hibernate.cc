@@ -600,15 +600,37 @@ int32_t s4_execute_restore() {
     if (!dst_sorted.reserve(total + reloc_mod_pages)) return abi::kErrNoMem;
     for (uint32_t i = 0; i < total; ++i) {
         const auto* dp = static_cast<const S4PageDesc*>(kern::PageHeap::ptr(g_s4.desc_pages[i / descs_per_page]));
-        (void)dst_sorted.push_back(dp[i % descs_per_page].dst_pa);
+        const uint64_t pa = dp[i % descs_per_page].dst_pa;
+        if (pa == 0ULL || pa == 0x8000ULL || pa == kS4ScratchPa || (pa & (psz - 1u)) != 0ULL) {
+            dst_sorted.release();
+            return abi::kErrInval;
+        }
+        if (!dst_sorted.push_back(pa)) {
+            dst_sorted.release();
+            return abi::kErrNoMem;
+        }
     }
     for (uint32_t i = 0; i < cur_mod_count; ++i) {
         if (cur_mods[i].base == g_s4.hdr.boot_mods[i].base_pa) continue;
         for (uint32_t p = 0; p < g_s4.hdr.boot_mods[i].pages; ++p) {
-            (void)dst_sorted.push_back(g_s4.hdr.boot_mods[i].base_pa + static_cast<uint64_t>(p) * psz);
+            const uint64_t pa = g_s4.hdr.boot_mods[i].base_pa + static_cast<uint64_t>(p) * psz;
+            if (pa == 0ULL || pa == 0x8000ULL || pa == kS4ScratchPa || (pa & (psz - 1u)) != 0ULL) {
+                dst_sorted.release();
+                return abi::kErrInval;
+            }
+            if (!dst_sorted.push_back(pa)) {
+                dst_sorted.release();
+                return abi::kErrNoMem;
+            }
         }
     }
     sort_u64(dst_sorted.begin(), dst_sorted.size());
+    for (size_t i = 1; i < dst_sorted.size(); ++i) {
+        if (dst_sorted[i] == dst_sorted[i - 1u]) {
+            dst_sorted.release();
+            return abi::kErrInval;
+        }
+    }
 
     auto is_unsafe_pa = [&](uint64_t pa) -> bool {
         return pa == 0ULL || pa == 0x8000ULL || pa == kS4ScratchPa ||
@@ -631,7 +653,7 @@ int32_t s4_execute_restore() {
         const auto* dp = static_cast<const S4PageDesc*>(kern::PageHeap::ptr(g_s4.desc_pages[i / descs_per_page]));
         const S4PageDesc d = dp[i % descs_per_page];
         if (d.comp_len == 0u) {
-            (void)zero_dst.push_back(d.dst_pa);
+            if (!zero_dst.push_back(d.dst_pa)) { ok = false; break; }
             continue;
         }
         if (d.comp_len > psz || !s4_read_payload(payload_pos, g_s4_comp_tmp, d.comp_len) ||
@@ -642,15 +664,25 @@ int32_t s4_execute_restore() {
         const hal::PhysAddr st_pa = g_pmm.alloc_page(kern::PageUse::kKernel);
         if (st_pa == 0) { ok = false; break; }
         g_hal->phys_write(st_pa, g_s4_page_tmp, psz);
-        (void)nz_src.push_back(static_cast<uint64_t>(st_pa));
-        (void)nz_dst.push_back(d.dst_pa);
+        if (!nz_src.push_back(static_cast<uint64_t>(st_pa))) {
+            g_pmm.free_page(st_pa);
+            ok = false;
+            break;
+        }
+        if (!nz_dst.push_back(d.dst_pa)) {
+            ok = false;
+            break;
+        }
     }
     const size_t staging_count = nz_src.size(); // only these were allocated from g_pmm
     for (uint32_t i = 0; i < cur_mod_count && ok; ++i) {
         if (cur_mods[i].base == g_s4.hdr.boot_mods[i].base_pa) continue;
         for (uint32_t p = 0; p < g_s4.hdr.boot_mods[i].pages; ++p) {
-            (void)nz_src.push_back(cur_mods[i].base + static_cast<uint64_t>(p) * psz);
-            (void)nz_dst.push_back(g_s4.hdr.boot_mods[i].base_pa + static_cast<uint64_t>(p) * psz);
+            if (!nz_src.push_back(cur_mods[i].base + static_cast<uint64_t>(p) * psz) ||
+                !nz_dst.push_back(g_s4.hdr.boot_mods[i].base_pa + static_cast<uint64_t>(p) * psz)) {
+                ok = false;
+                break;
+            }
         }
     }
 
@@ -692,9 +724,9 @@ int32_t s4_execute_restore() {
         for (size_t i = 0; i < zero_dst.size(); ++i) if (zero_dst[i] > max_pa) max_pa = zero_dst[i];
         uint32_t need_gb = static_cast<uint32_t>((max_pa + (1ULL << 30)) >> 30);
         if (need_gb < 4u) need_gb = 4u;
-        if (need_gb > 64u) need_gb = 64u;
-        safe_pt_count = 2u + need_gb;
-        for (uint32_t k = 0; k < safe_pt_count; ++k) {
+        if (need_gb > 64u) { ok = false; }
+        safe_pt_count = ok ? (2u + need_gb) : 0u;
+        for (uint32_t k = 0; ok && k < safe_pt_count; ++k) {
             const hal::PhysAddr pa = alloc_safe_page();
             if (pa == 0) { ok = false; break; }
             safe_pt_pas[k] = static_cast<uint64_t>(pa);
@@ -935,8 +967,10 @@ int32_t pm_s4_hibernate_step(Task* t, const char* dev_path, size_t dev_len, size
     if (g_s4.hphase == S4State::HibPhase::kWriteDesc) {
         if (g_s4.waiting_reply) {
             const int32_t st = s4_take_reply(t);
+            const uint32_t rem = g_s4.desc_page_count - g_s4.page_cursor;
+            const uint32_t max_pgs = rem < kS4IoPages ? rem : kS4IoPages;
             const uint32_t got_pages = st > 0 ? (static_cast<uint32_t>(st) / psz) : 0u;
-            if (st <= 0 || got_pages == 0u) {
+            if (st <= 0 || got_pages == 0u || got_pages > max_pgs) {
                 klog_fmt_unlocked_kern("[kern] acpi s4: descriptor write failed (%d)\n", st);
                 g_s4.err = st < 0 ? st : abi::kErrIo;
                 g_s4.free_buffers();
@@ -965,8 +999,10 @@ int32_t pm_s4_hibernate_step(Task* t, const char* dev_path, size_t dev_len, size
     if (g_s4.hphase == S4State::HibPhase::kWritePayload) {
         if (g_s4.waiting_reply) {
             const int32_t st = s4_take_reply(t);
+            const uint32_t rem = g_s4.data_page_count - g_s4.page_cursor;
+            const uint32_t max_pgs = rem < kS4IoPages ? rem : kS4IoPages;
             const uint32_t got_pages = st > 0 ? (static_cast<uint32_t>(st) / psz) : 0u;
-            if (st <= 0 || got_pages == 0u) {
+            if (st <= 0 || got_pages == 0u || got_pages > max_pgs) {
                 klog_fmt_unlocked_kern("[kern] acpi s4: payload write failed (%d)\n", st);
                 g_s4.err = st < 0 ? st : abi::kErrIo;
                 g_s4.free_buffers();
@@ -1157,9 +1193,11 @@ int32_t pm_s4_resume_step(Task* t, const char* dev_path, size_t dev_len, size_t 
         if (g_s4.waiting_reply) {
             const int32_t st = s4_take_reply(t);
             if (st <= 0) { g_s4.reset(); return st < 0 ? st : abi::kErrIo; }
+            const uint32_t rem = g_s4.desc_page_count - g_s4.page_cursor;
+            const uint32_t max_pgs = rem < kS4IoPages ? rem : kS4IoPages;
             const uint32_t got_pages = static_cast<uint32_t>(st) / psz;
-            if (got_pages == 0u) { g_s4.reset(); return abi::kErrIo; }
-            for (uint32_t i = 0; i < got_pages && g_s4.page_cursor + i < g_s4.desc_page_count; ++i) {
+            if (got_pages == 0u || got_pages > max_pgs) { g_s4.reset(); return abi::kErrIo; }
+            for (uint32_t i = 0; i < got_pages; ++i) {
                 memcpy(kern::PageHeap::ptr(g_s4.desc_pages[g_s4.page_cursor + i]),
                        kern::PageHeap::ptr(shm_page_pa(g_s4.io_shm, i)), psz);
             }
@@ -1179,9 +1217,11 @@ int32_t pm_s4_resume_step(Task* t, const char* dev_path, size_t dev_len, size_t 
         if (g_s4.waiting_reply) {
             const int32_t st = s4_take_reply(t);
             if (st <= 0) { g_s4.reset(); return st < 0 ? st : abi::kErrIo; }
+            const uint32_t rem = g_s4.data_page_count - g_s4.page_cursor;
+            const uint32_t max_pgs = rem < kS4IoPages ? rem : kS4IoPages;
             const uint32_t got_pages = static_cast<uint32_t>(st) / psz;
-            if (got_pages == 0u) { g_s4.reset(); return abi::kErrIo; }
-            for (uint32_t i = 0; i < got_pages && g_s4.page_cursor + i < g_s4.data_page_count; ++i) {
+            if (got_pages == 0u || got_pages > max_pgs) { g_s4.reset(); return abi::kErrIo; }
+            for (uint32_t i = 0; i < got_pages; ++i) {
                 memcpy(kern::PageHeap::ptr(g_s4.data_pages[g_s4.page_cursor + i]),
                        kern::PageHeap::ptr(shm_page_pa(g_s4.io_shm, i)), psz);
             }

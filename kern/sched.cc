@@ -696,7 +696,7 @@ void reclaim_exited_tasks() {
 // A server has told nothing about its files any more.
 void forget_readiness(uint32_t svc_idx) {
     const auto forget = [](Readiness& r) {
-        wake_pollers(r.pollers, kPollAny);
+        detach_all_poll_waits(r.pollers);
         r = Readiness{};
     };
     forget(g_services[svc_idx].ready);
@@ -1281,8 +1281,7 @@ void reap_task(Task& child) {
     child.batch_count = 0;
     child.batch_done = 0;
     child.batch_ready = false;
-    child.pinned_ring_ptr = nullptr;
-    child.pinned_ring_va = 0;
+    unpin_ring(child);
     drop_call_pin_cache(child);
     child.call_pin_cache_gen = 0;
     child.fast_vm_fd = UINT32_MAX;
@@ -1310,7 +1309,7 @@ void reap_task(Task& child) {
     }
     shm_revoke_slot(slot);
     release_task_strings(child);
-    wake_pollers(child.pollers, kPollAny);
+    detach_all_poll_waits(child.pollers);
     child.set_state(TaskState::kUnused);
 }
 
@@ -1808,6 +1807,8 @@ bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* na
     t.code_lo = elf.code_lo, t.code_hi = elf.code_hi;
     t.pinned_ring_va = 0;
     t.pinned_ring_ptr = nullptr;
+    t.pinned_ring_pa = 0;
+    t.ring_pin_busy = 0;
     release_task_strings(t);
     bool str_ok = pack_args(t.args, args);
     str_ok = str_ok && inherit_settings(t, parent);
@@ -2008,7 +2009,9 @@ int32_t handle_kill(Task* caller, const abi::Sqe& sqe) {
     if (target_id == 0 || (found && found->pid == caller->pid)) return abi::kErrInval;
     if (!found) return abi::kErrNoEnt;
     Task& p = process_of(found);
-    if (!super && p.parent_tid != caller->pid) return abi::kErrPerm; // kCapSpawn covers own children
+    if (!super && (p.parent_tid != caller->pid || p.uid != caller->uid || (p.caps & ~caller->caps) != 0)) {
+        return abi::kErrPerm; // kCapSpawn covers own non-elevated children
+    }
     if (!begin_exit(p, 137, abi::kSigKill)) return abi::kErrOk;
     finish_exit(p);
     log_process("killed task #", 0, p);
@@ -2294,9 +2297,10 @@ int32_t handle_signal(Task* caller, const abi::Sqe& sqe, bool* should_resched) {
         return abi::kErrPerm;
     }
     if ((caller->caps & kCapSuper) == 0 &&
-        !((caller->caps & kCapConsole) != 0 && (sig == abi::kSigInt || sig == abi::kSigHup || sig == abi::kSigWinch)) &&
-        t.parent_tid != caller->pid && t.uid != caller->uid) {
-        return abi::kErrPerm;
+        !((caller->caps & kCapConsole) != 0 && (sig == abi::kSigInt || sig == abi::kSigHup || sig == abi::kSigWinch))) {
+        const bool same_priv = t.uid == caller->uid && (t.caps & ~caller->caps) == 0;
+        if (!same_priv && !resume) return abi::kErrPerm;
+        if (t.parent_tid != caller->pid && t.uid != caller->uid) return abi::kErrPerm;
     }
     if (sig == 0 || t.state == TaskState::kExited) return abi::kErrOk;
     deliver_signal(t.slot, sig);
@@ -2439,6 +2443,8 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     invalidate_pinned_rings(*parent, 0, ~hal::VirtAddr{0}); // their pages become copy-on-write
     child.pinned_ring_ptr = nullptr;
     child.pinned_ring_va = 0;
+    child.pinned_ring_pa = 0;
+    child.ring_pin_busy = 0;
     child.call_pin_cache_kptr = nullptr;
     child.call_pin_cache_va = 0;
     child.call_pin_cache_len = 0;
@@ -2765,8 +2771,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
 
 int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     Task& p = process_of(t);
-    __atomic_store_n(&t->pinned_ring_ptr, static_cast<abi::IoRing*>(nullptr), __ATOMIC_RELEASE);
-    t->pinned_ring_va = 0;
+    unpin_ring(*t);
     drop_call_pin_cache(*t);
     drop_call_pin_cache(p);
     __atomic_store_n(&p.fast_vm_fd, UINT32_MAX, __ATOMIC_SEQ_CST);
@@ -2892,8 +2897,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     }
     // The caller was another thread: the leader runs the program, the caller ends.
     t->aspace = new_aspace;
-    __atomic_store_n(&p.pinned_ring_ptr, static_cast<abi::IoRing*>(nullptr), __ATOMIC_RELEASE);
-    p.pinned_ring_va = 0;
+    unpin_ring(p);
     drop_call_pin_cache(p);
     __atomic_fetch_add(&p.page_changes, 1u, __ATOMIC_SEQ_CST);
     p.ending = false;
@@ -3124,6 +3128,18 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
         return false;
     }
     Task& leader = process_of(caller);
+    struct RingPinGuard {
+        Task* t;
+        bool active;
+        void release() {
+            if (active) {
+                __atomic_store_n(&t->ring_pin_busy, 0u, __ATOMIC_RELEASE);
+                active = false;
+            }
+        }
+        ~RingPinGuard() { release(); }
+    } pin_guard{caller, true};
+    __atomic_store_n(&caller->ring_pin_busy, 1u, __ATOMIC_SEQ_CST);
     const uint32_t ring_gen = __atomic_load_n(&leader.page_changes, __ATOMIC_ACQUIRE);
     abi::IoRing* k_ring = __atomic_load_n(&caller->pinned_ring_ptr, __ATOMIC_ACQUIRE);
     if (k_ring != nullptr) {
@@ -3132,6 +3148,7 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
             k_ring = nullptr;
         }
     }
+    if (k_ring == nullptr) pin_guard.release();
     struct RingHdr {
         uint32_t sq_head, sq_tail, cq_head, cq_tail;
     } hdr{};
@@ -3222,13 +3239,11 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
             if (cur_val == sqe.op_flags) break; // must block -> fall back to g_kern_lock
             res = abi::kErrOk;
         } else if (op == abi::OpCode::kVm) {
+            // Drop ring_pin_busy before entering vCPU execution so sibling unmaps cannot stall on us.
+            pin_guard.release();
+            k_ring = nullptr;
             const int vrc = try_fast_vm_sqe(cpu, caller, sqe, res, need_sched);
             if (vrc == 0) break;
-            if (k_ring != nullptr &&
-                (__atomic_load_n(&caller->pinned_ring_ptr, __ATOMIC_ACQUIRE) != k_ring ||
-                 __atomic_load_n(&leader.page_changes, __ATOMIC_ACQUIRE) != ring_gen)) {
-                k_ring = nullptr;
-            }
             if (vrc == 2) {
                 if (sqe.opcode < kPerfOpMax) __atomic_fetch_add(&g_perf_opcodes[sqe.opcode], 1u, __ATOMIC_RELAXED);
                 retry_in_place = true;
@@ -3263,6 +3278,7 @@ static bool try_fast_ring_enter(hal::CpuId cpu, hal::VirtAddr ring_va, intptr_t&
             return false;
         }
     }
+    pin_guard.release();
     ++pc.syscalls;
     ++caller->syscalls;
     __atomic_fetch_add(&g_perf_syscalls, 1u, __ATOMIC_RELAXED);
@@ -3334,14 +3350,12 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
         if (g_hal->ctx_set_retval) {
             const bool entered_sig = !in_signal && caller->in_signal;
             g_hal->ctx_set_retval(entered_sig ? &caller->saved_sig_ctx : &caller->ctx, result);
-            if (entered_sig) {
+            if (entered_sig && g_hal->ctx_to_sigmcontext) {
                 const hal::VirtAddr uctx_va = get_sig_uctx_va(caller->slot);
                 if (uctx_va != 0) {
-                    const uint64_t rax = static_cast<uint64_t>(result);
-                    const hal::VirtAddr rax_va = uctx_va + offsetof(abi::SigUContext, uc_mcontext) +
-                                                 offsetof(abi::SigMContext, gregs) +
-                                                 static_cast<hal::VirtAddr>(abi::kSigRegRax) * sizeof(uint64_t);
-                    (void)copy_to_user(rax_va, &rax, sizeof(rax));
+                    abi::SigMContext mctx{};
+                    g_hal->ctx_to_sigmcontext(&caller->saved_sig_ctx, &mctx);
+                    (void)copy_to_user(uctx_va + offsetof(abi::SigUContext, uc_mcontext), &mctx, sizeof(mctx));
                 }
             }
         }

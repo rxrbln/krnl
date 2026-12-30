@@ -497,16 +497,22 @@ abi::IoRing* resolve_pinned_ring(Task* t, hal::VirtAddr ring_user_addr) {
     if (t->pinned_ring_ptr != nullptr && t->pinned_ring_va == ring_user_addr) {
         return t->pinned_ring_ptr;
     }
+    if (t->pinned_ring_ptr != nullptr || t->pinned_ring_pa != 0) {
+        unpin_ring(*t);
+    }
     const uint32_t page_sz = g_boot->page_size;
     const hal::VirtAddr page_off = ring_user_addr & static_cast<hal::VirtAddr>(page_sz - 1);
     if ((ring_user_addr & 0x3Fu) != 0 || page_off + sizeof(abi::IoRing) > page_sz) {
         return nullptr;
     }
     const hal::VirtAddr page_va = ring_user_addr & ~static_cast<hal::VirtAddr>(page_sz - 1);
-    auto pin = [&](hal::PhysAddr pa) {
+    auto pin = [&](hal::PhysAddr pa) -> abi::IoRing* {
+        if (!g_pmm.retain_page(pa)) return nullptr;
+        t->pinned_ring_pa = pa;
         t->pinned_ring_va = ring_user_addr;
-        t->pinned_ring_ptr = reinterpret_cast<abi::IoRing*>(static_cast<uint8_t*>(kern::PageHeap::ptr(pa)) + page_off);
-        return t->pinned_ring_ptr;
+        auto* ptr = reinterpret_cast<abi::IoRing*>(static_cast<uint8_t*>(kern::PageHeap::ptr(pa)) + page_off);
+        __atomic_store_n(&t->pinned_ring_ptr, ptr, __ATOMIC_RELEASE);
+        return ptr;
     };
     Task& p = process_of(t);
     for (size_t i = 0; i < p.owned.size(); ++i) {
@@ -811,7 +817,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
     if (!svc.supports_batch || svc.remote_cpu != 0) return false;
     if (!may_open_service(*t, svc, s0.op_flags)) return false; // the calls fail one by one then
     if (!svc.room(n)) {
-        *should_resched = true;
+        (void)wait_service_space(t, static_cast<uint32_t>(best_svc), abi::OpCode::kOpen, should_resched);
         *retry_in_place = true;
         return true;
     }
@@ -867,7 +873,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
                     return false;
                 }
                 msgs[j].len = sj.len;
-                msgs[j].file_offset = sj.offset;
+                msgs[j].file_offset = sj.aux[1];
             }
         }
     }
@@ -976,11 +982,18 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr, RingResched& resched) {
         bool should_resched = false;
         Task* forked_child = nullptr;
         uint32_t fork_cq_idx = 0;
-        const uint32_t sq_tail_snap = k_ring->sq_tail;
-        while (k_ring->sq_head != sq_tail_snap && processed < abi::kRingCapacity && !should_resched &&
-               static_cast<uint32_t>(k_ring->cq_tail - k_ring->cq_head) < abi::kRingCapacity) {
-            const uint32_t avail = static_cast<uint32_t>(sq_tail_snap - k_ring->sq_head);
-            abi::Sqe sqe = k_ring->sq[k_ring->sq_head & abi::kRingMask];
+        uint32_t sq_h = __atomic_load_n(&k_ring->sq_head, __ATOMIC_ACQUIRE);
+        const uint32_t sq_tail_snap = __atomic_load_n(&k_ring->sq_tail, __ATOMIC_ACQUIRE);
+        const uint32_t cq_head_snap = __atomic_load_n(&k_ring->cq_head, __ATOMIC_ACQUIRE);
+        uint32_t cq_t = __atomic_load_n(&k_ring->cq_tail, __ATOMIC_ACQUIRE);
+        if (static_cast<uint32_t>(sq_tail_snap - sq_h) > abi::kRingCapacity ||
+            static_cast<uint32_t>(cq_t - cq_head_snap) > abi::kRingCapacity) {
+            return abi::kErrInval;
+        }
+        while (sq_h != sq_tail_snap && processed < abi::kRingCapacity && !should_resched &&
+               static_cast<uint32_t>(cq_t - cq_head_snap) < abi::kRingCapacity) {
+            const uint32_t avail = static_cast<uint32_t>(sq_tail_snap - sq_h);
+            abi::Sqe sqe = k_ring->sq[sq_h & abi::kRingMask];
             if (swap_await_operands(t, ring_user_addr, sqe)) {
                 should_resched = true;
                 break;
@@ -988,13 +1001,13 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr, RingResched& resched) {
             // Skip speculative copies for Reply+Recv and other unlinked SQEs.
             // The batch parser still validates the private snapshot below.
             if (t->batch_ready ||
-                (avail >= 2u && (starts_ipc_batch(k_ring->sq[k_ring->sq_head & abi::kRingMask]) ||
-                                 starts_open_fd_io_batch(k_ring->sq[k_ring->sq_head & abi::kRingMask])))) {
-                const uint32_t batch_sq_head = k_ring->sq_head;
-                const uint32_t batch_cq_tail = k_ring->cq_tail;
+                (avail >= 2u && (starts_ipc_batch(sqe) || starts_open_fd_io_batch(sqe)))) {
+                const uint32_t batch_sq_head = sq_h;
+                const uint32_t batch_cq_tail = cq_t;
                 abi::Sqe batch_sqes[Task::kMaxIpcBatch]{};
                 const uint32_t copy_n = (avail < Task::kMaxIpcBatch) ? avail : static_cast<uint32_t>(Task::kMaxIpcBatch);
-                for (uint32_t b = 0; b < copy_n; ++b) {
+                batch_sqes[0] = sqe;
+                for (uint32_t b = 1; b < copy_n; ++b) {
                     batch_sqes[b] = k_ring->sq[(batch_sq_head + b) & abi::kRingMask];
                 }
                 uint32_t bn = 0;
@@ -1004,6 +1017,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr, RingResched& resched) {
                                      try_open_fd_io_batch(t, batch_sqes, copy_n, &should_resched, &retry_batch);
                 if (handled) {
                     if (retry_batch) break;
+                    t->cqe_flags = 0;
                     if (t->pinned_ring_ptr != k_ring) {
                         uint32_t cq_tail = batch_cq_tail;
                         for (uint32_t b = 0; b < bn; ++b) {
@@ -1019,25 +1033,29 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr, RingResched& resched) {
                         break;
                     }
                     for (uint32_t b = 0; b < bn; ++b) {
-                        k_ring->cq[k_ring->cq_tail & abi::kRingMask] =
+                        k_ring->cq[cq_t & abi::kRingMask] =
                             abi::Cqe{.user_data = batch_sqes[b].user_data, .result = bres[b], .flags = 0};
-                        ++k_ring->cq_tail;
+                        ++cq_t;
                     }
-                    k_ring->sq_head += bn;
+                    sq_h += bn;
+                    k_ring->cq_tail = cq_t;
+                    k_ring->sq_head = sq_h;
                     processed += bn;
                     continue;
                 }
                 if (t->pinned_ring_ptr != k_ring) break;
             }
-            ++k_ring->sq_head;
-            const uint32_t sq_head_after = k_ring->sq_head;
-            const uint32_t cq_tail_before = k_ring->cq_tail;
+            ++sq_h;
+            k_ring->sq_head = sq_h;
+            const uint32_t sq_head_after = sq_h;
+            const uint32_t cq_tail_before = cq_t;
 
             if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kSigReturn) {
                 if (!t->in_signal) {
-                    k_ring->cq[k_ring->cq_tail & abi::kRingMask] =
+                    k_ring->cq[cq_t & abi::kRingMask] =
                         abi::Cqe{.user_data = sqe.user_data, .result = abi::kErrInval, .flags = 0};
-                    ++k_ring->cq_tail;
+                    ++cq_t;
+                    k_ring->cq_tail = cq_t;
                     ++processed;
                     continue;
                 }
@@ -1058,6 +1076,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr, RingResched& resched) {
                     should_resched = true;
                     break;
                 }
+                t->cqe_flags = 0;
                 if (t->pinned_ring_ptr != k_ring) {
                     const abi::Cqe cqe{.user_data = sqe.user_data, .result = eres, .flags = 0};
                     const uint32_t new_cq_tail = cq_tail_before + 1u;
@@ -1067,9 +1086,10 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr, RingResched& resched) {
                     ++processed;
                     break;
                 }
-                k_ring->cq[k_ring->cq_tail & abi::kRingMask] =
+                k_ring->cq[cq_t & abi::kRingMask] =
                     abi::Cqe{.user_data = sqe.user_data, .result = eres, .flags = 0};
-                ++k_ring->cq_tail;
+                ++cq_t;
+                k_ring->cq_tail = cq_t;
                 ++processed;
                 continue;
             }
@@ -1084,13 +1104,15 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr, RingResched& resched) {
                 res = dispatch_linked_sqe(t, sqe, &should_resched, &retry_in_place);
                 if (res == abi::kErrNoMem && no_mem_waits(sqe) && swap_wait_for_memory(t)) retry_in_place = should_resched = true;
             }
+            const uint32_t cflags = t->cqe_flags;
+            t->cqe_flags = 0;
             if (t->pinned_ring_ptr != k_ring) {
                 if (retry_in_place) {
                     const uint32_t prev_sq_head = sq_head_after - 1u;
                     copy_to_user(ring_user_addr + offsetof(abi::IoRing, sq_head), &prev_sq_head, sizeof(prev_sq_head));
                     break;
                 }
-                const abi::Cqe cqe{.user_data = sqe.user_data, .result = res, .flags = 0};
+                const abi::Cqe cqe{.user_data = sqe.user_data, .result = res, .flags = cflags};
                 const uint32_t new_cq_tail = cq_tail_before + 1u;
                 copy_to_user(ring_user_addr + offsetof(abi::IoRing, cq) +
                                     (cq_tail_before & abi::kRingMask) * sizeof(abi::Cqe), &cqe, sizeof(cqe));
@@ -1108,18 +1130,18 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr, RingResched& resched) {
                 break;
             }
             if (retry_in_place) {
-                --k_ring->sq_head;
+                --sq_h;
+                k_ring->sq_head = sq_h;
                 break;
             }
 
-            const uint32_t cflags = t->cqe_flags;
-            t->cqe_flags = 0;
-            k_ring->cq[k_ring->cq_tail & abi::kRingMask] = abi::Cqe{
+            k_ring->cq[cq_t & abi::kRingMask] = abi::Cqe{
                 .user_data = sqe.user_data,
                 .result = res,
                 .flags = cflags,
             };
-            ++k_ring->cq_tail;
+            ++cq_t;
+            k_ring->cq_tail = cq_t;
             ++processed;
             if (forked_child != nullptr) {
                 abi::IoRing child_ring = *k_ring;
@@ -1787,6 +1809,8 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     t.code_lo = loaded.code_lo, t.code_hi = loaded.code_hi;
     t.pinned_ring_va = 0;
     t.pinned_ring_ptr = nullptr;
+    t.pinned_ring_pa = 0;
+    t.ring_pin_busy = 0;
     size_t ni = 0;
     while (ni + 1 < sizeof(t.name) && mod_name[ni] != '\0') {
         t.name[ni] = mod_name[ni];

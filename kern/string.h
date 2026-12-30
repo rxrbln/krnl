@@ -113,13 +113,22 @@ public:
     }
 
     bool reserve(size_t needed_chars) {
+        if (needed_chars >= (~static_cast<size_t>(0)) - Pmm::kPageSize) return false;
         const size_t req = needed_chars + 1; // +1 for NUL terminator
         if (req <= cap_) return true;
         if (!pmm_) return false;
 
-        // Grow geometrically (at least 1 page).
-        size_t new_bytes = (cap_ < Pmm::kPageSize) ? Pmm::kPageSize : (cap_ * 2);
-        while (new_bytes < req) new_bytes *= 2;
+        // Grow geometrically (at least 1 page), guarding against size_t wraparound.
+        size_t new_bytes = (cap_ < Pmm::kPageSize) ? Pmm::kPageSize
+                         : (cap_ > (~static_cast<size_t>(0)) / 2u ? req : (cap_ * 2u));
+        while (new_bytes < req) {
+            if (new_bytes > (~static_cast<size_t>(0)) / 2u) {
+                new_bytes = req;
+                break;
+            }
+            new_bytes *= 2u;
+        }
+        if (new_bytes > (~static_cast<size_t>(0)) - (Pmm::kPageSize - 1u)) return false;
         const size_t new_pages = (new_bytes + Pmm::kPageSize - 1) / Pmm::kPageSize;
 
         const hal::PhysAddr new_pa = pmm_->alloc_contiguous(new_pages);

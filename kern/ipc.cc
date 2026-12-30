@@ -122,6 +122,39 @@ void wake_pollers(uint32_t& head, uint16_t events) {
     wake_pollers_depth(head, events, 0);
 }
 
+// Wakes all pollers and detaches any persistent EventWatch nodes pointing at `head`
+// before the owning object (Readiness, Pipe, Task, EventSet) is reset or recycled.
+void detach_all_poll_waits(uint32_t& head) {
+    wake_pollers(head, kPollAny);
+    while (const uint32_t at = head) {
+        const uint32_t tag = g_poll_waits[at - 1u].task;
+        if ((tag & kPollWaitEventWatch) != 0u) {
+            const uint32_t wid = tag & ~kPollWaitEventWatch;
+            if (wid > 0 && wid <= g_event_watches.size()) {
+                EventWatch& ew = g_event_watches[wid - 1u];
+                if (ew.wait_in == at) ew.wait_in = 0;
+                if (ew.wait_out == at) ew.wait_out = 0;
+            }
+            unlink_poll_wait(at);
+        } else {
+            // Task poll waits are unlinked by end_poll_waits() when the task runs,
+            // but if this object is being destroyed right now we must unlink `at`
+            // from both `head` and `t.poll_waits` so `w.head` never dangles.
+            if (tag < g_task_count) {
+                uint32_t* cur = &g_tasks[tag].poll_waits;
+                while (*cur != 0) {
+                    if (*cur == at) {
+                        *cur = g_poll_waits[at - 1u].next_of_task;
+                        break;
+                    }
+                    cur = &g_poll_waits[*cur - 1u].next_of_task;
+                }
+            }
+            unlink_poll_wait(at);
+        }
+    }
+}
+
 static void event_watch_ready_unlink(EventSet& set, uint32_t wid) {
     EventWatch& ew = g_event_watches[wid - 1u];
     if (!ew.in_ready) return;
@@ -184,7 +217,7 @@ static void event_set_release(uint32_t set_id) {
     if (set_id == 0 || set_id > g_event_sets.size()) return;
     EventSet& set = g_event_sets[set_id - 1u];
     if (set.refs == 0 || --set.refs != 0) return;
-    wake_pollers(set.pollers, kPollAny);
+    detach_all_poll_waits(set.pollers);
     for_waiters(WaitOn::kEventSet, set_id, [](Task& wt) {
         wt.set_state(TaskState::kRunnable);
         kick_idle_cpu_for(wt.slot);
@@ -194,6 +227,7 @@ static void event_set_release(uint32_t set_id) {
     set.watches.release();
     set.ready_head = set.ready_tail = 0;
     set.owner_slot = 0;
+    set.owner_pid = 0;
 }
 
 static size_t event_set_find_watch(const EventSet& set, int32_t fd) {
@@ -210,7 +244,7 @@ static size_t event_set_find_watch(const EventSet& set, int32_t fd) {
 static void event_sets_detach_fd(const Task& p, int32_t fd) {
     for (size_t i = 0; i < g_event_sets.size(); ++i) {
         EventSet& set = g_event_sets[i];
-        if (set.refs == 0 || set.owner_slot != p.slot || set.watches.empty()) continue;
+        if (set.refs == 0 || set.owner_slot != p.slot || set.owner_pid != p.pid || set.watches.empty()) continue;
         const size_t pos = event_set_find_watch(set, fd);
         if (pos < set.watches.size() && g_event_watches[set.watches[pos] - 1u].fd == fd) {
             const uint32_t wid = set.watches[pos];
@@ -666,6 +700,12 @@ uint32_t pipe_create() {
 
 void pipe_free(uint32_t idx) {
     Pipe& p = g_pipes[idx];
+    detach_all_poll_waits(p.pollers);
+    if (p.passed_shm != 0) {
+        const uint32_t pshm = p.passed_shm;
+        p.passed_shm = 0;
+        shm_unref(pshm, 1u);
+    }
     const size_t pages = p.cap / kern::Pmm::kPageSize;
     g_pmm.free_contiguous(p.pa, pages);
     g_pipe_pages -= pages;
@@ -1208,6 +1248,7 @@ int32_t handle_event_set(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         EventSet& set = g_event_sets[idx];
         set.refs = 1u;
         set.owner_slot = static_cast<uint32_t>(process_idx());
+        set.owner_pid = process_of(t).pid;
         set.ready_head = set.ready_tail = set.pollers = 0;
         set.watches.clear();
         const uint32_t set_id = static_cast<uint32_t>(idx + 1u);
@@ -1225,7 +1266,7 @@ int32_t handle_event_set(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (sfd.kind != FdKind::kEventSet || sfd.service_idx == 0 || sfd.service_idx > g_event_sets.size()) return abi::kErrInval;
     const uint32_t set_id = sfd.service_idx;
     EventSet& set = g_event_sets[set_id - 1u];
-    if (set.refs == 0 || set.owner_slot != process_idx()) return abi::kErrPerm;
+    if (set.refs == 0 || set.owner_slot != process_idx() || set.owner_pid != process_of(t).pid) return abi::kErrPerm;
 
     if (op == abi::kEventSetAdd || op == abi::kEventSetMod || op == abi::kEventSetDel) {
         const int32_t target_fd = static_cast<int32_t>(sqe.aux[0]);

@@ -1539,7 +1539,10 @@ void dma_forget(PciDevice& d) {
     if (--k.devices != 0) return;
     if (k.ended) {
         log_dma_kept(d, k, "stopped, frees");
-        for (const kern::ShmRef& r : k.shms) shm_unref(r.id, 1);
+        for (const kern::ShmRef& r : k.shms) {
+            if (r.dma) shm_dma_pin_delta(r.id, -1);
+            shm_unref(r.id, 1);
+        }
         k.shms.release();
         k.pages.free_all_and_clear(g_pmm);
     }
@@ -1605,6 +1608,26 @@ void shm_grant(uint32_t task_slot, uint32_t shm_id) {
     if (o) (void)o->allowed.add(task_slot); // out of memory leaves the access denied
 }
 
+bool shm_retain_if_accessible(uint32_t task_slot, uint32_t shm_id) {
+    kern::SpinLockGuard sg(g_shm_lock);
+    ShmObject* o = shm_obj_locked(shm_id);
+    if (!o || !shm_can_access_locked(task_slot, shm_id)) return false;
+    ++o->refs;
+    return true;
+}
+
+void shm_dma_pin_delta(uint32_t shm_id, int32_t delta) {
+    kern::SpinLockGuard sg(g_shm_lock);
+    ShmObject* o = shm_obj_locked(shm_id);
+    if (!o) return;
+    if (delta > 0) {
+        o->dma_pins += static_cast<uint32_t>(delta);
+    } else if (delta < 0) {
+        const uint32_t dec = static_cast<uint32_t>(-delta);
+        o->dma_pins = o->dma_pins > dec ? (o->dma_pins - dec) : 0u;
+    }
+}
+
 void shm_revoke(uint32_t task_slot, uint32_t shm_id) {
     kern::SpinLockGuard sg(g_shm_lock);
     if (ShmObject* o = shm_obj_locked(shm_id)) o->allowed.remove(task_slot);
@@ -1638,18 +1661,23 @@ bool validate_shm_range(uint32_t shm_id, uint64_t offset, uint32_t len, uint64_t
 }
 
 void shm_write_bytes(uint32_t shm_id, uint64_t offset, const void* src, size_t len) {
+    bool is_cow = false;
     {
         kern::SpinLockGuard sg(g_shm_lock);
         const ShmObject* o = shm_obj_locked(shm_id);
         if (!o || o->sealed) return;
+        is_cow = o->cow;
     }
     const size_t psz = g_boot->page_size;
     const auto* bytes = static_cast<const uint8_t*>(src);
     size_t done = 0;
     while (done < len) {
         const size_t cur = static_cast<size_t>(offset) + done, pg = cur / psz, pg_off = cur % psz;
-        const hal::PhysAddr pa = shm_page_pa(shm_id, pg);
+        hal::PhysAddr pa = shm_page_pa(shm_id, pg);
         if (pa == 0) break;
+        if (is_cow && g_pmm.ref_count(pa) > 1u) {
+            if (shm_cow_break(shm_id, pg, &pa) <= 0 || pa == 0) break;
+        }
         size_t chunk = psz - pg_off;
         if (chunk > len - done) chunk = len - done;
         g_hal->phys_write(pa + pg_off, bytes + done, chunk);
@@ -2327,6 +2355,9 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                     return abi::kErrPerm;
                 }
                 if (is_unbind) {
+                    if (d.owner_pid != 0 && d.owner_pid != t->pid && (t->caps & abi::kCapSuper) == 0) {
+                        return abi::kErrPerm;
+                    }
                     pci_io_bars(d, d.owner_pid, false);
                     pci_stop_dma(d);
                     agp_gart_unbound(d);
@@ -2354,6 +2385,13 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                     while (*pidp >= '0' && *pidp <= '9') {
                         opid = opid * 10u + static_cast<uint32_t>(*pidp - '0');
                         ++pidp;
+                    }
+                }
+                if (opid != 0 && opid != t->pid && (t->caps & abi::kCapSuper) == 0) {
+                    Task* target_owner = find_task_by_id(opid);
+                    const bool is_devmgr = (t->caps & (kCapServer | kCapSpawn)) == (kCapServer | kCapSpawn);
+                    if (!is_devmgr || !target_owner || target_owner->parent_tid != t->pid) {
+                        return abi::kErrPerm;
                     }
                 }
                 if (d.owner_pid != opid) pci_io_bars(d, d.owner_pid, false), agp_gart_unbound(d);
@@ -2433,7 +2471,8 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         if (fd.kind == FdKind::kSocket && !use_shm && sqe.aux[0] != 0) {
             const uint32_t pshm = static_cast<uint32_t>(sqe.aux[0]);
-            if (!shm_can_access(process_idx(), pshm)) return abi::kErrPerm;
+            if (!shm_retain_if_accessible(process_idx(), pshm)) return abi::kErrPerm;
+            if (p.passed_shm != 0) shm_unref(p.passed_shm, 1u);
             p.passed_shm = pshm;
         }
         wake_pipe_waiters(pidx, 1);
@@ -2699,7 +2738,9 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             const uint32_t pshm = p.passed_shm;
             p.passed_shm = 0;
             if (pshm != 0) shm_grant(process_idx(), pshm);
-            copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pshm, sizeof(pshm));
+            const bool copied = copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pshm, sizeof(pshm));
+            if (pshm != 0) shm_unref(pshm, 1u);
+            if (!copied && done == 0) return abi::kErrPerm;
         }
         wake_pipe_waiters(pidx, 2);
         wake_pipe_pollers(p);

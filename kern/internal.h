@@ -128,6 +128,7 @@ struct ShmObject {
     kern::Vec<hal::PhysAddr> more; // pages 1 .. npages - 1
     uint32_t npages;
     uint32_t refs;
+    uint32_t dma_pins;             // active DMA / AGP GART pins (blocks kShmClone CoW)
     uint32_t owner;
     uint32_t present;              // pages of a lazy object
     bool lazy;                     // kShmLazy
@@ -639,6 +640,8 @@ struct Task {
     uint32_t fast_vm_gen;            // leader: cached VmObject::gen (ABA guard)
     VmObject* fast_vm_ptr;           // leader: stable pointer to &g_vms[fast_vm_id]
     abi::IoRing* pinned_ring_ptr;
+    hal::PhysAddr pinned_ring_pa;    // PMM-retained page while pinned_ring_ptr != nullptr
+    uint32_t ring_pin_busy;          // atomic: 1 while lock-free try_fast_ring_enter accesses pinned_ring_ptr
     char name[16];
     // Runtime-sized per-task strings (released by release_task_strings()):
     // args: packed NUL-terminated argv strings (argv[0] first, may be empty),
@@ -847,6 +850,7 @@ struct EventWatch {
 struct EventSet {
     uint32_t refs;
     uint32_t owner_slot;
+    uint32_t owner_pid;
     uint32_t ready_head;
     uint32_t ready_tail;
     uint32_t pollers;     // for polling/nesting this EventSet fd itself
@@ -1606,6 +1610,8 @@ constexpr size_t kShmBlock = (2u << 20) / kern::Pmm::kPageSize; // pages of a la
 hal::VirtAddr shm_user_va(Task* t, uint32_t sid);
 bool shm_can_access(uint32_t task_slot, uint32_t shm_id);
 void shm_grant(uint32_t task_slot, uint32_t shm_id);
+bool shm_retain_if_accessible(uint32_t task_slot, uint32_t shm_id);
+void shm_dma_pin_delta(uint32_t shm_id, int32_t delta);
 void shm_revoke(uint32_t task_slot, uint32_t shm_id);
 void shm_revoke_slot(uint32_t task_slot);
 void shm_grant_core1(uint32_t shm_id);
@@ -1706,6 +1712,8 @@ int32_t shm_cow_break(uint32_t shm_id, size_t page, hal::PhysAddr* out_pa);
 void vm_cow_protect_shm(uint32_t shm_id);
 bool vm_has_dma_shm(uint32_t shm_id);
 void invalidate_pinned_rings(Task& leader, hal::VirtAddr start, hal::VirtAddr end);
+void unpin_ring(Task& t);
+void detach_all_poll_waits(uint32_t& head);
 int32_t handle_shm_map(Task* t, const abi::Sqe& sqe);
 int32_t handle_shm_unmap(Task* t, const abi::Sqe& sqe);
 int32_t handle_shm_cache(Task* t, const abi::Sqe& sqe);

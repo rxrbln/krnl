@@ -85,9 +85,19 @@ private:
     bool grow(size_t need) {
         Pmm* pmm = PageHeap::pmm;
         if (!pmm || need > (~static_cast<size_t>(0)) / sizeof(T)) return false;
-        const size_t need_pages = (need * sizeof(T) + Pmm::kPageSize - 1u) / Pmm::kPageSize;
-        size_t pages = pages_ ? pages_ * 2u : 1u;
-        while (pages < need_pages) pages *= 2u;
+        const size_t bytes = need * sizeof(T);
+        if (bytes > (~static_cast<size_t>(0)) - (Pmm::kPageSize - 1u)) return false;
+        const size_t need_pages = (bytes + Pmm::kPageSize - 1u) / Pmm::kPageSize;
+        if (need_pages == 0 || need_pages > (~static_cast<size_t>(0)) / Pmm::kPageSize) return false;
+        size_t pages = pages_ ? (pages_ > (~static_cast<size_t>(0)) / 2u ? need_pages : pages_ * 2u) : 1u;
+        while (pages < need_pages) {
+            if (pages > (~static_cast<size_t>(0)) / 2u) {
+                pages = need_pages;
+                break;
+            }
+            pages *= 2u;
+        }
+        if (pages > (~static_cast<size_t>(0)) / Pmm::kPageSize) pages = need_pages;
         const hal::PhysAddr pa = pmm->alloc_contiguous(pages);
         if (pa == 0) return false;
 #if __SIZEOF_POINTER__ == 4

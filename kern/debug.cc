@@ -164,7 +164,16 @@ bool debug_page(Task& p, hal::VirtAddr va, bool write, hal::PhysAddr* pa) {
     const hal::PhysAddr copy = g_pmm.alloc_page(kern::PageUse::kUser);
     if (copy == 0) return false;
     const auto prot = static_cast<uint8_t>(flags & (hal::kMapRead | hal::kMapWrite | hal::kMapExec));
-    if (!read_aspace(p.aspace, va, page_sz) || !g_hal->aspace_map_page(p.aspace, va, copy, prot)) {
+    if (!read_aspace(p.aspace, va, page_sz)) {
+        g_pmm.free_page(copy);
+        return false;
+    }
+    bool mapped = false;
+    {
+        kern::SpinLockGuard mm_guard(p.mm_lock);
+        mapped = g_hal->aspace_map_page(p.aspace, va, copy, prot);
+    }
+    if (!mapped) {
         g_pmm.free_page(copy);
         return false;
     }
@@ -322,6 +331,10 @@ void debug_resume_others(Task& p, const Task& t) {
 int32_t debug_maps(Task& p, const abi::Sqe& sqe) {
     const uint32_t page_sz = g_boot->page_size;
     kern::Vec<abi::DebugMap> list;
+    struct ListCleanup {
+        kern::Vec<abi::DebugMap>& v;
+        ~ListCleanup() { v.release(); }
+    } cleanup{list};
     auto push_seg = [&](uint64_t start, uint64_t end, uint32_t flags) -> bool {
         if (end <= start) return true;
         if (!list.empty() && list[list.size() - 1u].end == start && list[list.size() - 1u].flags == flags) {
@@ -370,6 +383,8 @@ int32_t debug_watch(Task& p, DebugTarget& d, const abi::Sqe& sqe) {
         return abi::kErrOk;
     }
     if (kind != abi::kDebugWatchWrite && kind != abi::kDebugWatchReadWrite) return abi::kErrInval;
+    if (sqe.offset + sqe.len < sqe.offset) return abi::kErrInval;
+    if (kind == abi::kDebugWatchReadWrite && !g_hal->prot_none_supported) return abi::kErrNotImpl;
     const uint32_t page_sz = g_boot->page_size;
     const hal::VirtAddr page_va = static_cast<hal::VirtAddr>(sqe.offset) & ~static_cast<hal::VirtAddr>(page_sz - 1u);
     hal::PhysAddr pa = 0;
@@ -379,7 +394,7 @@ int32_t debug_watch(Task& p, DebugTarget& d, const abi::Sqe& sqe) {
     debug_restore_watch(p, w);
     const uint32_t trap_prot = (kind == abi::kDebugWatchWrite)
         ? (cur_prot & ~hal::kMapWrite)
-        : 0u; // PROT_NONE traps both reads and writes
+        : hal::kMapProtNone; // Resident PROT_NONE traps both reads and writes without unmapping PA
     {
         kern::SpinLockGuard mm_guard(p.mm_lock);
         if (!g_hal->aspace_map_page(p.aspace, page_va, pa, trap_prot)) return abi::kErrNotImpl;

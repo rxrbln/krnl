@@ -197,7 +197,10 @@ void sync_pages(uint32_t page, uint32_t n) {
 }
 
 void unbind(uint32_t page, uint32_t n) {
-    g_gart.t.unbind(page, n, sync_pages, sync, [](uint32_t shm, uint32_t pages) { shm_unref(shm, pages); });
+    g_gart.t.unbind(page, n, sync_pages, sync, [](uint32_t shm, uint32_t pages) {
+        shm_dma_pin_delta(shm, -static_cast<int32_t>(pages));
+        shm_unref(shm, pages);
+    });
 }
 
 void free_tables() {
@@ -365,7 +368,7 @@ int32_t bind(const abi::AgpGart& a) {
         kern::SpinLockGuard sg(g_shm_lock);
         ShmObject* o = shm_obj_locked(a.shm);
         const uint64_t agp_pages = o ? uint64_t{o->npages} * per : 0;
-        if (!o || o->lazy || a.shm_page >= agp_pages || a.count > agp_pages - a.shm_page) return abi::kErrInval;
+        if (!o || o->lazy || o->cow || o->sealed || a.shm_page >= agp_pages || a.count > agp_pages - a.shm_page) return abi::kErrInval;
         auto pa = [&](uint32_t i) {
             const uint64_t at = a.shm_page + i;
             return o->page(static_cast<size_t>(at / per)) + static_cast<hal::PhysAddr>(at % per) * agp::kPage;
@@ -373,6 +376,7 @@ int32_t bind(const abi::AgpGart& a) {
         for (uint32_t i = 0; i < a.count; ++i)
             if (pa(i) + agp::kPage > g_gart.c.geo.page_reach) return abi::kErrInval;
         o->refs += a.count;
+        o->dma_pins += a.count;
         g_gart.t.bind(a.page, a.count, a.shm, pa);
         // What the CPU wrote reaches memory before the device reads it; many pages: the whole cache at once
         if (a.count > 16u && g_hal->cache_wb_cpu) g_hal->cache_wb_cpu();
@@ -396,7 +400,11 @@ int32_t agp_gart_op(Task* t, const abi::Sqe& sqe) {
     if (d.owner_pid != t->pid) return abi::kErrPerm;
     if (a.action == abi::kAgpGartEnable) {
         const int32_t rc = enable(t, d, dev, a);
-        return rc == abi::kErrOk && !copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &a, sizeof(a)) ? abi::kErrPerm : rc;
+        if (rc == abi::kErrOk && !copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &a, sizeof(a))) {
+            revoke();
+            return abi::kErrPerm;
+        }
+        return rc;
     }
     if (a.action == abi::kAgpGartBind) {
         const kern::ShmRef* r = process_of(t).vm.shm(a.shm);
