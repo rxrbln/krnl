@@ -1558,13 +1558,13 @@ $(KERN_DIR)/milli_hppa.o: $(USER_DIR)/libusr_milli_hppa.o
 	@mkdir -p $(dir $@)
 	cp $< $@
 
-$(USER_DIR)/libusr_hppa_atomic.o: user/libusr/hppa_atomic.cc
+$(USER_DIR)/libusr_hppa_atomic.o: user/libusr/hppa_atomic.cc user/libusr/word_atomic.h include/abi/hppa.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 
-$(KERN_DIR)/hppa_atomic.o: user/libusr/hppa_atomic.cc
+$(KERN_DIR)/hppa_atomic.o: user/libusr/hppa_atomic.cc user/libusr/word_atomic.h include/abi/hppa.h
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) -DKRNL_KERNEL -c $< -o $@
 endif
 
 ifeq ($(ARCH),m68k)
@@ -1650,7 +1650,7 @@ LIBC_PIC_OBJS += $(USER_DIR)/libusr_div_alpha.o
 endif
 ifeq ($(ARCH),hppa)
 LIBC_PIC_OBJS += $(USER_DIR)/libusr_milli_hppa.o $(PIC_DIR)/libusr_hppa_atomic.o
-$(PIC_DIR)/libusr_hppa_atomic.o: user/libusr/hppa_atomic.cc
+$(PIC_DIR)/libusr_hppa_atomic.o: user/libusr/hppa_atomic.cc user/libusr/word_atomic.h include/abi/hppa.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
 endif
@@ -2495,7 +2495,7 @@ LIBC_PIC_OBJS += $(USER_DIR)/libusr_div_alpha.o
 endif
 ifeq ($(ARCH),hppa)
 LIBC_PIC_OBJS += $(USER_DIR)/libusr_milli_hppa.o $(PIC_DIR)/libusr_hppa_atomic.o
-$(PIC_DIR)/libusr_hppa_atomic.o: user/libusr/hppa_atomic.cc
+$(PIC_DIR)/libusr_hppa_atomic.o: user/libusr/hppa_atomic.cc user/libusr/word_atomic.h include/abi/hppa.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
 endif

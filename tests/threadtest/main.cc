@@ -780,6 +780,20 @@ void test_shared_words() {
     munmap(m, 4096);
 }
 
+#if defined(__hppa__)
+// A compare and exchange that the kernel starts again (abi/hppa.h), its load at the end of a page and its store on the next one,
+// whose translation is missing at first
+asm(".section .text.two_pages, \"ax\", @progbits\n\t.align 4096\n\t.skip 4076\n\t.type cas_on_two_pages, @function\n"
+    "cas_on_two_pages:\n\tldil L%0x4b520000, %r29\n\tbl 1f, %r31\n\tldo 12(%r29), %r29\n"
+    "1:\tldw 0(%r26), %r28\n\tcomb,<>,n %r28, %r25, 2f\n\tstw %r24, 0(%r26)\n2:\tcopy %r0, %r29\n\tbv,n %r0(%r2)\n\tnop\n\t.text\n");
+extern "C" uint32_t cas_on_two_pages(volatile uint32_t* p, uint32_t is, uint32_t now);
+
+void test_two_pages() {
+    volatile uint32_t word = 5;
+    check(cas_on_two_pages(&word, 5, 6) == 5 && word == 6, "operation on two pages", static_cast<int>(word));
+}
+#endif
+
 } // namespace
 
 extern "C" int main() {
@@ -789,7 +803,11 @@ extern "C" int main() {
     } const tests[] = {{"local", test_local_data}, {"locks", test_locks}, {"waits", test_waits}, {"files", test_files}, {"heap", test_heap},
                        {"usr heap", test_usr_heap}, {"sessions", test_sessions},
                        {"detached", test_detached}, {"exit", test_exit}, {"calls", test_calls}, {"signals", test_signals},
-                       {"shared stack", test_shared_stack}, {"shared words", test_shared_words}, {"processes", test_processes}};
+                       {"shared stack", test_shared_stack}, {"shared words", test_shared_words},
+#if defined(__hppa__)
+                       {"two pages", test_two_pages},
+#endif
+                       {"processes", test_processes}};
     for (const auto& t : tests) {
         const long t0 = ms_now();
         t.run();

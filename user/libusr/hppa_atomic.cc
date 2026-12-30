@@ -1,229 +1,126 @@
-// HP PA-RISC (32-bit) libatomic / __sync / libgcc helpers (uses 16-byte aligned ldcw lock)
+// The atomic operations that GCC calls for PA-RISC 1.1, which has no compare and exchange, and its 64-bit and bit helpers
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <stddef.h>
 #include <stdint.h>
 
+#include "abi/hppa.h"
+
 namespace {
-alignas(16) volatile uint32_t g_atomic_lock = 1;
 
-inline void lock() {
-    uint32_t v = 0;
-    do {
-        asm volatile("ldcw 0(%1), %0" : "=r"(v) : "r"(&g_atomic_lock) : "memory");
-    } while (v == 0);
+#ifdef KRNL_KERNEL
+// The kernel runs on one CPU and is not interrupted
+template <typename T>
+inline T cas(volatile T* p, T is, T now) {
+    const T seen = *p;
+    if (seen == is) *p = now;
+    asm volatile("" ::: "memory");
+    return seen;
+}
+inline uint32_t word_cas(volatile uint32_t* p, uint32_t is, uint32_t now) { return cas(p, is, now); }
+inline uint64_t double_cas(volatile uint64_t* p, uint64_t is, uint64_t now) { return cas(p, is, now); }
+inline uint64_t load_double(const volatile void* p) { return *static_cast<const volatile uint64_t*>(p); }
+inline void store_double(volatile void* p, uint64_t v) { *static_cast<volatile uint64_t*>(p) = v; }
+#else
+// Instructions that the kernel starts again when it interrupts them before the last one, the store (abi/hppa.h)
+#define RESTARTED(bytes, code)                                                                                       \
+    "ldil L%%%[mark],%%r29\n\tbl 1f,%%r31\n\tldo " #bytes "(%%r29),%%r29\n1:\t" code "\n2:\tcopy %%r0,%%r29"
+inline uint32_t word_cas(volatile uint32_t* p, uint32_t is, uint32_t now) {
+    uint32_t seen;
+    asm volatile(RESTARTED(12, "ldw 0(%[p]),%[seen]\n\tcomb,<>,n %[seen],%[is],2f\n\tstw %[now],0(%[p])")
+                 : [seen] "=&r"(seen)
+                 : [p] "r"(p), [is] "r"(is), [now] "r"(now), [mark] "i"(KRNL_HPPA_RESTART)
+                 : "r29", "r31", "memory");
+    return seen;
 }
 
-inline void unlock() {
-    asm volatile("sync" ::: "memory");
-    g_atomic_lock = 1;
+// A floating-point register loads and stores two words in one instruction
+union Double {
+    uint64_t bits;
+    double f;
+};
+inline uint64_t load_double(const volatile void* p) {
+    Double d;
+    asm volatile("fldds 0(%1),%0" : "=f"(d.f) : "r"(p) : "memory");
+    return d.bits;
 }
+inline void store_double(volatile void* p, uint64_t v) {
+    const Double d{v};
+    asm volatile("fstds %0,0(%1)" : : "f"(d.f), "r"(p) : "memory");
+}
+inline uint64_t double_cas(volatile uint64_t* p, uint64_t is, uint64_t now) {
+    uint32_t hi, lo;
+    const Double d{now};
+    asm volatile(RESTARTED(20, "ldw 0(%[p]),%[hi]\n\tldw 4(%[p]),%[lo]\n\tcomb,<>,n %[hi],%[ihi],2f\n\t"
+                               "comb,<>,n %[lo],%[ilo],2f\n\tfstds %[now],0(%[p])")
+                 : [hi] "=&r"(hi), [lo] "=&r"(lo)
+                 : [p] "r"(p), [ihi] "r"(static_cast<uint32_t>(is >> 32)), [ilo] "r"(static_cast<uint32_t>(is)), [now] "f"(d.f),
+                   [mark] "i"(KRNL_HPPA_RESTART)
+                 : "r29", "r31", "memory");
+    return static_cast<uint64_t>(hi) << 32 | lo;
+}
+#endif
+
+template <typename T, typename Op>
+inline T two_words(volatile void* p, Op op) {
+    for (;;) {
+        const T old = load_double(p);
+        T now = old;
+        if (!op(now) || double_cas(static_cast<volatile uint64_t*>(p), old, now) == old) return old;
+    }
+}
+
 } // namespace
+
+#include "word_atomic.h"
+
+// GCC calls the older names, too
+#define SYNC_FETCH(size, type, name, op)                                                                             \
+    extern "C" type __sync_fetch_and_##name##_##size(volatile void* p, type v) { return __atomic_fetch_##name##_##size(p, v, 0); } \
+    extern "C" type __sync_##name##_and_fetch_##size(volatile void* p, type v) {                                     \
+        return static_cast<type>(__atomic_fetch_##name##_##size(p, v, 0) op v);                                      \
+    }
+#define ATOMICS(size, type)                                                                                          \
+    ATOMIC_PART(size, type)                                                                                          \
+    SYNC_FETCH(size, type, add, +)                                                                                   \
+    SYNC_FETCH(size, type, sub, -)                                                                                   \
+    SYNC_FETCH(size, type, and, &)                                                                                   \
+    SYNC_FETCH(size, type, or, |)                                                                                    \
+    SYNC_FETCH(size, type, xor, ^)                                                                                   \
+    extern "C" type __sync_lock_test_and_set_##size(volatile void* p, type v) { return __atomic_exchange_##size(p, v, 0); } \
+    extern "C" type __sync_val_compare_and_swap_##size(volatile void* p, type is, type now) {                        \
+        __atomic_compare_exchange_##size(p, &is, now, false, 0, 0);                                                  \
+        return is;                                                                                                   \
+    }
+ATOMICS(1, uint8_t)
+ATOMICS(2, uint16_t)
+ATOMICS(4, uint32_t)
+ATOMICS(8, uint64_t)
+
+// One CPU: the compiler's order is enough
+#define ATOMIC_ACCESS(size, type)                                                                                    \
+    extern "C" type __atomic_load_##size(const volatile void* p, int) {                                              \
+        const type v = *static_cast<const volatile type*>(p);                                                        \
+        asm volatile("" ::: "memory");                                                                               \
+        return v;                                                                                                    \
+    }                                                                                                                \
+    extern "C" void __atomic_store_##size(volatile void* p, type v, int) {                                           \
+        asm volatile("" ::: "memory");                                                                               \
+        *static_cast<volatile type*>(p) = v;                                                                         \
+        asm volatile("" ::: "memory");                                                                               \
+    }
+ATOMIC_ACCESS(1, uint8_t)
+ATOMIC_ACCESS(2, uint16_t)
+ATOMIC_ACCESS(4, uint32_t)
 
 extern "C" {
 
-uint8_t __atomic_load_1(const volatile void* p, int) {
-    const uint8_t v = *static_cast<const volatile uint8_t*>(p);
-    asm volatile("" ::: "memory");
-    return v;
-}
-uint16_t __atomic_load_2(const volatile void* p, int) {
-    const uint16_t v = *static_cast<const volatile uint16_t*>(p);
-    asm volatile("" ::: "memory");
-    return v;
-}
-uint32_t __atomic_load_4(const volatile void* p, int) {
-    const uint32_t v = *static_cast<const volatile uint32_t*>(p);
-    asm volatile("" ::: "memory");
-    return v;
-}
-uint64_t __atomic_load_8(const volatile void* p, int) {
-    lock();
-    const uint64_t v = *static_cast<const volatile uint64_t*>(p);
-    unlock();
-    return v;
-}
-
-void __atomic_store_1(volatile void* p, uint8_t v, int) {
-    asm volatile("sync" ::: "memory");
-    *static_cast<volatile uint8_t*>(p) = v;
-    asm volatile("sync" ::: "memory");
-}
-void __atomic_store_2(volatile void* p, uint16_t v, int) {
-    asm volatile("sync" ::: "memory");
-    *static_cast<volatile uint16_t*>(p) = v;
-    asm volatile("sync" ::: "memory");
-}
-void __atomic_store_4(volatile void* p, uint32_t v, int) {
-    asm volatile("sync" ::: "memory");
-    *static_cast<volatile uint32_t*>(p) = v;
-    asm volatile("sync" ::: "memory");
-}
-void __atomic_store_8(volatile void* p, uint64_t v, int) {
-    lock();
-    *static_cast<volatile uint64_t*>(p) = v;
-    unlock();
-}
-
-uint8_t __atomic_exchange_1(volatile void* p, uint8_t v, int) {
-    lock();
-    const uint8_t old = *static_cast<volatile uint8_t*>(p);
-    *static_cast<volatile uint8_t*>(p) = v;
-    unlock();
-    return old;
-}
-uint16_t __atomic_exchange_2(volatile void* p, uint16_t v, int) {
-    lock();
-    const uint16_t old = *static_cast<volatile uint16_t*>(p);
-    *static_cast<volatile uint16_t*>(p) = v;
-    unlock();
-    return old;
-}
-uint32_t __atomic_exchange_4(volatile void* p, uint32_t v, int) {
-    lock();
-    const uint32_t old = *static_cast<volatile uint32_t*>(p);
-    *static_cast<volatile uint32_t*>(p) = v;
-    unlock();
-    return old;
-}
-uint64_t __atomic_exchange_8(volatile void* p, uint64_t v, int) {
-    lock();
-    const uint64_t old = *static_cast<volatile uint64_t*>(p);
-    *static_cast<volatile uint64_t*>(p) = v;
-    unlock();
-    return old;
-}
-
-bool __atomic_compare_exchange_1(volatile void* p, void* exp, uint8_t des, bool, int, int) {
-    lock();
-    const uint8_t cur = *static_cast<volatile uint8_t*>(p);
-    auto* ep = static_cast<uint8_t*>(exp);
-    const bool ok = (cur == *ep);
-    if (ok) *static_cast<volatile uint8_t*>(p) = des;
-    else *ep = cur;
-    unlock();
-    return ok;
-}
-bool __atomic_compare_exchange_2(volatile void* p, void* exp, uint16_t des, bool, int, int) {
-    lock();
-    const uint16_t cur = *static_cast<volatile uint16_t*>(p);
-    auto* ep = static_cast<uint16_t*>(exp);
-    const bool ok = (cur == *ep);
-    if (ok) *static_cast<volatile uint16_t*>(p) = des;
-    else *ep = cur;
-    unlock();
-    return ok;
-}
-bool __atomic_compare_exchange_4(volatile void* p, void* exp, uint32_t des, bool, int, int) {
-    lock();
-    const uint32_t cur = *static_cast<volatile uint32_t*>(p);
-    auto* ep = static_cast<uint32_t*>(exp);
-    const bool ok = (cur == *ep);
-    if (ok) *static_cast<volatile uint32_t*>(p) = des;
-    else *ep = cur;
-    unlock();
-    return ok;
-}
-bool __atomic_compare_exchange_8(volatile void* p, void* exp, uint64_t des, bool, int, int) {
-    lock();
-    const uint64_t cur = *static_cast<volatile uint64_t*>(p);
-    auto* ep = static_cast<uint64_t*>(exp);
-    const bool ok = (cur == *ep);
-    if (ok) *static_cast<volatile uint64_t*>(p) = des;
-    else *ep = cur;
-    unlock();
-    return ok;
-}
-
-uint8_t __sync_lock_test_and_set_1(volatile void* p, uint8_t v) { return __atomic_exchange_1(p, v, 0); }
-uint32_t __sync_lock_test_and_set_4(volatile void* p, uint32_t v) { return __atomic_exchange_4(p, v, 0); }
-
-uint8_t __sync_val_compare_and_swap_1(volatile void* p, uint8_t oldv, uint8_t newv) {
-    uint8_t exp = oldv;
-    (void)__atomic_compare_exchange_1(p, &exp, newv, false, 0, 0);
-    return exp;
-}
-uint16_t __sync_val_compare_and_swap_2(volatile void* p, uint16_t oldv, uint16_t newv) {
-    uint16_t exp = oldv;
-    (void)__atomic_compare_exchange_2(p, &exp, newv, false, 0, 0);
-    return exp;
-}
-uint32_t __sync_val_compare_and_swap_4(volatile void* p, uint32_t oldv, uint32_t newv) {
-    uint32_t exp = oldv;
-    (void)__atomic_compare_exchange_4(p, &exp, newv, false, 0, 0);
-    return exp;
-}
-uint64_t __sync_val_compare_and_swap_8(volatile void* p, uint64_t oldv, uint64_t newv) {
-    uint64_t exp = oldv;
-    (void)__atomic_compare_exchange_8(p, &exp, newv, false, 0, 0);
-    return exp;
-}
-
-uint32_t __sync_fetch_and_add_4(volatile void* p, uint32_t v) {
-    lock();
-    const uint32_t old = *static_cast<volatile uint32_t*>(p);
-    *static_cast<volatile uint32_t*>(p) = old + v;
-    unlock();
-    return old;
-}
-uint32_t __sync_fetch_and_sub_4(volatile void* p, uint32_t v) {
-    lock();
-    const uint32_t old = *static_cast<volatile uint32_t*>(p);
-    *static_cast<volatile uint32_t*>(p) = old - v;
-    unlock();
-    return old;
-}
-uint32_t __sync_fetch_and_or_4(volatile void* p, uint32_t v) {
-    lock();
-    const uint32_t old = *static_cast<volatile uint32_t*>(p);
-    *static_cast<volatile uint32_t*>(p) = old | v;
-    unlock();
-    return old;
-}
-uint32_t __sync_fetch_and_and_4(volatile void* p, uint32_t v) {
-    lock();
-    const uint32_t old = *static_cast<volatile uint32_t*>(p);
-    *static_cast<volatile uint32_t*>(p) = old & v;
-    unlock();
-    return old;
-}
-uint32_t __sync_fetch_and_xor_4(volatile void* p, uint32_t v) {
-    lock();
-    const uint32_t old = *static_cast<volatile uint32_t*>(p);
-    *static_cast<volatile uint32_t*>(p) = old ^ v;
-    unlock();
-    return old;
-}
-uint64_t __sync_fetch_and_add_8(volatile void* p, uint64_t v) {
-    lock();
-    const uint64_t old = *static_cast<volatile uint64_t*>(p);
-    *static_cast<volatile uint64_t*>(p) = old + v;
-    unlock();
-    return old;
-}
-uint64_t __sync_fetch_and_sub_8(volatile void* p, uint64_t v) {
-    lock();
-    const uint64_t old = *static_cast<volatile uint64_t*>(p);
-    *static_cast<volatile uint64_t*>(p) = old - v;
-    unlock();
-    return old;
-}
-uint32_t __sync_add_and_fetch_4(volatile void* p, uint32_t v) { return __sync_fetch_and_add_4(p, v) + v; }
-uint32_t __sync_sub_and_fetch_4(volatile void* p, uint32_t v) { return __sync_fetch_and_sub_4(p, v) - v; }
-uint32_t __sync_or_and_fetch_4(volatile void* p, uint32_t v)  { return __sync_fetch_and_or_4(p, v) | v; }
-uint32_t __sync_and_and_fetch_4(volatile void* p, uint32_t v) { return __sync_fetch_and_and_4(p, v) & v; }
-uint64_t __sync_add_and_fetch_8(volatile void* p, uint64_t v) { return __sync_fetch_and_add_8(p, v) + v; }
-uint64_t __sync_sub_and_fetch_8(volatile void* p, uint64_t v) { return __sync_fetch_and_sub_8(p, v) - v; }
-
-uint32_t __atomic_fetch_add_4(volatile void* p, uint32_t v, int) { return __sync_fetch_and_add_4(p, v); }
-uint32_t __atomic_fetch_sub_4(volatile void* p, uint32_t v, int) { return __sync_fetch_and_sub_4(p, v); }
-uint32_t __atomic_fetch_or_4(volatile void* p, uint32_t v, int)  { return __sync_fetch_and_or_4(p, v); }
-uint32_t __atomic_fetch_and_4(volatile void* p, uint32_t v, int) { return __sync_fetch_and_and_4(p, v); }
-uint64_t __atomic_fetch_add_8(volatile void* p, uint64_t v, int) { return __sync_fetch_and_add_8(p, v); }
+uint64_t __atomic_load_8(const volatile void* p, int) { return load_double(p); }
+void __atomic_store_8(volatile void* p, uint64_t v, int) { store_double(p, v); }
+uint64_t __sync_load_8(const volatile void* p) { return load_double(p); }
+void __sync_store_8(volatile void* p, uint64_t v) { store_double(p, v); }
 void __sync_synchronize() { asm volatile("sync" ::: "memory"); }
-uint64_t __sync_load_8(const volatile void* p) { return __atomic_load_8(p, 0); }
-void __sync_store_8(volatile void* p, uint64_t v) { __atomic_store_8(p, v, 0); }
 
 uint64_t __muldi3(uint64_t a, uint64_t b) {
     const uint32_t a_lo = static_cast<uint32_t>(a);

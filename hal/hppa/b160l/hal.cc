@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "hal/hal.h"
+#include "abi/hppa.h"
 #include "abi/ring.h"
 #include "hw/uart16550.h"
 #include "../../common/aspace_registry.h"
@@ -388,7 +389,18 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     if (g_current_task) g_current_task->sr4 = static_cast<uint32_t>(g_current_aspace);
 }
 
+// The program was interrupted in an operation that is to start again (abi/hppa.h). Until it goes on, its state tells where that was.
+void restart_operation(TrapFrame32& f) {
+    constexpr uint32_t kNullify = 0x00200000u, kBranchTaken = 0x00080000u, kPrivilege = 3u;
+    const uint32_t start = f.r[31] & ~kPrivilege, len = f.r[29] - KRNL_HPPA_RESTART;
+    if (len >= 64u || (f.iiaoq0 & ~kPrivilege) - start >= len) return;
+    f.iiaoq0 = start | (f.iiaoq0 & kPrivilege);
+    f.iiaoq1 = f.iiaoq0 + 4u;
+    f.ipsw &= ~(kNullify | kBranchTaken);
+}
+
 [[noreturn]] void task_run_current() {
+    restart_operation(*g_current_task);
     g_current_task->sr4 = static_cast<uint32_t>(g_current_aspace);
     hal_enter_user_mode_asm(g_current_task);
 }
@@ -467,6 +479,12 @@ void print_hex(uint32_t v) {
 
 } // namespace
 
+static void resume_task(TrapFrame32* frame) {
+    restart_operation(*g_current_task);
+    *frame = *g_current_task;
+    frame->sr4 = static_cast<uint32_t>(g_current_aspace);
+}
+
 extern "C" void hal_trap_dispatch(TrapFrame32* frame) {
     const bool from_user = (frame->iiaoq0 & 3u) != 0u;
     TrapFrame32* caller = (from_user && g_current_task) ? g_current_task : nullptr;
@@ -488,8 +506,7 @@ extern "C" void hal_trap_dispatch(TrapFrame32* frame) {
         if (g_callbacks && g_callbacks->on_user_fault) {
             g_callbacks->on_user_fault(frame->vector, frame->iiaoq0 & ~3u, va & ~0xFFFu);
             if (g_current_task) {
-                *frame = *g_current_task;
-                frame->sr4 = static_cast<uint32_t>(g_current_aspace);
+                resume_task(frame);
                 return;
             }
         }
@@ -511,8 +528,7 @@ extern "C" void hal_trap_dispatch(TrapFrame32* frame) {
             if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
         }
         if (from_user && g_current_task) {
-            *frame = *g_current_task;
-            frame->sr4 = static_cast<uint32_t>(g_current_aspace);
+            resume_task(frame);
         }
         return;
     }
@@ -532,14 +548,12 @@ extern "C" void hal_trap_dispatch(TrapFrame32* frame) {
                 caller->r[28] = static_cast<uint32_t>(-1);
             }
             if (g_current_task) {
-                *frame = *g_current_task;
-                frame->sr4 = static_cast<uint32_t>(g_current_aspace);
+                resume_task(frame);
             }
             return;
         }
         if (frame->iir == 0u && caller && g_callbacks && g_callbacks->on_debug_trap(hal::DebugTrap::kBreakpoint)) {
-            *frame = *g_current_task;
-            frame->sr4 = static_cast<uint32_t>(g_current_aspace);
+            resume_task(frame);
             return;
         }
     }
@@ -564,8 +578,7 @@ extern "C" void hal_trap_dispatch(TrapFrame32* frame) {
                                       : (frame->iiaoq0 & ~0xFFFu);
         g_callbacks->on_user_fault(frame->vector, frame->iiaoq0 & ~3u, fault_va);
         if (g_current_task) {
-            *frame = *g_current_task;
-            frame->sr4 = static_cast<uint32_t>(g_current_aspace);
+            resume_task(frame);
             return;
         }
     }
