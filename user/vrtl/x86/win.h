@@ -716,6 +716,7 @@ private:
     uint32_t u32_get_keyboard_state(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_dc(Machine&, abi::x86::VmRegs&);
     uint32_t u32_release_dc(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_validate_rect(Machine&, abi::x86::VmRegs&);
     uint32_t u32_begin_paint(Machine&, abi::x86::VmRegs&);
     uint32_t u32_end_paint(Machine&, abi::x86::VmRegs&);
     uint32_t u32_set_capture(Machine&, abi::x86::VmRegs&);
