@@ -387,11 +387,9 @@ bool idle_cpu_has_work(hal::CpuId cpu) {
     if (__atomic_load_n(&g_s3_quiesce, __ATOMIC_ACQUIRE) != 0u) return true;
     if (__atomic_load_n(&g_per_cpu[cpu].need_resched, __ATOMIC_ACQUIRE) != 0u || deadline_due()) return true;
     if (__atomic_load_n(&g_kcons_pending, __ATOMIC_ACQUIRE) != 0u && __atomic_load_n(&g_kcons_waiting, __ATOMIC_ACQUIRE)) return true;
-    if (__atomic_load_n(&g_per_cpu[cpu].rq_count, __ATOMIC_ACQUIRE) != 0u) return true;
     if (__atomic_load_n(&g_rq_total, __ATOMIC_ACQUIRE) == 0u) return false;
-    for (uint32_t i : tasks_in(TaskState::kRunnable)) {
-        if (waits_for_cpu(g_tasks[i]) && affinity(g_tasks[i]).test(cpu)) return true;
-    }
+    // Also its own queue may hold tasks that it cannot take, as those held for another CPU.
+    for (uint32_t i : tasks_in(TaskState::kRunnable)) if (task_eligible_for_cpu(i, cpu)) return true;
     return false;
 }
 
