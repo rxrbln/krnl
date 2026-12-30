@@ -496,7 +496,7 @@ void Win::register_user32() {
     u("ReleaseDC",           2, &Win::u32_release_dc);
     u("BeginPaint",          2, &Win::u32_begin_paint);
     u("EndPaint",            2, &Win::u32_end_paint);
-    u("ValidateRect",        2, &Win::k32_ret_one);
+    u("ValidateRect",        2, &Win::u32_validate_rect);
     u("GetActiveWindow",     0, &Win::u32_get_active_window);
     u("GetForegroundWindow", 0, &Win::u32_get_active_window);
     u("SetForegroundWindow", 1, &Win::k32_ret_one);
@@ -1263,6 +1263,19 @@ void Win::present_pic_band(uint32_t y0, uint32_t y1, bool full) {
         if (!_window->shown()) full = true;
         _window->show(_pic, false, full ? 0u : y0, full ? ~0u : y1);
     }
+}
+
+uint32_t Win::u32_validate_rect(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t hwnd = arg(regs, 0);
+    if (!get_handle(hwnd, HandleKind::kWindow)) return 0;
+    // Paint invalidation is tracked per window. Keep the pending paint
+    // for partial validations so that uncovered areas still get redrawn.
+    if (!arg(regs, 1)) {
+        for (size_t i = _msg_queue.size(); i-- > 0;) {
+            if (_msg_queue[i].hwnd == hwnd && _msg_queue[i].msg == kWmPaint) erase_msg_at(i);
+        }
+    }
+    return 1;
 }
 
 uint32_t Win::u32_begin_paint(Machine&, abi::x86::VmRegs& regs) {
