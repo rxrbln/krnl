@@ -630,7 +630,7 @@ void Lowering::step(const JitInsn& n) {
     sync_state(true, true);
     keep_region();
     keep(rip_bytes(), kRegs + offsetof(abi::x86::VmRegs, rip), rip_const(n.rip));
-    const Value ok = _b.call(helper(Helper::kStep), {_state, _b.word(reinterpret_cast<intptr_t>(&n.in))}, true);
+    const Value ok = call(Helper::kStep, {_state, _b.word(reinterpret_cast<intptr_t>(&n.in))}, true);
     Block *const next = _b.block(), *const leave = _b.block();
     _b.br(ok, next, leave, RirBuilder::kAlways);
     _b.bb = leave;
@@ -995,7 +995,7 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
             sync_state();
             keep_region();
             keep(rip_bytes(), kRegs + offsetof(abi::x86::VmRegs, rip), rip_const(n.rip));
-            const Value ok = _b.call(helper(Helper::kSysFlow), {_state, _b.word(reinterpret_cast<intptr_t>(&n.in))}, true);
+            const Value ok = call(Helper::kSysFlow, {_state, _b.word(reinterpret_cast<intptr_t>(&n.in))}, true);
             Block *const cont = _b.block(), *const done = _b.block();
             _b.br(ok, cont, done, RirBuilder::kLikely);
             _b.bb = done;
@@ -1075,7 +1075,7 @@ void Lowering::analyze() {
     _fpu = _region.fpu;
     if (_fpu == Fpu::kHost) {
         bool uses = false, mmx = false;
-        for (const JitInsn& n : _region.insns) uses |= n.in.op >= 0xD8 && n.in.op <= 0xDF, mmx |= n.in.mmx();
+        for (const JitInsn& n : _region.insns) uses |= n.in.op >= 0xD8 && n.in.op <= 0xDF, mmx |= n.in.mmx() || (!_b.wide && n.in.xmm());
         if (!uses || mmx || !(_shape.direct & 8u)) _fpu = Fpu::kAny;
     }
 
@@ -2286,9 +2286,11 @@ void Lowering::run() {
     if (_fpu == Fpu::kHost) {
         _host_x87_slot = _b.slot(32, 16);
         x87_to_host(_region.rip, true);
+    } else if (kHostX87 && !_b.wide && std::any_of(_region.insns.begin(), _region.insns.end(), [](const JitInsn& n) { return n.in.xmm(); })) {
+        x87_part(JitCalls::X87Part::kFromHost);
     }
     if (_uses_x87) {
-        if (kHostX87) _b.call(helper(Helper::kX87), {_state, _b.c(static_cast<uint32_t>(JitCalls::X87Part::kFromHost) << 16), _b.c(0), _b.c(0), _b.c(0)}, true);
+        if (kHostX87) x87_part(JitCalls::X87Part::kFromHost);
         const size_t sw_off = offsetof(JitState, x87) + offsetof(X87, sw);
         _b.store(4, _x87_top_slot, _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, sw_off), _b.c(11)), _b.c(7)));
         Block *const fits = _b.block(), *const miss = _b.block(), *const other = _fpu == Fpu::kExtended ? _b.block() : miss;

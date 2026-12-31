@@ -21,18 +21,21 @@ Extended Lowering::extended_get(uint32_t i) {
     if (!_env.x87[s]) {
         const Value top = _b.load(4, _x87_top_slot), idx = s ? _b.op(::Op::Add, top, _b.c(s)) : top;
         _env.x87[s] = _b.load(8, x87_slot(idx)), _env.x87_se[s] = _b.load(2, x87_se_slot(idx));
+        _env.x87_from[s] = nullptr;
     }
-    return {_env.x87[s], _env.x87_se[s]};
+    return {_env.x87[s], _env.x87_se[s], _env.x87_from[s], _env.x87_from_bytes[s]};
 }
 
 void Lowering::extended_set(uint32_t i, Extended v) {
     x87_set(i, v.sig, false);
-    _env.x87_se[(_env.x87_delta + i) & 7u] = v.se;
+    const uint32_t s = (_env.x87_delta + i) & 7u;
+    _env.x87_se[s] = v.se, _env.x87_from[s] = v.from, _env.x87_from_bytes[s] = v.from_bytes;
 }
 
 void Lowering::extended_push(Extended v) {
     x87_push(v.sig, false);
-    _env.x87_se[_env.x87_delta & 7u] = v.se;
+    const uint32_t s = _env.x87_delta & 7u;
+    _env.x87_se[s] = v.se, _env.x87_from[s] = v.from, _env.x87_from_bytes[s] = v.from_bytes;
 }
 
 Extended Lowering::extended_call(uint32_t code, Extended a, Extended b) {
@@ -151,6 +154,15 @@ Value Lowering::extended_to(Extended v, uint32_t precision, uint32_t exp_bits) {
            }).sig;
 }
 
+// The bits that a store of v writes, if v was loaded in the same format: programs copy memory by such pairs. Null: it has to be converted
+Value Lowering::extended_copy(Extended v, uint32_t bytes, bool integer) {
+    if (!v.from || (integer ? v.from_bytes < Extended::kInteger || v.from_bytes - Extended::kInteger > bytes : v.from_bytes != bytes)) return nullptr;
+    if (integer) return v.from;
+    const uint32_t quiet = bytes == 4 ? 22 : 51; // the load has made a signaling NaN a quiet one
+    const Value size = _b.op(::Op::Shl, v.from, _b.c(bytes == 4 ? 33 : 1)), nan = is(::Op::LtU, _b.c64(bytes == 4 ? 0xFF00000000000000ull : 0xFFE0000000000000ull), size);
+    return _b.op(::Op::Or, v.from, _b.op(::Op::Shl, nan, _b.c(quiet)));
+}
+
 // False: by the functions of X87
 bool Lowering::extended_x87(const JitInsn& n) {
     const Insn& in = n.in;
@@ -185,9 +197,10 @@ bool Lowering::extended_x87(const JitInsn& n) {
             return x87_pop(), true;
         }
         if (loads) {
-            const Extended v = op == 0xD8 || op == 0xD9   ? extended_from(ld(4), 24, 8)
-                               : op == 0xDC || op == 0xDD ? extended_from(ld(8), 53, 11)
-                                                          : extended_from_int(_b.sext(ld(loads), loads));
+            const bool number = op == 0xD8 || op == 0xD9 || op == 0xDC || op == 0xDD;
+            const Value from = number ? ld(loads) : _b.sext(ld(loads), loads);
+            Extended v = !number ? extended_from_int(from) : loads == 4 ? extended_from(from, 24, 8) : extended_from(from, 53, 11);
+            v.from = from, v.from_bytes = static_cast<uint8_t>(loads + (number ? 0 : Extended::kInteger));
             if (op & 1u) extended_push(v);
             else if (!compares) arithmetic(0, r, v);
             else status(compare(v, false)), pop(r == 3);
@@ -195,8 +208,9 @@ bool Lowering::extended_x87(const JitInsn& n) {
         }
         const bool number = op == 0xD9 || (op == 0xDD && r != 1);
         const Extended v = extended_get(0);
-        const Value bits = number ? extended_to(v, op == 0xD9 ? 24 : 53, op == 0xD9 ? 8 : 11)
-                                  : extended_call((r == 1 ? JitCalls::kX87ToIntTruncated : JitCalls::kX87ToInt) | bytes << 8, v).sig;
+        Value bits = extended_copy(v, bytes, !number);
+        if (!bits) bits = number ? extended_to(v, op == 0xD9 ? 24 : 53, op == 0xD9 ? 8 : 11)
+                                 : extended_call((r == 1 ? JitCalls::kX87ToIntTruncated : JitCalls::kX87ToInt) | bytes << 8, v).sig;
         if (const Value ca = cached_addr(in, bytes, true)) invalidate_cw_mem(), guest_store(bytes, ca, bits);
         else store(in.seg, offset(in), bytes, bits);
         return pop(r != 2), true;

@@ -105,6 +105,9 @@ struct JitState {
     void settle(); // brings g.rflags up to date
     void x87_to_host();
     void x87_from_host();
+    void free_x87() { // for what the C++ compiler and rivr compute on it with 32 bits
+        if (sizeof(uintptr_t) == 4 && x87_on_host) x87_from_host();
+    }
     void select_tlb(bool user) {
         lines = tlb[user ? 1 : 0];
         lines64 = tlb64[user ? 1 : 0];

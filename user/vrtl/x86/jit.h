@@ -56,7 +56,7 @@ struct JitShape {
 // doubles or floats and doubles hold all registers, or as long as all exceptions are masked: with integers for the precision of 64
 // bits, or on the x87 of the host
 enum class Fpu : uint8_t { kAny, kDouble, kSingle, kExtended, kHost };
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__i386__)
 constexpr bool kHostX87 = true;
 #else
 constexpr bool kHostX87 = false;

@@ -72,7 +72,7 @@ void Lowering::settle_rflags() {
         Block *const settle = _b.block(), *const go = _b.block();
         _b.br(is(::Op::Ne, load_flag_slot(0), _b.c(0)), settle, go, RirBuilder::kNever);
         _b.bb = settle;
-        _b.call(helper(Helper::kCondition), {_state, _b.c(0)}, true);
+        call(Helper::kCondition, {_state, _b.c(0)}, true);
         store_flag_slot(0, _b.c(0));
         _b.br(go);
         _b.bb = go;
@@ -164,7 +164,7 @@ Value Lowering::carry() {
     _b.br(join);
     _b.bb = slow;
     sync_flags();
-    const Value called = _b.call(helper(Helper::kCondition), {_state, _b.c(kBelow)}, true);
+    const Value called = call(Helper::kCondition, {_state, _b.c(kBelow)}, true);
     store_flag_slot(0, _b.c(0));
     _b.br(join);
     _b.bb = join;
@@ -484,7 +484,7 @@ Value Lowering::condition(uint32_t cc) {
     }
     _b.bb = slow;
     sync_flags();
-    const Value called = _b.call(helper(Helper::kCondition), {_state, _b.c(cc)}, true);
+    const Value called = call(Helper::kCondition, {_state, _b.c(cc)}, true);
     store_flag_slot(0, _b.c(0));
     join_val(called);
     _b.bb = join;

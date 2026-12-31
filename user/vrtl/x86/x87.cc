@@ -235,8 +235,8 @@ bool X87::execute(uint32_t op, uint32_t reg, uint32_t rm) {
         return true;
     case 0xDF:
         if (reg != 0) return false;
-        set_empty_phys(phys(rm), true); // FFREEP
-        pop();
+        set_empty_phys(phys(rm), true), set_empty_phys(top(), true); // FFREEP: an empty top is no error
+        set_top(top() + 1u);
         return true;
     default: return false;
     }

@@ -52,6 +52,8 @@ static const HostCpuidCache& host_cpuid_cache() {
     }
     return cache;
 }
+
+uint64_t host_features() { return uint64_t{host_cpuid_cache().l1.c} << 32 | host_cpuid_cache().l1.d; }
 #endif
 
 // The host's CPU without what this machine or the kernel's VM does not have: machine check, MTRRs,

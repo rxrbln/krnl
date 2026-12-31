@@ -15,6 +15,9 @@ namespace vrtl {
 
 struct Extended { // a number of Fpu::kExtended
     Value sig = nullptr, se = nullptr;
+    Value from = nullptr;    // the bits in memory it was loaded from, integers with their sign extended
+    uint8_t from_bytes = 0;  // of a float or double, plus kInteger of an integer
+    static constexpr uint8_t kInteger = 0x10;
 };
 
 class Lowering {
@@ -99,7 +102,8 @@ private:
         FlagSummary reach_flags{};
         bool flags_dirty = false;
         bool flags_settled = false;
-        Value x87[8]{}, x87_se[8]{};
+        Value x87[8]{}, x87_se[8]{}, x87_from[8]{};
+        uint8_t x87_from_bytes[8]{};
         uint8_t x87_dirty = 0;
         uint8_t x87_delta = 0;
         uint8_t x87_valid = 0;
@@ -292,8 +296,11 @@ private:
     Extended extended_from(Value bits, uint32_t precision, uint32_t exp_bits);
     Extended extended_from_int(Value v);
     Value extended_to(Extended v, uint32_t precision, uint32_t exp_bits);
+    Value extended_copy(Extended v, uint32_t bytes, bool integer);
     bool host_x87(const JitInsn& n);
     void x87_to_host(uint64_t rip, bool retry);
+    Value x87_part(JitCalls::X87Part part);
+    Value call(Helper h, std::initializer_list<Value> args, bool returns);
     Value host_code(std::initializer_list<uint8_t> bytes, Value in = nullptr, bool out = false);
     Value x87_fits(bool nearest);
     Value x87_extended(bool nearest);
@@ -302,6 +309,7 @@ private:
     void x87_nearest();
     Value half_of(Value v, bool high);
     Value f64_of(Value lo, Value hi);
+    Value x87_quiet(Value v);
     Value x87_to_single(Value v, uint32_t kind = 0, Value a = nullptr, Value b = nullptr);
     void x87_in_range(Value k, Value r, uint32_t kind, Value a, Value b); // or an exact zero
     Value x87_arith(uint32_t kind, Value a, Value b, bool single);

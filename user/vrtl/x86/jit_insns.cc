@@ -253,7 +253,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         return true;
     }
     case 0xEC: case 0xED: {
-        const Value ok = _b.call(helper(Helper::kPortIn), {_state, reg(kDx, 2, true), _b.c(bytes)}, true);
+        const Value ok = call(Helper::kPortIn, {_state, reg(kDx, 2, true), _b.c(bytes)}, true);
         Block *const next = _b.block(), *const fail = _b.block();
         _b.br(ok, next, fail, RirBuilder::kAlways);
         const Env saved = _env;
@@ -269,7 +269,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         return true;
     }
     case 0xEE: case 0xEF: {
-        const Value ok = _b.call(helper(Helper::kPortOut), {_state, reg(kDx, 2, true), reg(kAx, bytes, true), _b.c(bytes)}, true);
+        const Value ok = call(Helper::kPortOut, {_state, reg(kDx, 2, true), reg(kAx, bytes, true), _b.c(bytes)}, true);
         Block *const next = _b.block(), *const fail = _b.block();
         _b.br(ok, next, fail, RirBuilder::kAlways);
         _b.bb = fail;
@@ -644,7 +644,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         keep(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rdi), orig_di);
         keep(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rcx), orig_cx);
         keep_region();
-        const Value ok = _b.call(helper(Helper::kRepString), {_state, _b.word(reinterpret_cast<intptr_t>(&n.in))}, true);
+        const Value ok = call(Helper::kRepString, {_state, _b.word(reinterpret_cast<intptr_t>(&n.in))}, true);
         const Value new_di = kept(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rdi));
         const Value new_si = from ? kept(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rsi)) : nullptr;
         const Value new_cx = kept(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rcx));
@@ -725,7 +725,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         keep(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rdi), orig_di);
         keep(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rcx), orig_cx);
         keep_region();
-        const Value ok = _b.call(helper(Helper::kRepString), {_state, _b.word(reinterpret_cast<intptr_t>(&n.in))}, true);
+        const Value ok = call(Helper::kRepString, {_state, _b.word(reinterpret_cast<intptr_t>(&n.in))}, true);
         const Value new_di = kept(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rdi));
         const Value new_si = is_cmps ? kept(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rsi)) : nullptr;
         const Value new_cx = kept(gb, offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rcx));
@@ -1184,7 +1184,7 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
                 if (c.seg == kGs) c = AddrCache{};
             return true;
         }
-        const Value ok = _b.call(helper(Helper::kInvlpg), {_state, _b.c(in.seg), offset(in)}, true);
+        const Value ok = call(Helper::kInvlpg, {_state, _b.c(in.seg), offset(in)}, true);
         Block* const cont = _b.block();
         _b.br(ok, cont, leaving(rip_const(n.rip + in.len), false), RirBuilder::kLikely);
         _b.bb = cont;
@@ -1204,7 +1204,7 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
     }
     case 0x31: {
         if (!_b.wide) return false;
-        const Value tsc = _b.call(helper(Helper::kRdtsc), {_state}, true);
+        const Value tsc = call(Helper::kRdtsc, {_state}, true);
         set_reg(kAx, 4, _b.zext(tsc, 4), true);
         set_reg(kDx, 4, _b.op(::Op::ShrL, tsc, _b.c(32)), true);
         return true;
@@ -2385,6 +2385,29 @@ Value Lowering::half_of(Value v, bool high) {
     return _b.load(4, _b.at(slot, high != abi::is_big_endian() ? 4u : 0u));
 }
 
+// What FST m64 writes for v: a double that was only loaded may still be a signaling NaN, which the x87 reports and makes a quiet one.
+Value Lowering::x87_quiet(Value v) {
+    switch (v->op) {
+    case ::Op::FAdd: case ::Op::FSub: case ::Op::FMul: case ::Op::FDiv: case ::Op::FSqrt: case ::Op::FConv: case ::Op::IToF: return v;
+    default: break;
+    }
+    const auto invalid = [&](Value nan, Value high, uint32_t quiet) {
+        const size_t sw_off = offsetof(JitState, x87) + offsetof(X87, sw);
+        keep(2, sw_off, _b.op(::Op::Or, kept(2, sw_off), _b.op(::Op::And, nan, _b.op(::Op::Not, _b.op(::Op::ShrL, high, _b.c(quiet))))));
+        return _b.op(::Op::Or, high, _b.op(::Op::Shl, nan, _b.c(quiet)));
+    };
+    if (_b.wide) {
+        const Value bits = _b.bitcast(IT_W, v);
+        return _b.bitcast(IT_F64, invalid(is(::Op::LtU, _b.c64(0xFFE0000000000000ull), _b.op(::Op::Shl, bits, _b.c(1))), bits, 51));
+    }
+    const Value slot = _x87_tmp_slot ? _x87_tmp_slot : _b.slot(8, 8);
+    const Value high_slot = _b.at(slot, abi::is_big_endian() ? 0u : 4u), low_slot = _b.at(slot, abi::is_big_endian() ? 4u : 0u);
+    _b.fstore(8, slot, v);
+    const Value high = _b.load(4, high_slot), size = _b.op(::Op::Or, _b.op(::Op::Shl, high, _b.c(1)), is(::Op::Ne, _b.load(4, low_slot), _b.c(0)));
+    _b.store(4, high_slot, invalid(is(::Op::LtU, _b.c(0xFFE00000u), size), high, 19));
+    return _b.fload(8, slot);
+}
+
 // v, the result a op b, rounded to single precision, in a region of that or for FST m32. The exponents of the x87 reach further than
 // those of floats, and zeros have to be exact.
 Value Lowering::x87_to_single(Value v, uint32_t kind, Value a, Value b) {
@@ -2684,7 +2707,7 @@ bool Lowering::plain_x87(const JitInsn& n) {
             if (r == 0) x87_push(ld_f64());
             else if (r == 1) fist(8, true, true); // FISTTP m64
             else {
-                st_f64(x87_get(0));
+                st_f64(x87_quiet(x87_get(0)));
                 if (r == 3) x87_pop();
             }
         } else if (r == 0) { // FFREE ST(i)

@@ -40,6 +40,7 @@ void JitState::settle() {
 constexpr uint64_t kPage = 1ull << JitState::kPageShift;
 
 uintptr_t JitCalls::load(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t bytes) {
+    s->free_x87();
     Interpreter& i = *s->interpreter;
     i._pf_fault = false;
     s->failed = 0;
@@ -73,6 +74,7 @@ uintptr_t JitCalls::load(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t
 }
 
 void JitCalls::store(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t bytes, uintptr_t v) {
+    s->free_x87();
     Interpreter& i = *s->interpreter;
     i._pf_fault = false;
     s->failed = 0;
@@ -135,11 +137,13 @@ void JitCalls::store(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t byt
 }
 
 uintptr_t JitCalls::condition(JitState* s, uintptr_t cc) {
+    s->free_x87();
     s->settle();
     return Alu{s->g.rflags, 4}.condition(static_cast<uint32_t>(cc));
 }
 
 uintptr_t JitCalls::step(JitState* s, const void* insn) {
+    s->free_x87();
     Interpreter& i = *s->interpreter;
     const Insn& in = *static_cast<const Insn*>(insn);
     const uint64_t next = s->g.rip + in.len;
@@ -210,6 +214,7 @@ uintptr_t JitCalls::x87_number(JitState* s, uintptr_t code, uintptr_t a, uintptr
 }
 
 uintptr_t JitCalls::rep_string(JitState* s, const void* insn) {
+    s->free_x87();
     Interpreter& i = *s->interpreter;
     const Insn& in = *static_cast<const Insn*>(insn);
     i._pf_fault = false, i._region_changed = false;
@@ -255,6 +260,7 @@ uintptr_t JitCalls::rep_string(JitState* s, const void* insn) {
 }
 
 uintptr_t JitCalls::sys_flow(JitState* s, const void* insn) {
+    s->free_x87();
     Interpreter& i = *s->interpreter;
     const Insn& in = *static_cast<const Insn*>(insn);
     const uint8_t prev_mode = i._mode;
@@ -282,6 +288,7 @@ uintptr_t JitCalls::sys_flow(JitState* s, const void* insn) {
 }
 
 uintptr_t JitCalls::invlpg(JitState* s, uintptr_t seg, uintptr_t off) {
+    s->free_x87();
     Interpreter& i = *s->interpreter;
     const bool prev_fault = i._fault;
     const uint64_t va = i.linear(static_cast<Seg>(seg), off, 1, false);
@@ -294,9 +301,13 @@ uintptr_t JitCalls::invlpg(JitState* s, uintptr_t seg, uintptr_t off) {
     return (i._jit.counts().invalidations == inv && i._jit.verified_gen() == vgen) ? 1u : 0u;
 }
 
-uintptr_t JitCalls::rdtsc(JitState*) { return static_cast<uintptr_t>(vrtl::rdtsc()); }
+uintptr_t JitCalls::rdtsc(JitState* s) {
+    s->free_x87();
+    return static_cast<uintptr_t>(vrtl::rdtsc());
+}
 
 uintptr_t JitCalls::port_in(JitState* s, uintptr_t port, uintptr_t bytes) {
+    s->free_x87();
     Interpreter& i = *s->interpreter;
     const uint16_t p = static_cast<uint16_t>(port);
     if (!i.ports_allowed() || p == kFirmwarePort || p == kVideoPort) return s->retry = 1, 0;
@@ -320,6 +331,7 @@ uintptr_t JitCalls::port_in(JitState* s, uintptr_t port, uintptr_t bytes) {
 }
 
 uintptr_t JitCalls::port_out(JitState* s, uintptr_t port, uintptr_t val, uintptr_t bytes) {
+    s->free_x87();
     Interpreter& i = *s->interpreter;
     const uint16_t p = static_cast<uint16_t>(port);
     if (!i.ports_allowed() || p == kFirmwarePort || p == kVideoPort) return s->retry = 1, 0;

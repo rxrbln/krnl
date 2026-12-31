@@ -373,7 +373,7 @@ Code that the interpreter has carried out often is translated: `Jit` (`jit.cc`) 
 The x87 has its 80-bit registers, with the precision, the rounding and the flags of the control word (`x87.h`, `f80.h`).
 Each region is compiled for what it finds (`Fpu`):
 
-- exceptions masked and an x86-64 host: the guest's instructions, run by the host's x87 (`jit_x87_host.cc`)
+- exceptions masked and an x86 host: the guest's instructions, run by the host's x87 (`jit_x87_host.cc`)
 - 53 or 24 bits of precision and registers that doubles hold exactly: the host's doubles
 - 64 bits of precision and a 64-bit host: the significand and the exponent in two registers (`jit_x87_soft.cc`)
 - all else: calls into `x87.cc`, which computes with integers

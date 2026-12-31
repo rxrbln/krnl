@@ -36,8 +36,13 @@ public:
             const double d = value(below(6) ? 12 : 300);
             const long double x = static_cast<long double>(value(20)) / 3;
             const int16_t w = static_cast<int16_t>(_random() >> below(16));
-            const int32_t n = static_cast<int32_t>(_random()) >> below(31);
-            const int64_t l = static_cast<int64_t>(uint64_t{_random()} << 32 | _random()) >> below(63);
+            int32_t n = static_cast<int32_t>(_random()) >> below(31);
+            int64_t l = static_cast<int64_t>(uint64_t{_random()} << 32 | _random()) >> below(63);
+            if (i < 4) { // as a float and a double: a signaling NaN, a quiet one, an infinity, a small number
+                static constexpr uint32_t kHigh[] = {0x7FA, 0xFFE, 0xFF8, 0x800};
+                n = static_cast<int32_t>(kHigh[i] << 20 | (i == 2 ? 0u : 1u + below(0xFFFFF)));
+                l = static_cast<int64_t>(uint64_t{i < 3 ? kHigh[i] | 0x7FFu : 0x800u} << 52 | (i == 2 ? 0u : uint64_t{i == 1} << 51 | (1u + below(0xFFFFF))));
+            }
             memcpy(&data[kFloats + i * 4u], &f, 4), memcpy(&data[kDoubles + i * 8u], &d, 8), memcpy(&data[kExtended + i * 16u], &x, 10);
             memcpy(&data[kWords + i * 2u], &w, 2), memcpy(&data[kInts + i * 4u], &n, 4), memcpy(&data[kLongs + i * 8u], &l, 8);
         }
@@ -121,7 +126,17 @@ private:
     // Leaves the stack as deep as it was, of at least two registers.
     void piece() {
         const uint32_t depth = _depth;
-        switch (below(12)) {
+        switch (below(13)) {
+        case 12: { // memory is copied
+            const uint32_t n = 1u + below(7u - _depth), wide = below(2), integer = below(2);
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t at = below(3) ? below(kValues) : below(4);
+                memory(integer ? wide ? 0xDFu : 0xDBu : wide ? 0xDDu : 0xD9u, integer && wide ? 5u : 0u, wide ? kLongs + at * 8u : kInts + at * 4u);
+            }
+            if (below(2)) emit({0xD9, 0xC8u | below(n)}); // fxch
+            for (uint32_t i = 0; i < n; ++i) memory(integer ? wide ? 0xDFu : 0xDBu : wide ? 0xDDu : 0xD9u, integer && wide ? 7u : 3u, wide ? out(8) & ~7u : out(4));
+            break;
+        }
         case 0: // conditional
             emit({0xF7, 0xC1}), number(1u << below(4), 4); // test ecx, bit
             {
@@ -200,7 +215,7 @@ private:
 
     void simple() {
         const uint32_t i = below(kValues);
-        switch (below(13)) {
+        switch (below(14)) {
         case 0: if (_depth < 6) fld(); break;
         case 1: if (_depth > 2) fstp(); break;
         case 2: memory(0xD8, arithmetic(), kFloats + i * 4u); break;
@@ -212,6 +227,10 @@ private:
         case 9: emit({0xD9, 0xC8u | below(_depth)}); break; // fxch
         case 10: if (_depth < 6) emit({0xD9, 0xC0u | below(_depth)}), ++_depth; break;
         case 11: emit({0xD9, below(2) ? 0xE0u : 0xE1u}); break;
+        case 12: // ffreep: of another register too, and then of the top that it has emptied
+            if (_depth > 3 && below(2)) emit({0xDF, 0xC1, 0xDF, 0xC0}), _depth -= 2;
+            else if (_depth > 2) emit({0xDF, 0xC0}), --_depth;
+            break;
         default: memory(below(2) ? 0xD9u : 0xDDu, 2, out(8) & ~7u); break;
         }
     }

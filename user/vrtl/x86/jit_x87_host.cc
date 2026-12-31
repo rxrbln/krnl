@@ -1,17 +1,39 @@
-// vrtl: x87 instructions on the x87 of an x86-64 host, where the registers of the guest stay between translated regions
+// vrtl: x87 instructions on the x87 of an x86 host, where the registers of the guest stay between translated regions
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // Generated code and the helpers it calls leave the host's x87 alone, all others find it empty: Jit::exec takes the state back.
+// With 32 bits the helpers empty it (free_x87), and call() brings the registers back. Code with XMM registers, which may be rivr's
+// own on the x87, is not in one region with x87 instructions.
 
 #ifdef GPU_HAVE_RIVR_JIT
+#include "hw/x86_cpuid.h"
 #include "interp.h"
 #include "jit.h"
 #include "jit_lower.h"
 
 namespace vrtl {
 
-#ifdef __x86_64__
+Value Lowering::x87_part(JitCalls::X87Part part) {
+    return _b.call(helper(Helper::kX87), {_state, _b.c(static_cast<uint32_t>(part) << 16), _b.c(0), _b.c(0), _b.c(0)}, true);
+}
+
+Value Lowering::call(Helper h, std::initializer_list<Value> args, bool returns) {
+    const Value v = _b.call(helper(h), args, returns);
+    if (_fpu == Fpu::kHost && !_b.wide) {
+        Block *const load = _b.block(), *const ready = _b.block();
+        _b.br(kept(4, offsetof(JitState, x87_on_host)), ready, load);
+        _b.bb = load;
+        x87_part(JitCalls::X87Part::kToHost);
+        _b.br(ready);
+        _b.bb = ready;
+    }
+    return v;
+}
+
+#if defined(__x86_64__) || defined(__i386__)
+uint64_t host_features(); // EDX and ECX of CPUID 1
+
 namespace {
 struct [[gnu::packed]] Image { // of FNSAVE
     uint32_t cw, sw, tw, pointers[4];
@@ -21,6 +43,13 @@ struct [[gnu::packed]] Image { // of FNSAVE
     } st[8];
 };
 static_assert(sizeof(Image) == 108);
+
+// FCMOV, FUCOMI and FCOMI are of the Pentium Pro, FISTTP is of SSE3
+bool host_has(uint32_t op, uint32_t r, bool memory) {
+    if (memory) return r != 1 || !(op & 1u) || op == 0xD9 || (host_features() >> 32 & hw::cpuid::l1_ecx::kSse3) != 0;
+    const bool later = r < 4 ? op == 0xDA || op == 0xDB : r < 7 && r != 4 && (op == 0xDB || op == 0xDF);
+    return !later || (host_features() & hw::cpuid::l1_edx::kCmov) != 0;
+}
 } // namespace
 
 void JitState::x87_to_host() {
@@ -57,7 +86,7 @@ void Lowering::x87_to_host(uint64_t rip, bool retry) {
     Block *const load = _b.block(), *const loaded = _b.block(), *const ready = _b.block();
     _b.br(kept(4, on_host), ready, load);
     _b.bb = load;
-    const Value ok = _b.call(helper(Helper::kX87), {_state, _b.c(static_cast<uint32_t>(JitCalls::X87Part::kToHost) << 16), _b.c(0), _b.c(0), _b.c(0)}, true);
+    const Value ok = x87_part(JitCalls::X87Part::kToHost);
     Block* const miss = _b.block();
     _b.br(ok, loaded, miss, RirBuilder::kAlways);
     _b.bb = miss;
@@ -71,8 +100,8 @@ void Lowering::x87_to_host(uint64_t rip, bool retry) {
 // The guest's instruction itself, with another address of its operand
 bool Lowering::host_x87(const JitInsn& n) {
     const Insn& in = n.in;
-    if (!supports_x87(in)) return false;
     const uint32_t r = in.reg & 7u, rm = in.rm & 7u;
+    if (!supports_x87(in) || !host_has(in.op, r, in.mod != 3)) return false;
     const uint8_t op = static_cast<uint8_t>(in.op), modrm = static_cast<uint8_t>(0xC0u | r << 3 | rm), at_rax = static_cast<uint8_t>(r << 3);
     const size_t cw_off = offsetof(JitState, x87) + offsetof(X87, cw);
     const Value low = _host_x87_slot;
@@ -94,17 +123,21 @@ bool Lowering::host_x87(const JitInsn& n) {
             else store(in.seg, offset(in), 2, v);
             return true;
         }
-        const uint32_t loads = X87::loads(op, r), bytes = loads + X87::stores(op, r), word = bytes < 8 ? bytes : 8u;
+        const uint32_t loads = X87::loads(op, r), bytes = loads + X87::stores(op, r);
         if (const Value host = cached_addr(in, bytes, !loads)) {
             if (!loads) invalidate_cw_mem();
             host_code({op, at_rax}, host);
             return true;
         }
-        const Value first = offset(in), more = bytes == 10 ? _mode64 ? _b.at(first, 8) : _b.sum(first, _b.c(8)) : nullptr;
+        const Value first = offset(in);
+        const auto each_word = [&](auto part) { // part(offset in the guest's memory, address in the slot, bytes)
+            for (uint32_t at = 0, n; at < bytes; at += n) {
+                n = std::min(bytes - at, _b.wide ? 8u : 4u);
+                part(!at ? first : _mode64 ? _b.at(first, at) : _b.sum(first, _b.c(at)), _b.at(low, at), n);
+            }
+        };
         if (loads) {
-            const Value v = load(in.seg, first, word), high = more ? load(in.seg, more, 2) : nullptr;
-            _b.store(word, low, v);
-            if (more) _b.store(2, _b.at(low, 8), high);
+            each_word([&](Value from, Value to, uint32_t n) { _b.store(n, to, load(in.seg, from, n)); });
             host_code({op, at_rax}, low);
             return true;
         }
@@ -114,8 +147,7 @@ bool Lowering::host_x87(const JitInsn& n) {
         if (pops && !plain) host_code({0xDB, 0x38, 0xDB, 0x28}, whole); // FSTP and FLD m80
         host_code({op, static_cast<uint8_t>(plain ? 2u << 3 : at_rax)}, low);
         if (pops && !plain) host_code({0xDB, 0x28}, whole);
-        store(in.seg, first, word, _b.load(word, low));
-        if (more) store(in.seg, more, 2, _b.load(2, _b.at(low, 8)));
+        each_word([&](Value to, Value from, uint32_t n) { store(in.seg, to, n, _b.load(n, from)); });
         if (pops) host_code({0xDD, 0xD8});
         return true;
     }

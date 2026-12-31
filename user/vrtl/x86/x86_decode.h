@@ -37,6 +37,10 @@ struct Insn {
     bool mmx() const { // or one without registers of the kind
         return (op & kOp0F) && !p66 && !rep && (((op & 0xFFu) >= 0x60 && (op & 0xFFu) < 0x80) || (op & 0xFFu) >= 0xD0 || (op & 0xFEu) == 0xC4 || (op & 0xFFu) == 0x2A || (op & 0xFEu) == 0x2C);
     }
+    bool xmm() const { // or one without registers of the kind
+        const uint32_t n = op & 0xFFu;
+        return op >= kOp0F38 || ((op & kOp0F) && ((n & 0xF8u) == 0x10 || (n & 0xF8u) == 0x28 || (n >= 0x50 && n < 0x80) || n == 0xC2 || (n >= 0xC4 && n < 0xC7) || n >= 0xD0));
+    }
     bool touches_x87() const { return (op >= 0xD8 && op <= 0xDF) || (op & kOp0F); }
     bool same_form(const Insn& o) const { // all but the values of these
         Insn n = o;

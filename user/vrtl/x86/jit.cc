@@ -127,10 +127,10 @@ void Jit::exec(const Region& r, JitState& state) {
     void* const arg2 = paged ? static_cast<void*>(state.dispatch)
                              : const_cast<void*>(static_cast<const void*>(state.page_map));
     vrtl_cc_jit_trampoline(&state, arg1, arg2, state.budget, reinterpret_cast<void*>(r.code), mode64 ? 1u : 0u);
-    if (state.x87_on_host) state.x87_from_host();
 #else
     r.code(&state);
 #endif
+    if (kHostX87 && state.x87_on_host) state.x87_from_host();
 }
 
 Flow flow(const Insn& in) {
