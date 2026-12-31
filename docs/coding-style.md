@@ -85,6 +85,8 @@ and the tools of rivr. There is no locale and no other encoding to choose.
 - Other encodings exist only at the boundary to what defines them, and are converted there: UTF-16 of FAT, exFAT, HFS+, UDF, SMB and UEFI,
   code page 437 (`include/abi/cp437.h`) of FAT short names and VGA text. A name that such a volume cannot hold is an error (EINVAL), not a
   name with `?` in it. Names that HFS+ stores decomposed read composed.
+- `lib/encoding` converts the encodings of the web and of files, UTF-16 and those of East Asia among them, for programs that must read
+  them. `scripts/make-encodings.py` makes its tables from the files of the Encoding Standard (`make test-encoding`).
 - Where a font has no glyph, U+FFFD is shown in the columns of the character.
 - `lib/unicode/case.h` maps and folds capital and small letters, `normalize.h` makes the forms C, D, KC and KD, `segments.h` finds the ends of
   words, sentences and lines. They need no memory and pass their output on. For programs with

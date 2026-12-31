@@ -5252,7 +5252,13 @@ else
 	@echo "Unicode data: not compared with its source, UNICODE_SOURCE is not set"
 endif
 
-test: test-access test-calendar test-input test-gl-lists test-glgears test-unicode
+.PHONY: test-encoding
+test-encoding:
+	@mkdir -p build
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -Ilib -Iinclude tests/encoding.cc lib/encoding/encoding.cc -o build/test-encoding
+	@build/test-encoding
+
+test: test-access test-calendar test-input test-gl-lists test-glgears test-unicode test-encoding
 	@bash scripts/test.sh
 
 clean:

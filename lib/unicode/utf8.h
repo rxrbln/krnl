@@ -144,18 +144,20 @@ constexpr size_t ascii_prefix(const char* s, size_t n) {
     return i;
 }
 
-constexpr bool is_valid(const char* s, size_t n) {
+// The bytes at the start that are valid and end with a character
+constexpr size_t valid_prefix(const char* s, size_t n) {
     for (size_t i = 0; i < n;) {
         if (!(static_cast<uint8_t>(s[i]) & 0x80u)) {
             i += ascii_prefix(s + i, n - i);
             continue;
         }
         const Sequence q = sequence(s + i, n - i);
-        if (q.c == kInvalid) return false;
+        if (q.c == kInvalid) return i;
         i += q.bytes;
     }
-    return true;
+    return n;
 }
+constexpr bool is_valid(const char* s, size_t n) { return valid_prefix(s, n) == n; }
 
 // The bytes at the start that are the same in both
 constexpr size_t same_prefix(const char* a, const char* b, size_t n) {
