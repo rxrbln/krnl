@@ -4,11 +4,11 @@
 
 #include "hal/hal.h"
 #include "abi/endian.h"
+#include "../common/ofw_tree.h"
 #include "../common/ppc64_hal.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/ieee1275.h"
-#include "../../common/ofw_claim.h"
 #include "../../common/rtc.h"
 #include "../../common/soft_page_table.h"
 
@@ -208,20 +208,11 @@ void wait_for_interrupt() {
 
 } // namespace
 
-extern "C" void hal_ofw_call(uint32_t* args);
-extern char _kernel_start[];
-
 extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
     // Flatten OpenBIOS's device tree into memory claimed from it before taking over vectors/MMU, and keep it right
     // after the kernel image, where usable memory then starts behind it.
     const uint64_t kern_end = (reinterpret_cast<uint64_t>(_kernel_end) + 0xFFFFFu) & ~0xFFFFFULL;
-    hal::ofw::ClaimedTree tree;
-    if (of_entry) {
-        const hal::ofw::ClaimRange range{0x4000u, 0xfffff000u, reinterpret_cast<uint64_t>(_kernel_start), kern_end};
-        tree = hal::ofw::flatten_claimed<uint32_t>(hal_ofw_call, kern_end, range);
-        if (tree.size && tree.base != kern_end)
-            memmove(reinterpret_cast<void*>(kern_end), reinterpret_cast<const void*>(uintptr_t{tree.base}), tree.size);
-    }
+    const hal::ofw::ClaimedTree tree = of_entry ? hal::ppc64::ofw_tree(kern_end) : hal::ofw::ClaimedTree{};
     uint32_t fdt_size = tree.size;
 
     hal::ppc64::g_state.hooks = {

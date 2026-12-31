@@ -458,6 +458,7 @@ enum ConsoleDevKind : uint32_t {
     kConsoleIngenicMmio    = 12, // Ingenic JZ47xx UART: 16550 with 32-bit registers, reg-shift=2; FCR bit 4 keeps it running
     kConsoleBcmAuxMmio     = 13, // Mini UART of the BCM2835 to BCM2711: as kConsoleDwApbMmio, IER bit 2 lets its interrupts out
     kConsoleBfinUart       = 14, // on-chip UART of an ADSP-BF5xx Blackfin
+    kConsoleHvTerm         = 15, // terminal of a hypervisor, by the kernel: /dev/hvterm
 };
 
 inline constexpr uint32_t kConsoleScreenKeyboard = 1u << 0;

@@ -23,7 +23,7 @@ namespace hal::ofw {
 //   const char* nextprop(int32_t ph, const char* prev, char* scratch);    // kPropNameBuf bytes, nullptr at the end
 //   int32_t getproplen(int32_t ph, const char* name);
 //   int32_t getprop(int32_t ph, const char* name, void* out, uint32_t max_len);
-constexpr size_t kPropNameBuf = 32u; // nextprop buffer, IEEE 1275 6.3.2.4: names have at most 31 characters
+constexpr size_t kPropNameBuf = 64u; // nextprop buffer: at most 31 characters by IEEE 1275 6.3.2.4, but PAPR has longer names
 
 template <typename TreeOps>
 inline uint32_t flatten_tree_to_fdt(uint8_t* buf, size_t cap, TreeOps&& ops) {

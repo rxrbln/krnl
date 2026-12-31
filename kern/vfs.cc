@@ -2102,6 +2102,14 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         g_hal->console_write_screen(text, n);
         return static_cast<int32_t>(n);
     }
+    if (fd.kind == FdKind::kDevHvTerm) {
+        char text[256];
+        size_t n = 0;
+        if (!write_payload(t, sqe, text, sizeof(text), n)) return abi::kErrInval;
+        kern::SpinLockGuard guard(g_klog_lock);
+        g_hal->console_write(text, n);
+        return static_cast<int32_t>(n);
+    }
     if (fd.kind == FdKind::kDevKlog) {
         // Servers log like the kernel does: into the ring and, through its owner, onto the console.
         const bool shm = (sqe.flags & abi::kSqeFlagShm) != 0;
@@ -3494,6 +3502,16 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         }
         return emit_read_result(sqe, out.c_str(), out.size());
+    }
+    if (fd.kind == FdKind::kDevHvTerm) {
+        char text[hal::kConsoleReadMost];
+        if (sqe.len < sizeof(text)) return abi::kErrInval; // what the hypervisor hands out is gone there
+        size_t n = 0;
+        {
+            kern::SpinLockGuard guard(g_klog_lock);
+            n = g_hal->console_read(text);
+        }
+        return n == 0 ? abi::kErrWouldBlock : emit_read_span(sqe, text, n, false);
     }
     if (fd.kind == FdKind::kDevUrandom || fd.kind == FdKind::kDevRandom) {
         if (fd.kind == FdKind::kDevRandom) {

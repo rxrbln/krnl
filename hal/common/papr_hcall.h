@@ -9,7 +9,7 @@
 namespace hal::papr {
 
 inline int64_t hcall(uint64_t op, uint64_t a1 = 0, uint64_t a2 = 0, uint64_t a3 = 0, uint64_t a4 = 0,
-                     uint64_t* out1 = nullptr, uint64_t* out2 = nullptr, uint64_t a5 = 0) {
+                     uint64_t* out1 = nullptr, uint64_t* out2 = nullptr, uint64_t a5 = 0, uint64_t* out3 = nullptr) {
     register uint64_t r3 asm("r3") = op;
     register uint64_t r4 asm("r4") = a1;
     register uint64_t r5 asm("r5") = a2;
@@ -22,6 +22,7 @@ inline int64_t hcall(uint64_t op, uint64_t a1 = 0, uint64_t a2 = 0, uint64_t a3 
                  : "r0", "r9", "r10", "r11", "r12", "cr0", "ctr", "xer", "memory");
     if (out1) *out1 = r4;
     if (out2) *out2 = r5;
+    if (out3) *out3 = r6;
     return static_cast<int64_t>(r3);
 }
 

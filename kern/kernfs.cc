@@ -78,6 +78,7 @@ bool has_acpi() {
     return g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0 || g_boot->acpi_pm1a_cnt != 0 || g_boot->acpi_hpet_base != 0 ||
            g_boot->acpi_rsdp != 0;
 }
+bool has_hv_term() { return g_hal->console_read != nullptr; }
 bool has_iommu() {
     hal::IommuStatus st{};
     return g_hal->iommu_status && g_hal->iommu_status(&st) && st.units > 0;
@@ -98,6 +99,7 @@ constexpr Fixed kDevFiles[] = {
     {"urandom", FdKind::kDevUrandom, kChr | 0666},
     {"klog", FdKind::kDevKlog, kChr | 0600},
     {"kcons", FdKind::kDevKcons, kChr | 0600},
+    {"hvterm", FdKind::kDevHvTerm, kChr | 0600, has_hv_term},
     {"power", FdKind::kDevPower, kChr | 0600},
     {"rtc", FdKind::kDevRtc, kChr | 0644},
     {"ticks", FdKind::kTicks, kReg | 0444},
@@ -587,8 +589,8 @@ uint64_t time_of(const BuiltinEntry& e) {
 }
 
 bool may_open(Task& t, const BuiltinEntry& e, uint32_t flags) {
-    const bool log = e.kind == FdKind::kDevKlog || e.kind == FdKind::kDevKcons;
-    if (t.uid == 0 || (t.caps & kCapSuper) != 0 || (log && (t.caps & kCapConsole) != 0)) return true;
+    const bool console = e.kind == FdKind::kDevKlog || e.kind == FdKind::kDevKcons || e.kind == FdKind::kDevHvTerm;
+    if (t.uid == 0 || (t.caps & kCapSuper) != 0 || (console && (t.caps & kCapConsole) != 0)) return true;
     const uint32_t bits = t.uid == e.uid ? e.mode >> 6 : in_group(t, e.gid) ? e.mode >> 3 : e.mode;
     if ((flags & (abi::kOpenRead | abi::kOpenWrite)) == 0) flags |= abi::kOpenRead;
     return ((flags & abi::kOpenRead) == 0 || (bits & 4u) != 0) && ((flags & abi::kOpenWrite) == 0 || (bits & 2u) != 0);

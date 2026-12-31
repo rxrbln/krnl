@@ -245,6 +245,30 @@ inline bool discover_intc(const FdtView& fdt, DiscoveredIntc& out) {
     return out.found;
 }
 
+// Windows of a PCI host from its 3-cell `ranges` (phys.hi space code in bits [25:24]: 1=I/O, 2=MEM32, 3=MEM64): the first onto
+// I/O space and the largest onto memory, 32-bit memory only with `mem32`
+inline void discover_pci_ranges(const Node& n, DiscoveredEcam& out, bool mem32 = false) {
+    if (!n.has_ranges || !n.ranges_data || n.addr_cells != 3u) return;
+    const uint32_t stride = (n.addr_cells + n.parent_addr_cells + n.size_cells) * 4u;
+    const size_t count = stride ? static_cast<size_t>(n.ranges_len / stride) : 0u;
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t* p = n.ranges_data + i * stride;
+        const uint32_t space = (abi::rd_be32(p) >> 24) & 0x3u;
+        uint64_t child = 0, par = 0, sz = 0;
+        if (!n.get_range(i, child, par, sz) || !sz) continue;
+        const uint64_t cpu_addr = n.translate_addr(par);
+        if (space == 1u && !out.io_size) {
+            out.io_bus = child;
+            out.io_cpu = cpu_addr;
+            out.io_size = sz;
+        } else if ((space == 2u || (space == 3u && !mem32)) && sz > out.mem_size) {
+            out.mem_bus = child;
+            out.mem_cpu = cpu_addr;
+            out.mem_size = sz;
+        }
+    }
+}
+
 inline bool discover_ecam(const FdtView& fdt, DiscoveredEcam& out) {
     out = DiscoveredEcam{};
     fdt.walk([&](const Node& n) {
@@ -260,27 +284,7 @@ inline bool discover_ecam(const FdtView& fdt, DiscoveredEcam& out) {
         out.size = size;
         out.buses = (size >> 20) < 256u ? static_cast<uint32_t>(size >> 20) : 256u;
 
-        // Decode 3-cell PCI `ranges` (phys.hi space code in bits [25:24]: 1=I/O, 2=MEM32, 3=MEM64).
-        if (n.has_ranges && n.ranges_data && n.addr_cells == 3u) {
-            const uint32_t stride = (n.addr_cells + n.parent_addr_cells + n.size_cells) * 4u;
-            const size_t count = stride ? static_cast<size_t>(n.ranges_len / stride) : 0u;
-            for (size_t i = 0; i < count; ++i) {
-                const uint8_t* p = n.ranges_data + i * stride;
-                const uint32_t space = (abi::rd_be32(p) >> 24) & 0x3u;
-                uint64_t child = 0, par = 0, sz = 0;
-                if (!n.get_range(i, child, par, sz) || !sz) continue;
-                const uint64_t cpu_addr = n.translate_addr(par);
-                if (space == 1u && !out.io_size) {
-                    out.io_bus = child;
-                    out.io_cpu = cpu_addr;
-                    out.io_size = sz;
-                } else if ((space == 2u || space == 3u) && sz > out.mem_size) {
-                    out.mem_bus = child;
-                    out.mem_cpu = cpu_addr;
-                    out.mem_size = sz;
-                }
-            }
-        }
+        discover_pci_ranges(n, out);
         out.found = true;
     });
     return out.found;

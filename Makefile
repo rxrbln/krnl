@@ -1815,7 +1815,7 @@ $(LIBCXX_LIB): $(USER_DIR)/libcxx_new.o $(USER_DIR)/libcxx_cxa_abi.o $(USER_DIR)
 	rm -f $@ && $(AR) rcs $@ $^
 
 # Core system servers (srv/), block subsystem (blk/), and networking subsystem (net/).
-SERIAL_DRVS := ns-16550 arm-pl011 zilog-z8530 apple-s5l bfin-uart
+SERIAL_DRVS := ns-16550 arm-pl011 zilog-z8530 apple-s5l bfin-uart hv-term
 SERIAL_DRV_H := serial/drivers/serial_drv.h user/common/mem.h user/common/vec.h
 SERIAL_DRV_OBJS := $(USER_DIR)/serial_probe.o $(SERIAL_DRVS:%=$(USER_DIR)/serial_%.o)
 

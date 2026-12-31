@@ -5,10 +5,15 @@
 #include "hal/hal.h"
 #include "hal/fdt.h"
 #include "abi/endian.h"
+#include "abi/ring.h"
+#include "../common/ofw_tree.h"
 #include "../common/ppc64_hal.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
+#include "../../common/fdt_platform.h"
+#include "../../common/ieee1275.h"
 #include "../../common/papr_nested.h"
+#include "../../common/papr_rtas.h"
 #include "../../common/soft_page_table.h"
 
 extern "C" {
@@ -27,8 +32,10 @@ using hal::ppc64::phys_ptr;
 constexpr uint64_t kHRemove       = 0x04u;
 constexpr uint64_t kHEnter        = 0x08u;
 constexpr uint64_t kHRead         = 0x0Cu;
+constexpr uint64_t kHGetTermChar  = 0x54u;
 constexpr uint64_t kHPutTermChar  = 0x58u;
 constexpr uint64_t kHCede         = 0xE0u;
+constexpr uint64_t kHPutTceIndirect = 0x13Cu;
 constexpr uint64_t kHSetMode      = 0x31Cu;
 
 constexpr int64_t  kHSuccess      = 0;
@@ -55,6 +62,14 @@ void console_write(const char* s, size_t n) {
 }
 
 void console_putc(char c) { console_write(&c, 1); }
+
+size_t console_read(char* out) {
+    static_assert(hal::kConsoleReadMost == 16);
+    uint64_t n = 0, text[2]{};
+    if (hcall(kHGetTermChar, 0, 0, 0, 0, &n, &text[0], 0, &text[1]) != kHSuccess || n > hal::kConsoleReadMost) return 0;
+    for (size_t i = 0; i < n; ++i) out[i] = static_cast<char>(text[i / 8u] >> (56u - i % 8u * 8u));
+    return n;
+}
 
 // QEMU pseries default timebase frequency (overridden by FDT if present).
 uint64_t g_timebase_hz = 512'000'000ULL;
@@ -174,8 +189,21 @@ bool htab_refill(uint64_t va, uint64_t status, bool is_dsi) {
 }
 
 [[noreturn]] void pseries_halt() { for (;;) hcall(kHCede); }
-void shutdown() { hal::ppc64::halt(); }
-void reboot() { hal::ppc64::halt(); }
+
+hal::papr::Rtas g_rtas;
+
+void shutdown() {
+    uint32_t out[1];
+    (void)g_rtas.call(g_rtas.power_off, out, ~0u, ~0u); // no event of the platform turns it on again
+    hal::ppc64::halt();
+}
+void reboot() {
+    uint32_t out[1];
+    (void)g_rtas.call(g_rtas.reboot, out);
+    hal::ppc64::halt();
+}
+uint64_t rtc_unix_secs() { return g_rtas.unix_secs(); }
+void rtc_set_unix_secs(uint64_t secs) { g_rtas.set_unix_secs(secs); }
 
 void wait_for_interrupt() {
     // H_CEDE enables interrupts and returns when one is due. r1 is past the ELFv2 288-byte red zone meanwhile.
@@ -187,8 +215,44 @@ void wait_for_interrupt() {
                  : "memory", "r0", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "ctr", "xer", "cr0");
 }
 
-uint32_t pci_read32(uint8_t, uint8_t, uint8_t, uint16_t) { return 0xFFFFFFFFu; }
-void pci_write32(uint8_t, uint8_t, uint8_t, uint16_t, uint32_t) {}
+// The PCI host bridge of the partition
+struct PciHost {
+    uint64_t unit = 0; // its ID for RTAS, 0 without one
+    hal::fdt::DiscoveredEcam windows{};
+    uint32_t dma_bus = 0; // its DMA window: number, first bus address and size
+    uint64_t dma_base = 0, dma_size = 0;
+
+    void discover(const hal::fdt::Node& n) { // for each node of the tree
+        uint64_t reg = 0, size = 0;
+        if (unit || !n.has_compatible("IBM,Logical_PHB") || !n.get_reg(0, reg, size)) return;
+        unit = reg;
+        hal::fdt::discover_pci_ranges(n, windows, true);
+        uint32_t len = 0;
+        const uint8_t* const w = n.prop("ibm,dma-window", &len);
+        if (w && len >= 20u) dma_bus = abi::rd_be32(w), dma_base = abi::rd_be64(w + 4), dma_size = abi::rd_be64(w + 12);
+    }
+
+    // Devices reach nothing by DMA until the window has entries: each page of RAM at its own address, as far as the window goes.
+    void open_dma(uint64_t ram_end) const {
+        constexpr uint32_t kBatch = 512, kReadWrite = 3;
+        alignas(4096) static uint64_t entries[kBatch];
+        const uint64_t end = dma_base + dma_size < ram_end ? dma_base + dma_size : ram_end;
+        for (uint64_t at = dma_base; at < end;) {
+            uint32_t n = 0;
+            for (; n < kBatch && at + n * 4096u < end; ++n) entries[n] = abi::cpu_to_be64((at + n * 4096u) | kReadWrite);
+            if (hcall(kHPutTceIndirect, dma_bus, at, reinterpret_cast<uintptr_t>(entries), n) != kHSuccess) return;
+            at += n * 4096u;
+        }
+    }
+};
+PciHost g_pci;
+
+uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
+    return g_pci.unit ? g_rtas.pci_read32(g_pci.unit, bus, slot, func, offset) : 0xFFFFFFFFu;
+}
+void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t value) {
+    if (g_pci.unit) g_rtas.pci_write32(g_pci.unit, bus, slot, func, offset, value);
+}
 
 // --- Virtual machines (nested PAPR) ---
 
@@ -238,7 +302,15 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
 
 } // namespace
 
-extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
+// dtb_pa: a flattened device tree if no Open Firmware (of_entry) started the kernel
+extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa, uint64_t of_entry) {
+    uint64_t kern_end = (reinterpret_cast<uint64_t>(_kernel_end) + 0xFFFFFu) & ~0xFFFFFULL;
+    if (of_entry) {
+        const hal::ofw::ClaimedTree tree = hal::ppc64::ofw_tree(kern_end);
+        dtb_pa = tree.size ? kern_end : 0;
+        kern_end += (uint64_t{tree.size} + 4095u) & ~4095ULL;
+    }
+
     // Set hypervisor exception endianness (ILE=1 for ppc64le, ILE=0 for ppc64 BE) and AIL=0.
     hcall(kHSetMode, 0, 2, 0, 0); // AIL = 0 (vectors at 0x0000)
 #ifdef __LITTLE_ENDIAN__
@@ -272,6 +344,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
             hal::fdt::copy_bootargs(fdt, g_cmdline, sizeof(g_cmdline));
             (void)hal::fdt::find_memory(fdt, 0, 64ULL << 20, ram_end);
             fdt.walk([&](const hal::fdt::Node& n) {
+                g_rtas.discover(n);
+                g_pci.discover(n);
                 if (n.device_type && hal::fdt::detail::str_eq(n.device_type, "cpu")) {
                     g_timebase_hz = n.prop_u32("timebase-frequency", static_cast<uint32_t>(g_timebase_hz));
                     uint32_t len = 0;
@@ -284,7 +358,6 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
         }
     }
 
-    const uint64_t kern_end = (reinterpret_cast<uint64_t>(_kernel_end) + 0xFFFFFu) & ~0xFFFFFULL;
     const uint64_t usable_base = (kern_end > 0x02000000ULL) ? kern_end : 0x02000000ULL;
     // Keep the top 16 MiB clear of the FDT / SLOF / RTAS area.
     const uint64_t usable_end = (ram_end > usable_base + (32ULL << 20)) ? (ram_end - (16ULL << 20)) : ram_end;
@@ -297,6 +370,12 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
+    hal::PhysAddr blk_phys = 0, net_phys = 0;
+    if (g_pci.unit) {
+        g_pci.open_dma(ram_end);
+        hal::ieee1275::probe_legacy_virtio(pci_read32, pci_write32, 0, g_pci.windows.io_cpu - g_pci.windows.io_bus, &blk_phys, &net_phys);
+    }
+
     g_nested.millisecond = g_timebase_hz / 1000u;
     g_nested.probe();
 
@@ -304,6 +383,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
         .console_putc = console_putc,
         .console_write = console_write,
         .console_write_screen = nullptr,
+        .console_read = console_read,
         .timer_now = hal::ppc64::timer_now,
         .timer_set_next = hal::ppc64::timer_set_next,
         .register_callbacks = register_callbacks,
@@ -340,6 +420,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
         .shutdown = shutdown,
         .reboot = reboot,
         .aspace_query_page = aspace_query_page,
+        .rtc_unix_secs = g_rtas.get_time ? rtc_unix_secs : nullptr,
+        .rtc_set_unix_secs = g_rtas.set_time ? rtc_set_unix_secs : nullptr,
         .wait_for_interrupt = wait_for_interrupt,
         .vm_query = vm_query_op,
         .vm_create = vm_create_op,
@@ -367,13 +449,13 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
         .module_count = mod_count,
         .cpu_count = 1,
         .idle_ticks = true,
-        .console_kind = 0, // HAL console (PAPR vterm)
+        .console_kind = abi::kConsoleHvTerm,
         .console_io_port = 0,
         .console_irq = 0,
         .reserved_pad = 0,
         .console_phys = 0,
-        .blk_mmio_phys = 0,
-        .net_mmio_phys = 0,
+        .blk_mmio_phys = blk_phys,
+        .net_mmio_phys = net_phys,
         .blk_io_port = 0,
         .net_io_port = 0,
         .blk_irq = 0,
@@ -384,7 +466,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
         .arch_name = "ppc64",
 #endif
         .platform_name = "pseries",
-        .pci_io_phys = 0,
+        .pci_io_phys = g_pci.windows.io_cpu - g_pci.windows.io_bus,
+        .pci_mem_phys = g_pci.windows.mem_cpu - g_pci.windows.mem_bus,
         .call_frame = 32, // back chain, CR, link register and TOC
         .cmdline = g_cmdline,
     };

@@ -317,6 +317,7 @@ enum class FdKind : uint8_t {
     kEventSet      = 53, // Persistent epoll-style event set (EventSet)
     kProcSchedStat = 54, // Per-CPU scheduler runqueue & work-stealing metrics
     kProcFdInfo    = 55, // NUL-separated descriptor numbers and paths
+    kDevHvTerm     = 56, // Virtual /dev/hvterm (terminal of the hypervisor, for the console server)
 };
 
 struct PciDevice {

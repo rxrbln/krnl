@@ -10,7 +10,7 @@
 namespace serial {
 namespace {
 
-SerialDev* probe_console(const abi::ConsoleDevInfo& c) {
+SerialDev* probe_console(abi::IoRing& ring, const abi::ConsoleDevInfo& c) {
     const auto base = static_cast<uintptr_t>(c.mmio_va);
     switch (c.kind) {
     case abi::kConsole16550Mmio:      return probe_ns16550_mmio(base, c.irq, {});
@@ -28,6 +28,7 @@ SerialDev* probe_console(const abi::ConsoleDevInfo& c) {
     case abi::kConsoleZ8530Stride4:   return probe_zilog_z8530(base, c.irq, 0, 4);
     case abi::kConsoleAppleS5lMmio:   return probe_apple_s5l(base, c.irq);
     case abi::kConsoleBfinUart:       return probe_bfin_uart(base, c.irq);
+    case abi::kConsoleHvTerm:         return probe_hv_term(ring);
     default:                          return nullptr;
     }
 }
@@ -35,7 +36,7 @@ SerialDev* probe_console(const abi::ConsoleDevInfo& c) {
 } // namespace
 
 bool probe_ports(abi::IoRing& ring, const abi::ConsoleDevInfo& console, usr::Vec<SerialDev*>& ports) {
-    if (!ports.push(probe_console(console))) return false;
+    if (!ports.push(probe_console(ring, console))) return false;
     // A PC has up to four ports at fixed addresses; each keeps its number whichever is the console.
     if (console.kind == abi::kConsoleCom1Io) {
         for (uint32_t i = 1; i < kNs16550PcPorts; ++i) {

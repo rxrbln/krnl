@@ -69,6 +69,7 @@ SerialDev* probe_arm_pl011(uintptr_t base, uint32_t irq);
 SerialDev* probe_zilog_z8530(uintptr_t base, uint32_t irq, uint32_t ctrl, uint32_t data);
 SerialDev* probe_apple_s5l(uintptr_t base, uint32_t irq);
 SerialDev* probe_bfin_uart(uintptr_t base, uint32_t irq);
+SerialDev* probe_hv_term(abi::IoRing& ring); // keeps the ring
 
 // The ports of the machine: [0] is the console the kernel reported, null if it has none; further entries may be null too.
 bool probe_ports(abi::IoRing& ring, const abi::ConsoleDevInfo& console, usr::Vec<SerialDev*>& ports);

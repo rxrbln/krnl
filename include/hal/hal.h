@@ -419,6 +419,8 @@ struct CpuPower {
 };
 
 // Direct-call operations table exported by the same-privilege HAL.
+inline constexpr size_t kConsoleReadMost = 16;
+
 struct HalOps {
     void (*console_putc)(char c);
     void (*console_write)(const char* str, size_t len);
@@ -427,6 +429,8 @@ struct HalOps {
     void (*console_write_screen)(const char* str, size_t len);
     // Called when userspace maps the firmware framebuffer. Null for independent console surfaces.
     void (*console_release_screen)() = nullptr;
+    // Received bytes, at most kConsoleReadMost, of a terminal that only the kernel reaches, as that of a hypervisor
+    size_t (*console_read)(char* out) = nullptr;
     uint64_t (*timer_now)();
     // What timer_now reads, and why not something better; can change while running, the time does not jump then.
     const char* (*clock_source)() = nullptr;
