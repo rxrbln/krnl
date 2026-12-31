@@ -331,9 +331,12 @@ struct Picture {
     }
 };
 
-class Decoder {
+// Bool is BoolDecoder, or the stream generator of tests/host/vp9-test
+template<class Bool> class BasicDecoder {
+    friend Bool;
+
 public:
-    Decoder() {
+    BasicDecoder() {
         for (int t = 0; t < 4; ++t)
             for (int k = 0; k < 3; ++k) build_scan(t, k);
         for (int p = 1; p < 256; ++p) {
@@ -732,7 +735,7 @@ private:
     // ------------------------------------------------------------------------
     // Compressed header, section 6.3
     // ------------------------------------------------------------------------
-    static void diff_update(BoolDecoder& bd, uint8_t& prob) {
+    static void diff_update(Bool& bd, uint8_t& prob) {
         if (!bd.read(252)) return;
         int d;
         if (!bd.read(128)) d = bd.literal(4);
@@ -746,19 +749,19 @@ private:
         prob = static_cast<uint8_t>((m << 1) <= 255 ? 1 + inv_recenter_nonneg(v, m)
                                                     : 255 - inv_recenter_nonneg(v, 254 - m));
     }
-    template<size_t N> static void diff_update(BoolDecoder& bd, uint8_t (&p)[N]) { for (uint8_t& v : p) diff_update(bd, v); }
-    template<size_t M, size_t N> static void diff_update(BoolDecoder& bd, uint8_t (&p)[M][N]) {
+    template<size_t N> static void diff_update(Bool& bd, uint8_t (&p)[N]) { for (uint8_t& v : p) diff_update(bd, v); }
+    template<size_t M, size_t N> static void diff_update(Bool& bd, uint8_t (&p)[M][N]) {
         for (auto& r : p) diff_update(bd, r);
     }
-    static void update_mv(BoolDecoder& bd, uint8_t& prob) {
+    static void update_mv(Bool& bd, uint8_t& prob) {
         if (bd.read(252)) prob = static_cast<uint8_t>((bd.literal(7) << 1) | 1);
     }
-    template<size_t N> static void update_mv(BoolDecoder& bd, uint8_t (&p)[N]) { for (uint8_t& v : p) update_mv(bd, v); }
+    template<size_t N> static void update_mv(Bool& bd, uint8_t (&p)[N]) { for (uint8_t& v : p) update_mv(bd, v); }
 
     bool read_compressed_header(const uint8_t* data, size_t size) {
         probs_ = saved_[context_idx_];
         std::memset(&counts_, 0, sizeof(counts_));
-        BoolDecoder bd;
+        Bool bd;
         if (!bd.init(data, size)) return false;
         tx_mode_ = ONLY_4X4;
         if (!lossless_) {
@@ -803,7 +806,7 @@ private:
         return !bd.overrun();
     }
 
-    void read_reference_mode(BoolDecoder& bd) {
+    void read_reference_mode(Bool& bd) {
         reference_mode_ = SINGLE_REFERENCE;
         const uint8_t* sb = sign_bias_;
         if (sb[GOLDEN_FRAME] != sb[LAST_FRAME] || sb[ALTREF_FRAME] != sb[LAST_FRAME]) {
@@ -1018,13 +1021,13 @@ private:
         };
         uint8_t* sub = b_.sub_modes;
         if (mi_size_ >= BLOCK_8X8) {
-            b_.y_mode = mode(above_ ? above_->sub_modes[2] : DC_PRED, left_ ? left_->sub_modes[1] : DC_PRED);
+            b_.y_mode = mode(above_ ? above_->sub_modes[2] : +DC_PRED, left_ ? left_->sub_modes[1] : +DC_PRED);
             std::memset(sub, b_.y_mode, 4);
         } else {
             for (int y = 0; y < 2; y += h)
                 for (int x = 0; x < 2; x += w) {
-                    const int a = y ? sub[x] : above_ ? above_->sub_modes[2 + x] : DC_PRED;
-                    const int l = x ? sub[y * 2] : left_ ? left_->sub_modes[1 + y * 2] : DC_PRED;
+                    const int a = y ? sub[x] : above_ ? above_->sub_modes[2 + x] : +DC_PRED;
+                    const int l = x ? sub[y * 2] : left_ ? left_->sub_modes[1 + y * 2] : +DC_PRED;
                     set_sub_mode(y, x, h, w, mode(a, l));
                 }
             b_.y_mode = sub[3];
@@ -1594,7 +1597,7 @@ private:
         const uint16_t *pos = scan.pos, *near = scan.near.data(), *at = scan.at.data();
         const int count = 16 << (2 * tx), half = tx == TX_32X32;
         const int16_t* quant = quant_[b_.segment][uv];
-        BoolDecoder bd = bd_; // a local copy stays in registers
+        Bool bd = bd_; // a local copy stays in registers
         uint8_t cache[1024];
         bool check = true;
         int c = 0;
@@ -1630,7 +1633,7 @@ private:
     }
 
     // The part of token_tree below TWO_TOKEN
-    int read_large_token(BoolDecoder& bd, const uint8_t* p, int& energy) const {
+    int read_large_token(Bool& bd, const uint8_t* p, int& energy) const {
         const auto extra = [&](int cat, int n, int base) {
             int v = 0;
             for (int i = 0; i < n; ++i) v = 2 * v + bd.read(tab::cat_probs[cat][i]);
@@ -1924,7 +1927,7 @@ private:
     std::vector<uint8_t> above_nonzero_[3], above_partition_, above_seg_pred_;
 
     // The current tile and block
-    BoolDecoder bd_;
+    Bool bd_;
     int tile_col_start_ = 0, tile_col_end_ = 0;
     uint8_t left_nonzero_[3][16] = {}, left_partition_[8] = {}, left_seg_pred_[8] = {};
     int mi_row_ = 0, mi_col_ = 0, mi_size_ = 0, bw8_ = 0, bh8_ = 0;
@@ -1943,6 +1946,7 @@ private:
     std::vector<uint8_t> edge_;
     std::vector<uint16_t> scaled_;
 };
+using Decoder = BasicDecoder<BoolDecoder>;
 
 } // namespace vp9_detail
 
