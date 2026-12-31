@@ -7,11 +7,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "hw/memwords.h"
+
 namespace usr::memops {
 
-// Word of any alignment and type; strict alignment targets load and store it by bytes
-using Word [[gnu::may_alias, gnu::aligned(1)]] = uintptr_t;
-constexpr size_t kW = sizeof(uintptr_t);
+using memwords::compare;
+using memwords::copy_down;
 
 inline void copy_up(void* dst, const void* src, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
@@ -65,37 +66,12 @@ inline void copy_up(void* dst, const void* src, size_t n) {
             n &= 63u;
         }
     }
-    size_t dwords = n >> 2;
-    if (dwords) {
-        asm volatile("rep movsl" : "+D"(d), "+S"(s), "+c"(dwords) : : "memory");
-        n &= 3u;
-    }
-    while (n--) *d++ = *s++;
-#elif defined(__x86_64__)
-    if (n >= 64u) {
-        size_t qwords = n >> 3;
-        asm volatile("rep movsq" : "+D"(d), "+S"(s), "+c"(qwords) : : "memory");
-        n &= 7u;
-    } else {
-        for (; n >= kW; n -= kW, d += kW, s += kW) *reinterpret_cast<Word*>(d) = *reinterpret_cast<const Word*>(s);
-    }
-    while (n--) *d++ = *s++;
-#else
-    for (; n >= kW; n -= kW, d += kW, s += kW) *reinterpret_cast<Word*>(d) = *reinterpret_cast<const Word*>(s);
-    while (n--) *d++ = *s++;
 #endif
-}
-
-inline void copy_down(void* dst, const void* src, size_t n) {
-    auto* d = static_cast<uint8_t*>(dst) + n;
-    const auto* s = static_cast<const uint8_t*>(src) + n;
-    for (; n >= kW; n -= kW) d -= kW, s -= kW, *reinterpret_cast<Word*>(d) = *reinterpret_cast<const Word*>(s);
-    while (n--) *--d = *--s;
+    memwords::copy_up(d, s, n);
 }
 
 inline void fill(void* dst, uint8_t v, size_t n) {
     auto* d = static_cast<uint8_t*>(dst);
-    const uintptr_t w = ~uintptr_t{0} / 0xffu * v; // v in every byte
 #if defined(__i386__)
     if (n >= 64u) {
         static uint8_t s_mmx = 0;
@@ -115,7 +91,7 @@ inline void fill(void* dst, uint8_t v, size_t n) {
         }
         if (s_mmx >= 2u) {
             size_t chunks = n >> 6;
-            const uint32_t w32 = static_cast<uint32_t>(w);
+            const uint32_t w32 = 0x01010101u * v;
             asm volatile(
                 "movd %2, %%mm0\n\t"
                 "punpckldq %%mm0, %%mm0\n\t"
@@ -139,34 +115,8 @@ inline void fill(void* dst, uint8_t v, size_t n) {
             n &= 63u;
         }
     }
-    size_t dwords = n >> 2;
-    if (dwords) {
-        asm volatile("rep stosl" : "+D"(d), "+c"(dwords) : "a"(w) : "memory");
-        n &= 3u;
-    }
-    while (n--) *d++ = v;
-#elif defined(__x86_64__)
-    if (n >= 64u) {
-        size_t qwords = n >> 3;
-        asm volatile("rep stosq" : "+D"(d), "+c"(qwords) : "a"(w) : "memory");
-        n &= 7u;
-    } else {
-        for (; n >= kW; n -= kW, d += kW) *reinterpret_cast<Word*>(d) = w;
-    }
-    while (n--) *d++ = v;
-#else
-    for (; n >= kW; n -= kW, d += kW) *reinterpret_cast<Word*>(d) = w;
-    while (n--) *d++ = v;
 #endif
-}
-
-inline int compare(const void* a, const void* b, size_t n) {
-    const auto* x = static_cast<const uint8_t*>(a);
-    const auto* y = static_cast<const uint8_t*>(b);
-    for (; n >= kW && *reinterpret_cast<const Word*>(x) == *reinterpret_cast<const Word*>(y); n -= kW) x += kW, y += kW;
-    for (; n; --n, ++x, ++y)
-        if (*x != *y) return static_cast<int>(*x) - static_cast<int>(*y);
-    return 0;
+    memwords::fill(d, v, n);
 }
 
 } // namespace usr::memops

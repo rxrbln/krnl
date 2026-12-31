@@ -1698,7 +1698,7 @@ $(USER_DIR)/libusr_sparc32_atomic.o: user/libusr/sparc32_atomic.cc user/libusr/w
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 endif
 
-$(USER_DIR)/libusr_mem.o: user/libusr/mem.cc user/common/memops.h
+$(USER_DIR)/libusr_mem.o: user/libusr/mem.cc user/common/memops.h include/hw/memwords.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 
@@ -1726,7 +1726,7 @@ $(USER_DIR)/libdbg_symbols.o: user/libdbg/symbols.cc user/libdbg/symbols.h user/
 $(DBG_LIB): $(USER_DIR)/libdbg.o $(USER_DIR)/libdbg_symbols.o
 	rm -f $@ && $(AR) rcs $@ $^
 
-$(USER_DIR)/libc.o: user/libc/libc.cc include/libc/sys/uio.h include/libc/sys/types.h include/libc/limits.h user/common/session.h include/libc/setjmp.h user/common/env_text.h user/common/file_position.h user/common/memops.h user/common/tlsf.h user/libc/fltconv.h user/libc/internal.h user/libc/lock.h include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+$(USER_DIR)/libc.o: user/libc/libc.cc include/libc/sys/uio.h include/libc/sys/types.h include/libc/limits.h user/common/session.h include/libc/setjmp.h user/common/env_text.h user/common/file_position.h user/common/memops.h include/hw/memwords.h user/common/tlsf.h user/libc/fltconv.h user/libc/internal.h user/libc/lock.h include/libc/unistd.h include/libc/fcntl.h include/libc/sys/wait.h include/libc/string.h include/libc/stdlib.h include/libc/stdio.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
@@ -1824,7 +1824,7 @@ $(USER_DIR)/serial_probe.o: serial/drivers/probe.cc $(SERIAL_DRV_H) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iserial -c $< -o $@
 
-$(USER_DIR)/cons-srv.elf: srv/cons-srv/main.cc $(SERIAL_DRV_OBJS) $(SERIAL_DRV_H) user/common/open_files.h include/abi/tty.h user/common/memops.h user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h user/common/terminal_input.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/cons-srv.elf: srv/cons-srv/main.cc $(SERIAL_DRV_OBJS) $(SERIAL_DRV_H) user/common/open_files.h include/abi/tty.h user/common/memops.h include/hw/memwords.h user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h user/common/terminal_input.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iserial -c srv/cons-srv/main.cc -o $(USER_DIR)/cons-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/cons-srv.o $(SERIAL_DRV_OBJS) $(USER_LIB)
@@ -2546,7 +2546,7 @@ $(PIC_DIR)/libc_%.o: user/libc/%.cc $(LIBC_HDRS) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(PIC_DIR)/libusr_mem.o: user/libusr/mem.cc user/common/memops.h
+$(PIC_DIR)/libusr_mem.o: user/libusr/mem.cc user/common/memops.h include/hw/memwords.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
 
@@ -3453,7 +3453,7 @@ $(USER_DIR)/usb_serial_chips.o: serial/drivers/usb-serial/chips.cc $(USB_SERIAL_
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iserial -Iusb -c $< -o $@
 
-$(USER_DIR)/usb-serial-srv.elf: serial/usb-serial-srv/main.cc $(USB_SERIAL_OBJS) $(USB_CLIENT_OBJS) $(USB_SERIAL_HDRS) include/abi/tty.h user/common/klog.h user/common/memops.h user/common/ready_files.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/usb-serial-srv.elf: serial/usb-serial-srv/main.cc $(USB_SERIAL_OBJS) $(USB_CLIENT_OBJS) $(USB_SERIAL_HDRS) include/abi/tty.h user/common/klog.h user/common/memops.h include/hw/memwords.h user/common/ready_files.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iserial -Iusb -c serial/usb-serial-srv/main.cc -o $(USER_DIR)/usb-serial-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/usb-serial-srv.o $(USB_SERIAL_OBJS) $(USB_CLIENT_OBJS) $(USER_LIB)
