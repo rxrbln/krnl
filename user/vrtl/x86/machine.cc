@@ -529,9 +529,7 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v, uint64_t& now) {
     };
     if (port >= 0x100u) {
         if (Vga::has(port)) {
-            const bool need_now = (in && (port == kVgaStatus || port == kVgaStatus - (kVgaColorFirst - kVgaFirst))) ||
-                                  (!in && (port == kVgaAttrIndex || port == kVgaCrtcData || port == kVgaCrtcData - (kVgaColorFirst - kVgaFirst)));
-            const uint64_t t = need_now ? get_now() : 0;
+            const uint64_t t = _vga.needs_now(port, in) ? get_now() : 0;
             _vga.io(port, in, v, t);
             return true;
         }

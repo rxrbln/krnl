@@ -52,6 +52,14 @@ public:
         return (port == hw::kVgaSeqData && _seq_index == hw::kVgaSeqMemory) ||
                (port == hw::kVgaGcData && _gc_index == hw::kVgaGcMisc);
     }
+    bool needs_now(uint16_t port, bool in) const {
+        if (in) return port == hw::kVgaStatus || port == hw::kVgaStatus - (hw::kVgaColorFirst - hw::kVgaFirst);
+        if (!graphics()) return false;
+        if (port == hw::kVgaAttrIndex) return _attr_data && (_attr_index & 0x1Fu) == hw::kVgaAttrPan;
+        if (port == hw::kVgaCrtcData || port == hw::kVgaCrtcData - (hw::kVgaColorFirst - hw::kVgaFirst))
+            return _crtc_index == hw::kVgaCrtcStartHigh || _crtc_index == hw::kVgaCrtcStartLow || _crtc_index == hw::kVgaCrtcPreset;
+        return false;
+    }
 
     // As a BIOS does: registers, palette and font of a mode; false if there is no such mode. text_lines: 200, 350 or 400
     bool set_mode(uint8_t mode, uint32_t text_lines = 400);

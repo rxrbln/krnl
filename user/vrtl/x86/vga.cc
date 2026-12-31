@@ -53,8 +53,13 @@ void Vga::update_beam() { _beam = beam(), _frame_base = 0, _crtc_latch_frame = 0
 // until the next retrace_start_ns.
 uint64_t Vga::latch_frame(uint64_t now) const {
     const Beam& b = _beam;
-    if (!b.frame_ns || !now) return 0;
-    if (_frame_base == 0 || now < _frame_base) {
+    if (__builtin_expect(!b.frame_ns || !now, 0)) return 0;
+    if (__builtin_expect(_frame_base != 0 && now >= _frame_base, 1)) {
+        const uint64_t d = now - _frame_base;
+        if (__builtin_expect(d < b.frame_ns, 1)) {
+            if (__builtin_expect(d < b.retrace_start_ns || _crtc_latch_frame == _frame_base, 1)) return d;
+        }
+    } else {
         const uint64_t d = now % b.frame_ns;
         _frame_base = now - d;
         _crtc_latch_frame = d >= b.retrace_start_ns ? _frame_base : 0u;
@@ -64,7 +69,7 @@ uint64_t Vga::latch_frame(uint64_t now) const {
     bool crossed_retrace = false;
     if (d >= b.frame_ns) {
         if (_crtc_latch_frame != _frame_base) crossed_retrace = true;
-        if (d < b.frame_ns * 2u) {
+        if (__builtin_expect(d < b.frame_ns * 2u, 1)) {
             _frame_base += b.frame_ns;
             d -= b.frame_ns;
         } else {
