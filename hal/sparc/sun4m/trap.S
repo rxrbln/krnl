@@ -191,7 +191,12 @@ sparc32_win_overflow:
 .Lwof_bad:
     sethi   %hi(g_sparc32_win_fault_va), %g2
     st      %sp, [%g2 + %lo(g_sparc32_win_fault_va)]
+    /* the trap window is the invalid one: RESTORE into it would trap */
+    wr      %g0, %g0, %wim
+    nop; nop; nop
     restore
+    wr      %l3, %g0, %wim
+    nop; nop; nop
     mov     %l7, %g1
     mov     %l6, %g2
     mov     %l5, %g3

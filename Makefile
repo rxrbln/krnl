@@ -967,20 +967,12 @@ HAL_OBJS := \
 
 all: $(TARGET) $(BUILD_DIR)/krnl.bzImage $(BUILD_DIR)/krnl64.elf $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 
-# OVMF holds BOOTX64.EFI three times while it loads it: modules from 512 KiB on are zstd frames there, the HAL unpacks them
+# OVMF holds BOOTX64.EFI three times while it loads it: its large modules are packed
 EFI_HAL_OBJS := $(filter-out $(BUILD_DIR)/hal/boot_mods.o,$(HAL_OBJS)) $(BUILD_DIR)/hal/boot_mods_zst.o
-BOOT_ZST_DIR := $(BUILD_DIR)/boot-zst
 
 $(TARGET): $(EFI_HAL_OBJS) $(KERN_LIB)
 	@mkdir -p $(dir $@)
 	$(LLDLINK) /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref /out:$@ $(EFI_HAL_OBJS) $(KERN_LIB)
-
-$(BUILD_DIR)/hal/boot_mods_zst.o: $(BUILD_DIR)/hal/boot_mods.o
-	@rm -rf $(BOOT_ZST_DIR) && mkdir -p $(BOOT_ZST_DIR)
-	@for f in $(USER_DIR)/boot/*.elf; do \
-		if [ $$(stat -c %s $$f) -ge 524288 ]; then zstd -q -19 --content-size $$f -o $(BOOT_ZST_DIR)/$${f##*/} || exit 1; fi; \
-	done
-	$(AS) $(ASFLAGS) $(BOOT_TOOL_FLAGS) $(RIVR_SHELL_FLAGS) $(HAL_PLATFORM_FLAGS) -I$(BOOT_ZST_DIR) -I$(USER_DIR)/boot -I$(USER_DIR) -Iassets -Wa,-I$(BOOT_ZST_DIR) -Wa,-I$(USER_DIR)/boot -Wa,-I$(USER_DIR) -Wa,-Iassets -c hal/common/boot_mods.S -o $@
 
 $(BUILD_DIR)/hal/bzimage_setup.bin: hal/x86/pc-bios/bzimage_setup.S
 	@mkdir -p $(dir $@)
@@ -1025,6 +1017,11 @@ $(BUILD_DIR)/hal/hal.o: power/cpu/governor.h
 $(BUILD_DIR)/hal/governor.o: power/cpu/governor.cc power/cpu/governor.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -I. -c $< -o $@
+endif
+
+# QEMU's sun4m loads kernels below 8 MiB only: the large modules are packed
+ifeq ($(ARCH),sparc)
+HAL_OBJS := $(patsubst %/boot_mods.o,%/boot_mods_zst.o,$(HAL_OBJS))
 endif
 
 ifneq ($(filter riscv32 mipsel mips,$(ARCH)),)
@@ -5133,6 +5130,15 @@ BOOT_MODS_S := hal/$(if $(filter bfin,$(ARCH)),bfin/,)common/boot_mods.S
 $(BUILD_DIR)/hal/boot_mods.o: $(BOOT_MODS_S) $(BOOT_ELFS) assets/console8x16.psf assets/font8x8.psf $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) $(RIVR_SHELL_FLAGS) $(HAL_PLATFORM_FLAGS) -I$(USER_DIR)/boot -I$(USER_DIR) -Iassets -Wa,-I$(USER_DIR)/boot -Wa,-I$(USER_DIR) -Wa,-Iassets -c $< -o $@
+
+# The same with the modules from 512 KiB on as zstd frames, which the HAL unpacks (hal/common/boot_zstd.h)
+BOOT_ZST_DIR := $(BUILD_DIR)/boot-zst
+$(BUILD_DIR)/hal/boot_mods_zst.o: $(BUILD_DIR)/hal/boot_mods.o
+	@rm -rf $(BOOT_ZST_DIR) && mkdir -p $(BOOT_ZST_DIR)
+	@for f in $(USER_DIR)/boot/*.elf; do \
+		if [ $$(stat -c %s $$f) -ge 524288 ]; then zstd -q -19 --content-size $$f -o $(BOOT_ZST_DIR)/$${f##*/} || exit 1; fi; \
+	done
+	$(AS) $(ASFLAGS) $(BOOT_TOOL_FLAGS) $(RIVR_SHELL_FLAGS) $(HAL_PLATFORM_FLAGS) -I$(BOOT_ZST_DIR) -I$(USER_DIR)/boot -I$(USER_DIR) -Iassets -Wa,-I$(BOOT_ZST_DIR) -Wa,-I$(USER_DIR)/boot -Wa,-I$(USER_DIR) -Wa,-Iassets -c hal/common/boot_mods.S -o $@
 
 ifeq ($(ARCH),m68k)
 $(BUILD_DIR)/hal/trap.o: hal/m68k/common/trap.S

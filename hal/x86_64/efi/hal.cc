@@ -25,7 +25,7 @@
 #include "../../common/x86_pmu.h"
 #include "../../common/boot_mods.h"
 #include "../../common/boot_frames.h"
-#include "../../../user/common/decompress.h"
+#include "../../common/boot_zstd.h"
 #include "../../common/cmdline.h"
 #include "../../common/report.h"
 #include "../../common/x86_clock.h"
@@ -5398,56 +5398,16 @@ uint64_t relocated(EfiHandle image_handle, EfiSystemTable* st, uint64_t fn) {
     return to + (fn - image);
 }
 
-// False if the module is no zstd frame; *size is 0 if the frame has no content size.
-bool zstd_content_size(const uint8_t* p, size_t len, uint64_t* size) {
-    *size = 0;
-    if (len < 6u || (p[0] | p[1] << 8 | p[2] << 16 | static_cast<uint32_t>(p[3]) << 24) != 0xFD2FB528u) return false;
-    const uint8_t fhd = p[4], fcs = fhd >> 6, single = fhd >> 5 & 1u;
-    const size_t at = 5u + (single ? 0u : 1u) + (fhd & 3u ? 1u << ((fhd & 3u) - 1u) : 0u);
-    const size_t bytes = fcs ? 1u << fcs : single;
-    if (!bytes || at + bytes > len) return true;
-    uint64_t v = 0;
-    for (size_t i = 0; i < bytes; ++i) v |= static_cast<uint64_t>(p[at + i]) << (8u * i);
-    *size = bytes == 2u ? v + 256u : v;
-    return true;
-}
+// Pages of the loader's kind, which the kernel keeps
+struct LoaderMemory {
+    EfiSystemTable* st;
 
-// A module that cannot be unpacked is dropped: it is missing, not a broken ELF.
-void unpack_boot_modules(EfiSystemTable* st) {
-    const uint32_t n = hal::fill_boot_modules(g_packed);
-    for (uint32_t i = 0; i < n; ++i) {
-        const char* const name = g_packed[i].name;
-        const uint8_t* const start = g_packed[i].data;
-        const size_t len = g_packed[i].size;
-        hal::BootModule& m = g_unpacked[i];
-        if (const uint32_t first = hal::frame_entry(g_packed, i); first != i) { // an alias shares the copy
-            if (g_unpacked[first].name) m = hal::BootModule{name, g_unpacked[first].data, g_unpacked[first].size};
-            continue;
-        }
-        uint64_t size = 0;
-        if (!zstd_content_size(start, len, &size)) continue;
-        m = hal::BootModule{name, nullptr, 0};
-        const char* why = size == 0 ? "no content size" : size > kIdentityMax ? "too large" : "no memory";
-        if (size != 0 && size <= kIdentityMax) {
-            const uint64_t pages = (size + 4095u) / 4096u;
-            uint64_t to = kIdentityMax - 1u;
-            size_t out = 0;
-            if (st->boot_services->allocate_pages(1 /* below address */, 2 /* loader data */, pages, &to) == 0) {
-                if (usr::decompress_zstd(start, len, reinterpret_cast<uint8_t*>(to), size, &out, true) && out == size) {
-                    m.data = reinterpret_cast<const uint8_t*>(to), m.size = size;
-                    continue;
-                }
-                st->boot_services->free_pages(to, pages);
-                why = "corrupt frame";
-            }
-        }
-        efi_puts(st, "krnl: boot module ");
-        efi_puts(st, name);
-        efi_puts(st, " dropped, cannot unpack it: ");
-        efi_puts(st, why);
-        efi_puts(st, "\n");
+    uintptr_t take(uint64_t size) const {
+        uint64_t to = kIdentityMax - 1u;
+        return size <= kIdentityMax && st->boot_services->allocate_pages(1 /* below address */, 2 /* loader data */, (size + 4095u) / 4096u, &to) == 0 ? to : 0u;
     }
-}
+    void give(uintptr_t at, uint64_t size) const { st->boot_services->free_pages(at, (size + 4095u) / 4096u); }
+};
 
 alignas(16) uint8_t g_boot_stack[65536];
 
@@ -5486,7 +5446,8 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
     } else {
         efi_puts(system_table, "krnl: fb=none\n");
     }
-    unpack_boot_modules(system_table);
+    hal::unpack_boot_modules(g_packed, g_unpacked, hal::fill_boot_modules(g_packed), LoaderMemory{system_table},
+                             [&](const char* text) { efi_puts(system_table, text); });
     probe_acpi_madt(system_table);
     efi_puts(system_table, "krnl: acpi cpus=");
     efi_put_dec(system_table, g_acpi.cpu_count);

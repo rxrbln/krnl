@@ -8,6 +8,7 @@
 #include "abi/ring.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
+#include "../../common/boot_zstd.h"
 #include "../../common/fdt_platform.h"
 #include "../../common/ofw_fdt.h"
 #include "../../common/rtc.h"
@@ -54,7 +55,7 @@ constexpr uint32_t kIntMaskAllBit = 1u << 31;    // Master interrupt disable
 constexpr uint64_t kTimerFreqHz   = 2'000'000ULL; // the system counter counts 500 ns in bits 30:9
 constexpr uint32_t kTimerReached  = 1u << 31;     // it has reached the limit and started again; reading the limit clears this
 constexpr uint32_t kUserVirtBase  = 0x10000000u;
-constexpr uint32_t kKernEnd       = 0x01000000u; // OpenBIOS and the kernel are below
+constexpr uint32_t kKernEnd       = 0x01000000u; // OpenBIOS, the kernel and its unpacked modules are below
 constexpr size_t   kUserVirtSize  = 224u * 1024u * 1024u; // 0x10000000 .. 0x1E000000
 constexpr size_t   kPageSize      = 4096u;
 constexpr uint32_t kMaxContexts   = 255u;
@@ -119,6 +120,7 @@ hal::AspaceRegistry<AspaceRec> g_aspaces;
 hal::MemRegion  g_mem_regions[8]; // a SPARCstation 5 has 8 slots, with holes behind small modules
 uint32_t        g_mem_region_count = 0;
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
+hal::BootModule g_unpacked[hal::kMaxBootModules];
 char g_cmdline[256];
 alignas(8) uint8_t g_ofw_fdt[32768];
 uint32_t g_ofw_fdt_size = 0;
@@ -738,6 +740,19 @@ void trap_dispatch(TrapFrame32* frame) {
     halt();
 }
 
+// Pages between the kernel and the memory for programs. The firmware has done its work by then.
+struct BehindKernel {
+    uintptr_t next = (reinterpret_cast<uintptr_t>(_kernel_end) + kPageSize - 1u) & ~uintptr_t{kPageSize - 1u};
+
+    uintptr_t take(uint64_t size) {
+        if (size > kKernEnd - next) return 0;
+        const uintptr_t at = next;
+        next += (static_cast<uintptr_t>(size) + kPageSize - 1u) & ~uintptr_t{kPageSize - 1u};
+        return at;
+    }
+    void give(uintptr_t at, uint64_t) { next = at; }
+};
+
 } // namespace
 
 extern "C" void hal_trap_dispatch(TrapFrame32* frame) {
@@ -824,6 +839,11 @@ extern "C" [[noreturn]] void hal_main(uint32_t prom_vec) {
     if (g_mem_region_count == 0) add_ram(kKernEnd, 112u << 20); // no device tree: 128 MiB
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
+    hal::unpack_boot_modules(g_boot_modules, g_unpacked, mod_count, BehindKernel{}, [](const char* text) {
+        while (*text) console_putc(*text++);
+    });
+    for (uint32_t i = 0; i < mod_count; ++i)
+        if (g_unpacked[i].name) g_boot_modules[i] = g_unpacked[i];
 
     const hal::HalOps ops{
         .console_putc = console_putc,
