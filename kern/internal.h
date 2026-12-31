@@ -1809,14 +1809,13 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
                          const abi::DynStartInfo* dyn_info = nullptr,
                          hal::VirtAddr* dyn_info_va_out = nullptr);
 bool load_elf_with_interp(const hal::BootInfo& boot, hal::AspaceId aspace,
-                          const uint8_t* elf_data, size_t elf_size,
-                          hal::VirtAddr pie_bias, kern::ElfLoadResult* out,
+                          const kern::ElfFile& file, hal::VirtAddr pie_bias, kern::ElfLoadResult* out,
                           abi::DynStartInfo* dyn_out, bool* has_dyn_out);
 Vma lazy_anon_vma(hal::VirtAddr start, hal::VirtAddr end);
 bool init_task_vm(Task& t, hal::VirtAddr bss_start, hal::VirtAddr bss_end, hal::VirtAddr max_vaddr,
                   hal::VirtAddr stack_lazy_end);
 int32_t spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* name,
-                        const uint8_t* elf_data, size_t elf_size, uint32_t caps,
+                        const kern::ElfFile& file, uint32_t caps,
                         bool is_server, hal::Word entry_arg, const Task* parent,
                         const StrBlock& args, bool reserve_stdio);
 int32_t handle_spawn(Task* caller, const abi::Sqe& sqe);

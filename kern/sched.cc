@@ -1602,13 +1602,12 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
 }
 
 bool load_elf_with_interp(const hal::BootInfo& boot, hal::AspaceId aspace,
-                          const uint8_t* elf_data, size_t elf_size,
-                          hal::VirtAddr pie_bias, kern::ElfLoadResult* out,
+                          const kern::ElfFile& file, hal::VirtAddr pie_bias, kern::ElfLoadResult* out,
                           abi::DynStartInfo* dyn_out, bool* has_dyn_out) {
     *has_dyn_out = false;
     const hal::VirtAddr load_limit = user_mmap_limit();
     const size_t max_elf_vsize = (load_limit > boot.user_vbase) ? static_cast<size_t>(load_limit - boot.user_vbase) : 0u;
-    kern::ElfLoadResult elf = kern::load_elf(*g_hal, g_pmm, aspace, elf_data, elf_size, pie_bias,
+    kern::ElfLoadResult elf = kern::load_elf(*g_hal, g_pmm, aspace, file, pie_bias,
                                              boot.user_vbase, max_elf_vsize);
     out->no_mem = elf.no_mem;
     if (!elf.ok) return false;
@@ -1631,7 +1630,7 @@ bool load_elf_with_interp(const hal::BootInfo& boot, hal::AspaceId aspace,
     const hal::VirtAddr min_interp = boot.user_vbase + 0x200000u;
     if (interp_bias < min_interp) interp_bias = min_interp;
     interp_bias = aslr_interp_bias(boot, interp_bias);
-    kern::ElfLoadResult interp = kern::load_elf(*g_hal, g_pmm, aspace, interp_mod->data, interp_mod->size,
+    kern::ElfLoadResult interp = kern::load_elf(*g_hal, g_pmm, aspace, kern::ElfFile(interp_mod->data, interp_mod->size),
                                                 interp_bias, boot.user_vbase, max_elf_vsize);
     icache_sync_other_cpus();
     if (!interp.ok || interp.has_interp) {
@@ -1711,41 +1710,33 @@ static bool copy_from_own(void* dst, hal::VirtAddr src, size_t len) {
 }
 
 struct DynamicElfStage {
-    hal::PhysAddr pa = 0;
-    size_t pages = 0;
-    uint8_t* data = nullptr;
+    kern::PageArray pages;
+
+    DynamicElfStage() { pages.init(); }
 
     bool alloc_and_copy(hal::VirtAddr user_va, size_t len) {
         if (len < 52) return false;
-        pages = (len + kern::Pmm::kPageSize - 1u) / kern::Pmm::kPageSize;
-        if (pages == 0 || !g_pmm.can_spare(pages)) { pages = 0; return false; }
-        // In flat memory the kernel reaches all pages, and has few of its own
-        pa = g_pmm.alloc_contiguous(pages, g_hal->flat_memory ? kern::PageUse::kUser : kern::PageUse::kKernel);
-        if (pa == 0) { pages = 0; return false; }
-        data = reinterpret_cast<uint8_t*>(kern::PageHeap::direct_base + static_cast<uintptr_t>(pa));
-        if (!copy_from_own(data, user_va, len)) {
-            bool faulted = false;
+        const size_t count = (len - 1u) / kern::Pmm::kPageSize + 1u;
+        if (!g_pmm.can_spare(count) || !pages.reserve(g_pmm, count)) return false;
+        for (size_t at = 0; at < len; at += kern::Pmm::kPageSize) {
+            // In flat memory the kernel reaches all pages, and has few of its own
+            const hal::PhysAddr pa = g_pmm.alloc_page(g_hal->flat_memory ? kern::PageUse::kUser : kern::PageUse::kKernel);
+            if (pa == 0) return false;
+            pages.push(g_pmm, pa, 0, 0);
+            void* const to = reinterpret_cast<void*>(kern::PageHeap::direct_base + static_cast<uintptr_t>(pa));
+            const size_t n = len - at < kern::Pmm::kPageSize ? len - at : kern::Pmm::kPageSize;
+            if (copy_from_own(to, user_va + at, n)) continue;
             {
                 KernLockGuard guard;
                 Task* t = current_task();
-                faulted = (t != nullptr && fault_user_range(t, user_va, len, false));
+                if (!t || !fault_user_range(t, user_va + at, len - at, false)) return false;
             }
-            if (!faulted || !copy_from_own(data, user_va, len)) {
-                release();
-                return false;
-            }
+            if (!copy_from_own(to, user_va + at, n)) return false;
         }
         return true;
     }
 
-    void release() {
-        if (pa != 0 && pages > 0) {
-            g_pmm.free_contiguous(pa, pages);
-            pa = 0;
-            pages = 0;
-            data = nullptr;
-        }
-    }
+    void release() { pages.free_all_and_clear(g_pmm); }
 
     ~DynamicElfStage() { release(); }
 };
@@ -1768,12 +1759,10 @@ void name_from_argv0(char (&name)[32], const StrBlock& args) {
 [[gnu::noinline]] static bool set_sig_uctx_va(uint32_t slot, hal::VirtAddr va);
 
 int32_t spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* name,
-                        const uint8_t* elf_data, size_t elf_size, uint32_t caps,
+                        const kern::ElfFile& file, uint32_t caps,
                         bool is_server, hal::Word entry_arg, const Task* parent,
                         const StrBlock& args, bool reserve_stdio) {
-    if (elf_size < 52 || memcmp(elf_data, "\x7F" "ELF", 4) != 0) {
-        return abi::kErrInval;
-    }
+    if (file.size() < 52 || !file.is_elf()) return abi::kErrInval;
     const bool release_lock = (__atomic_load_n(&g_smp_sched_ready, __ATOMIC_ACQUIRE) != 0u);
     const hal::VirtAddr pie_bias = aslr_pie_bias(boot, task_id);
 
@@ -1787,7 +1776,7 @@ int32_t spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char*
     kern::ElfLoadResult elf{};
     abi::DynStartInfo dyn_info{};
     bool has_dyn = false;
-    const bool loaded = load_elf_with_interp(boot, aspace, elf_data, elf_size, pie_bias, &elf, &dyn_info, &has_dyn);
+    const bool loaded = load_elf_with_interp(boot, aspace, file, pie_bias, &elf, &dyn_info, &has_dyn);
     if (!loaded || !map_vdso_page(aspace)) {
         const bool damaged = !loaded && !elf.no_mem;
         elf.pages.free_all_and_clear(g_pmm);
@@ -1974,7 +1963,7 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     const hal::Word entry_arg = static_cast<hal::Word>(new_id | ((sqe.op_flags & 0xFFu) << 24));
 
     const int32_t rc = from_elf_buf
-        ? spawn_elf_bytes(*g_boot, new_id, name, elf_stage.data, sqe.len, child_caps, spawn_srv, entry_arg, caller, args_blk, true)
+        ? spawn_elf_bytes(*g_boot, new_id, name, kern::ElfFile(elf_stage.pages, sqe.len), child_caps, spawn_srv, entry_arg, caller, args_blk, true)
         : spawn_elf_task(*g_boot, new_id, name, child_caps, spawn_srv, entry_arg, caller, &args_blk);
     elf_stage.release();
     // Restore caller's address space after spawn_elf_task switched aspaces!
@@ -2900,8 +2889,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     __atomic_fetch_add(&p.page_changes, 1u, __ATOMIC_SEQ_CST);
     const bool from_elf_buf = (sqe.op_flags & abi::kSpawnElfBuf) != 0;
     DynamicElfStage elf_stage;
-    const uint8_t* elf_data = nullptr;
-    size_t elf_size = 0;
+    kern::ElfFile file(nullptr, 0);
     char name[32]{};
     if (from_elf_buf) {
         kern_lock_release();
@@ -2911,16 +2899,14 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
         if (!staged) {
             return (sqe.len < 52) ? abi::kErrInval : abi::kErrNoMem;
         }
-        elf_data = elf_stage.data;
-        elf_size = sqe.len;
+        file = kern::ElfFile(elf_stage.pages, sqe.len);
     } else {
         if (sqe.len == 0 || sqe.len >= sizeof(name)) return abi::kErrInval;
         if (!copy_from_user(name, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) return abi::kErrPerm;
         name[sqe.len] = '\0';
         const hal::BootModule* mod = find_module(*g_boot, name);
         if (!mod) return abi::kErrNoEnt;
-        elf_data = mod->data;
-        elf_size = mod->size;
+        file = kern::ElfFile(mod->data, mod->size);
     }
     kern::ByteBuf args_buf{};
     ByteBufGuard args_guard{args_buf};
@@ -2941,7 +2927,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     kern::ElfLoadResult elf{};
     abi::DynStartInfo dyn_info{};
     bool has_dyn = false;
-    const bool loaded = load_elf_with_interp(*g_boot, new_aspace, elf_data, elf_size, pie_bias, &elf, &dyn_info, &has_dyn);
+    const bool loaded = load_elf_with_interp(*g_boot, new_aspace, file, pie_bias, &elf, &dyn_info, &has_dyn);
     if (!loaded || !map_vdso_page(new_aspace)) {
         elf.pages.free_all_and_clear(g_pmm);
         g_hal->aspace_destroy(new_aspace);

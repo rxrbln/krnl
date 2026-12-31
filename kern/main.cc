@@ -1775,7 +1775,7 @@ int32_t spawn_elf_task(const hal::BootInfo& boot, uint32_t id, const char* mod_n
                        const Task* parent, const StrBlock* args) {
     const hal::BootModule* mod = find_module(boot, mod_name);
     if (!mod) return abi::kErrNoEnt;
-    return spawn_elf_bytes(boot, id, mod_name, mod->data, mod->size, caps, is_server, entry_arg, parent,
+    return spawn_elf_bytes(boot, id, mod_name, kern::ElfFile(mod->data, mod->size), caps, is_server, entry_arg, parent,
                            args ? *args : StrBlock{"", 0, false}, false);
 }
 
