@@ -231,10 +231,16 @@ constexpr size_t last_start(const char* s, size_t n) {
     return n != 0 ? n - 1 : 0;
 }
 
+// Whether one of eight bytes is ED, with which each half begins
+constexpr bool has_ed(uint64_t w) {
+    w ^= 0xEDEDEDEDEDEDEDEDu;
+    return ((w - 0x0101010101010101u) & ~w & 0x8080808080808080u) != 0;
+}
+
 // The bytes before the first half, n if there is none
 constexpr size_t find_half(const char* s, size_t n) {
     for (size_t i = 0; i < n; ++i) {
-        while (n - i >= 8 && !(eight(s + i) & 0x8080808080808080u)) i += 8;
+        while (n - i >= 8 && !has_ed(eight(s + i))) i += 8;
         if (i < n && s[i] == '\xED' && (is_half(s + i, n - i, false) || is_half(s + i, n - i, true))) return i;
     }
     return n;
