@@ -1811,6 +1811,7 @@ private:
             e.thresh = l >> 4;
             e.bit_depth = bit_depth_;
         }
+        setup_edges();
         for (int row = 0; row < static_cast<int>(mi_rows_); row += 8)
             for (int col = 0; col < static_cast<int>(mi_cols_); col += 8)
                 for (int plane = 0; plane < 3; ++plane) {
@@ -1819,57 +1820,73 @@ private:
                 }
     }
 
-    // The filter size of one edge at 8x8 luma block (r, c), or -1. edge counts 4 samples of the plane.
-    int edge_filter_size(int plane, bool vertical, int r, int c, int edge, const ModeInfo& m) const {
-        const int sx = plane ? ss_x_ : 0, sy = plane ? ss_y_ : 0, sub = vertical ? sx : sy;
-        const int cols = static_cast<int>(mi_cols_), rows = static_cast<int>(mi_rows_);
-        const int tx = plane ? uv_tx_size(m.size, m.tx_size) : m.tx_size;
-        const int sb_size = sub ? std::max<int>(BLOCK_16X16, m.size) : m.size;
-        const int pos = edge * (4 << sub); // luma samples from the edge of the superblock
-        const int block = 8 * (vertical ? tab::num_8x8_blocks_wide_lookup[sb_size] : tab::num_8x8_blocks_high_lookup[sb_size]);
-        if (pos % block != 0) {
-            bool tx_edge = (edge & ((1 << tx) - 1)) == 0;
-            if (!vertical && sx && (cols & 1) && (edge & 1) && c + 1 >= cols) tx_edge = false;
-            if (!tx_edge || (m.skip && m.ref[0] > INTRA_FRAME)) return -1;
-        }
-        int size = tx == TX_4X4 && (edge & 7) == 0 ? TX_8X8 : std::min<int>(TX_16X16, tx);
-        if (size == TX_16X16 && sub && (vertical ? c == cols - 1 : r == rows - 1)) size = TX_8X8;
-        return size;
+    // The filter sizes of all 16 edges of a superblock for each kind of block, 2 bits each, 3: not filtered.
+    // An edge counts 4 samples of the plane.
+    void setup_edges() {
+        for (int plane = 0; plane < 2; ++plane)
+            for (int vertical = 0; vertical < 2; ++vertical) {
+                const int sub = plane ? (vertical ? ss_x_ : ss_y_) : 0;
+                for (int size = 0; size < BLOCK_SIZES; ++size)
+                    for (int tx_size = 0; tx_size < 4; ++tx_size) {
+                        uint32_t all = 0, skipped = 0;
+                        if (tx_size <= tab::max_txsize_lookup[size] &&
+                            (size < BLOCK_8X8 || tab::ss_size_lookup[size][ss_x_][ss_y_] < BLOCK_SIZES)) {
+                            const int tx = plane ? uv_tx_size(size, tx_size) : tx_size;
+                            const int sb_size = sub ? std::max<int>(BLOCK_16X16, size) : size;
+                            const int block = 8 * (vertical ? tab::num_8x8_blocks_wide_lookup[sb_size]
+                                                            : tab::num_8x8_blocks_high_lookup[sb_size]);
+                            for (int edge = 15; edge >= 0; --edge) {
+                                const bool block_edge = edge * (4 << sub) % block == 0;
+                                const uint32_t f = tx == TX_4X4 && (edge & 7) == 0 ? TX_8X8 : std::min<int>(TX_16X16, tx);
+                                all = all << 2 | (block_edge || (edge & ((1 << tx) - 1)) == 0 ? f : 3);
+                                skipped = skipped << 2 | (block_edge ? f : 3);
+                            }
+                        }
+                        edges_[plane][vertical][size][tx_size][0] = all;
+                        edges_[plane][vertical][size][tx_size][1] = skipped;
+                    }
+            }
     }
 
+    // All edges of one direction. Lines across the edges are independent of each other, so that both edges
+    // of a unit of 8 samples can be handled together, as long as the units follow in the order of the picture.
     template<class Px> void filter_superblock(int plane, bool vertical, int row, int col) {
         const int sx = plane ? ss_x_ : 0, sy = plane ? ss_y_ : 0;
-        const int sub = vertical ? sx : sy, along = vertical ? sy : sx;
-        const int rows = static_cast<int>(mi_rows_), cols = static_cast<int>(mi_cols_);
-        const int units = std::min(8, vertical ? rows - row : cols - col);
-        const int edges = std::min(16 >> sub, vertical ? ((cols - col) * 2 + sub) >> sub : ((rows - row) * 2 + sub) >> sub);
+        const int w = std::min(8, static_cast<int>(mi_cols_) - col), h = std::min(8, static_cast<int>(mi_rows_) - row);
         const ptrdiff_t stride = cur_->stride[plane];
         Px* base = cur_->plane<Px>(plane) + ((row * 8) >> sy) * stride + ((col * 8) >> sx);
-        for (int edge = (vertical ? col : row) == 0 ? 1 : 0; edge < edges; ++edge) {
-            const int across = (edge << sub) >> 1; // 8x8 luma blocks
-            for (int u = 0; u < units; u += 1 + along) {
-                const int r = row + (vertical ? u : across), c = col + (vertical ? across : u);
-                const ModeInfo& m = mode_info((r >> sy) << sy, (c >> sx) << sx);
-                if (!m.level) continue;
-                // With subsampling two luma blocks share 8 samples, and the second may be handled differently
-                int size = edge_filter_size(plane, vertical, r, c, edge, m), count = 8, skip = 0;
-                if (along) {
-                    const bool second = u + 1 < units;
-                    const int size2 = second ? edge_filter_size(plane, vertical, r + vertical, c + !vertical, edge, m) : -1;
-                    if (size < 0) {
-                        size = size2;
-                        skip = 4;
-                    }
-                    if (size < 0) continue;
-                    if (skip || size2 < 0) count = 4;
-                } else if (size < 0) {
-                    continue;
+        const auto& kinds = edges_[plane > 0][vertical];
+        const int first = (vertical ? col : row) == 0; // no filter at the edge of the picture
+        for (int y = 0; y < h; y += 1 + sy) {
+            const ModeInfo* m = &mode_info(row + y, col);
+            for (int x = 0; x < w; x += 1 + sx) {
+                const ModeInfo& b = m[x];
+                const int unit = (vertical ? x >> sx : y >> sy) * 2;
+                const uint32_t kind = kinds[b.size][b.tx_size][b.skip && b.ref[0] > INTRA_FRAME] >> (2 * unit);
+                if ((kind & 15) == 15 || !b.level) continue;
+                Px* p = base + ((y * 8) >> sy) * stride + ((x * 8) >> sx);
+                for (int k = unit == 0 ? first : 0; k < 2; ++k) {
+                    const int size = (kind >> (2 * k)) & 3;
+                    if (size == 3) continue;
+                    Px* q = p + (vertical ? 4 * k : 4 * k * stride);
+                    if (plane == 0) filter_edge_samples(q, stride, vertical, size, limits_[b.level], 8);
+                    else filter_chroma_edge(q, stride, vertical, size, k, row + y, col + x, b.level);
                 }
-                const int at = ((u * 8) >> along) + skip;
-                Px* p = base + (vertical ? at * stride + edge * 4 : edge * 4 * stride + at);
-                filter_edge_samples(p, stride, vertical, size, limits_[m.level], count);
             }
         }
+    }
+
+    // With subsampling the 8 samples belong to two luma blocks, which may be handled differently at the
+    // right and lower edge of the picture
+    template<class Px> void filter_chroma_edge(Px* p, ptrdiff_t stride, bool vertical, int size, int k, int r, int c, int level) {
+        const int sub = vertical ? ss_x_ : ss_y_, along = vertical ? ss_y_ : ss_x_;
+        const int last_r = static_cast<int>(mi_rows_) - 1, last_c = static_cast<int>(mi_cols_) - 1;
+        if (vertical ? c + (k & sub) > last_c : r + (k & sub) > last_r) return;
+        if (size == TX_16X16 && sub && (vertical ? c == last_c : r == last_r)) size = TX_8X8;
+        // Section 8.8.2: no filter inside of the last 8 samples if only one luma block is left there
+        if (!vertical && ss_x_ && k && c == last_c) return;
+        const int count = along && (vertical ? r == last_r : c == last_c) ? 4 : 8;
+        filter_edge_samples(p, stride, vertical, size, limits_[level], count);
     }
 
     // ------------------------------------------------------------------------
@@ -1922,6 +1939,7 @@ private:
     int16_t quant_[8][2][2] = {};
     uint8_t filter_level_[8][4][2] = {};
     EdgeLimits limits_[64] = {};
+    uint32_t edges_[2][2][BLOCK_SIZES][4][2] = {}; // luma or chroma, vertical, block and transform size, skipped
     std::vector<ModeInfo> mi_;
     std::vector<uint8_t> cur_segments_;
     std::vector<uint8_t> above_nonzero_[3], above_partition_, above_seg_pred_;

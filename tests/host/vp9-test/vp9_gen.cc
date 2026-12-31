@@ -288,7 +288,7 @@ struct Generator {
     Bytes frame(bool key, bool show, bool resize) {
         for (int tries = 0;;) {
             const Size old = size;
-            if (key && resize) size = random_size();
+            if (key && (resize || tries > 40)) size = random_size();
             BitWriter w;
             const uint32_t refresh = header(w, key, show, resize);
             BitWriter f = w;
@@ -368,7 +368,7 @@ int main(int argc, char** argv) {
 
     std::vector<Bytes> packets;
     const int count = 6 + pick(12), resize_percent = chance(50) ? 0 : 25;
-    const Size first = g->size;
+    Size first = g->size;
     for (int n = 0; n < count; ++n) {
         std::vector<Bytes> frames;
         g->packet = packets.size();
@@ -379,6 +379,7 @@ int main(int argc, char** argv) {
                 frames.push_back(g->frame(chance(5), false, chance(resize_percent)));
             frames.push_back(g->frame(n == 0 || chance(4), true, n && chance(resize_percent)));
         }
+        if (n == 0) first = g->size;
         Bytes p;
         for (const Bytes& f : frames) p.insert(p.end(), f.begin(), f.end());
         if (frames.size() > 1) {
