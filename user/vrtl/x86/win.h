@@ -196,6 +196,7 @@ public:
         uint32_t hinstance = 0;
         uint32_t hbrush = 0;
         uint16_t atom = 0;
+        uint16_t window_extra = 0;
     };
     struct WinWnd {
         uint32_t owner_tid = 0;
@@ -210,6 +211,8 @@ public:
         uint32_t parent = 0;
         uint32_t ctrl_id = 0;
         uint32_t hinstance = 0;
+        uint16_t edit_font = 0;
+        uint16_t edit_limit = 32767;
         uint8_t  extra[64]{};
         std::vector<uint32_t> win16_underlay;
         uint32_t underlay_width = 0;

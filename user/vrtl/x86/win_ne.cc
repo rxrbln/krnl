@@ -965,6 +965,12 @@ bool Win::start_win16(Machine& machine, const char* path, int argc, char* const*
     const uint16_t def_off = win16_emit_thunk("user", 107u, 10u, false);
     _win16_def_wndproc = (static_cast<uint32_t>(_win16_thunk_sel) << 16) | def_off;
 
+    WinClass edit;
+    edit.name = "edit";
+    edit.window_extra = 6;
+    edit.wndproc = (uint32_t{_win16_thunk_sel} << 16) | win16_emit_thunk("edit", 107u, 10u, false);
+    _classes[edit.name] = edit;
+
     std::vector<uint16_t> seg_sels;
     std::vector<uint32_t> seg_vas, seg_data_end;
     if (!win16_load_segments(img, ne, seg_sels, seg_vas, seg_data_end)) return false;
@@ -2148,7 +2154,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
         }
         default: break;
         }
-    } else if (tk.mod == "user") {
+    } else if (tk.mod == "user" || tk.mod == "edit") {
         // Modal Win16 windows can be hidden before their backing state is freed.
         // Return input to the last visible window, including nested dialogs.
         auto activate = [&](uint16_t hwnd, bool show) {
@@ -2556,6 +2562,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             const auto& cls = it->second;
             if (index == -32) ret = cls.atom;
             if (index == -26) ret = cls.style;
+            if (index == -18) ret = cls.window_extra;
             if (index == -16) ret = cls.hinstance;
             if (index == -10) ret = cls.hbrush;
             break;
@@ -2668,6 +2675,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             if (!wc || !gptr(wc, 26u)) { ret = 0; break; }
             WinClass c;
             c.style = rd16(wc + 0u);
+            c.window_extra = rd16(wc + 8u);
             c.wndproc = rd32(wc + 2u); // off16 | (sel16 << 16)
             c.hinstance = rd16(wc + 10u);
             c.hbrush = rd16(wc + 16u);
@@ -2828,7 +2836,73 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
         case 95: ret = 0u; break; // GetDlgItemInt
         case 107: { // DefWindowProc(hwnd, msg, wp, lp)
             const uint16_t hwnd = a.u16(), msg = a.u16(), wp = a.u16();
-            (void)a.u32();
+            const uint32_t lp = a.u32();
+            if (tk.mod == "edit") {
+                auto* obj = get_handle(hwnd, HandleKind::kWindow);
+                if (!obj || !obj->wnd) break;
+                auto& w = *obj->wnd;
+                bool repaint = msg == 0x000f || msg == 0x0102 || msg == 0x000c;
+                if (msg == 0x0030) { // WM_SETFONT
+                    w.edit_font = wp;
+                    repaint = (lp & 0xffffu) != 0;
+                } else if (msg == 0x0031) { // WM_GETFONT
+                    ret = w.edit_font;
+                } else if (msg == 0x000c) { // WM_SETTEXT
+                    w.title = lp ? read_cstr(win16_far_to_va(lp >> 16, lp), 32767) : "";
+                    ret = 1;
+                } else if (msg == 0x000d) { // WM_GETTEXT
+                    const auto dst = win16_far_to_va(lp >> 16, lp);
+                    if (dst && wp) ret = write_cstr(dst, wp, w.title);
+                } else if (msg == 0x000e) {
+                    ret = w.title.size();
+                } else if (msg == 0x0415) { // EM_LIMITTEXT
+                    w.edit_limit = wp ? wp : 32767;
+                } else if (msg == 0x0102) {
+                    if (wp == 8 && !w.title.empty()) w.title.pop_back();
+                    if (wp >= 32 && wp < 127 && w.title.size() < w.edit_limit) w.title += static_cast<char>(wp);
+                }
+                // WM_SETTEXT can arrive before the dialog saves its background.
+                auto* parent = get_handle(w.parent, HandleKind::kWindow);
+                if (repaint && w.visible &&
+                    (!parent || !parent->wnd || parent->wnd->visible)) {
+                    int32_t x = 0, y = 0;
+                    wnd_screen_origin(hwnd, x, y);
+                    const int left = std::max(0, x), top = std::max(0, y);
+                    const int right = std::min<int>(_pic.width, x + w.w), bottom = std::min<int>(_pic.height, y + w.h);
+                    if (left < right && top < bottom) {
+                        const int border = (w.style & 0x00800000u) ? 1 : 0; // WS_BORDER
+                        auto* pixels = _pic.pixels.data();
+                        for (int row = top; row < bottom; ++row) {
+                            auto* line = pixels + row * _pic.width;
+                            const bool edge = border && (row == y || row == y + w.h - 1);
+                            std::fill(line + left, line + right, edge ? 0xff000000u : 0xffffffffu);
+                            if (border && left == x) line[left] = 0xff000000u;
+                            if (border && right == x + w.w) line[right - 1] = 0xff000000u;
+                        }
+                        const auto* font = get_handle(w.edit_font, HandleKind::kFont);
+                        const int fh = font && font->aux0 ? font->aux0 : 16;
+                        auto* tf = fh <= 96 ? win16_face(font && font->flag0, font && font->aux2 >= 600) : nullptr;
+                        const int scale = fh >= 14 ? 2 : 1;
+                        const int th = tf ? fh : 7 * scale;
+                        const int tw = tf ? tf->measure(w.title, fh) : int(w.title.size()) * 6 * scale;
+                        const int tx = x + border + 2, ty = y + (w.h - th) / 2;
+                        auto* bits = reinterpret_cast<uint8_t*>(pixels);
+                        if (tf)
+                            win16_text(*tf, fh, w.title, tx, ty, left + border, top + border, right - border, bottom - border,
+                                       0, bits, _pic.width, _pic.height, _pic.width * 4, true, nullptr);
+                        else
+                            gdi_draw_text_pixels(bits, _pic.width, _pic.height, _pic.width * 4, 32, true, tx, ty,
+                                                 left + border, top + border, right - border, bottom - border,
+                                                 w.title, 0xff000000u, 0xffffffffu, false, scale);
+                        if (_focus_hwnd == hwnd && tx + tw >= left + border && tx + tw < right - border) {
+                            for (int row = std::max(ty, top + border); row < std::min(ty + th, bottom - border); ++row)
+                                pixels[row * _pic.width + tx + tw] = 0xff000000u;
+                        }
+                        present_pic_band(top, bottom, false);
+                    }
+                }
+                break;
+            }
             if (msg == 0x0010u /* WM_CLOSE */) {
                 if (HandleObj* wo = get_handle(hwnd, HandleKind::kWindow); wo && wo->wnd && wo->wnd->wndproc) {
                     set_ret(0u);
