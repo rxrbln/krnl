@@ -5,6 +5,7 @@
 
 #include "unicode/case.h"
 #include "unicode/columns.h"
+#include "unicode/host.h"
 #include "unicode/normalize.h"
 #include "unicode/segments.h"
 #include "unicode/sets.h"
@@ -597,6 +598,75 @@ static void test_text() {
         }
 }
 
+static std::string trimmed(const std::string& s) {
+    const size_t from = s.find_first_not_of(' ');
+    return from == s.npos ? "" : s.substr(from, s.find_last_not_of(' ') + 1 - from);
+}
+
+static size_t test_hosts(const Database& db, const std::string& dir, const std::string& tests) {
+    std::ifstream map(dir + "/norm2/uts46.txt"); // 00E4 >0061, 0600..0605 >FFFD
+    CHECK(map, "cannot read uts46.txt");
+    std::map<uint32_t, std::string> maps;
+    for (std::string line; std::getline(map, line);) {
+        const size_t to = line.find('>');
+        if (line.empty() || !isxdigit(uint8_t(line[0])) || to == line.npos) continue;
+        const uint32_t first = uint32_t(std::stoul(line, nullptr, 16)), last = line[line.find_first_of(". >")] == '.' ? uint32_t(std::stoul(line.substr(line.find("..") + 2), nullptr, 16)) : first;
+        const Text text = characters(trimmed(line.substr(to + 1, line.find('#', to) - to - 1)));
+        for (uint32_t c = first; c <= last; ++c) maps[c] = encoded(text);
+    }
+    CHECK(maps.size() > 900000, "%zu", maps.size());
+    for (uint32_t c = 0; c < kCount; ++c) {
+        if (utf8::is_surrogate(c)) continue;
+        const std::string self = encoded({c}), &want = maps.count(c) ? maps[c] : self;
+        std::string have = "\uFFFD";
+        if (!utf8::data::refused(c)) have.clear(), utf8::data::map_host(c, have);
+        CHECK(have == want, "%x: %s and not %s, %s", c, have.c_str(), want.c_str(), db.get(c, "gc").c_str());
+        CHECK(utf8::data::stays_in_host(c) == (want == self && c != 0xFFFD), "%x", c);
+    }
+
+    std::ifstream in(tests + "/IdnaTestV2.txt");
+    CHECK(in, "cannot read IdnaTestV2.txt");
+    size_t count = 0, valid = 0;
+    for (std::string line; std::getline(in, line);) {
+        Strings f = split(line.substr(0, line.find('#')), ';');
+        if (f.size() < 5) continue;
+        for (std::string& x : f) {
+            x = trimmed(x);
+            if (x == "\"\"") x = "\"";
+            for (size_t i; (i = x.find("\\")) != x.npos;) { // \uXXXX, \x{XXXX}
+                const size_t from = x[i + 1] == 'x' ? i + 3 : i + 2, end = x[i + 1] == 'x' ? x.find('}', i) : i + 6;
+                x.replace(i, (x[i + 1] == 'x' ? end + 1 : end) - i, encoded({uint32_t(std::stoul(x.substr(from, end - from), nullptr, 16))}));
+            }
+        }
+        if (f[1].empty()) f[1] = f[0];
+        if (f[3].empty()) f[3] = f[1];
+        if (f[4].empty()) f[4] = f[2];
+        const std::string source = f[0] == "\"" ? "" : f[0], want = f[3] == "\"" ? "" : f[3];
+        bool good = !want.empty() && want.find_first_of("#/:<>?@[\\]^|% ") == want.npos;
+        for (const std::string& code : split(f[4] == "\"" ? "" : f[4], ' ')) { // the URL Standard asks for no others
+            std::string c;
+            for (char x : code) if (x != '[' && x != ',' && x != ']') c += x;
+            if (!c.empty() && c != "V2" && c != "V3" && c != "U1" && c != "A4_1" && c != "A4_2" && c != "X4_2") good = false;
+        }
+        std::string out = "old";
+        const Exact s(source);
+        CHECK(utf8::host_to_ascii({s.p.get(), s.n}, out) == good && out == (good ? want : ""), "%s: '%s' and not '%s'", line.c_str(), out.c_str(), good ? want.c_str() : "");
+        ++count, valid += good;
+    }
+    CHECK(count > 6000 && valid > 700, "%zu, %zu valid", count, valid);
+
+    const struct { const char *host, *ascii, *shown; } hosts[] = {
+        {"EXAMPLE.com", "example.com", "example.com"}, {"a_b.de", "a_b.de", "a_b.de"}, {"Пример.рф", "xn--e1afmkfd.xn--p1ai", "пример.рф"},
+        {"１２３。例え.JP", "123.xn--r8jz45g.jp", "123.例え.jp"}, {"한국.kr", "xn--3e0b707e.kr", "한국.kr"}, {"XN--MLLER-kva.de", "xn--mller-kva.de", "müller.de"},
+        {"\u0430рр\u04CF\u0435.com", "xn--80ak6aa92e.com", "xn--80ak6aa92e.com"}, {"p\u0430ypal.com", "xn--pypal-4ve.com", "xn--pypal-4ve.com"},
+        {"a b", "", ""}, {"a%b", "", ""}, {"a\xFF", "", ""}, {"a\uFFFD", "", ""}, {"xn--a", "", ""}, {"xn--abc-", "", ""}, {"\xED\xA0\x80", "", ""}, {"\u00AD", "", ""}};
+    for (const auto& h : hosts) {
+        std::string out;
+        CHECK(utf8::host_to_ascii(h.host, out) == (h.ascii[0] != 0) && out == h.ascii && utf8::host_for_display(out) == h.shown, "%s: %s", h.host, out.c_str());
+    }
+    return count;
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) return printf("usage: %s ICU/source\n", argv[0]), 2;
     const std::string dir = std::string(argv[1]) + "/data/unidata";
@@ -612,5 +682,6 @@ int main(int argc, char** argv) {
     printf("Words, sentences and lines of %zu texts are right\n", test_segments(tests));
     printf("Case of %zu letters is right\n", test_case(db));
     printf("Normalization of %zu lines is right\n", test_normalization(dir + "/NormalizationTest.txt"));
+    printf("%zu names of hosts are right\n", test_hosts(db, dir, tests));
     printf("Graphemes of %zu texts and %zu sequences of Emoji are right\n", texts, emoji);
 }

@@ -87,7 +87,8 @@ and the tools of rivr. There is no locale and no other encoding to choose.
   name with `?` in it. Names that HFS+ stores decomposed read composed.
 - Where a font has no glyph, U+FFFD is shown in the columns of the character.
 - `lib/unicode/case.h` maps and folds capital and small letters, `normalize.h` makes the forms C, D, KC and KD, `segments.h` finds the ends of
-  words, sentences and lines. They need no memory and pass their output on; `text.h` returns `std::string`, for programs.
+  words, sentences and lines. They need no memory and pass their output on. For programs with
+  `std::string` there are `text.h` and, for international names of hosts, `host.h`.
 - `lib/unicode/properties.h` has the properties of characters, `sets.h` finds them by name. `scripts/make-unicode.py` makes `lib/unicode/data/`
   from the files in ICU's source; nobody edits them by hand (`make test-unicode`).
 - Tables are generated: compositions by `scripts/make-utf8-compose.py`, fonts by `scripts/make-fonts.py`.

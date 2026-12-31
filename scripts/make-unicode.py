@@ -6,8 +6,9 @@
 make-unicode.py --check [DIR]  fails if a file was changed by hand, or with DIR if it is not what DIR gives
 make-unicode.py --rivr DIR     prints rivr/lib/std/uwidth.rv, the columns of characters
 
-DIR holds ppucd.txt, emoji-sequences.txt and emoji-zwj-sequences.txt."""
+DIR holds ppucd.txt, emoji-sequences.txt, emoji-zwj-sequences.txt and norm2/uts46.txt."""
 import hashlib
+import re
 import sys
 from pathlib import Path
 
@@ -480,6 +481,24 @@ HEADER = """// {title} (Unicode {version})
 """
 
 
+def hosts(db, directory):
+    refused = {0xFFFD}  # the file writes it for what is refused
+    for line in open(directory / "norm2/uts46.txt", encoding="utf-8"):
+        if m := re.match(r"([0-9A-F]+)(?:\.\.([0-9A-F]+))?\s*>FFFD\b", line):
+            refused.update(range(int(m[1], 16), int(m[2] or m[1], 16) + 1))
+    ranges = []
+    for c in sorted(c for c in refused if db.chars[c]["gc"] not in ("Cn", "Co", "Cs")):
+        if not ranges or c != ranges[-1][1] + 1:
+            ranges.append([c, c])
+        ranges[-1][1] = c
+    return f"""namespace utf8::data {{
+
+// First and last of the assigned characters that UTS 46 refuses in the names of hosts
+{array("uint32_t", "kRefused", [f"{v:#x}" for r in ranges for v in r])}
+}} // namespace utf8::data
+"""
+
+
 def digest(text):
     return hashlib.sha256(text.split("\n", 4)[4].encode()).hexdigest()
 
@@ -492,6 +511,7 @@ def files(directory):
                               ("scripts.h", "Scripts and script extensions", scripts(db)),
                               ("bidi.h", "Directions, mirrored characters and how letters join", bidi(db)),
                               ("graphemes.h", "Where characters as people see them end, and their columns", graphemes(db)),
+                              ("hosts.h", "Names of hosts", hosts(db, directory)),
                               ("normalization.h", "Combining classes, decompositions and compositions", normalization(db)),
                               ("segments.h", "Where words, sentences and lines end", segments(db)),
                               ("sets.h", "Names of properties and what they stand for", sets(db, directory))):
