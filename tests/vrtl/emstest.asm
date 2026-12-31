@@ -163,7 +163,62 @@ org 0x100
         cmp ah, 0x84
         jne fail
 
-        step 8 ; all is given back
+        step 8 ; a routine in page 30, called and jumped to
+        mov dx, [handle]
+        mov bx, 30
+        ems 0x4401
+        mov si, routine
+        mov di, 0x4000
+        mov cx, routine.end - routine
+        rep movsb
+        mov bx, 6
+        mov dx, [handle]
+        ems 0x4401
+        cmp word [es:0x4000], 6
+        jne fail
+        mov ax, es
+        mov [request.segment], ax
+        mov [request.list], cs
+        mov [request.after], cs
+        ems 0x5602
+        mov cx, sp
+        mov bx, 3
+        mov dx, [handle]
+        mov si, request
+        ems 0x5600
+        cmp sp, cx
+        jne fail
+        cmp bx, 4
+        jne fail
+        cmp word [es:0x4000], 7 ; the page for after it
+        jne fail
+        mov dx, [handle]
+        push cs
+        push word .back
+        mov ax, 0x5500
+        int 0x67
+.back:  test ah, ah
+        jnz fail
+        cmp sp, cx
+        jne fail
+        cmp bx, 5
+        jne fail
+        cmp byte [es:0x4000], 0x43
+        jne fail
+        mov cx, 1000 ; changes itself
+.again: xor byte [es:0x4000], 0x43 ^ 0x4B
+        call far [request]
+        loop .again
+        cmp bx, 5
+        jne fail
+        mov byte [request.count], 5
+        mov dx, [handle]
+        mov ax, 0x5600
+        int 0x67
+        cmp ah, 0x9C
+        jne fail
+
+        step 9 ; all is given back
         mov dx, [handle]
         ems 0x4500
         ems 0x4200
@@ -188,6 +243,21 @@ region: dd 4
         db 1
 .handle dw 0, 0x3FFE, 20
 text    db "abcd"
+request dw 0x4000
+.segment dw 0
+.count  db 1
+        dw .page
+.list   dw 0
+        db 1
+        dw .then
+.after  dw 0
+        times 4 dw 0
+.page   dw 30, 1
+.then   dw 7, 1
+routine:
+        inc bx
+        retf
+.end:
 frame   dw 0
 free    dw 0
 handle  dw 0

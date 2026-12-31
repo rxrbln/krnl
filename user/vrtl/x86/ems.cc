@@ -41,6 +41,8 @@ void Ems::install(uint32_t mib) {
     // VCPI protected-mode entry stub: OUT kFirmwarePort, AL; RETF; NOP
     const uint8_t vcpi_stub[kVcpiEntryBytes] = {0xE6, kFirmwarePort, 0xCB, 0x90};
     _vm.put(linear(kRom, kVcpiEntry), vcpi_stub);
+    const uint8_t back[kReturnBytes] = {0xE6, kFirmwarePort, 0xCA, 0x02, 0x00}; // OUT; RETF 2
+    _vm.put(linear(kRom, kReturn), back);
 }
 
 void Ems::call(abi::x86::VmRegs& regs) {
@@ -96,6 +98,8 @@ uint8_t Ems::carry_out(abi::x86::VmRegs& g) {
         return sub == 0 || sub == 2 ? g.rax &= ~0xFFull, kOk : kBadSubfunction;
     case 0x53:
     case 0x54: return names(g);
+    case 0x55:
+    case 0x56: return h || sub == 2 ? transfer(g, h ? *h : _handles[0], function == 0x56) : kBadHandle;
     case 0x57: return move(g);
     case 0x58:
         if (sub > 1) return kBadSubfunction;
@@ -112,6 +116,9 @@ uint8_t Ems::carry_out(abi::x86::VmRegs& g) {
         }
         return kBadSubfunction;
     case 0x5A: return sub < 2 ? allocate(g, true) : kBadSubfunction;
+    case 0x5B:
+    case 0x5D: return kDenied; // for operating systems
+    case 0x5C: return kOk;     // before a warm start
     default: return kBadFunction;
     }
 }
@@ -459,17 +466,68 @@ uint8_t Ems::map_pages(abi::x86::VmRegs& g, Handle& h) {
     const uint8_t sub = static_cast<uint8_t>(g.rax);
     if (sub > 1) return kBadSubfunction;
     Map map = _map;
-    for (uint32_t i = 0; i < low16(g.rcx); ++i) {
+    const uint8_t status = read_list(map, h, linear(g.ds.selector, g.rsi), low16(g.rcx), sub == 1);
+    return status != kOk ? status : set(map) ? kOk : kBadMap;
+}
+
+uint8_t Ems::read_list(Map& map, const Handle& h, uint32_t from, uint32_t count, bool segments) {
+    for (uint32_t i = 0; i < count; ++i) {
         struct Entry {
             abi::Le<uint16_t> page, window;
         };
-        const Entry e = _vm.get<Entry>(linear(g.ds.selector, g.rsi + i * sizeof(Entry)));
-        const uint32_t window = sub ? window_at(e.window) : uint32_t{e.window};
+        const Entry e = _vm.get<Entry>(from + i * sizeof(Entry));
+        const uint32_t window = segments ? window_at(e.window) : uint32_t{e.window};
         if (window >= kWindows) return kBadWindow;
         if (e.page != kNone && e.page >= h.pages.size()) return kBadPage;
         map.pages[window] = e.page == kNone ? kNone : h.pages[e.page];
     }
-    return set(map) ? kOk : kBadMap;
+    return kOk;
+}
+
+// Functions 55h and 56h: maps pages and goes on at an address. A routine that is called returns over kReturn, with the windows for
+// after it on the stack.
+uint8_t Ems::transfer(abi::x86::VmRegs& g, Handle& h, bool call) {
+    struct [[gnu::packed]] List {
+        uint8_t count;
+        abi::Le<uint32_t> at;
+    };
+    struct [[gnu::packed]] Request {
+        abi::Le<uint32_t> target;
+        List pages, after;
+    };
+    struct Frame { // the target and the flags for IRET, then for the routine's RETF
+        abi::Le<uint32_t> target;
+        abi::Le<uint16_t> flags, ip, cs;
+        Map after;
+    };
+    const uint8_t sub = static_cast<uint8_t>(g.rax);
+    if (call && sub == 2) return set16(g.rbx, sizeof(Frame) + 6u), kOk;
+    if (sub > 1) return kBadSubfunction;
+    const Request q = _vm.get<Request>(linear(g.ds.selector, g.rsi));
+    const auto list = [&](Map& map, const List& l) {
+        return l.count > kWindows ? static_cast<uint8_t>(kBadMaps) : read_list(map, h, linear(static_cast<uint16_t>(l.at >> 16), static_cast<uint16_t>(l.at)), l.count, sub == 1);
+    };
+    Map map = _map;
+    Frame f{q.target, 0, static_cast<uint16_t>(kReturn), kRom, {}};
+    f.after.fill(kKept);
+    uint8_t status = list(map, q.pages);
+    if (status == kOk && call) status = list(f.after, q.after);
+    if (status != kOk) return status;
+    if (!set(map)) return kBadMap;
+    const uint32_t sp = low16(g.rsp);
+    if (!call) return _vm.put(linear(g.ss.selector, sp), q.target), kOk;
+    f.flags = _vm.get<uint16_t>(linear(g.ss.selector, sp + 4u));
+    set16(g.rsp, sp - sizeof(f));
+    return _vm.put(linear(g.ss.selector, low16(g.rsp)), f), kOk;
+}
+
+void Ems::returned(abi::x86::VmRegs& g) {
+    const Map after = _vm.get<Map>(linear(g.ss.selector, low16(g.rsp)));
+    set16(g.rsp, low16(g.rsp) + sizeof(after));
+    Map map = _map;
+    for (uint32_t i = 0; i < kWindows; ++i)
+        if (after.pages[i] != kKept) map.pages[i] = after.pages[i];
+    g.rax = (g.rax & ~0xFF00ull) | static_cast<uint32_t>(set(map) ? kOk : kBadMap) << 8;
 }
 
 uint8_t Ems::page_map(abi::x86::VmRegs& g) {

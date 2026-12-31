@@ -307,7 +307,7 @@ on every backend. A service that has to wait goes back into its stub to `HLT`, s
   guest memory at the address that locking tells, from one allocator (`high_memory.cc`) that the DPMI host uses, too.
   Address line 20 is always open, and there are no upper memory blocks.
 - **Expanded memory** (`ems.cc`): `--ems MIB`, 8 by default, by LIM EMS 4.0 with the page frame at D000h. The pages are
-  mapped into the guest (`Vm::show`). Functions 55h and 56h (jumps and calls into pages), 5Bh and 5Dh are missing.
+  mapped into the guest (`Vm::show`). Functions 5Bh and 5Dh, for operating systems, are denied.
 - **Programs** start others (INT 21h, AH=4Bh), load them only, as debuggers do, or load overlays. The exit code of the
   first one is that of `vrtl`.
 - **Input and output**: typed bytes become key strokes, escape sequences those of cursor and function keys. If the input is

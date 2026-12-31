@@ -45,6 +45,13 @@ public:
     bool create_memory(uint64_t bytes, Memory& m);
     // Shows a part of it at gpa, instead of what was there, until map()/unmap() there.
     bool show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset, bool writable = true);
+    // Is memory shown at some of these addresses?
+    bool shows(uint64_t gpa, uint64_t bytes) {
+        Guard guard(_shown_mutex);
+        for (uint32_t i = 0; i < _shown_count; ++i)
+            if (gpa < _shown[i].gpa + _shown[i].bytes && _shown[i].gpa < gpa + bytes) return true;
+        return false;
+    }
     // Unmaps a GPA range (such as a device BAR/DAX window) so accesses exit or fault cleanly.
     bool unmap(uint64_t gpa, uint64_t bytes);
 

@@ -2844,8 +2844,8 @@ void Interpreter::set_shape() {
             _state.vga_direct = _machine.vga().direct();
             shape.direct |= 4u;
         }
-        // The linear memory of VBE and its window
-        if (vga_view == 2 && (shape.direct & 3u)) shape.flat |= JitShape::kPagesBehind;
+        // The linear memory of VBE and its window, the page frame of expanded memory
+        if ((shape.direct & 3u) && (vga_view == 2 || _machine.vm().shows(Vga::kWindowEnd, kHighBase - Vga::kWindowEnd))) shape.flat |= JitShape::kPagesBehind;
     } else if ((_g.cr0 & kCr0Pg) && _mode == 4 && _machine.vm().ram_size() > 0) {
         (void)_jit.code_map(_machine.vm().ram_size());
     }
