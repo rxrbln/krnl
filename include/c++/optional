@@ -1,0 +1,198 @@
+// C++17 optional value wrapper (<optional>)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+#pragma GCC system_header
+
+#include <__config>
+#include <__move>
+#include <initializer_list>
+#include <new>
+#include <type_traits>
+#include <utility>
+
+namespace std {
+
+struct nullopt_t {
+    struct __tag {};
+    constexpr explicit nullopt_t(__tag) noexcept {}
+};
+inline constexpr nullopt_t nullopt{nullopt_t::__tag{}};
+
+template <class _Tp> class optional {
+  public:
+    typedef _Tp value_type;
+
+  private:
+    alignas(_Tp) unsigned char __storage_[sizeof(_Tp)];
+    bool __engaged_;
+
+    _Tp* __ptr() noexcept { return reinterpret_cast<_Tp*>(__storage_); }
+    const _Tp* __ptr() const noexcept { return reinterpret_cast<const _Tp*>(__storage_); }
+
+  public:
+    constexpr optional() noexcept : __storage_{}, __engaged_(false) {}
+    constexpr optional(nullopt_t) noexcept : __storage_{}, __engaged_(false) {}
+
+    optional(const optional& __o) : __storage_{}, __engaged_(false) {
+        if (__o.__engaged_) {
+            ::new (static_cast<void*>(__storage_)) _Tp(*__o.__ptr());
+            __engaged_ = true;
+        }
+    }
+
+    optional(optional&& __o) noexcept(is_nothrow_move_constructible<_Tp>::value) : __storage_{}, __engaged_(false) {
+        if (__o.__engaged_) {
+            ::new (static_cast<void*>(__storage_)) _Tp(move(*__o.__ptr()));
+            __engaged_ = true;
+        }
+    }
+
+    template <class... _Args> explicit optional(in_place_t, _Args&&... __args) : __storage_{}, __engaged_(false) {
+        ::new (static_cast<void*>(__storage_)) _Tp(forward<_Args>(__args)...);
+        __engaged_ = true;
+    }
+
+    template <class _Up = _Tp,
+              class = typename enable_if<
+                  is_constructible<_Tp, _Up&&>::value &&
+                  !is_same<typename decay<_Up>::type, in_place_t>::value &&
+                  !is_same<typename decay<_Up>::type, optional<_Tp>>::value &&
+                  !is_same<typename decay<_Up>::type, nullopt_t>::value>::type>
+    optional(_Up&& __v) : __storage_{}, __engaged_(false) {
+        ::new (static_cast<void*>(__storage_)) _Tp(forward<_Up>(__v));
+        __engaged_ = true;
+    }
+
+    ~optional() { reset(); }
+
+    optional& operator=(nullopt_t) noexcept {
+        reset();
+        return *this;
+    }
+
+    optional& operator=(const optional& __o) {
+        if (this == &__o) return *this;
+        if (__o.__engaged_) {
+            if (__engaged_) *__ptr() = *__o.__ptr();
+            else {
+                ::new (static_cast<void*>(__storage_)) _Tp(*__o.__ptr());
+                __engaged_ = true;
+            }
+        } else {
+            reset();
+        }
+        return *this;
+    }
+
+    optional& operator=(optional&& __o) noexcept(
+        is_nothrow_move_assignable<_Tp>::value && is_nothrow_move_constructible<_Tp>::value) {
+        if (this == &__o) return *this;
+        if (__o.__engaged_) {
+            if (__engaged_) *__ptr() = move(*__o.__ptr());
+            else {
+                ::new (static_cast<void*>(__storage_)) _Tp(move(*__o.__ptr()));
+                __engaged_ = true;
+            }
+        } else {
+            reset();
+        }
+        return *this;
+    }
+
+    template <class _Up = _Tp,
+              class = typename enable_if<
+                  !is_same<typename decay<_Up>::type, optional<_Tp>>::value &&
+                  !is_same<typename decay<_Up>::type, nullopt_t>::value &&
+                  is_constructible<_Tp, _Up>::value && is_assignable<_Tp&, _Up>::value>::type>
+    optional& operator=(_Up&& __v) {
+        if (__engaged_) *__ptr() = forward<_Up>(__v);
+        else {
+            ::new (static_cast<void*>(__storage_)) _Tp(forward<_Up>(__v));
+            __engaged_ = true;
+        }
+        return *this;
+    }
+
+    constexpr bool has_value() const noexcept { return __engaged_; }
+    constexpr explicit operator bool() const noexcept { return __engaged_; }
+
+    _Tp& operator*() & noexcept { return *__ptr(); }
+    const _Tp& operator*() const& noexcept { return *__ptr(); }
+    _Tp&& operator*() && noexcept { return move(*__ptr()); }
+    const _Tp&& operator*() const&& noexcept { return move(*__ptr()); }
+
+    _Tp* operator->() noexcept { return __ptr(); }
+    const _Tp* operator->() const noexcept { return __ptr(); }
+
+    _Tp& value() & { return *__ptr(); }
+    const _Tp& value() const& { return *__ptr(); }
+    _Tp&& value() && { return move(*__ptr()); }
+    const _Tp&& value() const&& { return move(*__ptr()); }
+
+    template <class _Up> _Tp value_or(_Up&& __default) const& {
+        return __engaged_ ? *__ptr() : static_cast<_Tp>(forward<_Up>(__default));
+    }
+    template <class _Up> _Tp value_or(_Up&& __default) && {
+        return __engaged_ ? move(*__ptr()) : static_cast<_Tp>(forward<_Up>(__default));
+    }
+
+    void reset() noexcept {
+        if (__engaged_) {
+            __ptr()->~_Tp();
+            __engaged_ = false;
+        }
+    }
+
+    template <class... _Args> _Tp& emplace(_Args&&... __args) {
+        reset();
+        ::new (static_cast<void*>(__storage_)) _Tp(forward<_Args>(__args)...);
+        __engaged_ = true;
+        return *__ptr();
+    }
+
+    void swap(optional& __o) noexcept {
+        if (__engaged_ && __o.__engaged_) {
+            using std::swap;
+            swap(*__ptr(), *__o.__ptr());
+        } else if (__engaged_) {
+            ::new (static_cast<void*>(__o.__storage_)) _Tp(move(*__ptr()));
+            __o.__engaged_ = true;
+            reset();
+        } else if (__o.__engaged_) {
+            ::new (static_cast<void*>(__storage_)) _Tp(move(*__o.__ptr()));
+            __engaged_ = true;
+            __o.reset();
+        }
+    }
+};
+
+template <class _Tp, class _Up> bool operator==(const optional<_Tp>& __a, const optional<_Up>& __b) {
+    if (__a.has_value() != __b.has_value()) return false;
+    return !__a.has_value() || (*__a == *__b);
+}
+template <class _Tp, class _Up> bool operator!=(const optional<_Tp>& __a, const optional<_Up>& __b) {
+    return !(__a == __b);
+}
+template <class _Tp> constexpr bool operator==(const optional<_Tp>& __a, nullopt_t) noexcept { return !__a.has_value(); }
+template <class _Tp> constexpr bool operator==(nullopt_t, const optional<_Tp>& __a) noexcept { return !__a.has_value(); }
+template <class _Tp> constexpr bool operator!=(const optional<_Tp>& __a, nullopt_t) noexcept { return __a.has_value(); }
+template <class _Tp> constexpr bool operator!=(nullopt_t, const optional<_Tp>& __a) noexcept { return __a.has_value(); }
+template <class _Tp, class _Up> bool operator==(const optional<_Tp>& __a, const _Up& __b) {
+    return __a.has_value() && (*__a == __b);
+}
+template <class _Tp, class _Up> bool operator==(const _Tp& __a, const optional<_Up>& __b) {
+    return __b.has_value() && (__a == *__b);
+}
+template <class _Tp, class _Up> bool operator!=(const optional<_Tp>& __a, const _Up& __b) { return !(__a == __b); }
+template <class _Tp, class _Up> bool operator!=(const _Tp& __a, const optional<_Up>& __b) { return !(__a == __b); }
+
+template <class _Tp> optional<typename decay<_Tp>::type> make_optional(_Tp&& __v) {
+    return optional<typename decay<_Tp>::type>(forward<_Tp>(__v));
+}
+template <class _Tp, class... _Args> optional<_Tp> make_optional(_Args&&... __args) {
+    return optional<_Tp>(in_place, forward<_Args>(__args)...);
+}
+
+} // namespace std

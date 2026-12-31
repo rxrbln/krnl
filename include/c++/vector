@@ -336,4 +336,20 @@ template <class _Tp, class _Alloc> bool operator>=(const vector<_Tp, _Alloc>& __
     return !(__a < __b);
 }
 
+template <class _Tp, class _Alloc, class _Up>
+typename vector<_Tp, _Alloc>::size_type erase(vector<_Tp, _Alloc>& __c, const _Up& __v) {
+    auto __it = remove(__c.begin(), __c.end(), __v);
+    auto __r = static_cast<typename vector<_Tp, _Alloc>::size_type>(__c.end() - __it);
+    __c.erase(__it, __c.end());
+    return __r;
+}
+
+template <class _Tp, class _Alloc, class _Pred>
+typename vector<_Tp, _Alloc>::size_type erase_if(vector<_Tp, _Alloc>& __c, _Pred __pred) {
+    auto __it = remove_if(__c.begin(), __c.end(), __pred);
+    auto __r = static_cast<typename vector<_Tp, _Alloc>::size_type>(__c.end() - __it);
+    __c.erase(__it, __c.end());
+    return __r;
+}
+
 } // namespace std

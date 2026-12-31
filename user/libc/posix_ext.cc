@@ -24,7 +24,9 @@
 #include "libc/stdlib.h"
 #include "libc/string.h"
 #include "libc/sys/epoll.h"
+#include "libc/sys/file.h"
 #include "libc/sys/ioctl.h"
+#include "libc/sys/random.h"
 #include "libc/sys/socket.h"
 #include "libc/sys/stat.h"
 #include "libc/sys/sysinfo.h"
@@ -477,6 +479,51 @@ int fcntl(int fd, int cmd, ...) {
     }
     errno = EINVAL;
     return -1;
+}
+
+int flock(int fd, int operation) {
+    const int mode = operation & ~LOCK_NB;
+    struct flock fl{};
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    if (mode == LOCK_SH) fl.l_type = F_RDLCK;
+    else if (mode == LOCK_EX) fl.l_type = F_WRLCK;
+    else if (mode == LOCK_UN) fl.l_type = F_UNLCK;
+    else {
+        errno = EINVAL;
+        return -1;
+    }
+    const int cmd = (operation & LOCK_NB) ? F_SETLK : F_SETLKW;
+    const int r = fcntl(fd, cmd, &fl);
+    if (r < 0 && errno == EAGAIN) errno = EWOULDBLOCK;
+    return r;
+}
+
+ssize_t getrandom(void* buf, size_t buflen, unsigned int flags) {
+    (void)flags;
+    if (!buf && buflen) {
+        errno = EFAULT;
+        return -1;
+    }
+    if (buflen == 0) return 0;
+    const int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    size_t got = 0;
+    while (got < buflen) {
+        const ssize_t r = read(fd, static_cast<uint8_t*>(buf) + got, buflen - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            const int err = errno;
+            close(fd);
+            errno = err;
+            return got > 0 ? static_cast<ssize_t>(got) : -1;
+        }
+        if (r == 0) break;
+        got += static_cast<size_t>(r);
+    }
+    close(fd);
+    return static_cast<ssize_t>(got);
 }
 
 int ioctl(int fd, unsigned long request, ...) {

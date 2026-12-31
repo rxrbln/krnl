@@ -24,6 +24,7 @@ DIR* opendir(const char* path);
 struct dirent* readdir(DIR* dirp);
 void rewinddir(DIR* dirp);
 int closedir(DIR* dirp);
+int dirfd(DIR* dirp);
 
 #ifdef __cplusplus
 }

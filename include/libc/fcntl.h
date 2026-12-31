@@ -17,7 +17,8 @@ extern "C" {
 typedef intptr_t ssize_t;
 #endif
 
-#define AT_FDCWD    (-100)
+#define AT_FDCWD            (-100)
+#define AT_SYMLINK_NOFOLLOW 0x100
 
 #define O_RDONLY    0x01
 #define O_WRONLY    0x02

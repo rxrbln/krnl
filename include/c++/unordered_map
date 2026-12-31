@@ -107,6 +107,19 @@ class unordered_map {
         return __tbl_.__emplace_unique(forward<_Args>(__args)...);
     }
 
+    template <class... _Args> pair<iterator, bool> try_emplace(const _Key& __k, _Args&&... __args) {
+        auto __it = __tbl_.find(__k);
+        if (__it != __tbl_.end()) return {__it, false};
+        return __tbl_.__emplace_unique(piecewise_construct, forward_as_tuple(__k),
+                                       forward_as_tuple(forward<_Args>(__args)...));
+    }
+    template <class... _Args> pair<iterator, bool> try_emplace(_Key&& __k, _Args&&... __args) {
+        auto __it = __tbl_.find(__k);
+        if (__it != __tbl_.end()) return {__it, false};
+        return __tbl_.__emplace_unique(piecewise_construct, forward_as_tuple(move(__k)),
+                                       forward_as_tuple(forward<_Args>(__args)...));
+    }
+
     template <class _M> pair<iterator, bool> insert_or_assign(const _Key& __k, _M&& __obj) {
         auto __it = __tbl_.find(__k);
         if (__it != __tbl_.end()) {
@@ -188,5 +201,20 @@ class unordered_multimap {
     size_type count(const _Key& __k) const { return __tbl_.count(__k); }
     void swap(unordered_multimap& __o) noexcept { __tbl_.swap(__o.__tbl_); }
 };
+
+template <class _Key, class _Tp, class _Hash, class _KeyEq, class _Alloc, class _Pred>
+typename unordered_map<_Key, _Tp, _Hash, _KeyEq, _Alloc>::size_type
+erase_if(unordered_map<_Key, _Tp, _Hash, _KeyEq, _Alloc>& __c, _Pred __pred) {
+    typename unordered_map<_Key, _Tp, _Hash, _KeyEq, _Alloc>::size_type __n = 0;
+    for (auto __it = __c.begin(), __last = __c.end(); __it != __last;) {
+        if (__pred(*__it)) {
+            __it = __c.erase(__it);
+            ++__n;
+        } else {
+            ++__it;
+        }
+    }
+    return __n;
+}
 
 } // namespace std

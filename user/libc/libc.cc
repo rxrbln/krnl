@@ -1203,6 +1203,15 @@ int lstat(const char* path, struct stat* st) {
                                  static_cast<uint32_t>(strlen(path)), abi::kStatNoFollow, 11), st);
 }
 
+int fstatat(int dirfd, const char* path, struct stat* st, int flags) {
+    if (!path || !st) { errno = EINVAL; return -1; }
+    if (flags & ~AT_SYMLINK_NOFOLLOW) { errno = EINVAL; return -1; }
+    JoinedPath jp;
+    const char* resolved = jp.resolve(dirfd, path);
+    if (!resolved) return -1;
+    return (flags & AT_SYMLINK_NOFOLLOW) ? lstat(resolved, st) : stat(resolved, st);
+}
+
 ssize_t pread(int fd, void* buf, size_t count, off_t offset) {
     if (offset < 0) { errno = EINVAL; return -1; }
     if (is_stream(fd)) { errno = ESPIPE; return -1; }
@@ -1429,6 +1438,7 @@ struct krnl_dir {
     char* buf; // the whole listing
     size_t len;
     size_t pos;
+    int fd;
     struct dirent ent;
 };
 
@@ -1442,6 +1452,7 @@ DIR* opendir(const char* path) {
         return nullptr;
     }
     auto* d = static_cast<krnl_dir*>(calloc(1, sizeof(krnl_dir)));
+    if (d) d->fd = fd;
     ssize_t n = d ? 1 : -1;
     for (size_t cap = 0; n > 0; d->len += n > 0 ? static_cast<size_t>(n) : 0u) {
         if (d->len == cap) {
@@ -1456,9 +1467,9 @@ DIR* opendir(const char* path) {
         n = read(fd, d->buf + d->len, cap - d->len);
     }
     const int error = errno;
-    close(fd);
     if (n < 0) {
-        (void)closedir(d);
+        if (d) (void)closedir(d);
+        else close(fd);
         errno = error;
         return nullptr;
     }
@@ -1491,9 +1502,15 @@ void rewinddir(DIR* d) {
 
 int closedir(DIR* d) {
     if (!d) return -1;
+    if (d->fd >= 0) close(d->fd);
     free(d->buf);
     free(d);
     return 0;
+}
+
+int dirfd(DIR* d) {
+    if (!d || d->fd < 0) { errno = EINVAL; return -1; }
+    return d->fd;
 }
 
 int pipe(int fds[2]) { return pipe2(fds, 0); }

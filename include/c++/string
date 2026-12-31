@@ -9,6 +9,9 @@
 #include <__move>
 #include <algorithm>
 #include <cctype>
+#if __cplusplus >= 202002L
+#include <compare>
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -601,6 +604,19 @@ template <class _C, class _T, class _A>
 bool operator==(const basic_string<_C, _T, _A>& __a, const _C* __b) noexcept { return __a.compare(__b) == 0; }
 template <class _C, class _T, class _A>
 bool operator==(const _C* __a, const basic_string<_C, _T, _A>& __b) noexcept { return __b.compare(__a) == 0; }
+
+#if __cplusplus >= 202002L
+template <class _C, class _T, class _A>
+strong_ordering operator<=>(const basic_string<_C, _T, _A>& __a, const basic_string<_C, _T, _A>& __b) noexcept {
+    int __c = __a.compare(__b);
+    return __c < 0 ? strong_ordering::less : (__c > 0 ? strong_ordering::greater : strong_ordering::equal);
+}
+template <class _C, class _T, class _A>
+strong_ordering operator<=>(const basic_string<_C, _T, _A>& __a, const _C* __b) noexcept {
+    int __c = __a.compare(__b);
+    return __c < 0 ? strong_ordering::less : (__c > 0 ? strong_ordering::greater : strong_ordering::equal);
+}
+#endif
 
 template <class _C, class _T, class _A>
 bool operator!=(const basic_string<_C, _T, _A>& __a, const basic_string<_C, _T, _A>& __b) noexcept { return !(__a == __b); }

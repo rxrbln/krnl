@@ -321,6 +321,18 @@ template <class _Tp, class _Alloc = allocator<_Tp>> class deque {
         while (__size_ < __n) push_back(__val);
     }
 
+    iterator erase(const_iterator __first, const_iterator __last) {
+        size_type __pos = __first.__pos;
+        size_type __end = __last.__pos;
+        if (__pos >= __end) return iterator(this, __pos);
+        size_type __cnt = __end - __pos;
+        for (size_type __i = __end; __i < __size_; ++__i) (*this)[__i - __cnt] = move((*this)[__i]);
+        while (__cnt--) pop_back();
+        return iterator(this, __pos);
+    }
+
+    iterator erase(const_iterator __pos) { return erase(__pos, __pos + 1); }
+
     void swap(deque& __o) noexcept {
         using std::swap;
         swap(__map_, __o.__map_);
@@ -336,6 +348,22 @@ template <class _Tp, class _Alloc> bool operator==(const deque<_Tp, _Alloc>& __a
 }
 template <class _Tp, class _Alloc> bool operator!=(const deque<_Tp, _Alloc>& __a, const deque<_Tp, _Alloc>& __b) {
     return !(__a == __b);
+}
+
+template <class _Tp, class _Alloc, class _Up>
+typename deque<_Tp, _Alloc>::size_type erase(deque<_Tp, _Alloc>& __c, const _Up& __v) {
+    auto __it = remove(__c.begin(), __c.end(), __v);
+    auto __r = static_cast<typename deque<_Tp, _Alloc>::size_type>(__c.end() - __it);
+    __c.erase(__it, __c.end());
+    return __r;
+}
+
+template <class _Tp, class _Alloc, class _Pred>
+typename deque<_Tp, _Alloc>::size_type erase_if(deque<_Tp, _Alloc>& __c, _Pred __pred) {
+    auto __it = remove_if(__c.begin(), __c.end(), __pred);
+    auto __r = static_cast<typename deque<_Tp, _Alloc>::size_type>(__c.end() - __it);
+    __c.erase(__it, __c.end());
+    return __r;
 }
 
 } // namespace std

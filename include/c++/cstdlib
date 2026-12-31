@@ -15,6 +15,7 @@ using ::malloc;
 using ::calloc;
 using ::realloc;
 using ::free;
+using ::aligned_alloc;
 using ::atoi;
 using ::atol;
 using ::atof;

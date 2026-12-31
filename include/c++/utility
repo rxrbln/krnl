@@ -25,11 +25,14 @@ template <class _Tp, _Tp _Np> using make_integer_sequence = integer_sequence<_Tp
 template <size_t _Np> using make_index_sequence = make_integer_sequence<size_t, _Np>;
 template <class... _Tp> using index_sequence_for = make_index_sequence<sizeof...(_Tp)>;
 
-// Tuple protocol.
+// Tuple protocol (LWG 2770 SFINAE-friendly cv-qualified tuple_size for structured bindings).
 template <class _Tp> struct tuple_size;
-template <class _Tp> struct tuple_size<const _Tp> : integral_constant<size_t, tuple_size<_Tp>::value> {};
-template <class _Tp> struct tuple_size<volatile _Tp> : integral_constant<size_t, tuple_size<_Tp>::value> {};
-template <class _Tp> struct tuple_size<const volatile _Tp> : integral_constant<size_t, tuple_size<_Tp>::value> {};
+template <class _Tp, class = void> struct __tuple_size_cv {};
+template <class _Tp> struct __tuple_size_cv<_Tp, void_t<decltype(tuple_size<_Tp>::value)>>
+    : integral_constant<size_t, tuple_size<_Tp>::value> {};
+template <class _Tp> struct tuple_size<const _Tp> : __tuple_size_cv<_Tp> {};
+template <class _Tp> struct tuple_size<volatile _Tp> : __tuple_size_cv<_Tp> {};
+template <class _Tp> struct tuple_size<const volatile _Tp> : __tuple_size_cv<_Tp> {};
 template <size_t _Ip, class _Tp> struct tuple_element;
 template <size_t _Ip, class _Tp> struct tuple_element<_Ip, const _Tp> {
     typedef typename add_const<typename tuple_element<_Ip, _Tp>::type>::type type;

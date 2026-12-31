@@ -206,4 +206,19 @@ class multimap {
     void swap(multimap& __o) noexcept { __tree_.swap(__o.__tree_); }
 };
 
+template <class _Key, class _Tp, class _Compare, class _Alloc, class _Pred>
+typename map<_Key, _Tp, _Compare, _Alloc>::size_type
+erase_if(map<_Key, _Tp, _Compare, _Alloc>& __c, _Pred __pred) {
+    typename map<_Key, _Tp, _Compare, _Alloc>::size_type __n = 0;
+    for (auto __it = __c.begin(), __last = __c.end(); __it != __last;) {
+        if (__pred(*__it)) {
+            __it = __c.erase(__it);
+            ++__n;
+        } else {
+            ++__it;
+        }
+    }
+    return __n;
+}
+
 } // namespace std

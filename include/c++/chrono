@@ -136,6 +136,20 @@ template <class _Clock, class _D1, class _D2>
 constexpr auto operator-(const time_point<_Clock, _D1>& __a, const time_point<_Clock, _D2>& __b) noexcept {
     return __a.time_since_epoch() - __b.time_since_epoch();
 }
+template <class _Clock, class _D1, class _Rep2, class _P2>
+constexpr auto operator+(const time_point<_Clock, _D1>& __pt, const duration<_Rep2, _P2>& __d) noexcept {
+    typedef decltype(__pt.time_since_epoch() + __d) __cd;
+    return time_point<_Clock, __cd>(__pt.time_since_epoch() + __d);
+}
+template <class _Rep1, class _P1, class _Clock, class _D2>
+constexpr auto operator+(const duration<_Rep1, _P1>& __d, const time_point<_Clock, _D2>& __pt) noexcept {
+    return __pt + __d;
+}
+template <class _Clock, class _D1, class _Rep2, class _P2>
+constexpr auto operator-(const time_point<_Clock, _D1>& __pt, const duration<_Rep2, _P2>& __d) noexcept {
+    typedef decltype(__pt.time_since_epoch() - __d) __cd;
+    return time_point<_Clock, __cd>(__pt.time_since_epoch() - __d);
+}
 template <class _Clock, class _D1, class _D2>
 constexpr bool operator==(const time_point<_Clock, _D1>& __a, const time_point<_Clock, _D2>& __b) noexcept {
     return __a.time_since_epoch() == __b.time_since_epoch();
