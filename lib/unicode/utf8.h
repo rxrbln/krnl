@@ -189,6 +189,14 @@ constexpr uint32_t take_wtf(const char*& p, const char* end) {
     return c;
 }
 
+// Calls put(character) as text is shown: with U+FFFD for each half and for what is not valid
+template <class Put> constexpr void decode_shown(const char* s, size_t n, Put&& put) {
+    for (const char *p = s, *const end = s + n; p < end;) {
+        const uint32_t c = take_wtf(p, end);
+        put(c == kInvalid || is_surrogate(c) ? kReplacement : c);
+    }
+}
+
 // The first character of text that is not empty, of UTF-8 (WTF-8) or of one element for each character
 template <class Char> constexpr uint32_t take_any(const Char*& p, const Char* end) {
     if constexpr (sizeof(Char) == 1) return take_wtf(p, end);

@@ -77,10 +77,7 @@ inline std::string well_formed(std::string_view s) {
     if (is_valid(s.data(), s.size())) return std::string(s);
     std::string out;
     out.reserve(s.size());
-    for (const char *p = s.data(), *const end = p + s.size(); p < end;) {
-        const uint32_t c = take_wtf(p, end);
-        append(out, is_surrogate(c) ? kReplacement : c);
-    }
+    decode_shown(s.data(), s.size(), [&](uint32_t c) { append(out, c); });
     return out;
 }
 
