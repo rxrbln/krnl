@@ -392,7 +392,7 @@ RAM above 256 MiB no longer collides with the user window at 0x10000000. Facts f
 | task slots: usable RAM / 128 KiB, 64 to 4194303 | `kern/main.cc` `init_limits()` | process and thread count |
 | user window 256 GiB on x86_64 and aarch64, 128 GiB on riscv64, 4 GiB on alpha and ia64, 1 GiB on ppc64 and sparc64 | each `hal.cc` | `user_vsize`: one process cannot map more, whatever the RAM |
 | user window 4 MiB on mips64 | each `hal.cc` | `user_vsize` |
-| RAM of 32-bit kernels | each `hal.cc` | x86: 4 GiB (no PAE); ppc chrp, mac99, prep: 2 GiB, PCI is above; ppc nubus: 128 MiB without a BootX memory map, 24 MiB on the 601; arm virt: 3069 MiB, Tegra: 2044 MiB; mips: the window of 1008 MiB beside KSEG0; sun4m: 256 MiB; hppa: 3840 MiB |
+| RAM of 32-bit kernels | each `hal.cc` | x86: 4 GiB (no PAE); ppc chrp, mac99, prep: 2 GiB, PCI is above; ppc nubus: 128 MiB without a BootX memory map, 24 MiB on the 601; arm virt: 3068 MiB, Tegra: 2044 MiB; mips: the window of 1008 MiB beside KSEG0; sun4m: 256 MiB; hppa: 3840 MiB |
 | page probing in the free-range search | `va_range_conflict()` | O(request pages) per successful lazy placement |
 | `kRemap` new size capped at 64 MiB | `handle_remap()` | |
 | contiguous metadata arrays | `Vec`, `PageArray` | large VMA lists or owned lists need physically contiguous pages |

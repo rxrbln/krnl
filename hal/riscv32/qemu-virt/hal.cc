@@ -17,6 +17,7 @@
 #include "../../common/fdt_platform.h"
 #include "../../common/goldfish_rtc.h"
 #include "../../common/percpu.h"
+#include "../../common/virtio_mmio.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -665,24 +666,6 @@ void wait_for_interrupt() {
     asm volatile("wfi; csrsi sstatus, 2; csrci sstatus, 2" ::: "memory");
 }
 
-constexpr uint32_t kVirtioSlot0 = 0x10001000u;
-constexpr uint32_t kVirtioStride = 0x1000u;
-
-hal::PhysAddr probe_virtio(uint32_t want_dev_id) {
-    const uint32_t first = g_hw.virtio_base ? g_hw.virtio_base : kVirtioSlot0;
-    for (uint32_t i = 0; i < 8u; ++i) {
-        const uint32_t base = first + i * kVirtioStride;
-        const uint32_t magic = *reinterpret_cast<volatile uint32_t*>(phys_ptr(base + 0x00u));
-        const uint32_t dev_id = *reinterpret_cast<volatile uint32_t*>(phys_ptr(base + 0x08u));
-        if (magic == 0x74726976u && dev_id == want_dev_id) return static_cast<hal::PhysAddr>(base);
-    }
-    return 0;
-}
-
-uint32_t virtio_irq(hal::PhysAddr base) {
-    return base ? static_cast<uint32_t>(1u + (static_cast<uint32_t>(base) - kVirtioSlot0) / kVirtioStride) : 0u;
-}
-
 bool cpu_topology(hal::CpuTopology* out) {
     if (!out) return false;
     Cpu& me = this_cpu();
@@ -964,10 +947,12 @@ extern "C" [[noreturn]] void hal_main(uint32_t hart_id, uint32_t dtb_pa) {
     boot.console_kind = g_hw.uart_width == 4u ? abi::kConsoleDwApbMmio : abi::kConsole16550Mmio;
     boot.console_phys = g_hw.uart_base;
     boot.console_irq = g_hw.uart_irq;
-    boot.blk_mmio_phys = probe_virtio(2u);
-    boot.net_mmio_phys = probe_virtio(1u);
-    boot.blk_irq = virtio_irq(boot.blk_mmio_phys);
-    boot.net_irq = virtio_irq(boot.net_mmio_phys);
+    const hal::VirtioSlots virtio{.first = g_hw.virtio_base ? g_hw.virtio_base : 0x10001000u, .count = 8, .stride = 0x1000, .irq = 1};
+    const auto virtio_read = [](hal::PhysAddr pa) { return *reinterpret_cast<const volatile uint32_t*>(phys_ptr(pa)); };
+    boot.blk_mmio_phys = virtio.find(virtio.kBlk, virtio_read);
+    boot.net_mmio_phys = virtio.find(virtio.kNet, virtio_read);
+    boot.blk_irq = virtio.irq_of(boot.blk_mmio_phys);
+    boot.net_irq = virtio.irq_of(boot.net_mmio_phys);
     boot.arch_name = "riscv32";
     boot.platform_name = "qemu-virt";
     boot.phys_map_base = kKernelOff;

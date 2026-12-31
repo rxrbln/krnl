@@ -8,7 +8,7 @@
 .section .text.boot, "ax"
 
 .equ RAM_BASE,  0x40000000
-.equ MMIO_VIRT, 0xFFD00000      /* 2 MiB, below the high vectors */
+.equ MMIO_VIRT, 0xFFC00000      /* 3 MiB, below the high vectors */
 
 .global _start
 _start:
@@ -52,7 +52,7 @@ _start:
     cmp r5, r6
     blo 1b
 
-    /* RAM [0x40000000, 0xFFD00000) at its own addresses. */
+    /* RAM [0x40000000, 0xFFC00000) at its own addresses. */
     ldr r1, =(RAM_BASE + 0x40E) /* Priv RW, C=1, B=1, Section */
     add r2, r4, #((RAM_BASE >> 20) * 4)
     ldr r3, =((MMIO_VIRT - RAM_BASE) >> 20)
@@ -63,10 +63,13 @@ _start:
     bne 2b
 
     /* MMIO map:
+     *   0xFFC00000 -> 0x0A000000 (virtio-mmio slots)
      *   0xFFD00000 -> 0x08000000 (GICv2: GICD +0x00000, GICC +0x10000)
      *   0xFFE00000 -> 0x09000000 (PL011 UART0 +0x00000, PL031 RTC +0x10000)
      */
-    ldr r1, =0x08000416        /* Device (B=1, XN=1, Priv RW, Section) */
+    ldr r1, =0x0A000416        /* Device (B=1, XN=1, Priv RW, Section) */
+    str r1, [r2], #4
+    ldr r1, =0x08000416
     str r1, [r2], #4
     ldr r1, =0x09000416
     str r1, [r2]

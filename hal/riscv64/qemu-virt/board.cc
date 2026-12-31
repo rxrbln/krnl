@@ -4,11 +4,10 @@
 
 #include "../common/platform.h"
 #include "../../common/goldfish_rtc.h"
+#include "../../common/virtio_mmio.h"
 
 namespace {
 
-constexpr uintptr_t kVirtioSlot0 = 0x10001000; // interrupt 1, the next slots follow
-constexpr uintptr_t kVirtioStride = 0x1000;
 constexpr uintptr_t kGoldfishRtc = 0x00101000;
 
 uintptr_t g_virtio_base = 0; // the lowest slot
@@ -19,26 +18,13 @@ void find_virtio(const hal::fdt::Node& n, riscv::Platform& /*hw*/) {
     if (g_virtio_base == 0 || addr < g_virtio_base) g_virtio_base = static_cast<uintptr_t>(addr);
 }
 
-hal::PhysAddr probe_virtio(uint32_t want_dev_id) {
-    const uintptr_t first = g_virtio_base ? g_virtio_base : kVirtioSlot0;
-    for (uint32_t i = 0; i < 8; ++i) {
-        const uintptr_t base = first + i * kVirtioStride;
-        const uint32_t magic = *reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(base + 0x00));
-        const uint32_t dev_id = *reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(base + 0x08));
-        if (magic == 0x74726976u && dev_id == want_dev_id) return static_cast<hal::PhysAddr>(base);
-    }
-    return 0;
-}
-
-uint32_t virtio_irq(hal::PhysAddr base) {
-    return base ? static_cast<uint32_t>(1 + (base - kVirtioSlot0) / kVirtioStride) : 0;
-}
-
 void enter_virtio(hal::BootInfo& boot) {
-    boot.blk_mmio_phys = probe_virtio(2);
-    boot.net_mmio_phys = probe_virtio(1);
-    boot.blk_irq = virtio_irq(boot.blk_mmio_phys);
-    boot.net_irq = virtio_irq(boot.net_mmio_phys);
+    const hal::VirtioSlots slots{.first = g_virtio_base ? g_virtio_base : 0x10001000u, .count = 8, .stride = 0x1000, .irq = 1};
+    const auto read = [](hal::PhysAddr pa) { return *reinterpret_cast<const volatile uint32_t*>(riscv::phys_ptr(pa)); };
+    boot.blk_mmio_phys = slots.find(slots.kBlk, read);
+    boot.net_mmio_phys = slots.find(slots.kNet, read);
+    boot.blk_irq = slots.irq_of(boot.blk_mmio_phys);
+    boot.net_irq = slots.irq_of(boot.net_mmio_phys);
 }
 
 uint64_t goldfish_secs() { return hal::goldfish_unix_secs(riscv::phys_ptr(kGoldfishRtc)); }

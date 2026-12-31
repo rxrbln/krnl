@@ -120,7 +120,12 @@ else ifeq ($(ARCH),arm)
     SD_IMG    := build/$(ARCH)-$(PLATFORM)/sd.img
     QEMUFLAGS := -machine $(patsubst raspi1,raspi1ap,$(patsubst raspi2,raspi2b,$(PLATFORM))) -nographic -drive file=$(SD_IMG),format=raw,if=sd
   else
-    QEMUFLAGS := -machine virt -cpu cortex-a15 -nographic -m 256M
+    QEMUFLAGS := -machine virt -cpu cortex-a15 -nographic -m 256M \
+                 -global virtio-mmio.force-legacy=false \
+                 -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
+                 -device virtio-blk-device,drive=hd0 \
+                 -netdev $(QEMU_USER_NET) \
+                 -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56
   endif
 else ifeq ($(ARCH),ppc64)
   PLATFORM    ?= mac99

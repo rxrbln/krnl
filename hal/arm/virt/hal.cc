@@ -10,6 +10,7 @@
 #include "../../common/boot_mods.h"
 #include "../../common/fdt_platform.h"
 #include "../../common/pl011.h"
+#include "../../common/virtio_mmio.h"
 
 extern "C" {
 extern char _kernel_end[];
@@ -19,7 +20,9 @@ void hal_trap_handler(hal::arm::TrapFrame32* frame) { hal::arm::trap_dispatch(fr
 namespace {
 
 constexpr uint32_t kRamPhysBase   = 0x40000000u;
-constexpr uint32_t kRamPhysEnd    = 0xFFD00000u; // start.S maps the RAM up to here
+constexpr uint32_t kRamPhysEnd    = 0xFFC00000u; // start.S maps the RAM up to here
+constexpr uintptr_t kVirtioVirt    = 0xFFC00000u; // of the slots
+constexpr hal::VirtioSlots kVirtio{.first = 0x0A000000u, .count = 32, .stride = 0x200, .irq = 48};
 constexpr uint32_t kGicdBase      = 0xFFD00000u; // PA 0x08000000
 constexpr uint32_t kGiccBase      = 0xFFD10000u; // PA 0x08010000
 constexpr uint32_t kUartBase      = 0xFFE00000u; // PA 0x09000000 (PL011)
@@ -196,6 +199,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
         .wait_for_interrupt = hal::arm::wait_for_interrupt,
     };
 
+    const auto virtio_read = [](hal::PhysAddr pa) { return *reinterpret_cast<const volatile uint32_t*>(kVirtioVirt + static_cast<uintptr_t>(pa - kVirtio.first)); };
+    const hal::PhysAddr blk_phys = kVirtio.find(kVirtio.kBlk, virtio_read), net_phys = kVirtio.find(kVirtio.kNet, virtio_read);
     const hal::BootInfo boot{
         .abi_version = hal::kAbiVersion,
         .word_bits = 32,
@@ -216,12 +221,12 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
         .console_irq = kUartIrq,
         .reserved_pad = 0,
         .console_phys = kUartPhys,
-        .blk_mmio_phys = 0,
-        .net_mmio_phys = 0,
+        .blk_mmio_phys = blk_phys,
+        .net_mmio_phys = net_phys,
         .blk_io_port = 0,
         .net_io_port = 0,
-        .blk_irq = 0,
-        .net_irq = 0,
+        .blk_irq = kVirtio.irq_of(blk_phys),
+        .net_irq = kVirtio.irq_of(net_phys),
         .arch_name = "arm",
         .platform_name = "virt",
         .fb_phys = g_fdt_fb.found ? static_cast<hal::PhysAddr>(g_fdt_fb.base) : 0,

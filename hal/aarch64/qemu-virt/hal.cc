@@ -23,6 +23,7 @@
 #include "../../common/psci.h"
 #include "../../common/sunxi_rtc.h"
 #include "../../common/usercopy.h"
+#include "../../common/virtio_mmio.h"
 #include "../direct_map.h"
 
 #ifdef KRNL_PINE_A64_PLUS
@@ -437,16 +438,9 @@ bool init_cpu_irqs(Cpu& me) {
     return g_gic.init_cpu(me.gic, g_local_irqs);
 }
 
+hal::VirtioSlots virtio_slots() { return {.first = g_virtio_mmio_base, .count = 32, .stride = 0x200, .irq = 48}; }
 hal::PhysAddr probe_virtio_mmio(uint32_t want_dev_id) {
-    if (!g_virtio_mmio_base) return 0;
-    for (uint32_t i = 0; i < 32; ++i) {
-        const uintptr_t base = g_virtio_mmio_base + static_cast<uintptr_t>(i) * 0x200ULL;
-        const uint32_t magic = mmio_read32(kDirectBase + base + 0x00), dev_id = mmio_read32(kDirectBase + base + 0x08);
-        if (magic == 0x74726976u && dev_id == want_dev_id) {
-            return static_cast<hal::PhysAddr>(base);
-        }
-    }
-    return 0;
+    return virtio_slots().find(want_dev_id, [](hal::PhysAddr pa) { return mmio_read32(kDirectBase + pa); });
 }
 
 [[maybe_unused]] hal::fdt::FdtView g_pci_tree{}; // with the generic PCI host
@@ -2692,8 +2686,6 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
     };
 
     const hal::PhysAddr blk_phys = probe_virtio_mmio(2), net_phys = probe_virtio_mmio(1);
-    const uint32_t blk_irq = blk_phys ? static_cast<uint32_t>(48 + ((blk_phys - 0x0a000000ULL) / 0x200ULL)) : 0;
-    const uint32_t net_irq = net_phys ? static_cast<uint32_t>(48 + ((net_phys - 0x0a000000ULL) / 0x200ULL)) : 0;
 
     const hal::BootInfo boot{
         .abi_version = hal::kAbiVersion,
@@ -2723,8 +2715,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
         .net_mmio_phys = net_phys,
         .blk_io_port = 0,
         .net_io_port = 0,
-        .blk_irq = blk_irq,
-        .net_irq = net_irq,
+        .blk_irq = virtio_slots().irq_of(blk_phys),
+        .net_irq = virtio_slots().irq_of(net_phys),
         .arch_name = "aarch64",
         .platform_name = kPine ? "pine-a64-plus" : kRk3326 ? "rk3326-r36s"
 #ifdef KRNL_APPLE_SILICON
