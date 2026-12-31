@@ -13,8 +13,10 @@
 #include "window.h"
 
 #include <dirent.h>
+#include <poll.h>
 #include <stdint.h>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -32,13 +34,14 @@ public:
     ~Win();
 
     // True when `path` is a valid 32-bit x86 (i386) PE32 executable ("MZ" + "PE\0\0" + 0x014C + 0x010B).
-    static bool is_pe32(const char* path);
+    static bool is_pe32(const char* path, uint16_t* subsystem = nullptr);
+    // What child processes are started with, NAME=VALUE of the environment, and where the program starts if that is told
+    void launcher(std::vector<std::string> self, const std::vector<const char*>& env, const char* dir);
     // True when `path` is a valid 16-bit Windows NE executable ("MZ" + "NE").
     static bool is_ne16(const char* path);
 
     bool start(Machine& machine, const char* path, int argc, char* const* argv, uint32_t tsc_max_mhz = 0);
     void add_drive(char letter, const char* host_path, bool is_cdrom = false, bool read_only = false);
-    void set_launcher(const char* path) { if (path && *path) _launcher = path; }
     int exit_code() const { return _exit_code; }
 
     // Firmware overrides (uses flat 32-bit user-mode arena + FS TEB + INT 0x80 API thunks)
@@ -91,10 +94,25 @@ public:
     void     wr8(uint32_t va, uint8_t v);
     void     wr16(uint32_t va, uint16_t v);
     void     wr32(uint32_t va, uint32_t v);
-    std::string read_cstr(uint32_t va, size_t max_len = 4096u) const;
+    std::string read_cstr(uint32_t va, size_t max_len = SIZE_MAX) const;
     std::string read_wstr_ascii(uint32_t va, size_t max_chars = 2048u) const;
     uint32_t write_cstr(uint32_t va, uint32_t cap, const std::string& s);
     uint32_t write_wstr_ascii(uint32_t va, uint32_t cap_chars, const std::string& s);
+    // UTF-16 of the program as UTF-8 and back; write_wstr returns the units written without the end
+    std::string read_wstr(uint32_t va, size_t max_units = 32768u) const;
+    uint32_t write_wstr(uint32_t va, uint32_t cap_units, const std::string& s);
+    // A function for UTF-16 is the one for bytes with _wide set: read_text and write_text are of that kind.
+    template <uint32_t (Win::*F)(Machine&, abi::x86::VmRegs&)>
+    uint32_t wide(Machine& machine, abi::x86::VmRegs& regs) {
+        _wide = true;
+        const uint32_t r = (this->*F)(machine, regs);
+        _wide = false;
+        return r;
+    }
+    static uint32_t units_of(const std::string& s);
+    uint32_t text_size(const std::string& s) const { return _wide ? units_of(s) : static_cast<uint32_t>(s.size()); }
+    std::string read_text(uint32_t va) const { return _wide ? read_wstr(va) : read_cstr(va); }
+    uint32_t write_text(uint32_t va, uint32_t cap, const std::string& s) { return _wide ? write_wstr(va, cap, s) : write_cstr(va, cap, s); }
     uint32_t arg(const abi::x86::VmRegs& regs, uint32_t index) const;
     std::string format_printf(const std::string& fmt, uint32_t va_list_ptr) const;
 
@@ -160,12 +178,14 @@ public:
         kIcon, kCursor,
         kMmio,
         kSocket,
+        kProcess, // aux0: of _children
         kDDraw, kDSurface, kDPalette, kDClipper, kD3DLegacy, kD3D7, kD3DDevice7, kD3DVertexBuf7, kGlContext, kDSound, kDSBuffer, kDInput, kDIDevice,
     };
     struct FindEntry {
         std::string name;
         uint32_t attrs = 0x20u;
-        uint64_t size = 0;
+        uint64_t size = 0, id = 0;
+        uint64_t created = 0, accessed = 0, written = 0; // FILETIME
     };
     struct FindState {
         std::vector<FindEntry> entries;
@@ -296,6 +316,7 @@ public:
         HandleKind kind = HandleKind::kNone;
         int fd = -1;
         uint32_t aux0 = 0, aux1 = 0, aux2 = 0;
+        uint32_t copies = 0; // by DuplicateHandle, with this number
         uint32_t mouse_sequence = 0;
         uint32_t temp_bmp = 0u;
         int32_t  rgn_l = 0, rgn_t = 0, rgn_r = 0, rgn_b = 0; // kRegion rect
@@ -328,6 +349,7 @@ public:
     static constexpr uint64_t kind_bit(HandleKind k) { return 1ull << static_cast<uint32_t>(k); }
     uint32_t alloc_handle(HandleObj&& obj);
     HandleObj* get_handle(uint32_t h, HandleKind expect = HandleKind::kNone);
+    const HandleObj* get_handle(uint32_t h, HandleKind expect = HandleKind::kNone) const { return const_cast<Win*>(this)->get_handle(h, expect); }
     bool close_handle(uint32_t h);
     bool close_handle_kind(uint32_t h, uint64_t kind_mask);
 
@@ -359,6 +381,7 @@ public:
 
     // Cooperative guest multithreading & modal dialog loop helpers
     bool yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force = false, size_t preferred = static_cast<size_t>(-1));
+    bool wait_file(Machine& machine, abi::x86::VmRegs& regs, int fd, short events);
     void exit_current_thread(Machine& machine, abi::x86::VmRegs& regs, uint32_t code);
     void handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs);
     void render_active_dialog();
@@ -398,6 +421,8 @@ public:
     bool win_mkdir(const std::string& win_path, uint32_t* out_err = nullptr) const;
     bool win_rmdir(const std::string& win_path, bool* out_ro = nullptr) const;
     bool win_rename(const std::string& src_win, const std::string& dst_win, bool* out_ro = nullptr) const;
+    static uint64_t filetime(const timespec& t); // 100 ns since 1601
+    static FindEntry find_entry(const struct stat& st, bool read_only);
     bool win_find_entries(const std::string& dir_win, const std::string& pattern, FindState& out) const;
     uint32_t load_pe_module_fd(int fd, const std::string& host_path, const std::string& mod_name, bool is_exe,
                                std::vector<uint32_t>* init_dlls = nullptr);
@@ -485,9 +510,13 @@ private:
         bool sw_fpu_valid = false;
         uint64_t sleep_until_ns = 0u;
         uint64_t wait_deadline_ns = 0u;
+        int wait_fd = -1; // of the host, until it is ready for wait_events
+        short wait_events = 0;
+        uint32_t written = 0; // by a WriteFile that waits for the rest
         bool quit_posted = false;
         uint32_t quit_code = 0u;
     };
+    bool waits_for_host(const GuestThread& t) const;
     struct DlgCtrl {
         uint16_t id = 0;
         uint16_t atom = 0; // 0x80=BUTTON, 0x81=EDIT, 0x82=STATIC, 0x83=LISTBOX, 0x85=COMBOBOX, 0x86=PROGRESS
@@ -583,9 +612,27 @@ private:
     uint32_t k32_global_lock(Machine&, abi::x86::VmRegs&);
     uint32_t k32_global_unlock(Machine&, abi::x86::VmRegs&);
     uint32_t k32_global_memory_status(Machine&, abi::x86::VmRegs&);
-    uint32_t open_file(const std::string&, uint32_t, uint32_t);
+    uint32_t open_file(const std::string& wpath, uint32_t access, uint32_t disp, bool directories = false);
+    int file_fd(uint32_t h);
+    void set_env(const std::string& name, const std::string* value);
+    void make_command_line(int argc, char* const* argv);
+    std::string find_program(const std::string& name, bool search) const;
+    struct Child {
+        uint32_t pid = 0, code = 0;
+        int start_fd = -1; // where it waits for its start
+        bool ended = false, terminated = false;
+    };
+    uint32_t start_process(const std::string& program, const std::string& line, const std::vector<std::string>& env, const std::string& dir,
+                           const uint32_t (&std_handles)[3], bool suspended, Child& c, const char* screen = nullptr);
+    bool process_ended(Child& c) const;
+    bool handle_ready(uint32_t h) const;
+    void consume_handle(uint32_t h);
+    bool wait_ready(const std::function<bool()>& ready, uint32_t ms);
+    bool file_info(uint32_t h, FindEntry& out, uint32_t& links);
+    uint32_t file_info_class(uint32_t h, uint32_t cls, uint32_t va, uint32_t size, uint32_t& written, bool single = false, const std::string& pattern = "*");
+    uint32_t set_file_info(uint32_t h, uint32_t cls, uint32_t va, uint32_t size);
+    int compare_units(uint32_t a, uint32_t na, uint32_t b, uint32_t nb, bool nocase) const;
     uint32_t k32_open_file(Machine&, abi::x86::VmRegs&);
-    uint32_t k32_open_process(Machine&, abi::x86::VmRegs&);
     uint32_t k32_lopen(Machine&, abi::x86::VmRegs&);
     uint32_t k32_lcreat(Machine&, abi::x86::VmRegs&);
     uint32_t k32_lclose(Machine&, abi::x86::VmRegs&);
@@ -597,6 +644,20 @@ private:
     uint32_t k32_write_file(Machine&, abi::x86::VmRegs&);
     uint32_t k32_set_file_pointer(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_file_size(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_set_file_pointer_ex(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_file_info(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_file_info_ex(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_set_file_info(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_create_pipe(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_peek_named_pipe(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_write_console_w(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_system_time_as_ft(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_compare_string_ordinal(Machine&, abi::x86::VmRegs&);
+    uint32_t nt_query_directory_file(Machine&, abi::x86::VmRegs&);
+    uint32_t nt_query_information_file(Machine&, abi::x86::VmRegs&);
+    uint32_t nt_set_information_file(Machine&, abi::x86::VmRegs&);
+    uint32_t nt_status_to_dos_error(Machine&, abi::x86::VmRegs&);
+    uint32_t nt_compare_unicode_string(Machine&, abi::x86::VmRegs&);
     uint32_t k32_device_io_control(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_file_type(Machine&, abi::x86::VmRegs&);
     uint32_t k32_flush_file_buffers(Machine&, abi::x86::VmRegs&);
@@ -613,7 +674,17 @@ private:
     uint32_t k32_unmap_view_of_file(Machine&, abi::x86::VmRegs&);
     uint32_t k32_close_handle(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_std_handle(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_set_std_handle(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_env_strings(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_free_env_strings(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_get_env_var(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_set_env_var(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_create_process(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_win_exec(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_open_process(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_init_attribute_list(Machine&, abi::x86::VmRegs&);
     uint32_t k32_write_console_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_no_console(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_module_handle_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_global_add_atom_w(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_module_handle_w(Machine&, abi::x86::VmRegs&);
@@ -624,6 +695,7 @@ private:
     uint32_t k32_get_proc_address(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_command_line_w(Machine&, abi::x86::VmRegs&);
     uint32_t u32_char_upper_buff_a(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_char_upper_buff_w(Machine&, abi::x86::VmRegs&);
     uint32_t mmio_open(Machine&, abi::x86::VmRegs&);
     uint32_t mmio_close(Machine&, abi::x86::VmRegs&);
     uint32_t mmio_seek(Machine&, abi::x86::VmRegs&);
@@ -634,8 +706,6 @@ private:
     uint32_t mmio_ascend(Machine&, abi::x86::VmRegs&);
     uint32_t mm_wave_out_get_volume(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_command_line_a(Machine&, abi::x86::VmRegs&);
-    uint32_t k32_get_env_strings_a(Machine&, abi::x86::VmRegs&);
-    uint32_t k32_free_env_strings_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_process_version(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_startup_info_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_version(Machine&, abi::x86::VmRegs&);
@@ -787,7 +857,10 @@ private:
     uint32_t ws_htons(Machine&, abi::x86::VmRegs&);
     uint32_t ws_htonl(Machine&, abi::x86::VmRegs&);
     uint32_t ws_inet_addr(Machine&, abi::x86::VmRegs&);
+    int wait_sockets(std::vector<pollfd>& fds, int64_t ms);
     uint32_t ws_select(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_poll(Machine&, abi::x86::VmRegs&);
+    uint32_t ws_shutdown(Machine&, abi::x86::VmRegs&);
     uint32_t ws_ioctlsocket(Machine&, abi::x86::VmRegs&);
     uint32_t ws_setsockopt(Machine&, abi::x86::VmRegs&);
     uint32_t ws_getsockopt(Machine&, abi::x86::VmRegs&);
@@ -1146,6 +1219,8 @@ private:
     uint32_t crt_wcslen(Machine&, abi::x86::VmRegs&);
     uint32_t crt_wcstombs(Machine&, abi::x86::VmRegs&);
     uint32_t crt_fullpath(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_sprintf(Machine&, abi::x86::VmRegs&);
+    uint32_t crt_snprintf(Machine&, abi::x86::VmRegs&);
     uint32_t crt_vsprintf(Machine&, abi::x86::VmRegs&);
     uint32_t k32_set_handle_count(Machine&, abi::x86::VmRegs&);
     uint32_t k32_lstrcpyn_a(Machine&, abi::x86::VmRegs&);
@@ -1154,7 +1229,6 @@ private:
     uint32_t k32_get_temp_filename_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_logical_drives_str_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_mul_div(Machine&, abi::x86::VmRegs&);
-    uint32_t k32_get_env_strings_w(Machine&, abi::x86::VmRegs&);
     uint32_t k32_find_resource_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_load_resource(Machine&, abi::x86::VmRegs&);
     uint32_t k32_lock_resource(Machine&, abi::x86::VmRegs&);
@@ -1200,11 +1274,12 @@ private:
     uint32_t k32_get_short_path_name_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_windows_dir_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_system_dir_a(Machine&, abi::x86::VmRegs&);
+    uint32_t k32_move_file_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_move_file_ex_a(Machine&, abi::x86::VmRegs&);
+    uint32_t move_file(abi::x86::VmRegs& regs, bool replace);
     uint32_t k32_remove_dir_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_create_semaphore_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_release_semaphore(Machine&, abi::x86::VmRegs&);
-    uint32_t k32_get_env_var_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_global_handle(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_logical_drives(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_file_time(Machine&, abi::x86::VmRegs&);
@@ -1215,7 +1290,6 @@ private:
     uint32_t u32_char_lower_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_char_upper_a(Machine&, abi::x86::VmRegs&);
     uint32_t u32_load_image_a(Machine&, abi::x86::VmRegs&);
-    uint32_t k32_create_process_a(Machine&, abi::x86::VmRegs&);
     uint32_t k32_get_exit_code_process(Machine&, abi::x86::VmRegs&);
     uint32_t k32_lstrcmp_a(Machine&, abi::x86::VmRegs&);
     uint32_t adv_get_user_name_a(Machine&, abi::x86::VmRegs&);
@@ -1390,16 +1464,22 @@ private:
     uint64_t _arena_size = 0;
     int _exit_code = 0;
     uint32_t _last_error = 0;
+    bool _wide = false; // in a function for UTF-16
     uint32_t _wsa_error = 0;
     uint64_t _start_ns = 0;
 
     std::string _exe_dir;
-    std::string _exe_path, _launcher, _win16_program;
+    std::string _exe_path, _win16_program;
     std::vector<int> _win16_children;
     std::string _cwd;
     std::string _win_cwd = "C:\\";
     char _cur_drive = 'C';
     int _exe_dir_fd = -1;
+    std::vector<std::string> _self, _env, _args; // vrtl and its options; NAME=VALUE; the program and its arguments
+    mutable std::vector<Child> _children;
+    std::string _start_dir;                      // of --cwd
+    static constexpr uint32_t kStdInput = 0xFFFFFFF6u; // then output and error, downwards
+    uint32_t _std[3] = {kStdInput, kStdInput - 1u, kStdInput - 2u};
     struct DriveMap {
         CdImage image;
         std::string host_dir;
@@ -1565,16 +1645,13 @@ private:
     std::unordered_map<std::string, uint16_t> _win16_thunk_off;
     bool win16_write_profile(uint32_t section, uint32_t name, uint32_t value, uint32_t file);
 
-    uint32_t _cmdline_va = 0;
+    uint32_t _cmdline_va = 0, _cmdline_w_va = 0;
     uint32_t _crt_rand_seed = 1u;
     uint32_t _crt_fmode_va = 0;
     uint32_t _crt_commode_va = 0;
     uint32_t _crt_acmdln_va = 0;
     uint32_t _crt_adjust_fdiv_va = 0;
-    uint32_t _env_va = 0;
-    uint32_t _env_w_va = 0;
     uint32_t _main_hmodule = 0;
-    uint32_t _temp_seq = 1;
     std::unordered_map<uint32_t, std::unordered_map<std::string, uint32_t>> _wnd_props;
     size_t _wnd_props_count = 0;
 
@@ -1688,7 +1765,6 @@ private:
     bool _in_mm_timer = false;
     uint64_t _last_slice_ns = 0;
     void reclaim_thread(GuestThread& t);
-    bool is_handle_signaled(uint32_t hv) const;
     X87 _mm_timer_saved_x87{};
     JitState::Sse _mm_timer_saved_sse{};
     uint32_t _last_key_vk = 0;

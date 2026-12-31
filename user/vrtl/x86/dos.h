@@ -139,6 +139,8 @@ public:
     ~Dos();
 
     // Loads the first program; the registers are set for its entry.
+    // NAME=VALUE for the environment of the program, and where it starts if that is told
+    void launcher(const std::vector<const char*>& env, const char* dir);
     bool start(Machine& machine, const char* path, int argc, char* const* argv);
     int exit_code() const { return _exit_code; }
     void set_ems(uint32_t mib) { _ems_mib = mib; } // before start()
@@ -286,6 +288,7 @@ private:
     Drive _drives[26]{};
     uint8_t _cur_drive = 2; // C:
     std::vector<std::string> _extra_env;
+    std::string _start_dir;
     std::vector<File> _files;
     std::vector<Frame> _frames;
     std::vector<std::string> _searched; // directories, whose number a search keeps in the program's memory

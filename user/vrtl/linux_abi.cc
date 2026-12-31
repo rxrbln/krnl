@@ -2606,8 +2606,11 @@ int64_t LinuxAbi::sys_munmap(uint64_t addr, uint64_t len) {
     unmap_shared_overlap(start, end);
     if (unmap_exec_overlap(start, end)) _code_dirty = true, _dirty_exec.push_back({start, end});
 #if defined(__linux__) && defined(MADV_DONTNEED)
-    if (_arena_mmap && start >= kPage && end <= _mmap_hi && start < end)
-        (void)madvise(_host_base + static_cast<uintptr_t>(start), static_cast<size_t>(end - start), MADV_DONTNEED);
+    if (_arena_mmap && start >= kPage && end <= _mmap_hi) { // whole pages of the host, which may be larger
+        static const uint64_t page = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+        const uint64_t from = (start + page - 1u) & ~(page - 1u), to = end & ~(page - 1u);
+        if (from < to) (void)madvise(_host_base + static_cast<uintptr_t>(from), static_cast<size_t>(to - from), MADV_DONTNEED);
+    }
 #endif
     if (start >= _mmap_top && end <= _mmap_hi && start < end) {
         _free_maps.push_back({start, end});

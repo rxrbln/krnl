@@ -74,18 +74,7 @@ bool Dos::add_drive(char letter, const char* path, bool read_only, bool is_cd) {
         return false;
     }
     std::string resolved(path);
-    if (resolved[0] != '/') {
-        char cwd_buf[1024]{};
-        if (::getcwd(cwd_buf, sizeof(cwd_buf))) {
-            std::string base(cwd_buf);
-            if (resolved == ".") resolved = base;
-            else if (resolved.size() >= 2u && resolved[0] == '.' && resolved[1] == '/')
-                resolved = (base == "/" ? base : base + "/") + resolved.substr(2u);
-            else
-                resolved = (base == "/" ? base : base + "/") + resolved;
-        }
-    }
-    while (resolved.size() > 1u && resolved.back() == '/') resolved.pop_back();
+    if (char* const real = ::realpath(path, nullptr)) resolved = real, free(real);
     if (S_ISREG(st.st_mode) && is_cd) {
         if (!d.mount(path)) return fprintf(stderr, "vrtl: cannot mount CD image %s\n", path), false;
         d.root = resolved;

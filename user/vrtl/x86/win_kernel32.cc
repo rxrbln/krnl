@@ -4,12 +4,14 @@
 
 #include "win.h"
 
+#include "abi/utf8.h"
 #include "libc/dirent.h"
 #include "libc/errno.h"
 #include "libc/fcntl.h"
 #include "libc/poll.h"
 #include "libc/stdio.h"
 #include "libc/string.h"
+#include "libc/sys/ioctl.h"
 #include "libc/sys/stat.h"
 #include "libc/time.h"
 #include "libc/unistd.h"
@@ -21,9 +23,11 @@ namespace {
 constexpr uint32_t kInvalidHandle = 0xFFFFFFFFu;
 constexpr uint32_t kErrFileNotFound = 2u;
 constexpr uint32_t kErrNoMoreFiles = 18u;
+constexpr uint32_t kErrInvalidHandle = 6u;
 constexpr uint32_t kErrInvalidParam = 87u;
 constexpr uint32_t kErrProcNotFound = 127u;
 constexpr uint32_t kErrModNotFound = 126u;
+constexpr uint32_t kCpUtf8 = 65001u;
 
 std::string reg_root_name(uint32_t hkey) {
     switch (hkey) {
@@ -35,12 +39,35 @@ std::string reg_root_name(uint32_t hkey) {
     }
 }
 
-void fill_find_data_a(Win& w, uint32_t va, const Win::FindEntry& fe) {
-    if (uint8_t* p = w.gptr(va, 320u)) memset(p, 0, 320u);
+void wr64(Win& w, uint32_t va, uint64_t v) {
+    w.wr32(va, static_cast<uint32_t>(v));
+    w.wr32(va + 4u, static_cast<uint32_t>(v >> 32));
+}
+
+uint32_t error_of(int err) {
+    switch (err) {
+    case EACCES: case EPERM: case EROFS: return 5u; // ERROR_ACCESS_DENIED
+    case EBADF: return kErrInvalidHandle;
+    case ENOSPC: return 112u; // ERROR_DISK_FULL
+    case EPIPE: return 232u; // ERROR_NO_DATA
+    default: return 1117u; // ERROR_IO_DEVICE
+    }
+}
+
+void write_filetimes(Win& w, uint32_t va, const Win::FindEntry& fe) {
+    const uint64_t t[3] = {fe.created, fe.accessed, fe.written};
+    for (uint32_t i = 0; i < 3u; ++i) wr64(w, va + i * 8u, t[i]);
+}
+
+// WIN32_FIND_DATAA, or W
+void fill_find_data(Win& w, uint32_t va, const Win::FindEntry& fe, bool wide) {
+    const uint32_t bytes = wide ? 592u : 320u;
+    if (uint8_t* p = w.gptr(va, bytes)) memset(p, 0, bytes);
     w.wr32(va + 0u, fe.attrs);
+    write_filetimes(w, va + 4u, fe);
     w.wr32(va + 28u, static_cast<uint32_t>(fe.size >> 32));
     w.wr32(va + 32u, static_cast<uint32_t>(fe.size & 0xFFFFFFFFu));
-    w.write_cstr(va + 44u, 260u, fe.name);
+    w.write_text(va + 44u, 260u, fe.name);
 }
 
 void write_systime_from_tm(Win& w, uint32_t va, const tm& t, uint16_t ms) {
@@ -135,6 +162,33 @@ void Win::register_kernel32() {
     k("ReadFile",                   5, &Win::k32_read_file);
     k("WriteFile",                  5, &Win::k32_write_file);
     k("SetFilePointer",             4, &Win::k32_set_file_pointer);
+    k("SetFilePointerEx",           5, &Win::k32_set_file_pointer_ex);
+    k("GetFileInformationByHandle", 2, &Win::k32_get_file_info);
+    k("GetFileInformationByHandleEx", 4, &Win::k32_get_file_info_ex);
+    k("SetFileInformationByHandle", 4, &Win::k32_set_file_info);
+    k("CreatePipe",                 4, &Win::k32_create_pipe);
+    k("PeekNamedPipe",              6, &Win::k32_peek_named_pipe);
+    k("CreateFileW",                7, &Win::wide<&Win::k32_create_file_a>);
+    k("DeleteFileW",                1, &Win::wide<&Win::k32_delete_file_a>);
+    k("CreateDirectoryW",           2, &Win::wide<&Win::k32_create_directory_a>);
+    k("RemoveDirectoryW",           1, &Win::wide<&Win::k32_remove_dir_a>);
+    k("MoveFileW",                  2, &Win::wide<&Win::k32_move_file_a>);
+    k("MoveFileExW",                3, &Win::wide<&Win::k32_move_file_ex_a>);
+    k("GetFileAttributesW",         1, &Win::wide<&Win::k32_get_file_attributes_a>);
+    k("SetFileAttributesW",         2, &Win::k32_ret_one);
+    k("GetCurrentDirectoryW",       2, &Win::wide<&Win::k32_get_current_directory_a>);
+    k("SetCurrentDirectoryW",       1, &Win::wide<&Win::k32_set_current_directory_a>);
+    k("GetFullPathNameW",           4, &Win::wide<&Win::k32_get_full_path_name_a>);
+    k("GetTempPathW",               2, &Win::wide<&Win::k32_get_temp_path_a>);
+    k("FindFirstFileW",             2, &Win::wide<&Win::k32_find_first_file_a>);
+    k("FindNextFileW",              2, &Win::wide<&Win::k32_find_next_file_a>);
+    k("GetModuleFileNameW",         3, &Win::wide<&Win::k32_get_module_filename_a>);
+    k("LoadLibraryW",               1, &Win::wide<&Win::k32_load_library_a>);
+    k("LoadLibraryExW",             3, &Win::wide<&Win::k32_load_library_a>);
+    k("OutputDebugStringW",         1, &Win::wide<&Win::k32_output_debug_string_a>);
+    k("CompareStringOrdinal",       5, &Win::k32_compare_string_ordinal);
+    k("GetSystemTimeAsFileTime",    1, &Win::k32_get_system_time_as_ft);
+    k("IsDBCSLeadByte",             1, &Win::k32_ret_zero);
     k("GetFileSize",                2, &Win::k32_get_file_size);
     k("DeviceIoControl",            8, &Win::k32_device_io_control);
     k("GetFileType",                1, &Win::k32_get_file_type);
@@ -153,6 +207,19 @@ void Win::register_kernel32() {
     k("CloseHandle",                1, &Win::k32_close_handle);
     k("GetStdHandle",               1, &Win::k32_get_std_handle);
     k("WriteConsoleA",              5, &Win::k32_write_console_a);
+    k("WriteConsoleW",              5, &Win::k32_write_console_w);
+    // The standard handles are files or terminals of the host, no consoles with a mode.
+    for (const char* f : {"GetConsoleMode", "SetConsoleMode", "GetConsoleScreenBufferInfo", "GetNumberOfConsoleInputEvents"}) k(f, 2, &Win::k32_no_console);
+    for (const char* f : {"PeekConsoleInputA", "PeekConsoleInputW"}) k(f, 4, &Win::k32_no_console);
+    for (const char* f : {"ReadConsoleA", "ReadConsoleW"}) k(f, 5, &Win::k32_no_console);
+    for (const char* f : {"GetConsoleCP", "GetConsoleOutputCP", "GetConsoleWindow"}) k(f, 0, &Win::k32_ret_zero);
+    for (const char* f : {"SetConsoleCP", "SetConsoleOutputCP"}) k(f, 1, &Win::k32_no_console);
+    auto nt = [&](const char* name, uint8_t n, ApiFn fn) { register_api("ntdll.dll", name, 0, n, fn); };
+    nt("NtQueryDirectoryFile",     11, &Win::nt_query_directory_file);
+    nt("NtQueryInformationFile",    5, &Win::nt_query_information_file);
+    nt("NtSetInformationFile",      5, &Win::nt_set_information_file);
+    nt("RtlNtStatusToDosError",     1, &Win::nt_status_to_dos_error);
+    nt("RtlCompareUnicodeString",   3, &Win::nt_compare_unicode_string);
 
     k("GlobalAddAtomW",             1, &Win::k32_global_add_atom_w);
     k("GetModuleHandleW",           1, &Win::k32_get_module_handle_w);
@@ -165,9 +232,22 @@ void Win::register_kernel32() {
 
     k("GetCommandLineW",            0, &Win::k32_get_command_line_w);
     k("GetCommandLineA",            0, &Win::k32_get_command_line_a);
-    k("GetEnvironmentStrings",      0, &Win::k32_get_env_strings_a);
-    k("GetEnvironmentStringsA",     0, &Win::k32_get_env_strings_a);
-    k("FreeEnvironmentStringsA",    1, &Win::k32_free_env_strings_a);
+    k("GetEnvironmentStrings",      0, &Win::k32_get_env_strings);
+    k("GetEnvironmentStringsA",     0, &Win::k32_get_env_strings);
+    k("GetEnvironmentStringsW",     0, &Win::wide<&Win::k32_get_env_strings>);
+    for (const char* f : {"FreeEnvironmentStringsA", "FreeEnvironmentStringsW"}) k(f, 1, &Win::k32_free_env_strings);
+    k("GetEnvironmentVariableA",    3, &Win::k32_get_env_var);
+    k("GetEnvironmentVariableW",    3, &Win::wide<&Win::k32_get_env_var>);
+    k("SetEnvironmentVariableA",    2, &Win::k32_set_env_var);
+    k("SetEnvironmentVariableW",    2, &Win::wide<&Win::k32_set_env_var>);
+    k("CreateProcessA",            10, &Win::k32_create_process);
+    k("CreateProcessW",            10, &Win::wide<&Win::k32_create_process>);
+    k("GetExitCodeProcess",         2, &Win::k32_get_exit_code_process);
+    k("WinExec",                    2, &Win::k32_win_exec);
+    k("InitializeProcThreadAttributeList", 4, &Win::k32_init_attribute_list);
+    k("UpdateProcThreadAttribute",  7, &Win::k32_ret_one);
+    k("DeleteProcThreadAttributeList", 1, &Win::k32_ret_zero);
+    k("SetStdHandle",               2, &Win::k32_set_std_handle);
     k("GetStartupInfoA",            1, &Win::k32_get_startup_info_a);
     k("GetProcessVersion",          1, &Win::k32_get_process_version);
     k("GetVersion",                 0, &Win::k32_get_version);
@@ -256,17 +336,6 @@ uint32_t Win::k32_exit_process(Machine& machine, abi::x86::VmRegs& regs) {
     _exit_code = static_cast<int>(arg(regs, 0));
     machine.stop(Machine::Stop::kPowerOff);
     return 0;
-}
-
-uint32_t Win::k32_terminate_process(Machine& machine, abi::x86::VmRegs& regs) {
-    const uint32_t hproc = arg(regs, 0);
-    const uint32_t code = arg(regs, 1);
-    if (hproc == 0xFFFFFFFFu || hproc == 0u) {
-        flush_registry();
-        _exit_code = static_cast<int>(code);
-        machine.stop(Machine::Stop::kPowerOff);
-    }
-    return 1u;
 }
 
 uint32_t Win::k32_get_last_error(Machine&, abi::x86::VmRegs&) { return _last_error; }
@@ -400,7 +469,7 @@ uint32_t Win::k32_global_memory_status(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::k32_create_file_a(Machine&, abi::x86::VmRegs& regs) {
-    const std::string wpath = read_cstr(arg(regs, 0));
+    const std::string wpath = read_text(arg(regs, 0));
     const uint32_t access = arg(regs, 1);
     const uint32_t disp   = arg(regs, 4);
     if (wpath.rfind("\\\\.\\", 0) == 0) {
@@ -412,12 +481,8 @@ uint32_t Win::k32_create_file_a(Machine&, abi::x86::VmRegs& regs) {
             return alloc_handle(std::move(dev));
         }
     }
-    return open_file(wpath, access, disp);
+    return open_file(wpath, access, disp, (arg(regs, 5) & 0x02000000u /* FILE_FLAG_BACKUP_SEMANTICS */) != 0);
 }
-uint32_t Win::k32_open_process(Machine& m, abi::x86::VmRegs& r) {
-    return arg(r, 2) == k32_get_current_process_id(m, r) ? k32_get_current_process(m, r) : 0;
-}
-
 uint32_t Win::k32_open_file(Machine&, abi::x86::VmRegs& r) {
     const uint32_t info = arg(r, 1), style = arg(r, 2);
     if (!info || !gptr(info, 136) || (style & 0x200u)) return kInvalidHandle;
@@ -496,12 +561,24 @@ uint32_t Win::k32_hwrite(Machine& m, abi::x86::VmRegs& r) {
     return src ? static_cast<uint32_t>(::write(h->fd, src, n)) : kInvalidHandle;
 }
 
-uint32_t Win::open_file(const std::string& wpath, uint32_t access, uint32_t disp) {
+uint32_t Win::open_file(const std::string& wpath, uint32_t access, uint32_t disp, bool directories) {
     int flags = O_RDONLY;
-    const bool rd = (access & 0x80000000u) != 0 || (access & 0x10000000u) != 0;
-    const bool wr = (access & 0x40000000u) != 0 || (access & 0x10000000u) != 0;
+    const bool rd = (access & 0x90000001u) != 0; // GENERIC_READ, GENERIC_ALL, FILE_READ_DATA
+    const bool wr = (access & 0x50000006u) != 0; // GENERIC_WRITE, GENERIC_ALL, FILE_WRITE_DATA, FILE_APPEND_DATA
     if (rd && wr) flags = O_RDWR;
     else if (wr) flags = O_WRONLY;
+    if ((access & 0x50000006u) == 4u) flags |= O_APPEND;
+    const std::string device = to_lower(wpath.substr(0, 4) == "\\\\.\\" ? wpath.substr(4) : wpath);
+    if (device == "nul" || device == "con" || device == "conin$" || device == "conout$") {
+        HandleObj o;
+        o.kind = HandleKind::kFile;
+        o.fd = device == "nul" ? ::open("/dev/null", (flags & O_ACCMODE) | O_CLOEXEC) : ::fcntl(device == "conin$" || !wr ? 0 : 1, F_DUPFD, 3);
+        o.flag1 = !wr;
+        if (o.fd < 0) return set_last_error(kErrFileNotFound), kInvalidHandle;
+        (void)::fcntl(o.fd, F_SETFD, FD_CLOEXEC);
+        const uint32_t h = alloc_handle(std::move(o));
+        return h ? h : kInvalidHandle;
+    }
     bool create_or_trunc = false;
     switch (disp) {
     case 1u: flags |= O_CREAT | O_EXCL; create_or_trunc = true; break; // CREATE_NEW
@@ -515,7 +592,8 @@ uint32_t Win::open_file(const std::string& wpath, uint32_t access, uint32_t disp
     bool is_ro = false;
     bool is_dir = false;
     const int fd = win_open(wpath, flags, 0644, write_intent, &is_ro, &is_dir);
-    if (fd < 0) {
+    struct stat st{};
+    if (fd < 0 && !(directories && disp == 3u && win_stat(wpath, st, &is_ro) && S_ISDIR(st.st_mode))) {
         const int err = errno;
         if (is_dir || (write_intent && is_ro)) set_last_error(5u /* ERROR_ACCESS_DENIED */);
         else if (disp == 1u && err == EEXIST) set_last_error(80u /* ERROR_FILE_EXISTS */);
@@ -526,10 +604,11 @@ uint32_t Win::open_file(const std::string& wpath, uint32_t access, uint32_t disp
     o.kind = HandleKind::kFile;
     o.fd = fd;
     o.flag1 = is_ro || !wr; // read-only handle flag
+    o.aux0 = is_ro;
     o.str0 = wpath;
     const uint32_t h = alloc_handle(std::move(o));
     if (!h) {
-        ::close(fd);
+        if (fd >= 0) ::close(fd);
         set_last_error(4u /* ERROR_TOO_MANY_OPEN_FILES */);
         return kInvalidHandle;
     }
@@ -537,44 +616,48 @@ uint32_t Win::open_file(const std::string& wpath, uint32_t access, uint32_t disp
     return h;
 }
 
-uint32_t Win::k32_read_file(Machine&, abi::x86::VmRegs& regs) {
+uint32_t Win::k32_read_file(Machine& machine, abi::x86::VmRegs& regs) {
     const uint32_t h = arg(regs, 0), buf_va = arg(regs, 1), want = arg(regs, 2), out_va = arg(regs, 3);
     if (out_va) wr32(out_va, 0);
     uint8_t* dst = want ? gptr(buf_va, want) : nullptr;
     if (want && !dst) return 0;
-    int fd = -1;
-    if (h == 0xFFFFFFF6u /* STD_INPUT_HANDLE */) fd = 0;
-    else if (HandleObj* o = get_handle(h, HandleKind::kFile)) fd = o->fd;
-    if (fd < 0) return 0;
-    const ssize_t n = !want ? 0 : fd == 0 ? ::read(fd, dst, want) : read_disk(fd, dst, want);
-    if (n < 0) return 0;
+    const int fd = file_fd(h);
+    if (fd < 0) return set_last_error(kErrInvalidHandle), 0u;
+    if (want && wait_file(machine, regs, fd, POLLIN)) return 0u;
+    struct stat st{};
+    const bool pipe = ::fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode);
+    const ssize_t n = !want ? 0 : S_ISREG(st.st_mode) ? read_disk(fd, dst, want) : ::read(fd, dst, want);
+    if (n < 0) return set_last_error(error_of(errno)), 0u;
+    if (pipe && want && !n) return set_last_error(109u /* ERROR_BROKEN_PIPE */), 0u;
     if (n > 0) invalidate_jit(buf_va, static_cast<uint32_t>(n));
     if (out_va) wr32(out_va, static_cast<uint32_t>(n));
     return 1u;
 }
 
-uint32_t Win::k32_write_file(Machine&, abi::x86::VmRegs& regs) {
+uint32_t Win::k32_write_file(Machine& machine, abi::x86::VmRegs& regs) {
     const uint32_t h = arg(regs, 0), buf_va = arg(regs, 1), want = arg(regs, 2), out_va = arg(regs, 3);
     if (out_va) wr32(out_va, 0);
     const uint8_t* src = want ? gptr(buf_va, want) : nullptr;
     if (want && !src) return 0;
-    int fd = -1;
-    if (h == 0xFFFFFFF5u /* STD_OUTPUT_HANDLE */) fd = 1;
-    else if (h == 0xFFFFFFF4u /* STD_ERROR_HANDLE */) fd = 2;
-    else if (HandleObj* o = get_handle(h, HandleKind::kFile)) fd = o->fd;
-    if (fd < 0) return 0;
-    const ssize_t n = want ? ::write(fd, src, want) : 0;
-    if (n < 0) return 0;
-    if (out_va) wr32(out_va, static_cast<uint32_t>(n));
+    const int fd = file_fd(h);
+    if (fd < 0) return set_last_error(kErrInvalidHandle), 0u;
+    // With other threads in pieces: one that reads may be among them.
+    const uint32_t piece = _threads.size() > 1u ? 4096u : want;
+    uint32_t& done = _threads[_cur_thread].written;
+    while (done < want) {
+        if (wait_file(machine, regs, fd, POLLOUT)) return 0u;
+        const ssize_t n = ::write(fd, src + done, std::min(piece, want - done));
+        if (n < 0) return done = 0u, set_last_error(error_of(errno)), 0u;
+        done += static_cast<uint32_t>(n);
+    }
+    if (out_va) wr32(out_va, done);
+    done = 0u;
     return 1u;
 }
 
 uint32_t Win::k32_set_file_pointer(Machine&, abi::x86::VmRegs& regs) {
-    HandleObj* o = get_handle(arg(regs, 0), HandleKind::kFile);
-    if (!o || o->fd < 0) {
-        set_last_error(6u /* ERROR_INVALID_HANDLE */);
-        return 0xFFFFFFFFu;
-    }
+    const int fd = file_fd(arg(regs, 0));
+    if (fd < 0) return set_last_error(kErrInvalidHandle), 0xFFFFFFFFu;
     const uint32_t lo = arg(regs, 1);
     const uint32_t hi_va = arg(regs, 2);
     const uint32_t method = arg(regs, 3);
@@ -586,7 +669,7 @@ uint32_t Win::k32_set_file_pointer(Machine&, abi::x86::VmRegs& regs) {
         dist = static_cast<int64_t>(static_cast<int32_t>(lo));
     }
     const int whence = method == 1u ? SEEK_CUR : (method == 2u ? SEEK_END : SEEK_SET);
-    const off_t pos = ::lseek(o->fd, static_cast<off_t>(dist), whence);
+    const off_t pos = ::lseek(fd, static_cast<off_t>(dist), whence);
     if (pos < 0) {
         set_last_error(131u /* ERROR_NEGATIVE_SEEK */);
         return 0xFFFFFFFFu;
@@ -597,12 +680,216 @@ uint32_t Win::k32_set_file_pointer(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::k32_get_file_size(Machine&, abi::x86::VmRegs& regs) {
-    HandleObj* o = get_handle(arg(regs, 0), HandleKind::kFile);
-    if (!o || o->fd < 0) return 0xFFFFFFFFu;
+    const int fd = file_fd(arg(regs, 0));
     struct stat st{};
-    if (::fstat(o->fd, &st) != 0) return 0xFFFFFFFFu;
+    if (fd < 0 || ::fstat(fd, &st) != 0) return set_last_error(kErrInvalidHandle), 0xFFFFFFFFu;
     if (const uint32_t hi = arg(regs, 1)) wr32(hi, static_cast<uint32_t>(static_cast<uint64_t>(st.st_size) >> 32));
     return static_cast<uint32_t>(st.st_size);
+}
+
+uint32_t Win::k32_set_file_pointer_ex(Machine&, abi::x86::VmRegs& regs) {
+    const int fd = file_fd(arg(regs, 0));
+    if (fd < 0) return set_last_error(kErrInvalidHandle), 0u;
+    const uint64_t dist = arg(regs, 1) | static_cast<uint64_t>(arg(regs, 2)) << 32;
+    const uint32_t out = arg(regs, 3), method = arg(regs, 4);
+    const off_t pos = ::lseek(fd, static_cast<off_t>(dist), method == 1u ? SEEK_CUR : (method == 2u ? SEEK_END : SEEK_SET));
+    if (pos < 0) return set_last_error(131u /* ERROR_NEGATIVE_SEEK */), 0u;
+    if (out) wr64(*this, out, static_cast<uint64_t>(pos));
+    return 1u;
+}
+
+bool Win::file_info(uint32_t h, FindEntry& out, uint32_t& links) {
+    const HandleObj* const o = get_handle(h, HandleKind::kFile);
+    const int fd = file_fd(h);
+    struct stat st{};
+    if (fd >= 0 ? ::fstat(fd, &st) != 0 : !o || !win_stat(o->str0, st)) return set_last_error(kErrInvalidHandle), false;
+    out = find_entry(st, o && o->aux0 != 0);
+    links = static_cast<uint32_t>(st.st_nlink);
+    return true;
+}
+
+uint32_t Win::k32_get_file_info(Machine&, abi::x86::VmRegs& regs) {
+    FindEntry fe;
+    uint32_t links = 0;
+    const uint32_t va = arg(regs, 1);
+    if (!gptr(va, 52u)) return set_last_error(kErrInvalidParam), 0u;
+    if (!file_info(arg(regs, 0), fe, links)) return 0u;
+    wr32(va, fe.attrs);
+    write_filetimes(*this, va + 4u, fe);
+    const uint32_t rest[] = {0x4B524E4Cu, static_cast<uint32_t>(fe.size >> 32), static_cast<uint32_t>(fe.size), links,
+                             static_cast<uint32_t>(fe.id >> 32), static_cast<uint32_t>(fe.id)};
+    for (uint32_t i = 0; i < 6u; ++i) wr32(va + 28u + i * 4u, rest[i]);
+    return 1u;
+}
+
+// The classes of GetFileInformationByHandleEx, returns the error
+uint32_t Win::file_info_class(uint32_t h, uint32_t cls, uint32_t va, uint32_t size, uint32_t& written, bool single, const std::string& pattern) {
+    FindEntry fe;
+    uint32_t links = 0;
+    written = 0;
+    if (size && !gptr(va, size)) return kErrInvalidParam;
+    if (!file_info(h, fe, links)) return kErrInvalidHandle;
+    const bool dir = (fe.attrs & 0x10u) != 0;
+    if (cls == 1u && size >= 24u) { // FileStandardInfo
+        wr64(*this, va, (fe.size + 4095u) & ~uint64_t{4095u});
+        wr64(*this, va + 8u, fe.size);
+        wr32(va + 16u, links);
+        wr32(va + 20u, dir ? 0x100u : 0u);
+        written = 24u;
+        return 0u;
+    }
+    if (cls == 9u && size >= 8u) { // FileAttributeTagInfo
+        wr32(va, fe.attrs);
+        wr32(va + 4u, 0u);
+        written = 8u;
+        return 0u;
+    }
+    if (cls != 10u && cls != 11u) return 50u; // ERROR_NOT_SUPPORTED; FileIdBothDirectoryInfo and its restart
+    if (!dir) return kErrInvalidParam;
+    HandleObj* const o = get_handle(h, HandleKind::kFile);
+    if (!o->find || cls == 11u) {
+        o->find = std::make_unique<FindState>();
+        (void)win_find_entries(o->str0, pattern, *o->find);
+    }
+    uint32_t at = 0, last = 0;
+    for (FindState& f = *o->find; f.pos < f.entries.size(); ++f.pos) {
+        const FindEntry& e = f.entries[f.pos];
+        const uint32_t units = units_of(e.name);
+        if (at + 104u + units * 2u > size) {
+            if (!at) return 234u; // ERROR_MORE_DATA
+            break;
+        }
+        const uint32_t p = va + at;
+        if (at) wr32(va + last, at - last);
+        memset(gptr(p, 104u), 0, 104u);
+        write_filetimes(*this, p + 8u, e);
+        wr64(*this, p + 32u, e.written);
+        wr64(*this, p + 40u, e.size);
+        wr64(*this, p + 48u, (e.size + 4095u) & ~uint64_t{4095u});
+        wr32(p + 56u, e.attrs);
+        wr32(p + 60u, units * 2u);
+        wr64(*this, p + 96u, e.id);
+        uint32_t to = p + 104u;
+        utf8::to_utf16(e.name.data(), e.name.size(), [&](uint16_t c) { wr16(to, c), to += 2u; });
+        written = to - va;
+        last = at;
+        at = (written + 7u) & ~7u;
+        if (single) {
+            ++f.pos;
+            break;
+        }
+    }
+    return at ? 0u : kErrNoMoreFiles;
+}
+
+uint32_t Win::k32_get_file_info_ex(Machine&, abi::x86::VmRegs& regs) {
+    uint32_t written = 0;
+    const uint32_t err = file_info_class(arg(regs, 0), arg(regs, 1), arg(regs, 2), arg(regs, 3), written);
+    return err ? (set_last_error(err), 0u) : 1u;
+}
+
+// FileEndOfFileInfo, returns the error
+uint32_t Win::set_file_info(uint32_t h, uint32_t cls, uint32_t va, uint32_t size) {
+    const int fd = file_fd(h);
+    if (fd < 0) return kErrInvalidHandle;
+    if (cls != 6u) return 50u; // ERROR_NOT_SUPPORTED
+    if (size < 8u || !gptr(va, 8u)) return kErrInvalidParam;
+    return ::ftruncate(fd, static_cast<off_t>(rd32(va) | static_cast<uint64_t>(rd32(va + 4u)) << 32)) == 0 ? 0u : error_of(errno);
+}
+
+uint32_t Win::k32_set_file_info(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t err = set_file_info(arg(regs, 0), arg(regs, 1), arg(regs, 2), arg(regs, 3));
+    return err ? (set_last_error(err), 0u) : 1u;
+}
+
+// NTSTATUS values that RtlNtStatusToDosError makes the error of again
+static uint32_t nt_status(uint32_t err) { return !err ? 0u : err == kErrNoMoreFiles ? 0x80000006u : 0xC0070000u | err; }
+
+uint32_t Win::nt_status_to_dos_error(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t s = arg(regs, 0);
+    return s == 0x80000006u ? kErrNoMoreFiles : (s >> 16) == 0xC007u ? s & 0xFFFFu : !s ? 0u : 317u /* ERROR_MR_MID_NOT_FOUND */;
+}
+
+uint32_t Win::nt_query_directory_file(Machine&, abi::x86::VmRegs& regs) {
+    uint32_t written = 0;
+    const uint32_t cls = arg(regs, 7) != 37u /* FileIdBothDirectoryInformation */ ? ~0u : (arg(regs, 10) & 0xFFu) ? 11u : 10u, name = arg(regs, 9);
+    const std::string pattern = name && rd16(name) ? read_wstr(rd32(name + 4u), rd16(name) / 2u) : "*";
+    const uint32_t s = nt_status(file_info_class(arg(regs, 0), cls, arg(regs, 5), arg(regs, 6), written, (arg(regs, 8) & 0xFFu) != 0, pattern)), io = arg(regs, 4);
+    return wr32(io, s), wr32(io + 4u, written), s;
+}
+
+uint32_t Win::nt_query_information_file(Machine&, abi::x86::VmRegs& regs) {
+    uint32_t written = 0;
+    const uint32_t nt = arg(regs, 4), cls = nt == 5u ? 1u : nt == 35u ? 9u : ~0u; // FileStandardInformation, FileAttributeTagInformation
+    const uint32_t s = nt_status(file_info_class(arg(regs, 0), cls, arg(regs, 2), arg(regs, 3), written)), io = arg(regs, 1);
+    return wr32(io, s), wr32(io + 4u, written), s;
+}
+
+uint32_t Win::nt_set_information_file(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t cls = arg(regs, 4) == 20u ? 6u : ~0u; // FileEndOfFileInformation
+    const uint32_t s = nt_status(set_file_info(arg(regs, 0), cls, arg(regs, 2), arg(regs, 3))), io = arg(regs, 1);
+    return wr32(io, s), wr32(io + 4u, 0u), s;
+}
+
+// By their units, small ASCII letters as capitals with nocase
+int Win::compare_units(uint32_t a, uint32_t na, uint32_t b, uint32_t nb, bool nocase) const {
+    const auto unit = [&](uint32_t va, uint32_t i) -> uint32_t {
+        const uint32_t c = rd16(va + i * 2u);
+        return nocase && c >= 'a' && c <= 'z' ? c - 32u : c;
+    };
+    for (uint32_t i = 0; i < na && i < nb; ++i)
+        if (const uint32_t x = unit(a, i), y = unit(b, i); x != y) return x < y ? -1 : 1;
+    return na < nb ? -1 : na > nb;
+}
+
+uint32_t Win::k32_compare_string_ordinal(Machine&, abi::x86::VmRegs& regs) {
+    uint32_t n[2] = {arg(regs, 1), arg(regs, 3)};
+    for (uint32_t i = 0; i < 2u; ++i)
+        if (n[i] == ~0u)
+            for (n[i] = 0; rd16(arg(regs, i * 2u) + n[i] * 2u);) ++n[i];
+    return static_cast<uint32_t>(2 + compare_units(arg(regs, 0), n[0], arg(regs, 2), n[1], arg(regs, 4) != 0));
+}
+
+uint32_t Win::nt_compare_unicode_string(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t a = arg(regs, 0), b = arg(regs, 1);
+    return static_cast<uint32_t>(compare_units(rd32(a + 4u), rd16(a) / 2u, rd32(b + 4u), rd16(b) / 2u, (arg(regs, 2) & 0xFFu) != 0));
+}
+
+uint32_t Win::k32_create_pipe(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t out[2] = {arg(regs, 0), arg(regs, 1)};
+    int fds[2];
+    if (!gptr(out[0], 4u) || !gptr(out[1], 4u)) return set_last_error(kErrInvalidParam), 0u;
+    if (::pipe(fds) != 0) return set_last_error(4u /* ERROR_TOO_MANY_OPEN_FILES */), 0u;
+    for (uint32_t i = 0; i < 2u; ++i) {
+        (void)::fcntl(fds[i], F_SETFD, FD_CLOEXEC);
+        HandleObj o;
+        o.kind = HandleKind::kFile;
+        o.fd = fds[i];
+        wr32(out[i], alloc_handle(std::move(o)));
+    }
+    return 1u;
+}
+
+uint32_t Win::k32_peek_named_pipe(Machine&, abi::x86::VmRegs& regs) {
+    const int fd = file_fd(arg(regs, 0));
+    if (fd < 0) return set_last_error(kErrInvalidHandle), 0u;
+    if (arg(regs, 1)) return set_last_error(50u /* ERROR_NOT_SUPPORTED */), 0u; // the bytes themselves
+    pollfd p{fd, POLLIN, 0};
+    const bool ready = ::poll(&p, 1, 0) > 0;
+    int avail = 0;
+    if (ready && (p.revents & POLLIN) && (::ioctl(fd, FIONREAD, &avail) != 0 || avail <= 0)) avail = (p.revents & POLLHUP) ? 0 : 1;
+    if (!avail && ready && (p.revents & POLLHUP)) return set_last_error(109u /* ERROR_BROKEN_PIPE */), 0u;
+    const uint32_t values[3] = {0u, static_cast<uint32_t>(avail), 0u};
+    for (uint32_t i = 0; i < 3u; ++i)
+        if (const uint32_t va = arg(regs, 3u + i)) wr32(va, values[i]);
+    return 1u;
+}
+
+uint32_t Win::k32_get_system_time_as_ft(Machine&, abi::x86::VmRegs& regs) {
+    timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    wr64(*this, arg(regs, 0), filetime(ts));
+    return 0u;
 }
 
 uint32_t Win::k32_device_io_control(Machine& machine, abi::x86::VmRegs& regs) {
@@ -627,15 +914,18 @@ uint32_t Win::k32_device_io_control(Machine& machine, abi::x86::VmRegs& regs) {
 
 uint32_t Win::k32_get_file_type(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t h = arg(regs, 0);
-    if (h == 0xFFFFFFF6u || h == 0xFFFFFFF5u || h == 0xFFFFFFF4u) return 2u; // FILE_TYPE_CHAR
-    return get_handle(h, HandleKind::kFile) ? 1u : 0u; // FILE_TYPE_DISK
+    const HandleObj* const o = get_handle(h, HandleKind::kFile);
+    const int fd = file_fd(h);
+    struct stat st{};
+    if (fd < 0 || ::fstat(fd, &st) != 0) return o ? 1u : 0u;
+    return S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) ? 1u : S_ISCHR(st.st_mode) ? 2u : 3u; // FILE_TYPE_DISK, _CHAR, _PIPE
 }
 
 uint32_t Win::k32_flush_file_buffers(Machine&, abi::x86::VmRegs&) { return 1u; }
 
 uint32_t Win::k32_delete_file_a(Machine&, abi::x86::VmRegs& regs) {
     bool is_ro = false;
-    if (win_unlink(read_cstr(arg(regs, 0)), &is_ro)) {
+    if (win_unlink(read_text(arg(regs, 0)), &is_ro)) {
         set_last_error(0u);
         return 1u;
     }
@@ -645,7 +935,7 @@ uint32_t Win::k32_delete_file_a(Machine&, abi::x86::VmRegs& regs) {
 
 uint32_t Win::k32_create_directory_a(Machine&, abi::x86::VmRegs& regs) {
     uint32_t err = 3u;
-    if (win_mkdir(read_cstr(arg(regs, 0)), &err)) {
+    if (win_mkdir(read_text(arg(regs, 0)), &err)) {
         set_last_error(0u);
         return 1u;
     }
@@ -656,7 +946,7 @@ uint32_t Win::k32_create_directory_a(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::k32_get_file_attributes_a(Machine&, abi::x86::VmRegs& regs) {
     struct stat st{};
     bool is_ro = false;
-    if (!win_stat(read_cstr(arg(regs, 0)), st, &is_ro)) {
+    if (!win_stat(read_text(arg(regs, 0)), st, &is_ro)) {
         set_last_error(kErrFileNotFound);
         return 0xFFFFFFFFu;
     }
@@ -668,13 +958,13 @@ uint32_t Win::k32_get_file_attributes_a(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::k32_get_current_directory_a(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t cap = arg(regs, 0);
     const uint32_t buf = arg(regs, 1);
-    const uint32_t need = static_cast<uint32_t>(_win_cwd.size() + 1u);
+    const uint32_t need = text_size(_win_cwd) + 1u;
     if (!buf || cap < need) return need;
-    return write_cstr(buf, cap, _win_cwd);
+    return write_text(buf, cap, _win_cwd);
 }
 
 uint32_t Win::k32_set_current_directory_a(Machine&, abi::x86::VmRegs& regs) {
-    const std::string wpath = read_cstr(arg(regs, 0));
+    const std::string wpath = read_text(arg(regs, 0));
     const ResolvedPath rp = resolve_win_path(wpath);
     struct stat st{};
     if (!rp.valid || !win_stat(wpath, st) || !S_ISDIR(st.st_mode)) {
@@ -697,7 +987,7 @@ uint32_t Win::k32_set_current_directory_a(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::k32_find_first_file_a(Machine&, abi::x86::VmRegs& regs) {
-    std::string wp = read_cstr(arg(regs, 0));
+    std::string wp = read_text(arg(regs, 0));
     const uint32_t data_va = arg(regs, 1);
     for (char& c : wp) if (c == '\\') c = '/';
     const size_t sl = wp.find_last_of('/');
@@ -721,7 +1011,7 @@ uint32_t Win::k32_find_first_file_a(Machine&, abi::x86::VmRegs& regs) {
         set_last_error(kErrFileNotFound);
         return kInvalidHandle;
     }
-    fill_find_data_a(*this, data_va, fs->entries[0]);
+    fill_find_data(*this, data_va, fs->entries[0], _wide);
     fs->pos = 1u;
     HandleObj o;
     o.kind = HandleKind::kFind;
@@ -740,7 +1030,7 @@ uint32_t Win::k32_find_next_file_a(Machine&, abi::x86::VmRegs& regs) {
         set_last_error(kErrNoMoreFiles);
         return 0;
     }
-    fill_find_data_a(*this, arg(regs, 1), o->find->entries[o->find->pos++]);
+    fill_find_data(*this, arg(regs, 1), o->find->entries[o->find->pos++], _wide);
     return 1u;
 }
 
@@ -861,11 +1151,11 @@ uint32_t Win::k32_unmap_view_of_file(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::k32_close_handle(Machine&, abi::x86::VmRegs& regs) {
     constexpr uint64_t kKernelKinds = kind_bit(HandleKind::kFile) | kind_bit(HandleKind::kMapping) |
                                       kind_bit(HandleKind::kEvent) | kind_bit(HandleKind::kMutex) |
-                                      kind_bit(HandleKind::kSemaphore) | kind_bit(HandleKind::kThread);
-    return close_handle_kind(arg(regs, 0), kKernelKinds) ? 1u : 0u;
+                                      kind_bit(HandleKind::kSemaphore) | kind_bit(HandleKind::kThread) |
+                                      kind_bit(HandleKind::kProcess);
+    if (close_handle_kind(arg(regs, 0), kKernelKinds)) return 1u;
+    return set_last_error(kErrInvalidHandle), 0u;
 }
-
-uint32_t Win::k32_get_std_handle(Machine&, abi::x86::VmRegs& regs) { return arg(regs, 0); }
 
 uint32_t Win::k32_write_console_a(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t buf_va = arg(regs, 1), count = arg(regs, 2), out_va = arg(regs, 3);
@@ -874,6 +1164,16 @@ uint32_t Win::k32_write_console_a(Machine&, abi::x86::VmRegs& regs) {
     if (out_va) wr32(out_va, count);
     return 1u;
 }
+
+uint32_t Win::k32_write_console_w(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t count = arg(regs, 2), out_va = arg(regs, 3);
+    const std::string s = read_wstr(arg(regs, 1), count);
+    if (!s.empty()) (void)::write(1, s.data(), s.size());
+    if (out_va) wr32(out_va, count);
+    return 1u;
+}
+
+uint32_t Win::k32_no_console(Machine&, abi::x86::VmRegs&) { return set_last_error(kErrInvalidHandle), 0u; }
 
 uint32_t Win::k32_get_module_handle_a(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t name_va = arg(regs, 0);
@@ -906,8 +1206,8 @@ uint32_t Win::k32_get_module_handle_w(Machine&, abi::x86::VmRegs& regs) {
 
 uint32_t Win::k32_get_module_filename_a(Machine&, abi::x86::VmRegs& regs) {
     Module* m = find_module_by_handle(arg(regs, 0));
-    if (!m) return write_cstr(arg(regs, 1), arg(regs, 2), "C:\\app.exe");
-    return write_cstr(arg(regs, 1), arg(regs, 2), module_path(m->host_path, m->name));
+    if (!m) return write_text(arg(regs, 1), arg(regs, 2), "C:\\app.exe");
+    return write_text(arg(regs, 1), arg(regs, 2), module_path(m->host_path, m->name));
 }
 
 std::string Win::module_path(const std::string& path, const std::string& name) const {
@@ -944,7 +1244,7 @@ std::string Win::module_path(const std::string& path, const std::string& name) c
 }
 
 uint32_t Win::k32_load_library_a(Machine&, abi::x86::VmRegs& regs) {
-    std::string raw = read_cstr(arg(regs, 0));
+    std::string raw = read_text(arg(regs, 0));
     if (raw.empty()) return 0;
     std::string base = raw;
     for (char& c : base) if (c == '\\') c = '/';
@@ -1030,11 +1330,8 @@ uint32_t Win::k32_get_proc_address(Machine&, abi::x86::VmRegs& regs) {
     return addr;
 }
 
-uint32_t Win::k32_get_command_line_w(Machine&, abi::x86::VmRegs&) { return _cmdline_va + 2048u; }
+uint32_t Win::k32_get_command_line_w(Machine&, abi::x86::VmRegs&) { return _cmdline_w_va; }
 uint32_t Win::k32_get_command_line_a(Machine&, abi::x86::VmRegs&) { return _cmdline_va; }
-uint32_t Win::k32_get_env_strings_a(Machine&, abi::x86::VmRegs&) { return _env_va; }
-uint32_t Win::k32_free_env_strings_a(Machine&, abi::x86::VmRegs&) { return 1u; }
-
 uint32_t Win::k32_get_startup_info_a(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t va = arg(regs, 0);
     if (uint8_t* p = gptr(va, 68u)) {
@@ -1149,7 +1446,7 @@ uint32_t Win::k32_get_local_time(Machine&, abi::x86::VmRegs& regs) {
     return 0;
 }
 uint32_t Win::k32_get_current_process(Machine&, abi::x86::VmRegs&) { return 0xFFFFFFFFu; }
-uint32_t Win::k32_get_current_process_id(Machine&, abi::x86::VmRegs&) { return 1000u; }
+uint32_t Win::k32_get_current_process_id(Machine&, abi::x86::VmRegs&) { return static_cast<uint32_t>(::getpid()); }
 uint32_t Win::k32_get_current_thread(Machine&, abi::x86::VmRegs&) { return 0xFFFFFFFEu; }
 uint32_t Win::k32_get_current_thread_id(Machine&, abi::x86::VmRegs&) {
     return _cur_thread < _threads.size() ? _threads[_cur_thread].tid : 1001u;
@@ -1295,64 +1592,6 @@ uint32_t Win::k32_create_mutex_a(Machine&, abi::x86::VmRegs& regs) {
 }
 uint32_t Win::k32_release_mutex(Machine&, abi::x86::VmRegs&) { return 1u; }
 
-uint32_t Win::k32_wait_single(Machine& machine, abi::x86::VmRegs& regs) {
-    const uint32_t hval = arg(regs, 0);
-    const uint32_t ms = arg(regs, 1);
-    HandleObj* h = get_handle(hval);
-    if (!h) return 0u;
-    if (h->kind == HandleKind::kThread) {
-        const size_t ti = h->aux0;
-        if (ti < _threads.size() && !_threads[ti].exited) {
-            if (ms == 0) return 0x00000102u; // WAIT_TIMEOUT
-            regs.rax = 0u;
-            _threads[_cur_thread].wait_handle = hval;
-            _threads[_cur_thread].wait_deadline_ns = (ms == 0xFFFFFFFFu) ? 0ull : (qpc_now() * 1000ull + static_cast<uint64_t>(ms) * 1'000'000ull);
-            if (yield_thread(machine, regs, true)) return 0u;
-            return static_cast<uint32_t>(regs.rax);
-        }
-        return 0u;
-    }
-    if (h->kind == HandleKind::kSemaphore) {
-        if (h->aux0 > 0u) {
-            --h->aux0;
-            return 0u;
-        }
-        if (ms == 0) return 0x00000102u; // WAIT_TIMEOUT
-        if (_threads.size() > 1u) {
-            regs.rax = 0u;
-            _threads[_cur_thread].wait_handle = hval;
-            _threads[_cur_thread].semaphore_order = ++_semaphore_order;
-            _threads[_cur_thread].wait_deadline_ns = (ms == 0xFFFFFFFFu) ? 0ull : (qpc_now() * 1000ull + static_cast<uint64_t>(ms) * 1'000'000ull);
-            if (yield_thread(machine, regs, true)) return 0u;
-            return static_cast<uint32_t>(regs.rax);
-        }
-        if (ms != 0xFFFFFFFFu) {
-            sleep_pumped(ms);
-            return 0x00000102u;
-        }
-        return 0u;
-    }
-    if (h->kind == HandleKind::kEvent) {
-        if (h->flag1) {
-            if (!h->flag0) h->flag1 = false;
-            return 0u;
-        }
-        if (ms == 0) return 0x00000102u; // WAIT_TIMEOUT
-        if (_threads.size() > 1u) {
-            regs.rax = 0u;
-            _threads[_cur_thread].wait_handle = hval;
-            _threads[_cur_thread].wait_deadline_ns = (ms == 0xFFFFFFFFu) ? 0ull : (qpc_now() * 1000ull + static_cast<uint64_t>(ms) * 1'000'000ull);
-            if (yield_thread(machine, regs, true)) return 0u;
-            return static_cast<uint32_t>(regs.rax);
-        }
-        if (ms != 0xFFFFFFFFu) {
-            sleep_pumped(ms);
-            return 0x00000102u; // WAIT_TIMEOUT
-        }
-    }
-    return 0u; /* WAIT_OBJECT_0 */
-}
-
 uint32_t Win::k32_interlocked_inc(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t va = arg(regs, 0);
     const uint32_t v = rd32(va) + 1u;
@@ -1378,40 +1617,48 @@ uint32_t Win::k32_mb_to_wc(Machine&, abi::x86::VmRegs& regs) {
     std::string s;
     if (static_cast<int32_t>(src_len_raw) < 0) {
         if (!src_va) { set_last_error(kErrInvalidParam); return 0; }
-        s = read_cstr(src_va, 65536u);
+        s = read_cstr(src_va, _arena_size);
         s.push_back('\0');
     } else {
-        const uint32_t slen = src_len_raw > 65536u ? 65536u : src_len_raw;
+        const uint32_t slen = src_len_raw;
         if (slen > 0) {
             const uint8_t* sp = gptr(src_va, slen);
             if (!sp) { set_last_error(kErrInvalidParam); return 0; }
             s.assign(reinterpret_cast<const char*>(sp), slen);
         }
     }
-    if (dst_cap == 0) return static_cast<uint32_t>(s.size());
-    const uint32_t n = s.size() < dst_cap ? static_cast<uint32_t>(s.size()) : dst_cap;
-    if (!gptr(dst_va, n * 2u)) { set_last_error(kErrInvalidParam); return 0; }
-    for (uint32_t i = 0; i < n; ++i) wr16(dst_va + i * 2u, static_cast<uint8_t>(s[i]));
-    return n;
+    std::vector<uint16_t> units;
+    if (arg(regs, 0) != kCpUtf8) units.assign(reinterpret_cast<const uint8_t*>(s.data()), reinterpret_cast<const uint8_t*>(s.data()) + s.size());
+    else if (!utf8::to_utf16(s.data(), s.size(), [&](uint16_t c) { units.push_back(c); }) && (arg(regs, 1) & 8u /* MB_ERR_INVALID_CHARS */))
+        return set_last_error(1113u /* ERROR_NO_UNICODE_TRANSLATION */), 0u;
+    if (dst_cap == 0) return static_cast<uint32_t>(units.size());
+    if (units.size() > dst_cap) return set_last_error(122u /* ERROR_INSUFFICIENT_BUFFER */), 0u;
+    if (!gptr(dst_va, static_cast<uint32_t>(units.size() * 2u))) { set_last_error(kErrInvalidParam); return 0; }
+    for (size_t i = 0; i < units.size(); ++i) wr16(dst_va + static_cast<uint32_t>(i * 2u), units[i]);
+    return static_cast<uint32_t>(units.size());
 }
 
 uint32_t Win::k32_wc_to_mb(Machine&, abi::x86::VmRegs& regs) {
-    const uint32_t src_va = arg(regs, 2), src_len_raw = arg(regs, 3), dst_va = arg(regs, 4), dst_cap = arg(regs, 5);
+    const uint32_t src_va = arg(regs, 2), dst_va = arg(regs, 4), dst_cap = arg(regs, 5);
+    uint32_t len = arg(regs, 3);
+    if (static_cast<int32_t>(len) < 0)
+        for (len = 1; gptr(src_va + (len - 1u) * 2u, 2u) && rd16(src_va + (len - 1u) * 2u);) ++len;
+    if (len && (!src_va || len > _arena_size / 2u || !gptr(src_va, len * 2u))) return set_last_error(kErrInvalidParam), 0u;
     std::string s;
-    if (static_cast<int32_t>(src_len_raw) < 0) {
-        if (!src_va) { set_last_error(kErrInvalidParam); return 0; }
-        s = read_wstr_ascii(src_va, 65536u);
-        s.push_back('\0');
+    const auto at = [&](size_t i) { return rd16(src_va + static_cast<uint32_t>(i * 2u)); };
+    if (arg(regs, 0) != kCpUtf8) {
+        for (uint32_t i = 0; i < len; ++i) s.push_back(static_cast<char>(at(i) < 256u ? at(i) : '?'));
     } else {
-        const uint32_t slen = src_len_raw > 65536u ? 65536u : src_len_raw;
-        if (slen > 0 && !gptr(src_va, slen * 2u)) { set_last_error(kErrInvalidParam); return 0; }
-        s = read_wstr_ascii(src_va, slen);
+        utf8::from_utf16(len, at, [&](uint32_t c) {
+            char b[utf8::kMostBytes];
+            s.append(b, utf8::encode(c, b));
+        });
     }
-    if (dst_cap == 0) return static_cast<uint32_t>(s.size());
-    const uint32_t n = s.size() < dst_cap ? static_cast<uint32_t>(s.size()) : dst_cap;
-    uint8_t* dst = n ? gptr(dst_va, n) : nullptr;
-    if (n && !dst) { set_last_error(kErrInvalidParam); return 0; }
-    if (n) memcpy(dst, s.data(), n);
+    const uint32_t n = static_cast<uint32_t>(s.size());
+    if (dst_cap == 0) return n;
+    if (n > dst_cap) return set_last_error(122u /* ERROR_INSUFFICIENT_BUFFER */), 0u;
+    if (n && !gptr(dst_va, n)) return set_last_error(kErrInvalidParam), 0u;
+    if (n) memcpy(gptr(dst_va, n), s.data(), n);
     return n;
 }
 
@@ -1480,7 +1727,7 @@ uint32_t Win::k32_get_system_info(Machine&, abi::x86::VmRegs& regs) {
 }
 
 uint32_t Win::k32_output_debug_string_a(Machine&, abi::x86::VmRegs& regs) {
-    const std::string s = read_cstr(arg(regs, 0));
+    const std::string s = read_text(arg(regs, 0));
     fprintf(stderr, "vrtl[win:dbg]: %s%s", s.c_str(), (!s.empty() && s.back() == '\n') ? "" : "\n");
     return 0;
 }

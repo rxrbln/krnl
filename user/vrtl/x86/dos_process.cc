@@ -122,12 +122,12 @@ static std::string dos_path(const std::string& host) {
 // D:\DIR\NAME of a path of the host. Drives other than C come first (such as --cdrom D:), so that installers launched
 // from them know their source.
 bool Dos::path_on_drive(const std::string& host, std::string& out) const {
-    std::string path = host;
-    if (char cwd[1024]{}; (path.empty() || path[0] != '/') && ::getcwd(cwd, sizeof(cwd))) {
-        std::string base(cwd);
-        if (!base.empty() && base.back() != '/') base.push_back('/');
-        path = base + (path.compare(0, 2u, "./") == 0 ? path.substr(2u) : path);
-    }
+    const size_t name = host.rfind('/') + 1u;
+    char* const dir = ::realpath(name ? host.substr(0, name).c_str() : ".", nullptr);
+    if (!dir) return false;
+    std::string path = dir;
+    free(dir);
+    path += (path.back() == '/' ? "" : "/") + host.substr(name);
     size_t best = 0;
     for (uint8_t d = 0; d < 26u; ++d) {
         const std::string& r = _drives[d].root;
@@ -138,6 +138,11 @@ bool Dos::path_on_drive(const std::string& host, std::string& out) const {
         best = r.size(), out = std::string{static_cast<char>('A' + d), ':'} + dos_path(path.substr(n + 1u));
     }
     return best != 0;
+}
+
+void Dos::launcher(const std::vector<const char*>& env, const char* dir) {
+    _extra_env.insert(_extra_env.end(), env.begin(), env.end());
+    if (dir) _start_dir = dir;
 }
 
 // Runs a program, or only loads it (AL=1) and tells its entry in the caller's block.
@@ -157,6 +162,11 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
         } else {
             const size_t slash = path.rfind('/');
             canonical(dos_path(slash == std::string::npos ? path : path.substr(slash + 1)), name, &exec_drv);
+        }
+        if (!_start_dir.empty() && path_on_drive(_start_dir, on_drive)) {
+            std::string dir;
+            (void)canonical(on_drive, dir, &_cur_drive);
+            _drives[_cur_drive].cwd = dir;
         }
         struct stat st{};
         if (stat(host.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return kNoFile;
@@ -185,7 +195,16 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
     if (!_psp && _machine->has_sb16()) strings += Sb16::kBlaster, strings += '\0';
     if (!_psp && _machine->has_gus()) strings += Gus::kUltrasnd, strings += '\0';
     if (!_psp)
-        for (const std::string& e : _extra_env) strings += e, strings += '\0';
+        for (const std::string& e : _extra_env) { // as SET: in the place of the old one, and without a value none
+            const std::string name = e.substr(0, e.find('=', 1)) + '=';
+            if (e == "-") strings.clear();
+            for (size_t at = 0; at < strings.size(); at = strings.find('\0', at) + 1u)
+                if (strncasecmp(strings.c_str() + at, name.c_str(), name.size()) == 0) {
+                    strings.erase(at, strings.find('\0', at) + 1u - at);
+                    break;
+                }
+            if (name.size() < e.size() && e[0] != '=') strings += e, strings += '\0';
+        }
     if (_psp)
         for (uint32_t at = linear(environment ? environment : _vm.get<uint16_t>(linear(_psp, kPspEnv)), 0);
              strings.size() < kMaxEnv && _vm.at(at, 1) && _vm.get<char>(at);) {

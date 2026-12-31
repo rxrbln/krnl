@@ -27,8 +27,8 @@ extern const char* const kProgramUsage;
 class Machine;
 
 struct Program {
-    std::vector<const char*> drives, cdroms, floppies;
-    const char *sysroot = nullptr, *load_state = nullptr, *save_state = nullptr;
+    std::vector<const char*> drives, cdroms, floppies, env;
+    const char *cwd = nullptr, *sysroot = nullptr, *load_state = nullptr, *save_state = nullptr;
     unsigned long mib = 0, ems = 8, cycles = 0, mhz = 0, tsc_max_mhz = 0; // 0 MiB: what suits the kind of program
     int dpmi = 0;
     bool window = true, window_text = false, term = false, gameport = true, boot = false;
@@ -39,6 +39,7 @@ struct Program {
     int run(Vm& vm, Console& console, const GuestSpec& spec, int argc, char* const* argv); // argv[0] is the program
 
 private:
+    std::vector<std::string> own_options(char* const* argv) const;
     Stop run_machine(Machine& machine);
     int run_linux(Vm& vm, Console& console, bool long_mode, int argc, char* const* argv);
     int run_windows(Vm& vm, Console& console, bool sound, int argc, char* const* argv);

@@ -82,16 +82,7 @@ void Win::add_drive(char letter, const char* host_path, bool is_cdrom, bool read
     if (letter >= 'a' && letter <= 'z') letter = static_cast<char>(letter - 'a' + 'A');
     if (letter < 'A' || letter > 'Z') return;
     std::string dir(host_path);
-    if (dir[0] != '/') {
-        char cwd_buf[512]{};
-        if (::getcwd(cwd_buf, sizeof(cwd_buf))) {
-            std::string base(cwd_buf);
-            if (dir == ".") dir = base;
-            else if (dir.size() >= 2u && dir[0] == '.' && dir[1] == '/') dir = join_host_path(base, dir.substr(2u));
-            else dir = join_host_path(base, dir);
-        }
-    }
-    while (dir.size() > 1u && dir.back() == '/') dir.pop_back();
+    if (char* const real = ::realpath(host_path, nullptr)) dir = real, ::free(real);
     DriveMap& dm = _drives[letter - 'A'];
     if (dm.dir_fd >= 0) {
         ::close(dm.dir_fd);
@@ -544,6 +535,22 @@ bool Win::win_rename(const std::string& src_win, const std::string& dst_win, boo
     return ok;
 }
 
+uint64_t Win::filetime(const timespec& t) {
+    const int64_t s = t.tv_sec > 0 ? t.tv_sec : 946684800; // 2000-01-01 for a file without a time
+    return static_cast<uint64_t>(s + 11644473600) * 10'000'000u + static_cast<uint64_t>(t.tv_nsec) / 100u;
+}
+
+Win::FindEntry Win::find_entry(const struct stat& st, bool read_only) {
+    FindEntry fe;
+    fe.attrs = (S_ISDIR(st.st_mode) ? 0x10u : 0x20u) | (read_only ? 0x01u : 0u); // FILE_ATTRIBUTE_READONLY
+    fe.size = S_ISDIR(st.st_mode) ? 0u : static_cast<uint64_t>(st.st_size);
+    fe.id = static_cast<uint64_t>(st.st_ino);
+    fe.created = filetime(st.st_ctim);
+    fe.accessed = filetime(st.st_atim);
+    fe.written = filetime(st.st_mtim);
+    return fe;
+}
+
 bool Win::win_find_entries(const std::string& dir_win, const std::string& pattern, FindState& out) const {
     const ResolvedPath rp = resolve_win_path(dir_win.empty() ? _win_cwd : dir_win);
     if (!rp.valid) return false;
@@ -596,11 +603,8 @@ bool Win::win_find_entries(const std::string& dir_win, const std::string& patter
         struct stat st{};
         if (!stat_entry_nofollow(dir_fd, resolved_dir, e->d_name, st)) continue;
         if (S_ISLNK(st.st_mode)) continue;
-        FindEntry fe;
+        FindEntry fe = find_entry(st, rp.read_only);
         fe.name = e->d_name;
-        fe.attrs = S_ISDIR(st.st_mode) ? 0x10u : 0x20u;
-        if (rp.read_only) fe.attrs |= 0x01u; // FILE_ATTRIBUTE_READONLY
-        fe.size = static_cast<uint64_t>(st.st_size);
         out.entries.push_back(std::move(fe));
     }
     ::closedir(d);

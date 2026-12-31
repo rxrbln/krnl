@@ -3090,24 +3090,9 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                 close(fd);
                 if (n != 2 || magic[0] != 'M' || magic[1] != 'Z') break;
             }
-            const std::string tail = end == std::string::npos ? "" : cmd.substr(end + 1);
-            // Reuse the host-selected emulator. Never interpret the guest command as a host program.
-            const bool has_slash = _launcher.find('/') != std::string::npos;
-            if (_launcher.empty() || (has_slash && stat(_launcher.c_str(), &st))) { ret = 2; break; }
-            const auto pid = fork();
-            if (!pid) {
-                std::vector<const char*> args{_launcher.c_str(), "--screen", show && _allow_window ? "window" : "none"};
-                if (!_allow_sound) { args.push_back("--sound"); args.push_back("none"); }
-                args.push_back("--");
-                args.push_back(path.c_str());
-                if (!tail.empty()) args.push_back(tail.c_str());
-                args.push_back(nullptr);
-                if (has_slash) execv(args[0], const_cast<char* const*>(args.data()));
-                else execvp(args[0], const_cast<char* const*>(args.data()));
-                _exit(1);
-            }
-            if (pid > 0) _win16_children.push_back(pid);
-            ret = pid < 0 ? 8 : 33;
+            Child child;
+            ret = start_process("", cmd.substr(begin - quoted), _env, _win_cwd, _std, false, child, show && _allow_window ? "window" : "none");
+            if (!ret) _win16_children.push_back(static_cast<int>(child.pid)), ret = 33;
             break;
         }
         case 169: ret = available; break;

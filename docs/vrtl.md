@@ -489,6 +489,21 @@ calls of a static or, with `--sysroot`, dynamic Linux program. Both read and wri
 order: `Vm::load` and `Vm::store`, `abi::Le` in structures, `LinuxAbi::get` and `LinuxAbi::put` with the widths of the fields.
 On big-endian hosts OpenGL draws the arrays of a program element by element, without buffer objects.
 
+A Windows program runs as on Windows 98, with 128 MB of memory if `-m` does not say otherwise:
+
+```
+vrtl BIN/RIVR.EXE --target x86-64 -O2 x.rv -o x
+vrtl --env LIB=C:\\LIB --cwd src BUILD.EXE
+```
+
+- **Directories**: a console program starts in the current directory of the host, which is drive C; the directory of the
+  program itself becomes drive D if it is elsewhere. A program with windows starts in its own directory. `--cwd DIR` starts it
+  in another one, `--drive LETTER=DIR` adds drives.
+- **Environment**: `--env NAME=VALUE` sets a variable, `--env NAME` removes one, `--env -` all of them; for DOS programs, too.
+- **Child processes** (`win_process.cc`): each is another `vrtl` with the same options, drives and memory size, with the standard
+  handles, the environment and the directory that its parent gives. Exit codes above 255 lose their upper bits.
+- **Files**: names and texts in the ANSI code page, UTF-16 and UTF-8. `NUL`, `CON`, `CONIN$` and `CONOUT$` are devices.
+
 ## Test
 
 ```

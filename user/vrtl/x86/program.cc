@@ -15,7 +15,9 @@
 #include "window.h"
 
 #include "libc/fcntl.h"
+#include "libc/getopt.h"
 #include "libc/stdio.h"
+#include "libc/stdlib.h"
 #include "libc/string.h"
 #include "libc/unistd.h"
 
@@ -43,6 +45,8 @@ const option kProgramOptions[] = {
     {"cycles", required_argument, nullptr, 0},
     {"mhz", required_argument, nullptr, 0},
     {"sysroot", required_argument, nullptr, 'L'},
+    {"env", required_argument, nullptr, 0},
+    {"cwd", required_argument, nullptr, 0},
     {nullptr, 0, nullptr, 0},
 };
 
@@ -64,6 +68,9 @@ const char* const kProgramUsage =
     "      --ems MIB                   expanded memory (8), 0: none\n"
     "      --dpmi auto|on|off          DPMI 1.0 host (auto)\n"
     "  -D, --drive LETTER=DIR[,ro]     map an extra DOS drive letter\n"
+    "      --env NAME[=VALUE]          a variable in the environment of the DOS or Windows program; NAME alone removes it,\n"
+    "                                  - all of them\n"
+    "      --cwd DIR                   the directory where it starts, on one of its drives\n"
     "      --cdrom ISO_CUE_OR_DIR      mount an ISO/CUE image or directory for DOS or Windows\n"
     "      --cycles N                  throttle DOS CPU to N instructions/ms (0: full speed)\n"
     "      --mhz N                     throttle DOS CPU to roughly N MHz (0: full speed)\n";
@@ -121,6 +128,8 @@ bool Program::parse(const char* name, const char* value) {
         return false;
     };
     if (is("sysroot")) return sysroot = value, true;
+    if (is("env")) return env.push_back(value), value[0] && (value[0] != '=' || strchr(value + 1, '=')); // "=C:" is a name of Windows
+    if (is("cwd")) return ::access(cwd = value, X_OK) == 0;
     if (is("load-state")) return load_state = value, true;
     if (is("save-state")) return save_state = value, true;
     if (is("floppy")) return floppies.push_back(value), true;
@@ -186,6 +195,23 @@ int Program::run_linux(Vm& vm, Console& console, bool long_mode, int argc, char*
     return ended("program", stop, linux_user.exit_code());
 }
 
+// Those that child processes get, too; drives, variables and directory are given to each one anew.
+std::vector<std::string> Program::own_options(char* const* argv) const {
+    std::vector<const char*> anew = drives;
+    anew.insert(anew.end(), env.begin(), env.end());
+    if (cwd) anew.push_back(cwd);
+    std::vector<std::string> out;
+    for (char* const* a = argv - optind; a != argv; ++a) {
+        const size_t size = strlen(*a) + 1u;
+        const char* value = nullptr;
+        for (const char* v : anew)
+            if (reinterpret_cast<uintptr_t>(v) - reinterpret_cast<uintptr_t>(*a) < size) value = v;
+        if (!value) out.push_back(*a);
+        else if (value == *a) out.pop_back(); // the option before it
+    }
+    return out;
+}
+
 int Program::run_windows(Vm& vm, Console& console, bool sound, int argc, char* const* argv) {
     abi::VmCaps caps{};
     const bool has_hw = !software && Vm::query(caps) && caps.backend != abi::kVmBackendNone &&
@@ -195,7 +221,6 @@ int Program::run_windows(Vm& vm, Console& console, bool sound, int argc, char* c
     if (!(has_hw ? vm.create(bytes, hw_user32, 0) : vm.create_software(bytes, true))) return 1;
     PciBus none;
     Win win(vm, console, window, sound);
-    win.set_launcher((argv - optind)[0]);
     for (const char* drive : drives) {
         char letter = 0;
         std::string path;
@@ -204,6 +229,7 @@ int Program::run_windows(Vm& vm, Console& console, bool sound, int argc, char* c
         win.add_drive(letter, path.c_str(), cd, ro);
     }
     for (size_t i = 0; i < cdroms.size() && 'D' + i <= 'Z'; ++i) win.add_drive(static_cast<char>('D' + i), cdroms[i], true, true);
+    win.launcher(own_options(argv), env, cwd);
     Machine machine(vm, console, none, &win);
     machine.translate(jit);
     if (!win.start(machine, argv[0], argc, argv, static_cast<uint32_t>(tsc_max_mhz))) return 1;
@@ -257,6 +283,7 @@ int Program::run_dos(Vm& vm, Console& console, const GuestSpec& spec, int argc, 
     }
     for (const char* cd : cdroms)
         if (!dos.add_cdrom(cd)) return 1;
+    dos.launcher(env, cwd);
     console.open();
     if (boot) {
         if (!dos.boot_disk(machine, dos.floppy_count() ? 0x00 : 0x80)) return 1;

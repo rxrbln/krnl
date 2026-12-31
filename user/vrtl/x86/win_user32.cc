@@ -601,6 +601,8 @@ void Win::register_wsock32() {
         reg(dll, "sendto",            20, 6, &Win::ws_sendto);
         reg(dll, "recvfrom",          17, 6, &Win::ws_recvfrom);
         reg(dll, "select",            18, 5, &Win::ws_select);
+        reg(dll, "WSAPoll",            0, 3, &Win::ws_poll);
+        reg(dll, "shutdown",          22, 2, &Win::ws_shutdown);
         reg(dll, "ioctlsocket",       12, 3, &Win::ws_ioctlsocket);
         reg(dll, "setsockopt",        21, 5, &Win::ws_setsockopt);
         reg(dll, "getsockopt",         7, 5, &Win::ws_getsockopt);
@@ -2199,6 +2201,7 @@ uint32_t Win::ws_socket(Machine&, abi::x86::VmRegs& regs) {
     HandleObj o;
     o.kind = HandleKind::kSocket;
     o.fd = fd;
+    o.aux1 = static_cast<uint32_t>(type);
     const uint32_t h = alloc_handle(std::move(o));
     if (!h) {
         ::close(fd);
@@ -2239,9 +2242,10 @@ uint32_t Win::ws_listen(Machine&, abi::x86::VmRegs& regs) {
     }
     return 0u;
 }
-uint32_t Win::ws_accept(Machine&, abi::x86::VmRegs& regs) {
+uint32_t Win::ws_accept(Machine& machine, abi::x86::VmRegs& regs) {
     const int fd = get_socket_fd(arg(regs, 0));
     if (fd < 0) return 0xFFFFFFFFu;
+    if (wait_file(machine, regs, fd, POLLIN)) return 0u;
     sockaddr_storage ss{};
     socklen_t sl = sizeof(ss);
     int cfd = ::accept4(fd, reinterpret_cast<sockaddr*>(&ss), &sl, SOCK_CLOEXEC);
@@ -2256,6 +2260,7 @@ uint32_t Win::ws_accept(Machine&, abi::x86::VmRegs& regs) {
     HandleObj o;
     o.kind = HandleKind::kSocket;
     o.fd = cfd;
+    o.aux1 = SOCK_STREAM;
     const uint32_t ch = alloc_handle(std::move(o));
     if (!ch) {
         ::close(cfd);
@@ -2279,7 +2284,7 @@ uint32_t Win::ws_connect(Machine&, abi::x86::VmRegs& regs) {
         return 0xFFFFFFFFu;
     }
     if (::connect(fd, reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)) != 0) {
-        _wsa_error = errno_to_wsa(errno);
+        _wsa_error = errno == EINPROGRESS ? 10035u /* WSAEWOULDBLOCK */ : errno_to_wsa(errno);
         return 0xFFFFFFFFu;
     }
     return 0u;
@@ -2294,13 +2299,14 @@ uint32_t Win::ws_send(Machine&, abi::x86::VmRegs& regs) {
     if (n < 0) { _wsa_error = errno_to_wsa(errno); return 0xFFFFFFFFu; }
     return static_cast<uint32_t>(n);
 }
-uint32_t Win::ws_recv(Machine&, abi::x86::VmRegs& regs) {
+uint32_t Win::ws_recv(Machine& machine, abi::x86::VmRegs& regs) {
     const int fd = get_socket_fd(arg(regs, 0));
     if (fd < 0) return 0xFFFFFFFFu;
     const uint32_t len = arg(regs, 2);
     uint8_t* p = len ? gptr(arg(regs, 1), len) : nullptr;
     if (len && !p) return 0xFFFFFFFFu;
     const int flags = (arg(regs, 3) & 0x2u /* MSG_PEEK */) ? MSG_PEEK : 0;
+    if (len && wait_file(machine, regs, fd, POLLIN)) return 0u;
     const ssize_t n = len ? ::recv(fd, p, len, flags) : 0;
     if (n < 0) { _wsa_error = errno_to_wsa(errno); return 0xFFFFFFFFu; }
     return static_cast<uint32_t>(n);
@@ -2312,21 +2318,23 @@ uint32_t Win::ws_sendto(Machine&, abi::x86::VmRegs& regs) {
     const uint8_t* p = len ? gptr(arg(regs, 1), len) : nullptr;
     if (len && !p) return 0xFFFFFFFFu;
     sockaddr_in sin{};
-    if (!parse_guest_sockaddr_in(*this, arg(regs, 4), arg(regs, 5), sin)) {
+    const bool addressed = arg(regs, 4) != 0; // else a connected socket
+    if (addressed && !parse_guest_sockaddr_in(*this, arg(regs, 4), arg(regs, 5), sin)) {
         _wsa_error = 10022u;
         return 0xFFFFFFFFu;
     }
-    const ssize_t n = ::sendto(fd, p, len, 0, reinterpret_cast<const sockaddr*>(&sin), sizeof(sin));
+    const ssize_t n = ::sendto(fd, p, len, 0, addressed ? reinterpret_cast<const sockaddr*>(&sin) : nullptr, addressed ? sizeof(sin) : 0);
     if (n < 0) { _wsa_error = errno_to_wsa(errno); return 0xFFFFFFFFu; }
     return static_cast<uint32_t>(n);
 }
-uint32_t Win::ws_recvfrom(Machine&, abi::x86::VmRegs& regs) {
+uint32_t Win::ws_recvfrom(Machine& machine, abi::x86::VmRegs& regs) {
     const int fd = get_socket_fd(arg(regs, 0));
     if (fd < 0) return 0xFFFFFFFFu;
     const uint32_t len = arg(regs, 2);
     uint8_t* p = len ? gptr(arg(regs, 1), len) : nullptr;
     if (len && !p) return 0xFFFFFFFFu;
     const int flags = (arg(regs, 3) & 0x2u /* MSG_PEEK */) ? MSG_PEEK : 0;
+    if (wait_file(machine, regs, fd, POLLIN)) return 0u;
     sockaddr_storage ss{};
     socklen_t sl = sizeof(ss);
     const ssize_t n = ::recvfrom(fd, p, len, flags, reinterpret_cast<sockaddr*>(&ss), &sl);
@@ -2338,6 +2346,50 @@ uint32_t Win::ws_recvfrom(Machine&, abi::x86::VmRegs& regs) {
     }
     return static_cast<uint32_t>(n);
 }
+// Waits in slices for the window's events; other threads of the program get their turn after one slice.
+int Win::wait_sockets(std::vector<pollfd>& fds, int64_t ms) {
+    constexpr int64_t kSlice = 25;
+    const uint64_t start = qpc_now();
+    for (;;) {
+        const int64_t left = ms < 0 ? kSlice : ms - static_cast<int64_t>((qpc_now() - start) / 1000u);
+        const int n = ::poll(fds.data(), static_cast<nfds_t>(fds.size()), static_cast<int>(std::max<int64_t>(0, std::min(left, kSlice))));
+        if (n || (ms >= 0 && left <= kSlice) || _threads.size() > 1u || _quit_posted) return n;
+        pump_window_events();
+        mix_dsound_audio();
+    }
+}
+
+uint32_t Win::ws_shutdown(Machine&, abi::x86::VmRegs& regs) {
+    const int fd = get_socket_fd(arg(regs, 0));
+    if (fd < 0) return _wsa_error = 10038u /* WSAENOTSOCK */, 0xFFFFFFFFu;
+    if (::shutdown(fd, static_cast<int>(arg(regs, 1))) == 0) return 0u; // SD_RECEIVE and the others are SHUT_RD, ...
+    return _wsa_error = errno_to_wsa(errno), 0xFFFFFFFFu;
+}
+
+uint32_t Win::ws_poll(Machine&, abi::x86::VmRegs& regs) {
+    const uint32_t va = arg(regs, 0), n = arg(regs, 1);
+    if (!n || n > _arena_size / 8u || !gptr(va, n * 8u)) return _wsa_error = n ? 10014u : 10022u, 0xFFFFFFFFu;
+    constexpr uint32_t kIn = 0x300u, kOut = 0x10u, kErr = 1u, kHup = 2u, kNval = 4u; // POLLIN and the others of winsock2.h
+    std::vector<pollfd> fds(n);
+    uint32_t invalid = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t h = rd32(va + i * 8u), events = rd16(va + i * 8u + 4u);
+        fds[i].fd = h == 0xFFFFFFFFu ? -1 : get_socket_fd(h);
+        fds[i].events = static_cast<short>(((events & kIn) ? POLLIN : 0) | ((events & kOut) ? POLLOUT : 0));
+        const bool bad = h != 0xFFFFFFFFu && fds[i].fd < 0;
+        invalid += bad;
+        wr16(va + i * 8u + 6u, static_cast<uint16_t>(bad ? kNval : 0u));
+    }
+    const int rc = wait_sockets(fds, invalid ? 0 : static_cast<int32_t>(arg(regs, 2)));
+    if (rc < 0) return _wsa_error = errno_to_wsa(errno), 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < n; ++i) {
+        const short r = fds[i].fd < 0 ? static_cast<short>(0) : fds[i].revents;
+        const uint32_t out = ((r & POLLIN) ? rd16(va + i * 8u + 4u) & kIn : 0u) | ((r & POLLOUT) ? kOut : 0u) | ((r & POLLERR) ? kErr : 0u) | ((r & POLLHUP) ? kHup : 0u);
+        if (out) wr16(va + i * 8u + 6u, static_cast<uint16_t>(out));
+    }
+    return static_cast<uint32_t>(rc) + invalid;
+}
+
 uint32_t Win::ws_select(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t rd_va = arg(regs, 1);
     const uint32_t wr_va = arg(regs, 2);
@@ -2346,6 +2398,7 @@ uint32_t Win::ws_select(Machine&, abi::x86::VmRegs& regs) {
 
     struct SelItem { uint32_t h; int fd; short ev; };
     std::vector<SelItem> items;
+    bool invalid = false;
     auto add_set = [&](uint32_t set_va, short ev) {
         if (!set_va || !gptr(set_va, 4u)) return;
         uint32_t cnt = rd32(set_va);
@@ -2353,7 +2406,7 @@ uint32_t Win::ws_select(Machine&, abi::x86::VmRegs& regs) {
         for (uint32_t i = 0; i < cnt; ++i) {
             const uint32_t h = rd32(set_va + 4u + i * 4u);
             const int fd = get_socket_fd(h);
-            if (fd < 0) continue;
+            if (fd < 0) { invalid = true; continue; }
             bool found = false;
             for (SelItem& it : items) {
                 if (it.h == h) { it.ev = static_cast<short>(it.ev | ev); found = true; break; }
@@ -2363,17 +2416,15 @@ uint32_t Win::ws_select(Machine&, abi::x86::VmRegs& regs) {
     };
     add_set(rd_va, POLLIN);
     add_set(wr_va, POLLOUT);
-    add_set(ex_va, 0);
+    add_set(ex_va, POLLERR); // a connection that failed
+    if (invalid || items.empty()) return _wsa_error = invalid ? 10038u /* WSAENOTSOCK */ : 10022u /* WSAEINVAL */, 0xFFFFFFFFu;
 
-    int timeout_ms = 0;
+    int64_t timeout_ms = -1;
     if (tv_va && gptr(tv_va, 8u)) {
         const int32_t sec = static_cast<int32_t>(rd32(tv_va + 0u));
         const int32_t usec = static_cast<int32_t>(rd32(tv_va + 4u));
         if (sec < 0 || usec < 0) { _wsa_error = 10022u; return 0xFFFFFFFFu; }
-        const int64_t ms = static_cast<int64_t>(sec) * 1000 + (usec + 999) / 1000;
-        timeout_ms = ms > 50 ? 50 : static_cast<int>(ms);
-    } else {
-        timeout_ms = 20;
+        timeout_ms = static_cast<int64_t>(sec) * 1000 + (static_cast<int64_t>(usec) + 999) / 1000;
     }
 
     std::vector<pollfd> pfds(items.size());
@@ -2382,7 +2433,7 @@ uint32_t Win::ws_select(Machine&, abi::x86::VmRegs& regs) {
         pfds[i].events = items[i].ev;
         pfds[i].revents = 0;
     }
-    const int rc = pfds.empty() ? 0 : ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), timeout_ms);
+    const int rc = wait_sockets(pfds, timeout_ms);
     if (rc < 0) {
         _wsa_error = errno_to_wsa(errno);
         return 0xFFFFFFFFu;
@@ -2403,7 +2454,7 @@ uint32_t Win::ws_select(Machine&, abi::x86::VmRegs& regs) {
     };
     write_set(rd_va, POLLIN);
     write_set(wr_va, POLLOUT);
-    if (ex_va && gptr(ex_va, 4u)) wr32(ex_va, 0u);
+    write_set(ex_va, POLLERR);
     return total;
 }
 uint32_t Win::ws_ioctlsocket(Machine&, abi::x86::VmRegs& regs) {
@@ -2479,7 +2530,7 @@ uint32_t Win::ws_getsockopt(Machine&, abi::x86::VmRegs& regs) {
         case 0x1002u: hopt = SO_RCVBUF;    break;
         case 0x1007u: hopt = SO_ERROR;     break;
         default:
-            if (cap >= 4u) wr32(val_va, 0u);
+            if (cap >= 4u) wr32(val_va, wopt == 0x1008u /* SO_TYPE */ ? get_handle(arg(regs, 0))->aux1 : 0u);
             wr32(len_va, cap >= 4u ? 4u : cap);
             return 0u;
         }
