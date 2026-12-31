@@ -222,6 +222,20 @@ int main() {
     utf8::from_utf16(3, [](size_t k) { return uint32_t{k == 1 ? 'a' : 0xD800u}; }, [&](uint32_t c) { lone += c == utf8::kInvalid; });
     CHECK(lone == 2);
 
+    // take() has a way of its own for common characters: all texts of four bytes from the limits of the ranges
+    const uint8_t limits[] = {0, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF, 0xE0, 0xE1, 0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF3, 0xF4, 0xF5, 0xFF};
+    for (size_t k = 0; k < std::size(limits) * std::size(limits) * std::size(limits) * std::size(limits) * 4; ++k) {
+        char s[4];
+        size_t rest = k / 4;
+        for (char& c : s) c = static_cast<char>(limits[rest % std::size(limits)]), rest /= std::size(limits);
+        std::vector<uint32_t> want, got;
+        utf8::Decoder d;
+        for (size_t i = 0; i <= k % 4; ++i) d.feed(s[i], [&](uint32_t c) { want.push_back(c); });
+        d.flush([&](uint32_t c) { want.push_back(c); });
+        utf8::decode(s, k % 4 + 1, [&](uint32_t c) { got.push_back(c); });
+        CHECK(want == got);
+    }
+
     const std::string text = "aäa\u0308\u0301日😀e";
     CHECK(utf8::columns(text.data(), text.size()) == 8);
     const size_t sizes[] = {1, 2, 5, 3, 4, 1};

@@ -81,18 +81,33 @@ constexpr Sequence sequence(const char* s, size_t n) {
     return {kInvalid, i, i != 0};
 }
 
-// Takes the first character off the text; kInvalid if it is none, and at the end, where p stays.
-constexpr uint32_t take(const char*& p, const char* end) {
-    if (p < end && static_cast<uint8_t>(*p) < 0x80u) return static_cast<uint8_t>(*p++);
+constexpr uint32_t take_long(const char*& p, const char* end) {
+    if (end - p >= 3) { // the common ones, Decoder judges all others
+        const uint32_t a = static_cast<uint8_t>(p[0]), b = static_cast<uint8_t>(p[1]) ^ 0x80u, c = static_cast<uint8_t>(p[2]) ^ 0x80u;
+        if (a >= 0xC2u && a < 0xE0u && b < 0x40u) {
+            p += 2;
+            return (a & 0x1Fu) << 6 | b;
+        }
+        if (a > 0xE0u && a < 0xF0u && a != 0xEDu && (b | c) < 0x40u) {
+            p += 3;
+            return (a & 0xFu) << 12 | b << 6 | c;
+        }
+        if (a == 0xF0u && b >= 0x10u && (b | c) < 0x40u && end - p >= 4 && is_tail(p[3])) {
+            p += 4;
+            return b << 12 | c << 6 | (static_cast<uint8_t>(p[-1]) & 0x3Fu);
+        }
+    }
     const Sequence q = sequence(p, static_cast<size_t>(end - p));
     p += q.bytes;
     return q.c;
 }
+// Takes the first character off the text; kInvalid if it is none, and at the end, where p stays.
+constexpr uint32_t take(const char*& p, const char* end) {
+    return p < end && static_cast<uint8_t>(*p) < 0x80u ? static_cast<uint8_t>(*p++) : take_long(p, end);
+}
 
 template <class Put> constexpr void decode(const char* s, size_t n, Put&& put) {
-    Decoder d;
-    for (size_t i = 0; i < n; ++i) d.feed(s[i], put);
-    d.flush(put);
+    for (const char *p = s, *const end = s + n; p < end;) put(take(p, end));
 }
 
 // Passes text on that a terminal can show, as put(bytes, count) for each character, with "?" for control characters and what is not valid.
@@ -182,6 +197,7 @@ constexpr bool is_half(const char* s, size_t n, bool second) {
 }
 
 constexpr uint32_t take_wtf(const char*& p, const char* end) {
+    if (p < end && static_cast<uint8_t>(*p) < 0x80u) return static_cast<uint8_t>(*p++);
     const size_t n = static_cast<size_t>(end - p);
     if (!is_half(p, n, false) && !is_half(p, n, true)) return take(p, end);
     const uint32_t c = 0xD000u | (static_cast<uint8_t>(p[1]) & 0x3Fu) << 6 | (static_cast<uint8_t>(p[2]) & 0x3Fu);
