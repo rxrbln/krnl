@@ -1413,7 +1413,7 @@ EXT2_DYN_BINS :=
 endif
 # BCM5709 copper runtime firmware. Keep the notice beside the unmodified images.
 BNX2_FILES := $(addprefix lib/firmware/bnx2/,LICENSE bnx2-mips-09-6.2.1b.fw bnx2-rv2p-09-6.0.17.fw bnx2-rv2p-09ax-6.0.17.fw)
-$(DISK_IMG): Makefile $(BNX2_FILES) $(EXT2_BIN_ELFS) $(EXT2_SRV_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS) $(EXT2_SHARED_LIBS) $(EXT2_DYN_BINS) $(if $(RIVR_TARGET),$(USER_DIR)/rivr_native.elf)
+$(DISK_IMG): Makefile assets/ca-certificates.crt $(BNX2_FILES) $(EXT2_BIN_ELFS) $(EXT2_SRV_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS) $(EXT2_SHARED_LIBS) $(EXT2_DYN_BINS) $(if $(RIVR_TARGET),$(USER_DIR)/rivr_native.elf)
 	@rm -rf $@ $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img
 	@mkdir -p $(dir $@) $(IMAGE_DIR)/ext2root/etc $(IMAGE_DIR)/ext2root/tmp $(IMAGE_DIR)/ext2root/bin $(IMAGE_DIR)/ext2root/drv $(IMAGE_DIR)/ext2root/lib $(IMAGE_DIR)/ext2root/var/log $(IMAGE_DIR)/ext2root/var/tmp $(IMAGE_DIR)/ext2root/dev $(IMAGE_DIR)/ext2root/proc $(IMAGE_DIR)/ext2root/boot $(IMAGE_DIR)/ext2root/srv $(IMAGE_DIR)/ext2root/mnt
 	@truncate -s $$((1 + $(EXT2_SIZE_MIB)))M $@
@@ -1494,6 +1494,7 @@ endif
 	@cp $(USER_DIR)/virtio-gpu-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-gpu-drv
 	@set -e; for d in $(HWMON_CPU_DRVS) $(ACPI_DRVS) $(ISA_DRVS) $(APPLE_SMC_DRVS) $(BCM_DRVS); do cp $(USER_DIR)/$$d.elf $(IMAGE_DIR)/ext2root/drv/$$d; done
 	@cp assets/console8x16.psf $(IMAGE_DIR)/ext2root/etc/console8x16.psf
+	@install -Dm644 assets/ca-certificates.crt $(IMAGE_DIR)/ext2root/etc/ssl/certs/ca-certificates.crt
 	@mkdir -p $(IMAGE_DIR)/ext2root/lib/firmware/bnx2
 	@cp $(BNX2_FILES) $(IMAGE_DIR)/ext2root/lib/firmware/bnx2/
 	@$(MKE2FS) -q -t ext2 -b 4096 -O none,filetype -F -d $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img $(EXT2_SIZE_MIB)M
@@ -2209,6 +2210,7 @@ pxe-stage: all $(EXT2_BIN_ELFS)
 	@cp $(USER_DIR)/ext2_ps.elf build/pxe-ext2/bin/ps
 	@cp $(USER_DIR)/bochs-vbe-drv.elf build/pxe-ext2/drv/bochs-vbe-drv
 	@cp assets/console8x16.psf build/pxe-ext2/etc/console8x16.psf
+	@install -Dm644 assets/ca-certificates.crt build/pxe-ext2/etc/ssl/certs/ca-certificates.crt
 	@$(MKE2FS) -q -t ext2 -b 1024 -O none,filetype -F -d build/pxe-ext2 build/pxe/ext2-net.img 2048
 
 run-pxe: pxe-stage
