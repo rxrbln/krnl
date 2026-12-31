@@ -661,21 +661,35 @@ uint32_t Win::load_pe_module_fd(int fd, const std::string& host_path, const std:
     const uint32_t num_rvas     = get32(opt + 92);
     if (img_size == 0 || img_size > _arena_size / 2u || entry_rva >= img_size) { ::close(fd); return 0; }
 
-    // Choose load address: prefer ImageBase if it fits safely in the arena, else allocate in DLL region
-    uint32_t load_base = 0;
-    if (is_exe && pref_base >= kExeDefaultVa && static_cast<uint64_t>(pref_base) + img_size <= kDllRegionVa) {
-        load_base = vm_alloc(pref_base, img_size, 65536u);
-    } else if (!is_exe && pref_base >= kDllRegionVa && static_cast<uint64_t>(pref_base) + img_size <= kHeapRegionVa) {
-        load_base = vm_alloc(pref_base, img_size, 65536u);
-    }
-    if (!load_base) {
-        const uint64_t aligned64 = (static_cast<uint64_t>(_next_dll_va) + 65535ull) & ~65535ull;
-        if (aligned64 + img_size <= kHeapRegionVa) {
-            load_base = vm_alloc(static_cast<uint32_t>(aligned64), img_size, 65536u);
-            if (load_base) _next_dll_va = load_base + img_size;
+    auto dir_entry = [&](uint32_t idx, uint32_t& rva, uint32_t& sz) -> bool {
+        if (idx >= num_rvas || static_cast<uint64_t>(idx + 1u) * 8ull > opt_sz - 96u) return false;
+        rva = get32(opt + 96u + idx * 8u);
+        sz  = get32(opt + 96u + idx * 8u + 4u);
+        if (rva == 0 || sz == 0 || rva >= img_size) return false;
+        if (sz > img_size - rva) sz = img_size - rva;
+        return true;
+    };
+
+    // Images share the allocation map with heaps and surfaces. Honor the
+    // preferred address exactly, especially for images without relocations.
+    uint32_t load_base = vm_alloc(pref_base, img_size, 65536u, true);
+    uint32_t rel_rva = 0, rel_sz = 0;
+    if (!load_base && dir_entry(5u /* BASERELOC */, rel_rva, rel_sz)) {
+        if (is_exe) {
+            load_base = vm_alloc(0, img_size, 65536u);
+        } else {
+            // Place relocatable DLLs high so ordinary allocations can grow up.
+            uint64_t end = _arena_size;
+            for (size_t i = _vm_blocks.size(); i-- > 0;) {
+                const auto& block = _vm_blocks[i];
+                if (block.free) continue;
+                if (end >= img_size && ((end - img_size) & ~65535ull) >= uint64_t{block.va} + block.size) break;
+                end = block.va;
+            }
+            if (end >= uint64_t{kExeDefaultVa} + img_size)
+                load_base = vm_alloc(static_cast<uint32_t>(end - img_size) & ~65535u, img_size, 65536u, true);
         }
     }
-    if (!load_base) load_base = vm_alloc(0, img_size, 65536u);
     if (!load_base || static_cast<uint64_t>(load_base) + img_size > _arena_size) { ::close(fd); return 0; }
 
     // Stream PE headers + sections directly from fd (supports huge appended overlays like 600MB MPQ installers)
@@ -713,20 +727,10 @@ uint32_t Win::load_pe_module_fd(int fd, const std::string& host_path, const std:
     }
     ::close(fd);
 
-    auto dir_entry = [&](uint32_t idx, uint32_t& rva, uint32_t& sz) -> bool {
-        if (idx >= num_rvas || static_cast<uint64_t>(idx + 1u) * 8ull > opt_sz - 96u) return false;
-        rva = get32(opt + 96u + idx * 8u);
-        sz  = get32(opt + 96u + idx * 8u + 4u);
-        if (rva == 0 || sz == 0 || rva >= img_size) return false;
-        if (sz > img_size - rva) sz = img_size - rva;
-        return true;
-    };
-
     // 1. Apply .reloc base relocations if relocated away from preferred ImageBase
     const int32_t delta = static_cast<int32_t>(load_base - pref_base);
     if (delta != 0) {
-        uint32_t rel_rva = 0, rel_sz = 0;
-        if (dir_entry(5u /* BASERELOC */, rel_rva, rel_sz)) {
+        if (rel_sz) {
             uint32_t off = 0;
             while (off <= rel_sz && rel_sz - off >= 8u &&
                    static_cast<uint64_t>(rel_rva) + off + 8ull <= img_size) {

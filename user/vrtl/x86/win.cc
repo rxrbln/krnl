@@ -214,7 +214,7 @@ uint32_t Win::arg(const abi::x86::VmRegs& regs, uint32_t index) const {
     return rd32(static_cast<uint32_t>(regs.rsp) + 4u + index * 4u);
 }
 
-uint32_t Win::vm_alloc(uint32_t prefer_va, uint32_t size, uint32_t align) {
+uint32_t Win::vm_alloc(uint32_t prefer_va, uint32_t size, uint32_t align, bool exact) {
     if (prefer_va != 0 && prefer_va < kExeDefaultVa) return 0;
     if (size > 0xFFFFF000u || static_cast<uint64_t>(size) > _arena_size) return 0;
     if (size == 0) size = 4096u;
@@ -283,7 +283,7 @@ uint32_t Win::vm_alloc(uint32_t prefer_va, uint32_t size, uint32_t align) {
                     _vm_blocks.erase(_vm_blocks.begin() + static_cast<ptrdiff_t>(i));
                 }
             }
-            if (prefer_va >= kHeapRegionVa) {
+            if (!_win16 || prefer_va >= kWin16HeapVa) {
                 if (prefer_va > _next_vm_va) {
                     insert_sorted_vm({_next_vm_va, prefer_va - _next_vm_va, true});
                 }
@@ -294,6 +294,7 @@ uint32_t Win::vm_alloc(uint32_t prefer_va, uint32_t size, uint32_t align) {
             return prefer_va;
         }
     }
+    if (exact) return 0;
     // Reuse (and split if oversized) an aligned free block
     for (size_t i = 0; i < _vm_blocks.size(); ++i) {
         VmBlock& b = _vm_blocks[i];
@@ -351,7 +352,7 @@ bool Win::vm_free(uint32_t va) {
     }
     while (!_vm_blocks.empty() && _vm_blocks.back().free &&
            static_cast<uint64_t>(_vm_blocks.back().va) + _vm_blocks.back().size == _next_vm_va &&
-           _vm_blocks.back().va >= kHeapRegionVa) {
+           (!_win16 || _vm_blocks.back().va >= kWin16HeapVa)) {
         _next_vm_va = _vm_blocks.back().va;
         _vm_blocks.pop_back();
     }
@@ -1211,6 +1212,10 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv,
     if (is_ne16(_exe_path.c_str())) {
         return start_win16(machine, path, argc, argv);
     }
+
+    // The space between the COM tables and the main stack is unused in PE mode.
+    // Keep one page below the stack clear and leave all system addresses fixed.
+    _vm_blocks.push_back({kComVtableLim, kStackBaseVa - 4096u - kComVtableLim, true});
 
     // Emit callback return sentinel stub:
     //   89 C1              mov ecx, eax    (preserve callback return value in ECX)

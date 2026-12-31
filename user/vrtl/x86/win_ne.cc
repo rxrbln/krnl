@@ -889,6 +889,7 @@ bool Win::win16_load_exports(const std::vector<uint8_t>& img, uint32_t ne, uint1
 
 bool Win::start_win16(Machine& machine, const char* path, int argc, char* const* argv) {
     _win16 = true;
+    _next_vm_va = kWin16HeapVa;
     // Keep the guest desktop independent of host presentation scaling.
     if (const char* mode = ::getenv("VRTL_WIN_RESOLUTION"); mode && *mode) {
         char* end = nullptr;
