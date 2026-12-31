@@ -68,7 +68,7 @@ private:
     friend struct JitCalls;
 
     // About as many instructions as an exit costs time
-    static constexpr uint32_t kLinger = 256, kClock = 1024, kSoftClock = 65536;
+    static constexpr uint32_t kLinger = 256, kClock = 1024, kSoftClock = 65536, kLeastClock = 512;
     static constexpr size_t kPages = sizeof(uintptr_t) == 8 ? JitState::kLines64 : JitState::kLines,
                             kInsns = kHaveJit ? 16384 : 4096; // without a backend it is a small machine
 
@@ -166,6 +166,8 @@ private:
     bool _pf_fault = false, _fault = false, _fault_has_err = false;
     uint32_t _pf_err = 0, _fault_vec = 0, _fault_err = 0;
     uint64_t _pf_va = 0, _dr[8]{}, _executed = 0;
+    uint64_t _looked_at = 0;                         // at the clock, by software CPUs
+    uint32_t _clock = 0, _clock_limit = kLeastClock; // the instructions since then, and those until the next look
     uint64_t& _cr2 = _state.cr2;
     bool _region_changed = false; // by an instruction that the interpreter carries out for translated code
     static constexpr uint32_t kMaxLarge = 64;

@@ -1911,9 +1911,40 @@ bool test_mmx_x87_aliasing() {
     return om1 == 0x000000070000000Cull && om2 == om1 && full && te1 == 0xFFFFu && te2 == 0xFFFFu;
 }
 
-// An expired run deadline stops the CPU at its first clock check. Program
-// IRQ0 in the past or far ahead so this test does not depend on host speed.
-static bool test_dos_timer_budget() {
+// A program that waits by HLT gets each interrupt of a timer of 22 kHz.
+static bool test_halted_timer() {
+    Vm vm{};
+    Console console{};
+    PciBus pci{};
+    if (!vm.create_software(kRam)) return false;
+    Machine machine(vm, console, pci);
+    constexpr uint16_t kCount = 2200, kHandler = kCode + 0x100;
+    const uint8_t code[] = {
+        0xFA,                                           // cli
+        0xB0, 0x11, 0xE6, 0x20, 0xB0, 0x08, 0xE6, 0x21, // the PIC: vectors from 8, only interrupt 0
+        0xB0, 0x04, 0xE6, 0x21, 0xB0, 0x01, 0xE6, 0x21, 0xB0, 0xFE, 0xE6, 0x21,
+        0xB0, 0x34, 0xE6, 0x43, 0xB0, 54, 0xE6, 0x40, 0xB0, 0x00, 0xE6, 0x40, // the PIT: 1193182 / 54 Hz
+        0x31, 0xC9, 0xFB,                               // xor cx, cx; sti
+        0xF4, 0x81, 0xF9, kCount & 0xFF, kCount >> 8,   // hlt; cmp cx, n
+        0x72, 0xF9, 0xFA, 0xF4,                         // jb the hlt; cli; hlt
+    };
+    const uint8_t handler[] = {0x41, 0x50, 0xB0, 0x20, 0xE6, 0x20, 0x58, 0xCF}; // inc cx; push ax; the end of it; pop ax; iret
+    to_guest(vm.at(kCode, sizeof(code)), code);
+    to_guest(vm.at(kHandler, sizeof(handler)), handler);
+    vm.put<uint16_t>(8 * 4, kHandler), vm.put<uint16_t>(8 * 4 + 2, 0);
+    abi::x86::VmRegs g{};
+    g.cs = {0, 0x9B, 0xFFFF, 0};
+    g.ds = g.es = g.ss = {0, 0x93, 0xFFFF, 0};
+    g.cr0 = 0x10;
+    g.rip = kCode, g.rsp = 0x7000;
+    g.rflags = 2;
+    vm.set_regs(g);
+    const uint64_t start = now_ns();
+    return machine.run() == Machine::Stop::kHalted && now_ns() - start < 500'000'000u; // 100 ms, or 2.5 s with sleeps of milliseconds
+}
+
+// A software CPU stops soon after its next event is due, and a paced one where that belongs.
+static bool test_run_until() {
     Vm vm{};
     Console console{};
     PciBus pci{};
@@ -1922,37 +1953,35 @@ static bool test_dos_timer_budget() {
     Machine machine(vm, console, pci, &dos);
     const uint8_t loop[] = {0x40, 0xEB, 0xFD}; // inc ax; jmp back
     to_guest(vm.at(kCode, sizeof(loop)), loop);
-    auto run = [&](uint64_t start, uint32_t hot) {
-        uint32_t cmd = 0x34, lo = 0xA9, hi = 0x04;
-        machine.port_io(0x43, false, 1, cmd, start);
-        machine.port_io(0x40, false, 1, lo, start);
-        machine.port_io(0x40, false, 1, hi, start);
-        abi::x86::VmRegs g{};
-        g.cs = {0, 0x9B, 0xFFFF, 0};
-        g.ds = g.es = g.ss = {0, 0x93, 0xFFFF, 0};
-        g.cr0 = 0x10;
-        g.rip = kCode;
-        g.rflags = 0x202;
-        vm.set_regs(g);
-        Interpreter interp(machine, machine.cpu(0), hot);
-        return interp.run(0) ? interp.take_executed() : 0;
-    };
-    if (run(1, 0) < 65536) return false; // Timer alone leaves CPU-bound guests alone.
-    uint32_t status = 0;
-    const auto poll = now_ns() + 1'000'000'000u;
-    for (int i = 0; i < 16; ++i) machine.port_io(0x3DA, true, 1, status, poll);
-    uint64_t due = 0;
-    machine.request_tick();
-    machine.tick(now_ns(), due); // Device ticks must not cancel the polling window.
-    if (machine.retrace_pit_ns(poll + 100'000'000u) != kNever) return false;
     for (uint32_t hot : {0u, 4u}) {
-        const auto near = run(1, hot);
-        const auto far = run(now_ns() + 1'000'000'000u, hot);
-        if (!near || near >= far || far < 65536) return false;
-        machine.set_cycles(1'000'000);
-        const auto throttled = run(1, hot);
+        Interpreter interp(machine, machine.cpu(0), hot);
+        auto run = [&](uint64_t ns) {
+            abi::x86::VmRegs g{};
+            g.cs = {0, 0x9B, 0xFFFF, 0};
+            g.ds = g.es = g.ss = {0, 0x93, 0xFFFF, 0};
+            g.cr0 = 0x10;
+            g.rip = kCode;
+            g.rflags = 2;
+            vm.set_regs(g);
+            const uint64_t until = ns ? now_ns() + ns : 0;
+            const bool ran = interp.run(until);
+            const uint64_t n = interp.take_executed();
+            return ran && now_ns() >= until ? n : 0;
+        };
+        const uint64_t far = run(100'000'000);
+        if (!far || run(0) > 65536) return false;
+        const uint64_t near = run(1'000'000), next = run(0);
+        if (near >= far || next > 2048) return false;
+        machine.set_cycles(100'000);
+        const uint64_t paced = run(0);
+        for (uint64_t ns : {1'000'000'000ull, 500'000ull}) {
+            const uint64_t until = now_ns() + ns, most = ns < 1'000'000 ? 50'000 : 100'000;
+            const bool ran = interp.run(until);
+            const uint64_t n = interp.take_executed();
+            if (!ran || n > most + 8 || (ns > 1'000'000 && n < most)) return false;
+        }
         machine.set_cycles(0);
-        if (throttled < 65536) return false;
+        if (paced > 8) return false;
     }
     return true;
 }
@@ -3060,7 +3089,8 @@ int main(int argc, char** argv) {
         if (!test_jit_seg_limit_8byte()) printf("jit 8-byte segment limit security: FAILED\n"), ++failed;
         if (!test_jit_div64_bsf_packed_sse()) printf("jit 64-bit DIV/BSF/packed SSE: FAILED\n"), ++failed;
         if (!test_mmx_x87_aliasing()) printf("mmx x87 aliasing / EMMS: FAILED\n"), ++failed;
-        if (!test_dos_timer_budget()) printf("DOS timer execution budget: FAILED\n"), ++failed;
+        if (!test_run_until()) printf("run until an event: FAILED\n"), ++failed;
+        if (!test_halted_timer()) printf("a fast timer and HLT: FAILED\n"), ++failed;
         if (!test_retro_hw_rtc_pit_mouse_xms()) printf("retro hw (RTC IRQ8/speaker/cursor/UMB): FAILED\n"), ++failed;
         if (!test_pci_bar64_and_linux_abi_io()) printf("pci 64-bit BAR / linux_abi sockets+epoll+select: FAILED\n"), ++failed;
         if (!test_x86_64_v2()) printf("x86-64-v2 (POPCNT/MOVBE/CRC32/SSSE3/SSE4.1/4.2): FAILED\n"), ++failed;

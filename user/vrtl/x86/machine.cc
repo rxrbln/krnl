@@ -530,9 +530,7 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v, uint64
             _vga_poll_retrace = retrace, _vga_poll_count = 1, _vga_poll_seen = blank ? 2u : 1u;
         } else {
             _vga_poll_seen |= blank ? 2u : 1u;
-            // Keep timer checks responsive between status polling loops for a few frames.
-            if (++_vga_poll_count == 16u) _vga_poll_until = (now ? now : now_ns()) + 50'000'000u;
-            if (_vga_poll_count >= 16u && _vga_poll_seen == 3u && !irq_pending()) {
+            if (++_vga_poll_count >= 16u && _vga_poll_seen == 3u && !irq_pending()) {
                 const uint64_t poll_now = now ? now : now_ns();
                 uint64_t target = _vga.retrace_edge(poll_now);
                 const uint64_t next_t = next_tick_ns();

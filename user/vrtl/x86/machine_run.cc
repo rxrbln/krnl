@@ -101,12 +101,15 @@ void Machine::show_frame(uint64_t now, bool force_poll) {
 // HLT: until an interrupt comes.
 void Machine::wait() {
     flush_output();
-    for (uint64_t now = now_ns(); !stopped(); now = now_ns()) {
+    const uint64_t start = now_ns();
+    uint64_t up = 999'999u; // sleeps are of whole milliseconds: they end late, or early for timers so fast that they would lose interrupts
+    for (uint64_t now = start; !stopped(); now = now_ns()) {
         show_frame(now, true);
         uint64_t due = 0;
         if (tick(now, due)) return;
+        if (now == start && due < now + 2'000'000u) up = 0;
         due = min(due, _next_frame);
-        const int ms = due == kNever ? (_console.at_end() ? 1000 : -1) : due <= now ? 0 : static_cast<int>((due - now + 999'999u) / 1'000'000u);
+        const int ms = due == kNever ? (_console.at_end() ? 1000 : -1) : due <= now ? 0 : static_cast<int>((due - now + up) / 1'000'000u);
         take_input(ms);
     }
 }

@@ -2958,18 +2958,29 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded, 
     const int32_t normal = _jit.budget(1), hot = _jit.budget(2);
     int32_t jit_budget = normal, jit_hot_budget = hot;
     uint32_t clock_limit = continuous ? kSoftClock : kClock;
-    // A long translated loop can run past a DOS timer interrupt and miss retrace.
-    // Bound both the region and the interval between clock reads near IRQ0.
-    const bool dos_timer = continuous && !_linux_user && _machine.firmware() && !_machine.has_apic() && !_machine.cycles_per_ms();
-    auto adjust_budget = [&](uint64_t now) {
-        const uint64_t due = _machine.retrace_pit_ns(now);
-        const uint64_t left = due > now ? due - now : 0;
-        const int32_t limit = left <= 2'000'000 ? 4096 : left <= 6'000'000 ? 16384 : hot;
-        jit_budget = std::min(normal, limit);
-        jit_hot_budget = limit;
-        clock_limit = std::min(kSoftClock, static_cast<uint32_t>(limit));
+    // Timers of 20 kHz and slow hosts alike: the clock is read again when half of the time that is left has gone, by the speed since the
+    // last look. A paced CPU stops where its next event belongs.
+    const bool timed = continuous && !_linux_user;
+    const uint32_t per_ms = _machine.cycles_per_ms();
+    uint64_t slice = ~uint64_t{0};
+    if (per_ms) {
+        const uint64_t now = now_ns(), left = until > now ? std::min<uint64_t>(until - now, 1'000'000u) : 0;
+        slice = std::max<uint64_t>(per_ms * left / 1'000'000u, 1u);
+    }
+    auto set_limits = [&] {
+        const int32_t most = static_cast<int32_t>(std::min<uint64_t>(_clock_limit, slice - std::min(_executed, slice - 1u)));
+        clock_limit = std::min(kSoftClock, _clock_limit);
+        jit_budget = std::min(normal, most), jit_hot_budget = std::min(hot, most);
     };
-    if (dos_timer && _machine.vga_polling()) adjust_budget(now_ns());
+    auto look_ahead = [&](uint64_t now, uint64_t due, uint32_t done) {
+        constexpr uint32_t kMost = 1u << 30;
+        constexpr uint64_t kFar = 1ull << 30;
+        const uint64_t took = now > _looked_at ? now - _looked_at : 1, left = due <= now ? 0 : std::min(due - now, kFar);
+        const uint64_t speed = std::min<uint64_t>(uint64_t{done} * 1024u / took, 1u << 15); // instructions in 1024 ns
+        _looked_at = now, _clock_limit = static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(left * speed >> 11, kLeastClock), kMost));
+        set_limits();
+    };
+    if (timed) set_limits();
     const uint32_t vga_linger = _machine.vga().is_planes_view() ? 4096u : kLinger;
     const uint32_t dev_linger = initial_linger ? initial_linger : kLinger;
     auto clear_hw_stale = [&]() {
@@ -2981,7 +2992,9 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded, 
     constexpr uint32_t kDmaTurnaround = 16;
     bool sti_shadow = false;
     uint32_t turnaround = _machine.single_irq_pending() ? kDmaTurnaround : 0;
-    for (uint32_t left = dev_linger, clock = 0; (continuous || left) && !_last && !_machine.stopped();) {
+    uint32_t& clock = _clock;
+    if (!timed) clock = 0;
+    for (uint32_t left = dev_linger; (continuous || left) && !_last && !_machine.stopped();) {
         const bool shadowed = sti_shadow;
         sti_shadow = false;
         if (turnaround || shadowed) alone = true;
@@ -3150,8 +3163,8 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded, 
             turnaround = kDmaTurnaround;
             continue;
         }
-        const uint32_t cyc = _machine.cycles_per_ms();
-        if (cyc && _executed >= cyc) break;
+        if (_executed >= slice) break;
+        if (per_ms) set_limits();
         if (clock >= clock_limit) {
             if (until != kNever || !_linux_user) {
                 const bool irq_en = (_g.rflags & kEflagsIf) != 0;
@@ -3160,8 +3173,11 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded, 
                 const uint64_t lapic_due = irq_en ? _cpu.lapic().deadline() : kNever;
                 if (until != kNever || tick_due != kNever || lapic_due != kNever) {
                     const uint64_t now = now_ns();
-                    if (now >= until || now >= tick_due || now >= lapic_due) break;
-                    if (dos_timer && _machine.vga_polling()) adjust_budget(now);
+                    if (timed) look_ahead(now, std::min(until, std::min(tick_due, lapic_due)), clock);
+                    if (now >= until || now >= tick_due || now >= lapic_due) {
+                        clock = 0;
+                        break;
+                    }
                 }
             }
             clock = 0;
