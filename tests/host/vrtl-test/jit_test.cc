@@ -1866,7 +1866,7 @@ bool test_mmx_x87_aliasing() {
         memcpy(ram + 0x2000, &v0, 8);
         memcpy(ram + 0x2008, &v1, 8);
         // movq mm0, [0x2000]; paddd mm0, [0x2008]; movq [0x2010], mm0
-        // fnstenv [0x2020] (offset +8 = tag word -> 0x0000)
+        // fnstenv [0x2020] (offset +8 = tag word -> no register is empty)
         // emms
         // fnstenv [0x2040] (offset +8 = tag word -> 0xFFFF)
         // hlt
@@ -1897,7 +1897,8 @@ bool test_mmx_x87_aliasing() {
     uint64_t om1 = 0, om2 = 0;
     uint16_t tm1 = 0, te1 = 0, tm2 = 0, te2 = 0;
     if (!run_once(false, om1, tm1, te1) || !run_once(true, om2, tm2, te2)) return false;
-    return om1 == 0x000000070000000Cull && om2 == om1 && tm1 == 0x0000u && tm2 == 0x0000u && te1 == 0xFFFFu && te2 == 0xFFFFu;
+    const bool full = !(tm1 & tm1 >> 1 & 0x5555u) && tm2 == tm1;
+    return om1 == 0x000000070000000Cull && om2 == om1 && full && te1 == 0xFFFFu && te2 == 0xFFFFu;
 }
 
 // An expired run deadline stops the CPU at its first clock check. Program

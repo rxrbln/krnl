@@ -68,6 +68,10 @@ struct JitState {
     uint32_t failed = 0; // the access has to be left to the interpreter
     uint32_t retry = 0;       // the code returned before an instruction that the interpreter has to carry out
     uint32_t io_val = 0;      // result of JitCalls::port_in
+    uint32_t fpu_miss = 0;    // it returned because of the state of the x87 or a result that is no double
+    uint32_t x87_mid = 0;     // of an operand to store: bits 32 to 63
+    uint16_t x87_high = 0;    // and 64 to 79, also of the result of x87_number
+    uint32_t x87_on_host = 0; // x87 is out of date but for its control word
     uint32_t irq_pending = 0; // non-zero if PIC or LAPIC has a pending interrupt
     Segment segments[6]{};
     Line* lines = tlb[0];       // active CPL TLB (tlb[0]=supervisor, tlb[1]=user)
@@ -99,6 +103,8 @@ struct JitState {
     };
 
     void settle(); // brings g.rflags up to date
+    void x87_to_host();
+    void x87_from_host();
     void select_tlb(bool user) {
         lines = tlb[user ? 1 : 0];
         lines64 = tlb64[user ? 1 : 0];
@@ -187,12 +193,16 @@ struct JitCalls {
     static void store(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t bytes, uintptr_t v);
     static uintptr_t condition(JitState* s, uintptr_t cc);
     static uintptr_t step(JitState* s, const void* insn); // 0: the code has to return
+    enum X87Number : uint32_t { kX87FromF32 = 8, kX87FromF64, kX87ToF32, kX87ToF64, kX87ToInt, kX87ToIntTruncated, kX87Compare, kX87CompareQuiet, kX87Sqrt }; // or FADD to FDIV as in the ModRM byte
+    static uintptr_t x87_number(JitState* s, uintptr_t code, uintptr_t a, uintptr_t b, uintptr_t ses); // bytes of an integer in code from bit 8 on
     static uintptr_t rep_string(JitState* s, const void* insn);
     static uintptr_t sys_flow(JitState* s, const void* insn);
     static uintptr_t invlpg(JitState* s, uintptr_t seg, uintptr_t off);
     static uintptr_t port_out(JitState* s, uintptr_t port, uintptr_t val, uintptr_t bytes);
     static uintptr_t port_in(JitState* s, uintptr_t port, uintptr_t bytes);
     static uintptr_t rdtsc(JitState* s);
+    enum class X87Part : uint8_t { kLoad, kStore, kStored, kCopy, kFlags, kExecute, kArithmetic, kExtended, kToHost, kFromHost };
+    static uintptr_t x87(JitState* s, uintptr_t code, uintptr_t low, uintptr_t mid, uintptr_t high); // code: opcode, reg, rm and part from bit 0, 8, 12 and 16
 };
 
 } // namespace vrtl

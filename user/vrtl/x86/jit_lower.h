@@ -11,12 +11,17 @@
 
 namespace vrtl {
 
+struct Extended { // a number of Fpu::kExtended
+    Value sig = nullptr, se = nullptr;
+};
+
 class Lowering {
 public:
-    enum class Helper : uint8_t { kLoad, kStore, kCondition, kStep, kRepString, kSysFlow, kInvlpg, kPortOut, kPortIn, kRdtsc, kCount };
+    enum class Helper : uint8_t { kLoad, kStore, kCondition, kStep, kRepString, kSysFlow, kInvlpg, kPortOut, kPortIn, kRdtsc, kX87, kX87Number, kCount };
     struct Calls { // lazy external helper resolver + indirect tail-call signature + patchable direct exits
         uint32_t (*resolve)(void*, Helper) = nullptr;
         uint32_t (*add_patch_exit)(void*, uint64_t target_va, uint64_t target_rip) = nullptr;
+        uint32_t (*add_code)(void*, const uint8_t* bytes, uint32_t n, bool in, bool out) = nullptr; // of the host, with a word in its first register
         void* ctx = nullptr;
         uint32_t chain_sig = 0;
     };
@@ -91,14 +96,12 @@ private:
         FlagSummary reach_flags{};
         bool flags_dirty = false;
         bool flags_settled = false;
-        Value x87[8]{};
-        Value x87_i64[8]{};
+        Value x87[8]{}, x87_se[8]{};
         uint8_t x87_dirty = 0;
         uint8_t x87_delta = 0;
         uint8_t x87_valid = 0;
         uint8_t x87_empty = 0;
-        uint8_t x87_i64_dirty = 0;
-        uint8_t x87_i64_clear = 0;
+        uint8_t x87_single = 0; // the values known to have 24 bits
         AddrCache addrs[kAddrCache]{};
         uint8_t addr_next = 0;
         uint8_t hoist_ok = 0;
@@ -245,16 +248,50 @@ private:
     bool plain_x87(const JitInsn& n);
     bool plain_sse(const JitInsn& n);
     bool supports_x87(const Insn& in) const;
+    bool inlines_x87(const Insn& in) const;
+    static bool rounds_x87(const Insn& in) { // by the control word, with a result that is no integer
+        const uint32_t op = in.op, r = in.reg & 7u;
+        if (op == 0xD9) return in.mod != 3 ? r == 2 || r == 3 : r == 7 && (in.rm & 7u) == 2;
+        return op != 0xDB && op != 0xDD && op != 0xDF && r != 2 && r != 3 && !(op == 0xDA && in.mod == 3);
+    }
+    void call_x87(const JitInsn& n);
+    bool extended_x87(const JitInsn& n);
+    Extended extended_get(uint32_t i);
+    void extended_set(uint32_t i, Extended v);
+    void extended_push(Extended v);
+    Extended extended_call(uint32_t code, Extended a, Extended b = {});
+    Extended extended_phi(Extended a, Extended b);
+    template <class F>
+    Extended extended_or_call(Value k, uint32_t code, Extended a, Extended b, F usual);
+    Extended extended_round(Value hi, Value lo, Value e, Value sign);
+    Extended extended_arithmetic(uint32_t kind, Extended a, Extended b);
+    Extended extended_from(Value bits, uint32_t precision, uint32_t exp_bits);
+    Extended extended_from_int(Value v);
+    Value extended_to(Extended v, uint32_t precision, uint32_t exp_bits);
+    bool host_x87(const JitInsn& n);
+    void x87_to_host(uint64_t rip, bool retry);
+    Value host_code(std::initializer_list<uint8_t> bytes, Value in = nullptr, bool out = false);
+    Value x87_fits(bool nearest);
+    Value x87_extended(bool nearest);
+    void check_x87(uint64_t next);
+    void x87_only_if(Value k);
+    void x87_nearest();
+    Value half_of(Value v, bool high);
+    Value x87_to_single(Value v, uint32_t kind = 0, Value a = nullptr, Value b = nullptr);
+    void x87_in_range(Value k, Value r, uint32_t kind, Value a, Value b); // or an exact zero
+    Value x87_arith(uint32_t kind, Value a, Value b, bool single);
+    Value x87_sqrt(Value v, bool single);
+    void x87_ordered(Value a, Value b);
     bool supports_sse(const Insn& in) const;
     void sync_x87_top();
     Value x87_slot(Value idx);
+    Value x87_se_slot(Value idx);
     Value x87_get(uint32_t i);
-    void x87_set(uint32_t i, Value v);
-    void x87_set_i64(uint32_t i, Value v);
-    void x87_push(Value v);
-    void x87_push_i64(Value v);
+    void x87_set(uint32_t i, Value v, bool single = false);
+    void x87_push(Value v, bool single = false);
     void x87_pop();
     void x87_cmp(Value a, Value b);
+    Value fselect(Value cond, Value tval, Value fval);
     Value x87_round(Value v, bool for_ftoi, uint32_t int_bytes = 8);
     void step(const JitInsn& n);
 
@@ -296,12 +333,14 @@ private:
     Value _gpr_slot[kGprs]{};
     Value _xmm_slot[kGprs]{};
     Value _budget_slot = nullptr, _x87_top_slot = nullptr, _x87_tmp_slot = nullptr, _x87_rc = nullptr;
+    Value _host_x87_slot = nullptr; // for operands of 10 bytes, two
+    Fpu _fpu = Fpu::kAny;
     Value _flag_slot[4]{};
     Value _direct_ram = nullptr, _arena_size = nullptr, _arena_end4 = nullptr, _direct_end = nullptr, _high_end = nullptr, _high_span = nullptr, _page_map = nullptr, _vga_direct = nullptr, _vga_base = nullptr, _vga_all_planes = nullptr, _vga_limit[3]{}, _lines_base = nullptr;
     Value _seg_first[6]{}, _seg_base[6]{}, _seg_load_end[6]{}, _seg_store_end[6]{};
     uint16_t _used_gprs = 0xFFFF, _written_gprs = 0xFFFF, _xmm_slots_mask = 0, _xmm_slots_written = 0, _xmm_ss_mask = 0, _xmm_ss_written = 0, _xmm_v128_mask = 0, _xmm_v128_written = 0;
     uint8_t _seg_written = 0, _used_segs = 0x3Fu, _spilled_unused_pin = 0;
-    bool _uses_mem = true, _writes_mem = true, _uses_flags = true, _writes_flags = true, _uses_x87 = false, _uses_x87_i64 = false, _writes_x87_cw = false, _uses_x87_round = false, _has_loop = false, _pure_leaf = false, _fast_tier = false, _hoisted_invariant = false, _self_reentry = false;
+    bool _uses_mem = true, _writes_mem = true, _uses_flags = true, _writes_flags = true, _uses_x87 = false, _writes_x87_cw = false, _uses_x87_round = false, _x87_nearest = false, _has_loop = false, _pure_leaf = false, _fast_tier = false, _hoisted_invariant = false, _self_reentry = false;
     HoistedBase _hoisted[kMaxHoisted]{};
     uint32_t _num_hoisted = 0;
     Block *_retry_bb = nullptr, *_chain_bb = nullptr, *_reentry_bb = nullptr;

@@ -1643,35 +1643,9 @@ bool Interpreter::step_0f(const Insn& in) {
                     store(va + 24, 4, _sse.mxcsr);
                     store(va + 28, 4, 0xFFFFu); // MXCSR_MASK
                     for (uint32_t i = 0; i < 8; ++i) {
-                        uint64_t sig = 0;
-                        uint16_t se = 0;
-                        if (_x87.has_i64(i)) {
-                            X87::i64_to_f80(_x87.reg_i64(i), sig, se);
-                        } else {
-                            uint64_t bits = 0;
-                            const double dv = _x87.get(i);
-                            memcpy(&bits, &dv, 8);
-                            const uint16_t sign = static_cast<uint16_t>((bits >> 48) & 0x8000u);
-                            const uint64_t exp64 = (bits >> 52) & 0x7FFu;
-                            const uint64_t frac = bits & 0x000FFFFFFFFFFFFFull;
-                            se = sign;
-                            if (exp64 == 0) {
-                                if (frac != 0) {
-                                    int e = 16383 - 1022;
-                                    uint64_t m = frac << 11;
-                                    while ((m & (1ull << 63)) == 0) m <<= 1, --e;
-                                    sig = m, se = static_cast<uint16_t>(sign | static_cast<uint16_t>(e));
-                                }
-                            } else if (exp64 == 0x7FFu) {
-                                se = static_cast<uint16_t>(sign | 0x7FFFu);
-                                sig = (1ull << 63) | (frac << 11);
-                            } else {
-                                se = static_cast<uint16_t>(sign | static_cast<uint16_t>(exp64 - 1023u + 16383u));
-                                sig = (1ull << 63) | (frac << 11);
-                            }
-                        }
-                        store(va + 32u + i * 16u, 8, sig);
-                        store(va + 40u + i * 16u, 2, se);
+                        const F80 v = _x87.get(i);
+                        store(va + 32u + i * 16u, 8, v.sig);
+                        store(va + 40u + i * 16u, 2, v.se);
                         store(va + 42u + i * 16u, 4, 0u);
                         store(va + 46u + i * 16u, 2, 0u);
                     }
@@ -1699,45 +1673,9 @@ bool Interpreter::step_0f(const Insn& in) {
                     }
                     if (!_ok) return false;
                     if (mx & ~0xFFFFu) return raise_fault(kVecGp, true, 0);
-                    _x87.cw = cw, _x87.sw = sw, _x87.i64_mask = 0, _sse.mxcsr = mx;
-                    uint16_t tw = 0;
-                    const uint32_t top = _x87.top();
-                    for (uint32_t i = 0; i < 8; ++i) {
-                        const uint64_t sig = st_sig[i];
-                        const uint16_t se = st_se[i];
-                        const bool sign = (se & 0x8000u) != 0;
-                        const int exp = se & 0x7FFFu;
-                        double dv = 0.0;
-                        if (exp == 0 && sig == 0) {
-                            dv = sign ? -0.0 : 0.0;
-                        } else if (exp == 0x7FFF) {
-                            const uint64_t raw = (sign ? (1ull << 63) : 0ull) | (0x7FFull << 52) | ((sig & 0x7FFFFFFFFFFFFFFFull) >> 11);
-                            memcpy(&dv, &raw, 8);
-                        } else {
-                            const int e64 = (exp == 0 ? 1 : exp) - 16383 + 1023;
-                            if (e64 >= 0x7FF) {
-                                const uint64_t raw = (sign ? (1ull << 63) : 0ull) | (0x7FFull << 52);
-                                memcpy(&dv, &raw, 8);
-                            } else if (e64 <= 0) {
-                                const int shift = 11 + (1 - e64);
-                                const uint64_t frac = shift < 64 ? (sig >> shift) : 0ull;
-                                const uint64_t raw = (sign ? (1ull << 63) : 0ull) | (frac & 0x000FFFFFFFFFFFFFull);
-                                memcpy(&dv, &raw, 8);
-                            } else {
-                                const uint64_t raw = (sign ? (1ull << 63) : 0ull) | (static_cast<uint64_t>(e64) << 52) | ((sig >> 11) & 0x000FFFFFFFFFFFFFull);
-                                memcpy(&dv, &raw, 8);
-                            }
-                        }
-                        const uint32_t p = (top + i) & 7u;
-                        int64_t iv = 0;
-                        if ((ftw & (1u << p)) && X87::f80_to_i64(sig, se, iv)) _x87.set_i64_phys(p, iv);
-                        else _x87.st[p] = dv;
-                    }
-                    for (uint32_t p = 0; p < 8; ++p) {
-                        const uint16_t t = (ftw & (1u << p)) ? (_x87.has_i64_phys(p) ? (_x87.i64_phys(p) == 0 ? 1u : 0u) : X87::tag_for(_x87.st[p])) : 3u;
-                        tw |= static_cast<uint16_t>(t << (p * 2u));
-                    }
-                    _x87.tw = tw;
+                    _x87.cw = cw, _x87.sw = sw, _sse.mxcsr = mx;
+                    for (uint32_t i = 0; i < 8; ++i) _x87.set(i, {st_sig[i], st_se[i]});
+                    for (uint32_t p = 0; p < 8; ++p) _x87.set_empty_phys(p, !(ftw >> p & 1u));
                     for (uint32_t i = 0; i < nxmm; ++i) _sse.xmm[i][0] = xmm_tmp[i][0], _sse.xmm[i][1] = xmm_tmp[i][1];
                 }
             } else if (sub == 2) { // LDMXCSR
@@ -2953,7 +2891,12 @@ bool Interpreter::run_region(Region& r, uint32_t& instructions) {
     _state.region = nullptr;
     if (_state.retry && !_pf_fault) {
         Region* const fail_r = last_region ? const_cast<Region*>(last_region) : &r;
-        if (!fail_r->no_bail && (fail_r->shape.direct & 3u) == 3u && ++fail_r->retries == 16u) _jit.evict_dispatch(*fail_r);
+        if (_state.fpu_miss) {
+            _state.fpu_miss = 0, _x87.narrow();
+            if (fail_r->fpu_misses < Region::kMaxFpuMisses && ++fail_r->fpu_misses == Region::kMaxFpuMisses) _jit.evict_dispatch(*fail_r);
+        } else if (!fail_r->no_bail && (fail_r->shape.direct & 3u) == 3u && ++fail_r->retries == 16u) {
+            _jit.evict_dispatch(*fail_r);
+        }
     }
     const uint32_t looped = static_cast<uint32_t>(start - _state.budget);
     instructions = looped + r.blocks[0].count;

@@ -51,6 +51,16 @@ struct JitShape {
     bool operator==(const JitShape&) const = default;
 };
 
+// How the code of a region computes on the x87: by calls that work in any state, or with doubles as long as the precision is that of
+// doubles or floats and doubles hold all registers, or as long as all exceptions are masked: with integers for the precision of 64
+// bits, or on the x87 of the host
+enum class Fpu : uint8_t { kAny, kDouble, kSingle, kExtended, kHost };
+#ifdef __x86_64__
+constexpr bool kHostX87 = true;
+#else
+constexpr bool kHostX87 = false;
+#endif
+
 // Code reached from one address by direct branches
 struct Region {
     Region();
@@ -86,7 +96,10 @@ struct Region {
 #endif
     uint32_t changed = 0, wait = 0, entries = 0, retries = 0, rejit_gen = 0, patch_checked_gen = 0; // how often its code has, requests until retranslate, tier-1 entries, direct-RAM bailouts, async re-JIT generation, and last pending PatchLink scan generation
     uint64_t executed = 0, rejit_retry_at = 0;
-    uint8_t tier = 0;
+    uint8_t tier = 0, fpu_misses = 0; // how often the doubles did not do
+    Fpu fpu = Fpu::kAny;
+    static constexpr uint8_t kMaxFpuMisses = 32;
+    bool wants_any_fpu() const { return fpu != Fpu::kAny && fpu_misses >= kMaxFpuMisses; }
     bool no_bail = false, has_loop = false, in_non_global = false, rejit_pending = false, in_live_regions = false;
     uint64_t verified_gen = 0, marked_gen = 0;
 };
@@ -233,6 +246,7 @@ public:
     void retire_patch_links(void (*owner_code)(JitState*));
     void unpatch_all_links();
     void exec(const Region& r, JitState& state);
+    static inline bool host_x87 = kHostX87; // off in tests of the other ways
     void evict_dispatch(const Region& r) {
         JitState::Dispatch& d = _dispatch[dispatch_index(r.rip)];
         if (d.code == r.code) d = JitState::Dispatch{};
@@ -277,6 +291,7 @@ public:
         if (r->tier == 1 && !r->rejit_pending && r->executed >= tier2_threshold(*r) && r->executed >= r->rejit_retry_at) return nullptr; // promote to Tier 2 via enter()
         if (r->tier == 2 && !r->rejit_pending && r->executed >= tier3_threshold(*r) && r->executed >= r->rejit_retry_at) return nullptr; // promote to Tier 3 via enter()
         if (!r->no_bail && !r->rejit_pending && (r->shape.direct & 3u) == 3u && r->retries >= 16u && r->executed >= r->rejit_retry_at) return nullptr; // recompile with inline slow calls via enter()
+        if (r->wants_any_fpu() && !r->rejit_pending && r->executed >= r->rejit_retry_at) return nullptr;
         set_dispatch(r->rip, r->base + r->rip, shape.mode == 8 ? (static_cast<uintptr_t>(r->rip) ^ state.dispatch_tag) : (state.dispatch_tag | static_cast<uintptr_t>(r->rip)), r->code);
         if (__builtin_expect(_pending_patch_links != 0 && r->patch_checked_gen != _patch_pending_gen, 0)) {
             patch_links_for(*r);
@@ -471,6 +486,7 @@ private:
     static constexpr size_t kMaxRejitQueue = 64;
     bool ensure_rejit_worker();
     bool enqueue_rejit(Region& r, bool set_no_bail, uint8_t target_tier = 2);
+    Fpu fpu_for(const Region& r);
     void install_completed();
     void drain_rejit(bool stop_worker);
     void rejit_worker(uint32_t worker_id);

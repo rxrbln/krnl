@@ -34,6 +34,7 @@ constexpr uint32_t kPage = 4096;
 
 constexpr uint32_t kSnapV2FlagApic = 1u << 0;
 constexpr uint32_t kSnapV2FlagSoftware = 1u << 1;
+constexpr uint32_t kSnapFlagWide = 1u << 2; // of both: a SnapWide behind the state of each CPU
 
 constexpr uint16_t kPageEncRaw = 0;
 constexpr uint16_t kPageEncZeroRle = 1;
@@ -48,7 +49,7 @@ struct [[gnu::packed]] SnapHeaderV1Body {
     uint64_t ram_size;
     abi::x86::VmRegs regs;
     uint32_t x87_sw, x87_cw, x87_tw, mxcsr;
-    double x87_st[8];
+    uint64_t x87_st[8];
     uint8_t xmm[16][16];
 };
 
@@ -88,7 +89,7 @@ struct [[gnu::packed]] SnapV2Header {
 struct [[gnu::packed]] SnapV2Cpu {
     abi::x86::VmRegs regs;
     uint32_t x87_sw, x87_cw, x87_tw, mxcsr;
-    double x87_st[8];
+    uint64_t x87_st[8];
     uint8_t xmm[16][16];
     uint64_t kernel_gs_base;
     // Per-CPU Local APIC state
@@ -97,6 +98,11 @@ struct [[gnu::packed]] SnapV2Cpu {
     uint32_t lapic_tpr, lapic_svr, lapic_ldr, lapic_dfr;
     uint32_t lapic_lvt[6];
     uint32_t lapic_timer_init, lapic_timer_div;
+};
+
+struct [[gnu::packed]] SnapWide { // the x87's registers that are no doubles
+    uint16_t se[8];
+    uint32_t registers;
 };
 
 struct [[gnu::packed]] SnapV2PageHdr {
@@ -125,6 +131,21 @@ bool read_all(int fd, void* p, size_t n) {
         b += r, n -= static_cast<size_t>(r);
     }
     return true;
+}
+
+template <class Snap> void put_x87(Snap& s, SnapWide& wide, const X87& x) {
+    s.x87_cw = x.cw, s.x87_sw = x.sw, s.x87_tw = x.tw;
+    memcpy(s.x87_st, x.st, sizeof(x.st));
+    memcpy(wide.se, x.se, sizeof(x.se));
+    wide.registers = x.wide;
+}
+
+template <class Snap> void get_x87(const Snap& s, const SnapWide& wide, X87& x) {
+    x.cw = static_cast<uint16_t>(s.x87_cw), x.sw = static_cast<uint16_t>(s.x87_sw);
+    memcpy(x.st, s.x87_st, sizeof(x.st));
+    memcpy(x.se, wide.se, sizeof(x.se));
+    x.wide = static_cast<uint8_t>(wide.registers);
+    x.set_tags(static_cast<uint16_t>(s.x87_tw));
 }
 
 bool page_zero(const uint8_t* p) {
@@ -335,6 +356,7 @@ bool save_snapshot_v1(Machine& machine, const char* path) {
     if (fd < 0) return fprintf(stderr, "vrtl: cannot save state %s: %s\n", path, strerror(errno)), false;
 
     SnapHeaderV1 h{};
+    SnapWide wide{};
     h.prefix.magic = kSnapMagic;
     h.prefix.version = kSnapVersionV1;
     h.prefix.flags = 0;
@@ -348,10 +370,8 @@ bool save_snapshot_v1(Machine& machine, const char* path) {
         const auto& st = machine.cpu(0).interpreter().state();
         h.body.mxcsr = st.sse.mxcsr;
         memcpy(h.body.xmm, st.sse.xmm, sizeof(h.body.xmm));
-        h.body.x87_cw = st.x87.cw;
-        h.body.x87_sw = st.x87.sw;
-        h.body.x87_tw = st.x87.tw;
-        for (int i = 0; i < 8; ++i) h.body.x87_st[i] = st.x87.get_phys(static_cast<uint32_t>(i));
+        put_x87(h.body, wide, st.x87);
+        if (wide.registers) h.prefix.flags = kSnapFlagWide;
     }
     const uint64_t low_pages = vm.ram_low_size() / kPage;
     const uint64_t high_pages = vm.ram_high_size() / kPage;
@@ -359,7 +379,7 @@ bool save_snapshot_v1(Machine& machine, const char* path) {
         close(fd);
         return fprintf(stderr, "vrtl: RAM too large for snapshot format\n"), false;
     }
-    bool ok = write_all(fd, &h, sizeof(h));
+    bool ok = write_all(fd, &h, sizeof(h)) && (!wide.registers || write_all(fd, &wide, sizeof(wide)));
     // Sparse page stream: [uint32_t page_index] + [4096 bytes], terminated by ~0u.
     for (uint64_t i = 0; ok && i < low_pages; ++i) {
         const uint8_t* const p = vm.ram_at(vm.ram_base() + i * kPage, kPage);
@@ -383,7 +403,8 @@ bool save_snapshot_v1(Machine& machine, const char* path) {
 bool load_snapshot_v1(Machine& machine, const char* path, int fd, uint32_t flags) {
     Vm& vm = machine.vm();
     SnapHeaderV1Body h{};
-    if (flags != 0u || !read_all(fd, &h, sizeof(h))) {
+    SnapWide wide{};
+    if ((flags & ~kSnapFlagWide) != 0u || !read_all(fd, &h, sizeof(h)) || (flags && !read_all(fd, &wide, sizeof(wide)))) {
         close(fd);
         return fprintf(stderr, "vrtl: %s is not a valid vrtl snapshot\n", path), false;
     }
@@ -430,11 +451,7 @@ bool load_snapshot_v1(Machine& machine, const char* path, int fd, uint32_t flags
         if (vm.software() && c == 0) {
             st.sse.mxcsr = h.mxcsr & 0xFFFFu;
             memcpy(st.sse.xmm, h.xmm, sizeof(h.xmm));
-            st.x87.cw = static_cast<uint16_t>(h.x87_cw);
-            st.x87.sw = static_cast<uint16_t>(h.x87_sw);
-            st.x87.tw = static_cast<uint16_t>(h.x87_tw);
-            st.x87.i64_mask = 0;
-            for (int i = 0; i < 8; ++i) st.x87.st[i] = h.x87_st[i];
+            get_x87(h, wide, st.x87);
         }
         st.flags = 0;
         interp.flush_tlb();
@@ -446,7 +463,7 @@ bool load_snapshot_v1(Machine& machine, const char* path, int fd, uint32_t flags
 bool load_snapshot_v2(Machine& machine, const char* path, int fd, uint32_t flags) {
     Vm& vm = machine.vm();
     SnapV2Header h{};
-    if ((flags & ~(kSnapV2FlagApic | kSnapV2FlagSoftware)) != 0u || !read_all(fd, &h, sizeof(h))) {
+    if ((flags & ~(kSnapV2FlagApic | kSnapV2FlagSoftware | kSnapFlagWide)) != 0u || !read_all(fd, &h, sizeof(h))) {
         close(fd);
         return fprintf(stderr, "vrtl: %s is not a valid v2 snapshot\n", path), false;
     }
@@ -464,8 +481,9 @@ bool load_snapshot_v2(Machine& machine, const char* path, int fd, uint32_t flags
     }
 
     std::vector<SnapV2Cpu> cpus(h.cpu_count);
+    std::vector<SnapWide> wide(h.cpu_count);
     for (uint32_t c = 0; c < h.cpu_count; ++c) {
-        if (!read_all(fd, &cpus[c], sizeof(SnapV2Cpu))) {
+        if (!read_all(fd, &cpus[c], sizeof(SnapV2Cpu)) || ((flags & kSnapFlagWide) && !read_all(fd, &wide[c], sizeof(SnapWide)))) {
             close(fd);
             return fprintf(stderr, "vrtl: truncated CPU state in %s\n", path), false;
         }
@@ -528,11 +546,7 @@ bool load_snapshot_v2(Machine& machine, const char* path, int fd, uint32_t flags
         auto& st = interp.state();
         st.sse.mxcsr = cpus[c].mxcsr & 0xFFFFu;
         memcpy(st.sse.xmm, cpus[c].xmm, sizeof(cpus[c].xmm));
-        st.x87.cw = static_cast<uint16_t>(cpus[c].x87_cw);
-        st.x87.sw = static_cast<uint16_t>(cpus[c].x87_sw);
-        st.x87.tw = static_cast<uint16_t>(cpus[c].x87_tw);
-        st.x87.i64_mask = 0;
-        for (int i = 0; i < 8; ++i) st.x87.st[i] = cpus[c].x87_st[i];
+        get_x87(cpus[c], wide[c], st.x87);
         st.kernel_gs_base = cpus[c].kernel_gs_base;
         st.flags = 0;
         interp.flush_tlb();
@@ -572,10 +586,12 @@ bool save_snapshot_v2(Machine& machine, const char* path) {
     const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return fprintf(stderr, "vrtl: cannot save state %s: %s\n", path, strerror(errno)), false;
 
+    bool any_wide = false;
+    for (uint32_t c = 0; c < machine.cpus(); ++c) any_wide |= machine.cpu(c).interpreter().state().x87.wide != 0;
     const SnapPrefix prefix{
         kSnapMagic,
         kVersion,
-        (machine.has_apic() ? kSnapV2FlagApic : 0u) | (vm.software() ? kSnapV2FlagSoftware : 0u),
+        (machine.has_apic() ? kSnapV2FlagApic : 0u) | (vm.software() ? kSnapV2FlagSoftware : 0u) | (any_wide ? kSnapFlagWide : 0u),
     };
     SnapV2Header h{};
     save_v2_platform(machine, h);
@@ -592,10 +608,8 @@ bool save_snapshot_v2(Machine& machine, const char* path) {
         const auto& st = cpu.interpreter().state();
         sc.mxcsr = st.sse.mxcsr;
         memcpy(sc.xmm, st.sse.xmm, sizeof(sc.xmm));
-        sc.x87_cw = st.x87.cw;
-        sc.x87_sw = st.x87.sw;
-        sc.x87_tw = st.x87.tw;
-        for (int i = 0; i < 8; ++i) sc.x87_st[i] = st.x87.get_phys(static_cast<uint32_t>(i));
+        SnapWide wide{};
+        put_x87(sc, wide, st.x87);
         sc.kernel_gs_base = st.kernel_gs_base;
         if (machine.has_apic()) {
             auto& lapic = cpu.lapic();
@@ -610,7 +624,7 @@ bool save_snapshot_v2(Machine& machine, const char* path) {
             sc.lapic_timer_init = lapic.read(kApicTimerInit);
             sc.lapic_timer_div = lapic.read(kApicTimerDiv);
         }
-        ok = ok && write_all(fd, &sc, sizeof(sc));
+        ok = ok && write_all(fd, &sc, sizeof(sc)) && (!any_wide || write_all(fd, &wide, sizeof(wide)));
     }
 
     uint8_t rle_buf[kPage];

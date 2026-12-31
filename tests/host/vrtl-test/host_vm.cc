@@ -5,10 +5,22 @@
 #include "host_vm.h"
 #include "hw/x86_regs.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 abi::x86::VmRegs g_regs;
+
+#ifdef __i386__
+// The page of the kernel that i386 programs call. Here each call fails, as others do under Linux.
+[[gnu::constructor]] static void map_system_calls() {
+    static constexpr uint8_t kCode[] = {0xB8, 0xF7, 0xFF, 0xFF, 0xFF, 0xC3}; // mov eax, -9; ret
+    void* const at = reinterpret_cast<void*>(0xFF000000u);
+    if (mmap(at, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) != at) perror("0xFF000000"), exit(1);
+    memcpy(at, kCode, sizeof(kCode));
+}
+#endif
 
 namespace vrtl {
 

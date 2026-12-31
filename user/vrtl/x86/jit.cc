@@ -120,6 +120,7 @@ void Jit::exec(const Region& r, JitState& state) {
     void* const arg2 = paged ? static_cast<void*>(state.dispatch)
                              : const_cast<void*>(static_cast<const void*>(state.page_map));
     vrtl_cc_jit_trampoline(&state, arg1, arg2, state.budget, reinterpret_cast<void*>(r.code), mode64 ? 1u : 0u);
+    if (state.x87_on_host) state.x87_from_host();
 #else
     r.code(&state);
 #endif
@@ -612,6 +613,7 @@ Region* Jit::translate(uint64_t va) {
             return nullptr;
         }
         keep_code(r);
+        r.fpu = fpu_for(r);
         std::vector<PatchLink> plinks{};
         const bool ok = compile(r, -1, &_cold_arena, this, nullptr, nullptr, &plinks);
         ++(ok ? _counts.translated : _counts.failed);
@@ -633,6 +635,7 @@ Region* Jit::translate(uint64_t va) {
     r->rip = _i._g.rip, r->base = k.base, r->gpa_page = k.gpa_page, r->shape = k.shape;
     if (!explore(*r, kTier1Insns)) return nullptr;
     keep_code(*r);
+    r->fpu = fpu_for(*r);
     std::vector<PatchLink> plinks{};
     const bool ok = compile(*r, -1, &_cold_arena, this, nullptr, nullptr, &plinks);
     ++(ok ? _counts.translated : _counts.failed);
@@ -1442,6 +1445,17 @@ bool Jit::ensure_rejit_worker() {
     return false;
 }
 
+Fpu Jit::fpu_for(const Region& r) {
+    X87& x = _i._state.x87;
+    const uint32_t precision = (x.cw >> 8) & 3u;
+    if (r.fpu_misses >= Region::kMaxFpuMisses) return Fpu::kAny;
+    if (host_x87 && x.masked()) return Fpu::kHost;
+    if (sizeof(uintptr_t) == 8 && x.extended(true)) return Fpu::kExtended;
+    x.narrow();
+    if (x.wide) return Fpu::kAny;
+    return precision == 2 ? Fpu::kDouble : precision == 0 ? Fpu::kSingle : Fpu::kAny;
+}
+
 bool Jit::enqueue_rejit(Region& r, bool set_no_bail, uint8_t target_tier) {
     if (r.shape != _i._shape || (r.shape.mode != 8 && r.base != static_cast<uint32_t>(_i._g.cs.base))) return false;
     if (!ensure_rejit_worker()) return false;
@@ -1464,6 +1478,7 @@ bool Jit::enqueue_rejit(Region& r, bool set_no_bail, uint8_t target_tier) {
     job->built.gpa_page = r.gpa_page;
     job->built.shape = r.shape;
     job->built.no_bail = set_no_bail || r.no_bail;
+    job->built.fpu = fpu_for(r);
     const uint32_t max_insns = target_tier >= 3 ? kTier3MaxInsns : kRegionInsns;
     const uint32_t inline_max = target_tier >= 3 ? kTier3InlineMax : kTier2InlineMax;
     job->max_insns = max_insns;
@@ -1543,6 +1558,7 @@ void Jit::install_completed() {
 #endif
         r.tier = job->target_tier;
         if (job->set_no_bail) r.no_bail = true;
+        r.fpu = job->built.fpu;
         r.verified_gen = 0;
         r.marked_gen = 0;
         _code_region[r.code] = &r;
@@ -1701,11 +1717,13 @@ bool Jit::enter(Region& r) {
     if (__builtin_expect(__atomic_load_n(&_hot_arena_full, __ATOMIC_ACQUIRE) != 0, 0)) return clear(), false;
     const bool mode64 = r.shape.mode == 8;
     if (!r.code || (!mode64 && r.last > _i._g.cs.limit)) return false;
-    if (!r.no_bail && !r.rejit_pending && (r.shape.direct & 3u) == 3u && r.retries >= 16u && r.executed >= r.rejit_retry_at) {
-        if (r.tier >= 2 && enqueue_rejit(r, true, r.tier)) {
-            // Async Tier 2/3 no_bail re-JIT queued; keep running current code until ready.
+    const bool set_no_bail = !r.no_bail && (r.shape.direct & 3u) == 3u && r.retries >= 16u;
+    if ((set_no_bail || r.wants_any_fpu()) && !r.rejit_pending && r.executed >= r.rejit_retry_at) {
+        if (r.tier >= 2 && enqueue_rejit(r, set_no_bail, r.tier)) {
+            // Async Tier 2/3 re-JIT queued; keep running current code until ready.
         } else {
-            r.no_bail = true;
+            r.no_bail |= set_no_bail;
+            r.fpu = fpu_for(r);
             ++r.rejit_gen;
             evict_dispatch(r);
             retire_patch_links(r.code);
@@ -1742,6 +1760,7 @@ bool Jit::enter(Region& r) {
                 return false;
             }
             keep_code(r);
+            r.fpu = fpu_for(r);
             if (_hot_arena.full()) return clear(), false;
             std::vector<PatchLink> plinks{};
             if (compile(r, 1, &_hot_arena, this, nullptr, nullptr, &plinks)) {

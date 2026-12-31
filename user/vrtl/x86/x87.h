@@ -1,185 +1,103 @@
-// vrtl: 64-bit IEEE-754 double x87 FPU state for software execution on non-x86 hosts
+// vrtl: the registers and instructions of the x87 for software execution
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
 
+#include "f80.h"
+
 #include <stdint.h>
 
 namespace vrtl {
 
+// The precision exception, the denormal operand and C1 for a result rounded up are not reported.
 struct X87 {
     static constexpr uint16_t kDefaultCw = 0x037F;
     static constexpr uint16_t kExcInvalid = 1u << 0, kExcDenorm = 1u << 1, kExcZeroDiv = 1u << 2, kExcOverflow = 1u << 3, kExcUnderflow = 1u << 4, kExcPrecision = 1u << 5;
-    static constexpr uint16_t kExcStack = 1u << 6, kExcMask = 0x003Fu, kErrorSummary = 0x0080u, kC1Bit = 1u << 9, kBusy = 0x8000u;
+    static constexpr uint16_t kExcStack = 1u << 6, kExcMask = 0x003Fu, kErrorSummary = 0x0080u, kBusy = 0x8000u;
+    static constexpr uint16_t kReported = kExcInvalid | kExcZeroDiv | kExcOverflow | kExcUnderflow;
+    static constexpr uint16_t kC0 = 1u << 8, kC1Bit = 1u << 9, kC2 = 1u << 10, kC3 = 1u << 14, kCondition = kC0 | kC1Bit | kC2 | kC3;
 
-    double st[8]{}; // IEEE-754 double, or raw int64_t bits when (i64_mask >> p) & 1
-    uint16_t cw = kDefaultCw, sw = 0, tw = 0xFFFF;
-    uint8_t i64_mask = 0; // bit (p & 7) set when st[p] holds an exact raw int64_t
+    struct Operand { // in memory, of up to 10 bytes
+        uint64_t low = 0;
+        uint16_t high = 0;
+    };
 
-    static void i64_to_f80(int64_t v, uint64_t& sig, uint16_t& se) {
-        if (v == 0) {
-            sig = 0, se = 0;
-            return;
-        }
-        const uint16_t sign = v < 0 ? 0x8000u : 0u;
-        const uint64_t mag = v < 0 ? (0ull - static_cast<uint64_t>(v)) : static_cast<uint64_t>(v);
-        const uint32_t lz = static_cast<uint32_t>(__builtin_clzll(mag));
-        sig = mag << lz;
-        se = static_cast<uint16_t>(sign | (16383u + 63u - lz));
-    }
-    static bool f80_to_i64(uint64_t sig, uint16_t se, int64_t& out) {
-        const bool sign = (se & 0x8000u) != 0u;
-        const uint32_t exp = se & 0x7FFFu;
-        if (exp == 0u && sig == 0u) {
-            if (sign) return false; // -0.0
-            out = 0;
-            return true;
-        }
-        if ((sig & (1ull << 63)) == 0u || exp < 16383u || exp > 16383u + 63u) return false;
-        const uint32_t e = exp - 16383u;
-        if (e == 63u) {
-            if (sign && sig == (1ull << 63)) {
-                out = (-9223372036854775807ll - 1ll);
-                return true;
-            }
-            return false;
-        }
-        const uint32_t shift = 63u - e;
-        if (shift != 0u && (sig & ((1ull << shift) - 1ull)) != 0ull) return false;
-        const uint64_t mag = sig >> shift;
-        out = sign ? static_cast<int64_t>(0ull - mag) : static_cast<int64_t>(mag);
-        return true;
-    }
+    uint64_t st[8]{}; // the bits of a double, or the significand of a wide number, which MMX registers are
+    uint16_t cw = kDefaultCw, sw = 0;
+    uint16_t tw = 0xFFFF;  // 3 for an empty register, 0 for the others
+    uint16_t pending = 0;  // the exceptions of store() until stored()
+    uint16_t se[8]{};      // sign and exponent of a wide number
+    uint8_t wide = 0;      // the registers that hold what a double cannot
 
-    static uint16_t tag_for(double v) {
-        uint64_t bits = 0;
-        __builtin_memcpy(&bits, &v, sizeof(bits));
-        const uint64_t exp = (bits >> 52) & 0x7FFu;
-        const uint64_t frac = bits & 0x000FFFFFFFFFFFFFull;
-        if (exp == 0) return frac == 0 ? 1u : 2u; // zero : subnormal
-        return exp == 0x7FFu ? 2u : 0u;           // NaN/Inf : normal
-    }
-    static double qnan() {
-        double v = 0.0;
-        const uint64_t bits = 0xFFF8000000000000ull; // x87 indefinite QNaN
-        __builtin_memcpy(&v, &bits, sizeof(v));
-        return v;
-    }
-
-    void reset() {
-        cw = kDefaultCw, sw = 0, tw = 0xFFFF, i64_mask = 0;
-        for (double& v : st) v = 0.0;
-    }
+    void reset() { *this = X87{}; }
     uint32_t top() const { return (sw >> 11) & 7u; }
     void set_top(uint32_t t) { sw = static_cast<uint16_t>((sw & ~0x3800u) | ((t & 7u) << 11)); }
     uint32_t phys(uint32_t i) const { return (top() + i) & 7u; }
-    uint16_t tag_phys(uint32_t p) const { return static_cast<uint16_t>((tw >> ((p & 7u) * 2u)) & 3u); }
-    uint16_t tag(uint32_t i) const { return tag_phys(phys(i)); }
-    bool is_empty(uint32_t i) const { return tag(i) == 3u; }
-    bool has_i64_phys(uint32_t p) const { return (i64_mask & static_cast<uint8_t>(1u << (p & 7u))) != 0u; }
-    bool has_i64(uint32_t i) const { return has_i64_phys(phys(i)); }
-    uint64_t raw_phys(uint32_t p) const {
-        uint64_t bits = 0;
-        __builtin_memcpy(&bits, &st[p & 7u], sizeof(bits));
-        return bits;
+    bool is_empty(uint32_t i) const { return ((tw >> (phys(i) * 2u)) & 3u) == 3u; }
+    void set_empty_phys(uint32_t p, bool empty) {
+        tw = static_cast<uint16_t>(empty ? tw | 3u << (p * 2u) : tw & ~(3u << (p * 2u)));
+        if (empty) wide = static_cast<uint8_t>(wide & ~(1u << p));
     }
-    void set_raw_phys(uint32_t p, uint64_t bits) { __builtin_memcpy(&st[p & 7u], &bits, sizeof(bits)); }
-    int64_t i64_phys(uint32_t p) const { return static_cast<int64_t>(raw_phys(p)); }
-    int64_t reg_i64(uint32_t i) const { return i64_phys(phys(i)); }
-    void clear_i64_phys(uint32_t p) { i64_mask &= static_cast<uint8_t>(~(1u << (p & 7u))); }
-    void clear_i64(uint32_t i) { clear_i64_phys(phys(i)); }
-    void set_i64_phys(uint32_t p, int64_t v) {
-        set_raw_phys(p, static_cast<uint64_t>(v));
-        i64_mask |= static_cast<uint8_t>(1u << (p & 7u));
+    uint16_t tags() const;        // as FNSTENV has them
+    void set_tags(uint16_t tags); // the registers first
+    F80 get_phys(uint32_t p) const { return (wide >> p) & 1u ? F80{st[p], se[p]} : F80::from_f64(st[p]); }
+    void set_phys(uint32_t p, F80 v) { // a double if it can be one, and more precision is not wanted
+        if ((cw & 0x300u) != 0x300u && v.to_exact_f64(st[p])) wide = static_cast<uint8_t>(wide & ~(1u << p));
+        else st[p] = v.sig, se[p] = v.se, wide = static_cast<uint8_t>(wide | 1u << p);
     }
-    void copy_slot_phys(uint32_t dst_p, uint32_t src_p) {
-        set_raw_phys(dst_p, raw_phys(src_p));
-        set_tag_phys(dst_p, tag_phys(src_p));
-        if (has_i64_phys(src_p)) i64_mask |= static_cast<uint8_t>(1u << (dst_p & 7u));
-        else clear_i64_phys(dst_p);
-    }
-    void swap_slot_phys(uint32_t p0, uint32_t p1) {
-        const uint64_t r0 = raw_phys(p0), r1 = raw_phys(p1);
-        const uint16_t t0 = tag_phys(p0), t1 = tag_phys(p1);
-        const bool h0 = has_i64_phys(p0), h1 = has_i64_phys(p1);
-        set_raw_phys(p0, r1), set_raw_phys(p1, r0);
-        set_tag_phys(p0, t1), set_tag_phys(p1, t0);
-        if (h1) i64_mask |= static_cast<uint8_t>(1u << (p0 & 7u));
-        else clear_i64_phys(p0);
-        if (h0) i64_mask |= static_cast<uint8_t>(1u << (p1 & 7u));
-        else clear_i64_phys(p1);
-    }
-    void set_tag_phys(uint32_t p, uint16_t t) {
-        const uint32_t shift = (p & 7u) * 2u;
-        tw = static_cast<uint16_t>((tw & ~(3u << shift)) | ((t & 3u) << shift));
-    }
-    double get_phys(uint32_t p) const { return has_i64_phys(p) ? static_cast<double>(i64_phys(p)) : st[p & 7u]; }
-    double get(uint32_t i) const { return get_phys(phys(i)); }
-    void set(uint32_t i, double v) {
+    F80 get(uint32_t i) const { return get_phys(phys(i)); }
+    void set(uint32_t i, F80 v) {
         const uint32_t p = phys(i);
-        st[p] = v;
-        set_tag_phys(p, tag_for(v));
-        clear_i64_phys(p);
+        set_phys(p, v), set_empty_phys(p, false);
     }
-    void push(double v) {
-        const uint32_t t = (top() - 1u) & 7u;
-        if (((tw >> (t * 2u)) & 3u) != 3u) {
-            sw |= kExcStack | kC1Bit;
-            raise(kExcInvalid);
-            if (cw & kExcInvalid) {
-                set_top(t);
-                st[t] = qnan();
-                set_tag_phys(t, 2u);
-                clear_i64_phys(t);
-            }
-            return;
-        }
-        set_top(t);
-        sw &= static_cast<uint16_t>(~kC1Bit);
-        st[t] = v;
-        set_tag_phys(t, tag_for(v));
-        clear_i64_phys(t);
+    void narrow();               // to doubles what can be, if the precision is theirs or less
+    bool extended(bool nearest); // whether Fpu::kExtended can do it, with all registers as wide ones
+    void copy(uint32_t to, uint32_t from) { // with an empty one's tag
+        const bool empty = is_empty(from);
+        set(to, get(from)), set_empty_phys(phys(to), empty);
     }
-    void push_i64(int64_t v) {
-        const uint32_t t = (top() - 1u) & 7u;
-        if (((tw >> (t * 2u)) & 3u) != 3u) {
-            push(static_cast<double>(v));
-            return;
-        }
-        set_top(t);
-        sw &= static_cast<uint16_t>(~kC1Bit);
-        set_tag_phys(t, v == 0 ? 1u : 0u);
-        set_i64_phys(t, v);
-    }
-    double pop() {
-        const uint32_t t = top();
-        if (((tw >> (t * 2u)) & 3u) == 3u) {
-            sw = static_cast<uint16_t>((sw | kExcStack) & ~kC1Bit);
-            raise(kExcInvalid);
-            set_top((t + 1u) & 7u);
-            return qnan();
-        }
-        const double v = get_phys(t);
-        set_tag_phys(t, 3u);
-        clear_i64_phys(t);
-        set_top((t + 1u) & 7u);
-        return v;
-    }
-    void clear_exceptions() { sw &= static_cast<uint16_t>(~(kExcMask | kErrorSummary | kBusy | kExcStack)); }
-    uint64_t mm(uint32_t i) const { return raw_phys(i); }
+    void push(F80 v);
+    void pop();
+
+    uint64_t mm(uint32_t i) const { return get_phys(i & 7u).sig; }
     void set_mm(uint32_t i, uint64_t v) {
-        set_raw_phys(i, v);
-        clear_i64_phys(i);
+        st[i & 7u] = v, se[i & 7u] = 0xFFFF, wide = static_cast<uint8_t>(wide | 1u << (i & 7u));
         set_top(0);
         tw = 0;
     }
-    void emms() { tw = 0xFFFF, i64_mask = 0; }
+    void emms() { tw = 0xFFFF, wide = 0; }
+
+    void clear_exceptions() { sw &= static_cast<uint16_t>(~(kExcMask | kErrorSummary | kBusy | kExcStack)); }
     void raise(uint16_t exc) {
         sw |= exc;
         if (unmasked_error()) sw |= kErrorSummary | kBusy;
     }
+    bool masked() const { // each exception that is reported
+        return (cw & kReported) == kReported;
+    }
     bool unmasked_error() const { return (sw & ~cw & kExcMask) != 0; }
+
+    // The instructions 0xD8 to 0xDF with the fields of the ModRM byte, but for those that load or store control words and whole
+    // states. With an operand in memory: how many bytes it loads or stores, or 0, and what it does before and after that.
+    static uint32_t loads(uint32_t op, uint32_t reg);
+    static uint32_t stores(uint32_t op, uint32_t reg);
+    void load(uint32_t op, uint32_t reg, Operand v);
+    Operand store(uint32_t op, uint32_t reg);
+    void stored(uint32_t op, uint32_t reg);
+    bool execute(uint32_t op, uint32_t reg, uint32_t rm); // of registers; false for FCMOV, FCOMI, FNSTSW and invalid ones
+    uint32_t compare_flags(uint32_t rm, bool quiet);      // ZF, PF and CF of FCOMI
+    // FADD to FDIVR: kind as in the ModRM byte with ST(0) as the target, b the bits of a kind of number or the number of a register
+    enum class Source : uint8_t { kRegister, kFloat, kDouble, kInt };
+    void arithmetic(uint32_t kind, uint32_t to, Source source, uint64_t b, bool pops);
+
+private:
+    void raise_from(const F80Unit& u) {
+        if (const uint16_t exc = u.raised & kReported; __builtin_expect(exc != 0, 0)) raise(exc);
+    }
+    void arithmetic(uint32_t kind, uint32_t to, F80 b);
+    void compare(F80 b, bool quiet);
+    bool function(uint32_t which);
 };
 
 } // namespace vrtl

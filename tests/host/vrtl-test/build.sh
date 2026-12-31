@@ -25,7 +25,7 @@ for h in $(sed -n 's,^#include "libc/\(.*\)"$,\1,p' user/vrtl/*.cc user/vrtl/*.h
 for f in sync clock console pci uart sound_out sound_in image linux_abi; do
     SRC="$SRC user/vrtl/$f.cc"
 done
-for f in interp interp_memory interp_x87 interp_sse jit jit_calls jit_flags jit_insns jit_lower jit_memory x86_decode load linux_user machine machine_run acpi cpu cpuid lapic ioapic kvm_clock tsc pic pit ps2 rtc \
+for f in interp interp_memory interp_x87 interp_sse x87 f80 jit jit_calls jit_flags jit_insns jit_lower jit_memory jit_x87_host jit_x87_soft x86_decode load linux_user machine machine_run acpi cpu cpuid lapic ioapic kvm_clock tsc pic pit ps2 rtc \
          dma sb16 opl midi gus ide pflash fw_cfg snapshot mouse \
          vbe vga vga_modes vga_planes vga_render vga_text bios bios_disk bios_fonts bios_graphics bios_keyboard bios_vbe bios_video \
          cd_image dos dos_console dos_country dos_dir dos_fcb dos_files dos_long dos_memory dos_process dpmi dpmi_calls dpmi_descriptors dpmi_int31 dpmi_memory ems high_memory xms; do
@@ -38,7 +38,7 @@ for f in opl3 midi_synth sf2_synth plugin; do
 done
 $CXX $FLAGS -std=c++20 -O2 -Wall -Wextra -Iuser/vrtl tests/host/vrtl-test/fnt_test.cc -o objs/host/bin/vrtl_fnt_test$BITS || exit 1
 PIDS=
-for t in jit_test video_test dos_bench; do
+for t in jit_test video_test dos_bench f80_test x87_test; do
     OUT=objs/host/bin/vrtl_${t}$BITS
     rm -f $OUT
     $CXX $FLAGS -std=c++20 -O2 -g -Wall -Wextra -DGPU_HAVE_RIVR_JIT=1 -I$INC -Iinclude -Iuser -Iuser/vrtl -Isnd -isystem rivr -isystem rivr/comp tests/host/vrtl-test/${t}.cc \

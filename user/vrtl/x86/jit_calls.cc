@@ -139,6 +139,7 @@ uintptr_t JitCalls::step(JitState* s, const void* insn) {
     const Insn& in = *static_cast<const Insn*>(insn);
     const uint64_t next = s->g.rip + in.len;
     s->settle();
+    if (s->x87_on_host && in.touches_x87()) s->x87_from_host();
     i._region_changed = false;
     if (!i.attempt(in)) {
         s->retry = 1;
@@ -146,6 +147,61 @@ uintptr_t JitCalls::step(JitState* s, const void* insn) {
     }
     if (!i._linux_user) s->irq_pending = (i._machine.irq_pending() || i._cpu.lapic().pending() >= 0) ? 1u : 0u;
     return s->g.rip == next && !i._last && !i._region_changed && !i._machine.stopped();
+}
+
+uintptr_t JitCalls::x87(JitState* s, uintptr_t code, uintptr_t low, uintptr_t mid, uintptr_t high) {
+    if (s->x87_on_host) s->x87_from_host();
+    X87& x = s->x87;
+    const uint32_t op = code & 0xFFu, reg = (code >> 8) & 7u, rm = (code >> 12) & 7u;
+    switch (static_cast<X87Part>(code >> 16)) {
+    case X87Part::kLoad: return x.load(op, reg, {uint64_t{low} | uint64_t{mid} << 32, static_cast<uint16_t>(high)}), 0;
+    case X87Part::kStore: {
+        const X87::Operand v = x.store(op, reg);
+        s->x87_mid = static_cast<uint32_t>(v.low >> 32), s->x87_high = v.high;
+        return static_cast<uintptr_t>(v.low);
+    }
+    case X87Part::kStored: return x.stored(op, reg), 0;
+    case X87Part::kCopy: return x.copy(0, rm), 0;
+    case X87Part::kFlags: {
+        const uint32_t flags = x.compare_flags(rm, reg == 5);
+        if (op == 0xDF) x.pop();
+        return flags;
+    }
+    case X87Part::kArithmetic: return x.arithmetic(op & 7u, reg, static_cast<X87::Source>(op >> 4 & 3u), uint64_t{low} | uint64_t{mid} << 32, op >> 7), 0;
+    case X87Part::kExtended: return x.extended((op & 1u) != 0);
+    case X87Part::kToHost:
+        if (!x.masked()) return 0;
+        return s->x87_to_host(), 1;
+    case X87Part::kFromHost: return 0;
+    default: return x.execute(op, reg, rm);
+    }
+}
+
+// All exceptions are masked.
+uintptr_t JitCalls::x87_number(JitState* s, uintptr_t code, uintptr_t a, uintptr_t b, uintptr_t ses) {
+    static constexpr uint8_t kFlags[] = {hw::kEflagsCf, hw::kEflagsZf, 0, hw::kEflagsZf | hw::kEflagsPf | hw::kEflagsCf};
+    X87& x = s->x87;
+    F80Unit u(x.cw);
+    const F80 m{a, static_cast<uint16_t>(ses)}, n{b, static_cast<uint16_t>(ses >> 16)};
+    F80 r;
+    switch (code & 0xFFu) {
+    case 0: r = u.add(m, n); break;
+    case 1: r = u.mul(m, n); break;
+    case 4: r = u.add(m, n, true); break;
+    case 6: r = u.div(m, n); break;
+    case kX87FromF32: case kX87FromF64:
+        r = (code & 0xFFu) == kX87FromF32 ? F80::from_f32(static_cast<uint32_t>(a)) : F80::from_f64(a);
+        if (r.signalling()) u.raised = F80Unit::kInvalid, r.sig |= F80::kQuiet;
+        break;
+    case kX87ToF32: r.sig = u.to_f32(m); break;
+    case kX87ToF64: r.sig = u.to_f64(m); break;
+    case kX87ToInt: case kX87ToIntTruncated: r.sig = u.to_int(m, static_cast<uint32_t>(code >> 8), (code & 0xFFu) == kX87ToIntTruncated); break;
+    case kX87Compare: case kX87CompareQuiet: r.sig = kFlags[static_cast<uint32_t>(u.compare(m, n, (code & 0xFFu) == kX87CompareQuiet))]; break;
+    default: r = u.sqrt(m); break;
+    }
+    x.sw |= u.raised & X87::kReported;
+    s->x87_high = r.se;
+    return static_cast<uintptr_t>(r.sig);
 }
 
 uintptr_t JitCalls::rep_string(JitState* s, const void* insn) {

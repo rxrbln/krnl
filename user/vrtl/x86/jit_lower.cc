@@ -64,33 +64,15 @@ void Lowering::flush_flags() {
 }
 
 void Lowering::flush_x87() {
-    if (!_x87_top_slot || (!_env.x87_dirty && !_env.x87_delta && !_env.x87_valid && !_env.x87_empty &&
-                           !_env.x87_i64_dirty && !_env.x87_i64_clear))
-        return;
+    if (!_x87_top_slot || (!_env.x87_dirty && !_env.x87_delta && !_env.x87_valid && !_env.x87_empty)) return;
     const Value top = _b.load(4, _x87_top_slot);
     for (uint32_t s = 0; s < 8; ++s) {
         if (_env.x87_dirty >> s & 1u) {
-            const Value slot = x87_slot(s ? _b.op(::Op::Add, top, _b.c(s)) : top);
-            if (_env.x87_i64[s]) _b.store(8, slot, _env.x87_i64[s]);
-            else _b.fstore(8, slot, _env.x87[s]);
+            const Value idx = s ? _b.op(::Op::Add, top, _b.c(s)) : top;
+            if (_fpu == Fpu::kExtended) _b.store(8, x87_slot(idx), _env.x87[s]), _b.store(2, x87_se_slot(idx), _env.x87_se[s]);
+            else _b.fstore(8, x87_slot(idx), _env.x87[s]);
         }
         _env.x87[s] = nullptr;
-        _env.x87_i64[s] = nullptr;
-    }
-    if (_uses_x87_i64 && (_env.x87_i64_dirty || _env.x87_i64_clear)) {
-        const size_t mask_off = offsetof(JitState, x87) + offsetof(X87, i64_mask);
-        Value mask = kept(1, mask_off);
-        auto rot8 = [&](uint8_t m) -> Value {
-            const uint32_t m16 = static_cast<uint32_t>(m) | (static_cast<uint32_t>(m) << 8);
-            return _b.zext(_b.op(::Op::ShrL, _b.zext(_b.op(::Op::Shl, _b.c(m16), top), 2), _b.c(8)), 1);
-        };
-        if (_env.x87_i64_clear) {
-            mask = _b.op(::Op::And, mask, _b.zext(_b.op(::Op::Not, rot8(_env.x87_i64_clear)), 1));
-        }
-        if (_env.x87_i64_dirty) {
-            mask = _b.op(::Op::Or, mask, rot8(_env.x87_i64_dirty));
-        }
-        keep(1, mask_off, mask);
     }
     if (_env.x87_valid || _env.x87_empty) {
         auto expand = [](uint8_t mask) {
@@ -117,8 +99,6 @@ void Lowering::flush_x87() {
     _env.x87_delta = 0;
     _env.x87_valid = 0;
     _env.x87_empty = 0;
-    _env.x87_i64_dirty = 0;
-    _env.x87_i64_clear = 0;
 }
 
 void Lowering::flush(bool keep_flags) {
@@ -680,6 +660,8 @@ void Lowering::step(const JitInsn& n) {
     }
     _env = Env{};
     _env.no_hoist = true;
+    if (_uses_x87 && ((n.in.op >= 0xD8 && n.in.op <= 0xDF) || n.in.op == (kOp0F | 0xAE))) check_x87(n.rip + n.in.len);
+    if (_fpu == Fpu::kHost && n.in.touches_x87()) x87_to_host(n.rip + n.in.len, false);
 }
 
 // Where to go on in a block or outside; one with other edges, too, expects everything in the state.
@@ -737,8 +719,7 @@ Block* Lowering::edge_bb(int32_t to, uint64_t rip, uint32_t cost, uint64_t from_
     const bool join = joins(to);
     if (!back && !join) return target(to, rip, cost);
     const bool need_flush = join && (_env.dirty != 0 || (_env.flags_dirty && _block_in_live[idx] != 0) ||
-                                     _env.x87_dirty != 0 || _env.x87_delta != 0 || _env.x87_valid != 0 || _env.x87_empty != 0 ||
-                                     _env.x87_i64_dirty != 0 || _env.x87_i64_clear != 0);
+                                     _env.x87_dirty != 0 || _env.x87_delta != 0 || _env.x87_valid != 0 || _env.x87_empty != 0);
     if (!back && !need_flush) return target(to, rip, cost);
     Block *const here = _b.bb, *const tr = _b.block();
     const Env saved = _env;
@@ -1090,6 +1071,12 @@ void Lowering::end(const JitBlock& b, const JitInsn& n) {
 void Lowering::analyze() {
     const size_t ninsns = _region.insns.size(), nblocks = _region.blocks.size();
     _live_flags.assign(ninsns, kAllFlags);
+    _fpu = _region.fpu;
+    if (_fpu == Fpu::kHost) {
+        bool uses = false, mmx = false;
+        for (const JitInsn& n : _region.insns) uses |= n.in.op >= 0xD8 && n.in.op <= 0xDF, mmx |= n.in.mmx();
+        if (!uses || mmx || !(_shape.direct & 8u)) _fpu = Fpu::kAny;
+    }
 
     auto gpr_bit = [](uint32_t r, uint32_t bytes, bool rex) -> uint16_t {
         if (bytes == 1 && !rex && r >= 4 && r < 8) r -= 4;
@@ -1099,7 +1086,7 @@ void Lowering::analyze() {
     uint16_t used = 0, written = 0, xmm_sd_used = 0, xmm_sd_written = 0, xmm_ss_used = 0, xmm_ss_written = 0, xmm_v128_used = 0, xmm_v128_written = 0;
     uint16_t xmm_copy_used = 0, xmm_copy_written = 0, xmm_zero_written = 0, xmm_other = 0;
     uint8_t seg_written = 0, used_segs = 0;
-    bool uses_mem = false, writes_mem = false, uses_flags = false, writes_flags = false, uses_x87 = false, uses_x87_i64 = false, writes_x87_cw = false, uses_x87_round = false;
+    bool uses_mem = false, writes_mem = false, uses_flags = false, writes_flags = false, uses_x87 = false, writes_x87_cw = false, uses_x87_round = false, rounds_x87 = false;
 
     struct Info {
         uint16_t written = 0;
@@ -1138,7 +1125,7 @@ void Lowering::analyze() {
         auto fallback = [&] {
             used = written = all_gprs();
             xmm_other = 0xFFFFu;
-            uses_mem = writes_mem = uses_flags = writes_flags = writes_x87_cw = uses_x87_i64 = true;
+            uses_mem = writes_mem = uses_flags = writes_flags = writes_x87_cw = true;
             used_segs = 0x3Fu;
             inf.reads = kAllFlags, inf.writes = 0, inf.retry = true, inf.calls_step = true;
         };
@@ -1608,17 +1595,14 @@ void Lowering::analyze() {
             break;
         case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
             if ((_shape.direct & 8u) && supports_x87(in)) {
-                if (!(op == 0xD9 && in.mod != 3 && (which == 5 || which == 7)) && !(op == 0xDB && in.mod == 3 && which == 4 && (in.rm & 7u) == 2)) uses_x87 = true;
-                if (in.mod != 3 && ((op == 0xDF && (which == 5 || which == 7)) || (op == 0xDD && which == 1))) uses_x87_i64 = true;
+                const bool control = in.mod != 3 && ((op == 0xD9 && (which == 5 || which == 7)) || (op == 0xDD && which == 7));
+                if (!control && inlines_x87(in)) uses_x87 = true, rounds_x87 |= Lowering::rounds_x87(in);
+                inf.retry = true;
                 if (op == 0xD9 && in.mod != 3 && which == 5) writes_x87_cw = true;
                 if ((op == 0xD9 && in.mod == 3 && ((which << 3) | (in.rm & 7u)) == 0x3C) ||
                     (in.mod != 3 && ((op == 0xDB && (which == 2 || which == 3)) || (op == 0xDF && (which == 2 || which == 3 || which == 7)))))
                     uses_x87_round = true;
-                if (in.mod != 3 && ((op == 0xD9 && (which == 2 || which == 3 || which == 7)) ||
-                                    (op == 0xDB && which >= 1 && which <= 3) ||
-                                    (op == 0xDD && (which == 1 || which == 2 || which == 3 || which == 7)) ||
-                                    (op == 0xDF && (which == 1 || which == 2 || which == 3 || which == 7))))
-                    writes_mem = true;
+                if (in.mod != 3 && (X87::stores(op, which) || (control && which == 7))) writes_mem = true;
                 if ((op == 0xDA || op == 0xDB) && in.mod == 3 && which < 4) {
                     static constexpr uint8_t kFcmovCc[4] = {0x2, 0x4, 0x6, 0xA};
                     inf.reads = flag_reads_cc(kFcmovCc[which]), uses_flags = true;
@@ -1841,9 +1825,9 @@ void Lowering::analyze() {
     _uses_flags = uses_flags;
     _writes_flags = writes_flags;
     _uses_x87 = uses_x87;
-    _uses_x87_i64 = _b.wide && uses_x87 && uses_x87_i64;
     _writes_x87_cw = writes_x87_cw;
     _uses_x87_round = uses_x87_round;
+    _x87_nearest = rounds_x87 && !writes_x87_cw;
     _has_loop = false;
     _self_reentry = false;
     for (const JitBlock& b : _region.blocks) {
@@ -1993,27 +1977,9 @@ void Lowering::analyze() {
                 } else if ((op & ~0xFFu) == kOp0F38 && (_shape.direct & 8u) && !(jn.patched && in.imm_bytes) && supports_sse(in)) {
                     is_read = true, mbytes = 16u;
                 } else if (op >= 0xD8 && op <= 0xDF && (_shape.direct & 8u) && supports_x87(in)) {
-                    if (op == 0xD8 || op == 0xDA) is_read = true, mbytes = 4u;
-                    else if (op == 0xDC) is_read = true, mbytes = 8u;
-                    else if (op == 0xDE) is_read = true, mbytes = 2u;
-                    else if (op == 0xD9) {
-                        if (which == 0) is_read = true, mbytes = 4u;
-                        else if (which == 5) is_read = true, mbytes = 2u;
-                        else if (which == 2 || which == 3) is_write = true, mbytes = 4u;
-                        else if (which == 7) is_write = true, mbytes = 2u;
-                    } else if (op == 0xDB) {
-                        if (which == 0) is_read = true, mbytes = 4u;
-                        else if (which >= 1 && which <= 3) is_write = true, mbytes = 4u;
-                    } else if (op == 0xDD) {
-                        if (which == 0) is_read = true, mbytes = 8u;
-                        else if (which == 1 || which == 2 || which == 3) is_write = true, mbytes = 8u;
-                        else if (which == 7) is_write = true, mbytes = 2u;
-                    } else if (op == 0xDF) {
-                        if (which == 0) is_read = true, mbytes = 2u;
-                        else if (which == 5) is_read = true, mbytes = 8u;
-                        else if (which >= 1 && which <= 3) is_write = true, mbytes = 2u;
-                        else if (which == 7) is_write = true, mbytes = 8u;
-                    }
+                    is_read = X87::loads(op, which) || (op == 0xD9 && which == 5), is_write = !is_read;
+                    mbytes = X87::loads(op, which) + X87::stores(op, which);
+                    if (!mbytes) mbytes = 2u; // of the control or status word
                 }
                 if (!is_read && !is_write) continue;
                 if (is_write && (_shape.direct & 4u) && in.seg != kSs) continue;
@@ -2146,12 +2112,13 @@ void Lowering::block(uint32_t i) {
         }
         if (k + 2u == b.first + b.count && (_shape.direct & 8u) && n.in.mod == 3 &&
             (n.in.op == 0xDB || n.in.op == 0xDF) && ((n.in.reg & 7u) == 5 || (n.in.reg & 7u) == 6) &&
-            _live_flags[k + 1u] == 0) {
+            _live_flags[k + 1u] == 0 && _fpu != Fpu::kExtended && inlines_x87(n.in)) {
             const JitInsn& nx = _region.insns[k + 1u];
             const uint32_t cc = nx.in.op & 15u;
             if (region_flow(nx.in) == Flow::kBranch && (nx.in.op < 0xE0 || nx.in.op > 0xE3) &&
                 (cc >= 2 && cc <= 7)) {
                 const Value a = x87_get(0), bv = x87_get(n.in.rm & 7u);
+                if ((n.in.reg & 7u) == 6) x87_ordered(a, bv);
                 if (n.in.op == 0xDF) x87_pop();
                 Value cmp = nullptr;
                 bool flip = false;
@@ -2314,16 +2281,24 @@ void Lowering::run() {
             }
         }
     }
+    if (_fpu == Fpu::kHost) {
+        _host_x87_slot = _b.slot(32, 16);
+        x87_to_host(_region.rip, true);
+    }
     if (_uses_x87) {
+        if (kHostX87) _b.call(helper(Helper::kX87), {_state, _b.c(static_cast<uint32_t>(JitCalls::X87Part::kFromHost) << 16), _b.c(0), _b.c(0), _b.c(0)}, true);
         const size_t sw_off = offsetof(JitState, x87) + offsetof(X87, sw);
         _b.store(4, _x87_top_slot, _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, sw_off), _b.c(11)), _b.c(7)));
-        if (!_uses_x87_i64) {
-            // Pure-FP region: guard once at entry so loops emit zero i64_mask overhead.
-            const size_t mask_off = offsetof(JitState, x87) + offsetof(X87, i64_mask);
-            Block* const ok = _b.block();
-            _b.br(is(::Op::Ne, kept(1, mask_off), _b.c(0)), leaving(rip_const(_region.rip), true), ok, RirBuilder::kNever);
-            _b.bb = ok;
+        Block *const fits = _b.block(), *const miss = _b.block(), *const other = _fpu == Fpu::kExtended ? _b.block() : miss;
+        _b.br(x87_fits(_x87_nearest), fits, other, RirBuilder::kAlways);
+        if (other != miss) {
+            _b.bb = other;
+            _b.br(x87_extended(_x87_nearest), fits, miss, RirBuilder::kAlways);
         }
+        _b.bb = miss;
+        keep(4, offsetof(JitState, fpu_miss), _b.c(1));
+        _b.br(leaving(rip_const(_region.rip), true));
+        _b.bb = fits;
     }
     if (_uses_mem && _num_hoisted) {
         Value direct_end_v = _direct_end;
@@ -3093,7 +3068,10 @@ bool compile(Region& r, int opt_level, CodeArena* arena, Jit* jit, CompileCache*
     if (!cc->target) {
         const char* const host = hostTarget();
         cc->target.reset(host ? targetByName(host) : nullptr);
-        if (cc->target) enableHostExts(*cc->target, false);
+        if (cc->target) {
+            enableHostExts(*cc->target, false);
+            cc->target->machineOption("ieee"); // of i386, m68k and alpha: each result as of its type
+        }
     }
     Target* const t = cc->target.get();
     if (!t) return false;
@@ -3133,6 +3111,8 @@ bool compile(Region& r, int opt_level, CodeArena* arena, Jit* jit, CompileCache*
             {"vrtl_port_out", IT_W, 4, reinterpret_cast<void*>(&JitCalls::port_out)},
             {"vrtl_port_in", IT_W, 3, reinterpret_cast<void*>(&JitCalls::port_in)},
             {"vrtl_rdtsc", IT_W, 1, reinterpret_cast<void*>(&JitCalls::rdtsc)},
+            {"vrtl_x87", IT_W, 5, reinterpret_cast<void*>(&JitCalls::x87)},
+            {"vrtl_x87_number", IT_W, 5, reinterpret_cast<void*>(&JitCalls::x87_number)},
         };
         auto& c = *static_cast<HelperCtx*>(raw);
         const Spec& s = kSpecs[static_cast<size_t>(h)];
@@ -3182,7 +3162,16 @@ bool compile(Region& r, int opt_level, CodeArena* arena, Jit* jit, CompileCache*
                     arena->total_bytes + (256u << 10) <= CodeArena::kMaxBytes && arena->dual_mapped();
         if (arena_mtx) arena_mtx->unlock();
     }
-    const Lowering::Calls calls{resolve, can_patch ? add_patch_exit : nullptr, &hctx, chain_sig};
+    auto add_code = [](void* raw, const uint8_t* bytes, uint32_t n, bool in, bool out) -> uint32_t {
+        IRModule& module = *static_cast<HelperCtx*>(raw)->m;
+        AsmBlob& code = module.asms.add();
+        for (uint32_t k = 0; k < n; ++k) code.bytes.push(bytes[k]);
+        if (in) code.inRegs.push(0);
+        if (out) code.outRegs.push(0), code.outTys.push(IT_W);
+        code.vol = code.readMem = code.clobMem = code.clobCC = true;
+        return module.asms.n - 1u;
+    };
+    const Lowering::Calls calls{resolve, can_patch ? add_patch_exit : nullptr, add_code, &hctx, chain_sig};
     constexpr const char* kEntry = "vrtl_region";
     IRFunc* const f = function(m, kEntry, IT_VOID, kUseCCJit ? 8u : 1u);
     if constexpr (kUseCCJit) f->abi.cc = CC_JIT;

@@ -34,6 +34,10 @@ struct Insn {
     int64_t imm = 0; // sign extended
     uint8_t disp_bytes = 0, imm_bytes = 0; // in the code; the immediate is last, the displacement before it
 
+    bool mmx() const { // or one without registers of the kind
+        return (op & kOp0F) && !p66 && !rep && (((op & 0xFFu) >= 0x60 && (op & 0xFFu) < 0x80) || (op & 0xFFu) >= 0xD0 || (op & 0xFEu) == 0xC4 || (op & 0xFFu) == 0x2A || (op & 0xFEu) == 0x2C);
+    }
+    bool touches_x87() const { return (op >= 0xD8 && op <= 0xDF) || (op & kOp0F); }
     bool same_form(const Insn& o) const { // all but the values of these
         Insn n = o;
         n.disp = disp, n.imm = imm;
