@@ -13,10 +13,9 @@ struct X87 {
     static constexpr uint16_t kExcInvalid = 1u << 0, kExcDenorm = 1u << 1, kExcZeroDiv = 1u << 2, kExcOverflow = 1u << 3, kExcUnderflow = 1u << 4, kExcPrecision = 1u << 5;
     static constexpr uint16_t kExcStack = 1u << 6, kExcMask = 0x003Fu, kErrorSummary = 0x0080u, kC1Bit = 1u << 9, kBusy = 0x8000u;
 
-    double st[8]{};
-    int64_t i64[8]{};
+    double st[8]{}; // IEEE-754 double, or raw int64_t bits when (i64_mask >> p) & 1
     uint16_t cw = kDefaultCw, sw = 0, tw = 0xFFFF;
-    uint8_t i64_mask = 0; // bit (p & 7) set when st[p] holds an exact int64_t from FILD m64int
+    uint8_t i64_mask = 0; // bit (p & 7) set when st[p] holds an exact raw int64_t
 
     static void i64_to_f80(int64_t v, uint64_t& sig, uint16_t& se) {
         if (v == 0) {
@@ -71,45 +70,58 @@ struct X87 {
     void reset() {
         cw = kDefaultCw, sw = 0, tw = 0xFFFF, i64_mask = 0;
         for (double& v : st) v = 0.0;
-        for (int64_t& v : i64) v = 0;
     }
     uint32_t top() const { return (sw >> 11) & 7u; }
     void set_top(uint32_t t) { sw = static_cast<uint16_t>((sw & ~0x3800u) | ((t & 7u) << 11)); }
     uint32_t phys(uint32_t i) const { return (top() + i) & 7u; }
-    uint16_t tag(uint32_t i) const { return static_cast<uint16_t>((tw >> (phys(i) * 2u)) & 3u); }
+    uint16_t tag_phys(uint32_t p) const { return static_cast<uint16_t>((tw >> ((p & 7u) * 2u)) & 3u); }
+    uint16_t tag(uint32_t i) const { return tag_phys(phys(i)); }
     bool is_empty(uint32_t i) const { return tag(i) == 3u; }
     bool has_i64_phys(uint32_t p) const { return (i64_mask & static_cast<uint8_t>(1u << (p & 7u))) != 0u; }
     bool has_i64(uint32_t i) const { return has_i64_phys(phys(i)); }
-    int64_t reg_i64(uint32_t i) const { return i64[phys(i)]; }
+    uint64_t raw_phys(uint32_t p) const {
+        uint64_t bits = 0;
+        __builtin_memcpy(&bits, &st[p & 7u], sizeof(bits));
+        return bits;
+    }
+    void set_raw_phys(uint32_t p, uint64_t bits) { __builtin_memcpy(&st[p & 7u], &bits, sizeof(bits)); }
+    int64_t i64_phys(uint32_t p) const { return static_cast<int64_t>(raw_phys(p)); }
+    int64_t reg_i64(uint32_t i) const { return i64_phys(phys(i)); }
     void clear_i64_phys(uint32_t p) { i64_mask &= static_cast<uint8_t>(~(1u << (p & 7u))); }
     void clear_i64(uint32_t i) { clear_i64_phys(phys(i)); }
     void set_i64_phys(uint32_t p, int64_t v) {
-        i64[p & 7u] = v;
+        set_raw_phys(p, static_cast<uint64_t>(v));
         i64_mask |= static_cast<uint8_t>(1u << (p & 7u));
     }
-    void copy_i64_phys(uint32_t dst_p, uint32_t src_p) {
-        if (has_i64_phys(src_p)) set_i64_phys(dst_p, i64[src_p & 7u]);
+    void copy_slot_phys(uint32_t dst_p, uint32_t src_p) {
+        set_raw_phys(dst_p, raw_phys(src_p));
+        set_tag_phys(dst_p, tag_phys(src_p));
+        if (has_i64_phys(src_p)) i64_mask |= static_cast<uint8_t>(1u << (dst_p & 7u));
         else clear_i64_phys(dst_p);
     }
-    void swap_i64_phys(uint32_t p0, uint32_t p1) {
+    void swap_slot_phys(uint32_t p0, uint32_t p1) {
+        const uint64_t r0 = raw_phys(p0), r1 = raw_phys(p1);
+        const uint16_t t0 = tag_phys(p0), t1 = tag_phys(p1);
         const bool h0 = has_i64_phys(p0), h1 = has_i64_phys(p1);
-        const int64_t v0 = i64[p0 & 7u], v1 = i64[p1 & 7u];
-        if (h1) set_i64_phys(p0, v1);
+        set_raw_phys(p0, r1), set_raw_phys(p1, r0);
+        set_tag_phys(p0, t1), set_tag_phys(p1, t0);
+        if (h1) i64_mask |= static_cast<uint8_t>(1u << (p0 & 7u));
         else clear_i64_phys(p0);
-        if (h0) set_i64_phys(p1, v0);
+        if (h0) i64_mask |= static_cast<uint8_t>(1u << (p1 & 7u));
         else clear_i64_phys(p1);
     }
     void set_tag_phys(uint32_t p, uint16_t t) {
         const uint32_t shift = (p & 7u) * 2u;
         tw = static_cast<uint16_t>((tw & ~(3u << shift)) | ((t & 3u) << shift));
     }
-    void refresh_tag(uint32_t i) {
+    double get_phys(uint32_t p) const { return has_i64_phys(p) ? static_cast<double>(i64_phys(p)) : st[p & 7u]; }
+    double get(uint32_t i) const { return get_phys(phys(i)); }
+    void set(uint32_t i, double v) {
         const uint32_t p = phys(i);
-        set_tag_phys(p, tag_for(st[p]));
+        st[p] = v;
+        set_tag_phys(p, tag_for(v));
         clear_i64_phys(p);
     }
-    double& reg(uint32_t i) { return st[phys(i)]; }
-    double reg(uint32_t i) const { return st[phys(i)]; }
     void push(double v) {
         const uint32_t t = (top() - 1u) & 7u;
         if (((tw >> (t * 2u)) & 3u) != 3u) {
@@ -137,7 +149,6 @@ struct X87 {
         }
         set_top(t);
         sw &= static_cast<uint16_t>(~kC1Bit);
-        st[t] = static_cast<double>(v);
         set_tag_phys(t, v == 0 ? 1u : 0u);
         set_i64_phys(t, v);
     }
@@ -149,21 +160,17 @@ struct X87 {
             set_top((t + 1u) & 7u);
             return qnan();
         }
-        const double v = st[t];
+        const double v = get_phys(t);
         set_tag_phys(t, 3u);
         clear_i64_phys(t);
         set_top((t + 1u) & 7u);
         return v;
     }
     void clear_exceptions() { sw &= static_cast<uint16_t>(~(kExcMask | kErrorSummary | kBusy | kExcStack)); }
-    uint64_t mm(uint32_t i) const {
-        uint64_t v = 0;
-        __builtin_memcpy(&v, &st[i & 7u], sizeof(v));
-        return v;
-    }
+    uint64_t mm(uint32_t i) const { return raw_phys(i); }
     void set_mm(uint32_t i, uint64_t v) {
-        __builtin_memcpy(&st[i & 7u], &v, sizeof(v));
-        clear_i64_phys(i & 7u);
+        set_raw_phys(i, v);
+        clear_i64_phys(i);
         set_top(0);
         tw = 0;
     }

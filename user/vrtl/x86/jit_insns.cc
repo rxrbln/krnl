@@ -2161,19 +2161,32 @@ Value Lowering::x87_slot(Value idx) {
     return _b.op(::Op::Add, base, _b.op(::Op::Shl, _b.op(::Op::And, idx, _b.c(7)), _b.c(3)));
 }
 
-Value Lowering::x87_i64_slot(Value idx) {
-    const Value base = _b.at(_state, static_cast<uint32_t>(offsetof(JitState, x87) + offsetof(X87, i64)));
-    return _b.op(::Op::Add, base, _b.op(::Op::Shl, _b.op(::Op::And, idx, _b.c(7)), _b.c(3)));
-}
-
 Value Lowering::x87_get(uint32_t i) {
     const uint32_t s = (_env.x87_delta + i) & 7u;
     if (!_env.x87[s]) {
         if (_env.x87_i64[s]) {
             _env.x87[s] = _b.itof(_env.x87_i64[s]);
-        } else {
+        } else if (!_uses_x87_i64) {
             const Value top = _b.load(4, _x87_top_slot);
             _env.x87[s] = _b.fload(8, x87_slot(s ? _b.op(::Op::Add, top, _b.c(s)) : top));
+        } else {
+            const Value top = _b.load(4, _x87_top_slot);
+            const Value p = s ? _b.op(::Op::And, _b.op(::Op::Add, top, _b.c(s)), _b.c(7)) : top;
+            const Value slot = x87_slot(p);
+            const size_t mask_off = offsetof(JitState, x87) + offsetof(X87, i64_mask);
+            const Value has = _b.op(::Op::And, _b.op(::Op::ShrL, kept(1, mask_off), p), _b.c(1));
+            Block *const i64_bb = _b.block(), *const fp_bb = _b.block(), *const done_bb = _b.block();
+            _b.br(is(::Op::Ne, has, _b.c(0)), i64_bb, fp_bb, RirBuilder::kNever);
+            _b.bb = i64_bb;
+            const Value fv_i64 = _b.itof(_b.load(8, slot));
+            _b.br(done_bb);
+            _b.bb = fp_bb;
+            const Value fv_fp = _b.fload(8, slot);
+            _b.br(done_bb);
+            _b.bb = done_bb;
+            const Value phi = _b.f->newInst(::Op::Phi, IT_F64, done_bb);
+            addArg(phi, fv_i64), addArg(phi, fv_fp);
+            _env.x87[s] = _b.add(phi);
         }
     }
     return _env.x87[s];
@@ -2183,10 +2196,12 @@ void Lowering::x87_set(uint32_t i, Value v) {
     const uint32_t s = (_env.x87_delta + i) & 7u;
     const uint8_t bit = static_cast<uint8_t>(1u << s);
     _env.x87[s] = v;
-    _env.x87_i64[s] = nullptr;
     _env.x87_dirty = static_cast<uint8_t>(_env.x87_dirty | bit);
-    _env.x87_i64_dirty = static_cast<uint8_t>(_env.x87_i64_dirty & ~bit);
-    _env.x87_i64_clear = static_cast<uint8_t>(_env.x87_i64_clear | bit);
+    if (_uses_x87_i64) {
+        _env.x87_i64[s] = nullptr;
+        _env.x87_i64_dirty = static_cast<uint8_t>(_env.x87_i64_dirty & ~bit);
+        _env.x87_i64_clear = static_cast<uint8_t>(_env.x87_i64_clear | bit);
+    }
 }
 
 void Lowering::x87_set_i64(uint32_t i, Value v) {
@@ -2219,10 +2234,12 @@ void Lowering::x87_pop() {
     const uint32_t s = _env.x87_delta & 7u;
     const uint8_t bit = static_cast<uint8_t>(1u << s);
     _env.x87[s] = nullptr;
-    _env.x87_i64[s] = nullptr;
     _env.x87_dirty = static_cast<uint8_t>(_env.x87_dirty & ~bit);
-    _env.x87_i64_dirty = static_cast<uint8_t>(_env.x87_i64_dirty & ~bit);
-    _env.x87_i64_clear = static_cast<uint8_t>(_env.x87_i64_clear | bit);
+    if (_uses_x87_i64) {
+        _env.x87_i64[s] = nullptr;
+        _env.x87_i64_dirty = static_cast<uint8_t>(_env.x87_i64_dirty & ~bit);
+        _env.x87_i64_clear = static_cast<uint8_t>(_env.x87_i64_clear | bit);
+    }
     _env.x87_empty = static_cast<uint8_t>(_env.x87_empty | bit);
     _env.x87_valid = static_cast<uint8_t>(_env.x87_valid & ~bit);
     _env.x87_delta = static_cast<uint8_t>((_env.x87_delta + 1u) & 7u);
@@ -2399,15 +2416,16 @@ bool Lowering::plain_x87(const JitInsn& n) {
             if (!_env.x87[s0]) {
                 const Value top = _b.load(4, _x87_top_slot);
                 const Value p0 = s0 ? _b.op(::Op::And, _b.op(::Op::Add, top, _b.c(s0)), _b.c(7)) : top;
+                const Value slot = x87_slot(p0);
                 const size_t mask_off = offsetof(JitState, x87) + offsetof(X87, i64_mask);
                 const Value has = _b.op(::Op::And, _b.op(::Op::ShrL, kept(1, mask_off), p0), _b.c(1));
                 Block *const i64_bb = _b.block(), *const fp_bb = _b.block(), *const done_bb = _b.block();
                 _b.br(is(::Op::Ne, has, _b.c(0)), i64_bb, fp_bb);
                 _b.bb = i64_bb;
-                const Value iv_exact = _b.load(8, x87_i64_slot(p0));
+                const Value iv_exact = _b.load(8, slot);
                 _b.br(done_bb);
                 _b.bb = fp_bb;
-                const Value v = _b.fload(8, x87_slot(p0));
+                const Value v = _b.fload(8, slot);
                 const Value rv = trunc_always ? v : x87_round(v, true, 8);
                 const Value lo = _b.f64(static_cast<int64_t>(0xC3E0000000000000ULL));
                 const Value hi = _b.f64(static_cast<int64_t>(0x43E0000000000000ULL));
@@ -2476,7 +2494,10 @@ bool Lowering::plain_x87(const JitInsn& n) {
             if (_env.x87_i64[sm]) x87_push_i64(_env.x87_i64[sm]);
             else x87_push(x87_get(rm));
         } else if (r == 1) {
-            if (rm != 0) {
+            if (!_uses_x87_i64) {
+                const Value a = x87_get(0), b = x87_get(rm);
+                x87_set(0, b), x87_set(rm, a);
+            } else if (rm != 0) {
                 const uint32_t s0 = _env.x87_delta & 7u, sm = (_env.x87_delta + rm) & 7u;
                 const bool know0 = _env.x87[s0] != nullptr || _env.x87_i64[s0] != nullptr;
                 const bool knowm = _env.x87[sm] != nullptr || _env.x87_i64[sm] != nullptr;
@@ -2496,17 +2517,9 @@ bool Lowering::plain_x87(const JitInsn& n) {
                     const Value top = _b.load(4, _x87_top_slot);
                     const Value p0 = top;
                     const Value pm = _b.op(::Op::And, _b.op(::Op::Add, top, _b.c(rm)), _b.c(7));
-                    const Value fa = _b.fload(8, x87_slot(p0)), fb = _b.fload(8, x87_slot(pm));
-                    _b.fstore(8, x87_slot(p0), fb), _b.fstore(8, x87_slot(pm), fa);
-                    if (_b.wide) {
-                        const Value ia = _b.load(8, x87_i64_slot(p0)), ib = _b.load(8, x87_i64_slot(pm));
-                        _b.store(8, x87_i64_slot(p0), ib), _b.store(8, x87_i64_slot(pm), ia);
-                    } else {
-                        const Value a0 = _b.load(4, x87_i64_slot(p0)), a1 = _b.load(4, _b.at(x87_i64_slot(p0), 4));
-                        const Value b0 = _b.load(4, x87_i64_slot(pm)), b1 = _b.load(4, _b.at(x87_i64_slot(pm), 4));
-                        _b.store(4, x87_i64_slot(p0), b0), _b.store(4, _b.at(x87_i64_slot(p0), 4), b1);
-                        _b.store(4, x87_i64_slot(pm), a0), _b.store(4, _b.at(x87_i64_slot(pm), 4), a1);
-                    }
+                    const Value s0p = x87_slot(p0), smp = x87_slot(pm);
+                    const Value ra = _b.load(8, s0p), rb = _b.load(8, smp);
+                    _b.store(8, s0p, rb), _b.store(8, smp, ra);
                     const size_t mask_off = offsetof(JitState, x87) + offsetof(X87, i64_mask);
                     const Value m = kept(1, mask_off);
                     const Value b0 = _b.op(::Op::And, _b.op(::Op::ShrL, m, p0), _b.c(1));
@@ -2608,10 +2621,12 @@ bool Lowering::plain_x87(const JitInsn& n) {
             const uint32_t s = (_env.x87_delta + rm) & 7u;
             const uint8_t bit = static_cast<uint8_t>(1u << s);
             _env.x87[s] = nullptr;
-            _env.x87_i64[s] = nullptr;
             _env.x87_dirty = static_cast<uint8_t>(_env.x87_dirty & ~bit);
-            _env.x87_i64_dirty = static_cast<uint8_t>(_env.x87_i64_dirty & ~bit);
-            _env.x87_i64_clear = static_cast<uint8_t>(_env.x87_i64_clear | bit);
+            if (_uses_x87_i64) {
+                _env.x87_i64[s] = nullptr;
+                _env.x87_i64_dirty = static_cast<uint8_t>(_env.x87_i64_dirty & ~bit);
+                _env.x87_i64_clear = static_cast<uint8_t>(_env.x87_i64_clear | bit);
+            }
             _env.x87_empty = static_cast<uint8_t>(_env.x87_empty | bit);
             _env.x87_valid = static_cast<uint8_t>(_env.x87_valid & ~bit);
         } else if (r == 2 || r == 3) {

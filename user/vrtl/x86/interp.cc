@@ -1642,7 +1642,7 @@ bool Interpreter::step_0f(const Insn& in) {
                             X87::i64_to_f80(_x87.reg_i64(i), sig, se);
                         } else {
                             uint64_t bits = 0;
-                            const double dv = _x87.reg(i);
+                            const double dv = _x87.get(i);
                             memcpy(&bits, &dv, 8);
                             const uint16_t sign = static_cast<uint16_t>((bits >> 48) & 0x8000u);
                             const uint64_t exp64 = (bits >> 52) & 0x7FFu;
@@ -1722,12 +1722,12 @@ bool Interpreter::step_0f(const Insn& in) {
                             }
                         }
                         const uint32_t p = (top + i) & 7u;
-                        _x87.st[p] = dv;
                         int64_t iv = 0;
                         if ((ftw & (1u << p)) && X87::f80_to_i64(sig, se, iv)) _x87.set_i64_phys(p, iv);
+                        else _x87.st[p] = dv;
                     }
                     for (uint32_t p = 0; p < 8; ++p) {
-                        const uint16_t t = (ftw & (1u << p)) ? X87::tag_for(_x87.st[p]) : 3u;
+                        const uint16_t t = (ftw & (1u << p)) ? (_x87.has_i64_phys(p) ? (_x87.i64_phys(p) == 0 ? 1u : 0u) : X87::tag_for(_x87.st[p])) : 3u;
                         tw |= static_cast<uint16_t>(t << (p * 2u));
                     }
                     _x87.tw = tw;

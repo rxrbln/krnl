@@ -351,7 +351,7 @@ bool save_snapshot_v1(Machine& machine, const char* path) {
         h.body.x87_cw = st.x87.cw;
         h.body.x87_sw = st.x87.sw;
         h.body.x87_tw = st.x87.tw;
-        for (int i = 0; i < 8; ++i) h.body.x87_st[i] = st.x87.st[i];
+        for (int i = 0; i < 8; ++i) h.body.x87_st[i] = st.x87.get_phys(static_cast<uint32_t>(i));
     }
     const uint64_t low_pages = vm.ram_low_size() / kPage;
     const uint64_t high_pages = vm.ram_high_size() / kPage;
@@ -595,7 +595,7 @@ bool save_snapshot_v2(Machine& machine, const char* path) {
         sc.x87_cw = st.x87.cw;
         sc.x87_sw = st.x87.sw;
         sc.x87_tw = st.x87.tw;
-        for (int i = 0; i < 8; ++i) sc.x87_st[i] = st.x87.st[i];
+        for (int i = 0; i < 8; ++i) sc.x87_st[i] = st.x87.get_phys(static_cast<uint32_t>(i));
         sc.kernel_gs_base = st.kernel_gs_base;
         if (machine.has_apic()) {
             auto& lapic = cpu.lapic();

@@ -248,7 +248,6 @@ private:
     bool supports_sse(const Insn& in) const;
     void sync_x87_top();
     Value x87_slot(Value idx);
-    Value x87_i64_slot(Value idx);
     Value x87_get(uint32_t i);
     void x87_set(uint32_t i, Value v);
     void x87_set_i64(uint32_t i, Value v);
@@ -302,7 +301,7 @@ private:
     Value _seg_first[6]{}, _seg_base[6]{}, _seg_load_end[6]{}, _seg_store_end[6]{};
     uint16_t _used_gprs = 0xFFFF, _written_gprs = 0xFFFF, _xmm_slots_mask = 0, _xmm_slots_written = 0, _xmm_ss_mask = 0, _xmm_ss_written = 0, _xmm_v128_mask = 0, _xmm_v128_written = 0;
     uint8_t _seg_written = 0, _used_segs = 0x3Fu, _spilled_unused_pin = 0;
-    bool _uses_mem = true, _writes_mem = true, _uses_flags = true, _writes_flags = true, _uses_x87 = false, _writes_x87_cw = false, _uses_x87_round = false, _has_loop = false, _pure_leaf = false, _fast_tier = false, _hoisted_invariant = false, _self_reentry = false;
+    bool _uses_mem = true, _writes_mem = true, _uses_flags = true, _writes_flags = true, _uses_x87 = false, _uses_x87_i64 = false, _writes_x87_cw = false, _uses_x87_round = false, _has_loop = false, _pure_leaf = false, _fast_tier = false, _hoisted_invariant = false, _self_reentry = false;
     HoistedBase _hoisted[kMaxHoisted]{};
     uint32_t _num_hoisted = 0;
     Block *_retry_bb = nullptr, *_chain_bb = nullptr, *_reentry_bb = nullptr;

@@ -70,19 +70,14 @@ void Lowering::flush_x87() {
     const Value top = _b.load(4, _x87_top_slot);
     for (uint32_t s = 0; s < 8; ++s) {
         if (_env.x87_dirty >> s & 1u) {
-            const Value idx = s ? _b.op(::Op::Add, top, _b.c(s)) : top;
-            if (_env.x87_i64[s]) {
-                _b.store(8, x87_i64_slot(idx), _env.x87_i64[s]);
-                const Value fv = _env.x87[s] ? _env.x87[s] : _b.itof(_env.x87_i64[s]);
-                _b.fstore(8, x87_slot(idx), fv);
-            } else {
-                _b.fstore(8, x87_slot(idx), _env.x87[s]);
-            }
+            const Value slot = x87_slot(s ? _b.op(::Op::Add, top, _b.c(s)) : top);
+            if (_env.x87_i64[s]) _b.store(8, slot, _env.x87_i64[s]);
+            else _b.fstore(8, slot, _env.x87[s]);
         }
         _env.x87[s] = nullptr;
         _env.x87_i64[s] = nullptr;
     }
-    if (_env.x87_i64_dirty || _env.x87_i64_clear) {
+    if (_uses_x87_i64 && (_env.x87_i64_dirty || _env.x87_i64_clear)) {
         const size_t mask_off = offsetof(JitState, x87) + offsetof(X87, i64_mask);
         Value mask = kept(1, mask_off);
         auto rot8 = [&](uint8_t m) -> Value {
@@ -1104,7 +1099,7 @@ void Lowering::analyze() {
     uint16_t used = 0, written = 0, xmm_sd_used = 0, xmm_sd_written = 0, xmm_ss_used = 0, xmm_ss_written = 0, xmm_v128_used = 0, xmm_v128_written = 0;
     uint16_t xmm_copy_used = 0, xmm_copy_written = 0, xmm_zero_written = 0, xmm_other = 0;
     uint8_t seg_written = 0, used_segs = 0;
-    bool uses_mem = false, writes_mem = false, uses_flags = false, writes_flags = false, uses_x87 = false, writes_x87_cw = false, uses_x87_round = false;
+    bool uses_mem = false, writes_mem = false, uses_flags = false, writes_flags = false, uses_x87 = false, uses_x87_i64 = false, writes_x87_cw = false, uses_x87_round = false;
 
     struct Info {
         uint16_t written = 0;
@@ -1143,7 +1138,7 @@ void Lowering::analyze() {
         auto fallback = [&] {
             used = written = all_gprs();
             xmm_other = 0xFFFFu;
-            uses_mem = writes_mem = uses_flags = writes_flags = writes_x87_cw = true;
+            uses_mem = writes_mem = uses_flags = writes_flags = writes_x87_cw = uses_x87_i64 = true;
             used_segs = 0x3Fu;
             inf.reads = kAllFlags, inf.writes = 0, inf.retry = true, inf.calls_step = true;
         };
@@ -1614,6 +1609,7 @@ void Lowering::analyze() {
         case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
             if ((_shape.direct & 8u) && supports_x87(in)) {
                 if (!(op == 0xD9 && in.mod != 3 && (which == 5 || which == 7)) && !(op == 0xDB && in.mod == 3 && which == 4 && (in.rm & 7u) == 2)) uses_x87 = true;
+                if (in.mod != 3 && ((op == 0xDF && (which == 5 || which == 7)) || (op == 0xDD && which == 1))) uses_x87_i64 = true;
                 if (op == 0xD9 && in.mod != 3 && which == 5) writes_x87_cw = true;
                 if ((op == 0xD9 && in.mod == 3 && ((which << 3) | (in.rm & 7u)) == 0x3C) ||
                     (in.mod != 3 && ((op == 0xDB && (which == 2 || which == 3)) || (op == 0xDF && (which == 2 || which == 3 || which == 7)))))
@@ -1843,6 +1839,7 @@ void Lowering::analyze() {
     _uses_flags = uses_flags;
     _writes_flags = writes_flags;
     _uses_x87 = uses_x87;
+    _uses_x87_i64 = _b.wide && uses_x87 && uses_x87_i64;
     _writes_x87_cw = writes_x87_cw;
     _uses_x87_round = uses_x87_round;
     _has_loop = false;
@@ -2318,6 +2315,13 @@ void Lowering::run() {
     if (_uses_x87) {
         const size_t sw_off = offsetof(JitState, x87) + offsetof(X87, sw);
         _b.store(4, _x87_top_slot, _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, sw_off), _b.c(11)), _b.c(7)));
+        if (!_uses_x87_i64) {
+            // Pure-FP region: guard once at entry so loops emit zero i64_mask overhead.
+            const size_t mask_off = offsetof(JitState, x87) + offsetof(X87, i64_mask);
+            Block* const ok = _b.block();
+            _b.br(is(::Op::Ne, kept(1, mask_off), _b.c(0)), leaving(rip_const(_region.rip), true), ok, RirBuilder::kNever);
+            _b.bb = ok;
+        }
     }
     if (_uses_mem && _num_hoisted) {
         Value direct_end_v = _direct_end;
