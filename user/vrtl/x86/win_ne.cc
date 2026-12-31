@@ -1103,7 +1103,9 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
     auto free_win16_segs = [&](uint16_t first_sel, uint32_t count) {
         const uint16_t first_slot = first_sel >> 3;
         if (first_slot < 8u) return;
-        const uint64_t empty = 0ull;
+        // Keep freed SVM/VT-x slots loadable with a zero-range expand-down descriptor so
+        // guest code restoring a saved ES (including continuation selectors) does not #GP.
+        const uint64_t empty = _hw_vmx_svm ? make_desc16(0, 0xffffu, 0x94u) : 0ull;
         for (uint32_t i = 0; i < count; ++i) {
             const uint32_t slot = first_slot + i;
             const size_t idx = slot - 8u;

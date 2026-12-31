@@ -3010,8 +3010,8 @@ uint32_t Win::dx_did_get_state(Machine&, abi::x86::VmRegs& regs) {
         wr32(dst + 0u, static_cast<uint32_t>(dx));
         wr32(dst + 4u, static_cast<uint32_t>(dy));
         wr32(dst + 8u, 0u);
-        wr8(dst + 12u, (_key_state[0x01] & 0x80u) ? 0x80u : 0u);
-        wr8(dst + 13u, (_key_state[0x02] & 0x80u) ? 0x80u : 0u);
+        wr8(dst + 12u, (_physical_keys[0x01] & 0x80u) ? 0x80u : 0u);
+        wr8(dst + 13u, (_physical_keys[0x02] & 0x80u) ? 0x80u : 0u);
     } else if (o->aux1 == 2u && cb >= 256u) {
         // Keep keypad and right-hand modifiers distinct from their virtual-key aliases.
         memcpy(p, _dik_state, sizeof(_dik_state));

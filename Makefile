@@ -1494,7 +1494,8 @@ endif
 	@cp $(USER_DIR)/virtio-gpu-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-gpu-drv
 	@set -e; for d in $(HWMON_CPU_DRVS) $(ACPI_DRVS) $(ISA_DRVS) $(APPLE_SMC_DRVS) $(BCM_DRVS); do cp $(USER_DIR)/$$d.elf $(IMAGE_DIR)/ext2root/drv/$$d; done
 	@cp assets/console8x16.psf $(IMAGE_DIR)/ext2root/etc/console8x16.psf
-	@install -Dm644 assets/ca-certificates.crt $(IMAGE_DIR)/ext2root/etc/ssl/certs/ca-certificates.crt
+	@mkdir -p $(IMAGE_DIR)/ext2root/etc/ssl/certs
+	@cp assets/ca-certificates.crt $(IMAGE_DIR)/ext2root/etc/ssl/certs/ca-certificates.crt
 	@mkdir -p $(IMAGE_DIR)/ext2root/lib/firmware/bnx2
 	@cp $(BNX2_FILES) $(IMAGE_DIR)/ext2root/lib/firmware/bnx2/
 	@$(MKE2FS) -q -t ext2 -b 4096 -O none,filetype -F -d $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img $(EXT2_SIZE_MIB)M
@@ -2210,7 +2211,8 @@ pxe-stage: all $(EXT2_BIN_ELFS)
 	@cp $(USER_DIR)/ext2_ps.elf build/pxe-ext2/bin/ps
 	@cp $(USER_DIR)/bochs-vbe-drv.elf build/pxe-ext2/drv/bochs-vbe-drv
 	@cp assets/console8x16.psf build/pxe-ext2/etc/console8x16.psf
-	@install -Dm644 assets/ca-certificates.crt build/pxe-ext2/etc/ssl/certs/ca-certificates.crt
+	@mkdir -p build/pxe-ext2/etc/ssl/certs
+	@cp assets/ca-certificates.crt build/pxe-ext2/etc/ssl/certs/ca-certificates.crt
 	@$(MKE2FS) -q -t ext2 -b 1024 -O none,filetype -F -d build/pxe-ext2 build/pxe/ext2-net.img 2048
 
 run-pxe: pxe-stage
@@ -2554,7 +2556,7 @@ GL_PIC_OBJS := $(patsubst %,$(PIC_DIR)/gl_%.o,$(GL_PIC_NAMES)) \
 	$(PIC_DIR)/gpu_shader_spirv.o $(PIC_DIR)/gpu_shader_ir.o $(PIC_DIR)/gl_shader_interp.o $(PIC_DIR)/gpu_shader_arb.o \
 	$(GLSL_PIC_OBJS)
 
-$(patsubst %,$(PIC_DIR)/gl_%.o,$(GL_PIC_NAMES)): $(PIC_DIR)/gl_%.o: gpu/gl/gl_%.cc gpu/gl/gl.h gpu/gl/gl_int.h gpu/gl/gl_ctx_int.h gpu/gl/gl_glsl_int.h gpu/gl/gl_pipe.h $(GPU_CORE_HDRS)
+$(patsubst %,$(PIC_DIR)/gl_%.o,$(GL_PIC_NAMES)): $(PIC_DIR)/gl_%.o: gpu/gl/gl_%.cc gpu/gl/gl.h gpu/gl/gl_client.h gpu/gl/gl_int.h gpu/gl/gl_ctx_int.h gpu/gl/gl_glsl_int.h gpu/gl/gl_pipe.h $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -3030,7 +3032,7 @@ else
 VRTL_SRCS := $(wildcard user/vrtl/*.cc) $(wildcard user/vrtl/x86/*.cc)
 endif
 VRTL_OBJS := $(patsubst user/vrtl/%.cc,$(USER_DIR)/vrtl/%.o,$(VRTL_SRCS))
-$(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h user/vrtl/guest/*.h user/vrtl/x86/*.h user/vrtl/riscv/*.h user/vrtl/arm64/*.h user/vrtl/ppc64/*.h user/vrtl/ia64/*.h lib/media/*.h) include/snd/synth_plugin.h assets/font8x8.psf assets/font8x16.psf user/common/drm2d.h $(HW_HDRS) $(ABI_HDRS) $(LIBC_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/json.h user/common/fs_space.h user/common/disk_size.h user/common/byte_queue.h user/common/pcm_convert.h user/common/pcm_position.h user/common/pcm_stream.h user/common/parse_num.h user/common/proc_value.h user/common/sort.h user/common/vec.h $(LIBCXX_HEADERS)
+$(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h user/vrtl/guest/*.h user/vrtl/x86/*.h user/vrtl/riscv/*.h user/vrtl/arm64/*.h user/vrtl/ppc64/*.h user/vrtl/ia64/*.h lib/media/*.h) gpu/gl/gl_client.h include/snd/synth_plugin.h assets/font8x8.psf assets/font8x16.psf user/common/drm2d.h $(HW_HDRS) $(ABI_HDRS) $(LIBC_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/json.h user/common/fs_space.h user/common/disk_size.h user/common/byte_queue.h user/common/pcm_convert.h user/common/pcm_position.h user/common/pcm_stream.h user/common/parse_num.h user/common/proc_value.h user/common/sort.h user/common/vec.h $(LIBCXX_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(LIBCXX_CXXFLAGS) $(GPU_JIT_FLAGS) -Iuser/vrtl -Igpu -c $< -o $@
 
@@ -4821,7 +4823,7 @@ $(USER_DIR)/term.elf: user/term/main.cc user/common/psf_font.h user/common/read_
 USER_GL_LIB  := build/$(ARCH)/libGL.a
 USER_SDL_LIB := build/$(ARCH)/libSDL.a
 
-$(USER_DIR)/gl_ctx.o $(USER_DIR)/gl_state.o $(USER_DIR)/gl_tex.o $(USER_DIR)/gl_draw.o $(USER_DIR)/gl_drm.o $(USER_DIR)/gl_fbo.o $(USER_DIR)/gl_glsl.o $(USER_DIR)/gl_glsl_pipe.o $(USER_DIR)/gl_ff_src.o $(USER_DIR)/gl_glsl_draw.o $(USER_DIR)/gl_glsl_api.o $(USER_DIR)/gl_variants.o $(USER_DIR)/gl_pixels.o $(USER_DIR)/gl_eval.o $(USER_DIR)/gl_select.o $(USER_DIR)/gl_compress.o $(USER_DIR)/gl_vao.o $(USER_DIR)/gl_ext.o $(USER_DIR)/gl_sampler.o $(USER_DIR)/gl_multisample.o $(USER_DIR)/gl_integer.o $(USER_DIR)/gl_xfb.o $(USER_DIR)/gl_ubo.o $(USER_DIR)/gl_storage.o $(USER_DIR)/gl_tess.o $(USER_DIR)/gl_subroutine.o $(USER_DIR)/gl_debug.o $(USER_DIR)/gl_robust.o $(USER_DIR)/gl_texbuf.o $(USER_DIR)/gl_core.o $(USER_DIR)/gl_sync.o $(USER_DIR)/gl_blend.o $(USER_DIR)/gl_arb.o $(USER_DIR)/gl_ifmt.o $(USER_DIR)/gl_sso.o $(USER_DIR)/gl_bind.o $(USER_DIR)/gl_dsa.o $(USER_DIR)/gl_viewport.o $(USER_DIR)/gl_resource.o $(USER_DIR)/gl_image.o $(USER_DIR)/gl_fixed.o $(USER_DIR)/gl_krnl_vp.o: $(USER_DIR)/gl_%.o: gpu/gl/gl_%.cc gpu/gl/gl.h gpu/gl/gl_int.h gpu/gl/gl_ctx_int.h gpu/gl/gl_glsl_int.h gpu/gl/gl_pipe.h $(GPU_CORE_HDRS) user/common/math.h user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/gl_ctx.o $(USER_DIR)/gl_state.o $(USER_DIR)/gl_tex.o $(USER_DIR)/gl_draw.o $(USER_DIR)/gl_drm.o $(USER_DIR)/gl_fbo.o $(USER_DIR)/gl_glsl.o $(USER_DIR)/gl_glsl_pipe.o $(USER_DIR)/gl_ff_src.o $(USER_DIR)/gl_glsl_draw.o $(USER_DIR)/gl_glsl_api.o $(USER_DIR)/gl_variants.o $(USER_DIR)/gl_pixels.o $(USER_DIR)/gl_eval.o $(USER_DIR)/gl_select.o $(USER_DIR)/gl_compress.o $(USER_DIR)/gl_vao.o $(USER_DIR)/gl_ext.o $(USER_DIR)/gl_sampler.o $(USER_DIR)/gl_multisample.o $(USER_DIR)/gl_integer.o $(USER_DIR)/gl_xfb.o $(USER_DIR)/gl_ubo.o $(USER_DIR)/gl_storage.o $(USER_DIR)/gl_tess.o $(USER_DIR)/gl_subroutine.o $(USER_DIR)/gl_debug.o $(USER_DIR)/gl_robust.o $(USER_DIR)/gl_texbuf.o $(USER_DIR)/gl_core.o $(USER_DIR)/gl_sync.o $(USER_DIR)/gl_blend.o $(USER_DIR)/gl_arb.o $(USER_DIR)/gl_ifmt.o $(USER_DIR)/gl_sso.o $(USER_DIR)/gl_bind.o $(USER_DIR)/gl_dsa.o $(USER_DIR)/gl_viewport.o $(USER_DIR)/gl_resource.o $(USER_DIR)/gl_image.o $(USER_DIR)/gl_fixed.o $(USER_DIR)/gl_krnl_vp.o: $(USER_DIR)/gl_%.o: gpu/gl/gl_%.cc gpu/gl/gl.h gpu/gl/gl_client.h gpu/gl/gl_int.h gpu/gl/gl_ctx_int.h gpu/gl/gl_glsl_int.h gpu/gl/gl_pipe.h $(GPU_CORE_HDRS) user/common/math.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

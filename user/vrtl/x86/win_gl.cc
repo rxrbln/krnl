@@ -1860,8 +1860,13 @@ uint32_t Win::gl_read_image(Machine&, abi::x86::VmRegs& regs) {
     const bool pbo = gl_integer(GL_PIXEL_PACK_BUFFER_BINDING) != 0;
     auto* p = pbo ? static_cast<uint8_t*>(gl_buffer_offset(va)) : gl_span(va, 1);
     if (!pbo && !p) return 0;
-    if constexpr (same_call<Fn, glGetTexImage>()) glGetnTexImage(a(0), a(1), a(2), a(3), capacity(va), p);
-    else glGetnPolygonStipple(capacity(va), p);
+    if constexpr (same_call<Fn, glGetTexImage>()) {
+        if (pbo) glGetTexImage(a(0), a(1), a(2), a(3), p);
+        else glGetnTexImage(a(0), a(1), a(2), a(3), capacity(va), p);
+    } else {
+        if (pbo) glGetPolygonStipple(p);
+        else glGetnPolygonStipple(capacity(va), p);
+    }
     return 0;
 }
 
@@ -1887,7 +1892,7 @@ uint32_t Win::gl_write_image(Machine&, abi::x86::VmRegs& regs) {
     const uint64_t bytes = pbo || proxy ? 0 : glint::image_bytes(false, w, h, 0, fmt, type);
     const uint8_t* p = nullptr;
     if (pbo) p = static_cast<uint8_t*>(gl_buffer_offset(va));
-    else if (!proxy && bytes && (va || !image)) {
+    else if (!proxy && bytes && (va || (!image && !bitmap))) {
         p = gl_span(va, bytes);
         if (!p) return 0;
     }
@@ -1900,21 +1905,34 @@ uint32_t Win::gl_write_image(Machine&, abi::x86::VmRegs& regs) {
 
 // glGetPointerv returns either an arena address or an offset into a bound VBO.
 // Never return the address of host storage to the guest.
-uint32_t Win::gl_guest_pointer(const void* ptr) const {
+uint32_t Win::gl_guest_pointer(const void* ptr, bool vbo) const {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    if (vbo) return addr <= UINT32_MAX ? static_cast<uint32_t>(addr) : 0u;
+    if (!ptr) return 0u;
     const uintptr_t delta = addr - reinterpret_cast<uintptr_t>(_base);
-    if (delta < _arena_size) return static_cast<uint32_t>(delta);
-    return addr <= UINT32_MAX ? static_cast<uint32_t>(addr) : 0;
+    return delta < _arena_size ? static_cast<uint32_t>(delta) : 0u;
 }
 
 uint32_t Win::gl_get_pointer(Machine&, abi::x86::VmRegs& regs) {
     if (!_gl_active) return 0;
     gl_ring_flush();
     if (auto* out = gl_span(arg(regs, 1), 4)) {
+        const GLenum pname = arg(regs, 0);
         void* p = this;
-        glGetPointerv(arg(regs, 0), &p);
+        glGetPointerv(pname, &p);
         if (p != this) {
-            const uint32_t va = gl_guest_pointer(p);
+            GLenum binding = 0;
+            switch (pname) {
+            case GL_VERTEX_ARRAY_POINTER: binding = GL_VERTEX_ARRAY_BUFFER_BINDING; break;
+            case GL_NORMAL_ARRAY_POINTER: binding = GL_NORMAL_ARRAY_BUFFER_BINDING; break;
+            case GL_COLOR_ARRAY_POINTER: binding = GL_COLOR_ARRAY_BUFFER_BINDING; break;
+            case GL_INDEX_ARRAY_POINTER: binding = GL_INDEX_ARRAY_BUFFER_BINDING; break;
+            case GL_TEXTURE_COORD_ARRAY_POINTER: binding = GL_TEXTURE_COORD_ARRAY_BUFFER_BINDING; break;
+            case GL_EDGE_FLAG_ARRAY_POINTER: binding = GL_EDGE_FLAG_ARRAY_BUFFER_BINDING; break;
+            default: break;
+            }
+            const bool vbo = binding != 0 && gl_integer(binding) != 0;
+            const uint32_t va = gl_guest_pointer(p, vbo);
             memcpy(out, &va, sizeof(va));
         }
     }
@@ -1967,8 +1985,9 @@ void Win::sync_gl_arrays(bool all) {
     auto read = [&](GlArrayState& arr, GLenum ptr, GLenum size, GLenum type, GLenum step, GLenum binding) {
         void* data = nullptr;
         glGetPointerv(ptr, &data);
-        arr = {gl_guest_pointer(data), size <= 3 ? size : uint32_t(gl_integer(size)),
-               type ? uint32_t(gl_integer(type)) : GL_UNSIGNED_BYTE, uint32_t(gl_integer(step)), gl_integer(binding) != 0};
+        const bool vbo = gl_integer(binding) != 0;
+        arr = {gl_guest_pointer(data, vbo), size <= 3 ? size : uint32_t(gl_integer(size)),
+               type ? uint32_t(gl_integer(type)) : GL_UNSIGNED_BYTE, uint32_t(gl_integer(step)), vbo};
     };
     read(_gl_arrays[0], GL_VERTEX_ARRAY_POINTER, GL_VERTEX_ARRAY_SIZE, GL_VERTEX_ARRAY_TYPE, GL_VERTEX_ARRAY_STRIDE,
          GL_VERTEX_ARRAY_BUFFER_BINDING);

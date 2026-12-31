@@ -887,7 +887,7 @@ private:
     template<auto Fn> uint32_t gl_write_image(Machine&, abi::x86::VmRegs&);
     template<class T, bool Two> uint32_t gl_map_points(Machine&, abi::x86::VmRegs&);
     uint8_t* gl_span(uint32_t va, uint64_t bytes);
-    uint32_t gl_guest_pointer(const void* ptr) const;
+    uint32_t gl_guest_pointer(const void* ptr, bool vbo = false) const;
     uint32_t gl_get_pointer(Machine&, abi::x86::VmRegs&);
     void sync_gl_arrays(bool all);
     uint32_t gl_pop_client_attrib(Machine&, abi::x86::VmRegs&);

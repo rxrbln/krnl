@@ -382,11 +382,14 @@ uint32_t Win::k32_global_memory_status(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t va = arg(regs, 0);
     if (!va) return 0;
     // A DLL near the top of the arena can leave most free memory below it.
-    uint32_t avail = _next_vm_va < _arena_size ? static_cast<uint32_t>(_arena_size - _next_vm_va) : 0u;
+    uint64_t avail64 = _next_vm_va < _arena_size ? (_arena_size - _next_vm_va) : 0ull;
     for (const auto& block : _vm_blocks)
-        if (block.free) avail += block.size;
+        if (block.free) avail64 += block.size;
+    if (avail64 > _arena_size) avail64 = _arena_size;
+    const uint32_t avail = static_cast<uint32_t>(avail64);
+    const uint32_t load = _arena_size ? (100u - static_cast<uint32_t>(avail64 * 100ull / _arena_size)) : 100u;
     wr32(va + 0u, 32u);
-    wr32(va + 4u, 100u - static_cast<uint32_t>(uint64_t{avail} * 100u / _arena_size));
+    wr32(va + 4u, load);
     wr32(va + 8u, static_cast<uint32_t>(_arena_size));
     wr32(va + 12u, avail);
     wr32(va + 16u, static_cast<uint32_t>(_arena_size));
