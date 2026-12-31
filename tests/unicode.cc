@@ -659,7 +659,7 @@ static size_t test_hosts(const Database& db, const std::string& dir, const std::
         {"EXAMPLE.com", "example.com", "example.com"}, {"a_b.de", "a_b.de", "a_b.de"}, {"Пример.рф", "xn--e1afmkfd.xn--p1ai", "пример.рф"},
         {"１２３。例え.JP", "123.xn--r8jz45g.jp", "123.例え.jp"}, {"한국.kr", "xn--3e0b707e.kr", "한국.kr"}, {"XN--MLLER-kva.de", "xn--mller-kva.de", "müller.de"},
         {"\u0430рр\u04CF\u0435.com", "xn--80ak6aa92e.com", "xn--80ak6aa92e.com"}, {"p\u0430ypal.com", "xn--pypal-4ve.com", "xn--pypal-4ve.com"},
-        {"a b", "", ""}, {"a%b", "", ""}, {"a\xFF", "", ""}, {"a\uFFFD", "", ""}, {"xn--a", "", ""}, {"xn--abc-", "", ""}, {"\xED\xA0\x80", "", ""}, {"\u00AD", "", ""}};
+        {"a b", "", ""}, {"a%b", "", ""}, {"a\xFF", "", ""}, {"a\uFFFD", "", ""}, {"xn--a", "", ""}, {"xn--abc-", "", ""}, {"xn---a", "", ""}, {"xn--ä-", "", ""}, {"xn--😀xn--a", "", ""}, {"\xED\xA0\x80", "", ""}, {"\u00AD", "", ""}};
     for (const auto& h : hosts) {
         std::string out;
         CHECK(utf8::host_to_ascii(h.host, out) == (h.ascii[0] != 0) && out == h.ascii && utf8::host_for_display(out) == h.shown, "%s: %s", h.host, out.c_str());

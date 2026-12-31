@@ -13,6 +13,9 @@ namespace utf8 {
 
 namespace data {
 
+using Label = std::basic_string<char32_t>;
+using LabelView = std::basic_string_view<char32_t>;
+
 constexpr bool refused(uint32_t c) {
     const Category k = category(c);
     if (k == Category::Cn || k == Category::Co || k == Category::Cs) return true;
@@ -49,7 +52,7 @@ constexpr uint64_t adapted_bias(uint64_t delta, uint64_t count, bool first) {
 }
 constexpr uint64_t threshold(uint64_t k, uint64_t bias) { return k <= bias ? 1 : k - bias < 26 ? k - bias : 26; }
 
-inline void to_punycode(const std::u32string& label, std::string& out) {
+inline void to_punycode(const Label& label, std::string& out) {
     size_t basic = 0;
     for (const char32_t c : label)
         if (c < 0x80) out.push_back(static_cast<char>(c)), ++basic;
@@ -78,9 +81,10 @@ inline void to_punycode(const std::u32string& label, std::string& out) {
     }
 }
 
-inline bool from_punycode(std::u32string_view in, std::u32string& out) {
+inline bool from_punycode(LabelView in, Label& out) {
+    if (std::any_of(in.begin(), in.end(), [](char32_t c) { return c >= 0x80; })) return false;
     const size_t dash = in.rfind(U'-');
-    size_t p = dash == in.npos ? 0 : dash + 1;
+    size_t p = dash == in.npos || dash == 0 ? 0 : dash + 1; // a first one is no delimiter, and no digit
     out = in.substr(0, p != 0 ? dash : 0);
     uint64_t n = 128, i = 0, bias = 72;
     while (p < in.size()) {
@@ -108,13 +112,13 @@ inline bool from_punycode(std::u32string_view in, std::u32string& out) {
     return true;
 }
 
-inline bool is_punycode(const std::u32string& label) { return label.compare(0, 4, U"xn--") == 0; }
-inline bool is_ascii(const std::u32string& label) {
+inline bool is_punycode(const Label& label) { return label.compare(0, 4, U"xn--") == 0; }
+inline bool is_ascii(const Label& label) {
     return std::all_of(label.begin(), label.end(), [](char32_t c) { return c < 0x80; });
 }
 
 // RFC 5892, appendix A: the joiners are for where they change how letters look
-inline bool joiner_fits(const std::u32string& label, size_t at) {
+inline bool joiner_fits(const Label& label, size_t at) {
     if (at != 0 && combining_class(label[at - 1]) == 9) return true; // virama
     if (label[at] == 0x200D) return false;
     size_t l = at, r = at + 1;
@@ -125,7 +129,7 @@ inline bool joiner_fits(const std::u32string& label, size_t at) {
     return (left == Join::L || left == Join::D) && (right == Join::R || right == Join::D);
 }
 
-inline bool is_host_label(const std::u32string& label) {
+inline bool is_host_label(const Label& label) {
     if (label.empty()) return true;
     if (is_punycode(label) || is_mark(label[0])) return false;
     for (size_t i = 0; i < label.size(); ++i) {
@@ -140,7 +144,7 @@ constexpr bool one_of(Bidi b, uint32_t set) { return (set >> static_cast<unsigne
 template <class... B> constexpr uint32_t bidi_set(B... b) { return ((1u << static_cast<unsigned>(b)) | ...); }
 
 // RFC 5893, section 2, for the labels of a name that has one from right to left
-inline bool obeys_bidi_rule(const std::u32string& label) {
+inline bool obeys_bidi_rule(const Label& label) {
     if (label.empty()) return true;
     const Bidi first = bidi(label[0]);
     if (!one_of(first, bidi_set(Bidi::L, Bidi::R, Bidi::AL))) return false;
@@ -159,7 +163,7 @@ inline bool obeys_bidi_rule(const std::u32string& label) {
 }
 
 // The labels as people read them; false if the name is not valid
-inline bool host_labels(std::string_view host, std::vector<std::u32string>& labels) {
+inline bool host_labels(std::string_view host, std::vector<Label>& labels) {
     std::string text;
     for (const char *p = host.data(), *const end = p + host.size(); p < end;) {
         const uint32_t c = take(p, end);
@@ -173,10 +177,10 @@ inline bool host_labels(std::string_view host, std::vector<std::u32string>& labe
         else labels.back().push_back(c);
     });
     bool right_to_left = false;
-    for (std::u32string& label : labels) {
+    for (Label& label : labels) {
         if (is_punycode(label)) {
-            std::u32string decoded;
-            if (!from_punycode(std::u32string_view(label).substr(4), decoded) || is_ascii(decoded)) return false;
+            Label decoded;
+            if (!from_punycode(LabelView(label).substr(4), decoded) || is_ascii(decoded)) return false;
             std::string s;
             for (const char32_t c : decoded) append(s, c);
             if (!is_normal(Form::C, s.data(), s.size())) return false;
@@ -190,13 +194,13 @@ inline bool host_labels(std::string_view host, std::vector<std::u32string>& labe
 
 // Small letters of other scripts that look like Latin ones
 inline bool looks_latin(char32_t c) {
-    constexpr std::u32string_view kSame = U"\u0430\u0435\u043E\u0440\u0441\u0443\u0445\u0455\u0456\u0458\u04BB\u04BD\u04CF\u0501\u051B\u051D\u0475\u0461\u0432\u043A\u043C\u043D\u0442\u0433\u043F\u044C\u044A\u0437"
+    constexpr LabelView kSame = U"\u0430\u0435\u043E\u0440\u0441\u0443\u0445\u0455\u0456\u0458\u04BB\u04BD\u04CF\u0501\u051B\u051D\u0475\u0461\u0432\u043A\u043C\u043D\u0442\u0433\u043F\u044C\u044A\u0437"
                                           U"\u03B1\u03BD\u03BF\u03C1\u03C5\u03B9\u03BA\u03C4\u03C7\u03B3\u03C9\u03F2\u03F3";
     return c < 0x80 || kSame.find(c) != kSame.npos;
 }
 
 // One script, or those that are written together, and not a word that only looks like a Latin one
-inline bool is_clear(const std::u32string& label) {
+inline bool is_clear(const Label& label) {
     constexpr uint32_t kLatin = 1, kHan = 2, kKana = 4, kHangul = 8, kBopomofo = 16;
     uint32_t together = 0;
     Script other = Script::Common; // the only one that is not written with others
@@ -221,9 +225,9 @@ inline bool is_clear(const std::u32string& label) {
     return east == 0 || east == kKana || east == kHangul || east == kBopomofo;
 }
 
-template <class Shown> std::string joined_labels(const std::vector<std::u32string>& labels, Shown&& shown) {
+template <class Shown> std::string joined_labels(const std::vector<Label>& labels, Shown&& shown) {
     std::string out;
-    for (const std::u32string& label : labels) {
+    for (const Label& label : labels) {
         if (&label != &labels[0]) out.push_back('.');
         if (!is_ascii(label) && !shown(label)) {
             out += "xn--", to_punycode(label, out);
@@ -242,9 +246,9 @@ inline bool host_to_ascii(std::string_view host, std::string& out) {
     std::string name;
     if (ascii_prefix(host.data(), host.size()) == host.size()) name = to_lower(host);
     if (name.empty() || name.compare(0, 4, "xn--") == 0 || name.find(".xn--") != name.npos) {
-        std::vector<std::u32string> labels;
+        std::vector<data::Label> labels;
         if (!data::host_labels(host, labels)) return false;
-        name = data::joined_labels(labels, [](const std::u32string&) { return false; });
+        name = data::joined_labels(labels, [](const data::Label&) { return false; });
     }
     for (const char c : name)
         if (static_cast<uint8_t>(c) <= 0x20 || c == 0x7F || std::string_view("#/:<>?@[\\]^|%").find(c) != std::string_view::npos) return false;
@@ -254,7 +258,7 @@ inline bool host_to_ascii(std::string_view host, std::string& out) {
 
 // With the characters of its language, except labels that could be taken for others: these stay as they are
 inline std::string host_for_display(std::string_view host) {
-    std::vector<std::u32string> labels;
+    std::vector<data::Label> labels;
     if (host.find("xn--") == host.npos || !data::host_labels(host, labels)) return std::string(host);
     return data::joined_labels(labels, data::is_clear);
 }
