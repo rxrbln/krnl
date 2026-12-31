@@ -68,6 +68,7 @@ enc tiles-key "$(M 1100x500 2)" -g 1 -tile-columns 2 -tile-rows 2 -crf 34 -b:v 0
 enc row-mt "$(M 640x360 12)" -row-mt 1 -crf 34 -b:v 0
 enc gop "$(M 352x288 60)" -g 15 -crf 34 -b:v 0
 enc hd "$(M 1920x1080 12)" -tile-columns 2 -crf 34 -b:v 0
+enc wide "$(T 4200x72 4)" -crf 34 -b:v 0 # more than 4096 samples need tile columns
 # More than 8 bits only if libvpx was built for it, ffmpeg silently encodes 8 bits otherwise: see random.sh
 for f in yuv422p yuv440p yuv444p gbrp; do
     enc "fmt-$f" "$(M 178x146 12 $f)" -crf 24 -b:v 0
