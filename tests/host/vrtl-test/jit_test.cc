@@ -1986,6 +1986,32 @@ static bool test_run_until() {
     return true;
 }
 
+// Samples that a program writes by its timer keep their times, however late and in whatever blocks they are mixed.
+static bool test_direct_dac() {
+    constexpr uint32_t kStep = 20'000, kFrames = 500, kEvery = 50'000; // 50 kHz of output, 20 kHz of samples
+    constexpr int32_t kGain[2] = {65536, 32768};
+    DirectDac dac;
+    const uint64_t t0 = 1'000'000;
+    auto sample = [](uint64_t i) { return static_cast<int32_t>(i * 7919u % 251u - 125u) * 256; };
+    for (uint32_t i = 0; i < kStep * kFrames / kEvery; ++i) dac.write(sample(i), t0 + uint64_t{i} * kEvery);
+    std::vector<int32_t> out(kFrames * 2u);
+    for (uint32_t from = 0, n = 0; from < kFrames; from += n) {
+        n = from ? kFrames - from : 123;
+        dac.mix(&out[from * 2u], n, t0 + uint64_t{from} * kStep, kStep, kGain);
+    }
+    for (uint32_t f = 0; f < kFrames; ++f) {
+        const uint64_t at = uint64_t{f} * kStep, end = at + kStep, i = at / kEvery, change = (i + 1u) * kEvery;
+        const int64_t before = change < end ? change - at : kStep;
+        const int64_t want = (sample(i) * before + sample(i + 1u) * (kStep - before)) / kStep;
+        if (llabs(out[f * 2u] - want) > 1 || llabs(out[f * 2u + 1u] - want / 2) > 1) return false;
+    }
+    for (uint32_t s = 0; s < 2 && dac.active(); ++s) { // it falls silent
+        out.assign(50'000 * 2u, 0);
+        dac.mix(out.data(), 50'000, t0 + kStep * kFrames + s * 1'000'000'000ull, kStep, kGain);
+    }
+    return !dac.active();
+}
+
 // Retro feature regression: CMOS RTC periodic IRQ 8, PC speaker synthesis, custom INT 33h mouse cursor, XMS UMBs.
 bool test_retro_hw_rtc_pit_mouse_xms() {
     // 1) CMOS RTC periodic IRQ 8 (1024 Hz = rate 6)
@@ -3089,6 +3115,7 @@ int main(int argc, char** argv) {
         if (!test_jit_seg_limit_8byte()) printf("jit 8-byte segment limit security: FAILED\n"), ++failed;
         if (!test_jit_div64_bsf_packed_sse()) printf("jit 64-bit DIV/BSF/packed SSE: FAILED\n"), ++failed;
         if (!test_mmx_x87_aliasing()) printf("mmx x87 aliasing / EMMS: FAILED\n"), ++failed;
+        if (!test_direct_dac()) printf("samples by the program: FAILED\n"), ++failed;
         if (!test_run_until()) printf("run until an event: FAILED\n"), ++failed;
         if (!test_halted_timer()) printf("a fast timer and HLT: FAILED\n"), ++failed;
         if (!test_retro_hw_rtc_pit_mouse_xms()) printf("retro hw (RTC IRQ8/speaker/cursor/UMB): FAILED\n"), ++failed;

@@ -77,13 +77,17 @@ void Sb16::covox_write(uint8_t v, uint64_t now) {
     {
         Guard guard(_audio_mutex);
         _now = now;
-        _covox_level = (static_cast<int32_t>(v) - 128) * 192;
-        _covox_until = now + kNsPerSecond / 4;
-        if (!_active) activate(_rate ? _rate : 22050u), wake = true;
-        _last_sound = now;
+        wake = !_active;
+        write_direct(_covox, (static_cast<int32_t>(v) - 128) * 192, now);
         if (wake) refresh_atomics_locked();
     }
     if (wake) _wake.signal(1);
+}
+
+void Sb16::write_direct(DirectDac& dac, int32_t level, uint64_t now) {
+    dac.write(level, now);
+    if (!_active) activate(_rate ? _rate : 44100u);
+    _last_sound = now;
 }
 
 bool Sb16::notify_speaker_locked(uint64_t now) {
@@ -305,11 +309,7 @@ void Sb16::carry_out(uint64_t now) {
         return begin(t, units, _sample_rate);
     }
     switch (_command) {
-    case kSbDirectOut:
-        _level[0] = _level[1] = (_args[0] - 128) * 256;
-        if (!_active) activate(_rate ? _rate : 22050u);
-        _last_sound = now;
-        break;
+    case kSbDirectOut: write_direct(_direct, (_args[0] - 128) * 256, now); break;
     case kSbDirectIn: answer(0x80); break;
     case kSbPlay8:
     case kSbPlay8 + 1: play(false, false, size); break;
@@ -420,6 +420,7 @@ void Sb16::begin(const Transfer& t, uint32_t units, uint32_t rate) {
     _transfer = t;
     _transfer.on = true, _transfer.paused = false;
     _end_grace_until = 0;
+    _direct.stop();
     if (t.packed < 2u) _adpcm = {};
     _transfer.block = _transfer.left = units;
     // Fetch a single sample immediately, but signal completion on the next device tick.
@@ -638,7 +639,8 @@ void Sb16::mix_into_buffer_locked(uint64_t now, uint32_t eff_rate, std::vector<i
     const bool mix_cd = _fw && _fw->audio_active();
     const bool mix_opl = _opl.active();
     const bool mix_midi = _midi.active();
-    if (!_active && (mix_spk || mix_gus || mix_cd || mix_opl || mix_midi)) activate(_rate ? _rate : 44100u), _last_sound = now;
+    const bool mix_direct = _direct.active() || _covox.active();
+    if (!_active && (mix_spk || mix_gus || mix_cd || mix_opl || mix_midi || mix_direct)) activate(_rate ? _rate : 44100u), _last_sound = now;
     if (!_active || now <= _time) return;
     if (now - _time > kLongest) _time = now - kLongest; // the guest was stopped
     if (!_transfer.on && _end_grace_until && now < _end_grace_until) return; // let IRQ handler restart single-cycle DMA without injecting silence
@@ -660,7 +662,6 @@ void Sb16::mix_into_buffer_locked(uint64_t now, uint32_t eff_rate, std::vector<i
     const uint32_t want = static_cast<uint32_t>(_mix_rest / kNsPerSecond);
     _mix_rest %= kNsPerSecond;
     const uint32_t todo = want < max_frames ? want : max_frames;
-    const bool mix_covox = _covox_until && now < _covox_until;
     int16_t samples[1024 * 2];
     int32_t accum[1024 * 2];
     constexpr uint32_t kMost = sizeof(samples) / sizeof(samples[0]) / 2u;
@@ -671,17 +672,21 @@ void Sb16::mix_into_buffer_locked(uint64_t now, uint32_t eff_rate, std::vector<i
     for (uint32_t left = todo; left;) {
         const uint32_t n = left < kMost ? left : kMost;
         make(samples, n);
-        if (mix_spk || mix_covox || mix_gus || mix_cd || mix_opl || mix_midi) {
+        if (mix_spk || mix_direct || mix_gus || mix_cd || mix_opl || mix_midi) {
             for (uint32_t k = 0; k < n * 2u; ++k) accum[k] = samples[k];
             if (mix_spk) _pit->mix_speaker(accum, n, cur_t, step_ns);
             if (mix_gus) _gus->mix(accum, n, cur_rate);
             if (mix_cd) _fw->mix_audio(accum, n, cur_rate);
             if (mix_opl) _opl.mix(accum, n, cur_rate, cur_t, step_ns);
             if (mix_midi) _midi.mix(accum, n, cur_rate);
-            const int32_t cv = mix_covox ? _covox_level : 0;
+            if (mix_direct) {
+                constexpr int32_t kUnity[2] = {65536, 65536};
+                _direct.mix(accum, n, cur_t, static_cast<uint32_t>(step_ns), _gain);
+                _covox.mix(accum, n, cur_t, static_cast<uint32_t>(step_ns), kUnity);
+            }
             for (uint32_t k = 0; k < n; ++k) {
                 for (uint32_t s = 0; s < 2; ++s) {
-                    int32_t v = accum[k * 2u + s] + cv;
+                    int32_t v = accum[k * 2u + s];
                     if (v > 32767) v = 32767;
                     else if (v < -32768) v = -32768;
                     samples[k * 2u + s] = static_cast<int16_t>(v);
@@ -700,7 +705,7 @@ void Sb16::mix_into_buffer_locked(uint64_t now, uint32_t eff_rate, std::vector<i
         _last_sound = now;
         return;
     }
-    if ((_transfer.on && !_transfer.paused) || mix_spk || mix_covox || mix_gus || mix_cd || mix_opl || mix_midi) _last_sound = now;
+    if ((_transfer.on && !_transfer.paused) || mix_spk || mix_direct || mix_gus || mix_cd || mix_opl || mix_midi) _last_sound = now;
     if (now - _last_sound > kPause) _active = false, _level[0] = _level[1] = 0;
 }
 

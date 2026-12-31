@@ -6,6 +6,7 @@
 
 #include "abi/ring.h"
 #include "common/byte_queue.h"
+#include "direct_dac.h"
 #include "dma.h"
 #include "gus.h"
 #include "hw/sb16.h"
@@ -44,6 +45,7 @@ public:
     uint32_t dma_channel() const { return __atomic_load_n(&_dma_channel, __ATOMIC_ACQUIRE); }
     void io(uint16_t port, bool in, uint8_t& v, uint64_t now);
     void covox_write(uint8_t v, uint64_t now);
+    void write_direct(DirectDac& dac, int32_t level, uint64_t now);
     void notify_speaker(uint64_t now);
     bool notify_speaker_locked(uint64_t now);
     void notify_extra(uint64_t now);
@@ -145,10 +147,10 @@ private:
     bool _need_start = false;
     std::vector<int16_t> _pcm_queue;
     uint64_t _mix_rest = 0;
-    uint64_t _now = 0, _time = 0, _last_sound = 0, _end_grace_until = 0, _covox_until = 0; // _time: played until then
+    uint64_t _now = 0, _time = 0, _last_sound = 0, _end_grace_until = 0; // _time: played until then
     bool _active = false;
     uint32_t _rate = 0; // of the output
-    int32_t _covox_level = 0;
+    DirectDac _direct, _covox;
 
     usr::ByteQueue _answers;
     uint8_t _last_answer = 0, _command = 0, _args[4] = {}, _test = 0;
