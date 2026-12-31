@@ -2038,14 +2038,18 @@ uint32_t Win::gdi_bit_blt(Machine&, abi::x86::VmRegs& regs) {
 }
 uint32_t Win::gdi_get_device_caps(Machine&, abi::x86::VmRegs& regs) {
     switch (arg(regs, 1)) {
-    case 2u:  return 2u;         // DT_RASDISPLAY
-    case 8u:  return _dd_width;  // HORZRES
-    case 10u: return _dd_height; // VERTRES
-    case 12u: return _dd_bpp;    // BITSPIXEL
-    case 14u: return 1u;         // PLANES
-    case 24u: return 256u;       // NUMCOLORS
-    case 88u: case 90u: return 96u; // LOGPIXELSX, LOGPIXELSY
-    default:  return 0u;
+    case 2u:   return 2u;         // DT_RASDISPLAY
+    case 8u:   return _dd_width;  // HORZRES
+    case 10u:  return _dd_height; // VERTRES
+    case 12u:  return _dd_bpp;    // BITSPIXEL
+    case 14u:  return 1u;         // PLANES
+    case 24u:  return _dd_bpp <= 8u ? 20u : 0xFFFFFFFFu; // NUMCOLORS (-1 on >8bpp, 20 static on 8bpp)
+    case 38u:  return _dd_bpp <= 8u ? 0x7F99u : 0x7E99u; // RASTERCAPS (RC_PALETTE only on 8bpp)
+    case 88u:  case 90u: return 96u; // LOGPIXELSX, LOGPIXELSY
+    case 104u: return _dd_bpp <= 8u ? 256u : 0u; // SIZEPALETTE
+    case 106u: return _dd_bpp <= 8u ? 20u : 0u;  // NUMRESERVED
+    case 108u: return _dd_bpp <= 8u ? 24u : _dd_bpp; // COLORRES
+    default:   return 0u;
     }
 }
 

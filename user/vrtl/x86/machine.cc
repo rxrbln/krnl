@@ -156,8 +156,14 @@ bool Machine::tick_slow(uint64_t now, uint64_t& due) {
     _vga_poll_count = 0, _vga_poll_seen = 0;
     __atomic_exchange_n(&_tick_pending, false, __ATOMIC_ACQ_REL);
     if (_pit.irq_due(now)) {
-        set_irq(kIrqTimer, false);
-        set_irq(kIrqTimer, true);
+        // In software mode on slow hosts a wall-clock PIT tick can expire while the previous
+        // IRQ0 handler is still in service. Avoid latching a back-to-back IRR edge on top of
+        // an in-service IRQ0, which would otherwise re-enter immediately after PIC EOI before
+        // IRET and overflow DPMI's nested interrupt stack (e.g. Jazz Jackrabbit on Atom).
+        if (!(_vm.software() && !_apic && _pics.in_service(kIrqTimer))) {
+            set_irq(kIrqTimer, false);
+            set_irq(kIrqTimer, true);
+        }
     }
     if (_rtc.tick(now)) set_irq(kIrqRtc, true);
     if (_sound) _sound->run(now);

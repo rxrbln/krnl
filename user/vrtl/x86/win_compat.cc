@@ -3928,6 +3928,7 @@ uint32_t Win::gdi_create_palette(Machine&, abi::x86::VmRegs& regs) {
     HandleObj obj;
     obj.kind = HandleKind::kPalette;
     obj.ddp = std::make_unique<DDrawPalette>();
+    memcpy(obj.ddp->entries, _gdi_palette, sizeof(_gdi_palette));
     uint32_t n = 0u;
     if (lp && gptr(lp, 4u)) {
         const uint16_t count = rd16(lp + 2u);
