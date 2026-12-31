@@ -893,7 +893,7 @@ uint16_t Dos::close_handle(uint16_t handle) {
     return kOk;
 }
 
-int Dos::open_host(const std::string& host, int flags, uint16_t& error, uint8_t drive) const {
+int Dos::open_host(const std::string& host, int flags, uint16_t& error, uint8_t drive, int64_t* out_size) const {
     if (drive >= 26 || _drives[drive].dir_fd < 0) {
         error = kDenied;
         return -1;
@@ -962,8 +962,26 @@ int Dos::open_host(const std::string& host, int flags, uint16_t& error, uint8_t 
         error = err;
         return -1;
     }
+    if (out_size) *out_size = truncate ? 0 : static_cast<int64_t>(st.st_size);
     error = kOk;
     return fd;
+}
+
+bool Dos::sync_host_pos(File& f) {
+    if (f.host_size < 0 || f.host_pos == f.host_synced_pos) return true;
+    const off_t at = lseek(f.fd, static_cast<off_t>(f.host_pos), SEEK_SET);
+    if (at < 0) return false;
+    f.host_synced_pos = f.host_pos = static_cast<int64_t>(at);
+    return true;
+}
+
+void Dos::note_host_size(const std::string& path, int64_t size, const File* skip) {
+    if (path.empty()) return;
+    for (File& other : _files) {
+        if (&other != skip && other.kind == File::kHost && other.host_size >= 0 && other.path == path) {
+            other.host_size = size;
+        }
+    }
 }
 
 uint16_t Dos::open_index(const std::string& name, uint8_t mode, int flags, size_t& index) {
@@ -994,8 +1012,10 @@ uint16_t Dos::open_index(const std::string& name, uint8_t mode, int flags, size_
             uint16_t error = kOk;
             f.drive = drv;
             f.read_only = _drives[drv].read_only;
-            f.fd = open_host(f.path, open_flags, error, drv);
+            f.fd = open_host(f.path, open_flags, error, drv, &f.host_size);
             if (f.fd < 0) return error;
+            f.host_pos = f.host_synced_pos = 0;
+            if (flags & O_TRUNC) note_host_size(f.path, 0);
         }
     }
     for (index = 0; index < _files.size() && _files[index].kind != File::kFree;) ++index;
@@ -1049,14 +1069,21 @@ void Dos::read_file() {
     if (!f) return fail(kBadHandle);
     if (!to) return fail(kDenied);
     if (f->kind == File::kNull || !want) return result(0);
+    const bool planar = _machine && _machine->vga_planes_overlap(at, want);
     if (f->kind == File::kIso) {
         if (f->iso_pos >= f->iso_size) return result(0);
         const Drive& dr = _drives[f->iso_drive];
         const uint32_t avail = f->iso_size - f->iso_pos;
         const uint32_t n = want < avail ? want : avail;
         uint32_t done = 0;
+        std::vector<uint8_t> scratch;
+        uint8_t* dst = to;
+        if (planar) {
+            scratch.resize(n);
+            dst = scratch.data();
+        }
         if (dr.iso_sector_size == 2048u && dr.iso_data_offset == 0) {
-            const ssize_t r = pread(dr.iso_fd, to, n, static_cast<off_t>(uint64_t{f->iso_offset} + f->iso_pos));
+            const ssize_t r = pread(dr.iso_fd, dst, n, static_cast<off_t>(uint64_t{f->iso_offset} + f->iso_pos));
             if (r < 0) return fail(kDenied);
             done = static_cast<uint32_t>(r);
         } else {
@@ -1066,28 +1093,54 @@ void Dos::read_file() {
                 if (abs_pos / 2048u > 0xFFFFFFFFull || !iso_read_sector(dr, static_cast<uint32_t>(abs_pos / 2048u), sec)) break;
                 const uint32_t in_sec = static_cast<uint32_t>(abs_pos % 2048u);
                 const uint32_t chunk = (2048u - in_sec) < (n - done) ? (2048u - in_sec) : (n - done);
-                memcpy(to + done, sec + in_sec, chunk);
+                memcpy(dst + done, sec + in_sec, chunk);
                 done += chunk;
             }
         }
+        if (planar && done) _machine->copy_to_guest(at, dst, done);
         f->iso_pos += done;
         if (done && _vm.software()) _machine->cpu(0).interpreter().jit().invalidate_range(at, done);
         return result(static_cast<uint16_t>(done));
     }
     if (f->kind == File::kHost) {
+        if (!sync_host_pos(*f)) return fail(kDenied);
         uint32_t n = 0;
-        for (ssize_t r = 0; n < want && (r = read(f->fd, to + n, want - n)) != 0; n += static_cast<uint32_t>(r))
-            if (r < 0) {
-                if (n && _vm.software()) _machine->cpu(0).interpreter().jit().invalidate_range(at, n);
-                return fail(kDenied);
+        if (planar) {
+            uint8_t buf[4096];
+            while (n < want) {
+                const uint32_t chunk = (want - n) < sizeof(buf) ? (want - n) : static_cast<uint32_t>(sizeof(buf));
+                const ssize_t r = read(f->fd, buf, chunk);
+                if (r < 0) {
+                    f->host_pos += n;
+                    f->host_synced_pos = f->host_pos;
+                    if (n && _vm.software()) _machine->cpu(0).interpreter().jit().invalidate_range(at, n);
+                    return fail(kDenied);
+                }
+                if (r == 0) break;
+                _machine->copy_to_guest(at + n, buf, static_cast<uint32_t>(r));
+                n += static_cast<uint32_t>(r);
             }
+        } else {
+            for (ssize_t r = 0; n < want && (r = read(f->fd, to + n, want - n)) != 0; n += static_cast<uint32_t>(r))
+                if (r < 0) {
+                    f->host_pos += n;
+                    f->host_synced_pos = f->host_pos;
+                    if (n && _vm.software()) _machine->cpu(0).interpreter().jit().invalidate_range(at, n);
+                    return fail(kDenied);
+                }
+        }
+        f->host_pos += n;
+        f->host_synced_pos = f->host_pos;
         if (n && _vm.software()) _machine->cpu(0).interpreter().jit().invalidate_range(at, n);
         return result(static_cast<uint16_t>(n));
     }
     if (!_console.is_terminal()) {
         uint32_t n = 0;
         for (int c = 0; n < want && (c = _console.read(-1)) >= 0;) {
-            to[n++] = static_cast<uint8_t>(c);
+            const uint8_t b = static_cast<uint8_t>(c);
+            if (planar) _machine->copy_to_guest(at + n, &b, 1u);
+            else to[n] = b;
+            ++n;
             if (c == '\n') break;
         }
         return result(static_cast<uint16_t>(n));
@@ -1112,7 +1165,8 @@ void Dos::read_file() {
         }
     }
     const size_t left = _input.size() - _input_at, n = left < want ? left : want;
-    memcpy(to, _input.data() + _input_at, n);
+    if (planar) _machine->copy_to_guest(at, _input.data() + _input_at, n);
+    else memcpy(to, _input.data() + _input_at, n);
     _input_at += n;
     if (_input_at == _input.size()) _input.clear(), _input_at = 0;
     _vm.put(linear(kDosData, kFastKeySlow), static_cast<uint8_t>(_input_at < _input.size() ? 1u : 0u));
@@ -1120,23 +1174,47 @@ void Dos::read_file() {
 }
 
 void Dos::write_file() {
-    const File* f = file(static_cast<uint16_t>(_g->rbx));
-    const uint32_t n = static_cast<uint16_t>(_g->rcx);
-    const uint8_t* from = _vm.at(linear(_g->ds.selector, _g->rdx), n);
+    File* f = file(static_cast<uint16_t>(_g->rbx));
+    const uint32_t at = linear(_g->ds.selector, _g->rdx), n = static_cast<uint16_t>(_g->rcx);
+    const uint8_t* from = _vm.at(at, n);
     if (!f) return fail(kBadHandle);
     if (!from) return fail(kDenied);
     if (f->kind == File::kIso) return fail(kDenied);
+    std::vector<uint8_t> scratch;
+    if (n && _machine && _machine->vga_planes_overlap(at, n)) {
+        scratch.resize(n);
+        if (!_machine->copy_from_guest(at, scratch.data(), n)) return fail(kDenied);
+        from = scratch.data();
+    }
     if (f->kind == File::kHost) {
+        if (!sync_host_pos(*f)) return fail(kDenied);
         if (!n) {
-            const off_t pos = lseek(f->fd, 0, SEEK_CUR);
-            return pos >= 0 && ftruncate(f->fd, pos) == 0 ? result(0) : fail(kDenied);
+            const off_t pos = f->host_size >= 0 ? static_cast<off_t>(f->host_pos) : lseek(f->fd, 0, SEEK_CUR);
+            if (pos < 0 || ftruncate(f->fd, pos) != 0) return fail(kDenied);
+            if (f->host_size >= 0) {
+                f->host_size = static_cast<int64_t>(pos);
+                note_host_size(f->path, f->host_size, f);
+            }
+            return result(0);
         }
         uint32_t done = 0;
         for (ssize_t w = 0; done < n; done += static_cast<uint32_t>(w))
             if ((w = write(f->fd, from + done, n - done)) <= 0) {
+                f->host_pos += done;
+                f->host_synced_pos = f->host_pos;
+                if (f->host_size >= 0 && f->host_pos > f->host_size) {
+                    f->host_size = f->host_pos;
+                    note_host_size(f->path, f->host_size, f);
+                }
                 if (done || errno == ENOSPC) break; // DOS tells of a full disk by the count
                 return fail(kDenied);
             }
+        f->host_pos += done;
+        f->host_synced_pos = f->host_pos;
+        if (f->host_size >= 0 && f->host_pos > f->host_size) {
+            f->host_size = f->host_pos;
+            note_host_size(f->path, f->host_size, f);
+        }
         return result(static_cast<uint16_t>(done));
     }
     if (f->kind == File::kConsole && f->fd == 2 && !_console.shares_errors()) {
@@ -1175,9 +1253,13 @@ void Dos::device_control() {
         if (f->kind == File::kIso) {
             ready = f->iso_pos < f->iso_size;
         } else if (f->kind == File::kHost) {
-            const off_t now = lseek(f->fd, 0, SEEK_CUR);
-            struct stat st{};
-            ready = fstat(f->fd, &st) == 0 && now < st.st_size;
+            if (f->host_size >= 0) {
+                ready = f->host_pos < f->host_size;
+            } else {
+                const off_t now = lseek(f->fd, 0, SEEK_CUR);
+                struct stat st{};
+                ready = fstat(f->fd, &st) == 0 && now < st.st_size;
+            }
         }
         return result(ready ? 0xFF : 0);
     }

@@ -21,9 +21,10 @@ public:
     void play(const int16_t* samples, uint32_t frames); // nullptr: silence
     // How many frames to make for so much time: the clock of the host's card differs from ours.
     uint32_t frames_in(uint64_t ns);
+    uint32_t effective_rate(uint32_t rate) const;
 
 private:
-    static constexpr uint32_t kStartMs = 100, kLeastMs = 50, kMostMs = 160; // that are queued
+    static constexpr uint32_t kStartMs = 100, kRecoverMs = 24, kLeastMs = 50, kMostMs = 160; // that are queued
     static constexpr uint32_t kFrame = 4;
     uint32_t bytes(uint32_t ms) const { return _rate * ms / 1000u * kFrame; }
 

@@ -35,6 +35,7 @@ public:
     void install(Machine& machine);
     void service(Machine& machine, abi::x86::VmRegs& regs) final;
     void video_service(Machine& machine, abi::x86::VmRegs& regs, uint8_t function) final;
+    void call_int10_sync(Machine& machine, abi::x86::VmRegs& regs, uint16_t stack_seg, uint16_t stack_sp);
     void type(Machine& machine, uint8_t c) override;
     bool room(Machine& machine) const override;
     Mouse* mouse() override { return &_mouse; }
@@ -182,6 +183,7 @@ private:
         uint8_t iso_drive = 0;
         uint64_t iso_offset = 0;
         uint32_t iso_size = 0, iso_pos = 0;
+        int64_t host_pos = 0, host_synced_pos = 0, host_size = -1;
     };
     struct CueTrack {
         uint8_t number = 1;
@@ -256,7 +258,9 @@ private:
     uint16_t host_path(const std::string& name, std::string& out, bool create = false, uint8_t* drive_out = nullptr) const;
     uint16_t resolve_dir_fd(uint8_t drv, const std::string& canon, int& dir_fd) const;
     uint16_t resolve_parent_fd(uint8_t drv, const std::string& canon, int& parent_fd, std::string& leaf, bool create = false) const;
-    int open_host(const std::string& host, int flags, uint16_t& error, uint8_t drive = 2) const;
+    int open_host(const std::string& host, int flags, uint16_t& error, uint8_t drive = 2, int64_t* out_size = nullptr) const;
+    bool sync_host_pos(File& f);
+    void note_host_size(const std::string& path, int64_t size, const File* skip = nullptr);
     bool iso_read_sector(const Drive& d, uint32_t lba, uint8_t* out2048) const;
     bool parse_cue(const char* cue_path, Drive& d);
     bool iso_lookup(uint8_t drive, const std::string& canon, uint32_t& lba, uint32_t& size, bool& is_dir) const;

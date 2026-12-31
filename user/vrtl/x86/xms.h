@@ -9,12 +9,15 @@
 
 namespace vrtl {
 
+class Machine;
+
 // The high memory area is there and address line 20 always open. There are no upper memory blocks.
 class Xms {
 public:
     static constexpr uint32_t kEntry = kRomEms + 0x40, kEntryBytes = 8; // in the ROM: programs call it far
 
     Xms(Vm& vm, HighMemory& memory) : _vm(vm), _memory(memory), _handles(1) {}
+    void set_machine(Machine* m) { _machine = m; }
     void install();
     bool installed() const { return _installed; }
     bool multiplex(abi::x86::VmRegs& g); // INT 2Fh; false: not for it
@@ -65,6 +68,7 @@ private:
 
     Vm& _vm;
     HighMemory& _memory;
+    Machine* _machine = nullptr;
     std::vector<Handle> _handles; // 0 is none
     std::vector<Umb> _umbs;       // 64 KiB UMB pool at 0xE000..0xEFFF (above EMS frame 0xD000, below ROM 0xF000)
     uint64_t _dirty_gpa = 0, _dirty_bytes = 0;

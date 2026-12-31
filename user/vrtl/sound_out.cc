@@ -28,8 +28,8 @@ void SoundOut::start(uint32_t rate) {
 
 void SoundOut::play(const int16_t* samples, uint32_t frames) {
     if (samples && _stream && _stream.queued() == 0u) {
-        // Recover from an underrun immediately with a fresh cushion instead of staying on the cliff edge.
-        const uint32_t pad = bytes(kStartMs > 20u ? kStartMs - 20u : kStartMs) / kFrame;
+        // Recover from an underrun with a brief cushion without inserting a long silence hiccup.
+        const uint32_t pad = bytes(kRecoverMs) / kFrame;
         if (pad) play(nullptr, pad);
     }
     const uint8_t* from = reinterpret_cast<const uint8_t*>(samples);
@@ -44,15 +44,18 @@ void SoundOut::play(const int16_t* samples, uint32_t frames) {
     }
 }
 
+uint32_t SoundOut::effective_rate(uint32_t rate) const {
+    if (!_stream || !rate) return rate;
+    const uint32_t queued = _stream.queued();
+    if (queued < bytes(kLeastMs / 2u)) return rate + rate / 50u;
+    if (queued < bytes(kLeastMs)) return rate + rate / 200u;
+    if (queued > bytes(kMostMs)) return rate - rate / 200u;
+    return rate;
+}
+
 uint32_t SoundOut::frames_in(uint64_t ns) {
     constexpr uint64_t kSecond = 1'000'000'000;
-    uint64_t rate = _rate;
-    if (_stream) {
-        const uint32_t queued = _stream.queued();
-        if (queued < bytes(kLeastMs / 2u)) rate += rate / 50u;
-        else if (queued < bytes(kLeastMs)) rate += rate / 200u;
-        else if (queued > bytes(kMostMs)) rate -= rate / 200u;
-    }
+    const uint64_t rate = effective_rate(_rate);
     _rest += ns * rate;
     const uint32_t frames = static_cast<uint32_t>(_rest / kSecond);
     _rest %= kSecond;

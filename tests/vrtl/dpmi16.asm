@@ -228,6 +228,214 @@ start:
         mov bx, [np_sel]
         int 0x31
 
+        ; Step 12: PM INT 10h AX=1012h/1017h (VGA DAC palette block translation via ES:DX)
+        push ds
+        pop es
+        mov ax, 0x1012
+        mov bx, 0x0040              ; DAC entries 64..67
+        mov cx, 4
+        mov dx, dac_write_buf
+        int 0x10
+        mov ax, 0x1017
+        mov bx, 0x0040
+        mov cx, 4
+        mov dx, dac_read_buf
+        int 0x10
+        mov si, dac_write_buf
+        mov di, dac_read_buf
+        mov cx, 12
+        cld
+        repe cmpsb
+        jne fail_12
+        ; Also verify direct VGA DAC port readback + DAC state register (0x3C7 read = 0 after 0x3C7 write)
+        mov dx, 0x03c7
+        mov al, 0x40
+        out dx, al
+        in al, dx
+        cmp al, 0
+        jne fail_12
+        mov dx, 0x03c9
+        in al, dx
+        cmp al, 0x11
+        jne fail_12
+        in al, dx
+        cmp al, 0x22
+        jne fail_12
+        in al, dx
+        cmp al, 0x33
+        jne fail_12
+
+        ; Step 13: PM INT 15h AH=C0h (Get System Configuration Parameters returns valid PM ES:BX)
+        mov ah, 0xc0
+        int 0x15
+        jc fail_13
+        test ah, ah
+        jnz fail_13
+        mov ax, es
+        verr ax
+        jnz fail_13
+        cmp word [es:bx], 8
+        jb fail_13
+
+        ; Step 14: PM INT 21h AH=52h, AX=6300h, AX=6501h, AX=6521h, AX=6900h
+        mov ah, 0x52
+        int 0x21
+        mov ax, es
+        verr ax
+        jnz fail_14
+        push ds
+        mov ax, 0x6300
+        int 0x21
+        mov ax, ds
+        pop ds
+        verr ax
+        jnz fail_14
+        push ds
+        pop es
+        mov ax, 0x6501
+        mov bx, 0xffff
+        mov dx, 0xffff
+        mov cx, 32
+        mov di, country_buf
+        int 0x21
+        jc fail_14
+        cmp byte [country_buf], 1
+        jne fail_14
+        mov ax, 0x6521
+        mov dx, upcase_buf
+        mov cx, 5
+        int 0x21
+        jc fail_14
+        cmp byte [upcase_buf], 'H'
+        jne fail_14
+        cmp byte [upcase_buf + 4], 'O'
+        jne fail_14
+        mov ax, 0x6900
+        xor bx, bx
+        mov dx, serial_buf
+        int 0x21
+        jc fail_14
+        cmp byte [serial_buf + 17], 'F'
+        jne fail_14
+
+        ; Step 15: PM INT 33h AX=0009h (Set Graphics Mouse Cursor from PM ES:DX)
+        push ds
+        pop es
+        mov ax, 0x0009
+        mov bx, 1
+        mov cx, 2
+        mov dx, cursor_buf
+        int 0x33
+
+        ; Step 16: Mode X planar VGA direct DOS read/write (INT 21h AH=3Fh/40h to/from A000:8000)
+        mov ax, 0x0013
+        int 0x10
+        mov dx, 0x03c4
+        mov ax, 0x0604              ; Seq reg 4: disable Chain-4 -> planar Mode X
+        out dx, ax
+        mov ax, 0x0002              ; DPMI Segment to Descriptor for 0xA000
+        mov bx, 0xa000
+        int 0x31
+        jc fail_16
+        mov [vga_sel], ax
+        ; Create temp file with 4-byte pattern
+        mov ah, 0x3c
+        xor cx, cx
+        mov dx, vga_fname
+        int 0x21
+        jc fail_16
+        mov [fhandle], ax
+        mov ah, 0x40
+        mov bx, [fhandle]
+        mov cx, 4
+        mov dx, vga_pat
+        int 0x21
+        jc fail_16
+        cmp ax, 4
+        jne fail_16
+        ; Seek to 0 and read directly into VGA planar memory plane 1 at A000:8000
+        mov ax, 0x4200
+        mov bx, [fhandle]
+        xor cx, cx
+        xor dx, dx
+        int 0x21
+        jc fail_16
+        mov dx, 0x03c4
+        mov ax, 0x0202              ; Seq reg 2 (Map Mask) = plane 1 only
+        out dx, ax
+        push ds
+        mov ds, [vga_sel]
+        mov ah, 0x3f
+        mov cx, 4
+        mov dx, 0x8000
+        int 0x21
+        pop ds
+        jc fail_16
+        cmp ax, 4
+        jne fail_16
+        ; Read back from plane 1 via GC Read Map Select = 1
+        mov dx, 0x03ce
+        mov ax, 0x0104
+        out dx, ax
+        mov es, [vga_sel]
+        cmp byte [es:0x8000], 0x5a
+        jne fail_16
+        cmp byte [es:0x8001], 0xa5
+        jne fail_16
+        cmp byte [es:0x8002], 0x3c
+        jne fail_16
+        cmp byte [es:0x8003], 0xc3
+        jne fail_16
+        ; Plane 2 must still be 0 (untouched)
+        mov dx, 0x03ce
+        mov ax, 0x0204
+        out dx, ax
+        cmp byte [es:0x8000], 0x00
+        jne fail_16
+        ; Write directly from VGA planar plane 1 to file (INT 21h AH=40h) and read back to RAM
+        mov dx, 0x03ce
+        mov ax, 0x0104
+        out dx, ax
+        mov ax, 0x4200
+        mov bx, [fhandle]
+        xor cx, cx
+        xor dx, dx
+        int 0x21
+        jc fail_16
+        push ds
+        mov ds, [vga_sel]
+        mov ah, 0x40
+        mov cx, 4
+        mov dx, 0x8000
+        int 0x21
+        pop ds
+        jc fail_16
+        cmp ax, 4
+        jne fail_16
+        mov ax, 0x4200
+        mov bx, [fhandle]
+        xor cx, cx
+        xor dx, dx
+        int 0x21
+        jc fail_16
+        mov ah, 0x3f
+        mov cx, 4
+        mov dx, vga_chk
+        int 0x21
+        jc fail_16
+        cmp byte [vga_chk + 0], 0x5a
+        jne fail_16
+        cmp byte [vga_chk + 3], 0xc3
+        jne fail_16
+        mov ah, 0x3e
+        mov bx, [fhandle]
+        int 0x21
+        mov ah, 0x41
+        mov dx, vga_fname
+        int 0x21
+        mov ax, 0x0003
+        int 0x10
+
         mov ax, 0x4c00
         int 0x21
 
@@ -252,6 +460,14 @@ fail_9:  mov al, 9
 fail_10: mov al, 10
          jmp exit_fail
 fail_11: mov al, 11
+         jmp exit_fail
+fail_12: mov al, 12
+         jmp exit_fail
+fail_13: mov al, 13
+         jmp exit_fail
+fail_14: mov al, 14
+         jmp exit_fail
+fail_16: mov al, 16
 exit_fail:
         mov ah, 0x4c
         int 0x21
@@ -295,3 +511,13 @@ np_sel:     dw 0
 old_np_cs:  dw 0
 old_np_ip:  dw 0
 np_hits:    dw 0
+dac_write_buf: db 0x11, 0x22, 0x33, 0x3f, 0x00, 0x15, 0x05, 0x2a, 0x3f, 0x01, 0x02, 0x03
+dac_read_buf:  times 12 db 0
+country_buf:   times 40 db 0
+upcase_buf:    db "hello"
+serial_buf:    times 28 db 0
+cursor_buf:    times 64 db 0xaa
+vga_sel:       dw 0
+vga_fname:     db "DPMI16V.TMP", 0
+vga_pat:       db 0x5a, 0xa5, 0x3c, 0xc3
+vga_chk:       times 4 db 0

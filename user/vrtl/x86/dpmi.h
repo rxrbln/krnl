@@ -141,6 +141,7 @@ private:
     void callback(abi::x86::VmRegs& g, uint32_t index);
     void mouse_callback(abi::x86::VmRegs& g);
     void default_handler(abi::x86::VmRegs& g, uint32_t vector);
+    bool translate_int10(abi::x86::VmRegs& g);
     bool translate_int21(abi::x86::VmRegs& g);
     void exception(abi::x86::VmRegs& g, uint32_t vector, uint32_t error);
     void switch_mode(abi::x86::VmRegs& g, bool to_protected);

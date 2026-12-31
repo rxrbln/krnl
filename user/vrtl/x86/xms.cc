@@ -6,6 +6,7 @@
 
 #include "dos.h"
 #include "libc/string.h"
+#include "machine.h"
 
 namespace vrtl {
 
@@ -215,11 +216,17 @@ uint8_t* Xms::place(uint16_t n, uint32_t offset, uint32_t bytes, uint8_t bad_han
 uint8_t Xms::move(const Move& m) {
     if (m.bytes & 1u) return kBadLength;
     uint8_t error = kOk;
-    uint64_t dst_gpa = 0;
-    const uint8_t* const from = place(m.source, m.source_offset, m.bytes, kBadSourceHandle, error);
+    uint64_t src_gpa = 0, dst_gpa = 0;
+    const uint8_t* const from = place(m.source, m.source_offset, m.bytes, kBadSourceHandle, error, &src_gpa);
     uint8_t* const to = from ? place(m.dest, m.dest_offset, m.bytes, kBadDestHandle, error, &dst_gpa) : nullptr;
     if (to) {
-        memmove(to, from, m.bytes);
+        if (m.bytes && _machine && (_machine->vga_planes_overlap(src_gpa, m.bytes) || _machine->vga_planes_overlap(dst_gpa, m.bytes))) {
+            std::vector<uint8_t> scratch(m.bytes);
+            if (!_machine->copy_from_guest(src_gpa, scratch.data(), m.bytes) ||
+                !_machine->copy_to_guest(dst_gpa, scratch.data(), m.bytes)) return kBadDestOffset;
+        } else {
+            memmove(to, from, m.bytes);
+        }
         if (m.bytes) _dirty_gpa = dst_gpa, _dirty_bytes = m.bytes;
     }
     return error;

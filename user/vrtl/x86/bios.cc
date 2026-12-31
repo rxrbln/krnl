@@ -109,6 +109,23 @@ void Bios::set_flag(uint64_t flag, bool on) {
     _vm.put(at, static_cast<uint16_t>(on ? f | flag : f & ~flag));
 }
 
+void Bios::call_int10_sync(Machine& machine, abi::x86::VmRegs& regs, uint16_t stack_seg, uint16_t stack_sp) {
+    const uint32_t frame = linear(stack_seg, stack_sp);
+    const uint16_t iret[3] = {0, kRom, static_cast<uint16_t>(regs.rflags)};
+    _vm.put(frame, iret);
+    regs.ss = {stack_seg, hw::kSegData16, 0xFFFF, static_cast<uint64_t>(stack_seg) << 4};
+    regs.rsp = stack_sp;
+    Machine* const prev_m = _machine;
+    abi::x86::VmRegs* const prev_g = _g;
+    _machine = &machine;
+    _g = &regs;
+    video();
+    _g = prev_g;
+    _machine = prev_m;
+    const uint16_t f = _vm.get<uint16_t>(frame + 4u);
+    regs.rflags = (regs.rflags & ~0xFFFFull) | f;
+}
+
 void Bios::service(Machine& machine, abi::x86::VmRegs& regs) {
     const bool in_rom = (regs.cr0 & kCr0Pe) ? (regs.cs.base == (static_cast<uint64_t>(kRom) << 4)) : (regs.cs.selector == kRom);
     if (!in_rom) return;

@@ -2881,6 +2881,34 @@ uint32_t vm86_emulate_pm_gp(Vm86Vm& vm, abi::VmExit* out) {
         vm.regs.eip = (vm.regs.eip + 1u) & (d32 ? ~0u : 0xFFFFu);
         return 1u;
     }
+    if (op == 0x6Eu) { // OUTSB DX, DS:(E)SI (batchable via out_buf for VGA DAC loops)
+        const abi::VmSeg ds = vm_segment(vm, vm.regs.ds);
+        const bool readable = (ds.attrib & 0x80u) != 0 && (!(ds.attrib & 8u) || (ds.attrib & 2u) != 0);
+        const bool expand_down = !(ds.attrib & 8u) && ((ds.attrib & 4u) != 0);
+        const uint32_t si = d32 ? vm.regs.esi : (vm.regs.esi & 0xFFFFu);
+        if (!readable || expand_down || si > ds.limit) return 0u;
+        const uint64_t lin64 = static_cast<uint64_t>(static_cast<uint32_t>(ds.base)) + si;
+        if (lin64 >= kVmLdt) return 0u;
+        const uint32_t lin = static_cast<uint32_t>(lin64);
+        const uint32_t* pte = vm_pte(vm, lin);
+        if (!pte || (*pte & (kPteP | kPteU)) != (kPteP | kPteU)) return 0u;
+        const uintptr_t page = ram_ptr(*pte & ~0xFFFu);
+        if (!page) return 0u;
+        const uint8_t val = reinterpret_cast<const uint8_t*>(page)[lin & 0xFFFu];
+        const uint32_t next_si = (vm.regs.eflags & hw::kEflagsDf) ? (si - 1u) : (si + 1u);
+        if (d32) vm.regs.esi = next_si;
+        else vm.regs.esi = (vm.regs.esi & ~0xFFFFu) | (next_si & 0xFFFFu);
+        *out = abi::VmExit{};
+        out->reason = abi::kVmExitIo;
+        out->io_is_in = 0u;
+        out->io_size = 1u;
+        out->io_port = vm.regs.edx & 0xFFFFu;
+        out->io_data = val;
+        out->insn_len = 1u;
+        vm.sti_shadow = false;
+        vm.regs.eip = (vm.regs.eip + 1u) & (d32 ? ~0u : 0xFFFFu);
+        return 2u;
+    }
     const bool has66 = (op == 0x66u);
     if (has66 && !read_code(len++, op)) return 0u;
     const bool io = (op >= 0xE4u && op <= 0xE7u) || (op >= 0xECu && op <= 0xEFu);

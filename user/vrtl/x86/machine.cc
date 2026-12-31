@@ -278,6 +278,62 @@ uint64_t Machine::device_load(uint64_t gpa, uint32_t bytes) {
     return v;
 }
 
+bool Machine::copy_to_guest(uint64_t gpa, const void* src, uint64_t len) {
+    if (!len) return true;
+    if (!vga_planes_overlap(gpa, len)) return _vm.copy_to(gpa, src, len);
+    const auto* const bytes = static_cast<const uint8_t*>(src);
+    uint64_t pos = 0;
+    if (gpa < Vga::kWindow) {
+        const uint64_t pre = Vga::kWindow - gpa;
+        if (!_vm.copy_to(gpa, bytes, pre)) return false;
+        pos += pre;
+    }
+    const uint64_t win_start = gpa + pos - Vga::kWindow;
+    const uint64_t win_avail = Vga::kPlane - win_start;
+    const uint64_t win_len = (len - pos) < win_avail ? (len - pos) : win_avail;
+    if (win_len) {
+        OptionalGuard guard(_apic ? &_mutex : nullptr);
+        _vga.store_copy(static_cast<uint32_t>(win_start), bytes + pos, static_cast<uint32_t>(win_len));
+        pos += win_len;
+    }
+    if (pos < len) return _vm.copy_to(gpa + pos, bytes + pos, len - pos);
+    return true;
+}
+
+bool Machine::copy_from_guest(uint64_t gpa, void* dst, uint64_t len) {
+    if (!len) return true;
+    if (!vga_planes_overlap(gpa, len)) {
+        const uint8_t* const p = _vm.at(gpa, len);
+        if (!p) return false;
+        memcpy(dst, p, len);
+        return true;
+    }
+    auto* const bytes = static_cast<uint8_t*>(dst);
+    uint64_t pos = 0;
+    if (gpa < Vga::kWindow) {
+        const uint64_t pre = Vga::kWindow - gpa;
+        const uint8_t* const p = _vm.at(gpa, pre);
+        if (!p) return false;
+        memcpy(bytes, p, pre);
+        pos += pre;
+    }
+    const uint64_t win_start = gpa + pos - Vga::kWindow;
+    const uint64_t win_avail = Vga::kPlane - win_start;
+    const uint64_t win_len = (len - pos) < win_avail ? (len - pos) : win_avail;
+    if (win_len) {
+        OptionalGuard guard(_apic ? &_mutex : nullptr);
+        for (uint64_t i = 0; i < win_len; ++i)
+            bytes[pos + i] = _vga.load(static_cast<uint32_t>(win_start + i));
+        pos += win_len;
+    }
+    if (pos < len) {
+        const uint8_t* const p = _vm.at(gpa + pos, len - pos);
+        if (!p) return false;
+        memcpy(bytes + pos, p, len - pos);
+    }
+    return true;
+}
+
 void Machine::device_store(uint64_t gpa, uint32_t bytes, uint64_t v) {
     if (bytes > 8u) bytes = 8u;
     if (in_window(gpa)) {
@@ -428,7 +484,7 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v, uint64
             _vga_poll_seen |= blank ? 2u : 1u;
             // Keep timer checks responsive between status polling loops for a few frames.
             if (++_vga_poll_count == 16u) _vga_poll_until = (now ? now : now_ns()) + 50'000'000u;
-            if (_vga_poll_count >= 16u && _vga_poll_seen == 3u && !pic_pending()) {
+            if (_vga_poll_count >= 16u && _vga_poll_seen == 3u && !irq_pending()) {
                 const uint64_t poll_now = now ? now : now_ns();
                 uint64_t target = _vga.retrace_edge(poll_now);
                 const uint64_t next_t = next_tick_ns();
@@ -437,8 +493,9 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v, uint64
                 if (poll_now >= next_t || poll_now >= _next_frame) {
                     _vga_poll_break = true;
                     _vga_poll_count = 0;
-                } else if (target > poll_now + 1'100'000u) {
-                    const uint64_t ms = (target - poll_now - 300'000u) / 1'000'000u;
+                } else if (target > poll_now + 2'500'000u) {
+                    // Wake 2 ms early so host scheduler jitter never overshoots VBlank or delays PIT/SB16 IRQs.
+                    const uint64_t ms = (target - poll_now - 2'000'000u) / 1'000'000u;
                     poll(nullptr, 0, static_cast<int>(ms > 10u ? 10u : ms));
                     _vga_poll_count = 0;
                     _port_slept = true;

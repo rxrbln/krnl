@@ -171,27 +171,51 @@ uint8_t Dos::fcb_transfer(uint32_t at, uint32_t records, bool random, bool write
     const int fd = _files[f.file - 1u].fd;
     uint32_t record = random ? random_of(f) : f.block * kBlockRecords + f.record;
     const uint64_t position = uint64_t{record} * f.record_size, bytes = uint64_t{records} * f.record_size;
-    uint8_t* const data = _vm.at(linear(_dta[0], _dta[1]), bytes);
+    const uint32_t dta_lin = linear(_dta[0], _dta[1]);
+    uint8_t* const data = _vm.at(dta_lin, bytes);
     uint8_t status = kDone;
     if (!data || uint32_t{_dta[1]} + bytes > 0x10000u) return kNoRoom;
+    const bool planar = bytes != 0 && _machine && _machine->vga_planes_overlap(dta_lin, bytes);
     if (write && !records) { // sets the size of the file
         if (position > 0xFFFFFFFFull) return kNothing;
         if (ftruncate(fd, static_cast<off_t>(position)) != 0) return kNothing;
         f.size = static_cast<uint32_t>(position);
+        if (_files[f.file - 1u].host_size >= 0) {
+            _files[f.file - 1u].host_size = static_cast<int64_t>(position);
+            note_host_size(_files[f.file - 1u].path, static_cast<int64_t>(position), &_files[f.file - 1u]);
+        }
     } else if (write) {
-        const ssize_t n = pwrite(fd, data, bytes, static_cast<off_t>(position));
+        std::vector<uint8_t> scratch;
+        const uint8_t* src = data;
+        if (planar) {
+            scratch.resize(bytes);
+            if (!_machine->copy_from_guest(dta_lin, scratch.data(), bytes)) return kNothing;
+            src = scratch.data();
+        }
+        const ssize_t n = pwrite(fd, src, bytes, static_cast<off_t>(position));
         done = n > 0 ? static_cast<uint32_t>(n) / f.record_size : 0;
         if (done < records) status = kNothing; // the disk is full
         if (position + uint64_t{done} * f.record_size > f.size) f.size = static_cast<uint32_t>(position + uint64_t{done} * f.record_size);
+        if (_files[f.file - 1u].host_size >= 0 && static_cast<int64_t>(f.size) > _files[f.file - 1u].host_size) {
+            _files[f.file - 1u].host_size = static_cast<int64_t>(f.size);
+            note_host_size(_files[f.file - 1u].path, static_cast<int64_t>(f.size), &_files[f.file - 1u]);
+        }
     } else {
-        const ssize_t n = pread(fd, data, bytes, static_cast<off_t>(position));
+        std::vector<uint8_t> scratch;
+        uint8_t* dst = data;
+        if (planar) {
+            scratch.resize(bytes);
+            dst = scratch.data();
+        }
+        const ssize_t n = pread(fd, dst, bytes, static_cast<off_t>(position));
         const uint64_t got = n > 0 ? static_cast<uint64_t>(n) : 0;
         done = static_cast<uint32_t>((got + f.record_size - 1u) / f.record_size);
         if (got < bytes) {
-            memset(data + got, 0, uint64_t{done} * f.record_size - got); // the rest of a record
+            memset(dst + got, 0, uint64_t{done} * f.record_size - got); // the rest of a record
             status = got % f.record_size ? kPart : kNothing;
         }
-        if (done && _vm.software()) _machine->cpu(0).interpreter().jit().invalidate_range(linear(_dta[0], _dta[1]), uint64_t{done} * f.record_size);
+        if (planar && done) _machine->copy_to_guest(dta_lin, dst, uint64_t{done} * f.record_size);
+        if (done && _vm.software()) _machine->cpu(0).interpreter().jit().invalidate_range(dta_lin, uint64_t{done} * f.record_size);
     }
     if (!random || block) record += done;
     f.block = static_cast<uint16_t>(record / kBlockRecords), f.record = static_cast<uint8_t>(record % kBlockRecords);

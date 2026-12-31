@@ -90,6 +90,19 @@ Cpu::~Cpu() {
         _stats->fw[best].n = 0;
     }
     if (_stats->fw_other) fprintf(stderr, " other=%llu", static_cast<unsigned long long>(_stats->fw_other));
+    if (_stats->reasons[abi::kVmExitFault]) {
+        fprintf(stderr, "\r\ntop fault (tag:detail):");
+        for (int k = 0; k < 12; ++k) {
+            int best = -1;
+            for (int i = 0; i < 256; ++i)
+                if (_stats->fault[i].used && _stats->fault[i].n && (best < 0 || _stats->fault[i].n > _stats->fault[best].n)) best = i;
+            if (best < 0) break;
+            const uint32_t key = _stats->fault[best].key;
+            fprintf(stderr, " %02x:%06x=%llu", key >> 24, key & 0xFFFFFFu, static_cast<unsigned long long>(_stats->fault[best].n));
+            _stats->fault[best].n = 0;
+        }
+        if (_stats->fault_other) fprintf(stderr, " other=%llu", static_cast<unsigned long long>(_stats->fault_other));
+    }
     fprintf(stderr, "\r\n");
     delete _stats;
 }
@@ -527,6 +540,32 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now) {
         return true;
     case abi::kVmExitFault:
         now = 0;
+        if (_stats) {
+            uint32_t fkey = (static_cast<uint32_t>(ex.mmio_gpa & 0xFFu) << 24) |
+                            (static_cast<uint32_t>(ex.vendor_info2 & 0xFFu) << 16) |
+                            static_cast<uint32_t>(ex.vendor_info1 & 0xFFFFu);
+            abi::x86::VmRegs sg{};
+            if (ex.mmio_gpa == kVecGp && get_regs(sg)) {
+                if ((ex.vendor_info1 & 7u) == 2u) {
+                    const uint32_t vec = static_cast<uint32_t>((ex.vendor_info1 >> 3) & 0xFFu);
+                    uint32_t ax = static_cast<uint32_t>(sg.rax & 0xFFFFu);
+                    const uint32_t ah = ax >> 8;
+                    if (vec == 0x21u && ah != 0x42u && ah != 0x44u && ah != 0x65u && ah != 0x71u) ax &= 0xFF00u;
+                    else if (vec != 0x21u && vec != 0x31u) ax &= 0xFF00u;
+                    fkey = (0xCDu << 24) | (vec << 16) | ax;
+                } else if (ex.vendor_info1 == 0u && ex.vendor_info2 == 0u) {
+                    const uint64_t lin = sg.cs.base + sg.rip;
+                    const uint8_t b0 = _vm.get<uint8_t>(lin), b1 = _vm.get<uint8_t>(lin + 1u);
+                    fkey = (0x0Du << 24) | (static_cast<uint32_t>(b0) << 16) | (static_cast<uint32_t>(b1) << 8);
+                }
+            }
+            bool rec = false;
+            for (auto& s : _stats->fault) {
+                if (!s.used) { s.used = true; s.key = fkey; s.n = 1; rec = true; break; }
+                if (s.key == fkey) { ++s.n; rec = true; break; }
+            }
+            if (!rec) ++_stats->fault_other;
+        }
         // Native Ring-3 (kVmCapUser32) INT 0x80 for Win32 / Linux user-mode API thunks
         if (firmware && firmware->linux_user() && ex.mmio_gpa == kVecGp && ex.vendor_info1 == ((0x80u << 3) | 2u)) {
             abi::x86::VmRegs regs{};

@@ -225,6 +225,23 @@ bool Dpmi::translate_int21(abi::x86::VmRegs& g) {
         low(g.rbx, sel);
         return true;
     }
+    case 0x52: { // Get List of Lists (returns PM ES:BX)
+        const uint16_t s = segment_to_descriptor(kDosData);
+        if (!s) return low(g.rax, 8), g.rflags |= kEflagsCf, true;
+        g.es = segment(s);
+        set_offset(g.rbx, kLists);
+        return true;
+    }
+    case 0x63:
+        if (al == 0x00) { // Get DBCS Lead Byte Table (returns PM DS:SI)
+            const uint16_t s = segment_to_descriptor(kDosData);
+            if (!s) return low(g.rax, 8), g.rflags |= kEflagsCf, true;
+            g.ds = segment(s);
+            set_offset(g.rsi, kNoLeadBytes + 2u);
+            g.rax &= ~0xFFull;
+            return true;
+        }
+        break;
     case 0x5D:
         if (al == 0x06) { // Get DOS Swappable Data Area
             const uint16_t s = segment_to_descriptor(kDosData);
@@ -266,6 +283,54 @@ bool Dpmi::translate_int21(abi::x86::VmRegs& g) {
     };
 
     switch (fn) {
+    case 0x0E: case 0x19: case 0x2A: case 0x2C: case 0x30: case 0x33:
+    case 0x3E: case 0x42: case 0x45: case 0x46: case 0x57: {
+        abi::x86::VmRegs rm = g;
+        run_dos(rm);
+        copy_back_regs(rm);
+        return true;
+    }
+    case 0x44: {
+        if (al != 0x00 && al != 0x01 && al != 0x06 && al != 0x07 &&
+            al != 0x08 && al != 0x09 && al != 0x0A && al != 0x0E) return false;
+        abi::x86::VmRegs rm = g;
+        run_dos(rm);
+        copy_back_regs(rm);
+        return true;
+    }
+    case 0x1B:
+    case 0x1C: { // Get Drive Allocation Info (returns PM DS:BX -> media ID byte)
+        abi::x86::VmRegs rm = g;
+        run_dos(rm);
+        copy_back_regs(rm);
+        if ((rm.rax & 0xFFu) != 0xFFu) {
+            const uint16_t s = segment_to_descriptor(rm.ds.selector);
+            if (s) g.ds = segment(s);
+        }
+        return true;
+    }
+    case 0x29: { // Parse Filename DS:(E)SI -> ES:(E)DI (37-byte FCB)
+        const uint32_t src = address(g.ds.selector, reach(g.rsi)), dst = address(g.es.selector, reach(g.rdi));
+        if (src == ~0u || dst == ~0u) return false;
+        uint32_t slen = 0;
+        for (; slen < 259u; ++slen) {
+            const uint8_t* const p = _vm.at(src + slen, 1);
+            if (!p) break;
+            _vm.put(xfer_lin + slen, *p);
+            if (*p == 0 || *p == '\r' || *p == '\n') { ++slen; break; }
+        }
+        _vm.put(xfer_lin + slen, static_cast<uint8_t>(0));
+        if (const uint8_t* const fcb_in = _vm.at(dst, 37u)) _vm.copy_to(xfer_lin + 0x200u, fcb_in, 37u);
+        abi::x86::VmRegs rm = g;
+        rm.ds = rm.es = {xfer_seg, kSegData16, 0xFFFF, xfer_lin};
+        low(rm.rsi, 0), low(rm.rdi, 0x200u);
+        run_dos(rm);
+        copy_back_regs(rm);
+        const uint32_t adv = static_cast<uint32_t>(rm.rsi & 0xFFFFu);
+        set_offset(g.rsi, reach(g.rsi) + adv);
+        if (const uint8_t* const fcb_out = _vm.at(xfer_lin + 0x200u, 37u)) _vm.copy_to(dst, fcb_out, 37u);
+        return true;
+    }
     case 0x09: { // Write '$'-terminated string at DS:(E)DX
         const uint32_t src = address(g.ds.selector, reach(g.rdx));
         if (src == ~0u) return false;
@@ -334,7 +399,10 @@ bool Dpmi::translate_int21(abi::x86::VmRegs& g) {
             }
             const uint32_t got = static_cast<uint32_t>(rm.rax & 0xFFFFu);
             if (got) {
-                if (const uint8_t* const p = _vm.at(xfer_lin, got)) _vm.copy_to(dst + done, p, got);
+                if (const uint8_t* const p = _vm.at(xfer_lin, got)) {
+                    if (_machine) _machine->copy_to_guest(dst + done, p, got);
+                    else _vm.copy_to(dst + done, p, got);
+                }
                 if (_vm.software() && _machine) _machine->cpu(0).interpreter().jit().invalidate_range(dst + done, got);
             }
             done += got;
@@ -358,9 +426,11 @@ bool Dpmi::translate_int21(abi::x86::VmRegs& g) {
         do {
             const uint32_t want = total - done < kXferBytes ? total - done : kXferBytes;
             if (want) {
-                const uint8_t* const p = _vm.at(src + done, want);
-                if (!p) { failed = true, err = 5; break; }
-                _vm.copy_to(xfer_lin, p, want);
+                uint8_t* const xp = _vm.at(xfer_lin, want);
+                if (!xp) { failed = true, err = 5; break; }
+                const bool ok = _machine ? _machine->copy_from_guest(src + done, xp, want)
+                                         : ([&] { const uint8_t* const p = _vm.at(src + done, want); return p && (memcpy(xp, p, want), true); })();
+                if (!ok) { failed = true, err = 5; break; }
             }
             abi::x86::VmRegs rm = g;
             rm.ds = {xfer_seg, kSegData16, 0xFFFF, xfer_lin};
@@ -481,6 +551,76 @@ bool Dpmi::translate_int21(abi::x86::VmRegs& g) {
         }
         return true;
     }
+    case 0x65: { // Get Extended Country Info / Uppercase
+        if (al == 0x20 || al == 0x23) {
+            abi::x86::VmRegs rm = g;
+            run_dos(rm);
+            copy_back_regs(rm);
+            return true;
+        }
+        if (al == 0x21 || al == 0x22) {
+            const uint32_t buf = address(g.ds.selector, reach(g.rdx));
+            if (buf == ~0u) return false;
+            uint32_t len = 0;
+            if (al == 0x21) {
+                len = static_cast<uint32_t>(g.rcx & 0xFFFFu);
+                if (len > kXferBytes) return false;
+                if (len) {
+                    const uint8_t* const p = _vm.at(buf, len);
+                    if (!p) return false;
+                    _vm.copy_to(xfer_lin, p, len);
+                }
+            } else {
+                if (!copy_asciiz(buf, 0, kXferBytes)) return false;
+                while (len < kXferBytes && _vm.get<uint8_t>(xfer_lin + len) != 0) ++len;
+            }
+            abi::x86::VmRegs rm = g;
+            rm.ds = {xfer_seg, kSegData16, 0xFFFF, xfer_lin};
+            low(rm.rdx, 0);
+            run_dos(rm);
+            copy_back_regs(rm);
+            if (!(rm.rflags & kEflagsCf) && len) {
+                if (const uint8_t* const p = _vm.at(xfer_lin, len)) _vm.copy_to(buf, p, len);
+            }
+            return true;
+        }
+        if (al == 0x01 || al == 0x02 || al == 0x04 || al == 0x05 || al == 0x06 || al == 0x07) {
+            const uint32_t dst = address(g.es.selector, reach(g.rdi));
+            const uint32_t room = static_cast<uint32_t>(g.rcx & 0xFFFFu);
+            if (dst == ~0u || room > kXferBytes) return false;
+            abi::x86::VmRegs rm = g;
+            rm.es = {xfer_seg, kSegData16, 0xFFFF, xfer_lin};
+            low(rm.rdi, 0);
+            run_dos(rm);
+            copy_back_regs(rm);
+            if (!(rm.rflags & kEflagsCf)) {
+                const uint32_t n = static_cast<uint32_t>(rm.rcx & 0xFFFFu);
+                if (al != 0x01 && n >= 5u) {
+                    const uint16_t seg = _vm.get<uint16_t>(xfer_lin + 3u);
+                    if (const uint16_t sel = segment_to_descriptor(seg)) _vm.put(xfer_lin + 3u, sel);
+                }
+                if (n && n <= room) {
+                    if (const uint8_t* const p = _vm.at(xfer_lin, n)) _vm.copy_to(dst, p, n);
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+    case 0x69: { // Get Disk Serial Number (25 bytes to DS:(E)DX)
+        if (al != 0x00) return false;
+        const uint32_t dst = address(g.ds.selector, reach(g.rdx));
+        if (dst == ~0u) return false;
+        abi::x86::VmRegs rm = g;
+        rm.ds = {xfer_seg, kSegData16, 0xFFFF, xfer_lin};
+        low(rm.rdx, 0);
+        run_dos(rm);
+        copy_back_regs(rm);
+        if (!(rm.rflags & kEflagsCf)) {
+            if (const uint8_t* const p = _vm.at(xfer_lin, 25u)) _vm.copy_to(dst, p, 25u);
+        }
+        return true;
+    }
     case 0x6C: { // Extended Open/Create DS:(E)SI
         const uint32_t src = address(g.ds.selector, reach(g.rsi));
         if (!copy_asciiz(src, 0, 260)) return low(g.rax, 3), g.rflags |= kEflagsCf, true;
@@ -491,7 +631,364 @@ bool Dpmi::translate_int21(abi::x86::VmRegs& g) {
         copy_back_regs(rm);
         return true;
     }
+    case 0x71: { // Win95 LFN API
+        abi::x86::VmRegs rm = g;
+        rm.ds = rm.es = {xfer_seg, kSegData16, 0xFFFF, xfer_lin};
+        switch (al) {
+        case 0xA1: // FindClose
+            run_dos(rm);
+            copy_back_regs(rm);
+            return true;
+        case 0x39: case 0x3A: case 0x3B: case 0x41: case 0x43: {
+            const uint32_t src = address(g.ds.selector, reach(g.rdx));
+            if (!copy_asciiz(src, 0, 260)) return low(g.rax, 3), g.rflags |= kEflagsCf, true;
+            low(rm.rdx, 0);
+            run_dos(rm);
+            copy_back_regs(rm);
+            return true;
+        }
+        case 0x47: {
+            const uint32_t dst = address(g.ds.selector, reach(g.rsi));
+            if (dst == ~0u) return low(g.rax, 15), g.rflags |= kEflagsCf, true;
+            low(rm.rsi, 0);
+            run_dos(rm);
+            copy_back_regs(rm);
+            if (!(rm.rflags & kEflagsCf)) {
+                for (uint32_t i = 0; i < 260u; ++i) {
+                    const uint8_t c = _vm.get<uint8_t>(xfer_lin + i);
+                    _vm.put(dst + i, c);
+                    if (c == 0) break;
+                }
+            }
+            return true;
+        }
+        case 0x4E: case 0x4F: {
+            constexpr uint32_t kFindBytes = 318u;
+            const uint32_t dst = address(g.es.selector, reach(g.rdi));
+            if (dst == ~0u) return low(g.rax, 18), g.rflags |= kEflagsCf, true;
+            if (al == 0x4E) {
+                const uint32_t src = address(g.ds.selector, reach(g.rdx));
+                if (!copy_asciiz(src, 0, 260)) return low(g.rax, 3), g.rflags |= kEflagsCf, true;
+                low(rm.rdx, 0);
+            }
+            low(rm.rdi, 0x200u);
+            run_dos(rm);
+            copy_back_regs(rm);
+            if (!(rm.rflags & kEflagsCf)) {
+                if (const uint8_t* const p = _vm.at(xfer_lin + 0x200u, kFindBytes)) _vm.copy_to(dst, p, kFindBytes);
+            }
+            return true;
+        }
+        case 0x56: {
+            const uint32_t src = address(g.ds.selector, reach(g.rdx)), dst = address(g.es.selector, reach(g.rdi));
+            if (!copy_asciiz(src, 0, 260) || !copy_asciiz(dst, 0x200u, 260)) return low(g.rax, 3), g.rflags |= kEflagsCf, true;
+            low(rm.rdx, 0), low(rm.rdi, 0x200u);
+            run_dos(rm);
+            copy_back_regs(rm);
+            return true;
+        }
+        case 0x60: {
+            const uint32_t src = address(g.ds.selector, reach(g.rsi)), dst = address(g.es.selector, reach(g.rdi));
+            if (!copy_asciiz(src, 0, 260) || dst == ~0u) return low(g.rax, 3), g.rflags |= kEflagsCf, true;
+            low(rm.rsi, 0), low(rm.rdi, 0x200u);
+            run_dos(rm);
+            copy_back_regs(rm);
+            if (!(rm.rflags & kEflagsCf)) {
+                for (uint32_t i = 0; i < 260u; ++i) {
+                    const uint8_t c = _vm.get<uint8_t>(xfer_lin + 0x200u + i);
+                    _vm.put(dst + i, c);
+                    if (c == 0) break;
+                }
+            }
+            return true;
+        }
+        case 0x6C: {
+            const uint32_t src = address(g.ds.selector, reach(g.rsi));
+            if (!copy_asciiz(src, 0, 260)) return low(g.rax, 3), g.rflags |= kEflagsCf, true;
+            low(rm.rsi, 0);
+            run_dos(rm);
+            copy_back_regs(rm);
+            return true;
+        }
+        case 0xA0: {
+            const uint32_t dst = address(g.es.selector, reach(g.rdi));
+            const uint32_t room = static_cast<uint32_t>(g.rcx & 0xFFFFu);
+            if (dst == ~0u || room > 260u) return false;
+            low(rm.rdi, 0x200u);
+            run_dos(rm);
+            copy_back_regs(rm);
+            if (!(rm.rflags & kEflagsCf) && room) {
+                for (uint32_t i = 0; i < room; ++i) {
+                    const uint8_t c = _vm.get<uint8_t>(xfer_lin + 0x200u + i);
+                    _vm.put(dst + i, c);
+                    if (c == 0) break;
+                }
+            }
+            return true;
+        }
+        case 0xA6: {
+            constexpr uint32_t kInfoBytes = 52u;
+            const uint32_t dst = address(g.ds.selector, reach(g.rdx));
+            if (dst == ~0u) return false;
+            low(rm.rdx, 0);
+            run_dos(rm);
+            copy_back_regs(rm);
+            if (!(rm.rflags & kEflagsCf)) {
+                if (const uint8_t* const p = _vm.at(xfer_lin, kInfoBytes)) _vm.copy_to(dst, p, kInfoBytes);
+            }
+            return true;
+        }
+        case 0xA7: {
+            if ((g.rbx & 0xFFu) == 0) {
+                const uint32_t src = address(g.ds.selector, reach(g.rsi));
+                if (src == ~0u) return false;
+                if (const uint8_t* const p = _vm.at(src, 8u)) _vm.copy_to(xfer_lin, p, 8u);
+                low(rm.rsi, 0);
+                run_dos(rm);
+                copy_back_regs(rm);
+                return true;
+            }
+            const uint32_t dst = address(g.es.selector, reach(g.rdi));
+            if (dst == ~0u) return false;
+            low(rm.rdi, 0);
+            run_dos(rm);
+            copy_back_regs(rm);
+            if (!(rm.rflags & kEflagsCf)) {
+                if (const uint8_t* const p = _vm.at(xfer_lin, 8u)) _vm.copy_to(dst, p, 8u);
+            }
+            return true;
+        }
+        default: return false;
+        }
+    }
     default: return false;
+    }
+}
+
+// Standard DPMI BIOS video translation (INT 10h) for pointer-bearing functions when IVT 10h is unhooked ROM BIOS.
+bool Dpmi::translate_int10(abi::x86::VmRegs& g) {
+    if (!_machine) return false;
+    const uint16_t ivt_ip = _vm.get<uint16_t>(0x10u * 4u), ivt_cs = _vm.get<uint16_t>(0x10u * 4u + 2u);
+    if (ivt_cs != kRom || ivt_ip != 0x10u * kStub) return false;
+
+    const uint8_t fn = static_cast<uint8_t>(g.rax >> 8), al = static_cast<uint8_t>(g.rax);
+    const uint16_t xfer_seg = static_cast<uint16_t>(_real_stack + (kSlices + 1u) * kRealSlice / 16u);
+    const uint32_t xfer_lin = linear(xfer_seg, 0);
+    const uint16_t stk_sp = static_cast<uint16_t>((kSlices + 1u - _saved.size()) * kRealSlice - 16u);
+    auto run_video = [&](abi::x86::VmRegs& rm) {
+        _dos.call_int10_sync(*_machine, rm, _real_stack, stk_sp);
+    };
+    auto copy_back = [&](const abi::x86::VmRegs& rm) {
+        g.rax = rm.rax, g.rbx = rm.rbx, g.rcx = rm.rcx, g.rdx = rm.rdx;
+        g.rflags = (g.rflags & ~kArithmetic) | (rm.rflags & kArithmetic);
+    };
+    auto xfer_es = [&](abi::x86::VmRegs& rm) {
+        rm.es = {xfer_seg, kSegData16, 0xFFFF, xfer_lin};
+    };
+
+    switch (fn) {
+    case 0x10: {
+        if (al == 0x02 || al == 0x09 || al == 0x12 || al == 0x17) {
+            const bool write_to_vga = al == 0x02 || al == 0x12;
+            const uint32_t cnt = (al == 0x02 || al == 0x09) ? 17u
+                               : ((g.rcx & 0xFFFFu) > 256u ? 256u : static_cast<uint32_t>(g.rcx & 0xFFFFu)) * 3u;
+            const uint32_t pm_buf = address(g.es.selector, reach(g.rdx));
+            if (cnt && pm_buf == ~0u) return false;
+            if (write_to_vga && cnt) {
+                const uint8_t* const p = _vm.at(pm_buf, cnt);
+                if (!p) return false;
+                _vm.copy_to(xfer_lin, p, cnt);
+            }
+            abi::x86::VmRegs rm = g;
+            xfer_es(rm);
+            low(rm.rdx, 0);
+            run_video(rm);
+            copy_back(rm);
+            if (!write_to_vga && cnt) {
+                if (const uint8_t* const p = _vm.at(xfer_lin, cnt)) _vm.copy_to(pm_buf, p, cnt);
+            }
+            return true;
+        }
+        abi::x86::VmRegs rm = g;
+        run_video(rm);
+        copy_back(rm);
+        return true;
+    }
+    case 0x11: {
+        if (al == 0x00 || al == 0x10) {
+            const uint32_t h = (g.rbx >> 8) & 0xFFu, n = g.rcx & 0xFFFFu;
+            const uint32_t bytes = n * h;
+            if (bytes > kXferBytes) return false;
+            const uint32_t pm_buf = address(g.es.selector, reach(g.rbp));
+            if (bytes && pm_buf == ~0u) return false;
+            if (bytes) {
+                const uint8_t* const p = _vm.at(pm_buf, bytes);
+                if (!p) return false;
+                _vm.copy_to(xfer_lin, p, bytes);
+            }
+            abi::x86::VmRegs rm = g;
+            xfer_es(rm);
+            low(rm.rbp, 0);
+            run_video(rm);
+            copy_back(rm);
+            return true;
+        }
+        if (al == 0x30) {
+            abi::x86::VmRegs rm = g;
+            run_video(rm);
+            copy_back(rm);
+            const uint16_t sel = segment_to_descriptor(rm.es.selector);
+            if (sel) g.es = segment(sel);
+            _wide ? void(g.rbp = rm.rbp & 0xFFFFu) : low(g.rbp, static_cast<uint32_t>(rm.rbp));
+            return true;
+        }
+        if (al == 0x20 || al == 0x21) return false; // installs real-mode IVT font pointer
+        abi::x86::VmRegs rm = g;
+        run_video(rm);
+        copy_back(rm);
+        return true;
+    }
+    case 0x13: {
+        const uint32_t per = (al & 2u) ? 2u : 1u;
+        const uint32_t bytes = static_cast<uint32_t>(g.rcx & 0xFFFFu) * per;
+        if (bytes > kXferBytes) return false;
+        const uint32_t pm_buf = address(g.es.selector, reach(g.rbp));
+        if (bytes && pm_buf == ~0u) return false;
+        if (bytes) {
+            const uint8_t* const p = _vm.at(pm_buf, bytes);
+            if (!p) return false;
+            _vm.copy_to(xfer_lin, p, bytes);
+        }
+        abi::x86::VmRegs rm = g;
+        xfer_es(rm);
+        low(rm.rbp, 0);
+        run_video(rm);
+        copy_back(rm);
+        return true;
+    }
+    case 0x1B: {
+        const uint32_t pm_buf = address(g.es.selector, reach(g.rdi));
+        if (pm_buf == ~0u) return false;
+        abi::x86::VmRegs rm = g;
+        xfer_es(rm);
+        low(rm.rdi, 0);
+        run_video(rm);
+        copy_back(rm);
+        if ((rm.rax & 0xFFu) == 0x1Bu) {
+            const uint16_t sft_seg = _vm.get<uint16_t>(xfer_lin + 2u);
+            if (const uint16_t sel = segment_to_descriptor(sft_seg)) _vm.put(xfer_lin + 2u, sel);
+            if (const uint8_t* const p = _vm.at(xfer_lin, 64u)) _vm.copy_to(pm_buf, p, 64u);
+        }
+        return true;
+    }
+    case 0x1C: {
+        if (al == 0x01 || al == 0x02) {
+            abi::x86::VmRegs q = g;
+            low(q.rax, 0x1C00u);
+            run_video(q);
+            const uint32_t bytes = static_cast<uint32_t>(q.rbx & 0xFFFFu) * 64u;
+            if (!bytes || bytes > kXferBytes) return false;
+            const uint32_t pm_buf = address(g.es.selector, reach(g.rbx));
+            if (pm_buf == ~0u) return false;
+            if (al == 0x02) {
+                const uint8_t* const p = _vm.at(pm_buf, bytes);
+                if (!p) return false;
+                _vm.copy_to(xfer_lin, p, bytes);
+            }
+            abi::x86::VmRegs rm = g;
+            xfer_es(rm);
+            low(rm.rbx, 0);
+            run_video(rm);
+            copy_back(rm);
+            if (al == 0x01) {
+                if (const uint8_t* const p = _vm.at(xfer_lin, bytes)) _vm.copy_to(pm_buf, p, bytes);
+            }
+            return true;
+        }
+        abi::x86::VmRegs rm = g;
+        run_video(rm);
+        copy_back(rm);
+        return true;
+    }
+    case 0x4F: {
+        if (al == 0x04) {
+            const uint8_t dl = static_cast<uint8_t>(g.rdx);
+            if (dl == 0x01 || dl == 0x02) {
+                abi::x86::VmRegs q = g;
+                low(q.rdx, 0u);
+                run_video(q);
+                const uint32_t bytes = static_cast<uint32_t>(q.rbx & 0xFFFFu) * 64u;
+                if (!bytes || bytes > kXferBytes) return false;
+                const uint32_t pm_buf = address(g.es.selector, reach(g.rbx));
+                if (pm_buf == ~0u) return false;
+                if (dl == 0x02) {
+                    const uint8_t* const p = _vm.at(pm_buf, bytes);
+                    if (!p) return false;
+                    _vm.copy_to(xfer_lin, p, bytes);
+                }
+                abi::x86::VmRegs rm = g;
+                xfer_es(rm);
+                low(rm.rbx, 0);
+                run_video(rm);
+                copy_back(rm);
+                if (dl == 0x01 && (rm.rax & 0xFFFFu) == 0x004Fu) {
+                    if (const uint8_t* const p = _vm.at(xfer_lin, bytes)) _vm.copy_to(pm_buf, p, bytes);
+                }
+                return true;
+            }
+            abi::x86::VmRegs rm = g;
+            run_video(rm);
+            copy_back(rm);
+            return true;
+        }
+        if (al == 0x09) {
+            const uint32_t cnt = (g.rcx & 0xFFFFu) > 256u ? 256u : static_cast<uint32_t>(g.rcx & 0xFFFFu);
+            const uint32_t bytes = cnt * 4u;
+            const uint32_t pm_buf = address(g.es.selector, reach(g.rdi));
+            if (bytes && pm_buf == ~0u) return false;
+            const bool get = (g.rbx & 0x7Fu) == 1u;
+            if (!get && bytes) {
+                const uint8_t* const p = _vm.at(pm_buf, bytes);
+                if (!p) return false;
+                _vm.copy_to(xfer_lin, p, bytes);
+            }
+            abi::x86::VmRegs rm = g;
+            xfer_es(rm);
+            low(rm.rdi, 0);
+            run_video(rm);
+            copy_back(rm);
+            if (get && bytes) {
+                if (const uint8_t* const p = _vm.at(xfer_lin, bytes)) _vm.copy_to(pm_buf, p, bytes);
+            }
+            return true;
+        }
+        if (al == 0x0A) {
+            abi::x86::VmRegs rm = g;
+            run_video(rm);
+            copy_back(rm);
+            if ((rm.rax & 0xFFFFu) == 0x004Fu) {
+                const uint16_t sel = segment_to_descriptor(rm.es.selector);
+                if (sel) g.es = segment(sel);
+                _wide ? void(g.rdi = rm.rdi & 0xFFFFu) : low(g.rdi, static_cast<uint32_t>(rm.rdi));
+            }
+            return true;
+        }
+        if (al == 0x02 || al == 0x03 || al == 0x05 || al == 0x06 || al == 0x07 || al == 0x08) {
+            abi::x86::VmRegs rm = g;
+            run_video(rm);
+            copy_back(rm);
+            return true;
+        }
+        return false;
+    }
+    default:
+        if (fn <= 0x0Fu || fn == 0x12u || fn == 0x1Au) {
+            abi::x86::VmRegs rm = g;
+            run_video(rm);
+            copy_back(rm);
+            return true;
+        }
+        return false;
     }
 }
 
@@ -499,6 +996,19 @@ bool Dpmi::translate_int21(abi::x86::VmRegs& g) {
 void Dpmi::default_handler(abi::x86::VmRegs& g, uint32_t vector) {
     const uint32_t ax = g.rax & 0xFFFFu;
     if (vector == 0x31) return int31(g);
+    if (vector == 0x10 && translate_int10(g)) return;
+    if (vector == 0x15 && (ax >> 8) == 0xC0u) {
+        const uint16_t ivt_ip = _vm.get<uint16_t>(0x15u * 4u), ivt_cs = _vm.get<uint16_t>(0x15u * 4u + 2u);
+        if (ivt_cs == kRom && ivt_ip == 0x15u * kStub) {
+            if (const uint16_t sel = segment_to_descriptor(kRom)) {
+                g.es = segment(sel);
+                _wide ? void(g.rbx = 0xE6F5u) : low(g.rbx, 0xE6F5u);
+                g.rax &= ~0xFF00ull;
+                g.rflags &= ~kEflagsCf;
+                return;
+            }
+        }
+    }
     if (vector == 0x21 && ax >> 8 == 0x4C) return end(g, static_cast<uint8_t>(ax));
     if (vector == 0x21 && translate_int21(g)) return;
     if (vector == 0x2F && ax == 0x1680) {
@@ -526,6 +1036,11 @@ void Dpmi::default_handler(abi::x86::VmRegs& g, uint32_t vector) {
     if (vector == Mouse::kVector) {
         if (ax == 0x0000 || ax == 0x0021) {
             _mouse_handler = {}, _mouse_mask = 0;
+        } else if (ax == 0x0009) {
+            if (Mouse* const m = _dos.mouse()) {
+                m->set_gfx_cursor(static_cast<int16_t>(g.rbx), static_cast<int16_t>(g.rcx), address(g.es.selector, reach(g.rdx)));
+            }
+            return;
         } else if (ax == 0x000C || ax == 0x0014) {
             const Address old = _mouse_handler;
             const uint16_t old_mask = _mouse_mask;

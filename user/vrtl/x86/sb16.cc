@@ -629,7 +629,7 @@ void Sb16::make(int16_t* to, uint32_t frames) {
 }
 
 void Sb16::mix_into_buffer_locked(uint64_t now, uint32_t eff_rate, std::vector<int16_t>& dst, bool sync_dma_now) {
-    constexpr uint64_t kLongest = kNsPerSecond / 10, kPause = kNsPerSecond / 2, kIrqGrace = kNsPerSecond / 500;
+    constexpr uint64_t kLongest = kNsPerSecond / 10, kPause = kNsPerSecond / 2, kIrqGrace = kNsPerSecond / 125;
     _now = now;
     _opl.run(now), _midi.run(now), _mpu.tick(now);
     if (_gus) _gus->tick(now);
@@ -732,7 +732,8 @@ void Sb16::audio_loop() {
             const bool prev_irq = irq_locked() || (_gus && _gus->irq());
             if (_active || (_pit && _pit->speaker_active()) || (_gus && _gus->active()) ||
                 (_fw && _fw->audio_active()) || _opl.active() || _midi.active()) {
-                mix_into_buffer_locked(now, _rate ? _rate : 22050u, out_buf, false);
+                const uint32_t base_rate = _rate ? _rate : 22050u;
+                mix_into_buffer_locked(now, _out.effective_rate(base_rate), out_buf, false);
             }
             if (_need_start && _rate) {
                 start_rate = _rate;
@@ -746,7 +747,7 @@ void Sb16::audio_loop() {
         // Submit PCM stream to snd-srv strictly OUTSIDE _audio_mutex so vCPU never stalls on audio IPC!
         if (start_rate) _out.start(start_rate);
         if (!out_buf.empty()) _out.play(out_buf.data(), static_cast<uint32_t>(out_buf.size() / 2u));
-        if (raise_irq && _machine) _machine->request_tick();
+        if (raise_irq && _machine) _machine->wake_vcpu_irq();
         _wake.wait(seen, active ? kCadenceNs : kNever);
     }
 }

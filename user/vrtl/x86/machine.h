@@ -129,6 +129,12 @@ public:
     // Memory of a device, or of nothing, and the ports; true if the devices' memory has changed its place
     // The VGA, if the page at gpa has its planes and only one thread uses the machine: no lock is needed then.
     Vga* planes(uint64_t gpa) { return !_apic && in_window(gpa) ? &_vga : nullptr; }
+    bool vga_planes_overlap(uint64_t gpa, uint64_t len) const {
+        return _view == Vga::View::kPlanes && len != 0 && gpa < Vga::kWindow + Vga::kPlane &&
+               (gpa >= Vga::kWindow || len > Vga::kWindow - gpa);
+    }
+    bool copy_to_guest(uint64_t gpa, const void* src, uint64_t len);
+    bool copy_from_guest(uint64_t gpa, void* dst, uint64_t len);
     bool device(uint64_t gpa) const { return in_window(gpa) || _pflash.contains(gpa, 1) || (gpa >= 0xB0000000ull && gpa < 0xB1000000ull) || (gpa >= _vm.ram_low_size() && !_vm.at(gpa, 1)); }
     uint64_t device_load(uint64_t gpa, uint32_t bytes);
     void device_store(uint64_t gpa, uint32_t bytes, uint64_t v);
@@ -151,6 +157,10 @@ public:
         return tick_slow(now, due);
     }
     void request_tick() { __atomic_store_n(&_tick_pending, true, __ATOMIC_RELEASE); }
+    void wake_vcpu_irq() {
+        __atomic_store_n(&_tick_pending, true, __ATOMIC_RELEASE);
+        if (!_vm.software() && !_apic) _vm.kick(0);
+    }
     bool vga_polling() const { return !_apic && _vga_poll_until != 0; }
     // Only the single-threaded PC loop can read channel 0 without the machine lock.
     uint64_t retrace_pit_ns(uint64_t now) const { return !_apic && now < _vga_poll_until ? _pit.next_irq() : kNever; }

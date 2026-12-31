@@ -238,12 +238,12 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
         return;
     case kVgaDacMask: return in ? void(v = _dac_mask) : _dac_mask != v ? void((_dac_mask = v, ++_dirty_gen, ++_reg_gen, _dac_dirty = true)) : void();
     case kVgaDacRead:
-        if (!in) _dac_read = v, _dac_part = 0;
-        else v = 0;
+        if (!in) _dac_read = v, _dac_part = 0, _dac_state = 0;
+        else v = _dac_state;
         return;
     case kVgaDacWrite:
         if (in) v = _dac_write;
-        else _dac_write = v, _dac_part = 0;
+        else _dac_write = v, _dac_part = 0, _dac_state = 3;
         return;
     case kVgaDacData: {
         uint8_t& index = in ? _dac_read : _dac_write;

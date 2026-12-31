@@ -119,7 +119,8 @@ private:
         struct IoSlot { uint16_t port = 0; uint8_t in = 0, used = 0; uint64_t n = 0; } io[32]{};
         struct MmioSlot { uint64_t page = 0; uint64_t n = 0; bool used = false; } mmio[16]{};
         struct FwSlot { uint32_t key = 0; uint64_t n = 0; bool used = false; } fw[64]{};
-        uint64_t io_other = 0, mmio_other = 0, fw_other = 0, interp_runs = 0;
+        struct FaultSlot { uint32_t key = 0; uint64_t n = 0; bool used = false; } fault[256]{};
+        uint64_t io_other = 0, mmio_other = 0, fw_other = 0, fault_other = 0, interp_runs = 0;
     };
     Stats* _stats = nullptr;
 };

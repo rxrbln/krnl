@@ -179,6 +179,7 @@ bool Dos::start(Machine& machine, const char* path, int argc, char** argv) {
     abi::x86::VmRegs regs{};
     if (!_vm.get_regs(regs)) return false;
     _machine = &machine, _g = &regs;
+    _xms.set_machine(&machine);
     const uint16_t error = execute(run_path, 0, tail, true, 0);
     if (error) {
         fprintf(stderr, "vrtl: cannot start %s: %s\n", run_path.c_str(), error == kNoMemory ? "it needs more memory" : error == kBadFormat ? "it is no DOS program" : "no such file");
@@ -645,8 +646,18 @@ void Dos::int21() {
         const uint32_t offset = static_cast<uint32_t>(cx) << 16 | dx;
         off_t at = 0;
         if (f->kind == File::kHost) {
-            at = lseek(f->fd, al() ? static_cast<off_t>(static_cast<int32_t>(offset)) : static_cast<off_t>(offset), al() == 0 ? SEEK_SET : al() == 1 ? SEEK_CUR : SEEK_END);
-            if (at < 0) return fail(kBadFunction);
+            if (f->host_size >= 0) {
+                const int64_t base = al() == 0 ? 0 : al() == 1 ? f->host_pos : f->host_size;
+                const int64_t delta = al() ? static_cast<int64_t>(static_cast<int32_t>(offset)) : static_cast<int64_t>(offset);
+                const int64_t next = base + delta;
+                if (next < 0) return fail(kBadFunction);
+                f->host_pos = next;
+                at = static_cast<off_t>(next);
+            } else {
+                at = lseek(f->fd, al() ? static_cast<off_t>(static_cast<int32_t>(offset)) : static_cast<off_t>(offset), al() == 0 ? SEEK_SET : al() == 1 ? SEEK_CUR : SEEK_END);
+                if (at < 0) return fail(kBadFunction);
+                f->host_pos = f->host_synced_pos = static_cast<int64_t>(at);
+            }
         } else if (f->kind == File::kIso) {
             int64_t next = al() == 0 ? static_cast<int64_t>(offset) : al() == 1 ? static_cast<int64_t>(f->iso_pos) + static_cast<int32_t>(offset) : static_cast<int64_t>(f->iso_size) + static_cast<int32_t>(offset);
             if (next < 0) return fail(kBadFunction);

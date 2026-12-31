@@ -20,6 +20,7 @@ public:
     void call(Machine& machine, abi::x86::VmRegs& g);      // INT 33h
     void interrupt(Machine& machine, abi::x86::VmRegs& g); // the OUT of its interrupt handler: sets up the call of the program's
     void set_callback(uint16_t mask, uint16_t segment, uint16_t offset);
+    void set_gfx_cursor(int16_t hot_x, int16_t hot_y, uint32_t linear_at);
     void save_state(uint32_t linear_at) const;
     void restore_state(uint32_t linear_at);
     // From the screen: where the pointer is in a picture of that size, and the buttons that are down

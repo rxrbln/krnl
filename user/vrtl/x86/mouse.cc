@@ -158,6 +158,17 @@ void Mouse::set_callback(uint16_t mask, uint16_t segment, uint16_t offset) {
     _s.mask = mask, _s.handler[0] = offset, _s.handler[1] = segment;
 }
 
+void Mouse::set_gfx_cursor(int16_t hot_x, int16_t hot_y, uint32_t linear_at) {
+    _s.hot_x = hot_x, _s.hot_y = hot_y;
+    if (linear_at != ~0u && _vm.at(linear_at, 64)) {
+        for (uint32_t i = 0; i < 16; ++i) {
+            _s.screen_mask[i] = _vm.get<uint16_t>(linear_at + i * 2u);
+            _s.cursor_mask[i] = _vm.get<uint16_t>(linear_at + 32u + i * 2u);
+        }
+        _s.custom_gfx = true;
+    }
+}
+
 void Mouse::save_state(uint32_t linear_at) const { _vm.put(linear_at, _s); }
 
 void Mouse::restore_state(uint32_t linear_at) {
@@ -212,18 +223,8 @@ void Mouse::call(Machine& machine, abi::x86::VmRegs& g) {
     case 0x08:
         order(low(g.rcx), low(g.rdx), _s.min_y, _s.max_y);
         return clamp();
-    case 0x09: { // Set graphics cursor block (16x16 AND + XOR masks)
-        _s.hot_x = low(g.rbx), _s.hot_y = low(g.rcx);
-        const uint32_t base = linear(g.es.selector, g.rdx);
-        if (_vm.at(base, 64)) {
-            for (uint32_t i = 0; i < 16; ++i) {
-                _s.screen_mask[i] = _vm.get<uint16_t>(base + i * 2u);
-                _s.cursor_mask[i] = _vm.get<uint16_t>(base + 32u + i * 2u);
-            }
-            _s.custom_gfx = true;
-        }
-        return;
-    }
+    case 0x09: // Set graphics cursor block (16x16 AND + XOR masks)
+        return set_gfx_cursor(low(g.rbx), low(g.rcx), linear(g.es.selector, g.rdx));
     case 0x0A: // Set text cursor
         _s.text_type = static_cast<uint16_t>(g.rbx);
         _s.text_and = static_cast<uint16_t>(g.rcx);
