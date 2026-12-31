@@ -201,7 +201,7 @@ inline bool looks_latin(char32_t c) {
 
 // One script, or those that are written together, and not a word that only looks like a Latin one
 inline bool is_clear(const Label& label) {
-    constexpr uint32_t kLatin = 1, kHan = 2, kKana = 4, kHangul = 8, kBopomofo = 16;
+    constexpr uint32_t kLatinGroup = 1, kHanGroup = 2, kKanaGroup = 4, kHangulGroup = 8, kBopomofoGroup = 16;
     uint32_t together = 0;
     Script other = Script::Common; // the only one that is not written with others
     bool latin_look = true;
@@ -213,16 +213,16 @@ inline bool is_clear(const Label& label) {
             continue;
         }
         latin_look = latin_look && looks_latin(c);
-        const uint32_t group = s == Script::Latin ? kLatin : s == Script::Han ? kHan : s == Script::Hiragana || s == Script::Katakana ? kKana
-                               : s == Script::Hangul ? kHangul : s == Script::Bopomofo ? kBopomofo : 0;
+        const uint32_t group = s == Script::Latin ? kLatinGroup : s == Script::Han ? kHanGroup : s == Script::Hiragana || s == Script::Katakana ? kKanaGroup
+                               : s == Script::Hangul ? kHangulGroup : s == Script::Bopomofo ? kBopomofoGroup : 0;
         together |= group;
         if (group != 0) continue;
         if (other != Script::Common && other != s) return false;
         other = s;
     }
     if (other != Script::Common) return together == 0 && !latin_look;
-    const uint32_t east = together & ~(kLatin | kHan);
-    return east == 0 || east == kKana || east == kHangul || east == kBopomofo;
+    const uint32_t east = together & ~(kLatinGroup | kHanGroup);
+    return east == 0 || east == kKanaGroup || east == kHangulGroup || east == kBopomofoGroup;
 }
 
 template <class Shown> std::string joined_labels(const std::vector<Label>& labels, Shown&& shown) {
