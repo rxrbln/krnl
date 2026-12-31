@@ -2005,8 +2005,8 @@ public:
 
 private:
     static void to_rgba(const vp9_detail::Picture& p, uint8_t* rgba) {
-        // SMPTE-170 has the matrix of BT.601. SMPTE-240 and BT.2020 are shown as the close BT.709, unknown ones too.
-        const bool bt601 = p.color_space == 1 || p.color_space == 3;
+        // SMPTE-170 has the matrix of BT.601, and Chromium takes it for unknown ones of any size. SMPTE-240 and BT.2020 are shown as BT.709.
+        const bool bt601 = p.color_space == 0 || p.color_space == 1 || p.color_space == 3;
         if (p.bit_depth == 8 && p.ss_x && p.ss_y && (!p.full_range || bt601)) {
             const ColorSpace cs = p.full_range ? ColorSpace::FullRangeBt601 : bt601 ? ColorSpace::Bt601 : ColorSpace::Bt709;
             yuv420p_to_rgba(p.plane<uint8_t>(0), static_cast<uint32_t>(p.stride[0]), p.plane<uint8_t>(1),
