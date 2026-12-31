@@ -245,17 +245,36 @@ bool Interpreter::step_x87(const Insn& in) {
             }
         } else {
             const uint32_t sub = reg << 3 | rm;
-            if (reg == 0) _x87.push(_x87.reg(rm));
-            else if (reg == 1) {
+            if (reg == 0) {
+                if (_x87.has_i64(rm)) _x87.push_i64(_x87.reg_i64(rm));
+                else _x87.push(_x87.reg(rm));
+            } else if (reg == 1) {
                 const uint32_t p0 = _x87.phys(0), pm = _x87.phys(rm);
                 const uint16_t t0 = _x87.tag(0), tm = _x87.tag(rm);
                 const double t = _x87.st[p0];
                 _x87.st[p0] = _x87.st[pm], _x87.st[pm] = t;
                 _x87.set_tag_phys(p0, tm), _x87.set_tag_phys(pm, t0);
+                _x87.swap_i64_phys(p0, pm);
             } else switch (sub) {
             case 0x10: break; // FNOP
-            case 0x20: _x87.reg(0) = -_x87.reg(0); break;
-            case 0x21: _x87.reg(0) = fabs(_x87.reg(0)); break;
+            case 0x20: {
+                _x87.reg(0) = -_x87.reg(0);
+                if (_x87.has_i64(0)) {
+                    const int64_t iv = _x87.reg_i64(0);
+                    if (iv != (-9223372036854775807ll - 1ll)) _x87.set_i64_phys(_x87.phys(0), -iv);
+                    else _x87.clear_i64(0);
+                }
+                break;
+            }
+            case 0x21: {
+                _x87.reg(0) = fabs(_x87.reg(0));
+                if (_x87.has_i64(0)) {
+                    const int64_t iv = _x87.reg_i64(0);
+                    if (iv != (-9223372036854775807ll - 1ll)) _x87.set_i64_phys(_x87.phys(0), iv < 0 ? -iv : iv);
+                    else _x87.clear_i64(0);
+                }
+                break;
+            }
             case 0x24: set_cc(_x87, _x87.reg(0), 0.0); break;
             case 0x25: { // FXAM
                 const double v = _x87.reg(0);
@@ -401,6 +420,7 @@ bool Interpreter::step_x87(const Insn& in) {
             if (Alu{_g.rflags, 4}.condition(kCc[reg])) {
                 _x87.reg(0) = _x87.reg(rm);
                 _x87.set_tag_phys(_x87.phys(0), _x87.tag(rm));
+                _x87.copy_i64_phys(_x87.phys(0), _x87.phys(rm));
             }
         } else {
             return false;
@@ -438,13 +458,27 @@ bool Interpreter::step_x87(const Insn& in) {
                 uint8_t b[10];
                 for (uint32_t i = 0; i < 10; ++i) b[i] = static_cast<uint8_t>(load(va + i, 1));
                 if (!_ok) return false;
-                _x87.push(from_f80(b));
+                uint64_t sig = 0;
+                uint16_t se = 0;
+                memcpy(&sig, b, 8);
+                memcpy(&se, b + 8, 2);
+                int64_t iv = 0;
+                if (X87::f80_to_i64(sig, se, iv)) _x87.push_i64(iv);
+                else _x87.push(from_f80(b));
                 break;
             }
             case 7: {
                 const uint64_t va = addr(10, true);
                 uint8_t b[10];
-                to_f80(_x87.reg(0), b);
+                if (_x87.has_i64(0)) {
+                    uint64_t sig = 0;
+                    uint16_t se = 0;
+                    X87::i64_to_f80(_x87.reg_i64(0), sig, se);
+                    memcpy(b, &sig, 8);
+                    memcpy(b + 8, &se, 2);
+                } else {
+                    to_f80(_x87.reg(0), b);
+                }
                 for (uint32_t i = 0; i < 10; ++i) store(va + i, 1, b[i]);
                 if (!_ok) return false;
                 _x87.pop();
@@ -457,6 +491,7 @@ bool Interpreter::step_x87(const Insn& in) {
             if (Alu{_g.rflags, 4}.condition(kCc[reg])) {
                 _x87.reg(0) = _x87.reg(rm);
                 _x87.set_tag_phys(_x87.phys(0), _x87.tag(rm));
+                _x87.copy_i64_phys(_x87.phys(0), _x87.phys(rm));
             }
         } else if (reg == 4 && rm == 2) {
             _x87.clear_exceptions(); // FNCLEX
@@ -499,7 +534,7 @@ bool Interpreter::step_x87(const Insn& in) {
             }
             case 1: { // FISTTP m64int (SSE3)
                 bool inv = false;
-                const uint64_t iv = to_i64(_x87, _x87.reg(0), inv, true);
+                const uint64_t iv = _x87.has_i64(0) ? static_cast<uint64_t>(_x87.reg_i64(0)) : to_i64(_x87, _x87.reg(0), inv, true);
                 store(addr(8, true), 8, iv);
                 if (!_ok) return false;
                 if (inv) _x87.raise(X87::kExcInvalid);
@@ -519,14 +554,24 @@ bool Interpreter::step_x87(const Insn& in) {
                 const uint16_t sw = static_cast<uint16_t>(load(va + stride, 2));
                 const uint16_t tw = static_cast<uint16_t>(load(va + stride * 2u, 2));
                 double regs[8]{};
+                int64_t i64_regs[8]{};
+                uint8_t i64_valid = 0;
                 for (uint32_t i = 0; i < 8; ++i) {
                     uint8_t b[10];
                     for (uint32_t j = 0; j < 10; ++j) b[j] = static_cast<uint8_t>(load(va + env + i * 10u + j, 1));
+                    uint64_t sig = 0;
+                    uint16_t se = 0;
+                    memcpy(&sig, b, 8);
+                    memcpy(&se, b + 8, 2);
+                    if (X87::f80_to_i64(sig, se, i64_regs[i])) i64_valid |= static_cast<uint8_t>(1u << i);
                     regs[i] = from_f80(b);
                 }
                 if (!_ok) return false;
-                _x87.cw = cw, _x87.sw = sw, _x87.tw = tw;
-                for (uint32_t i = 0; i < 8; ++i) _x87.reg(i) = regs[i];
+                _x87.cw = cw, _x87.sw = sw, _x87.tw = tw, _x87.i64_mask = 0;
+                for (uint32_t i = 0; i < 8; ++i) {
+                    _x87.reg(i) = regs[i];
+                    if ((i64_valid >> i) & 1u) _x87.set_i64_phys(_x87.phys(i), i64_regs[i]);
+                }
                 break;
             }
             case 6: { // FNSAVE
@@ -539,7 +584,15 @@ bool Interpreter::step_x87(const Insn& in) {
                 store(va + stride * 2u, 2, _x87.tw);
                 for (uint32_t i = 0; i < 8; ++i) {
                     uint8_t b[10];
-                    to_f80(_x87.reg(i), b);
+                    if (_x87.has_i64(i)) {
+                        uint64_t sig = 0;
+                        uint16_t se = 0;
+                        X87::i64_to_f80(_x87.reg_i64(i), sig, se);
+                        memcpy(b, &sig, 8);
+                        memcpy(b + 8, &se, 2);
+                    } else {
+                        to_f80(_x87.reg(i), b);
+                    }
                     for (uint32_t j = 0; j < 10; ++j) store(va + env + i * 10u + j, 1, b[j]);
                 }
                 if (!_ok) return false;
@@ -554,9 +607,9 @@ bool Interpreter::step_x87(const Insn& in) {
             }
         } else {
             switch (reg) {
-            case 0: _x87.tw |= static_cast<uint16_t>(3u << (((_x87.top() + rm) & 7u) * 2u)); break; // FFREE
-            case 2: _x87.reg(rm) = _x87.reg(0); _x87.set_tag_phys(_x87.phys(rm), _x87.tag(0)); break;
-            case 3: _x87.reg(rm) = _x87.reg(0); _x87.set_tag_phys(_x87.phys(rm), _x87.tag(0)); _x87.pop(); break;
+            case 0: _x87.tw |= static_cast<uint16_t>(3u << (((_x87.top() + rm) & 7u) * 2u)); _x87.clear_i64(rm); break; // FFREE
+            case 2: _x87.reg(rm) = _x87.reg(0); _x87.set_tag_phys(_x87.phys(rm), _x87.tag(0)); _x87.copy_i64_phys(_x87.phys(rm), _x87.phys(0)); break;
+            case 3: _x87.reg(rm) = _x87.reg(0); _x87.set_tag_phys(_x87.phys(rm), _x87.tag(0)); _x87.copy_i64_phys(_x87.phys(rm), _x87.phys(0)); _x87.pop(); break;
             case 4: set_cc(_x87, _x87.reg(0), _x87.reg(rm)); break;
             case 5: set_cc(_x87, _x87.reg(0), _x87.reg(rm)); _x87.pop(); break;
             default: return false;
@@ -625,7 +678,7 @@ bool Interpreter::step_x87(const Insn& in) {
             case 5: {
                 const int64_t v = static_cast<int64_t>(load(addr(8, false), 8));
                 if (!_ok) return false;
-                _x87.push(static_cast<double>(v));
+                _x87.push_i64(v);
                 break;
             }
             case 6: { // FBSTP m80bcd
@@ -651,7 +704,7 @@ bool Interpreter::step_x87(const Insn& in) {
             }
             case 7: {
                 bool inv = false;
-                const uint64_t iv = to_i64(_x87, _x87.reg(0), inv);
+                const uint64_t iv = _x87.has_i64(0) ? static_cast<uint64_t>(_x87.reg_i64(0)) : to_i64(_x87, _x87.reg(0), inv);
                 store(addr(8, true), 8, iv);
                 if (!_ok) return false;
                 if (inv) _x87.raise(X87::kExcInvalid);
@@ -662,6 +715,7 @@ bool Interpreter::step_x87(const Insn& in) {
             }
         } else if (reg == 0) { // FFREEP ST(i) (0xDF C0+i)
             _x87.set_tag_phys(_x87.phys(rm), 3u);
+            _x87.clear_i64(rm);
             _x87.pop();
         } else if (reg == 4 && rm == 0) { // FNSTSW AX
             set_reg(0, 2, true, _x87.sw);

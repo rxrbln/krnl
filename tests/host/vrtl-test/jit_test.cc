@@ -1562,6 +1562,82 @@ bool test_x87_fist_and_fild64_jit() {
         if (cw == 0x077F && (je != 2 || jo != 3 || j16 != 3 || j32 != -2 || j64 != 1234567890123LL)) return false;
         if (!jc.translated || !jc.entered) return false;
     }
+    // Verify lossless 64-bit FILD/FXCH/FISTP/FISTTP/FSTP-m80/cross-block semantics (Pentium 64-bit x87 memcpy).
+    auto run_exact64 = [](bool jit_on, uint64_t out[6], Jit::Counts& counts) -> bool {
+        Vm vm;
+        Console console;
+        PciBus pci;
+        if (!vm.create_software(2u << 20, true)) return false;
+        Machine machine(vm, console, pci);
+        machine.translate(jit_on);
+        uint8_t* const ram = vm.ram_at(0, 2u << 20);
+        const uint64_t in0 = 0x7FEDCBA987654321ULL;
+        const uint64_t in1 = 0x8000000000000001ULL;
+        const uint64_t in2 = 0xFEDCBA9876543215ULL;
+        const uint64_t in3 = 1000ULL;
+        const int32_t add32 = 23;
+        memcpy(ram + 0x2100, &in0, 8);
+        memcpy(ram + 0x2108, &in1, 8);
+        memcpy(ram + 0x2110, &in2, 8);
+        memcpy(ram + 0x2118, &in3, 8);
+        memcpy(ram + 0x2120, &add32, 4);
+        // mov ecx, 500
+        // loop:
+        //   fild qword [0x2100]; fild qword [0x2108]; fxch st1; fistp qword [0x2140]; fistp qword [0x2148]
+        //   fild qword [0x2110]; fisttp qword [0x2150]
+        //   fild qword [0x2100]; fstp tbyte [0x2180]; fld tbyte [0x2180]; fistp qword [0x2158]
+        //   fild qword [0x2108]; test ecx, 1; jz .join; nop; .join: fistp qword [0x2160]
+        //   fild qword [0x2118]; fiadd dword [0x2120]; fistp qword [0x2168]
+        //   dec ecx; jnz loop; hlt
+        static constexpr uint8_t kCodeBytes[] = {
+            0xB9, 0xF4, 0x01, 0x00, 0x00,                   // mov ecx, 500
+            // loop (off 5):
+            0xDF, 0x2D, 0x00, 0x21, 0x00, 0x00,             // fild qword [0x2100]
+            0xDF, 0x2D, 0x08, 0x21, 0x00, 0x00,             // fild qword [0x2108]
+            0xD9, 0xC9,                                     // fxch st(1)
+            0xDF, 0x3D, 0x40, 0x21, 0x00, 0x00,             // fistp qword [0x2140] -> in0
+            0xDF, 0x3D, 0x48, 0x21, 0x00, 0x00,             // fistp qword [0x2148] -> in1
+            0xDF, 0x2D, 0x10, 0x21, 0x00, 0x00,             // fild qword [0x2110]
+            0xDD, 0x0D, 0x50, 0x21, 0x00, 0x00,             // fisttp qword [0x2150] -> in2
+            0xDF, 0x2D, 0x00, 0x21, 0x00, 0x00,             // fild qword [0x2100]
+            0xDB, 0x3D, 0x80, 0x21, 0x00, 0x00,             // fstp tbyte [0x2180]
+            0xDB, 0x2D, 0x80, 0x21, 0x00, 0x00,             // fld tbyte [0x2180]
+            0xDF, 0x3D, 0x58, 0x21, 0x00, 0x00,             // fistp qword [0x2158] -> in0
+            0xDF, 0x2D, 0x08, 0x21, 0x00, 0x00,             // fild qword [0x2108]
+            0xF7, 0xC1, 0x01, 0x00, 0x00, 0x00,             // test ecx, 1
+            0x74, 0x01,                                     // jz +1 (.join)
+            0x90,                                           // nop
+            0xDF, 0x3D, 0x60, 0x21, 0x00, 0x00,             // fistp qword [0x2160] -> in1 (cross-block)
+            0xDF, 0x2D, 0x18, 0x21, 0x00, 0x00,             // fild qword [0x2118] (1000)
+            0xDA, 0x05, 0x20, 0x21, 0x00, 0x00,             // fiadd dword [0x2120] (+23)
+            0xDF, 0x3D, 0x68, 0x21, 0x00, 0x00,             // fistp qword [0x2168] -> 1023
+            0x49,                                           // dec ecx
+            0x75, 0x98,                                     // jnz -104 -> off 5
+            0xF4                                            // hlt
+        };
+        memcpy(ram + kCode, kCodeBytes, sizeof(kCodeBytes));
+        abi::x86::VmRegs g{};
+        g.cs = {0x08, hw::kSegCode32, 0xFFFFFFFFu, 0};
+        g.ds = g.es = g.ss = g.fs = g.gs = {0x10, hw::kSegData32, 0xFFFFFFFFu, 0};
+        g.cr0 = hw::kCr0Pe | hw::kCr0Et;
+        g.rip = kCode;
+        g.rsp = 0x7000;
+        g.rflags = hw::kEflagsFixed;
+        vm.set_regs(g);
+        const Machine::Stop stop = machine.run();
+        counts = machine.cpu(0).interpreter().jit().counts();
+        for (int i = 0; i < 6; ++i) memcpy(&out[i], ram + 0x2140 + i * 8, 8);
+        return stop == Machine::Stop::kHalted;
+    };
+    uint64_t io64[6]{}, jo64[6]{};
+    Jit::Counts ic64{}, jc64{};
+    if (!run_exact64(false, io64, ic64) || !run_exact64(true, jo64, jc64)) return false;
+    const uint64_t expect64[6] = {0x7FEDCBA987654321ULL, 0x8000000000000001ULL, 0xFEDCBA9876543215ULL,
+                                  0x7FEDCBA987654321ULL, 0x8000000000000001ULL, 1023ULL};
+    for (int i = 0; i < 6; ++i) {
+        if (io64[i] != expect64[i] || jo64[i] != expect64[i]) return false;
+    }
+    if (!jc64.translated || !jc64.entered) return false;
     return true;
 }
 

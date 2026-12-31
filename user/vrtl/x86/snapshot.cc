@@ -433,6 +433,7 @@ bool load_snapshot_v1(Machine& machine, const char* path, int fd, uint32_t flags
             st.x87.cw = static_cast<uint16_t>(h.x87_cw);
             st.x87.sw = static_cast<uint16_t>(h.x87_sw);
             st.x87.tw = static_cast<uint16_t>(h.x87_tw);
+            st.x87.i64_mask = 0;
             for (int i = 0; i < 8; ++i) st.x87.st[i] = h.x87_st[i];
         }
         st.flags = 0;
@@ -530,6 +531,7 @@ bool load_snapshot_v2(Machine& machine, const char* path, int fd, uint32_t flags
         st.x87.cw = static_cast<uint16_t>(cpus[c].x87_cw);
         st.x87.sw = static_cast<uint16_t>(cpus[c].x87_sw);
         st.x87.tw = static_cast<uint16_t>(cpus[c].x87_tw);
+        st.x87.i64_mask = 0;
         for (int i = 0; i < 8; ++i) st.x87.st[i] = cpus[c].x87_st[i];
         st.kernel_gs_base = cpus[c].kernel_gs_base;
         st.flags = 0;

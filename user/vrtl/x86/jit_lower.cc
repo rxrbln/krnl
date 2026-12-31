@@ -64,11 +64,38 @@ void Lowering::flush_flags() {
 }
 
 void Lowering::flush_x87() {
-    if (!_x87_top_slot || (!_env.x87_dirty && !_env.x87_delta && !_env.x87_valid && !_env.x87_empty)) return;
+    if (!_x87_top_slot || (!_env.x87_dirty && !_env.x87_delta && !_env.x87_valid && !_env.x87_empty &&
+                           !_env.x87_i64_dirty && !_env.x87_i64_clear))
+        return;
     const Value top = _b.load(4, _x87_top_slot);
     for (uint32_t s = 0; s < 8; ++s) {
-        if (_env.x87_dirty >> s & 1u) _b.fstore(8, x87_slot(s ? _b.op(::Op::Add, top, _b.c(s)) : top), _env.x87[s]);
+        if (_env.x87_dirty >> s & 1u) {
+            const Value idx = s ? _b.op(::Op::Add, top, _b.c(s)) : top;
+            if (_env.x87_i64[s]) {
+                _b.store(8, x87_i64_slot(idx), _env.x87_i64[s]);
+                const Value fv = _env.x87[s] ? _env.x87[s] : _b.itof(_env.x87_i64[s]);
+                _b.fstore(8, x87_slot(idx), fv);
+            } else {
+                _b.fstore(8, x87_slot(idx), _env.x87[s]);
+            }
+        }
         _env.x87[s] = nullptr;
+        _env.x87_i64[s] = nullptr;
+    }
+    if (_env.x87_i64_dirty || _env.x87_i64_clear) {
+        const size_t mask_off = offsetof(JitState, x87) + offsetof(X87, i64_mask);
+        Value mask = kept(1, mask_off);
+        auto rot8 = [&](uint8_t m) -> Value {
+            const uint32_t m16 = static_cast<uint32_t>(m) | (static_cast<uint32_t>(m) << 8);
+            return _b.zext(_b.op(::Op::ShrL, _b.zext(_b.op(::Op::Shl, _b.c(m16), top), 2), _b.c(8)), 1);
+        };
+        if (_env.x87_i64_clear) {
+            mask = _b.op(::Op::And, mask, _b.zext(_b.op(::Op::Not, rot8(_env.x87_i64_clear)), 1));
+        }
+        if (_env.x87_i64_dirty) {
+            mask = _b.op(::Op::Or, mask, rot8(_env.x87_i64_dirty));
+        }
+        keep(1, mask_off, mask);
     }
     if (_env.x87_valid || _env.x87_empty) {
         auto expand = [](uint8_t mask) {
@@ -95,6 +122,8 @@ void Lowering::flush_x87() {
     _env.x87_delta = 0;
     _env.x87_valid = 0;
     _env.x87_empty = 0;
+    _env.x87_i64_dirty = 0;
+    _env.x87_i64_clear = 0;
 }
 
 void Lowering::flush(bool keep_flags) {
@@ -713,7 +742,8 @@ Block* Lowering::edge_bb(int32_t to, uint64_t rip, uint32_t cost, uint64_t from_
     const bool join = joins(to);
     if (!back && !join) return target(to, rip, cost);
     const bool need_flush = join && (_env.dirty != 0 || (_env.flags_dirty && _block_in_live[idx] != 0) ||
-                                     _env.x87_dirty != 0 || _env.x87_delta != 0 || _env.x87_valid != 0 || _env.x87_empty != 0);
+                                     _env.x87_dirty != 0 || _env.x87_delta != 0 || _env.x87_valid != 0 || _env.x87_empty != 0 ||
+                                     _env.x87_i64_dirty != 0 || _env.x87_i64_clear != 0);
     if (!back && !need_flush) return target(to, rip, cost);
     Block *const here = _b.bb, *const tr = _b.block();
     const Env saved = _env;

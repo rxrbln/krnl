@@ -1636,31 +1636,33 @@ bool Interpreter::step_0f(const Insn& in) {
                     store(va + 24, 4, _sse.mxcsr);
                     store(va + 28, 4, 0xFFFFu); // MXCSR_MASK
                     for (uint32_t i = 0; i < 8; ++i) {
-                        uint8_t b[10]{};
-                        uint64_t bits = 0;
-                        const double dv = _x87.reg(i);
-                        memcpy(&bits, &dv, 8);
-                        const uint16_t sign = static_cast<uint16_t>((bits >> 48) & 0x8000u);
-                        const uint64_t exp64 = (bits >> 52) & 0x7FFu;
-                        const uint64_t frac = bits & 0x000FFFFFFFFFFFFFull;
                         uint64_t sig = 0;
-                        uint16_t se = sign;
-                        if (exp64 == 0) {
-                            if (frac != 0) {
-                                int e = 16383 - 1022;
-                                uint64_t m = frac << 11;
-                                while ((m & (1ull << 63)) == 0) m <<= 1, --e;
-                                sig = m, se = static_cast<uint16_t>(sign | static_cast<uint16_t>(e));
-                            }
-                        } else if (exp64 == 0x7FFu) {
-                            se = static_cast<uint16_t>(sign | 0x7FFFu);
-                            sig = (1ull << 63) | (frac << 11);
+                        uint16_t se = 0;
+                        if (_x87.has_i64(i)) {
+                            X87::i64_to_f80(_x87.reg_i64(i), sig, se);
                         } else {
-                            se = static_cast<uint16_t>(sign | static_cast<uint16_t>(exp64 - 1023u + 16383u));
-                            sig = (1ull << 63) | (frac << 11);
+                            uint64_t bits = 0;
+                            const double dv = _x87.reg(i);
+                            memcpy(&bits, &dv, 8);
+                            const uint16_t sign = static_cast<uint16_t>((bits >> 48) & 0x8000u);
+                            const uint64_t exp64 = (bits >> 52) & 0x7FFu;
+                            const uint64_t frac = bits & 0x000FFFFFFFFFFFFFull;
+                            se = sign;
+                            if (exp64 == 0) {
+                                if (frac != 0) {
+                                    int e = 16383 - 1022;
+                                    uint64_t m = frac << 11;
+                                    while ((m & (1ull << 63)) == 0) m <<= 1, --e;
+                                    sig = m, se = static_cast<uint16_t>(sign | static_cast<uint16_t>(e));
+                                }
+                            } else if (exp64 == 0x7FFu) {
+                                se = static_cast<uint16_t>(sign | 0x7FFFu);
+                                sig = (1ull << 63) | (frac << 11);
+                            } else {
+                                se = static_cast<uint16_t>(sign | static_cast<uint16_t>(exp64 - 1023u + 16383u));
+                                sig = (1ull << 63) | (frac << 11);
+                            }
                         }
-                        memcpy(b, &sig, 8);
-                        memcpy(b + 8, &se, 2);
                         store(va + 32u + i * 16u, 8, sig);
                         store(va + 40u + i * 16u, 2, se);
                         store(va + 42u + i * 16u, 4, 0u);
@@ -1690,7 +1692,7 @@ bool Interpreter::step_0f(const Insn& in) {
                     }
                     if (!_ok) return false;
                     if (mx & ~0xFFFFu) return raise_fault(kVecGp, true, 0);
-                    _x87.cw = cw, _x87.sw = sw, _sse.mxcsr = mx;
+                    _x87.cw = cw, _x87.sw = sw, _x87.i64_mask = 0, _sse.mxcsr = mx;
                     uint16_t tw = 0;
                     const uint32_t top = _x87.top();
                     for (uint32_t i = 0; i < 8; ++i) {
@@ -1719,7 +1721,10 @@ bool Interpreter::step_0f(const Insn& in) {
                                 memcpy(&dv, &raw, 8);
                             }
                         }
-                        _x87.st[(top + i) & 7u] = dv;
+                        const uint32_t p = (top + i) & 7u;
+                        _x87.st[p] = dv;
+                        int64_t iv = 0;
+                        if ((ftw & (1u << p)) && X87::f80_to_i64(sig, se, iv)) _x87.set_i64_phys(p, iv);
                     }
                     for (uint32_t p = 0; p < 8; ++p) {
                         const uint16_t t = (ftw & (1u << p)) ? X87::tag_for(_x87.st[p]) : 3u;

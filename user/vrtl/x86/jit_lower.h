@@ -92,10 +92,13 @@ private:
         bool flags_dirty = false;
         bool flags_settled = false;
         Value x87[8]{};
+        Value x87_i64[8]{};
         uint8_t x87_dirty = 0;
         uint8_t x87_delta = 0;
         uint8_t x87_valid = 0;
         uint8_t x87_empty = 0;
+        uint8_t x87_i64_dirty = 0;
+        uint8_t x87_i64_clear = 0;
         AddrCache addrs[kAddrCache]{};
         uint8_t addr_next = 0;
         uint8_t hoist_ok = 0;
@@ -245,9 +248,12 @@ private:
     bool supports_sse(const Insn& in) const;
     void sync_x87_top();
     Value x87_slot(Value idx);
+    Value x87_i64_slot(Value idx);
     Value x87_get(uint32_t i);
     void x87_set(uint32_t i, Value v);
+    void x87_set_i64(uint32_t i, Value v);
     void x87_push(Value v);
+    void x87_push_i64(Value v);
     void x87_pop();
     void x87_cmp(Value a, Value b);
     Value x87_round(Value v, bool for_ftoi, uint32_t int_bytes = 8);

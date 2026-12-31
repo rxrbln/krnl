@@ -2161,19 +2161,42 @@ Value Lowering::x87_slot(Value idx) {
     return _b.op(::Op::Add, base, _b.op(::Op::Shl, _b.op(::Op::And, idx, _b.c(7)), _b.c(3)));
 }
 
+Value Lowering::x87_i64_slot(Value idx) {
+    const Value base = _b.at(_state, static_cast<uint32_t>(offsetof(JitState, x87) + offsetof(X87, i64)));
+    return _b.op(::Op::Add, base, _b.op(::Op::Shl, _b.op(::Op::And, idx, _b.c(7)), _b.c(3)));
+}
+
 Value Lowering::x87_get(uint32_t i) {
     const uint32_t s = (_env.x87_delta + i) & 7u;
     if (!_env.x87[s]) {
-        const Value top = _b.load(4, _x87_top_slot);
-        _env.x87[s] = _b.fload(8, x87_slot(s ? _b.op(::Op::Add, top, _b.c(s)) : top));
+        if (_env.x87_i64[s]) {
+            _env.x87[s] = _b.itof(_env.x87_i64[s]);
+        } else {
+            const Value top = _b.load(4, _x87_top_slot);
+            _env.x87[s] = _b.fload(8, x87_slot(s ? _b.op(::Op::Add, top, _b.c(s)) : top));
+        }
     }
     return _env.x87[s];
 }
 
 void Lowering::x87_set(uint32_t i, Value v) {
     const uint32_t s = (_env.x87_delta + i) & 7u;
+    const uint8_t bit = static_cast<uint8_t>(1u << s);
     _env.x87[s] = v;
-    _env.x87_dirty = static_cast<uint8_t>(_env.x87_dirty | (1u << s));
+    _env.x87_i64[s] = nullptr;
+    _env.x87_dirty = static_cast<uint8_t>(_env.x87_dirty | bit);
+    _env.x87_i64_dirty = static_cast<uint8_t>(_env.x87_i64_dirty & ~bit);
+    _env.x87_i64_clear = static_cast<uint8_t>(_env.x87_i64_clear | bit);
+}
+
+void Lowering::x87_set_i64(uint32_t i, Value v) {
+    const uint32_t s = (_env.x87_delta + i) & 7u;
+    const uint8_t bit = static_cast<uint8_t>(1u << s);
+    _env.x87[s] = nullptr;
+    _env.x87_i64[s] = v;
+    _env.x87_dirty = static_cast<uint8_t>(_env.x87_dirty | bit);
+    _env.x87_i64_dirty = static_cast<uint8_t>(_env.x87_i64_dirty | bit);
+    _env.x87_i64_clear = static_cast<uint8_t>(_env.x87_i64_clear & ~bit);
 }
 
 void Lowering::x87_push(Value v) {
@@ -2184,11 +2207,22 @@ void Lowering::x87_push(Value v) {
     x87_set(0, v);
 }
 
+void Lowering::x87_push_i64(Value v) {
+    _env.x87_delta = static_cast<uint8_t>((_env.x87_delta - 1u) & 7u);
+    const uint8_t bit = static_cast<uint8_t>(1u << _env.x87_delta);
+    _env.x87_valid = static_cast<uint8_t>(_env.x87_valid | bit);
+    _env.x87_empty = static_cast<uint8_t>(_env.x87_empty & ~bit);
+    x87_set_i64(0, v);
+}
+
 void Lowering::x87_pop() {
     const uint32_t s = _env.x87_delta & 7u;
     const uint8_t bit = static_cast<uint8_t>(1u << s);
     _env.x87[s] = nullptr;
+    _env.x87_i64[s] = nullptr;
     _env.x87_dirty = static_cast<uint8_t>(_env.x87_dirty & ~bit);
+    _env.x87_i64_dirty = static_cast<uint8_t>(_env.x87_i64_dirty & ~bit);
+    _env.x87_i64_clear = static_cast<uint8_t>(_env.x87_i64_clear | bit);
     _env.x87_empty = static_cast<uint8_t>(_env.x87_empty | bit);
     _env.x87_valid = static_cast<uint8_t>(_env.x87_valid & ~bit);
     _env.x87_delta = static_cast<uint8_t>((_env.x87_delta + 1u) & 7u);
@@ -2355,6 +2389,39 @@ bool Lowering::plain_x87(const JitInsn& n) {
         x87_set(0, _b.add(phi));
     };
     auto fist = [&](uint32_t bytes, bool pop, bool trunc_always = false) {
+        if (bytes == 8 && _b.wide) {
+            const uint32_t s0 = _env.x87_delta & 7u;
+            if (_env.x87_i64[s0]) {
+                st_int(8, _env.x87_i64[s0]);
+                if (pop) x87_pop();
+                return;
+            }
+            if (!_env.x87[s0]) {
+                const Value top = _b.load(4, _x87_top_slot);
+                const Value p0 = s0 ? _b.op(::Op::And, _b.op(::Op::Add, top, _b.c(s0)), _b.c(7)) : top;
+                const size_t mask_off = offsetof(JitState, x87) + offsetof(X87, i64_mask);
+                const Value has = _b.op(::Op::And, _b.op(::Op::ShrL, kept(1, mask_off), p0), _b.c(1));
+                Block *const i64_bb = _b.block(), *const fp_bb = _b.block(), *const done_bb = _b.block();
+                _b.br(is(::Op::Ne, has, _b.c(0)), i64_bb, fp_bb);
+                _b.bb = i64_bb;
+                const Value iv_exact = _b.load(8, x87_i64_slot(p0));
+                _b.br(done_bb);
+                _b.bb = fp_bb;
+                const Value v = _b.fload(8, x87_slot(p0));
+                const Value rv = trunc_always ? v : x87_round(v, true, 8);
+                const Value lo = _b.f64(static_cast<int64_t>(0xC3E0000000000000ULL));
+                const Value hi = _b.f64(static_cast<int64_t>(0x43E0000000000000ULL));
+                const Value ok = _b.op(::Op::And, _b.fcmp(::Op::FLe, lo, rv), _b.fcmp(::Op::FLt, rv, hi));
+                const Value iv_fp = _b.select(ok, _b.ftoi(rv, 8u), _b.c64(0x8000000000000000ULL));
+                _b.br(done_bb);
+                _b.bb = done_bb;
+                const Value iv = _b.f->newInst(::Op::Phi, IT_W, done_bb);
+                addArg(iv, iv_exact), addArg(iv, iv_fp);
+                st_int(8, _b.add(iv));
+                if (pop) x87_pop();
+                return;
+            }
+        }
         const Value v = x87_get(0);
         const Value rv = trunc_always ? v : x87_round(v, true, bytes);
         const Value lo = _b.f64(bytes == 2 ? static_cast<int64_t>(0xC0E0000000000000ULL)
@@ -2405,10 +2472,50 @@ bool Lowering::plain_x87(const JitInsn& n) {
                 if (r == 3) x87_pop();
             }
         } else if (r == 0) {
-            x87_push(x87_get(rm));
+            const uint32_t sm = (_env.x87_delta + rm) & 7u;
+            if (_env.x87_i64[sm]) x87_push_i64(_env.x87_i64[sm]);
+            else x87_push(x87_get(rm));
         } else if (r == 1) {
-            const Value a = x87_get(0), b = x87_get(rm);
-            x87_set(0, b), x87_set(rm, a);
+            if (rm != 0) {
+                const uint32_t s0 = _env.x87_delta & 7u, sm = (_env.x87_delta + rm) & 7u;
+                const bool know0 = _env.x87[s0] != nullptr || _env.x87_i64[s0] != nullptr;
+                const bool knowm = _env.x87[sm] != nullptr || _env.x87_i64[sm] != nullptr;
+                if (know0 && knowm) {
+                    const Value fa = _env.x87[s0], fb = _env.x87[sm];
+                    const Value ia = _env.x87_i64[s0], ib = _env.x87_i64[sm];
+                    const uint8_t b0 = static_cast<uint8_t>(1u << s0), bm = static_cast<uint8_t>(1u << sm);
+                    const bool d0 = (_env.x87_i64_dirty & b0) != 0, dm = (_env.x87_i64_dirty & bm) != 0;
+                    const bool c0 = (_env.x87_i64_clear & b0) != 0, cm = (_env.x87_i64_clear & bm) != 0;
+                    _env.x87[s0] = fb, _env.x87[sm] = fa;
+                    _env.x87_i64[s0] = ib, _env.x87_i64[sm] = ia;
+                    _env.x87_dirty = static_cast<uint8_t>(_env.x87_dirty | b0 | bm);
+                    _env.x87_i64_dirty = static_cast<uint8_t>((_env.x87_i64_dirty & ~(b0 | bm)) | (dm ? b0 : 0u) | (d0 ? bm : 0u));
+                    _env.x87_i64_clear = static_cast<uint8_t>((_env.x87_i64_clear & ~(b0 | bm)) | (cm ? b0 : 0u) | (c0 ? bm : 0u));
+                } else {
+                    flush_x87();
+                    const Value top = _b.load(4, _x87_top_slot);
+                    const Value p0 = top;
+                    const Value pm = _b.op(::Op::And, _b.op(::Op::Add, top, _b.c(rm)), _b.c(7));
+                    const Value fa = _b.fload(8, x87_slot(p0)), fb = _b.fload(8, x87_slot(pm));
+                    _b.fstore(8, x87_slot(p0), fb), _b.fstore(8, x87_slot(pm), fa);
+                    if (_b.wide) {
+                        const Value ia = _b.load(8, x87_i64_slot(p0)), ib = _b.load(8, x87_i64_slot(pm));
+                        _b.store(8, x87_i64_slot(p0), ib), _b.store(8, x87_i64_slot(pm), ia);
+                    } else {
+                        const Value a0 = _b.load(4, x87_i64_slot(p0)), a1 = _b.load(4, _b.at(x87_i64_slot(p0), 4));
+                        const Value b0 = _b.load(4, x87_i64_slot(pm)), b1 = _b.load(4, _b.at(x87_i64_slot(pm), 4));
+                        _b.store(4, x87_i64_slot(p0), b0), _b.store(4, _b.at(x87_i64_slot(p0), 4), b1);
+                        _b.store(4, x87_i64_slot(pm), a0), _b.store(4, _b.at(x87_i64_slot(pm), 4), a1);
+                    }
+                    const size_t mask_off = offsetof(JitState, x87) + offsetof(X87, i64_mask);
+                    const Value m = kept(1, mask_off);
+                    const Value b0 = _b.op(::Op::And, _b.op(::Op::ShrL, m, p0), _b.c(1));
+                    const Value bm = _b.op(::Op::And, _b.op(::Op::ShrL, m, pm), _b.c(1));
+                    const Value diff = _b.op(::Op::Xor, b0, bm);
+                    const Value swap_bits = _b.op(::Op::Or, _b.op(::Op::Shl, diff, p0), _b.op(::Op::Shl, diff, pm));
+                    keep(1, mask_off, _b.zext(_b.op(::Op::Xor, m, swap_bits), 1));
+                }
+            }
         } else {
             const uint32_t sub = r << 3 | rm;
             switch (sub) {
@@ -2501,11 +2608,16 @@ bool Lowering::plain_x87(const JitInsn& n) {
             const uint32_t s = (_env.x87_delta + rm) & 7u;
             const uint8_t bit = static_cast<uint8_t>(1u << s);
             _env.x87[s] = nullptr;
+            _env.x87_i64[s] = nullptr;
             _env.x87_dirty = static_cast<uint8_t>(_env.x87_dirty & ~bit);
+            _env.x87_i64_dirty = static_cast<uint8_t>(_env.x87_i64_dirty & ~bit);
+            _env.x87_i64_clear = static_cast<uint8_t>(_env.x87_i64_clear | bit);
             _env.x87_empty = static_cast<uint8_t>(_env.x87_empty | bit);
             _env.x87_valid = static_cast<uint8_t>(_env.x87_valid & ~bit);
         } else if (r == 2 || r == 3) {
-            x87_set(rm, x87_get(0));
+            const uint32_t s0 = _env.x87_delta & 7u;
+            if (_env.x87_i64[s0]) x87_set_i64(rm, _env.x87_i64[s0]);
+            else x87_set(rm, x87_get(0));
             if (r == 3) x87_pop();
         } else {
             x87_cmp(x87_get(0), x87_get(rm));
@@ -2533,7 +2645,7 @@ bool Lowering::plain_x87(const JitInsn& n) {
     case 0xDF:
         if (mem) {
             if (r == 0) x87_push(ld_i16());
-            else if (r == 5) x87_push(_b.itof(ld_int(8)));
+            else if (r == 5) x87_push_i64(ld_int(8));
             else fist(r == 7 ? 8u : 2u, r == 1 || r == 3 || r == 7, r == 1);
         } else if (r == 4) { // FNSTSW AX
             set_reg(kAx, 2, read_sw());
