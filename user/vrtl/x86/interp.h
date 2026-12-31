@@ -180,7 +180,7 @@ private:
     struct ShapeCache {
         bool valid = false;
         bool linux_user = false;
-        uint8_t mode = 0, stack = 0, cpl = 0, vga_planes = 0;
+        uint8_t mode = 0, stack = 0, cpl = 0, vga_view = 0;
         uint32_t map_gen = 0;
         uint64_t cr0_bits = 0, rflags_vm = 0, efer_lma = 0;
         abi::x86::VmSeg segs[6]{};

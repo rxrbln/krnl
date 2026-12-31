@@ -99,6 +99,22 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
         _b.bb = inside;
         va = _b.sum(offset, seg_base(seg));
     }
+    const bool known = va->op == ::Op::Const && is_const_direct32_ram(static_cast<uint32_t>(va->imm), bytes);
+    if (!(_shape.flat & JitShape::kPagesBehind) || known) return in_ranges(va, bytes, write, slow);
+    Block *const behind = _b.block(), *const join = _b.block();
+    const Value ram = in_ranges(va, bytes, write, behind);
+    _b.br(join);
+    _b.bb = behind;
+    const Value paged = in_pages(va, bytes, write, slow);
+    _b.br(join);
+    _b.bb = join;
+    const Value v = _b.f->newInst(::Op::Phi, IT_W, join);
+    addArg(v, ram), addArg(v, paged);
+    return _b.add(v);
+}
+
+// The host's address of RAM in the ranges that need no page, or by its page if there are none
+Value Lowering::in_ranges(Value va, uint32_t bytes, bool write, Block* slow) {
     if (_shape.mode == 4 && (_shape.direct & 3u) == 3u) {
         if (va->op == ::Op::Const && is_const_direct32_ram(static_cast<uint32_t>(va->imm), bytes)) {
             const uint32_t cva = static_cast<uint32_t>(va->imm);
@@ -185,6 +201,10 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
         }
         return _b.op(::Op::Add, _direct_ram, va);
     }
+    return in_pages(va, bytes, write, slow);
+}
+
+Value Lowering::in_pages(Value va, uint32_t bytes, bool write, Block* slow) {
     static_assert(sizeof(JitState::Line) == 16);
     const Value index = _b.op(::Op::And, _b.op(::Op::ShrL, va, _b.c(JitState::kPageShift - 4u)), _b.c((JitState::kLines - 1u) << 4));
     const Value line = _b.op(::Op::Add, _lines_base, index);

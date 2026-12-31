@@ -342,6 +342,9 @@ With planes the window at A0000h is taken out of the guest's memory (`kVmMapNone
 they keep using the VGA, which saves an exit for each pixel. Instructions that it does not know, or that fault, stay
 with the CPU.
 
+Translated code reaches the memory of mode 13h, CGA and text as it does all RAM, and that of VBE by the pages that it has used
+(`tests/vrtl/svgabench.asm` times these).
+
 A DOS program's accesses to the planes go from the interpreter's page straight to the VGA, and REP STOS and REP MOVS do a
 run of them within a page at once. `tests/vrtl/planebench.asm` times them: 64 million bytes take 0.3 s as a fill or copy
 and 1.0 s by single instructions of translated code, on the machine where memory takes less than 0.05 s. Translated code
@@ -515,6 +518,13 @@ scripts/test-vrtl.py --linux bzImage --bochs .../bin/bochs --bochs-cpu corei5_ly
 make ARCH=x86 INTERACTIVE=1 build/x86-pc-bios/krnl.elf build/x86/user/ext2_{vrtl,cat,cp,mkdir,sleep}.elf
 scripts/test-vrtl.py --arch x86                          # VM86
 scripts/test-vrtl.py --arch x86 --linux bzImage --bochs .../bin/bochs   # a Core Duo: VM86, and VT-x without EPT
+```
+
+Every other machine runs the DOS tests and programs of rivr's test suite for DOS and Windows (`make -C rivr` first):
+
+```
+make ARCH=ppc64 INTERACTIVE=1; make ARCH=ppc64 build/ppc64/user/ext2_{vrtl,cat,cp,mkdir,sleep}.elf
+scripts/test-vrtl.py --arch ppc64
 ```
 
 Bochs has to be configured with `--enable-x86-64 --enable-cpu-level=6 --enable-pci --enable-avx --enable-vmx=2

@@ -2698,7 +2698,7 @@ void Interpreter::set_shape() {
     const uint64_t rflags_vm = _g.rflags & kEflagsVm;
     const uint64_t efer_lma = _g.efer & kEferLma;
     const uint32_t map_gen = _machine.vm().map_generation();
-    const uint8_t vga_planes = (_machine.cpus() == 1 && _machine.vga().is_planes_view()) ? 1u : 0u;
+    const uint8_t vga_view = _machine.vga().vbe().mode() ? 2u : (_machine.cpus() == 1 && _machine.vga().is_planes_view()) ? 1u : 0u;
     uint8_t* const user_base = is_linux_user ? _machine.firmware()->user_host_base() : nullptr;
     const uint64_t user_size = is_linux_user ? _machine.firmware()->user_arena_size() : 0u;
     if (_shape_cache.valid &&
@@ -2706,7 +2706,7 @@ void Interpreter::set_shape() {
         _shape_cache.mode == _mode &&
         _shape_cache.stack == _stack &&
         _shape_cache.cpl == _cpl &&
-        _shape_cache.vga_planes == vga_planes &&
+        _shape_cache.vga_view == vga_view &&
         _shape_cache.map_gen == map_gen &&
         _shape_cache.cr0_bits == cr0_bits &&
         _shape_cache.rflags_vm == rflags_vm &&
@@ -2735,7 +2735,7 @@ void Interpreter::set_shape() {
         _shape_cache.mode = _mode;
         _shape_cache.stack = _stack;
         _shape_cache.cpl = _cpl;
-        _shape_cache.vga_planes = vga_planes;
+        _shape_cache.vga_view = vga_view;
         _shape_cache.map_gen = map_gen;
         _shape_cache.cr0_bits = cr0_bits;
         _shape_cache.rflags_vm = rflags_vm;
@@ -2816,7 +2816,10 @@ void Interpreter::set_shape() {
     _state.vga_direct = nullptr;
     if (!(_g.cr0 & kCr0Pg) && _machine.vm().ram_base() == 0) {
         const uint64_t low_ram = _machine.vm().ram_low_size();
-        const uint64_t limit = std::min<uint64_t>(low_ram, Vga::kWindow);
+        // The VGA's memory is plain too where it shows no planes and no bank: mode 13h, CGA and text
+        const uint64_t plain = std::min<uint64_t>(low_ram, Vga::kWindowEnd);
+        uint8_t* const shown = _machine.device(Vga::kWindow) ? nullptr : _machine.vm().at(0, plain);
+        const uint64_t limit = shown && shown == _machine.vm().ram_at(0, plain) ? plain : std::min<uint64_t>(low_ram, Vga::kWindow);
         uint8_t* const ram = limit >= 4 ? _machine.vm().ram_at(0, limit) : nullptr;
         if (ram && _machine.vm().at(0, limit) == ram) {
             _state.direct_ram = ram;
@@ -2837,10 +2840,12 @@ void Interpreter::set_shape() {
                 shape.direct |= 2u;
             }
         }
-        if (vga_planes) {
+        if (vga_view == 1) {
             _state.vga_direct = _machine.vga().direct();
             shape.direct |= 4u;
         }
+        // The linear memory of VBE and its window
+        if (vga_view == 2 && (shape.direct & 3u)) shape.flat |= JitShape::kPagesBehind;
     } else if ((_g.cr0 & kCr0Pg) && _mode == 4 && _machine.vm().ram_size() > 0) {
         (void)_jit.code_map(_machine.vm().ram_size());
     }

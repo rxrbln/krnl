@@ -97,7 +97,7 @@ public:
     uint64_t retrace(uint64_t now) const; // when the next one begins
     uint64_t retrace_edge(uint64_t now) const; // when vertical retrace bit 3 next flips
 
-    static constexpr uint32_t kWindow = 0xA0000, kPlane = 0x10000, kGlyph = 32;
+    static constexpr uint32_t kWindow = 0xA0000, kWindowEnd = 0xC0000, kPlane = 0x10000, kGlyph = 32;
     // What the guest finds at kWindow: RAM, either any or the planes' memory by chain 4; the planes; or a bank of the linear memory
     enum class View : uint8_t { kRam, kChained, kPlanes, kBank };
     View view() const;

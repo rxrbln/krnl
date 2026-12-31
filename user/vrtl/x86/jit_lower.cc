@@ -2245,7 +2245,8 @@ void Lowering::run() {
                         _vga_limit[li] = _b.load(4, _b.at(_vga_direct, static_cast<uint32_t>(offsetof(Vga::Direct, limit) + li * 4u)));
                 }
             }
-            if (!(_shape.direct & 17u)) _lines_base = _cc_jit ? _arg_base : kept(sizeof(uintptr_t), offsetof(JitState, lines));
+            if (_shape.flat & JitShape::kPagesBehind) _lines_base = kept(sizeof(uintptr_t), offsetof(JitState, lines));
+            else if (!(_shape.direct & 17u)) _lines_base = _cc_jit ? _arg_base : kept(sizeof(uintptr_t), offsetof(JitState, lines));
         }
     }
     if (!_fast_tier) {

@@ -15,6 +15,9 @@ org 0x100
         jne near fail
 %endmacro
 
+FILLED  equ 16000
+PASSES  equ 32
+
 start:
         mov sp, stack_end
         mov ax, 0xA000
@@ -134,6 +137,51 @@ start:
         mov ax, 0x40
         mov es, ax
         expect byte [es:0x84], 49
+
+        step 16                         ; loops that are translated, over all that the window shows
+        mov ax, 0x13
+        int 0x10
+        mov al, 0x11
+        call fill
+        call check
+        expect byte [fs:FILLED], 0
+        mov dx, 0x3C4
+        mov ax, 0x0604
+        out dx, ax
+        mov ax, 0x0202                  ; plane 1
+        out dx, ax
+        mov dx, 0x3CE
+        mov ax, 0x0104
+        out dx, ax
+        mov al, 0x22
+        call fill
+        call check
+        mov ax, 0x0004                  ; plane 0
+        out dx, ax
+        cmp byte [fs:0], 0x22
+        je near fail
+        mov ax, 0x4F02
+        mov bx, 0x101
+        int 0x10
+        mov dx, 1
+        call window
+        mov al, 0x33
+        call fill
+        mov dx, 2
+        call window
+        mov al, 0x44
+        call fill
+        call check
+        mov dx, 1
+        call window
+        mov al, 0x33
+        call check
+        expect byte [fs:FILLED], 0
+        mov ax, 0x13
+        int 0x10
+        mov al, 0x55
+        call fill
+        call check
 
         step 5                          ; VBE: each window shows its part of the memory
         push ds
@@ -262,7 +310,7 @@ start:
         mov fs, ax
         expect byte [fs:1], 0x77
         step 0
-        jmp short fail
+        jmp near fail
 
 direct: step 13                         ; a segment of 4 GiB, by protected mode
         xor eax, eax
@@ -286,6 +334,21 @@ direct: step 13                         ; a segment of 4 GiB, by protected mode
         expect byte [es:ebx + 0x30000], 3
         mov byte [es:ebx + 0x30001], 0x77
         expect byte [fs:1], 0x77
+        step 17                         ; the linear memory by a loop that is translated
+        mov dx, 2
+        call window
+        mov ax, 0x6666
+        mov bx, PASSES
+.pass:  mov edi, [address]
+        add edi, 0x20000
+        mov cx, FILLED / 2
+.next:  mov [es:edi], ax
+        add edi, 2
+        dec cx
+        jnz .next
+        dec bx
+        jnz .pass
+        call check
         step 0
 fail:
         mov ax, 3
@@ -296,6 +359,29 @@ fail:
         mov al, [failed]
         mov ah, 0x4C
         int 0x21
+
+fill:   mov bx, PASSES
+.pass:  xor di, di
+        mov cx, FILLED
+.next:  mov [fs:di], al
+        inc di
+        dec cx
+        jnz .next
+        dec bx
+        jnz .pass
+        ret
+
+check:  mov bx, PASSES
+.pass:  xor di, di
+        mov cx, FILLED
+.next:  cmp [fs:di], al
+        jne near fail
+        inc di
+        dec cx
+        jnz .next
+        dec bx
+        jnz .pass
+        ret
 
 window:
         mov ax, 0x4F05

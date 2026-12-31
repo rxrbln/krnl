@@ -7,6 +7,7 @@
 #include "abi/endian.h"
 #include "jit.h"
 #include "rir_builder.h"
+#include "vga.h"
 
 #include <vector>
 
@@ -146,8 +147,7 @@ private:
         if (_shape.mode != 4 || (_shape.direct & 3u) != 3u) return false;
         const uint64_t end = uint64_t{cva} + bytes;
         if (_region.high_end > 0x100000u && cva >= 0x100000u && end <= uint64_t{_region.high_end} + 3u) return true;
-        if (_region.direct_end && end <= uint64_t{_region.direct_end} + 3u) return true;
-        return false;
+        return _region.direct_end && end <= std::min(uint64_t{_region.direct_end} + 3u, uint64_t{Vga::kWindow}); // what is behind changes with the video mode
     }
     uint32_t helper(Helper h) {
         uint32_t& id = _helper_id[static_cast<size_t>(h)];
@@ -206,6 +206,8 @@ private:
 
     // Memory (jit_memory.cc); it comes first in each instruction, which can be left there.
     Value access(Seg seg, Value offset, uint32_t bytes, bool write, Block* slow); // the host's address
+    Value in_ranges(Value va, uint32_t bytes, bool write, Block* slow);
+    Value in_pages(Value va, uint32_t bytes, bool write, Block* slow);
     Value swapped(Value v, uint32_t bytes) { return abi::is_big_endian() && bytes > 1 ? _b.op(::Op::Bswap, v, int64_t{bytes} * 8) : v; }
     // Accesses of the guest's memory at an address of access(), which may be any
     template <typename Emit> Value at_any(uint32_t bytes, Value at, bool strict, Emit emit);
