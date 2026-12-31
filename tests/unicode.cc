@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // make test-unicode UNICODE_SOURCE=icu/source, of the version that lib/unicode/data/version.h names
 
+#include "unicode/case.h"
 #include "unicode/columns.h"
+#include "unicode/normalize.h"
 #include "unicode/sets.h"
 
 #include <algorithm>
@@ -383,6 +385,116 @@ static void test_long_runs() {
     }
 }
 
+static std::string normalized(utf8::Form form, const std::string& text) {
+    const Exact s(text);
+    std::string out;
+    utf8::normalize(form, s.p.get(), s.n, [&](const char* b, size_t n) { out.append(b, n); });
+    CHECK(utf8::is_normal(form, s.p.get(), s.n) == (out == text) && utf8::is_normal(form, out.data(), out.size()), "form %d of %s", int(form), text.c_str());
+    CHECK(utf8::normal_prefix(form, s.p.get(), s.n) <= s.n, "prefix");
+    return out;
+}
+
+static size_t test_normalization(const std::string& path) {
+    using utf8::Form;
+    std::ifstream in(path);
+    CHECK(in, "cannot read %s", path.c_str());
+    size_t count = 0;
+    std::set<uint32_t> listed;
+    bool single = false;
+    for (std::string line; std::getline(in, line);) {
+        if (line[0] == '@') single = line.rfind("@Part1", 0) == 0;
+        const Strings f = split(line.substr(0, line.find('#')), ';');
+        if (f.size() < 5) continue;
+        std::string c[5];
+        for (size_t i = 0; i < 5; ++i) c[i] = encoded(characters(f[i]));
+        if (single) listed.insert(characters(f[0])[0]);
+        for (size_t i = 0; i < 5; ++i) {
+            CHECK(normalized(Form::C, c[i]) == c[i < 3 ? 1 : 3] && normalized(Form::D, c[i]) == c[i < 3 ? 2 : 4], "%s, column %zu", line.c_str(), i);
+            CHECK(normalized(Form::KC, c[i]) == c[3] && normalized(Form::KD, c[i]) == c[4], "%s, column %zu", line.c_str(), i);
+        }
+        ++count;
+    }
+    CHECK(count > 20000, "%zu", count);
+    for (uint32_t c = 0; c < kCount; ++c) {
+        if (listed.count(c) || utf8::is_surrogate(c)) continue;
+        const std::string s = encoded({c});
+        for (Form form : {Form::C, Form::D, Form::KC, Form::KD}) CHECK(normalized(form, s) == s, "%x", c);
+    }
+    // Halves and damaged bytes stay, and separate what is around them
+    for (Form form : {Form::C, Form::D, Form::KC, Form::KD}) {
+        CHECK(normalized(form, "").empty() && normalized(form, "e\xFF\u0301") == "e\xFF\u0301" && normalized(form, "\xED\xA0\x80") == "\xED\xA0\x80", "damaged");
+        CHECK(normalized(form, "\xE1\u0323\u0307\xCC") == "\xE1\u0323\u0307\xCC" && normalized(form, "\xE1\u0307\u0323\xCC") == "\xE1\u0323\u0307\xCC", "damaged");
+    }
+    // Many marks in the wrong order, as one run
+    for (const char* unit : {"\u0301\u0323", "\u0301", "\u05B0\u0591\u0345\u0327", "\u1100\u1161\u11A8", "\uAC00\u11A8", "\u0344"}) {
+        std::string s = "e";
+        while (s.size() < 3000000) s += unit;
+        const std::string d = normalized(Form::D, s), c = normalized(Form::C, s);
+        CHECK(normalized(Form::C, d) == c && normalized(Form::D, c) == d && normalized(Form::KD, c) == d, "%s", unit);
+    }
+    return count;
+}
+
+template <class Map> static std::string mapped(const std::string& text, Map&& map) {
+    const Exact s(text);
+    std::string out;
+    map(s.p.get(), s.n, [&](const char* b, size_t n) { out.append(b, n); });
+    return out;
+}
+static std::string upper(const std::string& text, const char* tag = "") {
+    return mapped(text, [&](const char* s, size_t n, auto&& put) { utf8::upper(s, n, put, utf8::language(tag, std::string(tag).size())); });
+}
+static std::string lower(const std::string& text, const char* tag = "") {
+    return mapped(text, [&](const char* s, size_t n, auto&& put) { utf8::lower(s, n, put, utf8::language(tag, std::string(tag).size())); });
+}
+static std::string folded(const std::string& text) {
+    return mapped(text, [](const char* s, size_t n, auto&& put) { utf8::fold(s, n, put); });
+}
+
+static size_t test_case(const Database& db) {
+    std::map<uint32_t, uint32_t> folds;
+    utf8::each_fold([&](uint32_t c, uint32_t to) { CHECK(folds.emplace(c, to).second, "%x twice", c); });
+    size_t count = 0;
+    for (uint32_t c = 0; c < kCount; ++c) {
+        const auto want = [&](const std::string& key) { // the file leaves out what is as the simple mapping
+            std::string v = db.get(c, key.c_str());
+            if (v[0] == '<' && key.size() == 2) v = db.get(c, ("s" + key).c_str());
+            return v[0] == '<' ? Text{c} : characters(v);
+        };
+        uint32_t to[3];
+        const auto same = [&](size_t n, const char* key) { return Text(to, to + n) == want(key); };
+        CHECK(utf8::simple_upper(c) == want("suc")[0] && utf8::simple_lower(c) == want("slc")[0] && utf8::simple_title(c) == want("stc")[0], "%x", c);
+        CHECK(utf8::simple_fold(c) == want("scf")[0] && (folds.count(c) ? folds[c] : c) == want("scf")[0], "%x", c);
+        CHECK(same(utf8::full_upper(c, to), "uc") && same(utf8::full_lower(c, to), "lc") && same(utf8::full_title(c, to), "tc") && same(utf8::full_fold(c, to), "cf"), "%x", c);
+        if (utf8::is_surrogate(c)) continue;
+        const std::string s = encoded({c}), f = encoded(want("cf"));
+        CHECK(upper(s) == encoded(want("uc")) && lower(s) == encoded(want("lc")) && folded(s) == f, "%x", c);
+        CHECK(utf8::same_letters(s.data(), s.size(), f.data(), f.size()) && !utf8::same_letters(s.data(), s.size(), "?!", 2), "%x", c);
+        count += s != f;
+    }
+    CHECK(count > 1500, "%zu", count);
+    // SpecialCasing.txt: places and languages
+    const struct { const char *tag, *text, *lower, *upper; } cases[] = {
+        {"", "ΟΔΟΣ ΣΑΣ Σ Α.Σ. ΑΣ'Α 'Σ", "οδος σας σ α.ς. ασ'α 'σ", nullptr}, {"", "Straße ﬁ İI", "straße ﬁ i̇i", "STRASSE FI İI"}, {"", "a\xFFÉ\xED\xA0\x80Z", "a\xFFé\xED\xA0\x80z", "A\xFFÉ\xED\xA0\x80Z"},
+        {"tr", "Iİiı I\u0307 I\u0323\u0307 I\u0301\u0307", "ıiiı i i\u0323 ı\u0301\u0307", "IİİI I\u0307 I\u0323\u0307 I\u0301\u0307"}, {"AZ-latn", "Ii", "ıi", "Iİ"}, {"trv", "Ii", "ii", "II"},
+        {"lt-LT", "Ì Í Ĩ I\u0300 J\u0323\u0303 Į\u0301 IA", "i\u0307\u0300 i\u0307\u0301 i\u0307\u0303 i\u0307\u0300 j\u0307\u0323\u0303 į\u0307\u0301 ia", nullptr},
+        {"lt", "i\u0307\u0300 j\u0323\u0307 a\u0307 į\u0307", "i\u0307\u0300 j\u0323\u0307 a\u0307 į\u0307", "I\u0300 J\u0323 A\u0307 Į"},
+        {"el", "Άνθρωπος μαΐου ΐ ή ᾳ άυλος ἤ, ήτα", nullptr, "ΑΝΘΡΩΠΟΣ ΜΑΪΟΥ Ϊ Ή ΑΙ ΑΫΛΟΣ Ή, ΗΤΑ"}, {"", "ή ΐ", nullptr, "Ή Ι\u0308\u0301"}};
+    for (const auto& c : cases) {
+        CHECK(!c.lower || lower(c.text, c.tag) == c.lower, "%s: %s", c.text, lower(c.text, c.tag).c_str());
+        CHECK(!c.upper || upper(c.text, c.tag) == c.upper, "%s: %s", c.text, upper(c.text, c.tag).c_str());
+    }
+    CHECK(folded("ẞ ß SS ς Σ") == "ss ss ss σ σ" && utf8::same_letters("ẞa", 4, "SsA", 3) && !utf8::same_letters("ß", 2, "s", 1) && !utf8::same_letters("\xFF", 1, "\xFF", 1), "folding");
+    // Longer than what is gathered at once, and marks without end
+    for (const char* unit : {"Aé", "ß", "Σ", "Σ\u0301", "I\u0323", "ή\u0301", "\xFFx"})
+        for (const char* tag : {"", "tr", "lt", "el"}) {
+            std::string s, once;
+            while (s.size() < 1000000) s += unit;
+            CHECK(upper(s, tag).size() > 100000 && lower(s, tag).size() > 100000 && upper(upper(s, tag), tag).size() == upper(s, tag).size(), "%s", unit);
+        }
+    return count;
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) return printf("usage: %s ICU/source\n", argv[0]), 2;
     const std::string dir = std::string(argv[1]) + "/data/unidata";
@@ -394,5 +506,7 @@ int main(int argc, char** argv) {
     test_columns(db);
     test_long_runs();
     const size_t texts = test_graphemes(db, tests + "/GraphemeBreakTest.txt"), emoji = test_emoji(db, tests + "/emoji-test.txt");
+    printf("Case of %zu letters is right\n", test_case(db));
+    printf("Normalization of %zu lines is right\n", test_normalization(dir + "/NormalizationTest.txt"));
     printf("Graphemes of %zu texts and %zu sequences of Emoji are right\n", texts, emoji);
 }
