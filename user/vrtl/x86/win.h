@@ -705,6 +705,7 @@ private:
     uint32_t u32_adjust_window_rect(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_keyboard_type(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_system_metrics(Machine&, abi::x86::VmRegs&);
+    uint32_t u32_get_key_state(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_async_key_state(Machine&, abi::x86::VmRegs&);
     uint32_t u32_get_cursor_pos(Machine&, abi::x86::VmRegs&);
     uint32_t u32_set_cursor_pos(Machine&, abi::x86::VmRegs&);
@@ -1583,6 +1584,8 @@ private:
     static constexpr uint32_t kMouseQueue = 128;
     MouseRecord _mouse_records[kMouseQueue]{};
     uint32_t _mouse_sequence = 0;
+    // SetKeyboardState changes the message queue, never the physical keys.
+    uint8_t _physical_keys[256]{};
     uint8_t _key_state[256]{};
     struct KeyRecord { uint32_t offset, value, time; };
     static constexpr uint32_t kInputQueue = 128;

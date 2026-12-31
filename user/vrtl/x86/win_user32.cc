@@ -177,7 +177,13 @@ void Win::pump_window_events() {
                     _key_records[_key_sequence++ % kInputQueue] = {dik, val, now_ms};
                 }
             }
-            if (vk) _key_state[vk] = down ? 0x80u : 0x00u;
+            if (vk) {
+                uint8_t toggle = _key_state[vk] & 1u;
+                if (e.b == 1 && !_physical_keys[vk] && (vk == 0x14 || vk == 0x90 || vk == 0x91))
+                    toggle ^= 1u;
+                _physical_keys[vk] = down ? 0x80u : 0u;
+                _key_state[vk] = _physical_keys[vk] | toggle;
+            }
             const uint32_t key_hwnd = (_dlg_stack.empty() && _focus_hwnd && get_handle(_focus_hwnd, HandleKind::kWindow))
                                           ? _focus_hwnd : target_hwnd;
             if (key_hwnd && vk) {
@@ -232,9 +238,9 @@ void Win::pump_window_events() {
             const uint32_t mh = mouse_target(_cursor_x, _cursor_y, lx, ly);
             const uint32_t lp = (static_cast<uint32_t>(ly & 0xFFFF) << 16) | static_cast<uint32_t>(lx & 0xFFFF);
             uint32_t msg = 0;
-            if (e.a == 0) { msg = down ? kWmLButtonDown : kWmLButtonUp; _key_state[0x01] = down ? 0x80u : 0u; }
-            else if (e.a == 1) { msg = down ? kWmRButtonDown : kWmRButtonUp; _key_state[0x02] = down ? 0x80u : 0u; }
-            else if (e.a == 2) { _key_state[0x04] = down ? 0x80u : 0u; }
+            if (e.a == 0) { msg = down ? kWmLButtonDown : kWmLButtonUp; _key_state[0x01] = _physical_keys[0x01] = down ? 0x80u : 0u; }
+            else if (e.a == 1) { msg = down ? kWmRButtonDown : kWmRButtonUp; _key_state[0x02] = _physical_keys[0x02] = down ? 0x80u : 0u; }
+            else if (e.a == 2) { _key_state[0x04] = _physical_keys[0x04] = down ? 0x80u : 0u; }
             if (msg) _mouse_records[_mouse_sequence++ % kMouseQueue] = {12u + static_cast<uint32_t>(e.a), down ? 128u : 0u, now_ms};
             uint32_t mk = 0u;
             if (_key_state[0x01] & 0x80u) mk |= 0x0001u;
@@ -469,7 +475,7 @@ void Win::register_user32() {
     u("SetKeyboardState",    1, &Win::u32_set_keyboard_state);
     u("VkKeyScanA",          1, &Win::u32_vk_key_scan);
     u("GetKeyboardState",    1, &Win::u32_get_keyboard_state);
-    u("GetKeyState",         1, &Win::u32_get_async_key_state);
+    u("GetKeyState",         1, &Win::u32_get_key_state);
     u("GetCursorPos",        1, &Win::u32_get_cursor_pos);
     u("SetCursorPos",        2, &Win::u32_set_cursor_pos);
     u("ShowCursor",          1, &Win::u32_show_cursor);
@@ -1213,10 +1219,16 @@ uint32_t Win::u32_get_keyboard_state(Machine&, abi::x86::VmRegs& regs) {
     return 1;
 }
 
+uint32_t Win::u32_get_key_state(Machine&, abi::x86::VmRegs& regs) {
+    pump_window_events_throttled();
+    const uint8_t state = _key_state[arg(regs, 0) & 0xFFu];
+    return ((state & 0x80u) << 8) | (state & 1u);
+}
+
 uint32_t Win::u32_get_async_key_state(Machine&, abi::x86::VmRegs& regs) {
     pump_window_events_throttled();
     const uint32_t vk = arg(regs, 0) & 0xFFu;
-    return (_key_state[vk] & 0x80u) ? 0x8000u : 0u;
+    return (_physical_keys[vk] & 0x80u) ? 0x8000u : 0u;
 }
 
 uint32_t Win::u32_get_cursor_pos(Machine&, abi::x86::VmRegs& regs) {
