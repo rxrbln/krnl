@@ -1072,7 +1072,7 @@ ifeq ($(ARCH),riscv64)
 LDFLAGS  += --defsym=KRNL_BASE=$(KRNL_BASE)
 HAL_OBJS += $(BUILD_DIR)/hal/board.o
 
-$(BUILD_DIR)/hal/board.o: $(BOARD_DIR)/board.cc $(wildcard $(HAL_DIR)/*.h include/hal/*.h include/abi/*.h lib/unicode/*.h) $(I2C_PLATFORM_STAMP)
+$(BUILD_DIR)/hal/board.o: $(BOARD_DIR)/board.cc $(wildcard $(HAL_DIR)/*.h include/hal/*.h include/abi/*.h lib/unicode/*.h lib/unicode/data/*.h) $(I2C_PLATFORM_STAMP)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(I2C_PLATFORM_FLAGS) -c $< -o $@
 endif
@@ -1091,7 +1091,7 @@ endif
 ifeq ($(ARCH),ia64)
 HAL_OBJS += $(BUILD_DIR)/hal/efi.o $(BUILD_DIR)/hal/vti.o
 
-$(BUILD_DIR)/hal/efi.o: $(HAL_DIR)/efi.cc $(wildcard $(HAL_DIR)/*.h include/hal/*.h include/abi/*.h lib/unicode/*.h)
+$(BUILD_DIR)/hal/efi.o: $(HAL_DIR)/efi.cc $(wildcard $(HAL_DIR)/*.h include/hal/*.h include/abi/*.h lib/unicode/*.h lib/unicode/data/*.h)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -1684,7 +1684,7 @@ $(USER_DIR)/libusr_mem.o: user/libusr/mem.cc user/common/memops.h
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 
 HW_HDRS := $(wildcard include/hw/*.h)
-ABI_HDRS := $(wildcard include/abi/*.h lib/unicode/*.h include/usr/*.h) user/common/read_all.h user/common/cmdline.h
+ABI_HDRS := $(wildcard include/abi/*.h lib/unicode/*.h lib/unicode/data/*.h include/usr/*.h) user/common/read_all.h user/common/cmdline.h
 LIBC_HDRS := $(wildcard include/libc/*.h include/libc/*/*.h)
 
 $(USER_DIR)/libusr_alloc.o: user/libusr/alloc.cc user/common/tlsf.h user/common/session.h include/libc/setjmp.h include/usr/usr.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
@@ -5106,12 +5106,12 @@ $(KRNL_REV_STAMP): FORCE
 	@mkdir -p $(dir $@)
 	@echo '$(KRNL_VERSION)$(KRNL_CONFIG) $(KRNL_GIT_REV)' | cmp -s - $@ || echo '$(KRNL_VERSION)$(KRNL_CONFIG) $(KRNL_GIT_REV)' > $@
 
-$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc $(KRNL_REV_STAMP) $(wildcard $(HAL_DIR)/*.h $(HAL_DIR)/../common/*.h hal/$(ARCH)/$(PLATFORM)/*.h hal/$(ARCH)/common/*.h hal/common/*.h include/hw/*.h include/hal/*.h include/abi/*.h lib/unicode/*.h) $(USER_DIR)/.interactive_mode
+$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc $(KRNL_REV_STAMP) $(wildcard $(HAL_DIR)/*.h $(HAL_DIR)/../common/*.h hal/$(ARCH)/$(PLATFORM)/*.h hal/$(ARCH)/common/*.h hal/common/*.h include/hw/*.h include/hal/*.h include/abi/*.h lib/unicode/*.h lib/unicode/data/*.h) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(RIVR_SHELL_FLAGS) $(HAL_PLATFORM_FLAGS) -c $< -o $@
 
 # Platform-independent microkernel archive (built once per ISA).
-KERN_HDRS := $(HW_HDRS) $(wildcard kern/*.h include/hal/*.h include/abi/*.h lib/unicode/*.h include/crypto/*.h)
+KERN_HDRS := $(HW_HDRS) $(wildcard kern/*.h include/hal/*.h include/abi/*.h lib/unicode/*.h lib/unicode/data/*.h include/crypto/*.h)
 $(KERN_DIR)/mem.o: kern/mem.cc $(KERN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -5238,7 +5238,21 @@ test-input:
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -Iinclude -Iuser -Ihid scripts/test-input.cc -o build/test-input
 	@build/test-input
 
-test: test-access test-calendar test-input test-gl-lists test-glgears
+# UNICODE_SOURCE=icu/source: the unpacked ICU that lib/unicode/data is made from, for the tests against its files
+.PHONY: test-unicode
+test-unicode:
+	@mkdir -p build
+	python3 scripts/make-unicode.py --check $(addsuffix /data/unidata,$(UNICODE_SOURCE))
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude tests/utf8.cc -o build/test-utf8
+	@build/test-utf8
+ifneq ($(UNICODE_SOURCE),)
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -Ilib tests/unicode.cc -o build/test-unicode
+	@build/test-unicode $(UNICODE_SOURCE)
+else
+	@echo "Unicode data: not compared with its source, UNICODE_SOURCE is not set"
+endif
+
+test: test-access test-calendar test-input test-gl-lists test-glgears test-unicode
 	@bash scripts/test.sh
 
 clean:

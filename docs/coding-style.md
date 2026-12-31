@@ -84,8 +84,10 @@ and the tools of rivr. There is no locale and no other encoding to choose.
   code page 437 (`include/abi/cp437.h`) of FAT short names and VGA text. A name that such a volume cannot hold is an error (EINVAL), not a
   name with `?` in it. Names that HFS+ stores decomposed read composed.
 - Where a font has no glyph, U+FFFD is shown in the columns of the character.
+- `lib/unicode/properties.h` has the properties of characters, `sets.h` finds them by name. `scripts/make-unicode.py` makes `lib/unicode/data/`
+  from the files in ICU's source; nobody edits them by hand (`make test-unicode`).
 - Tables are generated: widths by `scripts/make-utf8-width.py`, compositions by `scripts/make-utf8-compose.py`, fonts by `scripts/make-fonts.py`.
-- Tests: `tests/utf8.cc` on the host, `scripts/test-utf8.py` in a guest. New tests of names and input include a name such as `Größe €`.
+- Tests: `make test-unicode UNICODE_SOURCE=icu/source` on the host, `scripts/test-utf8.py` in a guest. New tests of names and input include a name such as `Größe €`.
 
 ## Platform Drivers per Architecture
 Decided by the maintainer on 2026-12-24.

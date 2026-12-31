@@ -187,6 +187,23 @@ constexpr uint32_t take_wtf(const char*& p, const char* end) {
     return c;
 }
 
+// The first character of text that is not empty, of UTF-8 (WTF-8) or of one element for each character
+template <class Char> constexpr uint32_t take_any(const Char*& p, const Char* end) {
+    if constexpr (sizeof(Char) == 1) return take_wtf(p, end);
+    else return static_cast<uint32_t>(*p++);
+}
+
+// Where the last character begins, 0 without text; cuts what is not valid as take_wtf() does from the start
+constexpr size_t last_start(const char* s, size_t n) {
+    for (size_t k = 1; k <= n && k <= kMostBytes; ++k) {
+        if (is_tail(s[n - k])) continue;
+        const char* p = s + n - k;
+        take_wtf(p, s + n);
+        return p == s + n ? n - k : n - 1;
+    }
+    return n != 0 ? n - 1 : 0;
+}
+
 // The bytes before the first half, n if there is none
 constexpr size_t find_half(const char* s, size_t n) {
     for (size_t i = 0; i < n; ++i) {
