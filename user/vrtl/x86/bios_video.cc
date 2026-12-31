@@ -183,7 +183,7 @@ void Bios::scroll(uint8_t lines, uint8_t attribute, uint32_t top, uint32_t left,
                 if (dst) {
                     if (blank) {
                         const uint16_t fill = static_cast<uint16_t>(attribute << 8 | ' ');
-                        for (uint32_t k = 0; k < span; k += 2u) memcpy(dst + k, &fill, 2u);
+                        for (uint32_t k = 0; k < span; k += 2u) Vm::store(dst + k, fill);
                     } else if (uint8_t* const src = _vm.at(tbase + src_off, span)) {
                         memmove(dst, src, span);
                     }

@@ -240,9 +240,11 @@ int Program::run_windows(Vm& vm, Console& console, bool sound, int argc, char* c
 int Program::run_dos(Vm& vm, Console& console, const GuestSpec& spec, int argc, char* const* argv) {
     // Default DOS RAM to 32 MiB (plenty for DOS/DPMI and keeps 32-bit multi-context JIT chaining active).
     abi::VmCaps caps{};
-    const bool extended = software || !Vm::query(caps) || caps.backend == abi::kVmBackendNone || (caps.caps & (abi::kVmCapProtected32 | abi::kVmCapUser32));
+    // A 64-bit kernel without VT-x and SVM has only 32-bit ring 3: no real mode
+    const bool translated = software || !Vm::query(caps) || caps.backend == abi::kVmBackendNone || !(caps.caps & (abi::kVmCapRealMode | abi::kVmCapProtected32));
+    const bool extended = translated || (caps.caps & (abi::kVmCapProtected32 | abi::kVmCapUser32));
     const uint64_t dos_bytes = extended ? static_cast<uint64_t>(mib ? mib : 32ul) << 20 : kRealMemory;
-    if (!(software ? vm.create_software(dos_bytes, true) : vm.create(dos_bytes, true))) return 1;
+    if (!(translated ? vm.create_software(dos_bytes, true) : vm.create(dos_bytes, true))) return 1;
     PciBus none;
     Dos dos(vm, console);
     for (const char* disk : spec.disks)
