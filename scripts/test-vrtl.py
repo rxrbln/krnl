@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
-"""Run guests with vrtl on an INTERACTIVE=1 krnl in QEMU: a DOS program, and with SVM or VT-x also Linux and krnl.
+"""Run guests with vrtl on an INTERACTIVE=1 krnl in QEMU: DOS and Windows programs, and with SVM or VT-x also Linux and krnl.
 Bochs (--bochs) emulates VT-x if configured with --enable-x86-64 --enable-avx --enable-vmx=2; this needs GRUB's tools."""
 import argparse
 import json
 from contextlib import contextmanager
 from pathlib import Path
 import re
+import shlex
 import shutil
 import socket
 import struct
@@ -33,6 +34,8 @@ PUBLISHED = 8080  # port of krnl that leads to the guest
 PC = True  # the host is one: with a second disk
 PROTECTED = True  # the host has full hardware protected mode (SVM/VT-x), not VM86/User32 only
 CYLINDER = 16 * 63 * 512  # Bochs wants whole ones
+HOSTS = {"x86_64": "efi", "x86": "pc-bios", "riscv64": "qemu-virt", "aarch64": "qemu-virt"}  # with virtual machines
+PROGRAMS = {"dos": ("float", "fmt", "excess", "regex"), "windows": ("fmt", "excess", "stdfs", "stdproc")}  # of rivr's tests
 
 
 class Peer:
@@ -132,6 +135,20 @@ def test_dos(console, _peer):
     console.run("vrtl --disk DISK.IMG DISKTEST.COM")
     if step := console.status():
         raise RuntimeError(f"Step {step} of DISKTEST failed")
+    console.run("cd /")
+
+
+def test_programs(console, _peer):
+    """rivr's own test programs for DOS and Windows, with the output that they have there"""
+    for system, names in PROGRAMS.items():
+        console.run(f"cd /{system}; mkdir tmp")
+        for name in names:
+            console.run(f"vrtl {name.upper()}.EXE > {name}.out", 600)
+            if status := console.status():
+                raise RuntimeError(f"{name} for {system} ended with {status}")
+            expected, output = (console.command(f"cat {name}.{kind}", 30)[0].replace(b"\r", b"") for kind in ("exp", "out"))
+            if output.split(b"\n")[1:] != expected.split(b"\n")[1:]:  # the command itself is in the first line
+                raise RuntimeError(f"Wrong output of {name} for {system}: {output.decode(errors='replace')}")
     console.run("cd /")
 
 
@@ -416,6 +433,10 @@ def qemu(kernel, disk, options, forward):
                 "-serial", "stdio", "-monitor", "none", "-no-reboot", "-global", "virtio-mmio.force-legacy=false",
                 "-drive", f"file={disk},format=raw,if=none,id=hd0", "-device", "virtio-blk-device,drive=hd0",
                 "-netdev", net, "-device", "virtio-net-device,netdev=net0", "-kernel", kernel, "-append", "root=/dev/blk0"]
+    elif options.arch not in HOSTS:  # as `make run` starts it
+        lines = subprocess.run(["make", "-n", f"ARCH={options.arch}", "INTERACTIVE=1", f"DISK_IMG={disk}", "run"], capture_output=True, text=True).stdout
+        line = next(line for line in lines.splitlines() if line.lstrip().startswith("qemu-system"))
+        args = [arg.replace("root=/dev/blk0p2", "root=/dev/blk0") for arg in shlex.split(line)]
     else:
         args = ["qemu-system-x86_64", "-accel", options.accel, "-cpu", options.cpu, "-smp", "4", "-m", "512M", "-display", "none",
                 "-serial", "stdio", "-monitor", "none", "-no-reboot",
@@ -476,30 +497,45 @@ def make_disk(path, contents, size):
     subprocess.run([shutil.which("mke2fs") or "/sbin/mke2fs", "-q", "-t", "ext2", "-F", "-d", contents, path], check=True)
 
 
+def build_programs(root):
+    """PROGRAMS, compiled by the rivr of the source tree"""
+    tests = Path("rivr/tests")
+    for system, names in PROGRAMS.items():
+        target = f"i386-{system}"
+        for name in names:
+            flags = re.search(r"^// flags: *(.*)$", (tests / f"{name}.rv").read_text(), re.M)
+            subprocess.run(["build/rivr", "--target", target, "-O2", *(flags[1].split() if flags else []), f"lib/sys/{target}.rv", "lib/std.rv",
+                            f"tests/{name}.rv", "-o", root / system / f"{name.upper()}.EXE"], check=True, cwd="rivr")
+            expected = (tests / f"{name}.{kind}expect" for kind in (f"{target}.", "i386.", ""))
+            shutil.copyfile(next(path for path in expected if path.exists()), root / system / f"{name}.exp")
+
+
 def test(options, directory):
     arch = options.arch
     global PC, PROTECTED
-    pc = PC = arch not in ("riscv64", "aarch64")
-    protected = PROTECTED = arch != "x86" or options.bochs
-    build = Path("build") / {"x86_64": "x86_64-efi", "x86": "x86-pc-bios", "riscv64": "riscv64-qemu-virt", "aarch64": "aarch64-qemu-virt"}[arch]
+    pc = PC = arch in ("x86", "x86_64")
+    protected = arch in HOSTS and (arch != "x86" or options.bochs)
+    PROTECTED = pc and protected
     root = directory / "root"
     (root / "bin").mkdir(parents=True)
     for tool in ("vrtl", "cat", "cp", "mkdir", "sleep"):
         shutil.copy(Path("build") / arch / f"user/ext2_{tool}.elf", root / "bin" / tool)
     (root / "guest.txt").write_bytes(DISK_TEXT + b"\n")
-    if pc:
-        (root / "hello.com").write_bytes(HELLO_COM)
-        (root / "tail.com").write_bytes(TAIL_COM)
-        (root / "echo.com").write_bytes(ECHO_COM)
-        (root / "dos").mkdir()
-        for name, define in (("DOSTEST.EXE", []), ("child.com", ["-DCHILD"])):
-            subprocess.run(["nasm", "-f", "bin", *define, "-o", root / "dos" / name, "tests/vrtl/dostest.asm"], check=True)
-        (root / "dos/DISK.IMG").write_bytes(b"".join(struct.pack("<I", n).ljust(512, b"\0") for n in range(4096)))
-        for name in ("vidtest", "emstest", "xmstest", "termtest", "nametest", "disktest", "dpmi16", "gatetest", "realgp", "pm16test", "segcache"):
-            subprocess.run(["nasm", "-f", "bin", "-o", root / f"dos/{name.upper()}.COM", f"tests/vrtl/{name}.asm"], check=True)
-        subprocess.run(["nasm", "-f", "bin", "-o", root / "dos/MOUSETST.COM", "tests/vrtl/mousetest.asm"], check=True)
-    kernel = build / ("krnl.bzImage" if arch == "x86_64" else "krnl.elf")
-    tests = [test_interface, test_dos] if pc else [test_interface]
+    (root / "hello.com").write_bytes(HELLO_COM)
+    (root / "tail.com").write_bytes(TAIL_COM)
+    (root / "echo.com").write_bytes(ECHO_COM)
+    (root / "dos").mkdir()
+    (root / "windows").mkdir()
+    for name, define in (("DOSTEST.EXE", []), ("child.com", ["-DCHILD"])):
+        subprocess.run(["nasm", "-f", "bin", *define, "-o", root / "dos" / name, "tests/vrtl/dostest.asm"], check=True)
+    (root / "dos/DISK.IMG").write_bytes(b"".join(struct.pack("<I", n).ljust(512, b"\0") for n in range(4096)))
+    for name in ("vidtest", "emstest", "xmstest", "termtest", "nametest", "disktest", "dpmi16", "gatetest", "realgp",
+                 "pm16test", "segcache"):
+        subprocess.run(["nasm", "-f", "bin", "-o", root / f"dos/{name.upper()}.COM", f"tests/vrtl/{name}.asm"], check=True)
+    subprocess.run(["nasm", "-f", "bin", "-o", root / "dos/MOUSETST.COM", "tests/vrtl/mousetest.asm"], check=True)
+    build_programs(root)
+    kernel = Path("build") / f"{arch}-{HOSTS.get(arch)}" / ("krnl.bzImage" if arch == "x86_64" else "krnl.elf")
+    tests = [test_interface, test_dos, test_programs] if arch in HOSTS else [test_dos, test_programs]
     if arch == "x86_64" and not options.bochs and options.only in (None, "xsave"):
         obj = directory / "xsave.o"
         subprocess.run(["nasm", "-f", "elf32", "tests/vrtl/xsave.asm", "-o", obj], check=True)
@@ -550,12 +586,12 @@ def test(options, directory):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arch", choices=("x86", "x86_64", "riscv64", "aarch64"), default="x86_64",
-                        help="x86 tests the VM86 backend, with --bochs also VT-x; riscv64 the H extension and aarch64 EL2 as QEMU emulates them")
+    parser.add_argument("--arch", choices=(*HOSTS, "alpha", "arm", "hppa", "mips", "mipsel", "ppc", "ppc64", "ppc64le", "riscv32", "sparc", "sparc64"), default="x86_64",
+                        help="x86 tests the VM86 backend, with --bochs also VT-x; riscv64 the H extension and aarch64 EL2 as QEMU emulates them; the others run x86 programs only")
     parser.add_argument("--linux", help="also start this 32-bit Linux bzImage, built with tests/vrtl/init.c as its /init")
     parser.add_argument("--linux64", help="also start this 64-bit one of the architecture with several CPUs")
     parser.add_argument("--image", help="also run programs of this container image, a directory with Alpine Linux")
-    parser.add_argument("--only", choices=("interface", "xsave", "dos", "undefined", "linux", "smp", "share", "container", "krnl", "bridge", "screen"), help="run one of the tests")
+    parser.add_argument("--only", choices=("interface", "xsave", "dos", "programs", "undefined", "linux", "smp", "share", "container", "krnl", "bridge", "screen"), help="run one of the tests")
     parser.add_argument("--accel", default="kvm")
     parser.add_argument("--cpu", help="QEMU's CPU model: host by default, for aarch64 cortex-a57")
     parser.add_argument("--gic", choices=("2", "3"), default="2", help="aarch64: the version of the host's GIC, and so of the guests'")
