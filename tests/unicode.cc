@@ -6,7 +6,9 @@
 #include "unicode/case.h"
 #include "unicode/columns.h"
 #include "unicode/normalize.h"
+#include "unicode/segments.h"
 #include "unicode/sets.h"
+#include "unicode/text.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -435,6 +437,78 @@ static size_t test_normalization(const std::string& path) {
     return count;
 }
 
+static std::string joined(const std::vector<size_t>& v) {
+    std::string s;
+    for (size_t x : v) s += std::to_string(x) + " ";
+    return s;
+}
+
+template <class Next> static std::vector<size_t> ends_by(const std::string& text, Next&& next) {
+    const Exact s(text);
+    std::vector<size_t> ends;
+    for (size_t at = 0; at < s.n;) {
+        const size_t to = next(s.p.get(), s.n, at);
+        CHECK(to > at && to <= s.n, "%zu behind %zu", to, at);
+        ends.push_back(at = to);
+    }
+    return ends;
+}
+static std::vector<size_t> words(const std::string& s) {
+    return ends_by(s, [](const char* p, size_t n, size_t at) { return utf8::next_word(p, n, at).to; });
+}
+static std::vector<size_t> sentences(const std::string& s) { return ends_by(s, utf8::next_sentence); }
+static std::vector<size_t> lines_of(const std::string& text) {
+    const Exact s(text);
+    std::vector<size_t> ends;
+    for (utf8::LineBreaks b(s.p.get(), s.n); b.next();) ends.push_back(b.at());
+    return ends;
+}
+
+template <class Ends> static size_t test_ends(const std::string& path, Ends&& ends) {
+    return each_text(path, [&](const Text& text, const std::vector<size_t>& at) {
+        const std::string s = encoded(text);
+        std::vector<size_t> want;
+        for (size_t i : at) want.push_back(encoded(Text(text.begin(), text.begin() + long(i))).size());
+        const std::vector<size_t> have = ends(s);
+        CHECK(have == want, "%s: %s and not %s", s.c_str(), joined(have).c_str(), joined(want).c_str());
+    });
+}
+
+static size_t test_segments(const std::string& tests) {
+    const size_t w = test_ends(tests + "/WordBreakTest.txt", words), s = test_ends(tests + "/SentenceBreakTest.txt", sentences);
+    const size_t l = test_ends(tests + "/LineBreakTest.txt", lines_of);
+    CHECK(w > 1500 && s > 400 && l > 15000, "%zu words, %zu sentences, %zu lines", w, s, l);
+    CHECK(words("").empty() && sentences("").empty() && lines_of("").empty(), "empty");
+
+    const std::string text = "Don't stop, \u201Cété\u201D 3.14 漢字 😀!";
+    std::string letters;
+    for (size_t at = 0; at < text.size();) {
+        const utf8::Word word = utf8::next_word(text.data(), text.size(), at);
+        if (word.letters) letters += text.substr(word.from, word.to - word.from) + "|";
+        for (at = word.from; at < word.to; ++at) {
+            const utf8::Word same = utf8::word_at(text.data(), text.size(), at);
+            CHECK(same.from == word.from && same.to == word.to && same.letters == word.letters, "%zu", at);
+        }
+    }
+    CHECK(letters == "Don't|stop|été|3.14|漢|字|", "%s", letters.c_str());
+    CHECK(utf8::word_at(text.data(), text.size(), text.size()).from == text.size() - 1 && utf8::word_at("", 0, 3).to == 0, "at the end");
+
+    const std::string two = "one two\r\n\nthree\n";
+    std::string musts;
+    for (utf8::LineBreaks b(two.data(), two.size()); b.next();) musts += std::to_string(b.at()) + (b.must() ? "! " : " ");
+    CHECK(musts == "4 9! 10! 16! ", "%s", musts.c_str());
+
+    // Whatever the bytes are, all of them are gone over, and long runs take no longer than others
+    const char* units[] = {"\u0301", "\u200D", "a:\u0301", "\u05D0\"", "1,", "a.", "a. (", "a. 1", ") ", "\xFF", "\xED\xA0\x80", "\U0001F1E9", "\u00AB ", "漢\u201C", "\r\n", "- ", "A"};
+    for (const char* unit : units)
+        for (const char* first : {"", "a", "a. ", "1", "\u05D0"}) {
+            std::string run = first;
+            while (run.size() < 1000000) run += unit;
+            for (const auto& ends : {words(run), sentences(run), lines_of(run)}) CHECK(ends.back() == run.size(), "%s", unit);
+        }
+    return w + s + l;
+}
+
 template <class Map> static std::string mapped(const std::string& text, Map&& map) {
     const Exact s(text);
     std::string out;
@@ -485,6 +559,10 @@ static size_t test_case(const Database& db) {
         CHECK(!c.upper || upper(c.text, c.tag) == c.upper, "%s: %s", c.text, upper(c.text, c.tag).c_str());
     }
     CHECK(folded("ẞ ß SS ς Σ") == "ss ss ss σ σ" && utf8::same_letters("ẞa", 4, "SsA", 3) && !utf8::same_letters("ß", 2, "s", 1) && !utf8::same_letters("\xFF", 1, "\xFF", 1), "folding");
+    const auto titled = [](const std::string& text, const char* tag = "") {
+        return mapped(text, [&](const char* s, size_t n, auto&& put) { utf8::capitalize(s, n, put, utf8::language(tag, std::string(tag).size())); });
+    };
+    CHECK(titled("don't \"stop\" été-ǆa ßa ŉa ﬁn 1st iI \xFFé აბ") == "Don't \"Stop\" Été-ǅa Ssa ʼNa Fin 1st II \xFFÉ აბ" && titled("ii", "tr") == "İi", "capitalize");
     // Longer than what is gathered at once, and marks without end
     for (const char* unit : {"Aé", "ß", "Σ", "Σ\u0301", "I\u0323", "ή\u0301", "\xFFx"})
         for (const char* tag : {"", "tr", "lt", "el"}) {
@@ -493,6 +571,30 @@ static size_t test_case(const Database& db) {
             CHECK(upper(s, tag).size() > 100000 && lower(s, tag).size() > 100000 && upper(upper(s, tag), tag).size() == upper(s, tag).size(), "%s", unit);
         }
     return count;
+}
+
+static void test_text() {
+    const std::string text = "aß\xED\xA0\x80Σ😀\xFFİ é ﬁx";
+    CHECK(utf8::to_upper("ßi") == "SSI" && utf8::to_lower("IΣ", utf8::Language::Turkish) == "ıς" && utf8::capitalized("ab ßa") == "Ab Ssa", "case");
+    CHECK(utf8::normalized("e\u0301") == "é" && utf8::normalized("ﬁ", utf8::Form::KD) == "fi", "normalized");
+    CHECK(utf8::well_formed(text) == "aß\uFFFDΣ😀\uFFFDİ é ﬁx" && utf8::well_formed("é") == "é", "well formed");
+    std::vector<size_t> places;
+    const std::string f = utf8::folded(text, places);
+    CHECK(f == utf8::folded(text) && places.size() == f.size() + 1 && places.back() == text.size(), "%s", f.c_str());
+    CHECK(places[f.find("ss")] == 1 && places[f.find("ss") + 1] == 1 && places[f.find("fi") + 1] == text.find("ﬁ") && places[f.find('x')] == text.find('x'), "places");
+
+    const std::string whole = "aß\xED\xA0\x80Σ😀é"; // offsets are exact only without damage
+    std::u16string units;
+    utf8::Units u(whole.data(), whole.size());
+    for (uint32_t c; (c = u.next()) != utf8::Units::kEnd;) units += char16_t(c);
+    for (size_t from = 0; from <= units.size() + 1; ++from)
+        for (size_t to = 0; to <= units.size() + 1; ++to) {
+            const std::string s = utf8::slice_units(whole, from, to);
+            std::u16string have;
+            utf8::Units v(s.data(), s.size());
+            for (uint32_t c; (c = v.next()) != utf8::Units::kEnd;) have += char16_t(c);
+            CHECK(have == (from < to && from < units.size() ? units.substr(from, to - from) : u""), "%zu to %zu", from, to);
+        }
 }
 
 int main(int argc, char** argv) {
@@ -505,7 +607,9 @@ int main(int argc, char** argv) {
     const std::string tests = std::string(argv[1]) + "/test/testdata";
     test_columns(db);
     test_long_runs();
+    test_text();
     const size_t texts = test_graphemes(db, tests + "/GraphemeBreakTest.txt"), emoji = test_emoji(db, tests + "/emoji-test.txt");
+    printf("Words, sentences and lines of %zu texts are right\n", test_segments(tests));
     printf("Case of %zu letters is right\n", test_case(db));
     printf("Normalization of %zu lines is right\n", test_normalization(dir + "/NormalizationTest.txt"));
     printf("Graphemes of %zu texts and %zu sequences of Emoji are right\n", texts, emoji);
