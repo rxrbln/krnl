@@ -324,7 +324,9 @@ on every backend. A service that has to wait goes back into its stub to `HLT`, s
   - **VGA** (`vga*.cc`): all modes of INT 10h, 00h to 07h and 0Dh to 13h. The picture follows the registers, so modes that
     programs make themselves work, too: mode X in its sizes, split screens, panning, 200, 350 and 400 lines of text with
     up to 50 rows, two fonts, underlined characters. The retrace bits come at the rate that the registers give (60 or
-    70 Hz). Changes of registers within a frame do not show: a picture is drawn from one state.
+    70 Hz). Colors that a program changes more than once per frame show on the lines where it changes them (bars, skies,
+    a status line with a palette of its own); it sees each line go by, also where the host runs it too late. Changes of
+    the other registers within a frame do not show.
   - **VBE 2.0** (`vbe.cc`, `bios_vbe.cc`): 8, 15, 16, 24 and 32 bits per pixel from 320x200 to 1280x1024, 16 colors with
     planes, and text with 132 columns or 60 rows. The 8 MiB of memory are at an address of their own (`PhysBasePtr`) and,
     64 KiB at a time, at A0000h. Both are mapped into the guest (`Vm::show`), so accesses do not exit. Protected mode can

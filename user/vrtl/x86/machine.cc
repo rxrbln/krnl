@@ -522,7 +522,7 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v, uint64
             }
         }
     }
-    if (vga_status_in && _firmware && !_apic) {
+    if (vga_status_in && _firmware && !_apic && !_vga.colors_by_line()) {
         // Vertical-retrace spin-wait relief: once hblank (bit 0) has toggled both 0 and 1 while vblank (bit 3)
         // stayed constant, the guest is waiting for vblank, not hblank. Sleep/yield so snd-srv & gpu-srv run freely.
         const bool retrace = (v & kVgaStatusRetrace) != 0u, blank = (v & kVgaStatusBlank) != 0u;

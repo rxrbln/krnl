@@ -36,34 +36,29 @@ uint32_t Vga::base() const {
 
 uint32_t Vga::shift() const { return _crtc[kVgaCrtcUnderline] & kVgaCrtcDwords ? 2 : _crtc[kVgaCrtcMode] & kVgaCrtcBytes ? 0 : 1; }
 
-// Row y of the picture has step lines of the screen, and a row of memory scans of those after doubling. Below the split
-// the screen starts again at address 0.
-Vga::Row Vga::row(uint32_t y, uint32_t step, uint32_t scans) const {
-    const uint32_t compare = _crtc[kVgaCrtcCompare] | (_crtc[kVgaCrtcOverflow] & 0x10u) << 4 | (_crtc[kVgaCrtcMaxScan] & 0x40u) << 3, line = y * step;
+// The row of memory has scans lines of the screen after doubling. Below the split the screen starts again at address 0.
+Vga::Row Vga::row(uint32_t line, uint32_t step, uint32_t scans) const {
+    const uint32_t compare = split_line();
     const bool split = line > compare;
-    const uint32_t n = split ? (line - compare - 1u) / step : y + (_latched_preset & 0x1Fu) % scans;
+    const uint32_t n = split ? (line - compare - 1u) / step : line / step + (_latched_preset & 0x1Fu) % scans;
     const bool pans = !split || !(_attr[kVgaAttrMode] & kVgaAttrPanTop);
     return {(split ? 0 : _latched_start) + (pans ? (_latched_preset >> 5 & 3u) : 0) + n / scans * _crtc[kVgaCrtcOffset] * 2u, n % scans, pans ? _latched_pan & 15u : 0};
 }
 
+uint32_t Vga::split_line() const { return _crtc[kVgaCrtcCompare] | (_crtc[kVgaCrtcOverflow] & 0x10u) << 4 | (_crtc[kVgaCrtcMaxScan] & 0x40u) << 3; }
+
 // The CGA's memory: even and odd lines apart, two pixels or one in a bit pair
-void Vga::render_cga(Vm& vm, Picture& p) const {
+void Vga::render_cga(Vm& vm, Picture& p, uint32_t y0, uint32_t y1) const {
     const uint32_t bits = _gc[kVgaGcMode] & kVgaGcShift2 ? 2 : 1, each = 8 / bits, s = shift();
-    p.width = (_crtc[kVgaCrtcColumns] + 1u) * 8u, p.sy = doubled(), p.height = lines() / p.sy;
-    p.pixels.resize(size_t{p.width} * p.height);
-    uint32_t colors[4], *to = p.pixels.data();
+    uint32_t colors[4], *to = p.pixels.data() + size_t{y0} * p.width;
     for (uint32_t i = 0; i < 4; ++i) colors[i] = palette(i);
     const uint8_t* const mem = vm.at(base(), 0x4000u);
-    if (!mem) {
-        p.pixels.assign(p.pixels.size(), colors[0]);
-        return;
-    }
-    const uint32_t sc = scans(), mask = (1u << bits) - 1u;
-    for (uint32_t y = 0; y < p.height; ++y) {
-        const Row r = row(y, p.sy, sc);
-        const uint8_t* const bank = mem + (r.scan & 1u) * 0x2000u;
+    const uint32_t mask = (1u << bits) - 1u;
+    for (uint32_t y = y0; y < y1; ++y) {
+        const Row r = row(y * p.sy, doubled(), scans());
+        const uint8_t* const bank = mem ? mem + (r.scan & 1u) * 0x2000u : nullptr;
         for (uint32_t x = 0; x < p.width; ++x) {
-            const uint8_t b = bank[(((r.address + x / 8u) << s) + x % 8u / each) & 0x1FFFu];
+            const uint8_t b = bank ? bank[(((r.address + x / 8u) << s) + x % 8u / each) & 0x1FFFu] : 0;
             *to++ = colors[b >> (8u - bits - x % each * bits) & mask];
         }
     }
@@ -85,57 +80,63 @@ constexpr struct ByteSpreadTable {
 
 } // namespace
 
-void Vga::render_16(Picture& p, uint64_t dirty_bands) const {
-    const uint32_t w = (_crtc[kVgaCrtcColumns] + 1u) * 8u, sy = doubled() * scans(), h = lines() / sy;
-    const size_t npix = size_t{w} * h;
-    if (p.width != w || p.height != h || p.format != abi::Fmt2d::kXrgb8888 || p.pixels.size() != npix) dirty_bands = ~0ull;
-    p.width = w, p.sy = sy, p.height = h;
-    if (p.pixels.size() != npix) p.pixels.resize(npix);
-    if (!h) return;
+void Vga::render_16(Picture& p, uint32_t y0, uint32_t y1) const {
+    const uint32_t w = p.width, each = doubled() * scans(); // lines of a row of memory
     uint32_t colors[16];
     for (uint32_t i = 0; i < 16; ++i) colors[i] = palette(i);
     const uint32_t s = shift(), cmask = static_cast<uint32_t>(_cells.size()) - 1u;
     const uint32_t* const cell_data = _cells.data();
-    const uint32_t compare = _crtc[kVgaCrtcCompare] | (_crtc[kVgaCrtcOverflow] & 0x10u) << 4 | (_crtc[kVgaCrtcMaxScan] & 0x40u) << 3;
-    const uint32_t step = p.sy, pitch = static_cast<uint32_t>(_crtc[kVgaCrtcOffset]) * 2u;
+    const uint32_t compare = split_line();
+    const uint32_t pitch = static_cast<uint32_t>(_crtc[kVgaCrtcOffset]) * 2u;
     const uint32_t byte_pan = static_cast<uint32_t>(_latched_preset >> 5 & 3u);
     const uint32_t top_pan = _latched_pan & 7u;
     const bool split_pans = !(_attr[kVgaAttrMode] & kVgaAttrPanTop);
-    const bool may_split = (h - 1u) * step > compare;
-    const uint32_t band_h = (h + 63u) >> 6;
-    auto render_rows = [&](uint32_t y0, uint32_t y1) {
-        uint32_t* to = p.pixels.data() + size_t{y0} * w;
-        uint32_t top_addr = _latched_start + byte_pan + y0 * pitch;
-        for (uint32_t y = y0; y < y1; ++y, top_addr += pitch) {
-            uint32_t addr = top_addr, pan = top_pan;
-            if (may_split) {
-                const uint32_t line = y * step;
-                if (line > compare) {
-                    const uint32_t n = (line - compare - 1u) / step;
-                    addr = (split_pans ? byte_pan : 0u) + n * pitch;
-                    pan = split_pans ? top_pan : 0u;
+    uint32_t* to = p.pixels.data() + size_t{y0} * w;
+    for (uint32_t y = y0; y < y1; ++y) {
+        const uint32_t line = y * p.sy;
+        uint32_t addr = _latched_start + byte_pan + line / each * pitch, pan = top_pan;
+        if (line > compare) {
+            addr = (split_pans ? byte_pan : 0u) + (line - compare - 1u) / each * pitch;
+            pan = split_pans ? top_pan : 0u;
+        }
+        uint32_t col = 0, rem = w;
+        if (pan) {
+            const uint32_t cell = cell_data[(addr << s) & cmask];
+            const uint32_t idx = kByteSpread.v[cell & 0xFFu] | (kByteSpread.v[(cell >> 8) & 0xFFu] << 1) |
+                                 (kByteSpread.v[(cell >> 16) & 0xFFu] << 2) | (kByteSpread.v[cell >> 24] << 3);
+            const uint32_t lead = 8u - pan < rem ? 8u - pan : rem;
+            for (uint32_t b = pan; b < pan + lead; ++b)
+                *to++ = colors[(idx >> ((7u - b) * 4u)) & 15u];
+            rem -= lead, col = 1u;
+        }
+        const uint32_t n8 = rem >> 3;
+        if (s == 0 && n8 <= _cells.size() - ((addr + col) & cmask)) {
+            const uint32_t* const src = cell_data + ((addr + col) & cmask);
+            const uint32_t c0 = colors[0];
+            for (uint32_t k = 0; k < n8; ++k, to += 8u) {
+                const uint32_t cell = src[k];
+                if (cell == 0u) {
+                    to[0] = to[1] = to[2] = to[3] = to[4] = to[5] = to[6] = to[7] = c0;
+                    continue;
                 }
-            }
-            uint32_t col = 0, rem = w;
-            if (pan) {
-                const uint32_t cell = cell_data[(addr << s) & cmask];
                 const uint32_t idx = kByteSpread.v[cell & 0xFFu] | (kByteSpread.v[(cell >> 8) & 0xFFu] << 1) |
                                      (kByteSpread.v[(cell >> 16) & 0xFFu] << 2) | (kByteSpread.v[cell >> 24] << 3);
-                const uint32_t lead = 8u - pan < rem ? 8u - pan : rem;
-                for (uint32_t b = pan; b < pan + lead; ++b)
-                    *to++ = colors[(idx >> ((7u - b) * 4u)) & 15u];
-                rem -= lead, col = 1u;
+                to[0] = colors[idx >> 28];
+                to[1] = colors[(idx >> 24) & 15u];
+                to[2] = colors[(idx >> 20) & 15u];
+                to[3] = colors[(idx >> 16) & 15u];
+                to[4] = colors[(idx >> 12) & 15u];
+                to[5] = colors[(idx >> 8) & 15u];
+                to[6] = colors[(idx >> 4) & 15u];
+                to[7] = colors[idx & 15u];
             }
-            const uint32_t n8 = rem >> 3;
-            if (s == 0 && n8 <= _cells.size() - ((addr + col) & cmask)) {
-                const uint32_t* const src = cell_data + ((addr + col) & cmask);
-                const uint32_t c0 = colors[0];
-                for (uint32_t k = 0; k < n8; ++k, to += 8u) {
-                    const uint32_t cell = src[k];
-                    if (cell == 0u) {
-                        to[0] = to[1] = to[2] = to[3] = to[4] = to[5] = to[6] = to[7] = c0;
-                        continue;
-                    }
+            rem &= 7u, col += n8;
+        } else {
+            while (rem >= 8u) {
+                const uint32_t cell = cell_data[((addr + col) << s) & cmask];
+                if (cell == 0u) {
+                    to[0] = to[1] = to[2] = to[3] = to[4] = to[5] = to[6] = to[7] = colors[0];
+                } else {
                     const uint32_t idx = kByteSpread.v[cell & 0xFFu] | (kByteSpread.v[(cell >> 8) & 0xFFu] << 1) |
                                          (kByteSpread.v[(cell >> 16) & 0xFFu] << 2) | (kByteSpread.v[cell >> 24] << 3);
                     to[0] = colors[idx >> 28];
@@ -147,169 +148,109 @@ void Vga::render_16(Picture& p, uint64_t dirty_bands) const {
                     to[6] = colors[(idx >> 4) & 15u];
                     to[7] = colors[idx & 15u];
                 }
-                rem &= 7u, col += n8;
-            } else {
-                while (rem >= 8u) {
-                    const uint32_t cell = cell_data[((addr + col) << s) & cmask];
-                    if (cell == 0u) {
-                        to[0] = to[1] = to[2] = to[3] = to[4] = to[5] = to[6] = to[7] = colors[0];
-                    } else {
-                        const uint32_t idx = kByteSpread.v[cell & 0xFFu] | (kByteSpread.v[(cell >> 8) & 0xFFu] << 1) |
-                                             (kByteSpread.v[(cell >> 16) & 0xFFu] << 2) | (kByteSpread.v[cell >> 24] << 3);
-                        to[0] = colors[idx >> 28];
-                        to[1] = colors[(idx >> 24) & 15u];
-                        to[2] = colors[(idx >> 20) & 15u];
-                        to[3] = colors[(idx >> 16) & 15u];
-                        to[4] = colors[(idx >> 12) & 15u];
-                        to[5] = colors[(idx >> 8) & 15u];
-                        to[6] = colors[(idx >> 4) & 15u];
-                        to[7] = colors[idx & 15u];
-                    }
-                    to += 8u, rem -= 8u, ++col;
-                }
-            }
-            if (rem) {
-                const uint32_t cell = cell_data[((addr + col) << s) & cmask];
-                const uint32_t idx = kByteSpread.v[cell & 0xFFu] | (kByteSpread.v[(cell >> 8) & 0xFFu] << 1) |
-                                     (kByteSpread.v[(cell >> 16) & 0xFFu] << 2) | (kByteSpread.v[cell >> 24] << 3);
-                for (uint32_t b = 0; b < rem; ++b)
-                    *to++ = colors[(idx >> ((7u - b) * 4u)) & 15u];
+                to += 8u, rem -= 8u, ++col;
             }
         }
-    };
-    if (dirty_bands == ~0ull) {
-        render_rows(0u, h);
-        return;
-    }
-    for (uint64_t rem = dirty_bands; rem;) {
-        const uint32_t b0 = static_cast<uint32_t>(__builtin_ctzll(rem));
-        const uint64_t shifted = rem >> b0;
-        const uint32_t run = (shifted == ~0ull) ? (64u - b0) : static_cast<uint32_t>(__builtin_ctzll(~shifted));
-        rem &= (b0 + run >= 64u) ? 0ull : ~(((uint64_t{1} << run) - 1u) << b0);
-        const uint32_t y0 = b0 * band_h;
-        if (y0 >= h) break;
-        const uint32_t y1 = (b0 + run) * band_h < h ? (b0 + run) * band_h : h;
-        render_rows(y0, y1);
+        if (rem) {
+            const uint32_t cell = cell_data[((addr + col) << s) & cmask];
+            const uint32_t idx = kByteSpread.v[cell & 0xFFu] | (kByteSpread.v[(cell >> 8) & 0xFFu] << 1) |
+                                 (kByteSpread.v[(cell >> 16) & 0xFFu] << 2) | (kByteSpread.v[cell >> 24] << 3);
+            for (uint32_t b = 0; b < rem; ++b)
+                *to++ = colors[(idx >> ((7u - b) * 4u)) & 15u];
+        }
     }
 }
 
 // Four pixels at an address, one in each plane: mode 13h, and mode X without chain 4
-void Vga::render_256(Vm& vm, Picture& p, uint64_t dirty_bands) const {
-    const uint32_t w = (_crtc[kVgaCrtcColumns] + 1u) * 4u, sy = doubled() * scans(), h = lines() / sy;
-    const size_t npix = size_t{w} * h;
-    if (p.width != w || p.height != h || p.format != abi::Fmt2d::kXrgb8888 || p.pixels.size() != npix) dirty_bands = ~0ull;
-    p.width = w, p.sy = sy, p.height = h;
-    if (p.pixels.size() != npix) p.pixels.resize(npix);
-    if (!h) return;
+void Vga::render_256(Vm& vm, Picture& p, uint32_t y0, uint32_t y1) const {
+    const uint32_t w = p.width, each = doubled() * scans(); // lines of a row of memory
     const uint32_t (&colors)[256] = dac_rgb();
     const uint8_t* const linear = view() == View::kChained ? vm.at(kWindow, kPlane) : nullptr;
     const uint32_t s = shift(), cmask = static_cast<uint32_t>(_cells.size()) - 1u;
     const uint32_t* const cell_data = _cells.data();
-    const uint32_t compare = _crtc[kVgaCrtcCompare] | (_crtc[kVgaCrtcOverflow] & 0x10u) << 4 | (_crtc[kVgaCrtcMaxScan] & 0x40u) << 3;
-    const uint32_t step = p.sy, pitch = static_cast<uint32_t>(_crtc[kVgaCrtcOffset]) * 2u;
+    const uint32_t compare = split_line();
+    const uint32_t pitch = static_cast<uint32_t>(_crtc[kVgaCrtcOffset]) * 2u;
     const uint32_t byte_pan = static_cast<uint32_t>(_latched_preset >> 5 & 3u);
     const uint32_t top_x0 = (_latched_pan & 15u) / 2u;
     const bool split_pans = !(_attr[kVgaAttrMode] & kVgaAttrPanTop);
-    const bool may_split = (h - 1u) * step > compare;
-    const uint32_t band_h = (h + 63u) >> 6;
-    auto render_rows = [&](uint32_t y0, uint32_t y1) {
-        uint32_t* to = p.pixels.data() + size_t{y0} * w;
-        uint32_t top_addr = _latched_start + byte_pan + y0 * pitch;
-        for (uint32_t y = y0; y < y1; ++y, top_addr += pitch) {
-            uint32_t addr = top_addr, x0 = top_x0;
-            if (may_split) {
-                const uint32_t line = y * step;
-                if (line > compare) {
-                    const uint32_t n = (line - compare - 1u) / step;
-                    addr = (split_pans ? byte_pan : 0u) + n * pitch;
-                    x0 = split_pans ? top_x0 : 0u;
+    uint32_t* to = p.pixels.data() + size_t{y0} * w;
+    for (uint32_t y = y0; y < y1; ++y) {
+        const uint32_t line = y * p.sy;
+        uint32_t addr = _latched_start + byte_pan + line / each * pitch, x0 = top_x0;
+        if (line > compare) {
+            addr = (split_pans ? byte_pan : 0u) + (line - compare - 1u) / each * pitch;
+            x0 = split_pans ? top_x0 : 0u;
+        }
+        if (!linear && s == 0) {
+            // Mode X fast path (also handles smooth horizontal panning x0 != 0).
+            uint32_t idx = (addr + (x0 >> 2)) & cmask;
+            uint32_t rem = w;
+            const uint32_t lead_off = x0 & 3u;
+            if (lead_off) {
+                const uint32_t c = cell_data[idx];
+                const uint32_t lead = 4u - lead_off < rem ? 4u - lead_off : rem;
+                for (uint32_t k = 0; k < lead; ++k) *to++ = colors[(c >> ((lead_off + k) * 8u)) & 0xFFu];
+                rem -= lead;
+                idx = (idx + 1u) & cmask;
+            }
+            const uint32_t n4 = rem >> 2;
+            if (n4 <= _cells.size() - idx) {
+                const uint32_t* src = cell_data + idx;
+                uint32_t k = 0;
+                for (; k + 2u <= n4; k += 2u, to += 8u) {
+                    const uint32_t c0 = src[k], c1 = src[k + 1u];
+                    to[0] = colors[c0 & 0xFFu];
+                    to[1] = colors[(c0 >> 8) & 0xFFu];
+                    to[2] = colors[(c0 >> 16) & 0xFFu];
+                    to[3] = colors[c0 >> 24];
+                    to[4] = colors[c1 & 0xFFu];
+                    to[5] = colors[(c1 >> 8) & 0xFFu];
+                    to[6] = colors[(c1 >> 16) & 0xFFu];
+                    to[7] = colors[c1 >> 24];
+                }
+                for (; k < n4; ++k, to += 4u) {
+                    const uint32_t c = src[k];
+                    to[0] = colors[c & 0xFFu];
+                    to[1] = colors[(c >> 8) & 0xFFu];
+                    to[2] = colors[(c >> 16) & 0xFFu];
+                    to[3] = colors[c >> 24];
+                }
+                idx = (idx + n4) & cmask;
+            } else {
+                for (uint32_t k = n4; k; --k, idx = (idx + 1u) & cmask, to += 4u) {
+                    const uint32_t c = cell_data[idx];
+                    to[0] = colors[c & 0xFFu];
+                    to[1] = colors[(c >> 8) & 0xFFu];
+                    to[2] = colors[(c >> 16) & 0xFFu];
+                    to[3] = colors[c >> 24];
                 }
             }
-            if (!linear && s == 0) {
-                // Mode X fast path (also handles smooth horizontal panning x0 != 0).
-                uint32_t idx = (addr + (x0 >> 2)) & cmask;
-                uint32_t rem = w;
-                const uint32_t lead_off = x0 & 3u;
-                if (lead_off) {
-                    const uint32_t c = cell_data[idx];
-                    const uint32_t lead = 4u - lead_off < rem ? 4u - lead_off : rem;
-                    for (uint32_t k = 0; k < lead; ++k) *to++ = colors[(c >> ((lead_off + k) * 8u)) & 0xFFu];
-                    rem -= lead;
-                    idx = (idx + 1u) & cmask;
+            if (const uint32_t tail = rem & 3u) {
+                const uint32_t c = cell_data[idx];
+                for (uint32_t k = 0; k < tail; ++k) *to++ = colors[(c >> (k * 8u)) & 0xFFu];
+            }
+            continue;
+        }
+        if (linear && s == 2) {
+            const uint32_t start_off = ((addr << 2) + x0) & 0xFFFFu;
+            if (start_off + w <= kPlane) {
+                // Mode 13h fast path: sequential linear framebuffer lookup (including smooth horizontal pan).
+                const uint8_t* const src = linear + start_off;
+                uint32_t x = 0;
+                for (; x + 4u <= w; x += 4u, to += 4u) {
+                    to[0] = colors[src[x]];
+                    to[1] = colors[src[x + 1u]];
+                    to[2] = colors[src[x + 2u]];
+                    to[3] = colors[src[x + 3u]];
                 }
-                const uint32_t n4 = rem >> 2;
-                if (n4 <= _cells.size() - idx) {
-                    const uint32_t* src = cell_data + idx;
-                    uint32_t k = 0;
-                    for (; k + 2u <= n4; k += 2u, to += 8u) {
-                        const uint32_t c0 = src[k], c1 = src[k + 1u];
-                        to[0] = colors[c0 & 0xFFu];
-                        to[1] = colors[(c0 >> 8) & 0xFFu];
-                        to[2] = colors[(c0 >> 16) & 0xFFu];
-                        to[3] = colors[c0 >> 24];
-                        to[4] = colors[c1 & 0xFFu];
-                        to[5] = colors[(c1 >> 8) & 0xFFu];
-                        to[6] = colors[(c1 >> 16) & 0xFFu];
-                        to[7] = colors[c1 >> 24];
-                    }
-                    for (; k < n4; ++k, to += 4u) {
-                        const uint32_t c = src[k];
-                        to[0] = colors[c & 0xFFu];
-                        to[1] = colors[(c >> 8) & 0xFFu];
-                        to[2] = colors[(c >> 16) & 0xFFu];
-                        to[3] = colors[c >> 24];
-                    }
-                    idx = (idx + n4) & cmask;
-                } else {
-                    for (uint32_t k = n4; k; --k, idx = (idx + 1u) & cmask, to += 4u) {
-                        const uint32_t c = cell_data[idx];
-                        to[0] = colors[c & 0xFFu];
-                        to[1] = colors[(c >> 8) & 0xFFu];
-                        to[2] = colors[(c >> 16) & 0xFFu];
-                        to[3] = colors[c >> 24];
-                    }
-                }
-                if (const uint32_t tail = rem & 3u) {
-                    const uint32_t c = cell_data[idx];
-                    for (uint32_t k = 0; k < tail; ++k) *to++ = colors[(c >> (k * 8u)) & 0xFFu];
-                }
+                for (; x < w; ++x) *to++ = colors[src[x]];
                 continue;
             }
-            if (linear && s == 2) {
-                const uint32_t start_off = ((addr << 2) + x0) & 0xFFFFu;
-                if (start_off + w <= kPlane) {
-                    // Mode 13h fast path: sequential linear framebuffer lookup (including smooth horizontal pan).
-                    const uint8_t* const src = linear + start_off;
-                    uint32_t x = 0;
-                    for (; x + 4u <= w; x += 4u, to += 4u) {
-                        to[0] = colors[src[x]];
-                        to[1] = colors[src[x + 1u]];
-                        to[2] = colors[src[x + 2u]];
-                        to[3] = colors[src[x + 3u]];
-                    }
-                    for (; x < w; ++x) *to++ = colors[src[x]];
-                    continue;
-                }
-            }
-            for (uint32_t x = x0, end = x + w; x < end; ++x) {
-                const uint32_t at = cells((addr + x / 4u) << s);
-                *to++ = colors[linear ? linear[(at & 0xFFFCu) + x % 4u] : cell_data[at] >> x % 4u * 8u & 0xFFu];
-            }
         }
-    };
-    if (dirty_bands == ~0ull) {
-        render_rows(0u, h);
-        return;
-    }
-    for (uint64_t rem = dirty_bands; rem;) {
-        const uint32_t b0 = static_cast<uint32_t>(__builtin_ctzll(rem));
-        const uint64_t shifted = rem >> b0;
-        const uint32_t run = (shifted == ~0ull) ? (64u - b0) : static_cast<uint32_t>(__builtin_ctzll(~shifted));
-        rem &= (b0 + run >= 64u) ? 0ull : ~(((uint64_t{1} << run) - 1u) << b0);
-        const uint32_t y0 = b0 * band_h;
-        if (y0 >= h) break;
-        const uint32_t y1 = (b0 + run) * band_h < h ? (b0 + run) * band_h : h;
-        render_rows(y0, y1);
+        for (uint32_t x = x0, end = x + w; x < end; ++x) {
+            const uint32_t at = cells((addr + x / 4u) << s);
+            *to++ = colors[linear ? linear[(at & 0xFFFCu) + x % 4u] : cell_data[at] >> x % 4u * 8u & 0xFFu];
+        }
     }
 }
 
@@ -425,12 +366,19 @@ uint64_t Vga::reg_fingerprint() const {
     };
     h = mix_bytes(h, seq_gc_eff, sizeof(seq_gc_eff));
     h = mix_bytes(h, crtc_eff, sizeof(crtc_eff));
-    h = mix_bytes(h, attr_eff, sizeof(attr_eff));
-    if (__builtin_expect(_dac_hash_dirty, 0)) {
-        _dac_hash = mix_bytes(0xCBF29CE484222325ull, _dac, sizeof(_dac));
-        _dac_hash_dirty = false;
+    if (!_effect.empty()) { // the colors that the program left are those of any line
+        const Colors last = colors();
+        __builtin_memcpy(attr_eff, _effect_from.attr, sizeof(last.attr));
+        h = mix_bytes(h, _effect.data(), _effect.size() * sizeof(Change));
+        h = mix_bytes(h, _effect_from.dac, sizeof(last.dac));
+    } else {
+        if (__builtin_expect(_dac_hash_dirty, 0)) {
+            _dac_hash = mix_bytes(0xCBF29CE484222325ull, _dac, sizeof(_dac));
+            _dac_hash_dirty = false;
+        }
+        h = mix_bytes(h, &_dac_hash, sizeof(_dac_hash));
     }
-    h = mix_bytes(h, &_dac_hash, sizeof(_dac_hash));
+    h = mix_bytes(h, attr_eff, sizeof(attr_eff));
     const uint32_t meta[4] = {_dac_mask, _dac_bits, _latched_start >> 16, _bank};
     return mix_bytes(h, meta, sizeof(meta));
 }
@@ -619,8 +567,8 @@ uint64_t Vga::scan_dirty_bands(Vm& vm, uint64_t now, uint64_t reg_h) const {
     return same ? 0ull : ~0ull;
 }
 
-bool Vga::render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force) const {
-    if (!_vbe.mode() && now) (void)latch_frame(now);
+bool Vga::render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force) {
+    if (!_vbe.mode()) (void)follow(now, false);
     if (_direct.dirty) _direct.dirty = 0, _planar_dirty_pages = ~0ull, ++_dirty_gen;
     const uint32_t gen = _dirty_gen + _vbe.dirty_gen();
     const bool buf_mismatch = _last_width == 0 || _last_height == 0 ||
@@ -678,27 +626,58 @@ bool Vga::render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force) const 
         // while still reporting the minimal dirty bands so the window only uploads changed bands.
         const uint64_t render_bands = pixel_buf_changed ? ~0ull : bands;
         render(vm, now, p, render_bands);
-        if (_seq[kVgaSeqClock] & kVgaSeqScreenOff) _last_dirty_bands = ~0ull;
+        if (!_effect.empty() || (_seq[kVgaSeqClock] & kVgaSeqScreenOff)) _last_dirty_bands = ~0ull;
     }
     if (p.width != _last_width || p.height != _last_height || p.format != _last_fmt) _last_dirty_bands = ~0ull;
     _last_width = p.width, _last_height = p.height, _last_fmt = p.format, _last_pixels_ptr = p.data();
     return true;
 }
 
-void Vga::render(Vm& vm, uint64_t now, Picture& p, uint64_t dirty_bands) const {
-    if (!_vbe.mode() && now) (void)latch_frame(now);
-    p.sx = p.sy = 1;
-    if (_vbe.mode()) {
-        _vbe.render(dac_rgb(), p, dirty_bands);
-    } else {
-        if (p.format != abi::Fmt2d::kXrgb8888) dirty_bands = ~0ull;
-        p.format = abi::Fmt2d::kXrgb8888;
-        if (!graphics()) render_text(vm, now, p, dirty_bands);
-        else if (_gc[kVgaGcMode] & kVgaGcShift256) render_256(vm, p, dirty_bands);
-        else if (_crtc[kVgaCrtcMode] & kVgaCrtcNoCga) render_16(p, dirty_bands);
-        else render_cga(vm, p);
-        p.sx = p.width <= 400 ? 2 : 1;
+void Vga::render_vga(Vm& vm, uint64_t now, Picture& p, uint64_t dirty_bands) {
+    const bool cga = graphics() && !(_gc[kVgaGcMode] & kVgaGcShift256) && !(_crtc[kVgaCrtcMode] & kVgaCrtcNoCga), color256 = graphics() && (_gc[kVgaGcMode] & kVgaGcShift256);
+    const uint32_t w = (_crtc[kVgaCrtcColumns] + 1u) * (color256 ? 4u : graphics() || (_seq[kVgaSeqClock] & kVgaSeqDots8) ? 8u : 9u);
+    const uint32_t sy = !_effect.empty() ? 1u : doubled() * (graphics() && !cga ? scans() : 1u), h = lines() / sy;
+    const size_t npix = size_t{w} * h;
+    if (p.width != w || p.height != h || p.format != abi::Fmt2d::kXrgb8888 || p.pixels.size() != npix) dirty_bands = ~0ull;
+    p.width = w, p.sx = w <= 400 ? 2 : 1, p.sy = sy, p.height = h, p.format = abi::Fmt2d::kXrgb8888;
+    if (p.pixels.size() != npix) p.pixels.resize(npix);
+    if (!h) return;
+    const uint32_t blink = graphics() ? 0u : blink_step(now), band_h = (h + 63u) >> 6;
+    auto rows = [&](uint32_t y0, uint32_t y1) {
+        if (y0 >= y1) return;
+        if (!graphics()) render_text(vm, blink, p, y0, y1);
+        else if (color256) render_256(vm, p, y0, y1);
+        else if (cga) render_cga(vm, p, y0, y1);
+        else render_16(p, y0, y1);
+    };
+    if (!_effect.empty()) {
+        const Colors last = colors();
+        set_colors(_effect_from);
+        uint32_t y = 0;
+        for (const Change& c : _effect) {
+            if (c.line > y && c.line < h) rows(y, c.line), y = c.line;
+            set_color(c);
+        }
+        rows(y, h);
+        return set_colors(last);
     }
+    if (dirty_bands == ~0ull) return rows(0u, h);
+    for (uint64_t rem = dirty_bands; rem;) {
+        const uint32_t b0 = static_cast<uint32_t>(__builtin_ctzll(rem));
+        const uint64_t shifted = rem >> b0;
+        const uint32_t run = (shifted == ~0ull) ? (64u - b0) : static_cast<uint32_t>(__builtin_ctzll(~shifted));
+        rem &= (b0 + run >= 64u) ? 0ull : ~(((uint64_t{1} << run) - 1u) << b0);
+        const uint32_t y0 = b0 * band_h;
+        if (y0 >= h) break;
+        rows(y0, (b0 + run) * band_h < h ? (b0 + run) * band_h : h);
+    }
+}
+
+void Vga::render(Vm& vm, uint64_t now, Picture& p, uint64_t dirty_bands) {
+    if (!_vbe.mode()) (void)follow(now, false);
+    p.sx = p.sy = 1;
+    if (_vbe.mode()) _vbe.render(dac_rgb(), p, dirty_bands);
+    else render_vga(vm, now, p, dirty_bands);
     if (_seq[kVgaSeqClock] & kVgaSeqScreenOff) {
         if (p.is16()) p.pixels16.assign(p.pixels16.size(), 0);
         else p.pixels.assign(p.pixels.size(), 0);

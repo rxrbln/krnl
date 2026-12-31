@@ -44,7 +44,64 @@ void Vga::sync_latch() const {
     _last_status_ns = 0;
 }
 
-void Vga::update_beam() { _beam = beam(), _frame_base = 0, _crtc_latch_frame = 0; }
+void Vga::update_beam() {
+    _beam = beam(), _frame_base = 0, _crtc_latch_frame = 0, _seen_at = 0, _behind = 0, _line = kNoLine;
+    if (!colors_by_line()) return;
+    _repeats = false, end_frame(kNoLine);
+}
+
+Vga::Colors Vga::colors() const {
+    Colors c;
+    __builtin_memcpy(c.dac, _dac, sizeof(_dac)), __builtin_memcpy(c.attr, _attr, sizeof(_attr));
+    return c;
+}
+
+void Vga::set_colors(const Colors& c) {
+    __builtin_memcpy(_dac, c.dac, sizeof(_dac)), __builtin_memcpy(_attr, c.attr, sizeof(_attr));
+    _dac_dirty = true;
+}
+
+void Vga::set_color(const Change& c) {
+    if (c.index >= kPaletteFirst) return void(_attr[c.index - kPaletteFirst] = c.value[0]);
+    __builtin_memcpy(_dac[c.index], c.value, sizeof(_dac[0]));
+    if (_dac_mask != 0xFF) _dac_dirty = true;
+    else if (!_dac_dirty) _dac_rgb[c.index] = color(static_cast<uint8_t>(c.index));
+}
+
+void Vga::changing() {
+    if (_line == kNoLine || _has_before) return;
+    _before = colors(), _has_before = true;
+}
+
+void Vga::changed(uint32_t index, const uint8_t* value, uint32_t bytes) {
+    const uint32_t at = _change_at[index];
+    if (_line == kNoLine) return void(_repeats |= at != 0);
+    if (at && _changes[at - 1u].line == _line) return void(__builtin_memcpy(_changes[at - 1u].value, value, bytes));
+    Change c{static_cast<uint16_t>(_line), static_cast<uint16_t>(index), {}};
+    __builtin_memcpy(c.value, value, bytes);
+    _changes.push_back(c), _change_at[index] = static_cast<uint32_t>(_changes.size()), _repeats |= at != 0;
+}
+
+// Colors that changed once were loaded, and are those of the whole picture.
+void Vga::end_frame(uint64_t frames) {
+    _has_before = false;
+    if (_repeats) {
+        _effect.swap(_changes), _effect_from = _before, _frames_without = 0;
+        ++_dirty_gen, ++_reg_gen;
+    } else if (!_effect.empty() && (_frames_without += frames) > 2) {
+        _effect.clear(), ++_dirty_gen, ++_reg_gen;
+    }
+    if (_repeats || !_changes.empty()) __builtin_memset(_change_at, 0, sizeof(_change_at));
+    _changes.clear(), _repeats = false;
+}
+
+// The next change of the status after a time in the frame
+uint32_t Vga::next_edge(uint32_t at) const {
+    const Beam& b = _beam;
+    if (at >= b.shown_end_ns) return at < b.retrace_start_ns ? b.retrace_start_ns : at < b.retrace_end_ns ? b.retrace_end_ns : static_cast<uint32_t>(b.frame_ns);
+    const uint32_t start = at - at % b.line_ns32;
+    return start + (at - start < b.shown_ns32 ? b.shown_ns32 : b.line_ns32);
+}
 
 // Hardware-accurate VGA latching: CRTC Start Address (0x0C/0x0D) and Preset Row Scan (0x08) are latched
 // once per frame at the start of Vertical Retrace (retrace_start_ns), NOT at frame_ns rollover after
@@ -97,27 +154,57 @@ uint64_t Vga::latch_frame(uint64_t now) const {
     return d;
 }
 
-uint64_t Vga::next_frame_ns(uint64_t now) const {
+// A program that changes colors line by line counts the lines: however late it looks, it sees each of them, and the beam catches up
+// where nothing is drawn.
+uint32_t Vga::follow(uint64_t now, bool looks) {
+    const Beam& b = _beam;
+    if (!b.frame_ns || !now) return 0;
+    if (!colors_by_line()) _behind = 0;
+    else if (looks && now - _frame_base > next_edge(_seen_at)) _behind = now - _frame_base - next_edge(_seen_at);
+    else if (looks) _behind = 0;
+    const uint64_t base = _frame_base, d = latch_frame(now - _behind);
+    const bool rolled = _frame_base != base;
+    if (rolled) end_frame((now - _behind - base) / b.frame_ns);
+    if (_behind && (rolled || d >= b.retrace_start_ns)) {
+        if (_crtc_latch_frame == _frame_base) _crtc_latch_frame += _behind;
+        _frame_base += _behind, _behind = 0;
+    }
+    return _seen_at = static_cast<uint32_t>(d);
+}
+
+uint64_t Vga::next_frame_ns(uint64_t now) {
     const Beam& b = _beam;
     constexpr uint64_t kMinNs = 1'000'000'000ull / 75u, kMaxNs = 1'000'000'000ull / 30u;
     if (_vbe.mode() || !graphics() || !now || b.frame_ns < kMinNs || b.frame_ns > kMaxNs || !_frame_base) return 0;
-    (void)latch_frame(now);
+    (void)follow(now, false);
     const uint64_t phase = b.retrace_end_ns && b.retrace_end_ns < b.frame_ns ? b.retrace_end_ns : b.frame_ns;
-    uint64_t next = _frame_base + phase;
+    uint64_t next = _frame_base + _behind + phase;
     if (next <= now + 500'000u) next += b.frame_ns;
     return next;
 }
 
-uint8_t Vga::status(uint64_t now) const {
+uint8_t Vga::status(uint64_t now) {
     const Beam& b = _beam;
     if (!b.frame_ns) return 0;
     if (now) _last_status_ns = now;
-    const uint32_t t = static_cast<uint32_t>(latch_frame(now));
+    const uint32_t t = follow(now, true);
+    _line = kNoLine;
     if (t >= b.retrace_start_ns && t < b.retrace_end_ns) return kVgaStatusBlank | kVgaStatusRetrace;
     if (t >= b.shown_end_ns) return kVgaStatusBlank;
-    uint32_t rem = b.line_rcp ? t - static_cast<uint32_t>((uint64_t{t} * b.line_rcp) >> 32) * b.line_ns32 : (b.line_ns32 ? t % b.line_ns32 : 0u);
-    if (rem >= b.line_ns32) rem -= b.line_ns32;
+    uint32_t line = b.line_rcp ? static_cast<uint32_t>((uint64_t{t} * b.line_rcp) >> 32) : (b.line_ns32 ? t / b.line_ns32 : 0u);
+    uint32_t rem = t - line * b.line_ns32;
+    if (rem >= b.line_ns32) rem -= b.line_ns32, ++line;
+    // A change shows from the next line on, if this one has begun
+    if (rem >= b.shown_ns32 / 4u) ++line;
+    if (line < b.shown) _line = line;
     return rem >= b.shown_ns32 ? kVgaStatusBlank : 0;
+}
+
+// Where a change of colors shows that comes now
+void Vga::find_line(uint64_t now) {
+    if (!now || _vbe.mode() || !_beam.line_ns32) return void(_line = kNoLine);
+    const uint32_t t = follow(now, false), line = t / _beam.line_ns32 + (t % _beam.line_ns32 >= _beam.shown_ns32 / 4u ? 1u : 0u);
+    _line = line < _beam.shown ? line : kNoLine;
 }
 
 uint64_t Vga::retrace(uint64_t now) const {
@@ -142,6 +229,15 @@ uint64_t Vga::retrace_edge(uint64_t now) const {
     return base + b.frame_ns + b.retrace_start_ns;
 }
 
+void Vga::write_dac(uint8_t v) {
+    uint8_t& part = _dac[_dac_write][_dac_part];
+    const uint8_t next = _dac_bits == 8 ? v : v & 0x3Fu;
+    if (part != next) changing(), part = next, ++_dirty_gen, ++_reg_gen, mark_dac_dirty(), _dac_changed = true;
+    if (++_dac_part < 3) return;
+    if (_dac_changed) changed(_dac_write, _dac[_dac_write], 3), _dac_changed = false;
+    _dac_part = 0, ++_dac_write;
+}
+
 void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
     if (in) v = 0xFF;
     const bool mono = port < kVgaAttrIndex;
@@ -161,7 +257,7 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
         } else if (_attr_data) {
             const uint8_t idx = _attr_index & 0x1Fu;
             if (idx == kVgaAttrPan) {
-                if (now) (void)latch_frame(now);
+                (void)follow(now, false);
                 _attr[kVgaAttrPan] = v;
                 if (v != 0 && graphics()) _pel_pan_used = true;
                 if (_pel_pan_used && now) _last_pan_ns = now;
@@ -180,7 +276,10 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
                     if (v != _latched_pan) _latched_pan = v, ++_dirty_gen, ++_reg_gen;
                 }
             } else {
+                const bool colors = (idx < 16u || idx == kVgaAttrSelect) && _attr[idx] != v;
+                if (colors) find_line(now), changing();
                 reg(_attr, kVgaAttrRegs, idx);
+                if (colors) changed(kPaletteFirst + idx, &v, 1);
             }
             _attr_data = false;
         } else {
@@ -261,7 +360,7 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
             return;
         }
         if (!in && (_crtc_index == kVgaCrtcStartHigh || _crtc_index == kVgaCrtcStartLow || _crtc_index == kVgaCrtcPreset)) {
-            if (now) (void)latch_frame(now);
+            (void)follow(now, false);
             _crtc[_crtc_index] = v;
             // Hold CRTC start/preset until the frame's pel-pan write (non-VBlank) or VRetrace start whenever
             // the guest uses smooth pel panning or is actively VRetrace-synced in graphics mode.
@@ -295,56 +394,19 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
         return;
     case kVgaDacWrite:
         if (in) v = _dac_write;
-        else _dac_write = v, _dac_part = 0, _dac_state = 3;
+        else _dac_write = v, _dac_part = 0, _dac_state = 3, _dac_changed = false, find_line(now);
         return;
-    case kVgaDacData: {
-        uint8_t& index = in ? _dac_read : _dac_write;
-        uint8_t& part = _dac[index][_dac_part];
-        if (in) {
-            v = part;
-        } else {
-            const uint8_t next = _dac_bits == 8 ? v : v & 0x3Fu;
-            if (part != next) part = next, ++_dirty_gen, ++_reg_gen, mark_dac_dirty();
-        }
-        if (++_dac_part == 3) _dac_part = 0, ++index;
+    case kVgaDacData:
+        if (!in) return write_dac(v);
+        v = _dac[_dac_read][_dac_part];
+        if (++_dac_part == 3) _dac_part = 0, ++_dac_read;
         return;
-    }
     default: return;
     }
 }
 
 void Vga::write_dac_bulk(const uint8_t* src, uint32_t count) {
-    if (!count || !src) return;
-    bool changed = false;
-    const uint8_t mask = _dac_bits == 8u ? 0xFFu : 0x3Fu;
-    uint8_t idx = _dac_write;
-    uint8_t part = _dac_part;
-    uint32_t i = 0;
-    while (i < count && part != 0u) {
-        const uint8_t next = src[i++] & mask;
-        if (_dac[idx][part] != next) _dac[idx][part] = next, changed = true;
-        if (++part == 3u) part = 0u, ++idx;
-    }
-    while (i + 3u <= count) {
-        const uint8_t r = src[i] & mask;
-        const uint8_t g = src[i + 1u] & mask;
-        const uint8_t b = src[i + 2u] & mask;
-        uint8_t* const d = _dac[idx];
-        if (d[0] != r || d[1] != g || d[2] != b) {
-            d[0] = r, d[1] = g, d[2] = b;
-            changed = true;
-        }
-        ++idx;
-        i += 3u;
-    }
-    while (i < count) {
-        const uint8_t next = src[i++] & mask;
-        if (_dac[idx][part] != next) _dac[idx][part] = next, changed = true;
-        if (++part == 3u) part = 0u, ++idx;
-    }
-    _dac_write = idx;
-    _dac_part = part;
-    if (changed) ++_dirty_gen, ++_reg_gen, mark_dac_dirty();
+    for (uint32_t i = 0; i < count; ++i) write_dac(src[i]);
 }
 
 } // namespace vrtl

@@ -55,8 +55,8 @@ public:
     }
     bool needs_now(uint16_t port, bool in) const {
         if (in) return port == hw::kVgaStatus || port == hw::kVgaStatus - (hw::kVgaColorFirst - hw::kVgaFirst);
+        if (port == hw::kVgaDacWrite || port == hw::kVgaAttrIndex) return true; // the line where a color changes
         if (!graphics()) return false;
-        if (port == hw::kVgaAttrIndex) return _attr_data && (_attr_index & 0x1Fu) == hw::kVgaAttrPan;
         if (port == hw::kVgaCrtcData || port == hw::kVgaCrtcData - (hw::kVgaColorFirst - hw::kVgaFirst))
             return _crtc_index == hw::kVgaCrtcStartHigh || _crtc_index == hw::kVgaCrtcStartLow || _crtc_index == hw::kVgaCrtcPreset;
         return false;
@@ -93,7 +93,7 @@ public:
     uint32_t lines() const;
     Vbe& vbe() { return _vbe; }
     uint64_t frame_ns() const { return _beam.frame_ns; }
-    uint64_t next_frame_ns(uint64_t now) const; // next VGA frame rollover for phase-locked display
+    uint64_t next_frame_ns(uint64_t now); // next VGA frame rollover for phase-locked display
     uint64_t retrace(uint64_t now) const; // when the next one begins
     uint64_t retrace_edge(uint64_t now) const; // when vertical retrace bit 3 next flips
 
@@ -136,8 +136,9 @@ public:
     void sync_text_shadow(Vm& vm);
     void sync_text_byte(uint32_t addr, uint8_t v);
     bool poll_text(Vm& vm);
-    void render(Vm& vm, uint64_t now, Picture& p, uint64_t dirty_bands = ~0ull) const;
-    bool render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force = false) const;
+    void render(Vm& vm, uint64_t now, Picture& p, uint64_t dirty_bands = ~0ull);
+    bool render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force = false);
+    bool colors_by_line() const { return !_effect.empty() || !_changes.empty(); } // the program follows the beam
     uint64_t last_dirty_bands() const { return _last_dirty_bands; }
     // The screen of a text mode: the character of each cell with its attribute above, and the cursor if it is shown
     struct Text {
@@ -179,18 +180,47 @@ private:
     uint32_t scans() const { return (_crtc[hw::kVgaCrtcMaxScan] & 0x1Fu) + 1u; }
     uint32_t doubled() const { return _crtc[hw::kVgaCrtcMaxScan] & hw::kVgaCrtcDoubleScan ? 2 : 1; }
     uint32_t shift() const; // of the counter to the address in the planes
-    Row row(uint32_t y, uint32_t step, uint32_t scans) const;
+    Row row(uint32_t line, uint32_t step, uint32_t scans) const;
+    uint32_t split_line() const;
     Beam beam() const;
     void update_beam();
     void sync_latch() const;
     uint64_t latch_frame(uint64_t now) const;
-    uint8_t status(uint64_t now) const;
+    uint8_t status(uint64_t now);
     void set_vertical(uint32_t lines);
     void set_scans(uint32_t height, bool doubled);
-    void render_text(Vm& vm, uint64_t now, Picture& p, uint64_t dirty_bands = ~0ull) const;
-    void render_cga(Vm& vm, Picture& p) const;
-    void render_16(Picture& p, uint64_t dirty_bands = ~0ull) const;
-    void render_256(Vm& vm, Picture& p, uint64_t dirty_bands = ~0ull) const;
+    void render_vga(Vm& vm, uint64_t now, Picture& p, uint64_t dirty_bands);
+    void render_text(Vm& vm, uint32_t blink, Picture& p, uint32_t y0, uint32_t y1) const; // rows of the picture
+    void render_cga(Vm& vm, Picture& p, uint32_t y0, uint32_t y1) const;
+    void render_16(Picture& p, uint32_t y0, uint32_t y1) const;
+    void render_256(Vm& vm, Picture& p, uint32_t y0, uint32_t y1) const;
+
+    // Effects by the line: colors that change more than once while a frame is drawn, as for bars, skies or a status line of its own
+    static constexpr uint32_t kPaletteFirst = 256, kChanging = kPaletteFirst + hw::kVgaAttrRegs, kNoLine = ~0u;
+    struct Change {
+        uint16_t line, index; // of the DAC, or a register of the attribute controller behind it
+        uint8_t value[4];
+    };
+    struct Colors {
+        uint8_t dac[256][3], attr[hw::kVgaAttrRegs];
+    };
+    Colors colors() const;
+    void set_colors(const Colors& c);
+    void set_color(const Change& c);
+    uint32_t follow(uint64_t now, bool looks); // the beam's time in its frame
+    uint32_t next_edge(uint32_t at) const;
+    void end_frame(uint64_t frames);
+    void find_line(uint64_t now);
+    void write_dac(uint8_t v);
+    void changing(); // before and after a change of a color
+    void changed(uint32_t index, const uint8_t* value, uint32_t bytes);
+
+    std::vector<Change> _changes{}, _effect{}; // of the frame that the beam draws, of the last one with an effect
+    Colors _before{}, _effect_from{};          // the colors at the start of these
+    uint32_t _change_at[kChanging]{};          // 1 + the last change of each in this frame
+    uint32_t _line = kNoLine, _seen_at = 0;    // where a change shows, and the beam's time when it was looked at
+    uint64_t _behind = 0, _frames_without = 0; // the time that it was held back for the program to see all lines
+    bool _dac_changed = false, _has_before = false, _repeats = false;
     uint32_t blink_step(uint64_t now) const;
     uint64_t reg_fingerprint() const;
     uint64_t fingerprint(Vm& vm, uint64_t now, uint64_t reg_h) const;

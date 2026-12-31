@@ -105,6 +105,7 @@ struct Test {
     void vbe_modes();
     void vbe_window_and_start();
     void states();
+    void line_effects();
 };
 
 // Pixels by the BIOS are where the picture has them, and nothing else is there.
@@ -381,13 +382,76 @@ void Test::states() {
     int10(3);
 }
 
+// A program that changes the background while the picture is drawn
+void Test::line_effects() {
+    Vga& vga = machine->vga();
+    uint64_t now = 1'000'000'000;
+    auto look = [&] {
+        uint8_t v = 0;
+        vga.io(0x3DA, true, v, now += 300);
+        return v;
+    };
+    auto background = [&](uint8_t red) {
+        uint8_t index = 0, green = 0;
+        vga.io(0x3C8, false, index, now += 300);
+        for (uint8_t* v : {&red, &green, &green}) vga.io(0x3C9, false, *v, now += 300);
+    };
+    auto until = [&](uint32_t bit, bool set) {
+        while (((look() & bit) != 0) != set) {}
+    };
+    for (const uint32_t mode : {0x13u, 0x12u, 0x0Du, 0x04u, 0x03u}) {
+        int10(mode);
+        vga.render_if_changed(vm, now, p);
+        const uint32_t rows = p.height, lines = p.height * p.sy, w = p.width;
+        for (uint32_t frame = 0; frame < 4; ++frame) {
+            until(8, true), background(0), until(8, false);
+            for (uint32_t line = 0; line + 1u < lines; ++line) {
+                until(1, false), until(1, true), background(static_cast<uint8_t>(line & 63u));
+                if (frame > 1 && line == 100) now += 5'000'000; // the host does something else
+            }
+        }
+        until(8, true);
+        vga.render_if_changed(vm, now += 2'000'000, p);
+        uint32_t wrong = 0;
+        for (uint32_t y = 0; y < lines; ++y) {
+            const uint32_t red = y ? (y - 1u) & 63u : 0;
+            wrong += shown(w / 2u, y) != (red << 2 | red >> 4) << 16;
+        }
+        check(p.width == w && p.height == lines && p.sy == 1 && !wrong, "bars in mode %Xh: %u rows, %u wrong", mode, p.height, wrong);
+
+        const auto two_colors = [&](uint32_t frames) {
+            while (frames--) {
+                until(8, true), background(63), until(8, false);
+                for (uint32_t line = 0; line < 300; ++line) until(1, false), until(1, true);
+                background(21);
+            }
+            until(8, true);
+            vga.render_if_changed(vm, now += 300, p);
+        };
+        two_colors(3);
+        check(shown(9, 0) == 0xFF0000 && shown(9, 299) == 0xFF0000 && shown(9, 300) == 0x550000 && shown(9, lines - 1u) == 0x550000, "split in mode %Xh: %X %X %X", mode, shown(9, 0), shown(9, 299), shown(9, 300));
+
+        now += 100'000'000, background(42); // one color, somewhere
+        for (uint32_t frame = 0; frame < 4; ++frame) until(8, true), until(8, false);
+        vga.render_if_changed(vm, now, p);
+        wrong = 0;
+        for (uint32_t y = 0; y < p.height; ++y) wrong += shown(9, y) != 0xAA0000;
+        check(p.height == rows && !wrong, "one color in mode %Xh: %u rows, %u wrong", mode, p.height, wrong);
+
+        for (uint32_t i = 0; i < 6; ++i) two_colors(1);
+        memset(vm.at(0xA0000 + 150 * 320, 320), 5, 320); // a row of memory can be two of this picture
+        two_colors(1);
+        check(mode != 0x13u || (p.height == lines && vga.last_dirty_bands() == ~0ull), "a row with two colors: %u rows, bands %llX", p.height, static_cast<unsigned long long>(vga.last_dirty_bands()));
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     Test test;
     test.directory = argc > 1 ? argv[1] : nullptr;
     test.start();
-    test.standard_modes(), test.text_modes(), test.mode_x(), test.planes(), test.vbe_modes(), test.vbe_window_and_start(), test.states();
+    test.standard_modes(), test.text_modes(), test.mode_x(), test.planes(), test.vbe_modes(), test.vbe_window_and_start(), test.states(), test.line_effects();
     printf("vrtl video: %u checks, %u failed\n", test.checks, test.failed);
     return test.failed ? 1 : 0;
 }
