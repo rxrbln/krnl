@@ -56,6 +56,7 @@ constexpr uint32_t kRsAlphaRef        = 24u;
 constexpr uint32_t kRsAlphaFunc       = 25u;
 constexpr uint32_t kRsDitherEnable    = 26u;
 constexpr uint32_t kRsAlphaBlendEnable= 27u;
+constexpr uint32_t kRsFogVertexMode   = 140u;
 constexpr uint32_t kRsFogEnable       = 28u;
 constexpr uint32_t kRsFogColor        = 34u;
 constexpr uint32_t kRsFogTableMode    = 35u;
@@ -1513,12 +1514,20 @@ void emit_d3d_vertices(Win& win, Win::D3dState& st, uint32_t gl_w, uint32_t gl_h
         glDisable(GL_TEXTURE_2D);
     }
 
+    // Table fog takes precedence. Without a distance mode, D3D uses
+    // specular alpha, so GL eye-space fog would obscure the scene.
+    const uint32_t fog_mode = st.rs[kRsFogTableMode] ? st.rs[kRsFogTableMode] :
+                              (is_rhw ? 0u : st.rs[kRsFogVertexMode]);
+    if (st.rs[kRsFogEnable] && fog_mode) {
+        glFogi(GL_FOG_MODE, fog_mode == 1u ? GL_EXP : (fog_mode == 2u ? GL_EXP2 : GL_LINEAR));
+        glEnable(GL_FOG);
+    } else {
+        glDisable(GL_FOG);
+    }
+
     // Set up projection / modelview matrices for either pre-transformed (XYZRHW) or 3D T&L (XYZ)
     if (is_rhw) {
         glDisable(GL_LIGHTING);
-        // Screen-space vertices supply fog in specular alpha, not GL eye-space depth.
-        if (!st.rs[kRsFogTableMode]) glDisable(GL_FOG);
-        else if (st.rs[kRsFogEnable]) glEnable(GL_FOG);
         const float vw = static_cast<float>(st.vp_w ? st.vp_w : gl_w);
         const float vh = static_cast<float>(st.vp_h ? st.vp_h : gl_h);
         const float vx = static_cast<float>(st.vp_x);
@@ -1536,7 +1545,6 @@ void emit_d3d_vertices(Win& win, Win::D3dState& st, uint32_t gl_w, uint32_t gl_h
         glLoadIdentity();
     } else {
         if (has_norm && st.rs[kRsLighting]) glEnable(GL_LIGHTING); else glDisable(GL_LIGHTING);
-        if (st.rs[kRsFogEnable]) glEnable(GL_FOG); else glDisable(GL_FOG);
         // D3D row-vector v * M == GL column-vector M^T * v; row-major storage IS already M^T in GL column-major!
         // Remap D3D Z [0,1] -> GL Z [-1,1] via z_gl = 2*z_d3d - w_d3d
         Mat4 zremap = Mat4::identity();
