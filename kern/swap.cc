@@ -824,7 +824,10 @@ bool swap_await_operands(Task* t, hal::VirtAddr ring, abi::Sqe& sqe) {
             }
             return false;
         })) return true;
-    if (waits && !vm.swaps.empty() && any_operand(sqe, [&](hal::VirtAddr start, hal::VirtAddr end, bool) {
+    if (waits && !vm.swaps.empty() && any_operand(sqe, [&](hal::VirtAddr start, hal::VirtAddr end, bool exact) {
+            // The page after an address of unknown length is worth a read, but no wait for a successor of the area:
+            // a copy that needs it makes the call again
+            if (!exact && g_swap.detached) end = start + page_sz;
             const size_t i = vm.swap_index(start);
             return i < vm.swaps.size() && vm.swaps[i].va < end && swap_begin_fault_in(t, vm.swaps[i].va);
         })) return true;

@@ -27,8 +27,9 @@ def body(g, line, timeout=60):
 
 
 def expect(g, what, text, *patterns):
+    joined = re.sub(r"\[kern\][^\n]*\n", "", text)  # a line of the kernel's log can part one of a program
     for pattern in patterns:
-        good = re.search(pattern, text) is not None
+        good = re.search(pattern, text) is not None or re.search(pattern, joined) is not None
         g.passed += good
         g.failed += not good
         if not good:
