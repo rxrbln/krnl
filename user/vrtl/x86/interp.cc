@@ -2746,6 +2746,15 @@ void Interpreter::set_shape() {
         _shape_cache.user_base == user_base &&
         _shape_cache.user_size == user_size &&
         memcmp(_shape_cache.segs, &_g.cs, sizeof(_shape_cache.segs)) == 0) {
+        // Translated real-mode segment loads update the live bases without
+        // changing the cache key. Hardware may restore the original selectors
+        // before the next exit, so a cache hit must restore their bases too.
+        if (_shape.direct & 64u) {
+            _state.segments[kEs].base = static_cast<uint32_t>(_g.es.base);
+            _state.segments[kDs].base = static_cast<uint32_t>(_g.ds.base);
+            _state.segments[kFs].base = static_cast<uint32_t>(_g.fs.base);
+            _state.segments[kGs].base = static_cast<uint32_t>(_g.gs.base);
+        }
         _state.dispatch_tag = _jit.dispatch_tag_for(
             ((is_linux_user && _g.cs.base == 0) || _mode == 8) ? 0u : static_cast<uint32_t>(_g.cs.base),
             ((is_linux_user && _g.cs.base == 0) || _mode == 8) ? 0xFFFFFFFFu : _g.cs.limit,
