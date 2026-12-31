@@ -286,7 +286,7 @@ struct Generator {
 
     // One frame that the decoder accepts, so all rules of conformance that it checks are kept
     Bytes frame(bool key, bool show, bool resize) {
-        for (;;) {
+        for (int tries = 0;;) {
             const Size old = size;
             if (key && resize) size = random_size();
             BitWriter w;
@@ -304,7 +304,9 @@ struct Generator {
             GenBool::sharpness = chance(60) ? 256 : 128 + pick(180);
             const bool ok = dec.decode_chunk(fake.data(), fake.size(), [](const Picture&) {});
             if (!ok || GenBool::too_large || GenBool::parts.size() != tiles + 1) {
-                if (++retries % 20 == 0) max_q = std::max(8, max_q * 3 / 4);
+                ++retries;
+                if (++tries % 20 == 0) max_q = std::max(8, max_q * 3 / 4);
+                key |= tries > 100; // the saved probabilities make too many large coefficients
                 size = old;
                 GenBool::replay = true;
                 dec.reset();

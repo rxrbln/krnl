@@ -746,7 +746,7 @@ void test_vp9_and_av1_video_decoders() {
         void align() { if (n) { out.push_back(static_cast<uint8_t>(cur << (8 - n))); cur = 0; n = 0; } }
     };
 
-    // 1. VP9 Profile 0 Keyframe (16x16) + show_existing_frame from 8-slot reference pool!
+    // 1. VP9: a frame that is not valid, then real ones
     BitW vp9;
     vp9.put(2, 2); // frame_marker=2
     vp9.put(0, 1); vp9.put(0, 1); // profile=0
@@ -774,15 +774,39 @@ void test_vp9_and_av1_video_decoders() {
     CHECK(vp9dec != nullptr);
     media::Packet vp9pk; vp9pk.data = vp9.out;
     media::VideoFrame vp9f;
-    CHECK(vp9dec->decode(vp9pk, vp9f) && vp9f.valid() && vp9f.width == 16 && vp9f.height == 16);
+    CHECK(!vp9dec->decode(vp9pk, vp9f)); // a compressed header of size 0 is not valid
 
-    // VP9 show_existing_frame (slot 0) reproduces exact cached reference frame!
+    // Made by libvpx: a red key frame, an inter frame that turns blue, a red key frame of 4:4:4 GBR
+    static constexpr uint8_t kRed[] = {
+        0x82, 0x49, 0x83, 0x42, 0x00, 0x00, 0xf0, 0x00, 0xf6, 0x00, 0x38, 0x24, 0x1c, 0x18, 0x1e, 0x00, 0x00, 0x30, 0x60, 0x00, 0x00,
+        0x10, 0xbf, 0xff, 0xfc, 0x39, 0x88, 0xff, 0xff, 0xff, 0xff, 0x30, 0xd5, 0xff, 0xff, 0xff, 0xff, 0xa8, 0xec, 0x00, 0x00};
+    static constexpr uint8_t kBlue[] = {
+        0x86, 0x00, 0x40, 0x92, 0xf0, 0x01, 0x28, 0x00, 0x00, 0x0c, 0x60, 0x00, 0x00, 0x01, 0x12, 0xff, 0xff, 0xd9, 0x10, 0x3f, 0xff,
+        0xff, 0xff, 0xb4, 0x5c, 0xff, 0xff, 0xd9, 0xd0, 0x00};
+    static constexpr uint8_t kGbr[] = {
+        0xa2, 0x49, 0x83, 0x42, 0xe0, 0x00, 0xf0, 0x00, 0xf6, 0x00, 0x38, 0x24, 0x1c, 0x18, 0x0a, 0x00, 0x00, 0x30, 0x60, 0x00, 0x00, 0x10,
+        0xbf, 0xff, 0xff, 0x3b, 0x82, 0x91, 0xff, 0xff, 0xff, 0xff, 0xe7, 0x70, 0x52, 0x3f, 0xff, 0xff, 0xff, 0xfc, 0xed, 0x6f, 0x40, 0x00};
+    const auto vp9_all = [&](const media::VideoFrame& f, bool red) {
+        if (!f.valid() || f.width != 16 || f.height != 16) return false;
+        for (size_t i = 0; i < f.rgba.size(); i += 4)
+            if (f.rgba[i + (red ? 0 : 2)] < 220 || f.rgba[i + (red ? 2 : 0)] > 30 || f.rgba[i + 1] > 30 || f.rgba[i + 3] != 255) return false;
+        return true;
+    };
+    vp9pk.data.assign(kBlue, kBlue + sizeof(kBlue));
+    CHECK(!vp9dec->decode(vp9pk, vp9f)); // no reference frame yet
+    vp9pk.data.assign(kRed, kRed + sizeof(kRed));
+    CHECK(vp9dec->decode(vp9pk, vp9f) && vp9_all(vp9f, true));
+
+    // show_existing_frame repeats the red frame out of slot 0
     BitW vp9show;
     vp9show.put(2, 2); vp9show.put(0, 2); vp9show.put(1, 1); vp9show.put(0, 3); vp9show.align();
-    vp9show.out.resize(4, 0);
     media::Packet vp9pk2; vp9pk2.data = vp9show.out;
     media::VideoFrame vp9f2;
     CHECK(vp9dec->decode(vp9pk2, vp9f2) && vp9f2.valid() && vp9f2.rgba == vp9f.rgba);
+    vp9pk.data.assign(kBlue, kBlue + sizeof(kBlue));
+    CHECK(vp9dec->decode(vp9pk, vp9f) && vp9_all(vp9f, false));
+    vp9pk.data.assign(kGbr, kGbr + sizeof(kGbr));
+    CHECK(vp9dec->decode(vp9pk, vp9f) && vp9_all(vp9f, true));
 
     // 2. AV1 OBU_SEQUENCE_HEADER (16x16 reduced_still) + OBU_FRAME (keyframe)
     BitW seq;
