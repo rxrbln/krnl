@@ -1350,7 +1350,7 @@ private:
         uint32_t base = 0;
         uint32_t limit = 0;
         uint16_t attrib = 0;
-        bool global = false;
+        uint32_t global_size = 0;
         uint16_t locks = 0;
     };
     bool win16_load_segments(const std::vector<uint8_t>& img, uint32_t ne, std::vector<uint16_t>& sels,

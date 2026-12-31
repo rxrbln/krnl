@@ -1185,20 +1185,22 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
     const bool int21 = tk.mod == "dos";
     if (int21 || tk.mod == "kernel") {
         switch (int21 ? 102u : tk.ord) {
-        case 15: { // GlobalAlloc: single-selector blocks
+        case 15: { // GlobalAlloc
             (void)a.u16();
             uint32_t size = a.u32();
             if (!size) size = 1;
-            if (size > 65536u) break;
-            const uint32_t va = vm_alloc(0, size);
+            if (size > _arena_size || size > 8192u * 65536u) break;
+            const uint32_t count = (size + 65535u) / 65536u;
+            const uint32_t va = vm_alloc(0, count == 1 ? size : count * 65536u);
             if (!va) break;
-            const uint16_t sel = win16_alloc_seg(va, size - 1u, false);
+            const uint16_t sel = count == 1 ? win16_alloc_seg(va, size - 1u, false)
+                                            : alloc_win16_seg_run(va, size, count);
             if (!sel) {
                 vm_free(va);
                 break;
             }
             memset(_base + va, 0, size);
-            _win16_segs[(sel >> 3) - 8u].global = true;
+            _win16_segs[(sel >> 3) - 8u].global_size = size;
             ret = sel;
             break;
         }
@@ -1210,14 +1212,18 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             const uint16_t handle = a.u16();
             if (tk.ord == 17) ret = handle;
             for (Win16Seg& seg : _win16_segs) {
-                if (!seg.global || seg.sel != handle) continue;
+                if (!seg.global_size || seg.sel != handle) continue;
                 if (tk.ord == 17) { // GlobalFree
                     const uint16_t slot = handle >> 3;
-                    const uint64_t empty = 0ull;
+                    // Guest code can restore a saved ES after GlobalFree. A 16-bit expand-down
+                    // segment with limit 0xffff is loadable but has no accessible offsets.
+                    const uint64_t empty = _hw_vmx_svm ? make_desc16(0, 0xffffu, 0x94u) : 0ull;
                     if (_hw_vmx_svm)
                         memcpy(_base + _win16_gdt_va + slot * 8u, &empty, 8u);
                     else if (_hw_user32 && !_vm.set_ldt(slot, 1u, &empty))
                         break;
+                    const uint32_t count = (seg.global_size + 65535u) / 65536u;
+                    if (count > 1) free_win16_segs(handle + 8u, count - 1u);
                     vm_free(seg.base);
                     seg = {};
                     ret = 0;
@@ -1228,7 +1234,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                     if (seg.locks) --seg.locks;
                     ret = seg.locks != 0;
                 } else if (tk.ord == 20)
-                    ret = seg.limit + 1u; // GlobalSize
+                    ret = seg.global_size; // GlobalSize
                 else
                     ret = (uint32_t{handle} << 16) | handle; // GlobalHandle
                 break;
