@@ -5258,7 +5258,14 @@ test-encoding:
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -Ilib -Iinclude tests/encoding.cc lib/encoding/encoding.cc -o build/test-encoding
 	@build/test-encoding
 
-test: test-access test-calendar test-input test-gl-lists test-glgears test-unicode test-encoding
+# URL_SOURCE=.../web-platform-tests/url/resources also runs their data
+.PHONY: test-url
+test-url:
+	@mkdir -p build
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -Ilib -Iinclude tests/url.cc lib/encoding/encoding.cc -o build/test-url
+	@build/test-url $(URL_SOURCE)
+
+test: test-access test-calendar test-input test-gl-lists test-glgears test-unicode test-encoding test-url
 	@bash scripts/test.sh
 
 clean:
