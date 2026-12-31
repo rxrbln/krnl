@@ -64,8 +64,7 @@ public:
     static constexpr uint32_t kStackBaseVa   = 0x00300000u; // 1 MiB stack [0x300000..0x3FF000]
     static constexpr uint32_t kStackTopVa    = 0x003FF000u;
     static constexpr uint32_t kExeDefaultVa  = 0x00400000u; // Standard PE32 .exe ImageBase
-    static constexpr uint32_t kDllRegionVa   = 0x01800000u; // Guest DLLs (Storm.dll, etc.)
-    static constexpr uint32_t kHeapRegionVa  = 0x02800000u; // VirtualAlloc / Heap / Surfaces
+    static constexpr uint32_t kWin16HeapVa   = 0x02800000u; // Keep NE selector layout separate
 
     static constexpr uint16_t kCsSel = 0x23u;
     static constexpr uint16_t kDsSel = 0x2Bu;
@@ -93,7 +92,7 @@ public:
     std::string format_printf(const std::string& fmt, uint32_t va_list_ptr) const;
 
     // Arena virtual & heap memory management
-    uint32_t vm_alloc(uint32_t prefer_va, uint32_t size, uint32_t align = 4096u);
+    uint32_t vm_alloc(uint32_t prefer_va, uint32_t size, uint32_t align = 4096u, bool exact = false);
     bool     vm_free(uint32_t va);
     uint32_t heap_alloc(uint32_t size, bool zero);
     uint32_t heap_realloc(uint32_t va, uint32_t new_size, bool zero);
@@ -1463,8 +1462,7 @@ private:
     bool _gdi_palette_realized = false;
 
     // Virtual & heap allocators
-    uint32_t _next_dll_va = kDllRegionVa;
-    uint32_t _next_vm_va = kHeapRegionVa;
+    uint32_t _next_vm_va = kExeDefaultVa;
     std::vector<VmBlock> _vm_blocks;
     std::vector<HeapNode> _heap_nodes;
     std::vector<uint32_t> _heap_free_nodes;
