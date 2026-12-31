@@ -1283,6 +1283,7 @@ public:
         stream_ = stream;
         if (stream_.codec != CodecId::H264) return false;
         reset();
+        avcc_nal_len_size_ = 0;
         if (!stream_.extradata.empty()) {
             parse_extradata(stream_.extradata.data(), stream_.extradata.size());
         }
@@ -1518,19 +1519,23 @@ private:
 
     void extract_nals(const uint8_t* data, size_t len,
                       std::vector<std::pair<const uint8_t*, size_t>>& out) const {
-        bool looks_annexb = (len >= 4 && data[0] == 0 && data[1] == 0 &&
-                             ((data[2] == 1) || (data[2] == 0 && data[3] == 1)));
-        if (!looks_annexb && avcc_nal_len_size_ > 0) {
+        // avcC fixes the framing for the stream. A four-byte length of
+        // 256..511 also starts with 00 00 01, just like Annex B.
+        const bool configured = avcc_nal_len_size_ != 0;
+        const bool looks_annexb = len >= 4 && data[0] == 0 && data[1] == 0 &&
+                                  (data[2] == 1 || (data[2] == 0 && data[3] == 1));
+        if (configured || !looks_annexb) {
+            const uint32_t prefix = configured ? avcc_nal_len_size_ : 4u;
             size_t pos = 0;
-            while (pos + avcc_nal_len_size_ <= len) {
+            while (len - pos >= prefix) {
                 uint32_t sz = 0;
-                for (uint32_t k = 0; k < avcc_nal_len_size_; ++k) sz = (sz << 8) | data[pos + k];
-                pos += avcc_nal_len_size_;
-                if (sz == 0 || pos + sz > len) break;
+                for (uint32_t k = 0; k < prefix; ++k) sz = (sz << 8) | data[pos + k];
+                pos += prefix;
+                if (sz == 0 || sz > len - pos) break;
                 out.emplace_back(data + pos, sz);
                 pos += sz;
             }
-            if (!out.empty()) return;
+            if (configured || !out.empty()) return;
         }
 
         size_t i = 0;
@@ -3334,7 +3339,8 @@ private:
         if (pps_id < 256 && pps_table_[pps_id].valid) pps_ = pps_table_[pps_id];
         if (!pps_.valid) return false;
         if (pps_.sps_id < 32 && sps_table_[pps_.sps_id].valid) {
-            if (!sps_.valid || sps_.sps_id != pps_.sps_id) {
+            // A seek clears frame storage but retains the stream parameter sets.
+            if (!sps_.valid || sps_.sps_id != pps_.sps_id || cur_y_.empty()) {
                 sps_ = sps_table_[pps_.sps_id];
                 allocate_frame_buffers(sps_);
             }
@@ -4493,7 +4499,7 @@ private:
     Pps pps_;
     std::array<Sps, 32> sps_table_{};
     std::array<Pps, 256> pps_table_{};
-    uint32_t avcc_nal_len_size_ = 4;
+    uint32_t avcc_nal_len_size_ = 0;
     uint32_t width_ = 0, height_ = 0;
     uint32_t y_stride_ = 0, c_stride_ = 0;
     std::vector<uint8_t> cur_y_, cur_u_, cur_v_;
