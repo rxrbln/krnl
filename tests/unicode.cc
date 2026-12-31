@@ -579,6 +579,7 @@ static void test_text() {
     CHECK(utf8::to_upper("ßi") == "SSI" && utf8::to_lower("IΣ", utf8::Language::Turkish) == "ıς" && utf8::capitalized("ab ßa") == "Ab Ssa", "case");
     CHECK(utf8::normalized("e\u0301") == "é" && utf8::normalized("ﬁ", utf8::Form::KD) == "fi", "normalized");
     CHECK(utf8::well_formed(text) == "aß\uFFFDΣ😀\uFFFDİ é ﬁx" && utf8::well_formed("é") == "é", "well formed");
+    CHECK(utf8::well_formed("\xED\xA0\xBD\xED\xB8\x80") == "😀" && utf8::well_formed("\xED\xB8\x80\xED\xA0\xBD\xED\xA0\xBD\xED\xB8\x80") == "\uFFFD\uFFFD😀", "halves that met");
     std::vector<size_t> places;
     const std::string f = utf8::folded(text, places);
     CHECK(f == utf8::folded(text) && places.size() == f.size() + 1 && places.back() == text.size(), "%s", f.c_str());

@@ -205,11 +205,12 @@ constexpr uint32_t take_wtf(const char*& p, const char* end) {
     return c;
 }
 
-// Calls put(character) as text is shown: with U+FFFD for each half and for what is not valid
+// Calls put(character) as text is shown: two halves that met are one character, a half alone and what is not valid are U+FFFD
 template <class Put> constexpr void decode_shown(const char* s, size_t n, Put&& put) {
     for (const char *p = s, *const end = s + n; p < end;) {
         const uint32_t c = take_wtf(p, end);
-        put(c == kInvalid || is_surrogate(c) ? kReplacement : c);
+        if ((c & 0xFFFFFC00u) == 0xD800u && is_half(p, static_cast<size_t>(end - p), true)) put(0x10000u + ((c & 0x3FFu) << 10) + (take_wtf(p, end) & 0x3FFu));
+        else put(c == kInvalid || is_surrogate(c) ? kReplacement : c);
     }
 }
 
