@@ -415,7 +415,7 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now) {
         _machine.port_io(static_cast<uint16_t>(ex.io_port), ex.io_is_in, ex.io_size, v, now);
         if (_machine.take_port_slept()) now = 0;
         if (!ex.io_is_in) {
-            if (!_vm.software() && firmware) {
+            if (!_vm.software() && firmware && !(r.rflags & kEflagsTf)) {
                 // Coalesce VGA DAC/Seq/CRTC/GC bursts, DMA programming, and SB16/OPL bursts on HW VMs to avoid
                 // kernel VM-exit roundtrips on every byte (now cheap since HW exits keep compiled JIT regions).
                 const uint16_t p = static_cast<uint16_t>(ex.io_port);
@@ -442,7 +442,7 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now) {
             if (vga_polls < 0xFFFFu) ++vga_polls;
             _vga_status_polls = (_vga_status_polls & ~0xFFFFu) | vga_polls;
         }
-        const bool coalesce_in = !_vm.software() && firmware &&
+        const bool coalesce_in = !_vm.software() && firmware && !(r.rflags & kEflagsTf) &&
             ((ex.io_port == hw::kVgaStatus && (_machine.vga().graphics() || vga_polls >= 2u)) ||
              (_machine.has_sound() && (ex.io_port == Sb16::kBase + 0x0Cu || ex.io_port == hw::kAdLibBase)));
         if (coalesce_in) {
@@ -477,6 +477,14 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now) {
         _halted = true;
         return true;
     case abi::kVmExitFpu:
+        if (firmware && firmware->linux_user()) {
+            abi::x86::VmRegs regs{};
+            if (get_regs(regs) && firmware->user_exception(regs, 0xC0000090u, static_cast<uint32_t>(regs.rip), false))
+                return set_regs(regs);
+            report(r);
+            _machine.stop(Machine::Stop::kError);
+            return true;
+        }
         _machine.fpu_error();
         if (r.rflags & kEflagsIf) return true;
         report(r);
@@ -534,6 +542,11 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now) {
             }
         }
         r.exit.irq_ready = 0;
+        if (firmware && firmware->linux_user()) {
+            abi::x86::VmRegs regs{};
+            if (get_regs(regs) && firmware->user_exception(regs, 0xC0000005u, static_cast<uint32_t>(ex.mmio_gpa), ex.io_is_in == 0u))
+                return set_regs(regs);
+        }
         return fault(r, kVecPf, static_cast<uint32_t>(ex.vendor_info1));
     case abi::kVmExitEoi:
         _machine.end_of_interrupt(static_cast<uint32_t>(ex.mmio_gpa));
@@ -568,9 +581,13 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now) {
         }
         // Native Ring-3 (kVmCapUser32) INT 0x80 for Win32 / Linux user-mode API thunks
         if (firmware && firmware->linux_user() && ex.mmio_gpa == kVecGp && ex.vendor_info1 == ((0x80u << 3) | 2u)) {
+            r.rip += 2u; // hal/x86 backs eip up to the 2-byte CD 80 instruction
+            const int fast = firmware->user_syscall_fast(_machine, r);
+            if (fast > 0) return true;
+            if (fast < 0) return false;
             abi::x86::VmRegs regs{};
             if (!get_regs(regs)) return false;
-            regs.rip += 2u; // hal/x86 backs eip up to the 2-byte CD 80 instruction
+            regs.rip += 2u;
             if (!firmware->user_syscall(_machine, regs, false)) return false;
             r.exit.irq_ready = (regs.rflags & kEflagsIf) ? 1u : 0u;
             return set_regs(regs);
@@ -581,18 +598,34 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now) {
             return true;
         }
         r.exit.irq_ready = 0;
+        if (firmware && firmware->linux_user()) {
+            const uint32_t vec = static_cast<uint32_t>(ex.mmio_gpa);
+            const uint32_t code = vec == kVecDe ? 0xC0000094u
+                                : vec == kVecBp ? 0x80000003u
+                                : vec == kVecUd ? 0xC000001Du
+                                : 0xC0000005u;
+            abi::x86::VmRegs regs{};
+            if (get_regs(regs) && firmware->user_exception(regs, code, static_cast<uint32_t>(regs.rip), false))
+                return set_regs(regs);
+        }
         return fault(r, static_cast<uint32_t>(ex.mmio_gpa), static_cast<uint32_t>(ex.vendor_info1));
     case abi::kVmExitVendor:
         if (firmware && _vm.software()) {
             uint32_t addr = 0;
             bool is_write = false;
             const bool access = _interpreter.take_access_fault(addr, is_write);
+            const int32_t fvec = _interpreter.take_fault_vec();
             const bool fetch = firmware->linux_user() && ex.vendor_info1 >= firmware->user_arena_size();
             if (fetch) addr = static_cast<uint32_t>(ex.vendor_info1), is_write = false;
-            const bool ud = ex.vendor_code == 0x0b0f || (ex.vendor_code & 0x38ff) == 0x38ff;
+            const bool ud = fvec == static_cast<int32_t>(kVecUd) || ex.vendor_code == 0x0b0f || (ex.vendor_code & 0x38ff) == 0x38ff;
+            const bool de = fvec == static_cast<int32_t>(kVecDe);
+            const bool bp = fvec == static_cast<int32_t>(kVecBp);
             abi::x86::VmRegs regs{};
-            if ((access || fetch || ud) && get_regs(regs) &&
-                firmware->user_exception(regs, ud ? 0xc000001du : 0xc0000005u, addr, is_write)) return set_regs(regs);
+            if ((access || fetch || ud || de || bp) && get_regs(regs)) {
+                const uint32_t code = de ? 0xC0000094u : bp ? 0x80000003u : ud ? 0xC000001Du : 0xC0000005u;
+                const uint32_t exc_addr = (access || fetch) ? addr : static_cast<uint32_t>(regs.rip);
+                if (firmware->user_exception(regs, code, exc_addr, is_write)) return set_regs(regs);
+            }
         }
         now = 0;
         if (_vm.caps().backend == abi::kVmBackendVm86 && ex.vendor_code == kVecGp && _interpreter.run(until)) {

@@ -85,6 +85,10 @@ void Machine::show_frame(uint64_t now, bool force_poll) {
         _next_frame = kNever;
         return;
     }
+    if (const uint64_t vga_next = _vga.next_frame_ns(now)) {
+        _next_frame = vga_next;
+        return;
+    }
     const uint64_t step = frame_interval_ns();
     if (_next_frame == kNever) {
         _next_frame = now + step;
@@ -118,7 +122,7 @@ void Machine::run_alone() {
                 return stop(Stop::kError);
             }
             r.flags = 0, r.event = 0;
-            if (!stopped() && r.exit.reason == abi::kVmExitIntr && r.limit_us) {
+            if (!stopped() && r.exit.reason == abi::kVmExitIntr && r.limit_us && _firmware->user_timer_due()) {
                 abi::x86::VmRegs regs{};
                 if (!cpu.get_regs(regs) || (_firmware->user_timer(*this, regs) && !cpu.set_regs(regs))) {
                     cpu.flush_regs();

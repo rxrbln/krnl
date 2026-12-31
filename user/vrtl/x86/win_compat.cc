@@ -1416,7 +1416,7 @@ uint32_t Win::k32_create_thread(Machine&, abi::x86::VmRegs& regs) {
 
     const uint32_t stack_sz = req_stack >= 262144u ? ((req_stack + 4095u) & ~4095u) : 262144u;
     const uint32_t stack_base = vm_alloc(0, stack_sz, 4096u);
-    const uint32_t teb_va = vm_alloc(0, _hw_vmx_svm ? 8192u : 4096u, 4096u);
+    const uint32_t teb_va = vm_alloc(0, (_hw_vmx_svm || _hw_user32) ? 8192u : 4096u, 4096u);
     if (!stack_base || !teb_va) {
         if (stack_base) (void)vm_free(stack_base);
         if (teb_va) (void)vm_free(teb_va);
@@ -1451,7 +1451,7 @@ uint32_t Win::k32_create_thread(Machine&, abi::x86::VmRegs& regs) {
     gt.stack_base = stack_base;
     gt.stack_size = stack_sz;
     gt.teb_va = teb_va;
-    if (_hw_vmx_svm) {
+    if (_hw_vmx_svm || _hw_user32) {
         gt.fx_va = teb_va + 4096u;
         wr16(gt.fx_va, 0x37fu); // initial x87 control word
         wr32(gt.fx_va + 24u, 0x1f80u); // initial MXCSR
@@ -1837,14 +1837,26 @@ uint32_t Win::k32_duplicate_handle(Machine&, abi::x86::VmRegs& regs) {
     return 1u;
 }
 
-uint32_t Win::k32_terminate_thread(Machine&, abi::x86::VmRegs& regs) {
+uint32_t Win::k32_terminate_thread(Machine& machine, abi::x86::VmRegs& regs) {
     const uint32_t h = arg(regs, 0);
-    for (GuestThread& t : _threads) {
+    const uint32_t code = arg(regs, 1);
+    if (h == 0xFFFFFFFEu /* GetCurrentThread() */) {
+        exit_current_thread(machine, regs, code);
+        return 1u;
+    }
+    for (size_t i = 0; i < _threads.size(); ++i) {
+        GuestThread& t = _threads[i];
         if (t.handle == h) {
+            if (i == _cur_thread) {
+                exit_current_thread(machine, regs, code);
+                return 1u;
+            }
             purge_thread_msgs(t.tid);
+            t.alive = false;
             t.exited = true;
-            t.exit_code = arg(regs, 1);
+            t.exit_code = code;
             if (HandleObj* ho = get_handle(h, HandleKind::kThread)) ho->flag0 = true;
+            reclaim_thread(t);
             break;
         }
     }
@@ -4979,9 +4991,22 @@ uint32_t Win::mm_time_kill_event(Machine&, abi::x86::VmRegs& regs) {
     return 1u;
 }
 
+bool Win::is_handle_signaled(uint32_t hv) const {
+    if (hv < 0x100u || (hv & 3u)) return true;
+    const size_t idx = (hv - 0x100u) >> 2;
+    if (idx >= _handles.size()) return true;
+    const HandleObj& h = _handles[idx];
+    if (h.kind == HandleKind::kNone) return true;
+    if (h.kind == HandleKind::kThread) return !(h.aux0 < _threads.size() && !_threads[h.aux0].exited);
+    if (h.kind == HandleKind::kEvent) return h.flag1;
+    if (h.kind == HandleKind::kSemaphore) return h.aux0 > 0u;
+    return true;
+}
+
 uint32_t Win::user_run_limit_us() const {
     if (_win16) return 0u;
-    // Only arm a preemption slice when another alive thread is runnable now or has a bounded wakeup deadline.
+    // Arm a preemption slice when another alive thread is runnable now, waiting on an in-guest CS,
+    // waiting on an already-signaled handle, or has a bounded wakeup deadline.
     uint32_t slice = 0u;
     const uint64_t now_ns = (_threads.size() > 1u) ? (qpc_now() * 1000ull) : 0ull;
     for (size_t i = 0; i < _threads.size(); ++i) {
@@ -4991,6 +5016,21 @@ uint32_t Win::user_run_limit_us() const {
         if (t.sleep_until_ns == 0u && t.wait_handle == 0u && t.wait_handles.empty() && t.wait_cs == 0u) {
             slice = 4000u;
             break;
+        }
+        if (t.wait_cs) {
+            const uint32_t owner = rd32(t.wait_cs + 12u);
+            if (owner == 0u || owner == t.tid) { slice = 1u; break; }
+            if (slice == 0u || 4000u < slice) slice = 4000u; // in-guest LeaveCriticalSection has no VM exit
+        }
+        if (t.wait_handle && is_handle_signaled(t.wait_handle)) { slice = 1u; break; }
+        if (!t.wait_handles.empty()) {
+            bool ready = t.wait_all;
+            for (uint32_t hv : t.wait_handles) {
+                const bool s = is_handle_signaled(hv);
+                if (t.wait_all && !s) { ready = false; break; }
+                if (!t.wait_all && s) { ready = true; break; }
+            }
+            if (ready) { slice = 1u; break; }
         }
         uint64_t wake_ns = 0u;
         if (t.sleep_until_ns) wake_ns = t.sleep_until_ns;
@@ -5010,6 +5050,40 @@ uint32_t Win::user_run_limit_us() const {
         if (static_cast<uint32_t>(remaining) < delay) delay = remaining;
     }
     return slice && delay * 1000u > slice ? slice : delay * 1000u;
+}
+
+bool Win::user_timer_due() const {
+    if (_win16) return false;
+    if (!_mm_timers.empty() && !_in_mm_timer && !_cur_thread && _dlg_stack.empty()) {
+        const uint32_t now = tick_ms();
+        for (const MmTimer& mt : _mm_timers)
+            if (static_cast<int32_t>(now - mt.next_fire_ms) >= 0) return true;
+    }
+    if (_threads.size() <= 1u) return false;
+    const uint64_t now_ns = qpc_now() * 1000ull;
+    if (now_ns >= _last_slice_ns + 3'500'000ull) return true;
+    for (size_t i = 0; i < _threads.size(); ++i) {
+        if (i == _cur_thread) continue;
+        const GuestThread& t = _threads[i];
+        if (!t.alive || t.exited || t.suspend_count > 0u) continue;
+        if (t.wait_cs) {
+            const uint32_t owner = rd32(t.wait_cs + 12u);
+            if (owner == 0u || owner == t.tid) return true;
+        }
+        if (t.wait_handle && is_handle_signaled(t.wait_handle)) return true;
+        if (!t.wait_handles.empty()) {
+            bool ready = t.wait_all;
+            for (uint32_t hv : t.wait_handles) {
+                const bool s = is_handle_signaled(hv);
+                if (t.wait_all && !s) { ready = false; break; }
+                if (!t.wait_all && s) { ready = true; break; }
+            }
+            if (ready) return true;
+        }
+        if (t.sleep_until_ns && now_ns >= t.sleep_until_ns) return true;
+        if (t.wait_deadline_ns && now_ns >= t.wait_deadline_ns) return true;
+    }
+    return false;
 }
 
 bool Win::user_timer(Machine& machine, abi::x86::VmRegs& regs) {
@@ -5060,7 +5134,7 @@ bool Win::pump_mm_timers(Machine& machine, abi::x86::VmRegs& regs) {
                 frame.is_mm_timer = true;
                 // Timer callbacks interrupt live x87 and SIMD calculations.
                 // Reserve separate state in the main thread's FXSAVE page.
-                if (_hw_vmx_svm && !_threads.empty() && _threads[0].fx_va) {
+                if ((_hw_vmx_svm || _hw_user32) && !_threads.empty() && _threads[0].fx_va) {
                     const uint32_t state = _threads[0].fx_va + 1024u;
                     const uint32_t entry = state + 512u;
                     const uint32_t leave = entry + 16u;

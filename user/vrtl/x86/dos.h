@@ -164,6 +164,7 @@ public:
     uint16_t dta_off() const { return _dta[1]; }
     void set_dta(uint16_t seg, uint16_t off) { _dta[0] = seg, _dta[1] = off; }
     bool is_console_handle(uint16_t handle) const;
+    bool direct_io(uint16_t handle, bool write, uint32_t linear_addr, uint32_t total, uint32_t& done, uint16_t& err);
     void call_int21_sync(abi::x86::VmRegs& regs, uint16_t stack_seg, uint16_t stack_sp);
 
 private:

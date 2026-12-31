@@ -334,12 +334,19 @@ uint32_t Win::vm_alloc(uint32_t prefer_va, uint32_t size, uint32_t align, bool e
     return va;
 }
 
+void Win::invalidate_jit(uint32_t va, uint32_t bytes) const {
+    if (bytes && _vm.software() && _machine && _machine->cpus() > 0)
+        _machine->cpu(0).interpreter().jit().invalidate_range(va, bytes);
+}
+
 bool Win::vm_free(uint32_t va) {
     auto it = std::lower_bound(_vm_blocks.begin(), _vm_blocks.end(), va,
                                [](const VmBlock& b, uint32_t v) { return b.va < v; });
     if (it == _vm_blocks.end() || it->va != va || it->free) return false;
+    const uint32_t freed_size = it->size;
     size_t i = static_cast<size_t>(it - _vm_blocks.begin());
     _vm_blocks[i].free = true;
+    invalidate_jit(va, freed_size);
     if (i + 1u < _vm_blocks.size() && _vm_blocks[i + 1u].free &&
         static_cast<uint64_t>(_vm_blocks[i].va) + _vm_blocks[i].size == _vm_blocks[i + 1u].va) {
         _vm_blocks[i].size += _vm_blocks[i + 1u].size;
@@ -639,10 +646,7 @@ bool Win::close_handle(uint32_t h) {
     if (o->dsb) {
         DSoundBuffer* const target = o->dsb.get();
         _dsound_mutex.lock();
-        if (target->playing) {
-            target->playing = false;
-            if (_dsb_playing_count > 0u) --_dsb_playing_count;
-        }
+        set_dsb_playing(*target, false);
         for (size_t i = 0; i < _dsb_list.size(); ++i) {
             if (_dsb_list[i] == target) {
                 _dsb_list[i] = _dsb_list.back();
@@ -750,7 +754,7 @@ uint32_t Win::emit_thunk_stub(uint32_t id, uint8_t arg_count, bool is_cdecl) {
     p[0] = 0xB8u;
     memcpy(p + 1, &id, 4u);
     uint8_t off = 5u;
-    if (_hw_vmx_svm) {
+    if (_hw_vmx_svm || _hw_user32) {
         p[off++] = 0x89u;
         p[off++] = 0xE1u;
     }
@@ -769,7 +773,7 @@ uint32_t Win::emit_thunk_stub(uint32_t id, uint8_t arg_count, bool is_cdecl) {
 
 Win::ThunkMode Win::classify_thunk_mode(ApiFn fn) {
     if (fn == &Win::dx_did_enum_objects) return Win::ThunkMode::kFull;
-    if (fn == &Win::k32_create_thread || fn == &Win::k32_exit_thread || fn == &Win::k32_load_library_a ||
+    if (fn == &Win::k32_create_thread || fn == &Win::k32_exit_thread || fn == &Win::k32_terminate_thread || fn == &Win::k32_load_library_a ||
         fn == &Win::u32_set_window_pos || fn == &Win::u32_set_focus || fn == &Win::u32_create_window_ex_a || fn == &Win::u32_create_window_ex_w || fn == &Win::u32_get_message_a ||
         fn == &Win::u32_dispatch_message_a || fn == &Win::u32_send_message_a || fn == &Win::u32_wait_message ||
         fn == &Win::u32_msg_wait_for_multiple || fn == &Win::u32_call_wndproc_a ||
@@ -889,28 +893,27 @@ void Win::register_fast_stubs() {
     (void)register_native_stub("kernel32.dll", "InterlockedCompareExchange", kInterlockedCmpxchgCode, sizeof(kInterlockedCmpxchgCode));
     (void)register_native_stub("kernel32.dll", "LeaveCriticalSection", kLeaveCsCode, sizeof(kLeaveCsCode));
 
-    // EnterCriticalSection fast path: acquire uncontended / recursive lock in-guest; jump to fallback on contention
+    // EnterCriticalSection fast path: atomic cmpxchg for uncontended acquire + recursive check; jump to fallback on contention
     if (const auto it = _api_by_name.find("kernel32.dll!EnterCriticalSection"); it != _api_by_name.end()) {
         const uint32_t fallback_va = it->second;
         uint8_t code[] = {
             0x8B, 0x4C, 0x24, 0x04,                   // 00: mov ecx, [esp+4]
             0x85, 0xC9,                               // 04: test ecx, ecx
-            0x74, 0x1C,                               // 06: jz 0x24
+            0x74, 0x1A,                               // 06: jz 0x22
             0x64, 0x8B, 0x15, 0x24, 0x00, 0x00, 0x00, // 08: mov edx, fs:[0x24]
-            0x8B, 0x41, 0x0C,                         // 0F: mov eax, [ecx+12]
-            0x85, 0xC0,                               // 12: test eax, eax
-            0x74, 0x08,                               // 14: jz 0x1E
-            0x39, 0xD0,                               // 16: cmp eax, edx
-            0x0F, 0x85, 0x00, 0x00, 0x00, 0x00,       // 18: jne fallback_va (rel32 at +26, next ip at +30)
-            0x89, 0x51, 0x0C,                         // 1E: mov [ecx+12], edx
-            0xFF, 0x41, 0x08,                         // 21: inc dword ptr [ecx+8]
-            0x31, 0xC0,                               // 24: xor eax, eax
-            0xC2, 0x04, 0x00                          // 26: ret 4
+            0x31, 0xC0,                               // 0F: xor eax, eax
+            0x0F, 0xB1, 0x51, 0x0C,                   // 11: cmpxchg [ecx+12], edx
+            0x74, 0x08,                               // 15: jz 0x1F (acquired unowned)
+            0x39, 0xD0,                               // 17: cmp eax, edx (recursive?)
+            0x0F, 0x85, 0x00, 0x00, 0x00, 0x00,       // 19: jne fallback_va (rel32 at +27, next ip at +31)
+            0xFF, 0x41, 0x08,                         // 1F: inc dword ptr [ecx+8]
+            0x31, 0xC0,                               // 22: xor eax, eax
+            0xC2, 0x04, 0x00                          // 24: ret 4
         };
         const uint32_t stub_va = (_next_thunk_va + 15u) & ~15u;
         if (stub_va + sizeof(code) <= kThunkLimitVa) {
-            const int32_t rel = static_cast<int32_t>(fallback_va - (stub_va + 30u));
-            memcpy(code + 26u, &rel, 4u);
+            const int32_t rel = static_cast<int32_t>(fallback_va - (stub_va + 31u));
+            memcpy(code + 27u, &rel, 4u);
             (void)register_native_stub("kernel32.dll", "EnterCriticalSection", code, sizeof(code));
         }
     }
@@ -1076,6 +1079,7 @@ bool Win::user_segment(uint16_t sel, abi::x86::VmSeg& out) const {
 }
 
 bool Win::start(Machine& machine, const char* path, int argc, char* const* argv, uint32_t tsc_max_mhz) {
+    _machine = &machine;
     _base = _vm.ram_at(0, _vm.ram_size());
     _arena_size = _vm.ram_size();
     if (!_base || _arena_size < (16u << 20)) {
@@ -1476,15 +1480,18 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv,
         main_t.stack_base = kStackBaseVa;
         main_t.stack_size = kStackTopVa - kStackBaseVa;
         main_t.teb_va = kTebVa;
-        if (_hw_vmx_svm) {
+        if (_hw_vmx_svm || _hw_user32) {
             main_t.fx_va = vm_alloc(0, 4096u, 4096u);
             if (!main_t.fx_va) return false;
+            wr16(main_t.fx_va, 0x37fu);
+            wr32(main_t.fx_va + 24u, 0x1f80u);
         }
         main_t.fs_sel = r.fs.selector;
         main_t.regs = r;
         main_t.alive = true;
         _threads.push_back(std::move(main_t));
         _cur_thread = 0;
+        _last_slice_ns = qpc_now() * 1000ull;
     }
 
     if (_allow_window && Window::possible(_vm.ring())) {
@@ -1646,26 +1653,56 @@ bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force, siz
     // Switch to next thread
     _cur_thread = next;
     _api_slice_ticks = 0;
+    _last_slice_ns = qpc_now() * 1000ull;
     GuestThread& nxt = _threads[_cur_thread];
     regs = nxt.regs;
-    if (_hw_vmx_svm && cur.fx_va && nxt.fx_va) {
+    if ((_hw_vmx_svm || _hw_user32) && nxt.fx_va) {
         // VmRegs only carries integer state. Switch the guest x87 and SSE
         // state in the vCPU before continuing the incoming thread.
-        const uint32_t save = cur.fx_va, restore = nxt.fx_va;
+        const uint32_t save = (!cur.exited && cur.fx_va) ? cur.fx_va : 0u;
+        const uint32_t restore = nxt.fx_va;
         const uint32_t code = restore + 512u;
-        const uint8_t stub[] = {
-            0x0f, 0xae, 0x05, 0, 0, 0, 0, // fxsave [save]
-            0x0f, 0xae, 0x0d, 0, 0, 0, 0, // fxrstor [restore]
-            0xe9, 0, 0, 0, 0,             // jmp original EIP
-        };
-        if (uint8_t* p = gptr(code, sizeof(stub))) {
-            memcpy(p, stub, sizeof(stub));
-            wr32(code + 3u, save);
-            wr32(code + 10u, restore);
-            wr32(code + 15u, static_cast<uint32_t>(regs.rip) - code - sizeof(stub));
-            regs.rip = code;
+        if (save) {
+            const uint8_t stub[] = {
+                0x0f, 0xae, 0x05, 0, 0, 0, 0, // fxsave [save]
+                0x0f, 0xae, 0x0d, 0, 0, 0, 0, // fxrstor [restore]
+                0xe9, 0, 0, 0, 0,             // jmp original EIP
+            };
+            if (uint8_t* p = gptr(code, sizeof(stub))) {
+                memcpy(p, stub, sizeof(stub));
+                wr32(code + 3u, save);
+                wr32(code + 10u, restore);
+                wr32(code + 15u, static_cast<uint32_t>(regs.rip) - code - sizeof(stub));
+                regs.rip = code;
+            }
+        } else {
+            const uint8_t stub[] = {
+                0x0f, 0xae, 0x0d, 0, 0, 0, 0, // fxrstor [restore]
+                0xe9, 0, 0, 0, 0,             // jmp original EIP
+            };
+            if (uint8_t* p = gptr(code, sizeof(stub))) {
+                memcpy(p, stub, sizeof(stub));
+                wr32(code + 3u, restore);
+                wr32(code + 8u, static_cast<uint32_t>(regs.rip) - code - sizeof(stub));
+                regs.rip = code;
+            }
+        }
+    } else if (_vm.software() && machine.cpus() > 0u) {
+        JitState& js = machine.cpu(0).interpreter().state();
+        if (!cur.exited) {
+            cur.sw_x87 = js.x87;
+            cur.sw_sse = js.sse;
+            cur.sw_fpu_valid = true;
+        }
+        if (nxt.sw_fpu_valid) {
+            js.x87 = nxt.sw_x87;
+            js.sse = nxt.sw_sse;
+        } else {
+            js.x87.reset();
+            js.sse = JitState::Sse{};
         }
     }
+    if (cur.exited) reclaim_thread(cur);
     regs.fs = {nxt.fs_sel, _fs_attrib, 0x00000FFFu, nxt.teb_va};
     _cb_frames = std::move(nxt.cb_frames);
     _tls_vals = std::move(nxt.tls_vals);
@@ -1673,8 +1710,21 @@ bool Win::yield_thread(Machine& machine, abi::x86::VmRegs& regs, bool force, siz
     return true;
 }
 
+void Win::reclaim_thread(GuestThread& t) {
+    if (t.stack_base && t.stack_base != kStackBaseVa) {
+        (void)vm_free(t.stack_base);
+        t.stack_base = 0;
+        t.stack_size = 0;
+    }
+    if (t.teb_va && t.teb_va != kTebVa) {
+        (void)vm_free(t.teb_va);
+        t.teb_va = 0;
+        t.fx_va = 0;
+    }
+}
+
 bool Win::in_fx_trampoline(const abi::x86::VmRegs& regs) const {
-    if (!_hw_vmx_svm || _cur_thread >= _threads.size() || !_threads[_cur_thread].fx_va) return false;
+    if ((!_hw_vmx_svm && !_hw_user32) || _cur_thread >= _threads.size() || !_threads[_cur_thread].fx_va) return false;
     const uint32_t fx = _threads[_cur_thread].fx_va;
     const uint32_t stub = fx + 512u;
     if (regs.rip >= stub && regs.rip < stub + 19u) return true;
@@ -1854,7 +1904,7 @@ bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/
 
 int Win::user_syscall_fast(Machine& machine, abi::x86::VmRun& run) {
     if (_win16) return 0;
-    if (!_hw_vmx_svm) return 0;
+    if (!_hw_vmx_svm && !_hw_user32) return 0;
     const uint32_t id = static_cast<uint32_t>(run.rax);
     if (id >= _thunks.size()) return 0; // sentinel (callback return / thread exit / dialog loop) or invalid
     const ThunkEntry& te = _thunks[id];

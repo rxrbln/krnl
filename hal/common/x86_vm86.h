@@ -11,8 +11,8 @@
 
 namespace hal::x86 {
 
-// IOPL and NT have no effect in real mode, but programs detect a 386 by them.
-constexpr uint32_t kVm86Kept = static_cast<uint32_t>(hw::kEflagsIopl | hw::kEflagsNt), kVm86Flags = 0x00000DD5u; // the latter are the guest's in the CPU
+// IOPL/NT/AC/ID have no privileged effect in real mode, but programs detect 386/486/CPUID by toggling them.
+constexpr uint32_t kVm86Kept = static_cast<uint32_t>(hw::kEflagsIopl | hw::kEflagsNt | hw::kEflagsAc | hw::kEflagsId), kVm86Flags = 0x00000DD5u; // the latter are the guest's in the CPU
 
 // Memory: bool read(uint32_t gpa, uint8_t&), bool write(uint32_t gpa, uint8_t),
 // const uint8_t* map_read(uint32_t gpa) const, uint8_t* map_write(uint32_t gpa) const
@@ -220,7 +220,7 @@ template <class Memory> struct Vm86Monitor {
                     return fail(abi::kVmExitMmio);
                 }
             }
-            set_flags(popped);
+            set_flags(popped, wide);
             sti_shadow = false;
             ip = new_ip & 0xFFFFu;
             cs = new_cs & 0xFFFFu;
@@ -228,7 +228,7 @@ template <class Memory> struct Vm86Monitor {
         }
         case 0x9D: // POPF
             if (!pop(popped, slot)) return fail(abi::kVmExitMmio);
-            set_flags(popped);
+            set_flags(popped, wide);
             sti_shadow = false;
             break;
         case 0xF4: // HLT
@@ -279,9 +279,9 @@ template <class Memory> struct Vm86Monitor {
     }
 
 private:
-    void set_flags(uint32_t v) {
+    void set_flags(uint32_t v, bool wide) {
         flags = v & kVm86Flags;
-        kept = v & kVm86Kept;
+        kept = wide ? (v & kVm86Kept) : ((kept & ~0xFFFFu) | (v & kVm86Kept & 0xFFFFu));
         vif = (v & hw::kEflagsIf) != 0;
     }
 };

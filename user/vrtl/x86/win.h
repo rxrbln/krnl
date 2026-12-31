@@ -46,6 +46,7 @@ public:
     bool user_exception(abi::x86::VmRegs&, uint32_t, uint32_t, bool = false) override;
     bool user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool mode64) override;
     uint32_t user_run_limit_us() const override;
+    bool user_timer_due() const override;
     bool user_timer(Machine& machine, abi::x86::VmRegs& regs) override;
     bool in_fx_trampoline(const abi::x86::VmRegs& regs) const;
     int  user_syscall_fast(Machine& machine, abi::x86::VmRun& run) override;
@@ -458,6 +459,9 @@ private:
         std::vector<uint32_t> wait_handles;
         bool wait_all = false;
         uint32_t wait_cs = 0u;
+        X87 sw_x87{};
+        JitState::Sse sw_sse{};
+        bool sw_fpu_valid = false;
         uint64_t sleep_until_ns = 0u;
         uint64_t wait_deadline_ns = 0u;
         bool quit_posted = false;
@@ -1561,6 +1565,9 @@ private:
     std::vector<MmTimer> _mm_timers;
     uint32_t _next_mm_timer_id = 1;
     bool _in_mm_timer = false;
+    uint64_t _last_slice_ns = 0;
+    void reclaim_thread(GuestThread& t);
+    bool is_handle_signaled(uint32_t hv) const;
     X87 _mm_timer_saved_x87{};
     JitState::Sse _mm_timer_saved_sse{};
     uint32_t _last_key_vk = 0;
@@ -1684,6 +1691,7 @@ private:
         {800u, 600u, 8u}, {800u, 600u, 16u}, {800u, 600u, 32u},
         {1024u, 768u, 16u}, {1024u, 768u, 32u},
     };
+    void invalidate_jit(uint32_t va, uint32_t bytes) const;
     uint32_t _dd_width = 640, _dd_height = 480, _dd_bpp = 8;
     uint32_t _dd_primary = 0;
     uint32_t _dd_palette = 0;
@@ -1694,6 +1702,7 @@ private:
     std::vector<uint32_t> _dsb_handles;
     std::vector<DSoundBuffer*> _dsb_list;
     uint32_t _dsb_playing_count = 0;
+    Machine* _machine = nullptr;
 };
 
 } // namespace vrtl

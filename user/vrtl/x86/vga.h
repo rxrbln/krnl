@@ -84,6 +84,7 @@ public:
     uint32_t lines() const;
     Vbe& vbe() { return _vbe; }
     uint64_t frame_ns() const { return _beam.frame_ns; }
+    uint64_t next_frame_ns(uint64_t now) const; // next VGA frame rollover for phase-locked display
     uint64_t retrace(uint64_t now) const; // when the next one begins
     uint64_t retrace_edge(uint64_t now) const; // when vertical retrace bit 3 next flips
 
@@ -173,6 +174,7 @@ private:
     Beam beam() const;
     void update_beam();
     void sync_latch() const;
+    uint64_t latch_frame(uint64_t now) const;
     uint8_t status(uint64_t now) const;
     void set_vertical(uint32_t lines);
     void set_scans(uint32_t height, bool doubled);
@@ -209,7 +211,7 @@ private:
     mutable uint32_t _latched_start = 0;
     mutable uint8_t _latched_preset = 0, _latched_pan = 0;
     mutable bool _pel_pan_used = false;
-    mutable uint64_t _frame_base = 0, _last_pan_ns = 0;
+    mutable uint64_t _frame_base = 0, _last_pan_ns = 0, _last_status_ns = 0;
     mutable uint64_t _blink_base = 0;
     mutable uint32_t _blink_tick = 0;
     mutable uint64_t _last_hash = 0, _last_reg_hash = 0;

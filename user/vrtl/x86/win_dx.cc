@@ -236,8 +236,10 @@ void Win::present_ddraw_primary() {
     const bool same_pic = _dd_pic_valid && _pic.width == w && _pic.height == hh &&
                           _pic.format == want_fmt && _pic.count() == npix;
     if (bands == 0ull && win_ready && same_pic) return;
+    const uint64_t orig_bands = bands;
     const bool partial = !_gl_active && win_ready && same_pic && bands != ~0ull && bands != 0ull &&
                          __builtin_popcountll(bands) < 48;
+    const bool keep_pic = !_gl_active && (s.back_handle == 0u || orig_bands != ~0ull);
     if (!partial) bands = ~0ull;
 
     _pic.width = w;
@@ -281,6 +283,9 @@ void Win::present_ddraw_primary() {
             if (partial) {
                 _dd_pic_valid = true;
                 _window->show(_pic, false, 0u, ~0u, bands);
+            } else if (keep_pic) {
+                _dd_pic_valid = true;
+                _window->show(_pic, false);
             } else {
                 _dd_pic_valid = false;
                 _window->show(_pic, true);
@@ -322,9 +327,9 @@ void Win::present_ddraw_primary() {
         const bool is_555 = (s.r_mask == 0x7C00u);
         const uint32_t* lut = nullptr;
         if (is_555) {
-            if (_dd_lut555.empty()) {
-                _dd_lut555.resize(65536u);
-                for (uint32_t p = 0; p < 65536u; ++p) {
+            if (_dd_lut555.size() < 32768u) {
+                _dd_lut555.resize(32768u);
+                for (uint32_t p = 0; p < 32768u; ++p) {
                     const uint32_t r5 = (p >> 10) & 0x1Fu;
                     const uint32_t g5 = (p >> 5) & 0x1Fu;
                     const uint32_t b5 = p & 0x1Fu;
@@ -336,7 +341,7 @@ void Win::present_ddraw_primary() {
             }
             lut = _dd_lut555.data();
         } else {
-            if (_dd_lut565.empty()) {
+            if (_dd_lut565.size() < 65536u) {
                 _dd_lut565.resize(65536u);
                 for (uint32_t p = 0; p < 65536u; ++p) {
                     const uint32_t r5 = (p >> 11) & 0x1Fu;
@@ -350,6 +355,7 @@ void Win::present_ddraw_primary() {
             }
             lut = _dd_lut565.data();
         }
+        const uint32_t lut_mask = is_555 ? 0x7FFFu : 0xFFFFu;
         for_dirty_ranges([&](uint32_t y0, uint32_t y1) {
             for (uint32_t y = y0; y < y1; ++y) {
                 const uint8_t* row = src + static_cast<size_t>(y) * s.pitch;
@@ -358,15 +364,15 @@ void Win::present_ddraw_primary() {
                 for (; x + 4u <= w; x += 4u) {
                     uint64_t q = 0;
                     memcpy(&q, row + static_cast<size_t>(x) * 2u, 8u);
-                    dst[x + 0u] = lut[q & 0xFFFFu];
-                    dst[x + 1u] = lut[(q >> 16) & 0xFFFFu];
-                    dst[x + 2u] = lut[(q >> 32) & 0xFFFFu];
-                    dst[x + 3u] = lut[q >> 48];
+                    dst[x + 0u] = lut[q & lut_mask];
+                    dst[x + 1u] = lut[(q >> 16) & lut_mask];
+                    dst[x + 2u] = lut[(q >> 32) & lut_mask];
+                    dst[x + 3u] = lut[(q >> 48) & lut_mask];
                 }
                 for (; x < w; ++x) {
                     uint16_t p = 0;
                     memcpy(&p, row + static_cast<size_t>(x) * 2u, 2u);
-                    dst[x] = lut[p];
+                    dst[x] = lut[p & lut_mask];
                 }
             }
         });
@@ -415,6 +421,9 @@ void Win::present_ddraw_primary() {
         if (partial) {
             _dd_pic_valid = true;
             _window->show(_pic, false, 0u, ~0u, bands);
+        } else if (keep_pic) {
+            _dd_pic_valid = true;
+            _window->show(_pic, false);
         } else {
             _dd_pic_valid = false;
             _window->show(_pic, true);

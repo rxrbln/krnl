@@ -144,11 +144,12 @@ void Dpmi::enter(abi::x86::VmRegs& g) {
     _psp_sel = psp;
     _pm_dta = {psp, kPspTail};
     _active = true;
+    if (_machine) _machine->set_dpmi_int31_hooked(_vectors[0x31].selector != kHostSelector);
     set(g, true);
     g.cs = segment(code), g.rip = ip;
     g.ss = segment(ss), g.rsp = static_cast<uint16_t>(g.rsp + 4u);
     g.ds = segment(data), g.es = segment(psp), g.fs = g.gs = {};
-    g.rflags &= ~kEflagsCf;
+    g.rflags &= ~(kEflagsCf | kEflagsVm);
 }
 
 void Dpmi::stub(abi::x86::VmRegs& g, uint32_t index) {
@@ -182,15 +183,20 @@ void Dpmi::end(abi::x86::VmRegs& g, uint8_t code) {
             m->set_callback(on ? _mouse_mask : 0u, on ? kRom : 0u, on ? static_cast<uint16_t>(kDpmiStubs + kMouseCallback * kDpmiStub) : 0u);
         }
         _active = true;
+        if (_machine) _machine->set_dpmi_int31_hooked(_vectors[0x31].selector != kHostSelector);
     } else {
         _active = false;
         _saved.clear();
+        _table.clear();
+        _used.clear();
+        sync_ldt(old_ldt);
         _linear_blocks.clear();
         _phys_maps.clear();
         _dpmi1_owner = 0;
         _psp = 0;
         _mouse_handler = {}, _mouse_mask = 0;
         if (Mouse* const m = _dos.mouse()) m->set_callback(0, 0, 0);
+        if (_machine) _machine->set_dpmi_int31_hooked(false);
     }
     g.ds = g.es = g.fs = g.gs = segment(ending_psp);
     g.rflags = kEflagsFixed;
@@ -216,6 +222,7 @@ void Dpmi::on_dos_end(uint16_t psp) {
         }
         _active = true;
         _protected = false;
+        if (_machine) _machine->set_dpmi_int31_hooked(_vectors[0x31].selector != kHostSelector);
     } else {
         _active = false;
         _protected = false;
@@ -229,6 +236,7 @@ void Dpmi::on_dos_end(uint16_t psp) {
         _psp = 0;
         _mouse_handler = {}, _mouse_mask = 0;
         if (Mouse* const m = _dos.mouse()) m->set_callback(0, 0, 0);
+        if (_machine) _machine->set_dpmi_int31_hooked(false);
     }
 }
 

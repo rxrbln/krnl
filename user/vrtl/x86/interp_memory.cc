@@ -257,7 +257,7 @@ uint64_t Interpreter::linear(Seg seg, uint64_t offset, uint32_t bytes, bool writ
         return va;
     }
     if (_mode == 4 && offset <= 0xFFFFFFFFull - (bytes - 1u)) {
-        if (!_supervisor && (_shape.flat >> seg & 1u)) return offset;
+        if (!_supervisor && (_shape.flat >> seg & 1u) && (!write || seg != kCs)) return offset;
         if (_supervisor && seg == kSs && _g.ss.base == 0 && _g.ss.limit == 0xFFFFFFFFu && (_g.ss.attrib & 0x82u) == 0x82u && !(_g.ss.attrib & 0xCu)) return offset;
     }
     const abi::x86::VmSeg& s = *(const abi::x86::VmSeg*[]){&_g.es, &_g.cs, &_g.ss, &_g.ds, &_g.fs, &_g.gs}[seg];

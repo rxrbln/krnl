@@ -57,6 +57,11 @@ public:
         _fault = false, vec = _fault_vec, err = _fault_err;
         return true;
     }
+    int32_t take_fault_vec() {
+        if (!_fault) return -1;
+        _fault = false;
+        return static_cast<int32_t>(_fault_vec);
+    }
 
 private:
     friend class Jit;

@@ -882,6 +882,7 @@ uint32_t Win::load_pe_module_fd(int fd, const std::string& host_path, const std:
         }
     }
 
+    invalidate_jit(load_base, img_size);
     if (!is_exe && init_dlls) init_dlls->push_back(load_base);
     return load_base;
 }

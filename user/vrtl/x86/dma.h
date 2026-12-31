@@ -12,6 +12,8 @@ namespace vrtl {
 class Dma {
 public:
     explicit Dma(Vm& vm) : _vm(vm) {}
+    using WriteHook = void (*)(void*, uint64_t gpa, uint64_t bytes);
+    void set_write_hook(WriteHook fn, void* ctx) { _write_hook = fn, _write_ctx = ctx; }
     static bool has(uint16_t port);
     void io(uint16_t port, bool in, uint8_t& v);
 
@@ -34,6 +36,8 @@ private:
     static void set_half(uint16_t& v, bool high, uint8_t b) { v = static_cast<uint16_t>(high ? (v & 0xFFu) | b << 8 : (v & 0xFF00u) | b); }
 
     Vm& _vm;
+    WriteHook _write_hook = nullptr;
+    void* _write_ctx = nullptr;
     Channel _channels[hw::kDmaChannels];
     Controller _controllers[2];
     uint8_t _pages[hw::kDmaPagePorts] = {};

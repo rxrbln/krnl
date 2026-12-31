@@ -77,6 +77,12 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
         }
         return _b.op(::Op::Add, _direct_ram, va_w);
     }
+    if (write && seg == kCs && (_shape.flat >> seg & 1u)) {
+        Block* const never = _b.block();
+        _b.br(is(::Op::Ne, _b.c(0), _b.c(0)), never, slow, RirBuilder::kNever);
+        _b.bb = never;
+        return _b.word(0);
+    }
     if (!(_shape.flat >> seg & 1u)) {
         Block* const inside = _b.block();
         const Value end = (_shape.direct & 64u) ? _b.c(0xFFFDu) : (write ? _seg_store_end[seg] : _seg_load_end[seg]);
@@ -232,9 +238,10 @@ void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
         _use_traps ? _b.store_trap(bytes, addr, v, trap_bb) : _b.store(bytes, addr, v);
     };
     const bool bail = !(_shape.direct & 3u) || ((_shape.direct & 3u) == 3u && !_region.no_bail);
-    const bool flat = (_shape.flat >> seg & 1u) != 0;
+    const bool cs_ro_write = seg == kCs && (_shape.flat >> kCs & 1u) && !(_shape.direct & 16u);
+    const bool flat = (_shape.flat >> seg & 1u) != 0 && !cs_ro_write;
     const bool const_ram = flat && offset->op == ::Op::Const && is_const_direct32_ram(static_cast<uint32_t>(offset->imm), bytes);
-    const bool vga = !const_ram && (_shape.direct & 4u) && seg != kSs && (bytes == 1 || bytes == 2 || bytes == 4);
+    const bool vga = !const_ram && !cs_ro_write && (_shape.direct & 4u) && seg != kSs && (bytes == 1 || bytes == 2 || bytes == 4);
     if (bail && !vga) {
         Block* const rbb = retry();
         emit_st(access(seg, offset, bytes, true, rbb), rbb);
@@ -384,7 +391,8 @@ Value Lowering::cached_addr(const Insn& in, uint32_t bytes, bool write) {
     const bool direct32_nobail = direct32 && _region.no_bail;
     const bool real16 = (_shape.direct & 64u) != 0 && (_shape.direct & 1u) != 0;
     const bool const_ram = in.base == kNoReg && in.index == kNoReg && !in.rip && !(_insn && _insn->patched && in.disp_bytes) &&
-                           (_shape.flat >> in.seg & 1u) && is_const_direct32_ram(static_cast<uint32_t>(in.disp), bytes);
+                           (_shape.flat >> in.seg & 1u) && (!write || in.seg != kCs || (_shape.direct & 16u) != 0) &&
+                           is_const_direct32_ram(static_cast<uint32_t>(in.disp), bytes);
     const bool direct32_ok = direct32 && (in.seg == kSs || const_ram || (!_region.no_bail && (!write || !(_shape.direct & 4u))));
     const bool real16_ok = real16 && (in.seg == kSs || (!_region.no_bail && (!write || !(_shape.direct & 4u))));
     const bool can_cache = !(_shape.direct & 3u) || direct32_ok || real16_ok;

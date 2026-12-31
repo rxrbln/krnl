@@ -37,6 +37,12 @@ constexpr uint16_t kPort92 = 0x92, kFpuBusy = 0xF0, kGameport = 0x201, kLpt1Base
 
 Machine::Machine(Vm& vm, Console& console, PciBus& pci, Firmware* firmware, Screen* screen) : _vm(vm), _console(console), _pci(pci), _firmware(firmware), _screen(screen) {
     _cpus.push(new Cpu(*this, vm, 0));
+    if (_vm.software()) {
+        _dma.set_write_hook([](void* ctx, uint64_t gpa, uint64_t bytes) {
+            auto* m = static_cast<Machine*>(ctx);
+            for (Cpu* c : m->_cpus) c->interpreter().jit().invalidate_range(gpa, bytes);
+        }, this);
+    }
 }
 
 Machine::~Machine() {
@@ -424,7 +430,12 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v, uint64
         if (!vga_status_in) _vga_poll_count = 0, _vga_poll_seen = 0;
         if (!is_vga) {
             if (power_io(port, in, size, v, now)) return false;
-            if (_fw_cfg.io(port, in, size, v, _vm)) return false;
+            uint64_t fw_gpa = 0, fw_len = 0;
+            if (_fw_cfg.io(port, in, size, v, _vm, &fw_gpa, &fw_len)) {
+                if (fw_len && _vm.software())
+                    for (Cpu* c : _cpus) c->interpreter().jit().invalidate_range(fw_gpa, fw_len);
+                return false;
+            }
             if (Ide::has(port) && _ide.io(port, in, size, v)) {
                 update_lines();
                 return false;
@@ -493,15 +504,15 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v, uint64
                 if (poll_now >= next_t || poll_now >= _next_frame) {
                     _vga_poll_break = true;
                     _vga_poll_count = 0;
-                } else if (target > poll_now + 2'500'000u) {
-                    // Wake 2 ms early so host scheduler jitter never overshoots VBlank or delays PIT/SB16 IRQs.
-                    const uint64_t ms = (target - poll_now - 2'000'000u) / 1'000'000u;
+                } else if (target > poll_now + 1'500'000u) {
+                    // Wake 1 ms early so host scheduler jitter never overshoots VBlank or delays PIT/SB16 IRQs.
+                    const uint64_t ms = (target - poll_now - 1'000'000u) / 1'000'000u;
                     poll(nullptr, 0, static_cast<int>(ms > 10u ? 10u : ms));
                     _vga_poll_count = 0;
                     _port_slept = true;
                     const uint64_t after = now_ns();
                     if (after >= next_t || after >= _next_frame) _vga_poll_break = true;
-                } else if (target > poll_now + 150'000u && (_vga_poll_count & 15u) == 0u) {
+                } else if (target > poll_now + 1'000'000u && (_vga_poll_count & 15u) == 0u) {
                     usleep(0);
                     _port_slept = true;
                 }
@@ -519,7 +530,7 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v, uint64_t& now) {
     if (port >= 0x100u) {
         if (Vga::has(port)) {
             const bool need_now = (in && (port == kVgaStatus || port == kVgaStatus - (kVgaColorFirst - kVgaFirst))) ||
-                                  (!in && (port == kVgaAttrIndex || port == kVgaCrtcData || port == kVgaCrtcData - (kVgaColorFirst - kVgaFirst)) && _vga.pel_pan_active());
+                                  (!in && (port == kVgaAttrIndex || port == kVgaCrtcData || port == kVgaCrtcData - (kVgaColorFirst - kVgaFirst)));
             const uint64_t t = need_now ? get_now() : 0;
             _vga.io(port, in, v, t);
             return true;

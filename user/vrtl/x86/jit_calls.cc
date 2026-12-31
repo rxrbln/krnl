@@ -89,6 +89,7 @@ void JitCalls::store(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t byt
             return;
         }
         if (p->host) {
+            if (!p->write) return;
             if (!i._jit.code_page(p->gpa)) {
                 memcpy(p->host + at, &v, n);
             } else if (memcmp(p->host + at, &v, n) != 0) {
@@ -98,7 +99,7 @@ void JitCalls::store(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t byt
                     return;
                 }
                 memcpy(p->host + at, &v, n);
-                if (hits) i._jit.invalidate_range(p->gpa + at, n);
+                if (hits && !i._jit.refresh_fields(p->gpa + at, n, p->host)) i._jit.invalidate_range(p->gpa + at, n);
             }
             return;
         }
@@ -161,7 +162,7 @@ uintptr_t JitCalls::rep_string(JitState* s, const void* insn) {
         constexpr uint32_t kBatch = 65536;
         uint32_t left = kBatch;
         if (compares) {
-            if (!rev && in.size <= 4) {
+            if (!rev && in.size <= 8) {
                 while (left && (i._g.rcx & mask)) {
                     bool finished = false;
                     const uint32_t done = i.ram_scan_cmp(in, left, finished);
@@ -197,6 +198,8 @@ uintptr_t JitCalls::sys_flow(JitState* s, const void* insn) {
     const Insn& in = *static_cast<const Insn*>(insn);
     const uint8_t prev_mode = i._mode;
     const uint8_t prev_cpl = i._cpl;
+    const JitShape prev_shape = i._shape;
+    const uint64_t prev_cs_base = i._g.cs.base;
     s->settle();
     i._pf_fault = false, i._fault = false, i._last = false, i._region_changed = false;
     if (!i.attempt(in)) {
@@ -204,7 +207,7 @@ uintptr_t JitCalls::sys_flow(JitState* s, const void* insn) {
         return 0;
     }
     if (i._last || i._region_changed || i._machine.stopped() || (s->g.rflags & hw::kEflagsTf) || i._mode != prev_mode ||
-        (i._mode != 8 && i._cpl != prev_cpl)) {
+        (i._mode != 8 && i._cpl != prev_cpl) || !(i._shape == prev_shape) || i._g.cs.base != prev_cs_base) {
         s->retry = 0;
         return 0;
     }

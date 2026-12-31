@@ -1903,7 +1903,7 @@ uint32_t Win::gdi_bit_blt(Machine&, abi::x86::VmRegs& regs) {
                     else row[x] = fill32;
                 }
             }
-            if (_allow_window && _window && x0 < x1 && y0 < y1) _window->show(_pic, false, static_cast<uint32_t>(y0), static_cast<uint32_t>(y1));
+            if (x0 < x1 && y0 < y1) present_pic_band(static_cast<uint32_t>(y0), static_cast<uint32_t>(y1), false);
         }
         return 1u;
     }

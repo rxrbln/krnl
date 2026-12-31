@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "dos.h"
+#include "dos_data.h"
 #include "dpmi.h"
 #include "machine.h"
 
@@ -226,16 +227,28 @@ uint16_t Dpmi::dos_memory(abi::x86::VmRegs& g) {
     const uint32_t raw_base = base(*d);
     if (raw_base >= 0x100000u || (raw_base & 0xFu) != 0u) return 9;
     const uint16_t segment = static_cast<uint16_t>(raw_base >> 4);
+    const auto mcb_selectors = [&]() -> uint32_t {
+        if (segment > 0u) {
+            const Mcb m = _vm.get<Mcb>(linear(static_cast<uint16_t>(segment - 1u), 0));
+            if (m.type == 'M' || m.type == 'Z') {
+                const uint32_t mbytes = uint32_t{m.size} * 16u;
+                return mbytes ? ((mbytes + 0xFFFFu) >> 16) : 1u;
+            }
+        }
+        return 1u;
+    };
     if ((g.rax & 0xFFu) == 1) {
         const uint32_t first_idx = static_cast<uint32_t>(g.rdx & 0xFFFFu) >> 3;
+        const uint32_t max_sel = mcb_selectors();
+        uint32_t count = 0;
         for (uint32_t i = first_idx, at = raw_base;
-             i < _table.size() && _used[i] == 1 && !protected_selector((i << 3) | 7u) && base(_table[i]) == at; ++i, at += 0x10000u) {
+             count < max_sel && i < _table.size() && _used[i] == 1 && !protected_selector((i << 3) | 7u) && base(_table[i]) == at; ++i, at += 0x10000u, ++count) {
             const uint16_t sel = static_cast<uint16_t>((i << 3) | 7u);
             if ((g.cs.selector ^ sel) < 4u || (g.ss.selector ^ sel) < 4u) return 0x8022;
         }
         if (const uint16_t error = _dos.release(segment)) return error;
-        for (uint32_t i = first_idx, at = raw_base;
-             i < _table.size() && _used[i] == 1 && !protected_selector(i << 3 | 7u) && base(_table[i]) == at; ++i, at += 0x10000u) {
+        for (uint32_t k = 0; k < count; ++k) {
+            const uint32_t i = first_idx + k;
             const uint16_t sel = static_cast<uint16_t>((i << 3) | 7u);
             _table[i] = 0, _used[i] = 0;
             update(i << 3);
@@ -246,9 +259,10 @@ uint16_t Dpmi::dos_memory(abi::x86::VmRegs& g) {
     }
     if ((g.rax & 0xFFu) == 2) {
         const uint32_t first = static_cast<uint32_t>(g.rdx & 0xFFFFu) >> 3;
+        const uint32_t max_sel = mcb_selectors();
         uint32_t old_n = 0;
         for (uint32_t i = first, at = base(*d);
-             i < _table.size() && _used[i] == 1 && !protected_selector((i << 3) | 7u) && base(_table[i]) == at; ++i, at += 0x10000u)
+             old_n < max_sel && i < _table.size() && _used[i] == 1 && !protected_selector((i << 3) | 7u) && base(_table[i]) == at; ++i, at += 0x10000u)
             ++old_n;
         const uint32_t need_n = bytes ? ((bytes + 0xFFFFu) >> 16) : 1u;
         if (need_n > old_n) return low(g.rbx, old_n >= 16u ? 0xFFFFu : old_n * 0x1000u), uint16_t{8}; // needs more selectors behind this one

@@ -234,6 +234,23 @@ void Test::mode_x() {
         const uint8_t(&c)[3] = machine->vga().dac(want[2]);
         return shown(0, 0) >> 16 == static_cast<uint32_t>(c[0] << 2 | c[0] >> 4);
     }(), "mode X, panning");
+    // Atomic pel-pan + CRTC start latching via ports (must not tear start high/low or drop pel-pan on first write).
+    uint32_t st = 0;
+    machine->port_io(kVgaStatus, true, 1, st, 1'000'000'000ull); // reset attr flip-flop & establish beam base
+    uint32_t aidx = 0x33u, aval = 2u;
+    machine->port_io(kVgaAttrIndex, false, 1, aidx, 1'001'000'000ull);
+    machine->port_io(kVgaAttrIndex, false, 1, aval, 1'001'000'000ull);
+    check(machine->vga().pel_pan_active() && machine->vga().latched_start() == 0u, "mode X, pel-pan activated");
+    uint32_t c_hi = 0x120Cu, c_lo = 0x340Du;
+    machine->port_io(kVgaCrtcIndex, false, 2, c_hi, 1'002'000'000ull);
+    machine->port_io(kVgaCrtcIndex, false, 2, c_lo, 1'002'000'000ull);
+    check(machine->vga().pel_pan_active() && machine->vga().latched_start() == 0u, "mode X, CRTC start held until pel-pan or frame rollover");
+    machine->port_io(kVgaStatus, true, 1, st, 1'003'000'000ull);
+    aidx = 0x33u, aval = 6u;
+    machine->port_io(kVgaAttrIndex, false, 1, aidx, 1'003'000'000ull);
+    machine->port_io(kVgaAttrIndex, false, 1, aval, 1'003'000'000ull);
+    check(machine->vga().latched_start() == 0x1234u && machine->vga().attr(kVgaAttrPan) == 6u, "mode X, pel-pan commits CRTC start atomically");
+    check(machine->vga().next_frame_ns(1'003'000'000ull) > 1'003'000'000ull, "mode X, phase-locked next_frame_ns");
     int10(3);
 }
 

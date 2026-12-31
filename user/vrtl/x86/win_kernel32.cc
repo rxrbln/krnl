@@ -476,7 +476,10 @@ uint32_t Win::k32_hread(Machine&, abi::x86::VmRegs& r) {
     const uint32_t n = arg(r, 2);
     if (!n) return 0u;
     auto* dst = gptr(arg(r, 1), n);
-    return dst ? static_cast<uint32_t>(read_disk(h->fd, dst, n)) : kInvalidHandle;
+    if (!dst) return kInvalidHandle;
+    const ssize_t got = read_disk(h->fd, dst, n);
+    if (got > 0) invalidate_jit(arg(r, 1), static_cast<uint32_t>(got));
+    return static_cast<uint32_t>(got);
 }
 uint32_t Win::k32_hwrite(Machine& m, abi::x86::VmRegs& r) {
     auto* h = get_handle(arg(r, 0), HandleKind::kFile);
@@ -539,6 +542,7 @@ uint32_t Win::k32_read_file(Machine&, abi::x86::VmRegs& regs) {
     if (fd < 0) return 0;
     const ssize_t n = !want ? 0 : fd == 0 ? ::read(fd, dst, want) : read_disk(fd, dst, want);
     if (n < 0) return 0;
+    if (n > 0) invalidate_jit(buf_va, static_cast<uint32_t>(n));
     if (out_va) wr32(out_va, static_cast<uint32_t>(n));
     return 1u;
 }
@@ -815,6 +819,7 @@ uint32_t Win::k32_map_view_of_file(Machine&, abi::x86::VmRegs& regs) {
         if (saved >= 0) (void)::lseek(view_fd, saved, SEEK_SET);
     }
     _mapped_views.push_back({va, bytes, view_fd, off, writable});
+    invalidate_jit(va, bytes);
     return va;
 }
 

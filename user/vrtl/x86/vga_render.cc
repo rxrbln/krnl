@@ -616,6 +616,7 @@ uint64_t Vga::scan_dirty_bands(Vm& vm, uint64_t now, uint64_t reg_h) const {
 }
 
 bool Vga::render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force) const {
+    if (!_vbe.mode() && now) (void)latch_frame(now);
     if (_direct.dirty) _direct.dirty = 0, _planar_dirty_pages = ~0ull, ++_dirty_gen;
     const uint32_t gen = _dirty_gen + _vbe.dirty_gen();
     const bool buf_mismatch = _last_width == 0 || _last_height == 0 ||
@@ -681,6 +682,7 @@ bool Vga::render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force) const 
 }
 
 void Vga::render(Vm& vm, uint64_t now, Picture& p, uint64_t dirty_bands) const {
+    if (!_vbe.mode() && now) (void)latch_frame(now);
     p.sx = p.sy = 1;
     if (_vbe.mode()) {
         _vbe.render(dac_rgb(), p, dirty_bands);

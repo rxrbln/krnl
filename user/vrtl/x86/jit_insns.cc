@@ -54,6 +54,7 @@ void Lowering::set_real_seg(uint32_t seg, Value sel) {
     keep(4, offsetof(JitState, segments) + seg * sizeof(JitState::Segment) + offsetof(JitState::Segment, base), base);
     for (AddrCache& c : _env.addrs)
         if (c.seg == seg) c = AddrCache{};
+    invalidate_cw_mem();
 }
 
 // Zero extended from the operand's size

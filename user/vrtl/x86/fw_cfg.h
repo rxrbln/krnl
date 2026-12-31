@@ -21,7 +21,7 @@ public:
     void add_file(const char* name, const void* data, size_t size);
     bool add_acpi_from_vm(const Vm& vm);
     void add_smbios();
-    bool io(uint16_t port, bool in, uint32_t size, uint32_t& v, Vm& vm);
+    bool io(uint16_t port, bool in, uint32_t size, uint32_t& v, Vm& vm, uint64_t* dma_gpa = nullptr, uint64_t* dma_len = nullptr);
 
 private:
     struct File {
@@ -31,7 +31,7 @@ private:
     };
 
     const std::vector<uint8_t>* find(uint16_t sel) const;
-    void do_dma(Vm& vm);
+    void do_dma(Vm& vm, uint64_t* dma_gpa, uint64_t* dma_len);
     void rebuild_dir();
 
     std::vector<File> _files;

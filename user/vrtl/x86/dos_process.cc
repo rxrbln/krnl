@@ -255,6 +255,9 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
     } else {
         _vm.put(linear(ss, sp), static_cast<uint16_t>(0));
     }
+    if (_vm.software() && _machine) {
+        _machine->cpu(0).interpreter().jit().invalidate_range(linear(psp, 0), kPspBytes + bytes);
+    }
 
     if (!run) {
         const uint16_t entry[4] = {static_cast<uint16_t>(sp - 2u), ss, ip, cs};
@@ -294,6 +297,9 @@ uint16_t Dos::overlay(const std::string& path, uint16_t segment, uint16_t factor
         memcpy(at, image.data + exe.table + i * 4u, sizeof(at));
         const uint32_t fix = linear(static_cast<uint16_t>(segment + at[1]), at[0]);
         _vm.put(fix, static_cast<uint16_t>(_vm.get<uint16_t>(fix) + factor));
+    }
+    if (_vm.software() && _machine && bytes) {
+        _machine->cpu(0).interpreter().jit().invalidate_range(linear(segment, 0), bytes);
     }
     return kOk;
 }

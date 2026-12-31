@@ -2838,6 +2838,112 @@ bool test_pm16_and_dpmi_msdos() {
     return true;
 }
 
+bool test_round9_regressions() {
+    // 1. FFREEP ST(0) (0xDF C0): frees ST(0) and increments TOP without raising IE/SF stack underflow.
+    {
+        SoftBench soft;
+        Program p = Generator(1).make(0);
+        // Loop 8x so both interpreter and JIT exercise FFREEP ST(0).
+        p.code = {
+            0xB9, 0x08, 0x00, 0x00, 0x00, // mov ecx, 8
+            0xDB, 0xE3,                   // .loop: fninit
+            0xD9, 0xE8,                   // fld1
+            0xD9, 0xE8,                   // fld1
+            0xDF, 0xC0,                   // ffreep st(0)
+            0xDF, 0xE0,                   // fnstsw ax
+            0x49, 0x75, 0xF3,             // dec ecx; jnz .loop
+            0xF4,                         // hlt
+        };
+        const Result a = soft.run(p, 0), b = soft.run(p, 4);
+        if (!a.ended || !b.ended) return false;
+        const uint16_t sw_a = static_cast<uint16_t>(a.regs.rax), sw_b = static_cast<uint16_t>(b.regs.rax);
+        // IE (bit 0) and SF (bit 6) must be 0; TOP (bits 13..11) must be 7 (one item remaining on stack).
+        if ((sw_a & 0x41u) != 0u || ((sw_a >> 11) & 7u) != 7u || sw_a != sw_b) return false;
+    }
+
+    // 2. Flat 32-bit PM CS: CS-relative read succeeds while CS-relative write faults #GP(0) in both interp and JIT.
+    {
+        auto run_case = [](bool use_jit) -> bool {
+            Vm vm;
+            Console console;
+            PciBus pci;
+            if (!vm.create_software(4u << 20, true)) return false;
+            Machine machine(vm, console, pci, nullptr);
+            machine.translate(use_jit);
+            constexpr uint32_t kGdt = 0x2000, kIdt = 0x3000, kCode = 0x4000, kGpHandler = 0x4200, kData = 0x5000;
+            // GDT: 0x08 = flat 32-bit readable code (base 0, lim 4G), 0x10 = flat 32-bit rw data (base 0, lim 4G)
+            vm.put(kGdt + 0x08, 0x00CF9A000000FFFFull);
+            vm.put(kGdt + 0x10, 0x00CF92000000FFFFull);
+            // IDT[13] (#GP): 32-bit interrupt gate -> 0x08:kGpHandler
+            const uint64_t gp_gate = (uint64_t{kGpHandler} & 0xFFFFu) | (0x0008ull << 16) | (0x8E00ull << 32) |
+                                     ((uint64_t{kGpHandler} & 0xFFFF0000ull) << 32);
+            vm.put(kIdt + 13u * 8u, gp_gate);
+            vm.put(kData, 0x11223344u);
+            // Loop 8 times reading cs:[kData] into ebx (warms up flat-CS JIT), then attempt `mov cs:[kData], eax` -> #GP(0)
+            static constexpr uint8_t code[] = {
+                0xB9, 0x08, 0x00, 0x00, 0x00,             // mov ecx, 8
+                0x2E, 0x8B, 0x1D, 0x00, 0x50, 0x00, 0x00, // .loop: mov ebx, cs:[0x5000]
+                0x49, 0x75, 0xF6,                         // dec ecx; jnz .loop
+                0xB8, 0xAA, 0xBB, 0xCC, 0xDD,             // mov eax, 0xDDCCBBAA
+                0x2E, 0x89, 0x05, 0x00, 0x50, 0x00, 0x00, // mov cs:[0x5000], eax -> #GP(0)!
+                0xF4,                                     // hlt (must not be reached with unmodified marker)
+            };
+            // #GP handler: pop err -> [0x5004], set [0x5008]=0xCAFEBABE, hlt
+            static constexpr uint8_t gp[] = {
+                0x58,                                     // pop eax (error code)
+                0xA3, 0x04, 0x50, 0x00, 0x00,             // mov [0x5004], eax
+                0xC7, 0x05, 0x08, 0x50, 0x00, 0x00, 0xBE, 0xBA, 0xFE, 0xCA, // mov dword [0x5008], 0xCAFEBABE
+                0xF4,                                     // hlt
+            };
+            vm.copy_to(kCode, code, sizeof(code));
+            vm.copy_to(kGpHandler, gp, sizeof(gp));
+            abi::x86::VmRegs g{};
+            g.cr0 = hw::kCr0Pe;
+            g.rflags = hw::kEflagsFixed;
+            g.gdtr = {0, 0, 0x17, kGdt};
+            g.idtr = {0, 0, 0xFF, kIdt};
+            g.cs = {0x0008, hw::kSegCode32, 0xFFFFFFFFu, 0};
+            g.ss = g.ds = g.es = g.fs = g.gs = {0x0010, hw::kSegData32, 0xFFFFFFFFu, 0};
+            g.rsp = 0x7000;
+            g.rip = kCode;
+            vm.set_regs(g);
+            if (machine.run() != Machine::Stop::kHalted) return false;
+            vm.get_regs(g);
+            return g.rbx == 0x11223344u && vm.get<uint32_t>(kData) == 0x11223344u &&
+                   vm.get<uint32_t>(kData + 4) == 0u && vm.get<uint32_t>(kData + 8) == 0xCAFEBABEu;
+        };
+        if (!run_case(false) || !run_case(true)) return false;
+    }
+
+    // 3. Real-mode set_real_seg() invalidates cached cw_mem for FLDCW.
+    {
+        SoftBench soft;
+        Program p = Generator(1).make(2);
+        // seg 0x0200:[0x0000] = 0x0F7F (truncate), seg 0x0210:[0x0000] = 0x037F (nearest)
+        // Loop 20 times in JIT: DS=0x0200 -> fldcw [0]; DS=0x0210 -> fldcw [0]; fnstcw [2]; mov ax, [2]; hlt
+        p.code = {
+            0xB8, 0x00, 0x02, 0x8E, 0xD8,             // mov ax, 0x0200; mov ds, ax
+            0xC7, 0x06, 0x00, 0x00, 0x7F, 0x0F,       // mov word [0], 0x0F7F
+            0xB8, 0x10, 0x02, 0x8E, 0xD8,             // mov ax, 0x0210; mov ds, ax
+            0xC7, 0x06, 0x00, 0x00, 0x7F, 0x03,       // mov word [0], 0x037F
+            0xB9, 0x14, 0x00,                         // mov cx, 20
+            // .loop:
+            0xB8, 0x00, 0x02, 0x8E, 0xD8,             // mov ax, 0x0200; mov ds, ax
+            0xD9, 0x2E, 0x00, 0x00,                   // fldcw [0]
+            0xB8, 0x10, 0x02, 0x8E, 0xD8,             // mov ax, 0x0210; mov ds, ax
+            0xD9, 0x2E, 0x00, 0x00,                   // fldcw [0]
+            0x49, 0x75, 0xEB,                         // dec cx; jnz .loop
+            0xD9, 0x3E, 0x02, 0x00,                   // fnstcw [2]
+            0xA1, 0x02, 0x00,                         // mov ax, [2]
+            0xF4,                                     // hlt
+        };
+        const Result a = soft.run(p, 0), b = soft.run(p, 4);
+        if (!a.ended || !b.ended || b.jit.entered == 0 || (a.regs.rax & 0xFFFFu) != 0x037Fu || (b.regs.rax & 0xFFFFu) != 0x037Fu) return false;
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2909,6 +3015,7 @@ int main(int argc, char** argv) {
         if (!test_round7_regressions()) printf("round7 regressions (UCOMISS/fold/ROL-CL/Vm::hide/HighMemory): FAILED\n"), ++failed;
         if (!test_round8_regressions()) printf("round8 regressions (fold-flags/UCOMISD-JE/CVTSD2SS/FLDCW/ARPL/real16-DS/SCASQ/mouse): FAILED\n"), ++failed;
         if (!test_pm16_and_dpmi_msdos()) printf("pm16 TSS/HLT/LAR & DPMI MS-DOS extensions: FAILED\n"), ++failed;
+        if (!test_round9_regressions()) printf("round9 regressions (FFREEP/flat-CS-RO/real-seg-FLDCW): FAILED\n"), ++failed;
     }
     const uint32_t kinds = sizeof(uintptr_t) == 8 ? 5u : 3u;
     constexpr const char* kKindNames[] = {"flat", "segments", "16 bits", "64 bits", "64 bits paged"};

@@ -1062,6 +1062,93 @@ void Dos::extended_open() {
     result(handle);
 }
 
+bool Dos::direct_io(uint16_t handle, bool write_op, uint32_t linear_addr, uint32_t total, uint32_t& done, uint16_t& err) {
+    done = 0;
+    err = 0;
+    File* f = file(handle);
+    if (!f) { err = kBadHandle; return true; }
+    if (f->kind == File::kConsole) return false;
+    if (uint64_t{linear_addr} + total > 0x100000000ull) { err = kDenied; return true; }
+    if (_machine && _machine->vga_planes_overlap(linear_addr, total)) return false;
+    if (f->kind == File::kNull) return true;
+    if (write_op) {
+        if (f->kind == File::kIso) { err = kDenied; return true; }
+        if (!sync_host_pos(*f)) { err = kDenied; return true; }
+        if (!total) {
+            const off_t pos = f->host_size >= 0 ? static_cast<off_t>(f->host_pos) : lseek(f->fd, 0, SEEK_CUR);
+            if (pos < 0 || ftruncate(f->fd, pos) != 0) { err = kDenied; return true; }
+            if (f->host_size >= 0) {
+                f->host_size = static_cast<int64_t>(pos);
+                note_host_size(f->path, f->host_size, f);
+            }
+            return true;
+        }
+        const uint8_t* const from = _vm.at(linear_addr, total);
+        if (!from) { err = kDenied; return true; }
+        for (ssize_t w = 0; done < total; done += static_cast<uint32_t>(w)) {
+            if ((w = write(f->fd, from + done, total - done)) <= 0) {
+                f->host_pos += done;
+                f->host_synced_pos = f->host_pos;
+                if (f->host_size >= 0 && f->host_pos > f->host_size) {
+                    f->host_size = f->host_pos;
+                    note_host_size(f->path, f->host_size, f);
+                }
+                if (done || errno == ENOSPC) return true;
+                err = kDenied;
+                return true;
+            }
+        }
+        f->host_pos += done;
+        f->host_synced_pos = f->host_pos;
+        if (f->host_size >= 0 && f->host_pos > f->host_size) {
+            f->host_size = f->host_pos;
+            note_host_size(f->path, f->host_size, f);
+        }
+        return true;
+    }
+    if (!total) return true;
+    uint8_t* const to = _vm.at(linear_addr, total);
+    if (!to) { err = kDenied; return true; }
+    if (f->kind == File::kIso) {
+        if (f->iso_pos >= f->iso_size) return true;
+        const Drive& dr = _drives[f->iso_drive];
+        const uint32_t avail = f->iso_size - f->iso_pos;
+        const uint32_t n = total < avail ? total : avail;
+        if (dr.iso_sector_size == 2048u && dr.iso_data_offset == 0) {
+            const ssize_t r = pread(dr.iso_fd, to, n, static_cast<off_t>(uint64_t{f->iso_offset} + f->iso_pos));
+            if (r < 0) { err = kDenied; return true; }
+            done = static_cast<uint32_t>(r);
+        } else {
+            uint8_t sec[2048]{};
+            while (done < n) {
+                const uint64_t abs_pos = uint64_t{f->iso_offset} + f->iso_pos + done;
+                if (abs_pos / 2048u > 0xFFFFFFFFull || !iso_read_sector(dr, static_cast<uint32_t>(abs_pos / 2048u), sec)) break;
+                const uint32_t in_sec = static_cast<uint32_t>(abs_pos % 2048u);
+                const uint32_t chunk = (2048u - in_sec) < (n - done) ? (2048u - in_sec) : (n - done);
+                memcpy(to + done, sec + in_sec, chunk);
+                done += chunk;
+            }
+        }
+        f->iso_pos += done;
+        if (done && _vm.software() && _machine) _machine->cpu(0).interpreter().jit().invalidate_range(linear_addr, done);
+        return true;
+    }
+    if (!sync_host_pos(*f)) { err = kDenied; return true; }
+    for (ssize_t r = 0; done < total && (r = read(f->fd, to + done, total - done)) != 0; done += static_cast<uint32_t>(r)) {
+        if (r < 0) {
+            f->host_pos += done;
+            f->host_synced_pos = f->host_pos;
+            if (done && _vm.software() && _machine) _machine->cpu(0).interpreter().jit().invalidate_range(linear_addr, done);
+            err = kDenied;
+            return true;
+        }
+    }
+    f->host_pos += done;
+    f->host_synced_pos = f->host_pos;
+    if (done && _vm.software() && _machine) _machine->cpu(0).interpreter().jit().invalidate_range(linear_addr, done);
+    return true;
+}
+
 void Dos::read_file() {
     File* f = file(static_cast<uint16_t>(_g->rbx));
     const uint32_t at = linear(_g->ds.selector, _g->rdx), want = static_cast<uint16_t>(_g->rcx);

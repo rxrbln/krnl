@@ -402,7 +402,11 @@ void Interpreter::clear_priv_data_segs(uint32_t new_cpl) {
 }
 
 bool Interpreter::raise_fault(uint32_t vec, bool has_err, uint32_t err) {
-    if (!_machine.vm().software() || (_machine.firmware() && _machine.firmware()->linux_user())) return false;
+    if (!_machine.vm().software()) return false;
+    if (_machine.firmware() && _machine.firmware()->linux_user()) {
+        _fault = true, _fault_vec = vec, _fault_has_err = has_err, _fault_err = err;
+        return false;
+    }
     if (!(_g.cr0 & kCr0Pe) && has_err) return false;
     _fault = true, _fault_vec = vec, _fault_has_err = has_err, _fault_err = err;
     return false;
@@ -1520,7 +1524,9 @@ bool Interpreter::step_0f(const Insn& in) {
         case 0x05: { // SYSCALL
             if (_mode == 8 && _machine.firmware() && _machine.firmware()->linux_user()) {
                 _g.rip = next;
+                const uint64_t prev_fs = _g.fs.base, prev_gs = _g.gs.base;
                 const bool ok = _machine.firmware()->user_syscall(_machine, _g, true);
+                if (_g.fs.base != prev_fs || _g.gs.base != prev_gs) _shape_cache.valid = false;
                 if (_machine.stopped()) _last = true;
                 return ok;
             }
@@ -2468,9 +2474,31 @@ bool Interpreter::step(const Insn& in) {
         const uint32_t vec = op == 0xCC ? 3u : static_cast<uint32_t>(in.imm & 0xFFu);
         if (_g.cr0 & kCr0Pe) {
             if (_machine.firmware() && _machine.firmware()->linux_user()) {
+                if (vec == 3u) {
+                    _g.rip = next;
+                    return raise_fault(3u);
+                }
                 if (vec != 0x80) return false;
                 _g.rip = next;
+                const abi::x86::VmSeg prev_segs[6] = {_g.es, _g.cs, _g.ss, _g.ds, _g.fs, _g.gs};
                 const bool ok = _machine.firmware()->user_syscall(_machine, _g, false);
+                if (ok) {
+                    const uint8_t new_mode = (_g.efer & kEferLma) && (_g.cs.attrib & kSegLong) ? 8 : (_g.cs.attrib & kSegDefault32 ? 4 : 2);
+                    const uint8_t new_stack = new_mode == 8 ? 8 : (_g.ss.attrib & kSegDefault32 ? 4 : 2);
+                    const abi::x86::VmSeg cur_segs[6] = {_g.es, _g.cs, _g.ss, _g.ds, _g.fs, _g.gs};
+                    bool segs_changed = (new_mode != _mode || new_stack != _stack);
+                    for (uint32_t i = 0; !segs_changed && i < 6; ++i) {
+                        if (cur_segs[i].base != prev_segs[i].base || cur_segs[i].limit != prev_segs[i].limit ||
+                            cur_segs[i].attrib != prev_segs[i].attrib)
+                            segs_changed = true;
+                    }
+                    if (segs_changed) {
+                        _mode = new_mode;
+                        _stack = new_stack;
+                        set_shape();
+                        _region_changed = true;
+                    }
+                }
                 if (_machine.stopped()) _last = true;
                 return ok;
             }
@@ -2746,6 +2774,15 @@ void Interpreter::set_shape() {
         _shape_cache.user_base == user_base &&
         _shape_cache.user_size == user_size &&
         memcmp(_shape_cache.segs, &_g.cs, sizeof(_shape_cache.segs)) == 0) {
+        // Translated real-mode segment loads update the live bases without
+        // changing the cache key. Hardware may restore the original selectors
+        // before the next exit, so a cache hit must restore their bases too.
+        if (_shape.direct & 64u) {
+            _state.segments[kEs].base = static_cast<uint32_t>(_g.es.base);
+            _state.segments[kDs].base = static_cast<uint32_t>(_g.ds.base);
+            _state.segments[kFs].base = static_cast<uint32_t>(_g.fs.base);
+            _state.segments[kGs].base = static_cast<uint32_t>(_g.gs.base);
+        }
         _state.dispatch_tag = _jit.dispatch_tag_for(
             ((is_linux_user && _g.cs.base == 0) || _mode == 8) ? 0u : static_cast<uint32_t>(_g.cs.base),
             ((is_linux_user && _g.cs.base == 0) || _mode == 8) ? 0xFFFFFFFFu : _g.cs.limit,
@@ -2793,7 +2830,9 @@ void Interpreter::set_shape() {
             if (s.base == 0) shape.flat = static_cast<uint8_t>(shape.flat | (1u << i));
         }
         _state.dispatch = _jit.dispatch_table();
-        _state.dispatch_tag = _jit.dispatch_tag_for(0u, 0xFFFFFFFFu, shape);
+        const uint32_t cs_base = static_cast<uint32_t>(_g.cs.base);
+        const uint32_t cs_limit = cs_base == 0u ? 0xFFFFFFFFu : _g.cs.limit;
+        _state.dispatch_tag = _jit.dispatch_tag_for(cs_base, cs_limit, shape);
         _shape = shape;
         save_cache();
         return;
@@ -2826,7 +2865,7 @@ void Interpreter::set_shape() {
             continue;
         }
         s = jit_segment(static_cast<Seg>(i), *segments[i]);
-        if (s.base == 0 && limit == 0xFFFFFFFFu && s.load_end && s.store_end) shape.flat = static_cast<uint8_t>(shape.flat | 1u << i);
+        if (s.base == 0 && limit == 0xFFFFFFFFu && s.load_end && (i == kCs || s.store_end)) shape.flat = static_cast<uint8_t>(shape.flat | 1u << i);
     }
     if (real64k) shape.direct |= 64u;
     _state.direct_ram = nullptr;
@@ -2946,8 +2985,12 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
     } else if (map_gen != _tlb_map_gen) {
         _tlb_cr0 = _g.cr0;
         flush_tlb();
-        if (hw_vm || _jit.has_code_bytes(Vga::kWindow, 0x50000u)) _jit.invalidate_code();
-        _hw_jit_stale = false;
+        if (_jit.has_code_bytes(Vga::kWindow, 0x50000u)) {
+            _jit.invalidate_code();
+            _hw_jit_stale = false;
+        } else {
+            _hw_jit_stale = hw_vm;
+        }
     } else if (hw_vm && !hw_unchanged) {
         if (_g.cr0 & kCr0Pg) flush_tlb();
         _tlb_cr0 = _g.cr0;

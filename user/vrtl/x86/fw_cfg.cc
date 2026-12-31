@@ -416,7 +416,7 @@ const std::vector<uint8_t>* FwCfg::find(uint16_t sel) const {
     return nullptr;
 }
 
-void FwCfg::do_dma(Vm& vm) {
+void FwCfg::do_dma(Vm& vm, uint64_t* dma_gpa, uint64_t* dma_len) {
     const uint64_t dma_addr = _dma_addr;
     _dma_addr = 0;
     if (vm.has_shown() && vm.is_readonly_shown(dma_addr, sizeof(FwCfgDmaAccess))) return;
@@ -453,6 +453,8 @@ void FwCfg::do_dma(Vm& vm) {
                 _offset += copy;
             }
             if (copy < len) memset(dst + copy, 0, len - copy);
+            if (dma_gpa) *dma_gpa = gpa;
+            if (dma_len) *dma_len = len;
         }
     } else if (ctrl & kDmaSkip) {
         _offset = len > ~uint64_t{0} - _offset ? ~uint64_t{0} : (_offset + len);
@@ -461,7 +463,7 @@ void FwCfg::do_dma(Vm& vm) {
     memcpy(hdr_p, &done_be, 4);
 }
 
-bool FwCfg::io(uint16_t port, bool in, uint32_t size, uint32_t& v, Vm& vm) {
+bool FwCfg::io(uint16_t port, bool in, uint32_t size, uint32_t& v, Vm& vm, uint64_t* dma_gpa, uint64_t* dma_len) {
     if (port == kPortSel) {
         if (!in) _sel = static_cast<uint16_t>(v), _offset = 0;
         else v = 0;
@@ -490,7 +492,7 @@ bool FwCfg::io(uint16_t port, bool in, uint32_t size, uint32_t& v, Vm& vm) {
         if (in) v = abi::cpu_to_be32(0x20434647u); // " CFG" BE signature read
         else {
             _dma_addr = (_dma_addr & ~0xFFFFFFFFull) | abi::be32_to_cpu(v);
-            do_dma(vm);
+            do_dma(vm, dma_gpa, dma_len);
         }
         return true;
     }

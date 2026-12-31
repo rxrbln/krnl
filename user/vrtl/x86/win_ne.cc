@@ -1103,9 +1103,11 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
     auto free_win16_segs = [&](uint16_t first_sel, uint32_t count) {
         const uint16_t first_slot = first_sel >> 3;
         if (first_slot < 8u) return;
-        // Keep freed SVM/VT-x slots loadable with a zero-range expand-down descriptor so
+        // Keep freed slots loadable with a zero-range expand-down descriptor so
         // guest code restoring a saved ES (including continuation selectors) does not #GP.
-        const uint64_t empty = _hw_vmx_svm ? make_desc16(0, 0xffffu, 0x94u) : 0ull;
+        const uint64_t empty = _hw_vmx_svm ? make_desc16(0, 0xffffu, 0x94u)
+                             : _hw_user32  ? make_desc16(0, 0xffffu, 0xf4u)
+                                           : 0ull;
         for (uint32_t i = 0; i < count; ++i) {
             const uint32_t slot = first_slot + i;
             const size_t idx = slot - 8u;
@@ -1271,7 +1273,9 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                     const uint16_t slot = handle >> 3;
                     // Guest code can restore a saved ES after GlobalFree. A 16-bit expand-down
                     // segment with limit 0xffff is loadable but has no accessible offsets.
-                    const uint64_t empty = _hw_vmx_svm ? make_desc16(0, 0xffffu, 0x94u) : 0ull;
+                    const uint64_t empty = _hw_vmx_svm ? make_desc16(0, 0xffffu, 0x94u)
+                                         : _hw_user32  ? make_desc16(0, 0xffffu, 0xf4u)
+                                                       : 0ull;
                     if (_hw_vmx_svm)
                         memcpy(_base + _win16_gdt_va + slot * 8u, &empty, 8u);
                     else if (_hw_user32 && !_vm.set_ldt(slot, 1u, &empty))

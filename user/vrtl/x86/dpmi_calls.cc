@@ -158,7 +158,9 @@ bool Dpmi::translate_int21(abi::x86::VmRegs& g) {
         set_offset(g.rbx, _pm_dta.offset);
         return true;
     case 0x25: // Set PM Interrupt Vector
+        if (g.ds.selector != kHostSelector && !descriptor(g.ds.selector)) return true;
         _vectors[al] = {g.ds.selector, reach(g.rdx)};
+        if (al == 0x31u && _machine) _machine->set_dpmi_int31_hooked(_vectors[0x31].selector != kHostSelector);
         return true;
     case 0x35: // Get PM Interrupt Vector
         g.es = segment(_vectors[al].selector);
@@ -380,14 +382,20 @@ bool Dpmi::translate_int21(abi::x86::VmRegs& g) {
         return true;
     }
     case 0x3F: { // Read from handle into DS:(E)DX
-        if (_dos.is_console_handle(static_cast<uint16_t>(g.rbx))) return false;
+        const uint16_t handle = static_cast<uint16_t>(g.rbx);
+        if (_dos.is_console_handle(handle)) return false;
         const uint32_t dst = address(g.ds.selector, reach(g.rdx));
         const uint32_t total = reach(g.rcx);
-        if (dst == ~0u) return low(g.rax, 5), g.rflags |= kEflagsCf, true;
+        if (total && (dst == ~0u || uint64_t{dst} + total > 0x100000000ull)) return low(g.rax, 5), g.rflags |= kEflagsCf, true;
         uint32_t done = 0;
-        bool failed = false;
         uint16_t err = 0;
-        while (done < total) {
+        if (_dos.direct_io(handle, false, dst, total, done, err)) {
+            if (err && done == 0) low(g.rax, err), g.rflags |= kEflagsCf;
+            else _wide ? void(g.rax = done) : low(g.rax, done), g.rflags &= ~kEflagsCf;
+            return true;
+        }
+        bool failed = false;
+        do {
             const uint32_t want = total - done < kXferBytes ? total - done : kXferBytes;
             abi::x86::VmRegs rm = g;
             rm.ds = {xfer_seg, kSegData16, 0xFFFF, xfer_lin};
@@ -399,15 +407,14 @@ bool Dpmi::translate_int21(abi::x86::VmRegs& g) {
             }
             const uint32_t got = static_cast<uint32_t>(rm.rax & 0xFFFFu);
             if (got) {
-                if (const uint8_t* const p = _vm.at(xfer_lin, got)) {
-                    if (_machine) _machine->copy_to_guest(dst + done, p, got);
-                    else _vm.copy_to(dst + done, p, got);
-                }
+                const uint8_t* const p = _vm.at(xfer_lin, got);
+                const bool ok = p && (_machine ? _machine->copy_to_guest(dst + done, p, got) : _vm.copy_to(dst + done, p, got));
+                if (!ok) { failed = true, err = 5; break; }
                 if (_vm.software() && _machine) _machine->cpu(0).interpreter().jit().invalidate_range(dst + done, got);
             }
             done += got;
             if (got < want) break;
-        }
+        } while (done < total);
         if (failed && done == 0) {
             low(g.rax, err), g.rflags |= kEflagsCf;
         } else {
@@ -417,12 +424,18 @@ bool Dpmi::translate_int21(abi::x86::VmRegs& g) {
         return true;
     }
     case 0x40: { // Write to handle from DS:(E)DX
+        const uint16_t handle = static_cast<uint16_t>(g.rbx);
         const uint32_t src = address(g.ds.selector, reach(g.rdx));
         const uint32_t total = reach(g.rcx);
-        if (total && src == ~0u) return low(g.rax, 5), g.rflags |= kEflagsCf, true;
+        if (total && (src == ~0u || uint64_t{src} + total > 0x100000000ull)) return low(g.rax, 5), g.rflags |= kEflagsCf, true;
         uint32_t done = 0;
-        bool failed = false;
         uint16_t err = 0;
+        if (_dos.direct_io(handle, true, src, total, done, err)) {
+            if (err && done == 0) low(g.rax, err), g.rflags |= kEflagsCf;
+            else _wide ? void(g.rax = done) : low(g.rax, done), g.rflags &= ~kEflagsCf;
+            return true;
+        }
+        bool failed = false;
         do {
             const uint32_t want = total - done < kXferBytes ? total - done : kXferBytes;
             if (want) {
@@ -1204,7 +1217,9 @@ void Dpmi::protected_return(abi::x86::VmRegs& g, bool exception) {
         return;
     }
     if (s.kind == Kind::kCallback) {
-        const RealCall c = _vm.get<RealCall>(address(g.es.selector, reach(g.rdi)));
+        const uint32_t addr = address(g.es.selector, reach(g.rdi));
+        if (addr == ~0u || !_vm.at(addr, sizeof(RealCall))) return broken(g, "invalid real-mode callback register block");
+        const RealCall c = _vm.get<RealCall>(addr);
         load(g, c);
         g.cs = segment(c.cs), g.rip = c.ip, g.ss = segment(c.ss), g.rsp = c.sp;
         return set(g, false);
