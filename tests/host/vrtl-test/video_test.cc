@@ -234,23 +234,41 @@ void Test::mode_x() {
         const uint8_t(&c)[3] = machine->vga().dac(want[2]);
         return shown(0, 0) >> 16 == static_cast<uint32_t>(c[0] << 2 | c[0] >> 4);
     }(), "mode X, panning");
-    // Atomic pel-pan + CRTC start latching via ports (must not tear start high/low or drop pel-pan on first write).
+    // Hardware-accurate VRetrace latching (Mode X double-buffering + pel-pan, e.g. Jazz Jackrabbit & Epic Pinball):
+    // CRTC Start latches at VRetrace start, Pel Pan updates during VRetrace, and next-frame CRTC Start written
+    // after VRetrace end stays held across frame rollover until the next VRetrace start.
+    const uint64_t t_retrace = machine->vga().retrace(1'000'000'000ull);
+    const uint64_t t_before = t_retrace - 4'000'000ull;
     uint32_t st = 0;
-    machine->port_io(kVgaStatus, true, 1, st, 1'000'000'000ull); // reset attr flip-flop & establish beam base
-    uint32_t aidx = 0x33u, aval = 2u;
-    machine->port_io(kVgaAttrIndex, false, 1, aidx, 1'001'000'000ull);
-    machine->port_io(kVgaAttrIndex, false, 1, aval, 1'001'000'000ull);
-    check(machine->vga().pel_pan_active() && machine->vga().latched_start() == 0u, "mode X, pel-pan activated");
+    machine->port_io(kVgaStatus, true, 1, st, t_before);
+    check((st & kVgaStatusRetrace) == 0u, "mode X, active display before VRetrace");
     uint32_t c_hi = 0x120Cu, c_lo = 0x340Du;
-    machine->port_io(kVgaCrtcIndex, false, 2, c_hi, 1'002'000'000ull);
-    machine->port_io(kVgaCrtcIndex, false, 2, c_lo, 1'002'000'000ull);
-    check(machine->vga().pel_pan_active() && machine->vga().latched_start() == 0u, "mode X, CRTC start held until pel-pan or frame rollover");
-    machine->port_io(kVgaStatus, true, 1, st, 1'003'000'000ull);
-    aidx = 0x33u, aval = 6u;
-    machine->port_io(kVgaAttrIndex, false, 1, aidx, 1'003'000'000ull);
-    machine->port_io(kVgaAttrIndex, false, 1, aval, 1'003'000'000ull);
-    check(machine->vga().latched_start() == 0x1234u && machine->vga().attr(kVgaAttrPan) == 6u, "mode X, pel-pan commits CRTC start atomically");
-    check(machine->vga().next_frame_ns(1'003'000'000ull) > 1'003'000'000ull, "mode X, phase-locked next_frame_ns");
+    machine->port_io(kVgaCrtcIndex, false, 2, c_hi, t_before + 100'000ull);
+    machine->port_io(kVgaCrtcIndex, false, 2, c_lo, t_before + 100'000ull);
+    check(machine->vga().latched_start() == 0u, "mode X, CRTC start held until VRetrace start");
+    machine->port_io(kVgaStatus, true, 1, st, t_retrace);
+    check((st & kVgaStatusRetrace) != 0u && machine->vga().latched_start() == 0x1234u, "mode X, CRTC start latches at VRetrace start");
+    uint32_t aidx = 0x33u, aval = 6u;
+    machine->port_io(kVgaAttrIndex, false, 1, aidx, t_retrace + 50'000ull);
+    machine->port_io(kVgaAttrIndex, false, 1, aval, t_retrace + 50'000ull);
+    check(machine->vga().pel_pan_active() && machine->vga().latched_start() == 0x1234u && machine->vga().attr(kVgaAttrPan) == 6u,
+          "mode X, pel-pan updates during VRetrace without tearing CRTC start");
+    const uint64_t t_end = machine->vga().retrace_edge(t_retrace + 50'000ull);
+    machine->port_io(kVgaStatus, true, 1, st, t_end);
+    check((st & kVgaStatusRetrace) == 0u, "mode X, VRetrace end");
+    c_hi = 0x560Cu, c_lo = 0x780Du;
+    machine->port_io(kVgaCrtcIndex, false, 2, c_hi, t_end + 20'000ull);
+    machine->port_io(kVgaCrtcIndex, false, 2, c_lo, t_end + 20'000ull);
+    check(machine->vga().latched_start() == 0x1234u, "mode X, next-frame CRTC start held after VRetrace end");
+    const uint64_t t_next_active = t_end + 3'000'000ull;
+    machine->port_io(kVgaStatus, true, 1, st, t_next_active);
+    check((st & kVgaStatusRetrace) == 0u && machine->vga().latched_start() == 0x1234u,
+          "mode X, front buffer stays latched across frame rollover while drawing back buffer");
+    const uint64_t t_retrace2 = machine->vga().retrace(t_next_active);
+    machine->port_io(kVgaStatus, true, 1, st, t_retrace2);
+    check((st & kVgaStatusRetrace) != 0u && machine->vga().latched_start() == 0x5678u,
+          "mode X, back buffer latches at next VRetrace start");
+    check(machine->vga().next_frame_ns(t_before) == t_end, "mode X, next_frame_ns aligns to VRetrace end");
     int10(3);
 }
 

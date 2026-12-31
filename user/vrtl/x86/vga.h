@@ -211,7 +211,7 @@ private:
     mutable uint32_t _latched_start = 0;
     mutable uint8_t _latched_preset = 0, _latched_pan = 0;
     mutable bool _pel_pan_used = false;
-    mutable uint64_t _frame_base = 0, _last_pan_ns = 0, _last_status_ns = 0;
+    mutable uint64_t _frame_base = 0, _crtc_latch_frame = 0, _last_pan_ns = 0, _last_status_ns = 0;
     mutable uint64_t _blink_base = 0;
     mutable uint32_t _blink_tick = 0;
     mutable uint64_t _last_hash = 0, _last_reg_hash = 0;

@@ -39,29 +39,46 @@ void Vga::sync_latch() const {
     _latched_preset = _crtc[kVgaCrtcPreset];
     _latched_pan = _attr[kVgaAttrPan];
     _pel_pan_used = false;
+    _crtc_latch_frame = 0;
     _last_pan_ns = 0;
     _last_status_ns = 0;
 }
 
-void Vga::update_beam() { _beam = beam(), _frame_base = 0; }
+void Vga::update_beam() { _beam = beam(), _frame_base = 0, _crtc_latch_frame = 0; }
 
+// Hardware-accurate VGA latching: CRTC Start Address (0x0C/0x0D) and Preset Row Scan (0x08) are latched
+// once per frame at the start of Vertical Retrace (retrace_start_ns), NOT at frame_ns rollover after
+// VRetrace ends. Games that wait for VRetrace end (0x3DA bit 3 == 0) and immediately pre-program the next
+// frame's CRTC Start before drawing the back buffer therefore keep displaying the completed front buffer
+// until the next retrace_start_ns.
 uint64_t Vga::latch_frame(uint64_t now) const {
     const Beam& b = _beam;
     if (!b.frame_ns || !now) return 0;
     if (_frame_base == 0 || now < _frame_base) {
         const uint64_t d = now % b.frame_ns;
         _frame_base = now - d;
+        _crtc_latch_frame = d >= b.retrace_start_ns ? _frame_base : 0u;
         return d;
     }
     uint64_t d = now - _frame_base;
+    bool crossed_retrace = false;
     if (d >= b.frame_ns) {
+        if (_crtc_latch_frame != _frame_base) crossed_retrace = true;
         if (d < b.frame_ns * 2u) {
             _frame_base += b.frame_ns;
             d -= b.frame_ns;
         } else {
             d = now % b.frame_ns;
             _frame_base = now - d;
+            _crtc_latch_frame = d >= b.retrace_start_ns ? _frame_base : 0u;
+            crossed_retrace = true;
         }
+    }
+    if (d >= b.retrace_start_ns && _crtc_latch_frame != _frame_base) {
+        _crtc_latch_frame = _frame_base;
+        crossed_retrace = true;
+    }
+    if (crossed_retrace) {
         const uint32_t next_start = start();
         const uint8_t next_preset = _crtc[kVgaCrtcPreset];
         const uint8_t next_pan = _attr[kVgaAttrPan];
@@ -80,7 +97,8 @@ uint64_t Vga::next_frame_ns(uint64_t now) const {
     constexpr uint64_t kMinNs = 1'000'000'000ull / 75u, kMaxNs = 1'000'000'000ull / 30u;
     if (_vbe.mode() || !graphics() || !now || b.frame_ns < kMinNs || b.frame_ns > kMaxNs || !_frame_base) return 0;
     (void)latch_frame(now);
-    uint64_t next = _frame_base + b.frame_ns;
+    const uint64_t phase = b.retrace_end_ns && b.retrace_end_ns < b.frame_ns ? b.retrace_end_ns : b.frame_ns;
+    uint64_t next = _frame_base + phase;
     if (next <= now + 500'000u) next += b.frame_ns;
     return next;
 }
@@ -138,16 +156,23 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
         } else if (_attr_data) {
             const uint8_t idx = _attr_index & 0x1Fu;
             if (idx == kVgaAttrPan) {
+                if (now) (void)latch_frame(now);
                 _attr[kVgaAttrPan] = v;
                 if (v != 0 && graphics()) _pel_pan_used = true;
                 if (_pel_pan_used && now) _last_pan_ns = now;
-                const uint32_t next_start = start();
-                const uint8_t next_preset = _crtc[kVgaCrtcPreset];
-                if (next_start != _latched_start || next_preset != _latched_preset || v != _latched_pan) {
-                    _latched_start = next_start;
-                    _latched_preset = next_preset;
-                    _latched_pan = v;
-                    ++_dirty_gen, ++_reg_gen;
+                const bool vblank_synced = graphics() && _beam.frame_ns && _last_status_ns && now >= _last_status_ns &&
+                                           now - _last_status_ns < _beam.frame_ns * 2u;
+                if (!vblank_synced) {
+                    const uint32_t next_start = start();
+                    const uint8_t next_preset = _crtc[kVgaCrtcPreset];
+                    if (next_start != _latched_start || next_preset != _latched_preset || v != _latched_pan) {
+                        _latched_start = next_start;
+                        _latched_preset = next_preset;
+                        _latched_pan = v;
+                        ++_dirty_gen, ++_reg_gen;
+                    }
+                } else if (start() == _latched_start && _crtc[kVgaCrtcPreset] == _latched_preset) {
+                    if (v != _latched_pan) _latched_pan = v, ++_dirty_gen, ++_reg_gen;
                 }
             } else {
                 reg(_attr, kVgaAttrRegs, idx);
@@ -231,8 +256,9 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
             return;
         }
         if (!in && (_crtc_index == kVgaCrtcStartHigh || _crtc_index == kVgaCrtcStartLow || _crtc_index == kVgaCrtcPreset)) {
+            if (now) (void)latch_frame(now);
             _crtc[_crtc_index] = v;
-            // Hold CRTC start/preset until the frame's pel-pan write or VRetrace frame rollover whenever
+            // Hold CRTC start/preset until the frame's pel-pan write (non-VBlank) or VRetrace start whenever
             // the guest uses smooth pel panning or is actively VRetrace-synced in graphics mode.
             if (_pel_pan_used && _beam.frame_ns && _last_pan_ns && now >= _last_pan_ns && now - _last_pan_ns >= _beam.frame_ns * 4u)
                 _pel_pan_used = false;
