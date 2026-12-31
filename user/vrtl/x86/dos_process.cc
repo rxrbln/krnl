@@ -231,9 +231,11 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
     _vm.put(linear(static_cast<uint16_t>(psp - 1u), 0), m);
 
     if (_psp) _vm.put(0x22u * 4u, _vm.get<uint32_t>(linear(_g->ss.selector, _g->rsp))); // it ends behind this call
-    make_psp(psp, _psp ? _psp : psp, static_cast<uint16_t>(psp + m.size));
-    if (!_psp)
+    make_psp(psp, _psp, static_cast<uint16_t>(psp + m.size));
+    if (!_psp) {
+        _vm.put(linear(psp, kPspParent), kRootPsp);
         for (uint32_t i = 0; i < 5; ++i) _vm.put(linear(psp, kPspHandles + i), static_cast<uint8_t>(i == 2 ? 2 : i < 2 ? 0 : 1));
+    }
     _vm.put(linear(psp, kPspEnv), env);
     const size_t n = tail.size() < kTailMax ? tail.size() : kTailMax;
     _vm.put(linear(psp, kPspTail), static_cast<uint8_t>(n));
@@ -333,7 +335,7 @@ void Dos::end(uint8_t code, uint8_t how, uint32_t keep) {
     const uint32_t to = _vm.get<uint32_t>(linear(child, kPspVectors));
     size_t i = 0;
     while (i < _frames.size() && _frames[i].psp != parent) ++i;
-    if (parent == child || i == _frames.size()) {
+    if (parent == child || parent == kRootPsp || i == _frames.size()) {
         _exit_code = code;
         return _machine->stop(Machine::Stop::kPowerOff);
     }

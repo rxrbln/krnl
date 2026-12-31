@@ -42,11 +42,11 @@ public:
 
 private:
     enum Stub : uint32_t { kEnter, kToProtected, kRealReturn, kSaveState, kMouseCallback, kFirstCallback };
-    enum Halt : uint32_t { kDefault, kReturn = 256, kExceptionReturn, kToReal, kSaveProtected, kMouseReturn, kDefaultException };
+    enum Halt : uint32_t { kDefault, kReturn = 256, kExceptionReturn, kToReal, kSaveProtected, kMouseReturn, kMsdosApi, kDefaultException };
     enum class Kind : uint8_t { kReflected, kCalled, kRealInterrupt, kInterrupt, kException, kExtException, kCallback, kMouseCallback };
     static constexpr uint16_t kHostSelector = 1 << 3 | 7;
     static constexpr uint32_t kFirstSelector = 16, kSelectors = 8192;
-    static constexpr uint32_t kSlices = 12, kRealSlice = 0x400, kLockedSlice = 0x1000; // stacks for calls into the other mode
+    static constexpr uint32_t kSlices = 12, kRealSlice = 0x400, kLockedSlice = 0x1000, kXferBytes = 0x1000; // stacks + 4 KiB DOS translation buffer
 
     struct Address {
         uint16_t selector = 0;
@@ -88,7 +88,8 @@ private:
         uint32_t dpmi1_owner = 0;
         uint16_t real_stack = 0, locked = 0, mouse_mask = 0;
         uint32_t locked_base = 0;
-        uint16_t environment = 0, psp = 0;
+        uint16_t environment = 0, psp = 0, psp_sel = 0;
+        Address pm_dta{};
     };
 
     HighMemory::Owner client_owner() const { return static_cast<HighMemory::Owner>(HighMemory::kDpmi + _clients.size()); }
@@ -102,6 +103,7 @@ private:
     bool update(uint32_t selector);
     uint16_t allocate_selectors(uint32_t n);
     uint16_t selector_for(uint32_t base, uint32_t limit, uint16_t attributes);
+    uint16_t segment_to_descriptor(uint16_t seg);
     static uint64_t make(uint32_t base, uint32_t limit, uint16_t attributes);
     static uint32_t base(uint64_t d) { return static_cast<uint32_t>((d >> 16 & 0xFFFFFFu) | (d >> 32 & 0xFF000000u)); }
     static uint16_t attributes(uint64_t d) { return static_cast<uint16_t>((d >> 40 & 0xFFu) | (d >> 44 & 0xF00u)); }
@@ -139,6 +141,7 @@ private:
     void callback(abi::x86::VmRegs& g, uint32_t index);
     void mouse_callback(abi::x86::VmRegs& g);
     void default_handler(abi::x86::VmRegs& g, uint32_t vector);
+    bool translate_int21(abi::x86::VmRegs& g);
     void exception(abi::x86::VmRegs& g, uint32_t vector, uint32_t error);
     void switch_mode(abi::x86::VmRegs& g, bool to_protected);
 
@@ -162,7 +165,8 @@ private:
     uint32_t _dpmi1_owner = 0;
     uint16_t _real_stack = 0, _locked = 0, _mouse_mask = 0; // segment, selector, mouse event mask
     uint32_t _locked_base = 0;
-    uint16_t _environment = 0, _psp = 0;
+    uint16_t _environment = 0, _psp = 0, _psp_sel = 0;
+    Address _pm_dta{};
     std::vector<Client> _clients; // suspended parent DPMI clients
 };
 

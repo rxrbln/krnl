@@ -265,7 +265,8 @@ bool Vm::set_ldt(uint32_t first, uint32_t count, const uint64_t* descriptors) {
     return op(abi::kVmSetLdt, &req) == 0;
 }
 
-bool Vm::decode_ldt(uint16_t sel, abi::x86::VmSeg& out) const {
+bool Vm::decode_ldt(uint16_t sel, abi::x86::VmSeg& out, bool* not_present) const {
+    if (not_present) *not_present = false;
     if ((sel & 0xFFFCu) == 0) {
         out = {sel, 0, 0, 0};
         return true;
@@ -273,13 +274,17 @@ bool Vm::decode_ldt(uint16_t sel, abi::x86::VmSeg& out) const {
     const uint32_t i = sel >> 3;
     if ((sel & 7u) != 7u || i >= _ldt.size()) return false;
     const uint64_t d = _ldt[i];
-    constexpr uint64_t kPresentUser = (1ull << 47) | (7ull << 44); // P=1, S=1, DPL=3
-    if ((d & kPresentUser) != kPresentUser) return false;
+    constexpr uint64_t kUserSeg = 7ull << 44; // S=1, DPL=3
+    if ((d & kUserSeg) != kUserSeg) return false;
     const uint32_t base = static_cast<uint32_t>((d >> 16 & 0xFFFFFFu) | (d >> 32 & 0xFF000000u));
     uint32_t limit = static_cast<uint32_t>((d & 0xFFFFu) | ((d >> 32) & 0xF0000u));
     if (d & (1ull << 55)) limit = (limit << 12) | 0xFFFu;
     const uint16_t attrib = static_cast<uint16_t>((d >> 40 & 0xFFu) | (d >> 44 & 0xF00u));
     out = {sel, attrib, limit, base};
+    if (!(d & (1ull << 47))) {
+        if (not_present) *not_present = true;
+        return false;
+    }
     return true;
 }
 

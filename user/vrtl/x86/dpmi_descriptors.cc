@@ -87,6 +87,14 @@ bool Dpmi::wide(uint16_t selector) {
     return d && (attributes(*d) & kSegDefault32);
 }
 
+uint16_t Dpmi::segment_to_descriptor(uint16_t seg) {
+    for (uint32_t i = kFirstSelector; i < _table.size(); ++i)
+        if (_used[i] == 2 && base(_table[i]) == static_cast<uint32_t>(seg) << 4) return static_cast<uint16_t>(i << 3 | 7u);
+    const uint16_t s = selector_for(static_cast<uint32_t>(seg) << 4, 0xFFFF, kSegData16);
+    if (s) _used[s >> 3] = 2; // never freed or changed
+    return s;
+}
+
 // Functions 00xxh
 uint16_t Dpmi::descriptors(abi::x86::VmRegs& g) {
     const uint32_t bx = g.rbx & 0xFFFFu, cx = g.rcx & 0xFFFFu, dx = g.rdx & 0xFFFFu, function = g.rax & 0xFFu;
@@ -98,11 +106,8 @@ uint16_t Dpmi::descriptors(abi::x86::VmRegs& g) {
         return 0;
     }
     if (function == 0x02) {
-        for (uint32_t i = kFirstSelector; i < _table.size(); ++i)
-            if (_used[i] == 2 && base(_table[i]) == bx << 4) return low(g.rax, i << 3 | 7u), uint16_t{0};
-        const uint16_t s = selector_for(bx << 4, 0xFFFF, kSegData16);
+        const uint16_t s = segment_to_descriptor(static_cast<uint16_t>(bx));
         if (!s) return kNoDescriptor;
-        _used[s >> 3] = 2; // never freed or changed
         low(g.rax, s);
         return 0;
     }

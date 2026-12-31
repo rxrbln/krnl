@@ -32,6 +32,10 @@ bool Dos::start(Machine& machine, const char* path, int argc, char** argv) {
     _extended = false; // XMS has it
     _vm.put(linear(kFirstBlock, 0), Mcb{'M', kSystem, static_cast<uint16_t>(kProgramArea - kFirstBlock - 1u), {}, {}});
     _vm.put(linear(kProgramArea, 0), Mcb{'Z', 0, static_cast<uint16_t>(kMemoryTop - kProgramArea - 1u), {}, {}});
+    // Synthetic root shell (COMMAND.COM) PSP inside the DOS system block so the
+    // launched program has a distinct parent PSP whose own parent is itself.
+    make_psp(kRootPsp, 0, kMemoryTop);
+    _vm.put(linear(kRootPsp, kPspParent), kRootPsp);
     _vm.put(linear(kDosData, kLists - 2u), kFirstBlock);
     // DOS 3+ List of Lists, ES:BX+4. Loaders such as Wing Commander IV
     // walk the system file table headers to check CONFIG.SYS FILES.
@@ -193,6 +197,27 @@ void Dos::fail(uint16_t error) {
     _last_error = error;
     set16(_g->rax, error);
     set_flag(kEflagsCf, true);
+}
+
+bool Dos::is_console_handle(uint16_t handle) const {
+    uint32_t at = 0;
+    if (handle >= jft(_psp, at)) return false;
+    const uint8_t idx = _vm.get<uint8_t>(at + handle);
+    return idx < _files.size() && _files[idx].kind == File::kConsole;
+}
+
+void Dos::call_int21_sync(abi::x86::VmRegs& regs, uint16_t stack_seg, uint16_t stack_sp) {
+    const uint32_t frame = linear(stack_seg, stack_sp);
+    const uint16_t iret[3] = {0, kRom, static_cast<uint16_t>(regs.rflags)};
+    _vm.put(frame, iret);
+    regs.ss = {stack_seg, hw::kSegData16, 0xFFFF, static_cast<uint64_t>(stack_seg) << 4};
+    regs.rsp = stack_sp;
+    abi::x86::VmRegs* const prev_g = _g;
+    _g = &regs;
+    int21();
+    _g = prev_g;
+    const uint16_t f = _vm.get<uint16_t>(frame + 4u);
+    regs.rflags = (regs.rflags & ~0xFFFFull) | f;
 }
 
 // --- INT 21h ---
@@ -415,6 +440,19 @@ void Dos::int21() {
         set16(_g->rax, _last_error);
         set16(_g->rbx, _last_error == kNoFile || _last_error == kNoPath ? 0x0803 : 0x0D04); // not found: ask again; unknown: give up
         return set16(_g->rcx, 0x0200);
+    case 0x5D:
+        if (al() == 0x06) { // Get Address of DOS Swappable Data Area (CritErr at +0, InDOS at +1)
+            set_seg(_g->ds, kDosData);
+            set16(_g->rsi, kCritErr);
+            set16(_g->rcx, 2);
+            set16(_g->rdx, 2);
+            return set_flag(kEflagsCf, false);
+        }
+        if (al() == 0x0A) { // Set Extended Error Information
+            _last_error = _vm.get<uint16_t>(ds_dx);
+            return set_flag(kEflagsCf, false);
+        }
+        return fail(kBadFunction);
     case 0x39:
     case 0x3A:
     case 0x3B:

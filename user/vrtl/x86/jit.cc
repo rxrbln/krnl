@@ -95,7 +95,7 @@ Flow flow(const Insn& in) {
     case kOp0F | 0x20: case kOp0F | 0x21: case kOp0F | 0x22: case kOp0F | 0x23: case kOp0F | 0x30: case kOp0F | 0x32: case kOp0F | 0x34: case kOp0F | 0x35:
     case kOp0F | 0xA2: case kOp0F | 0xB9:
     case kOp0F | 0xB2: case kOp0F | 0xB4: case kOp0F | 0xB5:
-    case 0x9D: case 0xFA: case 0xFB: return Flow::kStop; // may change segments or end the interpreter's run
+    case 0x9D: case 0xF4: case 0xFA: case 0xFB: return Flow::kStop; // may change segments or end the interpreter's run
     case kOp0F | 0xAE: return in.mod == 3 ? Flow::kPlain : Flow::kStop; // LFENCE/MFENCE/SFENCE are NOPs
     default: return Flow::kPlain;
     }

@@ -75,7 +75,7 @@ constexpr uint8_t form_compute(uint16_t op, bool code64) {
     case 0xE4: case 0xE5: case 0xE6: case 0xE7: return kKnown | kImm8 | byte;
     case 0xE8: case 0xE9: return kKnown | kImm | kStack;
     case 0xEC: case 0xED: case 0xEE: case 0xEF: return kKnown | byte;
-    case 0xF5: case 0xF8: case 0xF9: case 0xFA: case 0xFB: case 0xFC: case 0xFD: return kKnown;
+    case 0xF4: case 0xF5: case 0xF8: case 0xF9: case 0xFA: case 0xFB: case 0xFC: case 0xFD: return kKnown;
     case 0xF6: case 0xF7: case 0xFE: case 0xFF: return kKnown | kModrm | byte;
     default: break;
     }

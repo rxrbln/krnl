@@ -118,7 +118,7 @@ bool Interpreter::read_desc(uint16_t sel, abi::x86::VmSeg& out, bool system16, b
             out = {sel, static_cast<uint16_t>(kSegData16 | 0x60u), 0xFFFFu, 0x400u};
             return true;
         }
-        return _machine.vm().decode_ldt(sel, out);
+        return _machine.vm().decode_ldt(sel, out, not_present);
     }
     const bool use_ldt = (sel & 4u) != 0;
     if (use_ldt && (!(_g.ldtr.attrib & 0x80u) || (_g.ldtr.selector & 0xFFFCu) == 0)) return false;
@@ -181,7 +181,7 @@ bool Interpreter::load_seg(Seg seg, uint16_t sel) {
             if (!not_present) return raise_fault(kVecGp, true, err);
         }
         const uint32_t dpl = (next.attrib >> 5) & 3u;
-        const bool enforce_priv = !_machine.firmware();
+        const bool enforce_priv = guest_tables();
         if (seg == kCs) {
             if ((next.attrib & 0x18u) != 0x18u) return raise_fault(kVecGp, true, err);
             if (lma && (next.attrib & kSegLong) && (next.attrib & kSegDefault32)) return raise_fault(kVecGp, true, err);
@@ -269,14 +269,16 @@ bool Interpreter::far_transfer(uint16_t sel, uint64_t ip, uint32_t bytes, uint64
     return true;
 }
 
-// Legacy 386 call gate. The descriptor supplies the destination and frame width.
+// Legacy 286/386 call gate. The descriptor supplies the destination and frame width.
 bool Interpreter::call_gate(uint16_t sel, uint64_t gate, uint32_t next) {
     const uint32_t old_cpl = (_g.cs.attrib >> 5) & 3u;
     const uint32_t dpl = (gate >> 45) & 3u;
     if (old_cpl > dpl || (sel & 3u) > dpl) return raise_fault(kVecGp, true, sel & 0xfffcu);
     if (!(gate & (1ull << 47))) return raise_fault(11, true, sel & 0xfffcu);
+    const bool gate32 = ((gate >> 40) & 0xfu) == 0xcu;
+    const uint32_t width = gate32 ? 4u : 2u;
     const uint16_t target = (gate >> 16) & 0xfffcu;
-    const uint32_t offset = (gate & 0xffffu) | ((gate >> 32) & 0xffff0000u);
+    const uint32_t offset = gate32 ? static_cast<uint32_t>((gate & 0xffffu) | ((gate >> 32) & 0xffff0000u)) : static_cast<uint32_t>(gate & 0xffffu);
     abi::x86::VmSeg cs{};
     bool np = false;
     if (!target || (!read_desc(target, cs, false, &np) && !np)) return raise_fault(kVecGp, true, target);
@@ -291,14 +293,16 @@ bool Interpreter::call_gate(uint16_t sel, uint64_t gate, uint32_t next) {
     const auto old_stack = _stack;
     const bool prev = _supervisor;
     if (cpl < old_cpl) {
-        // The TSS holds SS:ESP for each inner ring. Read the caller's parameters
-        // before switching stacks, with the caller's original access rights.
-        const uint32_t slot = 4u + 8u * cpl;
-        if ((_g.tr.attrib & 0x9du) != 0x89u || slot + 5u > _g.tr.limit)
+        // The TSS holds SS:(E)SP for each inner ring (286 TSS: 2+4*cpl, 386 TSS: 4+8*cpl).
+        // Read the caller's parameters before switching stacks, with the caller's original access rights.
+        const bool tss32 = (_g.tr.attrib & 0x8u) != 0;
+        const uint32_t slot = tss32 ? (4u + 8u * cpl) : (2u + 4u * cpl);
+        const uint32_t sp_bytes = tss32 ? 4u : 2u;
+        if ((_g.tr.attrib & 0x95u) != 0x81u || slot + sp_bytes + 1u > _g.tr.limit)
             return raise_fault(10, true, _g.tr.selector & 0xfffcu);
         _supervisor = true;
-        const uint32_t sp = load(static_cast<uint32_t>(_g.tr.base + slot), 4);
-        const uint16_t ss = load(static_cast<uint32_t>(_g.tr.base + slot + 4), 2);
+        const uint32_t sp = static_cast<uint32_t>(load(static_cast<uint32_t>(_g.tr.base + slot), sp_bytes));
+        const uint16_t ss = static_cast<uint16_t>(load(static_cast<uint32_t>(_g.tr.base + slot + sp_bytes), 2));
         _supervisor = prev;
         if (!_ok) return false;
         const uint32_t err = ss & 0xfffcu;
@@ -310,19 +314,19 @@ bool Interpreter::call_gate(uint16_t sel, uint64_t gate, uint32_t next) {
         uint32_t args[31];
         const uint32_t count = (gate >> 32) & 31u;
         for (uint32_t i = 0; i < count; ++i) {
-            args[i] = load(linear(kSs, (old_sp + 4u * i) & low(old_stack), 4, false), 4);
+            args[i] = static_cast<uint32_t>(load(linear(kSs, (old_sp + width * i) & low(old_stack), width, false), width));
             if (!_ok) return false;
         }
         _g.ss = stack;
         _stack = stack.attrib & kSegDefault32 ? 4 : 2;
         _g.rsp = sp;
         _supervisor = cpl < 3;
-        push(4, old_ss.selector);
-        push(4, old_sp);
-        for (uint32_t i = count; i; --i) push(4, args[i - 1]);
+        push(width, old_ss.selector);
+        push(width, old_sp);
+        for (uint32_t i = count; i; --i) push(width, args[i - 1]);
     }
-    push(4, _g.cs.selector);
-    push(4, next);
+    push(width, _g.cs.selector);
+    push(width, next);
     _supervisor = prev;
     if (!_ok) {
         _g.ss = old_ss;
@@ -355,7 +359,7 @@ bool Interpreter::check_far_target(uint16_t to_cs, uint64_t to_ip, bool is_ret, 
     if (!read_desc(to_cs, cs_desc, false, &not_present, &raw)) {
         if (!not_present) return raise_fault(kVecGp, true, err);
     }
-    if (gate && guest_tables() && !(_g.efer & kEferLma) && !(_g.rflags & kEflagsVm) && (cs_desc.attrib & 0x1fu) == 0x0cu) {
+    if (gate && guest_tables() && !(_g.efer & kEferLma) && !(_g.rflags & kEflagsVm) && (cs_desc.attrib & 0x17u) == 0x04u) {
         *gate = raw;
         return true;
     }
@@ -364,7 +368,7 @@ bool Interpreter::check_far_target(uint16_t to_cs, uint64_t to_ip, bool is_ret, 
     if (lma && (cs_desc.attrib & kSegLong) && (cs_desc.attrib & kSegDefault32)) return raise_fault(kVecGp, true, err);
     const uint32_t rpl = to_cs & 3u, dpl = (cs_desc.attrib >> 5) & 3u;
     const bool conforming = (cs_desc.attrib & 4u) != 0;
-    if (!_machine.firmware()) {
+    if (guest_tables()) {
         if (is_ret) {
             if (rpl < old_cpl) return raise_fault(kVecGp, true, err); // cannot return to more privileged ring
             if (conforming ? dpl > rpl : dpl != rpl) return raise_fault(kVecGp, true, err);
@@ -487,8 +491,8 @@ bool Interpreter::deliver_pm(uint32_t vec, bool has_err, uint32_t err, uint64_t 
     const uint32_t type = static_cast<uint32_t>(gate >> 40 & 0xFu);
     if (type != 0xEu && type != 0xFu && type != 0x6u && type != 0x7u) return _supervisor = prev_sup, false;
     const uint16_t to_cs = static_cast<uint16_t>(gate >> 16);
-    const uint32_t to_ip = static_cast<uint32_t>((gate & 0xFFFFu) | ((gate >> 32) & 0xFFFF0000u));
     const uint32_t gate_bytes = (type & 8u) ? 4u : 2u;
+    const uint32_t to_ip = gate_bytes == 4u ? static_cast<uint32_t>((gate & 0xFFFFu) | ((gate >> 32) & 0xFFFF0000u)) : static_cast<uint32_t>(gate & 0xFFFFu);
     abi::x86::VmSeg cs_desc{};
     if (!read_desc(to_cs, cs_desc) || (cs_desc.attrib & 0x18u) != 0x18u) return _supervisor = prev_sup, false;
     const uint32_t new_cpl = (cs_desc.attrib & 4u) ? old_cpl : ((cs_desc.attrib >> 5) & 3u);
@@ -498,10 +502,12 @@ bool Interpreter::deliver_pm(uint32_t vec, bool has_err, uint32_t err, uint64_t 
     const uint16_t old_ss = _g.ss.selector, old_cs = _g.cs.selector;
     const uint64_t old_sp = _g.rsp, old_flags = _g.rflags;
     if (new_cpl < old_cpl) {
-        const uint32_t tss_off = 4u + new_cpl * 8u;
-        if (tss_off + 5u > _g.tr.limit) return _supervisor = prev_sup, false;
-        const uint32_t esp0 = static_cast<uint32_t>(load((_g.tr.base + tss_off) & 0xFFFFFFFFu, 4));
-        const uint16_t ss0 = static_cast<uint16_t>(load((_g.tr.base + tss_off + 4u) & 0xFFFFFFFFu, 2));
+        const bool tss32 = (_g.tr.attrib & 0x8u) != 0;
+        const uint32_t tss_off = tss32 ? (4u + new_cpl * 8u) : (2u + new_cpl * 4u);
+        const uint32_t sp_bytes = tss32 ? 4u : 2u;
+        if ((_g.tr.attrib & 0x95u) != 0x81u || tss_off + sp_bytes + 1u > _g.tr.limit) return _supervisor = prev_sup, false;
+        const uint32_t esp0 = static_cast<uint32_t>(load((_g.tr.base + tss_off) & 0xFFFFFFFFu, sp_bytes));
+        const uint16_t ss0 = static_cast<uint16_t>(load((_g.tr.base + tss_off + sp_bytes) & 0xFFFFFFFFu, 2));
         abi::x86::VmSeg ss_desc{};
         if (!_ok || (ss0 & 0xFFFCu) == 0 || (ss0 & 3u) != new_cpl || !read_desc(ss0, ss_desc) ||
             (ss_desc.attrib & 0x1Au) != 0x12u || ((ss_desc.attrib >> 5) & 3u) != new_cpl)
@@ -552,7 +558,7 @@ bool Interpreter::deliver_event(uint32_t vector, bool has_err, uint32_t err) {
 void Interpreter::translate(bool on) { _hot = on ? (_machine.vm().software() ? kSoftHot : kHot) : 0; }
 
 bool Interpreter::ports_allowed() const {
-    if (!(_g.cr0 & kCr0Pe) || (_machine.vm().software() && _machine.firmware())) return true;
+    if (!(_g.cr0 & kCr0Pe) || (_machine.vm().software() && !guest_tables())) return true;
     return !(_g.rflags & kEflagsVm) && (_g.ss.attrib >> 5 & 3u) <= (_g.rflags >> 12 & 3u);
 }
 
@@ -1382,12 +1388,12 @@ bool Interpreter::step_0f(const Insn& in) {
             const uint32_t cpl = (_g.cs.attrib >> 5) & 3u;
             if (sub == 0 || sub == 1) { // SLDT / STR
                 if (!_machine.vm().software() && !_machine.firmware()) return false;
-                if (!_machine.firmware() && cpl != 0 && (_g.cr4 & (1ull << 11))) return raise_fault(kVecGp, true, 0); // CR4.UMIP
+                if (guest_tables() && cpl != 0 && (_g.cr4 & (1ull << 11))) return raise_fault(kVecGp, true, 0); // CR4.UMIP
                 put(operand(in, bytes, true), bytes, in.rex, sub == 0 ? _g.ldtr.selector : _g.tr.selector);
                 break;
             }
             if (!_machine.vm().software()) return false;
-            if ((sub == 2 || sub == 3) && !_machine.firmware() && cpl != 0) return raise_fault(kVecGp, true, 0);
+            if ((sub == 2 || sub == 3) && guest_tables() && cpl != 0) return raise_fault(kVecGp, true, 0);
             const uint16_t sel = static_cast<uint16_t>(get(operand(in, bytes, false), bytes, in.rex));
             if (!_ok) return false;
             if (sub == 2 || sub == 3) { // LLDT / LTR
@@ -1406,16 +1412,26 @@ bool Interpreter::step_0f(const Insn& in) {
                     if (not_present) return raise_fault(11, true, sel & 0xFFFCu); // #NP
                     if (!ok) return raise_fault(kVecGp, true, sel & 0xFFFCu);
                     if (sub == 2) _g.ldtr = d;
-                    else _g.tr = d;
+                    else {
+                        d.attrib = static_cast<uint16_t>(d.attrib | 0x02u); // mark TSS busy per Intel SDM LTR
+                        const uint64_t desc_addr = (_g.efer & kEferLma) ? (_g.gdtr.base + (sel & 0xFFF8u)) : ((_g.gdtr.base + (sel & 0xFFF8u)) & 0xFFFFFFFFu);
+                        const bool prev_sup = _supervisor;
+                        _supervisor = true;
+                        const uint8_t type_byte = static_cast<uint8_t>(load(desc_addr + 5u, 1));
+                        if (_ok) store(desc_addr + 5u, 1, type_byte | 0x02u);
+                        _supervisor = prev_sup;
+                        _g.tr = d;
+                    }
                 }
                 break;
             }
-            if (sub == 4 || sub == 5) { // VERR / VERW
+            if (sub == 4 || sub == 5) { // VERR / VERW (Intel SDM: does not check P bit)
                 abi::x86::VmSeg d{};
+                bool np = false;
                 const uint32_t rpl = sel & 3u;
-                bool ok = (sel & 0xFFFCu) != 0 && read_desc(sel, d) && (d.attrib & 0x10u) &&
+                bool ok = (sel & 0xFFFCu) != 0 && (read_desc(sel, d, false, &np) || np) && (d.attrib & 0x10u) &&
                           (sub == 4 ? (!(d.attrib & 8u) || (d.attrib & 2u)) : (!(d.attrib & 8u) && (d.attrib & 2u)));
-                if (ok && !_machine.firmware()) {
+                if (ok && guest_tables()) {
                     const uint32_t dpl = (d.attrib >> 5) & 3u;
                     const bool conforming = (d.attrib & 0x1Cu) == 0x1Cu;
                     if (!conforming && (cpl > dpl || rpl > dpl)) ok = false;
@@ -1427,7 +1443,7 @@ bool Interpreter::step_0f(const Insn& in) {
         }
         case 0x01: {
             const uint32_t sub = in.reg & 7u;
-            const bool priv_ok = !(_g.cr0 & kCr0Pe) || _machine.firmware() || ((_g.cs.attrib >> 5) & 3u) == 0;
+            const bool priv_ok = !(_g.cr0 & kCr0Pe) || !guest_tables() || ((_g.cs.attrib >> 5) & 3u) == 0;
             if (in.mod == 3 && sub == 7) {
                 if ((in.rm & 7u) == 0 && _mode == 8) { // SWAPGS
                     if (!_machine.vm().software()) return false;
@@ -1552,24 +1568,25 @@ bool Interpreter::step_0f(const Insn& in) {
             if (!(old_flags & kEflagsIf) && (_g.rflags & kEflagsIf) && (_machine.irq_pending() || _cpu.lapic().pending() >= 0)) _last = true;
             return true;
         }
-        case 0x02: case 0x03: { // LAR / LSL
+        case 0x02: case 0x03: { // LAR / LSL (Intel SDM: does not check P bit)
             if (!(_g.cr0 & kCr0Pe) || !_machine.vm().software()) return false;
             const uint32_t bytes = in.mod == 3 ? n : 2;
             const uint16_t sel = static_cast<uint16_t>(get(operand(in, bytes, false), bytes, in.rex));
             if (!_ok) return false;
             abi::x86::VmSeg d{};
-            bool ok = (sel & 0xFFFCu) != 0 && read_desc(sel, d);
+            bool np = false;
+            bool ok = (sel & 0xFFFCu) != 0 && (read_desc(sel, d, false, &np) || np);
             if (ok) {
                 const uint32_t cpl = (_g.cs.attrib >> 5) & 3u, rpl = sel & 3u, dpl = (d.attrib >> 5) & 3u;
                 if (d.attrib & 0x10u) {
                     const bool conforming = (d.attrib & 0x1Cu) == 0x1Cu;
-                    if (!_machine.firmware() && !conforming && (cpl > dpl || rpl > dpl)) ok = false;
+                    if (guest_tables() && !conforming && (cpl > dpl || rpl > dpl)) ok = false;
                 } else {
                     const uint32_t st = d.attrib & 0x0Fu;
                     const bool valid_sys = op == 0x02
                         ? (st == 1u || st == 2u || st == 3u || st == 4u || st == 5u || st == 9u || st == 11u || st == 12u)
                         : (st == 1u || st == 2u || st == 3u || st == 9u || st == 11u);
-                    if (!valid_sys || (!_machine.firmware() && (cpl > dpl || rpl > dpl))) ok = false;
+                    if (!valid_sys || (guest_tables() && (cpl > dpl || rpl > dpl))) ok = false;
                 }
             }
             alu.set(kEflagsZf, ok ? kEflagsZf : 0);
@@ -1581,14 +1598,14 @@ bool Interpreter::step_0f(const Insn& in) {
                 if (!(_machine.firmware() && !_machine.firmware()->linux_user())) return false;
                 break;
             }
-            if ((_g.cr0 & kCr0Pe) && !_machine.firmware() && ((_g.cs.attrib >> 5) & 3u) != 0) return raise_fault(kVecGp, true, 0);
+            if ((_g.cr0 & kCr0Pe) && guest_tables() && ((_g.cs.attrib >> 5) & 3u) != 0) return raise_fault(kVecGp, true, 0);
             if (_g.cr0 & kCr0Ts) {
                 _g.cr0 &= ~kCr0Ts;
                 set_shape();
             }
             break;
         case 0x08: case 0x09: // INVD / WBINVD
-            if (_machine.vm().software() && (_g.cr0 & kCr0Pe) && !_machine.firmware() && ((_g.cs.attrib >> 5) & 3u) != 0)
+            if (_machine.vm().software() && (_g.cr0 & kCr0Pe) && guest_tables() && ((_g.cs.attrib >> 5) & 3u) != 0)
                 return raise_fault(kVecGp, true, 0);
             break;
         case 0x0D: // PREFETCHW
@@ -1736,7 +1753,7 @@ bool Interpreter::step_0f(const Insn& in) {
         case 0x20: case 0x22: { // MOV r32/r64, CRx / MOV CRx, r32/r64
             const bool dos_dpmi = _machine.firmware() && !_machine.firmware()->linux_user();
             if (!_machine.vm().software() && !dos_dpmi) return false;
-            if (_machine.vm().software() && !dos_dpmi && (_g.cr0 & kCr0Pe) && ((_g.cs.attrib >> 5) & 3u) != 0)
+            if (_machine.vm().software() && guest_tables() && (_g.cr0 & kCr0Pe) && ((_g.cs.attrib >> 5) & 3u) != 0)
                 return raise_fault(kVecGp, true, 0);
             const uint32_t cr = in.reg, cb = _mode == 8 ? 8u : 4u;
             if (op == 0x20) {
@@ -1833,7 +1850,7 @@ bool Interpreter::step_0f(const Insn& in) {
         case 0x21: case 0x23: { // MOV r32/r64, DRx / MOV DRx, r32/r64
             const bool dos_dpmi = _machine.firmware() && !_machine.firmware()->linux_user();
             if (!_machine.vm().software() && !dos_dpmi) return false;
-            if (_machine.vm().software() && !dos_dpmi && (_g.cr0 & kCr0Pe) && ((_g.cs.attrib >> 5) & 3u) != 0)
+            if (_machine.vm().software() && guest_tables() && (_g.cr0 & kCr0Pe) && ((_g.cs.attrib >> 5) & 3u) != 0)
                 return raise_fault(kVecGp, true, 0);
             const uint32_t dr = in.reg & 7u, cb = _mode == 8 ? 8u : 4u;
             if (op == 0x21) set_reg(in.rm, cb, true, _dr[dr]);
@@ -1843,7 +1860,7 @@ bool Interpreter::step_0f(const Insn& in) {
         case 0x30: case 0x32: { // WRMSR / RDMSR
             const bool dos_dpmi = _machine.firmware() && !_machine.firmware()->linux_user();
             if (!_machine.vm().software() && !dos_dpmi) return false;
-            if (_machine.vm().software() && !dos_dpmi && (_g.cr0 & kCr0Pe) && ((_g.cs.attrib >> 5) & 3u) != 0)
+            if (_machine.vm().software() && guest_tables() && (_g.cr0 & kCr0Pe) && ((_g.cs.attrib >> 5) & 3u) != 0)
                 return raise_fault(kVecGp, true, 0);
             const uint32_t msr_idx = static_cast<uint32_t>(_g.rcx);
             if (!_machine.vm().software() && op == 0x30 && msr_idx == kMsrEfer) return false;
@@ -2322,7 +2339,7 @@ bool Interpreter::step(const Insn& in) {
         const uint32_t cpl = (_g.cr0 & kCr0Pe) ? ((_g.ss.attrib >> 5) & 3u) : 0u;
         const uint32_t iopl = static_cast<uint32_t>((_g.rflags >> 12) & 3u);
         const bool ring0 = cpl == 0;
-        const bool can_if = !(_g.cr0 & kCr0Pe) || (_machine.vm().software() && _machine.firmware()) || cpl <= iopl;
+        const bool can_if = !(_g.cr0 & kCr0Pe) || (_machine.vm().software() && !guest_tables()) || cpl <= iopl;
         uint64_t may = Alu::kAll | kEflagsTf | (can_if ? kEflagsIf : 0u) | kEflagsDf | kEflagsNt | 0x240000u | (ring0 ? kEflagsIopl : 0u);
         if (n == 2) may &= 0xFFFFu;
         const uint64_t v = pop(n);
@@ -2519,7 +2536,7 @@ bool Interpreter::step(const Insn& in) {
             set_shape();
         }
         const uint64_t old_flags = _g.rflags;
-        const bool can_if = !(_g.cr0 & kCr0Pe) || (_machine.vm().software() && _machine.firmware()) || old_cpl <= old_iopl;
+        const bool can_if = !(_g.cr0 & kCr0Pe) || (_machine.vm().software() && !guest_tables()) || old_cpl <= old_iopl;
         uint64_t mask = Alu::kAll | kEflagsTf | kEflagsDf | kEflagsNt | 0x250000u | (can_if ? kEflagsIf : 0u) | (old_cpl == 0 ? kEflagsIopl : 0u);
         if (n == 2) mask &= 0xFFFFu;
         _g.rflags = ((_g.rflags & ~mask) | (f & mask) | kEflagsFixed) & ~kEflagsVm;
@@ -2577,7 +2594,7 @@ bool Interpreter::step(const Insn& in) {
     }
     case 0xE9: case 0xEB: jump(next + static_cast<uint64_t>(in.imm), n); return _ok;
     case 0xF4: // HLT: privileged in protected mode
-        if (_machine.vm().software() && (_g.cr0 & kCr0Pe) && !_machine.firmware() && ((_g.cs.attrib >> 5) & 3u) != 0)
+        if (_machine.vm().software() && (_g.cr0 & kCr0Pe) && guest_tables() && ((_g.cs.attrib >> 5) & 3u) != 0)
             return raise_fault(kVecGp, true, 0);
         return false;
     case 0xF5: _g.rflags ^= kEflagsCf; break;

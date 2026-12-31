@@ -48,7 +48,7 @@ void Dpmi::push_client() {
     c.dpmi1_owner = _dpmi1_owner;
     c.real_stack = _real_stack, c.locked = _locked, c.mouse_mask = _mouse_mask;
     c.locked_base = _locked_base;
-    c.environment = _environment, c.psp = _psp;
+    c.environment = _environment, c.psp = _psp, c.psp_sel = _psp_sel, c.pm_dta = _pm_dta;
     _clients.push_back(std::move(c));
 }
 
@@ -70,7 +70,7 @@ void Dpmi::pop_client() {
     _dpmi1_owner = c.dpmi1_owner;
     _real_stack = c.real_stack, _locked = c.locked, _mouse_mask = c.mouse_mask;
     _locked_base = c.locked_base;
-    _environment = c.environment, _psp = c.psp;
+    _environment = c.environment, _psp = c.psp, _psp_sel = c.psp_sel, _pm_dta = c.pm_dta;
 }
 
 void Dpmi::sync_ldt(size_t old_count) {
@@ -84,7 +84,7 @@ void Dpmi::sync_ldt(size_t old_count) {
 void Dpmi::describe(abi::x86::VmRegs& g) {
     if (_protected || (_active && _clients.size() >= kMaxClients)) return;
     low(g.rax, 0), low(g.rbx, 1), g.rcx = (g.rcx & ~0xFFull) | 4u, low(g.rdx, kDpmiVersion); // 32-bit programs, a 486, version 1.0
-    low(g.rsi, (kSlices + 1u) * kRealSlice / 16u);                                          // paragraphs that the client gives us
+    low(g.rsi, ((kSlices + 1u) * kRealSlice + kXferBytes) / 16u);                           // paragraphs for real stacks + DOS translation buffer
     g.es = {kRom, hw::kSegData16, 0xFFFF, uint64_t{kRom} << 4};
     low(g.rdi, kDpmiStubs + kEnter * kDpmiStub);
 }
@@ -141,6 +141,8 @@ void Dpmi::enter(abi::x86::VmRegs& g) {
         return;
     }
     _vm.put(environment, env);
+    _psp_sel = psp;
+    _pm_dta = {psp, kPspTail};
     _active = true;
     set(g, true);
     g.cs = segment(code), g.rip = ip;

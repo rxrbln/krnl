@@ -158,6 +158,12 @@ public:
     uint16_t release(uint16_t segment);
     uint16_t resize(uint16_t segment, uint32_t paragraphs, uint16_t& largest);
     uint16_t psp() const { return _psp; }
+    void set_psp(uint16_t psp) { _psp = psp; }
+    uint16_t dta_seg() const { return _dta[0]; }
+    uint16_t dta_off() const { return _dta[1]; }
+    void set_dta(uint16_t seg, uint16_t off) { _dta[0] = seg, _dta[1] = off; }
+    bool is_console_handle(uint16_t handle) const;
+    void call_int21_sync(abi::x86::VmRegs& regs, uint16_t stack_seg, uint16_t stack_sp);
 
 private:
     enum Error : uint16_t {

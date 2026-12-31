@@ -162,7 +162,7 @@ public:
     void give_back(abi::IoRing& ring, uint8_t* p, uint64_t bytes);
 
     bool set_ldt(uint32_t first, uint32_t count, const uint64_t* descriptors);
-    bool decode_ldt(uint16_t sel, abi::x86::VmSeg& out) const;
+    bool decode_ldt(uint16_t sel, abi::x86::VmSeg& out, bool* not_present = nullptr) const;
     bool get_regs(abi::x86::VmRegs& r) {
         if (_software) return r = _soft_regs, true;
         return op(abi::kVmGetRegs, &r) == 0;

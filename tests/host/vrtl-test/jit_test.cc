@@ -2574,6 +2574,194 @@ bool test_round8_regressions() {
     return true;
 }
 
+bool test_pm16_and_dpmi_msdos() {
+    // 1. 16-bit PM: LTR marks 286 TSS busy (0x81->0x83), LAR/LSL/VERR succeed on P=0 descriptor,
+    //    Ring-3 INT uses 286 TSS SP0/SS0 at +2/+4, and Ring-3 HLT raises #GP(0) at HLT's own IP.
+    {
+        Vm vm;
+        Console console;
+        PciBus pci;
+        if (!vm.create_software(1u << 20, false)) return false;
+        Machine machine(vm, console, pci);
+        machine.translate(false);
+
+        auto desc = [](uint32_t base, uint32_t limit, uint8_t access, uint8_t flags = 0) -> uint64_t {
+            return (limit & 0xFFFFu) | (uint64_t{base & 0xFFFFFFu} << 16) | (uint64_t{access} << 40) |
+                   (uint64_t{(limit >> 16) & 0xFu} << 48) | (uint64_t{flags & 0xFu} << 52) | (uint64_t{base >> 24} << 56);
+        };
+        auto gate16 = [](uint16_t sel, uint16_t off, uint8_t access) -> uint64_t {
+            return uint64_t{off} | (uint64_t{sel} << 16) | (uint64_t{access} << 40);
+        };
+        constexpr uint32_t kGdt = 0x1000, kIdt = 0x1100, kTss = 0x1200, kCode0 = 0x2000, kCode3 = 0x3000, kData = 0x4000;
+        vm.put<uint64_t>(kGdt + 0x08, desc(kCode0, 0xFFFF, 0x9A)); // 0x08: ring0 code16
+        vm.put<uint64_t>(kGdt + 0x10, desc(kData,  0xFFFF, 0x92)); // 0x10: ring0 data/stack16
+        vm.put<uint64_t>(kGdt + 0x18, desc(kCode3, 0xFFFF, 0xFA)); // 0x1B: ring3 code16
+        vm.put<uint64_t>(kGdt + 0x20, desc(kData,  0xFFFF, 0xF2)); // 0x23: ring3 data/stack16
+        vm.put<uint64_t>(kGdt + 0x28, desc(kTss,   0x002B, 0x81)); // 0x28: 286 available TSS
+        vm.put<uint64_t>(kGdt + 0x30, desc(kData,  0x0123, 0x72)); // 0x33: P=0 DPL=3 data16
+
+        // 286 TSS: SP0 at +2 = 0x0800, SS0 at +4 = 0x0010
+        vm.put<uint16_t>(kTss + 2, 0x0800);
+        vm.put<uint16_t>(kTss + 4, 0x0010);
+
+        // IDT: vec 0x0D (#GP -> 0008:0080), vec 0x31 (INT 31h DPL=3 -> 0008:0040)
+        vm.put<uint64_t>(kIdt + 0x0D * 8u, gate16(0x0008, 0x0080, 0x87)); // 16-bit trap gate
+        vm.put<uint64_t>(kIdt + 0x31 * 8u, gate16(0x0008, 0x0040, 0xE7)); // 16-bit trap gate, DPL=3
+
+        // Ring-0 entry (0008:0000): LTR 0x28, push Ring-3 IRET frame (SS=0x23, SP=0x0400, FLAGS=0x3002, CS=0x1B, IP=0), IRET
+        static constexpr uint8_t r0_entry[] = {
+            0xB8, 0x28, 0x00, 0x0F, 0x00, 0xD8, // mov ax, 0x28; ltr ax
+            0x6A, 0x23,                         // push 0x0023 (ring3 SS)
+            0x68, 0x00, 0x04,                   // push 0x0400 (ring3 SP)
+            0x68, 0x02, 0x30,                   // push 0x3002 (FLAGS, IOPL=3)
+            0x6A, 0x1B,                         // push 0x001B (ring3 CS)
+            0x6A, 0x00,                         // push 0x0000 (ring3 IP)
+            0xCF,                               // iret -> ring 3
+        };
+        // Ring-0 INT 31h handler (0008:0040): mov bx, 0x0010; mov ds, bx; mov [0], ax; inc word [2]; iret
+        static constexpr uint8_t r0_int31[] = {
+            0xBB, 0x10, 0x00, 0x8E, 0xDB,       // mov bx, 0x10; mov ds, bx
+            0xA3, 0x00, 0x00,                   // mov [0], ax
+            0xFF, 0x06, 0x02, 0x00,             // inc word [2]
+            0xCF,                               // iret
+        };
+        // Ring-0 #GP handler (0008:0080): pop err -> [4], pop ip -> [6], pop cs -> [8], hlt (ring 0)
+        static constexpr uint8_t r0_gp[] = {
+            0xBB, 0x10, 0x00, 0x8E, 0xDB,       // mov bx, 0x10; mov ds, bx
+            0x58, 0xA3, 0x04, 0x00,             // pop ax (err); mov [4], ax
+            0x58, 0xA3, 0x06, 0x00,             // pop ax (ip);  mov [6], ax
+            0x58, 0xA3, 0x08, 0x00,             // pop ax (cs);  mov [8], ax
+            0xF4,                               // hlt (ring 0)
+        };
+        // Ring-3 code (001B:0000): test LAR/LSL/VERR on P=0 selector 0x33, INT 31h, then HLT (at offset 0x1F)
+        static constexpr uint8_t r3_code[] = {
+            0xB9, 0x33, 0x00,                   // 00: mov cx, 0x33 (P=0 data16)
+            0x31, 0xC0,                         // 03: xor ax, ax
+            0x0F, 0x02, 0xD1,                   // 05: lar dx, cx -> DX=0x7200, ZF=1
+            0x75, 0x14,                         // 08: jnz fail (0x1E)
+            0x81, 0xFA, 0x00, 0x72,             // 0A: cmp dx, 0x7200
+            0x75, 0x0E,                         // 0E: jne fail
+            0x0F, 0x03, 0xD1,                   // 10: lsl dx, cx -> DX=0x0123, ZF=1
+            0x75, 0x09,                         // 13: jnz fail
+            0x81, 0xFA, 0x23, 0x01,             // 15: cmp dx, 0x0123
+            0x75, 0x03,                         // 19: jne fail
+            0x0F, 0x00, 0xE1,                   // 1B: verr cx -> ZF=1
+            0x75, 0x03,                         // 1E: jnz +3 (skip ok)
+            0xB8, 0xA5, 0x5A,                   // 20: mov ax, 0x5AA5
+            0xCD, 0x31,                         // 23: int 0x31
+            0xF4,                               // 25: hlt (ring 3 -> #GP(0) with IP=0x0025!)
+        };
+        vm.copy_to(kCode0, r0_entry, sizeof(r0_entry));
+        vm.copy_to(kCode0 + 0x40, r0_int31, sizeof(r0_int31));
+        vm.copy_to(kCode0 + 0x80, r0_gp, sizeof(r0_gp));
+        vm.copy_to(kCode3, r3_code, sizeof(r3_code));
+
+        abi::x86::VmRegs g{};
+        g.cr0 = hw::kCr0Pe;
+        g.rflags = hw::kEflagsFixed;
+        g.gdtr = {0, 0, 0x3F, kGdt};
+        g.idtr = {0, 0, 0x2FF, kIdt};
+        g.cs = {0x0008, hw::kSegCode16, 0xFFFF, kCode0};
+        g.ss = g.ds = g.es = {0x0010, hw::kSegData16, 0xFFFF, kData};
+        g.rsp = 0x0900;
+        g.rip = 0;
+        vm.set_regs(g);
+        const Machine::Stop stop = machine.run();
+        if (stop != Machine::Stop::kHalted) return false;
+        // LTR marked TSS descriptor busy (0x81 -> 0x83)
+        if (((vm.get<uint64_t>(kGdt + 0x28) >> 40) & 0xFFu) != 0x83u) return false;
+        // LAR/LSL/VERR passed and INT 31h switched stacks via 286 TSS
+        if (vm.get<uint16_t>(kData + 0) != 0x5AA5u || vm.get<uint16_t>(kData + 2) != 1u) return false;
+        // Ring-3 HLT trapped with #GP(0) at IP=0x0025, CS=0x001B
+        if (vm.get<uint16_t>(kData + 4) != 0u || vm.get<uint16_t>(kData + 6) != 0x0025u || vm.get<uint16_t>(kData + 8) != 0x001Bu) return false;
+    }
+
+    // 2. DOS kRootPsp + INT 21h/5D06h + DPMI INT 2Fh/168Ah "MS-DOS" + PM INT 21h (51h/1Ah/2Fh/5D06h) + P=0 LDT LAR
+    {
+        char path[] = "/tmp/vrtl_dpmi_msdos_XXXXXX";
+        const int fd = mkstemp(path);
+        if (fd < 0) return false;
+        // Tiny .COM at CS:0100h:
+        //  - Check PSP[0x16] != self && parent->PSP[0x16] == parent
+        //  - Check RM INT 21h/5D06h (CF=0)
+        //  - Enter 16-bit DPMI (INT 2Fh/1687h), query INT 2Fh/168Ah "MS-DOS" (AL=0)
+        //  - Check PM INT 21h/51h (BX == ES PSP sel), 1Ah/2Fh DTA, 5D06h (CF=0)
+        //  - Allocate 1 LDT selector, set access=0x72 (P=0), check LAR -> ZF=1 & DX=0x7200
+        //  - Exit via INT 21h/4C00h (or 4C01h..4C09h on failure)
+        static constexpr uint8_t com[] = {
+            // 0100: check kRootPsp chain
+            0x8C, 0xD8,                         // mov ax, ds (self PSP)
+            0x8B, 0x1E, 0x16, 0x00,             // mov bx, [0x16] (parent)
+            0x39, 0xC3,                         // cmp bx, ax
+            0x74, 0x7A,                         // je fail1 (0x0184)
+            0x8E, 0xC3,                         // mov es, bx
+            0x26, 0x39, 0x1E, 0x16, 0x00,       // cmp es:[0x16], bx
+            0x75, 0x71,                         // jne fail1 (0x0184)
+            // 0113: RM INT 21h / 5D06h
+            0x1E,                               // push ds
+            0xB8, 0x06, 0x5D, 0xCD, 0x21,       // mov ax, 5D06h; int 21h
+            0x1F,                               // pop ds
+            0x72, 0x68,                         // jc fail1 (0x0184)
+            // 011C: INT 2Fh / 1687h (DPMI check + enter 16-bit)
+            0xB8, 0x87, 0x16, 0xCD, 0x2F,       // mov ax, 1687h; int 2Fh
+            0x09, 0xC0, 0x75, 0x5F,             // or ax, ax; jnz fail1 (0x0184)
+            0x89, 0x3E, 0x90, 0x01,             // mov [0x190], di
+            0x8C, 0x06, 0x92, 0x01,             // mov [0x192], es
+            0x8C, 0xD8, 0x05, 0x00, 0x10,       // mov ax, ds; add ax, 0x1000 (room for host private area)
+            0x8E, 0xC0,                         // mov es, ax
+            0x31, 0xC0,                         // xor ax, ax (16-bit client)
+            0xFF, 0x1E, 0x90, 0x01,             // call far [0x190]
+            0x72, 0x48,                         // jc fail1 (0x0184)
+            // 013C: PM INT 2Fh / 168Ah "MS-DOS" (string at 0x194)
+            0x06,                               // push es (save PSP sel)
+            0xB8, 0x8A, 0x16,                   // mov ax, 168Ah
+            0xBE, 0x94, 0x01,                   // mov si, 0x0194 ("MS-DOS")
+            0xCD, 0x2F,                         // int 2Fh
+            0x07,                               // pop es
+            0x3C, 0x00, 0x75, 0x3A,             // cmp al, 0; jne fail1 (0x0184)
+            // 014A: PM INT 21h / 51h -> BX == ES (PSP sel)
+            0xB4, 0x51, 0xCD, 0x21,             // mov ah, 51h; int 21h
+            0x8C, 0xC0, 0x39, 0xC3, 0x75, 0x30, // mov ax, es; cmp bx, ax; jne fail1
+            // 0154: PM INT 21h / 1Ah + 2Fh (DTA round-trip)
+            0xBA, 0x34, 0x12, 0xB4, 0x1A, 0xCD, 0x21, // mov dx, 1234h; mov ah, 1Ah; int 21h
+            0xB4, 0x2F, 0xCD, 0x21,             // mov ah, 2Fh; int 21h
+            0x81, 0xFB, 0x34, 0x12, 0x75, 0x1F, // cmp bx, 1234h; jne fail1
+            // 0165: Allocate LDT selector, set access=0x72 (P=0), check LAR
+            0x31, 0xC0, 0xB9, 0x01, 0x00, 0xCD, 0x31, // ax=0, cx=1, int 31h
+            0x72, 0x16,                         // jc fail1
+            0x89, 0xC3,                         // mov bx, ax
+            0xB8, 0x09, 0x00, 0xB9, 0x72, 0x00, 0xCD, 0x31, // set rights 0x0072 (P=0)
+            0x72, 0x0A,                         // jc fail1
+            0x0F, 0x02, 0xD3,                   // lar dx, bx
+            0x75, 0x05,                         // jnz fail1
+            0xB8, 0x00, 0x4C, 0xCD, 0x21,       // mov ax, 4C00h; int 21h (PASS!)
+            // 0184: fail1
+            0xB8, 0x01, 0x4C, 0xCD, 0x21,       // mov ax, 4C01h; int 21h
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,    // pad 0189..0193
+            'M', 'S', '-', 'D', 'O', 'S', 0,    // 0194: "MS-DOS\0"
+        };
+        const bool wrote = write(fd, com, sizeof(com)) == static_cast<ssize_t>(sizeof(com));
+        close(fd);
+        if (!wrote) return unlink(path), false;
+        Vm vm;
+        Console console;
+        PciBus pci;
+        if (!vm.create_software(4u << 20, true)) return unlink(path), false;
+        Dos dos(vm, console);
+        Machine machine(vm, console, pci, &dos);
+        machine.translate(true);
+        dos.set_ems(0);
+        dos.set_dpmi(1);
+        const bool started = dos.start(machine, path, 0, nullptr);
+        unlink(path);
+        if (!started) return false;
+        const Machine::Stop stop = machine.run();
+        if (stop != Machine::Stop::kPowerOff || dos.exit_code() != 0) return false;
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2644,6 +2832,7 @@ int main(int argc, char** argv) {
         if (!test_retro_new_hw_and_boot()) printf("retro hw (MPU401/GUS/IDE/FDC/Pflash/FwCfg/Snapshot): FAILED\n"), ++failed;
         if (!test_round7_regressions()) printf("round7 regressions (UCOMISS/fold/ROL-CL/Vm::hide/HighMemory): FAILED\n"), ++failed;
         if (!test_round8_regressions()) printf("round8 regressions (fold-flags/UCOMISD-JE/CVTSD2SS/FLDCW/ARPL/real16-DS/SCASQ/mouse): FAILED\n"), ++failed;
+        if (!test_pm16_and_dpmi_msdos()) printf("pm16 TSS/HLT/LAR & DPMI MS-DOS extensions: FAILED\n"), ++failed;
     }
     const uint32_t kinds = sizeof(uintptr_t) == 8 ? 5u : 3u;
     constexpr const char* kKindNames[] = {"flat", "segments", "16 bits", "64 bits", "64 bits paged"};

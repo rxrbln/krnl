@@ -227,7 +227,7 @@ bool Cpu::run_software(abi::x86::VmRun& r) {
                 r.exit.vendor_info1 = 0;
                 return true;
             }
-        } else if (p[0] == 0xF4 && (!((g.cr0 & kCr0Pe) && !_machine.firmware() && ((g.cs.attrib >> 5) & 3u) != 0))) { // HLT (real mode or kernel ring 0)
+        } else if (p[0] == 0xF4 && (!((g.cr0 & kCr0Pe) && ((g.cs.attrib >> 5) & 3u) != 0))) { // HLT (real mode or ring 0)
             advance_rip(1);
             r.exit.reason = abi::kVmExitHlt;
             r.exit.insn_len = 1;
