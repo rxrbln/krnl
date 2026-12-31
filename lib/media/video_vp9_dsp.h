@@ -550,7 +550,7 @@ template<bool avg, class Px> VP9_INLINE void put_px(Px* d, I16x8 v, int w) {
     } else {
         if constexpr (avg) {
             Px t[8] = {d[0], d[1], d[2], d[3], 0, 0, 0, 0};
-            v = (v + load_px(t) + 1) >> 1;
+            v = ((v & I16x8{-1, -1, -1, -1, 0, 0, 0, 0}) + load_px(t) + 1) >> 1;
         }
         store_px4(d, v);
     }
@@ -709,14 +709,19 @@ inline void filter_samples(Px* p, ptrdiff_t stride, const EdgeLimits& e, int cou
     const I16x8 lanes = I16x8{0, 1, 2, 3, 4, 5, 6, 7} < splat(count);
     I16x8 s[16] = {};
     if constexpr (!vertical) {
-        for (int i = -reach; i < reach; ++i) s[8 + i] = load_px(p + i * stride);
+        for (int i = -reach; i < reach; ++i) s[8 + i] = load_px(p + i * stride) & lanes;
         const int n = filter_edge<size>(s, e, lanes);
-        for (int i = -n; i < n; ++i) store_px(p + i * stride, s[8 + i]);
+        if (count == 8) {
+            for (int i = -n; i < n; ++i) store_px(p + i * stride, s[8 + i]);
+            return;
+        }
+        for (int i = -n; i < n; ++i)
+            for (int k = 0; k < count; ++k) p[i * stride + k] = static_cast<Px>(s[8 + i][k]);
     } else {
-        // The rows after count are read, but written back unchanged
         for (int k = -reach; k < reach; k += 8) {
             for (int r = 0; r < 8; ++r) s[8 + k + r] = load_px(p + r * stride + k);
             transpose8(s + 8 + k);
+            for (int r = 0; r < 8; ++r) s[8 + k + r] &= lanes;
         }
         const int n = filter_edge<size>(s, e, lanes);
         if (n == 0) return;
