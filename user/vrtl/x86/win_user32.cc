@@ -128,7 +128,11 @@ void Win::pump_window_events() {
             }
             uint32_t h = target_hwnd;
             if (h && _dlg_stack.empty()) {
-                if (HandleObj* po = get_handle(h, HandleKind::kWindow); po && po->wnd) {
+                // A Win16 dialog can itself be a child of the desktop window.
+                for (unsigned depth = 0; depth < (_win16 ? 32u : 1u); ++depth) {
+                    auto* po = get_handle(h, HandleKind::kWindow);
+                    if (!po || !po->wnd) break;
+                    const auto parent = h;
                     for (size_t i = po->wnd->children.size(); i-- > 0;) {
                         const uint32_t ch = po->wnd->children[i];
                         HandleObj* co = get_handle(ch, HandleKind::kWindow);
@@ -136,11 +140,11 @@ void Win::pump_window_events() {
                         int32_t ox = 0, oy = 0;
                         wnd_screen_origin(ch, ox, oy);
                         if (sx >= ox && sx < ox + co->wnd->w && sy >= oy && sy < oy + co->wnd->h) {
-                            lx = sx - ox;
-                            ly = sy - oy;
-                            return ch;
+                            h = ch;
+                            break;
                         }
                     }
+                    if (h == parent) break;
                 }
             }
             int32_t ox = 0, oy = 0;
