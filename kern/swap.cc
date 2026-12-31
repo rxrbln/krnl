@@ -290,13 +290,14 @@ void swap_finish_teardown() {
     }
     lbl[li] = '\0';
 
+    // Before the area is off: then it has no server and no slots
+    const bool had_svc = swap_service() != nullptr;
+    const size_t lost = mark_swapped_lost();
     g_swap.active = false;
     g_swap.stopping = false;
-    const size_t lost = mark_swapped_lost();
     const FdEntry backed = g_swap.backed_fd;
     const uint32_t svc_idx = g_swap.svc_idx;
     const uint32_t server_fid = g_swap.server_fid;
-    const bool had_svc = (swap_service() != nullptr);
 
     if (g_swap.in_shm_id != 0) {
         shm_unref(g_swap.in_shm_id, 1u);
