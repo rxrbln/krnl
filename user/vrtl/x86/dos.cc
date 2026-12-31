@@ -239,6 +239,32 @@ void Dos::rom_call(uint32_t at) {
     }
 }
 
+// The CRT unit of Turbo Pascal 7 divides the loops that it counts in a tick by 55 ms: runtime error 200 from about 200 MHz on, as the
+// quotient does not fit. The division is made here instead. The start code takes vector 0 before.
+static constexpr uint8_t kCalibration[] = {0xF7, 0xD0, 0xF7, 0xD2, 0xB9, 55, 0, 0xF7, 0xF1}; // NOT AX; NOT DX; MOV CX, 55; DIV CX
+
+void Dos::find_calibration() {
+    const uint32_t from = linear(_psp, 0), bytes = _vm.get<uint16_t>(linear(static_cast<uint16_t>(_psp - 1u), 3)) * 16u;
+    uint8_t* const p = _vm.at(from, bytes);
+    if (!p || bytes < sizeof(kCalibration)) return;
+    for (uint32_t i = 0; i <= bytes - sizeof(kCalibration); ++i)
+        if (p[i] == kCalibration[0] && !memcmp(p + i, kCalibration, sizeof(kCalibration))) {
+            const uint8_t call[2] = {0xE6, kFirmwarePort};
+            _vm.put(from + i + static_cast<uint32_t>(sizeof(kCalibration) - sizeof(call)), call);
+        }
+}
+
+void Dos::program_call() {
+    constexpr uint32_t kDivisor = 55, kMost = 0xFFFF, kLoop = 5; // instructions of the loop that counts and waits
+    const uint32_t code = linear(_g->cs.selector, _g->rip - sizeof(kCalibration));
+    const uint8_t* const p = _vm.at(code, sizeof(kCalibration));
+    if ((_g->cr0 & kCr0Pe) || !p || memcmp(p, kCalibration, sizeof(kCalibration) - 2u)) return;
+    const uint32_t loops = static_cast<uint32_t>(_g->rdx << 16) | static_cast<uint16_t>(_g->rax), per_ms = loops / kDivisor;
+    set16(_g->rax, per_ms < kMost ? per_ms : kMost), set16(_g->rdx, loops % kDivisor);
+    // It waits by the same loop, so the CPU gets the greatest speed that it can count.
+    if (per_ms > kMost && _vm.software() && !_machine->cycles_per_ms()) _machine->set_cycles(kMost * kLoop);
+}
+
 void Dos::dos(uint32_t vector) {
     switch (vector) {
     case 0x00:
@@ -352,6 +378,7 @@ void Dos::int21() {
     case 0x25: {
         const uint16_t to[2] = {dx, _g->ds.selector};
         _vm.put(al() * 4u, to);
+        if (!al()) find_calibration();
         return;
     }
     case 0x26: return make_psp(dx, _psp, _vm.get<uint16_t>(linear(_psp, kPspTop)));

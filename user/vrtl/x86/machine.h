@@ -113,7 +113,7 @@ public:
     bool boot_pflash(const char* path, bool read_only = true);
     void disable_gameport() { _gameport = false; }
     bool gameport() const { return _gameport; }
-    void set_cycles(uint32_t per_ms) { _cycles_per_ms = per_ms; }
+    void set_cycles(uint32_t per_ms);
     uint32_t cycles_per_ms() const { return _cycles_per_ms; }
 
     // Runs the guest until it stops; the registers of the first CPU have been set.

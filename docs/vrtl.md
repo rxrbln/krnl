@@ -310,6 +310,10 @@ on every backend. A service that has to wait goes back into its stub to `HLT`, s
   mapped into the guest (`Vm::show`). Functions 5Bh and 5Dh, for operating systems, are denied.
 - **Programs** start others (INT 21h, AH=4Bh), load them only, as debuggers do, or load overlays. The exit code of the
   first one is that of `vrtl`.
+- **Speed**: a software CPU runs as fast as it can, and `--mhz` slows it down. Programs of Turbo Pascal 7 count how often a
+  loop runs in a tick of the clock, for `Delay`, and end with "runtime error 200" where the CPU is too fast for the
+  count. `vrtl` finds that division when the program starts, makes it itself, and gives a software CPU the greatest speed
+  that fits, so the delays are right. On VT-x and SVM they are too short.
 - **Input and output**: typed bytes become key strokes, escape sequences those of cursor and function keys. If the input is
   a file or pipe, the functions of DOS read it directly. Output goes to the terminal, and to the text screen at B800:0000.
 

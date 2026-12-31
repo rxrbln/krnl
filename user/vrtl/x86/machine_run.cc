@@ -19,6 +19,11 @@ void Machine::stop(Stop why) {
     _waker.wake();
 }
 
+void Machine::set_cycles(uint32_t per_ms) {
+    (void)cpu(0).interpreter().take_executed(); // what ran before had no rate
+    _cycles_per_ms = per_ms;
+}
+
 Machine::Stop Machine::run() {
     calibrate_tsc();
     _clock.start(_tsc_khz);

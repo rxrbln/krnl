@@ -123,11 +123,11 @@ def test_dos(console, _peer):
     console.run("vrtl --software --dpmi on DPMI16.COM" if PROTECTED else "vrtl --dpmi on DPMI16.COM")
     if step := console.status():
         raise RuntimeError(f"Step {step} of DPMI16 failed")
-    for name in ("GATETEST", "REALGP", "PM16TEST", "SEGCACHE"):
+    for name in ("GATETEST", "REALGP", "PM16TEST", "SEGCACHE", "CRTTEST"):
         console.run(f"vrtl --software --dpmi off {name}.COM")
         if step := console.status():
             raise RuntimeError(f"Step {step} of {name} (software) failed")
-        if PROTECTED:
+        if PROTECTED and name != "CRTTEST":  # its delays need the software CPU
             console.run(f"vrtl --dpmi off {name}.COM")
             if step := console.status():
                 raise RuntimeError(f"Step {step} of {name} (hw) failed")
@@ -529,8 +529,8 @@ def test(options, directory):
     for name, define in (("DOSTEST.EXE", []), ("child.com", ["-DCHILD"])):
         subprocess.run(["nasm", "-f", "bin", *define, "-o", root / "dos" / name, "tests/vrtl/dostest.asm"], check=True)
     (root / "dos/DISK.IMG").write_bytes(b"".join(struct.pack("<I", n).ljust(512, b"\0") for n in range(4096)))
-    for name in ("vidtest", "emstest", "xmstest", "termtest", "nametest", "disktest", "dpmi16", "gatetest", "realgp",
-                 "pm16test", "segcache"):
+    for name in ("vidtest", "emstest", "xmstest", "termtest", "nametest", "disktest", "crttest", "dpmi16", "gatetest",
+                 "realgp", "pm16test", "segcache"):
         subprocess.run(["nasm", "-f", "bin", "-o", root / f"dos/{name.upper()}.COM", f"tests/vrtl/{name}.asm"], check=True)
     subprocess.run(["nasm", "-f", "bin", "-o", root / "dos/MOUSETST.COM", "tests/vrtl/mousetest.asm"], check=True)
     build_programs(root)

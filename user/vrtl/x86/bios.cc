@@ -129,8 +129,8 @@ void Bios::call_int10_sync(Machine& machine, abi::x86::VmRegs& regs, uint16_t st
 
 void Bios::service(Machine& machine, abi::x86::VmRegs& regs) {
     const bool in_rom = (regs.cr0 & kCr0Pe) ? (regs.cs.base == (static_cast<uint64_t>(kRom) << 4)) : (regs.cs.selector == kRom);
-    if (!in_rom) return;
     _machine = &machine, _g = &regs;
+    if (!in_rom) return program_call();
     const uint32_t at = static_cast<uint16_t>(regs.rip);
     auto dirty = [&] {
         if (_vm.software()) machine.cpu(0).interpreter().jit().invalidate_code();
