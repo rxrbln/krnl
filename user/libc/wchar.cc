@@ -111,13 +111,13 @@ int wcwidth(wchar_t wc) {
 }
 
 int wcswidth(const wchar_t* s, size_t n) {
-    int sum = 0;
+    utf8::Columns columns;
+    uint32_t sum = 0;
     for (size_t i = 0; i < n && s[i] != 0; ++i) {
-        const int w = wcwidth(s[i]);
-        if (w < 0) return -1;
-        sum += w;
+        if (wcwidth(s[i]) < 0) return -1;
+        sum += columns.feed(static_cast<uint32_t>(s[i]));
     }
-    return sum;
+    return static_cast<int>(sum);
 }
 
 int mbtowc(wchar_t* wc, const char* s, size_t n) {

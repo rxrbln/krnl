@@ -516,9 +516,10 @@ struct Compositor {
     void emit_text_clipped(uint32_t dst_bo, const wm::Region<64>& vis, wm::Rect clip,
                            int32_t x, int32_t y, const char* text, uint32_t rgb) {
         if (!font.count() || !text) return;
+        utf8::Columns columns;
         utf8::decode(text, usr::cstr_len(text), [&](uint32_t c) {
-            const uint32_t cells = utf8::width(c);
-            if (cells == 0) return;
+            const uint32_t cells = columns.feed(c);
+            if (columns.joined()) return void(x += static_cast<int32_t>(cells * 8u));
             const uint8_t* rows = font.rows(font.glyph(c));
             for (uint32_t row = 0; row < font.height(); ++row) {
                 const uint8_t bits = rows[row];

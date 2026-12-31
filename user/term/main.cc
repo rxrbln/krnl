@@ -44,6 +44,7 @@ struct TermState {
     bool has_param = false;
     bool private_csi = false;
     utf8::Decoder text;
+    utf8::Columns columns;
     uint32_t last = 0, last_row = 0, last_col = 0; // the character that a combining mark belongs to, 0: none
 };
 
@@ -443,8 +444,16 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id
     };
     auto put = [&](uint32_t c) {
         if (utf8::is_control(c)) return;
-        const uint32_t cells = utf8::width(c);
-        if (cells == 0) {
+        const uint32_t cells = ts.columns.feed(c);
+        if (ts.columns.joined()) {
+            if (cells != 0 && ts.last && ts.cx + kFontW <= width) { // the picture before becomes wide
+                if (ts.last_col + 1u < g_grid_cols) {
+                    const TermCell& first = cell(ts.last_row, ts.last_col);
+                    cell(ts.last_row, ts.last_col + 1u) = TermCell{kBlankCell, first.fg_idx, first.bg_idx};
+                    mark_dirty_col(ts.last_row, ts.last_col + 1u);
+                }
+                ts.cx += kFontW;
+            }
             const uint32_t glyph = ts.last ? g_font.find(ts.last, c) : usr::PsfFont::kNoGlyph;
             if (glyph != usr::PsfFont::kNoGlyph) cell(ts.last_row, ts.last_col).glyph = static_cast<uint16_t>(glyph), mark_dirty_col(ts.last_row, ts.last_col);
             return;
@@ -466,7 +475,7 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id
     for (size_t i = 0; s[i] != '\0'; ++i) {
         const char ch = s[i];
         if (!utf8::is_tail(ch)) ts.text.flush(put);
-        if (static_cast<uint8_t>(ch) < ' ') ts.last = 0;
+        if (static_cast<uint8_t>(ch) < ' ') ts.last = 0, ts.columns = {};
         if (ts.esc == TermState::EscState::kEsc) {
             if (ch == '[') {
                 ts.esc = TermState::EscState::kCsi;
@@ -1217,7 +1226,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (have_bar) update_bar();
         cursor_drawn = false;
         ts.cy = g_cur_row * g_font_h;
-        ts.last = 0;
+        ts.last = 0, ts.columns = {};
         if (ts.cx + kFontW > width) ts.cx = 0;
         g_cur_col = ts.cx / kFontW;
         (void)font_upload(ring, static_cast<uint32_t>(shm_id), shm_buf);

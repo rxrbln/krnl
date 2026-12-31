@@ -897,7 +897,7 @@ static void add_completion(usr::Vec<char>& matches, const char* name, size_t siz
         sh_print(ring, cons_fd, shm_id, shm_buf, rline.p);
         if (cur < len) {
             char mv[16];
-            (void)usr::fmt_buf(mv, "\x1b[%zuD", utf8::columns(out + cur, len - cur));
+            (void)usr::fmt_buf(mv, "\x1b[%zuD", utf8::columns(out, len) - utf8::columns(out, cur));
             sh_print(ring, cons_fd, shm_id, shm_buf, mv);
         }
     };

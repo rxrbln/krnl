@@ -76,10 +76,12 @@ and the tools of rivr. There is no locale and no other encoding to choose.
 
 - Never drop, replace or stop at bytes from 0x80 on. A filter for what a terminal or a log can show is `utf8::printable()`, not `c >= 32 && c < 127`.
 - The kernel passes names and text on as bytes. Only code that shows, edits, matches or converts text looks at characters.
-- `lib/unicode/utf8.h` has decoder, encoder, checks, order, UTF-16 and its offsets; `include/abi/utf8.h` adds columns. Use them instead of further
-  copies. In rivr it is `std.utf8`. Text that is not valid is cut in one way everywhere, that of the Encoding Standard: `utf8::Decoder`.
+- `lib/unicode/utf8.h` has decoder, encoder, checks, order, UTF-16 and its offsets; `columns.h` counts columns; kernel and programs include
+  both as `abi/utf8.h`. Use them instead of further copies. In rivr it is `std.utf8`. Text that is not valid is cut in one way everywhere,
+  that of the Encoding Standard: `utf8::Decoder`.
 - Count characters (`?` in a pattern, `${#v}`, `wc -m`) or columns (cursor, tables, line breaks), not bytes, unless the standard says bytes.
-  A wide character takes two columns, a combining mark none; erasing takes a character with its marks (`utf8::last()`).
+  A wide character takes two columns, a combining mark none, a picture of several Emoji two. Shell, console and terminals count with
+  `utf8::Columns`; the cursor and erasing go by characters as people see them (`utf8::next()`, `utf8::last()`).
 - Other encodings exist only at the boundary to what defines them, and are converted there: UTF-16 of FAT, exFAT, HFS+, UDF, SMB and UEFI,
   code page 437 (`include/abi/cp437.h`) of FAT short names and VGA text. A name that such a volume cannot hold is an error (EINVAL), not a
   name with `?` in it. Names that HFS+ stores decomposed read composed.
@@ -88,7 +90,7 @@ and the tools of rivr. There is no locale and no other encoding to choose.
   words, sentences and lines. They need no memory and pass their output on; `text.h` returns `std::string`, for programs.
 - `lib/unicode/properties.h` has the properties of characters, `sets.h` finds them by name. `scripts/make-unicode.py` makes `lib/unicode/data/`
   from the files in ICU's source; nobody edits them by hand (`make test-unicode`).
-- Tables are generated: widths by `scripts/make-utf8-width.py`, compositions by `scripts/make-utf8-compose.py`, fonts by `scripts/make-fonts.py`.
+- Tables are generated: compositions by `scripts/make-utf8-compose.py`, fonts by `scripts/make-fonts.py`.
 - Tests: `make test-unicode UNICODE_SOURCE=icu/source` on the host, `scripts/test-utf8.py` in a guest. New tests of names and input include a name such as `Größe €`.
 
 ## Platform Drivers per Architecture
