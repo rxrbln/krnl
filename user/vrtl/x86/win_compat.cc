@@ -2090,9 +2090,9 @@ uint32_t Win::gdi_line_to(Machine&, abi::x86::VmRegs& regs) {
             if (px < 0 || py < 0 || px >= static_cast<int32_t>(dib->width) || py >= static_cast<int32_t>(dib->height)) return;
             const uint32_t dr = dib->top_down ? static_cast<uint32_t>(py) : (dib->height - 1u - static_cast<uint32_t>(py));
             uint8_t* row = dp + static_cast<size_t>(dr) * dib->pitch;
-            if (dib->bpp == 32u) memcpy(row + static_cast<size_t>(px) * 4u, &argb, 4u);
+            if (dib->bpp == 32u) Vm::store(row + static_cast<size_t>(px) * 4u, argb);
             else if (dib->bpp == 24u) { row[px * 3 + 0] = cr_b; row[px * 3 + 1] = cr_g; row[px * 3 + 2] = cr_r; }
-            else if (dib->bpp == 16u) memcpy(row + static_cast<size_t>(px) * 2u, &c16, 2u);
+            else if (dib->bpp == 16u) Vm::store(row + static_cast<size_t>(px) * 2u, c16);
         } else if (!dib && _pic.width && _pic.height && _pic.pixels.size() == size_t{_pic.width} * _pic.height) {
             const int32_t sx = px + ox, sy = py + oy;
             if (sx >= 0 && sy >= 0 && sx < static_cast<int32_t>(_pic.width) && sy < static_cast<int32_t>(_pic.height)) {
@@ -2615,12 +2615,12 @@ uint32_t Win::gdi_stretch_blt(Machine&, abi::x86::VmRegs& regs) {
                             if (s.bpp == 8u) rgb = s.palette[srow[rx]];
                             else if (s.bpp == 24u) rgb = (static_cast<uint32_t>(srow[rx * 3 + 2]) << 16) | (static_cast<uint32_t>(srow[rx * 3 + 1]) << 8) | srow[rx * 3];
                             else if (s.bpp == 16u) {
-                                uint16_t p16 = 0; memcpy(&p16, srow + rx * 2, 2);
+                                uint16_t p16 = Vm::load<uint16_t>(srow + rx * 2);
                                 const uint32_t r5 = (p16 >> 10) & 31u, g5 = (p16 >> 5) & 31u, b5 = p16 & 31u;
                                 rgb = (((r5 << 3) | (r5 >> 2)) << 16) | (((g5 << 3) | (g5 >> 2)) << 8) | ((b5 << 3) | (b5 >> 2));
                             }
                             const uint32_t px = 0xFF000000u | rgb;
-                            memcpy(drow + dxp * 4u, &px, 4u);
+                            Vm::store(drow + dxp * 4u, px);
                         }
                     }
                 }
@@ -2752,12 +2752,12 @@ uint32_t Win::gdi_stretch_dibits(Machine&, abi::x86::VmRegs& regs) {
                             if (tmp.bpp == 8u) rgb = tmp.palette[srow[rx]];
                             else if (tmp.bpp == 24u) rgb = (static_cast<uint32_t>(srow[rx * 3 + 2]) << 16) | (static_cast<uint32_t>(srow[rx * 3 + 1]) << 8) | srow[rx * 3];
                             else if (tmp.bpp == 16u) {
-                                uint16_t p16 = 0; memcpy(&p16, srow + rx * 2, 2);
+                                uint16_t p16 = Vm::load<uint16_t>(srow + rx * 2);
                                 const uint32_t r5 = (p16 >> 10) & 31u, g5 = (p16 >> 5) & 31u, b5 = p16 & 31u;
                                 rgb = (((r5 << 3) | (r5 >> 2)) << 16) | (((g5 << 3) | (g5 >> 2)) << 8) | ((b5 << 3) | (b5 >> 2));
                             }
                             const uint32_t px = 0xFF000000u | rgb;
-                            memcpy(drow + dxp * 4u, &px, 4u);
+                            Vm::store(drow + dxp * 4u, px);
                         }
                     }
                 }
@@ -2879,12 +2879,12 @@ uint32_t Win::gdi_set_dibits_to_device(Machine&, abi::x86::VmRegs& regs) {
                             if (bpp == 8u) rgb = tmp.palette[srow[rx]];
                             else if (bpp == 24u) rgb = (static_cast<uint32_t>(srow[rx * 3 + 2]) << 16) | (static_cast<uint32_t>(srow[rx * 3 + 1]) << 8) | srow[rx * 3];
                             else if (bpp == 16u) {
-                                uint16_t p16 = 0; memcpy(&p16, srow + rx * 2, 2);
+                                uint16_t p16 = Vm::load<uint16_t>(srow + rx * 2);
                                 const uint32_t r5 = (p16 >> 10) & 31u, g5 = (p16 >> 5) & 31u, b5 = p16 & 31u;
                                 rgb = (((r5 << 3) | (r5 >> 2)) << 16) | (((g5 << 3) | (g5 >> 2)) << 8) | ((b5 << 3) | (b5 >> 2));
                             }
                             const uint32_t px = 0xFF000000u | rgb;
-                            memcpy(drow + static_cast<size_t>(tx) * 4u, &px, 4u);
+                            Vm::store(drow + static_cast<size_t>(tx) * 4u, px);
                         }
                     }
                 }
@@ -2961,6 +2961,7 @@ inline uint32_t gdi_colorref_to_argb(uint32_t cr) {
 }
 
 } // namespace
+// The colors are for a bitmap of the guest: swapped where dp has pixels of the host
 void gdi_draw_text_pixels(uint8_t* dp, uint32_t bw, uint32_t bh, uint32_t pitch, uint32_t bpp, bool top_down,
                           int32_t x, int32_t y, int32_t clip_l, int32_t clip_t, int32_t clip_r, int32_t clip_b,
                           const std::string& text, uint32_t fg_argb, uint32_t bg_argb, bool opaque, int32_t scale) {
@@ -2989,7 +2990,7 @@ void gdi_draw_text_pixels(uint8_t* dp, uint32_t bw, uint32_t bh, uint32_t pitch,
                         const int32_t px = cx + col * scale + sx;
                         if (px < clip_l || px >= clip_r || px < 0 || px >= static_cast<int32_t>(bw)) continue;
                         if (bpp == 8) drow[px] = static_cast<uint8_t>(px_col);
-                        else memcpy(drow + static_cast<size_t>(px) * 4u, &px_col, 4u);
+                        else Vm::store(drow + static_cast<size_t>(px) * 4u, px_col);
                     }
                 }
             }
@@ -3036,11 +3037,11 @@ uint32_t Win::gdi_pat_blt(Machine&, abi::x86::VmRegs& regs) {
                 for (int64_t x = x0; x < x1; ++x) {
                     uint32_t px = fill32;
                     if (is_inv || is_patinv) {
-                        uint32_t cur = 0; memcpy(&cur, row + static_cast<size_t>(x) * 4u, 4u);
+                        uint32_t cur = Vm::load<uint32_t>(row + static_cast<size_t>(x) * 4u);
                         px = is_inv ? (0xFF000000u | (~cur & 0x00FFFFFFu))
                                     : (0xFF000000u | ((cur ^ pat_argb) & 0x00FFFFFFu));
                     }
-                    memcpy(row + static_cast<size_t>(x) * 4u, &px, 4u);
+                    Vm::store(row + static_cast<size_t>(x) * 4u, px);
                 }
             }
         }
@@ -3142,7 +3143,7 @@ uint32_t Win::gdi_text_out_a(Machine&, abi::x86::VmRegs& regs) {
         }
         gdi_draw_text_pixels(reinterpret_cast<uint8_t*>(_pic.pixels.data()), _pic.width, _pic.height, _pic.width * 4u, 32u, true,
                              x + ox, y + oy, 0, 0, static_cast<int32_t>(_pic.width), static_cast<int32_t>(_pic.height),
-                             text, fg, bg, opaque, scale);
+                             text, Vm::little(fg), Vm::little(bg), opaque, scale);
         if (_allow_window && _window) _window->show(_pic, false, 0u, ~0u);
     }
     return 1u;
@@ -3180,7 +3181,7 @@ uint32_t Win::gdi_text_out_w(Machine&, abi::x86::VmRegs& regs) {
         }
         gdi_draw_text_pixels(reinterpret_cast<uint8_t*>(_pic.pixels.data()), _pic.width, _pic.height, _pic.width * 4u, 32u, true,
                              x + ox, y + oy, 0, 0, static_cast<int32_t>(_pic.width), static_cast<int32_t>(_pic.height),
-                             text, fg, bg, opaque, scale);
+                             text, Vm::little(fg), Vm::little(bg), opaque, scale);
         if (_allow_window && _window) _window->show(_pic, false, 0u, ~0u);
     }
     return 1u;
@@ -3213,7 +3214,7 @@ uint32_t Win::gdi_ext_text_out_a(Machine&, abi::x86::VmRegs& regs) {
                 const uint32_t dr = d.top_down ? static_cast<uint32_t>(yy) : (d.height - 1u - static_cast<uint32_t>(yy));
                 uint8_t* row = dp + static_cast<size_t>(dr) * d.pitch;
                 for (int32_t xx = rl < 0 ? 0 : rl; xx < rr && xx < static_cast<int32_t>(d.width); ++xx) {
-                    memcpy(row + static_cast<size_t>(xx) * 4u, &bg, 4u);
+                    Vm::store(row + static_cast<size_t>(xx) * 4u, bg);
                 }
             }
         }
@@ -3297,7 +3298,8 @@ uint32_t Win::u32_draw_text_common(abi::x86::VmRegs& regs, bool wide) {
                              noclip ? static_cast<int32_t>(_pic.width) : rr + ox,
                              noclip ? static_cast<int32_t>(_pic.height) : rb + oy,
                              text,
-                             gdi_colorref_to_argb(dc ? dc->text_color : 0u), gdi_colorref_to_argb(dc ? dc->bk_color : 0x00FFFFFFu),
+                             Vm::little(gdi_colorref_to_argb(dc ? dc->text_color : 0u)),
+                             Vm::little(gdi_colorref_to_argb(dc ? dc->bk_color : 0x00FFFFFFu)),
                              !dc || dc->bk_mode != 1u, scale);
         if (_allow_window && _window) _window->show(_pic, false, 0u, ~0u);
     }
@@ -4062,8 +4064,8 @@ uint32_t Win::u32_fill_rect(Machine&, abi::x86::VmRegs& regs) {
             uint8_t* row = dp + static_cast<size_t>(dr) * d.pitch;
             if (d.bpp == 32u) {
                 int64_t x = x0;
-                for (; x + 2 <= x1; x += 2) memcpy(row + static_cast<size_t>(x) * 4u, &argb64, 8u);
-                if (x < x1) memcpy(row + static_cast<size_t>(x) * 4u, &argb, 4u);
+                for (; x + 2 <= x1; x += 2) Vm::store(row + static_cast<size_t>(x) * 4u, argb64);
+                if (x < x1) Vm::store(row + static_cast<size_t>(x) * 4u, argb);
             } else if (d.bpp == 24u) {
                 for (int64_t x = x0; x < x1; ++x) {
                     row[static_cast<size_t>(x) * 3u + 0u] = cr_b;
@@ -4071,7 +4073,7 @@ uint32_t Win::u32_fill_rect(Machine&, abi::x86::VmRegs& regs) {
                     row[static_cast<size_t>(x) * 3u + 2u] = cr_r;
                 }
             } else if (d.bpp == 16u) {
-                for (int64_t x = x0; x < x1; ++x) memcpy(row + static_cast<size_t>(x) * 2u, &c16, 2u);
+                for (int64_t x = x0; x < x1; ++x) Vm::store(row + static_cast<size_t>(x) * 2u, c16);
             } else if (d.bpp == 8u) {
                 memset(row + static_cast<size_t>(x0), c8, static_cast<size_t>(x1 - x0));
             }
@@ -4330,7 +4332,7 @@ uint32_t Win::gdi_get_pixel(Machine&, abi::x86::VmRegs& regs) {
         const uint32_t dr = d.top_down ? static_cast<uint32_t>(y) : (d.height - 1u - static_cast<uint32_t>(y));
         const uint8_t* row = dp + static_cast<size_t>(dr) * d.pitch;
         uint32_t rgb = 0;
-        if (d.bpp == 32u) { uint32_t p = 0; memcpy(&p, row + static_cast<size_t>(x) * 4u, 4u); rgb = p & 0x00FFFFFFu; }
+        if (d.bpp == 32u) { uint32_t p = Vm::load<uint32_t>(row + static_cast<size_t>(x) * 4u); rgb = p & 0x00FFFFFFu; }
         else if (d.bpp == 24u) rgb = (uint32_t{row[x * 3 + 2]} << 16) | (uint32_t{row[x * 3 + 1]} << 8) | row[x * 3 + 0];
         else if (d.bpp == 8u) rgb = d.palette[row[x]];
         return ((rgb & 0xFFu) << 16) | (rgb & 0xFF00u) | ((rgb >> 16) & 0xFFu); // COLORREF 0x00BBGGRR
@@ -4363,7 +4365,7 @@ uint32_t Win::gdi_set_pixel(Machine&, abi::x86::VmRegs& regs) {
         if (!dp) return cr;
         const uint32_t dr = d.top_down ? static_cast<uint32_t>(y) : (d.height - 1u - static_cast<uint32_t>(y));
         uint8_t* row = dp + static_cast<size_t>(dr) * d.pitch;
-        if (d.bpp == 32u) memcpy(row + static_cast<size_t>(x) * 4u, &argb, 4u);
+        if (d.bpp == 32u) Vm::store(row + static_cast<size_t>(x) * 4u, argb);
         else if (d.bpp == 24u) { row[x * 3 + 0] = static_cast<uint8_t>((cr >> 16) & 0xFFu); row[x * 3 + 1] = static_cast<uint8_t>((cr >> 8) & 0xFFu); row[x * 3 + 2] = static_cast<uint8_t>(cr & 0xFFu); }
         else if (d.bpp == 8u) row[x] = palette_index(d.palette, cr);
         return cr;
@@ -4401,9 +4403,9 @@ uint32_t Win::u32_invert_rect(Machine&, abi::x86::VmRegs& regs) {
             const uint32_t dr = d.top_down ? static_cast<uint32_t>(y) : (d.height - 1u - static_cast<uint32_t>(y));
             uint8_t* row = dp + static_cast<size_t>(dr) * d.pitch;
             for (int64_t x = x0; x < x1; ++x) {
-                uint32_t px = 0; memcpy(&px, row + static_cast<size_t>(x) * 4u, 4u);
+                uint32_t px = Vm::load<uint32_t>(row + static_cast<size_t>(x) * 4u);
                 px = 0xFF000000u | (~px & 0x00FFFFFFu);
-                memcpy(row + static_cast<size_t>(x) * 4u, &px, 4u);
+                Vm::store(row + static_cast<size_t>(x) * 4u, px);
             }
         }
         return 1u;
@@ -5176,25 +5178,22 @@ bool Win::pump_mm_timers(Machine& machine, abi::x86::VmRegs& regs) {
 
 uint32_t Win::create_bitmap_from_dib(const uint8_t* raw, size_t sz, uint32_t hdr_off, uint32_t pix_off) {
     if (!raw || hdr_off + 12u > sz) return 0u;
-    uint32_t bih_sz = 0, compression = 0, clr_used = 0;
+    const uint32_t bih_sz = Vm::load<uint32_t>(raw + hdr_off);
+    uint32_t compression = 0, clr_used = 0;
     int32_t w = 0, raw_h = 0;
     uint16_t bpp = 0;
     bool core = false;
-    memcpy(&bih_sz, raw + hdr_off, 4u);
     if (bih_sz == 12u) {
         core = true;
-        uint16_t cw = 0, ch = 0;
-        memcpy(&cw, raw + hdr_off + 4u, 2u);
-        memcpy(&ch, raw + hdr_off + 6u, 2u);
-        memcpy(&bpp, raw + hdr_off + 10u, 2u);
-        w = cw;
-        raw_h = ch;
+        w = Vm::load<uint16_t>(raw + hdr_off + 4u);
+        raw_h = Vm::load<uint16_t>(raw + hdr_off + 6u);
+        bpp = Vm::load<uint16_t>(raw + hdr_off + 10u);
     } else if (bih_sz >= 40u && bih_sz <= 4096u && bih_sz <= sz - hdr_off) {
-        memcpy(&w, raw + hdr_off + 4u, 4u);
-        memcpy(&raw_h, raw + hdr_off + 8u, 4u);
-        memcpy(&bpp, raw + hdr_off + 14u, 2u);
-        memcpy(&compression, raw + hdr_off + 16u, 4u);
-        memcpy(&clr_used, raw + hdr_off + 32u, 4u);
+        w = Vm::load<int32_t>(raw + hdr_off + 4u);
+        raw_h = Vm::load<int32_t>(raw + hdr_off + 8u);
+        bpp = Vm::load<uint16_t>(raw + hdr_off + 14u);
+        compression = Vm::load<uint32_t>(raw + hdr_off + 16u);
+        clr_used = Vm::load<uint32_t>(raw + hdr_off + 32u);
     } else {
         return 0u;
     }
@@ -5324,7 +5323,7 @@ uint32_t Win::u32_load_image_w(Machine&, abi::x86::VmRegs& regs) {
         }
         ::close(fd);
         if (got < 26u || raw[0] != 'B' || raw[1] != 'M') return 0u;
-        uint32_t pix_off = 0; memcpy(&pix_off, raw.data() + 10u, 4u);
+        uint32_t pix_off = Vm::load<uint32_t>(raw.data() + 10u);
         return create_bitmap_from_dib(raw.data(), got, 14u, pix_off);
     }
     const uint32_t name_id = (name_va < 0x10000u) ? name_va : 0u;
@@ -5358,8 +5357,7 @@ uint32_t Win::u32_load_image_a(Machine&, abi::x86::VmRegs& regs) {
         }
         ::close(fd);
         if (got < 26u || raw[0] != 'B' || raw[1] != 'M') return 0u;
-        uint32_t pix_off = 0;
-        memcpy(&pix_off, raw.data() + 10u, 4u);
+        uint32_t pix_off = Vm::load<uint32_t>(raw.data() + 10u);
         return create_bitmap_from_dib(raw.data(), got, 14u, pix_off);
     }
     const uint32_t name_id = (name_va < 0x10000u) ? name_va : 0u;

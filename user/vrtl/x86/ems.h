@@ -8,6 +8,7 @@
 #include "high_memory.h"
 #include "vm.h"
 
+#include "abi/endian.h"
 #include <string>
 #include <vector>
 
@@ -40,9 +41,9 @@ private:
         kAlreadySaved = 0x8D, kNotSaved = 0x8E, kBadSubfunction = 0x8F, kNotThere = 0x91, kBeyond = 0x93, kNoName = 0xA0, kNameExists = 0xA1, kTooFar = 0xA2, kBadMap = 0xA3,
     };
     struct Map { // the page in each window of the frame
-        uint16_t pages[kWindows];
+        abi::Le<uint16_t> pages[kWindows];
         void fill() {
-            for (uint16_t& p : pages) p = kNone;
+            for (auto& p : pages) p = kNone;
         }
     };
     struct Handle {
@@ -53,7 +54,7 @@ private:
     };
     struct [[gnu::packed]] Region {
         uint8_t expanded;
-        uint16_t handle, offset, place; // a segment or page
+        abi::Le<uint16_t> handle, offset, place; // a segment or page
     };
 
     uint8_t carry_out(abi::x86::VmRegs& g);
@@ -105,7 +106,7 @@ private:
     std::vector<uint32_t> _vcpi_pages;      // 4K pages allocated via DE04h
     std::vector<uint32_t> _vcpi_free_pool;  // fallback pool if _high == nullptr
     uint32_t _vcpi_bump = 0x110000u;        // fallback bump cursor if _high == nullptr
-    uint32_t _vcpi_dr[8] = {0, 0, 0, 0, 0, 0, 0xFFFF0FF0u, 0x00000400u};
+    abi::Le<uint32_t> _vcpi_dr[8] = {0, 0, 0, 0, 0, 0, 0xFFFF0FF0u, 0x00000400u};
     uint16_t _pic_master = 0x0008, _pic_slave = 0x0070;
 };
 

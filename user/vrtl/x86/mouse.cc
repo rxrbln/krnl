@@ -169,7 +169,7 @@ void Mouse::set_gfx_cursor(int16_t hot_x, int16_t hot_y, uint32_t linear_at) {
     }
 }
 
-void Mouse::save_state(uint32_t linear_at) const { _vm.put(linear_at, _s); }
+void Mouse::save_state(uint32_t linear_at) const { _vm.copy_to(linear_at, &_s, sizeof(_s)); }
 
 void Mouse::restore_state(uint32_t linear_at) {
     const uint8_t* const raw = _vm.at(linear_at, sizeof(State));
@@ -251,7 +251,7 @@ void Mouse::call(Machine& machine, abi::x86::VmRegs& g) {
         return;
     case 0x13: _s.threshold = static_cast<uint16_t>(g.rdx); return;
     case 0x15: return set16(g.rbx, sizeof(State));
-    case 0x16: return void(_vm.put(linear(g.es.selector, g.rdx), _s));
+    case 0x16: return save_state(linear(g.es.selector, g.rdx));
     case 0x17:
         restore_state(linear(g.es.selector, g.rdx));
         return;

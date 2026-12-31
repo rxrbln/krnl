@@ -403,7 +403,7 @@ uint32_t Win::u32_create_dialog_param_a(Machine&, abi::x86::VmRegs& regs) {
     wnd->hinstance = hinst;
     wnd->x = wx; wnd->y = wy; wnd->w = ww; wnd->h = wh;
     wnd->visible = (style & 0x10000000u /* WS_VISIBLE */) != 0u;
-    if (dlg_proc) memcpy(wnd->extra + 4u, &dlg_proc, 4u); // DWL_DLGPROC
+    if (dlg_proc) Vm::store(wnd->extra + 4u, dlg_proc); // DWL_DLGPROC
     HandleObj ho;
     ho.kind = HandleKind::kWindow;
     ho.wnd = std::move(wnd);
@@ -898,8 +898,7 @@ uint32_t Win::u32_def_dlg_proc_a(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t lp   = arg(regs, 3);
     if (msg == 0x0081u /* WM_NCCREATE */) return 1u;
     if (HandleObj* o = get_handle(hwnd, HandleKind::kWindow); o && o->wnd) {
-        uint32_t dlgproc = 0;
-        memcpy(&dlgproc, o->wnd->extra + 4u, 4u); // DWL_DLGPROC
+        uint32_t dlgproc = Vm::load<uint32_t>(o->wnd->extra + 4u); // DWL_DLGPROC
         if (dlgproc && dlgproc != _def_wndproc_va && dlgproc != _def_dlg_proc_va) {
             bool active = false;
             for (const CallbackFrame& cf : _cb_frames) {

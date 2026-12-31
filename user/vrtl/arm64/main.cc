@@ -1,4 +1,4 @@
-// vrtl: runs AArch64 kernels (EL2) and DOS programs (x86 interpreter + RIR ARM64 JIT)
+// vrtl: runs AArch64 kernels and programs (EL2), and x86 programs
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -6,10 +6,7 @@
 #include "machine.h"
 #include "options.h"
 #include "../linux_abi.h"
-#include "../x86/dos.h"
-#include "../x86/linux_user.h"
-#include "../x86/term_screen.h"
-#include "../x86/vga_screen.h"
+#include "../x86/program.h"
 #include "../x86/virtio_gpu.h"
 
 #include "hw/arm_el2.h"
@@ -25,13 +22,10 @@ namespace {
 int usage(FILE* to) {
     fputs("usage: vrtl [OPTIONS] --kernel FILE\n"
           "       vrtl [OPTIONS] PROGRAM [ARGS]\n"
-          "Runs an AArch64 Linux image or ELF kernel (EL2), a Linux AArch64 (EL2) or x86/x86-64 (RIR JIT) user ELF,\n"
-          "or a DOS program via the x86 interpreter and RIR JIT.\n"
+          "Runs an AArch64 Linux image or ELF kernel (EL2), a Linux AArch64 user ELF (EL2) or an x86 program.\n"
           "Ctrl-A x ends it.\n"
           "  -m, --memory MIB\n"
           "  -L, --sysroot DIR               sysroot prefix for dynamically linked Linux ELFs\n"
-          "      --no-jit                    interpret x86 code, do not translate it with RIR\n"
-          "      --jit-stats                 print x86 RIR JIT translation counts on exit\n"
           "  -k, --kernel FILE\n"
           "  -a, --append ARGS               the command line of the kernel\n"
           "  -i, --initrd FILE\n"
@@ -44,21 +38,20 @@ int usage(FILE* to) {
           "  -p, --publish [ADDRESS:]PORT:GUEST-PORT[/udp]\n"
           "      --vsock on|[ADDRESS:]PORT:GUEST-PORT\n"
           "      --sound SPEC                auto|none|all or comma-separated: virtio,sb16,gus,adlib,mpu401,speaker\n"
-          "      --screen auto|window|term|none\n"
-          "      --ems MIB                   expanded memory for DOS (8), 0: none\n"
           "  -h, --help\n",
           to);
+    fputs(kProgramUsage, to);
     return to == stdout ? 0 : 2;
 }
 
 constexpr option kOptions[] = {
-    {"memory", required_argument, nullptr, 'm'}, {"jit", no_argument, nullptr, 0},           {"no-jit", no_argument, nullptr, 0},
-    {"jit-stats", no_argument, nullptr, 0},      {"help", no_argument, nullptr, 'h'},        {"kernel", required_argument, nullptr, 'k'},
+    {"memory", required_argument, nullptr, 'm'},
+      {"help", no_argument, nullptr, 'h'},        {"kernel", required_argument, nullptr, 'k'},
     {"append", required_argument, nullptr, 'a'}, {"initrd", required_argument, nullptr, 'i'}, {"smp", required_argument, nullptr, 0},
     {"disk", required_argument, nullptr, 'd'},   {"share", required_argument, nullptr, 0},    {"9p", required_argument, nullptr, 0},
     {"net", required_argument, nullptr, 0},      {"mac", required_argument, nullptr, 0},      {"dns", required_argument, nullptr, 0},      {"publish", required_argument, nullptr, 'p'},
-    {"vsock", required_argument, nullptr, 0},    {"sound", required_argument, nullptr, 0},    {"console", required_argument, nullptr, 0}, {"screen", required_argument, nullptr, 0},
-    {"ems", required_argument, nullptr, 0},      {"sysroot", required_argument, nullptr, 'L'},
+    {"vsock", required_argument, nullptr, 0},    {"sound", required_argument, nullptr, 0},    {"console", required_argument, nullptr, 0},
+
     {nullptr, 0, nullptr, 0},
 };
 
@@ -174,90 +167,34 @@ extern "C" int main(int argc, char** argv) {
     const unsigned long max_mib = Vm::query(caps) && caps.max_gpa > arm64::Machine::kRam + (kMinKernelMib << 20)
                                       ? static_cast<unsigned long>((caps.max_gpa - arm64::Machine::kRam) >> 20)
                                       : 1024;
-    const char *kernel = nullptr, *append = "", *initrd = nullptr, *sysroot = nullptr;
+    const char *kernel = nullptr, *append = "", *initrd = nullptr;
     const unsigned long max_cpus = arm64::Machine::max_cpus(caps) ? arm64::Machine::max_cpus(caps) : 1;
     GuestSpec spec;
-    bool window = true, window_text = false, term = false, jit = true, jit_stats = false, memory_set = false;
-    unsigned long mib = 128, cpus = 1, ems = 8;
+    Program program;
+    unsigned long mib = 128, cpus = 1;
     const char *name = nullptr, *value = nullptr;
-    for (int got; (got = next_option(argc, argv, kOptions, name, value)) != 0;) {
+    for (int got; (got = next_option(argc, argv, kOptions, name, value, kProgramOptions)) != 0;) {
         if (got < 0) return 2;
         auto is = [&name](const char* option) { return !strcmp(name, option); };
         if (is("help")) return usage(stdout);
         if (is("kernel")) kernel = value;
         else if (is("append")) append = value;
         else if (is("initrd")) initrd = value;
-        else if (is("sysroot")) sysroot = value;
-        else if (is("jit")) jit = true;
-        else if (is("no-jit")) jit = false;
-        else if (is("jit-stats")) jit_stats = true;
-        else if (is("ems") && parse_number(name, value, 0, 32, ems)) continue;
-        else if (is("screen")) {
-            if (!strcmp(value, "auto")) window = true, window_text = term = false;
-            else if (!strcmp(value, "window")) window = window_text = true, term = false;
-            else if (!strcmp(value, "term")) window = term = true, window_text = false;
-            else if (!strcmp(value, "none")) window = window_text = term = false;
-            else return bad_option(name, value), 2;
-        } else if (is("memory") && parse_number(name, value, kMinDosMib, max_mib, mib)) {
-            memory_set = true;
-        } else if (spec.parse(name, value) || (is("smp") && parse_number(name, value, 1, max_cpus, cpus))) continue;
+        else if (is("memory") && parse_number(name, value, kMinDosMib, max_mib, mib)) program.mib = mib;
+        else if (program.parse(name, value) || spec.parse(name, value) || (is("smp") && parse_number(name, value, 1, max_cpus, cpus))) continue;
         else return bad_option(name, value), 2;
     }
-    if (kernel ? optind != argc : optind >= argc) return usage(stderr);
+    if (kernel ? optind != argc : optind >= argc && !program.boot) return usage(stderr);
     if (!spec.net.valid()) return fputs("vrtl: the options of the network do not fit together\n", stderr), 2;
 
     Vm vm;
     Console console;
     if (!kernel) {
-        const LinuxArch elf_arch = LinuxAbi::probe_elf(argv[optind]);
-        if (elf_arch == LinuxArch::kAArch64) {
-            if (!vm.create(static_cast<uint64_t>(mib) << 20, false, 0)) return 1;
-            return run_linux_arm64(vm, argv[optind], argc - optind, argv + optind, sysroot);
-        }
-        if (elf_arch == LinuxArch::kX86_64 || elf_arch == LinuxArch::kI386) {
-            if (!vm.create_software(static_cast<uint64_t>(mib) << 20, true)) return 1;
-            PciBus none;
-            LinuxUser linux_user(vm, sysroot);
-            Machine machine(vm, console, none, &linux_user);
-            machine.translate(jit);
-            if (!linux_user.start(machine, argv[optind], argc - optind, argv + optind)) return 1;
-            const Stop stop = machine.run();
-            if (stop == Stop::kPowerOff) return linux_user.exit_code();
-            fprintf(stderr, "vrtl: program %s\n", stop_name(stop));
-            return 1;
-        }
-        const uint64_t bytes = static_cast<uint64_t>(memory_set ? mib : 32) << 20;
-        if (!vm.create_software(bytes)) return 1;
-        PciBus none;
-        Dos dos(vm, console);
-        for (const char* disk : spec.disks)
-            if (!dos.add_disk(disk)) return 1;
-        const bool auto_mode = window && !window_text && !term;
-        const bool auto_gpu = auto_mode && Window::possible(vm.ring());
-        VgaScreen graphics(vm.ring(), argv[optind], window_text, auto_gpu);
-        TermScreen text(console, auto_mode && !auto_gpu);
-        Screens screen((term || (auto_mode && !auto_gpu)) ? &text : nullptr, &graphics);
-        Machine machine(vm, console, none, &dos, window ? &screen : nullptr);
-        machine.translate(jit);
-        if (const uint32_t sm = spec.isa_sound_mask(true); sm && Sb16::available()) machine.add_sound(sm);
-        dos.set_ems(static_cast<uint32_t>(ems));
-        console.open();
-        if (!dos.start(machine, argv[optind], argc - optind - 1, argv + optind + 1)) return 1;
-        const uint64_t t0 = now_ns();
-        const Stop stop = machine.run();
-        const uint64_t elapsed_us = (now_ns() - t0) / 1000u;
-        if (jit_stats) {
-            const Jit::Counts c = machine.cpu(0).interpreter().jit().counts();
-            fprintf(stderr, "\r\nvrtl: jit=%s translated=%u failed=%u entered=%llu elapsed_us=%llu\r\n",
-                    jit ? "on" : "off", c.translated, c.failed,
-                    static_cast<unsigned long long>(c.entered), static_cast<unsigned long long>(elapsed_us));
-        }
-        if (stop == Stop::kPowerOff) return dos.exit_code();
-        console.flush();
-        fprintf(stderr, "\r\nvrtl: program %s\r\n", stop_name(stop));
-        return 1;
+        if (program.boot || LinuxAbi::probe_elf(argv[optind]) != LinuxArch::kAArch64) return program.run(vm, console, spec, argc - optind, argv + optind);
+        if (!vm.create(static_cast<uint64_t>(mib) << 20, false, 0)) return 1;
+        return run_linux_arm64(vm, argv[optind], argc - optind, argv + optind, program.sysroot);
     }
-    if (memory_set && mib < kMinKernelMib) return bad_option("memory", "too small"), 2;
+    if (mib < kMinKernelMib) return bad_option("memory", "too small"), 2;
     Image image, ramdisk;
     if (!image.read(kernel) || (initrd && !ramdisk.read(initrd)) || !vm.create(static_cast<uint64_t>(mib) << 20, false, arm64::Machine::kRam)) return 1;
     Devices devices(arm64::Machine::kPciMemory, arm64::Machine::kPciIrq);
@@ -265,7 +202,7 @@ extern "C" int main(int argc, char** argv) {
     if (spec.virtio_console && !devices.add_console(vm, console)) return 1;
     VirtioGpu* gpu = nullptr;
     VirtioInput* input = nullptr;
-    if (window && VirtioGpu::possible(vm)) {
+    if (program.window && VirtioGpu::possible(vm)) {
         gpu = new VirtioGpu(vm, kernel);
         input = new VirtioInput(vm);
         if (!devices.add(gpu) || !devices.add(input)) return 1;

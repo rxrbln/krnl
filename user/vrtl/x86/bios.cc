@@ -7,6 +7,7 @@
 
 #include "hw/i8259.h"
 #include "hw/x86_regs.h"
+#include "abi/endian.h"
 #include "libc/string.h"
 #include "libc/time.h"
 
@@ -280,9 +281,9 @@ void Bios::system() {
         if (al() == 0x20) { // Query System Address Map (E820h)
             constexpr uint32_t kSmap = 0x534D4150u;
             struct [[gnu::packed]] E820Entry {
-                uint64_t base;
-                uint64_t length;
-                uint32_t type;
+                abi::Le<uint64_t> base;
+                abi::Le<uint64_t> length;
+                abi::Le<uint32_t> type;
             };
             static_assert(sizeof(E820Entry) == 20);
             if (static_cast<uint32_t>(_g->rdx) != kSmap || static_cast<uint32_t>(_g->rcx) < sizeof(E820Entry)) {

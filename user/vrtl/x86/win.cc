@@ -112,8 +112,7 @@ bool Win::is_pe32(const char* path) {
         ::close(fd);
         return false;
     }
-    uint32_t pe_off = 0;
-    memcpy(&pe_off, dos + 0x3C, 4);
+    uint32_t pe_off = Vm::load<uint32_t>(dos + 0x3C);
     if (pe_off < 64 || pe_off > (1u << 24)) {
         ::close(fd);
         return false;
@@ -125,9 +124,7 @@ bool Win::is_pe32(const char* path) {
     }
     ::close(fd);
     if (pe[0] != 'P' || pe[1] != 'E' || pe[2] != 0 || pe[3] != 0) return false;
-    uint16_t machine = 0, opt_magic = 0;
-    memcpy(&machine, pe + 4, 2);
-    memcpy(&opt_magic, pe + 24, 2);
+    const uint16_t machine = Vm::load<uint16_t>(pe + 4), opt_magic = Vm::load<uint16_t>(pe + 24);
     return machine == 0x014Cu && opt_magic == 0x010Bu; // i386 PE32
 }
 
@@ -144,18 +141,12 @@ uint8_t Win::rd8(uint32_t va) const {
 
 uint16_t Win::rd16(uint32_t va) const {
     const uint8_t* p = gptr(va, 2u);
-    if (!p) return 0u;
-    uint16_t v = 0;
-    memcpy(&v, p, 2u);
-    return v;
+    return p ? Vm::load<uint16_t>(p) : 0u;
 }
 
 uint32_t Win::rd32(uint32_t va) const {
     const uint8_t* p = gptr(va, 4u);
-    if (!p) return 0u;
-    uint32_t v = 0;
-    memcpy(&v, p, 4u);
-    return v;
+    return p ? Vm::load<uint32_t>(p) : 0u;
 }
 
 void Win::wr8(uint32_t va, uint8_t v) {
@@ -163,11 +154,11 @@ void Win::wr8(uint32_t va, uint8_t v) {
 }
 
 void Win::wr16(uint32_t va, uint16_t v) {
-    if (uint8_t* p = gptr(va, 2u)) memcpy(p, &v, 2u);
+    if (uint8_t* p = gptr(va, 2u)) Vm::store(p, v);
 }
 
 void Win::wr32(uint32_t va, uint32_t v) {
-    if (uint8_t* p = gptr(va, 4u)) memcpy(p, &v, 4u);
+    if (uint8_t* p = gptr(va, 4u)) Vm::store(p, v);
 }
 
 std::string Win::read_cstr(uint32_t va, size_t max_len) const {
@@ -733,7 +724,7 @@ uint16_t Win::alloc_teb_selector(uint32_t teb_va) {
             const uint16_t sel = static_cast<uint16_t>((idx << 3) | (_tsc_shift ? 3u : 0u));
             if (selector_in_use(sel)) continue;
             const uint64_t desc = make_desc(teb_va, 0x00000u, _fs_attrib);
-            memcpy(_base + kGdtVa + idx * 8u, &desc, 8u);
+            Vm::store(_base + kGdtVa + idx * 8u, desc);
             return sel;
         }
         return 0u;
@@ -751,7 +742,7 @@ uint32_t Win::emit_thunk_stub(uint32_t id, uint8_t arg_count, bool is_cdecl) {
     // <trap>        int 0x80 / vmcall / vmmcall
     // C2 <n*4:u16>  ret n*4   (or C3 ret for cdecl / 0-arg)
     p[0] = 0xB8u;
-    memcpy(p + 1, &id, 4u);
+    Vm::store(p + 1, id);
     uint8_t off = 5u;
     if (_hw_vmx_svm || _hw_user32) {
         p[off++] = 0x89u;
@@ -761,7 +752,7 @@ uint32_t Win::emit_thunk_stub(uint32_t id, uint8_t arg_count, bool is_cdecl) {
     if (!is_cdecl && arg_count > 0) {
         const uint16_t pop = static_cast<uint16_t>(arg_count * 4u);
         p[off] = 0xC2u;
-        memcpy(p + off + 1u, &pop, 2u);
+        Vm::store(p + off + 1u, pop);
         memset(p + off + 3u, 0x90, 16u - (off + 3u));
     } else {
         p[off] = 0xC3u;
@@ -912,7 +903,7 @@ void Win::register_fast_stubs() {
         const uint32_t stub_va = (_next_thunk_va + 15u) & ~15u;
         if (stub_va + sizeof(code) <= kThunkLimitVa) {
             const int32_t rel = static_cast<int32_t>(fallback_va - (stub_va + 31u));
-            memcpy(code + 27u, &rel, 4u);
+            Vm::store(code + 27u, rel);
             (void)register_native_stub("kernel32.dll", "EnterCriticalSection", code, sizeof(code));
         }
     }
@@ -932,7 +923,7 @@ void Win::register_fast_stubs() {
         const uint32_t stub_va = (_next_thunk_va + 15u) & ~15u;
         if (stub_va + sizeof(code) <= kThunkLimitVa) {
             const int32_t rel = static_cast<int32_t>(fallback_va - (stub_va + 13u));
-            memcpy(code + 9u, &rel, 4u);
+            Vm::store(code + 9u, rel);
             (void)register_native_stub("kernel32.dll", "TlsGetValue", code, sizeof(code));
         }
     }
@@ -951,7 +942,7 @@ void Win::register_fast_stubs() {
         const uint32_t stub_va = (_next_thunk_va + 15u) & ~15u;
         if (stub_va + sizeof(code) <= kThunkLimitVa) {
             const int32_t rel = static_cast<int32_t>(fallback_va - (stub_va + 13u));
-            memcpy(code + 9u, &rel, 4u);
+            Vm::store(code + 9u, rel);
             (void)register_native_stub("kernel32.dll", "TlsSetValue", code, sizeof(code));
         }
     }
@@ -1231,7 +1222,7 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv,
         p[0] = 0x89u; p[1] = 0xC1u;
         p[2] = 0xB8u;
         const uint32_t id = kApiCallbackReturn;
-        memcpy(p + 3, &id, 4u);
+        Vm::store(p + 3, id);
         (void)emit_trap_bytes(p + 7u);
     }
 
@@ -1243,7 +1234,7 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv,
         p[0] = 0x89u; p[1] = 0xC1u;
         p[2] = 0xB8u;
         const uint32_t id = kApiThreadExit;
-        memcpy(p + 3, &id, 4u);
+        Vm::store(p + 3, id);
         (void)emit_trap_bytes(p + 7u);
     }
 
@@ -1254,7 +1245,7 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv,
         uint8_t* p = _base + _dlg_loop_stub_va;
         p[0] = 0xB8u;
         const uint32_t id = kApiDialogLoop;
-        memcpy(p + 1, &id, 4u);
+        Vm::store(p + 1, id);
         const uint8_t tlen = emit_trap_bytes(p + 5u);
         const uint8_t joff = static_cast<uint8_t>(5u + tlen);
         p[joff] = 0xEBu;
@@ -1381,7 +1372,7 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv,
     wr32(r.rsp, 0xFFFFFFFFu);
     if (_hw_vmx_svm) {
         // Populate 32-bit GDT at kGdtVa and 4 MiB PSE identity Page Directory at kPdVa
-        auto* gdt = reinterpret_cast<uint64_t*>(_base + kGdtVa);
+        auto* gdt = reinterpret_cast<abi::Le<uint64_t>*>(_base + kGdtVa);
         gdt[0] = 0;
         gdt[1] = 0x00CF9B000000FFFFull; // 0x08: 32-bit Ring-0 flat code
         gdt[2] = 0x00CF93000000FFFFull; // 0x10: 32-bit Ring-0 flat data

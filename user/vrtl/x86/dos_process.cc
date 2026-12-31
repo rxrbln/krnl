@@ -6,6 +6,7 @@
 #include "dos_data.h"
 
 #include "hw/x86_regs.h"
+#include "abi/endian.h"
 #include "libc/fcntl.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
@@ -19,7 +20,7 @@ using namespace hw;
 namespace {
 
 struct [[gnu::packed]] ExeHeader {
-    uint16_t magic, last_page, pages, relocations, header, min_extra, max_extra, ss, sp, checksum, ip, cs, table, overlay;
+    abi::Le<uint16_t> magic, last_page, pages, relocations, header, min_extra, max_extra, ss, sp, checksum, ip, cs, table, overlay;
 };
 constexpr uint16_t kExeMagic = 0x5A4D, kExeMagic2 = 0x4D5A;
 
@@ -118,6 +119,27 @@ static std::string dos_path(const std::string& host) {
     return out;
 }
 
+// D:\DIR\NAME of a path of the host. Drives other than C come first (such as --cdrom D:), so that installers launched
+// from them know their source.
+bool Dos::path_on_drive(const std::string& host, std::string& out) const {
+    std::string path = host;
+    if (char cwd[1024]{}; (path.empty() || path[0] != '/') && ::getcwd(cwd, sizeof(cwd))) {
+        std::string base(cwd);
+        if (!base.empty() && base.back() != '/') base.push_back('/');
+        path = base + (path.compare(0, 2u, "./") == 0 ? path.substr(2u) : path);
+    }
+    size_t best = 0;
+    for (uint8_t d = 0; d < 26u; ++d) {
+        const std::string& r = _drives[d].root;
+        if (!_drives[d].mounted || r.empty()) continue;
+        const size_t n = r == "/" ? 0u : r.size();
+        if (path.size() <= n + 1u || path.compare(0, n, r.data(), n) != 0 || path[n] != '/') continue;
+        if (r.size() < best || (r.size() == best && d == 2u)) continue;
+        best = r.size(), out = std::string{static_cast<char>('A' + d), ':'} + dos_path(path.substr(n + 1u));
+    }
+    return best != 0;
+}
+
 // Runs a program, or only loads it (AL=1) and tells its entry in the caller's block.
 uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::string& tail, bool run, uint32_t block) {
     Image image;
@@ -126,44 +148,12 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
     if (_psp) {
         if (const uint16_t error = read_program(path, image, name, exec_drv)) return error;
     } else {
-        // Match the launched executable against mapped drives (preferring non-C: drives like --cdrom D:)
-        // so installers launched from CD-ROM know their source drive and directory.
-        std::string abs_host = host;
-        if (abs_host.empty() || abs_host[0] != '/') {
-            char cwd_buf[1024]{};
-            if (::getcwd(cwd_buf, sizeof(cwd_buf))) {
-                std::string base(cwd_buf);
-                if (!base.empty() && base.back() != '/') base.push_back('/');
-                if (abs_host.size() >= 2u && abs_host[0] == '.' && abs_host[1] == '/') abs_host = base + abs_host.substr(2u);
-                else abs_host = base + abs_host;
-            }
-        }
-        size_t best_len = 0;
-        uint8_t best_drv = _cur_drive;
-        std::string best_rel;
-        for (uint8_t d = 0; d < 26u; ++d) {
-            if (!_drives[d].mounted || _drives[d].root.empty()) continue;
-            const std::string& r = _drives[d].root;
-            const bool match = (r == "/")
-                ? (abs_host.size() > 1u && abs_host[0] == '/')
-                : (abs_host.size() > r.size() && abs_host.compare(0, r.size(), r) == 0 && abs_host[r.size()] == '/');
-            if (match) {
-                if (r.size() > best_len || (r.size() == best_len && d != 2u)) {
-                    best_len = r.size();
-                    best_drv = d;
-                    best_rel = (r == "/") ? abs_host.substr(1u) : abs_host.substr(r.size() + 1u);
-                }
-            }
-        }
-        if (best_len > 0) {
-            exec_drv = best_drv;
+        std::string on_drive;
+        if (path_on_drive(host, on_drive)) {
+            canonical(on_drive, name, &exec_drv);
             _cur_drive = exec_drv;
-            const std::string rel_dos = dos_path(best_rel);
-            const size_t last_bs = rel_dos.rfind('\\');
-            std::string dir_part = last_bs > 0 ? rel_dos.substr(0, last_bs) : "\\";
-            std::string dir_canon;
-            if (canonical(dir_part, dir_canon, &exec_drv)) _drives[exec_drv].cwd = dir_canon;
-            canonical(rel_dos, name, &exec_drv);
+            // drive C stays in the directory of the host, as COMMAND.COM leaves it
+            if (exec_drv != 2u) (void)canonical(on_drive.substr(0, on_drive.rfind('\\') + 1u), _drives[exec_drv].cwd);
         } else {
             const size_t slash = path.rfind('/');
             canonical(dos_path(slash == std::string::npos ? path : path.substr(slash + 1)), name, &exec_drv);
@@ -211,7 +201,7 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
     const uint16_t saved = _strategy;
     _strategy = 0;
     const uint16_t env = allocate(static_cast<uint32_t>((strings.size() + 15u) / 16u), kSystem, largest);
-    const uint32_t body = static_cast<uint32_t>((bytes + 15u) / 16u) + kPspBytes / 16u, need = body + (is_exe ? exe.min_extra : 0x10u);
+    const uint32_t body = static_cast<uint32_t>((bytes + 15u) / 16u) + kPspBytes / 16u, need = body + (is_exe ? uint32_t{exe.min_extra} : 0x10u);
     uint32_t want = is_exe ? body + exe.max_extra : 0xFFFFu;
     if (want < need) want = need;
     uint16_t psp = env ? allocate(0xFFFF, 0, largest) : 0;
@@ -247,7 +237,7 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
     uint16_t cs = psp, ip = kPspBytes, ss = psp, sp = static_cast<uint16_t>(m.size >= 0x1000u ? 0xFFFEu : m.size * 16u - 2u);
     if (is_exe) {
         for (uint32_t i = 0; i < exe.relocations; ++i) {
-            uint16_t at[2];
+            abi::Le<uint16_t> at[2];
             memcpy(at, image.data + exe.table + i * 4u, sizeof(at));
             const uint32_t fix = linear(static_cast<uint16_t>(load + at[1]), at[0]);
             _vm.put(fix, static_cast<uint16_t>(_vm.get<uint16_t>(fix) + load));
@@ -294,7 +284,7 @@ uint16_t Dos::overlay(const std::string& path, uint16_t segment, uint16_t factor
     if (!to) return kNoMemory;
     memcpy(to, image.data + skip, bytes);
     for (uint32_t i = 0; is_exe && i < exe.relocations; ++i) {
-        uint16_t at[2];
+        abi::Le<uint16_t> at[2];
         memcpy(at, image.data + exe.table + i * 4u, sizeof(at));
         const uint32_t fix = linear(static_cast<uint16_t>(segment + at[1]), at[0]);
         _vm.put(fix, static_cast<uint16_t>(_vm.get<uint16_t>(fix) + factor));

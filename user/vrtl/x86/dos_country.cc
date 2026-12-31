@@ -50,7 +50,7 @@ void Dos::national() {
     }
     _vm.put(to, what);
     if (what == 1) { // the country with its number and code page
-        constexpr uint16_t kHead[] = {kCountryBytes + 4u, 1, 437};
+        constexpr abi::Le<uint16_t> kHead[] = {kCountryBytes + 4u, 1, 437};
         const uint32_t n = sizeof(kHead) + 1u + kCountryBytes;
         if (room < 5) return fail(kBadFunction);
         const uint8_t* const country = _vm.at(linear(kDosData, kCountry), kCountryBytes);

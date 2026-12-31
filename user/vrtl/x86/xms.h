@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "abi/endian.h"
 #include "bios_data.h"
 #include "high_memory.h"
 
@@ -44,11 +45,11 @@ private:
         uint32_t base = 0, kib = 0; // base 0: of no size
     };
     struct [[gnu::packed]] Move {
-        uint32_t bytes;
-        uint16_t source;
-        uint32_t source_offset;
-        uint16_t dest;
-        uint32_t dest_offset;
+        abi::Le<uint32_t> bytes;
+        abi::Le<uint16_t> source;
+        abi::Le<uint32_t> source_offset;
+        abi::Le<uint16_t> dest;
+        abi::Le<uint32_t> dest_offset;
     };
 
     uint8_t carry_out(abi::x86::VmRegs& g, bool& status);

@@ -122,6 +122,11 @@ void write_surface_desc(Win& w, uint32_t desc_va, const Win::DDrawSurface& s, bo
     w.wr32(desc_va + 104, s.caps);
 }
 
+uint32_t load24(const uint8_t* p) { return uint32_t{p[0]} | uint32_t{p[1]} << 8 | uint32_t{p[2]} << 16; }
+void store24(uint8_t* p, uint32_t v) {
+    for (uint32_t i = 0; i < 3u; ++i) p[i] = static_cast<uint8_t>(v >> i * 8u);
+}
+
 void blit_row_ckey8(uint8_t* drow, const uint8_t* srow, int32_t w, uint8_t ck8) {
     if (drow == srow || w <= 0) return;
     if (drow > srow && drow < srow + w) {
@@ -134,12 +139,11 @@ void blit_row_ckey8(uint8_t* drow, const uint8_t* srow, int32_t w, uint8_t ck8) 
     if constexpr (sizeof(uintptr_t) >= 8) {
         const uint64_t ck_rep = uint64_t{ck8} * 0x0101010101010101ull;
         for (; x + 8 <= w; x += 8) {
-            uint64_t v = 0;
-            memcpy(&v, srow + x, 8u);
+            uint64_t v = Vm::load<uint64_t>(srow + x);
             if (v == ck_rep) continue;
             const uint64_t diff = v ^ ck_rep;
             if (((diff - 0x0101010101010101ull) & ~diff & 0x8080808080808080ull) == 0ull) {
-                memcpy(drow + x, &v, 8u);
+                Vm::store(drow + x, v);
             } else {
                 for (int32_t k = 0; k < 8; ++k) {
                     const uint8_t px = srow[x + k];
@@ -150,12 +154,11 @@ void blit_row_ckey8(uint8_t* drow, const uint8_t* srow, int32_t w, uint8_t ck8) 
     } else {
         const uint32_t ck_rep = uint32_t{ck8} * 0x01010101u;
         for (; x + 4 <= w; x += 4) {
-            uint32_t v = 0;
-            memcpy(&v, srow + x, 4u);
+            uint32_t v = Vm::load<uint32_t>(srow + x);
             if (v == ck_rep) continue;
             const uint32_t diff = v ^ ck_rep;
             if (((diff - 0x01010101u) & ~diff & 0x80808080u) == 0u) {
-                memcpy(drow + x, &v, 4u);
+                Vm::store(drow + x, v);
             } else {
                 for (int32_t k = 0; k < 4; ++k) {
                     const uint8_t px = srow[x + k];
@@ -267,11 +270,10 @@ void Win::present_ddraw_primary() {
         uint16_t* const base16 = _pic.pixels16.data();
         for_dirty_ranges([&](uint32_t y0, uint32_t y1) {
             if (s.pitch == row_bytes) {
-                memcpy(base16 + static_cast<size_t>(y0) * w, src + static_cast<size_t>(y0) * s.pitch,
-                       static_cast<size_t>(y1 - y0) * row_bytes);
+                Vm::load(base16 + static_cast<size_t>(y0) * w, src + static_cast<size_t>(y0) * s.pitch, static_cast<size_t>(y1 - y0) * w);
             } else {
                 for (uint32_t y = y0; y < y1; ++y) {
-                    memcpy(base16 + static_cast<size_t>(y) * w, src + static_cast<size_t>(y) * s.pitch, row_bytes);
+                    Vm::load(base16 + static_cast<size_t>(y) * w, src + static_cast<size_t>(y) * s.pitch, w);
                 }
             }
         });
@@ -358,16 +360,14 @@ void Win::present_ddraw_primary() {
                 uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(y) * w;
                 uint32_t x = 0;
                 for (; x + 4u <= w; x += 4u) {
-                    uint64_t q = 0;
-                    memcpy(&q, row + static_cast<size_t>(x) * 2u, 8u);
+                    uint64_t q = Vm::load<uint64_t>(row + static_cast<size_t>(x) * 2u);
                     dst[x + 0u] = lut[q & lut_mask];
                     dst[x + 1u] = lut[(q >> 16) & lut_mask];
                     dst[x + 2u] = lut[(q >> 32) & lut_mask];
                     dst[x + 3u] = lut[(q >> 48) & lut_mask];
                 }
                 for (; x < w; ++x) {
-                    uint16_t p = 0;
-                    memcpy(&p, row + static_cast<size_t>(x) * 2u, 2u);
+                    uint16_t p = Vm::load<uint16_t>(row + static_cast<size_t>(x) * 2u);
                     dst[x] = lut[p & lut_mask];
                 }
             }
@@ -392,19 +392,17 @@ void Win::present_ddraw_primary() {
                 uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(y) * w;
                 uint32_t x = 0;
                 for (; x + 4u <= w; x += 4u) {
-                    uint32_t p0, p1, p2, p3;
-                    memcpy(&p0, row + static_cast<size_t>(x + 0u) * 4u, 4u);
-                    memcpy(&p1, row + static_cast<size_t>(x + 1u) * 4u, 4u);
-                    memcpy(&p2, row + static_cast<size_t>(x + 2u) * 4u, 4u);
-                    memcpy(&p3, row + static_cast<size_t>(x + 3u) * 4u, 4u);
+                    const uint32_t p0 = Vm::load<uint32_t>(row + static_cast<size_t>(x + 0u) * 4u);
+                    const uint32_t p1 = Vm::load<uint32_t>(row + static_cast<size_t>(x + 1u) * 4u);
+                    const uint32_t p2 = Vm::load<uint32_t>(row + static_cast<size_t>(x + 2u) * 4u);
+                    const uint32_t p3 = Vm::load<uint32_t>(row + static_cast<size_t>(x + 3u) * 4u);
                     dst[x + 0u] = 0xFF000000u | p0;
                     dst[x + 1u] = 0xFF000000u | p1;
                     dst[x + 2u] = 0xFF000000u | p2;
                     dst[x + 3u] = 0xFF000000u | p3;
                 }
                 for (; x < w; ++x) {
-                    uint32_t p = 0;
-                    memcpy(&p, row + static_cast<size_t>(x) * 4u, 4u);
+                    uint32_t p = Vm::load<uint32_t>(row + static_cast<size_t>(x) * 4u);
                     dst[x] = 0xFF000000u | p;
                 }
             }
@@ -690,12 +688,8 @@ void Win::advance_dsound_locked(uint64_t now, int16_t* out_pcm, uint32_t& out_fr
                 sl = (static_cast<int32_t>(sp[0]) - 128) << 8;
                 sr = ch == 2u ? ((static_cast<int32_t>(sp[1]) - 128) << 8) : sl;
             } else {
-                int16_t v0 = 0, v1 = 0;
-                memcpy(&v0, sp, 2u);
-                if (ch == 2u) memcpy(&v1, sp + 2u, 2u);
-                else v1 = v0;
-                sl = v0;
-                sr = v1;
+                sl = Vm::load<int16_t>(sp);
+                sr = ch == 2u ? Vm::load<int16_t>(sp + 2u) : sl;
             }
             accum[f * 2u + 0u] += (sl * static_cast<int32_t>(gain_l)) >> 8;
             accum[f * 2u + 1u] += (sr * static_cast<int32_t>(gain_r)) >> 8;
@@ -817,9 +811,9 @@ uint32_t Win::dx_spatial(Machine&, abi::x86::VmRegs& regs) {
         if constexpr (Count == 6 || Count == 2) {
             const uint32_t up = arg(regs, 2);
             if (!up || !gptr(up, words * 4)) return kDdErrInvalid;
-            memcpy(gptr(up, words * 4), b.spatial + Offset + words, words * 4);
+            Vm::store(gptr(up, words * 4), b.spatial + Offset + words, words);
         }
-        memcpy(gptr(p, words * 4), b.spatial + Offset, words * 4);
+        Vm::store(gptr(p, words * 4), b.spatial + Offset, words);
     }
     return kDdOk;
 }
@@ -1757,16 +1751,16 @@ uint32_t Win::dx_dds_blt(Machine&, abi::x86::VmRegs& regs) {
             for (int32_t y = dy0; y < dy1; ++y) {
                 uint8_t* row = dp + static_cast<size_t>(y) * dst.pitch + static_cast<size_t>(dx0) * 2u;
                 int32_t x = 0;
-                for (; x + 4 <= dw; x += 4) memcpy(row + static_cast<size_t>(x) * 2u, &c64, 8u);
-                for (; x < dw; ++x) memcpy(row + static_cast<size_t>(x) * 2u, &c16, 2u);
+                for (; x + 4 <= dw; x += 4) Vm::store(row + static_cast<size_t>(x) * 2u, c64);
+                for (; x < dw; ++x) Vm::store(row + static_cast<size_t>(x) * 2u, c16);
             }
         } else if (bpp_bytes == 4u) {
             const uint64_t c64 = uint64_t{color} | (uint64_t{color} << 32);
             for (int32_t y = dy0; y < dy1; ++y) {
                 uint8_t* row = dp + static_cast<size_t>(y) * dst.pitch + static_cast<size_t>(dx0) * 4u;
                 int32_t x = 0;
-                for (; x + 2 <= dw; x += 2) memcpy(row + static_cast<size_t>(x) * 4u, &c64, 8u);
-                for (; x < dw; ++x) memcpy(row + static_cast<size_t>(x) * 4u, &color, 4u);
+                for (; x + 2 <= dw; x += 2) Vm::store(row + static_cast<size_t>(x) * 4u, c64);
+                for (; x < dw; ++x) Vm::store(row + static_cast<size_t>(x) * 4u, color);
             }
         } else {
             const uint8_t b0 = static_cast<uint8_t>(color), b1 = static_cast<uint8_t>(color >> 8), b2 = static_cast<uint8_t>(color >> 16);
@@ -1843,9 +1837,8 @@ uint32_t Win::dx_dds_blt(Machine&, abi::x86::VmRegs& regs) {
                     const uint8_t* srow = sp + static_cast<size_t>(csy + y) * src.pitch + static_cast<size_t>(csx) * 2u;
                     uint8_t* drow = dp + static_cast<size_t>(cy0 + y) * dst.pitch + static_cast<size_t>(cx0) * 2u;
                     for (int32_t x = 0; x < w; ++x) {
-                        uint16_t px = 0;
-                        memcpy(&px, srow + static_cast<size_t>(x) * 2u, 2u);
-                        if (px != ck16) memcpy(drow + static_cast<size_t>(x) * 2u, &px, 2u);
+                        uint16_t px = Vm::load<uint16_t>(srow + static_cast<size_t>(x) * 2u);
+                        if (px != ck16) Vm::store(drow + static_cast<size_t>(x) * 2u, px);
                     }
                 }
             } else if (bpp_bytes == 4u) {
@@ -1853,9 +1846,8 @@ uint32_t Win::dx_dds_blt(Machine&, abi::x86::VmRegs& regs) {
                     const uint8_t* srow = sp + static_cast<size_t>(csy + y) * src.pitch + static_cast<size_t>(csx) * 4u;
                     uint8_t* drow = dp + static_cast<size_t>(cy0 + y) * dst.pitch + static_cast<size_t>(cx0) * 4u;
                     for (int32_t x = 0; x < w; ++x) {
-                        uint32_t px = 0;
-                        memcpy(&px, srow + static_cast<size_t>(x) * 4u, 4u);
-                        if (px != ck) memcpy(drow + static_cast<size_t>(x) * 4u, &px, 4u);
+                        uint32_t px = Vm::load<uint32_t>(srow + static_cast<size_t>(x) * 4u);
+                        if (px != ck) Vm::store(drow + static_cast<size_t>(x) * 4u, px);
                     }
                 }
             } else {
@@ -1864,9 +1856,8 @@ uint32_t Win::dx_dds_blt(Machine&, abi::x86::VmRegs& regs) {
                     const uint8_t* srow = sp + static_cast<size_t>(csy + y) * src.pitch + static_cast<size_t>(csx) * 3u;
                     uint8_t* drow = dp + static_cast<size_t>(cy0 + y) * dst.pitch + static_cast<size_t>(cx0) * 3u;
                     for (int32_t x = 0; x < w; ++x) {
-                        uint32_t px = 0;
-                        memcpy(&px, srow + static_cast<size_t>(x) * 3u, 3u);
-                        if (px != ck24) memcpy(drow + static_cast<size_t>(x) * 3u, &px, 3u);
+                        const uint32_t px = load24(srow + static_cast<size_t>(x) * 3u);
+                        if (px != ck24) store24(drow + static_cast<size_t>(x) * 3u, px);
                     }
                 }
             }
@@ -1920,28 +1911,25 @@ uint32_t Win::dx_dds_blt(Machine&, abi::x86::VmRegs& regs) {
             for (int64_t x = x_start; x < x_end; ++x, acc_x += step_x) {
                 const int64_t sx = static_cast<int64_t>(sx0) + static_cast<int64_t>(acc_x >> 16);
                 if (sx < 0 || sx >= static_cast<int64_t>(src.width)) continue;
-                uint16_t px = 0;
-                memcpy(&px, srow + static_cast<size_t>(sx) * 2u, 2u);
+                uint16_t px = Vm::load<uint16_t>(srow + static_cast<size_t>(sx) * 2u);
                 if (ckey && px == ck16) continue;
-                memcpy(drow + static_cast<size_t>(static_cast<int64_t>(raw_dx0) + x) * 2u, &px, 2u);
+                Vm::store(drow + static_cast<size_t>(static_cast<int64_t>(raw_dx0) + x) * 2u, px);
             }
         } else if (bpp_bytes == 4u) {
             for (int64_t x = x_start; x < x_end; ++x, acc_x += step_x) {
                 const int64_t sx = static_cast<int64_t>(sx0) + static_cast<int64_t>(acc_x >> 16);
                 if (sx < 0 || sx >= static_cast<int64_t>(src.width)) continue;
-                uint32_t px = 0;
-                memcpy(&px, srow + static_cast<size_t>(sx) * 4u, 4u);
+                uint32_t px = Vm::load<uint32_t>(srow + static_cast<size_t>(sx) * 4u);
                 if (ckey && px == ck) continue;
-                memcpy(drow + static_cast<size_t>(static_cast<int64_t>(raw_dx0) + x) * 4u, &px, 4u);
+                Vm::store(drow + static_cast<size_t>(static_cast<int64_t>(raw_dx0) + x) * 4u, px);
             }
         } else {
             for (int64_t x = x_start; x < x_end; ++x, acc_x += step_x) {
                 const int64_t sx = static_cast<int64_t>(sx0) + static_cast<int64_t>(acc_x >> 16);
                 if (sx < 0 || sx >= static_cast<int64_t>(src.width)) continue;
-                uint32_t px = 0;
-                memcpy(&px, srow + static_cast<size_t>(sx) * 3u, 3u);
+                const uint32_t px = load24(srow + static_cast<size_t>(sx) * 3u);
                 if (ckey && px == (ck & 0x00FFFFFFu)) continue;
-                memcpy(drow + static_cast<size_t>(static_cast<int64_t>(raw_dx0) + x) * 3u, &px, 3u);
+                store24(drow + static_cast<size_t>(static_cast<int64_t>(raw_dx0) + x) * 3u, px);
             }
         }
     }
@@ -2032,9 +2020,8 @@ uint32_t Win::dx_dds_blt_fast(Machine&, abi::x86::VmRegs& regs) {
             const uint8_t* srow = sp + static_cast<size_t>(sy0 + y) * src.pitch + static_cast<size_t>(sx0) * 2u;
             uint8_t* drow = dp + static_cast<size_t>(dy + y) * dst.pitch + static_cast<size_t>(dx) * 2u;
             for (int32_t x = 0; x < w; ++x) {
-                uint16_t px = 0;
-                memcpy(&px, srow + static_cast<size_t>(x) * 2u, 2u);
-                if (px != ck16) memcpy(drow + static_cast<size_t>(x) * 2u, &px, 2u);
+                uint16_t px = Vm::load<uint16_t>(srow + static_cast<size_t>(x) * 2u);
+                if (px != ck16) Vm::store(drow + static_cast<size_t>(x) * 2u, px);
             }
         }
     } else if (bpp_bytes == 4u) {
@@ -2042,9 +2029,8 @@ uint32_t Win::dx_dds_blt_fast(Machine&, abi::x86::VmRegs& regs) {
             const uint8_t* srow = sp + static_cast<size_t>(sy0 + y) * src.pitch + static_cast<size_t>(sx0) * 4u;
             uint8_t* drow = dp + static_cast<size_t>(dy + y) * dst.pitch + static_cast<size_t>(dx) * 4u;
             for (int32_t x = 0; x < w; ++x) {
-                uint32_t px = 0;
-                memcpy(&px, srow + static_cast<size_t>(x) * 4u, 4u);
-                if (px != ck) memcpy(drow + static_cast<size_t>(x) * 4u, &px, 4u);
+                uint32_t px = Vm::load<uint32_t>(srow + static_cast<size_t>(x) * 4u);
+                if (px != ck) Vm::store(drow + static_cast<size_t>(x) * 4u, px);
             }
         }
     } else {
@@ -2053,9 +2039,8 @@ uint32_t Win::dx_dds_blt_fast(Machine&, abi::x86::VmRegs& regs) {
             const uint8_t* srow = sp + static_cast<size_t>(sy0 + y) * src.pitch + static_cast<size_t>(sx0) * 3u;
             uint8_t* drow = dp + static_cast<size_t>(dy + y) * dst.pitch + static_cast<size_t>(dx) * 3u;
             for (int32_t x = 0; x < w; ++x) {
-                uint32_t px = 0;
-                memcpy(&px, srow + static_cast<size_t>(x) * 3u, 3u);
-                if (px != ck24) memcpy(drow + static_cast<size_t>(x) * 3u, &px, 3u);
+                const uint32_t px = load24(srow + static_cast<size_t>(x) * 3u);
+                if (px != ck24) store24(drow + static_cast<size_t>(x) * 3u, px);
             }
         }
     }

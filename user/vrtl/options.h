@@ -8,9 +8,9 @@
 
 namespace vrtl {
 
-// The next option of the table, by its long name; val is its letter or 0. Returns 1, 0 at the first operand (optind), or -1
+// The next option of the table (or of more), by its long name; val is its letter or 0. Returns 1, 0 at the first operand (optind), or -1
 // after a message.
-int next_option(int argc, char** argv, const option* table, const char*& name, const char*& value);
+int next_option(int argc, char** argv, const option* table, const char*& name, const char*& value, const option* more = nullptr);
 int bad_option(const char* name, const char* value); // says so, returns -1
 
 bool parse_number(const char* name, const char* value, unsigned long min, unsigned long max, unsigned long& v); // prints the limits

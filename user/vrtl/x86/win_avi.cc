@@ -336,13 +336,13 @@ uint32_t WinAvi::codec(Win& w, uint16_t ordinal, uint32_t args) {
     for (uint32_t y = 0; y < dh; ++y) {
         auto* row = out + (top ? y : dh - y - 1) * pitch;
         for (uint32_t x = 0; x < dw; ++x) {
-            const auto color = c.pixels[(y * height / dh) * width + x * width / dw];
+            const auto color = c.pixels[(y * height / dh) * width + x * width / dw], pixel = Vm::little(color);
             if (overlay) overlay->pixels[y * dw + x].opaque = (color >> 24) != 0;
             if (bpp == 24 || bpp == 32) {
-                memcpy(row + x * (bpp / 8), &color, bpp / 8);
+                memcpy(row + x * (bpp / 8), &pixel, bpp / 8);
             } else {
                 const uint16_t rgb = ((color >> 9) & 0x7c00) | ((color >> 6) & 0x3e0) | ((color >> 3) & 31);
-                if (bpp == 16) memcpy(row + x * 2, &rgb, 2);
+                if (bpp == 16) Vm::store(row + x * 2, rgb);
                 else if (!c.palette.empty()) row[x] = c.palette[rgb];
                 else row[x] = ((color >> 16) & 0xe0) | ((color >> 11) & 0x1c) | ((color >> 6) & 3);
             }

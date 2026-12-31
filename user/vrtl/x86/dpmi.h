@@ -8,6 +8,7 @@
 #include "hw/x86_regs.h"
 #include "machine.h"
 
+#include "abi/endian.h"
 #include <initializer_list>
 #include <vector>
 
@@ -70,8 +71,8 @@ private:
         uint32_t block; // real mode call structure
     };
     struct [[gnu::packed]] RealCall {
-        uint32_t edi, esi, ebp, reserved, ebx, edx, ecx, eax;
-        uint16_t flags, es, ds, fs, gs, ip, cs, sp, ss;
+        abi::Le<uint32_t> edi, esi, ebp, reserved, ebx, edx, ecx, eax;
+        abi::Le<uint16_t> flags, es, ds, fs, gs, ip, cs, sp, ss;
     };
     struct Callback {
         Address code, block;

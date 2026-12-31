@@ -4,6 +4,7 @@
 //
 // jit_test [programs [seed]]: both have to end each program with the same registers and memory.
 
+#include "abi/endian.h"
 #include "host_vm.h"
 #include "hw/x86_regs.h"
 #include "vrtl/linux_abi.h"
@@ -30,6 +31,7 @@
 #include <string.h>
 #include <string>
 #include <sys/stat.h>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
@@ -41,6 +43,14 @@ constexpr uint32_t kRam = 0x100000, kCode = 0x1000, kPml4 = 0x20000, kData = 0x4
 constexpr uint32_t kRealSeg = 0x1000; // of data and stack in real mode
 constexpr uint64_t kHighBase = 0xFFFFFFFF80000000ull;
 
+// Numbers, or arrays of them, in the guest's memory, which is little-endian
+template <class T> void guest_order(uint8_t* to, const uint8_t* from) {
+    constexpr size_t kBytes = sizeof(std::remove_all_extents_t<T>);
+    for (size_t i = 0; i < sizeof(T); ++i) to[i] = from[abi::is_big_endian() ? i ^ (kBytes - 1u) : i];
+}
+template <class T> void to_guest(uint8_t* to, const T& v) { guest_order<T>(to, reinterpret_cast<const uint8_t*>(&v)); }
+template <class T> void from_guest(T& v, const uint8_t* from) { guest_order<T>(reinterpret_cast<uint8_t*>(&v), from); }
+
 struct Program {
     std::vector<uint8_t> code{};
     abi::x86::VmRegs regs{};
@@ -49,7 +59,7 @@ struct Program {
 };
 
 static void setup_pml4(uint8_t* ram) {
-    auto put64 = [&](uint32_t off, uint64_t v) { memcpy(ram + off, &v, 8); };
+    auto put64 = [&](uint32_t off, uint64_t v) { to_guest(ram + off, v); };
     // Map [0, 2 MiB) identity and [0xFFFFFFFF80000000, +2 MiB) -> [0, 2 MiB) with A/D pre-set
     put64(kPml4 + 0 * 8, (kPml4 + 0x1000u) | 0x63u);
     put64(kPml4 + 511 * 8, (kPml4 + 0x3000u) | 0x63u);
@@ -659,7 +669,7 @@ Program long_mode_directed() {
     // Leaf subroutine: add rax, r11; xor rax, r12; ret
     const size_t sub_at = p.code.size();
     const uint32_t call_rel = static_cast<uint32_t>(sub_at - (call_disp_at + 4u));
-    memcpy(&p.code[call_disp_at], &call_rel, 4);
+    to_guest(&p.code[call_disp_at], call_rel);
     emit({0x4C, 0x01, 0xD8, 0x4C, 0x31, 0xE0, 0xC3});
     return p;
 }
@@ -671,8 +681,8 @@ Program long_mode_directed() {
 Program sse2_directed() {
     Program p = Generator(77).make(4);
     p.code.clear();
-    auto put64 = [&](size_t off, uint64_t v) { memcpy(p.data.data() + off, &v, 8); };
-    auto put32 = [&](size_t off, uint32_t v) { memcpy(p.data.data() + off, &v, 4); };
+    auto put64 = [&](size_t off, uint64_t v) { to_guest(p.data.data() + off, v); };
+    auto put32 = [&](size_t off, uint32_t v) { to_guest(p.data.data() + off, v); };
     // Input vectors at kData + 0x00..0x9F (all corner byte/word/dword/qword patterns)
     // v0 @ 0x00: 00 01 7F 80 FF 00 7F 80 | 00 01 7F 80 FF 55 AA FE
     put64(0x00, 0x807F00FF807F0100ull);
@@ -874,8 +884,8 @@ bool test_x87_bcd() {
     const double d_round = -42.4, d_ovf = 1e20;
     memcpy(&p.data[0], bcd_pos, 10);
     memcpy(&p.data[20], bcd_neg, 10);
-    memcpy(&p.data[40], &d_round, 8);
-    memcpy(&p.data[60], &d_ovf, 8);
+    to_guest(&p.data[40], d_round);
+    to_guest(&p.data[60], d_ovf);
     p.code = {
         0xDB, 0xE3,             // fninit
         0xDF, 0x25,             // fbld tbyte [di]        -> +123456789012
@@ -906,7 +916,7 @@ bool test_sti_shadow() {
     auto check = [](uint8_t next, uint32_t flags, uint32_t length, bool enabled, uint32_t hot) {
         SoftBench sw;
         const uint8_t code[] = {0xFB, next, 0x40, 0xF4}; // STI; next; INC AX; HLT
-        memcpy(sw.vm.at(kCode, sizeof(code)), code, sizeof(code));
+        to_guest(sw.vm.at(kCode, sizeof(code)), code);
         abi::x86::VmRegs g{};
         g.cs = {0, 0x9B, 0xFFFF, 0};
         g.ds = g.es = g.ss = {0, 0x93, 0xFFFF, 0};
@@ -952,9 +962,9 @@ bool test_sb16_dma_id_and_probe() {
             0xB0, 0x20, 0xE6, 0x20,             // mov al, 0x20; out 0x20, al (PIC EOI)
             0x5A, 0x58, 0xCF                    // pop dx; pop ax; iret
         };
-        memcpy(ram + 0x1200, kIrq5, sizeof(kIrq5));
+        to_guest(ram + 0x1200, kIrq5);
         const uint16_t ivt_irq5[2] = {0x1200u, 0x0000u};
-        memcpy(ram + 0x0D * 4u, ivt_irq5, sizeof(ivt_irq5));
+        to_guest(ram + 0x0D * 4u, ivt_irq5);
 
         // Real-mode guest at 0000:1000:
         //  1. Unmask IRQ 5 on PIC1.
@@ -1010,7 +1020,7 @@ bool test_sb16_dma_id_and_probe() {
             0xE2, 0xF7,                         // loop -9
             0xFA, 0xF4                          // cli; hlt
         };
-        memcpy(ram + kCode, kSbCode, sizeof(kSbCode));
+        to_guest(ram + kCode, kSbCode);
 
         abi::x86::VmRegs g{};
         g.cs = {0, 0x9B, 0xFFFF, 0};
@@ -1023,7 +1033,7 @@ bool test_sb16_dma_id_and_probe() {
 
         const Machine::Stop stop = machine.run();
         uint16_t irq_cnt = 0;
-        memcpy(&irq_cnt, ram + 0x2000, sizeof(irq_cnt));
+        from_guest(irq_cnt, ram + 0x2000);
         const bool ok = stop == Machine::Stop::kHalted && ram[0x2002] == 0xAAu &&
                         ram[0x2010] == 0x6Du && ram[0x2011] == 0x7Cu && irq_cnt == 1u;
         if (!ok)
@@ -1051,13 +1061,13 @@ bool test_unreal_mode() {
 
         // GDT at 0x0500: entry 0 = null, entry 1 (sel 0x08) = flat 4 GiB data (base 0, limit 0xFFFFF, 4K, RW)
         const uint64_t gdt[2] = {0ull, 0x00CF92000000FFFFull};
-        memcpy(ram + 0x0500, gdt, sizeof(gdt));
-        const struct __attribute__((packed)) { uint16_t lim; uint32_t base; } gdtr{15u, 0x0500u};
-        memcpy(ram + 0x0520, &gdtr, sizeof(gdtr));
+        to_guest(ram + 0x0500, gdt);
+        to_guest(ram + 0x0520, uint16_t{15});
+        to_guest(ram + 0x0522, uint32_t{0x0500});
 
         // Seed 16 bytes at 0x110000 (above 1 MiB)
         const uint32_t src_words[4] = {0x11223344u, 0x55667788u, 0x99AABBCCu, 0xDDEEFF00u};
-        memcpy(ram + 0x110000, src_words, sizeof(src_words));
+        to_guest(ram + 0x110000, src_words);
 
         // Real-mode code at 0000:1000:
         static constexpr uint8_t kUnrealCode[] = {
@@ -1086,7 +1096,7 @@ bool test_unreal_mode() {
             0xF3, 0x66, 0x67, 0xA5,             // rep movsd
             0xFA, 0xF4                          // cli; hlt
         };
-        memcpy(ram + kCode, kUnrealCode, sizeof(kUnrealCode));
+        to_guest(ram + kCode, kUnrealCode);
 
         abi::x86::VmRegs g{};
         g.cs = {0, 0x9B, 0xFFFF, 0};
@@ -1099,9 +1109,8 @@ bool test_unreal_mode() {
 
         const Machine::Stop stop = machine.run();
         uint32_t got = 0;
-        memcpy(&got, ram + 0x2000, sizeof(got));
-        return stop == Machine::Stop::kHalted && got == 0x11223344u &&
-               !memcmp(ram + 0x120000, src_words, sizeof(src_words));
+        from_guest(got, ram + 0x2000);
+        return stop == Machine::Stop::kHalted && got == 0x11223344u && !memcmp(ram + 0x120000, ram + 0x110000, sizeof(src_words));
     };
     return run_once(false) && run_once(true);
 }
@@ -1138,7 +1147,7 @@ static bool test_bios_banner_and_dos_hlt() {
         0xCD, 0x21                          // int 0x21 (DOS terminate)
     };
     uint8_t* ram = vm.at(0, 0x10000);
-    memcpy(ram + kCode, kCodeBytes, sizeof(kCodeBytes));
+    to_guest(ram + kCode, kCodeBytes);
     abi::x86::VmRegs g{};
     g.cs = {0, 0x9B, 0xFFFF, 0};
     g.ds = g.es = g.ss = g.fs = g.gs = {0, 0x93, 0xFFFF, 0};
@@ -1150,7 +1159,7 @@ static bool test_bios_banner_and_dos_hlt() {
 
     const Machine::Stop stop = machine.run();
     uint16_t marker = 0;
-    memcpy(&marker, ram + 0x2000, sizeof(marker));
+    from_guest(marker, ram + 0x2000);
     return stop == Machine::Stop::kPowerOff && marker == 0x5A5Au;
 }
 
@@ -1180,9 +1189,9 @@ static bool test_sb16_dma_live_and_single_cycle() {
             0xFF, 0x06, 0x00, 0x20,             // inc word [0x2000]
             0x5A, 0x58, 0xCF                    // pop dx; pop ax; iret
         };
-        memcpy(ram + 0x2200, kIrq5, sizeof(kIrq5));
+        to_guest(ram + 0x2200, kIrq5);
         const uint16_t ivt5[2] = {0x2200u, 0x0000u};
-        memcpy(ram + 0x0D * 4u, ivt5, sizeof(ivt5));
+        to_guest(ram + 0x0D * 4u, ivt5);
         memset(ram + 0x3000, 0x80, 128);
 
         static constexpr uint8_t kCodeBytes[] = {
@@ -1220,7 +1229,7 @@ static bool test_sb16_dma_live_and_single_cycle() {
             0x89, 0x1E, 0x02, 0x20,             // mov [0x2002], bx
             0xFA, 0xF4                          // cli; hlt
         };
-        memcpy(ram + kCode, kCodeBytes, sizeof(kCodeBytes));
+        to_guest(ram + kCode, kCodeBytes);
 
         abi::x86::VmRegs g{};
         g.cs = {0, 0x9B, 0xFFFF, 0};
@@ -1235,8 +1244,8 @@ static bool test_sb16_dma_live_and_single_cycle() {
         const Machine::Stop stop = machine.run();
         const uint64_t elapsed_ms = (now_ns() - t0) / 1'000'000u;
         uint16_t irqs = 0, final_cnt = 0;
-        memcpy(&irqs, ram + 0x2000, sizeof(irqs));
-        memcpy(&final_cnt, ram + 0x2002, sizeof(final_cnt));
+        from_guest(irqs, ram + 0x2000);
+        from_guest(final_cnt, ram + 0x2002);
         return stop == Machine::Stop::kHalted && irqs == 1u && final_cnt == 89u && elapsed_ms < 50u;
     };
     return run_once(false) && run_once(true);
@@ -1252,7 +1261,8 @@ bool test_vga_plane_after_out() {
     bench.machine.port_io(hw::kVgaSeqIndex, false, 2, plane0);
     uint8_t* const pixels = vga.direct()->base;
     if (!pixels) return false;
-    pixels[0] = pixels[1] = 0;
+    uint8_t* const plane1 = pixels + (abi::is_big_endian() ? -1 : 1);
+    *pixels = *plane1 = 0;
 
     // Compile directly so the test doesn't depend on asynchronous tier promotion.
     const uint8_t code[] = {0xE2, 0xFE, 0x66, 0xEF, 0x88, 0x1F}; // loop $ / out dx,ax / mov [edi],bl
@@ -1284,7 +1294,7 @@ bool test_vga_plane_after_out() {
     s.vga_direct = vga.direct();
     s.dispatch = interp.jit().dispatch_table();
     interp.jit().exec(r, s);
-    return !s.retry && pixels[0] == 0 && pixels[1] == 0x5A;
+    return !s.retry && *pixels == 0 && *plane1 == 0x5A;
 }
 
 // Security regression (S3): Mode X direct write bank overflow (_bank = 0xFFFFu must disable _direct, not wrap to 0).
@@ -1411,16 +1421,16 @@ bool test_linux_abi_hardening() {
     std::vector<uint8_t> elf(4096, 0);
     const LinuxArch arch = sizeof(uintptr_t) == 8 ? LinuxArch::kX86_64 : LinuxArch::kI386;
     if constexpr (sizeof(uintptr_t) == 8) {
-        struct { uint8_t id[16]; uint16_t type, mach; uint32_t ver; uint64_t entry, phoff, shoff; uint32_t flags; uint16_t ehsz, phent, phnum, shent, shnum, shstr; } eh{};
-        struct { uint32_t type, flags; uint64_t off, va, pa, filesz, memsz, align; } ph{};
+        struct { uint8_t id[16]; abi::Le<uint16_t> type, mach; abi::Le<uint32_t> ver; abi::Le<uint64_t> entry, phoff, shoff; abi::Le<uint32_t> flags; abi::Le<uint16_t> ehsz, phent, phnum, shent, shnum, shstr; } eh{};
+        struct { abi::Le<uint32_t> type, flags; abi::Le<uint64_t> off, va, pa, filesz, memsz, align; } ph{};
         eh.id[0] = 0x7F, eh.id[1] = 'E', eh.id[2] = 'L', eh.id[3] = 'F', eh.id[4] = 2, eh.id[5] = 1, eh.id[6] = 1;
         eh.type = 3, eh.mach = 62, eh.ver = 1, eh.entry = 0x1000, eh.phoff = 64, eh.ehsz = 64, eh.phent = 56, eh.phnum = 1;
         ph.type = 1, ph.flags = 5, ph.off = 0, ph.va = 0, ph.pa = 0, ph.filesz = 4096, ph.memsz = 4096, ph.align = 4096;
         memcpy(elf.data(), &eh, sizeof(eh));
         memcpy(elf.data() + 64, &ph, sizeof(ph));
     } else {
-        struct { uint8_t id[16]; uint16_t type, mach; uint32_t ver, entry, phoff, shoff, flags; uint16_t ehsz, phent, phnum, shent, shnum, shstr; } eh{};
-        struct { uint32_t type, off, va, pa, filesz, memsz, flags, align; } ph{};
+        struct { uint8_t id[16]; abi::Le<uint16_t> type, mach; abi::Le<uint32_t> ver, entry, phoff, shoff, flags; abi::Le<uint16_t> ehsz, phent, phnum, shent, shnum, shstr; } eh{};
+        struct { abi::Le<uint32_t> type, off, va, pa, filesz, memsz, flags, align; } ph{};
         eh.id[0] = 0x7F, eh.id[1] = 'E', eh.id[2] = 'L', eh.id[3] = 'F', eh.id[4] = 1, eh.id[5] = 1, eh.id[6] = 1;
         eh.type = 3, eh.mach = 3, eh.ver = 1, eh.entry = 0x1000, eh.phoff = 52, eh.ehsz = 52, eh.phent = 32, eh.phnum = 1;
         ph.type = 1, ph.flags = 5, ph.off = 0, ph.va = 0, ph.pa = 0, ph.filesz = 4096, ph.memsz = 4096, ph.align = 4096;
@@ -1496,11 +1506,11 @@ bool test_x87_fist_and_fild64_jit() {
         // Data at 0x2000: [0]=double(2.5), [8]=double(3.5), [16]=double(-1.3), [24]=int64(0x0000123456789ABC), [32]=cw
         const double d0 = 2.5, d1 = 3.5, d2 = -1.3;
         const int64_t i64_in = 1234567890123LL;
-        memcpy(ram + 0x2000, &d0, 8);
-        memcpy(ram + 0x2008, &d1, 8);
-        memcpy(ram + 0x2010, &d2, 8);
-        memcpy(ram + 0x2018, &i64_in, 8);
-        memcpy(ram + 0x2020, &cw, 2);
+        to_guest(ram + 0x2000, d0);
+        to_guest(ram + 0x2008, d1);
+        to_guest(ram + 0x2010, d2);
+        to_guest(ram + 0x2018, i64_in);
+        to_guest(ram + 0x2020, cw);
         // 32-bit flat loop (500 iterations so JIT compiles & runs it):
         //   fldcw [0x2020]
         //   mov ecx, 500
@@ -1532,7 +1542,7 @@ bool test_x87_fist_and_fild64_jit() {
             0x75, 0xC7,                                     // jnz -57 -> offset 11
             0xF4                                            // hlt
         };
-        memcpy(ram + kCode, kCodeBytes, sizeof(kCodeBytes));
+        to_guest(ram + kCode, kCodeBytes);
         abi::x86::VmRegs g{};
         g.cs = {0x08, hw::kSegCode32, 0xFFFFFFFFu, 0};
         g.ds = g.es = g.ss = g.fs = g.gs = {0x10, hw::kSegData32, 0xFFFFFFFFu, 0};
@@ -1543,11 +1553,11 @@ bool test_x87_fist_and_fild64_jit() {
         vm.set_regs(g);
         const Machine::Stop stop = machine.run();
         counts = machine.cpu(0).interpreter().jit().counts();
-        memcpy(&tie_even, ram + 0x2040, 4);
-        memcpy(&tie_odd, ram + 0x2044, 4);
-        memcpy(&o16, ram + 0x2048, 2);
-        memcpy(&o32, ram + 0x204C, 4);
-        memcpy(&o64, ram + 0x2050, 8);
+        from_guest(tie_even, ram + 0x2040);
+        from_guest(tie_odd, ram + 0x2044);
+        from_guest(o16, ram + 0x2048);
+        from_guest(o32, ram + 0x204C);
+        from_guest(o64, ram + 0x2050);
         return stop == Machine::Stop::kHalted;
     };
     for (const uint16_t cw : {uint16_t{0x037F}, uint16_t{0x0F7F}, uint16_t{0x077F}}) {
@@ -1576,11 +1586,11 @@ bool test_x87_fist_and_fild64_jit() {
         const uint64_t in2 = 0xFEDCBA9876543215ULL;
         const uint64_t in3 = 1000ULL;
         const int32_t add32 = 23;
-        memcpy(ram + 0x2100, &in0, 8);
-        memcpy(ram + 0x2108, &in1, 8);
-        memcpy(ram + 0x2110, &in2, 8);
-        memcpy(ram + 0x2118, &in3, 8);
-        memcpy(ram + 0x2120, &add32, 4);
+        to_guest(ram + 0x2100, in0);
+        to_guest(ram + 0x2108, in1);
+        to_guest(ram + 0x2110, in2);
+        to_guest(ram + 0x2118, in3);
+        to_guest(ram + 0x2120, add32);
         // mov ecx, 500
         // loop:
         //   fild qword [0x2100]; fild qword [0x2108]; fxch st1; fistp qword [0x2140]; fistp qword [0x2148]
@@ -1615,7 +1625,7 @@ bool test_x87_fist_and_fild64_jit() {
             0x75, 0x98,                                     // jnz -104 -> off 5
             0xF4                                            // hlt
         };
-        memcpy(ram + kCode, kCodeBytes, sizeof(kCodeBytes));
+        to_guest(ram + kCode, kCodeBytes);
         abi::x86::VmRegs g{};
         g.cs = {0x08, hw::kSegCode32, 0xFFFFFFFFu, 0};
         g.ds = g.es = g.ss = g.fs = g.gs = {0x10, hw::kSegData32, 0xFFFFFFFFu, 0};
@@ -1626,7 +1636,7 @@ bool test_x87_fist_and_fild64_jit() {
         vm.set_regs(g);
         const Machine::Stop stop = machine.run();
         counts = machine.cpu(0).interpreter().jit().counts();
-        for (int i = 0; i < 6; ++i) memcpy(&out[i], ram + 0x2140 + i * 8, 8);
+        for (int i = 0; i < 6; ++i) from_guest(out[i], ram + 0x2140 + i * 8);
         return stop == Machine::Stop::kHalted;
     };
     uint64_t io64[6]{}, jo64[6]{};
@@ -1667,7 +1677,7 @@ bool test_jit_seg_limit_8byte() {
             0x75, 0xEF,                         // jnz -17 -> offset 10
             0xF4                                // hlt
         };
-        memcpy(ram + kCode, kCodeBytes, sizeof(kCodeBytes));
+        to_guest(ram + kCode, kCodeBytes);
         abi::x86::VmRegs g{};
         g.cs = {0x08, hw::kSegCode32, 0xFFFFFFFFu, 0};
         g.ss = g.es = g.fs = g.gs = {0x10, hw::kSegData32, 0xFFFFFFFFu, 0};
@@ -1700,10 +1710,10 @@ bool test_jit_div64_bsf_packed_sse() {
         const float fb[4] = {0.5f, 3.0f, 1.75f, 2.0f};
         const double da[2] = {16.0, 25.0};
         const double db[2] = {7.0, 9.0};
-        memcpy(ram + 0x2000, fa, sizeof(fa));
-        memcpy(ram + 0x2010, fb, sizeof(fb));
-        memcpy(ram + 0x2020, da, sizeof(da));
-        memcpy(ram + 0x2030, db, sizeof(db));
+        to_guest(ram + 0x2000, fa);
+        to_guest(ram + 0x2010, fb);
+        to_guest(ram + 0x2020, da);
+        to_guest(ram + 0x2030, db);
         // 32-bit flat loop (400 iters):
         //   mov ecx, 400; xor eax, eax; xor ebx, ebx
         // loop:
@@ -1738,7 +1748,7 @@ bool test_jit_div64_bsf_packed_sse() {
             0x75, 0xB1,                                     // jnz -79 -> offset 9
             0xF4                                            // hlt
         };
-        memcpy(ram + kCode, kCodeBytes, sizeof(kCodeBytes));
+        to_guest(ram + kCode, kCodeBytes);
         abi::x86::VmRegs g{};
         g.cs = {0x08, hw::kSegCode32, 0xFFFFFFFFu, 0};
         g.ds = g.es = g.ss = g.fs = g.gs = {0x10, hw::kSegData32, 0xFFFFFFFFu, 0};
@@ -1753,8 +1763,8 @@ bool test_jit_div64_bsf_packed_sse() {
         counts = machine.cpu(0).interpreter().jit().counts();
         out_a = static_cast<uint32_t>(g.rax);
         out_b = static_cast<uint32_t>(g.rbx);
-        memcpy(out_f, ram + 0x2040, sizeof(out_f));
-        memcpy(out_d, ram + 0x2050, sizeof(out_d));
+        from_guest(out_f, ram + 0x2040);
+        from_guest(out_d, ram + 0x2050);
         return stop == Machine::Stop::kHalted;
     };
     uint32_t ia = 0, ib = 0, ja = 0, jb = 0;
@@ -1810,9 +1820,9 @@ bool test_jit_div64_bsf_packed_sse() {
             };
             const uint64_t u_num = 0x0000123456789ABCull;
             const int64_t s_num = -9876543210123LL;
-            memcpy(kCode64 + 16, &u_num, 8);
-            memcpy(kCode64 + 38, &s_num, 8);
-            memcpy(ram + kCode, kCode64, sizeof(kCode64));
+            to_guest(kCode64 + 16, u_num);
+            to_guest(kCode64 + 38, s_num);
+            to_guest(ram + kCode, kCode64);
             abi::x86::VmRegs g{};
             g.cs = {0x08, hw::kSegCode64, 0xFFFFFFFFu, 0};
             g.ds = g.es = g.ss = g.fs = g.gs = {0x10, hw::kSegData32, 0xFFFFFFFFu, 0};
@@ -1863,8 +1873,8 @@ bool test_mmx_x87_aliasing() {
         uint8_t* const ram = vm.ram_at(0, 2u << 20);
         const uint64_t v0 = 0x0000000300000005ull;
         const uint64_t v1 = 0x0000000400000007ull;
-        memcpy(ram + 0x2000, &v0, 8);
-        memcpy(ram + 0x2008, &v1, 8);
+        to_guest(ram + 0x2000, v0);
+        to_guest(ram + 0x2008, v1);
         // movq mm0, [0x2000]; paddd mm0, [0x2008]; movq [0x2010], mm0
         // fnstenv [0x2020] (offset +8 = tag word -> no register is empty)
         // emms
@@ -1879,7 +1889,7 @@ bool test_mmx_x87_aliasing() {
             0xD9, 0x35, 0x40, 0x20, 0x00, 0x00,       // fnstenv [0x2040]
             0xF4                                      // hlt
         };
-        memcpy(ram + kCode, kCodeBytes, sizeof(kCodeBytes));
+        to_guest(ram + kCode, kCodeBytes);
         abi::x86::VmRegs g{};
         g.cs = {0x08, hw::kSegCode32, 0xFFFFFFFFu, 0};
         g.ds = g.es = g.ss = g.fs = g.gs = {0x10, hw::kSegData32, 0xFFFFFFFFu, 0};
@@ -1889,9 +1899,9 @@ bool test_mmx_x87_aliasing() {
         g.rflags = hw::kEflagsFixed;
         vm.set_regs(g);
         const Machine::Stop stop = machine.run();
-        memcpy(&out_mm, ram + 0x2010, 8);
-        memcpy(&tag_after_mmx, ram + 0x2028, 2);
-        memcpy(&tag_after_emms, ram + 0x2048, 2);
+        from_guest(out_mm, ram + 0x2010);
+        from_guest(tag_after_mmx, ram + 0x2028);
+        from_guest(tag_after_emms, ram + 0x2048);
         return stop == Machine::Stop::kHalted;
     };
     uint64_t om1 = 0, om2 = 0;
@@ -1911,7 +1921,7 @@ static bool test_dos_timer_budget() {
     Dos dos(vm, console);
     Machine machine(vm, console, pci, &dos);
     const uint8_t loop[] = {0x40, 0xEB, 0xFD}; // inc ax; jmp back
-    memcpy(vm.at(kCode, sizeof(loop)), loop, sizeof(loop));
+    to_guest(vm.at(kCode, sizeof(loop)), loop);
     auto run = [&](uint64_t start, uint32_t hot) {
         uint32_t cmd = 0x34, lo = 0xA9, hi = 0x04;
         machine.port_io(0x43, false, 1, cmd, start);
@@ -2014,7 +2024,7 @@ bool test_retro_hw_rtc_pit_mouse_xms() {
         // Set custom 16x16 cursor masks at 0x2000 (ES=0x0200, DX=0)
         uint16_t masks[32]{};
         for (int i = 0; i < 16; ++i) masks[i] = 0xFFFFu, masks[16 + i] = static_cast<uint16_t>(1u << i);
-        memcpy(vm.ram_at(0x2000, sizeof(masks)), masks, sizeof(masks));
+        to_guest(vm.ram_at(0x2000, sizeof(masks)), masks);
         g.rax = 0x0009, g.rbx = 3, g.rcx = 5, g.rdx = 0, g.es = {0x0200, hw::kSegData16, 0xFFFFu, 0x2000u};
         mouse.call(machine, g);
         int16_t hx = 0, hy = 0;
@@ -2099,16 +2109,16 @@ bool test_pci_bar64_and_linux_abi_io() {
         std::vector<uint8_t> elf(4096, 0);
         const LinuxArch arch = sizeof(uintptr_t) == 8 ? LinuxArch::kX86_64 : LinuxArch::kI386;
         if constexpr (sizeof(uintptr_t) == 8) {
-            struct { uint8_t id[16]; uint16_t type, mach; uint32_t ver; uint64_t entry, phoff, shoff; uint32_t flags; uint16_t ehsz, phent, phnum, shent, shnum, shstr; } eh{};
-            struct { uint32_t type, flags; uint64_t off, va, pa, filesz, memsz, align; } ph{};
+            struct { uint8_t id[16]; abi::Le<uint16_t> type, mach; abi::Le<uint32_t> ver; abi::Le<uint64_t> entry, phoff, shoff; abi::Le<uint32_t> flags; abi::Le<uint16_t> ehsz, phent, phnum, shent, shnum, shstr; } eh{};
+            struct { abi::Le<uint32_t> type, flags; abi::Le<uint64_t> off, va, pa, filesz, memsz, align; } ph{};
             eh.id[0] = 0x7F, eh.id[1] = 'E', eh.id[2] = 'L', eh.id[3] = 'F', eh.id[4] = 2, eh.id[5] = 1, eh.id[6] = 1;
             eh.type = 3, eh.mach = 62, eh.ver = 1, eh.entry = 0x1000, eh.phoff = 64, eh.ehsz = 64, eh.phent = 56, eh.phnum = 1;
             ph.type = 1, ph.flags = 5, ph.off = 0, ph.va = 0, ph.pa = 0, ph.filesz = 4096, ph.memsz = 4096, ph.align = 4096;
             memcpy(elf.data(), &eh, sizeof(eh));
             memcpy(elf.data() + 64, &ph, sizeof(ph));
         } else {
-            struct { uint8_t id[16]; uint16_t type, mach; uint32_t ver, entry, phoff, shoff, flags; uint16_t ehsz, phent, phnum, shent, shnum, shstr; } eh{};
-            struct { uint32_t type, off, va, pa, filesz, memsz, flags, align; } ph{};
+            struct { uint8_t id[16]; abi::Le<uint16_t> type, mach; abi::Le<uint32_t> ver, entry, phoff, shoff, flags; abi::Le<uint16_t> ehsz, phent, phnum, shent, shnum, shstr; } eh{};
+            struct { abi::Le<uint32_t> type, off, va, pa, filesz, memsz, flags, align; } ph{};
             eh.id[0] = 0x7F, eh.id[1] = 'E', eh.id[2] = 'L', eh.id[3] = 'F', eh.id[4] = 1, eh.id[5] = 1, eh.id[6] = 1;
             eh.type = 3, eh.mach = 3, eh.ver = 1, eh.entry = 0x1000, eh.phoff = 52, eh.ehsz = 52, eh.phent = 32, eh.phnum = 1;
             ph.type = 1, ph.flags = 5, ph.off = 0, ph.va = 0, ph.pa = 0, ph.filesz = 4096, ph.memsz = 4096, ph.align = 4096;
@@ -2138,18 +2148,18 @@ bool test_pci_bar64_and_linux_abi_io() {
                 sin.sin_addr.s_addr = htonl(INADDR_ANY);
                 sin.sin_port = 0;
                 memcpy(buf, &sin, sizeof(sin));
+                buf[0] = AF_INET, buf[1] = 0; // the program's byte order
                 const int64_t brc = sfd >= 3 ? call(200, static_cast<uint64_t>(sfd), static_cast<uint64_t>(buf_va), sizeof(sin)) : -1;
-                uint32_t slen = sizeof(sin);
+                abi::Le<uint32_t> slen = sizeof(sin);
                 memcpy(buf + 64, &slen, 4);
                 const int64_t gnrc = brc == 0 ? call(204, static_cast<uint64_t>(sfd), static_cast<uint64_t>(buf_va), static_cast<uint64_t>(buf_va + 64)) : -1;
                 memcpy(&sin, buf, sizeof(sin));
                 if (sfd >= 3) (void)call(57, static_cast<uint64_t>(sfd));
                 // Pipe + epoll_create1 + epoll_ctl + epoll_wait + pselect6 + ppoll (works even without loopback)
                 const int64_t prc = call(59, static_cast<uint64_t>(buf_va + 96), 0);
-                int32_t pf[2]{-1, -1};
-                memcpy(pf, buf + 96, sizeof(pf));
+                const int32_t pf[2] = {prc == 0 ? Vm::load<int32_t>(buf + 96) : -1, prc == 0 ? Vm::load<int32_t>(buf + 100) : -1};
                 const int64_t epfd = call(20, 0);
-                struct [[gnu::packed]] EpEvX86 { uint32_t ev; uint64_t data; } ev_in{1u /* EPOLLIN */, 0xDEADBEEF12345678ull};
+                struct [[gnu::packed]] EpEvX86 { abi::Le<uint32_t> ev; abi::Le<uint64_t> data; } ev_in{1u /* EPOLLIN */, 0xDEADBEEF12345678ull};
                 memcpy(buf + 128, &ev_in, sizeof(ev_in));
                 const int64_t ctl = (epfd >= 3 && prc == 0) ? call(21, static_cast<uint64_t>(epfd), 1, static_cast<uint64_t>(pf[0]), static_cast<uint64_t>(buf_va + 128)) : -1;
                 memcpy(buf + 256, "ping", 4);
@@ -2159,10 +2169,10 @@ bool test_pci_bar64_and_linux_abi_io() {
                 memcpy(&ev_out, buf + 384, sizeof(ev_out));
                 memset(buf + 512, 0, 128);
                 if (pf[0] >= 0) buf[512 + (pf[0] >> 3)] = static_cast<uint8_t>(1u << (pf[0] & 7));
-                int64_t ts[2] = {0, 50'000'000};
+                const abi::Le<uint64_t> ts[2] = {0, 50'000'000};
                 memcpy(buf + 640, ts, sizeof(ts));
                 const int64_t n_sel = pf[0] >= 0 ? call(72, static_cast<uint64_t>(pf[0] + 1), static_cast<uint64_t>(buf_va + 512), 0, 0, static_cast<uint64_t>(buf_va + 640)) : -1;
-                pollfd pfd{pf[0], POLLIN, 0};
+                const struct { abi::Le<uint32_t> fd; abi::Le<uint16_t> events, revents; } pfd{static_cast<uint32_t>(pf[0]), POLLIN, 0};
                 memcpy(buf + 704, &pfd, sizeof(pfd));
                 const int64_t n_pp = pf[0] >= 0 ? call(73, static_cast<uint64_t>(buf_va + 704), 1, static_cast<uint64_t>(buf_va + 640)) : -1;
                 const int64_t rd = pf[0] >= 0 ? call(63, static_cast<uint64_t>(pf[0]), static_cast<uint64_t>(buf_va + 768), 16) : -1;
@@ -2198,11 +2208,11 @@ bool test_x86_64_v2() {
         const int32_t vb[4] = {4, 6, 8, 2};
         const int64_t qa[2] = {100, -50};
         const int64_t qb[2] = {50, 20};
-        memcpy(ram + 0x2000, &be_src, 4);
-        memcpy(ram + 0x2010, va, 16);
-        memcpy(ram + 0x2020, vb, 16);
-        memcpy(ram + 0x2030, qa, 16);
-        memcpy(ram + 0x2040, qb, 16);
+        to_guest(ram + 0x2000, be_src);
+        to_guest(ram + 0x2010, va);
+        to_guest(ram + 0x2020, vb);
+        to_guest(ram + 0x2030, qa);
+        to_guest(ram + 0x2040, qb);
         // 32-bit flat loop (400 iters):
         //   mov ecx, 400
         // loop:
@@ -2236,7 +2246,7 @@ bool test_x86_64_v2() {
             0x75, 0xA3,                                           // jnz -93 -> offset 5
             0xF4                                                  // hlt
         };
-        memcpy(ram + kCode, kCodeV2, sizeof(kCodeV2));
+        to_guest(ram + kCode, kCodeV2);
         abi::x86::VmRegs g{};
         g.cs = {0x08, hw::kSegCode32, 0xFFFFFFFFu, 0};
         g.ds = g.es = g.ss = g.fs = g.gs = {0x10, hw::kSegData32, 0xFFFFFFFFu, 0};
@@ -2255,8 +2265,8 @@ bool test_x86_64_v2() {
         out_ptest = static_cast<uint32_t>(g.rdi);
         uint32_t pm[4]{};
         uint64_t cg[2]{};
-        memcpy(pm, ram + 0x2050, 16);
-        memcpy(cg, ram + 0x2060, 16);
+        from_guest(pm, ram + 0x2050);
+        from_guest(cg, ram + 0x2060);
         out_pmul = pm[0] + pm[1] + pm[2] + pm[3];
         out_cmpgtq = (cg[0] == ~0ull && cg[1] == 0ull) ? 1u : 0u;
         return stop == Machine::Stop::kHalted;
@@ -2467,9 +2477,9 @@ bool test_round7_regressions() {
         Program p = Generator(91).make(0);
         p.code.clear();
         const float init_a = 1.0f, step_b = 1.5f, lim_c = 25.0f;
-        memcpy(p.data.data() + 0, &init_a, 4);
-        memcpy(p.data.data() + 4, &step_b, 4);
-        memcpy(p.data.data() + 8, &lim_c, 4);
+        to_guest(p.data.data() + 0, init_a);
+        to_guest(p.data.data() + 4, step_b);
+        to_guest(p.data.data() + 8, lim_c);
         auto& c = p.code;
         auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
         auto u32 = [&](uint32_t v) { c.push_back(v & 0xFF); c.push_back((v >> 8) & 0xFF); c.push_back((v >> 16) & 0xFF); c.push_back((v >> 24) & 0xFF); };
@@ -2556,10 +2566,10 @@ bool test_round8_regressions() {
         p.code.clear();
         const double d_val = 2.25, d_lim = 10.25, d_step = 1.0;
         const uint16_t cw_trunc = 0x0F7Fu;
-        memcpy(p.data.data() + 0, &d_val, 8);
-        memcpy(p.data.data() + 8, &d_lim, 8);
-        memcpy(p.data.data() + 16, &d_step, 8);
-        memcpy(p.data.data() + 24, &cw_trunc, 2);
+        to_guest(p.data.data() + 0, d_val);
+        to_guest(p.data.data() + 8, d_lim);
+        to_guest(p.data.data() + 16, d_step);
+        to_guest(p.data.data() + 24, cw_trunc);
         auto& c = p.code;
         auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
         auto u32 = [&](uint32_t v) { c.push_back(v & 0xFF); c.push_back((v >> 8) & 0xFF); c.push_back((v >> 16) & 0xFF); c.push_back((v >> 24) & 0xFF); };
@@ -2628,7 +2638,7 @@ bool test_round8_regressions() {
         p.code.clear();
         for (uint32_t i = 0; i < 16; ++i) {
             const uint16_t v = static_cast<uint16_t>(i * 3u + 1u);
-            memcpy(p.data.data() + i * 2u, &v, 2);
+            to_guest(p.data.data() + i * 2u, v);
         }
         auto& c = p.code;
         auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
@@ -2655,7 +2665,7 @@ bool test_round8_regressions() {
         p.code.clear();
         for (uint64_t i = 0; i < 16; ++i) {
             const uint64_t v = (i == 11) ? 0xCAFEBABE12345678ull : (i + 1ull);
-            memcpy(p.data.data() + i * 8u, &v, 8);
+            to_guest(p.data.data() + i * 8u, v);
         }
         auto& c = p.code;
         auto emit = [&](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };

@@ -80,6 +80,11 @@ constexpr uint32_t kCpuAesDecrypt = 1u << 5; // RV64 Zknd is independent of Zkne
 // RV64 only. Vector crypto bits use the riscv_hwprobe EXT_0 positions.
 // kCpuRvv also guarantees kernel context switching for V.
 constexpr uint32_t kCpuRvv = 1u << 6;
+// RV64 only, for generated code.
+constexpr uint32_t kCpuZba = 1u << 8;
+constexpr uint32_t kCpuZbb = 1u << 9;
+constexpr uint32_t kCpuZbs = 1u << 10;
+constexpr uint32_t kCpuZicond = 1u << 11;
 constexpr uint32_t kCpuZvbb = 1u << 17;
 constexpr uint32_t kCpuZvbc = 1u << 18;
 constexpr uint32_t kCpuZvkg = 1u << 20;

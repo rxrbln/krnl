@@ -169,18 +169,18 @@ bool Lowering::extended_x87(const JitInsn& n) {
         const uint32_t loads = X87::loads(op, r), bytes = loads + X87::stores(op, r);
         const auto ld = [&](uint32_t size) {
             const Value ca = cached_addr(in, size, false);
-            return ca ? _b.load(size, ca) : load(in.seg, offset(in), size);
+            return ca ? guest_load(size, ca) : load(in.seg, offset(in), size);
         };
         if (op == 0xDF && (r == 4 || r == 6)) return false; // FBLD, FBSTP
         if (bytes == 10) {
             const Value ca = cached_addr(in, 10, !loads), first = ca ? nullptr : offset(in), more = ca ? _b.at(ca, 8) : _mode64 ? _b.at(first, 8) : _b.sum(first, _b.c(8));
             if (loads) {
-                const Extended v{ca ? _b.load(8, ca) : load(in.seg, first, 8), ca ? _b.load(2, more) : load(in.seg, more, 2)};
+                const Extended v{ca ? guest_load(8, ca) : load(in.seg, first, 8), ca ? guest_load(2, more) : load(in.seg, more, 2)};
                 x87_only_if(_b.op(::Op::Or, _b.op(::Op::ShrL, v.sig, _b.c(63)), is(::Op::Eq, _b.op(::Op::And, v.se, _b.c(F80::kMaxExp)), _b.c(0)))); // no unsupported one
                 return extended_push(v), true;
             }
             const Extended v = extended_get(0);
-            if (ca) invalidate_cw_mem(), _b.store(8, ca, v.sig), _b.store(2, more, v.se);
+            if (ca) invalidate_cw_mem(), guest_store(8, ca, v.sig), guest_store(2, more, v.se);
             else store(in.seg, first, 8, v.sig), store(in.seg, more, 2, v.se);
             return x87_pop(), true;
         }
@@ -197,7 +197,7 @@ bool Lowering::extended_x87(const JitInsn& n) {
         const Extended v = extended_get(0);
         const Value bits = number ? extended_to(v, op == 0xD9 ? 24 : 53, op == 0xD9 ? 8 : 11)
                                   : extended_call((r == 1 ? JitCalls::kX87ToIntTruncated : JitCalls::kX87ToInt) | bytes << 8, v).sig;
-        if (const Value ca = cached_addr(in, bytes, true)) invalidate_cw_mem(), _b.store(bytes, ca, bits);
+        if (const Value ca = cached_addr(in, bytes, true)) invalidate_cw_mem(), guest_store(bytes, ca, bits);
         else store(in.seg, offset(in), bytes, bits);
         return pop(r != 2), true;
     }

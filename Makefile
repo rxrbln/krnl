@@ -324,9 +324,9 @@ else ifeq ($(ARCH),alpha)
   BOOT_STRIP  := $(ALPHA_PREFIX)strip
   TRIPLE      := alpha-unknown-none-elf
   USER_TRIPLE := alpha-unknown-none-elf
-  ARCHFLAGS       := -mcpu=$(ALPHA_CPU) -mno-fp-regs -mlong-double-64 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
-  USER_AFLAGS     := -mcpu=$(ALPHA_CPU) -mlong-double-64 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
-  USER_PIE_AFLAGS := -mcpu=$(ALPHA_CPU) -mlong-double-64 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  ARCHFLAGS       := -mcpu=$(ALPHA_CPU) -mno-fp-regs -U__linux__ -Ulinux -U__gnu_linux__ -mlong-double-64 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_AFLAGS     := -mcpu=$(ALPHA_CPU) -U__linux__ -Ulinux -U__gnu_linux__ -mlong-double-64 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_PIE_AFLAGS := -mcpu=$(ALPHA_CPU) -U__linux__ -Ulinux -U__gnu_linux__ -mlong-double-64 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
   USER_LD     := user/user_alpha.ld
   RIVR_TARGET := alpha-krnl
   QEMU        := qemu-system-alpha
@@ -345,9 +345,9 @@ else ifeq ($(ARCH),hppa)
   BOOT_STRIP  := $(HPPA_PREFIX)strip
   TRIPLE      := hppa-unknown-none-elf
   USER_TRIPLE := hppa-unknown-none-elf
-  ARCHFLAGS       := -march=1.1 -mdisable-fpregs -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
-  USER_AFLAGS     := -march=1.1 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
-  USER_PIE_AFLAGS := -march=1.1 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  ARCHFLAGS       := -march=1.1 -mdisable-fpregs -U__linux__ -Ulinux -U__gnu_linux__ -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_AFLAGS     := -march=1.1 -U__linux__ -Ulinux -U__gnu_linux__ -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_PIE_AFLAGS := -march=1.1 -U__linux__ -Ulinux -U__gnu_linux__ -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
   USER_LD     := user/user_hppa.ld
   RIVR_TARGET := hppa-krnl
   QEMU        := qemu-system-hppa
@@ -365,9 +365,9 @@ else ifeq ($(ARCH),m68k)
   BOOT_STRIP  := $(M68K_PREFIX)strip
   TRIPLE      := m68k-unknown-none-elf
   USER_TRIPLE := m68k-unknown-none-elf
-  ARCHFLAGS       := -mcpu=68030 -msoft-float -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
-  USER_AFLAGS     := -mcpu=68030 -msoft-float -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
-  USER_PIE_AFLAGS := -mcpu=68030 -msoft-float -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  ARCHFLAGS       := -mcpu=68030 -msoft-float -U__linux__ -Ulinux -U__gnu_linux__ -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_AFLAGS     := -mcpu=68030 -msoft-float -U__linux__ -Ulinux -U__gnu_linux__ -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_PIE_AFLAGS := -mcpu=68030 -msoft-float -U__linux__ -Ulinux -U__gnu_linux__ -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
   USER_LD     := user/user32.ld
   QEMU        := qemu-system-m68k
   QEMUFLAGS   := -machine next-cube -nographic -m 64M
@@ -925,7 +925,7 @@ EXT2_CXX_TOOLS += pmcstat intelwm
 EXT2_CXX_TOOLS += pmusnap
 EXT2_CXX_TOOLS += acpi cpupower powerstat vrtl
 endif
-ifneq ($(filter riscv64 aarch64 ppc64 ppc64le ia64,$(ARCH)),)
+ifeq ($(filter x86 x86_64 i860 bfin,$(ARCH)),)
 EXT2_CXX_TOOLS += vrtl
 endif
 ifeq ($(ARCH),i860)
@@ -1674,6 +1674,15 @@ LIBUSR_OBJS += $(USER_DIR)/crt0_ia64.o
 $(LIBC_LIB): $(USER_DIR)/crt0_ia64.o
 
 $(USER_DIR)/crt0_ia64.o: user/libusr/crt0_ia64.S
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+endif
+
+ifneq ($(filter riscv32 mips mipsel ppc,$(ARCH)),)
+LIBUSR_OBJS += $(USER_DIR)/libusr_double_atomic.o
+$(LIBC_LIB): $(USER_DIR)/libusr_double_atomic.o
+
+$(USER_DIR)/libusr_double_atomic.o: user/libusr/double_atomic.cc user/libusr/word_atomic.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 endif
@@ -2514,6 +2523,12 @@ endif
 ifeq ($(ARCH),sparc64)
 LIBC_PIC_OBJS += $(PIC_DIR)/libusr_sparc64_bits.o
 endif
+ifneq ($(filter riscv32 mips mipsel ppc,$(ARCH)),)
+LIBC_PIC_OBJS += $(PIC_DIR)/libusr_double_atomic.o
+$(PIC_DIR)/libusr_double_atomic.o: user/libusr/double_atomic.cc user/libusr/word_atomic.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
+endif
 ifeq ($(ARCH),sparc)
 LIBC_PIC_OBJS += $(PIC_DIR)/libusr_sparc32_atomic.o
 $(PIC_DIR)/libusr_sparc32_atomic.o: user/libusr/sparc32_atomic.cc user/libusr/word_atomic.h
@@ -3036,19 +3051,20 @@ $(USER_DIR)/ext2_wg.elf $(USER_DIR)/ext2_luks.elf: private USER_CXXFLAGS += -Iin
 $(USER_DIR)/ext2_luks.elf: user/common/luks.h user/common/json.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 
 # Each architecture has its machine in a directory of its own; top-level files are shared.
-# On AArch64 we also include the x86 PC/DOS/interpreter/RIR JIT stack so DOS programs run via RIR.
+# x86 programs run on every host: by its virtualization on x86, in software (x86/interp.cc, x86/jit.cc) elsewhere.
 VRTL_MACHINE := $(if $(filter riscv64,$(ARCH)),riscv)$(if $(filter aarch64,$(ARCH)),arm64)$(if $(filter ppc64 ppc64le,$(ARCH)),ppc64)$(if $(filter ia64,$(ARCH)),ia64)
-ifeq ($(VRTL_MACHINE),arm64)
-VRTL_SRCS := $(wildcard user/vrtl/*.cc) $(filter-out user/vrtl/x86/main.cc user/vrtl/x86/load.cc user/vrtl/x86/container.cc user/vrtl/x86/android.cc,$(wildcard user/vrtl/x86/*.cc)) $(wildcard user/vrtl/arm64/*.cc)
-else ifneq ($(VRTL_MACHINE),)
-VRTL_SRCS := $(wildcard user/vrtl/*.cc) $(wildcard user/vrtl/$(VRTL_MACHINE)/*.cc)
-else
-VRTL_SRCS := $(wildcard user/vrtl/*.cc) $(wildcard user/vrtl/x86/*.cc)
+VRTL_SRCS := $(wildcard user/vrtl/*.cc) $(filter-out $(if $(filter x86 x86_64,$(ARCH)),%/program_main.cc,%/main.cc %/load.cc %/container.cc %/android.cc),$(wildcard user/vrtl/x86/*.cc))
+ifneq ($(VRTL_MACHINE),)
+VRTL_SRCS := $(filter-out %/program_main.cc,$(VRTL_SRCS)) $(wildcard user/vrtl/$(VRTL_MACHINE)/*.cc)
 endif
 VRTL_OBJS := $(patsubst user/vrtl/%.cc,$(USER_DIR)/vrtl/%.o,$(VRTL_SRCS))
 $(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h user/vrtl/guest/*.h user/vrtl/x86/*.h user/vrtl/riscv/*.h user/vrtl/arm64/*.h user/vrtl/ppc64/*.h user/vrtl/ia64/*.h lib/media/*.h) gpu/gl/gl_client.h include/snd/synth_plugin.h assets/font8x8.psf assets/font8x16.psf user/common/drm2d.h $(HW_HDRS) $(ABI_HDRS) $(LIBC_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/json.h user/common/fs_space.h user/common/disk_size.h user/common/byte_queue.h user/common/pcm_convert.h user/common/pcm_position.h user/common/pcm_stream.h user/common/parse_num.h user/common/proc_value.h user/common/sort.h user/common/vec.h $(LIBCXX_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(LIBCXX_CXXFLAGS) $(GPU_JIT_FLAGS) -Iuser/vrtl -Igpu -c $< -o $@
+
+ifneq ($(filter riscv32 mips mipsel ppc sparc,$(ARCH)),)
+$(VRTL_OBJS): private LIBCXX_CXXFLAGS += -Wno-atomic-alignment # those of libusr
+endif
 
 ifeq ($(ARCH),x86_64)
 # Pure-integer vCPU exit-loop TUs: forbid SSE/MMX so host userspace never trips SVM lazy-FPU #NM on exits.
@@ -3528,7 +3544,7 @@ $(USER_DIR)/rivr_native.elf: $(RIVR_NATIVE_OBJS) $(filter-out %/comp/compile.o %
 	@mkdir -p $(dir $@)
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(RIVR_NATIVE_OBJS) $(filter-out %/comp/compile.o %/codegen/jit.o,$(RIVR_JIT_OBJS)) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB)
 # The objects built with GPU_JIT_FLAGS include the rivr headers, too
-$(USER_DIR)/gpu_shader_jit.o $(USER_DIR)/gpu_sw_pipe_rast_jit.o $(USER_DIR)/gpu_sw_2d_jit.o $(USER_DIR)/fb_common_tnl.o $(filter %/jit_flags.o %/jit_insns.o %/jit_lower.o %/jit_memory.o,$(VRTL_OBJS)): $(RIVR_HDRS)
+$(USER_DIR)/gpu_shader_jit.o $(USER_DIR)/gpu_sw_pipe_rast_jit.o $(USER_DIR)/gpu_sw_2d_jit.o $(USER_DIR)/fb_common_tnl.o $(filter $(USER_DIR)/vrtl/x86/jit%.o,$(VRTL_OBJS)): $(RIVR_HDRS)
 $(USER_DIR)/ext2_vrtl.elf: $(RIVR_JIT_LIB)
 else
 RIVR_JIT_LIB  :=

@@ -7,7 +7,7 @@
 
 #include "hw/riscv_sbi.h"
 
-namespace vrtl {
+namespace vrtl::riscv {
 
 using namespace hw::sbi;
 
@@ -107,4 +107,4 @@ void Hart::sbi(abi::VmRun& r) {
     r.a[0] = static_cast<uint64_t>(error), r.a[1] = value;
 }
 
-} // namespace vrtl
+} // namespace vrtl::riscv

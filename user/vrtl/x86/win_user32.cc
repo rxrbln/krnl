@@ -1390,9 +1390,8 @@ uint32_t Win::u32_set_window_long_a(Machine&, abi::x86::VmRegs& regs) {
     if (idx == -20 /* GWL_EXSTYLE */)    { const uint32_t old = o->wnd->ex_style;  o->wnd->ex_style = val;  return old; }
     if (idx == -21 /* GWL_USERDATA */)   { const uint32_t old = o->wnd->user_data; o->wnd->user_data = val; return old; }
     if (idx >= 0 && idx <= 60) {
-        uint32_t old = 0;
-        memcpy(&old, o->wnd->extra + idx, 4u);
-        memcpy(o->wnd->extra + idx, &val, 4u);
+        uint32_t old = Vm::load<uint32_t>(o->wnd->extra + idx);
+        Vm::store(o->wnd->extra + idx, val);
         return old;
     }
     return 0;
@@ -1410,8 +1409,7 @@ uint32_t Win::u32_get_window_long_a(Machine&, abi::x86::VmRegs& regs) {
     if (idx == -20) return o->wnd->ex_style;
     if (idx == -21) return o->wnd->user_data;
     if (idx >= 0 && idx <= 60) {
-        uint32_t v = 0;
-        memcpy(&v, o->wnd->extra + idx, 4u);
+        uint32_t v = Vm::load<uint32_t>(o->wnd->extra + idx);
         return v;
     }
     return 0;
@@ -1711,14 +1709,12 @@ void Win::present_gdi_bitmap(const GdiBitmap& src, int32_t dx, int32_t dy, int32
             uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(cy0 + y) * _pic.width + ux0;
             if (is_srccopy) {
                 for (int32_t x = 0; x < iw; ++x) {
-                    uint16_t p = 0;
-                    memcpy(&p, row + static_cast<size_t>(x) * 2u, 2u);
+                    uint16_t p = Vm::load<uint16_t>(row + static_cast<size_t>(x) * 2u);
                     dst[x] = lut[p & 0x7FFFu];
                 }
             } else {
                 for (int32_t x = 0; x < iw; ++x) {
-                    uint16_t p = 0;
-                    memcpy(&p, row + static_cast<size_t>(x) * 2u, 2u);
+                    uint16_t p = Vm::load<uint16_t>(row + static_cast<size_t>(x) * 2u);
                     dst[x] = apply_rop(dst[x], lut[p & 0x7FFFu]);
                 }
             }
@@ -1744,8 +1740,7 @@ void Win::present_gdi_bitmap(const GdiBitmap& src, int32_t dx, int32_t dy, int32
             const uint8_t* row = sp + static_cast<size_t>(src_row) * src.pitch + static_cast<size_t>(usx) * 4u;
             uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(cy0 + y) * _pic.width + ux0;
             for (int32_t x = 0; x < iw; ++x) {
-                uint32_t p = 0;
-                memcpy(&p, row + static_cast<size_t>(x) * 4u, 4u);
+                uint32_t p = Vm::load<uint32_t>(row + static_cast<size_t>(x) * 4u);
                 const uint32_t px = 0xFF000000u | p;
                 dst[x] = is_srccopy ? px : apply_rop(dst[x], px);
             }
@@ -1810,8 +1805,7 @@ void Win::present_gdi_bitmap_stretch(const GdiBitmap& src, int32_t dx, int32_t d
             for (int64_t x = x_start; x < x_end; ++x, acc_x += step_x) {
                 const int64_t rx = static_cast<int64_t>(sx) + static_cast<int64_t>(acc_x >> 16);
                 if (rx >= 0 && rx < static_cast<int64_t>(src.width)) {
-                    uint16_t p = 0;
-                    memcpy(&p, row + static_cast<size_t>(rx) * 2u, 2u);
+                    uint16_t p = Vm::load<uint16_t>(row + static_cast<size_t>(rx) * 2u);
                     const uint32_t r5 = (p >> 10) & 0x1Fu, g5 = (p >> 5) & 0x1Fu, b5 = p & 0x1Fu;
                     dst[static_cast<size_t>(static_cast<int64_t>(dx) + x)] = 0xFF000000u | (((r5 << 3) | (r5 >> 2)) << 16) | (((g5 << 3) | (g5 >> 2)) << 8) | ((b5 << 3) | (b5 >> 2));
                 }
@@ -1830,8 +1824,7 @@ void Win::present_gdi_bitmap_stretch(const GdiBitmap& src, int32_t dx, int32_t d
             for (int64_t x = x_start; x < x_end; ++x, acc_x += step_x) {
                 const int64_t rx = static_cast<int64_t>(sx) + static_cast<int64_t>(acc_x >> 16);
                 if (rx >= 0 && rx < static_cast<int64_t>(src.width)) {
-                    uint32_t p = 0;
-                    memcpy(&p, row + static_cast<size_t>(rx) * 4u, 4u);
+                    uint32_t p = Vm::load<uint32_t>(row + static_cast<size_t>(rx) * 4u);
                     dst[static_cast<size_t>(static_cast<int64_t>(dx) + x)] = 0xFF000000u | (p & 0x00FFFFFFu);
                 }
             }
@@ -1881,11 +1874,11 @@ uint32_t Win::gdi_bit_blt(Machine&, abi::x86::VmRegs& regs) {
                         for (int64_t x = x0; x < x1; ++x) {
                             uint32_t px = fill32;
                             if (rop == 0x00550009u || rop == 0x005A0049u) {
-                                uint32_t cur = 0; memcpy(&cur, row + static_cast<size_t>(x) * 4u, 4u);
+                                uint32_t cur = Vm::load<uint32_t>(row + static_cast<size_t>(x) * 4u);
                                 px = (rop == 0x00550009u) ? (0xFF000000u | (~cur & 0x00FFFFFFu))
                                                           : (0xFF000000u | ((cur ^ pat_argb) & 0x00FFFFFFu));
                             }
-                            memcpy(row + static_cast<size_t>(x) * 4u, &px, 4u);
+                            Vm::store(row + static_cast<size_t>(x) * 4u, px);
                         }
                     } else if (x1 > x0) {
                         const uint8_t fill8 = (rop == 0x00FF0062u) ? 0xFFu : 0x00u;
@@ -1988,7 +1981,7 @@ uint32_t Win::gdi_bit_blt(Machine&, abi::x86::VmRegs& regs) {
                                     src_rgb = s.palette[srow[sxp]];
                                 }
                             } else if (s.bpp == 16u) {
-                                uint16_t p16 = 0; memcpy(&p16, srow + sxp * 2u, 2u);
+                                uint16_t p16 = Vm::load<uint16_t>(srow + sxp * 2u);
                                 const uint32_t r5 = (p16 >> 10) & 31u, g5 = (p16 >> 5) & 31u, b5 = p16 & 31u;
                                 src_rgb = (((r5 << 3) | (r5 >> 2)) << 16) | (((g5 << 3) | (g5 >> 2)) << 8) | ((b5 << 3) | (b5 >> 2));
                             } else if (s.bpp == 24u) {
@@ -1996,16 +1989,16 @@ uint32_t Win::gdi_bit_blt(Machine&, abi::x86::VmRegs& regs) {
                                           (static_cast<uint32_t>(srow[sxp * 3u + 1u]) << 8) |
                                           srow[sxp * 3u + 0u];
                             } else {
-                                memcpy(&src_rgb, srow + sxp * 4u, 4u);
+                                src_rgb = Vm::load<uint32_t>(srow + sxp * 4u);
                             }
                             uint32_t out_px = 0;
                             if (is_srccopy) {
                                 out_px = 0xFF000000u | (src_rgb & 0x00FFFFFFu);
                             } else {
-                                uint32_t dst_px = 0; memcpy(&dst_px, drow + dxp * 4u, 4u);
+                                uint32_t dst_px = Vm::load<uint32_t>(drow + dxp * 4u);
                                 out_px = apply_rop(dst_px, src_rgb);
                             }
-                            memcpy(drow + dxp * 4u, &out_px, 4u);
+                            Vm::store(drow + dxp * 4u, out_px);
                         }
                     }
                 } else if (d.bpp == s.bpp && d.bpp == 8u) {
@@ -2169,7 +2162,14 @@ bool parse_guest_sockaddr_in(const Win& w, uint32_t sa_va, uint32_t len, sockadd
     if (!p) return false;
     memset(&out, 0, sizeof(out));
     memcpy(&out, p, sizeof(sockaddr_in));
+    out.sin_family = Vm::little(out.sin_family);
     return out.sin_family == AF_INET;
+}
+
+// The family is in the guest's byte order, port and address in the network's
+void store_sockaddr(uint8_t* to, sockaddr_storage& ss, uint32_t bytes) {
+    ss.ss_family = Vm::little(ss.ss_family);
+    memcpy(to, &ss, bytes);
 }
 
 } // namespace
@@ -2265,7 +2265,7 @@ uint32_t Win::ws_accept(Machine&, abi::x86::VmRegs& regs) {
     if (const uint32_t ava = arg(regs, 1), lva = arg(regs, 2); ava && lva) {
         const uint32_t cap = rd32(lva);
         const uint32_t n = sl < cap ? sl : cap;
-        if (uint8_t* dst = gptr(ava, n)) memcpy(dst, &ss, n);
+        if (uint8_t* dst = gptr(ava, n)) store_sockaddr(dst, ss, n);
         wr32(lva, n);
     }
     return ch;
@@ -2333,7 +2333,7 @@ uint32_t Win::ws_recvfrom(Machine&, abi::x86::VmRegs& regs) {
     if (n < 0) { _wsa_error = errno_to_wsa(errno); return 0xFFFFFFFFu; }
     if (const uint32_t fva = arg(regs, 4), lva = arg(regs, 5); fva && lva) {
         const uint32_t cap = rd32(lva), cpy = sl < cap ? sl : cap;
-        if (uint8_t* dst = gptr(fva, cpy)) memcpy(dst, &ss, cpy);
+        if (uint8_t* dst = gptr(fva, cpy)) store_sockaddr(dst, ss, cpy);
         wr32(lva, cpy);
     }
     return static_cast<uint32_t>(n);
@@ -2449,7 +2449,8 @@ uint32_t Win::ws_setsockopt(Machine&, abi::x86::VmRegs& regs) {
         case 0x1002u: hopt = SO_RCVBUF;    break;
         default: return 0u; // silently accept benign WinSock options
         }
-        if (::setsockopt(fd, SOL_SOCKET, hopt, vlen ? gptr(val_va, vlen) : nullptr, vlen) != 0) {
+        const int value = static_cast<int>(rd32(val_va));
+        if (::setsockopt(fd, SOL_SOCKET, hopt, vlen ? &value : nullptr, vlen < sizeof(value) ? vlen : sizeof(value)) != 0) {
             _wsa_error = errno_to_wsa(errno);
             return 0xFFFFFFFFu;
         }
@@ -2482,17 +2483,16 @@ uint32_t Win::ws_getsockopt(Machine&, abi::x86::VmRegs& regs) {
             wr32(len_va, cap >= 4u ? 4u : cap);
             return 0u;
         }
-        socklen_t sl = cap;
-        if (::getsockopt(fd, SOL_SOCKET, hopt, dst, &sl) != 0) {
+        int value = 0;
+        socklen_t sl = sizeof(value);
+        if (::getsockopt(fd, SOL_SOCKET, hopt, &value, &sl) != 0) {
             _wsa_error = errno_to_wsa(errno);
             return 0xFFFFFFFFu;
         }
-        if (hopt == SO_ERROR && sl >= 4u) {
-            int err = 0;
-            memcpy(&err, dst, 4u);
-            const uint32_t wsa = errno_to_wsa(err);
-            memcpy(dst, &wsa, 4u);
-        }
+        if (hopt == SO_ERROR) value = static_cast<int>(errno_to_wsa(value));
+        value = Vm::little(value);
+        sl = cap < sizeof(value) ? cap : sizeof(value);
+        memcpy(dst, &value, sl);
         wr32(len_va, sl);
         return 0u;
     }
@@ -2508,7 +2508,7 @@ uint32_t Win::ws_htonl(Machine&, abi::x86::VmRegs& regs) {
     return ((v & 0xFFu) << 24) | ((v & 0xFF00u) << 8) | ((v >> 8) & 0xFF00u) | ((v >> 24) & 0xFFu);
 }
 uint32_t Win::ws_inet_addr(Machine&, abi::x86::VmRegs& regs) {
-    return static_cast<uint32_t>(::inet_addr(read_cstr(arg(regs, 0)).c_str()));
+    return Vm::little(static_cast<uint32_t>(::inet_addr(read_cstr(arg(regs, 0)).c_str())));
 }
 uint32_t Win::ws_getpeername(Machine&, abi::x86::VmRegs& regs) {
     const int fd = get_socket_fd(arg(regs, 0));
@@ -2522,7 +2522,7 @@ uint32_t Win::ws_getpeername(Machine&, abi::x86::VmRegs& regs) {
         return 0xFFFFFFFFu;
     }
     const uint32_t cap = rd32(lva), cpy = sl < cap ? sl : cap;
-    if (uint8_t* dst = gptr(ava, cpy)) memcpy(dst, &ss, cpy);
+    if (uint8_t* dst = gptr(ava, cpy)) store_sockaddr(dst, ss, cpy);
     wr32(lva, cpy);
     return 0u;
 }
@@ -2538,7 +2538,7 @@ uint32_t Win::ws_getsockname(Machine&, abi::x86::VmRegs& regs) {
         return 0xFFFFFFFFu;
     }
     const uint32_t cap = rd32(lva), cpy = sl < cap ? sl : cap;
-    if (uint8_t* dst = gptr(ava, cpy)) memcpy(dst, &ss, cpy);
+    if (uint8_t* dst = gptr(ava, cpy)) store_sockaddr(dst, ss, cpy);
     wr32(lva, cpy);
     return 0u;
 }

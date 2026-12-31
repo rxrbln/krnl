@@ -7,6 +7,7 @@
 #ifdef GPU_HAVE_RIVR_JIT
 #include "codegen/jit.h"
 #endif
+#include "abi/endian.h"
 #include "hw/x86_regs.h"
 #include "interp.h"
 #include "libc/string.h"
@@ -17,6 +18,12 @@
 #include <stddef.h>
 
 namespace vrtl {
+
+void Region::Field::refresh() const {
+    uint64_t v = 0;
+    memcpy(&v, host, bytes);
+    *value = extend(abi::le64_to_cpu(v), bytes);
+}
 
 #if defined(__x86_64__) || defined(__aarch64__)
 static_assert(offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rax) == 0);
@@ -1156,9 +1163,7 @@ bool Jit::refresh_fields(uint64_t gpa, uint32_t bytes, const uint8_t* page) {
     for (Region* const r : it->second) {
         for (const Region::Field& f : r->fields) {
             if (!f.host || f.gpa >= gpa + bytes || gpa >= f.gpa + f.bytes) continue;
-            uint64_t v = 0;
-            memcpy(&v, f.host, f.bytes);
-            *f.value = extend(v, f.bytes);
+            f.refresh();
         }
     }
     return true;
@@ -1704,9 +1709,7 @@ bool Jit::reverify_hw_live() {
         for (const Region::Field& f : r->fields) {
             if (direct_field(r->shape, f.va, r->direct_end, r->high_end)) continue;
             if (!f.host) return false;
-            uint64_t v = 0;
-            memcpy(&v, f.host, f.bytes);
-            *f.value = extend(v, f.bytes);
+            f.refresh();
         }
     }
     return true;
@@ -1812,9 +1815,7 @@ bool Jit::enter(Region& r) {
             f.host = new_host;
             f.gpa = new_gpa;
             if (!same_host) mark_code_range(r, new_gpa, f.bytes);
-            uint64_t v = 0;
-            memcpy(&v, f.host, f.bytes);
-            *f.value = extend(v, f.bytes);
+            f.refresh();
         }
         if (non_global && !r.in_non_global) {
             r.in_non_global = true;

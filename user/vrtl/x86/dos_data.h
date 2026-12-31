@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "abi/endian.h"
 #include "libc/time.h"
 
 #include <stddef.h>
@@ -21,8 +22,8 @@ constexpr uint16_t kSystem = 8;                                // the owner of b
 
 struct [[gnu::packed]] Mcb { // the header of a memory block, one paragraph
     uint8_t type;            // 'M', or 'Z' for the last one
-    uint16_t owner;          // 0: free
-    uint16_t size;           // paragraphs behind it
+    abi::Le<uint16_t> owner;          // 0: free
+    abi::Le<uint16_t> size;           // paragraphs behind it
     uint8_t reserved[3];
     char name[8];
 };

@@ -641,8 +641,7 @@ void Win::d3d_upload_surface_tex(DDrawSurface& s) {
                 }
                 if (has_ck && idx == (ck & 0xFFu)) a = 0u;
             } else if (s.bpp == 16u) {
-                uint16_t px = 0;
-                memcpy(&px, row + static_cast<size_t>(x) * 2u, 2u);
+                uint16_t px = Vm::load<uint16_t>(row + static_cast<size_t>(x) * 2u);
                 r = cr.extract(px);
                 g = cg.extract(px);
                 b = cb.extract(px);
@@ -655,8 +654,7 @@ void Win::d3d_upload_surface_tex(DDrawSurface& s) {
                 const uint32_t px = (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | b;
                 if (has_ck && px == (ck & 0x00FFFFFFu)) a = 0u;
             } else {
-                uint32_t px = 0;
-                memcpy(&px, row + static_cast<size_t>(x) * 4u, 4u);
+                uint32_t px = Vm::load<uint32_t>(row + static_cast<size_t>(x) * 4u);
                 r = cr.extract(px);
                 g = cg.extract(px);
                 b = cb.extract(px);
@@ -1112,7 +1110,7 @@ uint32_t Win::d3d_dev_set_transform(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t mva = arg(regs, 2);
     if (!mva || !gptr(mva, 64u)) return kD3dErrInvalid;
     Mat4 m{};
-    memcpy(m.m, gptr(mva, 64u), 64u);
+    Vm::load(m.m, gptr(mva, 64u), 16u);
     if (type == 1u /* WORLD */ || type == 256u) _d3d->world = m;
     else if (type == 2u /* VIEW */) _d3d->view = m;
     else if (type == 3u /* PROJECTION */) _d3d->proj = m;
@@ -1127,7 +1125,7 @@ uint32_t Win::d3d_dev_get_transform(Machine&, abi::x86::VmRegs& regs) {
     const Mat4* src = &_d3d->world;
     if (type == 2u) src = &_d3d->view;
     else if (type == 3u) src = &_d3d->proj;
-    memcpy(gptr(mva, 64u), src->m, 64u);
+    Vm::store(gptr(mva, 64u), src->m, 16u);
     return kD3dOk;
 }
 
@@ -1137,7 +1135,7 @@ uint32_t Win::d3d_dev_mul_transform(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t mva = arg(regs, 2);
     if (!mva || !gptr(mva, 64u)) return kD3dErrInvalid;
     Mat4 m{};
-    memcpy(m.m, gptr(mva, 64u), 64u);
+    Vm::load(m.m, gptr(mva, 64u), 16u);
     if (type == 1u || type == 256u) _d3d->world = mul_mat4_d3d(m, _d3d->world);
     else if (type == 2u) _d3d->view = mul_mat4_d3d(m, _d3d->view);
     else if (type == 3u) _d3d->proj = mul_mat4_d3d(m, _d3d->proj);
@@ -1177,7 +1175,7 @@ uint32_t Win::d3d_dev_get_viewport(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::d3d_dev_set_material(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t va = arg(regs, 1);
     if (!_d3d || !va || !gptr(va, 68u)) return kD3dErrInvalid;
-    memcpy(_d3d->material, gptr(va, 68u), 68u);
+    Vm::load(_d3d->material, gptr(va, 68u), 17u);
     if (_gl_active) {
         glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE,  &_d3d->material[0]);
         glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT,  &_d3d->material[4]);
@@ -1191,7 +1189,7 @@ uint32_t Win::d3d_dev_set_material(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::d3d_dev_get_material(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t va = arg(regs, 1);
     if (!_d3d || !va || !gptr(va, 68u)) return kD3dErrInvalid;
-    memcpy(gptr(va, 68u), _d3d->material, 68u);
+    Vm::store(gptr(va, 68u), _d3d->material, 17u);
     return kD3dOk;
 }
 
@@ -1202,21 +1200,20 @@ uint32_t Win::d3d_dev_set_light(Machine&, abi::x86::VmRegs& regs) {
     memcpy(_d3d->lights[idx], gptr(va, 104u), 104u);
     if (_gl_active) {
         const GLenum lid = GL_LIGHT0 + idx;
-        uint32_t type = 0;
-        memcpy(&type, _d3d->lights[idx] + 0u, 4u);
+        uint32_t type = Vm::load<uint32_t>(_d3d->lights[idx] + 0u);
         float diffuse[4], specular[4], ambient[4], pos[4]{0, 0, 1, 1};
-        memcpy(diffuse,  _d3d->lights[idx] + 4u, 16u);
-        memcpy(specular, _d3d->lights[idx] + 20u, 16u);
-        memcpy(ambient,  _d3d->lights[idx] + 36u, 16u);
+        Vm::load(diffuse,  _d3d->lights[idx] + 4u, 4u);
+        Vm::load(specular, _d3d->lights[idx] + 20u, 4u);
+        Vm::load(ambient,  _d3d->lights[idx] + 36u, 4u);
         glLightfv(lid, GL_DIFFUSE, diffuse);
         glLightfv(lid, GL_SPECULAR, specular);
         glLightfv(lid, GL_AMBIENT, ambient);
         if (type == 3u /* D3DLIGHT_DIRECTIONAL */) {
             float dir[3];
-            memcpy(dir, _d3d->lights[idx] + 64u, 12u);
+            Vm::load(dir, _d3d->lights[idx] + 64u, 3u);
             pos[0] = -dir[0]; pos[1] = -dir[1]; pos[2] = -dir[2]; pos[3] = 0.0f;
         } else {
-            memcpy(pos, _d3d->lights[idx] + 52u, 12u);
+            Vm::load(pos, _d3d->lights[idx] + 52u, 3u);
             pos[3] = 1.0f;
         }
         glLightfv(lid, GL_POSITION, pos);
@@ -1472,6 +1469,18 @@ void emit_d3d_vertices(Win& win, Win::D3dState& st, uint32_t gl_w, uint32_t gl_h
                        uint32_t pt, uint32_t fvf, const uint8_t* vbase, uint32_t stride,
                        uint32_t vcount, const uint16_t* indices, uint32_t icount) {
     if (!vbase || !stride) return;
+    std::vector<uint32_t> words;
+    std::vector<uint16_t> host_indices;
+    if constexpr (abi::is_big_endian()) { // every field of a vertex is a number of 32 bits
+        words.resize(size_t{vcount} * stride / 4u);
+        Vm::load(words.data(), vbase, words.size());
+        vbase = reinterpret_cast<const uint8_t*>(words.data());
+        if (indices) {
+            host_indices.resize(icount);
+            Vm::load(host_indices.data(), reinterpret_cast<const uint8_t*>(indices), icount);
+            indices = host_indices.data();
+        }
+    }
     const uint32_t pos_type = fvf & kFvfPositionMask;
     if (pos_type == 0u) return;
     const bool is_rhw = (pos_type == kFvfXyzRhw);
@@ -1580,7 +1589,7 @@ void emit_d3d_vertices(Win& win, Win::D3dState& st, uint32_t gl_w, uint32_t gl_h
     auto pack_bgra_to_rgba = [](const uint8_t* vp, uint32_t off_d) -> uint32_t {
         uint32_t argb = 0xFFFFFFFFu;
         memcpy(&argb, vp + off_d, 4u);
-        return (argb & 0xFF00FF00u) | ((argb & 0x00FF0000u) >> 16) | ((argb & 0x000000FFu) << 16);
+        return Vm::little((argb & 0xFF00FF00u) | ((argb & 0x00FF0000u) >> 16) | ((argb & 0x000000FFu) << 16));
     };
 
     if (!indices) {
@@ -1918,7 +1927,7 @@ uint32_t Win::d3d_dev_set_clip_plane(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t idx = arg(regs, 1);
     const uint32_t va = arg(regs, 2);
     if (!_d3d || idx >= 6u || !va || !gptr(va, 16u)) return kD3dErrInvalid;
-    memcpy(_d3d->clip_planes[idx], gptr(va, 16u), 16u);
+    Vm::load(_d3d->clip_planes[idx], gptr(va, 16u), 4u);
     if (_gl_active) {
         const GLdouble eq[4] = {_d3d->clip_planes[idx][0], _d3d->clip_planes[idx][1],
                                 _d3d->clip_planes[idx][2], _d3d->clip_planes[idx][3]};
@@ -1931,7 +1940,7 @@ uint32_t Win::d3d_dev_get_clip_plane(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t idx = arg(regs, 1);
     const uint32_t va = arg(regs, 2);
     if (!_d3d || idx >= 6u || !va || !gptr(va, 16u)) return kD3dErrInvalid;
-    memcpy(gptr(va, 16u), _d3d->clip_planes[idx], 16u);
+    Vm::store(gptr(va, 16u), _d3d->clip_planes[idx], 4u);
     return kD3dOk;
 }
 
@@ -2205,7 +2214,9 @@ void Win::legacy_triangle(uint32_t a, uint32_t b, uint32_t c) {
         const uint8_t* vp = gptr(va, 32);
         if (!vp) return;
         auto& p = verts[i++];
-        memcpy(&p, vp, 32);
+        uint32_t words[8];
+        Vm::load(words, vp, 8);
+        memcpy(&p, words, sizeof(p));
         if (!(p.x >= -65536 && p.x <= 65536 && p.y >= -65536 && p.y <= 65536)) return;
     }
     const auto& p = verts[0];
@@ -2261,7 +2272,7 @@ void Win::legacy_triangle(uint32_t a, uint32_t b, uint32_t c) {
     float w1_row = x0_off * dw1_dx + (static_cast<float>(top) - p.y) * dw1_dy;
     float w2_row = x0_off * dw2_dx + (static_cast<float>(top) - p.y) * dw2_dy;
     for (int y = top; y <= bottom; ++y, w1_row += dw1_dy, w2_row += dw2_dy) {
-        auto* row = reinterpret_cast<uint16_t*>(pixels + static_cast<size_t>(y) * dst.pitch);
+        auto* row = reinterpret_cast<abi::Le<uint16_t>*>(pixels + static_cast<size_t>(y) * dst.pitch);
         float w1 = w1_row, w2 = w2_row;
         for (int x = left; x <= right; ++x, w1 += dw1_dx, w2 += dw2_dx) {
             const float w0 = 1.0f - w1 - w2;
@@ -2289,8 +2300,8 @@ void Win::legacy_triangle(uint32_t a, uint32_t b, uint32_t c) {
                 const unsigned tx = coord((p.u*f0 + q.u*f1 + r.u*f2)*recip, tex->width);
                 const unsigned ty = coord((p.v*f0 + q.v*f1 + r.v*f2)*recip, tex->height);
                 const unsigned bytes = tex->bpp / 8;
-                uint32_t sample = 0;
-                memcpy(&sample, image + static_cast<size_t>(ty) * tex->pitch + static_cast<size_t>(tx) * bytes, bytes);
+                const uint8_t* texel = image + static_cast<size_t>(ty) * tex->pitch + static_cast<size_t>(tx) * bytes;
+                const uint32_t sample = bytes == 2 ? Vm::load<uint16_t>(texel) : Vm::load<uint32_t>(texel);
                 if (rs[kRsColorKeyEnable] && tex->has_src_ckey && sample == tex->color_key_src) continue;
                 red = red * fast_ch(sample, tex->r_mask, t_rsh, t_rmax) / 255u;
                 green = green * fast_ch(sample, tex->g_mask, t_gsh, t_gmax) / 255u;

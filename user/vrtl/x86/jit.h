@@ -79,6 +79,7 @@ struct Region {
         int64_t* value;
         const uint8_t* host;
         uint64_t gpa;
+        void refresh() const; // reads the value
     };
 
     uint64_t rip = 0, base = 0, last = 0, gpa_page = 0; // the entry, of the code segment, highest address, and physical page

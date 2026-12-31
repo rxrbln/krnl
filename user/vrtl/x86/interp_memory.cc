@@ -4,6 +4,7 @@
 
 #include "interp.h"
 
+#include "abi/endian.h"
 #include "hw/x86_regs.h"
 #include "libc/string.h"
 #include "machine.h"
@@ -56,13 +57,7 @@ bool Interpreter::translate(uint64_t va, bool write, uint64_t& gpa, uint32_t* fl
         const uint64_t at = table + index * bytes;
         uint8_t* const pte = (ram && bytes <= ram_low && at <= ram_low - bytes) ? ram + at : vm.at(at, bytes);
         if (!pte) return pf(false);
-        uint64_t e = 0;
-        if (pae) memcpy(&e, pte, 8);
-        else {
-            uint32_t e32 = 0;
-            memcpy(&e32, pte, 4);
-            e = e32;
-        }
+        uint64_t e = pae ? abi::rd_le64(pte) : abi::rd_le32(pte);
         if (!(e & kPagePresent)) return pf(false);
         const bool may_be_large = shift == 21 || (shift == 22 && (_g.cr4 & kCr4Pse)) || (shift == 30 && long_mode);
         const bool leaf = shift == 12 || (may_be_large && (e & kPageLarge));
@@ -289,7 +284,7 @@ uint64_t Interpreter::load(uint64_t va, uint32_t bytes) {
         }
         uint64_t v = 0;
         memcpy(&v, p, bytes);
-        return v;
+        return abi::le64_to_cpu(v);
     }
     if (!(_g.cr0 & kCr0Pg) && _state.direct_ram) {
         const uint64_t end = va + bytes;
@@ -297,7 +292,7 @@ uint64_t Interpreter::load(uint64_t va, uint32_t bytes) {
                           (_state.high_end && va >= 0x100000u && end <= static_cast<uint64_t>(_state.high_end) + 3u))) {
             uint64_t v = 0;
             memcpy(&v, _state.direct_ram + va, bytes);
-            return v;
+            return abi::le64_to_cpu(v);
         }
     }
     if ((va & (kPageBytes - 1u)) + bytes <= kPageBytes) {
@@ -308,7 +303,7 @@ uint64_t Interpreter::load(uint64_t va, uint32_t bytes) {
             if (l.load == tag) {
                 uint64_t v = 0;
                 memcpy(&v, reinterpret_cast<const uint8_t*>(l.host + va32), bytes);
-                return v;
+                return abi::le64_to_cpu(v);
             }
         } else if (_mode == 8 && sizeof(uintptr_t) == 8) {
             if constexpr (sizeof(uintptr_t) == 8) {
@@ -317,7 +312,7 @@ uint64_t Interpreter::load(uint64_t va, uint32_t bytes) {
                 if (l.load == tag) {
                     uint64_t v = 0;
                     memcpy(&v, reinterpret_cast<const uint8_t*>(l.host + static_cast<uintptr_t>(va)), bytes);
-                    return v;
+                    return abi::le64_to_cpu(v);
                 }
             }
         }
@@ -330,8 +325,11 @@ uint64_t Interpreter::load(uint64_t va, uint32_t bytes) {
         if (!p) return 0;
         const uint64_t at = cur % kPageBytes;
         const uint32_t n = kPageBytes - at < bytes - done ? static_cast<uint32_t>(kPageBytes - at) : bytes - done;
-        if (p->host) memcpy(reinterpret_cast<uint8_t*>(&v) + done, p->host + at, n);
-        else if (p->planes) {
+        if (p->host) {
+            uint64_t part = 0;
+            memcpy(&part, p->host + at, n);
+            v |= abi::le64_to_cpu(part) << done * 8u;
+        } else if (p->planes) {
             _device = _vga_device = true;
             for (uint32_t i = 0; i < n; ++i) v |= uint64_t{p->planes->load(static_cast<uint32_t>(p->gpa + at - Vga::kWindow) + i)} << (done + i) * 8u;
         } else {
@@ -345,6 +343,7 @@ uint64_t Interpreter::load(uint64_t va, uint32_t bytes) {
 
 void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
     if (!_ok) return;
+    const uint64_t image = abi::cpu_to_le64(v); // as in memory
     if (_linux_user) {
         uint8_t* const p = user_ptr(va, bytes);
         if (!p) {
@@ -356,15 +355,15 @@ void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
         }
         const uint64_t eff = _mode == 8 ? va : static_cast<uint32_t>(va);
         if (_jit.code_page(eff) || (bytes > 1 && _jit.code_page(eff + bytes - 1u))) {
-            if (memcmp(p, &v, bytes) != 0) {
+            if (memcmp(p, &image, bytes) != 0) {
                 const bool hits = _jit.has_code_bytes(eff, bytes);
                 if (hits && _state.region && Jit::overlaps(*_state.region, p, bytes)) _region_changed = true;
-                memcpy(p, &v, bytes);
+                memcpy(p, &image, bytes);
                 if (hits) _jit.invalidate_range(eff, bytes);
                 return;
             }
         }
-        memcpy(p, &v, bytes);
+        memcpy(p, &image, bytes);
         return;
     }
     if (!(_g.cr0 & kCr0Pg) && _state.direct_ram) {
@@ -374,7 +373,7 @@ void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
             uint8_t* const dst = _state.direct_ram + va;
             const bool spans_page = bytes > 1 && (va >> JitState::kPageShift) != ((end - 1u) >> JitState::kPageShift);
             if (!_jit.code_page(va) && (!spans_page || !_jit.code_page(end - 1u))) {
-                memcpy(dst, &v, bytes);
+                memcpy(dst, &image, bytes);
                 return;
             }
         }
@@ -386,7 +385,7 @@ void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
             const uint32_t tag = va32 & ~static_cast<uint32_t>(kPageBytes - 1u);
             const JitState::Line& l = _state.tlb[_supervisor ? 0u : _cpl][JitState::line_index(va32)];
             if (l.store == tag) {
-                memcpy(reinterpret_cast<uint8_t*>(l.host + va32), &v, bytes);
+                memcpy(reinterpret_cast<uint8_t*>(l.host + va32), &image, bytes);
                 return;
             }
         } else if (_mode == 8 && sizeof(uintptr_t) == 8) {
@@ -394,7 +393,7 @@ void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
                 const uint64_t tag = va & ~(kPageBytes - 1u);
                 const JitState::Line64& l = _state.tlb64[_supervisor ? 0u : _cpl][JitState::line64_index(va)];
                 if (l.store == tag) {
-                    memcpy(reinterpret_cast<uint8_t*>(l.host + static_cast<uintptr_t>(va)), &v, bytes);
+                    memcpy(reinterpret_cast<uint8_t*>(l.host + static_cast<uintptr_t>(va)), &image, bytes);
                     return;
                 }
             }
@@ -417,7 +416,7 @@ void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
                 done += n;
                 continue;
             }
-            const uint8_t* const src = reinterpret_cast<const uint8_t*>(&v) + done;
+            const uint8_t* const src = reinterpret_cast<const uint8_t*>(&image) + done;
             if (!_jit.code_page(p->gpa)) {
                 memcpy(p->host + at, src, n);
             } else if (memcmp(p->host + at, src, n) != 0) {
@@ -653,9 +652,7 @@ Interpreter::Cached* Interpreter::fetch() {
     bool same = c.va == va && c.mode == _mode && c.insn.len <= n;
     if (same) {
         if (c.insn.len <= 8 && n >= 8) {
-            uint64_t a = 0, b = 0;
-            memcpy(&a, c.bytes, 8);
-            memcpy(&b, code, 8);
+            const uint64_t a = abi::rd_le64(c.bytes), b = abi::rd_le64(code);
             const uint64_t mask = c.insn.len == 8 ? ~0ull : (1ull << (c.insn.len * 8u)) - 1u;
             same = ((a ^ b) & mask) == 0;
         } else {

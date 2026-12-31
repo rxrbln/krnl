@@ -4,6 +4,7 @@
 
 #include "machine.h"
 
+#include "abi/endian.h"
 #include "hw/kvm_para.h"
 #include "hw/x86_cpuid.h"
 #include "hw/x86_regs.h"
@@ -92,8 +93,8 @@ static void fill_cpuid(const Vm& vm, const Machine& machine, uint32_t cpu_index,
             a = machine.tsc_khz();
         } else if (leaf == kLeafKvmBase && apic) { // Linux takes the x2APIC of hypervisors it knows
             a = kLeafKvmFeatures;
-            const char name[13] = "KVMKVMKVM\0\0";
-            memcpy(&b, name, 4), memcpy(&c, name + 4, 4), memcpy(&d, name + 8, 4);
+            static constexpr uint8_t name[13] = "KVMKVMKVM\0\0";
+            b = abi::rd_le32(name), c = abi::rd_le32(name + 4), d = abi::rd_le32(name + 8);
         } else if (leaf == kLeafKvmFeatures && apic) {
             a = kKvmNopIoDelay | kKvmClock2 | kKvmClockStable | (vm.irqchip() ? (kKvmPvUnhalt | kKvmPvSendIpi) : 0u);
         }
@@ -121,9 +122,9 @@ static void fill_cpuid(const Vm& vm, const Machine& machine, uint32_t cpu_index,
                 ext1_edx::kPge | ext1_edx::kCmov | ext1_edx::kPat | ext1_edx::kPse36 | ext1_edx::kNx | ext1_edx::kMmx | ext1_edx::kFxsr |
                 ext1_edx::kLm;
         } else if (leaf >= kLeafBrand0 && leaf <= kLeafBrand2) {
-            static const char kBrand[48] = "vrtl x86-64 Virtual CPU";
-            const char* const p = kBrand + (leaf - kLeafBrand0) * kBrandChunkBytes;
-            memcpy(&a, p, 4), memcpy(&b, p + 4, 4), memcpy(&c, p + 8, 4), memcpy(&d, p + 12, 4);
+            static constexpr uint8_t kBrand[48] = "vrtl x86-64 Virtual CPU";
+            const uint8_t* const p = kBrand + (leaf - kLeafBrand0) * kBrandChunkBytes;
+            a = abi::rd_le32(p), b = abi::rd_le32(p + 4), c = abi::rd_le32(p + 8), d = abi::rd_le32(p + 12);
         } else if (leaf == kLeafExtPower) {
             d = ext7_edx::kInvariantTsc;
         } else if (leaf == kLeafExtAddrSizes) {

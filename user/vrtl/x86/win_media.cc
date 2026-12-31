@@ -30,11 +30,7 @@ struct Args {
     uint32_t ptr() { return far_va(w, dword()); }
 };
 
-uint32_t le32(const uint8_t* p) {
-    uint32_t n;
-    memcpy(&n, p, 4);
-    return n;
-}
+uint32_t le32(const uint8_t* p) { return Vm::load<uint32_t>(p); }
 
 constexpr uint32_t kRiff = 0x46464952, kList = 0x5453494c, kWave = 0x45564157;
 constexpr uint16_t kOpen = 0x803, kClose = 0x804, kPlay = 0x806, kSeek = 0x807, kStop = 0x808, kPause = 0x809,

@@ -35,6 +35,9 @@ inline uint32_t f2u(float f) {
     return u;
 }
 
+// libGL reads numbers in the byte order of the host: arrays of the guest become calls there (gl_element), without buffer objects
+constexpr bool kGlSwap = abi::is_big_endian();
+
 inline float farg(const Win& w, const abi::x86::VmRegs& regs, uint32_t slot) {
     return u2f(w.arg(regs, slot));
 }
@@ -303,6 +306,10 @@ bool Win::ensure_gl_context(uint32_t w, uint32_t h) {
     for (auto& a : _gl_tex_arrays) a = GlArrayState{};
     if (!g_gl_state.ring) g_gl_state.ring = new GlCmdRing();
     else g_gl_state.ring->pos = 0u;
+    if (kGlSwap) {
+        glPixelStorei(GL_UNPACK_SWAP_BYTES, 1);
+        glPixelStorei(GL_PACK_SWAP_BYTES, 1);
+    }
     glViewport(0, 0, static_cast<GLsizei>(_gl_width), static_cast<GLsizei>(_gl_height));
     fprintf(stderr, "vrtl[win:gl]: driver=%s %ux%u hw3d=%u depth=%u\n",
             glGetDriverName(), _gl_width, _gl_height,
@@ -360,7 +367,7 @@ void Win::present_ddraw_via_gl(const uint32_t* argb_pixels, uint32_t w, uint32_t
     uint32_t* const rgba = _gl_2d_rgba.data();
     for (size_t i = 0; i < npix; ++i) {
         const uint32_t p = argb_pixels[i]; // 0xAARRGGBB -> GL_RGBA (R,G,B,A in memory = 0xAABBGGRR)
-        rgba[i] = 0xFF000000u | ((p & 0x00FF0000u) >> 16) | (p & 0x0000FF00u) | ((p & 0x000000FFu) << 16);
+        rgba[i] = Vm::little(0xFF000000u | ((p & 0x00FF0000u) >> 16) | (p & 0x0000FF00u) | ((p & 0x000000FFu) << 16));
     }
 
     glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_TEXTURE_BIT | GL_VIEWPORT_BIT);
@@ -1065,6 +1072,10 @@ uint32_t Win::gl_get_string(Machine&, abi::x86::VmRegs& regs) {
     } else if (name == GL_EXTENSIONS) {
         if (str.find("GL_ARB_multitexture") == std::string::npos) str += " GL_ARB_multitexture";
         if (str.find("GL_EXT_compiled_vertex_array") == std::string::npos) str += " GL_EXT_compiled_vertex_array";
+        constexpr const char* kBuffers = "GL_ARB_vertex_buffer_object";
+        if (const size_t at = str.find(kBuffers); kGlSwap && at != std::string::npos) str.erase(at, strlen(kBuffers));
+    } else if (kGlSwap && name == GL_VERSION) {
+        str = "1.4 krnl"; // the last one without buffer objects
     } else if (str.empty()) {
         if (name == GL_VENDOR) str = "krnl";
         else if (name == GL_RENDERER) str = _gl_active ? glGetDriverName() : "krnl libGL";
@@ -1107,7 +1118,7 @@ uint32_t Win::gl_get_integerv(Machine&, abi::x86::VmRegs& regs) {
         gl_ring_flush();
         GLint tmp[64]{};
         glGetIntegerv(pname, tmp);
-        memcpy(gptr(dst, n * 4u), tmp, n * 4u);
+        Vm::store(gptr(dst, n * 4u), tmp, n);
     }
     return 0u;
 }
@@ -1119,7 +1130,7 @@ uint32_t Win::gl_get_floatv(Machine&, abi::x86::VmRegs& regs) {
         gl_ring_flush();
         GLfloat tmp[64]{};
         glGetFloatv(pname, tmp);
-        memcpy(gptr(dst, n * 4u), tmp, n * 4u);
+        Vm::store(gptr(dst, n * 4u), tmp, n);
     }
     return 0u;
 }
@@ -1131,7 +1142,7 @@ uint32_t Win::gl_get_doublev(Machine&, abi::x86::VmRegs& regs) {
         gl_ring_flush();
         GLdouble tmp[64]{};
         glGetDoublev(pname, tmp);
-        memcpy(gptr(dst, n * 8u), tmp, n * 8u);
+        Vm::store(gptr(dst, n * 8u), tmp, n);
     }
     return 0u;
 }
@@ -1214,7 +1225,7 @@ uint32_t Win::gl_read_buffer(Machine&, abi::x86::VmRegs& regs) { if (_gl_active)
 uint32_t Win::gl_clip_plane(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 1), 32u)) {
         gl_ring_flush();
-        GLdouble eq[4]; memcpy(eq, p, 32u); glClipPlane(arg(regs, 0), eq);
+        GLdouble eq[4]; Vm::load(eq, p, 4); glClipPlane(arg(regs, 0), eq);
     }
     return 0u;
 }
@@ -1225,7 +1236,7 @@ uint32_t Win::gl_fogfv(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t n = (p == GL_FOG_COLOR) ? 4u : 1u;
     if (_gl_active) if (const uint8_t* ptr = gptr(arg(regs, 1), n * 4u)) {
         gl_ring_flush();
-        GLfloat v[4]{}; memcpy(v, ptr, n * 4u); glFogfv(p, v);
+        GLfloat v[4]{}; Vm::load(v, ptr, n); glFogfv(p, v);
     }
     return 0u;
 }
@@ -1234,7 +1245,7 @@ uint32_t Win::gl_fogiv(Machine&, abi::x86::VmRegs& regs) {
     const uint32_t n = (p == GL_FOG_COLOR) ? 4u : 1u;
     if (_gl_active) if (const uint8_t* ptr = gptr(arg(regs, 1), n * 4u)) {
         gl_ring_flush();
-        GLint v[4]{}; memcpy(v, ptr, n * 4u); glFogiv(p, v);
+        GLint v[4]{}; Vm::load(v, ptr, n); glFogiv(p, v);
     }
     return 0u;
 }
@@ -1244,28 +1255,28 @@ uint32_t Win::gl_load_identity(Machine&, abi::x86::VmRegs&) { if (_gl_active) { 
 uint32_t Win::gl_load_matrixf(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 64u)) {
         gl_ring_flush();
-        GLfloat m[16]; memcpy(m, p, 64u); glLoadMatrixf(m);
+        GLfloat m[16]; Vm::load(m, p, 16); glLoadMatrixf(m);
     }
     return 0u;
 }
 uint32_t Win::gl_load_matrixd(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 128u)) {
         gl_ring_flush();
-        GLdouble m[16]; memcpy(m, p, 128u); glLoadMatrixd(m);
+        GLdouble m[16]; Vm::load(m, p, 16); glLoadMatrixd(m);
     }
     return 0u;
 }
 uint32_t Win::gl_mult_matrixf(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 64u)) {
         gl_ring_flush();
-        GLfloat m[16]; memcpy(m, p, 64u); glMultMatrixf(m);
+        GLfloat m[16]; Vm::load(m, p, 16); glMultMatrixf(m);
     }
     return 0u;
 }
 uint32_t Win::gl_mult_matrixd(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 128u)) {
         gl_ring_flush();
-        GLdouble m[16]; memcpy(m, p, 128u); glMultMatrixd(m);
+        GLdouble m[16]; Vm::load(m, p, 16); glMultMatrixd(m);
     }
     return 0u;
 }
@@ -1339,7 +1350,7 @@ uint32_t Win::gl_vertex2d(Machine&, abi::x86::VmRegs& regs) {
 }
 uint32_t Win::gl_vertex2fv(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 8u)) {
-        uint32_t v[2]; memcpy(v, p, 8u);
+        uint32_t v[2]; Vm::load(v, p, 2);
         gl_ring().push3(GlCmdRing::kVertex2f, v[0], v[1]);
     }
     return 0u;
@@ -1364,14 +1375,14 @@ uint32_t Win::gl_vertex3d(Machine&, abi::x86::VmRegs& regs) {
 }
 uint32_t Win::gl_vertex3fv(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 12u)) {
-        uint32_t v[3]; memcpy(v, p, 12u);
+        uint32_t v[3]; Vm::load(v, p, 3);
         gl_ring().push4(GlCmdRing::kVertex3f, v[0], v[1], v[2]);
     }
     return 0u;
 }
 uint32_t Win::gl_vertex3dv(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 24u)) {
-        GLdouble v[3]; memcpy(v, p, 24u);
+        GLdouble v[3]; Vm::load(v, p, 3);
         gl_ring().push4(GlCmdRing::kVertex3f,
                         f2u(static_cast<float>(v[0])), f2u(static_cast<float>(v[1])), f2u(static_cast<float>(v[2])));
     }
@@ -1383,7 +1394,7 @@ uint32_t Win::gl_vertex4f(Machine&, abi::x86::VmRegs& regs) {
 }
 uint32_t Win::gl_vertex4fv(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 16u)) {
-        uint32_t v[4]; memcpy(v, p, 16u);
+        uint32_t v[4]; Vm::load(v, p, 4);
         gl_ring().push5(GlCmdRing::kVertex4f, v[0], v[1], v[2], v[3]);
     }
     return 0u;
@@ -1401,7 +1412,7 @@ uint32_t Win::gl_color3ub(Machine&, abi::x86::VmRegs& regs) {
 }
 uint32_t Win::gl_color3fv(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 12u)) {
-        uint32_t v[3]; memcpy(v, p, 12u);
+        uint32_t v[3]; Vm::load(v, p, 3);
         gl_ring().push4(GlCmdRing::kColor3f, v[0], v[1], v[2]);
     }
     return 0u;
@@ -1427,15 +1438,14 @@ uint32_t Win::gl_color4ub(Machine&, abi::x86::VmRegs& regs) {
 }
 uint32_t Win::gl_color4fv(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 16u)) {
-        uint32_t v[4]; memcpy(v, p, 16u);
+        uint32_t v[4]; Vm::load(v, p, 4);
         gl_ring().push5(GlCmdRing::kColor4f, v[0], v[1], v[2], v[3]);
     }
     return 0u;
 }
 uint32_t Win::gl_color4ubv(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 4u)) {
-        uint32_t c = 0u; memcpy(&c, p, 4u);
-        gl_ring().push2(GlCmdRing::kColor4ub, c);
+        gl_ring().push2(GlCmdRing::kColor4ub, Vm::load<uint32_t>(p));
     }
     return 0u;
 }
@@ -1445,7 +1455,7 @@ uint32_t Win::gl_normal3f(Machine&, abi::x86::VmRegs& regs) {
 }
 uint32_t Win::gl_normal3fv(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 12u)) {
-        uint32_t v[3]; memcpy(v, p, 12u);
+        uint32_t v[3]; Vm::load(v, p, 3);
         gl_ring().push4(GlCmdRing::kNormal3f, v[0], v[1], v[2]);
     }
     return 0u;
@@ -1473,14 +1483,14 @@ uint32_t Win::gl_texcoord2d(Machine&, abi::x86::VmRegs& regs) {
 }
 uint32_t Win::gl_texcoord2fv(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 8u)) {
-        uint32_t v[2]; memcpy(v, p, 8u);
+        uint32_t v[2]; Vm::load(v, p, 2);
         gl_ring().push3(GlCmdRing::kTexCoord2f, v[0], v[1]);
     }
     return 0u;
 }
 uint32_t Win::gl_texcoord2dv(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 0), 16u)) {
-        GLdouble v[2]; memcpy(v, p, 16u);
+        GLdouble v[2]; Vm::load(v, p, 2);
         gl_ring().push3(GlCmdRing::kTexCoord2f, f2u(static_cast<float>(v[0])), f2u(static_cast<float>(v[1])));
     }
     return 0u;
@@ -1539,7 +1549,7 @@ uint32_t Win::gl_multitexcoord2f(Machine&, abi::x86::VmRegs& regs) {
 }
 uint32_t Win::gl_multitexcoord2fv(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active) if (const uint8_t* p = gptr(arg(regs, 1), 8u)) {
-        uint32_t v[2]; memcpy(v, p, 8u);
+        uint32_t v[2]; Vm::load(v, p, 2);
         gl_ring().push4(GlCmdRing::kMultiTexCoord2f, arg(regs, 0), v[0], v[1]);
     }
     return 0u;
@@ -1624,6 +1634,30 @@ static bool gl_array_slot(GLenum cap, uint32_t& idx) {
     if (cap == GL_INDEX_ARRAY) { idx = 3u; return true; }
     if (cap == GL_EDGE_FLAG_ARRAY) { idx = 4u; return true; }
     return false;
+}
+
+// n numbers of a guest's array; integers of colors and normals (unit) stand for -1 to 1 or 0 to 1
+static void gl_fetch(const uint8_t* p, GLenum type, uint32_t n, bool unit, GLfloat* out) {
+    auto as = [&](auto zero) {
+        using T = decltype(zero);
+        for (uint32_t i = 0; i < n; ++i) {
+            const double v = static_cast<double>(Vm::load<T>(p + i * sizeof(T)));
+            if constexpr (std::is_integral_v<T>) {
+                const double most = static_cast<double>((uint64_t{1} << (8u * sizeof(T))) - 1u);
+                out[i] = static_cast<GLfloat>(!unit ? v : std::is_signed_v<T> ? (2.0 * v + 1.0) / most : v / most);
+            } else out[i] = static_cast<GLfloat>(v);
+        }
+    };
+    switch (type) {
+    case GL_BYTE: return as(int8_t{});
+    case GL_UNSIGNED_BYTE: return as(uint8_t{});
+    case GL_SHORT: return as(int16_t{});
+    case GL_UNSIGNED_SHORT: return as(uint16_t{});
+    case GL_INT: return as(int32_t{});
+    case GL_UNSIGNED_INT: return as(uint32_t{});
+    case GL_FLOAT: return as(float{});
+    case GL_DOUBLE: return as(double{});
+    }
 }
 
 static bool gl_valid_vtx_type(GLenum ty) {
@@ -2082,6 +2116,34 @@ uint32_t Win::gl_texcoord_pointer(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active) { gl_ring_flush(); glTexCoordPointer(static_cast<GLint>(sz), ty, static_cast<GLsizei>(st), ptr); }
     return 0u;
 }
+void Win::gl_element(uint32_t at) const {
+    auto fetch = [&](const GlArrayState& a, bool unit, GLfloat* v) {
+        const uint32_t step = a.stride ? a.stride : a.size * gl_type_bytes(a.type);
+        gl_fetch(_base + a.va + size_t{at} * step, a.type, a.size, unit, v);
+    };
+    for (uint32_t u = 0; u < 8u; ++u) {
+        if (!(_gl_tex_array_enabled & (1u << u))) continue;
+        GLfloat v[4]{0, 0, 0, 1};
+        fetch(_gl_tex_arrays[u], false, v);
+        glMultiTexCoord4f(GL_TEXTURE0 + u, v[0], v[1], v[2], v[3]);
+    }
+    if (_gl_array_enabled & 2u) {
+        GLfloat v[4]{0, 0, 0, 1};
+        fetch(_gl_arrays[1], true, v);
+        glColor4f(v[0], v[1], v[2], v[3]);
+    }
+    if (_gl_array_enabled & 4u) {
+        GLfloat v[3]{};
+        fetch(_gl_arrays[2], true, v);
+        glNormal3f(v[0], v[1], v[2]);
+    }
+    if (const GlArrayState& edge = _gl_arrays[4]; _gl_array_enabled & 16u) glEdgeFlag(_base[edge.va + size_t{at} * (edge.stride ? edge.stride : 1u)]);
+    if (_gl_array_enabled & 1u) {
+        GLfloat v[4]{0, 0, 0, 1};
+        fetch(_gl_arrays[0], false, v);
+        glVertex4f(v[0], v[1], v[2], v[3]);
+    }
+}
 uint32_t Win::gl_draw_arrays(Machine&, abi::x86::VmRegs& regs) {
     if (!_gl_active) return 0u;
     const GLint first = static_cast<GLint>(arg(regs, 1));
@@ -2104,7 +2166,11 @@ uint32_t Win::gl_draw_arrays(Machine&, abi::x86::VmRegs& regs) {
         if ((_gl_tex_array_enabled & (1u << u)) && !check_arr(_gl_tex_arrays[u])) return 0u;
     }
     gl_ring_flush();
-    glDrawArrays(arg(regs, 0), first, count);
+    if (kGlSwap) {
+        glBegin(arg(regs, 0));
+        for (GLsizei i = 0; i < count; ++i) gl_element(static_cast<uint32_t>(first + i));
+        glEnd();
+    } else glDrawArrays(arg(regs, 0), first, count);
     return 0u;
 }
 uint32_t Win::gl_draw_elements(Machine&, abi::x86::VmRegs& regs) {
@@ -2116,23 +2182,21 @@ uint32_t Win::gl_draw_elements(Machine&, abi::x86::VmRegs& regs) {
     if (count <= 0) return 0u;
     const uint32_t itb = (type == GL_UNSIGNED_BYTE) ? 1u : (type == GL_UNSIGNED_SHORT) ? 2u : (type == GL_UNSIGNED_INT) ? 4u : 0u;
     if (!itb) return 0u;
-    const void* idx = nullptr;
+    const uint8_t* idx = nullptr;
+    auto index = [&](GLsizei i) -> uint32_t {
+        return itb == 1u ? idx[i] : itb == 2u ? Vm::load<uint16_t>(idx + size_t(i) * 2u) : Vm::load<uint32_t>(idx + size_t(i) * 4u);
+    };
     uint32_t max_idx = 0u;
     if (_gl_bound_ibo) {
-        idx = reinterpret_cast<const void*>(static_cast<uintptr_t>(idx_va));
+        idx = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(idx_va));
     } else {
         const uint64_t ibytes = static_cast<uint64_t>(count) * itb;
         if (ibytes > _arena_size) return 0u;
-        const uint8_t* ip = gptr(idx_va, static_cast<uint32_t>(ibytes));
-        if (!ip) return 0u;
-        idx = ip;
+        idx = gptr(idx_va, static_cast<uint32_t>(ibytes));
+        if (!idx) return 0u;
         if (_gl_array_enabled || _gl_tex_array_enabled) {
             for (GLsizei i = 0; i < count; ++i) {
-                uint32_t v = 0u;
-                if (itb == 1u) v = ip[i];
-                else if (itb == 2u) { uint16_t u = 0; memcpy(&u, ip + static_cast<size_t>(i) * 2u, 2u); v = u; }
-                else memcpy(&v, ip + static_cast<size_t>(i) * 4u, 4u);
-                if (v > max_idx) max_idx = v;
+                if (const uint32_t v = index(i); v > max_idx) max_idx = v;
             }
         }
     }
@@ -2162,7 +2226,11 @@ uint32_t Win::gl_draw_elements(Machine&, abi::x86::VmRegs& regs) {
         }
     }
     gl_ring_flush();
-    glDrawElements(mode, count, type, idx);
+    if (kGlSwap) {
+        glBegin(mode);
+        for (GLsizei i = 0; i < count; ++i) gl_element(index(i));
+        glEnd();
+    } else glDrawElements(mode, count, type, idx);
     return 0u;
 }
 uint32_t Win::gl_array_element(Machine&, abi::x86::VmRegs& regs) {
@@ -2185,7 +2253,8 @@ uint32_t Win::gl_array_element(Machine&, abi::x86::VmRegs& regs) {
         if ((_gl_tex_array_enabled & (1u << u)) && !check_arr(_gl_tex_arrays[u])) return 0u;
     }
     gl_ring_flush();
-    glArrayElement(idx);
+    if (kGlSwap) gl_element(static_cast<uint32_t>(idx));
+    else glArrayElement(idx);
     return 0u;
 }
 uint32_t Win::gl_lock_arrays_ext(Machine&, abi::x86::VmRegs& regs) {
@@ -2201,7 +2270,7 @@ uint32_t Win::gl_gen_buffers(Machine&, abi::x86::VmRegs& regs) {
         gl_ring_flush();
         std::vector<GLuint> ids(static_cast<size_t>(n));
         glGenBuffers(n, ids.data());
-        memcpy(gptr(dst, static_cast<uint32_t>(n) * 4u), ids.data(), static_cast<size_t>(n) * 4u);
+        Vm::store(gptr(dst, static_cast<uint32_t>(n) * 4u), ids.data(), ids.size());
     }
     return 0u;
 }
@@ -2211,7 +2280,7 @@ uint32_t Win::gl_delete_buffers(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active && n > 0 && n <= 4096 && src && gptr(src, static_cast<uint32_t>(n) * 4u)) {
         gl_ring_flush();
         std::vector<GLuint> ids(static_cast<size_t>(n));
-        memcpy(ids.data(), gptr(src, static_cast<uint32_t>(n) * 4u), static_cast<size_t>(n) * 4u);
+        Vm::load(ids.data(), gptr(src, static_cast<uint32_t>(n) * 4u), ids.size());
         glDeleteBuffers(n, ids.data());
     }
     return 0u;
@@ -2252,7 +2321,7 @@ uint32_t Win::gl_lighti(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) { gl
 uint32_t Win::gl_lightfv(Machine&, abi::x86::VmRegs& regs) {
     const GLenum p = arg(regs, 1);
     const uint32_t n = (p == GL_SPOT_DIRECTION) ? 3u : ((p == GL_AMBIENT || p == GL_DIFFUSE || p == GL_SPECULAR || p == GL_POSITION) ? 4u : 1u);
-    if (_gl_active) if (const uint8_t* ptr = gptr(arg(regs, 2), n * 4u)) { gl_ring_flush(); GLfloat v[4]{}; memcpy(v, ptr, n * 4u); glLightfv(arg(regs, 0), p, v); }
+    if (_gl_active) if (const uint8_t* ptr = gptr(arg(regs, 2), n * 4u)) { gl_ring_flush(); GLfloat v[4]{}; Vm::load(v, ptr, n); glLightfv(arg(regs, 0), p, v); }
     return 0u;
 }
 uint32_t Win::gl_light_modelf(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) { gl_ring_flush(); glLightModelf(arg(regs, 0), farg(*this, regs, 1)); } return 0u; }
@@ -2260,7 +2329,7 @@ uint32_t Win::gl_light_modeli(Machine&, abi::x86::VmRegs& regs) { if (_gl_active
 uint32_t Win::gl_light_modelfv(Machine&, abi::x86::VmRegs& regs) {
     const GLenum p = arg(regs, 0);
     const uint32_t n = (p == GL_LIGHT_MODEL_AMBIENT) ? 4u : 1u;
-    if (_gl_active) if (const uint8_t* ptr = gptr(arg(regs, 1), n * 4u)) { gl_ring_flush(); GLfloat v[4]{}; memcpy(v, ptr, n * 4u); glLightModelfv(p, v); }
+    if (_gl_active) if (const uint8_t* ptr = gptr(arg(regs, 1), n * 4u)) { gl_ring_flush(); GLfloat v[4]{}; Vm::load(v, ptr, n); glLightModelfv(p, v); }
     return 0u;
 }
 uint32_t Win::gl_materialf(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) { gl_ring_flush(); glMaterialf(arg(regs, 0), arg(regs, 1), farg(*this, regs, 2)); } return 0u; }
@@ -2268,7 +2337,7 @@ uint32_t Win::gl_materiali(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) {
 uint32_t Win::gl_materialfv(Machine&, abi::x86::VmRegs& regs) {
     const GLenum p = arg(regs, 1);
     const uint32_t n = (p == GL_SHININESS) ? 1u : 4u;
-    if (_gl_active) if (const uint8_t* ptr = gptr(arg(regs, 2), n * 4u)) { gl_ring_flush(); GLfloat v[4]{}; memcpy(v, ptr, n * 4u); glMaterialfv(arg(regs, 0), p, v); }
+    if (_gl_active) if (const uint8_t* ptr = gptr(arg(regs, 2), n * 4u)) { gl_ring_flush(); GLfloat v[4]{}; Vm::load(v, ptr, n); glMaterialfv(arg(regs, 0), p, v); }
     return 0u;
 }
 uint32_t Win::gl_color_material(Machine&, abi::x86::VmRegs& regs) { if (_gl_active) { gl_ring_flush(); glColorMaterial(arg(regs, 0), arg(regs, 1)); } return 0u; }
@@ -2280,7 +2349,7 @@ uint32_t Win::gl_gen_textures(Machine&, abi::x86::VmRegs& regs) {
         gl_ring_flush();
         std::vector<GLuint> ids(static_cast<size_t>(n));
         glGenTextures(n, ids.data());
-        memcpy(gptr(dst, static_cast<uint32_t>(n) * 4u), ids.data(), static_cast<size_t>(n) * 4u);
+        Vm::store(gptr(dst, static_cast<uint32_t>(n) * 4u), ids.data(), ids.size());
     }
     return 0u;
 }
@@ -2290,7 +2359,7 @@ uint32_t Win::gl_delete_textures(Machine&, abi::x86::VmRegs& regs) {
     if (_gl_active && n > 0 && n <= 8192 && src && gptr(src, static_cast<uint32_t>(n) * 4u)) {
         gl_ring_flush();
         std::vector<GLuint> ids(static_cast<size_t>(n));
-        memcpy(ids.data(), gptr(src, static_cast<uint32_t>(n) * 4u), static_cast<size_t>(n) * 4u);
+        Vm::load(ids.data(), gptr(src, static_cast<uint32_t>(n) * 4u), ids.size());
         glDeleteTextures(n, ids.data());
     }
     return 0u;
@@ -2369,7 +2438,7 @@ uint32_t Win::gl_tex_parameterf(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::gl_tex_parameterfv(Machine&, abi::x86::VmRegs& regs) {
     const GLenum p = arg(regs, 1);
     const uint32_t n = (p == GL_TEXTURE_BORDER_COLOR) ? 4u : 1u;
-    if (_gl_active) if (const uint8_t* ptr = gptr(arg(regs, 2), n * 4u)) { gl_ring_flush(); GLfloat v[4]{}; memcpy(v, ptr, n * 4u); glTexParameterfv(arg(regs, 0), p, v); }
+    if (_gl_active) if (const uint8_t* ptr = gptr(arg(regs, 2), n * 4u)) { gl_ring_flush(); GLfloat v[4]{}; Vm::load(v, ptr, n); glTexParameterfv(arg(regs, 0), p, v); }
     return 0u;
 }
 uint32_t Win::gl_tex_envi(Machine&, abi::x86::VmRegs& regs) {
@@ -2383,7 +2452,7 @@ uint32_t Win::gl_tex_envf(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::gl_tex_envfv(Machine&, abi::x86::VmRegs& regs) {
     const GLenum p = arg(regs, 1);
     const uint32_t n = (p == GL_TEXTURE_ENV_COLOR) ? 4u : 1u;
-    if (_gl_active) if (const uint8_t* ptr = gptr(arg(regs, 2), n * 4u)) { gl_ring_flush(); GLfloat v[4]{}; memcpy(v, ptr, n * 4u); glTexEnvfv(arg(regs, 0), p, v); }
+    if (_gl_active) if (const uint8_t* ptr = gptr(arg(regs, 2), n * 4u)) { gl_ring_flush(); GLfloat v[4]{}; Vm::load(v, ptr, n); glTexEnvfv(arg(regs, 0), p, v); }
     return 0u;
 }
 uint32_t Win::gl_pixel_storef(Machine&, abi::x86::VmRegs& regs) {
@@ -2398,6 +2467,7 @@ uint32_t Win::gl_pixel_storei(Machine&, abi::x86::VmRegs& regs) {
 
 // Keep both entry points in sync with the bounds checks on guest image transfers.
 uint32_t Win::gl_pixel_store(uint32_t pname, int32_t param) {
+    if (pname == GL_UNPACK_SWAP_BYTES || pname == GL_PACK_SWAP_BYTES) param = (param != 0) != kGlSwap;
     if (pname == 0x806Bu /* GL_PACK_SKIP_IMAGES */ || pname == 0x806Cu /* GL_PACK_IMAGE_HEIGHT */ ||
         pname == 0x806Du /* GL_UNPACK_SKIP_IMAGES */ || pname == 0x806Eu /* GL_UNPACK_IMAGE_HEIGHT */) {
         return 0u;

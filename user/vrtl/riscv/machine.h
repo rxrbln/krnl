@@ -11,7 +11,7 @@
 #include <memory>
 #include <vector>
 
-namespace vrtl {
+namespace vrtl::riscv {
 
 class Machine final : public Board {
 public:
@@ -46,4 +46,4 @@ private:
     uint32_t _rtc_high = 0;
 };
 
-} // namespace vrtl
+} // namespace vrtl::riscv

@@ -8,6 +8,7 @@
 #include "options.h"
 #include "virtio_console.h"
 #include "vm.h"
+#include "../x86/program.h"
 
 #include "hw/ia64_vti.h"
 #include "libc/signal.h"
@@ -22,7 +23,8 @@ namespace {
 int usage(FILE* to) {
     fputs("usage: vrtl [OPTIONS] --kernel FILE\n"
           "       vrtl [OPTIONS] PROGRAM [ARGS]\n"
-          "Runs an IA-64 kernel (ELF or flat image) or a Linux IA-64 user ELF natively via Intel VT-i.\n"
+          "Runs an IA-64 kernel (ELF or flat image) or a Linux IA-64 user ELF natively via Intel VT-i,\n"
+          "or an x86 program.\n"
           "Ctrl-A x ends it.\n"
           "  -m, --memory MIB                guest memory size (default 512)\n"
           "  -L, --sysroot DIR               sysroot prefix for dynamically linked Linux ELFs\n"
@@ -42,6 +44,7 @@ int usage(FILE* to) {
           "      --console serial|virtio     console device (default serial)\n"
           "  -h, --help\n",
           to);
+    fputs(kProgramUsage, to);
     return to == stdout ? 0 : 2;
 }
 
@@ -51,7 +54,7 @@ constexpr option kOptions[] = {
     {"disk", required_argument, nullptr, 'd'},   {"share", required_argument, nullptr, 0},    {"9p", required_argument, nullptr, 0},
     {"net", required_argument, nullptr, 0},      {"mac", required_argument, nullptr, 0},      {"dns", required_argument, nullptr, 0},
     {"publish", required_argument, nullptr, 'p'}, {"vsock", required_argument, nullptr, 0},   {"sound", required_argument, nullptr, 0},
-    {"console", required_argument, nullptr, 0},   {"sysroot", required_argument, nullptr, 'L'},
+    {"console", required_argument, nullptr, 0},
     {nullptr, 0, nullptr, 0},
 };
 
@@ -144,31 +147,34 @@ int run_linux_ia64(Vm& vm, const char* path, int argc, char* const* argv, const 
 extern "C" int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
     constexpr unsigned long kMinMib = 16, kMaxMib = ia64::Machine::kMaxMib, kMaxCpus = 16;
-    const char *kernel = nullptr, *append = "", *initrd = nullptr, *sysroot = nullptr;
+    const char *kernel = nullptr, *append = "", *initrd = nullptr;
     GuestSpec spec;
+    Program program;
     unsigned long mib = 256, cpus = 1;
     const char *name = nullptr, *value = nullptr;
-    for (int got; (got = next_option(argc, argv, kOptions, name, value)) != 0;) {
+    for (int got; (got = next_option(argc, argv, kOptions, name, value, kProgramOptions)) != 0;) {
         if (got < 0) return 2;
         auto is = [&name](const char* option) { return !strcmp(name, option); };
         if (is("help")) return usage(stdout);
         if (is("kernel")) kernel = value;
+        else if (is("memory") && parse_number(name, value, kMinMib, kMaxMib, mib)) program.mib = mib;
         else if (is("append")) append = value;
         else if (is("initrd")) initrd = value;
-        else if (is("sysroot")) sysroot = value;
-        else if (spec.parse(name, value) || (is("memory") && parse_number(name, value, kMinMib, kMaxMib, mib)) ||
+        else if (program.parse(name, value) || spec.parse(name, value) ||
                  (is("smp") && parse_number(name, value, 1, kMaxCpus, cpus))) continue;
         else return bad_option(name, value), 2;
     }
-    if (kernel ? optind != argc : optind >= argc) return usage(stderr);
+    if (kernel ? optind != argc : optind >= argc && !program.boot) return usage(stderr);
     if (!spec.net.valid()) return fputs("vrtl: the options of the network do not fit together\n", stderr), 2;
 
     Vm vm;
     if (!kernel) {
-        if (LinuxAbi::probe_elf(argv[optind]) != LinuxArch::kIa64)
-            return fprintf(stderr, "vrtl: %s: not an IA-64 Linux ELF\n", argv[optind]), 1;
+        if (program.boot || LinuxAbi::probe_elf(argv[optind]) != LinuxArch::kIa64) {
+            Console console;
+            return program.run(vm, console, spec, argc - optind, argv + optind);
+        }
         if (!vm.create(static_cast<uint64_t>(mib) << 20, false, 0)) return 1;
-        return run_linux_ia64(vm, argv[optind], argc - optind, argv + optind, sysroot);
+        return run_linux_ia64(vm, argv[optind], argc - optind, argv + optind, program.sysroot);
     }
 
     Console console;

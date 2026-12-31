@@ -5,6 +5,7 @@
 #include "dos.h"
 #include "dos_data.h"
 
+#include "abi/endian.h"
 #include "libc/dirent.h"
 #include "libc/errno.h"
 #include "libc/fcntl.h"

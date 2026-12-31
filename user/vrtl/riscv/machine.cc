@@ -8,7 +8,7 @@
 #include "libc/string.h"
 #include "libc/time.h"
 
-namespace vrtl {
+namespace vrtl::riscv {
 
 namespace {
 
@@ -178,4 +178,4 @@ uint64_t Machine::device(uint64_t gpa, bool write, uint32_t bytes, uint64_t v) {
     return pci_io(gpa, kEcam, kPorts, write, bytes, word);
 }
 
-} // namespace vrtl
+} // namespace vrtl::riscv

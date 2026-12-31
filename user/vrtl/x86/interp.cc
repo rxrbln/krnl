@@ -4,6 +4,7 @@
 
 #include "interp.h"
 
+#include "abi/endian.h"
 #include "clock.h"
 #include "libc/string.h"
 #include "machine.h"
@@ -728,7 +729,7 @@ uint32_t Interpreter::ram_run(const Insn& in, bool from, uint32_t most) {
         } else if (in.size == 2) {
             const uint16_t v16 = static_cast<uint16_t>(val);
             if ((v16 & 0xFFu) == (v16 >> 8)) memset(dst, static_cast<int>(v16 & 0xFFu), bytes);
-            else for (uint32_t i = 0; i < n; ++i) memcpy(dst + i * 2u, &v16, 2);
+            else for (uint32_t i = 0; i < n; ++i) abi::wr_le16(dst + i * 2u, v16);
         } else if (in.size == 4) {
             const uint32_t v32 = static_cast<uint32_t>(val);
             if (v32 == (v32 & 0xFFu) * 0x01010101u) {
@@ -736,11 +737,11 @@ uint32_t Interpreter::ram_run(const Insn& in, bool from, uint32_t most) {
             } else {
                 const uint64_t v64 = (uint64_t{v32} << 32) | v32;
                 uint32_t i = 0;
-                for (; i + 1u < n; i += 2u) memcpy(dst + i * 4u, &v64, 8);
-                if (i < n) memcpy(dst + i * 4u, &v32, 4);
+                for (; i + 1u < n; i += 2u) abi::wr_le64(dst + i * 4u, v64);
+                if (i < n) abi::wr_le32(dst + i * 4u, v32);
             }
         } else {
-            for (uint32_t i = 0; i < n; ++i) memcpy(dst + i * 8u, &val, 8);
+            for (uint32_t i = 0; i < n; ++i) abi::wr_le64(dst + i * 8u, val);
         }
     }
     if (from) set_reg(kSi, in.address, true, si + bytes);
@@ -861,13 +862,13 @@ uint32_t Interpreter::ram_run_rev(const Insn& in, bool from, uint32_t most) {
         } else if (in.size == 2) {
             const uint16_t v16 = static_cast<uint16_t>(val);
             if ((v16 & 0xFFu) == (v16 >> 8)) memset(dst_lo, static_cast<int>(v16 & 0xFFu), bytes);
-            else for (uint32_t i = 0; i < n; ++i) memcpy(dst_lo + i * 2u, &v16, 2);
+            else for (uint32_t i = 0; i < n; ++i) abi::wr_le16(dst_lo + i * 2u, v16);
         } else if (in.size == 4) {
             const uint32_t v32 = static_cast<uint32_t>(val);
             if (v32 == (v32 & 0xFFu) * 0x01010101u) memset(dst_lo, static_cast<int>(v32 & 0xFFu), bytes);
-            else for (uint32_t i = 0; i < n; ++i) memcpy(dst_lo + i * 4u, &v32, 4);
+            else for (uint32_t i = 0; i < n; ++i) abi::wr_le32(dst_lo + i * 4u, v32);
         } else {
-            for (uint32_t i = 0; i < n; ++i) memcpy(dst_lo + i * 8u, &val, 8);
+            for (uint32_t i = 0; i < n; ++i) abi::wr_le64(dst_lo + i * 8u, val);
         }
     }
     if (from) set_reg(kSi, in.address, true, si - bytes);
@@ -998,12 +999,12 @@ uint32_t Interpreter::ram_scan_cmp(const Insn& in, uint32_t most, bool& finished
             uint16_t last = 0;
             if (in.rep == 0xF2) {
                 for (uint32_t i = 0; i < len; ++i) {
-                    memcpy(&last, dst + i * 2u, 2);
+                    last = abi::rd_le16(dst + i * 2u);
                     if (last == ax) { consumed = i + 1u, finished = true; break; }
                 }
             } else {
                 for (uint32_t i = 0; i < len; ++i) {
-                    memcpy(&last, dst + i * 2u, 2);
+                    last = abi::rd_le16(dst + i * 2u);
                     if (last != ax) { consumed = i + 1u, finished = true; break; }
                 }
             }
@@ -1013,15 +1014,15 @@ uint32_t Interpreter::ram_scan_cmp(const Insn& in, uint32_t most, bool& finished
             if (in.rep == 0xF3) {
                 if (memcmp(src, dst, len * 2u) != 0) {
                     for (uint32_t i = 0; i < len; ++i) {
-                        memcpy(&sa, src + i * 2u, 2), memcpy(&db, dst + i * 2u, 2);
+                        sa = abi::rd_le16(src + i * 2u), db = abi::rd_le16(dst + i * 2u);
                         if (sa != db) { consumed = i + 1u, finished = true; break; }
                     }
                 } else {
-                    memcpy(&sa, src + (len - 1u) * 2u, 2), memcpy(&db, dst + (len - 1u) * 2u, 2);
+                    sa = abi::rd_le16(src + (len - 1u) * 2u), db = abi::rd_le16(dst + (len - 1u) * 2u);
                 }
             } else {
                 for (uint32_t i = 0; i < len; ++i) {
-                    memcpy(&sa, src + i * 2u, 2), memcpy(&db, dst + i * 2u, 2);
+                    sa = abi::rd_le16(src + i * 2u), db = abi::rd_le16(dst + i * 2u);
                     if (sa == db) { consumed = i + 1u, finished = true; break; }
                 }
             }
@@ -1033,12 +1034,12 @@ uint32_t Interpreter::ram_scan_cmp(const Insn& in, uint32_t most, bool& finished
             uint32_t last = 0;
             if (in.rep == 0xF2) {
                 for (uint32_t i = 0; i < len; ++i) {
-                    memcpy(&last, dst + i * 4u, 4);
+                    last = abi::rd_le32(dst + i * 4u);
                     if (last == eax) { consumed = i + 1u, finished = true; break; }
                 }
             } else {
                 for (uint32_t i = 0; i < len; ++i) {
-                    memcpy(&last, dst + i * 4u, 4);
+                    last = abi::rd_le32(dst + i * 4u);
                     if (last != eax) { consumed = i + 1u, finished = true; break; }
                 }
             }
@@ -1048,15 +1049,15 @@ uint32_t Interpreter::ram_scan_cmp(const Insn& in, uint32_t most, bool& finished
             if (in.rep == 0xF3) {
                 if (memcmp(src, dst, len * 4u) != 0) {
                     for (uint32_t i = 0; i < len; ++i) {
-                        memcpy(&sa, src + i * 4u, 4), memcpy(&db, dst + i * 4u, 4);
+                        sa = abi::rd_le32(src + i * 4u), db = abi::rd_le32(dst + i * 4u);
                         if (sa != db) { consumed = i + 1u, finished = true; break; }
                     }
                 } else {
-                    memcpy(&sa, src + (len - 1u) * 4u, 4), memcpy(&db, dst + (len - 1u) * 4u, 4);
+                    sa = abi::rd_le32(src + (len - 1u) * 4u), db = abi::rd_le32(dst + (len - 1u) * 4u);
                 }
             } else {
                 for (uint32_t i = 0; i < len; ++i) {
-                    memcpy(&sa, src + i * 4u, 4), memcpy(&db, dst + i * 4u, 4);
+                    sa = abi::rd_le32(src + i * 4u), db = abi::rd_le32(dst + i * 4u);
                     if (sa == db) { consumed = i + 1u, finished = true; break; }
                 }
             }
@@ -1068,12 +1069,12 @@ uint32_t Interpreter::ram_scan_cmp(const Insn& in, uint32_t most, bool& finished
             uint64_t last = 0;
             if (in.rep == 0xF2) {
                 for (uint32_t i = 0; i < len; ++i) {
-                    memcpy(&last, dst + size_t{i} * 8u, 8);
+                    last = abi::rd_le64(dst + size_t{i} * 8u);
                     if (last == rax) { consumed = i + 1u, finished = true; break; }
                 }
             } else {
                 for (uint32_t i = 0; i < len; ++i) {
-                    memcpy(&last, dst + size_t{i} * 8u, 8);
+                    last = abi::rd_le64(dst + size_t{i} * 8u);
                     if (last != rax) { consumed = i + 1u, finished = true; break; }
                 }
             }
@@ -1083,15 +1084,15 @@ uint32_t Interpreter::ram_scan_cmp(const Insn& in, uint32_t most, bool& finished
             if (in.rep == 0xF3) {
                 if (memcmp(src, dst, size_t{len} * 8u) != 0) {
                     for (uint32_t i = 0; i < len; ++i) {
-                        memcpy(&sa, src + size_t{i} * 8u, 8), memcpy(&db, dst + size_t{i} * 8u, 8);
+                        sa = abi::rd_le64(src + size_t{i} * 8u), db = abi::rd_le64(dst + size_t{i} * 8u);
                         if (sa != db) { consumed = i + 1u, finished = true; break; }
                     }
                 } else {
-                    memcpy(&sa, src + size_t{len - 1u} * 8u, 8), memcpy(&db, dst + size_t{len - 1u} * 8u, 8);
+                    sa = abi::rd_le64(src + size_t{len - 1u} * 8u), db = abi::rd_le64(dst + size_t{len - 1u} * 8u);
                 }
             } else {
                 for (uint32_t i = 0; i < len; ++i) {
-                    memcpy(&sa, src + size_t{i} * 8u, 8), memcpy(&db, dst + size_t{i} * 8u, 8);
+                    sa = abi::rd_le64(src + size_t{i} * 8u), db = abi::rd_le64(dst + size_t{i} * 8u);
                     if (sa == db) { consumed = i + 1u, finished = true; break; }
                 }
             }

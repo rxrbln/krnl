@@ -46,6 +46,27 @@ constexpr uint16_t be16_to_cpu(uint16_t v) { return cpu_to_be16(v); }
 constexpr uint32_t be32_to_cpu(uint32_t v) { return cpu_to_be32(v); }
 constexpr uint64_t be64_to_cpu(uint64_t v) { return cpu_to_be64(v); }
 
+constexpr uint8_t cpu_to_le(uint8_t v) { return v; }
+constexpr uint16_t cpu_to_le(uint16_t v) { return cpu_to_le16(v); }
+constexpr uint32_t cpu_to_le(uint32_t v) { return cpu_to_le32(v); }
+constexpr uint64_t cpu_to_le(uint64_t v) { return cpu_to_le64(v); }
+
+// An unsigned field of a structure in little-endian memory, at any address
+template <class T> class [[gnu::packed]] Le {
+public:
+    Le() = default;
+    constexpr Le(T v) : _raw(cpu_to_le(v)) {}
+    constexpr operator T() const { return cpu_to_le(_raw); }
+    Le& operator+=(T v) { return *this = static_cast<T>(*this + v); }
+    Le& operator-=(T v) { return *this = static_cast<T>(*this - v); }
+    Le& operator|=(T v) { return *this = static_cast<T>(*this | v); }
+    Le& operator&=(T v) { return *this = static_cast<T>(*this & v); }
+
+private:
+    T _raw;
+};
+static_assert(sizeof(Le<uint32_t>) == 4 && alignof(Le<uint32_t>) == 1);
+
 // Unaligned byte-pointer little-endian integer accessors.
 inline uint16_t rd_le16(const uint8_t* p) {
     return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);

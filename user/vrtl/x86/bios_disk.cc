@@ -7,6 +7,7 @@
 #include "dos.h"
 
 #include "hw/x86_regs.h"
+#include "abi/endian.h"
 #include "libc/errno.h"
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
@@ -217,8 +218,8 @@ void Bios::disk() {
     case 0x42: case 0x43: case 0x44: {
         struct [[gnu::packed]] Packet {
             uint8_t size, reserved;
-            uint16_t count, offset, segment;
-            uint64_t sector;
+            abi::Le<uint16_t> count, offset, segment;
+            abi::Le<uint64_t> sector;
         };
         const uint32_t at = linear(g.ds.selector, g.rsi);
         Packet p = _vm.get<Packet>(at);
@@ -230,10 +231,10 @@ void Bios::disk() {
     }
     case 0x48: {
         struct [[gnu::packed]] Parameters {
-            uint16_t size, flags;
-            uint32_t cylinders, heads, per_track;
-            uint64_t sectors;
-            uint16_t sector_bytes;
+            abi::Le<uint16_t> size, flags;
+            abi::Le<uint32_t> cylinders, heads, per_track;
+            abi::Le<uint64_t> sectors;
+            abi::Le<uint16_t> sector_bytes;
         };
         const Parameters p{sizeof(Parameters), 2, cylinders, d.heads, spt, d.sectors, kSector}; // 2: the geometry is valid
         if (_vm.get<uint16_t>(linear(g.ds.selector, g.rsi)) < sizeof(p) || !_vm.put(linear(g.ds.selector, g.rsi), p)) return finish(kBadCommand);

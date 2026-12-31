@@ -16,8 +16,8 @@ namespace vrtl {
 
 namespace {
 
-uint16_t get16(const uint8_t* p) { uint16_t v = 0; memcpy(&v, p, 2); return v; }
-uint32_t get32(const uint8_t* p) { uint32_t v = 0; memcpy(&v, p, 4); return v; }
+uint16_t get16(const uint8_t* p) { return Vm::load<uint16_t>(p); }
+uint32_t get32(const uint8_t* p) { return Vm::load<uint32_t>(p); }
 
 int dup_cloexec(int fd) {
     if (fd < 0) return -1;

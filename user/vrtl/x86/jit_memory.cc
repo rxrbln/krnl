@@ -212,9 +212,37 @@ Value Lowering::access(Seg seg, Value offset, uint32_t bytes, bool write, Block*
     return _b.op(::Op::Add, _b.load(sizeof(uintptr_t), _b.at(line, offsetof(JitState::Line, host))), va);
 }
 
+// emit(any) makes the access, on a strict host twice: for an address that fits and with `any` for others
+template <typename Emit> Value Lowering::at_any(uint32_t bytes, Value at, bool strict, Emit emit) {
+    if (!strict || bytes == 1) return emit(false);
+    if (at->op == ::Op::Add && at->args[0] == _direct_ram && at->args[1]->op == ::Op::Const) return emit((at->args[1]->imm & (bytes - 1u)) != 0);
+    Block *const fits = _b.block(), *const odd = _b.block(), *const join = _b.block();
+    _b.br(is(::Op::Eq, _b.op(::Op::And, at, _b.c(bytes - 1u)), _b.c(0)), fits, odd, RirBuilder::kAlways);
+    _b.bb = fits;
+    const Value a = emit(false);
+    _b.br(join);
+    _b.bb = odd;
+    const Value b = emit(true);
+    _b.br(join);
+    _b.bb = join;
+    if (!a) return nullptr;
+    const Value v = _b.f->newInst(::Op::Phi, a->ty, join);
+    addArg(v, a), addArg(v, b);
+    return _b.add(v);
+}
+
+Value Lowering::guest_load(uint32_t bytes, Value at) {
+    return at_any(bytes, at, _strict & kStrictWords, [&](bool any) { return swapped(_b.load(bytes, at, any), bytes); });
+}
+
+void Lowering::guest_store(uint32_t bytes, Value at, Value v) {
+    v = swapped(v, bytes);
+    at_any(bytes, at, _strict & kStrictWords, [&](bool any) { return _b.store(bytes, at, v, any), nullptr; });
+}
+
 Value Lowering::load(Seg seg, Value offset, uint32_t bytes) {
     auto emit_ld = [&](Value addr, Block* trap_bb) {
-        return _use_traps ? _b.load_trap(bytes, addr, trap_bb) : _b.load(bytes, addr);
+        return _use_traps ? swapped(_b.load_trap(bytes, addr, trap_bb), bytes) : guest_load(bytes, addr);
     };
     if (!(_shape.direct & 3u) || ((_shape.direct & 3u) == 3u && !_region.no_bail)) {
         Block* const rbb = retry();
@@ -235,7 +263,7 @@ Value Lowering::load(Seg seg, Value offset, uint32_t bytes) {
 void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
     invalidate_cw_mem();
     auto emit_st = [&](Value addr, Block* trap_bb) {
-        _use_traps ? _b.store_trap(bytes, addr, v, trap_bb) : _b.store(bytes, addr, v);
+        _use_traps ? _b.store_trap(bytes, addr, swapped(v, bytes), trap_bb) : guest_store(bytes, addr, v);
     };
     const bool bail = !(_shape.direct & 3u) || ((_shape.direct & 3u) == 3u && !_region.no_bail);
     const bool cs_ro_write = seg == kCs && (_shape.flat >> kCs & 1u) && !(_shape.direct & 16u);
@@ -298,10 +326,33 @@ void Lowering::store(Seg seg, Value offset, uint32_t bytes, Value v) {
     _b.bb = join;
 }
 
+Value Lowering::f64_of(Value lo, Value hi) {
+    constexpr uint32_t kHigh = abi::is_big_endian() ? 0 : 4;
+    const Value slot = _x87_tmp_slot ? _x87_tmp_slot : _b.slot(8, 8);
+    _b.store(4, _b.at(slot, 4u - kHigh), lo);
+    _b.store(4, _b.at(slot, kHigh), hi);
+    return _b.fload(8, slot);
+}
+
+Value Lowering::guest_fload(uint32_t bytes, Value at) {
+    if (!abi::is_big_endian()) return at_any(bytes, at, _strict & kStrictFloats, [&](bool any) { return _b.fload(bytes, at, any); });
+    if (bytes == 8 && !_b.wide) return f64_of(guest_load(4, at), guest_load(4, _b.at(at, 4)));
+    return _b.bitcast(bytes == 8 ? IT_F64 : IT_F32, guest_load(bytes, at));
+}
+
+void Lowering::guest_fstore(uint32_t bytes, Value at, Value v) {
+    if (!abi::is_big_endian()) {
+        at_any(bytes, at, _strict & kStrictFloats, [&](bool any) { return _b.fstore(bytes, at, v, any), nullptr; });
+        return;
+    }
+    if (bytes == 8 && !_b.wide) return guest_store(4, at, half_of(v, false)), guest_store(4, _b.at(at, 4), half_of(v, true));
+    guest_store(bytes, at, _b.bitcast(IT_W, v));
+}
+
 Value Lowering::load_f64(Seg seg, Value offset) {
-    if (!(_shape.direct & 3u) || ((_shape.direct & 3u) == 3u && !_region.no_bail)) return _b.fload(8, access(seg, offset, 8, false, retry()));
+    if (!(_shape.direct & 3u) || ((_shape.direct & 3u) == 3u && !_region.no_bail)) return guest_fload(8, access(seg, offset, 8, false, retry()));
     Block *const slow = _b.block(), *const join = _b.block();
-    const Value fast = _b.fload(8, access(seg, offset, 8, false, slow));
+    const Value fast = guest_fload(8, access(seg, offset, 8, false, slow));
     _b.br(join);
     _b.bb = slow;
     const Value lo = _b.call(helper(Helper::kLoad), {_state, _b.c(seg), offset, _b.c(4)}, true);
@@ -312,9 +363,7 @@ Value Lowering::load_f64(Seg seg, Value offset) {
     Block* const ok_bb = _b.block();
     _b.br(kept(4, offsetof(JitState, failed)), retry(), ok_bb, RirBuilder::kNever);
     _b.bb = ok_bb;
-    _b.store(4, _x87_tmp_slot, lo);
-    _b.store(4, _b.at(_x87_tmp_slot, 4), hi);
-    const Value called = _b.fload(8, _x87_tmp_slot);
+    const Value called = f64_of(lo, hi);
     _b.br(join);
     _b.bb = join;
     const Value v = _b.f->newInst(::Op::Phi, IT_F64, join);
@@ -324,15 +373,13 @@ Value Lowering::load_f64(Seg seg, Value offset) {
 
 void Lowering::store_f64(Seg seg, Value offset, Value v) {
     invalidate_cw_mem();
-    if (!(_shape.direct & 3u) || ((_shape.direct & 3u) == 3u && !_region.no_bail)) return _b.fstore(8, access(seg, offset, 8, true, retry()), v);
+    if (!(_shape.direct & 3u) || ((_shape.direct & 3u) == 3u && !_region.no_bail)) return guest_fstore(8, access(seg, offset, 8, true, retry()), v);
     Block *const slow = _b.block(), *const join = _b.block();
-    _b.fstore(8, access(seg, offset, 8, true, slow), v);
+    guest_fstore(8, access(seg, offset, 8, true, slow), v);
     _b.br(join);
     _b.bb = slow;
     keep_region();
-    _b.fstore(8, _x87_tmp_slot, v);
-    const Value lo = _b.load(4, _x87_tmp_slot);
-    const Value hi = _b.load(4, _b.at(_x87_tmp_slot, 4));
+    const Value lo = half_of(v, false), hi = half_of(v, true);
     _b.call(helper(Helper::kStore), {_state, _b.c(seg), offset, _b.c(4), lo}, false);
     Block* const hi_bb = _b.block();
     _b.br(kept(4, offsetof(JitState, failed)), retry(), hi_bb, RirBuilder::kNever);
@@ -351,10 +398,10 @@ Value Lowering::offset(const Insn& in) {
     if (_insn->patched && in.disp_bytes) {
         const uint64_t va = _region.base + _insn->rip + in.len - in.imm_bytes - in.disp_bytes;
         if (!_mode64 && Jit::direct_field(_shape, va, _region.direct_end, _region.high_end)) {
-            Value v = _b.load(in.disp_bytes, _b.op(::Op::Add, _direct_ram, _b.c(static_cast<uint32_t>(va))));
+            Value v = guest_load(in.disp_bytes, _b.op(::Op::Add, _direct_ram, _b.c(static_cast<uint32_t>(va))));
             add(in.disp_bytes < 4 ? _b.sext(v, in.disp_bytes) : v);
         } else {
-            add(_b.load(_mode64 ? 8 : 4, _b.word(reinterpret_cast<intptr_t>(&in.disp))));
+            add(patched(in.disp));
         }
     } else if (in.disp || !a) {
         add(_mode64 ? _b.c64(static_cast<uint64_t>(in.disp)) : _b.c(static_cast<uint32_t>(in.disp)));

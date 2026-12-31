@@ -7,7 +7,7 @@
 
 #include "libc/stdio.h"
 
-namespace vrtl {
+namespace vrtl::riscv {
 
 void Hart::signal() {
     __atomic_add_fetch(&_signals, 1u, __ATOMIC_SEQ_CST);
@@ -170,4 +170,4 @@ bool Hart::handle(abi::VmRun& r) {
     }
 }
 
-} // namespace vrtl
+} // namespace vrtl::riscv

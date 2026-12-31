@@ -5,7 +5,7 @@
 
 ```
 vrtl [OPTIONS] --kernel FILE            # Linux or krnl
-vrtl [OPTIONS] PROGRAM [ARGS]          # a DOS program
+vrtl [OPTIONS] PROGRAM [ARGS]          # a DOS, Windows or Linux program
 vrtl run [OPTIONS] IMAGE [COMMAND [ARGS]]
 vrtl android [OPTIONS] IMAGE [APK_OR_PACKAGE]
 ```
@@ -24,10 +24,11 @@ the PC has up to 3072 MiB, below its PCI memory.
 `--disk` takes an image or a block device of the host, with `,ro` read-only.
 `--share` and `--9p` give the guest a directory of the host, `--net` connects it to the host's network, see below.
 
-Ctrl-A x ends the guest, Ctrl-A Ctrl-A sends a Ctrl-A. `vrtl` returns the exit code of a DOS program.
+Ctrl-A x ends the guest, Ctrl-A Ctrl-A sends a Ctrl-A. `vrtl` returns the exit code of a program.
 
-Guests are of the host's architecture. All of the above is the PC of an x86 host; a RISC-V host and an AArch64 host
-have [machines](#the-risc-v-machine) [of their own](#the-aarch64-machine), with kernels only.
+Kernels are of the host's architecture: all of the above is the PC of an x86 host; a RISC-V host and an AArch64 host
+have [machines](#the-risc-v-machine) [of their own](#the-aarch64-machine). x86 programs, those of DOS, Windows and Linux,
+run on the other hosts too, by the interpreter and [the JIT](#the-jit) (`x86/program.cc`).
 
 ## Containers
 
@@ -295,7 +296,8 @@ Each vector points to a stub of an `OUT` and `IRET` in ROM, and `vrtl` performs 
 on every backend. A service that has to wait goes back into its stub to `HLT`, so interrupts arrive meanwhile. The timer
 (IRQ 0, 18.2 Hz) and the keyboard (IRQ 1) are those of the machine, and programs may take over their vectors.
 
-- **Files**: drive C is the current directory of the host, and `..` does not lead out of it (symbolic links do). Names are
+- **Files**: drive C is the current directory of the host, and `..` does not lead out of it (symbolic links do). A program
+  starts there, wherever it is itself, and one that a `.bat` file starts in the directory of that file. Names are
   found in any case; new ones get small letters. A name that DOS cannot have (8.3) shows as two of its characters, a
   hash and `~1`, and opens by that. The functions for long file names of Windows 95 (`dos_long.cc`, INT 21h AH=71h) have
   the names as they are; those for the times of a file and for deleting by a pattern are missing. The file control blocks
@@ -358,7 +360,14 @@ Code that the interpreter has carried out often is translated: `Jit` (`jit.cc`) 
 - An access that fails returns to the interpreter before its instruction, with the exact state.
 - Before each run a region's code is compared with what was translated. An instruction whose immediate or displacement
   the program changes, as DOOM does for its loops, reads them from the code. A write into the running region leaves it.
-- 64-bit code stays with the interpreter.
+
+The x87 has its 80-bit registers, with the precision, the rounding and the flags of the control word (`x87.h`, `f80.h`).
+Each region is compiled for what it finds (`Fpu`):
+
+- exceptions masked and an x86-64 host: the guest's instructions, run by the host's x87 (`jit_x87_host.cc`)
+- 53 or 24 bits of precision and registers that doubles hold exactly: the host's doubles
+- 64 bits of precision and a 64-bit host: the significand and the exponent in two registers (`jit_x87_soft.cc`)
+- all else: calls into `x87.cc`, which computes with integers
 
 `tests/host/vrtl-test` compares the JIT with the interpreter on random programs, and checks the pictures of all video modes.
 
@@ -472,6 +481,13 @@ or a signal in a futex. For DOS it waits in `poll()` for that tick or for input 
 
 Each exit reads the kernel's clock. With the HPET under an emulator that alone costs some 50 us, and a guest that reads
 the PIT in each tick makes no progress. Give the outer krnl the option `tsc` there.
+
+## Windows and Linux programs
+
+`win*.cc` performs the functions of the Windows libraries that a 16 or 32-bit x86 program imports, `linux_abi.cc` the system
+calls of a static or, with `--sysroot`, dynamic Linux program. Both read and write the guest's memory in the guest's byte
+order: `Vm::load` and `Vm::store`, `abi::Le` in structures, `LinuxAbi::get` and `LinuxAbi::put` with the widths of the fields.
+On big-endian hosts OpenGL draws the arrays of a program element by element, without buffer objects.
 
 ## Test
 

@@ -154,7 +154,7 @@ uint8_t nearest_rgb(const uint32_t* palette, unsigned count, uint32_t rgb) {
 }
 
 void win16_text(Win16Face& face, int h, const std::string& text, int x, int y, int l, int t, int r, int b, uint32_t color,
-                uint8_t* bits, int width, int height, int pitch, bool top_down, const uint32_t* palette) {
+                uint8_t* bits, int width, int height, int pitch, bool top_down, const uint32_t* palette, bool guest) {
     if (!bits) return;
     float ascent, descent, gap;
     face.metrics(h, ascent, descent, gap);
@@ -180,11 +180,11 @@ void win16_text(Win16Face& face, int h, const std::string& text, int x, int y, i
                 if (palette)
                     bg = palette[row[px]];
                 else
-                    memcpy(&bg, row + px * 4, 4);
+                    memcpy(&bg, row + px * 4, 4), bg = guest ? Vm::little(bg) : bg;
                 auto blend = [&](unsigned shift) {
                     return (((color >> shift & 255) * a + (bg >> shift & 255) * (255 - a) + 127) / 255);
                 };
-                const uint32_t p = 0xff000000u | (blend(16) << 16) | (blend(8) << 8) | blend(0);
+                uint32_t p = 0xff000000u | (blend(16) << 16) | (blend(8) << 8) | blend(0);
                 if (palette) {
                     const auto key = (p * 2654435761u) >> 24;
                     if (keys[key] != p) {
@@ -193,23 +193,14 @@ void win16_text(Win16Face& face, int h, const std::string& text, int x, int y, i
                     }
                     row[px] = indices[key];
                 } else
-                    memcpy(row + px * 4, &p, 4);
+                    p = guest ? Vm::little(p) : p, memcpy(row + px * 4, &p, 4);
             }
         }
     }
 }
 
-uint16_t u16le(const uint8_t* p) {
-    uint16_t v = 0;
-    memcpy(&v, p, 2u);
-    return v;
-}
-
-uint32_t u32le(const uint8_t* p) {
-    uint32_t v = 0;
-    memcpy(&v, p, 4u);
-    return v;
-}
+uint16_t u16le(const uint8_t* p) { return Vm::load<uint16_t>(p); }
+uint32_t u32le(const uint8_t* p) { return Vm::load<uint32_t>(p); }
 
 uint64_t make_desc16(uint32_t base, uint32_t limit, uint16_t attrib) {
     const uint32_t lim = limit & 0xFFFFu;
@@ -670,7 +661,7 @@ uint16_t Win::win16_alloc_seg(uint32_t base, uint32_t limit, bool code) {
     const uint32_t lim = std::min(limit, 0xfffffu);
     const uint64_t desc = make_desc16(base, lim, attrib);
     if (_hw_vmx_svm) {
-        memcpy(_base + _win16_gdt_va + slot * 8u, &desc, 8u);
+        Vm::store(_base + _win16_gdt_va + slot * 8u, desc);
     } else if (_hw_user32) {
         if (!_vm.set_ldt(slot, 1u, &desc)) return 0;
     }
@@ -718,12 +709,12 @@ uint16_t Win::win16_emit_thunk(const std::string& mod, uint16_t ord, uint16_t ar
     // 66 B8 <api_id:u32>   mov eax, api_id (32-bit operand override in 16-bit CS)
     p[0] = 0x66u;
     p[1] = 0xB8u;
-    memcpy(p + 2, &api_id, 4u);
+    Vm::store(p + 2, api_id);
     uint8_t pos = 6u;
     pos = static_cast<uint8_t>(pos + emit_trap_bytes(p + pos));
     if (!is_cdecl && arg_bytes > 0) {
         p[pos++] = 0xCAu; // retf imm16
-        memcpy(p + pos, &arg_bytes, 2u);
+        Vm::store(p + pos, arg_bytes);
     } else {
         p[pos++] = 0xCBu; // retf
     }
@@ -1324,7 +1315,7 @@ bool Win::start_win16(Machine& machine, const char* path, int argc, char* const*
     if (_hw_vmx_svm) {
         _win16_gdt_va = vm_alloc(0, 65536u, 4096u);
         if (!_win16_gdt_va) return false;
-        auto* gdt = reinterpret_cast<uint64_t*>(_base + _win16_gdt_va);
+        auto* gdt = reinterpret_cast<abi::Le<uint64_t>*>(_base + _win16_gdt_va);
         gdt[0] = 0;
         gdt[1] = 0x00CF9B000000FFFFull;
         gdt[2] = 0x00CF93000000FFFFull;
@@ -1349,7 +1340,7 @@ bool Win::start_win16(Machine& machine, const char* path, int argc, char* const*
         p[3] = 0x66u;
         p[4] = 0xB8u;
         const uint32_t cb_id = kApiWin16CbReturn;
-        memcpy(p + 5, &cb_id, 4u);
+        Vm::store(p + 5, cb_id);
         (void)emit_trap_bytes(p + 9);
     }
     const uint16_t def_off = win16_emit_thunk("user", 107u, 10u, false);
@@ -1642,10 +1633,10 @@ int Win::win16_choose(Machine& machine, const Win16Menu& items, int x, int y,
         auto* bits = reinterpret_cast<uint8_t*>(_pic.pixels.data());
         if (auto* face = win16_face(false, false))
             win16_text(*face, 16, text, x+l, y+t, x+l, y+t, x+right, y+height, color,
-                       bits, sw, sh, sw*4, true, nullptr);
+                       bits, sw, sh, sw*4, true, nullptr, false);
         else
             gdi_draw_text_pixels(bits, sw, sh, sw*4, 32, true, x+l, y+t, x+l, y+t, x+right,
-                                 y+height, text, color | 0xff000000, 0, false, 2);
+                                 y+height, text, Vm::little(color | 0xff000000), 0, false, 2);
     };
     const int button = (width-8)/count;
     int page = 0;
@@ -1775,7 +1766,7 @@ uint16_t Win::win16_continue_menu(Machine& machine, abi::x86::VmRegs& regs, std:
                 if (item && item->data == r.data && uint32_t(item->width) * item->height == r.area) {
                     auto& pixels = item->pixels[r.phase == 5];
                     pixels.resize(r.area);
-                    memcpy(pixels.data(), _base + r.bits, r.area * 4);
+                    Vm::load(pixels.data(), _base + r.bits, r.area);
                 }
                 vm_free(r.bits);
                 close_handle(r.bmp);
@@ -1818,7 +1809,7 @@ uint16_t Win::win16_continue_menu(Machine& machine, abi::x86::VmRegs& regs, std:
                     b.pitch = b.width * 4;
                     b.top_down = true;
                     b.bits_va = r.bits;
-                    std::fill_n(reinterpret_cast<uint32_t*>(_base+r.bits), r.area, selected ? 0xff000080u : 0xffeeeeeeu);
+                    std::fill_n(reinterpret_cast<uint32_t*>(_base+r.bits), r.area, Vm::little(selected ? 0xff000080u : 0xffeeeeeeu));
                     r.bmp = alloc_handle(std::move(bmp));
                     HandleObj dc;
                     dc.kind = HandleKind::kDc;
@@ -1922,9 +1913,9 @@ bool Win::win16_menu_bar(Machine& machine, abi::x86::VmRegs& regs, uint16_t hwnd
         } else if (!click && next > x+8) {
             const uint32_t color = (item.flags & 3) ? 0x888888 : 0;
             if (face) win16_text(*face, 16, text, x+8, y+2, x, y, next, y+22, color,
-                                 bits, _pic.width, _pic.height, _pic.width*4, true, nullptr);
+                                 bits, _pic.width, _pic.height, _pic.width*4, true, nullptr, false);
             else gdi_draw_text_pixels(bits, _pic.width, _pic.height, _pic.width*4, 32, true,
-                                      x+8, y+2, x, y, next, y+22, text, color | 0xff000000u, 0, false, 2);
+                                      x+8, y+2, x, y, next, y+22, text, Vm::little(color | 0xff000000u), 0, false, 2);
         }
         x = next;
         if (x >= right) break;
@@ -2370,10 +2361,10 @@ bool Win::win16_run_picker(Machine& machine, Win16FileDialog& d) {
         auto* bits = reinterpret_cast<uint8_t*>(_pic.pixels.data());
         if (auto* face = win16_face(false, bold))
             win16_text(*face, 17, s, left+x, top+y, left, top, left+width-12, top+height, color,
-                       bits, _pic.width, _pic.height, _pic.width*4, true, nullptr);
+                       bits, _pic.width, _pic.height, _pic.width*4, true, nullptr, false);
         else
             gdi_draw_text_pixels(bits, _pic.width, _pic.height, _pic.width*4, 32, true, left+x, top+y,
-                                 left, top, left+width-12, top+height, s, 0xff000000u | color, 0, false, 2);
+                                 left, top, left+width-12, top+height, s, Vm::little(0xff000000u | color), 0, false, 2);
     };
     int page = 0;
     auto draw = [&]() {
@@ -2659,11 +2650,12 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
         }
         const auto fg = 0xff000000u | swap_red_blue(dc.text_color);
         const auto bg = 0xff000000u | swap_red_blue(dc.bk_color);
+        const auto order = [&](uint32_t c) { return d ? Vm::little(c) : c; }; // pixels of the guest's bitmaps are its own
         const auto bg_pixel = indexed ? nearest_rgb(d->palette, 256, bg) : bg;
         if (!face) {
             const auto fg_pixel = indexed ? nearest_rgb(d->palette, 256, fg) : fg;
             gdi_draw_text_pixels(bits, width, height, pitch, indexed ? 8 : 32, top_down, x, y, l, t, r, b, text,
-                                 fg_pixel, bg_pixel, opaque, scale);
+                                 d ? fg_pixel : Vm::little(fg_pixel), d ? bg_pixel : Vm::little(bg_pixel), opaque, scale);
             return true;
         }
         if (opaque) {
@@ -2673,11 +2665,11 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                 if (indexed) memset(row + left, bg_pixel, right - left);
                 else {
                     auto* scan = reinterpret_cast<uint32_t*>(row);
-                    std::fill(scan + left, scan + right, bg_pixel);
+                    std::fill(scan + left, scan + right, order(bg_pixel));
                 }
             }
         }
-        win16_text(*face, fh, text, x, y, l, t, r, b, fg, bits, width, height, pitch, top_down, indexed ? d->palette : nullptr);
+        win16_text(*face, fh, text, x, y, l, t, r, b, fg, bits, width, height, pitch, top_down, indexed ? d->palette : nullptr, d != nullptr);
         return true;
     };
 
@@ -2699,7 +2691,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             const size_t idx = slot - 8u;
             if (idx >= _win16_segs.size()) break;
             if (_hw_vmx_svm)
-                memcpy(_base + _win16_gdt_va + slot * 8u, &empty, 8u);
+                Vm::store(_base + _win16_gdt_va + slot * 8u, empty);
             else if (_hw_user32)
                 (void)_vm.set_ldt(slot, 1u, &empty);
             _win16_segs[idx] = {};
@@ -2738,7 +2730,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             const uint32_t lim = std::min(std::max(65535u, rem - 1u), 0xfffffu);
             const uint64_t desc = make_desc16(seg_base, lim, attrib);
             if (_hw_vmx_svm) {
-                memcpy(_base + _win16_gdt_va + slot * 8u, &desc, 8u);
+                Vm::store(_base + _win16_gdt_va + slot * 8u, desc);
             } else if (_hw_user32) {
                 if (!_vm.set_ldt(slot, 1u, &desc)) {
                     free_win16_segs(first_sel, i);
@@ -3216,7 +3208,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                                          : _hw_user32  ? make_desc16(0, 0xffffu, 0xf4u)
                                                        : 0ull;
                     if (_hw_vmx_svm)
-                        memcpy(_base + _win16_gdt_va + slot * 8u, &empty, 8u);
+                        Vm::store(_base + _win16_gdt_va + slot * 8u, empty);
                     else if (_hw_user32 && !_vm.set_ldt(slot, 1u, &empty))
                         break;
                     const uint32_t count = (seg.global_size + 65535u) / 65536u;
@@ -3968,10 +3960,12 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                     const int32_t px = x0 + ox, py = y0 + oy;
                     if (px >= 0 && py >= 0 && px < width && py < height) {
                         const int row = d && !d->top_down ? height - 1 - py : py;
-                        uint32_t& dst_px = pixels[row * (d ? d->pitch / 4 : width) + px];
+                        uint32_t& at = pixels[row * (d ? d->pitch / 4 : width) + px];
+                        uint32_t dst_px = d ? Vm::little(at) : at;
                         if (dc->rop2 == 6u /* R2_NOT */) dst_px = 0xFF000000u | (~dst_px & 0x00FFFFFFu);
                         else if (dc->rop2 == 7u /* R2_XORPEN */) dst_px = 0xFF000000u | ((dst_px ^ argb) & 0x00FFFFFFu);
                         else dst_px = argb;
+                        at = d ? Vm::little(dst_px) : dst_px;
                     }
                     if (x0 == x1 && y0 == y1) break;
                     const int32_t e2 = 2 * err;
@@ -4093,19 +4087,18 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                             else if (s.bpp == 8)
                                 rgb = s.palette[srow[sxx]];
                             else if (s.bpp == 32)
-                                memcpy(&rgb, srow + sxx * 4, 4);
+                                rgb = &s == &screen ? _pic.pixels[size_t{sr} * s.width + sxx] : Vm::load<uint32_t>(srow + sxx * 4);
                             else
                                 continue;
                             if (d.mono) {
                                 drow[dxx] = (rgb & 0xffffffu) == rgb24(sdc->bk_color);
                                 continue;
                             }
-                            uint32_t dst;
-                            memcpy(&dst, drow + dxx * 4, 4);
+                            uint32_t dst = Vm::load<uint32_t>(drow + dxx * 4);
                             if (rop == 0x00660046u) rgb ^= dst; // SRCINVERT
                             if (rop == 0x008800c6u) rgb &= dst; // SRCAND
                             rgb |= 0xff000000u;
-                            memcpy(drow + dxx * 4, &rgb, 4);
+                            Vm::store(drow + dxx * 4, rgb);
                         }
                     }
                 }
@@ -4694,7 +4687,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                                             px = 0xff000000u | _gdi_palette[index];
                                         }
                                     }
-                                    drow[dxx] = px;
+                                    drow[dxx] = d ? Vm::little(px) : px;
                                 }
                             }
                             if (!d && _allow_window && _window && dy + h > 0 && _paint_depth == 0u)
@@ -5601,6 +5594,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             const auto pitch = d ? d->pitch : width * 4;
             const auto row = [&](int y) { return pixels + (d && !d->top_down ? height - 1 - y : y) * pitch; };
             const bool indexed = d && d->bpp == 8;
+            const auto order = [&](uint32_t c) { return d ? Vm::little(c) : c; };
             if (tk.ord != 84) {
                 const uint32_t rc = a.far_va();
                 const auto brush = w16_stock_to_w32(a.u16());
@@ -5618,7 +5612,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                     if (indexed) memset(row(y) + left, index, right - left);
                     else {
                         auto* scan = reinterpret_cast<uint32_t*>(row(y));
-                        std::fill(scan + left, scan + right, color);
+                        std::fill(scan + left, scan + right, order(color));
                     }
                 };
                 for (int y = std::max(0, t); y < std::min(height, b) && l < r; ++y) {
@@ -5649,7 +5643,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                 for (int x = 0; x < 32; ++x) {
                     if (ox + x < 0 || ox + x >= width) continue;
                     const auto sx = x * w / 32;
-                    auto color = indexed ? d->palette[dst[ox + x]] : reinterpret_cast<uint32_t*>(dst)[ox + x];
+                    auto color = indexed ? d->palette[dst[ox + x]] : order(reinterpret_cast<uint32_t*>(dst)[ox + x]);
                     if (!dib && icon->aux2 >= 32513 && icon->aux2 <= 32516) {
                         const int dx = int(x)-15, dy = int(y)-15, r2 = dx*dx + dy*dy;
                         const auto stock = icon->aux2;
@@ -5679,7 +5673,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                         }
                     }
                     if (indexed) dst[ox + x] = nearest_rgb(d->palette, 256, color);
-                    else reinterpret_cast<uint32_t*>(dst)[ox + x] = 0xff000000u | color;
+                    else reinterpret_cast<uint32_t*>(dst)[ox + x] = order(0xff000000u | color);
                 }
             }
             ret = 1;
@@ -5836,11 +5830,11 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                         auto* bits = reinterpret_cast<uint8_t*>(pixels);
                         if (tf)
                             win16_text(*tf, fh, w.title, tx, ty, left + border, top + border, right - border, bottom - border,
-                                       0, bits, _pic.width, _pic.height, _pic.width * 4, true, nullptr);
+                                       0, bits, _pic.width, _pic.height, _pic.width * 4, true, nullptr, false);
                         else
                             gdi_draw_text_pixels(bits, _pic.width, _pic.height, _pic.width * 4, 32, true, tx, ty,
                                                  left + border, top + border, right - border, bottom - border,
-                                                 w.title, 0xff000000u, 0xffffffffu, false, scale);
+                                                 w.title, Vm::little(0xff000000u), 0xffffffffu, false, scale);
                         if (_focus_hwnd == hwnd && tx + tw >= left + border && tx + tw < right - border) {
                             for (int row = std::max(ty, top + border); row < std::min(ty + th, bottom - border); ++row)
                                 pixels[row * _pic.width + tx + tw] = 0xff000000u;
@@ -6042,8 +6036,9 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             if (!obj || !obj->wnd) break;
             auto& w = *obj->wnd;
             if (idx >= 0 && idx + bytes <= sizeof(w.extra)) {
-                memcpy(&ret, w.extra + idx, bytes);
-                if (set) memcpy(w.extra + idx, &value, bytes);
+                ret = bytes == 4 ? Vm::load<uint32_t>(w.extra + idx) : Vm::load<uint16_t>(w.extra + idx);
+                if (set && bytes == 4) Vm::store(w.extra + idx, value);
+                else if (set) Vm::store(w.extra + idx, static_cast<uint16_t>(value));
             } else {
                 auto prop = [&](auto& v) {
                     ret = v;
@@ -6375,7 +6370,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             obj.aux1 = pages;
             obj.flag0 = true;
             const uint32_t clr_n = std::min(256u, clr_used ? clr_used : 256u);
-            if (clr_n && gptr(bmi + bi_size, clr_n * 4u)) memcpy(b.palette, _base + bmi + bi_size, clr_n * 4u);
+            if (clr_n && gptr(bmi + bi_size, clr_n * 4u)) Vm::load(b.palette, _base + bmi + bi_size, clr_n);
             ret = alloc_handle(std::move(obj));
             if (!ret) {
                 free_win16_segs(first_sel, pages);
@@ -6407,9 +6402,9 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             if (obj && obj->dib && start + count <= 256 && ptr && gptr(ptr, 4 * count)) {
                 auto* pal = obj->dib->palette + start;
                 if (tk.ord == 5)
-                    memcpy(_base + ptr, pal, count * 4);
+                    Vm::store(_base + ptr, pal, count);
                 else
-                    memcpy(pal, _base + ptr, count * 4);
+                    Vm::load(pal, _base + ptr, count);
                 ret = count;
             }
         } else if (tk.ord == 7) { // WinGCreateHalftonePalette

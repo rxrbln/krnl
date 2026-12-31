@@ -4,6 +4,7 @@
 
 #include "ide.h"
 
+#include "abi/endian.h"
 #include "libc/errno.h"
 #include "libc/string.h"
 #include "libc/unistd.h"
@@ -121,7 +122,7 @@ void Ide::identify(Drive& d, bool packet) {
         w[103] = static_cast<uint16_t>((d.sectors >> 48) & 0xFFFFu);
     }
     d.buf.resize(kAtaSector);
-    memcpy(d.buf.data(), w, kAtaSector);
+    for (uint32_t i = 0; i < 256; ++i) abi::wr_le16(d.buf.data() + i * 2u, w[i]);
     d.buf_pos = 0, d.buf_len = kAtaSector;
     d.sectors_left = 0;
     d.phase = Phase::kPioIn;

@@ -139,7 +139,7 @@ public:
     ~Dos();
 
     // Loads the first program; the registers are set for its entry.
-    bool start(Machine& machine, const char* path, int argc, char** argv);
+    bool start(Machine& machine, const char* path, int argc, char* const* argv);
     int exit_code() const { return _exit_code; }
     void set_ems(uint32_t mib) { _ems_mib = mib; } // before start()
     void set_dpmi(int mode) { _dpmi_mode = mode; } // -1=off, 0=auto, 1=on
@@ -235,6 +235,7 @@ private:
 
     // Programs
     uint16_t read_program(const std::string& path, Image& image, std::string& name, uint8_t& exec_drv) const;
+    bool path_on_drive(const std::string& host, std::string& out) const;
     uint16_t execute(const std::string& path, uint16_t environment, const std::string& tail, bool run, uint32_t block);
     uint16_t overlay(const std::string& path, uint16_t segment, uint16_t factor);
     void make_psp(uint16_t segment, uint16_t parent, uint16_t top);

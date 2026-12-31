@@ -9,22 +9,28 @@
 #include "libc/string.h"
 
 #include <string>
+#include <vector>
 
 namespace vrtl {
 
-int next_option(int argc, char** argv, const option* table, const char*& name, const char*& value) {
+int next_option(int argc, char** argv, const option* table, const char*& name, const char*& value, const option* more) {
     std::string letters = ":";
-    for (const option* o = table; o->name; ++o)
-        if (o->val) (letters += static_cast<char>(o->val)) += o->has_arg ? ":" : "";
+    std::vector<option> options;
+    for (const option* from : {table, more})
+        for (const option* o = from; o && o->name; ++o) {
+            options.push_back(*o);
+            if (o->val) (letters += static_cast<char>(o->val)) += o->has_arg ? ":" : "";
+        }
+    options.push_back({});
     const char* const text = optind < argc ? argv[optind] : "";
     int index = -1;
-    const int got = getopt_long(argc, argv, letters.c_str(), table, &index);
+    const int got = getopt_long(argc, argv, letters.c_str(), options.data(), &index);
     if (got == -1) return 0;
     if (got == ':') return fprintf(stderr, "vrtl: option '%s' needs a value\n", text), -1;
     if (got == '?') return fprintf(stderr, "vrtl: there is no option '%s'; see vrtl --help\n", text), -1;
     if (index < 0)
-        for (index = 0; table[index].val != got;) ++index;
-    name = table[index].name, value = optarg;
+        for (index = 0; options[static_cast<size_t>(index)].val != got;) ++index;
+    name = options[static_cast<size_t>(index)].name, value = optarg;
     return 1;
 }
 

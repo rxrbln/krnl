@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "cd_image.h"
+#include "abi/endian.h"
 
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
@@ -46,8 +47,8 @@ bool CdImage::mount(const char* path) {
         reset();
         return false;
     }
-    memcpy(&iso_root_lba, pvd + 158, 4);
-    memcpy(&iso_root_size, pvd + 166, 4);
+    iso_root_lba = abi::rd_le32(pvd + 158);
+    iso_root_size = abi::rd_le32(pvd + 166);
     tracks.push_back({1, false, 0, static_cast<uint32_t>(st.st_size / 2048), 0, iso_fd, 2048, 0});
     return true;
 }
@@ -200,8 +201,8 @@ bool CdImage::parse_cue(const char* cue_path) {
             iso_data_offset = t.byte_offset + t.data_offset;
             uint8_t pvd[2048]{};
             if (read_sector(16, pvd) && pvd[0] == 1 && !memcmp(pvd + 1, "CD001", 5)) {
-                memcpy(&iso_root_lba, pvd + 158, 4);
-                memcpy(&iso_root_size, pvd + 166, 4);
+                iso_root_lba = abi::rd_le32(pvd + 158);
+                iso_root_size = abi::rd_le32(pvd + 166);
             }
             break;
         }
@@ -249,8 +250,8 @@ bool CdImage::list(const Entry& directory, std::vector<Entry>& result) const {
                 if (const size_t semi = e.name.find(';'); semi != std::string::npos) e.name.resize(semi);
                 if (!e.name.empty() && e.name.back() == '.') e.name.pop_back();
             }
-            memcpy(&e.lba, rec + 2, 4);
-            memcpy(&e.size, rec + 10, 4);
+            e.lba = abi::rd_le32(rec + 2);
+            e.size = abi::rd_le32(rec + 10);
             e.dir = (rec[25] & 2u) != 0;
             result.push_back(std::move(e));
         }
@@ -361,8 +362,8 @@ void CdAudio::mix(int32_t* stereo_accum, size_t frames, uint32_t rate) {
                 }
                 _cache_lba = lba;
             }
-            stereo_accum[i * 2] += _pcm[sample * 2];
-            stereo_accum[i * 2 + 1] += _pcm[sample * 2 + 1];
+            stereo_accum[i * 2] += static_cast<int16_t>(abi::le16_to_cpu(static_cast<uint16_t>(_pcm[sample * 2])));
+            stereo_accum[i * 2 + 1] += static_cast<int16_t>(abi::le16_to_cpu(static_cast<uint16_t>(_pcm[sample * 2 + 1])));
         }
         _frac += step;
         _pos += _frac >> 16;

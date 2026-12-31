@@ -5,7 +5,9 @@
 #pragma once
 
 #include <stdint.h>
+#include <string.h>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -81,6 +83,32 @@ private:
         ResolvedSysroot(const ResolvedSysroot&) = delete;
         ResolvedSysroot& operator=(const ResolvedSysroot&) = delete;
     };
+
+    // The bytes of each field as digits, the last one repeats: numbers and arrays have one size, structures name theirs.
+    template <typename T>
+    static constexpr const char* fields_of() {
+        using E = std::remove_all_extents_t<T>;
+        if constexpr (std::is_class_v<E>) return E::kFields;
+        else return sizeof(E) == 8 ? "8" : sizeof(E) == 4 ? "4" : sizeof(E) == 2 ? "2" : "1";
+    }
+    // Reverses the fields where the program's byte order is not the host's.
+    void order(void* at, size_t bytes, const char* fields) const;
+    template <typename T>
+    void get(T& v, const uint8_t* from, const char* fields = fields_of<T>()) const {
+        memcpy(&v, from, sizeof(v));
+        order(&v, sizeof(v), fields);
+    }
+    template <typename T>
+    void put(uint8_t* to, const T& v, const char* fields = fields_of<T>()) const {
+        memcpy(to, &v, sizeof(v));
+        order(to, sizeof(v), fields);
+    }
+    // struct timespec and timeval, of 32 or 64-bit numbers
+    bool get_time(uint64_t va, bool time64, int64_t& sec, int64_t& sub) const;
+    bool put_time(uint64_t va, bool time64, int64_t sec, int64_t sub) const;
+    void put_sockaddr(uint8_t* to, const void* storage, uint32_t len) const;
+    void put_statfs(uint8_t* dst, int mode, int64_t type, int64_t bsize, uint64_t blocks, uint64_t bfree, uint64_t bavail, uint64_t files,
+                    uint64_t ffree, int32_t fsid0, int32_t fsid1, int64_t namelen, int64_t frsize, int64_t flags) const;
 
     uint8_t* guest_slice(uint64_t va, uint64_t len) const;
     bool copy_guest_cstr(uint64_t va, std::string& out, size_t max_len = 4096) const;
@@ -160,6 +188,7 @@ private:
     int64_t sys_fcntl(int fd, int cmd, uint64_t arg);
     int64_t sys_readv_writev(bool write, int fd, uint64_t iov_va, int cnt);
     int64_t sys_clock_get(bool res, uint64_t clk, uint64_t out_va, bool time64);
+    int64_t sys_nanosleep(int clk, uint32_t flags, uint64_t req_va, uint64_t rem_va, bool time64);
     int64_t sys_statx(int32_t dfd, uint64_t path_va, uint32_t flags, uint64_t out_va);
     int64_t sys_getrandom(uint64_t buf_va, uint64_t len);
     int64_t sys_uname(uint64_t buf_va, const char* machine_name);
@@ -172,6 +201,7 @@ private:
     std::string _guest_cwd{"/"};
     std::string _exe_path{};
     bool _mode64 = false;
+    bool _swap = false; // the program's byte order is not the host's
     bool _arena_mmap = false;
     bool _stopped = false;
     bool _code_dirty = false;

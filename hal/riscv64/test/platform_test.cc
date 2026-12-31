@@ -37,17 +37,21 @@ int main(int argc, char** argv) {
     constexpr uint8_t list[] = "i\0m\0zkne\0zbkc\0zknh";
     constexpr uint8_t legacy[] = "rv64imafdc_zknd_zbc";
     constexpr uint8_t vector[] = "rv64gcv_zvkned_zvknha_zkneextra";
-    expect("scalar ISA list", riscv::crypto_features(list, sizeof(list)),
+    expect("scalar ISA list", riscv::isa_features(list, sizeof(list)),
            abi::kCpuAes | abi::kCpuClmul | abi::kCpuSha256 | abi::kCpuSha512);
-    expect("legacy ISA", riscv::crypto_features(legacy, sizeof(legacy)), abi::kCpuAesDecrypt | abi::kCpuClmul);
-    expect("vector-only ISA", riscv::crypto_features(vector, sizeof(vector)), abi::kCpuZvkned | abi::kCpuZvknha);
+    expect("legacy ISA", riscv::isa_features(legacy, sizeof(legacy)), abi::kCpuAesDecrypt | abi::kCpuClmul);
+    expect("vector-only ISA", riscv::isa_features(vector, sizeof(vector)), abi::kCpuZvkned | abi::kCpuZvknha);
     constexpr uint8_t full[] = "v\0zvbb\0zvbc\0zvkg\0zvkned\0zvknha\0zvknhb";
-    const auto all = riscv::crypto_features(full, sizeof(full));
+    const auto all = riscv::isa_features(full, sizeof(full));
     expect("vector extensions", all, abi::kCpuVectorCrypto);
+    constexpr uint8_t bits[] = "zba\0zbb\0zbs\0zicond";
+    expect("bit manipulation", riscv::isa_features(bits, sizeof(bits)), abi::kCpuZba | abi::kCpuZbb | abi::kCpuZbs | abi::kCpuZicond);
+    constexpr uint8_t b[] = "rv64imafdc_b";
+    expect("B", riscv::isa_features(b, sizeof(b)), abi::kCpuZba | abi::kCpuZbb | abi::kCpuZbs);
     expect("no context switching", riscv::user_features(all | abi::kCpuAes, 0), abi::kCpuAes);
     expect("V only", riscv::user_features(0, 16), abi::kCpuRvv);
     expect("common vector extensions", riscv::user_features(all & abi::kCpuZvkg, 32), abi::kCpuRvv | abi::kCpuZvkg);
-    expect("truncated ISA", riscv::crypto_features(list, sizeof(list) - 1), 0);
+    expect("truncated ISA", riscv::isa_features(list, sizeof(list) - 1), 0);
     std::vector<char> blobs[5];
     hal::fdt::FdtView trees[5];
     for (int i = 0; i < 5; ++i) {

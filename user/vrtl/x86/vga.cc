@@ -212,7 +212,7 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
                 const bool all_planes = map == 0x0Fu;
                 if (_simple_write0 && (single_plane || all_planes) && is_planes_view() &&
                     _cells.size() >= kPlane && _bank < _cells.size() / kPlane) {
-                    _direct.base = reinterpret_cast<uint8_t*>(&_cells[static_cast<size_t>(_bank) * kPlane]) + (single_plane ? __builtin_ctz(map) : 0);
+                    _direct.base = plane_byte(size_t{_bank} * kPlane, single_plane ? map : 1u);
                     _direct.limit[0] = kPlane;
                     _direct.limit[1] = kPlane - 1u;
                     _direct.limit[2] = kPlane - 3u;

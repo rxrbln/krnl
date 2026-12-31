@@ -20,8 +20,18 @@ else
 fi
 # The C library's headers are the host's here.
 INC=objs/host/vrtl-include
-mkdir -p $INC/libc/sys $INC/libc/arpa $INC/libc/netinet
+mkdir -p $INC/abi $INC/libc/sys $INC/libc/arpa $INC/libc/netinet
 for h in $(sed -n 's,^#include "libc/\(.*\)"$,\1,p' user/vrtl/*.cc user/vrtl/*.h user/vrtl/x86/*.cc user/vrtl/x86/*.h | sort -u); do echo "#include <$h>" > $INC/libc/$h; done
+# A call of krnl fails: its number is another one of the host's kernel (exit on PowerPC)
+cat > $INC/abi/syscall.h << 'EOF'
+#pragma once
+#define sys_ring_enter sys_ring_enter_krnl
+#include_next "abi/syscall.h"
+#undef sys_ring_enter
+namespace abi {
+inline intptr_t sys_ring_enter(IoRing*, uintptr_t) { return -9; }
+} // namespace abi
+EOF
 for f in sync clock console pci uart sound_out sound_in image linux_abi; do
     SRC="$SRC user/vrtl/$f.cc"
 done
@@ -31,7 +41,7 @@ for f in interp interp_memory interp_x87 interp_sse x87 f80 jit jit_calls jit_fl
          cd_image dos dos_console dos_country dos_dir dos_fcb dos_files dos_long dos_memory dos_process dpmi dpmi_calls dpmi_descriptors dpmi_int31 dpmi_memory ems high_memory xms; do
     SRC="$SRC user/vrtl/x86/$f.cc"
 done
-$CXX $FLAGS -std=c++20 -O2 -Wall -Wextra -I$INC -Iuser/vrtl tests/host/vrtl-test/cd_test.cc user/vrtl/x86/cd_image.cc -lpthread -o objs/host/bin/vrtl_cd_test$BITS || exit 1
+$CXX $FLAGS -std=c++20 -O2 -Wall -Wextra -I$INC -Iinclude -Iuser/vrtl tests/host/vrtl-test/cd_test.cc user/vrtl/x86/cd_image.cc -lpthread -o objs/host/bin/vrtl_cd_test$BITS || exit 1
 $CXX $FLAGS -std=c++20 -O2 -Wall -Wextra -I$INC -Iinclude -Ilib -Iuser/vrtl tests/host/vrtl-test/avi_test.cc user/vrtl/x86/avi.cc user/vrtl/x86/indeo4.cc -o objs/host/bin/vrtl_avi_test$BITS || exit 1
 for f in opl3 midi_synth sf2_synth plugin; do
     SRC="$SRC snd/synth/$f.cc"
@@ -41,7 +51,7 @@ PIDS=
 for t in jit_test video_test dos_bench f80_test x87_test; do
     OUT=objs/host/bin/vrtl_${t}$BITS
     rm -f $OUT
-    $CXX $FLAGS -std=c++20 -O2 -g -Wall -Wextra -DGPU_HAVE_RIVR_JIT=1 -I$INC -Iinclude -Iuser -Iuser/vrtl -Isnd -isystem rivr -isystem rivr/comp tests/host/vrtl-test/${t}.cc \
+    $CXX $FLAGS -std=c++20 -O2 -g -Wall -Wextra -DGPU_HAVE_RIVR_JIT=1 -I$INC -Iinclude -Iuser -Iuser/vrtl -Isnd -Igpu -isystem rivr -isystem rivr/comp tests/host/vrtl-test/${t}.cc \
         tests/host/vrtl-test/host_vm.cc tests/host/shader-test/host_usr.cc $SRC -Wl,--gc-sections -ffunction-sections -rdynamic -no-pie $LIB -lpthread -lm -ldl -o $OUT &
     PIDS="$PIDS $!"
 done

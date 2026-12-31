@@ -8,7 +8,7 @@
 #include "sync.h"
 #include "vm.h"
 
-namespace vrtl {
+namespace vrtl::riscv {
 
 class Machine;
 
@@ -61,4 +61,4 @@ private:
     uint64_t _timer = kNever; // of time(): its interrupt is pending from then on
 };
 
-} // namespace vrtl
+} // namespace vrtl::riscv

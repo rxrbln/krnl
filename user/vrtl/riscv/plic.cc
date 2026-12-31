@@ -6,7 +6,7 @@
 
 #include "hw/riscv_plic.h"
 
-namespace vrtl {
+namespace vrtl::riscv {
 
 using namespace hw::plic;
 
@@ -62,4 +62,4 @@ void Plic::io(uint32_t at, bool in, uint32_t& v) {
     }
 }
 
-} // namespace vrtl
+} // namespace vrtl::riscv

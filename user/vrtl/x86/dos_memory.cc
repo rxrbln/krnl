@@ -39,7 +39,7 @@ uint16_t Dos::allocate(uint32_t paragraphs, uint16_t owner, uint16_t& largest) {
         if (m.type != 'M' && m.type != 'Z') return 0;
         if (!m.owner) {
             if (m.size > largest) largest = m.size;
-            const uint16_t kept = best ? _vm.get<Mcb>(linear(best, 0)).size : 0;
+            const uint16_t kept = best ? uint16_t{_vm.get<Mcb>(linear(best, 0)).size} : uint16_t{0};
             const uint8_t fit = _strategy & 3u; // first, best, last
             if (m.size >= paragraphs && (!best || (fit == 1 && m.size < kept) || fit == 2)) best = at;
         }

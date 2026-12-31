@@ -5,6 +5,7 @@
 #include "dos.h"
 #include "dos_data.h"
 
+#include "abi/endian.h"
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
 #include "libc/string.h"
@@ -22,14 +23,14 @@ constexpr uint32_t kBlockRecords = 128, kNewName = 0x11, kExtendedHead = 7;
 struct [[gnu::packed]] Fcb {
     uint8_t drive;
     char name[kName + kExtension];
-    uint16_t block, record_size;
-    uint32_t size;
-    uint16_t date, time;
+    abi::Le<uint16_t> block, record_size;
+    abi::Le<uint32_t> size;
+    abi::Le<uint16_t> date, time;
     uint8_t file; // 1 + its index while it is open
-    uint16_t next, directory; // of a search
+    abi::Le<uint16_t> next, directory; // of a search
     uint8_t reserved[3];
     uint8_t record;
-    uint32_t random; // its highest byte is not there with records of 64 bytes and more
+    abi::Le<uint32_t> random; // its highest byte is not there with records of 64 bytes and more
 };
 static_assert(sizeof(Fcb) == 37);
 
@@ -58,7 +59,7 @@ bool matches(const char (&pattern)[kName + kExtension], const char* name) {
     return true;
 }
 
-uint32_t random_of(const Fcb& f) { return f.record_size < 64u ? f.random : f.random & 0xFFFFFFu; }
+uint32_t random_of(const Fcb& f) { return f.record_size < 64u ? uint32_t{f.random} : f.random & 0xFFFFFFu; }
 void set_random(Fcb& f, uint32_t v) { f.random = f.record_size < 64u ? v : (f.random & 0xFF000000u) | (v & 0xFFFFFFu); }
 
 } // namespace
@@ -231,8 +232,8 @@ uint8_t Dos::fcb_search(uint32_t at, bool extended, uint8_t attribute, bool firs
         uint8_t drive;
         char name[kName + kExtension];
         uint8_t attribute, reserved[10];
-        uint16_t time, date, cluster;
-        uint32_t size;
+        abi::Le<uint16_t> time, date, cluster;
+        abi::Le<uint32_t> size;
     };
     static_assert(sizeof(Found) == 33);
     Fcb f = _vm.get<Fcb>(at);

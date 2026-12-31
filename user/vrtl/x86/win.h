@@ -1500,7 +1500,7 @@ private:
         std::string text;
         uint32_t data = 0;
         uint16_t width = 0, height = 0;
-        std::vector<uint32_t> pixels[2]{};
+        std::vector<uint32_t> pixels[2]{{}, {}};
         void blit(uint32_t* dst, int stride, int w, int h, bool selected) const;
     };
     using Win16Menu = std::vector<Win16MenuItem>;
@@ -1785,6 +1785,7 @@ private:
     struct GlArrayState { uint32_t va = 0, size = 0, type = 0, stride = 0; bool vbo = false; };
     GlArrayState _gl_arrays[5]{};
     GlArrayState _gl_tex_arrays[8]{};
+    void gl_element(uint32_t at) const; // of the enabled arrays, as calls
     std::vector<uint32_t> _gl_2d_rgba;
     std::vector<uint8_t> _d3d_tex_scratch;
     std::string _gl_title = "vrtl Win32";

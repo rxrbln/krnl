@@ -61,14 +61,17 @@ struct RirBuilder {
     }
     Value fconv(u8 ty, Value a) { return add(f->newInst(::Op::FConv, ty, bb, IRFunc::zeroLoc, a)); }
     Value bitcast(u8 ty, Value a) { return add(f->newInst(::Op::Bitcast, ty, bb, IRFunc::zeroLoc, a)); }
-    Value fload(uint32_t bytes, Value address) {
+    // any: the address may be one that does not fit the size
+    Value fload(uint32_t bytes, Value address, bool any = false) {
         const Value i = f->newInst(::Op::Load, bytes == 4 ? IT_F32 : IT_F64, bb, IRFunc::zeroLoc, address);
         i->size = static_cast<u8>(bytes);
+        i->aux = any;
         return add(i);
     }
-    void fstore(uint32_t bytes, Value address, Value v) {
+    void fstore(uint32_t bytes, Value address, Value v, bool any = false) {
         const Value i = f->newInst(::Op::Store, IT_VOID, bb, IRFunc::zeroLoc, address, v);
         i->size = static_cast<u8>(bytes);
+        i->aux = any;
         add(i);
     }
     Value select(Value k, Value a, Value b) { return add(f->newInst(::Op::Select, IT_W, bb, IRFunc::zeroLoc, k, a, b)); }
@@ -115,14 +118,16 @@ struct RirBuilder {
         i->imm = idx;
         return add(i);
     }
-    Value load(uint32_t bytes, Value address) {
+    Value load(uint32_t bytes, Value address, bool any = false) {
         const Value i = f->newInst(::Op::Load, IT_W, bb, IRFunc::zeroLoc, address);
         i->size = static_cast<u8>(bytes);
+        i->aux = any;
         return add(i);
     }
-    void store(uint32_t bytes, Value address, Value v) {
+    void store(uint32_t bytes, Value address, Value v, bool any = false) {
         const Value i = f->newInst(::Op::Store, IT_VOID, bb, IRFunc::zeroLoc, address, v);
         i->size = static_cast<u8>(bytes);
+        i->aux = any;
         add(i);
     }
     Value load_trap(uint32_t bytes, Value address, Block* handler_bb) {

@@ -1104,7 +1104,7 @@ void Dpmi::call_real(abi::x86::VmRegs& g, bool interrupt, bool vector) {
         return;
     }
     RealCall c = _vm.get<RealCall>(block);
-    const uint16_t cs = vector ? _vm.get<uint16_t>(which * 4u + 2u) : c.cs, ip = vector ? _vm.get<uint16_t>(which * 4u) : c.ip;
+    const uint16_t cs = vector ? _vm.get<uint16_t>(which * 4u + 2u) : uint16_t{c.cs}, ip = vector ? _vm.get<uint16_t>(which * 4u) : uint16_t{c.ip};
     if (vector && interrupt && words == 0 && cs == kRom) {
         if (which == Mouse::kVector && ip == Mouse::kVector * kStub && _dos.mouse()) {
             const uint16_t ax = static_cast<uint16_t>(c.eax);
@@ -1168,8 +1168,8 @@ void Dpmi::call_real(abi::x86::VmRegs& g, bool interrupt, bool vector) {
     enter_real(g, cs, ip, interrupt);
     if (interrupt) g.rflags &= ~kEflagsIf;
     const uint32_t frame = interrupt ? 6 : 4;
-    const uint16_t dst_ss = c.ss || c.sp ? c.ss : _real_stack;
-    const uint16_t dst_sp = c.ss || c.sp ? c.sp : static_cast<uint16_t>(g.rsp + frame);
+    const uint16_t dst_ss = c.ss || c.sp ? uint16_t{c.ss} : _real_stack;
+    const uint16_t dst_sp = c.ss || c.sp ? uint16_t{c.sp} : static_cast<uint16_t>(g.rsp + frame);
     const uint32_t down = words * 2u + frame;
     uint16_t returns[3];
     for (uint32_t i = 0; i < 3; ++i) returns[i] = _vm.get<uint16_t>(linear(_real_stack, g.rsp + i * 2u));

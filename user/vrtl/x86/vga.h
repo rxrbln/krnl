@@ -5,6 +5,7 @@
 #pragma once
 
 #include "abi/drm.h"
+#include "abi/endian.h"
 #include "hw/vga.h"
 #include "vbe.h"
 
@@ -84,7 +85,7 @@ public:
     uint32_t dac_bits() const { return _dac_bits; }
     void set_glyph(uint32_t table, uint32_t c, uint32_t y, uint8_t v) {
         if (y >= kGlyph) return;
-        reinterpret_cast<uint8_t*>(&_cells[font(table) + (c & 0xFFu) * kGlyph + y])[2] = v, ++_dirty_gen;
+        *plane_byte(font(table) + (c & 0xFFu) * kGlyph + y, 4) = v, ++_dirty_gen;
     }
     uint32_t start() const { return _start_high << 16 | static_cast<uint32_t>(_crtc[hw::kVgaCrtcStartHigh]) << 8 | _crtc[hw::kVgaCrtcStartLow]; }
     uint32_t latched_start() const { return _latched_start; }
@@ -205,6 +206,10 @@ private:
     bool _simple_write0 = true;
     mutable uint32_t _dirty_gen = 1, _reg_gen = 1;
     mutable uint64_t _planar_dirty_pages = ~0ull;
+    // the byte of one plane (its bit in map) in a cell; those of the next addresses follow every 4 bytes
+    uint8_t* plane_byte(size_t cell, uint8_t map) {
+        return reinterpret_cast<uint8_t*>(&_cells[cell]) + (__builtin_ctz(map) ^ (abi::is_big_endian() ? 3 : 0));
+    }
     void mark_planar_cell(uint32_t idx) { _planar_dirty_pages |= uint64_t{1} << ((idx >> 10) & 63u); }
     void mark_planar_range(uint32_t start, uint32_t count) {
         if (count >= 65536u) { _planar_dirty_pages = ~0ull; return; }

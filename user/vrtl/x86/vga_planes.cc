@@ -28,7 +28,7 @@ void Vga::update_direct() {
     const bool all_planes = map == 0x0Fu;
     if (view() == View::kPlanes && _simple_write0 && (single_plane || all_planes) &&
         _cells.size() >= kPlane && _bank < _cells.size() / kPlane) {
-        _direct.base = reinterpret_cast<uint8_t*>(&_cells[static_cast<size_t>(_bank) * kPlane]) + (single_plane ? __builtin_ctz(map) : 0);
+        _direct.base = plane_byte(size_t{_bank} * kPlane, single_plane ? map : 1u);
         _direct.limit[0] = kPlane;
         _direct.limit[1] = kPlane - 1u;
         _direct.limit[2] = kPlane - 3u;
@@ -188,7 +188,7 @@ void Vga::store_fill(uint32_t at, uint32_t count, uint64_t value, uint32_t size)
             return;
         }
         if ((map & (map - 1u)) == 0 && total64 <= _cells.size() - start) {
-            uint8_t* dst = reinterpret_cast<uint8_t*>(&_cells[start]) + __builtin_ctz(map);
+            uint8_t* dst = plane_byte(start, map);
             uint8_t pat[8];
             for (uint32_t b = 0; b < size; ++b) pat[b] = static_cast<uint8_t>(value >> (b * 8u));
             for (uint32_t i = 0; i < count; ++i)
@@ -285,7 +285,7 @@ void Vga::store_copy(uint32_t at, const uint8_t* src, uint32_t total_bytes) {
         const uint32_t base = at + _bank * kPlane;
         const uint32_t start = base & mask;
         if ((map & (map - 1u)) == 0 && total_bytes <= _cells.size() - start) {
-            uint8_t* dst = reinterpret_cast<uint8_t*>(&_cells[start]) + __builtin_ctz(map);
+            uint8_t* dst = plane_byte(start, map);
             for (uint32_t i = 0; i < total_bytes; ++i, dst += 4u) *dst = src[i];
             mark_planar_range(start, total_bytes);
             ++_dirty_gen;
@@ -365,14 +365,14 @@ void Vga::store_planes_copy(uint32_t to_at, uint32_t from_at, uint32_t total_byt
 // With chain 4 the low bits of an address select the plane and are 0 in the plane's address.
 void Vga::unchain(const uint8_t* from) {
     if (!from) return;
-    for (uint32_t i = 0; i < kPlane; i += 4) __builtin_memcpy(&_cells[i], from + i, 4);
+    for (uint32_t i = 0; i < kPlane; i += 4) _cells[i] = abi::rd_le32(from + i);
     _planar_dirty_pages = ~0ull;
     ++_dirty_gen;
 }
 
 void Vga::chain(uint8_t* to) const {
     if (!to) return;
-    for (uint32_t i = 0; i < kPlane; i += 4) __builtin_memcpy(to + i, &_cells[i], 4);
+    for (uint32_t i = 0; i < kPlane; i += 4) abi::wr_le32(to + i, _cells[i]);
 }
 
 uint8_t Vga::pixel(uint32_t cell, uint32_t bit) const { return static_cast<uint8_t>((_cells[cells(cell)] >> bit & 0x01010101u) * 0x10204080u >> 28); }

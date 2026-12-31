@@ -5,6 +5,7 @@
 #include "dos.h"
 #include "dos_data.h"
 
+#include "abi/endian.h"
 #include "libc/dirent.h"
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
@@ -175,11 +176,11 @@ uint16_t Dos::find(bool first) {
         uint8_t drive;
         char pattern[kName + kExtension];
         uint8_t attribute;
-        uint16_t next, directory;
-        uint32_t unused;
+        abi::Le<uint16_t> next, directory;
+        abi::Le<uint32_t> unused;
         uint8_t found;
-        uint16_t time, date;
-        uint32_t size;
+        abi::Le<uint16_t> time, date;
+        abi::Le<uint32_t> size;
         char name[13];
     };
     static_assert(sizeof(Search) == 43);

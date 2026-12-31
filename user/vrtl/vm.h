@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "abi/endian.h"
 #include "abi/vm.h"
 #include "abi/vm_x86.h"
 #include "common/ring_client.h"
@@ -11,6 +12,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <type_traits>
 #include <vector>
 
 namespace vrtl {
@@ -144,6 +146,9 @@ public:
         __builtin_memcpy(dst, p, static_cast<size_t>(bytes));
         return true;
     }
+    // Numbers have the guest's byte order: put() and get(), or abi::Le
+    template <class T> requires(std::is_arithmetic_v<T> && sizeof(T) > 1) bool copy_to(uint64_t, const T*, uint64_t) = delete;
+    template <class T> requires(std::is_arithmetic_v<T> && sizeof(T) > 1) bool copy_from(T*, uint64_t, uint64_t) = delete;
     bool zero(uint64_t gpa, uint64_t bytes) {
         if (bytes == 0) return true;
         uint8_t* p = at_write(gpa, bytes);
@@ -179,15 +184,48 @@ public:
             if (__atomic_load_n(&_shown_seq, __ATOMIC_RELAXED) == seq0) return ro;
         }
     }
+    // From the byte order of the guest or to it
+    template <class T> static T little(T v) {
+        if constexpr (std::is_arithmetic_v<T> && sizeof(T) > 1) {
+            using Word = std::conditional_t<sizeof(T) == 8, uint64_t, std::conditional_t<sizeof(T) == 4, uint32_t, uint16_t>>;
+            return __builtin_bit_cast(T, abi::cpu_to_le(__builtin_bit_cast(Word, v)));
+        } else {
+            static_assert(!std::is_class_v<T> || alignof(T) == 1, "its fields are abi::Le");
+            return v;
+        }
+    }
+    // Numbers, arrays of them, and structures whose fields are abi::Le
     template <class T> bool put(uint64_t gpa, const T& v) {
         uint8_t* p = at(gpa, sizeof(v));
-        if (p) __builtin_memcpy(p, &v, sizeof(v));
+        if (p) store(p, v);
         return p != nullptr;
     }
     template <class T> T get(uint64_t gpa) {
-        T v{};
-        if (const uint8_t* p = at(gpa, sizeof(v))) __builtin_memcpy(&v, p, sizeof(v));
-        return v;
+        const uint8_t* p = at(gpa, sizeof(T));
+        return p ? load<T>(p) : T{};
+    }
+    template <class T> static T load(const uint8_t* p) {
+        T v;
+        __builtin_memcpy(&v, p, sizeof(v));
+        return little(v);
+    }
+    template <class T> static void load(T* to, const uint8_t* p, size_t count) {
+        if constexpr (abi::is_big_endian()) {
+            for (size_t i = 0; i < count; ++i) to[i] = load<T>(p + i * sizeof(T));
+        } else __builtin_memcpy(to, p, count * sizeof(T));
+    }
+    template <class T> static void store(uint8_t* p, const T& v) {
+        if constexpr (std::is_array_v<T>) {
+            for (const auto& e : v) store(p, e), p += sizeof(e);
+        } else {
+            const T image = little(v);
+            __builtin_memcpy(p, &image, sizeof(image));
+        }
+    }
+    template <class T> static void store(uint8_t* p, const T* from, size_t count) {
+        if constexpr (abi::is_big_endian()) {
+            for (size_t i = 0; i < count; ++i) store(p + i * sizeof(T), from[i]);
+        } else __builtin_memcpy(p, from, count * sizeof(T));
     }
 
     // Maps RAM where it was, or takes it away: accesses exit then.

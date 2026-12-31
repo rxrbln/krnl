@@ -26,7 +26,7 @@ struct Alu {
     void carry_overflow(bool c, bool o) { set(hw::kEflagsCf | hw::kEflagsOf, (c ? hw::kEflagsCf : 0u) | (o ? hw::kEflagsOf : 0u)); }
     uint64_t result(uint64_t r) {
         r &= mask();
-        const bool parity = !__builtin_parity(static_cast<uint32_t>(r & 0xFFu));
+        const bool parity = 0x9669u >> ((r ^ r >> 4) & 15u) & 1u; // of the low byte, even
         set(kResult, (r == 0 ? hw::kEflagsZf : 0u) | (top(r) ? hw::kEflagsSf : 0u) | (parity ? hw::kEflagsPf : 0u));
         return r;
     }

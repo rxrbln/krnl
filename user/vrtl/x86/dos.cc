@@ -6,6 +6,7 @@
 #include "dos_data.h"
 
 #include "hw/x86_regs.h"
+#include "abi/endian.h"
 #include "libc/errno.h"
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
@@ -19,7 +20,7 @@ namespace vrtl {
 
 using namespace hw;
 
-bool Dos::start(Machine& machine, const char* path, int argc, char** argv) {
+bool Dos::start(Machine& machine, const char* path, int argc, char* const* argv) {
     if (!_drives[2].mounted && !add_drive('C', ".")) return false;
     install(machine);
     // Leave DOS user interrupt vectors free. DOS/4GW needs a null vector
@@ -99,6 +100,8 @@ bool Dos::start(Machine& machine, const char* path, int argc, char** argv) {
         if (bat.read(run_path.c_str())) {
             std::string dir;
             if (const size_t sl = run_path.rfind('/'); sl != std::string::npos) dir = run_path.substr(0, sl + 1u);
+            std::string at, canon;
+            if (uint8_t on = 2; path_on_drive(run_path, at) && canonical(at.substr(0, at.rfind('\\') + 1u), canon, &on)) _drives[on].cwd = canon; // its programs are there
             const char* p = reinterpret_cast<const char*>(bat.data);
             const char* end = p + bat.size;
             while (p < end) {
@@ -721,8 +724,8 @@ void Dos::int21() {
     case 0x65: return national();
     case 0x69: { // the serial number of a drive
         struct [[gnu::packed]] {
-            uint16_t level;
-            uint32_t serial;
+            abi::Le<uint16_t> level;
+            abi::Le<uint32_t> serial;
             char label[11], type[8];
         } constexpr kInfo{0, 0, {'N', 'O', ' ', 'N', 'A', 'M', 'E', ' ', ' ', ' ', ' '}, {'F', 'A', 'T', '1', '6', ' ', ' ', ' '}};
         if (al() != 0 || !_vm.at(ds_dx, sizeof(kInfo))) return fail(kBadFunction);

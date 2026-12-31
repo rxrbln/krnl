@@ -11,6 +11,7 @@
 #include "comp/abi.h"
 #include "comp/compile.h"
 #include "comp/diag.h"
+#include "core/util/jit_target.h"
 #include "libc/signal.h"
 #include "libc/string.h"
 #include "libc/sys/mman.h"
@@ -239,11 +240,11 @@ void Lowering::sync_slots_to_state(bool sync_budget, bool sync_pinned) {
         }
         for (uint32_t i = 0; i < kGprs; ++i) {
             if (_xmm_slots_written >> i & 1u)
-                _b.fstore(8, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u)), _b.fload(8, _xmm_slot[i]));
+                _b.fstore(8, state_at(kXmm + i * 16u, 8), _b.fload(8, _xmm_slot[i]));
             else if (_xmm_ss_written >> i & 1u)
-                _b.fstore(4, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u)), _b.fload(4, _xmm_slot[i]));
+                _b.fstore(4, state_at(kXmm + i * 16u, 4), _b.fload(4, _xmm_slot[i]));
             else if (_xmm_v128_written >> i & 1u)
-                _b.vstore(IT_V32, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u)), _b.vload(IT_V32, _xmm_slot[i]));
+                _b.vstore(IT_V32, state_at(kXmm + i * 16u, 8), _b.vload(IT_V32, _xmm_slot[i]));
         }
     }
     if (_cc_jit && sync_pinned) {
@@ -292,11 +293,11 @@ void Lowering::sync_state(bool sync_budget, bool sync_pinned) {
     }
     for (uint32_t i = 0; i < kGprs; ++i) {
         if (_xmm_slots_written >> i & 1u)
-            _b.fstore(8, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u)), _b.fload(8, _xmm_slot[i]));
+            _b.fstore(8, state_at(kXmm + i * 16u, 8), _b.fload(8, _xmm_slot[i]));
         else if (_xmm_ss_written >> i & 1u)
-            _b.fstore(4, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u)), _b.fload(4, _xmm_slot[i]));
+            _b.fstore(4, state_at(kXmm + i * 16u, 4), _b.fload(4, _xmm_slot[i]));
         else if (_xmm_v128_written >> i & 1u)
-            _b.vstore(IT_V32, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u)), _b.vload(IT_V32, _xmm_slot[i]));
+            _b.vstore(IT_V32, state_at(kXmm + i * 16u, 8), _b.vload(IT_V32, _xmm_slot[i]));
     }
     if (sync_budget && _budget_slot) keep(4, offsetof(JitState, budget), _b.load(4, _budget_slot));
     sync_x87_top();
@@ -641,11 +642,11 @@ void Lowering::step(const JitInsn& n) {
     if (!_fast_tier) {
         for (uint32_t i = 0; i < kGprs; ++i) {
             if (_xmm_slots_mask >> i & 1u)
-                _b.fstore(8, _xmm_slot[i], _b.fload(8, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u))));
+                _b.fstore(8, _xmm_slot[i], _b.fload(8, state_at(kXmm + i * 16u, 8)));
             else if (_xmm_ss_mask >> i & 1u)
-                _b.fstore(4, _xmm_slot[i], _b.fload(4, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u))));
+                _b.fstore(4, _xmm_slot[i], _b.fload(4, state_at(kXmm + i * 16u, 4)));
             else if (_xmm_v128_mask >> i & 1u)
-                _b.vstore(IT_V32, _xmm_slot[i], _b.vload(IT_V32, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u))));
+                _b.vstore(IT_V32, _xmm_slot[i], _b.vload(IT_V32, state_at(kXmm + i * 16u, 8)));
         }
         if (_flag_slot[0]) {
             _b.store(4, _flag_slot[0], kept(4, offsetof(JitState, flags)));
@@ -2044,14 +2045,14 @@ void Lowering::block(uint32_t i) {
                     for (uint32_t j = 0; j < m; ++j) {
                         const JitInsn& ji = _region.insns[k + j];
                         const Value val = (ji.in.op == 0x68 || ji.in.op == 0x6A) ? immediate(ji, sw) : reg(ji.in.rm, sw, true);
-                        _b.store(sw, _b.at(addr, (m - 1u - j) * sw), val);
+                        guest_store(sw, _b.at(addr, (m - 1u - j) * sw), val);
                     }
                     set_reg(4, sw, new_sp, true);
                 } else {
                     const Value old_sp = _b.zext(gpr(4), sw);
                     const Value addr = access(kSs, old_sp, total, false, retry());
                     for (uint32_t j = 0; j < m; ++j)
-                        set_reg(_region.insns[k + j].in.rm, sw, _b.load(sw, _b.at(addr, j * sw)), true);
+                        set_reg(_region.insns[k + j].in.rm, sw, guest_load(sw, _b.at(addr, j * sw)), true);
                     set_reg(4, sw, _b.zext(_b.op(::Op::Add, old_sp, _b.c(total)), sw), true);
                 }
                 k += m - 1u;
@@ -2088,13 +2089,13 @@ void Lowering::block(uint32_t i) {
                     const uint16_t mask = is_sd ? _xmm_slots_mask : _xmm_ss_mask;
                     return (mask >> idx & 1u)
                                ? _xmm_slot[idx]
-                               : _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + idx * 16u));
+                               : state_at(kXmm + idx * 16u, is_sd ? 8 : 4);
                 };
                 const Value a = _b.fload(is_sd ? 8u : 4u, xmm_p(r));
                 Value bv = nullptr;
                 if (!mem) bv = _b.fload(is_sd ? 8u : 4u, xmm_p(rm));
-                else if (const Value ca = cached_addr(n.in, is_sd ? 8u : 4u, false)) bv = _b.fload(is_sd ? 8u : 4u, ca);
-                else bv = is_sd ? load_f64(n.in.seg, offset(n.in)) : _b.fload(4, access(n.in.seg, offset(n.in), 4, false, retry()));
+                else if (const Value ca = cached_addr(n.in, is_sd ? 8u : 4u, false)) bv = guest_fload(is_sd ? 8u : 4u, ca);
+                else bv = is_sd ? load_f64(n.in.seg, offset(n.in)) : guest_fload(4, access(n.in.seg, offset(n.in), 4, false, retry()));
                 Value cmp = nullptr;
                 bool flip = false;
                 if (cc == 4 || cc == 5) {
@@ -2263,11 +2264,11 @@ void Lowering::run() {
         }
         for (uint32_t i = 0; i < kGprs; ++i) {
             if (_xmm_slots_mask >> i & 1u)
-                _b.fstore(8, _xmm_slot[i], _b.fload(8, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u))));
+                _b.fstore(8, _xmm_slot[i], _b.fload(8, state_at(kXmm + i * 16u, 8)));
             else if (_xmm_ss_mask >> i & 1u)
-                _b.fstore(4, _xmm_slot[i], _b.fload(4, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u))));
+                _b.fstore(4, _xmm_slot[i], _b.fload(4, state_at(kXmm + i * 16u, 4)));
             else if (_xmm_v128_mask >> i & 1u)
-                _b.vstore(IT_V32, _xmm_slot[i], _b.vload(IT_V32, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + i * 16u))));
+                _b.vstore(IT_V32, _xmm_slot[i], _b.vload(IT_V32, state_at(kXmm + i * 16u, 8)));
         }
         if (!_cc_jit) _b.store(4, _budget_slot, kept(4, offsetof(JitState, budget)));
         if (_uses_flags || _writes_flags) {
@@ -3066,12 +3067,8 @@ bool compile(Region& r, int opt_level, CodeArena* arena, Jit* jit, CompileCache*
         jit->set_compile_cache(std::move(created));
     }
     if (!cc->target) {
-        const char* const host = hostTarget();
-        cc->target.reset(host ? targetByName(host) : nullptr);
-        if (cc->target) {
-            enableHostExts(*cc->target, false);
-            cc->target->machineOption("ieee"); // of i386, m68k and alpha: each result as of its type
-        }
+        cc->target = gpu::jit_host_target();
+        if (cc->target) cc->target->machineOption("ieee"); // of i386, m68k and alpha: each result as of its type
     }
     Target* const t = cc->target.get();
     if (!t) return false;
@@ -3171,7 +3168,7 @@ bool compile(Region& r, int opt_level, CodeArena* arena, Jit* jit, CompileCache*
         code.vol = code.readMem = code.clobMem = code.clobCC = true;
         return module.asms.n - 1u;
     };
-    const Lowering::Calls calls{resolve, can_patch ? add_patch_exit : nullptr, add_code, &hctx, chain_sig};
+    const Lowering::Calls calls{resolve, can_patch ? +add_patch_exit : nullptr, add_code, &hctx, chain_sig};
     constexpr const char* kEntry = "vrtl_region";
     IRFunc* const f = function(m, kEntry, IT_VOID, kUseCCJit ? 8u : 1u);
     if constexpr (kUseCCJit) f->abi.cc = CC_JIT;
@@ -3181,8 +3178,9 @@ bool compile(Region& r, int opt_level, CodeArena* arena, Jit* jit, CompileCache*
     const bool has_v128 = t->elfMachine == EM_X86_64 && t->vec.bytes == 16 && (t->features & FT_VEC) != 0;
     const bool has_vperm = has_v128 && t->vec.perm >= 16;
     const bool has_carry = (t->features & FT_CARRY) != 0;
+    const uint8_t strict = !(t->features & FT_MISALIGNED) ? Lowering::kStrictWords | Lowering::kStrictFloats : t->fpAligned ? Lowering::kStrictFloats : 0;
     Lowering(f, m.wordBits == 64, r, calls, opt_level <= 0, jit, (t->features & FT_MULHS) != 0, sink, fround_modes,
-             kUseCCJit, has_v128, has_vperm, has_carry, can_patch, false).run();
+             kUseCCJit, has_v128, has_vperm, has_carry, can_patch, false, strict).run();
 
     Obj& object = cc->object;
     reset_obj(object);

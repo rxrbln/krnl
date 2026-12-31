@@ -293,7 +293,7 @@ void Test::vbe_modes() {
     VbeInfo info{};
     check(static_cast<uint16_t>(int10(0x4F00).rax) == kVbeOk, "VBE information");
     info = vm.get<VbeInfo>(kBuffer);
-    check(!memcmp(info.signature, "VESA", 4) && info.version == 0x200 && info.memory == 128, "VBE information: %u blocks", info.memory);
+    check(!memcmp(info.signature, "VESA", 4) && info.version == 0x200 && info.memory == 128, "VBE information: %u blocks", uint32_t{info.memory});
     uint32_t count = 0;
     for (uint32_t at = linear(info.modes[1], info.modes[0]);; at += 2, ++count) {
         const uint32_t number = vm.get<uint16_t>(at);
@@ -303,7 +303,7 @@ void Test::vbe_modes() {
         const bool linear = m.attributes & kVbeLinear, text_mode = !(m.attributes & kVbeGraphics);
         check(static_cast<uint16_t>(int10(0x4F02, number | (linear ? kVbeModeLinear : 0u)).rax) == kVbeOk && static_cast<uint16_t>(int10(0x4F03).rbx) == (number | (linear ? kVbeModeLinear : 0u)), "VBE mode %Xh: not set", number);
         draw();
-        const uint32_t w = text_mode ? p.width / m.width * m.width : m.width, h = text_mode ? m.height * m.cell_height : m.height;
+        const uint32_t columns = m.width, rows = m.height, w = text_mode ? p.width / columns * columns : columns, h = text_mode ? rows * m.cell_height : rows;
         check(p.width == w && p.height == h, "VBE mode %Xh: %ux%u instead of %ux%u", number, p.width, p.height, w, h);
         if (text_mode) {
             check(vm.get<uint16_t>(0x44A) == m.width && vm.get<uint8_t>(0x484) + 1u == m.height, "VBE mode %Xh: %ux%u characters", number, vm.get<uint16_t>(0x44A), vm.get<uint8_t>(0x484) + 1u);
@@ -312,7 +312,7 @@ void Test::vbe_modes() {
         } else {
             if (number >= 0x10D && number <= 0x11A && (number - 0x10D) % 3 != 2) {
                 const bool rgb555 = (number - 0x10D) % 3 == 0;
-                check(m.bits == (rgb555 ? 15 : 16) && m.pitch == w * 2, "VBE mode %Xh: %u bpp, pitch %u", number, m.bits, m.pitch);
+                check(m.bits == (rgb555 ? 15 : 16) && m.pitch == w * 2, "VBE mode %Xh: %u bpp, pitch %u", number, m.bits, uint32_t{m.pitch});
                 check(m.red.bits == 5 && m.green.bits == (rgb555 ? 5 : 6) && m.blue.bits == 5 && m.rest.bits == (rgb555 ? 1 : 0), "VBE mode %Xh: color masks", number);
             }
             // Red, green and blue at the last pixel: by the bank, and the linear address has the same.
@@ -325,7 +325,7 @@ void Test::vbe_modes() {
                     poke(Vga::kWindow + ((at + i) & 0xFFFFu), static_cast<uint8_t>(v >> i * 8u));
                 }
                 uint32_t back = 0;
-                memcpy(&back, vm.at(m.address + at, bytes), bytes);
+                for (uint32_t i = 0; i < bytes; ++i) back |= uint32_t{vm.get<uint8_t>(m.address + at + i)} << i * 8u;
                 draw();
                 const uint32_t color = f.at == m.red.at ? 0xFF0000 : f.at == m.green.at ? 0xFF00 : 0xFF;
                 check(back == v && shown(w - 1, h - 1) == color, "VBE mode %Xh: %06X shown as %06X, read as %06X", number, v, shown(w - 1, h - 1), back);

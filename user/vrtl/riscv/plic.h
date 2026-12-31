@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include <vector>
 
-namespace vrtl {
+namespace vrtl::riscv {
 
 class Plic {
 public:
@@ -30,4 +30,4 @@ private:
     std::vector<Context> _contexts;
 };
 
-} // namespace vrtl
+} // namespace vrtl::riscv

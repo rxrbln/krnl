@@ -4,6 +4,7 @@
 
 #include "vbe.h"
 
+#include "abi/endian.h"
 #include "libc/string.h"
 #include "vga.h"
 
@@ -65,14 +66,15 @@ uint8_t* Vbe::pixel_at(uint32_t x, uint32_t y) const {
 }
 
 uint32_t Vbe::pixel(uint32_t x, uint32_t y) const {
-    uint32_t v = 0;
+    abi::Le<uint32_t> v = 0;
     if (const uint8_t* p = pixel_at(x, y)) memcpy(&v, p, _mode->bytes());
     return v;
 }
 
 void Vbe::set_pixel(uint32_t x, uint32_t y, uint32_t v) {
     if (uint8_t* p = pixel_at(x, y)) {
-        memcpy(p, &v, _mode->bytes());
+        const abi::Le<uint32_t> bytes = v;
+        memcpy(p, &bytes, _mode->bytes());
         _dirty_bands |= dirty_band_bits(y, y + 1u, _mode->height);
         ++_dirty_gen;
     }
@@ -192,12 +194,17 @@ void Vbe::render(const uint32_t (&colors)[256], Picture& p, uint64_t dirty_bands
         if (p.pixels16.size() != npix) p.pixels16.resize(npix);
         uint16_t* const base16 = p.pixels16.data();
         const size_t row_bytes = size_t{w} * 2u;
+        auto copy = [](uint16_t* to, const uint8_t* from, size_t bytes) {
+            memcpy(to, from, bytes);
+            if (abi::is_big_endian())
+                for (size_t i = 0; i < bytes / 2u; ++i) to[i] = abi::le16_to_cpu(to[i]);
+        };
         if (dirty_bands == ~0ull) {
             if (_pitch == row_bytes) {
-                memcpy(base16, _memory.host + _start, size_t{h} * row_bytes);
+                copy(base16, _memory.host + _start, size_t{h} * row_bytes);
             } else {
                 for (uint32_t y = 0; y < h; ++y)
-                    memcpy(base16 + size_t{y} * w, _memory.host + _start + size_t{y} * _pitch, row_bytes);
+                    copy(base16 + size_t{y} * w, _memory.host + _start + size_t{y} * _pitch, row_bytes);
             }
             return;
         }
@@ -210,10 +217,10 @@ void Vbe::render(const uint32_t (&colors)[256], Picture& p, uint64_t dirty_bands
             if (y0 >= h) break;
             const uint32_t y1 = (b0 + run) * band_h < h ? (b0 + run) * band_h : h;
             if (_pitch == row_bytes) {
-                memcpy(base16 + size_t{y0} * w, _memory.host + _start + size_t{y0} * _pitch, size_t{y1 - y0} * row_bytes);
+                copy(base16 + size_t{y0} * w, _memory.host + _start + size_t{y0} * _pitch, size_t{y1 - y0} * row_bytes);
             } else {
                 for (uint32_t y = y0; y < y1; ++y)
-                    memcpy(base16 + size_t{y} * w, _memory.host + _start + size_t{y} * _pitch, row_bytes);
+                    copy(base16 + size_t{y} * w, _memory.host + _start + size_t{y} * _pitch, row_bytes);
             }
         }
         return;
@@ -239,16 +246,14 @@ void Vbe::render(const uint32_t (&colors)[256], Picture& p, uint64_t dirty_bands
             case 24: {
                 uint32_t x = 0;
                 for (; x + 1u < w; ++x, from += 3) {
-                    uint32_t v;
-                    memcpy(&v, from, 4);
-                    to[x] = v & 0xFFFFFFu;
+                    to[x] = abi::rd_le32(from) & 0xFFFFFFu;
                 }
                 if (x < w) to[x] = static_cast<uint32_t>(from[2]) << 16 | static_cast<uint32_t>(from[1]) << 8 | from[0];
                 break;
             }
             default: {
                 uint32_t x = 0;
-                for (; x + 4u <= w; x += 4u) {
+                for (; !abi::is_big_endian() && x + 4u <= w; x += 4u) {
                     uint64_t p0 = 0, p1 = 0;
                     memcpy(&p0, from + size_t{x} * 4u, 8u);
                     memcpy(&p1, from + size_t{x + 2u} * 4u, 8u);
@@ -257,11 +262,7 @@ void Vbe::render(const uint32_t (&colors)[256], Picture& p, uint64_t dirty_bands
                     memcpy(to + x, &p0, 8u);
                     memcpy(to + x + 2u, &p1, 8u);
                 }
-                for (; x < w; ++x) {
-                    uint32_t px = 0;
-                    memcpy(&px, from + size_t{x} * 4u, 4u);
-                    to[x] = px & 0xFFFFFFu;
-                }
+                for (; x < w; ++x) to[x] = abi::rd_le32(from + size_t{x} * 4u) & 0xFFFFFFu;
                 break;
             }
             }

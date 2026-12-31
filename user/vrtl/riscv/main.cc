@@ -7,6 +7,7 @@
 #include "options.h"
 #include "virtio_console.h"
 #include "../linux_abi.h"
+#include "../x86/program.h"
 
 #include "libc/signal.h"
 #include "libc/stdio.h"
@@ -20,7 +21,8 @@ namespace {
 int usage(FILE* to) {
     fputs("usage: vrtl [OPTIONS] --kernel FILE\n"
           "       vrtl [OPTIONS] PROGRAM [ARGS]\n"
-          "Runs a RISC-V Linux image or ELF kernel with a serial console, or a Linux RISC-V 64 user ELF. Ctrl-A x ends it.\n"
+          "Runs a RISC-V Linux image or ELF kernel with a serial console, a Linux RISC-V 64 user ELF or an x86 program.\n"
+          "Ctrl-A x ends it.\n"
           "  -m, --memory MIB\n"
           "  -L, --sysroot DIR               sysroot prefix for dynamically linked Linux ELFs\n"
           "  -k, --kernel FILE\n"
@@ -39,6 +41,7 @@ int usage(FILE* to) {
           "      --console serial|virtio     console device (default serial)\n"
           "  -h, --help\n",
           to);
+    fputs(kProgramUsage, to);
     return to == stdout ? 0 : 2;
 }
 
@@ -47,7 +50,7 @@ constexpr option kOptions[] = {
     {"append", required_argument, nullptr, 'a'}, {"initrd", required_argument, nullptr, 'i'}, {"smp", required_argument, nullptr, 0},
     {"disk", required_argument, nullptr, 'd'},   {"share", required_argument, nullptr, 0},    {"9p", required_argument, nullptr, 0},
     {"net", required_argument, nullptr, 0},      {"mac", required_argument, nullptr, 0},      {"dns", required_argument, nullptr, 0},      {"publish", required_argument, nullptr, 'p'},
-    {"vsock", required_argument, nullptr, 0},    {"sound", required_argument, nullptr, 0},    {"console", required_argument, nullptr, 0}, {"sysroot", required_argument, nullptr, 'L'},
+    {"vsock", required_argument, nullptr, 0},    {"sound", required_argument, nullptr, 0},    {"console", required_argument, nullptr, 0},
     {nullptr, 0, nullptr, 0},
 };
 
@@ -92,43 +95,46 @@ int run_linux_riscv(Vm& vm, const char* path, int argc, char* const* argv, const
 
 extern "C" int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
-    constexpr unsigned long kMinMib = 16, kMaxMib = (Machine::kPorts > Machine::kRam ? Machine::kPorts - Machine::kRam : uint64_t{1} << 40) >> 20, kMaxHarts = 64;
-    const char *kernel = nullptr, *append = "", *initrd = nullptr, *sysroot = nullptr;
+    constexpr unsigned long kMinMib = 16, kMaxMib = (riscv::Machine::kPorts > riscv::Machine::kRam ? riscv::Machine::kPorts - riscv::Machine::kRam : uint64_t{1} << 40) >> 20, kMaxHarts = 64;
+    const char *kernel = nullptr, *append = "", *initrd = nullptr;
     GuestSpec spec;
+    Program program;
     unsigned long mib = 128, harts = 1;
     const char *name = nullptr, *value = nullptr;
-    for (int got; (got = next_option(argc, argv, kOptions, name, value)) != 0;) {
+    for (int got; (got = next_option(argc, argv, kOptions, name, value, kProgramOptions)) != 0;) {
         if (got < 0) return 2;
         auto is = [&name](const char* option) { return !strcmp(name, option); };
         if (is("help")) return usage(stdout);
         if (is("kernel")) kernel = value;
+        else if (is("memory") && parse_number(name, value, kMinMib, kMaxMib, mib)) program.mib = mib;
         else if (is("append")) append = value;
         else if (is("initrd")) initrd = value;
-        else if (is("sysroot")) sysroot = value;
-        else if (spec.parse(name, value) || (is("memory") && parse_number(name, value, kMinMib, kMaxMib, mib)) || (is("smp") && parse_number(name, value, 1, kMaxHarts, harts))) continue;
+        else if (program.parse(name, value) || spec.parse(name, value) || (is("smp") && parse_number(name, value, 1, kMaxHarts, harts))) continue;
         else return bad_option(name, value), 2;
     }
-    if (kernel ? optind != argc : optind >= argc) return usage(stderr);
+    if (kernel ? optind != argc : optind >= argc && !program.boot) return usage(stderr);
     if (!spec.net.valid()) return fputs("vrtl: the options of the network do not fit together\n", stderr), 2;
 
     Vm vm;
     if (!kernel) {
-        if (LinuxAbi::probe_elf(argv[optind]) != LinuxArch::kRiscv64)
-            return fprintf(stderr, "vrtl: %s: not a RISC-V 64 Linux ELF\n", argv[optind]), 1;
+        if (program.boot || LinuxAbi::probe_elf(argv[optind]) != LinuxArch::kRiscv64) {
+            Console console;
+            return program.run(vm, console, spec, argc - optind, argv + optind);
+        }
         if (!vm.create(static_cast<uint64_t>(mib) << 20, false, 0)) return 1;
-        return run_linux_riscv(vm, argv[optind], argc - optind, argv + optind, sysroot);
+        return run_linux_riscv(vm, argv[optind], argc - optind, argv + optind, program.sysroot);
     }
     Console console;
     Image image, ramdisk;
-    if (!image.read(kernel) || (initrd && !ramdisk.read(initrd)) || !vm.create(static_cast<uint64_t>(mib) << 20, false, Machine::kRam)) return 1;
-    Devices devices(Machine::kPciMemory, Machine::kPciIrq);
+    if (!image.read(kernel) || (initrd && !ramdisk.read(initrd)) || !vm.create(static_cast<uint64_t>(mib) << 20, false, riscv::Machine::kRam)) return 1;
+    Devices devices(riscv::Machine::kPciMemory, riscv::Machine::kPciIrq);
     if (!spec.add(vm, devices, static_cast<uint32_t>(harts))) return 1;
     VirtioConsole* vcon = nullptr;
     if (spec.virtio_console) {
         vcon = new VirtioConsole(vm, console);
         if (!devices.add(vcon)) return 1;
     }
-    Machine machine(vm, console, devices.pci, static_cast<uint32_t>(harts));
+    riscv::Machine machine(vm, console, devices.pci, static_cast<uint32_t>(harts));
     if (vcon) machine.set_virtio_console(vcon);
     if (!machine.load(image, ramdisk, append)) return 1;
     console.open();

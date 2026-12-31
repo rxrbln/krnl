@@ -116,7 +116,7 @@ inline uint32_t plic_context(const uint8_t* pairs, uint32_t len, uint32_t hart_i
 }
 
 // Advertise only named extensions. Full V and kernel support are checked separately.
-inline uint32_t crypto_features(const uint8_t* data, uint32_t len) {
+inline uint32_t isa_features(const uint8_t* data, uint32_t len) {
     if (!data || !len || data[len - 1] != 0) return 0;
     uint32_t mask = 0;
     for (uint32_t pos = 0; pos < len;) {
@@ -132,6 +132,11 @@ inline uint32_t crypto_features(const uint8_t* data, uint32_t len) {
             mask |= abi::kCpuAes | abi::kCpuAesDecrypt | abi::kCpuClmul | abi::kCpuSha256 | abi::kCpuSha512;
         if (ext("zkne")) mask |= abi::kCpuAes;
         if (ext("zknd")) mask |= abi::kCpuAesDecrypt;
+        if (ext("b")) mask |= abi::kCpuZba | abi::kCpuZbb | abi::kCpuZbs;
+        if (ext("zba")) mask |= abi::kCpuZba;
+        if (ext("zbb")) mask |= abi::kCpuZbb;
+        if (ext("zbs")) mask |= abi::kCpuZbs;
+        if (ext("zicond")) mask |= abi::kCpuZicond;
         if (ext("zbc") || ext("zbkc")) mask |= abi::kCpuClmul;
         if (ext("zknh")) mask |= abi::kCpuSha256 | abi::kCpuSha512;
         if (ext("zvbb")) mask |= abi::kCpuZvbb;
@@ -176,7 +181,7 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
             if (has_ext(isa, len, "xtheadmae") || n.has_compatible("thead,c906")) hw.thead_mae = true;
             all_hypervisor &= has_ext(isa, len, "h") || isa_has_letter(n.prop("riscv,isa"), 'h');
             if (!isa) isa = n.prop("riscv,isa", &len);
-            common &= crypto_features(isa, len);
+            common &= isa_features(isa, len);
             if (n.get_reg(0, addr, size) && addr == boot_hart) found_boot = true;
         }
         if (n.depth == 1 && str_eq(n.name, "cpus")) {

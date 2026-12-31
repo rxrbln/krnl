@@ -8,6 +8,7 @@
 #include "dos.h"
 #include "hw/x86_regs.h"
 
+#include "abi/endian.h"
 #include "libc/string.h"
 
 namespace vrtl {
@@ -266,8 +267,9 @@ uint8_t Ems::vcpi(abi::x86::VmRegs& g) {
             seg.selector = sel;
             const uint32_t off = sel & ~7u;
             if (!off || off + 7u > table_limit) return seg;
-            uint64_t d = 0;
-            if (!vcpi_copy_from(&d, table_base + off, 8u)) return seg;
+            abi::Le<uint64_t> desc{};
+            if (!vcpi_copy_from(&desc, table_base + off, 8u)) return seg;
+            const uint64_t d = desc;
             const uint32_t base = static_cast<uint32_t>(((d >> 16) & 0xFFFFFFu) | ((d >> 32) & 0xFF000000u));
             uint32_t limit = static_cast<uint32_t>((d & 0xFFFFu) | ((d >> 32) & 0xF0000u));
             const uint16_t attrib = static_cast<uint16_t>(((d >> 40) & 0xFFu) | ((d >> 44) & 0xF00u));
@@ -280,7 +282,7 @@ uint8_t Ems::vcpi(abi::x86::VmRegs& g) {
         if (g.cr0 & kCr0Pe) {
             // PM -> V86/Real Mode switch: skip 8-byte 32-bit CALL FAR return address on stack before frame[9]
             const uint32_t sp = static_cast<uint32_t>(g.ss.base + static_cast<uint32_t>(g.rsp) + 8u);
-            uint32_t frame[9]{};
+            abi::Le<uint32_t> frame[9]{};
             if (!vcpi_copy_from(frame, sp, sizeof(frame))) return kTooFar;
             g.cr0 &= ~(kCr0Pe | kCr0Pg);
             auto real_seg = [](uint16_t sel, uint16_t attr) -> abi::x86::VmSeg {
@@ -299,17 +301,17 @@ uint8_t Ems::vcpi(abi::x86::VmRegs& g) {
         }
         // V86/Real -> Protected Mode switch using linear struct at ESI
         struct [[gnu::packed]] VcpiSwitch {
-            uint32_t cr3;
-            uint32_t gdtr_ptr;
-            uint32_t idtr_ptr;
-            uint16_t ldtr;
-            uint16_t tr;
-            uint32_t eip;
-            uint16_t cs;
+            abi::Le<uint32_t> cr3;
+            abi::Le<uint32_t> gdtr_ptr;
+            abi::Le<uint32_t> idtr_ptr;
+            abi::Le<uint16_t> ldtr;
+            abi::Le<uint16_t> tr;
+            abi::Le<uint32_t> eip;
+            abi::Le<uint16_t> cs;
         };
         struct [[gnu::packed]] DescTable {
-            uint16_t limit;
-            uint32_t base;
+            abi::Le<uint16_t> limit;
+            abi::Le<uint32_t> base;
         };
         const uint32_t sw_addr = static_cast<uint32_t>(g.rsi);
         if (!_vm.at(sw_addr, sizeof(VcpiSwitch))) return kTooFar;
@@ -370,7 +372,7 @@ uint8_t Ems::resize(Handle& h, uint32_t pages) {
     Map map = _map;
     while (h.pages.size() > pages) {
         const uint16_t freed = h.pages.back();
-        for (uint16_t& p : map.pages)
+        for (auto& p : map.pages)
             if (p == freed) p = kNone;
         _page_owned[freed] = 0;
         _free.push_back(freed), h.pages.pop_back();
@@ -459,10 +461,10 @@ uint8_t Ems::map_pages(abi::x86::VmRegs& g, Handle& h) {
     Map map = _map;
     for (uint32_t i = 0; i < low16(g.rcx); ++i) {
         struct Entry {
-            uint16_t page, window;
+            abi::Le<uint16_t> page, window;
         };
         const Entry e = _vm.get<Entry>(linear(g.ds.selector, g.rsi + i * sizeof(Entry)));
-        const uint32_t window = sub ? window_at(e.window) : e.window;
+        const uint32_t window = sub ? window_at(e.window) : uint32_t{e.window};
         if (window >= kWindows) return kBadWindow;
         if (e.page != kNone && e.page >= h.pages.size()) return kBadPage;
         map.pages[window] = e.page == kNone ? kNone : h.pages[e.page];
@@ -534,7 +536,7 @@ template <class F> uint8_t Ems::each(const Region& r, uint32_t bytes, F&& f) {
 
 uint8_t Ems::move(abi::x86::VmRegs& g) {
     struct [[gnu::packed]] Request {
-        uint32_t bytes;
+        abi::Le<uint32_t> bytes;
         Region from, to;
     };
     const uint8_t sub = static_cast<uint8_t>(g.rax);

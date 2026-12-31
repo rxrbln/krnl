@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "abi/endian.h"
 #include "jit.h"
 #include "rir_builder.h"
 
@@ -17,6 +18,7 @@ struct Extended { // a number of Fpu::kExtended
 
 class Lowering {
 public:
+    static constexpr uint8_t kStrictWords = 1, kStrictFloats = 2; // accesses that the host has only at multiples of their size
     enum class Helper : uint8_t { kLoad, kStore, kCondition, kStep, kRepString, kSysFlow, kInvlpg, kPortOut, kPortIn, kRdtsc, kX87, kX87Number, kCount };
     struct Calls { // lazy external helper resolver + indirect tail-call signature + patchable direct exits
         uint32_t (*resolve)(void*, Helper) = nullptr;
@@ -27,10 +29,10 @@ public:
     };
     Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls, bool fast_tier = false, Jit* jit = nullptr,
              bool has_mulhs = true, const CompileSink* sink = nullptr, uint8_t fround_modes = 0,
-             bool cc_jit = false, bool has_v128 = false, bool has_vperm = false, bool has_carry = false, bool can_patch = false, bool use_traps = false)
+             bool cc_jit = false, bool has_v128 = false, bool has_vperm = false, bool has_carry = false, bool can_patch = false, bool use_traps = false, uint8_t strict = 0)
         : _b{f, nullptr, wide}, _region(region), _region_owner(sink && sink->region_owner ? sink->region_owner : &region), _shape(region.shape),
-          _mode64(region.shape.mode == 8), _has_mulhs(has_mulhs), _cc_jit(cc_jit), _has_v128(has_v128), _has_vperm(has_vperm), _has_carry(has_carry),
-          _can_patch(can_patch), _use_traps(use_traps), _fround_modes(fround_modes), _calls(calls), _jit(jit), _sink(sink), _fast_tier(fast_tier) {
+          _mode64(region.shape.mode == 8), _has_mulhs(has_mulhs), _cc_jit(cc_jit), _has_v128(has_v128 && !abi::is_big_endian()), _has_vperm(has_vperm), _has_carry(has_carry),
+          _can_patch(can_patch), _use_traps(use_traps), _strict(strict), _fround_modes(fround_modes), _calls(calls), _jit(jit), _sink(sink), _fast_tier(fast_tier) {
         for (uint32_t& id : _helper_id) id = ~0u;
     }
     void run();
@@ -126,9 +128,19 @@ private:
     };
 
     // State
-    void keep(uint32_t bytes, size_t offset, Value v) { _b.store(bytes, _b.at(_state, static_cast<uint32_t>(offset)), v); }
+    static constexpr size_t kXmm = offsetof(JitState, sse) + offsetof(JitState::Sse, xmm);
+    // Where the low bytes of a field are, which a big-endian host has at its end. The guest's registers have 64 bits.
+    static constexpr size_t field(size_t offset, uint32_t bytes) {
+        if (!abi::is_big_endian()) return offset;
+        constexpr size_t kSegs = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, cs), kCr2 = offsetof(JitState, cr2);
+        const bool wide = offset < kSegs || (offset < kCr2 ? (offset - kSegs & offsetof(abi::x86::VmSeg, base)) != 0
+                                                           : offset < kCr2 + 16u || offset - kXmm < sizeof(JitState::Sse::xmm));
+        return offset ^ ((wide ? 8u : offset == offsetof(JitState, io_val) ? 4u : bytes) - bytes);
+    }
+    Value state_at(size_t offset, uint32_t bytes) { return _b.at(_state, static_cast<uint32_t>(field(offset, bytes))); }
+    void keep(uint32_t bytes, size_t offset, Value v) { _b.store(bytes, state_at(offset, bytes), v); }
     void keep_region() { keep(sizeof(uintptr_t), offsetof(JitState, region), _b.word(reinterpret_cast<intptr_t>(_region_owner))); }
-    Value kept(uint32_t bytes, size_t offset) { return _b.load(bytes, _b.at(_state, static_cast<uint32_t>(offset))); }
+    Value kept(uint32_t bytes, size_t offset) { return _b.load(bytes, state_at(offset, bytes)); }
     bool has_fround(FRoundMode m) const { return (_fround_modes >> m & 1u) != 0; }
     bool is_const_direct32_ram(uint32_t cva, uint32_t bytes) const {
         if (_shape.mode != 4 || (_shape.direct & 3u) != 3u) return false;
@@ -194,6 +206,13 @@ private:
 
     // Memory (jit_memory.cc); it comes first in each instruction, which can be left there.
     Value access(Seg seg, Value offset, uint32_t bytes, bool write, Block* slow); // the host's address
+    Value swapped(Value v, uint32_t bytes) { return abi::is_big_endian() && bytes > 1 ? _b.op(::Op::Bswap, v, int64_t{bytes} * 8) : v; }
+    // Accesses of the guest's memory at an address of access(), which may be any
+    template <typename Emit> Value at_any(uint32_t bytes, Value at, bool strict, Emit emit);
+    Value guest_load(uint32_t bytes, Value at);
+    void guest_store(uint32_t bytes, Value at, Value v);
+    Value guest_fload(uint32_t bytes, Value at);
+    void guest_fstore(uint32_t bytes, Value at, Value v);
     Value seg_base(Seg seg);
     Value seg_relative(Seg seg, Value offset);
     void set_real_seg(uint32_t seg, Value sel);
@@ -204,11 +223,11 @@ private:
     Value offset(const Insn& in);
     Place place(const Insn& in, uint32_t rmw_bytes = 0);
     Value cached_addr(const Insn& in, uint32_t bytes, bool write);
-    Value get(const Place& p, uint32_t bytes, bool rex = false) { return p.memory ? (p.addr ? _b.load(bytes, p.addr) : load(p.seg, p.offset, bytes)) : reg(p.reg, bytes, rex); }
+    Value get(const Place& p, uint32_t bytes, bool rex = false) { return p.memory ? (p.addr ? guest_load(bytes, p.addr) : load(p.seg, p.offset, bytes)) : reg(p.reg, bytes, rex); }
     void put(const Place& p, uint32_t bytes, Value v, bool rex = false) {
         if (p.memory) {
             invalidate_cw_mem();
-            p.addr ? _b.store(bytes, p.addr, v) : store(p.seg, p.offset, bytes, v);
+            p.addr ? guest_store(bytes, p.addr, v) : store(p.seg, p.offset, bytes, v);
         } else {
             set_reg(p.reg, bytes, v, rex);
         }
@@ -235,6 +254,9 @@ private:
 
     // Instructions
     Value immediate(const JitInsn& n, uint32_t bytes);
+    Value patched(const int64_t& field) { // of an instruction, for the registers' size
+        return _b.load(gpr_bytes(), _b.word(reinterpret_cast<intptr_t>(&field) + (abi::is_big_endian() ? 8 - static_cast<intptr_t>(gpr_bytes()) : 0)));
+    }
     Value arithmetic(uint32_t which, Value a, Value b, uint32_t bytes, Flags& flags, bool live_flags = true);
     Value count(Value a, uint32_t bytes, bool down, Flags& flags, bool live_cf);
     void shift(uint32_t which, const Place& p, uint32_t bytes, uint32_t n, uint8_t live_flags, bool rex = false);
@@ -277,6 +299,7 @@ private:
     void x87_only_if(Value k);
     void x87_nearest();
     Value half_of(Value v, bool high);
+    Value f64_of(Value lo, Value hi);
     Value x87_to_single(Value v, uint32_t kind = 0, Value a = nullptr, Value b = nullptr);
     void x87_in_range(Value k, Value r, uint32_t kind, Value a, Value b); // or an exact zero
     Value x87_arith(uint32_t kind, Value a, Value b, bool single);
@@ -322,6 +345,7 @@ private:
     const Region* _region_owner;
     const JitShape _shape;
     const bool _mode64, _has_mulhs, _cc_jit, _has_v128, _has_vperm, _has_carry, _can_patch, _use_traps;
+    const uint8_t _strict;
     const uint8_t _fround_modes;
     const Calls _calls;
     uint32_t _helper_id[static_cast<size_t>(Helper::kCount)]{};

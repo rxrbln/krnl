@@ -1,8 +1,9 @@
-// Host target of the software GPU's JIT compilations
+// Host target of the JIT compilations of the software GPU and vrtl
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 
+#include "abi/vdso.h"
 #include "codegen/jit.h"
 #include "codegen/target.h"
 
@@ -46,6 +47,14 @@ inline std::unique_ptr<Target> jit_host_target() {
             }
         }
     }
+#elif defined(__riscv) && __riscv_xlen == 64 && !defined(__linux__)
+    const uint32_t cpu = abi::vdso_cpu_features(); // Linux: riscv_hwprobe in enableHostExts
+    if (cpu & abi::kCpuZba) T->enableExt({"zba"});
+    if (cpu & abi::kCpuZbb) T->enableExt({"zbb"});
+    if (cpu & abi::kCpuZbs) T->enableExt({"zbs"});
+    if (cpu & abi::kCpuZicond) T->enableExt({"zicond"});
+#elif defined(_ARCH_PWR7) && !defined(__linux__) // the CPU programs are built for (Linux: AT_HWCAP), AltiVec and VSX aside
+    for (const char* ext : {"fsqrt", "fprnd", "isel", "fpcvt", "ldbrx", "popcntd"}) T->enableExt({ext});
 #endif
     return T;
 }

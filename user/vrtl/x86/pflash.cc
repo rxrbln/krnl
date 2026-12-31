@@ -4,6 +4,7 @@
 
 #include "pflash.h"
 
+#include "abi/endian.h"
 #include "libc/errno.h"
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
@@ -107,7 +108,7 @@ uint32_t Pflash::read(uint64_t gpa, uint32_t bytes) {
     if (!contains_self(gpa, bytes)) return ~0u;
     const size_t off = static_cast<size_t>(gpa - _base);
     if (_mode == kArray) {
-        uint32_t v = 0;
+        abi::Le<uint32_t> v = 0;
         memcpy(&v, _data.data() + off, bytes <= 4 ? bytes : 4);
         return v;
     }

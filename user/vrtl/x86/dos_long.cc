@@ -5,6 +5,7 @@
 #include "dos.h"
 #include "dos_data.h"
 
+#include "abi/endian.h"
 #include "libc/string.h"
 #include "libc/strings.h"
 #include "libc/sys/stat.h"
@@ -20,9 +21,9 @@ constexpr uint32_t kMaxPath = 260, kMaxName = 255;
 constexpr uint8_t kHidden = 2, kSystemFile = 4, kDirectory = 0x10;
 
 struct [[gnu::packed]] FindData {
-    uint32_t attributes;
-    uint64_t created, accessed, written;
-    uint32_t size_high, size_low;
+    abi::Le<uint32_t> attributes;
+    abi::Le<uint64_t> created, accessed, written;
+    abi::Le<uint32_t> size_high, size_low;
     uint8_t reserved[8];
     char name[kMaxPath], alias[14];
 };
@@ -95,9 +96,9 @@ void Dos::long_names() {
     }
     case 0xA6: {
         struct [[gnu::packed]] Info {
-            uint32_t attributes;
-            uint64_t created, accessed, written;
-            uint32_t volume, size_high, size_low, links, id_high, id_low;
+            abi::Le<uint32_t> attributes;
+            abi::Le<uint64_t> created, accessed, written;
+            abi::Le<uint32_t> volume, size_high, size_low, links, id_high, id_low;
         };
         const File* const f = file(bx);
         struct stat st{};

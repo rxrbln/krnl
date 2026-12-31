@@ -100,7 +100,7 @@ void Bios::show_cursor() {
 void Bios::video_state() {
     if (static_cast<uint16_t>(_g->rbx) != 0) return;
     const uint32_t to = linear(_g->es.selector, _g->rdi);
-    const uint16_t functions[2] = {kRomVideo, kRom};
+    const abi::Le<uint16_t> functions[2] = {kRomVideo, kRom};
     uint8_t state[64]{};
     memcpy(state, functions, sizeof(functions));
     for (uint32_t i = 0; i < 0x1E; ++i) state[4 + i] = bda<uint8_t>(kMode + i);

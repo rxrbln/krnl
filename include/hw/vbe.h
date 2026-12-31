@@ -4,36 +4,38 @@
 
 #pragma once
 
+#include "abi/endian.h"
+
 #include <stdint.h>
 
 namespace hw {
 
 struct [[gnu::packed]] VbeInfo {
     char     signature[4]; // "VESA"; a caller that knows 2.0 has "VBE2" here and room for 512 bytes
-    uint16_t version;
-    uint16_t oem[2]; // far pointers
-    uint32_t capabilities;
-    uint16_t modes[2];
-    uint16_t memory; // in 64 KiB
+    abi::Le<uint16_t> version;
+    abi::Le<uint16_t> oem[2]; // far pointers
+    abi::Le<uint32_t> capabilities;
+    abi::Le<uint16_t> modes[2];
+    abi::Le<uint16_t> memory; // in 64 KiB
     // From here on 2.0
-    uint16_t revision;
-    uint16_t vendor[2], product[2], product_revision[2];
+    abi::Le<uint16_t> revision;
+    abi::Le<uint16_t> vendor[2], product[2], product_revision[2];
     uint8_t  reserved[222];
 };
 static_assert(sizeof(VbeInfo) == 256);
 
 struct [[gnu::packed]] VbeModeInfo {
-    uint16_t attributes;
+    abi::Le<uint16_t> attributes;
     uint8_t  window_a, window_b;
-    uint16_t granularity, window_size; // KiB
-    uint16_t segment_a, segment_b;
-    uint16_t function[2]; // sets the window
-    uint16_t pitch;
-    uint16_t width, height; // pixels, or characters of text modes
+    abi::Le<uint16_t> granularity, window_size; // KiB
+    abi::Le<uint16_t> segment_a, segment_b;
+    abi::Le<uint16_t> function[2]; // sets the window
+    abi::Le<uint16_t> pitch;
+    abi::Le<uint16_t> width, height; // pixels, or characters of text modes
     uint8_t  cell_width, cell_height, planes, bits, banks, model, bank_size, pages, one;
     struct [[gnu::packed]] Field { uint8_t bits, at; } red, green, blue, rest;
     uint8_t  direct;
-    uint32_t address; // of the linear memory
+    abi::Le<uint32_t> address; // of the linear memory
     uint8_t  reserved[212];
 };
 static_assert(sizeof(VbeModeInfo) == 256);

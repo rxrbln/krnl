@@ -62,11 +62,11 @@ Value Lowering::immediate(const JitInsn& n, uint32_t bytes) {
     if (n.patched && n.in.imm_bytes) {
         const uint64_t va = _region.base + n.rip + n.in.len - n.in.imm_bytes;
         if (!_mode64 && Jit::direct_field(_shape, va, _region.direct_end, _region.high_end)) {
-            Value v = _b.load(n.in.imm_bytes, _b.op(::Op::Add, _direct_ram, _b.c(static_cast<uint32_t>(va))));
+            Value v = guest_load(n.in.imm_bytes, _b.op(::Op::Add, _direct_ram, _b.c(static_cast<uint32_t>(va))));
             if (n.in.imm_bytes < bytes) v = _b.sext(v, n.in.imm_bytes);
             return _b.zext(v, bytes);
         }
-        return _b.zext(_b.load(_mode64 ? 8 : 4, _b.word(reinterpret_cast<intptr_t>(&n.in.imm))), bytes);
+        return _b.zext(patched(n.in.imm), bytes);
     }
     if (_mode64) {
         const uint64_t mask = bytes == 8 ? ~0ull : (1ull << (bytes * 8u)) - 1u;
@@ -319,7 +319,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             const Value new_sp = stack(-static_cast<int32_t>(total));
             const Value addr = access(kSs, new_sp, total, true, retry());
             invalidate_cw_mem();
-            for (uint32_t i = 0; i < 8; ++i) _b.store(bytes, _b.at(addr, (7u - i) * bytes), vals[i]);
+            for (uint32_t i = 0; i < 8; ++i) guest_store(bytes, _b.at(addr, (7u - i) * bytes), vals[i]);
             set_reg(kSp, _shape.stack, new_sp, true);
             return true;
         }
@@ -333,7 +333,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
             const Value sp = stack(0);
             const Value addr = access(kSs, sp, total, false, retry());
             for (uint32_t i = 0; i < 8; ++i)
-                if (7u - i != kSp) set_reg(7u - i, bytes, _b.load(bytes, _b.at(addr, i * bytes)), true);
+                if (7u - i != kSp) set_reg(7u - i, bytes, guest_load(bytes, _b.at(addr, i * bytes)), true);
             set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(total)), true);
             return true;
         }
@@ -348,14 +348,14 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         if (!_mode64) return false;
         const uint32_t from = bytes == 2 ? 2u : 4u;
         const Value ca = cached_addr(in, from, false);
-        const Value v = ca ? _b.load(from, ca) : get(place(in), from, in.rex);
+        const Value v = ca ? guest_load(from, ca) : get(place(in), from, in.rex);
         set_reg(in.reg, bytes, bytes == 8 ? _b.sext(v, 4) : v, in.rex);
         return true;
     }
     case 0x68: case 0x6A: push(bytes, immediate(n, bytes)); return true;
     case 0x69: case 0x6B: {
         const Value ca = cached_addr(in, bytes, false);
-        const Value m = ca ? _b.load(bytes, ca) : get(place(in), bytes, in.rex);
+        const Value m = ca ? guest_load(bytes, ca) : get(place(in), bytes, in.rex);
         multiply_low(in, m, immediate(n, bytes), live_flags);
         return true;
     }
@@ -369,7 +369,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
     }
     case 0x84: case 0x85: {
         const Value ca = cached_addr(in, bytes, false);
-        const Value m = ca ? _b.load(bytes, ca) : get(place(in), bytes, in.rex);
+        const Value m = ca ? guest_load(bytes, ca) : get(place(in), bytes, in.rex);
         arithmetic(4, m, reg(in.reg, bytes, in.rex), bytes, flags);
         if (live_flags) set_flags(flags);
         return true;
@@ -384,7 +384,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
     case 0x88: case 0x89: {
         const Value v = reg(in.reg, bytes, in.rex);
         if (const Value a = cached_addr(in, bytes, true)) {
-            _b.store(bytes, a, v);
+            guest_store(bytes, a, v);
             if (bytes == 2) {
                 const int8_t rc = known_x87_rc(v);
                 if (rc >= 0) {
@@ -405,7 +405,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         return true;
     }
     case 0x8A: case 0x8B: {
-        if (const Value a = cached_addr(in, bytes, false)) set_reg(in.reg, bytes, _b.load(bytes, a), in.rex);
+        if (const Value a = cached_addr(in, bytes, false)) set_reg(in.reg, bytes, guest_load(bytes, a), in.rex);
         else set_reg(in.reg, bytes, get(place(in), bytes, in.rex), in.rex);
         return true;
     }
@@ -923,7 +923,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         if (which) return false;
         if (const Value a = cached_addr(in, bytes, true)) {
             const Value iv = immediate(n, bytes);
-            _b.store(bytes, a, iv);
+            guest_store(bytes, a, iv);
             if (bytes == 2) {
                 const int8_t rc = known_x87_rc(iv);
                 if (rc >= 0) {
@@ -974,7 +974,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
     case 0xF6: case 0xF7: {
         if (which < 2) {
             const Value ca = cached_addr(in, bytes, false);
-            const Value m = ca ? _b.load(bytes, ca) : get(place(in), bytes, in.rex);
+            const Value m = ca ? guest_load(bytes, ca) : get(place(in), bytes, in.rex);
             arithmetic(4, m, immediate(n, bytes), bytes, flags);
             if (live_flags) set_flags(flags);
             return true;
@@ -992,7 +992,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         }
         if (which <= 5) {
             const Value ca = cached_addr(in, bytes, false);
-            const Value b = ca ? _b.load(bytes, ca) : get(place(in), bytes, in.rex);
+            const Value b = ca ? guest_load(bytes, ca) : get(place(in), bytes, in.rex);
             if (bytes == 1) {
                 const Value a = reg(kAx, 1, true);
                 const Value r = which == 5 ? _b.zext(_b.op(::Op::Mul, _b.sext(a, 1), _b.sext(b, 1)), 2) : _b.op(::Op::Mul, a, b);
@@ -1039,7 +1039,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         if (bytes > 2 && !_b.wide) return false;
         const bool sign = which == 7;
         const Value ca = cached_addr(in, bytes, false);
-        const Value div_raw = ca ? _b.load(bytes, ca) : get(place(in), bytes, in.rex);
+        const Value div_raw = ca ? guest_load(bytes, ca) : get(place(in), bytes, in.rex);
         Block* const nz = _b.block();
         _b.br(is(::Op::Eq, div_raw, bytes == 8 ? _b.c64(0) : _b.c(0)), retry(), nz, RirBuilder::kNever);
         _b.bb = nz;
@@ -1128,7 +1128,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
         }
         if (which != 6 || op == 0xFE) return false;
         const Value ca = cached_addr(in, bytes, false);
-        push(bytes, ca ? _b.load(bytes, ca) : get(place(in), bytes, in.rex));
+        push(bytes, ca ? guest_load(bytes, ca) : get(place(in), bytes, in.rex));
         return true;
     }
     default: return false;
@@ -1158,7 +1158,7 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
     }
     if ((op & 0xF0u) == 0x40) {
         const Value ca = cached_addr(in, bytes, false);
-        const Value v = ca ? _b.load(bytes, ca) : get(place(in), bytes, in.rex);
+        const Value v = ca ? guest_load(bytes, ca) : get(place(in), bytes, in.rex);
         set_reg(in.reg, bytes, _b.select(condition(op & 15u), v, reg(in.reg, bytes, in.rex)), in.rex);
         return true;
     }
@@ -1379,14 +1379,14 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
     }
     case 0xAF: {
         const Value ca = cached_addr(in, bytes, false);
-        const Value m = ca ? _b.load(bytes, ca) : get(place(in), bytes, in.rex);
+        const Value m = ca ? guest_load(bytes, ca) : get(place(in), bytes, in.rex);
         multiply_low(in, reg(in.reg, bytes, in.rex), m, live_flags);
         return true;
     }
     case 0xB6: case 0xB7: case 0xBE: case 0xBF: {
         const uint32_t from = op & 1u ? 2 : 1;
         const Value ca = cached_addr(in, from, false);
-        const Value v = ca ? _b.load(from, ca) : get(place(in), from, in.rex);
+        const Value v = ca ? guest_load(from, ca) : get(place(in), from, in.rex);
         set_reg(in.reg, bytes, op & 8u ? _b.zext(_b.sext(v, from), bytes) : v, in.rex);
         return true;
     }
@@ -1497,10 +1497,10 @@ bool Lowering::plain_sse(const JitInsn& n) {
     if ((n.patched && in.imm_bytes) || !supports_sse(in)) return false;
     const uint32_t op = in.op & 0xFFu, r = in.reg & 15u, rm = in.rm & 15u;
     const bool mem = in.mod != 3, f2 = in.rep == 0xF2, f3 = in.rep == 0xF3;
-    auto xmm_off = [](uint32_t idx) { return offsetof(JitState, sse) + offsetof(JitState::Sse, xmm) + (idx & 15u) * 16u; };
-    auto xmm_ptr = [&](uint32_t idx) { return _b.at(_state, static_cast<uint32_t>(xmm_off(idx))); };
+    auto xmm_off = [](uint32_t idx) { return kXmm + (idx & 15u) * 16u; };
+    auto xmm_ptr = [&](uint32_t idx, uint32_t bytes = 8) { return state_at(xmm_off(idx), bytes); };
     auto xmm_sd = [&](uint32_t idx) { return (_xmm_slots_mask >> (idx & 15u) & 1u) ? _xmm_slot[idx & 15u] : xmm_ptr(idx); };
-    auto xmm_ss = [&](uint32_t idx) { return (_xmm_ss_mask >> (idx & 15u) & 1u) ? _xmm_slot[idx & 15u] : xmm_ptr(idx); };
+    auto xmm_ss = [&](uint32_t idx) { return (_xmm_ss_mask >> (idx & 15u) & 1u) ? _xmm_slot[idx & 15u] : xmm_ptr(idx, 4); };
     auto xmm_v128 = [&](uint32_t idx) { return (_xmm_v128_mask >> (idx & 15u) & 1u) ? _xmm_slot[idx & 15u] : xmm_ptr(idx); };
     auto zero_q = [&](size_t off) {
         if (_b.wide) keep(8, off, _b.c64(0));
@@ -1512,10 +1512,19 @@ bool Lowering::plain_sse(const JitInsn& n) {
         if (const Value ca = cached_addr(in, bytes, write)) return ca;
         return access(in.seg, offset(in), bytes, write, retry());
     };
+    auto operand = [&]() -> Value { // 16 bytes in the order of the registers
+        if (!mem) return xmm_v128(rm);
+        const Value from = sse_mem(16, false);
+        if (!abi::is_big_endian() && !_strict) return from;
+        const Value copy = _b.slot(16, 16);
+        for (uint32_t at = 0; at < 16; at += 8) _b.store(8, _b.at(copy, at), guest_load(8, _b.at(from, at)));
+        return copy;
+    };
+    auto part = [&](Value x, uint32_t at, uint32_t bytes) { return _b.at(x, abi::is_big_endian() ? at ^ (8u - bytes) : at); };
 
     if ((in.op & ~0xFFu) == kOp0F38) {
         if (op == 0x00) { // PSHUFB (SSSE3)
-            const Value dst = xmm_v128(r), src = mem ? sse_mem(16, false) : xmm_v128(rm);
+            const Value dst = xmm_v128(r), src = operand();
             _b.vstore(IT_V8, dst, vperm(IT_V8, _b.vload(IT_V8, dst), _b.vload(IT_V8, src)));
             return true;
         }
@@ -1523,13 +1532,13 @@ bool Lowering::plain_sse(const JitInsn& n) {
             Value zf = nullptr, cf = nullptr;
             if (_has_v128) {
                 const Value a = _b.vload(IT_V64, xmm_v128(r));
-                const Value b = _b.vload(IT_V64, mem ? sse_mem(16, false) : xmm_v128(rm));
+                const Value b = _b.vload(IT_V64, operand());
                 const Value ab = _b.vop(::Op::And, IT_V64, a, b);
                 const Value nab = _b.vop(::Op::And, IT_V64, _b.vunary(::Op::Not, IT_V64, a), b);
                 zf = is(::Op::Eq, _b.op(::Op::Or, vextract(ab, 0, 8), vextract(ab, 1, 8)), _b.c64(0));
                 cf = is(::Op::Eq, _b.op(::Op::Or, vextract(nab, 0, 8), vextract(nab, 1, 8)), _b.c64(0));
             } else {
-                const Value src = mem ? sse_mem(16, false) : xmm_ptr(rm);
+                const Value src = operand();
                 const Value a0 = kept(8, xmm_off(r)), a1 = kept(8, xmm_off(r) + 8u);
                 const Value b0 = _b.load(8, src), b1 = _b.load(8, _b.at(src, 8));
                 zf = is(::Op::Eq, _b.op(::Op::Or, _b.op(::Op::And, a0, b0), _b.op(::Op::And, a1, b1)), _b.c64(0));
@@ -1542,7 +1551,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
             return true;
         }
         if (op == 0x40) { // PMULLD (SSE4.1)
-            const Value src = mem ? sse_mem(16, false) : xmm_v128(rm);
+            const Value src = operand();
             if (_has_v128) {
                 const Value dst = xmm_v128(r);
                 _b.vstore(IT_V32, dst, _b.vop(::Op::Mul, IT_V32, _b.vload(IT_V32, dst), _b.vload(IT_V32, src)));
@@ -1551,7 +1560,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
             const Value dst = xmm_ptr(r);
             for (uint32_t lane = 0; lane < 4; ++lane) {
                 const uint32_t off = lane * 4u;
-                _b.store(4, _b.at(dst, off), _b.zext(_b.op(::Op::Mul, _b.load(4, _b.at(dst, off)), _b.load(4, _b.at(src, off))), 4));
+                _b.store(4, part(dst, off, 4), _b.zext(_b.op(::Op::Mul, _b.load(4, part(dst, off, 4)), _b.load(4, part(src, off, 4))), 4));
             }
             return true;
         }
@@ -1564,8 +1573,8 @@ bool Lowering::plain_sse(const JitInsn& n) {
         auto dst_fp = [&](uint32_t idx) { return f2 ? xmm_sd(idx) : xmm_ss(idx); };
         auto load_fp = [&] {
             if (!mem) return _b.fload(fb, dst_fp(rm));
-            if (const Value ca = cached_addr(in, fb, false)) return _b.fload(fb, ca);
-            return f2 ? load_f64(in.seg, offset(in)) : _b.fload(4, access(in.seg, offset(in), 4, false, retry()));
+            if (const Value ca = cached_addr(in, fb, false)) return guest_fload(fb, ca);
+            return f2 ? load_f64(in.seg, offset(in)) : guest_fload(4, access(in.seg, offset(in), 4, false, retry()));
         };
         if (op == 0x10) { // MOVSD / MOVSS load
             const Value v = load_fp();
@@ -1580,9 +1589,9 @@ bool Lowering::plain_sse(const JitInsn& n) {
             const Value v = _b.fload(fb, dst_fp(r));
             if (mem) {
                 invalidate_cw_mem();
-                if (const Value ca = cached_addr(in, fb, true)) _b.fstore(fb, ca, v);
+                if (const Value ca = cached_addr(in, fb, true)) guest_fstore(fb, ca, v);
                 else if (f2) store_f64(in.seg, offset(in), v);
-                else _b.fstore(4, access(in.seg, offset(in), 4, true, retry()), v);
+                else guest_fstore(4, access(in.seg, offset(in), 4, true, retry()), v);
             } else {
                 _b.fstore(fb, dst_fp(rm), v);
             }
@@ -1591,7 +1600,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
         if (op == 0x2A) { // CVTSI2SD / CVTSI2SS
             const uint32_t bytes = in.size == 8 ? 8u : 4u;
             const Value ca = cached_addr(in, bytes, false);
-            const Value iv = ca ? _b.load(bytes, ca) : get(place(in), bytes, in.rex);
+            const Value iv = ca ? guest_load(bytes, ca) : get(place(in), bytes, in.rex);
             _b.fstore(fb, dst_fp(r), _b.itof(bytes == 8 ? iv : _b.sext(iv, 4), fty));
             return true;
         }
@@ -1609,9 +1618,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
         }
         if (op == 0x5A) { // CVTSD2SS (F2) / CVTSS2SD (F3)
             const Value v = load_fp();
-            const uint16_t dst_mask = f2 ? _xmm_ss_mask : _xmm_slots_mask;
-            const Value dp = (dst_mask >> r & 1u) ? _xmm_slot[r] : xmm_ptr(r);
-            _b.fstore(f2 ? 4u : 8u, dp, _b.fconv(f2 ? IT_F32 : IT_F64, v));
+            _b.fstore(f2 ? 4u : 8u, f2 ? xmm_ss(r) : xmm_sd(r), _b.fconv(f2 ? IT_F32 : IT_F64, v));
             return true;
         }
         const Value b = load_fp();
@@ -1632,8 +1639,8 @@ bool Lowering::plain_sse(const JitInsn& n) {
         const Value a = _b.fload(is_sd ? 8u : 4u, is_sd ? xmm_sd(r) : xmm_ss(r));
         Value b = nullptr;
         if (!mem) b = _b.fload(is_sd ? 8u : 4u, is_sd ? xmm_sd(rm) : xmm_ss(rm));
-        else if (const Value ca = cached_addr(in, is_sd ? 8u : 4u, false)) b = _b.fload(is_sd ? 8u : 4u, ca);
-        else b = is_sd ? load_f64(in.seg, offset(in)) : _b.fload(4, access(in.seg, offset(in), 4, false, retry()));
+        else if (const Value ca = cached_addr(in, is_sd ? 8u : 4u, false)) b = guest_fload(is_sd ? 8u : 4u, ca);
+        else b = is_sd ? load_f64(in.seg, offset(in)) : guest_fload(4, access(in.seg, offset(in), 4, false, retry()));
         const Value lt = _b.fcmp(::Op::FLt, a, b);
         const Value eq = _b.fcmp(::Op::FEq, a, b);
         const Value gt = _b.fcmp(::Op::FLt, b, a);
@@ -1657,12 +1664,12 @@ bool Lowering::plain_sse(const JitInsn& n) {
         if (op == 0x13 || op == 0x17) {
             const uint32_t lane = op == 0x17 ? 1u : 0u;
             const Value val = _has_v128 ? vextract(_b.vload(IT_V64, xmm_v128(r)), lane, 8) : kept(8, xmm_off(r) + lane * 8u);
-            _b.store(8, sse_mem(8, true), val);
+            guest_store(8, sse_mem(8, true), val);
             return true;
         }
         const uint32_t lane = op == 0x16 ? 1u : 0u;
         if (mem) {
-            const Value v = _b.load(8, sse_mem(8, false));
+            const Value v = guest_load(8, sse_mem(8, false));
             if (_has_v128) _b.vstore(IT_V64, xmm_v128(r), _b.vinsert_lane(IT_V64, _b.vload(IT_V64, xmm_v128(r)), v, lane, 8));
             else keep(8, xmm_off(r) + lane * 8u, v);
         } else if (op == 0x12) { // MOVHLPS: dst.lo = src.hi, dst.hi unchanged
@@ -1695,7 +1702,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
         return true;
     }
     if (op == 0x5B) { // CVTDQ2PS (0F 5B) / CVTTPS2DQ (F3 0F 5B)
-        const Value src = mem ? sse_mem(16, false) : (_has_v128 ? xmm_v128(rm) : xmm_ptr(rm));
+        const Value src = operand();
         if (_has_v128) {
             const Value dst = xmm_v128(r);
             if (f3) _b.vstore(IT_V32, dst, vftoi(IT_V32, _b.vload(IT_VF32, src)));
@@ -1707,21 +1714,21 @@ bool Lowering::plain_sse(const JitInsn& n) {
             const Value lo = _b.f32(static_cast<int32_t>(0xCF000000u)), hi = _b.f32(static_cast<int32_t>(0x4F000000u));
             for (uint32_t lane = 0; lane < 4; ++lane) {
                 const uint32_t off = lane * 4u;
-                const Value v = _b.fload(4, _b.at(src, off));
+                const Value v = _b.fload(4, part(src, off, 4));
                 const Value ok = _b.op(::Op::And, _b.fcmp(::Op::FLe, lo, v), _b.fcmp(::Op::FLt, v, hi));
-                _b.store(4, _b.at(dst, off), _b.select(ok, _b.ftoi(v, 4), _b.c(0x80000000u)));
+                _b.store(4, part(dst, off, 4), _b.select(ok, _b.ftoi(v, 4), _b.c(0x80000000u)));
             }
         } else {
             for (uint32_t lane = 0; lane < 4; ++lane) {
                 const uint32_t off = lane * 4u;
-                _b.fstore(4, _b.at(dst, off), _b.itof(_b.sext(_b.load(4, _b.at(src, off)), 4), IT_F32));
+                _b.fstore(4, part(dst, off, 4), _b.itof(_b.sext(_b.load(4, part(src, off, 4)), 4), IT_F32));
             }
         }
         return true;
     }
     if (op == 0x51 || op == 0x58 || op == 0x59 || op == 0x5C || op == 0x5D || op == 0x5E || op == 0x5F) { // SQRT/ADD/MUL/SUB/MIN/DIV/MAX PS/PD
         const bool pd = in.p66;
-        const Value src = mem ? sse_mem(16, false) : (_has_v128 ? xmm_v128(rm) : xmm_ptr(rm));
+        const Value src = operand();
         const Value dst = _has_v128 ? xmm_v128(r) : xmm_ptr(r);
         const ::Op fo = op == 0x58 ? ::Op::FAdd : op == 0x59 ? ::Op::FMul : op == 0x5C ? ::Op::FSub :
                         op == 0x5D ? ::Op::FMin : op == 0x5E ? ::Op::FDiv : ::Op::FMax;
@@ -1736,8 +1743,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
         const u8 fty = pd ? IT_F64 : IT_F32;
         for (uint32_t lane = 0; lane < lanes; ++lane) {
             const uint32_t off = lane * fb;
-            const Value sp = off ? _b.at(src, off) : src;
-            const Value dp = off ? _b.at(dst, off) : dst;
+            const Value sp = part(src, off, fb), dp = part(dst, off, fb);
             const Value bv = _b.fload(fb, sp);
             const Value rv = op == 0x51 ? _b.funary(::Op::FSqrt, bv, fty) : _b.fop(fo, _b.fload(fb, dp), bv, fty);
             _b.fstore(fb, dp, rv);
@@ -1745,7 +1751,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
         return true;
     }
     if (op == 0x64 || op == 0x65 || op == 0x66) { // PCMPGTB / W / D
-        const Value src = mem ? sse_mem(16, false) : (_has_v128 ? xmm_v128(rm) : xmm_ptr(rm));
+        const Value src = operand();
         if (_has_v128) {
             const u8 vty = op == 0x64 ? IT_V8 : op == 0x65 ? IT_V16 : IT_V32;
             const Value dst = xmm_v128(r);
@@ -1756,9 +1762,9 @@ bool Lowering::plain_sse(const JitInsn& n) {
         const Value dst = xmm_ptr(r);
         for (uint32_t lane = 0; lane < lanes; ++lane) {
             const uint32_t off = lane * lb;
-            const Value a = _b.sext(_b.load(lb, _b.at(dst, off)), lb);
-            const Value b = _b.sext(_b.load(lb, _b.at(src, off)), lb);
-            _b.store(lb, _b.at(dst, off), _b.select(is(::Op::LtS, b, a), _b.c(~0u), _b.c(0)));
+            const Value a = _b.sext(_b.load(lb, part(dst, off, lb)), lb);
+            const Value b = _b.sext(_b.load(lb, part(src, off, lb)), lb);
+            _b.store(lb, part(dst, off, lb), _b.select(is(::Op::LtS, b, a), _b.c(~0u), _b.c(0)));
         }
         return true;
     }
@@ -1772,7 +1778,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
             }
             return true;
         }
-        const Value src = mem ? sse_mem(16, false) : (_has_v128 ? xmm_v128(rm) : xmm_ptr(rm));
+        const Value src = operand();
         if (_has_v128) {
             const u8 vty = op == 0x74 ? IT_V8 : op == 0x75 ? IT_V16 : IT_V32;
             const Value dst = xmm_v128(r);
@@ -1794,7 +1800,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
         return true;
     }
     if (op == 0xD5) { // PMULLW
-        const Value src = mem ? sse_mem(16, false) : (_has_v128 ? xmm_v128(rm) : xmm_ptr(rm));
+        const Value src = operand();
         if (_has_v128) {
             const Value dst = xmm_v128(r);
             _b.vstore(IT_V16, dst, _b.vop(::Op::Mul, IT_V16, _b.vload(IT_V16, dst), _b.vload(IT_V16, src)));
@@ -1803,7 +1809,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
         const Value dst = xmm_ptr(r);
         for (uint32_t lane = 0; lane < 8; ++lane) {
             const uint32_t off = lane * 2u;
-            _b.store(2, _b.at(dst, off), _b.zext(_b.op(::Op::Mul, _b.load(2, _b.at(dst, off)), _b.load(2, _b.at(src, off))), 2));
+            _b.store(2, part(dst, off, 2), _b.zext(_b.op(::Op::Mul, _b.load(2, part(dst, off, 2)), _b.load(2, part(src, off, 2))), 2));
         }
         return true;
     }
@@ -1822,7 +1828,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
     }
     if (op == 0xC6) { // SHUFPS / SHUFPD
         const uint8_t imm = static_cast<uint8_t>(in.imm & 0xFFu);
-        const Value src = mem ? sse_mem(16, false) : (_has_v128 ? xmm_v128(rm) : xmm_ptr(rm));
+        const Value src = operand();
         if (_has_v128) {
             const Value dst = xmm_v128(r);
             if (in.p66) {
@@ -1862,7 +1868,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
         return true;
     }
     if (op == 0x70) { // PSHUFD
-        const Value src = mem ? sse_mem(16, false) : (_has_v128 ? xmm_v128(rm) : xmm_ptr(rm));
+        const Value src = operand();
         const uint8_t imm = static_cast<uint8_t>(in.imm & 0xFFu);
         if (_has_v128) {
             _b.vstore(IT_V32, xmm_v128(r), _b.vshuffle(_b.vload(IT_V32, src), imm));
@@ -1876,31 +1882,31 @@ bool Lowering::plain_sse(const JitInsn& n) {
     }
     if (op == 0x6E || op == 0x7E || op == 0xD6) { // MOVD / MOVQ
         if (f3 && op == 0x7E) { // MOVQ xmm, xmm/m64
-            const Value v = mem ? _b.load(8, sse_mem(8, false)) : kept(8, xmm_off(rm));
+            const Value v = mem ? guest_load(8, sse_mem(8, false)) : kept(8, xmm_off(rm));
             keep(8, xmm_off(r), v);
             keep(8, xmm_off(r) + 8u, _b.c64(0));
             return true;
         }
         if (op == 0xD6) { // MOVQ xmm/m64, xmm
             const Value v = kept(8, xmm_off(r));
-            if (mem) _b.store(8, sse_mem(8, true), v);
+            if (mem) guest_store(8, sse_mem(8, true), v);
             else keep(8, xmm_off(rm), v), keep(8, xmm_off(rm) + 8u, _b.c64(0));
             return true;
         }
         const uint32_t bytes = in.size == 8 ? 8u : 4u;
         if (op == 0x6E) {
             const Value ca = cached_addr(in, bytes, false);
-            const Value v = ca ? _b.load(bytes, ca) : get(place(in), bytes, in.rex);
+            const Value v = ca ? guest_load(bytes, ca) : get(place(in), bytes, in.rex);
             keep(8, xmm_off(r), bytes == 8 ? v : _b.zext(v, 4));
             keep(8, xmm_off(r) + 8u, _b.c64(0));
         } else {
-            if (const Value ca = cached_addr(in, bytes, true)) invalidate_cw_mem(), _b.store(bytes, ca, kept(bytes, xmm_off(r)));
+            if (const Value ca = cached_addr(in, bytes, true)) invalidate_cw_mem(), guest_store(bytes, ca, kept(bytes, xmm_off(r)));
             else put(place(in), bytes, kept(bytes, xmm_off(r)), in.rex);
         }
         return true;
     }
     if (op == 0xDB || op == 0xDF || op == 0xEB || op == 0xEF || (op >= 0x54 && op <= 0x57)) { // PAND / PANDN / POR / PXOR / AND / ANDN / OR / XOR PS/PD
-        const Value src = mem ? sse_mem(16, false) : (_has_v128 ? xmm_v128(rm) : xmm_ptr(rm));
+        const Value src = operand();
         if (_has_v128) {
             const Value dst = xmm_v128(r);
             const Value av = _b.vload(IT_V32, dst), bv = _b.vload(IT_V32, src);
@@ -1923,7 +1929,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
         return true;
     }
     if (op == 0xD4 || op == 0xFB || (op >= 0xF8 && op <= 0xFE)) { // PADD / PSUB B/W/D/Q
-        const Value src = mem ? sse_mem(16, false) : (_has_v128 ? xmm_v128(rm) : xmm_ptr(rm));
+        const Value src = operand();
         const bool is_add = op == 0xD4 || op >= 0xFC;
         if (_has_v128) {
             const u8 vty = (op == 0xFC || op == 0xF8) ? IT_V8 : (op == 0xFD || op == 0xF9) ? IT_V16 : (op == 0xFE || op == 0xFA) ? IT_V32 : IT_V64;
@@ -1959,7 +1965,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
         return true;
     }
     if (op == 0xDA || op == 0xDE) { // PMINUB / PMAXUB
-        const Value src = mem ? sse_mem(16, false) : (_has_v128 ? xmm_v128(rm) : xmm_ptr(rm));
+        const Value src = operand();
         if (_has_v128) {
             const Value dst = xmm_v128(r);
             _b.vstore(IT_V8, dst, _b.vop(op == 0xDA ? ::Op::UMin : ::Op::UMax, IT_V8, _b.vload(IT_V8, dst), _b.vload(IT_V8, src)));
@@ -1979,7 +1985,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
     }
     if (op == 0x60 || op == 0x68 || op == 0x61 || op == 0x69 || op == 0x62 || op == 0x6A || op == 0x6C || op == 0x6D) { // PUNPCK*
         const bool hi = op == 0x68 || op == 0x69 || op == 0x6A || op == 0x6D;
-        const Value src = mem ? sse_mem(16, false) : (_has_v128 ? xmm_v128(rm) : xmm_ptr(rm));
+        const Value src = operand();
         if (_has_v128) {
             const u8 vty = (op == 0x60 || op == 0x68) ? IT_V8 : (op == 0x61 || op == 0x69) ? IT_V16 : (op == 0x62 || op == 0x6A) ? IT_V32 : IT_V64;
             const Value dst = xmm_v128(r);
@@ -2030,12 +2036,12 @@ bool Lowering::plain_sse(const JitInsn& n) {
         }
         const Value dst = xmm_ptr(rm);
         for (uint32_t i = 0; i < 4; ++i) {
-            const Value v = _b.load(4, _b.at(dst, i * 4u));
+            const Value v = _b.load(4, part(dst, i * 4u, 4));
             Value res = nullptr;
             if (sub == 2) res = cnt >= 32 ? _b.c(0) : _b.op(::Op::ShrL, v, _b.c(cnt));
             else if (sub == 4) res = _b.zext(_b.op(::Op::ShrA, _b.sext(v, 4), _b.c(cnt >= 32 ? 31u : cnt)), 4);
             else res = cnt >= 32 ? _b.c(0) : _b.zext(_b.op(::Op::Shl, v, _b.c(cnt)), 4);
-            _b.store(4, _b.at(dst, i * 4u), res);
+            _b.store(4, part(dst, i * 4u, 4), res);
         }
         return true;
     }
@@ -2071,14 +2077,14 @@ bool Lowering::plain_sse(const JitInsn& n) {
         const bool dst_v = (_xmm_v128_mask >> dst & 1u) != 0, src_v = (_xmm_v128_mask >> src & 1u) != 0;
         if (dst_v && (src_sd || src_ss)) {
             if (src_sd) _b.fstore(8, xmm_ptr(src), _b.fload(8, _xmm_slot[src]));
-            else _b.fstore(4, xmm_ptr(src), _b.fload(4, _xmm_slot[src]));
+            else _b.fstore(4, xmm_ptr(src, 4), _b.fload(4, _xmm_slot[src]));
             _b.vstore(IT_V32, _xmm_slot[dst], _b.vload(IT_V32, xmm_ptr(src)));
             return true;
         }
         if (src_v && (dst_sd || dst_ss)) {
             _b.vstore(IT_V32, xmm_ptr(dst), _b.vload(IT_V32, _xmm_slot[src]));
             if (dst_sd) _b.fstore(8, _xmm_slot[dst], _b.fload(8, xmm_ptr(dst)));
-            else _b.fstore(4, _xmm_slot[dst], _b.fload(4, xmm_ptr(dst)));
+            else _b.fstore(4, _xmm_slot[dst], _b.fload(4, xmm_ptr(dst, 4)));
             return true;
         }
         if (dst_sd || src_sd || dst_ss || src_ss) {
@@ -2091,12 +2097,12 @@ bool Lowering::plain_sse(const JitInsn& n) {
                 keep(8, xmm_off(dst) + 8u, kept(8, xmm_off(src) + 8u));
             } else {
                 if (src_sd) _b.fstore(8, xmm_ptr(src), _b.fload(8, _xmm_slot[src]));
-                else if (src_ss) _b.fstore(4, xmm_ptr(src), _b.fload(4, _xmm_slot[src]));
+                else if (src_ss) _b.fstore(4, xmm_ptr(src, 4), _b.fload(4, _xmm_slot[src]));
                 const Value lo = kept(8, xmm_off(src)), hi = kept(8, xmm_off(src) + 8u);
                 keep(8, xmm_off(dst), lo);
                 keep(8, xmm_off(dst) + 8u, hi);
                 if (dst_sd) _b.fstore(8, _xmm_slot[dst], _b.fload(8, xmm_ptr(dst)));
-                else if (dst_ss) _b.fstore(4, _xmm_slot[dst], _b.fload(4, xmm_ptr(dst)));
+                else if (dst_ss) _b.fstore(4, _xmm_slot[dst], _b.fload(4, xmm_ptr(dst, 4)));
             }
             return true;
         }
@@ -2106,7 +2112,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
             const Value v = _b.vload(IT_V32, xmm_v128(r));
             _b.vstore(IT_V32, mem ? sse_mem(16, true) : xmm_v128(rm), v);
         } else {
-            const Value v = _b.vload(IT_V32, mem ? sse_mem(16, false) : xmm_v128(rm));
+            const Value v = _b.vload(IT_V32, operand());
             _b.vstore(IT_V32, xmm_v128(r), v);
         }
         return true;
@@ -2115,8 +2121,8 @@ bool Lowering::plain_sse(const JitInsn& n) {
         const Value lo = kept(8, xmm_off(r)), hi = kept(8, xmm_off(r) + 8u);
         if (mem) {
             const Value addr = sse_mem(16, true);
-            _b.store(8, addr, lo);
-            _b.store(8, _b.at(addr, 8), hi);
+            guest_store(8, addr, lo);
+            guest_store(8, _b.at(addr, 8), hi);
         } else {
             keep(8, xmm_off(rm), lo);
             keep(8, xmm_off(rm) + 8u, hi);
@@ -2124,8 +2130,8 @@ bool Lowering::plain_sse(const JitInsn& n) {
     } else {
         if (mem) {
             const Value addr = sse_mem(16, false);
-            keep(8, xmm_off(r), _b.load(8, addr));
-            keep(8, xmm_off(r) + 8u, _b.load(8, _b.at(addr, 8)));
+            keep(8, xmm_off(r), guest_load(8, addr));
+            keep(8, xmm_off(r) + 8u, guest_load(8, _b.at(addr, 8)));
         } else {
             keep(8, xmm_off(r), kept(8, xmm_off(rm)));
             keep(8, xmm_off(r) + 8u, kept(8, xmm_off(rm) + 8u));
@@ -2374,8 +2380,9 @@ Value Lowering::half_of(Value v, bool high) {
         const Value bits = _b.bitcast(IT_W, v);
         return high ? _b.op(::Op::ShrL, bits, _b.c(32)) : bits;
     }
-    _b.fstore(8, _x87_tmp_slot, v);
-    return _b.load(4, _b.at(_x87_tmp_slot, high == (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) ? 4u : 0u));
+    const Value slot = _x87_tmp_slot ? _x87_tmp_slot : _b.slot(8, 8);
+    _b.fstore(8, slot, v);
+    return _b.load(4, _b.at(slot, high != abi::is_big_endian() ? 4u : 0u));
 }
 
 // v, the result a op b, rounded to single precision, in a region of that or for FST m32. The exponents of the x87 reach further than
@@ -2449,7 +2456,7 @@ void Lowering::call_x87(const JitInsn& n) {
         const uint32_t word = std::min(bytes, _b.wide ? 8u : 4u);
         auto place = [&](uint32_t at) { return host ? _b.at(host, at) : !at ? first : _mode64 ? _b.at(first, at) : _b.sum(first, _b.c(at)); };
         if (loads) {
-            auto part = [&](uint32_t at, uint32_t size) { return host ? _b.load(size, place(at)) : load(in.seg, place(at), size); };
+            auto part = [&](uint32_t at, uint32_t size) { return host ? guest_load(size, place(at)) : load(in.seg, place(at), size); };
             const Value low = part(0, word), mid = word == 4 && bytes >= 8 ? part(4, 4) : nullptr;
             if (!computes) {
                 call(JitCalls::X87Part::kLoad, low, mid, bytes == 10 ? part(8, 2) : nullptr);
@@ -2462,7 +2469,7 @@ void Lowering::call_x87(const JitInsn& n) {
         } else {
             may_widen = false;
             auto part = [&](uint32_t at, uint32_t size, Value v) {
-                if (host) invalidate_cw_mem(), _b.store(size, place(at), v);
+                if (host) invalidate_cw_mem(), guest_store(size, place(at), v);
                 else store(in.seg, place(at), size, v);
             };
             const Value low = call(JitCalls::X87Part::kStore);
@@ -2508,16 +2515,16 @@ bool Lowering::plain_x87(const JitInsn& n) {
     const bool mem = in.mod != 3;
     const size_t sw_off = offsetof(JitState, x87) + offsetof(X87, sw), cw_off = offsetof(JitState, x87) + offsetof(X87, cw);
     auto ld_int = [&](uint32_t bytes) -> Value {
-        if (const Value ca = cached_addr(in, bytes, false)) return _b.load(bytes, ca);
+        if (const Value ca = cached_addr(in, bytes, false)) return guest_load(bytes, ca);
         return load(in.seg, offset(in), bytes);
     };
     auto st_int = [&](uint32_t bytes, Value v) {
-        if (const Value ca = cached_addr(in, bytes, true)) invalidate_cw_mem(), _b.store(bytes, ca, v);
+        if (const Value ca = cached_addr(in, bytes, true)) invalidate_cw_mem(), guest_store(bytes, ca, v);
         else store(in.seg, offset(in), bytes, v);
     };
     if (mem && op == 0xD9 && r == 5) { // FLDCW
         const Value ca = cached_addr(in, 2, false);
-        const Value cw = ca ? _b.load(2, ca) : load(in.seg, offset(in), 2);
+        const Value cw = ca ? guest_load(2, ca) : load(in.seg, offset(in), 2);
         keep(2, cw_off, cw);
         const bool cw_hit = ca && _env.cw_mem_rc >= 0 &&
             (ca == _env.cw_mem_addr ||
@@ -2552,15 +2559,15 @@ bool Lowering::plain_x87(const JitInsn& n) {
     auto single = [&](uint32_t i) { return (_env.x87_single >> ((_env.x87_delta + i) & 7u) & 1u) != 0; };
     auto arith = [&](uint32_t to, uint32_t kind, Value b, bool b_single) { x87_set(to, x87_arith(kind, x87_get(to), b, single(to) && b_single), _fpu == Fpu::kSingle); };
     auto ld_f32 = [&]() -> Value {
-        if (const Value ca = cached_addr(in, 4, false)) return _b.fconv(IT_F64, _b.fload(4, ca));
+        if (const Value ca = cached_addr(in, 4, false)) return _b.fconv(IT_F64, guest_fload(4, ca));
         return _b.fconv(IT_F64, _b.bitcast(IT_F32, load(in.seg, offset(in), 4)));
     };
     auto ld_f64 = [&]() -> Value {
-        if (const Value ca = cached_addr(in, 8, false)) return _b.fload(8, ca);
+        if (const Value ca = cached_addr(in, 8, false)) return guest_fload(8, ca);
         return load_f64(in.seg, offset(in));
     };
     auto st_f64 = [&](Value v) {
-        if (const Value ca = cached_addr(in, 8, true)) invalidate_cw_mem(), _b.fstore(8, ca, v);
+        if (const Value ca = cached_addr(in, 8, true)) invalidate_cw_mem(), guest_fstore(8, ca, v);
         else store_f64(in.seg, offset(in), v);
     };
     auto ld_i32 = [&]() -> Value { return _b.itof(_b.sext(ld_int(4), 4)); };

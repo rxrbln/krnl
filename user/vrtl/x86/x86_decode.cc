@@ -4,6 +4,8 @@
 
 #include "x86_decode.h"
 
+#include "abi/endian.h"
+
 #include <array>
 
 namespace vrtl {
@@ -153,23 +155,12 @@ struct Bytes {
         const uint8_t* const s = p + at;
         at += bytes;
         if (bytes == 1) return static_cast<int8_t>(s[0]);
-        if (bytes == 2) {
-            int16_t v = 0;
-            __builtin_memcpy(&v, s, 2);
-            return v;
-        }
-        if (bytes == 4) {
-            int32_t v = 0;
-            __builtin_memcpy(&v, s, 4);
-            return v;
-        }
-        if (bytes == 8) {
-            int64_t v = 0;
-            __builtin_memcpy(&v, s, 8);
-            return v;
-        }
+        if (bytes == 2) return static_cast<int16_t>(abi::rd_le16(s));
+        if (bytes == 4) return static_cast<int32_t>(abi::rd_le32(s));
+        if (bytes == 8) return static_cast<int64_t>(abi::rd_le64(s));
         uint64_t v = 0;
         __builtin_memcpy(&v, s, bytes);
+        v = abi::le64_to_cpu(v);
         const uint32_t unused = 64u - bytes * 8u;
         return static_cast<int64_t>(v << unused) >> unused;
     }

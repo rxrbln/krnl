@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/endian.h"
 #include "interp.h"
 #include "jit.h"
 #include "libc/string.h"
@@ -35,6 +36,7 @@ void JitState::settle() {
     }
 }
 
+#ifdef GPU_HAVE_RIVR_JIT
 constexpr uint64_t kPage = 1ull << JitState::kPageShift;
 
 uintptr_t JitCalls::load(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t bytes) {
@@ -54,6 +56,7 @@ uintptr_t JitCalls::load(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t
         uint64_t v = 0;
         if (p->host) {
             memcpy(&v, p->host + at, n);
+            v = abi::le64_to_cpu(v);
         } else if (p->planes) {
             i._device = i._vga_device = true;
             for (uint32_t b = 0; b < n; ++b) v |= uint64_t{p->planes->load(static_cast<uint32_t>(p->gpa + at - Vga::kWindow) + b)} << b * 8u;
@@ -90,15 +93,16 @@ void JitCalls::store(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t byt
         }
         if (p->host) {
             if (!p->write) return;
+            const uint64_t image = abi::cpu_to_le64(v);
             if (!i._jit.code_page(p->gpa)) {
-                memcpy(p->host + at, &v, n);
-            } else if (memcmp(p->host + at, &v, n) != 0) {
+                memcpy(p->host + at, &image, n);
+            } else if (memcmp(p->host + at, &image, n) != 0) {
                 const bool hits = i._jit.has_code_bytes(p->gpa + at, n);
                 if (hits && Jit::overlaps(*s->region, p->host + at, n)) {
                     s->failed = 1;
                     return;
                 }
-                memcpy(p->host + at, &v, n);
+                memcpy(p->host + at, &image, n);
                 if (hits && !i._jit.refresh_fields(p->gpa + at, n, p->host)) i._jit.invalidate_range(p->gpa + at, n);
             }
             return;
@@ -108,6 +112,7 @@ void JitCalls::store(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t byt
         if (!i._linux_user) s->irq_pending = (i._machine.irq_pending() || i._cpu.lapic().pending() >= 0) ? 1u : 0u;
         return;
     }
+    const uint64_t image = abi::cpu_to_le64(v);
     // The CPU would run the changed code from the next jump on.
     for (uint32_t done = 0; done < n && i._ok;) {
         const uint64_t cur = i._mode == 8 ? (va + done) : ((va + done) & 0xFFFFFFFFu);
@@ -116,7 +121,7 @@ void JitCalls::store(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t byt
         const uint64_t at = cur % kPage;
         const uint32_t chunk = kPage - at < n - done ? static_cast<uint32_t>(kPage - at) : n - done;
         if (p->host) {
-            const uint8_t* const src = reinterpret_cast<const uint8_t*>(&v) + done;
+            const uint8_t* const src = reinterpret_cast<const uint8_t*>(&image) + done;
             if (memcmp(p->host + at, src, chunk) != 0 && i._jit.has_code_bytes(p->gpa + at, chunk) &&
                 Jit::overlaps(*s->region, p->host + at, chunk))
                 i._ok = false;
@@ -335,5 +340,6 @@ uintptr_t JitCalls::port_out(JitState* s, uintptr_t port, uintptr_t val, uintptr
     if (!i._linux_user) s->irq_pending = (i._machine.irq_pending() || i._cpu.lapic().pending() >= 0) ? 1u : 0u;
     return 1;
 }
+#endif
 
 } // namespace vrtl

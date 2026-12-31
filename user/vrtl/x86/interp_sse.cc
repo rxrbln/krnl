@@ -4,6 +4,7 @@
 
 #include "interp.h"
 
+#include "abi/endian.h"
 #include "libc/math.h"
 #include "libc/string.h"
 #include "x86_alu.h"
@@ -14,17 +15,26 @@ using namespace hw;
 
 namespace {
 
+// Lanes from the lowest bits up in two 64-bit halves of the host's byte order
+template <class T, uint32_t N> struct Lanes {
+    using Lane [[gnu::may_alias]] = T; // the same bytes as lanes of other types
+    Lane v[N];
+    static constexpr uint32_t at(uint32_t i) { return abi::is_big_endian() ? i ^ (8u / sizeof(T) - 1u) : i; }
+    Lane& operator[](uint32_t i) { return v[at(i)]; }
+    const Lane& operator[](uint32_t i) const { return v[at(i)]; }
+};
+
 union Xmm {
-    uint64_t u64[2];
-    int64_t i64[2];
-    uint32_t u32[4];
-    int32_t i32[4];
-    uint16_t u16[8];
-    int16_t i16[8];
-    uint8_t u8[16];
-    int8_t i8[16];
-    float f32[4];
-    double f64[2];
+    Lanes<uint64_t, 2> u64;
+    Lanes<int64_t, 2> i64;
+    Lanes<uint32_t, 4> u32;
+    Lanes<int32_t, 4> i32;
+    Lanes<uint16_t, 8> u16;
+    Lanes<int16_t, 8> i16;
+    Lanes<uint8_t, 16> u8;
+    Lanes<int8_t, 16> i8;
+    Lanes<float, 4> f32;
+    Lanes<double, 2> f64;
 };
 
 static_assert(sizeof(Xmm) == 16);
