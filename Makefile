@@ -1072,7 +1072,7 @@ ifeq ($(ARCH),riscv64)
 LDFLAGS  += --defsym=KRNL_BASE=$(KRNL_BASE)
 HAL_OBJS += $(BUILD_DIR)/hal/board.o
 
-$(BUILD_DIR)/hal/board.o: $(BOARD_DIR)/board.cc $(wildcard $(HAL_DIR)/*.h include/hal/*.h include/abi/*.h) $(I2C_PLATFORM_STAMP)
+$(BUILD_DIR)/hal/board.o: $(BOARD_DIR)/board.cc $(wildcard $(HAL_DIR)/*.h include/hal/*.h include/abi/*.h lib/unicode/*.h) $(I2C_PLATFORM_STAMP)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(I2C_PLATFORM_FLAGS) -c $< -o $@
 endif
@@ -1091,7 +1091,7 @@ endif
 ifeq ($(ARCH),ia64)
 HAL_OBJS += $(BUILD_DIR)/hal/efi.o $(BUILD_DIR)/hal/vti.o
 
-$(BUILD_DIR)/hal/efi.o: $(HAL_DIR)/efi.cc $(wildcard $(HAL_DIR)/*.h include/hal/*.h include/abi/*.h)
+$(BUILD_DIR)/hal/efi.o: $(HAL_DIR)/efi.cc $(wildcard $(HAL_DIR)/*.h include/hal/*.h include/abi/*.h lib/unicode/*.h)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -1684,7 +1684,7 @@ $(USER_DIR)/libusr_mem.o: user/libusr/mem.cc user/common/memops.h
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 
 HW_HDRS := $(wildcard include/hw/*.h)
-ABI_HDRS := $(wildcard include/abi/*.h include/usr/*.h) user/common/read_all.h user/common/cmdline.h
+ABI_HDRS := $(wildcard include/abi/*.h lib/unicode/*.h include/usr/*.h) user/common/read_all.h user/common/cmdline.h
 LIBC_HDRS := $(wildcard include/libc/*.h include/libc/*/*.h)
 
 $(USER_DIR)/libusr_alloc.o: user/libusr/alloc.cc user/common/tlsf.h user/common/session.h include/libc/setjmp.h include/usr/usr.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
@@ -1719,7 +1719,7 @@ $(USER_DIR)/libc_stdlib_ext.o: user/libc/stdlib_ext.cc user/libc/fltconv.h user/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(USER_DIR)/libc_wchar.o: user/libc/wchar.cc include/abi/utf8.h include/abi/utf8_width.h include/libc/wchar.h include/libc/stdlib.h include/libc/errno.h
+$(USER_DIR)/libc_wchar.o: user/libc/wchar.cc $(ABI_HDRS) include/libc/wchar.h include/libc/stdlib.h include/libc/errno.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
@@ -4869,7 +4869,7 @@ sdk: $(SDK_LIBS)
 	echo 'KRNL_SHARED_LIBS := $(CURDIR)/build/$(ARCH)/libSDL.so $(CURDIR)/build/$(ARCH)/libGL.so $(CURDIR)/build/$(ARCH)/libc.so'; \
 	echo 'KRNL_LIBS := $(addprefix $(CURDIR)/,$(SDK_LIBS))'; \
 	echo 'KRNL_SDL_LIB := $(CURDIR)/$(USER_SDL_LIB)'; \
-	echo 'KRNL_HEADERS := $$(shell find $(CURDIR)/include $(CURDIR)/user/common -name "*.h")'; } > $(SDK_MK).new
+	echo 'KRNL_HEADERS := $$(shell find $(CURDIR)/include $(CURDIR)/lib/unicode $(CURDIR)/user/common -name "*.h")'; } > $(SDK_MK).new
 	@cmp -s $(SDK_MK).new $(SDK_MK) && rm $(SDK_MK).new || mv $(SDK_MK).new $(SDK_MK)
 
 # The SDL ports in QEMU, x86_64 (docs/sdl-automation.md): their upstream test suites, or the smoke tests
@@ -5106,12 +5106,12 @@ $(KRNL_REV_STAMP): FORCE
 	@mkdir -p $(dir $@)
 	@echo '$(KRNL_VERSION)$(KRNL_CONFIG) $(KRNL_GIT_REV)' | cmp -s - $@ || echo '$(KRNL_VERSION)$(KRNL_CONFIG) $(KRNL_GIT_REV)' > $@
 
-$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc $(KRNL_REV_STAMP) $(wildcard $(HAL_DIR)/*.h $(HAL_DIR)/../common/*.h hal/$(ARCH)/$(PLATFORM)/*.h hal/$(ARCH)/common/*.h hal/common/*.h include/hw/*.h include/hal/*.h include/abi/*.h) $(USER_DIR)/.interactive_mode
+$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc $(KRNL_REV_STAMP) $(wildcard $(HAL_DIR)/*.h $(HAL_DIR)/../common/*.h hal/$(ARCH)/$(PLATFORM)/*.h hal/$(ARCH)/common/*.h hal/common/*.h include/hw/*.h include/hal/*.h include/abi/*.h lib/unicode/*.h) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(RIVR_SHELL_FLAGS) $(HAL_PLATFORM_FLAGS) -c $< -o $@
 
 # Platform-independent microkernel archive (built once per ISA).
-KERN_HDRS := $(HW_HDRS) $(wildcard kern/*.h include/hal/*.h include/abi/*.h include/crypto/*.h)
+KERN_HDRS := $(HW_HDRS) $(wildcard kern/*.h include/hal/*.h include/abi/*.h lib/unicode/*.h include/crypto/*.h)
 $(KERN_DIR)/mem.o: kern/mem.cc $(KERN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@

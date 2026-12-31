@@ -76,7 +76,8 @@ and the tools of rivr. There is no locale and no other encoding to choose.
 
 - Never drop, replace or stop at bytes from 0x80 on. A filter for what a terminal or a log can show is `utf8::printable()`, not `c >= 32 && c < 127`.
 - The kernel passes names and text on as bytes. Only code that shows, edits, matches or converts text looks at characters.
-- `include/abi/utf8.h` has decoder, encoder, UTF-16 and columns; use it instead of further copies. In rivr it is `std.utf8`.
+- `lib/unicode/utf8.h` has decoder, encoder, checks, order, UTF-16 and its offsets; `include/abi/utf8.h` adds columns. Use them instead of further
+  copies. In rivr it is `std.utf8`. Text that is not valid is cut in one way everywhere, that of the Encoding Standard: `utf8::Decoder`.
 - Count characters (`?` in a pattern, `${#v}`, `wc -m`) or columns (cursor, tables, line breaks), not bytes, unless the standard says bytes.
   A wide character takes two columns, a combining mark none; erasing takes a character with its marks (`utf8::last()`).
 - Other encodings exist only at the boundary to what defines them, and are converted there: UTF-16 of FAT, exFAT, HFS+, UDF, SMB and UEFI,
