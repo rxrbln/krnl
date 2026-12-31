@@ -7,11 +7,11 @@
 #include "abi/endian.h"
 #include "abi/platform.h"
 #include "abi/ring.h"
-#include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/ppc_fpu.h"
 #include "../../common/rtc.h"
 #include "../../common/usercopy.h"
+#include "../common/hashed_mmu.h"
 
 extern "C" {
 extern uint8_t _kernel_end[];
@@ -70,18 +70,10 @@ struct BootxInfos {
 };
 
 constexpr uintptr_t kPhysMapBase   = 0xC0000000u;
-constexpr uintptr_t kUserVirtBase  = 0x10000000u; // Segment 1 (SR1)
-constexpr size_t    kUserVirtSize  = 224u * 1024u * 1024u;
-constexpr size_t    kDevAperture   = 32u * 1024u * 1024u;
-constexpr uintptr_t kApertureEnd   = kUserVirtBase + kUserVirtSize + kDevAperture;
-
-constexpr uint32_t kVsidMul        = 31u;
-constexpr uint32_t kKernVsidBase   = 0x1000u;
-constexpr uint32_t kVsidMask       = 0xFFFFFFu;
-constexpr uint32_t kMaxAspaces     = kVsidMask / kVsidMul;
-constexpr uint32_t kPteValid       = 1u << 31;
-constexpr uint32_t kPteSecond      = 1u << 6;
-constexpr uint32_t kPtegWords      = 16u;
+using hal::ppc::kUserVirtBase, hal::ppc::kUserVirtSize, hal::ppc::kDevAperture;
+using hal::ppc::init_htab;
+using hal::ppc::aspace_create, hal::ppc::aspace_destroy, hal::ppc::aspace_map_page, hal::ppc::aspace_query_page;
+using hal::ppc::aspace_switch, hal::ppc::translate_user_page;
 
 // Hardware addresses (from René Rebe's nubus-pdm.dts, nubus-performa.dts, nubus-m2.dts)
 constexpr uint32_t kVia1Base       = 0x50F00000u;
@@ -111,14 +103,7 @@ uint32_t   g_scc_base = kPdmSccBase; // Channel B ctrl=+0, Channel A ctrl=+2, Ch
 uint32_t   g_console_irq = 2u;       // AMIC ICR bit 2 (PDM) or Capella/M2 IPL 4
 uint64_t   g_timebase_hz = 1'000'000'000ULL;
 uint32_t   g_ram_size = 32u * 1024u * 1024u;
-uint32_t*  g_htab = nullptr;
-uint32_t   g_pteg_mask = 0;
 
-struct AspaceRec {
-    uint64_t blocks = 0;
-    uint32_t ptes = 0;
-};
-hal::AspaceRegistry<AspaceRec> g_aspaces;
 hal::MemRegion      g_mem_regions[4];
 uint32_t            g_mem_region_count = 0;
 hal::BootModule     g_boot_modules[hal::kMaxBootModules];
@@ -494,175 +479,20 @@ void install_raw_vector(uintptr_t vec_addr, const uint32_t* start, const uint32_
     flush_icache_range(va, words * 4u);
 }
 
-void tlb_invalidate_all() {
-    // 601 has no tlbia: 128-set tlbie loop works cleanly on 601, 603, 604, 750, and 7400.
-    asm volatile("sync" ::: "memory");
-    for (uint32_t set = 0; set < 128u; ++set) {
-        asm volatile("tlbie %0" : : "r"(kUserVirtBase + set * 4096u) : "memory");
-        asm volatile("tlbie %0" : : "r"(kPhysMapBase + set * 4096u) : "memory");
-    }
-    asm volatile("sync; isync" ::: "memory");
-}
-
-uint32_t vsid_of(hal::AspaceId aspace) { return aspace * kVsidMul; }
-
-uint32_t pte_tag(uint32_t vsid, hal::VirtAddr va, bool second) {
-    return kPteValid | (vsid << 7) | (second ? kPteSecond : 0u) | ((static_cast<uint32_t>(va) >> 22) & 0x3Fu);
-}
-
-uint32_t* pte_group(uint32_t vsid, hal::VirtAddr va, bool second) {
-    const uint32_t hash = vsid ^ ((static_cast<uint32_t>(va) >> 12) & 0xFFFFu);
-    return g_htab + ((second ? ~hash : hash) & g_pteg_mask) * kPtegWords;
-}
-
-uint32_t* find_pte(uint32_t vsid, hal::VirtAddr va) {
-    for (bool second = false;; second = true) {
-        uint32_t* g = pte_group(vsid, va, second);
-        const uint32_t tag = pte_tag(vsid, va, second);
-        for (uint32_t i = 0; i < kPtegWords; i += 2) if (g[i] == tag) return &g[i];
-        if (second) return nullptr;
-    }
-}
-
-void htab_insert_kernel(uint32_t va, uint32_t pa, bool uncached) {
-    const uint32_t sr = va >> 28;
-    const uint32_t vsid = kKernVsidBase + sr;
-    const uint32_t wimg = uncached ? 0x20u : 0x00u;
-    const uint32_t pte1 = (pa & ~0xFFFu) | (1u << 8) | (1u << 7) | wimg | 0u; // Ks=0, Kp=1, PP=0 -> Supv RW, User none
-    for (bool second = false;; second = true) {
-        uint32_t* g = pte_group(vsid, va, second);
-        for (uint32_t i = 0; i < kPtegWords; i += 2) {
-            if (g[i] & kPteValid) continue;
-            g[i + 1] = pte1;
-            asm volatile("eieio" ::: "memory");
-            g[i] = pte_tag(vsid, va, second);
-            return;
-        }
-        if (second) return;
-    }
-}
-
 void init_mmu(uint32_t htab_pa, uint32_t htab_size) {
-    g_htab = reinterpret_cast<uint32_t*>(kPhysMapBase + htab_pa);
-    g_pteg_mask = htab_size / (kPtegWords * 4u) - 1u;
-    memset(g_htab, 0, htab_size);
-
-    // Initialize Segment Registers SR0..SR15 (Ks=0, Kp=1, VSID = 0x1000 + sr).
-    for (uint32_t sr = 0; sr < 16u; ++sr) {
-        const uint32_t val = (1u << 29) | (kKernVsidBase + sr);
-        asm volatile("mtsrin %0, %1" : : "r"(val), "r"(sr << 28));
+    init_htab(kPhysMapBase, htab_pa, htab_size, g_ram_size);
+    if (!g_is_601) return;
+    hal::ppc::g_wimg_device = 0x20u;
+    // The unified BATs of the 601 cover the first 24 MiB of RAM: the rest of the direct map is in the page table,
+    // for the kernel only (PP = 0).
+    for (uint32_t pa = 24u * 1024u * 1024u; pa < g_ram_size; pa += 4096u) {
+        const uint32_t va = kPhysMapBase + pa;
+        hal::ppc::insert_pte(hal::ppc::kKernVsidBase + (va >> 28), va, pa | (1u << 8) | (1u << 7));
     }
-
-    // On PowerPC 601, unified BATs cover the first 24 MiB of RAM; map any extra RAM [24M..ram_size)
-    // into kernel SR12 via the HTAB so phys_ptr(pa) = 0xC0000000 + pa covers all RAM!
-    if (g_is_601 && g_ram_size > 24u * 1024u * 1024u) {
-        for (uint32_t pa = 24u * 1024u * 1024u; pa < g_ram_size; pa += 4096u) {
-            htab_insert_kernel(kPhysMapBase + pa, pa, false);
-        }
-    }
-
-    const uint32_t sdr1 = htab_pa | ((htab_size >> 16) - 1u);
-    asm volatile("sync; mtsdr1 %0; isync" : : "r"(sdr1) : "memory");
-    tlb_invalidate_all();
 }
 
 uintptr_t phys_ptr(hal::PhysAddr pa) {
     return pa < g_ram_size ? (kPhysMapBase + static_cast<uintptr_t>(pa)) : 0u;
-}
-
-hal::AspaceId aspace_create() { return g_aspaces.alloc(); }
-
-void aspace_destroy(hal::AspaceId aspace) {
-    AspaceRec* rec = g_aspaces.get(aspace);
-    if (!rec) return;
-    for (uint64_t b = rec->blocks; b && rec->ptes; b &= b - 1u) {
-        const uint32_t base = kUserVirtBase + (static_cast<uint32_t>(__builtin_ctzll(b)) << 22);
-        for (uint32_t i = 0; i < 1024u && rec->ptes; ++i) {
-            uint32_t* pte = find_pte(vsid_of(aspace), base + i * 4096u);
-            if (!pte) continue;
-            *pte = 0;
-            --rec->ptes;
-        }
-    }
-    asm volatile("sync" ::: "memory");
-    for (uint32_t set = 0; set < 128u; ++set) {
-        asm volatile("tlbie %0" : : "r"(kUserVirtBase + set * 4096u) : "memory");
-    }
-    asm volatile("sync; isync" ::: "memory");
-    g_aspaces.release(aspace);
-}
-
-bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
-    if (!g_aspaces.get(aspace)) return false;
-    if ((va & 0xFFF) != 0 || va < kUserVirtBase || va >= kApertureEnd) return false;
-    const uint32_t* pte = find_pte(vsid_of(aspace), va);
-    if (!pte) return false;
-    if (out_pa) *out_pa = static_cast<hal::PhysAddr>(pte[1] & ~0xFFFu);
-    if (out_flags) {
-        const uint32_t pp = pte[1] & 3u;
-        if (pp == 0u) {
-            *out_flags = hal::kMapProtNone;
-        } else {
-            uint32_t fl = hal::kMapRead | hal::kMapExec | (pp == 2u ? hal::kMapWrite : 0u);
-            if ((pte[1] & 0x28u) != 0u) fl |= hal::kMapDevice;
-            if ((pte[1] & 0x28u) == 0x20u) fl |= hal::kMapWriteCombine;
-            *out_flags = fl;
-        }
-    }
-    return true;
-}
-
-bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
-    AspaceRec* rec = g_aspaces.get(aspace);
-    if (!rec) return false;
-    if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
-    if (va < kUserVirtBase || va >= kApertureEnd) return false;
-    if (va >= kUserVirtBase + kUserVirtSize && flags != 0 && !(flags & hal::kMapDevice)) return false;
-
-    const uint32_t vsid = vsid_of(aspace);
-    uint32_t* pte = find_pte(vsid, va);
-    if (flags == 0) {
-        if (!pte) return true;
-        *pte = 0;
-        --rec->ptes;
-        asm volatile("sync; tlbie %0; sync; isync" : : "r"(va) : "memory");
-        return true;
-    }
-
-    // PowerPC 601 ignores G bit; I (0x20) marks cache-inhibited MMIO on both 601 and 603.
-    const uint32_t wimg = (flags & hal::kMapDevice)
-                              ? (g_is_601 || (flags & hal::kMapWriteCombine) ? 0x20u : 0x28u)
-                              : 0x00u;
-    const uint32_t pp = (flags & hal::kMapProtNone) ? 0u : ((flags & hal::kMapWrite) ? 2u : 3u);
-    const uint32_t pte1 = (static_cast<uint32_t>(pa) & ~0xFFFu) | (1u << 8) | (1u << 7) | wimg | pp;
-
-    if (pte) {
-        pte[1] = pte1;
-        asm volatile("sync; tlbie %0; sync; isync" : : "r"(va) : "memory");
-        return true;
-    }
-    for (bool second = false;; second = true) {
-        uint32_t* g = pte_group(vsid, va, second);
-        for (uint32_t i = 0; i < kPtegWords; i += 2) {
-            if (g[i] & kPteValid) continue;
-            g[i + 1] = pte1;
-            asm volatile("eieio" ::: "memory");
-            g[i] = pte_tag(vsid, va, second);
-            asm volatile("sync" ::: "memory");
-            rec->blocks |= 1ull << ((static_cast<uint32_t>(va) - kUserVirtBase) >> 22);
-            ++rec->ptes;
-            return true;
-        }
-        if (second) return false;
-    }
-}
-
-hal::AspaceId g_loaded_aspace = 0xFFFFFFFFu;
-void aspace_switch(hal::AspaceId aspace) {
-    if (g_loaded_aspace == aspace) return;
-    g_loaded_aspace = aspace;
-    const uint32_t sr1 = (1u << 29) | (g_aspaces.get(aspace) ? vsid_of(aspace) : 0u);
-    asm volatile("mtsr 1, %0; isync" : : "r"(sr1) : "memory");
 }
 
 inline uintptr_t ppc_phys_ptr(hal::PhysAddr pa) { return kPhysMapBase + static_cast<uintptr_t>(pa); }
@@ -678,21 +508,6 @@ void icache_sync(hal::PhysAddr pa, size_t len) {
         for (uintptr_t a = start; a < end; a += 32u) asm volatile("icbi 0, %0" : : "r"(a) : "memory");
         asm volatile("sync; isync" ::: "memory");
     }
-}
-
-bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
-    if (!g_aspaces.get(g_loaded_aspace)) return false;
-    if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const uint32_t* pte = find_pte(vsid_of(g_loaded_aspace), va);
-    if (!pte) return false;
-    const uint32_t pte1 = pte[1];
-    if ((pte1 & 0x28u) != 0u) return false; // reject cache-inhibited / guarded device MMIO
-    if ((pte1 & 3u) == 0u) return false; // kMapProtNone
-    if (write && (pte1 & 3u) != 2u) return false;
-    const hal::PhysAddr pa = pte1 & ~0xFFFu;
-    if (pa >= g_ram_size) return false;
-    *out_pa = pa;
-    return true;
 }
 
 bool copy_from_user(void* dst, hal::VirtAddr src, size_t len) {
@@ -721,7 +536,7 @@ alignas(16) const uint8_t g_zero_fpu[544]{};
 
 void register_callbacks(const hal::KernelCallbacks* cb) {
     g_callbacks = cb;
-    g_aspaces.init(cb, phys_ptr, kMaxAspaces);
+    hal::ppc::g_aspaces.init(cb, phys_ptr, hal::ppc::kMaxAspaces);
 }
 
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {

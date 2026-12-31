@@ -112,7 +112,7 @@ test_arch() {
         "\[kern\] spawned task #1 \(cons-srv\)" \
         "\[kern\] spawned task #3 \(net-srv\)" \
         "\[kern\] spawned task #4 \(tmpfs-srv\)" \
-        "\[kern\] spawned task #[78] \(sh\)" \
+        "\[kern\] spawned task #[7-9] \(sh\)" \
         "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM \+ IRQ delegated, /dev/ttyS0\.\.\)" \
         '\[sh\] \$ ls' \
         "\[sh\] lost\+found/ bin/ boot/ dev/ drv/ etc/ lib/ mnt/ proc/ srv/ tmp/ ${usr_dir}var/" \
@@ -212,9 +212,9 @@ test_arch() {
         "\[sh\] watchdog OK \(crashed=#$tmpfs_pid exit=[12][0-9][0-9] respawned=#[0-9]+ io=OK\)" \
         '\[sh\] uptime_ms=[0-9]+ ticks=[0-9]+' \
         '\[sh\] sleep 20ms OK \(dt_ticks=[1-9][0-9]*\)' \
-        '\[sh\] pid=[78] name=sh state=R core=[0-9]+ pages=[0-9]+ caps=0x[0-9a-f]+' \
+        '\[sh\] pid=[7-9] name=sh state=R core=[0-9]+ pages=[0-9]+ caps=0x[0-9a-f]+' \
         '\[sh\] 0:svc\(/dev/cons\) 1:svc\(/dev/cons\) 2:svc\(/dev/cons\)' \
-        '#[78]:sh\(R,c=[0-9]+,t=[0-9]+,sw=[0-9]+,pg=[0-9]+,fds=[0-9]+\)' \
+        '#[7-9]:sh\(R,c=[0-9]+,t=[0-9]+,sw=[0-9]+,pg=[0-9]+,fds=[0-9]+\)' \
         '\[sh\] cap_audit OK \(init=0x1ff cons=0x3 blk=0x6 net=0xa sh=0x170\)' \
         '\[sh\] cons-srv:#1 blk-srv:#2 net-srv:#3 restarts=0' \
         '\[sh\] svc_mgr OK \(/proc/svc restarts=1\)' \

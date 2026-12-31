@@ -5,6 +5,7 @@
 #include "hal/hal.h"
 #include "abi/hppa.h"
 #include "abi/ring.h"
+#include "abi/vdso.h"
 #include "hw/uart16550.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
@@ -45,7 +46,9 @@ namespace {
 constexpr uint32_t kPageSize      = 4096u;
 constexpr uint32_t kPageShift     = 12u;
 constexpr uint32_t kUserVirtBase  = 0x10000000u;
-constexpr size_t   kUserVirtSize  = 224u * 1024u * 1024u; // 0x10000000..0x1E000000 (224 MiB)
+constexpr size_t   kUserVirtSize  = hal::SoftPageTable::kMaxPages * 4096u; // 1 GiB
+static_assert(kUserVirtBase + kUserVirtSize - 4096 == abi::kVdsoClockAddr,
+              "programs read the vDSO page at the top of the user window");
 
 // HP B160L physical MMIO bases
 constexpr uint32_t kLasiSerial    = 0xFFD05800u; // NS16550A SERIAL_1

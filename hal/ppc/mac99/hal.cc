@@ -5,7 +5,6 @@
 #include "hal/hal.h"
 #include "abi/endian.h"
 #include "abi/syscall.h"
-#include "../../common/aspace_registry.h"
 #include "../../common/ppc_fpu.h"
 #include "../../common/boot_mods.h"
 #include "../../common/ieee1275.h"
@@ -44,30 +43,14 @@ using hal::ieee1275::reboot;
 constexpr uint64_t kPpcTimebaseHz = 25'000'000ULL;
 
 constexpr uintptr_t kPhysMapBase  = 0xC0000000u; // Higher-half direct map via IBAT0/DBAT0
-constexpr uintptr_t kUserVirtBase = 0x10000000;  // Segment 1 (SR1)
-constexpr size_t    kFbApertureSize = 32 * 1024 * 1024; // 32 MiB for SunGEM (2 MiB BAR0) + GPU/USB MMIO
-constexpr size_t    kUserVirtSize = 256 * 1024 * 1024 - kFbApertureSize; // together the whole segment
-constexpr uintptr_t kApertureEnd = kUserVirtBase + kUserVirtSize + kFbApertureSize;
-
-using hal::ppc::kKernVsidBase, hal::ppc::kMaxAspaces, hal::ppc::vsid_of;
+using hal::ppc::kUserVirtBase, hal::ppc::kUserVirtSize, hal::ppc::kDevAperture;
+using hal::ppc::g_htab, hal::ppc::htab_bytes, hal::ppc::init_htab;
+using hal::ppc::aspace_create, hal::ppc::aspace_destroy, hal::ppc::aspace_map_page, hal::ppc::aspace_query_page;
+using hal::ppc::aspace_switch, hal::ppc::translate_user_page;
 
 constexpr uint32_t kDirectMap = 256u * 1024 * 1024; // IBAT0/DBAT0
 uint32_t g_ram_size = 128u * 1024 * 1024;           // without a device tree
 uint32_t low_ram() { return g_ram_size < kDirectMap ? g_ram_size : kDirectMap; }
-
-// Hashed page table at the top of RAM: groups of 8 PTEs of two words. It holds the mappings of all address spaces.
-uint32_t* g_htab = nullptr;
-uint32_t g_pteg_mask = 0;
-
-constexpr uint32_t kPteValid = 1u << 31, kPteSecond = 1u << 6;
-constexpr uint32_t kPtegWords = 16;
-
-// The VSID is derived from the ID.
-struct AspaceRec {
-    uint64_t blocks = 0; // of 4 MiB in the segment that have had pages
-    uint32_t ptes = 0;
-};
-hal::AspaceRegistry<AspaceRec> g_aspaces;
 
 hal::MemRegion g_mem_regions[2];
 hal::ppc::PageWindow g_window; // RAM from kDirectMap on
@@ -109,13 +92,6 @@ void install_vector(uintptr_t vec_addr, void (*handler)()) {
     asm volatile("isync" ::: "memory");
 }
 
-// One group for two pages of RAM, as the architecture recommends: a power of two of at least 64 KiB.
-uint32_t htab_bytes() {
-    uint32_t size = 64u * 1024;
-    while (size < g_ram_size / 128u) size *= 2u;
-    return size;
-}
-
 void init_ppc_mmu() {
     // Keep IBAT0/DBAT0 (set by start.S for 0xC0000000..0xD0000000) active; configure DBAT1/DBAT2.
     const uint32_t zero = 0;
@@ -146,20 +122,8 @@ void init_ppc_mmu() {
         "isync\n"
         : : "r"(bat0l), "r"(bat0u), "r"(bat1l), "r"(bat1u), "r"(bat2l), "r"(bat2u));
 
-    const uint32_t size = htab_bytes();
-    const uint32_t htab_pa = (low_ram() - size) & ~(size - 1u);
-    g_htab = reinterpret_cast<uint32_t*>(kPhysMapBase + htab_pa);
-    g_pteg_mask = size / (kPtegWords * 4u) - 1u;
-    memset(g_htab, 0, size);
-    const uint32_t sdr1 = htab_pa | ((size >> 16) - 1u);
-    asm volatile("sync; mtsdr1 %0; isync" : : "r"(sdr1) : "memory");
-
-    // Initialize Segment Registers SR0..SR15 (Ks=0, Kp=1, N=0, VSID = kKernVsidBase + sr).
-    for (uint32_t sr = 0; sr < 16; ++sr) {
-        const uint32_t val = (1u << 29) | (kKernVsidBase + sr);
-        asm volatile("mtsrin %0, %1" : : "r"(val), "r"(sr << 28));
-    }
-    asm volatile("isync; tlbia; sync; isync" ::: "memory");
+    const uint32_t size = htab_bytes(g_ram_size);
+    init_htab(kPhysMapBase, (low_ram() - size) & ~(size - 1u), size, g_ram_size);
 
     // Enable IR | DR (MMU on in supervisor mode).
     uint32_t msr;
@@ -169,125 +133,6 @@ void init_ppc_mmu() {
 }
 
 uintptr_t phys_ptr(hal::PhysAddr pa) { return pa < low_ram() ? (kPhysMapBase + static_cast<uintptr_t>(pa)) : 0u; }
-
-hal::AspaceId aspace_create() { return g_aspaces.alloc(); }
-
-// First word of a page's entry, valid and in the first or second group.
-uint32_t pte_tag(uint32_t vsid, hal::VirtAddr va, bool second) {
-    return kPteValid | (vsid << 7) | (second ? kPteSecond : 0u) | ((static_cast<uint32_t>(va) >> 22) & 0x3Fu);
-}
-
-uint32_t* pte_group(uint32_t vsid, hal::VirtAddr va, bool second) {
-    const uint32_t hash = vsid ^ ((static_cast<uint32_t>(va) >> 12) & 0xFFFFu);
-    return g_htab + ((second ? ~hash : hash) & g_pteg_mask) * kPtegWords;
-}
-
-uint32_t* find_pte(uint32_t vsid, hal::VirtAddr va) {
-    for (bool second = false;; second = true) {
-        uint32_t* g = pte_group(vsid, va, second);
-        const uint32_t tag = pte_tag(vsid, va, second);
-        for (uint32_t i = 0; i < kPtegWords; i += 2) if (g[i] == tag) return &g[i];
-        if (second) return nullptr;
-    }
-}
-
-void aspace_destroy(hal::AspaceId aspace) {
-    AspaceRec* rec = g_aspaces.get(aspace);
-    if (!rec) return;
-    // Only word 0 is cleared: once V drops, a concurrent insert may take the slot.
-    for (uint64_t b = rec->blocks; b && rec->ptes; b &= b - 1u) {
-        const uint32_t base = kUserVirtBase + (static_cast<uint32_t>(__builtin_ctzll(b)) << 22);
-        for (uint32_t i = 0; i < 1024u && rec->ptes; ++i) {
-            uint32_t* pte = find_pte(vsid_of(aspace), base + i * 4096u);
-            if (!pte) continue;
-            *pte = 0;
-            --rec->ptes;
-        }
-    }
-    // The ID, and with it the VSID, becomes reusable only after the TLB is clean.
-    asm volatile("sync" ::: "memory");
-    // tlbie clears the whole set an address selects: 128 of them on the 601, 64 on later CPUs.
-    for (uint32_t set = 0; set < 128u; ++set) {
-        asm volatile("tlbie %0" : : "r"(kUserVirtBase + set * 4096u) : "memory");
-    }
-    asm volatile("eieio; tlbsync; sync" ::: "memory");
-    g_aspaces.release(aspace);
-}
-
-// Reports a resident user page from its primary or secondary PTEG.
-bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
-    if (!g_aspaces.get(aspace)) return false;
-    if ((va & 0xFFF) != 0 || va < kUserVirtBase || va >= kApertureEnd) return false;
-    const uint32_t* pte = find_pte(vsid_of(aspace), va);
-    if (!pte) return false;
-    if (out_pa) *out_pa = static_cast<hal::PhysAddr>(pte[1] & ~0xFFFu);
-    if (out_flags) {
-        const uint32_t pp = pte[1] & 3u;
-        if (pp == 0u) {
-            *out_flags = hal::kMapProtNone;
-        } else {
-            uint32_t fl = hal::kMapRead | hal::kMapExec | (pp == 2u ? hal::kMapWrite : 0u);
-            if ((pte[1] & 0x28u) != 0u) fl |= hal::kMapDevice;
-            if ((pte[1] & 0x28u) == 0x20u) fl |= hal::kMapWriteCombine;
-            *out_flags = fl;
-        }
-    }
-    return true;
-}
-
-bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
-    AspaceRec* rec = g_aspaces.get(aspace);
-    if (!rec) return false;
-    if ((va & 0xFFF) != 0 || (pa & 0xFFF) != 0) return false;
-    if (va < kUserVirtBase || va >= kApertureEnd) return false;
-    if (va >= kUserVirtBase + kUserVirtSize && flags != 0 && !(flags & hal::kMapDevice)) return false;
-
-    const uint32_t vsid = vsid_of(aspace);
-    uint32_t* pte = find_pte(vsid, va);
-    if (flags == 0) {
-        if (!pte) return true;
-        *pte = 0;
-        --rec->ptes;
-        asm volatile("sync; tlbie %0; sync; isync" : : "r"(va) : "memory");
-        return true;
-    }
-
-    // MMIO: I|G; write-combining: I only (unguarded, stores may be gathered).
-    const uint32_t wimg = (flags & hal::kMapDevice) ? ((flags & hal::kMapWriteCombine) ? 0x20u : 0x28u) : 0x00u;
-    const uint32_t pp = (flags & hal::kMapProtNone) ? 0u : ((flags & hal::kMapWrite) ? 2u : 3u); // With Kp=1: PP=0 none, PP=2 RW, PP=3 RO
-    const uint32_t pte1 = (static_cast<uint32_t>(pa) & ~0xFFFu) | (1u << 8) | (1u << 7) | wimg | pp;
-
-    if (pte) {
-        pte[1] = pte1;
-        asm volatile("sync; tlbie %0; sync; isync" : : "r"(va) : "memory");
-        return true;
-    }
-    // Fresh PTE inserts never had a cached valid TLB entry, so eieio+sync suffices (no tlbie).
-    for (bool second = false;; second = true) {
-        uint32_t* g = pte_group(vsid, va, second);
-        for (uint32_t i = 0; i < kPtegWords; i += 2) {
-            if (g[i] & kPteValid) continue;
-            g[i + 1] = pte1;
-            asm volatile("eieio" ::: "memory");
-            g[i] = pte_tag(vsid, va, second);
-            asm volatile("sync" ::: "memory");
-            rec->blocks |= 1ull << ((static_cast<uint32_t>(va) - kUserVirtBase) >> 22);
-            ++rec->ptes;
-            return true;
-        }
-        if (second) return false;
-    }
-}
-
-hal::AspaceId g_loaded_aspace = 0xFFFFFFFFu;
-
-void aspace_switch(hal::AspaceId aspace) {
-    if (g_loaded_aspace == aspace) return;
-    g_loaded_aspace = aspace;
-    // Switch Segment Register 1 (0x10000000..0x1FFFFFFF) to the address space's VSID.
-    const uint32_t sr1 = (1u << 29) | (g_aspaces.get(aspace) ? vsid_of(aspace) : 0u); // Kp=1 (user via PP=2)
-    asm volatile("mtsr 1, %0; isync" : : "r"(sr1) : "memory");
-}
 
 uintptr_t ram_ptr(hal::PhysAddr pa) {
     return pa < kDirectMap ? kPhysMapBase + static_cast<uintptr_t>(pa) : g_window.map(pa, 0);
@@ -317,22 +162,6 @@ void phys_zero(hal::PhysAddr pa, size_t len) {
     hal::each_phys_page(pa, len, ram_ptr, [](uintptr_t at, size_t n) { memset(reinterpret_cast<void*>(at), 0, n); });
 }
 
-bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
-    if (!g_aspaces.get(g_loaded_aspace)) return false;
-    if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
-    const uint32_t* pte = find_pte(vsid_of(g_loaded_aspace), va);
-    if (!pte) return false;
-    const uint32_t pte1 = pte[1];
-    if ((pte1 & 0x28u) != 0u) return false; // reject cache-inhibited / guarded device MMIO
-    const uint32_t pp = pte1 & 3u;
-    if (pp == 0u) return false; // kMapProtNone
-    if (write && pp != 2u) return false;
-    const hal::PhysAddr pa = pte1 & ~0xFFFu;
-    if (pa >= g_ram_size) return false;
-    *out_pa = pa;
-    return true;
-}
-
 bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
     return hal::user_range_valid(src_user, len, kUserVirtBase, kUserVirtSize) &&
            hal::copy_from_user_pages<4096u>(dst, src_user, len, translate_user_page, ram_ptr);
@@ -360,7 +189,7 @@ uint64_t rtc_read_epoch() {
 
 void register_callbacks(const hal::KernelCallbacks* callbacks) {
     g_callbacks = callbacks;
-    g_aspaces.init(callbacks, phys_ptr, kMaxAspaces);
+    hal::ppc::g_aspaces.init(callbacks, phys_ptr, hal::ppc::kMaxAspaces);
 }
 // No driver for the interrupt controller yet: drivers of PCI devices poll.
 bool irq_enable(hal::IrqId irq) { return irq == kConsoleIrq; }
@@ -587,7 +416,7 @@ void size_ram() {
 // fit below the page table; before init_ppc_mmu clears the page table
 uint32_t place_prom_fdt(uintptr_t kern_end_pa) {
     const uint32_t bytes = (hal_prom_fdt_size + 4095u) & ~4095u;
-    if (!bytes || kern_end_pa + bytes > low_ram() - htab_bytes()) return 0;
+    if (!bytes || kern_end_pa + bytes > low_ram() - htab_bytes(g_ram_size)) return 0;
     if (hal_prom_fdt_phys != kern_end_pa)
         memmove(reinterpret_cast<void*>(kPhysMapBase + kern_end_pa), reinterpret_cast<const void*>(kPhysMapBase + hal_prom_fdt_phys),
                 hal_prom_fdt_size);
@@ -641,7 +470,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t /*of_entry*/) {
     };
     if (g_ram_size > kDirectMap) {
         g_mem_regions[1] = {.base = kDirectMap, .size = g_ram_size - kDirectMap, .kind = hal::kMemUsable, .reserved = 0};
-        g_window.init(pte_group, pte_tag);
+        g_window.init();
     }
 
     g_has_altivec = detect_altivec();
@@ -724,7 +553,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t /*of_entry*/) {
         .arch_name = "ppc",
         .platform_name = "mac99",
         .dev_vbase = kUserVirtBase + kUserVirtSize,
-        .dev_vsize = kFbApertureSize,
+        .dev_vsize = kDevAperture,
         .pci_io_phys = hal::ieee1275::kUniNorthPciIo,
         .call_frame = 8, // back chain and link register
         .phys_map_base = kPhysMapBase,

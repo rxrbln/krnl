@@ -25,7 +25,11 @@ constexpr uintptr_t kVdsoClockAddr = 0x0000002FFFFFF000ULL; // 0x1000000000 + 12
 constexpr uintptr_t kVdsoClockAddr = 0x000000103FFFF000ULL; // 0x1000000000 + 1 GiB - 4 KiB
 #elif defined(__riscv) && __riscv_xlen == 32
 constexpr uintptr_t kVdsoClockAddr = 0xBFFFF000u;           // top page of 3 GiB user window [0x00100000..0xC0000000)
-#elif defined(__powerpc__) || defined(__hppa__) || defined(__m68k__) || defined(__i860__)
+#elif defined(__powerpc__)
+constexpr uintptr_t kVdsoClockAddr = 0x3DFFF000u;           // 0x10000000 + 736 MiB - 4 KiB
+#elif defined(__hppa__)
+constexpr uintptr_t kVdsoClockAddr = 0x4FFFF000u;           // 0x10000000 + 1 GiB - 4 KiB
+#elif defined(__m68k__) || defined(__i860__)
 constexpr uintptr_t kVdsoClockAddr = 0x1DFFF000u;           // 0x10000000 + 224 MiB - 4 KiB
 #elif defined(__sparc__) && defined(__arch64__)
 constexpr uintptr_t kVdsoClockAddr = 0x000000004FFFE000ULL; // 0x10000000 + 1 GiB - 8 KiB

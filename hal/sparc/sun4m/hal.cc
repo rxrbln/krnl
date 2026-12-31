@@ -56,7 +56,7 @@ constexpr uint64_t kTimerFreqHz   = 2'000'000ULL; // the system counter counts 5
 constexpr uint32_t kTimerReached  = 1u << 31;     // it has reached the limit and started again; reading the limit clears this
 constexpr uint32_t kUserVirtBase  = 0x10000000u;
 constexpr uint32_t kKernEnd       = 0x01000000u; // OpenBIOS, the kernel and its unpacked modules are below
-constexpr size_t   kUserVirtSize  = 224u * 1024u * 1024u; // 0x10000000 .. 0x1E000000
+constexpr size_t   kUserVirtSize  = 0x70000000u - kUserVirtBase; // up to the devices
 constexpr size_t   kPageSize      = 4096u;
 constexpr uint32_t kMaxContexts   = 255u;
 
@@ -263,7 +263,7 @@ void aspace_destroy(hal::AspaceId id) {
     g_ctx_table[id] = srmmu_ptd(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(g_kern_l1)));
     if (rec->l1_pa && g_callbacks && g_callbacks->free_pt_page) {
         auto* l1 = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(rec->l1_pa));
-        for (uint32_t i = 0x10u; i < 0x1Eu; ++i) {
+        for (uint32_t i = kUserVirtBase >> 24; i < (kUserVirtBase + kUserVirtSize) >> 24; ++i) {
             if ((l1[i] & 3u) != 1u) continue;
             const uint32_t l2_pa = (l1[i] & ~3u) << 4;
             auto* l2 = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(l2_pa));
