@@ -1183,6 +1183,51 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
         return false;
     };
 
+    // Windows with WS_CLIPSIBLINGS share the desktop bitmap. Subtract visible
+    // siblings above the destination, preserving the source offset of each piece.
+    auto blit_visible = [&](uint32_t hwnd, int x, int y, int w, int h, auto draw) {
+        if (w <= 0 || h <= 0) return;
+        const auto* obj = get_handle(hwnd, HandleKind::kWindow);
+        const auto* win = obj ? obj->wnd.get() : nullptr;
+        const auto* parent = win && (win->style & 0x04000000u) ? get_handle(win->parent, HandleKind::kWindow) : nullptr;
+        if (!parent || !parent->wnd) {
+            draw(0, 0, w, h);
+            return;
+        }
+        struct Rect { int l, t, r, b; };
+        std::vector<Rect> pieces;
+        bool above = false;
+        for (auto c : parent->wnd->children) {
+            if (c == hwnd) {
+                above = true;
+                continue;
+            }
+            if (!above) continue;
+            const auto* sibling = get_handle(c, HandleKind::kWindow);
+            if (!sibling || !sibling->wnd) continue;
+            const auto& other = *sibling->wnd;
+            if (!other.visible || other.parent != win->parent || !(other.style & 0x40000000u)) continue;
+            const int l = other.x - win->x - x, t = other.y - win->y - y;
+            const int r = l + other.w, b = t + other.h;
+            if (l >= w || t >= h || r <= 0 || b <= 0 || l >= r || t >= b) continue;
+            if (l <= 0 && t <= 0 && r >= w && b >= h) return;
+            if (pieces.empty()) pieces.push_back({0, 0, w, h});
+            for (size_t i = pieces.size(); i-- > 0;) {
+                const auto p = pieces[i];
+                if (p.r <= l || p.b <= t || p.l >= r || p.t >= b) continue;
+                pieces[i] = pieces.back();
+                pieces.pop_back();
+                if (p.t < t) pieces.push_back({p.l, p.t, p.r, t});
+                if (p.b > b) pieces.push_back({p.l, b, p.r, p.b});
+                if (p.l < l) pieces.push_back({p.l, std::max(p.t, t), l, std::min(p.b, b)});
+                if (p.r > r) pieces.push_back({r, std::max(p.t, t), p.r, std::min(p.b, b)});
+            }
+            if (pieces.empty()) return;
+        }
+        if (pieces.empty()) draw(0, 0, w, h);
+        for (auto p : pieces) draw(p.l, p.t, p.r - p.l, p.b - p.t);
+    };
+
     if (tk.mod == "fault") {
         if (_trace) fprintf(stderr, "vrtl[win16]: unhandled interrupt %u\n", tk.ord);
         machine.stop(Machine::Stop::kError);
@@ -1787,8 +1832,10 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             if (sbmp && sbmp->dib && !dbmp && w > 0 && h > 0) {
                 int32_t ox, oy;
                 wnd_screen_origin(ddc ? ddc->aux0 : 0, ox, oy);
-                present_gdi_bitmap(*sbmp->dib, dx + ox, dy + oy, w, h, sx, sy, rop, ddc ? ddc->text_color : 0u,
-                                   ddc ? ddc->bk_color : 0x00FFFFFFu);
+                blit_visible(ddc ? ddc->aux0 : 0, dx, dy, w, h, [&](int x, int y, int width, int height) {
+                    present_gdi_bitmap(*sbmp->dib, dx + ox + x, dy + oy + y, width, height, sx + x, sy + y, rop,
+                                       ddc ? ddc->text_color : 0u, ddc ? ddc->bk_color : 0x00FFFFFFu);
+                });
             } else if (sdc && dbmp && dbmp->dib && w > 0 && h > 0) {
                 int32_t source_x = 0, source_y = 0;
                 if (!sbmp) wnd_screen_origin(sdc->aux0, source_x, source_y);
@@ -3319,8 +3366,34 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                 const auto* target = get_handle(destdc->aux0, HandleKind::kWindow);
                 // GetDC can be used to prepare a hidden window. Its client area
                 // is not visible on the desktop until the first show and paint.
-                if (!target || !target->wnd || target->wnd->visible)
-                    present_gdi_bitmap_stretch(*bitmap->dib, dx + ox, dy + oy, w, h, sx, sy, sw, sh);
+                if (!target || !target->wnd || target->wnd->visible) {
+                    if (w == sw && h == sh)
+                        blit_visible(destdc->aux0, dx, dy, w, h, [&](int x, int y, int width, int height) {
+                            present_gdi_bitmap(*bitmap->dib, dx + ox + x, dy + oy + y, width, height, sx + x, sy + y);
+                        });
+                    else
+                        present_gdi_bitmap_stretch(*bitmap->dib, dx + ox, dy + oy, w, h, sx, sy, sw, sh);
+                }
+                // WinG writes directly to the shared desktop. Repaint controls covered
+                // by a parent blit when WS_CLIPCHILDREN protects their client areas.
+                if (target && target->wnd && target->wnd->visible && (target->wnd->style & 0x02000000u)) {
+                    for (auto c : target->wnd->children) {
+                        const auto* obj = get_handle(c, HandleKind::kWindow);
+                        if (!obj || !obj->wnd) continue;
+                        const auto& child = *obj->wnd;
+                        if (!child.visible || child.parent != destdc->aux0 || !(child.style & 0x40000000u) ||
+                            child.x >= dx + w || child.y >= dy + h || child.x + child.w <= dx || child.y + child.h <= dy)
+                            continue;
+                        bool pending = false;
+                        for (const auto& m : _msg_queue) {
+                            if (m.hwnd == c && m.msg == 0x000f) {
+                                pending = true;
+                                break;
+                            }
+                        }
+                        if (!pending) push_msg({c, 0x000f, 0, 0, tick_ms(), 0, 0, 0});
+                    }
+                }
                 ret = 1;
             }
         }
