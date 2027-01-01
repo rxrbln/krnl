@@ -81,27 +81,28 @@ void Sb16::covox_write(uint8_t v, uint64_t now) {
         _covox_until = now + kNsPerSecond / 4;
         if (!_active) activate(_rate ? _rate : 22050u), wake = true;
         _last_sound = now;
-        refresh_atomics_locked();
+        if (wake) refresh_atomics_locked();
     }
     if (wake) _wake.signal(1);
 }
 
-void Sb16::notify_speaker_locked(uint64_t now) {
+bool Sb16::notify_speaker_locked(uint64_t now) {
     _now = now;
     if (_pit && _pit->speaker_active()) {
+        const bool was = _active;
         if (!_active) activate(_rate ? _rate : 44100u);
         _last_sound = now;
-        refresh_atomics_locked();
+        if (!was) refresh_atomics_locked();
+        return !was && _active;
     }
+    return false;
 }
 
 void Sb16::notify_speaker(uint64_t now) {
     bool wake = false;
     {
         Guard guard(_audio_mutex);
-        const bool was = _active;
-        notify_speaker_locked(now);
-        wake = !was && _active;
+        wake = notify_speaker_locked(now);
     }
     if (wake) _wake.signal(1);
 }

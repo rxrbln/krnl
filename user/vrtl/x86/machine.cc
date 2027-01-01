@@ -457,13 +457,16 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v, uint64
             const uint16_t p = static_cast<uint16_t>(port + i);
             uint8_t b = static_cast<uint8_t>(v >> i * 8u);
             const bool is_opl_out = !in && _sound && Sb16::is_opl(p);
-            const uint64_t prev_sound_due = is_opl_out ? _sound->due() : 0u;
+            const bool is_spk_out = !in && (p == kPort61 || p == kPitCh1 || p == kPitCh2 || p == kLpt1Base ||
+                                            (p == kPitCmd && ((b >> 6) != 0u || (b & kPitLowHigh) == kPitLatch)));
+            const bool is_fast_audio_out = is_opl_out || is_spk_out;
+            const uint64_t prev_sound_due = (is_fast_audio_out && _sound) ? _sound->due() : 0u;
             if (!port_byte(p, in, b, now)) continue;
             if (in) v = (v & ~(0xFFu << i * 8u)) | static_cast<uint32_t>(b) << i * 8u;
             if (Vga::has(p)) {
                 if (!in && _vga.may_change_window(p)) vga_touched = true;
-            } else if (is_opl_out) {
-                if (_sound->due() != prev_sound_due) other_touched = true, deadline_touched = true;
+            } else if (is_fast_audio_out) {
+                if (_sound && _sound->due() != prev_sound_due) other_touched = true, deadline_touched = true;
             } else if (_sound && Gus::has(p)) {
                 if (_sound_port_event & 1u) other_touched = true;
                 if (_sound_port_event & 2u) other_touched = true, deadline_touched = true;
@@ -634,13 +637,15 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v, uint64_t& now) {
     if (_pics.io(port, in, v)) return true;
     if (port == kPort61 || (port >= kPitCh0 && port <= kPitCmd)) {
         const uint64_t t = get_now();
-        const bool lock_spk = _sound && (port == kPort61 || port == kPitCh2 || port == kPitCmd);
+        const bool lock_spk = _sound && !in &&
+            (port == kPort61 || port == kPitCh2 ||
+             (port == kPitCmd && (v >> 6) == 2u && (v & kPitLowHigh) != kPitLatch && (v & kPitReadBack) != kPitReadBack));
         bool ok = false;
         bool wake_spk = false;
         if (lock_spk) {
             Guard ag(_sound->mutex());
             ok = _pit.io(port, in, v, t);
-            if (ok && !in && _pit.take_speaker_touched()) _sound->notify_speaker_locked(t), wake_spk = true;
+            if (ok && _pit.take_speaker_touched()) wake_spk = _sound->notify_speaker_locked(t);
         } else {
             ok = _pit.io(port, in, v, t);
             if (ok && !in && _sound && _pit.take_speaker_touched()) _sound->notify_speaker(t);

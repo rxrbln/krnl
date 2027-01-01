@@ -45,7 +45,7 @@ public:
     void io(uint16_t port, bool in, uint8_t& v, uint64_t now);
     void covox_write(uint8_t v, uint64_t now);
     void notify_speaker(uint64_t now);
-    void notify_speaker_locked(uint64_t now);
+    bool notify_speaker_locked(uint64_t now);
     void notify_extra(uint64_t now);
     void notify_extra_locked(uint64_t now);
     void refresh_due_locked() { refresh_atomics_locked(); }
