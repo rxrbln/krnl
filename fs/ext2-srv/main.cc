@@ -80,6 +80,7 @@ bool blk_read_sector(abi::IoRing& ring, int32_t blk_fd, uint32_t shm_id, char* s
         for (size_t i = 0; i < 512; ++i) out[i] = src[i];
         return true;
     }
+    if (blk_fd < 0) return false;
     abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 512, 0, 300);
     rd.flags = abi::kSqeFlagShm;
     rd.aux[0] = shm_id;

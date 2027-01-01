@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // Build & run (with -O2 instead of -fsanitize, --bench measures the cost of a packet):
-//   mkdir -p objs && g++ -std=c++20 -g -O1 -Wall -Werror -fsanitize=address,undefined -Iinclude -Iuser -Inet scripts/test-firewall.cc net/net-srv/{firewall,conntrack,ip,route,addr}.cc -o objs/test-firewall && objs/test-firewall
+//   mkdir -p objs && g++ -std=c++20 -g -O1 -Wall -Werror -fsanitize=address,undefined -Iinclude -Iuser -Inet scripts/test-firewall.cc net/net-srv/{firewall,conntrack,nat,ip,route,addr}.cc -o objs/test-firewall && objs/test-firewall
 
 #include <chrono>
 #include <map>
@@ -101,8 +101,11 @@ void take(const Rx& rx, const uint8_t* d, size_t n) {
 void tcp_input(const Rx& rx, const uint8_t* d, size_t n) { take(rx, d, n); }
 void udp_input(const Rx& rx, const uint8_t* d, size_t n) { take(rx, d, n); }
 bool ndp_input(const Rx& rx, const uint8_t* d, size_t n) { return take(rx, d, n), true; }
+bool ndp_accepts_ra(const Iface*) { return false; }
+bool ndp_ra_enabled(const Iface*) { return false; }
 void query_echo(const Rx& rx, uint16_t, uint16_t) { take(rx, nullptr, 0); }
 void dhcp_input(Iface*, const uint8_t*, size_t) { g_delivered.push_back({}); }
+void dhcp6_input(Iface*, const Ip&, const uint8_t*, size_t) {}
 void tcp_icmp(const Ip&, uint16_t, const Ip&, uint16_t, uint32_t, IcmpErr, uint32_t) { g_delivered.push_back({kProtoIcmp}); }
 void udp_error(const Ip&, uint16_t, const Ip&, uint16_t) { g_delivered.push_back({kProtoIcmp}); }
 void tcp_refuse(const Rx&, const uint8_t*, size_t, bool) { ++g_resets; }

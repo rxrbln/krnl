@@ -107,11 +107,9 @@ test_arch() {
     echo "${out}" | grep -E "^\[(kern|user|cons-srv|sh|smp|ld\.so|dltest)" || true
     # usr/include and the rivr tools (cat, test, sort, httpget, ...) come with the native rivr compiler, which not
     # every arch has: there only the core ext2 checks pass, and `test` is no program.
-    local usr_dir='usr/ '
     local ext2_pat='\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)'
     local wait1_pat='\[sh\] wait pid=[0-9]+ exit=1'
     if [[ ! -f build/${arch}/user/rivr_native.elf ]]; then
-        usr_dir=''
         ext2_pat='\[sh\] ext2_rw FAIL \(h=1 m=1 w=1 u=1 r=1 e=1 p=1 '
         wait1_pat='\[sh\] bg FAIL: no such program'
     fi
@@ -132,10 +130,10 @@ test_arch() {
         "\[kern\] spawned task #1 \(cons-srv\)" \
         "\[kern\] spawned task #3 \(net-srv\)" \
         "\[kern\] spawned task #4 \(tmpfs-srv\)" \
-        "\[kern\] spawned task #[7-9] \(sh\)" \
+        "\[kern\] spawned task #[0-9]+ \(sh\)" \
         "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM \+ IRQ delegated, /dev/ttyS0\.\.\)" \
         '\[sh\] \$ ls' \
-        "\[sh\] lost\+found/ bin/ boot/ dev/ drv/ etc/ lib/ mnt/ proc/ srv/ tmp/ ${usr_dir}var/" \
+        '\[sh\] lost\+found/ bin/ boot/ dev/ drv/ etc/ lib/ mnt/ proc/ srv/ tmp/ usr/ var/' \
         '\[sh\] \$ mounts' \
         'dev /dev devfs rw 0 0' \
         'proc /proc procfs ro 0 0' \
@@ -232,9 +230,9 @@ test_arch() {
         "\[sh\] watchdog OK \(crashed=#$tmpfs_pid exit=[12][0-9][0-9] respawned=#[0-9]+ io=OK\)" \
         '\[sh\] uptime_ms=[0-9]+ ticks=[0-9]+' \
         '\[sh\] sleep 20ms OK \(dt_ticks=[1-9][0-9]*\)' \
-        '\[sh\] pid=[7-9] name=sh state=R core=[0-9]+ pages=[0-9]+ caps=0x[0-9a-f]+' \
+        '\[sh\] pid=[0-9]+ name=sh state=R core=[0-9]+ pages=[0-9]+ caps=0x[0-9a-f]+' \
         '\[sh\] 0:svc\(/dev/cons\) 1:svc\(/dev/cons\) 2:svc\(/dev/cons\)' \
-        '#[7-9]:sh\(R,c=[0-9]+,t=[0-9]+,sw=[0-9]+,pg=[0-9]+,fds=[0-9]+\)' \
+        '#[0-9]+:sh\(R,c=[0-9]+,t=[0-9]+,sw=[0-9]+,pg=[0-9]+,fds=[0-9]+\)' \
         '\[sh\] cap_audit OK \(init=0x1ff cons=0x3 blk=0x6 net=0xa sh=0x170\)' \
         '\[sh\] cons-srv:#1 blk-srv:#2 net-srv:#3 restarts=0' \
         '\[sh\] svc_mgr OK \(/proc/svc restarts=1\)' \

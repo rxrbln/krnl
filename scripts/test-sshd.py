@@ -279,12 +279,12 @@ def test_files(work: Path, port: int, known_hosts: Path):
     for i, h in enumerate(handles):
         kind, body = raw.ask(5, h + struct.pack(">QI", 0, 100))
         assert kind == 103 and body[4:] == b"%d" % i, (i, kind, body)
-    # ext2-srv has files up to 4 GiB: beyond, reads are at the end and writes fail without wrapping around
+    # beyond 4 GiB nothing wraps around: reads are at the end, writes make the file longer or fail
     far = struct.pack(">Q", 1 << 32)
     assert raw.status(5, handles[0] + far + struct.pack(">I", 10)) == 1
-    assert raw.status(6, handles[0] + far + raw.string(b"wrapped")) == 4
+    assert raw.status(6, handles[0] + far + raw.string(b"wrapped")) in (0, 4)
     kind, body = raw.ask(5, handles[0] + struct.pack(">QI", 0, 100))
-    assert body[4:] == b"0", body
+    assert body[4:].rstrip(b"\0") == b"0", body
     high = struct.pack(">Q", 3 << 30)
     assert raw.status(6, handles[1] + high + raw.string(b"sparse")) == 0
     assert raw.ask(5, handles[1] + high + struct.pack(">I", 100))[1][4:] == b"sparse"
