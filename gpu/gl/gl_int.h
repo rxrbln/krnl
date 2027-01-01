@@ -1662,10 +1662,18 @@ inline bool inline_arrays(const GlContext& g) {
     return !g.core && has_glsl(g) && !(g.caps & abi::kDrmCapShmBuffer);
 }
 
-// Start the GPU with the usual small batch. While that submission is pending,
-// fill more of the other window before waiting for its reply.
+// A private window is copied into scanout. Its back buffers are never
+// queued for a flip, so the next frame can be recorded without waiting
+// for the server to return a reusable mailbox buffer.
+inline bool private_window(const GlContext& g) {
+    return (g.caps & abi::kDrmCapPrivateWindow) && g.double_buf && !g.covers &&
+           !g.wm_active && !g.spare_bo && has_glsl(g);
+}
+
+// Private windows can submit a whole frame at once. For inline arrays
+// expand the next batch only while the first submission is pending.
 inline size_t cs_capacity(const GlContext& g) {
-    if (g.cs_pending && g.shm_buf && g.shm_bytes >= kStreamWindow && inline_arrays(g))
+    if (g.shm_buf && g.shm_bytes >= kStreamWindow && (private_window(g) || (g.cs_pending && inline_arrays(g))))
         return kStreamWindow - 128u;
     return kGlCsBytes;
 }

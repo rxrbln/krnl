@@ -945,7 +945,8 @@ void glSwapBuffers(bool vsync) {
     cs_push(flags);
     uint32_t dropped = 0;
     const bool pipeline = mailbox && (g.render_spare || g.pending_front);
-    if (!flush_cs(!pipeline, mailbox ? &dropped : nullptr)) return;
+    const bool overlap = !vsync && private_window(g);
+    if (!flush_cs(!pipeline && !overlap, mailbox ? &dropped : nullptr)) return;
     if (pipeline && g.cs_pending) {
         ++g.swaps;
         g.cur_buf ^= 1u;

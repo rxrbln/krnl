@@ -107,7 +107,7 @@ static bool submit_cs(const uint8_t* cs, size_t cs_bytes, bool wait) {
     if (cs_bytes == 0u || sizeof(abi::DrmReq) + cs_bytes > g.shm_bytes || !drain_cs(g)) return false;
     // Keep the same payload capacity across a flush: a large command may
     // have already reserved room. Allocation failure keeps synchronous I/O.
-    const bool async = !wait && g.spare_bo && has_glsl(g) &&
+    const bool async = !wait && ((g.spare_bo && has_glsl(g)) || private_window(g)) &&
         (g.other_bytes == g.shm_bytes || resize_window(g, g.shm_bytes, g.other_id, g.other_buf, g.other_bytes));
     g.gpu_idle = false;
     abi::DrmReq req{};
