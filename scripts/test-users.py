@@ -168,6 +168,18 @@ class Telnet:
         self.sock.sendall(password.encode() + b"\r")
 
 
+def test_errors(g):
+    """The errors of libc, and those of rivr's library as its tools print them"""
+    for at in ("/var/tmp", "/tmp"):
+        g.check(f"mkdir {at}/shut && chmod 700 {at}/shut && touch {at}/shut/f", True)
+        g.user("ann", f"echo x > {at}/file", True)
+        g.user("ann", f"usertest errno {at}/file {at}/shut/f", True, "errno: OK")
+        for command, text in (("cat {}/none", "No such file or directory"), ("cat {}/file/x", "Not a directory"),
+                              ("cat {}/shut/f", "Permission denied"), ("mkdir {}/file", "File exists")):
+            g.user("ann", command.format(at) + " 2>&1", False, text)
+        g.check(f"rm -r {at}/file {at}/shut", True)
+
+
 def test_files(g):
     g.check("id", True, "uid=0")
     g.user("ann", "id", True, "uid=1000")
@@ -546,6 +558,7 @@ def main():
         try:
             g.ready()
             test_files(g)
+            test_errors(g)
             test_login(g, port)
             test_su(g)
             test_console(g)

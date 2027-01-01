@@ -273,6 +273,9 @@ ssize_t io_result(int32_t r) {
     return -1;
 }
 
+// For calls whose kErrPerm is a refused access.
+int access_errno(int32_t r, int other = EIO) { return r == abi::kErrPerm ? EACCES : krnl_libc::err_to_errno(r, other); }
+
 constexpr size_t kMostDirect = size_t{1} << 30; // the length of a request has 32 bits, its result 31
 
 // The kernel copies between the buffer and the pipe itself; kErrAgain means that it has waited.
@@ -798,7 +801,7 @@ int32_t krnl_libc::file_call(abi::Sqe sq, bool wait_here) {
 int krnl_libc::dup_from(int fd, int lowest, bool close_on_exec) {
     const int32_t r = lowest < 0 ? abi::kErrInval : sys_dup(fd, abi::kDupLowest, static_cast<uint32_t>(lowest), close_on_exec);
     if (r >= 0) return r;
-    errno = r == abi::kErrNoMem ? EMFILE : r == abi::kErrInval ? EINVAL : EBADF;
+    errno = r == abi::kErrNoMem ? EMFILE : err_to_errno(r, EBADF);
     return -1;
 }
 
@@ -943,7 +946,7 @@ void* memmove(void* dst, const void* src, size_t n) {
 int memcmp(const void* a, const void* b, size_t n) { return usr::memops::compare(a, b, n); }
 
 static int open_file(const char* path, int flags, mode_t mode) {
-    if (!path) { errno = EINVAL; return -1; }
+    if (!path || !*path) { errno = path ? ENOENT : EINVAL; return -1; }
     uint32_t kf = to_kern_open_flags(flags);
     if (flags & O_NONBLOCK) kf |= abi::kOpenNonBlock;
     if (flags & O_CREAT) kf |= abi::kCreateMode | ((mode & abi::kCreateModeMask) << abi::kCreateModeShift);
@@ -956,8 +959,7 @@ static int open_file(const char* path, int flags, mode_t mode) {
         if (flags & O_NONBLOCK) (void)krnl_libc::file_status(r, abi::kStatusSet | abi::kStatusNonBlock);
         return static_cast<int>(r);
     }
-    errno = r == abi::kErrAgain ? ETIMEDOUT : r == abi::kErrNoMem ? EMFILE :
-            r == abi::kErrNoXio ? ENXIO : r == abi::kErrNoMedium ? ENOMEDIUM : r == abi::kErrIo ? EIO : r == abi::kErrBusy ? EBUSY : r == abi::kErrExists ? EEXIST : r == abi::kErrPerm ? EACCES : r == abi::kErrNotDir ? ENOTDIR : ENOENT;
+    errno = r == abi::kErrAgain ? ETIMEDOUT : r == abi::kErrNoMem ? EMFILE : access_errno(r);
     return -1;
 }
 
@@ -1158,7 +1160,10 @@ static int stat_of(const abi::Sqe& sqe, struct stat* st, uint32_t* kind = nullpt
         if (kind) *kind = S_ISDIR(a.mode) ? 2 : 1;
         return 0;
     }
-    if (dev != abi::kErrNotImpl && dev != abi::kErrNoMem) return static_cast<int>(io_result(dev == 0 ? abi::kErrIo : dev));
+    if (dev != abi::kErrNotImpl && dev != abi::kErrNoMem) {
+        errno = access_errno(dev);
+        return -1;
+    }
     abi::StatInfo ki{};
     abi::Sqe sq = sqe;
     abi::ClockTime mtime{};
@@ -1167,7 +1172,7 @@ static int stat_of(const abi::Sqe& sqe, struct stat* st, uint32_t* kind = nullpt
     sq.aux[0] = reinterpret_cast<uintptr_t>(&ki);
     const int32_t r = ring_call_retry(libc_ring(), sq);
     if (r < 0) {
-        errno = (r == abi::kErrAgain) ? ETIMEDOUT : ENOENT;
+        errno = r == abi::kErrAgain ? ETIMEDOUT : access_errno(r);
         return -1;
     }
     st->st_nlink = 1;
@@ -1198,7 +1203,7 @@ int fstat(int fd, struct stat* st) {
 }
 
 int lstat(const char* path, struct stat* st) {
-    if (!path || !st) { errno = EINVAL; return -1; }
+    if (!path || !st || !*path) { errno = path && st ? ENOENT : EINVAL; return -1; }
     return stat_of(usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
                                  static_cast<uint32_t>(strlen(path)), abi::kStatNoFollow, 11), st);
 }
@@ -1297,7 +1302,7 @@ int dup2(int oldfd, int newfd) {
     if (oldfd < 0 || newfd < 0) { errno = EBADF; return -1; }
     const int32_t r = sys_dup(oldfd, static_cast<uint32_t>(newfd));
     if (r >= 0) return static_cast<int>(r);
-    errno = r == abi::kErrNoMem ? EMFILE : EBADF;
+    errno = r == abi::kErrNoMem ? EMFILE : krnl_libc::err_to_errno(r, EBADF);
     return -1;
 }
 
@@ -1305,24 +1310,24 @@ int dup3(int oldfd, int newfd, int flags) {
     if (oldfd == newfd || (flags & ~O_CLOEXEC)) { errno = EINVAL; return -1; }
     const int32_t r = oldfd < 0 || newfd < 0 ? abi::kErrBadFd : sys_dup(oldfd, static_cast<uint32_t>(newfd), 0, flags & O_CLOEXEC);
     if (r >= 0) return r;
-    errno = r == abi::kErrNoMem ? EMFILE : EBADF;
+    errno = r == abi::kErrNoMem ? EMFILE : krnl_libc::err_to_errno(r, EBADF);
     return -1;
 }
 
 int dup(int oldfd) {
     const int32_t r = oldfd < 0 ? abi::kErrBadFd : sys_dup(oldfd, abi::kDupLowest);
     if (r >= 0) return static_cast<int>(r);
-    errno = r == abi::kErrNoMem ? EMFILE : EBADF;
+    errno = r == abi::kErrNoMem ? EMFILE : krnl_libc::err_to_errno(r, EBADF);
     return -1;
 }
 
 int chdir(const char* path) {
-    if (!path || path[0] == '\0') { errno = EINVAL; return -1; }
+    if (!path || !*path) { errno = path ? ENOENT : EINVAL; return -1; }
     const int32_t r = ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kChdir, 0,
                                                                  reinterpret_cast<uintptr_t>(path),
                                                                  static_cast<uint32_t>(strlen(path)), 0, 2));
     if (r == 0) return 0;
-    errno = (r == abi::kErrAgain) ? EAGAIN : (r == abi::kErrInval) ? ENOTDIR : (r == abi::kErrPerm) ? EACCES : ENOENT;
+    errno = r == abi::kErrInval ? ENOTDIR : access_errno(r, ENOENT);
     return -1;
 }
 
@@ -1380,12 +1385,12 @@ int poll(struct pollfd* fds, nfds_t nfds, int timeout_ms) {
     const abi::Sqe sq = usr::make_sqe(abi::OpCode::kPoll, 0, reinterpret_cast<uintptr_t>(fds), nfds, ms, 2);
     const int32_t r = usr::ring_call(libc_ring(), sq);
     if (r >= 0) return r;
-    errno = r == abi::kErrIntr ? EINTR : r == abi::kErrNoMem ? ENOMEM : r == abi::kErrPerm ? EFAULT : EINVAL;
+    errno = r == abi::kErrPerm ? EFAULT : krnl_libc::err_to_errno(r, EINVAL);
     return -1;
 }
 
 int stat(const char* path, struct stat* st) {
-    if (!path || !st) { errno = EINVAL; return -1; }
+    if (!path || !st || !*path) { errno = path && st ? ENOENT : EINVAL; return -1; }
     return stat_of(usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path), static_cast<uint32_t>(strlen(path)), 0, 11), st);
 }
 
@@ -1396,7 +1401,7 @@ int mkdir(const char* path, uint32_t mode) {
     sq.op_flags = abi::kCreateMode | ((mode & abi::kCreateModeMask) << abi::kCreateModeShift);
     const int32_t r = ring_call_retry(libc_ring(), sq);
     if (r == 0) return 0;
-    errno = r == abi::kErrAgain ? EAGAIN : r == abi::kErrExists ? EEXIST : r == abi::kErrNoEnt ? ENOENT : r == abi::kErrNoMem ? ENOSPC : r == abi::kErrPerm ? EACCES : EIO;
+    errno = r == abi::kErrNoMem ? ENOSPC : access_errno(r);
     return -1;
 }
 
@@ -1406,8 +1411,8 @@ static int remove_path(const char* path, uint32_t flags) {
                                 static_cast<uint32_t>(strlen(path)), 0, 13);
     sq.op_flags = flags;
     const int32_t r = ring_call_retry(libc_ring(), sq);
-    if (r != abi::kErrAgain && r != abi::kErrPerm) return static_cast<int>(io_result(r));
-    errno = r == abi::kErrAgain ? EAGAIN : EACCES;
+    if (r >= 0) return r;
+    errno = access_errno(r);
     return -1;
 }
 
@@ -1522,7 +1527,7 @@ int pipe2(int fds[2], int flags) {
                                                                 reinterpret_cast<uintptr_t>(p),
                                                                 sizeof(p), flags & O_CLOEXEC ? uint32_t{abi::kOpenCloseOnExec} : 0u, 4));
     if (r != 0) {
-        errno = r == abi::kErrNoMem ? EMFILE : EFAULT;
+        errno = r == abi::kErrNoMem ? EMFILE : r == abi::kErrPerm || r == abi::kErrInval ? EFAULT : krnl_libc::err_to_errno(r);
         return -1;
     }
     for (int i = 0; i < 2; ++i) {
@@ -1563,7 +1568,7 @@ pid_t fork(void) {
     }
     if (krnl_libc::g_thread_fork) krnl_libc::g_thread_fork(r == 0 ? Fork::kChild : Fork::kParent);
     if (r < 0) {
-        errno = r == abi::kErrNoMem ? EAGAIN : ENOSYS;
+        errno = r == abi::kErrNoMem ? EAGAIN : krnl_libc::err_to_errno(r);
         return -1;
     }
     return r;
@@ -1581,12 +1586,13 @@ pid_t waitpid(pid_t pid, int* status, int options) {
                                  (any ? abi::kWaitChildren : 0u) | (nohang ? abi::kWaitNoHang : 0u), 6);
     if (any) sqe.aux[0] = reinterpret_cast<uintptr_t>(&code);
     sqe.aux[1] = reinterpret_cast<uintptr_t>(&sig);
-    const int32_t rc = nohang ? usr::ring_call(libc_ring(), sqe) : ring_call_retry(libc_ring(), sqe);
-    if (rc == abi::kErrAgain && nohang) return 0;
-    if (rc < 0) {
-        errno = rc == abi::kErrAgain ? EAGAIN : ECHILD;
-        return -1;
+    const uint32_t before = krnl_libc::t_self->interrupted;
+    int32_t rc;
+    while ((rc = usr::ring_call(libc_ring(), sqe)) == abi::kErrAgain) {
+        if (nohang) return 0;
+        if (krnl_libc::t_self->interrupted != before) { errno = EINTR; return -1; }
     }
+    if (rc < 0) { errno = ECHILD; return -1; }
     if (!any) code = static_cast<uint32_t>(rc);
     if (status) *status = static_cast<int>(sig ? sig : (code & 0xFFu) << 8);
     return any ? rc : pid;
@@ -2574,7 +2580,7 @@ int kill(pid_t pid, int sig) {
     if (pid <= 0 || sig <= 0 || sig > 31) { errno = EINVAL; return -1; }
     const int32_t r = call_in_handler(usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(pid), 0, 0,
                                                     static_cast<uint32_t>(sig), 241));
-    if (r < 0) errno = r == abi::kErrPerm ? EPERM : ESRCH;
+    if (r < 0) errno = r == abi::kErrNoEnt ? ESRCH : krnl_libc::err_to_errno(r, ESRCH);
     return r < 0 ? -1 : 0;
 }
 
@@ -2650,8 +2656,7 @@ void* mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset)
         r = ring_call_retry(libc_ring(), mp);
     }
     if (r || !va) {
-        errno = r == abi::kErrPerm ? EACCES : r == abi::kErrBadFd ? EBADF : r == abi::kErrInval ? EINVAL :
-                r == abi::kErrNotImpl ? ENOTSUP : r == abi::kErrIo ? EIO : ENOMEM;
+        errno = r == abi::kErrNotImpl ? ENOTSUP : access_errno(r, ENOMEM);
         return MAP_FAILED;
     }
     auto* result = reinterpret_cast<char*>(static_cast<uintptr_t>(va));
@@ -2730,7 +2735,7 @@ int mprotect(void* addr, size_t len, int prot) {
     const uint32_t flags = (prot & PROT_READ ? abi::kProtRead : 0u) | (prot & PROT_WRITE ? abi::kProtWrite : 0u) | (prot & PROT_EXEC ? abi::kProtExec : 0u);
     const int32_t r = usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kProtect, 0, reinterpret_cast<uintptr_t>(addr), static_cast<uint32_t>(len), flags, 252));
     if (r == 0) return 0;
-    errno = r == abi::kErrPerm ? EACCES : r == abi::kErrNoMem ? ENOMEM : EINVAL;
+    errno = access_errno(r, EINVAL);
     return -1;
 }
 
@@ -2782,7 +2787,7 @@ int swapon(const char* path, int /*swapflags*/) {
     const int32_t r = ring_call_retry(libc_ring(), sq);
     close(fd);
     if (r == 0) return 0;
-    errno = (r == abi::kErrPerm) ? EPERM : (r == abi::kErrBusy) ? EBUSY : (r == abi::kErrNoMem) ? ENOMEM : EINVAL;
+    errno = krnl_libc::err_to_errno(r, EINVAL);
     return -1;
 }
 
@@ -2790,7 +2795,7 @@ int swapoff(const char* /*path*/) {
     abi::Sqe sq = usr::make_sqe(abi::OpCode::kSwap, 0, 0, 0, abi::kSwapOff, 255);
     const int32_t r = ring_call_retry(libc_ring(), sq);
     if (r == 0) return 0;
-    errno = (r == abi::kErrPerm) ? EPERM : (r == abi::kErrNoEnt) ? EINVAL : (r == abi::kErrNoMem) ? ENOMEM : (r == abi::kErrBusy) ? EBUSY : EIO;
+    errno = r == abi::kErrNoEnt ? EINVAL : krnl_libc::err_to_errno(r);
     return -1;
 }
 

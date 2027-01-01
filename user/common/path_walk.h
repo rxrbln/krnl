@@ -70,7 +70,7 @@ int32_t walk(Tree& tree, const Client& who, const char* path, size_t len, bool f
         const char* rest = p;
         while (rest < end && *rest == '/') ++rest;
         out.has_dir = false;
-        if (!tree.is_dir(cur)) return abi::kErrNoEnt;
+        if (!tree.is_dir(cur)) return abi::kErrNotDir;
         if (!who.may(tree.owner(cur), kMayExec)) return abi::kErrPerm;
         if (n == 1 && name[0] == '.') continue;
         if (n == 2 && name[0] == '.' && name[1] == '.') {

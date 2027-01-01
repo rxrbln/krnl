@@ -352,7 +352,7 @@ int execvp(const char* file, char* const argv[]) {
         memcpy(cand + pos, file, flen + 1u);
         execv(cand, argv);
         free(cand);
-        if (errno != ENOENT && errno != EACCES) return -1;
+        if (errno != ENOENT && errno != ENOTDIR && errno != EACCES) return -1;
         if (*colon == '\0') break;
         p = colon + 1;
     }

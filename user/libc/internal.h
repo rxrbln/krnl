@@ -35,6 +35,7 @@ struct alignas(2048) __krnl_thread {
     };
     ThreadDtor* thread_dtors;
     __krnl_thread* next;     // in the list of exited detached threads
+    volatile uint32_t interrupted; // signal handlers without SA_RESTART that ran
 };
 
 namespace krnl_libc {

@@ -52,9 +52,65 @@ bool shows_wait(pid_t pid) {
     return strstr(text, " wait=") != nullptr;
 }
 
+// A failed call sets this errno.
+void check_errno(const char* what, int64_t r, int expected) {
+    const int e = errno;
+    if (r >= 0 || e != expected) ++g_failed, printf("FAIL: %s: %lld, errno %d instead of %d\n", what, static_cast<long long>(r), e, expected);
+    errno = 0;
+}
+
+// As a user without the right to look into the directory of `closed`; `file` is a regular file.
+int errno_test(const char* file, const char* closed) {
+    char below[256];
+    snprintf(below, sizeof(below), "%s/x", file);
+    struct stat st;
+    check_errno("open nothing", ::open("/var/tmp/none", O_RDONLY), ENOENT);
+    check_errno("open an empty path", ::open("", O_RDONLY), ENOENT);
+    check_errno("open below a file", ::open(below, O_RDONLY), ENOTDIR);
+    check_errno("open in a closed directory", ::open(closed, O_RDONLY), EACCES);
+    check_errno("open an existing file as new", ::open(file, O_WRONLY | O_CREAT | O_EXCL, 0600), EEXIST);
+    check_errno("stat nothing", stat("/var/tmp/none", &st), ENOENT);
+    check_errno("stat below a file", stat(below, &st), ENOTDIR);
+    check_errno("stat in a closed directory", stat(closed, &st), EACCES);
+    check_errno("stat of no file", fstat(99, &st), EBADF);
+    check_errno("mkdir of an existing file", mkdir(file, 0700), EEXIST);
+    check_errno("mkdir below a file", mkdir(below, 0700), ENOTDIR);
+    check_errno("unlink nothing", unlink("/var/tmp/none"), ENOENT);
+    check_errno("unlink below a file", unlink(below), ENOTDIR);
+    check_errno("rmdir of a file", rmdir(file), ENOTDIR);
+    check_errno("chdir to a file", chdir(file), ENOTDIR);
+    check_errno("chdir to nothing", chdir("/var/tmp/none"), ENOENT);
+    check_errno("dup of no file", dup(99), EBADF);
+    check_errno("dup2 of no file", dup2(99, 98), EBADF);
+    check_errno("close of no file", ::close(99), EBADF);
+    check_errno("wait without a child", waitpid(-1, nullptr, 0), ECHILD);
+    check_errno("wait for somebody else's child", waitpid(1, nullptr, 0), ECHILD);
+    check_errno("kill nobody", kill(0x3fffffff, SIGTERM), ESRCH);
+
+    struct sigaction act{};
+    act.sa_handler = [](int) {}; // without SA_RESTART
+    sigaction(SIGUSR1, &act, nullptr);
+    int hold[2];
+    check("pipe", pipe(hold) == 0);
+    const pid_t parent = getpid(), child = fork();
+    if (child == 0) {
+        char c;
+        ::close(hold[1]);
+        usleep(200000);
+        kill(parent, SIGUSR1);
+        (void)::read(hold[0], &c, 1);
+        _exit(0);
+    }
+    check_errno("wait ended by a signal", waitpid(child, nullptr, 0), EINTR);
+    ::close(hold[0]), ::close(hold[1]);
+    check("wait again", waitpid(child, nullptr, 0) == child);
+    return printf(g_failed ? "errno: %d failed\n" : "errno: OK\n", g_failed), g_failed != 0;
+}
+
 } // namespace
 
 extern "C" int main(int argc, char** argv) {
+    if (argc == 4 && !strcmp(argv[1], "errno")) return errno_test(argv[2], argv[3]); // <file> <path in a closed directory>
     // By libc, whatever the tools of the shell do
     if (argc == 4 && !strcmp(argv[1], "chmod")) return chmod(argv[3], static_cast<uint32_t>(strtoul(argv[2], nullptr, 8))) != 0;
     if (argc == 4 && !strcmp(argv[1], "rename")) return rename(argv[2], argv[3]) != 0;

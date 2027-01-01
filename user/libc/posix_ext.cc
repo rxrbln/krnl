@@ -429,8 +429,7 @@ static int record_lock(int fd, int cmd, struct flock* lock) {
             if (usleep(10000)) return -1;
             continue;
         }
-        errno = r == abi::kErrWouldBlock ? EAGAIN : r == abi::kErrNoMem ? ENOLCK :
-                r == abi::kErrBadFd ? EBADF : r == abi::kErrIntr ? EINTR : r == abi::kErrNotImpl ? ENOTSUP : EINVAL;
+        errno = r == abi::kErrNoMem ? ENOLCK : r == abi::kErrNotImpl ? ENOTSUP : krnl_libc::err_to_errno(r, EINVAL);
         return -1;
     }
     if (cmd == F_GETLK) {
@@ -573,7 +572,7 @@ static int set_ids(uint32_t uid, uint32_t gid) {
     const int32_t r = uid > 0xFFFFu || gid > 0xFFFFu ? static_cast<int32_t>(abi::kErrInval)
         : usr::ring_call(krnl_libc::ring(), usr::make_sqe(abi::OpCode::kSetUid, uid, 0, 0, gid, 2));
     if (r == 0) return 0;
-    errno = r == abi::kErrPerm ? EPERM : EINVAL;
+    errno = krnl_libc::err_to_errno(r, EINVAL);
     return -1;
 }
 uid_t getuid(void) { return ids() & 0xFFFFu; }
@@ -612,7 +611,7 @@ int setgroups(size_t size, const gid_t* list) {
     if (r == 0) r = groups_call(abi::kGroupsSet, ids16, static_cast<uint32_t>(size));
     free(ids16);
     if (r == 0) return 0;
-    errno = r == abi::kErrPerm ? EPERM : r == abi::kErrNoMem ? ENOMEM : EINVAL;
+    errno = krnl_libc::err_to_errno(r, EINVAL);
     return -1;
 }
 
@@ -963,6 +962,7 @@ static uint32_t signal_masks[32]; // no signal is above 31
         (void)usr::ring_call(reset_ring, rsq);
     }
     if (callback != reinterpret_cast<uintptr_t>(SIG_DFL) && callback != reinterpret_cast<uintptr_t>(SIG_IGN)) {
+        if ((flags & SA_RESTART) == 0) krnl_libc::t_self->interrupted = krnl_libc::t_self->interrupted + 1u;
         if ((flags & SA_SIGINFO) != 0) {
             siginfo_t fallback_info{};
             ucontext_t fallback_uctx{};
@@ -1046,7 +1046,7 @@ sighandler_t signal(int signum, sighandler_t handler) {
     struct sigaction act{};
     struct sigaction oldact{};
     act.sa_handler = handler;
-    act.sa_flags = 0;
+    act.sa_flags = SA_RESTART;
     act.sa_mask = 0;
     return sigaction(signum, &act, &oldact) < 0 ? SIG_ERR : oldact.sa_handler;
 }
