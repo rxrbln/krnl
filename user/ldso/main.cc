@@ -674,7 +674,8 @@ static uint32_t compute_symcount(const Module& m) {
         for (uint32_t i = 0; i < nbuckets; ++i) {
             if (buckets[i] > max_sym) max_sym = buckets[i];
         }
-        if (max_sym < symoffset) return symoffset;
+        // GNU ld writes 1 for a program that exports nothing: how many symbols it uses is not known then
+        if (max_sym < symoffset) return symoffset > 1u ? symoffset : 0u;
         for (uint32_t step = 0; step < 0x100000u; ++step) {
             if (!ptr_in_mod(m, &chains[max_sym - symoffset], sizeof(uint32_t))) return max_sym;
             if ((chains[max_sym - symoffset] & 1u) != 0u) break;
@@ -1682,7 +1683,8 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
         case 22u: { // R_ARM_JUMP_SLOT
             uintptr_t s = 0;
             if (!resolve(false, &s, nullptr, nullptr)) return false;
-            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            // A slot holds the address of the PLT's first entry, for lazy binding
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + (r_type == 22u ? 0 : A));
             return true;
         }
         case 20u: // R_ARM_COPY
@@ -1815,7 +1817,7 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
         case 127u: { // R_MIPS_JUMP_SLOT
             uintptr_t s = 0;
             if (!resolve(false, &s, nullptr, nullptr)) return false;
-            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + (r_type == 127u ? 0 : A));
             return true;
         }
         case 126u: // R_MIPS_COPY
@@ -1826,8 +1828,9 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             const Module* sm = nullptr;
             const ElfSym* sym = nullptr;
             if (!resolve(false, &s, &sm, &sym)) return false;
-            const intptr_t sv = sym ? static_cast<intptr_t>(sym->st_value) : 0;
-            *where = static_cast<uintptr_t>((sm ? sm->tls_offset : 0) + sv + A);
+            // The entry of a symbol has no addend: LLD 19 leaves the symbol's own offset in it
+            const intptr_t sv = sym ? static_cast<intptr_t>(sym->st_value) : A;
+            *where = static_cast<uintptr_t>((sm ? sm->tls_offset : 0) + sv);
             return true;
         }
         default: break;
