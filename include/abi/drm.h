@@ -153,6 +153,9 @@ constexpr uint32_t kVideoAllowMono = 1u << 3; // AV1 submit accepts native Y8.
 // kVideoReceive: native frame to linear GEM buffer x, else SHM, or discard with zero bytes.
 // kErrAgain while more input or hardware completion is needed.
 constexpr uint32_t kVideoDrain = 1u << 0; // End of stream: release remaining pictures in display order.
+// Display directly using scanout BO x as temporary native video storage.
+// Requires DRM scanout access. The driver restores the UI on close.
+constexpr uint32_t kVideoDisplay = 1u << 2;
 constexpr uint32_t kVideoXrgb = 1u << 1; // Convert and scale into linear XRGB surface x (0 = authorized scanout).
 constexpr uint32_t kPageFlipFlagVsync = 1u << 0; // Wait for VBLANK latch (tear/flicker-free double buffering)
 

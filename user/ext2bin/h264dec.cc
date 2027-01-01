@@ -69,10 +69,13 @@ extern "C" int main(int argc, char** argv) {
     // Alternate two scanout buffers when page flipping is available. Without
     // hardware flips, zero selects the display subject to DRM master checks.
     uint32_t targets[2]{};
-    const bool flip = play && (screen.caps & abi::kDrmCapHwScanout);
+    bool flip = play && (screen.caps & abi::kDrmCapHwScanout);
     if (flip || dump) {
         targets[0] = decoder.display_surface();
-        if (!targets[0]) return puts("display buffer unavailable"), 1;
+        if (!targets[0]) {
+            if (dump) return puts("display buffer unavailable"), 1;
+            flip = false; // A scanout-capable device can lack spare VRAM.
+        }
     }
 
     video::Frame frame{};

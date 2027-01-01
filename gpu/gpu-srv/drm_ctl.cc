@@ -63,12 +63,19 @@ static int32_t receive_video(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cc
                              const abi::DrmReq& req, abi::DrmResp& resp) {
     if (!dev->video) return abi::kErrNotImpl;
     if (file_lost(dev, cctx)) return abi::kErrReset;
-    if (req.flags & ~(abi::kVideoDrain | abi::kVideoXrgb)) return abi::kErrInval;
+    if (req.flags & ~(abi::kVideoDrain | abi::kVideoXrgb | abi::kVideoDisplay)) return abi::kErrInval;
+    const bool direct = req.flags & abi::kVideoDisplay;
+    if (direct) {
+        if (!dev->video->can_display) return abi::kErrNotImpl;
+        if (!req.x || (req.flags & abi::kVideoXrgb)) return abi::kErrInval;
+        if (!can_access_scanout(cctx.client_pid, cctx.client_uid)) return abi::kErrPerm;
+    }
     const bool xrgb = req.flags & abi::kVideoXrgb;
     if ((xrgb || req.x) && (req.cs_bytes || req.cs_shm_id || req.cs_shm_off)) return abi::kErrInval;
     gpu::video::Output out;
     uint32_t bytes = req.cs_bytes;
-    if (xrgb) {
+    if (xrgb || direct) {
+        out.display = direct;
         SurfaceView surface{};
         bool denied = false;
         if (!resolve_surface(dev, req.x, &surface, cctx.file, &denied))
@@ -883,7 +890,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     const bool submit_video = op == abi::DrmOp::kH264Submit || op == abi::DrmOp::kHevcSubmit ||
                               op == abi::DrmOp::kAv1Submit || op == abi::DrmOp::kJpegSubmit;
     if (op != abi::DrmOp::kCsSubmit && !query && !submit_video && op != abi::DrmOp::kH264Encode &&
-        (op != abi::DrmOp::kVideoReceive || (req.flags & abi::kVideoXrgb)))
+        (op != abi::DrmOp::kVideoReceive || (req.flags & (abi::kVideoXrgb | abi::kVideoDisplay))))
         finish_flip(dev);
     // Requests on this file wait behind all continuations. Keep both
     // results when a client queued presentation behind an unread flush.
