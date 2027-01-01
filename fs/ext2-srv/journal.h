@@ -284,6 +284,8 @@ public:
         return used_ <= capacity() / 2u || checkpoint() || abort(kWriteError);
     }
 
+    const auto& runs() const { return runs_; }
+
 private:
     static constexpr uint32_t kCommitMs = 5000;
     static constexpr uint32_t kRequestBlocks = 128; // what a request changes at most, without bitmaps and group descriptors

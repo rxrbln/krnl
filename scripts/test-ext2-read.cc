@@ -26,6 +26,7 @@ int main() {
     Ext2Fs fs{};
     fs.block_size = bs;
     fs.run_buf = run;
+    fs.blocks_count = 16;
     CHECK(fs.blk_cache.init_buffer(cache, sizeof(cache), 8, bs));
 
     uint8_t ino[128]{};
@@ -105,5 +106,36 @@ int main() {
     check_block(1, 1);
     check_block(2, 1);
     check_block(3, 1, 'y');
+
+    // No file has metadata: groups of 8 blocks, each with its superblock, descriptors, bitmaps and inode table.
+    uint8_t gd[bs]{};
+    fs.first_data_block = 1;
+    fs.blocks_count = 17;
+    fs.blocks_per_group = 8;
+    fs.inodes_per_group = 16;
+    fs.inode_size = 128;
+    fs.num_groups = 2;
+    fs.desc_size = 32;
+    fs.gd_blocks = 1;
+    fs.gd_raw = gd;
+    for (uint32_t g = 0; g < 2; ++g) {
+        wr_le32(gd + 32 * g + ext2::kGdBlockBitmap, 8 * g + 3);
+        wr_le32(gd + 32 * g + ext2::kGdInodeBitmap, 8 * g + 4);
+        wr_le32(gd + 32 * g + ext2::kGdInodeTable, 8 * g + 5);
+    }
+    CHECK(fs.find_zones() && fs.zones.size() == 2);
+    CHECK(fs.file_blocks(7, 2) == 2 && fs.file_blocks(7, 3) == 2 && fs.file_blocks(15, 9) == 2);
+    for (const uint32_t blk : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 9u, 14u, 17u}) CHECK(fs.file_blocks(blk, 1) == 0);
+    CHECK(fs.file_blocks(UINT64_MAX, 2) == 0);
+    fs.feature_compat = ext2::kCompatSparseSuper2; // no backup in group 1
+    CHECK(fs.find_zones() && fs.file_blocks(7, 4) == 4);
+    fs.feature_incompat = ext2::kIncompatMetaBg; // but descriptors
+    CHECK(fs.gd_disk_block(0) == 2 && fs.find_zones() && fs.file_blocks(7, 4) == 2);
+    uint8_t file[128]{};
+    wr_le32(file + ext2::kInoBlock, 5);
+    uint64_t phys = 0;
+    CHECK(!fs.get_inode_block(file, 0, phys));
+    wr_le32(file + ext2::kInoBlock + 4 * ext2::kIndBlock, 5); // nor its table of blocks
+    CHECK(!fs.get_inode_block(file, 12, phys) && !fs.set_inode_block(12, file, 12, 7));
     return fake::result("ext2-read");
 }

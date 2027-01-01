@@ -90,6 +90,7 @@ constexpr uint32_t kSbFreeBlocksCountHi = 344; // with kIncompat64Bit
 constexpr uint32_t kSbMinExtraIsize    = 348; // 16 bit
 constexpr uint32_t kSbWantExtraIsize   = 350; // 16 bit
 constexpr uint32_t kSbFlags            = 352;
+constexpr uint32_t kSbBackupBgs        = 588; // 2 groups, with kCompatSparseSuper2
 constexpr uint32_t kSbChecksumSeed     = 624; // 32 bit, with kIncompatCsumSeed
 constexpr uint32_t kSbOrphanFileInum   = 640; // with kCompatOrphanFile
 constexpr uint32_t kSbChecksum         = 1020; // 32 bit, with kRoCompatMetadataCsum
@@ -104,6 +105,7 @@ constexpr uint32_t kCompatHasJournal   = 0x0004u;
 constexpr uint32_t kCompatExtAttr      = 0x0008u;
 constexpr uint32_t kCompatResizeInode  = 0x0010u;
 constexpr uint32_t kCompatDirIndex     = 0x0020u;
+constexpr uint32_t kCompatSparseSuper2 = 0x0200u;
 constexpr uint32_t kCompatOrphanFile   = 0x1000u;
 
 constexpr uint32_t kIncompatCompression = 0x0001u;

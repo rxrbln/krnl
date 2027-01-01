@@ -677,6 +677,8 @@ constexpr Volume kVolumes[] = {
     {"ext4-4k-small-cache", "-t ext4 -b 4096 -J size=4", "64M", 1024, 900, 400000, true, false},
     {"ext4-2k-no-csum", "-t ext4 -b 2048 -J size=2 -O ^metadata_csum,^64bit,^metadata_csum_seed", "32M", 2048, 900, 300000, true, false},
     {"ext4-groups", "-t ext4 -b 1024 -g 2048 -J size=2 -O ^resize_inode", "40M", 4096, 900, 300000, true, false},
+    {"ext4-meta-bg", "-t ext4 -b 1024 -g 1024 -J size=1 -O meta_bg,^resize_inode", "40M", 4096, 900, 300000, true, false},
+    {"ext4-super2", "-t ext4 -b 1024 -g 2048 -J size=1 -O sparse_super2", "40M", 4096, 900, 300000, true, false},
     {"ext3-1k", "-t ext3 -b 1024 -J size=1", "24M", 1024, 900, 300000, true, false},
     {"ext4-full", "-t ext4 -b 1024 -J size=1", "9M", 1024, 1200, 900000, true, true},
     {"ext4-fast-commit", "-t ext4 -b 4096 -J size=8 -O fast_commit", "64M", 65536, 500, 300000, true, false},
@@ -803,7 +805,10 @@ struct Log {
         uint8_t raw[128];
         CHECK(m.ok && m.fs->read_inode(ino, raw));
         bs = m.fs->block_size;
-        for (uint32_t b = 0, phys = 0; b < rd_le32(raw + ext2::kInoSize) / bs && m.fs->get_inode_block(raw, b, phys); ++b) blocks.push_back(phys);
+        uint64_t phys = 0;
+        uint32_t run = 0;
+        for (uint32_t b = 0; b < rd_le32(raw + ext2::kInoSize) / bs && m.fs->map_inode_extent(raw, b, phys, run); ++b)
+            blocks.push_back(static_cast<uint32_t>(phys));
         const uint8_t* s = at(0);
         first = abi::rd_be32(s + jbd2::kSbFirst), last = abi::rd_be32(s + jbd2::kSbMaxLen), start = abi::rd_be32(s + jbd2::kSbStart);
         sequence = abi::rd_be32(s + jbd2::kSbSequence), incompat = abi::rd_be32(s + jbd2::kSbFeatureIncompat);

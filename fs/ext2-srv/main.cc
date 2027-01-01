@@ -159,6 +159,11 @@ struct Ext2Fs {
     usr::LruCache<uint32_t, InodeRaw> inode_cache;
     ext2::DentryCache dcache;
     ext2::Journal<Ext2Fs> journal;
+    // Superblocks, group descriptors, bitmaps, inode tables and the journal, sorted: no file has these blocks.
+    struct Zone {
+        uint64_t start, end;
+    };
+    usr::Vec<Zone> zones;
 
     void mark_gd_dirty(uint32_t g) {
         sb_gd_dirty = true;
@@ -233,7 +238,7 @@ struct Ext2Fs {
         if ((feature_incompat & ext2::kIncompatMetaBg) && b >= first_meta_bg) {
             const uint32_t desc_per_blk = block_size / desc_size;
             const uint64_t g = static_cast<uint64_t>(b) * desc_per_blk;
-            return static_cast<uint64_t>(first_data_block) + g * blocks_per_group + 1u;
+            return static_cast<uint64_t>(first_data_block) + g * blocks_per_group + (has_super(static_cast<uint32_t>(g)) ? 1u : 0u);
         }
         return (block_size == 1024u ? 2u : 1u) + b;
     }
@@ -705,6 +710,8 @@ struct Ext2Fs {
 
     // Group with a backup of the superblock and the group descriptors
     bool has_super(uint32_t g) const {
+        if (g != 0 && (feature_compat & ext2::kCompatSparseSuper2))
+            return g == rd_le32(sb_raw + ext2::kSbBackupBgs) || g == rd_le32(sb_raw + ext2::kSbBackupBgs + 4u);
         if (g <= 1u || !(feature_ro_compat & ext2::kRoCompatSparseSuper)) return true;
         for (uint32_t base = 3; base <= 7u; base += 2u) {
             uint64_t p = base;
@@ -713,6 +720,64 @@ struct Ext2Fs {
         }
         return false;
     }
+
+    // How many blocks at the start of a group hold them. With meta_bg, groups have the descriptors of their neighbours.
+    uint32_t super_blocks(uint32_t g) const {
+        const uint32_t super = has_super(g) ? 1u : 0u, per = block_size / desc_size;
+        const bool meta = (feature_incompat & ext2::kIncompatMetaBg) != 0;
+        if (meta && g / per >= first_meta_bg) return super + (g % per < 2u || g % per == per - 1u ? 1u : 0u);
+        return super ? 1u + (meta ? first_meta_bg : gd_blocks) + rd_le16(sb_raw + ext2::kSbReservedGdtBlocks) : 0u;
+    }
+    uint32_t inode_table_blocks() const {
+        return static_cast<uint32_t>((static_cast<uint64_t>(inodes_per_group) * inode_size + block_size - 1u) / block_size);
+    }
+
+    bool find_zones() {
+        zones.clear();
+        size_t tail[5]{}; // the last zone of each kind, which neighbouring groups continue with flex_bg
+        const auto add = [&](size_t kind, uint64_t start, uint64_t n) {
+            if (n == 0) return true;
+            for (const size_t t : tail) {
+                if (t >= zones.size() || zones[t].end != start) continue;
+                zones[t].end += n;
+                tail[kind] = t;
+                return true;
+            }
+            tail[kind] = zones.size();
+            return zones.push(Zone{start, start + n});
+        };
+        for (uint32_t g = 0; g < num_groups; ++g) {
+            if (!add(0, static_cast<uint64_t>(first_data_block) + static_cast<uint64_t>(g) * blocks_per_group, super_blocks(g)) ||
+                !add(1, gd_block_bitmap(g), 1) || !add(2, gd_inode_bitmap(g), 1) ||
+                !add(3, gd_inode_table(g), inode_table_blocks())) return false;
+        }
+        for (const auto& r : journal.runs())
+            if (!add(4, r.blk, r.n)) return false;
+        usr::sort(zones, [](const Zone& a, const Zone& b) { return a.start < b.start; });
+        size_t n = 0;
+        for (const Zone z : zones) {
+            if (n == 0 || z.start > zones[n - 1u].end) zones[n++] = z;
+            else if (z.end > zones[n - 1u].end) zones[n - 1u].end = z.end;
+        }
+        return zones.resize(n);
+    }
+
+    // How many of n blocks from blk on may belong to a file
+    uint32_t file_blocks(uint64_t blk, uint32_t n) const {
+        if (blk < first_data_block || blk >= blocks_count) return 0;
+        size_t lo = 0, hi = zones.size();
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2u;
+            if (zones[mid].end <= blk) lo = mid + 1u;
+            else hi = mid;
+        }
+        const uint64_t end = lo < zones.size() ? zones[lo].start : blocks_count;
+        return end <= blk ? 0u : end - blk < n ? static_cast<uint32_t>(end - blk) : n;
+    }
+    // The blocks of a file's mapping lie where those of its data may.
+    uint8_t* map_get(uint64_t blk) { return file_blocks(blk, 1) ? cache_get(blk) : nullptr; }
+    bool map_read(uint64_t blk, uint8_t* out) { return file_blocks(blk, 1) && read_block(blk, out); }
+    uint8_t* map_write(uint64_t blk) { return file_blocks(blk, 1) ? cache_acquire_for_write(blk, true) : nullptr; }
 
     // mke2fs does not write the bitmaps of groups that it marks so; returns the bitmap, dirty and valid.
     uint8_t* bitmap_for_write(uint32_t g, bool is_inode) {
@@ -729,11 +794,11 @@ struct Ext2Fs {
             const uint64_t start = static_cast<uint64_t>(first_data_block) + static_cast<uint64_t>(g) * blocks_per_group;
             const uint64_t rem = blocks_count > start ? blocks_count - start : 0u;
             count = rem < blocks_per_group ? static_cast<uint32_t>(rem) : blocks_per_group;
-            if (has_super(g)) use(0, 1u + gd_blocks + rd_le16(sb_raw + ext2::kSbReservedGdtBlocks));
+            use(0, super_blocks(g));
             const auto own = [&](uint64_t blk, uint32_t n) { if (blk >= start && blk - start < count) use(static_cast<uint32_t>(blk - start), n); };
             own(gd_block_bitmap(g), 1);
             own(gd_inode_bitmap(g), 1);
-            own(gd_inode_table(g), (inodes_per_group * inode_size + block_size - 1u) / block_size);
+            own(gd_inode_table(g), inode_table_blocks());
         }
         use(count, block_size * 8u - count);
         return bm;
@@ -909,7 +974,7 @@ struct Ext2Fs {
     }
 
     void free_blocks(uint64_t blk, uint32_t n) {
-        if (blk == 0 || blk < first_data_block || blk >= blocks_count || n > blocks_count - blk || blocks_per_group == 0) return;
+        if (blk == 0 || blocks_per_group == 0 || file_blocks(blk, n) != n) return;
         if (journal.active()) return journal.release(blk, n);
         const bool used = clear_used(blk, n);
         for (uint32_t i = 0; i < n; ++i) blk_cache.invalidate(blk + i);
@@ -1097,7 +1162,7 @@ struct Ext2Fs {
         }
         const uint64_t child_blk = ext4_idx_leaf(node + ext2::kExtHdrSize + (lo - 1u) * ext2::kExtEntrySize);
         if (!child_blk) return false;
-        const uint8_t* child = cache_get(child_blk);
+        const uint8_t* child = map_get(child_blk);
         return child && ext4_get_extent_node(child, lbn, guard + 1, phys, run_len);
     }
 
@@ -1176,7 +1241,7 @@ struct Ext2Fs {
             if (d == 0) break;
             const uint32_t i = ext4_find_entry(node, lbn), entries = rd_le16(node + ext2::kExtHdrEntries);
             const uint64_t blk = entries ? ext4_idx_leaf(ext4_entry(node, i < entries ? i : 0u)) : 0u;
-            node = blk ? cache_get(blk) : nullptr;
+            node = blk ? map_get(blk) : nullptr;
             if (!node || !ext4_valid_node(node, d - 1u, false)) return 0;
         }
         if (full > depth) {
@@ -1207,7 +1272,7 @@ struct Ext2Fs {
             }
             uint64_t child_blk = ext4_idx_leaf(ext4_entry(node, i));
             uint8_t* child = cbuf;
-            if (child_blk == 0 || !read_block(child_blk, child) || !ext4_valid_node(child, depth - 1u, false)) return 0;
+            if (child_blk == 0 || !map_read(child_blk, child) || !ext4_valid_node(child, depth - 1u, false)) return 0;
             if (depth <= full && ext4_is_full(child, lbn, phys)) {
                 const uint32_t entries = rd_le16(child + ext2::kExtHdrEntries);
                 const bool append = lbn > rd_le32(ext4_entry(child, entries - 1u) + ext2::kExtBlock);
@@ -1220,7 +1285,7 @@ struct Ext2Fs {
                 ext4_insert_entry(node, i + 1u, first);
                 ext4_set_idx_leaf(ext4_entry(node, i + 1u), blk);
                 changed = true;
-                if (lbn >= first && !read_block(child_blk = blk, child)) return 0;
+                if (lbn >= first && !map_read(child_blk = blk, child)) return 0;
             }
             if (changed && !store()) return 0;
             uint8_t* tmp = nbuf; nbuf = cbuf; cbuf = tmp;
@@ -1288,7 +1353,7 @@ struct Ext2Fs {
             const uint32_t first = rd_le32(e + ext2::kExtBlock);
             if (depth) {
                 const uint64_t blk = ext4_idx_leaf(e);
-                if (blk == 0 || !read_block(blk, child_buf) ||
+                if (blk == 0 || !map_read(blk, child_buf) ||
                     !ext4_trim_node(ino, ino_raw, child_buf, depth - 1u, keep, released)) return false;
                 if (rd_le16(child_buf + ext2::kExtHdrEntries)) {
                     stamp_extent_block(ino, ino_raw, child_buf);
@@ -1312,7 +1377,13 @@ struct Ext2Fs {
     }
 
     // Returns contiguous physical run starting at lbn (phys == 0 means hole; run_len >= 1).
+    // A damaged mapping of metadata fails like an unreadable one.
     bool get_inode_extent(const uint8_t ino_raw[128], uint32_t lbn, uint64_t& phys, uint32_t& run_len) {
+        if (!map_inode_extent(ino_raw, lbn, phys, run_len)) return false;
+        if (phys != 0) run_len = file_blocks(phys, run_len);
+        return run_len != 0;
+    }
+    bool map_inode_extent(const uint8_t ino_raw[128], uint32_t lbn, uint64_t& phys, uint32_t& run_len) {
         const uint8_t* blocks = ino_raw + ext2::kInoBlock;
         phys = 0;
         run_len = 1u;
@@ -1342,7 +1413,7 @@ struct Ext2Fs {
         const uint8_t* leaf_table = nullptr;
         uint32_t leaf_idx = 0;
         while (p && span) {
-            const uint8_t* table = cache_get(p);
+            const uint8_t* table = map_get(p);
             if (!table) return false;
             const uint32_t idx = rel / span;
             p = rd_le32(table + idx * 4);
@@ -1579,7 +1650,7 @@ struct Ext2Fs {
                 wr_le32(ino_raw + ext2::kInoBlock + ext2::kIndBlock * 4, ind);
                 add_inode_blocks(ino_raw, 1);
             }
-            uint8_t* ibuf = cache_acquire_for_write(ind, true);
+            uint8_t* ibuf = map_write(ind);
             if (!ibuf) return false;
             wr_le32(ibuf + (lbn - 12) * 4, blk32);
             return true;
@@ -1597,7 +1668,7 @@ struct Ext2Fs {
                 wr_le32(ino_raw + ext2::kInoBlock + ext2::kDIndBlock * 4, dind);
                 add_inode_blocks(ino_raw, 1);
             }
-            const uint8_t* d1ro = cache_get(dind);
+            const uint8_t* d1ro = map_get(dind);
             if (!d1ro) return false;
             uint32_t l2_blk = rd_le32(d1ro + l1_idx * 4);
             if (l2_blk == 0) {
@@ -1609,7 +1680,7 @@ struct Ext2Fs {
                 wr_le32(d1buf + l1_idx * 4, l2_blk);
                 add_inode_blocks(ino_raw, 1);
             }
-            uint8_t* d2buf = cache_acquire_for_write(l2_blk, true);
+            uint8_t* d2buf = map_write(l2_blk);
             if (!d2buf) return false;
             wr_le32(d2buf + l2_idx * 4, blk32);
             return true;
@@ -1627,7 +1698,7 @@ struct Ext2Fs {
             wr_le32(ino_raw + ext2::kInoBlock + ext2::kTIndBlock * 4, tind);
             add_inode_blocks(ino_raw, 1);
         }
-        const uint8_t* t1ro = cache_get(tind);
+        const uint8_t* t1ro = map_get(tind);
         if (!t1ro) return false;
         uint32_t t2_blk = rd_le32(t1ro + t1_idx * 4);
         if (t2_blk == 0) {
@@ -1639,7 +1710,7 @@ struct Ext2Fs {
             wr_le32(t1buf + t1_idx * 4, t2_blk);
             add_inode_blocks(ino_raw, 1);
         }
-        const uint8_t* t2ro = cache_get(t2_blk);
+        const uint8_t* t2ro = map_get(t2_blk);
         if (!t2ro) return false;
         uint32_t t3_blk = rd_le32(t2ro + t2_idx * 4);
         if (t3_blk == 0) {
@@ -1651,7 +1722,7 @@ struct Ext2Fs {
             wr_le32(t2buf + t2_idx * 4, t3_blk);
             add_inode_blocks(ino_raw, 1);
         }
-        uint8_t* t3buf = cache_acquire_for_write(t3_blk, true);
+        uint8_t* t3buf = map_write(t3_blk);
         if (!t3buf) return false;
         wr_le32(t3buf + t3_idx * 4, blk32);
         return true;
@@ -1672,7 +1743,7 @@ struct Ext2Fs {
         if (depth != 0) {
             static uint8_t buffers[3][4096];
             uint8_t* table = buffers[depth - 1];
-            if (!read_block(blk, table)) return false;
+            if (!map_read(blk, table)) return false;
             const uint32_t count = block_size / 4;
             const uint32_t span = depth == 1 ? 1 : (depth == 2 ? count : count * count);
             bool any = false;
@@ -3509,6 +3580,7 @@ struct Ext2Fs {
             __builtin_memcpy(sb_raw, block + super_in_block(), sizeof(sb_raw));
             if (!parse_super() || !load_groups()) return false;
         }
+        if (!find_zones()) return false;
         const char* const why = why_read_only(sb_raw);
         read_only = !rw ? "not mounted with rw" : damaged ? damaged : why;
         if (read_only && rw) usr::KlogLine(*ring).s("[ext2] mounted read only: ").s(read_only);
@@ -3597,8 +3669,7 @@ struct Ext2Fs {
         for (uint32_t b = 0; b < gd_blocks; ++b) {
             if (!read_block(gd_disk_block(b), gd_raw + static_cast<size_t>(b) * block_size)) return false;
         }
-        const uint32_t itbl_blocks = static_cast<uint32_t>(
-            (static_cast<uint64_t>(inodes_per_group) * inode_size + block_size - 1u) / block_size);
+        const uint32_t itbl_blocks = inode_table_blocks();
         for (uint32_t g = 0; g < num_groups; ++g) {
             const uint64_t bb = gd_block_bitmap(g), ib = gd_inode_bitmap(g), it = gd_inode_table(g);
             if (bb < first_data_block || bb >= blocks_count ||
