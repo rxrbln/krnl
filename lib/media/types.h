@@ -357,6 +357,14 @@ inline void nv12_to_rgba(const uint8_t* y_plane, uint32_t y_stride,
     }
 }
 
+inline bool yuy2_layout(uint32_t width, uint32_t height, uint32_t stride, size_t nbytes, uint32_t& out_stride) {
+    const uint64_t packed_stride = ((static_cast<uint64_t>(width) + 1u) & ~uint64_t{1}) * 2u;
+    if (packed_stride > UINT32_MAX) return false;
+    out_stride = stride < packed_stride ? static_cast<uint32_t>(packed_stride) : stride;
+    if (height != 0u && out_stride > SIZE_MAX / height) return false;
+    return nbytes >= static_cast<size_t>(out_stride) * height;
+}
+
 inline void yuy2_to_rgba(const uint8_t* src, uint32_t stride,
                          uint32_t width, uint32_t height, ColorSpace cs,
                          uint8_t* dst_rgba) {

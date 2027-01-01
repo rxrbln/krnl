@@ -114,8 +114,8 @@ public:
             return true;
         }
         case CodecId::RawYuy2: {
-            const uint32_t stride = ((w + 1u) & ~1u) * 2u;
-            if (n < static_cast<size_t>(stride) * h) return false;
+            uint32_t stride = 0;
+            if (!yuy2_layout(w, h, 0, n, stride)) return false;
             yuy2_to_rgba(src, stride, w, h, cs_, out.rgba.data());
             return true;
         }

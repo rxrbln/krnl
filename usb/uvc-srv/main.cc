@@ -709,6 +709,7 @@ struct UvcDevice {
         TextOut ho{hdr, sizeof(hdr)};
         ho.s("P6\n"); ho.u(ready_w); ho.c(' '); ho.u(ready_h); ho.s("\n255\n");
         const uint64_t pixels64 = static_cast<uint64_t>(ready_w) * ready_h;
+        if ((pixels64 & 1u) != 0u || pixels64 * 2u > ready_len) return false;
         const uint64_t need64 = static_cast<uint64_t>(ho.pos) + pixels64 * 3ULL;
         if (pixels64 == 0u || need64 > 64ULL * 1024u * 1024u) return false;
         const uint32_t pixels = static_cast<uint32_t>(pixels64);

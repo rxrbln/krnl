@@ -1042,9 +1042,20 @@ void test_capture_encode_mux_rtmp_webrtc() {
     CHECK(got_au && !reassembled_au.empty());
 }
 
+void test_yuy2_layout() {
+    uint32_t stride = 0;
+    CHECK(media::yuy2_layout(2, 1, 0, 4, stride) && stride == 4);
+    CHECK(media::yuy2_layout(3, 1, 0, 8, stride) && stride == 8);
+    CHECK(!media::yuy2_layout(3, 1, 0, 6, stride));
+    CHECK(!media::yuy2_layout(3, 2, 8, 12, stride));
+    CHECK(media::yuy2_layout(3, 2, 10, 20, stride) && stride == 10);
+    CHECK(!media::yuy2_layout(UINT32_MAX, 1, 0, SIZE_MAX, stride));
+}
+
 } // namespace
 
 int main() {
+    test_yuy2_layout();
     test_image_codecs_and_prober();
     test_wav_demux_decode_and_resample();
     test_native_flac_demux_and_decode();

@@ -709,8 +709,8 @@ private:
         out.rgba.resize(static_cast<size_t>(w) * h * 4u);
 
         if (pix_fmt_ == V4L2_PIX_FMT_YUYV) {
-            const uint32_t stride = bytes_per_line_ >= w * 2u ? bytes_per_line_ : (w * 2u);
-            if (nbytes < static_cast<size_t>(stride) * h) return false;
+            uint32_t stride = 0;
+            if (!yuy2_layout(w, h, bytes_per_line_, nbytes, stride)) return false;
             yuy2_to_rgba(src, stride, w, h, color_space_, out.rgba.data());
             return true;
         }
