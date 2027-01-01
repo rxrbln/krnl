@@ -2476,6 +2476,9 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
     }
     g_platform.discover(fdt, fel, g_audio_status == pine::audio::Status::ready, mali);
     g_platform.enable();
+    if (args && (hal::cmdline_has(args, "pine.ve=1") ||
+                 (hal::cmdline_has(args, "pine.mali=1") && !hal::cmdline_has(args, "pine.ve=0"))))
+        g_platform.enable_video(fdt, timer_now, timer_freq() / 1000u, kDirectBase);
 #endif
 #ifdef KRNL_APPLE_SILICON
     const uint64_t boot_vbar = g_use_apple_aic ? reinterpret_cast<uint64_t>(&hal_apple_vectors)
