@@ -5,6 +5,7 @@
 #pragma once
 
 #include "hw/x86_regs.h"
+#include "cd_image.h"
 #include "dpmi.h"
 #include "ems.h"
 #include "mouse.h"
@@ -144,10 +145,9 @@ public:
     void set_dpmi(int mode) { _dpmi_mode = mode; } // -1=off, 0=auto, 1=on
     bool add_drive(char letter, const char* path, bool read_only = false, bool is_cd = false);
     bool add_cdrom(const char* path);
-    bool cdda_playing() const { return __atomic_load_n(&_cdda_playing, __ATOMIC_ACQUIRE) && !__atomic_load_n(&_cdda_paused, __ATOMIC_ACQUIRE); }
-    void mix_cdda(int32_t* stereo_accum, size_t frames, uint32_t rate);
+    bool cdda_playing() const { return _cd_audio.playing(); }
     bool audio_active() const override { return cdda_playing(); }
-    void mix_audio(int32_t* stereo_accum, size_t frames, uint32_t rate) override { mix_cdda(stereo_accum, frames, rate); }
+    void mix_audio(int32_t* stereo_accum, size_t frames, uint32_t rate) override { _cd_audio.mix(stereo_accum, frames, rate); }
 
     bool protected_mode() const override { return _dpmi.protected_mode(); }
     bool takes(uint32_t vector) const override { return _dpmi.takes(vector); }
@@ -187,24 +187,10 @@ private:
         uint32_t iso_size = 0, iso_pos = 0;
         int64_t host_pos = 0, host_synced_pos = 0, host_size = -1;
     };
-    struct CueTrack {
-        uint8_t number = 1;
-        bool audio = false;
-        uint32_t start_lba = 0, length_lba = 0;
-        uint64_t byte_offset = 0;
-        int fd = -1;
-        uint32_t sector_size = 2048; // 2048 (ISO) or 2352 (raw BIN/CD-DA)
-        uint32_t data_offset = 0;    // 0 (ISO) or 16 (MODE1/2352)
-    };
-    struct Drive {
+    struct Drive : CdImage {
         std::string root;
         std::string cwd = "\\";
         int dir_fd = -1;
-        int iso_fd = -1;
-        uint32_t iso_root_lba = 0, iso_root_size = 0;
-        uint32_t iso_sector_size = 2048, iso_data_offset = 0;
-        std::vector<CueTrack> tracks;
-        std::vector<int> extra_fds;
         bool mounted = false, read_only = false, is_cd = false;
     };
     struct Frame { // of a process: its last call of DOS
@@ -263,8 +249,6 @@ private:
     int open_host(const std::string& host, int flags, uint16_t& error, uint8_t drive = 2, int64_t* out_size = nullptr) const;
     bool sync_host_pos(File& f);
     void note_host_size(const std::string& path, int64_t size, const File* skip = nullptr);
-    bool iso_read_sector(const Drive& d, uint32_t lba, uint8_t* out2048) const;
-    bool parse_cue(const char* cue_path, Drive& d);
     bool iso_lookup(uint8_t drive, const std::string& canon, uint32_t& lba, uint32_t& size, bool& is_dir) const;
     bool iso_list(uint8_t drive, const std::string& canon);
     bool mscdex();
@@ -312,15 +296,7 @@ private:
     size_t _input_at = 0;
     uint16_t _psp = 0, _dta[2] = {}, _last_error = 0, _child_code = 0, _strategy = 0;
     int _exit_code = -1;
-    // CD-DA Redbook audio playback state (44.1 kHz stereo 16-bit PCM)
-    Mutex _cdda_mutex;
-    uint8_t _cdda_drive = 0;
-    bool _cdda_playing = false, _cdda_paused = false;
-    uint32_t _cdda_start_lba = 0, _cdda_end_lba = 0, _cdda_cur_lba = 0;
-    uint64_t _cdda_sample_pos = 0, _cdda_sample_end = 0, _cdda_frac = 0;
-    uint32_t _cdda_cache_lba = ~0u;
-    uint8_t _cdda_cache_drive = 0xFFu;
-    int16_t _cdda_cache_pcm[588 * 2]{};
+    CdAudio _cd_audio;
 };
 
 } // namespace vrtl
