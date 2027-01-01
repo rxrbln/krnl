@@ -117,7 +117,7 @@ bool GuestSpec::parse(const char* option, const char* value) {
         vsock = true;
         if (!strcmp(value, "on")) vsock_connect = true;
         else if (p.guest) vsock_ports.push_back(p);
-    } else if (is("sound") && (!strcmp(value, "auto") || !strcmp(value, "none"))) sound = value[0] == 'a';
+    } else if (is("sound")) return parse_sound(value);
     else if (is("console") && (!strcmp(value, "virtio") || !strcmp(value, "serial"))) virtio_console = !strcmp(value, "virtio");
     else return net.parse(option, value);
     return true;
@@ -131,7 +131,7 @@ bool GuestSpec::add(Vm& vm, Devices& devices, uint32_t cpus) {
     for (const ShareSpec& s : shares_9p)
         if (!devices.add(Virtio9p::open(vm, s))) return false;
     if (!devices.add_net(vm, net, cpus) || !devices.add_common(vm)) return false;
-    if (sound && SoundOut::available() && !devices.add(new VirtioSound(vm))) return false;
+    if (want_virtio_sound() && SoundOut::available() && !devices.add(new VirtioSound(vm))) return false;
     if (!vsock) return true;
     VirtioVsock* const device = new VirtioVsock(vm);
     if (!devices.add(device)) return false;

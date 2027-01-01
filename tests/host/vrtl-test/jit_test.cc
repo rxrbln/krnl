@@ -2332,6 +2332,17 @@ bool test_retro_new_hw_and_boot() {
             const uint8_t irq = PciBus::irq_of(slot);
             if (irq == 5u || irq == 7u || irq == 11u || irq >= 16u) return false;
         }
+        // Verify --sound device selector parsing (auto/none/explicit masks)
+        {
+            GuestSpec gs;
+            if (!gs.want_virtio_sound() || gs.isa_sound_mask(false) != kSoundNone || gs.isa_sound_mask(true) != kSoundAllIsa) return false;
+            if (!gs.parse_sound("none") || gs.has_sound() || gs.want_virtio_sound() || gs.isa_sound_mask(true) != kSoundNone) return false;
+            if (!gs.parse_sound("gus") || gs.want_virtio_sound() || gs.isa_sound_mask(false) != kSoundGus || gs.isa_sound_mask(true) != kSoundGus) return false;
+            if (!gs.parse_sound("virtio,sb16") || !gs.want_virtio_sound() || (gs.isa_sound_mask(false) & kSoundGus) != 0u || (gs.isa_sound_mask(false) & kSoundSb16) == 0u) return false;
+            if (!gs.parse_sound("adlib") || gs.want_virtio_sound() || gs.isa_sound_mask(true) != kSoundAdlib) return false;
+            if (!gs.parse_sound("sb16,gus") || gs.want_virtio_sound() || (gs.isa_sound_mask(false) & (kSoundSb16 | kSoundGus)) != (kSoundSb16 | kSoundGus)) return false;
+            if (gs.parse_sound("bogus") || gs.parse_sound("gus,") || gs.parse_sound("")) return false;
+        }
         // Verify DMA channel/flip-flop port classification helpers
         if (!Dma::is_clear_flipflop(0x0C, false) || !Dma::is_clear_flipflop(0xD8, false) || Dma::is_clear_flipflop(0x0C, true)) return false;
         if (!Dma::affects_channel(0x03, true, 1) || Dma::affects_channel(0x03, true, 5) || Dma::affects_channel(0x0C, false, 1)) return false;

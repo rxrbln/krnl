@@ -43,7 +43,7 @@ int usage(FILE* to) {
           "      --mac ADDRESS\n"
           "  -p, --publish [ADDRESS:]PORT:GUEST-PORT[/udp]\n"
           "      --vsock on|[ADDRESS:]PORT:GUEST-PORT\n"
-          "      --sound auto|none           auto has a sound card if the host has one\n"
+          "      --sound SPEC                auto|none|all or comma-separated: virtio,sb16,gus,adlib,mpu401,speaker\n"
           "      --screen auto|window|term|none\n"
           "      --ems MIB                   expanded memory for DOS (8), 0: none\n"
           "  -h, --help\n",
@@ -239,7 +239,7 @@ extern "C" int main(int argc, char** argv) {
         Screens screen((term || (auto_mode && !auto_gpu)) ? &text : nullptr, &graphics);
         Machine machine(vm, console, none, &dos, window ? &screen : nullptr);
         machine.translate(jit);
-        if (spec.sound && Sb16::available()) machine.add_sound();
+        if (const uint32_t sm = spec.isa_sound_mask(true); sm && Sb16::available()) machine.add_sound(sm);
         dos.set_ems(static_cast<uint32_t>(ems));
         console.open();
         if (!dos.start(machine, argv[optind], argc - optind - 1, argv + optind + 1)) return 1;

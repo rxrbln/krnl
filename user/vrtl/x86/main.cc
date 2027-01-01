@@ -49,7 +49,7 @@ int usage(FILE* to) {
           "  -L, --sysroot DIR               sysroot prefix for dynamically linked Linux x86/x86-64 ELFs\n"
           "      --no-jit                    interpret what the CPU cannot run, do not translate it\n"
           "      --software                  run in the software CPU/JIT instead of hardware virtualization (e.g. for unreal mode)\n"
-          "      --sound auto|none           auto has a sound card if the host has one\n"
+          "      --sound SPEC                auto|none|all or comma-separated: virtio,sb16,gus,adlib,mpu401,speaker\n"
           "  -d, --disk FILE[,ro]            an image or block device: a VirtIO disk of a kernel, a hard disk of INT 13h\n"
           "  -h, --help\n"
           "Kernels:\n"
@@ -379,7 +379,7 @@ extern "C" int main(int argc, char** argv) {
         }
         Machine machine(vm, vcon ? serial_console : console, devices.pci);
         if (!gameport) machine.disable_gameport();
-        if (spec.sound && Sb16::available()) machine.add_sound();
+        if (const uint32_t sm = spec.isa_sound_mask(false); sm && Sb16::available()) machine.add_sound(sm);
         if (gpu) gpu->connect(machine, *input);
         for (size_t i = 0; i < cdroms.size() && i < 2; ++i) {
             uint64_t bytes = 0;
@@ -457,7 +457,7 @@ extern "C" int main(int argc, char** argv) {
             const uint64_t win_bytes = static_cast<uint64_t>(win_mib) << 20;
             if (!(has_hw ? vm.create(win_bytes, hw_user32, 0) : vm.create_software(win_bytes, true))) return 1;
             PciBus none;
-            Win win(vm, console, window, spec.sound);
+            Win win(vm, console, window, spec.has_sound());
             for (const char* drv : drives) {
                 if (!drv[0] || drv[1] != '=' || !drv[2]) return bad_option("drive", drv), 2;
                 std::string path(drv + 2);
@@ -515,7 +515,7 @@ extern "C" int main(int argc, char** argv) {
         }
         machine.translate(jit);
         if (cycles || mhz) machine.set_cycles(static_cast<uint32_t>(cycles ? cycles : mhz * 400ul));
-        if (spec.sound && Sb16::available()) machine.add_sound();
+        if (const uint32_t sm = spec.isa_sound_mask(true); sm && Sb16::available()) machine.add_sound(sm);
         dos.set_ems(static_cast<uint32_t>(ems));
         dos.set_dpmi(dpmi_mode);
         for (const char* drv : drives) {
@@ -560,7 +560,7 @@ extern "C" int main(int argc, char** argv) {
         if (!devices.add(gpu) || !devices.add(input)) return 1;
     }
     Machine machine(vm, vcon ? serial_console : console, devices.pci);
-    if (spec.sound && Sb16::available()) machine.add_sound();
+    if (const uint32_t sm = spec.isa_sound_mask(false); sm && Sb16::available()) machine.add_sound(sm);
     if (gpu) gpu->connect(machine, *input);
     if (!machine.set_cpus(static_cast<uint32_t>(cpus))) return 1;
     console.open();

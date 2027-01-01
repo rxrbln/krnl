@@ -82,7 +82,15 @@ void Machine::translate(bool on) {
     for (Cpu* c : _cpus) c->interpreter().translate(on && cpus() == 1);
 }
 
-void Machine::add_sound() { _sound = std::make_unique<Sb16>(_vm, _dma, &_pit, &_gus, _firmware, this); }
+void Machine::add_sound(uint32_t mask) {
+    _sound_mask = mask & kSoundAllIsa;
+    if (!_sound_mask) {
+        _sound.reset();
+        return;
+    }
+    _sound = std::make_unique<Sb16>(_vm, _dma, (_sound_mask & (kSoundSb16 | kSoundSpeaker)) ? &_pit : nullptr,
+                                    (_sound_mask & kSoundGus) ? &_gus : nullptr, _firmware, this);
+}
 
 // --- Interrupts ---
 
@@ -461,7 +469,7 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v, uint64
         for (uint32_t i = 0; i < size; ++i) {
             const uint16_t p = static_cast<uint16_t>(port + i);
             uint8_t b = static_cast<uint8_t>(v >> i * 8u);
-            const bool is_opl_out = !in && _sound && Sb16::is_opl(p);
+            const bool is_opl_out = !in && sb_port_enabled(p) && Sb16::is_opl(p);
             const bool is_spk_out = !in && (p == kPort61 || p == kPitCh1 || p == kPitCh2 || p == kLpt1Base ||
                                             (p == kPitCmd && ((b >> 6) != 0u || (b & kPitLowHigh) == kPitLatch)));
             const bool is_fast_audio_out = is_opl_out || is_spk_out;
@@ -472,7 +480,7 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v, uint64
                 if (!in && _vga.may_change_window(p)) vga_touched = true;
             } else if (is_fast_audio_out) {
                 if (_sound && _sound->due() != prev_sound_due) other_touched = true, deadline_touched = true;
-            } else if (_sound && Gus::has(p)) {
+            } else if (has_gus() && Gus::has(p)) {
                 if (_sound_port_event & 1u) other_touched = true;
                 if (_sound_port_event & 2u) other_touched = true, deadline_touched = true;
                 _sound_port_event = 0;
@@ -562,7 +570,7 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v, uint64_t& now) {
             _vga.io(port, in, v, t);
             return true;
         }
-        if (_sound && Sb16::has(port)) {
+        if (sb_port_enabled(port)) {
             if (in && port == Sb16::kBase + 0x0Cu) {
                 v = 0x7Fu;
                 return true;
@@ -575,7 +583,7 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v, uint64_t& now) {
             _sound->io(port, in, v, t);
             return true;
         }
-        if (_sound && Gus::has(port)) {
+        if (has_gus() && Gus::has(port)) {
             bool wake = false;
             {
                 Guard ag(_sound->mutex());
@@ -626,7 +634,7 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v, uint64_t& now) {
                 if (in) v = _lpt_data;
                 else {
                     _lpt_data = v;
-                    if (_sound) _sound->covox_write(v, get_now());
+                    if (has_speaker()) _sound->covox_write(v, get_now());
                 }
             } else if (port == kLpt1Base + 1u) {
                 if (in) v = 0xDFu; // printer/Disney Sound Source ready (not busy, FIFO not full)
@@ -642,7 +650,8 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v, uint64_t& now) {
     if (_pics.io(port, in, v)) return true;
     if (port == kPort61 || (port >= kPitCh0 && port <= kPitCmd)) {
         const uint64_t t = get_now();
-        const bool lock_spk = _sound && !in &&
+        const bool spk = has_speaker();
+        const bool lock_spk = spk && !in &&
             (port == kPort61 || port == kPitCh2 ||
              (port == kPitCmd && (v >> 6) == 2u && (v & kPitLowHigh) != kPitLatch && (v & kPitReadBack) != kPitReadBack));
         bool ok = false;
@@ -653,7 +662,8 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v, uint64_t& now) {
             if (ok && _pit.take_speaker_touched()) wake_spk = _sound->notify_speaker_locked(t);
         } else {
             ok = _pit.io(port, in, v, t);
-            if (ok && !in && _sound && _pit.take_speaker_touched()) _sound->notify_speaker(t);
+            if (ok && !in && spk && _pit.take_speaker_touched()) _sound->notify_speaker(t);
+            else if (ok && !in) (void)_pit.take_speaker_touched();
         }
         if (wake_spk) _sound->wake_worker();
         return ok;

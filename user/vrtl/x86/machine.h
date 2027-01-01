@@ -7,6 +7,7 @@
 #include "clock.h"
 #include "console.h"
 #include "cpu.h"
+#include "devices.h"
 #include "dma.h"
 #include "fw_cfg.h"
 #include "gus.h"
@@ -88,8 +89,20 @@ public:
     ~Machine();
     bool set_cpus(uint32_t n); // with local APICs and ACPI, for a kernel; prints why not
     void translate(bool on);
-    void add_sound(); // a Sound Blaster + Gravis UltraSound, for a DOS program
+    void add_sound(uint32_t mask = kSoundAllIsa); // attach selected ISA sound hardware (SB16/OPL3/MPU-401/GUS/speaker)
     bool has_sound() const { return _sound != nullptr; }
+    bool has_sb16() const { return _sound && (_sound_mask & kSoundSb16) != 0u; }
+    bool has_gus() const { return _sound && (_sound_mask & kSoundGus) != 0u; }
+    bool has_adlib() const { return _sound && (_sound_mask & (kSoundSb16 | kSoundAdlib)) != 0u; }
+    bool has_mpu401() const { return _sound && (_sound_mask & (kSoundSb16 | kSoundMpu401)) != 0u; }
+    bool has_speaker() const { return _sound && (_sound_mask & (kSoundSb16 | kSoundSpeaker)) != 0u; }
+    bool sb_port_enabled(uint16_t port) const {
+        if (!_sound) return false;
+        if (port >= hw::kAdLibBase && port < hw::kAdLibBase + hw::kOplPorts) return has_adlib();
+        if (Mpu401::has(port)) return has_mpu401();
+        if (port >= Sb16::kBase && port < Sb16::kBase + hw::kSbPorts) return has_sb16();
+        return false;
+    }
     Sb16* sound() { return _sound.get(); }
     bool single_irq_pending() const { return _sound && _sound->single_irq_pending(); }
     Ide& ide() { return _ide; }
@@ -284,7 +297,7 @@ private:
     uint32_t _tsc_khz = 0, _cycles_per_ms = 0;
     bool _gameport = true;
     uint64_t _joy_start = 0;
-    uint32_t _sb_irq_line = 5, _gus_irq_line = 11;
+    uint32_t _sb_irq_line = 5, _gus_irq_line = 11, _sound_mask = 0;
     uint8_t _sound_port_event = 0;
     uint8_t _lpt_data = 0x80, _lpt_ctrl = 0x0C;
     KvmClock _clock;
