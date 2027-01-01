@@ -46,7 +46,7 @@ constexpr uint32_t kTrbPortEvent    = 34u;
 constexpr uint32_t kTrbIsp = 1u << 2, kTrbIoc = 1u << 5, kTrbIdt = 1u << 6;
 constexpr uint32_t kTrbSia = 1u << 31; // start isochronous ASAP
 
-constexpr uint32_t kCcSuccess = 1u, kCcShort = 13u, kCcStopped = 26u, kCcStoppedShort = 28u;
+constexpr uint32_t kCcSuccess = 1u, kCcSlotNotEnabled = 11u, kCcShort = 13u, kCcStopped = 26u, kCcStoppedShort = 28u;
 
 constexpr uint32_t kPortCcs = 1u << 0, kPortPed = 1u << 1, kPortPr = 1u << 4, kPortPp = 1u << 9;
 constexpr uint32_t kPortCsc = 1u << 17, kPortPrc = 1u << 21, kPortWrc = 1u << 19, kPortWpr = 1u << 31;
@@ -278,18 +278,26 @@ struct XhciHcd {
         return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(s.va + dci * ctx)) & 7u;
     }
 
-    void drop_slot(XhciSlot* s) {
-        (void)command(0, kTrbDisableSlot, static_cast<uint32_t>(s->slot_id) << 24);
-        reinterpret_cast<volatile uint64_t*>(va + kDcbaa)[s->slot_id] = 0;
-        XhciSlot** link = &slots;
-        while (*link && *link != s) link = &(*link)->next;
-        if (*link) *link = s->next;
+    void finish_drop(XhciSlot* s, bool disabled) {
         if (fresh == s) {
             fresh = nullptr;
             if (!s->depth) retry_port = s->port;
         }
+        if (!disabled) {
+            s->usb_addr = 0; // the controller may still use its memory; a later port reset tries again
+            return;
+        }
+        reinterpret_cast<volatile uint64_t*>(va + kDcbaa)[s->slot_id] = 0;
+        XhciSlot** link = &slots;
+        while (*link && *link != s) link = &(*link)->next;
+        if (*link) *link = s->next;
         usb_dma_free(s->va);
         usr::free(s);
+    }
+
+    void drop_slot(XhciSlot* s) {
+        const bool done = command(0, kTrbDisableSlot, static_cast<uint32_t>(s->slot_id) << 24);
+        finish_drop(s, done || (cmd_done && cmd_cc == kCcSlotNotEnabled)); // (an earlier command that timed out)
     }
 
     // Enables a device slot for `tmpl` and addresses the device.
@@ -304,6 +312,11 @@ struct XhciHcd {
             failed("enable slot");
             return false;
         }
+        for (XhciSlot* old = slots; old; old = old->next)
+            if (old->slot_id == cmd_slot) { // given again: it was disabled after all
+                finish_drop(old, true);
+                break;
+            }
         auto* s = static_cast<XhciSlot*>(usr::malloc(sizeof(XhciSlot)));
         uint64_t spa = 0;
         const uintptr_t sva = s ? dma_alloc(base, 2u * kPage, &spa) : 0;

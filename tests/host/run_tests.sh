@@ -214,6 +214,7 @@ built ci20_usb tests/host/ci20-usb/build.sh && check ci20_usb objs/host/ci20-usb
 built dwc2 tests/host/dwc2-test/build.sh && check dwc2 objs/host/dwc2-test/dwc2_test
 # EHCI and OHCI: schedules and data with a cache that DMA bypasses
 built usb_dma_cache tests/host/usb-dma-cache/build.sh && check usb_dma_cache objs/host/usb-dma-cache/usb_dma_cache_test
+built xhci tests/host/xhci-test/build.sh && check xhci objs/host/xhci-test/xhci_test
 # AGP: the GART chipset entries of the kernel against register models
 built agp_gart tests/host/agp-gart/build.sh && check agp_gart objs/host/agp-gart/agp_gart_test
 # Open Firmware: the device tree flattener against synthetic trees
