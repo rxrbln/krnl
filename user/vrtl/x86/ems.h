@@ -14,6 +14,8 @@
 
 namespace vrtl {
 
+class Machine;
+
 class Ems {
 public:
     static constexpr uint8_t kVector = 0x67;
@@ -24,6 +26,7 @@ public:
 
     explicit Ems(Vm& vm, HighMemory* high = nullptr) : _vm(vm), _high(high), _handles(1) { _map.fill(); }
     void set_high_memory(HighMemory* high) { _high = high; }
+    void set_machine(Machine* m) { _machine = m; }
     void install(uint32_t mib); // 0: none
     bool installed() const { return _total != 0; }
     void call(abi::x86::VmRegs& regs);
@@ -93,6 +96,7 @@ private:
     std::vector<uint8_t> _page_owned;
     std::vector<Handle> _handles; // the first one belongs to the system
     Map _map{};
+    Machine* _machine = nullptr;
     uint64_t _dirty_gpa = 0, _dirty_bytes = 0;
     void note_dirty(uint64_t gpa, uint64_t bytes) {
         if (!bytes) return;

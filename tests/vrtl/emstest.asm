@@ -140,6 +140,32 @@ org 0x100
         cmp word [es:0], "cd"
         jne fail
 
+        step 10 ; a copy into one plane of the video memory
+        mov ax, 0x000D
+        int 0x10
+        mov dx, 0x3C4
+        mov ax, 0x0202
+        out dx, ax
+        mov ax, [handle]
+        mov [planes.handle], ax
+        mov si, planes
+        ems 0x5700
+        push es
+        mov ax, 0xA000
+        mov es, ax
+        mov dx, 0x3CE
+        mov ax, 0x0004 ; reads plane 0
+        out dx, ax
+        cmp word [es:2], 0
+        jne fail
+        mov ah, 1
+        out dx, ax
+        cmp word [es:2], "cd"
+        jne fail
+        pop es
+        mov ax, 3
+        int 0x10
+
         step 7 ; errors
         mov dx, [handle]
         mov bx, 64
@@ -242,6 +268,11 @@ region: dd 4
 .segment dw 0
         db 1
 .handle dw 0, 0x3FFE, 20
+planes: dd 4
+        db 1
+.handle dw 0, 0x3FFE, 20
+        db 0
+        dw 0, 0, 0xA000
 text    db "abcd"
 request dw 0x4000
 .segment dw 0

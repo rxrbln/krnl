@@ -183,6 +183,7 @@ bool Dos::start(Machine& machine, const char* path, int argc, char* const* argv)
     if (!_vm.get_regs(regs)) return false;
     _machine = &machine, _g = &regs;
     _xms.set_machine(&machine);
+    _ems.set_machine(&machine);
     const uint16_t error = execute(run_path, 0, tail, true, 0);
     if (error) {
         fprintf(stderr, "vrtl: cannot start %s: %s\n", run_path.c_str(), error == kNoMemory ? "it needs more memory" : error == kBadFormat ? "it is no DOS program" : "no such file");
