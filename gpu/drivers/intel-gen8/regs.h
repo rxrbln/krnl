@@ -83,6 +83,15 @@ inline constexpr uint32_t kRopSrcCopy = 0xccu << 16, kRopPatCopy = 0xf0u << 16;
 
 // Display planes (BDW vol 11 DSPCNTR, SKL vol 12 PLANE_CTL), pipes 0x1000 apart
 inline constexpr uint32_t kPipeStride = 0x1000;
+// PIPE_SRC encodes width minus one in bits 28:16 and height minus one in 11:0.
+inline constexpr uint32_t kSrcWidthMask = 0x1fff, kSrcHeightMask = 0xfff;
+inline constexpr uint32_t kPipeSrcMask = kSrcWidthMask << 16 | kSrcHeightMask;
+// TRANS_DDI_FUNC_CTL_EDP input select, in pipe register offsets.
+inline constexpr bool edp_input(uint32_t ctl, uint32_t pipe) {
+    const uint32_t in = ctl >> 12 & 7;
+    return (in == 0 && !pipe) || (in == 5 && pipe == kPipeStride) || (in == 6 && pipe == 2 * kPipeStride);
+}
+inline constexpr uint32_t kSklDdbBlocks = 892; // SKL vol 12 p.164: blocks 0-891 for the driver
 inline constexpr uint32_t kPlaneCtl = 0x70180, kPlaneStride = 0x70188, kPlaneSurf = 0x7019c, kPlaneSurfLive = 0x701ac;
 inline constexpr uint32_t kPlaneOffset = 0x701a4, kPlaneSize = 0x70190, kPipeSrc = 0x6001c, kPipeConf = 0x70008;
 inline constexpr uint32_t kPlaneEnable = 1u << 31;
