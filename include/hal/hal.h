@@ -270,7 +270,7 @@ struct BootInfo {
 
 // Topology of one CPU as decoded by the arch HAL (x86: CPUID/APIC ID, Linux-compatible ids).
 struct CpuTopology {
-    uint32_t hw_id;    // APIC ID / MPIDR / hart id
+    uint64_t hw_id;    // APIC ID / MPIDR / hart id
     uint32_t package;  // physical package id
     uint32_t die;      // physical die id
     uint32_t core;     // package-relative core id

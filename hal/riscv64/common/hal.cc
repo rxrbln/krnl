@@ -381,7 +381,7 @@ bool cpu_topology(hal::CpuTopology* out) {
     const Cpu& me = this_cpu();
     *out = me.topo;
     if (!out->valid) {
-        *out = hal::CpuTopology{.hw_id = static_cast<uint32_t>(me.hw_id), .package = 0, .die = 0,
+        *out = hal::CpuTopology{.hw_id = me.hw_id, .package = 0, .die = 0,
                                 .core = me.id, .thread = 0, .node = 0, .valid = 1};
     }
     return true;

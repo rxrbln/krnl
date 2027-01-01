@@ -29,7 +29,7 @@ enum SidebandSpace : uint32_t {
 
 struct CpuTopo {
     uint32_t cpu = 0;
-    uint32_t hw_id = 0;
+    uint64_t hw_id = 0;
     uint32_t package = 0;
     uint32_t die = 0;
     uint32_t core = 0;
@@ -52,6 +52,7 @@ inline bool parse_cpu_topo(const char* s, size_t n, CpuTopo* out) {
         }
         size_t v = k + 1;
         uint32_t base = 10, val = 0;
+        uint64_t wide = 0;
         if (v + 1 < n && s[v] == '0' && (s[v + 1] == 'x' || s[v + 1] == 'X')) {
             base = 16;
             v += 2;
@@ -63,6 +64,7 @@ inline bool parse_cpu_topo(const char* s, size_t n, CpuTopo* out) {
                              : (c >= 'A' && c <= 'F') ? static_cast<uint32_t>(c - 'A' + 10) : 99u;
             if (d >= base) break;
             val = val * base + d;
+            wide = wide * base + d;
         }
         auto key = [&](const char* name) {
             size_t j = 0;
@@ -70,7 +72,7 @@ inline bool parse_cpu_topo(const char* s, size_t n, CpuTopo* out) {
             return name[j] == '\0' && i + j == k;
         };
         if (key("cpu")) { out->cpu = val; have_cpu = true; }
-        else if (key("hwid")) out->hw_id = val;
+        else if (key("hwid")) out->hw_id = wide;
         else if (key("package")) out->package = val;
         else if (key("die")) out->die = val;
         else if (key("core")) out->core = val;

@@ -706,8 +706,8 @@ int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len,
 void format_dev_cpu_topo(uint32_t cpu, kern::String& out) {
     const hal::CpuTopology& tp = g_per_cpu[cpu].topo;
     if (tp.valid) {
-        out.fmt("cpu=%u hwid=0x%x package=%u die=%u core=%u thread=%u node=%u\n",
-                cpu, tp.hw_id, tp.package, tp.die, tp.core, tp.thread, tp.node);
+        out.fmt("cpu=%u hwid=0x%llx package=%u die=%u core=%u thread=%u node=%u\n",
+                cpu, static_cast<unsigned long long>(tp.hw_id), tp.package, tp.die, tp.core, tp.thread, tp.node);
     } else {
         out.fmt("cpu=%u hwid=0x%x package=0 die=0 core=%u thread=0 node=0\n", cpu, cpu, cpu);
     }

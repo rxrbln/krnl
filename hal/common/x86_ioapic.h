@@ -18,6 +18,7 @@ public:
     // null, alloc(bytes) zeroed memory.
     template <typename Map, typename Alloc>
     bool init(const AcpiInfo& acpi, uint32_t apic_id, MsiVectors& vectors, Map map, Alloc alloc) {
+        if (apic_id > 0xFFu) return false; // a destination has 8 bits
         acpi_ = &acpi;
         vectors_ = &vectors;
         auto each = [&](auto use) {

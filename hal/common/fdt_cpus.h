@@ -75,7 +75,7 @@ inline uint32_t list_cpus(const FdtView& fdt, uint64_t boot_hw_id, CpuNode* cpus
         if (node.cpu == 0) return;
         for (uint32_t i = 0; i < n; ++i) {
             if (cpus[i].phandle != node.cpu) continue;
-            cpus[i].topo = CpuTopology{.hw_id = static_cast<uint32_t>(cpus[i].hw_id), .package = package, .die = cluster,
+            cpus[i].topo = CpuTopology{.hw_id = cpus[i].hw_id, .package = package, .die = cluster,
                                        .core = core ? core - 1u : 0u, .thread = thread, .node = 0, .valid = 1};
         }
         ++thread;

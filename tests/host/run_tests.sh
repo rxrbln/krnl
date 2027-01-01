@@ -223,6 +223,7 @@ run blk_media_test -O2 -ffunction-sections -Wl,--gc-sections -Iblk scripts/test-
 built agp_gart tests/host/agp-gart/build.sh && check agp_gart objs/host/agp-gart/agp_gart_test
 # Open Firmware: the device tree flattener against synthetic trees
 built ofw_fdt tests/host/ofw-fdt/build.sh && check ofw_fdt objs/host/ofw-fdt/ofw_fdt_test
+built topology tests/host/topology-test/build.sh && check topology objs/host/topology-test/topology_test
 # Shared media library: image/audio/video codecs, container demuxers, and pipeline
 built media_test tests/host/media-test/build.sh && check media_test objs/host/media-test/media_test
 # AV1: random pictures against the checksum of what dav1d made of them

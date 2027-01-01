@@ -1215,7 +1215,7 @@ bool cpu_topology(hal::CpuTopology* out) {
     asm volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
     const uint32_t a0 = mpidr & 0xFFu, a1 = (mpidr >> 8) & 0xFFu, a2 = (mpidr >> 16) & 0xFFu;
     const bool mt = (mpidr & (1u << 24)) != 0;
-    *out = hal::CpuTopology{.hw_id = static_cast<uint32_t>(me.hw_id), .package = mt ? a2 : a1, .die = 0,
+    *out = hal::CpuTopology{.hw_id = me.hw_id, .package = mt ? a2 : a1, .die = 0,
                             .core = mt ? a1 : a0, .thread = mt ? a0 : 0u, .node = 0, .valid = 1};
     return true;
 }
