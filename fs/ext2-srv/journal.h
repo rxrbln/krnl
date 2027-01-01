@@ -262,8 +262,7 @@ public:
 
         uint32_t pos = head_;
         if (!put_revokes(pos) || !put_blocks(pos, blocks) || !send() || !fs_->flush_device()) return abort(kWriteError);
-        put_commit(pos);
-        if (!send() || !fs_->flush_device()) return abort(kWriteError);
+        if (!put_commit(pos) || !send() || !fs_->flush_device()) return abort(kWriteError);
 
         used_ += distance(head_, pos);
         head_ = pos;
@@ -729,12 +728,13 @@ private:
         return true;
     }
 
-    void put_commit(uint32_t& pos) {
+    bool put_commit(uint32_t& pos) {
         uint8_t* b = scratch();
+        if (!b) return false;
         begin_block(b, jbd2::kCommit);
         wr_be64(b + jbd2::kCommitSec, fs_->now());
         if (csum()) wr_be32(b + jbd2::kCommitCsum, block_csum(b, jbd2::kCommitCsum));
-        (void)put(pos, b);
+        return put(pos, b);
     }
 
     uint8_t* scratch() { return scratch_.resize(bs_) ? scratch_.data() : nullptr; }

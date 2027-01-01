@@ -168,6 +168,7 @@ built pvr_sgx tests/host/pvr-sgx/build.sh && check pvr_sgx objs/host/pvr-sgx/sgx
 # gpu-srv instances: arguments, the PCI probe of one device
 built probe_scope tests/host/probe-scope/build.sh && check probe_scope objs/host/probe-scope/scope_test
 built devmgr tests/host/devmgr-test/build.sh && check devmgr objs/host/devmgr-test/devmgr_test
+built fat tests/host/fat-test/build.sh && check fat objs/host/fat-test/fat_test
 # init: card 0 and the gpu-srv instances
 built init_gpu_plan tests/host/init-gpu-plan/build.sh && check init_gpu_plan objs/host/init-gpu-plan/plan_test
 sel apple_cpufreq && check apple_cpufreq sh tests/host/apple-cpufreq/run.sh

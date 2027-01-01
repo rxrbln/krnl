@@ -111,6 +111,7 @@ struct Fat32Fs : Geometry {
     usr::BlockLruCache cache;
     uint32_t bulk_at;
     bool write_lost; // a sector could not be written when its slot was needed; the next fsync says so
+    bool metadata_failed = false; // an uncertain legacy FAT update makes later writes and fsync fail
 
     // Whole sectors of file data can bypass both sector caches. The extra
     // SHM window never aliases the metadata slots above.
@@ -238,7 +239,7 @@ struct Fat32Fs : Geometry {
         sync.flags = abi::kSqeFlagShm;
         sync.aux[0] = shm_id;
         sync.aux[1] = abi::kBlkSyncDrive;
-        return link.flush(sync) >= 0 && ok;
+        return link.flush(sync) >= 0 && ok && !metadata_failed;
     }
 
     bool probe_and_mount(int32_t fd) {
@@ -318,6 +319,11 @@ struct Fat32Fs : Geometry {
 
     bool fat_set(uint32_t clus, uint32_t val) {
         if (clus < 2u || clus >= max_clus) return false;
+        const bool ok = fat_write(clus, val);
+        if (!ok) metadata_failed = true;
+        return ok;
+    }
+    bool fat_write(uint32_t clus, uint32_t val) {
         space_known = false;
         if (uint8_t* const info = fs_info ? sec_get(fs_info) : nullptr) {
             if (is_info_sector(info)) {
@@ -380,13 +386,13 @@ struct Fat32Fs : Geometry {
         discard_sectors(clus_to_sec(start_clus), count * sec_per_clus);
     }
 
-    void free_chain(uint32_t start_clus) {
+    bool free_chain(uint32_t start_clus) {
         uint32_t c = start_clus;
         uint32_t guard = 0;
         uint32_t run_start = 0, run_len = 0;
         while (c >= 2u && c < max_clus && guard++ < max_clus) {
             const uint32_t next = fat_get(c);
-            fat_set(c, 0u);
+            if (!fat_set(c, 0u)) return false;
             if (run_len > 0u && c == run_start + run_len) {
                 ++run_len;
             } else {
@@ -398,6 +404,7 @@ struct Fat32Fs : Geometry {
             c = next;
         }
         if (run_len > 0u) discard_clusters(run_start, run_len);
+        return true;
     }
 
     // The sectors of a directory in order: those of its cluster chain, or of the fixed root of FAT12 and FAT16.
@@ -535,8 +542,7 @@ struct Fat32Fs : Geometry {
             uint32_t next = fat_get(c);
             if (next >= kEoc || next < 2u) {
                 next = grow ? alloc_cluster() : 0u;
-                if (next == 0) return nullptr;
-                fat_set(c, next);
+                if (next == 0 || !fat_set(c, next)) return nullptr;
             }
             c = next;
         }
@@ -645,7 +651,10 @@ struct Fat32Fs : Geometry {
         uint8_t del[32]{};
         del[0] = 0xE5u;
         for (uint32_t idx = loc.lfn_start_idx; idx <= loc.short_idx; ++idx) {
-            if (!dir_write_at(loc.dir_clus, idx, del)) return false;
+            if (!dir_write_at(loc.dir_clus, idx, del)) {
+                metadata_failed = true;
+                return false;
+            }
         }
         return true;
     }
@@ -685,14 +694,20 @@ struct Fat32Fs : Geometry {
     }
 
     // The ".." of a directory, which is 0 for the root
-    void set_parent(uint32_t dir_clus, uint32_t parent) {
+    bool set_parent(uint32_t dir_clus, uint32_t parent) {
+        if (dir_clus < 2u) return true;
         uint32_t slot = 0;
-        uint8_t* const p = dir_clus >= 2u ? sec_get(clus_to_sec(dir_clus), &slot) : nullptr;
-        if (!p || p[32] != '.' || p[33] != '.') return;
+        uint8_t* const p = sec_get(clus_to_sec(dir_clus), &slot);
+        if (!p) {
+            metadata_failed = true;
+            return false;
+        }
+        if (p[32] != '.' || p[33] != '.') return true;
         if (parent == root_clus) parent = 0;
         wr_le16(p + 32 + 20, static_cast<uint16_t>(parent >> 16));
         wr_le16(p + 32 + 26, static_cast<uint16_t>(parent));
         cache.mark_dirty(slot);
+        return true;
     }
 
     bool list_exfat(const DirEntryLoc& loc, usr::DirText& out) {
@@ -746,7 +761,8 @@ struct Fat32Fs : Geometry {
         return c;
     }
 
-    // What lies behind the old end reads as zeros, what lies behind the new one is free again.
+    // What lies behind the old end reads as zeros, what lies behind the new one is free again:
+    // the caller stores loc also after an error, so that no entry keeps freed clusters.
     bool resize(DirEntryLoc& loc, uint32_t size) {
         loc.tail_clus = 0;
         while (loc.size < size) {
@@ -762,34 +778,37 @@ struct Fat32Fs : Geometry {
             loc.tail_clus = c;
         }
         if (size == 0u) {
-            if (loc.first_clus >= 2u) free_chain(loc.first_clus);
-            loc.first_clus = 0;
-        } else if (const uint32_t last = cluster_at(loc, size - 1u, false); last != 0u) {
-            const uint32_t next = fat_get(last);
-            if (next >= 2u && next < max_clus) {
-                fat_set(last, kLast);
-                free_chain(next);
-            }
+            const uint32_t first = loc.first_clus;
+            loc.first_clus = loc.size = 0;
+            return first < 2u || free_chain(first);
         }
+        const uint32_t last = cluster_at(loc, size - 1u, false), next = last != 0u ? fat_get(last) : 0u;
         loc.size = size;
-        return true;
+        return next < 2u || next >= max_clus || (fat_set(last, kLast) && free_chain(next));
     }
 
     // The times of an entry, for the one that takes its place.
-    void keep_times(const uint8_t from[32], const DirEntryLoc& to) {
+    bool keep_times(const uint8_t from[32], const DirEntryLoc& to) {
         uint32_t slot = 0;
         uint8_t* const p = sec_get(to.entry_sec, &slot);
-        if (!p) return;
+        if (!p) {
+            metadata_failed = true;
+            return false;
+        }
         __builtin_memcpy(p + to.entry_off + 13, from + 13, 7);
         __builtin_memcpy(p + to.entry_off + 22, from + 22, 4);
         cache.mark_dirty(slot);
+        return true;
     }
 
     bool update_entry(const DirEntryLoc& loc, uint16_t fat_date = 0, uint16_t fat_time = 0) {
         if (loc.entry_sec == 0u) return true;
         uint32_t slot = 0;
         uint8_t* p = sec_get(loc.entry_sec, &slot);
-        if (!p) return false;
+        if (!p) {
+            metadata_failed = true;
+            return false;
+        }
         uint8_t* e = p + loc.entry_off;
         if (fat_date != 0) {
             if (rd_le16(e + 16) == 0) {
@@ -849,8 +868,7 @@ bool find_open(const DirEntryLoc& file, const DirEntryLoc* now = nullptr) {
 
 bool free_clusters(Fat32Fs& fs, const DirEntryLoc& file) {
     if (fs.ex.fat) return fs.ex.release(fs, file);
-    if (file.first_clus >= 2u) fs.free_chain(file.first_clus);
-    return true;
+    return file.first_clus < 2u || fs.free_chain(file.first_clus);
 }
 
 // For a file without a name any more. If it is still open, its clusters are free after the last close.
@@ -862,11 +880,11 @@ bool forget_file(Fat32Fs& fs, const DirEntryLoc& file) {
     return find_open(file, &gone) || free_clusters(fs, file);
 }
 
-void close_file(Fat32Fs& fs, uint32_t fid) {
-    if (!g_fids.open(fid)) return;
+bool close_file(Fat32Fs& fs, uint32_t fid) {
+    if (!g_fids.open(fid)) return true;
     const OpenFid f = g_fids[fid - 1u];
     g_fids.close(fid);
-    if (!f.is_root && f.loc.entry_sec == 0u && !find_open(f.loc)) free_clusters(fs, f.loc);
+    return f.is_root || f.loc.entry_sec != 0u || find_open(f.loc) || free_clusters(fs, f.loc);
 }
 
 bool is_ctl_path(abi::IoRing& ring, const abi::IpcMsg& msg) {
@@ -875,11 +893,12 @@ bool is_ctl_path(abi::IoRing& ring, const abi::IpcMsg& msg) {
 }
 
 // Stores a changed size or chain, with the time of the change.
-void store_entry(Fat32Fs& fs, abi::IoRing& ring, const DirEntryLoc& loc) {
+bool store_entry(Fat32Fs& fs, abi::IoRing& ring, const DirEntryLoc& loc) {
     uint16_t fdate = 0, ftime = 0;
     read_rtc_fat_datetime(ring, &fdate, &ftime);
-    fs.update_entry(loc, fdate, ftime);
+    const bool ok = fs.update_entry(loc, fdate, ftime);
     find_open(loc, &loc);
+    return ok;
 }
 
 int32_t make_directory(Fat32Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg) {
@@ -911,22 +930,25 @@ int32_t make_directory(Fat32Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg) {
     fs.dir_write_at(clus, 0, dot);
     dot[1] = '.';
     fs.dir_write_at(clus, 1, dot);
-    fs.set_parent(clus, parent_clus);
+    if (!fs.set_parent(clus, parent_clus)) {
+        fs.free_chain(clus);
+        return abi::kErrIo;
+    }
     if (!fs.dir_add_entry(parent_clus, leaf, len, kAttrDir, clus, 0u, &made)) {
         fs.free_chain(clus);
         return abi::kErrNoMem;
     }
     uint16_t date = 0, time = 0;
     read_rtc_fat_datetime(ring, &date, &time);
-    fs.update_entry(made, date, time);
+    bool ok = fs.update_entry(made, date, time);
     DirEntryLoc dots = made;
     dots.entry_sec = fs.clus_to_sec(clus);
     dots.entry_off = 0;
-    fs.update_entry(dots, date, time);
+    ok = fs.update_entry(dots, date, time) && ok;
     dots.entry_off = 32;
     dots.first_clus = parent_clus == fs.root_clus ? 0u : parent_clus;
-    fs.update_entry(dots, date, time);
-    return abi::kErrOk;
+    ok = fs.update_entry(dots, date, time) && ok;
+    return ok ? abi::kErrOk : abi::kErrIo;
 }
 
 int32_t unlink_file(Fat32Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg) {
@@ -937,8 +959,9 @@ int32_t unlink_file(Fat32Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg) {
     if (fs.ex.fat && (file.attr & kAttrReadOnly) != 0) return abi::kErrPerm;
     if ((msg.file_offset & abi::kUnlinkDir) != 0 && (file.attr & kAttrDir) == 0) return abi::kErrNotDir;
     if ((file.attr & kAttrDir) != 0 && !fs.is_empty(file)) return abi::kErrNotEmpty;
-    if (!fs.ex.fat) fs.dir_mark_deleted(file);
-    else if (!fs.ex.check(fs, file) || !fs.ex.remove(fs, file)) return abi::kErrIo;
+    if (!fs.ex.fat) {
+        if (!fs.dir_mark_deleted(file)) return abi::kErrIo;
+    } else if (!fs.ex.check(fs, file) || !fs.ex.remove(fs, file)) return abi::kErrIo;
     return forget_file(fs, file) ? abi::kErrOk : abi::kErrIo;
 }
 
@@ -989,17 +1012,14 @@ int32_t rename_file(Fat32Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg) {
     const uint8_t* const entry = fs.sec_get(src.entry_sec);
     if (!entry) return abi::kErrIo;
     __builtin_memcpy(was, entry + src.entry_off, 32);
-    if (replaces) {
-        fs.dir_mark_deleted(old);
-        forget_file(fs, old);
-    }
+    if (replaces && (!fs.dir_mark_deleted(old) || !forget_file(fs, old))) return abi::kErrIo;
     if (!fs.dir_add_entry(dir_clus, leaf, len, src.attr, src.first_clus, src.size, &to)) {
         if (dir_clus != src.dir_clus || !fs.dir_rename_in_place(src, leaf, len, &to)) return abi::kErrNoMem;
-    } else fs.dir_mark_deleted(src);
-    fs.keep_times(was, to);
-    if (is_dir) fs.set_parent(src.first_clus, dir_clus);
+    } else if (!fs.dir_mark_deleted(src)) return abi::kErrIo;
+    if (!fs.keep_times(was, to)) return abi::kErrIo;
+    if (is_dir && !fs.set_parent(src.first_clus, dir_clus)) return abi::kErrIo;
     find_open(src, &to);
-    return abi::kErrOk;
+    return fs.metadata_failed ? static_cast<int32_t>(abi::kErrIo) : static_cast<int32_t>(abi::kErrOk);
 }
 
 } // namespace
@@ -1067,7 +1087,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                            : op == static_cast<uint32_t>(abi::OpCode::kMkdir) || op == static_cast<uint32_t>(abi::OpCode::kUnlink) ||
                                  op == static_cast<uint32_t>(abi::OpCode::kRename) || op == static_cast<uint32_t>(abi::OpCode::kFtruncate);
         if (changes) fs.space_known = false;
-        if (changes && (!args.rw || !usr::may_request(ring, msg))) {
+        if (changes && fs.metadata_failed) {
+            reply_status = abi::kErrIo;
+        } else if (changes && (!args.rw || !usr::may_request(ring, msg))) {
             reply_status = abi::kErrPerm;
         } else if (ch && ch->err < 0) {
             if (op == static_cast<uint32_t>(abi::OpCode::kClose) && use_last_fid &&
@@ -1129,8 +1151,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                             }
                             find_open(loc, &loc);
                         } else {
-                            fs.resize(loc, 0);
-                            store_entry(fs, ring, loc);
+                            const bool freed = fs.resize(loc, 0);
+                            if (!store_entry(fs, ring, loc) || !freed) {
+                                reply_status = abi::kErrIo;
+                                goto send_reply;
+                            }
                         }
                     }
                     const int32_t slot = g_fids.free_slot();
@@ -1246,7 +1271,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                 } else if (usr::str_eq(src, clen, "unmount")) {
                     bool in_use = false;
                     for (size_t i = 0; i < g_fids.size(); ++i) in_use |= g_fids[i].used;
-                    ending = abi::client_root(msg) && !in_use && fs.fsync_all() && (!fs.ex.dirty || fs.ex.mark(fs, false));
+                    // (after a failed update no later sync succeeds, and only a new mount helps)
+                    ending = abi::client_root(msg) && !in_use &&
+                             ((fs.fsync_all() && (!fs.ex.dirty || fs.ex.mark(fs, false))) || fs.metadata_failed);
                     reply_status = ending ? static_cast<int32_t>(clen) : !abi::client_root(msg) ? abi::kErrPerm : in_use ? abi::kErrBusy : abi::kErrIo;
                 } else {
                     reply_status = abi::kErrInval;
@@ -1285,8 +1312,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                 uint32_t cur_clus = 0;
                 if (wlen > 0 && ((foff > f.loc.size && !fs.resize(f.loc, foff)) ||
                                  (cur_clus = fs.cluster_at(f.loc, foff, true, zero)) == 0u)) {
-                    store_entry(fs, ring, f.loc);
-                    reply_status = abi::kErrNoMem;
+                    reply_status = !store_entry(fs, ring, f.loc) ? abi::kErrIo : abi::kErrNoMem;
                     goto send_reply;
                 }
                 uint32_t in_clus = foff % fs.clus_size;
@@ -1341,9 +1367,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                     f.loc.size = foff + static_cast<uint32_t>(written);
                     f.loc.tail_clus = last_written;
                 }
-                store_entry(fs, ring, f.loc);
-                if (written > 0) reply_status = abi::kErrOk;
-                if (reply_status == abi::kErrOk) reply_status = static_cast<int32_t>(written);
+                if (!store_entry(fs, ring, f.loc)) reply_status = abi::kErrIo;
+                else {
+                    if (written > 0) reply_status = abi::kErrOk;
+                    if (reply_status == abi::kErrOk) reply_status = static_cast<int32_t>(written);
+                }
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kFtruncate)) {
             if (!g_fids.open(msg.fid) || !g_fids[msg.fid - 1u].writable) {
@@ -1358,14 +1386,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             } else {
                 const uint32_t before = f.loc.size;
                 if (!fs.resize(f.loc, static_cast<uint32_t>(msg.file_offset))) {
-                    fs.resize(f.loc, before);
-                    reply_status = abi::kErrNoMem;
+                    reply_status = fs.metadata_failed ? abi::kErrIo : abi::kErrNoMem;
+                    if (!fs.metadata_failed) fs.resize(f.loc, before);
                 }
-                store_entry(fs, ring, f.loc);
+                if (!store_entry(fs, ring, f.loc)) reply_status = abi::kErrIo;
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             const uint32_t fid = msg.fid;
-            close_file(fs, fid);
+            if (!close_file(fs, fid) || fs.metadata_failed) reply_status = abi::kErrIo;
             if (use_last_fid && ch) ch->fid = 0;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {
             reply_status = make_directory(fs, ring, msg);
