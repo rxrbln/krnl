@@ -9,6 +9,10 @@
 
 namespace gpusrv_int {
 
+static bool gem_import_rights_valid(int32_t rights) {
+    return rights >= 0 && (static_cast<uint32_t>(rights) & abi::kGemRightImport) != 0u;
+}
+
 static uint32_t video_caps(const gpu::video::Decoder& d) {
     return (d.jpeg_slots ? abi::kDrmCapJpeg : 0u) |
            (d.av1_slots && d.av1_mono ? abi::kDrmCapAv1Mono : 0u) |
@@ -664,7 +668,8 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     bo_account(bo, true);
     resp.status = 0;
     resp.handle = bo.handle, resp.width = bo.width, resp.height = bo.height, resp.pitch = bo.pitch, resp.bpp = bo.bpp;
-    resp.size = bo.size, resp.shm_id = bo.shm_id, resp.vram_off = bo.in_vram && !bo.sys && !bo.high && !bo.keyed ? static_cast<uint32_t>(bo.vram_off) : 0u;
+    resp.size = bo.size, resp.shm_id = bo.shm_id;
+    bo_residency(bo, resp);
 }
 
 int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file, uint32_t handle, bool release_all) {
@@ -959,7 +964,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         if (!bo || !bo->owner_alive || !(bo->owner == cctx.file)) {
             resp.status = bo ? abi::kErrPerm : abi::kErrNoEnt;
         } else {
-            const int32_t cfd = usr::cap_mint(ring, static_cast<uint64_t>(bo->handle), 1u);
+            const int32_t cfd = usr::cap_mint(ring, static_cast<uint64_t>(bo->handle), abi::kGemRightImport);
             if (cfd < 0) {
                 resp.status = cfd;
             } else {
@@ -978,6 +983,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(import_fd), 0, 0, 0, 109));
             if (rc < 0) {
                 resp.status = rc;
+            } else if (!gem_import_rights_valid(rc)) {
+                resp.status = abi::kErrPerm;
             } else if (GemBo* bo = gem_find(static_cast<uint32_t>(tag))) {
                 bool ok_ref = true;
                 if (bo->owner_alive && bo->owner == cctx.file) {
@@ -1010,7 +1017,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                     resp.bpp = bo->bpp;
                     resp.size = bo->size;
                     resp.shm_id = bo->shm_id;
-                    resp.vram_off = bo->high || bo->keyed ? 0u : static_cast<uint32_t>(bo->vram_off);
+                    bo_residency(*bo, resp);
                 }
             } else {
                 resp.status = abi::kErrNoEnt;

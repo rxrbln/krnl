@@ -1070,7 +1070,7 @@ struct Compositor {
             w.bo_w[req.slot] = dr.width ? dr.width : req.width;
             w.bo_h[req.slot] = dr.height ? dr.height : req.height;
             w.bo_pitch[req.slot] = dr.pitch;
-            w.bo_vram[req.slot] = (dr.shm_id == 0u);
+            w.bo_vram[req.slot] = (dr.caps & abi::kDrmCapVramBo) != 0u;
             return 0;
         }
         if (op == abi::WmOp::kCommit) {

@@ -121,6 +121,7 @@ constexpr uint32_t kDrmShmMaxBytes = 65536u;
 constexpr uint32_t kDrmShmMaxBytes = 4096u;
 #endif
 
+constexpr uint32_t kGemRightImport = 1u << 0; // right a capability needs for kGemImport
 // GEM allocation flags (DrmReq::flags for kGemCreate)
 constexpr uint32_t kGemFlagShm         = 1u << 0; // Kernel SHM-backed (zero-copy CPU mmap): surfaces of one page, with
                                                   // kDrmCapShmBuffer buffers of any size (docs/gpu-shared-memory.md)

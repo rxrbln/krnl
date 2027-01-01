@@ -65,6 +65,17 @@ struct GemBo {
     volatile uint32_t* pixels = nullptr;
 };
 
+constexpr bool bo_local_vram(const GemBo& bo) {
+    return bo.in_vram && !bo.sys && !bo.high && !bo.keyed;
+}
+
+inline void bo_residency(const GemBo& bo, abi::DrmResp& resp) {
+    const bool local = bo_local_vram(bo);
+    resp.vram_off = local ? static_cast<uint32_t>(bo.vram_off) : 0u;
+    if (local) resp.caps |= abi::kDrmCapVramBo;
+    else resp.caps &= ~abi::kDrmCapVramBo;
+}
+
 constexpr uint64_t kPoolMinBytes = 256u * 1024u; // pools of system memory for smaller BOs without VRAM
 constexpr uint64_t kMaxBoBytes = 0xfffff000u; // sizes and offsets of the ABI are 32-bit, the heaps refuse what does not fit
 // Freed VRAM BO ranges the GPU may still access: back to g_vram_heap once their fence token passed

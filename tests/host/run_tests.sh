@@ -221,6 +221,7 @@ built uvc tests/host/uvc-test/build.sh && check uvc objs/host/uvc-test/uvc_test
 run blk_media_test -O2 -ffunction-sections -Wl,--gc-sections -Iblk scripts/test-blk-media.cc
 # AGP: the GART chipset entries of the kernel against register models
 built agp_gart tests/host/agp-gart/build.sh && check agp_gart objs/host/agp-gart/agp_gart_test
+built gpu_validation tests/host/gpu-validation-test/build.sh && check gpu_validation objs/host/gpu-validation-test/gpu_validation_test
 # Open Firmware: the device tree flattener against synthetic trees
 built ofw_fdt tests/host/ofw-fdt/build.sh && check ofw_fdt objs/host/ofw-fdt/ofw_fdt_test
 built topology tests/host/topology-test/build.sh && check topology objs/host/topology-test/topology_test

@@ -159,13 +159,13 @@ void check_overlap(fb::FbDev* dev, bool end) {
 
 // Level geometry of a texture surface: byte offset from the BO start, size and row pitch in texels.
 bool tex_level(const SurfaceView& t, uint32_t lvl, uint32_t& off, uint32_t& lw, uint32_t& lh, uint32_t& pitch) {
+    if (lvl >= 32u || (lvl != 0u && lvl >= t.mip_levels)) return false;
     lw = (t.width >> lvl) ? (t.width >> lvl) : 1u;
     lh = (t.height >> lvl) ? (t.height >> lvl) : 1u;
     if (lvl == 0u) {
         off = 0u, pitch = t.stride;
         return true;
     }
-    if (lvl >= t.mip_levels) return false;
     off = t.mip_rel[lvl - 1u];
     pitch = lw;
     return true;
