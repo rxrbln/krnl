@@ -75,6 +75,9 @@ bool read_file(usr::SharedPage& page, int32_t fd, usr::Vec<char>& out) {
 }
 
 struct Window {
+    uint32_t cursor[64]{}, staged_cursor[64]{};
+    int32_t hot_x = 0, hot_y = 0;
+    uint32_t cursor_mode = 0;
     bool     used = false;
     uint32_t id = 0;
     uint32_t session_fid = 0; // 0 for legacy /dev/wmctl windows
@@ -223,12 +226,37 @@ struct Compositor {
         return kNodeSessionBase;
     }
 
+    bool hw_hidden = false;
+    const Window* client_cursor() const {
+        if (drag_win_id || resize_win_id || !z_count) return nullptr;
+        const auto& w = wins[z_order[0]];
+        const auto r = w.content_rect();
+        return w.cursor_mode && int32_t(w.id) == focused_id && cur_x >= r.x0 && cur_x < r.x1 &&
+               cur_y >= r.y0 && cur_y < r.y1 ? &w : nullptr;
+    }
+
+    void emit_client_cursor(uint32_t dst, const Window& w) {
+        if (w.cursor_mode != 2) return;
+        for (int y = 0; y < 32; ++y) {
+            const auto mask = w.cursor[2*y], white = w.cursor[2*y+1];
+            for (int x = 0; x < 32;) {
+                if (!(mask & (1u << x))) { ++x; continue; }
+                const int start = x;
+                const bool light = white & (1u << x);
+                do ++x; while (x < 32 && (mask & (1u << x)) && bool(white & (1u << x)) == light);
+                const auto span = wm::Rect::xywh(cur_x - w.hot_x + start, cur_y - w.hot_y + y, x - start, 1);
+                emit_fill(dst, wm::intersect(w.content_rect(), span), light ? 0xffffff : 0);
+            }
+        }
+    }
+
     void update_hw_cursor() {
         if (fb_ctl_fd < 0 || !ring) return;
         char cmd[48];
-        const size_t p = usr::fmt_buf(cmd, "cursor %u %u 1",
+        hw_hidden = client_cursor() != nullptr;
+        const size_t p = usr::fmt_buf(cmd, "cursor %u %u %u",
                                       static_cast<unsigned>(cur_x < 0 ? 0 : cur_x),
-                                      static_cast<unsigned>(cur_y < 0 ? 0 : cur_y));
+                                      static_cast<unsigned>(cur_y < 0 ? 0 : cur_y), hw_hidden ? 0u : 1u);
         (void)usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fb_ctl_fd),
                                                   reinterpret_cast<uintptr_t>(cmd), static_cast<uint32_t>(p), 0, 130));
     }
@@ -658,7 +686,9 @@ struct Compositor {
         // Zero-copy fullscreen direct scanout fast path:
         // When the topmost window is fullscreen, opaque, matches the display scanout geometry
         // and pitch in VRAM, and the hardware cursor is active, flip directly to the client's BO.
-        if (double_buf && hw_cursor && z_count > 0) {
+        const Window* custom = client_cursor();
+        if (hw_cursor && hw_hidden != bool(custom)) update_hw_cursor();
+        if (double_buf && hw_cursor && z_count > 0 && !custom) {
             const Window& top = wins[z_order[0]];
             const uint32_t src_bo = top.has_buf ? top.bo[top.active_slot] : 0u;
             const uint32_t bw = top.has_buf ? top.bo_w[top.active_slot] : 0u;
@@ -788,7 +818,8 @@ struct Compositor {
             }
         }
 
-        if (!hw_cursor) emit_sw_cursor(dst_bo);
+        if (custom) emit_client_cursor(dst_bo, *custom);
+        else if (!hw_cursor) emit_sw_cursor(dst_bo);
 
         (void)drm->submit();
         if (double_buf) {
@@ -897,8 +928,13 @@ struct Compositor {
             if (cur_y < 0) cur_y = 0;
             if (cur_x >= static_cast<int32_t>(width)) cur_x = static_cast<int32_t>(width) - 1;
             if (cur_y >= static_cast<int32_t>(height)) cur_y = static_cast<int32_t>(height) - 1;
+            const bool client = hw_hidden || client_cursor() || (z_count && wins[z_order[0]].cursor_mode);
             if (hw_cursor) update_hw_cursor();
-            else {
+            if (client) {
+                damage(wm::Rect::xywh(old_cur_x-31, old_cur_y-31, 63, 63));
+                damage(wm::Rect::xywh(cur_x-31, cur_y-31, 63, 63));
+                need_composite = true;
+            } else if (!hw_cursor) {
                 if (cur_x != old_cur_x || cur_y != old_cur_y) {
                     damage(wm::Rect::xywh(old_cur_x, old_cur_y, 10, 12));
                     damage(wm::Rect::xywh(cur_x, cur_y, 10, 12));
@@ -1079,6 +1115,23 @@ struct Compositor {
             damage(wins[idx].frame_rect());
             wins[idx].flags &= ~abi::kWmFlagMaximized;
             resize_window_idx(static_cast<uint32_t>(idx), req.width, req.height);
+            composite();
+            return 0;
+        }
+        if (op == abi::WmOp::kSetCursor) {
+            const int idx = find_win_idx(req.win_id);
+            if (idx < 0 || wins[idx].session_fid != session_fid) return idx < 0 ? abi::kErrNoEnt : abi::kErrPerm;
+            auto& w = wins[idx];
+            if (req.slot < 8) {
+                __builtin_memcpy(w.staged_cursor + req.slot * 8, req.title, 32);
+                return 0;
+            }
+            if (req.slot != 8 || req.flags > 2 || uint32_t(req.x) >= 32 || uint32_t(req.y) >= 32) return abi::kErrInval;
+            __builtin_memcpy(w.cursor, w.staged_cursor, sizeof(w.cursor));
+            w.hot_x = req.x;
+            w.hot_y = req.y;
+            w.cursor_mode = req.flags;
+            damage(wm::Rect::xywh(cur_x-31, cur_y-31, 63, 63));
             composite();
             return 0;
         }
