@@ -79,7 +79,7 @@ struct VsIn {
     uint32_t value[4];
 };
 
-enum : uint8_t { kOutPos, kOutPsize, kOutLayer, kOutView, kOutAttr };
+enum : uint8_t { kOutPos, kOutPsize, kOutLayer, kOutView, kOutAttr, kOutVec };
 struct VsOut {
     uint32_t reg;
     uint8_t kind;

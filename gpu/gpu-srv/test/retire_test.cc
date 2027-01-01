@@ -186,9 +186,22 @@ void geometry_write() {
     Client c(16);
     const auto card = g_card;
     g_card.pipe_draw = nullptr;
-    const uint32_t h = c.buffer(64);
+    const uint32_t h = c.buffer(256);
     static uint64_t version;
+    static unsigned compiled, released;
+    static int program;
+    g_card.pipe_shader_create = [](fb::FbDev*, const gpu::shader::Module& ir) -> gpu::pipe::Shader* {
+        check(ir.stage == gpu::shader::Stage::kFragment, "raster hook compiles only fragment shaders");
+        return ++compiled == 1 ? reinterpret_cast<gpu::pipe::Shader*>(&program) : nullptr;
+    };
+    g_card.pipe_shader_destroy = [](fb::FbDev*, gpu::pipe::Shader* shader) {
+        check(shader == reinterpret_cast<gpu::pipe::Shader*>(&program), "retire raster shader");
+        ++released;
+    };
     g_card.pipe_raster = [](fb::FbDev*, const gpu::pipe::State& st, const gpu::pipe::Draw&) {
+        auto* expected = reinterpret_cast<gpu::pipe::Shader*>(&program);
+        check(st.fs && st.fs != expected && st.raster_fs == (compiled == 1 ? expected : nullptr),
+              "raster program accompanies the software shader");
         version = st.vb[0].version;
         return fb::FbDev::RasterResult::kSubmitted;
     };
@@ -202,6 +215,25 @@ void geometry_write() {
     check(c.submit(draw, GpuCmdOp::kPipeDraw) && first == version, "reuse geometry");
     check(c.submit({h, 4, 4, 0x3f800000}, GpuCmdOp::kBufWrite), "partial geometry write");
     check(c.submit(draw, GpuCmdOp::kPipeDraw) && version && first != version, "refresh geometry without rebinding");
+
+    check(compiled == 1 && !released, "draws reuse the raster program");
+    check(c.shader(2, 1) && c.submit(draw, GpuCmdOp::kPipeDraw) && compiled == 2 && released == 1,
+          "replacing a shader with a declined version clears the raster program");
+
+    // Only successful prefixes advance the start of the original range.
+    static unsigned calls;
+    calls = 0;
+    g_card.pipe_raster = [](fb::FbDev* dev, const gpu::pipe::State&, const gpu::pipe::Draw& part) {
+        using Result = fb::FbDev::RasterResult;
+        const unsigned first[] = {1, 1, 4, 4, 7}, count[] = {9, 3, 6, 3, 3};
+        check(calls < 5 && part.first == first[calls] && part.count == count[calls] &&
+              !dev->pipe_raster_prefix, "ordered raster retries");
+        ++calls;
+        if (part.count == 3) return calls == 4 ? Result::kEmpty : Result::kSubmitted;
+        dev->pipe_raster_prefix = 3;
+        return Result::kDeclined;
+    };
+    check(c.submit({draw[0], 1, 9, 1, 0}, GpuCmdOp::kPipeDraw) && calls == 5, "split triangle list");
     c.leave();
     g_card = card;
 }

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #include "core/shader/interp.h"
+#include "core/util/draw_constant.h"
 #include "core/util/fallback_geom.h"
 #include "core/util/geom_rules.h"
 #include "core/util/sw_fmt.h"
@@ -228,6 +229,191 @@ static float ndcy(float y, float h) { return (y + 0.5f) / h * 2 - 1; }
 
 // ---------------------------------------------------------------------------------------------
 // Tests
+
+// A specialized fragment shader may consume a non-contiguous subset of
+// the original interpolators. Keep the shared vertex path in that order.
+static void test_specialized_inputs() {
+    Scene sc(16, 16);
+    auto fs = std::make_unique<Sh>();
+    auto& m = *fs->m;
+    m.stage = Stage::kFragment;
+    for (unsigned i = 0; i < 5; ++i) m.input(Sem::kGeneric, i);
+    m.emit(Op::kAdd, odst(m.output(Sem::kColor)), isrc(4), isrc(1));
+    sc.shaders(vs_pass(5), finish(std::move(fs)));
+    std::vector<float> verts;
+    for (unsigned i = 0; i < 3; ++i) {
+        verts.insert(verts.end(), {i == 1 ? 1.f : -.5f, i == 2 ? 1.f : -.5f, 0.f, 1.f});
+        for (unsigned j = 0; j < 5; ++j) verts.insert(verts.end(), {float(j), 0.f, 0.f, 1.f});
+    }
+    sc.verts(verts, 6);
+    auto& st = sc.st;
+    st.vb[0].mem.vram += uintptr_t(vram.data());
+    st.color[0].mem.vram += uintptr_t(vram.data());
+    pipe::Draw d{};
+    d.count = 3;
+    sw::RasterBatch b;
+    b.prims = true;
+    b.limit = 32;
+    b.selected = 2;
+    b.selection[0] = 4;
+    b.selection[1] = 1;
+    CHECK(sw::prepare_triangles(st, d, b));
+    CHECK(b.vertices.size() == 3 && b.ninputs == 2 && b.extra.size() == 12);
+    if (b.vertices.size() == 3 && b.extra.size() == 12) {
+        for (unsigned i = 0; i < 3; ++i) CHECK(b.vertices[i].value[0] == 4 && b.extra[i * 4] == 1);
+    }
+    // Compare the direct triangle list with the restart-aware assembler
+    // across a batch boundary, including an incomplete triangle at the end.
+    {
+        uint16_t ids[1030];
+        for (unsigned i = 0; i < 1030; ++i) ids[i] = abi::cpu_to_le16(i % 3);
+        auto mesh = st;
+        mesh.ib = {{uintptr_t(ids), sizeof(ids)}, 2, false, 65535};
+        auto list = d;
+        list.indexed = true;
+        list.count = 1030;
+        b.limit = 1030;
+        sw::RasterBatch ref;
+        ref.prims = true;
+        ref.selected = b.selected;
+        ref.selection[0] = b.selection[0];
+        ref.selection[1] = b.selection[1];
+        ref.limit = b.limit;
+        CHECK(sw::prepare_triangles(mesh, list, b));
+        mesh.ib.restart = true;
+        CHECK(sw::prepare_triangles(mesh, list, ref));
+        CHECK(b.vertices.size() == 1029 && b.extra.size() == 1029 * 4);
+        CHECK(ref.vertices.size() == b.vertices.size() && ref.extra.size() == b.extra.size());
+        if (ref.vertices.size() == b.vertices.size() && ref.extra.size() == b.extra.size()) {
+            CHECK(!__builtin_memcmp(ref.vertices.data(), b.vertices.data(), b.vertices.size() * sizeof(sw::RasterVertex)));
+            CHECK(!__builtin_memcmp(ref.extra.data(), b.extra.data(), b.extra.size() * sizeof(float)));
+        }
+    }
+    b.selection[0] = 5;
+    CHECK(!sw::prepare_triangles(st, d, b));
+    b.selected = 0;
+    CHECK(!sw::prepare_triangles(st, d, b));
+}
+
+static void test_draw_constants() {
+    Scene sc(16, 16);
+    auto& st = sc.st;
+    Module vs, fs;
+    vs.stage = Stage::kVertex;
+    vs.emit(Op::kMov, odst(vs.output(Sem::kGeneric, 3)), isrc(vs.input(Sem::kGeneric, 1)));
+    fs.stage = Stage::kFragment;
+    fs.input(Sem::kGeneric, 3, Interp::kFlat);
+    st.fs_ir = &fs;
+    st.vs_ir = &vs;
+    uint32_t data[] = {abi::cpu_to_le32(17), 0, 0, 0};
+    uint8_t indices[] = {0, 1, 255, 2};
+    st.vb[0].mem = {uintptr_t(data), sizeof(data)};
+    st.vb[0].stride = 4;
+    st.attrib[0] = {1, 0, PipeFmt::kR32Uint, 0};
+    st.nattrib = 1;
+    st.ib.mem = {uintptr_t(indices), sizeof(indices)};
+    st.ib.index_bytes = 1;
+    st.ib.restart = true;
+    st.ib.restart_index = 255;
+    pipe::Draw d{};
+    d.indexed = true;
+    d.base_vertex = 1;
+    d.count = 4;
+    pipe::DrawConstant read{st, d};
+    uint32_t bits = 123;
+    CHECK(read(isrc(0), 0, bits) && bits == 0);
+    d.base_vertex = 0;
+    CHECK(!read(isrc(0), 0, bits));
+    d.base_vertex = 1;
+    st.ib.restart = false;
+    CHECK(!read(isrc(0), 0, bits));
+    d.indexed = false;
+    d.first = 1;
+    d.count = 3;
+    CHECK(read(isrc(0), 0, bits) && bits == 0);
+    data[3] = 1;
+    CHECK(!read(isrc(0), 0, bits));
+    unsigned split = 0;
+    d.first = 0;
+    d.count = 4;
+    data[0] = 0;
+    pipe::DrawConstant runs{st, d, &split};
+    CHECK(!runs(isrc(0), 0, bits) && split == 3);
+    split = 0;
+    d.prim = abi::PipePrim::kTriangleStrip;
+    CHECK(!runs(isrc(0), 0, bits) && !split);
+    d.prim = abi::PipePrim::kTriangles;
+    data[2] = 1;
+    CHECK(!runs(isrc(0), 0, bits) && !split);
+    data[2] = 0;
+    fs.input(Sem::kPrimitiveId);
+    CHECK(!runs(isrc(0), 0, bits) && !split);
+    data[0] = abi::cpu_to_le32(17);
+    auto& cb = st.cb[pipe::kStageFs][1];
+    cb.cpu = reinterpret_cast<const uint8_t*>(data);
+    cb.bytes = sizeof(data);
+    CHECK(read(csrc(1, 0), 0, bits) && bits == 17);
+    CHECK(!read(csrc(1, 1), 0, bits));
+
+    auto& binding = st.tex[pipe::kStageFs][3];
+    binding.tex.fmt = PipeFmt::kR8G8B8A8Unorm;
+    auto folded = [&](bool reuse = false) {
+        Module m;
+        m.stage = Stage::kFragment;
+        m.temps = 2;
+        m.emit(Op::kTex, rdst(0), isrc(0)).unit = 3;
+        m.emit(Op::kMul, rdst(1), rsrc(0), csrc(1, 0));
+        if (reuse) m.emit(Op::kAdd, rdst(1), rsrc(0), rsrc(1));
+        pipe::prune_zero_samples(m, read);
+        return m.code.size() == 1 && m.code[0].op == Op::kMov &&
+               m.code[0].src[0].file == File::kConst;
+    };
+    CHECK(!folded());
+    data[0] = data[3] = 0;
+    CHECK(folded());
+    CHECK(!folded(true));
+    data[2] = abi::cpu_to_le32(0x80000000u);
+    CHECK(!folded());
+    data[2] = 0;
+    binding.samp.wrap[1] = abi::PipeWrap::kClampToBorder;
+    CHECK(!folded());
+    binding.samp.wrap[1] = abi::PipeWrap::kRepeat;
+    binding.tex.fmt = PipeFmt::kR32Float;
+    CHECK(!folded());
+
+    auto sum_size = [&](bool reuse) {
+        Module m;
+        m.stage = Stage::kFragment;
+        m.temps = 2;
+        m.emit(Op::kTex, rdst(0), isrc(0)).unit = 3;
+        m.emit(Op::kMov, rdst(1), csrc(1, 0));
+        m.emit(Op::kAdd, rdst(0), rsrc(0), rsrc(1));
+        if (reuse) m.emit(Op::kMov, odst(0), rsrc(1));
+        pipe::prune_zero_samples(m, read);
+        return m.code.size();
+    };
+    CHECK(sum_size(false) == 3);
+    binding.tex.fmt = PipeFmt::kR8G8B8A8Unorm;
+    CHECK(sum_size(false) == 1);
+    CHECK(sum_size(true) == 3);
+    data[1] = abi::cpu_to_le32(0x80000000u);
+    CHECK(sum_size(false) == 3);
+
+    auto power = [&](unsigned exponent, uint8_t swizzle, bool clamp) {
+        Module m;
+        m.stage = Stage::kFragment;
+        data[2] = abi::cpu_to_le32(exponent);
+        auto dst = odst(0, 7);
+        dst.sat = clamp;
+        m.emit(Op::kPow, dst, vosrc(0, 0, swizzle), csrc(1, 0, swz_rep(2)));
+        pipe::prune_zero_samples(m, read);
+        return m.code.empty() ? Op::kNop : m.code[0].op;
+    };
+    CHECK(power(0x3f800000u, swz(0, 1, 2, 2), false) == Op::kNop);
+    CHECK(power(0x3f800001u, kSwzId, false) == Op::kPow);
+    CHECK(power(0x3f800000u, swz_rep(1), false) == Op::kMov);
+    CHECK(power(0x3f800000u, kSwzId, true) == Op::kMov);
+}
 
 static size_t g_view_bytes;
 static void test_tri_interp() {
@@ -2955,6 +3141,30 @@ static void test_textured_draw() {
     sc.c(64, 2, o);
     CHECK(o[3] == 1);
     ppm("textured", sc.st.color[0]);
+
+    // Reusing a draw context must not reuse the last index lookup or
+    // sampled image when both bindings change under the same shader.
+    const uint16_t indices[] = {0, 1, 2, 3};
+    sc.st.ib.mem = buf(indices, sizeof indices);
+    sc.st.ib.index_bytes = 2;
+    pipe::Draw d;
+    d.prim = abi::PipePrim::kTriangleStrip, d.indexed = true, d.count = 4;
+    for (unsigned i = 0; i < 3; ++i) {
+        sc.st.tex[1][0].tex = mktex(PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::k2D, 1, 1, 1, 1,
+            [i](uint32_t, uint32_t, uint32_t, uint32_t, uint8_t* p) {
+                p[0] = p[1] = p[2] = 0;
+                p[2 - i] = p[3] = 255;
+            });
+        const float x = i == 1 ? 0.0f : -1.0f;
+        sc.verts({x, -1, 0, 1, 0, 0, 0, 1, x + 1, -1, 0, 1, 1, 0, 0, 1,
+                  x, 1, 0, 1, 0, 1, 0, 1, x + 1, 1, 0, 1, 1, 1, 0, 1}, 2);
+        sc.clear(0, 0, 0, 0);
+        CHECK(sw::sw_pipe_draw(vram.data(), vram.size(), sc.st, d));
+        sc.c(i == 1 ? 96 : 32, 64, o);
+        CHECK(o[i] == 1 && o[3] == 1);
+        sc.c(i == 1 ? 32 : 96, 64, o);
+        CHECK(o[3] == 0);
+    }
 }
 
 // ---- performance
@@ -3194,6 +3404,8 @@ int main(int argc, char** argv) {
         shaders.clear();
         return 0;
     }
+    test_specialized_inputs();
+    test_draw_constants();
     test_tri_interp();
     test_fill_rule();
     test_perspective();

@@ -494,9 +494,8 @@ uint32_t layer_range(uint32_t& layer, uint32_t slices) {
 
 // Render or blit surface of one level and layer (array layer, cube face or 3D slice), seen as view unless kNone.
 bool surface(const fb::FbDev* dev, FileId file, uint32_t handle, bool depth, uint32_t level, uint32_t layer,
-             pipe::Surface& s, PipeFmt view = PipeFmt::kNone, bool attachment = false, bool linear = false) {
+             pipe::Surface& s, PipeFmt view, BoUse use) {
     BoView v;
-    const auto use = linear ? BoUse::kLinear : attachment ? BoUse::kRasterAttachment : BoUse::kGeneral;
     if (!bo_view(const_cast<fb::FbDev*>(dev), handle, file, v, use, true)) return false;
     s = {};
     if (v.tex.fmt != PipeFmt::kNone) {
@@ -548,6 +547,20 @@ bool surface(const fb::FbDev* dev, FileId file, uint32_t handle, bool depth, uin
         s.fmt = view;
     }
     return (pipe::fmt_info(s.fmt).kind == pipe::kDepth) == depth;
+}
+
+bool surface(const fb::FbDev* dev, FileId file, uint32_t handle, bool depth, uint32_t level, uint32_t layer,
+             pipe::Surface& s, PipeFmt view = PipeFmt::kNone, bool attachment = false, bool linear = false) {
+    const auto use = linear ? BoUse::kLinear : attachment ? BoUse::kRasterAttachment : BoUse::kGeneral;
+    return surface(dev, file, handle, depth, level, layer, s, view, use);
+}
+
+// A synchronous host blit keeps neither surface bound after the call.
+// Revoke the old token just like a texture upload, including when generating
+// a mip level from the same object. Existing writable aliases stay untracked.
+bool blit_surface(const fb::FbDev* dev, FileId file, uint32_t handle, bool depth, uint32_t level, uint32_t layer,
+                  pipe::Surface& s, PipeFmt view = PipeFmt::kNone) {
+    return surface(dev, file, handle, depth, level, layer, s, view, hw_mode(dev) || g_fixed ? BoUse::kGeneral : BoUse::kUpload);
 }
 
 // View target vt over n layers of a texture stored as st: same dimensionality, cubes of 6 layers.
@@ -714,7 +727,9 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t s, c
             continue;
         }
         const bool sw = s == pipe::kStageCs ? pc.sw_dispatch : pc.sw_draw;
-        if (!bo_view(dev, b.handle, file, v, sw ? BoUse::kLinear : BoUse::kGeneral, true) || v.tex.fmt == PipeFmt::kNone ||
+        const auto use = !hw_mode(dev) && dev->pipe_raster ? BoUse::kSampler :
+                         sw ? BoUse::kLinear : BoUse::kGeneral;
+        if (!bo_view(dev, b.handle, file, v, use, true) || v.tex.fmt == PipeFmt::kNone ||
             !bo_mem(dev, v, 0, v.size, tb.tex.mem))
             return abi::kErrInval;
         const auto vt = static_cast<abi::PipeTexTarget>(b.target);
@@ -782,6 +797,9 @@ int32_t shader_compile(fb::FbDev* dev, ShaderObj& obj) {
     } else if (g_sw_backend.shader_create) {
         obj.sw = g_sw_backend.shader_create(*obj.ir);
         if (!obj.sw) return shader_free(dev, obj), abi::kErrNoMem;
+        if (obj.ir->stage == shader::Stage::kFragment && dev->pipe_raster && dev->pipe_shader_create &&
+            dev->pipe_shader_destroy)
+            obj.hw = dev->pipe_shader_create(dev, *obj.ir);
     }
     return 0;
 }
@@ -838,6 +856,7 @@ int32_t resolve_shaders(fb::FbDev* dev, PipeClient& pc, bool force_sw) {
     auto handle = [&](ShaderObj* s) { return s ? (pc.sw_draw ? static_cast<pipe::Shader*>(s->sw) : s->hw) : nullptr; };
     st.vs = handle(vs), st.vs_ir = vs->ir;
     st.fs = handle(fs), st.fs_ir = fs ? fs->ir : nullptr;
+    st.raster_fs = fs && !hw_mode(dev) ? fs->hw : nullptr;
     st.gs = handle(gs), st.gs_ir = gs ? gs->ir : nullptr;
     st.tcs = handle(tcs), st.tcs_ir = tcs ? tcs->ir : nullptr;
     st.tes = handle(tes), st.tes_ir = tes ? tes->ir : nullptr;
@@ -884,7 +903,7 @@ int32_t resolve_uncached(fb::FbDev* dev, PipeClient& pc, FileId file, bool draw,
     if (full || (dirty & (pipe::kDirtyShaders | pipe::kDirtyFixed))) {
         st.ff = pc.fixed ? &pc.ff : nullptr;
         if (pc.fixed)
-            pc.sw_draw = false, st.vs = st.fs = st.gs = st.tcs = st.tes = nullptr,
+            pc.sw_draw = false, st.vs = st.fs = st.raster_fs = st.gs = st.tcs = st.tes = nullptr,
             st.vs_ir = st.fs_ir = st.gs_ir = st.tcs_ir = st.tes_ir = nullptr;
         else if (const int32_t r = resolve_shaders(dev, pc, force_sw)) return r;
     }
@@ -1074,6 +1093,7 @@ void unbind_shader(PipeClient& pc, uint32_t id, const shader::Module* old_ir, co
     const bool was_tes = (pc.tes_id == id) || (old_ir && pc.st.tes_ir == old_ir);
     clear_slot(pc.vs_id, pc.st.vs, pc.st.vs_ir, shader::Stage::kVertex);
     clear_slot(pc.fs_id, pc.st.fs, pc.st.fs_ir, shader::Stage::kFragment);
+    if (!pc.st.fs_ir) pc.st.raster_fs = nullptr;
     clear_slot(pc.gs_id, pc.st.gs, pc.st.gs_ir, shader::Stage::kGeometry);
     clear_slot(pc.tcs_id, pc.st.tcs, pc.st.tcs_ir, shader::Stage::kTessCtrl);
     clear_slot(pc.tes_id, pc.st.tes, pc.st.tes_ir, shader::Stage::kTessEval);
@@ -1224,7 +1244,7 @@ int32_t tex_write(fb::FbDev* dev, FileId file, const uint8_t* cmd, uint32_t word
                   uint32_t shm_id = 0u, uint64_t shm_off = 0u) {
     auto arg = [&](uint32_t i) { return abi::rd_le32(cmd + i * 4); };
     BoView v;
-    if (!bo_view(dev, arg(1), file, v, BoUse::kGeneral, true)) return abi::kErrInval;
+    if (!bo_view(dev, arg(1), file, v, BoUse::kUpload, true)) return abi::kErrInval;
     if (v.keyed && !(hw_mode(dev) && v.tex.driver_layout)) return abi::kErrInval;
     if (v.fmt != abi::Fmt2d::kNative) return surface_write(dev, v, cmd, words, src);
     if (v.tex.fmt == PipeFmt::kNone) return abi::kErrInval;
@@ -1367,7 +1387,7 @@ int32_t tex_copy_buffer(fb::FbDev* dev, FileId file, TexCopy& c, uint32_t& budge
     const uint32_t aspect = flags & (abi::kPipeCopyDepth | abi::kPipeCopyStencil);
     BoView tv, bv;
     if ((flags & ~7u) || aspect == (abi::kPipeCopyDepth | abi::kPipeCopyStencil) || !w || !h || !layers ||
-        !bo_view(dev, arg(2), file, tv, BoUse::kGeneral, true) || !bo_view(dev, arg(10), file, bv))
+        !bo_view(dev, arg(2), file, tv, BoUse::kUpload, true) || !bo_view(dev, arg(10), file, bv))
         return abi::kErrInval;
     if (tv.keyed && !(hw_mode(dev) && bo_driver_layout(dev, tv))) return abi::kErrInval; // only through the driver
     const bool typed = tv.tex.fmt != PipeFmt::kNone;
@@ -1564,7 +1584,7 @@ int32_t blit(fb::FbDev* dev, FileId file, const uint8_t* cmd) {
     pipe::Surface ds, ss;
     const pipe::Rect dr{arg(4), arg(5), arg(6), arg(7)}, sr{arg(11), arg(12), arg(13), arg(14)};
     const uint32_t filter = arg(15);
-    if (!surface(dev, file, arg(1), false, arg(2), arg(3), ds) || !surface(dev, file, arg(8), false, arg(9), arg(10), ss) ||
+    if (!blit_surface(dev, file, arg(1), false, arg(2), arg(3), ds) || !blit_surface(dev, file, arg(8), false, arg(9), arg(10), ss) ||
         ds.samples > 1 || ss.samples > 1 || !rect_in(dr, ds) || !rect_in(sr, ss) || filter > static_cast<uint32_t>(abi::PipeFilter::kLinear))
         return abi::kErrInval;
     const SwMem sm(dev);
@@ -1662,8 +1682,8 @@ int32_t blit_region(fb::FbDev* dev, FileId file, const uint8_t* cmd) {
     b.filter = static_cast<abi::PipeFilter>(filter);
     pipe::Surface ds, ss;
     const bool views = abi::gpu_cmd_words(arg(0)) >= 23;
-    if (!surface(dev, file, arg(1), zs, arg(2), arg(3), ds, views ? static_cast<PipeFmt>(arg(21)) : PipeFmt::kNone) ||
-        !surface(dev, file, arg(4), zs, arg(5), arg(6), ss, views ? static_cast<PipeFmt>(arg(22)) : PipeFmt::kNone) ||
+    if (!blit_surface(dev, file, arg(1), zs, arg(2), arg(3), ds, views ? static_cast<PipeFmt>(arg(21)) : PipeFmt::kNone) ||
+        !blit_surface(dev, file, arg(4), zs, arg(5), arg(6), ss, views ? static_cast<PipeFmt>(arg(22)) : PipeFmt::kNone) ||
         !rect_in(b.clip, ds) || ds.layers != 1 || ss.layers != 1)
         return abi::kErrInval;
     if ((ds.samples > 1 || ss.samples > 1) && (!pipe::unscaled(b) || (ds.samples > 1 && ss.samples > 1 && ds.samples != ss.samples)))
@@ -1675,7 +1695,7 @@ int32_t blit_region(fb::FbDev* dev, FileId file, const uint8_t* cmd) {
         const uint32_t wb = arg(24);
         __builtin_memcpy(&zw, &wb, 4);
         if (zs || b.filter != abi::PipeFilter::kLinear || !(zw > 0.0f && zw < 1.0f) ||
-            !surface(dev, file, arg(4), zs, arg(5), arg(23), ss1, views ? static_cast<PipeFmt>(arg(22)) : PipeFmt::kNone) ||
+            !blit_surface(dev, file, arg(4), zs, arg(5), arg(23), ss1, views ? static_cast<PipeFmt>(arg(22)) : PipeFmt::kNone) ||
             ss1.layers != 1 || ss1.width != ss.width || ss1.height != ss.height || ss1.fmt != ss.fmt || ss1.samples != 1)
             return abi::kErrInval;
     }
@@ -2447,7 +2467,7 @@ void discard_host_targets(fb::FbDev* dev, const pipe::State& st) {
     if (st.stencil.valid()) dev->pipe_discard_host(dev, st.stencil.mem.vram, st.stencil.mem.size);
 }
 
-int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& d, uint32_t& budget) {
+int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, pipe::Draw d, uint32_t& budget) {
     if (d.prim > abi::PipePrim::kPatches || !d.count || !d.instances || d.instances > kMaxInstances)
         return abi::kErrInval;
     if (d.indexed && (pc.ib.handle == kPipeNone)) return abi::kErrInval;
@@ -2515,9 +2535,31 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
             query_for(dev, pc, draw_query, false);
             pc.st.count_samples = query_open(pc.samples_q());
         }
-        reason_clear(dev);
-        const auto result = dev->pipe_raster(dev, pc.st, d);
-        if (result == fb::FbDev::RasterResult::kSubmitted) return ++g_pipe_hw_draws, pc.st.clear_dirty(), 0;
+        // A flat attribute can vary between independent triangles. Keep
+        // submission order and fall back on exactly the unconsumed suffix.
+        // Bound the number of extra attempts on alternating attributes.
+        using Result = fb::FbDev::RasterResult;
+        Result result;
+        pipe::Draw part = d;
+        unsigned retries = 0;
+        for (;;) {
+            reason_clear(dev);
+            dev->pipe_raster_prefix = 0;
+            result = dev->pipe_raster(dev, pc.st, part);
+            if (result == Result::kDeclined) {
+                const unsigned n = dev->pipe_raster_prefix;
+                if (!n || n >= part.count || n % 3 || part.prim != abi::PipePrim::kTriangles ||
+                    part.instances != 1 || samples || part.first > UINT32_MAX - part.count || retries++ == 64) break;
+                part.count = n;
+                continue;
+            }
+            if (result == Result::kFailed) break;
+            if (result == Result::kSubmitted) ++g_pipe_hw_draws;
+            if (part.count == d.count) return pc.st.clear_dirty(), 0;
+            d.first += part.count;
+            d.count -= part.count;
+            part = d;
+        }
         if (samples && use_raster_q && query_open(pc.samples_q())) {
             query_close(dev, g_open[active_slot(pc.samples_q()->type, pc.samples_q()->stream)]);
             pc.st.count_samples = false;

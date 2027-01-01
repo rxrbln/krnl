@@ -51,7 +51,8 @@ int32_t present(fb::FbDev* dev, DrmClientCtx& cctx, uint32_t handle, const Surfa
     if (src.raster_present &&
         x == sx && y == sy && w && h && x < src.width && w <= src.width - x && y < src.height && h <= src.height - y &&
         x < dev->width && w <= dev->width - x && y < dev->height && h <= dev->height - y) {
-        const auto r = dev->pipe_raster_present(dev, reinterpret_cast<uintptr_t>(src.pixels), src.stride * 4u, {x, y, w, h});
+        const auto submit = !may_flip && !vsync && dev->pipe_post_present ? dev->pipe_post_present : dev->pipe_raster_present;
+        const auto r = submit(dev, reinterpret_cast<uintptr_t>(src.pixels), src.stride * 4u, {x, y, w, h});
         if (r == fb::FbDev::RasterResult::kSubmitted) return ++g_raster_copies, 0;
         if (r == fb::FbDev::RasterResult::kFailed) return abi::kErrInval;
     }
@@ -324,7 +325,9 @@ int32_t run_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t
         auto arg = [&](uint16_t idx) -> uint32_t { return abi::rd_le32(cmd + static_cast<size_t>(idx) * 4u); };
         // Complete the next frame while DE2 is latching its predecessor.
         // Only the copy path can consume tiles that have not been flushed.
-        const bool defer_present_flush = op == abi::GpuCmdOp::kPresent && dev->pipe_raster_present && !dev->hw_queue_scanout;
+        const bool defer_present_flush = op == abi::GpuCmdOp::kPresent && dev->pipe_raster_present &&
+            (!dev->hw_queue_scanout || (dev->pipe_present_writeback && !g_flip.client && words >= 6 &&
+             ((arg(4) && arg(4) < dev->width) || (arg(5) && arg(5) < dev->height))));
         if (dev->pipe_raster_flush && !gpusrv::is_pipe_op(op) && !defer_present_flush &&
             !dev->pipe_raster_flush(dev, false)) return abi::kErrInval;
         const bool mailbox = op == abi::GpuCmdOp::kPresent && words >= 7 && mailbox_supported(dev) &&
@@ -362,6 +365,8 @@ int32_t run_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t
             } else if (resolve_surface(dev, arg(1), &src, cctx.file, &perm_denied, true, true)) {
                 const bool vsync = (words >= 7u) ? ((arg(6) & abi::kPageFlipFlagVsync) != 0u) : true;
                 const uint32_t w = arg(4) ? arg(4) : src.width, h = arg(5) ? arg(5) : src.height;
+                if (dev->pipe_finish_present && (!src.raster_present || vsync) &&
+                    !dev->pipe_finish_present(dev)) return abi::kErrInval;
                 // around a smaller rectangle the screen stays as it is
                 const bool whole = !arg(2) && !arg(3) && w >= dst.width && h >= dst.height;
                 const bool tiled = src.color.tiling != 0;
