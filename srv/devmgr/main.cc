@@ -48,6 +48,8 @@ struct ModInfo {
     uint32_t rule_count = 0;
 };
 
+bool plain_name(const char* mod);
+
 struct Report : usr::Vec<char> {
     Report& operator<<(const char* t) { append(t, usr::cstr_len(t)); return *this; }
     Report& operator<<(char c) { push(c); return *this; }
@@ -237,7 +239,11 @@ void parse_modinfo(const char* data, size_t len, const char* fallback_name, bool
         const size_t vlen = elen - eq - 1;
 
         if (usr::str_eq(key, eq, "name")) {
-            copy_str(m.name, sizeof(m.name), val, vlen);
+            if (vlen >= sizeof(m.name)) m.name[0] = '\0';
+            else {
+                copy_str(m.name, sizeof(m.name), val, vlen);
+                if (!plain_name(m.name)) m.name[0] = '\0';
+            }
         } else if (usr::str_eq(key, eq, "role")) {
             copy_str(m.role, sizeof(m.role), val, vlen);
         } else if (usr::str_eq(key, eq, "auto")) {
@@ -297,6 +303,11 @@ void parse_modinfo(const char* data, size_t len, const char* fallback_name, bool
         }
     }
 
+    if (!plain_name(m.name)) {
+        (void)rules.resize(m.rule_begin);
+        m.rule_count = 0;
+        return;
+    }
     m.rule_count = static_cast<uint32_t>(rules.size()) - m.rule_begin;
     const size_t nlen = usr::cstr_len(m.name);
     m.is_drv = (nlen >= 4 && usr::str_eq(m.name + nlen - 4, 4, "-drv"));
@@ -486,6 +497,7 @@ int32_t bind_or_reap(abi::IoRing& ring, const char* bdf, const char* drv, int32_
 
 // The binary of mod in /ext2/drv or /drv, if there is one
 bool find_drv_file(abi::IoRing& ring, const char* mod, char (&path)[64], abi::StatInfo& st) {
+    if (!plain_name(mod)) return false;
     static constexpr const char* kDirs[2] = {"/ext2/drv/", "/drv/"};
     for (const char* dir : kDirs) {
         size_t p = usr::append_str(path, 0, dir);
@@ -538,6 +550,7 @@ size_t load_drv_elf_from_ext2(abi::IoRing& ring, const char* mod, uint64_t* out_
 // override_for: the client with kCapSuper that asked for this start, 0 for devmgr's own
 int32_t spawn_driver_proc(abi::IoRing& ring, const char* bdf_str, const char* mod, bool as_srv, uint32_t smode,
                           uint32_t caps = abi::kCapServer, uint32_t override_for = 0) {
+    if (!plain_name(mod)) return abi::kErrPerm;
     char args[16]{};
     if (bdf_str) {
         args[0] = 'p'; args[1] = 'c'; args[2] = 'i'; args[3] = '=';
