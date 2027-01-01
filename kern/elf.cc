@@ -70,6 +70,12 @@ hal::PhysAddr find_loaded_pa(const ElfLoadResult& res, hal::VirtAddr va, size_t*
         if (out_idx) *out_idx = last;
         return res.pages[last].pa + (va - page_va);
     }
+    if (res.pages_by_va) {
+        const size_t idx = res.pages.find_by_va(page_va);
+        if (idx == res.pages.size()) return 0;
+        if (out_idx) *out_idx = idx;
+        return res.pages[idx].pa + (va - page_va);
+    }
     for (size_t i = last; i > 0; --i) {
         const size_t idx = i - 1;
         if (res.pages[idx].va == page_va) {
@@ -239,7 +245,10 @@ bool load_segment(const hal::HalOps& ops,
                 res.no_mem = true;
                 return false;
             }
-            if (!res.pages.push(pmm, pa, static_cast<hal::VirtAddr>(page_va), static_cast<uint8_t>(page_flags))) {
+            const bool added = res.pages_by_va
+                ? res.pages.insert_by_va(pmm, pa, static_cast<hal::VirtAddr>(page_va), static_cast<uint8_t>(page_flags))
+                : res.pages.push(pmm, pa, static_cast<hal::VirtAddr>(page_va), static_cast<uint8_t>(page_flags));
+            if (!added) {
                 ops.aspace_map_page(aspace, static_cast<hal::VirtAddr>(page_va), 0, 0);
                 pmm.free_page(pa);
                 res.no_mem = true;
@@ -700,6 +709,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
                        hal::VirtAddr user_vbase,
                        hal::VirtAddr user_vsize) {
     ElfLoadResult res{};
+    res.pages_by_va = !ops.flat_memory;
     if (file.size() < 16 || !file.is_elf()) {
         return res;
     }

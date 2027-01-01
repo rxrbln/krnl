@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "kern/pmm.h"
+#include "kern/page_array.h"
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -111,10 +112,35 @@ void random_use(const char* name, const std::vector<hal::MemRegion>& regions, Ph
     std::printf("%s: %zu pages, %zu high\n", name, at_start, in_high);
 }
 
+void sorted_pages() {
+    void* low = std::aligned_alloc(Pmm::kPageSize, 16 * kMiB);
+    const uintptr_t old_direct_base = kern::PageHeap::direct_base;
+    kern::PageHeap::direct_base = reinterpret_cast<uintptr_t>(low);
+    static Pmm pmm;
+    auto region = hal::MemRegion{kMiB, 15 * kMiB, hal::kMemUsable, 0};
+    pmm.init(&region, 1, reinterpret_cast<uintptr_t>(low), 1, 0, 0);
+    kern::PageArray pages{};
+    constexpr hal::VirtAddr inserted[] = {0x4000, 0x1000, 0x3000, 0x2000};
+    for (size_t i = 0; i < 4; ++i) CHECK(pages.insert_by_va(pmm, 0x100000 + i * Pmm::kPageSize, inserted[i], 0));
+    CHECK(pages.size() == 4);
+    for (size_t i = 0; i < 4; ++i) {
+        const hal::VirtAddr va = (i + 1) * Pmm::kPageSize;
+        CHECK(pages[i].va == va);
+        CHECK(pages.find_by_va(va) == i);
+    }
+    CHECK(pages.find_by_va(0) == pages.size());
+    CHECK(pages.find_by_va(0x5000) == pages.size());
+    pages.clear(pmm);
+    kern::PageHeap::direct_base = old_direct_base;
+    std::free(low);
+    std::printf("sorted_pages: %s\n", g_failed ? "FAILED" : "PASS");
+}
+
 } // namespace
 
 int main() {
     auto ram = [](PhysAddr base, uint64_t size) { return hal::MemRegion{base, size, hal::kMemUsable, 0}; };
+    sorted_pages();
     random_use("direct map only", {ram(kMiB, 127 * kMiB)}, 0, 2);
     random_use("jz4780 1 GiB", {ram(8 * kMiB, 248 * kMiB), ram(0x30000000u, 768 * kMiB)}, 0x30000000u, 2);
     random_use("one region across the end", {ram(kMiB, 511 * kMiB)}, 256 * kMiB, 3);

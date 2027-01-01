@@ -1728,14 +1728,15 @@ struct DynamicElfStage {
 
     DynamicElfStage() { pages.init(); }
 
-    bool alloc_and_copy(hal::VirtAddr user_va, size_t len) {
-        if (len < 52) return false;
+    // kErrPerm: the program's memory cannot be read
+    int32_t alloc_and_copy(hal::VirtAddr user_va, size_t len) {
+        if (len < 52) return abi::kErrInval;
         const size_t count = (len - 1u) / kern::Pmm::kPageSize + 1u;
-        if (!g_pmm.can_spare(count) || !pages.reserve(g_pmm, count)) return false;
+        if (!g_pmm.can_spare(count) || !pages.reserve(g_pmm, count)) return abi::kErrNoMem;
         for (size_t at = 0; at < len; at += kern::Pmm::kPageSize) {
             // In flat memory the kernel reaches all pages, and has few of its own
             const hal::PhysAddr pa = g_pmm.alloc_page(g_hal->flat_memory ? kern::PageUse::kUser : kern::PageUse::kKernel);
-            if (pa == 0) return false;
+            if (pa == 0) return abi::kErrNoMem;
             pages.push(g_pmm, pa, 0, 0);
             void* const to = reinterpret_cast<void*>(kern::PageHeap::direct_base + static_cast<uintptr_t>(pa));
             const size_t n = len - at < kern::Pmm::kPageSize ? len - at : kern::Pmm::kPageSize;
@@ -1743,11 +1744,11 @@ struct DynamicElfStage {
             {
                 KernLockGuard guard;
                 Task* t = current_task();
-                if (!t || !fault_user_range(t, user_va + at, len - at, false)) return false;
+                if (!t || !fault_user_range(t, user_va + at, len - at, false)) return abi::kErrPerm;
             }
-            if (!copy_from_own(to, user_va + at, n)) return false;
+            if (!copy_from_own(to, user_va + at, n)) return abi::kErrPerm;
         }
-        return true;
+        return abi::kErrOk;
     }
 
     void release() { pages.free_all_and_clear(g_pmm); }
@@ -1955,12 +1956,10 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         name[0] = '\0';
     } else if (from_elf_buf) {
         kern_lock_release();
-        const bool staged = elf_stage.alloc_and_copy(static_cast<hal::VirtAddr>(sqe.addr), sqe.len);
+        const int32_t stage_rc = elf_stage.alloc_and_copy(static_cast<hal::VirtAddr>(sqe.addr), sqe.len);
         kern_lock_acquire();
         if (caller->ending) return abi::kErrReset;
-        if (!staged) {
-            return (sqe.len < 52) ? abi::kErrInval : abi::kErrNoMem;
-        }
+        if (stage_rc != abi::kErrOk) return stage_rc;
     } else {
         if (sqe.len == 0 || sqe.len >= 32) {
             return abi::kErrInval;
@@ -2936,12 +2935,10 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
         if (read_rc != abi::kErrOk) return read_rc;
     } else if (from_elf_buf) {
         kern_lock_release();
-        const bool staged = elf_stage.alloc_and_copy(static_cast<hal::VirtAddr>(sqe.addr), sqe.len);
+        const int32_t stage_rc = elf_stage.alloc_and_copy(static_cast<hal::VirtAddr>(sqe.addr), sqe.len);
         kern_lock_acquire();
         if (t->ending) return abi::kErrReset;
-        if (!staged) {
-            return (sqe.len < 52) ? abi::kErrInval : abi::kErrNoMem;
-        }
+        if (stage_rc != abi::kErrOk) return stage_rc;
         file = kern::ElfFile(elf_stage.pages, sqe.len);
     } else {
         if (sqe.len == 0 || sqe.len >= sizeof(name)) return abi::kErrInval;

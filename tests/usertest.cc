@@ -84,6 +84,20 @@ void check_ring_counter_validation() {
     munmap(base, 2 * page_size);
 }
 
+void check_elf_buffer_errors() {
+    static abi::IoRing ring;
+    usr::ring_init(ring);
+    uint8_t malformed[64]{};
+    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, 1, sizeof(malformed), abi::kSpawnElfBuf, 2);
+    check("spawn rejects an unreadable ELF buffer", usr::ring_call(ring, sp) == abi::kErrPerm);
+    sp.addr = reinterpret_cast<uintptr_t>(malformed);
+    check("spawn distinguishes malformed ELF contents", usr::ring_call(ring, sp) == abi::kErrInval);
+    sp.len = 16;
+    check("spawn rejects a short ELF buffer", usr::ring_call(ring, sp) == abi::kErrInval);
+    abi::Sqe ex = usr::make_sqe(abi::OpCode::kExec, 0, 1, sizeof(malformed), abi::kSpawnElfBuf, 3);
+    check("exec rejects an unreadable ELF buffer", usr::ring_call(ring, ex) == abi::kErrPerm);
+}
+
 // Whether the status of pid shows the wait fields of a blocked task
 bool shows_wait(pid_t pid) {
     char path[32], text[512];
@@ -572,6 +586,11 @@ extern "C" int main(int argc, char** argv) {
         if (!g_failed) puts("usertest: OK");
         return g_failed != 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "elfbad")) {
+        check_elf_buffer_errors();
+        if (!g_failed) puts("usertest: OK");
+        return g_failed != 0;
+    }
     if (argc != 3 || getuid() == 0) return puts("usage, not as root: usertest <file with mode 0222> <readable file>"), 1;
     static abi::IoRing ring;
     usr::ring_init(ring);
@@ -594,6 +613,7 @@ extern "C" int main(int argc, char** argv) {
     check_openat_rename("/tmp");
     check_openat_rename(access("/ext2/tmp", F_OK) == 0 ? "/ext2/tmp" : "/var/tmp");
     check_ring_counter_validation();
+    check_elf_buffer_errors();
 
     const gid_t group = 0;
     check("uid 0 again", setuid(0) != 0 && getuid() != 0);

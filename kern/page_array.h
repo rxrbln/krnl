@@ -104,6 +104,28 @@ public:
         return true;
     }
 
+    bool insert_by_va(Pmm& pmm, hal::PhysAddr pa, hal::VirtAddr va, uint8_t flags) {
+        if (count_ >= cap_ && !reserve(pmm, count_ + 1u)) return false;
+        size_t at = count_;
+        while (at > 0 && data_[at - 1].va > va) {
+            data_[at] = data_[at - 1];
+            --at;
+        }
+        data_[at] = PageEntry{pa, va, flags, 0};
+        ++count_;
+        return true;
+    }
+
+    size_t find_by_va(hal::VirtAddr va) const {
+        size_t lo = 0, hi = count_;
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2;
+            if (data_[mid].va < va) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo < count_ && data_[lo].va == va ? lo : count_;
+    }
+
     void pop() {
         if (count_ > 0) --count_;
     }
