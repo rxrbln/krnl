@@ -5,6 +5,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <algorithm>
 #include <vector>
 
 namespace vrtl {
@@ -24,6 +25,14 @@ struct MovieOverlay {
         }
     };
     std::vector<Pixel> pixels;
+
+    void invalidate(int width, int height, int x, int y, int w, int h) {
+        if (pixels.size() != static_cast<unsigned>(width * height)) return;
+        const int right = std::min(width, x + w), bottom = std::min(height, y + h);
+        for (int row = std::max(0, y); row < bottom; ++row)
+            for (int col = std::max(0, x); col < right; ++col)
+                pixels[row * width + col].painted = false;
+    }
 };
 
 } // namespace vrtl

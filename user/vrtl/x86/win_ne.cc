@@ -1872,12 +1872,100 @@ void Win::Win16MenuItem::blit(uint32_t* dst, int stride, int w, int h, bool sele
         std::copy_n(image.data()+i*width, std::min<int>(width, w), dst+i*stride);
 }
 
+// Win16 windows share the desktop bitmap. Preserve source offsets when
+// splitting a blit around higher windows and WS_CLIPSIBLINGS siblings.
+template<class Draw>
+void Win::win16_draw_visible(uint32_t hwnd, int x, int y, int w, int h, Draw draw, bool clip_children) {
+    if (w <= 0 || h <= 0) return;
+    const auto* obj = get_handle(hwnd, HandleKind::kWindow);
+    const auto* win = obj ? obj->wnd.get() : nullptr;
+    struct Rect { int l, t, r, b; };
+    std::vector<Rect> pieces;
+    auto subtract = [&](int l, int t, int width, int height) {
+        const int r = l + width, b = t + height;
+        if (l >= w || t >= h || r <= 0 || b <= 0 || l >= r || t >= b) return true;
+        if (l <= 0 && t <= 0 && r >= w && b >= h) return false;
+        if (pieces.empty()) pieces.push_back({0, 0, w, h});
+        for (size_t i = pieces.size(); i-- > 0;) {
+            const auto p = pieces[i];
+            if (p.r <= l || p.b <= t || p.l >= r || p.t >= b) continue;
+            pieces[i] = pieces.back();
+            pieces.pop_back();
+            if (p.t < t) pieces.push_back({p.l, p.t, p.r, t});
+            if (p.b > b) pieces.push_back({p.l, b, p.r, p.b});
+            if (p.l < l) pieces.push_back({p.l, std::max(p.t, t), l, std::min(p.b, b)});
+            if (p.r > r) pieces.push_back({r, std::max(p.t, t), p.r, std::min(p.b, b)});
+        }
+        return !pieces.empty();
+    };
+
+    // An owned popup is a top-level window. Its owner is not a parent
+    // for coordinate conversion, and the popup clips the whole subtree.
+    if (win && _win16_activation_order.size() > 1) {
+        uint32_t root = hwnd;
+        const auto* ancestor = win;
+        for (unsigned depth = 0; depth < 32 && (ancestor->style & 0x40000000u); ++depth) {
+            const auto* parent = get_handle(ancestor->parent, HandleKind::kWindow);
+            if (!parent || !parent->wnd) break;
+            root = ancestor->parent;
+            ancestor = parent->wnd.get();
+        }
+        const auto& order = _win16_activation_order;
+        auto it = std::find(order.begin(), order.end(), root);
+        if (it != order.end() && ++it != order.end()) {
+            int32_t ox, oy;
+            wnd_screen_origin(hwnd, ox, oy);
+            for (; it != order.end(); ++it) {
+                const auto* above = get_handle(*it, HandleKind::kWindow);
+                if (!above || !above->wnd || !above->wnd->visible) continue;
+                const auto& top = *above->wnd;
+                if (top.style & (0x40000000u | 0x20000000u)) continue; // child or minimized
+                if (!subtract(top.x - ox - x, top.y - oy - y, top.w, top.h)) return;
+            }
+        }
+    }
+
+    // WS_CLIPCHILDREN keeps parent paints out of visible child windows.
+    // Child coordinates are relative to the same client origin as x and y.
+    if (clip_children && win && (win->style & 0x02000000u)) {
+        for (auto c : win->children) {
+            const auto* child = get_handle(c, HandleKind::kWindow);
+            if (!child || !child->wnd) continue;
+            const auto& other = *child->wnd;
+            if (!other.visible || other.parent != hwnd || !(other.style & 0x40000000u)) continue;
+            if (!subtract(other.x - x, other.y - y, other.w, other.h)) return;
+        }
+    }
+
+    const auto* parent = win && (win->style & 0x04000000u) ? get_handle(win->parent, HandleKind::kWindow) : nullptr;
+    if (parent && parent->wnd) {
+        bool above = false;
+        for (auto c : parent->wnd->children) {
+            if (c == hwnd) { above = true; continue; }
+            if (!above) continue;
+            const auto* sibling = get_handle(c, HandleKind::kWindow);
+            if (!sibling || !sibling->wnd) continue;
+            const auto& other = *sibling->wnd;
+            if (!other.visible || other.parent != win->parent || !(other.style & 0x40000000u)) continue;
+            if (!subtract(other.x - win->x - x, other.y - win->y - y, other.w, other.h)) return;
+        }
+    }
+    if (pieces.empty()) draw(0, 0, w, h);
+    for (auto p : pieces) draw(p.l, p.t, p.r - p.l, p.b - p.t);
+}
+
 bool Win::win16_menu_bar(Machine& machine, abi::x86::VmRegs& regs, uint16_t hwnd, bool click, int mx, int my, bool ready) {
     auto* ho = get_handle(hwnd, HandleKind::kWindow);
     if (!ho || !ho->wnd) return false;
     auto& wnd = *ho->wnd;
     auto it = _win16_menus.find(wnd.win16_menu);
     if (it == _win16_menus.end() || !wnd.visible) return false;
+    if (!click) {
+        bool visible = false;
+        win16_draw_visible(hwnd, 0, -wnd.menu_height(), wnd.w, 22,
+                           [&](int, int, int, int) { visible = true; });
+        if (!visible) return false;
+    }
     if (!ready && !click) {
         for (const auto& item : it->second) {
             if (!(item.flags & 0x100)) continue;
@@ -2772,51 +2860,6 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             return true;
         }
         return false;
-    };
-
-    // Windows with WS_CLIPSIBLINGS share the desktop bitmap. Subtract visible
-    // siblings above the destination, preserving the source offset of each piece.
-    auto blit_visible = [&](uint32_t hwnd, int x, int y, int w, int h, auto draw) {
-        if (w <= 0 || h <= 0) return;
-        const auto* obj = get_handle(hwnd, HandleKind::kWindow);
-        const auto* win = obj ? obj->wnd.get() : nullptr;
-        const auto* parent = win && (win->style & 0x04000000u) ? get_handle(win->parent, HandleKind::kWindow) : nullptr;
-        if (!parent || !parent->wnd) {
-            draw(0, 0, w, h);
-            return;
-        }
-        struct Rect { int l, t, r, b; };
-        std::vector<Rect> pieces;
-        bool above = false;
-        for (auto c : parent->wnd->children) {
-            if (c == hwnd) {
-                above = true;
-                continue;
-            }
-            if (!above) continue;
-            const auto* sibling = get_handle(c, HandleKind::kWindow);
-            if (!sibling || !sibling->wnd) continue;
-            const auto& other = *sibling->wnd;
-            if (!other.visible || other.parent != win->parent || !(other.style & 0x40000000u)) continue;
-            const int l = other.x - win->x - x, t = other.y - win->y - y;
-            const int r = l + other.w, b = t + other.h;
-            if (l >= w || t >= h || r <= 0 || b <= 0 || l >= r || t >= b) continue;
-            if (l <= 0 && t <= 0 && r >= w && b >= h) return;
-            if (pieces.empty()) pieces.push_back({0, 0, w, h});
-            for (size_t i = pieces.size(); i-- > 0;) {
-                const auto p = pieces[i];
-                if (p.r <= l || p.b <= t || p.l >= r || p.t >= b) continue;
-                pieces[i] = pieces.back();
-                pieces.pop_back();
-                if (p.t < t) pieces.push_back({p.l, p.t, p.r, t});
-                if (p.b > b) pieces.push_back({p.l, b, p.r, p.b});
-                if (p.l < l) pieces.push_back({p.l, std::max(p.t, t), l, std::min(p.b, b)});
-                if (p.r > r) pieces.push_back({r, std::max(p.t, t), p.r, std::min(p.b, b)});
-            }
-            if (pieces.empty()) return;
-        }
-        if (pieces.empty()) draw(0, 0, w, h);
-        for (auto p : pieces) draw(p.l, p.t, p.r - p.l, p.b - p.t);
     };
 
     if (tk.mod == "fault") {
@@ -4033,7 +4076,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             if (sbmp && sbmp->dib && !dbmp && w > 0 && h > 0) {
                 int32_t ox, oy;
                 wnd_screen_origin(ddc ? ddc->aux0 : 0, ox, oy);
-                blit_visible(ddc ? ddc->aux0 : 0, dx, dy, w, h, [&](int x, int y, int width, int height) {
+                win16_draw_visible(ddc ? ddc->aux0 : 0, dx, dy, w, h, [&](int x, int y, int width, int height) {
                     present_gdi_bitmap(*sbmp->dib, dx + ox + x, dy + oy + y, width, height, sx + x, sy + y, rop,
                                        ddc ? ddc->text_color : 0u, ddc ? ddc->bk_color : 0x00FFFFFFu);
                     if (rop == 0x00cc0020u)
@@ -5468,12 +5511,20 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             const int16_t x = a.s16(), y = a.s16(), w = a.s16(), h = a.s16();
             const uint16_t repaint = a.u16();
             if (HandleObj* wo = get_handle(hwnd, HandleKind::kWindow); wo && wo->wnd) {
+                const auto old_w = wo->wnd->w, old_h = wo->wnd->h;
                 wo->wnd->x = x; wo->wnd->y = y;
                 if (w > 0) wo->wnd->w = w;
                 if (h > 0) wo->wnd->h = h;
                 if (repaint) {
                     WinMsg pm; pm.hwnd = hwnd; pm.msg = 0x000Fu;
                     push_msg(pm);
+                }
+                // Applications may use the resized backing store as soon as MoveWindow returns.
+                const auto& win = *wo->wnd;
+                if ((win.w != old_w || win.h != old_h) && win.wndproc && win.wndproc != _win16_def_wndproc) {
+                    const uint32_t size = (uint32_t(win.h - win.menu_height()) << 16) | uint16_t(win.w);
+                    set_ret(1);
+                    win16_invoke_wndproc(regs, win.wndproc, hwnd, 5 /* WM_SIZE */, 0, size, true);
                 }
             }
             ret = 1u;
@@ -5599,10 +5650,20 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                         std::fill(scan + left, scan + right, color);
                     }
                 };
-                for (int y = std::max(0, t); y < std::min(height, b) && l < r; ++y) {
-                    if (tk.ord == 81 || y == t || y == b - 1) fill(y, l, r);
-                    else { fill(y, l, l + 1); fill(y, r - 1, r); }
-                }
+                auto draw = [&](int x, int y, int w, int h) {
+                    const int left = l + x, right = left + w;
+                    for (int j = std::max(0, t + y); j < std::min(height, t + y + h); ++j) {
+                        if (tk.ord == 81 || j == t || j == b - 1) fill(j, left, right);
+                        else {
+                            // Clipping a frame must not introduce new edges.
+                            if (left == l) fill(j, l, l + 1);
+                            if (right == r) fill(j, r - 1, r);
+                        }
+                    }
+                };
+                if (d) {
+                    if (l < r) draw(0, 0, r - l, b - t);
+                } else win16_draw_visible(dc->aux0, l - ox, t - oy, r - l, b - t, draw);
                 ret = 1;
                 break;
             }
@@ -6421,15 +6482,31 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                     // A codec may negotiate an enlarged output while the guest keeps its
                     // original WinG allocation. Apply that scale at the final full-frame blit.
                     const auto& surface = *bitmap->dib;
+                    if (target && target->wnd && surface.movie_overlay && dx == sx && dy == sy && w == sw && h == sh)
+                        target->wnd->win16_overlay_bitmap = dc->aux1;
                     if (tk.ord == 9 && target && target->wnd && !dx && !dy && !sx && !sy &&
                         surface.movie_width && surface.movie_height && sw == int(surface.width) && sh == int(surface.height) &&
                         target->wnd->w == int(surface.movie_width) && target->wnd->h == int(surface.movie_height)) {
                         present_gdi_bitmap_stretch(surface, ox, oy, target->wnd->w, target->wnd->h, 0, 0, sw, sh);
                     } else if (w == sw && h == sh)
-                        blit_visible(destdc->aux0, dx, dy, w, h, [&](int x, int y, int width, int height) {
+                        win16_draw_visible(destdc->aux0, dx, dy, w, h, [&](int x, int y, int width, int height) {
                             present_gdi_bitmap(*bitmap->dib, dx + ox + x, dy + oy + y, width, height, sx + x, sy + y);
+                            // A parent repaint replaces even pixels that happen to match the
+                            // previous movie frame. Recapture those pixels on the next blit.
+                            if (target && target->wnd) {
+                                for (auto child : target->wnd->children) {
+                                    const auto* c = get_handle(child, HandleKind::kWindow);
+                                    if (!c || !c->wnd || !c->wnd->win16_overlay_bitmap || !c->wnd->visible ||
+                                        c->wnd->parent != destdc->aux0 || !(c->wnd->style & 0x40000000u)) continue;
+                                    const auto* obj = get_handle(c->wnd->win16_overlay_bitmap, HandleKind::kBitmap);
+                                    if (!obj || !obj->dib || !obj->dib->movie_overlay) continue;
+                                    auto& b = *obj->dib;
+                                    b.movie_overlay->invalidate(b.width, b.height, dx + x - c->wnd->x,
+                                                                dy + y - c->wnd->y, width, height);
+                                }
+                            }
                             track_indices(surface, dx + ox + x, dy + oy + y, width, height, sx + x, sy + y, width, height);
-                        });
+                        }, false); // WinG refreshes movie backdrops and repaints controls below.
                     else {
                         present_gdi_bitmap_stretch(*bitmap->dib, dx + ox, dy + oy, w, h, sx, sy, sw, sh);
                         track_indices(surface, dx + ox, dy + oy, w, h, sx, sy, sw, sh);
