@@ -583,7 +583,7 @@ inline const char* filter_mask_vs_glsl() {
         "void main() {\n"
         "    vec2 uv = vec2(gl_VertexID == 1 ? 2.0 : 0.0, gl_VertexID == 2 ? 2.0 : 0.0);\n"
         "    v_uv = u_src_rect.xy + uv * u_src_rect.zw;\n"
-        "    v_mask_uv = uv * u_clip_size.zw;\n"
+        "    v_mask_uv = uv;\n"
         "    gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);\n"
         "}\n";
 }
@@ -617,30 +617,13 @@ inline const char* filter_mask_fs_glsl(FilterKind kind) {
         "}\n";
 }
 
-// Computes compact repeat-friendly mask dimensions aligned to 32px linear GPU strides.
-inline void filter_mask_dims(FilterKind kind, uint32_t src_w, uint32_t dst_w, uint32_t dst_h,
+// Computes mask texture dimensions. Uses full dst_w x dst_h with CLAMP_TO_EDGE (32 x dst_h
+// for Mono, which is uniform along X) so non-POT linear/stride textures never require hardware
+// REPEAT (unsupported on ES 2.0 / PowerVR SGX535 linear textures) and keep exact 1:1 alignment.
+inline void filter_mask_dims(FilterKind kind, uint32_t /*src_w*/, uint32_t dst_w, uint32_t dst_h,
                              uint32_t& out_w, uint32_t& out_h) {
     out_h = dst_h ? dst_h : 1u;
-    if (kind == FilterKind::Mono) {
-        out_w = 32u;
-        return;
-    }
-    if (kind == FilterKind::Lcd) {
-        if (src_w && dst_w >= src_w && (dst_w % src_w) == 0u) {
-            const uint32_t sx = dst_w / src_w;
-            const uint32_t per = (sx % 3u == 0u) ? sx : (sx * 3u);
-            auto gcd = [](uint32_t a, uint32_t b) { while (b) { uint32_t t = a % b; a = b; b = t; } return a; };
-            const uint32_t lcm32 = (per / gcd(per, 32u)) * 32u;
-            if (lcm32 >= 32u && lcm32 <= 256u && lcm32 <= dst_w) {
-                out_w = lcm32;
-                return;
-            }
-        }
-        out_w = dst_w ? dst_w : 32u;
-        return;
-    }
-    // Crt, SlotMask, Scanlines: 96 is divisible by 3 (RGB triad), 6 (slotmask pair), and 32 (GPU linear align).
-    out_w = 96u;
+    out_w = (kind == FilterKind::Mono) ? 32u : (dst_w ? dst_w : 32u);
 }
 
 // Builds a static BGRA8888 mask texture (channels encoded at 0.5x so shader computes c * m * 2.0).

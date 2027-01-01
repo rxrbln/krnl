@@ -569,8 +569,6 @@ public:
                                              clip_x, clip_y, clip_w, clip_h, dst_x, dst_y, src_w, src_h);
         if (use_mask_) {
             if (!ensure_mask(drm, src_w, src_h, dst_w, dst_h)) return false;
-            fp.tex_w = static_cast<float>(dst_w) / static_cast<float>(mask_w_);
-            fp.tex_h = static_cast<float>(dst_h) / static_cast<float>(mask_h_);
         } else if (!spec_.has_params && (spec_.kind == FilterKind::CustomGlsl || spec_.kind == FilterKind::CustomSpirv)) {
             fp.p3 = static_cast<float>(frame_index);
         }
@@ -619,8 +617,8 @@ public:
             drm.end();
         }
         put_cb(0u, 0u, fp);
+        put_cb(0u, 1u, fp);
         if (!use_mask_) {
-            put_cb(0u, 1u, fp);
             put_cb(1u, 0u, fp);
             put_cb(1u, 1u, fp);
         }
@@ -634,10 +632,9 @@ public:
             drm.put(1u, 1u, mask_tex_, static_cast<uint32_t>(abi::PipeTexTarget::k2D), swz, 0u, 0u);
             drm.end();
             const uint32_t near = static_cast<uint32_t>(abi::PipeFilter::kNearest);
-            const uint32_t wrap_x = static_cast<uint32_t>(mask_w_ < dst_w ? abi::PipeWrap::kRepeat : abi::PipeWrap::kClampToEdge);
-            const uint32_t wrap_y = static_cast<uint32_t>(abi::PipeWrap::kClampToEdge);
+            const uint32_t clamp = static_cast<uint32_t>(abi::PipeWrap::kClampToEdge);
             drm.begin(abi::GpuCmdOp::kPipeSetSampler);
-            drm.put(1u, 1u, wrap_x, wrap_y, wrap_y, near, near, static_cast<uint32_t>(abi::PipeMipFilter::kNone),
+            drm.put(1u, 1u, clamp, clamp, clamp, near, near, static_cast<uint32_t>(abi::PipeMipFilter::kNone),
                     f32(0.0f), f32(0.0f), f32(0.0f), 1u, abi::kPipeNone,
                     f32(0.0f), f32(0.0f), f32(0.0f), f32(1.0f));
             drm.end();
@@ -657,6 +654,8 @@ private:
         uint32_t mw = 0u, mh = 0u;
         filter_mask_dims(spec_.kind, src_w, dst_w, dst_h, mw, mh);
         if (!mw || !mh) return false;
+        // Flush any queued source uploads before issuing kGemClose/kGemCreate on the shared DRM SHM buffer.
+        if (drm.submit() != 0) return false;
         if (!mask_tex_ || mask_w_ != mw || mask_h_ != mh) {
             if (mask_tex_) { drm.destroy(mask_tex_); mask_tex_ = 0; }
             abi::DrmReq q{};
@@ -689,6 +688,7 @@ private:
     }
     bool ensure_cs_dst(usr::Drm2d& drm, uint32_t w, uint32_t h) {
         if (cs_dst_tex_ && cs_dst_w_ == w && cs_dst_h_ == h) return true;
+        if (drm.submit() != 0) return false;
         if (cs_dst_tex_) { drm.destroy(cs_dst_tex_); cs_dst_tex_ = 0; }
         abi::DrmReq q{};
         q.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
