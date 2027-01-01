@@ -10,7 +10,9 @@ $(O)/pixel_gen.h: $(O)/glsl2span $(GLSL)
 	$(O)/glsl2span $@.new $(GLSL) && mv $@.new $@
 $(O)/glsl2span: $(OBJ)
 	$(HOSTCXX) -o $@ $(OBJ)
-$(O)/%.o: %.cc
+# Objects of another compiler do not stay
+$(shell mkdir -p $(O); echo '$(HOSTCXX) $(HOSTOPT)' | cmp -s - $(O)/.hostcxx || echo '$(HOSTCXX) $(HOSTOPT)' > $(O)/.hostcxx)
+$(O)/%.o: %.cc $(O)/.hostcxx
 	@mkdir -p $(@D)
 	$(HOSTCXX) -std=c++20 $(HOSTOPT) -ffp-contract=off -fno-rtti -Iinclude -Iuser -Igpu -MMD -MP -c $< -o $@
 -include $(OBJ:.o=.d)
