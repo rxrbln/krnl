@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 namespace gfx {
@@ -97,56 +98,72 @@ bool apply(const Effect& e, const Surface& in, const Surface& in2, const Surface
 
 bool apply(const Surface& picture, const Effect* effects, size_t n, Steps* steps, size_t max_bytes) {
     if (picture.w <= 0 || picture.h <= 0 || !picture.pixels || picture.format == Format::A8 || n == 0) return false;
-    if (picture.pitch < static_cast<size_t>(picture.w) * pixel_bytes(picture.format)) return false;
-    const bool bytes = picture.format == Format::Rgba8;
-    const size_t count = static_cast<size_t>(picture.w) * static_cast<size_t>(picture.h) * 4u, row = static_cast<size_t>(picture.w) * 4u;
-    // Which step needs a result last; results[0] is the source
-    std::vector<size_t> last(n + 1, 0);
+    if (picture.pitch < static_cast<size_t>(picture.w) * pixel_bytes(picture.format) || (picture.format == Format::RgbaF && picture.pitch % sizeof(float) != 0)) return false;
+    constexpr size_t kNone = ~size_t{0};
+    // Which step needs a result last; [0] is the source. Backwards, so that steps nobody needs do not count.
+    std::vector<size_t> last(n + 1, kNone);
+    last[n] = n;
     for (size_t i = n; i-- > 0;)
         for (int k = 0; k < effects[i].inputs(); ++k) {
             const int at = effects[i].input(k, i);
             if (at == Effect::kBefore) return false;
             size_t& l = last[static_cast<size_t>(at + 1)];
-            if (i + 1 == n || last[i + 1] != 0) l = std::max(l, i);
+            if (last[i + 1] != kNone && l == kNone) l = i;
         }
-    std::vector<std::vector<float>> results(n + 1), spare;
-    size_t left = max_bytes / (count * sizeof(float)); // pictures
-    const auto make = [&](std::vector<float>& v) {
-        if (!spare.empty()) v = std::move(spare.back()), spare.pop_back();
-        else if (left == 0) return false;
-        else --left;
-        v.resize(count);
-        return true;
-    };
-    const auto view = [&](std::vector<float>& v) { return Surface::memory(v.data(), picture.w, picture.h, Format::RgbaF); };
-    if (!make(results[0])) return false;
-    for (int y = 0; y < picture.h; ++y) {
+    // Places for the results, place 0 is the one of the source
+    std::vector<size_t> place(n + 1, 0), spare;
+    size_t places = 1;
+    for (size_t i = 0; i < n; ++i) {
+        const Effect& e = effects[i];
+        const int takes = e.inputs();
+        if (e.kind == Effect::Kind::Caller && !steps) return false;
+        if (last[i + 1] == kNone) continue;
+        size_t ended[2], count = 0; // places of inputs that nobody needs after this
+        for (int k = 0; k < takes; ++k) {
+            const size_t at = static_cast<size_t>(e.input(k, i) + 1);
+            if (last[at] == i && (k == 0 || e.input(0, i) != e.input(1, i))) ended[count++] = place[at];
+        }
+        const bool over = count > 0 && e.kind != Effect::Kind::Caller;
+        if (i == 0 && last[0] == kNone) spare.push_back(0);
+        if (over) place[i + 1] = ended[--count];
+        else if (!spare.empty()) place[i + 1] = spare.back(), spare.pop_back();
+        else place[i + 1] = places++;
+        spare.insert(spare.end(), ended, ended + count);
+    }
+    const size_t row = static_cast<size_t>(picture.w) * 4u, size = row * static_cast<size_t>(picture.h);
+    if (places > max_bytes / (size * sizeof(float))) return false;
+
+    const bool bytes = picture.format == Format::Rgba8;
+    std::vector<std::unique_ptr<float[]>> own(places);
+    std::vector<Surface> at(places, picture);
+    for (size_t i = bytes ? 0 : 1; i < places; ++i) {
+        own[i].reset(new float[size]);
+        at[i] = Surface::memory(own[i].get(), picture.w, picture.h, Format::RgbaF);
+    }
+    if (bytes) for (int y = 0; y < picture.h; ++y) {
         const uint8_t* from = static_cast<const uint8_t*>(picture.pixels) + static_cast<size_t>(y) * picture.pitch;
-        float* to = results[0].data() + static_cast<size_t>(y) * row;
-        if (bytes) for (size_t i = 0; i < row; ++i) to[i] = static_cast<float>(from[i]) * (1.0f / 255.0f);
-        else std::memcpy(to, from, row * sizeof(float));
+        float* to = line(at[0], y);
+        for (size_t i = 0; i < row; ++i) to[i] = static_cast<float>(from[i]) * (1.0f / 255.0f);
     }
     for (size_t i = 0; i < n; ++i) {
-        if (i + 1 < n && last[i + 1] == 0) continue; // nobody needs it
+        if (last[i + 1] == kNone) continue;
         const Effect& e = effects[i];
-        const size_t a = e.inputs() > 0 ? static_cast<size_t>(e.input(0, i) + 1) : 0, b = e.inputs() > 1 ? static_cast<size_t>(e.input(1, i) + 1) : 0;
-        std::vector<float>& out = results[i + 1];
-        const bool call = e.kind == Effect::Kind::Caller;
-        const bool over = !call && e.inputs() > 0 && last[a] == i && (e.inputs() < 2 || a != b); // nobody needs the input after this
-        if (!over && !make(out)) return false;
-        const Surface to = over ? view(results[a]) : view(out);
-        const Surface in = e.inputs() > 0 ? view(results[a]) : to, in2 = e.inputs() > 1 ? view(results[b]) : to;
-        if (call ? !steps || !steps->draw(i, in, in2, to) : !apply(e, in, in2, to)) return false;
-        if (call) cut(e, to);
-        if (over) out = std::move(results[a]), results[a].clear();
-        for (const size_t r : {a, b})
-            if (e.inputs() > (r == a ? 0 : 1) && last[r] == i && !results[r].empty()) spare.push_back(std::move(results[r])), results[r].clear();
+        const Surface& out = at[place[i + 1]];
+        const Surface& in = e.inputs() > 0 ? at[place[static_cast<size_t>(e.input(0, i) + 1)]] : out;
+        const Surface& in2 = e.inputs() > 1 ? at[place[static_cast<size_t>(e.input(1, i) + 1)]] : out;
+        if (e.kind == Effect::Kind::Caller) {
+            if (!steps->draw(i, in, in2, out)) return false;
+            cut(e, out);
+        } else if (!apply(e, in, in2, out)) {
+            return false;
+        }
     }
-    for (int y = 0; y < picture.h; ++y) {
+    const Surface& result = at[place[n]];
+    if (!bytes) copy(result, picture);
+    else for (int y = 0; y < picture.h; ++y) {
         uint8_t* to = static_cast<uint8_t*>(picture.pixels) + static_cast<size_t>(y) * picture.pitch;
-        const float* from = results[n].data() + static_cast<size_t>(y) * row;
-        if (bytes) for (size_t i = 0; i < row; ++i) to[i] = static_cast<uint8_t>(std::clamp(from[i], 0.0f, 1.0f) * 255.0f + 0.5f);
-        else std::memcpy(to, from, row * sizeof(float));
+        const float* from = line(result, y);
+        for (size_t i = 0; i < row; ++i) to[i] = static_cast<uint8_t>(std::clamp(from[i], 0.0f, 1.0f) * 255.0f + 0.5f);
     }
     return true;
 }

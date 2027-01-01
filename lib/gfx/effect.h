@@ -92,7 +92,8 @@ public:
 };
 
 // All steps on a picture of RGBA in memory, in place. What they move out of it is lost for the steps after them.
-// False, and the picture stays as it was, if more than `max_bytes` of results are needed at once.
+// False, and the picture stays as it was, if more than `max_bytes` of results are needed at once. It is undefined if a step
+// of the caller fails.
 bool apply(const Surface& picture, const Effect* effects, size_t n, Steps* steps = nullptr, size_t max_bytes = ~size_t{0});
 
 } // namespace gfx
