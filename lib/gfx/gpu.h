@@ -47,6 +47,10 @@ struct Caps {
     int  blur_error = -1;     // the largest difference in it, of 255
 };
 
+// Milliseconds that effects may take in C++ before a caller should start a Gpu: making and trying the programs takes about as
+// long, so a few small pictures do not pay for it. A guess, gfx_bench prints the time of a start to set it by.
+inline constexpr double kStartMs = 50.0;
+
 struct Limits {
     size_t   scratch_bytes = size_t{96} << 20; // of all textures that the library makes
     size_t   programs = 32;

@@ -56,6 +56,7 @@ void bench(const GlTable& gl, void (*finish)()) {
         if (&w == ways) std::printf("  %s\n  OpenGL %s, textures up to %d\n", c.renderer.c_str(), c.version.c_str(), c.max_side);
         std::printf("  passes with %s: %s, test picture off by %d of 255, %.1f ms to start%s%s\n", c.half_float == w.half ? w.name : "floats are not there,", c.blur ? "used" : "NOT used",
                     c.blur_error, now_ms() - at, w.gpu->error().empty() ? "" : ", ", w.gpu->error().c_str());
+        if (c.blur) std::printf("    gfx::kStartMs is %.0f: set it to about the time of a start on real cards\n", kStartMs);
         if (!c.blur || c.half_float != w.half) w.gpu->release_all(), w.gpu.reset();
     }
     if (!ways[0].gpu && !ways[1].gpu) return;
