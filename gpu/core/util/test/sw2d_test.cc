@@ -43,6 +43,17 @@ int main() {
     sw2d::Quad q;
     q.w = kW, q.h = kH;
     for (sw2d::Axis* a : {q.s, q.m}) a[0].u0 = a[1].u0 = 0.5, a[0].hi = kW, a[1].hi = kH;
+    // Transparent Over must preserve even the low two bits of a 10-bit channel.
+    for (const Fmt2d fmt : {Fmt2d::kXrgb2101010, Fmt2d::kArgb2101010}) {
+        uint8_t original[sizeof(dst)];
+        memset(original, 1, sizeof(original));
+        memcpy(dst, original, sizeof(dst));
+        sw2d::Paint p;
+        p.op = CompOp::kOver;
+        p.color = 0;
+        const bool ok = sw2d::composite(surf(dst, fmt), p, {}, {}, &q, 1);
+        check(ok && !memcmp(dst, original, sizeof(dst)), "10-bit Over", static_cast<uint32_t>(p.op), fmt, Fmt2d::kNative, false);
+    }
     // Drawing an opaque cell alone can skip destination reads. A translucent
     // neighbour forces the whole batch through Over. Both must agree.
     for (const Fmt2d mask : {Fmt2d::kA1, Fmt2d::kA8}) {
