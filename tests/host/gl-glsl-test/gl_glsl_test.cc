@@ -10484,6 +10484,44 @@ void test_compressed_cmds() {
 // The inline array and small SHM windows retain the original command limit.
 void test_stream_window() {
     GlContext& g = ctx();
+    // A copied private window can use two command windows independently
+    // of mailbox support. A window manager still needs a finished frame.
+    const bool covers = g.covers, wm = g.wm_active, db = g.double_buf;
+    const auto spare = g.spare_bo, saved_caps = g.caps;
+    g.covers = g.wm_active = false;
+    g.double_buf = true;
+    g.spare_bo = 0;
+    g.caps |= abi::kDrmCapPrivateWindow;
+    CHECK(private_window(g) == has_glsl(g));
+    const auto old_bytes = g.shm_bytes;
+    const auto old_pending = g.cs_pending;
+    g.cs_pending = false;
+    g.shm_bytes = kStreamWindow - 1;
+    CHECK(cs_capacity(g) == kGlCsBytes);
+    g.shm_bytes = kStreamWindow;
+    CHECK(cs_capacity(g) == (has_glsl(g) && g.shm_buf ? kStreamWindow - 128u : kGlCsBytes));
+    g.wm_active = true;
+    CHECK(cs_capacity(g) == kGlCsBytes);
+    g.shm_bytes = old_bytes;
+    g.cs_pending = old_pending;
+    CHECK(!private_window(g));
+    g.wm_active = false;
+    g.covers = true;
+    CHECK(!private_window(g));
+    g.covers = false;
+    g.double_buf = false;
+    CHECK(!private_window(g));
+    g.double_buf = true;
+    g.spare_bo = 1;
+    CHECK(!private_window(g));
+    g.spare_bo = 0;
+    g.caps &= ~abi::kDrmCapPrivateWindow;
+    CHECK(!private_window(g));
+    g.caps = saved_caps;
+    g.spare_bo = spare;
+    g.covers = covers;
+    g.wm_active = wm;
+    g.double_buf = db;
     const auto caps = g.caps;
     const bool pending = g.cs_pending, core = g.core;
     const auto size = g.shm_bytes;

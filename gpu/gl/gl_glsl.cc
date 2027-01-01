@@ -1514,6 +1514,8 @@ uint32_t mirror(uint32_t id, size_t at, size_t n) {
 }
 
 
+static constexpr uint32_t kSharedStreamBytes = 16u << 20;
+
 static bool allocate_stream(GlslState* st, uint32_t sz, bool shared_only) {
     uint32_t h = 0, shm_id = 0;
     uint8_t* cpu = nullptr;
@@ -1540,15 +1542,27 @@ static bool allocate_stream(GlslState* st, uint32_t sz, bool shared_only) {
         shm_buf_unmap(st->stream_shm_id);
     }
     gem_close(st->stream_h);
-    // GEM creation has drained the command stream. Grow only for inline
-    // uploads on buffered displays. On failure the old window stays valid.
+    // GEM creation drained the command stream. Give larger shared streams
+    // in private windows room for a full frame of commands. Allocation
+    // failure leaves the old command window valid.
     const GlContext& g = ctx();
-    if (!cpu && (g.spare_bo || g.deferred_mailbox) && inline_arrays(g))
+    if ((private_window(g) && cpu && sz >= kSharedStreamBytes) ||
+        (!cpu && (g.spare_bo || g.deferred_mailbox) && inline_arrays(g)))
         (void)shm_reserve(kStreamWindow);
     st->stream_h = h, st->stream_bytes = sz, st->stream_pos = 0, st->stream_slice = 0;
     for (bool& f : st->stream_fenced) f = false;
     st->stream_shm_id = shm_id, st->stream_cpu = cpu;
     return true;
+}
+
+static bool grow_shared_stream(GlslState* st) {
+    // Frequent wraps stall on slice fences. Try a larger shared ring once,
+    // retaining the existing stream and direct bindings on allocation failure.
+    if (!st->stream_draw_tried && st->stream_bytes < kSharedStreamBytes) {
+        st->stream_draw_tried = true;
+        allocate_stream(st, kSharedStreamBytes, true);
+    }
+    return st->stream_cpu && st->stream_bytes >= kSharedStreamBytes;
 }
 
 // A freshly replaced stream buffer can use the same fenced slices as client
@@ -1562,14 +1576,7 @@ bool stream_input(uint32_t id, uint64_t bytes) {
     GlslState* st = S();
     const Mirror* m = st->mirrors.find(id);
     if (!m || !m->dirty || m->gpu) return false;
-    // Frequent wraps stall on slice fences. Try a larger shared ring once,
-    // retaining the existing stream and direct bindings on allocation failure.
-    constexpr uint32_t size = 16u << 20;
-    if (!st->stream_draw_tried && st->stream_bytes < size) {
-        st->stream_draw_tried = true;
-        allocate_stream(st, size, true);
-    }
-    return st->stream_cpu && st->stream_bytes >= size;
+    return grow_shared_stream(st);
 }
 
 // Space for one draw's streamed data; the buffer holds at least two draws so wrapping never overwrites
@@ -1581,6 +1588,12 @@ bool stream_reserve(uint32_t bytes) {
         while (sz < 2u * bytes) sz *= 2u;
         if (!allocate_stream(st, sz, false)) return false;
     }
+    // A private double-buffered window can record the next frame while
+    // the previous one is pending. Avoid waiting on that frame's input
+    // slices at wrap. Keep small streams and the existing fallback path.
+    if (st->stream_cpu && st->stream_pos + bytes > st->stream_bytes &&
+        private_window(ctx()) && !hw_fixed(ctx()))
+        (void)grow_shared_stream(st);
     const bool sliced = st->stream_cpu != nullptr && !hw_fixed(ctx()) && st->stream_bytes >= kStreamSlices * 4096u;
     const uint32_t slice_sz = sliced ? (st->stream_bytes / kStreamSlices) : 0u;
     auto fence_slice = [&](uint32_t s) {
