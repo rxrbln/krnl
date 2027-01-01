@@ -84,6 +84,7 @@ public:
     static constexpr uint32_t kApiThreadExit     = 0x00FFFFFEu;
     static constexpr uint32_t kApiDialogLoop     = 0x00FFFFFDu;
     static constexpr uint32_t kApiWin16CbReturn  = 0x00FFFFFCu;
+    static constexpr uint32_t kApiException      = 0x00FFFFFBu;
     static constexpr uint32_t kApiWin16Base      = 0x00FE0000u;
 
     // Guest memory accessors (bounds-checked against _arena_size)
@@ -1672,6 +1673,7 @@ private:
     uint32_t _next_thunk_va = kThunkBaseVa;
     uint32_t _next_com_va = kComVtableVa;
     uint32_t _cb_ret_stub_va = 0;
+    uint32_t _exception_stub_va = 0;
     uint32_t _thread_exit_stub_va = 0;
     uint32_t _dlg_loop_stub_va = 0;
     uint32_t _def_wndproc_va = 0;

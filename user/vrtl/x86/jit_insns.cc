@@ -448,12 +448,7 @@ bool Lowering::plain(const JitInsn& n, uint8_t live_flags) {
     case 0x99: set_reg(kDx, bytes, _b.zext(_b.op(::Op::ShrA, _b.sext(reg(kAx, bytes, true), bytes), _b.c(_b.wide ? 63u : 31u)), bytes), true); return true;
     case 0x9B: { // FWAIT / WAIT
         if (!(_shape.direct & 8u)) return false;
-        const Value sw = kept(2, offsetof(JitState, x87) + offsetof(X87, sw));
-        const Value cw = kept(2, offsetof(JitState, x87) + offsetof(X87, cw));
-        const Value err = _b.op(::Op::And, _b.op(::Op::And, sw, _b.op(::Op::Not, cw)), _b.c(0x3Fu));
-        Block* const ok = _b.block();
-        _b.br(is(::Op::Eq, err, _b.c(0)), ok, retry(), RirBuilder::kAlways);
-        _b.bb = ok;
+        x87_no_error();
         return true;
     }
     case 0x9E: { // SAHF
@@ -1617,8 +1612,9 @@ bool Lowering::plain_sse(const JitInsn& n) {
             return true;
         }
         if (op == 0x5A) { // CVTSD2SS (F2) / CVTSS2SD (F3)
-            const Value v = load_fp();
-            _b.fstore(f2 ? 4u : 8u, f2 ? xmm_ss(r) : xmm_sd(r), _b.fconv(f2 ? IT_F32 : IT_F64, v));
+            const Value v = _b.fconv(f2 ? IT_F32 : IT_F64, load_fp());
+            if (!kHostNans) unless_nan(number(v));
+            _b.fstore(f2 ? 4u : 8u, f2 ? xmm_ss(r) : xmm_sd(r), v);
             return true;
         }
         const Value b = load_fp();
@@ -1631,6 +1627,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
                             op == 0x5D ? ::Op::FMin : op == 0x5E ? ::Op::FDiv : ::Op::FMax;
             res = _b.fop(fo, a, b, fty);
         }
+        if (!kHostNans && op != 0x5D && op != 0x5F) unless_nan(number(res));
         _b.fstore(fb, dst_fp(r), res);
         return true;
     }
@@ -1741,13 +1738,17 @@ bool Lowering::plain_sse(const JitInsn& n) {
         }
         const uint32_t fb = pd ? 8u : 4u, lanes = pd ? 2u : 4u;
         const u8 fty = pd ? IT_F64 : IT_F32;
+        Value res[4], numbers = nullptr;
         for (uint32_t lane = 0; lane < lanes; ++lane) {
             const uint32_t off = lane * fb;
             const Value sp = part(src, off, fb), dp = part(dst, off, fb);
             const Value bv = _b.fload(fb, sp);
-            const Value rv = op == 0x51 ? _b.funary(::Op::FSqrt, bv, fty) : _b.fop(fo, _b.fload(fb, dp), bv, fty);
-            _b.fstore(fb, dp, rv);
+            res[lane] = op == 0x51 ? _b.funary(::Op::FSqrt, bv, fty) : _b.fop(fo, _b.fload(fb, dp), bv, fty);
+            const Value ok = number(res[lane]);
+            numbers = numbers ? _b.op(::Op::And, numbers, ok) : ok;
         }
+        if (!kHostNans && op != 0x5D && op != 0x5F) unless_nan(numbers);
+        for (uint32_t lane = 0; lane < lanes; ++lane) _b.fstore(fb, part(dst, lane * fb, fb), res[lane]);
         return true;
     }
     if (op == 0x64 || op == 0x65 || op == 0x66) { // PCMPGTB / W / D
@@ -2333,10 +2334,13 @@ Value Lowering::x87_fits(bool nearest) {
     if (_fpu == Fpu::kExtended) {
         const uint32_t control = (nearest ? 0xF00u : 0x300u) | X87::kReported;
         const Value cw = _b.op(::Op::Xor, _b.op(::Op::And, kept(2, offsetof(JitState, x87) + offsetof(X87, cw)), _b.c(control)), _b.c(0x300u | X87::kReported));
-        return is(::Op::Eq, _b.op(::Op::Or, cw, _b.op(::Op::Xor, kept(1, offsetof(JitState, x87) + offsetof(X87, wide)), _b.c(0xFFu))), _b.c(0));
+        static_assert(offsetof(X87, unseen) == offsetof(X87, wide) + 1u && offsetof(X87, wide) % 2u == 0);
+        const Value wide = _b.op(::Op::Xor, kept(2, offsetof(JitState, x87) + offsetof(X87, wide)), _b.c(abi::is_big_endian() ? 0xFF00u : 0xFFu));
+        return is(::Op::Eq, _b.op(::Op::Or, cw, wide), _b.c(0));
     }
     const Value cw = _b.op(::Op::And, kept(2, offsetof(JitState, x87) + offsetof(X87, cw)), _b.c(nearest ? 0xF00u : 0x300u));
-    const Value other = _b.op(::Op::Xor, cw, _b.c(_fpu == Fpu::kDouble ? 0x200u : 0u));
+    Value other = _b.op(::Op::Xor, cw, _b.c(_fpu == Fpu::kDouble ? 0x200u : 0u));
+    if (_shape.flat & JitShape::kNumericError) other = _b.op(::Op::Or, other, x87_error(offsetof(X87, sw), X87::kExcInvalid)); // doubles report a NaN late
     return is(::Op::Eq, _b.op(::Op::Or, other, kept(1, offsetof(JitState, x87) + offsetof(X87, wide))), _b.c(0));
 }
 
@@ -2354,6 +2358,18 @@ void Lowering::check_x87(uint64_t next) {
     } else {
         _b.br(x87_fits(false), ok, leaving(rip_const(next), false), RirBuilder::kAlways);
     }
+    _b.bb = ok;
+}
+
+// The exceptions of a field of the x87's state, and of more, that are not masked
+Value Lowering::x87_error(size_t field, uint32_t more) {
+    const Value exc = kept(2, offsetof(JitState, x87) + field), cw = kept(2, offsetof(JitState, x87) + offsetof(X87, cw));
+    return _b.op(::Op::And, _b.op(::Op::And, more ? _b.op(::Op::Or, exc, _b.c(more)) : exc, _b.op(::Op::Not, cw)), _b.c(X87::kExcMask));
+}
+
+void Lowering::x87_no_error(size_t field) { // the interpreter raises it
+    Block* const ok = _b.block();
+    _b.br(is(::Op::Eq, x87_error(field), _b.c(0)), ok, retry(), RirBuilder::kAlways);
     _b.bb = ok;
 }
 
@@ -2496,6 +2512,7 @@ void Lowering::call_x87(const JitInsn& n) {
                 else store(in.seg, place(at), size, v);
             };
             const Value low = call(JitCalls::X87Part::kStore);
+            x87_no_error(offsetof(X87, pending));
             const Value mid = word == 4 && bytes >= 8 ? kept(4, offsetof(JitState, x87_mid)) : nullptr;
             const Value high = bytes == 10 ? kept(2, offsetof(JitState, x87_high)) : nullptr;
             part(0, word, low);
@@ -2516,7 +2533,8 @@ void Lowering::call_x87(const JitInsn& n) {
         may_widen = false;
         const Value fl = call(JitCalls::X87Part::kFlags);
         const size_t rf_off = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
-        keep(4, rf_off, _b.op(::Op::Or, _b.op(::Op::And, kept(4, rf_off), _b.c(~0x8D5u)), fl));
+        const Value before = kept(4, rf_off);
+        keep(4, rf_off, _b.select(is(::Op::Eq, fl, _b.c(X87::kNoFlags)), before, _b.op(::Op::Or, _b.op(::Op::And, before, _b.c(~0x8D5u)), fl)));
         set_flags({});
     } else if (computes && op != 0xDA) {
         const bool other = op != 0xD8; // the result in ST(i), where the kinds mean the reverse
@@ -2536,6 +2554,7 @@ bool Lowering::plain_x87(const JitInsn& n) {
     if (!supports_x87(in)) return false;
     const uint32_t op = in.op, r = in.reg & 7u, rm = in.rm & 7u;
     const bool mem = in.mod != 3;
+    if (!_uses_x87 && (_shape.flat & JitShape::kNumericError) && X87::waits(op, mem, r, rm)) x87_no_error();
     const size_t sw_off = offsetof(JitState, x87) + offsetof(X87, sw), cw_off = offsetof(JitState, x87) + offsetof(X87, cw);
     auto ld_int = [&](uint32_t bytes) -> Value {
         if (const Value ca = cached_addr(in, bytes, false)) return guest_load(bytes, ca);
@@ -2643,7 +2662,11 @@ bool Lowering::plain_x87(const JitInsn& n) {
         return true;
     case 0xD9:
         if (mem) {
-            if (r == 0) return x87_push(ld_f32(), true), true;
+            if (r == 0) { // one that signals is for the interpreter
+                const Value v = ld_f32();
+                x87_only_if(_b.fcmp(::Op::FEq, v, v));
+                return x87_push(v, true), true;
+            }
             x87_nearest();
             st_int(4, _b.zext(_b.bitcast(IT_W, x87_to_single(x87_get(0))), 4));
             if (r == 3) x87_pop();

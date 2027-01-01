@@ -182,6 +182,7 @@ Rounded round(Num a, uint32_t precision, int32_t min_exp, F80Unit& u) {
     }
     if (a.e <= 1 - min_exp) return {sig, a.e, false};
     u.raised |= F80Unit::kOverflow | F80Unit::kPrecision;
+    if (u.scales) return a.e - 24576 <= 1 - min_exp ? Rounded{sig, a.e - 24576, false} : Rounded{kTop, 0, true};
     if (u.rounding == 0 || u.rounding == (a.neg ? 1u : 2u)) return {kTop, 0, true};
     return {kept, 1 - min_exp, false};
 }

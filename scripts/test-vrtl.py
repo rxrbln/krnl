@@ -149,6 +149,10 @@ def test_programs(console, _peer):
             expected, output = (console.command(f"cat {name}.{kind}", 30)[0].replace(b"\r", b"") for kind in ("exp", "out"))
             if output.split(b"\n")[1:] != expected.split(b"\n")[1:]:  # the command itself is in the first line
                 raise RuntimeError(f"Wrong output of {name} for {system}: {output.decode(errors='replace')}")
+    for cpu in ("", "--no-virt ") if PC else ("",):
+        console.run(f"vrtl {cpu}EXCTEST.EXE")
+        if step := console.status():
+            raise RuntimeError(f"Step {step} of EXCTEST {cpu}failed")
     console.run("cd /")
 
 
@@ -508,6 +512,8 @@ def build_programs(root):
                             f"tests/{name}.rv", "-o", root / system / f"{name.upper()}.EXE"], check=True, cwd="rivr")
             expected = (tests / f"{name}.{kind}expect" for kind in (f"{target}.", "i386.", ""))
             shutil.copyfile(next(path for path in expected if path.exists()), root / system / f"{name}.exp")
+    subprocess.run(["build/rivr", "--target", "i386-windows", "-O2", "lib/sys/i386-windows.rv", "lib/std.rv",
+                    "../tests/vrtl/exctest.c", "-o", root / "windows/EXCTEST.EXE"], check=True, cwd="rivr")
 
 
 def test(options, directory):

@@ -1911,6 +1911,93 @@ bool test_mmx_x87_aliasing() {
     return om1 == 0x000000070000000Cull && om2 == om1 && full && te1 == 0xFFFFu && te2 == 0xFFFFu;
 }
 
+// SSE's NaNs on every host: the first operand that is one, made quiet, else the negative default
+static bool test_sse_nans() {
+    constexpr uint32_t kIn = 0x2000, kOut = 0x2100;
+    constexpr uint64_t kDoubles[] = {0, 0x3FF0000000000000ull, 0xBFF0000000000000ull, 0x7FF8123440000000ull, 0xFFF800000000BEEFull, 0x7FF0000020000000ull};
+    constexpr uint32_t kFloats[] = {0x7FC01234u, 0x3F800000u, 0xFFC00055u, 0xBF800000u, 0x3F800000u, 0xFFC00055u, 0x7FC01234u, 0x3F800000u, 0};
+    enum : uint8_t { kZero, kOne, kMinusOne, kA, kB, kSignaling };
+    struct Case {
+        uint8_t prefix, op, a, b;
+        uint64_t result;
+    };
+    constexpr uint64_t kDefault = 0xFFF8000000000000ull;
+    static constexpr Case kCases[] = {
+        {0xF2, 0x5E, kZero, kZero, kDefault},
+        {0xF2, 0x58, kA, kOne, kDoubles[kA]},
+        {0xF2, 0x58, kOne, kA, kDoubles[kA]},
+        {0xF2, 0x58, kA, kB, kDoubles[kA]},
+        {0xF2, 0x59, kB, kA, kDoubles[kB]},
+        {0xF2, 0x5C, kSignaling, kOne, 0x7FF8000020000000ull},
+        {0xF2, 0x51, kOne, kMinusOne, kDefault},
+        {0xF2, 0x5D, kOne, kSignaling, kDoubles[kSignaling]}, // MINSD gives its second operand as it is
+        {0xF2, 0x5A, kZero, kA, 0x7FC091A2u},
+        {0xF3, 0x5A, kZero, 16, 0x7FF8024680000000ull},
+        {0xF3, 0x5E, 24, 24, 0xFFC00000u},
+        {0xF3, 0x5C, 17, 16, kFloats[0]},
+        {0x66, 0x5E, kZero, kZero, kDefault},         // and 1 / 1 in the upper lane
+        {0x66, 0x51, kMinusOne, kMinusOne, kDefault}, // and that of A
+    };
+    for (bool jit : {false, true}) {
+        Vm vm;
+        Console console;
+        PciBus pci;
+        if (!vm.create_software(2u << 20, true)) return false;
+        Machine machine(vm, console, pci);
+        machine.translate(jit);
+        uint8_t* const ram = vm.ram_at(0, 2u << 20);
+        to_guest(ram + kIn, kDoubles);
+        to_guest(ram + kIn + 64, kFloats);
+        std::vector<uint8_t> code = {0xB9, 0x90, 0x01, 0, 0}; // mov ecx, 400
+        const size_t loop = code.size();
+        // op xmm0, [address]; an operand from 16 on is a float
+        auto op = [&](uint8_t prefix, uint8_t o, uint32_t address) {
+            if (prefix) code.push_back(prefix);
+            for (uint32_t b : {0x0Fu, static_cast<uint32_t>(o), 0x05u}) code.push_back(static_cast<uint8_t>(b));
+            for (uint32_t i = 0; i < 32; i += 8) code.push_back(static_cast<uint8_t>(address >> i));
+        };
+        auto at = [&](uint8_t i) { return i < 16 ? kIn + i * 8u : kIn + 64 + (i - 16u) * 4u; };
+        uint32_t out = kOut;
+        for (const Case& c : kCases) {
+            op(0x66, 0x10, at(c.a < 16 ? c.a : 0)); // MOVUPD
+            if (c.a >= 16) op(0xF3, 0x10, at(c.a));
+            op(c.prefix, c.op, at(c.b));
+            op(0x66, 0x11, out), out += 16;
+        }
+        op(0, 0x10, kIn + 64), op(0, 0x58, kIn + 80), op(0, 0x11, out); // ADDPS: A B' | 1 -1 and 1 B' | A 1
+        const uint32_t back = static_cast<uint32_t>(loop) - static_cast<uint32_t>(code.size() + 7);
+        for (uint32_t b : {0x49u, 0x0Fu, 0x85u, back & 0xFFu, back >> 8 & 0xFFu, back >> 16 & 0xFFu, back >> 24, 0xF4u})
+            code.push_back(static_cast<uint8_t>(b));
+        memcpy(ram + kCode, code.data(), code.size());
+        abi::x86::VmRegs g{};
+        g.cs = {0x08, hw::kSegCode32, 0xFFFFFFFFu, 0};
+        g.ds = g.es = g.ss = g.fs = g.gs = {0x10, hw::kSegData32, 0xFFFFFFFFu, 0};
+        g.cr0 = hw::kCr0Pe | hw::kCr0Et;
+        g.cr4 = hw::kCr4Osfxsr;
+        g.rip = kCode;
+        g.rsp = 0x7000;
+        g.rflags = hw::kEflagsFixed;
+        vm.set_regs(g);
+        if (machine.run() != Machine::Stop::kHalted) return false;
+        bool ok = true;
+        auto check = [&](uint32_t address, uint64_t want, uint32_t bytes, const char* what) {
+            const uint64_t got = bytes == 8 ? vm.get<uint64_t>(address) : vm.get<uint32_t>(address);
+            if (got == want) return;
+            printf("NaN of %s at %x, JIT %d: %llx, not %llx\n", what, address, jit, static_cast<unsigned long long>(got),
+                   static_cast<unsigned long long>(want)), ok = false;
+        };
+        out = kOut;
+        for (const Case& c : kCases) {
+            const bool single = (c.prefix == 0xF3) != (c.op == 0x5A);
+            check(out, c.result, single ? 4 : 8, "scalar SSE"), out += 16;
+        }
+        check(out - 24, kDoubles[kOne], 8, "DIVPD"), check(out - 8, kDoubles[kA], 8, "SQRTPD");
+        check(out, kFloats[0], 4, "ADDPS"), check(out + 4, kFloats[2], 4, "ADDPS"), check(out + 8, kFloats[2], 4, "ADDPS"), check(out + 12, 0, 4, "ADDPS");
+        if (!ok) return false;
+    }
+    return true;
+}
+
 // A program that waits by HLT gets each interrupt of a timer of 22 kHz.
 static bool test_halted_timer() {
     Vm vm{};
@@ -3117,6 +3204,7 @@ int main(int argc, char** argv) {
         if (!test_mmx_x87_aliasing()) printf("mmx x87 aliasing / EMMS: FAILED\n"), ++failed;
         if (!test_direct_dac()) printf("samples by the program: FAILED\n"), ++failed;
         if (!test_run_until()) printf("run until an event: FAILED\n"), ++failed;
+        if (!test_sse_nans()) printf("NaNs of SSE: FAILED\n"), ++failed;
         if (!test_halted_timer()) printf("a fast timer and HLT: FAILED\n"), ++failed;
         if (!test_retro_hw_rtc_pit_mouse_xms()) printf("retro hw (RTC IRQ8/speaker/cursor/UMB): FAILED\n"), ++failed;
         if (!test_pci_bar64_and_linux_abi_io()) printf("pci 64-bit BAR / linux_abi sockets+epoll+select: FAILED\n"), ++failed;

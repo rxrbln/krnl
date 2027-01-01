@@ -203,6 +203,13 @@ private:
     Block* leaving(Value rip, bool retry, uint32_t chain_cost = 0); // a block that returns or chains from here
     Block* retry();
     Block* shared_retry();
+#if defined(__x86_64__) // (i386's may be the x87, which prefers the larger of two)
+    static constexpr bool kHostNans = true;
+#else
+    static constexpr bool kHostNans = false;
+#endif
+    Value number(Value r) { return _b.fcmp(::Op::FEq, r, r); }
+    void unless_nan(Value numbers); // SSE code goes on with these results, the interpreter makes x86's NaNs on other hosts
     Block* shared_chain();
     Value gpr(uint32_t n);
     Value reg(uint32_t n, uint32_t bytes, bool rex = false);
@@ -306,6 +313,8 @@ private:
     Value x87_extended(bool nearest);
     void check_x87(uint64_t next);
     void x87_only_if(Value k);
+    Value x87_error(size_t field, uint32_t more = 0);
+    void x87_no_error(size_t field = offsetof(X87, sw));
     void x87_nearest();
     Value half_of(Value v, bool high);
     Value f64_of(Value lo, Value hi);

@@ -53,17 +53,43 @@ bool fcmp_pred(uint32_t pred, double a, double b) {
     }
 }
 
+uint64_t quiet(double v) {
+    uint64_t b = 0;
+    memcpy(&b, &v, 8);
+    return b | 0x0008000000000000ull;
+}
+uint64_t quiet(float v) {
+    uint32_t b = 0;
+    memcpy(&b, &v, 4);
+    return static_cast<uint64_t>(b & 0x80000000u) << 32 | 0x7FF8000000000000ull | static_cast<uint64_t>(b & 0x7FFFFFu) << 29;
+}
+
+// r or, where that is a NaN, x86's whatever the host makes: the first operand that is one, quiet, else the negative default
+template <class R, class T> R result(R r, T a, T b) {
+    if (r == r) return r;
+    const uint64_t q = a != a ? quiet(a) : b != b ? quiet(b) : 0xFFF8000000000000ull;
+    const uint32_t s = static_cast<uint32_t>(q >> 32 & 0x80000000u) | 0x7F800000u | static_cast<uint32_t>(q >> 29 & 0x7FFFFFu);
+    if constexpr (sizeof(R) == 8) memcpy(&r, &q, 8);
+    else memcpy(&r, &s, 4);
+    return r;
+}
+
 template <class T> T fbin(uint32_t op, T a, T b) {
     switch (op) {
-    case 0x58: return a + b;
-    case 0x59: return a * b;
-    case 0x5C: return a - b;
-    case 0x5D: return a < b ? a : b;
-    case 0x5E: return a / b;
-    case 0x5F: return a > b ? a : b;
-    default: return a;
+    case 0x58: return result<T>(a + b, a, b);
+    case 0x59: return result<T>(a * b, a, b);
+    case 0x5C: return result<T>(a - b, a, b);
+    default: return result<T>(a / b, a, b);
     }
 }
+template <class T> T add(T a, T b) { return fbin(0x58, a, b); }
+template <class T> bool fpick(uint32_t op, T a, T b) { return op == 0x5D ? a < b : a > b; }
+
+template <class R, class T> R to(T v) { return result(static_cast<R>(v), v, v); }
+double root(double v) { return result(sqrt(v), v, v); }
+float root(float v) { return result(static_cast<float>(sqrt(static_cast<double>(v))), v, v); }
+float rcp(float v) { return result(1.0f / v, v, v); }
+float rsqrt(float v) { return result(static_cast<float>(1.0 / sqrt(static_cast<double>(v))), v, v); }
 
 double round_fp(double v, uint32_t rc) {
     if (v != v || v == 0.0) return v;
@@ -128,6 +154,7 @@ bool Interpreter::step_sse(const Insn& in) {
     const bool is_mmx = !p66 && !f2 && !f3 &&
                         (op == 0x77 || (op >= 0x60 && op <= 0x76) || op == 0x7E || op == 0x7F || op == 0xC4 || op == 0xC5 ||
                          (op >= 0xD1 && op <= 0xFF && op != 0xD6 && op != 0xE6 && op != 0xF0));
+    if (is_mmx && (_g.cr0 & kCr0Ne) && _x87.unmasked_error()) return raise_fault(kVecMf);
     const uint32_t r = is_mmx ? (in.reg & 7u) : (in.reg & 15u), rm = is_mmx ? (in.rm & 7u) : (in.rm & 15u);
     const bool mem = in.mod != 3;
 
@@ -391,20 +418,20 @@ bool Interpreter::step_sse(const Insn& in) {
             if (!_ok) return false;
             float f = 0;
             memcpy(&f, &raw, 4);
-            d.f32[0] = static_cast<float>(sqrt(static_cast<double>(f)));
+            d.f32[0] = root(f);
         } else if (f2) {
             const uint64_t raw = ld64();
             if (!_ok) return false;
             double v = 0;
             memcpy(&v, &raw, 8);
-            d.f64[0] = sqrt(v);
+            d.f64[0] = root(v);
         } else {
             const Xmm s = ld128();
             if (!_ok) return false;
             if (p66) {
-                d.f64[0] = sqrt(s.f64[0]), d.f64[1] = sqrt(s.f64[1]);
+                d.f64[0] = root(s.f64[0]), d.f64[1] = root(s.f64[1]);
             } else {
-                for (uint32_t i = 0; i < 4; ++i) d.f32[i] = static_cast<float>(sqrt(static_cast<double>(s.f32[i])));
+                for (uint32_t i = 0; i < 4; ++i) d.f32[i] = root(s.f32[i]);
             }
         }
         wr_xmm(r, d);
@@ -418,12 +445,11 @@ bool Interpreter::step_sse(const Insn& in) {
             if (!_ok) return false;
             float f = 0;
             memcpy(&f, &raw, 4);
-            d.f32[0] = op == 0x52 ? static_cast<float>(1.0 / sqrt(static_cast<double>(f))) : (1.0f / f);
+            d.f32[0] = op == 0x52 ? rsqrt(f) : rcp(f);
         } else {
             const Xmm s = ld128();
             if (!_ok) return false;
-            for (uint32_t i = 0; i < 4; ++i)
-                d.f32[i] = op == 0x52 ? static_cast<float>(1.0 / sqrt(static_cast<double>(s.f32[i]))) : (1.0f / s.f32[i]);
+            for (uint32_t i = 0; i < 4; ++i) d.f32[i] = op == 0x52 ? rsqrt(s.f32[i]) : rcp(s.f32[i]);
         }
         wr_xmm(r, d);
         break;
@@ -443,27 +469,26 @@ bool Interpreter::step_sse(const Insn& in) {
         break;
     }
     case 0x58: case 0x59: case 0x5C: case 0x5D: case 0x5E: case 0x5F: { // ADD / MUL / SUB / MIN / DIV / MAX
-        Xmm d = rd_xmm(r);
-        if (f3) {
-            const uint32_t raw = ld32();
-            if (!_ok) return false;
-            float b = 0;
-            memcpy(&b, &raw, 4);
-            d.f32[0] = fbin(op, d.f32[0], b);
-        } else if (f2) {
-            const uint64_t raw = ld64();
-            if (!_ok) return false;
-            double b = 0;
-            memcpy(&b, &raw, 8);
-            d.f64[0] = fbin(op, d.f64[0], b);
-        } else {
-            const Xmm s = ld128();
-            if (!_ok) return false;
-            if (p66) {
-                for (uint32_t i = 0; i < 2; ++i) d.f64[i] = fbin(op, d.f64[i], s.f64[i]);
-            } else {
-                for (uint32_t i = 0; i < 4; ++i) d.f32[i] = fbin(op, d.f32[i], s.f32[i]);
-            }
+        const bool wide = p66 || f2, pick = op == 0x5D || op == 0x5F;
+        Xmm d = rd_xmm(r), s{};
+        if (f3) s.u32[0] = ld32();
+        else if (f2) s.u64[0] = ld64();
+        else s = ld128();
+        if (!_ok) return false;
+        const uint32_t lanes = f2 || f3 ? 1u : p66 ? 2u : 4u;
+        if (pick) { // the second operand's bits unless the first compares: chosen apart, as words, or a compiler moves them in x87 registers
+            uint32_t second = 0;
+            for (uint32_t i = 0; i < lanes; ++i)
+                if (!(wide ? fpick(op, d.f64[i], s.f64[i]) : fpick(op, d.f32[i], s.f32[i]))) second |= (wide ? 3u : 1u) << i * (wide ? 2u : 1u);
+            Xmm to = rd_xmm(r);
+            for (uint32_t i = 0; i < 4; ++i)
+                if (second >> i & 1u) to.u32[i] = s.u32[i];
+            wr_xmm(r, to);
+            break;
+        }
+        for (uint32_t i = 0; i < lanes; ++i) {
+            if (wide) d.f64[i] = fbin(op, d.f64[i], s.f64[i]);
+            else d.f32[i] = fbin(op, d.f32[i], s.f32[i]);
         }
         wr_xmm(r, d);
         break;
@@ -475,24 +500,24 @@ bool Interpreter::step_sse(const Insn& in) {
             if (!_ok) return false;
             float f = 0;
             memcpy(&f, &raw, 4);
-            d.f64[0] = static_cast<double>(f);
+            d.f64[0] = to<double>(f);
         } else if (f2) {
             const uint64_t raw = ld64();
             if (!_ok) return false;
             double v = 0;
             memcpy(&v, &raw, 8);
-            d.f32[0] = static_cast<float>(v);
+            d.f32[0] = to<float>(v);
         } else if (p66) {
             const Xmm s = ld128();
             if (!_ok) return false;
             d = Xmm{};
-            d.f32[0] = static_cast<float>(s.f64[0]), d.f32[1] = static_cast<float>(s.f64[1]);
+            d.f32[0] = to<float>(s.f64[0]), d.f32[1] = to<float>(s.f64[1]);
         } else {
             const uint64_t raw = ld64();
             if (!_ok) return false;
             Xmm s{};
             s.u64[0] = raw;
-            d.f64[0] = s.f32[0], d.f64[1] = s.f32[1];
+            d.f64[0] = to<double>(s.f32[0]), d.f64[1] = to<double>(s.f32[1]);
         }
         wr_xmm(r, d);
         break;
@@ -732,15 +757,12 @@ bool Interpreter::step_sse(const Insn& in) {
         const Xmm a = rd_xmm(r), b = ld128();
         if (!_ok) return false;
         Xmm d{};
-        const bool sub = op == 0x7D;
+        const uint32_t o = op == 0x7D ? 0x5C : 0x58;
         if (p66) {
-            d.f64[0] = sub ? a.f64[0] - a.f64[1] : a.f64[0] + a.f64[1];
-            d.f64[1] = sub ? b.f64[0] - b.f64[1] : b.f64[0] + b.f64[1];
+            d.f64[0] = fbin(o, a.f64[0], a.f64[1]), d.f64[1] = fbin(o, b.f64[0], b.f64[1]);
         } else {
-            d.f32[0] = sub ? a.f32[0] - a.f32[1] : a.f32[0] + a.f32[1];
-            d.f32[1] = sub ? a.f32[2] - a.f32[3] : a.f32[2] + a.f32[3];
-            d.f32[2] = sub ? b.f32[0] - b.f32[1] : b.f32[0] + b.f32[1];
-            d.f32[3] = sub ? b.f32[2] - b.f32[3] : b.f32[2] + b.f32[3];
+            d.f32[0] = fbin(o, a.f32[0], a.f32[1]), d.f32[1] = fbin(o, a.f32[2], a.f32[3]);
+            d.f32[2] = fbin(o, b.f32[0], b.f32[1]), d.f32[3] = fbin(o, b.f32[2], b.f32[3]);
         }
         wr_xmm(r, d);
         break;
@@ -751,13 +773,9 @@ bool Interpreter::step_sse(const Insn& in) {
         if (!_ok) return false;
         Xmm d{};
         if (p66) {
-            d.f64[0] = a.f64[0] - b.f64[0];
-            d.f64[1] = a.f64[1] + b.f64[1];
+            d.f64[0] = fbin(0x5C, a.f64[0], b.f64[0]), d.f64[1] = add(a.f64[1], b.f64[1]);
         } else {
-            d.f32[0] = a.f32[0] - b.f32[0];
-            d.f32[1] = a.f32[1] + b.f32[1];
-            d.f32[2] = a.f32[2] - b.f32[2];
-            d.f32[3] = a.f32[3] + b.f32[3];
+            for (uint32_t i = 0; i < 4; ++i) d.f32[i] = fbin(i & 1u ? 0x58 : 0x5C, a.f32[i], b.f32[i]);
         }
         wr_xmm(r, d);
         break;
@@ -927,6 +945,7 @@ bool Interpreter::step_sse_38(const Insn& in) {
     const bool is_ssse3 = op <= 0x0B || (op >= 0x1C && op <= 0x1E);
     if (!p66 && !is_ssse3) return false;
     const bool is_mmx = !p66;
+    if (is_mmx && (_g.cr0 & kCr0Ne) && _x87.unmasked_error()) return raise_fault(kVecMf);
     const uint32_t r = is_mmx ? (in.reg & 7u) : (in.reg & 15u), rm = is_mmx ? (in.rm & 7u) : (in.rm & 15u);
     const bool mem = in.mod != 3;
 
@@ -1191,6 +1210,7 @@ bool Interpreter::step_sse_3a(const Insn& in) {
     const bool p66 = in.p66;
     if (!p66 && op != 0x0F) return false;
     const bool is_mmx = !p66;
+    if (is_mmx && (_g.cr0 & kCr0Ne) && _x87.unmasked_error()) return raise_fault(kVecMf);
     const uint32_t r = is_mmx ? (in.reg & 7u) : (in.reg & 15u), rm = is_mmx ? (in.rm & 7u) : (in.rm & 15u);
     const uint32_t imm = static_cast<uint32_t>(in.imm) & 0xFFu;
     const bool mem = in.mod != 3;
@@ -1341,8 +1361,8 @@ bool Interpreter::step_sse_3a(const Insn& in) {
         const Xmm a = rd_xmm(r), b = ld128();
         if (!_ok) return false;
         float t[4];
-        for (uint32_t i = 0; i < 4; ++i) t[i] = ((imm >> (4u + i)) & 1u) ? (a.f32[i] * b.f32[i]) : 0.0f;
-        const float sum = (t[0] + t[1]) + (t[2] + t[3]);
+        for (uint32_t i = 0; i < 4; ++i) t[i] = ((imm >> (4u + i)) & 1u) ? fbin(0x59, a.f32[i], b.f32[i]) : 0.0f;
+        const float sum = add(add(t[0], t[1]), add(t[2], t[3]));
         Xmm d{};
         for (uint32_t i = 0; i < 4; ++i) d.f32[i] = ((imm >> i) & 1u) ? sum : 0.0f;
         wr_xmm(r, d);
@@ -1351,9 +1371,9 @@ bool Interpreter::step_sse_3a(const Insn& in) {
     case 0x41: { // DPPD
         const Xmm a = rd_xmm(r), b = ld128();
         if (!_ok) return false;
-        const double t0 = (imm & 0x10u) ? (a.f64[0] * b.f64[0]) : 0.0;
-        const double t1 = (imm & 0x20u) ? (a.f64[1] * b.f64[1]) : 0.0;
-        const double sum = t0 + t1;
+        const double t0 = (imm & 0x10u) ? fbin(0x59, a.f64[0], b.f64[0]) : 0.0;
+        const double t1 = (imm & 0x20u) ? fbin(0x59, a.f64[1], b.f64[1]) : 0.0;
+        const double sum = add(t0, t1);
         Xmm d{};
         d.f64[0] = (imm & 0x01u) ? sum : 0.0;
         d.f64[1] = (imm & 0x02u) ? sum : 0.0;

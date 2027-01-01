@@ -2,31 +2,39 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// x87_test [programs [seed]]: the same registers and memory at the end. The programs mean the same with 32 and 64 bits.
+// x87_test [programs [seed]]: the same registers and memory at the end. The programs mean the same with 32 and 64 bits. Every
+// third one but for those with functions runs on with exceptions that are not masked: a handler keeps the state and goes on with the
+// next round of the loop.
 
 #include "host_vm.h"
 #include "hw/x86_regs.h"
 
+#include <algorithm>
+#include <bit>
 #include <random>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <ucontext.h>
 #include <vector>
 
 using namespace vrtl;
 
 namespace {
 
-constexpr uint32_t kRam = 0x200000, kCode = 0x10000, kData = 0x40000, kStack = 0x90000, kDataSize = 0x1000;
-constexpr uint32_t kFloats = 0, kDoubles = 0x100, kExtended = 0x300, kWords = 0x480, kInts = 0x500, kLongs = 0x600, kBcd = 0x700, kControls = 0x780, kOut = 0x800, kOutEnd = 0xC00, kSave = 0xD00;
+constexpr uint32_t kRam = 0x200000, kGdt = 0x1000, kIdt = 0x2000, kHandler = 0x8000, kCode = 0x10000, kData = 0x40000, kStack = 0x90000, kDataSize = 0x1000;
+constexpr uint32_t kFloats = 0, kDoubles = 0x100, kExtended = 0x300, kWords = 0x480, kInts = 0x500, kLongs = 0x600, kBcd = 0x700, kControls = 0x780;
+constexpr uint32_t kOut = 0x800, kOutEnd = 0xC00, kTraps = 0xC00, kResume = 0xC04, kSave = 0xD00, kTrapSave = 0xE00;
+constexpr uint32_t kMasked = kControls + 24u; // the first control word with all exceptions masked
 constexpr uint32_t kValues = 24; // of each type
 
 class Generator {
 public:
-    explicit Generator(uint32_t seed, bool functions) : _random(seed), _functions(functions) {}
+    Generator(uint32_t seed, bool functions, bool traps) : _random(seed), _functions(functions), _traps(traps) {}
 
-    std::vector<uint8_t> code{};
+    std::vector<uint8_t> code{}, handler{};
     std::vector<uint8_t> data{};
 
     void make() {
@@ -43,8 +51,9 @@ public:
                 n = static_cast<int32_t>(kHigh[i] << 20 | (i == 2 ? 0u : 1u + below(0xFFFFF)));
                 l = static_cast<int64_t>(uint64_t{i < 3 ? kHigh[i] | 0x7FFu : 0x800u} << 52 | (i == 2 ? 0u : uint64_t{i == 1} << 51 | (1u + below(0xFFFFF))));
             }
-            memcpy(&data[kFloats + i * 4u], &f, 4), memcpy(&data[kDoubles + i * 8u], &d, 8), memcpy(&data[kExtended + i * 16u], &x, 10);
-            memcpy(&data[kWords + i * 2u], &w, 2), memcpy(&data[kInts + i * 4u], &n, 4), memcpy(&data[kLongs + i * 8u], &l, 8);
+            put(data, kFloats + i * 4u, f), put(data, kDoubles + i * 8u, d), put(data, kExtended + i * 16u, x, 10);
+            if (i == 5) data[kExtended + i * 16u + 7u] &= 0x7F; // no number for a 387
+            put(data, kWords + i * 2u, w), put(data, kInts + i * 4u, n), put(data, kLongs + i * 8u, l);
         }
         for (uint32_t i = 0; i < 4; ++i)
             for (uint32_t k = 0; k < 9; ++k) data[kBcd + i * 16u + k] = static_cast<uint8_t>(below(10) << 4 | below(10));
@@ -53,17 +62,54 @@ public:
         _rounding = below(8) == 0;
         for (uint32_t i = 0; i < 8; ++i) {
             const uint16_t c = static_cast<uint16_t>(i == 0 ? cw | (_rounding ? below(4) << 10 : 0u) : i < 5 ? cw | (i - 1u) << 10 : kPrecision[i - 4u]);
-            memcpy(&data[kControls + i * 2u], &c, 2);
+            put(data, kControls + i * 2u, c);
         }
+        memcpy(&data[kMasked], &data[kControls], 2);
+        const uint8_t unmasked = _traps ? 1u + below(7) : 0u; // invalid, zero divide and overflow
+        for (uint32_t i = 0; i < 8; ++i) data[kControls + i * 2u] &= static_cast<uint8_t>(~((unmasked & 1u) | (unmasked & 6u) << 1));
+        if (_traps) make_handler();
         const double quarter = 0.25;
-        memcpy(&data[kControls + 16u], &quarter, 8);
-        emit({0xDB, 0xE3});               // fninit
-        memory(0xD9, 5, kControls);       // fldcw
+        put(data, kControls + 16u, quarter);
+        const size_t main = jump();
+        for (uint32_t i = 0; i < kFunctionCount; ++i) {
+            _function[i] = code.size();
+            switch (i) {
+            case 0: memory(0xD9, 5, kControls + below(8) * 2u); break;       // fldcw
+            case 1: memory(0xD9, 5, _traps ? kMasked : kControls); break;
+            case 2: emit({0xDF, 0xE0}); break;                               // fnstsw ax
+            case 3: emit({0xDB, 0xE2}); break;                               // fnclex
+            case 4: emit({0x9B, 0xD9, 0xD0}); break;                         // fwait; fnop
+            case 5: memory(0xD9, 7, kOut); break;                            // fnstcw
+            default: mmx(); emit({0x0F, 0x77}); break;                       // and emms
+            }
+            emit({0xC3});
+        }
+        lands(main);
+        emit({0xDB, 0xE3});                                 // fninit
+        memory(0xD9, 5, _traps ? kMasked : kControls);      // fldcw
         fld(), fld();
         for (uint32_t loops = 1u + below(3); loops; --loops) {
-            emit({0xB9}), number(below(3) ? 200 : 3000, 4); // mov ecx, n
+            const uint32_t count = below(3) ? 200 : 3000;
+            emit({0xB9}), number(count, 4); // mov ecx, n
+            size_t over = 0;
+            if (_traps) { // where the handler returns to: as many numbers as at the start of a round
+                const size_t around = jump(), resume = code.size();
+                for (uint32_t i = 0; i < _depth; ++i) memory(0xD9, 0, kFloats + (4u + i) * 4u);
+                over = jump(), lands(around);
+                emit({0xE8}), number(0, 4); // call over nothing; pop eax; add eax, n; mov [resume], eax
+                const size_t here = code.size();
+                emit({0x58, 0x05}), number(static_cast<uint32_t>(resume - here), 4), emit({0x89, 0x85}), number(kResume, 4);
+            }
             const size_t start = code.size();
+            if (_traps) { // from some round on
+                const bool clear = below(2);
+                emit({0x81, 0xF9}), number(1u + below(count), 4); // cmp ecx, n
+                emit({0x77, clear ? 8u : 6u});                    // ja
+                if (clear) emit({0xDB, 0xE2});
+                memory(0xD9, 5, kControls);
+            }
             for (uint32_t n = 2u + below(6); n; --n) piece();
+            if (over) lands(over);
             emit({0xFF, 0xC9, 0x0F, 0x85}); // dec ecx; jnz start
             number(static_cast<uint32_t>(start - code.size() - 4u), 4);
         }
@@ -73,6 +119,36 @@ public:
     }
 
 private:
+    static constexpr uint32_t kFunctionCount = 9;
+
+    size_t jump() { return emit({0xE9}), number(0, 4), code.size(); }
+    void lands(size_t from) { put(code, from - 4u, static_cast<uint32_t>(code.size() - from)); } // the jump that ends there
+    template <class T> static void put(std::vector<uint8_t>& to, size_t at, T v, size_t bytes = sizeof(T)) { // the first bytes of v, little endian
+        uint8_t b[sizeof(T)];
+        memcpy(b, &v, sizeof(T));
+        if (std::endian::native == std::endian::big) std::reverse(b, b + sizeof(T));
+        memcpy(&to[at], b, bytes);
+    }
+    void make_handler() { // but for its end, which puts eax in the place of the address and returns
+        std::swap(code, handler);
+        emit({0x50, 0x52, 0x8B, 0x95}), number(kTraps, 4); // push eax; push edx; mov edx, [count]
+        emit({0xFF, 0x85}), number(kTraps, 4);             // inc dword [count]
+        emit({0x83, 0xE2, 0x0F, 0xDF, 0xE0, 0x25}), number(reported(), 4); // and edx, 15; fnstsw ax; and eax
+        emit({0x89, 0x84, 0x95}), number(kTraps + 16u, 4); // mov [ebp + edx * 4 + n], eax
+        memory(0xDD, 6, kTrapSave), memory(0xD9, 5, kMasked);
+        emit({0x8B, 0x85}), number(kResume, 4); // mov eax, [resume]
+        std::swap(code, handler);
+    }
+    void call(uint32_t i) { emit({0xE8}), number(static_cast<uint32_t>(_function[i] - code.size() - 4u), 4); }
+    void mmx() { // the x87 has no numbers then
+        const uint32_t a = below(8), b = below(8);
+        emit({0x0F}), memory(0x6F, a, kLongs + below(kValues) * 8u); // movq
+        emit({0x0F}), memory(0x6F, b, kLongs + below(kValues) * 8u);
+        emit({0x0F, 0xFCu + below(3), 0xC0u | a << 3 | b}); // paddb, w, d
+        emit({0x0F}), memory(0x7F, a, out(8) & ~7u);
+        if (below(2)) return;
+        emit({0x0F, 0x77, 0x0F}), memory(0x7F, below(2) ? a : b, out(8) & ~7u); // what emms leaves
+    }
     uint32_t below(uint32_t n) { return static_cast<uint32_t>(_random()) % n; }
     double value(int32_t digits) {
         static constexpr double kSpecial[] = {0.0, -0.0, 1.0, -1.0, 2.0, 0.5, 3.0, 1e-3, 65536.0, 16777217.0};
@@ -89,8 +165,10 @@ private:
     }
     void memory(uint32_t op, uint32_t reg, uint32_t at) { emit({op, 0x85u | reg << 3}), number(at, 4); } // [ebp + at]
     uint32_t out(uint32_t bytes) { return kOut + 16u + below((kOutEnd - kOut - 32u) / 16u) * 16u + (bytes < 8 ? below(2) * bytes : 0u); }
+    // Of the status word. A comparison with an exception that is not masked leaves the codes alone, but not on each machine.
+    uint32_t reported() const { return _traps ? 0x1Du : 0x451Du; }
     void store_status(uint32_t at) {
-        emit({0x25}), number(0x45DDu & ~0x80u & ~X87::kExcStack, 4); // and eax: without what vrtl does not report
+        emit({0x25}), number(reported(), 4); // and eax
         emit({0x89, 0x85}), number(at, 4);
     }
 
@@ -126,7 +204,22 @@ private:
     // Leaves the stack as deep as it was, of at least two registers.
     void piece() {
         const uint32_t depth = _depth;
-        switch (below(13)) {
+        switch (below(16)) {
+        case 15: // small functions
+            if (!_rounding && !below(3)) {
+                call(0), simple(), simple(), call(1);
+            } else if (const uint32_t f = 2u + below(4); f == 2) {
+                call(2), store_status(out(4));
+            } else {
+                call(f);
+            }
+            break;
+        case 13: case 14: // MMX
+            if (below(3)) return piece();
+            while (_depth) fstp();
+            if (below(2)) mmx(), emit({0x0F, 0x77});
+            else call(6u + below(3));
+            break;
         case 12: { // memory is copied
             const uint32_t n = 1u + below(7u - _depth), wide = below(2), integer = below(2);
             for (uint32_t i = 0; i < n; ++i) {
@@ -237,18 +330,18 @@ private:
 
     std::mt19937 _random;
     uint32_t _depth = 0;
-    bool _functions, _rounding = false;
+    bool _functions, _traps, _rounding = false;
+    size_t _function[kFunctionCount]{};
 };
 
 // Removes where the instruction and its operand were, the bits that are not reported and what is left in empty registers.
-void clean(std::vector<uint8_t>& data) {
-    uint8_t* const s = &data[kSave];
+void clean(uint8_t* s, bool codes) {
     const uint32_t top = (s[5] >> 3) & 7u;
     for (uint32_t i = 0; i < 8; ++i) {
         const uint32_t p = (top + i) & 7u;
         if (((s[8u + p / 4u] >> (p % 4u * 2u)) & 3u) == 3u) memset(s + 28u + i * 10u, 0, 10);
     }
-    s[4] &= 0xDD, s[4] &= 0x3F, s[5] &= 0x7D;
+    s[4] &= 0xDD, s[4] &= 0x3F, s[5] &= codes ? 0x7D : 0x38;
     memset(s + 2, 0, 2), memset(s + 6, 0, 2), memset(s + 10, 0, 18);
 }
 
@@ -264,27 +357,56 @@ bool simulate(const Generator& g, bool jit, std::vector<uint8_t>& data) {
     ram[kCode + g.code.size()] = 0xF4; // hlt
     memcpy(ram + kData, g.data.data(), kDataSize);
     abi::x86::VmRegs r{};
+    if (!g.handler.empty()) {
+        constexpr uint64_t kTables[] = {0, 0x00CF9A000000FFFFull, 0x00CF92000000FFFFull}, kGate = 0x00008E0000080000ull | kHandler;
+        for (uint32_t i = 0; i < 3; ++i) vm.put<uint64_t>(kGdt + i * 8u, kTables[i]);
+        vm.put<uint64_t>(kIdt + 16u * 8u, kGate);
+        r.gdtr = {0, 0, 0x17, kGdt}, r.idtr = {0, 0, 0xFF, kIdt};
+        memcpy(ram + kHandler, g.handler.data(), g.handler.size());
+        constexpr uint8_t kEnd[] = {0x89, 0x44, 0x24, 0x08, 0x5A, 0x58, 0xCF}; // mov [esp + 8], eax; pop edx; pop eax; iret
+        memcpy(ram + kHandler + g.handler.size(), kEnd, sizeof(kEnd));
+    }
     r.cs = {0x08, hw::kSegCode32, 0xFFFFFFFFu, 0};
     r.ds = r.es = r.ss = r.fs = r.gs = {0x10, hw::kSegData32, 0xFFFFFFFFu, 0};
-    r.cr0 = hw::kCr0Pe | hw::kCr0Et;
+    r.cr0 = hw::kCr0Pe | hw::kCr0Et | hw::kCr0Ne;
     r.rip = kCode, r.rsp = kStack, r.rbp = kData, r.rflags = hw::kEflagsFixed;
     vm.set_regs(r);
     const Machine::Stop stop = machine.run();
     data.assign(ram + kData, ram + kData + kDataSize);
-    clean(data);
+    clean(&data[kSave], g.handler.empty()), clean(&data[kTrapSave], false);
+    memset(&data[kResume], 0, 4);
     return stop == Machine::Stop::kHalted;
 }
 
 #ifdef __x86_64__
+uint8_t* g_handler = nullptr;
+
+void on_trap(int, siginfo_t*, void* context) { // as if the CPU had called the handler
+    auto& regs = static_cast<ucontext_t*>(context)->uc_mcontext.gregs;
+    uint64_t* const sp = reinterpret_cast<uint64_t*>(regs[REG_RSP]) - 2;
+    sp[0] = static_cast<uint64_t>(regs[REG_EFL]), sp[1] = static_cast<uint64_t>(regs[REG_RIP]);
+    regs[REG_RSP] = reinterpret_cast<int64_t>(sp), regs[REG_RIP] = reinterpret_cast<int64_t>(g_handler);
+}
+
 bool native(const Generator& g, std::vector<uint8_t>& data) {
-    static uint8_t* const page = static_cast<uint8_t*>(mmap(nullptr, 1u << 16, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-    if (page == MAP_FAILED || g.code.size() + 1u > 1u << 16) return false;
-    memcpy(page, g.code.data(), g.code.size());
-    page[g.code.size()] = 0xC3; // ret
+    static uint8_t* const page = static_cast<uint8_t*>(mmap(nullptr, 1u << 16, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0));
+    constexpr uint8_t kLeave[] = {0x48, 0x8D, 0x63, 0xF8, 0xC3}; // lea rsp, [rbx - 8]; ret: traps in functions leave addresses behind
+    constexpr uint8_t kEnd[] = {0x89, 0x44, 0x24, 0x18, 0x5A, 0x58, 0x9D, 0xC3}; // mov [rsp + 24], eax; pop rdx; pop rax; popf; ret
+    if (page == MAP_FAILED || g.code.size() + sizeof(kLeave) + g.handler.size() + sizeof(kEnd) > 1u << 16) return false;
+    uint8_t* to = page;
+    auto put = [&](const uint8_t* from, size_t n) { memcpy(to, from, n), to += n; };
+    put(g.code.data(), g.code.size()), put(kLeave, sizeof(kLeave));
+    g_handler = to;
+    put(g.handler.data(), g.handler.size()), put(kEnd, sizeof(kEnd));
+    struct sigaction action{};
+    action.sa_sigaction = on_trap, action.sa_flags = SA_SIGINFO;
+    sigaction(SIGFPE, &action, nullptr);
     data = g.data;
-    asm volatile("push %%rbp; mov %1, %%rbp; call *%0; pop %%rbp; fninit" : : "r"(page), "r"(data.data())
-                 : "rax", "rcx", "rdx", "memory", "cc", "st", "st(1)", "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)");
-    clean(data);
+    asm volatile("push %%rbp; mov %1, %%rbp; mov %%rsp, %%rbx; call *%0; pop %%rbp; fninit" : : "S"(page), "D"(data.data())
+                 : "rax", "rbx", "rcx", "rdx", "memory", "cc", "st", "st(1)", "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)");
+    clean(&data[kSave], g.handler.empty()), clean(&data[kTrapSave], false);
+    memset(&data[kResume], 0, 4);
     return true;
 }
 #endif
@@ -313,7 +435,7 @@ int main(int argc, char** argv) {
     uint32_t failed = 0;
     for (uint32_t seed = first; seed < first + programs; ++seed) {
         const bool functions = seed % 4u == 0;
-        Generator g(seed, functions);
+        Generator g(seed, functions, seed % 3u == 0 && !functions);
         g.make();
         std::vector<uint8_t> interpreted{}, translated{}, own{};
         Jit::host_x87 = false;

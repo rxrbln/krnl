@@ -712,6 +712,9 @@ void Win::push_msg(const WinMsg& message) {
     _msg_queue.push_back(m);
 }
 
+// An EXCEPTION_RECORD, and where the CONTEXT follows, so that FXSAVE can store into it; its x87 state is at 28, that of SSE at 204
+static constexpr uint32_t kContextAt = 84, kContextFp = 28;
+
 uint8_t Win::emit_trap_bytes(uint8_t* p) const {
     if (_trap_mode == TrapMode::kVmcall) {
         p[0] = 0x0Fu; p[1] = 0x01u; p[2] = 0xC1u; // VMCALL (Intel VT-x)
@@ -1238,6 +1241,30 @@ bool Win::start(Machine& machine, const char* path, int argc, char* const* argv,
         (void)emit_trap_bytes(p + 7u);
     }
 
+    // Around the handler of an exception: the state of x87 and SSE goes into its CONTEXT, and comes from there at the end
+    _exception_stub_va = _next_thunk_va;
+    _next_thunk_va += 64u;
+    {
+        static constexpr uint8_t kStore[] = {
+            0x8B, 0x44, 0x24, 0x0C,         // mov eax, [esp + 12]
+            0x0F, 0xAE, 0x80, 204, 0, 0, 0, // fxsave [eax + 204]
+            0xDD, 0x70, kContextFp,         // fnsave [eax + 28]
+            0xDD, 0x60, kContextFp,         // frstor [eax + 28]
+            0xDB, 0xE2,                     // fnclex
+            0xB8};                          // mov eax, kApiException
+        static constexpr uint8_t kLoad[] = {
+            0x0F, 0xAE, 0x8C, 0x24, 204, 0, 0, 0, // fxrstor [esp + 204]
+            0xDB, 0xE3,                           // fninit
+            0xDD, 0x64, 0x24, kContextFp,         // frstor [esp + 28]
+            0x8B, 0xA4, 0x24, 196, 0, 0, 0,       // mov esp, [esp + 196]
+            0x58, 0xC3};                          // pop eax; ret
+        uint8_t* const p = _base + _exception_stub_va;
+        memcpy(p, kStore, sizeof(kStore));
+        Vm::store(p + sizeof(kStore), uint32_t{kApiException});
+        (void)emit_trap_bytes(p + sizeof(kStore) + 4);
+        memcpy(p + 32, kLoad, sizeof(kLoad));
+    }
+
     // Emit thread exit return sentinel stub (when ThreadProc returns, ECX=exitcode, EAX=kApiThreadExit):
     _thread_exit_stub_va = _next_thunk_va;
     _next_thunk_va += 16u;
@@ -1743,6 +1770,14 @@ void Win::exit_current_thread(Machine& machine, abi::x86::VmRegs& regs, uint32_t
     }
 }
 
+// The status for the exceptions of the x87, by their priority
+static uint32_t float_status(uint32_t cw, uint32_t sw) {
+    const uint32_t exc = sw & ~cw & X87::kExcMask;
+    if (!exc || (exc & X87::kExcInvalid)) return sw & X87::kExcStack ? 0xC0000092u : 0xC0000090u;
+    return exc & X87::kExcZeroDiv ? 0xC000008Eu : exc & X87::kExcDenorm ? 0xC000008Du : exc & X87::kExcOverflow ? 0xC0000091u
+         : exc & X87::kExcUnderflow ? 0xC0000093u : 0xC000008Fu;
+}
+
 // First-chance x86 SEH for invalid instructions and access faults. The registration record is
 // linked from FS:[0]. Put EXCEPTION_RECORD and CONTEXT on the guest stack.
 bool Win::user_exception(abi::x86::VmRegs& r, uint32_t code, uint32_t address, bool is_write) {
@@ -1763,8 +1798,8 @@ bool Win::user_exception(abi::x86::VmRegs& r, uint32_t code, uint32_t address, b
         wr32(record + 24, address);
     }
     wr32(record + 12, r.rip);
-    const uint32_t c = record + 80;
-    wr32(c, 0x10007);
+    const uint32_t c = record + kContextAt;
+    wr32(c, 0x1002f);
     const uint64_t fields[] = {r.gs.selector, r.fs.selector, r.es.selector, r.ds.selector,
         r.rdi, r.rsi, r.rbx, r.rdx, r.rcx, r.rax, r.rbp, r.rip, r.cs.selector, r.rflags, r.rsp, r.ss.selector};
     for (unsigned i = 0; i < 16; ++i) wr32(c + 140 + 4 * i, static_cast<uint32_t>(fields[i]));
@@ -1773,6 +1808,7 @@ bool Win::user_exception(abi::x86::VmRegs& r, uint32_t code, uint32_t address, b
     r.rsp = record;
     invoke_callback(r, handler, args, 4, false);
     _cb_frames.back().exception_context = c;
+    r.rip = _exception_stub_va;
     return true;
 }
 
@@ -1783,6 +1819,16 @@ bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/
     }
     if (id >= kApiWin16Base && id < kApiWin16Base + 0x10000u) {
         return win16_dispatch(machine, regs, id - kApiWin16Base);
+    }
+    if (id == kApiException) { // the state is stored: to the handler, which starts without exceptions of the x87
+        if (_cb_frames.empty() || !_cb_frames.back().exception_context) return false;
+        const uint32_t record = _cb_frames.back().arg0, fp = _cb_frames.back().exception_context + kContextFp;
+        if (rd32(record) == 0xC0000090u) {
+            wr32(record, float_status(rd32(fp), rd32(fp + 4)));
+            if (const uint32_t at = rd32(fp + 12)) wr32(record + 12, at);
+        }
+        regs.rip = _cb_frames.back().fn_va;
+        return true;
     }
     if (id == kApiCallbackReturn) {
         // Discard SEH frames that unwound out of their handler via longjmp/RtlUnwind.
@@ -1803,6 +1849,11 @@ bool Win::user_syscall(Machine& machine, abi::x86::VmRegs& regs, bool /*mode64*/
                 regs.rdx = rd32(c + 168); regs.rcx = rd32(c + 172); regs.rax = rd32(c + 176);
                 regs.rbp = rd32(c + 180); regs.rip = rd32(c + 184); regs.rsp = rd32(c + 196);
                 regs.rflags = (regs.rflags & ~0xcd5ull) | (rd32(c + 192) & 0xcd5u);
+                if (const uint32_t sp = rd32(c + 196); gptr(sp - 8, 8)) {
+                    wr32(sp - 8, static_cast<uint32_t>(regs.rax)), wr32(sp - 4, static_cast<uint32_t>(regs.rip));
+                    wr32(c + 196, sp - 8);
+                    regs.rsp = c, regs.rip = _exception_stub_va + 32;
+                }
                 return true;
             }
             if (disp == 1u) { // ExceptionContinueSearch: walk FS:[0] chain strictly upward with bounded hops

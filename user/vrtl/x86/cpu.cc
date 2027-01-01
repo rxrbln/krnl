@@ -642,9 +642,10 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now) {
             const bool ud = fvec == static_cast<int32_t>(kVecUd) || ex.vendor_code == 0x0b0f || (ex.vendor_code & 0x38ff) == 0x38ff;
             const bool de = fvec == static_cast<int32_t>(kVecDe);
             const bool bp = fvec == static_cast<int32_t>(kVecBp);
+            const bool mf = fvec == static_cast<int32_t>(kVecMf);
             abi::x86::VmRegs regs{};
-            if ((access || fetch || ud || de || bp) && get_regs(regs)) {
-                const uint32_t code = de ? 0xC0000094u : bp ? 0x80000003u : ud ? 0xC000001Du : 0xC0000005u;
+            if ((access || fetch || ud || de || bp || mf) && get_regs(regs)) {
+                const uint32_t code = mf ? 0xC0000090u : de ? 0xC0000094u : bp ? 0x80000003u : ud ? 0xC000001Du : 0xC0000005u;
                 const uint32_t exc_addr = (access || fetch) ? addr : static_cast<uint32_t>(regs.rip);
                 if (firmware->user_exception(regs, code, exc_addr, is_write)) return set_regs(regs);
             }

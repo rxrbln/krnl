@@ -173,7 +173,7 @@ uintptr_t JitCalls::x87(JitState* s, uintptr_t code, uintptr_t low, uintptr_t mi
     case X87Part::kCopy: return x.copy(0, rm), 0;
     case X87Part::kFlags: {
         const uint32_t flags = x.compare_flags(rm, reg == 5);
-        if (op == 0xDF) x.pop();
+        if (op == 0xDF && flags != X87::kNoFlags) x.pop();
         return flags;
     }
     case X87Part::kArithmetic: return x.arithmetic(op & 7u, reg, static_cast<X87::Source>(op >> 4 & 3u), uint64_t{low} | uint64_t{mid} << 32, op >> 7), 0;

@@ -1644,7 +1644,7 @@ bool Interpreter::step_0f(const Insn& in) {
                     store(va + 24, 4, _sse.mxcsr);
                     store(va + 28, 4, 0xFFFFu); // MXCSR_MASK
                     for (uint32_t i = 0; i < 8; ++i) {
-                        const F80 v = _x87.get(i);
+                        const F80 v = _x87.contents(_x87.phys(i));
                         store(va + 32u + i * 16u, 8, v.sig);
                         store(va + 40u + i * 16u, 2, v.se);
                         store(va + 42u + i * 16u, 4, 0u);
@@ -1676,6 +1676,7 @@ bool Interpreter::step_0f(const Insn& in) {
                     if (mx & ~0xFFFFu) return raise_fault(kVecGp, true, 0);
                     _x87.cw = cw, _x87.sw = sw, _sse.mxcsr = mx;
                     for (uint32_t i = 0; i < 8; ++i) _x87.set(i, {st_sig[i], st_se[i]});
+                    _x87.unseen = 1;
                     for (uint32_t p = 0; p < 8; ++p) _x87.set_empty_phys(p, !(ftw >> p & 1u));
                     for (uint32_t i = 0; i < nxmm; ++i) _sse.xmm[i][0] = xmm_tmp[i][0], _sse.xmm[i][1] = xmm_tmp[i][1];
                 }
@@ -2694,7 +2695,8 @@ JitState::Segment Interpreter::jit_segment(Seg seg, const abi::x86::VmSeg& desc)
 void Interpreter::set_shape() {
     static_assert(offsetof(abi::x86::VmRegs, gs) == offsetof(abi::x86::VmRegs, cs) + 5u * sizeof(abi::x86::VmSeg));
     const bool is_linux_user = _machine.firmware() && _machine.firmware()->linux_user();
-    const uint64_t cr0_bits = _g.cr0 & (kCr0Pe | kCr0Pg | kCr0Ts);
+    const uint64_t cr0_bits = _g.cr0 & (kCr0Pe | kCr0Pg | kCr0Ts | kCr0Ne);
+    const uint8_t numeric = (_g.cr0 & kCr0Ne) ? JitShape::kNumericError : 0;
     const uint64_t rflags_vm = _g.rflags & kEflagsVm;
     const uint64_t efer_lma = _g.efer & kEferLma;
     const uint32_t map_gen = _machine.vm().map_generation();
@@ -2755,14 +2757,14 @@ void Interpreter::set_shape() {
         _state.page_map = arena_ok ? _jit.page_map(user_size) : nullptr;
         _state.vga_direct = nullptr;
         if (_mode == 8) {
-            JitShape shape{8, 8, 0x0Fu, static_cast<uint8_t>(8u | (arena_ok ? (16u | 32u) : 0u) | (_cpl ? 128u : 0u))};
+            JitShape shape{8, 8, static_cast<uint8_t>(0x0Fu | numeric), static_cast<uint8_t>(8u | (arena_ok ? (16u | 32u) : 0u) | (_cpl ? 128u : 0u))};
             _state.dispatch = _jit.dispatch_table();
             _state.dispatch_tag = _jit.dispatch_tag_for(0, 0xFFFFFFFFu, shape);
             _shape = shape;
             save_cache();
             return;
         }
-        JitShape shape{_mode, _stack, 0, static_cast<uint8_t>(8u | (arena_ok ? 16u : 0u) | (_cpl ? 128u : 0u))};
+        JitShape shape{_mode, _stack, numeric, static_cast<uint8_t>(8u | (arena_ok ? 16u : 0u) | (_cpl ? 128u : 0u))};
         const abi::x86::VmSeg* const segments[] = {&_g.es, &_g.cs, &_g.ss, &_g.ds, &_g.fs, &_g.gs};
         for (uint32_t i = 0; i < 6; ++i) {
             JitState::Segment& s = _state.segments[i];
@@ -2784,7 +2786,7 @@ void Interpreter::set_shape() {
         _state.code_map = nullptr;
         _state.page_map = nullptr;
         _state.vga_direct = nullptr;
-        JitShape shape{8, 8, 0x0Fu, static_cast<uint8_t>(_cpl ? 128u : 0u)};
+        JitShape shape{8, 8, static_cast<uint8_t>(0x0Fu | numeric), static_cast<uint8_t>(_cpl ? 128u : 0u)};
         if (_machine.vm().software() && !(_g.cr0 & kCr0Ts)) shape.direct |= 8u;
         _state.dispatch = _jit.dispatch_table();
         _state.dispatch_tag = _jit.dispatch_tag_for(0u, 0xFFFFFFFFu, shape);
@@ -2792,7 +2794,7 @@ void Interpreter::set_shape() {
         save_cache();
         return;
     }
-    JitShape shape{_mode, _stack, 0, static_cast<uint8_t>(_cpl ? 128u : 0u)};
+    JitShape shape{_mode, _stack, numeric, static_cast<uint8_t>(_cpl ? 128u : 0u)};
     const abi::x86::VmSeg* const segments[] = {&_g.es, &_g.cs, &_g.ss, &_g.ds, &_g.fs, &_g.gs};
     const bool real = !(_g.cr0 & kCr0Pe);
     bool real64k = real;

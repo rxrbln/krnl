@@ -42,8 +42,9 @@ struct F80Unit {
 
     uint32_t precision = 64, rounding = 0;
     uint16_t raised = 0;
+    bool scales = false; // an overflow is not masked: the result of an operation on registers is divided by 2^24576
 
-    explicit F80Unit(uint16_t cw) : rounding((cw >> 10) & 3u) {
+    explicit F80Unit(uint16_t cw) : rounding((cw >> 10) & 3u), scales(!(cw & kOverflow)) {
         const uint32_t pc = (cw >> 8) & 3u;
         precision = pc == 0 ? 24u : pc == 2 ? 53u : 64u;
     }

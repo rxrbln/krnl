@@ -1457,7 +1457,7 @@ Fpu Jit::fpu_for(const Region& r) {
     if (host_x87 && x.masked()) return Fpu::kHost;
     if (sizeof(uintptr_t) == 8 && x.extended(true)) return Fpu::kExtended;
     x.narrow();
-    if (x.wide) return Fpu::kAny;
+    if (x.wide || ((r.shape.flat & JitShape::kNumericError) && !(x.cw & X87::kExcInvalid))) return Fpu::kAny;
     return precision == 2 ? Fpu::kDouble : precision == 0 ? Fpu::kSingle : Fpu::kAny;
 }
 

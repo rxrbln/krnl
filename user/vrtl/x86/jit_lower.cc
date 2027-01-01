@@ -372,6 +372,12 @@ Block* Lowering::retry() {
     return bb;
 }
 
+void Lowering::unless_nan(Value numbers) {
+    Block* const go_on = _b.block();
+    _b.br(numbers, go_on, retry(), RirBuilder::kAlways);
+    _b.bb = go_on;
+}
+
 Block* Lowering::leaving(Value rip, bool retry, uint32_t chain_cost) {
     Block *const here = _b.bb, *const leave_bb = _b.block();
     const Env env = _env;
@@ -661,7 +667,7 @@ void Lowering::step(const JitInsn& n) {
     }
     _env = Env{};
     _env.no_hoist = true;
-    if (_uses_x87 && ((n.in.op >= 0xD8 && n.in.op <= 0xDF) || n.in.op == (kOp0F | 0xAE))) check_x87(n.rip + n.in.len);
+    if (_uses_x87 && n.in.touches_x87()) check_x87(n.rip + n.in.len);
     if (_fpu == Fpu::kHost && n.in.touches_x87()) x87_to_host(n.rip + n.in.len, false);
 }
 
@@ -2286,11 +2292,12 @@ void Lowering::run() {
     if (_fpu == Fpu::kHost) {
         _host_x87_slot = _b.slot(32, 16);
         x87_to_host(_region.rip, true);
-    } else if (kHostX87 && !_b.wide && std::any_of(_region.insns.begin(), _region.insns.end(), [](const JitInsn& n) { return n.in.xmm(); })) {
+    } else if (kHostX87 && (_uses_x87 || std::any_of(_region.insns.begin(), _region.insns.end(), [&](const JitInsn& n) {
+                   return (n.in.op >= 0xD8 && n.in.op <= 0xDF) || n.in.op == 0x9B || (!_b.wide && n.in.xmm());
+               }))) {
         x87_part(JitCalls::X87Part::kFromHost);
     }
     if (_uses_x87) {
-        if (kHostX87) x87_part(JitCalls::X87Part::kFromHost);
         const size_t sw_off = offsetof(JitState, x87) + offsetof(X87, sw);
         _b.store(4, _x87_top_slot, _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, sw_off), _b.c(11)), _b.c(7)));
         Block *const fits = _b.block(), *const miss = _b.block(), *const other = _fpu == Fpu::kExtended ? _b.block() : miss;

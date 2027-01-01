@@ -46,8 +46,9 @@ struct JitBlock {
 // What the code is translated for besides its address
 struct JitShape {
     uint8_t mode = 0, stack = 0; // bytes of addresses in the code and stack segments
-    static constexpr uint8_t kPagesBehind = 0x40;
-    uint8_t flat = 0;            // the segments with all of the address space, and kPagesBehind: pages are looked up behind the direct ranges
+    static constexpr uint8_t kPagesBehind = 0x40, kNumericError = 0x80;
+    uint8_t flat = 0;            // the segments with all of the address space, kPagesBehind: pages are looked up behind the direct ranges,
+                                 // and kNumericError: an error of the x87 is an exception of its next instruction
     uint8_t direct = 0;          // bit 0: low RAM (<0xA0000) direct, bit 1: high RAM (>=1 MiB) direct, ..., bit 7: user CPL (3)
     bool operator==(const JitShape&) const = default;
 };
