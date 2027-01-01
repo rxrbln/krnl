@@ -736,7 +736,7 @@ void map_ram() {
     auto* const boot_l0 = reinterpret_cast<uint64_t*>(phys_ptr(hal_boot_l0_pa));
     boot_l0[0] = PageFmt{}.table(ptr_phys(&g_direct_l1[0]));
     asm volatile("dc cvac, %0" : : "r"(boot_l0) : "memory");
-    asm volatile("dsb ishst; isb" ::: "memory");
+    asm volatile("dsb ish; isb" ::: "memory");
     g_ram_end = end;
 
     g_direct_l0[0] = PageFmt{}.table(ptr_phys(&g_direct_l1[0]));

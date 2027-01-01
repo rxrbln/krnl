@@ -35,6 +35,7 @@ static int play(media::Demuxer& demux, unsigned id, media::VideoDecoder& decoder
         const auto t = now_us();
         if (!decoder.decode(packet, frame) || !frame.valid()) {
             printf("Decode failed at frame %d\n", frames);
+            SDL_DestroyTexture(texture);
             return 1;
         }
         const auto decoded = now_us();
@@ -49,6 +50,7 @@ static int play(media::Demuxer& demux, unsigned id, media::VideoDecoder& decoder
         if (!texture || SDL_UpdateTexture(texture, nullptr, frame.rgba.data(), 4 * dst.w) ||
             SDL_RenderCopy(renderer, texture, nullptr, &dst)) {
             printf("Render failed at frame %d\n", frames);
+            SDL_DestroyTexture(texture);
             return 1;
         }
         SDL_RenderPresent(renderer);
@@ -63,6 +65,7 @@ static int play(media::Demuxer& demux, unsigned id, media::VideoDecoder& decoder
             else if (remaining > 1000) usleep(static_cast<unsigned>(remaining));
         }
     }
+    SDL_DestroyTexture(texture);
     printf("frames=%d elapsed_us=%lld decode_us=%lld draw_us=%lld late=%d hash=%x\n",
            frames, now_us() - start, decode_us, draw_us, late, hash);
     return frames ? 0 : 1;

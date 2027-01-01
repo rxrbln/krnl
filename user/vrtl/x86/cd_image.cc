@@ -345,7 +345,7 @@ void CdAudio::stop() {
 
 void CdAudio::mix(int32_t* stereo_accum, size_t frames, uint32_t rate) {
     Guard g(_mutex);
-    if (!playing() || !frames || !rate) return;
+    if (!playing() || !_disc || !frames || !rate) return;
     const uint64_t step = (44100ull << 16) / rate;
     for (size_t i = 0; i < frames && _pos < _end; ++i) {
         if (stereo_accum) {

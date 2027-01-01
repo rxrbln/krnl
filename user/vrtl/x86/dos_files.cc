@@ -61,6 +61,7 @@ bool Dos::add_drive(char letter, const char* path, bool read_only, bool is_cd) {
     const uint8_t idx = static_cast<uint8_t>(upper(letter) - 'A');
     if (idx >= 26 || !path || !*path) return false;
     Drive& d = _drives[idx];
+    if (d.is_cd) _cd_audio.stop();
     if (d.dir_fd >= 0) close(d.dir_fd), d.dir_fd = -1;
     d.reset();
     d.root.clear();

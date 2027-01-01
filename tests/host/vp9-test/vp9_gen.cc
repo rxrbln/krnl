@@ -72,7 +72,7 @@ struct GenBool {
     // magnitudes before the 8-bit path narrows coefficients to int16_t. Otherwise
     // e.g. 66025 wraps to 489 and a nonconforming block can pass the check.
     void check_coefficient(int64_t magnitude) {
-        if (replay) return;
+        if (replay || !dec) return;
         const int64_t limit = dec->bit_depth_ == 8 ? 16000 : dec->bit_depth_ == 10 ? 32000 : 256000;
         block_sum += magnitude;
         // The FFmpeg reference also needs coefficients to fit in 16 bits.

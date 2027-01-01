@@ -84,7 +84,10 @@ static int32_t receive_video(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cc
             !valid_surface_bounds(dev, surface)) return abi::kErrInval;
         if (req.x) {
             const auto* bo = gem_find(req.x);
-            if (!bo || (bo->fmt != abi::Fmt2d::kXrgb8888 && bo->fmt != abi::Fmt2d::kArgb8888))
+            if (!bo || bo->sys || (bo->fmt != abi::Fmt2d::kXrgb8888 && bo->fmt != abi::Fmt2d::kArgb8888))
+                return abi::kErrInval;
+            if (direct && ((bo->flags & (abi::kGemFlagBuffer | abi::kGemFlagTexture)) ||
+                           !(bo->use & abi::kTexUseScanout)))
                 return abi::kErrInval;
         } else if (dev->fmt != abi::Fmt2d::kXrgb8888 && dev->fmt != abi::Fmt2d::kArgb8888) {
             return abi::kErrInval;
