@@ -211,7 +211,7 @@ void synth_base_heap(uint32_t* h, const FrameConfig& cfg, UseRegs& use) {
     const uint32_t sp = cfg.stride_px;
 
     // 1. Render target PBE / background / tile descriptors
-    pixel_event(c, h, va.heap, { cfg.target_va, sp, cfg.target_fmt, 0u, 0u, sp - 1u, hgt - 1u }, use);
+    pixel_event(c, h, va.heap, { cfg.target_va, sp, cfg.target_fmt, 0u, 0u, w - 1u, hgt - 1u }, use);
 
     // Clear background object PDS + USE (at heap+0x0C0 / +0x100)
     uint32_t* p = h + 0x030u;

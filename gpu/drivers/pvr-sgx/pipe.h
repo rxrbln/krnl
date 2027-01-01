@@ -81,6 +81,7 @@ private:
     bool     scanout_at_surf0_ = false;
     uintptr_t fb_cpu_base_ = 0u;
     uint64_t fb_vram_bytes_ = 0u;
+    uint64_t fb_fb_bytes_ = 0u;
 
     // Active batched render pass
     bool                pass_active_ = false;
@@ -261,6 +262,16 @@ private:
     uint32_t            tex_cache_count_ = 0u;
     uint32_t            tex_dirty_start_ = 0u;
     uint32_t            tex_dirty_end_ = 0u;
+
+    // Zero-copy direct GTT VRAM texture clean tracker (avoids re-flushing unchanged static textures)
+    struct DirectTexClean {
+        uintptr_t mem_start = 0u;
+        uint64_t  mem_size = 0u;
+        uint32_t  serial = 0u;
+    };
+    static constexpr uint32_t kDirectCleanSize = 8u;
+    DirectTexClean      direct_clean_[kDirectCleanSize]{};
+    uint32_t            direct_clean_count_ = 0u;
 
     uint32_t            hw_draws_ = 0u;
     uint32_t            hw_clears_ = 0u;

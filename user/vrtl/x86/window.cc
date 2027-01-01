@@ -111,18 +111,45 @@ bool Window::open(uint32_t width, uint32_t height, uint32_t surf_w, uint32_t sur
     _surf_w = _gpu_scale ? surf_w : width;
     _surf_h = _gpu_scale ? surf_h : height;
     _surf_fmt = filter_active ? abi::Fmt2d::kXrgb8888 : _req_fmt;
-    const uint32_t surf_flags = (_pipe_filter.ready() && _session >= 0 && (_drm.caps & abi::kDrmCapPipeHw) != 0)
-                                    ? abi::kGemFlagVram : 0u;
-    _surface = _drm.create(_surf_fmt, _surf_w, _surf_h, 0, surf_flags);
-    if (!_surface && surf_flags != 0u) _surface = _drm.create(_surf_fmt, _surf_w, _surf_h);
-    if (!_surface && _surf_fmt != abi::Fmt2d::kXrgb8888) {
-        _surf_fmt = abi::Fmt2d::kXrgb8888;
+    const bool need_surface = _session >= 0 || !_pipe_filter.ready();
+    if (need_surface) {
+        const uint32_t surf_flags = (_pipe_filter.ready() && _session >= 0 && (_drm.caps & abi::kDrmCapPipeHw) != 0)
+                                        ? abi::kGemFlagVram : 0u;
         _surface = _drm.create(_surf_fmt, _surf_w, _surf_h, 0, surf_flags);
         if (!_surface && surf_flags != 0u) _surface = _drm.create(_surf_fmt, _surf_w, _surf_h);
+        if (!_surface && _surf_fmt != abi::Fmt2d::kXrgb8888) {
+            _surf_fmt = abi::Fmt2d::kXrgb8888;
+            _surface = _drm.create(_surf_fmt, _surf_w, _surf_h, 0, surf_flags);
+            if (!_surface && surf_flags != 0u) _surface = _drm.create(_surf_fmt, _surf_w, _surf_h);
+        }
+        if (!_surface) return false;
     }
-    if (!_surface) return false;
     _fresh = true, _shown_stale = false, _full_streak = 0;
     if (_session < 0) { // no desktop
+        // Allocate double/triple-buffered full-screen VRAM scanout BOs for zero-copy hardware page flips
+        // (avoids single-buffered front-buffer tearing, synchronous 3D flush stalls, and CPU vblank busy-spins).
+        _flip_count = _flip_idx = 0;
+        if ((_drm.caps & abi::kDrmCapPageFlip) != 0 && _drm.width && _drm.height) {
+            for (uint32_t i = 0; i < 3u; ++i) {
+                abi::DrmReq q{};
+                q.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
+                q.width = _drm.width;
+                q.height = _drm.height;
+                q.flags = abi::kGemFlagVram;
+                q.x = abi::kTexUseTarget | abi::kTexUseScanout;
+                abi::DrmResp r{};
+                if (_drm.call(q, r) == 0 && r.handle && r.pitch == _drm.pitch && r.vram_off != 0u) {
+                    _flip_bo[_flip_count++] = r.handle;
+                } else {
+                    if (r.handle) _drm.destroy(r.handle);
+                    break;
+                }
+            }
+            if (_flip_count < 2u) {
+                for (uint32_t i = 0; i < _flip_count; ++i) _drm.destroy(_flip_bo[i]), _flip_bo[i] = 0;
+                _flip_count = 0;
+            }
+        }
         _drm.begin(abi::GpuCmdOp::kFillRect);
         _drm.put(abi::kDrmHandleScanout, 0u, 0u, _drm.width, _drm.height, 0u);
         _drm.end();
@@ -156,6 +183,8 @@ void Window::close_drm() {
     }
     _pipe_filter.destroy(_drm);
     _pipe_filter_tried = false, _sw_filter_active = false;
+    for (uint32_t i = 0; i < _flip_count; ++i) _drm.destroy(_flip_bo[i]), _flip_bo[i] = 0;
+    _flip_count = _flip_idx = 0;
     _drm.destroy(_surface);
     _surface = _width = _height = _surf_w = _surf_h = 0, _gpu_scale = false;
 }
@@ -234,6 +263,7 @@ bool Window::draw(const Picture& p, const DirtyMask& dirty) {
         bool src_created = false;
         const uint32_t src_tex = _pipe_filter.ensure_source(_drm, p.width, p.height, p.format, &src_created);
         if (!src_tex) return false;
+        const bool double_buf = (!_window && _flip_count >= 2u);
         const bool need_full = _fresh || src_created || _filter_spec.full_frame || !dirty.active;
         const uint32_t sy0 = (!need_full && dirty.min_y < dirty.max_y) ? dirty.min_y : 0u;
         const uint32_t sy1 = (!need_full && dirty.min_y < dirty.max_y && dirty.max_y < p.height) ? dirty.max_y : p.height;
@@ -246,52 +276,100 @@ bool Window::draw(const Picture& p, const DirtyMask& dirty) {
             memcpy(raw, src_bytes + size_t{cur} * row_bytes, size_t{out_h} * row_bytes);
             cur += out_h;
         }
-        const uint32_t w = _window ? _width : (_width < _drm.width ? _width : _drm.width);
-        const uint32_t h = _window ? _height : (_height < _drm.height ? _height : _drm.height);
-        const uint32_t x = _window ? 0u : (_drm.width - w) / 2u;
-        const uint32_t y0 = _window ? 0u : (_drm.height - h) / 2u;
-        // Expand dirty clip by +/-2 source rows for neighborhood filters like EPX; full rect for distortion/compute filters.
-        const uint32_t pad_sy0 = need_full ? 0u : (sy0 > 2u ? sy0 - 2u : 0u);
-        const uint32_t pad_sy1 = need_full ? p.height : (sy1 + 2u < p.height ? sy1 + 2u : p.height);
-        const uint32_t dy0 = need_full ? 0u : static_cast<uint32_t>(uint64_t{pad_sy0} * h / p.height);
-        const uint32_t dy1_raw = need_full ? h : static_cast<uint32_t>((uint64_t{pad_sy1} * h + p.height - 1u) / p.height);
+        uint32_t w = _window ? _width : (_width < _drm.width ? _width : _drm.width);
+        uint32_t h = _window ? _height : (_height < _drm.height ? _height : _drm.height);
+        uint32_t x = _window ? 0u : (_drm.width - w) / 2u;
+        uint32_t y0 = _window ? 0u : (_drm.height - h) / 2u;
+        // Keep bare-console HW-pipe active rect 16-px tile-aligned so tile GPUs accept scissored kPipeClear
+        // without CPU clear fallback or background loadback.
+        if (double_buf && (_drm.caps & abi::kDrmCapPipeHw) != 0) {
+            if ((x & 15u) != 0u) x &= ~15u;
+            if ((y0 & 15u) != 0u) y0 &= ~15u;
+            if ((w & 15u) != 0u) {
+                const uint32_t aw = (w + 15u) & ~15u;
+                w = (x + aw <= _drm.width) ? aw : (w & ~15u);
+            }
+            if ((h & 15u) != 0u) {
+                const uint32_t ah = (h + 15u) & ~15u;
+                h = (y0 + ah <= _drm.height) ? ah : (h & ~15u);
+            }
+        }
+        // Double/triple-buffered flip BOs hold an older frame, so always draw the full active rect with clear_dst=true.
+        const bool draw_full = double_buf || need_full;
+        const uint32_t pad_sy0 = draw_full ? 0u : (sy0 > 2u ? sy0 - 2u : 0u);
+        const uint32_t pad_sy1 = draw_full ? p.height : (sy1 + 2u < p.height ? sy1 + 2u : p.height);
+        const uint32_t dy0 = draw_full ? 0u : static_cast<uint32_t>(uint64_t{pad_sy0} * h / p.height);
+        const uint32_t dy1_raw = draw_full ? h : static_cast<uint32_t>((uint64_t{pad_sy1} * h + p.height - 1u) / p.height);
         const uint32_t dy = dy0 < h ? dy0 : h, dy1 = dy1_raw < h ? dy1_raw : h, dh = dy1 > dy ? dy1 - dy : 0u;
         if (!dh) return true;
-        const uint32_t dst_handle = _window ? _surface : abi::kDrmHandleScanout;
+        const uint32_t dst_handle = _window ? _surface : (double_buf ? _flip_bo[_flip_idx] : abi::kDrmHandleScanout);
+        if (double_buf) _flip_idx = (_flip_idx + 1u) % _flip_count;
         const bool clear_dst = (dy == 0u && dh == h);
         if (!_pipe_filter.emit(_drm, dst_handle, src_tex, p.width, p.height,
                                x, y0, w, h, x, y0 + dy, w, dh, _filter_frame++, clear_dst))
             return false;
         if (_window) return _drm.submit() == 0 && request(abi::WmOp::kCommit) == 0;
-        _drm.begin(abi::GpuCmdOp::kPresent);
-        _drm.put(abi::kDrmHandleScanout, x, y0 + dy, w, dh, 0u);
-        _drm.end();
+        if (double_buf) {
+            const uint32_t flip_flags = (_drm.caps & abi::kDrmCapBufferedFlip)
+                                            ? (abi::kPageFlipFlagBuffered | abi::kPageFlipFlagMailbox)
+                                            : 0u;
+            _drm.begin(abi::GpuCmdOp::kPresent);
+            _drm.put(dst_handle, 0u, 0u, _drm.width, _drm.height, flip_flags);
+            _drm.end();
+        } else {
+            _drm.begin(abi::GpuCmdOp::kPresent);
+            _drm.put(abi::kDrmHandleScanout, x, y0 + dy, w, dh, 0u);
+            _drm.end();
+        }
         return _drm.submit() == 0;
     }
     if (_sw_filter_active) {
         const uint32_t w = _window ? _width : (_width < _drm.width ? _width : _drm.width);
         const uint32_t h = _window ? _height : (_height < _drm.height ? _height : _drm.height);
-        _sw_filter_buf.resize(size_t{w} * h);
         media::FilterSurface s{const_cast<uint8_t*>(src_bytes), p.width, p.height, static_cast<uint32_t>(row_bytes), to_filter_fmt(p.format)};
-        media::FilterSurface d{reinterpret_cast<uint8_t*>(_sw_filter_buf.data()), w, h, w * 4u, media::FilterPixelFmt::Bgra8};
-        if (!_sw_filter.apply(d, s, _filter_frame++)) return false;
-        _fresh = false;
-        const auto* out_bytes = reinterpret_cast<const uint8_t*>(_sw_filter_buf.data());
-        for (uint32_t cur = 0; cur < h;) {
-            uint32_t out_h = h - cur;
-            uint8_t* const raw = _drm.begin_tex_write(_surface, _surf_fmt, 0, cur, w, out_h, 1u);
-            if (!raw) return false;
-            memcpy(raw, out_bytes + size_t{cur} * w * 4u, size_t{out_h} * w * 4u);
-            cur += out_h;
+        uint32_t direct_h = h;
+        uint8_t* direct_raw = (h > 0u && size_t{w} * h * 4u <= usr::Drm2d::kMaxCmdBytes)
+                                  ? _drm.begin_tex_write(_surface, _surf_fmt, 0, 0, w, direct_h, 1u)
+                                  : nullptr;
+        if (direct_raw && direct_h == h) {
+            media::FilterSurface d{direct_raw, w, h, w * 4u, media::FilterPixelFmt::Bgra8};
+            if (!_sw_filter.apply(d, s, _filter_frame++)) return false;
+        } else {
+            _sw_filter_buf.resize(size_t{w} * h);
+            media::FilterSurface d{reinterpret_cast<uint8_t*>(_sw_filter_buf.data()), w, h, w * 4u, media::FilterPixelFmt::Bgra8};
+            if (!_sw_filter.apply(d, s, _filter_frame++)) return false;
+            const auto* out_bytes = reinterpret_cast<const uint8_t*>(_sw_filter_buf.data());
+            for (uint32_t cur = 0; cur < h;) {
+                uint32_t out_h = h - cur;
+                uint8_t* const raw = _drm.begin_tex_write(_surface, _surf_fmt, 0, cur, w, out_h, 1u);
+                if (!raw) return false;
+                memcpy(raw, out_bytes + size_t{cur} * w * 4u, size_t{out_h} * w * 4u);
+                cur += out_h;
+            }
         }
+        _fresh = false;
         if (_window) return _drm.submit() == 0 && request(abi::WmOp::kCommit) == 0;
         const uint32_t x = (_drm.width - w) / 2u, y0 = (_drm.height - h) / 2u;
-        _drm.begin(abi::GpuCmdOp::kBlit2d);
-        _drm.put(abi::kDrmHandleScanout, _surface, x, y0, 0u, 0u, w, h);
-        _drm.end();
-        _drm.begin(abi::GpuCmdOp::kPresent);
-        _drm.put(abi::kDrmHandleScanout, x, y0, w, h, 0u);
-        _drm.end();
+        if (_flip_count >= 2u) {
+            const uint32_t dst_bo = _flip_bo[_flip_idx];
+            _flip_idx = (_flip_idx + 1u) % _flip_count;
+            _drm.begin(abi::GpuCmdOp::kBlit2d);
+            _drm.put(dst_bo, _surface, x, y0, 0u, 0u, w, h);
+            _drm.end();
+            const uint32_t flip_flags = (_drm.caps & abi::kDrmCapBufferedFlip)
+                                            ? (abi::kPageFlipFlagBuffered | abi::kPageFlipFlagMailbox)
+                                            : 0u;
+            _drm.begin(abi::GpuCmdOp::kPresent);
+            _drm.put(dst_bo, 0u, 0u, _drm.width, _drm.height, flip_flags);
+            _drm.end();
+        } else {
+            _drm.begin(abi::GpuCmdOp::kBlit2d);
+            _drm.put(abi::kDrmHandleScanout, _surface, x, y0, 0u, 0u, w, h);
+            _drm.end();
+            _drm.begin(abi::GpuCmdOp::kPresent);
+            _drm.put(abi::kDrmHandleScanout, x, y0, w, h, 0u);
+            _drm.end();
+        }
         return _drm.submit() == 0;
     }
 
@@ -405,6 +483,24 @@ bool Window::draw(const Picture& p, const DirtyMask& dirty) {
     const uint32_t dy1_raw = _gpu_scale ? static_cast<uint32_t>((uint64_t{dirty_y1} * h + p.height - 1u) / p.height) : dirty_y1;
     const uint32_t dy = dy0 < h ? dy0 : h, dy1 = dy1_raw < h ? dy1_raw : h, dh = dy1 > dy ? dy1 - dy : 0u;
     if (dh) {
+        if (_gpu_scale && _flip_count >= 2u) {
+            const uint32_t dst_bo = _flip_bo[_flip_idx];
+            _flip_idx = (_flip_idx + 1u) % _flip_count;
+            const bool hw_linear = (_drm.caps & abi::kDrmCapCompositeHw) != 0 && ((w % p.width) != 0 || (h % p.height) != 0);
+            const uint32_t flags = hw_linear ? abi::kCompLinear : 0u;
+            _drm.begin(abi::GpuCmdOp::kComposite);
+            _drm.put(dst_bo, _surface, abi::kPipeNone, static_cast<uint32_t>(abi::CompOp::kSrc), flags, 0u, 0xffffffffu,
+                     x, y0, w, h);
+            _drm.put(x, y0, w, h, 0u, 0u, p.width, p.height);
+            _drm.end();
+            const uint32_t flip_flags = (_drm.caps & abi::kDrmCapBufferedFlip)
+                                            ? (abi::kPageFlipFlagBuffered | abi::kPageFlipFlagMailbox)
+                                            : 0u;
+            _drm.begin(abi::GpuCmdOp::kPresent);
+            _drm.put(dst_bo, 0u, 0u, _drm.width, _drm.height, flip_flags);
+            _drm.end();
+            return _drm.submit() == 0;
+        }
         if (_gpu_scale) {
             const bool hw_linear = (_drm.caps & abi::kDrmCapCompositeHw) != 0 && ((w % p.width) != 0 || (h % p.height) != 0);
             const uint32_t flags = hw_linear ? abi::kCompLinear : 0u;
@@ -428,7 +524,7 @@ bool Window::draw(const Picture& p, const DirtyMask& dirty) {
 
 bool Window::present_one(Picture& p, const DirtyMask& dirty) {
     if (__atomic_load_n(&_failed, __ATOMIC_ACQUIRE) || !_drm.open(2u << 20)) return fail();
-    if (!_surface) connect();
+    if (!_width) connect();
     uint32_t width = 0, height = 0;
     fit(p, width, height);
     if (!width || !height) return true;
@@ -439,7 +535,7 @@ bool Window::present_one(Picture& p, const DirtyMask& dirty) {
     const uint32_t want_sw = want_gpu_scale ? p.width : width;
     const uint32_t want_sh = want_gpu_scale ? p.height : height;
     const abi::Fmt2d want_fmt = sanitize_fmt(p.format);
-    return (((_surface && width == _width && height == _height && want_sw == _surf_w && want_sh == _surf_h && want_fmt == _req_fmt) ||
+    return (((_width && width == _width && height == _height && want_sw == _surf_w && want_sh == _surf_h && want_fmt == _req_fmt) ||
              open(width, height, p.width, p.height, want_fmt)) &&
             draw(p, dirty)) ||
            fail();

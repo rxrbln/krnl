@@ -871,16 +871,7 @@ void Pipe::discard(fb::FbDev* display, uintptr_t start, uint64_t bytes) {
         deferred_clear_ = false;
     }
     // Evict any cached texture overlapping the modified/freed memory range.
-    if (bytes > 0u) {
-        for (uint32_t i = 0u; i < tex_cache_count_; ) {
-            const auto& e = tex_cache_[i];
-            if (e.mem_start < start + bytes && start < e.mem_start + e.mem_size) {
-                tex_cache_[i] = tex_cache_[--tex_cache_count_];
-            } else {
-                ++i;
-            }
-        }
-    }
+    if (bytes > 0u) evict_textures(start, bytes);
 }
 
 P::Query* Pipe::query_create(abi::PipeQueryType type, uint32_t stream) {

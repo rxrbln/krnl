@@ -27,7 +27,8 @@ struct CompiledFilterIr {
 // Compiles any FilterSpec (built-in Nearest/Linear/EPX/CRT GLSL, custom GLSL fragment/compute,
 // or custom Vulkan SPIR-V fragment/compute) into validated gpu::shader::Module IR ready for
 // either gpu-srv (HW GPU or server Rivr-JIT) or in-process Rivr-JIT execution.
-inline bool compile_filter_ir(const FilterSpec& spec, CompiledFilterIr& out, bool prefer_compute = false) {
+inline bool compile_filter_ir(const FilterSpec& spec, CompiledFilterIr& out, bool prefer_compute = false,
+                              bool allow_mask_lut = false) {
     using namespace gpu::shader;
     out = CompiledFilterIr{};
     if (!spec.active()) return false;
@@ -108,6 +109,8 @@ inline bool compile_filter_ir(const FilterSpec& spec, CompiledFilterIr& out, boo
             return false;
         }
         src = spec.glsl_source.c_str();
+    } else if (allow_mask_lut && !want_compute && spec.stage == FilterStage::Auto && filter_uses_mask_lut(spec.kind)) {
+        src = filter_mask_fs_glsl(spec.kind);
     } else if (filter_is_builtin_shader(spec.kind)) {
         src = want_compute ? filter_cs_glsl(spec.kind) : filter_fs_glsl(spec.kind);
     } else {
@@ -158,7 +161,8 @@ inline bool compile_filter_ir(const FilterSpec& spec, CompiledFilterIr& out, boo
     }
 
     glsl::Shader vs_sh, fs_sh;
-    const char* vs_src = filter_vs_glsl();
+    const bool use_mask = allow_mask_lut && spec.stage == FilterStage::Auto && filter_uses_mask_lut(spec.kind);
+    const char* vs_src = use_mask ? filter_mask_vs_glsl() : filter_vs_glsl();
     if (!glsl::compile(Stage::kVertex, vs_src, std::strlen(vs_src), opt, vs_sh)) {
         out.error = vs_sh.log.data() ? vs_sh.log.data() : "GLSL VS compile failed";
         return false;
@@ -374,9 +378,12 @@ public:
             (void)drm.submit();
         }
         if (src_tex_) { drm.destroy(src_tex_); src_tex_ = 0; }
+        if (mask_tex_) { drm.destroy(mask_tex_); mask_tex_ = 0; }
         if (cs_dst_tex_) { drm.destroy(cs_dst_tex_); cs_dst_tex_ = 0; }
-        src_w_ = src_h_ = cs_dst_w_ = cs_dst_h_ = 0;
+        src_w_ = src_h_ = mask_w_ = mask_h_ = mask_src_w_ = mask_src_h_ = mask_dst_w_ = mask_dst_h_ = cs_dst_w_ = cs_dst_h_ = 0;
         src_fmt_ = abi::PipeFmt::kNone;
+        use_mask_ = false;
+        pipe_bound_ = false;
         ready_ = false;
     }
 
@@ -387,12 +394,14 @@ public:
 
         // Query PipeCaps to check if compute is supported when requested.
         const bool want_compute = (spec_.stage == FilterStage::Compute);
+        const bool want_mask = !want_compute && spec_.stage == FilterStage::Auto && filter_uses_mask_lut(spec_.kind);
         CompiledFilterIr ir;
-        if (!compile_filter_ir(spec_, ir, want_compute)) {
+        if (!compile_filter_ir(spec_, ir, want_compute, want_mask)) {
             err_ = ir.error;
             return false;
         }
         is_compute_ = ir.is_compute;
+        use_mask_ = !is_compute_ && want_mask;
         local_x_ = ir.local_x;
         local_y_ = ir.local_y;
 
@@ -558,13 +567,41 @@ public:
 
         FilterParams fp = make_filter_params(spec_, src_w, src_h, dst_w, dst_h,
                                              clip_x, clip_y, clip_w, clip_h, dst_x, dst_y, src_w, src_h);
-        if (!spec_.has_params && (spec_.kind == FilterKind::CustomGlsl || spec_.kind == FilterKind::CustomSpirv))
+        if (use_mask_) {
+            if (!ensure_mask(drm, src_w, src_h, dst_w, dst_h)) return false;
+            fp.tex_w = static_cast<float>(dst_w) / static_cast<float>(mask_w_);
+            fp.tex_h = static_cast<float>(dst_h) / static_cast<float>(mask_h_);
+        } else if (!spec_.has_params && (spec_.kind == FilterKind::CustomGlsl || spec_.kind == FilterKind::CustomSpirv)) {
             fp.p3 = static_cast<float>(frame_index);
+        }
         if (drm.room() < 256u && drm.submit() != 0) return false;
 
-        drm.begin(abi::GpuCmdOp::kPipeBindShaders);
-        drm.put(vs_id_, fs_id_);
-        drm.end();
+        if (!pipe_bound_) {
+            drm.begin(abi::GpuCmdOp::kPipeBindShaders);
+            drm.put(vs_id_, fs_id_);
+            drm.end();
+            drm.begin(abi::GpuCmdOp::kPipeSetBlend);
+            drm.put(0u, 0u,
+                    static_cast<uint32_t>(abi::PipeBlendFactor::kOne), static_cast<uint32_t>(abi::PipeBlendFactor::kZero),
+                    static_cast<uint32_t>(abi::PipeBlendEq::kAdd),
+                    static_cast<uint32_t>(abi::PipeBlendFactor::kOne), static_cast<uint32_t>(abi::PipeBlendFactor::kZero),
+                    static_cast<uint32_t>(abi::PipeBlendEq::kAdd), 0xFu);
+            drm.end();
+            drm.begin(abi::GpuCmdOp::kPipeSetDepthStencil);
+            drm.put(0u, static_cast<uint32_t>(abi::PipeCompare::kAlways),
+                    0u, 0u, 0u, 0u, 0u, 0u, 0u,
+                    0u, 0u, 0u, 0u, 0u, 0u, 0u);
+            drm.end();
+            drm.begin(abi::GpuCmdOp::kPipeSetRaster);
+            drm.put(abi::kPipeRsFrontCcw, static_cast<uint32_t>(abi::PipeCull::kNone),
+                    static_cast<uint32_t>(abi::PipePolyMode::kFill), static_cast<uint32_t>(abi::PipePolyMode::kFill),
+                    f32(0.0f), f32(0.0f), f32(0.0f), f32(1.0f), f32(1.0f), 0u);
+            drm.end();
+            drm.begin(abi::GpuCmdOp::kPipeSetVertexAttribs);
+            drm.put(0u);
+            drm.end();
+            pipe_bound_ = true;
+        }
         drm.begin(abi::GpuCmdOp::kPipeSetTargets);
         drm.put(1u, abi::kPipeNone, 0u, 0u, dst_handle, 0u, 0u);
         drm.end();
@@ -576,36 +613,35 @@ public:
         drm.begin(abi::GpuCmdOp::kPipeSetScissor);
         drm.put(1u, clip_x, clip_y, clip_w, clip_h);
         drm.end();
-        drm.begin(abi::GpuCmdOp::kPipeSetBlend);
-        drm.put(0u, 0u,
-                static_cast<uint32_t>(abi::PipeBlendFactor::kOne), static_cast<uint32_t>(abi::PipeBlendFactor::kZero),
-                static_cast<uint32_t>(abi::PipeBlendEq::kAdd),
-                static_cast<uint32_t>(abi::PipeBlendFactor::kOne), static_cast<uint32_t>(abi::PipeBlendFactor::kZero),
-                static_cast<uint32_t>(abi::PipeBlendEq::kAdd), 0xFu);
-        drm.end();
         if (clear_dst && (drm.caps & abi::kDrmCapPipeHw) != 0) {
             drm.begin(abi::GpuCmdOp::kPipeClear);
             drm.put(abi::kPipeClearColor, f32(0.0f), f32(0.0f), f32(0.0f), f32(1.0f), f32(1.0f), 0u);
             drm.end();
         }
-        drm.begin(abi::GpuCmdOp::kPipeSetDepthStencil);
-        drm.put(0u, static_cast<uint32_t>(abi::PipeCompare::kAlways),
-                0u, 0u, 0u, 0u, 0u, 0u, 0u,
-                0u, 0u, 0u, 0u, 0u, 0u, 0u);
-        drm.end();
-        drm.begin(abi::GpuCmdOp::kPipeSetRaster);
-        drm.put(abi::kPipeRsFrontCcw, static_cast<uint32_t>(abi::PipeCull::kNone),
-                static_cast<uint32_t>(abi::PipePolyMode::kFill), static_cast<uint32_t>(abi::PipePolyMode::kFill),
-                f32(0.0f), f32(0.0f), f32(0.0f), f32(1.0f), f32(1.0f), 0u);
-        drm.end();
-        drm.begin(abi::GpuCmdOp::kPipeSetVertexAttribs);
-        drm.put(0u);
-        drm.end();
         put_cb(0u, 0u, fp);
-        put_cb(0u, 1u, fp);
-        put_cb(1u, 0u, fp);
-        put_cb(1u, 1u, fp);
+        if (!use_mask_) {
+            put_cb(0u, 1u, fp);
+            put_cb(1u, 0u, fp);
+            put_cb(1u, 1u, fp);
+        }
         put_tex_sampler(1u);
+        if (use_mask_) {
+            const uint32_t swz = static_cast<uint32_t>(abi::kPipeSwzR) |
+                                 (static_cast<uint32_t>(abi::kPipeSwzG) << 8) |
+                                 (static_cast<uint32_t>(abi::kPipeSwzB) << 16) |
+                                 (static_cast<uint32_t>(abi::kPipeSwzA) << 24);
+            drm.begin(abi::GpuCmdOp::kPipeSetTexture);
+            drm.put(1u, 1u, mask_tex_, static_cast<uint32_t>(abi::PipeTexTarget::k2D), swz, 0u, 0u);
+            drm.end();
+            const uint32_t near = static_cast<uint32_t>(abi::PipeFilter::kNearest);
+            const uint32_t wrap_x = static_cast<uint32_t>(mask_w_ < dst_w ? abi::PipeWrap::kRepeat : abi::PipeWrap::kClampToEdge);
+            const uint32_t wrap_y = static_cast<uint32_t>(abi::PipeWrap::kClampToEdge);
+            drm.begin(abi::GpuCmdOp::kPipeSetSampler);
+            drm.put(1u, 1u, wrap_x, wrap_y, wrap_y, near, near, static_cast<uint32_t>(abi::PipeMipFilter::kNone),
+                    f32(0.0f), f32(0.0f), f32(0.0f), 1u, abi::kPipeNone,
+                    f32(0.0f), f32(0.0f), f32(0.0f), f32(1.0f));
+            drm.end();
+        }
         drm.begin(abi::GpuCmdOp::kPipeDraw);
         drm.put(static_cast<uint32_t>(abi::PipePrim::kTriangles), 0u, 3u, 1u, 0u);
         drm.end();
@@ -613,6 +649,44 @@ public:
     }
 
 private:
+    bool ensure_mask(usr::Drm2d& drm, uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h) {
+        if (mask_tex_ && mask_src_w_ == src_w && mask_src_h_ == src_h &&
+            mask_dst_w_ == dst_w && mask_dst_h_ == dst_h) {
+            return true;
+        }
+        uint32_t mw = 0u, mh = 0u;
+        filter_mask_dims(spec_.kind, src_w, dst_w, dst_h, mw, mh);
+        if (!mw || !mh) return false;
+        if (!mask_tex_ || mask_w_ != mw || mask_h_ != mh) {
+            if (mask_tex_) { drm.destroy(mask_tex_); mask_tex_ = 0; }
+            abi::DrmReq q{};
+            q.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
+            q.flags = abi::kGemFlagTexture | abi::kGemFlagVram;
+            q.width = mw;
+            q.height = mh;
+            q.fmt = static_cast<uint32_t>(abi::PipeFmt::kB8G8R8A8Unorm);
+            q.levels = 1u;
+            q.depth = 1u;
+            q.target = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
+            q.x = abi::kTexUseSampled;
+            abi::DrmResp r{};
+            if (drm.call(q, r) != 0 || !r.handle) {
+                q.flags = abi::kGemFlagTexture;
+                if (drm.call(q, r) != 0 || !r.handle) return false;
+            }
+            mask_tex_ = r.handle;
+            mask_w_ = mw;
+            mask_h_ = mh;
+        }
+        std::vector<uint32_t> pixels(size_t{mw} * mh);
+        build_filter_mask_bgra8(spec_, src_w, src_h, dst_w, dst_h, mw, mh, pixels.data());
+        if (!drm.write(mask_tex_, abi::Fmt2d::kXrgb8888, 0u, 0u, mw, mh, pixels.data(), mw * 4u)) return false;
+        mask_src_w_ = src_w;
+        mask_src_h_ = src_h;
+        mask_dst_w_ = dst_w;
+        mask_dst_h_ = dst_h;
+        return true;
+    }
     bool ensure_cs_dst(usr::Drm2d& drm, uint32_t w, uint32_t h) {
         if (cs_dst_tex_ && cs_dst_w_ == w && cs_dst_h_ == h) return true;
         if (cs_dst_tex_) { drm.destroy(cs_dst_tex_); cs_dst_tex_ = 0; }
@@ -640,10 +714,14 @@ private:
     FilterSpec   spec_{};
     uint32_t     vs_id_ = 0, fs_id_ = 0, cs_id_ = 0;
     uint32_t     src_tex_ = 0, src_w_ = 0, src_h_ = 0;
+    uint32_t     mask_tex_ = 0, mask_w_ = 0, mask_h_ = 0;
+    uint32_t     mask_src_w_ = 0, mask_src_h_ = 0, mask_dst_w_ = 0, mask_dst_h_ = 0;
     abi::PipeFmt src_fmt_ = abi::PipeFmt::kNone;
     uint32_t     cs_dst_tex_ = 0, cs_dst_w_ = 0, cs_dst_h_ = 0;
     uint32_t     local_x_ = 8, local_y_ = 8;
     bool         is_compute_ = false;
+    bool         use_mask_ = false;
+    bool         pipe_bound_ = false;
     bool         ready_ = false;
     std::string  err_;
 };

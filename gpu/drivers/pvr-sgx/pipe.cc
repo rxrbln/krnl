@@ -303,6 +303,7 @@ bool Pipe::init(Device* dev, bool scanout_in_sgx_surface0) {
     tex_cache_count_ = 0u;
     tex_dirty_start_ = 0u;
     tex_dirty_end_ = 0u;
+    direct_clean_count_ = 0u;
     pass_samples_ = 1u;
     active_vis_query_ = nullptr;
     pass_vis_used_mask_ = 0u;
@@ -319,7 +320,11 @@ void Pipe::attach(fb::FbDev& fb) {
     g_active_pipe          = this;
     fb_cpu_base_           = reinterpret_cast<uintptr_t>(fb.pixels);
     fb_vram_bytes_         = fb.vram_bytes;
-    if (scanout_at_surf0_) dev_->set_surface_cpu(fb.pixels);
+    fb_fb_bytes_           = fb.fb_bytes;
+    if (scanout_at_surf0_) {
+        dev_->set_surface_cpu(fb.pixels);
+        fb.pipe_tex_row_align = static_cast<uint32_t>(dev_->core().tex_align) * 4u;
+    }
     fb.pipe_raster         = hook_raster;
     fb.pipe_raster_clear   = hook_clear;
     fb.pipe_raster_flush   = hook_flush;
@@ -345,9 +350,11 @@ bool Pipe::try_direct_vram_off(const P::Surface& s, uint32_t& out_vram_off) cons
     // Restrict direct-VRAM rendering to whole, tile-aligned surfaces so tile overhang never clobbers
     // pixels outside a single-buffered sub-window on surf0.
     if (s.mem.vram < fb_cpu_base_ || s.pitch == 0u || (s.pitch & (dev_->core().tex_align * 4u - 1u)) != 0u) return false;
-    if (s.width * 4u != s.pitch || (s.width & 15u) != 0u || (s.height & 15u) != 0u) return false;
     const uint64_t off = s.mem.vram - fb_cpu_base_;
-    if ((off & 0xFFFu) != 0u) return false;
+    if ((off & 0xFFFu) != 0u || (s.height & 15u) != 0u) return false;
+    const bool offscreen_bo = (fb_fb_bytes_ != 0u && off >= fb_fb_bytes_);
+    if (!offscreen_bo && (s.width * 4u != s.pitch || (s.width & 15u) != 0u)) return false;
+    if (s.pitch < s.width * 4u) return false;
     const uint64_t bytes = static_cast<uint64_t>(s.pitch) * s.height;
     if (bytes == 0u || off + bytes > fb_vram_bytes_ || off + bytes > dev_->surface_mapped_bytes()) {
         return false;
@@ -467,6 +474,14 @@ void Pipe::evict_textures(uint64_t start, uint64_t bytes) {
         const auto& e = tex_cache_[i];
         if (e.mem_start < start + bytes && start < e.mem_start + e.mem_size) {
             tex_cache_[i] = tex_cache_[--tex_cache_count_];
+        } else {
+            ++i;
+        }
+    }
+    for (uint32_t i = 0u; i < direct_clean_count_; ) {
+        const auto& e = direct_clean_[i];
+        if (e.mem_start < start + bytes && start < e.mem_start + e.mem_size) {
+            direct_clean_[i] = direct_clean_[--direct_clean_count_];
         } else {
             ++i;
         }
@@ -696,15 +711,7 @@ bool Pipe::execute_pass(bool for_cpu_read, bool discard_zs, bool async_3d) {
             direct_vram_color_     = pass_color_;
             direct_vram_off_       = direct_vram_off;
             direct_vram_stride_px_ = sp;
-            for (uint32_t i = 0u; i < tex_cache_count_; ) {
-                const auto& e = tex_cache_[i];
-                if (e.mem_start < pass_color_.mem.vram + pass_color_.mem.size &&
-                    pass_color_.mem.vram < e.mem_start + e.mem_size) {
-                    tex_cache_[i] = tex_cache_[--tex_cache_count_];
-                } else {
-                    ++i;
-                }
-            }
+            evict_textures(pass_color_.mem.vram, pass_color_.mem.size);
         } else {
             resident_valid_        = true;
             resident_presented_    = false;
@@ -830,9 +837,43 @@ bool Pipe::upload_texture(fb::FbDev* display, const P::TexBinding& binding, Draw
     const uint64_t src_off0 = P::linear_offset(t, t.base_level, t.first_layer);
     const auto* src_base0 = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(t.mem.vram + src_off0));
 
-    // Check persistent cross-frame texture cache (move hit toward front for MRU locality).
+    // Zero-copy direct GTT VRAM texture sampling: when the texture BO already lives in the SGX
+    // linear surface window (va.surface + off) with native aligned linear stride, sample it
+    // directly with zero memcpy into tex_buf_ and zero tex_buf_ wraparound 3D stalls!
     uint32_t gpu_va = 0u;
-    for (uint32_t i = 0u; i < tex_cache_count_; ++i) {
+    if (scanout_at_surf0_ && !needs_convert && !use_twiddled && nfaces == 1u && nlevels == 1u &&
+        fb_cpu_base_ != 0u && t.mem.vram >= fb_cpu_base_) {
+        const uint64_t voff = (t.mem.vram - fb_cpu_base_) + src_off0;
+        const uint64_t vbytes = static_cast<uint64_t>(hw_stride) * base_h;
+        if (src_pitch0 == hw_stride && (voff & 63u) == 0u && vbytes > 0u &&
+            voff + vbytes <= fb_vram_bytes_ && voff + vbytes <= dev_->surface_mapped_bytes()) {
+            gpu_va = dev_->core().layout->surface + static_cast<uint32_t>(voff);
+            bool already_clean = false;
+            for (uint32_t i = 0u; i < direct_clean_count_; ++i) {
+                if (direct_clean_[i].mem_start == static_cast<uintptr_t>(t.mem.vram) &&
+                    direct_clean_[i].serial == t.serial) {
+                    already_clean = true;
+                    break;
+                }
+            }
+            if (!already_clean) {
+                dev_->clean_cache(src_base0, static_cast<size_t>(vbytes));
+                uint32_t slot = direct_clean_count_;
+                for (uint32_t i = 0u; i < direct_clean_count_; ++i) {
+                    if (direct_clean_[i].mem_start == static_cast<uintptr_t>(t.mem.vram)) {
+                        slot = i;
+                        break;
+                    }
+                }
+                if (slot == kDirectCleanSize) slot = kDirectCleanSize - 1u;
+                else if (slot == direct_clean_count_) ++direct_clean_count_;
+                direct_clean_[slot] = { static_cast<uintptr_t>(t.mem.vram), t.mem.size, t.serial };
+            }
+        }
+    }
+
+    // Check persistent cross-frame texture cache (move hit toward front for MRU locality).
+    for (uint32_t i = 0u; gpu_va == 0u && i < tex_cache_count_; ++i) {
         const auto& e = tex_cache_[i];
         if (e.src_base == src_base0 && e.width == base_w && e.height == base_h &&
             e.src_pitch == src_pitch0 && e.swz_key == swz_key && e.serial == t.serial &&

@@ -299,7 +299,7 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, const gpusrv::Pi
     }
     if (!bytes && ((fixed && !dev->draw_fixed) || (t.samples > 1 && dev->pipe_draw && !dev->pipe_ms_linear))) return false;
     if (!t.driver_layout) {
-        t.row_align = ((dev->pipe_draw && !fixed) || (fixed && dev->draw_fixed)) ? dev->pipe_tex_row_align : 0;
+        t.row_align = ((dev->pipe_draw && !fixed) || (fixed && dev->draw_fixed) || dev->pipe_raster) ? dev->pipe_tex_row_align : 0;
         bytes = gpu::pipe::linear_offset(t, t.levels, 0);
     }
     // Single-level single-sample 2D depth in the driver's depth/stencil layout
@@ -380,8 +380,9 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         fmt = static_cast<abi::Fmt2d>(req.fmt);
         if (!gpu::fmt2d_valid(fmt) || !req.width || !req.height || w > abi::kMaxTexDim || h > abi::kMaxTexDim) return;
         const gpu::Fmt2dInfo& f = gpu::fmt2d(fmt);
-        // every renderer takes rows of 256 bytes, the CPU words (24-bit pixels: a multiple of both)
-        const uint32_t unit = (dev->pipe_draw ? 256u : 8u) * (f.bpp == 24u ? 3u : 1u);
+        // every renderer takes rows of 256 bytes (or pipe_tex_row_align for pipe_raster), the CPU words (24-bit pixels: a multiple of both)
+        const uint32_t row_align = dev->pipe_draw ? 256u : (dev->pipe_raster && dev->pipe_tex_row_align > 8u ? dev->pipe_tex_row_align : 8u);
+        const uint32_t unit = row_align * (f.bpp == 24u ? 3u : 1u);
         pitch = req.pitch ? req.pitch : (static_cast<uint32_t>(f.row_bytes(w)) + unit - 1u) / unit * unit;
         bpp = f.bpp, bytes = uint64_t{pitch} * h;
         if (pitch < f.row_bytes(w) || pitch % f.bytes() || bytes > kMaxBoBytes) return;
@@ -467,7 +468,8 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         ((req.flags & abi::kGemFlagTexture) &&
          (dev->pipe_tex_sys ||
           (tex.samples == 1 &&
-           (req.x & (abi::kTexUseTarget | abi::kTexUseDepth | abi::kTexUseStorage))))));
+           ((req.x & (abi::kTexUseTarget | abi::kTexUseDepth | abi::kTexUseStorage)) ||
+            (req.flags & abi::kGemFlagVram))))));
     const BoHome home = cpu_buf ? BoHome::kSystem : bo_home(req.flags, dev->pipe_draw || fixed || raster_bo, host_2d);
     const bool want_vram = home == BoHome::kVram;
     const bool high_texture = want_vram && (req.flags & abi::kGemFlagTexture) &&
