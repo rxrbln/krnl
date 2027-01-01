@@ -46,18 +46,8 @@ void dos_time(time_t when, uint16_t& time, uint16_t& date) {
 Dos::~Dos() {
     for (File& f : _files)
         if (f.kind == File::kHost) close(f.fd);
-    for (Drive& d : _drives) {
+    for (Drive& d : _drives)
         if (d.dir_fd >= 0) close(d.dir_fd);
-        if (d.iso_fd >= 0) close(d.iso_fd);
-        for (int fd : d.extra_fds)
-            if (fd >= 0) close(fd);
-    }
-}
-
-bool Dos::iso_read_sector(const Drive& d, uint32_t lba, uint8_t* out2048) const {
-    if (d.iso_fd < 0) return false;
-    const off_t off = static_cast<off_t>(lba) * d.iso_sector_size + d.iso_data_offset;
-    return pread(d.iso_fd, out2048, 2048, off) == 2048;
 }
 
 static uint32_t msf_to_lba(uint32_t m, uint32_t s, uint32_t f) { return (m * 60u + s) * 75u + f; }
@@ -67,172 +57,15 @@ static uint32_t lba_to_msf_bcd(uint32_t lba) {
     return (m << 16) | (s << 8) | f;
 }
 
-bool Dos::parse_cue(const char* cue_path, Drive& d) {
-    FILE* const fp = fopen(cue_path, "r");
-    if (!fp) return false;
-    std::string dir(cue_path);
-    const size_t sl = dir.find_last_of('/');
-    const std::string dir_path = sl == std::string::npos ? std::string(".") : (sl == 0 ? std::string("/") : dir.substr(0, sl));
-    const int cue_dir_fd = ::open(dir_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (cue_dir_fd < 0) {
-        fclose(fp);
-        return false;
-    }
-#ifdef O_NOFOLLOW
-    constexpr int kNoFollow = O_NOFOLLOW;
-#else
-    constexpr int kNoFollow = 0;
-#endif
-    auto open_cue_target = [&](const std::string& target) -> int {
-        if (target.empty() || target[0] == '/' || target.find('\0') != std::string::npos) return -1;
-        int dirfd = cue_dir_fd;
-        size_t pos = 0;
-        while (pos < target.size()) {
-            const size_t slash = target.find('/', pos);
-            const std::string comp = slash == std::string::npos ? target.substr(pos) : target.substr(pos, slash - pos);
-            if (comp.empty() || comp == "..") {
-                if (dirfd != cue_dir_fd) close(dirfd);
-                return -1;
-            }
-            if (slash == std::string::npos) {
-                if (comp == ".") {
-                    if (dirfd != cue_dir_fd) close(dirfd);
-                    return -1;
-                }
-                const int fd = openat(dirfd, comp.c_str(), O_RDONLY | O_CLOEXEC | kNoFollow);
-                if (dirfd != cue_dir_fd) close(dirfd);
-                if (fd < 0) return -1;
-                struct stat st{};
-                if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-                    close(fd);
-                    return -1;
-                }
-                return fd;
-            }
-            if (comp != ".") {
-                const int next = openat(dirfd, comp.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | kNoFollow);
-                if (dirfd != cue_dir_fd) close(dirfd);
-                if (next < 0) return -1;
-                dirfd = next;
-            }
-            pos = slash + 1u;
-        }
-        if (dirfd != cue_dir_fd) close(dirfd);
-        return -1;
-    };
-
-    int cur_fd = -1;
-    uint64_t cur_file_size = 0;
-    uint32_t cur_lba_base = 0;
-    CueTrack cur{};
-    bool have_track = false;
-    auto flush_track = [&](uint32_t next_lba, bool same_file) {
-        if (!have_track) return;
-        if (same_file) cur.length_lba = next_lba > cur.start_lba ? next_lba - cur.start_lba : 0u;
-        else cur.length_lba = cur_file_size > cur.byte_offset ? static_cast<uint32_t>((cur_file_size - cur.byte_offset) / cur.sector_size) : 0u;
-        d.tracks.push_back(cur);
-        have_track = false;
-    };
-
-    char line[512];
-    while (fgets(line, sizeof(line), fp)) {
-        char* p = line;
-        while (*p == ' ' || *p == '\t') ++p;
-        if (!strncasecmp(p, "FILE ", 5)) {
-            if (have_track) {
-                flush_track(0, false);
-                cur_lba_base = d.tracks.back().start_lba + d.tracks.back().length_lba;
-            } else if (!d.tracks.empty() && d.tracks.back().length_lba == 0 && cur_fd >= 0) {
-                CueTrack& prev = d.tracks.back();
-                prev.length_lba = cur_file_size > prev.byte_offset ? static_cast<uint32_t>((cur_file_size - prev.byte_offset) / prev.sector_size) : 0u;
-                cur_lba_base = prev.start_lba + prev.length_lba;
-            }
-            p += 5;
-            while (*p == ' ' || *p == '\t') ++p;
-            std::string fname;
-            if (*p == '"') {
-                ++p;
-                const char* q = strchr(p, '"');
-                if (q) fname.assign(p, static_cast<size_t>(q - p));
-            } else {
-                const char* q = p;
-                while (*q && *q != ' ' && *q != '\t' && *q != '\r' && *q != '\n') ++q;
-                fname.assign(p, static_cast<size_t>(q - p));
-            }
-            cur_fd = open_cue_target(fname);
-            cur_file_size = 0;
-            if (cur_fd >= 0) {
-                d.extra_fds.push_back(cur_fd);
-                struct stat st{};
-                if (fstat(cur_fd, &st) == 0 && st.st_size > 0) cur_file_size = static_cast<uint64_t>(st.st_size);
-            }
-        } else if (!strncasecmp(p, "TRACK ", 6)) {
-            int tnum = 0;
-            char mode[32]{};
-            if (sscanf(p + 6, "%d %31s", &tnum, mode) == 2 && cur_fd >= 0) {
-                const bool is_audio = !strcasecmp(mode, "AUDIO");
-                const uint32_t sec_sz = (!strcasecmp(mode, "MODE1/2048")) ? 2048u : 2352u;
-                const uint32_t dat_off = (!strcasecmp(mode, "MODE1/2352")) ? 16u : (!strcasecmp(mode, "MODE2/2352")) ? 24u : 0u;
-                CueTrack nt{};
-                nt.number = static_cast<uint8_t>(tnum);
-                nt.audio = is_audio;
-                nt.fd = cur_fd;
-                nt.sector_size = sec_sz;
-                nt.data_offset = dat_off;
-                nt.start_lba = cur_lba_base;
-                if (have_track) cur.length_lba = 0; // updated on INDEX 01
-                cur = nt;
-                have_track = true;
-            }
-        } else if (!strncasecmp(p, "INDEX 01 ", 9) && have_track) {
-            unsigned m = 0, s = 0, f = 0;
-            if (sscanf(p + 9, "%u:%u:%u", &m, &s, &f) == 3) {
-                const uint32_t rel_lba = msf_to_lba(m, s, f);
-                const uint32_t abs_lba = cur_lba_base + rel_lba;
-                if (!d.tracks.empty() && d.tracks.back().fd == cur.fd && d.tracks.back().length_lba == 0)
-                    d.tracks.back().length_lba = abs_lba > d.tracks.back().start_lba ? abs_lba - d.tracks.back().start_lba : 0u;
-                cur.start_lba = abs_lba;
-                cur.byte_offset = uint64_t{rel_lba} * cur.sector_size;
-                d.tracks.push_back(cur);
-                have_track = false;
-            }
-        }
-    }
-    fclose(fp);
-    close(cue_dir_fd);
-    if (have_track) flush_track(0, false);
-    if (!d.tracks.empty() && d.tracks.back().length_lba == 0) {
-        CueTrack& last = d.tracks.back();
-        struct stat st{};
-        if (last.fd >= 0 && fstat(last.fd, &st) == 0 && static_cast<uint64_t>(st.st_size) > last.byte_offset)
-            last.length_lba = static_cast<uint32_t>((static_cast<uint64_t>(st.st_size) - last.byte_offset) / last.sector_size);
-    }
-    // Check track 1 for ISO-9660 data
-    for (const CueTrack& t : d.tracks) {
-        if (!t.audio && t.fd >= 0) {
-            d.iso_fd = dup(t.fd);
-            d.iso_sector_size = t.sector_size;
-            d.iso_data_offset = t.data_offset;
-            uint8_t pvd[2048]{};
-            if (iso_read_sector(d, 16, pvd) && pvd[0] == 1 && !memcmp(pvd + 1, "CD001", 5)) {
-                memcpy(&d.iso_root_lba, pvd + 158, 4);
-                memcpy(&d.iso_root_size, pvd + 166, 4);
-            }
-            break;
-        }
-    }
-    return !d.tracks.empty();
-}
-
 bool Dos::add_drive(char letter, const char* path, bool read_only, bool is_cd) {
     const uint8_t idx = static_cast<uint8_t>(upper(letter) - 'A');
     if (idx >= 26 || !path || !*path) return false;
     Drive& d = _drives[idx];
     if (d.dir_fd >= 0) close(d.dir_fd), d.dir_fd = -1;
-    if (d.iso_fd >= 0) close(d.iso_fd), d.iso_fd = -1;
-    for (int fd : d.extra_fds)
-        if (fd >= 0) close(fd);
-    d = Drive{};
+    d.reset();
+    d.root.clear();
+    d.cwd = "\\";
+    d.mounted = d.read_only = d.is_cd = false;
     struct stat st{};
     if (stat(path, &st) != 0) {
         fprintf(stderr, "vrtl: cannot mount %c: at %s: %s\n", 'A' + idx, path, strerror(errno));
@@ -252,25 +85,8 @@ bool Dos::add_drive(char letter, const char* path, bool read_only, bool is_cd) {
     }
     while (resolved.size() > 1u && resolved.back() == '/') resolved.pop_back();
     if (S_ISREG(st.st_mode) && is_cd) {
-        const size_t plen = strlen(path);
-        if (plen > 4 && !strcasecmp(path + plen - 4, ".cue")) {
-            if (!parse_cue(path, d)) return fprintf(stderr, "vrtl: %s is not a valid CUE sheet\n", path), false;
-            d.root = resolved, d.mounted = true, d.read_only = true, d.is_cd = true;
-            return true;
-        }
-        const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) return fprintf(stderr, "vrtl: cannot open ISO %s: %s\n", path, strerror(errno)), false;
-        uint8_t pvd[2048]{};
-        if (pread(fd, pvd, sizeof(pvd), 16 * 2048) != sizeof(pvd) || pvd[0] != 1 || memcmp(pvd + 1, "CD001", 5) != 0) {
-            close(fd);
-            return fprintf(stderr, "vrtl: %s is not a valid ISO-9660 image\n", path), false;
-        }
-        uint32_t root_lba = 0, root_size = 0;
-        memcpy(&root_lba, pvd + 158, 4);
-        memcpy(&root_size, pvd + 166, 4);
-        d.root = resolved, d.iso_fd = fd, d.iso_root_lba = root_lba, d.iso_root_size = root_size;
-        d.iso_sector_size = 2048, d.iso_data_offset = 0;
-        d.tracks.push_back({1, false, 0, static_cast<uint32_t>(st.st_size / 2048), 0, fd, 2048, 0});
+        if (!d.mount(path)) return fprintf(stderr, "vrtl: cannot mount CD image %s\n", path), false;
+        d.root = resolved;
         d.mounted = true, d.read_only = true, d.is_cd = true;
         return true;
     }
@@ -292,94 +108,26 @@ bool Dos::add_cdrom(const char* path) {
 }
 
 bool Dos::iso_lookup(uint8_t drive, const std::string& canon, uint32_t& lba, uint32_t& size, bool& is_dir) const {
-    if (drive >= 26 || _drives[drive].iso_fd < 0) return false;
-    const Drive& d = _drives[drive];
-    lba = d.iso_root_lba, size = d.iso_root_size, is_dir = true;
-    if (canon == "\\") return true;
-    for (size_t at = 1; at < canon.size();) {
-        size_t end = canon.find('\\', at);
-        if (end == std::string::npos) end = canon.size();
-        const std::string want = canon.substr(at, end - at);
-        at = end + 1;
-        if (!is_dir || size > (4u << 20)) return false;
-        std::vector<uint8_t> buf(size);
-        for (uint32_t s = 0; s * 2048u < size; ++s) {
-            uint8_t sec[2048]{};
-            if (!iso_read_sector(d, lba + s, sec)) return false;
-            const size_t n = size - s * 2048u < 2048u ? size - s * 2048u : 2048u;
-            memcpy(buf.data() + s * 2048u, sec, n);
-        }
-        bool found = false;
-        for (size_t off = 0; off < size;) {
-            const uint8_t rec_len = buf[off];
-            if (!rec_len) {
-                off = (off + 2048u) & ~2047u;
-                continue;
-            }
-            if (off + rec_len > size || rec_len < 34) break;
-            const uint8_t id_len = buf[off + 32];
-            if (33u + id_len <= rec_len && !(id_len == 1 && (buf[off + 33] == 0 || buf[off + 33] == 1))) {
-                std::string name(reinterpret_cast<const char*>(&buf[off + 33]), id_len);
-                if (const size_t semi = name.find(';'); semi != std::string::npos) name.resize(semi);
-                if (!name.empty() && name.back() == '.') name.pop_back();
-                if (!strcasecmp(name.c_str(), want.c_str())) {
-                    memcpy(&lba, &buf[off + 2], 4);
-                    memcpy(&size, &buf[off + 10], 4);
-                    is_dir = (buf[off + 25] & 2u) != 0;
-                    found = true;
-                    break;
-                }
-            }
-            off += rec_len;
-        }
-        if (!found) return false;
-    }
+    CdImage::Entry e;
+    if (drive >= 26 || !_drives[drive].lookup(canon, e)) return false;
+    lba = e.lba, size = e.size, is_dir = e.dir;
     return true;
 }
 
 bool Dos::iso_list(uint8_t drive, const std::string& canon) {
-    uint32_t lba = 0, size = 0;
-    bool is_dir = false;
-    if (!iso_lookup(drive, canon, lba, size, is_dir) || !is_dir || size > (4u << 20)) return false;
-    const Drive& d = _drives[drive];
-    std::vector<uint8_t> buf(size);
-    for (uint32_t s = 0; s * 2048u < size; ++s) {
-        uint8_t sec[2048]{};
-        if (!iso_read_sector(d, lba + s, sec)) return false;
-        const size_t n = size - s * 2048u < 2048u ? size - s * 2048u : 2048u;
-        memcpy(buf.data() + s * 2048u, sec, n);
-    }
-    for (size_t off = 0; off < size;) {
-        const uint8_t rec_len = buf[off];
-        if (!rec_len) {
-            off = (off + 2048u) & ~2047u;
-            continue;
-        }
-        if (off + rec_len > size || rec_len < 34) break;
-        const uint8_t id_len = buf[off + 32];
-        if (33u + id_len <= rec_len) {
-            std::string name;
-            if (id_len == 1 && buf[off + 33] == 0) name = ".";
-            else if (id_len == 1 && buf[off + 33] == 1) name = "..";
-            else {
-                name.assign(reinterpret_cast<const char*>(&buf[off + 33]), id_len);
-                if (const size_t semi = name.find(';'); semi != std::string::npos) name.resize(semi);
-                if (!name.empty() && name.back() == '.') name.pop_back();
-            }
-            if (!((name == "." || name == "..") && canon == "\\")) {
-                Entry x{};
-                const std::string alias = (name == "." || name == "..") ? name : dos_alias(name.c_str());
-                memcpy(x.name, alias.c_str(), alias.size() < sizeof(x.name) ? alias.size() : sizeof(x.name) - 1u);
-                x.host = name;
-                const bool dir = (buf[off + 25] & 2u) != 0;
-                x.attribute = static_cast<uint8_t>((dir ? 0x10u : 0x20u) | 1u); // read-only
-                uint32_t fsz = 0;
-                memcpy(&fsz, &buf[off + 10], 4);
-                x.size = dir ? 0u : fsz;
-                _listing.push_back(x);
-            }
-        }
-        off += rec_len;
+    CdImage::Entry dir;
+    std::vector<CdImage::Entry> entries;
+    if (drive >= 26 || !_drives[drive].lookup(canon, dir) || !_drives[drive].list(dir, entries)) return false;
+    for (const auto& e : entries) {
+        const bool dot = e.name == "." || e.name == "..";
+        if (dot && canon == "\\") continue;
+        Entry x{};
+        const std::string alias = dot ? e.name : dos_alias(e.name.c_str());
+        memcpy(x.name, alias.c_str(), alias.size() < sizeof(x.name) ? alias.size() : sizeof(x.name) - 1u);
+        x.host = e.name;
+        x.attribute = static_cast<uint8_t>((e.dir ? 0x10u : 0x20u) | 1u);
+        x.size = e.dir ? 0u : e.size;
+        _listing.push_back(x);
     }
     return true;
 }
@@ -420,7 +168,7 @@ bool Dos::mscdex() {
         uint8_t* const dst = _vm.at(at, bytes);
         if (!dst) return set16(_g->rax, kDenied), set_flag(kEflagsCf, true), true;
         for (uint32_t s = 0; s < nsec; ++s) {
-            if (!iso_read_sector(_drives[d], sector + s, dst + s * 2048u)) {
+            if (!_drives[d].read_sector(sector + s, dst + s * 2048u)) {
                 if (s && _vm.software()) _machine->cpu(0).interpreter().jit().invalidate_range(at, s * 2048u);
                 return set16(_g->rax, kDenied), set_flag(kEflagsCf, true), true;
             }
@@ -457,11 +205,7 @@ bool Dos::mscdex() {
                 _vm.put(xfer + 2u, lba_to_msf_bcd(start));
                 _vm.put(xfer + 6u, ctrl);
             } else if (sub == 12) { // Audio Q-Channel Info
-                uint32_t cur_lba = 0;
-                {
-                    Guard g(_cdda_mutex);
-                    cur_lba = _cdda_cur_lba;
-                }
+                const uint32_t cur_lba = _cd_audio.position();
                 uint8_t trk = first_trk;
                 uint32_t rel = 0;
                 for (const CueTrack& t : dp->tracks)
@@ -482,10 +226,9 @@ bool Dos::mscdex() {
                 _vm.put(xfer + 9u, static_cast<uint8_t>(amsf >> 8));
                 _vm.put(xfer + 10u, static_cast<uint8_t>(amsf));
             } else if (sub == 15) { // Audio Status Info
-                Guard g(_cdda_mutex);
-                _vm.put(xfer + 1u, static_cast<uint16_t>(_cdda_paused ? 1u : 0u));
-                _vm.put(xfer + 3u, lba_to_msf_bcd(_cdda_cur_lba));
-                _vm.put(xfer + 7u, lba_to_msf_bcd(_cdda_end_lba));
+                _vm.put(xfer + 1u, static_cast<uint16_t>(_cd_audio.paused() ? 1u : 0u));
+                _vm.put(xfer + 3u, lba_to_msf_bcd(_cd_audio.position()));
+                _vm.put(xfer + 7u, lba_to_msf_bcd(_cd_audio.end_lba()));
             }
         } else if (cmd == 132 && _vm.at(req, 22)) { // Play Audio
             const uint8_t addr_mode = _vm.get<uint8_t>(req + 13u);
@@ -496,73 +239,22 @@ bool Dos::mscdex() {
                 start = lba >= 150u ? lba - 150u : 0u;
             }
             const uint64_t end64 = uint64_t{start} + nsec;
-            {
-                Guard g(_cdda_mutex);
-                _cdda_drive = static_cast<uint8_t>(dp - _drives);
-                _cdda_start_lba = _cdda_cur_lba = start;
-                _cdda_end_lba = end64 > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(end64);
-                _cdda_sample_pos = uint64_t{start} * 588u;
-                _cdda_sample_end = uint64_t{_cdda_end_lba} * 588u;
-                _cdda_frac = 0;
-                __atomic_store_n(&_cdda_playing, nsec > 0, __ATOMIC_RELEASE);
-                __atomic_store_n(&_cdda_paused, false, __ATOMIC_RELEASE);
-            }
+            _cd_audio.play(*dp, start, end64 > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(end64));
             if (nsec > 0 && _machine && _machine->sound()) _machine->sound()->notify_extra(now_ns());
             status = 0x0300u;
         } else if (cmd == 133) { // Stop / Pause Audio
-            Guard g(_cdda_mutex);
-            if (_cdda_playing && !_cdda_paused) __atomic_store_n(&_cdda_paused, true, __ATOMIC_RELEASE);
-            else {
-                __atomic_store_n(&_cdda_playing, false, __ATOMIC_RELEASE);
-                __atomic_store_n(&_cdda_paused, false, __ATOMIC_RELEASE);
-            }
+            if (_cd_audio.playing()) _cd_audio.pause();
+            else _cd_audio.stop();
             status = 0x0100u;
         } else if (cmd == 136) { // Resume Audio
-            bool resumed = false;
-            {
-                Guard g(_cdda_mutex);
-                if (_cdda_playing) __atomic_store_n(&_cdda_paused, false, __ATOMIC_RELEASE), status = 0x0300u, resumed = true;
-            }
+            const bool resumed = _cd_audio.resume();
+            if (resumed) status = 0x0300u;
             if (resumed && _machine && _machine->sound()) _machine->sound()->notify_extra(now_ns());
         }
         _vm.put(req + 3u, status);
         return set_flag(kEflagsCf, false), true;
     }
     default: return set_flag(kEflagsCf, false), true;
-    }
-}
-
-void Dos::mix_cdda(int32_t* stereo_accum, size_t frames, uint32_t rate) {
-    Guard g(_cdda_mutex);
-    if (!_cdda_playing || _cdda_paused || !frames || !rate || _cdda_drive >= 26) return;
-    const Drive& d = _drives[_cdda_drive];
-    constexpr uint64_t kCdRate = 44100u;
-    const uint64_t step = (kCdRate << 16) / rate;
-    for (size_t i = 0; i < frames; ++i) {
-        if (_cdda_sample_pos >= _cdda_sample_end) {
-            __atomic_store_n(&_cdda_playing, false, __ATOMIC_RELEASE);
-            break;
-        }
-        const uint32_t lba = static_cast<uint32_t>(_cdda_sample_pos / 588u);
-        const uint32_t s_in = static_cast<uint32_t>(_cdda_sample_pos % 588u);
-        _cdda_cur_lba = lba;
-        if (lba != _cdda_cache_lba || _cdda_drive != _cdda_cache_drive) {
-            memset(_cdda_cache_pcm, 0, sizeof(_cdda_cache_pcm));
-            for (const CueTrack& t : d.tracks) {
-                if (t.audio && t.fd >= 0 && lba >= t.start_lba && lba < t.start_lba + t.length_lba) {
-                    const off_t off = static_cast<off_t>(t.byte_offset + uint64_t{lba - t.start_lba} * 2352u);
-                    (void)pread(t.fd, _cdda_cache_pcm, 2352, off);
-                    break;
-                }
-            }
-            _cdda_cache_lba = lba;
-            _cdda_cache_drive = _cdda_drive;
-        }
-        stereo_accum[i * 2] += _cdda_cache_pcm[s_in * 2];
-        stereo_accum[i * 2 + 1] += _cdda_cache_pcm[s_in * 2 + 1];
-        _cdda_frac += step;
-        _cdda_sample_pos += _cdda_frac >> 16;
-        _cdda_frac &= 0xFFFFu;
     }
 }
 
@@ -1122,7 +814,7 @@ bool Dos::direct_io(uint16_t handle, bool write_op, uint32_t linear_addr, uint32
             uint8_t sec[2048]{};
             while (done < n) {
                 const uint64_t abs_pos = uint64_t{f->iso_offset} + f->iso_pos + done;
-                if (abs_pos / 2048u > 0xFFFFFFFFull || !iso_read_sector(dr, static_cast<uint32_t>(abs_pos / 2048u), sec)) break;
+                if (abs_pos / 2048u > 0xFFFFFFFFull || !dr.read_sector(static_cast<uint32_t>(abs_pos / 2048u), sec)) break;
                 const uint32_t in_sec = static_cast<uint32_t>(abs_pos % 2048u);
                 const uint32_t chunk = (2048u - in_sec) < (n - done) ? (2048u - in_sec) : (n - done);
                 memcpy(to + done, sec + in_sec, chunk);
@@ -1177,7 +869,7 @@ void Dos::read_file() {
             uint8_t sec[2048]{};
             while (done < n) {
                 const uint64_t abs_pos = uint64_t{f->iso_offset} + f->iso_pos + done;
-                if (abs_pos / 2048u > 0xFFFFFFFFull || !iso_read_sector(dr, static_cast<uint32_t>(abs_pos / 2048u), sec)) break;
+                if (abs_pos / 2048u > 0xFFFFFFFFull || !dr.read_sector(static_cast<uint32_t>(abs_pos / 2048u), sec)) break;
                 const uint32_t in_sec = static_cast<uint32_t>(abs_pos % 2048u);
                 const uint32_t chunk = (2048u - in_sec) < (n - done) ? (2048u - in_sec) : (n - done);
                 memcpy(dst + done, sec + in_sec, chunk);

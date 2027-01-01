@@ -90,7 +90,7 @@ uint16_t Dos::read_program(const std::string& path, Image& image, std::string& n
         if (!image.data) return kNoMemory;
         for (uint32_t s = 0; s * 2048u < sz; ++s) {
             uint8_t sec[2048]{};
-            if (!iso_read_sector(_drives[exec_drv], lba + s, sec)) return kNoFile;
+            if (!_drives[exec_drv].read_sector(lba + s, sec)) return kNoFile;
             const size_t n = sz - s * 2048u < 2048u ? sz - s * 2048u : 2048u;
             memcpy(image.data + s * 2048u, sec, n);
         }
