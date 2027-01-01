@@ -457,6 +457,7 @@ bool sbp2_mgmt_orb(Sbp2Hba* hba, Sbp2Target* tgt, uint8_t func) {
 
     clear_status_queue(hba);
 
+    hba->host->allow_dma(hba->host, tgt->node_id); // it fetches ORBs and moves the data
     if (!write_orb_pointer(hba, tgt, tgt->mgmt_agent_addr, mgmt_orb_pa)) {
         return false;
     }

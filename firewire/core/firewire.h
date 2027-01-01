@@ -55,7 +55,8 @@ struct FwHost {
 
     uint16_t (*get_node_id)(FwHost* host) = nullptr;
     uint8_t  (*get_generation)(FwHost* host) = nullptr;
-    uint64_t (*phys_dma_bound)(FwHost* host) = nullptr;
+    // Lets a node read and write the low 4 GiB of memory by itself, until the next bus reset
+    void     (*allow_dma)(FwHost* host, uint16_t node_id) = nullptr;
 
     bool (*bus_reset)(FwHost* host, bool short_reset) = nullptr;
     bool (*get_self_ids)(FwHost* host, uint32_t* out_quads, size_t max_quads,

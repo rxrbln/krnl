@@ -170,7 +170,6 @@ struct OhciController {
     bool          irq_wait_broken = false;
     uint8_t       generation = 0u;
     uint16_t      node_id = 0u;
-    uint64_t      phys_bound = 0x100000000ULL;
     ArRingState   ar_req{};
     ArRingState   ar_resp{};
 
@@ -292,11 +291,9 @@ void refresh_bus_state(OhciController* c) {
 }
 
 void rearm_post_reset_filters(OhciController* c) {
-    // OHCI 1.1 §7.2.3.2 / §13.2.5: bus reset clears PhyReqFilter; re-enable filters & upper bound.
+    // OHCI 1.1 §7.2.3.2 / §13.2.5: a bus reset clears the filters. Physical requests are for the nodes of allow_dma() only.
     w32(c->mmio, kRegAsyncReqFilterHiSet, 0xFFFFFFFFu);
     w32(c->mmio, kRegAsyncReqFilterLoSet, 0xFFFFFFFFu);
-    w32(c->mmio, kRegPhyReqFilterHiSet,   0xFFFFFFFFu);
-    w32(c->mmio, kRegPhyReqFilterLoSet,   0xFFFFFFFFu);
     w32(c->mmio, kRegPhyUpperBound,       0x00010000u); // 0x0001_0000_0000 (4 GiB)
 }
 
@@ -330,9 +327,11 @@ uint8_t ohci_get_generation(FwHost* host) {
     return c->generation;
 }
 
-uint64_t ohci_phys_dma_bound(FwHost* host) {
+void ohci_allow_dma(FwHost* host, uint16_t node_id) {
+    const uint32_t node = node_id & 0x3Fu;
+    if (node == 0x3Fu) return; // broadcast
     auto* c = reinterpret_cast<OhciController*>(host);
-    return c->phys_bound;
+    w32(c->mmio, node < 32u ? kRegPhyReqFilterLoSet : kRegPhyReqFilterHiSet, 1u << (node & 31u));
 }
 
 bool ohci_bus_reset(FwHost* host, bool short_reset) {
@@ -838,7 +837,6 @@ FwHost* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     // 6. Configure Async & Physical DMA request filters and Physical Upper Bound (4 GiB)
     rearm_post_reset_filters(&c);
-    c.phys_bound = 0x100000000ULL;
 
     // 7. Hook IRQ if available (accepting INTx and MSI/MSI-X: irq < 128)
     if (pinfo.irq > 0u && pinfo.irq < 128u) {
@@ -857,7 +855,7 @@ FwHost* probe_ohci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     c.base.name            = "firewire-ohci";
     c.base.get_node_id     = ohci_get_node_id;
     c.base.get_generation  = ohci_get_generation;
-    c.base.phys_dma_bound  = ohci_phys_dma_bound;
+    c.base.allow_dma       = ohci_allow_dma;
     c.base.bus_reset       = ohci_bus_reset;
     c.base.get_self_ids    = ohci_get_self_ids;
     c.base.send_at_req     = ohci_send_at_req;
