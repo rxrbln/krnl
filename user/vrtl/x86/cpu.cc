@@ -431,7 +431,11 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now) {
                     if (coalesce_vga) _vga_status_polls &= ~kVgaPortStreakBit;
                     if (_stats) ++_stats->interp_runs;
                     now = 0;
-                    if (_interpreter.run(until)) r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
+                    // Use planar 4096 linger only for VGA bursts; keep short 64-insn window for SB16/DMA
+                    // so audio mixers return promptly to native HW execution (while still coalescing I/O bursts).
+                    const uint32_t linger_hint = coalesce_vga ? (planar ? 4096u : 0u)
+                                               : (Gus::has(p) || Sb16::is_opl(p)) ? 0u : 64u;
+                    if (_interpreter.run(until, false, nullptr, linger_hint)) r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
                 }
             }
             return true;
@@ -453,7 +457,8 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now) {
                 _vga_status_polls &= ~kVgaPortStreakBit;
                 if (_stats) ++_stats->interp_runs;
                 now = 0;
-                if (_interpreter.run(until, false, &regs)) {
+                const uint32_t linger_hint = ex.io_port == Sb16::kBase + 0x0Cu ? 64u : 0u;
+                if (_interpreter.run(until, false, &regs, linger_hint)) {
                     r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
                     return true;
                 }
@@ -516,7 +521,7 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now) {
                 if (vga_planar_win) {
                     if (_stats) ++_stats->interp_runs;
                     now = 0;
-                    if (_interpreter.run(until)) r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
+                    if (_interpreter.run(until, false, nullptr, 4096u)) r.exit.irq_ready = _interpreter.if_flag() ? 1u : 0u;
                 }
                 return true;
             }

@@ -585,7 +585,8 @@ bool Interpreter::port(const Insn& in, uint16_t port, bool input) {
         _region_changed = true;
     }
     if (input) set_reg(kAx, in.size, true, v);
-    _device = Vga::has(port) || (_machine.has_sound() && (Sb16::has(port) || Gus::has(port) || Dma::has(port)));
+    _vga_device = Vga::has(port);
+    _device = _vga_device || (_machine.has_sound() && (Sb16::has(port) || Gus::has(port) || Dma::has(port)));
     if (((_g.rflags & kEflagsIf) && _machine.pic_pending()) || _machine.take_poll_break()) _last = true;
     return true;
 }
@@ -621,7 +622,7 @@ uint32_t Interpreter::plane_run(const Insn& in, bool from, uint32_t most) {
     } else {
         t->planes->store_planes_copy(to_at, static_cast<uint32_t>(s->gpa - Vga::kWindow) + from_at, static_cast<uint32_t>(n * in.size), in.size);
     }
-    _device = true;
+    _device = _vga_device = true;
     if (from) set_reg(kSi, in.address, true, si + n * in.size);
     set_reg(kDi, in.address, true, di + n * in.size);
     set_reg(kCx, in.address, true, _g.rcx - n);
@@ -1204,7 +1205,7 @@ bool Interpreter::string_io(const Insn& in) {
                 set_reg(kCx, in.address, true, _g.rcx - bytes);
             }
             if (done_total > 0u) {
-                _device = true;
+                _device = _vga_device = true;
                 if (rem == 0u) _g.rip = next;
                 return true;
             }
@@ -1234,7 +1235,7 @@ bool Interpreter::string_io(const Insn& in) {
         if (!in.rep) break;
         set_reg(kCx, in.address, true, _g.rcx - 1u);
     }
-    _g.rip = next, _device = Vga::has(port);
+    _g.rip = next, _device = _vga_device = Vga::has(port);
     return true;
 }
 
@@ -2947,7 +2948,7 @@ bool Interpreter::run_region(Region& r, uint32_t& instructions) {
     _state.irq_pending = (!_linux_user && (_machine.irq_pending() || _cpu.lapic().pending() >= 0)) ? 1u : 0u;
     _pf_fault = false;
     _jit.exec(r, _state);
-    if (vga_d && vga_d->dirty) _device = true;
+    if (vga_d && vga_d->dirty) _device = _vga_device = true;
     const Region* const last_region = _state.region;
     _state.region = nullptr;
     if (_state.retry && !_pf_fault) {
@@ -2960,7 +2961,7 @@ bool Interpreter::run_region(Region& r, uint32_t& instructions) {
     return _g.rip != rip || looped > 0;
 }
 
-bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) {
+bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded, uint32_t initial_linger) {
     _access_fault = false;
     if (preloaded) _g = *preloaded;
     else if (!_cpu.get_regs(_g)) return false;
@@ -3020,7 +3021,8 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
         clock_limit = std::min(kSoftClock, static_cast<uint32_t>(limit));
     };
     if (dos_timer && _machine.vga_polling()) adjust_budget(now_ns());
-    const uint32_t linger = _machine.vga().is_planes_view() ? 4096u : kLinger;
+    const uint32_t vga_linger = _machine.vga().is_planes_view() ? 4096u : kLinger;
+    const uint32_t dev_linger = initial_linger ? initial_linger : kLinger;
     auto clear_hw_stale = [&]() {
         _hw_jit_stale = false;
         if ((_g.cr0 & kCr0Pg) || !_jit.reverify_hw_live()) _jit.invalidate_verified();
@@ -3030,12 +3032,12 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
     constexpr uint32_t kDmaTurnaround = 16;
     bool sti_shadow = false;
     uint32_t turnaround = _machine.single_irq_pending() ? kDmaTurnaround : 0;
-    for (uint32_t left = linger, clock = 0; (continuous || left) && !_last && !_machine.stopped();) {
+    for (uint32_t left = dev_linger, clock = 0; (continuous || left) && !_last && !_machine.stopped();) {
         const bool shadowed = sti_shadow;
         sti_shadow = false;
         if (turnaround || shadowed) alone = true;
         uint32_t n = 1;
-        _device = false;
+        _device = _vga_device = false;
         Region* r = nullptr;
         const uint64_t cs_base = _mode == 8 ? 0ull : static_cast<uint32_t>(_g.cs.base);
         const uint64_t cur_va = _mode == 8 ? _g.rip : static_cast<uint32_t>(cs_base + _g.rip);
@@ -3176,7 +3178,12 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded) 
                 }
             }
         }
-        if (!continuous) left = _device || (ring3 && !(_g.rflags & kEflagsIf)) ? linger : left - std::min(left, n);
+        if (!continuous) {
+            if (_vga_device) left = vga_linger;
+            else if (_device) left = left < dev_linger ? dev_linger : left;
+            else if (ring3 && !(_g.rflags & kEflagsIf)) { if (left < 16u) left = 16u; }
+            else left -= std::min(left, n);
+        }
         clock += n;
         _executed += n;
         // STI sets IF immediately, but a pending IRQ must wait for one more

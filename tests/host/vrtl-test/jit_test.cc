@@ -2304,6 +2304,28 @@ bool test_retro_new_hw_and_boot() {
         wr(0x343, 0x43); wr(0x344, 5); wr(0x345, 0);
         wr(0x343, 0x44); wr(0x345, 0);
         if (rd(0x347) != 60) return false;
+        // Verify GF1 0x3X3 Active Voices readback (used by MASI GUS drivers like Jazz Jackrabbit)
+        wr(0x343, 0x0E); wr(0x345, 0xCE); // 15 active voices -> 0xCE
+        if (rd(0x343) != 0xCEu) return false;
+        // Verify 0x24F=0 latches combined GF1/MIDI IRQ (bit 6) and 0x24F=5 clears IRQ latches without clobbering IRQ line
+        wr(0x240, 0x4B); wr(0x24F, 0x00); wr(0x24B, 0x45); // IRQ 11 combined
+        if (gus.irq_line() != 11u) return false;
+        wr(0x24F, 0x05); wr(0x24B, 0x00); // clear IRQ latches only
+        if (gus.irq_line() != 11u) return false;
+        // Verify Timer 2 IRQ assertion and clear
+        wr(0x343, 0x4C); wr(0x345, 0x07); // GF1 reset + DAC + IRQ enable
+        wr(0x343, 0x47); wr(0x345, 0xFF); // Timer 2 = 1 tick (320 us)
+        wr(0x343, 0x45); wr(0x345, 0x08); // Enable Timer 2 IRQ
+        wr(0x248, 0x04); wr(0x249, 0x02); // Start Timer 2
+        if (gus.due() == kNever) return false;
+        gus.tick(gus.due());
+        if (!gus.irq() || (rd(0x246) & 0x08u) == 0) return false;
+        wr(0x248, 0x04); wr(0x249, 0x80); // Clear timer status/IRQ
+        if (gus.irq()) return false;
+        wr(0x248, 0x04); wr(0x249, 0x00); // Stop timers
+        // Verify DMA channel/flip-flop port classification helpers
+        if (!Dma::is_clear_flipflop(0x0C, false) || !Dma::is_clear_flipflop(0xD8, false) || Dma::is_clear_flipflop(0x0C, true)) return false;
+        if (!Dma::affects_channel(0x03, true, 1) || Dma::affects_channel(0x03, true, 5) || Dma::affects_channel(0x0C, false, 1)) return false;
         // Start voice 0 looping 0..63 with max volume
         wr(0x342, 0);
         wr(0x343, 0x0E); wr(0x345, 0xCD); // 14 active voices

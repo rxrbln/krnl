@@ -15,6 +15,19 @@ public:
     using WriteHook = void (*)(void*, uint64_t gpa, uint64_t bytes);
     void set_write_hook(WriteHook fn, void* ctx) { _write_hook = fn, _write_ctx = ctx; }
     static bool has(uint16_t port);
+    static bool is_clear_flipflop(uint16_t port, bool in) {
+        return !in && (port == hw::kDma1 + hw::kDmaClearFlipFlop || port == hw::kDma2 + hw::kDmaClearFlipFlop * 2u);
+    }
+    static bool affects_channel(uint16_t port, bool in, uint32_t ch) {
+        if (ch >= hw::kDmaChannels) return false;
+        if (port >= hw::kDmaPages && port < hw::kDmaPages + hw::kDmaPagePorts) return !in && port == hw::kDmaPage[ch];
+        const bool second = port >= hw::kDma2;
+        if (second != (ch >= hw::kDmaPerController)) return false;
+        const uint32_t reg = second ? (port - hw::kDma2) / 2u : port - hw::kDma1;
+        if (reg < hw::kDmaStatus) return reg / 2u == (ch % hw::kDmaPerController);
+        if (in) return reg == hw::kDmaStatus;
+        return reg != hw::kDmaClearFlipFlop;
+    }
     void io(uint16_t port, bool in, uint8_t& v);
 
     // A device moves up to `units` bytes, or words on channels 5-7, from or to memory. Returns how many: fewer at the end of

@@ -40,6 +40,7 @@ public:
     }
     bool opl_timers_active() const { return __atomic_load_n(&_opl_timers_flag, __ATOMIC_ACQUIRE); }
     bool dma_active() const { return __atomic_load_n(&_dma_active_flag, __ATOMIC_ACQUIRE); }
+    uint32_t dma_channel() const { return __atomic_load_n(&_dma_channel, __ATOMIC_ACQUIRE); }
     void io(uint16_t port, bool in, uint8_t& v, uint64_t now);
     void covox_write(uint8_t v, uint64_t now);
     void notify_speaker(uint64_t now);
@@ -48,7 +49,7 @@ public:
     void notify_extra_locked(uint64_t now);
     void refresh_due_locked() { refresh_atomics_locked(); }
     void wake_worker() { _wake.signal(1); }
-    void sync_dma_locked(uint64_t now);
+    void sync_dma_locked(uint64_t now, bool force = false);
     void stop_worker();
 
     // Advances guest-visible timers and DMA TC IRQs up to now (software mixing + snd-srv IPC run on audio worker thread).
@@ -69,7 +70,8 @@ public:
     uint32_t irq_line() const { return __atomic_load_n(&_irq_line, __ATOMIC_ACQUIRE); }
     bool irq() const { return __atomic_load_n(&_irq_flag, __ATOMIC_ACQUIRE); }
     bool single_irq_pending() const { return __atomic_load_n(&_single_irq_flag, __ATOMIC_ACQUIRE); }
-    bool gus_irq();
+    bool gus_irq() const { return __atomic_load_n(&_gus_irq_flag, __ATOMIC_ACQUIRE); }
+    uint32_t gus_irq_line() const { return __atomic_load_n(&_gus_irq_line, __ATOMIC_ACQUIRE); }
     Mutex& mutex() { return _audio_mutex; }
 
 private:
@@ -89,6 +91,21 @@ private:
     void ensure_worker_locked();
     void audio_loop();
     void mix_into_buffer_locked(uint64_t now, uint32_t eff_rate, std::vector<int16_t>& dst, bool sync_dma_now);
+    void store_due(uint64_t v) {
+#if defined(__i386__)
+        // Avoid x87 fildll/fistpll (which triggers lazy-FPU #NM in VM86) on 32-bit x86.
+        const uint32_t new_lo = static_cast<uint32_t>(v), new_hi = static_cast<uint32_t>(v >> 32);
+        uint32_t old_lo = static_cast<uint32_t>(_cached_due), old_hi = static_cast<uint32_t>(_cached_due >> 32);
+        asm volatile("1:\n\t"
+                     "lock cmpxchg8b %2\n\t"
+                     "jnz 1b"
+                     : "+a"(old_lo), "+d"(old_hi), "+m"(_cached_due)
+                     : "b"(new_lo), "c"(new_hi)
+                     : "memory", "cc");
+#else
+        __atomic_store_n(&_cached_due, v, __ATOMIC_RELEASE);
+#endif
+    }
     void refresh_atomics_locked();
     uint64_t compute_due_locked() const;
     bool irq_locked() const { return _interrupts || _mpu_irq || _mpu.irq(); }
@@ -152,7 +169,10 @@ private:
     int32_t _gain[2] = {}; // in 1 / 65536
 
     alignas(8) uint64_t _cached_due = kNever;
+    uint32_t _gus_irq_line = 11;
+    uint32_t _dma_channel = 1;
     bool _irq_flag = false;
+    bool _gus_irq_flag = false;
     bool _dma_active_flag = false;
     bool _opl_timers_flag = false;
     bool _single_irq_flag = false;

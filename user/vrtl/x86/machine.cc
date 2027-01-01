@@ -97,8 +97,18 @@ void Machine::update_lines() {
     set_irq(kIrqUart, _uart.irq());
     set_irq(kIrqRtc, _rtc.irq());
     set_irq(kIrqAux, _ps2.aux_irq() || _mouse_irq);
-    if (_sound) set_irq(_sound->irq_line(), _sound->irq());
-    set_irq(_gus.irq_line(), _sound ? _sound->gus_irq() : _gus.irq());
+    if (_sound) {
+        const uint32_t sb_line = _sound->irq_line();
+        if (sb_line != _sb_irq_line) set_irq(_sb_irq_line, false), _sb_irq_line = sb_line;
+        set_irq(sb_line, _sound->irq());
+        const uint32_t gus_line = _sound->gus_irq_line();
+        if (gus_line != _gus_irq_line) set_irq(_gus_irq_line, false), _gus_irq_line = gus_line;
+        set_irq(gus_line, _sound->gus_irq());
+    } else {
+        const uint32_t gus_line = _gus.irq_line();
+        if (gus_line != _gus_irq_line) set_irq(_gus_irq_line, false), _gus_irq_line = gus_line;
+        set_irq(gus_line, _gus.irq());
+    }
     set_irq(Ide::kIrqLine, _ide.irq());
     set_irq(Fdc::kIrqLine, _fdc.irq());
     uint32_t pci = 0;
@@ -172,7 +182,7 @@ bool Machine::tick_slow(uint64_t now, uint64_t& due) {
         }
     }
     if (_rtc.tick(now)) set_irq(kIrqRtc, true);
-    if (_sound) _sound->run(now);
+    if (_sound && now >= _sound->due()) _sound->run(now);
     if (!_apic) update_lines(); // keys come without a port being used
     due = update_deadlines();
     const bool pending = _pics.pending();
@@ -442,6 +452,7 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v, uint64
             }
         }
         bool vga_touched = false, other_touched = false, uart_touched = false, pit_touched = false, deadline_touched = false;
+        _sound_port_event = 0;
         for (uint32_t i = 0; i < size; ++i) {
             const uint16_t p = static_cast<uint16_t>(port + i);
             uint8_t b = static_cast<uint8_t>(v >> i * 8u);
@@ -453,23 +464,33 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v, uint64
                 if (!in && _vga.may_change_window(p)) vga_touched = true;
             } else if (is_opl_out) {
                 if (_sound->due() != prev_sound_due) other_touched = true, deadline_touched = true;
+            } else if (_sound && Gus::has(p)) {
+                if (_sound_port_event & 1u) other_touched = true;
+                if (_sound_port_event & 2u) other_touched = true, deadline_touched = true;
+                _sound_port_event = 0;
+            } else if (Dma::has(p)) {
+                if (_sound_port_event & 1u) other_touched = true;
+                if (_sound_port_event & 2u) other_touched = true, deadline_touched = true;
+                _sound_port_event = 0;
+                if (!in && !Dma::is_clear_flipflop(p, in)) {
+                    other_touched = true;
+                    if (_sound) deadline_touched = true;
+                }
             } else if (!(in && ((p >= kPitCh0 && p <= kPitCmd) || p == kPort61 ||
                                 p == kPic1Cmd || p == kPic1Data || p == kPic2Cmd || p == kPic2Data ||
                                 p == kPs2Stat || p == kLpt1Base + 1u ||
-                                (_sound && ((Sb16::is_opl(p) && !_sound->opl_timers_active()) || p == Sb16::kBase + 0x0Cu)))) &&
+                                (_sound && ((Sb16::is_opl(p) && !_sound->opl_timers_active()) ||
+                                            p == Sb16::kBase + hw::kSbDspWrite || p == Sb16::kBase + hw::kSbDspRead ||
+                                            p == Sb16::kBase + hw::kSbMixerAddr || p == Sb16::kBase + hw::kSbMixerData)))) &&
                        p != kGameport &&
-                       !(!in && p == kPitCmd && ((b & kPitLowHigh) == kPitLatch || (b & kPitReadBack) == kPitReadBack))) {
+                       !(!in && p == kPitCmd && ((b & kPitLowHigh) == kPitLatch || (b & kPitReadBack) == kPitReadBack)) &&
+                       !(!in && _sound && p == Sb16::kBase + hw::kSbMixerAddr)) {
                 other_touched = true;
                 if (p >= kCom1 && p < kCom1 + kUartRegs) uart_touched = true;
                 if ((p >= kPitCh0 && p <= kPitCmd) || (_vm.irqchip() && (p == kPic1Cmd || p == kPic1Data))) pit_touched = true;
-                if ((!in && ((p >= kPitCh0 && p <= kPitCmd) || p == kPort61 || p == kCmosData ||
-                             (_vm.irqchip() && (p == kPic1Cmd || p == kPic1Data)) ||
-                             (_sound && (Sb16::has(p) || p == kLpt1Base)))) ||
-                    (_sound && Dma::has(p))) deadline_touched = true;
-                else if (_sound && Gus::has(p)) {
-                    Guard ag(_sound->mutex());
-                    if (_gus.take_deadline_changed()) deadline_touched = true;
-                }
+                if (!in && ((p >= kPitCh0 && p <= kPitCmd) || p == kPort61 || p == kCmosData ||
+                            (_vm.irqchip() && (p == kPic1Cmd || p == kPic1Data)) ||
+                            (_sound && (Sb16::has(p) || p == kLpt1Base)))) deadline_touched = true;
             }
         }
         window_changed = vga_touched && !in && update_window();
@@ -551,10 +572,20 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v, uint64_t& now) {
             {
                 Guard ag(_sound->mutex());
                 const bool was_active = _gus.active();
+                const bool was_irq = _gus.irq();
+                const uint32_t was_line = _gus.irq_line();
                 const uint64_t t = _gus.needs_now(port, in) ? get_now() : 0;
                 _gus.io(port, in, v, _dma, t);
-                if (!in && !was_active && _gus.active()) _sound->notify_extra_locked(t ? t : get_now()), wake = true;
-                else _sound->refresh_due_locked();
+                const bool dl = _gus.take_deadline_changed();
+                const bool irq_chg = _gus.irq() != was_irq || _gus.irq_line() != was_line;
+                if (!in && !was_active && _gus.active()) {
+                    _sound->notify_extra_locked(t ? t : get_now()), wake = true;
+                    _sound_port_event |= 3u;
+                } else if (dl || irq_chg) {
+                    _sound->refresh_due_locked();
+                    if (irq_chg) _sound_port_event |= 1u;
+                    if (dl) _sound_port_event |= 2u;
+                }
             }
             if (wake) _sound->wake_worker();
             return true;
@@ -623,9 +654,13 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v, uint64_t& now) {
         return true;
     }
     if (Dma::has(port)) {
-        if (_sound) {
+        if (_sound && !Dma::is_clear_flipflop(port, in) && _sound->dma_active()) {
             Guard ag(_sound->mutex());
-            if (_sound->dma_active()) _sound->sync_dma_locked(get_now());
+            if (Dma::affects_channel(port, in, _sound->dma_channel())) {
+                const bool was_irq = _sound->irq();
+                _sound->sync_dma_locked(get_now(), !in);
+                if (_sound->irq() != was_irq) _sound_port_event |= 3u;
+            }
             _dma.io(port, in, v);
         } else {
             _dma.io(port, in, v);

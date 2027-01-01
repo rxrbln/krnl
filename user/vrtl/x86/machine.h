@@ -277,6 +277,8 @@ private:
     uint32_t _tsc_khz = 0, _cycles_per_ms = 0;
     bool _gameport = true;
     uint64_t _joy_start = 0;
+    uint32_t _sb_irq_line = 5, _gus_irq_line = 11;
+    uint8_t _sound_port_event = 0;
     uint8_t _lpt_data = 0x80, _lpt_ctrl = 0x0C;
     KvmClock _clock;
     Stop _stop = Stop::kNone;

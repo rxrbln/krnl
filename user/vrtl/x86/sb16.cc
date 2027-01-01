@@ -41,21 +41,18 @@ void Sb16::stop_worker() {
     _worker_quit = false;
 }
 
-bool Sb16::gus_irq() {
-    if (!_gus) return false;
-    Guard guard(_audio_mutex);
-    return _gus->irq();
-}
-
 void Sb16::ensure_worker_locked() {
     if (_worker_started || _worker_quit) return;
     _worker_started = _thread.start<Sb16, &Sb16::audio_loop>(*this);
 }
 
 void Sb16::refresh_atomics_locked() {
-    __atomic_store_n(&_cached_due, compute_due_locked(), __ATOMIC_RELEASE);
+    store_due(compute_due_locked());
     __atomic_store_n(&_irq_flag, irq_locked(), __ATOMIC_RELEASE);
+    __atomic_store_n(&_gus_irq_flag, _gus && _gus->irq(), __ATOMIC_RELEASE);
+    __atomic_store_n(&_gus_irq_line, _gus ? _gus->irq_line() : 11u, __ATOMIC_RELEASE);
     __atomic_store_n(&_dma_active_flag, _active && _transfer.on && !_transfer.paused, __ATOMIC_RELEASE);
+    __atomic_store_n(&_dma_channel, channel(_transfer.wide), __ATOMIC_RELEASE);
     __atomic_store_n(&_opl_timers_flag, _opl.timers_active(), __ATOMIC_RELEASE);
     __atomic_store_n(&_single_irq_flag, _single_irq, __ATOMIC_RELEASE);
 }
@@ -135,12 +132,12 @@ void Sb16::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
                 else refresh_atomics_locked();
             } else {
                 const bool was_active = _active;
-                const uint32_t prev_q = static_cast<uint32_t>(_pcm_queue.size());
+                const bool mutating = !in && (reg == kSbDspReset || reg == kSbDspWrite || reg == kSbMixerData);
                 _now = now;
-                if (_active && _transfer.on && !_transfer.paused) {
+                if (mutating && _active && _transfer.on && !_transfer.paused) {
                     mix_into_buffer_locked(now, _rate ? _rate : 22050u, _pcm_queue, true);
                 }
-                take_midi();
+                if (_midi_reads || _mpu.due() != kNever) take_midi();
                 if (in) v = 0xFF;
                 switch (reg) {
                 case kSbMixerAddr:
@@ -173,7 +170,8 @@ void Sb16::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
                     break;
                 default: break;
                 }
-                if ((!was_active && _active) || _need_start || _pcm_queue.size() != prev_q) wake = true;
+                constexpr size_t kWakeSamples = 512u * 2u;
+                if ((!was_active && _active) || _need_start || _pcm_queue.size() >= kWakeSamples) wake = true;
                 refresh_atomics_locked();
             }
         }
@@ -705,12 +703,15 @@ void Sb16::mix_into_buffer_locked(uint64_t now, uint32_t eff_rate, std::vector<i
     if (now - _last_sound > kPause) _active = false, _level[0] = _level[1] = 0;
 }
 
-void Sb16::sync_dma_locked(uint64_t now) {
+void Sb16::sync_dma_locked(uint64_t now, bool force) {
     if (_active && _transfer.on && !_transfer.paused) {
-        const size_t prev = _pcm_queue.size();
+        // Coalesce back-to-back DMA count/address reads (e.g. 4x IN 0x03 in drivers polling play position)
+        // within 200 us so they observe a consistent position without redundant mixing or worker wakeups.
+        if (!force && now <= _time + 200'000ull) return;
         mix_into_buffer_locked(now, _rate ? _rate : 22050u, _pcm_queue, true);
         refresh_atomics_locked();
-        if (_pcm_queue.size() != prev) _wake.signal(1);
+        constexpr size_t kWakeSamples = 512u * 2u;
+        if (_pcm_queue.size() >= kWakeSamples) _wake.signal(1);
     }
 }
 
@@ -770,16 +771,18 @@ void Sb16::run(uint64_t now) {
         take_midi();
 
         bool dma_due = false;
-        if (_active && _transfer.on && !_transfer.paused && _transfer.packed >= 1u && now > _time) {
+        if (_active && _transfer.on && !_transfer.paused && now > _time) {
             const uint32_t cur_rate = _rate ? _rate : 22050u;
-            const uint64_t bf = (uint64_t{_transfer.left} * _transfer.packed + _transfer.samples() - 1u) / _transfer.samples();
+            const uint32_t pack = _transfer.packed ? _transfer.packed : 1u;
+            const uint64_t bf = (uint64_t{_transfer.left} * pack + _transfer.samples() - 1u) / _transfer.samples();
             const uint64_t end_dt = (bf * kNsPerSecond + cur_rate - 1u) / cur_rate;
             dma_due = (now - _time) >= end_dt;
         }
         if (dma_due) {
             if (_worker_started) {
                 mix_into_buffer_locked(now, _rate ? _rate : 22050u, _pcm_queue, true);
-                wake = !_pcm_queue.empty() || _need_start;
+                constexpr size_t kWakeSamples = 512u * 2u;
+                wake = _need_start || _pcm_queue.size() >= kWakeSamples;
             } else {
                 mix_into_buffer_locked(now, _rate ? _rate : 22050u, fallback_pcm, true);
                 if (_need_start && _rate) fallback_start = _rate, _need_start = false;

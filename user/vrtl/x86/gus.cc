@@ -311,17 +311,26 @@ bool Gus::io(uint16_t port, bool in, uint8_t& v, Dma& dma, uint64_t now) {
                 }
             }
             return true;
-        case 0x0B: // DMA / IRQ Control Latch
+        case 0x0B: // DMA / IRQ Control Latch (gated by _reg_ctrl on GUS 2.4+)
             if (in) {
                 v = 0xFFu;
-            } else if ((_mix_ctrl & 0x40u) == 0) {
-                const uint8_t ch = kDmaMap[v & 0x07u];
-                if (ch) _dma_ch = ch;
             } else {
-                const uint8_t irq = kIrqMap[v & 0x07u];
-                const uint8_t mirq = kIrqMap[(v >> 3) & 0x07u];
-                if (irq) _gf1_irq = irq;
-                if (mirq) _midi_irq = mirq;
+                const uint8_t ctl = _reg_ctrl & 0x07u;
+                if (ctl == 0u) {
+                    if ((_mix_ctrl & 0x40u) == 0) {
+                        const uint8_t ch = kDmaMap[v & 0x07u];
+                        if (ch) _dma_ch = ch;
+                    } else {
+                        const uint8_t irq = kIrqMap[v & 0x07u];
+                        const uint8_t mirq = (v & 0x40u) ? irq : kIrqMap[(v >> 3) & 0x07u];
+                        if (irq) _gf1_irq = irq;
+                        if (mirq) _midi_irq = mirq;
+                    }
+                } else if (ctl == 5u) {
+                    // Clear IRQ latches (used during GUS driver init, e.g. MASI MDRV003D.MUS)
+                    _irq_status = 0;
+                    _dma_tc = false;
+                }
             }
             return true;
         case 0x0F: // Register Control
@@ -347,8 +356,8 @@ bool Gus::io(uint16_t port, bool in, uint8_t& v, Dma& dma, uint64_t now) {
         if (in) v = _voice;
         else _voice = static_cast<uint8_t>(v & 0x1Fu);
         return true;
-    case 0x03: // Global / Voice Register Select
-        if (in) v = _reg_sel;
+    case 0x03: // Global / Voice Register Select (write-only on GF1; reads back Active Voices reg 0x0E | 0xC0)
+        if (in) v = static_cast<uint8_t>(((_active_voices - 1u) & 0x1Fu) | 0xC0u);
         else _reg_sel = v, _data_lo_valid = false;
         return true;
     case 0x04: // Data Low Byte

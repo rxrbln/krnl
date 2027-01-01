@@ -30,7 +30,7 @@ public:
     // False if that is already the first one.
     // With masked only while interrupts are off. With other CPUs in the machine it carries out just one, as its accesses
     // to RAM are not atomic.
-    bool run(uint64_t until, bool masked = false, abi::x86::VmRegs* preloaded = nullptr);
+    bool run(uint64_t until, bool masked = false, abi::x86::VmRegs* preloaded = nullptr, uint32_t initial_linger = 0);
     bool deliver_event(uint32_t vector, bool has_err, uint32_t err);
     bool translate_va(uint64_t va, uint64_t& gpa) { return translate(va, false, gpa); }
     void translate(bool on);
@@ -159,7 +159,7 @@ private:
     Jit _jit{*this};
     JitShape _shape{};
     uint8_t _mode = 0, _stack = 0, _cpl = 0; // bytes of addresses in the code and stack segments, active TLB ring (0=sup, 1=user)
-    bool _ok = true, _device = false, _last = false, _supervisor = false, _linux_user = false;
+    bool _ok = true, _device = false, _vga_device = false, _last = false, _supervisor = false, _linux_user = false;
     bool _access_fault = false, _access_write = false;
     uint32_t _access_address = 0;
     bool _pf_fault = false, _fault = false, _fault_has_err = false;

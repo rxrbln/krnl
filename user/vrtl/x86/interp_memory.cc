@@ -238,7 +238,7 @@ const Interpreter::Page* Interpreter::page(uint64_t va, bool write, bool exec) {
 const Interpreter::Page* Interpreter::planes(uint64_t va, uint32_t bytes, bool write) {
     const Page* const p = _ok && va % kPageBytes + bytes <= kPageBytes ? page(va, write) : nullptr;
     if (!p || !p->planes) return nullptr;
-    _device = true;
+    _device = _vga_device = true;
     return p;
 }
 
@@ -332,7 +332,7 @@ uint64_t Interpreter::load(uint64_t va, uint32_t bytes) {
         const uint32_t n = kPageBytes - at < bytes - done ? static_cast<uint32_t>(kPageBytes - at) : bytes - done;
         if (p->host) memcpy(reinterpret_cast<uint8_t*>(&v) + done, p->host + at, n);
         else if (p->planes) {
-            _device = true;
+            _device = _vga_device = true;
             for (uint32_t i = 0; i < n; ++i) v |= uint64_t{p->planes->load(static_cast<uint32_t>(p->gpa + at - Vga::kWindow) + i)} << (done + i) * 8u;
         } else {
             _device = true;
@@ -426,7 +426,7 @@ void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
                 if (hits && !_jit.refresh_fields(p->gpa + at, n, p->host)) _jit.invalidate_range(p->gpa + at, n);
             }
         } else if (p->planes) {
-            _device = true;
+            _device = _vga_device = true;
             for (uint32_t i = 0; i < n; ++i) p->planes->store(static_cast<uint32_t>(p->gpa + at - Vga::kWindow) + i, static_cast<uint8_t>(v >> (done + i) * 8u));
         } else {
             _device = true;
