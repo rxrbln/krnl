@@ -2304,8 +2304,12 @@ bool test_retro_new_hw_and_boot() {
         wr(0x343, 0x43); wr(0x344, 5); wr(0x345, 0);
         wr(0x343, 0x44); wr(0x345, 0);
         if (rd(0x347) != 60) return false;
-        // Verify GF1 0x3X3 Active Voices readback (used by MASI GUS drivers like Jazz Jackrabbit)
-        wr(0x343, 0x0E); wr(0x345, 0xCE); // 15 active voices -> 0xCE
+        // Verify GF1 0x3X3 data-bus latch readback:
+        // - Second Reality writes 0x01 / 0x00 to 0x343 and reads back 0x01 / 0x00
+        // - MASI GUS drivers (Jazz Jackrabbit) write 0x343=0x0E, 0x345=0xCE and read back 0xCE from 0x343
+        wr(0x343, 0x01); if (rd(0x343) != 0x01u) return false;
+        wr(0x343, 0x00); if (rd(0x343) != 0x00u) return false;
+        wr(0x343, 0x0E); wr(0x345, 0xCE); // 15 active voices -> bus latch 0xCE
         if (rd(0x343) != 0xCEu) return false;
         // Verify 0x24F=0 latches combined GF1/MIDI IRQ (bit 6) and 0x24F=5 clears IRQ latches without clobbering IRQ line
         wr(0x240, 0x4B); wr(0x24F, 0x00); wr(0x24B, 0x45); // IRQ 11 combined

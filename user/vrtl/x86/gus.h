@@ -75,6 +75,7 @@ private:
     uint8_t _voice = 0;
     uint8_t _reg_sel = 0;
     uint8_t _data_lo = 0;
+    uint8_t _bus_latch = 0xFF;
     bool _data_lo_valid = false;
     uint8_t _mix_ctrl = 0x0B;
     uint8_t _reg_ctrl = 0;

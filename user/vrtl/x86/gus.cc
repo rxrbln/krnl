@@ -356,14 +356,16 @@ bool Gus::io(uint16_t port, bool in, uint8_t& v, Dma& dma, uint64_t now) {
         if (in) v = _voice;
         else _voice = static_cast<uint8_t>(v & 0x1Fu);
         return true;
-    case 0x03: // Global / Voice Register Select (write-only on GF1; reads back Active Voices reg 0x0E | 0xC0)
-        if (in) v = static_cast<uint8_t>(((_active_voices - 1u) & 0x1Fu) | 0xC0u);
-        else _reg_sel = v, _data_lo_valid = false;
+    case 0x03: // Global / Voice Register Select (write-only on GF1; reads back last GF1 port bus byte)
+        if (in) v = _bus_latch;
+        else _reg_sel = v, _data_lo_valid = false, _bus_latch = v;
         return true;
     case 0x04: // Data Low Byte
         if (in) {
             v = static_cast<uint8_t>(read_reg(_reg_sel) & 0xFFu);
+            _bus_latch = v;
         } else {
+            _bus_latch = v;
             _data_lo = v;
             _data_lo_valid = true;
             // Also immediately update low byte for 16-bit registers written byte-by-byte
@@ -377,7 +379,9 @@ bool Gus::io(uint16_t port, bool in, uint8_t& v, Dma& dma, uint64_t now) {
     case 0x05: // Data High Byte (or 8-bit register)
         if (in) {
             v = static_cast<uint8_t>(read_reg(_reg_sel) >> 8);
+            _bus_latch = v;
         } else {
+            _bus_latch = v;
             const bool is16 = _reg_sel == 0x01u || _reg_sel == 0x02u || _reg_sel == 0x03u || _reg_sel == 0x04u || _reg_sel == 0x05u ||
                               _reg_sel == 0x09u || _reg_sel == 0x0Au || _reg_sel == 0x0Bu || _reg_sel == 0x42u || _reg_sel == 0x43u;
             uint8_t lo = _data_lo;
