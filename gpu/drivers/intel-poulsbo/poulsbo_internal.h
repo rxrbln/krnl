@@ -38,6 +38,7 @@ struct PoulsboDev {
     size_t          mmio_size = 0;
     abi::IoRing*    ring = nullptr;
     uint16_t        device_id = 0;
+    uint8_t         rev_id = 0;
 
     // GTT (BAR3) state
     bool            gtt_enabled = false;
@@ -121,6 +122,11 @@ bool psb_hw_fill_area(FbDev* self, const Area& dst, uint32_t w, uint32_t h, uint
 bool psb_hw_copy_area(FbDev* self, const Area& dst, const Area& src, uint32_t w, uint32_t h, uint32_t bytes);
 void psb_hw_status(FbDev* self, gpu::Vec<char>& out);
 void psb_init_sgx(PoulsboDev& d);
+void psb_init_msvdx(PoulsboDev& d);
+void psb_stop_msvdx(PoulsboDev& d);
+void psb_msvdx_overlay_off(PoulsboDev& d);
+void psb_msvdx_overlay_off_if_other(PoulsboDev& d, uint32_t vram_off);
+void psb_msvdx_status(const PoulsboDev& d, gpu::Vec<char>& out);
 
 
 } // namespace fb::poulsbo

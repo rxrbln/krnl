@@ -15,6 +15,7 @@ void psb_flush(FbDev* self) {
 
 void psb_stop(FbDev* self) {
     auto* d = reinterpret_cast<PoulsboDev*>(self);
+    psb_stop_msvdx(*d);
     if (d->sdvo.present && d->sdvo.enabled) {
         PsbIo io{d->mmio, d->ring};
         GpioI2cCtx sdvo_ctx{d->mmio, d->sdvo.i2c_gpio};
@@ -54,6 +55,7 @@ bool psb_alloc_vram(PoulsboDev& d) {
 
 bool psb_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     auto* d = reinterpret_cast<PoulsboDev*>(self);
+    psb_msvdx_overlay_off_if_other(*d, vram_off);
     (void)d->sgx_pipe.flush_for_flip(vram_off);
     if (d->sgx.twod_ready()) {
         (void)d->sgx.twod_wait_idle();
@@ -404,6 +406,7 @@ void psb_get_modes(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) {
 bool psb_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
     if (bpp != 32u) return false;
     auto* d = reinterpret_cast<PoulsboDev*>(self);
+    psb_msvdx_overlay_off(*d);
 
     if (d->lvds_active) {
         const uint32_t pitch = ((width + 15u) & ~15u) * 4u;

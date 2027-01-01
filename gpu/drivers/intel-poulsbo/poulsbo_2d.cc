@@ -51,6 +51,7 @@ void psb_hw_status(FbDev* self, gpu::Vec<char>& out) {
                       d->sdvo.enabled ? "on" : "off", d->sdvo.width, d->sdvo.height);
     }
     pvr::sgx::append_status(out, d->sgx, d->sgx_pipe);
+    psb_msvdx_status(*d, out);
 }
 
 void psb_init_sgx(PoulsboDev& d) {

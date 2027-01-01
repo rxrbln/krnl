@@ -40,6 +40,7 @@ FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
     d.mmio_size = static_cast<size_t>(pinfo.bar[0].map_size);
     d.ring      = &ring;
     d.device_id = pinfo.device;
+    d.rev_id    = pinfo.rev;
 
     // Inspect GTT PTE table via BAR3.
     d.gtt_enabled = (disp_r32(d.mmio, kRegPgetblCtl) & kPgetblEnabled) != 0u;
@@ -121,6 +122,9 @@ FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
 
     // Bring up PowerVR SGX535 core (safe fallback to display-only if init fails).
     psb_init_sgx(d);
+
+    // Bring up MSVDX/VXD H.264 hardware video decoder & NV12 overlay (non-fatal if msvdx_fw.bin is absent).
+    psb_init_msvdx(d);
 
     // 1. Adopt firmware/bootloader 32bpp VBE/GOP mode if provided.
     PsbIo io{d.mmio, d.ring};
