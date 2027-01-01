@@ -726,6 +726,7 @@ void test_h264_video_decoder() {
     media::VideoFrame f1;
     CHECK(dec->decode(pk1, f1) && f1.valid() && f1.width == 16 && f1.height == 16);
     CHECK(f1.rgba[0] >= 220 && f1.rgba[1] <= 30 && f1.rgba[2] <= 30 && f1.rgba[3] == 255); // Vivid red!
+    CHECK(f1.rgba[1] <= 4); // small and without a named matrix: BT.601, BT.709 would give 24
 
     media::Packet pk2; pk2.data = p_nal; pk2.pts_us = 33333;
     media::VideoFrame f2;
@@ -883,6 +884,15 @@ void test_capture_encode_mux_rtmp_webrtc() {
     auto h264_dec = media::create_video_decoder(h264_st);
     media::VideoFrame dec_vf;
     CHECK(h264_dec && h264_dec->decode(h264_pkt, dec_vf) && dec_vf.valid() && dec_vf.width == 64 && dec_vf.height == 48);
+
+    // The stream names BT.709, so that small pictures keep their colors, too
+    std::vector<uint8_t> green;
+    for (int i = 0; i < 64 * 48; ++i) green.insert(green.end(), {0, 200, 0, 255});
+    media::VideoFrame green_vf;
+    CHECK(h264_enc.encode_rgba(green.data(), 64 * 4u, 33333, h264_pkt, true, media::H264Format::Avcc));
+    CHECK(h264_dec->decode(h264_pkt, green_vf) && green_vf.valid());
+    const uint8_t* px = green_vf.rgba.data() + (24 * 64 + 32) * 4;
+    CHECK(px[0] <= 6 && px[1] >= 194 && px[1] <= 206 && px[2] <= 6);
 
     media::AacAudioEncoder aac_enc;
     media::AudioEncoderConfig aecfg;

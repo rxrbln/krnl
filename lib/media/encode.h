@@ -1684,7 +1684,14 @@ private:
         } else {
             sps_bw.write_bit(0u);          // frame_cropping_flag = 0
         }
-        sps_bw.write_bit(0u);              // vui_parameters_present_flag = 0
+        sps_bw.write_bit(1u);              // vui_parameters_present_flag = 1
+        sps_bw.write_bits(0u, 2u);         // no aspect_ratio_info, no overscan_info
+        sps_bw.write_bit(1u);              // video_signal_type_present_flag = 1
+        sps_bw.write_bits(5u, 3u);         // video_format = unspecified
+        sps_bw.write_bit(0u);              // video_full_range_flag = 0
+        sps_bw.write_bit(1u);              // colour_description_present_flag = 1
+        sps_bw.write_bits(0x010101u, 24u); // primaries, transfer and matrix of BT.709
+        sps_bw.write_bits(0u, 6u);         // no chroma_loc, timing, NAL and VCL HRD, pic_struct, bitstream_restriction
         sps_bw.write_rbsp_trailing_bits();
         sps_nal_ = enc_detail::rbsp_to_nal(0x67u, sps_bw.bytes().data(), sps_bw.bytes().size());
 

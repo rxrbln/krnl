@@ -1340,11 +1340,18 @@ public:
 
         // Accelerated via rivr SSA/SIMD JIT when registered
         yuv420p_to_rgba(y_ptr, y_stride_, u_ptr, c_stride_, v_ptr, c_stride_,
-                        width_, height_, ColorSpace::Bt709, out.rgba.data());
+                        width_, height_, color_space(), out.rgba.data());
         return true;
     }
 
 private:
+    // Named by the stream, else BT.601 below 720 lines and BT.709 from there on, as Chromium does.
+    ColorSpace color_space() const {
+        const bool bt601 = sps_.matrix == 5 || sps_.matrix == 6 || (sps_.matrix == 2 && height_ < 720);
+        if (!bt601) return ColorSpace::Bt709;
+        return sps_.full_range ? ColorSpace::FullRangeBt601 : ColorSpace::Bt601;
+    }
+
     static constexpr size_t kMaxDpbFrames = 16;
 
     struct ScalingMatrices {
@@ -1374,6 +1381,8 @@ private:
         uint32_t crop_l = 0, crop_r = 0, crop_t = 0, crop_b = 0;
         bool scaling_matrix_present = false;
         ScalingMatrices scaling;
+        uint8_t matrix = 2; // matrix_coefficients, 2 = unspecified
+        bool full_range = false;
     };
 
     struct Pps {
@@ -1656,6 +1665,18 @@ private:
             s.crop_r = br.read_ue() * crop_unit_x;
             s.crop_t = br.read_ue() * crop_unit_y;
             s.crop_b = br.read_ue() * crop_unit_y;
+        }
+        if (br.read(1)) { // vui_parameters_present_flag, E.1.1 up to the colour description
+            if (br.read(1) && br.read(8) == 255u) (void)br.read(32); // aspect_ratio_idc, sar_width, sar_height
+            if (br.read(1)) (void)br.read(1);                        // overscan
+            if (br.read(1)) {                                        // video_signal_type
+                (void)br.read(3);
+                s.full_range = br.read(1) != 0;
+                if (br.read(1)) {
+                    (void)br.read(16);
+                    s.matrix = static_cast<uint8_t>(br.read(8));
+                }
+            }
         }
         if (s.mb_w == 0 || s.mb_h == 0 || s.mb_w > 512 || s.mb_h > 512) return;
         const uint64_t raw_w = static_cast<uint64_t>(s.mb_w) * 16u;
