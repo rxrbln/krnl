@@ -89,6 +89,31 @@ uses the text console.
 Press Space during the U-Boot countdown to stop at its `=>` prompt. If HDMI
 stays blank after `reboot`, power-cycle the board to get the U-Boot screen.
 
+## CPU frequency and temperature
+
+On the stock 816 MHz, 1.10 V boot configuration the four cores share a
+clock and voltage rail. Every 100 ms the shared CPU governor estimates
+the speed needed by each core from the same counters as `/proc/cpuidle`.
+The balanced policy targets 75% utilisation and counts short waits as
+busy. The highest request determines the cluster speed, rounded up to
+816, 1008 or 1152 MHz. The highest setting uses 1.30 V.
+Boost requires a recognized AXP803 supply and calibrated thermal sensors.
+At 70 °C the cluster drops to 816 MHz until all sensors are below 62 °C.
+Missing or stale samples also limit the clock.
+
+For each DCDC2 voltage step the driver waits for the AXP803 to report
+completion and checks the selector. If the regulator still holds the
+previous setting, the driver retries one step per ramp.
+A failed ramp stops scaling and attempts to restore 1.10 V only after
+confirming that the CPU clock is locked at 816 MHz. A failed clock
+switch leaves the voltage alone. With `fault=1`, `mv` shows the last
+regulator readback at the fault, or zero when it could not be verified.
+
+Read `/proc/cpuidle` for the cluster clock, voltage, hottest sensor in
+millidegrees Celsius, busiest-core load, thermal limit and fault flags.
+Run `tests/host/pine-power-test/run.sh` to check sequencing and failures
+with a simulated regulator, clock and sensors.
+
 ## Headphone playback
 
 Set `pine_audio` to `1` before running `boot` in the bundled U-Boot, or add

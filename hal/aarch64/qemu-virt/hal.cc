@@ -27,6 +27,7 @@
 #include "../pine-a64-plus/audio.h"
 #include "../pine-a64-plus/boot_screen.h"
 #include "../pine-a64-plus/gpu.h"
+#include "../pine-a64-plus/power.h"
 #include "../pine-a64-plus/platform.h"
 #endif
 #ifdef KRNL_RASPI
@@ -385,6 +386,9 @@ uint64_t timer_now() {
 }
 
 void timer_set_next(uint64_t deadline_ticks) {
+#ifdef KRNL_PINE_A64_PLUS
+    if (!this_cpu().id) deadline_ticks = pine::power::deadline(deadline_ticks);
+#endif
     asm volatile("msr cntp_cval_el0, %0" : : "r"(deadline_ticks));
     uint64_t ctl = 1;
     asm volatile("msr cntp_ctl_el0, %0" : : "r"(ctl));
@@ -2077,6 +2081,9 @@ bool kexec(uint32_t source, hal::PhysAddr scratch, bool execute) {
     if (dtb_end > kRamBase + 128 * 1024 * 1024 || (g_reboot_dtb < dest + size && dtb_end > dest)) return false;
     if (!execute) return true;
     if (this_cpu().id) return false;
+#ifdef KRNL_PINE_A64_PLUS
+    pine::power::set_speed(816);
+#endif
 
     memcpy(reinterpret_cast<void*>(phys_ptr(scratch)), hal_reboot_start, length);
     // The next instruction fetch after disabling the MMU can bypass all caches.
@@ -2191,6 +2198,9 @@ static void handle_trap(TrapFrame* frame, uint64_t kind) {
             drop_stale_ttbr0(me);
             if (g_callbacks && g_callbacks->on_ipi) g_callbacks->on_ipi(me.id);
         } else if (irq == kTimerIrq && g_callbacks && g_callbacks->on_timer_tick) {
+#ifdef KRNL_PINE_A64_PLUS
+            if (!me.id) pine::power::poll(timer_now(), g_callbacks->cpu_times);
+#endif
             g_callbacks->on_timer_tick();
         }
         if (caller && me.task) *frame = *me.task;
@@ -2465,6 +2475,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
     const bool fel = args && hal::cmdline_has(args, "pine.fel=1");
     if (args && hal::cmdline_has(args, "pine.audio=1"))
         g_audio_status = pine::audio::enable(timer_now, timer_freq() / 1000u);
+    pine::power::init(timer_now, timer_freq());
     bool mali = false;
     if (args && hal::cmdline_has(args, "pine.mali=1")) {
         fdt.walk([&](const hal::fdt::Node& node) {
@@ -2666,6 +2677,9 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
         .vcpu_wait = vcpu_wait_op,
         .vm_wake = vm_wake_op,
         .vcpu_mmio_write_info = vcpu_mmio_write_info_op,
+#ifdef KRNL_PINE_A64_PLUS
+        .cpu_power = pine::power::report,
+#endif
 #ifdef KRNL_RASPI
         .random = [](uint64_t* out) { return g_raspi.rng.base && g_raspi.rng.get(out); },
 #endif
