@@ -701,6 +701,16 @@ Status GlGpu::run_chain(const Surface& src, const Area& area, const Effect* effe
     const Box rect{{0, 0}, {src.w, src.h}};
     // From the last step to the first: which pixels of each result the others read, and who reads it last
     struct Need { Box all, kept; size_t last = 0; };
+    // What a step reads for these pixels of its result
+    const auto reads = [&rect](const Effect& e, Box b) {
+        const int64_t reach[2] = {e.reach_x(), e.reach_y()}, by[2] = {e.kind == Effect::Kind::Offset ? e.offset.dx : 0, e.kind == Effect::Kind::Offset ? e.offset.dy : 0};
+        for (int a = 0; a < 2; ++a) {
+            constexpr int64_t kFar = int64_t{1} << 30;
+            b.lo[a] = std::clamp(b.lo[a] - by[a] - reach[a], -kFar, kFar), b.hi[a] = std::clamp(b.hi[a] - by[a] + reach[a], -kFar, kFar);
+            if (e.repeats()) b.lo[a] = std::clamp<int64_t>(b.lo[a], 0, rect.hi[a] - 1), b.hi[a] = std::clamp<int64_t>(b.hi[a], b.lo[a] + 1, rect.hi[a]);
+        }
+        return b;
+    };
     std::vector<Need> need(n + 1); // [0] is the source
     need[n].all = box_of(area);
     need[n].last = n;
@@ -709,13 +719,7 @@ Status GlGpu::run_chain(const Surface& src, const Area& area, const Effect* effe
         Need& own = need[i + 1];
         own.kept = e.cut ? both(own.all, box_of(e.keep)) : own.all;
         if (own.kept.empty()) continue;
-        Box b = own.kept;
-        const int64_t reach[2] = {e.reach_x(), e.reach_y()}, by[2] = {e.kind == Effect::Kind::Offset ? e.offset.dx : 0, e.kind == Effect::Kind::Offset ? e.offset.dy : 0};
-        for (int a = 0; a < 2; ++a) {
-            constexpr int64_t kFar = int64_t{1} << 30;
-            b.lo[a] = std::clamp(b.lo[a] - by[a] - reach[a], -kFar, kFar), b.hi[a] = std::clamp(b.hi[a] - by[a] + reach[a], -kFar, kFar);
-            if (e.repeats()) b.lo[a] = std::clamp<int64_t>(b.lo[a], 0, rect.hi[a] - 1), b.hi[a] = std::clamp<int64_t>(b.hi[a], b.lo[a] + 1, rect.hi[a]);
-        }
+        const Box b = reads(e, own.kept);
         for (int k = 0; k < e.inputs(); ++k) {
             Need& from = need[static_cast<size_t>(e.input(k, i) + 1)];
             from.all = around(from.all, b);
@@ -746,6 +750,14 @@ Status GlGpu::run_chain(const Surface& src, const Area& area, const Effect* effe
         switch (e.kind) {
         case Effect::Kind::Blur:
             if (e.repeats()) for (int k = 0; k < 2; ++k) a.lo[k] = 0.5, a.hi[k] = static_cast<double>(rect.hi[k]) - 0.5;
+            if (const Box held{{a.o[0], a.o[1]}, {a.o[0] + a.n[0] * a.c[0], a.o[1] + a.n[1] * a.c[1]}}, in = reads(e, own.kept); e.repeats() && !held.holds(in)) {
+                Level full; // of a picture that was moved: beside it is nothing, not its edge
+                s = flat(made[static_cast<size_t>(e.input(0, i) + 1)], in, full);
+                std::copy(a.lo, a.lo + 2, full.lo), std::copy(a.hi, a.hi + 2, full.hi);
+                if (s == Status::Ok) s = try_blur(full, own.kept, e.blur, next);
+                give_back(full.lease);
+                break;
+            }
             s = try_blur(a, own.kept, e.blur, next);
             break;
         case Effect::Kind::Matrix: {
