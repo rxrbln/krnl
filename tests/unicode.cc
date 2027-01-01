@@ -10,6 +10,7 @@
 #include "unicode/normalize.h"
 #include "unicode/segments.h"
 #include "unicode/sets.h"
+#include "unicode/shaping.h"
 #include "unicode/text.h"
 
 #include <algorithm>
@@ -116,6 +117,9 @@ static void test_properties(const Database& db) {
         const std::string ccc = db.get(c, "ccc"), bmg = db.get(c, "bmg");
         CHECK(utf8::combining_class(c) == (ccc == "-" ? 0 : atoi(ccc.c_str())), "%x", c);
         CHECK(utf8::mirrored(c) == (bmg == "-" || bmg[0] == '<' ? c : characters(bmg)[0]), "%x", c);
+        const std::string bpt = db.get(c, "bpt"); // the file has it for brackets only
+        CHECK(utf8::bracket(c) == (bpt == "o" ? utf8::Bracket::Open : bpt == "c" ? utf8::Bracket::Close : utf8::Bracket::None), "%x", c);
+        CHECK(utf8::bracket(c) == utf8::Bracket::None || utf8::mirrored(c) == characters(db.get(c, "bpb"))[0], "%x", c);
         for (const auto& [p, name] : flags) CHECK(utf8::has(c, p) == (db.get(c, name) != "-"), "%x %s", c, name);
     }
     // One name for each value, and the right one
@@ -605,6 +609,100 @@ static size_t test_bidi(const std::string& tests) {
     return count;
 }
 
+static size_t test_shaping(const Database& db) {
+    using utf8::Join, utf8::JoinedForm;
+    // The old characters for letters by their names, as the decompositions say
+    size_t count = 0;
+    std::map<std::pair<uint32_t, int>, uint32_t> forms, alefs;
+    const std::pair<const char*, JoinedForm> names[] = {{"ISOLATED", JoinedForm::Isolated}, {"FINAL", JoinedForm::Final}, {"INITIAL", JoinedForm::Initial}, {"MEDIAL", JoinedForm::Medial}};
+    for (uint32_t c = 0xFB50; c < 0xFF00; ++c)
+        for (const auto& [word, form] : names) {
+            const std::string name = db.get(c, "na"), dm = db.get(c, "dm");
+            const Text        to   = dm[0] == '-' || dm[0] == '<' ? Text() : characters(dm);
+            if (name.find(std::string(word) + " FORM") == name.npos) continue;
+            if (to.size() == 1) forms[{to[0], int(form)}] = c;
+            if (to.size() == 2 && to[0] == 0x644 && name.find("LAM WITH ALEF") != name.npos && name.find("MAKSURA") == name.npos) alefs[{to[1], int(form)}] = c;
+        }
+    for (uint32_t c = 0; c < 0x3000; ++c)
+        for (const auto& [word, form] : names) {
+            const auto want = forms.find({c, int(form)});
+            CHECK(utf8::presentation_form(c, form) == (want == forms.end() ? 0 : want->second), "%x %s", c, word);
+            count += want != forms.end();
+        }
+    CHECK(count > 200 && alefs.size() == 8, "%zu forms, %zu of lam with alef", count, alefs.size());
+    for (const auto& [key, c] : alefs)
+        CHECK(utf8::lam_alef(key.first, key.second ? JoinedForm::Medial : JoinedForm::Initial) == c && utf8::lam_alef(key.first, JoinedForm::Final) == 0, "%x", c);
+    CHECK(utf8::lam_alef(0x628, JoinedForm::Initial) == 0, "no alef");
+
+    // Each form by the rule, against the nearest ones that are no marks; one letter for each way to join
+    const uint32_t letters[] = {'a', 0x640, 0x628, 0x627, 0x64E, 0xA872, 0x200D, 0x200C, 0x2067}; // U, C, D, R, T, L, C, U, U
+    CHECK(utf8::joining(0xA872) == Join::L && utf8::joining(0x64E) == Join::T && utf8::joining(0x2067) == Join::U, "examples");
+    std::mt19937 random(7);
+    for (int i = 0; i < 20000; ++i) {
+        Text text;
+        for (size_t n = random() % 9; n != 0; --n) text.push_back(letters[random() % 9]);
+        const std::string s = encoded(text);
+        const Exact       e(s);
+        Strings           want;
+        std::vector<size_t> starts(1, 0);
+        for (size_t k = 0; k < text.size(); ++k) {
+            const auto near = [&](long step) {
+                long j = long(k) + step;
+                while (j >= 0 && j < long(text.size()) && utf8::joining(text[size_t(j)]) == Join::T) j += step;
+                return j < 0 || j >= long(text.size()) ? Join::U : utf8::joining(text[size_t(j)]);
+            };
+            const Join me = utf8::joining(text[k]), a = near(-1), b = near(1);
+            const auto right = [](Join j) { return j == Join::R || j == Join::D || j == Join::C; };
+            const auto left  = [](Join j) { return j == Join::L || j == Join::D || j == Join::C; };
+            const bool last = right(me) && left(a), next = left(me) && right(b);
+            want.push_back(std::to_string(starts.back()) + "/" + std::to_string(last && next ? 3 : last ? 1 : next ? 2 : 0) + " ");
+            starts.push_back(starts.back() + encoded({text[k]}).size());
+        }
+        for (size_t from = 0; from <= text.size(); ++from)
+            for (size_t to = from; to <= text.size(); ++to) {
+                std::string have, wanted;
+                utf8::joined_forms(e.p.get(), e.n, starts[from], starts[to], [&](size_t at, uint32_t c, JoinedForm f) {
+                    have += std::to_string(at) + "/" + std::to_string(int(f)) + " ";
+                    CHECK(std::find(text.begin(), text.end(), c) != text.end(), "%x", c);
+                });
+                for (size_t k = from; k < to; ++k) wanted += want[k];
+                CHECK(have == wanted, "%s: %s and not %s", s.c_str(), have.c_str(), wanted.c_str());
+            }
+    }
+    const std::string salam = "سلام";
+    CHECK(utf8::joined_form(salam.data(), salam.size(), 2) == JoinedForm::Medial && utf8::joined_form(salam.data(), salam.size(), 6) == JoinedForm::Isolated, "salam");
+
+    const auto runs = [](const std::string& text) {
+        const Exact e(text);
+        std::string out;
+        size_t      last = 0;
+        utf8::script_runs(e.p.get(), e.n, [&](size_t from, size_t to, utf8::Script script) {
+            CHECK(from == last && to > from, "%zu to %zu", from, to);
+            last = to;
+            out += text.substr(from, to - from) + "|" + std::to_string(int(script)) + "|";
+        });
+        CHECK(last == text.size(), "%s", text.c_str());
+        return out;
+    };
+    const auto mark = [](utf8::Script s) { return "|" + std::to_string(int(s)) + "|"; };
+    using utf8::Script;
+    const std::string latin = mark(Script::Latin), arab = mark(Script::Arabic), greek = mark(Script::Greek), common = mark(Script::Common);
+    CHECK(runs("").empty() && runs("12, 3") == "12, 3" + common && runs("1. abc, d!") == "1. abc, d!" + latin, "one script");
+    CHECK(runs("a (ب) b") == "a (" + latin + "ب" + arab + ") b" + latin && runs("(ب a) c") == "(ب " + arab + "a" + latin + ") " + arab + "c" + latin, "%s", runs("(ب a) c").c_str());
+    CHECK(runs("e\u0301α\u0301 x") == "e\u0301" + latin + "α\u0301 " + greek + "x" + latin, "marks");
+    CHECK(runs("か、ー。カ") == "か、ー。" + mark(Script::Hiragana) + "カ" + mark(Script::Katakana) && runs("ب٠ـ") == "ب٠ـ" + arab, "extensions");
+    // Long ones, of the worst kind
+    for (const char* unit : {"(a", "ب)", "(", "[)", "ب\u064E", "\u064E", "ا", "\xFF(ب"}) {
+        std::string s;
+        while (s.size() < 1000000) s += unit;
+        size_t parts = 0;
+        utf8::script_runs(s.data(), s.size(), [&](size_t, size_t, Script) { ++parts; });
+        utf8::joined_forms(s.data(), s.size(), 0, s.size(), [&](size_t, uint32_t, JoinedForm) { ++parts; });
+        CHECK(parts > 300000, "%s", unit);
+    }
+    return count;
+}
+
 template <class Map> static std::string mapped(const std::string& text, Map&& map) {
     const Exact s(text);
     std::string out;
@@ -777,6 +875,7 @@ int main(int argc, char** argv) {
     const size_t texts = test_graphemes(db, tests + "/GraphemeBreakTest.txt"), emoji = test_emoji(db, tests + "/emoji-test.txt");
     printf("Words, sentences and lines of %zu texts are right\n", test_segments(tests));
     printf("Writing direction of %zu lines is right\n", test_bidi(tests));
+    printf("Runs of scripts, and %zu forms of joined letters are right\n", test_shaping(db));
     printf("Case of %zu letters is right\n", test_case(db));
     printf("Normalization of %zu lines is right\n", test_normalization(dir + "/NormalizationTest.txt"));
     printf("%zu names of hosts are right\n", test_hosts(db, dir, tests));

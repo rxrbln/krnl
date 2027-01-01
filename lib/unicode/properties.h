@@ -63,6 +63,15 @@ constexpr uint32_t mirrored(uint32_t c) {
     return c;
 }
 
+// Bidi_Paired_Bracket_Type: the brackets by category that have a mirrored partner, which is the one that they wait for
+enum class Bracket : uint8_t { None, Open, Close };
+constexpr Bracket bracket(uint32_t c) {
+    const Category k = category(c);
+    return (k != Category::Ps && k != Category::Pe) || bidi(c) != Bidi::ON || mirrored(c) == c ? Bracket::None : k == Category::Ps ? Bracket::Open : Bracket::Close;
+}
+// Two that are the same by their decompositions have the same number
+constexpr uint32_t bracket_key(uint32_t c) { return c == 0x2329u ? 0x3008u : c == 0x232Au ? 0x3009u : c; }
+
 } // namespace utf8
 
 #endif

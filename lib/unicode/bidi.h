@@ -122,15 +122,7 @@ private:
         Bidi     now;   // as the rules change it
         uint8_t  level;
     };
-    enum class Bracket { None, Open, Close };
-
     static Bidi direction(unsigned level) { return (level & 1u) != 0 ? Bidi::R : Bidi::L; }
-    static uint32_t same(uint32_t c) { return c == 0x2329u ? 0x3008u : c == 0x232Au ? 0x3009u : c; } // by their decompositions
-    // Bidi_Paired_Bracket_Type of a neutral character: the brackets by category that have a mirrored partner
-    static Bracket bracket(uint32_t c) {
-        const Category k = category(c);
-        return (k != Category::Ps && k != Category::Pe) || mirrored(c) == c ? Bracket::None : k == Category::Ps ? Bracket::Open : Bracket::Close;
-    }
 
     void resolve() {
         std::vector<Char> chars;
@@ -348,11 +340,11 @@ private:
             const Bracket kind = bracket(ch.c);
             if (kind == Bracket::Open) {
                 if (waiting == kBrackets) break;
-                open[waiting++] = {same(mirrored(ch.c)), k, 0};
+                open[waiting++] = {bracket_key(mirrored(ch.c)), k, 0};
             } else if (kind == Bracket::Close) {
                 size_t   i     = waiting;
                 uint32_t sides = 0;
-                while (i != 0 && open[i - 1].close != same(ch.c)) sides |= open[--i].sides;
+                while (i != 0 && open[i - 1].close != bracket_key(ch.c)) sides |= open[--i].sides;
                 if (i == 0) continue;
                 const Open& o = open[--i];
                 if (close.empty()) close.resize(n);

@@ -247,6 +247,32 @@ struct Direction {{
 """
 
 
+def joined(db):
+    """Arabic letters by how they join: their old compatibility characters, for fonts without rules for it"""
+    kinds = ["Iso", "Fin", "Init", "Med"]
+    letters, alefs = {}, {}
+    for c, p in enumerate(db.chars):
+        if p["dt"] in kinds and (0xFB50 <= c < 0xFE00 or 0xFE70 <= c < 0xFF00):
+            m = [int(x, 16) for x in p["dm"].split()]
+            if len(m) == 1:
+                letters.setdefault(m[0], {})[p["dt"]] = c
+            elif m[0] == 0x644 and m[1] in (0x622, 0x623, 0x625, 0x627):
+                alefs.setdefault(m[1], {})[p["dt"]] = c
+    assert all(set(f) == {"Iso", "Fin"} for f in alefs.values()) and len(alefs) == 4
+    assert all(c < 0x10000 for c in letters)
+    return f"""namespace utf8::data {{
+
+struct Joined {{
+    uint16_t letter, forms[4]; // alone, last, first, in the middle; 0 if there is none
+}};
+// Sorted by letter
+{array("Joined", "kJoined", [f"{{{c:#x}, {{{', '.join(f'{f.get(k, 0):#x}' for k in kinds)}}}}}" for c, f in sorted(letters.items())])}
+// Lam with the letter behind it as one character: alone, last
+{array("Joined", "kLamAlef", [f"{{{c:#x}, {{{f['Iso']:#x}, {f['Fin']:#x}, 0, 0}}}}" for c, f in sorted(alefs.items())])}
+}} // namespace utf8::data
+"""
+
+
 def normalization(db):
     checks = [("NFD_QC", "N"), ("NFKD_QC", "N"), ("NFC_QC", "N"), ("NFC_QC", "M"), ("NFKC_QC", "N"), ("NFKC_QC", "M")]
     values, kinds = records(db.map(lambda p: (int(p.get("ccc", 0)), sum(1 << i for i, (q, v) in enumerate(checks) if p.get(q, "Y") == v))))
@@ -543,6 +569,7 @@ def files(directory):
                               ("bidi.h", "Directions, mirrored characters and how letters join", bidi(db)),
                               ("graphemes.h", "Where characters as people see them end, and their columns", graphemes(db)),
                               ("hosts.h", "Names of hosts", hosts(db, directory)),
+                              ("joined.h", "Arabic letters by how they join", joined(db)),
                               ("normalization.h", "Combining classes, decompositions and compositions", normalization(db)),
                               ("segments.h", "Where words, sentences and lines end", segments(db)),
                               ("sets.h", "Names of properties and what they stand for", sets(db, directory))):
