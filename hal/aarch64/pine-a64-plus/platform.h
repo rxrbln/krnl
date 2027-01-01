@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "../direct_map.h"
+
 #include "abi/platform.h"
 #include "../../common/fdt_platform.h"
 #include "hal/fdt.h"
@@ -12,7 +14,7 @@
 namespace pine {
 
 struct Platform {
-    hal::PlatformDevice devices[12]{}; // Four USB, Ethernet, four audio, Mali, DE2 and MMC0
+    hal::PlatformDevice devices[16]{}; // USB, Ethernet, audio, Mali, DE2, MMC and I2C
     uint32_t count = 0;
 
     // Mixer registers are relative to the DE2 bus. Expose just the global,
@@ -60,13 +62,13 @@ struct Platform {
     }
 
     static void update(uintptr_t addr, uint32_t clear, uint32_t set) {
-        auto* reg = reinterpret_cast<volatile uint32_t*>(addr);
+        auto* reg = reinterpret_cast<volatile uint32_t*>(aarch64::kDirectBase + addr);
         *reg = (*reg & ~clear) | set;
     }
 
     static void phy_value(unsigned index, uint8_t address, uint8_t value, unsigned bits) {
-        auto* phy = reinterpret_cast<volatile uint32_t*>(0x01c19410);
-        auto* low = reinterpret_cast<volatile uint8_t*>(0x01c19410);
+        auto* phy = reinterpret_cast<volatile uint32_t*>(aarch64::kDirectBase + 0x01c19410);
+        auto* low = reinterpret_cast<volatile uint8_t*>(aarch64::kDirectBase + 0x01c19410);
         const uint8_t strobe = 1u << (2u * index);
         *phy = 0;
         for (unsigned i = 0; i < bits; ++i) {
@@ -93,7 +95,7 @@ struct Platform {
                 update(pf + 0x14, 0xfff, 0xaaa); // 30 mA
                 update(pf + 0x1c, 0x3fff, 0x1555);
                 dev.media_present = [] {
-                    return !(*reinterpret_cast<volatile uint32_t*>(pf + 0x10) & (1u << 6));
+                    return !(*reinterpret_cast<volatile uint32_t*>(aarch64::kDirectBase + pf + 0x10) & (1u << 6));
                 };
                 constexpr uint32_t mmc0 = 1u << 8;
                 update(kCcu + 0x2c0, mmc0, 0);
@@ -101,7 +103,7 @@ struct Platform {
                 // A64 MMC clocks have a fixed /2 after the mux and divider.
                 // Use PLL_PERIPH0_2X / 12 only if firmware left it locked at
                 // 1.2 GHz. Never retune a shared PLL. OSC24M / 2 is safe too.
-                const uint32_t pll = *reinterpret_cast<volatile uint32_t*>(kCcu + 0x028);
+                const uint32_t pll = *reinterpret_cast<volatile uint32_t*>(aarch64::kDirectBase + kCcu + 0x028);
                 const uint32_t n = ((pll >> 8) & 31u) + 1, k = ((pll >> 4) & 3u) + 1;
                 constexpr uint32_t enabled = 1u << 31, locked = 1u << 28;
                 const bool fast = (pll & (enabled | locked)) == (enabled | locked) && n * k == 50;

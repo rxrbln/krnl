@@ -235,6 +235,10 @@ sh scripts/build-pine-firmware.sh
 make ARCH=aarch64 PLATFORM=pine-a64-plus INTERACTIVE=1 pine-sd
 ```
 
+For a longer countdown, run `PINE_BOOTDELAY=15 sh scripts/build-pine-firmware.sh`
+in place of the firmware command above. The delay is in seconds and defaults to
+three. Rebuild the SD image after changing it.
+
 The image is `build/aarch64-pine-a64-plus/krnl-pine-a64-plus.img`.
 U-Boot initializes the DE2 HDMI output and sets the framebuffer geometry in
 the device tree. The FIT enters the kernel at `0x40200000`. The boot script
