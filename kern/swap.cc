@@ -87,6 +87,7 @@ struct SwapArea {
     uint32_t probe_slots = 0;
     uint64_t probe_bytes = 0;
     kern::ByteBuf probe_buf;
+    bool search_skipped = false; // the last search for a page to write out left out a busy process, or had no room
     uint32_t probe_waiter_slot = kNoTask;
     bool probe_done = false;
     int32_t probe_err = abi::kErrOk;
@@ -382,7 +383,6 @@ void unbind_server(bool close) {
 unsigned detached_ms() { return static_cast<unsigned>((g_hal->timer_now() - g_swap.detached_at) * 1000u / g_boot->timer_freq_hz); }
 
 void reattach_finish(int32_t err) {
-    g_swap.probe_buf.release();
     g_swap.probing = false;
     g_swap.reattaching = false;
     g_swap.in_busy = false; // a late reply of the check is not taken
@@ -438,14 +438,15 @@ bool probe_next() {
         g_swap.in_req_id = req_id;
         return true;
     }
-    const auto* b = reinterpret_cast<const uint8_t*>(g_swap.probe_buf.data());
-    if (g_swap.reattaching) {
+    if (g_swap.reattaching) { // one page, compared where it is: memory may be what the area is missing for
+        const auto* b = static_cast<const uint8_t*>(kern::PageHeap::ptr(g_swap.in_shm_pa));
         const bool same = volume::has_swap_header(b) &&
                           __builtin_memcmp(b + volume::kSwapLastPageOff, g_swap.identity, 4) == 0 &&
                           __builtin_memcmp(b + volume::kSwapUuidOff, g_swap.identity + 4, 16) == 0;
         probe_finish(same ? abi::kErrOk : abi::kErrExists);
         return true;
     }
+    const auto* b = reinterpret_cast<const uint8_t*>(g_swap.probe_buf.data());
     const char* there = volume::swap_refusal(b);
     g_swap.has_identity = !there && volume::has_swap_header(b) && g_swap.backed_block; // swapfiles end with their server
     if (g_swap.has_identity) {
@@ -470,7 +471,11 @@ void probe_reply(int32_t status) {
     const uint64_t at = probe_offset(g_swap.probe_step);
     const uint64_t got = static_cast<uint64_t>(status) < g_boot->page_size ? static_cast<uint64_t>(status) : g_boot->page_size;
     const uint8_t* src = static_cast<const uint8_t*>(kern::PageHeap::ptr(g_swap.in_shm_pa));
-    for (uint64_t i = 0; i < got && at + i < volume::kProbeBytes; ++i) g_swap.probe_buf.data()[at + i] = static_cast<char>(src[i]);
+    if (g_swap.reattaching && got < g_boot->page_size) {
+        probe_finish(abi::kErrIo);
+        return;
+    }
+    for (uint64_t i = 0; !g_swap.reattaching && i < got && at + i < volume::kProbeBytes; ++i) g_swap.probe_buf.data()[at + i] = static_cast<char>(src[i]);
     ++g_swap.probe_step;
     if (!probe_next()) probe_finish(abi::kErrBusy);
 }
@@ -649,17 +654,21 @@ bool swap_try_reclaim_one(Task* locked_mm) {
     if (g_swap.used_slots >= g_swap.total_slots) return false;
     if (!g_hal || !g_hal->aspace_query_page) return false;
     ServiceEndpoint* svc = swap_service();
+    if (svc && !svc->room()) g_swap.search_skipped = true;
     if (!svc || !svc->room()) return false;
     if (g_task_count == 0) return false;
 
     const uint32_t page_sz = g_boot->page_size;
-    for (size_t tstep = 0; tstep < g_task_count; ++tstep) {
+    for (size_t tstep = 0; tstep <= g_task_count; ++tstep) { // at last the first task again, for its pages before the hand
         const uint32_t tidx = static_cast<uint32_t>((g_swap.scan_task + tstep) % g_task_count);
         Task& p = g_tasks[tidx];
         if (!task_is_swappable(p) || p.debug != 0) continue;
 
         const bool own_lock = (&p != locked_mm);
-        if (own_lock && !p.mm_lock.try_lock()) continue;
+        if (own_lock && !p.mm_lock.try_lock()) {
+            g_swap.search_skipped = true;
+            continue;
+        }
         struct UnlockGuard {
             Task& task;
             bool held;
@@ -778,12 +787,23 @@ bool swap_should_throttle(const Task* t, bool no_page) {
     return no_page || g_pmm.free_for_programs() < kSwapEmergencyReserve;
 }
 
+// Pages freed by an exit wake nobody: looks again in 10 ms.
+static void wait_for_memory(Task* t) {
+    t->wait_on(WaitOn::kSwap, kSwapWaitMem);
+    t->blocked_deadline = g_hal->timer_now() + g_boot->timer_freq_hz / 100u;
+    note_task_deadline(*t, t->blocked_deadline);
+}
+
 // Waits hold g_kern_lock only (fault entry, or ring dispatch between two calls), which schedule_next() gives up: the
 // reply of the swap-out from the backing server takes that lock. No wait while a copy runs (swap_copy_missed()).
 bool swap_wait_reclaim(Task* t) {
     if (!t || !swap_on() || g_swap.stopping || g_swap.detached) return false;
+    g_swap.search_skipped = false;
     if (!g_swap.out_busy && swap_try_reclaim_one()) return false; // reclaimed synchronously; retry immediately
-    if (!g_swap.out_busy) return false; // nothing swappable left
+    if (!g_swap.out_busy) {
+        if (g_swap.search_skipped) wait_for_memory(t);
+        return g_swap.search_skipped; // else nothing swappable is left
+    }
     t->wait_on(WaitOn::kSwap, kSwapWaitReclaim);
     wake_service_waiters(g_swap.svc_idx);
     return true;
@@ -882,9 +902,7 @@ bool swap_wait_page_memory(Task* t) {
     }
     swap_leave_call();
     if (swap_wait_reclaim(t)) return true;
-    t->wait_on(WaitOn::kSwap, kSwapWaitMem);
-    t->blocked_deadline = now + hz / 100u; // pages freed by an exit wake nobody: looks again in 10 ms
-    note_task_deadline(*t, t->blocked_deadline);
+    wait_for_memory(t);
     return true;
 }
 
@@ -1234,10 +1252,7 @@ int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             klog_fmt_unlocked_kern("[kern] swap: refused to reattach %s: the device is smaller than the area\n", swap_label());
             return abi::kErrExists;
         }
-        if (!g_swap.probe_buf.reserve(volume::kProbeBytes) || !retain_open(fd)) {
-            g_swap.probe_buf.release();
-            return abi::kErrNoMem;
-        }
+        if (!retain_open(fd)) return abi::kErrNoMem;
         g_swap.svc_idx = fd.service_idx;
         g_swap.svc_epoch = svc->epoch;
         g_swap.server_fid = fd.server_fid;
@@ -1245,8 +1260,6 @@ int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         g_swap.backed_fd = fd;
         shm_grant(g_swap.owner_task_idx, g_swap.in_shm_id);
         shm_grant(g_swap.owner_task_idx, g_swap.out_shm_id);
-        g_swap.probe_buf.set_size(volume::kProbeBytes);
-        for (size_t i = 0; i < volume::kProbeBytes; ++i) g_swap.probe_buf.data()[i] = 0;
         g_swap.probe_step = 0;
         g_swap.probing = g_swap.reattaching = true;
         g_swap.probe_waiter_slot = t->slot;
@@ -1254,7 +1267,6 @@ int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         g_swap.probe_err = abi::kErrOk;
         if (!probe_next()) {
             g_swap.probing = g_swap.reattaching = false;
-            g_swap.probe_buf.release();
             unbind_server(true);
             return abi::kErrBusy;
         }
