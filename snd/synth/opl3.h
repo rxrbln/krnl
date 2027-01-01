@@ -62,8 +62,8 @@ private:
     uint32_t _env_lo = 0, _env_hi = 0;       // subset of active operators whose envelope can still change
     uint32_t _count = 0, _noise = 1;
     uint32_t _tremolo = 0, _trem_idx = 0, _vibrato = 0; // where these oscillators are
-    uint8_t _four = 0, _rhythm = 0;
-    bool _new = false, _split = false, _deep_tremolo = false, _deep_vibrato = false;
+    uint8_t _four = 0, _rhythm = 0, _wave_mask = 0;
+    bool _new = false, _wse = false, _split = false, _deep_tremolo = false, _deep_vibrato = false;
 };
 
 } // namespace snd

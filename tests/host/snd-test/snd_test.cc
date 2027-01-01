@@ -177,6 +177,19 @@ void opl3() {
             if (wave == 4) check(std::abs(two - 0.5) < 0.02, "short sine", two);
             if (wave == 6) check(std::abs(one - 4 / M_PI) < 0.03 && std::abs(three - 4 / (3 * M_PI)) < 0.03, "square", one);
         }
+        // OPL2 WSE gate (reg 0x01 bit 5): without NEW or WSE, non-zero 0xE0..0xF5 forces sine wave 0.
+        Chip c;
+        c.op(0, 0x00, 0x21, 0x3F, 0xF0, 0x0F, 0), c.op(0, 0x03, 0x21, 0x00, 0xF0, 0x0F, 2);
+        c.s.write(0, 0xC0, 0x01);
+        c.key(0, 0, 580, 4, true);
+        const std::vector<double> off1 = c.play(16384);
+        check(std::abs(part(off1, kRate, a4) - 1.0) < 0.02 && part(off1, kRate, 2 * a4) < 0.02, "opl2 wse off forces sine");
+        c.s.write(0, 0x01, 0x20);
+        const std::vector<double> on = c.play(16384);
+        check(part(on, kRate, a4) < 0.02 && std::abs(part(on, kRate, 2 * a4) - absolute) < 0.02, "opl2 wse on enables wave 2");
+        c.s.write(0, 0x01, 0x00);
+        const std::vector<double> off2 = c.play(16384);
+        check(std::abs(part(off2, kRate, a4) - 1.0) < 0.02 && part(off2, kRate, 2 * a4) < 0.02, "opl2 wse off restores sine");
     }
     { // decay rate 2 at this frequency is rate 10: 6 of 8 turns of 1024 samples take 0.1875 dB
         Chip c;

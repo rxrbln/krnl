@@ -155,8 +155,9 @@ void Opl3Synth::rhythm(uint8_t v) {
 }
 
 void Opl3Synth::write(uint32_t bank, uint8_t reg, uint8_t v) {
-    if (bank && reg == 0x05u) _new = v & 1u;
+    if (bank && reg == 0x05u) _new = v & 1u, _wave_mask = _new ? 7u : (_wse ? 3u : 0u);
     else if (bank && reg == 0x04u) _four = v & 0x3Fu;
+    else if (!bank && reg == 0x01u) _wse = (v & 0x20u) != 0u, _wave_mask = _new ? 7u : (_wse ? 3u : 0u);
     else if (!bank && reg == 0x08u) _split = v & 0x40u;
     else if (!bank && reg == 0xBDu) rhythm(v);
     if (bank >= kBanks) return;
@@ -240,7 +241,7 @@ void Opl3Synth::run_envelope(uint32_t index) {
 [[gnu::always_inline]] inline int32_t Opl3Synth::play(const Operator& op, uint32_t phase, int32_t modulation) const {
     const uint32_t envelope = op.env_total + (op.tremolo ? _tremolo : 0u);
     if (envelope >= kOff) return 0;
-    const uint16_t w = kFast.wave[op.wave][(phase + static_cast<uint32_t>(modulation)) & 0x3FFu];
+    const uint16_t w = kFast.wave[op.wave & _wave_mask][(phase + static_cast<uint32_t>(modulation)) & 0x3FFu];
     const uint32_t level = (w & 0x1FFFu) + (envelope << 3);
     const uint32_t shift = level >> 8;
     if (shift > 12u) return 0;
