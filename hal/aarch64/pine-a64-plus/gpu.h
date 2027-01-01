@@ -4,13 +4,15 @@
 
 #pragma once
 
+#include "../direct_map.h"
+
 #include "abi/endian.h"
 #include <stdint.h>
 
 namespace pine {
 
 inline bool enable_mali_clock(uint64_t (*now)(), uint64_t ticks_per_ms) {
-    auto* const ccu = reinterpret_cast<volatile uint32_t*>(0x01c20000);
+    auto* const ccu = reinterpret_cast<volatile uint32_t*>(aarch64::kDirectBase + 0x01c20000);
     auto read = [ccu](unsigned reg) { return abi::le32_to_cpu(ccu[reg]); };
     auto write = [ccu](unsigned reg, uint32_t value) { ccu[reg] = abi::cpu_to_le32(value); };
     constexpr uint32_t kEnabled = 1u << 31, kLocked = 1u << 28, kBusGpu = 1u << 20;

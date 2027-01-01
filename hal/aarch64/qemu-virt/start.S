@@ -288,10 +288,10 @@ hal_raspi_spin_entry_pa:
 .global hal_raspi_cpu_pa_addr
 hal_raspi_cpu_pa_addr:
     .quad hal_raspi_cpu_pa
+#endif
 .global hal_boot_l0_pa
 hal_boot_l0_pa:
     .quad boot_l0
-#endif
 
 .section .text, "ax"
 _secondary_hi:

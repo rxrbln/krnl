@@ -29,9 +29,9 @@ make -C "$uboot" CROSS_COMPILE="$cross" pine64_plus_defconfig
     scripts/config --enable USB_KEYBOARD --enable VIDEO_DT_SIMPLEFB --enable OF_BOARD_SETUP \
         --enable DM_PMIC --enable PMIC_AXP --enable REGULATOR_AXP --enable SYS_I2C_SUN8I_RSB \
         --disable PINE64_DT_SELECTION --set-str OF_LIST sun50i-a64-pine64-plus \
-        --disable ENV_IS_IN_FAT --disable ENV_IS_IN_MMC --enable ENV_IS_NOWHERE --set-val BOOTDELAY 3 \
-        --set-str PREBOOT 'if test -z ${fel_booted}; then usb start; fi' \
-        --set-str BOOTCOMMAND 'if test -n ${fel_scriptaddr}; then source ${fel_scriptaddr}; elif fatload mmc 0:1 ${scriptaddr} boot.scr; then source ${scriptaddr}; fi'
+        --disable ENV_IS_IN_FAT --disable ENV_IS_IN_MMC --enable ENV_IS_NOWHERE --set-val BOOTDELAY "${PINE_BOOTDELAY:-3}" \
+        --set-str PREBOOT 'if env exists mmc_bootdev; then usb start; fi' \
+        --set-str BOOTCOMMAND 'if env exists fel_scriptaddr; then source ${fel_scriptaddr}; elif fatload mmc 0:1 ${scriptaddr} boot.scr; then source ${scriptaddr}; fi'
 )
 make -C "$uboot" CROSS_COMPILE="$cross" olddefconfig
 make -C "$uboot" -j"$jobs" CROSS_COMPILE="$cross" \

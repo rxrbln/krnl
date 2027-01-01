@@ -23,6 +23,8 @@
 #include "../../common/psci.h"
 #include "../../common/sunxi_rtc.h"
 #include "../../common/usercopy.h"
+#include "../direct_map.h"
+
 #ifdef KRNL_PINE_A64_PLUS
 #include "../pine-a64-plus/audio.h"
 #include "../pine-a64-plus/boot_screen.h"
@@ -61,8 +63,8 @@ extern const uint64_t hal_boot_data_end_pa;
 #ifdef KRNL_RASPI
 extern const uint64_t hal_raspi_spin_entry_pa;
 extern const uint64_t hal_raspi_cpu_pa_addr;
-extern const uint64_t hal_boot_l0_pa;
 #endif
+extern const uint64_t hal_boot_l0_pa;
 int64_t hal_psci_suspend(uint64_t function, uint64_t state, void* context, bool smc);
 int64_t hal_s3_psci_enter(void* ctx, uint64_t ctx_pa, uint64_t psci_func, uint64_t arg1, bool smc);
 int32_t hal_s4_snapshot_enter(void* ctx);
@@ -73,6 +75,7 @@ extern const uint8_t hal_s4_restore_trampoline_end[];
 }
 
 namespace {
+using aarch64::kDirectBase;
 
 #ifdef KRNL_PINE_A64_PLUS
 constexpr bool kPine = true;
@@ -216,7 +219,6 @@ asm(
 #else
 constexpr bool kAppleSilicon = false;
 #endif
-constexpr uint64_t kDirectBase  = 0xFFFF000000000000ULL;
 constexpr uintptr_t kPl031 = kDirectBase + 0x09010000; // clock of the virtual machine
 constexpr uintptr_t kUartBase = kDirectBase + (kPine ? 0x01c28000 : kRk3326 ? 0xff160000 : 0x09000000);
 
@@ -587,7 +589,7 @@ void init_boot_screen() {
     const uint64_t start = g_screen.phys & ~(kBlock2M - 1);
     for (size_t i = 0; start + i * kBlock2M < g_screen.phys + g_screen.size; ++i)
         g_screen_l2[i] = (start + i * kBlock2M) | kDescValid | kAttrNc | kApEl1Rw | kShInner | kAf | kPxn | kUxn;
-    g_kern_l1[kScreenSlot] = reinterpret_cast<uint64_t>(g_screen_l2) | kDescValid | kDescTable;
+    g_kern_l1[kScreenSlot] = ptr_phys(g_screen_l2) | kDescValid | kDescTable;
     asm volatile("dsb ishst; isb" ::: "memory");
     g_screen.attach((kScreenSlot << 30) + g_screen.phys - start);
     constexpr char kBanner[] = "krnl on PINE A64+\n";
@@ -729,12 +731,11 @@ void map_ram() {
         for (size_t i = 0; i < 512 && pa + i * kBlock2M < end; ++i) g_tail_l2[i] = (pa + i * kBlock2M) | kRamAttr;
         g_direct_l1[pa >> 30] = ptr_phys(&g_tail_l2[0]) | kDescValid | kDescTable;
     }
-#ifdef KRNL_RASPI
-    // The other CPUs start with the tables of the boot code: they reach their records in all of the RAM through this one.
+    // Secondary CPUs read their stack pointers through TTBR1 before switching tables.
+    // Their records can lie above the first GiB mapped by the bootstrap code.
     auto* const boot_l0 = reinterpret_cast<uint64_t*>(phys_ptr(hal_boot_l0_pa));
     boot_l0[0] = PageFmt{}.table(ptr_phys(&g_direct_l1[0]));
     asm volatile("dc cvac, %0" : : "r"(boot_l0) : "memory");
-#endif
     asm volatile("dsb ishst; isb" ::: "memory");
     g_ram_end = end;
 

@@ -1658,7 +1658,15 @@ void mount_at_boot(abi::IoRing& ring) {
             starts_with(dhcp.data(), dhcp.size(), "dhcp=OK")) break;
         usr::sleep_ms(ring, 100u);
     }
-    const bool mounted = g_nfs.mount(ring, ip, "2049", path + 1);
+    // DHCP can finish before the first TCP connection can carry an RPC.
+    // Back off only on transport setup failures, never on an NFS rejection.
+    bool mounted = g_nfs.mount(ring, ip, "2049", path + 1);
+    for (uint32_t delay = 250; !mounted && delay <= 2000; delay *= 2) {
+        const char* err = g_nfs.last_err;
+        if (!starts_with(err, usr::cstr_len(err), "tx") && !starts_with(err, usr::cstr_len(err), "tcp_conn")) break;
+        usr::sleep_ms(ring, delay);
+        mounted = g_nfs.mount(ring, ip, "2049", path + 1);
+    }
     usr::KlogLine(ring).s(mounted ? "[nfs-srv] mounted " : "[nfs-srv] mount failed: ")
         .s(ip).s(":").s(path + 1);
 }

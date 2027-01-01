@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "../direct_map.h"
+
 #include <stdint.h>
 
 namespace pine {
@@ -16,7 +18,7 @@ constexpr uint32_t kRsbError = 6u;
 constexpr uint32_t kPmicRuntimeAddress = 0x2du << 16;
 
 inline volatile uint32_t& reg(uintptr_t address) {
-    return *reinterpret_cast<volatile uint32_t*>(address);
+    return *reinterpret_cast<volatile uint32_t*>(aarch64::kDirectBase + address);
 }
 
 inline bool rsb_wait() {

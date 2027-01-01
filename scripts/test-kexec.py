@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 """Exercise two consecutive kexec handoffs of an INTERACTIVE=1 x86, x86_64 or ARM64 build, optionally started by Linux."""
 import argparse
@@ -92,8 +93,8 @@ def test(build, ovmf, directory, q35, arm, linux, el2=False, x86=False, old=Fals
         (root / "other").write_bytes(other)
         failures.append(("other", -1))
     disk = directory / "disk.img"
-    # The image is there twice, good and corrupt.
-    size_mib = max(96 if arm else 64, (3 if x86 else 2) * image.stat().st_size // (1 << 20) + 32)
+    # ARM64 and x86 also store an image for the wrong target.
+    size_mib = max(96 if arm else 64, (3 if arm or x86 else 2) * image.stat().st_size // (1 << 20) + 32)
     subprocess.run([shutil.which("mke2fs") or "/sbin/mke2fs", "-q", "-t", "ext2",
                     "-F", "-d", root, disk, f"{size_mib}M"], check=True)
     machine = "q35" if q35 else "pc"
@@ -107,8 +108,9 @@ def test(build, ovmf, directory, q35, arm, linux, el2=False, x86=False, old=Fals
     if arm:
         cpus = arm
         image = build / "krnl.elf"
+        # With 2 GiB, secondary CPU records can land above the first GiB of RAM.
         args = ["qemu-system-aarch64", "-machine", "virt,virtualization=on" if el2 else "virt", "-cpu", "cortex-a57", "-smp", str(cpus),
-                "-m", "256M", "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot",
+                "-m", "2G" if cpus == 4 else "256M", "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot",
                 "-global", "virtio-mmio.force-legacy=false",
                 "-drive", f"file={disk},format=raw,if=none,id=hd0",
                 "-device", "virtio-blk-device,drive=hd0",
@@ -142,8 +144,8 @@ def test(build, ovmf, directory, q35, arm, linux, el2=False, x86=False, old=Fals
             console = Console(vm)
             if linux and b"kexec_test=1" not in console.run("cat /proc/cmdline"):
                 raise RuntimeError("Lost command line from Linux")
-            if linux and smp not in console.boot:
-                raise RuntimeError("Missing CPU after Linux")
+            if (linux or arm) and smp not in console.boot:
+                raise RuntimeError("Missing CPU on initial boot")
             # The tool, started by the shell, has no kCapSuper; the shell of init has it and init logs the failures.
             if b"needs kCapSuper" not in console.run("kexec /next"):
                 raise RuntimeError("kexec by a process without kCapSuper not refused")
