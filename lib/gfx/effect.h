@@ -41,13 +41,14 @@ enum class Space : uint8_t { Linear, Srgb };
 
 // One step: what is done, its numbers, and to what. No code.
 struct Effect {
-    enum class Kind : uint8_t { Blur, Matrix, Offset, Flood, Composite, Space };
+    enum class Kind : uint8_t { Blur, Matrix, Offset, Flood, Composite, Space, Caller }; // Caller: see Steps, not on the GPU
     static constexpr int kBefore = -2; // the result of the step before, of the first one the source
     static constexpr int kSource = -1;
 
     Kind      kind = Kind::Blur;
     bool      cut = false;   // outside of `keep`, in pixels of the source, is nothing
     Space     space = Space::Linear;
+    uint8_t   takes = 0;     // number of pictures, for Caller
     int       in = kBefore;  // or the number of an earlier step
     int       in2 = kSource; // what Composite draws on
     Area      keep;
@@ -62,13 +63,14 @@ struct Effect {
     static Effect of(const Offset& o) { Effect e; e.kind = Kind::Offset; e.offset = o; return e; }
     static Effect of(const Flood& f) { Effect e; e.kind = Kind::Flood; e.flood = f; return e; }
     static Effect of(const Composite& c) { Effect e; e.kind = Kind::Composite; e.composite = c; return e; }
+    static Effect of_caller(int takes) { Effect e; e.kind = Kind::Caller; e.takes = static_cast<uint8_t>(takes < 0 ? 0 : takes > 2 ? 2 : takes); return e; }
     static Effect of(Space s) { Effect e; e.kind = Kind::Space; e.space = s; return e; }
 
     // Distance in pixels over which it spreads colour
     int reach_x() const { return kind == Kind::Blur ? blur_reach(blur.sigma_x) : 0; }
     int reach_y() const { return kind == Kind::Blur ? blur_reach(blur.sigma_y) : 0; }
     bool repeats() const { return kind == Kind::Blur && blur.edge == Edge::Repeat; }
-    int inputs() const { return kind == Kind::Flood ? 0 : kind == Kind::Composite ? 2 : 1; }
+    int inputs() const { return kind == Kind::Caller ? takes : kind == Kind::Flood ? 0 : kind == Kind::Composite ? 2 : 1; }
     // Number of the step that input 0 or 1 of step `i` comes from, kSource, or kBefore if there is no such step
     int input(int k, size_t i) const {
         const int at = k == 0 ? in : in2;
@@ -81,7 +83,16 @@ struct Effect {
 // `in2` only by Composite. `keep` counts from the first pixel. Every way is within 2 of 255 of what is said above.
 bool apply(const Effect& e, const Surface& in, const Surface& in2, const Surface& out);
 
+// What the library has no effect for
+class Steps {
+public:
+    virtual ~Steps() = default;
+    // Draws step `i` of the graph into `out`, which is none of the inputs and holds anything; all are RgbaF.
+    virtual bool draw(size_t i, const Surface& in, const Surface& in2, const Surface& out) = 0;
+};
+
 // All steps on a picture of RGBA in memory, in place. What they move out of it is lost for the steps after them.
-bool apply(const Surface& picture, const Effect* effects, size_t n);
+// False, and the picture stays as it was, if more than `max_bytes` of results are needed at once.
+bool apply(const Surface& picture, const Effect* effects, size_t n, Steps* steps = nullptr, size_t max_bytes = ~size_t{0});
 
 } // namespace gfx

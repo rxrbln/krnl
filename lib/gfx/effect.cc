@@ -43,6 +43,17 @@ void move(const Surface& from, const Surface& to, const Offset& o) {
     else for (int y = 0; y < to.h; ++y) one(y);
 }
 
+void cut(const Effect& e, const Surface& out) {
+    if (!e.cut) return;
+    const int x0 = std::clamp(e.keep.x0, 0, out.w), x1 = std::clamp(e.keep.x1, x0, out.w);
+    for (int y = 0; y < out.h; ++y) {
+        float* p = line(out, y);
+        const bool inside = y >= e.keep.y0 && y < e.keep.y1;
+        std::fill(p, p + (inside ? x0 : out.w) * 4, 0.0f);
+        if (inside) std::fill(p + x1 * 4, p + out.w * 4, 0.0f);
+    }
+}
+
 } // namespace
 
 void Composite::factors(float f[6]) const {
@@ -55,6 +66,7 @@ void Composite::factors(float f[6]) const {
 bool apply(const Effect& e, const Surface& in, const Surface& in2, const Surface& out) {
     if (out.w <= 0 || out.h <= 0 || !fits(out, out) || (e.inputs() > 0 && !fits(in, out)) || (e.inputs() > 1 && !fits(in2, out))) return false;
     switch (e.kind) {
+    case Effect::Kind::Caller: return false;
     case Effect::Kind::Blur:
         copy(in, out);
         if (!blur(out, e.blur)) return false;
@@ -79,18 +91,11 @@ bool apply(const Effect& e, const Surface& in, const Surface& in2, const Surface
             else pixel::to_srgb(line(out, y), line(in, y), out.w, {});
         break;
     }
-    if (!e.cut) return true;
-    const int x0 = std::clamp(e.keep.x0, 0, out.w), x1 = std::clamp(e.keep.x1, x0, out.w);
-    for (int y = 0; y < out.h; ++y) {
-        float* p = line(out, y);
-        const bool inside = y >= e.keep.y0 && y < e.keep.y1;
-        std::fill(p, p + (inside ? x0 : out.w) * 4, 0.0f);
-        if (inside) std::fill(p + x1 * 4, p + out.w * 4, 0.0f);
-    }
+    cut(e, out);
     return true;
 }
 
-bool apply(const Surface& picture, const Effect* effects, size_t n) {
+bool apply(const Surface& picture, const Effect* effects, size_t n, Steps* steps, size_t max_bytes) {
     if (picture.w <= 0 || picture.h <= 0 || !picture.pixels || picture.format == Format::A8 || n == 0) return false;
     if (picture.pitch < static_cast<size_t>(picture.w) * pixel_bytes(picture.format)) return false;
     const bool bytes = picture.format == Format::Rgba8;
@@ -105,12 +110,16 @@ bool apply(const Surface& picture, const Effect* effects, size_t n) {
             if (i + 1 == n || last[i + 1] != 0) l = std::max(l, i);
         }
     std::vector<std::vector<float>> results(n + 1), spare;
+    size_t left = max_bytes / (count * sizeof(float)); // pictures
     const auto make = [&](std::vector<float>& v) {
         if (!spare.empty()) v = std::move(spare.back()), spare.pop_back();
+        else if (left == 0) return false;
+        else --left;
         v.resize(count);
+        return true;
     };
     const auto view = [&](std::vector<float>& v) { return Surface::memory(v.data(), picture.w, picture.h, Format::RgbaF); };
-    make(results[0]);
+    if (!make(results[0])) return false;
     for (int y = 0; y < picture.h; ++y) {
         const uint8_t* from = static_cast<const uint8_t*>(picture.pixels) + static_cast<size_t>(y) * picture.pitch;
         float* to = results[0].data() + static_cast<size_t>(y) * row;
@@ -122,13 +131,16 @@ bool apply(const Surface& picture, const Effect* effects, size_t n) {
         const Effect& e = effects[i];
         const size_t a = e.inputs() > 0 ? static_cast<size_t>(e.input(0, i) + 1) : 0, b = e.inputs() > 1 ? static_cast<size_t>(e.input(1, i) + 1) : 0;
         std::vector<float>& out = results[i + 1];
-        const bool over = e.inputs() > 0 && last[a] == i && (e.inputs() < 2 || a != b); // nobody needs the input after this
-        if (!over) make(out);
+        const bool call = e.kind == Effect::Kind::Caller;
+        const bool over = !call && e.inputs() > 0 && last[a] == i && (e.inputs() < 2 || a != b); // nobody needs the input after this
+        if (!over && !make(out)) return false;
         const Surface to = over ? view(results[a]) : view(out);
-        if (!apply(e, e.inputs() > 0 ? view(results[a]) : to, e.inputs() > 1 ? view(results[b]) : to, to)) return false;
+        const Surface in = e.inputs() > 0 ? view(results[a]) : to, in2 = e.inputs() > 1 ? view(results[b]) : to;
+        if (call ? !steps || !steps->draw(i, in, in2, to) : !apply(e, in, in2, to)) return false;
+        if (call) cut(e, to);
         if (over) out = std::move(results[a]), results[a].clear();
         for (const size_t r : {a, b})
-            if (e.inputs() > 0 && last[r] == i && !results[r].empty()) spare.push_back(std::move(results[r])), results[r].clear();
+            if (e.inputs() > (r == a ? 0 : 1) && last[r] == i && !results[r].empty()) spare.push_back(std::move(results[r])), results[r].clear();
     }
     for (int y = 0; y < picture.h; ++y) {
         uint8_t* to = static_cast<uint8_t*>(picture.pixels) + static_cast<size_t>(y) * picture.pitch;

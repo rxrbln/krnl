@@ -122,6 +122,7 @@ inline Plane reference_graph(const Plane& src, const std::vector<gfx::Effect>& g
         Plane out{w, h, 4, std::vector<double>(made[0].v.size(), 0.0)};
         const auto each = [&](auto&& f) { for (size_t at = 0; at < out.v.size(); at += 4) f(at); };
         switch (e.kind) {
+        case Effect::Kind::Caller: break; // has a test of its own
         case Effect::Kind::Blur: // what repeats are the edges of the source
             out = e.repeats() ? reference_blur(crop(input(0), {pad, pad, pad + src.w, pad + src.h}), all, e.blur) : reference_blur(input(0), {0, 0, w, h}, e.blur);
             break;

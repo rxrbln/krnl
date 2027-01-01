@@ -659,6 +659,7 @@ Status GlGpu::run(const Surface& src, const Area& area, const Effect* effects, s
     bool line = true, curves = false; // each step takes the one before, without any that the test picture of the blur does not show
     for (size_t i = 0; i < n; ++i) {
         const Effect& e = effects[i];
+        if (e.kind == Effect::Kind::Caller) return Status::Unsupported;
         for (int k = 0; k < e.inputs(); ++k) if (e.input(k, i) == Effect::kBefore) return Status::Failed;
         if (src.format == Format::A8 && e.kind != Effect::Kind::Blur && e.kind != Effect::Kind::Offset) return Status::Failed;
         line = line && (e.kind == Effect::Kind::Blur || e.kind == Effect::Kind::Matrix);
@@ -758,6 +759,7 @@ Status GlGpu::run_chain(const Surface& src, const Area& area, const Effect* effe
             s = whole(what_of(Pixel::kComposite), two, own.kept, &c, next);
             break;
         }
+        case Effect::Kind::Caller: s = Status::Unsupported; break;
         case Effect::Kind::Offset:
             next = a;
             next.o[0] += e.offset.dx, next.o[1] += e.offset.dy;

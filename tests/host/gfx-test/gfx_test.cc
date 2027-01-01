@@ -103,6 +103,28 @@ void test_graphs_cpp() {
             check(d[k] <= (k ? 0.05 : 1.0), "C++ graph " + c.name + (k ? " floats " : " ") + std::to_string(d[k]));
         }
     }
+    // A step of the caller between others, its region, and the limit of memory: two results are alive at most
+    struct Turn final : Steps {
+        int calls = 0;
+        bool draw(size_t i, const Surface& in, const Surface& in2, const Surface& out) override {
+            ++calls;
+            const float *a = static_cast<const float*>(in.pixels), *b = static_cast<const float*>(in2.pixels);
+            float* o = static_cast<float*>(out.pixels);
+            check(i == 1 && o != a && o != b, "step of the caller");
+            for (size_t k = 0; k < static_cast<size_t>(out.w) * static_cast<size_t>(out.h) * 4u; ++k) o[k] = a[k] * 0.25f + b[k] * 0.5f;
+            return true;
+        }
+    } turn;
+    std::vector<Effect> own = {Effect::of(Flood{{0.5f, 0.5f, 0.5f, 1.0f}}), Effect::of_caller(2), Effect::of(Offset{1, 0})};
+    own[1].cut = true, own[1].keep = {0, 0, 5, 3};
+    std::vector<float> px(8 * 4 * 4, 0.5f), was = px;
+    const Surface small = Surface::memory(px.data(), 8, 4, Format::RgbaF);
+    check(!apply(small, own.data(), own.size()) && !apply(small, own.data(), own.size(), &turn, px.size() * 4 * 2) && px == was, "without steps or memory nothing changes");
+    turn.calls = 0;
+    check(apply(small, own.data(), own.size(), &turn, px.size() * 4 * 3) && turn.calls == 1, "graph with a step of the caller");
+    bool right = true;
+    for (size_t y = 0; y < 4; ++y) for (size_t x = 0; x < 8; ++x) right = right && px[(y * 8 + x) * 4] == (y < 3 && x > 0 && x < 6 ? 0.375f : 0.0f);
+    check(right, "what the step of the caller has drawn");
     std::printf("  C++ graphs: largest difference %.2f, of floats %.2f of 255\n", worst[0], worst[1]);
 }
 
