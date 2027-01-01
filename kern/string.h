@@ -185,35 +185,7 @@ public:
 
     void append_uint(uint64_t v, size_t min_width = 0, char pad = ' ') {
         char tmp[24];
-        size_t n = 0;
-        if (v == 0) {
-            tmp[n++] = '0';
-        } else {
-            // Avoid __udivdi3/__umoddi3 on 32-bit freestanding targets.
-            while (v > 0xFFFFFFFFULL) {
-                uint64_t q = 0;
-                uint32_t rem = 0;
-                for (int bit = 63; bit >= 0; --bit) {
-                    rem = (rem << 1) | static_cast<uint32_t>((v >> bit) & 1u);
-                    if (rem >= 10u) {
-                        rem -= 10u;
-                        q |= (1ULL << bit);
-                    }
-                }
-                tmp[n++] = static_cast<char>('0' + rem);
-                v = q;
-            }
-            uint32_t v32 = static_cast<uint32_t>(v);
-            while (v32 > 0) {
-                tmp[n++] = static_cast<char>('0' + (v32 % 10u));
-                v32 /= 10u;
-            }
-            for (size_t i = 0; i < n / 2; ++i) {
-                const char t = tmp[i];
-                tmp[i] = tmp[n - 1 - i];
-                tmp[n - 1 - i] = t;
-            }
-        }
+        const size_t n = abi::format_uint(v, tmp);
         while (n < min_width) { push_back(pad); --min_width; }
         append(tmp, n);
     }
@@ -229,18 +201,9 @@ public:
     }
 
     void append_hex(uint64_t v, bool with_prefix = true, size_t min_width = 0, char pad = '0') {
-        static constexpr char kHex[] = "0123456789abcdef";
         if (with_prefix) append("0x", 2);
         char tmp[16];
-        size_t n = 0;
-        bool started = false;
-        for (int s = 60; s >= 0; s -= 4) {
-            const uint32_t d = static_cast<uint32_t>((v >> s) & 0xFu);
-            if (d != 0 || started || s == 0) {
-                tmp[n++] = kHex[d];
-                started = true;
-            }
-        }
+        const size_t n = abi::format_hex(v, false, tmp);
         while (n < min_width) { push_back(pad); --min_width; }
         append(tmp, n);
     }

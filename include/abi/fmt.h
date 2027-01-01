@@ -10,6 +10,53 @@
 
 namespace abi {
 
+inline size_t format_uint(uint64_t v, char* out) {
+    size_t n = 0;
+    if (v == 0) {
+        out[n++] = '0';
+        return n;
+    }
+    // Avoid __udivdi3/__umoddi3 on 32-bit freestanding targets.
+    while (v > 0xFFFFFFFFULL) {
+        uint64_t q = 0;
+        uint32_t rem = 0;
+        for (int bit = 63; bit >= 0; --bit) {
+            rem = (rem << 1) | static_cast<uint32_t>((v >> bit) & 1u);
+            if (rem >= 10u) {
+                rem -= 10u;
+                q |= (1ULL << bit);
+            }
+        }
+        out[n++] = static_cast<char>('0' + rem);
+        v = q;
+    }
+    uint32_t v32 = static_cast<uint32_t>(v);
+    while (v32 > 0) {
+        out[n++] = static_cast<char>('0' + (v32 % 10u));
+        v32 /= 10u;
+    }
+    for (size_t i = 0; i < n / 2; ++i) {
+        const char t = out[i];
+        out[i] = out[n - 1 - i];
+        out[n - 1 - i] = t;
+    }
+    return n;
+}
+
+inline size_t format_hex(uint64_t v, bool upper, char* out) {
+    const char* digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    size_t n = 0;
+    bool started = false;
+    for (int s = 60; s >= 0; s -= 4) {
+        const uint32_t d = static_cast<uint32_t>((v >> s) & 0xFu);
+        if (d != 0 || started || s == 0) {
+            out[n++] = digits[d];
+            started = true;
+        }
+    }
+    return n;
+}
+
 // Freestanding printf-style formatter emitting into any callable `emit(const char*, size_t)`.
 // Supports flags ('-', '0', '#'), width (decimal or '*'), precision ('.digits' or '.*'),
 // length modifiers ('hh', 'h', 'l', 'll', 'z'), and conversions (%s, %c, %d, %i, %u, %x, %X, %p, %%).
@@ -24,51 +71,6 @@ inline void vformat(Emit&& emit, const char* pattern, va_list ap) {
             emit(buf, chunk);
             n -= chunk;
         }
-    };
-    auto format_uint = [&](uint64_t v, char* out) -> size_t {
-        size_t n = 0;
-        if (v == 0) {
-            out[n++] = '0';
-            return n;
-        }
-        // Avoid __udivdi3/__umoddi3 on 32-bit freestanding targets.
-        while (v > 0xFFFFFFFFULL) {
-            uint64_t q = 0;
-            uint32_t rem = 0;
-            for (int bit = 63; bit >= 0; --bit) {
-                rem = (rem << 1) | static_cast<uint32_t>((v >> bit) & 1u);
-                if (rem >= 10u) {
-                    rem -= 10u;
-                    q |= (1ULL << bit);
-                }
-            }
-            out[n++] = static_cast<char>('0' + rem);
-            v = q;
-        }
-        uint32_t v32 = static_cast<uint32_t>(v);
-        while (v32 > 0) {
-            out[n++] = static_cast<char>('0' + (v32 % 10u));
-            v32 /= 10u;
-        }
-        for (size_t i = 0; i < n / 2; ++i) {
-            const char t = out[i];
-            out[i] = out[n - 1 - i];
-            out[n - 1 - i] = t;
-        }
-        return n;
-    };
-    auto format_hex = [&](uint64_t v, bool upper, char* out) -> size_t {
-        const char* digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
-        size_t n = 0;
-        bool started = false;
-        for (int s = 60; s >= 0; s -= 4) {
-            const uint32_t d = static_cast<uint32_t>((v >> s) & 0xFu);
-            if (d != 0 || started || s == 0) {
-                out[n++] = digits[d];
-                started = true;
-            }
-        }
-        return n;
     };
     auto emit_num = [&](const char* prefix, size_t prefix_len, const char* num, size_t num_len,
                         size_t width, bool left, bool zero_pad) {

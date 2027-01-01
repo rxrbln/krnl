@@ -1,8 +1,9 @@
-// IoRing counter validation, checked submission, and correlated synchronous calls
+// IoRing validation and shared unsigned integer formatting
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <cstdio>
+#include <cstring>
 #include <functional>
 
 #define sys_ring_enter host_sys_ring_enter
@@ -32,6 +33,28 @@ void test_counters() {
     check(!abi::ring_counters_valid(0, 0, 0, abi::kRingCapacity + 1), "excess CQ occupancy is invalid");
     check(abi::ring_counters_valid(~0u - 15u, 0, 0, 0), "wrapped SQ counters are valid");
     check(!abi::ring_counters_valid(~0u - 15u, 1, 0, 0), "wrapped excess SQ occupancy is invalid");
+}
+
+void test_format_uint() {
+    struct Case { uint64_t value; const char* text; };
+    static constexpr Case cases[] = {
+        {0, "0"}, {9, "9"}, {10, "10"}, {UINT32_MAX, "4294967295"},
+        {uint64_t{UINT32_MAX} + 1u, "4294967296"}, {999999999999ULL, "999999999999"},
+        {UINT64_MAX, "18446744073709551615"},
+    };
+    for (const Case& c : cases) {
+        char tmp[24]{};
+        const size_t n = abi::format_uint(c.value, tmp);
+        check(std::strcmp(tmp, c.text) == 0 && n == std::strlen(c.text), "shared decimal conversion");
+        char out[32]{};
+        const size_t pos = usr::append_uint(out, 0, c.value);
+        check(pos == n && std::strcmp(out, c.text) == 0, "userspace decimal conversion");
+    }
+    char hex[24]{};
+    check(abi::format_hex(0, false, hex) == 1 && std::strcmp(hex, "0") == 0, "zero hexadecimal conversion");
+    check(abi::format_hex(0xABCDEF, true, hex) == 6 && std::strcmp(hex, "ABCDEF") == 0, "uppercase hexadecimal conversion");
+    check(abi::format_hex(UINT64_MAX, false, hex) == 16 && std::strcmp(hex, "ffffffffffffffff") == 0,
+          "64-bit hexadecimal conversion");
 }
 
 void test_full_submission() {
@@ -128,6 +151,7 @@ intptr_t sys_ring_enter(IoRing* ring, uintptr_t) { return on_enter(ring); }
 
 int main() {
     test_counters();
+    test_format_uint();
     test_full_submission();
     test_correlated_call();
     test_calls_of_handlers();

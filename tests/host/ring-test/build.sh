@@ -1,5 +1,5 @@
 #!/bin/sh
-# build.sh: IoRing counters, submission space, and CQE correlation -> objs/host/ring-test/ring_test
+# build.sh: IoRing and unsigned formatting checks -> objs/host/ring-test/ring_test
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 cd "$(dirname "$0")/../../.." || exit 1
