@@ -1520,6 +1520,11 @@ uint64_t time_of_tick(uint64_t tick);
 uint64_t timer_to_us(uint64_t t);
 void timer_to_timespec(uint64_t t, uint64_t* out_sec, uint32_t* out_nsec);
 uint64_t idle_time(const PerCpu& pc, uint64_t now);
+// Same cumulative counters for the HAL and /proc/cpuidle. Kernel lock held.
+inline hal::CpuTimes cpu_times(const PerCpu& pc, uint64_t now) {
+    const uint64_t idle = idle_time(pc, now);
+    return {timer_to_us(now - g_clock_start - idle), timer_to_us(idle), timer_to_us(pc.idle_brief)};
+}
 void note_idle_since(PerCpu& pc, uint64_t at);
 void set_timer(PerCpu& pc, uint64_t at);
 bool take_alarm(uint32_t cpu);

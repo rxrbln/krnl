@@ -3281,15 +3281,20 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (fd.kind == FdKind::kProcCpuidle) {
         kern::String out;
+        hal::CpuPower power{};
+        if (g_hal->cpu_power && g_hal->cpu_power(power))
+            out.fmt("cluster mhz=%u mv=%u peak_mc=%u busy_pct=%u limited=%u fault=%u\n",
+                    power.mhz, power.mv, power.peak_mc, power.busy, unsigned(power.limited), unsigned(power.fault));
         for (uint32_t i = 0; i < g_idle_count; ++i) {
             const hal::IdleState& st = g_idle_choices[i].info;
             out.fmt("state%u %s latency_us=%u residency_us=%u%s\n", i, st.name, st.latency_us, st.residency_us, st.watches ? " watches" : "");
         }
         const uint64_t khz = g_boot->timer_freq_hz / 1000u;
+        const uint64_t now = g_hal->timer_now();
         for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
-            const uint64_t now = g_hal->timer_now(), idle = idle_time(g_per_cpu[c], now);
-            out.fmt("cpu%u busy_us=%llu idle_us=%llu brief_us=%llu wake=%u empty=%u", c, static_cast<unsigned long long>(timer_to_us(now - g_clock_start - idle)),
-                    static_cast<unsigned long long>(timer_to_us(idle)), static_cast<unsigned long long>(timer_to_us(g_per_cpu[c].idle_brief)),
+            const auto times = cpu_times(g_per_cpu[c], now);
+            out.fmt("cpu%u busy_us=%llu idle_us=%llu brief_us=%llu wake=%u empty=%u", c, static_cast<unsigned long long>(times.busy_us),
+                    static_cast<unsigned long long>(times.idle_us), static_cast<unsigned long long>(times.brief_us),
                     g_per_cpu[c].wakeups, g_per_cpu[c].empty_wakeups);
             for (uint32_t i = 0; i < g_idle_count; ++i) {
                 const IdleUse& u = g_idle_use[static_cast<size_t>(c) * g_idle_limit + i];

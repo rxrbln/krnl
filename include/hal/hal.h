@@ -312,6 +312,10 @@ struct Vcpu {};
 // Microkernel callbacks invoked by the HAL on interrupts/syscalls/faults.
 enum class DebugTrap : uint8_t { kBreakpoint, kStep };
 
+struct CpuTimes {
+    uint64_t busy_us, idle_us, brief_us;
+};
+
 struct KernelCallbacks {
     void (*on_timer_tick)();
     intptr_t (*on_syscall)(Word num, Word arg0, Word arg1, Word arg2);
@@ -326,6 +330,8 @@ struct KernelCallbacks {
     void (*free_pt_block)(PhysAddr pa, size_t pages) = nullptr;
     // Every other online CPU has called tlb_flush_cpu when this returns.
     void (*tlb_shootdown_all)() = nullptr;
+    // One snapshot indexed by logical CPU. Offline entries are zero.
+    void (*cpu_times)(CpuTimes* out, size_t count) = nullptr;
 };
 
 // One 4 KiB page copy operation for ACPI S4 hibernate restore (src_pa == 0 means zero-fill dst_pa).
@@ -405,6 +411,11 @@ struct IommuStatus {
     uint16_t last_event_bdf = 0;
     uint64_t last_event_addr = 0;
     IommuFaultLog fault_log{};
+};
+
+struct CpuPower {
+    unsigned mhz, mv, peak_mc, busy;
+    bool limited, fault;
 };
 
 // Direct-call operations table exported by the same-privilege HAL.
@@ -650,6 +661,7 @@ struct HalOps {
     // Optional snapshot/restore of editable user CPU registers for SA_SIGINFO / ucontext_t.
     void (*ctx_to_sigmcontext)(const TaskContext* ctx, abi::SigMContext* out) = nullptr;
     bool (*ctx_from_sigmcontext)(TaskContext* ctx, const abi::SigMContext& in) = nullptr;
+    bool (*cpu_power)(CpuPower& out) = nullptr;
 };
 
 using abi::civil_to_unix;

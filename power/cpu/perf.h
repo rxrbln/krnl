@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "power/cpu/governor.h"
 #include "user/common/ring_client.h"
 
 namespace power {
@@ -11,9 +12,6 @@ namespace power {
 // The last two need the firmware, see firmware.h.
 enum class Method : uint8_t { kNone, kHwp, kCppc, kCpc, kPss };
 const char* name(Method m);
-
-// What the hardware, or the governor, should prefer, as an 8-bit scale from performance to saving.
-enum Preference : uint8_t { kPerformance = 0x00, kBalanced = 0x80, kPowerSave = 0xC0 };
 
 struct PerfRange {
     uint32_t lowest = 0, efficient = 0, nominal = 0, highest = 0;
