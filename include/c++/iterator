@@ -389,6 +389,66 @@ template <class _Iter> constexpr move_iterator<_Iter> make_move_iterator(_Iter _
     return move_iterator<_Iter>(__i);
 }
 
+template <class _CharT> struct char_traits;
+template <class _CharT, class _Traits> class basic_streambuf;
+template <class _CharT, class _Traits> class basic_istream;
+
+template <class _CharT, class _Traits = char_traits<_CharT>> class istreambuf_iterator {
+  public:
+    typedef input_iterator_tag iterator_category;
+    typedef _CharT value_type;
+    typedef ptrdiff_t difference_type;
+    typedef _CharT* pointer;
+    typedef _CharT reference;
+    typedef _CharT char_type;
+    typedef _Traits traits_type;
+    typedef typename _Traits::int_type int_type;
+    typedef basic_streambuf<_CharT, _Traits> streambuf_type;
+    typedef basic_istream<_CharT, _Traits> istream_type;
+
+  private:
+    mutable streambuf_type* __sb_;
+
+    bool __at_eof() const {
+        if (!__sb_) return true;
+        if (_Traits::eq_int_type(__sb_->sgetc(), _Traits::eof())) {
+            __sb_ = nullptr;
+            return true;
+        }
+        return false;
+    }
+
+  public:
+    constexpr istreambuf_iterator() noexcept : __sb_(nullptr) {}
+    istreambuf_iterator(streambuf_type* __sb) noexcept : __sb_(__sb) {}
+    istreambuf_iterator(istream_type& __is) noexcept : __sb_(__is.rdbuf()) {}
+
+    char_type operator*() const { return _Traits::to_char_type(__sb_->sgetc()); }
+
+    istreambuf_iterator& operator++() {
+        if (__sb_) __sb_->sbumpc();
+        return *this;
+    }
+
+    istreambuf_iterator operator++(int) {
+        istreambuf_iterator __tmp(*this);
+        ++(*this);
+        return __tmp;
+    }
+
+    bool equal(const istreambuf_iterator& __other) const { return __at_eof() == __other.__at_eof(); }
+};
+
+template <class _CharT, class _Traits>
+bool operator==(const istreambuf_iterator<_CharT, _Traits>& __a, const istreambuf_iterator<_CharT, _Traits>& __b) {
+    return __a.equal(__b);
+}
+
+template <class _CharT, class _Traits>
+bool operator!=(const istreambuf_iterator<_CharT, _Traits>& __a, const istreambuf_iterator<_CharT, _Traits>& __b) {
+    return !__a.equal(__b);
+}
+
 // Range access
 template <class _C> _KRNL_CONSTEXPR17 auto begin(_C& __c) -> decltype(__c.begin()) { return __c.begin(); }
 template <class _C> _KRNL_CONSTEXPR17 auto begin(const _C& __c) -> decltype(__c.begin()) { return __c.begin(); }

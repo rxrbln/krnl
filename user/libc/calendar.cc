@@ -160,6 +160,8 @@ struct tm* gmtime_r(const time_t* timep, struct tm* result) {
     // January 1 is day 306 of the March-based year.
     result->tm_yday = static_cast<int>(doy) + (m <= 2 ? -306 : 59 + leap_year(year));
     result->tm_isdst = 0;
+    result->tm_gmtoff = 0;
+    result->tm_zone = "UTC";
     return result;
 }
 

@@ -312,7 +312,27 @@ constexpr bool operator<(basic_string_view<_CharT, _Traits> __a, basic_string_vi
     return __a.compare(__b) < 0;
 }
 template <class _CharT, class _Traits>
+constexpr bool operator<(basic_string_view<_CharT, _Traits> __a,
+                         type_identity_t<basic_string_view<_CharT, _Traits>> __b) noexcept {
+    return __a.compare(__b) < 0;
+}
+template <class _CharT, class _Traits>
+constexpr bool operator<(type_identity_t<basic_string_view<_CharT, _Traits>> __a,
+                         basic_string_view<_CharT, _Traits> __b) noexcept {
+    return __a.compare(__b) < 0;
+}
+template <class _CharT, class _Traits>
 constexpr bool operator<=(basic_string_view<_CharT, _Traits> __a, basic_string_view<_CharT, _Traits> __b) noexcept {
+    return __a.compare(__b) <= 0;
+}
+template <class _CharT, class _Traits>
+constexpr bool operator<=(basic_string_view<_CharT, _Traits> __a,
+                          type_identity_t<basic_string_view<_CharT, _Traits>> __b) noexcept {
+    return __a.compare(__b) <= 0;
+}
+template <class _CharT, class _Traits>
+constexpr bool operator<=(type_identity_t<basic_string_view<_CharT, _Traits>> __a,
+                          basic_string_view<_CharT, _Traits> __b) noexcept {
     return __a.compare(__b) <= 0;
 }
 template <class _CharT, class _Traits>
@@ -320,7 +340,27 @@ constexpr bool operator>(basic_string_view<_CharT, _Traits> __a, basic_string_vi
     return __a.compare(__b) > 0;
 }
 template <class _CharT, class _Traits>
+constexpr bool operator>(basic_string_view<_CharT, _Traits> __a,
+                         type_identity_t<basic_string_view<_CharT, _Traits>> __b) noexcept {
+    return __a.compare(__b) > 0;
+}
+template <class _CharT, class _Traits>
+constexpr bool operator>(type_identity_t<basic_string_view<_CharT, _Traits>> __a,
+                         basic_string_view<_CharT, _Traits> __b) noexcept {
+    return __a.compare(__b) > 0;
+}
+template <class _CharT, class _Traits>
 constexpr bool operator>=(basic_string_view<_CharT, _Traits> __a, basic_string_view<_CharT, _Traits> __b) noexcept {
+    return __a.compare(__b) >= 0;
+}
+template <class _CharT, class _Traits>
+constexpr bool operator>=(basic_string_view<_CharT, _Traits> __a,
+                          type_identity_t<basic_string_view<_CharT, _Traits>> __b) noexcept {
+    return __a.compare(__b) >= 0;
+}
+template <class _CharT, class _Traits>
+constexpr bool operator>=(type_identity_t<basic_string_view<_CharT, _Traits>> __a,
+                          basic_string_view<_CharT, _Traits> __b) noexcept {
     return __a.compare(__b) >= 0;
 }
 

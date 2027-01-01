@@ -98,8 +98,10 @@ template <class _Key, class _Val, class _KeyOfVal, class _Hash, class _KeyEq> cl
             ++(*this);
             return __t;
         }
-        bool operator==(const __iter& __o) const noexcept { return __ptr == __o.__ptr; }
-        bool operator!=(const __iter& __o) const noexcept { return __ptr != __o.__ptr; }
+        template <bool _O>
+        bool operator==(const __iter<_O>& __o) const noexcept { return __ptr == __o.__ptr; }
+        template <bool _O>
+        bool operator!=(const __iter<_O>& __o) const noexcept { return __ptr != __o.__ptr; }
     };
 
     typedef __iter<false> iterator;

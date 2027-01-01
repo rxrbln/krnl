@@ -159,6 +159,10 @@ template <class _CharT, class _Traits> class basic_ifstream : public basic_istre
     explicit basic_ifstream(const string& __path, ios_base::openmode __mode = ios_base::in) : basic_ifstream() {
         open(__path.c_str(), __mode);
     }
+    template <class _Path, class = decltype(((const _Path*)0)->c_str(), ((const _Path*)0)->native())>
+    explicit basic_ifstream(const _Path& __path, ios_base::openmode __mode = ios_base::in) : basic_ifstream() {
+        open(__path.c_str(), __mode);
+    }
 
     basic_filebuf<_CharT, _Traits>* rdbuf() const noexcept {
         return const_cast<basic_filebuf<_CharT, _Traits>*>(&__fb_);
@@ -169,6 +173,8 @@ template <class _CharT, class _Traits> class basic_ifstream : public basic_istre
         else this->clear();
     }
     void open(const string& __path, ios_base::openmode __mode = ios_base::in) { open(__path.c_str(), __mode); }
+    template <class _Path, class = decltype(((const _Path*)0)->c_str(), ((const _Path*)0)->native())>
+    void open(const _Path& __path, ios_base::openmode __mode = ios_base::in) { open(__path.c_str(), __mode); }
     void close() {
         if (!__fb_.close()) this->setstate(ios_base::failbit);
     }
@@ -185,6 +191,10 @@ template <class _CharT, class _Traits> class basic_ofstream : public basic_ostre
     explicit basic_ofstream(const string& __path, ios_base::openmode __mode = ios_base::out) : basic_ofstream() {
         open(__path.c_str(), __mode);
     }
+    template <class _Path, class = decltype(((const _Path*)0)->c_str(), ((const _Path*)0)->native())>
+    explicit basic_ofstream(const _Path& __path, ios_base::openmode __mode = ios_base::out) : basic_ofstream() {
+        open(__path.c_str(), __mode);
+    }
 
     basic_filebuf<_CharT, _Traits>* rdbuf() const noexcept {
         return const_cast<basic_filebuf<_CharT, _Traits>*>(&__fb_);
@@ -195,6 +205,8 @@ template <class _CharT, class _Traits> class basic_ofstream : public basic_ostre
         else this->clear();
     }
     void open(const string& __path, ios_base::openmode __mode = ios_base::out) { open(__path.c_str(), __mode); }
+    template <class _Path, class = decltype(((const _Path*)0)->c_str(), ((const _Path*)0)->native())>
+    void open(const _Path& __path, ios_base::openmode __mode = ios_base::out) { open(__path.c_str(), __mode); }
     void close() {
         if (!__fb_.close()) this->setstate(ios_base::failbit);
     }
@@ -213,6 +225,11 @@ template <class _CharT, class _Traits> class basic_fstream : public basic_iostre
         : basic_fstream() {
         open(__path.c_str(), __mode);
     }
+    template <class _Path, class = decltype(((const _Path*)0)->c_str(), ((const _Path*)0)->native())>
+    explicit basic_fstream(const _Path& __path, ios_base::openmode __mode = ios_base::in | ios_base::out)
+        : basic_fstream() {
+        open(__path.c_str(), __mode);
+    }
 
     basic_filebuf<_CharT, _Traits>* rdbuf() const noexcept {
         return const_cast<basic_filebuf<_CharT, _Traits>*>(&__fb_);
@@ -223,6 +240,10 @@ template <class _CharT, class _Traits> class basic_fstream : public basic_iostre
         else this->clear();
     }
     void open(const string& __path, ios_base::openmode __mode = ios_base::in | ios_base::out) {
+        open(__path.c_str(), __mode);
+    }
+    template <class _Path, class = decltype(((const _Path*)0)->c_str(), ((const _Path*)0)->native())>
+    void open(const _Path& __path, ios_base::openmode __mode = ios_base::in | ios_base::out) {
         open(__path.c_str(), __mode);
     }
     void close() {

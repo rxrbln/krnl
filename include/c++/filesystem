@@ -99,6 +99,12 @@ class path {
     }
     path operator/(const char* __rhs) const { return *this / path(__rhs); }
     path operator/(const std::string& __rhs) const { return *this / path(__rhs); }
+    path operator/(std::string_view __rhs) const { return *this / path(__rhs); }
+
+    path& operator/=(const path& __rhs) { *this = *this / __rhs; return *this; }
+    path& operator/=(const char* __rhs) { *this = *this / path(__rhs); return *this; }
+    path& operator/=(const std::string& __rhs) { *this = *this / path(__rhs); return *this; }
+    path& operator/=(std::string_view __rhs) { *this = *this / path(__rhs); return *this; }
 
     bool operator==(const path& __o) const noexcept { return __p_ == __o.__p_; }
     bool operator!=(const path& __o) const noexcept { return __p_ != __o.__p_; }
@@ -223,6 +229,33 @@ inline path weakly_canonical(const path& __p, error_code& __ec) {
     path __abs = __p.is_absolute() ? __p : (current_path(__ec) / __p);
     if (__ec) return __p.lexically_normal();
     return __abs.lexically_normal();
+}
+
+inline path canonical(const path& __p, error_code& __ec) {
+    __ec.clear();
+    if (__p.empty()) {
+        __ec.assign(ENOENT);
+        return path();
+    }
+    path __cur = __p.is_absolute() ? __p : (current_path(__ec) / __p);
+    if (__ec) return path();
+    for (int __depth = 0; __depth < 40; ++__depth) {
+        error_code __lec;
+        if (!is_symlink(__cur, __lec)) break;
+        path __target = read_symlink(__cur, __ec);
+        if (__ec) return path();
+        __cur = __target.is_absolute() ? __target : (__cur.parent_path() / __target);
+    }
+    if (!exists(__cur, __ec)) {
+        if (!__ec) __ec.assign(ENOENT);
+        return path();
+    }
+    return __cur.lexically_normal();
+}
+
+inline path canonical(const path& __p) {
+    error_code __ec;
+    return canonical(__p, __ec);
 }
 
 inline path relative(const path& __p, const path& __base, error_code& __ec) {

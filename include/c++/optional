@@ -49,6 +49,26 @@ template <class _Tp> class optional {
         }
     }
 
+    template <class _Up,
+              class = typename enable_if<
+                  !is_same<_Tp, _Up>::value && is_constructible<_Tp, const _Up&>::value>::type>
+    optional(const optional<_Up>& __o) : __storage_{}, __engaged_(false) {
+        if (__o.has_value()) {
+            ::new (static_cast<void*>(__storage_)) _Tp(*__o);
+            __engaged_ = true;
+        }
+    }
+
+    template <class _Up,
+              class = typename enable_if<
+                  !is_same<_Tp, _Up>::value && is_constructible<_Tp, _Up&&>::value>::type>
+    optional(optional<_Up>&& __o) : __storage_{}, __engaged_(false) {
+        if (__o.has_value()) {
+            ::new (static_cast<void*>(__storage_)) _Tp(move(*__o));
+            __engaged_ = true;
+        }
+    }
+
     template <class... _Args> explicit optional(in_place_t, _Args&&... __args) : __storage_{}, __engaged_(false) {
         ::new (static_cast<void*>(__storage_)) _Tp(forward<_Args>(__args)...);
         __engaged_ = true;
@@ -167,6 +187,8 @@ template <class _Tp> class optional {
         }
     }
 };
+
+template <class _Tp> optional(_Tp) -> optional<_Tp>;
 
 template <class _Tp, class _Up> bool operator==(const optional<_Tp>& __a, const optional<_Up>& __b) {
     if (__a.has_value() != __b.has_value()) return false;

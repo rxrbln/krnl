@@ -111,6 +111,17 @@ class unordered_set {
     void swap(unordered_set& __o) noexcept { __tbl_.swap(__o.__tbl_); }
 };
 
+template <class _Key, class _Hash, class _KeyEq, class _Alloc, class _Pred>
+typename unordered_set<_Key, _Hash, _KeyEq, _Alloc>::size_type
+erase_if(unordered_set<_Key, _Hash, _KeyEq, _Alloc>& __c, _Pred __pred) {
+    typename unordered_set<_Key, _Hash, _KeyEq, _Alloc>::size_type __old = __c.size();
+    for (auto __it = __c.begin(); __it != __c.end();) {
+        if (__pred(*__it)) __it = __c.erase(__it);
+        else ++__it;
+    }
+    return __old - __c.size();
+}
+
 template <class _Key, class _Hash = hash<_Key>, class _KeyEq = equal_to<_Key>, class _Alloc = allocator<_Key>>
 class unordered_multiset {
   public:
