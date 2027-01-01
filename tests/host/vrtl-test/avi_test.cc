@@ -89,6 +89,16 @@ int main(int argc, char** argv) {
     assert(decoder.decode(packet.data(), static_cast<uint32_t>(packet.size()), pixels));
     for (unsigned i = 0; i < 256; ++i)
         assert(pixels[i] == (i >= 8 && i < 16 ? 0xff828282u : 0x00828282u));
+    // Encode the same mask with an extended tile length. After the
+    // empty and size flags, 0xff is followed by 256 in 24 LSB-first bits.
+    Bytes extended(packet.begin(), packet.begin() + 49);
+    extended.insert(extended.end(), {0xfe, 0x03, 0x04, 0, 0});
+    extended.insert(extended.end(), packet.begin() + 51, packet.begin() + 56);
+    extended.resize(49 + 256 + 10, 0);
+    vrtl::Indeo4 large(16, 16);
+    assert(large.decode(extended.data(), extended.size(), pixels));
+    for (unsigned i = 0; i < 256; ++i)
+        assert(pixels[i] == (i >= 8 && i < 16 ? 0xff828282u : 0x00828282u));
     // A truncated mask must not leave a partially transparent frame.
     packet[49] = 22; // five-byte tile instead of seven
     vrtl::Indeo4 damaged(16, 16);

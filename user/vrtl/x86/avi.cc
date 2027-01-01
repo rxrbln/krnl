@@ -127,7 +127,7 @@ uint32_t Avi::frame_at(uint32_t ms) const {
 bool Avi::keyframe(uint32_t frame) const {
     const auto& pkt = _frames[frame];
     // IV41 has an 18-bit sync word followed by a three-bit frame type.
-    return pkt.size >= 3 && ((_bytes[pkt.offset + 2] >> 2) & 7) < 2;
+    return pkt.size >= 3 && ((_bytes[pkt.offset + 2] >> 2) & 7) == 0;
 }
 
 bool Avi::decode(uint32_t frame) {
