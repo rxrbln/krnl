@@ -5,6 +5,8 @@
 #include "context.h"
 #include "reference.h"
 
+#include "pixel_gen.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -93,6 +95,113 @@ unsigned texture_of(const GlTable& gl, const std::vector<uint8_t>& px, int w, in
     gl.BindTexture(0x0DE1, t);
     gl.TexImage2D(0x0DE1, 0, 0x1908, tw, th, 0, 0x1908, 0x1401, all.data());
     return t;
+}
+
+// Each effect of glsl/ as a shader and as the span that is made from it
+template <class Numbers, class Span> void same_source(const GlTable& gl, int glsl, const span::Shader& s, const Numbers& numbers, Span run) {
+    const int n = 4096, h = 16, w = n / h;
+    std::vector<uint8_t> in[4];
+    unsigned tex[4] = {}, to = 0, fbo = 0;
+    const std::string version = "#version " + std::to_string(glsl) + "\n";
+    const bool old = glsl < 130;
+    std::string fs = version + (old ? "" : "out vec4 o_color;\n"), args;
+    for (int i = 0; i < s.inputs; ++i) {
+        in[i] = test_picture(w, h, 4, static_cast<uint32_t>(11 + i));
+        gl.ActiveTexture(0x84C0u + static_cast<unsigned>(i));
+        tex[i] = texture_of(gl, in[i], w, h, 0, 0, w, h);
+        gl.TexParameteri(0x0DE1, 0x2801, 0x2600);
+        gl.TexParameteri(0x0DE1, 0x2800, 0x2600);
+        const std::string k = std::to_string(i);
+        fs += "uniform sampler2D t" + k + ";\n";
+        args += std::string(i ? ", " : "") + (old ? "texture2D" : "texture") + "(t" + k + ", gl_FragCoord.xy / vec2(" + std::to_string(w) + ".0, " + std::to_string(h) + ".0))";
+    }
+    fs += s.glsl + std::string("void main() { ") + (old ? "gl_FragColor" : "o_color") + " = " + s.name + "(" + args + "); }\n";
+    const std::string vs = version + (old ? "attribute" : "in") + " vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }\n";
+    const unsigned prog = gl.CreateProgram();
+    for (const auto& [stage, text] : {std::pair<unsigned, const std::string*>{0x8B31, &vs}, {0x8B30, &fs}}) {
+        const unsigned sh = gl.CreateShader(stage);
+        const char* at = text->c_str();
+        gl.ShaderSource(sh, 1, &at, nullptr);
+        gl.CompileShader(sh);
+        gl.AttachShader(prog, sh);
+        gl.DeleteShader(sh);
+    }
+    gl.BindAttribLocation(prog, 0, "p");
+    gl.LinkProgram(prog);
+    int ok = 0;
+    gl.GetProgramiv(prog, 0x8B82, &ok);
+    check(ok, std::string("shader ") + s.name);
+    gl.UseProgram(prog);
+    for (int i = 0; i < s.inputs; ++i) gl.Uniform1i(gl.GetUniformLocation(prog, ("t" + std::to_string(i)).c_str()), i);
+    for (int i = 0; i < s.count; ++i) {
+        const span::Number& u = s.numbers[i];
+        const float* v = reinterpret_cast<const float*>(reinterpret_cast<const char*>(&numbers) + u.offset);
+        const int at = gl.GetUniformLocation(prog, u.name);
+        check(u.rows == 4 && at >= 0, std::string("uniform ") + u.name);
+        gl.Uniform4fv(at, u.count, v);
+    }
+    gl.ActiveTexture(0x84C0u + 4u);
+    to = texture_of(gl, in[0], w, h, 0, 0, w, h);
+    gl.GenFramebuffers(1, &fbo);
+    gl.BindFramebuffer(0x8D40, fbo);
+    gl.FramebufferTexture2D(0x8D40, 0x8CE0, 0x0DE1, to, 0);
+    for (const unsigned cap : {0x0BE2u, 0x0BD0u, 0x0C11u}) gl.Disable(cap);
+    gl.Viewport(0, 0, w, h);
+    unsigned buffer = 0, array = 0;
+    static constexpr float kAll[6] = {-1, -1, 3, -1, -1, 3};
+    if (!old) gl.GenVertexArrays(1, &array), gl.BindVertexArray(array);
+    gl.GenBuffers(1, &buffer);
+    gl.BindBuffer(0x8892, buffer);
+    gl.BufferData(0x8892, sizeof(kAll), kAll, 0x88E4);
+    gl.VertexAttribPointer(0, 2, 0x1406, 0, 0, nullptr);
+    gl.EnableVertexAttribArray(0);
+    gl.DrawArrays(4, 0, 3);
+    std::vector<uint8_t> shader(static_cast<size_t>(n) * 4u), span(shader.size()), floats(shader.size());
+    gl.ReadPixels(0, 0, w, h, 0x1908, 0x1401, shader.data());
+    std::vector<float> f[4], fo(shader.size());
+    for (int i = 0; i < 4; ++i) for (const uint8_t v : in[i]) f[i].push_back(static_cast<float>(v) / 255.0f);
+    const int odd = n - 3; // not a multiple of the lanes
+    run(span.data(), in, odd);
+    run(fo.data(), f, odd);
+    int off = 0, between = 0;
+    bool kept = true;
+    for (size_t i = 0; i < span.size(); ++i) {
+        if (i >= static_cast<size_t>(odd) * 4u) { kept = kept && span[i] == 0 && fo[i] == 0.0f; continue; }
+        off = std::max(off, std::abs(static_cast<int>(shader[i]) - static_cast<int>(span[i])));
+        between = std::max(between, std::abs(static_cast<int>(std::lround(std::clamp(fo[i], 0.0f, 1.0f) * 255.0f)) - static_cast<int>(span[i])));
+    }
+    check(off <= 1, std::string(s.name) + ": shader and span differ by " + std::to_string(off));
+    check(between <= 1 && kept, std::string(s.name) + ": spans of bytes and floats differ by " + std::to_string(between));
+    gl.DeleteTextures(4, tex);
+    gl.DeleteTextures(1, &to);
+    gl.DeleteFramebuffers(1, &fbo);
+    gl.DeleteBuffers(1, &buffer);
+    gl.DeleteProgram(prog);
+    gl.ActiveTexture(0x84C0u);
+}
+
+// The effects that have numbers of their own here; a new one without them does not compile
+void numbers_for(pixel::MatrixNumbers& n) {
+    const float m[20] = {.5f, .2f, .1f, 0, .1f, .1f, .6f, .1f, 0, .1f, .2f, .2f, 1.5f, 0, -.1f, 0, 0, 0, .9f, .05f};
+    for (size_t i = 0; i < 20; ++i) n.matrix[i % 5][i / 5] = m[i];
+}
+void numbers_for(pixel::MultiplyNumbers&) {}
+
+template <int N, class T, class F> void with_inputs(F f, T* out, const std::vector<T>* in) {
+    if constexpr (N == 1) f(out, in[0].data());
+    else if constexpr (N == 2) f(out, in[0].data(), in[1].data());
+}
+
+void test_same_source(const GlTable& gl, int glsl) {
+#define GFX_TEST_SOURCE(name, Name) { \
+        pixel::Name##Numbers numbers{}; \
+        numbers_for(numbers); \
+        same_source(gl, glsl, pixel::name##_shader, numbers, [&](auto* out, const auto* in, int n) { \
+            with_inputs<pixel::name##_shader.inputs>([&](auto*... a) { pixel::name(a..., n, numbers); }, out, in); \
+        }); \
+    }
+    GFX_PIXEL_EFFECTS(GFX_TEST_SOURCE)
+#undef GFX_TEST_SOURCE
 }
 
 // What the contexts have to draw is calculated once, before they start as copies of this process.
@@ -396,6 +505,11 @@ void in_child(const char* title, const char* version, const char* glsl, int majo
             }
             test_limits(gl);
             test_state(gl);
+            const char* text = reinterpret_cast<const char*>(gl.GetString(0x8B8C)); // "3.30" or "1.20 Mesa"
+            int high = 0, low = 0;
+            const bool read = text && std::sscanf(text, "%d.%d", &high, &low) == 2;
+            check(read, "version of GLSL");
+            if (read) test_same_source(gl, high * 100 + low >= 330 ? 330 : high * 100 + low >= 130 ? 130 : 120);
             test_lost(context, gl, major, minor, core);
         }
         const int res[3] = {ok, g_pass, g_fail};

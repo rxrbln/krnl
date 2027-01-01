@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gl.h"
+#include "pixel_gen.h"
 
 #include <algorithm>
 #include <cmath>
@@ -250,7 +251,7 @@ const GlGpu::Program* GlGpu::program(int pairs, bool zero) {
     fs += "    return c;\n}\n";
     const std::string count = std::to_string(pairs + 1);
     if (pairs > 0 || pairs == kHalve) fs += "uniform vec2 u_dir;\n";
-    if (pairs == kMatrix) fs += "uniform vec4 u_matrix[5];\n"; // its columns
+    if (pairs == kMatrix) fs += pixel::matrix_glsl;
     if (pairs > 0) fs += "uniform vec2 u_tap[" + count + "];\n"; // distance and weight
     fs += "void main() {\n    vec2 at = gl_FragCoord.xy * u_map.xy + u_map.zw;\n    vec4 sum = pick(at";
     fs += pairs == kHalve ? " + u_dir) + pick(at - u_dir) + pick(at + vec2(u_dir.x, -u_dir.y)) + pick(at - vec2(u_dir.x, -u_dir.y));\n    sum *= 0.25;\n" : ")";
@@ -258,9 +259,7 @@ const GlGpu::Program* GlGpu::program(int pairs, bool zero) {
                       "        vec2 by = u_dir * u_tap[i].x;\n"
                       "        sum += (pick(at + by) + pick(at - by)) * u_tap[i].y;\n    }\n" : ";\n";
     if (pairs == kMatrix)
-        fs += "    vec3 c = sum.a > 0.0 ? sum.rgb / sum.a : vec3(0.0);\n"
-              "    sum = clamp(u_matrix[0] * c.r + u_matrix[1] * c.g + u_matrix[2] * c.b + u_matrix[3] * sum.a + u_matrix[4], 0.0, 1.0);\n"
-              "    sum.rgb *= sum.a;\n";
+        fs += "    sum = matrix(sum);\n";
     fs += old ? "    gl_FragColor = sum;\n}\n" : "    o_color = sum;\n}\n";
     if (const unsigned f = _vertex_shader ? compile(kFragmentShader, fs) : 0) {
         p.name = gl.CreateProgram();
