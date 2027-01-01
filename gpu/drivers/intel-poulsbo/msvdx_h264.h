@@ -34,6 +34,7 @@ constexpr uint32_t kCmdRendecWrite          = 0x20000000u;
 constexpr uint32_t kCmdCompletion           = 0x60000000u;
 constexpr uint32_t kCmdHeader               = 0x70000000u;
 constexpr uint32_t kCmdConditionalSkip      = 0x80000000u;
+constexpr uint32_t kCmdHeaderVc1            = 0x90000000u;
 constexpr uint32_t kCmdLldma                = 0xA0000000u;
 constexpr uint32_t kCmdSrSetup              = 0xB0000000u;
 constexpr uint32_t kCmdSlldma               = 0xC0000000u;
@@ -50,6 +51,7 @@ constexpr uint32_t kFwRenderIsVldNotMc      = 0x00000800u;
 constexpr uint32_t kFwLastSliceOfExtDma     = 0x00001000u;
 constexpr uint32_t kFwRenderNoResponseMsg   = 0x00002000u;
 constexpr uint32_t kFwRenderHostInt         = 0x00004000u;
+constexpr uint32_t kFwRenderVc1Bitplane     = 0x00008000u;
 
 // --- Key MTX / VEC / CMDS register offsets ---
 constexpr uint32_t kRegMtxSyscCdmat         = kRegMsvdxMtxOff + 0x0350u;
@@ -57,6 +59,10 @@ constexpr uint32_t kRegVecEntdecFeCtrl      = kRegMsvdxVecOff + 0x000Cu;
 constexpr uint32_t kRegVecEntdecBeCtrl      = kRegMsvdxVecOff + 0x0010u;
 constexpr uint32_t kRegVecShiftregStreamin  = kRegMsvdxVecOff + 0x0020u;
 constexpr uint32_t kRegVecVlcTableAddr0     = kRegMsvdxVecOff + 0x00ECu;
+constexpr uint32_t kRegVecVlcTableWidth0    = kRegMsvdxVecOff + 0x012Cu;
+constexpr uint32_t kRegVecVlcTableWidth1    = kRegMsvdxVecOff + 0x0130u;
+constexpr uint32_t kRegVecVlcTableOpcode0   = kRegMsvdxVecOff + 0x013Cu;
+constexpr uint32_t kRegVecVlcTableOpcode1   = kRegMsvdxVecOff + 0x0140u;
 
 constexpr uint32_t kRegVecH264FeSps0        = kRegMsvdxVecOff + 0x0200u;
 constexpr uint32_t kRegVecH264FePps0        = kRegMsvdxVecOff + 0x0204u;
@@ -72,10 +78,24 @@ constexpr uint32_t kRegVecH264BeColPic0     = kRegMsvdxVecOff + 0x02F4u;
 constexpr uint32_t kRegVecH264BeList0       = kRegMsvdxVecOff + 0x033Cu;
 
 constexpr uint32_t kRegCmdsDisplayPicSize   = kRegMsvdxCmdOff + 0x0000u;
+constexpr uint32_t kRegCmdsMcCacheConfig    = kRegMsvdxCmdOff + 0x001Cu;
+constexpr uint32_t kRegCmdsVc1LumaRangeMap  = kRegMsvdxCmdOff + 0x0028u;
 constexpr uint32_t kRegCmdsRefPicBaseAddrs  = kRegMsvdxCmdOff + 0x0100u;
 constexpr uint32_t kRegCmdsH264WeightA      = kRegMsvdxCmdOff + 0x0200u;
 constexpr uint32_t kRegCmdsH264WeightB      = kRegMsvdxCmdOff + 0x0300u;
 constexpr uint32_t kRegCmdsSliceParams      = kRegMsvdxCmdOff + 0x0400u;
+
+// Standard MPEG-2 / MPEG-4 zigzag-to-raster scan order (ISO/IEC 13818-2 Fig 7-2)
+inline constexpr uint8_t kMsvdxScan0[64] = {
+     0,  1,  5,  6, 14, 15, 27, 28,
+     2,  4,  7, 13, 16, 26, 29, 42,
+     3,  8, 12, 17, 25, 30, 41, 43,
+     9, 11, 18, 24, 31, 40, 44, 53,
+    10, 19, 23, 32, 39, 45, 52, 54,
+    20, 22, 33, 38, 46, 51, 55, 60,
+    21, 34, 37, 47, 50, 56, 59, 61,
+    35, 36, 48, 49, 57, 58, 62, 63,
+};
 
 // --- Constants from psb_H264.c ---
 constexpr uint32_t kH264CacheRefOffset      = 72u;
@@ -209,6 +229,10 @@ enum class MsvdxLldmaKind : uint32_t {
     kRenderBuffVld,
     kH264PreloadSave,
     kH264PreloadRestore,
+    kMpeg4FeStateSave,
+    kMpeg4FeStateRestore,
+    kVc1PreloadSave,
+    kVc1PreloadRestore,
 };
 
 struct MsvdxLldmaDetail {
@@ -232,6 +256,14 @@ inline constexpr MsvdxLldmaDetail kMsvdxLldmaDetails[] = {
     // kH264PreloadSave (MTX -> host)
     { kRegMtxSyscCdmat, 0u, 2u, 0u, true, 1u, 1u, 1u },
     // kH264PreloadRestore (host -> MTX)
+    { kRegMtxSyscCdmat, 0u, 2u, 0u, true, 1u, 0u, 1u },
+    // kMpeg4FeStateSave (VEC RAM + 0x700 -> host)
+    { kRegMsvdxVecRamOff + 0x0700u, 0u, 0u, 1u, true, 0u, 1u, 2u },
+    // kMpeg4FeStateRestore (host -> VEC RAM + 0x700)
+    { kRegMsvdxVecRamOff + 0x0700u, 0u, 0u, 1u, true, 0u, 0u, 2u },
+    // kVc1PreloadSave (MTX -> host)
+    { kRegMtxSyscCdmat, 0u, 2u, 0u, true, 1u, 1u, 1u },
+    // kVc1PreloadRestore (host -> MTX)
     { kRegMtxSyscCdmat, 0u, 2u, 0u, true, 1u, 0u, 1u },
 };
 
@@ -777,14 +809,22 @@ public:
 
         rendec_end();
 
-        // 6. CMD_COMPLETION
+        // 6. CMD_COMPLETION + top-level render message
+        const uint32_t first_mb = ((first_mb_y & 0xffu) << 8) | (first_mb_x & 0xffu);
+        const uint32_t last_mb = (((height_mb - 1u) & 0xffu) << 8) | ((width_mb - 1u) & 0xffu);
+        const uint32_t flags = (slice_index == 0u ? kFwRenderIsFirstSlice : 0u);
+        return finish_slice(context_id, operating_mode, first_mb, last_mb, flags);
+    }
+
+    // Complete the current slice command stream and append a FW_VA_RENDER message.
+    bool finish_slice(uint32_t context_id, uint32_t operating_mode,
+                      uint32_t first_mb, uint32_t last_mb, uint32_t flags) {
         emit(kCmdCompletion);
-        if (overflow_) return false;
+        if (overflow_ || msg_count_ >= kMaxMsgs) return false;
 
         // Trailing safety zero word without advancing cmd_ (matches psb_context_submit_cmdbuf)
         if (cmd_ < cmd_end_) *cmd_ = 0u;
 
-        // Build top-level LLDMA descriptor pointing at this slice's command stream
         const uint32_t cmd_bytes = static_cast<uint32_t>(
             reinterpret_cast<uint8_t*>(cmd_) - reinterpret_cast<uint8_t*>(cmd_start_));
         if (cmd_bytes > MSVDX_RENDER_BUFFER_SIZE_MAX) return false;
@@ -801,9 +841,9 @@ public:
         rp.context = context_id;
         rp.fence = 0u;   // filled by MsvdxCore::run_batch
         rp.operating_mode = operating_mode;
-        rp.first_mb_in_slice = ((first_mb_y & 0xffu) << 8) | (first_mb_x & 0xffu);
-        rp.last_mb_in_frame = (((height_mb - 1u) & 0xffu) << 8) | ((width_mb - 1u) & 0xffu);
-        rp.flags = (slice_index == 0u ? kFwRenderIsFirstSlice : 0u);
+        rp.first_mb_in_slice = first_mb;
+        rp.last_mb_in_frame = last_mb;
+        rp.flags = flags;
 
         uint32_t* msg = msgs_ + msg_count_ * (MSVDX_RENDER_MSG_SIZE / 4u);
         if (msvdx_render_msg_build(msg, &rp) != 0) return false;
@@ -829,7 +869,11 @@ public:
         }
     }
 
-private:
+    // Low-level command-stream primitives shared by MPEG-2, MPEG-4, and VC-1 builders.
+    uint32_t gpu_va() const { return gpu_va_; }
+    uint32_t* cmd_ptr() const { return cmd_; }
+    bool has_room_for_msg() const { return !overflow_ && msg_count_ < kMaxMsgs; }
+
     void emit(uint32_t v) {
         if (cmd_ < cmd_end_) *cmd_++ = v;
         else overflow_ = true;
@@ -898,6 +942,21 @@ private:
         skip_start_ = nullptr;
     }
 
+    uint32_t lldma_create(uint32_t src_va, uint32_t size, uint32_t dest_off, MsvdxLldmaKind kind) {
+        return lldma_create_internal(nullptr, src_va, size, dest_off, kind);
+    }
+
+    void lldma_write_cmd(uint32_t src_va, uint32_t size, uint32_t dest_off, MsvdxLldmaKind kind) {
+        uint32_t* slot = (cmd_ < cmd_end_) ? cmd_++ : nullptr;
+        if (!slot) {
+            overflow_ = true;
+            return;
+        }
+        (void)lldma_create_internal(slot, src_va, size, dest_off, kind);
+    }
+
+private:
+
     uint32_t lldma_create_internal(uint32_t* cmd_slot, uint32_t src_va, uint32_t size,
                                    uint32_t dest_off, MsvdxLldmaKind kind) {
         static constexpr uint32_t kWidthBytes[3] = { 4u, 2u, 1u };
@@ -960,19 +1019,6 @@ private:
             }
         }
         return first_off;
-    }
-
-    uint32_t lldma_create(uint32_t src_va, uint32_t size, uint32_t dest_off, MsvdxLldmaKind kind) {
-        return lldma_create_internal(nullptr, src_va, size, dest_off, kind);
-    }
-
-    void lldma_write_cmd(uint32_t src_va, uint32_t size, uint32_t dest_off, MsvdxLldmaKind kind) {
-        uint32_t* slot = (cmd_ < cmd_end_) ? cmd_++ : nullptr;
-        if (!slot) {
-            overflow_ = true;
-            return;
-        }
-        (void)lldma_create_internal(slot, src_va, size, dest_off, kind);
     }
 
     uint8_t* base_ = nullptr;

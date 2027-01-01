@@ -46,6 +46,9 @@ enum class DrmOp : uint32_t {
     kRgbToYuv     = 25, // handle = linear XRGB/ARGB source, x = buffer destination, fmt = VideoFormat, y = matrix.
     kH264Encode   = 26, // No SHM queries height alignment in handle. Otherwise width, height, x=QP, cs_bytes=input+output capacity. Returns size.
     kModeGetCrtcs = 27, // Write DrmCrtcInfo[] to client SHM (cs_shm_id, cs_shm_off, max cs_bytes); resp.handle=total count, resp.size=bytes written
+    kMpeg2Submit  = 28, // One MPEG-2 elementary stream picture (with sequence header on key frames).
+    kMpeg4Submit  = 29, // One MPEG-4 Part 2 / H.263 VOP access unit (with VOL header on key frames).
+    kVc1Submit    = 30, // One VC-1 / WMV9 frame access unit (Advanced Annex E or Simple/Main RCV).
 };
 
 // kFormatCaps flags of one PipeFmt

@@ -3544,7 +3544,7 @@ $(USER_DIR)/gpu_%.o: private USER_CXXFLAGS += -ffp-contract=off
 $(PIC_DIR)/gpu_%.o: private USER_PIC_CXXFLAGS += -ffp-contract=off
 $(USER_DIR)/gl_shader_interp.o: private USER_CXXFLAGS += -ffp-contract=off
 $(PIC_DIR)/gl_shader_interp.o: private USER_PIC_CXXFLAGS += -ffp-contract=off
-GPU_VIDEO_SRCS := annexb av1 avc_headers convert decode encode framing h264 hevc jpeg nv12 rgb
+GPU_VIDEO_SRCS := annexb av1 avc_headers convert decode encode framing h264 hevc jpeg mpeg2 mpeg4 nv12 rgb vc1
 GPU_SRV_OBJS += $(patsubst %,$(USER_DIR)/gpu_video_%.o,$(GPU_VIDEO_SRCS))
 
 $(USER_DIR)/gpu_video_%.o: gpu/video/%.cc
@@ -3995,6 +3995,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_poulsbo_poulsbo_display.o \
 	$(USER_DIR)/fb_poulsbo_poulsbo_2d.o \
 	$(USER_DIR)/fb_poulsbo_msvdx.o \
+	$(USER_DIR)/fb_poulsbo_msvdx_vlc_tables.o \
 	$(USER_DIR)/fb_poulsbo_msvdx_video.o \
 	$(USER_DIR)/fb_i965.o \
 	$(USER_DIR)/fb_i965_i965_display.o \

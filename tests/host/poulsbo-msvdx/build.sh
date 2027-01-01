@@ -9,6 +9,10 @@ ${CXX:-g++} -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined
     -Iinclude -Iuser -Igpu -Ii2c -I. \
     tests/host/poulsbo-msvdx/msvdx_test.cc \
     gpu/drivers/intel-poulsbo/msvdx.cc \
+    gpu/drivers/intel-poulsbo/msvdx_vlc_tables.cc \
     gpu/video/annexb.cc \
     gpu/video/h264.cc \
+    gpu/video/mpeg2.cc \
+    gpu/video/mpeg4.cc \
+    gpu/video/vc1.cc \
     -o objs/host/poulsbo-msvdx/msvdx_test

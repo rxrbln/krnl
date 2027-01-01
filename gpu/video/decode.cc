@@ -7,6 +7,9 @@ const FrameInfo& AccessUnit::info() const {
     if (codec == Codec::Hevc) return hevc;
     if (codec == Codec::Av1) return av1;
     if (codec == Codec::Jpeg) return jpeg;
+    if (codec == Codec::Mpeg2) return mpeg2;
+    if (codec == Codec::Mpeg4) return mpeg4;
+    if (codec == Codec::Vc1) return vc1;
     return avc.state;
 }
 
@@ -37,6 +40,15 @@ bool AccessUnit::read(Codec format, const AccessUnit& prev, const uint8_t* data,
         size = bytes;
         idr = true;
         return parse_jpeg(data, bytes, jpeg);
+    case Codec::Mpeg2:
+        mpeg2 = {};
+        return parse_mpeg2(prev.mpeg2, data, bytes, mpeg2, offset, size, idr);
+    case Codec::Mpeg4:
+        mpeg4 = {};
+        return parse_mpeg4(prev.mpeg4, data, bytes, mpeg4, offset, size, idr);
+    case Codec::Vc1:
+        vc1 = {};
+        return parse_vc1(prev.vc1, data, bytes, vc1, offset, size, idr);
     case Codec::H264:
         avc = {};
         if (!parse(prev.avc.state, data, bytes, avc)) return false;
@@ -63,7 +75,8 @@ void Decoder::release(const void* client) {
 int32_t Decoder::decode(const void* client, const uint8_t* input, uint32_t bytes, Result& result,
                         Codec codec, bool allow_p010, bool allow_mono) {
     unsigned slots = codec == Codec::Jpeg ? jpeg_slots : codec == Codec::Av1 ? av1_slots :
-                     codec == Codec::Hevc ? hevc_slots : h264_slots;
+                     codec == Codec::Hevc ? hevc_slots : codec == Codec::Mpeg2 ? mpeg2_slots :
+                     codec == Codec::Mpeg4 ? mpeg4_slots : codec == Codec::Vc1 ? vc1_slots : h264_slots;
     if (!slots || slots > Session::capacity) return abi::kErrNotImpl;
     auto* stream = find(client);
     if (!stream) stream = find(nullptr);

@@ -12,10 +12,16 @@
 
 #include "gpu/drivers/intel-poulsbo/msvdx.h"
 #include "gpu/drivers/intel-poulsbo/msvdx_h264.h"
+#include "gpu/drivers/intel-poulsbo/msvdx_mpeg2.h"
+#include "gpu/drivers/intel-poulsbo/msvdx_mpeg4.h"
 #include "gpu/drivers/intel-poulsbo/msvdx_msg.h"
 #include "gpu/drivers/intel-poulsbo/msvdx_overlay.h"
 #include "gpu/drivers/intel-poulsbo/msvdx_reg.h"
+#include "gpu/drivers/intel-poulsbo/msvdx_vc1.h"
 #include "gpu/video/h264.h"
+#include "gpu/video/mpeg2.h"
+#include "gpu/video/mpeg4.h"
+#include "gpu/video/vc1.h"
 
 #include <cmath>
 #include <cstdio>
@@ -475,6 +481,9 @@ struct BitWriter {
     void put_se(int32_t v) {
         put_ue(v > 0 ? static_cast<uint32_t>(2 * v - 1) : static_cast<uint32_t>(-2 * v));
     }
+    void flush() {
+        while (bits) put_bit(0);
+    }
     void finish_rbsp() {
         put_bit(1);
         while (bits) put_bit(0);
@@ -754,6 +763,526 @@ void test_overlay() {
     }
 }
 
+// --- 5. MPEG-2 parser & MSVDX command stream tests ---
+void append_sc(std::vector<uint8_t>& out, uint8_t code, const std::vector<uint8_t>& payload) {
+    out.push_back(0); out.push_back(0); out.push_back(1); out.push_back(code);
+    out.insert(out.end(), payload.begin(), payload.end());
+}
+
+void test_mpeg2_cmdbuf() {
+    // Verify packed VLC table size matches Intel reference
+    check_eq("MPEG-2 VLC count=382", kMpeg2VlcTableCount, 382u);
+
+    // Build Sequence Header (64x32, 25fps, custom intra matrix) + Seq Ext (4:2:0 prog)
+    BitWriter seq;
+    seq.put_bits(64, 12);
+    seq.put_bits(32, 12);
+    seq.put_bits(1, 4);    // aspect 1:1
+    seq.put_bits(3, 4);    // 25 fps
+    seq.put_bits(1000, 18);
+    seq.put_bits(1, 1);    // marker
+    seq.put_bits(16, 10);  // vbv
+    seq.put_bits(0, 1);    // constrained
+    seq.put_bits(1, 1);    // load_intra_quantiser_matrix
+    for (uint32_t i = 0; i < 64u; ++i) seq.put_bits(8u + i, 8);
+    seq.put_bits(0, 1);    // default non-intra (all 16)
+    seq.flush();
+
+    BitWriter seq_ext;
+    seq_ext.put_bits(1, 4);  // sequence_extension_id
+    seq_ext.put_bits(0x48, 8); // MP@ML
+    seq_ext.put_bits(1, 1);  // progressive_sequence
+    seq_ext.put_bits(1, 2);  // chroma 4:2:0
+    seq_ext.put_bits(0, 2);  // h ext
+    seq_ext.put_bits(0, 2);  // v ext
+    seq_ext.put_bits(0, 12); // bitrate ext
+    seq_ext.put_bits(1, 1);  // marker
+    seq_ext.put_bits(0, 8);  // vbv ext
+    seq_ext.put_bits(0, 1);  // low_delay
+    seq_ext.put_bits(0, 2);  // fr ext n
+    seq_ext.put_bits(0, 5);  // fr ext d
+    seq_ext.flush();
+
+    auto make_pic_au = [&](bool with_seq, uint32_t tr, uint32_t type, uint32_t fcode) {
+        std::vector<uint8_t> au;
+        if (with_seq) {
+            append_sc(au, 0xB3, seq.bytes);
+            append_sc(au, 0xB5, seq_ext.bytes);
+        }
+        BitWriter ph;
+        ph.put_bits(tr, 10);
+        ph.put_bits(type, 3);
+        ph.put_bits(0xffff, 16);
+        if (type == 2 || type == 3) { ph.put_bits(0, 1); ph.put_bits(7, 3); }
+        if (type == 3) { ph.put_bits(0, 1); ph.put_bits(7, 3); }
+        ph.flush();
+        append_sc(au, 0x00, ph.bytes);
+
+        BitWriter pce;
+        pce.put_bits(8, 4); // pic coding ext
+        pce.put_bits(fcode, 16);
+        pce.put_bits(1, 2); // intra_dc_precision = 1 (9-bit)
+        pce.put_bits(3, 2); // frame picture
+        pce.put_bits(0, 1); // tff
+        pce.put_bits(1, 1); // frame_pred_frame_dct
+        pce.put_bits(0, 1); // concealment_mv
+        pce.put_bits(1, 1); // q_scale_type = 1
+        pce.put_bits(1, 1); // intra_vlc_format = 1
+        pce.put_bits(0, 1); // alternate_scan = 0
+        pce.put_bits(0, 3); // rff, chroma420, prog_frame
+        pce.flush();
+        append_sc(au, 0xB5, pce.bytes);
+
+        // Two slices: row 0 (0x01, quant=12) and row 1 (0x02, quant=14)
+        BitWriter s0; s0.put_bits(12, 5); s0.put_bits(0, 1); s0.put_bits(0xaa, 8); s0.flush();
+        BitWriter s1; s1.put_bits(14, 5); s1.put_bits(0, 1); s1.put_bits(0x55, 8); s1.flush();
+        append_sc(au, 0x01, s0.bytes);
+        append_sc(au, 0x02, s1.bytes);
+        return au;
+    };
+
+    gpu::video::Mpeg2 prev{}, m0{}, m1{}, m2{};
+    uint32_t off = 0, len = 0; bool idr = false;
+    auto au_i = make_pic_au(true, 0, 1, 0xffff);
+    check_true("MPEG-2 parse I", gpu::video::parse_mpeg2(prev, au_i.data(), au_i.size(), m0, off, len, idr));
+    check_true("MPEG-2 I is idr", idr);
+    check_eq("MPEG-2 64x32", m0.width, 64u);
+    check_eq("MPEG-2 h=32", m0.height, 32u);
+    check_eq("MPEG-2 I slot=0", m0.slot, 0u);
+    check_eq("MPEG-2 I poc=0", static_cast<uint64_t>(m0.poc), 0u);
+
+    auto au_p = make_pic_au(false, 2, 2, 0x33ff);
+    check_true("MPEG-2 parse P", gpu::video::parse_mpeg2(m0, au_p.data(), au_p.size(), m1, off, len, idr));
+    check_true("MPEG-2 P not idr", !idr);
+    check_eq("MPEG-2 P slot=1", m1.slot, 1u);
+    check_eq("MPEG-2 P fwd_slot=0", m1.fwd_slot, 0u);
+    check_eq("MPEG-2 P poc=2", static_cast<uint64_t>(m1.poc), 2u);
+
+    auto au_b = make_pic_au(false, 1, 3, 0x3344);
+    check_true("MPEG-2 parse B", gpu::video::parse_mpeg2(m1, au_b.data(), au_b.size(), m2, off, len, idr));
+    check_eq("MPEG-2 B slot=2", m2.slot, 2u);
+    check_eq("MPEG-2 B fwd=0", m2.fwd_slot, 0u);
+    check_eq("MPEG-2 B bwd=1", m2.bwd_slot, 1u);
+    check_eq("MPEG-2 B poc=1", static_cast<uint64_t>(m2.poc), 1u);
+
+    // Parse first slice header and emit MSVDX MPEG-2 B-frame command stream
+    const uint8_t* sdata = au_b.data() + off;
+    MsvdxMpeg2Slice sl{};
+    check_true("MPEG-2 parse slice hdr", msvdx_parse_mpeg2_slice_hdr(sdata, len, sl));
+    check_eq("MPEG-2 slice vpos=0", sl.slice_vertical_position, 0u);
+    check_eq("MPEG-2 slice quant=12", sl.quantiser_scale_code, 12u);
+    check_eq("MPEG-2 slice mb_off=38", sl.macroblock_offset, 38u);
+
+    alignas(16) uint8_t mem[MsvdxCmdBuf::kTotalBytes]{};
+    MsvdxCmdBuf cb;
+    cb.reset(mem, 0x500B0000u);
+
+    MsvdxMpeg2Buffers bufs{};
+    bufs.vlc_table_va = 0x50000000u;
+    bufs.target_luma_va = 0x51400000u; bufs.target_chroma_va = 0x51404000u;
+    bufs.fwd_luma_va = 0x50400000u;    bufs.fwd_chroma_va = 0x50404000u;
+    bufs.bwd_luma_va = 0x50C00000u;    bufs.bwd_chroma_va = 0x50C04000u;
+    uint32_t prev_vpos = ~1u;
+    check_true("MPEG-2 emit B slice",
+               msvdx_emit_mpeg2_slice(cb, m2, MsvdxSurfaceLayout{4u, 512u, 0u, 16384u, 24576u},
+                                      bufs, sl, prev_vpos, 1u, 0x50100000u, 6u));
+    cb.finalize_batch();
+    check_true("MPEG-2 cmdbuf ok", cb.ok());
+    check_eq("MPEG-2 msg count", cb.msg_count(), 1u);
+
+    const auto* cmd = reinterpret_cast<const uint32_t*>(mem);
+    check_eq("MPEG-2 word 0 CMD_HEADER", cmd[0], kCmdHeader);
+    // SLICE_PARAMS: field_type=(3-1)=2, code_type=(3-1)=2 -> (2<<2)|2 = 10
+    check_eq("MPEG-2 word 1 SLICE_PARAMS", cmd[1], (2u << 2) | 2u);
+    check_eq("MPEG-2 word 2 zero", cmd[2], 0u);
+    check_eq("MPEG-2 word 3 zero", cmd[3], 0u);
+    check_eq("MPEG-2 VLC reg block count=6", cmd[4], kCmdRegValPairWrite | 6u);
+    check_eq("MPEG-2 VLC ADDR0", cmd[6], kMpeg2VlcAddr0);
+
+    // Verify VLC LLDMA LEN=382 halfwords
+    const auto* lldma = reinterpret_cast<const MsvdxLldmaDesc*>(mem + MsvdxCmdBuf::kCmdBytes);
+    check_eq("MPEG-2 VLC LLDMA LEN=382", lldma[0].w[1] & 0xffffu, 382u);
+    // Verify render message operating_mode has CODEC_MODE=3, CODEC_PROFILE=1, ASYNC_MODE=1
+    const uint32_t opmode = cb.msgs()[5];
+    check_eq("MPEG-2 opmode CODEC_MODE=3", (opmode >> 16) & 7u, 3u);
+    check_eq("MPEG-2 opmode PROFILE=1", (opmode >> 20) & 3u, 1u);
+    check_eq("MPEG-2 opmode ASYNC=1", (opmode >> 13) & 3u, 1u);
+}
+
+// --- 6. MPEG-4 Part 2 & H.263 Short Video Header tests ---
+void test_mpeg4_cmdbuf() {
+    check_eq("MPEG-4 VLC count=967", kMpeg4VlcTableCount, 967u);
+
+    // Build ASP VOL (64x64, time_inc_res=30, MPEG quant, resync enabled)
+    BitWriter vol;
+    vol.put_bits(0, 1);    // random_accessible_vol
+    vol.put_bits(17, 8);   // ASP object_type_indication
+    vol.put_bits(0, 1);    // is_object_layer_identifier = 0 (verid=1)
+    vol.put_bits(1, 4);    // aspect 1:1
+    vol.put_bits(0, 1);    // vol_control_parameters
+    vol.put_bits(0, 2);    // shape = rectangular
+    vol.put_bits(1, 1);    // marker
+    vol.put_bits(30, 16);  // vop_time_increment_resolution = 30
+    vol.put_bits(1, 1);    // marker
+    vol.put_bits(0, 1);    // fixed_vop_rate = 0
+    vol.put_bits(1, 1);    // marker
+    vol.put_bits(64, 13);  // width
+    vol.put_bits(1, 1);    // marker
+    vol.put_bits(64, 13);  // height
+    vol.put_bits(1, 1);    // marker
+    vol.put_bits(0, 1);    // interlaced = 0
+    vol.put_bits(1, 1);    // obmc_disable = 1
+    vol.put_bits(0, 1);    // sprite_enable = 0 (verid=1 -> 1 bit)
+    vol.put_bits(0, 1);    // not_8_bit = 0
+    vol.put_bits(1, 1);    // quant_type = 1 (MPEG)
+    vol.put_bits(0, 1);    // default intra matrix
+    vol.put_bits(0, 1);    // default non-intra matrix
+    vol.put_bits(1, 1);    // complexity_estimation_disable = 1
+    vol.put_bits(0, 1);    // resync_marker_disable = 0 (ENABLED!)
+    vol.put_bits(0, 1);    // data_partitioned = 0
+    vol.flush();
+
+    auto make_vop = [&](bool with_vol, uint32_t type, uint32_t time_inc, bool coded,
+                        uint32_t quant, uint32_t fcode_f, uint32_t fcode_b,
+                        bool embed_resync_pkt) {
+        std::vector<uint8_t> au;
+        if (with_vol) append_sc(au, 0x20, vol.bytes);
+        BitWriter v;
+        v.put_bits(type, 2);
+        v.put_bits(0, 1); // modulo_time_base = 0
+        v.put_bits(1, 1); // marker
+        v.put_bits(time_inc, 5); // log2(29) = 5 bits
+        v.put_bits(1, 1); // marker
+        v.put_bits(coded ? 1u : 0u, 1);
+        if (coded) {
+            if (type == 1) v.put_bits(1, 1); // rounding_type = 1
+            v.put_bits(0, 3); // intra_dc_vlc_thr
+            v.put_bits(quant, 5);
+            if (type != 0) v.put_bits(fcode_f, 3);
+            if (type == 2) v.put_bits(fcode_b, 3);
+            v.put_bits(0xab, 8);
+            if (embed_resync_pkt) {
+                v.flush(); // align to byte boundary for resync marker
+                // Resync marker for P with fcode_f=1: 16 zero bits + 1 bit
+                v.put_bits(0, 16);
+                v.put_bits(1, 1);
+                // mb_num = 8 (4 bits for 16 MBs -> log2(15)=4), quant=10 (5 bits), hec=0 (1 bit)
+                v.put_bits(8, 4);
+                v.put_bits(10, 5);
+                v.put_bits(0, 1);
+                v.put_bits(0xcd, 8);
+            }
+        }
+        v.flush();
+        append_sc(au, 0xB6, v.bytes);
+        return au;
+    };
+
+    gpu::video::Mpeg4 prev{}, m0{}, m1{}, m2{}, m3{};
+    uint32_t off = 0, len = 0; bool idr = false;
+    auto au0 = make_vop(true, 0, 0, true, 6, 1, 1, false);
+    check_true("MPEG-4 parse I-VOP", gpu::video::parse_mpeg4(prev, au0.data(), au0.size(), m0, off, len, idr));
+    check_true("MPEG-4 I is idr", idr);
+    check_eq("MPEG-4 ASP profile=2", m0.profile, 2u);
+    check_eq("MPEG-4 I slot=0", m0.slot, 0u);
+
+    auto au1 = make_vop(false, 1, 2, true, 8, 1, 1, true);
+    check_true("MPEG-4 parse P-VOP", gpu::video::parse_mpeg4(m0, au1.data(), au1.size(), m1, off, len, idr));
+    check_eq("MPEG-4 P slot=1", m1.slot, 1u);
+    check_eq("MPEG-4 P fwd=0", m1.fwd_slot, 0u);
+    check_eq("MPEG-4 P trd=2", m1.trd, 2u);
+
+    // Verify resync-marker packet splitting on P-VOP!
+    std::vector<MsvdxMpeg4Slice> pkts;
+    check_true("MPEG-4 packet split",
+               msvdx_mpeg4_for_each_packet(m1, au1.data() + off, len, [&](const MsvdxMpeg4Slice& p) {
+                   pkts.push_back(p);
+                   return true;
+               }));
+    check_eq("MPEG-4 split into 2 video packets", pkts.size(), 2u);
+    if (pkts.size() == 2u) {
+        check_eq("pkt0 mb=0", pkts[0].macroblock_number, 0u);
+        check_eq("pkt0 quant=8", pkts[0].quant_scale, 8u);
+        check_eq("pkt1 mb=8", pkts[1].macroblock_number, 8u);
+        check_eq("pkt1 quant=10", pkts[1].quant_scale, 10u);
+    }
+
+    // Parse B-VOP (time_inc=1 -> trb=1, trd=2) and NVOP (vop_coded=0)
+    auto au2 = make_vop(false, 2, 1, true, 9, 1, 1, false);
+    check_true("MPEG-4 parse B-VOP", gpu::video::parse_mpeg4(m1, au2.data(), au2.size(), m2, off, len, idr));
+    check_eq("MPEG-4 B slot=2", m2.slot, 2u);
+    check_eq("MPEG-4 B trb=1", m2.trb, 1u);
+    check_eq("MPEG-4 B trd=2", m2.trd, 2u);
+
+    auto au3 = make_vop(false, 1, 3, false, 8, 1, 1, false);
+    check_true("MPEG-4 parse NVOP", gpu::video::parse_mpeg4(m1, au3.data(), au3.size(), m3, off, len, idr));
+    check_true("MPEG-4 NVOP vop_coded=false", !m3.vop_coded);
+
+    // Emit MPEG-4 B-VOP command stream and verify FE_STATE LLDMA + VLC LLDMA + OPERATING_MODE
+    alignas(16) uint8_t mem[MsvdxCmdBuf::kTotalBytes]{};
+    MsvdxCmdBuf cb;
+    cb.reset(mem, 0x500B0000u);
+    MsvdxMpeg4Buffers bufs{};
+    bufs.vlc_table_va = 0x50000000u;
+    bufs.fe_state_va = 0x500A0000u;
+    bufs.target_luma_va = 0x51400000u; bufs.target_chroma_va = 0x51408000u; bufs.target_colocated_va = 0x51A00000u;
+    bufs.fwd_luma_va = 0x50400000u;    bufs.fwd_chroma_va = 0x50408000u;    bufs.fwd_colocated_va = 0x50A00000u;
+    bufs.bwd_luma_va = 0x50C00000u;    bufs.bwd_chroma_va = 0x50C08000u;    bufs.bwd_colocated_va = 0x51200000u;
+
+    MsvdxMpeg4Slice s{};
+    s.macroblock_number = 0; s.macroblock_offset = m2.vop_bit_offset; s.quant_scale = m2.vop_quant;
+    s.data_offset = 0; s.data_size = len;
+    check_true("MPEG-4 emit B slice",
+               msvdx_emit_mpeg4_slice(cb, m2, MsvdxSurfaceLayout{4u, 512u, 0u, 32768u, 49152u},
+                                      bufs, s, 1u, 0x50100000u));
+    cb.finalize_batch();
+    check_true("MPEG-4 cmdbuf ok", cb.ok());
+
+    const auto* cmd = reinterpret_cast<const uint32_t*>(mem);
+    // MPEG-4 emits CMD_SR_SETUP first, then LLDMA bitstream, then CMD_HEADER!
+    check_eq("MPEG-4 word 0 CMD_SR_SETUP", cmd[0], kCmdSrSetup);
+    check_eq("MPEG-4 word 4 CMD_HEADER", cmd[4], kCmdHeader);
+    const auto* lldma = reinterpret_cast<const MsvdxLldmaDesc*>(mem + MsvdxCmdBuf::kCmdBytes);
+    // lldma[0]=bitstream, [1]=FE_STATE save (dest=0x2700, len=0x440/4=272), [2]=FE_STATE restore, [3]=VLC (len=967)
+    check_eq("MPEG-4 FE_STATE save dest=0x2700", lldma[1].w[2], kRegMsvdxVecRamOff + 0x0700u);
+    check_eq("MPEG-4 FE_STATE save DIR=1", (lldma[1].w[0] >> 30) & 1u, 1u);
+    check_eq("MPEG-4 FE_STATE save LEN=272", lldma[1].w[1] & 0xffffu, kMpeg4FeStateSaveBytes / 4u);
+    check_eq("MPEG-4 FE_STATE restore DIR=0", (lldma[2].w[0] >> 30) & 1u, 0u);
+    check_eq("MPEG-4 VLC LLDMA LEN=967", lldma[3].w[1] & 0xffffu, 967u);
+    check_eq("MPEG-4 opmode CODEC_MODE=4", (cb.msgs()[5] >> 16) & 7u, 4u);
+
+    // H.263 Short Video Header test (QCIF 176x144 I-picture)
+    BitWriter h263;
+    h263.put_bits(0x20, 22); // short_video_start_marker
+    h263.put_bits(0, 8);     // temporal_reference
+    h263.put_bits(1, 1);     // marker
+    h263.put_bits(0, 1);     // zero_bit
+    h263.put_bits(0, 3);     // split/doc/freeze
+    h263.put_bits(2, 3);     // source_format = 2 (QCIF 176x144)
+    h263.put_bits(0, 1);     // I-VOP
+    h263.put_bits(0, 4);     // reserved
+    h263.put_bits(10, 5);    // vop_quant
+    h263.put_bits(0, 1);     // zero_bit
+    h263.put_bits(0, 1);     // pei = 0
+    h263.put_bits(0xff, 8);
+    h263.flush();
+    gpu::video::Mpeg4 sh{};
+    check_true("H.263 short hdr parse", gpu::video::parse_mpeg4(prev, h263.bytes.data(), h263.bytes.size(), sh, off, len, idr));
+    check_true("H.263 short_video_header=true", sh.short_video_header);
+    check_eq("H.263 QCIF 176x144 w", sh.vop_width, 176u);
+    check_eq("H.263 QCIF 176x144 h", sh.vop_height, 144u);
+    check_eq("H.263 gobs=9", sh.num_gobs_in_vop, 9u);
+    check_eq("H.263 mbs_in_gob=11", sh.num_mbs_in_gob, 11u);
+}
+
+// --- 7. VC-1 / WMV9 (Advanced Profile + Simple/Main RCV + Bitplanes) tests ---
+void test_vc1_cmdbuf() {
+    check_eq("VC-1 VLC count=7045", kVc1VlcTableCount, 7045u);
+    check_eq("VC-1 index count=83", kVc1VlcIndexCount, 83u);
+
+    // 7a. Advanced Profile: Seq (0x0F, 64x32 prog) + EP (0x0E, loopfilter + range map Y) + I (0x0D) + P (0x0D)
+    BitWriter seq;
+    seq.put_bits(3, 2);   // PROFILE = Advanced
+    seq.put_bits(1, 3);   // LEVEL
+    seq.put_bits(1, 2);   // COLORDIFF_FORMAT = 4:2:0
+    seq.put_bits(0, 3);   // FRMRTQ
+    seq.put_bits(0, 5);   // BITRTQ
+    seq.put_bits(0, 1);   // POSTPROCFLAG
+    seq.put_bits(31, 12); // MAX_CODED_WIDTH -> (31+1)*2 = 64
+    seq.put_bits(15, 12); // MAX_CODED_HEIGHT -> (15+1)*2 = 32
+    seq.put_bits(0, 1);   // PULLDOWN
+    seq.put_bits(0, 1);   // INTERLACE = 0
+    seq.put_bits(0, 1);   // TFCNTRFLAG
+    seq.put_bits(0, 1);   // FINTERPFLAG
+    seq.put_bits(1, 1);   // RESERVED
+    seq.put_bits(0, 1);   // PSF
+    seq.flush();
+
+    BitWriter ep;
+    ep.put_bits(0, 1); // broken_link
+    ep.put_bits(1, 1); // closed_entry
+    ep.put_bits(0, 1); // panscan
+    ep.put_bits(0, 1); // refdist
+    ep.put_bits(1, 1); // loopfilter = 1
+    ep.put_bits(1, 1); // fastuvmc = 1
+    ep.put_bits(1, 1); // extended_mv = 1
+    ep.put_bits(0, 2); // dquant = 0
+    ep.put_bits(1, 1); // vstransform = 1
+    ep.put_bits(0, 1); // overlap = 0
+    ep.put_bits(0, 2); // quantizer = 0 (implicit)
+    ep.put_bits(0, 1); // coded_size_flag = 0
+    ep.put_bits(0, 1); // extended_dmv = 0
+    ep.put_bits(1, 1); // range_mapy_flag = 1
+    ep.put_bits(5, 3); // range_mapy = 5
+    ep.put_bits(0, 1); // range_mapuv_flag = 0
+    ep.flush();
+
+    // Advanced Profile I-frame (4x2 = 8 MBs) with NORM-2 AC_PRED bitplane:
+    // MB pairs: (1,1), (0,0), (1,0), (0,1) -> codes: 11, 0, 100, 101
+    BitWriter pic_i;
+    pic_i.put_bits(0b110, 3); // PTYPE = I
+    pic_i.put_bits(0, 1);     // RNDCTRL = 0
+    pic_i.put_bits(6, 5);     // PQINDEX = 6 (<=8 -> uniform, pquant=6)
+    pic_i.put_bits(0, 1);     // HALFQP = 0
+    // AC_PRED bitplane: invert=0, imode=10 (NORM-2), pairs=(1,1),(0,0),(1,0),(0,1)
+    pic_i.put_bits(0, 1);     // invert = 0
+    pic_i.put_bits(0b10, 2);  // NORM-2
+    pic_i.put_bits(0b11, 2);  // (1,1) -> MB 0=1, MB 1=1
+    pic_i.put_bits(0b0, 1);   // (0,0) -> MB 2=0, MB 3=0
+    pic_i.put_bits(0b100, 3); // (1,0) -> MB 4=1, MB 5=0
+    pic_i.put_bits(0b101, 3); // (0,1) -> MB 6=0, MB 7=1
+    pic_i.put_bits(0, 1);     // TRANSACFRM = 0
+    pic_i.put_bits(0, 1);     // TRANSACFRM2 = 0
+    pic_i.put_bits(1, 1);     // TRANSDCTAB = 1
+    pic_i.put_bits(0xaa, 8);
+    pic_i.flush();
+
+    std::vector<uint8_t> au_i;
+    append_sc(au_i, 0x0F, seq.bytes);
+    append_sc(au_i, 0x0E, ep.bytes);
+    append_sc(au_i, 0x0D, pic_i.bytes);
+
+    gpu::video::Vc1 prev{}, v0{}, v1{};
+    uint32_t off = 0, len = 0; bool idr = false;
+    check_true("VC-1 AP parse I", gpu::video::parse_vc1(prev, au_i.data(), au_i.size(), v0, off, len, idr));
+    check_true("VC-1 AP I is idr", idr);
+    check_eq("VC-1 AP profile=2", v0.profile, gpu::video::kVc1ProfileAdvanced);
+    check_eq("VC-1 AP 64x32", v0.coded_width, 64u);
+    check_eq("VC-1 AP range_mapy=5", v0.range_mapy, 5u);
+    check_eq("VC-1 AP bitplane_present=AC_PRED", v0.bitplane_present, gpu::video::kVc1BpBit1);
+
+    // Decode AC_PRED bitplane and verify interleaved 4-bit/MB nibbles (bit 1 in each nibble)
+    uint8_t bp[16]{};
+    check_true("VC-1 decode NORM-2 bitplane",
+               gpu::video::vc1_decode_bitplanes(v0, au_i.data() + off, len, bp, sizeof(bp)));
+    // MB0=1,MB1=1 -> 0x22; MB2=0,MB3=0 -> 0x00; MB4=1,MB5=0 -> 0x20; MB6=0,MB7=1 -> 0x02
+    check_eq("VC-1 bp[0]=0x22", bp[0], 0x22u);
+    check_eq("VC-1 bp[1]=0x00", bp[1], 0x00u);
+    check_eq("VC-1 bp[2]=0x20", bp[2], 0x20u);
+    check_eq("VC-1 bp[3]=0x02", bp[3], 0x02u);
+
+    // Advanced Profile P-frame with Intensity Comp + ROW-SKIP skip_mb bitplane
+    BitWriter pic_p;
+    pic_p.put_bits(0, 1);      // PTYPE = P
+    pic_p.put_bits(1, 1);      // RNDCTRL = 1
+    pic_p.put_bits(10, 5);     // PQINDEX = 10 (>8 -> non-uniform, pquant=7)
+    pic_p.put_bits(0, 1);      // MVRANGE = 0
+    pic_p.put_bits(0b0000, 4); // MVMODE = INTENSITY_COMPENSATION (pquant=7 <= 12)
+    pic_p.put_bits(1, 1);      // MVMODE2 = 1MV
+    pic_p.put_bits(35, 6);     // LUMSCALE = 35
+    pic_p.put_bits(12, 6);     // LUMSHIFT = 12
+    // SKIPMB bitplane: invert=0, imode=001 (ROW-SKIP), row0=0 (all 0), row1=1 + 1010
+    pic_p.put_bits(0, 1);
+    pic_p.put_bits(0b001, 3);
+    pic_p.put_bits(0, 1);      // row 0 skipped (all 0)
+    pic_p.put_bits(1, 1);      // row 1 coded
+    pic_p.put_bits(0b1010, 4); // MB4=1, MB5=0, MB6=1, MB7=0
+    pic_p.put_bits(1, 2);      // MVTAB = 1
+    pic_p.put_bits(2, 2);      // CBPTAB = 2
+    pic_p.put_bits(1, 1);      // TTMBF = 1 (frame-level transform)
+    pic_p.put_bits(0, 2);      // TTFRM = 0 (8x8)
+    pic_p.put_bits(0, 1);      // TRANSACFRM = 0
+    pic_p.put_bits(0, 1);      // TRANSDCTAB = 0
+    pic_p.put_bits(0x55, 8);
+    pic_p.flush();
+
+    std::vector<uint8_t> au_p;
+    append_sc(au_p, 0x0D, pic_p.bytes);
+    check_true("VC-1 AP parse P", gpu::video::parse_vc1(v0, au_p.data(), au_p.size(), v1, off, len, idr));
+    check_eq("VC-1 AP P pquant=7 (non-uniform pqindex=10)", v1.pquant, 7u);
+    check_true("VC-1 AP P intensity_compensation", v1.intensity_compensation);
+    check_eq("VC-1 AP P luma_scale=35", v1.luma_scale, 35u);
+    check_eq("VC-1 AP P bitplane=SKIP_MB", v1.bitplane_present, gpu::video::kVc1BpBit1);
+    check_true("VC-1 decode ROW-SKIP bitplane",
+               gpu::video::vc1_decode_bitplanes(v1, au_p.data() + off, len, bp, sizeof(bp)));
+    check_eq("VC-1 P bp[0]=0x00", bp[0], 0x00u);
+    check_eq("VC-1 P bp[1]=0x00", bp[1], 0x00u);
+    check_eq("VC-1 P bp[2]=0x20", bp[2], 0x20u);
+    check_eq("VC-1 P bp[3]=0x20", bp[3], 0x20u);
+
+    // Emit VC-1 AP P-frame command buffer
+    alignas(16) uint8_t mem[MsvdxCmdBuf::kTotalBytes]{};
+    MsvdxCmdBuf cb;
+    cb.reset(mem, 0x500B0000u);
+    MsvdxVc1State st{};
+    st.end_picture(v0);
+
+    MsvdxVc1Buffers bufs{};
+    bufs.vlc_table_va = 0x50000000u;
+    bufs.preload_va = 0x500A0000u;
+    bufs.aux_msb_va = 0x50220000u;
+    bufs.bitplane_va = 0x500C0000u;
+    bufs.target_luma_va = 0x50C00000u; bufs.target_chroma_va = 0x50C04000u; bufs.target_colocated_va = 0x51200000u;
+    bufs.deblock_luma_va = 0x51400000u; bufs.deblock_chroma_va = 0x51404000u;
+    bufs.fwd_luma_va = 0x50400000u; bufs.fwd_chroma_va = 0x50404000u; bufs.fwd_colocated_va = 0x50A00000u;
+
+    check_true("VC-1 emit AP P slice",
+               msvdx_emit_vc1_slice(cb, v1, st, MsvdxSurfaceLayout{4u, 512u, 0u, 16384u, 24576u},
+                                    bufs, 0u, v1.slice_bit_offset, true, 1u, 0x50100000u, len));
+    cb.finalize_batch();
+    check_true("VC-1 cmdbuf ok", cb.ok());
+
+    const auto* cmd = reinterpret_cast<const uint32_t*>(mem);
+    check_eq("VC-1 word 0 CMD_HEADER_VC1", cmd[0], kCmdHeaderVc1);
+    // Word 1 backpatched with deblock_luma_va | range_map_ctrl (range_mapy_flag=1, range_mapy=5 -> 0x0D)
+    check_eq("VC-1 word 1 range map base|ctrl", cmd[1], 0x51400000u | 0x0Du);
+    check_eq("VC-1 word 2 deblock chroma va", cmd[2], 0x51404000u);
+    // Render flags include FIRST_SLICE | VC1_BITPLANE | VLD | HOST_INT | LAST_DMA
+    check_eq("VC-1 render flags", cb.msgs()[7],
+             kFwRenderIsFirstSlice | kFwRenderVc1Bitplane | kFwRenderIsVldNotMc |
+             kFwRenderHostInt | kFwLastSliceOfExtDma);
+    // Operating mode: CODEC_MODE=2, CODEC_PROFILE=2, ASYNC_MODE=0
+    check_eq("VC-1 opmode CODEC_MODE=2", (cb.msgs()[5] >> 16) & 7u, 2u);
+    check_eq("VC-1 opmode PROFILE=2", (cb.msgs()[5] >> 20) & 3u, 2u);
+    check_eq("VC-1 opmode ASYNC=0", (cb.msgs()[5] >> 13) & 3u, 0u);
+    // LLDMA descriptors: [0]=preload save (3 dwords), [1]=preload restore, [2..13]=12 VLC tables, [14]=bitstream, [15]=render
+    const auto* lldma = reinterpret_cast<const MsvdxLldmaDesc*>(mem + MsvdxCmdBuf::kCmdBytes);
+    check_eq("VC-1 preload save LEN=3 dwords", lldma[0].w[1] & 0xffffu, 3u);
+    check_eq("VC-1 render lldma at idx 15",
+             cb.msgs()[MSVDX_RENDER_WORD_LLDMA], 0x500B0000u + MsvdxCmdBuf::kCmdBytes + 15u * 32u);
+
+    // 7b. Simple/Main RCV Annex L: reject pre-release WMV9 (RTM bit 17 == 0), accept RTM bit 17 == 1 + SKIPPED frame
+    auto make_rcv = [&](uint32_t struct_c, const std::vector<uint8_t>& frame) {
+        std::vector<uint8_t> r(20, 0);
+        r[3] = 0xC5; r[4] = 0x04;
+        r[8]  = static_cast<uint8_t>(struct_c >> 24);
+        r[9]  = static_cast<uint8_t>(struct_c >> 16);
+        r[10] = static_cast<uint8_t>(struct_c >> 8);
+        r[11] = static_cast<uint8_t>(struct_c);
+        r[12] = 32; // height LE = 32
+        r[16] = 64; // width LE = 64
+        r.insert(r.end(), frame.begin(), frame.end());
+        return r;
+    };
+    BitWriter sm_i;
+    sm_i.put_bits(0, 2); // frmcnt
+    sm_i.put_bits(0, 1); // PTYPE = I (max_bframes=0)
+    sm_i.put_bits(0, 7); // bf (Main profile)
+    sm_i.put_bits(6, 5); // PQINDEX=6
+    sm_i.put_bits(0, 1); // HALFQP=0
+    sm_i.put_bits(0, 1); // TRANSACFRM=0
+    sm_i.put_bits(0, 1); // TRANSACFRM2=0
+    sm_i.put_bits(0, 1); // TRANSDCTAB=0
+    sm_i.put_bits(0x77, 8);
+    sm_i.flush();
+
+    // Main profile (prof4=4 -> 0x40000000) WITHOUT RES_RTM_FLAG (bit 0) -> must fail
+    auto bad_rcv = make_rcv(0x40010000u, sm_i.bytes);
+    gpu::video::Vc1 sm0{}, sm1{};
+    check_true("VC-1 RCV rejects pre-release WMV9 (no RES_RTM_FLAG)",
+               !gpu::video::parse_vc1(prev, bad_rcv.data(), bad_rcv.size(), sm0, off, len, idr));
+
+    // Main profile WITH RES_FASTTX (bit 16) + RES_RTM_FLAG (bit 0) -> succeeds, followed by 1-byte SKIPPED frame
+    auto good_rcv = make_rcv(0x40010001u, sm_i.bytes);
+    check_true("VC-1 RCV Main profile I",
+               gpu::video::parse_vc1(prev, good_rcv.data(), good_rcv.size(), sm0, off, len, idr));
+    check_eq("VC-1 RCV profile=Main", sm0.profile, gpu::video::kVc1ProfileMain);
+    const uint8_t skip_pkt[1] = { 0x00 };
+    check_true("VC-1 RCV 1-byte SKIPPED frame",
+               gpu::video::parse_vc1(sm0, skip_pkt, 1u, sm1, off, len, idr));
+    check_eq("VC-1 RCV type=SKIPPED", sm1.picture_type, gpu::video::kVc1PicSkipped);
+}
+
 } // namespace
 
 int main() {
@@ -761,6 +1290,9 @@ int main() {
     test_msvdx_core_model();
     test_h264_cmdbuf();
     test_overlay();
+    test_mpeg2_cmdbuf();
+    test_mpeg4_cmdbuf();
+    test_vc1_cmdbuf();
     if (g_fails) {
         std::printf("FAILED: %d / %d checks failed\n", g_fails, g_checks);
         return 1;

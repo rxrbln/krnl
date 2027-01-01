@@ -892,7 +892,9 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     // Draining both mailbox slots here makes stream reuse wait for vblank.
     const bool query = op == abi::DrmOp::kPipeQuery && g_flip.client == &cctx && dev->scanout_mailbox;
     const bool submit_video = op == abi::DrmOp::kH264Submit || op == abi::DrmOp::kHevcSubmit ||
-                              op == abi::DrmOp::kAv1Submit || op == abi::DrmOp::kJpegSubmit;
+                              op == abi::DrmOp::kAv1Submit || op == abi::DrmOp::kJpegSubmit ||
+                              op == abi::DrmOp::kMpeg2Submit || op == abi::DrmOp::kMpeg4Submit ||
+                              op == abi::DrmOp::kVc1Submit;
     if (op != abi::DrmOp::kCsSubmit && !query && !submit_video && op != abi::DrmOp::kH264Encode &&
         (op != abi::DrmOp::kVideoReceive || (req.flags & (abi::kVideoXrgb | abi::kVideoDisplay))))
         finish_flip(dev);
@@ -939,7 +941,10 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             resp.status = dev->video->decode(&cctx, data, req.cs_bytes, result,
                 op == abi::DrmOp::kJpegSubmit ? gpu::video::Codec::Jpeg :
                 op == abi::DrmOp::kHevcSubmit ? gpu::video::Codec::Hevc :
-                op == abi::DrmOp::kAv1Submit ? gpu::video::Codec::Av1 : gpu::video::Codec::H264,
+                op == abi::DrmOp::kAv1Submit ? gpu::video::Codec::Av1 :
+                op == abi::DrmOp::kMpeg2Submit ? gpu::video::Codec::Mpeg2 :
+                op == abi::DrmOp::kMpeg4Submit ? gpu::video::Codec::Mpeg4 :
+                op == abi::DrmOp::kVc1Submit ? gpu::video::Codec::Vc1 : gpu::video::Codec::H264,
                 req.flags & abi::kVideoAllowP010, req.flags & abi::kVideoAllowMono);
             if (!resp.status) describe_video(result, resp);
         }

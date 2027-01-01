@@ -224,6 +224,9 @@ static int32_t submit(void* opaque, unsigned i, const gpu::video::AccessUnit& pi
     const uint32_t page = d.vcn.page(i);
     switch (pic.codec) {
     case Codec::Jpeg: return abi::kErrInval;
+    case Codec::Mpeg2:
+    case Codec::Mpeg4:
+    case Codec::Vc1: return abi::kErrNotImpl;
     case Codec::H264:
         message(d, page, picture(v.session, seq, pic.avc, prev.avc.state));
         __builtin_memset(cpu(d, page + scaling), 16, 224);
