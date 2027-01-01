@@ -1,4 +1,4 @@
-// Tests of lib/unicode/utf8.h, include/abi/utf8.h and cp437.h, against iconv of the host and plain versions written here
+// Tests of rivr/lib/unicode/utf8.h, include/abi/utf8.h and cp437.h, against iconv of the host and plain versions written here
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 // c++ -std=c++20 -fsanitize=address,undefined -Iinclude tests/utf8.cc -o build/test-utf8 && build/test-utf8

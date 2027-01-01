@@ -72,12 +72,12 @@ Decided by the maintainer on 2026-12-17, for the kernel, servers, libraries, com
 ## Text Is UTF-8
 
 Decided by the maintainer on 2026-12-24: krnl is natively UTF-8 throughout its API and codebase — in the kernel ABI, services, file systems,
-consoles, shells, libc and the tools of rivr. There is no locale and no other encoding to choose. `lib/unicode/` is the canonical upstream
-library (mirrored byte-for-byte into `rivr/lib/unicode/` via `rivr/tests/unicode-copy.sh` and guarded by `lib/unicode/copy.h`).
+consoles, shells, libc and the tools of rivr. There is no locale and no other encoding to choose. `rivr/lib/unicode/` is the single shared
+Unicode library used by both `rivr` and `krnl`.
 
 - Never drop, replace or stop at bytes from 0x80 on. A filter for what a terminal or a log can show is `utf8::printable()`, not `c >= 32 && c < 127`.
 - The kernel passes names and text on as bytes. Only code that shows, edits, matches or converts text looks at characters.
-- `lib/unicode/utf8.h` has decoder, encoder, checks, order, UTF-16 and its offsets; `columns.h` counts columns; kernel and programs include
+- `rivr/lib/unicode/utf8.h` has decoder, encoder, checks, order, UTF-16 and its offsets; `columns.h` counts columns; kernel and programs include
   both as `abi/utf8.h`. Use them instead of further copies. In rivr it is `std.utf8`. Text that is not valid is cut in one way everywhere,
   that of the Encoding Standard: `utf8::Decoder`.
 - Count characters (`?` in a pattern, `${#v}`, `wc -m`) or columns (cursor, tables, line breaks), not bytes, unless the standard says bytes.
@@ -89,13 +89,13 @@ library (mirrored byte-for-byte into `rivr/lib/unicode/` via `rivr/tests/unicode
 - `lib/encoding` converts the encodings of the web and of files, UTF-16 and those of East Asia among them, for programs that must read
   them. `scripts/make-encodings.py` makes its tables from the files of the Encoding Standard (`make test-encoding`).
 - Where a font has no glyph, U+FFFD is shown in the columns of the character.
-- `lib/unicode/case.h` maps and folds capital and small letters, `normalize.h` makes the forms C, D, KC and KD, `segments.h` finds the ends of
+- `rivr/lib/unicode/case.h` maps and folds capital and small letters, `normalize.h` makes the forms C, D, KC and KD, `segments.h` finds the ends of
   words, sentences and lines. They need no memory and pass their output on. For programs with
   `std::string` there are `text.h` and, for international names of hosts, `host.h`.
-- `lib/unicode/bidi.h` has the order in which a line with right-to-left text is shown (`utf8::Paragraph`). Text is always kept as it is read;
+- `rivr/lib/unicode/bidi.h` has the order in which a line with right-to-left text is shown (`utf8::Paragraph`). Text is always kept as it is read;
   who draws it asks for the runs of each line, and turns glyphs round, not characters. `shaping.h` has the runs of one script and how
   Arabic letters join.
-- `lib/unicode/properties.h` has the properties of characters, `sets.h` finds them by name. `scripts/make-unicode.py` makes `lib/unicode/data/`
+- `rivr/lib/unicode/properties.h` has the properties of characters, `sets.h` finds them by name. `rivr/scripts/make-unicode.py` makes `rivr/lib/unicode/data/`
   from the files in ICU's source; nobody edits them by hand (`make test-unicode`).
 - Tables are generated: compositions by `scripts/make-utf8-compose.py`, fonts by `scripts/make-fonts.py`.
 - Tests: `make test-unicode UNICODE_SOURCE=icu/source` on the host, `scripts/test-utf8.py` in a guest. New tests of names and input include a name such as `Größe €`.

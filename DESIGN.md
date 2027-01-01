@@ -8,7 +8,7 @@ Persistent record of architectural decisions, hardware research findings, benchm
 
 - **No Redundant Backward-Compatibility Aliases / Legacy Shims**: `krnl` does not carry old-fashioned compatibility duplicates (such as legacy OSS `/dev/dsp` + `/dev/mixer`). Every subsystem exposes a single clean, modern, multi-device interface (e.g., ALSA-style `/dev/snd/pcmC<N>D0p`, `/dev/snd/controlC<N>`, `/dev/snd/seq`).
 - **No User-Space Tool Duplication**: Shared POSIX/network user-space tools (`mount`, `umount`, `ssh`, `cat`, `ls`, `tar`, etc.) live exclusively in `rivr/tests/tools/` and are enabled on `krnl` via the `rivr/lib/krnl/` runtime overlay (`std.net`, `std.sys`, `std.fs`, `std.io`).
-- **Native UTF-8 Throughout API & Codebase**: Every kernel ABI, IPC interface, path, filesystem, console, shell, libc, and Rivr tool uses UTF-8 natively with no locale switching, sharing `lib/unicode/` (`include/abi/utf8.h`, synced byte-for-byte into `rivr/lib/unicode/`). Foreign encodings (UTF-16, CP437, web/file encodings via `lib/encoding/`) are converted strictly at external boundaries (see `docs/coding-style.md`).
+- **Native UTF-8 Throughout API & Codebase**: Every kernel ABI, IPC interface, path, filesystem, console, shell, libc, and Rivr tool uses UTF-8 natively with no locale switching, sharing `rivr/lib/unicode/` (`include/abi/utf8.h`). Foreign encodings (UTF-16, CP437, web/file encodings via `lib/encoding/`) are converted strictly at external boundaries (see `docs/coding-style.md`).
 
 ---
 

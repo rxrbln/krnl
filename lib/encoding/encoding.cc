@@ -6,7 +6,7 @@
 #include "tables.h"
 
 #include "../../user/common/decompress.h"
-#include "../unicode/text.h"
+#include "../../rivr/lib/unicode/text.h"
 
 #include <algorithm>
 #include <cstring>
