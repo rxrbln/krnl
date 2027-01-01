@@ -1544,10 +1544,16 @@ Result raster(FbDev* display, const P::State& st, const P::Draw& draw) {
     const auto upload = tick();
     if (use_gp) texture_vertex.append(st, first, compiled.varying_count);
     else texture_vertex.ranges[pass.draws] = {};
-    if (!prepare_custom_pp(compiled, draw_write, use_gp, first, large ? addresses : nullptr)) return Result::kFailed;
+    if (!prepare_custom_pp(compiled, draw_write, use_gp, first, large ? addresses : nullptr)) {
+        reset_pass();
+        return Result::kFailed;
+    }
     upload_us += tick() - upload;
     if (join) {
-        if (!prior.vertices.append(pass.batch.vertices.data(), pass.batch.vertices.size())) return Result::kFailed;
+        if (!prior.vertices.append(pass.batch.vertices.data(), pass.batch.vertices.size())) {
+            reset_pass();
+            return Result::kFailed;
+        }
         pass.batch.vertices.swap(texture_vertex.vertices);
         pass.batch.extra.swap(texture_vertex.extra);
         pass.batch = static_cast<gpu::sw::RasterBatch&&>(prior);

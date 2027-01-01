@@ -89,7 +89,8 @@ struct Stream {
         };
         uint64_t off = 0;
         if (gpusrv_int::vram_take(&fb, span, 4096, off)) {
-            if (fb.scanout_address(off - fb.fb_bytes) && off - fb.fb_bytes < fb.scanout_count * span) {
+            if (off >= fb.fb_bytes && fb.scanout_address(off - fb.fb_bytes) &&
+                off - fb.fb_bytes < fb.scanout_count * span) {
                 spare = off;
                 add(0, off);
             } else gpusrv_int::vram_give(&fb, off, span);
@@ -217,6 +218,10 @@ struct Engine {
             !scratch.allocate(*ring, 256 * 1024 + 3 * 16384) ||
             !input.allocate(*ring, max_access_unit + 64)) return abi::kErrNoMem;
         wr(Mode, (1u << 20) | (3u << 16) | 1); // 2 MiB write mode, 128-bit DDR, AVC
+        struct ModeReset {
+            Engine* self;
+            ~ModeReset() { self->wr(Mode, 7); }
+        } mode_reset{this};
         wr(FormatOut, 4u << 4); // linear NV12
         wr(ChromaSize, size / 4);
         wr(Strides, (h.width / 2 << 16) | h.width);
@@ -254,7 +259,6 @@ struct Engine {
                 return abi::kErrIo;
             }
         }
-        wr(Mode, 7);
         stream.output[slot % Session::capacity] = stream.dpb[h.slot] = frame;
         ++stream.decoded;
         return 0;

@@ -500,6 +500,7 @@ bool color_sys_take(abi::IoRing& ring, fb::FbDev* dev, abi::Fmt2d fmt, uint32_t 
 }
 
 bool set_scanout(fb::FbDev* dev, uint64_t at, bool vsync) {
+    if (dev->pipe_finish_present && !dev->pipe_finish_present(dev)) return false;
     const uint32_t off = static_cast<uint32_t>(at);
     const bool ok = at < vram_total(dev) && dev->hw_set_scanout && dev->hw_set_scanout(dev, off, vsync); // no plane reads system pages
     if (ok) {

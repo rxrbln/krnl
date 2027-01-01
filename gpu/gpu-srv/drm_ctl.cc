@@ -178,6 +178,7 @@ void vram_rebase(fb::FbDev* dev, volatile uint32_t* old) {
 }
 
 bool set_mode(fb::FbDev* dev, uint32_t w, uint32_t h, uint32_t depth) {
+    if (dev->pipe_finish_present && !dev->pipe_finish_present(dev)) return false;
     if (!depth) depth = dev->depth();
     volatile uint32_t* const old = dev->pixels;
     if (!dev->hw_set_mode || !(dev->depths & fb::depth_bit(depth)) || !vram_mode_fits(dev, w, h, depth) ||

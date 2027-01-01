@@ -255,6 +255,7 @@ template <PipeFmt F, bool Blend> void rt_quad(const Rt& rt, uint8_t* px, uint32_
                 }
             }
             const pipe::Blend& b = rt.blend;
+            bool fast = false;
             if constexpr (kWord8<F>) {
                 if (b.eq_rgb == PipeBlendEq::kAdd && b.eq_a == PipeBlendEq::kAdd &&
                     b.dst_rgb == PipeBlendFactor::kOneMinusSrcAlpha && b.dst_a == PipeBlendFactor::kOneMinusSrcAlpha &&
@@ -267,10 +268,10 @@ template <PipeFmt F, bool Blend> void rt_quad(const Rt& rt, uint8_t* px, uint32_
                         for (int c = 0; c < 3; ++c) o[c] = o[c] * sa + d[c] * inv_a;
                     }
                     o[3] = (b.src_a == PipeBlendFactor::kOne ? sa : sa * sa) + d[3] * inv_a;
-                    goto blend_done;
+                    fast = true;
                 }
             }
-            {
+            if (!fast) {
                 VF v[4];
                 for (int c = 0; c < 4; ++c) {
                     const bool a = c == 3;
@@ -282,7 +283,6 @@ template <PipeFmt F, bool Blend> void rt_quad(const Rt& rt, uint8_t* px, uint32_
                 }
                 for (int c = 0; c < 4; ++c) o[c] = v[c];
             }
-            blend_done:;
         }
         if constexpr (kWord8<F>) {
             VU v = unorm(o[0], 255) << kR | unorm(o[1], 255) << 8 | unorm(o[2], 255) << kB | unorm(o[3], 255) << 24;

@@ -101,6 +101,8 @@ struct Overlay {
         m.write(de2::Mixer::kDoubleBuffer, 1);
         if (!m.idle() || m.read(de2::Mixer::kRoute) != 1 || (m.read(kAttr) & 1)) {
             failed = true;
+            m.restore_overlay = nullptr;
+            m.overlay_ctx = nullptr;
             usr::KlogLine(*m.ring).s("[sunxi-ve] UI restore latch timeout");
             return false;
         }
@@ -108,6 +110,8 @@ struct Overlay {
         scanning = direct = copied = 0;
         owner = none;
         surface = 0;
+        m.restore_overlay = nullptr;
+        m.overlay_ctx = nullptr;
         return true;
     }
 
@@ -175,6 +179,8 @@ struct Overlay {
             return abi::kErrIo;
         }
         // DE2 has latched this frame. Only now may VE recycle the last one.
+        m.restore_overlay = [](void* p) { return static_cast<Overlay*>(p)->restore(); };
+        m.overlay_ctx = this;
         scanning = address;
         return 0;
     }

@@ -1152,21 +1152,8 @@ bool compile_fragment(const S::Module& ir, CompiledFragment& out, bool compact,
             if (!ensure_general_reg(inst.src[0], creg, cswz)) return false;
             uint8_t treg = 0u, tswz = kSwzXyzw;
             if (!ensure_general_reg(inst.src[1], treg, tswz)) return false;
-            // For f operand, resolve directly if general reg else we can't clobber scratch0/1 if used
             uint8_t freg = 0u, fswz = kSwzXyzw;
-            if (inst.src[2].file == S::File::kInput && inst.src[2].index < ir.inputs.size()) {
-                freg = input_reg[inst.src[2].index];
-                fswz = convert_swz(inst.src[2].swizzle);
-            } else if (inst.src[2].file == S::File::kTemp) {
-                freg = get_temp_reg(inst.src[2].index);
-                if (freg == 0xFFu) return false;
-                fswz = convert_swz(inst.src[2].swizzle);
-            } else if (inst.src[2].file == S::File::kOutput && int(inst.src[2].index) == color0_out) {
-                freg = kRegFragColor;
-                fswz = convert_swz(inst.src[2].swizzle);
-            } else {
-                if (!ensure_general_reg(inst.src[2], freg, fswz)) return false;
-            }
+            if (!ensure_general_reg(inst.src[2], freg, fswz)) return false;
             for (uint8_t c = 0u; c < 4u; ++c) {
                 if (!((dmask >> c) & 1u)) continue;
                 Instruction ins{};
@@ -1177,11 +1164,7 @@ bool compile_fragment(const S::Module& ir, CompiledFragment& out, bool compact,
                 ins.float_acc.active = true;
                 ins.float_acc.op = AccOp::kSel;
                 ins.float_acc.arg0_src = uint8_t(treg * 4u + ((tswz >> (c * 2u)) & 3u));
-                ins.float_acc.arg0_abs = inst.src[1].abs;
-                ins.float_acc.arg0_neg = inst.src[1].neg;
                 ins.float_acc.arg1_src = uint8_t(freg * 4u + ((fswz >> (c * 2u)) & 3u));
-                ins.float_acc.arg1_abs = inst.src[2].abs;
-                ins.float_acc.arg1_neg = inst.src[2].neg;
                 ins.float_acc.dest = uint8_t(dreg * 4u + c);
                 ins.float_acc.output_en = true;
                 ins.float_acc.outmod = omod;

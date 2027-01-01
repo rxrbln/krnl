@@ -327,8 +327,13 @@ static Result show_tiles(FbDev* display, uintptr_t start, uint32_t pitch, const 
             cmd.post = post && frames.active() && spare.table_pa;
             const bool ok = cmd.run(r.w, r.h, false, false, 0, cmd.post ? &jobs : nullptr);
             device.present_us += usr::clock_us(*device.io) - t0;
-            if (ok && jobs.pending_pp)
-                return post_pixels(display, jobs, true, t.surface.mem, {}) ? Result::kSubmitted : Result::kFailed;
+            if (ok && jobs.pending_pp) {
+                if (post_pixels(display, jobs, true, t.surface.mem, {})) return Result::kSubmitted;
+                frame_map.unmap(FrameMap::kDisplayVa, unsigned(bytes));
+                display->hw_info = "mali400-present-failed";
+                device.ready = false;
+                return Result::kFailed;
+            }
             frame_map.unmap(FrameMap::kDisplayVa, unsigned(bytes));
             if (!ok) {
                 display->hw_info = "mali400-present-failed";
