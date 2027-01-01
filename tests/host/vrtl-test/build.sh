@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the host Linux userspace tests & DOS JIT benchmark -> objs/host/bin/vrtl_{jit_test,video_test,dos_bench}
+# Builds the host vrtl tests and DOS JIT benchmark in objs/host/bin/
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 #
@@ -34,6 +34,7 @@ done
 for f in opl3 midi_synth sf2_synth plugin; do
     SRC="$SRC snd/synth/$f.cc"
 done
+$CXX $FLAGS -std=c++20 -O2 -Wall -Wextra -Iuser/vrtl tests/host/vrtl-test/fnt_test.cc -o objs/host/bin/vrtl_fnt_test$BITS || exit 1
 PIDS=
 for t in jit_test video_test dos_bench; do
     OUT=objs/host/bin/vrtl_${t}$BITS

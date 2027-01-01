@@ -526,6 +526,7 @@ uint32_t Win::mm_wave_write(Machine&, abi::x86::VmRegs& r) {
 
 void Win::wave_done() {
     const uint32_t h = _wave_queue.front().header;
+    _media.wave_done(h);
     _wave_queue.erase(_wave_queue.begin());
     wr32(h + 16, (rd32(h + 16) & ~16u) | 1);
 }
@@ -567,6 +568,7 @@ uint32_t Win::mm_wave_restart(Machine&, abi::x86::VmRegs& r) {
 }
 
 void Win::mix_wave(int32_t* dst, uint32_t frames) {
+    _media.mix(*this, dst, frames);
     if (_wave_paused) return;
     for (uint32_t i = 0; i < frames && !_wave_queue.empty(); ++i) {
         const auto& w = _wave_queue.front();
@@ -578,6 +580,7 @@ void Win::mix_wave(int32_t* dst, uint32_t frames) {
             dst[2*i] += sample(addr);
             dst[2*i+1] += sample(addr + (_wave_channels - 1) * _wave_bytes);
         }
+        _media.advance_wave((_wave_pos % 44100 + _wave_rate) / 44100);
         _wave_pos += _wave_rate;
         while (!_wave_queue.empty() && _wave_pos / 44100 >= _wave_queue.front().frames) {
             _wave_pos -= uint64_t{44100} * _wave_queue.front().frames;

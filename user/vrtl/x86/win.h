@@ -6,6 +6,9 @@
 
 #include "../console.h"
 #include "../sound_out.h"
+#include "cd_image.h"
+#include "win_media.h"
+#include "win_avi.h"
 #include "machine.h"
 #include "window.h"
 
@@ -21,6 +24,8 @@ struct stat;
 
 namespace vrtl {
 
+struct Win16Face;
+
 class Win final : public Firmware {
 public:
     Win(Vm& vm, Console& console, bool allow_window = true, bool allow_sound = true);
@@ -33,6 +38,7 @@ public:
 
     bool start(Machine& machine, const char* path, int argc, char* const* argv, uint32_t tsc_max_mhz = 0);
     void add_drive(char letter, const char* host_path, bool is_cdrom = false, bool read_only = false);
+    void set_launcher(const char* path) { if (path && *path) _launcher = path; }
     int exit_code() const { return _exit_code; }
 
     // Firmware overrides (uses flat 32-bit user-mode arena + FS TEB + INT 0x80 API thunks)
@@ -151,6 +157,7 @@ public:
     enum class HandleKind : uint8_t {
         kNone = 0, kFile, kLegacyDevice, kMapping, kEvent, kMutex, kSemaphore, kFind, kRegKey,
         kWindow, kDc, kBitmap, kFont, kBrush, kPen, kResource, kRegion, kPalette, kThread,
+        kIcon, kCursor,
         kMmio,
         kSocket,
         kDDraw, kDSurface, kDPalette, kDClipper, kD3DLegacy, kD3D7, kD3DDevice7, kD3DVertexBuf7, kGlContext, kDSound, kDSBuffer, kDInput, kDIDevice,
@@ -211,6 +218,12 @@ public:
         uint32_t parent = 0;
         uint32_t ctrl_id = 0;
         uint32_t hinstance = 0;
+        uint16_t win16_menu = 0, win16_system_menu = 0;
+        int menu_height() const { return win16_menu ? (h < 22 ? h : 22) : 0; }
+        struct ScrollBar {
+            int16_t min = 0, max = 100, pos = 0;
+            bool shown = false;
+        } scroll[3];
         uint16_t edit_font = 0;
         uint16_t edit_limit = 32767;
         uint8_t  extra[64]{};
@@ -219,6 +232,7 @@ public:
         uint32_t underlay_x = 0, underlay_y = 0;
         int32_t restore_x = 0, restore_y = 0, restore_w = 0, restore_h = 0;
         std::vector<uint32_t> children;
+        std::vector<std::string> list_items;
     };
     struct DDrawSurface {
         uint32_t com_va = 0;
@@ -269,6 +283,8 @@ public:
         uint32_t ref_count = 1;
     };
     struct GdiBitmap {
+        std::unique_ptr<MovieOverlay> movie_overlay;
+        uint32_t movie_width = 0, movie_height = 0; // decompression target before clipping to WinG storage
         uint32_t bits_va = 0;
         uint32_t width = 0, height = 0, bpp = 8, pitch = 0;
         bool     top_down = false;
@@ -288,6 +304,8 @@ public:
         uint32_t bk_mode = 2u;             // OPAQUE=2, TRANSPARENT=1
         uint32_t font_h = 0u;              // selected HFONT for kDc
         uint32_t text_align = 0;
+        uint16_t palette_h = 0x800f; // DEFAULT_PALETTE
+        std::vector<uint32_t> palette_entries; // flags and RGB
         uint32_t brush_h = 0x80000000u;    // WHITE_BRUSH (Win32 default)
         uint32_t pen_h = 0x80000007u;      // BLACK_PEN (Win32 default)
         int32_t  cur_x = 0, cur_y = 0;     // current pen position for kDc
@@ -297,6 +315,7 @@ public:
         uint32_t key_sequence = 0;
         bool flag0 = false, flag1 = false;
         std::string str0;
+        std::shared_ptr<Win16Face> font_face;
         bool mmio_owned = false;
         std::unique_ptr<FindState> find;
         std::unique_ptr<WinWnd> wnd;
@@ -361,6 +380,7 @@ public:
 
     // Sandboxed drive-relative filesystem helpers (win_pe.cc)
     struct ResolvedPath {
+        const CdImage* image = nullptr;
         int root_fd = -1;
         char drive = 'C';
         std::string root_path;
@@ -372,6 +392,7 @@ public:
     int  open_dir_nofollow(const ResolvedPath& rp, size_t count, std::string* resolved_path = nullptr) const;
     int  win_open(const std::string& win_path, int flags, uint32_t mode, bool write_intent,
                   bool* out_ro = nullptr, bool* out_is_dir = nullptr) const;
+    bool win_read_file(const std::string& win_path, std::vector<uint8_t>& bytes, size_t max_bytes) const;
     bool win_stat(const std::string& win_path, struct stat& st, bool* out_ro = nullptr) const;
     bool win_unlink(const std::string& win_path, bool* out_ro = nullptr) const;
     bool win_mkdir(const std::string& win_path, uint32_t* out_err = nullptr) const;
@@ -1373,24 +1394,36 @@ private:
     uint64_t _start_ns = 0;
 
     std::string _exe_dir;
-    std::string _exe_path;
+    std::string _exe_path, _launcher, _win16_program;
+    std::vector<int> _win16_children;
     std::string _cwd;
     std::string _win_cwd = "C:\\";
     char _cur_drive = 'C';
     int _exe_dir_fd = -1;
     struct DriveMap {
+        CdImage image;
         std::string host_dir;
         int dir_fd = -1;
         bool cdrom = false;
         bool read_only = false;
     };
     DriveMap _drives[26]{};
+    const CdImage* cd_image() const;
+    CdAudio _cd_audio;
+    friend class WinMedia;
+    friend class WinAvi;
+    WinAvi _avi;
+    WinMedia _media;
+    void present_movie(uint16_t hwnd, const uint32_t* pixels, unsigned w, unsigned h,
+                       int x, int y, int dw, int dh);
     struct Win16Seg {
         uint16_t sel = 0;
         uint32_t base = 0;
         uint32_t limit = 0;
         uint16_t attrib = 0;
         uint32_t global_size = 0;
+        uint16_t page_locks = 0, number = 0;
+        uint16_t owner = 0;
         uint16_t locks = 0;
     };
     bool win16_load_segments(const std::vector<uint8_t>& img, uint32_t ne, std::vector<uint16_t>& sels,
@@ -1410,7 +1443,39 @@ private:
         uint32_t size = 0;
         uint16_t sel = 0;
     };
+    struct Win16FontEnum {
+        uint32_t proc = 0, param = 0;
+        struct Item { std::string family; unsigned style, height; };
+        std::vector<Item> names;
+        size_t next = 0;
+    };
+    std::unordered_map<std::string, std::vector<std::shared_ptr<Win16Face>>> _win16_fonts;
+    struct Win16MenuRun {
+        uint16_t root = 0, menu = 0, owner = 0, pos = 0, flags = 0;
+        int x = 0, y = 0, depth = 0, phase = 0;
+        size_t index = 0;
+        uint32_t data = 0, bits = 0, area = 0, remaining = 2 * 1024 * 1024;
+        uint16_t dc = 0, bmp = 0;
+        bool bar = false;
+    };
+    struct Win16FileDialog {
+        struct Control {
+            uint16_t id, hwnd;
+            uint32_t style;
+            std::string cls, label;
+        };
+        uint32_t ofn = 0, hook = 0;
+        uint16_t hwnd = 0, last = 0, command = 0;
+        bool save = false, accepted = false, ended = false;
+        std::string title, dir, spec;
+        std::vector<Control> controls;
+    };
     struct Win16CbFrame {
+        std::shared_ptr<Win16FileDialog> file_dialog;
+        std::shared_ptr<Win16MenuRun> menu;
+        std::shared_ptr<Win16FontEnum> fonts;
+        std::vector<uint16_t> enum_windows;
+        uint32_t enum_proc = 0, enum_param = 0;
         bool mm_timer = false;
         uint16_t destroy_hwnd = 0;
         abi::x86::VmSeg saved_cs{}, saved_ss{}, saved_ds{}, saved_es{};
@@ -1428,11 +1493,34 @@ private:
     uint16_t win16_alloc_seg(uint32_t base, uint32_t limit, bool code);
     bool win16_lookup_seg(uint16_t sel, abi::x86::VmSeg& out) const;
     uint16_t win16_emit_thunk(const std::string& mod, uint16_t ord, uint16_t arg_bytes, bool is_cdecl);
-    void win16_invoke_wndproc(abi::x86::VmRegs& regs, uint32_t farproc, uint16_t hwnd, uint16_t msg, uint16_t wp, uint32_t lp, bool preserve_ret = false, const MmTimer* timer = nullptr);
+    void win16_invoke_wndproc(abi::x86::VmRegs& regs, uint32_t farproc, uint16_t hwnd, uint16_t msg, uint16_t wp, uint32_t lp, bool preserve_ret = false, const MmTimer* timer = nullptr, std::shared_ptr<Win16FontEnum> fonts = {}, bool enum_window = false);
     bool win16_callback_return(Machine& machine, abi::x86::VmRegs& regs);
+    struct Win16MenuItem {
+        uint16_t flags, id;
+        std::string text;
+        uint32_t data = 0;
+        uint16_t width = 0, height = 0;
+        std::vector<uint32_t> pixels[2]{};
+        void blit(uint32_t* dst, int stride, int w, int h, bool selected) const;
+    };
+    using Win16Menu = std::vector<Win16MenuItem>;
+    std::unordered_map<uint16_t, Win16Menu> _win16_menus;
+    uint16_t win16_new_menu();
+    void win16_destroy_menu(uint16_t menu);
+    void win16_release_window(uint16_t hwnd);
+    uint16_t win16_menu_api(Machine&, abi::x86::VmRegs&, uint16_t ord, uint32_t args);
+    uint16_t win16_continue_menu(Machine&, abi::x86::VmRegs&, std::shared_ptr<Win16MenuRun>);
+    bool win16_menu_bar(Machine&, abi::x86::VmRegs&, uint16_t hwnd, bool click = false, int mx = 0, int my = 0, bool ready = false);
+    int win16_choose(Machine&, const Win16Menu&, int x, int y, const std::string& title = {},
+                     const std::string& message = {}, int selected = 0);
+    uint32_t _win16_dialog_error = 0;
+    bool win16_file_template(Win16FileDialog& d, uint32_t p);
+    bool win16_run_picker(Machine& machine, Win16FileDialog& d);
+    bool win16_file_dialog(Machine& machine, abi::x86::VmRegs& regs, std::shared_ptr<Win16FileDialog> d, uint16_t reply = 0);
     bool win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_id);
 
     bool _win16 = false;
+    bool _win16_full_segments = true;
     uint16_t _win16_width = 640, _win16_height = 480;
     uint16_t _win16_next_slot = 8u;
     uint32_t _win16_gdt_va = 0;
@@ -1442,6 +1530,31 @@ private:
     uint16_t _win16_dgroup_sel = 0;
     uint32_t _win16_dgroup_va = 0;
     uint16_t _win16_psp_sel = 0;
+    struct LocalBlock {
+        uint32_t start, end;
+        uint16_t handle, locks;
+    };
+    struct LocalHeap {
+        uint32_t first = 0, end = 0;
+        std::vector<LocalBlock> blocks;
+    };
+    std::unordered_map<uint16_t, LocalHeap> _win16_heaps;
+    std::unordered_map<uint16_t, uint16_t> _win16_usage, _win16_periods;
+    std::unordered_map<std::string, uint16_t> _win16_messages;
+    std::unordered_map<uint32_t, uint32_t> _win16_instances;
+    uint16_t _win16_events = 1; // newly created task starts runnable
+    uint32_t _win16_idt = 0, _win16_fp_default[2]{};
+    uint16_t _win16_error_mode = 0, _win16_queue_limit = 4096;
+    struct Caret {
+        uint16_t hwnd = 0, bitmap = 0;
+        int x = 0, y = 0, width = 1, height = 1, show = -1;
+        bool drawn = false;
+    } _win16_caret;
+    uint32_t _win16_blink = 530, _win16_next_blink = 0, _win16_cursor_window = 0;
+    bool _win16_cursor_set = false, _win16_cursor_explicit = false;
+    void win16_update_cursor();
+    void win16_toggle_caret();
+    void win16_enum_window(abi::x86::VmRegs&, uint32_t, uint32_t, std::vector<uint16_t>);
     uint16_t _win16_stack_sz = 0x2000u;
     uint32_t _win16_def_wndproc = 0;
     uint16_t _win16_capture_hwnd = 0;
@@ -1450,7 +1563,7 @@ private:
     std::vector<Win16Thunk> _win16_thunks;
     std::vector<Win16CbFrame> _win16_cb_frames;
     std::unordered_map<std::string, uint16_t> _win16_thunk_off;
-    std::unordered_map<std::string, std::string> _win16_ini;
+    bool win16_write_profile(uint32_t section, uint32_t name, uint32_t value, uint32_t file);
 
     uint32_t _cmdline_va = 0;
     uint32_t _crt_rand_seed = 1u;
@@ -1499,6 +1612,14 @@ private:
     uint32_t _next_tid = 1002u;
     uint32_t _api_slice_ticks = 0;
     std::vector<DialogState> _dlg_stack;
+    uint16_t _win16_stock_bitmap = 0;
+    uint16_t _win16_cursor = 0, _win16_realized = 0;
+    int32_t _win16_cursor_count = 0;
+    // Indexed source pixels on the RGB desktop, only for a PC_RESERVED palette.
+    std::vector<uint16_t> _win16_indices;
+    uint32_t _win16_index_width = 0;
+    uint32_t _win16_initial_rgb[256]{};
+    bool _win16_animated = false;
     uint32_t _gdi_palette[256]{};
     bool _gdi_palette_realized = false;
 
@@ -1533,7 +1654,7 @@ private:
     uint32_t _wave_rate = 0, _wave_channels = 0, _wave_bytes = 0;
     uint64_t _wave_pos = 0;
     bool _wave_paused = false;
-    bool mixer_active() const { return _dsb_playing_count || (!_wave_paused && !_wave_queue.empty()); }
+    bool mixer_active() const { return _media.active(*this) || _dsb_playing_count || (!_wave_paused && !_wave_queue.empty()); }
     void wave_done();
     void mix_wave(int32_t*, uint32_t);
     uint32_t mm_wave_open(Machine&, abi::x86::VmRegs&);

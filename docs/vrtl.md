@@ -193,6 +193,81 @@ hardware breakpoints and single steps in the guest (its debug registers are not 
 window that booting.rst asks for with more than 32 GiB of memory. Tested in QEMU (TCG) only, with `-cpu cortex-a57`
 and `max`.
 
+## Windows CD-ROM and Win16 multimedia
+
+Run the installed executable from its writable directory. The first
+`--cdrom` is drive D. Use the CUE file for mixed-mode discs and leave
+the referenced BIN files beside it. A directory or a data-only ISO
+provides files but has no audio tracks.
+
+```sh
+vrtl -m 128 --screen window --cdrom /media/game/disc.cue GAME.EXE
+```
+
+By default, Win16 GlobalAlloc reserves a full 64 KiB segment for
+each small allocation and zeroes the unused space. This keeps wrapped
+16-bit offsets within the segment. GlobalSize still returns the
+requested size. Set
+`VRTL_WIN16_FULL_SEGMENTS=0` to conserve guest RAM and enforce the
+requested segment limit. See `tests/vrtl/winglobal.asm` for a
+standalone regression test.
+
+In windowed mode, Win16 GetOpenFileName lists matching files in
+the requested directory. Applications can filter for saved games,
+maps or scenarios using filename patterns. Double-click
+a file or select it and choose Open. The arrow keys, Page Up, Page Down,
+Enter and Escape also work. The picker supports one file at a time.
+Press Enter or double-click a folder, parent entry or drive to navigate.
+GetSaveFileName adds the default extension and asks before replacing an
+existing file. Open and Save support Win16 hooks and packed templates.
+The fixed layout shows template captions and up to three extra labels or
+buttons. Private profiles persist in the guest directory.
+
+WinExec launches NE, PE32 and DOS MZ programs with the current vrtl
+executable when invoked by path. Each program runs in a separate process.
+WaitEvent services input and timers in the current task. The final
+FreeLibrary releases the module's selectors, resources and exports.
+TOOLHELP enumerates modules and walks BP-linked stack frames. Hardware
+Win16 guests can register an x87 interrupt handler through WIN87EM.
+
+Win16 menu bars reserve client space. Popup menus call the owner to
+initialize, measure and draw items. Submenus open sequentially. Stock
+and resource cursors use the window manager's 32 by 32 monochrome
+cursor protocol. An older wm-srv keeps its own pointer. Carets support
+bitmap masks and a configurable blink interval.
+
+CreateDC supports display and in-memory Letter printer pages at 96 dpi.
+There is no physical print spooler. The font loader accepts TrueType
+and Windows 2.x/3.x monochrome FNT files, including NE FON libraries.
+Palette animation tracks indexed transfers on the RGB display. It skips
+pixels that have since changed color.
+
+Assemble `tests/vrtl/winapi.asm`, `tests/vrtl/winkernel.asm` and
+`tests/vrtl/winpicker.asm` using `nasm -f bin` and run each with
+`vrtl --screen none` in a writable scratch directory. Use WKERNEL.EXE
+as the kernel test filename because it reloads its own NE image. Run
+it with hardware virtualization to check the x87 interrupt handler.
+The API test writes W16TEST.BIN and W16TEST.INI. The tests return zero
+on success. The host test `vrtl_fnt_test` checks bitmap font parsing.
+
+Windows and DOS share ISO-9660 reads and CD audio playback. Win16
+programs can enumerate drives with DlgDirList and access CD audio
+through MMSYSTEM. The Win16 layer also handles PCM WAV files and
+Indeo 4 (IV41) AVI movies with optional unsigned 8-bit PCM. Both
+MCI playback and direct AVIFile/Video for Windows decoding are
+supported for these movies. For indexed WinG playback at native size,
+the decoder also supports single-tile IV41 transparency masks.
+Other AVI codecs are unsupported.
+The adapted FFmpeg sources and their license are in
+`user/vrtl/x86/iv41/`.
+
+Run `tests/host/vrtl-test/build.sh` to build `vrtl_cd_test` and
+`vrtl_avi_test` under `objs/host/bin/`. The AVI test also accepts
+paths to IV41 clips. For the Win16 integration test, assemble
+`tests/vrtl/winmedia.asm` with NASM and follow the media layout
+described in its header. The test uses `--sound none` to exercise
+playback without audible output.
+
 ## Win32 timestamp counter
 
 On VT-x and SVM, `--tsc-max-mhz auto` keeps the Win32 timestamp counter within the

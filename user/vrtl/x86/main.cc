@@ -82,7 +82,7 @@ int usage(FILE* to) {
           "      --ems MIB                   expanded memory (8), 0: none\n"
           "      --dpmi auto|on|off          DPMI 1.0 host (auto)\n"
           "  -D, --drive LETTER=DIR[,ro]     map an extra DOS drive letter\n"
-          "      --cdrom ISO_CUE_OR_DIR      mount a CD-ROM ISO/CUE image or directory with MSCDEX\n"
+          "      --cdrom ISO_CUE_OR_DIR      mount an ISO/CUE image or directory for DOS or Windows\n"
           "      --cycles N                  throttle DOS CPU to N instructions/ms (0: full speed)\n"
           "      --tsc-max-mhz auto|N        limit Win32 timestamp rate (VT-x/SVM, 0: native)\n"
           "      --mhz N                     throttle DOS CPU to roughly N MHz (0: full speed)\n",
@@ -457,6 +457,7 @@ extern "C" int main(int argc, char** argv) {
             if (!(has_hw ? vm.create(win_bytes, hw_user32, 0) : vm.create_software(win_bytes, true))) return 1;
             PciBus none;
             Win win(vm, console, window, spec.sound);
+            win.set_launcher(argv[0]);
             for (const char* drv : drives) {
                 if (!drv[0] || drv[1] != '=' || !drv[2]) return bad_option("drive", drv), 2;
                 std::string path(drv + 2);

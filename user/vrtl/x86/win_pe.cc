@@ -97,10 +97,36 @@ void Win::add_drive(char letter, const char* host_path, bool is_cdrom, bool read
         ::close(dm.dir_fd);
         dm.dir_fd = -1;
     }
+    dm.image.reset();
+    struct stat st{};
+    if (is_cdrom && ::stat(dir.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+        if (!dm.image.mount(dir.c_str())) {
+            fprintf(stderr, "vrtl: cannot mount CD image %s\n", dir.c_str());
+            dm.host_dir.clear();
+            return;
+        }
+    } else {
+        dm.dir_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    }
     dm.host_dir = dir;
-    dm.dir_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     dm.cdrom = is_cdrom;
     dm.read_only = read_only || is_cdrom;
+}
+
+const CdImage* Win::cd_image() const {
+    for (const auto& d : _drives)
+        for (const auto& track : d.image.tracks)
+            if (track.audio && track.length_lba) return &d.image;
+    return nullptr;
+}
+
+static std::string cd_path(const std::vector<std::string>& comps) {
+    std::string path;
+    for (const auto& comp : comps) {
+        path += '\\';
+        path += comp;
+    }
+    return path.empty() ? "\\" : path;
 }
 
 Win::ResolvedPath Win::resolve_win_path(const std::string& win_path) const {
@@ -130,6 +156,7 @@ Win::ResolvedPath Win::resolve_win_path(const std::string& win_path) const {
     if (d < 0 || d >= 26) return rp;
     if (!_drives[d].host_dir.empty()) {
         rp.root_fd = _drives[d].dir_fd;
+        if (_drives[d].image.iso_fd >= 0) rp.image = &_drives[d].image;
         rp.root_path = _drives[d].host_dir;
         rp.read_only = _drives[d].read_only || _drives[d].cdrom;
     } else if (drive == 'C' && _exe_dir_fd >= 0) {
@@ -139,7 +166,7 @@ Win::ResolvedPath Win::resolve_win_path(const std::string& win_path) const {
     } else {
         return rp;
     }
-    if (rp.root_fd < 0) return rp;
+    if (rp.root_fd < 0 && !rp.image) return rp;
     rp.drive = drive;
 
     // Seed relative paths with guest CWD components on the current drive
@@ -228,6 +255,12 @@ int Win::win_open(const std::string& win_path, int flags, uint32_t mode, bool wr
     if (!rp.valid || rp.comps.empty()) return -1;
     if (out_ro) *out_ro = rp.read_only;
     if (write_intent && rp.read_only) return -1;
+    if (rp.image) {
+        CdImage::Entry file;
+        if (!rp.image->lookup(cd_path(rp.comps), file)) return -1;
+        if (out_is_dir) *out_is_dir = file.dir;
+        return rp.image->open_file(file);
+    }
 
     std::string parent_path;
     const int dir_fd = open_dir_nofollow(rp, rp.comps.size() - 1u, &parent_path);
@@ -276,11 +309,46 @@ int Win::win_open(const std::string& win_path, int flags, uint32_t mode, bool wr
     return fd;
 }
 
+bool Win::win_read_file(const std::string& win_path, std::vector<uint8_t>& bytes, size_t max_bytes) const {
+    const ResolvedPath rp = resolve_win_path(win_path);
+    if (!rp.valid) return false;
+    if (rp.image) {
+        CdImage::Entry file;
+        if (!rp.image->lookup(cd_path(rp.comps), file) || file.dir || file.size > max_bytes) return false;
+        bytes.reserve(file.size);
+        return rp.image->read_file(file, bytes);
+    }
+    const int fd = win_open(win_path, O_RDONLY, 0, false);
+    if (fd < 0) return false;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < 0 || static_cast<uint64_t>(st.st_size) > max_bytes) {
+        close(fd);
+        return false;
+    }
+    bytes.resize(st.st_size);
+    size_t done = 0;
+    while (done < bytes.size()) {
+        const ssize_t n = pread(fd, bytes.data() + done, bytes.size() - done, done);
+        if (n <= 0) break;
+        done += n;
+    }
+    close(fd);
+    return done == bytes.size();
+}
+
 bool Win::win_stat(const std::string& win_path, struct stat& st, bool* out_ro) const {
     if (out_ro) *out_ro = false;
     const ResolvedPath rp = resolve_win_path(win_path);
     if (!rp.valid) return false;
     if (out_ro) *out_ro = rp.read_only;
+    if (rp.image) {
+        CdImage::Entry file;
+        if (!rp.image->lookup(cd_path(rp.comps), file)) return false;
+        st = {};
+        st.st_mode = file.dir ? S_IFDIR | 0555 : S_IFREG | 0444;
+        st.st_size = file.size;
+        return true;
+    }
     if (rp.comps.empty()) return ::fstat(rp.root_fd, &st) == 0;
 
     std::string parent_path;
@@ -480,6 +548,23 @@ bool Win::win_find_entries(const std::string& dir_win, const std::string& patter
     const ResolvedPath rp = resolve_win_path(dir_win.empty() ? _win_cwd : dir_win);
     if (!rp.valid) return false;
 
+    if (rp.image) {
+        CdImage::Entry dir;
+        std::vector<CdImage::Entry> entries;
+        if (!rp.image->lookup(cd_path(rp.comps), dir) || !rp.image->list(dir, entries)) return false;
+        out.entries.clear();
+        out.pos = 0;
+        for (const auto& entry : entries) {
+            if (!wildcard_match(pattern.c_str(), entry.name.c_str())) continue;
+            FindEntry fe;
+            fe.name = entry.name;
+            fe.attrs = entry.dir ? 0x11u : 0x21u;
+            fe.size = entry.dir ? 0u : entry.size;
+            out.entries.push_back(std::move(fe));
+        }
+        return !out.entries.empty();
+    }
+
     std::string resolved_dir;
     const int dir_fd = open_dir_nofollow(rp, rp.comps.size(), &resolved_dir);
     if (dir_fd < 0) return false;
@@ -525,7 +610,7 @@ bool Win::win_find_entries(const std::string& dir_win, const std::string& patter
 
 std::string Win::translate_path(const std::string& win_path) const {
     const ResolvedPath rp = resolve_win_path(win_path);
-    if (!rp.valid) return {};
+    if (!rp.valid || rp.image) return {};
     if (rp.comps.empty()) return rp.root_path;
 
     std::string parent_path;
