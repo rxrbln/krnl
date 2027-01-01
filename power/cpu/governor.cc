@@ -16,9 +16,14 @@ bool LoadMeter::sample(uint64_t busy, uint64_t idle, uint64_t brief, uint8_t pre
     busy += wait;
     idle = idle > wait ? idle - wait : 0;
     if (busy < busy_at_ || idle < idle_at_) *this = {};
-    const bool baseline = busy_at_ || idle_at_;
+    if (!baseline_) {
+        busy_at_ = busy, idle_at_ = idle;
+        busy_ = total_ = 0;
+        baseline_ = true;
+        return false;
+    }
     sample(busy, idle);
-    return baseline && total_;
+    return total_ != 0;
 }
 
 void LoadMeter::judge(uint32_t speed, uint32_t highest, uint8_t preference) {

@@ -34,6 +34,7 @@ public:
 private:
     uint64_t busy_at_ = 0, idle_at_ = 0, busy_ = 0, total_ = 0;
     uint32_t need_ = 0;
+    bool baseline_ = false;
 };
 
 // Busy share in percent that a preference between 0 (performance) and 255 (saving) aims at.

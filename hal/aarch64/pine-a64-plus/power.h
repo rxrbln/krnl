@@ -96,6 +96,7 @@ inline bool set_pll(unsigned mhz) {
         (0x90000031u | ((frequency / 48u - 1) << 8))) return false;
     // Run from the oscillator while the PLL is unlocked. Keep AXI /3 and ATB /2.
     reg(clk) = (config & ~0x30000u) | 0x10000u;
+    (void)reg(clk);
     asm volatile("dsb sy; isb" ::: "memory");
     reg(pll) = 0x80000031u | ((mhz / 48u - 1) << 8);
     const uint64_t start = counter(), ms = hz / 1000;

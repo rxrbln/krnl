@@ -1522,8 +1522,10 @@ void timer_to_timespec(uint64_t t, uint64_t* out_sec, uint32_t* out_nsec);
 uint64_t idle_time(const PerCpu& pc, uint64_t now);
 // Same cumulative counters for the HAL and /proc/cpuidle. Kernel lock held.
 inline hal::CpuTimes cpu_times(const PerCpu& pc, uint64_t now) {
+    const uint64_t elapsed = now > g_clock_start ? now - g_clock_start : 0;
     const uint64_t idle = idle_time(pc, now);
-    return {timer_to_us(now - g_clock_start - idle), timer_to_us(idle), timer_to_us(pc.idle_brief)};
+    const uint64_t busy = elapsed > idle ? elapsed - idle : 0;
+    return {timer_to_us(busy), timer_to_us(idle), timer_to_us(pc.idle_brief)};
 }
 void note_idle_since(PerCpu& pc, uint64_t at);
 void set_timer(PerCpu& pc, uint64_t at);

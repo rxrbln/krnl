@@ -284,8 +284,7 @@ void FirmwarePerf::step(const usr::Vec<char>& times) {
         if (!c) return;
         Domain& d = domains_[c->group];
         if (autonomous(d) || d.dead()) return;
-        c->load.sample(busy, idle, brief, preference_);
-        judge(*c, d);
+        if (c->load.sample(busy, idle, brief, preference_)) judge(*c, d);
         if (c->load.needed() > d.want) d.want = c->load.needed();
     });
     apply();
