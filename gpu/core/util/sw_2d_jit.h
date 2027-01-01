@@ -42,6 +42,7 @@ struct SpanArgs {
     uint32_t bg_color; // premultiplied ARGB8888 (text bg when kFlagTextBg is set)
     uint32_t n;        // pixel count
     uint32_t src_x0;   // starting pixel index for 1bpp 1:1 source
+    uint16_t color16[4], bg16[4]; // premultiplied RGBA for 10-bit destinations
     uint32_t msk_x0;   // starting pixel index for 1bpp 1:1 mask
 };
 

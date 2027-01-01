@@ -42,6 +42,9 @@ struct Builder {
     IRFunc* f;
     Block* bb;
     bool big_endian;
+    // Fifteen bits preserve 10-bit colour through blending. Even the
+    // sum of two full products plus rounding fits a 32-bit word.
+    int unit = 255;
 
     ::Inst* add(::Inst* i) {
         bb->insts.push(i);
@@ -107,13 +110,14 @@ struct Builder {
         e->preds.push(bb);
     }
 
-    // Exact round(x / 255) for 0 <= x <= 65025: t = x + 128; (t + (t >> 8)) >> 8.
-    ::Inst* div255(::Inst* x) {
+    // Round a product back to the working channel range.
+    ::Inst* normalize(::Inst* x) {
+        if (unit != 255) return op2(::Op::DivU, op2(::Op::Add, x, c(unit / 2)), c(unit));
         ::Inst* t = op2(::Op::Add, x, c(128));
         ::Inst* s = op2(::Op::Add, t, op2(::Op::ShrL, t, c(8)));
         return op2(::Op::ShrL, s, c(8));
     }
-    ::Inst* mul255(::Inst* a, ::Inst* b) { return div255(op2(::Op::Mul, a, b)); }
+    ::Inst* modulate(::Inst* a, ::Inst* b) { return normalize(op2(::Op::Mul, a, b)); }
 
     ::Inst* loadPixel(::Inst* row, ::Inst* x, const Fmt2dInfo& f) {
         if (f.bpp == 1) {
@@ -157,6 +161,10 @@ struct Builder {
         if (ch.bits == 0) return c(absent);
         ::Inst* v = ch.shift ? op2(::Op::ShrL, px, c(ch.shift)) : px;
         v = op2(::Op::And, v, c((1ll << ch.bits) - 1));
+        if (unit != 255) {
+            const int max = (1 << ch.bits) - 1;
+            return op2(::Op::DivU, op2(::Op::Add, op2(::Op::Mul, v, c(unit)), c(max / 2)), c(max));
+        }
         switch (ch.bits) {
         case 8: return v;
         case 5: return op2(::Op::Or, op2(::Op::Shl, v, c(3)), op2(::Op::ShrL, v, c(2)));
@@ -175,16 +183,20 @@ struct Builder {
 
     ::Inst* packChan(::Inst* v, Chan2d ch) {
         if (ch.bits == 0) return c(0);
+        if (unit != 255) {
+            ::Inst* out = normalize(op2(::Op::Mul, v, c((1 << ch.bits) - 1)));
+            return ch.shift ? op2(::Op::Shl, out, c(ch.shift)) : out;
+        }
         ::Inst* out = v;
         switch (ch.bits) {
         case 8: break;
-        case 5: out = div255(op2(::Op::Mul, v, c(31))); break;
-        case 6: out = div255(op2(::Op::Mul, v, c(63))); break;
-        case 4: out = div255(op2(::Op::Mul, v, c(15))); break;
-        case 3: out = div255(op2(::Op::Mul, v, c(7))); break;
-        case 2: out = div255(op2(::Op::Mul, v, c(3))); break;
+        case 5: out = normalize(op2(::Op::Mul, v, c(31))); break;
+        case 6: out = normalize(op2(::Op::Mul, v, c(63))); break;
+        case 4: out = normalize(op2(::Op::Mul, v, c(15))); break;
+        case 3: out = normalize(op2(::Op::Mul, v, c(7))); break;
+        case 2: out = normalize(op2(::Op::Mul, v, c(3))); break;
         case 1: out = op2(::Op::ShrL, op2(::Op::Add, v, c(128)), c(8)); break;
-        case 10: out = div255(op2(::Op::Mul, v, c(1023))); break;
+        case 10: out = normalize(op2(::Op::Mul, v, c(1023))); break;
         default: break;
         }
         return ch.shift ? op2(::Op::Shl, out, c(ch.shift)) : out;
@@ -221,7 +233,7 @@ struct RGBA {
 
 static RGBA unpack_px(Builder& B, ::Inst* px, const Fmt2dInfo& f) {
     return {B.extractChan(px, f.r, 0), B.extractChan(px, f.g, 0), B.extractChan(px, f.b, 0),
-            B.extractChan(px, f.a, 255)};
+            B.extractChan(px, f.a, B.unit)};
 }
 
 static ::Inst* pack_px(Builder& B, const RGBA& p, const Fmt2dInfo& f) {
@@ -271,9 +283,9 @@ static RGBA read_bilinear_fp(Builder& B, ::Inst* row0, ::Inst* row1, ::Inst* i0,
 static ::Inst* factor_val(Builder& B, Factor f, ::Inst* alpha) {
     switch (f) {
     case Factor::kZero: return B.c(0);
-    case Factor::kOne: return B.c(255);
+    case Factor::kOne: return B.c(B.unit);
     case Factor::kAlpha: return alpha;
-    case Factor::kInvAlpha: return B.op2(::Op::Sub, B.c(255), alpha);
+    case Factor::kInvAlpha: return B.op2(::Op::Sub, B.c(B.unit), alpha);
     }
     return B.c(0);
 }
@@ -284,17 +296,17 @@ static ::Inst* blend_chan(Builder& B, ::Inst* s, Factor fs_kind, ::Inst* fs, ::I
     if (fs_kind == Factor::kZero && fd_kind == Factor::kOne) return d;
 
     ::Inst* termS = nullptr;
-    if (fs_kind == Factor::kOne) termS = B.op2(::Op::Mul, s, B.c(255));
+    if (fs_kind == Factor::kOne) termS = B.op2(::Op::Mul, s, B.c(B.unit));
     else if (fs_kind != Factor::kZero) termS = B.op2(::Op::Mul, s, fs);
 
     ::Inst* termD = nullptr;
-    if (fd_kind == Factor::kOne) termD = B.op2(::Op::Mul, d, B.c(255));
+    if (fd_kind == Factor::kOne) termD = B.op2(::Op::Mul, d, B.c(B.unit));
     else if (fd_kind != Factor::kZero) termD = B.op2(::Op::Mul, d, fd);
 
     ::Inst* sum = (termS && termD) ? B.op2(::Op::Add, termS, termD) : (termS ? termS : termD);
-    ::Inst* res = B.div255(sum);
-    ::Inst* over = B.op2(::Op::LtU, B.c(255), res);
-    return B.select(over, B.c(255), res);
+    ::Inst* res = B.normalize(sum);
+    ::Inst* over = B.op2(::Op::LtU, B.c(B.unit), res);
+    return B.select(over, B.c(B.unit), res);
 }
 
 static ::Inst* swar_over_scalar(Builder& B, ::Inst* spx, ::Inst* dpx, bool dstHasA, ::Inst* cFF, ::Inst* c80, ::Inst* c01) {
@@ -463,7 +475,7 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
     Block* bBody = f->newBlock(nullptr);
     Block* bExit = f->newBlock(nullptr);
 
-    Builder B{f, bEntry, T.bigEndian};
+    Builder B{f, bEntry, T.bigEndian, df.r.bits > 8 ? 32767 : 255};
     ::Inst* argsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
     argsPtr->imm = 0;
 
@@ -502,8 +514,15 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
         mHiFp = B.op2(::Op::Shl, B.op2(::Op::Sub, mHiMax, B.c(1)), B.c(16));
     }
 
-    const RGBA col = unpack_argb8888(B, colWord);
-    const RGBA bg = textBg ? unpack_argb8888(B, bgWord) : RGBA{};
+    auto paint = [&](::Inst* word, size_t offset) -> RGBA {
+        if (B.unit == 255) return unpack_argb8888(B, word);
+        auto channel = [&](int i) {
+            return B.op2(::Op::ShrL, B.loadRaw(2, B.ptrAdd(argsPtr, offset + i * 2)), B.c(1));
+        };
+        return {channel(0), channel(1), channel(2), channel(3)};
+    };
+    const RGBA col = paint(colWord, offsetof(SpanArgs, color16));
+    const RGBA bg = textBg ? paint(bgWord, offsetof(SpanArgs, bg16)) : RGBA{};
 
     ::Inst* solidPacked = nullptr;
     if (!hasSrc && !hasMask && !textBg && !needsDst) {
@@ -890,15 +909,15 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
                 s = unpack_px(B, B.loadPixel(src0Row, xi, sf), sf);
             }
             if (straightSrc) {
-                s.r = B.mul255(s.r, s.a);
-                s.g = B.mul255(s.g, s.a);
-                s.b = B.mul255(s.b, s.a);
+                s.r = B.modulate(s.r, s.a);
+                s.g = B.modulate(s.g, s.a);
+                s.b = B.modulate(s.b, s.a);
             }
             if (modColor) {
-                s.r = B.mul255(s.r, col.r);
-                s.g = B.mul255(s.g, col.g);
-                s.b = B.mul255(s.b, col.b);
-                s.a = B.mul255(s.a, col.a);
+                s.r = B.modulate(s.r, col.r);
+                s.g = B.modulate(s.g, col.g);
+                s.b = B.modulate(s.b, col.b);
+                s.a = B.modulate(s.a, col.a);
             }
         }
         Block* bNext = nullptr;
@@ -922,17 +941,17 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
                 B.condBr(B.op2(::Op::Eq, ma, B.c(0)), bNext, bDoBlend);
                 B.bb = bDoBlend;
             }
-            s.r = B.mul255(s.r, ma);
-            s.g = B.mul255(s.g, ma);
-            s.b = B.mul255(s.b, ma);
-            s.a = B.mul255(s.a, ma);
+            s.r = B.modulate(s.r, ma);
+            s.g = B.modulate(s.g, ma);
+            s.b = B.modulate(s.b, ma);
+            s.a = B.modulate(s.a, ma);
         }
         if (textBg) {
-            ::Inst* ia = B.op2(::Op::Sub, B.c(255), s.a);
-            s.r = blend_chan(B, s.r, Factor::kOne, B.c(255), bg.r, Factor::kInvAlpha, ia);
-            s.g = blend_chan(B, s.g, Factor::kOne, B.c(255), bg.g, Factor::kInvAlpha, ia);
-            s.b = blend_chan(B, s.b, Factor::kOne, B.c(255), bg.b, Factor::kInvAlpha, ia);
-            s.a = blend_chan(B, s.a, Factor::kOne, B.c(255), bg.a, Factor::kInvAlpha, ia);
+            ::Inst* ia = B.op2(::Op::Sub, B.c(B.unit), s.a);
+            s.r = blend_chan(B, s.r, Factor::kOne, B.c(B.unit), bg.r, Factor::kInvAlpha, ia);
+            s.g = blend_chan(B, s.g, Factor::kOne, B.c(B.unit), bg.g, Factor::kInvAlpha, ia);
+            s.b = blend_chan(B, s.b, Factor::kOne, B.c(B.unit), bg.b, Factor::kInvAlpha, ia);
+            s.a = blend_chan(B, s.a, Factor::kOne, B.c(B.unit), bg.a, Factor::kInvAlpha, ia);
         }
 
         RGBA out = s;

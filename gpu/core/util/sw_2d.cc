@@ -409,6 +409,7 @@ bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask,
                 jit::SpanArgs args{};
                 args.dst = at(d, q->x + cx, q->y + y);
                 args.color = col8;
+                if (df.r.bits > 8) __builtin_memcpy(args.color16, &c, sizeof(c));
                 args.n = cw;
                 if (p.has_src) {
                     if (src1to1) {
@@ -492,6 +493,10 @@ void text(const Surf& d, const Surf& atlas, bool background, const Glyph* g, siz
             args.dst = at(d, gl.x, gl.y + y);
             args.color = fg8;
             args.bg_color = bg8;
+            if (df.r.bits > 8) {
+                if (!gl.blank) __builtin_memcpy(args.color16, &fg, sizeof(fg));
+                __builtin_memcpy(args.bg16, &bg, sizeof(bg));
+            }
             args.n = gl.w;
             if (!gl.blank) {
                 args.msk0 = af.bpp == 1 ? atlas.p + size_t{gl.ay + y} * atlas.pitch : at(atlas, gl.ax, gl.ay + y);
