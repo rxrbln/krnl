@@ -308,6 +308,7 @@ public:
         std::vector<uint32_t> palette_entries; // flags and RGB
         uint32_t brush_h = 0x80000000u;    // WHITE_BRUSH (Win32 default)
         uint32_t pen_h = 0x80000007u;      // BLACK_PEN (Win32 default)
+        int16_t win16_org_x = 0, win16_org_y = 0;
         int32_t  cur_x = 0, cur_y = 0;     // current pen position for kDc
         uint32_t map_mode = 1u;            // MM_TEXT = 1 for kDc
         uint32_t rop2 = 13u;               // R2_COPYPEN = 13 for kDc

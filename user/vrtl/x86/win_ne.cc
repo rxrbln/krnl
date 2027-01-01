@@ -4,6 +4,7 @@
 
 #include "win.h"
 #include "win_fnt.h"
+#include "dib_rle.h"
 #include "common/ttf_font.h"
 
 #include "hw/x86_regs.h"
@@ -3913,6 +3914,15 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             if (dc) dc->rop2 = mode;
             break;
         }
+        case 11: // SetWindowOrg
+        case 15: { // OffsetWindowOrg
+            auto* dc = get_handle(a.u16(), HandleKind::kDc);
+            if (!dc) break;
+            ret = uint16_t(dc->win16_org_x) | (uint32_t(uint16_t(dc->win16_org_y)) << 16);
+            dc->win16_org_x = (tk.ord == 15 ? dc->win16_org_x : 0) + a.s16();
+            dc->win16_org_y = (tk.ord == 15 ? dc->win16_org_y : 0) + a.s16();
+            break;
+        }
         case 19: { // LineTo(hdc, x, y)
             HandleObj* dc = get_handle(a.u16(), HandleKind::kDc);
             const int32_t x1 = a.s16(), y1 = a.s16();
@@ -4211,6 +4221,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             if (!ret) vm_free(bits_va);
             break;
         }
+        case 156: // CreateDiscardableBitmap
         case 51: { // CreateCompatibleBitmap
             const auto dc = a.u16();
             const int w = a.s16(), h = a.s16();
@@ -4416,17 +4427,23 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             if (ret && (dc->text_align & 1) && horizontal != 6) dc->cur_x = horizontal == 2 ? x : x + width;
             break;
         }
+        case 91: // GetTextExtent
         case 471: { // GetTextExtentPoint
             const auto* dc = get_handle(a.u16(), HandleKind::kDc);
             const auto text = a.far_va();
             const int16_t count = a.s16();
-            const auto size = a.far_va();
-            if (!dc || count < 0 || !text || !gptr(text, count) || !size || !gptr(size, 4)) break;
+            const auto size = tk.ord == 471 ? a.far_va() : 0;
+            if (!dc || count < 0 || !text || !gptr(text, count)) break;
+            if (tk.ord == 471 && (!size || !gptr(size, 4))) break;
             const auto* font = get_handle(dc->font_h, HandleKind::kFont);
             const uint32_t h = font && font->aux0 ? font->aux0 : 16u;
             const uint32_t w = font && font->aux1 ? font->aux1 : (h + 1) / 2;
             auto* tf = selected_face(font);
             const auto width = tf && h <= 96 ? tf->measure(read_cstr(text, count), h) : w * count;
+            if (tk.ord == 91) {
+                ret = (h << 16) | uint16_t(width);
+                break;
+            }
             wr16(size, width);
             wr16(size + 2, h);
             ret = 1;
@@ -4478,6 +4495,26 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             const uint32_t cr = a.u32();
             HandleObj o; o.kind = HandleKind::kPen; o.aux0 = cr; o.aux1 = style; o.aux2 = width;
             ret = alloc_handle(std::move(o));
+            break;
+        }
+        case 64: // CreateRectRgn
+        case 65: { // CreateRectRgnIndirect
+            HandleObj obj;
+            obj.kind = HandleKind::kRegion;
+            if (tk.ord == 65) {
+                const auto p = a.far_va();
+                if (!p || !gptr(p, 8)) break;
+                obj.rgn_l = int16_t(rd16(p));
+                obj.rgn_t = int16_t(rd16(p + 2));
+                obj.rgn_r = int16_t(rd16(p + 4));
+                obj.rgn_b = int16_t(rd16(p + 6));
+            } else {
+                obj.rgn_l = a.s16();
+                obj.rgn_t = a.s16();
+                obj.rgn_r = a.s16();
+                obj.rgn_b = a.s16();
+            }
+            ret = alloc_handle(std::move(obj));
             break;
         }
         case 66: { // CreateSolidBrush(cr)
@@ -4577,10 +4614,16 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                     if (hdr_total <= 65536u && bits_total <= (16u << 20)) {
                         std::vector<uint8_t> tmp(static_cast<size_t>(hdr_total + bits_total), 0u);
                         if (const uint8_t* hp = gptr(hdr_va, static_cast<uint32_t>(hdr_total))) memcpy(tmp.data(), hp, static_cast<size_t>(hdr_total));
-                        if ((fdw_init & 4u /* CBM_INIT */) && bits_va && bits_va < _arena_size) {
-                            const uint64_t avail = _arena_size - bits_va;
-                            const uint32_t cn = static_cast<uint32_t>(bits_total < avail ? bits_total : avail);
-                            if (const uint8_t* bp = gptr(bits_va, cn)) memcpy(tmp.data() + hdr_total, bp, cn);
+                        const auto compression = rd32(hdr_va + 16);
+                        if (compression == 1 && bpp == 8 && bh > 0) {
+                            const auto bytes = rd32(hdr_va + 20);
+                            if (!(fdw_init & 4u) || !bits_va || !bytes || bytes > (16u << 20) ||
+                                !dib_rle8(gptr(bits_va, bytes), bytes, tmp.data() + hdr_total, bw, ah, spitch)) break;
+                            memset(tmp.data() + 16, 0, 8); // BI_RGB, implicit image size
+                        } else if ((fdw_init & 4u) && bits_va) {
+                            const auto* bp = gptr(bits_va, bits_total);
+                            if (!bp) break;
+                            memcpy(tmp.data() + hdr_total, bp, bits_total);
                         }
                         ret = create_bitmap_from_dib(tmp.data(), tmp.size(), 0u, static_cast<uint32_t>(hdr_total));
                     }
@@ -4588,18 +4631,26 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             }
             break;
         }
+        case 439: // StretchDIBits
         case 443: { // SetDIBitsToDevice(hdc, dx, dy, w, h, sx, sy, uStart, cScans, lpvBits, lpbmi, fuUsage)
             const auto* dc = get_handle(a.u16(), HandleKind::kDc);
-            const auto* page = dc ? get_handle(dc->temp_bmp, HandleKind::kBitmap) : nullptr;
+            if (!dc) break;
+            const bool stretch = tk.ord == 439;
+            const auto* page = get_handle(dc->temp_bmp ? dc->temp_bmp : dc->aux1, HandleKind::kBitmap);
             const auto* d = page ? page->dib.get() : nullptr;
-            const int32_t dx = a.s16(), dy = a.s16(), w = a.s16(), h = a.s16();
+            if (d && (d->bpp != 32 || !d->top_down || d->pitch != d->width * 4)) break;
+            int32_t ox = 0, oy = 0;
+            if (stretch && !d) wnd_screen_origin(dc->aux0, ox, oy);
+            const int32_t dx = a.s16() + ox - dc->win16_org_x, dy = a.s16() + oy - dc->win16_org_y;
+            const int32_t w = a.s16(), h = a.s16();
             const int32_t sx = a.s16(), sy = a.s16();
-            (void)a.u16(); // uStart
-            const uint16_t cscans = a.u16();
+            const int32_t sw = a.u16(), sh = a.u16(); // uStart and cScans for SetDIBitsToDevice
+            if (stretch && (!sw || !sh || sw > 4096 || sh > 4096)) break;
             const uint32_t bits_va = a.far_va();
             const uint32_t bmi_va = a.far_va();
             const bool indexed = a.u16() == 1; // DIB_PAL_COLORS uses a WORD lookup table.
-            const auto* palette = dc ? get_handle(dc->palette_h, HandleKind::kPalette) : nullptr;
+            if (stretch && a.u32() != 0xcc0020u) break; // SRCCOPY
+            const auto* palette = get_handle(dc->palette_h, HandleKind::kPalette);
             if (w > 0 && h > 0 && bits_va && bmi_va && gptr(bmi_va, 40u)) {
                 const uint32_t bih_sz = rd32(bmi_va);
                 const int32_t bw = static_cast<int32_t>(rd32(bmi_va + 4u));
@@ -4631,7 +4682,11 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                         }
                     }
                     const uint64_t spitch = ((static_cast<uint64_t>(bw) * bpp + 31u) / 32u) * 4u;
-                    const uint32_t rows = cscans ? cscans : static_cast<uint32_t>(h);
+                    const int32_t bh = int32_t(rd32(bmi_va + 8));
+                    if (stretch && (!bh || bh < -4096 || bh > 4096)) break;
+                    const uint32_t rows = stretch ? (bh < 0 ? -bh : bh) : (sh ? sh : h);
+                    const auto compression = rd32(bmi_va + 16);
+                    if (compression && !(stretch && compression == 1 && bpp == 8 && bh > 0)) break;
                     const uint64_t total_bits = spitch * rows;
                     if (!d) ensure_pic(static_cast<uint32_t>(dx + w > 200 ? dx + w : 200),
                                static_cast<uint32_t>(dy + h > 200 ? dy + h : 200));
@@ -4643,15 +4698,25 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                         _win16_indices.assign(_pic.pixels.size(), 256);
                     }
                     if (pixels && total_bits <= _arena_size && total_bits <= 0xFFFFF000ull) {
-                        if (const uint8_t* bp = gptr(bits_va, static_cast<uint32_t>(total_bits))) {
+                        std::vector<uint8_t> decoded;
+                        const auto bytes = compression ? rd32(bmi_va + 20) : uint32_t(total_bits);
+                        if (compression && (!bytes || bytes > (16u << 20))) break;
+                        if (const uint8_t* bp = gptr(bits_va, bytes)) {
+                            if (compression) {
+                                decoded.resize(total_bits);
+                                if (!dib_rle8(bp, bytes, decoded.data(), bw, rows, spitch)) break;
+                                bp = decoded.data();
+                            }
+                            ret = sh;
                             for (int32_t y = 0; y < h; ++y) {
                                 const int32_t dyy = dy + y;
-                                const int32_t srow_idx = static_cast<int32_t>(rows) - 1 - (sy + y);
+                                const int32_t srow_idx = !stretch ? int32_t(rows) - 1 - (sy + y) :
+                                    bh < 0 ? sy + y * sh / h : sy + sh - 1 - y * sh / h;
                                 if (dyy < 0 || dyy >= static_cast<int32_t>(height) || srow_idx < 0 || srow_idx >= static_cast<int32_t>(rows)) continue;
                                 const uint8_t* srow = bp + static_cast<size_t>(srow_idx) * static_cast<size_t>(spitch);
                                 uint32_t* drow = pixels + static_cast<size_t>(dyy) * width;
                                 for (int32_t x = 0; x < w; ++x) {
-                                    const int32_t dxx = dx + x, sxx = sx + x;
+                                    const int32_t dxx = dx + x, sxx = sx + (stretch ? x * sw / w : x);
                                     if (dxx < 0 || dxx >= static_cast<int32_t>(width) || sxx < 0 || sxx >= bw) continue;
                                     uint32_t px = 0xFF000000u;
                                     unsigned index = 256;
@@ -4681,7 +4746,6 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                     }
                 }
             }
-            ret = cscans;
             break;
         }
         default: break;
@@ -5044,6 +5108,13 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                 for (size_t i = 0; i < str.size(); ++i) wr8(va + i, convert(str[i]));
                 ret = p;
             }
+            break;
+        }
+        case 60: ret = _active_hwnd; break;
+        case 430: {
+            const auto first = read_cstr(a.far_va(), 65536);
+            const auto second = read_cstr(a.far_va(), 65536);
+            ret = first < second ? 0xffff : first > second;
             break;
         }
         case 471: {
