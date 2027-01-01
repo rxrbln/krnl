@@ -257,6 +257,10 @@ template <class _CharT, class _Traits = char_traits<_CharT>> class basic_string_
         }
     }
 
+    constexpr size_type find_last_not_of(_CharT __c, size_type __pos = npos) const noexcept {
+        return find_last_not_of(basic_string_view(&__c, 1), __pos);
+    }
+
     constexpr size_type find_last_of(basic_string_view __v, size_type __pos = npos) const noexcept {
         if (__size_ == 0 || __v.__size_ == 0) return npos;
         size_type __i = __pos < __size_ ? __pos : __size_ - 1;
