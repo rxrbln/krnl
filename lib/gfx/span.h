@@ -60,6 +60,19 @@ inline F floor(F a) { // for what fits into an int
     return t - as(is(all(1.0f)) & (t > a));
 }
 
+// By the exponent and a series for the rest, with a relative error of some 1e-7. What is not above 0 counts as the smallest number.
+inline F log2(F a) {
+    const I v = is(max(a, all(1.17549435e-38f))), e = (v - 0x3f3504f3) >> 23; // the rest lies around 1, from sqrt(1/2) to sqrt(2)
+    const F m = as(v - (e << 23)), s = (m - 1.0f) / (m + 1.0f), q = s * s;
+    return __builtin_convertvector(e, F) + s * (2.88539008f + q * (0.961796694f + q * (0.577078016f + q * (0.412198583f + q * 0.320598898f))));
+}
+inline F exp2(F a) {
+    const F v = min(max(a, all(-126.0f)), all(127.99999f)), n = floor(v + 0.5f), r = v - n;
+    const F p = 1.0f + r * (0.693147181f + r * (0.240226507f + r * (0.0555041087f + r * (0.00961812911f + r * (0.00133335581f + r * 0.000154035304f)))));
+    return as(is(p) + (__builtin_convertvector(n, I) << 23));
+}
+inline F pow(F a, F b) { return exp2(b * log2(a)); }
+
 struct Pixels { F c[4]; }; // R, G, B, A from 0 to 1
 
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__

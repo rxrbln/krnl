@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "context.h"
-#include "reference.h"
+#include "graphs.h"
 
 #include "pixel_gen.h"
 
@@ -80,6 +80,32 @@ void test_cpp() {
     }
 }
 
+std::vector<GraphCase> g_graphs; // drawn once in doubles, before the contexts
+
+void test_graphs_cpp() {
+    double worst[2] = {};
+    for (const GraphCase& c : g_graphs) {
+        if (c.repeats) continue; // the edges of the padded picture are others
+        const int w = c.w + 2 * c.pad, h = c.h + 2 * c.pad;
+        const Plane wide = crop(plane_of(c.px, c.w, c.h, 4), {-c.pad, -c.pad, c.w + c.pad, c.h + c.pad});
+        std::vector<Effect> graph = c.graph;
+        for (Effect& e : graph) e.keep = {e.keep.x0 + c.pad, e.keep.y0 + c.pad, e.keep.x1 + c.pad, e.keep.y1 + c.pad};
+        const Area at{c.area.x0 + c.pad, c.area.y0 + c.pad, c.area.x1 + c.pad, c.area.y1 + c.pad};
+        std::vector<uint8_t> px(wide.v.begin(), wide.v.end());
+        std::vector<float> fl;
+        for (const double v : wide.v) fl.push_back(static_cast<float>(v / 255.0));
+        check(apply(Surface::memory(px.data(), w, h, Format::Rgba8), graph.data(), graph.size()) && apply(Surface::memory(fl.data(), w, h, Format::RgbaF), graph.data(), graph.size()),
+              "C++ graph " + c.name);
+        for (float& v : fl) v *= 255.0f;
+        const double d[2] = {largest_difference(crop(plane_of(px, w, h, 4), at).v, c.want), largest_difference(crop(plane_of(fl, w, h, 4), at).v, c.want)};
+        for (int k = 0; k < 2; ++k) {
+            worst[k] = std::max(worst[k], d[k]);
+            check(d[k] <= (k ? 0.05 : 1.0), "C++ graph " + c.name + (k ? " floats " : " ") + std::to_string(d[k]));
+        }
+    }
+    std::printf("  C++ graphs: largest difference %.2f, of floats %.2f of 255\n", worst[0], worst[1]);
+}
+
 const char* status_name(Status s) {
     static const char* const kNames[] = {"Ok", "Unsupported", "TooLarge", "OverBudget", "Lost", "Failed"};
     return kNames[static_cast<size_t>(s)];
@@ -137,8 +163,8 @@ template <class Numbers, class Span> void same_source(const GlTable& gl, int gls
         const span::Number& u = s.numbers[i];
         const float* v = reinterpret_cast<const float*>(reinterpret_cast<const char*>(&numbers) + u.offset);
         const int at = gl.GetUniformLocation(prog, u.name);
-        check(u.rows == 4 && at >= 0, std::string("uniform ") + u.name);
-        gl.Uniform4fv(at, u.count, v);
+        check(at >= 0, std::string("uniform ") + u.name);
+        u.rows == 4 ? gl.Uniform4fv(at, u.count, v) : gl.Uniform2fv(at, u.count, v);
     }
     gl.ActiveTexture(0x84C0u + 4u);
     to = texture_of(gl, in[0], w, h, 0, 0, w, h);
@@ -186,6 +212,9 @@ void numbers_for(pixel::MatrixNumbers& n) {
     for (size_t i = 0; i < 20; ++i) n.matrix[i % 5][i / 5] = m[i];
 }
 void numbers_for(pixel::MultiplyNumbers&) {}
+void numbers_for(pixel::CompositeNumbers& n) { n = {{0.6f, -0.3f, 0.9f, -0.8f}, {0.4f, 0.05f}}; }
+void numbers_for(pixel::To_linearNumbers&) {}
+void numbers_for(pixel::To_srgbNumbers&) {}
 
 template <int N, class T, class F> void with_inputs(F f, T* out, const std::vector<T>* in) {
     if constexpr (N == 1) f(out, in[0].data());
@@ -315,6 +344,27 @@ void test_pictures(Gpu& gpu, const GlTable& gl, double most) {
     std::vector<uint8_t> cover = test_picture(60, 40, 1, 9);
     const double d = through_gpu(gpu, Surface::memory(cover.data(), 60, 40, Format::A8), plane_of(cover, 60, 40, 1), {-5, -5, 65, 45}, {Effect::of({3.0f, 12.0f, Edge::Zero})}, why);
     check(d <= most || why == "Unsupported", "coverage " + std::to_string(d) + " " + why);
+}
+
+void test_graphs(Gpu& gpu, bool half) {
+    double worst = 0.0;
+    for (const GraphCase& c : g_graphs) {
+        const int w = c.area.x1 - c.area.x0, h = c.area.y1 - c.area.y0;
+        std::vector<uint8_t> px = c.px, got(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+        Image image;
+        Status s = gpu.run(Surface::memory(px.data(), c.w, c.h, Format::Rgba8), c.area, c.graph.data(), c.graph.size(), image);
+        if (c.spaces && !half) {
+            check(s == Status::Unsupported, "graph in linear light with 8 bits " + c.name);
+            continue;
+        }
+        if (s == Status::Ok) s = gpu.store(image, Surface::memory(got.data(), w, h, Format::Rgba8));
+        gpu.release(image);
+        gpu.new_frame();
+        const double d = s == Status::Ok ? largest_difference(got, c.want) : 1e9;
+        worst = std::max(worst, d);
+        check(d <= (half ? 1.5 : 3.0), "graph " + c.name + ": " + std::to_string(d) + " " + status_name(s) + " " + gpu.error());
+    }
+    std::printf("  graphs: largest difference %.2f of 255\n", worst);
 }
 
 // Everything that glGet tells of the state that drawing 2D pictures uses
@@ -501,6 +551,7 @@ void in_child(const char* title, const char* version, const char* glsl, int majo
                 std::printf("%s: %s, OpenGL %s, %s, test picture %d\n", title, c.renderer.c_str(), c.version.c_str(), c.half_float ? "16 bit floats" : "8 bits", c.blur_error);
                 if (half && !c.half_float) { gpu->release_all(); continue; }
                 test_pictures(*gpu, gl, half ? 2.0 : 3.0);
+                test_graphs(*gpu, half);
                 gpu->release_all();
             }
             test_limits(gl);
@@ -538,6 +589,8 @@ int main() {
         if (access(mesa, R_OK) == 0) setenv("__EGL_VENDOR_LIBRARY_FILENAMES", mesa, 1);
     }
     test_cpp();
+    g_graphs = graph_cases();
+    test_graphs_cpp();
     {
         NoGpu none;
         g_collect = true;

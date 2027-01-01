@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gl.h"
-#include "pixel_gen.h"
+#include "pixel_numbers.h"
 
 #include <algorithm>
 #include <cmath>
@@ -33,9 +33,20 @@ enum : unsigned {
 constexpr float  kCellSigma = 5.0f;      // a wider blur works on cells, at most this many for a sigma
 constexpr int    kMaxPairs = 8;          // pairs of samples beside the middle one, enough for kCellSigma
 constexpr int    kHalve = -1;            // in place of pairs: the pass to cells of twice the size
-constexpr int    kMatrix = -2;           // and the colour matrix
+constexpr int    kCopy = -2;
+constexpr int    kFlood = -3;
+constexpr int    kPixel = -4;            // and below: effects of glsl/, in the order of kShaders
 constexpr int    kGrain = 64;            // sizes of scratch textures are rounded up to it, so that they are used again
 constexpr uint64_t kKeepFrames = 60;     // a scratch texture that nobody uses
+
+#define GFX_SHADER(name, Name) &pixel::name##_shader,
+const span::Shader* const kShaders[] = {GFX_PIXEL_EFFECTS(GFX_SHADER)};
+#undef GFX_SHADER
+#define GFX_INDEX(name, Name) k##Name,
+enum class Pixel : int { GFX_PIXEL_EFFECTS(GFX_INDEX) };
+#undef GFX_INDEX
+constexpr int what_of(Pixel p) { return kPixel - static_cast<int>(p); }
+const span::Shader* shader_of(int what) { return what <= kPixel ? kShaders[kPixel - what] : nullptr; }
 
 int version_hundreds(const char* s) {    // "3.30 NVIDIA" gives 330
     while (*s && (*s < '0' || *s > '9')) ++s;
@@ -57,6 +68,24 @@ struct Level {
     int64_t  c[2] = {1, 1};
     double   lo[2] = {-1e18, -1e18}, hi[2] = {1e18, 1e18}; // middle of the first and the last pixel, where an edge is repeated
 };
+
+// Pixels from lo to before hi
+struct Box {
+    int64_t lo[2] = {0, 0}, hi[2] = {0, 0};
+    bool empty() const { return hi[0] <= lo[0] || hi[1] <= lo[1]; }
+    bool holds(const Box& b) const { return b.lo[0] >= lo[0] && b.lo[1] >= lo[1] && b.hi[0] <= hi[0] && b.hi[1] <= hi[1]; }
+};
+Box box_of(const Area& a) { return {{a.x0, a.y0}, {a.x1, a.y1}}; }
+Box both(Box a, const Box& b) {
+    for (int k = 0; k < 2; ++k) a.lo[k] = std::max(a.lo[k], b.lo[k]), a.hi[k] = std::min(a.hi[k], b.hi[k]);
+    return a;
+}
+Box around(const Box& a, const Box& b) {
+    if (a.empty()) return b;
+    Box r = a;
+    for (int k = 0; k < 2; ++k) r.lo[k] = std::min(a.lo[k], b.lo[k]), r.hi[k] = std::max(a.hi[k], b.hi[k]);
+    return r;
+}
 
 // Variance in pixels that halving from cells of `from` pixels to those of `to`, by weights 1 3 3 1, and reading between them adds
 double cell_variance(int64_t from, int64_t to) {
@@ -103,23 +132,40 @@ private:
         bool     half = false;
         bool     upload = false; // holds pictures of 8 bits from memory
     };
+    static constexpr int kInputs = 4; // pictures that a pass can read, as many as the tool of glsl/ takes
+    struct Names { int tex = -1, texel = -1, map = -1, box = -1; };
     struct Program {
         int      key = 0;
         unsigned name = 0;       // 0 if it did not compile
-        int      tex = -1, texel = -1, map = -1, box = -1, dir = -1, tap = -1, matrix = -1;
+        Names    in[kInputs];    // of the uniforms for each picture
+        int      dir = -1, tap = -1, flood = -1;
+        std::vector<int> numbers; // in the order of Shader::numbers
         uint64_t last = 0;
     };
 
     void ask();
     Status run_chain(const Surface& src, const Area& area, const Effect* effects, size_t n, Image& out);
-    Status try_blur(const Level& src, const Area& area, const Blur& b, Level& out);
-    Status try_matrix(const Level& src, const Area& area, const Matrix& m, Level& out);
-    Status pass(const Level& in, Level& out, int dir, const std::vector<float>& kernel, bool zero, const Matrix* matrix = nullptr);
+    Status open(const Surface& src, Level& out);
+    bool   try_graph();
+    Status try_blur(const Level& src, const Box& area, const Blur& b, Level& out);
+    Status single(int what, const Level& src, const Box& area, const void* numbers, Level& out);
+    Status whole(int what, const Level* const* src, const Box& area, const void* numbers, Level& out);
+    Status flood(const Box& area, const Flood& f, Level& out) { return whole(kFlood, nullptr, area, f.c, out); }
+    Status flat(const Level& src, const Box& area, Level& out) {
+        const Level* const in = &src;
+        return whole(kCopy, &in, area, nullptr, out);
+    }
+    Status cut(Level& level, const Box& keep, const Box& need);
+    Status pass(const Level& in, Level& out, int dir, const std::vector<float>& kernel, bool zero) {
+        const Level* const from = &in;
+        return draw_to(out, kernel.empty() ? kHalve : static_cast<int>(kernel.size()) / 2, &from, zero, dir, &kernel, nullptr);
+    }
+    Status draw_to(Level& out, int what, const Level* const* in, bool zero, int dir, const std::vector<float>* kernel, const void* numbers);
     Status store_level(const Image& image, const Surface& dst);
     Status upload(const Surface& src, Level& out);
     void begin();
-    void draw(const Program& p, unsigned tex, int tex_w, int tex_h, const double map[4], const double box[4]);
-    const Program* program(int pairs, bool zero);
+    void picture(const Names& at, int unit, unsigned tex, int tex_w, int tex_h, const double map[4], const double box[4]);
+    const Program* program(int what, bool zero);
     unsigned compile(unsigned stage, const std::string& text);
     Scratch* take(int w, int h, Format format, bool upload, Status& why);
     void give_back(uint32_t lease);
@@ -173,6 +219,7 @@ private:
     uint64_t _frame = 0, _work = 0, _tick = 0;
     uint32_t _leases = 0;
     bool     _asked = false, _lost = false;
+    int      _graph = -1; // whether the test picture of graphs was right, -1 before the first
     bool     _half = false; // passes of this call keep 16 bit floats
 };
 
@@ -182,6 +229,7 @@ void GlGpu::forget() {
     _vertices = _array = _vertex_shader = _store_fbo = 0;
     _bytes = 0;
     _asked = _lost = false;
+    _graph = -1;
     _caps = Caps{};
 }
 
@@ -216,10 +264,10 @@ unsigned GlGpu::compile(unsigned stage, const std::string& text) {
     return 0;
 }
 
-// Reads 2 * pairs + 1 places along a line, each between two samples, kHalve four around it, kMatrix one.
+// `what`: 2 * what + 1 places along a line, each between two samples, or kHalve, four around it, or one of the others above.
 // `zero`: outside of the box is nothing, not its edge.
-const GlGpu::Program* GlGpu::program(int pairs, bool zero) {
-    const int key = pairs * 2 + (zero ? 1 : 0);
+const GlGpu::Program* GlGpu::program(int what, bool zero) {
+    const int pairs = what, key = what * 2 + (zero ? 1 : 0);
     for (Program& p : _programs)
         if (p.key == key) {
             p.last = ++_tick;
@@ -237,29 +285,42 @@ const GlGpu::Program* GlGpu::program(int pairs, bool zero) {
         _vertex_shader = compile(kVertexShader, std::string(_glsl >= 130 ? "in" : "attribute") + " vec2 a_pos;\nvoid main() { gl_Position = vec4(a_pos, 0.0, 1.0); }\n");
     const bool old = _glsl < 130;
     std::string fs = old ? "" : "out vec4 o_color;\n";
-    fs += "uniform sampler2D u_tex;\n"
-          "uniform vec2 u_texel;\n"  // size of a texel
-          "uniform vec4 u_map;\n"    // from a pixel of the target to a texel: scale, offset
-          "uniform vec4 u_box;\n"    // middle of the first and of the last texel of the picture
-          "vec4 pick(vec2 p) {\n"
-          "    vec4 c = ";
-    fs += old ? "texture2D" : "texture";
-    fs += "(u_tex, clamp(p, u_box.xy, u_box.zw) * u_texel);\n";
-    if (zero)
-        fs += "    vec2 part = clamp(p - u_box.xy + 1.0, 0.0, 1.0) * clamp(u_box.zw + 1.0 - p, 0.0, 1.0);\n"
-              "    c *= part.x * part.y;\n";
-    fs += "    return c;\n}\n";
+    const span::Shader* const shader = shader_of(what);
+    const int inputs = shader ? shader->inputs : what == kFlood ? 0 : 1;
+    for (int i = 0; i < inputs; ++i) {
+        const std::string k = std::to_string(i);
+        fs += "uniform sampler2D u_tex" + k + ";\n"
+              "uniform vec2 u_texel" + k + ";\n"  // size of a texel
+              "uniform vec4 u_map" + k + ";\n"    // from a pixel of the target to a texel: scale, offset
+              "uniform vec4 u_box" + k + ";\n"    // middle of the first and of the last texel of the picture
+              "vec4 pick" + k + "(vec2 p) {\n"
+              "    vec4 c = " + (old ? "texture2D" : "texture") + "(u_tex" + k + ", clamp(p, u_box" + k + ".xy, u_box" + k + ".zw) * u_texel" + k + ");\n";
+        if (zero)
+            fs += "    vec2 part = clamp(p - u_box" + k + ".xy + 1.0, 0.0, 1.0) * clamp(u_box" + k + ".zw + 1.0 - p, 0.0, 1.0);\n"
+                  "    c *= part.x * part.y;\n";
+        fs += "    return c;\n}\nvec2 at" + k + "() { return gl_FragCoord.xy * u_map" + k + ".xy + u_map" + k + ".zw; }\n";
+    }
     const std::string count = std::to_string(pairs + 1);
+    if (shader) fs += shader->glsl;
     if (pairs > 0 || pairs == kHalve) fs += "uniform vec2 u_dir;\n";
-    if (pairs == kMatrix) fs += pixel::matrix_glsl;
     if (pairs > 0) fs += "uniform vec2 u_tap[" + count + "];\n"; // distance and weight
-    fs += "void main() {\n    vec2 at = gl_FragCoord.xy * u_map.xy + u_map.zw;\n    vec4 sum = pick(at";
-    fs += pairs == kHalve ? " + u_dir) + pick(at - u_dir) + pick(at + vec2(u_dir.x, -u_dir.y)) + pick(at - vec2(u_dir.x, -u_dir.y));\n    sum *= 0.25;\n" : ")";
-    if (pairs != kHalve) fs += pairs > 0 ? " * u_tap[0].y;\n    for (int i = 1; i < " + count + "; ++i) {\n"
-                      "        vec2 by = u_dir * u_tap[i].x;\n"
-                      "        sum += (pick(at + by) + pick(at - by)) * u_tap[i].y;\n    }\n" : ";\n";
-    if (pairs == kMatrix)
-        fs += "    sum = matrix(sum);\n";
+    if (what == kFlood) fs += "uniform vec4 u_flood;\n";
+    fs += "void main() {\n";
+    if (pairs == kHalve) {
+        fs += "    vec2 at = at0();\n"
+              "    vec4 sum = pick0(at + u_dir) + pick0(at - u_dir) + pick0(at + vec2(u_dir.x, -u_dir.y)) + pick0(at - vec2(u_dir.x, -u_dir.y));\n    sum *= 0.25;\n";
+    } else if (pairs > 0) {
+        fs += "    vec2 at = at0();\n"
+              "    vec4 sum = pick0(at) * u_tap[0].y;\n    for (int i = 1; i < " + count + "; ++i) {\n"
+              "        vec2 by = u_dir * u_tap[i].x;\n"
+              "        sum += (pick0(at + by) + pick0(at - by)) * u_tap[i].y;\n    }\n";
+    } else if (what == kFlood) {
+        fs += "    vec4 sum = u_flood;\n";
+    } else {
+        std::string args;
+        for (int i = 0; i < inputs; ++i) args += (i ? ", pick" : "pick") + std::to_string(i) + "(at" + std::to_string(i) + "())";
+        fs += "    vec4 sum = " + (shader ? std::string(shader->name) + "(" + args + ")" : args) + ";\n";
+    }
     fs += old ? "    gl_FragColor = sum;\n}\n" : "    o_color = sum;\n}\n";
     if (const unsigned f = _vertex_shader ? compile(kFragmentShader, fs) : 0) {
         p.name = gl.CreateProgram();
@@ -277,13 +338,15 @@ const GlGpu::Program* GlGpu::program(int pairs, bool zero) {
             gl.DeleteProgram(p.name);
             p.name = 0;
         } else {
-            p.tex = gl.GetUniformLocation(p.name, "u_tex");
-            p.texel = gl.GetUniformLocation(p.name, "u_texel");
-            p.map = gl.GetUniformLocation(p.name, "u_map");
-            p.box = gl.GetUniformLocation(p.name, "u_box");
-            p.dir = gl.GetUniformLocation(p.name, "u_dir");
-            p.tap = gl.GetUniformLocation(p.name, "u_tap");
-            p.matrix = gl.GetUniformLocation(p.name, "u_matrix");
+            const auto find = [&](const std::string& n) { return gl.GetUniformLocation(p.name, n.c_str()); };
+            for (int i = 0; i < inputs; ++i) {
+                const std::string k = std::to_string(i);
+                p.in[i] = {find("u_tex" + k), find("u_texel" + k), find("u_map" + k), find("u_box" + k)};
+            }
+            p.dir = find("u_dir");
+            p.tap = find("u_tap");
+            p.flood = find("u_flood");
+            for (int i = 0; shader && i < shader->count; ++i) p.numbers.push_back(find(shader->numbers[i].name));
         }
     }
     _programs.push_back(p);
@@ -406,24 +469,28 @@ void GlGpu::begin() {
     if (gl.BindSampler) gl.BindSampler(0, 0);
 }
 
-void GlGpu::draw(const Program& p, unsigned tex, int tex_w, int tex_h, const double map[4], const double box[4]) {
+void GlGpu::picture(const Names& at, int unit, unsigned tex, int tex_w, int tex_h, const double map[4], const double box[4]) {
+    if (unit) gl.ActiveTexture(kTexture0 + static_cast<unsigned>(unit));
+    if (unit && gl.BindSampler) gl.BindSampler(static_cast<unsigned>(unit), 0);
     gl.BindTexture(kTexture2d, tex);
-    gl.Uniform1i(p.tex, 0);
-    gl.Uniform2f(p.texel, 1.0f / static_cast<float>(tex_w), 1.0f / static_cast<float>(tex_h));
-    gl.Uniform4f(p.map, static_cast<float>(map[0]), static_cast<float>(map[1]), static_cast<float>(map[2]), static_cast<float>(map[3]));
-    gl.Uniform4f(p.box, static_cast<float>(box[0]), static_cast<float>(box[1]), static_cast<float>(box[2]), static_cast<float>(box[3]));
-    gl.DrawArrays(kTriangles, 0, 3);
+    if (unit) gl.ActiveTexture(kTexture0);
+    gl.Uniform1i(at.tex, unit);
+    gl.Uniform2f(at.texel, 1.0f / static_cast<float>(tex_w), 1.0f / static_cast<float>(tex_h));
+    gl.Uniform4f(at.map, static_cast<float>(map[0]), static_cast<float>(map[1]), static_cast<float>(map[2]), static_cast<float>(map[3]));
+    gl.Uniform4f(at.box, static_cast<float>(box[0]), static_cast<float>(box[1]), static_cast<float>(box[2]), static_cast<float>(box[3]));
 }
 
-// Draws `in` to the cells that `out` asks for, along axis `dir` through `kernel`, through `matrix`, or to larger cells without both.
-Status GlGpu::pass(const Level& in, Level& out, int dir, const std::vector<float>& kernel, bool zero, const Matrix* matrix) {
-    int pairs = matrix ? kMatrix : kernel.empty() ? kHalve : static_cast<int>(kernel.size()) / 2;
-    if (pairs > 0) pairs = pairs <= 2 ? 2 : pairs <= 5 ? 5 : std::max(pairs, kMaxPairs); // few programs, also while sigma is animated
-    if (pairs > kMaxPairs) return Status::Failed;
+// Draws the cells that `out` asks for from `in` by program `what`: for a blur along axis `dir` through `kernel`, or halved on the
+// axes where `out` has larger cells, else with the numbers of the effect, which lie as the tool of glsl/ has written them.
+Status GlGpu::draw_to(Level& out, int what, const Level* const* in, bool zero, int dir, const std::vector<float>* kernel, const void* numbers) {
+    const span::Shader* const shader = shader_of(what);
+    const int inputs = shader ? shader->inputs : what == kFlood ? 0 : 1;
+    if (what > 0) what = what <= 2 ? 2 : what <= 5 ? 5 : std::max(what, kMaxPairs); // few programs, also while sigma is animated
+    if (what > kMaxPairs) return Status::Failed;
     const int64_t count = static_cast<int64_t>(out.n[0]) * out.n[1];
     if (out.n[0] > _max_w || out.n[1] > _max_h || count > lim.pixels) return Status::TooLarge;
-    if (!spend(count, pairs == kHalve ? 4 : pairs < 0 ? 1 : 1 + 2 * pairs)) return Status::OverBudget;
-    const Program* p = program(pairs, zero);
+    if (!spend(count, what == kHalve ? 4 : what < 0 ? std::max(1, inputs) : 1 + 2 * what)) return Status::OverBudget;
+    const Program* p = program(what, zero);
     if (!p) return Status::Failed;
     Status why = Status::Ok;
     const Scratch* to = take(out.n[0], out.n[1], _format, false, why);
@@ -433,42 +500,49 @@ Status GlGpu::pass(const Level& in, Level& out, int dir, const std::vector<float
     gl.BindFramebuffer(kFramebuffer, to->fbo);
     gl.Viewport(0, 0, out.n[0], out.n[1]);
     gl.UseProgram(p->name);
-    if (pairs > 0) {
-        float tap[(kMaxPairs + 1) * 2] = {0.0f, kernel[0]};
-        for (size_t i = 1, k = 1; k < kernel.size(); ++i, k += 2) {
-            const float a = kernel[k], b = k + 1 < kernel.size() ? kernel[k + 1] : 0.0f;
-            tap[i * 2] = static_cast<float>(k) + (a + b > 0.0f ? b / (a + b) : 0.0f);
+    if (what > 0) {
+        const std::vector<float>& k = *kernel;
+        float tap[(kMaxPairs + 1) * 2] = {0.0f, k[0]};
+        for (size_t i = 1, j = 1; j < k.size(); ++i, j += 2) {
+            const float a = k[j], b = j + 1 < k.size() ? k[j + 1] : 0.0f;
+            tap[i * 2] = static_cast<float>(j) + (a + b > 0.0f ? b / (a + b) : 0.0f);
             tap[i * 2 + 1] = a + b;
         }
-        gl.Uniform2fv(p->tap, pairs + 1, tap);
+        gl.Uniform2fv(p->tap, what + 1, tap);
         gl.Uniform2f(p->dir, dir == 0 ? 1.0f : 0.0f, dir == 0 ? 0.0f : 1.0f);
     }
-    if (pairs == kHalve) gl.Uniform2f(p->dir, out.c[0] > in.c[0] ? 0.75f : 0.0f, out.c[1] > in.c[1] ? 0.75f : 0.0f);
-    if (matrix) {
-        float columns[20];
-        for (size_t i = 0; i < 20; ++i) columns[i % 5 * 4 + i / 5] = matrix->m[i];
-        gl.Uniform4fv(p->matrix, 5, columns);
+    if (what == kHalve) gl.Uniform2f(p->dir, out.c[0] > in[0]->c[0] ? 0.75f : 0.0f, out.c[1] > in[0]->c[1] ? 0.75f : 0.0f);
+    if (what == kFlood) gl.Uniform4fv(p->flood, 1, static_cast<const float*>(numbers));
+    for (int i = 0; shader && i < shader->count; ++i) {
+        const span::Number& u = shader->numbers[i];
+        const float* v = reinterpret_cast<const float*>(static_cast<const char*>(numbers) + u.offset);
+        const int at = p->numbers[static_cast<size_t>(i)];
+        u.rows == 4 ? gl.Uniform4fv(at, u.count, v) : gl.Uniform2fv(at, u.count, v);
     }
-    double map[4], box[4];
-    const int at[2] = {in.x, in.y};
-    for (int a = 0; a < 2; ++a) {
-        map[a] = static_cast<double>(out.c[a]) / static_cast<double>(in.c[a]);
-        map[a + 2] = static_cast<double>(out.o[a] - in.o[a]) / static_cast<double>(in.c[a]) + at[a];
-        const double c = static_cast<double>(in.c[a]), o = static_cast<double>(in.o[a]);
-        box[a] = at[a] + std::max(0.5, (in.lo[a] - o) / c);
-        box[a + 2] = at[a] + std::min(in.n[a] - 0.5, (in.hi[a] - o) / c);
-    }
-    draw(*p, in.tex, in.tex_w, in.tex_h, map, box);
+    const auto bind = [&](const Names& names, int unit, const Level& l) {
+        double map[4], box[4];
+        const int at[2] = {l.x, l.y};
+        for (int a = 0; a < 2; ++a) {
+            const double c = static_cast<double>(l.c[a]), o = static_cast<double>(l.o[a]);
+            map[a] = static_cast<double>(out.c[a]) / c;
+            map[a + 2] = static_cast<double>(out.o[a] - l.o[a]) / c + at[a];
+            box[a] = at[a] + std::max(0.5, (l.lo[a] - o) / c);
+            box[a + 2] = at[a] + std::min(l.n[a] - 0.5, (l.hi[a] - o) / c);
+        }
+        picture(names, unit, l.tex, l.tex_w, l.tex_h, map, box);
+    };
+    for (int i = inputs; i-- > 0;) bind(p->in[i], i, *in[i]);
+    gl.DrawArrays(kTriangles, 0, 3);
     return Status::Ok;
 }
 
 int64_t floor_div(int64_t a, int64_t b) { return a >= 0 ? a / b : -((b - 1 - a) / b); }
 
-Status GlGpu::try_blur(const Level& src, const Area& area, const Blur& b, Level& out) {
+Status GlGpu::try_blur(const Level& src, const Box& area, const Blur& b, Level& out) {
     const bool zero = b.edge == Edge::Zero;
     // From some point on nothing changes any more
     const double sigma[2] = {std::min(static_cast<double>(b.sigma_x), 1e8), std::min(static_cast<double>(b.sigma_y), 1e8)};
-    const int64_t from[2] = {area.x0, area.y0}, to[2] = {area.x1, area.y1};
+    const int64_t *from = area.lo, *to = area.hi;
     Level cur = src;
     int64_t cell[2];
     std::vector<float> kernel[2];
@@ -522,19 +596,46 @@ Status GlGpu::try_blur(const Level& src, const Area& area, const Blur& b, Level&
     return Status::Ok;
 }
 
-Status GlGpu::try_matrix(const Level& src, const Area& area, const Matrix& m, Level& out) {
-    const int64_t from[2] = {area.x0, area.y0}, to[2] = {area.x1, area.y1};
+// One pixel from one, on the cells of `src`
+Status GlGpu::single(int what, const Level& src, const Box& area, const void* numbers, Level& out) {
     bool zero = false;
     for (int a = 0; a < 2; ++a) {
         const int64_t extra = src.c[a] > 1 ? 1 : 0;
-        const int64_t lo = floor_div(from[a] - src.o[a], src.c[a]) - extra, hi = floor_div(to[a] - 1 - src.o[a], src.c[a]) + 1 + extra;
+        const int64_t lo = floor_div(area.lo[a] - src.o[a], src.c[a]) - extra, hi = floor_div(area.hi[a] - 1 - src.o[a], src.c[a]) + 1 + extra;
         if (hi - lo > _max_w) return Status::TooLarge;
         out.c[a] = src.c[a];
         out.o[a] = src.o[a] + lo * src.c[a];
         out.n[a] = static_cast<int>(hi - lo);
         zero = zero || (src.c[a] == 1 && (lo < 0 || hi > src.n[a]));
     }
-    return pass(src, out, 0, {}, zero, &m);
+    const Level* const in = &src;
+    return draw_to(out, what, &in, zero, 0, nullptr, numbers);
+}
+
+// One pixel from one of each picture, in full size
+Status GlGpu::whole(int what, const Level* const* src, const Box& area, const void* numbers, Level& out) {
+    for (int a = 0; a < 2; ++a) {
+        if (area.hi[a] - area.lo[a] > _max_w) return Status::TooLarge;
+        out.o[a] = area.lo[a], out.n[a] = static_cast<int>(area.hi[a] - area.lo[a]);
+    }
+    return draw_to(out, what, src, what != kFlood, 0, nullptr, numbers);
+}
+
+// Leaves nothing outside of `keep`. Without a pass if every cell is a pixel.
+Status GlGpu::cut(Level& level, const Box& keep, const Box& need) {
+    if (level.c[0] > 1 || level.c[1] > 1) {
+        Level full;
+        const Status s = flat(level, both(need, keep), full);
+        if (s == Status::Ok) give_back(level.lease), level = full;
+        return s;
+    }
+    for (int a = 0; a < 2; ++a) {
+        const int64_t lo = std::clamp<int64_t>(keep.lo[a] - level.o[a], 0, level.n[a]), hi = std::clamp<int64_t>(keep.hi[a] - level.o[a], lo, level.n[a]);
+        level.o[a] += lo;
+        (a == 0 ? level.x : level.y) += static_cast<int>(lo);
+        level.n[a] = static_cast<int>(hi - lo);
+    }
+    return Status::Ok;
 }
 
 Status GlGpu::upload(const Surface& src, Level& out) {
@@ -555,19 +656,26 @@ Status GlGpu::upload(const Surface& src, Level& out) {
 Status GlGpu::run(const Surface& src, const Area& area, const Effect* effects, size_t n, Image& out) {
     out = Image{};
     if (src.empty() || area.empty() || n == 0) return Status::Failed;
-    if (src.format == Format::A8 && std::any_of(effects, effects + n, [](const Effect& e) { return e.kind == Effect::Kind::Matrix; })) return Status::Failed;
+    bool line = true, curves = false; // each step takes the one before, without any that the test picture of the blur does not show
+    for (size_t i = 0; i < n; ++i) {
+        const Effect& e = effects[i];
+        for (int k = 0; k < e.inputs(); ++k) if (e.input(k, i) == Effect::kBefore) return Status::Failed;
+        if (src.format == Format::A8 && e.kind != Effect::Kind::Blur && e.kind != Effect::Kind::Offset) return Status::Failed;
+        line = line && (e.kind == Effect::Kind::Blur || e.kind == Effect::Kind::Matrix);
+        curves = curves || e.kind == Effect::Kind::Space;
+    }
     if (!caps().blur) return lost() ? Status::Lost : Status::Unsupported;
+    if (curves && !_half) return Status::Unsupported; // 8 bits do not hold dark colours in linear light
+    if (!line && !try_graph()) return lost() ? Status::Lost : Status::Unsupported;
     const Status s = run_chain(src, area, effects, n, out);
-    if (s != Status::TooLarge || !_half) return s;
+    if (s != Status::TooLarge || !_half || curves) return s;
     _half = false; // half the memory
     const Status again = run_chain(src, area, effects, n, out);
     _half = true;
     return again;
 }
 
-Status GlGpu::run_chain(const Surface& src, const Area& area, const Effect* effects, size_t n, Image& out) {
-    begin();
-    Level cur;
+Status GlGpu::open(const Surface& src, Level& cur) {
     if (src.texture) {
         cur.tex = static_cast<unsigned>(src.texture);
         cur.tex_w = src.tex_w, cur.tex_h = src.tex_h;
@@ -581,24 +689,105 @@ Status GlGpu::run_chain(const Surface& src, const Area& area, const Effect* effe
         return s;
     }
     cur.n[0] = src.w, cur.n[1] = src.h;
+    return Status::Ok;
+}
+
+Status GlGpu::run_chain(const Surface& src, const Area& area, const Effect* effects, size_t n, Image& out) {
+    begin();
     _format = src.format == Format::A8 ? Format::A8 : Format::Rgba8;
-    int64_t more[2] = {0, 0}; // that the effects after this one read around the area
-    for (size_t i = 1; i < n; ++i) more[0] += effects[i].reach_x(), more[1] += effects[i].reach_y();
-    for (size_t i = 0; i < n; ++i) {
-        const auto side = [](int64_t v) { return static_cast<int>(std::clamp<int64_t>(v, -(int64_t{1} << 30), int64_t{1} << 30)); };
-        Area need{side(area.x0 - more[0]), side(area.y0 - more[1]), side(area.x1 + more[0]), side(area.y1 + more[1])};
-        if (i + 1 < n && effects[i + 1].repeats()) {
-            need.x0 = std::clamp(need.x0, 0, src.w - 1), need.x1 = std::clamp(need.x1, need.x0 + 1, src.w);
-            need.y0 = std::clamp(need.y0, 0, src.h - 1), need.y1 = std::clamp(need.y1, need.y0 + 1, src.h);
+    const Box rect{{0, 0}, {src.w, src.h}};
+    // From the last step to the first: which pixels of each result the others read, and who reads it last
+    struct Need { Box all, kept; size_t last = 0; };
+    std::vector<Need> need(n + 1); // [0] is the source
+    need[n].all = box_of(area);
+    need[n].last = n;
+    for (size_t i = n; i-- > 0;) {
+        const Effect& e = effects[i];
+        Need& own = need[i + 1];
+        own.kept = e.cut ? both(own.all, box_of(e.keep)) : own.all;
+        if (own.kept.empty()) continue;
+        Box b = own.kept;
+        const int64_t reach[2] = {e.reach_x(), e.reach_y()}, by[2] = {e.kind == Effect::Kind::Offset ? e.offset.dx : 0, e.kind == Effect::Kind::Offset ? e.offset.dy : 0};
+        for (int a = 0; a < 2; ++a) {
+            constexpr int64_t kFar = int64_t{1} << 30;
+            b.lo[a] = std::clamp(b.lo[a] - by[a] - reach[a], -kFar, kFar), b.hi[a] = std::clamp(b.hi[a] - by[a] + reach[a], -kFar, kFar);
+            if (e.repeats()) b.lo[a] = std::clamp<int64_t>(b.lo[a], 0, rect.hi[a] - 1), b.hi[a] = std::clamp<int64_t>(b.hi[a], b.lo[a] + 1, rect.hi[a]);
         }
-        Level next;
-        const Status s = effects[i].kind == Effect::Kind::Matrix ? try_matrix(cur, need, effects[i].matrix, next) : try_blur(cur, need, effects[i].blur, next);
-        give_back(cur.lease);
-        if (s != Status::Ok) return s == Status::Failed && lost() ? Status::Lost : s;
-        cur = next;
-        if (i + 1 < n && effects[i + 1].repeats()) cur.lo[0] = cur.lo[1] = 0.5, cur.hi[0] = src.w - 0.5, cur.hi[1] = src.h - 0.5;
-        if (i + 1 < n) more[0] -= effects[i + 1].reach_x(), more[1] -= effects[i + 1].reach_y();
+        for (int k = 0; k < e.inputs(); ++k) {
+            Need& from = need[static_cast<size_t>(e.input(k, i) + 1)];
+            from.all = around(from.all, b);
+            from.last = std::max(from.last, i);
+        }
     }
+    std::vector<Level> made(n + 1);
+    Status s = open(src, made[0]);
+    // Gives back what no step from `next` on reads. An offset shares the texture of what it moves.
+    const auto free_until = [&](size_t next) {
+        for (size_t i = 0; i < made.size(); ++i) {
+            const uint32_t lease = made[i].lease;
+            if (!lease || (next <= n && need[i].last >= next)) continue;
+            made[i].lease = 0;
+            if (std::none_of(made.begin(), made.end(), [&](const Level& l) { return l.lease == lease; })) give_back(lease);
+        }
+    };
+    for (size_t i = 0; i < n && s == Status::Ok; ++i) {
+        const Effect& e = effects[i];
+        const Need& own = need[i + 1];
+        if (own.all.empty()) continue; // nobody reads it
+        Level& next = made[i + 1];
+        if (own.kept.empty()) { // one pixel of nothing
+            s = flood({{0, 0}, {1, 1}}, Flood{}, next);
+            continue;
+        }
+        Level a = e.inputs() > 0 ? made[static_cast<size_t>(e.input(0, i) + 1)] : Level{};
+        switch (e.kind) {
+        case Effect::Kind::Blur:
+            if (e.repeats()) for (int k = 0; k < 2; ++k) a.lo[k] = 0.5, a.hi[k] = static_cast<double>(rect.hi[k]) - 0.5;
+            s = try_blur(a, own.kept, e.blur, next);
+            break;
+        case Effect::Kind::Matrix: {
+            const pixel::MatrixNumbers c = numbers_of(e.matrix);
+            s = single(what_of(Pixel::kMatrix), a, own.kept, &c, next);
+            break;
+        }
+        case Effect::Kind::Space: s = single(what_of(e.space == Space::Linear ? Pixel::kTo_linear : Pixel::kTo_srgb), a, own.kept, nullptr, next); break;
+        case Effect::Kind::Flood: s = flood(own.kept, e.flood, next); break;
+        case Effect::Kind::Composite: {
+            const pixel::CompositeNumbers c = numbers_of(e.composite);
+            const Level* const two[2] = {&a, &made[static_cast<size_t>(e.input(1, i) + 1)]};
+            s = whole(what_of(Pixel::kComposite), two, own.kept, &c, next);
+            break;
+        }
+        case Effect::Kind::Offset:
+            next = a;
+            next.o[0] += e.offset.dx, next.o[1] += e.offset.dy;
+            break;
+        }
+        if (s == Status::Ok && e.cut && !box_of(e.keep).holds(own.all)) {
+            Level l = next;
+            const bool shared = e.kind == Effect::Kind::Offset;
+            if (shared) l.lease = 0; // belongs to what was moved
+            s = cut(l, box_of(e.keep), own.all);
+            if (shared && !l.lease) l.lease = next.lease;
+            next = l;
+        }
+        free_until(i + 1);
+    }
+    Level& last = made[n];
+    if (s == Status::Ok) { // the caller gets a texture of the library that holds the whole area
+        Box held;
+        for (int a = 0; a < 2; ++a) held.lo[a] = last.o[a], held.hi[a] = last.o[a] + last.n[a] * last.c[a];
+        if (!last.lease || !held.holds(box_of(area))) {
+            Level full;
+            s = flat(last, box_of(area), full);
+            give_back(last.lease);
+            last = full;
+        }
+    }
+    const Level cur = last;
+    if (s == Status::Ok) last.lease = 0;
+    free_until(n + 1);
+    if (s != Status::Ok) return s == Status::Failed && lost() ? Status::Lost : s;
     out.texture = cur.tex;
     out.lease = cur.lease;
     out.tex_w = cur.tex_w, out.tex_h = cur.tex_h;
@@ -630,7 +819,7 @@ Status GlGpu::store_level(const Image& image, const Surface& dst) {
     if (!spend(count, 1)) return Status::OverBudget;
     if (dst.pixels && (dst.format != image.format || dst.pitch < static_cast<size_t>(dst.w) * pixel_bytes(dst.format) || dst.pitch % pixel_bytes(dst.format) != 0))
         return Status::Failed;
-    const Program* p = program(0, false);
+    const Program* p = program(kCopy, false);
     if (!p) return Status::Failed;
     uint32_t lease = 0;
     if (dst.texture) {
@@ -651,7 +840,8 @@ Status GlGpu::store_level(const Image& image, const Surface& dst) {
     double map[4] = {(image.u1 - image.u0) * tw / dst.w, (image.v1 - image.v0) * th / dst.h, image.u0 * tw, image.v0 * th};
     if (dst.texture) map[2] -= map[0] * dst.x, map[3] -= map[1] * dst.y;
     const double box[4] = {image.uv_min[0] * tw, image.uv_min[1] * th, image.uv_max[0] * tw, image.uv_max[1] * th};
-    draw(*p, static_cast<unsigned>(image.texture), image.tex_w, image.tex_h, map, box);
+    picture(p->in[0], 0, static_cast<unsigned>(image.texture), image.tex_w, image.tex_h, map, box);
+    gl.DrawArrays(kTriangles, 0, 3);
     if (!dst.pixels) {
         gl.FramebufferTexture2D(kFramebuffer, kColorAttachment0, kTexture2d, 0, 0); // does not keep the texture of the caller
         return Status::Ok;
@@ -666,6 +856,62 @@ Status GlGpu::store_level(const Image& image, const Surface& dst) {
 }
 
 // What the context can do
+
+// Noise and hard edges, for a small and a wide blur with both kinds of edges, and for a graph
+constexpr int kW = 61, kH = 43;
+std::vector<uint8_t> test_noise() {
+    std::vector<uint8_t> noise(static_cast<size_t>(kW) * kH * 4u);
+    uint32_t seed = 1;
+    for (size_t i = 0; i < noise.size(); i += 4) {
+        seed = seed * 1664525u + 1013904223u;
+        const uint32_t a = (i / 4u) % kW < kW / 2 ? 255u : (seed >> 24);
+        noise[i + 3] = static_cast<uint8_t>(a);
+        for (size_t k = 0; k < 3; ++k) noise[i + k] = static_cast<uint8_t>(((seed >> (k * 8u)) & 255u) * a / 255u);
+    }
+    return noise;
+}
+
+int largest(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    int d = 0;
+    for (size_t i = 0; i < a.size(); ++i) d = std::max(d, std::abs(static_cast<int>(a[i]) - static_cast<int>(b[i])));
+    return d;
+}
+
+// A shadow beside a flood, in linear light if the textures hold it
+bool GlGpu::try_graph() {
+    if (_graph >= 0) return _graph != 0;
+    _graph = 0;
+    std::vector<Effect> g;
+    g.push_back(_half ? Effect::of(Space::Linear) : Effect::of(Matrix{}));
+    Matrix shade;
+    for (float& v : shade.m) v = 0.0f;
+    shade.m[4] = 0.8f, shade.m[9] = 0.3f, shade.m[18] = 0.9f;
+    g.push_back(Effect::of(shade));
+    g.push_back(Effect::of(Offset{5, -3}));
+    g.back().cut = true;
+    g.back().keep = {8, 2, 50, 40};
+    g.push_back(Effect::of(Composite{}));
+    g.back().in = 0, g.back().in2 = 2;
+    g.push_back(Effect::of(Flood{{0.1f, 0.2f, 0.3f, 0.5f}}));
+    g.back().cut = true;
+    g.back().keep = {20, 10, 70, 30};
+    g.push_back(Effect::of(Composite{Composite::Op::Arithmetic, {0.5f, 0.6f, 0.4f, 0.02f}}));
+    g.back().in = 3, g.back().in2 = 4;
+    if (_half) g.push_back(Effect::of(Space::Srgb));
+    const std::vector<uint8_t> noise = test_noise();
+    std::vector<uint8_t> want = noise, got(noise.size());
+    apply(Surface::memory(want.data(), kW, kH, Format::Rgba8), g.data(), g.size());
+    const uint64_t work = _work;
+    Image image;
+    const bool ok = run_chain(Surface::memory(const_cast<uint8_t*>(noise.data()), kW, kH, Format::Rgba8), {0, 0, kW, kH}, g.data(), g.size(), image) == Status::Ok &&
+                    store_level(image, Surface::memory(got.data(), kW, kH, Format::Rgba8)) == Status::Ok;
+    release(image);
+    _work = work;
+    const int off = ok ? largest(got, want) : 255;
+    if (ok && off > (_half ? 2 : 4)) _error = "the test picture of graphs differs by " + std::to_string(off);
+    _graph = ok && off <= (_half ? 2 : 4);
+    return _graph != 0;
+}
 
 void GlGpu::ask() {
     _asked = true;
@@ -695,16 +941,7 @@ void GlGpu::ask() {
     _max_h = std::min(side, view[1]);
     _caps.max_side = std::min(_max_w, _max_h);
 
-    // Noise and hard edges through a small and a wide blur, with both kinds of edges
-    constexpr int kW = 61, kH = 43;
-    std::vector<uint8_t> noise(static_cast<size_t>(kW) * kH * 4u);
-    uint32_t seed = 1;
-    for (size_t i = 0; i < noise.size(); i += 4) {
-        seed = seed * 1664525u + 1013904223u;
-        const uint32_t a = (i / 4u) % kW < kW / 2 ? 255u : (seed >> 24);
-        noise[i + 3] = static_cast<uint8_t>(a);
-        for (size_t k = 0; k < 3; ++k) noise[i + k] = static_cast<uint8_t>(((seed >> (k * 8u)) & 255u) * a / 255u);
-    }
+    const std::vector<uint8_t> noise = test_noise();
     for (const bool half : {true, false}) {
         if (half && (_version < 300 || !lim.half_float)) continue;
         _caps.half_float = _half = half;
@@ -715,11 +952,11 @@ void GlGpu::ask() {
             blur(Surface::memory(want.data(), kW, kH, Format::Rgba8), b);
             const Effect e = Effect::of(b);
             Image image;
-            ok = run_chain(Surface::memory(noise.data(), kW, kH, Format::Rgba8), {0, 0, kW, kH}, &e, 1, image) == Status::Ok &&
+            ok = run_chain(Surface::memory(const_cast<uint8_t*>(noise.data()), kW, kH, Format::Rgba8), {0, 0, kW, kH}, &e, 1, image) == Status::Ok &&
                  store_level(image, Surface::memory(got.data(), kW, kH, Format::Rgba8)) == Status::Ok;
             release(image);
             if (!ok) break;
-            for (size_t i = 0; i < got.size(); ++i) _caps.blur_error = std::max(_caps.blur_error, std::abs(static_cast<int>(got[i]) - static_cast<int>(want[i])));
+            _caps.blur_error = std::max(_caps.blur_error, largest(got, want));
         }
         _work = 0;
         _caps.blur = ok && _caps.blur_error <= (half ? 2 : 3);

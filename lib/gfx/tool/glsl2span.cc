@@ -167,6 +167,9 @@ private:
             case Op::kRcp: return "1.0f / " + a(k);
             case Op::kSqrt: return "sqrt(" + a(k) + ")";
             case Op::kRsq: return "1.0f / sqrt(" + a(k) + ")";
+            case Op::kExp2: return "exp2(" + a(k) + ")";
+            case Op::kLog2: return "log2(" + a(k) + ")";
+            case Op::kPow: return "pow(" + a(k) + ", " + b(k) + ")";
             case Op::kFloor: return "floor(" + a(k) + ")";
             case Op::kFract: return a(k) + " - floor(" + a(k) + ")";
             case Op::kSlt: return compare(" < ");
@@ -264,6 +267,7 @@ int main(int argc, char** argv) {
         w.write();
         for (const glsl::Uniform& u : e.program.uniforms) {
             if (u.sampler != glsl::kNoSlot) continue;
+            if (u.rows != 2 && u.rows != 4) fail(e.file, "uniforms have to be vec2 or vec4");
             members += "    float " + w.name(u);
             if (u.array > 1 || u.cols > 1) members += "[" + std::to_string(u.array * u.cols) + "]";
             if (u.rows > 1) members += "[" + std::to_string(u.rows) + "]";

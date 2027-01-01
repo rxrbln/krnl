@@ -4,8 +4,7 @@
 
 #pragma once
 
-#include "gfx/blur.h"
-#include "gfx/matrix.h"
+#include "gfx/effect.h"
 
 #include <algorithm>
 #include <cmath>
@@ -88,6 +87,75 @@ inline Plane crop(const Plane& p, const gfx::Area& a) {
     for (int y = a.y0; y < a.y1; ++y) for (int x = a.x0; x < a.x1; ++x) for (int c = 0; c < p.n; ++c)
         out.v.push_back(x < 0 || y < 0 || x >= p.w || y >= p.h ? 0.0 : p.v[(static_cast<size_t>(y) * static_cast<size_t>(p.w) + static_cast<size_t>(x)) * static_cast<size_t>(p.n) + static_cast<size_t>(c)]);
     return out;
+}
+
+// One colour channel, not premultiplied, by IEC 61966-2-1
+inline double reference_curve(double c, gfx::Space to) {
+    c = std::clamp(c, 0.0, 1.0);
+    if (to == gfx::Space::Linear) return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+    return c <= 0.0031308 ? c * 12.92 : 1.055 * std::pow(c, 1.0 / 2.4) - 0.055;
+}
+
+inline double reference_composite(const gfx::Composite& c, double t, double b, double ta, double ba) {
+    using Op = gfx::Composite::Op;
+    switch (c.op) {
+    case Op::Over: return t + b * (1.0 - ta);
+    case Op::In: return t * ba;
+    case Op::Out: return t * (1.0 - ba);
+    case Op::Atop: return t * ba + b * (1.0 - ta);
+    case Op::Xor: return t * (1.0 - ba) + b * (1.0 - ta);
+    case Op::Lighter: return t + b;
+    case Op::Arithmetic: break;
+    }
+    return static_cast<double>(c.k[0]) * t * b + static_cast<double>(c.k[1]) * t + static_cast<double>(c.k[2]) * b + static_cast<double>(c.k[3]);
+}
+
+// A graph on a picture of RGBA with `pad` pixels of nothing around it, enough for all that the steps move and spread; then the part `area`
+inline Plane reference_graph(const Plane& src, const std::vector<gfx::Effect>& graph, int pad, const gfx::Area& area) {
+    using gfx::Effect;
+    const gfx::Area all{-pad, -pad, src.w + pad, src.h + pad};
+    std::vector<Plane> made{crop(src, all)};
+    const int w = made[0].w, h = made[0].h;
+    for (size_t i = 0; i < graph.size(); ++i) {
+        const Effect& e = graph[i];
+        const auto input = [&](int k) -> const Plane& { return made[static_cast<size_t>(e.input(k, i) + 1)]; };
+        Plane out{w, h, 4, std::vector<double>(made[0].v.size(), 0.0)};
+        const auto each = [&](auto&& f) { for (size_t at = 0; at < out.v.size(); at += 4) f(at); };
+        switch (e.kind) {
+        case Effect::Kind::Blur: // what repeats are the edges of the source
+            out = e.repeats() ? reference_blur(crop(input(0), {pad, pad, pad + src.w, pad + src.h}), all, e.blur) : reference_blur(input(0), {0, 0, w, h}, e.blur);
+            break;
+        case Effect::Kind::Matrix: out = reference_matrix(input(0), e.matrix); break;
+        case Effect::Kind::Offset: out = crop(input(0), {-e.offset.dx, -e.offset.dy, w - e.offset.dx, h - e.offset.dy}); break;
+        case Effect::Kind::Flood:
+            each([&](size_t at) { for (size_t c = 0; c < 4; ++c) out.v[at + c] = static_cast<double>(e.flood.c[c]) * 255.0; });
+            break;
+        case Effect::Kind::Composite: {
+            const Plane &t = input(0), &b = input(1);
+            each([&](size_t at) {
+                const double ta = t.v[at + 3] / 255.0, ba = b.v[at + 3] / 255.0, a = std::clamp(reference_composite(e.composite, ta, ba, ta, ba), 0.0, 1.0);
+                for (size_t c = 0; c < 3; ++c) out.v[at + c] = std::clamp(reference_composite(e.composite, t.v[at + c] / 255.0, b.v[at + c] / 255.0, ta, ba), 0.0, a) * 255.0;
+                out.v[at + 3] = a * 255.0;
+            });
+            break;
+        }
+        case Effect::Kind::Space: {
+            const Plane& in = input(0);
+            each([&](size_t at) {
+                const double a = in.v[at + 3];
+                for (size_t c = 0; c < 3; ++c) out.v[at + c] = a > 0.0 ? reference_curve(in.v[at + c] / a, e.space) * a : 0.0;
+                out.v[at + 3] = a;
+            });
+            break;
+        }
+        }
+        if (e.cut) for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+            if (x - pad >= e.keep.x0 && x - pad < e.keep.x1 && y - pad >= e.keep.y0 && y - pad < e.keep.y1) continue;
+            for (int c = 0; c < 4; ++c) out.v[(static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 4u + static_cast<size_t>(c)] = 0.0;
+        }
+        made.push_back(std::move(out));
+    }
+    return crop(made.back(), {area.x0 + pad, area.y0 + pad, area.x1 + pad, area.y1 + pad});
 }
 
 template <class T> Plane plane_of(const std::vector<T>& px, int w, int h, int n) { return {w, h, n, std::vector<double>(px.begin(), px.end())}; }

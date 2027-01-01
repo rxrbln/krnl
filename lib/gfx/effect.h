@@ -1,0 +1,87 @@
+// Effects: what each one is, chains and graphs of them, and the way through memory. gpu.h has the way through shaders.
+// Copyright (C) 2027 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "blur.h"
+#include "matrix.h"
+#include "surface.h"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace gfx {
+
+// Moves a picture by whole pixels.
+struct Offset {
+    int dx = 0, dy = 0;
+};
+
+// One colour, premultiplied, everywhere
+struct Flood {
+    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+};
+
+// Two premultiplied pictures, T on top of B with the alphas ta and ba:
+//   Over T + B (1 - ta)   In T ba   Out T (1 - ba)   Atop T ba + B (1 - ta)   Xor T (1 - ba) + B (1 - ta)   Lighter T + B
+//   Arithmetic k0 T B + k1 T + k2 B + k3
+// Alpha is cut off to 0 to 1, then the colours to 0 to alpha.
+struct Composite {
+    enum class Op : uint8_t { Over, In, Out, Atop, Xor, Lighter, Arithmetic };
+    Op    op = Op::Over;
+    float k[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    // The same for every operator: T (f0 + f1 ba) + B (f2 + f3 ta) + f4 T B + f5
+    void factors(float f[6]) const;
+};
+
+// To linear light or back to sRGB by the curves of IEC 61966-2-1, on colours that are not premultiplied
+enum class Space : uint8_t { Linear, Srgb };
+
+// One step: what is done, its numbers, and to what. No code.
+struct Effect {
+    enum class Kind : uint8_t { Blur, Matrix, Offset, Flood, Composite, Space };
+    static constexpr int kBefore = -2; // the result of the step before, of the first one the source
+    static constexpr int kSource = -1;
+
+    Kind      kind = Kind::Blur;
+    bool      cut = false;   // outside of `keep`, in pixels of the source, is nothing
+    Space     space = Space::Linear;
+    int       in = kBefore;  // or the number of an earlier step
+    int       in2 = kSource; // what Composite draws on
+    Area      keep;
+    Blur      blur;
+    Matrix    matrix;
+    Offset    offset;
+    Flood     flood;
+    Composite composite;
+
+    static Effect of(const Blur& b) { Effect e; e.blur = b; return e; }
+    static Effect of(const Matrix& m) { Effect e; e.kind = Kind::Matrix; e.matrix = m; return e; }
+    static Effect of(const Offset& o) { Effect e; e.kind = Kind::Offset; e.offset = o; return e; }
+    static Effect of(const Flood& f) { Effect e; e.kind = Kind::Flood; e.flood = f; return e; }
+    static Effect of(const Composite& c) { Effect e; e.kind = Kind::Composite; e.composite = c; return e; }
+    static Effect of(Space s) { Effect e; e.kind = Kind::Space; e.space = s; return e; }
+
+    // Distance in pixels over which it spreads colour
+    int reach_x() const { return kind == Kind::Blur ? blur_reach(blur.sigma_x) : 0; }
+    int reach_y() const { return kind == Kind::Blur ? blur_reach(blur.sigma_y) : 0; }
+    bool repeats() const { return kind == Kind::Blur && blur.edge == Edge::Repeat; }
+    int inputs() const { return kind == Kind::Flood ? 0 : kind == Kind::Composite ? 2 : 1; }
+    // Number of the step that input 0 or 1 of step `i` comes from, kSource, or kBefore if there is no such step
+    int input(int k, size_t i) const {
+        const int at = k == 0 ? in : in2;
+        if (at == kBefore) return static_cast<int>(i) - 1;
+        return at >= kSource && at < static_cast<int>(i) ? at : kBefore;
+    }
+};
+
+// One step in memory: all pictures are RgbaF of the same size, `out` may be one of the inputs. `in` is not read by a flood,
+// `in2` only by Composite. `keep` counts from the first pixel. Every way is within 2 of 255 of what is said above.
+bool apply(const Effect& e, const Surface& in, const Surface& in2, const Surface& out);
+
+// All steps on a picture of RGBA in memory, in place. What they move out of it is lost for the steps after them.
+bool apply(const Surface& picture, const Effect* effects, size_t n);
+
+} // namespace gfx

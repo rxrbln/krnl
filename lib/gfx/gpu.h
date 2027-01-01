@@ -4,39 +4,13 @@
 
 #pragma once
 
-#include "blur.h"
-#include "matrix.h"
-#include "surface.h"
+#include "effect.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <string>
 
 namespace gfx {
-
-// One step of a chain: what is done and its numbers, no code
-struct Effect {
-    enum class Kind : uint8_t { Blur, Matrix };
-    Kind kind = Kind::Blur;
-    Blur blur;
-    Matrix matrix;
-
-    static Effect of(const Blur& b) {
-        Effect e;
-        e.blur = b;
-        return e;
-    }
-    static Effect of(const Matrix& m) {
-        Effect e;
-        e.kind = Kind::Matrix;
-        e.matrix = m;
-        return e;
-    }
-    // Distance in pixels over which it spreads colour
-    int reach_x() const { return kind == Kind::Blur ? blur_reach(blur.sigma_x) : 0; }
-    int reach_y() const { return kind == Kind::Blur ? blur_reach(blur.sigma_y) : 0; }
-    bool repeats() const { return kind == Kind::Blur && blur.edge == Edge::Repeat; }
-};
 
 // What the context can do, asked from it and tried with a small picture, never taken from its name
 struct Caps {
@@ -45,6 +19,7 @@ struct Caps {
     bool half_float = false;  // passes keep 16 bit floats, else 8 bits
     bool blur = false;        // the test picture came out as in C++
     int  blur_error = -1;     // the largest difference in it, of 255
+    // Chains of blurs and matrices go by this; everything else is tried with a picture of its own at the first use
 };
 
 // Milliseconds that effects may take in C++ before a caller should start a Gpu: making and trying the programs takes about as
@@ -89,9 +64,10 @@ public:
 
     virtual const Caps& caps() = 0;
 
-    // Draws `src` through `n` effects. `area` is the part of the result that is wanted, in pixels of `src`; it may reach beyond it.
+    // Draws `src` through `n` effects, the last one is the result. `area` is the part of it that is wanted, in pixels of `src`;
+    // it may reach beyond it.
     // Outside of `src` is nothing; an effect with Edge::Repeat repeats what is at the edges of `src` when it is its turn.
-    // A picture in memory is uploaded first. The caller releases `out`.
+    // Space needs Caps::half_float. A picture in memory is uploaded first. The caller releases `out`.
     virtual Status run(const Surface& src, const Area& area, const Effect* effects, size_t n, Image& out) = 0;
     // Draws a result in full size into a texture or into memory of the size of its area.
     virtual Status store(const Image& image, const Surface& dst) = 0;
