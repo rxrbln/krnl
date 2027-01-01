@@ -731,7 +731,8 @@ void trap_dispatch(TrapFrame32* frame) {
     }
 
     if (g_callbacks && g_callbacks->on_user_fault) {
-        g_callbacks->on_user_fault(frame->tt, frame->pc, frame->sfar & ~0xFFFu);
+        const uint32_t va = frame->tt == 0x01u ? frame->pc : frame->sfar; // a fetch need not set sfar
+        g_callbacks->on_user_fault(frame->tt, frame->pc, va & ~0xFFFu);
         if (g_current_task) {
             *frame = *g_current_task;
             return;

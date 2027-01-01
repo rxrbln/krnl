@@ -583,7 +583,8 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
     }
 
     if (g_callbacks && g_callbacks->on_user_fault) {
-        g_callbacks->on_user_fault(frame->tt, frame->tpc, frame->sfar & ~0x1FFFULL);
+        const bool fetch = frame->tt == 0x64u || frame->tt == 0x08u; // sfar is of the data MMU
+        g_callbacks->on_user_fault(frame->tt, frame->tpc, (fetch ? frame->tpc : frame->sfar) & ~0x1FFFULL);
         if (g_current_task) {
             *frame = *g_current_task;
             return;

@@ -1250,6 +1250,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
 
     uint32_t dar = 0;
     asm volatile("mfdar %0" : "=r"(dar));
+    if (frame->vector == 0x400u) dar = frame->srr0; // a fetch does not set it
     if (g_callbacks && g_callbacks->on_user_fault) {
         g_callbacks->on_user_fault(frame->vector, frame->srr0, dar);
         if (g_current_task) {
