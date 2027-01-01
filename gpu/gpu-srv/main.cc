@@ -662,6 +662,33 @@ bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, 
 }
 namespace gpusrv_int {
 
+// After a firmware fallback, retry only a preferred mode explicitly
+// advertised by the console driver. Leave multi-output policy to the client.
+static bool boot_mode(fb::FbDev* dev, const char* cmdline) {
+    const char* value;
+    size_t len;
+    if (!dev->hw_get_modes || !dev->hw_set_mode || dev->hw_crtc_count ||
+        !usr::cmdline_value(cmdline, "vbe=", value, len) || len < 3) return false;
+    constexpr char preferred_mode[] = "preferred";
+    const bool preferred = len == sizeof(preferred_mode) - 1 && !__builtin_memcmp(value, preferred_mode, len);
+    gpu::Vec<abi::DrmModeInfo> modes;
+    dev->hw_get_modes(dev, modes);
+    for (const auto& m : modes) {
+        if (!(m.flags & abi::kDrmModeFlagPreferred) || !m.width || !m.height) continue;
+        if (!preferred) {
+            char size[24];
+            const size_t n = usr::fmt_append(size, 0, "%ux%u", m.width, m.height);
+            if (n != len || __builtin_memcmp(size, value, n)) continue;
+        }
+        if (m.width == dev->width && m.height == dev->height) return false;
+        // Check the minimum storage at the current depth. The driver checks
+        // its pitch alignment, and set_mode protects existing allocations.
+        if (dev->vram_bytes && uint64_t{m.width} * (dev->bpp / 8u) > dev->vram_bytes / m.height) return false;
+        return set_mode(dev, m.width, m.height, dev->depth());
+    }
+    return false;
+}
+
 gpu::Vec<uint8_t> g_cmd; // the command that runs, out of reach of the client
 
 uint64_t g_vram_heap_base = 0;
@@ -691,7 +718,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (scope.bdf != fb::kAnyPci) usr::pci_format_bdf(pci_name, scope.bdf);
 
     fb::FbDev* dev = nullptr;
-    const bool native = scope.console && !usr::cmdline_has(ring, "gpu=boot"); // see probe_display()
+    usr::Vec<char> cmdline;
+    const bool have_cmdline = scope.console && usr::read_cmdline(ring, cmdline);
+    const bool native = scope.console && !(have_cmdline && usr::cmdline_has_token(cmdline.data(), "gpu=boot"));
     if (auto* dcp_probe = native ? &fb::probe_apple_dcp : nullptr) {
         abi::PlatformDevInfo dcp_dev{};
         if (usr::find_platform_dev(ring, abi::kPlatformAppleDcp, dcp_dev)) {
@@ -730,6 +759,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (dev->sys_reach && dev->sys_reach < dev->sys_limit) dev->sys_limit = dev->sys_reach;
     }
 
+    if (dev && native && have_cmdline) (void)boot_mode(dev, cmdline.data());
     const unsigned card = scope.card;
     char fb_dir[24], ctl_path[32], data_path[32], modes_path[32], edid_path[32], crtcs_path[32], drm_path[32];
     usr::fmt_append(fb_dir, 0, "/dev/fb%u", card);

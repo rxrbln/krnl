@@ -54,6 +54,41 @@ const GemBo* bo(uint32_t h) {
     return nullptr;
 }
 
+void boot_modes() {
+    fb::FbDev d{};
+    d.width = 640, d.height = 480, d.vram_bytes = 8u << 20;
+    d.set_depth(32);
+    d.hw_get_modes = [](fb::FbDev*, gpu::Vec<abi::DrmModeInfo>& modes) {
+        abi::DrmModeInfo m{};
+        m.width = 800, m.height = 600;
+        (void)modes.push(m);
+        m.width = 1366, m.height = 768, m.flags = abi::kDrmModeFlagPreferred;
+        (void)modes.push(m);
+    };
+    static unsigned calls;
+    d.hw_set_mode = [](fb::FbDev* dev, uint32_t w, uint32_t h, uint32_t depth) {
+        ++calls;
+        if (w != 1366 || h != 768 || depth != 32) return false;
+        dev->width = w, dev->height = h;
+        return true;
+    };
+    for (auto arg : {"", "vbe=1", "xvbe=1366x768", "vbe=1366x768x", "vbe=800x600", "vbe=1366x768 vbe=1"})
+        check(!boot_mode(&d, arg) && !calls, "ignore unavailable or unrequested preferred mode");
+    d.vram_bytes = 1366 * 768 * 4 - 1;
+    check(!boot_mode(&d, "vbe=preferred") && !calls, "insufficient memory");
+    ++d.vram_bytes;
+    check(boot_mode(&d, "quiet vbe=1366x768 test") && calls == 1, "explicit preferred size");
+    check(!boot_mode(&d, "vbe=preferred") && calls == 1, "already running preferred mode");
+    d.width = 640, d.height = 480;
+    check(boot_mode(&d, "vbe=preferred") && calls == 2, "use advertised dimensions");
+    d.width = 640, d.height = 480;
+    d.hw_crtc_count = [](fb::FbDev*) { return 2u; };
+    check(!boot_mode(&d, "vbe=preferred") && calls == 2, "leave multi-output configuration intact");
+    d.hw_crtc_count = nullptr;
+    d.hw_set_mode = [](fb::FbDev*, uint32_t, uint32_t, uint32_t) { return false; };
+    check(!boot_mode(&d, "vbe=preferred") && d.width == 640, "driver refusal keeps firmware mode");
+}
+
 void moving_mode_set() {
     File a(51);
     abi::DrmReq r{};
@@ -85,6 +120,7 @@ fb::FbDev* fb::probe_fb(abi::IoRing&) {
 }
 
 int main() {
+    boot_modes();
     std::thread(server_main, 0).detach();
     moving_mode_set();
     printf("mode_test: %d checks, %d failed\n", g_checks, g_failed);

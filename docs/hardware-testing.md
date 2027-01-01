@@ -57,6 +57,12 @@ mode alone. Keep it within the first 127 bytes of the kernel command line.
 On x86_64 check the VBE framebuffer line in `dmesg` and the active mode in
 `cat /dev/fb0/ctl` after starting `gpu-srv`. UEFI uses its own graphics path.
 
+For a single-output console, `gpu-srv` retries `vbe=WIDTHxHEIGHT` if the
+driver advertises that size as preferred and the firmware used another
+size. Use `vbe=preferred` to request the driver's preferred size without
+specifying dimensions. The early console still uses the firmware mode.
+Omit the option or use `gpu=boot` to skip this retry.
+
 ### USB stick for 32-bit PCs
 
 ```
