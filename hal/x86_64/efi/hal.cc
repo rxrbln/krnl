@@ -579,6 +579,7 @@ uint64_t boot_memory_end() {
 struct PageFmt {
     bool kGiant;
     uint64_t table(uint64_t pa) const { return pa | 3u; }                            // P | RW
+    uint64_t phys(const uint64_t* t) const { return reinterpret_cast<uintptr_t>(t); }
     uint64_t block(uint64_t pa) const { return pa | 3u | (1u << 7) | (1u << 8) | (g_nx_kernel ? kNx : 0); } // P|RW|PS|G
     bool valid(uint64_t e) const { return (e & 1u) != 0; }
     uint64_t* next(uint64_t e) const {

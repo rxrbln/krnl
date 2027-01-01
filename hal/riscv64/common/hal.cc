@@ -372,7 +372,7 @@ void init_cpu_records(uintptr_t dtb_addr) {
         }
         (void)g_cpu.grow(next_idx, g_mem, g_ram_end, [&](uint32_t c, Cpu& rec) {
             init_cpu_record(rec, c, ordered[c]);
-            rec.topo = hal::CpuTopology{.hw_id = static_cast<uint32_t>(ordered[c]), .package = 0, .die = 0, .core = c, .thread = 0, .node = 0, .valid = 1};
+            rec.topo = hal::CpuTopology{.hw_id = ordered[c], .package = 0, .die = 0, .core = c, .thread = 0, .node = 0, .valid = 1};
         });
     }
 }
@@ -390,6 +390,7 @@ bool cpu_topology(hal::CpuTopology* out) {
 struct PageFmt {
     static constexpr bool kGiant = true;
     uint64_t table(uint64_t pa) const { return make_pte(pa, kPteV); }
+    uint64_t phys(const uint64_t* t) const { return ptr_phys(t); }
     uint64_t block(uint64_t pa) const { return make_pte(pa, ram_pte_flags()); }
     bool valid(uint64_t e) const { return (e & kPteV) != 0; }
     uint64_t* next(uint64_t e) const {

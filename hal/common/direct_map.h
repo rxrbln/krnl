@@ -10,13 +10,14 @@ namespace hal {
 
 // Maps [base, end) from first_gib on; top has one entry per 512 GiB. Gigabytes only partly RAM get 2 MiB entries,
 // so nothing else is mapped. New tables come from below table_limit; returns where they ran out, or end.
-// Fmt: table(pa), block(pa) make entries, next(entry) is the table behind one or nullptr, kGiant allows 1 GiB blocks.
+// Fmt: table(pa), block(pa) make entries, next(entry) is the table behind one or nullptr, phys(table) its address,
+// kGiant allows 1 GiB blocks.
 template <typename Fmt>
 uint64_t map_direct_range(MemMap& mem, uint64_t* top, uint64_t base, uint64_t end, uint64_t first_gib, uint64_t table_limit, const Fmt& fmt) {
     constexpr uint64_t kGiB = 1ULL << 30, kBlock = 2ULL << 20;
     auto below = [&](uint64_t& entry) {
         uint64_t* t = fmt.next(entry);
-        if (!t && (t = static_cast<uint64_t*>(mem.alloc(4096, table_limit)))) entry = fmt.table(reinterpret_cast<uintptr_t>(t));
+        if (!t && (t = static_cast<uint64_t*>(mem.alloc(4096, table_limit)))) entry = fmt.table(fmt.phys(t));
         return t;
     };
     for (uint64_t pa = base & ~(kBlock - 1u); pa < end; pa = (pa & ~(kGiB - 1u)) + kGiB) {

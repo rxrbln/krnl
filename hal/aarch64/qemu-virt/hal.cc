@@ -672,6 +672,7 @@ void init_aarch64_mmu() {
 struct PageFmt {
     static constexpr bool kGiant = true;
     uint64_t table(uint64_t pa) const { return pa | kDescValid | kDescTable; }
+    uint64_t phys(const uint64_t* t) const { return ptr_phys(t); }
     uint64_t block(uint64_t pa) const { return pa | kRamAttr; }
     bool valid(uint64_t e) const { return (e & kDescValid) != 0; }
     uint64_t* next(uint64_t e) const {
@@ -1122,7 +1123,7 @@ void init_cpu_records_acpi(const hal::AcpiInfo& acpi) {
     }
     (void)g_cpu.grow(next_idx, g_mem, g_ram_end, [&](uint32_t c, Cpu& rec) {
         init_cpu_record(rec, c, ordered[c]);
-        rec.topo = hal::CpuTopology{.hw_id = static_cast<uint32_t>(ordered[c]), .package = 0, .die = 0, .core = c, .thread = 0, .node = 0, .valid = 1};
+        rec.topo = hal::CpuTopology{.hw_id = ordered[c], .package = 0, .die = 0, .core = c, .thread = 0, .node = 0, .valid = 1};
     });
 }
 
