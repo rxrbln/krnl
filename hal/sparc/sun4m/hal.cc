@@ -419,7 +419,9 @@ bool flush_windows() {
         }
         if (!g_callbacks || !g_callbacks->on_user_fault) halt();
         const hal::TaskContext* ctx = g_current_ctx;
-        g_callbacks->on_user_fault(0x09u, g_current_task->pc, window_fault_va(w[0], copy_to_user(w[0], w + 1, 4u)));
+        hal::PhysAddr pa = 0;
+        const bool first_ok = (w[0] & 7u) == 0 && translate_user(w[0], true, &pa);
+        g_callbacks->on_user_fault(0x09u, g_current_task->pc, window_fault_va(w[0], first_ok));
         if (g_current_ctx != ctx) return false;
     }
     return true;
@@ -434,7 +436,7 @@ bool fetch_window() {
         if ((sp & 7u) == 0 && first && translate_user(sp + 60u, false, &pa)) break;
         if (!g_callbacks || !g_callbacks->on_user_fault) halt();
         const hal::TaskContext* ctx = g_current_ctx;
-        g_callbacks->on_user_fault(0x09u, g_current_task->pc, window_fault_va(sp, first));
+        g_callbacks->on_user_fault(0x09u, g_current_task->pc, window_fault_va(sp, (sp & 7u) == 0 && first));
         if (g_current_ctx != ctx) return false;
     }
     return true;
@@ -698,7 +700,8 @@ void trap_dispatch(TrapFrame32* frame) {
     if (from_user && (frame->tt == 0x05u || frame->tt == 0x06u)) {
         uint32_t w[16];
         if (frame->tt == 0x05u || ((frame->sfar & 7u) == 0 && copy_from_user(w, frame->sfar, sizeof(w)))) return;
-        const hal::VirtAddr va = window_fault_va(frame->sfar, copy_from_user(w, frame->sfar, 4u));
+        const bool first_ok = (frame->sfar & 7u) == 0 && copy_from_user(w, frame->sfar, 4u);
+        const hal::VirtAddr va = window_fault_va(frame->sfar, first_ok);
         if (g_callbacks && g_callbacks->on_user_fault) g_callbacks->on_user_fault(0x09u, frame->pc, va);
         if (g_current_task) *frame = *g_current_task;
         return;

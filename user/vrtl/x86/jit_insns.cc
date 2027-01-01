@@ -2134,6 +2134,7 @@ void Lowering::call_x87(const JitInsn& n) {
     const uint32_t op = in.op, r = in.reg & 7u, rm = in.rm & 7u;
     if (_uses_x87) sync_x87_top();
     for (Value& v : _env.x87) v = nullptr; // the call may change them
+    const Value had_error = !_uses_x87 ? x87_error(offsetof(X87, sw)) : nullptr;
     const auto call_as = [&](JitCalls::X87Part part, uint32_t code, Value low, Value mid, Value high) {
         const Value zero = _b.c(0);
         return _b.call(helper(Helper::kX87), {_state, _b.c(code | static_cast<uint32_t>(part) << 16), low ? low : zero, mid ? mid : zero, high ? high : zero}, true);
@@ -2198,7 +2199,12 @@ void Lowering::call_x87(const JitInsn& n) {
     } else {
         call(JitCalls::X87Part::kExecute);
     }
-    if (!_uses_x87) return;
+    if (!_uses_x87) {
+        const size_t eip_off = offsetof(JitState, x87) + offsetof(X87, error_ip);
+        const Value newly = _b.op(::Op::And, is(::Op::Eq, had_error, _b.c(0)), is(::Op::Ne, x87_error(offsetof(X87, sw)), _b.c(0)));
+        keep(4, eip_off, _b.select(newly, _b.c(static_cast<uint32_t>(n.rip)), kept(4, eip_off)));
+        return;
+    }
     _b.store(4, _x87_top_slot, _b.op(::Op::And, _b.op(::Op::ShrL, kept(2, offsetof(JitState, x87) + offsetof(X87, sw)), _b.c(11)), _b.c(7)));
     if (_fpu == Fpu::kExtended) _b.store(1, _b.at(_state, static_cast<uint32_t>(offsetof(JitState, x87) + offsetof(X87, wide))), _b.c(0xFF)); // empty ones may not have been
     else if (may_widen) check_x87(n.rip + in.len);
@@ -2210,7 +2216,7 @@ bool Lowering::plain_x87(const JitInsn& n) {
     if (!supports_x87(in)) return false;
     const uint32_t op = in.op, r = in.reg & 7u, rm = in.rm & 7u;
     const bool mem = in.mod != 3;
-    if (!_uses_x87 && (_shape.flat & JitShape::kNumericError) && X87::waits(op, mem, r, rm)) x87_no_error();
+    if (!_uses_x87 && X87::waits(op, mem, r, rm)) x87_no_error();
     const size_t sw_off = offsetof(JitState, x87) + offsetof(X87, sw), cw_off = offsetof(JitState, x87) + offsetof(X87, cw);
     auto ld_int = [&](uint32_t bytes) -> Value {
         if (const Value ca = cached_addr(in, bytes, false)) return guest_load(bytes, ca);
@@ -2246,7 +2252,11 @@ bool Lowering::plain_x87(const JitInsn& n) {
         else set_reg(kAx, 2, sw);
         return true;
     }
-    if (!mem && op == 0xDB && r == 4 && rm == 2) return keep(2, sw_off, _b.op(::Op::And, kept(2, sw_off), _b.c(0x7F00u))), true; // FNCLEX
+    if (!mem && op == 0xDB && r == 4 && rm == 2) {
+        keep(2, sw_off, _b.op(::Op::And, kept(2, sw_off), _b.c(0x7F00u)));
+        keep(4, offsetof(JitState, x87) + offsetof(X87, error_ip), _b.c(0));
+        return true; // FNCLEX
+    }
     if (_fpu == Fpu::kExtended) {
         if (!extended_x87(n)) call_x87(n);
         return true;
@@ -2383,8 +2393,11 @@ bool Lowering::plain_x87(const JitInsn& n) {
         return true;
     case 0xDD:
         if (mem) {
-            if (r == 0) x87_push(ld_f64());
-            else if (r == 1) fist(8, true, true); // FISTTP m64
+            if (r == 0) { // one that signals is for the interpreter
+                const Value v = ld_f64();
+                x87_only_if(_b.fcmp(::Op::FEq, v, v));
+                x87_push(v);
+            } else if (r == 1) fist(8, true, true); // FISTTP m64
             else {
                 st_f64(x87_quiet(x87_get(0)));
                 if (r == 3) x87_pop();

@@ -22,6 +22,13 @@ Ring* ring_of(uint32_t irq) {
 
 void tell(const Ring& r, const hal::DmaProgress& p) {
     const uint64_t now = g_hal->timer_now();
+    if (kern::PageHeap::direct(r.state)) {
+        auto* const dst = reinterpret_cast<abi::DmaRingState*>(kern::PageHeap::ptr(r.state));
+        dst->errors = p.errors;
+        dst->time = now;
+        __atomic_store_n(&dst->done, p.done, __ATOMIC_RELEASE); // the program looks at done first
+        return;
+    }
     g_hal->phys_write(r.state + offsetof(abi::DmaRingState, errors), &p.errors, sizeof(p.errors));
     g_hal->phys_write(r.state + offsetof(abi::DmaRingState, time), &now, sizeof(now));
     __atomic_thread_fence(__ATOMIC_RELEASE); // the program looks at done first

@@ -325,6 +325,7 @@ struct NfsClient {
     int32_t wr_last = 0;
     uint32_t wr_sent = 0;
     uint64_t write_verifier = 0; // of the last WRITE: changes when the server restarts
+    uint32_t write_committed = 0; // stability level of the last WRITE (2 == FILE_SYNC4)
     uint32_t ra_hits = 0, ra_fills = 0;
     const char* last_err = "none";
     uint32_t last_status = 0;
@@ -1507,7 +1508,7 @@ struct NfsClient {
         if (dec.get_u32() != kOpPutFh || dec.get_u32() != kNfs4Ok) return abi::kErrInval;
         if (dec.get_u32() != kOpWrite || dec.get_u32() != kNfs4Ok) return abi::kErrInval;
         const uint32_t wrote = dec.get_u32();
-        (void)dec.get_u32(); // committed
+        write_committed = dec.get_u32();
         write_verifier = dec.get_u64();
         return dec.ok ? static_cast<int32_t>(wrote) : abi::kErrInval;
     }
@@ -2036,7 +2037,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (OpenFid& f = g_fids[fid - 1]; reply_status > 0) {
                     f.lost = f.lost || (f.dirty && f.verifier != g_nfs.write_verifier);
                     f.verifier = g_nfs.write_verifier;
-                    f.dirty = true;
+                    if (g_nfs.write_committed != 2u) f.dirty = true;
                 }
                 if (count > 1) {
                     int32_t left = reply_status;

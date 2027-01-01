@@ -251,7 +251,9 @@ void Dos::find_calibration() {
     for (uint32_t i = 0; i <= bytes - sizeof(kCalibration); ++i)
         if (p[i] == kCalibration[0] && !memcmp(p + i, kCalibration, sizeof(kCalibration))) {
             const uint8_t call[2] = {0xE6, kFirmwarePort};
-            _vm.put(from + i + static_cast<uint32_t>(sizeof(kCalibration) - sizeof(call)), call);
+            const uint32_t at = from + i + static_cast<uint32_t>(sizeof(kCalibration) - sizeof(call));
+            _vm.put(at, call);
+            if (_vm.software() && _machine) _machine->cpu(0).interpreter().jit().invalidate_range(at, sizeof(call));
         }
 }
 

@@ -35,6 +35,11 @@ Win::Win(Vm& vm, Console& console, bool allow_window, bool allow_sound)
 Win::~Win() {
     for (int pid : _win16_children) (void)waitpid(pid, nullptr, WNOHANG);
     _win16_children.clear();
+    for (Child& c : _children) {
+        if (!c.ended) (void)waitpid(static_cast<pid_t>(c.pid), nullptr, WNOHANG);
+        if (c.start_fd >= 0) (void)::close(c.start_fd), c.start_fd = -1;
+    }
+    _children.clear();
     flush_registry();
     stop_dsound_worker();
     d3d_shutdown();

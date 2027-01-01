@@ -651,13 +651,19 @@ uint8_t Ems::move(abi::x86::VmRegs& g) {
     }
     const auto load = [&](const Region& r, std::vector<uint8_t>& to) {
         if (!planes(r)) return each(r, q.bytes, [&to](const uint8_t* p, uint32_t n) { to.insert(to.end(), p, p + n); });
+        const uint32_t addr = linear(r.place, r.offset);
+        if (uint64_t{addr} + q.bytes > 0x100000ull) return uint8_t{kTooFar};
         to.resize(q.bytes);
-        return _machine->copy_from_guest(linear(r.place, r.offset), to.data(), q.bytes) ? uint8_t{kOk} : uint8_t{kTooFar};
+        return _machine->copy_from_guest(addr, to.data(), q.bytes) ? uint8_t{kOk} : uint8_t{kTooFar};
     };
     const auto store = [&](const Region& r, const std::vector<uint8_t>& from) {
         const uint8_t* p = from.data();
-        const uint8_t st = !planes(r) ? each(r, q.bytes, [&p](uint8_t* to, uint32_t n) { memcpy(to, p, n), p += n; })
-                           : _machine->copy_to_guest(linear(r.place, r.offset), p, q.bytes) ? uint8_t{kOk} : uint8_t{kTooFar};
+        uint8_t st = kOk;
+        if (!planes(r)) st = each(r, q.bytes, [&p](uint8_t* to, uint32_t n) { memcpy(to, p, n), p += n; });
+        else {
+            const uint32_t addr = linear(r.place, r.offset);
+            st = uint64_t{addr} + q.bytes <= 0x100000ull && _machine->copy_to_guest(addr, p, q.bytes) ? uint8_t{kOk} : uint8_t{kTooFar};
+        }
         if (st == kOk) note_ems_dirty(r);
         return st;
     };

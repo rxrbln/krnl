@@ -209,6 +209,7 @@ std::vector<std::string> Program::own_options(char* const* argv) const {
         if (!value) out.push_back(*a);
         else if (value == *a) out.pop_back(); // the option before it
     }
+    if (out.size() > 1u && out.back() == "--") out.pop_back();
     return out;
 }
 

@@ -181,6 +181,7 @@ struct Fat32Fs : Geometry {
         return cache.insert_or_acquire(sec, [&](uint64_t old, uint8_t* data) {
             if (sec_io(true, static_cast<uint32_t>(old), static_cast<uint32_t>(reinterpret_cast<char*>(data) - shm_buf))) return true;
             write_lost = true;
+            metadata_failed = true;
             if (ex.fat) ex.failed = true;
             return false;
         }, hit);
@@ -927,9 +928,17 @@ int32_t make_directory(Fat32Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg) {
     dot[11] = kAttrDir;
     wr_le16(dot + 20, static_cast<uint16_t>(clus >> 16));
     wr_le16(dot + 26, static_cast<uint16_t>(clus));
-    fs.dir_write_at(clus, 0, dot);
+    if (!fs.dir_write_at(clus, 0, dot)) {
+        fs.metadata_failed = true;
+        fs.free_chain(clus);
+        return abi::kErrIo;
+    }
     dot[1] = '.';
-    fs.dir_write_at(clus, 1, dot);
+    if (!fs.dir_write_at(clus, 1, dot)) {
+        fs.metadata_failed = true;
+        fs.free_chain(clus);
+        return abi::kErrIo;
+    }
     if (!fs.set_parent(clus, parent_clus)) {
         fs.free_chain(clus);
         return abi::kErrIo;

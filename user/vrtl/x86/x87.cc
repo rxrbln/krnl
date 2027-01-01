@@ -204,7 +204,15 @@ bool X87::execute(uint32_t op, uint32_t reg, uint32_t rm) {
         if (compare(get(rm), false) && reg == 3) pop();
         return true;
     case 0xD9:
-        if (reg == 0) return push(is_empty(rm) ? F80::indefinite() : get(rm)), true;
+        if (reg == 0) {
+            if (is_empty(rm)) {
+                sw = static_cast<uint16_t>((sw | kExcStack) & ~kC1Bit);
+                raise(kExcInvalid);
+                if (!(cw & kExcInvalid)) return true;
+                return push(F80::indefinite()), true;
+            }
+            return push(get(rm)), true;
+        }
         if (reg == 1) {
             const F80 a = get(0), b = get(rm);
             const bool ea = is_empty(0), eb = is_empty(rm);

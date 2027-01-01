@@ -28,6 +28,8 @@ LLDLINK := lld-link
 # the first of these tool prefixes that is installed, else the last
 find_cross_prefix = $(firstword $(foreach p,$(1),$(if $(shell command -v $(p)g++ 2>/dev/null),$(p))) $(lastword $(1)))
 MKE2FS  ?= $(shell command -v mke2fs 2>/dev/null || echo /sbin/mke2fs)
+OVMF    ?= /usr/share/qemu/edk2-x86_64-code.fd
+comma   := ,
 
 ifeq ($(ARCH),riscv64)
   PLATFORM    ?= qemu-virt
@@ -288,7 +290,6 @@ else ifeq ($(ARCH),x86_64)
   USER_LD     := user/user64.ld
   RIVR_TARGET := x86-64-krnl
   OVMF_VARS   ?=
-  OVMF        ?= /usr/share/qemu/edk2-x86_64-code.fd
   QEMU        := qemu-system-x86_64
   QEMUFLAGS   := -machine pc -smp 2 -nographic -no-reboot -m 256M -drive if=pflash,format=raw,readonly=on,file=$(OVMF) \
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
@@ -346,7 +347,7 @@ else ifeq ($(ARCH),hppa)
   PLATFORM    ?= b160l
   HPPA_PREFIX ?= $(call find_cross_prefix,/srv/t2/build/hppa-desktop-26.11-desktop-hppa-linux/TOOLCHAIN/cross/bin/hppa-t2-linux-gnu- hppa-linux-gnu-)
   HPPA_PREFIX := $(HPPA_PREFIX)
-  HPPA_LIBGCC ?= $(shell $(HPPA_PREFIX)gcc -print-libgcc-file-name)
+  HPPA_LIBGCC ?= $(shell $(HPPA_PREFIX)gcc -march=1.1 -mdisable-fpregs -print-libgcc-file-name 2>/dev/null)
   HPPA_LIBGCC := $(HPPA_LIBGCC)
   CXX         := $(HPPA_PREFIX)g++
   AS          := $(HPPA_PREFIX)gcc
@@ -368,7 +369,7 @@ else ifeq ($(ARCH),m68k)
   PLATFORM    ?= next
   M68K_PREFIX ?= $(call find_cross_prefix,/home/ai/src/m68k/toolchain/bin/m68k-elf- m68k-linux-gnu- m68k-elf-)
   M68K_PREFIX := $(M68K_PREFIX)
-  M68K_LIBGCC ?= $(shell $(M68K_PREFIX)gcc -print-libgcc-file-name)
+  M68K_LIBGCC ?= $(shell $(M68K_PREFIX)gcc -mcpu=68030 -msoft-float -print-libgcc-file-name 2>/dev/null)
   M68K_LIBGCC := $(M68K_LIBGCC)
   CXX         := $(M68K_PREFIX)g++
   AS          := $(M68K_PREFIX)gcc
@@ -1519,7 +1520,7 @@ endif
 	@cp assets/ca-certificates.crt $(IMAGE_DIR)/ext2root/etc/ssl/certs/ca-certificates.crt
 	@mkdir -p $(IMAGE_DIR)/ext2root/lib/firmware/bnx2
 	@cp $(BNX2_FILES) $(IMAGE_DIR)/ext2root/lib/firmware/bnx2/
-	@$(MKE2FS) -q -t ext2 -b 4096 -O none,filetype $(if $(KRNL_DISK_UUID),-U $(KRNL_DISK_UUID) -E hash_seed=$(KRNL_DISK_UUID)) -F -d $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img $(EXT2_SIZE_MIB)M
+	@$(MKE2FS) -q -t ext2 -b 4096 -O none,filetype $(if $(KRNL_DISK_UUID),-U $(KRNL_DISK_UUID)) -E $(if $(KRNL_DISK_UUID),hash_seed=$(KRNL_DISK_UUID)$(comma))root_owner=0:0 -F -d $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img $(EXT2_SIZE_MIB)M
 	@python3 scripts/ext2-root-owner.py $(IMAGE_DIR)/ext2.img $(IMAGE_DIR)/ext2root $(MKE2FS)
 	@dd if=$(IMAGE_DIR)/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
 	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,2048 * $(EXT2_SIZE_MIB)); f.write(bytes(16)+p2+bytes(32)+b"\x55\xaa"); f.close()'
@@ -1909,7 +1910,7 @@ $(USER_DIR)/blk_drivers: FORCE
 	@mkdir -p $(@D)
 	@echo '$(BLK_DRIVERS)' | cmp -s - $@ || echo '$(BLK_DRIVERS)' > $@
 
-$(USER_DIR)/blk_partitions.o: blk/blk-srv/partitions.cc blk/blk-srv/partitions.h $(BLK_DRV_H) user/common/vec.h $(ABI_HDRS)
+$(USER_DIR)/blk_partitions.o: blk/blk-srv/partitions.cc blk/blk-srv/partitions.h $(BLK_DRV_H) user/common/crc32.h user/common/vec.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
@@ -1921,7 +1922,7 @@ $(USER_DIR)/blk_raid.o: blk/blk-srv/raid.cc blk/blk-srv/raid.h user/common/crc32
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
-$(USER_DIR)/blk_lvm2.o: blk/blk-srv/lvm2.cc blk/blk-srv/lvm2.h blk/blk-srv/raid.h $(BLK_DRV_H) user/common/vec.h user/common/klog.h user/common/mem.h $(ABI_HDRS)
+$(USER_DIR)/blk_lvm2.o: blk/blk-srv/lvm2.cc blk/blk-srv/lvm2.h blk/blk-srv/raid.h $(BLK_DRV_H) user/common/crc32.h user/common/vec.h user/common/klog.h user/common/mem.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
@@ -2244,7 +2245,7 @@ pxe-stage: all $(EXT2_BIN_ELFS)
 	@cp assets/console8x16.psf build/pxe-ext2/etc/console8x16.psf
 	@mkdir -p build/pxe-ext2/etc/ssl/certs
 	@cp assets/ca-certificates.crt build/pxe-ext2/etc/ssl/certs/ca-certificates.crt
-	@$(MKE2FS) -q -t ext2 -b 1024 -O none,filetype -F -d build/pxe-ext2 build/pxe/ext2-net.img 2048
+	@$(MKE2FS) -q -t ext2 -b 1024 -O none,filetype -E root_owner=0:0 -F -d build/pxe-ext2 build/pxe/ext2-net.img 2048
 	@python3 scripts/ext2-root-owner.py build/pxe/ext2-net.img build/pxe-ext2 $(MKE2FS)
 
 run-pxe: pxe-stage

@@ -69,8 +69,9 @@ try:
         s.settimeout(5)
         s.sendto(b"kr\1\0\0\1\0\0\0\0\0\0\x09localhost\0\0\1\0\1", (server, 53))
         reply = s.recv(1500)
-    a = re.search(rb"\x00\x01\x00\x01.{4}\x00\x04(.{4})", reply[27:], re.S)
-    rcode, addr = reply[3] & 15, socket.inet_ntoa(a.group(1)) if a else None
+    if len(reply) >= 4:
+        a = re.search(rb"\x00\x01\x00\x01.{4}\x00\x04(.{4})", reply[27:], re.S)
+        rcode, addr = reply[3] & 15, socket.inet_ntoa(a.group(1)) if a else None
 except (OSError, AttributeError):
     pass
 print(f"rcode={rcode}" + (" a=" + re.escape(addr) if addr else ""))

@@ -160,7 +160,7 @@ uint32_t Vga::follow(uint64_t now, bool looks) {
     const Beam& b = _beam;
     if (!b.frame_ns || !now) return 0;
     if (!colors_by_line()) _behind = 0;
-    else if (looks && now - _frame_base > next_edge(_seen_at)) _behind = now - _frame_base - next_edge(_seen_at);
+    else if (looks && _frame_base && now > _frame_base && now - _frame_base > next_edge(_seen_at)) _behind = now - _frame_base - next_edge(_seen_at);
     else if (looks) _behind = 0;
     const uint64_t base = _frame_base, d = latch_frame(now - _behind);
     const bool rolled = _frame_base != base;

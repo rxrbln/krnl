@@ -210,12 +210,15 @@ int open_under_root(const char* root, const char* relative) {
         memcpy(name, p, len);
         name[len] = '\0';
         const bool last = slash == nullptr;
-        const int next = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (last ? O_NONBLOCK : 0));
+        const int next = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
         if (next < 0) {
             close(parent);
             return -1;
         }
-        if (last) return next;
+        if (last) {
+            close(parent);
+            return next;
+        }
         if (fstat(next, &st) != 0 || !S_ISDIR(st.st_mode)) {
             close(next);
             close(parent);

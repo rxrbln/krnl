@@ -331,6 +331,7 @@ void ohci_allow_dma(FwHost* host, uint16_t node_id) {
     const uint32_t node = node_id & 0x3Fu;
     if (node == 0x3Fu) return; // broadcast
     auto* c = reinterpret_cast<OhciController*>(host);
+    (void)handle_bus_reset_if_pending(c);
     w32(c->mmio, node < 32u ? kRegPhyReqFilterLoSet : kRegPhyReqFilterHiSet, 1u << (node & 31u));
 }
 

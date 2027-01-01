@@ -3093,6 +3093,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             Child child;
             ret = start_process("", cmd.substr(begin - quoted), _env, _win_cwd, _std, false, child, show && _allow_window ? "window" : "none");
             if (!ret) _win16_children.push_back(static_cast<int>(child.pid)), ret = 33;
+            else if (ret > 31u) ret = 3u; // WinExec errors are <= 31 (3: ERROR_PATH_NOT_FOUND)
             break;
         }
         case 169: ret = available; break;

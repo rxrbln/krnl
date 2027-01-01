@@ -16,12 +16,12 @@ bool Interpreter::step_x87(const Insn& in) {
     const uint32_t op = in.op;
     const uint64_t next = _g.rip + in.len;
     const bool waits = op == 0x9B || X87::waits(op, in.mod != 3, in.reg & 7u, in.rm & 7u);
-    if (waits && (_g.cr0 & kCr0Ne) && _x87.unmasked_error()) return raise_fault(kVecMf);
+    if (waits && _x87.unmasked_error()) {
+        if (_g.cr0 & kCr0Ne) return raise_fault(kVecMf);
+        _machine.fpu_error();
+        _last = true;
+    }
     if (op == 0x9B) { // FWAIT / WAIT
-        if (_x87.unmasked_error()) {
-            _machine.fpu_error();
-            _last = true;
-        }
         _g.rip = next;
         return true;
     }

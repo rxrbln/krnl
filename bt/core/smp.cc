@@ -314,7 +314,7 @@ bool SmpManager::pair_le(uint16_t conn_handle, const BdAddr& local_addr,
 bool SmpManager::encrypt_le_bonded(uint16_t conn_handle, const BdAddr& peer_addr) {
     if (!hci_) return false;
     const Hci::Connection* conn = hci_->find_connection(conn_handle);
-    if (!conn || conn->peer != peer_addr) return false;
+    if (!conn || conn->link_type != LinkType::kLe || conn->peer != peer_addr) return false;
     const Bond* b = find_bond(peer_addr, true);
     if (!b) return false;
     return hci_->send_le_start_encryption(conn_handle, b->rand, b->ediv, b->key);

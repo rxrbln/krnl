@@ -38,7 +38,7 @@ kern::Vec<ProgramFile> g_programs;
 kern::Vec<ProgramRead> g_reads;
 uint32_t g_reads_running = 0;
 
-size_t page_count(uint32_t size) { return (static_cast<size_t>(size) + Pmm::kPageSize - 1u) / Pmm::kPageSize; }
+size_t page_count(uint32_t size) { return size ? (size - 1u) / Pmm::kPageSize + 1u : 0u; }
 
 void wake_waiters(uint32_t svc_idx) {
     for_waiters(WaitOn::kFile, svc_idx, [](Task& t) {
@@ -94,18 +94,23 @@ bool fill_pages(const ProgramRead& r) {
     ProgramFile& f = g_programs[r.program];
     const size_t page_sz = Pmm::kPageSize;
     bool code = false;
+    bool complete = true;
     for (size_t at = 0; at < r.want; at += page_sz) {
         PageEntry& page = f.pages[r.first + at / page_sz];
-        if (page.pa != 0) continue;
+        if (__atomic_load_n(&page.flags, __ATOMIC_ACQUIRE) != 0) continue;
         const hal::PhysAddr pa = g_pmm.alloc_page(PageUse::kUser);
-        if (pa == 0) return at != 0; // who waits for the others goes on, and asks again for this one
+        if (pa == 0) {
+            complete = (at != 0);
+            break; // who waits for the others goes on, and asks again for this one
+        }
         phys_copy_page(pa, shm_page_pa(r.shm, at / page_sz), static_cast<uint32_t>(page_sz));
         if (r.want - at < page_sz) zero_rest(pa, r.want - at);
         if (g_hal->icache_sync) g_hal->icache_sync(pa, page_sz), code = true;
         page.pa = pa;
+        __atomic_store_n(&page.flags, uint8_t{1}, __ATOMIC_RELEASE);
     }
     if (code) icache_sync_other_cpus();
-    return true;
+    return complete;
 }
 
 bool begin_read(uint32_t svc_idx, uint32_t id, uint32_t page) {
@@ -141,7 +146,7 @@ static bool is_file(const ProgramFile& f, const FdEntry& fd, uint32_t size) {
 // The program behind a descriptor, one reference for the caller
 static int32_t program_open(const FdEntry& fd, uint32_t size, uint32_t* id) {
     const ServiceEndpoint* const svc = fd.kind == FdKind::kService ? service_of(fd) : nullptr;
-    if (!svc || !svc->files || size == 0) return abi::kErrInval;
+    if (!svc || !svc->files || size < 52u || size > 0xFFFFF000u) return abi::kErrInval;
     const uint32_t inode = inode_of(fd);
     const bool on_demand = svc->exec && (fd.flags & abi::kOpenExec) != 0 && inode != 0 && !g_hal->flat_memory && g_hal->aspace_query_page;
     size_t free = g_programs.size();
@@ -179,7 +184,7 @@ void program_release(uint32_t id) {
 // Page number `page` of the file, 0 if it has to be read first
 hal::PhysAddr program_page(uint32_t id, size_t page) {
     const PageArray& pages = g_programs[id].pages;
-    return page < pages.size() ? pages[page].pa : 0;
+    return page < pages.size() && __atomic_load_n(&pages[page].flags, __ATOMIC_ACQUIRE) ? pages[page].pa : 0;
 }
 
 // For kSpawn and kExec with kSpawnElfFile: the file of the program once all that is loaded at the start has been read.

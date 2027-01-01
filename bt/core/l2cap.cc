@@ -197,6 +197,7 @@ bool L2cap::request(Channel* ch, uint8_t code) {
     ch->pending_code = code;
     ch->pending_sig_id = next_sig_id();
     ch->pending_retries = 0;
+    ch->pending_ext = 0;
     ch->pending_deadline = now_ms_ + kRtxMs;
     return send_request(*ch);
 }
@@ -380,7 +381,11 @@ void L2cap::handle_conn_rsp(uint16_t conn_handle, uint8_t id, const uint8_t* p, 
     if (ch->state != ChannelState::kWaitConnect || ch->pending_code != kL2capConnReq || id != ch->pending_sig_id) return;
 
     if (result == 0x0001u) {
-        // Pending (e.g., authentication/authorization in progress)
+        // Pending (e.g., authentication/authorization in progress); bound peer extensions
+        if (++ch->pending_ext > 8u) {
+            close_channel(ch, true);
+            return;
+        }
         if (dcid != 0) ch->remote_cid = dcid;
         ch->pending_deadline = now_ms_ + kErtxMs;
         ch->pending_retries = kMaxRetries;
@@ -452,6 +457,10 @@ void L2cap::handle_config_rsp(uint16_t conn_handle, uint8_t id, const uint8_t* p
         return;
     }
     if (flags & 0x0001u) {
+        if (++ch->pending_ext > 8u) {
+            disconnect(ch->local_cid);
+            return;
+        }
         ch->pending_deadline = now_ms_ + kRtxMs;
         return;
     }

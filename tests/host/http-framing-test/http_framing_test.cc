@@ -28,10 +28,14 @@ int main() {
     CHECK(!valid("Content-Length : 0\r\n\r\n"));
     CHECK(!valid("Broken\r\n\r\n"));
     CHECK(!valid("X-Test: a\x01\r\n\r\n"));
+    CHECK(!valid("X-Test: a\x7f\r\n\r\n"));
 
     bool keep = true;
     const char close_tokens[] = "Connection: keep-alive, close\r\n\r\n";
     CHECK(parse_http_framing(close_tokens, close_tokens + sizeof(close_tokens) - 1, keep, false) && !keep);
+    keep = true;
+    const char split_close[] = "Connection: close\r\nConnection: keep-alive\r\n\r\n";
+    CHECK(parse_http_framing(split_close, split_close + sizeof(split_close) - 1, keep, false) && !keep);
     keep = false;
     const char keep_tokens[] = "Connection: close, keep-alive\r\n\r\n";
     CHECK(parse_http_framing(keep_tokens, keep_tokens + sizeof(keep_tokens) - 1, keep, false) && !keep);

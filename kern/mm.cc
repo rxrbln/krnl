@@ -666,6 +666,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 if (!pci_allowed(d, *t) && !hwmon_bridge) return abi::kErrPerm;
                 if (sqe.op_flags == 3 && is_console_panel_dev(d)) panel.takeover();
                 if (sqe.op_flags == abi::kDevMapPciDmaOn) {
+                    if (d.dma_on && d.dma_pid != 0 && d.dma_pid != t->pid) return abi::kErrBusy;
                     if (d.dma_pid != t->pid) { // the first one only looked at it
                         g_pci_devs[i].dma_pid = t->pid;
                         iommu_attach_task_pci(t, d);

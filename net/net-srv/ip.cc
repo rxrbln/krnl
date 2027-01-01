@@ -157,7 +157,9 @@ bool make_room(size_t& keep, size_t add) {
 
 // Room for n elements in v, which counts with all it has allocated
 template <class T> bool make_room(size_t& keep, Vec<T>& v, size_t n) {
-    const size_t add = (v.capacity_for(n) - v.capacity()) * sizeof(T);
+    const size_t cap = v.capacity_for(n);
+    if (!cap) return false;
+    const size_t add = (cap - v.capacity()) * sizeof(T);
     if (!make_room(keep, add)) return false;
     if (v.reserve(n)) return true;
     g_parts_bytes -= add;
@@ -200,7 +202,8 @@ void fragment_input(const Rx& rx, uint32_t ident, uint32_t off, bool more, const
     }
     if ((r->total && to > r->total) || (!more && r->total && to != r->total) ||
         (!more && r->have.size() && r->have[r->have.size() - 1].to > to)) return drop_part(i);
-    if (!make_room(i, r->data, to) || !make_room(i, r->have.list(), r->have.size() + 1u)) return drop_part(i);
+    const size_t want_spans = r->have.size() < Spans::kMax ? r->have.size() + 1u : Spans::kMax;
+    if (!make_room(i, r->data, to) || !make_room(i, r->have.list(), want_spans)) return drop_part(i);
     if (to > r->data.size()) (void)r->data.resize(to);
     if (!r->have.add(0, from, to)) return drop_part(i);
     copy_bytes(r->data.data() + from, d, len);

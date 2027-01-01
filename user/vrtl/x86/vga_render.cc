@@ -353,7 +353,6 @@ uint64_t Vga::reg_fingerprint() const {
     crtc_eff[kVgaCrtcStartLow] = static_cast<uint8_t>(_latched_start);
     uint8_t attr_eff[kVgaAttrRegs];
     __builtin_memcpy(attr_eff, _attr, sizeof(attr_eff));
-    attr_eff[kVgaAttrPan] = _latched_pan;
     // Only scanout-affecting Sequencer and Graphics Controller bits participate in the display fingerprint;
     // drawing registers (Seq Map Mask, GC Set/Reset, Rotate, Read Map, Write/Read Mode, Bit Mask) do not.
     const uint8_t seq_gc_eff[8] = {
@@ -378,6 +377,7 @@ uint64_t Vga::reg_fingerprint() const {
         }
         h = mix_bytes(h, &_dac_hash, sizeof(_dac_hash));
     }
+    attr_eff[kVgaAttrPan] = _latched_pan;
     h = mix_bytes(h, attr_eff, sizeof(attr_eff));
     const uint32_t meta[4] = {_dac_mask, _dac_bits, _latched_start >> 16, _bank};
     return mix_bytes(h, meta, sizeof(meta));
@@ -655,7 +655,8 @@ void Vga::render_vga(Vm& vm, uint64_t now, Picture& p, uint64_t dirty_bands) {
         set_colors(_effect_from);
         uint32_t y = 0;
         for (const Change& c : _effect) {
-            if (c.line > y && c.line < h) rows(y, c.line), y = c.line;
+            if (c.line >= h) break;
+            if (c.line > y) rows(y, c.line), y = c.line;
             set_color(c);
         }
         rows(y, h);

@@ -276,6 +276,13 @@ int main(int argc, char** argv) {
         }
     }
     uint64_t bad = 0;
+    { // Unmasked overflow in to_f32 / to_f64 must not apply the extended-only -24576 bias wrap
+        F80Unit uo(0x377); // OM unmasked
+        const F80 huge{0x8000000000000000ull, static_cast<uint16_t>(16383 + 1500)};
+        if (uo.to_f32(huge) != 0x7F800000u || !(uo.raised & F80Unit::kOverflow)) ++bad, puts("to_f32 unmasked overflow: FAILED");
+        uo.raised = 0;
+        if (uo.to_f64(huge) != 0x7FF0000000000000ull || !(uo.raised & F80Unit::kOverflow)) ++bad, puts("to_f64 unmasked overflow: FAILED");
+    }
     for (const Tally* t : {&add, &sub, &mul, &div, &sqrt, &rint, &scale, &prem, &prem1, &quotient, &significand, &exponent, &compare, &f32, &f64, &i16, &i32, &i64, &bcd, &from32, &from64, &from_int, &narrow,
                            &exp2m1, &ylog2, &ylog2p1, &atan, &sin, &cos, &tan, &constant}) {
         bad += t->bad;

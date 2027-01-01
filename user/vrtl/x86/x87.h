@@ -76,7 +76,7 @@ struct X87 {
     }
     void emms() { tw = 0xFFFF, wide = 0; }
 
-    void clear_exceptions() { sw &= static_cast<uint16_t>(~(kExcMask | kErrorSummary | kBusy | kExcStack)); }
+    void clear_exceptions() { sw &= static_cast<uint16_t>(~(kExcMask | kErrorSummary | kBusy | kExcStack)); error_ip = 0; }
     void raise(uint16_t exc) {
         sw |= exc;
         if (unmasked_error()) sw |= kErrorSummary | kBusy;

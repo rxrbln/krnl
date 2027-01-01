@@ -1038,7 +1038,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr, RingResched& resched) {
                static_cast<uint32_t>(cq_t - cq_head_snap) < abi::kRingCapacity) {
             const uint32_t avail = static_cast<uint32_t>(sq_tail_snap - sq_h);
             abi::Sqe sqe = k_ring->sq[sq_h & abi::kRingMask];
-            normalize_sqe_state(t, sqe);
+            if (static_cast<abi::OpCode>(sqe.opcode) != abi::OpCode::kSigReturn) normalize_sqe_state(t, sqe);
             if (swap_await_operands(t, ring_user_addr, sqe)) {
                 should_resched = true;
                 break;
@@ -1222,7 +1222,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr, RingResched& resched) {
     for (uint32_t i = 0; i < pending && !should_resched &&
          static_cast<uint32_t>(ring.cq_tail - ring.cq_head) + processed < abi::kRingCapacity; ++i) {
         abi::Sqe& sqe = ring.sq[i];
-        normalize_sqe_state(t, sqe);
+        if (static_cast<abi::OpCode>(sqe.opcode) != abi::OpCode::kSigReturn) normalize_sqe_state(t, sqe);
         if (swap_await_operands(t, ring_user_addr, sqe)) {
             should_resched = true;
             break;

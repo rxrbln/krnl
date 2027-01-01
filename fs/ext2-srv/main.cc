@@ -727,7 +727,8 @@ struct Ext2Fs {
         const uint32_t super = has_super(g) ? 1u : 0u, per = block_size / desc_size;
         const bool meta = (feature_incompat & ext2::kIncompatMetaBg) != 0;
         if (meta && g / per >= first_meta_bg) return super + (g % per < 2u || g % per == per - 1u ? 1u : 0u);
-        return super ? 1u + (meta ? first_meta_bg : gd_blocks) + rd_le16(sb_raw + ext2::kSbReservedGdtBlocks) : 0u;
+        const uint32_t gdt = meta && first_meta_bg < gd_blocks ? first_meta_bg : gd_blocks;
+        return super ? 1u + gdt + rd_le16(sb_raw + ext2::kSbReservedGdtBlocks) : 0u;
     }
     uint32_t inode_table_blocks() const {
         return static_cast<uint32_t>((static_cast<uint64_t>(inodes_per_group) * inode_size + block_size - 1u) / block_size);
@@ -852,12 +853,27 @@ struct Ext2Fs {
             const uint32_t lim = (limit < max_bits) ? limit : max_bits;
             const uint32_t start_i = (step == 0 && start_bit < lim) ? start_bit : 0u;
 
-            uint32_t found = find_zero_bit(bm, start_i, lim);
-            if (found == lim && start_i > 0u) found = find_zero_bit(bm, 0u, start_i);
+            uint32_t found = lim;
+            for (uint32_t pass = 0; pass < 2u && found == lim; ++pass) {
+                uint32_t lo = (pass == 0) ? start_i : 0u;
+                const uint32_t hi = (pass == 0) ? lim : start_i;
+                while (lo < hi) {
+                    const uint32_t z = find_zero_bit(bm, lo, hi);
+                    if (z >= hi) break;
+                    if (file_blocks(grp_start + z, 1u) != 0) {
+                        found = z;
+                        break;
+                    }
+                    lo = z + 1u;
+                }
+            }
             if (found >= lim) continue;
 
             uint32_t cap = want;
             if (cap > gf) cap = gf;
+            const uint32_t safe = file_blocks(grp_start + found, cap);
+            if (safe == 0) continue;
+            if (cap > safe) cap = safe;
             uint32_t got = 0;
             while (got < cap && found + got < lim) {
                 const uint32_t bit = found + got;
@@ -3569,7 +3585,7 @@ struct Ext2Fs {
             blk_read_sector(*ring, blk_fd, shm_id, shm_buf, ext2::kSuperOffset / 512u + 1u, sb_raw + 512);
         }
         if (!parse_super()) return false;
-        if (!ok) return load_groups();
+        if (!ok) return load_groups() && find_zones();
         if (!load_groups()) return false;
         const char* const damaged = journal.load(*this, rw);
         if (journal.replayed()) {

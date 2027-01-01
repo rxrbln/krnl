@@ -14,13 +14,21 @@ if len(sys.argv) != 4:
 image, root, mke2fs = sys.argv[1:]
 paths = ["/"]
 for base, dirs, files in os.walk(root):
-    paths += ["/" + os.path.relpath(os.path.join(base, name), root) for name in dirs + files]
-bad = [p for p in paths if "\n" in p or '"' in p]
+    for name in dirs + files:
+        full = os.path.join(base, name)
+        if os.path.islink(full):
+            continue
+        paths.append("/" + os.path.relpath(full, root))
+bad = [p for p in paths if any(c in p for c in '\n\r"\\')]
 if bad:
     sys.exit(f"{image}: debugfs takes no name as {bad[0]!r}")
 commands = "".join(f'sif "{p}" uid 0\nsif "{p}" gid 0\n' for p in sorted(paths))
 beside = os.path.join(os.path.dirname(mke2fs), "debugfs")
-debugfs = beside if "/" in mke2fs and os.access(beside, os.X_OK) else shutil.which("debugfs") or "/sbin/debugfs"
+debugfs = (
+    beside if "/" in mke2fs and os.access(beside, os.X_OK)
+    else shutil.which("debugfs")
+    or next((p for p in ("/sbin/debugfs", "/usr/sbin/debugfs") if os.access(p, os.X_OK)), "/sbin/debugfs")
+)
 r = subprocess.run([debugfs, "-w", "-f", "-", image], input=commands, text=True, capture_output=True)
 errors = [line for line in r.stderr.splitlines() if not line.startswith("debugfs ")] # its exit status is 0 after errors
 if r.returncode or errors:

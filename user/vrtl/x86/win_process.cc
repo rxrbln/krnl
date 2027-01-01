@@ -213,7 +213,7 @@ uint32_t Win::start_process(const std::string& program, const std::string& line,
     args.push_back("--env"), args.push_back("-");
     for (const std::string& e : env)
         if (e.find('=', 1) != std::string::npos) args.push_back("--env"), args.push_back(e);
-    args.push_back("--cwd"), args.push_back(cwd), args.push_back(path);
+    args.push_back("--cwd"), args.push_back(cwd), args.push_back("--"), args.push_back(path);
     if (words.size() > 1u) args.insert(args.end(), words.begin() + 1, words.end());
     std::vector<char*> argv;
     for (std::string& a : args) argv.push_back(a.data());
@@ -277,15 +277,20 @@ uint32_t Win::k32_create_process(Machine&, abi::x86::VmRegs& regs) {
 uint32_t Win::k32_win_exec(Machine&, abi::x86::VmRegs& regs) {
     Child child;
     const uint32_t err = start_process("", read_cstr(arg(regs, 0)), _env, _win_cwd, _std, false, child);
-    return err ? err : 33u; // more than 31 is success
+    if (err) return err > 31u ? 3u : err; // WinExec errors are <= 31 (3: ERROR_PATH_NOT_FOUND)
+    _children.push_back(child);
+    return 33u; // more than 31 is success
 }
 
 bool Win::process_ended(Child& c) const {
     int status = 0;
-    if (!c.ended && ::waitpid(static_cast<pid_t>(c.pid), &status, WNOHANG) != 0) {
-        c.ended = true;
-        if (c.start_fd >= 0) (void)::close(c.start_fd), c.start_fd = -1;
-        if (!c.terminated) c.code = WIFEXITED(status) ? static_cast<uint32_t>(WEXITSTATUS(status)) : 0xC0000005u; // STATUS_ACCESS_VIOLATION
+    if (!c.ended) {
+        const pid_t w = ::waitpid(static_cast<pid_t>(c.pid), &status, WNOHANG);
+        if (w > 0 || (w < 0 && errno == ECHILD)) {
+            c.ended = true;
+            if (c.start_fd >= 0) (void)::close(c.start_fd), c.start_fd = -1;
+            if (!c.terminated) c.code = (w > 0 && WIFEXITED(status)) ? static_cast<uint32_t>(WEXITSTATUS(status)) : 0xC0000005u; // STATUS_ACCESS_VIOLATION
+        }
     }
     return c.ended;
 }

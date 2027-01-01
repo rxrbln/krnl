@@ -24,14 +24,16 @@ def check(ok, what):
         print(f"FAIL: {what}")
 
 
-def response(sock, head_only=False):
-    data = bytearray()
+def response(sock, head_only=False, pending=None):
+    data = pending if pending is not None else bytearray()
     while b"\r\n\r\n" not in data:
         block = sock.recv(4096)
         if not block:
             raise RuntimeError("connection closed before response headers")
         data += block
-    header, body = data.split(b"\r\n\r\n", 1)
+    sep = data.index(b"\r\n\r\n")
+    header = bytes(data[:sep])
+    del data[:sep + 4]
     lines = header.decode("latin1").split("\r\n")
     length = None
     for line in lines[1:]:
@@ -41,12 +43,14 @@ def response(sock, head_only=False):
         raise RuntimeError("response has no Content-Length")
     if head_only:
         return int(lines[0].split()[1]), b"", lines[1:]
-    while len(body) < length:
-        block = sock.recv(min(65536, length - len(body)))
+    while len(data) < length:
+        block = sock.recv(min(65536, length - len(data)))
         if not block:
             raise RuntimeError("truncated response body")
-        body += block
-    return int(lines[0].split()[1]), bytes(body), lines[1:]
+        data += block
+    body = bytes(data[:length])
+    del data[:length]
+    return int(lines[0].split()[1]), body, lines[1:]
 
 
 def request(port, raw, small=False):
@@ -123,8 +127,9 @@ def main():
                 s.settimeout(5)
                 s.connect(("127.0.0.1", http_port))
                 s.sendall(b"GET /dir/data HTTP/1.1\r\nHost: x\r\n\r\nGET /dir/data HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-                first = response(s)
-                second = response(s)
+                pending = bytearray()
+                first = response(s, pending=pending)
+                second = response(s, pending=pending)
                 check(first[0] == 200 and second[0] == 200, "two valid pipelined requests")
 
             status, _, _ = request(http_port, b"GET /escape/motd HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")

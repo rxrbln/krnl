@@ -65,6 +65,7 @@ public:
         uint8_t        pending_sig_id = 0;
         uint8_t        pending_code = 0;
         uint8_t        pending_retries = 0;
+        uint8_t        pending_ext = 0;
         uint32_t       pending_deadline = 0;
         L2capCallbacks cb{};
     };

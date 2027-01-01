@@ -422,13 +422,16 @@ void output(Conn* c) {
         if (n && off && !retx && nic && nic->tx_congested && nic->tx_congested(nic)) break;
         const uint32_t end = c->nxt + n + (fin ? 1 : 0);
         // With nothing in flight a segment the NIC did not take counts as a lost one: its timer repeats it, or gives up.
-        if (!send(c, c->nxt, n, static_cast<uint8_t>(kAck | (n == avail && n ? kPsh : 0) | (fin ? kFin : 0)), &hop,
-                  n > c->mss ? c->mss : 0u) && c->nxt != c->una) break;
+        const bool sent = send(c, c->nxt, n, static_cast<uint8_t>(kAck | (n == avail && n ? kPsh : 0) | (fin ? kFin : 0)), &hop,
+                               n > c->mss ? c->mss : 0u);
+        if (!sent && c->nxt != c->una) break;
         if (retx) c->resent += 1;
         if (c->nxt == c->una) c->progress = g_now;
         c->nxt = end;
-        sent_to(c, end);
+        if (sent) sent_to(c, end);
+        else if (before(c->max, end)) c->max = end;
         if (!c->timer) set_timer(c, c->rto);
+        if (!sent) break;
     }
     // Data waits for a closed window: probe it.
     if (c->nxt == c->una && (c->slen || (c->fin_queued && before(c->nxt, fin_at + 1))) && !c->timer) c->progress = g_now, set_timer(c, c->rto);

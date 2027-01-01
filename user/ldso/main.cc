@@ -950,7 +950,7 @@ static const void* function_code(const void* pointer) {
     for (size_t i = 0; i < g_mod_count; ++i) {
         const Module& m = g_mods[i];
         if (!m.active) continue;
-        bool own = at - reinterpret_cast<uintptr_t>(m.descs) < m.symcount * sizeof(*m.descs);
+        bool own = m.descs && at - reinterpret_cast<uintptr_t>(m.descs) < m.symcount * sizeof(*m.descs);
 #if defined(__hppa__)
         own = own || (at >= m.map_lo && at < m.map_hi); // the linker makes some, too
 #endif
@@ -1406,7 +1406,14 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
         const Module* sm = nullptr;
         const ElfSym* sym = nullptr;
         if (!resolve(false, &s, &sm, &sym)) return false;
-        if (function && sm && sym) s = symbol_pointer(*sm, *sym);
+        if (function && sm && sym) {
+#if defined(KRNL_DESCRIPTORS)
+            const auto i = static_cast<size_t>(sym - sm->symtab);
+            if (sm->descs && i < sm->symcount) s = function_pointer(sm->descs[i], s, *sm);
+#else
+            s = symbol_pointer(*sm, *sym);
+#endif
+        }
         *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
         return true;
     };
@@ -1828,8 +1835,8 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             const Module* sm = nullptr;
             const ElfSym* sym = nullptr;
             if (!resolve(false, &s, &sm, &sym)) return false;
-            // The entry of a symbol has no addend: LLD 19 leaves the symbol's own offset in it
-            const intptr_t sv = sym ? static_cast<intptr_t>(sym->st_value) : A;
+            // DT_REL has no explicit addend (LLD 19 leaves st_value in *where); DT_RELA carries explicit r_addend.
+            const intptr_t sv = sym ? static_cast<intptr_t>(sym->st_value) + (is_rela ? A : 0) : A;
             *where = static_cast<uintptr_t>((sm ? sm->tls_offset : 0) + sv);
             return true;
         }

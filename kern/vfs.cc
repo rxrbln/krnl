@@ -1278,8 +1278,15 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
 // Whether a mount or a bind may be at a name of an open directory: then only its path tells.
 static bool may_be_mounted(Task* t, const ServiceEndpoint& parent, const kern::String& name) {
+    const auto under_parent = [&](const char* path, size_t len) {
+        if (parent.path.size() == 1u && parent.path.data()[0] == '/') return len > 1u && path[0] == '/';
+        return len > parent.path.size() &&
+               str_eq(path, parent.path.size(), parent.path.data()) &&
+               path[parent.path.size()] == '/';
+    };
     const auto ends = [&](const char* path, size_t len) {
-        return len > name.size() && path[len - name.size() - 1u] == '/' && str_eq(path + len - name.size(), name.size(), name.c_str());
+        return under_parent(path, len) && len > name.size() && path[len - name.size() - 1u] == '/' &&
+               str_eq(path + len - name.size(), name.size(), name.c_str());
     };
     for (size_t i = 0; i < g_services.size(); ++i)
         if (g_services[i].active && ends(g_services[i].path.data(), g_services[i].path.size())) return true;

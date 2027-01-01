@@ -648,6 +648,7 @@ uint32_t Win::k32_write_file(Machine& machine, abi::x86::VmRegs& regs) {
         if (wait_file(machine, regs, fd, POLLOUT)) return 0u;
         const ssize_t n = ::write(fd, src + done, std::min(piece, want - done));
         if (n < 0) return done = 0u, set_last_error(error_of(errno)), 0u;
+        if (n == 0) return done = 0u, set_last_error(29u /* ERROR_WRITE_FAULT */), 0u;
         done += static_cast<uint32_t>(n);
     }
     if (out_va) wr32(out_va, done);

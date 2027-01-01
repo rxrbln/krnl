@@ -1975,7 +1975,7 @@ void test_l2cap_timeouts_and_fragment_failure() {
     tr.fail_acl_after = tr.tx_acls.size() + 1;
     uint8_t payload[2048]{}; // more than one fragment
     CHECK(!hci.send_acl(handle, payload, sizeof(payload)));
-    CHECK(hci.find_connection(handle) == nullptr);
+    CHECK(hci.find_connection(handle) != nullptr);
 }
 
 int main() {

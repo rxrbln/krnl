@@ -129,7 +129,7 @@ inline int32_t ring_call_cqe(abi::IoRing& ring, const abi::Sqe& sqe, uint32_t* o
         // Only calls that handlers left by siglongjmp() leave so many: the oldest goes.
         if (abi::atomic_load_acq(&ring.cq_tail) - ring.cq_head > ring.mask) abi::atomic_store_rel(&ring.cq_head, ring.cq_head + 1);
         if (const intptr_t r = ring_enter(ring); r < 0) return static_cast<int32_t>(r);
-    } while (ring.sq_head != ring.sq_tail);
+    } while (abi::atomic_load_acq(&ring.sq_head) != ring.sq_tail);
     abi::Cqe cqe;
     if (!ring_pop_cqe_for(ring, sqe.user_data, cqe)) return abi::kErrInval;
     if (out_flags) *out_flags = cqe.flags;
@@ -440,7 +440,7 @@ inline int32_t open_program(abi::IoRing& ring, const char* path, abi::Sqe& start
     abi::Sqe sq = make_sqe(abi::OpCode::kStat, static_cast<uint32_t>(fd), 0, 0, 0, 1);
     sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
     int32_t r = call_service(ring, sq);
-    if (r >= 0 && (st.kind != 1 || st.size < 52u)) r = abi::kErrInval;
+    if (r >= 0 && (st.kind != 1 || st.size < 52u || st.size > 0xFFFFF000ULL)) r = abi::kErrInval;
     if (r < 0) {
         ring_call(ring, make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 1));
         return r;

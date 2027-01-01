@@ -65,7 +65,7 @@ for dir; do
     cp -r "$dir" "$work/root/dos/$name"
 done
 
-mke2fs -q -t ext2 -b 4096 -O none,filetype -L krnl -U "$uuid" -E hash_seed="$uuid" -F -d "$work/root" "$work/ext2.img" $((mib - 1))M
+mke2fs -q -t ext2 -b 4096 -O none,filetype -L krnl -U "$uuid" -E hash_seed="$uuid",root_owner=0:0 -F -d "$work/root" "$work/ext2.img" $((mib - 1))M
 python3 "$(dirname "$0")/ext2-root-owner.py" "$work/ext2.img" "$work/root" mke2fs
 if [ -n "$network" ]; then
     printf 'sif /etc/network mode 0100600\n' | debugfs -w -f - "$work/ext2.img" > /dev/null 2>&1

@@ -1379,7 +1379,7 @@ int execve(const char* path, char* const argv[], char* const envp[]) {
         }
     }
     free(old_env), free(env), free(args);
-    errno = r < 0 && r != abi::kErrInval ? krnl_libc::err_to_errno(r, EIO) : ENOEXEC;
+    errno = r < 0 && r != abi::kErrInval ? access_errno(r, EIO) : ENOEXEC;
     return -1;
 }
 
