@@ -56,6 +56,7 @@ namespace gfx {
     X(void, Uniform2f, (int, float, float)) \
     X(void, Uniform4f, (int, float, float, float, float)) \
     X(void, Uniform2fv, (int, int, const float*)) \
+    X(void, Uniform4fv, (int, int, const float*)) \
     X(void, GenBuffers, (int, unsigned*)) \
     X(void, DeleteBuffers, (int, const unsigned*)) \
     X(void, BindBuffer, (unsigned, unsigned)) \

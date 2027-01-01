@@ -5,6 +5,7 @@
 #pragma once
 
 #include "blur.h"
+#include "matrix.h"
 #include "surface.h"
 
 #include <cstddef>
@@ -15,18 +16,26 @@ namespace gfx {
 
 // One step of a chain: what is done and its numbers, no code
 struct Effect {
-    enum class Kind : uint8_t { Blur };
+    enum class Kind : uint8_t { Blur, Matrix };
     Kind kind = Kind::Blur;
     Blur blur;
+    Matrix matrix;
 
     static Effect of(const Blur& b) {
         Effect e;
         e.blur = b;
         return e;
     }
+    static Effect of(const Matrix& m) {
+        Effect e;
+        e.kind = Kind::Matrix;
+        e.matrix = m;
+        return e;
+    }
     // Distance in pixels over which it spreads colour
-    int reach_x() const { return blur_reach(blur.sigma_x); }
-    int reach_y() const { return blur_reach(blur.sigma_y); }
+    int reach_x() const { return kind == Kind::Blur ? blur_reach(blur.sigma_x) : 0; }
+    int reach_y() const { return kind == Kind::Blur ? blur_reach(blur.sigma_y) : 0; }
+    bool repeats() const { return kind == Kind::Blur && blur.edge == Edge::Repeat; }
 };
 
 // What the context can do, asked from it and tried with a small picture, never taken from its name
@@ -77,6 +86,7 @@ public:
     virtual const Caps& caps() = 0;
 
     // Draws `src` through `n` effects. `area` is the part of the result that is wanted, in pixels of `src`; it may reach beyond it.
+    // Outside of `src` is nothing; an effect with Edge::Repeat repeats what is at the edges of `src` when it is its turn.
     // A picture in memory is uploaded first. The caller releases `out`.
     virtual Status run(const Surface& src, const Area& area, const Effect* effects, size_t n, Image& out) = 0;
     // Draws a result in full size into a texture or into memory of the size of its area.

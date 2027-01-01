@@ -32,6 +32,7 @@ enum : unsigned {
 constexpr float  kCellSigma = 5.0f;      // a wider blur works on cells, at most this many for a sigma
 constexpr int    kMaxPairs = 8;          // pairs of samples beside the middle one, enough for kCellSigma
 constexpr int    kHalve = -1;            // in place of pairs: the pass to cells of twice the size
+constexpr int    kMatrix = -2;           // and the colour matrix
 constexpr int    kGrain = 64;            // sizes of scratch textures are rounded up to it, so that they are used again
 constexpr uint64_t kKeepFrames = 60;     // a scratch texture that nobody uses
 
@@ -53,6 +54,7 @@ struct Level {
     int      n[2] = {0, 0};
     int64_t  o[2] = {0, 0};
     int64_t  c[2] = {1, 1};
+    double   lo[2] = {-1e18, -1e18}, hi[2] = {1e18, 1e18}; // middle of the first and the last pixel, where an edge is repeated
 };
 
 // Variance in pixels that halving from cells of `from` pixels to those of `to`, by weights 1 3 3 1, and reading between them adds
@@ -97,19 +99,21 @@ private:
         uint32_t lease = 0;
         uint64_t last = 0;
         bool     used = false;
+        bool     half = false;
         bool     upload = false; // holds pictures of 8 bits from memory
     };
     struct Program {
         int      key = 0;
         unsigned name = 0;       // 0 if it did not compile
-        int      tex = -1, texel = -1, map = -1, box = -1, dir = -1, tap = -1;
+        int      tex = -1, texel = -1, map = -1, box = -1, dir = -1, tap = -1, matrix = -1;
         uint64_t last = 0;
     };
 
     void ask();
     Status run_chain(const Surface& src, const Area& area, const Effect* effects, size_t n, Image& out);
     Status try_blur(const Level& src, const Area& area, const Blur& b, Level& out);
-    Status pass(const Level& in, Level& out, int dir, const std::vector<float>& kernel, bool zero);
+    Status try_matrix(const Level& src, const Area& area, const Matrix& m, Level& out);
+    Status pass(const Level& in, Level& out, int dir, const std::vector<float>& kernel, bool zero, const Matrix* matrix = nullptr);
     Status store_level(const Image& image, const Surface& dst);
     Status upload(const Surface& src, Level& out);
     void begin();
@@ -168,6 +172,7 @@ private:
     uint64_t _frame = 0, _work = 0, _tick = 0;
     uint32_t _leases = 0;
     bool     _asked = false, _lost = false;
+    bool     _half = false; // passes of this call keep 16 bit floats
 };
 
 void GlGpu::forget() {
@@ -210,7 +215,7 @@ unsigned GlGpu::compile(unsigned stage, const std::string& text) {
     return 0;
 }
 
-// Reads 2 * pairs + 1 places along a line, each between two samples, or kHalve four around it.
+// Reads 2 * pairs + 1 places along a line, each between two samples, kHalve four around it, kMatrix one.
 // `zero`: outside of the box is nothing, not its edge.
 const GlGpu::Program* GlGpu::program(int pairs, bool zero) {
     const int key = pairs * 2 + (zero ? 1 : 0);
@@ -234,23 +239,28 @@ const GlGpu::Program* GlGpu::program(int pairs, bool zero) {
     fs += "uniform sampler2D u_tex;\n"
           "uniform vec2 u_texel;\n"  // size of a texel
           "uniform vec4 u_map;\n"    // from a pixel of the target to a texel: scale, offset
-          "uniform vec4 u_box;\n"    // of the picture in the texture
+          "uniform vec4 u_box;\n"    // middle of the first and of the last texel of the picture
           "vec4 pick(vec2 p) {\n"
           "    vec4 c = ";
     fs += old ? "texture2D" : "texture";
-    fs += "(u_tex, clamp(p, u_box.xy + 0.5, u_box.zw - 0.5) * u_texel);\n";
+    fs += "(u_tex, clamp(p, u_box.xy, u_box.zw) * u_texel);\n";
     if (zero)
-        fs += "    vec2 part = clamp(p - u_box.xy + 0.5, 0.0, 1.0) * clamp(u_box.zw + 0.5 - p, 0.0, 1.0);\n"
+        fs += "    vec2 part = clamp(p - u_box.xy + 1.0, 0.0, 1.0) * clamp(u_box.zw + 1.0 - p, 0.0, 1.0);\n"
               "    c *= part.x * part.y;\n";
     fs += "    return c;\n}\n";
     const std::string count = std::to_string(pairs + 1);
-    if (pairs != 0) fs += "uniform vec2 u_dir;\n";
+    if (pairs > 0 || pairs == kHalve) fs += "uniform vec2 u_dir;\n";
+    if (pairs == kMatrix) fs += "uniform vec4 u_matrix[5];\n"; // its columns
     if (pairs > 0) fs += "uniform vec2 u_tap[" + count + "];\n"; // distance and weight
     fs += "void main() {\n    vec2 at = gl_FragCoord.xy * u_map.xy + u_map.zw;\n    vec4 sum = pick(at";
     fs += pairs == kHalve ? " + u_dir) + pick(at - u_dir) + pick(at + vec2(u_dir.x, -u_dir.y)) + pick(at - vec2(u_dir.x, -u_dir.y));\n    sum *= 0.25;\n" : ")";
     if (pairs != kHalve) fs += pairs > 0 ? " * u_tap[0].y;\n    for (int i = 1; i < " + count + "; ++i) {\n"
                       "        vec2 by = u_dir * u_tap[i].x;\n"
                       "        sum += (pick(at + by) + pick(at - by)) * u_tap[i].y;\n    }\n" : ";\n";
+    if (pairs == kMatrix)
+        fs += "    vec3 c = sum.a > 0.0 ? sum.rgb / sum.a : vec3(0.0);\n"
+              "    sum = clamp(u_matrix[0] * c.r + u_matrix[1] * c.g + u_matrix[2] * c.b + u_matrix[3] * sum.a + u_matrix[4], 0.0, 1.0);\n"
+              "    sum.rgb *= sum.a;\n";
     fs += old ? "    gl_FragColor = sum;\n}\n" : "    o_color = sum;\n}\n";
     if (const unsigned f = _vertex_shader ? compile(kFragmentShader, fs) : 0) {
         p.name = gl.CreateProgram();
@@ -274,6 +284,7 @@ const GlGpu::Program* GlGpu::program(int pairs, bool zero) {
             p.box = gl.GetUniformLocation(p.name, "u_box");
             p.dir = gl.GetUniformLocation(p.name, "u_dir");
             p.tap = gl.GetUniformLocation(p.name, "u_tap");
+            p.matrix = gl.GetUniformLocation(p.name, "u_matrix");
         }
     }
     _programs.push_back(p);
@@ -301,12 +312,12 @@ GlGpu::Scratch* GlGpu::take(int w, int h, Format format, bool upload, Status& wh
         return nullptr;
     }
     const int tw = std::min((w + kGrain - 1) / kGrain * kGrain, _max_w), th = std::min((h + kGrain - 1) / kGrain * kGrain, _max_h);
-    const bool half = _caps.half_float && !upload;
+    const bool half = _half && !upload;
     size_t best = _scratch.size();
     for (size_t i = 0; i < _scratch.size(); ++i) {
         const Scratch& s = _scratch[i];
         // Not one that is much larger, which a small picture would keep from a large one
-        if (s.used || s.format != format || s.upload != upload || s.w < tw || s.h < th || s.w > tw * 2 || s.h > th * 2) continue;
+        if (s.used || s.format != format || s.upload != upload || s.half != half || s.w < tw || s.h < th || s.w > tw * 2 || s.h > th * 2) continue;
         if (best == _scratch.size() || s.bytes < _scratch[best].bytes) best = i;
     }
     if (best == _scratch.size()) {
@@ -315,6 +326,7 @@ GlGpu::Scratch* GlGpu::take(int w, int h, Format format, bool upload, Status& wh
         s.w = tw, s.h = th;
         s.format = format;
         s.upload = upload;
+        s.half = half;
         s.bytes = static_cast<size_t>(tw) * static_cast<size_t>(th) * each;
         while (_bytes + s.bytes > lim.scratch_bytes) {
             size_t oldest = _scratch.size();
@@ -404,14 +416,14 @@ void GlGpu::draw(const Program& p, unsigned tex, int tex_w, int tex_h, const dou
     gl.DrawArrays(kTriangles, 0, 3);
 }
 
-// Draws `in` to the cells that `out` asks for, along axis `dir` through `kernel`, or to larger cells without one.
-Status GlGpu::pass(const Level& in, Level& out, int dir, const std::vector<float>& kernel, bool zero) {
-    int pairs = kernel.empty() ? kHalve : static_cast<int>(kernel.size()) / 2;
+// Draws `in` to the cells that `out` asks for, along axis `dir` through `kernel`, through `matrix`, or to larger cells without both.
+Status GlGpu::pass(const Level& in, Level& out, int dir, const std::vector<float>& kernel, bool zero, const Matrix* matrix) {
+    int pairs = matrix ? kMatrix : kernel.empty() ? kHalve : static_cast<int>(kernel.size()) / 2;
     if (pairs > 0) pairs = pairs <= 2 ? 2 : pairs <= 5 ? 5 : std::max(pairs, kMaxPairs); // few programs, also while sigma is animated
     if (pairs > kMaxPairs) return Status::Failed;
     const int64_t count = static_cast<int64_t>(out.n[0]) * out.n[1];
     if (out.n[0] > _max_w || out.n[1] > _max_h || count > lim.pixels) return Status::TooLarge;
-    if (!spend(count, pairs == kHalve ? 4 : 1 + 2 * pairs)) return Status::OverBudget;
+    if (!spend(count, pairs == kHalve ? 4 : pairs < 0 ? 1 : 1 + 2 * pairs)) return Status::OverBudget;
     const Program* p = program(pairs, zero);
     if (!p) return Status::Failed;
     Status why = Status::Ok;
@@ -433,13 +445,19 @@ Status GlGpu::pass(const Level& in, Level& out, int dir, const std::vector<float
         gl.Uniform2f(p->dir, dir == 0 ? 1.0f : 0.0f, dir == 0 ? 0.0f : 1.0f);
     }
     if (pairs == kHalve) gl.Uniform2f(p->dir, out.c[0] > in.c[0] ? 0.75f : 0.0f, out.c[1] > in.c[1] ? 0.75f : 0.0f);
+    if (matrix) {
+        float columns[20];
+        for (size_t i = 0; i < 20; ++i) columns[i % 5 * 4 + i / 5] = matrix->m[i];
+        gl.Uniform4fv(p->matrix, 5, columns);
+    }
     double map[4], box[4];
     const int at[2] = {in.x, in.y};
     for (int a = 0; a < 2; ++a) {
         map[a] = static_cast<double>(out.c[a]) / static_cast<double>(in.c[a]);
         map[a + 2] = static_cast<double>(out.o[a] - in.o[a]) / static_cast<double>(in.c[a]) + at[a];
-        box[a] = at[a];
-        box[a + 2] = at[a] + in.n[a];
+        const double c = static_cast<double>(in.c[a]), o = static_cast<double>(in.o[a]);
+        box[a] = at[a] + std::max(0.5, (in.lo[a] - o) / c);
+        box[a + 2] = at[a] + std::min(in.n[a] - 0.5, (in.hi[a] - o) / c);
     }
     draw(*p, in.tex, in.tex_w, in.tex_h, map, box);
     return Status::Ok;
@@ -504,8 +522,23 @@ Status GlGpu::try_blur(const Level& src, const Area& area, const Blur& b, Level&
     return Status::Ok;
 }
 
+Status GlGpu::try_matrix(const Level& src, const Area& area, const Matrix& m, Level& out) {
+    const int64_t from[2] = {area.x0, area.y0}, to[2] = {area.x1, area.y1};
+    bool zero = false;
+    for (int a = 0; a < 2; ++a) {
+        const int64_t extra = src.c[a] > 1 ? 1 : 0;
+        const int64_t lo = floor_div(from[a] - src.o[a], src.c[a]) - extra, hi = floor_div(to[a] - 1 - src.o[a], src.c[a]) + 1 + extra;
+        if (hi - lo > _max_w) return Status::TooLarge;
+        out.c[a] = src.c[a];
+        out.o[a] = src.o[a] + lo * src.c[a];
+        out.n[a] = static_cast<int>(hi - lo);
+        zero = zero || (src.c[a] == 1 && (lo < 0 || hi > src.n[a]));
+    }
+    return pass(src, out, 0, {}, zero, &m);
+}
+
 Status GlGpu::upload(const Surface& src, Level& out) {
-    if (src.format == Format::RgbaF && !_caps.half_float) return Status::Unsupported;
+    if (src.format == Format::RgbaF && !_half) return Status::Unsupported;
     if (src.format == Format::A8 && _version < 300) return Status::Unsupported;
     if (src.pitch < static_cast<size_t>(src.w) * pixel_bytes(src.format) || src.pitch % pixel_bytes(src.format) != 0) return Status::Failed;
     Status why = Status::Ok;
@@ -522,8 +555,14 @@ Status GlGpu::upload(const Surface& src, Level& out) {
 Status GlGpu::run(const Surface& src, const Area& area, const Effect* effects, size_t n, Image& out) {
     out = Image{};
     if (src.empty() || area.empty() || n == 0) return Status::Failed;
+    if (src.format == Format::A8 && std::any_of(effects, effects + n, [](const Effect& e) { return e.kind == Effect::Kind::Matrix; })) return Status::Failed;
     if (!caps().blur) return lost() ? Status::Lost : Status::Unsupported;
-    return run_chain(src, area, effects, n, out);
+    const Status s = run_chain(src, area, effects, n, out);
+    if (s != Status::TooLarge || !_half) return s;
+    _half = false; // half the memory
+    const Status again = run_chain(src, area, effects, n, out);
+    _half = true;
+    return again;
 }
 
 Status GlGpu::run_chain(const Surface& src, const Area& area, const Effect* effects, size_t n, Image& out) {
@@ -547,12 +586,17 @@ Status GlGpu::run_chain(const Surface& src, const Area& area, const Effect* effe
     for (size_t i = 1; i < n; ++i) more[0] += effects[i].reach_x(), more[1] += effects[i].reach_y();
     for (size_t i = 0; i < n; ++i) {
         const auto side = [](int64_t v) { return static_cast<int>(std::clamp<int64_t>(v, -(int64_t{1} << 30), int64_t{1} << 30)); };
-        const Area need{side(area.x0 - more[0]), side(area.y0 - more[1]), side(area.x1 + more[0]), side(area.y1 + more[1])};
+        Area need{side(area.x0 - more[0]), side(area.y0 - more[1]), side(area.x1 + more[0]), side(area.y1 + more[1])};
+        if (i + 1 < n && effects[i + 1].repeats()) {
+            need.x0 = std::clamp(need.x0, 0, src.w - 1), need.x1 = std::clamp(need.x1, need.x0 + 1, src.w);
+            need.y0 = std::clamp(need.y0, 0, src.h - 1), need.y1 = std::clamp(need.y1, need.y0 + 1, src.h);
+        }
         Level next;
-        const Status s = try_blur(cur, need, effects[i].blur, next);
+        const Status s = effects[i].kind == Effect::Kind::Matrix ? try_matrix(cur, need, effects[i].matrix, next) : try_blur(cur, need, effects[i].blur, next);
         give_back(cur.lease);
         if (s != Status::Ok) return s == Status::Failed && lost() ? Status::Lost : s;
         cur = next;
+        if (i + 1 < n && effects[i + 1].repeats()) cur.lo[0] = cur.lo[1] = 0.5, cur.hi[0] = src.w - 0.5, cur.hi[1] = src.h - 0.5;
         if (i + 1 < n) more[0] -= effects[i + 1].reach_x(), more[1] -= effects[i + 1].reach_y();
     }
     out.texture = cur.tex;
@@ -606,7 +650,7 @@ Status GlGpu::store_level(const Image& image, const Surface& dst) {
     const double tw = image.tex_w, th = image.tex_h;
     double map[4] = {(image.u1 - image.u0) * tw / dst.w, (image.v1 - image.v0) * th / dst.h, image.u0 * tw, image.v0 * th};
     if (dst.texture) map[2] -= map[0] * dst.x, map[3] -= map[1] * dst.y;
-    const double box[4] = {image.uv_min[0] * tw - 0.5, image.uv_min[1] * th - 0.5, image.uv_max[0] * tw + 0.5, image.uv_max[1] * th + 0.5};
+    const double box[4] = {image.uv_min[0] * tw, image.uv_min[1] * th, image.uv_max[0] * tw, image.uv_max[1] * th};
     draw(*p, static_cast<unsigned>(image.texture), image.tex_w, image.tex_h, map, box);
     if (!dst.pixels) {
         gl.FramebufferTexture2D(kFramebuffer, kColorAttachment0, kTexture2d, 0, 0); // does not keep the texture of the caller
@@ -663,7 +707,7 @@ void GlGpu::ask() {
     }
     for (const bool half : {true, false}) {
         if (half && (_version < 300 || !lim.half_float)) continue;
-        _caps.half_float = half;
+        _caps.half_float = _half = half;
         _caps.blur_error = 0;
         bool ok = true;
         for (const Blur& b : {Blur{2.5f, 1.4f, Edge::Zero}, Blur{11.0f, 23.0f, Edge::Repeat}}) {

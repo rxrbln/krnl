@@ -5,6 +5,7 @@
 #pragma once
 
 #include "gfx/blur.h"
+#include "gfx/matrix.h"
 
 #include <algorithm>
 #include <cmath>
@@ -65,6 +66,27 @@ inline Plane reference_blur(const Plane& src, const gfx::Area& area, const gfx::
         mid.v.push_back(line(kx, x + area.x0, src.w, [&](int p) { return at(src, p, y, c); }));
     for (int y = 0; y < out.h; ++y) for (int x = 0; x < out.w; ++x) for (int c = 0; c < src.n; ++c)
         out.v.push_back(line(ky, y + area.y0, src.h, [&](int p) { return at(mid, x, p, c); }));
+    return out;
+}
+
+inline Plane reference_matrix(Plane p, const gfx::Matrix& m) {
+    for (size_t i = 0; i < p.v.size(); i += 4) {
+        const double a = p.v[i + 3] / 255.0, c[5] = {a > 0 ? p.v[i] / 255.0 / a : 0.0, a > 0 ? p.v[i + 1] / 255.0 / a : 0.0, a > 0 ? p.v[i + 2] / 255.0 / a : 0.0, a, 1.0};
+        double o[4] = {};
+        for (size_t r = 0; r < 4; ++r) {
+            for (size_t k = 0; k < 5; ++k) o[r] += static_cast<double>(m.m[r * 5 + k]) * c[k];
+            o[r] = std::clamp(o[r], 0.0, 1.0);
+        }
+        for (size_t r = 0; r < 4; ++r) p.v[i + r] = (r < 3 ? o[r] * o[3] : o[3]) * 255.0;
+    }
+    return p;
+}
+
+// Part of a picture, with nothing beyond it
+inline Plane crop(const Plane& p, const gfx::Area& a) {
+    Plane out{a.x1 - a.x0, a.y1 - a.y0, p.n, {}};
+    for (int y = a.y0; y < a.y1; ++y) for (int x = a.x0; x < a.x1; ++x) for (int c = 0; c < p.n; ++c)
+        out.v.push_back(x < 0 || y < 0 || x >= p.w || y >= p.h ? 0.0 : p.v[(static_cast<size_t>(y) * static_cast<size_t>(p.w) + static_cast<size_t>(x)) * static_cast<size_t>(p.n) + static_cast<size_t>(c)]);
     return out;
 }
 

@@ -58,6 +58,15 @@ void test_cpp() {
     for (size_t y = 0; y < 20; ++y) for (size_t x = 0; x < 260; ++x) same = same && wide[y * 260u + x] == (x < 200 ? a[y * 200u + x] : 77);
     check(same, "C++ pitch");
     check(!blur(Surface::memory(a.data(), 50, 20, Format::Rgba8, 100u), {3.0f, 3.0f, Edge::Zero}) && !blur(Surface{}, {1.0f, 1.0f, Edge::Zero}), "C++ refuses a wrong surface");
+    const Matrix m{{0.4f, 0.5f, -0.2f, 0.1f, 0.05f, 1.3f, -0.4f, 0.0f, 0.0f, 0.1f, 0.0f, 0.2f, 0.7f, 0.3f, -0.1f, 0.2f, 0.0f, 0.0f, 0.6f, 0.1f}};
+    std::vector<uint8_t> px = test_picture(50, 20, 4, 3);
+    std::vector<float> fl;
+    for (const uint8_t v : px) fl.push_back(static_cast<float>(v) / 255.0f);
+    const Plane want = reference_matrix(plane_of(px, 50, 20, 4), m);
+    check(apply(Surface::memory(px.data(), 50, 20, Format::Rgba8), m) && largest_difference(px, want) <= 0.51, "C++ matrix " + std::to_string(largest_difference(px, want)));
+    check(apply(Surface::memory(fl.data(), 50, 20, Format::RgbaF), m), "C++ matrix with floats");
+    for (float& v : fl) v *= 255.0f;
+    check(largest_difference(fl, want) <= 0.01, "C++ matrix with floats " + std::to_string(largest_difference(fl, want)));
     // The kernel of the shader is the one of the boxes
     for (const float s : kSigmas) {
         const std::vector<float> k = blur_kernel(s);
@@ -94,7 +103,10 @@ const Plane& wanted(const Plane& px, const Area& area, const std::vector<Effect>
     for (const double v : px.v) h = (h ^ static_cast<uint64_t>(v)) * 1099511628211u;
     std::string key = std::to_string(h);
     for (const int v : {px.w, px.h, px.n, area.x0, area.y0, area.x1, area.y1}) key += " " + std::to_string(v);
-    for (const Effect& e : chain) key += " " + name_of(e.blur, 0, 0);
+    for (const Effect& e : chain) {
+        key += " " + name_of(e.blur, 0, 0);
+        if (e.kind == Effect::Kind::Matrix) for (const float v : e.matrix.m) key += " " + std::to_string(v);
+    }
     const auto [it, fresh] = g_wanted.try_emplace(key);
     if (!fresh) return it->second;
     Plane want = px;
@@ -102,8 +114,10 @@ const Plane& wanted(const Plane& px, const Area& area, const std::vector<Effect>
     for (size_t i = 0; i < chain.size(); ++i) { // all that the rest of the chain reads
         int mx = 0, my = 0;
         for (size_t k = i + 1; k < chain.size(); ++k) mx += chain[k].reach_x(), my += chain[k].reach_y();
-        const Area need{area.x0 - mx, area.y0 - my, area.x1 + mx, area.y1 + my};
-        want = reference_blur(want, {need.x0 - at.x0, need.y0 - at.y0, need.x1 - at.x0, need.y1 - at.y0}, chain[i].blur);
+        Area need{area.x0 - mx, area.y0 - my, area.x1 + mx, area.y1 + my};
+        if (i + 1 < chain.size() && chain[i + 1].repeats()) need = {0, 0, px.w, px.h};
+        const Area in{need.x0 - at.x0, need.y0 - at.y0, need.x1 - at.x0, need.y1 - at.y0};
+        want = chain[i].kind == Effect::Kind::Matrix ? reference_matrix(crop(want, in), chain[i].matrix) : reference_blur(want, in, chain[i].blur);
         at = need;
     }
     return it->second = want;
@@ -159,6 +173,20 @@ void test_pictures(Gpu& gpu, const GlTable& gl, double most) {
         }
         if (!g_collect) gl.DeleteTextures(1, &tex);
         check(through_gpu(gpu, Surface::memory(const_cast<uint8_t*>(px.data()), z.w, z.h, Format::Rgba8), p, {0, 0, z.w, z.h}, {Effect::of({2.5f, 9.0f, Edge::Zero})}, why) <= most, "from memory " + why);
+        const Matrix odd{{0.4f, 0.5f, -0.2f, 0.1f, 0.05f, 1.3f, -0.4f, 0.0f, 0.0f, 0.1f, 0.0f, 0.2f, 0.7f, 0.3f, -0.1f, 0.2f, 0.0f, 0.0f, 0.6f, 0.1f}};
+        const Matrix invert{{-1, 0, 0, 0, 1, 0, -1, 0, 0, 1, 0, 0, -1, 0, 1, 0, 0, 0, 1, 0}};
+        const Surface mem = Surface::memory(const_cast<uint8_t*>(px.data()), z.w, z.h, Format::Rgba8);
+        double d = through_gpu(gpu, mem, p, {0, 0, z.w, z.h}, {Effect::of(odd)}, why);
+        check(d <= 1.0, "matrix " + std::to_string(d) + " " + why);
+        d = through_gpu(gpu, mem, p, {-3, -2, z.w + 4, z.h}, {Effect::of(odd)}, why);
+        check(d <= 1.0, "matrix beyond the picture " + std::to_string(d) + " " + why);
+        // What a list of CSS filters does to a backdrop and to a layer; the matrix makes errors of thin alpha larger
+        for (const Edge e : {Edge::Zero, Edge::Repeat}) for (const float s : {1.2f, 3.0f, 9.0f, 30.0f}) {
+            d = through_gpu(gpu, mem, p, {0, 0, z.w, z.h}, {Effect::of(invert), Effect::of({s, s, e}), Effect::of(invert)}, why);
+            check(d <= most + 1.0, "matrix, blur, matrix " + name_of({s, s, e}, z.w, z.h) + ": " + std::to_string(d) + " " + why);
+        }
+        d = through_gpu(gpu, mem, p, {0, 0, z.w, z.h}, {Effect::of({8.0f, 8.0f, Edge::Repeat}), Effect::of({2.5f, 2.5f, Edge::Repeat})}, why);
+        check(d <= most + 1.0, "two that repeat " + std::to_string(d) + " " + why);
         check(through_gpu(gpu, Surface::memory(const_cast<uint8_t*>(px.data()), z.w, z.h, Format::Rgba8), p, {-9, -9, z.w, z.h},
                           {Effect::of({2.5f, 9.0f, Edge::Zero}), Effect::of({6.0f, 1.0f, Edge::Zero})}, why) <= most + 1.0, "chain of two " + why);
     }
@@ -264,6 +292,11 @@ void test_limits(const GlTable& gl) {
         most = std::max(most, gpu->scratch_bytes());
     }
     check(most <= l.scratch_bytes && most > 0, "scratch textures stay below their limit: " + std::to_string(most));
+    // Floats do not fit, 8 bits do
+    std::vector<uint8_t> big(700u * 400u * 4u, 255);
+    Image whole;
+    check(gpu->run(Surface::memory(big.data(), 700, 400, Format::Rgba8), {0, 0, 700, 400}, &e, 1, whole) == Status::Ok || gpu->caps().half_float, "a large picture with little memory");
+    gpu->release(whole);
     std::vector<Image> held;
     Status s = Status::Ok;
     while (s == Status::Ok && held.size() < 100) {
