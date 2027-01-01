@@ -78,9 +78,12 @@ def make_many(path):
 
 
 class Guest:
-    def __init__(self, disk, port, more_disks=(), more_args=(), *, stderr=subprocess.STDOUT):
+    def __init__(self, disk, port, more_disks=(), more_args=(), *, stderr=subprocess.STDOUT, extra_hostfwd=()):
+        forwards = f"hostfwd=tcp:127.0.0.1:{port}-:2323"
+        for host, guest in extra_hostfwd:
+            forwards += f",hostfwd=tcp:127.0.0.1:{host}-:{guest}"
         args = ["qemu-system-x86_64", "-machine", "pc", "-smp", "2", "-m", "256M", "-display", "none", "-serial", "stdio",
-                "-monitor", "none", "-no-reboot", "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:2323",
+                "-monitor", "none", "-no-reboot", "-netdev", f"user,id=net0,{forwards}",
                 "-device", "virtio-net-pci,netdev=net0", "-kernel", "build/x86_64-efi/krnl.bzImage",
                 "-append", "root=/dev/blk0 rshd.login"]
         if more_disks:

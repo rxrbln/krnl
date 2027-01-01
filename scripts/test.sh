@@ -405,6 +405,16 @@ for arch in "${TARGETS[@]}"; do
         test_arch "$arch" 4
     fi
 done
+# Production HTTP: request framing, confined paths, keep-alive, timeouts and short writes
+if [[ " ${TARGETS[*]} " == *" x86_64 "* ]]; then
+    echo "=== Testing x86_64 production HTTP security and I/O ==="
+    if ! http_out="$(python3 scripts/test-httpd.py 2>&1)"; then
+        echo "FAIL (x86_64-httpd)"
+        echo "${http_out}"
+        exit 1
+    fi
+    echo "PASS (x86_64-httpd)"
+fi
 # Swapping under memory pressure, in an interactive x86_64 build (a console session, as test-users.py)
 if [[ " ${TARGETS[*]} " == *" x86_64 "* ]]; then
     echo "=== Testing x86_64 swap: 64 MiB, page 0 of the areas, no swap onto ext2, swap full ==="

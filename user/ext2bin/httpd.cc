@@ -16,6 +16,7 @@
 #include "libc/sys/stat.h"
 #include "libc/unistd.h"
 #include "../libc/internal.h"
+#include "http_framing.h"
 
 namespace {
 
@@ -30,16 +31,6 @@ constexpr uint32_t kMaxKeepAliveReqs = 100;
 
 uint64_t now_ms() {
     return usr::clock_us(krnl_libc::ring()) / 1000u;
-}
-
-bool ascii_ieq(const char* a, const char* b, size_t n) {
-    for (size_t i = 0; i < n; ++i) {
-        char ca = a[i], cb = b[i];
-        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca + ('a' - 'A'));
-        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb + ('a' - 'A'));
-        if (ca != cb) return false;
-    }
-    return true;
 }
 
 int hex_val(char c) {
@@ -74,7 +65,7 @@ const char* mime_type(const char* path) {
         {"pdf",  "application/pdf"},
     };
     for (const auto& t : kTypes) {
-        if (strlen(t.ext) == n && ascii_ieq(dot, t.ext, n)) return t.mime;
+        if (strlen(t.ext) == n && strncasecmp(dot, t.ext, n) == 0) return t.mime;
     }
     return "application/octet-stream";
 }
@@ -234,28 +225,6 @@ void parse_and_prepare(Conn& c, size_t hdr_end, const char* root, bool once, boo
         }
     }
 
-    // Parse Connection header for keep-alive control.
-    const char* p = line_end + 1;
-    const char* end = c.req + hdr_end;
-    while (p < end) {
-        const char* nl = static_cast<const char*>(memchr(p, '\n', static_cast<size_t>(end - p)));
-        if (!nl) break;
-        size_t hlen = static_cast<size_t>(nl - p);
-        if (hlen > 0 && p[hlen - 1] == '\r') --hlen;
-        if (hlen > 11 && ascii_ieq(p, "Connection:", 11)) {
-            const char* v = p + 11;
-            const char* ve = p + hlen;
-            while (v < ve && (*v == ' ' || *v == '\t')) ++v;
-            while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) --ve;
-            const size_t vlen = static_cast<size_t>(ve - v);
-            if (vlen == 5 && ascii_ieq(v, "close", 5)) c.keep_alive = false;
-            else if (!once && vlen == 10 && ascii_ieq(v, "keep-alive", 10)) c.keep_alive = true;
-        }
-        p = nl + 1;
-    }
-
-    if (c.reqs + 1 >= kMaxKeepAliveReqs) c.keep_alive = false;
-
     const bool is_get = method_len == 3 && memcmp(c.req, "GET", 3) == 0;
     const bool is_head = method_len == 4 && memcmp(c.req, "HEAD", 4) == 0;
     if (!is_get && !is_head) {
@@ -264,6 +233,14 @@ void parse_and_prepare(Conn& c, size_t hdr_end, const char* root, bool once, boo
         return;
     }
     c.head_only = is_head;
+
+    if (!parse_http_framing(line_end + 1, c.req + hdr_end, c.keep_alive, once)) {
+        c.keep_alive = false;
+        prepare_error(c, 400, "Bad Request", "invalid request framing\n");
+        return;
+    }
+
+    if (c.reqs + 1 >= kMaxKeepAliveReqs) c.keep_alive = false;
 
     char clean[1024];
     if (!sanitize_uri(uri, uri_len, clean, sizeof(clean), chrooted)) {

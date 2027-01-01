@@ -232,6 +232,7 @@ built topology tests/host/topology-test/build.sh && check topology objs/host/top
 # Sound: sample formats, mixer, ring positions and instruments
 built snd tests/host/snd-test/build.sh && check snd objs/host/snd-test/snd_test
 built net tests/host/net-test/build.sh && check net objs/host/net-test/net_test
+built http_framing tests/host/http-framing-test/build.sh && check http_framing objs/host/http-framing-test/http_framing_test
 # Shared media library: image/audio/video codecs, container demuxers, and pipeline
 built media_test tests/host/media-test/build.sh && check media_test objs/host/media-test/media_test
 # AV1: random pictures against the checksum of what dav1d made of them
