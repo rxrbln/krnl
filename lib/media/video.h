@@ -198,6 +198,9 @@ private:
 #include "media/video_h264.h"
 #include "media/video_vp9.h"
 #include "media/video_av1.h"
+#if defined(KRNL_MEDIA_DAV1D)
+#include "media/video_dav1d.h"
+#endif
 
 namespace media {
 
@@ -225,7 +228,11 @@ inline std::unique_ptr<VideoDecoder> create_video_decoder(const StreamInfo& stre
         dec = std::make_unique<Vp9VideoDecoder>();
         break;
     case CodecId::Av1:
+#if defined(KRNL_MEDIA_DAV1D)
+        dec = std::make_unique<Dav1dVideoDecoder>();
+#else
         dec = std::make_unique<Av1VideoDecoder>();
+#endif
         break;
     case CodecId::RawRgba8:
     case CodecId::RawBgra8:

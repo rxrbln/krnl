@@ -79,7 +79,23 @@ public:
         val_ = 32767u ^ buf;
     }
 
-    bool eof() const { return overread_ > 32; }
+    // The 15-bit lookahead includes the tile stop bit. At most 14 bits
+    // of implicit zero padding may follow it.
+    bool eof() const { return overread_ >= 15; }
+
+    bool finished() const {
+        if (eof()) return false;
+        const int tail = 15 + bits_left_ - overread_;
+        const size_t back = static_cast<size_t>((tail + 7) / 8);
+        if (back > pos_) return false;
+        const size_t marker = pos_ - back;
+        const unsigned mask = 1u << ((tail - 1) & 7);
+        if ((data_[marker] & (2u * mask - 1u)) != mask) return false;
+        for (size_t i = marker + 1; i < len_; ++i) {
+            if (data_[i] != 0) return false;
+        }
+        return true;
+    }
 
     // Decodes a symbol in [0, nsyms-1] from descending AV1 iCDF (cdf[nsyms-1] == count)
     int read_symbol(uint16_t* cdf, int nsyms, bool update_cdf = true) {
@@ -3017,7 +3033,9 @@ private:
         int interp_filter = 0;
     };
 
-    struct YuvFrame {
+    friend class Dav1dVideoDecoder;
+
+    struct FrameFormat {
         uint32_t w = 0, h = 0;
         uint32_t y_stride = 0, c_stride = 0;
         uint8_t bit_depth = 8;
@@ -3025,6 +3043,9 @@ private:
         bool subsampling_x = true, subsampling_y = true;
         uint8_t cp = 2, tc = 2, mc = 2;
         bool full_range = false;
+    };
+
+    struct YuvFrame : FrameFormat {
         std::vector<uint16_t> y, u, v;
     };
 
@@ -3802,6 +3823,12 @@ private:
     }
 
     bool decode_tile_group(const uint8_t* data, size_t len, const Packet& pkt, VideoFrame& out) {
+        auto invalid_tile = [&]() {
+            frame_open_ = false;
+            cur_hdr_.valid = false;
+            return false;
+        };
+        if (!len) return invalid_tile();
         if (!frame_open_) init_frame_buffers();
 
         const uint32_t num_tiles = std::max(1u, cur_hdr_.tile_cols * cur_hdr_.tile_rows);
@@ -3815,8 +3842,7 @@ private:
                 const unsigned tile_bits = cur_hdr_.tile_cols_log2 + cur_hdr_.tile_rows_log2;
                 tg_start = br.read(tile_bits);
                 tg_end = br.read(tile_bits);
-                if (tg_end >= num_tiles) tg_end = num_tiles - 1u;
-                if (tg_start > tg_end) tg_start = tg_end;
+                if (tg_end >= num_tiles || tg_start > tg_end) return invalid_tile();
             }
             br.byte_align();
             hdr_bytes = std::min(br.byte_pos(), len);
@@ -3832,16 +3858,15 @@ private:
         for (uint32_t tn = tg_start; tn <= tg_end; ++tn) {
             const bool last_tile = (tn == tg_end);
             size_t tile_sz = rem;
-            if (!last_tile && cur_hdr_.tile_size_bytes > 0) {
-                if (rem >= cur_hdr_.tile_size_bytes) {
-                    tile_sz = static_cast<size_t>(av1_detail::read_le_n(ptr, cur_hdr_.tile_size_bytes)) + 1u;
-                    ptr += cur_hdr_.tile_size_bytes;
-                    rem -= cur_hdr_.tile_size_bytes;
-                    if (tile_sz > rem) tile_sz = rem;
-                } else {
-                    tile_sz = rem;
-                }
+            if (!last_tile) {
+                if (!cur_hdr_.tile_size_bytes || rem < cur_hdr_.tile_size_bytes) return invalid_tile();
+                const auto size_minus_one = av1_detail::read_le_n(ptr, cur_hdr_.tile_size_bytes);
+                ptr += cur_hdr_.tile_size_bytes;
+                rem -= cur_hdr_.tile_size_bytes;
+                if (size_minus_one >= rem) return invalid_tile();
+                tile_sz = static_cast<size_t>(size_minus_one) + 1u;
             }
+            if (!tile_sz) return invalid_tile();
 
             const uint32_t tr = tn / cur_hdr_.tile_cols;
             const uint32_t tc = tn % cur_hdr_.tile_cols;
@@ -3924,9 +3949,12 @@ private:
                         }
 
                         decode_sb(ts, sd, r, c, root_bl, true, false);
+                        if (sd.eof()) return invalid_tile();
                     }
                 }
 
+                // Never promote a desynchronized tile to a reference frame.
+                if (!sd.finished()) return invalid_tile();
                 if (!cur_hdr_.disable_frame_end_update_cdf && tn == cur_hdr_.context_update_tile_id) {
                     *saved_cdf_ = *tile_cdf_;
                 }
@@ -3954,7 +3982,7 @@ private:
                 }
             }
             frame_open_ = false;
-            return emit_frame(cur_frame_, pkt, out);
+            return cur_hdr_.show_frame && emit_frame(cur_frame_, pkt, out);
         }
         return false;
     }
@@ -4955,6 +4983,14 @@ private:
 
     static bool emit_frame(const YuvFrame& f, const Packet& pkt, VideoFrame& out) {
         if (f.w == 0 || f.h == 0 || f.y.empty()) return false;
+        return convert_planes(f, f.y.data(), f.u.data(), f.v.data(), pkt, out);
+    }
+
+    // Strides are expressed in samples for both the native and external decoder.
+    template<class Sample>
+    static bool convert_planes(const FrameFormat& f, const Sample* y_plane,
+                               const Sample* u_plane, const Sample* v_plane,
+                               const Packet& pkt, VideoFrame& out) {
         out.width = f.w;
         out.height = f.h;
         out.format = PixelFormat::Rgba8;
@@ -4970,7 +5006,7 @@ private:
 
         if (f.mono) {
             for (uint32_t y = 0; y < f.h; ++y) {
-                const uint16_t* yr = f.y.data() + static_cast<size_t>(y) * f.y_stride;
+                const Sample* yr = y_plane + static_cast<size_t>(y) * f.y_stride;
                 uint8_t* dst = out.rgba.data() + static_cast<size_t>(y) * f.w * 4u;
                 for (uint32_t x = 0; x < f.w; ++x) {
                     int32_t g = to8(yr[x]);
@@ -4991,9 +5027,9 @@ private:
         const bool is_bt2020 = (f.mc == 9 || f.mc == 10);
 
         for (uint32_t y = 0; y < f.h; ++y) {
-            const uint16_t* yr = f.y.data() + static_cast<size_t>(y) * f.y_stride;
-            const uint16_t* ur = f.u.data() + static_cast<size_t>(y >> ss_y) * f.c_stride;
-            const uint16_t* vr = f.v.data() + static_cast<size_t>(y >> ss_y) * f.c_stride;
+            const Sample* yr = y_plane + static_cast<size_t>(y) * f.y_stride;
+            const Sample* ur = u_plane + static_cast<size_t>(y >> ss_y) * f.c_stride;
+            const Sample* vr = v_plane + static_cast<size_t>(y >> ss_y) * f.c_stride;
             uint8_t* dst = out.rgba.data() + static_cast<size_t>(y) * f.w * 4u;
             for (uint32_t x = 0; x < f.w; ++x) {
                 const int32_t yv = to8(yr[x]);

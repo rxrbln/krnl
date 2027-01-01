@@ -809,36 +809,13 @@ void test_vp9_and_av1_video_decoders() {
     vp9pk.data.assign(kGbr, kGbr + sizeof(kGbr));
     CHECK(vp9dec->decode(vp9pk, vp9f) && vp9_all(vp9f, true));
 
-    // 2. AV1 OBU_SEQUENCE_HEADER (16x16 reduced_still) + OBU_FRAME (keyframe)
-    BitW seq;
-    seq.put(0, 3); // profile=0
-    seq.put(1, 1); // still_picture=1
-    seq.put(1, 1); // reduced_still_picture_header=1
-    seq.put(0, 5); // seq_level_idx=0
-    seq.put(7, 4); seq.put(7, 4); // 8-bit width & height fields
-    seq.put(15, 8); seq.put(15, 8); // 16x16
-    seq.put(0, 1); // 64x64 superblock
-    seq.align();
-
-    BitW frm;
-    frm.put(32, 8); // base_q=32
-    frm.put(0, 1); frm.put(0, 1); frm.put(0, 1);
-    frm.align();
-    frm.out.push_back(0x55); frm.out.push_back(0xAA); frm.out.push_back(0x00);
-
-    auto make_obu = [](uint8_t type, const std::vector<uint8_t>& body) {
-        std::vector<uint8_t> o;
-        o.push_back(static_cast<uint8_t>((type << 3) | 0x02u)); // has_size=1
-        o.push_back(static_cast<uint8_t>(body.size()));
-        o.insert(o.end(), body.begin(), body.end());
-        return o;
+    // A real AV1 keyframe from FFmpeg libaom-av1, color=red:s=16x16,
+    // -cpu-used 8 -threads 1 -crf 30. The final byte is the tile stop bit.
+    const std::vector<uint8_t> av1_pkt = {
+        0x12, 0x00, 0x0a, 0x0a, 0x00, 0x00, 0x00, 0x01, 0x9f, 0xf9, 0xb5, 0xf3,
+        0x00, 0x80, 0x32, 0x14, 0x10, 0x00, 0xbc, 0x00, 0x00, 0x02, 0x40, 0x00,
+        0x00, 0x00, 0x78, 0x9d, 0x76, 0x2f, 0x67, 0x6c, 0xc7, 0xee, 0x51, 0x80
     };
-    std::vector<uint8_t> av1_pkt;
-    auto o1 = make_obu(1, seq.out);
-    auto o2 = make_obu(6, frm.out);
-    av1_pkt.insert(av1_pkt.end(), o1.begin(), o1.end());
-    av1_pkt.insert(av1_pkt.end(), o2.begin(), o2.end());
-
     media::StreamInfo av1st;
     av1st.type = media::MediaType::Video; av1st.codec = media::CodecId::Av1;
     auto av1dec = media::create_video_decoder(av1st);
@@ -846,6 +823,19 @@ void test_vp9_and_av1_video_decoders() {
     media::Packet av1pk; av1pk.data = av1_pkt;
     media::VideoFrame av1f;
     CHECK(av1dec->decode(av1pk, av1f) && av1f.valid() && av1f.width == 16 && av1f.height == 16);
+    for (size_t i = 0; i < av1f.rgba.size(); i += 4) {
+        CHECK(av1f.rgba[i] >= 251 && av1f.rgba[i + 1] <= 1 &&
+              av1f.rgba[i + 2] <= 1 && av1f.rgba[i + 3] == 255);
+    }
+    media::Av1VideoDecoder native;
+    CHECK(native.open(av1st));
+    av1pk.data.back() = 0;
+    CHECK(!native.decode(av1pk, av1f));
+    av1pk.data.resize(av1pk.data.size() - 3);
+    av1pk.data[15] -= 3;
+    CHECK(!native.decode(av1pk, av1f));
+    av1pk.data = av1_pkt;
+    CHECK(native.decode(av1pk, av1f));
 }
 
 void test_capture_encode_mux_rtmp_webrtc() {
