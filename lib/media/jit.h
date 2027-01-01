@@ -40,8 +40,7 @@ inline void scalar_yuv420p_to_rgba_row(const uint8_t* yr, const uint8_t* ur, con
         const int v = static_cast<int>(vr[x >> 1]) - 128;
         int r, g, b;
         if (cs == 1) { // BT.709 studio
-            int c = y - 16;
-            if (c < 0) c = 0;
+            const int c = y - 16;
             r = (298 * c + 459 * v + 128) >> 8;
             g = (298 * c - 55 * u - 136 * v + 128) >> 8;
             b = (298 * c + 541 * u + 128) >> 8;
@@ -50,8 +49,7 @@ inline void scalar_yuv420p_to_rgba_row(const uint8_t* yr, const uint8_t* ur, con
             g = y - ((88 * u + 183 * v + 128) >> 8);
             b = y + ((454 * u + 128) >> 8);
         } else { // BT.601 studio
-            int c = y - 16;
-            if (c < 0) c = 0;
+            const int c = y - 16;
             r = (298 * c + 409 * v + 128) >> 8;
             g = (298 * c - 100 * u - 208 * v + 128) >> 8;
             b = (298 * c + 516 * u + 128) >> 8;

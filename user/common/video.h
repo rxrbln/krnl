@@ -69,6 +69,7 @@ public:
     // All output paths select display order. kErrAgain leaves the queue intact.
     int receive(Frame& frame);
     int receive_into(Frame& frame, uint32_t surface) { return take(frame, surface, true, false); }
+    int display(Frame& frame, uint32_t surface) { return take(frame, surface, false, false, true); }
     int discard(Frame& frame) { return take(frame, 0, false, false); }
 
     // Read an XRGB surface in bands using the idle input mapping.
@@ -98,7 +99,7 @@ private:
 
     bool allocate(Mapping& m, uint32_t size);
 
-    int take(Frame& frame, uint32_t target, bool xrgb, bool native);
+    int take(Frame& frame, uint32_t target, bool xrgb, bool native, bool display = false);
 
     abi::IoRing& ring_;
     usr::Drm2d drm_;

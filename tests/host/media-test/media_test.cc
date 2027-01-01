@@ -411,6 +411,15 @@ void test_mp4_webm_ogg_ivf_annexb_demuxers() {
     media::VideoFrame vf;
     CHECK(vdec->decode(vpk, vf) && vf.valid());
     CHECK(vf.rgba[0] >= 250 && vf.rgba[1] >= 250 && vf.rgba[2] >= 250 && vf.rgba[3] == 255);
+
+    // Chroma can lift one channel above black even when luma is below 16.
+    const uint8_t y = 5, u = 148, v = 153;
+    for (auto cs : {media::ColorSpace::Bt601, media::ColorSpace::Bt709}) {
+        uint8_t pixel[4], row[4];
+        media::yuv_pixel_to_rgba(y, u, v, cs, pixel);
+        media::yuv420p_to_rgba(&y, 1, &u, 1, &v, 1, 1, 1, cs, row);
+        CHECK(std::memcmp(pixel, row, sizeof(pixel)) == 0);
+    }
 }
 
 void test_postproc_filters() {

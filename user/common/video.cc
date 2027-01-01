@@ -87,6 +87,7 @@ uint32_t Decoder::display_surface() {
     q.op = uint32_t(abi::DrmOp::kGemCreate);
     q.width = drm_.width;
     q.height = drm_.height;
+    q.x = abi::kTexUseScanout;
     q.flags = abi::kGemFlagVram;
     abi::DrmResp r{};
     if (drm_.call(q, r)) return 0;
@@ -146,11 +147,12 @@ bool Decoder::allocate(Mapping& m, uint32_t size) {
     return true;
 }
 
-int Decoder::take(Frame& frame, uint32_t target, bool xrgb, bool native) {
+int Decoder::take(Frame& frame, uint32_t target, bool xrgb, bool native, bool display) {
     if (!pending_) return abi::kErrAgain;
     abi::DrmReq q{};
     q.op = uint32_t(abi::DrmOp::kVideoReceive);
-    q.flags = (draining_ ? abi::kVideoDrain : 0u) | (xrgb ? abi::kVideoXrgb : 0u);
+    q.flags = (draining_ ? abi::kVideoDrain : 0u) | (xrgb ? abi::kVideoXrgb : 0u) |
+              (display ? abi::kVideoDisplay : 0u);
     q.x = target;
     const bool direct = native && !target;
     if (direct) {

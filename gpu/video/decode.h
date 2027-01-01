@@ -15,6 +15,7 @@ struct Output {
     uint8_t* cpu = nullptr;
     uint32_t pitch = 0, width = 0, height = 0; // nonzero width selects direct XRGB output
     uint64_t gpu = UINT64_MAX; // validated linear BO offset supplied by gpu-srv
+    bool display = false; // hardware video plane, never interpreted as an XRGB write
 };
 
 enum class Codec { H264, Hevc, Av1, Jpeg };
@@ -68,6 +69,7 @@ struct Decoder {
     // Return true while a released stream still has outstanding DMA.
     bool (*reap)(void*) = nullptr;
     void (*close)(void*, unsigned) = nullptr;
+    bool can_display = false;
     Session streams[sessions];
     // Parsing is serialized. Share scratch storage across all owners.
     Vec<uint8_t> snapshot;
