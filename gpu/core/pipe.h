@@ -134,6 +134,7 @@ struct Texture {
     uint32_t use = 0; // abi::kTexUse* of the storage as the client foresaw it: a layout hint (0: not known)
     PipeFmt storage_fmt = PipeFmt::kNone; // fmt views the texture in another format: the format it was created with
     abi::PipeTexTarget storage_target = kSameTarget; // a view of another target: the target it was created with
+    uint64_t content_version = 0; // private, read-only host texture. Zero requires checking the source bytes.
 };
 
 // The target a texture was created with, whose layout its levels have (target is the sampled one of a view)
@@ -470,6 +471,9 @@ struct State {
     Shader* fs = nullptr;
     const shader::Module* vs_ir = nullptr; // for drivers or the fallback that need the IR at draw time
     const shader::Module* fs_ir = nullptr;
+    // Optional driver program alongside the software fragment shader.
+    // Only the raster hook consumes it. Fallback still sees fs unchanged.
+    Shader* raster_fs = nullptr;
     Shader* gs = nullptr; // optional; constants and textures are stage kStageGs of cb / tex
     const shader::Module* gs_ir = nullptr;
     // Both or none: gpu-srv makes the control shader of draws without one (shader::passthrough_control)

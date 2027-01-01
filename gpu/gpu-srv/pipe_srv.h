@@ -33,7 +33,7 @@ struct FileId {
 };
 
 // Implemented by the server core (BO table owner).
-enum class BoUse { kGeneral, kRasterAttachment, kGeometry, kLinear };
+enum class BoUse { kGeneral, kRasterAttachment, kGeometry, kLinear, kSampler, kUpload };
 // keyed: also placed driver-layout textures, for callers that hand them only to the driver's texture hooks
 bool bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, BoUse use = BoUse::kGeneral, bool keyed = false);
 
@@ -61,7 +61,7 @@ uint64_t host_now_ns();
 void raster_progress();
 
 struct PipeClient;
-// Re-resolve bound handles after a BO is closed or a cached geometry version is revoked.
+// Re-resolve bound handles after a BO is closed or a cached read version is revoked.
 void pipe_bo_invalidated();
 void pipe_invalidate_draw(PipeClient& pc);
 // Bytes of a depth BO of the client in the driver's depth/stencil layout (FbDev::pipe_zs_size); 0: linear rows
@@ -92,6 +92,7 @@ void pipe_reap(fb::FbDev* dev, bool all); // frees shaders the GPU finished with
 
 // Waits for the GPU's queued work; while the driver has no ring there is none that ever finishes
 inline void gpu_wait_idle(fb::FbDev* dev) {
+    if (dev->pipe_finish_present) (void)dev->pipe_finish_present(dev);
     if (dev->hw_wait_idle && !dev->hw_lost) dev->hw_wait_idle(dev);
 }
 // Release token of objects freed while the driver has no ring (FbDev::hw_lost): held until it has a new one

@@ -51,6 +51,9 @@ struct RasterBatch {
     // vertex, in vertex order).
     uint32_t ninputs = 0;
     RasterInput inputs[kMaxRasterInputs]{};
+    // With prims, export just these original fragment inputs after a
+    // driver has removed unused varyings. Zero selects all inputs.
+    uint8_t selected = 0, selection[kMaxRasterInputs]{};
     Vec<float> extra;
     // In: points, lines, polygon modes point and line, line stipple and smooth lines and points become triangles
     // (GL 4.6 sections 14.4 to 14.6 as the software rasterizer draws them on the grid of subpixel_bits: aliased
@@ -59,6 +62,7 @@ struct RasterBatch {
     // vertices, front facing as 1.0 / 0.0. The polygon stipple is the caller's (prim_aa.h poly_stipple_fs). Inputs may mix
     // flat and noperspective.
     bool prims = false;
+    bool clip_to_view = false; // clip triangles to the viewport for hardware with a small coordinate range
     uint8_t subpixel_bits = 0; // in: vertices on the caller's grid of 2^-bits pixel like pipe::Raster's; 0: that of the state
     // Out with prims: kinds drawn (kBatchTris, kBatchLines, kBatchPoints), polygon offset already in the depth
     uint8_t kinds = 0;

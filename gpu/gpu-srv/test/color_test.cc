@@ -6,6 +6,7 @@
 #include "mock_kernel.h"
 #include "core/util/sw_pipe.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 
 namespace P = gpu::pipe;
@@ -335,7 +336,7 @@ const GemBo& bo(uint32_t h) {
 
 // A private buffer is stable across vertex/index fetches. A command
 // that writes any part of it, or a new allocation, needs a new version.
-void geometry_versions() {
+void read_versions() {
     const auto draw = g_card.pipe_draw;
     g_card.pipe_draw = nullptr;
     Client c{61};
@@ -353,6 +354,51 @@ void geometry_versions() {
     c.close(h);
     const auto next = version(c.make(128, 1, abi::kGemFlagBuffer));
     check(next && next != initial && next != changed, "allocation does not recycle geometry version");
+    abi::DrmReq r{};
+    r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
+    r.flags = abi::kGemFlagTexture;
+    r.target = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
+    r.fmt = static_cast<uint32_t>(abi::PipeFmt::kR8G8B8A8Unorm);
+    r.x = abi::kTexUseSampled;
+    r.width = r.height = 32;
+    r.levels = 2;
+    auto texture = c.ask(r).handle;
+    auto sampled = [&]() {
+        gpusrv::BoView v;
+        check(gpusrv::bo_view(&g_card, texture, bo(texture).owner, v, gpusrv::BoUse::kSampler), "sampled view");
+        return v.tex.content_version;
+    };
+    const auto first = sampled();
+    check(first && first == sampled(), "private texture survives sampler rebinding");
+    check(c.submit(GpuCmdOp::kTexWrite, {texture, 0, 0, 2, 2, 1, 1, 0xdeadbeef}) == 0, "update one texel");
+    const auto second = sampled();
+    check(second && second != first && second == sampled(), "partial write revoked sampled version");
+    check(c.submit(GpuCmdOp::kTexWrite, {texture, 1, 0, 3, 2, 1, 1, 0xcafebabe}) == 0, "update mip 1");
+    const auto third = sampled();
+    check(third && third != second, "subresource write revoked whole-image token");
+    auto mip = [&]() {
+        return c.submit(GpuCmdOp::kPipeBlit, {texture, 1, 0, 0, 0, 16, 16, texture, 0, 0, 0, 0, 32, 32, 1});
+    };
+    check(mip() == 0, "generate mip level");
+    const auto fourth = sampled();
+    check(fourth && fourth != third && fourth == sampled(), "blit renewed the private texture token");
+    gpusrv::BoView target;
+    check(gpusrv::bo_view(&g_card, texture, bo(texture).owner, target, gpusrv::BoUse::kRasterAttachment) &&
+          !sampled(), "cached attachment disables texture versions");
+    check(mip() == 0 && !sampled(), "blit cannot restore tracking through a writable alias");
+    c.close(texture);
+    texture = c.ask(r).handle;
+    check(sampled() && sampled() != third, "new texture gets unique content token");
+    // Simulate a client-mapped BO. Sharing through GEM import, in contrast,
+    // retains one GemBo and invalidates the same token on every write.
+    auto* mapped = gem_find(texture);
+    mapped->shared = true;
+    check(!sampled(), "shared texture must not expose a token");
+    mapped->shared = false;
+    c.close(texture);
+    r.x |= abi::kTexUseTarget;
+    texture = c.ask(r).handle;
+    check(!sampled(), "writable target is not versioned");
     c.leave();
     g_card.pipe_draw = draw;
 }
@@ -929,6 +975,45 @@ void full_pool() {
     pages_back("full_pool");
 }
 
+// Only unsynchronized private window copies can post. Explicit display
+// access must retire the last submission, even when the client goes idle.
+void raster_present() {
+    Client c(44);
+    const auto h = c.make(100, 60, abi::kGemFlagVram);
+    static unsigned posts, syncs;
+    static std::atomic<unsigned> finished;
+    g_card.pipe_raster_present = [](fb::FbDev*, uintptr_t, uint32_t, const P::Rect&) {
+        ++syncs;
+        return fb::FbDev::RasterResult::kSubmitted;
+    };
+    g_card.pipe_post_present = [](fb::FbDev* d, uintptr_t, uint32_t, const P::Rect&) {
+        ++posts;
+        d->pipe_finish_present = [](fb::FbDev* dev) {
+            ++finished;
+            dev->pipe_finish_present = nullptr;
+            return true;
+        };
+        return fb::FbDev::RasterResult::kSubmitted;
+    };
+    check(c.submit(GpuCmdOp::kPresent, {h, 0, 0, 100, 60, abi::kPageFlipFlagVsync}) >= 0 &&
+          syncs == 1 && !posts, "synchronized copy waits for completion");
+    check(c.submit(GpuCmdOp::kPresent, {h, 0, 0, 100, 60, 0}) >= 0 &&
+          syncs == 1 && posts == 1, "asynchronous partial present");
+    Client monitor(45);
+    check(!monitor.status().empty() && monitor.post(abi::OpCode::kClose, 0, "/dev/fb0/ctl") == 0 &&
+          !finished, "reading and closing status preserves a posted frame");
+    check(c.post(abi::OpCode::kRead, 4, "/dev/fb0/data", 0) == 4, "read the posted frame");
+    check(finished == 1, "retire before reading the display");
+    check(c.submit(GpuCmdOp::kPresent, {h, 0, 0, 100, 60, 0}) >= 0 &&
+          c.control("bogus") < 0 && finished == 2, "control writes still retire posted work");
+    check(c.submit(GpuCmdOp::kPresent, {h, 0, 0, 100, 60, 0}) >= 0, "post before monitoring");
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (finished == 2 && std::chrono::steady_clock::now() < limit) (void)monitor.status();
+    check(finished == 3, "continuous monitoring does not hold the last frame indefinitely");
+    g_card.pipe_raster_present = g_card.pipe_post_present = nullptr;
+    c.leave();
+}
+
 // A part is presented while the display shows a buffer that the client flipped
 void parts() {
     constexpr uint32_t kShown = abi::kTexUseTarget | abi::kTexUseScanout;
@@ -1100,7 +1185,8 @@ int main(int argc, char** argv) {
     std::thread(server_main, 0).detach();
     scaled_composite();
     display();
-    geometry_versions();
+    raster_present();
+    read_versions();
     display_fence(false);
     g_tile_scanout = true, display_fence(true), parts(), fixed_layout();
     paths(), stencil_image(), tex_view_caps(), lost();

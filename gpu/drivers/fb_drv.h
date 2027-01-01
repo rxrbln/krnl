@@ -340,15 +340,26 @@ struct FbDev {
     bool (*pipe_draw)(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& draw) = nullptr;
     // Optional hardware rasterization with host buffers and shared vertex
     // processing. Decline only before submission, with no visible writes.
-    enum class RasterResult { kDeclined, kSubmitted, kFailed };
+    enum class RasterResult { kDeclined, kSubmitted, kFailed, kEmpty }; // kEmpty: all primitives culled before upload
     RasterResult (*pipe_raster)(FbDev*, const gpu::pipe::State&, const gpu::pipe::Draw&) = nullptr;
+    // On decline a rasterizer may request a retry on this many leading
+    // vertices or indices of an independent triangle list. The caller
+    // consumes a prefix only after a successful retry.
+    uint32_t pipe_raster_prefix = 0;
     // At a successful slice boundary a tiler may retain work for private
     // attachments if it copied all inputs. Resolve it before overlapping BO
     // accesses, release, software drawing or presentation.
     bool (*pipe_raster_flush)(FbDev*, bool slice_end) = nullptr;
     // A retained linear back buffer may still be on the GPU at present.
     // Copy this rectangle to the same coordinates on the fixed scanout.
+    // For a partial copy with no outstanding flip, allow the rasterizer
+    // to include display writeback in its final render pass.
+    bool pipe_present_writeback = false;
     RasterResult (*pipe_raster_present)(FbDev*, uintptr_t start, uint32_t pitch, const gpu::pipe::Rect&) = nullptr;
+    // Optional asynchronous presentation for unsynchronized partial copies.
+    // The driver owns all inputs and sets pipe_finish_present while busy.
+    decltype(pipe_raster_present) pipe_post_present = nullptr;
+    bool (*pipe_finish_present)(FbDev*) = nullptr;
     // A host raster driver may retain native tiles between draws.
     // Resolve overlaps before any other access to the linear host range.
     bool (*pipe_resolve_host)(FbDev*, uintptr_t start, uint64_t bytes) = nullptr;

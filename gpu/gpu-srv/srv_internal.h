@@ -31,7 +31,8 @@ namespace gpusrv_int {
 struct GemBo {
     bool      used     = false;
     uint32_t  handle   = 0;
-    uint64_t  geometry_version = 0;
+    uint64_t  read_version = 0; // private geometry and sampled texture contents
+    bool      texture_alias = false; // a resolved binding may still write this texture
     gpusrv::FileId owner; // the open that made it
     bool      owner_alive = true;
     uint16_t  owner_refs = 1;
@@ -226,7 +227,7 @@ uint32_t parse_hex32(const char* s, size_t len, size_t* pos);
 void cpu_sync(fb::FbDev* dev, bool vram);
 void fb_fill_rect(fb::FbDev* dev, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb);
 void fb_scroll_up(fb::FbDev* dev, uint32_t dy, uint32_t rgb);
-void revoke_geometry(GemBo& bo);
+void revoke_read_version(GemBo& bo);
 GemBo* gem_find(uint32_t handle);
 void cons_log(abi::IoRing& ring, const char* msg, const char* const* labels = nullptr,
               const uint64_t* vals = nullptr, size_t nv = 0, const char* tail = nullptr);

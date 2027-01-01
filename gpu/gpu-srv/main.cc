@@ -154,11 +154,11 @@ void fb_scroll_up(fb::FbDev* dev, uint32_t dy, uint32_t rgb) {
     fb_fill_rect(dev, 0, dy < dev->height ? dev->height - dy : 0, dev->width, dy, rgb);
 }
 
-// Resolved vertex bindings also hold the version. Invalidate them
+// Resolved vertex and sampler bindings also hold the version. Invalidate them
 // before handing a mutable view to the caller, even on a partial write.
-void revoke_geometry(GemBo& bo) {
-    if (!bo.geometry_version) return;
-    bo.geometry_version = 0;
+void revoke_read_version(GemBo& bo) {
+    if (!bo.read_version) return;
+    bo.read_version = 0;
     gpusrv::pipe_bo_invalidated();
 }
 constinit gpu::RangeHeap g_vram_heap; // [fb_bytes, vram_total): offscreen VRAM
@@ -562,7 +562,7 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, gpusrv::
         if (out_perm_denied) *out_perm_denied = true;
         return false;
     }
-    revoke_geometry(*bo); // Legacy surface commands can write through pixels.
+    revoke_read_version(*bo); // Legacy surface commands can write through pixels.
     // Only bypass host resolution when a bitwise copy has blit_2d's semantics.
     // Textures and buffers (kNative) are not 2D surfaces. Other layouts may
     // need conversion or may be shown directly by a display engine.
@@ -608,6 +608,7 @@ bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, 
     if (handle == abi::kDrmHandleScanout) {
         const DrmClientCtx* c = find_drm_file(file);
         if (!c || !can_access_scanout(c->client_pid, c->client_uid)) return false;
+        if (dev->pipe_finish_present && !dev->pipe_finish_present(dev)) return false;
         if (!raster_attachment && dev->pipe_raster_flush && !dev->pipe_raster_flush(dev, false)) return false;
         out = screen_view(dev);
         return true;
@@ -622,8 +623,9 @@ bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, 
     out.high = bo.high, out.keyed = bo.keyed;
     if (!bo.high && !bo.keyed && !raster_attachment && dev->pipe_resolve_host &&
         !dev->pipe_resolve_host(dev, reinterpret_cast<uintptr_t>(bo.pixels), bo.size)) return false;
-    if (use == BoUse::kLinear && bo.keyed) return false; // only the driver reaches its texels
-    if (use == BoUse::kLinear && bo.tex.driver_layout && bo.tex.samples > 1 && dev->pipe_ms_linearize) {
+    const bool linear = use == BoUse::kLinear || use == BoUse::kSampler;
+    if (linear && bo.keyed) return false; // only the driver reaches its texels
+    if (linear && bo.tex.driver_layout && bo.tex.samples > 1 && dev->pipe_ms_linearize) {
         auto t = bo.tex;
         t.mem = {bo.vram_off, bo.size};
         if (!bo.in_vram || !dev->pipe_ms_linearize(dev, t)) return false;
@@ -631,19 +633,30 @@ bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, 
         bo.tex.serial = ++g_tex_serial;
         pipe_bo_invalidated();
     }
-    // Only a vertex or index fetch is guaranteed read-only. Revoke on
-    // every other view, including storage, copies and ordinary BO writes.
-    // Tokens are service-wide and never follow recycled handles or pages.
-    if (use != BoUse::kGeometry) revoke_geometry(bo);
-    else if ((bo.flags & abi::kGemFlagBuffer) && !bo.shm_id && !bo.shared && !bo.in_vram) {
+    // A sampled-only hint is not a promise. If another view could retain
+    // write access (e.g. a render attachment), stay on byte comparisons for
+    // this object's lifetime. Uploads write immediately and only need to
+    // revoke existing bindings. Client-mapped and GPU-visible BOs never
+    // receive a token, since their contents can change behind our back.
+    const bool sample = use == BoUse::kSampler;
+    const bool geometry = use == BoUse::kGeometry;
+    if (!sample && !geometry) {
+        revoke_read_version(bo);
+        if (use != BoUse::kUpload && (bo.flags & abi::kGemFlagTexture)) bo.texture_alias = true;
+    }
+    const bool private_host = !bo.shm_id && !bo.shared && !bo.in_vram;
+    const bool tracked = private_host && sample && !bo.texture_alias && bo.use == abi::kTexUseSampled &&
+                         (bo.flags & abi::kGemFlagTexture) && !bo.tex.driver_layout && !bo.tex.driver_zs;
+    if (tracked || (private_host && geometry && (bo.flags & abi::kGemFlagBuffer))) {
         static uint64_t next = 1;
-        if (!bo.geometry_version && next) bo.geometry_version = next++;
-        out.geometry_version = bo.geometry_version;
+        if (!bo.read_version && next) bo.read_version = next++;
+        if (geometry) out.geometry_version = bo.read_version;
     }
     out.cpu = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(bo.pixels));
     out.in_vram = bo.in_vram && dev->hw_present, out.vram = bo.vram_off, out.size = bo.size;
     out.width = bo.width, out.height = bo.height, out.pitch = bo.pitch, out.bpp = bo.bpp, out.flags = bo.flags;
     out.tex_fmt = bo.tex_fmt, out.fmt = bo.fmt, out.tex = bo.tex, out.color = bo.color;
+    if (tracked) out.tex.content_version = bo.read_version;
     return true;
 }
 namespace gpusrv_int {
@@ -756,6 +769,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
     uint64_t next_display_poll = 0;
+    uint64_t present_deadline = 0;
     constexpr uint32_t kRestMs = 50; // longer than a frame
     constexpr uint32_t kHeldMs = 1;  // until it looks again whether the GPU finished work of a held client
     if (dev && dev->hw_stop && !usr::take_stop_requests(ring)) cons_log(ring, "no orderly stop", nullptr, nullptr, 0, "");
@@ -786,6 +800,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (busy) recv.op_flags = abi::kIpcRecvNoWait;
         else if (held || awake) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = held ? kHeldMs : kRestMs;
         else if (display_wait_ms) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = display_wait_ms;
+        // Posted raster work is already running. Give the client a chance
+        // to submit its next stream, but also retire the last image on idle.
+        if (!busy && dev && dev->pipe_finish_present) {
+            const uint64_t now = usr::clock_us(ring);
+            if (!present_deadline) present_deadline = now + 48000;
+            const uint32_t ms = now < present_deadline ? (present_deadline - now + 999) / 1000 : 1;
+            if (!(recv.op_flags & abi::kIpcRecvTimeout) || recv.aux[1] > ms) {
+                recv.op_flags = abi::kIpcRecvTimeout;
+                recv.aux[1] = ms;
+            }
+        }
         if (dev && dev->power_deadline_us && dev->hw_power_timeout && !dev->hw_lost) {
             const uint64_t now = usr::clock_us(ring);
             if (now >= dev->power_deadline_us) {
@@ -803,6 +828,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         const bool irq_wake = !busy && dev && dev->wake_irq && dev->hw_irq && !dev->hw_lost; // polls skip the line
         if (irq_wake) recv.op_flags |= abi::kIpcRecvWakeIrq, recv.aux[0] = dev->wake_irq;
         const int32_t r = take_waiting(msg) ? 1 : usr::ipc_recv(ring, recv);
+        const int32_t ep = static_cast<int32_t>(msg.reserved & 0xFFFFu);
+        // Status readers never touch scanout. Keep the posted frame and
+        // its original idle deadline even under continuous monitoring.
+        const bool status = r > 0 && ep == ep_ctl && (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) ||
+                                                     msg.op == static_cast<uint32_t>(abi::OpCode::kClose));
+        if (!status) present_deadline = 0;
+        if (dev && dev->pipe_finish_present &&
+            (usr::stop_requested() || (r <= 0 && !busy) ||
+             (status && present_deadline && usr::clock_us(ring) >= present_deadline) ||
+             (r > 0 && !status && (ep != ep_drm || msg.op == static_cast<uint32_t>(abi::OpCode::kClose))))) {
+            present_deadline = 0;
+            (void)dev->pipe_finish_present(dev);
+        }
         if (irq_wake && r <= 0) dev->hw_irq(dev);
         // Display-latched flips (fence == 0) advance non-blockingly at the top
         // of the loop as vblanks arrive; don't stall IPC after the 1 ms poll.
@@ -893,7 +931,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
         awake = true;
 
-        const int32_t ep = static_cast<int32_t>(msg.reserved & 0xFFFFu);
         int32_t reply_code = 0;
         if (DrmClientCtx* c = ep == ep_drm && msg.op != static_cast<uint32_t>(abi::OpCode::kClose) ? find_drm_file({msg.fid}) : nullptr; c && c->cs_busy) {
             constexpr size_t kMaxWaiting = 256u;

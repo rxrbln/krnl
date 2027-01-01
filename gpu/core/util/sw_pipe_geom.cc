@@ -28,6 +28,12 @@ float Ctx::dist(const Vtx* v, uint32_t p) const {
 uint64_t Ctx::outcode(const Vtx* v) const {
     for (int c = 0; c < 4; ++c)
         if (!fm::isfinite(v->clip[c])) return kCodeKilled;
+    // Constant plane indices let the compiler fold the switch in dist().
+    // Preserve its comparisons, including unordered distances.
+    if (plane_mask == 0x7f) {
+        auto outside = [&](unsigned p) { return uint64_t(!(dist(v, p) >= 0.0f)) << p; };
+        return outside(0) | outside(1) | outside(2) | outside(3) | outside(4) | outside(5) | outside(6);
+    }
     uint64_t code = 0;
     for (uint32_t p = 0; p < kPlaneUser + ncd; ++p)
         if ((plane_mask >> p & 1) && !(dist(v, p) >= 0.0f)) code |= 1ull << p;
@@ -125,6 +131,8 @@ void Ctx::store_vertex(ip::Machine& m, uint32_t lane, Vtx* v, bool alive) {
         const ip::Reg& r = *m.out(o.reg, g);
         if (o.kind == kOutPos) {
             for (int c = 0; c < 4; ++c) v->clip[c] = f(r.v[c][l]);
+        } else if (o.kind == kOutVec) {
+            for (unsigned c = 0; c < 4; ++c) __builtin_memcpy(at + o.dst[0] + c, &r.v[c][l], 4);
         } else if (o.kind == kOutPsize) {
             v->psize = fm::clamp(f(r.v[0][l]), 1.0f, kMaxWide);
         } else if (o.kind == kOutLayer) {
@@ -226,6 +234,9 @@ void Ctx::patch_prims() {
             for (uint32_t& w : tem.in(i)->v[0]) w = sem == Sem::kPrimitiveId ? prim_id : ci.patch_vertices;
     }
     for (uint32_t i = 0; i < n; i += ip::kLanes) {
+        // Large patches can spend the whole reply interval evaluating
+        // vertices before enough pixels reach the raster progress hook.
+        if (progress && !(i % 256)) progress();
         const uint32_t m = n - i < ip::kLanes ? n - i : ip::kLanes;
         for (uint32_t l = 0; l < m && coord != kNone; ++l) {
             const tess::Point& p = tess.points[i + l];
@@ -501,14 +512,24 @@ void Ctx::run() {
         isize = ib.mem.size < vram_size - ib.mem.vram ? ib.mem.size : vram_size - ib.mem.vram;
     }
     const uint32_t restart_idx = ib.restart_index; // compared as is: none of a narrower type equals a larger one (GL 4.6 section 10.3.6)
+    // Hardware batches cannot have stream output, geometry stages or
+    // queries. Keep complete triangle lists in groups of three so there
+    // is no assembly history to preserve between vertex batches.
+    const bool triangles = batch && draw.prim == PipePrim::kTriangles && (!indexed || !ib.restart) &&
+                           split_polys && !ncull && layers == 1 && views[0].on;
     for (instance = 0; instance < draw.instances; ++instance) {
         an = 0, aa = ab = af = -1, prim_id = 0;
         for (int32_t& h : hist) h = -1;
         for (int32_t& h : patch) h = -1;
         for (uint32_t pos = 0; pos < draw.count;) {
-            carry();
-            const uint32_t nb = draw.count - pos < kBatch ? draw.count - pos : kBatch;
-            ++gen;
+            if (pos && !triangles) carry();
+            const uint32_t limit = triangles ? kBatch - kBatch % 3 : kBatch;
+            const uint32_t nb = draw.count - pos < limit ? draw.count - pos : limit;
+            if (indexed && !++gen) {
+                // Generation zero denotes unused slots, including at wrap.
+                for (auto& entry : hash) entry.gen = 0;
+                gen = 1;
+            }
             int32_t next = kCarry, pslot[ip::kRunLanes];
             uint32_t pvid[ip::kRunLanes], np = 0;
             for (uint32_t e = 0; e < nb; ++e) {
@@ -539,7 +560,17 @@ void Ctx::run() {
                 if (++np == ip::kRunLanes) shade(pslot, pvid, np), np = 0;
             }
             if (np) shade(pslot, pvid, np);
-            for (uint32_t e = 0; e < nb; ++e) {
+            if (triangles) {
+                for (uint32_t e = 0; e + 2 < nb; e += 3) {
+                    Vtx* v[] = {vtx(eslot[e]), vtx(eslot[e + 1]), vtx(eslot[e + 2])};
+                    const Vtx* prov = v[flat_first ? 0 : 2];
+                    const uint8_t edges[] = {1, 1, 1};
+                    // Single-view filled triangles only need the general
+                    // clipper when a vertex lies outside a clip plane.
+                    if (v[0]->code | v[1]->code | v[2]->code) face(v, edges, 3, prov, 0, 1);
+                    else polygon(v, edges, 3, prov);
+                }
+            } else for (uint32_t e = 0; e < nb; ++e) {
                 if (eslot[e] < 0) {
                     restart();
                     continue;
@@ -752,6 +783,12 @@ void Ctx::face(Vtx** v, const uint8_t* ef, uint32_t n, const Vtx* prov, uint32_t
     uint64_t co = 0, ca = ~0ull;
     for (uint32_t i = 0; i < n; ++i) co |= v[i]->code, ca &= v[i]->code;
     if ((co & kCodeKilled) || ca) return;
+    if (!co && !apex && n >= 3 && st->rs.poly_front == PipePolyMode::kFill && st->rs.poly_back == PipePolyMode::kFill) {
+        // A filled, unclipped face uses neither temporary vertices nor edge flags.
+        stat(abi::PipeQueryType::kClipPrims, prims);
+        polygon(v, ef, n, prov);
+        return;
+    }
     // bit 0: edge to the next vertex is a boundary edge, bit 1: original vertex, bit 2: the polygon's first vertex
     Vtx** in = poly[0].data();
     uint8_t* fin = pflag[0].data();
@@ -911,10 +948,6 @@ void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov
             const uint32_t idx[3] = {0, i, i + 1};
             const int64_t a = int64_t{X[i] - X[0]} * (Y[i + 1] - Y[0]) - int64_t{X[i + 1] - X[0]} * (Y[i] - Y[0]);
             if (!a || (a < 0) != (area < 0)) continue; // slivers from clipping round-off
-            for (int k = 0; k < 3; ++k) {
-                const Vtx* v = pv[idx[k]];
-                t.X[k] = X[idx[k]], t.Y[k] = Y[idx[k]], t.z[k] = v->win[2], t.q[k] = v->win[3], t.a[k] = attr(v);
-            }
             if (batch) {
                 if (batch_failed || batch->vertices.size() + 3 > batch->limit) {
                     batch_failed = true;
@@ -925,7 +958,13 @@ void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov
                     const Corner c{v->win[0], v->win[1], v, v, 0.0f, {}, {}};
                     batch_vertex(c, batch->prims && batch->offset_baked ? offset : 0.0f, front, flat);
                 }
-            } else raster(t);
+            } else {
+                for (int k = 0; k < 3; ++k) {
+                    const Vtx* v = pv[idx[k]];
+                    t.X[k] = X[idx[k]], t.Y[k] = Y[idx[k]], t.z[k] = v->win[2], t.q[k] = v->win[3], t.a[k] = attr(v);
+                }
+                raster(t);
+            }
         }
     } else {
         // Unfilled: the polygon clipped to the view volume rather than the guard band, with the edges along its planes
@@ -1129,7 +1168,9 @@ void Ctx::batch_quad(Corner* c, float offset, bool front, const float* flat) {
 }
 
 // A vertex of a raster batch: inputs perspective-correct from a to b, noperspective ones linear in the window
-void Ctx::batch_vertex(const Corner& c, float offset, bool front, const float* flat) {
+// Inline at the triangle call site so the zero interpolation weight
+// eliminates the line and point interpolation arithmetic.
+[[gnu::always_inline]] inline void Ctx::batch_vertex(const Corner& c, float offset, bool front, const float* flat) {
     const float t = c.t, qa = c.a->win[3], qb = c.b->win[3];
     const float q = t == 0.0f ? qa : t == 1.0f ? qb : gr::lerp(qa, qb, t);
     const float z = (t == 0.0f ? c.a->win[2] : t == 1.0f ? c.b->win[2] : gr::lerp(c.a->win[2], c.b->win[2], t)) + offset;
@@ -1145,9 +1186,14 @@ void Ctx::batch_vertex(const Corner& c, float offset, bool front, const float* f
             for (int k = 0; k < 4; ++k) o[k] = front ? 1.0f : 0.0f;
         } else {
             const uint32_t off = front ? fi.off : fi.off_back;
-            const float *va = (fi.kind == kFsFlat ? flat : attr(c.a)) + off, *vb = (fi.kind == kFsFlat ? flat : attr(c.b)) + off;
+            const float* va = (fi.kind == kFsFlat ? flat : attr(c.a)) + off;
+            if (fi.kind == kFsFlat || t == 0.0f) {
+                __builtin_memcpy(o, va, 4 * sizeof(float));
+                return;
+            }
+            const float* vb = attr(c.b) + off;
             for (int k = 0; k < 4; ++k)
-                o[k] = fi.kind == kFsFlat || t == 0.0f ? va[k] : t == 1.0f ? vb[k] : fi.np ? gr::lerp(va[k], vb[k], t) : va[k] * ka + vb[k] * kb;
+                o[k] = t == 1.0f ? vb[k] : fi.np ? gr::lerp(va[k], vb[k], t) : va[k] * ka + vb[k] * kb;
         }
     };
     float v[4] = {};
@@ -1155,8 +1201,7 @@ void Ctx::batch_vertex(const Corner& c, float offset, bool front, const float* f
     if (!batch->vertices.push({c.x, c.y, z, q, {v[0], v[1], v[2], v[3]}})) batch_failed = true;
     for (uint32_t j = 1; !fins.empty() && j < batch->ninputs; ++j) {
         value(fins[j], v);
-        for (uint32_t k = 0; k < 4u; ++k)
-            if (!batch->extra.push(v[k])) batch_failed = true;
+        if (!batch->extra.append(v, 4)) batch_failed = true;
     }
 }
 

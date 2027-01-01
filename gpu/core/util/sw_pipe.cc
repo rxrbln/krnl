@@ -29,7 +29,8 @@ void Ctx::reset_for_draw() {
     ip::destroy(own_te); own_te = nullptr;
     for (ip::Machine::Context* c : tctx) gpu::destroy(c);
     tctx.clear();
-    for (TexStage* t : tex) if (t) *t = TexStage{};
+    // setup_stage resets the ready mask on every bind. init_unit clears
+    // each unit before its first use. Leave inactive sampler storage alone.
     for (StageMem& m : mem) m = StageMem{};
     batch = nullptr; geom = nullptr; batch_failed = false; bias_hw = false;
     vram = nullptr; vram_size = 0; st = nullptr; draw = pipe::Draw{};
@@ -55,9 +56,10 @@ void Ctx::reset_for_draw() {
     for (uint32_t& v : so_verts) v = 0;
     for (bool& f : so_full) f = false;
     raster_on = false;
-    vbuf.clear(); scratch.clear(); planes.clear();
+    scratch.clear(); planes.clear();
     scratch_used = scratch_cap = 0;
-    eslot.clear(); hash.clear(); gen = 0;
+    // Hash entries are valid for one batch generation only.
+    eslot.clear();
     poly[0].clear(); poly[1].clear(); pflag[0].clear(); pflag[1].clear();
     vpoly[0].clear(); vpoly[1].clear(); vflag[0].clear(); vflag[1].clear();
     snap.clear(); lcorner.clear(); pbuf.clear(); pvtx.clear(); pedge.clear(); pcount = 0;
@@ -363,6 +365,8 @@ bool Ctx::setup_link() {
             }
             if (vo.dst[0] == kNone) continue;
         }
+        if (vo.kind == kOutAttr && vo.dst[0] != kNone && vo.dst[1] == vo.dst[0] + 1 &&
+            vo.dst[2] == vo.dst[0] + 2 && vo.dst[3] == vo.dst[0] + 3) vo.kind = kOutVec;
         if (!vouts.push(vo)) return false;
     }
     return true;
@@ -417,6 +421,10 @@ void Ctx::setup_view(const pipe::View& s, View& w) const {
     w.gxlo = (-kGuard - w.cx) / w.sx, w.gxhi = (kGuard - w.cx) / w.sx;
     const float ya = (-kGuard - w.cy) / w.sy, yb = (kGuard - w.cy) / w.sy;
     w.gylo = fm::min(ya, yb), w.gyhi = fm::max(ya, yb);
+    if (batch && batch->clip_to_view) {
+        w.gxlo = w.gylo = -1.0f;
+        w.gxhi = w.gyhi = 1.0f;
+    }
 
     // Render areas: framebuffer and scissor; triangles and lines are also bound to the viewport.
     w.point = {0, 0, fbw, fbh};
@@ -513,7 +521,9 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
         // Tests before the shader: asked for, or without a difference to tests after it
         early = ds_on && (fi.early_depth || (depth_out == kNone && !fi.stores && !fi.kills && ms_alpha < 0.0f && smask == kNone));
         if (fi.early_depth) depth_out = kNone; // the shader's depth has no effect then
-        count_early = early && fi.early_depth;
+        // An explicit early test counts covered samples before discard even
+        // when depth and stencil are disabled and every sample passes.
+        count_early = fi.early_depth;
         for (const FsIn& in : fins) {
             const Sem sem = ip::input(fsp, in.reg).sem;
             ip::Reg v{};
@@ -554,6 +564,16 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
             const Rect32* n = k == 0 ? &w.tri : k == 1 ? &w.line : &w.point;
             if (r && (r->x0 != n->x0 || r->y0 != n->y0 || r->x1 != n->x1 || r->y1 != n->y1)) return false;
             r = n;
+        }
+        if (batch->selected) {
+            if (batch->selected > kMaxRasterInputs || batch->selected > fins.size()) return false;
+            FsIn chosen[kMaxRasterInputs];
+            for (unsigned i = 0; i < batch->selected; ++i) {
+                if (batch->selection[i] >= fins.size()) return false;
+                chosen[i] = fins[batch->selection[i]];
+            }
+            fins.resize(batch->selected);
+            for (unsigned i = 0; i < batch->selected; ++i) fins[i] = chosen[i];
         }
         batch->input = 0u;
         batch->perspective = false;
@@ -617,7 +637,18 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
     // A single batch has no carry-out. GS and tessellation use fixed
     // scratch slots beyond the regular vertex range.
     const uint32_t slots = !gsp && !tep && d.count <= kBatch ? kCarry + d.count : kTessBase;
-    if (!vbuf.resize(size_t(slots) * vstride) || !scratch.resize(size_t(scratch_cap) * vstride) ||
+    // Indexed lists can reference far fewer vertices than indices.
+    // Reuse the scratch slots if every varying is overwritten by the VS.
+    // Preserve zero initialization for missing outputs and sparse links.
+    unsigned written = 0;
+    if (batch && !ncd && !ncull && nattr <= 32 * 4)
+        for (const auto& o : vouts)
+            if (o.kind == kOutVec && !(o.dst[0] & 3u) && o.dst[0] < nattr)
+                written |= 1u << (o.dst[0] / 4);
+    const bool complete = batch && !ncd && !ncull && 4u * __builtin_popcount(written) == nattr;
+    if (!complete) vbuf.clear();
+    const size_t words = size_t(slots) * vstride;
+    if ((vbuf.size() < words && !vbuf.resize(words)) || !scratch.resize(size_t(scratch_cap) * vstride) ||
         (!batch && !planes.resize(nplanes_fs + 4)) || !eslot.resize(d.count < kBatch ? d.count : kBatch) ||
         (d.indexed && !hash.resize(1u << kHashBits)) ||
         !poly[0].resize(maxpoly) || !poly[1].resize(maxpoly) || !pflag[0].resize(maxpoly) || !pflag[1].resize(maxpoly) ||
