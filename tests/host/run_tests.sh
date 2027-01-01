@@ -179,7 +179,9 @@ built nand tests/host/nand-test/build.sh && check nand objs/host/nand-test/nand_
 built brcm_sdio tests/host/brcm-sdio-test/build.sh && check brcm_sdio objs/host/brcm-sdio-test/brcm_sdio_test
 # SD cards at the SDHCI: clock, bus width and high speed against a model with a card
 built sdhci tests/host/sdhci-test/build.sh && check sdhci objs/host/sdhci-test/sdhci_test
-# Bluetooth of the Raspberry Pi against models of the UARTs and the chip
+# Bluetooth core signaling and the Raspberry Pi UART/controller models
+built bt_core tests/host/bt-core-test/build.sh && check bt_core objs/host/bt-core-test/bt_core_test
+run test_bt -O1 -I. scripts/test-bt.cc bt/core/*.cc bt/profiles/*.cc bt/drivers/btmtk.cc
 built bt_uart tests/host/bt-uart-test/build.sh && check bt_uart objs/host/bt-uart-test/bt_uart_test
 # Raspberry Pi 5: the RP1 behind PCI Express and its Ethernet against register models
 built rp1 tests/host/rp1-test/build.sh && check rp1 objs/host/rp1-test/rp1_test

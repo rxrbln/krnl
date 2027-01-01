@@ -287,7 +287,7 @@ bool Hci::send_acl(uint16_t conn_handle, const uint8_t* data, size_t len) {
         put_le16(pkt, hdr_handle);
         put_le16(pkt + 2, static_cast<uint16_t>(chunk));
         copy_bytes(pkt + 4, data + offset, chunk);
-        if (!transport_->send_acl(pkt, 4u + chunk)) return false;
+        if (!transport_->send_acl(pkt, 4u + chunk)) return false; // the peer drops a PDU without its end at the next start
         if (c) ++c->tx_inflight;
         offset += chunk;
         first = false;
@@ -557,6 +557,13 @@ const Hci::Connection* Hci::find_connection(uint16_t handle) const {
 const Hci::Connection* Hci::find_connection_by_addr(const BdAddr& addr) const {
     for (size_t i = 0; i < kMaxConns; ++i) {
         if (conns_[i].active && conns_[i].peer == addr) return &conns_[i];
+    }
+    return nullptr;
+}
+
+const Hci::Connection* Hci::find_connection_by_addr(const BdAddr& addr, AddrType peer_type) const {
+    for (size_t i = 0; i < kMaxConns; ++i) {
+        if (conns_[i].active && conns_[i].peer == addr && conns_[i].peer_addr_type == peer_type) return &conns_[i];
     }
     return nullptr;
 }

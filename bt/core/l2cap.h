@@ -63,6 +63,9 @@ public:
         bool           local_cfg_done = false;
         bool           remote_cfg_done = false;
         uint8_t        pending_sig_id = 0;
+        uint8_t        pending_code = 0;
+        uint8_t        pending_retries = 0;
+        uint32_t       pending_deadline = 0;
         L2capCallbacks cb{};
     };
 
@@ -73,6 +76,9 @@ public:
 
     bool register_psm(uint16_t psm, L2capCallbacks cb);
     bool register_fixed_cid(uint16_t cid, FixedCidFn fn, void* ctx);
+    void set_disconnect_listener(void (*fn)(void* ctx, uint16_t conn_handle), void* ctx) {
+        disconnect_listener_ = fn, disconnect_listener_ctx_ = ctx;
+    }
 
     // Initiate an outgoing dynamic L2CAP channel; returns local_cid (0x0040..0x004F) or 0 on error.
     uint16_t connect(uint16_t conn_handle, uint16_t psm, uint16_t local_mtu, L2capCallbacks cb);
@@ -82,6 +88,7 @@ public:
 
     void on_acl_rx(uint16_t conn_handle, const uint8_t* data, size_t len);
     void on_disconnect(uint16_t conn_handle);
+    void poll(uint32_t now_ms);
 
     const Channel* find_channel(uint16_t local_cid) const;
 
@@ -114,15 +121,23 @@ private:
 
     bool send_sig(uint16_t conn_handle, uint8_t code, uint8_t id,
                   const uint8_t* payload, uint16_t payload_len);
-    void send_config_req(Channel* ch);
     void check_open(Channel* ch);
     void close_channel(Channel* ch, bool notify);
+    bool request(Channel* ch, uint8_t code);
+    bool send_request(const Channel& ch);
+
+    // Vol 3 Part A 6.2: the first wait, doubled by each repetition, and the one after an answer "pending"
+    static constexpr uint32_t kRtxMs = 1000, kErtxMs = 60000;
+    static constexpr uint8_t  kMaxRetries = 2;
 
     Hci*       hci_ = nullptr;
     Channel    channels_[kMaxChannels]{};
     PsmEntry   psms_[kMaxPsmListeners]{};
     FixedEntry fixed_[kMaxFixedHandlers]{};
     uint8_t    sig_id_ = 1;
+    uint32_t   now_ms_ = 0;
+    void       (*disconnect_listener_)(void* ctx, uint16_t conn_handle) = nullptr;
+    void*      disconnect_listener_ctx_ = nullptr;
 };
 
 } // namespace bt

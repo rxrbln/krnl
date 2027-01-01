@@ -211,6 +211,7 @@ public:
 
     const Connection* find_connection(uint16_t handle) const;
     const Connection* find_connection_by_addr(const BdAddr& addr) const;
+    const Connection* find_connection_by_addr(const BdAddr& addr, AddrType peer_type) const;
     const Connection* connections() const { return conns_; }
 
     // Security command helpers

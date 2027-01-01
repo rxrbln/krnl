@@ -99,6 +99,7 @@ public:
     // Exposed for direct dispatch/testing
     void on_smp_rx(uint16_t conn_handle, const uint8_t* data, size_t len);
     void on_encryption_change(uint8_t status, uint16_t conn_handle, uint8_t enabled);
+    void on_disconnect(uint16_t conn_handle);
 
 private:
     struct LeSession {

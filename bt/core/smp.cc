@@ -129,6 +129,9 @@ void SmpManager::attach(Hci* hci, L2cap* l2cap) {
                 static_cast<SmpManager*>(ctx)->on_smp_rx(conn_handle, data, len);
             },
             this);
+        l2cap_->set_disconnect_listener([](void* ctx, uint16_t conn_handle) {
+            static_cast<SmpManager*>(ctx)->on_disconnect(conn_handle);
+        }, this);
     }
 }
 
@@ -310,6 +313,8 @@ bool SmpManager::pair_le(uint16_t conn_handle, const BdAddr& local_addr,
 
 bool SmpManager::encrypt_le_bonded(uint16_t conn_handle, const BdAddr& peer_addr) {
     if (!hci_) return false;
+    const Hci::Connection* conn = hci_->find_connection(conn_handle);
+    if (!conn || conn->peer != peer_addr) return false;
     const Bond* b = find_bond(peer_addr, true);
     if (!b) return false;
     return hci_->send_le_start_encryption(conn_handle, b->rand, b->ediv, b->key);
@@ -336,6 +341,10 @@ void SmpManager::on_encryption_change(uint8_t status, uint16_t conn_handle, uint
     }
     // Wait for responder's Encryption_Information (0x06) + Master_Identification (0x07)
     le_.state = LePairState::kWaitKeyDist;
+}
+
+void SmpManager::on_disconnect(uint16_t conn_handle) {
+    if (le_.conn_handle == (conn_handle & 0x0FFFu)) le_ = LeSession{};
 }
 
 void SmpManager::on_smp_rx(uint16_t conn_handle, const uint8_t* data, size_t len) {

@@ -129,12 +129,7 @@ uint16_t L2cap::connect(uint16_t conn_handle, uint16_t psm, uint16_t local_mtu,
     ch->local_cfg_done = false;
     ch->remote_cfg_done = false;
     ch->cb = cb;
-    ch->pending_sig_id = next_sig_id();
-
-    uint8_t req[4];
-    put_le16(req + 0, psm);
-    put_le16(req + 2, ch->local_cid);
-    if (!send_sig(ch->conn_handle, kL2capConnReq, ch->pending_sig_id, req, sizeof(req))) {
+    if (!request(ch, kL2capConnReq)) {
         close_channel(ch, false);
         return 0;
     }
@@ -163,21 +158,14 @@ bool L2cap::disconnect(uint16_t local_cid) {
     if (!ch) return false;
     if (ch->state == ChannelState::kWaitDisconnect) return true;
 
-    const uint16_t conn_handle = ch->conn_handle;
-    const uint16_t dcid = ch->remote_cid;
-    const uint16_t scid = ch->local_cid;
-
-    if (dcid == 0) {
+    if (ch->remote_cid == 0) {
         close_channel(ch, true);
         return true;
     }
 
     ch->state = ChannelState::kWaitDisconnect;
-    ch->pending_sig_id = next_sig_id();
-    uint8_t req[4];
-    put_le16(req + 0, dcid);
-    put_le16(req + 2, scid);
-    return send_sig(conn_handle, kL2capDisconnReq, ch->pending_sig_id, req, sizeof(req));
+    (void)request(ch, kL2capDisconnReq);
+    return true;
 }
 
 bool L2cap::send_sig(uint16_t conn_handle, uint8_t code, uint8_t id,
@@ -193,16 +181,24 @@ bool L2cap::send_sig(uint16_t conn_handle, uint8_t code, uint8_t id,
     return send_fixed(conn_handle, kCidL2capSig, buf, static_cast<size_t>(4u + payload_len));
 }
 
-void L2cap::send_config_req(Channel* ch) {
-    // Dest CID (2) + Flags (2) + MTU option (Type=0x01, Len=0x02, MTU LE16)
+// Sends the channel's request; a lost one is repeated by poll(), and what its loss closed is closed afterwards.
+bool L2cap::send_request(const Channel& ch) {
+    const bool config = ch.pending_code == kL2capConfigReq;
     uint8_t req[8];
-    put_le16(req + 0, ch->remote_cid);
-    put_le16(req + 2, 0x0000u); // Flags = 0 (no continuation)
-    req[4] = 0x01u;             // Option: MTU
-    req[5] = 0x02u;             // Length: 2
-    put_le16(req + 6, ch->local_mtu);
+    put_le16(req + 0, ch.pending_code == kL2capConnReq ? ch.psm : ch.remote_cid);
+    put_le16(req + 2, config ? 0u : ch.local_cid); // flags 0: no continuation
+    req[4] = 0x01u;                                // option: MTU
+    req[5] = 0x02u;                                // its length
+    put_le16(req + 6, ch.local_mtu);
+    return send_sig(ch.conn_handle, ch.pending_code, ch.pending_sig_id, req, config ? 8u : 4u);
+}
+
+bool L2cap::request(Channel* ch, uint8_t code) {
+    ch->pending_code = code;
     ch->pending_sig_id = next_sig_id();
-    send_sig(ch->conn_handle, kL2capConfigReq, ch->pending_sig_id, req, sizeof(req));
+    ch->pending_retries = 0;
+    ch->pending_deadline = now_ms_ + kRtxMs;
+    return send_request(*ch);
 }
 
 void L2cap::check_open(Channel* ch) {
@@ -222,6 +218,19 @@ void L2cap::close_channel(Channel* ch, bool notify) {
     ch->state = ChannelState::kClosed;
     if (notify && cb.on_close) {
         cb.on_close(cb.ctx, cid);
+    }
+}
+
+void L2cap::poll(uint32_t now_ms) {
+    now_ms_ = now_ms;
+    for (Channel& ch : channels_) {
+        if (ch.pending_code == 0 || static_cast<int32_t>(now_ms - ch.pending_deadline) < 0) continue;
+        if (ch.pending_retries == kMaxRetries) {
+            close_channel(&ch, true);
+            continue;
+        }
+        ch.pending_deadline = now_ms + (kRtxMs << ++ch.pending_retries);
+        (void)send_request(ch);
     }
 }
 
@@ -261,6 +270,7 @@ void L2cap::on_disconnect(uint16_t conn_handle) {
             close_channel(&channels_[i], true);
         }
     }
+    if (disconnect_listener_) disconnect_listener_(disconnect_listener_ctx_, h);
 }
 
 void L2cap::handle_signaling(uint16_t conn_handle, const uint8_t* data, size_t len) {
@@ -356,10 +366,10 @@ void L2cap::handle_conn_req(uint16_t conn_handle, uint8_t id, const uint8_t* p, 
     put_le16(rsp + 6, 0x0000u);
     send_sig(conn_handle, kL2capConnRsp, id, rsp, sizeof(rsp));
 
-    send_config_req(ch);
+    (void)request(ch, kL2capConfigReq);
 }
 
-void L2cap::handle_conn_rsp(uint16_t conn_handle, uint8_t /*id*/, const uint8_t* p, size_t len) {
+void L2cap::handle_conn_rsp(uint16_t conn_handle, uint8_t id, const uint8_t* p, size_t len) {
     if (len < 8) return;
     const uint16_t dcid = get_le16(p + 0);
     const uint16_t scid = get_le16(p + 2);
@@ -367,13 +377,16 @@ void L2cap::handle_conn_rsp(uint16_t conn_handle, uint8_t /*id*/, const uint8_t*
 
     Channel* ch = find_channel_mut(scid);
     if (!ch || ch->conn_handle != (conn_handle & 0x0FFFu)) return;
-    if (ch->state != ChannelState::kWaitConnect) return;
+    if (ch->state != ChannelState::kWaitConnect || ch->pending_code != kL2capConnReq || id != ch->pending_sig_id) return;
 
     if (result == 0x0001u) {
         // Pending (e.g., authentication/authorization in progress)
         if (dcid != 0) ch->remote_cid = dcid;
+        ch->pending_deadline = now_ms_ + kErtxMs;
+        ch->pending_retries = kMaxRetries;
         return;
     }
+    ch->pending_code = 0;
     if (result != 0x0000u) {
         close_channel(ch, true);
         return;
@@ -381,7 +394,7 @@ void L2cap::handle_conn_rsp(uint16_t conn_handle, uint8_t /*id*/, const uint8_t*
 
     ch->remote_cid = dcid;
     ch->state = ChannelState::kConfig;
-    send_config_req(ch);
+    (void)request(ch, kL2capConfigReq);
 }
 
 void L2cap::handle_config_req(uint16_t conn_handle, uint8_t id, const uint8_t* p, size_t len) {
@@ -425,23 +438,26 @@ void L2cap::handle_config_req(uint16_t conn_handle, uint8_t id, const uint8_t* p
     }
 }
 
-void L2cap::handle_config_rsp(uint16_t conn_handle, uint8_t /*id*/, const uint8_t* p, size_t len) {
+void L2cap::handle_config_rsp(uint16_t conn_handle, uint8_t id, const uint8_t* p, size_t len) {
     if (len < 6) return;
     const uint16_t scid = get_le16(p + 0);
     const uint16_t flags = get_le16(p + 2);
     const uint16_t result = get_le16(p + 4);
 
     Channel* ch = find_channel_mut(scid);
-    if (!ch || ch->conn_handle != (conn_handle & 0x0FFFu)) return;
-
+    if (!ch || ch->conn_handle != (conn_handle & 0x0FFFu) || ch->state != ChannelState::kConfig ||
+        ch->pending_code != kL2capConfigReq || id != ch->pending_sig_id) return;
     if (result != 0x0000u) {
         disconnect(ch->local_cid);
         return;
     }
-    if ((flags & 0x0001u) == 0) {
-        ch->local_cfg_done = true;
-        check_open(ch);
+    if (flags & 0x0001u) {
+        ch->pending_deadline = now_ms_ + kRtxMs;
+        return;
     }
+    ch->pending_code = 0;
+    ch->local_cfg_done = true;
+    check_open(ch);
 }
 
 void L2cap::handle_disconn_req(uint16_t conn_handle, uint8_t id, const uint8_t* p, size_t len) {
@@ -460,11 +476,11 @@ void L2cap::handle_disconn_req(uint16_t conn_handle, uint8_t id, const uint8_t* 
     }
 }
 
-void L2cap::handle_disconn_rsp(uint16_t conn_handle, uint8_t /*id*/, const uint8_t* p, size_t len) {
+void L2cap::handle_disconn_rsp(uint16_t conn_handle, uint8_t id, const uint8_t* p, size_t len) {
     if (len < 4) return;
     const uint16_t scid = get_le16(p + 2);
     Channel* ch = find_channel_mut(scid);
-    if (ch && ch->conn_handle == (conn_handle & 0x0FFFu)) {
+    if (ch && ch->conn_handle == (conn_handle & 0x0FFFu) && ch->pending_code == kL2capDisconnReq && id == ch->pending_sig_id) {
         close_channel(ch, true);
     }
 }

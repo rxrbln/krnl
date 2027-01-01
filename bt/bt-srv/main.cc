@@ -58,6 +58,12 @@ bool eq_str(const char* s, size_t len, const char* lit) {
     return i == len;
 }
 
+const bt::Hci::Connection* connection_by_addr(const bt::Hci& hci, const bt::BdAddr& addr) {
+    const bt::DeviceInfo* d = hci.find_device(addr);
+    if (d && d->link_type == bt::LinkType::kLe) return hci.find_connection_by_addr(addr, d->addr_type);
+    return hci.find_connection_by_addr(addr);
+}
+
 // Minimal USB HID Usage Page 0x07 -> PS/2 Set-1 scancode mapping for /dev/hidctl injection
 uint8_t hid_to_ps2_set1(uint8_t usage, bool* extended) {
     *extended = false;
@@ -978,8 +984,9 @@ struct BtService {
             }
             s->hid.on_l2cap_intr(data, len);
         };
-        cb.on_close = [](void* ctx, uint16_t) {
+        cb.on_close = [](void* ctx, uint16_t cid) {
             auto* s = static_cast<BtService*>(ctx);
+            if (cid != s->hid_intr_cid) return; // a newer channel has taken its place, here and below
             s->hid_intr_cid = 0;
             s->hid_active = false;
             if (!s->accept_hid && s->hid_ctrl_cid) s->l2cap.disconnect(s->hid_ctrl_cid);
@@ -1022,8 +1029,9 @@ struct BtService {
                 auto* s = static_cast<BtService*>(ctx);
                 if (!s->xbox) s->hid.on_l2cap_ctrl(data, len);
             };
-            ctrl_cb.on_close = [](void* ctx, uint16_t /*cid*/) {
+            ctrl_cb.on_close = [](void* ctx, uint16_t cid) {
                 auto* s = static_cast<BtService*>(ctx);
+                if (cid != s->hid_ctrl_cid) return;
                 s->hid_ctrl_cid = 0;
                 s->hid_active = false;
             };
@@ -1125,8 +1133,9 @@ struct BtService {
         sig_cb.on_data = [](void* ctx, uint16_t /*cid*/, const uint8_t* data, size_t len) {
             static_cast<BtService*>(ctx)->a2dp.on_sig_pdu(data, len);
         };
-        sig_cb.on_close = [](void* ctx, uint16_t /*cid*/) {
+        sig_cb.on_close = [](void* ctx, uint16_t cid) {
             auto* s = static_cast<BtService*>(ctx);
+            if (cid != s->a2dp_sig_cid) return;
             s->a2dp_sig_cid = 0;
             s->a2dp.reset();
         };
@@ -1144,8 +1153,9 @@ struct BtService {
             s->a2dp_media_cid = cid;
             s->a2dp.on_media_connected(remote_mtu);
         };
-        media_cb.on_close = [](void* ctx, uint16_t /*cid*/) {
+        media_cb.on_close = [](void* ctx, uint16_t cid) {
             auto* s = static_cast<BtService*>(ctx);
+            if (cid != s->a2dp_media_cid) return;
             s->a2dp_media_cid = 0;
             s->a2dp.on_media_disconnected();
         };
@@ -1315,14 +1325,14 @@ struct BtService {
         if (starts_with(s, len, "disconnect ")) {
             bt::BdAddr addr{};
             if (len < 11u + 17u || !bt::parse_bdaddr(s + 11, addr)) return false;
-            const bt::Hci::Connection* c = hci.find_connection_by_addr(addr);
+            const bt::Hci::Connection* c = connection_by_addr(hci, addr);
             if (!c) return false;
             return hci.disconnect(c->handle);
         }
         if (starts_with(s, len, "pair ")) {
             bt::BdAddr addr{};
             if (len < 5u + 17u || !bt::parse_bdaddr(s + 5, addr)) return false;
-            const bt::Hci::Connection* c = hci.find_connection_by_addr(addr);
+            const bt::Hci::Connection* c = connection_by_addr(hci, addr);
             if (!c) return false;
             if (c->link_type == bt::LinkType::kLe) {
                 if (smp.find_bond(addr, true)) {
@@ -1335,7 +1345,7 @@ struct BtService {
         if (starts_with(s, len, "xbox ")) {
             bt::BdAddr addr{};
             if (len != 22 || !bt::parse_bdaddr(s + 5, addr)) return false;
-            const auto* c = hci.find_connection_by_addr(addr);
+            const auto* c = connection_by_addr(hci, addr);
             if (!c || !c->encrypted) return false;
             const bool listening = accept_hid;
             if (manual && !hid_ctrl_cid && !hid_intr_cid) accept_hid = false;
@@ -1346,7 +1356,7 @@ struct BtService {
         if (starts_with(s, len, "hid ")) {
             bt::BdAddr addr{};
             if (len < 4u + 17u || !bt::parse_bdaddr(s + 4, addr)) return false;
-            const bt::Hci::Connection* c = hci.find_connection_by_addr(addr);
+            const bt::Hci::Connection* c = connection_by_addr(hci, addr);
             if (c) {
                 const bool listening = accept_hid;
                 if (manual && !hid_ctrl_cid && !hid_intr_cid) accept_hid = false;
@@ -1414,7 +1424,7 @@ struct BtService {
                 }
             }
             a2dp.set_preferred_codec(pref);
-            const bt::Hci::Connection* c = hci.find_connection_by_addr(addr);
+            const bt::Hci::Connection* c = connection_by_addr(hci, addr);
             if (c) return start_a2dp_on_conn(*c);
             pending_profile = PendingProfile::kA2dp;
             pending_addr = addr;
@@ -1435,7 +1445,7 @@ struct BtService {
                     }
                     if (v >= 1u && v <= 30u) ch = static_cast<uint8_t>(v);
                 }
-                const bt::Hci::Connection* c = hci.find_connection_by_addr(addr);
+                const bt::Hci::Connection* c = connection_by_addr(hci, addr);
                 if (c) return start_hfp_on_conn(*c, ch);
                 pending_profile = PendingProfile::kHfp;
                 pending_addr = addr;
@@ -1658,6 +1668,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         }
 
+        g_bt.l2cap.poll(ms);
         g_bt.maintain_bonds();
         g_bt.poll_snd_capture_bridge();
         abi::Sqe recv = usr::make_sqe(

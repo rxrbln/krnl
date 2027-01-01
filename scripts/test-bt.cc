@@ -72,6 +72,7 @@ public:
 
     // Optional auto-responder for HCI commands
     bool auto_init = false;
+    size_t fail_acl_after = ~size_t{0};
     uint16_t mock_acl_mtu = 512;
     uint16_t mock_le_acl_mtu = 251;
     bt::BdAddr mock_local_addr = {{0x66, 0x55, 0x44, 0x33, 0x22, 0x11}};
@@ -87,7 +88,7 @@ public:
     }
 
     bool send_acl(const uint8_t* data, size_t len) override {
-        if (!up || !data || len < 4) return false;
+        if (!up || !data || len < 4 || tx_acls.size() >= fail_acl_after) return false;
         tx_acls.emplace_back(data, data + len);
         return true;
     }
@@ -708,6 +709,16 @@ void test_security_classic_and_ble_smp() {
         CHECK(le_bond->ediv == 0x1234u);
         CHECK(std::memcmp(le_bond->rand, ediv_rand, 8) == 0);
     }
+
+    // A disconnect cancels the in-memory session, not the persistent bond.
+    tr.rx_events.push_back({bt::kHciEvtDisconnComplete, 4, 0x00, 0x41, 0x00, 0x16});
+    hci.poll(290);
+    CHECK(smp.le_state() == bt::SmpManager::LePairState::kIdle);
+    inject_le_conn(tr, hci, 0x0041, le_peer, bt::AddrType::kRandom);
+    CHECK(smp.encrypt_le_bonded(0x0041, le_peer));
+    const bt::BdAddr other_peer = {{0x09, 0x09, 0x09, 0x09, 0x09, 0x09}};
+    inject_le_conn(tr, hci, 0x0041, other_peer, bt::AddrType::kRandom);
+    CHECK(!smp.encrypt_le_bonded(0x0041, le_peer));
 }
 
 // ============================================================================
@@ -1921,11 +1932,58 @@ static void test_classic_pairing_sequence() {
     CHECK(cmd.size() == 6 && rd_le16(cmd.data() + 3) == handle && cmd[5] == 1);
 }
 
+void test_l2cap_timeouts_and_fragment_failure() {
+    MockHciTransport tr;
+    bt::Hci hci(&tr);
+    bt::L2cap l2cap(&hci);
+    init_hci(tr, hci);
+    constexpr uint16_t handle = 0x0042;
+    const uint16_t cid = l2cap.connect(handle, 0x1001, 64, {});
+    CHECK(cid != 0);
+    const bt::L2cap::Channel* ch = l2cap.find_channel(cid);
+    CHECK(ch && ch->state == bt::L2cap::ChannelState::kWaitConnect);
+
+    std::vector<uint8_t> req;
+    CHECK(extract_last_tx_l2cap(tr, bt::kCidL2capSig, req) && req.size() == 8);
+    const uint8_t id = req[1]; // signaling code, id, length, PSM, local CID
+    std::vector<uint8_t> rsp(8);
+    wr_le16(rsp.data(), cid);          // remote CID
+    wr_le16(rsp.data() + 2, cid);      // source CID
+    wr_le16(rsp.data() + 4, 0);        // success
+    tr.push_l2cap_sig_rx(handle, bt::kL2capConnRsp, static_cast<uint8_t>(id + 1), rsp);
+    hci.poll(1);
+    ch = l2cap.find_channel(cid);
+    CHECK(ch && ch->state == bt::L2cap::ChannelState::kWaitConnect);
+
+    tr.push_l2cap_sig_rx(handle, bt::kL2capConnRsp, id, rsp);
+    hci.poll(2);
+    ch = l2cap.find_channel(cid);
+    CHECK(ch && ch->state == bt::L2cap::ChannelState::kConfig);
+
+    const size_t sent0 = tr.tx_acls.size();
+    l2cap.poll(1000); // first retry
+    CHECK(tr.tx_acls.size() > sent0 && l2cap.find_channel(cid) != nullptr);
+    l2cap.poll(3000); // second retry
+    CHECK(l2cap.find_channel(cid) != nullptr);
+    l2cap.poll(6999);
+    CHECK(l2cap.find_channel(cid) != nullptr);
+    l2cap.poll(7000); // bounded retries are over: the channel closes
+    CHECK(l2cap.find_channel(cid) == nullptr);
+
+    const bt::BdAddr peer = {{1, 2, 3, 4, 5, 6}};
+    inject_classic_conn(tr, hci, handle, peer);
+    tr.fail_acl_after = tr.tx_acls.size() + 1;
+    uint8_t payload[2048]{}; // more than one fragment
+    CHECK(!hci.send_acl(handle, payload, sizeof(payload)));
+    CHECK(hci.find_connection(handle) == nullptr);
+}
+
 int main() {
     test_bond_store();
     test_hci_init_and_discovery();
     test_classic_pairing_sequence();
     test_l2cap_and_acl_frag();
+    test_l2cap_timeouts_and_fragment_failure();
     test_security_classic_and_ble_smp();
     test_sdp_and_gatt();
     test_hid_classic_and_hogp();
