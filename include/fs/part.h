@@ -37,6 +37,7 @@ inline constexpr uint8_t  kMbrTypeEfi     = 0xEFu;
 inline constexpr char     kGptMagic[8]    = {'E', 'F', 'I', ' ', 'P', 'A', 'R', 'T'};
 inline constexpr size_t   kGptHeaderLba   = 1u;
 inline constexpr size_t   kGptHeaderSize  = 92u;
+inline constexpr size_t   kGptHeaderSizeOff = 12u;
 inline constexpr size_t   kGptCrcOff      = 16u;
 inline constexpr size_t   kGptMyLbaOff    = 24u;
 inline constexpr size_t   kGptAltLbaOff   = 32u;

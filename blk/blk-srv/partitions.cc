@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "blk-srv/partitions.h"
+#include "common/crc32.h"
 #include "fs/part.h"
 #include "fs/uuid.h"
 
@@ -10,6 +11,7 @@ namespace blk {
 namespace {
 
 constexpr uint32_t kMaxEntries = 256; // of a table; more are not plausible
+constexpr uint32_t kGptTableBytes = 1u << 20;
 
 struct Reader {
     BlkDev* dev;
@@ -73,28 +75,50 @@ const char* gpt_label(uint32_t type) {
 }
 
 // Behind a protective MBR
-bool read_gpt(const Reader& r, const uint8_t* sec0, usr::Vec<Partition>* out) {
+bool read_gpt_at(const Reader& r, uint64_t lba, usr::Vec<Partition>* out) {
     uint8_t s[4096]{};
-    if (!part::is_protective_mbr(sec0) || !r.read(part::kGptHeaderLba, s) || !part::has_gpt_header(s)) return false;
+    if (!r.read(lba, s) || !part::has_gpt_header(s)) return false;
+    const uint32_t header_size = abi::rd_le32(s + part::kGptHeaderSizeOff);
+    if (header_size < part::kGptHeaderSize || header_size > r.ss) return false;
     const uint64_t table = abi::rd_le64(s + part::kGptPartLbaOff);
     const uint32_t entries = abi::rd_le32(s + part::kGptEntriesOff), size = abi::rd_le32(s + part::kGptEntSizeOff);
-    if (size < 128u || size > r.ss || (r.ss % size) != 0u || !entries) return false;
-    const uint32_t per_sector = r.ss / size;
+    if (size < 128u || size > r.ss || (r.ss % size) != 0u || !entries || entries > kGptTableBytes / size) return false;
     const uint64_t max_lba = r.dev && r.dev->sectors ? r.dev->sectors : ~uint64_t{0} / r.ss;
-    uint32_t number = 0;
-    for (uint32_t i = 0; i < entries && i < kMaxEntries; ++i) {
-        const uint64_t sec_off = i / per_sector;
-        if (table > max_lba || sec_off >= max_lba - table) break;
-        if (i % per_sector == 0u && !r.read(table + sec_off, s)) break;
-        const uint8_t* e = s + (i % per_sector) * size;
-        const uint64_t first = abi::rd_le64(e + part::kGptEntFirstOff), last = abi::rd_le64(e + part::kGptEntLastOff);
-        if (!(abi::rd_le64(e) | abi::rd_le64(e + 8)) || !first || last < first) continue;
-        if (first >= max_lba || last >= max_lba) continue;
-        const uint64_t count = last - first + 1u;
-        if (count == 0u || count > max_lba - first) continue;
-        add(out, ++number, first, count, gpt_label(abi::rd_le32(e)), e + part::kGptEntUuidOff);
+    const uint64_t bytes = static_cast<uint64_t>(entries) * size;
+    if (table >= max_lba || bytes > (max_lba - table) * r.ss) return false;
+    const uint32_t want_header = abi::rd_le32(s + part::kGptCrcOff);
+    const uint32_t want_entries = abi::rd_le32(s + part::kGptEntCrcOff);
+    abi::wr_le32(s + part::kGptCrcOff, 0);
+    if ((usr::crc32(~0u, s, header_size) ^ ~0u) != want_header) return false;
+
+    usr::Vec<Partition> found;
+    uint32_t crc = ~0u, left = static_cast<uint32_t>(bytes), number = 0;
+    for (uint64_t sec = 0; left; ++sec) {
+        if (!r.read(table + sec, s)) return false;
+        const uint32_t n = left < r.ss ? left : r.ss;
+        crc = usr::crc32(crc, s, n);
+        left -= n;
+        const uint32_t here = n / size;
+        for (uint32_t i = 0; i < here && number < kMaxEntries; ++i) {
+            const uint8_t* e = s + i * size;
+            const uint64_t first = abi::rd_le64(e + part::kGptEntFirstOff), last = abi::rd_le64(e + part::kGptEntLastOff);
+            if (!(abi::rd_le64(e) | abi::rd_le64(e + 8)) || !first || last < first) continue;
+            if (first >= max_lba || last >= max_lba) continue;
+            const uint64_t count = last - first + 1u;
+            if (count == 0u || count > max_lba - first) continue;
+            add(&found, ++number, first, count, gpt_label(abi::rd_le32(e)), e + part::kGptEntUuidOff);
+        }
     }
+    if ((crc ^ ~0u) != want_entries) return false;
+    for (const Partition& p : found) (void)out->push(p);
     return true;
+}
+
+// The last sector of the disk has a second header, for a damaged first one.
+bool read_gpt(const Reader& r, const uint8_t* sec0, usr::Vec<Partition>* out) {
+    if (!part::is_protective_mbr(sec0)) return false;
+    return read_gpt_at(r, part::kGptHeaderLba, out) ||
+           (r.dev && r.dev->sectors > 2u && read_gpt_at(r, r.dev->sectors - 1u, out));
 }
 
 const char* mbr_label(uint8_t type) {
@@ -115,7 +139,7 @@ void read_mbr(const Reader& r, const uint8_t* sec0, usr::Vec<Partition>* out) {
         const uint8_t* e = sec0 + part::kMbrTableOff + i * part::kMbrEntrySize;
         const uint8_t type = e[part::kMbrEntTypeOff];
         const uint64_t lba = abi::rd_le32(e + part::kMbrEntLbaOff), cnt = abi::rd_le32(e + part::kMbrEntCountOff);
-        if (!type || !cnt || lba >= max_lba || cnt > max_lba - lba) continue;
+        if (!type || type == part::kMbrTypeGpt || !cnt || lba >= max_lba || cnt > max_lba - lba) continue;
         if (type == part::kMbrTypeExt || type == part::kMbrTypeExtLba) { extended = static_cast<uint32_t>(lba); ext_len = static_cast<uint32_t>(cnt); }
         else add(out, i + 1u, lba, cnt, mbr_label(type), nullptr, disk);
     }
