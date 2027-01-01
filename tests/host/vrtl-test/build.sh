@@ -22,6 +22,7 @@ fi
 INC=objs/host/vrtl-include
 mkdir -p $INC/libc/sys $INC/libc/arpa $INC/libc/netinet
 for h in $(sed -n 's,^#include "libc/\(.*\)"$,\1,p' user/vrtl/*.cc user/vrtl/*.h user/vrtl/x86/*.cc user/vrtl/x86/*.h | sort -u); do echo "#include <$h>" > $INC/libc/$h; done
+$CXX $FLAGS -std=c++20 -O2 -Wall -Wextra -I$INC -Iuser/vrtl tests/host/vrtl-test/avi_test.cc user/vrtl/x86/avi.cc user/vrtl/x86/indeo4.cc -o objs/host/bin/vrtl_avi_test$BITS || exit 1
 for f in sync clock console pci uart sound_out sound_in image linux_abi; do
     SRC="$SRC user/vrtl/$f.cc"
 done
