@@ -163,7 +163,7 @@ bool grow() {
     if (g_count < g_table.size()) return true;
     Vec<Flow*> bigger;
     if (!bigger.resize(g_table.size() ? 2 * g_table.size() : 64)) return !g_table.empty();
-    init_siphash_key(g_key);
+    (void)init_siphash_key(g_key);
     g_table = static_cast<Vec<Flow*>&&>(bigger);
     for (const Age& a : g_age)
         for (Flow* f = a.oldest; f; f = f->newer) {

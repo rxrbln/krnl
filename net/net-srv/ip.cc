@@ -119,16 +119,49 @@ struct Reassembly {
     Spans have;
     Vec<uint8_t> data;
     Vec<uint8_t> first; // headers and start of the first fragment, for ICMP
+
+    size_t storage() { return sizeof(*this) + data.capacity() + first.capacity() + have.list().capacity() * sizeof(Span); }
 };
 
 Vec<Reassembly*> g_parts;
 size_t g_parts_bytes = 0;
 
 void drop_part(size_t i) {
-    g_parts_bytes -= sizeof(Reassembly) + g_parts[i]->data.size();
+    g_parts_bytes -= g_parts[i]->storage();
     destroy(g_parts[i]);
     g_parts[i] = g_parts.back();
     g_parts.pop();
+}
+
+// Drops the datagram that ends first but for number `keep`, which may get another number
+bool drop_oldest(size_t& keep) {
+    size_t oldest = g_parts.size();
+    for (size_t k = 0; k < g_parts.size(); ++k) {
+        if (k == keep) continue;
+        if (oldest == g_parts.size() ||
+            static_cast<int32_t>(g_parts[k]->until - g_parts[oldest]->until) < 0) oldest = k;
+    }
+    if (oldest == g_parts.size()) return false;
+    drop_part(oldest);
+    if (keep > g_parts.size()) keep = g_parts.size();
+    else if (keep == g_parts.size()) keep = oldest;
+    return true;
+}
+
+bool make_room(size_t& keep, size_t add) {
+    while (g_parts_bytes + add > kMaxReassembly && drop_oldest(keep)) {}
+    if (g_parts_bytes + add > kMaxReassembly) return false;
+    g_parts_bytes += add;
+    return true;
+}
+
+// Room for n elements in v, which counts with all it has allocated
+template <class T> bool make_room(size_t& keep, Vec<T>& v, size_t n) {
+    const size_t add = (v.capacity_for(n) - v.capacity()) * sizeof(T);
+    if (!make_room(keep, add)) return false;
+    if (v.reserve(n)) return true;
+    g_parts_bytes -= add;
+    return false;
 }
 
 void deliver(const Rx& rx, const uint8_t* d, size_t len);
@@ -142,26 +175,24 @@ void fragment_input(const Rx& rx, uint32_t ident, uint32_t off, bool more, const
         if (r->ifc == rx.ifc && r->ident == ident && r->proto == rx.proto && r->src == rx.src && r->dst == rx.dst) break;
     }
     if (i == g_parts.size()) {
-        if (g_parts.size() >= kMaxReassemblyParts || g_parts_bytes + sizeof(Reassembly) > kMaxReassembly) {
-            if (g_parts.empty()) return;
-            size_t oldest = 0;
-            for (size_t k = 1; k < g_parts.size(); ++k)
-                if (static_cast<int32_t>(g_parts[k]->until - g_parts[oldest]->until) < 0) oldest = k;
-            drop_part(oldest);
-            i = g_parts.size();
-        }
+        size_t keep = g_parts.size();
+        if (keep >= kMaxReassemblyParts && !drop_oldest(keep)) return;
+        if (!make_room(keep, g_parts, g_parts.size() + 1u) || !make_room(keep, sizeof(Reassembly))) return;
         Reassembly* n = make<Reassembly>();
-        if (!n || !g_parts.push(n)) return destroy(n);
-        g_parts_bytes += sizeof(Reassembly);
+        if (!n) {
+            g_parts_bytes -= sizeof(Reassembly);
+            return;
+        }
+        (void)g_parts.push(n);
         n->ifc = rx.ifc, n->src = rx.src, n->dst = rx.dst;
         n->ident = ident, n->proto = rx.proto, n->ttl = rx.ttl, n->group = rx.group;
         n->until = g_now + kReassemblyMs;
         wake_at(n->until);
+        i = g_parts.size() - 1u;
     }
     Reassembly* r = g_parts[i];
     const uint32_t from = off, to = off + static_cast<uint32_t>(len);
     if (r->have.overlaps(from, to)) { // a duplicate is ignored, other overlaps discard the datagram (RFC 5722)
-        Spans probe;
         bool same = false;
         for (size_t k = 0; k < r->have.size(); ++k) same |= r->have[k].from <= from && to <= r->have[k].to;
         if (!same || __builtin_memcmp(r->data.data() + from, d, len) != 0) drop_part(i);
@@ -169,33 +200,21 @@ void fragment_input(const Rx& rx, uint32_t ident, uint32_t off, bool more, const
     }
     if ((r->total && to > r->total) || (!more && r->total && to != r->total) ||
         (!more && r->have.size() && r->have[r->have.size() - 1].to > to)) return drop_part(i);
-    const size_t old = r->data.size();
-    if (to > old) {
-        const size_t add = to - old;
-        while (g_parts_bytes + add > kMaxReassembly && g_parts.size() > 1u) {
-            size_t oldest = g_parts.size();
-            for (size_t k = 0; k < g_parts.size(); ++k) {
-                if (k == i) continue;
-                if (oldest == g_parts.size() ||
-                    static_cast<int32_t>(g_parts[k]->until - g_parts[oldest]->until) < 0) oldest = k;
-            }
-            if (oldest == g_parts.size()) break;
-            drop_part(oldest);
-            if (i == g_parts.size()) i = oldest;
-        }
-        if (g_parts_bytes + add > kMaxReassembly || !r->data.resize(to)) return drop_part(i);
-        g_parts_bytes += add;
-    }
+    if (!make_room(i, r->data, to) || !make_room(i, r->have.list(), r->have.size() + 1u)) return drop_part(i);
+    if (to > r->data.size()) (void)r->data.resize(to);
     if (!r->have.add(0, from, to)) return drop_part(i);
     copy_bytes(r->data.data() + from, d, len);
-    if (!off) (void)r->first.append(rx.pkt, rx.pkt_len < 1280 ? rx.pkt_len : 1280);
+    if (!off) {
+        const size_t n = rx.pkt_len < 1280 ? rx.pkt_len : 1280;
+        if (!make_room(i, r->first, n) || !r->first.append(rx.pkt, n)) return drop_part(i);
+    }
     if (!more) r->total = to;
     if (!r->total || r->have.size() != 1 || r->have[0].from || r->have[0].to != r->total) return;
     ++g_stats.reassembled;
     const Rx whole{r->ifc, r->src, r->dst, r->proto, r->ttl, r->group, r->first.data(), r->first.size()};
     g_parts[i] = g_parts.back(); // off the list: delivery may lead back here
     g_parts.pop();
-    g_parts_bytes -= sizeof(Reassembly) + r->data.size();
+    g_parts_bytes -= r->storage();
     deliver(whole, r->data.data(), r->total);
     destroy(r);
 }
@@ -485,7 +504,8 @@ bool ip_output_iov(const Hop& hop, const Ip& dst, uint8_t proto,
             csum_store(p + ip_hl + offload->csum_offset, static_cast<uint16_t>(~csum_end(csum_pseudo(new_src, new_dst, proto, pseudo_len))));
         }
     }
-    return link_output_iov(hop.ifc, hop.next, p, ip_hl + l4_hdr_len, p1, len1, p2, len2, offload);
+    // A datagram the NIC has no room for is lost on the way as any other; TCP keeps its segment.
+    return link_output_iov(hop.ifc, hop.next, p, ip_hl + l4_hdr_len, p1, len1, p2, len2, offload) || proto != kProtoTcp;
 }
 
 void ip_input(Iface* ifc, const uint8_t* pkt, size_t len, bool group, bool csum_ok) {

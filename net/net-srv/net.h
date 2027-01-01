@@ -30,11 +30,12 @@ inline bool due(uint32_t t) { return static_cast<int32_t>(g_now - t) >= 0; }
 void wake_at(uint32_t t); // the timers run again at `t` or earlier
 uint32_t random32();
 bool secure_random(void* p, size_t n); // for keys; false while the kernel has no good seed
-inline void init_siphash_key(uint64_t key[2]) {
-    if (!secure_random(key, sizeof(uint64_t) * 2u)) {
-        key[0] = (static_cast<uint64_t>(random32()) << 32) | random32();
-        key[1] = (static_cast<uint64_t>(random32()) << 32) | random32();
-    }
+// False: the kernel has no good seed yet, the key is a guess
+inline bool init_siphash_key(uint64_t key[2]) {
+    if (secure_random(key, sizeof(uint64_t) * 2u)) return true;
+    key[0] = (static_cast<uint64_t>(random32()) << 32) | random32();
+    key[1] = (static_cast<uint64_t>(random32()) << 32) | random32();
+    return false;
 }
 bool utc_time(uint64_t* sec, uint32_t* nsec);
 uint64_t ram_bytes();
@@ -101,11 +102,13 @@ struct Span {
 };
 class Spans {
 public:
+    static constexpr size_t kMax = 128;
     bool add(uint32_t base, uint32_t from, uint32_t to);
     bool overlaps(uint32_t from, uint32_t to) const;
     bool take(uint32_t* base); // advances `base` over a range that starts there
     void clear() { v_.reset(); }
     size_t size() const { return v_.size(); }
+    Vec<Span>& list() { return v_; }
     const Span& operator[](size_t i) const { return v_[i]; }
 
 private:

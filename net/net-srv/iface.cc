@@ -47,7 +47,7 @@ void send_frame(Iface* ifc, uint8_t* frame, size_t len, const uint8_t* dst, uint
     iface_output(ifc, frame, len, flow);
 }
 
-void send_frame_iov(Iface* ifc, uint8_t* frame_hdr, size_t hdr_len,
+bool send_frame_iov(Iface* ifc, uint8_t* frame_hdr, size_t hdr_len,
                     const uint8_t* p1, size_t len1, const uint8_t* p2, size_t len2,
                     const uint8_t* dst, uint16_t type, const TxOffload* offload) {
     __builtin_memcpy(frame_hdr, dst, 6);
@@ -70,9 +70,12 @@ void send_frame_iov(Iface* ifc, uint8_t* frame_hdr, size_t hdr_len,
         while (hdr_len < kMinFrame) frame_hdr[hdr_len++] = 0;
         total = kMinFrame;
     }
-    ++ifc->tx_frames;
-    ifc->tx_bytes += total;
-    (void)ifc->nic->tx_frame_iov(ifc->nic, g_ring, frame_hdr, hdr_len, p1, len1, p2, len2, offload);
+    const bool queued = ifc->nic->tx_frame_iov(ifc->nic, g_ring, frame_hdr, hdr_len, p1, len1, p2, len2, offload);
+    if (queued) {
+        ++ifc->tx_frames;
+        ifc->tx_bytes += total;
+    }
+    return queued;
 }
 
 // A request without `to` is broadcast; `src` may be unspecified.
@@ -849,22 +852,20 @@ bool link_output_iov(Iface* ifc, const Ip& next, uint8_t* pkt_hdr, size_t hdr_le
     uint8_t* frame_hdr = pkt_hdr - kEthHdr;
     const uint16_t type = v4 ? kTypeIp4 : kTypeIp6;
     if (link_broadcast(ifc, next)) {
-        send_frame_iov(ifc, frame_hdr, kEthHdr + hdr_len, p1, len1, p2, len2, kBroadcastMac, type, offload);
-        return true;
+        return send_frame_iov(ifc, frame_hdr, kEthHdr + hdr_len, p1, len1, p2, len2, kBroadcastMac, type, offload);
     }
     if (next.multicast()) {
         const uint8_t* g = next.b + 12;
         const uint8_t m4[6] = {0x01, 0x00, 0x5E, static_cast<uint8_t>(g[1] & 0x7Fu), g[2], g[3]};
         const uint8_t m6[6] = {0x33, 0x33, g[0], g[1], g[2], g[3]};
-        send_frame_iov(ifc, frame_hdr, kEthHdr + hdr_len, p1, len1, p2, len2, v4 ? m4 : m6, type, offload);
-        return true;
+        return send_frame_iov(ifc, frame_hdr, kEthHdr + hdr_len, p1, len1, p2, len2, v4 ? m4 : m6, type, offload);
     }
     Neigh* n = find(ifc, next);
     if (!n || !n->resolved) return false;
     n->used = g_now;
-    send_frame_iov(ifc, frame_hdr, kEthHdr + hdr_len, p1, len1, p2, len2, n->mac, type, offload);
+    const bool queued = send_frame_iov(ifc, frame_hdr, kEthHdr + hdr_len, p1, len1, p2, len2, n->mac, type, offload);
     if (!n->tries && g_now - n->confirmed > kFresh) solicit(n);
-    return true;
+    return queued;
 }
 
 void neigh_learn(Iface* ifc, const Ip& ip, const uint8_t mac[6], bool solicited, bool create, bool override_mac) {

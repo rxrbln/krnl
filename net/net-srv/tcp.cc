@@ -63,7 +63,6 @@ constexpr uint8_t kFin = 1, kSyn = 2, kRst = 4, kPsh = 8, kAck = 16;
 constexpr size_t kHdr = 20;
 constexpr uint32_t kMinRto = 50, kMaxRto = 60000, kGiveUp = 120000, kLinger = 30000, kTimeWait = 5000;
 constexpr uint32_t kSynTries = 4, kBacklog = 128, kMaxHalfOpen = 256;
-constexpr size_t kMaxOooSpans = 128;
 constexpr bool kSmall = sizeof(void*) == 4;
 constexpr uint32_t kMaxRecv = kSmall ? 131072u : 1048576u;
 constexpr uint32_t kSendLimit = kSmall ? 131072u : 1048576u; // a blocking write returns at this backlog
@@ -73,24 +72,11 @@ constexpr uint16_t kFirstPort = 32768, kPorts = 28232;
 Vec<Conn*> g_all, g_listen, g_dirty, g_hash;
 size_t g_hashed = 0;
 uint64_t g_hash_key[2]{}, g_isn_key[2]{};
-bool g_keys_init = false;
+bool g_hash_keyed = false, g_isn_keyed = false;
 uint32_t g_chal_tokens = 100, g_chal_at = 0;
 
 bool before(uint32_t a, uint32_t b) { return static_cast<int32_t>(a - b) < 0; }
 bool synchronized(const Conn* c) { return c->state >= TcpState::kEstablished; }
-
-void ensure_keys() {
-    if (g_keys_init) return;
-    if (!secure_random(g_hash_key, sizeof(g_hash_key))) {
-        g_hash_key[0] = (static_cast<uint64_t>(random32()) << 32) | random32();
-        g_hash_key[1] = (static_cast<uint64_t>(random32()) << 32) | random32();
-    }
-    if (!secure_random(g_isn_key, sizeof(g_isn_key))) {
-        g_isn_key[0] = (static_cast<uint64_t>(random32()) << 32) | random32();
-        g_isn_key[1] = (static_cast<uint64_t>(random32()) << 32) | random32();
-    }
-    g_keys_init = true;
-}
 
 void pack_tuple(uint64_t w[5], const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport) {
     __builtin_memcpy(w, local.b, 16);
@@ -99,7 +85,7 @@ void pack_tuple(uint64_t w[5], const Ip& local, uint16_t lport, const Ip& remote
 }
 
 uint32_t tuple_hash(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport) {
-    ensure_keys();
+    if (!g_hash_keyed) (void)init_siphash_key(g_hash_key), g_hash_keyed = true;
     uint64_t w[5];
     pack_tuple(w, local, lport, remote, rport);
     return static_cast<uint32_t>(crypto::siphash<1, 3>(g_hash_key, w, 5));
@@ -107,7 +93,7 @@ uint32_t tuple_hash(const Ip& local, uint16_t lport, const Ip& remote, uint16_t 
 
 // RFC 6528: cryptographic ISN with separate secret key + 4us monotonic clock.
 uint32_t isn_for(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport) {
-    ensure_keys();
+    if (!g_isn_keyed) g_isn_keyed = init_siphash_key(g_isn_key); // a guessed key serves one connection
     uint64_t w[5];
     pack_tuple(w, local, lport, remote, rport);
     return static_cast<uint32_t>(crypto::siphash<2, 4>(g_isn_key, w, 5)) + g_now * 250u;
@@ -292,10 +278,10 @@ uint16_t window(Conn* c, bool syn) {
 
 bool hop_of(const Conn* c, Hop* hop) { return route_find(c->remote, c->local, c->ifc, hop); }
 
-void send(Conn* c, uint32_t seq, uint32_t n, uint8_t flags, const Hop* pre_hop = nullptr, uint32_t gso_mss = 0) {
+bool send(Conn* c, uint32_t seq, uint32_t n, uint8_t flags, const Hop* pre_hop = nullptr, uint32_t gso_mss = 0) {
     Hop hop;
     if (pre_hop) hop = *pre_hop;
-    else if (!hop_of(c, &hop)) return;
+    else if (!hop_of(c, &hop)) return false;
     const bool v4 = c->remote.v4();
     alignas(8) uint8_t t[60];
     size_t hl = kHdr;
@@ -329,15 +315,13 @@ void send(Conn* c, uint32_t seq, uint32_t n, uint8_t flags, const Hop* pre_hop =
         p2 = len2 ? c->sbuf : nullptr;
     }
 
-    if (flags & kFin) c->fin_sent = true;
-    if (flags & kAck) c->ack_due = false, c->ack_segs = 0, c->ack_at = 0, ++c->acks;
-
     NicDev* nic = hop.ifc->nic;
     const bool can_sg = nic && !hop.ifc->watched() && nic->tx_frame_iov &&
                         (link_broadcast(hop.ifc, hop.next) || hop.next.multicast() || neigh_mac(hop.ifc, hop.next) != nullptr);
     const bool can_csum = can_sg && (nic->offloads & (v4 ? kNicOffloadTxCsum4 : kNicOffloadTxCsum6)) != 0u;
     const bool do_tso = can_csum && gso_mss > 0u && n > gso_mss &&
                         (nic->offloads & (v4 ? kNicOffloadTso4 : kNicOffloadTso6)) != 0u;
+    bool queued = false;
 
     if (can_csum) {
         const size_t pseudo_len = do_tso ? 0u : (hl + n);
@@ -350,11 +334,8 @@ void send(Conn* c, uint32_t seq, uint32_t n, uint8_t flags, const Hop* pre_hop =
         off.gso_size = do_tso ? static_cast<uint16_t>(gso_mss) : 0u;
         off.csum_start = static_cast<uint16_t>(kEthHdr + off.l3_len);
         off.csum_offset = 16u;
-        (void)ip_output_iov(hop, c->remote, kProtoTcp, t, hl, p1, len1, p2, len2, 64, true, &off);
-        return;
-    }
-
-    if (can_sg) {
+        queued = ip_output_iov(hop, c->remote, kProtoTcp, t, hl, p1, len1, p2, len2, 64, true, &off);
+    } else if (can_sg) {
         uint32_t sum = csum_add(csum_pseudo(hop.src, c->remote, kProtoTcp, hl + n), t, hl);
         if (len1 && len2 && (len1 & 1u)) {
             sum = csum_add(sum, p1, len1 - 1u);
@@ -366,16 +347,26 @@ void send(Conn* c, uint32_t seq, uint32_t n, uint8_t flags, const Hop* pre_hop =
             if (len2) sum = csum_add(sum, p2, len2);
         }
         csum_store(t + 16, csum_end(sum));
-        (void)ip_output_iov(hop, c->remote, kProtoTcp, t, hl, p1, len1, p2, len2, 64, true, nullptr);
-        return;
+        queued = ip_output_iov(hop, c->remote, kProtoTcp, t, hl, p1, len1, p2, len2, 64, true, nullptr);
+    } else {
+        // Fallback: loopback, unresolved neighbour, packet capture, or legacy NIC driver.
+        uint8_t* dst = tx_l4(v4);
+        copy_bytes(dst, t, hl);
+        if (len1) copy_bytes(dst + hl, p1, len1);
+        if (len2) copy_bytes(dst + hl + len1, p2, len2);
+        finish(hop, c->remote, dst, hl + n);
+        queued = true;
     }
-
-    // Fallback: loopback, unresolved neighbour, packet capture, or legacy NIC driver.
-    uint8_t* dst = tx_l4(v4);
-    copy_bytes(dst, t, hl);
-    if (len1) copy_bytes(dst + hl, p1, len1);
-    if (len2) copy_bytes(dst + hl + len1, p2, len2);
-    finish(hop, c->remote, dst, hl + n);
+    if (!queued) {
+        if (flags == kAck && !n) { // nothing else would repeat it: the timer of delayed ones does
+            c->ack_due = false, c->ack_segs = c->ack_segs ? c->ack_segs : 1, c->ack_at = (g_now + 10u) | 1u;
+            wake_at(c->ack_at);
+        }
+        return false;
+    }
+    if (flags & kFin) c->fin_sent = true;
+    if (flags & kAck) c->ack_due = false, c->ack_segs = 0, c->ack_at = 0, ++c->acks;
+    return true;
 }
 
 void send_ack(Conn* c) { send(c, c->nxt, 0, kAck); }
@@ -430,9 +421,10 @@ void output(Conn* c) {
         // retransmissions eligible so progress never depends on a new ACK.
         if (n && off && !retx && nic && nic->tx_congested && nic->tx_congested(nic)) break;
         const uint32_t end = c->nxt + n + (fin ? 1 : 0);
+        // With nothing in flight a segment the NIC did not take counts as a lost one: its timer repeats it, or gives up.
+        if (!send(c, c->nxt, n, static_cast<uint8_t>(kAck | (n == avail && n ? kPsh : 0) | (fin ? kFin : 0)), &hop,
+                  n > c->mss ? c->mss : 0u) && c->nxt != c->una) break;
         if (retx) c->resent += 1;
-        send(c, c->nxt, n, static_cast<uint8_t>(kAck | (n == avail && n ? kPsh : 0) | (fin ? kFin : 0)), &hop,
-             n > c->mss ? c->mss : 0u);
         if (c->nxt == c->una) c->progress = g_now;
         c->nxt = end;
         sent_to(c, end);
@@ -620,7 +612,7 @@ void data_input(Conn* c, uint32_t seq, const uint8_t* d, uint32_t n, const NicDe
     if (!c->released && c->rbuf) ring_in(c->rbuf, c->rcap, c->rat + c->rlen + off, d, n);
     if (off) { // tells the sender about the hole at once
         ++c->ooo;
-        if (!c->released && c->later.size() < kMaxOooSpans) (void)c->later.add(c->rcv, seq, seq + n);
+        if (!c->released) (void)c->later.add(c->rcv, seq, seq + n);
         return send_ack(c);
     }
     uint32_t end = seq + n;

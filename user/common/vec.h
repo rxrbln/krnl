@@ -28,11 +28,17 @@ public:
     }
     ~Vec() { usr::free(p_); }
 
-    bool reserve(size_t n) {
-        if (n <= cap_) return true;
-        if (n > (SIZE_MAX / sizeof(T)) / 2u) return !(err_ = true);
+    size_t capacity_for(size_t n) const {
+        if (n <= cap_) return cap_;
+        if (n > (SIZE_MAX / sizeof(T)) / 2u) return 0;
         size_t c = cap_ ? cap_ : 8;
         while (c < n) c *= 2;
+        return c;
+    }
+    bool reserve(size_t n) {
+        if (n <= cap_) return true;
+        const size_t c = capacity_for(n);
+        if (c == 0) return !(err_ = true);
         auto* q = static_cast<T*>(malloc(c * sizeof(T)));
         if (!q) return !(err_ = true);
         const T* const s = p_;
@@ -99,6 +105,7 @@ public:
     }
 
     size_t size() const { return n_; }
+    size_t capacity() const { return cap_; }
     bool empty() const { return !n_; }
     bool failed() const { return err_; }
     T* data() { return p_; }

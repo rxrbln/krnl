@@ -386,7 +386,7 @@ bool Spans::add(uint32_t base, uint32_t from, uint32_t to) {
         if (v_[j].to - base > to - base) to = v_[j].to;
     }
     if (i == j) {
-        if (!v_.push(Span{})) return false;
+        if (v_.size() >= kMax || !v_.push(Span{})) return false;
         for (size_t k = v_.size() - 1; k > i; --k) v_[k] = v_[k - 1];
     } else {
         const size_t gone = j - i - 1;

@@ -116,7 +116,7 @@ void update_flag() { g_nat = !g_rules.empty() || g_nat_count > 0; }
 
 void ensure_key() {
     if (g_nat_keyed) return;
-    init_siphash_key(g_nat_key);
+    (void)init_siphash_key(g_nat_key);
     g_nat_keyed = true;
 }
 
