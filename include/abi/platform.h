@@ -136,6 +136,7 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformBfinUart = 115,    // UART of a Blackfin
     kPlatformBfinTwi = 116,     // Two-wire interface (I2C) of a Blackfin, its rate set
     kPlatformBusNand = 117,     // Raw NAND flash on a memory bus: data at the start of the range, the latches where the tree says
+    kPlatformA64Ve = 118,       // Allwinner A64 Video Engine, registers at 0x01c0e000
 };
 
 // Compat of kPlatformBcmPwmAudio: left side on its first channel, or the right one

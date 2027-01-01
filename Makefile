@@ -3692,7 +3692,7 @@ NVIDIA_TEGRA_OBJS := $(patsubst %,$(USER_DIR)/fb_nvidia_tegra_%.o,$(NVIDIA_TEGRA
 # Platform (SoC and machine) display drivers and render engines, built and probed only on the arches of their
 # platforms. Each has its objects, and a probe.cc entry: FB_PROBE_ X(kind, probe) or FB_RENDER_ X(attach, displays).
 FB_PLATFORM_arm := bcm-vc4 nvidia-tegra vivante-gc mali-midgard
-FB_PLATFORM_aarch64 := apple-dcp apple-agx bcm-vc4 bcm-v3d sunxi-de2 rk-vop mali-400 mali-midgard mali-bifrost mali-valhall qcom-adreno vivante-gc
+FB_PLATFORM_aarch64 := apple-dcp apple-agx bcm-vc4 bcm-v3d sunxi-de2 sunxi-ve rk-vop mali-400 mali-midgard mali-bifrost mali-valhall qcom-adreno vivante-gc
 FB_PLATFORM_riscv64 := sunxi-de2 pvr-rogue
 FB_PLATFORM_ppc := nubus-fb
 FB_PLATFORM_ppc64 := sony-rsx
@@ -3720,6 +3720,8 @@ FB_OBJS_ingenic-sgx := $(USER_DIR)/fb_ingenic_sgx.o
 FB_RENDER_ingenic-sgx := X(attach_ingenic_sgx,kOnPlatformFb)
 FB_OBJS_sunxi-de2 := $(USER_DIR)/fb_sunxi_de2.o $(USER_DIR)/fb_common_dw_hdmi.o
 FB_PROBE_sunxi-de2 := X(kPlatformSunxiDe2,probe_sunxi_de2)
+FB_OBJS_sunxi-ve := $(USER_DIR)/fb_sunxi_ve.o
+FB_RENDER_sunxi-ve := X(attach_sunxi_ve,kOnBootFb)
 FB_OBJS_rk-vop := $(USER_DIR)/fb_rk_vop.o
 FB_PROBE_rk-vop := X(kPlatformRkVop,probe_rk_vop)
 FB_OBJS_mali-400 := $(USER_DIR)/fb_mali400.o $(USER_DIR)/fb_mali400_mali_render.o $(USER_DIR)/fb_mali400_pp_shader.o $(USER_DIR)/gpu_bc.o
@@ -4101,6 +4103,10 @@ $(USER_DIR)/fb_common_dw_hdmi.o: gpu/drivers/common/dw_hdmi.cc $(DW_HDMI_HDRS) $
 
 $(USER_DIR)/fb_ingenic_lcdc_%.o: gpu/drivers/ingenic-lcdc/%.cc gpu/drivers/ingenic-lcdc/display.h gpu/drivers/ingenic-lcdc/lcdc.h \
 	gpu/drivers/common/edid.h $(DW_HDMI_HDRS) $(FB_DRV_H) user/common/hwio.h user/common/klog.h user/common/pci_client.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+$(USER_DIR)/fb_sunxi_ve.o: gpu/drivers/sunxi-ve/driver.cc gpu/gpu-srv/srv_internal.h $(wildcard gpu/drivers/sunxi-ve/*.h) $(wildcard gpu/video/*.h) $(FB_DRV_H) user/common/klog.h user/common/hwio.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 

@@ -140,6 +140,58 @@ struct Platform {
         }
         asm volatile("dsb sy" ::: "memory");
     }
+
+    // A64 VE has its own PLL, SRAM bank and DRAM port. Do not expose
+    // its registers until the module clock is stable and reset released.
+    void enable_video(const hal::fdt::FdtView& fdt, uint64_t (*now)(), uint64_t ticks_per_ms,
+                      uintptr_t direct_base) {
+        constexpr uintptr_t ccu = 0x01c20000, sys = 0x01c00000, ve = 0x01c0e000;
+        if (count == sizeof(devices) / sizeof(devices[0])) return;
+        uint32_t offset = 0, irq = 0;
+        fdt.walk([&](const hal::fdt::Node& n) {
+            uint64_t base = 0, bytes = 0;
+            if (n.is_okay() && n.has_compatible("allwinner,sun50i-a64-video-engine") &&
+                n.get_reg_phys(0, base, bytes) && base == ve && bytes == 0x1000 &&
+                n.first_irq(irq)) offset = n.offset + 1;
+        });
+        if (!offset || !irq) return;
+        constexpr uint32_t enable = 1u << 31, lock = 1u << 28;
+        update(ccu + 0x2c4, 1, 0);
+        update(ccu + 0x13c, enable, 0);
+        // PLL_VE integer mode, 24 MHz * 67 / 4 = 402 MHz.
+        update(ccu + 0x018, ~0u, enable | (1u << 24) | (66u << 8) | 3u);
+        const auto start = now();
+        while (!(*reinterpret_cast<volatile uint32_t*>(direct_base + ccu + 0x018) & lock)) {
+            if (now() - start >= 10 * ticks_per_ms) {
+                update(ccu + 0x018, enable, 0);
+                return;
+            }
+        }
+        update(sys, 0, 0x7fffffffu); // SRAM C1 to VE, leave DE2's SRAM C alone.
+        update(ccu + 0x064, 0, 1); // AHB1
+        update(ccu + 0x100, 0, 1); // DRAM
+        update(ccu + 0x13c, 7u << 16, enable);
+        asm volatile("dsb sy" ::: "memory");
+        update(ccu + 0x2c4, 0, 1);
+        asm volatile("dsb sy" ::: "memory");
+        auto& dev = devices[count++];
+        dev = {ve, 0x1000, irq, abi::kPlatformA64Ve};
+        dev.clock_khz = 402000;
+        // Only give the VE driver the VI scaler and CSC pages belonging
+        // to a mixer that passed our HDMI device tree checks. The mixer
+        // itself is mapped independently by the boot framebuffer driver.
+        static constexpr hal::PlatformRegion vi[] = {
+            {0x01220000, 0x1000, hal::kMapDevice},
+            {0x012a0000, 0x1000, hal::kMapDevice},
+        };
+        for (unsigned i = 0; i < count; ++i) {
+            if (devices[i].kind != abi::kPlatformA64De2Mixer1) continue;
+            dev.regions = vi;
+            dev.region_count = 2;
+            return;
+        }
+        dev.fdt_node = offset;
+    }
 };
 
 } // namespace pine
