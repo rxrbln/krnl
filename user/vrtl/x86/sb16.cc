@@ -675,7 +675,7 @@ void Sb16::mix_into_buffer_locked(uint64_t now, uint32_t eff_rate, std::vector<i
             if (mix_spk) _pit->mix_speaker(accum, n, cur_t, step_ns);
             if (mix_gus) _gus->mix(accum, n, cur_rate);
             if (mix_cd) _fw->mix_audio(accum, n, cur_rate);
-            if (mix_opl) _opl.mix(accum, n, cur_rate);
+            if (mix_opl) _opl.mix(accum, n, cur_rate, cur_t, step_ns);
             if (mix_midi) _midi.mix(accum, n, cur_rate);
             const int32_t cv = mix_covox ? _covox_level : 0;
             for (uint32_t k = 0; k < n; ++k) {

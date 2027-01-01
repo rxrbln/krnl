@@ -38,6 +38,7 @@ public:
         return (port >= hw::kAdLibBase && port < hw::kAdLibBase + hw::kOplPorts) ||
                (port >= kBase && port < kBase + hw::kOplPorts) || (port == kBase + 8u || port == kBase + 9u);
     }
+    static bool is_opl_data(uint16_t port) { return is_opl(port) && (port & 1u) != 0u; }
     bool opl_timers_active() const { return __atomic_load_n(&_opl_timers_flag, __ATOMIC_ACQUIRE); }
     bool dma_active() const { return __atomic_load_n(&_dma_active_flag, __ATOMIC_ACQUIRE); }
     uint32_t dma_channel() const { return __atomic_load_n(&_dma_channel, __ATOMIC_ACQUIRE); }

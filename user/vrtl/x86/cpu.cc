@@ -443,7 +443,7 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now) {
                                           p == hw::kVgaGcIndex || p == hw::kVgaGcData ||
                                           (vga_index && (planar || prev_vga_io)) ||
                                           ((p == hw::kVgaSeqIndex || p == hw::kVgaSeqData) && planar);
-                const bool coalesce_snd = (_machine.has_sound() && (Sb16::has(p) || Gus::has(p) || Dma::has(p)));
+                const bool coalesce_snd = (_machine.has_sound() && ((Sb16::has(p) && !Sb16::is_opl_data(p)) || Gus::has(p) || Dma::has(p)));
                 if (coalesce_vga || coalesce_snd) {
                     if (coalesce_vga) _vga_status_polls &= ~kVgaPortStreakBit;
                     if (_stats) ++_stats->interp_runs;

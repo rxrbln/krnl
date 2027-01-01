@@ -446,6 +446,55 @@ void sf2() {
         check(ops->opl3_silent(h), "plugin opl3 silent after key-off");
         ops->opl3_destroy(h);
     }
+    // Verify OPL2 digitized PCM trick (Battle Chess / Wolf3D): freeze modulator at +1.0 sine peak after 1.0 ms,
+    // then stream 8 kHz Total-Level modulation through small resampled opl3_mix() sub-blocks.
+    {
+        void* const h = ops->opl3_create(44100u);
+        check(h != nullptr, "opl2 pcm create");
+        ops->opl3_write(h, 0, 0x20, 0x21); // mod0: held=1, mult=1
+        ops->opl3_write(h, 0, 0x60, 0xF0); // mod0: AR=15 (instant attack), DR=0
+        ops->opl3_write(h, 0, 0x80, 0xF0); // mod0: SL=15, RR=0
+        ops->opl3_write(h, 0, 0xC0, 0x01); // ch0: additive=1, feedback=0
+        ops->opl3_write(h, 0, 0xE0, 0x00); // mod0: sine wave
+        ops->opl3_write(h, 0, 0x43, 0x3F); // car0: muted (TL=63)
+        ops->opl3_write(h, 0, 0xB0, 0x01);
+        ops->opl3_write(h, 0, 0xA0, 0x8F);
+        ops->opl3_write(h, 0, 0xB0, 0x2E); // Key-On: block=3, fnum=0x28F (~248.44 Hz, 1/4 wave = 1.006 ms)
+        std::vector<int32_t> warmup(44 * 2, 0);
+        ops->opl3_mix(h, warmup.data(), 44, 44100u); // advance 1.00 ms to 90 deg sine peak
+        ops->opl3_write(h, 0, 0xB0, 0x20);           // keep Key-On, fnum=0 -> freeze phase at +1.0
+        ops->opl3_write(h, 0, 0xA0, 0x00);
+        // Stream 1 kHz modulation at 8 kHz sample rate (alternating TL=0 loud and TL=63 quiet every 4 samples = 500 us).
+        constexpr uint32_t kOutRate = 44100u, kPcmRate = 8000u;
+        constexpr size_t kPcmSamples = 400; // 50 ms
+        const size_t total_frames = (kPcmSamples * kOutRate) / kPcmRate;
+        std::vector<int32_t> accum(total_frames * 2, 0);
+        size_t done = 0;
+        for (size_t s = 0; s < kPcmSamples; ++s) {
+            const uint8_t tl = ((s / 4u) & 1u) ? 63u : 0u; // 1 kHz square wave via TL
+            ops->opl3_write(h, 0, 0x40, tl);
+            const size_t target = ((s + 1u) * kOutRate) / kPcmRate;
+            const size_t chunk = target - done;
+            ops->opl3_mix(h, accum.data() + done * 2u, chunk, kOutRate);
+            done = target;
+        }
+        int32_t lo = 32767, hi = -32768;
+        std::vector<double> wave(done);
+        double mean = 0;
+        for (size_t i = 0; i < done; ++i) {
+            const int32_t v = accum[i * 2u];
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+            wave[i] = v / 4084.0;
+            mean += wave[i];
+        }
+        mean /= static_cast<double>(done);
+        for (double& x : wave) x -= mean;
+        const double amp_1khz = part(wave, static_cast<double>(kOutRate), 1000.0);
+        check(hi > 3800 && lo < 100, "opl2 pcm peak amplitude", hi);
+        check(amp_1khz > 0.55, "opl2 pcm 1kHz modulation", amp_1khz);
+        ops->opl3_destroy(h);
+    }
     {
         const char* const tmp_sf2 = "/tmp/krnl_snd_test_plugin.sf2";
         FILE* f = fopen(tmp_sf2, "wb");

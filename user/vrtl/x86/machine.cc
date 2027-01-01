@@ -563,7 +563,7 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v, uint64_t& now) {
                 v = 0;
                 return true;
             }
-            const uint64_t t = !in && Sb16::is_opl(port) ? 0u : get_now();
+            const uint64_t t = (!in && Sb16::is_opl(port) && !Sb16::is_opl_data(port)) ? 0u : get_now();
             _sound->io(port, in, v, t);
             return true;
         }

@@ -135,7 +135,9 @@ void Opl3Synth::key(uint32_t index, bool on, uint8_t source) {
     Operator& op = _ops[index];
     const uint8_t keys = static_cast<uint8_t>(on ? op.keys | source : op.keys & ~source);
     if (keys && !op.keys) {
-        op.state = kAttack, op.phase = 0;
+        op.phase = 0;
+        if (op.effective[kAttack] >= kFastest) op.envelope = 0, op.state = kDecay;
+        else op.state = kAttack;
         (index < 32u ? _active_lo : _active_hi) |= 1u << (index & 31u);
     }
     if (!keys && op.keys) op.state = kRelease;
@@ -181,14 +183,16 @@ void Opl3Synth::write(uint32_t bank, uint8_t reg, uint8_t v) {
     channel = bank * kBankChannels + (reg & 0x0Fu);
     if (reg < 0xA0u || (reg & 0x0Fu) >= kBankChannels) return;
     Channel& c = _channels[channel];
-    if (reg < 0xB0u) c.fnum = static_cast<uint16_t>((c.fnum & 0x300u) | v);
-    else if (reg < 0xC0u) {
+    if (reg < 0xB0u) {
+        c.fnum = static_cast<uint16_t>((c.fnum & 0x300u) | v);
+        update_channel(channel);
+    } else if (reg < 0xC0u) {
         c.fnum = static_cast<uint16_t>((c.fnum & 0xFFu) | (v & 3u) << 8), c.block = v >> 2 & 7u;
         const uint32_t part = channel % kBankChannels;
         if (_new && part >= 3u && part < 6u && four(channel - 3u)) return;
+        update_channel(channel);
         for (uint32_t i = 0; i < (_new && four(channel) ? 4u : 2u); ++i) key(modulator(channel + i / 2u * 3u) + i % 2u, v & 0x20u, kByChannel);
     } else if (reg < 0xD0u) c.additive = v & 1u, c.feedback = v >> 1 & 7u, c.pan = v & 0x30u;
-    if (reg < 0xC0u) update_channel(channel);
 }
 
 void Opl3Synth::run_envelope(uint32_t index) {

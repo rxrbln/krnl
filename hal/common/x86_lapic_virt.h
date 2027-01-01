@@ -719,8 +719,7 @@ inline bool vm_out_port_batchable(uint32_t port, uint8_t size) {
     if (port == 0x3D4u || port == 0x3D5u || port == 0x3B4u || port == 0x3B5u) return true; // VGA CRTC
     if (port == 0x3C0u) return true; // VGA Attr
     if ((port == 0x3C4u || port == 0x3CEu) && size == 1u) return true; // VGA Seq idx / GC idx only
-    if (port == 0x388u || port == 0x389u || port == 0x228u || port == 0x229u) return true; // OPL2/3
-    if (port >= 0x220u && port <= 0x223u) return true; // SB Pro OPL
+    if ((port == 0x388u || port == 0x38Au || port == 0x228u || port == 0x220u || port == 0x222u) && size == 1u) return true; // OPL2/3 index only; data ports need per-write timestamps
     if (port == 0x80u || port == 0xEDu) return true; // ISA I/O delay ports (no-op)
     return false;
 }
