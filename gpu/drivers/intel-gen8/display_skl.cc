@@ -13,7 +13,6 @@ namespace ddi = intel::ddi;
 
 namespace {
 
-constexpr uint32_t kDdbBlocks = 892;          // vol 12 p.164: blocks 0-891 for the driver
 constexpr uint32_t kCursorBlocks = 32;        // p.165 single pipe
 constexpr uint32_t kMinBlocks = 8;            // linear and X tiled planes
 constexpr uint32_t kLockUs = 5000;            // the PRM gives no lock timeout
@@ -59,7 +58,7 @@ void skl_sagv(Device& d, bool on) {
 // firmware's share as it stands; false if below the minimum
 bool skl_ddb(const Device& d, bool one_pipe, uint32_t& buf_cfg, uint32_t& alloc) {
     if (one_pipe) {
-        alloc = kDdbBlocks - kCursorBlocks, buf_cfg = (alloc - 1) << 16;
+        alloc = reg::kSklDdbBlocks - kCursorBlocks, buf_cfg = (alloc - 1) << 16;
         return true;
     }
     buf_cfg = d.rd(reg::kPlaneBufCfg + d.disp.pipe);
@@ -73,7 +72,7 @@ void skl_wm_write(Device& d, const SklWm& wm, uint32_t buf_cfg, bool one_pipe) {
     const uint32_t pipe = d.disp.pipe;
     d.wr(reg::kWmLinetime + pipe / reg::kPipeStride * 4, wm.linetime);
     d.wr(reg::kPlaneBufCfg + pipe, buf_cfg);
-    if (one_pipe) d.wr(reg::kCurBufCfg + pipe, (kDdbBlocks - 1) << 16 | (kDdbBlocks - kCursorBlocks));
+    if (one_pipe) d.wr(reg::kCurBufCfg + pipe, (reg::kSklDdbBlocks - 1) << 16 | (reg::kSklDdbBlocks - kCursorBlocks));
     for (uint32_t l = 0; l < 8; ++l) d.wr(reg::kPlaneWm + pipe + l * 4, wm.level[l]);
     d.wr(reg::kPlaneWmTrans + pipe, 0); // the driver does not enable IPC
 }

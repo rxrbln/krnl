@@ -980,6 +980,93 @@ void test_firmware_wm(bool scaled) {
     g_card.step = 0;
 }
 
+// A smaller linear framebuffer under a running eDP timing. Use a different
+// size and two more listed devices to exercise the platform and pipe selection.
+void test_native_source(uint16_t device, uint32_t index, uint16_t w, uint16_t h) {
+    using namespace reg;
+    g_card.regs.assign(g_card.regs.size(), 0);
+    g_card.step = 100;
+    Model m(false);
+    m.lat_sets[0] = 0x1e1a1100, m.lat_sets[1] = 0x61514b3d;
+    Device d;
+    const auto id = id_for(device);
+    d.chip = {device, id.platform, id.listed};
+    d.info_hw = &platform_info(id.platform);
+    const uint32_t pipe = index * kPipeStride, sc = index * kPsPipeStride;
+    auto at = Model::at;
+    auto plane = [&](uint32_t r) -> uint32_t& { return at(r + pipe); };
+    at(0x41000) = 1u << 31;
+    at(kDdiFuncCtlEdp) = 0x82000002 | (index ? (index + 4) << 12 : 0);
+    at(kPipeConf + kTransEdp) = kTransEnable | kTransState;
+    at(kHtotal + kTransEdp) = (2249u << 16) | (w - 1);
+    at(kVtotal + kTransEdp) = (1131u << 16) | (h - 1);
+    at(kWmLinetime + index * 4) = 118;
+    at(kPsCtrl + sc) = 0x90800000;
+    at(kPsWinPos + sc) = 8u << 16;
+    at(kPsWinSize + sc) = ((w - 16u) << 16) | h;
+    plane(kPlaneCtl) = kPlaneEnable | kFmtXrgb8888Gen9;
+    plane(kPlaneStride) = 64, plane(kPlaneSize) = 0x2ff03ff, plane(kPipeSrc) = 0x3ff02ff;
+    plane(kPlaneBufCfg) = 445u << 16;
+    plane(kPlaneSurf) = plane(kPlaneSurfLive) = d.pool = 0x40000;
+    plane(kPlaneWm) = 0x80004004;
+    plane(kPlaneWm + 4) = 0x80008014;
+    d.width = 1024, d.height = 768, d.pitch = 4096;
+    gpu::Vec<GttRange> used;
+    CHECK(display_take(d, d.pool, used) && d.disp.pipe == pipe && d.disp.trans == kTransEdp);
+    d.disp.mode = ~0u; // provide the decoded EDID below instead of issuing AUX transfers
+    display_hooks(d);
+    if (!d.hw_get_modes || !d.hw_set_mode) { CHECK(false); return; }
+    const uint32_t pitch = (w * 4u + 63) & ~63u;
+    d.vram_bytes = pitch * h;
+    std::vector<uint32_t> pixels(d.vram_bytes / 4);
+    d.pixels = pixels.data();
+    auto preferred = [&]() {
+        gpu::Vec<abi::DrmModeInfo> modes;
+        d.hw_get_modes(&d, modes);
+        return modes.size() && (modes[0].flags & abi::kDrmModeFlagPreferred) && modes[0].width == w && modes[0].height == h;
+    };
+    auto set = [&]() { return d.hw_set_mode(&d, w, h, 32); };
+    CHECK(!preferred() && !set());
+    fb::modes::ModeTiming t{};
+    t.preferred = true, t.clock = 152820, t.hdisplay = w, t.vdisplay = h;
+    d.disp.info.valid = true;
+    CHECK(d.disp.info.modes.push(t));
+    auto& edid = d.disp.info.modes[0];
+    --edid.hdisplay;
+    CHECK(!preferred() && !set());
+    ++edid.hdisplay;
+    --d.vram_bytes;
+    CHECK(!preferred() && !set());
+    ++d.vram_bytes;
+    d.chip.listed = false;
+    CHECK(!preferred() && !set());
+    d.chip.listed = id.listed;
+    CHECK(preferred());
+    // The advertised mode became unsafe before the client requested it.
+    plane(kPlaneWm) = 0x80004001;
+    CHECK(!set() && !preferred());
+    plane(kPlaneWm) = 0x80004004;
+    wm::Firmware before{};
+    CHECK(before.read(d, pipe));
+    if (!index) {
+        g_card.written = [](uint32_t r, uint32_t v) {
+            if (r == reg::kPlaneStride && v != 64) Model::at(r) = 64;
+            Model::self->written(r, v);
+        };
+        CHECK(!set() && !d.disp.expanded && !d.hw_lost);
+        CHECK(d.disp.console.matches(d, d.disp.console.original));
+        g_card.written = [](uint32_t r, uint32_t v) { Model::self->written(r, v); };
+    }
+    CHECK(set() && d.disp.expanded && d.pitch == pitch && d.width == w && d.height == h);
+    CHECK(plane(kPlaneStride) == pitch / 64 && !at(kPsCtrl + sc));
+    CHECK((plane(kPlaneWm + 4) & 1023) > 20 && !plane(kPlaneWm + 8));
+    CHECK(display_restore(d));
+    wm::Firmware after{};
+    CHECK(after.read(d, pipe) && after == before && plane(kPlaneWm + 4) == 0x80008014);
+    CHECK(!index || (!at(kPlaneWm) && !at(kPipeSrc) && !at(kPsCtrl)));
+    g_card.step = 0;
+}
+
 // SKL memory latencies over the mailbox: level 5 reads 0, so 5-7 are invalid; level 0 reads 0, so 2 us more each
 void test_skl_latency() {
     g_card.regs.assign(g_card.regs.size(), 0);
@@ -1508,6 +1595,9 @@ int main() {
     test_skl_wm();
     test_firmware_wm(false);
     test_firmware_wm(true);
+    test_native_source(0x5916, 0, 1920, 1080);
+    test_native_source(0x5926, 1, 1600, 900);
+    test_native_source(0x3ea5, 2, 1366, 768);
     test_skl_latency();
     test_panel_pwm();
     test_console_snapshot();

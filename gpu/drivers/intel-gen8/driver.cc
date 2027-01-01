@@ -102,7 +102,7 @@ bool start(abi::IoRing& ring, Device& d, const abi::PciDevInfo& p) {
 // The firmware's framebuffer shows again, and each engine gets a second to finish.
 void stop_hook(FbDev* self) {
     Device& d = dev(self);
-    const bool shown = !d.hw_set_scanout || d.hw_set_scanout(self, 0, true);
+    const bool shown = (!d.hw_set_scanout || d.hw_set_scanout(self, 0, true)) && display_restore(d);
     Engine* const engines[] = {d.rcs, d.bcs, d.vcs};
     for (Engine* e : engines) if (e) (void)d.wait_for([&] { return engine_poll(*e, request_seqno(*e)); }, 1000000);
     const bool stopped = engines_stop(d);

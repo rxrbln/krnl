@@ -78,13 +78,14 @@ struct PlatformInfo {
     bool llc;           // the CPU's last level cache is shared, otherwise engines snoop or bypass it
     bool elsq;          // execlist submission queue and control register instead of the submit port (ICL)
     uint32_t lrc_pages; // render context: PPHWSP and register state (vol 7 Context Layout: 20 pages)
+    bool edp_linear = false; // KBL linear watermark rules on a firmware-scaled eDP pipe
 };
 
 // BDW, CHV, SKL, KBL give 20 pages; the same for the others, ICL grows it by CXT_SIZE
 inline constexpr PlatformInfo kPlatforms[] = {
     {"none", 0, false, false, 0},  {"bdw", 80, true, false, 20},  {"chv", 80, false, false, 20},
-    {"skl", 90, true, false, 20},  {"bxt", 90, false, false, 20}, {"kbl", 90, true, false, 20},
-    {"cfl", 90, true, false, 20},  {"glk", 90, false, false, 20}, {"icl", 110, true, true, 20},
+    {"skl", 90, true, false, 20},  {"bxt", 90, false, false, 20}, {"kbl", 90, true, false, 20, true},
+    {"cfl", 90, true, false, 20, true},  {"glk", 90, false, false, 20}, {"icl", 110, true, true, 20},
     {"ehl", 110, false, true, 20},
 };
 inline constexpr const PlatformInfo& platform_info(Platform p) { return kPlatforms[static_cast<size_t>(p)]; }

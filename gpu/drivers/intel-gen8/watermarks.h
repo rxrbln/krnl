@@ -80,49 +80,53 @@ template <class Io> bool latencies(Io& d, uint16_t lat10[8]) {
     return true;
 }
 
-// Firmware eDP on pipe A. Do not take over a modeset, a second plane, or a
+// Console low-power policy on pipe A. Do not take over a modeset, a second plane, or a
 // firmware policy that already uses low power levels. Keep WM0, DDB, IPC,
 // SAGV and the surface address intact. Caller owns the display throughout.
 constexpr bool supported(uint16_t device) { return device == 0x5916 || device == 0x3ea0; }
 
 struct Firmware {
-    uint32_t src, ht, vt, buf, surf, line, stride, scaler, window;
+    uint32_t pipe = 0; // register offset from pipe A
+    uint32_t src, ht, vt, buf, surf, line, stride, scaler, window, pos;
     uint32_t width() const { return (src >> 16) + 1; }
     uint32_t height() const { return (src & 0xffff) + 1; }
     bool operator==(const Firmware&) const = default;
 
-    template <class Io> bool read(Io& d) {
+    template <class Io> bool read(Io& d, uint32_t at = 0) {
         using namespace reg;
         constexpr uint32_t kVgaCtl = 0x41000, kVgaDisable = 1u << 31;
         constexpr uint32_t kDispArbCtl2 = 0x45004, kIpcEnable = 1u << 13;
         constexpr uint32_t active = kTransEnable | kTransState;
+        pipe = at;
+        const uint32_t index = pipe / kPipeStride, sc = index * kPsPipeStride;
         const uint32_t edp = d.rd(kDdiFuncCtlEdp);
         if (!(d.rd(kVgaCtl) & kVgaDisable) || (d.rd(kDispArbCtl2) & kIpcEnable) || !(edp & kDdiFuncEnable) ||
-            ((edp >> 12) & 7) || ((edp >> kDdiModeShift) & 7) != kDdiModeDpSst ||
+            !edp_input(edp, pipe) || ((edp >> kDdiModeShift) & 7) != kDdiModeDpSst ||
             (d.rd(kPipeConf + kTransEdp) & (active | kTransInterlaceMask)) != active) return false;
         for (unsigned i = 0; i < 3; ++i)
             if (d.rd(kDdiFuncCtl + i * kPipeStride) & kDdiFuncEnable) return false;
-        if (d.rd(kPlaneCtl) != (kPlaneEnable | kFmtXrgb8888Gen9) || d.rd(kPlaneOffset) || d.rd(kPlanePos) ||
-            (d.rd(kCurCntr) & kCurModeMask) || (d.rd(kPlaneCtl + 0x100) & kPlaneEnable) ||
-            (d.rd(kPlaneCtl + 0x200) & kPlaneEnable) || (d.rd(kPlaneWmTrans) & kSklWmEnable)) return false;
-        src = d.rd(kPipeSrc);
+        if (d.rd(kPlaneCtl + pipe) != (kPlaneEnable | kFmtXrgb8888Gen9) || d.rd(kPlaneOffset + pipe) || d.rd(kPlanePos + pipe) ||
+            (d.rd(kCurCntr + pipe) & kCurModeMask) || (d.rd(kPlaneCtl + pipe + 0x100) & kPlaneEnable) ||
+            (d.rd(kPlaneCtl + pipe + 0x200) & kPlaneEnable) || (d.rd(kPlaneWmTrans + pipe) & kSklWmEnable)) return false;
+        src = d.rd(kPipeSrc + pipe);
         ht = d.rd(kHtotal + kTransEdp);
         vt = d.rd(kVtotal + kTransEdp);
-        buf = d.rd(kPlaneBufCfg);
-        surf = d.rd(kPlaneSurf);
-        line = d.rd(kWmLinetime) & 511;
-        stride = d.rd(kPlaneStride);
-        scaler = d.rd(kPsCtrl);
+        buf = d.rd(kPlaneBufCfg + pipe);
+        surf = d.rd(kPlaneSurf + pipe);
+        line = d.rd(kWmLinetime + index * 4) & 511;
+        stride = d.rd(kPlaneStride + pipe);
+        scaler = d.rd(kPsCtrl + sc);
+        pos = d.rd(kPsWinPos + sc);
         // Pipe upscaling needs no rate adjustment. Exclude plane scaling and downscaling.
-        window = (scaler & kScalerEnable) ? d.rd(kPsWinSize) : (width() << 16) | height();
+        window = (scaler & kScalerEnable) ? d.rd(kPsWinSize + sc) : (width() << 16) | height();
         if (width() > (window >> 16) || height() > (window & 0xffff)) return false;
-        return (d.rd(kPlaneSurfLive) & ~4095u) == surf && !(buf & ~0x03ff03ffu) &&
-               (buf >> 16) < 892 && (buf >> 16) >= (buf & 1023) + 7 &&
-               !(src & ~0x1fff0fffu) && d.rd(kPlaneSize) == ((src << 16) | (src >> 16)) &&
+        return (d.rd(kPlaneSurfLive + pipe) & ~4095u) == surf && !(buf & ~0x03ff03ffu) &&
+               (buf >> 16) < kSklDdbBlocks && (buf >> 16) >= (buf & 1023) + 7 &&
+               !(src & ~kPipeSrcMask) && d.rd(kPlaneSize + pipe) == ((src << 16) | (src >> 16)) &&
                (window >> 16) <= (ht & 0xffff) + 1 && (window & 0xffff) <= (vt & 0xffff) + 1 &&
                (ht & 0xffff) < (ht >> 16) && (vt & 0xffff) < (vt >> 16) &&
                (ht >> 16) < 16384 && (vt >> 16) < 8192 && stride <= 1023 && stride * 64 >= width() * 4 &&
-               !(scaler & (7u << 25)) && !(d.rd(kPsCtrl + kPsStride) & kScalerEnable) && line > 1 && line < 511;
+               !(scaler & (7u << 25)) && (index == 2 || !(d.rd(kPsCtrl + sc + kPsStride) & kScalerEnable)) && line > 1 && line < 511;
     }
 };
 
@@ -132,26 +136,29 @@ struct Plan {
 
     template <class Io> bool matches(Io& d, const uint32_t* values) const {
         Firmware current{};
-        if (!current.read(d) || !(mode == current)) return false;
+        if (!current.read(d, mode.pipe) || !(mode == current)) return false;
         for (unsigned i = 0; i < 8; ++i)
-            if (d.rd(reg::kPlaneWm + i * 4) != values[i]) return false;
+            if (d.rd(reg::kPlaneWm + mode.pipe + i * 4) != values[i]) return false;
         return true;
     }
 
-    template <class Io> bool prepare(Io& d) {
-        if (!mode.read(d)) return false;
+    // For a larger source preserve the enabled levels and only raise their
+    // allowances. The console path enables low-power levels from WM0.
+    template <class Io> bool prepare(Io& d, bool native = false, uint32_t pipe = 0) {
+        if (!mode.read(d, pipe)) return false;
         for (unsigned i = 0; i < 8; ++i) {
-            original[i] = target[i] = d.rd(reg::kPlaneWm + i * 4);
-            if (bool(original[i] & reg::kSklWmEnable) != (i == 0)) return false;
+            original[i] = target[i] = d.rd(reg::kPlaneWm + mode.pipe + i * 4);
+            const bool enabled = original[i] & reg::kSklWmEnable;
+            if (i == 0 ? !enabled : enabled && !native) return false;
         }
         // WM_LINETIME is rounded up to eighths of a microsecond. Use the
         // upper clock bound and cross-check it against consecutive vblanks.
         const uint32_t ht = (mode.ht >> 16) + 1, vt = (mode.vt >> 16) + 1;
         clock = static_cast<uint32_t>(ceil_div(uint64_t{ht} * 8000, mode.line - 1));
-        uint32_t stamp = d.rd(reg::kFrameStamp);
+        uint32_t stamp = d.rd(reg::kFrameStamp + mode.pipe);
         for (unsigned i = 0; i < 3; ++i) {
             const uint32_t prev = stamp;
-            if (!d.wait_for([&] { return (stamp = d.rd(reg::kFrameStamp)) != prev; }, 50000)) return false;
+            if (!d.wait_for([&] { return (stamp = d.rd(reg::kFrameStamp + mode.pipe)) != prev; }, 50000)) return false;
             const uint32_t us = stamp - prev;
             if (i && (us < 2 || us > 50000 || (us - 1) * 8 > mode.line * vt || (us + 1) * 8 < (mode.line - 1) * vt))
                 return false;
@@ -159,12 +166,25 @@ struct Plan {
         const uint32_t alloc = (mode.buf >> 16) - (mode.buf & 1023) + 1;
         uint16_t latency[8];
         SklWm w;
-        if (!latencies(d, latency) || !linear(latency, clock, ht, mode.width(), alloc, w, true) || !w.level[1]) return false;
+        const uint32_t width = native ? (mode.ht & 0xffff) + 1 : mode.width();
+        if (!latencies(d, latency) || !linear(latency, clock, ht, width, alloc, w, true) || !w.level[1]) return false;
         const uint32_t blocks = original[0] & 1023, lines = original[0] >> 14 & 31;
         if (!blocks || blocks >= alloc) return false;
-        for (unsigned i = 1; i < 8 && w.level[i]; ++i) {
+        if (native && (blocks < (w.level[0] & 1023) || lines < (w.level[0] >> 14 & 31))) return false;
+        for (unsigned i = 1; i < 8; ++i) {
+            if (native && !(original[i] & reg::kSklWmEnable)) continue;
+            if (!w.level[i]) {
+                if (native) return false;
+                break;
+            }
             if (latency[i] < latency[i - 1]) return false;
-            const uint32_t b = w.level[i] & 1023, l = w.level[i] >> 14 & 31;
+            uint32_t b = w.level[i] & 1023, l = w.level[i] >> 14 & 31;
+            if (native) {
+                const uint32_t old_b = original[i] & 1023, old_l = original[i] >> 14 & 31;
+                if (old_b >= alloc) return false;
+                if (b < old_b) b = old_b;
+                if (l < old_l) l = old_l;
+            }
             target[i] = reg::kSklWmEnable | ((l < lines ? lines : l) << 14) | (b < blocks ? blocks : b);
         }
         return matches(d, original);
@@ -172,12 +192,12 @@ struct Plan {
 
     template <class Io> bool write(Io& d, const uint32_t* values) const {
         for (unsigned i = 1; i < 8; ++i)
-            if (target[i] != original[i]) d.wr(reg::kPlaneWm + 4 * i, values[i]);
-        d.wr(reg::kPlaneSurf, mode.surf); // arms PLANE_WM for the next vblank
-        (void)d.rd(reg::kPlaneSurf);
+            if (target[i] != original[i]) d.wr(reg::kPlaneWm + mode.pipe + 4 * i, values[i]);
+        d.wr(reg::kPlaneSurf + mode.pipe, mode.surf); // arms PLANE_WM for the next vblank
+        (void)d.rd(reg::kPlaneSurf + mode.pipe);
         for (unsigned i = 0; i < 2; ++i) {
-            const uint32_t frame = d.rd(reg::kFrameCount);
-            if (!d.wait_for([&] { return d.rd(reg::kFrameCount) != frame; }, 50000)) return false;
+            const uint32_t frame = d.rd(reg::kFrameCount + mode.pipe);
+            if (!d.wait_for([&] { return d.rd(reg::kFrameCount + mode.pipe) != frame; }, 50000)) return false;
         }
         return matches(d, values);
     }
@@ -191,7 +211,7 @@ struct Plan {
 
     template <class Io> bool restore(Io& d) const {
         Firmware current{};
-        if (!current.read(d) || !(mode == current) || d.rd(reg::kPlaneWm) != original[0]) return false;
+        if (!current.read(d, mode.pipe) || !(mode == current) || d.rd(reg::kPlaneWm + mode.pipe) != original[0]) return false;
         return write(d, original);
     }
 };
