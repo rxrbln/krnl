@@ -1,10 +1,11 @@
 // Where words, sentences and lines end (Unicode 18.0.0)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only AND Unicode-3.0
-// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 014c785ed2c4ef166ee2a647688f1c742419c81d4229b5282e03a6777d050fbd
+// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 6f0a0f8713205d85ee99d87bfec7e4c239a53eed72fd5493dfc27edbb8934954
 // The data: Copyright © 1991-2026 Unicode, Inc., see LICENSE
 
-#pragma once
+#ifndef LIB_UNICODE_DATA_SEGMENTS_H
+#define LIB_UNICODE_DATA_SEGMENTS_H
 
 #include "../staged.h"
 
@@ -631,3 +632,5 @@ inline constexpr uint8_t kSegmentLow[13184] = {
 using SegmentTable = Staged<kSegmentTop, kSegmentMid, kSegmentLow, 5, 4>;
 
 } // namespace utf8::data
+
+#endif

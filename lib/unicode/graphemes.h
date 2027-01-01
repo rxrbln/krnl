@@ -2,7 +2,8 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#pragma once
+#ifndef LIB_UNICODE_GRAPHEMES_H
+#define LIB_UNICODE_GRAPHEMES_H
 
 #include "data/graphemes.h"
 
@@ -159,3 +160,5 @@ template <class Char> constexpr EmojiSequence emoji_sequence(const Char* s, size
 }
 
 } // namespace utf8
+
+#endif

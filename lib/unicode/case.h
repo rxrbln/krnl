@@ -2,7 +2,8 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#pragma once
+#ifndef LIB_UNICODE_CASE_H
+#define LIB_UNICODE_CASE_H
 
 #include "data/case.h"
 #include "normalize.h"
@@ -294,3 +295,5 @@ constexpr bool same_letters(const char* a, size_t an, const char* b, size_t bn) 
 }
 
 } // namespace utf8
+
+#endif

@@ -1,10 +1,11 @@
 // General category and binary properties (Unicode 18.0.0)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only AND Unicode-3.0
-// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 27a57e8585e3001530cf83544d3cd4404678b136e1358d622382daaa34b4df8a
+// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 2c06471adc6015aee5da1a058d7c5ecf020606f7e0560bbd7f2073cebfc424b1
 // The data: Copyright © 1991-2026 Unicode, Inc., see LICENSE
 
-#pragma once
+#ifndef LIB_UNICODE_DATA_CHARACTERS_H
+#define LIB_UNICODE_DATA_CHARACTERS_H
 
 #include "../staged.h"
 
@@ -584,3 +585,5 @@ using CharacterTable = Staged<kCharacterTop, kCharacterMid, kCharacterLow, 5, 4>
 
 } // namespace data
 } // namespace utf8
+
+#endif

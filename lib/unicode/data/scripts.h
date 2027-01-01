@@ -1,10 +1,11 @@
 // Scripts and script extensions (Unicode 18.0.0)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only AND Unicode-3.0
-// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 9df94e8a8917eacff7fc9ac57bd6db7df1c5a665f2af1e28c9bc003791fd92a0
+// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 92c8b9b341b8020f37d76887cb5ca1903b6e3023e4145789567e49b0f7dfac32
 // The data: Copyright © 1991-2026 Unicode, Inc., see LICENSE
 
-#pragma once
+#ifndef LIB_UNICODE_DATA_SCRIPTS_H
+#define LIB_UNICODE_DATA_SCRIPTS_H
 
 #include "../staged.h"
 
@@ -615,3 +616,5 @@ inline constexpr uint8_t kExtensionScripts[542] = {
 
 } // namespace data
 } // namespace utf8
+
+#endif

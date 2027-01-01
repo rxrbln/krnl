@@ -474,7 +474,8 @@ HEADER = """// {title} (Unicode {version})
 // Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: {digest}
 // The data: Copyright © 1991-2026 Unicode, Inc., see LICENSE
 
-#pragma once
+#ifndef LIB_UNICODE_DATA_{guard}_H
+#define LIB_UNICODE_DATA_{guard}_H
 
 #include "../staged.h"
 
@@ -503,6 +504,10 @@ def digest(text):
     return hashlib.sha256(text.split("\n", 4)[4].encode()).hexdigest()
 
 
+def header(name, title, version):
+    return HEADER.replace("{title}", title).replace("{version}", version).replace("{guard}", name[:-2].upper())
+
+
 def files(directory):
     db = Database(directory)
     out = {}
@@ -515,10 +520,10 @@ def files(directory):
                               ("normalization.h", "Combining classes, decompositions and compositions", normalization(db)),
                               ("segments.h", "Where words, sentences and lines end", segments(db)),
                               ("sets.h", "Names of properties and what they stand for", sets(db, directory))):
-        text = HEADER.replace("{title}", title).replace("{version}", db.version) + body
+        text = header(name, title, db.version) + body + "\n#endif\n"
         out[name] = text.replace("{digest}", digest(text))
     version = f"namespace utf8 {{\n\ninline constexpr char kUnicodeVersion[] = \"{db.version}\";\n\n}} // namespace utf8\n"
-    text = HEADER.replace("{title}", "The version of all data here").replace("{version}", db.version).replace('#include "../staged.h"\n\n', "") + version
+    text = header("version.h", "The version of all data here", db.version).replace('#include "../staged.h"\n\n', "") + version + "\n#endif\n"
     out["version.h"] = text.replace("{digest}", digest(text))
     return out
 

@@ -1,10 +1,11 @@
 // Names of hosts (Unicode 18.0.0)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only AND Unicode-3.0
-// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 7022d607c685ac1c6eee54f396f0d8273fd2818375264335295bea04e8f151d9
+// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 9d804b62bc5a292cdcef78117ef0f62df9554fbb7fb94230356e144da8d720b2
 // The data: Copyright © 1991-2026 Unicode, Inc., see LICENSE
 
-#pragma once
+#ifndef LIB_UNICODE_DATA_HOSTS_H
+#define LIB_UNICODE_DATA_HOSTS_H
 
 #include "../staged.h"
 
@@ -19,3 +20,5 @@ inline constexpr uint32_t kRefused[58] = {
 };
 
 } // namespace utf8::data
+
+#endif

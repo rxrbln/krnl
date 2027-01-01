@@ -2,7 +2,8 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#pragma once
+#ifndef LIB_UNICODE_STAGED_H
+#define LIB_UNICODE_STAGED_H
 
 #include "utf8.h"
 
@@ -42,3 +43,5 @@ template <const auto& Top, const auto& Mid, const auto& Low, unsigned MidBits, u
 };
 
 } // namespace utf8::data
+
+#endif

@@ -1,10 +1,11 @@
 // Combining classes, decompositions and compositions (Unicode 18.0.0)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only AND Unicode-3.0
-// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 6414e7c8605a35a478453cfb0a5e5a94fe5bda2b72d25129b7b44ec444356a5a
+// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 1ed74029f6e8661c0f00185fda365cd8328e17d4c51a9f178400771daaf82889
 // The data: Copyright © 1991-2026 Unicode, Inc., see LICENSE
 
-#pragma once
+#ifndef LIB_UNICODE_DATA_NORMALIZATION_H
+#define LIB_UNICODE_DATA_NORMALIZATION_H
 
 #include "../staged.h"
 
@@ -1402,3 +1403,5 @@ inline constexpr uint32_t kFarPairs[99] = {
 };
 
 } // namespace utf8::data
+
+#endif

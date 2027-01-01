@@ -1,10 +1,11 @@
 // Capital and small letters (Unicode 18.0.0)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only AND Unicode-3.0
-// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 13f8c3d81c6264b8f36f042e092a1b003227e171e71d02c18cffee1c44280145
+// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 18f8dbb7af378e75c253e7a38348e922fa8c9c8b29924802bb0f28c4b9be09eb
 // The data: Copyright © 1991-2026 Unicode, Inc., see LICENSE
 
-#pragma once
+#ifndef LIB_UNICODE_DATA_CASE_H
+#define LIB_UNICODE_DATA_CASE_H
 
 #include "../staged.h"
 
@@ -245,3 +246,5 @@ inline constexpr Several kSeveral[105] = {
 };
 
 } // namespace utf8::data
+
+#endif

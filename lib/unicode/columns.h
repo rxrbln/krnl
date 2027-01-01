@@ -2,7 +2,8 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#pragma once
+#ifndef LIB_UNICODE_COLUMNS_H
+#define LIB_UNICODE_COLUMNS_H
 
 #include "graphemes.h"
 
@@ -52,3 +53,5 @@ constexpr size_t next(const char* s, size_t n) { return next_grapheme(s, n, 0); 
 constexpr size_t last(const char* s, size_t n) { return n - previous_grapheme(s, n, n); }
 
 } // namespace utf8
+
+#endif

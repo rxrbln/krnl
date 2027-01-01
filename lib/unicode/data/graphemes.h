@@ -1,10 +1,11 @@
 // Where characters as people see them end, and their columns (Unicode 18.0.0)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only AND Unicode-3.0
-// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: c99ee3453009f6613b55e202e2c621710c9966b19b36744e7a947821ba6ff88c
+// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 99de712802e43fd1d1f06a76bafaf7b73cd3f54347ced9a01097840efe7dd918
 // The data: Copyright © 1991-2026 Unicode, Inc., see LICENSE
 
-#pragma once
+#ifndef LIB_UNICODE_DATA_GRAPHEMES_H
+#define LIB_UNICODE_DATA_GRAPHEMES_H
 
 #include "../staged.h"
 
@@ -318,3 +319,5 @@ inline constexpr uint8_t kGraphemeLow[6416] = {
 using GraphemeTable = Staged<kGraphemeTop, kGraphemeMid, kGraphemeLow, 5, 4>;
 
 } // namespace utf8::data
+
+#endif

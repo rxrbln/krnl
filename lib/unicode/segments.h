@@ -2,7 +2,8 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#pragma once
+#ifndef LIB_UNICODE_SEGMENTS_H
+#define LIB_UNICODE_SEGMENTS_H
 
 #include "case.h"
 #include "data/segments.h"
@@ -261,3 +262,5 @@ template <class Put> constexpr void capitalize(const char* s, size_t n, Put&& pu
 }
 
 } // namespace utf8
+
+#endif

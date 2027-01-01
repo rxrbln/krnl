@@ -1,10 +1,11 @@
 // Names of properties and what they stand for (Unicode 18.0.0)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only AND Unicode-3.0
-// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: e2fc75cb24d39ec3e7108b69dcf61b37893e71e5bdee48ec0c643e926832716c
+// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: b149b0435bd526adb55613b53e90830bb723fd800536890531e4d6c4892cc34b
 // The data: Copyright © 1991-2026 Unicode, Inc., see LICENSE
 
-#pragma once
+#ifndef LIB_UNICODE_DATA_SETS_H
+#define LIB_UNICODE_DATA_SETS_H
 
 #include "../staged.h"
 
@@ -618,3 +619,5 @@ inline constexpr uint8_t kSequences[5658] = {
 };
 
 } // namespace utf8::data
+
+#endif

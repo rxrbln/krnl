@@ -2,7 +2,8 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#pragma once
+#ifndef LIB_UNICODE_TEXT_H
+#define LIB_UNICODE_TEXT_H
 
 #include "case.h"
 #include "normalize.h"
@@ -90,3 +91,5 @@ inline std::string slice_units(std::string_view s, size_t from, size_t to) {
 }
 
 } // namespace utf8
+
+#endif

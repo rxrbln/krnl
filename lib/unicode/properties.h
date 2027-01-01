@@ -2,7 +2,8 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#pragma once
+#ifndef LIB_UNICODE_PROPERTIES_H
+#define LIB_UNICODE_PROPERTIES_H
 
 #include "data/bidi.h"
 #include "data/characters.h"
@@ -61,3 +62,5 @@ constexpr uint32_t mirrored(uint32_t c) {
 }
 
 } // namespace utf8
+
+#endif

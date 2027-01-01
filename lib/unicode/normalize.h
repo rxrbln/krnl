@@ -2,7 +2,8 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#pragma once
+#ifndef LIB_UNICODE_NORMALIZE_H
+#define LIB_UNICODE_NORMALIZE_H
 
 #include "data/normalization.h"
 
@@ -211,3 +212,5 @@ constexpr bool is_normal(Form form, const char* s, size_t n) {
 }
 
 } // namespace utf8
+
+#endif

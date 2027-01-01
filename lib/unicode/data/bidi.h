@@ -1,10 +1,11 @@
 // Directions, mirrored characters and how letters join (Unicode 18.0.0)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only AND Unicode-3.0
-// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 9f134ab7453e1312d18cf7a6d8338938b31fc2976b8595b5ded3a50f0f397e05
+// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: d2159144223f31e07461601ef76d010a6643e8793d7184b18cd75e4ace810ee3
 // The data: Copyright © 1991-2026 Unicode, Inc., see LICENSE
 
-#pragma once
+#ifndef LIB_UNICODE_DATA_BIDI_H
+#define LIB_UNICODE_DATA_BIDI_H
 
 #include "../staged.h"
 
@@ -340,3 +341,5 @@ inline constexpr uint32_t kMirrored[876] = {
 
 } // namespace data
 } // namespace utf8
+
+#endif

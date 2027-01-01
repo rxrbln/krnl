@@ -2,7 +2,8 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#pragma once
+#ifndef LIB_UNICODE_HOST_H
+#define LIB_UNICODE_HOST_H
 
 #include "data/hosts.h"
 #include "text.h"
@@ -264,3 +265,5 @@ inline std::string host_for_display(std::string_view host) {
 }
 
 } // namespace utf8
+
+#endif
