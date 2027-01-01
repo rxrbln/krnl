@@ -185,7 +185,7 @@ std::string Win::find_program(const std::string& name, bool search) const {
 
 // Another vrtl with the options of this one, its drives, the environment and the standard files; 0 or the error
 uint32_t Win::start_process(const std::string& program, const std::string& line, const std::vector<std::string>& env, const std::string& dir, const uint32_t (&std_handles)[3], bool suspended, Child& c,
-                            const char* screen) {
+                            const char* screen, const Win16Link* link) {
     std::string path;
     std::vector<std::string> words = split_line(line);
     if (!program.empty()) {
@@ -235,6 +235,12 @@ uint32_t Win::start_process(const std::string& program, const std::string& line,
             if (fd >= 0) fd = ::fcntl(fd, F_DUPFD, 3);
         for (int i = 0; i < 3; ++i)
             if (fds[i] >= 0) (void)::dup2(fds[i], i), (void)::close(fds[i]);
+        if (link) {
+            char value[48];
+            snprintf(value, sizeof(value), "%d,%d,%d", link->input, link->output, link->hidden);
+            if (::fcntl(link->input, F_SETFD, 0) < 0 || ::fcntl(link->output, F_SETFD, 0) < 0 ||
+                ::setenv("VRTL_WIN16_LINK", value, 1) || ::setenv("VRTL_WIN16_PROFILE_DIR", dir.c_str(), 1)) ::_exit(127);
+        }
         ::execvp(argv[0], argv.data());
         ::_exit(127);
     }

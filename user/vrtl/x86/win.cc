@@ -33,6 +33,10 @@ Win::Win(Vm& vm, Console& console, bool allow_window, bool allow_sound)
 }
 
 Win::~Win() {
+    for (auto& peer : _win16_peers) {
+        ::close(peer.input);
+        ::close(peer.output);
+    }
     for (int pid : _win16_children) (void)waitpid(pid, nullptr, WNOHANG);
     _win16_children.clear();
     for (Child& c : _children) {

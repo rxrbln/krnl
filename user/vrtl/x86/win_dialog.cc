@@ -557,7 +557,7 @@ void Win::render_active_dialog() {
         }
     }
     _last_dlg_render_ns = qpc_now() * 1000ull;
-    _window->show(_pic, false);
+    present_desktop();
 }
 
 void Win::maybe_render_active_dialog(bool force) {
@@ -712,7 +712,7 @@ void Win::handle_dialog_loop(Machine& machine, abi::x86::VmRegs& regs) {
             _pic.width = dlg.saved_bg_w;
             _pic.height = dlg.saved_bg_h;
             _pic.pixels = std::move(dlg.saved_bg);
-            if (_window) _window->show(_pic, false);
+            if (_window) present_desktop();
         }
         for (const DlgCtrl& c : dlg.ctrls) close_handle(c.hwnd);
         close_handle(dlg.hdlg);

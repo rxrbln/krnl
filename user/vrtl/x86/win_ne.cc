@@ -944,7 +944,7 @@ void Win::win16_toggle_caret() {
         }
     }
     c.drawn = !c.drawn;
-    if (_window && b > t) _window->show(_pic, false, t, b);
+    if (_window && b > t) present_desktop(t, b);
 }
 
 bool Win::win16_callback_return(Machine& machine, abi::x86::VmRegs& regs) {
@@ -1265,8 +1265,199 @@ bool Win::win16_load_exports(const std::vector<uint8_t>& img, uint32_t ne, uint1
     return found;
 }
 
+uint16_t Win::win16_register_message(const std::string& name) {
+    if (name.empty()) return 0;
+    auto it = _win16_messages.find(name);
+    if (it != _win16_messages.end()) return it->second;
+    if (_win16_messages.size() >= 16384) return 0;
+    const auto id = static_cast<uint16_t>(0xc000 + _win16_messages.size());
+    _win16_messages.emplace(name, id);
+    return id;
+}
+
+bool Win::win16_proxy(uint16_t hwnd) const {
+    if (hwnd)
+        for (const auto& peer : _win16_peers)
+            if (peer.proxy == hwnd) return true;
+    return false;
+}
+
+// A linked Win16 process has its own virtual desktop. Only its windows
+// belong on the host display, leaving the launching application visible.
+bool Win::present_desktop(uint32_t y0, uint32_t y1) {
+    if (!_win16_child || _pic.is16()) return _window->show(_pic, false, y0, y1);
+    if (_pic.pixels.size() < size_t(_pic.width) * _pic.height) return false;
+    int l = _pic.width, t = _pic.height, r = 0, b = 0;
+    for (auto hwnd : _win16_activation_order) {
+        const auto* obj = get_handle(hwnd, HandleKind::kWindow);
+        if (!obj || !obj->wnd || win16_proxy(hwnd)) continue;
+        const auto& w = *obj->wnd;
+        if (!w.visible || (w.style & 0x60000000u) || w.w <= 0 || w.h <= 0) continue;
+        l = std::min(l, w.x);
+        t = std::min(t, w.y);
+        r = std::max(r, w.x + w.w);
+        b = std::max(b, w.y + w.h);
+    }
+    l = std::max(l, 0);
+    t = std::max(t, 0);
+    r = std::min(r, int(_pic.width));
+    b = std::min(b, int(_pic.height));
+    if (l >= r || t >= b) return true;
+    _peer_x = l;
+    _peer_y = t;
+    auto& view = _peer_view;
+    view.width = r - l;
+    view.height = b - t;
+    view.sx = _pic.sx;
+    view.sy = _pic.sy;
+    view.format = _pic.format;
+    view.pixels.resize(size_t(view.width) * view.height);
+    for (unsigned y = 0; y < view.height; ++y)
+        memcpy(view.pixels.data() + y * view.width, _pic.pixels.data() + (y + t) * _pic.width + l,
+               view.width * sizeof(uint32_t));
+    return _window->show(view, true);
+}
+
+// Modal Win16 windows can be hidden before their backing state is freed.
+// Return input to the last visible window, including nested dialogs.
+void Win::win16_activate(uint16_t hwnd, bool show) {
+    auto& order = _win16_activation_order;
+    for (size_t i = 0; i < order.size(); ++i) {
+        if (order[i] != hwnd) continue;
+        order.erase(order.begin() + i);
+        break;
+    }
+    if (show) {
+        order.push_back(hwnd);
+        _active_hwnd = hwnd;
+        return;
+    }
+    if (_win16_capture_hwnd == hwnd) _win16_capture_hwnd = 0;
+    if (_focus_hwnd == hwnd) _focus_hwnd = 0;
+    if (_active_hwnd == hwnd) _active_hwnd = order.empty() ? 0 : order.back();
+}
+
+void Win::win16_peer_visible(bool show) {
+    if (!_win16_host_window) return;
+    _allow_window = show;
+    if (!show) {
+        _window.reset();
+    } else if (Window::possible(_vm.ring())) {
+        if (!_window) _window = std::make_unique<Window>(_vm.ring(), _gl_title.c_str());
+        if (_pic.width && _pic.height) present_desktop(0u, ~0u);
+    }
+}
+
+bool Win::win16_send(uint16_t proxy, Win16Packet packet) {
+    // Each packet fits in one atomic pipe write. Translate registered
+    // messages by name because their numeric IDs are process-local.
+    static_assert(sizeof(packet) <= 512);
+    for (auto& peer : _win16_peers) {
+        if (!proxy || peer.proxy != proxy) continue;
+        if (packet.type == Win16Packet::Message) {
+            if (packet.msg < 0xc000) return false;
+            for (const auto& entry : _win16_messages)
+                if (entry.second == packet.msg && entry.first.size() < sizeof(packet.name))
+                    memcpy(packet.name, entry.first.c_str(), entry.first.size() + 1);
+            if (!packet.name[0]) return false;
+        }
+        return ::write(peer.output, &packet, sizeof(packet)) == sizeof(packet);
+    }
+    return false;
+}
+
+void Win::win16_poll_peers() {
+    if (_win16_peers.empty() || !_main_hwnd) return;
+    const auto now = qpc_now();
+    if (now < _win16_next_poll) return;
+    _win16_next_poll = now + 5000;
+    for (auto it = _win16_peers.begin(); it != _win16_peers.end();) {
+        auto& peer = *it;
+        if (!peer.local) peer.local = _main_hwnd;
+        auto* local = get_handle(peer.local, HandleKind::kWindow);
+        if (!local || !local->wnd) { ++it; continue; }
+        const auto& w = *local->wnd;
+        if (peer.title != w.title || peer.cls != w.class_name) {
+            Win16Packet packet{Win16Packet::Window};
+            snprintf(packet.name, sizeof(packet.name), "%s", w.title.c_str());
+            snprintf(packet.cls, sizeof(packet.cls), "%s", w.class_name.c_str());
+            if (::write(peer.output, &packet, sizeof(packet)) == sizeof(packet)) {
+                peer.title = w.title;
+                peer.cls = w.class_name;
+            }
+        }
+        Win16Packet packet{};
+        ssize_t n = -1;
+        for (unsigned i = 0; i < 16; ++i) {
+            n = ::read(peer.input, &packet, sizeof(packet));
+            if (n != sizeof(packet)) break;
+            packet.name[sizeof(packet.name)-1] = packet.cls[sizeof(packet.cls)-1] = 0;
+            if (packet.type == Win16Packet::Window) {
+                if (!peer.proxy) {
+                    HandleObj obj;
+                    obj.kind = HandleKind::kWindow;
+                    obj.wnd = std::make_unique<WinWnd>();
+                    obj.wnd->wndproc = _win16_def_wndproc;
+                    peer.proxy = alloc_handle(std::move(obj));
+                }
+                auto* o = get_handle(peer.proxy, HandleKind::kWindow);
+                if (!o || !o->wnd) continue;
+                o->wnd->title = packet.name;
+                o->wnd->class_name = packet.cls;
+            } else if (packet.type == Win16Packet::Message) {
+                if (packet.msg < 0xc000) continue;
+                if (const auto msg = win16_register_message(packet.name))
+                    push_msg({peer.local, msg, packet.wp, packet.lp, tick_ms()});
+            } else if (packet.type == Win16Packet::Show) {
+                local = get_handle(peer.local, HandleKind::kWindow);
+                local->wnd->visible = packet.wp != 0;
+                if (peer.parent) {
+                    // A remote show after a local hide must restore the helper
+                    // to the drawing and input order before presenting it.
+                    win16_activate(peer.local, packet.wp != 0);
+                    win16_peer_visible(packet.wp != 0);
+                }
+                if (packet.wp) {
+                    push_msg({peer.local, 6, 1});
+                    push_msg({peer.local, 15});
+                }
+            }
+        }
+        if (!n) {
+            if (peer.proxy) win16_release_window(peer.proxy);
+            if (peer.parent && !_allow_window) push_msg({0, 0x12}); // hidden helper lost its launcher
+            ::close(peer.input);
+            ::close(peer.output);
+            it = _win16_peers.erase(it);
+        } else ++it;
+    }
+}
+
 bool Win::start_win16(Machine& machine, const char* path, int argc, char* const* argv) {
     _win16 = true;
+    if (const char* link = getenv("VRTL_WIN16_LINK")) {
+        int in, out, hidden;
+        auto pipe_fd = [](int fd) {
+            struct stat st{};
+            const auto flags = fcntl(fd, F_GETFL);
+            return fd > 2 && flags >= 0 && (flags & O_NONBLOCK) &&
+                   !fstat(fd, &st) && S_ISFIFO(st.st_mode);
+        };
+        if (sscanf(link, "%d,%d,%d", &in, &out, &hidden) == 3 && in != out && pipe_fd(in) && pipe_fd(out)) {
+            fcntl(in, F_SETFD, FD_CLOEXEC);
+            fcntl(out, F_SETFD, FD_CLOEXEC);
+            _win16_child = true;
+            _win16_host_window = _allow_window;
+            if (hidden) _allow_window = false;
+            _win16_peers.push_back({in, out, true, 0, 0, {}, {}});
+            if (const auto* dir = getenv("VRTL_WIN16_PROFILE_DIR")) {
+                _win16_profile_dir = dir;
+                if (!_win16_profile_dir.empty() && _win16_profile_dir.back() != '\\') _win16_profile_dir += '\\';
+            }
+        }
+        unsetenv("VRTL_WIN16_PROFILE_DIR");
+        unsetenv("VRTL_WIN16_LINK");
+    }
     const char* full = ::getenv("VRTL_WIN16_FULL_SEGMENTS");
     _win16_full_segments = !full || strcmp(full, "0") != 0;
     _next_vm_va = kWin16HeapVa;
@@ -1664,7 +1855,7 @@ int Win::win16_choose(Machine& machine, const Win16Menu& items, int x, int y,
             if (items[i].flags & 8) label(l+3, t+2, l+19, "*", col);
             if (items[i].flags & kPopup) label(l+w-16, t+2, l+w, ">", col);
         }
-        return _window->show(_pic, false, y, y+height);
+        return present_desktop(y, y+height);
     };
     bool done = !draw();
     int result = done && box ? selected : -1;
@@ -1710,7 +1901,7 @@ int Win::win16_choose(Machine& machine, const Win16Menu& items, int x, int y,
         if (!done) { timespec wait{0, 8'000'000L}; nanosleep(&wait, nullptr); }
     }
     for (int r = 0; r < height; ++r) std::copy_n(saved.data()+r*width, width, line(r));
-    _window->show(_pic, false, y, y+height);
+    present_desktop(y, y+height);
     return result;
 }
 
@@ -1920,7 +2111,7 @@ bool Win::win16_menu_bar(Machine& machine, abi::x86::VmRegs& regs, uint16_t hwnd
         x = next;
         if (x >= right) break;
     }
-    if (!click) _window->show(_pic, false, y, y+22);
+    if (!click) present_desktop(y, y+22);
     return true;
 }
 
@@ -2409,7 +2600,7 @@ bool Win::win16_run_picker(Machine& machine, Win16FileDialog& d) {
         button(260, navigating && folder(selected) ? "Open" : confirm ? "Replace" : ok_text.c_str(),
                save ? (navigating && folder(selected)) || valid_name(typed) : count > 0);
         button(368, cancel_text.c_str(), true);
-        _window->show(_pic, false, top, top + height);
+        present_desktop(top, top + height);
     };
     draw();
     bool accept = false, cancel = false;
@@ -2531,7 +2722,7 @@ bool Win::win16_run_picker(Machine& machine, Win16FileDialog& d) {
         }
     }
     for (int y = 0; y < height; ++y) std::copy_n(saved.data() + y * width, width, line(y));
-    _window->show(_pic, false, top, top + height);
+    present_desktop(top, top + height);
     d.dir = dir;
     d.spec = save ? typed : accept ? files[selected] : spec;
     for (const auto& c : d.controls) {
@@ -2573,6 +2764,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                 tk.mod.c_str(), tk.ord, tk.arg_bytes, static_cast<uint32_t>(regs.rsp & 0xFFFFu));
     }
 
+    if (tk.mod == "user" && (tk.ord == 50 || tk.ord == 108 || tk.ord == 109)) win16_poll_peers();
     if (!_win16_children.empty() && tk.mod == "user" && (tk.ord == 108 || tk.ord == 109)) {
         for (auto it = _win16_children.begin(); it != _win16_children.end();) {
             if (waitpid(*it, nullptr, WNOHANG) != 0) it = _win16_children.erase(it);
@@ -3090,8 +3282,22 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                 close(fd);
                 if (n != 2 || magic[0] != 'M' || magic[1] != 'Z') break;
             }
+            int pc[2] = {-1, -1}, cp[2] = {-1, -1};
+            const bool link = is_ne16(path.c_str()) && !pipe2(pc, O_NONBLOCK | O_CLOEXEC) && !pipe2(cp, O_NONBLOCK | O_CLOEXEC);
+            const Win16Link helper{pc[0], cp[1], !show};
             Child child;
-            ret = start_process("", cmd.substr(begin - quoted), _env, _win_cwd, _std, false, child, show && _allow_window ? "window" : "none");
+            ret = start_process(link ? name : "", cmd.substr(begin - quoted), _env, _win_cwd, _std, false, child,
+                                (show || link) && _allow_window ? "window" : "none", link ? &helper : nullptr);
+            if (pc[0] >= 0) close(pc[0]);
+            if (cp[1] >= 0) close(cp[1]);
+            if (!ret && link) {
+                const uint16_t owner = _active_hwnd ? _active_hwnd : _main_hwnd;
+                _win16_peers.push_back({cp[0], pc[1], false, 0, owner, {}, {}});
+                win16_poll_peers();
+            } else {
+                if (pc[1] >= 0) close(pc[1]);
+                if (cp[0] >= 0) close(cp[0]);
+            }
             if (!ret) _win16_children.push_back(static_cast<int>(child.pid)), ret = 33;
             else if (ret > 31u) ret = 3u; // WinExec errors are <= 31 (3: ERROR_PATH_NOT_FOUND)
             break;
@@ -4677,7 +4883,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                                 }
                             }
                             if (!d && _allow_window && _window && dy + h > 0 && _paint_depth == 0u)
-                                _window->show(_pic, false, static_cast<uint32_t>(dy < 0 ? 0 : dy), static_cast<uint32_t>(dy + h));
+                                present_desktop(static_cast<uint32_t>(dy < 0 ? 0 : dy), static_cast<uint32_t>(dy + h));
                         }
                     }
                 }
@@ -4688,24 +4894,6 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
         default: break;
         }
     } else if (tk.mod == "user" || tk.mod == "edit") {
-        // Modal Win16 windows can be hidden before their backing state is freed.
-        // Return input to the last visible window, including nested dialogs.
-        auto activate = [&](uint16_t hwnd, bool show) {
-            auto& order = _win16_activation_order;
-            for (size_t i = 0; i < order.size(); ++i) {
-                if (order[i] != hwnd) continue;
-                order.erase(order.begin() + i);
-                break;
-            }
-            if (show) {
-                order.push_back(hwnd);
-                _active_hwnd = hwnd;
-                return;
-            }
-            if (_win16_capture_hwnd == hwnd) _win16_capture_hwnd = 0;
-            if (_focus_hwnd == hwnd) _focus_hwnd = 0;
-            if (_active_hwnd == hwnd) _active_hwnd = order.empty() ? 0 : order.back();
-        };
         auto save_underlay = [&](uint16_t hwnd, WinWnd& win) {
             if (!win.win16_underlay.empty()) return;
             int32_t x, y;
@@ -4729,7 +4917,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             auto& w = *obj->wnd;
             const bool visible = w.visible;
             w.visible = false;
-            activate(hwnd, false);
+            win16_activate(hwnd, false);
             // A queued paint for a hidden control can overwrite the newly exposed window.
             for (size_t i = _msg_queue.size(); i > 0; --i) {
                 const auto& m = _msg_queue[i - 1];
@@ -4746,7 +4934,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                 for (size_t y = 0; y < rows; ++y)
                     memcpy(_pic.pixels.data() + (w.underlay_y + y) * _pic.width + w.underlay_x,
                            w.win16_underlay.data() + y * w.underlay_width, w.underlay_width * sizeof(uint32_t));
-                if (_window && rows) _window->show(_pic, false, w.underlay_y, w.underlay_y + rows);
+                if (_window && rows) present_desktop(w.underlay_y, w.underlay_y + rows);
                 std::vector<uint32_t>().swap(w.win16_underlay);
                 w.underlay_width = 0;
             }
@@ -4806,7 +4994,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             if (!(flags & 2)) { wnd.x = x; wnd.y = y; }
             if (flags & 0x40) wnd.visible = true;
             if (flags & 0x80) wnd.visible = false;
-            if (!wnd.parent && !(flags & 0x10)) activate(h, wnd.visible);
+            if (!wnd.parent && !(flags & 0x10)) win16_activate(h, wnd.visible);
             if (wnd.visible && !(flags & 8)) push_msg({h, 15});
             ret = 1;
             break;
@@ -4823,6 +5011,10 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                 if (w.visible) push_msg({hwnd, 0xf});
                 ret = 1;
             } else if (tk.ord == 45) {
+                if (win16_proxy(hwnd)) {
+                    ret = win16_send(hwnd, {Win16Packet::Show, 0, 1});
+                    break;
+                }
                 if (w.parent) {
                     auto* parent = get_handle(w.parent, HandleKind::kWindow);
                     if (parent && parent->wnd) {
@@ -4830,7 +5022,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                         auto it = std::find(list.begin(), list.end(), hwnd);
                         if (it != list.end()) { list.erase(it); list.push_back(hwnd); }
                     }
-                } else if (w.visible) activate(hwnd, true);
+                } else if (w.visible) win16_activate(hwnd, true);
                 ret = 1;
             } else {
                 const auto dst = a.far_va();
@@ -4896,7 +5088,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                     auto* dst = _pic.pixels.data() + row * _pic.width + l + std::max(dx, 0);
                     memmove(dst, dst - dy * int(_pic.width) - dx, width * 4);
                 }
-                if (_window) _window->show(_pic, false, t, b);
+                if (_window) present_desktop(t, b);
             }
             if (!rect) for (auto child : obj->wnd->children) {
                 auto* c = get_handle(child, HandleKind::kWindow);
@@ -4969,13 +5161,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
         }
         case 118: {
             const auto name = to_lower(read_cstr(a.far_va(), 256));
-            if (name.empty()) break;
-            const auto it = _win16_messages.find(name);
-            if (it != _win16_messages.end()) ret = it->second;
-            else if (_win16_messages.size() < 16384) {
-                ret = 0xc000 + _win16_messages.size();
-                _win16_messages[name] = ret;
-            }
+            ret = win16_register_message(name);
             break;
         }
         case 168: _win16_blink = a.u16(); _win16_next_blink = tick_ms()+_win16_blink; ret = 1; break;
@@ -5179,7 +5365,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                 if (!_window && Window::possible(_vm.ring()))
                     _window = std::make_unique<Window>(_vm.ring(), _gl_title.empty() ? "Win16" : _gl_title.c_str());
                 win16_menu_bar(machine, regs, painted);
-                if (_window) _window->show(_pic, false, 0u, ~0u);
+                if (_window) present_desktop(0u, ~0u);
             }
             ret = 1u;
             break;
@@ -5229,6 +5415,11 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
         }
         case 42: { // ShowWindow(hwnd, cmd)
             const uint16_t hwnd = a.u16(), cmd = a.u16();
+            if (win16_proxy(hwnd)) {
+                ret = win16_send(hwnd, {Win16Packet::Show, 0, cmd});
+                break;
+            }
+            if (_win16_child && hwnd == _main_hwnd) win16_peer_visible(cmd != 0);
             if (HandleObj* wo = get_handle(hwnd, HandleKind::kWindow); wo && wo->wnd) {
                 auto& win = *wo->wnd;
                 if (cmd == 2 || cmd == 6 || cmd == 7) win.style |= 0x20000000u;
@@ -5265,7 +5456,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
                 else
                     wo->wnd->visible = true;
                 if (_trace) fprintf(stderr, "show %x cmd %u\n", hwnd, cmd);
-                if (cmd && cmd != 4 && cmd != 8 && !(win.style & 0x40000000u)) activate(hwnd, true);
+                if (cmd && cmd != 4 && cmd != 8 && !(win.style & 0x40000000u)) win16_activate(hwnd, true);
                 if (wo->wnd->visible) {
                     WinMsg pm; pm.hwnd = hwnd; pm.msg = 0x000Fu /* WM_PAINT */;
                     push_msg(pm);
@@ -5314,7 +5505,8 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             const auto* target = get_handle(h, HandleKind::kWindow);
             if (h && (!target || !target->wnd || !target->wnd->enabled)) break;
             ret = _focus_hwnd;
-            _focus_hwnd = h;
+            if (win16_proxy(h)) win16_send(h, {Win16Packet::Show, 0, 1});
+            else _focus_hwnd = h;
             break;
         }
         case 23: ret = _focus_hwnd; break;
@@ -5426,6 +5618,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
         case 47: ret = get_handle(a.u16(), HandleKind::kWindow) != nullptr; break;
         case 53: { // DestroyWindow
             const uint16_t hwnd = a.u16();
+            if (win16_proxy(hwnd)) break;
             for (const auto& frame : _win16_cb_frames)
                 if (frame.destroy_hwnd == hwnd) { set_ret(0); return true; }
             hide_window(hwnd);
@@ -5850,6 +6043,7 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
             (void)a.u16(); (void)a.u16(); (void)a.u16();
             _media.pump(*this);
             while (_msg_queue.empty() && !machine.stopped() && !_quit_posted) {
+                win16_poll_peers();
                 pump_window_events();
                 _media.pump(*this);
                 pump_timers();
@@ -5923,6 +6117,10 @@ bool Win::win16_dispatch(Machine& machine, abi::x86::VmRegs& regs, uint32_t w16_
         case 110: { // PostMessage(hwnd, msg, wp, lp)
             WinMsg m;
             m.hwnd = a.u16(); m.msg = a.u16(); m.wparam = a.u16(); m.lparam = a.u32();
+            if (win16_proxy(m.hwnd)) {
+                ret = win16_send(m.hwnd, {Win16Packet::Message, uint16_t(m.msg), uint16_t(m.wparam), m.lparam});
+                break;
+            }
             push_msg(m);
             ret = 1u;
             break;

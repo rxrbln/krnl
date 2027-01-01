@@ -112,7 +112,15 @@ uint32_t key_ascii(uint32_t vk, const uint8_t* state) {
 void Win::pump_window_events() {
     _last_pump_us = qpc_now();
     if (!_gl_active && !_window) return;
-    auto on_event = [&](const abi::WmEvent& e) {
+    auto on_event = [&](abi::WmEvent e) {
+        // Window::events already converted client pixels to picture coordinates.
+        if (e.type == static_cast<uint16_t>(abi::WmEvType::kPointerMove)) {
+            e.a += _peer_x;
+            e.b += _peer_y;
+        } else if (e.type == static_cast<uint16_t>(abi::WmEvType::kPointerBtn)) {
+            e.c += _peer_x;
+            e.d += _peer_y;
+        }
         const uint32_t now_ms = tick_ms();
         const uint32_t target_hwnd = !_dlg_stack.empty() ? _dlg_stack.back().hdlg : (_active_hwnd ? _active_hwnd : _main_hwnd);
         auto mouse_target = [&](int32_t sx, int32_t sy, int32_t& lx, int32_t& ly) -> uint32_t {
@@ -1284,7 +1292,7 @@ void Win::present_pic_band(uint32_t y0, uint32_t y1, bool full) {
     }
     if (_window) {
         if (!_window->shown()) full = true;
-        _window->show(_pic, false, full ? 0u : y0, full ? ~0u : y1);
+        present_desktop(full ? 0u : y0, full ? ~0u : y1);
     }
 }
 
