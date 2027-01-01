@@ -25,6 +25,8 @@ AS      := clang
 AR      := llvm-ar
 LD      := ld.lld
 LLDLINK := lld-link
+# the first of these tool prefixes that is installed, else the last
+find_cross_prefix = $(firstword $(foreach p,$(1),$(if $(shell command -v $(p)g++ 2>/dev/null),$(p))) $(lastword $(1)))
 MKE2FS  ?= $(shell command -v mke2fs 2>/dev/null || echo /sbin/mke2fs)
 
 ifeq ($(ARCH),riscv64)
@@ -298,7 +300,8 @@ else ifeq ($(ARCH),x86_64)
   endif
 else ifeq ($(ARCH),ia64)
   PLATFORM    ?= vpc
-  IA64_PREFIX ?= /srv/t2/build/ia64-desktop-26.8-desktop-ia64-itanium2-linux/TOOLCHAIN/cross/bin/ia64-t2-linux-gnu-
+  IA64_PREFIX ?= $(call find_cross_prefix,/srv/t2/build/ia64-desktop-26.8-desktop-ia64-itanium2-linux/TOOLCHAIN/cross/bin/ia64-t2-linux-gnu- ia64-linux-gnu-)
+  IA64_PREFIX := $(IA64_PREFIX)
   CC          := $(IA64_PREFIX)gcc
   CXX         := $(IA64_PREFIX)g++
   AS          := $(IA64_PREFIX)gcc
@@ -312,7 +315,7 @@ else ifeq ($(ARCH),ia64)
   USER_PIE_AFLAGS := -G 0 -mno-sdata -U__linux__ -Ulinux -U__gnu_linux__ -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
   USER_LD     := user/user_ia64.ld
   RIVR_TARGET := ia64-krnl
-  QEMU        ?= /tmp/qemu-ia64-build/qemu-system-ia64
+  QEMU        ?= $(or $(wildcard /tmp/qemu-ia64-build/qemu-system-ia64),qemu-system-ia64)
   QEMUFLAGS   := -machine ia64-vpc -smp 2 -nographic -m 256M $(if $(wildcard /usr/share/qemu),-L /usr/share/qemu) \
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 -device scsi-hd,drive=hd0 \
                  -nic user,model=e1000
@@ -320,7 +323,8 @@ else ifeq ($(ARCH),ia64)
 else ifeq ($(ARCH),alpha)
   PLATFORM    ?= clipper
   ALPHA_CPU   ?= ev56
-  ALPHA_PREFIX ?= /srv/t2/build/alpha-desktop-26.10-desktop-alpha-ev56-linux/TOOLCHAIN/cross/bin/alpha-t2-linux-gnu-
+  ALPHA_PREFIX ?= $(call find_cross_prefix,/srv/t2/build/alpha-desktop-26.10-desktop-alpha-ev56-linux/TOOLCHAIN/cross/bin/alpha-t2-linux-gnu- alpha-linux-gnu-)
+  ALPHA_PREFIX := $(ALPHA_PREFIX)
   CXX         := $(ALPHA_PREFIX)g++
   AS          := $(ALPHA_PREFIX)gcc
   LD          := $(ALPHA_PREFIX)ld
@@ -340,8 +344,10 @@ else ifeq ($(ARCH),alpha)
                  -netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-modern=on
 else ifeq ($(ARCH),hppa)
   PLATFORM    ?= b160l
-  HPPA_PREFIX ?= /srv/t2/build/hppa-desktop-26.11-desktop-hppa-linux/TOOLCHAIN/cross/bin/hppa-t2-linux-gnu-
-  HPPA_LIBGCC ?= $(dir $(HPPA_PREFIX))../lib/gcc/hppa-t2-linux-gnu/16.2.0/libgcc.a
+  HPPA_PREFIX ?= $(call find_cross_prefix,/srv/t2/build/hppa-desktop-26.11-desktop-hppa-linux/TOOLCHAIN/cross/bin/hppa-t2-linux-gnu- hppa-linux-gnu-)
+  HPPA_PREFIX := $(HPPA_PREFIX)
+  HPPA_LIBGCC ?= $(shell $(HPPA_PREFIX)gcc -print-libgcc-file-name)
+  HPPA_LIBGCC := $(HPPA_LIBGCC)
   CXX         := $(HPPA_PREFIX)g++
   AS          := $(HPPA_PREFIX)gcc
   LD          := $(HPPA_PREFIX)ld
@@ -360,8 +366,10 @@ else ifeq ($(ARCH),hppa)
                  -drive file=$(DISK_IMG),if=scsi,format=raw
 else ifeq ($(ARCH),m68k)
   PLATFORM    ?= next
-  M68K_PREFIX ?= /home/ai/src/m68k/toolchain/bin/m68k-elf-
-  M68K_LIBGCC ?= $(dir $(M68K_PREFIX))../lib/gcc/m68k-elf/16.2.0/libgcc.a
+  M68K_PREFIX ?= $(call find_cross_prefix,/home/ai/src/m68k/toolchain/bin/m68k-elf- m68k-linux-gnu- m68k-elf-)
+  M68K_PREFIX := $(M68K_PREFIX)
+  M68K_LIBGCC ?= $(shell $(M68K_PREFIX)gcc -print-libgcc-file-name)
+  M68K_LIBGCC := $(M68K_LIBGCC)
   CXX         := $(M68K_PREFIX)g++
   AS          := $(M68K_PREFIX)gcc
   LD          := $(M68K_PREFIX)ld
@@ -383,7 +391,7 @@ else ifeq ($(ARCH),i860)
   # ld with the fix for branches to undefined weak symbols (scripts/binutils-i860-undefweak-branch.patch)
   I860_BINUTILS ?= $(I860_PREFIX)
   I860_LIBGCC ?= $(dir $(I860_PREFIX))../lib/gcc/i860-unknown-linux-gnu/17.0.0/libgcc.a
-  I860_MAME   ?= /home/ai/src/i860/objs/mame-mame0289/magicst2
+  I860_MAME   ?= $(or $(wildcard /home/ai/src/i860/objs/mame-mame0289/magicst2),magicst2)
   # the boot block passes no arguments
   HAL_PLATFORM_FLAGS += -DKRNL_CMDLINE=\"$(CMDLINE)\"
   CXX         := $(I860_PREFIX)g++
@@ -953,8 +961,10 @@ USER_ELFS += $(USER_DIR)/bench_rt.elf # in the boot image too, for boards withou
 endif
 BENCH_ELFS := $(BENCH_NAMES:%=$(USER_DIR)/%.elf)
 
-.PHONY: all run test test-gl-lists test-glgears clean bench
+.PHONY: all run test test-gl-lists test-glgears clean bench host-test
 bench: $(BENCH_ELFS)
+host-test:
+	tests/host/run_tests.sh
 
 ifeq ($(ARCH),x86_64)
 

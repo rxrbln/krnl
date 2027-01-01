@@ -12,7 +12,9 @@ See also [Diagnosing slow Ethernet, graphics and CPU scaling](device-performance
 ## 1. Building
 
 - **Toolchain:** `clang++`, `clang` (assembler) and `ld.lld` for every target; the `rivr`
-  submodule builds its own compiler (`git submodule update --init rivr`).
+  submodule builds its own compiler (`git submodule update --init rivr`). The GCC targets take an
+  installed cross compiler; `IA64_PREFIX`, `ALPHA_PREFIX`, `HPPA_PREFIX`, `M68K_PREFIX` and
+  `I860_PREFIX` name another one.
 - **Command:** `make ARCH=<arch> all`. `all` is the default goal; `ARCH` defaults to `riscv64`.
   Architectures: `x86_64`, `x86`, `aarch64`, `riscv64`, `mips64`, `mipsel`, `mips`, `ppc64`, `ppc`, `sparc64`.
   All of them build and the self-tests pass in QEMU, except on `mips64`: GXemul lacks the MIPS IV `MOVF`/`MOVT`
@@ -118,7 +120,8 @@ pipe, irq, futex). Only who may attach a debugger to it sees these fields (kCapS
 without more capabilities), also through a descriptor kept across a change of user; a root login shell has no kCapSuper.
 
 The host-side unit tests (GPU compiler, NVIDIA and Intel display simulators, I2C, CPU temperature)
-live untracked in the primary checkout's `tmp/`; `tmp/run_tests.sh` runs the GPU set.
+live in `tests/host/`. Run the full suite with `make host-test`, or selected tests with
+`tests/host/run_tests.sh NAME...`.
 
 ### kexec on x86_64
 
