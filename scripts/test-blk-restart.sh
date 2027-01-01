@@ -17,7 +17,7 @@ boot() {
   rm -f $dir/serial$1.log
   nice -n 10 qemu-system-x86_64 -machine pc -smp 2 -display none -no-reboot -m 128M -monitor none \
     -chardev socket,id=con,path=$dir/con.sock,server=on,wait=off,logfile=$dir/serial$1.log -serial chardev:con \
-    -drive if=pflash,format=raw,readonly=on,file=/usr/share/qemu/edk2-x86_64-code.fd \
+    -drive if=pflash,format=raw,readonly=on,file="${OVMF:-/usr/share/qemu/edk2-x86_64-code.fd}" \
     -drive file=$dir/disk.img,format=raw,if=none,id=hd0 -device virtio-blk-pci,drive=hd0,disable-modern=on \
     -drive file=$dir/raw.img,format=raw,if=none,id=hd1 -device virtio-blk-pci,drive=hd1,disable-modern=on \
     -kernel build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI -append 'root=/dev/blk0p2' &

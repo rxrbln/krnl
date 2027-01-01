@@ -2236,7 +2236,7 @@ pxe-stage: all $(EXT2_BIN_ELFS)
 
 run-pxe: pxe-stage
 	qemu-system-x86_64 -machine pc -smp 2 -nographic -no-reboot -m 128M \
-		-drive if=pflash,format=raw,readonly=on,file=/usr/share/qemu/edk2-x86_64-code.fd \
+		-drive if=pflash,format=raw,readonly=on,file=$(OVMF) \
 		-kernel build/pxe/BOOTX64.EFI -append root=tftp \
 		-netdev user,id=net0,tftp=$(CURDIR)/build/pxe \
 		-device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on

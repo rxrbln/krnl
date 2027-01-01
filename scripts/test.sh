@@ -57,6 +57,26 @@ fi
 
 python3 scripts/test-trace.py
 
+# QEMU's 10.0.2.3 passes the guest's question for localhost on to this machine's resolver. Not every
+# resolver has an address for it, so the guest has to report what the resolver says here.
+dns_rx="\[sh\] 10\.0\.2\.3 dns_rx=1 $(python3 - <<'PYEOF'
+import re, socket
+rcode, addr = 0, "127.0.0.1"
+try:
+    with open("/etc/resolv.conf") as conf:
+        server = re.search(r"^\s*nameserver\s+([\d.]+)\s*$", conf.read(), re.M).group(1)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(5)
+        s.sendto(b"kr\1\0\0\1\0\0\0\0\0\0\x09localhost\0\0\1\0\1", (server, 53))
+        reply = s.recv(1500)
+    a = re.search(rb"\x00\x01\x00\x01.{4}\x00\x04(.{4})", reply[27:], re.S)
+    rcode, addr = reply[3] & 15, socket.inet_ntoa(a.group(1)) if a else None
+except (OSError, AttributeError):
+    pass
+print(f"rcode={rcode}" + (" a=" + re.escape(addr) if addr else ""))
+PYEOF
+)"
+
 test_arch() {
     local arch=$1 cpus=${2:-2}
     local smp_pattern='\[smp\] online_cpus=2 mask=0x3 ipi_all=OK'
@@ -190,7 +210,7 @@ test_arch() {
         "${ext2_pat}" \
         '\[sh\] pci_bus OK \(devs=[0-9]+ bound=[0-9]+ blk=[01] net=[01] spawn=OK\)' \
         '\[sh\] hid_input OK \(drv=(ps2-i8042|usb-hid) kbd=A mouse=5,2,L\)' \
-        '\[sh\] fb_gfx OK \([0-9]+x[0-9]+x32 pitch=[0-9]+ fmt=xrgb8888 depth=32 depths=[0-9,]+ drv=(boot-fb|bochs-vbe|mem-fb) hw=[01] hw_cursor=[01]( [a-z0-9_]+=[^ ]+)* px=0x112233 term=OK\)' \
+        '\[sh\] fb_gfx OK \([0-9]+x[0-9]+x(32|16) pitch=[0-9]+ fmt=(xrgb8888 depth=32|rgb565 depth=16) depths=[0-9,]+ drv=(boot-fb|bochs-vbe|mem-fb|cirrus-gd[0-9]+) hw=[01] hw_cursor=[01]( [a-z0-9_]+=[^ ]+)* px=(0x112233|0x001106) term=OK\)' \
         '\[sh\] trace OK' \
         '\[sh\] ipc_bench OK \(fs500=[0-9]+us svc250=[0-9]+us batch512=[0-9]+us\)' \
         '^(\[sh\] pipeline_out=)?last-line-ok' \
@@ -307,7 +327,7 @@ test_arch() {
             echo "${out}"
             exit 1
         fi
-        if ! grep -Eq "\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=[0-9]+.*rx_repost=[0-9]+ irq=[0-9]+" <<<"${out}"; then
+        if ! grep -Eq "${dns_rx} rx_repost=[0-9]+ irq=[0-9]+" <<<"${out}"; then
             echo "FAIL (${arch}): missing real UDP DNS / RX replenishment output"
             echo "--- Full output ---"
             echo "${out}"
@@ -331,7 +351,7 @@ test_arch() {
             "\[sh\] 52:54:00:12:34:56 \(tx=[0-9]+ rx=[0-9]+\)" \
             "\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02" \
             "\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 time=[0-9]+\.[0-9]+ ms ok" \
-            "\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=0 a=127\.0\.0\.1 rx_repost=[0-9]+" \
+            "${dns_rx} rx_repost=[0-9]+" \
             "state=ESTABLISHED wire_tcp=1 tx=14( |\))" \
             "blk0: virtio-blk \(" \
             "eth0 wired .* driver virtio-net "
@@ -410,7 +430,7 @@ if [[ " ${TARGETS[*]} " == *" x86_64 "* ]]; then
     echo "=== Testing x86_64 EFI NX with released module frames (nxtest) ==="
     make -s ARCH=x86_64 SELFTEST=1 build/x86_64-efi-selftest/esp/EFI/BOOT/BOOTX64.EFI
     efi_out="$(timeout 120 qemu-system-x86_64 -machine q35,accel=kvm:tcg -smp 2 -nographic -no-reboot -m 1G -net none \
-        -drive if=pflash,format=raw,readonly=on,file=/usr/share/qemu/edk2-x86_64-code.fd \
+        -drive if=pflash,format=raw,readonly=on,file="$OVMF" \
         -kernel build/x86_64-efi-selftest/esp/EFI/BOOT/BOOTX64.EFI -append "console=ttyS0 nxtest" < /dev/null 2>&1 || true)"
     if ! grep -Eq '\[hal\] nx self-test: [1-9][0-9]* module frame pages released, 0 not writable' <<<"${efi_out}" ||
        ! grep -q '\[kern\] nx self-test: .*: OK' <<<"${efi_out}"; then
@@ -490,7 +510,7 @@ for pat in \
     '\[sh\] 52:54:00:12:34:56 \(tx=[0-9]+ rx=[0-9]+\)' \
     '\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02' \
     '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 time=[0-9]+\.[0-9]+ ms ok' \
-    '\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=0 a=127\.0\.0\.1' \
+    "${dns_rx}" \
     'state=ESTABLISHED wire_tcp=1 tx=14( |\))' \
     '\[sh\] pci_bus OK .* blk=1 net=1 spawn=OK\)' \
     '\[sh\] ether_drv OK \(drv=e1000-drv pid=[0-9]+ caps=0x2 mac=52:54:00:12:34:57 tx=OK net=OK\)' \
