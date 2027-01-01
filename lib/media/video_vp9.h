@@ -1626,6 +1626,7 @@ private:
             }
             cache[pos[c]] = static_cast<uint8_t>(energy);
             const int64_t v = (static_cast<int64_t>(val) * quant[c > 0]) >> half;
+            if constexpr (requires { bd.check_coefficient(v); }) bd.check_coefficient(v);
             coef[at[c]] = static_cast<Coef>(bd.read(128) ? -v : v);
         }
         bd_ = bd;
