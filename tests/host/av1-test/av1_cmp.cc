@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 // Usage: av1_cmp picture.obu [reference.yuv | -time | -rgba out [cp tc mc full]]
+//        av1_cmp -sum picture.obu...: one checksum of the planes of all pictures
 // Reference: dav1d -i picture.obu -o reference.yuv
 
 #include "media/media.h"
@@ -76,6 +77,7 @@ static std::string features(const Decoder& d) {
         r += t;
     };
     add("intra-only", h.type == media::av1_detail::INTRA_ONLY_FRAME);
+    add("show-existing", h.show_existing);
     add("reduced-still", s.reduced_still);
     add("no-cdf-update", h.disable_cdf_update);
     add_set("blocks", u.block_sizes);
@@ -111,8 +113,28 @@ static std::string features(const Decoder& d) {
     return r;
 }
 
+static int checksum(int count, char** names) {
+    uint64_t sum = 0xcbf29ce484222325u;
+    const auto add = [&](int v) { sum = (sum ^ static_cast<uint64_t>(v)) * 0x100000001b3u; };
+    int shown = 0;
+    for (int i = 0; i < count; ++i) {
+        std::vector<uint8_t> d;
+        if (!read_file(names[i], d)) return 2;
+        const auto dec = std::make_unique<Decoder>();
+        add(dec->decode(d.data(), d.size(), [&](const Picture& p) {
+            ++shown;
+            for (int k = 0; k < p.plane_count(); ++k)
+                for (int y = 0; y < p.plane_height(k); ++y)
+                    for (int x = 0; x < p.plane_width(k); ++x) add(*p.planes[k].at(x, y));
+        }));
+    }
+    std::printf("%d of %d %016llx\n", shown, count, static_cast<unsigned long long>(sum));
+    return 0;
+}
+
 int main(int argc, char** argv) {
     std::vector<uint8_t> d, ref;
+    if (argc > 2 && !std::strcmp(argv[1], "-sum")) return checksum(argc - 2, argv + 2);
     if (argc < 2 || !read_file(argv[1], d)) return 2;
     const char* mode = argc > 2 ? argv[2] : "";
     if (!std::strcmp(mode, "-rgba")) {
