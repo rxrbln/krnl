@@ -190,6 +190,45 @@ size_t find_header_end(const char* buf, size_t len) {
     return 0;
 }
 
+int open_under_root(const char* root, const char* relative) {
+    int parent = open(root, O_RDONLY | O_CLOEXEC);
+    struct stat st{};
+    if (parent < 0 || fstat(parent, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        if (parent >= 0) close(parent);
+        return -1;
+    }
+    const char* p = relative;
+    while (*p == '/') ++p;
+    while (*p) {
+        const char* slash = strchr(p, '/');
+        const size_t len = slash ? static_cast<size_t>(slash - p) : strlen(p);
+        if (len == 0 || len > 255) {
+            close(parent);
+            return -1;
+        }
+        char name[256];
+        memcpy(name, p, len);
+        name[len] = '\0';
+        const bool last = slash == nullptr;
+        const int next = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (last ? O_NONBLOCK : 0));
+        if (next < 0) {
+            close(parent);
+            return -1;
+        }
+        if (last) return next;
+        if (fstat(next, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            close(next);
+            close(parent);
+            return -1;
+        }
+        close(parent);
+        parent = next;
+        p = slash + 1;
+    }
+    close(parent);
+    return -1;
+}
+
 void parse_and_prepare(Conn& c, size_t hdr_end, const char* root, bool once, bool chrooted) {
     c.head_only = false;
     c.http11 = false;
@@ -261,21 +300,7 @@ void parse_and_prepare(Conn& c, size_t hdr_end, const char* root, bool once, boo
         return;
     }
 
-    // Reject intermediate symlinks beneath root so a symlinked directory cannot escape docroot.
-    const size_t base_off = strlen(root_pfx);
-    for (size_t i = base_off + 1; full[i] != '\0'; ++i) {
-        if (full[i] != '/') continue;
-        full[i] = '\0';
-        struct stat dst{};
-        const bool ok = (lstat(full, &dst) == 0 && S_ISDIR(dst.st_mode));
-        full[i] = '/';
-        if (!ok) {
-            prepare_error(c, 404, "Not Found", "not found\n");
-            return;
-        }
-    }
-
-    const int fd = open(full, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    const int fd = open_under_root(root_pfx[0] ? root_pfx : "/", full + strlen(root_pfx));
     struct stat st{};
     if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         if (fd >= 0) close(fd);

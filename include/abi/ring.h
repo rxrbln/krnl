@@ -167,6 +167,8 @@ enum class OpCode : uint8_t {
     kShmClone    = 80, // CoW-clones an existing SHM object (handle = src_shm_id) sharing present pages -> new shm_id
     kDmaRing     = 81, // DMA controllers that the devices of a chip share: handle = the channel's IRQ, which the caller has claimed,
                        // op_flags = DmaRingOp
+    kOpenAt      = 82, // handle = open directory, addr/len = one name in it, op_flags = kOpen flags with kOpenNoFollow;
+                       // kErrNotImpl: open the path
 };
 
 enum DmaRingOp : uint32_t {
@@ -277,6 +279,7 @@ enum ServeFlags : uint32_t {
                        // writes with kIpcFlagAppend go to its end
     kServeBlock = 2048u, // exact path: a block device
     kServeWriteMode = 4096u, // tell this server which writes wait for a reply
+    kServeOpenAt = 16384u, // kOpen with the fid of a directory: the name is in it, whatever its path is by now
     kServeExec = 8192u, // honours kOpenExec: the kernel reads the pages of programs from its files when they are used
 };
 

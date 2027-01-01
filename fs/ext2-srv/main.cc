@@ -3770,14 +3770,24 @@ int32_t open_file(Ext2Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg, uint32_
     const usr::IpcPathView pv(ring, msg);
     if (!pv.ok()) return abi::kErrInval;
     const auto flags = static_cast<uint32_t>(msg.file_offset);
-    const bool ctl = usr::str_eq(pv.data(), pv.len(), ".ctl");
-    if (usr::is_fs_space(pv)) return usr::open_fs_space(msg.file_offset);
-    if (ctl || usr::str_eq(pv.data(), pv.len(), ".statfs"))
+    const bool ctl = msg.fid == 0 && usr::str_eq(pv.data(), pv.len(), ".ctl");
+    if (msg.fid == 0 && usr::is_fs_space(pv)) return usr::open_fs_space(msg.file_offset);
+    if (ctl || (msg.fid == 0 && usr::str_eq(pv.data(), pv.len(), ".statfs")))
         return abi::must_create(flags) ? abi::kErrExists : static_cast<int32_t>(ctl ? kCtlFid : kStatFsFid);
     const usr::Client who(ring, msg);
     Walked at;
-    const int32_t found = walk(fs, who, pv, abi::follow_open(flags), at);
+    int32_t found = abi::kErrInval;
+    if (msg.fid != 0) {
+        if (!g_fids.open(msg.fid)) return abi::kErrBadFd;
+        Ext2Fs::Node start;
+        start.ino = g_fids[msg.fid - 1].ino;
+        if (!fs.read_inode(start.ino, start.raw)) return abi::kErrIo;
+        found = usr::walk_from(fs, who, start, pv.data(), pv.len(), abi::follow_open(flags), at);
+    } else {
+        found = walk(fs, who, pv, abi::follow_open(flags), at);
+    }
     int32_t status = usr::may_open(fs, who, found, at, flags);
+    if (status == abi::kErrOk && found < 0 && rd_le16(at.dir.raw + ext2::kInoLinksCount) == 0) status = abi::kErrNoEnt; // removed, but open
     if (status == abi::kErrOk && found < 0)
         status = make_node(fs, ring, who, at, ext2::kSIfreg | abi::creation_mode(flags, 0644u));
     if (status < 0) return status;
@@ -4021,7 +4031,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
 
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(at),
         static_cast<uint32_t>(usr::cstr_len(at)), abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |
-        abi::kServeFileControl | abi::kServeMap | abi::kServeFsSpace | abi::kServeExec | (fs.read_only ? abi::kServeReadOnly : 0u), 102);
+        abi::kServeFileControl | abi::kServeMap | abi::kServeFsSpace | abi::kServeExec | abi::kServeOpenAt | (fs.read_only ? abi::kServeReadOnly : 0u), 102);
     usr::set_serve_fstype(serve, "ext2");
     if (usr::ring_call(ring, serve) < 0) usr::exit(ring, 1);
 

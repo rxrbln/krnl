@@ -43,6 +43,32 @@ int32_t read_in_batch(abi::IoRing& ring, uint32_t shm, const char* path, uint32_
     return result;
 }
 
+void check_openat_rename(const char* base) {
+    char old_dir[96], new_dir[96], old_file[96], new_file[96];
+    snprintf(old_dir, sizeof(old_dir), "%s/usertest-openat", base);
+    snprintf(new_dir, sizeof(new_dir), "%s/usertest-openat-moved", base);
+    snprintf(old_file, sizeof(old_file), "%s/data", old_dir);
+    snprintf(new_file, sizeof(new_file), "%s/data", new_dir);
+    (void)unlink(old_file);
+    (void)unlink(new_file);
+    (void)rmdir(old_dir);
+    (void)rmdir(new_dir);
+    check("openat directory setup", mkdir(old_dir, 0700) == 0);
+    const int out = open(old_file, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    check("openat file setup", out >= 0 && write(out, "x", 1) == 1);
+    if (out >= 0) close(out);
+    const int dir = open(old_dir, O_RDONLY | O_DIRECTORY);
+    check("rename an open directory", dir >= 0 && rename(old_dir, new_dir) == 0);
+    const int in = dir < 0 ? -1 : openat(dir, "data", O_RDONLY | O_NOFOLLOW);
+    check("openat uses the directory descriptor after rename", in >= 0);
+    char value = 0;
+    check("openat reads the renamed child", in >= 0 && read(in, &value, 1) == 1 && value == 'x');
+    if (in >= 0) close(in);
+    check("a removed directory gets no new files", unlink(new_file) == 0 && rmdir(new_dir) == 0 && dir >= 0 &&
+          openat(dir, "late", O_WRONLY | O_CREAT | O_NOFOLLOW, 0600) < 0 && errno == ENOENT);
+    if (dir >= 0) close(dir);
+}
+
 void check_ring_counter_validation() {
     const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     auto* base = static_cast<char*>(mmap(nullptr, 2 * page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
@@ -540,6 +566,12 @@ extern "C" int main(int argc, char** argv) {
         (void)unlink(argv[2]);
         return puts(ok ? "fsync: OK" : "fsync: FAILED"), !ok;
     }
+    if (argc == 2 && !strcmp(argv[1], "openat")) {
+        check_openat_rename("/tmp");
+        check_openat_rename(access("/ext2/tmp", F_OK) == 0 ? "/ext2/tmp" : "/var/tmp");
+        if (!g_failed) puts("usertest: OK");
+        return g_failed != 0;
+    }
     if (argc != 3 || getuid() == 0) return puts("usage, not as root: usertest <file with mode 0222> <readable file>"), 1;
     static abi::IoRing ring;
     usr::ring_init(ring);
@@ -559,6 +591,8 @@ extern "C" int main(int argc, char** argv) {
     check("opening a file of others for nothing", usr::p9_open(ring, drop, 0) < 0);
     check("opening a device of root for nothing", usr::p9_open(ring, "/dev/blk0", 0) < 0);
     check("ending a process of root", kill(1, SIGKILL) != 0);
+    check_openat_rename("/tmp");
+    check_openat_rename(access("/ext2/tmp", F_OK) == 0 ? "/ext2/tmp" : "/var/tmp");
     check_ring_counter_validation();
 
     const gid_t group = 0;

@@ -53,12 +53,12 @@ inline void reply_link(abi::Sqe& reply) {
 // Returns 0 if the path exists, kErrNoEnt with has_dir if only its last component is missing, kErrLink at a symbolic link to
 // follow, or another error. Only the kernel knows what is mounted where, so it looks up the path behind a link.
 template <class Tree, class Node>
-int32_t walk(Tree& tree, const Client& who, const char* path, size_t len, bool follow_last, Walked<Node>& out) {
+int32_t walk_from(Tree& tree, const Client& who, const Node& start, const char* path, size_t len, bool follow_last, Walked<Node>& out) {
     out.has_dir = false;
     const char* p = path;
     const char* const end = path + len;
     Vec<Node> parents;
-    for (Node cur = tree.root();;) {
+    for (Node cur = start;;) {
         while (p < end && *p == '/') ++p;
         if (p == end) {
             out.node = cur;
@@ -107,6 +107,11 @@ int32_t walk(Tree& tree, const Client& who, const char* path, size_t len, bool f
         if (!parents.push(cur)) return abi::kErrNoMem;
         cur = next;
     }
+}
+
+template <class Tree, class Node>
+int32_t walk(Tree& tree, const Client& who, const char* path, size_t len, bool follow_last, Walked<Node>& out) {
+    return walk_from(tree, who, tree.root(), path, len, follow_last, out);
 }
 
 // walk() for a path inside of other data, which the kernel does not see: links stay in this file system. The tree also has

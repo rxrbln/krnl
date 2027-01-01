@@ -946,6 +946,16 @@ void* memmove(void* dst, const void* src, size_t n) {
 
 int memcmp(const void* a, const void* b, size_t n) { return usr::memops::compare(a, b, n); }
 
+static int finish_open(int32_t r, const char* path, int flags) {
+    if (r >= 0) {
+        track_fd_path(static_cast<int>(r), path);
+        if (flags & O_NONBLOCK) (void)krnl_libc::file_status(r, abi::kStatusSet | abi::kStatusNonBlock);
+        return static_cast<int>(r);
+    }
+    errno = r == abi::kErrAgain ? ETIMEDOUT : r == abi::kErrNoMem ? EMFILE : access_errno(r);
+    return -1;
+}
+
 static int open_file(const char* path, int flags, mode_t mode) {
     if (!path || !*path) { errno = path ? ENOENT : EINVAL; return -1; }
     uint32_t kf = to_kern_open_flags(flags);
@@ -955,13 +965,7 @@ static int open_file(const char* path, int flags, mode_t mode) {
                                                                  reinterpret_cast<uintptr_t>(path),
                                                                  static_cast<uint32_t>(strlen(path)),
                                                                  kf, 1));
-    if (r >= 0) {
-        track_fd_path(static_cast<int>(r), path);
-        if (flags & O_NONBLOCK) (void)krnl_libc::file_status(r, abi::kStatusSet | abi::kStatusNonBlock);
-        return static_cast<int>(r);
-    }
-    errno = r == abi::kErrAgain ? ETIMEDOUT : r == abi::kErrNoMem ? EMFILE : access_errno(r);
-    return -1;
+    return finish_open(r, path, flags);
 }
 
 // Only with O_CREAT there is a mode to read.
@@ -984,6 +988,18 @@ int openat(int dirfd, const char* path, int flags, ...) {
     JoinedPath jp;
     const char* resolved = jp.resolve(dirfd, path);
     if (!resolved) { errno = ENOENT; return -1; }
+    bool native = dirfd != AT_FDCWD && (flags & O_NOFOLLOW) != 0 && path[0] != '\0' && path[0] != '/' &&
+                  !((path[0] == '.' && path[1] == '\0') || (path[0] == '.' && path[1] == '.' && path[2] == '\0'));
+    for (const char* p = path; *p; ++p) if (*p == '/') native = false;
+    if (native) {
+        uint32_t kf = to_kern_open_flags(flags);
+        if (flags & O_NONBLOCK) kf |= abi::kOpenNonBlock;
+        if (flags & O_CREAT) kf |= abi::kCreateMode | ((mode & abi::kCreateModeMask) << abi::kCreateModeShift);
+        const int32_t r = ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kOpenAt, static_cast<uint32_t>(dirfd),
+                                                                     reinterpret_cast<uintptr_t>(path),
+                                                                     static_cast<uint32_t>(strlen(path)), kf, 1));
+        if (r != abi::kErrNotImpl) return finish_open(r, resolved, flags);
+    }
     return open_file(resolved, flags, mode);
 }
 

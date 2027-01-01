@@ -271,10 +271,17 @@ bool init_tree(bool is_root, bool nfs) {
 int32_t open_file(abi::IoRing& ring, const abi::IpcMsg& msg) {
     const usr::IpcPathView pv(ring, msg);
     if (!pv.ok()) return abi::kErrInval;
-    if (usr::is_fs_space(pv)) return usr::open_fs_space(msg.file_offset);
+    if (msg.fid == 0 && usr::is_fs_space(pv)) return usr::open_fs_space(msg.file_offset);
     const usr::Client who(ring, msg);
     Walked at;
-    const int32_t found = usr::walk(g_fs, who, pv.data(), pv.len(), abi::follow_open(static_cast<uint32_t>(msg.file_offset)), at);
+    int32_t found = abi::kErrInval;
+    if (msg.fid != 0) {
+        if (!g_fids.open(msg.fid)) return abi::kErrBadFd;
+        found = usr::walk_from(g_fs, who, g_fids[msg.fid - 1u].node, pv.data(), pv.len(),
+                               abi::follow_open(static_cast<uint32_t>(msg.file_offset)), at);
+    } else {
+        found = usr::walk(g_fs, who, pv.data(), pv.len(), abi::follow_open(static_cast<uint32_t>(msg.file_offset)), at);
+    }
     const int32_t status = usr::may_open(g_fs, who, found, at, msg.file_offset);
     if (status < 0) return status;
     if (found == abi::kErrOk && at.node->is_dir() && (msg.file_offset & abi::kOpenWrite) != 0u) return abi::kErrInval;
@@ -283,6 +290,7 @@ int32_t open_file(abi::IoRing& ring, const abi::IpcMsg& msg) {
     const int32_t slot = g_fids.free_slot();
     if (slot < 0) return abi::kErrNoMem;
     if (found < 0) {
+        if (at.dir->links == 0u) return abi::kErrNoEnt; // removed, but open
         at.node = g_fs.make(at.dir, at.name, at.len,
                             who.creates(at.dir->owner, abi::creation_mode(static_cast<uint32_t>(msg.file_offset), 0644u), false), kIfReg);
         if (!at.node) return abi::kErrNoMem;
@@ -520,7 +528,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0,
                                reinterpret_cast<uintptr_t>(mount_at),
                                static_cast<uint32_t>(usr::cstr_len(mount_at)),
-                               abi::kServePrefix | abi::kServeFiles | abi::kServeFsSpace | abi::kServeFileControl | abi::kServeExec, 101);
+                               abi::kServePrefix | abi::kServeFiles | abi::kServeFsSpace | abi::kServeFileControl | abi::kServeExec | abi::kServeOpenAt, 101);
     usr::set_serve_fstype(serve, "tmpfs");
     const int32_t ep = usr::ring_call(ring, serve);
     if (ep < 0) usr::exit(ring, 1);

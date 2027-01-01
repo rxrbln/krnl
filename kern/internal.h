@@ -534,6 +534,7 @@ struct ServiceEndpoint {
     bool read_only;   // kServeReadOnly
     bool block;       // kServeBlock
     bool exec;        // kServeExec
+    bool open_at;     // kServeOpenAt
     abi::TraceEvent trace_device;
     uint16_t mode, uid, gid; // who may open an exact path, see kServeMode
     uint64_t since;   // when it was registered, unless that was changed: the time of its file
@@ -1614,7 +1615,7 @@ bool fill_ipc_rename_paths(Task* t, const ServiceEndpoint& svc, abi::IpcMsg& msg
                            const char* dsub, size_t dslen);
 bool resolve_cwd_path(const Task* t, const char* raw, size_t raw_len, kern::String& out);
 int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len, const abi::Sqe& sqe,
-                     bool* should_resched, const ControllingTty* tty = nullptr);
+                     bool* should_resched, const ControllingTty* tty = nullptr, uint32_t parent_fid = 0);
 // A file of the kernel (kernfs.cc) or one that a server registered: kind, fid and service are those of its descriptors.
 struct BuiltinEntry {
     FdKind kind = FdKind::kNone;
@@ -1640,6 +1641,7 @@ int32_t prefix_service(const char* resolved, size_t resolved_len);
 bool is_kernel_mount_path(const char* p, size_t len);
 void prefix_subpath(const char* path, size_t plen, size_t best_len, const char*& sub, size_t& sub_len);
 int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched);
+int32_t handle_open_at(Task* t, const abi::Sqe& sqe, bool* should_resched);
 int32_t handle_groups(Task* t, const abi::Sqe& sqe);
 int32_t handle_set_uid(Task* t, const abi::Sqe& sqe);
 uint32_t masked_mode(const Task* t, uint32_t flags, abi::OpCode op);

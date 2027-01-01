@@ -668,7 +668,7 @@ void restart_links(Task& t) {
 
 // Queues kOpen for sub on a service and blocks the task until its reply (fid or error).
 int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len, const abi::Sqe& sqe,
-                     bool* should_resched, const ControllingTty* tty) {
+                     bool* should_resched, const ControllingTty* tty, uint32_t parent_fid) {
     ServiceEndpoint& svc = g_services[svc_idx];
     if (!svc.room()) return wait_service_space(t, svc_idx, abi::OpCode::kOpen, should_resched);
     abi::IpcMsg& msg = svc.at(svc.tail);
@@ -676,6 +676,7 @@ int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len,
     msg.req_id = new_req_id();
     stamp_client(msg, t);
     msg.op = static_cast<uint32_t>(abi::OpCode::kOpen);
+    msg.fid = parent_fid;
     msg.file_offset = masked_mode(t, sqe.op_flags & ~abi::kOpenCloseOnExec, abi::OpCode::kOpen);
     if (tty) {
         msg.fid = tty->fid;
@@ -1273,6 +1274,48 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
 
     return open_kernel_path(t, sqe, resolved, resolved_len);
+}
+
+// Whether a mount or a bind may be at a name of an open directory: then only its path tells.
+static bool may_be_mounted(Task* t, const ServiceEndpoint& parent, const kern::String& name) {
+    const auto ends = [&](const char* path, size_t len) {
+        return len > name.size() && path[len - name.size() - 1u] == '/' && str_eq(path + len - name.size(), name.size(), name.c_str());
+    };
+    for (size_t i = 0; i < g_services.size(); ++i)
+        if (g_services[i].active && ends(g_services[i].path.data(), g_services[i].path.size())) return true;
+    if (g_namespaces.size() != 0)
+        for (const PathBind& b : g_namespaces[process_of(t).ns].binds)
+            if (ends(b.alias.data(), b.alias.size())) return true;
+    kern::String path("/");
+    path.append(name);
+    return parent.path.size() == 1u && is_kernel_mount_path(path.c_str(), path.size());
+}
+
+int32_t handle_open_at(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kOpen)) return handle_open(t, sqe, should_resched);
+    if (sqe.len == 0 || (sqe.op_flags & abi::kOpenNoFollow) == 0) return abi::kErrInval;
+    if (sqe.len > abi::kNameMax) return abi::kErrNoEnt; // as by path
+    char text[abi::kNameMax];
+    if (!copy_from_user(text, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) return abi::kErrPerm;
+    for (uint32_t i = 0; i < sqe.len; ++i)
+        if (text[i] == '\0' || text[i] == '/') return abi::kErrInval;
+    if (text[0] == '.' && (sqe.len == 1 || (sqe.len == 2 && text[1] == '.'))) return abi::kErrInval;
+    if (!process_of(t).fds.open(sqe.handle)) return abi::kErrBadFd;
+    const FdEntry& parent = process_of(t).fds[sqe.handle];
+    const ServiceEndpoint* const svc = service_of(parent);
+    kern::String name;
+    if (!name.assign(text, sqe.len)) return abi::kErrNoMem;
+    if (!svc || !svc->open_at || parent.server_fid == 0 || may_be_mounted(t, *svc, name)) return abi::kErrNotImpl;
+    if (!may_open_service(*t, *svc, sqe.op_flags)) return abi::kErrPerm;
+    const int32_t rc = forward_open(t, parent.service_idx, name.c_str(), name.size(), sqe, should_resched, nullptr, parent.server_fid);
+    const OpenFile* const dir = parent.file != 0 ? &g_open_files[parent.file] : nullptr;
+    if (rc == abi::kErrAgain && t->blocked_needs_reply && dir && !dir->path.empty()) {
+        kern::String path(dir->path.data(), dir->path.size());
+        if (path.size() > 1u) path.append("/");
+        path.append(name);
+        (void)t->open_path.assign(path.c_str(), path.size());
+    }
+    return rc;
 }
 
 static bool put_mtime(const abi::Sqe& sqe, const abi::ClockTime& mtime) {
