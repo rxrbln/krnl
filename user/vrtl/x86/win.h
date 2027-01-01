@@ -1395,7 +1395,32 @@ private:
 
     std::string _exe_dir;
     std::string _exe_path, _launcher, _win16_program;
+    // Each WinExec link publishes one top-level window in each direction.
+    // Handles and subclass procedures stay local to their owning emulator.
+    struct Win16Peer {
+        int input, output;
+        bool parent;
+        uint16_t proxy = 0;
+        uint16_t local = 0;
+        std::string title, cls;
+    };
+    struct Win16Packet {
+        enum Type : uint16_t { Window, Show, Message } type;
+        uint16_t msg = 0, wp = 0;
+        uint32_t lp = 0;
+        char name[128]{}, cls[64]{};
+    };
+    std::vector<Win16Peer> _win16_peers;
     std::vector<int> _win16_children;
+    void win16_poll_peers();
+    bool win16_send(uint16_t proxy, Win16Packet packet);
+    uint16_t win16_register_message(const std::string& name);
+    bool win16_proxy(uint16_t hwnd) const;
+    void win16_activate(uint16_t hwnd, bool show);
+    void win16_peer_visible(bool show);
+    bool _win16_child = false, _win16_host_window = false;
+    std::string _win16_profile_dir;
+    uint64_t _win16_next_poll = 0;
     std::string _cwd;
     std::string _win_cwd = "C:\\";
     char _cur_drive = 'C';
@@ -1676,6 +1701,9 @@ private:
     uint64_t _dsound_rest = 0;
     uint64_t _last_pump_us = 0;
     Picture _pic{};
+    Picture _peer_view{};
+    int _peer_x = 0, _peer_y = 0;
+    bool present_desktop(uint32_t y0 = 0, uint32_t y1 = ~0u);
     bool _dd_pic_valid = false;
     std::unordered_map<std::string, WinClass> _classes;
     std::unordered_map<uint16_t, std::string> _class_atoms;

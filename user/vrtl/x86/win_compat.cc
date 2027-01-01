@@ -1744,6 +1744,8 @@ std::string Win::profile_value(uint32_t section, uint32_t name, uint32_t file, s
     const auto fname = read_cstr(file);
     if (!fname.empty() && (!section || (!app.empty() && (!name || !key.empty())))) {
         int fd = win_open(fname, O_RDONLY, 0, false);
+        if (fd < 0 && !_win16_profile_dir.empty() && fname.find_first_of(":\\/") == std::string::npos)
+            fd = win_open(_win16_profile_dir + fname, O_RDONLY, 0, false);
         if (fd >= 0) {
             std::string content;
             char tmp[1024];
@@ -3068,7 +3070,7 @@ uint32_t Win::gdi_pat_blt(Machine&, abi::x86::VmRegs& regs) {
                 else row[x] = fill32;
             }
         }
-        if (_allow_window && _window) _window->show(_pic, false, static_cast<uint32_t>(y0), static_cast<uint32_t>(y1));
+        if (_allow_window && _window) present_desktop(static_cast<uint32_t>(y0), static_cast<uint32_t>(y1));
     }
     return 1u;
 }
@@ -3143,7 +3145,7 @@ uint32_t Win::gdi_text_out_a(Machine&, abi::x86::VmRegs& regs) {
         gdi_draw_text_pixels(reinterpret_cast<uint8_t*>(_pic.pixels.data()), _pic.width, _pic.height, _pic.width * 4u, 32u, true,
                              x + ox, y + oy, 0, 0, static_cast<int32_t>(_pic.width), static_cast<int32_t>(_pic.height),
                              text, fg, bg, opaque, scale);
-        if (_allow_window && _window) _window->show(_pic, false, 0u, ~0u);
+        if (_allow_window && _window) present_desktop(0u, ~0u);
     }
     return 1u;
 }
@@ -3181,7 +3183,7 @@ uint32_t Win::gdi_text_out_w(Machine&, abi::x86::VmRegs& regs) {
         gdi_draw_text_pixels(reinterpret_cast<uint8_t*>(_pic.pixels.data()), _pic.width, _pic.height, _pic.width * 4u, 32u, true,
                              x + ox, y + oy, 0, 0, static_cast<int32_t>(_pic.width), static_cast<int32_t>(_pic.height),
                              text, fg, bg, opaque, scale);
-        if (_allow_window && _window) _window->show(_pic, false, 0u, ~0u);
+        if (_allow_window && _window) present_desktop(0u, ~0u);
     }
     return 1u;
 }
@@ -3299,7 +3301,7 @@ uint32_t Win::u32_draw_text_common(abi::x86::VmRegs& regs, bool wide) {
                              text,
                              gdi_colorref_to_argb(dc ? dc->text_color : 0u), gdi_colorref_to_argb(dc ? dc->bk_color : 0x00FFFFFFu),
                              !dc || dc->bk_mode != 1u, scale);
-        if (_allow_window && _window) _window->show(_pic, false, 0u, ~0u);
+        if (_allow_window && _window) present_desktop(0u, ~0u);
     }
     return static_cast<uint32_t>(th);
 }
@@ -4421,7 +4423,7 @@ uint32_t Win::u32_invert_rect(Machine&, abi::x86::VmRegs& regs) {
             uint32_t* row = _pic.pixels.data() + static_cast<size_t>(y) * _pic.width;
             for (int64_t x = x0; x < x1; ++x) row[x] = 0xFF000000u | (~row[x] & 0x00FFFFFFu);
         }
-        if (_allow_window && _window && x0 < x1 && y0 < y1) _window->show(_pic, false, static_cast<uint32_t>(y0), static_cast<uint32_t>(y1));
+        if (_allow_window && _window && x0 < x1 && y0 < y1) present_desktop(static_cast<uint32_t>(y0), static_cast<uint32_t>(y1));
     }
     return 1u;
 }
@@ -4455,7 +4457,7 @@ uint32_t Win::u32_frame_rect(Machine&, abi::x86::VmRegs& regs) {
         const int64_t y1 = std::min<int64_t>(b, static_cast<int64_t>(ph) - oy);
         for (int64_t x = x0; x < x1; ++x) { plot(static_cast<int32_t>(x), t); plot(static_cast<int32_t>(x), b - 1); }
         for (int64_t y = y0; y < y1; ++y) { plot(l, static_cast<int32_t>(y)); plot(r - 1, static_cast<int32_t>(y)); }
-        if (_allow_window && _window) _window->show(_pic, false, 0u, ~0u);
+        if (_allow_window && _window) present_desktop(0u, ~0u);
     }
     return 1u;
 }
