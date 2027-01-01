@@ -960,8 +960,8 @@ int32_t read_ring_batch(hal::VirtAddr addr, abi::IoRing& ring, uint32_t& pending
         return abi::kErrInval;
     }
 
+    if (!abi::ring_counters_valid(ring.sq_head, ring.sq_tail, ring.cq_head, ring.cq_tail)) return abi::kErrInval;
     pending = ring.sq_tail - ring.sq_head;
-    if (pending > abi::kRingCapacity) pending = abi::kRingCapacity;
     if (pending == 0) return abi::kErrOk;
 
     const hal::VirtAddr base = addr + offsetof(abi::IoRing, sq);
@@ -1033,14 +1033,12 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr, RingResched& resched) {
         const uint32_t sq_tail_snap = __atomic_load_n(&k_ring->sq_tail, __ATOMIC_ACQUIRE);
         const uint32_t cq_head_snap = __atomic_load_n(&k_ring->cq_head, __ATOMIC_ACQUIRE);
         uint32_t cq_t = __atomic_load_n(&k_ring->cq_tail, __ATOMIC_ACQUIRE);
-        if (static_cast<uint32_t>(sq_tail_snap - sq_h) > abi::kRingCapacity ||
-            static_cast<uint32_t>(cq_t - cq_head_snap) > abi::kRingCapacity) {
-            return abi::kErrInval;
-        }
+        if (!abi::ring_counters_valid(sq_h, sq_tail_snap, cq_head_snap, cq_t)) return abi::kErrInval;
         while (sq_h != sq_tail_snap && processed < abi::kRingCapacity && !should_resched &&
                static_cast<uint32_t>(cq_t - cq_head_snap) < abi::kRingCapacity) {
             const uint32_t avail = static_cast<uint32_t>(sq_tail_snap - sq_h);
             abi::Sqe sqe = k_ring->sq[sq_h & abi::kRingMask];
+            normalize_sqe_state(t, sqe);
             if (swap_await_operands(t, ring_user_addr, sqe)) {
                 should_resched = true;
                 break;
@@ -1224,6 +1222,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr, RingResched& resched) {
     for (uint32_t i = 0; i < pending && !should_resched &&
          static_cast<uint32_t>(ring.cq_tail - ring.cq_head) + processed < abi::kRingCapacity; ++i) {
         abi::Sqe& sqe = ring.sq[i];
+        normalize_sqe_state(t, sqe);
         if (swap_await_operands(t, ring_user_addr, sqe)) {
             should_resched = true;
             break;

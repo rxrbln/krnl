@@ -189,10 +189,7 @@ int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     return abi::kErrAgain;
 }
 
-int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
-    ++g_perf_syscalls;
-    if (sqe.opcode < kPerfOpMax) __atomic_fetch_add(&g_perf_opcodes[sqe.opcode], 1u, __ATOMIC_RELAXED);
-    if (t) ++t->syscalls;
+void normalize_sqe_state(Task* t, const abi::Sqe& sqe) {
     // A deadline left by a sleep or timed wait the caller did not repeat must not end a later one. A yield may come before the repetition.
     if (t && t->sleep_until != 0 && t->sleep_call != TimedCall::of(sqe) && static_cast<abi::OpCode>(sqe.opcode) != abi::OpCode::kYield) t->sleep_until = 0;
     if (t && static_cast<abi::OpCode>(sqe.opcode) != abi::OpCode::kPoll &&
@@ -205,6 +202,12 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->cpu_probe_restore = false;
         update_rt_reservation(*t);
     }
+}
+
+int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
+    ++g_perf_syscalls;
+    if (sqe.opcode < kPerfOpMax) __atomic_fetch_add(&g_perf_opcodes[sqe.opcode], 1u, __ATOMIC_RELAXED);
+    if (t) ++t->syscalls;
     if (sqe.len > (abi::long_length(static_cast<abi::OpCode>(sqe.opcode)) ? SIZE_MAX : UINT32_MAX)) return abi::kErrInval;
     switch (static_cast<abi::OpCode>(sqe.opcode)) {
         case abi::OpCode::kNop:

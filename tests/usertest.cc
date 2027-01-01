@@ -9,6 +9,7 @@
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
+#include "libc/sys/mman.h"
 #include "libc/sys/stat.h"
 #include "libc/sys/wait.h"
 #include "libc/fcntl.h"
@@ -40,6 +41,21 @@ int32_t read_in_batch(abi::IoRing& ring, uint32_t shm, const char* path, uint32_
         for (abi::Cqe c; usr::ring_pop_cqe(ring, c); ++done) if (c.user_data == 2) result = c.result;
     }
     return result;
+}
+
+void check_ring_counter_validation() {
+    const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    auto* base = static_cast<char*>(mmap(nullptr, 2 * page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    check("two-page ring mapping", base != MAP_FAILED);
+    if (base == MAP_FAILED) return;
+    auto* ring = reinterpret_cast<abi::IoRing*>(base + page_size - offsetof(abi::IoRing, cq));
+    usr::ring_init(*ring);
+    ring->sq_tail = abi::kRingCapacity + 1;
+    check("copied ring rejects excess SQ occupancy", usr::ring_enter(*ring) == abi::kErrInval);
+    usr::ring_init(*ring);
+    ring->cq_tail = abi::kRingCapacity + 1;
+    check("copied ring rejects excess CQ occupancy", usr::ring_enter(*ring) == abi::kErrInval);
+    munmap(base, 2 * page_size);
 }
 
 // Whether the status of pid shows the wait fields of a blocked task
@@ -532,6 +548,7 @@ extern "C" int main(int argc, char** argv) {
     check("opening a file of others for nothing", usr::p9_open(ring, drop, 0) < 0);
     check("opening a device of root for nothing", usr::p9_open(ring, "/dev/blk0", 0) < 0);
     check("ending a process of root", kill(1, SIGKILL) != 0);
+    check_ring_counter_validation();
 
     const gid_t group = 0;
     check("uid 0 again", setuid(0) != 0 && getuid() != 0);

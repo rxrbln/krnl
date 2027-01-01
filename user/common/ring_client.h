@@ -30,9 +30,12 @@ inline intptr_t ring_enter(abi::IoRing& ring) {
     return r;
 }
 
-inline void ring_push(abi::IoRing& ring, const abi::Sqe& sqe) {
-    if (ring.sq_tail - abi::atomic_load_acq(&ring.sq_head) >= ring.capacity) {
-        (void)ring_enter(ring);
+// 0, or why there is no room for sqe
+inline intptr_t ring_push_result(abi::IoRing& ring, const abi::Sqe& sqe) {
+    if (ring.sq_tail - abi::atomic_load_acq(&ring.sq_head) > ring.mask) {
+        const intptr_t r = ring_enter(ring);
+        if (r < 0) return r;
+        if (ring.sq_tail - abi::atomic_load_acq(&ring.sq_head) > ring.mask) return abi::kErrWouldBlock;
     }
     const uint32_t tail = ring.sq_tail;
     abi::Sqe& dst = ring.sq[tail & ring.mask];
@@ -49,7 +52,10 @@ inline void ring_push(abi::IoRing& ring, const abi::Sqe& sqe) {
     dst.aux[1]    = sqe.aux[1];
     dst.aux[2]    = sqe.aux[2];
     abi::atomic_store_rel(&ring.sq_tail, tail + 1);
+    return 0;
 }
+
+inline bool ring_push(abi::IoRing& ring, const abi::Sqe& sqe) { return ring_push_result(ring, sqe) >= 0; }
 
 inline bool ring_pop_cqe(abi::IoRing& ring, abi::Cqe& out) {
     const uint32_t head = ring.cq_head;
@@ -60,6 +66,20 @@ inline bool ring_pop_cqe(abi::IoRing& ring, abi::Cqe& out) {
     out = ring.cq[head & ring.mask];
     abi::atomic_store_rel(&ring.cq_head, head + 1);
     return true;
+}
+
+// Takes the newest completion with user_data: an older one belongs to the call that a signal handler interrupted.
+inline bool ring_pop_cqe_for(abi::IoRing& ring, uint32_t user_data, abi::Cqe& out) {
+    const uint32_t head = ring.cq_head;
+    for (uint32_t at = abi::atomic_load_acq(&ring.cq_tail); at-- != head;) {
+        const abi::Cqe candidate = ring.cq[at & ring.mask];
+        if (candidate.user_data != user_data) continue;
+        for (uint32_t move = at; move != head; --move) ring.cq[move & ring.mask] = ring.cq[(move - 1) & ring.mask];
+        abi::atomic_store_rel(&ring.cq_head, head + 1);
+        out = candidate;
+        return true;
+    }
+    return false;
 }
 
 inline size_t cstr_len(const char* s) {
@@ -104,16 +124,16 @@ inline abi::Sqe with_mode(abi::Sqe serve, uint32_t mode, uint32_t gid = 0) {
 }
 
 inline int32_t ring_call_cqe(abi::IoRing& ring, const abi::Sqe& sqe, uint32_t* out_flags) {
-    ring_push(ring, sqe);
+    if (const intptr_t r = ring_push_result(ring, sqe); r < 0) return static_cast<int32_t>(r);
     do {
+        // Only calls that handlers left by siglongjmp() leave so many: the oldest goes.
+        if (abi::atomic_load_acq(&ring.cq_tail) - ring.cq_head > ring.mask) abi::atomic_store_rel(&ring.cq_head, ring.cq_head + 1);
         if (const intptr_t r = ring_enter(ring); r < 0) return static_cast<int32_t>(r);
-        abi::Cqe cqe;
-        if (ring_pop_cqe(ring, cqe)) {
-            if (out_flags) *out_flags = cqe.flags;
-            return cqe.result;
-        }
     } while (ring.sq_head != ring.sq_tail);
-    return abi::kErrInval;
+    abi::Cqe cqe;
+    if (!ring_pop_cqe_for(ring, sqe.user_data, cqe)) return abi::kErrInval;
+    if (out_flags) *out_flags = cqe.flags;
+    return cqe.result;
 }
 
 inline int32_t ring_call(abi::IoRing& ring, const abi::Sqe& sqe) {

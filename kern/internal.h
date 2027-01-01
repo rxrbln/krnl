@@ -1872,6 +1872,7 @@ void log_driver_without_dma(uint32_t pid, hal::IrqId irq);
 int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe, bool* should_resched);
 int32_t handle_irq_poll(Task* t, const abi::Sqe& sqe);
 int32_t handle_irq_wait(Task* t, const abi::Sqe& sqe, bool* should_resched);
+void normalize_sqe_state(Task* t, const abi::Sqe& sqe);
 int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched);
 abi::IoRing* resolve_pinned_ring(Task* t, hal::VirtAddr ring_user_addr);
 int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched, bool* retry_in_place);

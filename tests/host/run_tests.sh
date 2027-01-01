@@ -45,6 +45,7 @@ check() {
 run pmm_test $UB -I. -Ikern tests/host/pmm-test/pmm_test.cc kern/pmm.cc
 run ipc_stamp_test $UB -I. tests/host/ipc-stamp-test/ipc_stamp_test.cc
 sel cluster_governor && check cluster_governor sh tests/host/cluster-governor/run.sh
+built ring tests/host/ring-test/build.sh && check ring objs/host/ring-test/ring_test
 run ir_test tests/host/shader-test/ir_test.cc gpu/core/shader/ir.cc tests/host/shader-test/host_usr.cc
 # Doubles in the interpreter and in both lowerings against the host
 run fp64_test -O2 $UB tests/host/fp64-test/fp64_test.cc gpu/core/shader/doubles.cc $CORE -lm

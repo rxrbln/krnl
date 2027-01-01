@@ -11,6 +11,9 @@ namespace abi {
 
 inline constexpr uint32_t kRingCapacity = 16; // Power of two
 inline constexpr uint32_t kRingMask = kRingCapacity - 1;
+inline constexpr bool ring_counters_valid(uint32_t sq_head, uint32_t sq_tail, uint32_t cq_head, uint32_t cq_tail) {
+    return sq_tail - sq_head <= kRingCapacity && cq_tail - cq_head <= kRingCapacity;
+}
 inline constexpr uint32_t kDmaAllocMaxPages = 256; // largest kDmaAlloc, in pages of at least 4 KiB (1 MiB)
 inline constexpr size_t   kPathMax = 4096;    // POSIX PATH_MAX (including NUL)
 inline constexpr size_t   kNameMax = 255;     // POSIX NAME_MAX
