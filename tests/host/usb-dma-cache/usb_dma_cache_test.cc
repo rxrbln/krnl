@@ -74,8 +74,16 @@ struct Ehci : Host {
     void isoc(uint32_t itd, uint32_t u) {
         const uint32_t p0 = rd(itd + 0x24u), p1 = rd(itd + 0x28u), t = rd(itd + 4u + u * 4u);
         if (!(t >> 31)) return;
-        const uint32_t n = token(p1 >> 11 & 1u, p0 >> 8 & 15u, (rd(itd + 0x24u + (t >> 12 & 7u) * 4u) & ~0xFFFu) | (t & 0xFFFu), t >> 16 & 0xFFFu);
-        wr(itd + 4u + u * 4u, (t & 0x0000FFFFu) | n << 16);
+        const uint32_t mps = p1 & 0x7FFu, mult = rd(itd + 0x2Cu) & 3u;
+        uint32_t at = (rd(itd + 0x24u + (t >> 12 & 7u) * 4u) & ~0xFFFu) | (t & 0xFFFu);
+        uint32_t left = t >> 16 & 0xFFFu, actual = 0;
+        for (uint32_t i = 0; i < mult && left; ++i) {
+            const uint32_t want = std::min(mps, left);
+            const uint32_t n = token(p1 >> 11 & 1u, p0 >> 8 & 15u, at, want);
+            at += n, left -= n, actual += n;
+            if (n < want) break;
+        }
+        wr(itd + 4u + u * 4u, (t & 0x0000FFFFu) | actual << 16);
     }
     void step() override {
         uint32_t &cmd = r(kOp), &sts = r(kOp + 4u);
@@ -218,6 +226,18 @@ void run(const char* name, bool ehci, bool ingenic) {
         UsbPipe* const iso = open(hcd, 4, is_in, 192, 256, false, true, speed);
         stream(hcd, iso, 192, true);
         close(hcd, iso);
+    }
+    if (ehci) {
+        for (uint32_t additional = 1; additional <= 2; ++additional) {
+            for (const bool is_in : {false, true}) {
+                const uint16_t mps = static_cast<uint16_t>(512u | additional << 11);
+                UsbPipe* const iso = open(hcd, 4, is_in, mps, 4096, false, true, speed);
+                const uint32_t len = 512u * (additional + 1u);
+                CHECK(!usb_pipe_submit(hcd, iso, 0, len + 1u) && iso->tail == 0);
+                stream(hcd, iso, len, true);
+                close(hcd, iso);
+            }
+        }
     }
     const uint64_t syncs = mem.syncs;
     CHECK(ingenic ? syncs != 0u : syncs == 0u);

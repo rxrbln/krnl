@@ -406,13 +406,12 @@ void ehci_pipe_queue(UsbHcd* hcd, UsbPipe* p, uint32_t n) {
         const uint32_t off = pa_buf & (kPage - 1u);
         const uint32_t mps = p->max_pkt & 0x7FFu;
         const uint32_t mult = 1u + ((p->max_pkt >> 11) & 3u);
-        const uint32_t max_len = mps * (mult <= 3u ? mult : 3u);
-        const uint32_t len = t.len <= max_len ? t.len : max_len;
 
         it->buf[0] = abi::cpu_to_le32(page0 | (static_cast<uint32_t>(p->ep_num) << 8) | (p->dev_addr & 0x7Fu));
         it->buf[1] = abi::cpu_to_le32((page0 + kPage) | (p->is_in ? (1u << 11) : 0u) | mps);
-        it->buf[2] = abi::cpu_to_le32(mult <= 3u ? mult : 3u);
-        it->trans[u] = abi::cpu_to_le32(kItdActive | (len << 16) | ((u & 3u) == 3u ? kIoc : 0u) | off);
+        // One description issues Mult maximum-packet transactions in this microframe (EHCI 1.0 §4.7.1).
+        it->buf[2] = abi::cpu_to_le32(mult);
+        it->trans[u] = abi::cpu_to_le32(kItdActive | (t.len << 16) | ((u & 3u) == 3u ? kIoc : 0u) | off);
         itd_uf(p, slot_idx) = static_cast<uint16_t>(uf);
         t.hw = slot_idx;
 

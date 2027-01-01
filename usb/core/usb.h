@@ -207,6 +207,11 @@ struct UsbPipe {
 
     uint8_t* data(uint32_t buf) const { return reinterpret_cast<uint8_t*>(buf_va + static_cast<uintptr_t>(buf) * buf_size); }
     uint64_t data_pa(uint32_t buf) const { return buf_pa + static_cast<uint64_t>(buf) * buf_size; }
+    // Most one isochronous transfer carries: the packets of a (micro)frame
+    uint32_t isoc_max() const {
+        if (speed == UsbSpeed::kSuper) return max_pkt * (max_burst + 1u);
+        return (max_pkt & 0x7FFu) * (speed == UsbSpeed::kHigh ? 1u + ((max_pkt >> 11) & 3u) : 1u);
+    }
     UsbXfer& slot(uint32_t n) const { return xfer[n & (slots - 1u)]; }
 };
 

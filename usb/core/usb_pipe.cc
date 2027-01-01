@@ -105,6 +105,7 @@ void usb_pipe_endpoint(UsbPipe* p, const UsbDevice& dev, uint8_t ep, bool is_in,
 bool usb_pipe_open(UsbHcd* hcd, UsbPipe* p) {
     if (!hcd->pipe_open || !p->slots || (p->slots & (p->slots - 1u)) || !p->bufs || !p->buf_size || p->buf_size > hcd->max_buf ||
         (p->buf_size & (p->buf_size - 1u)) || p->streams > hcd->max_streams || (p->streams && (p->is_intr || p->is_isoc))) return false;
+    if (p->is_isoc && p->speed == UsbSpeed::kHigh && (p->max_pkt >> 11 & 3u) == 3u) return false; // reserved
     p->tail = p->done = p->head = 0;
     p->xfer = static_cast<UsbXfer*>(usr::malloc(p->slots * sizeof(UsbXfer)));
     p->own_buf = !p->buf_va && !hcd->remote;
@@ -147,8 +148,8 @@ void usb_pipe_close(UsbHcd* hcd, UsbPipe* p) {
 }
 
 bool usb_pipe_submit(UsbHcd* hcd, UsbPipe* p, uint32_t buf, uint32_t len, uint32_t stream) {
-    if (p->tail - p->head >= p->slots || (buf != kNoBuf && (buf >= p->bufs || len > p->buf_size)) || stream > p->streams ||
-        (p->streams && !stream)) return false;
+    if (p->tail - p->head >= p->slots || (buf != kNoBuf && (buf >= p->bufs || len > p->buf_size)) ||
+        (p->is_isoc && len > p->isoc_max()) || stream > p->streams || (p->streams && !stream)) return false;
     p->slot(p->tail) = UsbXfer{buf, buf == kNoBuf ? 0u : len, 0u, XferState::kPending, static_cast<uint16_t>(stream)};
     if (hcd->dma_syncs && buf != kNoBuf) usb_dma_sync(hcd, reinterpret_cast<uintptr_t>(p->data(buf)), len);
     hcd->pipe_queue(hcd, p, p->tail++);
