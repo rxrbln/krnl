@@ -219,6 +219,7 @@ public:
         uint32_t ctrl_id = 0;
         uint32_t hinstance = 0;
         uint16_t win16_menu = 0, win16_system_menu = 0;
+        uint32_t win16_overlay_bitmap = 0;
         int menu_height() const { return win16_menu ? (h < 22 ? h : 22) : 0; }
         struct ScrollBar {
             int16_t min = 0, max = 100, pos = 0;
@@ -1510,6 +1511,7 @@ private:
     void win16_release_window(uint16_t hwnd);
     uint16_t win16_menu_api(Machine&, abi::x86::VmRegs&, uint16_t ord, uint32_t args);
     uint16_t win16_continue_menu(Machine&, abi::x86::VmRegs&, std::shared_ptr<Win16MenuRun>);
+    template<class Draw> void win16_draw_visible(uint32_t hwnd, int x, int y, int w, int h, Draw draw, bool clip_children = true);
     bool win16_menu_bar(Machine&, abi::x86::VmRegs&, uint16_t hwnd, bool click = false, int mx = 0, int my = 0, bool ready = false);
     int win16_choose(Machine&, const Win16Menu&, int x, int y, const std::string& title = {},
                      const std::string& message = {}, int selected = 0);

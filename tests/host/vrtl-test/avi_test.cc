@@ -102,6 +102,18 @@ int main(int argc, char** argv) {
     assert(pixel.composite(0xff000000, 0xff000000) == 0xff123456);
     assert(pixel.composite(0xffaaaaaa, 0xff000000) == 0xffaaaaaa);
 
+    // A parent repaint can have the same RGB as the last opaque frame.
+    vrtl::MovieOverlay overlay;
+    overlay.pixels.resize(2);
+    for (auto& px : overlay.pixels) {
+        px.opaque = true;
+        px.composite(0xff333333, 0xff253b34);
+        px.opaque = false;
+    }
+    overlay.invalidate(2, 1, -1, 0, 2, 1);
+    assert(overlay.pixels[0].composite(0xff253b34, 0) == 0xff253b34);
+    assert(overlay.pixels[1].composite(0xff253b34, 0) == 0xff333333);
+
     auto bad = movie();
     bad.pop_back();
     assert(!vrtl::Avi().open(std::move(bad)));

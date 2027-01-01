@@ -155,8 +155,12 @@ void Win::pump_window_events() {
         };
         if (e.type == static_cast<uint16_t>(abi::WmEvType::kClose)) {
             if (target_hwnd) push_msg({target_hwnd, kWmClose, 0, 0, now_ms, _cursor_x, _cursor_y, 0});
-            _quit_posted = true;
-            _quit_code = 0;
+            // A Win16 application can cancel WM_CLOSE. Only WM_QUIT or
+            // destruction of its main window should end the modal loops.
+            if (!_win16 || !target_hwnd) {
+                _quit_posted = true;
+                _quit_code = 0;
+            }
             return;
         }
         if (e.type == static_cast<uint16_t>(abi::WmEvType::kKey)) {
