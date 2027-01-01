@@ -1,7 +1,8 @@
-// Decodes the OBUs of an AV1 still picture and compares its planes bit by bit with raw video of another decoder
-// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// Compares every displayed AV1 picture with the raw planes from another decoder
+// Copyright (C) 2026-2027 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
-// Usage: av1_cmp picture.obu [reference.yuv | -time | -rgba out [cp tc mc full]]
+// Usage: av1_cmp clip.ivf reference.yuv
+//        av1_cmp picture.obu [reference.yuv | -time | -rgba out [cp tc mc full]]
 //        av1_cmp -sum picture.obu...: one checksum of the planes of all pictures
 // Reference: dav1d -i picture.obu -o reference.yuv
 
@@ -52,7 +53,7 @@ struct Compare {
             }
             if (!bad) continue;
             ++bad_planes;
-            std::printf("  plane %d: %zu of %d samples differ by up to %d, first at %d,%d\n", i, bad, w * h, worst, x0, y0);
+            std::printf("  frame %zu plane %d: %zu of %d samples differ by up to %d, first at %d,%d\n", frames, i, bad, w * h, worst, x0, y0);
         }
     }
 };
@@ -169,7 +170,21 @@ int main(int argc, char** argv) {
     if (*mode && !read_file(mode, ref)) return 2;
     const auto dec = std::make_unique<Decoder>();
     Compare cmp{ref};
-    const bool complete = dec->decode(d.data(), d.size(), [&](const Picture& p) { if (*mode) cmp(p); });
+    const auto show = [&](const Picture& p) { if (*mode) cmp(p); };
+    bool complete = true;
+    if (d.size() >= 4 && !std::memcmp(d.data(), "DKIF", 4)) {
+        media::IvfDemuxer demux;
+        if (!demux.open(d.data(), d.size()) || demux.streams()[0].codec != media::CodecId::Av1) return 2;
+        media::Packet pkt;
+        while (demux.read_packet(pkt)) {
+            if (!dec->decode(pkt.data.data(), pkt.data.size(), show)) {
+                complete = false;
+                break;
+            }
+        }
+    } else {
+        complete = dec->decode(d.data(), d.size(), show);
+    }
     const bool ok = complete && (!*mode || (cmp.frames && !cmp.missing && !cmp.bad_planes && cmp.pos == ref.size()));
     std::printf("%s %s %s%s\n", ok ? "OK" : "FAIL", argv[1], features(*dec).c_str(), complete ? "" : " (not decoded)");
     return ok ? 0 : 1;
