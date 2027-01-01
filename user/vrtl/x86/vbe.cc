@@ -248,13 +248,16 @@ void Vbe::render(const uint32_t (&colors)[256], Picture& p, uint64_t dirty_bands
             }
             default: {
                 uint32_t x = 0;
-                for (; x + 2u <= w; x += 2u) {
-                    uint64_t pair = 0;
-                    memcpy(&pair, from + size_t{x} * 4u, 8u);
-                    pair &= 0x00FFFFFF00FFFFFFull;
-                    memcpy(to + x, &pair, 8u);
+                for (; x + 4u <= w; x += 4u) {
+                    uint64_t p0 = 0, p1 = 0;
+                    memcpy(&p0, from + size_t{x} * 4u, 8u);
+                    memcpy(&p1, from + size_t{x + 2u} * 4u, 8u);
+                    p0 &= 0x00FFFFFF00FFFFFFull;
+                    p1 &= 0x00FFFFFF00FFFFFFull;
+                    memcpy(to + x, &p0, 8u);
+                    memcpy(to + x + 2u, &p1, 8u);
                 }
-                if (x < w) {
+                for (; x < w; ++x) {
                     uint32_t px = 0;
                     memcpy(&px, from + size_t{x} * 4u, 4u);
                     to[x] = px & 0xFFFFFFu;

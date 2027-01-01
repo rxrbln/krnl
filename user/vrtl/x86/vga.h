@@ -79,7 +79,7 @@ public:
     void set_fonts(uint8_t v) { _seq[hw::kVgaSeqFont] = v, ++_dirty_gen, ++_reg_gen; }
     uint8_t crtc(uint32_t reg) const { return reg < hw::kVgaCrtcRegs ? _crtc[reg] : 0u; }
     uint8_t attr(uint32_t reg) const { return reg < hw::kVgaAttrRegs ? _attr[reg] : 0u; }
-    uint8_t (&dac(uint32_t i))[3] { return ++_dirty_gen, ++_reg_gen, _dac_dirty = true, _dac[i & 0xFFu]; }
+    uint8_t (&dac(uint32_t i))[3] { return ++_dirty_gen, ++_reg_gen, mark_dac_dirty(), _dac[i & 0xFFu]; }
     void set_dac_bits(uint32_t bits); // 6 or 8 for each color
     uint32_t dac_bits() const { return _dac_bits; }
     void set_glyph(uint32_t table, uint32_t c, uint32_t y, uint8_t v) {
@@ -154,7 +154,7 @@ public:
         f(_seq, sizeof(_seq)), f(_crtc, sizeof(_crtc)), f(_gc, sizeof(_gc)), f(_attr, sizeof(_attr)), f(_dac, sizeof(_dac));
         for (uint8_t* r : {&_seq_index, &_crtc_index, &_gc_index, &_attr_index, &_misc, &_dac_mask, &_dac_read, &_dac_write, &_dac_part}) f(r, sizeof(*r));
         _dac_part %= 3u;
-        ++_dirty_gen, ++_reg_gen, _dac_dirty = true;
+        ++_dirty_gen, ++_reg_gen, mark_dac_dirty();
         sync_latch();
         update_direct();
         update_beam();
@@ -212,8 +212,10 @@ private:
         if (p0 <= p1) _planar_dirty_pages |= ((~0ull >> (63u - (p1 - p0))) << p0);
         else _planar_dirty_pages |= (~0ull << p0) | (~0ull >> (63u - p1));
     }
+    void mark_dac_dirty() { _dac_dirty = true, _dac_hash_dirty = true; }
     mutable uint32_t _dac_rgb[256]{};
-    mutable bool _dac_dirty = true;
+    mutable uint64_t _dac_hash = 0;
+    mutable bool _dac_dirty = true, _dac_hash_dirty = true;
     Direct _direct{};
     Beam _beam{};
     mutable uint32_t _latched_start = 0;

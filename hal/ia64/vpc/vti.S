@@ -428,16 +428,16 @@ ia64_vti_enter:
     st8 [r28] = r20
     ;;
 
-    /* Load guest shadow rr[0..7] into hardware rr[0..7] (srlz.d per RR avoids DV hazard). */
+    /* Load guest shadow rr[0..7] into hardware rr[0..7]; single srlz.d after all 8 distinct RRs. */
     .irp idx, 0,1,2,3,4,5,6,7
     ld8 r24 = [r21], 8
     ;;
     mov rr[r22] = r24
     add r22 = r22, r23
     ;;
+    .endr
     srlz.d
     ;;
-    .endr
 
     /* Load guest shadow cr.pta (hardware shadow VHPT, or 0 if disabled). */
     adds r21 = GS_SHADOW_PTA, r20
@@ -922,9 +922,9 @@ ia64_vti_exit_phys:
     mov rr[r22] = r24
     add r22 = r22, r23
     ;;
+    .endr
     srlz.d
     ;;
-    .endr
     adds r21 = HS_PTA, r15
     ;;
     ld8 r24 = [r21]

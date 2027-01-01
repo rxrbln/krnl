@@ -64,6 +64,7 @@ struct VirtLapic {
     uint32_t irr[kWords]{};
     uint32_t isr[kWords]{};
     uint32_t tmr[kWords]{};
+    uint8_t irr_mask = 0;
     uint32_t icr_lo = 0;
     uint32_t icr_hi = 0;
     uint32_t timer_init = 0;
@@ -106,6 +107,7 @@ struct VirtLapic {
             __atomic_store_n(&tmr[i], 0u, __ATOMIC_RELAXED);
             isr[i] = 0u;
         }
+        __atomic_store_n(&irr_mask, uint8_t{0}, __ATOMIC_RELAXED);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         tpr = esr = icr_hi = icr_lo = timer_init = timer_div = 0u;
         __atomic_store_n(&esr_pending, 0u, __ATOMIC_RELAXED);
@@ -147,6 +149,16 @@ struct VirtLapic {
         }
     }
 
+    int32_t highest_irr() const {
+        const uint8_t mask = __atomic_load_n(&irr_mask, __ATOMIC_RELAXED);
+        if (__builtin_expect(mask == 0u, 1)) return -1;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        for (int32_t i = kWords; i-- > 0;)
+            if ((mask & (1u << i)) != 0u)
+                if (const uint32_t w = __atomic_load_n(&irr[i], __ATOMIC_RELAXED)) return i * 32 + 31 - __builtin_clz(w);
+        return -1;
+    }
+
     static int32_t highest_atomic(const uint32_t (&bits)[kWords]) {
         uint32_t any = 0;
         for (uint32_t i = 0; i < kWords; ++i) any |= __atomic_load_n(&bits[i], __ATOMIC_RELAXED);
@@ -174,10 +186,13 @@ struct VirtLapic {
             __atomic_or_fetch(&esr_pending, 1u << 6, __ATOMIC_RELAXED);
             return false;
         }
+        const uint32_t word = vec / 32u;
         const uint32_t bit = 1u << (vec % 32u);
-        if (level) __atomic_or_fetch(&tmr[vec / 32u], bit, __ATOMIC_RELEASE);
-        else __atomic_and_fetch(&tmr[vec / 32u], ~bit, __ATOMIC_RELEASE);
-        return (__atomic_fetch_or(&irr[vec / 32u], bit, __ATOMIC_SEQ_CST) & bit) == 0u;
+        if (level) __atomic_or_fetch(&tmr[word], bit, __ATOMIC_RELEASE);
+        else __atomic_and_fetch(&tmr[word], ~bit, __ATOMIC_RELEASE);
+        const bool fresh = (__atomic_fetch_or(&irr[word], bit, __ATOMIC_SEQ_CST) & bit) == 0u;
+        __atomic_or_fetch(&irr_mask, static_cast<uint8_t>(1u << word), __ATOMIC_RELEASE);
+        return fresh;
     }
 
     bool accepts(uint32_t dest, bool logical) const {
@@ -192,14 +207,14 @@ struct VirtLapic {
 
     int32_t pending_vector() const {
         if (!enabled()) return -1;
-        const int32_t vec = highest_atomic(irr);
+        const int32_t vec = highest_irr();
         return (vec >= 0 && (static_cast<uint32_t>(vec) >> 4) > (priority() >> 4)) ? vec : -1;
     }
 
     // Class of highest IRR vector currently masked solely by TPR (above highest ISR), for VMX TPR_THRESHOLD.
     uint32_t tpr_threshold() const {
         if (!enabled()) return 0u;
-        const int32_t vec = highest_atomic(irr);
+        const int32_t vec = highest_irr();
         if (vec < 0) return 0u;
         const uint32_t vclass = static_cast<uint32_t>(vec) >> 4;
         const int32_t serving = highest_local(isr);
@@ -209,9 +224,15 @@ struct VirtLapic {
 
     void ack_vector(uint32_t vec) {
         if (vec < 16u || vec >= 256u) return;
+        const uint32_t word = vec / 32u;
         const uint32_t bit = 1u << (vec % 32u);
-        __atomic_and_fetch(&irr[vec / 32u], ~bit, __ATOMIC_ACQ_REL);
-        isr[vec / 32u] |= bit;
+        const uint32_t rem = __atomic_and_fetch(&irr[word], ~bit, __ATOMIC_ACQ_REL);
+        if (rem == 0u) {
+            __atomic_and_fetch(&irr_mask, static_cast<uint8_t>(~(1u << word)), __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&irr[word], __ATOMIC_SEQ_CST) != 0u)
+                __atomic_or_fetch(&irr_mask, static_cast<uint8_t>(1u << word), __ATOMIC_RELEASE);
+        }
+        isr[word] |= bit;
     }
 
     int32_t eoi_level_vec = -1;
@@ -700,6 +721,7 @@ inline bool vm_out_port_batchable(uint32_t port, uint8_t size) {
     if ((port == 0x3C4u || port == 0x3CEu) && size == 1u) return true; // VGA Seq idx / GC idx only
     if (port == 0x388u || port == 0x389u || port == 0x228u || port == 0x229u) return true; // OPL2/3
     if (port >= 0x220u && port <= 0x223u) return true; // SB Pro OPL
+    if (port == 0x80u || port == 0xEDu) return true; // ISA I/O delay ports (no-op)
     return false;
 }
 

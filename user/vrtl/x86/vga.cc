@@ -288,7 +288,7 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
     case kVgaStatus:
         if (in) v = status(now), _attr_data = false;
         return;
-    case kVgaDacMask: return in ? void(v = _dac_mask) : _dac_mask != v ? void((_dac_mask = v, ++_dirty_gen, ++_reg_gen, _dac_dirty = true)) : void();
+    case kVgaDacMask: return in ? void(v = _dac_mask) : _dac_mask != v ? void((_dac_mask = v, ++_dirty_gen, ++_reg_gen, mark_dac_dirty())) : void();
     case kVgaDacRead:
         if (!in) _dac_read = v, _dac_part = 0, _dac_state = 0;
         else v = _dac_state;
@@ -304,7 +304,7 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
             v = part;
         } else {
             const uint8_t next = _dac_bits == 8 ? v : v & 0x3Fu;
-            if (part != next) part = next, ++_dirty_gen, ++_reg_gen, _dac_dirty = true;
+            if (part != next) part = next, ++_dirty_gen, ++_reg_gen, mark_dac_dirty();
         }
         if (++_dac_part == 3) _dac_part = 0, ++index;
         return;
@@ -344,7 +344,7 @@ void Vga::write_dac_bulk(const uint8_t* src, uint32_t count) {
     }
     _dac_write = idx;
     _dac_part = part;
-    if (changed) ++_dirty_gen, ++_reg_gen, _dac_dirty = true;
+    if (changed) ++_dirty_gen, ++_reg_gen, mark_dac_dirty();
 }
 
 } // namespace vrtl

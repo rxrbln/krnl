@@ -1681,28 +1681,30 @@ void Lowering::analyze() {
     _folded_join.assign(nblocks, 0);
 
     // Normal-path flag liveness (excluding cold retry exits) for diamond if-conversion.
-    std::vector<uint8_t> in_norm(nblocks, 0);
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (size_t bi = nblocks; bi-- > 0;) {
-            const JitBlock& b = _region.blocks[bi];
-            const Flow fl = region_flow(_region.insns[b.first + b.count - 1u].in);
-            uint8_t live = 0;
-            if (fl == Flow::kLeave) {
-                live = b.taken >= 0 ? in_norm[static_cast<size_t>(b.taken)] : kAllFlags;
-            } else {
-                if (fl == Flow::kBranch || fl == Flow::kJump) live |= b.taken < 0 ? kAllFlags : in_norm[static_cast<size_t>(b.taken)];
-                if (fl == Flow::kBranch || fl == Flow::kPlain) live |= b.next < 0 ? kAllFlags : in_norm[static_cast<size_t>(b.next)];
+    if (!_fast_tier) {
+        std::vector<uint8_t> in_norm(nblocks, 0);
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (size_t bi = nblocks; bi-- > 0;) {
+                const JitBlock& b = _region.blocks[bi];
+                const Flow fl = region_flow(_region.insns[b.first + b.count - 1u].in);
+                uint8_t live = 0;
+                if (fl == Flow::kLeave) {
+                    live = b.taken >= 0 ? in_norm[static_cast<size_t>(b.taken)] : kAllFlags;
+                } else {
+                    if (fl == Flow::kBranch || fl == Flow::kJump) live |= b.taken < 0 ? kAllFlags : in_norm[static_cast<size_t>(b.taken)];
+                    if (fl == Flow::kBranch || fl == Flow::kPlain) live |= b.next < 0 ? kAllFlags : in_norm[static_cast<size_t>(b.next)];
+                }
+                for (uint32_t k = b.first + b.count; k-- > b.first;) {
+                    const Info& inf = info[k];
+                    if (inf.calls_step) live = kAllFlags;
+                    else live = static_cast<uint8_t>((live & ~inf.writes) | inf.reads);
+                }
+                if (live != in_norm[bi]) in_norm[bi] = live, changed = true;
             }
-            for (uint32_t k = b.first + b.count; k-- > b.first;) {
-                const Info& inf = info[k];
-                if (inf.calls_step) live = kAllFlags;
-                else live = static_cast<uint8_t>((live & ~inf.writes) | inf.reads);
-            }
-            if (live != in_norm[bi]) in_norm[bi] = live, changed = true;
         }
+        _block_in_live_normal = std::move(in_norm);
     }
-    _block_in_live_normal = std::move(in_norm);
 
     // Forward fixed-point reaching-FlagOp analysis across region blocks so join blocks
     // whose predecessors all agree on the same FlagOp skip the dynamic dispatch ladder.
@@ -2585,13 +2587,18 @@ uint8_t* CodeArena::peek_rx(size_t est, size_t align) {
         exhausted = true;
         return nullptr;
     }
-    // Hint within +-512 MiB of .text on x86-64 so helper calls patch as direct rel32 without PLT/GOT.
+    // Hint near .text on x86-64 (+-512 MiB) and AArch64 (+-96 MiB) so helper calls patch directly without PLT/GOT.
     void* map_hint = nullptr;
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
     {
         const uintptr_t anchor = reinterpret_cast<uintptr_t>(&JitCalls::load);
+#if defined(__aarch64__)
+        const uintptr_t lo = (anchor + (16ull << 20)) & ~uintptr_t{65535u};
+        const uintptr_t hi = anchor + (96ull << 20);
+#else
         const uintptr_t lo = (anchor + (64ull << 20)) & ~uintptr_t{65535u};
         const uintptr_t hi = anchor + (512ull << 20);
+#endif
         const uintptr_t step = (sz + 65535u) & ~size_t{65535u};
         static uintptr_t next_hint = 0;
         uintptr_t cur = __atomic_load_n(&next_hint, __ATOMIC_RELAXED);
@@ -2756,7 +2763,7 @@ struct PatchExitSpec {
     uint32_t func_idx = 0;
 };
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
 static constexpr size_t kColdStubStride = 80;
 
 static void emit_cold_exit_stub(uint8_t* dst, uint64_t target_rip, bool mode64, const Region* owner) {
@@ -2767,6 +2774,7 @@ static void emit_cold_exit_stub(uint8_t* dst, uint64_t target_rip, bool mode64, 
     static_assert(offsetof(JitState, budget) < 0x7FFFFFFFu);
     static_assert(offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rip) < 0x7FFFFFFFu);
     static_assert(offsetof(JitState, region) < 0x7FFFFFFFu);
+#if defined(__x86_64__)
     uint8_t* p = dst;
     auto put32 = [&](uint32_t v) { memcpy(p, &v, 4); p += 4; };
     auto put64 = [&](uint64_t v) { memcpy(p, &v, 8); p += 8; };
@@ -2793,6 +2801,39 @@ static void emit_cold_exit_stub(uint8_t* dst, uint64_t target_rip, bool mode64, 
     *p++ = 0x48; *p++ = 0x89; *p++ = 0x87; put32(static_cast<uint32_t>(offsetof(JitState, region)));
     // retq
     *p++ = 0xC3;
+#elif defined(__aarch64__)
+    constexpr uint32_t budget_off = static_cast<uint32_t>(offsetof(JitState, budget));
+    constexpr uint32_t rip_off = static_cast<uint32_t>(offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rip));
+    constexpr uint32_t region_off = static_cast<uint32_t>(offsetof(JitState, region));
+    static_assert((budget_off & 3u) == 0 && (budget_off >> 2) < 4096u);
+    static_assert((rip_off & 7u) == 0 && (rip_off >> 3) < 4096u);
+    static_assert((region_off & 7u) == 0 && (region_off >> 3) < 4096u);
+    uint8_t* p = dst;
+    auto put = [&](uint32_t insn) { memcpy(p, &insn, 4); p += 4; };
+    auto str32 = [&](uint32_t rt, uint32_t off) { put(0xB9000000u | ((off >> 2) << 10) | rt); };
+    auto str64 = [&](uint32_t rt, uint32_t off) { put(0xF9000000u | ((off >> 3) << 10) | rt); };
+    auto mov_imm64 = [&](uint32_t rd, uint64_t val) {
+        put(0xD2800000u | (static_cast<uint32_t>(val & 0xFFFFu) << 5) | rd); // movz xd, #imm0
+        for (uint32_t hw = 1; hw < 4; ++hw) {
+            const uint32_t part = static_cast<uint32_t>((val >> (hw * 16u)) & 0xFFFFu);
+            if (part) put(0xF2800000u | (hw << 21) | (part << 5) | rd); // movk xd, #part, lsl #(hw*16)
+        }
+    };
+    // Spill pinned CC_JIT guest GPRs: x4/w4=RSP(56), x5/w5=RAX(0), x6/w6=RCX(16), x7/w7=RDX(24)
+    if (mode64) {
+        str64(4, 56); str64(5, 0); str64(6, 16); str64(7, 24);
+    } else {
+        str32(4, 56); str32(5, 0); str32(6, 16); str32(7, 24);
+    }
+    str32(3, budget_off); // str w3, [x0, #budget]
+    const uint64_t rip_val = mode64 ? target_rip : static_cast<uint32_t>(target_rip);
+    mov_imm64(9, rip_val);
+    if (mode64) str64(9, rip_off);
+    else str32(9, rip_off);
+    mov_imm64(9, reinterpret_cast<uintptr_t>(owner));
+    str64(9, region_off);
+    put(0xD65F03C0u); // ret
+#endif
 }
 #endif
 
@@ -2837,7 +2878,7 @@ static ArenaLoad load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<
     }
     const u32 plt_base = static_cast<u32>(alignUp(o.text.n, 16));
     const u64 est_plt_end = ext_fns.n ? static_cast<u64>(plt_base) + static_cast<u64>(ext_fns.n) * (plt_ent ? plt_ent : 16u) : o.text.n;
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
     const u64 est_stub_base = alignUp(est_plt_end, 16);
     const u64 est_text = npatch ? est_stub_base + static_cast<u64>(npatch) * kColdStubStride : est_plt_end;
 #else
@@ -2848,14 +2889,17 @@ static ArenaLoad load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<
     uint8_t* const rx_peek = arena.peek_rx(static_cast<size_t>(est_total), 16);
     if (!rx_peek) return ArenaLoad::kFallback;
     bool has_direct = npatch > 0;
-    if ((ext_fns.n || npatch) && (t.elfMachine == EM_X86_64 || t.elfMachine == EM_386) && o.text.n < (1u << 29)) {
+    const bool direct_arch = t.elfMachine == EM_X86_64 || t.elfMachine == EM_386 || t.elfMachine == EM_AARCH64;
+    const u32 direct_text_lim = t.elfMachine == EM_AARCH64 ? (1u << 25) : (1u << 29);
+    if ((ext_fns.n || npatch) && direct_arch && o.text.n < direct_text_lim) {
         direct_ext.assign(o.funcs.n, nullptr);
         u32 keep = 0;
+        const int64_t reach = t.elfMachine == EM_AARCH64 ? ((1ll << 27) - (1ll << 25)) : (1ll << 30);
         for (u32 k = 0; k < ext_fns.n; ++k) {
             const u32 sym = ext_fns[k];
             void* const addr = ext_addrs[k];
             const int64_t dist = static_cast<int64_t>(reinterpret_cast<uintptr_t>(addr)) - static_cast<int64_t>(reinterpret_cast<uintptr_t>(rx_peek));
-            const bool in_range = t.elfMachine == EM_386 || (dist >= -(1ll << 30) && dist <= (1ll << 30));
+            const bool in_range = t.elfMachine == EM_386 || (dist >= -reach && dist <= reach);
             if (!needs_plt[sym] && in_range) {
                 direct_ext[sym] = addr;
                 fn_slot[sym] = -1;
@@ -2869,10 +2913,12 @@ static ArenaLoad load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<
         }
         ext_fns.n = keep;
         ext_addrs.n = keep;
+    } else if (npatch) {
+        direct_ext.assign(o.funcs.n, nullptr);
     }
     if (ext_fns.n && !plt_ent) return ArenaLoad::kFallback;
     const u64 plt_end = ext_fns.n ? static_cast<u64>(plt_base) + static_cast<u64>(ext_fns.n) * plt_ent : o.text.n;
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
     const u64 stub_base = alignUp(plt_end, 16);
     const u64 text_sz = npatch ? stub_base + static_cast<u64>(npatch) * kColdStubStride : plt_end;
 #else
@@ -2892,7 +2938,7 @@ static ArenaLoad load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<
         for (u32 s = 0; s < o.funcs.n; ++s)
             if (fn_slot[s] >= 0) o.funcs[s].off = plt_base + static_cast<u32>(fn_slot[s]) * plt_ent;
     }
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
     if (npatch) {
         for (size_t k = 0; k < npatch; ++k) {
             const uint32_t fi = (*patch_exits)[k].func_idx;
@@ -2926,17 +2972,22 @@ static ArenaLoad load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<
         }
     }
     if (o.text.n) memcpy(rw_mem, o.text.p, o.text.n);
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
     if (npatch) {
         for (size_t k = 0; k < npatch; ++k) {
             const PatchExitSpec& pe = (*patch_exits)[k];
             uint8_t* const rw_stub = rw_mem + stub_base + k * kColdStubStride;
+#if defined(__x86_64__)
             memset(rw_stub, 0xCC, kColdStubStride);
+#else
+            memset(rw_stub, 0, kColdStubStride);
+#endif
             emit_cold_exit_stub(rw_stub, pe.target_rip, shape.mode == 8, owner);
         }
         if (rw_mem != rx_mem && out_patch_links) {
             for (const Reloc& rel : o.relocs) {
                 if (rel.skind != RS_FUNC || rel.sym >= patch_fn_idx.size() || patch_fn_idx[rel.sym] < 0) continue;
+#if defined(__x86_64__)
                 if (rel.off >= 1u && rel.off + 4u <= o.text.n && o.text[rel.off - 1u] == 0xE9) {
                     const size_t k = static_cast<size_t>(patch_fn_idx[rel.sym]);
                     const uint32_t code_off = rel.off - 1u;
@@ -2950,6 +3001,24 @@ static ArenaLoad load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<
                         false,
                     });
                 }
+#elif defined(__aarch64__)
+                if (rel.off + 4u <= o.text.n) {
+                    uint32_t insn = 0;
+                    memcpy(&insn, o.text.p + rel.off, 4);
+                    if ((insn & 0xFC000000u) == 0x14000000u) {
+                        const size_t k = static_cast<size_t>(patch_fn_idx[rel.sym]);
+                        out_patch_links->push_back(PatchLink{
+                            rw_mem + rel.off,
+                            rx_mem + rel.off,
+                            rx_mem + stub_base + k * kColdStubStride,
+                            (*patch_exits)[k].target_va,
+                            region_base,
+                            shape,
+                            false,
+                        });
+                    }
+                }
+#endif
             }
         }
     }
@@ -2963,6 +3032,34 @@ static ArenaLoad load_in_arena(CodeArena& arena, Obj& o, Target& t, const ::Vec<
         for (u64 k = 0; k < text_sz; k += 32)
             __asm__ volatile("fc.i %0" ::"r"(rx_mem + k) : "memory");
         __asm__ volatile(";;\n\tsync.i\n\t;;\n\tsrlz.i\n\t;;" ::: "memory");
+#elif defined(__aarch64__)
+        static const uint64_t ctr = []() {
+            uint64_t v = 0;
+            __asm__ volatile("mrs %0, ctr_el0" : "=r"(v));
+            return v;
+        }();
+        const uintptr_t dline = uintptr_t{4} << ((ctr >> 16) & 0xFu);
+        const uintptr_t iline = uintptr_t{4} << (ctr & 0xFu);
+        const bool need_dc = ((ctr >> 28) & 1u) == 0;
+        const bool need_ic = ((ctr >> 29) & 1u) == 0;
+        if (need_dc) { // !IDC: clean D-cache on RW alias to PoU
+            const uintptr_t start = reinterpret_cast<uintptr_t>(rw_mem) & ~(dline - 1u);
+            const uintptr_t end = reinterpret_cast<uintptr_t>(rw_mem + text_sz);
+            for (uintptr_t p = start; p < end; p += dline)
+                __asm__ volatile("dc cvau, %0" ::"r"(p) : "memory");
+        }
+        __asm__ volatile("dsb ish" ::: "memory");
+        if (need_ic) { // !DIC: invalidate I-cache on RX alias to PoU
+            const uintptr_t start = reinterpret_cast<uintptr_t>(rx_mem) & ~(iline - 1u);
+            const uintptr_t end = reinterpret_cast<uintptr_t>(rx_mem + text_sz);
+            for (uintptr_t p = start; p < end; p += iline)
+                __asm__ volatile("ic ivau, %0" ::"r"(p) : "memory");
+            __asm__ volatile("dsb ish" ::: "memory");
+        }
+        __asm__ volatile("isb" ::: "memory");
+#elif defined(__riscv)
+        // RISC-V sys_riscv_flush_icache issues a global/hart-wide fence.i; flush once on RX.
+        __builtin___clear_cache(reinterpret_cast<char*>(rx_mem), reinterpret_cast<char*>(rx_mem + text_sz));
 #else
         if (rw_mem != rx_mem) __builtin___clear_cache(reinterpret_cast<char*>(rw_mem), reinterpret_cast<char*>(rw_mem + text_sz));
         __builtin___clear_cache(reinterpret_cast<char*>(rx_mem), reinterpret_cast<char*>(rx_mem + text_sz));
@@ -3005,7 +3102,7 @@ bool compile(Region& r, int opt_level, CodeArena* arena, Jit* jit, CompileCache*
     m.wordBits = t->wordBits();
     m.ptrBits = t->ptrBits();
     m.cc = t->cc;
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
     constexpr bool kUseCCJit = true;
 #else
     constexpr bool kUseCCJit = false;

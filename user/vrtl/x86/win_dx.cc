@@ -46,11 +46,7 @@ constexpr uint32_t kDsbPlayLooping = 0x00000001u;
 constexpr uint32_t kDsbStatusPlay  = 0x00000001u;
 constexpr uint32_t kDsbStatusLoop  = 0x00000004u;
 
-uint64_t monotonic_ns() {
-    timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ull + static_cast<uint64_t>(ts.tv_nsec);
-}
+uint64_t monotonic_ns() { return now_ns(); }
 
 // Convert millibels (-10000..0) to linear gain (0..256) using a fast piecewise approximation (~6 dB = 0.5x).
 uint32_t mb_to_gain256(int32_t mb) {

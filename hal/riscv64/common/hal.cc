@@ -1130,10 +1130,17 @@ bool vcpu_set_regs_op(hal::Vcpu& v, const abi::VmRegs& in) {
     return true;
 }
 
-// Guests have no vector unit yet: sstatus.VS stays off while they run.
+bool vcpu_mmio_write_info_op(hal::Vcpu& v, uint64_t* value, uint8_t* size, bool advance) {
+    return g_hyp.mmio_write_info(hyp_vcpu(v), value, size, advance);
+}
+
+// Guests have no vector unit yet: sstatus.VS stays off while they run, so host vector regs remain intact.
 bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
     Cpu& me = this_cpu();
-    ctx_store(me.ctx);
+    if (me.ctx) {
+        fpu_save(me.ctx->fpu);
+        me.ctx->fpu_valid = 1;
+    }
     const uint64_t sstatus = KRNL_CSR_READ("sstatus");
     KRNL_CSR_WRITE("sstatus", sstatus & ~(vs_mask() | kSstatusSie));
     fpu_restore(hyp_vcpu(v).fpu);
@@ -1142,7 +1149,7 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
     __atomic_store_n(&me.guest, last, __ATOMIC_RELEASE);
     fpu_save(hyp_vcpu(v).fpu);
     KRNL_CSR_WRITE("sstatus", sstatus);
-    ctx_load(me.ctx);
+    if (me.ctx) fpu_restore(me.ctx->fpu_valid ? me.ctx->fpu : g_zero_fpu);
     return true;
 }
 
@@ -1728,6 +1735,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .vcpu_get_regs = vcpu_get_regs_op,
         .vcpu_set_regs = vcpu_set_regs_op,
         .vcpu_run = vcpu_run_op,
+        .vcpu_mmio_write_info = vcpu_mmio_write_info_op,
     };
 
     hal::BootInfo boot{

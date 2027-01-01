@@ -277,19 +277,22 @@ bool VirtioNet::transmit(Lane& lane, Chain& chain, TxBatch& local_tx, std::vecto
                 q.put(_vm, chain.head(), 0);
                 continue;
             }
-            const size_t base = scratch.data.size(), need = base + bytes;
-            reserve_buf(scratch.data, need);
-            scratch.data.resize(need);
-            chain.read(hdr, scratch.data.data() + base, bytes);
-            const uint32_t target = Nat::hash(scratch.data.data() + base, bytes) % _lane_count;
+            // Peek only the packet header (<= 78 bytes) to compute flow hash without double-copying the full payload.
+            uint8_t hdr_peek[78];
+            const size_t peek_len = bytes < sizeof(hdr_peek) ? bytes : sizeof(hdr_peek);
+            chain.read(hdr, hdr_peek, peek_len);
+            const uint32_t target = Nat::hash(hdr_peek, peek_len) % _lane_count;
             if (target == lane.index) {
                 const size_t lbase = local_tx.data.size(), lneed = lbase + bytes;
                 reserve_buf(local_tx.data, lneed);
                 local_tx.data.resize(lneed);
-                memcpy(local_tx.data.data() + lbase, scratch.data.data() + base, bytes);
+                chain.read(hdr, local_tx.data.data() + lbase, bytes);
                 local_frames.push_back({nullptr, static_cast<uint32_t>(lbase), static_cast<uint32_t>(bytes), nhdr});
-                scratch.data.resize(base);
             } else {
+                const size_t base = scratch.data.size(), need = base + bytes;
+                reserve_buf(scratch.data, need);
+                scratch.data.resize(need);
+                chain.read(hdr, scratch.data.data() + base, bytes);
                 lane.remote_scratch[target].push_back({static_cast<uint32_t>(base), static_cast<uint32_t>(bytes), nhdr});
                 has_remote = true;
             }

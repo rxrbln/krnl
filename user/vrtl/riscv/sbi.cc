@@ -58,9 +58,19 @@ void Hart::sbi(abi::VmRun& r) {
         if (function == 0) each_hart(r.a[0], r.a[1], [](Hart& h) { h.send_soft(); });
         else error = kErrNotSupported;
         break;
-    case kExtRfence: // each of them is all of it: the hart forgets every translation and instruction
-        if (function > kRfenceLast) error = kErrNotSupported;
-        else each_hart(r.a[0], r.a[1], [this](Hart& h) { h.fence(*this); });
+    case kExtRfence: // kick all target harts in parallel, then wait for all to acknowledge
+        if (function > kRfenceLast) {
+            error = kErrNotSupported;
+        } else {
+            struct Pending { Hart* h; uint32_t want; };
+            Pending targets[64];
+            uint32_t nt = 0;
+            each_hart(r.a[0], r.a[1], [&](Hart& h) {
+                if (nt < 64u) targets[nt++] = {&h, h.begin_fence(*this)};
+                else h.fence(*this);
+            });
+            for (uint32_t i = 0; i < nt; ++i) targets[i].h->wait_fence(targets[i].want, *this);
+        }
         break;
     case kExtHsm:
         if (function == kHsmStart) {

@@ -1334,11 +1334,13 @@ public:
         run.gr[5] = v.guest.r[15];
         run.gr[6] = v.guest.r[28];
         run.gr[7] = v.guest.r[29];
-        run.pal_args[0] = v.guest.r[28];
-        run.pal_args[1] = v.guest.r[29];
-        run.pal_args[2] = v.guest.r[30];
-        run.pal_args[3] = v.guest.r[31];
-        for (uint8_t i = 0; i < 8u; ++i) run.in_args[i] = read_gr(v, static_cast<uint8_t>(32u + i));
+        if (run.exit.reason == abi::kVmExitVmmcall) {
+            run.pal_args[0] = v.guest.r[28];
+            run.pal_args[1] = v.guest.r[29];
+            run.pal_args[2] = v.guest.r[30];
+            run.pal_args[3] = v.guest.r[31];
+            for (uint8_t i = 0; i < 8u; ++i) run.in_args[i] = read_gr(v, static_cast<uint8_t>(32u + i));
+        }
         run.iip = v.guest.iip;
         run.ipsr = v.vpd->vpsr;
         run.itm = v.vpd->vcr[kCrItm];
@@ -2106,7 +2108,8 @@ private:
             const uint8_t ps = Vtlb::clamp_ps(vpd.vcr[kCrItir]);
             const uint64_t srr = v.guest.shadow_rr[(va >> 61) & 7u];
             v.vtlb.insert_tc(is_inst, va, vpd.vcr[kCrItir], read_gr(v, dec.r2), rid);
-            if (ps <= 12u) {
+            const uint8_t rr_ps = static_cast<uint8_t>((srr >> kRrPsShift) & 0x3Fu);
+            if (ps <= rr_ps) {
                 shadow_vhpt_invalidate_page(v, va, srr);
                 if (ops_.tlb_purge_page) ops_.tlb_purge_page(va & ~0xFFFULL, 12u, srr);
             } else {

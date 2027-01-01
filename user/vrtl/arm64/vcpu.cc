@@ -68,29 +68,37 @@ void Vcpu::work() {
     abi::VmRun r{};
     const uint64_t hz = _vm.caps().counter_hz;
     constexpr uint64_t kSecond = 1'000'000'000;
+    uint32_t prev_signals = ~0u;
     while (!_machine.stopped()) {
-        const uint64_t now = running() ? count() : 0;
-        if (running()) set_timer(now);
         const uint32_t seen = __atomic_load_n(&_signals, __ATOMIC_SEQ_CST);
-        take_signals(r);
-        if (!running()) {
+        if (__builtin_expect(seen != prev_signals, 0)) {
+            take_signals(r);
+            prev_signals = seen;
+        }
+        if (!__atomic_load_n(&_running, __ATOMIC_ACQUIRE)) {
             wait(seen, kNever);
             continue;
         }
-        // Until the physical timer, if it is still to come; split so that no part overflows. The kernel holds the
-        // call while the guest waits for an interrupt.
-        const uint64_t at = (_physical_control & (kTimerEnable | kTimerMask)) == kTimerEnable && !_physical_high ? _physical_at : kNever;
-        const uint64_t left = at > now ? at - now : 0;
-        const uint64_t ns = at == kNever || left / hz >= kNever / kSecond ? kNever : left / hz * kSecond + left % hz * kSecond / hz;
-        constexpr uint64_t kMostUs = 1'000'000;
-        r.limit_us = ns == kNever ? 0 : static_cast<uint32_t>(ns / 1000u >= kMostUs ? kMostUs : ns / 1000u + 1u);
+        const bool timer_armed = (_physical_control & (kTimerEnable | kTimerMask)) == kTimerEnable;
+        if (timer_armed) {
+            const uint64_t now = count();
+            set_timer(now);
+            const uint64_t at = !_physical_high ? _physical_at : kNever;
+            const uint64_t left = at > now ? at - now : 0;
+            const uint64_t ns = at == kNever || left / hz >= kNever / kSecond ? kNever : left / hz * kSecond + left % hz * kSecond / hz;
+            constexpr uint64_t kMostUs = 1'000'000;
+            r.limit_us = ns == kNever ? 0 : static_cast<uint32_t>(ns / 1000u >= kMostUs ? kMostUs : ns / 1000u + 1u);
+        } else {
+            if (_physical_high) set_timer(0);
+            r.limit_us = 0;
+        }
         __atomic_store_n(&_state, uint32_t{kGuest}, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&_signals, __ATOMIC_SEQ_CST) != seen) {
-            __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_RELEASE);
             continue;
         }
         const int32_t e = _vm.call(_ring, abi::kVmRun, &r, _index);
-        __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_RELEASE);
         r.flags = 0;
         if (e != 0) {
             fprintf(stderr, "\r\nvrtl: the kernel cannot run CPU %u: error %d%s\r\n", _index, e, e == abi::kErrNoMem ? " (no memory left)" : "");

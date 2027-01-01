@@ -83,6 +83,43 @@ public:
             return ram_at(gpa, bytes);
         }
     }
+    // Guest memory at gpa, or nullptr if not all of it is RAM or writable shown memory (single _shown scan).
+    uint8_t* at_write(uint64_t gpa, uint64_t bytes) {
+        if (bytes > 0 && gpa > ~uint64_t{0} - bytes) return nullptr;
+        const uint32_t fast_seq = __atomic_load_n(&_shown_seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect((fast_seq & 1u) == 0u && __atomic_load_n(&_shown_count, __ATOMIC_RELAXED) == 0u, 1)) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__builtin_expect(__atomic_load_n(&_shown_seq, __ATOMIC_RELAXED) == fast_seq, 1)) return ram_at(gpa, bytes);
+        }
+        for (;;) {
+            const uint32_t seq0 = __atomic_load_n(&_shown_seq, __ATOMIC_ACQUIRE);
+            if (seq0 & 1u) continue;
+            const uint32_t count = __atomic_load_n(&_shown_count, __ATOMIC_RELAXED);
+            uint8_t* hit = nullptr;
+            bool reject = false;
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint64_t sgpa = __atomic_load_n(&_shown[i].gpa, __ATOMIC_RELAXED);
+                const uint64_t sbytes = __atomic_load_n(&_shown[i].bytes, __ATOMIC_RELAXED);
+                uint8_t* const shost = __atomic_load_n(&_shown[i].host, __ATOMIC_RELAXED);
+                const uint8_t sw = __atomic_load_n(&_shown[i].writable, __ATOMIC_RELAXED);
+                if (gpa >= sgpa && gpa - sgpa < sbytes) {
+                    if (sw && bytes <= sbytes - (gpa - sgpa)) hit = shost + (gpa - sgpa);
+                    else reject = true;
+                    break;
+                }
+                if (bytes > 0 && gpa < sgpa && sgpa - gpa < bytes) {
+                    reject = true;
+                    break;
+                }
+            }
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            const uint32_t seq1 = __atomic_load_n(&_shown_seq, __ATOMIC_RELAXED);
+            if (seq0 != seq1) continue;
+            if (reject) return nullptr;
+            if (hit) return hit;
+            return ram_at(gpa, bytes);
+        }
+    }
     // Guest main RAM only (excludes device-shown regions such as VBE/EMS windows).
     // Supports split x86 RAM (> 3 GiB): [0, 3 GiB) and [4 GiB, 4 GiB + (ram_size - 3 GiB)).
     uint8_t* ram_at(uint64_t gpa, uint64_t bytes) const {
@@ -95,8 +132,7 @@ public:
     }
     bool copy_to(uint64_t gpa, const void* src, uint64_t bytes) {
         if (bytes == 0) return true;
-        if (has_shown() && is_readonly_shown(gpa, bytes)) return false;
-        uint8_t* p = at(gpa, bytes);
+        uint8_t* p = at_write(gpa, bytes);
         if (!p) return false;
         __builtin_memcpy(p, src, static_cast<size_t>(bytes));
         return true;
@@ -110,8 +146,7 @@ public:
     }
     bool zero(uint64_t gpa, uint64_t bytes) {
         if (bytes == 0) return true;
-        if (has_shown() && is_readonly_shown(gpa, bytes)) return false;
-        uint8_t* p = at(gpa, bytes);
+        uint8_t* p = at_write(gpa, bytes);
         if (!p) return false;
         __builtin_memset(p, 0, static_cast<size_t>(bytes));
         return true;

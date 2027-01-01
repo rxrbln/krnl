@@ -60,13 +60,14 @@ void Vcpu::wait(uint32_t seen, uint64_t ns) {
 
 void Vcpu::work() {
     abi::VmRun r{};
+    const bool irqchip = _vm.irqchip();
+    uint32_t prev_signals = ~0u;
+    bool run_now = false;
+    bool halted = false;
     while (!_machine.stopped()) {
         const uint32_t seen = __atomic_load_n(&_signals, __ATOMIC_SEQ_CST);
-
-        bool run_now = false;
-        bool halted = false;
         uint8_t vec = 0;
-        {
+        if (!irqchip || seen != prev_signals || !run_now || __atomic_load_n(&_halted, __ATOMIC_RELAXED)) {
             Guard guard(_irq_mutex);
             if (_has_start) {
                 abi::VmRegs regs{};
@@ -90,6 +91,7 @@ void Vcpu::work() {
                     break;
                 }
             }
+            prev_signals = seen;
         }
 
         if (!run_now || halted) {
@@ -98,6 +100,7 @@ void Vcpu::work() {
             if (halted) {
                 Guard guard(_irq_mutex);
                 _halted = false;
+                halted = false;
             }
             continue;
         }
@@ -107,15 +110,15 @@ void Vcpu::work() {
             r.irq_set |= abi::kVmIrqExt;
             r.irq_vector = vec;
         }
-        r.limit_us = 10'000u; // 10 ms timeslice for responsive console & timer delivery
+        r.limit_us = irqchip ? 0u : 10'000u;
 
         __atomic_store_n(&_state, uint32_t{kGuest}, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&_signals, __ATOMIC_SEQ_CST) != seen) {
-            __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_RELEASE);
             continue;
         }
         const int32_t e = _vm.call(_ring, abi::kVmRun, &r, _index);
-        __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_RELEASE);
         r.flags = 0;
         r.irq_set = 0;
         r.irq_clear = 0;

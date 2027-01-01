@@ -47,6 +47,7 @@ public:
     // Protected mode in ring 3 (kVmCapUser32), where the CPU leaves all interrupts and exceptions to the firmware
     virtual bool protected_mode() const { return false; }
     virtual bool takes(uint32_t /*vector*/) const { return false; }
+    virtual uint32_t vm86_run_flags() const { return 0u; }
     virtual void interrupt(abi::x86::VmRegs& /*regs*/, uint32_t /*vector*/) {}
     virtual void fault(abi::x86::VmRegs& /*regs*/, uint32_t /*vector*/, uint32_t /*error*/) {}
     // Linux user-mode ABI: guest memory lives inside a bounded host arena.
@@ -114,6 +115,11 @@ public:
         return _ps2;
     }
     Vga& vga() { return _vga; }
+    void vga_write_dac_bulk(const uint8_t* src, uint32_t count) {
+        if (_apic) _mutex.lock();
+        _vga.write_dac_bulk(src, count);
+        if (_apic) _mutex.unlock();
+    }
     bool screen_shown() const { return _screen && _screen->shows(_vga); }
     void wait(); // HLT of DOS
     uint32_t cpus() const { return static_cast<uint32_t>(_cpus.size()); }

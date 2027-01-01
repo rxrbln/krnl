@@ -25,9 +25,10 @@ public:
     void send_soft();
     bool power_on(uint64_t pc, uint64_t a1); // false if it runs
     bool running() const { return __atomic_load_n(&_running, __ATOMIC_SEQ_CST); }
-    // After it: the hart has left the guest, and forgets its translations before it enters again. For a caller that
-    // is a hart, which answers such requests of others meanwhile.
-    void fence(Hart& caller);
+    // Two-phase SMP fence: begin_fence() kicks all target harts in parallel, then wait_fence() joins them.
+    uint32_t begin_fence(Hart& caller);
+    void wait_fence(uint32_t want, Hart& caller);
+    void fence(Hart& caller) { wait_fence(begin_fence(caller), caller); }
 
     static uint64_t time() { // the counter that the guest reads as well
         uint64_t t;

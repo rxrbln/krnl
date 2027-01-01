@@ -64,10 +64,12 @@ struct Vgic {
     using Cpu = VgicCpu;
     static constexpr uint32_t kWord = 32, kBitRegs = 0x80, kWholeWord = ~0u;
     static constexpr uint32_t kIdBits = 10, kAffinityStep = 16; // Aff0 of a vCPU is below 16, as abi::vm_gic_affinity() has it
+    static constexpr uint32_t kFastCpus = 64;
 
     kern::SpinLock lock;
     const VgicHost* host = nullptr;
     Cpu *cpus = nullptr, *last = nullptr; // in the order of their numbers
+    Cpu* cpu_table[kFastCpus]{};
     uint32_t count = 0;
     uint32_t lines = 0; // 0: the VM has no controller
     uint32_t control = 0;
@@ -82,6 +84,7 @@ struct Vgic {
     void add(Cpu& c, VgicRegs& regs) {
         kern::SpinLockGuard guard(lock);
         c.index = count++, c.regs = &regs;
+        if (c.index < kFastCpus) cpu_table[c.index] = &c;
         if (lines && v3()) regs.vmcr = hw::gic::kIchVmcrFiqEn;
         for (uint32_t id = 0; id < hw::gic::kSgis; ++id) c.irq[id].flags = Irq::kEdge;
         (last ? last->next : cpus) = &c;
@@ -104,6 +107,7 @@ struct Vgic {
     }
 
     Cpu* cpu(uint32_t index) const {
+        if (__builtin_expect(index < kFastCpus, 1)) return cpu_table[index];
         for (Cpu* c = cpus; c; c = c->next)
             if (c->index == index) return c;
         return nullptr;

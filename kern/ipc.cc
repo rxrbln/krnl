@@ -740,7 +740,7 @@ void vcpu_resume(uint32_t vm_id, uint32_t vcpu) {
     });
 }
 
-constexpr uint32_t kMaxVmIoEvents = 32u;
+constexpr uint32_t kMaxVmIoEvents = 64u;
 
 struct VmIoEventEntry {
     uint64_t addr;
@@ -2416,7 +2416,7 @@ static void vm_run_copy_in(abi::VmRun& run, const void* kp) {
     }
     run.out_count = 0;
 #else
-    memcpy(&run, kp, sizeof(run));
+    memcpy(&run, kp, offsetof(abi::VmRun, exit));
 #endif
 }
 
@@ -2427,7 +2427,7 @@ static bool vm_run_copy_in_user(abi::VmRun& run, hal::VirtAddr addr) {
     run.out_count = 0;
     return true;
 #else
-    return copy_from_user(&run, addr, sizeof(run));
+    return copy_from_user(&run, addr, offsetof(abi::VmRun, exit));
 #endif
 }
 
@@ -2854,12 +2854,72 @@ int try_fast_vm_sqe(hal::CpuId cpu, Task* caller, const abi::Sqe& sqe, int32_t& 
     if constexpr (!kHasVm) return 0;
     if ((caller->caps & kCapSuper) == 0u && caller->uid != 0u) return 0;
     const uint32_t op = sqe.op_flags;
-    if (op != abi::kVmRun && op != abi::kVmMsi && op != abi::kVmSetIrq) return 0;
+    if (op != abi::kVmRun && op != abi::kVmMsi && op != abi::kVmSetIrq &&
+        op != abi::kVmKick && op != abi::kVmGetRegs && op != abi::kVmSetRegs) return 0;
 
     Task& leader = process_of(caller);
     uint32_t vm_id = 0;
     VmObject* vm = nullptr;
     if (!try_fast_vm_lookup(leader, sqe.handle, vm_id, vm)) return 0;
+
+    if (op == abi::kVmKick) {
+        if (sqe.aux[0] >= __atomic_load_n(&vm->vcpu_count, __ATOMIC_ACQUIRE)) {
+            vm_release_fast(vm_id, vm);
+            return 0;
+        }
+        const uint32_t vcpu = static_cast<uint32_t>(sqe.aux[0]);
+        VcpuObject& v = *vm->fast_vcpus[vcpu];
+        ++g_per_cpu[cpu].vm_ops[op];
+        __atomic_store_n(&v.kicked, true, __ATOMIC_SEQ_CST);
+        if (const uint32_t on_cpu = __atomic_load_n(&v.cpu, __ATOMIC_SEQ_CST); on_cpu != 0u && g_hal->ipi_send)
+            g_hal->ipi_send(on_cpu - 1u);
+        if (__atomic_load_n(&v.resumer, __ATOMIC_ACQUIRE) != 0u) {
+            KernLockGuard guard;
+            vcpu_resume(vm_id, vcpu);
+        }
+        vm_release_fast(vm_id, vm);
+        out_res = abi::kErrOk;
+        return 1;
+    }
+
+    if (op == abi::kVmGetRegs || op == abi::kVmSetRegs) {
+        const bool is_get = op == abi::kVmGetRegs;
+        if ((is_get ? !g_hal->vcpu_get_regs : !g_hal->vcpu_set_regs) || sqe.addr == 0u ||
+            sqe.aux[0] >= __atomic_load_n(&vm->vcpu_count, __ATOMIC_ACQUIRE)) {
+            vm_release_fast(vm_id, vm);
+            return 0;
+        }
+        const uint32_t vcpu = static_cast<uint32_t>(sqe.aux[0]);
+        VcpuObject& v = *vm->fast_vcpus[vcpu];
+        const uint32_t resumer = __atomic_load_n(&v.resumer, __ATOMIC_ACQUIRE);
+        if (resumer != 0u && resumer != caller->slot + 1u) {
+            vm_release_fast(vm_id, vm);
+            return 0; // slow path prunes or returns kErrBusy
+        }
+        abi::VmRegs regs{};
+        if (!is_get && !copy_from_user(&regs, static_cast<hal::VirtAddr>(sqe.addr), sizeof(regs))) {
+            vm_release_fast(vm_id, vm);
+            out_res = abi::kErrPerm;
+            return 1;
+        }
+        bool exp = false;
+        if (!__atomic_compare_exchange_n(&v.running, &exp, true, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            vm_release_fast(vm_id, vm);
+            return 0;
+        }
+        ++g_per_cpu[cpu].vm_ops[op];
+        const bool ok = is_get ? g_hal->vcpu_get_regs(*v.hal, &regs) : g_hal->vcpu_set_regs(*v.hal, regs);
+        __atomic_store_n(&v.running, false, __ATOMIC_RELEASE);
+        vm_release_fast(vm_id, vm);
+        if (!ok) {
+            out_res = abi::kErrInval;
+        } else if (is_get && !copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &regs, sizeof(regs))) {
+            out_res = abi::kErrPerm;
+        } else {
+            out_res = abi::kErrOk;
+        }
+        return 1;
+    }
 
     if (op == abi::kVmMsi) {
         if (!__atomic_load_n(&vm->irqchip, __ATOMIC_ACQUIRE) || !g_hal->vm_msi || sqe.aux[1] > UINT32_MAX) {

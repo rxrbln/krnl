@@ -3041,7 +3041,9 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded, 
         Region* r = nullptr;
         const uint64_t cs_base = _mode == 8 ? 0ull : static_cast<uint32_t>(_g.cs.base);
         const uint64_t cur_va = _mode == 8 ? _g.rip : static_cast<uint32_t>(cs_base + _g.rip);
-        if (!alone && (_mode != 8 || sizeof(uintptr_t) == 8) && _hot && !(_g.rflags & kEflagsTf) && (_mode == 8 || _g.rip <= _g.cs.limit) && _jit.maybe_has_va(cur_va)) {
+        const bool jit_ok = !alone && (_mode != 8 || sizeof(uintptr_t) == 8) && _hot && !(_g.rflags & kEflagsTf) && (_mode == 8 || _g.rip <= _g.cs.limit);
+        const bool cur_has_va = jit_ok && _jit.maybe_has_va(cur_va);
+        if (cur_has_va) {
             if (__builtin_expect(_hw_jit_stale, 0)) clear_hw_stale();
             const uint64_t cr3 = (_g.cr0 & kCr0Pg) ? _g.cr3 : 0ull;
             r = _jit.enter_fast(cur_va, cs_base, _shape, cr3, _g.cs.limit, jit_budget, jit_hot_budget, _state);
@@ -3085,9 +3087,10 @@ bool Interpreter::run(uint64_t until, bool masked, abi::x86::VmRegs* preloaded, 
                 }
                 break;
             }
-            const bool do_probe = !alone && (probe_jit || _jit.maybe_has_va(c->va));
+            const bool has_va = (jit_ok && c->va == cur_va) ? cur_has_va : _jit.maybe_has_va(c->va);
+            const bool do_probe = !alone && (probe_jit || has_va);
             const bool was_alone = alone;
-            if (do_probe && __builtin_expect(_hw_jit_stale, 0) && (_jit.maybe_has_va(c->va) || c->hits + (backedge ? 8u : 1u) >= _hot)) clear_hw_stale();
+            if (do_probe && __builtin_expect(_hw_jit_stale, 0) && (has_va || c->hits + (backedge ? 8u : 1u) >= _hot)) clear_hw_stale();
             r = do_probe ? region(*c, backedge) : nullptr;
             alone = false, backedge = false;
             if (r) {

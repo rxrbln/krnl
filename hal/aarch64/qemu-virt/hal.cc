@@ -1514,6 +1514,10 @@ void guest_gic_cpu() {
 // Interrupts that end the run of a guest and are nothing to the host
 bool guest_irq(uint32_t irq) { return irq == hw::arm::kVirtualTimerPpi || (g_gic_maintenance && irq == g_gic_maintenance); }
 
+bool vcpu_mmio_write_info_op(hal::Vcpu& v, uint64_t* value, uint8_t* size, bool advance) {
+    return g_hyp.mmio_write_info(hyp_vcpu(v), value, size, advance);
+}
+
 bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
     Cpu& me = this_cpu();
     if (!me.el2) return false;
@@ -2661,6 +2665,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
         .vm_set_irq = vm_set_irq_op,
         .vcpu_wait = vcpu_wait_op,
         .vm_wake = vm_wake_op,
+        .vcpu_mmio_write_info = vcpu_mmio_write_info_op,
 #ifdef KRNL_RASPI
         .random = [](uint64_t* out) { return g_raspi.rng.base && g_raspi.rng.get(out); },
 #endif

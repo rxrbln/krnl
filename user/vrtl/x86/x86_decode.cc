@@ -205,20 +205,39 @@ void memory_operand(Bytes& b, Insn& in, uint8_t rex, bool code64) {
 
 } // namespace
 
+static constexpr uint8_t kPrefixTable[256] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, // 0x26 ES, 0x2E CS
+    0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, // 0x36 SS, 0x3E DS
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, // 0x64 FS, 0x65 GS, 0x66, 0x67
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0xF0 LOCK, 0xF2 REPNE, 0xF3 REP
+};
+
 bool decode(const uint8_t* p, size_t n, uint8_t mode, Insn& in) {
     const bool code64 = mode == 8;
     Bytes b{p, n < kMaxInsn ? n : kMaxInsn};
     in = Insn{};
     bool other_size = false, other_address = false, segment = false;
     uint8_t c = b.next(), rex = 0;
-    for (;; c = b.next()) {
+    while (__builtin_expect(kPrefixTable[c], 0)) {
         if (c == 0x66) other_size = true;
         else if (c == 0x67) other_address = true;
         else if (c == 0xF2 || c == 0xF3) in.rep = c;
         else if ((c & 0xE7u) == 0x26) in.seg = static_cast<Seg>(c >> 3 & 3u), segment = true;
         else if (c == 0x64 || c == 0x65) in.seg = c == 0x64 ? kFs : kGs, segment = true;
-        else if (c != 0xF0) break;
         if (!b.ok) return false;
+        c = b.next();
     }
     if (code64 && (c & 0xF0u) == 0x40) rex = c, in.rex = true, c = b.next();
     if (c == 0x0F) {

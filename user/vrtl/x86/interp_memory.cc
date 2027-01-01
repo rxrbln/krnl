@@ -150,8 +150,8 @@ const Interpreter::Page* Interpreter::page(uint64_t va, bool write, bool exec) {
     const uint64_t exact_va = va;
     va &= ~(kPageBytes - 1u);
     const uint32_t ring = _supervisor ? 0u : _cpl;
-    const uint32_t idx = JitState::line_index(static_cast<uint32_t>(va));
     const bool use64 = _mode == 8 && sizeof(uintptr_t) == 8;
+    const uint32_t idx = use64 ? JitState::line64_index(va) : JitState::line_index(static_cast<uint32_t>(va));
     const bool low32_va = (va >> 32) == 0;
     Page& p = _pages[ring][idx];
     if ((p.global ? p.gen == _global_gen : p.gen == _tlb_gen) && p.va == va && (p.write || p.ro_shown || !write) && (p.exec || !exec)) {
@@ -372,7 +372,8 @@ void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
         if (end >= va && ((_state.direct_end && end <= static_cast<uint64_t>(_state.direct_end) + 3u) ||
                           (_state.high_end && va >= 0x100000u && end <= static_cast<uint64_t>(_state.high_end) + 3u))) {
             uint8_t* const dst = _state.direct_ram + va;
-            if (!_jit.code_page(va) && (bytes <= 1 || !_jit.code_page(end - 1u))) {
+            const bool spans_page = bytes > 1 && (va >> JitState::kPageShift) != ((end - 1u) >> JitState::kPageShift);
+            if (!_jit.code_page(va) && (!spans_page || !_jit.code_page(end - 1u))) {
                 memcpy(dst, &v, bytes);
                 return;
             }
@@ -504,14 +505,16 @@ void Interpreter::invlpg(uint64_t va) {
             const uint64_t pva = base + (uint64_t{k} << JitState::kPageShift);
             if (!_pages[0].empty()) {
                 const uint32_t start = static_cast<uint32_t>(base >> JitState::kPageShift);
-                const uint32_t idx = (start + k) & (kPages - 1u);
-                if (_pages[0][idx].va == pva) _pages[0][idx] = Page{};
-                if (_pages[1][idx].va == pva) _pages[1][idx] = Page{};
                 if (_state.tlb_is64) {
                     const uint32_t idx64 = (start + k) & (JitState::kLines64 - 1u);
+                    if (_pages[0][idx64].va == pva) _pages[0][idx64] = Page{};
+                    if (_pages[1][idx64].va == pva) _pages[1][idx64] = Page{};
                     if (_state.tlb64[0][idx64].load == pva) _state.tlb64[0][idx64] = JitState::Line64{};
                     if (_state.tlb64[1][idx64].load == pva) _state.tlb64[1][idx64] = JitState::Line64{};
                 } else {
+                    const uint32_t idx = (start + k) & (JitState::kLines - 1u);
+                    if (_pages[0][idx].va == pva) _pages[0][idx] = Page{};
+                    if (_pages[1][idx].va == pva) _pages[1][idx] = Page{};
                     const uint32_t tag = static_cast<uint32_t>(pva);
                     if (_state.tlb[0][idx].load == tag) _state.tlb[0][idx] = JitState::Line{};
                     if (_state.tlb[1][idx].load == tag) _state.tlb[1][idx] = JitState::Line{};
@@ -521,14 +524,16 @@ void Interpreter::invlpg(uint64_t va) {
         }
         return;
     } else if (!_pages[0].empty()) {
-        const uint32_t idx = JitState::line_index(static_cast<uint32_t>(va));
-        if (_pages[0][idx].va == va) _pages[0][idx] = Page{};
-        if (_pages[1][idx].va == va) _pages[1][idx] = Page{};
         if (_state.tlb_is64) {
             const uint32_t idx64 = JitState::line64_index(va);
+            if (_pages[0][idx64].va == va) _pages[0][idx64] = Page{};
+            if (_pages[1][idx64].va == va) _pages[1][idx64] = Page{};
             _state.tlb64[0][idx64] = JitState::Line64{};
             _state.tlb64[1][idx64] = JitState::Line64{};
         } else {
+            const uint32_t idx = JitState::line_index(static_cast<uint32_t>(va));
+            if (_pages[0][idx].va == va) _pages[0][idx] = Page{};
+            if (_pages[1][idx].va == va) _pages[1][idx] = Page{};
             _state.tlb[0][idx] = JitState::Line{};
             _state.tlb[1][idx] = JitState::Line{};
         }
@@ -545,15 +550,15 @@ void Interpreter::flush() {
 
 void Interpreter::fill(uint64_t va) {
     const uint64_t tag64 = va & ~(kPageBytes - 1u);
-    const uint32_t idx = JitState::line_index(static_cast<uint32_t>(tag64));
+    const bool use64 = _mode == 8 && sizeof(uintptr_t) == 8;
+    const uint32_t idx = use64 ? JitState::line64_index(tag64) : JitState::line_index(static_cast<uint32_t>(tag64));
     const Page& p = _pages[_cpl][idx];
     if (!(p.global ? p.gen == _global_gen : p.gen == _tlb_gen) || p.va != tag64 || !p.host) return;
-    if (_mode == 8) {
+    if (use64) {
         if constexpr (sizeof(uintptr_t) == 8) {
-            const uint32_t idx64 = JitState::line64_index(tag64);
-            JitState::Line64& l = _state.lines64[idx64];
-            if (l.load == JitState::kNoPage64) _state.note_dirty(_cpl, idx64);
-            if (!p.global) _state.note_non_global(_cpl, idx64);
+            JitState::Line64& l = _state.lines64[idx];
+            if (l.load == JitState::kNoPage64) _state.note_dirty(_cpl, idx);
+            if (!p.global) _state.note_non_global(_cpl, idx);
             l.load = tag64;
             l.store = p.write && !_jit.code_page(p.gpa) ? tag64 : JitState::kNoPage64;
             l.host = reinterpret_cast<uintptr_t>(p.host) - static_cast<uintptr_t>(tag64);
@@ -633,7 +638,8 @@ Interpreter::Cached* Interpreter::fetch() {
         n = kPageBytes - at;
     } else if (!_supervisor && at <= kPageBytes - kMaxInsn) {
         const uint64_t tag = va & ~(kPageBytes - 1u);
-        const Page& p = _pages[_cpl][JitState::line_index(static_cast<uint32_t>(tag))];
+        const uint32_t idx = (_mode == 8 && sizeof(uintptr_t) == 8) ? JitState::line64_index(tag) : JitState::line_index(static_cast<uint32_t>(tag));
+        const Page& p = _pages[_cpl][idx];
         if ((p.global ? p.gen == _global_gen : p.gen == _tlb_gen) && p.va == tag && p.exec && p.host) {
             code = p.host + at;
             n = kPageBytes - at;

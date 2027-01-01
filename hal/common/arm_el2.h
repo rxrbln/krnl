@@ -276,17 +276,45 @@ struct Hyp : hal::Stage2<GuestDesc> {
     }
 
     // The stub's accesses do not pass the data cache (DDI 0487: with a stage 1 off, data accesses are of Device memory): it gets what the cache holds, and
-    // the cache forgets what it has of the block afterwards.
+    // the cache forgets what it has of the block afterwards. Skip host[] (EL2-private scratch) and unused gic LRs.
+    static uintptr_t dcache_line_bytes() {
+        static uintptr_t cached = 0;
+        if (__builtin_expect(!cached, 0)) {
+            uint64_t ctr;
+            asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+            cached = uintptr_t{4} << ((ctr >> 16) & 15u);
+        }
+        return cached;
+    }
     uint64_t enter(Switch& s) const {
-        uint64_t ctr;
-        asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
-        const uintptr_t line = 4u << ((ctr >> 16) & 15u), begin = reinterpret_cast<uintptr_t>(&s) & ~(line - 1), end = reinterpret_cast<uintptr_t>(&s + 1);
-        for (uintptr_t a = begin; a < end; a += line) asm volatile("dc cvac, %0" : : "r"(a) : "memory");
+        const uintptr_t line = dcache_line_bytes();
+        const uintptr_t begin = reinterpret_cast<uintptr_t>(&s) & ~(line - 1);
+        const uintptr_t main_end = reinterpret_cast<uintptr_t>(&s.host);
+        const bool has_gic = s.gic.count != 0;
+        const uintptr_t gic_begin = reinterpret_cast<uintptr_t>(&s.gic) & ~(line - 1);
+        const uintptr_t gic_end = has_gic ? reinterpret_cast<uintptr_t>(&s.gic.lr[s.gic.count]) : gic_begin;
+        for (uintptr_t a = begin; a < main_end; a += line) asm volatile("dc cvac, %0" : : "r"(a) : "memory");
+        if (has_gic)
+            for (uintptr_t a = gic_begin < main_end ? main_end : gic_begin; a < gic_end; a += line) asm volatile("dc cvac, %0" : : "r"(a) : "memory");
         asm volatile("dsb sy" ::: "memory");
         const uint64_t kind = hal_guest_enter(reinterpret_cast<uintptr_t>(&s) - phys_ptr(0));
-        for (uintptr_t a = begin; a < end; a += line) asm volatile("dc ivac, %0" : : "r"(a) : "memory");
+        for (uintptr_t a = begin; a < main_end; a += line) asm volatile("dc ivac, %0" : : "r"(a) : "memory");
+        if (has_gic)
+            for (uintptr_t a = gic_begin < main_end ? main_end : gic_begin; a < gic_end; a += line) asm volatile("dc ivac, %0" : : "r"(a) : "memory");
         asm volatile("dsb sy" ::: "memory");
         return kind;
+    }
+
+    static bool mmio_write_info(Vcpu& v, uint64_t* value, uint8_t* size, bool advance) {
+        if (!v.access.len || !v.access.write) return false;
+        if (value) {
+            const uint64_t raw = v.access.reg < 31 ? v.sw.x[v.access.reg] : 0;
+            const unsigned unused = 64 - v.access.size * 8u;
+            *value = (raw << unused) >> unused;
+        }
+        if (size) *size = v.access.size;
+        if (advance) complete(v, 0);
+        return true;
     }
 
     static uint32_t r32(uintptr_t a) { return *reinterpret_cast<volatile uint32_t*>(a); }

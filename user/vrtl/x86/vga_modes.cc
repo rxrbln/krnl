@@ -141,7 +141,7 @@ bool Vga::set_mode(uint8_t mode, uint32_t text_lines) {
     _attr_index = kVgaAttrOn, _attr_data = false;
     _dac_mask = 0xFF, _dac_part = 0, _dac_bits = 6;
     set_palette(_dac, m->dac);
-    ++_dirty_gen, ++_reg_gen, _dac_dirty = true;
+    ++_dirty_gen, ++_reg_gen, mark_dac_dirty();
     sync_latch();
     update_direct();
     update_beam();
@@ -189,7 +189,7 @@ void Vga::set_dac_bits(uint32_t bits) {
     for (auto& c : _dac)
         for (uint8_t& v : c) v = static_cast<uint8_t>(bits > _dac_bits ? v << 2 | v >> 4 : bits < _dac_bits ? v >> 2 : v);
     _dac_bits = static_cast<uint8_t>(bits);
-    ++_dirty_gen, ++_reg_gen, _dac_dirty = true;
+    ++_dirty_gen, ++_reg_gen, mark_dac_dirty();
 }
 
 void Vga::set_start(uint32_t at) {

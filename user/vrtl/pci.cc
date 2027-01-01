@@ -284,6 +284,18 @@ bool PciBus::io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
         else return false;
         return true;
     }
+    // O(1) fast path for default-assigned PCI I/O BARs before falling back to linear scan (relocated BARs).
+    if (port >= kFirstPort) {
+        const size_t idx = (port - kFirstPort) / kPortsPerDevice;
+        if (idx < _devices.size()) {
+            PciDevice* const d = _devices[idx];
+            const uint32_t base = __atomic_load_n(&d->_port_base, __ATOMIC_ACQUIRE);
+            if (base != 0 && port >= base && size <= d->_ports && port - base <= d->_ports - size) {
+                d->port_io(port - base, in, size, v);
+                return true;
+            }
+        }
+    }
     for (PciDevice* d : _devices) {
         const uint32_t base = __atomic_load_n(&d->_port_base, __ATOMIC_ACQUIRE);
         if (base == 0 || port < base || size > d->_ports || port - base > d->_ports - size) continue;
@@ -304,11 +316,8 @@ void PciBus::ecam(uint32_t at, bool in, uint32_t size, uint32_t& v) {
 
 bool PciBus::memory(uint64_t gpa, bool in, uint32_t size, uint32_t& v) {
     if (!size || size > 4u) return false;
-    for (PciDevice* d : _devices) {
-        const uint64_t lo = __atomic_load_n(&d->_mem_lo, __ATOMIC_ACQUIRE);
-        const uint64_t hi = __atomic_load_n(&d->_mem_hi, __ATOMIC_ACQUIRE);
-        const uint64_t base = (hi << 32) | lo;
-        if (base == 0 || gpa < base || size > d->_memory || gpa - base > d->_memory - size) continue;
+    auto dispatch = [&](PciDevice* d, uint64_t base) -> bool {
+        if (base == 0 || gpa < base || size > d->_memory || gpa - base > d->_memory - size) return false;
         const uint32_t at = static_cast<uint32_t>(gpa - base);
         if (at < d->_table_at && at + size > d->_table_at) {
             if (in) v = 0;
@@ -316,6 +325,22 @@ bool PciBus::memory(uint64_t gpa, bool in, uint32_t size, uint32_t& v) {
         }
         at >= d->_table_at ? d->table_io(at - d->_table_at, in, size, v) : d->memory_io(at, in, size, v);
         return true;
+    };
+    // O(1) fast path for default-assigned MMIO BARs (avoids O(N) atomic scan on every VirtIO ISR/doorbell exit).
+    if (gpa >= _memory) {
+        const uint64_t off = gpa - _memory;
+        const size_t idx = static_cast<size_t>(off / kMemoryPerDevice);
+        if (idx < _devices.size()) {
+            PciDevice* const d = _devices[idx];
+            const uint64_t lo = __atomic_load_n(&d->_mem_lo, __ATOMIC_ACQUIRE);
+            const uint64_t hi = __atomic_load_n(&d->_mem_hi, __ATOMIC_ACQUIRE);
+            if (dispatch(d, (hi << 32) | lo)) return true;
+        }
+    }
+    for (PciDevice* d : _devices) {
+        const uint64_t lo = __atomic_load_n(&d->_mem_lo, __ATOMIC_ACQUIRE);
+        const uint64_t hi = __atomic_load_n(&d->_mem_hi, __ATOMIC_ACQUIRE);
+        if (dispatch(d, (hi << 32) | lo)) return true;
     }
     return false;
 }

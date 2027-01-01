@@ -19,11 +19,20 @@ namespace vrtl::ppc64 {
 namespace {
 
 uint64_t host_random64() {
+    static int s_fd = -2;
+    int fd = __atomic_load_n(&s_fd, __ATOMIC_ACQUIRE);
+    if (fd == -2) {
+        const int opened = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        int expected = -2;
+        if (!__atomic_compare_exchange_n(&s_fd, &expected, opened, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (opened >= 0) close(opened);
+            fd = expected;
+        } else {
+            fd = opened;
+        }
+    }
     uint64_t v = 0;
-    const int fd = open("/dev/urandom", O_RDONLY);
-    const bool ok = fd >= 0 && read(fd, &v, sizeof(v)) == sizeof(v);
-    if (fd >= 0) close(fd);
-    if (ok) return v;
+    if (fd >= 0 && read(fd, &v, sizeof(v)) == sizeof(v)) return v;
     v = Vcpu::timebase() ^ now_ns() ^ 0x9E3779B97F4A7C15ULL;
     v ^= v >> 30;
     v *= 0xBF58476D1CE4E5B9ULL;
@@ -238,20 +247,24 @@ void Vcpu::take_signals(abi::VmRun& r) {
 
 void Vcpu::work() {
     abi::VmRun r{};
+    uint32_t prev_signals = ~0u;
     while (!_machine.stopped()) {
         const uint32_t seen = __atomic_load_n(&_signals, __ATOMIC_SEQ_CST);
-        take_signals(r);
-        if (!running()) {
+        if (__builtin_expect(seen != prev_signals, 0)) {
+            take_signals(r);
+            prev_signals = seen;
+        }
+        if (!__atomic_load_n(&_running, __ATOMIC_ACQUIRE)) {
             wait(seen, kNever);
             continue;
         }
         __atomic_store_n(&_state, uint32_t{kGuest}, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&_signals, __ATOMIC_SEQ_CST) != seen) {
-            __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_RELEASE);
             continue;
         }
         const int32_t e = _vm.call(_ring, abi::kVmRun, &r, _index);
-        __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_RELEASE);
         r.flags = 0, r.irq_set = r.irq_clear = 0;
         if (e != 0) {
             fprintf(stderr, "\r\nvrtl: the kernel cannot run CPU %u: error %d%s\r\n", _index, e,

@@ -39,6 +39,17 @@ public:
     void interrupt(abi::x86::VmRegs& g, uint32_t vector); // of a device, or INT n in protected mode
     // Whether interrupt() has to deliver a vector
     bool takes(uint32_t vector) const { return _protected || (_active && _vectors[vector].selector != kHostSelector); }
+    uint32_t vm86_run_flags() const {
+        if (!_active) return 0u;
+        if (!_protected) {
+            return (_vectors[0x1C].selector != kHostSelector ||
+                    _vectors[0x23].selector != kHostSelector ||
+                    _vectors[0x24].selector != kHostSelector)
+                       ? abi::x86::kVmRunTrapDpmiInts
+                       : 0u;
+        }
+        return _vectors[0x31].selector == kHostSelector ? abi::x86::kVmRunFastDpmiInt31 : 0u;
+    }
 
 private:
     enum Stub : uint32_t { kEnter, kToProtected, kRealReturn, kSaveState, kMouseCallback, kFirstCallback };

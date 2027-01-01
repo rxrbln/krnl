@@ -134,7 +134,10 @@ template <class E> struct Stage2 {
     // leaf(pa, page) is the entry of a page of 4 KiB, or of 2 MiB
     template <class F> bool put(Vm& vm, uint64_t max_gpa, uint64_t gpa, PhysAddr hpa, size_t pages, bool zap_on_oom, F leaf) const {
         if (gpa >= max_gpa || pages > (max_gpa - gpa) / kPage) return false;
-        __atomic_add_fetch(&vm.changes, 1u, __ATOMIC_SEQ_CST);
+        // Invalid PTEs are never cached in ARM64 Stage-2, RISC-V G-stage, or PPC Radix TLBs.
+        // Only bump vm.changes (triggering peer vCPU TLB flushes) when unmapping or overwriting valid entries.
+        bool invalidated = (hpa == 0);
+        if (invalidated) __atomic_add_fetch(&vm.changes, 1u, __ATOMIC_SEQ_CST);
         while (pages) {
             const size_t in_giga = static_cast<size_t>((kGiga - (gpa & (kGiga - 1))) / kPage);
             const size_t in_mega = static_cast<size_t>((kMega - (gpa & (kMega - 1))) / kPage);
@@ -147,12 +150,14 @@ template <class E> struct Stage2 {
             } else {
                 uint64_t& e = mid[(gpa / kMega) & 511];
                 if (in_mega == 512 && pages >= 512 && !(hpa & (kMega - 1)) && (!E::valid(e) || E::is_leaf(e))) {
+                    if (E::valid(e)) invalidated = true;
                     __atomic_store_n(&e, hpa ? leaf(hpa, false) : 0, __ATOMIC_RELEASE);
                     done = 512;
                 } else if (!E::valid(e) && !hpa) {
                     done = in_mega;
                 } else {
                     if (E::is_leaf(e)) {
+                        invalidated = true;
                         const PhysAddr pa = alloc_pages(1);
                         if (!pa && !(zap_on_oom && !hpa)) return false;
                         if (pa) {
@@ -166,7 +171,9 @@ template <class E> struct Stage2 {
                     if (done == 1) {
                         uint64_t* const low = next(e, hpa != 0);
                         if (!low) return false;
-                        __atomic_store_n(&low[(gpa / kPage) & 511], hpa ? leaf(hpa, true) : 0, __ATOMIC_RELEASE);
+                        uint64_t& pte = low[(gpa / kPage) & 511];
+                        if (E::valid(pte)) invalidated = true;
+                        __atomic_store_n(&pte, hpa ? leaf(hpa, true) : 0, __ATOMIC_RELEASE);
                     }
                 }
             }
@@ -175,7 +182,7 @@ template <class E> struct Stage2 {
             if (hpa) hpa += done * kPage;
             pages -= done;
         }
-        __atomic_add_fetch(&vm.changes, 1u, __ATOMIC_SEQ_CST);
+        if (invalidated) __atomic_add_fetch(&vm.changes, 1u, __ATOMIC_SEQ_CST);
         return true;
     }
 

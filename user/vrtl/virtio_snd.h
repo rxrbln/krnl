@@ -38,6 +38,7 @@ private:
 
     void start() override { (void)_thread.start<VirtioSound, &VirtioSound::work>(*this); }
     void notify(uint32_t /*queue*/) override { _work.signal(); }
+    uint32_t* doorbell_word() override { return _work.word(); }
     void reset() override;
     const uint8_t* config(size_t& size) const override { return size = sizeof(_config), reinterpret_cast<const uint8_t*>(&_config); }
 

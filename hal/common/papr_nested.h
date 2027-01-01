@@ -89,7 +89,8 @@ struct Nested : hal::ppc::RadixGuest {
         uint64_t lpcr = 0, lpcr_sent = 0, irq = 0;
         uint64_t dec_expiry = 0; // with dec_negated: what the next run sets
         uint64_t nia = 0, msr = 0; // of the last exit, if known
-        bool known = false;
+        uint64_t access_data = 0;
+        bool known = false, ioevent_advance = false;
         Access access; // the load or store that exited last
     };
 
@@ -351,12 +352,13 @@ struct Nested : hal::ppc::RadixGuest {
         bool jump = false;
         if (run->flags & abi::kVmRunGprs)
             for (size_t i = 0; i < sizeof(run->r) / sizeof(run->r[0]); ++i) in.put64(static_cast<uint16_t>(kGsbGpr0 + 3 + i), run->r[i]);
-        if ((run->flags & abi::kVmRunMmio) && v.access.size) {
-            if (!v.access.write) in.put64(kGsbGpr0 + v.access.reg, v.access.loaded(run->load));
+        if ((v.ioevent_advance || (run->flags & abi::kVmRunMmio)) && v.access.size) {
+            if (!v.access.write && !v.ioevent_advance) in.put64(kGsbGpr0 + v.access.reg, v.access.loaded(run->load));
             if (v.access.update) in.put64(kGsbGpr0 + v.access.base, v.access.address);
             nia += sizeof(uint32_t), jump = true;
         }
         v.access = Access{};
+        v.ioevent_advance = false;
         if (run->flags & abi::kVmRunNia) nia = run->nia, jump = true;
         if (run->flags & abi::kVmRunIrqs) {
             if (run->irq_clear & abi::kVmIrqDec) v.dec_expiry = now + kDecMax, set_dec = true;
@@ -397,6 +399,15 @@ struct Nested : hal::ppc::RadixGuest {
             gpr = seen.gpr, pidr = seen.pidr;
             return true;
         });
+        v.access_data = e.mmio_data;
+        return true;
+    }
+
+    static bool mmio_write_info(Vcpu& v, uint64_t* value, uint8_t* size, bool advance) {
+        if (!v.access.size || !v.access.write) return false;
+        if (value) *value = v.access_data;
+        if (size) *size = v.access.size;
+        if (advance) v.ioevent_advance = true;
         return true;
     }
 };

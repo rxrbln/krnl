@@ -151,6 +151,7 @@ public:
 
     bool protected_mode() const override { return _dpmi.protected_mode(); }
     bool takes(uint32_t vector) const override { return _dpmi.takes(vector); }
+    uint32_t vm86_run_flags() const override { return _dpmi.vm86_run_flags(); }
     void interrupt(abi::x86::VmRegs& regs, uint32_t vector) override { _dpmi.interrupt(regs, vector); }
     void fault(abi::x86::VmRegs& regs, uint32_t vector, uint32_t error) override { _dpmi.fault(regs, vector, error); }
 

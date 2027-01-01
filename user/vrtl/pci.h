@@ -62,7 +62,7 @@ protected:
     }
     uint64_t shm_size() const { return _shm_size; }
     virtual void bar_mapped(uint64_t /*mem_base*/, uint32_t /*port_base*/, uint64_t /*shm_base*/) {}
-    bool msix_enabled() const { return __atomic_load_n(&_msix_control, __ATOMIC_SEQ_CST) & hw::kMsixEnable; }
+    bool msix_enabled() const { return __atomic_load_n(&_msix_control, __ATOMIC_ACQUIRE) & hw::kMsixEnable; }
     uint32_t vectors() const { return static_cast<uint32_t>(_table.size()); }
     void set_line(bool on);
     void message(uint32_t vector); // one of MSI-X, from any thread

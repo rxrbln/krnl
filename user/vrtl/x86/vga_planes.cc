@@ -210,12 +210,74 @@ void Vga::store_fill(uint32_t at, uint32_t count, uint64_t value, uint32_t size)
         ++_dirty_gen;
         return;
     }
-    for (uint32_t i = 0; i < count; ++i)
-        for (uint32_t b = 0; b < size; ++b) store(at + i * size + b, static_cast<uint8_t>(value >> (b * 8u)));
+    // General precomputed-pattern fast path for all write modes (0/2/3, rotate, ALU, bit mask):
+    // _latch is constant across store_fill(), so each byte of value maps to one fixed 32-bit cell value.
+    const uint32_t written = _write_mask;
+    if (!written) return;
+    const uint32_t mode = _gc[kVgaGcMode] & 3u;
+    const uint32_t rotate = _gc[kVgaGcRotate] & 7u;
+    const uint32_t alu = (_gc[kVgaGcRotate] >> 3) & 3u;
+    uint32_t pat[8];
+    bool uniform = true;
+    for (uint32_t b = 0; b < size; ++b) {
+        const uint8_t vb = static_cast<uint8_t>(value >> (b * 8u));
+        const uint8_t rotated = rotate ? static_cast<uint8_t>(vb >> rotate | vb << (8u - rotate)) : vb;
+        uint32_t mask = _bit_mask, data = _latch;
+        if (mode == 0u) data = (repeat(rotated) & ~_set_enable) | (_set_reset & _set_enable);
+        else if (mode == 2u) data = planes(vb);
+        else data = _set_reset, mask &= repeat(rotated);
+        if (alu == 1u) data &= _latch;
+        else if (alu == 2u) data |= _latch;
+        else if (alu == 3u) data ^= _latch;
+        data = (data & mask) | (_latch & ~mask);
+        pat[b] = data & written;
+        if (b && pat[b] != pat[0]) uniform = false;
+    }
+    const uint64_t total64 = uint64_t{count} * size;
+    const uint32_t cmask = static_cast<uint32_t>(_cells.size()) - 1u;
+    uint32_t base = at + _bank * kPlane;
+    const uint32_t start = base & cmask;
+    const uint32_t range_len = total64 > _cells.size() ? static_cast<uint32_t>(_cells.size()) : static_cast<uint32_t>(total64);
+    const uint32_t keep = ~written;
+    uint32_t* const c = _cells.data();
+    if (uniform) {
+        const uint32_t fill = pat[0];
+        if (written == 0xFFFFFFFFu) {
+            if (range_len <= _cells.size() - start) {
+                for (uint32_t i = 0; i < range_len; ++i) c[start + i] = fill;
+            } else {
+                for (uint32_t i = 0; i < range_len; ++i) c[(base + i) & cmask] = fill;
+            }
+        } else if (range_len <= _cells.size() - start) {
+            for (uint32_t i = 0; i < range_len; ++i) c[start + i] = (c[start + i] & keep) | fill;
+        } else {
+            for (uint32_t i = 0; i < range_len; ++i) {
+                uint32_t& cell = c[(base + i) & cmask];
+                cell = (cell & keep) | fill;
+            }
+        }
+    } else if (written == 0xFFFFFFFFu && total64 <= _cells.size() - start) {
+        uint32_t* dst = c + start;
+        for (uint32_t i = 0; i < count; ++i, dst += size)
+            for (uint32_t b = 0; b < size; ++b) dst[b] = pat[b];
+    } else {
+        for (uint32_t i = 0; i < count; ++i, base += size)
+            for (uint32_t b = 0; b < size; ++b) {
+                uint32_t& cell = c[(base + b) & cmask];
+                cell = (cell & keep) | pat[b];
+            }
+    }
+    mark_planar_range(start, range_len);
+    ++_dirty_gen;
 }
 
 void Vga::store_copy(uint32_t at, const uint8_t* src, uint32_t total_bytes) {
     if (!total_bytes || !src) return;
+    const uint32_t mode = _gc[kVgaGcMode] & 3u;
+    if (mode == 1u) {
+        store_fill(at, total_bytes, 0, 1u);
+        return;
+    }
     if (_simple_write0) {
         const uint8_t map = _seq[kVgaSeqMap] & 15u;
         if (!map) return;
@@ -241,6 +303,24 @@ void Vga::store_copy(uint32_t at, const uint8_t* src, uint32_t total_bytes) {
             for (uint32_t i = 0; i < total_bytes; ++i) {
                 uint32_t& cell = c[(base + i) & mask];
                 cell = (cell & keep) | (repeat(src[i]) & written);
+            }
+        }
+        mark_planar_range(start, total_bytes);
+        ++_dirty_gen;
+        return;
+    }
+    if (mode == 2u && (_gc[kVgaGcRotate] & 0x18u) == 0u && _bit_mask == 0xFFFFFFFFu) {
+        const uint32_t written = _write_mask;
+        if (!written) return;
+        const uint32_t keep = ~written, cmask = static_cast<uint32_t>(_cells.size()) - 1u;
+        const uint32_t base = at + _bank * kPlane, start = base & cmask;
+        uint32_t* const c = _cells.data();
+        if (written == 0xFFFFFFFFu && total_bytes <= _cells.size() - start) {
+            for (uint32_t i = 0; i < total_bytes; ++i) c[start + i] = planes(src[i]);
+        } else {
+            for (uint32_t i = 0; i < total_bytes; ++i) {
+                uint32_t& cell = c[(base + i) & cmask];
+                cell = (cell & keep) | (planes(src[i]) & written);
             }
         }
         mark_planar_range(start, total_bytes);

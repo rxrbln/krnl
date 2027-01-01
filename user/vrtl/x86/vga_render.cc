@@ -426,7 +426,11 @@ uint64_t Vga::reg_fingerprint() const {
     h = mix_bytes(h, seq_gc_eff, sizeof(seq_gc_eff));
     h = mix_bytes(h, crtc_eff, sizeof(crtc_eff));
     h = mix_bytes(h, attr_eff, sizeof(attr_eff));
-    h = mix_bytes(h, _dac, sizeof(_dac));
+    if (__builtin_expect(_dac_hash_dirty, 0)) {
+        _dac_hash = mix_bytes(0xCBF29CE484222325ull, _dac, sizeof(_dac));
+        _dac_hash_dirty = false;
+    }
+    h = mix_bytes(h, &_dac_hash, sizeof(_dac_hash));
     const uint32_t meta[4] = {_dac_mask, _dac_bits, _latched_start >> 16, _bank};
     return mix_bytes(h, meta, sizeof(meta));
 }

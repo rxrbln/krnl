@@ -51,57 +51,63 @@ struct Access {
     }
 
     static bool decode(uint32_t insn, Access& a) {
-        struct Form {
-            uint16_t opcode; // the extended one of primary opcode 31, else the primary one without its update bit
-            uint8_t size;
-            bool write, sign, reverse, update;
-        };
-        static constexpr Form kIndexed[] = {
-            {21, 8, false, false, false, false},  {53, 8, false, false, false, true},   // ldx, ldux
-            {23, 4, false, false, false, false},  {55, 4, false, false, false, true},   // lwzx, lwzux
-            {87, 1, false, false, false, false},  {119, 1, false, false, false, true},  // lbzx, lbzux
-            {149, 8, true, false, false, false},  {181, 8, true, false, false, true},   // stdx, stdux
-            {151, 4, true, false, false, false},  {183, 4, true, false, false, true},   // stwx, stwux
-            {215, 1, true, false, false, false},  {247, 1, true, false, false, true},   // stbx, stbux
-            {279, 2, false, false, false, false}, {311, 2, false, false, false, true},  // lhzx, lhzux
-            {341, 4, false, true, false, false},  {373, 4, false, true, false, true},   // lwax, lwaux
-            {343, 2, false, true, false, false},  {375, 2, false, true, false, true},   // lhax, lhaux
-            {407, 2, true, false, false, false},  {439, 2, true, false, false, true},   // sthx, sthux
-            {532, 8, false, false, true, false},  {534, 4, false, false, true, false},  // ldbrx, lwbrx
-            {660, 8, true, false, true, false},   {662, 4, true, false, true, false},   // stdbrx, stwbrx
-            {790, 2, false, false, true, false},  {918, 2, true, false, true, false},   // lhbrx, sthbrx
-        };
-        static constexpr Form kDisplaced[] = {
-            {32, 4, false, false, false, false}, {34, 1, false, false, false, false}, // lwz, lbz
-            {36, 4, true, false, false, false},  {38, 1, true, false, false, false},  // stw, stb
-            {40, 2, false, false, false, false}, {42, 2, false, true, false, false},  // lhz, lha
-            {44, 2, true, false, false, false},                                       // sth
-        };
         const uint32_t primary = insn >> 26;
-        const Form* form = nullptr;
         a = Access{};
         a.reg = (insn >> 21) & 31, a.base = (insn >> 16) & 31;
         a.displacement = static_cast<int16_t>(insn);
+        auto set = [&](uint8_t sz, bool wr, bool sg, bool rev, bool upd) {
+            a.size = sz, a.write = wr, a.sign = sg, a.reverse = rev, a.update = upd;
+            return !a.update || (a.base && (a.write || a.base != a.reg));
+        };
         if (primary == 31) {
-            for (const Form& f : kIndexed)
-                if (f.opcode == ((insn >> 1) & 0x3FF)) form = &f;
             a.indexed = true, a.index = (insn >> 11) & 31;
-        } else if (primary == 58 || primary == 62) { // ld, ldu, lwa; std, stdu
-            static constexpr Form kLoad = {58, 8, false, false, false, false}, kLoadWord = {58, 4, false, true, false, false};
-            static constexpr Form kStore = {62, 8, true, false, false, false};
-            const uint32_t kind = insn & 3;
-            form = primary == 62 ? (kind < 2 ? &kStore : nullptr) : kind < 2 ? &kLoad : kind == 2 ? &kLoadWord : nullptr;
-            a.update = kind == 1;
-            a.displacement &= ~3;
-        } else {
-            for (const Form& f : kDisplaced)
-                if (f.opcode == (primary & ~1u)) form = &f;
-            a.update = primary & 1;
+            switch ((insn >> 1) & 0x3FF) {
+            case 21:  return set(8, false, false, false, false); // ldx
+            case 23:  return set(4, false, false, false, false); // lwzx
+            case 53:  return set(8, false, false, false, true);  // ldux
+            case 55:  return set(4, false, false, false, true);  // lwzux
+            case 87:  return set(1, false, false, false, false); // lbzx
+            case 119: return set(1, false, false, false, true);  // lbzux
+            case 149: return set(8, true,  false, false, false); // stdx
+            case 151: return set(4, true,  false, false, false); // stwx
+            case 181: return set(8, true,  false, false, true);  // stdux
+            case 183: return set(4, true,  false, false, true);  // stwux
+            case 215: return set(1, true,  false, false, false); // stbx
+            case 247: return set(1, true,  false, false, true);  // stbux
+            case 279: return set(2, false, false, false, false); // lhzx
+            case 311: return set(2, false, false, false, true);  // lhzux
+            case 341: return set(4, false, true,  false, false); // lwax
+            case 343: return set(2, false, true,  false, false); // lhax
+            case 373: return set(4, false, true,  false, true);  // lwaux
+            case 375: return set(2, false, true,  false, true);  // lhaux
+            case 407: return set(2, true,  false, false, false); // sthx
+            case 439: return set(2, true,  false, false, true);  // sthux
+            case 532: return set(8, false, false, true,  false); // ldbrx
+            case 534: return set(4, false, false, true,  false); // lwbrx
+            case 660: return set(8, true,  false, true,  false); // stdbrx
+            case 662: return set(4, true,  false, true,  false); // stwbrx
+            case 790: return set(2, false, false, true,  false); // lhbrx
+            case 918: return set(2, true,  false, true,  false); // sthbrx
+            default:  return false;
+            }
         }
-        if (!form) return false;
-        a.size = form->size, a.write = form->write, a.sign = form->sign, a.reverse = form->reverse;
-        a.update |= form->update;
-        return !a.update || (a.base && (a.write || a.base != a.reg)); // the other forms are invalid
+        if (primary == 58 || primary == 62) { // ld, ldu, lwa; std, stdu
+            const uint32_t kind = insn & 3;
+            a.displacement &= ~3;
+            if (primary == 62) return kind < 2 ? set(8, true, false, false, kind == 1) : false;
+            return kind < 2 ? set(8, false, false, false, kind == 1) : kind == 2 ? set(4, false, true, false, false) : false;
+        }
+        const bool upd = (primary & 1) != 0;
+        switch (primary & ~1u) {
+        case 32: return set(4, false, false, false, upd); // lwz, lwzu
+        case 34: return set(1, false, false, false, upd); // lbz, lbzu
+        case 36: return set(4, true,  false, false, upd); // stw, stwu
+        case 38: return set(1, true,  false, false, upd); // stb, stbu
+        case 40: return set(2, false, false, false, upd); // lhz, lhzu
+        case 42: return set(2, false, true,  false, upd); // lha, lhau
+        case 44: return set(2, true,  false, false, upd); // sth, sthu
+        default: return false;
+        }
     }
 };
 

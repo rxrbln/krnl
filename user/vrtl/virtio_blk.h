@@ -30,7 +30,7 @@ private:
     uint8_t transfer(Chain& chain, bool in, uint64_t sector, size_t from, size_t n);
 
 #if !defined(__linux__)
-    struct IoSlot {
+    struct alignas(64) IoSlot {
         abi::IoRing ring{};
         uint32_t shm_id = 0;
         uint8_t* shm_buf = nullptr;

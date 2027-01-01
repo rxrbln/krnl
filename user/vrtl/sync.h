@@ -39,6 +39,7 @@ void futex_wake(uint32_t& word, uint32_t count = 0); // 0: all
 class Event {
 public:
     uint32_t count() const { return __atomic_load_n(&_count, __ATOMIC_SEQ_CST); }
+    uint32_t* word() { return &_count; }
     void signal(uint32_t threads = 0); // wakes that many, 0: all
     void wait(uint32_t seen, uint64_t ns = kNever); // up to ns; it may return early then
 

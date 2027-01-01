@@ -57,6 +57,8 @@ private:
     std::vector<std::unique_ptr<Vcpu>> _cpus;
     Iosapic  _iosapic{};
     uint64_t _entry_iip = kKernelLoadBase;
+    bool     _uart_level = false;
+    bool     _pci_levels[PciBus::kLines]{};
 };
 
 } // namespace vrtl::ia64

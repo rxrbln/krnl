@@ -213,7 +213,7 @@ uint8_t VirtioBlk::transfer(Chain& chain, bool in, uint64_t sector, size_t from,
     off_t at = static_cast<off_t>(sector * kVirtioBlkSector);
     if (at < 0 || static_cast<uint64_t>(n) > static_cast<uint64_t>(INT64_MAX - at)) return kVirtioBlkIoError;
 #if defined(__linux__)
-    constexpr int kMaxIov = 64;
+    constexpr int kMaxIov = 256;
     iovec iov[kMaxIov]{};
     int count = 0;
     size_t queued = 0;

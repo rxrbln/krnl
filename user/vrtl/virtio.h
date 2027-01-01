@@ -32,8 +32,8 @@ public:
     template <class F> bool each(bool writable, size_t at, size_t n, F&& f) const {
         uint8_t* run = nullptr;
         size_t run_len = 0;
-        for (size_t i = writable ? _first_writable : 0, end = writable ? _spans.size() : _first_writable; i < end && n; ++i) {
-            const Span& s = _spans[i];
+        for (size_t i = writable ? _first_writable : 0, end = writable ? _count : _first_writable; i < end && n; ++i) {
+            const Span& s = span_at(i);
             if (at >= s.size) {
                 at -= s.size;
                 continue;
@@ -55,19 +55,36 @@ public:
 
 private:
     friend class Virtqueue;
-    usr::Vec<Span> _spans;
-    size_t _first_writable = 0, _readable = 0, _writable = 0;
+    static constexpr size_t kInlineSpans = 16;
+    const Span& span_at(size_t i) const { return i < kInlineSpans ? _inline[i] : _extra[i - kInlineSpans]; }
+    void clear_spans() {
+        _count = 0;
+        if (_extra.size()) _extra.clear();
+    }
+    bool push_span(const Span& s) {
+        if (_count < kInlineSpans) {
+            _inline[_count++] = s;
+            return true;
+        }
+        if (!_extra.push(s)) return false;
+        ++_count;
+        return true;
+    }
+
+    Span _inline[kInlineSpans]{};
+    usr::Vec<Span> _extra;
+    size_t _count = 0, _first_writable = 0, _readable = 0, _writable = 0;
     uint16_t _head = 0;
 };
 
 // A split virtqueue. Its user locks the mutex.
-class Virtqueue {
+class alignas(64) Virtqueue {
 public:
     static constexpr uint16_t kMax = 256;
 
     // The next request, or false: none, or the queue is broken
     bool pop(Vm& vm, Chain& chain);
-    void unpop(uint16_t n) { _next = static_cast<uint16_t>(_next - n); } // the last ones
+    void unpop(uint16_t n) { _next = static_cast<uint16_t>(_next - n), _avail_cached = false; } // the last ones
     uint16_t popped() const { return _next; }
     // After an unpop() of chains that were too few, popped() of before it: the driver tells of the next one it adds,
     // which the index ask() left may be behind of. True if one came meanwhile.
@@ -81,7 +98,7 @@ public:
     bool ask(Vm& vm, bool wanted);
     bool wants_irq(Vm& vm); // after push()
     void reset();
-    void invalidate() { _desc_ptr = _avail_ptr = _used_ptr = nullptr, _cached_size = 0, _notify_cached = false; }
+    void invalidate() { _desc_ptr = _avail_ptr = _used_ptr = nullptr, _cached_size = 0, _notify_cached = false, _avail_cached = false; }
 
     mutable Mutex mutex;
     uint64_t desc = 0, avail = 0, used = 0;
@@ -93,8 +110,8 @@ private:
     bool ensure_rings(Vm& vm);
 
     uint16_t _next = 0, _used = 0, _told = 0; // _told: the last index an interrupt told of
-    uint16_t _notify_val = 0;
-    bool _notify_cached = false;
+    uint16_t _notify_val = 0, _avail_idx = 0;
+    bool _notify_cached = false, _avail_cached = false;
     uint8_t* _desc_ptr = nullptr;
     uint8_t* _avail_ptr = nullptr;
     uint8_t* _used_ptr = nullptr;
@@ -123,9 +140,12 @@ protected:
     Virtqueue& queue(uint32_t i) { return _queues[i]; }
     const Virtqueue& queue(uint32_t i) const { return _queues[i]; }
     uint32_t queues() const { return _queue_count; }
-    bool running() const { return __atomic_load_n(&_status, __ATOMIC_SEQ_CST) & hw::kVirtioStatusDriverOk; }
+    bool running() const { return __atomic_load_n(&_status, __ATOMIC_ACQUIRE) & hw::kVirtioStatusDriverOk; }
     bool accepted(uint64_t feature) const { return (__atomic_load_n(&_accepted, __ATOMIC_ACQUIRE) & feature) == feature; }
     void interrupt(uint32_t queue); // if the guest wants one after push(); with the queue locked
+    // Split interrupt: prepare under q.mutex, fire outside q.mutex to avoid syscalls/locks while holding q.mutex.
+    bool prepare_interrupt(uint32_t queue, uint16_t& vec);
+    void fire_interrupt(uint16_t vec);
     void offer(uint64_t features) { _offered |= features; }
     // Optional VirtIO 1.2 shared-memory BAR (VIRTIO_PCI_CAP_SHARED_MEMORY_CFG, cap_type = 8) on BAR 4.
     bool add_shm_region(uint8_t shm_id, uint64_t length);

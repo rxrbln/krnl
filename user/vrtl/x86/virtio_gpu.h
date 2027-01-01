@@ -68,6 +68,7 @@ private:
 
     void start() override { (void)_thread.start<VirtioGpu, &VirtioGpu::work>(*this); }
     void notify(uint32_t /*queue*/) override { _work.signal(); }
+    uint32_t* doorbell_word() override { return _work.word(); }
     void reset() override;
     const uint8_t* config(size_t& size) const override { return size = sizeof(_config), reinterpret_cast<const uint8_t*>(&_config); }
     void config_write(uint32_t at, uint32_t size, uint32_t v) override;
@@ -103,7 +104,7 @@ private:
     Ctx3d* context(uint32_t id);
     const uint8_t* contiguous_backing(const Resource& r, uint64_t offset, uint64_t bytes) const;
     bool copy_backing_rows(const Resource& r, uint32_t y0, uint32_t y1, uint32_t* dst, uint32_t dst_stride_px) const;
-    bool rw_backing_bytes(const Resource& r, uint64_t offset, uint8_t* buf, size_t bytes, bool from_guest) const;
+    bool rw_backing_bytes(const Resource& r, uint64_t offset, uint8_t* buf, size_t bytes, bool from_guest, size_t* cursor_bi = nullptr, uint64_t* cursor_pos = nullptr) const;
     void mark_dirty(uint32_t y0, uint32_t y1);
     void mark_dirty_bands(uint32_t y0, uint32_t y1, uint64_t bands);
     void mark_dirty_all() { _dirty = true, _dirty_all = true, _dirty_bands = ~0ull; }

@@ -283,9 +283,20 @@ void Machine::update_lines() {
 }
 
 size_t Machine::vty_read(uint8_t out[16]) {
+    Guard guard(_mutex);
+    const bool prev_irq = _uart.irq();
+    const bool waited = _uart.waiting();
     size_t n = 0;
-    while (n < 16u && (uart_io(hw::kUartLsr, false, 0) & hw::kUartLsrDr))
-        out[n++] = uart_io(hw::kUartRbr, false, 0);
+    while (n < 16u) {
+        uint8_t lsr = 0;
+        _uart.io(hw::kUartLsr, true, lsr);
+        if (!(lsr & hw::kUartLsrDr)) break;
+        uint8_t ch = 0;
+        _uart.io(hw::kUartRbr, true, ch);
+        out[n++] = ch;
+    }
+    if (_uart.irq() != prev_irq) update_lines();
+    wake_console(!waited && _uart.waiting());
     return n;
 }
 

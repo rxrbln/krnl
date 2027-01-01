@@ -39,10 +39,14 @@ bool Hart::power_on(uint64_t pc, uint64_t a1) {
     return true;
 }
 
-void Hart::fence(Hart& caller) {
+uint32_t Hart::begin_fence(Hart& caller) {
     const uint32_t want = __atomic_add_fetch(&_fences, 1u, __ATOMIC_SEQ_CST);
+    if (this != &caller) signal();
+    return want;
+}
+
+void Hart::wait_fence(uint32_t want, Hart& caller) {
     if (this == &caller) return;
-    signal();
     constexpr uint64_t kPollNs = 100'000;
     for (;;) {
         const uint32_t cur = __atomic_load_n(&_fenced, __ATOMIC_SEQ_CST);
@@ -93,17 +97,28 @@ void Hart::take_signals(abi::VmRun& r) {
 void Hart::work() {
     abi::VmRun r{};
     const uint64_t hz = _vm.caps().counter_hz;
+    uint32_t prev_signals = ~0u;
     while (!_machine.stopped()) {
         const uint32_t seen = __atomic_load_n(&_signals, __ATOMIC_SEQ_CST);
-        take_signals(r);
-        if (!running()) {
+        if (__builtin_expect(seen != prev_signals || _flush, 0)) {
+            take_signals(r);
+            prev_signals = seen;
+        }
+        if (!__atomic_load_n(&_running, __ATOMIC_ACQUIRE)) {
             wait(seen, kNever);
             continue;
         }
-        const uint64_t now = time();
-        if (now >= _timer) r.irq_set |= abi::kVmIrqTimer;
-        const uint64_t left = _timer - now; // until the timer, if it is still to come; split so that no part overflows
-        const uint64_t ns = _timer == kNever || now >= _timer ? kNever : left / hz * 1'000'000'000u + left % hz * 1'000'000'000u / hz;
+        uint64_t ns = kNever;
+        if (_timer != kNever) {
+            const uint64_t now = time();
+            if (now >= _timer) {
+                r.flags |= abi::kVmRunIrqs;
+                r.irq_set |= abi::kVmIrqTimer;
+            } else {
+                const uint64_t left = _timer - now; // split so no part overflows
+                ns = left / hz * 1'000'000'000u + left % hz * 1'000'000'000u / hz;
+            }
+        }
         if (_waits && !(((r.sip & ~r.irq_clear) | r.irq_set) & r.sie)) {
             wait(seen, ns);
             continue;
@@ -113,11 +128,11 @@ void Hart::work() {
         r.limit_us = ns == kNever ? 0 : static_cast<uint32_t>(ns / 1000u >= kMostUs ? kMostUs : ns / 1000u + 1u);
         __atomic_store_n(&_state, uint32_t{kGuest}, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&_signals, __ATOMIC_SEQ_CST) != seen) {
-            __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_RELEASE);
             continue;
         }
         const int32_t e = _vm.call(_ring, abi::kVmRun, &r, _index);
-        __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_RELEASE);
         r.flags = 0, r.irq_set = r.irq_clear = 0;
         if (e != 0) {
             fprintf(stderr, "\r\nvrtl: the kernel cannot run hart %u: error %d%s\r\n", _index, e, e == abi::kErrNoMem ? " (no memory left)" : "");

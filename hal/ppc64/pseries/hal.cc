@@ -221,6 +221,10 @@ hal::Vcpu* vcpu_create_op(hal::Vm& vm) {
 bool vcpu_get_regs_op(hal::Vcpu& v, abi::VmRegs* out) { return g_nested.get_regs(nested_vcpu(v), out); }
 bool vcpu_set_regs_op(hal::Vcpu& v, const abi::VmRegs& in) { return g_nested.set_regs(nested_vcpu(v), in); }
 
+bool vcpu_mmio_write_info_op(hal::Vcpu& v, uint64_t* value, uint8_t* size, bool advance) {
+    return g_nested.mmio_write_info(nested_vcpu(v), value, size, advance);
+}
+
 // The hypervisor above keeps the host's registers; the host's decrementer, which it stops meanwhile, limits the run.
 // It is set again, since QEMU 11 gives it back negated.
 bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
@@ -345,6 +349,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
         .vcpu_get_regs = vcpu_get_regs_op,
         .vcpu_set_regs = vcpu_set_regs_op,
         .vcpu_run = vcpu_run_op,
+        .vcpu_mmio_write_info = vcpu_mmio_write_info_op,
     };
 
     const hal::BootInfo boot{

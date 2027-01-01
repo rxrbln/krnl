@@ -23,7 +23,10 @@ void IoApic::deliver(uint32_t pin) {
     const uint32_t vec = static_cast<uint32_t>(e & 0xFFu);
     if ((mode == kApicFixed || mode == kApicLowest) && vec < 16u) return; // never latch RemoteIrr on illegal vector
     const bool accepted = _machine.interrupt({.dest = static_cast<uint32_t>(e >> 56), .vector = vec, .mode = static_cast<ApicMode>(mode), .logical = (e & kApicLogical) != 0, .level = level});
-    if (accepted && level && (mode == kApicFixed || mode == kApicLowest)) e |= kIoApicRemoteIrr;
+    if (accepted && level && (mode == kApicFixed || mode == kApicLowest)) {
+        e |= kIoApicRemoteIrr;
+        _remote_irr_mask |= 1u << pin;
+    }
 }
 
 void IoApic::set(uint32_t pin, bool on) {
@@ -34,10 +37,15 @@ void IoApic::set(uint32_t pin, bool on) {
 }
 
 void IoApic::end_of_interrupt(uint32_t vector) {
-    for (uint32_t pin = 0; pin < kPins; ++pin) {
+    uint32_t mask = _remote_irr_mask;
+    if (!mask) return;
+    while (mask) {
+        const uint32_t pin = static_cast<uint32_t>(__builtin_ctz(mask));
+        mask &= mask - 1u;
         uint64_t& e = _entries[pin];
-        if ((e & 0xFFu) != vector || !(e & kIoApicRemoteIrr)) continue;
+        if ((e & 0xFFu) != vector) continue;
         e &= ~uint64_t{kIoApicRemoteIrr};
+        _remote_irr_mask &= ~(1u << pin);
         if (_lines >> pin & 1u) deliver(pin);
     }
 }
@@ -66,8 +74,12 @@ void IoApic::write(uint32_t at, uint32_t v) {
     uint64_t& e = _entries[pin];
     if (i & 1u) e = (e & 0xFFFFFFFFu) | static_cast<uint64_t>(v) << 32;
     else e = (e & ~0xFFFFFFFFull) | (v & ~kReadOnly) | (e & kReadOnly);
-    if (!(e & kApicLevel)) e &= ~uint64_t{kIoApicRemoteIrr};
-    else if (_lines >> pin & 1u) deliver(pin);
+    if (!(e & kApicLevel)) {
+        e &= ~uint64_t{kIoApicRemoteIrr};
+        _remote_irr_mask &= ~(1u << pin);
+    } else if (_lines >> pin & 1u) {
+        deliver(pin);
+    }
 }
 
 } // namespace vrtl

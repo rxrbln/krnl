@@ -35,25 +35,69 @@ void Vga::render_text(Vm& vm, uint64_t now, Picture& p, uint64_t dirty_bands) co
     const uint32_t* const cell_data = _cells.data();
     const uint32_t band_h = (h + 63u) >> 6;
     auto render_rows = [&](uint32_t y0, uint32_t y1) {
+        constexpr uint32_t kMaxCachedCols = 256;
+        uint32_t cell_bg[kMaxCachedCols], cell_fg[kMaxCachedCols], cell_glyph[kMaxCachedCols];
+        uint8_t cell_flags[kMaxCachedCols]; // bit 0: join_lines, bit 1: underline_attr, bit 2: is_cursor
+        uint32_t cached_addr = ~0u, cached_cols = 0;
         for (uint32_t y = y0; y < y1; ++y) {
             const Row r = row(y, p.sy, height);
             const uint32_t pan = dots == 8 ? r.pan & 7u : r.pan >= 8 ? 0 : r.pan + 1u;
             uint32_t* const row_dst = &p.pixels[size_t{y} * w];
             uint32_t* to = pan ? _line_buf.data() : row_dst;
             const uint32_t col_end = pan ? columns + 1u : columns;
-            for (uint32_t column = 0; column < col_end; ++column, to += dots) {
-                const uint32_t at = (r.address + column) & 0x3FFFu;
-                const uint8_t c = mem ? mem[at * 2u] : 0, a = mem ? mem[at * 2u + 1u] : 0;
-                const uint32_t back = colors[a >> 4 & (blinks ? 7u : 15u)], fore = blinks && (a & 0x80u) && slow ? back : colors[a & 15u];
-                uint32_t bits = (cell_data[fonts[a >> 3 & 1u] + c * kGlyph + r.scan] >> 16 & 0xFFu) << 1;
-                if ((c & 0xE0u) == 0xC0u && join_lines) bits |= bits >> 1 & 1u; // joins line drawing
-                if ((r.scan == underline && (a & 0x77u) == 1u) || (shown && at == cursor && r.scan >= first && r.scan <= last)) bits = 0x1FF;
-                if (bits == 0u) {
-                    for (uint32_t x = 0; x < dots; ++x) to[x] = back;
-                } else if (bits == 0x1FFu) {
-                    for (uint32_t x = 0; x < dots; ++x) to[x] = fore;
-                } else {
-                    for (uint32_t x = 0; x < dots; ++x) to[x] = bits & 0x100u >> x ? fore : back;
+            if (col_end <= kMaxCachedCols) {
+                if (r.address != cached_addr || col_end > cached_cols) {
+                    cached_addr = r.address;
+                    cached_cols = col_end;
+                    const uint32_t bg_mask = blinks ? 7u : 15u;
+                    for (uint32_t column = 0; column < col_end; ++column) {
+                        const uint32_t at = (r.address + column) & 0x3FFFu;
+                        const uint8_t c = mem ? mem[at * 2u] : 0, a = mem ? mem[at * 2u + 1u] : 0;
+                        const uint32_t back = colors[a >> 4 & bg_mask];
+                        cell_bg[column] = back;
+                        cell_fg[column] = (blinks && (a & 0x80u) && slow) ? back : colors[a & 15u];
+                        cell_glyph[column] = fonts[a >> 3 & 1u] + c * kGlyph;
+                        cell_flags[column] = static_cast<uint8_t>(
+                            (((c & 0xE0u) == 0xC0u && join_lines) ? 1u : 0u) |
+                            (((a & 0x77u) == 1u) ? 2u : 0u) |
+                            ((shown && at == cursor) ? 4u : 0u));
+                    }
+                }
+                const bool ul_scan = r.scan == underline;
+                const bool cur_scan = shown && r.scan >= first && r.scan <= last;
+                for (uint32_t column = 0; column < col_end; ++column, to += dots) {
+                    const uint32_t back = cell_bg[column], fore = cell_fg[column];
+                    const uint8_t fl = cell_flags[column];
+                    uint32_t bits;
+                    if ((ul_scan && (fl & 2u)) || (cur_scan && (fl & 4u))) {
+                        bits = 0x1FFu;
+                    } else {
+                        bits = (cell_data[cell_glyph[column] + r.scan] >> 16 & 0xFFu) << 1;
+                        if (fl & 1u) bits |= bits >> 1 & 1u;
+                    }
+                    if (bits == 0u) {
+                        for (uint32_t x = 0; x < dots; ++x) to[x] = back;
+                    } else if (bits == 0x1FFu) {
+                        for (uint32_t x = 0; x < dots; ++x) to[x] = fore;
+                    } else {
+                        for (uint32_t x = 0; x < dots; ++x) to[x] = bits & (0x100u >> x) ? fore : back;
+                    }
+                }
+            } else {
+                for (uint32_t column = 0; column < col_end; ++column, to += dots) {
+                    const uint32_t at = (r.address + column) & 0x3FFFu;
+                    const uint8_t c = mem ? mem[at * 2u] : 0, a = mem ? mem[at * 2u + 1u] : 0;
+                    const uint32_t back = colors[a >> 4 & (blinks ? 7u : 15u)], fore = blinks && (a & 0x80u) && slow ? back : colors[a & 15u];
+                    uint32_t bits = (cell_data[fonts[a >> 3 & 1u] + c * kGlyph + r.scan] >> 16 & 0xFFu) << 1;
+                    if ((c & 0xE0u) == 0xC0u && join_lines) bits |= bits >> 1 & 1u; // joins line drawing
+                    if ((r.scan == underline && (a & 0x77u) == 1u) || (shown && at == cursor && r.scan >= first && r.scan <= last)) bits = 0x1FF;
+                    if (bits == 0u) {
+                        for (uint32_t x = 0; x < dots; ++x) to[x] = back;
+                    } else if (bits == 0x1FFu) {
+                        for (uint32_t x = 0; x < dots; ++x) to[x] = fore;
+                    } else {
+                        for (uint32_t x = 0; x < dots; ++x) to[x] = bits & 0x100u >> x ? fore : back;
+                    }
                 }
             }
             if (pan) memcpy(row_dst, _line_buf.data() + pan, w * sizeof(uint32_t));

@@ -45,9 +45,10 @@ void Board::console_write(const uint8_t* p, size_t n) {
 
 uint8_t Board::uart_io(uint32_t reg, bool write, uint8_t v) {
     Guard guard(_mutex);
+    const bool prev_irq = _uart.irq();
     const bool waited = _uart.waiting();
     _uart.io(reg, !write, v);
-    update_lines();
+    if (_uart.irq() != prev_irq) update_lines();
     if ((!waited && _uart.waiting()) || (_full && _uart.room())) _waker.wake();
     return v;
 }
@@ -130,24 +131,50 @@ Stop Board::run() {
         fprintf(stderr, "vrtl: no thread for a CPU\r\n");
         stop(Stop::kError);
     }
+    uint8_t pending[256];
+    size_t pending_pos = 0, pending_len = 0;
     while (!stopped()) {
         bool typing = false;
+        size_t max_read = 0;
         {
             Guard guard(_mutex);
-            typing = !_console.at_end() && (_virtio_console != nullptr || _uart.room() != 0);
+            if (pending_pos < pending_len) {
+                const size_t rem = pending_len - pending_pos;
+                if (_virtio_console && _virtio_console->push_input(pending + pending_pos, rem)) {
+                    pending_pos = pending_len = 0;
+                } else if (_uart.room() != 0) {
+                    const bool prev_irq = _uart.irq();
+                    while (pending_pos < pending_len && _uart.room() != 0) _uart.receive(pending[pending_pos++]);
+                    if (_uart.irq() != prev_irq) update_lines();
+                    if (pending_pos == pending_len) pending_pos = pending_len = 0;
+                }
+            }
+            const size_t room = _uart.room();
+            max_read = _virtio_console != nullptr ? sizeof(pending) : room;
+            typing = (pending_pos == pending_len) && !_console.at_end() && max_read != 0;
             _full = !typing;
         }
         pollfd fds[] = {{_waker.fd(), POLLIN, 0}, {0, POLLIN, 0}};
         poll(fds, typing ? 2 : 1, -1);
         _waker.clear((fds[0].revents & POLLIN) != 0);
-        const int c = typing && fds[1].revents ? _console.read(0) : -1;
+        if (typing && fds[1].revents) {
+            pending_pos = pending_len = 0;
+            for (; pending_len < max_read; ++pending_len) {
+                const int c = _console.read(0);
+                if (c < 0) break;
+                pending[pending_len] = static_cast<uint8_t>(c);
+                if (_console.quit()) break;
+            }
+        }
         if (_console.quit()) stop(Stop::kQuit);
-        const uint8_t ch = static_cast<uint8_t>(c);
-        const bool delivered = c >= 0 && _virtio_console && _virtio_console->push_input(&ch, 1);
+        if (pending_pos < pending_len && _virtio_console && _virtio_console->push_input(pending + pending_pos, pending_len - pending_pos))
+            pending_pos = pending_len = 0;
         Guard guard(_mutex);
-        if (c >= 0 && !delivered && _uart.room() != 0) {
-            _uart.receive(ch);
-            update_lines();
+        if (pending_pos < pending_len && _uart.room() != 0) {
+            const bool prev_irq = _uart.irq();
+            while (pending_pos < pending_len && _uart.room() != 0) _uart.receive(pending[pending_pos++]);
+            if (_uart.irq() != prev_irq) update_lines();
+            if (pending_pos == pending_len) pending_pos = pending_len = 0;
         }
         _uart.flush();
         _console.flush();

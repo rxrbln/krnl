@@ -124,6 +124,18 @@ struct Hyp : hal::Stage2<GuestPte> {
         return !high.failed;
     }
 
+    static bool mmio_write_info(Vcpu& v, uint64_t* value, uint8_t* size, bool advance) {
+        if (!v.access.size || !v.access.write) return false;
+        if (value) {
+            const uint64_t raw = v.x[v.access.reg];
+            const unsigned unused = 64 - v.access.size * 8u;
+            *value = (raw << unused) >> unused;
+        }
+        if (size) *size = v.access.size;
+        if (advance) v.pc += v.access.len, v.access.size = 0;
+        return true;
+    }
+
     // With interrupts off, and the guest's floating-point registers in the CPU. The caller restores sstatus.
     void run(Vcpu& v, uint32_t cpu, void*& last, abi::VmRun* run) {
         using namespace hw::riscv;
@@ -138,7 +150,8 @@ struct Hyp : hal::Stage2<GuestPte> {
             v.pc += v.access.len;
         }
         v.access.size = 0;
-        if (run->flags & abi::kVmRunFlush) v.cpu = ~0u;
+        const bool want_icache = (run->flags & abi::kVmRunFlush) != 0;
+        if (want_icache) v.cpu = ~0u;
         if (run->flags & abi::kVmRunIrqs) v.pending = ((v.pending & ~run->irq_clear) | run->irq_set) & kVsInterrupts;
 
         const uint64_t sstatus = KRNL_CSR_READ("sstatus");
@@ -159,8 +172,12 @@ struct Hyp : hal::Stage2<GuestPte> {
         KRNL_CSR_WRITE(KRNL_CSR_VSTVAL, v.stval);
         KRNL_CSR_WRITE(KRNL_CSR_VSATP, v.satp);
         KRNL_CSR_WRITE(KRNL_CSR_HGATP, kHgatpSv39x4 | (v.vm->root >> 12));
-        // fence.i: the vCPU may have written code on another hart, or asks for it by kVmRunFlush
-        if (stale(v, cpu, last)) asm volatile(".word %c0\n.word %c1\nfence.i" : : "i"(kInsnHfenceGvma), "i"(kInsnHfenceVvma) : "memory");
+        // Only flush i-cache on explicit kVmRunFlush (remote fence.i / SMC) or CPU migration; normal TLB staleness only needs hfence.
+        const bool migrated = v.cpu != cpu;
+        if (stale(v, cpu, last)) {
+            if (want_icache || migrated) asm volatile(".word %c0\n.word %c1\nfence.i" : : "i"(kInsnHfenceGvma), "i"(kInsnHfenceVvma) : "memory");
+            else asm volatile(".word %c0\n.word %c1" : : "i"(kInsnHfenceGvma), "i"(kInsnHfenceVvma) : "memory");
+        }
 
         hal_guest_enter(&v);
 

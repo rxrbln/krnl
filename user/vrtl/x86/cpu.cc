@@ -336,12 +336,21 @@ bool Cpu::run(abi::x86::VmRun& r) {
 bool Cpu::handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now) {
     if (__builtin_expect(r.out_count != 0u, 0)) {
         const uint32_t count = r.out_count > abi::x86::kVmOutBufMax ? abi::x86::kVmOutBufMax : r.out_count;
-        for (uint32_t i = 0; i < count; ++i) {
+        for (uint32_t i = 0; i < count;) {
             const abi::x86::VmOutEntry& e = r.out_buf[i];
+            if (e.port == hw::kVgaDacData && e.size == 1u) {
+                uint8_t dac_bytes[abi::x86::kVmOutBufMax];
+                uint32_t run_len = 0;
+                while (i < count && r.out_buf[i].port == hw::kVgaDacData && r.out_buf[i].size == 1u)
+                    dac_bytes[run_len++] = static_cast<uint8_t>(r.out_buf[i++].data);
+                _machine.vga_write_dac_bulk(dac_bytes, run_len);
+                continue;
+            }
             if (e.size >= 1u && e.size <= 4u) {
                 uint32_t v = e.data;
                 _machine.port_io(e.port, false, e.size, v, now);
             }
+            ++i;
         }
         r.out_count = 0;
     }
@@ -373,6 +382,14 @@ bool Cpu::handle(abi::x86::VmRun& r, uint64_t until, uint64_t& now) {
         if (ex.io_size > 4) return false;
         if (firmware && (ex.io_port == kFirmwarePort || ex.io_port == kVideoPort) && !ex.io_is_in) {
             now = 0;
+            const uint8_t vfn = static_cast<uint8_t>(ex.io_data);
+            if (ex.io_port == kVideoPort && (vfn == 5u || vfn == 7u) && !_stats) {
+                abi::x86::VmRegs regs{};
+                regs.rbx = r.rbx, regs.rcx = r.rcx, regs.rdx = r.rdx;
+                firmware->video_service(_machine, regs, vfn);
+                r.exit.irq_ready = (r.rflags & kEflagsIf) ? 1u : 0u;
+                return true;
+            }
             abi::x86::VmRegs regs{};
             if (!get_regs(regs)) return false;
             if (_stats) {
@@ -877,7 +894,7 @@ void Cpu::work() {
                 continue;
             }
             const bool ok = run(r);
-            __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_RELEASE);
             if (!ok) {
                 flush_regs();
                 return _machine.stop(Machine::Stop::kError);
@@ -933,7 +950,7 @@ void Cpu::work() {
         const uint8_t tpr_in = static_cast<uint8_t>((_lapic.read(kApicTpr) >> 4) & 0xFu);
         r.cr8 = tpr_in;
         const bool ok = run(r);
-        __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_RELEASE);
         if (!ok) {
             flush_regs();
             return _machine.stop(Machine::Stop::kError);

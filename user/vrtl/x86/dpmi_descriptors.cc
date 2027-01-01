@@ -66,14 +66,17 @@ uint16_t Dpmi::allocate_selectors(uint32_t n) {
 }
 
 uint16_t Dpmi::selector_for(uint32_t base, uint32_t limit, uint16_t attributes) {
-    const uint16_t s = allocate_selectors(1);
-    if (!s) return 0;
-    *descriptor(s) = make(base, limit, attributes);
-    if (!update(s)) {
-        *descriptor(s) = 0, _used[s >> 3] = 0;
+    uint32_t slot = kFirstSelector;
+    for (; slot < kSelectors && slot < _used.size() && _used[slot]; ++slot) {}
+    if (slot >= kSelectors) return 0;
+    if (slot >= _used.size()) _used.resize(slot + 1u), _table.resize(slot + 1u);
+    _used[slot] = 1;
+    _table[slot] = make(base, limit, attributes);
+    if (!_vm.set_ldt(slot, 1, &_table[slot])) {
+        _used[slot] = 0, _table[slot] = 0;
         return 0;
     }
-    return s;
+    return static_cast<uint16_t>(slot << 3 | 7u);
 }
 
 uint32_t Dpmi::address(uint16_t selector, uint64_t offset) {

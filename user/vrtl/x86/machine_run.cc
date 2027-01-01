@@ -173,19 +173,9 @@ void Machine::run_alone() {
             }
         }
         until = min(until, min(next_input, _next_frame));
-        const bool dpmi_pm = _firmware && _firmware->protected_mode();
-        if (_firmware && !dpmi_pm) _dpmi_int31_hooked = _firmware->takes(0x31u);
         if (!_vm.software()) {
             r.flags |= abi::x86::kVmRunOutBuf;
-            if (vm86 && _firmware) {
-                if (!dpmi_pm) {
-                    if (_firmware->takes(0x1Cu) || _firmware->takes(0x23u) || _firmware->takes(0x24u)) {
-                        r.flags |= abi::x86::kVmRunTrapDpmiInts;
-                    }
-                } else if (!_dpmi_int31_hooked) {
-                    r.flags |= abi::x86::kVmRunFastDpmiInt31;
-                }
-            }
+            if (vm86 && _firmware) r.flags |= _firmware->vm86_run_flags();
         }
         if (until > now) {
             const uint64_t dt = until - now;

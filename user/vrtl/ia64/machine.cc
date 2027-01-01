@@ -230,12 +230,14 @@ void Machine::update_lines() {
     bool pci[PciBus::kLines]{};
     pci_lines(pci);
     if (_vm.irqchip()) {
-        _vm.set_irq(kUartIrq, uart_irq);
-        for (uint32_t i = 0; i < PciBus::kLines; ++i) _vm.set_irq(kPciIrqBase + i, pci[i]);
+        if (uart_irq != _uart_level) _vm.set_irq(kUartIrq, _uart_level = uart_irq);
+        for (uint32_t i = 0; i < PciBus::kLines; ++i)
+            if (pci[i] != _pci_levels[i]) _vm.set_irq(kPciIrqBase + i, _pci_levels[i] = pci[i]);
         return;
     }
-    deliver_irq(_iosapic.set_level(kUartIrq, uart_irq));
-    for (uint32_t i = 0; i < PciBus::kLines; ++i) deliver_irq(_iosapic.set_level(kPciIrqBase + i, pci[i]));
+    if (uart_irq != _uart_level) deliver_irq(_iosapic.set_level(kUartIrq, _uart_level = uart_irq));
+    for (uint32_t i = 0; i < PciBus::kLines; ++i)
+        if (pci[i] != _pci_levels[i]) deliver_irq(_iosapic.set_level(kPciIrqBase + i, _pci_levels[i] = pci[i]));
 }
 
 } // namespace vrtl::ia64

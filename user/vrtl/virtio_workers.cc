@@ -30,7 +30,10 @@ void VirtioWorkers::stop() {
 
 // running() is false: no thread takes another request.
 void VirtioWorkers::reset() {
-    for (uint32_t i = 0; i < queues(); ++i) Guard(queue(i).mutex);
+    for (uint32_t i = 0; i < queues(); ++i) {
+        Guard guard(queue(i).mutex);
+        __atomic_store_n(&_queue_slots[i].asked, uint8_t{0}, __ATOMIC_RELEASE);
+    }
     for (uint32_t busy; (busy = __atomic_load_n(&_busy, __ATOMIC_SEQ_CST)) != 0;) futex_wait(_busy, busy);
 }
 
@@ -75,10 +78,13 @@ void VirtioWorkers::work() {
         bool waits = false;
         for (uint32_t k = 0; k < nq && running() && !__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE); ++k) {
             const uint32_t i = (start + k) % nq;
-            if (__atomic_load_n(&_queue_active[i], __ATOMIC_ACQUIRE)) continue;
+            ActiveSlot& slot = _queue_slots[i];
+            if (__atomic_load_n(&slot.active, __ATOMIC_ACQUIRE) || __atomic_load_n(&slot.asked, __ATOMIC_ACQUIRE)) continue;
             Guard guard(queue(i).mutex);
-            if (!running() || __atomic_load_n(&_queue_active[i], __ATOMIC_ACQUIRE)) continue;
-            waits |= queue(i).ask(_vm, true);
+            if (!running() || __atomic_load_n(&slot.active, __ATOMIC_ACQUIRE) || __atomic_load_n(&slot.asked, __ATOMIC_RELAXED)) continue;
+            const bool more = queue(i).ask(_vm, true);
+            __atomic_store_n(&slot.asked, uint8_t{1}, __ATOMIC_RELEASE);
+            waits |= more;
         }
         if (!waits && !__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE)) work_wait(seen);
         __atomic_sub_fetch(&_idle, 1u, __ATOMIC_SEQ_CST);
@@ -86,44 +92,64 @@ void VirtioWorkers::work() {
 }
 
 bool VirtioWorkers::take(uint32_t i, Chain& chain) {
-    Virtqueue& q = queue(i);
-    Guard guard(q.mutex);
-    if (__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE) || !running() || !q.pop(_vm, chain)) return false;
-    (void)q.ask(_vm, false);
-    __atomic_add_fetch(&_queue_active[i], 1u, __ATOMIC_SEQ_CST);
-    __atomic_add_fetch(&_busy, 1u, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&_idle, __ATOMIC_RELAXED) && q.waiting(_vm)) work_signal(1);
+    bool wake_peer = false;
+    {
+        Virtqueue& q = queue(i);
+        Guard guard(q.mutex);
+        if (__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE) || !running() || !q.pop(_vm, chain)) return false;
+        (void)q.ask(_vm, false);
+        __atomic_store_n(&_queue_slots[i].asked, uint8_t{0}, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&_queue_slots[i].active, 1u, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&_busy, 1u, __ATOMIC_SEQ_CST);
+        wake_peer = __atomic_load_n(&_idle, __ATOMIC_RELAXED) && q.waiting(_vm);
+    }
+    if (wake_peer) work_signal(1);
     return true;
 }
 
 bool VirtioWorkers::finish_and_take(uint32_t i, uint16_t head, size_t written, Chain& next, uint32_t& pending) {
     constexpr uint32_t kMaxBatch = 16;
+    bool fire_irq = false;
+    uint16_t irq_vec = 0;
+    bool wake_peer = false;
+    bool took = false;
     {
         Virtqueue& q = queue(i);
         Guard guard(q.mutex);
         q.put(_vm, head, written);
         if (++pending >= kMaxBatch) {
             q.publish(_vm);
-            if (running()) interrupt(i);
+            if (running()) fire_irq = prepare_interrupt(i, irq_vec);
             pending = 0;
         }
         const bool alive = !__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE) && running();
         if (alive && q.pop(_vm, next)) {
-            if (__atomic_load_n(&_idle, __ATOMIC_RELAXED) && q.waiting(_vm)) work_signal(1);
-            return true;
-        }
-        if (pending) {
-            q.publish(_vm);
-            if (running()) interrupt(i);
-            pending = 0;
-        }
-        if (__atomic_sub_fetch(&_queue_active[i], 1u, __ATOMIC_SEQ_CST) == 0u && alive && q.ask(_vm, true) && running() && q.pop(_vm, next)) {
-            __atomic_add_fetch(&_queue_active[i], 1u, __ATOMIC_SEQ_CST);
-            (void)q.ask(_vm, false);
-            if (__atomic_load_n(&_idle, __ATOMIC_RELAXED) && q.waiting(_vm)) work_signal(1);
-            return true;
+            wake_peer = __atomic_load_n(&_idle, __ATOMIC_RELAXED) && q.waiting(_vm);
+            took = true;
+        } else {
+            if (pending) {
+                q.publish(_vm);
+                if (running()) fire_irq |= prepare_interrupt(i, irq_vec);
+                pending = 0;
+            }
+            if (__atomic_sub_fetch(&_queue_slots[i].active, 1u, __ATOMIC_SEQ_CST) == 0u && alive) {
+                const bool more = q.ask(_vm, true);
+                if (more && running() && q.pop(_vm, next)) {
+                    __atomic_add_fetch(&_queue_slots[i].active, 1u, __ATOMIC_SEQ_CST);
+                    (void)q.ask(_vm, false);
+                    __atomic_store_n(&_queue_slots[i].asked, uint8_t{0}, __ATOMIC_RELEASE);
+                    wake_peer = __atomic_load_n(&_idle, __ATOMIC_RELAXED) && q.waiting(_vm);
+                    took = true;
+                } else {
+                    __atomic_store_n(&_queue_slots[i].asked, uint8_t{1}, __ATOMIC_RELEASE);
+                }
+            }
         }
     }
+    // Issue interrupt syscall and futex_wake strictly outside q.mutex.
+    if (fire_irq) fire_interrupt(irq_vec);
+    if (wake_peer) work_signal(1);
+    if (took) return true;
     if (__atomic_sub_fetch(&_busy, 1u, __ATOMIC_SEQ_CST) == 0 && !running()) futex_wake(_busy);
     return false;
 }

@@ -696,13 +696,23 @@ uint32_t VirtioGpu::create_3d(const VgpuResourceCreate3d& c) {
     return kVgpuRespOkNoData;
 }
 
-bool VirtioGpu::rw_backing_bytes(const Resource& r, uint64_t offset, uint8_t* buf, size_t bytes, bool from_guest) const {
+bool VirtioGpu::rw_backing_bytes(const Resource& r, uint64_t offset, uint8_t* buf, size_t bytes, bool from_guest, size_t* cursor_bi, uint64_t* cursor_pos) const {
     if (!bytes) return true;
     size_t bi = 0u;
     uint64_t boff = offset;
+    if (cursor_bi && cursor_pos && *cursor_bi < r.backing.size() && offset >= *cursor_pos) {
+        bi = *cursor_bi;
+        boff = offset - *cursor_pos;
+    }
+    uint64_t entry_start = offset - boff;
     while (bi < r.backing.size() && boff >= r.backing[bi].length) {
         boff -= r.backing[bi].length;
+        entry_start += r.backing[bi].length;
         ++bi;
+    }
+    if (cursor_bi && cursor_pos) {
+        *cursor_bi = bi;
+        *cursor_pos = entry_start;
     }
     size_t left = bytes;
     while (left) {
@@ -715,15 +725,18 @@ bool VirtioGpu::rw_backing_bytes(const Resource& r, uint64_t offset, uint8_t* bu
         const uint64_t avail = e.length - boff;
         const size_t part = avail < left ? static_cast<size_t>(avail) : left;
         if (boff > ~uint64_t{0} - e.addr) return false;
-        uint8_t* const guest = _vm.at(e.addr + boff, part);
+        uint8_t* const guest = from_guest ? _vm.at(e.addr + boff, part) : _vm.at_write(e.addr + boff, part);
         if (!guest) return false;
-        if (!from_guest && _vm.has_shown() && _vm.is_readonly_shown(e.addr + boff, part)) return false;
         if (from_guest) memcpy(buf, guest, part);
         else memcpy(guest, buf, part);
         buf += part;
         left -= part;
         boff += part;
-        if (boff == e.length) boff = 0u, ++bi;
+        if (boff == e.length) boff = 0u, entry_start += e.length, ++bi;
+    }
+    if (cursor_bi && cursor_pos) {
+        *cursor_bi = bi;
+        *cursor_pos = entry_start;
     }
     return true;
 }
@@ -788,16 +801,18 @@ uint32_t VirtioGpu::transfer_3d(const VgpuTransferHost3d& t, bool to_host) {
         std::vector<uint32_t> conv_row;
         const bool need_conv = r->format != kVgpuFmtB8G8R8A8Unorm2d;
         if (!to_host && need_conv) conv_row.resize(t.width);
+        size_t cur_bi = 0u;
+        uint64_t cur_pos = 0u;
         for (uint32_t y = 0u; y < t.height; ++y) {
             uint32_t* const row = &r->pixels[size_t{t.y + y} * r->width + t.x];
             const uint64_t goff = t.offset + uint64_t{y} * guest_stride;
             if (!to_host && need_conv) {
                 unconvert_row(conv_row.data(), row, t.width, r->format);
-                if (!rw_backing_bytes(*r, goff, reinterpret_cast<uint8_t*>(conv_row.data()), static_cast<size_t>(row_bytes), false)) {
+                if (!rw_backing_bytes(*r, goff, reinterpret_cast<uint8_t*>(conv_row.data()), static_cast<size_t>(row_bytes), false, &cur_bi, &cur_pos)) {
                     return kVgpuRespErrUnspec;
                 }
             } else {
-                if (!rw_backing_bytes(*r, goff, reinterpret_cast<uint8_t*>(row), static_cast<size_t>(row_bytes), to_host)) {
+                if (!rw_backing_bytes(*r, goff, reinterpret_cast<uint8_t*>(row), static_cast<size_t>(row_bytes), to_host, &cur_bi, &cur_pos)) {
                     return kVgpuRespErrUnspec;
                 }
                 if (to_host && need_conv) convert_row(row, t.width, r->format);
@@ -812,12 +827,14 @@ uint32_t VirtioGpu::transfer_3d(const VgpuTransferHost3d& t, bool to_host) {
 
     if (r->data3d.empty()) return kVgpuRespOkNoData;
     if (t.level != 0u) return kVgpuRespOkNoData; // mip levels > 0 accepted without overwriting level 0 backing
+    size_t cur_bi = 0u;
+    uint64_t cur_pos = 0u;
     for (uint32_t z = 0u; z < t.depth; ++z) {
         for (uint32_t y = 0u; y < t.height; ++y) {
             const uint64_t hoff = uint64_t{t.z + z} * host_layer_stride + uint64_t{t.y + y} * host_row_stride + uint64_t{t.x} * bpp;
             if (hoff > r->data3d.size() || row_bytes > r->data3d.size() - hoff) return kVgpuRespErrParameter;
             const uint64_t goff = t.offset + uint64_t{z} * guest_layer_stride + uint64_t{y} * guest_stride;
-            if (!rw_backing_bytes(*r, goff, r->data3d.data() + static_cast<size_t>(hoff), static_cast<size_t>(row_bytes), to_host)) {
+            if (!rw_backing_bytes(*r, goff, r->data3d.data() + static_cast<size_t>(hoff), static_cast<size_t>(row_bytes), to_host, &cur_bi, &cur_pos)) {
                 return kVgpuRespErrUnspec;
             }
         }

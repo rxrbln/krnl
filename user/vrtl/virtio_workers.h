@@ -11,11 +11,11 @@ namespace vrtl {
 class VirtioWorkers : public VirtioDevice {
 protected:
     VirtioWorkers(Vm& vm, const PciId& id, uint64_t features, uint32_t queues, uint32_t threads = 4)
-        : VirtioDevice(vm, id, features, queues), _threads(new Thread[threads]), _queue_active(new uint32_t[queues ? queues : 1u]{}), _thread_count(threads) {}
+        : VirtioDevice(vm, id, features, queues), _threads(new Thread[threads]), _queue_slots(new ActiveSlot[queues ? queues : 1u]{}), _thread_count(threads) {}
     ~VirtioWorkers() override {
         stop();
         delete[] _threads;
-        delete[] _queue_active;
+        delete[] _queue_slots;
     }
 
     // Carries out a request and returns how many bytes it wrote.
@@ -25,6 +25,11 @@ protected:
     uint32_t* doorbell_word() override { return &_doorbell; }
 
 private:
+    struct alignas(64) ActiveSlot {
+        uint32_t active = 0;
+        uint8_t asked = 0;
+    };
+
     void start() override;
     void notify(uint32_t queue) override {
         if (queue < 64u) __atomic_or_fetch(&_notified[queue >> 5], uint32_t{1} << (queue & 31u), __ATOMIC_RELEASE);
@@ -38,12 +43,14 @@ private:
     bool finish_and_take(uint32_t queue, uint16_t head, size_t written, Chain& next, uint32_t& pending);
 
     Thread* _threads;
-    uint32_t* _queue_active;
+    ActiveSlot* _queue_slots;
     uint32_t _thread_count;
-    alignas(4) uint32_t _doorbell = 0;
-    uint32_t _waiting = 0;
-    uint32_t _notified[2]{};
-    uint32_t _idle = 0, _busy = 0, _worker_next = 0; // threads, requests, queue cursor
+    alignas(64) uint32_t _doorbell = 0;
+    alignas(64) uint32_t _waiting = 0;
+    alignas(64) uint32_t _notified[2]{};
+    alignas(64) uint32_t _idle = 0;
+    alignas(64) uint32_t _busy = 0;
+    uint32_t _worker_next = 0;
     bool _stopping = false;
 };
 

@@ -67,6 +67,9 @@ protected:
     PciBus& _pci;
     Mutex _mutex; // for the UART and the interrupt controller
     Uart _uart{_console, false};
+    void wake_console(bool force = false) {
+        if (force || (_full && _uart.room())) _waker.wake();
+    }
 
 private:
     static constexpr uint32_t kFdtSlotShift = 11, kFdtPinA = 1;

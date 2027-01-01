@@ -69,7 +69,8 @@ private:
 
     // About as many instructions as an exit costs time
     static constexpr uint32_t kLinger = 256, kClock = 1024, kSoftClock = 65536;
-    static constexpr size_t kPages = 2048, kInsns = kHaveJit ? 16384 : 4096; // without a backend it is a small machine
+    static constexpr size_t kPages = sizeof(uintptr_t) == 8 ? JitState::kLines64 : JitState::kLines,
+                            kInsns = kHaveJit ? 16384 : 4096; // without a backend it is a small machine
 
     struct Page {
         uint64_t va = ~0ull, gpa = 0;

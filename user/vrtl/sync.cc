@@ -69,7 +69,10 @@ void Waker::wake() {
 void Waker::clear(bool force) {
     if (!force && !__atomic_load_n(&_woken, __ATOMIC_SEQ_CST)) return;
     uint8_t bytes[8];
-    while (read(_fds[0], bytes, sizeof(bytes)) > 0) {}
+    for (;;) {
+        const ssize_t r = read(_fds[0], bytes, sizeof(bytes));
+        if (r < static_cast<ssize_t>(sizeof(bytes))) break;
+    }
     __atomic_store_n(&_woken, false, __ATOMIC_SEQ_CST);
 }
 
