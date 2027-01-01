@@ -13,6 +13,7 @@
 #include "common/shm_map.h"
 #include "common/vec.h"
 #include "core/hwmon.h"
+#include "clock.h"
 
 KRNL_MOD_NAME("bcm-temp-drv");
 KRNL_MOD_ROLE("hwmon");
@@ -45,7 +46,7 @@ struct BcmMbox {
         buf[5] = id;
         buf[6] = 0u;
         buf[7] = 0u;
-        return call() ? buf[6] : 0u;
+        return call() && (buf[4] & kMboxRespOk) && (buf[4] & 0x7fffffffu) >= 8u ? buf[6] : 0u;
     }
 
     uint32_t set_arm_clock_hz(uint32_t hz) const {
@@ -58,7 +59,7 @@ struct BcmMbox {
         buf[6] = hz;
         buf[7] = 0u; // skip_turbo = 0
         buf[8] = 0u;
-        return call() ? buf[6] : 0u;
+        return call() && (buf[4] & kMboxRespOk) && (buf[4] & 0x7fffffffu) >= 8u ? buf[6] : 0u;
     }
 };
 
@@ -156,11 +157,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     usr::Vec<char> text[2]; // of both nodes, from the read at their start
     usr::ClientShmWindow shm;
+    bcm::ArmClock clock;
+    clock.enable(mbox);
+    power::ClusterPoll poll;
     abi::IpcMsg msg{};
     for (;;) {
-        const int32_t r = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
-                                                             reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 22));
-        if (r <= 0) continue;
+        const auto recv = poll.receive(ring, msg, clock.automatic, [&](auto& load) { clock.update(mbox, load); });
+        if (usr::ring_call(ring, recv) <= 0) continue;
 
         const int32_t ep = static_cast<int32_t>(msg.reserved & 0xFFFFu);
         const auto op = static_cast<abi::OpCode>(msg.op);
@@ -177,8 +180,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (msg.file_offset == 0u) {
                 t.clear();
                 if (ep == ep_thermal) hwmon::format(reg, text_sink, &t);
-                else (void)t.fmt("cur_hz=%u min_hz=%u max_hz=%u\n", mbox.query_u32(kTagGetClockRate, kClockArm),
-                                 mbox.query_u32(kTagGetMinClockRate, kClockArm), mbox.query_u32(kTagGetMaxClockRate, kClockArm));
+                else (void)t.fmt("cur_hz=%u min_hz=%u max_hz=%u governor=%s\n", mbox.query_u32(kTagGetClockRate, kClockArm),
+                                 mbox.query_u32(kTagGetMinClockRate, kClockArm), mbox.query_u32(kTagGetMaxClockRate, kClockArm),
+                                 clock.automatic ? "balanced" : "manual");
             }
             if (shm_buf) {
                 status = static_cast<int32_t>(hwmon::read_slice(t.data(), t.size(), msg.file_offset, shm_buf, msg.len));
@@ -195,6 +199,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             uint32_t target_hz = 0;
             if ((msg.client_caps & abi::kCapHwCtl) == 0) {
                 status = abi::kErrPerm;
+            } else if (src && (msg.len == 4 || (msg.len == 5 && src[4] == '\n')) && !__builtin_memcmp(src, "auto", 4)) {
+                status = clock.enable(mbox) ? static_cast<int32_t>(msg.len) : abi::kErrIo;
             } else if (!src || !parse_freq_hz(src, msg.len, &target_hz)) {
                 status = abi::kErrInval;
             } else {
@@ -203,6 +209,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (lo && target_hz < lo) target_hz = lo;
                 if (hi && target_hz > hi) target_hz = hi;
                 status = mbox.set_arm_clock_hz(target_hz) ? static_cast<int32_t>(msg.len) : abi::kErrIo;
+                if (status > 0) clock.automatic = false;
             }
         }
 

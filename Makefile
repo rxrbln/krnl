@@ -2847,10 +2847,10 @@ $(USER_DIR)/apple-smc-hwmon-drv.elf: hwmon/drivers/apple-smc/main.cc user/common
 	$(CXX) $(USER_CXXFLAGS) -Ihwmon -c $< -o $(USER_DIR)/apple-smc-hwmon-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/apple-smc-hwmon-drv.o $(HWMON_OBJS) $(USER_LIB)
 
-$(USER_DIR)/bcm-temp-drv.elf: hwmon/drivers/bcm-temp/main.cc include/hal/bcm_mbox.h user/common/hwio.h user/common/klog.h user/common/pci_client.h user/common/shm_map.h user/common/vec.h hwmon/core/hwmon.h $(HWMON_OBJS) $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/bcm-temp-drv.elf: hwmon/drivers/bcm-temp/main.cc hwmon/drivers/bcm-temp/clock.h include/hal/bcm_mbox.h user/common/hwio.h user/common/klog.h user/common/pci_client.h user/common/shm_map.h user/common/vec.h hwmon/core/hwmon.h $(HWMON_OBJS) power/cpu/cluster_poll.h $(USER_DIR)/power_cpu_governor.o $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Ihwmon -c $< -o $(USER_DIR)/bcm-temp-drv.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/bcm-temp-drv.o $(HWMON_OBJS) $(USER_LIB)
+	$(CXX) $(USER_CXXFLAGS) -I. -Ihwmon -c $< -o $(USER_DIR)/bcm-temp-drv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/bcm-temp-drv.o $(HWMON_OBJS) $(USER_DIR)/power_cpu_governor.o $(USER_LIB)
 
 $(USER_DIR)/apple-smc-power-drv.elf: power/drivers/apple-smc/main.cc user/common/apple_rtkit.h user/common/apple_smc.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
