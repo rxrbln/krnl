@@ -14,7 +14,7 @@ using namespace hw;
 constexpr uint32_t kCommandBits = abi::kPciCmdIoSpace | abi::kPciCmdMemSpace | abi::kPciCmdBusMaster | abi::kPciCmdIntxOff;
 constexpr uint32_t kStatusIntx = 1u << 3, kStatusCaps = 1u << 4, kBarIo = 1u, kBarMem64 = 4u, kBarMem64Pref = 4u | 8u, kPinA = 1u;
 constexpr uint32_t kPciRegBar4 = abi::kPciRegBar0 + 16u, kPciRegBar5 = abi::kPciRegBar0 + 20u;
-constexpr uint8_t kIrqs[] = {11, 10, 9, 5};
+constexpr uint8_t kIrqs[] = {10, 9, 15, 3}; // keep ISA IRQ 5 (SB16), 7 (LPT1/SB16), 11 (GUS) free and edge-triggered
 constexpr uint32_t kHostBridge = 0x12378086, kHostBridgeClass = 0x06000002; // as the 440FX
 constexpr uint32_t kPendingBits = 2048; // from the MSI-X table on
 

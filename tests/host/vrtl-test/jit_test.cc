@@ -2327,6 +2327,11 @@ bool test_retro_new_hw_and_boot() {
         wr(0x248, 0x04); wr(0x249, 0x80); // Clear timer status/IRQ
         if (gus.irq()) return false;
         wr(0x248, 0x04); wr(0x249, 0x00); // Stop timers
+        // Verify PCI INTx IRQ pool never collides with ISA SB16 (IRQ 5/7) or GUS (IRQ 11)
+        for (uint32_t slot = 1; slot <= 8; ++slot) {
+            const uint8_t irq = PciBus::irq_of(slot);
+            if (irq == 5u || irq == 7u || irq == 11u || irq >= 16u) return false;
+        }
         // Verify DMA channel/flip-flop port classification helpers
         if (!Dma::is_clear_flipflop(0x0C, false) || !Dma::is_clear_flipflop(0xD8, false) || Dma::is_clear_flipflop(0x0C, true)) return false;
         if (!Dma::affects_channel(0x03, true, 1) || Dma::affects_channel(0x03, true, 5) || Dma::affects_channel(0x0C, false, 1)) return false;

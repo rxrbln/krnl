@@ -97,25 +97,29 @@ void Machine::update_lines() {
     set_irq(kIrqUart, _uart.irq());
     set_irq(kIrqRtc, _rtc.irq());
     set_irq(kIrqAux, _ps2.aux_irq() || _mouse_irq);
+    uint32_t sb_line = _sb_irq_line, gus_line = _gus_irq_line;
+    bool sb_irq = false, gus_irq = false;
     if (_sound) {
-        const uint32_t sb_line = _sound->irq_line();
-        if (sb_line != _sb_irq_line) set_irq(_sb_irq_line, false), _sb_irq_line = sb_line;
-        set_irq(sb_line, _sound->irq());
-        const uint32_t gus_line = _sound->gus_irq_line();
-        if (gus_line != _gus_irq_line) set_irq(_gus_irq_line, false), _gus_irq_line = gus_line;
-        set_irq(gus_line, _sound->gus_irq());
+        sb_line = _sound->irq_line(), sb_irq = _sound->irq();
+        gus_line = _sound->gus_irq_line(), gus_irq = _sound->gus_irq();
     } else {
-        const uint32_t gus_line = _gus.irq_line();
-        if (gus_line != _gus_irq_line) set_irq(_gus_irq_line, false), _gus_irq_line = gus_line;
-        set_irq(gus_line, _gus.irq());
+        gus_line = _gus.irq_line(), gus_irq = _gus.irq();
     }
+    if (sb_line != _sb_irq_line) set_irq(_sb_irq_line, false), _sb_irq_line = sb_line;
+    if (gus_line != _gus_irq_line) set_irq(_gus_irq_line, false), _gus_irq_line = gus_line;
     set_irq(Ide::kIrqLine, _ide.irq());
     set_irq(Fdc::kIrqLine, _fdc.irq());
     uint32_t pci = 0;
     for (size_t i = 0; i < _pci.size(); ++i) pci |= static_cast<uint32_t>(_pci[i].irq()) << _pci[i].irq_line();
-    for (uint32_t lines = _pci.level_irqs(); lines; lines &= lines - 1u) {
+    const uint32_t pci_lines = _pci.level_irqs();
+    uint32_t snd_mask = 0;
+    if (sb_irq && sb_line < 16u) snd_mask |= 1u << sb_line;
+    if (gus_irq && gus_line < 16u) snd_mask |= 1u << gus_line;
+    if (!(pci_lines >> sb_line & 1u)) set_irq(sb_line, (snd_mask >> sb_line & 1u) != 0u);
+    if (gus_line != sb_line && !(pci_lines >> gus_line & 1u)) set_irq(gus_line, (snd_mask >> gus_line & 1u) != 0u);
+    for (uint32_t lines = pci_lines; lines; lines &= lines - 1u) {
         const uint32_t irq = static_cast<uint32_t>(__builtin_ctz(lines));
-        set_irq(irq, pci >> irq & 1u);
+        set_irq(irq, ((pci | snd_mask) >> irq & 1u) != 0u);
     }
     const bool pending = _pics.pending();
     if (_apic) {
@@ -182,8 +186,9 @@ bool Machine::tick_slow(uint64_t now, uint64_t& due) {
         }
     }
     if (_rtc.tick(now)) set_irq(kIrqRtc, true);
-    if (_sound && now >= _sound->due()) _sound->run(now);
-    if (!_apic) update_lines(); // keys come without a port being used
+    bool sound_ran = false;
+    if (_sound && now >= _sound->due()) _sound->run(now), sound_ran = true;
+    if (!_apic || sound_ran) update_lines(); // keys come without a port being used; APIC needs sound timer/DMA IRQs
     due = update_deadlines();
     const bool pending = _pics.pending();
     __atomic_store_n(&_pic_pending, pending, _apic ? __ATOMIC_RELEASE : __ATOMIC_RELAXED);
@@ -505,7 +510,7 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v, uint64
             }
             if (_apic) {
                 if (uart_touched && (_uart.waiting() || (_full && _uart.room()))) _waker.wake();
-                if (pit_touched && !in) _cpus[0]->signal(); // it waits for the timer
+                if ((pit_touched || deadline_touched) && !in) _cpus[0]->signal(); // it waits for the timer/sound deadline
             }
         }
     }

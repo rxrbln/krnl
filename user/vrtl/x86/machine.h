@@ -166,7 +166,8 @@ public:
     void request_tick() { __atomic_store_n(&_tick_pending, true, __ATOMIC_RELEASE); }
     void wake_vcpu_irq() {
         __atomic_store_n(&_tick_pending, true, __ATOMIC_RELEASE);
-        if (!_vm.software() && !_apic) _vm.kick(0);
+        if (_apic) lines_changed();
+        else if (!_vm.software()) _vm.kick(0);
     }
     bool vga_polling() const { return !_apic && _vga_poll_until != 0; }
     // Only the single-threaded PC loop can read channel 0 without the machine lock.
