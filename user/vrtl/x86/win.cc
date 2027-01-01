@@ -679,7 +679,7 @@ void Win::push_msg(const WinMsg& message) {
     if (!m.target_tid && m.hwnd) {
         if (auto* o = get_handle(m.hwnd, HandleKind::kWindow); o && o->wnd) m.target_tid = o->wnd->owner_tid;
     }
-    constexpr size_t kMaxMsgs = 4096u;
+    const size_t kMaxMsgs = _win16 ? _win16_queue_limit : 4096u;
     if (_msg_queue.size() >= kMaxMsgs) {
         if (m.msg == 0x0012u /* WM_QUIT */) _msg_queue.back() = m;
         return;

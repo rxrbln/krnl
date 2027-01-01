@@ -260,6 +260,11 @@ void Win::pump_window_events() {
         while (glPollWmEvent(&e, sizeof(e)) > 0) on_event(e);
     } else if (_window) {
         _window->events(on_event, _win16);
+        if (_win16) {
+            win16_update_cursor();
+            if (_win16_caret.show >= 0 && _win16_blink && int32_t(tick_ms() - _win16_next_blink) >= 0)
+                win16_toggle_caret();
+        }
     }
 }
 
@@ -1155,7 +1160,7 @@ void Win::wnd_screen_origin(uint32_t hwnd, int32_t& ox, int32_t& oy) const {
         if (idx == 0 || idx >= _handles.size() || _handles[idx].kind != HandleKind::kWindow || !_handles[idx].wnd) break;
         const WinWnd& w = *_handles[idx].wnd;
         ox += w.x;
-        oy += w.y;
+        oy += w.y + w.menu_height();
         // Popup owners do not supply a coordinate origin. Only children are relative.
         if (_win16 && !(w.style & 0x40000000u)) break;
         cur = w.parent;
@@ -1673,7 +1678,10 @@ void Win::present_gdi_bitmap(const GdiBitmap& src, int32_t dx, int32_t dy, int32
             const uint32_t src_row = src.top_down ? ry : (src.height - 1u - ry);
             const uint8_t* row = sp + static_cast<size_t>(src_row) * src.pitch + usx;
             uint32_t* dst = _pic.pixels.data() + static_cast<size_t>(cy0 + y) * _pic.width + ux0;
-            if (is_srccopy) {
+            if (is_srccopy && src.movie_overlay && src.movie_overlay->pixels.size() == src.width * src.height) {
+                auto* mask = src.movie_overlay->pixels.data() + ry * src.width + usx;
+                for (int32_t x = 0; x < iw; ++x) dst[x] = mask[x].composite(dst[x], pal32[row[x]]);
+            } else if (is_srccopy) {
                 int32_t x = 0;
                 for (; x + 4 <= iw; x += 4) {
                     dst[x + 0] = pal32[row[x + 0]];

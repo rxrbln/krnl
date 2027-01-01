@@ -427,11 +427,17 @@ uint32_t Win::k32_open_file(Machine&, abi::x86::VmRegs& r) {
     wr32(info + 4, 0);
     memcpy(gptr(info + 8, 128), name.c_str(), name.size() + 1);
     if (style & 0x100u) return 0;
+    if (style & 0x4000u) { // OF_EXIST
+        struct stat st{};
+        if (win_stat(name, st) && S_ISREG(st.st_mode)) return 1u;
+        wr16(info + 2, 2);
+        set_last_error(kErrFileNotFound);
+        return kInvalidHandle;
+    }
     const uint32_t mode = style & 3u;
     const uint32_t access = mode == 0 ? 0x80000000u : mode == 1 ? 0x40000000u : 0xc0000000u;
     const uint32_t h = open_file(name, (style & 0x1000u) ? 0xc0000000u : access, (style & 0x1000u) ? 2 : 3);
     if (h == kInvalidHandle) wr16(info + 2, 2);
-    else if (style & 0x4000u) close_handle(h);
     return h;
 }
 
