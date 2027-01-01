@@ -624,7 +624,7 @@ void close_lost_open(uint32_t req_id, int32_t reply_status, uint32_t caller_owne
 
 void wake_req_waiters(uint32_t req_id, int32_t reply_status, uint32_t caller_owner, uint32_t pass_cap, uint32_t stat_high, const abi::Sqe* reply) {
     if (req_id == 0) return;
-    if (swap_handle_reply(req_id, reply_status, caller_owner)) return;
+    if (swap_handle_reply(req_id, reply_status, caller_owner) || program_handle_reply(req_id, reply_status, caller_owner)) return;
     const ReqSender& sender = g_req_senders[req_id & g_req_sender_mask];
     if (sender.req_id == req_id) {
         if (finish_request(sender.slot, req_id, reply_status, caller_owner, pass_cap, stat_high, reply)) return;
@@ -1014,6 +1014,7 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
     svc.maps = (sqe.op_flags & abi::kServeMap) != 0;
     svc.files = (sqe.op_flags & abi::kServeFiles) != 0;
     svc.fs_space = (sqe.op_flags & abi::kServeFsSpace) != 0;
+    svc.exec = (sqe.op_flags & abi::kServeExec) != 0;
     svc.read_only = (sqe.op_flags & abi::kServeReadOnly) != 0;
     svc.mode = (sqe.offset & abi::kServeMode) != 0 ? static_cast<uint16_t>(sqe.offset & 0777u)
              : str_starts_with(path.data(), path.size(), "/dev/") ? uint16_t{0600} : uint16_t{0666};

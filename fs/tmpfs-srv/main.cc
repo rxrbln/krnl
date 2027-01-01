@@ -59,6 +59,7 @@ struct OpenFid {
     bool readable = false;
     bool writable = false;
     Node* node = nullptr;
+    bool exec = false; // kOpenExec
 };
 
 class Tmpfs {
@@ -277,6 +278,8 @@ int32_t open_file(abi::IoRing& ring, const abi::IpcMsg& msg) {
     const int32_t status = usr::may_open(g_fs, who, found, at, msg.file_offset);
     if (status < 0) return status;
     if (found == abi::kErrOk && at.node->is_dir() && (msg.file_offset & abi::kOpenWrite) != 0u) return abi::kErrInval;
+    const auto flags = static_cast<uint32_t>(msg.file_offset);
+    if (found == abi::kErrOk && g_fids.text_busy(flags, [&](const OpenFid& f) { return f.node == at.node; })) return abi::kErrTextBusy;
     const int32_t slot = g_fids.free_slot();
     if (slot < 0) return abi::kErrNoMem;
     if (found < 0) {
@@ -293,7 +296,7 @@ int32_t open_file(abi::IoRing& ring, const abi::IpcMsg& msg) {
         at.node->mtime = now(ring);
     }
     ++at.node->opens;
-    g_fids[slot] = {true, (msg.file_offset & abi::kOpenRead) != 0u, (msg.file_offset & abi::kOpenWrite) != 0u, at.node};
+    g_fids[slot] = {true, (msg.file_offset & abi::kOpenRead) != 0u, (msg.file_offset & abi::kOpenWrite) != 0u, at.node, (flags & abi::kOpenExec) != 0u};
     return slot + 1;
 }
 
@@ -517,7 +520,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0,
                                reinterpret_cast<uintptr_t>(mount_at),
                                static_cast<uint32_t>(usr::cstr_len(mount_at)),
-                               abi::kServePrefix | abi::kServeFiles | abi::kServeFsSpace | abi::kServeFileControl, 101);
+                               abi::kServePrefix | abi::kServeFiles | abi::kServeFsSpace | abi::kServeFileControl | abi::kServeExec, 101);
     usr::set_serve_fstype(serve, "tmpfs");
     const int32_t ep = usr::ring_call(ring, serve);
     if (ep < 0) usr::exit(ring, 1);

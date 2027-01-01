@@ -2943,6 +2943,7 @@ int32_t handle_remap(Task* t, const abi::Sqe& sqe) {
         Vma* v = vm.find(old_va);
         if (!v || old_va < v->start || old_end > v->end) return abi::kErrInval;
         if (v->kind == VmaKind::kMapped) return abi::kErrNotImpl;
+        if (v->kind == VmaKind::kFile && v->mod_idx == Vma::kProgram) return abi::kErrInval; // its pages end with the file
         // Isolate [old_va, old_end) if it was coalesced with adjacent VMAs.
         size_t vi = static_cast<size_t>(v - vm.vmas.begin());
         if (v->start < old_va) {
@@ -3563,6 +3564,68 @@ bool try_fast_anon_fault(hal::CpuId cpu, hal::VirtAddr page_va) {
     return resolved;
 }
 
+// A page of the program's file: maps it with those around it that were read too, or t has to wait for it.
+static PageFault fault_program_page(Task* t, Task& vt, Vma& v, hal::VirtAddr page_va, uint32_t flags) {
+    constexpr size_t kAround = 16; // pages, aligned in the file
+    const uint32_t page_sz = g_boot->page_size, id = vt.vm.program - 1u;
+    const size_t first = v.file_off / page_sz, page = first + static_cast<size_t>((page_va - v.start) / page_sz);
+    const hal::PhysAddr pa = program_page(id, page);
+    if (pa == 0) {
+        if (!g_pmm.can_touch()) return PageFault::kNoPage;
+        t->file_wait = id + 1u;
+        t->file_wait_page = static_cast<uint32_t>(page);
+        return PageFault::kFileIn;
+    }
+    if ((flags & hal::kMapWrite) != 0) { // made writable since: a page of its own
+        const hal::PhysAddr own = touch_page(t, &vt);
+        if (own == 0) return PageFault::kNoPage;
+        phys_copy_page(own, pa, page_sz);
+        if (!map_filled_page(t->aspace, page_va, own, flags)) {
+            g_pmm.free_page(own);
+            return PageFault::kNoPage;
+        }
+        v.note_mapped(page_va, page_va + page_sz);
+        __atomic_fetch_add(&g_demand_faults, 1u, __ATOMIC_RELAXED);
+        return PageFault::kResolved;
+    }
+    const size_t end = first + static_cast<size_t>((v.end - v.start) / page_sz), lo = page - page % kAround;
+    bool mapped = false;
+    for (size_t i = lo < first ? first : lo; i < lo + kAround && i < end; ++i) {
+        const hal::PhysAddr at = i == page ? pa : program_page(id, i);
+        const hal::VirtAddr va = v.start + static_cast<hal::VirtAddr>(i - first) * page_sz;
+        hal::PhysAddr there = 0;
+        if (at == 0 || (i != page && g_hal->aspace_query_page(t->aspace, va, &there, nullptr) && there != 0)) continue;
+        if (!g_pmm.retain_page(at)) continue;
+        if (!g_hal->aspace_map_page(t->aspace, va, at, flags)) {
+            g_pmm.free_page(at);
+            continue;
+        }
+        v.note_mapped(va, va + page_sz);
+        mapped |= i == page;
+    }
+    if (!mapped) return PageFault::kNoPage;
+    __atomic_fetch_add(&g_demand_faults, 1u, __ATOMIC_RELAXED);
+    return PageFault::kResolved;
+}
+
+// Before a call: whether t has to wait for a page of its program that the call reads at [va, va + len)
+bool program_await_operand(Task* t, hal::VirtAddr va, size_t len) {
+    Task& p = process_of(t);
+    const uint32_t page_sz = g_boot->page_size;
+    const Vma* const v = len != 0 ? p.vm.find(va & ~static_cast<hal::VirtAddr>(page_sz - 1u)) : nullptr;
+    if (!v || v->kind != VmaKind::kFile || v->mod_idx != Vma::kProgram) return false;
+    const size_t at = v->file_off + static_cast<size_t>(va - v->start), most = static_cast<size_t>(v->end - va);
+    const size_t last = (at + (len < most ? len : most) - 1u) / page_sz;
+    for (size_t page = at / page_sz; page <= last; ++page) {
+        if (program_page(p.vm.program - 1u, page) != 0) continue;
+        if (!g_pmm.can_touch()) return false; // the copy says so
+        t->file_wait = p.vm.program;
+        t->file_wait_page = static_cast<uint32_t>(page);
+        return program_wait(t);
+    }
+    return false;
+}
+
 PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write, bool can_wait) {
     if (g_hal->flat_memory) return PageFault::kRefused; // no page comes later
     const uint32_t page_sz = g_boot->page_size;
@@ -3608,6 +3671,10 @@ PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write, bool c
             }
             // Swapped-out anonymous page: must be faulted in asynchronously from swap storage.
             if (vt.vm.swap_find(page_va) != 0) return PageFault::kSwapIn;
+            if (v.kind == VmaKind::kFile && v.mod_idx == Vma::kProgram) {
+                const PageFault res = fault_program_page(t, vt, v, page_va, orig_flags);
+                return res == PageFault::kNoPage ? no_page() : res;
+            }
             if (can_wait && swap_should_throttle(t) && !swap_try_reclaim_one(&vt)) return PageFault::kSwapReclaim;
             // 2 MiB transparent huge-page demand-zero fast path for aligned anonymous VMA regions.
             if (g_hal->aspace_map_huge != nullptr && v.kind == VmaKind::kAnon &&

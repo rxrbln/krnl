@@ -118,9 +118,13 @@ uint32_t slot_at(const kern::VmMap& vm, hal::VirtAddr va) {
     return i < vm.swaps.size() && vm.swaps[i].va == va ? live_slot(vm.swaps[i]) : 0u;
 }
 
+} // namespace
+
 void phys_copy_page(hal::PhysAddr dst_pa, hal::PhysAddr src_pa, uint32_t page_sz) {
     g_hal->phys_write(dst_pa, kern::PageHeap::ptr(src_pa), page_sz);
 }
+
+namespace {
 
 uint64_t page_hash(hal::PhysAddr pa) {
     return crypto::siphash<2, 4>(g_swap.hash_key, static_cast<const uint64_t*>(kern::PageHeap::ptr(pa)), g_boot->page_size / 8u);
@@ -824,6 +828,8 @@ bool swap_await_operands(Task* t, hal::VirtAddr ring, abi::Sqe& sqe) {
         return true;
     }
     t->swap_wait_nomem = false;
+    if (process_of(t).vm.program != 0 && (sqe.flags & abi::kSqeFlagShm) == 0 && static_cast<abi::OpCode>(sqe.opcode) != abi::OpCode::kSigReturn &&
+        t->copy_miss != CopyMiss::kLost && program_await_operand(t, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) return true;
     if (!swap_on() || !g_hal->aspace_query_page) return false;
     swap_leave_call();
     const auto op = static_cast<abi::OpCode>(sqe.opcode);
@@ -860,6 +866,10 @@ bool swap_await_operands(Task* t, hal::VirtAddr ring, abi::Sqe& sqe) {
 // A copy found a page missing that swap_await_operands() does not know of, or no memory. True if the call can wait:
 // it fails now, and swap_repeat_call() waits after it, with no lock but g_kern_lock.
 bool swap_copy_missed(Task* t, hal::VirtAddr page_va, PageFault why) {
+    if (why == PageFault::kFileIn && t->copy_miss != CopyMiss::kLost) { // fault_user_page() has set file_wait
+        t->copy_miss = CopyMiss::kFilePage;
+        return true;
+    }
     if (t->copy_miss == CopyMiss::kLost || (why != PageFault::kSwapIn && !(why == PageFault::kNoPage && swap_should_throttle(t, true)))) return false;
     t->copy_miss = why == PageFault::kSwapIn ? CopyMiss::kSwappedOut : CopyMiss::kNoPage;
     t->swap_wait_va = page_va;
@@ -876,6 +886,13 @@ bool swap_repeat_call(Task* t, int32_t& result) {
         return false;
     }
     swap_leave_call();
+    if (miss == CopyMiss::kFilePage) {
+        if (program_wait(t)) return true;
+        result = abi::kErrIo;
+        program_end_start(t);
+        end_hold(*t);
+        return false;
+    }
     const bool again = miss == CopyMiss::kSwappedOut ? swap_begin_fault_in(t, t->swap_wait_va) : swap_wait_reclaim(t) || g_pmm.free_for_programs() != 0;
     if (!again) end_hold(*t); // a kFilePosition set kept it for the repeat
     return again;

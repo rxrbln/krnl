@@ -41,7 +41,8 @@ public:
 
     bool may_open(const Owner& f, uint64_t flags) const {
         const uint32_t write = (flags & (abi::kOpenWrite | abi::kOpenTrunc)) != 0 ? kMayWrite : 0u;
-        return may(f, write | ((flags & abi::kOpenRead) != 0 || write == 0 ? kMayRead : 0u)); // with neither it is a read
+        const uint32_t exec = (flags & abi::kOpenExec) != 0 ? kMayExec : 0u;
+        return may(f, write | exec | ((flags & abi::kOpenRead) != 0 || write == 0 ? kMayRead : 0u)); // with neither it is a read
     }
 
     // In a sticky directory only the owners of the file and of the directory remove or rename it.

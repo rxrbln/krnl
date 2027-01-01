@@ -202,7 +202,12 @@ bool debug_page(Task& p, hal::VirtAddr va, bool write, hal::PhysAddr* pa) {
         if (!g_hal->aspace_query_page(p.aspace, va, pa, nullptr) || *pa == 0) *pa = 0;
     }
     if (*pa == 0) {
-        if (fault_user_page(&p, va, false) != PageFault::kResolved) return false;
+        const PageFault res = fault_user_page(&p, va, false);
+        if (Task* const me = current_task(); res == PageFault::kFileIn && me) { // the debugger waits for it, and asks again
+            me->file_wait = p.file_wait, me->file_wait_page = p.file_wait_page;
+            me->copy_miss = CopyMiss::kFilePage;
+        }
+        if (res != PageFault::kResolved) return false;
         kern::SpinLockGuard mm_guard(p.mm_lock);
         if (!g_hal->aspace_query_page(p.aspace, va, pa, nullptr) || *pa == 0) return false;
         __atomic_fetch_add(&p.page_changes, 1u, __ATOMIC_RELAXED);
@@ -689,6 +694,10 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
         schedule_next();
         return;
     }
+    if (res == PageFault::kFileIn && program_wait(t)) {
+        schedule_next();
+        return;
+    }
     if (res == PageFault::kSwapReclaim) { // waits with g_kern_lock only, given up by schedule_next()
         if (swap_wait_reclaim(t)) {
             schedule_next();
@@ -739,6 +748,7 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
         KlogBuf log;
         log.fmt("%s%u (%s) cause=0x%llx pc=0x%llx addr=0x%llx\n",
                 prev_swap_err || res == PageFault::kSwapIn ? "[kern] swapped-out page lost: killing task #"
+                : res == PageFault::kFileIn ? "[kern] page of the program file lost: killing task #"
                 : res == PageFault::kNoPage ? "[kern] no free page: killing task #"
                                             : "[kern] user fault isolated! killing task #",
                 static_cast<unsigned>(t->id), t->name,

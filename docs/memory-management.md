@@ -138,7 +138,8 @@ start, before kernel-chosen mappings can grow into them.
 ## Page faults and demand-zero memory
 
 `fault_user_page()` bisects the VMA list. It covers demand-zero (anonymous
-and lazy), demand-paged boot-module files, CoW write faults, and guard pages.
+and lazy), demand-paged boot-module files, pages of program files (below),
+CoW write faults, and guard pages.
 Kernel user copies (`copy_from_user`/`copy_to_user`) fault in missing pages
 through `fault_user_range()`. Lazy mappings therefore also work as syscall
 buffers.
@@ -179,6 +180,34 @@ pipe2, dup), `ENOSPC` (mkdir), `EAGAIN` (fork), `ENOBUFS` (sockets), `ENOLCK`
 (fcntl locks), so a page that cannot come in would read as another error.
 `tests/oomtest.cc` checks this, with and without swap. It is a margin, not
 accounting.
+
+### Programs from files
+
+`kSpawn` and `kExec` with `kSpawnElfFile` take a descriptor of the program.
+What the program only reads (code and constants) comes from the file when it is
+first used, and all processes that run the file share those pages
+(`kern/program.cc`). The start itself loads the headers, the interpreter's name
+and the segments that are written, which are private as before.
+
+- The file has to be opened with `kOpenExec` on a server with `kServeExec`
+  (ext2-srv, tmpfs-srv). The server checks the permission to execute, and
+  refuses to open the file for writing as long as it runs, or to run it while
+  somebody writes (`kErrTextBusy`, `ETXTBSY`). The kernel keeps the file open,
+  so a deleted or replaced program goes on with its own pages.
+- A fault reads 64 KiB, aligned in the file, through the service queue, one
+  request per server at a time, and the program waits (`WaitOn::kFile`). It maps
+  up to 16 pages around the address that are there already. A call with an
+  operand in such a page waits before it has any effect, as for swapped pages.
+- Loaded whole at the start: servers and programs that are never swapped out
+  (they may be what the file comes from), static PIEs (they relocate
+  themselves), segments that share a page or lie differently in the file than
+  in memory, programs on other file servers, and machines without an MMU.
+- When the server ends, or a read fails, the program goes on with the pages it
+  has. The next one it misses ends it (`page of the program file lost`).
+- When memory is full, a start and the first use of a page wait for swap. Without
+  it the start fails (`ENOMEM`), and the missing page ends the program.
+- The pages stay until the last process that runs the file ends. They are not
+  written to swap, nor dropped and read again when memory is short.
 
 The kernel has no floor of its own beneath the margin yet: allocations of the
 kernel and those for programs take the same last pages. A first attempt, a
@@ -398,9 +427,7 @@ RAM above 256 MiB no longer collides with the user window at 0x10000000. Facts f
 | contiguous metadata arrays | `Vec`, `PageArray` | large VMA lists or owned lists need physically contiguous pages |
 | SHM mapping lookups during the free-range search | `VmMap::shm_overlap()` | linear in mapped SHM objects per step |
 | persistent server SHM caches | `usr::ShmVaMap` users | objects of ended clients stay pinned until other clients come (gpu-srv: until the client exits) |
-| `mprotect()` in libc is a no-op | `user/libc/libc.cc` | |
 | kernel device mappings (`map_mmio`) on i386: 12 MiB | `hal/x86/pc-bios/hal.cc` | they grow into free kernel PDEs, but the 3G/1G layout leaves only one beside the two boot PDEs: the direct map runs to PDE 1017. Ending the direct map at the top of RAM lifts this |
-| libc heap (`grow_heap`) maps eagerly and never unmaps | `user/libc/libc.cc` | |
 | no kernel floor beneath the margin | `kern::Pmm` | under many small processes kernel allocations and programs take the same last pages (see Page faults) |
 | sparc64 kernel image: 40 locked 4 MiB TLB entries (160 MiB from 0x400000) | `hal/sparc64/sun4u/linker.ld` | 64 entries, up to 8 for OpenBIOS, 16 kept unlocked; the link fails beyond. The embedded programs in `.rodata` count, but need no locked entry |
 
@@ -446,6 +473,9 @@ RAM above 256 MiB no longer collides with the user window at 0x10000000. Facts f
 - `oomtest fill [percent]`: processes of 64 MiB that fill so much of the free memory (90) at once and check all of it,
   a shared object, copies by the kernel and copy on write; above 100 it also needs swap or ends processes. For
   machines with more RAM than the direct map.
+- `usertest program <path>` (`scripts/test-users.py`, on ext4 and tmpfs): pages
+  shared by processes, one made writable, an operand of a call in a page not
+  read yet, a deleted program, and writing to one that runs.
 - libctest: 64 rounds of a 512 KiB demand-zero private `mmap` (same VA every
   round) and `MAP_SHARED` anonymous memory across `fork`.
 - Host: `tmp/vmmap_test.cc` (randomized `VmMap` insert, first fit and

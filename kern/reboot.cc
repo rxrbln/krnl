@@ -108,6 +108,7 @@ int32_t handle_kexec(Task* t, const abi::Sqe& sqe) {
 // Device, IRQ and memory resources of an exited task: released at exit (reclaim_exited_tasks) or when
 // reaped, whichever comes first; the task record with its exit code waits for the parent.
 void release_task_resources(Task& child) {
+    program_end_start(&child);
     drop_call_pin_cache(child);
 #if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
     if (child.id == 0) g_kexec_image.release();

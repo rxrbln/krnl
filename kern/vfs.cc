@@ -3569,8 +3569,8 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         // What a blocked task waits for, to find a lost wakeup. The ids reveal layout and IPC: only for who may debug it.
         if (st == 'B' && may_inspect(t, process_of(target))) {
             static constexpr const char* kWaits[] = {"none", "pipe", "space", "task", "child", "futex", "service", "debug",
-                                                     "position", "swap", "vcpu", "eventset"};
-            static_assert(sizeof(kWaits) / sizeof(kWaits[0]) == static_cast<size_t>(WaitOn::kEventSet) + 1u, "WaitOn names");
+                                                     "position", "swap", "vcpu", "eventset", "file"};
+            static_assert(sizeof(kWaits) / sizeof(kWaits[0]) == static_cast<size_t>(WaitOn::kFile) + 1u, "WaitOn names");
             const auto kind = static_cast<size_t>(target->wait_kind);
             out.fmt(" wait=%s", kind < sizeof(kWaits) / sizeof(kWaits[0]) ? kWaits[kind] : "?"); // read without a lock
             if (kind != static_cast<size_t>(WaitOn::kNothing)) out.fmt(":%llu", static_cast<unsigned long long>(target->wait_id));

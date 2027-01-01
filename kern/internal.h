@@ -533,6 +533,7 @@ struct ServiceEndpoint {
     bool fs_space;    // kServeFsSpace
     bool read_only;   // kServeReadOnly
     bool block;       // kServeBlock
+    bool exec;        // kServeExec
     abi::TraceEvent trace_device;
     uint16_t mode, uid, gid; // who may open an exact path, see kServeMode
     uint64_t since;   // when it was registered, unless that was changed: the time of its file
@@ -557,7 +558,7 @@ struct ServiceEndpoint {
 };
 
 // What a blocked task waits for, when others have to find it by that. Replies use g_req_senders.
-enum class WaitOn : uint8_t { kNothing = 0, kPipe, kSpace, kTask, kChild, kFutex, kService, kDebug, kPosition, kSwap, kVcpu, kEventSet };
+enum class WaitOn : uint8_t { kNothing = 0, kPipe, kSpace, kTask, kChild, kFutex, kService, kDebug, kPosition, kSwap, kVcpu, kEventSet, kFile };
 
 constexpr uint8_t kStopJob = 1u << 0, kStopDebug = 1u << 1;
 
@@ -589,7 +590,7 @@ struct PathLinks {
 
 // Why a copy between the kernel and a program failed while there is swap space: the page is on the disk, there was no
 // free page, or the page could not be read.
-enum class CopyMiss : uint8_t { kNone, kSwappedOut, kNoPage, kLost };
+enum class CopyMiss : uint8_t { kNone, kSwappedOut, kNoPage, kLost, kFilePage };
 
 struct Task {
     hal::TaskContext ctx;
@@ -697,6 +698,9 @@ struct Task {
     bool swap_wait_nomem;      // its page-in found no free page: the slot stays, the task waits for memory
     uint64_t swap_nomem_since; // timer_now() of the first such page-in, 0 for none
     CopyMiss copy_miss;    // of the current call, at swap_wait_va
+    uint32_t file_wait, file_wait_page; // the page of a program it misses: index + 1 of the file, and in it
+    uint32_t program_start; // index + 1 of the program its kSpawn or kExec starts, held while the call is repeated
+    uint32_t start_part, start_page; // what of it has been read, see elf_start_part()
     bool exiting;          // leader of a process that ends once no CPU runs one of its threads
     bool ending;           // never runs user code again
     uint32_t id_next; // slot + 1 of the next task in the id hash
@@ -973,7 +977,7 @@ struct ReqSender {
     uint32_t req_id, slot;
 };
 
-enum class PageFault : uint8_t { kResolved, kRefused, kNoPage, kSwapIn, kSwapReclaim };
+enum class PageFault : uint8_t { kResolved, kRefused, kNoPage, kSwapIn, kSwapReclaim, kFileIn };
 
 // Opens whose task ended or stopped waiting before the answer: the server closes them again.
 struct LostOpen {
@@ -1812,8 +1816,7 @@ bool load_elf_with_interp(const hal::BootInfo& boot, hal::AspaceId aspace,
                           const kern::ElfFile& file, hal::VirtAddr pie_bias, kern::ElfLoadResult* out,
                           abi::DynStartInfo* dyn_out, bool* has_dyn_out);
 Vma lazy_anon_vma(hal::VirtAddr start, hal::VirtAddr end);
-bool init_task_vm(Task& t, hal::VirtAddr bss_start, hal::VirtAddr bss_end, hal::VirtAddr max_vaddr,
-                  hal::VirtAddr stack_lazy_end);
+bool init_task_vm(Task& t, const kern::ElfFile& file, const kern::ElfLoadResult& elf, hal::VirtAddr stack_lazy_end);
 int32_t spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* name,
                         const kern::ElfFile& file, uint32_t caps,
                         bool is_server, hal::Word entry_arg, const Task* parent,
@@ -1914,12 +1917,26 @@ int32_t handle_dma_ring(Task* t, const abi::Sqe& sqe);
 bool dma_ring_irq(uint32_t irq);
 void dma_ring_close(uint32_t irq, uint32_t slot);
 void dma_ring_close_process(uint32_t pid);
+// program.cc
+void program_retain(uint32_t id);
+void program_release(uint32_t id);
+hal::PhysAddr program_page(uint32_t id, size_t page);
+int32_t program_begin(Task* t, const abi::Sqe& sqe, bool may_wait_later, kern::ElfFile* file);
+void program_end_start(Task* t);
+bool program_await_operand(Task* t, hal::VirtAddr va, size_t len);
+bool program_wait(Task* t);
+bool program_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner);
+void program_on_service_close(uint32_t svc_idx);
+bool program_deadline_over(Task& t);
+
+// swap.cc
 bool swap_begin_fault_in(Task* t, hal::VirtAddr page_va);
 bool swap_wait_reclaim(Task* t);
 bool swap_await_operands(Task* t, hal::VirtAddr ring, abi::Sqe& sqe);
 bool swap_copy_missed(Task* t, hal::VirtAddr page_va, PageFault why);
 bool swap_repeat_call(Task* t, int32_t& result);
 void swap_leave_call();
+void phys_copy_page(hal::PhysAddr dst_pa, hal::PhysAddr src_pa, uint32_t page_sz);
 bool swap_wait_for_memory(Task* t);
 bool swap_wait_page_memory(Task* t);
 bool swap_may_wait(const Task& process);

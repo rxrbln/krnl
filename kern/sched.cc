@@ -134,6 +134,7 @@ void set_task_id(Task& t, uint32_t id) {
     t.trace_generation = 0;
     t.exiting = t.ending = false;
     t.swap_nomem_since = 0;
+    t.file_wait = t.file_wait_page = t.program_start = t.start_part = t.start_page = 0;
     t.ring_result_due = false;
     t.entered_ring_va = 0;
     t.call_pin_va = 0, t.call_pin_len = 0;
@@ -1257,6 +1258,8 @@ int32_t handle_affinity(Task* t, Task& target, const abi::Sqe& sqe, bool* should
 // Unmaps and frees the pages of all VMAs; the (empty) list keeps its storage.
 void free_task_vmas(Task& t, hal::AspaceId aspace) {
     swap_drop_all(t);
+    if (t.vm.program != 0) program_release(t.vm.program - 1u);
+    t.vm.program = 0;
     kern::SpinLockGuard mm_guard(t.mm_lock);
     if (!g_hal || !g_hal->aspace_query_page || aspace == hal::kInvalidAspace) {
         t.vm.vmas.clear();
@@ -1673,19 +1676,30 @@ Vma lazy_anon_vma(hal::VirtAddr start, hal::VirtAddr end) {
                0, kern::Vma::kNoFd, 0, 0xFFFFFFFFu, start, end};
 }
 
+// How many areas a freshly loaded image has at most: BSS, stack, and the segments whose pages come later
+static size_t vma_count(const kern::ElfFile& file, const kern::ElfLoadResult& elf) {
+    return 2u + (file.program() != 0 && elf.phnum <= kern::kMaxProgramSegments ? elf.phnum : 0u);
+}
+
 // Resets t's VM map to a freshly loaded image: lazy BSS, lazy stack, and the mmap base above the image.
-bool init_task_vm(Task& t, hal::VirtAddr bss_start, hal::VirtAddr bss_end, hal::VirtAddr max_vaddr,
-                  hal::VirtAddr stack_lazy_end) {
+bool init_task_vm(Task& t, const kern::ElfFile& file, const kern::ElfLoadResult& elf, hal::VirtAddr stack_lazy_end) {
     kern::SpinLockGuard mm_guard(t.mm_lock);
     const uint32_t page_sz = g_boot->page_size;
     t.vm.clear();
     t.vm.mmap_base = default_mmap_base();
-    const hal::VirtAddr min_mmap = (max_vaddr + 0x1FFFFFu) & ~static_cast<hal::VirtAddr>(0xFFFFFu);
+    const hal::VirtAddr min_mmap = (elf.max_vaddr + 0x1FFFFFu) & ~static_cast<hal::VirtAddr>(0xFFFFFu);
     if (min_mmap > t.vm.mmap_base) t.vm.mmap_base = min_mmap;
     t.vm.mmap_base = aslr_mmap_base(t.vm.mmap_base);
     if (g_hal->flat_memory) return true;
-    if (!t.vm.vmas.reserve(2)) return false;
-    if (bss_end > bss_start && !t.vm.insert(lazy_anon_vma(bss_start, bss_end), page_sz)) return false;
+    if (!t.vm.vmas.reserve(vma_count(file, elf))) return false;
+    if (elf.bss_end > elf.bss_start && !t.vm.insert(lazy_anon_vma(elf.bss_start, elf.bss_end), page_sz)) return false;
+    Vma v;
+    for (uint32_t i = 0; file.program() != 0 && i < elf.phnum && i < kern::kMaxProgramSegments; ++i) {
+        if (!kern::elf_program_area(file, i, elf.load_bias, &v)) continue;
+        if (!t.vm.insert(v, page_sz)) return false;
+        if (t.vm.program == 0) program_retain(file.program() - 1u);
+        t.vm.program = file.program();
+    }
 #ifdef __hppa__
     const hal::VirtAddr top = g_boot->user_vbase + g_boot->user_vsize - (g_vdso_va != 0 ? page_sz : 0u);
     return stack_lazy_end >= top || t.vm.insert(lazy_anon_vma(stack_lazy_end, top), page_sz);
@@ -1880,8 +1894,10 @@ int32_t spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char*
     t.is_server = is_server;
     t.no_swap = is_server;
     t.working_at = 0;
-    if (!init_task_vm(t, elf.bss_start, elf.bss_end, elf.max_vaddr, stack_lazy_end)) {
+    if (!init_task_vm(t, file, elf, stack_lazy_end)) {
         release_task_strings(t);
+        if (t.vm.program != 0) program_release(t.vm.program - 1u);
+        t.vm.program = 0;
         t.vm.release();
         t.owned.free_all_and_clear(g_pmm);
         g_hal->aspace_destroy(aspace);
@@ -1912,6 +1928,12 @@ int32_t spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char*
     return abi::kErrOk;
 }
 
+// Lets go of the program of a kSpawn or kExec, unless the call waits for a page of it and is made again.
+struct ProgramStart {
+    Task* t;
+    ~ProgramStart() { if (t->copy_miss != CopyMiss::kFilePage) program_end_start(t); }
+};
+
 int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     if ((caller->caps & kCapSpawn) == 0) {
         return abi::kErrPerm;
@@ -1925,9 +1947,13 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     } else if (sqe.op_flags & abi::kSpawnDetach) {
         tty = {};
     }
+    const bool from_elf_file = (sqe.op_flags & abi::kSpawnElfFile) != 0;
+    if (from_elf_buf && from_elf_file) return abi::kErrInval;
     DynamicElfStage elf_stage;
     char name[32];
-    if (from_elf_buf) {
+    if (from_elf_file) {
+        name[0] = '\0';
+    } else if (from_elf_buf) {
         kern_lock_release();
         const bool staged = elf_stage.alloc_and_copy(static_cast<hal::VirtAddr>(sqe.addr), sqe.len);
         kern_lock_acquire();
@@ -1950,8 +1976,7 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     const int32_t copy_rc = copy_spawn_args(sqe, packed_args, &process_of(caller).env, args_buf);
     if (copy_rc != abi::kErrOk) return copy_rc;
     const StrBlock args_blk{args_buf.data(), args_buf.size(), packed_args};
-    if (from_elf_buf) name_from_argv0(name, args_blk);
-    const uint32_t new_id = new_task_id();
+    if (from_elf_buf || from_elf_file) name_from_argv0(name, args_blk);
     const bool spawn_srv = (sqe.op_flags & abi::kSpawnServer) != 0;
     if (spawn_srv && (caller->caps & (kCapSuper | kCapServer)) == 0) {
         return abi::kErrPerm;
@@ -1960,10 +1985,19 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         ? (caller->caps & sqe.handle)
         : (spawn_srv ? kCapServer
                      : (((sqe.op_flags & abi::kSpawnNoCaps) != 0) ? 0u : (caller->caps & ~kCapSuper)));
+    // Nothing that reading the file may depend on waits for a page of it.
+    const bool pages_later = !spawn_srv && (child_caps & kCapServer) == 0 && (sqe.op_flags & abi::kSpawnNoSwap) == 0;
+    kern::ElfFile file(elf_stage.pages, sqe.len);
+    ProgramStart start{caller};
+    if (from_elf_file) {
+        const int32_t read_rc = program_begin(caller, sqe, pages_later, &file);
+        if (read_rc != abi::kErrOk) return read_rc;
+    }
+    const uint32_t new_id = new_task_id();
     const hal::Word entry_arg = static_cast<hal::Word>(new_id | ((sqe.op_flags & 0xFFu) << 24));
 
-    const int32_t rc = from_elf_buf
-        ? spawn_elf_bytes(*g_boot, new_id, name, kern::ElfFile(elf_stage.pages, sqe.len), child_caps, spawn_srv, entry_arg, caller, args_blk, true)
+    const int32_t rc = from_elf_buf || from_elf_file
+        ? spawn_elf_bytes(*g_boot, new_id, name, file, child_caps, spawn_srv, entry_arg, caller, args_blk, true)
         : spawn_elf_task(*g_boot, new_id, name, child_caps, spawn_srv, entry_arg, caller, &args_blk);
     elf_stage.release();
     // Restore caller's address space after spawn_elf_task switched aspaces!
@@ -2016,6 +2050,7 @@ void end_service(size_t i) {
         if (g_lost_opens[k].svc_idx == i) g_lost_opens.erase(k);
     svc.active = false;
     swap_on_service_close(static_cast<uint32_t>(i));
+    program_on_service_close(static_cast<uint32_t>(i));
     svc.free_queue();
     svc.late_notes.release();
     if (svc.polls) forget_readiness(static_cast<uint32_t>(i));
@@ -2714,6 +2749,8 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
         }
     }
 
+    if (parent->vm.program != 0) program_retain(parent->vm.program - 1u);
+    child.vm.program = parent->vm.program;
     // Clone VMA table (zero-copy MAP_SHARED / RO, CoW for writable private resident pages).
     if (g_hal->aspace_query_page != nullptr) {
         const char* clone_err = nullptr;
@@ -2888,10 +2925,16 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     __atomic_store_n(&p.fast_vm_ptr, static_cast<VmObject*>(nullptr), __ATOMIC_RELEASE);
     __atomic_fetch_add(&p.page_changes, 1u, __ATOMIC_SEQ_CST);
     const bool from_elf_buf = (sqe.op_flags & abi::kSpawnElfBuf) != 0;
+    const bool from_elf_file = (sqe.op_flags & abi::kSpawnElfFile) != 0;
+    if (from_elf_buf && from_elf_file) return abi::kErrInval;
+    ProgramStart start{t};
     DynamicElfStage elf_stage;
     kern::ElfFile file(nullptr, 0);
     char name[32]{};
-    if (from_elf_buf) {
+    if (from_elf_file) {
+        const int32_t read_rc = program_begin(t, sqe, !p.is_server && !p.no_swap && (p.caps & kCapServer) == 0, &file);
+        if (read_rc != abi::kErrOk) return read_rc;
+    } else if (from_elf_buf) {
         kern_lock_release();
         const bool staged = elf_stage.alloc_and_copy(static_cast<hal::VirtAddr>(sqe.addr), sqe.len);
         kern_lock_acquire();
@@ -2914,7 +2957,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     const int32_t copy_rc = copy_spawn_args(sqe, packed_args, &process_of(t).env, args_buf);
     if (copy_rc != abi::kErrOk) return copy_rc;
     const StrBlock args_blk{args_buf.data(), args_buf.size(), packed_args};
-    if (from_elf_buf) name_from_argv0(name, args_blk);
+    if (from_elf_buf || from_elf_file) name_from_argv0(name, args_blk);
 
     const hal::VirtAddr pie_bias = aslr_pie_bias(*g_boot, t->id + 1u);
     kern_lock_release();
@@ -2949,7 +2992,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     }
     kern::ByteBuf new_args{};
     // The VMA list keeps its storage across free_task_vmas(), so init_task_vm() cannot fail later.
-    if (!pack_args(new_args, args_blk) || !p.vm.vmas.reserve(2)) {
+    if (!pack_args(new_args, args_blk) || !p.vm.vmas.reserve(vma_count(file, elf))) {
         new_args.release();
         g_hal->aspace_destroy(new_aspace);
         elf.pages.free_all_and_clear(g_pmm);
@@ -2979,7 +3022,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     p.aspace = new_aspace;
     p.owned.transfer_from(g_pmm, elf.pages);
     p.code_lo = elf.code_lo, p.code_hi = elf.code_hi;
-    init_task_vm(p, elf.bss_start, elf.bss_end, elf.max_vaddr, stack_lazy_end);
+    init_task_vm(p, file, elf, stack_lazy_end);
     for (auto& handler : p.sig_handlers)
         if (handler != abi::kSigIgn) handler = abi::kSigDfl;
     p.sig_stack_top = 0;

@@ -18,7 +18,7 @@ import time
 
 from rivr_console import RivrConsole
 
-TOOLS = ("cat", "cp", "sync", "cmp", "ls", "mkdir", "rm", "mv", "rmdir", "shasum", "df", "dd", "truncate")
+TOOLS = ("cat", "cp", "sync", "cmp", "id", "ls", "mkdir", "rm", "mv", "rmdir", "shasum", "df", "dd", "truncate")
 LONG_DIR, LONG_FILE = "Long Directory Name", "A rather long file name.dat"
 os.environ["PATH"] += ":/sbin:/usr/sbin"
 
@@ -62,8 +62,10 @@ class Volume:
         if not bits:
             host("mkfs.exfat", self.image)
             return
-        (directory / "bad").write_text("".join(f"{n}\n" for n in bad))
-        host("mkfs.fat", "-l", directory / "bad", *options, self.image)
+        if bad:
+            (directory / "bad").write_text("".join(f"{n}\n" for n in bad))
+            options = ("-l", directory / "bad", *options)
+        host("mkfs.fat", *options, self.image)
         if label: # the type is not in this field
             with open(self.image, "r+b") as f:
                 f.seek(54)
@@ -188,6 +190,9 @@ def change(guest, v, new, small):
         del v.files["big.bin"]
     guest.run(f"cp /ext2/new {at}/new.bin", timeout=120)
     guest.run(f"cmp /ext2/new {at}/new.bin", timeout=120)
+    guest.run(f"cp /ext2/bin/id {at}/id", timeout=120)
+    guest.run(f"{at}/id", "uid=0")
+    guest.run(f"rm {at}/id")
     guest.run(f"mkdir '{at}/Made in krnl' {at}/gone")
     guest.run(f"cp /ext2/small '{at}/Made in krnl/A file with a long name.txt'")
     guest.run(f"mv '{at}/Made in krnl/A file with a long name.txt' {at}/renamed.txt")

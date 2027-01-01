@@ -411,6 +411,26 @@ inline int32_t p9_open(abi::IoRing& ring, const char* path, uint32_t flags) {
                                        static_cast<uint32_t>(cstr_len(path)), flags, 1));
 }
 
+// Opens the program that `start`, a kSpawn or kExec, is to run, and sets its operands. The caller closes the
+// descriptor after the call.
+inline int32_t open_program(abi::IoRing& ring, const char* path, abi::Sqe& start) {
+    const int32_t fd = p9_open(ring, path, abi::kOpenRead | abi::kOpenExec | abi::kOpenCloseOnExec);
+    if (fd < 0) return fd;
+    abi::StatInfo st{};
+    abi::Sqe sq = make_sqe(abi::OpCode::kStat, static_cast<uint32_t>(fd), 0, 0, 0, 1);
+    sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
+    int32_t r = call_service(ring, sq);
+    if (r >= 0 && (st.kind != 1 || st.size < 52u)) r = abi::kErrInval;
+    if (r < 0) {
+        ring_call(ring, make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 1));
+        return r;
+    }
+    start.addr = static_cast<uint32_t>(fd);
+    start.len = static_cast<uint32_t>(st.size);
+    start.op_flags |= abi::kSpawnElfFile;
+    return fd;
+}
+
 // Swaps a probed device fd for an exclusive claim, as a mounted filesystem: blk-srv then refuses mkfs and other
 // exclusive opens of overlapping disks and partitions. Returns the new fd, or an error with probe_fd still open.
 inline int32_t claim_device(abi::IoRing& ring, const char* path, uint32_t flags, int32_t probe_fd) {

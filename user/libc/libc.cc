@@ -682,6 +682,7 @@ int err_to_errno(int32_t r, int default_err) {
     case abi::kErrTimedOut:   return ETIMEDOUT;
     case abi::kErrNoXio:      return ENXIO;
     case abi::kErrNoMedium:   return ENOMEDIUM;
+    case abi::kErrTextBusy:   return ETXTBSY;
     case abi::kErrIo:         return EIO;
     default:                  return default_err;
     }
@@ -1345,33 +1346,25 @@ int execve(const char* path, char* const argv[], char* const envp[]) {
     if (stat(path, &st) != 0) return -1;
     if (!S_ISREG(st.st_mode)) { errno = EACCES; return -1; }
     if (st.st_size < 52 || static_cast<uint64_t>(st.st_size) > 0xFFFFF000ULL) { errno = ENOEXEC; return -1; }
-    const size_t total = static_cast<size_t>(st.st_size);
     size_t args_len = 0, env_len = 0, old_len = 0;
     char* args = joined(argv, '\0', &args_len);
     char* env = joined(envp, '\0', &env_len);
     char* old_env = envp ? read_proc_all("/proc/env", &old_len) : nullptr;
-    auto* elf = static_cast<uint8_t*>(malloc(total));
-    const int fd = open(path, O_RDONLY | O_CLOEXEC);
     int32_t r = abi::kErrNoMem;
-    if (args && env && elf && (old_env || !envp)) r = fd < 0 ? abi::kErrNoEnt : abi::kErrOk;
-    for (size_t at = 0; r == abi::kErrOk && at < total;) {
-        const ssize_t n = read_at(fd, elf + at, total - at, static_cast<uint32_t>(at));
-        if (n <= 0) r = abi::kErrIo;
-        else at += static_cast<size_t>(n);
-    }
-    if (fd >= 0) close(fd);
-    if (r == abi::kErrOk) {
-        if (envp) r = set_env(env, env_len);
-        if (r >= 0) {
-            abi::Sqe sq = usr::make_sqe(abi::OpCode::kExec, 0, reinterpret_cast<uintptr_t>(elf), static_cast<uint32_t>(total),
-                                        abi::kSpawnElfBuf | (args_len ? abi::kSpawnArgv : 0u), 2);
-            if (args_len) sq.aux[0] = reinterpret_cast<uintptr_t>(args), sq.aux[1] = args_len;
-            r = usr::ring_call(libc_ring(), sq);
+    if (args && env && (old_env || !envp)) {
+        abi::Sqe sq = usr::make_sqe(abi::OpCode::kExec, 0, 0, 0, args_len ? abi::kSpawnArgv : 0u, 2);
+        if (args_len) sq.aux[0] = reinterpret_cast<uintptr_t>(args), sq.aux[1] = args_len;
+        const int32_t fd = r = usr::open_program(libc_ring(), path, sq);
+        if (r >= 0 && envp) r = set_env(env, env_len);
+        if (r >= 0) r = usr::ring_call(libc_ring(), sq);
+        if (fd >= 0) {
+            usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 2));
+            if (envp) (void)set_env(old_env, old_len);
         }
-        if (envp) (void)set_env(old_env, old_len);
     }
-    free(elf), free(old_env), free(env), free(args);
-    return static_cast<int>(io_result(r < 0 ? r : static_cast<int32_t>(abi::kErrInval)));
+    free(old_env), free(env), free(args);
+    errno = r < 0 && r != abi::kErrInval ? krnl_libc::err_to_errno(r, EIO) : ENOEXEC;
+    return -1;
 }
 
 int execv(const char* path, char* const argv[]) {

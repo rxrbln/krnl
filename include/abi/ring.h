@@ -274,6 +274,7 @@ enum ServeFlags : uint32_t {
                        // writes with kIpcFlagAppend go to its end
     kServeBlock = 2048u, // exact path: a block device
     kServeWriteMode = 4096u, // tell this server which writes wait for a reply
+    kServeExec = 8192u, // honours kOpenExec: the kernel reads the pages of programs from its files when they are used
 };
 
 // kServe offset: kServeMode | permissions (rw for owner, group, others) | gid << 16. The owner is root, and kOpen
@@ -343,6 +344,7 @@ enum OpenFlags : uint32_t {
     kOpenNoFollow  = 1u << 7, // do not follow a trailing symbolic link
     kOpenNonBlock = 1u << 18, // do not wait for a FIFO peer
     kOpenCloseOnExec = 1u << 17, // kExec closes the descriptor; copies do not have the flag, except those of kFork
+    kOpenExec = 1u << 19, // to run the file: needs the permission to execute it, and nobody writes to it meanwhile (kErrTextBusy)
 };
 
 // kFileStatus result above the OpenFlags. Descriptors made by kDup2, kFork and kSpawn share the status.
@@ -432,6 +434,9 @@ inline constexpr uint32_t kSpawnDetach = 1u << 15;
 // The child's pages never go to swap (kCapSuper, ignored without it): for programs that swap itself depends on.
 // Servers (kSpawnServer) are so anyway.
 inline constexpr uint32_t kSpawnNoSwap = 1u << 16;
+// op_flags bit, also of kExec: addr is a descriptor of the program, len the size of the file. What is only read comes
+// from the file on first use if it was opened with kOpenExec on a server with kServeExec, else all is loaded at once.
+inline constexpr uint32_t kSpawnElfFile = 1u << 17;
 // kSpawn aux[2] stdio inheritance: kSpawnStdio passes the caller's fd (bits 16-31) as the child's
 // fd 0 and fd (bits 0-15) as fd 1, kSpawnStderr passes fd (bits 48-63) as fd 2. 0xFFFF skips a slot.
 inline constexpr uint64_t kSpawnStdio  = 1ULL << 32;
@@ -772,6 +777,7 @@ enum ErrCode : int32_t {
     kErrNotDir   = -20, // ENOTDIR, for kUnlinkDir
     kErrNoMedium = -21, // no disk in the drive (ENOMEDIUM)
     kErrNoBatch  = -22, // retry a linked open through the kernel, before any side effects
+    kErrTextBusy = -23, // a program that runs cannot be written, one open for writing cannot run (ETXTBSY)
     kErrTimedOut = -110,
 };
 

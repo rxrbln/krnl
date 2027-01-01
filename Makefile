@@ -704,6 +704,7 @@ KERN_OBJS := \
 	$(KERN_DIR)/hibernate.o \
 	$(KERN_DIR)/mm.o \
 	$(KERN_DIR)/swap.o \
+	$(KERN_DIR)/program.o \
 	$(KERN_DIR)/dma.o \
 	$(KERN_DIR)/ipc.o \
 	$(KERN_DIR)/trace.o \

@@ -578,7 +578,7 @@ abi::IoRing* resolve_pinned_ring(Task* t, hal::VirtAddr ring_user_addr) {
 // at the count limit of pipe pages, which is no lack of memory.
 static bool no_mem_waits(const abi::Sqe& sqe) {
     const auto op = static_cast<abi::OpCode>(sqe.opcode);
-    return (op == abi::OpCode::kPipe && pipe_room(1)) || (op == abi::OpCode::kSocketPair && pipe_room(2));
+    return op == abi::OpCode::kSpawn || (op == abi::OpCode::kPipe && pipe_room(1)) || (op == abi::OpCode::kSocketPair && pipe_room(2));
 }
 
 int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched, bool* retry_in_place) {
@@ -1332,7 +1332,7 @@ void expire_deadlines(bool busy) {
         }
         if (g_tasks[i].state == TaskState::kBlocked &&
             over(g_tasks[i].blocked_deadline)) {
-            if (swap_deadline_over(g_tasks[i])) {
+            if (swap_deadline_over(g_tasks[i]) || program_deadline_over(g_tasks[i])) {
                 woke = true;
             } else if (waits_for_debugged(g_tasks[i])) {
                 await_reply(g_tasks[i]);

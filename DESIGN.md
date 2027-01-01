@@ -285,7 +285,7 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
     3. `sync` (batched `krnl_writefile` to `/ext2/.ctl`),
     4. `stat` / `touch` (real `mode`, `nlink`, `size`, `mtime` via batched 4-SQE `krnl_ctl_query` to `/ext2/.ctl`),
     5. `uname -m` (exact per-arch `KRNL_ARCH`: `x86_64`, `riscv64`, `aarch64`, `x86`, `ppc`, `mips64`),
-    6. `find -exec` (real `std.proc::spawn()` via `kSpawnElfBuf` + `kWait`).
+    6. `find -exec` (real `std.proc::spawn()` via `kSpawnElfFile` + `kWait`).
   - **Verification**: 5/5 upstream `rivr` host test suites (`cat`, `wc`, `cp`, `ed`, `uptime`) **PASS**; live `x86_64` QEMU verified 14/14 core Unix tools, 6/6 parity features, and batched `readfile`/`writefile` end-to-end (`cat`, `wc`, `cp /ext2/etc/hello.txt /ext2/etc/copy.txt`, `cat`/`wc`/`stat` on `copy.txt` → `27` bytes, `0 5 27`) — all **PASS**.
 
 ---

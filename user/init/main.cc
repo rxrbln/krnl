@@ -457,23 +457,20 @@ bool file_exists(abi::IoRing& ring, const char* path) {
 
 int32_t spawn_elf_daemon(abi::IoRing& ring, const char* path, uint32_t caps,
                          const char* const* argv, size_t argc, uint32_t op_flags = abi::kSpawnServer, int32_t tty = -1) {
-    usr::Vec<char> elf;
-    if (!usr::read_all(ring, path, elf) || elf.size() < 52u) return -1;
-    // read_all appends a synthetic NUL byte; strip it for the exact ELF size.
-    const size_t elf_len = elf.size() - 1u;
     usr::Vec<char> args;
     for (size_t i = 0; i < argc; ++i) {
         const size_t n = usr::cstr_len(argv[i]);
         if (!args.append(argv[i], n + 1u)) return -1;
     }
-    abi::Sqe sq = usr::make_sqe(abi::OpCode::kSpawn, caps,
-                                reinterpret_cast<uintptr_t>(elf.data()),
-                                static_cast<uint32_t>(elf_len),
-                                abi::kSpawnElfBuf | abi::kSpawnArgv | op_flags, 10);
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kSpawn, caps, 0, 0, abi::kSpawnArgv | op_flags, 10);
     sq.aux[0] = reinterpret_cast<uintptr_t>(args.data());
     sq.aux[1] = static_cast<uint64_t>(args.size());
     set_terminal(sq, tty);
-    return usr::ring_call(ring, sq);
+    const int32_t fd = usr::open_program(ring, path, sq);
+    if (fd < 0) return fd;
+    const int32_t pid = usr::ring_call(ring, sq);
+    usr::close(ring, fd);
+    return pid;
 }
 
 // A daemon that the boot image does not hold starts from the bin directory of the root file system.

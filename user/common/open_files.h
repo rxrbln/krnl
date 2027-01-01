@@ -92,6 +92,16 @@ public:
     template <class Fill> int32_t read_dir(uint32_t fid, uint64_t offset, char* dst, size_t cap, Fill&& fill) {
         return listings_.read(fid, offset, dst, cap, static_cast<Fill&&>(fill));
     }
+    // Whether an open with these flags finds the file, for which same(entry) is true, open the other way: a program that
+    // runs (kOpenExec) cannot be written, and one open for writing cannot run.
+    template <class Same> bool text_busy(uint32_t flags, Same&& same) {
+        const bool exec = (flags & abi::kOpenExec) != 0, write = (flags & (abi::kOpenWrite | abi::kOpenTrunc)) != 0;
+        if (exec && write) return true;
+        if (!exec && !write) return false;
+        for (const T& f : v_)
+            if (f.used && (exec ? f.writable : f.exec) && same(f)) return true;
+        return false;
+    }
     T& operator[](size_t i) { return v_[i]; }
     size_t size() const { return v_.size(); }
 

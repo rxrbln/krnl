@@ -7,6 +7,7 @@
 #include "hal/hal.h"
 #include "page_array.h"
 #include "pmm.h"
+#include "vm.h"
 
 namespace kern {
 
@@ -33,16 +34,24 @@ struct ElfLoadResult {
 class ElfFile {
 public:
     ElfFile(const uint8_t* data, size_t size) : _data(data), _size(size) {}
-    ElfFile(const PageArray& pages, size_t size) : _pages(&pages), _size(size) {}
+    // program: index + 1 of the file in program.cc if its read-only segments may come later, 0: all is loaded
+    ElfFile(const PageArray& pages, size_t size, uint32_t program = 0) : _pages(pages), _size(size), _program(program) {}
+    uint32_t program() const { return _program; }
     size_t size() const { return _size; }
 
-    // What follows at off without a gap: *len is cut to it.
+    // What follows at off without a gap: *len is cut to it. Good until the next call, see PageHeap::ptr().
     const uint8_t* at(size_t off, size_t* len) const {
+        static constexpr uint8_t kNone[64]{};
         if (_data) return _data + off;
         const size_t in_page = off % Pmm::kPageSize;
         if (*len > Pmm::kPageSize - in_page) *len = Pmm::kPageSize - in_page;
-        return reinterpret_cast<const uint8_t*>(PageHeap::direct_base + static_cast<uintptr_t>((*_pages)[off / Pmm::kPageSize].pa)) + in_page;
+        if (const hal::PhysAddr pa = _pages[off / Pmm::kPageSize].pa) return static_cast<const uint8_t*>(PageHeap::ptr(pa)) + in_page;
+        _lacks = true;
+        if (*len > sizeof(kNone)) *len = sizeof(kNone);
+        return kNone;
     }
+    // A page was used that elf_start_part() did not ask for: the program cannot be loaded.
+    bool lacks_page() const { return _lacks; }
 
     // The caller has checked that it is inside the file.
     template <class T> T get(size_t off) const {
@@ -62,8 +71,10 @@ public:
 
 private:
     const uint8_t* _data = nullptr;
-    const PageArray* _pages = nullptr;
+    PageArray _pages{}; // another view of the storage, whose owner keeps it
     size_t _size;
+    uint32_t _program = 0;
+    mutable bool _lacks = false;
 };
 
 // Minimal word-size-agnostic ELF32/ELF64 static & PIE (ET_DYN) loader.
@@ -76,5 +87,15 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
                        hal::VirtAddr pie_bias = 0,
                        hal::VirtAddr user_vbase = 0,
                        hal::VirtAddr user_vsize = 0);
+
+// What load_elf() reads of the file, in parts: false after the last one. Part 0 and 1 are the headers, which have to
+// be there for the next ones.
+bool elf_start_part(const ElfFile& file, uint32_t part, uint64_t* off, uint64_t* len);
+
+// Whether load_elf() leaves segment i to page faults, and its area of the address space then
+bool elf_program_area(const ElfFile& file, uint32_t i, hal::VirtAddr bias, Vma* out);
+
+// A program with more segments is loaded at once: each one is compared with all others.
+constexpr uint32_t kMaxProgramSegments = 64;
 
 } // namespace kern

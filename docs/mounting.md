@@ -48,7 +48,7 @@ as a guest. Only root reads `/proc/cmdline`, since it may hold a password. `/dev
 - init starts a server for the volume: `ext2-srv`, `fat-srv`, `iso9660-srv` or `hfs-srv`, the first one that knows the format. ISO 9660 and HFS+
   are always read only. ext2, ext3 and ext4 stay read only if writing is not safe; the kernel log has the reason
   (see [device-model.md](device-model.md)). The journal of ext3 and ext4 is replayed after a power cut, no `fsck` is needed.
-- `umount` stores all changes and ends the server. It fails while files of the volume are open. The root volume cannot be unmounted.
+- `umount` stores all changes and ends the server. It fails while files of the volume are open or programs from it run. The root volume cannot be unmounted.
 - A mount has a 25 s work budget. Init keeps answering status reads and supervising other services while the mount runs.
   Concurrent service changes return `kErrBusy`. The worker checks the deadline between requests, so a device call already
   in progress can delay cleanup. A busy or failed unmount leaves the volume registered.

@@ -597,58 +597,22 @@ int32_t open_when_served(abi::IoRing& ring, const char* path) {
         sq.aux[0] = reinterpret_cast<uintptr_t>(&st);
         int32_t sr = ring_call_retry(ring, sq);
         size_t total = (sr == 0 && st.kind == 1) ? st.size : 0;
-        const size_t map_len = (total + 4095u) & ~size_t(4095u);
-        uint64_t mapped_va = 0;
+        int32_t exit_code = 400;
         if (total >= 52) {
-            abi::Sqe msq = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(map_len),
-                                         abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 85);
-            msq.aux[0] = reinterpret_cast<uintptr_t>(&mapped_va);
-            if (usr::ring_call(ring, msq) != 0) mapped_va = 0;
-        }
-        uint8_t* elf_buf = (mapped_va != 0) ? reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(mapped_va)) : nullptr;
-        int32_t exit_code = -1;
-        if (elf_buf != nullptr) {
-            const int32_t efd = open_retry(ring, path, abi::kOpenRead);
-            if (efd >= 0) {
-                size_t off = 0;
-                bool read_ok = true;
-                while (off < total) {
-                    size_t chunk = total - off;
-                    if (chunk > 1024) chunk = 1024;
-                    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(efd),
-                                                0, static_cast<uint32_t>(chunk), 0, 86);
-                    rd.flags = abi::kSqeFlagShm;
-                    rd.aux[0] = shm_id;
-                    rd.offset = 2560;
-                    rd.aux[1] = off;
-                    int32_t rr = ring_call_retry(ring, rd);
-                    if (rr <= 0) { read_ok = false; exit_code = 500 - rr; break; }
-                    const size_t got = (static_cast<size_t>(rr) < chunk) ? static_cast<size_t>(rr) : chunk;
-                    for (size_t i = 0; i < got; ++i) elf_buf[off + i] = static_cast<uint8_t>(shm_buf[2560 + i]);
-                    off += got;
-                }
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(efd), 0, 0, 0, 87));
-                if (read_ok) {
-                    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(elf_buf),
-                                                static_cast<uint32_t>(total), 2u | abi::kSpawnElfBuf, 88);
-                    if (args_len > 0) {
-                        sp.aux[0] = reinterpret_cast<uintptr_t>(args);
-                        sp.aux[1] = args_len;
-                    }
-                    sp.aux[2] = abi::spawn_stdio(g_std[0], g_std[1], g_std[2]);
-                    const int32_t child = usr::ring_call(ring, sp);
-                    if (child >= 0) {
-                        sh_set_fg_pid(ring, child);
-                        exit_code = wait_retry(ring, child);
-                        sh_set_fg_pid(ring, 0);
-                    } else exit_code = 1000 + static_cast<int32_t>(elf_buf[0]);
-                }
-            } else {
-                exit_code = 300 - efd;
+            abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, 0, 0, 2u, 88);
+            if (args_len > 0) {
+                sp.aux[0] = reinterpret_cast<uintptr_t>(args);
+                sp.aux[1] = args_len;
             }
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, mapped_va, static_cast<uint32_t>(map_len), 0, 89));
-        } else {
-            exit_code = 400;
+            sp.aux[2] = abi::spawn_stdio(g_std[0], g_std[1], g_std[2]);
+            const int32_t efd = usr::open_program(ring, path, sp);
+            const int32_t child = efd < 0 ? efd : usr::ring_call(ring, sp);
+            if (efd >= 0) usr::close(ring, efd);
+            if (child >= 0) {
+                sh_set_fg_pid(ring, child);
+                exit_code = wait_retry(ring, child);
+                sh_set_fg_pid(ring, 0);
+            } else exit_code = (efd < 0 ? 300 : 1000) - child;
         }
         pos = 0;
         pos = usr::append_str(line, pos, (exit_code == 0) ? "[sh] disk_exec OK (" : "[sh] disk_exec FAIL (");

@@ -141,10 +141,9 @@ int login_loop() {
         sq.aux[0] = reinterpret_cast<uintptr_t>(kArgs), sq.aux[1] = sizeof(kArgs) - 1;
         sq.aux[2] = abi::spawn_stdio(0, 0, 0);
         int32_t pid = usr::ring_call(ring, sq);
-        usr::Vec<char> elf;
-        if (pid < 0 && usr::read_all(ring, kFile, elf)) { // not in the boot image
-            sq.addr = reinterpret_cast<uintptr_t>(elf.data()), sq.len = static_cast<uint32_t>(elf.size() - 1), sq.op_flags |= abi::kSpawnElfBuf;
+        if (const int32_t fd = pid < 0 ? usr::open_program(ring, kFile, sq) : -1; fd >= 0) { // not in the boot image
             pid = usr::ring_call(ring, sq);
+            usr::close(ring, fd);
         }
         int status = 0;
         if (pid < 0) perror("login: cannot start");

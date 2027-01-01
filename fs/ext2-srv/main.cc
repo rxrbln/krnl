@@ -3149,6 +3149,12 @@ struct Ext2Fs {
         return lo;
     }
 
+    bool mapped_for_writing(uint32_t ino) const {
+        for (size_t i = first_page(ino, 0); i < pages.size() && pages[i].ino == ino; ++i)
+            if (pages[i].writable) return true;
+        return false;
+    }
+
     int32_t map_file(uint32_t ino, const abi::IpcMsg& msg, usr::Vec<uint32_t>& ids) {
         uint8_t raw[128];
         if (!read_inode(ino, raw)) return abi::kErrIo;
@@ -3617,6 +3623,7 @@ struct OpenFid {
     uint32_t ino;
     uint64_t next_off; // end of the last read, to detect sequential reads
     bool deleted;      // has no name any more
+    bool exec;         // kOpenExec
 };
 
 constexpr uint32_t kCtlFid = 0x7FFFFFFFu; // above all open files
@@ -3704,6 +3711,8 @@ int32_t open_file(Ext2Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg, uint32_
         status = make_node(fs, ring, who, at, ext2::kSIfreg | abi::creation_mode(flags, 0644u));
     if (status < 0) return status;
     if (at.node.type() == ext2::kSIfifo && (msg.reserved & abi::kIpcFlagLink)) return abi::kErrNoBatch;
+    if (found == abi::kErrOk && (g_fids.text_busy(flags, [&](const auto& f) { return f.ino == at.node.ino; }) ||
+                                 ((flags & abi::kOpenExec) != 0 && fs.mapped_for_writing(at.node.ino)))) return abi::kErrTextBusy;
     if (found == abi::kErrOk && at.node.type() != ext2::kSIfifo && (flags & (abi::kOpenWrite | abi::kOpenTrunc)) != 0) {
         if (!fs.begin_write()) return abi::kErrPerm;
         // O_TRUNC on existing regular file: free data blocks and reset size to 0.
@@ -3730,6 +3739,7 @@ int32_t open_file(Ext2Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg, uint32_
     g_fids[slot].used = true;
     g_fids[slot].readable = (flags & abi::kOpenRead) != 0;
     g_fids[slot].writable = (flags & abi::kOpenWrite) != 0;
+    g_fids[slot].exec = (flags & abi::kOpenExec) != 0;
     g_fids[slot].ino = at.node.ino;
     if (at.node.type() == ext2::kSIfifo) fifo = at.node.ino;
     if (at.node.type() == ext2::kSIfreg) regular = at.node.ino;
@@ -3940,7 +3950,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
 
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(at),
         static_cast<uint32_t>(usr::cstr_len(at)), abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |
-        abi::kServeFileControl | abi::kServeMap | abi::kServeFsSpace | (fs.read_only ? abi::kServeReadOnly : 0u), 102);
+        abi::kServeFileControl | abi::kServeMap | abi::kServeFsSpace | abi::kServeExec | (fs.read_only ? abi::kServeReadOnly : 0u), 102);
     usr::set_serve_fstype(serve, "ext2");
     if (usr::ring_call(ring, serve) < 0) usr::exit(ring, 1);
 
@@ -4160,9 +4170,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                     if (!abi::client_root(msg)) perm_denied = true;
                     else ok_ctl = fs.fsync_all(), io_error = !ok_ctl;
                 } else if (usr::str_eq(cmd, clen, "unmount")) {
-                    // Only init can give up the root volume during an orderly reboot.
+                    // Only init can give up the root volume during an orderly reboot, which programs from it do not hinder.
                     bool in_use = !fs.pages.empty() || (args.root && msg.client_id != 0) || !args.dev;
-                    for (size_t i = 0; i < g_fids.size(); ++i) in_use |= g_fids[i].used;
+                    for (size_t i = 0; i < g_fids.size(); ++i) in_use |= g_fids[i].used && !(args.root && g_fids[i].exec);
                     if (!abi::client_root(msg)) perm_denied = true;
                     else if (in_use) busy = true;
                     else ending = ok_ctl = fs.unmount(), io_error = !ok_ctl;

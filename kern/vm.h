@@ -19,6 +19,7 @@ struct Vma {
     uint8_t       flags;     // hal::kMapRead/Write/Exec | kPageFlagLazy | kPageFlagShared | kPageFlagCow
     uint8_t       has_guard; // 1 = unmapped guard page at [end, end + page_sz)
     static constexpr uint32_t kNoFd = 0xFFFFFFFFu;
+    static constexpr uint32_t kProgram = 0xFFFFFFFEu; // mod_idx: pages of VmMap::program
     // kMapped holds a filesystem endpoint and epoch in svc_fd and mod_idx,
     // independent of descriptor reuse. The physical pages have their own pins.
     uint32_t      svc_fd;    // open VFS service fd for kFile (kNoFd = boot module / none)
@@ -71,6 +72,7 @@ public:
     Vec<Vma> vmas;
     Vec<ShmRef> shms; // sorted by id
     Vec<SwapEntry> swaps; // sorted by va
+    uint32_t program = 0; // index + 1 of the file its kProgram areas come from (program.cc), 0 = none
     hal::VirtAddr mmap_base;
 
     static hal::VirtAddr extent_end(const Vma& v, size_t page) { return v.end + (v.has_guard ? page : 0u); }

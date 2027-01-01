@@ -168,6 +168,19 @@ class Telnet:
         self.sock.sendall(password.encode() + b"\r")
 
 
+def test_programs(g):
+    """A running program and its file, on ext4 and on tmpfs, and the permission to execute"""
+    for at in ("/var/tmp", "/tmp"):
+        g.check(f"usertest program {at}/copy", True, "program: OK")
+        g.user("ann", f"usertest program {at}/of-ann", True, "program: OK")
+    # loaded whole at the start, also from pages that the running one has read
+    g.check("echo x | usertest noswap /bin/usertest program-copy hold", True, "r")
+    g.user("ann", "cp /bin/id /var/tmp/id && chmod 600 /var/tmp/id && /var/tmp/id", False)
+    g.user("ann", "chmod 700 /var/tmp/id && /var/tmp/id", True, "uid=1000")
+    g.user("bob", "/var/tmp/id", False)
+    g.check("rm /var/tmp/id", True)
+
+
 def test_errors(g):
     """The errors of libc, and those of rivr's library as its tools print them"""
     for at in ("/var/tmp", "/tmp"):
@@ -558,6 +571,7 @@ def main():
         try:
             g.ready()
             test_files(g)
+            test_programs(g)
             test_errors(g)
             test_login(g, port)
             test_su(g)

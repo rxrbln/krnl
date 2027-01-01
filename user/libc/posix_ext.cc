@@ -205,6 +205,7 @@ char* strerror(int errnum) {
     case ENFILE:        return const_cast<char*>("Too many open files in system");
     case EMFILE:        return const_cast<char*>("Too many open files");
     case ENOTTY:        return const_cast<char*>("Inappropriate ioctl for device");
+    case ETXTBSY:       return const_cast<char*>("Text file busy");
     case EFBIG:         return const_cast<char*>("File too large");
     case ENOSPC:        return const_cast<char*>("No space left on device");
     case ESPIPE:        return const_cast<char*>("Illegal seek");

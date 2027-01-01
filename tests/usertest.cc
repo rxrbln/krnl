@@ -4,6 +4,7 @@
 
 #include "common/ring_client.h"
 #include "common/shm_map.h"
+#include "libc/errno.h"
 #include "libc/signal.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
@@ -50,6 +51,182 @@ bool shows_wait(pid_t pid) {
     if (fd >= 0) ::close(fd);
     text[n > 0 ? n : 0] = '\0';
     return strstr(text, " wait=") != nullptr;
+}
+
+// Constants that a program does not read at its start: several reads of the kernel from the file
+struct Table {
+    uint32_t v[65536];
+    constexpr Table() : v() {
+        for (uint32_t i = 0; i < 65536u; ++i) v[i] = i * 2654435761u;
+    }
+};
+constexpr Table kTable;
+
+bool table_ok() {
+    for (uint32_t i = 0; i < 65536u; ++i)
+        if (const_cast<const volatile uint32_t&>(kTable.v[i]) != i * 2654435761u) return false;
+    return true;
+}
+
+struct Running {
+    pid_t pid;
+    int to, from;
+};
+
+// Starts the copy of this program at path; it says 'r' once it runs, and goes on after a byte to it.
+Running start_copy(const char* path, const char* mode) {
+    int in[2], out[2];
+    if (pipe(in) != 0 || pipe(out) != 0) return {-1, -1, -1};
+    const pid_t pid = fork();
+    if (pid == 0) {
+        dup2(in[0], 0), dup2(out[1], 1);
+        for (int i = 0; i < 2; ++i) ::close(in[i]), ::close(out[i]);
+        char* const args[] = {const_cast<char*>("usertest"), const_cast<char*>("program-copy"), const_cast<char*>(mode), nullptr};
+        execve(path, args, nullptr);
+        _exit(100 + errno);
+    }
+    ::close(in[0]), ::close(out[1]);
+    char c = 0;
+    if (pid > 0 && ::read(out[0], &c, 1) == 1 && c == 'r') return {pid, in[1], out[0]};
+    int status = 0;
+    if (pid > 0) waitpid(pid, &status, 0);
+    ::close(in[1]), ::close(out[0]);
+    return {-1, WEXITSTATUS(status), -1};
+}
+
+int finish(const Running& r) {
+    int status = -1;
+    if (r.pid < 0 || ::write(r.to, "g", 1) != 1) return -1;
+    waitpid(r.pid, &status, 0);
+    ::close(r.to), ::close(r.from);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+int program_copy(const char* mode) {
+    const auto page = reinterpret_cast<uintptr_t>(&kTable.v[20000]) & ~uintptr_t{8191};
+    auto* const word = reinterpret_cast<volatile uint32_t*>(page);
+    if (!strcmp(mode, "own")) { // a constant page it makes writable is its own
+        static abi::IoRing ring;
+        usr::ring_init(ring);
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kProtect, 0, page, 8192, abi::kProtRead | abi::kProtWrite, 1)) != 0) return 3;
+        *word = 0x12345678u;
+    }
+    char c = 'r';
+    if (::write(1, &c, 1) != 1) return 4;
+    if (!strcmp(mode, "operand") && ::write(1, &kTable.v[40000], 16384) != 16384) return 5;
+    if (::read(0, &c, 1) != 1) return 6;
+    return !strcmp(mode, "own") ? (*word == 0x12345678u ? 0 : 7) : table_ok() ? 0 : 8;
+}
+
+// A debugger reads pages of the program that it has not used yet, and changes one for it alone.
+bool debug_copy(uint32_t pid) {
+    static abi::IoRing ring;
+    usr::ring_init(ring);
+    const auto call = [&](abi::DebugOp op, void* buf = nullptr, size_t len = 0, uint64_t at = 0) {
+        abi::Sqe s = usr::make_sqe(abi::OpCode::kDebug, pid, reinterpret_cast<uintptr_t>(buf), static_cast<uint32_t>(len), static_cast<uint32_t>(op), 1);
+        s.offset = at;
+        s.aux[0] = op == abi::DebugOp::kWait ? 5000 : 0;
+        int32_t r;
+        while ((r = usr::ring_call(ring, s)) == abi::kErrAgain) {}
+        return r;
+    };
+    abi::DebugEvent ev{};
+    uint32_t words[1024], other = 0;
+    const auto at = reinterpret_cast<uintptr_t>(&kTable.v[50000]);
+    if (call(abi::DebugOp::kAttach) != 0 || call(abi::DebugOp::kWait, &ev) != 0) return false;
+    const bool read = call(abi::DebugOp::kRead, words, sizeof(words), at) == static_cast<int32_t>(sizeof(words)) && memcmp(words, &kTable.v[50000], sizeof(words)) == 0;
+    const bool written = call(abi::DebugOp::kWrite, &other, sizeof(other), at) == static_cast<int32_t>(sizeof(other));
+    return call(abi::DebugOp::kDetach) == 0 && read && written;
+}
+
+// A descriptor that was not opened to run the program: it is loaded whole. more: what the size given has too much. Its exit status
+int start_whole(const char* path, uint32_t more) {
+    static abi::IoRing ring;
+    usr::ring_init(ring);
+    static char args[] = "usertest\0program-copy\0hold";
+    const int fd = ::open(path, O_RDONLY), none = ::open("/dev/null", O_RDWR);
+    struct stat st{};
+    fstat(fd, &st);
+    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, ~0u, static_cast<uint32_t>(fd), static_cast<uint32_t>(st.st_size) + more,
+                                 abi::kSpawnArgv | abi::kSpawnElfFile, 2);
+    sp.aux[0] = reinterpret_cast<uintptr_t>(args), sp.aux[1] = sizeof(args);
+    sp.aux[2] = abi::spawn_stdio(static_cast<uint32_t>(none), static_cast<uint32_t>(none), 2);
+    const int32_t pid = usr::ring_call(ring, sp);
+    int status = 0;
+    ::close(fd), ::close(none);
+    return pid < 0 ? pid : waitpid(pid, &status, 0) == pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1000;
+}
+
+// The program headers behind the pages that a start reads, all but one beyond the end of the file
+bool spoil_headers(const char* path) {
+    const int fd = ::open(path, O_RDWR);
+    uint8_t ident[16]{};
+    struct stat st{};
+    if (fd < 0 || fstat(fd, &st) != 0 || ::read(fd, ident, sizeof(ident)) != sizeof(ident)) return false;
+    const bool wide = ident[4] == 2;
+    const uint64_t at = (static_cast<uint64_t>(st.st_size) - (wide ? 56u : 32u)) & ~uint64_t{7};
+    const auto at32 = static_cast<uint32_t>(at);
+    const bool ok = lseek(fd, wide ? 32 : 28, SEEK_SET) >= 0 && (wide ? ::write(fd, &at, 8) == 8 : ::write(fd, &at32, 4) == 4);
+    return ::close(fd) == 0 && ok;
+}
+
+bool copy_self(const char* path, bool started = false) {
+    char buf[4096];
+    const int from = ::open("/bin/usertest", O_RDONLY), to = ::open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    bool ok = from >= 0 && to >= 0;
+    for (ssize_t n; ok && (n = ::read(from, buf, sizeof(buf))) > 0;) ok = ::write(to, buf, static_cast<size_t>(n)) == n;
+    if (started) check("starts while open for writing", start_copy(path, "hold").to == 100 + ETXTBSY);
+    ::close(from), ::close(to);
+    return ok;
+}
+
+// path: where a copy of this program can be. As root: a program that runs and the file it comes from.
+int program_test(const char* path) {
+    if (!copy_self(path, true)) return printf("FAIL: copy\n"), 1;
+
+    const Running a = start_copy(path, "hold"), own = start_copy(path, "own"), b = start_copy(path, "hold"), d = start_copy(path, "hold");
+    check("start", a.pid > 0 && own.pid > 0 && b.pid > 0 && d.pid > 0);
+    errno = 0;
+    check("open for writing while it runs", ::open(path, O_WRONLY) < 0 && errno == ETXTBSY);
+    errno = 0;
+    check("truncate while it runs", ::open(path, O_RDWR | O_TRUNC) < 0 && errno == ETXTBSY);
+    const int rd = ::open(path, O_RDONLY);
+    check("read while it runs", rd >= 0);
+    ::close(rd);
+    static abi::IoRing ring;
+    usr::ring_init(ring);
+    check("open for writing and running", usr::p9_open(ring, path, abi::kOpenRead | abi::kOpenWrite | abi::kOpenExec) == abi::kErrTextBusy);
+    check("loaded whole", start_whole(path, 0) == 6);
+    check("size beyond the end", start_whole(path, 1) < 0);
+    uint64_t moved = 0;
+    abi::Sqe remap = usr::make_sqe(abi::OpCode::kRemap, 0, (reinterpret_cast<uintptr_t>(kTable.v) + 0xFFFFu) & ~uintptr_t{0xFFFF}, 0x10000, 0, 1);
+    remap.aux[0] = 0x200000, remap.aux[1] = reinterpret_cast<uintptr_t>(&moved);
+    check("pages of a program moved", usr::ring_call(ring, remap) < 0 && table_ok());
+    check("own page", finish(own) == 0);
+    check("debugger", debug_copy(static_cast<uint32_t>(d.pid)) && finish(d) == 8);
+    check("page of the others", finish(a) == 0);
+
+    const Running op = start_copy(path, "operand");
+    size_t got = 0;
+    static uint32_t part[4096];
+    for (ssize_t n; op.pid > 0 && got < sizeof(part) && (n = ::read(op.from, reinterpret_cast<char*>(part) + got, sizeof(part) - got)) > 0;) got += static_cast<size_t>(n);
+    check("operand of a call", got == sizeof(part) && memcmp(part, &kTable.v[40000], sizeof(part)) == 0 && finish(op) == 0);
+
+    check("unlink while it runs", unlink(path) == 0);
+    check("pages of the deleted file", finish(b) == 0);
+    check("headers that no start reads", copy_self(path) && spoil_headers(path) && start_copy(path, "hold").to == 100 + ENOEXEC && unlink(path) == 0);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        setenv("PATH", "/bin/usertest:/bin", 1);
+        char* const args[] = {const_cast<char*>("usertest"), const_cast<char*>("program-copy"), const_cast<char*>("none"), nullptr};
+        const int none = ::open("/dev/null", O_RDWR);
+        dup2(none, 0), dup2(none, 1);
+        execvp("usertest", args);
+        _exit(100);
+    }
+    int status = 0;
+    check("PATH through a file", pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 6);
+    return printf(g_failed ? "program: %d failed\n" : "program: OK\n", g_failed), g_failed != 0;
 }
 
 // A failed call sets this errno.
@@ -111,6 +288,8 @@ int errno_test(const char* file, const char* closed) {
 
 extern "C" int main(int argc, char** argv) {
     if (argc == 4 && !strcmp(argv[1], "errno")) return errno_test(argv[2], argv[3]); // <file> <path in a closed directory>
+    if (argc == 3 && !strcmp(argv[1], "program-copy")) return program_copy(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "program")) return program_test(argv[2]); // <path>
     // By libc, whatever the tools of the shell do
     if (argc == 4 && !strcmp(argv[1], "chmod")) return chmod(argv[3], static_cast<uint32_t>(strtoul(argv[2], nullptr, 8))) != 0;
     if (argc == 4 && !strcmp(argv[1], "rename")) return rename(argv[2], argv[3]) != 0;
@@ -273,29 +452,19 @@ extern "C" int main(int argc, char** argv) {
     if (argc >= 3 && !strcmp(argv[1], "noswap")) { // <program> <arguments>...: that program, its pages never swapped out
         static abi::IoRing ring;
         usr::ring_init(ring);
-        struct stat st{};
-        const int efd = open(argv[2], O_RDONLY);
-        if (efd < 0 || fstat(efd, &st) != 0) return 1;
-        char* elf = static_cast<char*>(malloc(static_cast<size_t>(st.st_size)));
-        for (off_t at = 0; elf && at < st.st_size;) {
-            const ssize_t got = read(efd, elf + at, static_cast<size_t>(st.st_size - at));
-            if (got <= 0) return 1;
-            at += got;
-        }
-        close(efd);
         size_t len = 0;
         for (int i = 2; i < argc; ++i) len += strlen(argv[i]) + 1;
         char* args = static_cast<char*>(malloc(len));
-        if (!elf || !args) return 1;
+        if (!args) return 1;
         for (int i = 2, at = 0; i < argc; ++i) {
             const size_t n = strlen(argv[i]) + 1;
             memcpy(args + at, argv[i], n);
             at += static_cast<int>(n);
         }
-        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, ~0u, reinterpret_cast<uintptr_t>(elf), static_cast<uint32_t>(st.st_size),
-                                    abi::kSpawnElfBuf | abi::kSpawnArgv | abi::kSpawnNoSwap, 2);
+        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, ~0u, 0, 0, abi::kSpawnArgv | abi::kSpawnNoSwap, 2);
         sp.aux[0] = reinterpret_cast<uintptr_t>(args), sp.aux[1] = len;
         sp.aux[2] = abi::spawn_stdio(0, 1, 2);
+        if (const int32_t fd = usr::open_program(ring, argv[2], sp); fd < 0) return printf("%s: %d\n", argv[2], fd), 1;
         const int32_t pid = usr::ring_call(ring, sp);
         int status = 0;
         return pid < 0 ? (printf("spawn: %d\n", pid), 1) : waitpid(pid, &status, 0) == pid ? WEXITSTATUS(status) : 1;
@@ -303,25 +472,14 @@ extern "C" int main(int argc, char** argv) {
     if (argc >= 4 && !strcmp(argv[1], "mask")) { // <caps> <command of usertest>...: that in a child with at most these caps
         static abi::IoRing ring;
         usr::ring_init(ring);
-        struct stat st{};
-        const int efd = open("/bin/usertest", O_RDONLY);
-        if (efd < 0 || fstat(efd, &st) != 0) return 1;
-        char* elf = static_cast<char*>(malloc(static_cast<size_t>(st.st_size)));
-        for (off_t at = 0; elf && at < st.st_size;) {
-            const ssize_t got = read(efd, elf + at, static_cast<size_t>(st.st_size - at));
-            if (got <= 0) return 1;
-            at += got;
-        }
-        close(efd);
         char args[256];
         int n = snprintf(args, sizeof(args), "usertest");
         for (int i = 3; i < argc && n + 1 < static_cast<int>(sizeof(args)); ++i)
             n += 1 + snprintf(args + n + 1, sizeof(args) - static_cast<size_t>(n) - 1, "%s", argv[i]);
-        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, static_cast<uint32_t>(strtoul(argv[2], nullptr, 0)) | abi::kCapSpawn,
-                                    reinterpret_cast<uintptr_t>(elf), static_cast<uint32_t>(st.st_size),
-                                    abi::kSpawnElfBuf | abi::kSpawnArgv, 2);
+        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, static_cast<uint32_t>(strtoul(argv[2], nullptr, 0)) | abi::kCapSpawn, 0, 0, abi::kSpawnArgv, 2);
         sp.aux[0] = reinterpret_cast<uintptr_t>(args), sp.aux[1] = static_cast<uint32_t>(n + 1);
         sp.aux[2] = abi::spawn_stdio(1, 1, 2);
+        if (const int32_t fd = usr::open_program(ring, "/bin/usertest", sp); fd < 0) return printf("/bin/usertest: %d\n", fd), 1;
         const int32_t pid = usr::ring_call(ring, sp);
         int status = 0;
         return pid < 0 ? (printf("spawn: %d\n", pid), 1) : waitpid(pid, &status, 0) == pid ? WEXITSTATUS(status) : 1;

@@ -140,6 +140,7 @@ bool load_segment(const hal::HalOps& ops,
                   uint64_t load_bias,
                   uint64_t user_vbase,
                   uint64_t user_vsize,
+                  bool later,
                   ElfLoadResult& res) {
     if (p_memsz == 0 || p_filesz > p_memsz || !checked_range(p_offset, p_filesz, file.size())) {
         return false;
@@ -179,6 +180,11 @@ bool load_segment(const hal::HalOps& ops,
     if (map_flags & hal::kMapExec) {
         if (!res.code_hi || vaddr < res.code_lo) res.code_lo = static_cast<hal::VirtAddr>(vaddr);
         if (vaddr_end > res.code_hi) res.code_hi = static_cast<hal::VirtAddr>(vaddr_end);
+    }
+
+    if (later) { // page faults bring its pages
+        if (seg_end > res.max_vaddr) res.max_vaddr = static_cast<hal::VirtAddr>(seg_end);
+        return true;
     }
 
     // Large zero-initialized .bss (pure or tail of .data+.bss, > 256 KiB): defer to a demand-paged anonymous VMA.
@@ -614,6 +620,78 @@ constexpr uint16_t host_elf_machine() {
 #endif
 }
 
+namespace {
+
+template <size_t kWord> struct ElfTypes { using Ehdr = Elf32Ehdr; using Phdr = Elf32Phdr; };
+template <> struct ElfTypes<8> { using Ehdr = Elf64Ehdr; using Phdr = Elf64Phdr; };
+using HostEhdr = ElfTypes<sizeof(hal::Word)>::Ehdr;
+using HostPhdr = ElfTypes<sizeof(hal::Word)>::Phdr;
+
+bool read_ehdr(const ElfFile& file, HostEhdr* eh) {
+    if (file.size() < sizeof(HostEhdr) || !file.is_elf() || file.get<uint8_t>(4) != (sizeof(hal::Word) == 8 ? 2 : 1)) return false;
+    *eh = file.get<HostEhdr>(0);
+    return eh->e_phentsize >= sizeof(HostPhdr) && checked_range(eh->e_phoff, uint64_t{eh->e_phnum} * eh->e_phentsize, file.size());
+}
+
+HostPhdr read_phdr(const ElfFile& file, const HostEhdr& eh, uint32_t i) {
+    return file.get<HostPhdr>(static_cast<size_t>(eh.e_phoff + uint64_t{i} * eh.e_phentsize));
+}
+
+// A read-only segment whose pages are those of the file, and that shares none with another segment. A static PIE
+// relocates itself through the loaded pages.
+bool left_to_faults(const ElfFile& file, const HostEhdr& eh, uint32_t i) {
+    constexpr uint64_t kMask = Pmm::kPageSize - 1u;
+    if (file.program() == 0 || eh.e_phnum > kMaxProgramSegments) return false;
+    const HostPhdr ph = read_phdr(file, eh, i);
+    if (ph.p_type != kPtLoad || ph.p_memsz == 0 || (ph.p_flags & kPfW) != 0 || ph.p_filesz != ph.p_memsz ||
+        ((ph.p_offset ^ ph.p_vaddr) & kMask) != 0 || !checked_range(ph.p_offset, ph.p_filesz, file.size())) return false;
+    const uint64_t lo = ph.p_vaddr & ~kMask, hi = (uint64_t{ph.p_vaddr} + ph.p_memsz + kMask) & ~kMask;
+    bool interp = eh.e_type != kEtDyn;
+    for (uint32_t k = 0; k < eh.e_phnum; ++k) {
+        const HostPhdr other = read_phdr(file, eh, k);
+        interp |= other.p_type == kPtInterp;
+        if (k != i && other.p_type == kPtLoad && other.p_memsz != 0 && other.p_vaddr < hi && lo < uint64_t{other.p_vaddr} + other.p_memsz) return false;
+    }
+    return interp;
+}
+
+bool left_to_faults(const ElfFile& file, uint32_t i) {
+    HostEhdr eh;
+    return file.program() != 0 && read_ehdr(file, &eh) && i < eh.e_phnum && left_to_faults(file, eh, i);
+}
+
+} // namespace
+
+bool elf_start_part(const ElfFile& file, uint32_t part, uint64_t* off, uint64_t* len) {
+    *off = *len = 0;
+    if (part == 0) {
+        *len = file.program() == 0 || file.size() < sizeof(HostEhdr) ? file.size() : sizeof(HostEhdr);
+        return true;
+    }
+    HostEhdr eh;
+    if (file.program() == 0 || !read_ehdr(file, &eh) || part - 1u > eh.e_phnum) return false;
+    if (part == 1) {
+        *off = eh.e_phoff, *len = uint64_t{eh.e_phnum} * eh.e_phentsize;
+        return true;
+    }
+    const HostPhdr ph = read_phdr(file, eh, part - 2u);
+    if ((ph.p_type == kPtInterp || ph.p_type == kPtLoad) && checked_range(ph.p_offset, ph.p_filesz, file.size()) &&
+        !left_to_faults(file, eh, part - 2u)) *off = ph.p_offset, *len = ph.p_filesz;
+    return true;
+}
+
+bool elf_program_area(const ElfFile& file, uint32_t i, hal::VirtAddr bias, Vma* out) {
+    HostEhdr eh;
+    if (!left_to_faults(file, i) || !read_ehdr(file, &eh)) return false;
+    constexpr uint64_t kMask = Pmm::kPageSize - 1u;
+    const HostPhdr ph = read_phdr(file, eh, i);
+    const uint8_t flags = static_cast<uint8_t>(((ph.p_flags & kPfR) ? hal::kMapRead : 0u) | ((ph.p_flags & kPfX) ? hal::kMapExec : 0u));
+    const uint64_t start = bias + ph.p_vaddr;
+    *out = Vma{VmaKind::kFile, flags, 0, Vma::kNoFd, static_cast<uint32_t>(ph.p_offset & ~kMask), Vma::kProgram,
+               static_cast<hal::VirtAddr>(start & ~kMask), static_cast<hal::VirtAddr>((start + ph.p_memsz + kMask) & ~kMask)};
+    return true;
+}
+
 ElfLoadResult load_elf(const hal::HalOps& ops,
                        Pmm& pmm,
                        hal::AspaceId aspace,
@@ -692,7 +770,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
             if (!load_segment(ops, pmm, aspace, file,
                               ph.p_offset, ph.p_vaddr, ph.p_filesz, ph.p_memsz,
                               ph.p_flags, bias_of(ph.p_vaddr), static_cast<uint64_t>(user_vbase),
-                              static_cast<uint64_t>(user_vsize), res)) {
+                              static_cast<uint64_t>(user_vsize), left_to_faults(file, i), res)) {
                 cleanup_loaded_pages(ops, pmm, aspace, res);
                 return res;
             }
@@ -708,7 +786,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
             return res;
         }
         const uint64_t entry64 = bias_of(eh.e_entry) + eh.e_entry;
-        if (entry64 < bias || entry64 > 0xFFFFFFFFULL) {
+        if (file.lacks_page() || entry64 < bias || entry64 > 0xFFFFFFFFULL) {
             cleanup_loaded_pages(ops, pmm, aspace, res);
             return res;
         }
@@ -777,7 +855,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
             if (!load_segment(ops, pmm, aspace, file,
                               ph.p_offset, ph.p_vaddr, ph.p_filesz, ph.p_memsz,
                               ph.p_flags, bias, static_cast<uint64_t>(user_vbase),
-                              static_cast<uint64_t>(user_vsize), res)) {
+                              static_cast<uint64_t>(user_vsize), left_to_faults(file, i), res)) {
                 cleanup_loaded_pages(ops, pmm, aspace, res);
                 return res;
             }
@@ -789,7 +867,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
             return res;
         }
         const uint64_t entry64 = bias + eh.e_entry;
-        if (entry64 < bias || (entry64 >> 47) != 0) {
+        if (file.lacks_page() || entry64 < bias || (entry64 >> 47) != 0) {
             cleanup_loaded_pages(ops, pmm, aspace, res);
             return res;
         }
