@@ -32,6 +32,7 @@ for f in interp interp_memory interp_x87 interp_sse jit jit_calls jit_flags jit_
     SRC="$SRC user/vrtl/x86/$f.cc"
 done
 $CXX $FLAGS -std=c++20 -O2 -Wall -Wextra -I$INC -Iuser/vrtl tests/host/vrtl-test/cd_test.cc user/vrtl/x86/cd_image.cc -lpthread -o objs/host/bin/vrtl_cd_test$BITS || exit 1
+$CXX $FLAGS -std=c++20 -O2 -Wall -Wextra -I$INC -Iinclude -Ilib -Iuser/vrtl tests/host/vrtl-test/avi_test.cc user/vrtl/x86/avi.cc user/vrtl/x86/indeo4.cc -o objs/host/bin/vrtl_avi_test$BITS || exit 1
 for f in opl3 midi_synth sf2_synth plugin; do
     SRC="$SRC snd/synth/$f.cc"
 done

@@ -74,6 +74,7 @@ enum class CodecId : uint16_t {
     H264,
     Hevc,
     Theora,
+    Indeo4,
     // Image codecs
     Png,
     Jpeg,

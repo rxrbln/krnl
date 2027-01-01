@@ -842,6 +842,43 @@ void test_vp9_and_av1_video_decoders() {
         av1pk.data.assign(kStill, kStill + n);
         CHECK(!cut->decode(av1pk, av1f));
     }
+
+    // 7. Indeo 4 (IV41) keyframe + transparency mask via create_video_decoder(CodecId::Indeo4)
+    {
+        media::StreamInfo iv4st;
+        iv4st.type = media::MediaType::Video;
+        iv4st.codec = media::CodecId::Indeo4;
+        iv4st.width = 16;
+        iv4st.height = 16;
+        auto iv4dec = media::create_video_decoder(iv4st);
+        CHECK(iv4dec != nullptr);
+        std::vector<uint8_t> iv4_bytes{248,255,35,14,1,0,1,128,7,0,0,
+                                       0,0,0,0,0,14,0,0, 1,16,64,213,3,14,0,0, 2,16,64,213,3,14,0,0};
+        iv4_bytes.resize(35 + 14, 0);
+        iv4_bytes[35] = 0x23;
+        iv4_bytes[47] = 0x80;
+        iv4_bytes[48] = 0x40;
+        iv4_bytes.insert(iv4_bytes.end(), {30,0,32,32,0,30,1});
+        iv4_bytes.resize(iv4_bytes.size() + 10, 0);
+        media::Packet iv4pk;
+        iv4pk.data = iv4_bytes;
+        media::VideoFrame iv4f;
+        CHECK(iv4dec->decode(iv4pk, iv4f) && iv4f.valid() && iv4f.width == 16 && iv4f.height == 16);
+        bool iv4_ok = true;
+        for (size_t i = 0; i < 256; ++i) {
+            const uint8_t* p = &iv4f.rgba[i * 4];
+            const uint8_t exp_a = (i >= 8 && i < 16) ? 255 : 0;
+            iv4_ok = iv4_ok && p[0] == 0x82 && p[1] == 0x82 && p[2] == 0x82 && p[3] == exp_a;
+        }
+        CHECK(iv4_ok);
+        // Truncated packets must fail cleanly without crashing
+        for (size_t n = 0; n < 35; ++n) {
+            auto cut = media::create_video_decoder(iv4st);
+            media::Packet bad;
+            bad.data.assign(iv4_bytes.begin(), iv4_bytes.begin() + n);
+            CHECK(!cut->decode(bad, iv4f));
+        }
+    }
 }
 
 void test_capture_encode_mux_rtmp_webrtc() {

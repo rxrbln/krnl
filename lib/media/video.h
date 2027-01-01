@@ -13,6 +13,8 @@
 
 namespace media {
 
+#ifndef MEDIA_VIDEO_DECODER_BASE_DEFINED
+#define MEDIA_VIDEO_DECODER_BASE_DEFINED
 class VideoDecoder {
 public:
     virtual ~VideoDecoder() = default;
@@ -20,6 +22,7 @@ public:
     virtual bool decode(const Packet& pkt, VideoFrame& out) = 0;
     virtual void reset() {}
 };
+#endif
 
 // ============================================================================
 // 1. Raw Uncompressed Video Frame Decoder (RGBA/BGRA/RGB24/BGR24/YUV420p/NV12/YUY2)
@@ -198,6 +201,7 @@ private:
 #include "media/video_h264.h"
 #include "media/video_vp9.h"
 #include "media/video_av1.h"
+#include "media/video_indeo4.h"
 
 namespace media {
 
@@ -226,6 +230,9 @@ inline std::unique_ptr<VideoDecoder> create_video_decoder(const StreamInfo& stre
         break;
     case CodecId::Av1:
         dec = std::make_unique<Av1VideoDecoder>();
+        break;
+    case CodecId::Indeo4:
+        dec = std::make_unique<Indeo4VideoDecoder>();
         break;
     case CodecId::RawRgba8:
     case CodecId::RawBgra8:
