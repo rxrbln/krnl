@@ -57,21 +57,28 @@ struct GenBool {
     static inline bool too_large = false;
     BoolDecoder real;
 
+    int64_t block_sum = 0;
+
     GenBool() = default;
     GenBool(const GenBool&) = default;
-    // The parser copies its bool decoder back when the coefficients of a block are complete. Section 8.7.2 does
-    // not allow values of more than 8 + BitDepth bits in the transforms, a bound of the sum avoids them.
+    // The parser copies its local bool decoder back at the end of each transform block.
     GenBool& operator=(const GenBool& o) {
         real = o.real;
-        if (replay || !dec) return *this;
-        int64_t sum = 0, largest = 0;
-        if (dec->bit_depth_ == 8) for (int i = 0; i < 1024; ++i) sum += std::abs(reinterpret_cast<int16_t*>(dec->coefs_)[i]);
-        else for (int32_t c : dec->coefs_) sum += std::abs(static_cast<int64_t>(c)), largest = std::max<int64_t>(largest, std::abs(c));
-        // ffmpeg's decoder, the reference for these, keeps 16 bits of a coefficient and of all sums with 10 bit video
-        const int64_t limit = dec->bit_depth_ == 8 ? 16000 : dec->bit_depth_ == 10 ? 32000 : 256000;
-        if (sum > limit || largest > 32767) too_large = true;
+        block_sum = 0;
         return *this;
     }
+
+    // Section 8.7.2 limits transform values to 8 + BitDepth bits. Bound the sum of
+    // magnitudes before the 8-bit path narrows coefficients to int16_t. Otherwise
+    // e.g. 66025 wraps to 489 and a nonconforming block can pass the check.
+    void check_coefficient(int64_t magnitude) {
+        if (replay) return;
+        const int64_t limit = dec->bit_depth_ == 8 ? 16000 : dec->bit_depth_ == 10 ? 32000 : 256000;
+        block_sum += magnitude;
+        // The FFmpeg reference also needs coefficients to fit in 16 bits.
+        if (block_sum > limit || magnitude > 32767) too_large = true;
+    }
+
     static void describe(size_t packet) {
         const auto& d = *dec;
         std::printf("  packet %zu: %s%s %ux%u ctx %u%s%s%s tiles %dx%d q %d%s lf %d/%d%s seg %d%d%d", packet,
