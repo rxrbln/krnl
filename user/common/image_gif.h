@@ -128,10 +128,9 @@ inline bool decode_gif_frames(const uint8_t* data, size_t len,
             ct = data + pos;
             pos += ct_entries * 3u;
         }
-        if (!ct || pos >= len) break;
-
-        uint8_t min_code = data[pos++];
-        if (min_code < 2 || min_code > 11) break;
+        // A first frame without colors or data is there and transparent: "spacer" images are made that way
+        if (pos >= len && !out_frames.empty()) break;
+        const uint8_t min_code = pos < len ? data[pos++] : 0u;
 
         // Collect LZW sub-blocks
         std::vector<uint8_t> lzw;
@@ -144,9 +143,10 @@ inline bool decode_gif_frames(const uint8_t* data, size_t len,
         }
 
         // LZW decode
-        const int clear_code = 1 << min_code;
+        const int clear_code = 1 << (min_code <= 11 ? min_code : 0);
         const int eoi_code = clear_code + 1;
-        int code_size = min_code + 1;
+        const int first_size = min_code + 1;
+        int code_size = first_size;
         int next_code = eoi_code + 1;
         int prefix[4096]{};
         uint8_t suffix[4096]{};
@@ -155,7 +155,7 @@ inline bool decode_gif_frames(const uint8_t* data, size_t len,
 
         const size_t n_sub_px = static_cast<size_t>(iw) * ih;
         std::vector<uint8_t> indices;
-        indices.reserve(n_sub_px);
+        if (!lzw.empty()) indices.reserve(n_sub_px);
 
         uint32_t bitbuf = 0;
         int bitcnt = 0;
@@ -163,7 +163,7 @@ inline bool decode_gif_frames(const uint8_t* data, size_t len,
         int prev_code = -1;
         uint8_t first_char = 0;
 
-        while (indices.size() < n_sub_px) {
+        while (min_code >= 1 && min_code <= 11 && indices.size() < n_sub_px) {
             while (bitcnt < code_size && lpos < lzw.size()) {
                 bitbuf |= static_cast<uint32_t>(lzw[lpos++]) << bitcnt;
                 bitcnt += 8;
@@ -174,7 +174,7 @@ inline bool decode_gif_frames(const uint8_t* data, size_t len,
             bitcnt -= code_size;
 
             if (code == clear_code) {
-                code_size = min_code + 1;
+                code_size = first_size;
                 next_code = eoi_code + 1;
                 prev_code = -1;
                 continue;

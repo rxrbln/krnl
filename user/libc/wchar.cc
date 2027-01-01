@@ -13,32 +13,15 @@ namespace {
 
 constexpr size_t kBad = static_cast<size_t>(-1), kIncomplete = static_cast<size_t>(-2);
 
-// Whether more bytes can make a character of these
-bool can_continue(const mbstate_t& st) {
-    const uint32_t a = st.bytes[0], b = st.bytes[1];
-    const size_t need = a >= 0xF0u ? 4 : a >= 0xE0u ? 3 : 2;
-    if (a < 0xC2u || a > 0xF4u || st.count >= need) return false;
-    for (size_t i = 1; i < st.count; ++i)
-        if (!utf8::is_tail(static_cast<char>(st.bytes[i]))) return false;
-    if (st.count < 2) return true;
-    return !(a == 0xE0u && b < 0xA0u) && !(a == 0xEDu && b >= 0xA0u) && !(a == 0xF0u && b < 0x90u) && !(a == 0xF4u && b >= 0x90u);
-}
-
 size_t to_wide(wchar_t* wc, const char* s, size_t n, mbstate_t& st) {
     for (size_t used = 0; used < n;) {
         st.bytes[st.count++] = static_cast<unsigned char>(s[used++]);
-        const char* p = reinterpret_cast<const char*>(st.bytes);
-        const uint32_t c = utf8::take(p, p + st.count);
-        if (c != utf8::kInvalid) {
-            st.count = 0;
-            if (wc) *wc = static_cast<wchar_t>(c);
-            return c == 0 ? 0 : used;
-        }
-        if (!can_continue(st)) {
-            st.count = 0;
-            errno = EILSEQ;
-            return kBad;
-        }
+        const utf8::Sequence q = utf8::sequence(reinterpret_cast<const char*>(st.bytes), st.count);
+        if (q.cut) continue;
+        st.count = 0;
+        if (q.c == utf8::kInvalid) return errno = EILSEQ, kBad;
+        if (wc) *wc = static_cast<wchar_t>(q.c);
+        return q.c == 0 ? 0 : used;
     }
     return kIncomplete;
 }
@@ -128,13 +111,13 @@ int wcwidth(wchar_t wc) {
 }
 
 int wcswidth(const wchar_t* s, size_t n) {
-    int sum = 0;
+    utf8::Columns columns;
+    uint32_t sum = 0;
     for (size_t i = 0; i < n && s[i] != 0; ++i) {
-        const int w = wcwidth(s[i]);
-        if (w < 0) return -1;
-        sum += w;
+        if (wcwidth(s[i]) < 0) return -1;
+        sum += columns.feed(static_cast<uint32_t>(s[i]));
     }
-    return sum;
+    return static_cast<int>(sum);
 }
 
 int mbtowc(wchar_t* wc, const char* s, size_t n) {

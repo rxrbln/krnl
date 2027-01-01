@@ -25,10 +25,6 @@ namespace media {
 
 namespace vp9_detail {
 
-// 8 bit quantizers, also used by AV1
-inline int16_t dc_qlookup(int q) { return tab::dc_qlookup[0][std::clamp(q, 0, 255)]; }
-inline int16_t ac_qlookup(int q) { return tab::ac_qlookup[0][std::clamp(q, 0, 255)]; }
-
 class BitReader {
 public:
     BitReader(const uint8_t* data, size_t len) : data_(data), total_(len * 8u) {}

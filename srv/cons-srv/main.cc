@@ -108,20 +108,28 @@ public:
     void end_input() {
         if (ends_.size() < kMostEnds) (void)ends_.push(taken_ + bytes_.size());
     }
-    // Removes the last character of the line, with the marks on it. Returns its columns on the screen, -1 if there is none.
+    // Removes the last character of the line as people see it. Returns its columns on the screen, -1 if there is none.
     int32_t erase() {
         const uint32_t size = bytes_.size();
         uint32_t line = size;
         while (line > 0 && bytes_.at(line - 1u) != '\n' && (ends_.empty() || ends_.back() != taken_ + line)) --line;
-        for (uint32_t at = size; at > line;) {
+        if (line == size) return -1;
+        const size_t from = line + utf8::previous_grapheme(size - line, [&](size_t& at) {
             char text[utf8::kMostBytes];
-            uint32_t n = 0;
-            do text[sizeof(text) - ++n] = bytes_.at(--at); while (at > line && n < sizeof(text) && utf8::is_tail(text[sizeof(text) - n]));
-            for (uint32_t i = 0; i < n; ++i) bytes_.pop_back();
-            const size_t columns = utf8::columns(text + sizeof(text) - n, n);
-            if (columns != 0 || at == line) return static_cast<int32_t>(columns);
-        }
-        return -1;
+            const size_t n = at < sizeof(text) ? at : sizeof(text);
+            for (size_t i = 0; i < n; ++i) text[i] = bytes_.at(static_cast<uint32_t>(line + at - n + i));
+            const size_t start = utf8::last_start(text, n);
+            at -= n - start;
+            return utf8::sequence(text + start, n - start).c;
+        });
+        utf8::Decoder decoder;
+        utf8::Columns columns;
+        uint32_t sum = 0;
+        const auto add = [&](uint32_t c) { sum += columns.feed(c); };
+        for (size_t at = from; at < size; ++at) decoder.feed(bytes_.at(static_cast<uint32_t>(at)), add);
+        decoder.flush(add);
+        for (size_t at = from; at < size; ++at) bytes_.pop_back();
+        return static_cast<int32_t>(sum);
     }
     // A read of a queue that is ready
     uint32_t take(char* dst, uint32_t len) {

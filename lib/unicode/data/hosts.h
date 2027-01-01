@@ -1,0 +1,26 @@
+// Names of hosts (Unicode 18.0.0)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only AND Unicode-3.0
+// Made by scripts/make-unicode.py, do not edit. SHA-256 of all that follows this line: 8a13153c0b3bcd81ce73043ec1954e4f1d403f5eddc4057c8ca11c97251cf5c3
+// The data: Copyright © 1991-2026 Unicode, Inc., see LICENSE
+
+#include "../copy.h"
+
+#ifndef LIB_UNICODE_DATA_HOSTS_H
+#define LIB_UNICODE_DATA_HOSTS_H
+
+#include "../staged.h"
+
+namespace utf8::data {
+
+// First and last of the assigned characters that UTS 46 refuses in the names of hosts
+inline constexpr uint32_t kRefused[58] = {
+    0x80, 0x9f, 0x600, 0x605, 0x61c, 0x61c, 0x6dd, 0x6dd, 0x70f, 0x70f, 0x890, 0x891, 0x8e2, 0x8e2, 0x1680, 0x1680, 0x200e, 0x200f, 0x2024, 0x2026,
+    0x2028, 0x202e, 0x2066, 0x2069, 0x2488, 0x249b, 0x2ff0, 0x2fff, 0x31ef, 0x31ef, 0x33c2, 0x33c2, 0x33c7, 0x33c7, 0x33d8, 0x33d8, 0xfe12, 0xfe12,
+    0xfe19, 0xfe19, 0xfe30, 0xfe30, 0xfe52, 0xfe52, 0xfff9, 0xfffd, 0x110bd, 0x110bd, 0x110cd, 0x110cd, 0x13430, 0x1343f, 0x1f100, 0x1f100, 0xe0001,
+    0xe0001, 0xe0020, 0xe007f,
+};
+
+} // namespace utf8::data
+
+#endif

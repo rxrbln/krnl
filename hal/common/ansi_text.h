@@ -20,6 +20,7 @@ template <class Screen> struct AnsiText {
     void feed(char c) {
         if (c == '\x1b') {
             state = state == State::kString ? State::kStringEnd : State::kEscape;
+            text.columns = {};
             return;
         }
         switch (state) {
@@ -53,7 +54,7 @@ private:
     uint32_t saved_row = 0, saved_col = 0;
     uint8_t color = kPlain;
     bool bold = false, reverse = false;
-    utf8::Decoder text;
+    BootText text;
 
     Screen& screen() { return static_cast<Screen&>(*this); }
 
