@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <map>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -191,6 +192,17 @@ void test_pictures(Gpu& gpu, const GlTable& gl, double most) {
                           {Effect::of({2.5f, 9.0f, Edge::Zero}), Effect::of({6.0f, 1.0f, Edge::Zero})}, why) <= most + 1.0, "chain of two " + why);
     }
     if (!g_collect) std::printf("  largest difference %.2f of 255\n", worst);
+    for (const float s : {1e4f, 1e9f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN(), -3.0f}) for (const Edge e : {Edge::Zero, Edge::Repeat}) {
+        std::vector<uint8_t> px = test_picture(60, 40, 4, 9), got(px.size());
+        Image image;
+        const Effect one = Effect::of({s, s, e});
+        if (g_collect || gpu.run(Surface::memory(px.data(), 60, 40, Format::Rgba8), {0, 0, 60, 40}, &one, 1, image) != Status::Ok ||
+            gpu.store(image, Surface::memory(got.data(), 60, 40, Format::Rgba8)) != Status::Ok) { check(g_collect, "huge sigma"); continue; }
+        gpu.release(image);
+        blur(Surface::memory(px.data(), 60, 40, Format::Rgba8), one.blur);
+        const double off = largest_difference(got, plane_of(px, 60, 40, 4));
+        check(off <= 3.0, "sigma " + std::to_string(s) + ": " + std::to_string(off));
+    }
     std::vector<uint8_t> cover = test_picture(60, 40, 1, 9);
     const double d = through_gpu(gpu, Surface::memory(cover.data(), 60, 40, Format::A8), plane_of(cover, 60, 40, 1), {-5, -5, 65, 45}, {Effect::of({3.0f, 12.0f, Edge::Zero})}, why);
     check(d <= most || why == "Unsupported", "coverage " + std::to_string(d) + " " + why);

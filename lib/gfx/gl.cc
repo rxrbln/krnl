@@ -467,7 +467,8 @@ int64_t floor_div(int64_t a, int64_t b) { return a >= 0 ? a / b : -((b - 1 - a) 
 
 Status GlGpu::try_blur(const Level& src, const Area& area, const Blur& b, Level& out) {
     const bool zero = b.edge == Edge::Zero;
-    const double sigma[2] = {b.sigma_x, b.sigma_y};
+    // From some point on nothing changes any more
+    const double sigma[2] = {std::min(static_cast<double>(b.sigma_x), 1e8), std::min(static_cast<double>(b.sigma_y), 1e8)};
     const int64_t from[2] = {area.x0, area.y0}, to[2] = {area.x1, area.y1};
     Level cur = src;
     int64_t cell[2];
