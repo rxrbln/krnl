@@ -69,6 +69,23 @@ int32_t Window::request(abi::WmOp op, int32_t pass_fd) {
     return r;
 }
 
+void Window::set_cursor(uint32_t mode, const uint32_t* rows, int x, int y) {
+    Guard guard(_session_mutex);
+    if (!_wm_window || _wm_session < 0) return;
+    abi::WmReq q{};
+    q.op = static_cast<uint32_t>(abi::WmOp::kSetCursor);
+    q.win_id = _wm_window;
+    q.flags = mode;
+    q.x = x;
+    q.y = y;
+    for (q.slot = mode == 2 ? 0 : 8; q.slot <= 8; ++q.slot) {
+        if (q.slot < 8) memcpy(q.title, rows + q.slot * 8, 32);
+        auto sq = usr::make_sqe(abi::OpCode::kWrite, _wm_session, reinterpret_cast<uintptr_t>(&q), sizeof(q), 0, 1);
+        sq.flags = abi::kSqeFlagWaitReply;
+        if (usr::ring_call(_event_ring, sq) < 0) return; // older WM retains its pointer
+    }
+}
+
 void Window::connect() {
     if (_session >= 0) return;
     int32_t sess = -1;

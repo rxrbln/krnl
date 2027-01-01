@@ -17,6 +17,9 @@ enum class WmOp : uint32_t {
     kRaiseWindow   = 6, // win_id -> 0
     kSetTitle      = 7, // win_id, title -> 0
     kResizeWindow  = 8, // win_id, width, height -> 0
+    // Four rows per packet in title (32-bit opaque and white masks per row).
+    // slot 0..7 stages rows, slot 8 commits with hotspot x,y. flags 0=default, 1=hidden, 2=custom.
+    kSetCursor = 10,
     kSetFullscreen = 9, // win_id, flags (0=windowed, 1=fullscreen, 2=toggle) -> 0
 };
 
