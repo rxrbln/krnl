@@ -30,6 +30,10 @@ Win::Win(Vm& vm, Console& console, bool allow_window, bool allow_sound)
 }
 
 Win::~Win() {
+    for (auto& peer : _win16_peers) {
+        ::close(peer.input);
+        ::close(peer.output);
+    }
     flush_registry();
     stop_dsound_worker();
     d3d_shutdown();
