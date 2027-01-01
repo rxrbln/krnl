@@ -6,6 +6,7 @@
 
 #include "core/shader/spirv.h"
 #include "core/util/sw_fmt.h"
+#include "core/util/sw_pool.h"
 #include <memory>
 
 namespace cs_blobs {
@@ -1074,6 +1075,9 @@ static void compute_tests() {
     }
     { // random accesses against gpu::sw: bounds, alignment, masks, atomics, waves and groups
         uint32_t good = 0, runs = 0;
+        // the groups share buffers 0 and 1: gpu::sw runs them in order as the emulator does, on one thread
+        const int cpus = gpu::sw_pool::ncpus();
+        gpu::sw_pool::detail::Pool::instance().ncpus = 1;
         for (uint32_t seed = 1; seed <= 40; ++seed) {
             const uint32_t lsx = seed % 4 == 0 ? 96 : seed % 4 == 1 ? 64 : seed % 4 == 2 ? 13 : 200;
             const uint32_t threads = lsx * (1 + seed % 2);
@@ -1104,6 +1108,7 @@ static void compute_tests() {
             else std::printf("compute random %u (%u x %u, shared %u): %s\n", seed, lsx, k.m.local_size[1], shared, e.c_str());
             k.destroy();
         }
+        gpu::sw_pool::detail::Pool::instance().ncpus = cpus;
         CHECK(runs == 40u && good == runs);
     }
     { // 16 waves per workgroup leave each 64 VGPRs: 100 live values spill to the scratch ring, results as gpu::sw

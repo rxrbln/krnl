@@ -54,7 +54,7 @@ void wr32(uint8_t* p, uint32_t v) {
 bool upload(const Gpu& g, const void* data, size_t bytes, uint32_t align, bool usc, uint64_t& va) {
     uint8_t* cpu = nullptr;
     if (!g.alloc(g.ctx, bytes ? bytes : 4, align, usc, va, cpu)) return false;
-    __builtin_memcpy(cpu, data, bytes);
+    if (bytes) __builtin_memcpy(cpu, data, bytes);
     return true;
 }
 

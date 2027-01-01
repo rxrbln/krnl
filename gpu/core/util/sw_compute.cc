@@ -119,8 +119,8 @@ inline uint32_t atom_ld(const uint8_t* p) {
     return abi::le32_to_cpu(__atomic_load_n(reinterpret_cast<const uint32_t*>(p), __ATOMIC_RELAXED));
 }
 
-// One dword of a buffer, nullptr when it is not completely inside
-inline uint8_t* dword(const Buf& b, uint64_t a) { return (a & 3u) || a > b.size || 4u > b.size - a ? nullptr : b.p + a; }
+// One dword of a buffer, nullptr when it is not completely inside; addresses wrap at 32 bits as on the GPUs
+inline uint8_t* dword(const Buf& b, uint32_t a) { return (a & 3u) || a > b.size || 4u > b.size - a ? nullptr : b.p + a; }
 
 struct Inputs {
     int32_t local = -1, group = -1, num = -1, global = -1, index = -1;
@@ -415,7 +415,7 @@ void mem_access(void* user, const ip::MemReq& q) {
             const bool st = q.op == Op::kStG || q.op == Op::kStS;
             for (uint32_t c = 0; c < 4; ++c) {
                 if (!(q.mask >> c & 1)) continue;
-                uint8_t* p = dword(b, static_cast<uint64_t>(a.v[0][l]) + 4u * c);
+                uint8_t* p = dword(b, a.v[0][l] + 4u * c);
                 if (st) {
                     if (p && w) st32(p, s.v[c][l]);
                 } else {
