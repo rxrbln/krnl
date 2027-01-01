@@ -223,7 +223,11 @@ def bidi(db):
     joins = db.used("jt", ["U"])
     values, kinds = records(db.map(lambda p: (classes.index(p["bc"]), joins.index(p["jt"]))))
     pairs = [(c, int(m, 16)) for c, m in enumerate(db.map(lambda p: p.get("bmg", "<"))) if m[0] != "<"]
-    assert dict(pairs) == {b: a for a, b in pairs}
+    partner = dict(pairs)
+    assert partner == {b: a for a, b in pairs}
+    for c, p in enumerate(db.chars):  # so bidi.h needs no table of brackets
+        kind = {"Ps": "o", "Pe": "c"}.get(p["gc"], "n") if p["bc"] == "ON" and c in partner else "n"
+        assert kind == p.get("bpt", "n") and (kind == "n" or int(p["bpb"], 16) == partner[c]), hex(c)
     return f"""namespace utf8 {{
 
 // As the standard shortens them

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // make test-unicode UNICODE_SOURCE=icu/source, of the version that lib/unicode/data/version.h names
 
+#include "unicode/bidi.h"
 #include "unicode/case.h"
 #include "unicode/columns.h"
 #include "unicode/host.h"
@@ -510,6 +511,100 @@ static size_t test_segments(const std::string& tests) {
     return w + s + l;
 }
 
+// The places of the characters in `text` from left to right, without those that rule X9 removes
+static std::vector<size_t> shown(const utf8::Paragraph& p, const Text& text, size_t from, size_t to) {
+    std::vector<size_t> starts, out;
+    size_t n = 0;
+    for (uint32_t c : text) starts.push_back(n), n += encoded({c}).size();
+    p.line(from, to, [&](const utf8::Paragraph::Run& r) {
+        const size_t size = out.size();
+        for (size_t i = 0; i < text.size(); ++i)
+            if (starts[i] >= r.from && starts[i] < r.to && !utf8::data::in(utf8::bidi(text[i]), utf8::data::kRemoved)) out.push_back(i);
+        if (r.right()) std::reverse(out.begin() + long(size), out.end());
+    });
+    return out;
+}
+
+static void check_bidi(const Text& text, int base, int want_base, const Strings& levels, const std::vector<size_t>& order, const std::string& line) {
+    const std::string s = encoded(text);
+    const utf8::Paragraph p(s, base == 0 ? utf8::Direction::Left : base == 1 ? utf8::Direction::Right : utf8::Direction::Auto);
+    CHECK(want_base < 0 || p.base() == want_base, "%s", line.c_str());
+    // The files have the levels after rule L1, for a line of the whole text
+    std::vector<int> have(s.size(), -1);
+    p.line(0, s.size(), [&](const utf8::Paragraph::Run& r) { for (size_t i = r.from; i < r.to; ++i) { CHECK(have[i] == -1, "twice"); have[i] = r.level; } });
+    size_t at = 0;
+    for (size_t i = 0; i < text.size(); at += encoded({text[i]}).size(), ++i)
+        CHECK(have[at] >= 0 && (levels[i] == "x" || have[at] == atoi(levels[i].c_str())), "character %zu has level %d: %s, base %d", i, have[at], line.c_str(), base);
+    CHECK(shown(p, text, 0, s.size()) == order, "%s, base %d: %s", line.c_str(), base, joined(shown(p, text, 0, s.size())).c_str());
+}
+
+static size_t test_bidi(const std::string& tests) {
+    const auto words_of = [](const std::string& s) {
+        Strings out;
+        for (const std::string& w : split(s, s.find('\t') != s.npos ? '\t' : ' ')) for (const std::string& v : split(w, ' ')) if (!v.empty()) out.push_back(v);
+        return out;
+    };
+    const auto numbers = [&](const std::string& s) {
+        std::vector<size_t> out;
+        for (const std::string& w : words_of(s)) out.push_back(size_t(atoi(w.c_str())));
+        return out;
+    };
+    const std::map<std::string, uint32_t> example = {
+        {"L", 'a'}, {"R", 0x5D0}, {"AL", 0x627}, {"EN", '1'}, {"ES", '+'}, {"ET", '#'}, {"AN", 0x661}, {"CS", ','}, {"NSM", 0x300}, {"BN", 0xAD}, {"B", 0x2029}, {"S", '\t'}, {"WS", ' '},
+        {"ON", '!'}, {"LRE", 0x202A}, {"RLE", 0x202B}, {"PDF", 0x202C}, {"LRO", 0x202D}, {"RLO", 0x202E}, {"LRI", 0x2066}, {"RLI", 0x2067}, {"FSI", 0x2068}, {"PDI", 0x2069}};
+    size_t                    count = 0;
+    std::ifstream             classes(tests + "/BidiTest.txt"), chars(tests + "/BidiCharacterTest.txt");
+    Strings                   levels;
+    std::vector<size_t>       order;
+    for (std::string line; std::getline(classes, line);) {
+        if (line.empty() || line[0] == '#') continue;
+        if (line.rfind("@Levels:", 0) == 0) levels = words_of(line.substr(8));
+        if (line.rfind("@Reorder:", 0) == 0) order = numbers(line.substr(9));
+        if (line[0] == '@') continue;
+        const Strings f = split(line, ';');
+        Text text;
+        for (const std::string& w : words_of(f[0])) text.push_back(example.at(w));
+        const int set = std::stoi(f[1], nullptr, 16);
+        for (int base : {2, 0, 1}) // in the order of the bits
+            if (set & (base == 2 ? 1 : base == 0 ? 2 : 4)) check_bidi(text, base, base == 2 ? -1 : base, levels, order, line), ++count;
+    }
+    CHECK(count > 700000, "%zu lines of BidiTest.txt", count);
+    const size_t before = count;
+    for (std::string line; std::getline(chars, line);) {
+        if (line.empty() || line[0] == '#') continue;
+        const Strings f = split(line, ';');
+        check_bidi(characters(f[0]), atoi(f[1].c_str()), atoi(f[2].c_str()), words_of(f[3]), numbers(f[4]), line), ++count;
+    }
+    CHECK(count - before > 90000, "%zu lines of BidiCharacterTest.txt", count - before);
+
+    using utf8::Direction, utf8::Paragraph;
+    CHECK(Paragraph("Größe 漢 1", Direction::Auto).plain() && Paragraph("", Direction::Left).plain() && !Paragraph("a", Direction::Right).plain(), "plain");
+    CHECK(Paragraph("1 א", Direction::Auto).base() == 1 && Paragraph("1 a א", Direction::Auto).base() == 0 && Paragraph("!", Direction::Auto).base() == 0, "base");
+    CHECK(utf8::first_strong("\u2067א\u2069 a") == Direction::Left && utf8::first_strong("\u2067a א") == Direction::Auto && utf8::first_strong("12 …\u2029א") == Direction::Auto, "first strong");
+    // Lines of one paragraph: spaces at the end of each have the base level, and may be left out
+    const std::string two = "abc אבג דהו xyz";
+    const Paragraph   p(two, Direction::Left);
+    const auto        line = [&](const Paragraph& q, size_t from, size_t to) {
+        std::string s;
+        q.line(from, to, [&](const Paragraph::Run& r) { s += std::to_string(r.from) + "-" + std::to_string(r.to) + (r.right() ? "< " : "> "); });
+        return s;
+    };
+    CHECK(line(p, 0, two.size()) == "0-4> 4-17< 17-21> " && line(p, 0, 11) == "0-4> 4-10< 10-11> " && line(p, 0, 10) == "0-4> 4-10< " && line(p, 11, 21) == "11-17< 17-21> ", "%s", line(p, 0, 11).c_str());
+    CHECK(line(p, 5, 5).empty() && line(p, 17, 99) == "17-21> " && p.level(4) == 1 && p.level(10) == 1 && p.level(17) == 0 && p.level(99) == 0, "parts");
+    CHECK(line(Paragraph("abc", Direction::Right), 0, 3) == "0-3> " && line(Paragraph("abc ", Direction::Right), 0, 4) == "3-4< 0-3> ", "base from the right");
+    CHECK(line(Paragraph("א\u2029a", Direction::Left), 0, 6) == "0-2< 2-6> ", "behind a separator");
+    // Whatever the bytes are, and as deep as it goes
+    for (const char* unit : {"\u2067א(", "\u2068", "\u2068a\u2069", "\u202B1", "(א", "א(a)", "\u2066[\u2069]", "א1,", "\xFF\u05D0", "\u202E\xED\xA0\x80", "א \u0300#", "א a ", "\u2067 \u2066"})
+        for (Direction base : {Direction::Left, Direction::Right, Direction::Auto}) {
+            std::string s;
+            while (s.size() < 1000000) s += unit;
+            size_t bytes = 0;
+            Paragraph(s, base).line(0, s.size(), [&](const Paragraph::Run& r) { bytes += r.to - r.from; });
+            CHECK(bytes == s.size(), "%s", unit);
+        }
+    return count;
+}
+
 template <class Map> static std::string mapped(const std::string& text, Map&& map) {
     const Exact s(text);
     std::string out;
@@ -681,6 +776,7 @@ int main(int argc, char** argv) {
     test_text();
     const size_t texts = test_graphemes(db, tests + "/GraphemeBreakTest.txt"), emoji = test_emoji(db, tests + "/emoji-test.txt");
     printf("Words, sentences and lines of %zu texts are right\n", test_segments(tests));
+    printf("Writing direction of %zu lines is right\n", test_bidi(tests));
     printf("Case of %zu letters is right\n", test_case(db));
     printf("Normalization of %zu lines is right\n", test_normalization(dir + "/NormalizationTest.txt"));
     printf("%zu names of hosts are right\n", test_hosts(db, dir, tests));
