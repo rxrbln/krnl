@@ -192,6 +192,7 @@ constexpr uint32_t kNfs4ErrRoFs   = 30u;
 constexpr uint32_t kNfs4ErrNotEmpty = 66u;
 constexpr uint32_t kNfs4ErrDelay  = 10008u;
 constexpr uint32_t kNfs4ErrGrace  = 10013u;
+constexpr uint32_t kNfs4ErrOldStateId = 10024u;
 
 constexpr uint32_t kOpClose           = 4u;
 constexpr uint32_t kOpCommit          = 5u;
@@ -323,6 +324,7 @@ struct NfsClient {
     uint32_t wr_calls = 0, wr_max = 0, wr_inval = 0;
     int32_t wr_last = 0;
     uint32_t wr_sent = 0;
+    uint64_t write_verifier = 0; // of the last WRITE: changes when the server restarts
     uint32_t ra_hits = 0, ra_fills = 0;
     const char* last_err = "none";
     uint32_t last_status = 0;
@@ -1303,30 +1305,76 @@ struct NfsClient {
         return dec.ok;
     }
 
-    void close_file(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid, bool commit_writes = false) {
-        if (!mounted || fh.len == 0) return;
-        XdrEnc enc = begin_compound(commit_writes ? 4u : 3u);
+    static void put_commit(XdrEnc& enc) {
+        enc.put_u32(kOpCommit);
+        enc.put_u64(0u); // offset = 0
+        enc.put_u32(0u); // count = 0 (commit to EOF)
+    }
+
+    // COMMIT for all that was written. `now` is the server's verifier: another one than
+    // the writes got tells that it lost them in a restart (RFC 8881 18.3.3).
+    bool commit_file(abi::IoRing& ring, const NfsFh& fh, uint64_t& now) {
+        if (!mounted || fh.len == 0) return false;
+        XdrEnc enc = begin_compound(3u);
         put_sequence(enc);
         enc.put_u32(kOpPutFh);
         enc.put_opaque(fh.data, fh.len);
-        if (commit_writes) {
-            enc.put_u32(kOpCommit);
-            enc.put_u64(0u); // offset = 0
-            enc.put_u32(0u); // count = 0 (commit to EOF)
-        }
-        enc.put_u32(kOpClose);
-        enc.put_u32(0u); // seqid
-        enc.put_u32(sid.seqid);
-        enc.put_fixed(sid.other, 12);
+        put_commit(enc);
         XdrDec dec(nullptr, 0);
         uint32_t cst = 1, nres = 0;
-        if (call_compound(ring, enc, dec, &cst, &nres)) {
-            (void)parse_sequence(dec);
+        if (!call_compound(ring, enc, dec, &cst, &nres) || !parse_sequence(dec) || cst != kNfs4Ok) return false;
+        if (dec.get_u32() != kOpPutFh || dec.get_u32() != kNfs4Ok) return false;
+        if (dec.get_u32() != kOpCommit || dec.get_u32() != kNfs4Ok) return false;
+        now = dec.get_u64();
+        return dec.ok;
+    }
+
+    // With the verifier of uncommitted writes also a COMMIT. False if data may be lost or the file stays open on the server.
+    bool close_file(abi::IoRing& ring, const NfsFh& fh, NfsStateId sid, const uint64_t* verifier) {
+        if (!mounted || fh.len == 0) return false;
+        bool stored = true;
+        for (uint32_t tries = 0; tries < 3u; ++tries) {
+            XdrEnc enc = begin_compound(verifier ? 4u : 3u);
+            put_sequence(enc);
+            enc.put_u32(kOpPutFh);
+            enc.put_opaque(fh.data, fh.len);
+            if (verifier) put_commit(enc);
+            enc.put_u32(kOpClose);
+            enc.put_u32(0u); // seqid
+            enc.put_u32(sid.seqid);
+            enc.put_fixed(sid.other, 12);
+            XdrDec dec(nullptr, 0);
+            uint32_t cst = 1, nres = 0;
+            if (!call_compound(ring, enc, dec, &cst, &nres) || !parse_sequence(dec)) return false;
+            if (dec.get_u32() != kOpPutFh || dec.get_u32() != kNfs4Ok) return false;
+            if (verifier) {
+                if (dec.get_u32() != kOpCommit) return false;
+                if (dec.get_u32() != kNfs4Ok) { // then the server did not get to CLOSE
+                    stored = false, verifier = nullptr;
+                    continue;
+                }
+                stored = dec.get_u64() == *verifier;
+                verifier = nullptr;
+            }
+            if (dec.get_u32() != kOpClose) return false;
+            const uint32_t st = dec.get_u32();
+            if (st != kNfs4ErrOldStateId) return stored && dec.ok && (st == kNfs4Ok || stateid_lost(st));
+            sid.seqid = 0; // the current one
         }
+        return false;
     }
 
     // Stateids of the client a session recovery replaced: I/O retries with the anonymous stateid (RFC 5661 8.2.3).
     static bool stateid_lost(uint32_t st) { return st == 10011 || st == 10023 || st == 10025 || st == 10047; }
+    template <class Io> int32_t with_stateid(const NfsStateId& sid, Io&& io) {
+        int32_t r = io(sid);
+        if (r == abi::kErrInval && last_status == kNfs4ErrOldStateId) {
+            NfsStateId current = sid;
+            current.seqid = 0;
+            r = io(current);
+        }
+        return r == abi::kErrInval && stateid_lost(last_status) ? io(NfsStateId{}) : r;
+    }
 
     void prefetch(abi::IoRing& ring, uint32_t fid, const NfsFh& fh, const NfsStateId& sid, uint64_t offset) {
         for (uint32_t n = 1; n < slots; ++n, offset += max_nfs_read) {
@@ -1394,14 +1442,12 @@ struct NfsClient {
             return static_cast<int32_t>(a.len);
         }
         for (auto& a : ahead) a.fid = 0;
-        const int32_t r = read_file_sid(ring, fh, sid, offset, count, dst);
-        return r == abi::kErrInval && stateid_lost(last_status) ? read_file_sid(ring, fh, NfsStateId{}, offset, count, dst) : r;
+        return with_stateid(sid, [&](const NfsStateId& s) { return read_file_sid(ring, fh, s, offset, count, dst); });
     }
 
     int32_t write_file(abi::IoRing& ring, const NfsFh& fh, const NfsStateId& sid,
                        uint64_t offset, const char* src, uint32_t count) {
-        const int32_t r = write_file_sid(ring, fh, sid, offset, src, count);
-        return r == abi::kErrInval && stateid_lost(last_status) ? write_file_sid(ring, fh, NfsStateId{}, offset, src, count) : r;
+        return with_stateid(sid, [&](const NfsStateId& s) { return write_file_sid(ring, fh, s, offset, src, count); });
     }
 
     void put_read(XdrEnc& enc, const NfsFh& fh, const NfsStateId& sid, uint64_t offset, uint32_t count) {
@@ -1462,7 +1508,7 @@ struct NfsClient {
         if (dec.get_u32() != kOpWrite || dec.get_u32() != kNfs4Ok) return abi::kErrInval;
         const uint32_t wrote = dec.get_u32();
         (void)dec.get_u32(); // committed
-        dec.skip(8);         // writeverf
+        write_verifier = dec.get_u64();
         return dec.ok ? static_cast<int32_t>(wrote) : abi::kErrInval;
     }
 
@@ -1598,7 +1644,9 @@ struct NfsClient {
 struct OpenFid {
     bool       used = false;
     bool       is_dir = false;
-    bool       dirty = false;
+    bool       dirty = false; // written since the last COMMIT
+    bool       lost = false;  // by a restart of the server between two writes
+    uint64_t   verifier = 0;  // of these writes
     uint64_t   next_read = 0;
     NfsFh      fh{};
     NfsStateId sid{};
@@ -1613,6 +1661,27 @@ uint32_t alloc_fid() {
     g_fids[i] = OpenFid{};
     g_fids[i].used = true;
     return static_cast<uint32_t>(i) + 1u;
+}
+
+// All writes to f's file, also those by other descriptors, whose own fsync and close tell of an
+// error too. Without any there is no COMMIT: servers grant it only to those who may write.
+bool sync_file(abi::IoRing& ring, OpenFid& f) {
+    const auto same = [&](const OpenFid& o) {
+        return o.used && !o.is_dir && o.fh.len == f.fh.len && !__builtin_memcmp(o.fh.data, f.fh.data, f.fh.len);
+    };
+    bool dirty = false, ok = true;
+    for (size_t i = 0; i < g_fids.size(); ++i) dirty = dirty || (same(g_fids[i]) && g_fids[i].dirty);
+    uint64_t now = 0;
+    const bool done = dirty && g_nfs.commit_file(ring, f.fh, now);
+    for (size_t i = 0; i < g_fids.size(); ++i) {
+        OpenFid& o = g_fids[i];
+        if (!same(o)) continue;
+        o.lost = o.lost || (o.dirty && (!done || o.verifier != now));
+        o.dirty = false;
+        ok = ok && !o.lost;
+    }
+    f.lost = false; // an error is reported once
+    return ok;
 }
 
 bool parse_mount_cmd(const char* s, size_t len, char* ip, size_t ip_cap,
@@ -1685,7 +1754,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kCtlPath), sizeof(kCtlPath) - 1, 0, 260));
     abi::Sqe mnt_sq = usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kMntPath), sizeof(kMntPath) - 1,
-        abi::kServePrefix | abi::kServeBatch | abi::kServeFiles, 261);
+        abi::kServePrefix | abi::kServeBatch | abi::kServeFiles | abi::kServeFileControl, 261);
     usr::set_serve_fstype(mnt_sq, "nfs4");
     const int32_t ep_mnt = usr::ring_call(ring, mnt_sq);
 
@@ -1964,7 +2033,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_status = g_nfs.write_file(ring, g_fids[fid - 1].fh, g_fids[fid - 1].sid,
                                                 at, src, static_cast<uint32_t>(wlen));
                 g_nfs.wr_last = reply_status;
-                if (reply_status > 0) g_fids[fid - 1].dirty = true;
+                if (OpenFid& f = g_fids[fid - 1]; reply_status > 0) {
+                    f.lost = f.lost || (f.dirty && f.verifier != g_nfs.write_verifier);
+                    f.verifier = g_nfs.write_verifier;
+                    f.dirty = true;
+                }
                 if (count > 1) {
                     int32_t left = reply_status;
                     for (unsigned i = 0; i < count; ++i) {
@@ -1981,13 +2054,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (!g_fids.open(msg.fid)) reply_status = abi::kErrBadFd;
             else if (const OpenFid& f = g_fids[msg.fid - 1u]; f.is_dir || !g_nfs.setattr_size(ring, f.fh, f.sid, msg.file_offset)) reply_status = abi::kErrInval;
             else g_nfs.ra_invalidate();
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kFileControl)) {
+            if (static_cast<uint32_t>(msg.file_offset) != static_cast<uint32_t>(abi::FileControl::kSync)) {
+                reply_status = abi::kErrNotImpl;
+            } else if (!g_fids.open(msg.fid)) {
+                reply_status = abi::kErrBadFd;
+            } else if (OpenFid& f = g_fids[msg.fid - 1]; !f.is_dir && !sync_file(ring, f)) {
+                reply_status = abi::kErrIo;
+            }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             const uint32_t fid = msg.fid;
             if (g_fids.open(fid)) {
                 g_nfs.ra_invalidate(fid);
-                if (!g_fids[fid - 1].is_dir) {
-                    g_nfs.close_file(ring, g_fids[fid - 1].fh, g_fids[fid - 1].sid, g_fids[fid - 1].dirty);
-                }
+                const OpenFid& f = g_fids[fid - 1];
+                if (!f.is_dir && (!g_nfs.close_file(ring, f.fh, f.sid, f.dirty ? &f.verifier : nullptr) || f.lost)) reply_status = abi::kErrIo;
                 g_fids.close(fid);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kStat)) {

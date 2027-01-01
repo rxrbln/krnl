@@ -82,6 +82,7 @@ def main():
             g.check("find /nfs -maxdepth 1 -type d | wc -l", True, "2")
             g.check_removal("/nfs")
             g.check("mkdir /nfs/new && echo text > /nfs/new/file && ls /nfs/new", True, "file")
+            g.check("usertest fsync /nfs/new/sync", True, "fsync: OK")
             g.check("cat /nfs/new/file && rm -r /nfs/new && ls /nfs", True, "text")
             g.check("ls /nfs/new", False)
         finally:

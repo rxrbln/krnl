@@ -529,6 +529,17 @@ extern "C" int main(int argc, char** argv) {
         umask(static_cast<mode_t>(strtoul(argv[2], nullptr, 8)));
         return mkdir(argv[3], 0777) != 0;
     }
+    if (argc == 3 && !strcmp(argv[1], "fsync")) {
+        const int fd = open(argv[2], O_RDWR | O_CREAT | O_TRUNC, 0600);
+        bool ok = fd >= 0 && write(fd, "a", 1) == 1 && fsync(fd) == 0 && write(fd, "b", 1) == 1 && fsync(fd) == 0;
+        if (fd >= 0) ok = close(fd) == 0 && ok;
+        const int in = open(argv[2], O_RDONLY);
+        char data[2]{};
+        ok = in >= 0 && read(in, data, sizeof(data)) == 2 && data[0] == 'a' && data[1] == 'b' && ok;
+        if (in >= 0) close(in);
+        (void)unlink(argv[2]);
+        return puts(ok ? "fsync: OK" : "fsync: FAILED"), !ok;
+    }
     if (argc != 3 || getuid() == 0) return puts("usage, not as root: usertest <file with mode 0222> <readable file>"), 1;
     static abi::IoRing ring;
     usr::ring_init(ring);
