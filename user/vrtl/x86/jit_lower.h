@@ -33,9 +33,9 @@ public:
     };
     Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls, bool fast_tier = false, Jit* jit = nullptr,
              bool has_mulhs = true, const CompileSink* sink = nullptr, uint8_t fround_modes = 0,
-             bool cc_jit = false, bool has_v128 = false, bool has_vperm = false, bool has_carry = false, bool can_patch = false, bool use_traps = false, uint8_t strict = 0)
+             bool cc_jit = false, bool x86_floats = false, bool has_carry = false, bool can_patch = false, bool use_traps = false, uint8_t strict = 0)
         : _b{f, nullptr, wide}, _region(region), _region_owner(sink && sink->region_owner ? sink->region_owner : &region), _shape(region.shape),
-          _mode64(region.shape.mode == 8), _has_mulhs(has_mulhs), _cc_jit(cc_jit), _has_v128(has_v128 && !abi::is_big_endian()), _has_vperm(has_vperm), _has_carry(has_carry),
+          _mode64(region.shape.mode == 8), _has_mulhs(has_mulhs), _cc_jit(cc_jit), _x86_floats(x86_floats), _has_carry(has_carry),
           _can_patch(can_patch), _use_traps(use_traps), _strict(strict), _fround_modes(fround_modes), _calls(calls), _jit(jit), _sink(sink), _fast_tier(fast_tier) {
         for (uint32_t& id : _helper_id) id = ~0u;
     }
@@ -174,40 +174,15 @@ private:
     void sync_state(bool sync_budget = true, bool sync_pinned = true); // flush + copy GPR, budget, and flag slots to JitState
     void sync_slots_to_state(bool sync_budget = true, bool sync_pinned = true); // copy GPR, budget, x87, and flag slots to JitState
     void invalidate_cw_mem() { _env.cw_mem_addr = nullptr, _env.cw_mem_base = nullptr, _env.cw_mem_seg = 0xFFu, _env.cw_mem_rc = -1; }
-    // Additional V128 helpers (on top of RirBuilder)
-    Value vsplat(u8 ty, Value scalar) { return _b.add(_b.f->newInst(::Op::VSplat, ty, _b.bb, IRFunc::zeroLoc, scalar)); }
-    Value vmask(Value vec) { return _b.add(_b.f->newInst(::Op::VMask, IT_W, _b.bb, IRFunc::zeroLoc, vec)); }
-    Value vzip(u8 ty, Value a, Value b, int64_t imm) {
-        const Value i = _b.f->newInst(::Op::VZip, ty, _b.bb, IRFunc::zeroLoc, a, b);
-        i->imm = imm;
-        return _b.add(i);
+    // The value of an XMM register: the state and the slots have the low half first
+    Value xmm_load(u8 ty, Value at) {
+        const Value v = _b.vload(ty, at, true);
+        return RirBuilder::kFromEnd ? _b.vswap(ty, v) : v;
     }
-    Value vperm(u8 ty, Value a, Value ctl) { return _b.add(_b.f->newInst(::Op::VPerm, ty, _b.bb, IRFunc::zeroLoc, a, ctl)); }
-    Value vextract(Value vec, uint32_t lane, uint32_t bytes) {
-        const Value i = _b.f->newInst(::Op::VExtract, IT_W, _b.bb, IRFunc::zeroLoc, vec);
-        i->size = static_cast<u8>(bytes);
-        i->imm = lane;
-        return _b.add(i);
-    }
-    Value vswap(u8 ty, Value vec) { return _b.add(_b.f->newInst(::Op::VSwap, ty, _b.bb, IRFunc::zeroLoc, vec)); }
-    Value vitof(u8 ty, Value vec) {
-        const Value i = _b.f->newInst(::Op::IToF, ty, _b.bb, IRFunc::zeroLoc, vec);
-        i->sign = true;
-        return _b.add(i);
-    }
-    Value vftoi(u8 ty, Value vec) {
-        const Value i = _b.f->newInst(::Op::FToI, ty, _b.bb, IRFunc::zeroLoc, vec);
-        i->sign = true;
-        return _b.add(i);
-    }
+    void xmm_store(u8 ty, Value at, Value v) { _b.vstore(ty, at, RirBuilder::kFromEnd ? _b.vswap(ty, v) : v, true); }
     Block* leaving(Value rip, bool retry, uint32_t chain_cost = 0); // a block that returns or chains from here
     Block* retry();
     Block* shared_retry();
-#if defined(__x86_64__) // (i386's may be the x87, which prefers the larger of two)
-    static constexpr bool kHostNans = true;
-#else
-    static constexpr bool kHostNans = false;
-#endif
     Value number(Value r) { return _b.fcmp(::Op::FEq, r, r); }
     void unless_nan(Value numbers); // SSE code goes on with these results, the interpreter makes x86's NaNs on other hosts
     Block* shared_chain();
@@ -226,6 +201,8 @@ private:
     void guest_store(uint32_t bytes, Value at, Value v);
     Value guest_fload(uint32_t bytes, Value at);
     void guest_fstore(uint32_t bytes, Value at, Value v);
+    Value guest_vload(u8 ty, Value at); // 16 bytes
+    void guest_vstore(u8 ty, Value at, Value v);
     Value seg_base(Seg seg);
     Value seg_relative(Seg seg, Value offset);
     void set_real_seg(uint32_t seg, Value sel);
@@ -363,7 +340,7 @@ private:
     const Region& _region;
     const Region* _region_owner;
     const JitShape _shape;
-    const bool _mode64, _has_mulhs, _cc_jit, _has_v128, _has_vperm, _has_carry, _can_patch, _use_traps;
+    const bool _mode64, _has_mulhs, _cc_jit, _x86_floats, _has_carry, _can_patch, _use_traps;
     const uint8_t _strict;
     const uint8_t _fround_modes;
     const Calls _calls;

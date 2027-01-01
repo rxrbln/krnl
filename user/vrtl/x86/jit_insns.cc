@@ -1443,46 +1443,38 @@ bool Lowering::plain_0f(const JitInsn& n, uint8_t live_flags) {
 bool Lowering::supports_sse(const Insn& in) const {
     const uint32_t op = in.op & 0xFFu;
     const bool f2 = in.rep == 0xF2, f3 = in.rep == 0xF3, p66 = in.p66 && !f2 && !f3;
-    if ((in.op & ~0xFFu) == kOp0F38) {
-        if (!p66 || !_b.wide) return false;
-        if (op == 0x00) return _has_v128 && _has_vperm; // PSHUFB (SSSE3)
-        return op == 0x17 || op == 0x40; // PTEST, PMULLD (SSE4.1)
-    }
+    if ((in.op & ~0xFFu) == kOp0F38) return p66 && (op == 0x00 || op == 0x17 || op == 0x40); // PSHUFB (SSSE3), PTEST, PMULLD (SSE4.1)
     if ((in.op & ~0xFFu) != kOp0F) return false;
     if (f2 || f3) {
         if (op == 0x2C) return _b.wide || in.size != 8;
         return op == 0x10 || op == 0x11 || op == 0x2A || op == 0x51 || op == 0x58 || op == 0x59 || op == 0x5A || op == 0x5C || op == 0x5D || op == 0x5E || op == 0x5F ||
-               (f3 && _b.wide && (op == 0x5B || op == 0x6F || op == 0x7E || op == 0x7F));
+               (f3 && (op == 0x5B || op == 0x6F || op == 0x7E || op == 0x7F));
     }
     if (op == 0x2E || op == 0x2F) return true;
-    if ((op == 0x57 || (p66 && op == 0xEF)) && in.mod == 3 && (in.reg & 15u) == (in.rm & 15u)) return true;
-    if (!_b.wide) return false;
     if (op == 0x12 || op == 0x16) return in.mod != 3 || !p66; // MOVLPS/LPD/HPS/HPD (mem) / MOVHLPS/MOVLHPS (reg)
     if (op == 0x13 || op == 0x17) return in.mod != 3; // MOVLPS/LPD/HPS/HPD store
     if (op == 0x50) return in.mod == 3; // MOVMSKPS / MOVMSKPD
     if (op == 0x5B) return !p66; // CVTDQ2PS
     if (op == 0xC6) return true; // SHUFPS / SHUFPD
     if (op == 0x10 || op == 0x11 || op == 0x28 || op == 0x29 || (op >= 0x54 && op <= 0x57) ||
-        op == 0x51 || op == 0x58 || op == 0x59 || op == 0x5C || op == 0x5D || op == 0x5E || op == 0x5F ||
-        (p66 && (op == 0x6F || op == 0x7F))) return true;
+        op == 0x51 || op == 0x58 || op == 0x59 || op == 0x5C || op == 0x5D || op == 0x5E || op == 0x5F) return true;
     if (!p66) return false;
     switch (op) {
     case 0x60: case 0x61: case 0x62: case 0x68: case 0x69: case 0x6A: case 0x6C: case 0x6D: // PUNPCK*
     case 0x64: case 0x65: case 0x66: // PCMPGTB / W / D
-    case 0x6E: case 0x7E: case 0xD6: // MOVD / MOVQ
+    case 0x6F: case 0x7F: // MOVDQA
     case 0x70: // PSHUFD
     case 0x74: case 0x75: case 0x76: // PCMPEQB / W / D
     case 0xD4: case 0xF8: case 0xF9: case 0xFA: case 0xFB: case 0xFC: case 0xFD: case 0xFE: // PADD / PSUB B/W/D/Q
     case 0xD5: // PMULLW
+    case 0xD6: // MOVQ
     case 0xDA: case 0xDE: // PMINUB / PMAXUB
     case 0xDB: case 0xDF: case 0xEB: case 0xEF: // PAND / PANDN / POR / PXOR
         return true;
+    case 0x6E: case 0x7E: return _b.wide || in.size != 8; // MOVD / MOVQ
     case 0xD7: return in.mod == 3; // PMOVMSKB
     case 0x72: return in.mod == 3 && ((in.reg & 7u) == 2 || (in.reg & 7u) == 4 || (in.reg & 7u) == 6); // PSRLD/PSRAD/PSLLD imm8
-    case 0x73: {
-        const uint32_t sub = in.reg & 7u, cnt = static_cast<uint32_t>(in.imm) & 0xFFu;
-        return in.mod == 3 && (sub == 3 || sub == 7) && (_has_v128 || cnt == 4 || cnt == 8); // PSRLDQ / PSLLDQ
-    }
+    case 0x73: return in.mod == 3 && ((in.reg & 7u) == 3 || (in.reg & 7u) == 7); // PSRLDQ / PSLLDQ
     default: return false;
     }
 }
@@ -1496,7 +1488,8 @@ bool Lowering::plain_sse(const JitInsn& n) {
     auto xmm_ptr = [&](uint32_t idx, uint32_t bytes = 8) { return state_at(xmm_off(idx), bytes); };
     auto xmm_sd = [&](uint32_t idx) { return (_xmm_slots_mask >> (idx & 15u) & 1u) ? _xmm_slot[idx & 15u] : xmm_ptr(idx); };
     auto xmm_ss = [&](uint32_t idx) { return (_xmm_ss_mask >> (idx & 15u) & 1u) ? _xmm_slot[idx & 15u] : xmm_ptr(idx, 4); };
-    auto xmm_v128 = [&](uint32_t idx) { return (_xmm_v128_mask >> (idx & 15u) & 1u) ? _xmm_slot[idx & 15u] : xmm_ptr(idx); };
+    auto xget = [&](u8 ty, uint32_t idx) { return xmm_load(ty, (_xmm_v128_mask >> (idx & 15u) & 1u) ? _xmm_slot[idx & 15u] : xmm_ptr(idx)); };
+    auto xset = [&](u8 ty, uint32_t idx, Value v) { xmm_store(ty, (_xmm_v128_mask >> (idx & 15u) & 1u) ? _xmm_slot[idx & 15u] : xmm_ptr(idx), v); };
     auto zero_q = [&](size_t off) {
         if (_b.wide) keep(8, off, _b.c64(0));
         else keep(4, off, _b.c(0)), keep(4, off + 4u, _b.c(0));
@@ -1507,59 +1500,44 @@ bool Lowering::plain_sse(const JitInsn& n) {
         if (const Value ca = cached_addr(in, bytes, write)) return ca;
         return access(in.seg, offset(in), bytes, write, retry());
     };
-    auto operand = [&]() -> Value { // 16 bytes in the order of the registers
-        if (!mem) return xmm_v128(rm);
-        const Value from = sse_mem(16, false);
-        if (!abi::is_big_endian() && !_strict) return from;
-        const Value copy = _b.slot(16, 16);
-        for (uint32_t at = 0; at < 16; at += 8) _b.store(8, _b.at(copy, at), guest_load(8, _b.at(from, at)));
-        return copy;
+    auto operand = [&](u8 ty) { return mem ? guest_vload(ty, sse_mem(16, false)) : xget(ty, rm); };
+    auto zeros = [&] { return _b.vsplat(IT_V32, _b.c(0)); };
+    // 8 bytes of a register in words of the host
+    const uint32_t step = _b.wide ? 8u : 4u;
+    const u8 words = _b.wide ? IT_V64 : IT_V32;
+    auto load_half = [&](Value to, uint32_t half) {
+        const Value from = sse_mem(8, false);
+        for (uint32_t at = 0; at < 8; at += step) to = _b.vinsert(words, to, guest_load(step, _b.at(from, at)), (half * 8u + at) / step, step);
+        return to;
     };
-    auto part = [&](Value x, uint32_t at, uint32_t bytes) { return _b.at(x, abi::is_big_endian() ? at ^ (8u - bytes) : at); };
+    auto store_half = [&](uint32_t half) {
+        const Value to = sse_mem(8, true), v = xget(words, r);
+        for (uint32_t at = 0; at < 8; at += step) guest_store(step, _b.at(to, at), _b.vextract(v, (half * 8u + at) / step, step));
+    };
 
     if ((in.op & ~0xFFu) == kOp0F38) {
         if (op == 0x00) { // PSHUFB (SSSE3)
-            const Value dst = xmm_v128(r), src = operand();
-            _b.vstore(IT_V8, dst, vperm(IT_V8, _b.vload(IT_V8, dst), _b.vload(IT_V8, src)));
+            Value from = operand(IT_V8);
+            if (RirBuilder::kFromEnd || !_x86_floats) { // as Op::VPerm has it
+                from = _b.vop(::Op::And, IT_V8, from, _b.vsplat(IT_V8, _b.c(0x8F)));
+                if (RirBuilder::kFromEnd) from = _b.vop(::Op::Xor, IT_V8, from, _b.vsplat(IT_V8, _b.c(0x0F)));
+                from = _b.vop(::Op::Or, IT_V8, from, _b.vop(::Op::ShrL, IT_V8, _b.vop(::Op::And, IT_V8, from, _b.vsplat(IT_V8, _b.c(0x80))), _b.c(3)));
+            }
+            xset(IT_V8, r, _b.vop(::Op::VPerm, IT_V8, xget(IT_V8, r), from));
             return true;
         }
         if (op == 0x17) { // PTEST (SSE4.1)
-            Value zf = nullptr, cf = nullptr;
-            if (_has_v128) {
-                const Value a = _b.vload(IT_V64, xmm_v128(r));
-                const Value b = _b.vload(IT_V64, operand());
-                const Value ab = _b.vop(::Op::And, IT_V64, a, b);
-                const Value nab = _b.vop(::Op::And, IT_V64, _b.vunary(::Op::Not, IT_V64, a), b);
-                zf = is(::Op::Eq, _b.op(::Op::Or, vextract(ab, 0, 8), vextract(ab, 1, 8)), _b.c64(0));
-                cf = is(::Op::Eq, _b.op(::Op::Or, vextract(nab, 0, 8), vextract(nab, 1, 8)), _b.c64(0));
-            } else {
-                const Value src = operand();
-                const Value a0 = kept(8, xmm_off(r)), a1 = kept(8, xmm_off(r) + 8u);
-                const Value b0 = _b.load(8, src), b1 = _b.load(8, _b.at(src, 8));
-                zf = is(::Op::Eq, _b.op(::Op::Or, _b.op(::Op::And, a0, b0), _b.op(::Op::And, a1, b1)), _b.c64(0));
-                cf = is(::Op::Eq, _b.op(::Op::Or, _b.op(::Op::And, _b.op(::Op::Not, a0), b0), _b.op(::Op::And, _b.op(::Op::Not, a1), b1)), _b.c64(0));
-            }
+            const Value a = xget(IT_V32, r), b = operand(IT_V32);
+            auto none = [&](Value v) { return _b.vall(_b.vop(::Op::Eq, IT_V32, v, zeros())); };
+            const Value zf = none(_b.vop(::Op::And, IT_V32, a, b)), cf = none(_b.vop(::Op::And, IT_V32, _b.vunary(::Op::Not, IT_V32, a), b));
             const size_t rf_off = offsetof(JitState, g) + offsetof(abi::x86::VmRegs, rflags);
             const Value fl = _b.op(::Op::Or, cf, _b.op(::Op::Shl, zf, _b.c(6)));
             keep(4, rf_off, _b.op(::Op::Or, _b.op(::Op::And, kept(4, rf_off), _b.c(~0x8D5u)), fl));
             set_flags({});
             return true;
         }
-        if (op == 0x40) { // PMULLD (SSE4.1)
-            const Value src = operand();
-            if (_has_v128) {
-                const Value dst = xmm_v128(r);
-                _b.vstore(IT_V32, dst, _b.vop(::Op::Mul, IT_V32, _b.vload(IT_V32, dst), _b.vload(IT_V32, src)));
-                return true;
-            }
-            const Value dst = xmm_ptr(r);
-            for (uint32_t lane = 0; lane < 4; ++lane) {
-                const uint32_t off = lane * 4u;
-                _b.store(4, part(dst, off, 4), _b.zext(_b.op(::Op::Mul, _b.load(4, part(dst, off, 4)), _b.load(4, part(src, off, 4))), 4));
-            }
-            return true;
-        }
-        return false;
+        xset(IT_V32, r, _b.vop(::Op::Mul, IT_V32, xget(IT_V32, r), operand(IT_V32))); // PMULLD (SSE4.1)
+        return true;
     }
 
     if ((f2 || f3) && op != 0x5B && op != 0x6F && op != 0x7E && op != 0x7F) {
@@ -1613,7 +1591,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
         }
         if (op == 0x5A) { // CVTSD2SS (F2) / CVTSS2SD (F3)
             const Value v = _b.fconv(f2 ? IT_F32 : IT_F64, load_fp());
-            if (!kHostNans) unless_nan(number(v));
+            if (!_x86_floats) unless_nan(number(v));
             _b.fstore(f2 ? 4u : 8u, f2 ? xmm_ss(r) : xmm_sd(r), v);
             return true;
         }
@@ -1627,7 +1605,7 @@ bool Lowering::plain_sse(const JitInsn& n) {
                             op == 0x5D ? ::Op::FMin : op == 0x5E ? ::Op::FDiv : ::Op::FMax;
             res = _b.fop(fo, a, b, fty);
         }
-        if (!kHostNans && op != 0x5D && op != 0x5F) unless_nan(number(res));
+        if (!_x86_floats && op != 0x5D && op != 0x5F) unless_nan(number(res));
         _b.fstore(fb, dst_fp(r), res);
         return true;
     }
@@ -1651,493 +1629,171 @@ bool Lowering::plain_sse(const JitInsn& n) {
         return true;
     }
     if ((op == 0x57 || op == 0xEF) && !mem && r == rm) { // XORPS/PD / PXOR self-zero
-        if (_xmm_v128_mask >> r & 1u) _b.vstore(IT_V32, _xmm_slot[r], vsplat(IT_V32, _b.c(0)));
+        if (_xmm_v128_mask >> r & 1u) xset(IT_V32, r, zeros());
         else if (_xmm_slots_mask >> r & 1u) _b.fstore(8, _xmm_slot[r], _b.f64(0)), zero_q(xmm_off(r) + 8u);
         else if (_xmm_ss_mask >> r & 1u) _b.fstore(4, _xmm_slot[r], _b.f32(0)), keep(4, xmm_off(r) + 4u, _b.c(0)), zero_q(xmm_off(r) + 8u);
         else zero_q(xmm_off(r)), zero_q(xmm_off(r) + 8u);
         return true;
     }
-    if (op == 0x12 || op == 0x13 || op == 0x16 || op == 0x17) { // MOVLPS / MOVLPD / MOVHLPS / MOVHPS / MOVHPD / MOVLHPS
-        if (op == 0x13 || op == 0x17) {
-            const uint32_t lane = op == 0x17 ? 1u : 0u;
-            const Value val = _has_v128 ? vextract(_b.vload(IT_V64, xmm_v128(r)), lane, 8) : kept(8, xmm_off(r) + lane * 8u);
-            guest_store(8, sse_mem(8, true), val);
-            return true;
-        }
-        const uint32_t lane = op == 0x16 ? 1u : 0u;
-        if (mem) {
-            const Value v = guest_load(8, sse_mem(8, false));
-            if (_has_v128) _b.vstore(IT_V64, xmm_v128(r), _b.vinsert_lane(IT_V64, _b.vload(IT_V64, xmm_v128(r)), v, lane, 8));
-            else keep(8, xmm_off(r) + lane * 8u, v);
-        } else if (op == 0x12) { // MOVHLPS: dst.lo = src.hi, dst.hi unchanged
-            if (_has_v128) _b.vstore(IT_V64, xmm_v128(r), vzip(IT_V64, _b.vload(IT_V64, xmm_v128(rm)), _b.vload(IT_V64, xmm_v128(r)), 1));
-            else keep(8, xmm_off(r), kept(8, xmm_off(rm) + 8u));
-        } else { // MOVLHPS: dst.hi = src.lo, dst.lo unchanged
-            if (_has_v128) _b.vstore(IT_V64, xmm_v128(r), vzip(IT_V64, _b.vload(IT_V64, xmm_v128(r)), _b.vload(IT_V64, xmm_v128(rm)), 0));
-            else keep(8, xmm_off(r) + 8u, kept(8, xmm_off(rm)));
-        }
+    if (op == 0x13 || op == 0x17) { // MOVLPS / MOVLPD / MOVHPS / MOVHPD store
+        store_half(op == 0x17);
         return true;
     }
-    if (op == 0x50) { // MOVMSKPS / MOVMSKPD
-        if (_has_v128) {
-            const u8 vty = in.p66 ? IT_VF64 : IT_VF32;
-            set_reg(in.reg, 4, vmask(_b.vload(vty, xmm_v128(rm))), in.rex);
-            return true;
-        }
-        const Value lo = kept(8, xmm_off(rm)), hi = kept(8, xmm_off(rm) + 8u);
-        Value m = nullptr;
-        if (in.p66) {
-            m = _b.op(::Op::Or, _b.op(::Op::ShrL, lo, _b.c(63)), _b.op(::Op::Shl, _b.op(::Op::ShrL, hi, _b.c(63)), _b.c(1)));
-        } else {
-            const Value b0 = _b.op(::Op::And, _b.op(::Op::ShrL, lo, _b.c(31)), _b.c(1));
-            const Value b1 = _b.op(::Op::Shl, _b.op(::Op::ShrL, lo, _b.c(63)), _b.c(1));
-            const Value b2 = _b.op(::Op::Shl, _b.op(::Op::And, _b.op(::Op::ShrL, hi, _b.c(31)), _b.c(1)), _b.c(2));
-            const Value b3 = _b.op(::Op::Shl, _b.op(::Op::ShrL, hi, _b.c(63)), _b.c(3));
-            m = _b.op(::Op::Or, _b.op(::Op::Or, b0, b1), _b.op(::Op::Or, b2, b3));
-        }
-        set_reg(in.reg, 4, m, in.rex);
+    if (op == 0x12 || op == 0x16) { // MOVLPS / MOVLPD / MOVHLPS / MOVHPS / MOVHPD / MOVLHPS
+        if (mem) xset(words, r, load_half(xget(words, r), op == 0x16));
+        else if (op == 0x12) xset(IT_V64, r, _b.vzip(IT_V64, xget(IT_V64, rm), xget(IT_V64, r), 1)); // the high half is unchanged
+        else xset(IT_V64, r, _b.vzip(IT_V64, xget(IT_V64, r), xget(IT_V64, rm), 0));
+        return true;
+    }
+    if (op == 0x50 || op == 0xD7) { // MOVMSKPS / MOVMSKPD / PMOVMSKB
+        set_reg(in.reg, 4, _b.vmask(xget(op == 0xD7 ? IT_V8 : in.p66 ? IT_VF64 : IT_VF32, rm)), in.rex);
         return true;
     }
     if (op == 0x5B) { // CVTDQ2PS (0F 5B) / CVTTPS2DQ (F3 0F 5B)
-        const Value src = operand();
-        if (_has_v128) {
-            const Value dst = xmm_v128(r);
-            if (f3) _b.vstore(IT_V32, dst, vftoi(IT_V32, _b.vload(IT_VF32, src)));
-            else _b.vstore(IT_VF32, dst, vitof(IT_VF32, _b.vload(IT_V32, src)));
+        if (!f3) {
+            xset(IT_VF32, r, _b.vconvert(::Op::IToF, IT_VF32, operand(IT_V32)));
             return true;
         }
-        const Value dst = xmm_ptr(r);
-        if (f3) {
-            const Value lo = _b.f32(static_cast<int32_t>(0xCF000000u)), hi = _b.f32(static_cast<int32_t>(0x4F000000u));
-            for (uint32_t lane = 0; lane < 4; ++lane) {
-                const uint32_t off = lane * 4u;
-                const Value v = _b.fload(4, part(src, off, 4));
-                const Value ok = _b.op(::Op::And, _b.fcmp(::Op::FLe, lo, v), _b.fcmp(::Op::FLt, v, hi));
-                _b.store(4, part(dst, off, 4), _b.select(ok, _b.ftoi(v, 4), _b.c(0x80000000u)));
-            }
-        } else {
-            for (uint32_t lane = 0; lane < 4; ++lane) {
-                const uint32_t off = lane * 4u;
-                _b.fstore(4, part(dst, off, 4), _b.itof(_b.sext(_b.load(4, part(src, off, 4)), 4), IT_F32));
-            }
+        const Value v = operand(IT_VF32);
+        Value res = _b.vconvert(::Op::FToI, IT_V32, v);
+        if (!_x86_floats) {
+            const Value lo = _b.vsplat(IT_VF32, _b.f32(static_cast<int32_t>(0xCF000000u))), hi = _b.vsplat(IT_VF32, _b.f32(0x4F000000));
+            res = _b.vselect(IT_V32, _b.vop(::Op::FLt, IT_VF32, v, hi), res, _b.vsplat(IT_V32, _b.c(0x80000000u)));
+            res = _b.vselect(IT_V32, _b.vop(::Op::FLe, IT_VF32, lo, v), res, _b.vsplat(IT_V32, _b.c(0x80000000u)));
         }
+        xset(IT_V32, r, res);
         return true;
     }
     if (op == 0x51 || op == 0x58 || op == 0x59 || op == 0x5C || op == 0x5D || op == 0x5E || op == 0x5F) { // SQRT/ADD/MUL/SUB/MIN/DIV/MAX PS/PD
-        const bool pd = in.p66;
-        const Value src = operand();
-        const Value dst = _has_v128 ? xmm_v128(r) : xmm_ptr(r);
-        const ::Op fo = op == 0x58 ? ::Op::FAdd : op == 0x59 ? ::Op::FMul : op == 0x5C ? ::Op::FSub :
-                        op == 0x5D ? ::Op::FMin : op == 0x5E ? ::Op::FDiv : ::Op::FMax;
-        if (_has_v128) {
-            const u8 vty = pd ? IT_VF64 : IT_VF32;
-            const Value bv = _b.vload(vty, src);
-            const Value rv = op == 0x51 ? _b.vunary(::Op::FSqrt, vty, bv) : _b.vop(fo, vty, _b.vload(vty, dst), bv);
-            _b.vstore(vty, dst, rv);
-            return true;
+        const u8 ty = in.p66 ? IT_VF64 : IT_VF32;
+        const Value b = operand(ty);
+        Value res = nullptr;
+        if (op == 0x51) {
+            res = _b.vunary(::Op::FSqrt, ty, b);
+        } else if (const Value a = xget(ty, r); (op == 0x5D || op == 0x5F) && !_x86_floats) { // the second one unless it is the larger, smaller
+            res = _b.vselect(ty, op == 0x5D ? _b.vop(::Op::FLt, ty, a, b) : _b.vop(::Op::FLt, ty, b, a), a, b);
+        } else {
+            res = _b.vop(op == 0x58 ? ::Op::FAdd : op == 0x59 ? ::Op::FMul : op == 0x5C ? ::Op::FSub : op == 0x5D ? ::Op::FMin : op == 0x5E ? ::Op::FDiv : ::Op::FMax, ty, a, b);
         }
-        const uint32_t fb = pd ? 8u : 4u, lanes = pd ? 2u : 4u;
-        const u8 fty = pd ? IT_F64 : IT_F32;
-        Value res[4], numbers = nullptr;
-        for (uint32_t lane = 0; lane < lanes; ++lane) {
-            const uint32_t off = lane * fb;
-            const Value sp = part(src, off, fb), dp = part(dst, off, fb);
-            const Value bv = _b.fload(fb, sp);
-            res[lane] = op == 0x51 ? _b.funary(::Op::FSqrt, bv, fty) : _b.fop(fo, _b.fload(fb, dp), bv, fty);
-            const Value ok = number(res[lane]);
-            numbers = numbers ? _b.op(::Op::And, numbers, ok) : ok;
-        }
-        if (!kHostNans && op != 0x5D && op != 0x5F) unless_nan(numbers);
-        for (uint32_t lane = 0; lane < lanes; ++lane) _b.fstore(fb, part(dst, lane * fb, fb), res[lane]);
+        if (!_x86_floats && op != 0x5D && op != 0x5F) unless_nan(_b.vall(_b.vop(::Op::FEq, ty, res, res)));
+        xset(ty, r, res);
         return true;
     }
     if (op == 0x64 || op == 0x65 || op == 0x66) { // PCMPGTB / W / D
-        const Value src = operand();
-        if (_has_v128) {
-            const u8 vty = op == 0x64 ? IT_V8 : op == 0x65 ? IT_V16 : IT_V32;
-            const Value dst = xmm_v128(r);
-            _b.vstore(vty, dst, _b.vop(::Op::LtS, vty, _b.vload(vty, src), _b.vload(vty, dst)));
-            return true;
-        }
-        const uint32_t lb = op == 0x64 ? 1u : op == 0x65 ? 2u : 4u, lanes = 16u / lb;
-        const Value dst = xmm_ptr(r);
-        for (uint32_t lane = 0; lane < lanes; ++lane) {
-            const uint32_t off = lane * lb;
-            const Value a = _b.sext(_b.load(lb, part(dst, off, lb)), lb);
-            const Value b = _b.sext(_b.load(lb, part(src, off, lb)), lb);
-            _b.store(lb, part(dst, off, lb), _b.select(is(::Op::LtS, b, a), _b.c(~0u), _b.c(0)));
-        }
+        const u8 ty = op == 0x64 ? IT_V8 : op == 0x65 ? IT_V16 : IT_V32;
+        const Value b = operand(ty);
+        xset(ty, r, _b.vop(::Op::LtS, ty, b, xget(ty, r)));
         return true;
     }
     if (op == 0x74 || op == 0x75 || op == 0x76) { // PCMPEQB / W / D
-        if (!mem && r == rm) {
-            if (_has_v128) {
-                _b.vstore(IT_V32, xmm_v128(r), vsplat(IT_V32, _b.c(~0u)));
-            } else {
-                keep(8, xmm_off(r), _b.c64(~0ull));
-                keep(8, xmm_off(r) + 8u, _b.c64(~0ull));
-            }
-            return true;
-        }
-        const Value src = operand();
-        if (_has_v128) {
-            const u8 vty = op == 0x74 ? IT_V8 : op == 0x75 ? IT_V16 : IT_V32;
-            const Value dst = xmm_v128(r);
-            _b.vstore(vty, dst, _b.vop(::Op::Eq, vty, _b.vload(vty, dst), _b.vload(vty, src)));
-            return true;
-        }
-        const uint32_t shift = op == 0x74 ? 7u : op == 0x75 ? 15u : 31u;
-        const uint64_t mask = op == 0x74 ? 0x7F7F7F7F7F7F7F7Full : op == 0x75 ? 0x7FFF7FFF7FFF7FFFull : 0x7FFFFFFF7FFFFFFFull;
-        const Value vm = _b.c64(mask), vhi = _b.c64(~mask);
-        auto cmp = [&](Value a, Value b) {
-            const Value x = _b.op(::Op::Xor, a, b);
-            const Value nz = _b.op(::Op::And, _b.op(::Op::Or, _b.op(::Op::Add, _b.op(::Op::And, x, vm), vm), x), vhi);
-            const Value eq = _b.op(::Op::Xor, nz, vhi);
-            return _b.op(::Op::Or, _b.op(::Op::Sub, eq, _b.op(::Op::ShrL, eq, _b.c(shift))), eq);
-        };
-        const Value slo = _b.load(8, src), shi = _b.load(8, _b.at(src, 8));
-        keep(8, xmm_off(r), cmp(kept(8, xmm_off(r)), slo));
-        keep(8, xmm_off(r) + 8u, cmp(kept(8, xmm_off(r) + 8u), shi));
+        const u8 ty = op == 0x74 ? IT_V8 : op == 0x75 ? IT_V16 : IT_V32;
+        if (!mem && r == rm) xset(IT_V32, r, _b.vsplat(IT_V32, _b.c(~0u)));
+        else xset(ty, r, _b.vop(::Op::Eq, ty, xget(ty, r), operand(ty)));
         return true;
     }
     if (op == 0xD5) { // PMULLW
-        const Value src = operand();
-        if (_has_v128) {
-            const Value dst = xmm_v128(r);
-            _b.vstore(IT_V16, dst, _b.vop(::Op::Mul, IT_V16, _b.vload(IT_V16, dst), _b.vload(IT_V16, src)));
-            return true;
-        }
-        const Value dst = xmm_ptr(r);
-        for (uint32_t lane = 0; lane < 8; ++lane) {
-            const uint32_t off = lane * 2u;
-            _b.store(2, part(dst, off, 2), _b.zext(_b.op(::Op::Mul, _b.load(2, part(dst, off, 2)), _b.load(2, part(src, off, 2))), 2));
-        }
-        return true;
-    }
-    if (op == 0xD7) { // PMOVMSKB
-        if (_has_v128) {
-            set_reg(in.reg, 4, vmask(_b.vload(IT_V8, xmm_v128(rm))), in.rex);
-            return true;
-        }
-        auto gather = [&](Value q) {
-            const Value s = _b.op(::Op::And, q, _b.c64(0x8080808080808080ull));
-            return _b.op(::Op::ShrL, _b.op(::Op::Mul, s, _b.c64(0x0002040810204081ull)), _b.c(56));
-        };
-        const Value lo = gather(kept(8, xmm_off(rm))), hi = gather(kept(8, xmm_off(rm) + 8u));
-        set_reg(in.reg, 4, _b.op(::Op::Or, lo, _b.op(::Op::Shl, hi, _b.c(8))), in.rex);
+        xset(IT_V16, r, _b.vop(::Op::Mul, IT_V16, xget(IT_V16, r), operand(IT_V16)));
         return true;
     }
     if (op == 0xC6) { // SHUFPS / SHUFPD
-        const uint8_t imm = static_cast<uint8_t>(in.imm & 0xFFu);
-        const Value src = operand();
-        if (_has_v128) {
-            const Value dst = xmm_v128(r);
-            if (in.p66) {
-                const Value a = _b.vload(IT_V64, dst), b = _b.vload(IT_V64, src);
-                const uint32_t sel = imm & 3u;
-                const Value res = sel == 0 ? vzip(IT_V64, a, b, 0)
-                                : sel == 3 ? vzip(IT_V64, a, b, 1)
-                                : sel == 1 ? vzip(IT_V64, vswap(IT_V64, a), b, 0)
-                                           : vzip(IT_V64, a, vswap(IT_V64, b), 0);
-                _b.vstore(IT_V64, dst, res);
-            } else if (!mem && r == rm) {
-                _b.vstore(IT_V32, dst, _b.vshuffle(_b.vload(IT_V32, dst), imm));
-            } else if (imm == 0x88 || imm == 0xDD) {
-                _b.vstore(IT_V32, dst, vzip(IT_V32, _b.vload(IT_V32, dst), _b.vload(IT_V32, src), imm == 0x88 ? 2 : 3));
-            } else if (imm == 0x44 || imm == 0xEE) {
-                _b.vstore(IT_V64, dst, vzip(IT_V64, _b.vload(IT_V64, dst), _b.vload(IT_V64, src), imm == 0x44 ? 0 : 1));
-            } else {
-                const uint8_t sa = static_cast<uint8_t>((imm & 3u) | (((imm >> 2) & 3u) << 4));
-                const uint8_t sb = static_cast<uint8_t>(((imm >> 4) & 3u) | (((imm >> 6) & 3u) << 4));
-                const Value a = _b.vshuffle(_b.vload(IT_V32, dst), sa);
-                const Value b = _b.vshuffle(_b.vload(IT_V32, src), sb);
-                _b.vstore(IT_V32, dst, vzip(IT_V32, a, b, 2));
-            }
+        const uint32_t imm = static_cast<uint32_t>(in.imm) & 0xFFu;
+        if (in.p66 || imm == 0x44 || imm == 0xEE) {
+            Value a = xget(IT_V64, r), b = operand(IT_V64);
+            const uint32_t sel = in.p66 ? imm & 3u : imm == 0x44 ? 0u : 3u;
+            if (sel == 1) a = _b.vswap(IT_V64, a);
+            if (sel == 2) b = _b.vswap(IT_V64, b);
+            xset(IT_V64, r, _b.vzip(IT_V64, a, b, sel == 3));
             return true;
         }
-        const Value alo = kept(8, xmm_off(r)), ahi = kept(8, xmm_off(r) + 8u);
-        const Value blo = _b.load(8, src), bhi = _b.load(8, _b.at(src, 8));
-        if (in.p66) {
-            keep(8, xmm_off(r), (imm & 1u) ? ahi : alo);
-            keep(8, xmm_off(r) + 8u, (imm & 2u) ? bhi : blo);
-        } else {
-            const Value aw[4] = {_b.zext(alo, 4), _b.op(::Op::ShrL, alo, _b.c(32)), _b.zext(ahi, 4), _b.op(::Op::ShrL, ahi, _b.c(32))};
-            const Value bw[4] = {_b.zext(blo, 4), _b.op(::Op::ShrL, blo, _b.c(32)), _b.zext(bhi, 4), _b.op(::Op::ShrL, bhi, _b.c(32))};
-            keep(8, xmm_off(r), _b.op(::Op::Or, aw[imm & 3u], _b.op(::Op::Shl, aw[(imm >> 2) & 3u], _b.c(32))));
-            keep(8, xmm_off(r) + 8u, _b.op(::Op::Or, bw[(imm >> 4) & 3u], _b.op(::Op::Shl, bw[(imm >> 6) & 3u], _b.c(32))));
+        Value a = xget(IT_V32, r);
+        if (!mem && r == rm) {
+            xset(IT_V32, r, _b.vshuffle(a, imm));
+            return true;
         }
+        Value b = operand(IT_V32);
+        uint32_t kind = imm == 0xDD ? 3u : 2u;
+        if (imm != 0x88 && imm != 0xDD) {
+            a = _b.vshuffle(a, (imm & 3u) | (imm >> 2 & 3u) << 4);
+            b = _b.vshuffle(b, (imm >> 4 & 3u) | (imm >> 6 & 3u) << 4);
+        }
+        xset(IT_V32, r, _b.vzip(IT_V32, a, b, kind));
         return true;
     }
     if (op == 0x70) { // PSHUFD
-        const Value src = operand();
-        const uint8_t imm = static_cast<uint8_t>(in.imm & 0xFFu);
-        if (_has_v128) {
-            _b.vstore(IT_V32, xmm_v128(r), _b.vshuffle(_b.vload(IT_V32, src), imm));
-            return true;
-        }
-        const Value slo = _b.load(8, src), shi = _b.load(8, _b.at(src, 8));
-        const Value w[4] = {_b.zext(slo, 4), _b.op(::Op::ShrL, slo, _b.c(32)), _b.zext(shi, 4), _b.op(::Op::ShrL, shi, _b.c(32))};
-        keep(8, xmm_off(r), _b.op(::Op::Or, w[imm & 3u], _b.op(::Op::Shl, w[(imm >> 2) & 3u], _b.c(32))));
-        keep(8, xmm_off(r) + 8u, _b.op(::Op::Or, w[(imm >> 4) & 3u], _b.op(::Op::Shl, w[(imm >> 6) & 3u], _b.c(32))));
+        xset(IT_V32, r, _b.vshuffle(operand(IT_V32), static_cast<uint32_t>(in.imm) & 0xFFu));
         return true;
     }
-    if (op == 0x6E || op == 0x7E || op == 0xD6) { // MOVD / MOVQ
-        if (f3 && op == 0x7E) { // MOVQ xmm, xmm/m64
-            const Value v = mem ? guest_load(8, sse_mem(8, false)) : kept(8, xmm_off(rm));
-            keep(8, xmm_off(r), v);
-            keep(8, xmm_off(r) + 8u, _b.c64(0));
-            return true;
-        }
-        if (op == 0xD6) { // MOVQ xmm/m64, xmm
-            const Value v = kept(8, xmm_off(r));
-            if (mem) guest_store(8, sse_mem(8, true), v);
-            else keep(8, xmm_off(rm), v), keep(8, xmm_off(rm) + 8u, _b.c64(0));
-            return true;
-        }
+    if (op == 0xD6 || (f3 && op == 0x7E)) { // MOVQ xmm/m64, xmm / MOVQ xmm, xmm/m64
+        if (mem && op == 0xD6) store_half(0);
+        else if (mem) xset(words, r, load_half(_b.vsplat(words, _b.c(0)), 0));
+        else xset(IT_V64, op == 0xD6 ? rm : r, _b.vzip(IT_V64, xget(IT_V64, op == 0xD6 ? r : rm), _b.vunary(::Op::Bitcast, IT_V64, zeros()), 0));
+        return true;
+    }
+    if (op == 0x6E || op == 0x7E) { // MOVD / MOVQ
         const uint32_t bytes = in.size == 8 ? 8u : 4u;
+        const u8 ty = bytes == 8 ? IT_V64 : IT_V32;
+        const Value ca = cached_addr(in, bytes, op == 0x7E);
         if (op == 0x6E) {
-            const Value ca = cached_addr(in, bytes, false);
             const Value v = ca ? guest_load(bytes, ca) : get(place(in), bytes, in.rex);
-            keep(8, xmm_off(r), bytes == 8 ? v : _b.zext(v, 4));
-            keep(8, xmm_off(r) + 8u, _b.c64(0));
-        } else {
-            if (const Value ca = cached_addr(in, bytes, true)) invalidate_cw_mem(), guest_store(bytes, ca, kept(bytes, xmm_off(r)));
-            else put(place(in), bytes, kept(bytes, xmm_off(r)), in.rex);
+            xset(ty, r, _b.vinsert(ty, _b.vsplat(ty, _b.c(0)), v, 0, bytes));
+            return true;
         }
+        const Value v = _b.vextract(xget(ty, r), 0, bytes);
+        if (ca) invalidate_cw_mem(), guest_store(bytes, ca, v);
+        else put(place(in), bytes, v, in.rex);
         return true;
     }
     if (op == 0xDB || op == 0xDF || op == 0xEB || op == 0xEF || (op >= 0x54 && op <= 0x57)) { // PAND / PANDN / POR / PXOR / AND / ANDN / OR / XOR PS/PD
-        const Value src = operand();
-        if (_has_v128) {
-            const Value dst = xmm_v128(r);
-            const Value av = _b.vload(IT_V32, dst), bv = _b.vload(IT_V32, src);
-            if (op == 0xDF || op == 0x55) {
-                _b.vstore(IT_V32, dst, _b.vop(::Op::And, IT_V32, _b.vunary(::Op::Not, IT_V32, av), bv));
-            } else {
-                const ::Op vo = (op == 0xDB || op == 0x54) ? ::Op::And : (op == 0xEB || op == 0x56) ? ::Op::Or : ::Op::Xor;
-                _b.vstore(IT_V32, dst, _b.vop(vo, IT_V32, av, bv));
-            }
-            return true;
-        }
-        const Value slo = _b.load(8, src), shi = _b.load(8, _b.at(src, 8));
-        const Value alo = kept(8, xmm_off(r)), ahi = kept(8, xmm_off(r) + 8u);
-        auto comb = [&](Value a, Value b) {
-            if (op == 0xDF || op == 0x55) return _b.op(::Op::And, _b.op(::Op::Not, a), b);
-            return _b.op((op == 0xDB || op == 0x54) ? ::Op::And : (op == 0xEB || op == 0x56) ? ::Op::Or : ::Op::Xor, a, b);
-        };
-        keep(8, xmm_off(r), comb(alo, slo));
-        keep(8, xmm_off(r) + 8u, comb(ahi, shi));
+        Value a = xget(IT_V32, r);
+        const Value b = operand(IT_V32);
+        if (op == 0xDF || op == 0x55) a = _b.vunary(::Op::Not, IT_V32, a);
+        xset(IT_V32, r, _b.vop((op == 0xEB || op == 0x56) ? ::Op::Or : (op == 0xEF || op == 0x57) ? ::Op::Xor : ::Op::And, IT_V32, a, b));
         return true;
     }
     if (op == 0xD4 || op == 0xFB || (op >= 0xF8 && op <= 0xFE)) { // PADD / PSUB B/W/D/Q
-        const Value src = operand();
-        const bool is_add = op == 0xD4 || op >= 0xFC;
-        if (_has_v128) {
-            const u8 vty = (op == 0xFC || op == 0xF8) ? IT_V8 : (op == 0xFD || op == 0xF9) ? IT_V16 : (op == 0xFE || op == 0xFA) ? IT_V32 : IT_V64;
-            const Value dst = xmm_v128(r);
-            _b.vstore(vty, dst, _b.vop(is_add ? ::Op::Add : ::Op::Sub, vty, _b.vload(vty, dst), _b.vload(vty, src)));
-            return true;
-        }
-        const Value slo = _b.load(8, src), shi = _b.load(8, _b.at(src, 8));
-        const Value alo = kept(8, xmm_off(r)), ahi = kept(8, xmm_off(r) + 8u);
-        if (op == 0xD4 || op == 0xFB) {
-            const ::Op ao = is_add ? ::Op::Add : ::Op::Sub;
-            keep(8, xmm_off(r), _b.op(ao, alo, slo));
-            keep(8, xmm_off(r) + 8u, _b.op(ao, ahi, shi));
-        } else if (op == 0xFA || op == 0xFE) {
-            const ::Op ao = is_add ? ::Op::Add : ::Op::Sub;
-            auto pair32 = [&](Value a, Value b) {
-                const Value lo = _b.zext(_b.op(ao, a, b), 4);
-                const Value hi = _b.op(::Op::Shl, _b.op(ao, _b.op(::Op::ShrL, a, _b.c(32)), _b.op(::Op::ShrL, b, _b.c(32))), _b.c(32));
-                return _b.op(::Op::Or, lo, hi);
-            };
-            keep(8, xmm_off(r), pair32(alo, slo));
-            keep(8, xmm_off(r) + 8u, pair32(ahi, shi));
-        } else {
-            const uint64_t mask = (op == 0xFC || op == 0xF8) ? 0x7F7F7F7F7F7F7F7Full : 0x7FFF7FFF7FFF7FFFull;
-            const Value vm = _b.c64(mask), vhi = _b.c64(~mask);
-            auto lane = [&](Value a, Value b) {
-                if (is_add) return _b.op(::Op::Xor, _b.op(::Op::Add, _b.op(::Op::And, a, vm), _b.op(::Op::And, b, vm)), _b.op(::Op::And, _b.op(::Op::Xor, a, b), vhi));
-                return _b.op(::Op::Xor, _b.op(::Op::Sub, _b.op(::Op::Or, a, vhi), _b.op(::Op::And, b, vm)), _b.op(::Op::And, _b.op(::Op::Xor, a, _b.op(::Op::Not, b)), vhi));
-            };
-            keep(8, xmm_off(r), lane(alo, slo));
-            keep(8, xmm_off(r) + 8u, lane(ahi, shi));
-        }
+        const u8 ty = (op == 0xFC || op == 0xF8) ? IT_V8 : (op == 0xFD || op == 0xF9) ? IT_V16 : (op == 0xFE || op == 0xFA) ? IT_V32 : IT_V64;
+        xset(ty, r, _b.vop(op == 0xD4 || op >= 0xFC ? ::Op::Add : ::Op::Sub, ty, xget(ty, r), operand(ty)));
         return true;
     }
     if (op == 0xDA || op == 0xDE) { // PMINUB / PMAXUB
-        const Value src = operand();
-        if (_has_v128) {
-            const Value dst = xmm_v128(r);
-            _b.vstore(IT_V8, dst, _b.vop(op == 0xDA ? ::Op::UMin : ::Op::UMax, IT_V8, _b.vload(IT_V8, dst), _b.vload(IT_V8, src)));
-            return true;
-        }
-        const Value vm = _b.c64(0x7F7F7F7F7F7F7F7Full), vhi = _b.c64(0x8080808080808080ull);
-        auto minmax = [&](Value a, Value b) {
-            const Value d = _b.op(::Op::Sub, _b.op(::Op::Or, a, vhi), _b.op(::Op::And, b, vm));
-            const Value lt = _b.op(::Op::And, _b.op(::Op::Or, _b.op(::Op::And, _b.op(::Op::Not, a), b), _b.op(::Op::And, _b.op(::Op::Not, _b.op(::Op::Xor, a, b)), _b.op(::Op::Not, d))), vhi);
-            const Value mask = _b.op(::Op::Or, _b.op(::Op::Sub, lt, _b.op(::Op::ShrL, lt, _b.c(7))), lt);
-            return _b.op(::Op::Xor, op == 0xDA ? b : a, _b.op(::Op::And, _b.op(::Op::Xor, a, b), mask));
-        };
-        const Value slo = _b.load(8, src), shi = _b.load(8, _b.at(src, 8));
-        keep(8, xmm_off(r), minmax(kept(8, xmm_off(r)), slo));
-        keep(8, xmm_off(r) + 8u, minmax(kept(8, xmm_off(r) + 8u), shi));
+        xset(IT_V8, r, _b.vop(op == 0xDA ? ::Op::UMin : ::Op::UMax, IT_V8, xget(IT_V8, r), operand(IT_V8)));
         return true;
     }
     if (op == 0x60 || op == 0x68 || op == 0x61 || op == 0x69 || op == 0x62 || op == 0x6A || op == 0x6C || op == 0x6D) { // PUNPCK*
-        const bool hi = op == 0x68 || op == 0x69 || op == 0x6A || op == 0x6D;
-        const Value src = operand();
-        if (_has_v128) {
-            const u8 vty = (op == 0x60 || op == 0x68) ? IT_V8 : (op == 0x61 || op == 0x69) ? IT_V16 : (op == 0x62 || op == 0x6A) ? IT_V32 : IT_V64;
-            const Value dst = xmm_v128(r);
-            _b.vstore(vty, dst, vzip(vty, _b.vload(vty, dst), _b.vload(vty, src), hi ? 1 : 0));
-            return true;
-        }
-        const uint32_t half = hi ? 8u : 0u;
-        const Value a = kept(8, xmm_off(r) + half), b = _b.load(8, _b.at(src, half));
-        if (op == 0x6C || op == 0x6D) {
-            keep(8, xmm_off(r), a);
-            keep(8, xmm_off(r) + 8u, b);
-            return true;
-        }
-        const Value alo = _b.zext(a, 4), blo = _b.zext(b, 4);
-        const Value ahi = _b.op(::Op::ShrL, a, _b.c(32)), bhi = _b.op(::Op::ShrL, b, _b.c(32));
-        if ((op & 3u) == 0) { // PUNPCKLBW / HBW
-            auto spread8 = [&](Value v) {
-                v = _b.op(::Op::And, _b.op(::Op::Or, v, _b.op(::Op::Shl, v, _b.c(16))), _b.c64(0x0000FFFF0000FFFFull));
-                return _b.op(::Op::And, _b.op(::Op::Or, v, _b.op(::Op::Shl, v, _b.c(8))), _b.c64(0x00FF00FF00FF00FFull));
-            };
-            keep(8, xmm_off(r), _b.op(::Op::Or, spread8(alo), _b.op(::Op::Shl, spread8(blo), _b.c(8))));
-            keep(8, xmm_off(r) + 8u, _b.op(::Op::Or, spread8(ahi), _b.op(::Op::Shl, spread8(bhi), _b.c(8))));
-        } else if ((op & 3u) == 1) { // PUNPCKLWD / HWD
-            auto spread16 = [&](Value v) {
-                return _b.op(::Op::And, _b.op(::Op::Or, v, _b.op(::Op::Shl, v, _b.c(16))), _b.c64(0x0000FFFF0000FFFFull));
-            };
-            keep(8, xmm_off(r), _b.op(::Op::Or, spread16(alo), _b.op(::Op::Shl, spread16(blo), _b.c(16))));
-            keep(8, xmm_off(r) + 8u, _b.op(::Op::Or, spread16(ahi), _b.op(::Op::Shl, spread16(bhi), _b.c(16))));
-        } else { // PUNPCKLDQ / HDQ
-            keep(8, xmm_off(r), _b.op(::Op::Or, alo, _b.op(::Op::Shl, blo, _b.c(32))));
-            keep(8, xmm_off(r) + 8u, _b.op(::Op::Or, ahi, _b.op(::Op::Shl, bhi, _b.c(32))));
-        }
+        const u8 ty = op >= 0x6C ? IT_V64 : (op & 3u) == 0 ? IT_V8 : (op & 3u) == 1 ? IT_V16 : IT_V32;
+        xset(ty, r, _b.vzip(ty, xget(ty, r), operand(ty), op >= 0x68 && op != 0x6C));
         return true;
     }
     if (op == 0x72) { // PSRLD / PSRAD / PSLLD imm8
         const uint32_t sub = in.reg & 7u, cnt = static_cast<uint32_t>(in.imm) & 0xFFu;
-        if (_has_v128) {
-            if (cnt == 0) return true;
-            const Value dst = xmm_v128(rm);
-            if ((sub == 2 || sub == 6) && cnt >= 32) {
-                _b.vstore(IT_V32, dst, vsplat(IT_V32, _b.c(0)));
-                return true;
-            }
-            const uint32_t sh = (sub == 4 && cnt >= 32) ? 31u : cnt;
-            const ::Op vo = sub == 2 ? ::Op::ShrL : sub == 4 ? ::Op::ShrA : ::Op::Shl;
-            _b.vstore(IT_V32, dst, _b.vop(vo, IT_V32, _b.vload(IT_V32, dst), _b.c(sh)));
-            return true;
-        }
-        const Value dst = xmm_ptr(rm);
-        for (uint32_t i = 0; i < 4; ++i) {
-            const Value v = _b.load(4, part(dst, i * 4u, 4));
-            Value res = nullptr;
-            if (sub == 2) res = cnt >= 32 ? _b.c(0) : _b.op(::Op::ShrL, v, _b.c(cnt));
-            else if (sub == 4) res = _b.zext(_b.op(::Op::ShrA, _b.sext(v, 4), _b.c(cnt >= 32 ? 31u : cnt)), 4);
-            else res = cnt >= 32 ? _b.c(0) : _b.zext(_b.op(::Op::Shl, v, _b.c(cnt)), 4);
-            _b.store(4, part(dst, i * 4u, 4), res);
-        }
+        if (cnt == 0) return true;
+        if (cnt >= 32 && sub != 4) xset(IT_V32, rm, zeros());
+        else xset(IT_V32, rm, _b.vop(sub == 2 ? ::Op::ShrL : sub == 4 ? ::Op::ShrA : ::Op::Shl, IT_V32, xget(IT_V32, rm), _b.c(std::min(cnt, 31u))));
         return true;
     }
     if (op == 0x73) { // PSRLDQ / PSLLDQ
-        const uint32_t sub = in.reg & 7u, cnt = static_cast<uint32_t>(in.imm) & 0xFFu;
-        if (_has_v128) {
-            const Value dst = xmm_v128(rm);
-            const Value v = _b.vload(IT_V32, dst);
-            _b.vstore(IT_V32, dst, sub == 3 ? _b.vbyte_shr(v, static_cast<uint8_t>(cnt)) : _b.vbyte_shl(v, static_cast<uint8_t>(cnt)));
-            return true;
-        }
-        const size_t off = xmm_off(rm);
-        if (cnt == 8) {
-            if (sub == 3) keep(8, off, kept(8, off + 8u)), keep(8, off + 8u, _b.c64(0));
-            else keep(8, off + 8u, kept(8, off)), keep(8, off, _b.c64(0));
-        } else {
-            if (sub == 3) {
-                const Value v1 = kept(4, off + 4u), v2 = kept(4, off + 8u), v3 = kept(4, off + 12u);
-                keep(4, off, v1), keep(4, off + 4u, v2), keep(4, off + 8u, v3), keep(4, off + 12u, _b.c(0));
-            } else {
-                const Value v0 = kept(4, off), v1 = kept(4, off + 4u), v2 = kept(4, off + 8u);
-                keep(4, off + 12u, v2), keep(4, off + 8u, v1), keep(4, off + 4u, v0), keep(4, off, _b.c(0));
-            }
-        }
+        xset(IT_V32, rm, _b.vbyte_shift(xget(IT_V32, rm), std::min(static_cast<uint32_t>(in.imm) & 0xFFu, 16u), (in.reg & 7u) == 7));
         return true;
     }
-    // 16-byte MOVUPS / MOVAPS / MOVAPD / MOVDQA / MOVDQU (64-bit mode)
+    // 16-byte MOVUPS / MOVAPS / MOVAPD / MOVDQA / MOVDQU
     const bool is_store = op == 0x11 || op == 0x29 || op == 0x7F;
     if (!mem && (op == 0x28 || op == 0x29)) {
         const uint32_t dst = is_store ? rm : r, src = is_store ? r : rm;
-        const bool dst_sd = (_xmm_slots_mask >> dst & 1u) != 0, src_sd = (_xmm_slots_mask >> src & 1u) != 0;
-        const bool dst_ss = (_xmm_ss_mask >> dst & 1u) != 0, src_ss = (_xmm_ss_mask >> src & 1u) != 0;
-        const bool dst_v = (_xmm_v128_mask >> dst & 1u) != 0, src_v = (_xmm_v128_mask >> src & 1u) != 0;
-        if (dst_v && (src_sd || src_ss)) {
-            if (src_sd) _b.fstore(8, xmm_ptr(src), _b.fload(8, _xmm_slot[src]));
-            else _b.fstore(4, xmm_ptr(src, 4), _b.fload(4, _xmm_slot[src]));
-            _b.vstore(IT_V32, _xmm_slot[dst], _b.vload(IT_V32, xmm_ptr(src)));
+        auto cached = [&](uint32_t idx) { return (_xmm_slots_mask >> idx & 1u) ? 8u : (_xmm_ss_mask >> idx & 1u) ? 4u : 0u; }; // its low bytes in a slot
+        const uint32_t from = cached(src), to = cached(dst);
+        if (from && from == to) {
+            _b.fstore(from, _xmm_slot[dst], _b.fload(from, _xmm_slot[src]));
+            for (uint32_t at = from, bytes; at < 16; at += bytes) bytes = at & 4u ? 4u : step, keep(bytes, xmm_off(dst) + at, kept(bytes, xmm_off(src) + at));
             return true;
         }
-        if (src_v && (dst_sd || dst_ss)) {
-            _b.vstore(IT_V32, xmm_ptr(dst), _b.vload(IT_V32, _xmm_slot[src]));
-            if (dst_sd) _b.fstore(8, _xmm_slot[dst], _b.fload(8, xmm_ptr(dst)));
-            else _b.fstore(4, _xmm_slot[dst], _b.fload(4, xmm_ptr(dst, 4)));
-            return true;
-        }
-        if (dst_sd || src_sd || dst_ss || src_ss) {
-            if (dst_sd && src_sd) {
-                _b.fstore(8, _xmm_slot[dst], _b.fload(8, _xmm_slot[src]));
-                keep(8, xmm_off(dst) + 8u, kept(8, xmm_off(src) + 8u));
-            } else if (dst_ss && src_ss) {
-                _b.fstore(4, _xmm_slot[dst], _b.fload(4, _xmm_slot[src]));
-                keep(4, xmm_off(dst) + 4u, kept(4, xmm_off(src) + 4u));
-                keep(8, xmm_off(dst) + 8u, kept(8, xmm_off(src) + 8u));
-            } else {
-                if (src_sd) _b.fstore(8, xmm_ptr(src), _b.fload(8, _xmm_slot[src]));
-                else if (src_ss) _b.fstore(4, xmm_ptr(src, 4), _b.fload(4, _xmm_slot[src]));
-                const Value lo = kept(8, xmm_off(src)), hi = kept(8, xmm_off(src) + 8u);
-                keep(8, xmm_off(dst), lo);
-                keep(8, xmm_off(dst) + 8u, hi);
-                if (dst_sd) _b.fstore(8, _xmm_slot[dst], _b.fload(8, xmm_ptr(dst)));
-                else if (dst_ss) _b.fstore(4, _xmm_slot[dst], _b.fload(4, xmm_ptr(dst, 4)));
-            }
-            return true;
-        }
-    }
-    if (_has_v128) {
-        if (is_store) {
-            const Value v = _b.vload(IT_V32, xmm_v128(r));
-            _b.vstore(IT_V32, mem ? sse_mem(16, true) : xmm_v128(rm), v);
-        } else {
-            const Value v = _b.vload(IT_V32, operand());
-            _b.vstore(IT_V32, xmm_v128(r), v);
-        }
+        if (from) _b.fstore(from, xmm_ptr(src, from), _b.fload(from, _xmm_slot[src]));
+        xset(IT_V32, dst, xget(IT_V32, src));
+        if (to) _b.fstore(to, _xmm_slot[dst], _b.fload(to, xmm_ptr(dst, to)));
         return true;
     }
-    if (is_store) {
-        const Value lo = kept(8, xmm_off(r)), hi = kept(8, xmm_off(r) + 8u);
-        if (mem) {
-            const Value addr = sse_mem(16, true);
-            guest_store(8, addr, lo);
-            guest_store(8, _b.at(addr, 8), hi);
-        } else {
-            keep(8, xmm_off(rm), lo);
-            keep(8, xmm_off(rm) + 8u, hi);
-        }
-    } else {
-        if (mem) {
-            const Value addr = sse_mem(16, false);
-            keep(8, xmm_off(r), guest_load(8, addr));
-            keep(8, xmm_off(r) + 8u, guest_load(8, _b.at(addr, 8)));
-        } else {
-            keep(8, xmm_off(r), kept(8, xmm_off(rm)));
-            keep(8, xmm_off(r) + 8u, kept(8, xmm_off(rm) + 8u));
-        }
-    }
+    if (!is_store) xset(IT_V32, r, operand(IT_V32));
+    else if (mem) guest_vstore(IT_V32, sse_mem(16, true), xget(IT_V32, r));
+    else xset(IT_V32, rm, xget(IT_V32, r));
     return true;
 }
 

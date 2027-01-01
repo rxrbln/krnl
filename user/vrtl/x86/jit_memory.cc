@@ -369,6 +369,24 @@ void Lowering::guest_fstore(uint32_t bytes, Value at, Value v) {
     guest_store(bytes, at, _b.bitcast(IT_W, v));
 }
 
+Value Lowering::guest_vload(u8 ty, Value at) {
+    const bool strict = _strict & kStrictWords;
+    return at_any(16, at, strict, [&](bool any) {
+        if (!RirBuilder::kFromEnd) return _b.vload(ty, at, strict && !any);
+        const Value halves = _b.vunary(::Op::Bswap, IT_V64, _b.vload(IT_V64, at, strict && !any), 64);
+        return _b.vunary(::Op::Bitcast, ty, _b.vswap(IT_V64, halves));
+    });
+}
+
+void Lowering::guest_vstore(u8 ty, Value at, Value v) {
+    const bool strict = _strict & kStrictWords;
+    if (RirBuilder::kFromEnd) {
+        v = _b.vunary(::Op::Bswap, IT_V64, _b.vswap(IT_V64, _b.vunary(::Op::Bitcast, IT_V64, v)), 64);
+        ty = IT_V64;
+    }
+    at_any(16, at, strict, [&](bool any) { return _b.vstore(ty, at, v, strict && !any), nullptr; });
+}
+
 Value Lowering::load_f64(Seg seg, Value offset) {
     if (!(_shape.direct & 3u) || ((_shape.direct & 3u) == 3u && !_region.no_bail)) return guest_fload(8, access(seg, offset, 8, false, retry()));
     Block *const slow = _b.block(), *const join = _b.block();

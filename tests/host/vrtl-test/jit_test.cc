@@ -835,6 +835,89 @@ Program sse2_directed() {
     return p;
 }
 
+// Each packed SSE operation in a loop of its own, on registers and on memory, in 32-bit (kind 0) or 64-bit code (kind 4)
+Program packed_directed(uint32_t kind) {
+    Program p = Generator(78).make(kind);
+    p.code.clear();
+    constexpr uint64_t kInputs[][2] = {
+        {0x807F00FF807F0100ull, 0xFEAA55FF807F0100ull}, {0x7F8001FF7F800000ull, 0x010F8E0480830D02ull}, // bytes, the second one also selects them
+        {0xFFFF80007FFF0000ull, 0x800000007FFFFFFFull}, {0x000180000001FFFFull, 0x8000000000000001ull}, // words
+        {0x437A4000C19E0000ull, 0x3F800000BF400000ull}, {0xC0000000437A4000ull, 0x3E99999A7F000000ull}, // floats
+        {0x4F0000007FC00001ull, 0xCF0000014B7FFFFFull}, {0x00000000FF800000ull, 0x8000000000000000ull}, // NaN, 2^31, -Inf, zeros
+        {0xC045600000000000ull, 0x40613CCCCCCCCCCDull}, {0x7FF8000000000001ull, 0x3FB999999999999Aull}}; // doubles
+    constexpr uint32_t kInputCount = sizeof(kInputs) / sizeof(kInputs[0]);
+    for (uint32_t i = 0; i < kInputCount; ++i) to_guest(p.data.data() + i * 16u, kInputs[i]);
+    auto emit = [&](std::initializer_list<uint32_t> bytes) {
+        for (const uint32_t b : bytes) p.code.push_back(static_cast<uint8_t>(b));
+    };
+    auto imm32 = [&](uint32_t v) { emit({v & 0xFFu, v >> 8 & 0xFFu, v >> 16 & 0xFFu, v >> 24}); };
+    auto at_edi = [&](std::initializer_list<uint32_t> bytes, uint32_t reg, uint32_t disp) { emit(bytes), emit({0x87u | reg << 3}), imm32(disp); };
+    uint32_t out = 0x200;
+    auto save = [&](bool xmm) { xmm ? at_edi({0xF3, 0x0F, 0x7F}, 0, out) : at_edi({0x89}, 0, out), out += 16; };
+    emit({0xBF}), imm32(kData); // mov edi, kData
+    // body() for pairs of the inputs in xmm0 and xmm2
+    auto loops = [&](auto&& body) {
+        for (uint32_t i = 0; i < kInputCount; ++i) {
+            const uint32_t with = i ^ 1u;
+            emit({0xB9}), imm32(16);
+            const size_t start = p.code.size();
+            at_edi({0x66, 0x0F, 0x6F}, 0, i * 16u), at_edi({0xF3, 0x0F, 0x6F}, 2, with * 16u);
+            body(with * 16u);
+            emit({0xFF, 0xC9, 0x0F, 0x85}), imm32(static_cast<uint32_t>(start - (p.code.size() + 4u))); // dec ecx; jnz
+        }
+    };
+    struct Case {
+        uint8_t prefix, op, imm, sse4;
+    };
+    std::vector<Case> cases;
+    for (const uint32_t op : {0x51, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5C, 0x5D, 0x5E, 0x5F})
+        for (const uint8_t prefix : {0x00, 0x66}) cases.push_back({prefix, static_cast<uint8_t>(op), 0, 0});
+    for (const uint32_t op : {0x60, 0x61, 0x62, 0x64, 0x65, 0x66, 0x68, 0x69, 0x6A, 0x6C, 0x6D, 0x74, 0x75, 0x76, 0xD4, 0xD5, 0xDA, 0xDB, 0xDE, 0xDF, 0xEB, 0xEF, 0xF8, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFE})
+        cases.push_back({0x66, static_cast<uint8_t>(op), 0, 0});
+    cases.insert(cases.end(), {{0, 0x5B, 0, 0}, {0xF3, 0x5B, 0, 0}, {0x66, 0x00, 0, 1}, {0x66, 0x40, 0, 1}});
+    for (const uint8_t imm : {0x1B, 0x4E, 0x88, 0xDD, 0x44, 0xEE, 0xB1, 0x93, 0xFF}) cases.push_back({0x66, 0x70, imm, 0}), cases.push_back({0, 0xC6, imm, 0});
+    for (const uint8_t imm : {0, 1, 2, 3}) cases.push_back({0x66, 0xC6, imm, 0});
+    for (const Case& k : cases)
+        loops([&](uint32_t with) {
+            for (const bool mem : {false, true}) {
+                if (k.prefix) emit({k.prefix});
+                emit({0x0F});
+                if (k.sse4) emit({0x38});
+                mem ? at_edi({k.op}, 0, with) : emit({k.op, 0xC2});
+                if (k.op == 0x70 || k.op == 0xC6) emit({k.imm});
+                save(true);
+            }
+        });
+    for (const uint32_t sub : {0xD0, 0xE0, 0xF0}) // psrld, psrad, pslld
+        for (const uint32_t by : {0, 5, 31, 32}) loops([&](uint32_t) { emit({0x66, 0x0F, 0x72, sub, by}), save(true); });
+    for (const uint32_t sub : {0xD8, 0xF8}) // psrldq, pslldq
+        for (const uint32_t by : {0, 1, 8, 13, 16}) loops([&](uint32_t) { emit({0x66, 0x0F, 0x73, sub, by}), save(true); });
+    loops([&](uint32_t with) {
+        emit({0x0F, 0x50, 0xC0}), save(false);             // movmskps eax, xmm0
+        emit({0x66, 0x0F, 0x50, 0xC2}), save(false);       // movmskpd eax, xmm2
+        emit({0x66, 0x0F, 0xD7, 0xC0}), save(false);       // pmovmskb eax, xmm0
+        emit({0x66, 0x0F, 0x38, 0x17, 0xC2, 0x0F, 0x94, 0xC0, 0x0F, 0x92, 0xC4}), save(false); // ptest xmm0, xmm2; sete al; setb ah
+        emit({0x66, 0x0F, 0x38, 0x17, 0xC0, 0x0F, 0x94, 0xC0, 0x0F, 0x92, 0xC4}), save(false); // ptest xmm0, xmm0
+        emit({0x66, 0x0F, 0x7E, 0xD0}), save(false);       // movd eax, xmm2
+        emit({0x66, 0x0F, 0x6E, 0xC0}), save(true);        // movd xmm0, eax
+        at_edi({0x66, 0x0F, 0x7E}, 2, out), out += 16;     // movd [edi+out], xmm2
+        at_edi({0x0F, 0x16}, 0, with), save(true);         // movhps xmm0, [edi+with]
+        at_edi({0x66, 0x0F, 0x12}, 0, with + 8u), save(true); // movlpd
+        at_edi({0x0F, 0x13}, 2, out), out += 16;           // movlps [edi+out], xmm2
+        at_edi({0x66, 0x0F, 0x17}, 0, out), out += 16;     // movhpd
+        emit({0x0F, 0x12, 0xC2}), save(true);              // movhlps xmm0, xmm2
+        emit({0x0F, 0x16, 0xC2}), save(true);              // movlhps xmm0, xmm2
+        emit({0xF3, 0x0F, 0x7E, 0xC2}), save(true);        // movq xmm0, xmm2
+        at_edi({0xF3, 0x0F, 0x7E}, 0, with), save(true);   // movq xmm0, [edi+with]
+        emit({0x66, 0x0F, 0xD6, 0xC2}), save(true);        // movq xmm2, xmm0
+        at_edi({0x66, 0x0F, 0xD6}, 2, out), out += 16;     // movq [edi+out], xmm2
+        at_edi({0x0F, 0x28}, 0, with), emit({0x0F, 0x28, 0xC8, 0x0F, 0x58, 0xC9}); // movaps xmm0, [edi+with]; movaps xmm1, xmm0; addps xmm1, xmm1
+        at_edi({0x66, 0x0F, 0x29}, 1, out), out += 16;     // movapd [edi+out], xmm1
+    });
+    emit({0xF4});
+    return p;
+}
+
 // Directed regression test for SSA dominance across IN AL/AX, DX (preserving AH / upper EAX)
 // and CMPXCHG [mem], r on mismatch (preserving r when first read inside the branch).
 Program io_cmpxchg_directed() {
@@ -3186,6 +3269,17 @@ int main(int argc, char** argv) {
         translated += c.jit.translated, refused += c.jit.failed, entered += c.jit.entered;
         if (!c.ended || !same(p, a, c) || (sizeof(uintptr_t) == 8 && (!c.jit.translated || !c.jit.entered)))
             printf("sse2 directed (tier-1): FAILED (ended=%d translated=%u entered=%llu)\n", c.ended, c.jit.translated, static_cast<unsigned long long>(c.jit.entered)), ++failed;
+    }
+    for (const uint32_t kind : {0u, 4u}) {
+        const Program p = packed_directed(kind);
+        const Result a = bench.run(p, 0);
+        SoftBench soft;
+        const Result tiers[] = {soft.run(p, 4), bench.run(p, 4)};
+        for (const Result& b : tiers) {
+            translated += b.jit.translated, refused += b.jit.failed, entered += b.jit.entered;
+            if (!a.ended || !b.ended || !same(p, a, b) || ((kind == 0 || sizeof(uintptr_t) == 8) && !b.jit.entered))
+                printf("packed SSE directed (%s, tier-%d): FAILED (ended=%d/%d translated=%u entered=%llu)\n", kind ? "64 bits" : "32 bits", static_cast<int>(&b - tiers) + 1, a.ended, b.ended, b.jit.translated, static_cast<unsigned long long>(b.jit.entered)), ++failed;
+        }
     }
     {
         if (!test_x87_bcd()) printf("x87 FBLD/FBSTP directed: FAILED\n"), ++failed;

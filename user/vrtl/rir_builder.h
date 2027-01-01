@@ -148,46 +148,64 @@ struct RirBuilder {
         return add(f->newInst(o, IT_W, bb, IRFunc::zeroLoc, a, b, c_val));
     }
 
-    // Fixed-128-bit vector operations (SSE2 / NEON)
-    Value vload(u8 ty, Value address) {
+    // Vectors of 16 bytes. Big-endian hosts have the lanes of little-endian ones from the end on, the first lane last.
+    static constexpr bool kFromEnd = abi::is_big_endian();
+    static constexpr uint32_t lane_of(uint32_t lane, uint32_t bytes) { return kFromEnd ? 16u / bytes - 1u - lane : lane; }
+    Value vload(u8 ty, Value address, bool aligned = false) {
         const u32 lb = laneBytes(ty);
-        const Value vl = c(16u / lb);
-        const Value i = f->newInst(::Op::VLoad, ty, bb, IRFunc::zeroLoc, address, vl);
+        const Value i = f->newInst(::Op::VLoad, ty, bb, IRFunc::zeroLoc, address, c(16u / lb));
         i->size = static_cast<u8>(lb);
+        i->aux = aligned ? 2 : 0;
         return add(i);
     }
-    void vstore(u8 ty, Value address, Value v) {
+    void vstore(u8 ty, Value address, Value v, bool aligned = false) {
         const u32 lb = laneBytes(ty);
-        const Value vl = c(16u / lb);
-        const Value i = f->newInst(::Op::VStore, IT_VOID, bb, IRFunc::zeroLoc, address, v, vl);
+        const Value i = f->newInst(::Op::VStore, IT_VOID, bb, IRFunc::zeroLoc, address, v, c(16u / lb));
         i->size = static_cast<u8>(lb);
+        i->aux = aligned ? 2 : 0;
         add(i);
     }
-    Value vop(::Op o, u8 ty, Value a, Value b) {
-        return add(f->newInst(o, ty, bb, IRFunc::zeroLoc, a, b));
-    }
-    Value vunary(::Op o, u8 ty, Value a) {
-        return add(f->newInst(o, ty, bb, IRFunc::zeroLoc, a));
-    }
-    Value vshuffle(Value v, uint8_t imm8) {
-        const Value i = f->newInst(::Op::VShuffle, IT_V32, bb, IRFunc::zeroLoc, v);
-        i->imm = imm8;
+    Value vop(::Op o, u8 ty, Value a, Value b) { return add(f->newInst(o, ty, bb, IRFunc::zeroLoc, a, b)); }
+    Value vunary(::Op o, u8 ty, Value a, int64_t imm = 0) {
+        const Value i = f->newInst(o, ty, bb, IRFunc::zeroLoc, a);
+        i->imm = imm;
         return add(i);
     }
-    Value vbyte_shl(Value v, uint8_t count) {
-        const Value i = f->newInst(::Op::VByteShiftL, IT_V32, bb, IRFunc::zeroLoc, v);
-        i->imm = count;
+    Value vselect(u8 ty, Value mask, Value a, Value b) { return add(f->newInst(::Op::Select, ty, bb, IRFunc::zeroLoc, mask, a, b)); }
+    Value vsplat(u8 ty, Value scalar) { return vunary(::Op::VSplat, ty, scalar); }
+    Value vswap(u8 ty, Value v) { return vunary(::Op::VSwap, ty, v); }
+    Value vall(Value mask) { return add(f->newInst(::Op::VAll, IT_W, bb, IRFunc::zeroLoc, mask)); }
+    Value vmask(Value v) {
+        const Value i = f->newInst(::Op::VMask, IT_W, bb, IRFunc::zeroLoc, v);
+        i->imm = kFromEnd;
         return add(i);
     }
-    Value vbyte_shr(Value v, uint8_t count) {
-        const Value i = f->newInst(::Op::VByteShiftR, IT_V32, bb, IRFunc::zeroLoc, v);
-        i->imm = count;
+    Value vconvert(::Op o, u8 ty, Value v) { // between signed integers and floats
+        const Value i = f->newInst(o, ty, bb, IRFunc::zeroLoc, v);
+        i->sign = true;
         return add(i);
     }
-    Value vinsert_lane(u8 ty, Value v, Value scalar, uint32_t lane, uint32_t elem_bytes = 0) {
+    Value vzip(u8 ty, Value a, Value b, uint32_t kind) { // kind: that of Op::VZip
+        const Value i = f->newInst(::Op::VZip, ty, bb, IRFunc::zeroLoc, kFromEnd ? b : a, kFromEnd ? a : b);
+        i->imm = kind ^ (kFromEnd ? 1u : 0u);
+        return add(i);
+    }
+    Value vshuffle(Value v, uint32_t from) { // two bits for each of four lanes
+        uint32_t imm = 0;
+        for (uint32_t lane = 0; lane < 4; ++lane) imm |= lane_of(from >> 2u * lane & 3u, 4) << 2u * lane_of(lane, 4);
+        return vunary(::Op::VShuffle, IT_V32, v, imm);
+    }
+    Value vbyte_shift(Value v, uint32_t count, bool left) { return vunary(left != kFromEnd ? ::Op::VByteShiftL : ::Op::VByteShiftR, IT_V32, v, count); }
+    Value vinsert(u8 ty, Value v, Value scalar, uint32_t lane, uint32_t bytes) {
         const Value i = f->newInst(::Op::VInsertLane, ty, bb, IRFunc::zeroLoc, v, scalar);
-        i->size = static_cast<u8>(elem_bytes ? elem_bytes : laneBytes(ty));
-        i->imm = lane;
+        i->size = static_cast<u8>(bytes);
+        i->imm = lane_of(lane, bytes);
+        return add(i);
+    }
+    Value vextract(Value v, uint32_t lane, uint32_t bytes) {
+        const Value i = f->newInst(::Op::VExtract, IT_W, bb, IRFunc::zeroLoc, v);
+        i->size = static_cast<u8>(bytes);
+        i->imm = lane_of(lane, bytes);
         return add(i);
     }
 

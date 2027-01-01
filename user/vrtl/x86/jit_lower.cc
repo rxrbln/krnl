@@ -244,7 +244,7 @@ void Lowering::sync_slots_to_state(bool sync_budget, bool sync_pinned) {
             else if (_xmm_ss_written >> i & 1u)
                 _b.fstore(4, state_at(kXmm + i * 16u, 4), _b.fload(4, _xmm_slot[i]));
             else if (_xmm_v128_written >> i & 1u)
-                _b.vstore(IT_V32, state_at(kXmm + i * 16u, 8), _b.vload(IT_V32, _xmm_slot[i]));
+                _b.vstore(IT_V32, _b.at(_state, kXmm + i * 16u), _b.vload(IT_V32, _xmm_slot[i], true), true);
         }
     }
     if (_cc_jit && sync_pinned) {
@@ -297,7 +297,7 @@ void Lowering::sync_state(bool sync_budget, bool sync_pinned) {
         else if (_xmm_ss_written >> i & 1u)
             _b.fstore(4, state_at(kXmm + i * 16u, 4), _b.fload(4, _xmm_slot[i]));
         else if (_xmm_v128_written >> i & 1u)
-            _b.vstore(IT_V32, state_at(kXmm + i * 16u, 8), _b.vload(IT_V32, _xmm_slot[i]));
+            _b.vstore(IT_V32, _b.at(_state, kXmm + i * 16u), _b.vload(IT_V32, _xmm_slot[i], true), true);
     }
     if (sync_budget && _budget_slot) keep(4, offsetof(JitState, budget), _b.load(4, _budget_slot));
     sync_x87_top();
@@ -652,7 +652,7 @@ void Lowering::step(const JitInsn& n) {
             else if (_xmm_ss_mask >> i & 1u)
                 _b.fstore(4, _xmm_slot[i], _b.fload(4, state_at(kXmm + i * 16u, 4)));
             else if (_xmm_v128_mask >> i & 1u)
-                _b.vstore(IT_V32, _xmm_slot[i], _b.vload(IT_V32, state_at(kXmm + i * 16u, 8)));
+                _b.vstore(IT_V32, _xmm_slot[i], _b.vload(IT_V32, _b.at(_state, kXmm + i * 16u), true), true);
         }
         if (_flag_slot[0]) {
             _b.store(4, _flag_slot[0], kept(4, offsetof(JitState, flags)));
@@ -1171,14 +1171,9 @@ void Lowering::analyze() {
                 } else if ((_shape.direct & 8u) && !(jn.patched && in.imm_bytes) && supports_sse(in)) {
                     const uint16_t rb = static_cast<uint16_t>(1u << (in.reg & 15u)), rmb = static_cast<uint16_t>(1u << (in.rm & 15u));
                     if (op2 == 0x17) inf.writes = kAllFlags, writes_flags = true;
-                    if (_has_v128) {
-                        xmm_v128_used |= rb;
-                        if (in.mod == 3) xmm_v128_used |= rmb;
-                        if (op2 != 0x17) xmm_v128_written |= rb;
-                    } else {
-                        xmm_other |= rb;
-                        if (in.mod == 3) xmm_other |= rmb;
-                    }
+                    xmm_v128_used |= rb;
+                    if (in.mod == 3) xmm_v128_used |= rmb;
+                    if (op2 != 0x17) xmm_v128_written |= rb;
                 } else {
                     fallback();
                 }
@@ -1240,21 +1235,13 @@ void Lowering::analyze() {
                 if (op2 == 0x2E || op2 == 0x2F) inf.writes = kAllFlags, writes_flags = true;
                 const uint16_t rb = static_cast<uint16_t>(1u << (in.reg & 15u)), rmb = static_cast<uint16_t>(1u << (in.rm & 15u));
                 const bool reg_is_gpr = op2 == 0x2C || op2 == 0x50 || op2 == 0xD7 || op2 == 0x72 || op2 == 0x73;
+                const bool rm_is_gpr = op2 == 0x6E || (op2 == 0x7E && !f3);
                 const bool sd_arith = f2 && (op2 == 0x10 || op2 == 0x11 || op2 == 0x2A || op2 == 0x2C || op2 == 0x51 || op2 == 0x58 || op2 == 0x59 || op2 == 0x5C || op2 == 0x5D || op2 == 0x5E || op2 == 0x5F);
                 const bool sd_cmp = p66 && (op2 == 0x2E || op2 == 0x2F);
                 const bool ss_arith = f3 && (op2 == 0x10 || op2 == 0x11 || op2 == 0x2A || op2 == 0x2C || op2 == 0x51 || op2 == 0x58 || op2 == 0x59 || op2 == 0x5C || op2 == 0x5D || op2 == 0x5E || op2 == 0x5F);
                 const bool ss_cmp = !p66 && !f2 && !f3 && (op2 == 0x2E || op2 == 0x2F);
                 const bool self_zero = ((op2 == 0x57 && !f2 && !f3) || (op2 == 0xEF && p66)) && in.mod == 3 && rb == rmb;
                 const bool reg_mov = (op2 == 0x28 || op2 == 0x29) && !f2 && !f3 && in.mod == 3;
-                const bool is_v128_op = _has_v128 && (
-                    (f3 && (op2 == 0x5B || op2 == 0x6F || op2 == 0x7F)) ||
-                    (!f2 && !f3 && (op2 == 0x10 || op2 == 0x11 || op2 == 0x12 || op2 == 0x13 || op2 == 0x16 || op2 == 0x17 ||
-                                    op2 == 0x28 || op2 == 0x29 || op2 == 0x50 || op2 == 0x51 || (op2 >= 0x54 && op2 <= 0x5F && op2 != 0x5A) ||
-                                    op2 == 0x60 || op2 == 0x61 || op2 == 0x62 || op2 == 0x64 || op2 == 0x65 || op2 == 0x66 ||
-                                    op2 == 0x68 || op2 == 0x69 || op2 == 0x6A || op2 == 0x6C || op2 == 0x6D || op2 == 0x6F ||
-                                    op2 == 0x70 || op2 == 0x72 || op2 == 0x73 || op2 == 0x74 || op2 == 0x75 || op2 == 0x76 ||
-                                    op2 == 0x7F || op2 == 0xC6 || op2 == 0xD4 || op2 == 0xD5 || op2 == 0xD7 || op2 == 0xDA ||
-                                    op2 == 0xDB || op2 == 0xDE || op2 == 0xDF || op2 == 0xEB || op2 == 0xEF || (op2 >= 0xF8 && op2 <= 0xFE))));
                 if (self_zero) {
                     xmm_zero_written |= rb;
                 } else if (reg_mov) {
@@ -1279,19 +1266,16 @@ void Lowering::analyze() {
                     if (in.mod == 3 && op2 != 0x2A) xmm_ss_used |= rmb;
                     if (ss_arith && op2 != 0x11 && !reg_is_gpr) xmm_ss_written |= rb;
                     else if (f3 && op2 == 0x11 && in.mod == 3) xmm_ss_written |= rmb;
-                } else if (is_v128_op) {
+                } else {
                     if (!reg_is_gpr) xmm_v128_used |= rb;
-                    if (in.mod == 3) xmm_v128_used |= rmb;
+                    if (in.mod == 3 && !rm_is_gpr) xmm_v128_used |= rmb;
                     if (op2 == 0x72 || op2 == 0x73) {
                         xmm_v128_written |= rmb;
-                    } else if (op2 == 0x11 || op2 == 0x29 || op2 == 0x7F) {
+                    } else if (op2 == 0x11 || op2 == 0x29 || op2 == 0x7F || op2 == 0xD6) {
                         if (in.mod == 3) xmm_v128_written |= rmb;
-                    } else if (op2 != 0x13 && op2 != 0x17 && op2 != 0x50 && op2 != 0xD7) {
+                    } else if (op2 != 0x13 && op2 != 0x17 && op2 != 0x50 && op2 != 0xD7 && (op2 != 0x7E || f3)) {
                         xmm_v128_written |= rb;
                     }
-                } else {
-                    if (!reg_is_gpr) xmm_other |= rb;
-                    if (in.mod == 3 && op2 != 0x6E && (op2 != 0x7E || f3)) xmm_other |= rmb;
                 }
             } else if (op2 == 0xA0 || op2 == 0xA8) { // PUSH FS / GS
                 used |= 1u << 4, written |= 1u << 4, uses_mem = writes_mem = true, used_segs |= 1u << kSs, inf.retry = true;
@@ -1820,7 +1804,7 @@ void Lowering::analyze() {
     _used_segs = used_segs;
     const uint16_t sd_all = static_cast<uint16_t>((xmm_sd_used | (xmm_sd_used ? (xmm_copy_used | xmm_zero_written) : 0u)) & ~(xmm_ss_used | xmm_v128_used | xmm_other));
     const uint16_t ss_all = static_cast<uint16_t>((xmm_ss_used | (xmm_ss_used ? (xmm_copy_used | xmm_zero_written) : 0u)) & ~(xmm_sd_used | xmm_v128_used | xmm_other | sd_all));
-    const uint16_t v128_all = _has_v128 ? static_cast<uint16_t>((xmm_v128_used | (xmm_v128_used ? (xmm_copy_used | xmm_zero_written) : 0u)) & ~(xmm_sd_used | xmm_ss_used | xmm_other | sd_all | ss_all)) : 0u;
+    const uint16_t v128_all = static_cast<uint16_t>((xmm_v128_used | (xmm_v128_used ? (xmm_copy_used | xmm_zero_written) : 0u)) & ~(xmm_sd_used | xmm_ss_used | xmm_other | sd_all | ss_all));
     _xmm_slots_mask = _fast_tier ? 0u : sd_all;
     _xmm_slots_written = static_cast<uint16_t>((xmm_sd_written | xmm_copy_written | xmm_zero_written) & _xmm_slots_mask);
     _xmm_ss_mask = _fast_tier ? 0u : ss_all;
@@ -2275,7 +2259,7 @@ void Lowering::run() {
             else if (_xmm_ss_mask >> i & 1u)
                 _b.fstore(4, _xmm_slot[i], _b.fload(4, state_at(kXmm + i * 16u, 4)));
             else if (_xmm_v128_mask >> i & 1u)
-                _b.vstore(IT_V32, _xmm_slot[i], _b.vload(IT_V32, state_at(kXmm + i * 16u, 8)));
+                _b.vstore(IT_V32, _xmm_slot[i], _b.vload(IT_V32, _b.at(_state, kXmm + i * 16u), true), true);
         }
         if (!_cc_jit) _b.store(4, _budget_slot, kept(4, offsetof(JitState, budget)));
         if (_uses_flags || _writes_flags) {
@@ -3185,12 +3169,11 @@ bool compile(Region& r, int opt_level, CodeArena* arena, Jit* jit, CompileCache*
     f->exported = true;
     f->contract = 0; // preserve strict guest x87/SSE IEEE-754 rounding without host FMA contraction
     const uint8_t fround_modes = (t->features & FT_FROUND) ? t->froundModes : 0u;
-    const bool has_v128 = t->elfMachine == EM_X86_64 && t->vec.bytes == 16 && (t->features & FT_VEC) != 0;
-    const bool has_vperm = has_v128 && t->vec.perm >= 16;
+    const bool x86_floats = t->elfMachine == EM_X86_64; // (i386's may be the x87, and its code exchanges operands)
     const bool has_carry = (t->features & FT_CARRY) != 0;
     const uint8_t strict = !(t->features & FT_MISALIGNED) ? Lowering::kStrictWords | Lowering::kStrictFloats : t->fpAligned ? Lowering::kStrictFloats : 0;
     Lowering(f, m.wordBits == 64, r, calls, opt_level <= 0, jit, (t->features & FT_MULHS) != 0, sink, fround_modes,
-             kUseCCJit, has_v128, has_vperm, has_carry, can_patch, false, strict).run();
+             kUseCCJit, x86_floats, has_carry, can_patch, false, strict).run();
 
     Obj& object = cc->object;
     reset_obj(object);
