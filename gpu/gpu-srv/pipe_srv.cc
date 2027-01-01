@@ -1169,15 +1169,16 @@ bool bo_write(fb::FbDev* dev, const BoView& v, uint64_t off, const uint8_t* src,
             gpu_wait_idle(dev); // the GPU only reaches VRAM BOs
             if (dev->hw_lost) return false;
         }
+        // Flush/retire any batched or in-flight GPU pass referencing this BO before CPU overwrites it.
+        if (dev->pipe_discard_host) {
+            dev->pipe_discard_host(dev, reinterpret_cast<uintptr_t>(v.cpu + off), n);
+        }
         copy_bytes(v.cpu + off, src, n);
-        if (dev->pipe_discard_host) {
-            dev->pipe_discard_host(dev, reinterpret_cast<uintptr_t>(v.cpu + off), n);
-        }
     } else {
-        fb::simd::memcpy_fast(const_cast<uint8_t*>(v.cpu + off), src, n);
         if (dev->pipe_discard_host) {
             dev->pipe_discard_host(dev, reinterpret_cast<uintptr_t>(v.cpu + off), n);
         }
+        fb::simd::memcpy_fast(const_cast<uint8_t*>(v.cpu + off), src, n);
     }
     return true;
 }

@@ -469,7 +469,7 @@ bool Pipe::flush_for_flip(uint32_t vram_off) {
     return copy_target_to_display() || copy_target_to_host();
 }
 
-void Pipe::evict_textures(uint64_t start, uint64_t bytes) {
+bool Pipe::evict_textures(uint64_t start, uint64_t bytes) {
     for (uint32_t i = 0u; i < tex_cache_count_; ) {
         const auto& e = tex_cache_[i];
         if (e.mem_start < start + bytes && start < e.mem_start + e.mem_size) {
@@ -478,14 +478,17 @@ void Pipe::evict_textures(uint64_t start, uint64_t bytes) {
             ++i;
         }
     }
+    bool hit_direct = false;
     for (uint32_t i = 0u; i < direct_clean_count_; ) {
         const auto& e = direct_clean_[i];
         if (e.mem_start < start + bytes && start < e.mem_start + e.mem_size) {
             direct_clean_[i] = direct_clean_[--direct_clean_count_];
+            hit_direct = true;
         } else {
             ++i;
         }
     }
+    return hit_direct;
 }
 
 // By the GPU, for a surface in the display's memory; false leaves the target resident

@@ -83,7 +83,7 @@ void VirtioWorkers::work() {
             Guard guard(queue(i).mutex);
             if (!running() || __atomic_load_n(&slot.active, __ATOMIC_ACQUIRE) || __atomic_load_n(&slot.asked, __ATOMIC_RELAXED)) continue;
             const bool more = queue(i).ask(_vm, true);
-            __atomic_store_n(&slot.asked, uint8_t{1}, __ATOMIC_RELEASE);
+            if (!more && queue(i).enabled) __atomic_store_n(&slot.asked, uint8_t{1}, __ATOMIC_RELEASE);
             waits |= more;
         }
         if (!waits && !__atomic_load_n(&_stopping, __ATOMIC_ACQUIRE)) work_wait(seen);

@@ -282,7 +282,7 @@ bool Window::draw(const Picture& p, const DirtyMask& dirty) {
         uint32_t y0 = _window ? 0u : (_drm.height - h) / 2u;
         // Keep bare-console HW-pipe active rect 16-px tile-aligned so tile GPUs accept scissored kPipeClear
         // without CPU clear fallback or background loadback.
-        if (double_buf && (_drm.caps & abi::kDrmCapPipeHw) != 0) {
+        if (!_window && (_drm.caps & abi::kDrmCapPipeHw) != 0) {
             if ((x & 15u) != 0u) x &= ~15u;
             if ((y0 & 15u) != 0u) y0 &= ~15u;
             if ((w & 15u) != 0u) {
@@ -328,7 +328,7 @@ bool Window::draw(const Picture& p, const DirtyMask& dirty) {
         const uint32_t h = _window ? _height : (_height < _drm.height ? _height : _drm.height);
         media::FilterSurface s{const_cast<uint8_t*>(src_bytes), p.width, p.height, static_cast<uint32_t>(row_bytes), to_filter_fmt(p.format)};
         uint32_t direct_h = h;
-        uint8_t* direct_raw = (h > 0u && size_t{w} * h * 4u <= usr::Drm2d::kMaxCmdBytes)
+        uint8_t* direct_raw = (h > 0u && size_t{w} * h * 4u <= _drm.max_tex_write_bytes())
                                   ? _drm.begin_tex_write(_surface, _surf_fmt, 0, 0, w, direct_h, 1u)
                                   : nullptr;
         if (direct_raw && direct_h == h) {

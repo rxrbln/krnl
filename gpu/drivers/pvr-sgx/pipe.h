@@ -65,7 +65,7 @@ private:
     bool execute_pass(bool for_cpu_read = false, bool discard_zs = false, bool async_3d = false);
     bool copy_target_to_host();
     bool copy_target_to_display();
-    void evict_textures(uint64_t start, uint64_t bytes);
+    bool evict_textures(uint64_t start, uint64_t bytes);
     bool copy_depth_to_host();
     bool copy_host_to_target(const gpu::pipe::Surface& surf);
     bool copy_host_to_depth(const gpu::pipe::Surface& zs);

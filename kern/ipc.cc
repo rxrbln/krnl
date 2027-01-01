@@ -2891,11 +2891,6 @@ int try_fast_vm_sqe(hal::CpuId cpu, Task* caller, const abi::Sqe& sqe, int32_t& 
         }
         const uint32_t vcpu = static_cast<uint32_t>(sqe.aux[0]);
         VcpuObject& v = *vm->fast_vcpus[vcpu];
-        const uint32_t resumer = __atomic_load_n(&v.resumer, __ATOMIC_ACQUIRE);
-        if (resumer != 0u && resumer != caller->slot + 1u) {
-            vm_release_fast(vm_id, vm);
-            return 0; // slow path prunes or returns kErrBusy
-        }
         abi::VmRegs regs{};
         if (!is_get && !copy_from_user(&regs, static_cast<hal::VirtAddr>(sqe.addr), sizeof(regs))) {
             vm_release_fast(vm_id, vm);
@@ -2906,6 +2901,12 @@ int try_fast_vm_sqe(hal::CpuId cpu, Task* caller, const abi::Sqe& sqe, int32_t& 
         if (!__atomic_compare_exchange_n(&v.running, &exp, true, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             vm_release_fast(vm_id, vm);
             return 0;
+        }
+        const uint32_t resumer = __atomic_load_n(&v.resumer, __ATOMIC_ACQUIRE);
+        if (resumer != 0u && resumer != caller->slot + 1u) {
+            __atomic_store_n(&v.running, false, __ATOMIC_RELEASE);
+            vm_release_fast(vm_id, vm);
+            return 0; // slow path prunes or returns kErrBusy
         }
         ++g_per_cpu[cpu].vm_ops[op];
         const bool ok = is_get ? g_hal->vcpu_get_regs(*v.hal, &regs) : g_hal->vcpu_set_regs(*v.hal, regs);

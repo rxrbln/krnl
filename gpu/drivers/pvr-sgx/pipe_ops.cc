@@ -871,7 +871,12 @@ void Pipe::discard(fb::FbDev* display, uintptr_t start, uint64_t bytes) {
         deferred_clear_ = false;
     }
     // Evict any cached texture overlapping the modified/freed memory range.
-    if (bytes > 0u) evict_textures(start, bytes);
+    // If the range was sampled directly from GTT VRAM, finish any batched or in-flight 3D pass
+    // before the CPU overwrites its texels.
+    if (bytes > 0u && evict_textures(start, bytes)) {
+        if (pass_active_ && ndraws_ > 0u) (void)flush(display, false);
+        (void)complete_pending_3d(false, 1u << 4);
+    }
 }
 
 P::Query* Pipe::query_create(abi::PipeQueryType type, uint32_t stream) {

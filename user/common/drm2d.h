@@ -150,12 +150,16 @@ public:
         return call(q, r);
     }
 
+    uint32_t max_tex_write_bytes() const {
+        const uint32_t cap_bytes = max_words_ > 32u ? (max_words_ - 32u) * 4u : 0u;
+        return cap_bytes < kMaxCmdBytes ? cap_bytes : kMaxCmdBytes;
+    }
+
     // Reserves a kTexWrite command directly in the SHM command stream (flushing prior commands if needed).
     // Caller writes `h` packed rows into the returned pointer; `h` is clamped to fit kMaxCmdBytes/SHM and aligned to h_align.
     uint8_t* begin_tex_write(uint32_t handle, abi::Fmt2d f, uint32_t x, uint32_t y, uint32_t w, uint32_t& h, uint32_t h_align = 1) {
         const uint32_t row = fmt2d_row(f, w);
-        const uint32_t cap_bytes = max_words_ > 32u ? (max_words_ - 32u) * 4u : 0u;
-        const uint32_t cmd_limit = cap_bytes < kMaxCmdBytes ? cap_bytes : kMaxCmdBytes;
+        const uint32_t cmd_limit = max_tex_write_bytes();
         uint32_t max_h = row ? cmd_limit / row : 0u;
         if (h_align > 1u) max_h -= max_h % h_align;
         if (!max_h) return nullptr;
