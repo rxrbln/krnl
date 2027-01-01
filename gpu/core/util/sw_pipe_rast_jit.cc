@@ -1533,6 +1533,11 @@ RtFn lookup_rt(PipeFmt fmt, const pipe::Blend& b, bool full) {
 }
 
 DsFn lookup_ds(PipeFmt fmt, PipeCompare zfunc, bool write) {
+#if defined(__aarch64__)
+    // The NEON quad store for an unconditional D32 write faults on A64.
+    // Keep the typed C++ depth routine for this state.
+    if (fmt == PipeFmt::kZ32Float && write && zfunc == PipeCompare::kAlways) return nullptr;
+#endif
     if (fmt != PipeFmt::kZ32Float && fmt != PipeFmt::kZ24UnormS8Uint && fmt != PipeFmt::kZ16Unorm) return nullptr;
     const uint64_t key = (static_cast<uint64_t>(fmt) << 0) | (static_cast<uint64_t>(zfunc) << 8) |
                          (uint64_t{write ? 1u : 0u} << 16) | (1ull << 63);

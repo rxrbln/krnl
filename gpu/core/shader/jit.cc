@@ -1361,7 +1361,11 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, u8 fround_mask,
                 for (uint32_t c = 0; c < 4; ++c)
                     if (dm >> c & 1) {
                         resF[c] = B.fOp2(::Op::FDiv, getVfOne(), B.fOp1(::Op::FSqrt, fetchF(in.src[0], c, mods)));
+#if !defined(__aarch64__)
+                        // The NEON estimate with one refinement exceeds GLSL's
+                        // two-ulp limit. Keep the exact FSqrt and FDiv on AArch64.
                         if (use_vec) resF[c].v[0]->aux = 1;
+#endif
                     }
                 break;
             case gpu::shader::Op::kExp2:
@@ -2279,7 +2283,8 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
     if (!c) return nullptr;
 
     CompileOptions opt;
-    opt.optLevel = 2;
+    // Bound compile latency for large shaders on the synchronous GPU service.
+    opt.optLevel = m.code.size() > 4096 ? 0 : 2;
     opt.contract = false; // the same results on every ISA
     StrBuf err;
     if (!jitCompileIR(M, *T, opt, c->img, c->obj, &err, &hostSyms)) {
