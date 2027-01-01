@@ -34,7 +34,7 @@ int main() {
     fake::device = step;
     dev.ready = true;
     dev.base.irq.id = 11;
-    dev.mmio = reinterpret_cast<uintptr_t>(regs);
+    dev.io.base = reinterpret_cast<uintptr_t>(regs);
     dev.dma_va = dev.dma_pa = reinterpret_cast<uintptr_t>(dma);
     dev.avail_idx = 0xfffe;
     used_idx() = dev.avail_idx;
@@ -52,12 +52,12 @@ int main() {
     fake::device = step;
 
     // The time limit resets the device, which drops the live chain, and sets the queue up again.
-    regs[blk::kVirtioQueueNumMax / 4] = 8;
+    regs[usr::kVirtioMmioQueueNumMax / 4] = 8;
     const uint64_t t = fake::now_us;
     CHECK(!blk::vblk_io_direct_batch(&dev.base, ring, batch, 1));
     CHECK(fake::now_us - t >= blk::kIoTimeoutMs * 1000ull);
     CHECK(dev.ready && dev.avail_idx == 0 && used_idx() == 0);
-    CHECK(regs[blk::kVirtioStatus / 4] == (1u | 2u | 8u | 4u));
+    CHECK(regs[usr::kVirtioMmioStatus / 4] == (1u | 2u | 8u | 4u));
 
     done_at[0] = fake::now_us + 300;
     CHECK(blk::vblk_io_direct_batch(&dev.base, ring, batch, 1));

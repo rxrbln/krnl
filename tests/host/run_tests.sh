@@ -7,7 +7,6 @@ B=objs/host/bin
 mkdir -p $B objs/host/spirv-test/work objs/host/swpipe-test/out
 F="-std=c++20 -ffp-contract=off -O1 -g -Wall -Wextra -Iinclude -Iuser -Igpu -isystem rivr -isystem rivr/comp"
 LIBS="-no-pie rivr/build/librivr.a -lpthread" # the JIT of the software pipe
-(. scripts/host-rivr.sh) > $B/librivr.build.log 2>&1 || echo "librivr: BUILD FAILED" # up to date with the rivr pin
 UB="-fsanitize=undefined,bounds -fno-sanitize=function -fsanitize-trap=all" # JIT code has no function type signature
 GLSL="gpu/core/shader/glsl/*.cc gpu/core/shader/spirv.cc"
 CORE="gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc tests/host/shader-test/host_usr.cc" # interp sizes its registers by the JIT
@@ -15,17 +14,21 @@ GL=$(ls gpu/gl/*.cc | grep -v -e /gl_drm.cc -e /gl_glut.cc) # libGL without its 
 SW="gpu/core/util/sw_pipe.cc gpu/core/util/sw_pipe_blit.cc gpu/core/util/sw_pipe_fixed.cc gpu/core/util/sw_pipe_geom.cc gpu/core/util/sw_pipe_rast.cc gpu/core/util/sw_pipe_rast_jit.cc gpu/core/util/sw_2d.cc gpu/core/util/sw_2d_jit.cc gpu/core/util/sw_tess.cc gpu/core/util/sw_tex.cc gpu/core/util/sw_compute.cc gpu/core/pipe.cc"
 rc=0
 
+bounded() { timeout --foreground "${TEST_TIMEOUT:-1800}s" "$@"; } # a test that hangs fails
+[ "${1-}" = "--self-test" ] || bounded sh -c '. scripts/host-rivr.sh' > $B/librivr.build.log 2>&1 || # up to date with the rivr pin
+    { echo "librivr: BUILD FAILED"; tail -20 $B/librivr.build.log; rc=1; }
+
 run() {
     name=$1; shift
     RUNARGS=""
     case "$name" in spirv_test) RUNARGS="-f objs/host/spirv-test/spv/*.spv";; swpipe_test_x87) RUNARGS=noperf;; esac
     sel $name || return
     rm -f $B/$name
-    if ! clang++ $F "$@" $LIBS -o $B/$name 2> $B/$name.build.log; then
+    if ! bounded clang++ $F "$@" $LIBS -o $B/$name 2> $B/$name.build.log; then
         echo "$name: BUILD FAILED"; head -20 $B/$name.build.log; rc=1; return
     fi
     # stderr apart: Mesa's tgsi_sanity reports there without line ends
-    if $B/$name $RUNARGS > $B/$name.log 2> $B/$name.err; then echo "$name: $(tail -1 $B/$name.log)"
+    if bounded $B/$name $RUNARGS > $B/$name.log 2> $B/$name.err; then echo "$name: $(tail -1 $B/$name.log)"
     else echo "$name: FAILED ($?), stderr in $B/$name.err"; tail -8 $B/$name.log; rc=1; fi
 }
 
@@ -34,14 +37,22 @@ sel() { [ -z "$SEL" ] || echo " $SEL " | grep -q " $1 "; }
 # name script: builds a harness with its own build script
 built() {
     sel $1 || return 1
-    sh $2 > $B/$1.build.log 2>&1 && return 0
+    bounded sh $2 > $B/$1.build.log 2>&1 && return 0
     echo "$1: BUILD FAILED"; tail -20 $B/$1.build.log; rc=1; return 1
 }
 # label command...: runs a test and prints its last line
 check() {
     l=$1; shift; log=$B/$(echo "$l" | tr ' /' '__').log
-    if "$@" > $log 2>&1; then echo "$l: $(tail -1 $log)"; else echo "$l: FAILED ($?)"; tail -8 $log; rc=1; fi
+    if bounded "$@" > $log 2>&1; then echo "$l: $(tail -1 $log)"; else echo "$l: FAILED ($?)"; tail -8 $log; rc=1; fi
 }
+if [ "${1-}" = "--self-test" ]; then
+    SEL="" TEST_TIMEOUT=1 bad=0
+    check selftest-pass true; [ $rc = 0 ] || bad=1
+    rc=0; check selftest-fail false; [ $rc = 1 ] || bad=1
+    rc=0; check selftest-hang sleep 5; [ $rc = 1 ] || bad=1
+    [ $bad = 0 ] && echo "runner selftest: OK" || echo "runner selftest: FAILED"
+    exit $bad
+fi
 run pmm_test $UB -I. -Ikern tests/host/pmm-test/pmm_test.cc kern/pmm.cc
 run ipc_stamp_test $UB -I. tests/host/ipc-stamp-test/ipc_stamp_test.cc
 sel cluster_governor && check cluster_governor sh tests/host/cluster-governor/run.sh
@@ -54,7 +65,7 @@ run swpipe_test -O2 -ftrapv tests/host/swpipe-test/swpipe_test.cc gpu/core/util/
 # The same on i386 with the x87: JIT of 32-bit words without FMin and FMax, against a librivr of its own
 if sel swpipe_test_x87; then
     R32=objs/host/rivr-m32
-    if make -s -C rivr -j4 CXX=clang++ "CXXFLAGS=-O2 -m32 -march=i686 -mno-sse -mno-sse2" BACKENDS=x86 BUILD="$PWD/$R32" \
+    if bounded make -s -C rivr -j4 CXX=clang++ "CXXFLAGS=-O2 -m32 -march=i686 -mno-sse -mno-sse2" BACKENDS=x86 BUILD="$PWD/$R32" \
         "$PWD/$R32/librivr.a" > $B/librivr-m32.build.log 2>&1; then
         L64=$LIBS LIBS="-no-pie $R32/librivr.a -lpthread"
         run swpipe_test_x87 -O2 -m32 -march=i686 -mno-sse -mno-sse2 tests/host/swpipe-test/swpipe_test.cc gpu/core/util/fallback_geom.cc $CORE $SW
@@ -77,16 +88,20 @@ run bigshader_test tests/host/bigshader-test/bigshader_test.cc gpu/drivers/nv-te
 run nvf_pipe_test -ftrapv tests/host/nvf-pipe-test/pipe_test.cc gpu/drivers/nv-fermi/prog.cc gpu/drivers/nv-fermi/compute.cc \
     gpu/drivers/nv-fermi/cg/*.cc gpu/core/pipe.cc $GLSL $CORE
 # The compute shaders of cs-test as SPIR-V arrays, for cs_test and gcn_pipe_test
-if sel cs_test || sel gcn_pipe_test; then mkdir -p objs/host/cs-test && sh tests/host/cs-test/gen.sh objs/host/cs-test/cs_blobs.inc || rc=1; fi
+if sel cs_test || sel gcn_pipe_test; then mkdir -p objs/host/cs-test && bounded sh tests/host/cs-test/gen.sh objs/host/cs-test/cs_blobs.inc || rc=1; fi
 # amd-gcn pipe hooks with the ring and DMA entry points stubbed
 run gcn_pipe_test -Iobjs/host/cs-test tests/host/gcn-test/gcn_pipe_test.cc gpu/drivers/amd-gcn/gcn_cg.cc gpu/drivers/amd-gcn/gcn_cg_isel.cc gpu/drivers/amd-gcn/gcn_cg_ra_enc.cc gpu/core/util/prim_aa.cc gpu/core/shader/doubles.cc gpu/core/shader/spirv.cc $SW $CORE
-run_args() { t=$1; n=$2; shift; $B/$t "$@" > $B/$t.$n.log 2>&1; echo "$t $*: $(tail -n 1 $B/$t.$n.log)"; }
+run_args() {
+    t=$1; n=$2; shift
+    if bounded $B/$t "$@" > $B/$t.$n.log 2>&1; then echo "$t $*: $(tail -n 1 $B/$t.$n.log)"
+    else echo "$t $*: FAILED ($?)"; tail -8 $B/$t.$n.log; rc=1; fi
+}
 if [ -x $B/gl_glsl_test ] && sel gl_glsl_test; then for m in wide hw sw fixed spirv "scenes 1 100"; do run_args gl_glsl_test $m; done; fi
 # libGL on screens of every depth: the window in the screen's format, drawn by the software pipe and as on a GPU
 if [ -x $B/gl_glsl_test ] && sel gl_glsl_test; then for d in 32 24 16 15 8 xbgr rgbx stencil4; do for m in "" hw; do run_args gl_glsl_test depth $d $m; done; done; fi
 # libGL on nv-fermi's caps: the GL version step reached, GL images, storage buffers, compute and the 3.x features stay on
 if [ -x $B/gl_glsl_test ] && [ -x $B/nvf_pipe_test ] && { [ -z "$SEL" ] || echo " $SEL " | grep -qE ' (gl_glsl_test|nvf_pipe_test) '; }; then
-    if NVF_CAPS_OUT=$B/nvf.caps $B/nvf_pipe_test && $B/gl_glsl_test caps $B/nvf.caps -v31 GL_ARB_texture_buffer_object GL_ARB_shader_storage_buffer_object \
+    if bounded env NVF_CAPS_OUT=$B/nvf.caps $B/nvf_pipe_test && bounded $B/gl_glsl_test caps $B/nvf.caps -v31 GL_ARB_texture_buffer_object GL_ARB_shader_storage_buffer_object \
         GL_ARB_shader_image_load_store GL_ARB_compute_shader GL_EXT_framebuffer_multisample GL_ARB_texture_multisample \
         GL_EXT_transform_feedback GL_ARB_texture_compression_rgtc GL_ARB_depth_buffer_float GL_ARB_seamless_cube_map \
         > $B/gl_glsl_test.nvf_caps.log 2>&1
@@ -95,8 +110,8 @@ if [ -x $B/gl_glsl_test ] && [ -x $B/nvf_pipe_test ] && { [ -z "$SEL" ] || echo 
 fi
 # libGL on apple-agx's caps from its encoder test: GL 3.3 with geometry shaders
 if [ -x $B/gl_glsl_test ] && { [ -z "$SEL" ] || echo " $SEL " | grep -qE ' (gl_glsl_test|agx_caps) '; }; then
-    if AGX_CAPS_OUT=$PWD/$B/agx.caps sh gpu/drivers/apple-agx/test/run_encode.sh > $B/agx_encode.log 2>&1 && \
-        $B/gl_glsl_test caps $B/agx.caps -v33 GL_ARB_texture_buffer_object GL_ARB_timer_query GL_EXT_transform_feedback GL_EXT_texture_integer GL_ARB_texture_float GL_EXT_packed_float \
+    if bounded env AGX_CAPS_OUT=$PWD/$B/agx.caps sh gpu/drivers/apple-agx/test/run_encode.sh > $B/agx_encode.log 2>&1 && \
+        bounded $B/gl_glsl_test caps $B/agx.caps -v33 GL_ARB_texture_buffer_object GL_ARB_timer_query GL_EXT_transform_feedback GL_EXT_texture_integer GL_ARB_texture_float GL_EXT_packed_float \
         GL_EXT_texture_shared_exponent GL_ARB_depth_buffer_float GL_ARB_texture_compression_rgtc GL_EXT_framebuffer_multisample \
         GL_ARB_framebuffer_sRGB GL_NV_conditional_render GL_ARB_texture_gather > $B/gl_glsl_test.agx_caps.log 2>&1
     then echo "gl_glsl_test apple-agx caps: $(head -1 $B/gl_glsl_test.agx_caps.log | cut -c 12-), $(tail -1 $B/gl_glsl_test.agx_caps.log)"
@@ -104,16 +119,16 @@ if [ -x $B/gl_glsl_test ] && { [ -z "$SEL" ] || echo " $SEL " | grep -qE ' (gl_g
 fi
 # libGL on vmware-svga's SM4.1 caps from its host test: the GL version step reached and the 3.x features it has
 if [ -x $B/gl_glsl_test ] && { [ -z "$SEL" ] || echo " $SEL " | grep -qE ' (gl_glsl_test|svga_caps) '; }; then
-    if SVGA_CAPS_OUT=$PWD/$B/svga.caps sh gpu/drivers/vmware-svga/test/run_svga.sh 64 1 > $B/svga_caps_test.log 2>&1 && \
-        $B/gl_glsl_test caps $B/svga.caps -v33 -c8 GL_EXT_transform_feedback GL_NV_conditional_render GL_ARB_occlusion_query2 GL_ARB_timer_query \
+    if bounded env SVGA_CAPS_OUT=$PWD/$B/svga.caps sh gpu/drivers/vmware-svga/test/run_svga.sh 64 1 > $B/svga_caps_test.log 2>&1 && \
+        bounded $B/gl_glsl_test caps $B/svga.caps -v33 -c8 GL_EXT_transform_feedback GL_NV_conditional_render GL_ARB_occlusion_query2 GL_ARB_timer_query \
         GL_EXT_texture_integer GL_EXT_packed_float GL_EXT_texture_shared_exponent GL_EXT_gpu_shader4 \
         GL_ARB_texture_buffer_object GL_EXT_texture_snorm GL_ARB_seamless_cube_map > $B/gl_glsl_test.svga_caps.log 2>&1
     then echo "gl_glsl_test vmware-svga caps: $(head -1 $B/gl_glsl_test.svga_caps.log | cut -c 12-), $(tail -1 $B/gl_glsl_test.svga_caps.log)"
     else echo "gl_glsl_test vmware-svga caps: FAILED"; tail -3 $B/svga_caps_test.log; grep -E "missing|below|cannot|short" $B/gl_glsl_test.svga_caps.log | head -8; rc=1; fi
 fi
 if [ -z "$SEL" ] || echo " $SEL " | grep -qE ' (spirv_test|f64_test|sem_test|tgsi_diff) '; then
-    [ -d objs/host/spirv-test/spv ] || sh tests/host/spirv-test/gen_spv.sh objs/host/spirv-test/spv || rc=1
-    [ -f objs/host/tgsi-test/libtgsirun.a ] || sh tests/host/tgsi-test/build.sh > $B/tgsirun.build.log 2>&1 || { echo "libtgsirun: BUILD FAILED"; rc=1; }
+    [ -d objs/host/spirv-test/spv ] || bounded sh tests/host/spirv-test/gen_spv.sh objs/host/spirv-test/spv || rc=1
+    [ -f objs/host/tgsi-test/libtgsirun.a ] || bounded sh tests/host/tgsi-test/build.sh > $B/tgsirun.build.log 2>&1 || { echo "libtgsirun: BUILD FAILED"; rc=1; }
 fi
 run spirv_test tests/host/spirv-test/spirv_test.cc gpu/core/shader/spirv.cc \
     gpu/core/shader/tgsi.cc $CORE
@@ -137,14 +152,14 @@ run vk_fmt_test $VKFMT
 run vk_caps $(echo "$VKFMT" | sed s,tests/host/vk-test/fmt_test.cc,tests/host/vk-test/vk_caps.cc,)
 # The whole suite on a device that cannot sample stencil views (kS8Uint without kFmtCapTexture)
 if sel vk_test; then
-    if VK_HOST_SHARED=1 $B/vk_test > $B/vk_test_shared.log 2>&1; then echo "vk_test with shared buffers: $(tail -1 $B/vk_test_shared.log)"
+    if bounded env VK_HOST_SHARED=1 $B/vk_test > $B/vk_test_shared.log 2>&1; then echo "vk_test with shared buffers: $(tail -1 $B/vk_test_shared.log)"
     else echo "vk_test with shared buffers: FAILED"; tail -8 $B/vk_test_shared.log; rc=1; fi
     # vk_fmt_test gives the caps to drop; built here when it was not selected
     if [ -n "$SEL" ] && ! echo " $SEL " | grep -q " vk_fmt_test "; then
         rm -f $B/vk_fmt_test
-        clang++ $F $VKFMT $LIBS -o $B/vk_fmt_test 2> $B/vk_fmt_test.build.log || { echo "vk_fmt_test: BUILD FAILED"; head -20 $B/vk_fmt_test.build.log; rc=1; }
+        bounded clang++ $F $VKFMT $LIBS -o $B/vk_fmt_test 2> $B/vk_fmt_test.build.log || { echo "vk_fmt_test: BUILD FAILED"; head -20 $B/vk_fmt_test.build.log; rc=1; }
     fi
-    if VK_HOST_DROP_CAPS="$($B/vk_fmt_test s8):64" $B/vk_test > $B/vk_test_nostencil.log 2>&1; then echo "vk_test without stencil views: $(tail -1 $B/vk_test_nostencil.log)"
+    if bounded env VK_HOST_DROP_CAPS="$(bounded $B/vk_fmt_test s8):64" $B/vk_test > $B/vk_test_nostencil.log 2>&1; then echo "vk_test without stencil views: $(tail -1 $B/vk_test_nostencil.log)"
     else echo "vk_test without stencil views: FAILED"; tail -8 $B/vk_test_nostencil.log; rc=1; fi
 fi
 run sqrt_test -O2 -D__powerpc__ tests/host/fmath-test/sqrt_test.cc

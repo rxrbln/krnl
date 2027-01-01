@@ -72,7 +72,7 @@ void exercise(uint32_t limit, uint32_t available) {
     commands = chunks = 0;
     blk::UsbMscDev dev{};
     dev.hcd = &hcd;
-    dev.total_sectors = kBytes / 512;
+    dev.base.sectors = kBytes / 512;
     dev.ep.ep_in = dev.ep.ep_out = 1;
     char buf[kBytes];
     for (unsigned i = 0; i < kBytes; ++i) buf[i] = static_cast<char>(i ^ (i >> 9));
