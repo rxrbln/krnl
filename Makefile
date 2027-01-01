@@ -1014,6 +1014,14 @@ HAL_OBJS := \
 	$(BUILD_DIR)/hal/boot_mods.o \
 	$(BUILD_DIR)/hal/hal.o
 
+ifeq ($(ARCH):$(PLATFORM),aarch64:pine-a64-plus)
+HAL_OBJS += $(BUILD_DIR)/hal/governor.o
+$(BUILD_DIR)/hal/hal.o: power/cpu/governor.h
+$(BUILD_DIR)/hal/governor.o: power/cpu/governor.cc power/cpu/governor.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -I. -c $< -o $@
+endif
+
 ifneq ($(filter riscv32 mipsel mips,$(ARCH)),)
 LDFLAGS  += --defsym=KRNL_BASE=$(KRNL_BASE)
 endif

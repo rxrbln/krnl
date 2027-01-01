@@ -62,6 +62,8 @@ inline bool restore_pmic_bus() {
 }
 
 inline bool pmic_byte(uint8_t address, uint8_t& data, bool write = false) {
+    // A timed-out transfer may still own the address and data registers.
+    if (reg(kRsb) & kRsbStart) return false;
     reg(kRsb + 0x10) = address;
     if (write) reg(kRsb + 0x1c) = data;
     if (!rsb_transfer(write ? 0x4eu : 0x8bu, kPmicRuntimeAddress)) return false;
