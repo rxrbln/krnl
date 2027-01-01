@@ -121,9 +121,13 @@ public:
         if (!_ready || ps1 > _layout.max_pstate) return false;
         if (!wait_idle(max_spins)) return false;
 
-        const uint64_t cmd = kDvfsCmdSet |
-                             ((static_cast<uint64_t>(ps1) & kDvfsCmdPs1Mask) << kDvfsCmdPs1Shift) |
-                             ((static_cast<uint64_t>(ps2) & kDvfsCmdPs2Mask) << kDvfsCmdPs2Shift);
+        // Only M1 duplicates the request in PS2. Other command fields
+        // belong to firmware and must survive a frequency change.
+        uint64_t cmd = _ops.read64(_ops.ctx, kDvfsRegCmd);
+        if (cmd & kDvfsCmdBusy) return false;
+        cmd = (cmd & ~(kDvfsCmdPs1Mask << kDvfsCmdPs1Shift)) | kDvfsCmdSet | (uint64_t{ps1} << kDvfsCmdPs1Shift);
+        if (_variant == DvfsVariant::kM1)
+            cmd = (cmd & ~(kDvfsCmdPs2Mask << kDvfsCmdPs2Shift)) | ((uint64_t{ps2} & kDvfsCmdPs2Mask) << kDvfsCmdPs2Shift);
         _ops.write64(_ops.ctx, kDvfsRegCmd, cmd);
         io_barrier();
         return wait_idle(max_spins);

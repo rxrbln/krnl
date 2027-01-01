@@ -168,6 +168,7 @@ built probe_scope tests/host/probe-scope/build.sh && check probe_scope objs/host
 # init: card 0 and the gpu-srv instances
 built init_gpu_plan tests/host/init-gpu-plan/build.sh && check init_gpu_plan objs/host/init-gpu-plan/plan_test
 # SMBus: the SB800/FCH PM registers a driver may use through the kernel
+sel apple_cpufreq && check apple_cpufreq sh tests/host/apple-cpufreq/run.sh
 built fch_pm tests/host/fch-pm/build.sh && check fch_pm objs/host/fch-pm/fch_pm_test
 # Raw flash: partitions of the device tree and permission, the SPI server, SPI NOR, NAND with its ECC
 if built flash tests/host/flash-test/build.sh; then for t in flash spi nor; do check $t objs/host/flash-test/${t}_test; done; fi
