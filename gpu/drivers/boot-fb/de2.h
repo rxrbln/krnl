@@ -30,7 +30,8 @@ struct Mixer {
     volatile uint32_t* regs;
     abi::IoRing* ring;
     bool failed;
-    uint32_t queued = 0;
+    bool queued = false;
+    uint32_t queued_offset = 0;
 
     uint32_t read(uint32_t offset) const { return sunxi_de2::rd32(regs, offset); }
     void write(uint32_t offset, uint32_t value) { sunxi_de2::wr32(regs, offset, value); }
@@ -90,17 +91,18 @@ struct Mixer {
     }
 
     bool queue(const FbDev& fb, uint32_t off) {
-        if (queued || !valid(fb, off)) return false;
-        queued = off;
-        submit(fb.scanout_address(off - fb.fb_bytes));
+        if (failed || queued || (off && !valid(fb, off))) return false;
+        queued_offset = off;
+        queued = true;
+        submit(off ? fb.scanout_address(off - fb.fb_bytes) : fb.fb_dma);
         return true;
     }
 
     bool show(const FbDev& fb, uint32_t offset) {
         if (offset && !valid(fb, offset)) return false;
         const uint32_t addr = offset ? fb.scanout_address(offset - fb.fb_bytes) : fb.fb_dma;
-        const bool submitted = queued == offset && queued != 0;
-        queued = 0;
+        const bool submitted = queued && queued_offset == offset;
+        queued = false;
         if (submitted ? idle() && read(kAddress) == addr : latch(addr)) return true;
         failed = true;
         // Limit recovery to the known firmware plane. Never point a stuck

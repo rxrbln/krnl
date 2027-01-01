@@ -2275,7 +2275,9 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
     if (kPine || kRaspi || kRk3326) {
         // Match MemMap's reservation of the kernel through the next 2 MiB boundary.
         g_dma_base = (ptr_phys(_kernel_end) + kBlock2M - 1u) & ~(kBlock2M - 1u);
-        g_dma_end = g_dma_base + 32 * 1024 * 1024;
+        // Two 1080p scanout buffers and a pair of Mali render passes
+        // share the Pine A64 DMA zone with retained color, depth and textures.
+        g_dma_end = g_dma_base + (kPine ? 64 : 32) * 1024 * 1024;
     }
     init_aarch64_mmu(); // first: without it unaligned accesses fault
     uint64_t mpidr;

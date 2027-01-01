@@ -190,11 +190,130 @@ on every draw and are rebuilt if a value used for specialization changes.
 The driver propagates attribute bounds through the position expression.
 Draws that may need near or far clipping, or whose vertex programs exceed
 the GP subset, can use shared vertex processing and hardware rasterization.
-Both pixel processors interpolate one color, test depth and write disjoint
-sets of tiles. Supported targets are single-sample RGBA8 or BGRA8 UNORM
-with optional Z24S8 depth. Stencil survives depth writes. Blending,
-application texture sampling, stencil tests and more complex fragment
-shaders use the shared software path. Native Vulkan support is unchanged.
+The A64 uses the shared raster hook. A textured batch can mix indexed GP
+draws with triangles clipped by the shared CPU vertex path. Each varying
+selects its own smooth or flat input. The GP writes interleaved values
+directly into the pixel processors' input buffer. For a specialized
+fragment shader, both geometry paths use the same ordered subset of
+the original inputs. The GP fetches only the attributes needed by
+position and the selected outputs. Unused slots retain their offsets
+and contain zeros. This allows a draw to use the GP after a flat
+integer input has been resolved by the shared shader code.
+
+For each used vertex attribute the driver resolves the base address,
+stride and last complete element once per draw. It checks each referenced
+index against that limit. Instance attributes reuse one element.
+
+A batch can hold up to 240 GP vertex draws. Code and uniforms grow
+from the start of a 195 KiB area, with descriptors growing from the end.
+Draws can reuse uploaded code within the same submission. A program
+that cannot fit in the remaining space uses the shared vertex path.
+The startup checks cover both single and multiple outputs. The driver
+keeps two compiled variants per varying count. After repeated
+failures to prove that perspective draws fit, it periodically retries
+that layout. Every draw sent to the GP
+still requires a successful check. For recognized projective transforms
+the driver checks each packed vertex with a rounding allowance. It
+recognizes a homogeneous vector or a three-component position with
+implicit W of one. If a separate model transform feeds the projection,
+the check evaluates them in order and propagates the first transform's
+rounding error through the second. This preserves the relation between
+clip-space depth and W that independent attribute ranges can lose.
+
+The shared path reuses indexed vertex storage across draws. A generation
+counter keeps previous results out of the next batch. Each shader stage
+initializes texture units on first use in the current draw.
+
+The pixel shader compiler tracks each color component through the shared
+shader IR. A matching clamped texture modulation can sample the texture,
+multiply RGB and handle alpha in the same instruction. A decal stage
+retains the previous alpha and interpolates RGB with the sampled alpha.
+On CPU-prepared geometry, the compiler can omit a modulation input if
+every primary color component is exactly one and the operation has
+unit scale. A texture fetch can also feed a uniform multiply directly
+when no later instruction needs the original sample. For an in-place
+RGB multiply, the scalar unit copies the sampled alpha in parallel.
+
+The pixel compiler also handles power, conditional discard and up to
+eight texture units. If ordinary compilation fails, the shared shader
+code can resolve branches and bounded loops for one draw. It reads
+uniforms and checks flat integer attributes across the full vertex range.
+Independent triangles with differing flat values can be retried in
+order. The rasterizer proposes a boundary before it writes anything.
+The shared service advances only on success and can run the entire
+remaining suffix in software. Retries stop after 64 boundaries. A
+primitive ID input, a restart before the proposed split, or a split
+inside a triangle prevents this optimization.
+
+The limit is eight loop back edges and 512 expanded instructions. A
+normalized sample with a uniform positive-zero weight can be omitted
+when the sample has no other use and the sampler cannot read a border.
+The shared pass can drop the resulting add when the running sum is
+known to be nonnegative and can discard an unused constant move.
+For both ordinary and specialized draws, an exact FP32 exponent of one
+in every written lane lets the compiler replace a power with a move.
+It retains channel selection and clamping and leaves precise operations
+alone. Cached programs cannot assume a particular uniform value.
+The driver can retry a straight-line shader of up to 176 instructions
+using per-component register lifetimes. Each fragment program has
+room for 768 encoded words within the existing allocation. These limits
+allow up to eight active lights in the tested lightmap programs.
+The driver never caches draw-specific decisions by shader ID.
+
+The shared vertex path supplies up to four remaining fragment inputs
+to Mali. It can also turn aliased points into triangles and supply point
+coordinates. Draws with unresolved control flow, excessive register
+pressure or unsupported state keep the original shader for software
+execution. This accelerates individual draws from GL3 programs. It
+does not establish OpenGL 3 conformance.
+
+The driver expands BC1, BC2 and BC3 blocks during upload. Mipmaps occupy
+16 by 16 U-interleaved tiles. Ordinary textures in a draw share a 1 MiB
+staging bank. A batch can acquire eight extra banks. Frequently used
+images can also stay in a 12 MiB cache. Each of its twelve windows is
+allocated on demand and holds up to 1 MiB, including the tiled mip chain.
+When every suitable range is in use, a draw can still stage its own copy.
+Large single-level private RGBA8
+and BGRA8 textures can span multiple banks mapped contiguously for Mali.
+Four 2 MiB slots and one 4 MiB slot use up to 12 MiB of DMA memory on
+demand. After posted work finishes, idle staging banks can become
+part of a large texture. The active batch keeps every bank it has
+already used. If a later batch needs staging space, a large slot can
+be reclaimed after 256 other texture accesses. Pending batches and
+posted frames protect these mappings.
+
+The GPU service versions private sampled-only textures and invalidates
+the version on writes. A synchronous host blit, including mipmap generation,
+revokes the previous version. The next sampler can obtain a fresh version
+because the blit retains no writable binding. A texture with a persistent
+writable alias remains ineligible. Mutable images require a
+byte comparison against an exact snapshot. Pending draws pin their images.
+Unused banks and cache windows can be reclaimed for display buffers.
+
+Supported targets are single-sample RGBA8 or BGRA8 UNORM with optional
+Z24S8 depth. Stencil survives depth writes. Stencil tests, unsupported
+sampler state and fragment shaders that exceed the six hardware registers
+can use the shared software path.
+
+Compare counters in `/dev/fb0/ctl` before and after a run. `pp_fs` counts
+draws using programmable fragment shaders, `pp_tex` counts draws sampling a texture,
+`pp_multi` counts draws sampling multiple textures and `pp_blend` counts
+blended draws. These counters overlap. Check `pipe_sw` and the individual
+fallback reasons alongside them. `tex_hits` and `tex_fills` count cache
+reuse and uploads into the cache. `tex_verified` counts version hits.
+`tex_staged_bytes` measures temporary texture storage written outside
+the cache, including alignment padding.
+`batches`, `windows` and `bin_jobs` count draw groups, rendering submissions
+and binning passes. A full-frame submission counts as one window.
+`pp_jobs` counts submitted PP jobs, including separate presentation jobs
+and startup checks. `mirrored` counts passes that also write the display.
+`bin_us` and `pixel_us` measure elapsed host time waiting for binning and
+pixel completion. `present_us` measures separate full-frame copies and
+overlaps `pixel_us`. Subtract the counters collected before the workload.
+`queued` counts independent copy binning jobs and `reused` counts
+presentations using the retained copy geometry. The counters overlap.
+Check `gp_vs` separately from `pipe_hw` to see how many draws used the GP
+for vertex processing.
 
 The driver batches compatible draws in order. It can retain a cleared
 private back buffer across command submissions after copying all input
@@ -203,18 +322,78 @@ of an attachment finishes pending work. GPU jobs use private DMA memory.
 The kernel can also supply the address of the reserved boot framebuffer.
 The driver maps destination pages write-only for the duration of a copy.
 
-Each render pass or copy batch attaches the private address space once.
-The driver resets the engines it used and invalidates translations between
-jobs. Each render window spans up to 256 by 256 pixels. A single grid of
-polygon lists covers the whole native pass. The pixel processors start
-with clear values or reload existing pixels for other passes. Two private
-BGRA8 back buffers and a depth cache grow on demand. Depth has a 10 MiB
-limit. A new clear can replace a retained image without resolving it.
-Compatible same-position presents copy pairs of adjacent windows to HDMI
-in jobs of up to 512 by 256 pixels, including an overlapping final 16-row
-strip at 1080p. Fullscreen native passes can instead write directly into
-an aligned, padded DE2 frame of up to 8 MiB, including clear-only tiles. Explicit reads, incompatible
-layouts and allocation pressure can require a linear copy on the CPU.
+For compatible private BGRA8 targets, the driver maps page-aligned strips
+of color and depth storage into contiguous GPU addresses. One pixel job
+covers the frame, with tiles in Hilbert order split between two processors.
+The CPU can build the tile list while the GP transforms the vertices.
+Binning waits for those positions. The GP can bin an independent copy
+rectangle during pixel processing and reuse it until the dimensions change.
+Both engines retire before the batch releases its mappings.
+
+If the draw list fills while rendering a private attachment, the driver
+can prepare the next list in the second staging set while pixel processing
+continues. A separate GP directory maps only the vertex job and the new
+staging set. The pixel processors still need vertex positions after
+binning. Each staging set holds its own positions and varyings, with
+separate ranges for GP and CPU draws. For a shifted tile window, the
+driver rebases a copy in the GP scratch buffer and keeps the original
+positions intact. The GP can start the next vertex job while the old pixel job
+is still pending, including during the last writeback of the preceding
+frame. Both must complete before the next binning pass. Only a completed
+presentation can flip the display. `posted_splits` counts deferred batches
+and `concurrent_vs` counts vertex launches with pixel work outstanding.
+
+For tiled depth storage, partial windows can share a 256 KiB allocation.
+Each window starts on a page boundary and includes whole 16-row tiles.
+The driver maps each range separately and uses the same offset on readback.
+A 1920×1080 pass in row order fits 40 windows in 34 allocations, saving
+1.5 MiB. Linear depth strips keep their own allocations.
+
+A full tile stream for a matching private window can use another PP
+writeback unit to update the visible rectangle and the retained attachment
+in one job. A partial tile stream still needs a separate copy so the
+display includes untouched tiles. A window using the scanout buffers
+can post this copy and defer the flip until its pixels are ready.
+The GPU service defers flushing only
+for eligible copy paths, with no queued flip in the way. The draw list
+holds up to 240 textured draws and 16,380 positions. Compact programs
+share space for 150 maximum-size fragment programs. When GP input or
+code storage fills, additional draws can use the shared CPU vertex path
+while the PP job still has room. The separate plain triangle path fits
+2,940 vertices in the same fixed-size job allocation.
+
+Unsynchronized partial presents can let the CPU prepare the next frame
+while Mali completes the current one. The Pine A64 reserves 64 MiB of DMA
+memory for scanout, rendering and other devices. The second set of PP
+descriptors, varyings and texture staging takes 3 MiB before extra banks.
+Live texture snapshots stay pinned through completion. Mappings change
+only after the previous submission has retired. The display can rotate
+the two reserved scanout buffers and the original framebuffer. The
+driver can initialize both scanout buffers with GPU copies when the
+layout permits. It preserves pixels outside the window and restores the last image
+to the original framebuffer before another display access.
+A separate flag tracks queued flips because offset zero selects the
+original framebuffer. A video overlay can take over once the last
+flip has completed.
+
+When another client needs contiguous display memory, the driver first
+finishes pending work. Between batches it can then release the extra
+staging buffers, unused geometry inputs and tile stream storage. The
+next batch rebuilds those mappings on demand.
+
+`posted` counts asynchronous PP submissions. `posted_us` measures time
+before checking their completion, including CPU work. `pixel_us` only
+counts time still spent waiting. Neither counter measures GPU cycles.
+`window_starts` counts reservations of the scanout pair and
+`window_flips` counts completed images queued to the display.
+`window_replaced` counts images superseded before they could be queued.
+
+The smaller window path handles other layouts and allocation pressure.
+Its render windows are at most 256 by 256 pixels. Same-position copies
+can cover two adjacent windows, including an overlapping final strip
+at 1080p. Fullscreen native passes can write directly into an aligned,
+padded DE2 frame of up to 8 MiB. Explicit reads or incompatible layouts
+can require a linear copy on the CPU.
 
 The [A64 manual](https://files.pine64.org/doc/datasheet/pine64/Allwinner_A64_User_Manual_V1.0.pdf)
 describes the clock controller. The
